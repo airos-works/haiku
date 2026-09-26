@@ -144,6 +144,8 @@ set_frame_buffer_registers(uint32 offset, uint32 hStart)
 		|| sharedInfo.device_type.InFamily(INTEL_FAMILY_SOC0)) {
 		// Alder Lake's PLANE_OFFSET is the same x/y register (PLANE_SURF needs 4K alignment)
 		if (sharedInfo.device_type.InGroup(INTEL_GROUP_HAS)
+			|| sharedInfo.device_type.InGroup(INTEL_GROUP_VLV)
+			|| sharedInfo.device_type.InGroup(INTEL_GROUP_CHV)
 			|| sharedInfo.device_type.InGroup(INTEL_GROUP_BDW)
 //			|| sharedInfo.device_type.InGroup(INTEL_GROUP_SKY)
 			|| sharedInfo.device_type.InGroup(INTEL_GROUP_KBY)
@@ -745,11 +747,22 @@ intel_set_display_mode(display_mode* mode)
 	// TODO rework this when we get multiple head support with different
 	// resolutions
 	if (sharedInfo.device_type.InFamily(INTEL_FAMILY_LAKE)) {
+		TRACE("%s: LAKE family, writing A=0x%" B_PRIx32 " (addr 0x%" B_PRIx32
+			") B=0x%" B_PRIx32 " (addr 0x%" B_PRIx32 ")\n", __func__,
+			bytesPerRow >> 6, (uint32)INTEL_DISPLAY_A_BYTES_PER_ROW,
+			bytesPerRow >> 6, (uint32)INTEL_DISPLAY_B_BYTES_PER_ROW);
 		write32(INTEL_DISPLAY_A_BYTES_PER_ROW, bytesPerRow >> 6);
 		write32(INTEL_DISPLAY_B_BYTES_PER_ROW, bytesPerRow >> 6);
 	} else {
+		TRACE("%s: non-LAKE, writing A=0x%" B_PRIx32 " (addr 0x%" B_PRIx32
+			") B=0x%" B_PRIx32 " (addr 0x%" B_PRIx32 ")\n", __func__,
+			bytesPerRow, (uint32)INTEL_DISPLAY_A_BYTES_PER_ROW,
+			bytesPerRow, (uint32)INTEL_DISPLAY_B_BYTES_PER_ROW);
 		write32(INTEL_DISPLAY_A_BYTES_PER_ROW, bytesPerRow);
 		write32(INTEL_DISPLAY_B_BYTES_PER_ROW, bytesPerRow);
+		TRACE("%s: read back A=0x%" B_PRIx32 " B=0x%" B_PRIx32 "\n",
+			__func__, read32(INTEL_DISPLAY_A_BYTES_PER_ROW),
+			read32(INTEL_DISPLAY_B_BYTES_PER_ROW));
 	}
 
 	// update shared info
