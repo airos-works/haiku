@@ -39,7 +39,8 @@ JoystickProtocolHandler::JoystickProtocolHandler(HIDReport &report)
 	fRumbleSem(-1),
 	fRumbleThread(-1),
 	fRumbleEnd(B_INFINITE_TIMEOUT),
-	fRumbling(false)
+	fRumbling(false),
+	fLastUpdateThread(-1)
 {
 	mutex_init(&fUpdateLock, "joystick update lock");
 	mutex_init(&fRumbleLock, "joystick rumble lock");
@@ -126,6 +127,16 @@ JoystickProtocolHandler::JoystickProtocolHandler(HIDReport &report)
 
 JoystickProtocolHandler::~JoystickProtocolHandler()
 {
+	// The update thread can still be on its way out after the last close:
+	// it must be gone before its data is. The device is removed by now, so
+	// waiting for a report returns at once.
+	if (fLastUpdateThread >= 0) {
+		fUpdateThread = -1;
+		status_t result;
+		wait_for_thread_etc(fLastUpdateThread, B_RELATIVE_TIMEOUT, 1000000,
+			&result);
+	}
+
 	if (fRumbleSem >= 0) {
 		delete_sem(fRumbleSem);
 		status_t result;
@@ -214,8 +225,10 @@ JoystickProtocolHandler::Open(uint32 flags, uint32 *cookie)
 
 		if (fUpdateThread < 0)
 			result = fUpdateThread;
-		else
+		else {
+			fLastUpdateThread = fUpdateThread;
 			resume_thread(fUpdateThread);
+		}
 	}
 
 	if (result == B_OK)

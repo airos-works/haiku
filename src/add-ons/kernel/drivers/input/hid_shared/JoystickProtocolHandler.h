@@ -69,6 +69,9 @@ private:
 			bigtime_t				fRumbleEnd;
 				// when to stop the motors, B_INFINITE_TIMEOUT for never
 			bool					fRumbling;
+
+			thread_id				fLastUpdateThread;
+				// the last update thread, waited for on destruction
 };
 
 #endif // USB_JOYSTICK_PROTOCOL_HANDLER_H
