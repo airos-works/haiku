@@ -41,6 +41,7 @@
 #include <BitmapPrivate.h>
 #include <DraggerPrivate.h>
 #include <LaunchDaemonDefs.h>
+#include <InterfacePrivate.h>
 #include <LaunchRoster.h>
 #include <LooperList.h>
 #include <MenuWindow.h>
@@ -1099,6 +1100,10 @@ BApplication::DispatchMessage(BMessage* message, BHandler* handler)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+			if (!BPrivate::update_system_fonts())
+				break;
+			// fall through
 		case B_COLORS_UPDATED:
 		{
 			AutoLocker<BLooperList> listLock(gLooperList);
