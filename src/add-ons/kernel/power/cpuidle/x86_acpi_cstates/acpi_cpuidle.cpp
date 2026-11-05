@@ -304,6 +304,23 @@ acpi_cstate_idle()
 
 	InterruptsLocker locker;
 
+	// C1 while a driver blocks deep idle. Interrupts are disabled: the
+	// interrupt that cpu_block_deep_idle() sends after its increment either
+	// came before this check, which then sees the block, or is pending and
+	// keeps the CPU out of the state (MWAIT breaks on it, the I/O port read
+	// of C2 and C3 does not enter it).
+	if (cpu_deep_idle_blocked() && stateIndex > 0) {
+		stateIndex = 0;
+		ci = &pi->states[0];
+		if (ci->method == ACPI_CSTATE_HALT) {
+			locker.Unlock();
+			bigtime_t start = system_time();
+			acpi_cstate_halt();
+			sIdleTime[cpu].time = (expected + system_time() - start) / 2;
+			return;
+		}
+	}
+
 	// With bus master activity, C3 would have to keep the caches coherent:
 	// the deepest state short of it instead, as Linux does
 	if (ci->type == ACPI_STATE_C3 && !ci->skip_bm_sts
