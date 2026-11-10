@@ -217,6 +217,8 @@ SimpleTest poll_events_test : poll_events_test.cpp : network ;
 
 SimpleTest sem_acquire_test1 : sem_acquire_test1.cpp : be ;
 
+SimpleTest setrlimit_core_test : setrlimit_core_test.cpp ;
+
 SimpleTest spinlock_contention : spinlock_contention.cpp ;
 
 SimpleTest syscall_restart_test : syscall_restart_test.cpp
