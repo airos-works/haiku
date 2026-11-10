@@ -43,7 +43,10 @@ hda_open(const char* name, uint32 flags, void** cookie)
 	if (controller == NULL)
 		return ENODEV;
 
-	if (atomic_get(&controller->opened) != 0) {
+	// Reserve the controller before initializing it. It stays reserved
+	// until hda_free() has unmapped the registers, so a new open cannot run
+	// hda_hw_init() while a previous user is still being torn down.
+	if (atomic_test_and_set(&controller->opened, 1, 0) != 0) {
 		if ((flags & O_RWMASK) != O_RDONLY)
 			return B_BUSY;
 		hda_verb_opener* opener
@@ -56,8 +59,10 @@ hda_open(const char* name, uint32 flags, void** cookie)
 	}
 
 	status_t status = hda_hw_init(controller);
-	if (status != B_OK)
+	if (status != B_OK) {
+		atomic_set(&controller->opened, 0);
 		return status;
+	}
 
 	if (controller->pci_info.vendor_id == 0x8086
 		&& controller->pci_info.device_id == 0xa0c8) {
@@ -67,11 +72,10 @@ hda_open(const char* name, uint32 flags, void** cookie)
 			"hda");
 		if (status != B_OK) {
 			hda_hw_uninit(controller);
+			atomic_set(&controller->opened, 0);
 			return status;
 		}
 	}
-
-	atomic_add(&controller->opened, 1);
 
 	*cookie = controller;
 
@@ -141,7 +145,6 @@ hda_close(void* cookie)
 	hda_controller* controller = (hda_controller*)cookie;
 	device_manager_remove_power_hook(hda_power_hook, controller);
 	hda_hw_stop(controller);
-	atomic_add(&controller->opened, -1);
 
 	return B_OK;
 }
@@ -157,6 +160,7 @@ hda_free(void* cookie)
 
 	hda_controller* controller = (hda_controller*)cookie;
 	hda_hw_uninit(controller);
+	atomic_set(&controller->opened, 0);
 
 	return B_OK;
 }
