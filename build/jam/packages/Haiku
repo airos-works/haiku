@@ -206,6 +206,7 @@ AddNewDriversToPackage input :
 	hyperv_keyboard@x86,x86_64
 	i2c_elan
 	i2c_hid@x86,x86_64
+	rmi4_smbus@x86,x86_64
 	virtio_input
 	;
 AddNewDriversToPackage display :
