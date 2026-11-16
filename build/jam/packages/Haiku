@@ -71,7 +71,7 @@ AddFilesToPackage add-ons kernel busses random :
 	;
 AddFilesToPackage add-ons kernel busses scsi :
 	ahci
-	hyperv_scsi@x86,x86_64
+	hyperv_scsi@x86,x86_64,arm64
 	ufshci
 	virtio_scsi
 	;
@@ -221,7 +221,7 @@ AddNewDriversToPackage audio hmulti :
 #	virtio_sound
 	;
 AddNewDriversToPackage hyperv :
-	hyperv_ic@x86,x86_64
+	hyperv_ic@x86,x86_64,arm64
 	;
 # the ports of a VirtIO serial device: SPICE's and QEMU's agent channels for
 # vm_agent (clipboard and file sharing with the virtual machine's host)
@@ -489,8 +489,8 @@ AddBootModuleSymlinksToPackage
 	efi_gpt
 	generic_ide_pci
 	highpoint_ide_pci
-	hyperv@x86,x86_64
-	hyperv_scsi@x86,x86_64
+	hyperv@x86,x86_64,arm64
+	hyperv_scsi@x86,x86_64,arm64
 	ide_isa@x86
 	isa@x86,x86_64
 	intel
