@@ -203,8 +203,8 @@ AddNewDriversToPackage network :
 	virtio_net
 	;
 AddNewDriversToPackage input :
-	hyperv_hid@x86,x86_64
-	hyperv_keyboard@x86,x86_64
+	hyperv_hid@x86,x86_64,arm64
+	hyperv_keyboard@x86,x86_64,arm64
 	i2c_elan
 	i2c_hid@x86,x86_64
 	virtio_input
