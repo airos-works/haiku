@@ -15,7 +15,9 @@ class AHCIController {
 public:
 							AHCIController(device_node *node,
 								pci_device_module_info *pciModule,
-								pci_device *pciDevice);
+								pci_device *pciDevice,
+								phys_addr_t regsAddress, size_t regsSize,
+								uint32 irq);
 							~AHCIController();
 
 			status_t		Init();
@@ -31,6 +33,7 @@ public:
 			device_node *	DeviceNode() { return fNode; }
 
 private:
+			status_t		InitPCI(phys_addr_t *_address, size_t *_size);
 			bool			IsDevicePresent(uint device);
 			status_t		ResetController();
 			status_t		ConfigureInterrupts(const pci_info& info);
@@ -53,6 +56,8 @@ private:
 	uint8					fFunction;
 	bool					fPCIEnabled;
 
+	phys_addr_t				fRegsAddress;
+	size_t					fRegsSize;
 	volatile ahci_hba *		fRegs;
 	area_id					fRegsArea;
 	int						fCommandSlotCount;

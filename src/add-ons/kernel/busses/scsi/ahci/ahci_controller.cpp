@@ -19,7 +19,8 @@
 
 
 AHCIController::AHCIController(device_node *node,
-		pci_device_module_info *pciModule, pci_device *device)
+		pci_device_module_info *pciModule, pci_device *device,
+		phys_addr_t regsAddress, size_t regsSize, uint32 irq)
 	:
 	fNode(node),
 	fPCI(pciModule),
@@ -32,12 +33,14 @@ AHCIController::AHCIController(device_node *node,
 	fDevice(0),
 	fFunction(0),
 	fPCIEnabled(false),
+	fRegsAddress(regsAddress),
+	fRegsSize(regsSize),
 	fRegs(NULL),
 	fRegsArea(-1),
 	fCommandSlotCount(0),
 	fPortCount(0),
 	fPortImplementedMask(0),
-	fIRQ(0),
+	fIRQ(irq),
 	fMSIConfigured(false),
 	fInterruptInstalled(false),
 	fInstanceCheck(-1)
@@ -59,8 +62,12 @@ AHCIController::~AHCIController()
 }
 
 
+/*!	PCI part of Init(): instance check, PCI command and quirk setup, IRQ or
+	MSI, and BAR5. Returns the register window to map in \a _address and
+	\a _size. An ACPI controller gets these from _CRS instead.
+*/
 status_t
-AHCIController::Init()
+AHCIController::InitPCI(phys_addr_t *_address, size_t *_size)
 {
 	pci_info pciInfo;
 	fPCI->get_pci_info(fPCIDevice, &pciInfo);
@@ -132,6 +139,36 @@ AHCIController::Init()
 		return B_ERROR;
 	}
 
+	*_address = addr;
+	*_size = size;
+	return B_OK;
+}
+
+
+status_t
+AHCIController::Init()
+{
+	phys_addr_t addr = fRegsAddress;
+	size_t size = fRegsSize;
+
+	if (fPCI != NULL) {
+		if (InitPCI(&addr, &size) != B_OK)
+			return B_ERROR;
+	} else {
+// --- Instance check workaround begin
+		char sName[32];
+		snprintf(sName, sizeof(sName), "ahci-inst-%" B_PRIxPHYSADDR, addr);
+		if (find_port(sName) >= 0) {
+			dprintf("AHCIController::Init ERROR: an instance for %#"
+				B_PRIxPHYSADDR " already exists\n", addr);
+			return B_ERROR;
+		}
+		fInstanceCheck = create_port(1, sName);
+// --- Instance check workaround end
+		TRACE("AHCIController::Init ACPI, registers at %#" B_PRIxPHYSADDR
+			", size %#" B_PRIxSIZE ", irq %" B_PRIu32 "\n", addr, size, fIRQ);
+	}
+
 	fRegsArea = map_mem((void **)&fRegs, addr, size, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
 		"AHCI HBA regs");
 	if (fRegsArea < B_OK) {
@@ -186,7 +223,8 @@ AHCIController::Init()
 		}
 	}
 	if (size < offsetof(ahci_hba, port) + fPortCount * sizeof(ahci_port)) {
-		TRACE("register BAR does not cover implemented ports\n");
+		TRACE("register window %#" B_PRIxSIZE " does not cover the %d "
+			"implemented ports\n", size, fPortCount);
 		goto err;
 	}
 
@@ -282,8 +320,9 @@ AHCIController::Init()
 		if (fIntx->set_enabled(fBus, fDevice, fFunction, true) != B_OK)
 			goto err;
 	}
-	if (!fMSIConfigured) {
-		pcicmd = fPCI->read_pci_config(fPCIDevice, PCI_command, 2);
+	if (!fMSIConfigured && fPCI != NULL) {
+		// (an ACPI controller has no PCI command register)
+		uint16 pcicmd = fPCI->read_pci_config(fPCIDevice, PCI_command, 2);
 		fPCI->write_pci_config(fPCIDevice, PCI_command, 2,
 			pcicmd & ~PCI_command_int_disable);
 	}
