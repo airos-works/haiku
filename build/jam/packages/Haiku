@@ -179,6 +179,7 @@ AddNewDriversToPackage graphics :
 	qcom_display@arm64
 	sunxi_display@arm64
 	v3d@arm64
+	hyperv_video@x86,x86_64,arm64
 	virtio_gpu
 	;
 # Neural processors. The drivers are loaded when something looks into
@@ -536,6 +537,8 @@ AddBootModuleSymlinksToPackage
 # add-ons
 AddFilesToPackage add-ons accelerants :
 	framebuffer.accelerant
+	vesa.accelerant@arm64
+		# hyperv_video uses it; x86 gets it from SYSTEM_ADD_ONS_ACCELERANTS
 	virtio_gpu.accelerant
 	$(SYSTEM_ADD_ONS_ACCELERANTS) ;
 if $(TARGET_ARCH) = arm64 {
