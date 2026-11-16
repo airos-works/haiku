@@ -40,6 +40,10 @@ GICv3InterruptController::GICv3InterruptController(phys_addr_t gicd_phys_addr,
 	phys_addr_t gicr_phys_addr, uint32_t num_cpus)
 	: fNumCpus(num_cpus)
 {
+	// until PerCpuInit() has found each CPU's redistributor by its affinity
+	for (int32 i = 0; i < SMP_MAX_CPUS; i++)
+		fGicrIndex[i] = i;
+
 	area_id gicd_area = vm_map_physical_memory(B_SYSTEM_TEAM, "intc-gicv3-gicd", (void**)&fGicdBase,
 		B_ANY_KERNEL_ADDRESS, GICD_REG_SIZE, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
 		gicd_phys_addr, false);
@@ -342,7 +346,7 @@ GICv3InterruptController::_SetEnable(uint vector, bool enable)
 {
 	auto mask = static_cast<uint32_t>(1ULL << (vector % 32));
 	if (vector < 32) {
-		const int32 cpu_id = smp_get_current_cpu();
+		const int32 cpu_id = fGicrIndex[smp_get_current_cpu()];
 		if (enable)
 			GICR_ISENABLER0(cpu_id) = mask;
 		else
@@ -440,7 +444,7 @@ GICv3InterruptController::DumpRouting()
 void
 GICv3InterruptController::_RedistributorSleep(bool sleep)
 {
-	int32 cpu_id = smp_get_current_cpu();
+	int32 cpu_id = fGicrIndex[smp_get_current_cpu()];
 	ASSERT(!are_interrupts_enabled());
 
 	// GICR_WAKER could be RW or RAZ/WI.  When GICD_CTLR.DS is 1, GICR_WAKER is
@@ -473,7 +477,29 @@ GICv3InterruptController::_RedistributorSleep(bool sleep)
 status_t
 GICv3InterruptController::PerCpuInit()
 {
-	int32 cpu_id = smp_get_current_cpu();
+	// Find this CPU's redistributor: GICR_TYPER[63:32] holds its affinity.
+	// Fall back to the CPU number if none matches.
+	const int32 cpu = smp_get_current_cpu();
+	const uint64 mpidr = READ_SPECIALREG(mpidr_el1);
+	const uint64 affinity = CPU_AFF3(mpidr) << 24 | CPU_AFF2(mpidr) << 16
+		| CPU_AFF1(mpidr) << 8 | CPU_AFF0(mpidr);
+	int32 index = -1;
+	for (uint32 i = 0; i < fNumCpus; i++) {
+		const uint64 typer = GICR_TYPER(i);
+		if ((typer >> 32) == affinity) {
+			index = i;
+			break;
+		}
+		if ((typer & GICR_TYPER_LAST) != 0)
+			break;
+	}
+	if (index < 0) {
+		dprintf("GICv3: no redistributor for cpu %" B_PRId32 " affinity %#" B_PRIx64
+			", using frame %" B_PRId32 "\n", cpu, affinity, cpu);
+		index = cpu;
+	}
+	fGicrIndex[cpu] = index;
+	const int32 cpu_id = fGicrIndex[cpu];
 
 	// wake up the redistributor
 	_RedistributorSleep(false);
