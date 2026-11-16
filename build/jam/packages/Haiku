@@ -197,6 +197,7 @@ AddNewDriversToPackage network :
 	rp1_gem@arm64
 	dwc_eqos@arm64
 	dwmac@riscv64
+	hyperv_netvsc@x86,x86_64,arm64
 	usb_ecm
 	usb_ncm
 	virtio_net
