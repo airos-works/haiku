@@ -98,6 +98,8 @@ typedef struct arch_cpu_info {
 	uint64						mpidr;	// multiprocessor affinity register
 	uint64						midr;	// main ID register
 	BKernel::Thread*			last_vfp_user;
+	bool						user_single_step;
+		// shadow of MDSCR_EL1.SS, to avoid (possibly trapping) rewrites
 } arch_cpu_info;
 #endif
 
