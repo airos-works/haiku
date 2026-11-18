@@ -487,6 +487,7 @@ AddBootModuleSymlinksToPackage
 	apple_smc@arm64
 	ata
 	ata_adapter
+	baytrail_gpio@x86,x86_64
 	bcm2711_emmc2@arm64
 	bfs
 	dpc
@@ -495,6 +496,7 @@ AddBootModuleSymlinksToPackage
 	highpoint_ide_pci
 	hyperv@x86,x86_64
 	hyperv_scsi@x86,x86_64
+	i2c@x86,x86_64
 	ide_isa@x86
 	isa@x86,x86_64
 	intel
@@ -505,6 +507,7 @@ AddBootModuleSymlinksToPackage
 	nvme_disk
 	openpic@ppc
 	packagefs
+	pch_i2c@x86,x86_64
 	pci
 	<pci>apple_pcie@arm64
 	<pci>bcm2711@arm64
