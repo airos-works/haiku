@@ -139,6 +139,7 @@ AddFilesToPackage add-ons kernel power cpufreq :
 	apple_cluster@arm64
 	amd_pstates@x86,x86_64
 	intel_pstates@x86,x86_64
+	jh7110_cpufreq@riscv64
 	;
 AddFilesToPackage add-ons kernel power cpuidle :
 	x86_acpi_cstates@x86,x86_64
