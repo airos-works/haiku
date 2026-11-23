@@ -23,6 +23,7 @@ if $(HAIKU_IS_BOOTSTRAP) != 1
 		&& $(HAIKU_BUILD_TYPE) != test {
 	packages += [ FFilterByBuildFeatures
 		haiku_extras
+		intel_sof_baytrail_firmware
 		makefile_engine
 		netfs
 		nvm
