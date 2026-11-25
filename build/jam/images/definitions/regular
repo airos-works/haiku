@@ -416,6 +416,7 @@ SYSTEM_ADD_ONS_DRIVERS_POWER += [ FFilterByBuildFeatures
 		acpi_ac
 		acpi_battery
 		acpi_lid
+		sony_snc
 		thinkpad_hkey
 	}@ # x86,x86_64
 ] ;
