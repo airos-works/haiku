@@ -220,6 +220,7 @@ AddNewDriversToPackage audio hmulti :
 	apple_audio@arm64
 	pwmdac_jh7110@riscv64
 	qcom_audio@arm64
+	intel_lpe@x86,x86_64
 #	virtio_sound
 	;
 AddNewDriversToPackage hyperv :
