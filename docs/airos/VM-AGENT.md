@@ -141,9 +141,12 @@ swapped in:
   server: text both ways.
 - Tracker: with host files on the clipboard, Command+V on the Desktop
   (QMP keys) fetched a folder and a 5 MB file.
-- arm64 builds; it was not run. VMware was not available to test: the
-  backdoor protocol follows open-vm-tools' `copyPasteCompat.c` and
-  `pointer.cpp`.
+- arm64: the 28 November arm64 CI image with this branch's files, in QEMU
+  (`virt`, Cortex-A72 emulated): the ports were published, the agent
+  answered the host's hello and grab, a dropped file was written, and
+  Command+V on the Desktop fetched a folder and a file over WebDAV.
+- VMware was not available to test: the backdoor protocol follows
+  open-vm-tools' `copyPasteCompat.c` and `pointer.cpp`.
 
 ## Traps found on the way
 
