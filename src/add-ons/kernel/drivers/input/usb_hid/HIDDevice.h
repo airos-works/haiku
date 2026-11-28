@@ -105,6 +105,7 @@ private:
 			uint32				fReportResumeCount;
 				// the system's resumes when the last report came: the
 				// first after a wake is logged (which device woke it?)
+			bigtime_t			fRetryDelay;
 			size_t				fTransferBufferSize;
 			uint8 *				fTransferBuffer;
 			uint8 *				fReportBuffer;
