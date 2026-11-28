@@ -110,8 +110,12 @@ HVIFTranslator::DerivedIdentify(BPositionIO *inSource,
 		return B_NO_TRANSLATOR;
 	}
 
+	// Only HVIF data: BIconUtils::GetVectorIcon() also draws a PNG (an icon
+	// attribute may hold one), which is the PNG translator's to read, at its
+	// own size, not an icon rendered at 64 x 64.
 	BBitmap dummy(BRect(0, 0, 1, 1), B_BITMAP_NO_SERVER_LINK, B_RGBA32);
-	if (BIconUtils::GetVectorIcon(buffer, size, &dummy) != B_OK) {
+	if (size < 4 || memcmp(buffer, "ncif", 4) != 0
+		|| BIconUtils::GetVectorIcon(buffer, size, &dummy) != B_OK) {
 		free(buffer);
 		return B_NO_TRANSLATOR;
 	}

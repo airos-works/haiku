@@ -199,6 +199,11 @@ AddNewDriversToPackage audio hmulti :
 AddNewDriversToPackage hyperv :
 	hyperv_ic@x86,x86_64
 	;
+# the ports of a VirtIO serial device: SPICE's and QEMU's agent channels for
+# vm_agent (clipboard and file sharing with the virtual machine's host)
+AddNewDriversToPackage misc :
+	virtio_console
+	;
 
 # legacy drivers
 AddDriversToPackage :

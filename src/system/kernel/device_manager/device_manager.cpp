@@ -1763,6 +1763,17 @@ device_node::_GetNextDriverPath(void*& cookie, KPath& _path)
 						break;
 				}
 				break;
+			case PCI_simple_communications:
+				switch (subType) {
+					case PCI_simple_communications_other:
+						// VirtIO serial
+						_AddPath(*stack, "busses", "virtio");
+						break;
+					default:
+						_AddPath(*stack, "drivers");
+						break;
+				}
+				break;
 			case PCI_data_acquisition:
 				switch (subType) {
 					case PCI_data_acquisition_other:
@@ -2095,6 +2106,10 @@ device_node::Probe(const char* devicePath, uint32 updateCycle)
 			} else if (!strcmp(devicePath, "input")) {
 				matches = type == PCI_input
 					|| (type == PCI_data_acquisition && subType == PCI_data_acquisition_other);
+			} else if (!strcmp(devicePath, "misc")) {
+				// a VirtIO serial device: its ports are /dev/misc/virtio_ports
+				matches = type == PCI_simple_communications
+					&& subType == PCI_simple_communications_other;
 			}
 		} else {
 			// This driver does not support types, but still wants to its

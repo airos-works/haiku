@@ -1,0 +1,19 @@
+SubDir HAIKU_TOP src servers vm_agent ;
+
+UsePrivateHeaders app drivers shared tracker ;
+
+Application vm_agent :
+	Clipboard.cpp
+	SpiceAgent.cpp
+	VMAgent.cpp
+	VMwareAgent.cpp
+	WebDAV.cpp
+	: be translation localestub [ TargetLibstdc++ ]
+	: vm_agent.rdef
+;
+
+DoCatalogs vm_agent :
+	x-vnd.airOS-vm_agent
+	:
+	SpiceAgent.cpp
+;

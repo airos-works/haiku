@@ -9,3 +9,4 @@ SubInclude HAIKU_TOP src tests servers launch ;
 SubInclude HAIKU_TOP src tests servers mcp ;
 SubInclude HAIKU_TOP src tests servers net ;
 SubInclude HAIKU_TOP src tests servers registrar ;
+SubInclude HAIKU_TOP src tests servers vm_agent ;
