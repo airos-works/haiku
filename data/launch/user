@@ -55,6 +55,16 @@ target desktop {
 		no_safemode
 	}
 
+	# air/OS: shares the clipboard and files with the host when air/OS runs
+	# in a virtual machine: QEMU, virt-manager and UTM through the SPICE
+	# agent's VirtIO port, VMware through its backdoor
+	# (docs/airos/VM-AGENT.md). It quits at once on real hardware.
+	job vm-agent {
+		launch /system/servers/vm_agent
+		on initial_volumes_mounted
+		no_safemode
+	}
+
 	job user-bootscript {
 		launch /bin/sh ~/config/settings/boot/UserBootscript
 	}

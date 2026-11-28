@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src tests servers vm_agent ;
+
+UsePrivateHeaders tracker ;
+
+# Reads and sets the clipboard, and asks for promised files, from a shell:
+# for testing vm_agent from outside the desktop (tools/vm-agent/README.md).
+SimpleTest cliptool :
+	cliptool.cpp
+	: be translation [ TargetLibstdc++ ]
+;
