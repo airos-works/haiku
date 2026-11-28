@@ -1340,7 +1340,10 @@ TShortcuts::UpdatePasteItem(BMenuItem* item)
 	item->SetShortcut(item->Shortcut(), B_COMMAND_KEY | (modifiers() & B_SHIFT_KEY));
 
 	if (fInWindow) {
-		bool isPastable = FSClipboardHasRefs() && TargetIsReadOnly() == false
+		bool isPastable = (FSClipboardHasRefs()
+				|| ((modifiers() & B_SHIFT_KEY) == 0
+					&& FSClipboardHasPromisedFiles()))
+			&& TargetIsReadOnly() == false
 			&& !(IsPrintersDir() || IsRoot() || IsTrash() || InTrash() || IsVirtualDirectory());
 		item->SetEnabled(IsCurrentFocusOnTextView() || isPastable);
 

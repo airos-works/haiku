@@ -83,6 +83,7 @@ using namespace BPrivate;
 
 //bool FSClipboardCheckIntegrity();
 bool FSClipboardHasRefs();
+bool FSClipboardHasPromisedFiles();
 
 void FSClipboardStartWatch(BMessenger target);
 void FSClipboardStopWatch(BMessenger target);

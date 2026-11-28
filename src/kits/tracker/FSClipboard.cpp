@@ -41,6 +41,8 @@ All rights reserved.
 #include <Locale.h>
 #include <NodeMonitor.h>
 
+#include <PromisedFiles.h>
+
 #include "Commands.h"
 #include "FSUtils.h"
 #include "Tracker.h"
@@ -143,6 +145,61 @@ FSClipboardHasRefs()
 		be_clipboard->Unlock();
 	}
 	return result;
+}
+
+
+/*!	Whether the clipboard holds files another program will write on request
+	(see <PromisedFiles.h>), such as files copied on a virtual machine's host.
+*/
+bool
+FSClipboardHasPromisedFiles()
+{
+	bool result = false;
+
+	if (be_clipboard->Lock()) {
+		BMessage* clip = be_clipboard->Data();
+		BMessenger originator;
+		result = clip != NULL
+			&& clip->FindMessenger(B_PROMISED_FILES_ORIGINATOR, &originator)
+				== B_OK
+			&& clip->HasString(B_PROMISED_FILES_NAME)
+			&& originator.IsValid();
+		be_clipboard->Unlock();
+	}
+	return result;
+}
+
+
+/*!	Asks the program that promised the clipboard's files to write them into
+	 model's folder. It does so on its own time; the new entries appear in
+	the window as they are written.
+*/
+static bool
+FSClipboardPastePromisedFiles(Model* model)
+{
+	BMessenger originator;
+	int64 token = 0;
+
+	if (!be_clipboard->Lock())
+		return false;
+	BMessage* clip = be_clipboard->Data();
+	bool found = clip != NULL
+		&& clip->FindMessenger(B_PROMISED_FILES_ORIGINATOR, &originator)
+			== B_OK;
+	if (found)
+		clip->FindInt64(B_PROMISED_FILES_TOKEN, &token);
+	be_clipboard->Unlock();
+
+	if (!found || !originator.IsValid())
+		return false;
+
+	if (model->IsRoot() || model->IsTrash() || model->IsVirtualDirectory())
+		return false;
+
+	BMessage request(B_PROMISED_FILES_PASTE);
+	request.AddInt64("token", token);
+	request.AddRef("directory", model->EntryRef());
+	return originator.SendMessage(&request, (BHandler*)NULL, 1000000) == B_OK;
 }
 
 
@@ -365,8 +422,11 @@ FSClipboardRemovePoses(const node_ref* directory, PoseList* list)
 bool
 FSClipboardPaste(Model* model, uint32 linksMode)
 {
-	if (!FSClipboardHasRefs())
+	if (!FSClipboardHasRefs()) {
+		if (linksMode == 0 && FSClipboardHasPromisedFiles())
+			return FSClipboardPastePromisedFiles(model);
 		return false;
+	}
 
 	BMessenger tracker(kTrackerSignature);
 
