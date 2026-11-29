@@ -147,7 +147,8 @@ DwMmcHost::DwMmcHost()
 	fTraceCommands(kTraceCommandBudget),
 	fTraceIo(kTraceIoBudget),
 	fScanSemaphore(-1),
-	fSdioIrqSemaphore(-1),
+	fSdioInterruptHandler(NULL),
+	fSdioInterruptData(NULL),
 	fSdioIrqEnabled(false),
 	fSdioIrqCount(0),
 	fUnhandledCount(0),
@@ -720,8 +721,8 @@ DwMmcHost::_HandleInterrupt()
 			_Write(kDwIntmask, _Read(kDwIntmask) & ~(uint32)kDwIntSdio);
 		}
 		atomic_add(&fSdioIrqCount, 1);
-		if (fSdioIrqSemaphore >= 0)
-			release_sem_etc(fSdioIrqSemaphore, 1, B_DO_NOT_RESCHEDULE);
+		if (fSdioInterruptHandler != NULL)
+			fSdioInterruptHandler(fSdioInterruptData);
 	}
 
 	// Mask what fired so the line drops; the waiting thread clears RINTSTS
@@ -1658,10 +1659,14 @@ DwMmcHost::ExecuteBufferCommand(uint8_t command, uint32_t argument,
 
 
 void
-DwMmcHost::SetSdioIrqSemaphore(sem_id semaphore)
+DwMmcHost::SetSdioInterruptHandler(void (*handler)(void* data), void* data)
 {
-	MutexLocker locker(fLock);
-	fSdioIrqSemaphore = semaphore;
+	// The interrupt handler reads both without a lock: the card interrupt
+	// is masked while they change.
+	EnableSdioIrq(false);
+	InterruptsSpinLocker locker(fIntmaskLock);
+	fSdioInterruptData = data;
+	fSdioInterruptHandler = handler;
 }
 
 

@@ -36,3 +36,8 @@ KernelAddon <usb>xhci :
 	;
 
 SubInclude HAIKU_TOP src add-ons kernel busses usb usb4 ;
+
+if $(TARGET_ARCH) = riscv64 {
+	# StarFive JH7110 Cadence USB 3 glue (from Beacon-OS)
+	SubInclude HAIKU_TOP src add-ons kernel busses usb cdns3_jh7110 ;
+}

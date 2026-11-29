@@ -35,6 +35,18 @@
 class Jh7110SysGpio;
 
 
+// The data phase of ExecuteBufferCommand(). In Beacon-OS this is part of the
+// MMC bus interface; this tree's interface has sdio_transfer,
+// read_extended_csd and switch_sd_function instead (mmc.h), which
+// kernel_interface.cpp maps to it.
+struct mmc_buffer_transfer {
+	void*		buffer;			// kernel virtual address
+	uint32_t	block_size;		// bytes per block, 1..2048
+	uint32_t	block_count;	// 1..511
+	bool		is_write;
+};
+
+
 #define DW_MMC_DRIVER_MODULE_NAME "busses/mmc/dw_mmc/driver_v1"
 
 
@@ -294,7 +306,8 @@ public:
 			status_t			ExecuteBufferCommand(uint8_t command,
 									uint32_t argument, uint32_t* response,
 									const mmc_buffer_transfer* transfer);
-			void				SetSdioIrqSemaphore(sem_id semaphore);
+			void				SetSdioInterruptHandler(
+									void (*handler)(void* data), void* data);
 			void				EnableSdioIrq(bool enable);
 			status_t			PowerCycle();
 
@@ -382,7 +395,8 @@ private:
 			int32				fTraceIo;
 
 			sem_id				fScanSemaphore;
-			sem_id				fSdioIrqSemaphore;
+			void				(*fSdioInterruptHandler)(void* data);
+			void*				fSdioInterruptData;
 			bool				fSdioIrqEnabled;
 			int32				fSdioIrqCount;
 			int32				fUnhandledCount;

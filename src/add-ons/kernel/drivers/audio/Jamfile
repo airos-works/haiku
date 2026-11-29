@@ -14,3 +14,8 @@ SubInclude HAIKU_TOP src add-ons kernel drivers audio rk3588 ;
 SubInclude HAIKU_TOP src add-ons kernel drivers audio sb16 ;
 SubInclude HAIKU_TOP src add-ons kernel drivers audio usb ;
 SubInclude HAIKU_TOP src add-ons kernel drivers audio virtio ;
+
+if $(TARGET_ARCH) = riscv64 {
+	# StarFive JH7110 PWM-DAC and HDMI audio (from Beacon-OS)
+	SubInclude HAIKU_TOP src add-ons kernel drivers audio pwmdac_jh7110 ;
+}

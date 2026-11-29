@@ -567,32 +567,49 @@ dw_mmc_set_card_type(void* controller, card_type type)
 
 
 static status_t
-dw_mmc_execute_buffer_command(void* controller, uint8_t command,
-	uint32_t argument, uint32_t* result, const mmc_buffer_transfer* data)
+dw_mmc_read_extended_csd(void* controller, uint8_t data[512])
 {
-	return ((DwMmcHost*)controller)->ExecuteBufferCommand(command, argument,
-		result, data);
-}
-
-
-static void
-dw_mmc_set_sdio_irq_semaphore(void* controller, sem_id semaphore)
-{
-	((DwMmcHost*)controller)->SetSdioIrqSemaphore(semaphore);
-}
-
-
-static void
-dw_mmc_enable_sdio_irq(void* controller, bool enable)
-{
-	((DwMmcHost*)controller)->EnableSdioIrq(enable);
+	mmc_buffer_transfer transfer = { data, 512, 1, false };
+	return ((DwMmcHost*)controller)->ExecuteBufferCommand(MMC_SEND_EXT_CSD, 0,
+		NULL, &transfer);
 }
 
 
 static status_t
-dw_mmc_power_cycle(void* controller)
+dw_mmc_switch_sd_function(void* controller, uint32_t argument,
+	uint8_t data[64])
 {
-	return ((DwMmcHost*)controller)->PowerCycle();
+	mmc_buffer_transfer transfer = { data, 64, 1, false };
+	return ((DwMmcHost*)controller)->ExecuteBufferCommand(SD_SWITCH_FUNCTION,
+		argument, NULL, &transfer);
+}
+
+
+/*!	CMD53. \a blockCount 0 is a byte mode transfer of \a blockSize bytes.
+*/
+static status_t
+dw_mmc_sdio_transfer(void* controller, uint32_t argument, bool write,
+	void* buffer, uint16_t blockSize, uint16_t blockCount, uint32_t* response)
+{
+	mmc_buffer_transfer transfer = { buffer, blockSize,
+		blockCount != 0 ? blockCount : 1u, write };
+	return ((DwMmcHost*)controller)->ExecuteBufferCommand(SD_IO_RW_EXTENDED,
+		argument, response, &transfer);
+}
+
+
+static void
+dw_mmc_set_sdio_interrupt_handler(void* controller,
+	void (*handler)(void* data), void* data)
+{
+	((DwMmcHost*)controller)->SetSdioInterruptHandler(handler, data);
+}
+
+
+static void
+dw_mmc_enable_sdio_interrupt(void* controller, bool enable)
+{
+	((DwMmcHost*)controller)->EnableSdioIrq(enable);
 }
 
 
@@ -614,11 +631,12 @@ mmc_bus_interface gDwMmcBusModule = {
 	.set_bus_width = dw_mmc_set_bus_width,
 	.terminate_bus = dw_mmc_terminate_bus,
 	.set_card_type = dw_mmc_set_card_type,
+	.read_extended_csd = dw_mmc_read_extended_csd,
+	.switch_sd_function = dw_mmc_switch_sd_function,
 
-	.execute_buffer_command = dw_mmc_execute_buffer_command,
-	.set_sdio_irq_semaphore = dw_mmc_set_sdio_irq_semaphore,
-	.enable_sdio_irq = dw_mmc_enable_sdio_irq,
-	.power_cycle = dw_mmc_power_cycle,
+	.sdio_transfer = dw_mmc_sdio_transfer,
+	.set_sdio_interrupt_handler = dw_mmc_set_sdio_interrupt_handler,
+	.enable_sdio_interrupt = dw_mmc_enable_sdio_interrupt,
 };
 
 

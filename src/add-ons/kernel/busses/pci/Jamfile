@@ -9,3 +9,8 @@ if $(TARGET_ARCH) = arm64 {
 	SubInclude HAIKU_TOP src add-ons kernel busses pci bcm2711 ;
 	SubInclude HAIKU_TOP src add-ons kernel busses pci qcom ;
 }
+
+if $(TARGET_ARCH) = riscv64 {
+	# StarFive JH7110 (from Beacon-OS)
+	SubInclude HAIKU_TOP src add-ons kernel busses pci starfive ;
+}
