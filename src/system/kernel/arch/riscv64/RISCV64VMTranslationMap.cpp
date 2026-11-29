@@ -290,6 +290,8 @@ RISCV64VMTranslationMap::Map(addr_t virtualAddress, phys_addr_t physicalAddress,
 		}
 	}
 
+	newPte.val |= pte_memory_attributes(memoryType);
+
 	pte->store(newPte);
 
 	// Note: We don't need to invalidate the TLB for this address, as previously
@@ -515,6 +517,9 @@ status_t RISCV64VMTranslationMap::Protect(addr_t base, addr_t top,
 				newPte.isWrite = (attributes & B_KERNEL_WRITE_AREA)   != 0;
 				newPte.isExec  = (attributes & B_KERNEL_EXECUTE_AREA) != 0;
 			}
+			// (an area's memory type is changed through here as well)
+			newPte.val = (newPte.val & ~pteTHeadMask)
+				| pte_memory_attributes(memoryType);
 
 			if (pte->compare_exchange_strong(oldPte, newPte))
 				break;

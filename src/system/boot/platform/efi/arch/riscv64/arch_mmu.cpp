@@ -190,6 +190,9 @@ Map(addr_t virtAdr, phys_addr_t physAdr, uint64 flags)
 		.ppn = physAdr / B_PAGE_SIZE,
 	};
 	newPte.val |= flags;
+	// T-Head memory attributes: RAM unless the caller mapped a device
+	if ((flags & pteTHeadMask) == 0)
+		newPte.val |= gKernelArgs.arch_args.pteMemoryAttributes;
 
 	pte->val = newPte.val;
 }
@@ -489,17 +492,19 @@ arch_mmu_generate_post_efi_page_tables(size_t memoryMapSize, efi_memory_descript
 
 	// Devices
 	TRACE("Devices:\n");
-	MapAddrRange(gKernelArgs.arch_args.clint, Pte {.isRead = true, .isWrite = true}.val);
-	MapAddrRange(gKernelArgs.arch_args.htif, Pte {.isRead = true, .isWrite = true}.val);
-	MapAddrRange(gKernelArgs.arch_args.plic, Pte {.isRead = true, .isWrite = true}.val);
+	// (T-Head: strongly ordered and not cached, where the CPU has the memory
+	// attribute bits)
+	const uint64 deviceFlags = Pte {.isRead = true, .isWrite = true}.val
+		| (gKernelArgs.arch_args.pteMemoryAttributes != 0 ? pteTHeadDevice : 0);
+	MapAddrRange(gKernelArgs.arch_args.clint, deviceFlags);
+	MapAddrRange(gKernelArgs.arch_args.htif, deviceFlags);
+	MapAddrRange(gKernelArgs.arch_args.plic, deviceFlags);
 
 	if (strcmp(gKernelArgs.arch_args.uart.kind, "") != 0) {
 		MapRange(gKernelArgs.arch_args.uart.regs.start,
 			gKernelArgs.arch_args.uart.regs.start,
-			gKernelArgs.arch_args.uart.regs.size,
-			Pte {.isRead = true, .isWrite = true}.val);
-		MapAddrRange(gKernelArgs.arch_args.uart.regs,
-			Pte {.isRead = true, .isWrite = true}.val);
+			gKernelArgs.arch_args.uart.regs.size, deviceFlags);
+		MapAddrRange(gKernelArgs.arch_args.uart.regs, deviceFlags);
 	}
 
 	sort_address_ranges(gKernelArgs.virtual_allocated_range,

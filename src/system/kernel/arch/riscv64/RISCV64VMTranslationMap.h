@@ -21,6 +21,30 @@ enum {
 };
 
 
+extern uint64 gPteMemoryAttributes;
+
+
+/*!	The T-Head memory attribute bits of a page table entry for memory of the
+	given type (B_UNCACHED_MEMORY, ...; 0 is ordinary RAM). Zero on CPUs
+	without them.
+*/
+static inline uint64
+pte_memory_attributes(uint32 memoryType)
+{
+	if (gPteMemoryAttributes == 0)
+		return 0;
+
+	switch (memoryType) {
+		case B_UNCACHED_MEMORY:
+			return pteTHeadDevice;
+		case B_WRITE_COMBINING_MEMORY:
+			return pteTHeadNotCached;
+		default:
+			return gPteMemoryAttributes;
+	}
+}
+
+
 struct RISCV64VMTranslationMap: public VMTranslationMap {
 								RISCV64VMTranslationMap(bool kernel,
 									phys_addr_t pageTable = 0);

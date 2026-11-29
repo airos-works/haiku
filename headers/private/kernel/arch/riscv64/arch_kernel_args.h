@@ -57,6 +57,11 @@ typedef struct {
 	// display engine is not cache coherent (StarFive JH7110). The kernel then
 	// flushes the boot frame buffer to RAM periodically. size 0 = unused.
 	addr_range	ccache;
+
+	// T-Head memory attributes in the page table entries (arch_cpu_defs.h):
+	// what the loader set in its mappings of RAM, and the kernel sets in its
+	// own. Zero on every other CPU.
+	uint64		pteMemoryAttributes;
 } _PACKED arch_kernel_args;
 
 #endif	/* KERNEL_ARCH_RISCV64_KERNEL_ARGS_H */

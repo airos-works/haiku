@@ -50,7 +50,7 @@ AddFilesToPackage add-ons kernel busses mmc :
 	bcm2711_emmc2@arm64
 	dw_mmc@riscv64
 	sdhci
-	sunxi_mmc@arm64
+	sunxi_mmc@arm64,riscv64
 	;
 AddFilesToPackage add-ons kernel busses pci :
 	<pci>designware@riscv64
@@ -455,7 +455,7 @@ AddBootModuleSymlinksToPackage
 	smbios@x86,x86_64
 	dw_mmc@riscv64
 	sdhci
-	sunxi_mmc@arm64
+	sunxi_mmc@arm64,riscv64
 	ufshci
 	usb
 	usb_disk

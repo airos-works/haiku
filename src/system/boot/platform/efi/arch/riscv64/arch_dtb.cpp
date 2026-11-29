@@ -16,6 +16,8 @@ extern "C" {
 #include <libfdt.h>
 }
 
+#include <platform/sbi/sbi_syscalls.h>
+
 #include "dtb.h"
 #include "efi_platform.h"
 
@@ -125,8 +127,10 @@ arch_handle_fdt(const void* fdt, int node)
 		return;
 	}
 
+	// (thead,c900-plic: the Allwinner D1's, which OpenSBI opens to S-mode)
 	if (dtb_has_fdt_string(compatible, compatibleLen, "riscv,plic0")
-		|| dtb_has_fdt_string(compatible, compatibleLen, "sifive,plic-1.0.0")) {
+		|| dtb_has_fdt_string(compatible, compatibleLen, "sifive,plic-1.0.0")
+		|| dtb_has_fdt_string(compatible, compatibleLen, "thead,c900-plic")) {
 		dtb_get_reg(fdt, node, 0, sPlic);
 		int propSize;
 		if (uint32* prop = (uint32*)fdt_getprop(fdt, node, "interrupts-extended", &propSize)) {
@@ -162,6 +166,21 @@ arch_dtb_set_kernel_args(void)
 	gKernelArgs.arch_args.htif  = {.start = 0, .size = 0};
 	gKernelArgs.arch_args.plic  = sPlic;
 	gKernelArgs.arch_args.clint = sClint;
+
+	// T-Head C906 and C910 (the Allwinner D1): when the firmware enabled the
+	// memory attribute extension, every page table entry of RAM needs its
+	// attribute bits, or the memory is not cached (arch_cpu_defs.h). As
+	// Linux tells them apart: T-Head's vendor ID with architecture and
+	// implementation ID 0, then MAEE in th.sxstatus, which only those have.
+	gKernelArgs.arch_args.pteMemoryAttributes = 0;
+	if (sbi_get_mvendorid().value == kTHeadVendorId
+		&& sbi_get_marchid().value == 0 && sbi_get_mimpid().value == 0) {
+		bool maee = (THeadSxstatus() & kTHeadSxstatusMaee) != 0;
+		dprintf("T-Head C9xx CPU, memory attribute extension %s\n",
+			maee ? "enabled" : "disabled");
+		if (maee)
+			gKernelArgs.arch_args.pteMemoryAttributes = pteTHeadMemory;
+	}
 
 	if (sNonCoherentDisplaySoC && sCcache.size != 0) {
 		gKernelArgs.arch_args.ccache = sCcache;
