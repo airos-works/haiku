@@ -46,7 +46,9 @@ serial_putc(char ch)
 		return;
 	}
 
-#ifdef DEBUG
+#if defined(DEBUG) || defined(__riscv)
+	// riscv64 (from Beacon-OS): always, U-Boot has no SERIAL_IO protocol and
+	// its console is the board's serial port
 	// If we don't have EFI serial_io, fallback to EFI stdio
 	if (sEFIAvailable) {
 		char16_t ucsBuffer[2];

@@ -183,6 +183,11 @@ depth_from_mode_info(efi_graphics_output_mode_information* info)
 }
 
 
+#ifdef __riscv
+extern "C" void beacon_flush_display_range(addr_t start, size_t size);
+#endif
+
+
 extern "C" status_t
 platform_init_video(void)
 {
@@ -282,6 +287,13 @@ platform_init_video(void)
 }
 
 
+// Added to the GOP frame buffer address handed to the kernel and used for
+// drawing, on SoCs whose display controller does not see the CPU caches and
+// that have an uncached alias of the memory (riscv64: the StarFive JH7110,
+// arch_dtb.cpp). From Beacon-OS, after RenkuOS (PR #490, atomozero), MIT.
+uint64_t gFrameBufferAliasOffset = 0;
+
+
 /*!	Sets the graphics mode the kernel will use and describes its frame
 	buffer in the kernel args. Without it (debug output instead of the boot
 	splash) the kernel has no frame buffer address for on-screen output.
@@ -300,7 +312,7 @@ video_set_kernel_frame_buffer(void)
 	console_control_apple(true);
 	sGraphicsOutput->SetMode(sGraphicsOutput, sGraphicsMode);
 	gKernelArgs.frame_buffer.physical_buffer.start =
-		sGraphicsOutput->Mode->FrameBufferBase;
+		sGraphicsOutput->Mode->FrameBufferBase + gFrameBufferAliasOffset;
 	gKernelArgs.frame_buffer.physical_buffer.size =
 		sGraphicsOutput->Mode->FrameBufferSize;
 	gKernelArgs.frame_buffer.width = sGraphicsOutput->Mode->Info->HorizontalResolution;
@@ -316,8 +328,25 @@ video_set_kernel_frame_buffer(void)
 extern "C" void
 platform_switch_to_logo(void)
 {
-	if (video_set_kernel_frame_buffer())
-		video_display_splash(gKernelArgs.frame_buffer.physical_buffer.start);
+	if (!video_set_kernel_frame_buffer())
+		return;
+
+#ifdef __riscv
+	if (gFrameBufferAliasOffset != 0) {
+		// From Beacon-OS (JH7110): the firmware drew through the cached
+		// view of the frame buffer, so no dirty cache lines may linger over
+		// it once we draw through the uncached alias. And the firmware
+		// powers the display off at ExitBootServices, which arch_start
+		// undoes: the splash is prepared here and drawn once, after the
+		// display is back (arch_start.cpp), rather than blanked for
+		// seconds and shown twice.
+		beacon_flush_display_range(
+			gKernelArgs.frame_buffer.physical_buffer.start,
+			gKernelArgs.frame_buffer.physical_buffer.size);
+		video_set_splash_deferred(true);
+	}
+#endif
+	video_display_splash(gKernelArgs.frame_buffer.physical_buffer.start);
 }
 
 

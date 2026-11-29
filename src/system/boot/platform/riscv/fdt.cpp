@@ -169,8 +169,8 @@ HandleFdt(const void* fdt, int node, uint32 addressCells, uint32 sizeCells,
 		gFwCfgRegs = (FwCfgRegs *volatile)
 			fdt64_ld((const fdt64_t*)fdt_getprop(fdt, node, "reg", NULL));
 	} else if (HasFdtString(compatible, compatibleLen, "simple-framebuffer")) {
-		gFramebuf.colors = (uint32*)fdt64_to_cpu(
-			fdt64_ld((const fdt64_t*)fdt_getprop(fdt, node, "reg", NULL)));
+		gFramebuf.colors = (uint32*)fdt64_ld(
+			(const fdt64_t*)fdt_getprop(fdt, node, "reg", NULL));
 		gFramebuf.stride = fdt32_to_cpu(
 			*(uint32*)fdt_getprop(fdt, node, "stride", NULL)) / 4;
 		gFramebuf.width = fdt32_to_cpu(

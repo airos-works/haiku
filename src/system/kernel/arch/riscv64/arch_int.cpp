@@ -28,6 +28,43 @@
 #include <algorithm>
 
 
+// Beacon: the U74 (JH7110) may cache a "not mapped" translation. Haiku does
+// not flush the TLB when an invalid PTE becomes valid, so a CPU can fault on
+// a page that is mapped (seen on a fresh kernel stack, rv39). Like Linux's
+// spurious-fault handling: if the active page table permits the access,
+// flush that one entry and retry instead of faulting.
+static bool
+beacon_spurious_page_fault(uint64 address, uint64 cause, bool userMode)
+{
+	SatpReg satp{.val = Satp()};
+	if (satp.mode == 0)
+		return false;
+	Pte* table = (Pte*)VirtFromPhys((phys_addr_t)satp.ppn * B_PAGE_SIZE);
+	for (int level = 2; level >= 0; level--) {
+		Pte pte = table[VirtAdrPte(address, level)];
+		if (!pte.isValid)
+			return false;
+		if (pte.isRead || pte.isWrite || pte.isExec) {
+			// leaf
+			if (!pte.isAccessed)
+				return false;
+			if (userMode && !pte.isUser)
+				return false;
+			if (cause == causeStorePageFault && (!pte.isWrite || !pte.isDirty))
+				return false;
+			if (cause == causeLoadPageFault && !pte.isRead)
+				return false;
+			if (cause == causeExecPageFault && !pte.isExec)
+				return false;
+			FlushTlbPage(address);
+			return true;
+		}
+		table = (Pte*)VirtFromPhys((phys_addr_t)pte.ppn * B_PAGE_SIZE);
+	}
+	return false;
+}
+
+
 extern uint32 gPlatform;
 
 
@@ -90,9 +127,36 @@ AfterInterrupt()
 }
 
 
+extern "C" void SVec();
+extern "C" void SVecRet();
+extern "C" void SVecU();
+extern "C" void SVecURet();
+
+
+/*!	A fault taken while SVec or SVecU push the trap frame cannot be recovered:
+	the nested trap has overwritten sepc, scause, stval and sstatus of the trap
+	being entered, so the outer frame records the nested fault instead.
+*/
+static void
+CheckTrapEntryFault(iframe* frame)
+{
+	addr_t pc = frame->epc;
+	if ((pc >= (addr_t)&SVec && pc < (addr_t)&SVecRet)
+		|| (pc >= (addr_t)&SVecU && pc < (addr_t)&SVecURet)) {
+		panic("fault in the trap entry code: cause %" B_PRIu64 ", tval %#"
+			B_PRIx64 ", epc %#" B_PRIx64 ", sp %#" B_PRIx64 "; the trap being "
+			"entered is lost", frame->cause, frame->tval, frame->epc,
+			frame->sp);
+	}
+}
+
+
 extern "C" void
 STrap(iframe* frame)
 {
+	if (frame->cause < 16)
+		CheckTrapEntryFault(frame);
+
 	switch (frame->cause) {
 		case causeExecPageFault:
 		case causeLoadPageFault:
@@ -173,6 +237,17 @@ STrap(iframe* frame)
 		case causeLoadPageFault:
 		case causeStorePageFault: {
 			uint64 stval = Stval();
+
+			if (beacon_spurious_page_fault(stval, frame->cause,
+					SstatusReg{.val = frame->status}.spp == modeU)) {
+				static int32 sSpuriousFaults = 0;
+				if (atomic_add(&sSpuriousFaults, 1) < 8) {
+					dprintf("beacon: spurious page fault at %#" B_PRIx64
+						" (ip %#" B_PRIx64 "), TLB entry flushed\n", stval,
+						(uint64)frame->epc);
+				}
+				return;
+			}
 
 			if (debug_debugger_running()) {
 				Thread* thread = thread_get_current_thread();
@@ -298,8 +373,10 @@ arch_int_init(kernel_args* args)
 	for (uint32 i = 0; i < args->num_cpus; i++)
 		sPlicContexts[i] = args->arch_args.plicContexts[i];
 
-	// TODO: read from FDT
-	reserve_io_interrupt_vectors(128, 0, INTERRUPT_TYPE_IRQ);
+	// TODO: read riscv,ndev from FDT.
+	// Beacon: reserve the PLIC architectural maximum (1024 sources) instead
+	// of 128; the JH7110 has 136 and its PCIe/USB/MMC IRQs sit above 128.
+	reserve_io_interrupt_vectors(1024, 0, INTERRUPT_TYPE_IRQ);
 
 	for (uint32 i = 0; i < args->num_cpus; i++)
 		gPlicRegs->contexts[sPlicContexts[i]].priorityThreshold = 0;

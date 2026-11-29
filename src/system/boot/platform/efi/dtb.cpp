@@ -75,7 +75,12 @@ const struct supported_uarts {
 } kSupportedUarts[] = {
 	{ "ns16550a", UART_KIND_8250, &get_uart<DebugUART8250> },
 	{ "ns16550", UART_KIND_8250, &get_uart<DebugUART8250> },
+#if defined(__riscv)
+	// Beacon: DW UART has 4-byte register spacing (generic 8250 is byte-spaced on riscv)
+	{ "snps,dw-apb-uart", UART_KIND_8250_DW, &get_uart<DebugUART8250DW> },
+#else
 	{ "snps,dw-apb-uart", UART_KIND_8250, &get_uart<DebugUART8250> },
+#endif
 #if defined(__riscv)
 	{ "sifive,uart0", UART_KIND_SIFIVE, &get_uart<ArchUARTSifive> },
 #elif defined(__ARM__)
@@ -400,6 +405,38 @@ dtb_has_fdt_string(const char* prop, int size, const char* pattern)
 		prop += curLen + 1;
 	}
 	return false;
+}
+
+
+bool dtb_get_reg(const void* fdt, int node, size_t idx, addr_range& range);
+
+// Beacon: firmware regions the kernel must never touch. U-Boot normally
+// carves these out of the EFI memory map itself, but the VisionFive 2 Lite
+// SDK U-Boot reports the OpenSBI region as EfiBootServicesData.
+void
+dtb_get_reserved_memory(void (*callback)(uint64 start, uint64 size))
+{
+	if (sDtbTable == NULL)
+		return;
+
+	int count = fdt_num_mem_rsv(sDtbTable);
+	for (int i = 0; i < count; i++) {
+		uint64_t address, size;
+		if (fdt_get_mem_rsv(sDtbTable, i, &address, &size) == 0 && size != 0)
+			callback(address, size);
+	}
+
+	int parent = fdt_path_offset(sDtbTable, "/reserved-memory");
+	if (parent < 0)
+		return;
+	int node;
+	fdt_for_each_subnode(node, sDtbTable, parent) {
+		addr_range range;
+		for (size_t i = 0; dtb_get_reg(sDtbTable, node, i, range); i++) {
+			if (range.size != 0)
+				callback(range.start, range.size);
+		}
+	}
 }
 
 
