@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: (GPL-2.0+ or MIT)
+/*
+ * ClockworkPi uConsole with the R-01 core module (Allwinner D1), for the
+ * U-Boot that starts air/OS (build-u-boot.sh). The uConsole's main board
+ * carries the core module as the ClockworkPi v3.14 board of the DevTerm
+ * does: PMIC, SD card, Wi-Fi/Bluetooth module and USB are the same. Its
+ * display (a 720x1280 DSI panel) and backlight are not described: neither
+ * U-Boot nor air/OS drives them yet.
+ */
+
+#include "sun20i-d1-clockworkpi-v3.14.dts"
+
+/ {
+	model = "Clockwork uConsole (R-01)";
+	compatible = "clockwork,r-01-uconsole",
+		     "clockwork,r-01-clockworkpi-v3.14",
+		     "allwinner,sun20i-d1";
+
+	/*
+	 * The D1's internal 1.8 V regulator, which supplies port G (the Wi-Fi
+	 * module's pins). Linux describes it in the system controller node; the
+	 * SoC description of the U-Boot tree this is built in has no such node.
+	 */
+	reg_ldoa: ldoa {
+		compatible = "regulator-fixed";
+		regulator-name = "ldoa";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		vin-supply = <&reg_vcc_3v3>;
+	};
+
+	soc {
+		/*
+		 * The C906's core local interrupt controller. Linux leaves it out
+		 * (it takes the SoC's own timer); with it OpenSBI has a timer and
+		 * serves the SBI timer extension, which is what air/OS uses.
+		 */
+		clint: clint@14000000 {
+			compatible = "allwinner,sun20i-d1-clint",
+				     "thead,c900-clint";
+			reg = <0x14000000 0xc000>;
+			interrupts-extended = <&cpu0_intc 3>, <&cpu0_intc 7>;
+		};
+	};
+};

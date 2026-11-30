@@ -12,6 +12,15 @@
 #   Pi 4 + 5   jam -q @airos-rpi4 airos-rpi-image         -> airos-rpi4.img
 #              SD card image (FAT boot partition + BFS) that boots directly,
 #              one image for the Raspberry Pi 4, 400, CM4, 5, 500 and CM5
+#   RISC-V     jam -q @airos-riscv64                      -> haiku-airos-riscv64.mmc
+#              then tools/riscv64/build-sd-image.sh haiku-airos-riscv64.mmc
+#              airos-riscv64.img: SD card image (ESP, BFS) for RISC-V boards
+#              whose firmware offers UEFI, with the boot chain of the
+#              ClockworkPi uConsole and DevTerm R-01 (Allwinner D1) ahead of
+#              the first partition; building that boot chain needs a
+#              riscv64-linux-gnu cross compiler (tools/riscv64/d1). Built
+#              and smoke-tested by CI but not published: it is still to be
+#              tried on the R-01 (docs/riscv64/README.md)
 #   Cubie A7S  jam -q @airos-cubie                        -> haiku-airos-cubie.image
 #              then tools/cubie-a7s/build-sd-image.sh haiku-airos-cubie.image
 #              airos-cubie.img: SD card image (Radxa's boot chain, the air/OS
@@ -130,11 +139,13 @@ DefineBuildProfile nightly-airos-x86_64 : anyboot-image : "airos-x86_64.iso" ;
 DefineBuildProfile airos-arm64 : anyboot-image : "airos-arm64.iso" ;
 DefineBuildProfile airos-rpi4 : image : "haiku-airos-rpi4.image" ;
 DefineBuildProfile airos-cubie : image : "haiku-airos-cubie.image" ;
+DefineBuildProfile airos-riscv64 : haiku-mmc-image : "haiku-airos-riscv64.image" ;
 
 AIROS_X86_64 = ;
 AIROS_ROCK5 = ;
 AIROS_RPI4 = ;
 AIROS_CUBIE = ;
+AIROS_RISCV64 = ;
 switch $(HAIKU_BUILD_PROFILE) {
 	case nightly-airos-x86_64 : {
 		AIROS_X86_64 = 1 ;
@@ -187,6 +198,16 @@ switch $(HAIKU_BUILD_PROFILE) {
 		# the flags they were compiled with, so a changed profile needs a
 		# clean build.
 		SetCPUProfile arm64 : rpi4 ;
+	}
+	case airos-riscv64 : {
+		# The system as the tree builds it for riscv64, with HaikuPorts'
+		# riscv64 packages: none of the applications CI builds for x86_64
+		# and arm64 exist for it yet.
+		AIROS_RISCV64 = 1 ;
+		HAIKU_IMAGE_SIZE = $(AIROS_CI_IMAGE_SIZE:E=1536) ;
+		# the SD card image jam makes of the BFS image and the loader
+		# (build/jam/images/MMCImage)
+		HAIKU_MMC_NAME = haiku-airos-riscv64.mmc ;
 	}
 	case airos-cubie : {
 		AIROS_CUBIE = 1 ;
@@ -539,6 +560,16 @@ rule UserBuildConfigRulePreImage
 			<airos-rpi4>rpi-time-sync ;
 		SEARCH on $(bootscript) = $(rpi) ;
 		AddFilesToHaikuImage home config settings boot : $(bootscript) ;
+	}
+
+	if $(AIROS_RISCV64) {
+		# The SD card starts the system as it is: an installed system's
+		# locale, straight to the desktop (as the Pi's and the Cubie's).
+		local rpi = [ FDirName $(HAIKU_TOP) data boot rpi ] ;
+		local localeSettings = "<airos-riscv64>Locale settings"
+			<airos-riscv64>RTC_time_settings ;
+		SEARCH on $(localeSettings) = $(rpi) ;
+		AddFilesToHaikuImage home config settings : $(localeSettings) ;
 	}
 
 	if $(AIROS_CUBIE) {
