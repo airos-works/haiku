@@ -22,10 +22,12 @@
 static const bigtime_t kNetworkUpdateInterval = 1000000;
 	// Update network availability every second
 
-// Beacon: a link change (IFF_LINK) usually arrives while DHCP is still
-// running (IFF_CONFIGURING), and on the Orange Pi RV's Wi-Fi no later
+// From Beacon-OS: a link change (IFF_LINK) usually arrives while DHCP is
+// still running (IFF_CONFIGURING), and on the Orange Pi RV's Wi-Fi no later
 // notification made the network count as available, so "network_available"
-// jobs (time sync, time zone setup) never ran. Re-check every 5 seconds.
+// jobs (time sync, time zone setup) never ran. While the network is not
+// available it is checked again every 5 seconds; once it is, the timer
+// stops (a connected, idle machine is not woken for it).
 static const uint32 kMsgRecheckNetwork = 'nwRc';
 static const bigtime_t kRecheckInterval = 5000000;
 
@@ -55,9 +57,6 @@ NetworkWatcher::NetworkWatcher()
 
 		start_watching_network(B_WATCH_NETWORK_INTERFACE_CHANGES
 			| B_WATCH_NETWORK_LINK_CHANGES, this);
-		BMessage recheck(kMsgRecheckNetwork);
-		fRecheckRunner = new BMessageRunner(BMessenger(this), &recheck,
-			kRecheckInterval);
 		be_app->Unlock();
 	}
 }
@@ -173,10 +172,23 @@ void
 NetworkWatcher::UpdateAvailability()
 {
 	bool isAvailable = NetworkAvailable(true);
+	// (the application's thread gets here, and so does the thread that adds
+	// the first listener)
+	BAutolock lock(sLocker);
+
+	// the periodic check, only while there is no network
+	if (isAvailable) {
+		delete fRecheckRunner;
+		fRecheckRunner = NULL;
+	} else if (fRecheckRunner == NULL) {
+		BMessage recheck(kMsgRecheckNetwork);
+		fRecheckRunner = new BMessageRunner(BMessenger(this), &recheck,
+			kRecheckInterval);
+	}
+
 	if (isAvailable != fAvailable) {
 		fAvailable = isAvailable;
 
-		BAutolock lock(sLocker);
 		for (int32 i = 0; i < fListeners.CountItems(); i++) {
 			fListeners.ItemAt(i)->NetworkAvailabilityChanged(fAvailable);
 		}

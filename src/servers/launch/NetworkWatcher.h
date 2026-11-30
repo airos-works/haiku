@@ -45,7 +45,8 @@ protected:
 								fListeners;
 			bool				fAvailable;
 			BMessageRunner*		fRecheckRunner;
-				// Beacon: periodic re-check (see NetworkWatcher.cpp)
+				// checks again while there is no network
+				// (NetworkWatcher.cpp)
 };
 
 
