@@ -441,6 +441,23 @@ usb_disk_operation_interrupt(device_lun* lun, uint8* operation,
 }
 
 
+/*!	Whether the last command was refused in a way a CD drive does routinely:
+	cdda's CD-TEXT read on a disc without CD-TEXT, file system probes reading
+	an audio track, libdvdcss probing a DVD. Mounting one audio CD logged
+	dozens of these.
+*/
+static bool
+usb_disk_routine_refusal(device_lun *lun)
+{
+	if (lun->device_type != B_CD || !lun->last_sense_valid)
+		return false;
+	uint8 key = lun->last_sense[2] & 0x0f;
+	return key == SCSI_SENSE_KEY_ILLEGAL_REQUEST
+		|| key == SCSI_SENSE_KEY_NOT_READY
+		|| key == SCSI_SENSE_KEY_UNIT_ATTENTION;
+}
+
+
 status_t
 usb_disk_operation_bulk(device_lun* lun, uint8* operation, size_t operationLength,
 	const transfer_data& data, size_t* dataLength, bool directionIn, err_act* _action)
@@ -572,12 +589,17 @@ usb_disk_operation_bulk(device_lun* lun, uint8* operation, size_t operationLengt
 					return B_ERROR;
 
 				// the operation is complete but has failed at the SCSI level
-				if (operation[0] != SCSI_TEST_UNIT_READY_6) {
+				result = usb_disk_request_sense(lun, _action);
+
+				// Logged once the sense data is in, so that refusals a raw
+				// command's caller gets as sense data, and those a CD drive
+				// gives routinely, stay out of the log.
+				if (operation[0] != SCSI_TEST_UNIT_READY_6
+					&& !device->pass_through
+					&& !usb_disk_routine_refusal(lun)) {
 					TRACE_ALWAYS("operation %#" B_PRIx8
 						" failed at the SCSI level\n", operation[0]);
 				}
-
-				result = usb_disk_request_sense(lun, _action);
 				return result == B_OK ? B_ERROR : result;
 			}
 		}
@@ -835,10 +857,13 @@ usb_disk_request_sense(device_lun* lun, err_act* _action)
 	scsi_get_sense_asc_info(code, &label, &action, &status);
 
 	if (parameter.sense_key > SCSI_SENSE_KEY_NOT_READY
-		&& parameter.sense_key != SCSI_SENSE_KEY_UNIT_ATTENTION) {
-		TRACE_ALWAYS("request_sense: key: 0x%02x; asc: 0x%02x; ascq: 0x%02x; %s\n",
-			parameter.sense_key, parameter.additional_sense_code,
-			parameter.additional_sense_code_qualifier, label ? label : "(unknown)");
+		&& parameter.sense_key != SCSI_SENSE_KEY_UNIT_ATTENTION
+		&& !lun->device->pass_through && !usb_disk_routine_refusal(lun)) {
+		TRACE_ALWAYS("request_sense: key: 0x%02x; asc: 0x%02x; ascq: "
+			"0x%02x; %s\n", parameter.sense_key,
+			parameter.additional_sense_code,
+			parameter.additional_sense_code_qualifier,
+			label ? label : "(unknown)");
 	}
 
 	if ((parameter.additional_sense_code == 0 && parameter.additional_sense_code_qualifier == 0)
