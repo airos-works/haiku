@@ -184,6 +184,7 @@ DESKBAR_DESKTOP_APPLETS =
 SYSTEM_PREFERENCES = [ FFilterByBuildFeatures
 	Appearance
 	Backgrounds
+	CloudStorage
 	<preference>Deskbar
 	FileTypes
 	Input
@@ -243,6 +244,7 @@ rule HaikuImageGetPrivateSystemLibs
 SYSTEM_SERVERS = [ FFilterByBuildFeatures
 	accessibility_server
 	app_server
+	cloud_storage_server
 	debug_server
 	dns_resolver_server
 	input_server

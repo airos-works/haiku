@@ -1,0 +1,9 @@
+SubDir HAIKU_TOP src tests servers cloud_storage ;
+
+UsePrivateHeaders shared ;
+
+# Cloud Storage as an image has it: rclone runs, the server drives it, an
+# account syncs both ways (airos-ci runs it in every image its smoke test
+# boots, tools/airos/ci/guest-tests)
+SimpleTest cloud_storage_test : cloud_storage_test.cpp
+	: be shared network [ TargetLibstdc++ ] ;

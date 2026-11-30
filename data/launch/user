@@ -65,6 +65,18 @@ target desktop {
 		no_safemode
 	}
 
+	# air/OS: Cloud Storage's server, which keeps folders in sync with the
+	# user's cloud storage accounts (docs/airos/CLOUD-STORAGE.md), when
+	# there is an account and the preferences say "Start syncing at login".
+	# Not named after the signature, as the screen reader's job above: the
+	# preferences start the server by its signature at any time.
+	job cloud-storage-autostart {
+		launch /system/servers/cloud_storage_server
+		if setting ~/config/settings/CloudStorage/settings launch
+		on initial_volumes_mounted
+		no_safemode
+	}
+
 	job user-bootscript {
 		launch /bin/sh ~/config/settings/boot/UserBootscript
 	}

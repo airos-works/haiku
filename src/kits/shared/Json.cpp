@@ -354,6 +354,7 @@ BJson::NextNonWhitespaceChar(JsonParseContext& jsonParseContext, char* c)
 			case 0x0d: // cr
 				jsonParseContext.IncrementLineNumber();
 			case ' ': // space
+			case 0x09: // tab
 					// swallow whitespace as it is not syntactically
 					// significant.
 				break;
