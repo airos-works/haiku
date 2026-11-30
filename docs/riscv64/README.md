@@ -134,6 +134,17 @@ to the Haiku boot loader!", "T-Head C9xx CPU, memory attribute extension
 enabled", the kernel's messages, `sunxi_mmc: SMHC0 ...`, the boot volume
 mounted, and then the user land starting without a screen.
 
+## Known issues
+
+- Beacon-OS reports that the JPEG translator crashes on riscv64
+  (`JPEGTranslator::Decompress`; Tracker died with a JPEG desktop
+  background) and ships BMP wallpapers for that reason. Not looked into
+  here; the image's own desktop background is drawn correctly in QEMU.
+- Beacon-OS' notes on its boards (`docs/beacon/FINDINGS.md` in its
+  repository) list more that applies to the JH7110 drivers taken from it:
+  no 50 MHz SDIO on `dw_mmc` without sample-phase tuning, the VisionFive 2
+  Lite's SDIO card interrupt (it polls), and a restart that hangs.
+
 ## Other boards
 
 - **StarFive JH7110** (Orange Pi RV, VisionFive 2, VisionFive 2 Lite): see
