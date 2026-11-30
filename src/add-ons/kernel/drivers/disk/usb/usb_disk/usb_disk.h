@@ -97,6 +97,8 @@ struct device_lun_s {
 	bool			write_protected;
 	bool			card_slot;
 	bool			ejected;
+	status_t		last_media_status;
+		// the last B_GET_MEDIA_STATUS result
 
 	char			vendor_name[8];
 	char			product_name[16];
