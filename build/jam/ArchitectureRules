@@ -332,7 +332,10 @@ rule KernelArchitectureSetup architecture
 			HAIKU_KERNEL_PLATFORM ?= efi ;
 			HAIKU_BOOT_TARGETS += efi riscv ;
 
-			HAIKU_BOOT_SDIMAGE_BEGIN = 2 ; # KiB
+			# Room ahead of the EFI system partition for a board's boot
+			# chain: the Allwinner D1's boot ROM reads its first stage from
+			# 8 KiB or 128 KiB (tools/riscv64/build-sd-image.sh).
+			HAIKU_BOOT_SDIMAGE_BEGIN = 4096 ; # KiB
 
 			HAIKU_BOOT_FLOPPY_IMAGE_SIZE = 1440 ;
 			# offset in floppy image (>= sizeof(haiku_loader))

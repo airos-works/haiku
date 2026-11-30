@@ -17,6 +17,7 @@
 #include <arch_thread_types.h>
 #include <arch/debug.h>
 #include <util/AutoLock.h>
+#include <platform/sbi/sbi_syscalls.h>
 #include <Htif.h>
 #include <Plic.h>
 #include <Clint.h>
@@ -25,6 +26,46 @@
 #include "RISCV64VMTranslationMap.h"
 
 #include <algorithm>
+
+
+// Beacon: the U74 (JH7110) may cache a "not mapped" translation. Haiku does
+// not flush the TLB when an invalid PTE becomes valid, so a CPU can fault on
+// a page that is mapped (seen on a fresh kernel stack, rv39). Like Linux's
+// spurious-fault handling: if the active page table permits the access,
+// flush that one entry and retry instead of faulting.
+static bool
+beacon_spurious_page_fault(uint64 address, uint64 cause, bool userMode)
+{
+	SatpReg satp{.val = Satp()};
+	if (satp.mode == 0)
+		return false;
+	Pte* table = (Pte*)VirtFromPhys((phys_addr_t)satp.ppn * B_PAGE_SIZE);
+	for (int level = 2; level >= 0; level--) {
+		Pte pte = table[VirtAdrPte(address, level)];
+		if (!pte.isValid)
+			return false;
+		if (pte.isRead || pte.isWrite || pte.isExec) {
+			// leaf
+			if (!pte.isAccessed)
+				return false;
+			if (userMode && !pte.isUser)
+				return false;
+			if (cause == causeStorePageFault && (!pte.isWrite || !pte.isDirty))
+				return false;
+			if (cause == causeLoadPageFault && !pte.isRead)
+				return false;
+			if (cause == causeExecPageFault && !pte.isExec)
+				return false;
+			FlushTlbPage(address);
+			return true;
+		}
+		table = (Pte*)VirtFromPhys((phys_addr_t)pte.ppn * B_PAGE_SIZE);
+	}
+	return false;
+}
+
+
+extern uint32 gPlatform;
 
 
 static uint32 sPlicContexts[SMP_MAX_CPUS];
@@ -86,59 +127,55 @@ AfterInterrupt()
 }
 
 
-static bool
-SetAccessedFlags(addr_t addr, bool isWrite)
+extern "C" void SVec();
+extern "C" void SVecRet();
+extern "C" void SVecU();
+extern "C" void SVecURet();
+
+
+/*!	A fault taken while SVec or SVecU push the trap frame cannot be recovered:
+	the nested trap has overwritten sepc, scause, stval and sstatus of the trap
+	being entered, so the outer frame records the nested fault instead.
+*/
+static void
+CheckTrapEntryFault(iframe* frame)
 {
-	VMAddressSpacePutter addressSpace;
-	if (IS_KERNEL_ADDRESS(addr))
-		addressSpace.SetTo(VMAddressSpace::GetKernel());
-	else if (IS_USER_ADDRESS(addr))
-		addressSpace.SetTo(VMAddressSpace::GetCurrent());
-
-	if(!addressSpace.IsSet())
-		return false;
-
-	RISCV64VMTranslationMap* map
-		= (RISCV64VMTranslationMap*)addressSpace->TranslationMap();
-
-	phys_addr_t physAdr;
-	uint32 pageFlags;
-	map->QueryInterrupt(addr, &physAdr, &pageFlags);
-
-	if ((PAGE_PRESENT & pageFlags) == 0)
-		return false;
-
-	if (isWrite) {
-		if (
-			((B_WRITE_AREA | B_KERNEL_WRITE_AREA) & pageFlags) != 0
-			&& ((PAGE_ACCESSED | PAGE_MODIFIED) & pageFlags)
-				!= (PAGE_ACCESSED | PAGE_MODIFIED)
-		) {
-			map->SetFlags(addr, PAGE_ACCESSED | PAGE_MODIFIED);
-			return true;
-		}
-	} else {
-		if (
-			((B_READ_AREA | B_KERNEL_READ_AREA) & pageFlags) != 0
-			&& (PAGE_ACCESSED & pageFlags) == 0
-		) {
-			map->SetFlags(addr, PAGE_ACCESSED);
-			return true;
-		}
+	addr_t pc = frame->epc;
+	if ((pc >= (addr_t)&SVec && pc < (addr_t)&SVecRet)
+		|| (pc >= (addr_t)&SVecU && pc < (addr_t)&SVecURet)) {
+		panic("fault in the trap entry code: cause %" B_PRIu64 ", tval %#"
+			B_PRIx64 ", epc %#" B_PRIx64 ", sp %#" B_PRIx64 "; the trap being "
+			"entered is lost", frame->cause, frame->tval, frame->epc,
+			frame->sp);
 	}
-	return false;
 }
 
 
 extern "C" void
 STrap(iframe* frame)
 {
+	if (frame->cause < 16)
+		CheckTrapEntryFault(frame);
+
 	switch (frame->cause) {
 		case causeExecPageFault:
 		case causeLoadPageFault:
 		case causeStorePageFault: {
-			if (SetAccessedFlags(Stval(), frame->cause == causeStorePageFault))
-				return;
+			addr_t addr = Stval();
+
+			VMAddressSpacePutter addressSpace;
+			if (IS_KERNEL_ADDRESS(addr))
+				addressSpace.SetTo(VMAddressSpace::GetKernel());
+			else if (IS_USER_ADDRESS(addr))
+				addressSpace.SetTo(VMAddressSpace::GetCurrent());
+
+			if (addressSpace.IsSet()) {
+				RISCV64VMTranslationMap* map
+						= (RISCV64VMTranslationMap*)addressSpace->TranslationMap();
+
+				if (map->SetAccessedFlags(addr, frame->cause, SstatusReg{.val = frame->status}))
+					return;
+			}
 		}
 	}
 
@@ -200,6 +237,17 @@ STrap(iframe* frame)
 		case causeLoadPageFault:
 		case causeStorePageFault: {
 			uint64 stval = Stval();
+
+			if (beacon_spurious_page_fault(stval, frame->cause,
+					SstatusReg{.val = frame->status}.spp == modeU)) {
+				static int32 sSpuriousFaults = 0;
+				if (atomic_add(&sSpuriousFaults, 1) < 8) {
+					dprintf("beacon: spurious page fault at %#" B_PRIx64
+						" (ip %#" B_PRIx64 "), TLB entry flushed\n", stval,
+						(uint64)frame->epc);
+				}
+				return;
+			}
 
 			if (debug_debugger_running()) {
 				Thread* thread = thread_get_current_thread();
@@ -264,6 +312,9 @@ STrap(iframe* frame)
 		}
 		case causeInterrupt + sTimerInt: {
 			ClearBitsSie(1 << sTimerInt);
+			if (gPlatform == kPlatformSbi)
+				sbi_set_timer(UINT64_MAX);
+
 			// dprintf("sTimerInt(%" B_PRId32 ")\n", smp_get_current_cpu());
 			timer_interrupt();
 			AfterInterrupt();
@@ -322,8 +373,10 @@ arch_int_init(kernel_args* args)
 	for (uint32 i = 0; i < args->num_cpus; i++)
 		sPlicContexts[i] = args->arch_args.plicContexts[i];
 
-	// TODO: read from FDT
-	reserve_io_interrupt_vectors(128, 0, INTERRUPT_TYPE_IRQ);
+	// TODO: read riscv,ndev from FDT.
+	// Beacon: reserve the PLIC architectural maximum (1024 sources) instead
+	// of 128; the JH7110 has 136 and its PCIe/USB/MMC IRQs sit above 128.
+	reserve_io_interrupt_vectors(1024, 0, INTERRUPT_TYPE_IRQ);
 
 	for (uint32 i = 0; i < args->num_cpus; i++)
 		gPlicRegs->contexts[sPlicContexts[i]].priorityThreshold = 0;

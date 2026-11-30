@@ -148,6 +148,36 @@ union Pte {
 	uint64 val;
 };
 
+// T-Head C9xx CPUs (the C906 of the Allwinner D1) whose firmware enabled
+// the memory attribute extension (MAEE in th.sxstatus): the bits 59 to 63 of
+// a leaf page table entry, which the privileged specification reserves, say
+// how the memory behaves (Linux: ERRATA_THEAD_MAE). Without the cacheable
+// bit the memory is not cached at all, so every mapping of RAM needs it.
+// They must stay zero in the entries that point to a page table.
+enum : uint64 {
+	pteTHeadSecure      = 1ULL << 59,
+	pteTHeadShareable   = 1ULL << 60,
+	pteTHeadBufferable  = 1ULL << 61,
+	pteTHeadCacheable   = 1ULL << 62,
+	pteTHeadStrongOrder = 1ULL << 63,
+
+	pteTHeadMask        = 0x1fULL << 59,
+	// RAM
+	pteTHeadMemory = pteTHeadCacheable | pteTHeadBufferable
+		| pteTHeadShareable,
+	// device registers
+	pteTHeadDevice = pteTHeadStrongOrder | pteTHeadShareable,
+	// memory a device reads or writes behind the CPU's back, frame buffers
+	pteTHeadNotCached = pteTHeadBufferable | pteTHeadShareable,
+};
+
+enum {
+	// SBI's mvendorid of T-Head; the C906 and C910 have marchid and mimpid 0
+	kTHeadVendorId = 0x5b7,
+	// th.sxstatus
+	kTHeadSxstatusMaee = 1 << 21,
+};
+
 enum {
 	satpModeBare =  0,
 	satpModeSv39 =  8,
@@ -247,6 +277,9 @@ CSR_REG_MACRO(CpuMcycle, mcycle)
 CSR_REG_MACRO(CpuCycle, cycle)
 // monotonic timer
 CSR_REG_MACRO(CpuTime, time)
+
+// T-Head: th.sxstatus, on the C9xx only (elsewhere an illegal instruction)
+CSR_REG_MACRO(THeadSxstatus, 0x5c0)
 
 // physical memory protection
 CSR_REG_MACRO(Pmpaddr0, pmpaddr0)

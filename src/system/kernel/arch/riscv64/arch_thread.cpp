@@ -82,16 +82,37 @@ arch_thread_context_switch(Thread *from, Thread *to)
 	auto fromMap = (RISCV64VMTranslationMap*)from->team->address_space->TranslationMap();
 	auto toMap = (RISCV64VMTranslationMap*)to->team->address_space->TranslationMap();
 
-	int cpu = to->cpu->cpu_num;
-	toMap->ActiveOnCpus().SetBitAtomic(cpu);
-	fromMap->ActiveOnCpus().ClearBitAtomic(cpu);
+	if (fromMap != toMap) {
+		int cpu = to->cpu->cpu_num;
+		toMap->ActiveOnCpus().SetBitAtomic(cpu);
+		fromMap->ActiveOnCpus().ClearBitAtomic(cpu);
+	}
 
 	// TODO: save/restore FPU only if needed
 	save_fpu(&from->arch_info.fpuContext);
 	restore_fpu(&to->arch_info.fpuContext);
 
-	SetSatp(toMap->Satp());
-	FlushTlbAllAsid(0);
+	if (fromMap != toMap) {
+		SetSatp(toMap->Satp());
+		FlushTlbAllAsid(0);
+		FenceI();
+	}
+
+	{
+		// Beacon: the U74 (JH7110) can keep a stale "not mapped" TLB entry
+		// for a page that was mapped later, and Haiku doesn't flush when an
+		// invalid PTE becomes valid. If that page is the incoming thread's
+		// kernel stack, the trap entry code (SVecU/SVec) faults while
+		// saving the trap frame, before any handler can fix it up: the
+		// nested trap overwrites sepc/sstatus and the CPU ends up treating
+		// a kernel fault as a user fault (deadlock in send_signal_to_thread,
+		// "Failed to acquire spinlock"). Drop any such entries for the
+		// stack this CPU is about to use. Done even after the ASID flush
+		// above, which doesn't drop global (kernel) entries.
+		for (addr_t page = ROUNDDOWN(to->kernel_stack_base, B_PAGE_SIZE);
+				page < to->kernel_stack_top; page += B_PAGE_SIZE)
+			FlushTlbPage(page);
+	}
 
 	arch_context_switch(&from->arch_info.context, &to->arch_info.context);
 }

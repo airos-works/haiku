@@ -14,6 +14,7 @@
 #include <efi/boot-services.h>
 #include <string.h>
 
+#include "dtb.h"
 #include "efi_platform.h"
 #include "generic_mmu.h"
 #include "mmu.h"
@@ -189,6 +190,9 @@ Map(addr_t virtAdr, phys_addr_t physAdr, uint64 flags)
 		.ppn = physAdr / B_PAGE_SIZE,
 	};
 	newPte.val |= flags;
+	// T-Head memory attributes: RAM unless the caller mapped a device
+	if ((flags & pteTHeadMask) == 0)
+		newPte.val |= gKernelArgs.arch_args.pteMemoryAttributes;
 
 	pte->val = newPte.val;
 }
@@ -357,6 +361,18 @@ fix_memory_map_for_m_mode(size_t memoryMapSize, efi_memory_descriptor* memoryMap
 }
 
 
+// Beacon: keep firmware memory away from the kernel.
+static void
+reserve_firmware_range(uint64 start, uint64 size)
+{
+	uint64 end = ROUNDUP(start + size, B_PAGE_SIZE);
+	start = ROUNDDOWN(start, B_PAGE_SIZE);
+	remove_physical_memory_range(start, end - start);
+	dprintf("firmware range %#" B_PRIx64 "-%#" B_PRIx64 " removed from RAM\n",
+		start, end);
+}
+
+
 uint64
 arch_mmu_generate_post_efi_page_tables(size_t memoryMapSize, efi_memory_descriptor* memoryMap,
 	size_t descriptorSize, uint32_t descriptorVersion)
@@ -374,6 +390,57 @@ arch_mmu_generate_post_efi_page_tables(size_t memoryMapSize, efi_memory_descript
 
 	build_physical_memory_list(memoryMapSize, memoryMap, descriptorSize, descriptorVersion,
 		PHYSICAL_MEMORY_LOW, PHYSICAL_MEMORY_HIGH);
+
+	// Beacon: some firmware (StarFive/Orange Pi U-Boot) leaves the frame buffer
+	// inside ordinary RAM in the EFI memory map. Never let the kernel hand those
+	// pages out, or the screen shows (and is wiped by) unrelated data.
+	if (gKernelArgs.frame_buffer.enabled) {
+		// On the JH7110 physical_buffer.start is the uncached DDR alias
+		// (RAM address + gFrameBufferAliasOffset); the pages to keep away
+		// from the kernel are the RAM ones underneath it.
+		uint64 fbRam = gKernelArgs.frame_buffer.physical_buffer.start;
+		if (gFrameBufferAliasOffset != 0 && fbRam >= gFrameBufferAliasOffset)
+			fbRam -= gFrameBufferAliasOffset;
+		uint64 fbStart = ROUNDDOWN(fbRam, B_PAGE_SIZE);
+		uint64 fbEnd = ROUNDUP(fbRam
+			+ gKernelArgs.frame_buffer.physical_buffer.size, B_PAGE_SIZE);
+		remove_physical_memory_range(fbStart, fbEnd - fbStart);
+		remove_physical_allocated_range(fbStart, fbEnd - fbStart);
+		dprintf("frame buffer %#" B_PRIx64 "-%#" B_PRIx64 " removed from RAM\n",
+			fbStart, fbEnd);
+	}
+
+	// Beacon: honour the device tree's reserved regions, and always keep the
+	// first 2 MiB of RAM: RISC-V SBI firmware (OpenSBI fw_dynamic) lives
+	// there, below the usual kernel load address, and is PMP-protected. The
+	// VisionFive 2 Lite U-Boot reports it as boot services data, and the
+	// kernel faulted on its first store there (storeAccessFault, physical
+	// RAM base).
+	dtb_get_reserved_memory(reserve_firmware_range);
+	if (gKernelArgs.num_physical_memory_ranges > 0) {
+		uint64 ramBase = gKernelArgs.physical_memory_range[0].start;
+		for (size_t i = 1; i < gKernelArgs.num_physical_memory_ranges; i++)
+			ramBase = std::min(ramBase, gKernelArgs.physical_memory_range[i].start);
+		uint64 fwStart = ROUNDDOWN(ramBase, 0x200000);
+		bool overlaps = false;
+		for (size_t i = 0; i < gKernelArgs.num_physical_allocated_ranges; i++) {
+			const addr_range& r = gKernelArgs.physical_allocated_range[i];
+			if (r.start < fwStart + 0x200000 && r.start + r.size > fwStart)
+				overlaps = true;
+		}
+		if (!overlaps)
+			reserve_firmware_range(fwStart, 0x200000);
+		else
+			dprintf("first 2 MiB of RAM in use by the loader, not reserved\n");
+	}
+
+	// Removing ranges can split one and append the tail, but the kernel takes
+	// physical_memory_range[0] as the lowest RAM address (physMemBase,
+	// gVirtFromPhysOffset). Keep both lists sorted.
+	sort_address_ranges(gKernelArgs.physical_memory_range,
+		gKernelArgs.num_physical_memory_ranges);
+	sort_address_ranges(gKernelArgs.physical_allocated_range,
+		gKernelArgs.num_physical_allocated_ranges);
 
 	addr_range physMemRange;
 	GetPhysMemRange(physMemRange);
@@ -425,17 +492,19 @@ arch_mmu_generate_post_efi_page_tables(size_t memoryMapSize, efi_memory_descript
 
 	// Devices
 	TRACE("Devices:\n");
-	MapAddrRange(gKernelArgs.arch_args.clint, Pte {.isRead = true, .isWrite = true}.val);
-	MapAddrRange(gKernelArgs.arch_args.htif, Pte {.isRead = true, .isWrite = true}.val);
-	MapAddrRange(gKernelArgs.arch_args.plic, Pte {.isRead = true, .isWrite = true}.val);
+	// (T-Head: strongly ordered and not cached, where the CPU has the memory
+	// attribute bits)
+	const uint64 deviceFlags = Pte {.isRead = true, .isWrite = true}.val
+		| (gKernelArgs.arch_args.pteMemoryAttributes != 0 ? pteTHeadDevice : 0);
+	MapAddrRange(gKernelArgs.arch_args.clint, deviceFlags);
+	MapAddrRange(gKernelArgs.arch_args.htif, deviceFlags);
+	MapAddrRange(gKernelArgs.arch_args.plic, deviceFlags);
 
 	if (strcmp(gKernelArgs.arch_args.uart.kind, "") != 0) {
 		MapRange(gKernelArgs.arch_args.uart.regs.start,
 			gKernelArgs.arch_args.uart.regs.start,
-			gKernelArgs.arch_args.uart.regs.size,
-			Pte {.isRead = true, .isWrite = true}.val);
-		MapAddrRange(gKernelArgs.arch_args.uart.regs,
-			Pte {.isRead = true, .isWrite = true}.val);
+			gKernelArgs.arch_args.uart.regs.size, deviceFlags);
+		MapAddrRange(gKernelArgs.arch_args.uart.regs, deviceFlags);
 	}
 
 	sort_address_ranges(gKernelArgs.virtual_allocated_range,

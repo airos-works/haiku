@@ -29,6 +29,7 @@ extern usb_for_controller_interface* gUSB;
 
 #define XHCI_FDT_DRIVER "busses/usb/xhci/fdt/driver_v1"
 #define XHCI_FDT_BUS "busses/usb/xhci/fdt/device_v1"
+#define XHCI_PLATFORM_DRIVER "busses/usb/xhci/platform/driver_v1"
 
 // DesignWare USB3 global registers, relative to the xHCI register base
 #define DWC3_GCTL					0xc110
@@ -878,6 +879,87 @@ uninit_fdt_bus(void* cookie)
 {
 	delete (XHCI*)cookie;
 }
+
+
+// #pragma mark - controllers of a glue driver
+
+
+/*!	An xHCI behind a glue driver that powers it up and puts it in host mode
+	(from Beacon-OS: the StarFive JH7110's Cadence USB 3 controller,
+	cdns3_jh7110). The glue driver names this module as the
+	B_DEVICE_FIXED_CHILD of its node and gives that node the attributes
+	"xhci/phys", "xhci/size" and "xhci/irq"; it is never attached by probing,
+	so the same registers cannot get a second driver.
+*/
+static float
+supports_platform(device_node* parent)
+{
+	return 0.0f;
+}
+
+
+static status_t
+register_platform(device_node* parent)
+{
+	device_attr attrs[] = {
+		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE, { .string = "XHCI platform" } },
+		{}
+	};
+	return gDeviceManager->register_node(parent, XHCI_PLATFORM_DRIVER, attrs,
+		NULL, NULL);
+}
+
+
+static status_t
+init_platform(device_node* node, void** cookie)
+{
+	device_node* parent = gDeviceManager->get_parent_node(node);
+	uint64 base = 0;
+	uint64 size = 0;
+	uint32 interrupt = 0;
+	status_t status = gDeviceManager->get_attr_uint64(parent, "xhci/phys",
+		&base, false);
+	if (status == B_OK) {
+		status = gDeviceManager->get_attr_uint64(parent, "xhci/size", &size,
+			false);
+	}
+	if (status == B_OK) {
+		status = gDeviceManager->get_attr_uint32(parent, "xhci/irq",
+			&interrupt, false);
+	}
+	gDeviceManager->put_node(parent);
+	if (status != B_OK || base == 0 || size == 0 || interrupt == 0) {
+		dprintf("xhci: platform node without xhci/phys, xhci/size or "
+			"xhci/irq\n");
+		return B_BAD_VALUE;
+	}
+
+	xhci_fdt_info* info = new(std::nothrow) xhci_fdt_info;
+	if (info == NULL)
+		return B_NO_MEMORY;
+	info->node = node;
+	info->platform = {};
+	info->platform.register_base = base;
+	info->platform.register_size = size;
+	info->platform.interrupt = interrupt;
+	info->platform.dma_coherent = true;
+	*cookie = info;
+	dprintf("xhci: platform controller, registers %#" B_PRIx64 ", IRQ %"
+		B_PRIu32 "\n", base, interrupt);
+	return B_OK;
+}
+
+
+driver_module_info gXHCIPlatformDriver = {
+	{ XHCI_PLATFORM_DRIVER, 0, NULL },
+	supports_platform,
+	register_platform,
+	init_platform,
+	uninit_fdt,
+	register_fdt_children,
+	NULL,
+	NULL
+};
 
 
 driver_module_info gXHCIFDTDriver = {

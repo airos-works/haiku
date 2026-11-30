@@ -258,6 +258,17 @@ RISCV64VMTranslationMap::Map(addr_t virtualAddress, phys_addr_t physicalAddress,
 		.ppn = physicalAddress / B_PAGE_SIZE
 	};
 
+	if (fIsKernel) {
+		// The CPU may not set the accessed and modified bits itself; then the
+		// first access to the page faults so that the trap handler sets them.
+		// A kernel stack page must never fault like that: the first write to
+		// it can come from the trap entry code pushing a frame, and a fault
+		// there overwrites the trap CSRs (sepc, scause, stval) of the trap
+		// being entered. Set them up front, as the early kernel mappings do.
+		newPte.isAccessed = true;
+		newPte.isDirty = true;
+	}
+
 	if ((attributes & B_USER_PROTECTION) != 0) {
 		newPte.isUser = true;
 		if ((attributes & B_READ_AREA) != 0)
@@ -278,6 +289,8 @@ RISCV64VMTranslationMap::Map(addr_t virtualAddress, phys_addr_t physicalAddress,
 			fInvalidCode = true;
 		}
 	}
+
+	newPte.val |= pte_memory_attributes(memoryType);
 
 	pte->store(newPte);
 
@@ -504,12 +517,15 @@ status_t RISCV64VMTranslationMap::Protect(addr_t base, addr_t top,
 				newPte.isWrite = (attributes & B_KERNEL_WRITE_AREA)   != 0;
 				newPte.isExec  = (attributes & B_KERNEL_EXECUTE_AREA) != 0;
 			}
+			// (an area's memory type is changed through here as well)
+			newPte.val = (newPte.val & ~pteTHeadMask)
+				| pte_memory_attributes(memoryType);
 
 			if (pte->compare_exchange_strong(oldPte, newPte))
 				break;
 		}
 
-		fInvalidCode = newPte.isExec;
+		fInvalidCode |= newPte.isExec;
 
 		if (oldPte.isAccessed)
 			InvalidatePage(page);
@@ -620,11 +636,68 @@ RISCV64VMTranslationMap::ClearAccessedAndModified(VMArea* area, addr_t address,
 }
 
 
+bool
+RISCV64VMTranslationMap::SetAccessedFlags(addr_t address, uint64 cause, SstatusReg status)
+{
+	std::atomic<Pte>* pte = LookupPte(address, false, NULL);
+	if (pte == NULL)
+		return false;
+
+	Pte oldPte = pte->load();
+	if (!oldPte.isValid || (oldPte.isWrite && !oldPte.isRead))
+		return false;
+
+	if (status.spp == modeU) {
+		if (!oldPte.isUser)
+			return false;
+	} else if (oldPte.isUser && (cause == causeExecPageFault || !status.sum)) {
+		return false;
+	}
+
+	bool isWrite = false;
+	switch (cause) {
+		case causeExecPageFault:
+			if (!oldPte.isExec)
+				return false;
+
+			break;
+		case causeLoadPageFault:
+			if (!oldPte.isRead && !(status.mxr && oldPte.isExec))
+				return false;
+
+			break;
+		case causeStorePageFault:
+			if (!oldPte.isWrite)
+				return false;
+
+			isWrite = true;
+			break;
+		default:
+			return false;
+	}
+
+	Pte pteFlags {
+		.isAccessed = true,
+		.isDirty = isWrite,
+	};
+	*(std::atomic<uint64>*)pte |= pteFlags.val;
+
+	if (IS_KERNEL_ADDRESS(address))
+		FlushTlbPage(address);
+	else
+		FlushTlbPageAsid(address, 0);
+
+	return true;
+}
+
+
 void
 RISCV64VMTranslationMap::Flush()
 {
-	if (fInvalidPagesCount <= 0)
+	if (fInvalidPagesCount <= 0 && !fInvalidCode)
 		return;
+
+	memory_full_barrier();
 
 	ThreadCPUPinner pinner(thread_get_current_thread());
 
@@ -639,7 +712,7 @@ RISCV64VMTranslationMap::Flush()
 		} else {
 			InvalidateUserTLB(fActiveOnCpus, 0);
 		}
-	} else {
+	} else if (fInvalidPagesCount > 0) {
 		TRACE("flush_tmap: %d pages to invalidate, invalidate list\n",
 			fInvalidPagesCount);
 
@@ -658,7 +731,12 @@ RISCV64VMTranslationMap::Flush()
 		FenceI();
 
 		int cpu = smp_get_current_cpu();
-		CPUSet cpuMask = fActiveOnCpus;
+		CPUSet cpuMask;
+		if (fIsKernel)
+			cpuMask.SetAll();
+		else
+			cpuMask = fActiveOnCpus;
+
 		cpuMask.ClearBit(cpu);
 
 		if (!cpuMask.IsEmpty()) {
@@ -671,8 +749,10 @@ RISCV64VMTranslationMap::Flush()
 							hartMask |= (uint64)1 << gCPU[i].arch.hartId;
 					}
 					// TODO: handle hart ID >= 64
-					memory_full_barrier();
-					sbi_remote_fence_i(hartMask, 0);
+					if (hartMask != 0) {
+						memory_full_barrier();
+						sbi_remote_fence_i(hartMask, 0);
+					}
 					break;
 				}
 			}

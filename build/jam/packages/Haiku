@@ -48,8 +48,9 @@ AddFilesToPackage add-ons kernel busses i2c :
 	;
 AddFilesToPackage add-ons kernel busses mmc :
 	bcm2711_emmc2@arm64
+	dw_mmc@riscv64
 	sdhci
-	sunxi_mmc@arm64
+	sunxi_mmc@arm64,riscv64
 	;
 AddFilesToPackage add-ons kernel busses pci :
 	<pci>designware@riscv64
@@ -57,6 +58,7 @@ AddFilesToPackage add-ons kernel busses pci :
 	<pci>ecam@riscv64,arm,arm64
 	<pci>qcom_pcie@arm64
 	<pci>rk3588_firmware@arm64
+	<pci>starfive@riscv64
 	<pci>x86@x86,x86_64
 	;
 AddFilesToPackage add-ons kernel busses random :
@@ -74,6 +76,7 @@ AddFilesToPackage add-ons kernel busses usb :
 	<usb>ohci
 	<usb>ehci
 	<usb>xhci
+	cdns3_jh7110@riscv64
 	usb4@x86,x86_64
 	;
 AddFilesToPackage add-ons kernel busses virtio :
@@ -178,6 +181,7 @@ AddNewDriversToPackage network :
 	bcm_genet@arm64
 	rp1_gem@arm64
 	dwc_eqos@arm64
+	dwmac@riscv64
 	usb_ecm
 	usb_ncm
 	virtio_net
@@ -193,6 +197,7 @@ AddNewDriversToPackage display :
 #	display_adapter@x86
 	;
 AddNewDriversToPackage audio hmulti :
+	pwmdac_jh7110@riscv64
 	qcom_audio@arm64
 #	virtio_sound
 	;
@@ -439,6 +444,7 @@ AddBootModuleSymlinksToPackage
 	<pci>ecam@riscv64,arm,arm64
 	<pci>qcom_pcie@arm64
 	<pci>rk3588_firmware@arm64
+	<pci>starfive@riscv64
 	<pci>x86@x86,x86_64
 	fdt@riscv64,arm,arm64
 	scsi
@@ -447,8 +453,9 @@ AddBootModuleSymlinksToPackage
 	scsi_periph
 	silicon_image_3112
 	smbios@x86,x86_64
+	dw_mmc@riscv64
 	sdhci
-	sunxi_mmc@arm64
+	sunxi_mmc@arm64,riscv64
 	ufshci
 	usb
 	usb_disk
@@ -456,6 +463,7 @@ AddBootModuleSymlinksToPackage
 	<usb>ohci
 	<usb>uhci
 	<usb>xhci
+	cdns3_jh7110@riscv64
 	virtio
 	virtio_block@arm,arm64,riscv64
 	virtio_mmio@arm,arm64,riscv64

@@ -35,3 +35,10 @@ if $(TARGET_ARCH) = arm64 {
 	SubInclude HAIKU_TOP src add-ons kernel busses mmc bcm2711_emmc2 ;
 	SubInclude HAIKU_TOP src add-ons kernel busses mmc sunxi_mmc ;
 }
+
+if $(TARGET_ARCH) = riscv64 {
+	# StarFive JH7110 SD/MMC/SDIO host (from Beacon-OS)
+	SubInclude HAIKU_TOP src add-ons kernel busses mmc dw_mmc ;
+	# Allwinner D1
+	SubInclude HAIKU_TOP src add-ons kernel busses mmc sunxi_mmc ;
+}

@@ -11,6 +11,7 @@
 
 #include <Application.h>
 #include <Autolock.h>
+#include <MessageRunner.h>
 #include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkRoster.h>
@@ -20,6 +21,15 @@
 
 static const bigtime_t kNetworkUpdateInterval = 1000000;
 	// Update network availability every second
+
+// From Beacon-OS: a link change (IFF_LINK) usually arrives while DHCP is
+// still running (IFF_CONFIGURING), and on the Orange Pi RV's Wi-Fi no later
+// notification made the network count as available, so "network_available"
+// jobs (time sync, time zone setup) never ran. While the network is not
+// available it is checked again every 5 seconds; once it is, the timer
+// stops (a connected, idle machine is not woken for it).
+static const uint32 kMsgRecheckNetwork = 'nwRc';
+static const bigtime_t kRecheckInterval = 5000000;
 
 static BLocker sLocker("network watcher");
 static NetworkWatcher* sWatcher;
@@ -39,7 +49,8 @@ NetworkListener::~NetworkListener()
 NetworkWatcher::NetworkWatcher()
 	:
 	BHandler("network watcher"),
-	fAvailable(false)
+	fAvailable(false),
+	fRecheckRunner(NULL)
 {
 	if (be_app->Lock()) {
 		be_app->AddHandler(this);
@@ -53,6 +64,7 @@ NetworkWatcher::NetworkWatcher()
 
 NetworkWatcher::~NetworkWatcher()
 {
+	delete fRecheckRunner;
 	if (be_app->Lock()) {
 		stop_watching_network(this);
 
@@ -70,6 +82,11 @@ NetworkWatcher::AddListener(NetworkListener* listener)
 
 	if (fListeners.CountItems() == 1)
 		UpdateAvailability();
+	else if (fAvailable) {
+		// Beacon: a listener added after the network came up must hear
+		// about it too.
+		listener->NetworkAvailabilityChanged(true);
+	}
 }
 
 
@@ -94,6 +111,7 @@ NetworkWatcher::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case B_NETWORK_MONITOR:
+		case kMsgRecheckNetwork:
 			UpdateAvailability();
 			break;
 	}
@@ -154,10 +172,23 @@ void
 NetworkWatcher::UpdateAvailability()
 {
 	bool isAvailable = NetworkAvailable(true);
+	// (the application's thread gets here, and so does the thread that adds
+	// the first listener)
+	BAutolock lock(sLocker);
+
+	// the periodic check, only while there is no network
+	if (isAvailable) {
+		delete fRecheckRunner;
+		fRecheckRunner = NULL;
+	} else if (fRecheckRunner == NULL) {
+		BMessage recheck(kMsgRecheckNetwork);
+		fRecheckRunner = new BMessageRunner(BMessenger(this), &recheck,
+			kRecheckInterval);
+	}
+
 	if (isAvailable != fAvailable) {
 		fAvailable = isAvailable;
 
-		BAutolock lock(sLocker);
 		for (int32 i = 0; i < fListeners.CountItems(); i++) {
 			fListeners.ItemAt(i)->NetworkAvailabilityChanged(fAvailable);
 		}

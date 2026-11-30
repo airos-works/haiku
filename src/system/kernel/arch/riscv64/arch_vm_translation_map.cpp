@@ -35,6 +35,10 @@
 
 ssize_t gVirtFromPhysOffset = 0;
 
+// T-Head memory attributes of RAM in page table entries (arch_cpu_defs.h),
+// from the boot loader; zero on every other CPU.
+uint64 gPteMemoryAttributes = 0;
+
 phys_addr_t sPageTable = 0;
 char sPhysicalPageMapperData[sizeof(RISCV64VMPhysicalPageMapper)];
 
@@ -82,7 +86,8 @@ Map(addr_t virtAdr, phys_addr_t physAdr, uint64 flags, kernel_args* args)
 		.isDirty = true,
 		.ppn = physAdr / B_PAGE_SIZE
 	};
-	newPte.val |= flags;
+	// (only RAM is mapped here, with its T-Head memory attributes)
+	newPte.val |= flags | gPteMemoryAttributes;
 
 	pte->val = newPte.val;
 
@@ -129,6 +134,12 @@ arch_vm_translation_map_init(kernel_args *args,
 #endif
 
 	sPageTable = SatpReg{.val = Satp()}.ppn * B_PAGE_SIZE;
+
+	gPteMemoryAttributes = args->arch_args.pteMemoryAttributes;
+	if (gPteMemoryAttributes != 0) {
+		dprintf("T-Head memory attributes in page table entries: %#" B_PRIx64
+			"\n", gPteMemoryAttributes);
+	}
 
 	dprintf("physMapBase: %#" B_PRIxADDR "\n", args->arch_args.physMap.start);
 	dprintf("physMemBase: %#" B_PRIxADDR "\n", args->physical_memory_range[0].start);

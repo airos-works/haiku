@@ -36,6 +36,7 @@
 device_manager_info* gDeviceManager;
 usb_for_controller_interface* gUSB;
 extern driver_module_info gXHCIFDTDriver;
+extern driver_module_info gXHCIPlatformDriver;
 extern usb_bus_interface gXHCIFDTBus;
 
 
@@ -355,6 +356,7 @@ module_info* modules[] = {
 	(module_info* )&sXHCIDevice,
 	(module_info* )&gXHCIPCIDeviceModule,
 	(module_info* )&gXHCIFDTDriver,
+	(module_info* )&gXHCIPlatformDriver,
 	(module_info* )&gXHCIFDTBus,
 	NULL
 };

@@ -10,6 +10,9 @@
 #include <ObjectList.h>
 
 
+class BMessageRunner;
+
+
 class NetworkListener {
 public:
 	virtual						~NetworkListener();
@@ -41,6 +44,9 @@ protected:
 			BObjectList<NetworkListener>
 								fListeners;
 			bool				fAvailable;
+			BMessageRunner*		fRecheckRunner;
+				// checks again while there is no network
+				// (NetworkWatcher.cpp)
 };
 
 

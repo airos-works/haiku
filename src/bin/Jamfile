@@ -291,6 +291,12 @@ SubInclude HAIKU_TOP src bin screenmode ;
 SubInclude HAIKU_TOP src bin tabletmode ;
 SubInclude HAIKU_TOP src bin writembr ;
 
+if $(TARGET_ARCH) = riscv64 {
+	# StarFive JH7110 audio: output switch and test tone (from Beacon-OS)
+	SubInclude HAIKU_TOP src bin audio_output ;
+	SubInclude HAIKU_TOP src bin hmulti_tone ;
+}
+
 # debugging tools
 SubInclude HAIKU_TOP src bin debug ;
 

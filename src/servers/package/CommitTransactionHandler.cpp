@@ -141,13 +141,25 @@ CommitTransactionHandler::~CommitTransactionHandler()
 {
 	// Delete Package objects we created in case of error (on success
 	// fPackagesToActivate will be empty).
+	// Beacon: packages that also belong to fVolumeState must not be deleted
+	// here, since "delete fVolumeState" below frees them. In first boot
+	// processing every entry of fPackagesToActivate is such a package (taken
+	// from the cloned volume state), so an exception during first boot
+	// processing used to free each of them twice ("double free" in
+	// ~VolumeState()). The same can happen after _ChangePackageActivation()
+	// added new packages to fVolumeState and a later step threw.
 	int32 count = fPackagesToActivate.CountItems();
 	for (int32 i = 0; i < count; i++) {
 		Package* package = fPackagesToActivate.ItemAt(i);
 		if (fPackagesAlreadyAdded.find(package)
-				== fPackagesAlreadyAdded.end()) {
-			delete package;
+				!= fPackagesAlreadyAdded.end()) {
+			continue;
 		}
+		if (fVolumeState != NULL
+			&& fVolumeState->FindPackage(package->FileName()) == package) {
+			continue;
+		}
+		delete package;
 	}
 
 	delete fVolumeState;
@@ -435,17 +447,23 @@ CommitTransactionHandler::_ApplyChanges()
 
 		// activate/deactivate packages and create users, groups, settings files.
 		_ChangePackageActivation(fAddedPackages, fRemovedPackages);
-	} else // FirstBootProcessing, skip several steps and just do package setup.
+	} else { // FirstBootProcessing, skip several steps and just do package setup.
+		INFORM("First boot processing step: prepare packages.\n");
 		_PrepareFirstBootPackages();
+	}
 
 	// run post-install scripts now that the new packages are visible in the
 	// package file system.
 	if (fVolumeStateIsActive || fFirstBootProcessing) {
+		if (fFirstBootProcessing)
+			INFORM("First boot processing step: post-install scripts.\n");
 		_RunPostInstallScripts();
 	} else {
 		// Do post-install scripts later after a reboot, for Haiku OS packages.
 		_QueuePostInstallScripts();
 	}
+	if (fFirstBootProcessing)
+		INFORM("First boot processing step: done applying changes.\n");
 
 	// removed packages have been deleted, new packages shall not be deleted
 	fAddedPackages.clear();
@@ -698,12 +716,33 @@ CommitTransactionHandler::_PrepareFirstBootPackages()
 			(int) count, transactionPath.Path());
 	}
 
+	int32 failedCount = 0;
 	for (int32 i = 0; i < count; i++) {
 		Package* package = fPackagesToActivate.ItemAt(i);
 		fAddedPackages.insert(package);
 		INFORM("Doing first boot processing #%d for package %s.\n",
 			(int) i, package->FileName().String());
-		_PreparePackageToActivate(package);
+		// Beacon: one broken package must not stop first boot processing of
+		// all packages after it (their users, groups, settings and writable
+		// files, and their post-install scripts). Log it and go on.
+		try {
+			_PreparePackageToActivate(package);
+		} catch (Exception& exception) {
+			failedCount++;
+			fCurrentPackage = NULL;
+			BCommitTransactionResult result;
+			exception.SetOnResult(result);
+			result.SetError(exception.Error());
+			if (result.ErrorPackage().IsEmpty())
+				result.SetErrorPackage(package->FileName());
+			ERROR("First boot processing of package %s failed, continuing"
+				" with the other packages: %s\n", package->FileName().String(),
+				result.FullErrorMessage().String());
+		}
+	}
+	if (failedCount > 0) {
+		ERROR("First boot processing: %d of %d packages failed.\n",
+			(int)failedCount, (int)count);
 	}
 }
 
@@ -712,6 +751,11 @@ void
 CommitTransactionHandler::_PreparePackageToActivate(Package* package)
 {
 	fCurrentPackage = package;
+
+	if (fFirstBootProcessing) {
+		INFORM("First boot processing: %s: groups, users, settings and"
+			" writable files.\n", package->FileName().String());
+	}
 
 	// add groups
 	const BStringList& groups = package->Info().Groups();
@@ -965,6 +1009,17 @@ CommitTransactionHandler::_AddGlobalWritableFile(Package* package,
 
 		status_t error = stackSourceDirectory.SetTo(
 			&extractedFilesDirectory, sourceParentPath);
+		if (error == B_ENTRY_NOT_FOUND) {
+			// Beacon: the package declares an included global writable file
+			// it does not contain (e.g. HaikuPorts' less-451-1 lists
+			// settings/etc/sysless but ships no settings/ at all). There is
+			// nothing to install, so skip the file instead of failing the
+			// whole transaction.
+			WARN("Package \"%s\" declares global writable file \"%s\", "
+				"but does not contain it; skipping it.\n",
+				package->FileName().String(), file.Path().String());
+			return;
+		}
 		if (error != B_OK) {
 			throw Exception(B_TRANSACTION_FAILED_TO_OPEN_DIRECTORY)
 				.SetPath1(_GetPath(

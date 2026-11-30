@@ -95,10 +95,10 @@ ECAMPCIControllerFDT::ReadResourceInfo()
 	dprintf("  ranges:\n");
 	for (uint32_t *it = (uint32_t*)prop; (uint8_t*)it - (uint8_t*)prop < propLen; it += 7) {
 		dprintf("    ");
-		uint32_t type      = B_BENDIAN_TO_HOST_INT32(*(it + 0));
-		uint64_t childAdr  = B_BENDIAN_TO_HOST_INT64(*(uint64_t*)(it + 1));
-		uint64_t parentAdr = B_BENDIAN_TO_HOST_INT64(*(uint64_t*)(it + 3));
-		uint64_t len       = B_BENDIAN_TO_HOST_INT64(*(uint64_t*)(it + 5));
+		uint32_t type      = fdt32_ld((const fdt32_t*)(it + 0));
+		uint64_t childAdr  = fdt64_ld((const fdt64_t*)(it + 1));
+		uint64_t parentAdr = fdt64_ld((const fdt64_t*)(it + 3));
+		uint64_t len       = fdt64_ld((const fdt64_t*)(it + 5));
 
 		pci_resource_range range = {};
 		range.host_address = parentAdr;

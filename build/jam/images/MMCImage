@@ -124,6 +124,13 @@ actions BuildEfiSDImage1
 	echo 'os=haiku' > uEnv.txt
 	echo 'platform=efi' >> uEnv.txt
 	echo "loader=EFI/BOOT/$(EFINAME)" >> uEnv.txt
+	if [ "$(EFINAME)" = BOOTRISCV64.EFI ]; then
+		# From Beacon-OS: the vendor U-Boot of the StarFive JH7110 boards
+		# (Orange Pi RV) imports uEnv.txt in bootcmd_distro and then runs
+		# fdt_loaddtb; redefined, it starts the EFI loader with U-Boot's own
+		# device tree. Other firmware does not run it.
+		echo 'fdt_loaddtb=echo starting the EFI loader; load ${bootdev} ${devnum}:1 ${kernel_addr_r} EFI/BOOT/$(EFINAME); bootefi ${kernel_addr_r} ${fdtcontroladdr}' >> uEnv.txt
+	fi
 
 	# Lay down partition map
 	OS_LENGTH=`expr ${MMC_SIZE} - ${BOOT_SIZE}`
@@ -163,6 +170,32 @@ actions BuildEfiSDImage1
 
 	# Add haiku partition to MMC image
 	cat $(2[3-3]) >> $(1)
+
+	if [ "$(EFINAME)" = BOOTRISCV64.EFI ]; then
+		# From Beacon-OS (VisionFive 2 and 2 Lite): the StarFive SDK U-Boot
+		# (a 2021.10 fork) looks at partition 3 only (bootpart=3): its
+		# sdk_boot_env imports vf2_uEnv.txt from there and then runs
+		# ${boot2}. A small FAT partition 3 after the OS partition has a
+		# vf2_uEnv.txt that starts the EFI loader of partition 1 with
+		# U-Boot's own device tree. Boards that scan partition 1 (Orange Pi
+		# RV, the EFI fallback of a mainline U-Boot) ignore it.
+		# "pci enum" first: the VisionFive 2's VL805 USB controller only
+		# reports its ports correctly (no false over-current) after U-Boot
+		# has brought up PCIe once, as its own distro boot does.
+		echo 'boot2=echo starting the EFI loader; pci enum; load ${bootdev} ${devnum}:1 ${kernel_addr_r} EFI/BOOT/$(EFINAME); bootefi ${kernel_addr_r} ${fdtcontroladdr}' > vf2_uEnv.txt
+		# 32 MiB: fat_shell formats FAT16 and FAT32 only
+		VF2_SIZE=32768
+		VF2_START=`wc -c < $(1)`
+		VF2_START=`expr ${VF2_START} / 1024`
+		dd if=/dev/zero bs=1024 count=${VF2_SIZE} >> $(1)
+		$(2[1]) $(1) 2 0x0c ${VF2_START} ${VF2_SIZE}
+		VF2FS="$(2[2]) --start-offset `expr ${VF2_START} \* 1024`"
+		${VF2FS} --end-offset `expr \( ${VF2_START} + ${VF2_SIZE} \) \* 1024` \
+			--initialize "$(1)" 'VF2 BOOT'
+		echo "cp :vf2_uEnv.txt myfs/" | ${VF2FS} $(1)
+		echo "ls myfs" | ${VF2FS} $(1)
+		$(RM) vf2_uEnv.txt
+	fi
 }
 
 for platform in [ MultiBootSubDirSetup ] {

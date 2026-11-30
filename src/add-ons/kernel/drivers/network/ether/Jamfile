@@ -47,3 +47,8 @@ if $(TARGET_ARCH) = arm64 {
 	HaikuSubInclude dwc_eqos ;
 	HaikuSubInclude tc956x ;
 }
+
+if $(TARGET_ARCH) = riscv64 {
+	# StarFive JH7110 Ethernet (from Beacon-OS)
+	HaikuSubInclude dwmac ;
+}

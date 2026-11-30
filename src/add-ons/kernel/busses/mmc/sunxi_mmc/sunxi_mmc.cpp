@@ -5,7 +5,9 @@
 
 /*	The SD/MMC host controllers ("SMHC") of Allwinner SoCs, as found on the
 	A733 of the Radxa Cubie A7S: SMHC0 drives the SD card slot, SMHC2 the
-	optional eMMC.
+	optional eMMC; and on the D1 (RISC-V; ClockworkPi R-01, Nezha, ...),
+	whose controllers Linux drives as the A100's: the same descriptors and
+	timing mode, with a clock controller of its own (kSocs).
 
 	The register interface is Allwinner's own (Linux: sunxi-mmc.c, U-Boot:
 	sunxi_mmc.c). Data moves through the controller's internal DMA engine
@@ -178,6 +180,28 @@
 static const uint32 kOscillatorRate = 24000000;
 static const uint32 kPeriph0Rate = 200000000;
 
+// The D1's clock controller (Linux ccu-sun20i-d1.c): a module clock register
+// per controller, 4 apart, and one bus gate / reset register with a bit per
+// controller. The module clock is source / 2^P / (M + 1) / 2: the timing
+// mode's divider by two applies to the oscillator as well.
+#define D1_CCU_BASE				0x02001000
+#define D1_CCU_SIZE				0x1000
+#define D1_CCU_MMC_CLOCK(n)		(0x830 + 4 * (n))
+#define D1_CCU_MMC_GATE			0x84c
+#define D1_CCU_GATE_BUS(n)		(1u << (n))
+#define D1_CCU_GATE_RESET(n)	(1u << (16 + (n)))
+#define D1_CCU_MMC_P(p)			((uint32)(p) << 8)		// divides by 2^p
+#define D1_CCU_MMC_M(m)			((uint32)(m) - 1)		// divides by m
+static const uint32 kD1OscillatorRate = 12000000;
+static const uint32 kD1Periph0Rate = 300000000;
+	// PLL_PERIPH0(1X), 600 MHz as the boot firmware sets it up
+
+
+enum sunxi_mmc_soc {
+	SUNXI_MMC_A733,
+	SUNXI_MMC_D1
+};
+
 // Descriptors carry at most 8 KiB (13 bits); use whole pages.
 static const size_t kSegmentSize = 4096;
 static const size_t kBufferSize = 512 * 1024;
@@ -206,6 +230,7 @@ struct sunxi_mmc_device {
 	uint64			registersSize;
 	uint32			interrupt;
 	uint32			index;			// SMHCn
+	sunxi_mmc_soc	soc;
 	uint32			busWidth;
 	uint32			maxFrequency;	// Hz
 	bool			nonRemovable;
@@ -319,20 +344,31 @@ SunxiMmcBus::SunxiMmcBus(const sunxi_mmc_device& device)
 		fStatus = fRegisterArea;
 		return;
 	}
-	fCcuArea = map_physical_memory("sunxi_mmc clock controller", A733_CCU_BASE,
-		A733_CCU_SIZE, B_ANY_KERNEL_ADDRESS,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, (void**)&fCcu);
+	const bool d1 = fDevice.soc == SUNXI_MMC_D1;
+	fCcuArea = map_physical_memory("sunxi_mmc clock controller",
+		d1 ? D1_CCU_BASE : A733_CCU_BASE, d1 ? D1_CCU_SIZE : A733_CCU_SIZE,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		(void**)&fCcu);
 	if (fCcuArea < 0) {
 		fStatus = fCcuArea;
 		return;
 	}
 
-	uint32 firmwareClock = _ReadCcu(A733_CCU_MMC_CLOCK(fDevice.index));
-	uint32 firmwareGate = _ReadCcu(A733_CCU_MMC_GATE(fDevice.index));
-
+	uint32 firmwareClock;
+	uint32 firmwareGate;
 	// bus clock on, out of reset
-	_WriteCcu(A733_CCU_MMC_GATE(fDevice.index),
-		firmwareGate | CCU_GATE_BUS | CCU_GATE_RESET);
+	if (d1) {
+		firmwareClock = _ReadCcu(D1_CCU_MMC_CLOCK(fDevice.index));
+		firmwareGate = _ReadCcu(D1_CCU_MMC_GATE);
+		_WriteCcu(D1_CCU_MMC_GATE, firmwareGate
+			| D1_CCU_GATE_BUS(fDevice.index)
+			| D1_CCU_GATE_RESET(fDevice.index));
+	} else {
+		firmwareClock = _ReadCcu(A733_CCU_MMC_CLOCK(fDevice.index));
+		firmwareGate = _ReadCcu(A733_CCU_MMC_GATE(fDevice.index));
+		_WriteCcu(A733_CCU_MMC_GATE(fDevice.index),
+			firmwareGate | CCU_GATE_BUS | CCU_GATE_RESET);
+	}
 	memory_full_barrier();
 
 	fStatus = _AllocateBuffer();
@@ -476,6 +512,28 @@ SunxiMmcBus::_UpdateClock()
 status_t
 SunxiMmcBus::_SetModuleClock(uint32 hertz)
 {
+	if (fDevice.soc == SUNXI_MMC_D1) {
+		// source / 2^P / M, M up to 16 and P up to 3
+		const bool oscillator = hertz <= kD1OscillatorRate;
+		uint32 sourceRate = oscillator ? kD1OscillatorRate : kD1Periph0Rate;
+		uint32 divider = (sourceRate + hertz - 1) / hertz;
+		uint32 shift = 0;
+		while (divider > 16) {
+			shift++;
+			divider = (divider + 1) / 2;
+		}
+		if (shift > 3)
+			return B_BAD_VALUE;
+
+		_WriteCcu(D1_CCU_MMC_CLOCK(fDevice.index), CCU_MMC_ENABLE
+			| (oscillator ? CCU_MMC_SOURCE_OSC24M : CCU_MMC_SOURCE_PERIPH0)
+			| D1_CCU_MMC_P(shift) | D1_CCU_MMC_M(divider));
+		memory_full_barrier();
+
+		fClock = (sourceRate >> shift) / divider;
+		return B_OK;
+	}
+
 	uint32 source = hertz <= kOscillatorRate
 		? CCU_MMC_SOURCE_OSC24M : CCU_MMC_SOURCE_PERIPH0;
 	uint32 sourceRate = source == CCU_MMC_SOURCE_OSC24M
@@ -565,10 +623,22 @@ SunxiMmcBus::_AllocateBuffer()
 	// The controller reads and writes the memory behind the CPU's back:
 	// take what the allocation left in the cache out of it, and keep the
 	// buffer out of the cache from here on.
+#if defined(__aarch64__)
 	for (addr_t line = (addr_t)address; line < (addr_t)address + size;
 			line += 64) {
 		asm volatile("dc civac, %0" : : "r" (line) : "memory");
 	}
+#elif defined(__riscv)
+	// The D1's T-Head C906: th.dcache.civa a0 (clean and invalidate by
+	// virtual address) for each line, then th.sync.s. The boot firmware
+	// enables T-Head's instructions; only the D1 gets here on RISC-V.
+	for (addr_t line = (addr_t)address; line < (addr_t)address + size;
+			line += 64) {
+		register addr_t a0 asm("a0") = line;
+		asm volatile(".long 0x0275000b" : : "r" (a0) : "memory");
+	}
+	asm volatile(".long 0x0190000b" : : : "memory");
+#endif
 	memory_full_barrier();
 
 	status = vm_set_area_memory_type(fBufferArea, entry.address,
@@ -1209,7 +1279,17 @@ sunxi_mmc_init_driver(device_node* node, void** _cookie)
 	}
 	device->interrupt = interrupt;
 
-	// SMHC0..2 follow each other at 4 KiB steps
+	// The A733's device tree names its controllers after the D1's as well
+	// ("allwinner,sun20i-d1-mmc"), so the compatible string does not tell
+	// the two apart; the D1 is the RISC-V one.
+#ifdef __riscv
+	device->soc = SUNXI_MMC_D1;
+#else
+	device->soc = SUNXI_MMC_A733;
+#endif
+
+	// SMHC0..2 follow each other at 4 KiB steps (on both SoCs from
+	// 0x04020000)
 	device->index = (uint32)((device->registers & 0xffff) >> 12);
 	if (device->index > 2 || (device->registers & ~0xffffull) != 0x04020000) {
 		ERROR("unexpected controller at %#" B_PRIx64 "\n", device->registers);

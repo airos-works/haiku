@@ -562,6 +562,15 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 			// we expect timeouts as we do repeat key handling this way,
 			// "busy" happens when other reports come in on the same endpoint
 			TRACE_ALWAYS("error waiting for report: %s\n", strerror(result));
+
+			// From Beacon-OS: with a failing transfer the key-up of a held
+			// key may never arrive. Release the repeating key rather than
+			// repeat it forever (a "stuck" key on the desktop).
+			if (fCurrentRepeatKey != 0) {
+				_WriteKey(fCurrentRepeatKey, false);
+				fCurrentRepeatKey = 0;
+				fCurrentRepeatDelay = B_INFINITE_TIMEOUT;
+			}
 		}
 
 		// signal that we simply want to try again
