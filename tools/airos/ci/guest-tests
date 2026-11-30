@@ -40,3 +40,8 @@ fragmented_write_test
 # returned to the faulting instruction for ever, where the team must die of
 # SIGSEGV (#224); a kernel with the bug writes only to the test's own buffer
 signal_stack_bounds_test
+# Cloud Storage as the image has it: the rclone package is there and rclone
+# runs, the server and the preferences are installed; where rclone starts
+# fast enough (not on an emulated processor), the server drives it and an
+# account syncs both ways (docs/airos/CLOUD-STORAGE.md)
+cloud_storage_test

@@ -635,9 +635,15 @@ AddDirectoryToPackage data deskbar menu Preferences
 	: deskbar-preferences.rdef ;
 DESKBAR_PREFERENCES = $(SYSTEM_PREFERENCES:B) ;
 for linkTarget in $(DESKBAR_PREFERENCES) {
+	# air/OS: Cloud Storage is two words in the menu
+	# (docs/airos/CLOUD-STORAGE.md).
+	local linkName = $(linkTarget) ;
+	if $(linkTarget) = CloudStorage {
+		linkName = "Cloud Storage" ;
+	}
 	AddSymlinkToPackage data deskbar menu Preferences
 		: ../../../../preferences/$(linkTarget)
-		: $(linkTarget) ;
+		: $(linkName) ;
 }
 
 # "Demo" links

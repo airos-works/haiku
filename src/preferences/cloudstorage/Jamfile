@@ -1,0 +1,37 @@
+SubDir HAIKU_TOP src preferences cloudstorage ;
+
+UsePrivateHeaders interface shared ;
+SubDirC++Flags -std=c++17 ;
+
+# the services, as the server knows them
+SubDirHdrs [ FDirName $(HAIKU_TOP) src servers cloud_storage ] ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src servers cloud_storage ] ;
+
+Application CloudStorage :
+	AccountListView.cpp
+	AccountView.cpp
+	CloudStorage.cpp
+	CloudStorageWindow.cpp
+	FoldersView.cpp
+	SignInWindow.cpp
+	Utilities.cpp
+
+	Providers.cpp
+	: be tracker shared libcolumnlistview.a localestub [ TargetLibstdc++ ]
+	: CloudStorage.rdef
+;
+
+Depends CloudStorage : libcolumnlistview.a ;
+
+DoCatalogs CloudStorage :
+	x-vnd.Haiku-CloudStorage
+	:
+	AccountListView.cpp
+	AccountView.cpp
+	CloudStorage.cpp
+	CloudStorageWindow.cpp
+	FoldersView.cpp
+	SignInWindow.cpp
+	Utilities.cpp
+	Providers.cpp
+;
