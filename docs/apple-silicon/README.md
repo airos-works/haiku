@@ -7,7 +7,9 @@ SoC (T8103) is in the Mac mini, MacBook Air and 13 inch MacBook Pro of 2020.
 It boots to the desktop from a USB stick or the internal SSD, natively and
 as a guest of m1n1's hypervisor (writing to the SSD is switched off unless
 the driver's settings say otherwise: the disk holds macOS). PCIe works, and
-with it Wi-Fi, given the Mac's own firmware files. The clock, restart and
+with it Wi-Fi, given the Mac's own firmware files (a program that fetches
+them from the Mac's EFI system partition at boot is written and tested
+everywhere but on a Mac; a Bluetooth driver is written and has not run). The clock, restart and
 power off work, and the dense panel is drawn at 200 %. Many of the machine's
 devices have no driver yet: see
 [STATUS.md](STATUS.md). How the machine starts is in [BOOT.md](BOOT.md), how
@@ -27,7 +29,12 @@ kernel, and with a port of U-Boot that provides UEFI. air/OS uses both:
 
 The drivers are written for air/OS from published sources: m1n1 (MIT),
 OpenBSD's Apple drivers (ISC), U-Boot, the Linux device tree bindings and the
-Asahi documentation.
+Asahi documentation. Two more since 2026-12-01, by the owner's decision that
+published Asahi and Linux code may be a reference for this downstream work:
+Linux' Bluetooth driver for these chips (`hci_bcm4377.c`, "GPL-2.0-only OR
+MIT", used under MIT), which is the only description of that protocol, and
+the Asahi installer's firmware packaging code (MIT) for the layout of the
+vendor firmware archive.
 
 **Nothing of this goes to the Asahi Linux project.** They do not accept work
 made with AI tools (<https://asahilinux.org/llm-policy/>), and this port is
@@ -77,4 +84,6 @@ loader and the boot archive into one file that the Mac starts from memory.
 | Clock and power hooks of the kernel | `headers/private/kernel/arch/arm64/arch_platform_hooks.h`, `src/system/kernel/arch/arm64/arch_real_time_clock.cpp`, `arch_cpu.cpp` |
 | Panel size for the frame buffer (display scale) | `src/system/kernel/arch/arm64/arch_platform.cpp`, `src/add-ons/accelerants/framebuffer/` |
 | Wi-Fi (BCM4378), Ethernet (BCM57762) | `src/add-ons/kernel/drivers/network/wlan/broadcomfmac/`, `.../ether/broadcom570x/` |
+| Wi-Fi and Bluetooth firmware from the Mac's EFI system partition | `src/bin/apple_firmware_import/` (host test: `test/run.sh`), `data/launch/system` |
+| Bluetooth (BCM4378's second function; not yet run) | `src/add-ons/kernel/drivers/bluetooth/pcie/bcm4377/` |
 | Serial port for user land, lab shell, lab network overlay | `src/add-ons/kernel/drivers/misc/debug_serial.cpp`, `tools/apple-silicon/` |

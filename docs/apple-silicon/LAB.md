@@ -108,6 +108,7 @@ and so has none of this:
 | the serial shell (`apple_serial_shell`, `debug_serial`) and the lab boot script | a shell without a password on a wire; a script that runs whatever is left in `/boot/home/run-once.sh` |
 | `apple_nvme` settings with `writable true` and a block range (`APPLE_LAB_NVME_SETTINGS`) | the range is that of one disk's partition; a user's install gets its own from the installer |
 | a run-once script (`APPLE_LAB_RUN_ONCE`) | lab only |
+| the Bluetooth stack outside the package and the `bcm4377` settings (`APPLE_LAB_BLUETOOTH`) | switches on a driver that has not been run on hardware |
 
 The lab's image files (`build/airos-apple-minimum.image`, the stick, the
 SSD's partition) therefore never leave the lab, and nothing under `state/`
@@ -155,17 +156,10 @@ Things to know:
   `/boot/system/non-packaged/data/firmware/broadcomfmac/apple-bwfm/`.
   `APPLE_LAB_PACKAGES` adds wpa_supplicant (an arm64 package of the ROCK 5
   work), `APPLE_LAB_NET_DRIVERS` the driver.
-- **No importer yet** for a user's own firmware. The plan
-  (`state/pcie-wifi-plan.md`, 3.4): the Asahi installer left the files in
-  `vendorfw/firmware.tar` (or `.cpio`) on the EFI system partition that
-  holds `m1n1/boot.bin`, the one `/chosen` names in
-  `asahi,efi-system-partition`. A program at boot would mount that
-  partition read-only, take the files named after the Wi-Fi node's
-  `brcm,board-type` (`brcmfmac*-pcie.apple,santorini*` here: the five files
-  the lab has) into the directory above, and bring the interface up again,
-  which makes the driver try once more. It needs the device tree in user
-  land, which nothing offers yet. Until then an image without
-  `APPLE_LAB_WIFI_FIRMWARE` has no Wi-Fi on a Mac.
+- A user's own firmware is imported at boot by `apple_firmware_import`
+  (next section). An image without `APPLE_LAB_WIFI_FIRMWARE` depends on it
+  for its Wi-Fi; the lab's images do not, and so do not show whether it
+  works.
 - The network's passphrase is in `state/wifi-credentials.txt` (mode 600), in
   the overlay made from it and in the lab images. To join another network
   from the build server without showing a passphrase:
@@ -186,6 +180,256 @@ Things to know:
 - Never run `sed -i` (or anything else that replaces the file) on
   `~/m1/log/vuart.log` on the Pi while the catcher runs: it keeps writing to
   the old file, and the console seems dead.
+
+## The firmware importer
+
+`apple_firmware_import` (`src/bin/apple_firmware_import`, in every arm64
+image, started at every boot by the job `apple-firmware-import` in
+`data/launch/system`) gives a Mac the firmware no image may carry:
+
+1. It reads the device tree (`/dev/bus/fdt/blob`). No tree, or a root node
+   that is not "apple,arm-platform": it quits. From the tree it takes
+   `/chosen` `asahi,efi-system-partition` (the GUID of the partition with
+   `m1n1/boot.bin` and `vendorfw/`) and every `brcm,board-type`
+   ("apple,santorini" here).
+2. It looks at every disk under `/dev/disk` for a GUID partition table with
+   that partition. If none has it, any EFI system partition with the
+   archive will do (a copy of `vendorfw/` on a USB stick's).
+3. It reads `vendorfw/firmware.tar`, or `firmware.cpio` if there is no tar,
+   from the partition's FAT file system. **Nothing is mounted and nothing
+   can be written**: the disk is opened for reading, and the partition
+   table, FAT (12, 16 and 32, long names, blocks of 512 to 4096 bytes) and
+   both archive formats are read by the program itself. (Nothing in air/OS
+   gives a program a partition by its GUID, so the table had to be read
+   anyway; a mount would also have shown up on the desktop.)
+4. From the archive it takes the files of this Mac's board:
+   `brcm/brcmfmac*-pcie.apple,<board>[-.]*` into
+   `/boot/system/non-packaged/data/firmware/broadcomfmac/apple-bwfm/`
+   (where the Wi-Fi driver looks) and `brcm/brcmbt*-apple,<board>-*` into
+   `.../firmware/bcm4377/` (the Bluetooth driver's). Most files of the
+   archive are hard links to another file with the same contents, often
+   another board's: the archive is indexed first and links are followed.
+   A device tree without a board type gets the files of all boards.
+5. The files appear under their names only when all of them are written,
+   the firmware image last, and what was imported is written down in
+   `.../firmware/apple_firmware_import.stamp`. At later boots the program
+   compares that with the archive's directory entry (size, time, first
+   cluster) and the checksum of `vendorfw/manifest.txt`, sees that the
+   files are still there, and quits.
+6. If there was no Wi-Fi firmware image before and the driver's interface
+   was already up, the interface is taken down and up again: bringing it
+   up makes the driver look for its firmware once more, then it scans, and
+   the net_server joins the saved network on the first scan result. No
+   second boot. A driver that had firmware (a lab image, an archive that
+   changed after a macOS update) is left alone and gets the new files at
+   its next start: the net_server joins a network by itself only once per
+   interface, so a restart would cost a working interface its network.
+
+`apple_firmware_import -v` says what it does; `-n` only lists, `-f` imports
+again, `--archive <file>` takes a `firmware.tar` from anywhere, and
+`--fdt`, `--disk`, `--wifi`, `--bluetooth`, `--stamp` replace what it would
+find by itself (the tests use them).
+
+What the layout is known from: the installer's packaging code
+(`asahi_firmware/core.py`, `cpio.py`, `wifi.py`, `bluetooth.py`, MIT; a
+copy is in `/mnt/HaikuWork/refs/asahi-installer`). Names in the tar are
+`brcm/brcmfmac<chip><rev>-pcie.apple,<board>[-<module>[-<vendor>[-<version>
+[-<antenna>]]]].<bin|txt|clm_blob|txcap_blob>`, cut as short as the
+contents allow, and `brcm/brcmbt<chip><stepping>-apple,<board>[-<vendor>]
+.<bin|ptb>`; the cpio has the same with `vendorfw/` in front, and a link
+there is an entry without data that shares the first file's inode.
+
+### What was tested (2026-12-01, without the Mac)
+
+- `src/bin/apple_firmware_import/test/run.sh` on the build host: the
+  program itself, built for Linux with the address sanitizer, against disk
+  images made with `sfdisk`, `mkfs.vfat` and mtools: GPT with blocks of 512
+  and of 4096 bytes, FAT32, FAT16 and FAT12, the archive's clusters in
+  pieces, a second EFI system partition without the firmware in front,
+  tar and cpio, a second run (nothing to do, nothing touched), a file gone
+  missing, a changed archive, a device tree that names another partition,
+  one that is no Mac's, a destination that cannot be written. The installed
+  files are compared with what went into the archive by checksum. The
+  readers also get some 30000 damaged device trees, archives and disks:
+  none crashes.
+- The same with **this Mac's real files and device tree**
+  (`run.sh /mnt/HaikuWork/m1imac/state/wifi-fw`, and `--fdt
+  state/ref/fedora-7.2.12.dtb`), and with archives written by the
+  installer's own, unchanged packaging code: the five files come out
+  byte for byte as the lab has them.
+- Inside air/OS, arm64, in QEMU (`test/guest-test.sh`; the rig in
+  `/mnt/HaikuWork/tmp/i207/v2` with `-device usb-storage,
+  logical_block_size=4096` for the test disk, read-only): the program from
+  the image's `haiku` package finds the disk under `/dev/disk`, reads GPT
+  and FAT32 from a device with blocks of 4096 bytes, installs into the
+  real directories, writes its stamp and its line in the syslog, and does
+  nothing the second time (0.6 s, emulated); without `--fdt` (the virtual
+  machine has no device tree) it quits at once. The launch daemon's log
+  has the job launched in the same second as the first servers and
+  "terminated: No error" two seconds later. The disk image had the same
+  checksum afterwards.
+
+### What was not, and has to be on the Mac
+
+- The real archive on the real partition (`nvme0n1p7`, through
+  `apple_nvme`). List it first:
+  `lab.sh fed 'sudo tar tvf /boot/efi/vendorfw/firmware.tar | grep -c .;
+  sudo tar tvf /boot/efi/vendorfw/firmware.tar | grep santorini'`
+  (where Fedora mounts the partition: `findmnt -S PARTUUID=<the GUID in /chosen>`).
+  Expected: the five `brcmfmac4378b1-pcie.apple,santorini*` names of
+  `state/wifi-fw`, some as "link to", and `brcmbt4378b1-apple,santorini-*`
+  `.bin` and `.ptb`.
+- **The restart of the interface** (step 6), and with it "Wi-Fi at the
+  first boot": nothing but the Mac has the driver. If the interface stays
+  without a network after the import, look at the order in the syslog
+  (`bwfm` "failed loadfirmware", the importer's "installed ...",
+  "restarted /dev/net/broadcomfmac/0") and try `ifconfig
+  /dev/net/broadcomfmac/0 down; ifconfig /dev/net/broadcomfmac/0 up` by
+  hand. The importer only restarts an interface that was up before it
+  installed the files; one that comes up later finds them. In a lab image
+  (which has the firmware) it never restarts anything.
+- Whether the launch job is early enough to beat the driver (then there
+  is no restart at all).
+- A lab image has both the lab's files and the importer: its first boot
+  imports the archive's files over the lab's (the same five, if all is
+  right; compare `sha256sum` of the directory with `state/wifi-fw`
+  afterwards) and restarts nothing.
+
+Steps, with a console (as a guest of the hypervisor, so that a Mac
+without Wi-Fi can still be talked to):
+
+	# build directory's UserBuildConfig: comment out APPLE_LAB_WIFI_FIRMWARE
+	jam -q @minimum-apple build haiku_loader.efi airos-apple-boot-archive
+	tools/lab.sh stick && tools/lab.sh ssd      # the Mac is in Fedora
+	tools/lab.sh run
+	tools/lab.sh log 'apple_firmware_import|bwfm|broadcomfmac'
+	tools/lab.sh sh 'ls -l /boot/system/non-packaged/data/firmware/broadcomfmac/apple-bwfm /boot/system/non-packaged/data/firmware/bcm4377'
+	tools/lab.sh sh 'apple_firmware_import -v'       # "nothing to do"
+	tools/lab.sh sh 'ifconfig /dev/net/broadcomfmac/0'
+
+Pass: the syslog has "installed 5 Wi-Fi and N Bluetooth firmware files",
+the interface has the device tree's address (`local-mac-address`; the
+lab's reference dump is in `state/ref`) and joins the saved
+network without anyone's help, and Fedora's checksums of the EFI system
+partition's files are what they were (`lab.sh fed 'sudo sha256sum
+/boot/efi/vendorfw/*'` before and after). Then the same started
+standalone (`lab.sh airos`), which only works if the import does.
+
+Known limits: the Wi-Fi driver asks for the firmware image, the regulatory
+and the transmit power table by board only
+(`brcmfmac4378b1-pcie.apple,santorini.bin`), which is what this Mac's
+archive has; a Mac whose archive names them by module or antenna too needs
+the longer names tried in `bwfm_loadfirmware()` (`pcie-wifi-plan.md`, 3.3).
+A boot volume that cannot be written gets no firmware.
+
+## Bluetooth
+
+`src/add-ons/kernel/drivers/bluetooth/pcie/bcm4377` drives the module's
+second PCIe function (`01:00.1`, 14e4:5f69). **It has never run.** It was
+written after Linux' `hci_bcm4377.c` (dual licensed, used under the MIT
+license; a copy is in `/mnt/HaikuWork/refs/linux-mit`), which is the only
+description of the chip's protocol there is; the file's header says how the
+chip is started. It is in every arm64 image and does nothing unless
+`/boot/home/config/settings/kernel/drivers/bcm4377` says `enable true`
+(`trace true` logs every ring entry). A lab image gets that file, the
+Bluetooth stack the minimum image lacks (outside the package: `hci`,
+`btCoreData`, `bluetooth`, `l2cap`, `libbluetooth.so`, `bluetooth_server`)
+and a line in the boot script that starts the server, with
+`APPLE_LAB_BLUETOOTH = 1 ;` in the build directory's `UserBuildConfig`.
+The image builds that way; nothing of it was started.
+
+It needs the firmware the importer installs
+(`brcmbt4378b1-apple,santorini-<vendor>.bin` and `.ptb` in
+`.../firmware/bcm4377/`); the lab has no copy of those, so the import has
+to work first (or copy the two files from Fedora's
+`/lib/firmware/vendor/brcm/` by hand).
+
+### Test plan
+
+As a hypervisor guest first (`lab.sh run`, serial console): a driver that
+hangs the boot of a standalone Mac leaves nothing to look at.
+
+	# UserBuildConfig: APPLE_LAB_BLUETOOTH = 1 ;
+	jam -q @minimum-apple build haiku_loader.efi airos-apple-boot-archive
+	tools/lab.sh stick && tools/lab.sh ssd && tools/lab.sh run
+	tools/lab.sh log 'bcm4377|bluetooth|apple dart'
+
+The syslog, in order (each line is a step that worked; the first one
+missing is where to look):
+
+| Line | Means |
+| --- | --- |
+| `BCM4378 at 1:0:1, board "apple,santorini", DMA through an IOMMU` | found, device tree read, the DART's module answers |
+| `function level reset` | or "power state reset"; "no way to reset" is a finding |
+| `OTP: chip "s=B1 ...", board "... V=u ..."`, `stepping "b1", vendor "u"` | BAR0's windows are right, the OTP is where the reference says |
+| `.../brcmbt4378b1-apple,santorini-u.bin, N bytes` | the importer's file was found |
+| `bootstage = 0 -> 2` and `firmware has booted` | the chip took the firmware through the DART |
+| `rti state = 0 -> 1`, `1 -> 2`, `control ring is ready` | the context was read |
+| `all rings created` | ten control messages, each acknowledged within a second |
+| `calibration data sent`, `PTB sent` | HCI commands and events work |
+| `address xx:xx:xx:xx:xx:xx (from the device tree)` | `local-bd-address` read backwards (`state/ref` has the lab Mac's); or "(the chip's own)" |
+| `up: N interrupts on vector V, M things found by looking without one` | N must not be 0 ("no interrupt has arrived": the MSI is dead and the driver polls every 50 ms); M should be small against N |
+
+No "apple dart ... FAULT" line may appear at any point.
+
+Then the stack (`bluetooth_server` logs "looking for radios" at its start;
+the lab image starts it from the boot script):
+
+	tools/lab.sh sh 'ls /dev/bluetooth/pcie/bcm4377'
+	tools/lab.sh sh 'bt_le scan'          # LE devices nearby
+	tools/lab.sh sh 'bt_le inquiry'       # classic devices in pairing mode
+
+Compare the address and the scan with Linux (`lab.sh fed 'bluetoothctl
+show; bluetoothctl --timeout 10 scan on'`): the address has to be the
+one Linux shows. Pairing a keyboard needs the Bluetooth preferences (not
+in the minimum image: a regular image, or the `Bluetooth` preferences
+added the way the stack is) and someone to put the keyboard into pairing
+mode and type the code; the lab's Keychron K4 pairs with the Cubie that
+way (`docs/cubie-a7s`). Pass: it types, and reconnects after `lab.sh run`.
+Last: close and open (`bluetooth_server --finish`, start it again): the
+function is reset and the chip starts a second time.
+
+### Assumed, not verified
+
+1. **How the function is reset.** Linux calls its PCI core, which tries
+   several ways; the driver uses a function level reset if the function
+   says it can (Linux' 108 ms between "resetting" and "reset done" fit
+   that), else D3hot and back, and puts the base registers back itself.
+2. **The reset leaves the chip in boot stage 0** also after the firmware
+   ran (a second open). If not: "bootstage is N and not 0".
+3. **DMA is coherent** with the CPU caches (the bridge's "dma-coherent" in
+   the device tree): rings and buffers are ordinary cached memory with
+   barriers. The Wi-Fi driver's rings are uncached, so this is new.
+4. **One reader of the stage registers.** The reference reads boot stage
+   and RTI status in its interrupt handler and takes the first change;
+   this driver has a thread that reads them after an interrupt and, while
+   the chip is being started, every 50 ms as well, and waits for the value
+   it needs. If reading BAR2 at such times upsets the chip, set the
+   interval up (`kBringUpPollInterval`).
+5. **The completion rings are polled once a second** when no interrupt
+   comes (host memory only, no register is read): a safety net that should
+   never find anything.
+6. **Sizes told to the firmware** are the reference's (ACL 1032, events
+   262, voice 258 bytes; 128 entries; ids and doorbells), not air/OS's
+   constants. The voice rings are created, as the reference does, though
+   the stack has no voice: what comes in is dropped.
+7. **The address** in the device tree is low byte first, as the chip
+   takes it: the bytes f0 .. .. .. .. 9c are the address 9c:..:f0 (its
+   first three bytes are those of the Wi-Fi address, which is what says
+   so).
+8. **Calibration**: stepping "b1" or "b3" takes `brcm,taurus-bf-cal-blob`,
+   others `brcm,taurus-cal-blob`; a chunk that is refused ends the start,
+   as in the reference.
+9. **The HCI layer's packets** are what the rings carry: commands, events
+   and ACL data without a type byte, an ACL packet no longer than 1032
+   bytes.
+10. **Quirks the reference tells its stack about** and air/OS's does not
+    know: the chip claims LE Coded PHY and MWS transport configuration and
+    refuses to use them, and puts flags into reserved bits of the PHY
+    fields of LE Extended Advertising Reports. If an LE scan or the
+    server's start-up stops at a refused command, this is why.
+11. The BCM4387 and BCM4388 of later Macs are in the table with the
+    reference's values; nobody here has one.
 
 ## The install on the internal SSD
 
