@@ -28,10 +28,34 @@
 #include "GLObject.h"
 #include "ResScroll.h"
 
+#include <dlfcn.h>
+
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "ObjectView"
 
 float displayScale = 1.0;
+
+
+/*!	The size of the view's frame in pixels: on a scaled desktop libGL
+	renders it with the frame buffer's pixels (BGL_DEVICE_PIXELS), and says
+	how many through BGLView::DrawableSize(). A libGL without it renders
+	view pixels.
+*/
+static void
+drawable_size(BGLView* view, GLint& width, GLint& height)
+{
+	typedef void (*DrawableSizeFunction)(BGLView* view, uint32* width,
+		uint32* height);
+	static DrawableSizeFunction drawableSize = (DrawableSizeFunction)dlsym(
+		RTLD_DEFAULT, "_ZN7BGLView12DrawableSizeEPjS0_");
+
+	uint32 frameWidth = view->Bounds().IntegerWidth() + 1;
+	uint32 frameHeight = view->Bounds().IntegerHeight() + 1;
+	if (drawableSize != NULL)
+		drawableSize(view, &frameWidth, &frameHeight);
+	width = frameWidth;
+	height = frameHeight;
+}
 float depthOfView = 30.0;
 float zRatio = 10.0;
 
@@ -244,8 +268,9 @@ ObjectView::AttachedToWindow()
 	glClearColor(bgColor[0], bgColor[1], bgColor[2], 1.0);
 	glColor3f(1.0, 1.0, 1.0);
 
-	glViewport(0, 0, (GLint)bounds.IntegerWidth() + 1,
-				(GLint)bounds.IntegerHeight() + 1);
+	GLint width, height;
+	drawable_size(this, width, height);
+	glViewport(0, 0, width, height);
 	glMatrixMode(GL_PROJECTION);
 	glLoadIdentity();
 
@@ -428,7 +453,13 @@ ObjectView::ObjectAtPoint(const BPoint &point)
 	}
 	glReadBuffer(GL_BACK);
 	uchar pixel[256];
-	glReadPixels((GLint)point.x, (GLint)(Bounds().bottom - point.y), 1, 1,
+	// the frame may have more pixels than the view (on a scaled desktop)
+	GLint width, height;
+	drawable_size(this, width, height);
+	float scaleX = width / (Bounds().Width() + 1);
+	float scaleY = height / (Bounds().Height() + 1);
+	glReadPixels((GLint)(point.x * scaleX),
+		(GLint)((Bounds().bottom - point.y) * scaleY), 1, 1,
 		GL_RGB, GL_UNSIGNED_BYTE, pixel);
 	int objNum = pixel[0];
 	objNum = (255 - objNum) >> 3;
@@ -564,7 +595,9 @@ ObjectView::FrameResized(float width, float height)
 	width = Bounds().Width();
 	height = Bounds().Height();
 	fYxRatio = height / width;
-	glViewport(0, 0, (GLint)width + 1, (GLint)height + 1);
+	GLint frameWidth, frameHeight;
+	drawable_size(this, frameWidth, frameHeight);
+	glViewport(0, 0, frameWidth, frameHeight);
 
 	// To prevent weird buffer contents
 	glClear(GL_COLOR_BUFFER_BIT);
