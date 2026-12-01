@@ -37,6 +37,7 @@
 
 	The device is read-only unless the driver settings file "apple_nvme" has
 	"writable true": this disk holds macOS and the machine's recovery system.
+	"write_first_block" and "write_last_block" restrict writing to a range.
 */
 
 
@@ -349,6 +350,8 @@ private:
 			dma_memory			fIdentifyBuffer;
 
 			bool				fWritable;
+			uint64				fWriteFirstBlock;
+			uint64				fWriteLastBlock;
 			uint64				fBlockCount;
 			uint32				fBlockSize;
 			size_t				fMaxTransferSize;
@@ -430,6 +433,8 @@ AppleNVMe::AppleNVMe()
 	fShutdownHook(false),
 	fDead(false),
 	fWritable(false),
+	fWriteFirstBlock(0),
+	fWriteLastBlock(UINT64_MAX),
 	fBlockCount(0),
 	fBlockSize(0),
 	fMaxTransferSize(0),
@@ -572,6 +577,15 @@ AppleNVMe::Init(fdt_device_module_info* fdt, fdt_device* device)
 	void* settings = load_driver_settings(APPLE_NVME_SETTINGS);
 	fWritable = get_driver_boolean_parameter(settings, "writable", false,
 		false);
+	// "write_first_block" and "write_last_block" narrow what may be written
+	// to one range of blocks (a partition): whoever tries the write path on
+	// a disk that also holds macOS wants the rest out of reach.
+	const char* first = get_driver_parameter(settings, "write_first_block",
+		NULL, NULL);
+	const char* last = get_driver_parameter(settings, "write_last_block",
+		NULL, NULL);
+	fWriteFirstBlock = first != NULL ? strtoull(first, NULL, 0) : 0;
+	fWriteLastBlock = last != NULL ? strtoull(last, NULL, 0) : UINT64_MAX;
 	unload_driver_settings(settings);
 
 	status_t status = apple_pmgr_power_on(fNode, "apple_nvme");
@@ -632,6 +646,10 @@ AppleNVMe::Init(fdt_device_module_info* fdt, fdt_device* device)
 		fWritable ? "WRITABLE (driver settings)"
 			: "read-only (\"writable true\" in the apple_nvme driver "
 				"settings allows writing)");
+	if (fWritable && (fWriteFirstBlock != 0 || fWriteLastBlock != UINT64_MAX)) {
+		TRACE_ALWAYS("writing only to blocks %" B_PRIu64 " to %" B_PRIu64
+			"\n", fWriteFirstBlock, fWriteLastBlock);
+	}
 	return B_OK;
 }
 
@@ -1094,6 +1112,16 @@ AppleNVMe::ReadWrite(bool write, off_t offset, const generic_io_vec* vecs,
 {
 	if (write && !fWritable)
 		return B_READ_ONLY_DEVICE;
+	if (write && fBlockSize != 0
+		&& ((uint64)offset / fBlockSize < fWriteFirstBlock
+			|| ((uint64)offset + length - 1) / fBlockSize > fWriteLastBlock)) {
+		TRACE_ERROR("write to blocks %" B_PRIu64 " to %" B_PRIu64 " refused: "
+			"outside the writable range %" B_PRIu64 " to %" B_PRIu64 "\n",
+			(uint64)offset / fBlockSize,
+			((uint64)offset + length - 1) / fBlockSize, fWriteFirstBlock,
+			fWriteLastBlock);
+		return B_READ_ONLY_DEVICE;
+	}
 	if (fBlockSize == 0 || length == 0 || offset < 0
 		|| offset % fBlockSize != 0 || length % fBlockSize != 0
 		|| length > fMaxTransferSize
