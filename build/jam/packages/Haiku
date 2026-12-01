@@ -422,6 +422,7 @@ AddBootModuleSymlinksToPackage
 	acpi@x86,x86_64,arm64
 	ahci
 	apple_nvme@arm64
+	apple_smc@arm64
 	ata
 	ata_adapter
 	bcm2711_emmc2@arm64

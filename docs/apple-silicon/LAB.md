@@ -56,6 +56,54 @@ Things to know:
   and `dd if=/dev/disk/nvme/0/raw ...` under air/OS. Compare ranges outside
   the partitions Fedora has mounted (those change while it runs).
 
+## Network drivers, Wi-Fi
+
+- The boot archive can carry network drivers
+  (`APPLE_BOOT_ARCHIVE_NET_DRIVERS = broadcomfmac ;` in the build
+  directory's `UserBuildConfig`): a driver under work is tried with
+  `lab.sh run`, without writing an image. The copy in the installed system
+  was seen to take over about ten seconds later, so block that one first, in
+  `/boot/system/settings/packages` on the volume that gets mounted:
+
+		Package haiku {
+			BlockedEntries {
+				add-ons/kernel/drivers/bin/broadcom570x
+			}
+		}
+
+  (a driver the lab image has outside the package, as `broadcomfmac`, has to
+  be left out of the image instead, `APPLE_LAB_NET_DRIVERS`; not tried).
+  Which volume that is, `lab.sh log 'Mounted boot'` says; with the PCIe
+  bridge in the archive it has been the stick every time so far. Keep stick
+  and SSD the same.
+- **The Wi-Fi firmware is Apple's.** It is never committed and never in an
+  image that leaves the lab. The lab's copy is in `state/wifi-fw/` (five
+  files `brcmfmac4378b1-pcie.apple,santorini*`, copied from Fedora's
+  `/lib/firmware/vendor/brcm/`); `APPLE_LAB_WIFI_FIRMWARE` names the
+  directory and the lab image gets the files in
+  `/boot/system/non-packaged/data/firmware/broadcomfmac/apple-bwfm/`.
+  `APPLE_LAB_PACKAGES` adds wpa_supplicant (an arm64 package of the ROCK 5
+  work), `APPLE_LAB_NET_DRIVERS` the driver.
+- The network's passphrase is in `state/wifi-credentials.txt` (mode 600) and
+  nowhere else. Join from the build server without showing it:
+
+		psk=$(awk -F= '/^psk=/{print $2}' state/wifi-credentials.txt)
+		tools/lab.sh sh "ifconfig /dev/net/broadcomfmac/0 join <ssid> $psk"
+
+  The serial shell does not echo, so the log does not get it.
+- The minimum image has no `nc`. For a throughput test: `ftpd -D` in the
+  guest, a user with a password (`useradd`, `passwd`; the prompt takes the
+  password from the serial port: `lab.sh pi 'printf "...\n" > vuart.in'`),
+  then `curl` from the build server: a file out, and `-T file
+  ftp://<address>//dev/null` in. Remove the user afterwards.
+- `APPLE_LAB_RUN_ONCE` puts a script into the image as
+  `/boot/home/run-once.sh`: `state/run-once/native-pcie.sh` is the one that
+  recorded PCIe, Ethernet and a Wi-Fi scan at a standalone boot. Its output
+  is read later from a guest: `mount -t bfs /dev/disk/nvme/0/9 /ssd`.
+- Never run `sed -i` (or anything else that replaces the file) on
+  `~/m1/log/vuart.log` on the Pi while the catcher runs: it keeps writing to
+  the old file, and the console seems dead.
+
 ## The install on the internal SSD
 
 - Partition 10 "airOS" (blocks 89056006 to 98784773, 37 GiB) was made in free

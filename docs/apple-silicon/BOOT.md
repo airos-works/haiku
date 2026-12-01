@@ -102,6 +102,25 @@ the lab `write_first_block` / `write_last_block` with the partition's blocks.
   every command is described a second time for the controller's IOMMU, and
   tags are shared by the admin and the I/O queue. The disk is read-only
   unless the driver settings say otherwise.
+- **PCIe is half set up.** m1n1 switches the bridge on and takes its ports
+  out of reset, but trains no link, and nobody gives the root ports bus
+  numbers or windows. `apple_pcie` does: reference clock, PERST#, link
+  training, bus numbers, a quarter of each address range per port. The 32
+  MSIs are inputs of the interrupt controller, one vector each.
+- **PCI device memory needs another kind of mapping** than the SoC's
+  registers: posted writes (Device-nGnRE) where those need non-posted ones
+  (nGnRnE). The kernel maps the bridge's windows that way; they are known
+  from the device tree before any driver comes.
+- **The DARTs of the PCIe ports cannot be bypassed.** A device sees only
+  what was mapped for it, at addresses the DART hands out (16 KiB pages, a
+  1 GiB window from 64 MiB on). Drivers go through the PCI bus manager's DMA
+  module (`bus/PCIDma.h`); the compatibility layer for FreeBSD's and
+  OpenBSD's network drivers maps every DMA allocation, which on arm64 covers
+  the packet buffers too.
+- **The Wi-Fi module has no power** when the boot loaders leave: its switch
+  is a GPIO of the system management controller. `apple_smc` wakes that
+  controller's RTKit and sets it (key `gP0d`); the bridge driver asks for it
+  before it trains port 0, so `apple_smc` is a boot module.
 - **The frame buffer has 10 bits per channel** (x2r10g10b10), 4480x2520 on the
   iMac. Loader, kernel console, frame buffer driver and app_server take it.
 - **No clock.** The real time clock is behind the system management
@@ -148,3 +167,39 @@ the lab `write_first_block` / `write_last_block` with the partition's blocks.
   was over the restarts that went this way.
 - The hypervisor shell of m1n1 has an `exec` of its own (it assembles its
   argument). Python's is `builtins.exec`.
+- U-Boot does not touch PCIe on this Mac: the kernel finds the ports as
+  m1n1 left them, link status 0xa9000208 (port 0, its device without power)
+  and 0xa9000000 (port 2), links untrained, BARs unassigned. (The driver
+  would leave a link alone that is up already; that path never ran.)
+- With the bridge's windows mapped for posted writes, the first BAR access
+  worked. What the other kind of mapping does there was not tried.
+- A port whose device has no power does not answer configuration requests
+  at all. The bridge driver answers for it (all ones), and for every
+  function that cannot be there.
+- The SMC's GPIO value is `0x01000000 | level` (as OpenBSD writes it), not
+  the `0x00800001` m1n1 uses for its display GPIOs. The firmware brings its
+  own log and crash buffers; nothing has to be mapped for it.
+- Apple's Wi-Fi firmware starts without a "macaddr" in its NVRAM, changes
+  50000 words of its own image, and never reports that it is up. The
+  address is in the device tree, not in the NVRAM file.
+- The NVRAM file of a module is picked by what its OTP says (here module
+  RASP, vendor u, version 6.5): `...santorini-RASP-u.txt`. The device tree
+  also names an antenna ("X3"); none of the 276 Wi-Fi files in this Mac's
+  vendor firmware has one in its name.
+- The firmware file has no RAM size in its header (the place holds
+  0xfafafafa): the size comes from the chip's memory banks, 0x1ce000 at
+  0x352000.
+- The PCI bus manager numbers buses as it finds them. With nothing behind
+  port 0, the Ethernet chip's bus 2 was "bus 1" to drivers: whatever names a
+  device to the hardware or the device tree (the DART's stream, the
+  requester ID, a node's `reg`) needs the hardware's number, which the DMA
+  module gives.
+- The Ethernet chip has no address of its own (it reads 00:10:18:00:00:00)
+  and the Wi-Fi chip none either: both are in the device tree.
+- A legacy driver in the boot archive is started before the boot volume is
+  mounted, where a network driver cannot start (no network stack). It is
+  now tried once more afterwards.
+- A boot module the bridge driver needs has to be in the system package's
+  list of boot modules too, not only in the boot archive: the first
+  standalone boot had no Wi-Fi because `apple_smc` was not ("Search for
+  generic/apple_smc/v1 failed").

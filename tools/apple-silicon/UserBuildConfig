@@ -73,5 +73,13 @@ rule UserBuildConfigRulePreImage
 		if $(APPLE_LAB_NET_DRIVERS) {
 			AddDriversToHaikuImage net : $(APPLE_LAB_NET_DRIVERS) ;
 		}
+
+		# A script the image runs once at its first boot (UserBootscript):
+		# for a boot without a console, whose results are read later.
+		if $(APPLE_LAB_RUN_ONCE) {
+			local runOnce = <apple-lab>$(APPLE_LAB_RUN_ONCE:BS) ;
+			SEARCH on $(runOnce) = $(APPLE_LAB_RUN_ONCE:D) ;
+			AddFilesToHaikuImage home : $(runOnce) : run-once.sh ;
+		}
 	}
 }
