@@ -1,0 +1,286 @@
+/*
+ * Copyright 2026, air/OS. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ *
+ * Register layouts follow m1n1 (src/pmgr.c, src/dart.c), U-Boot
+ * (drivers/power/domain/apple-pmgr.c, drivers/iommu/apple_dart.c) and
+ * OpenBSD (aplpmgr(4), apldart(4)).
+ */
+
+
+#include "apple_soc.h"
+
+#include <string.h>
+
+#include <KernelExport.h>
+
+extern "C" {
+#include <libfdt.h>
+}
+
+
+extern void* gFDT;
+
+
+// power state register of a PMGR domain
+#define PMGR_PS_TARGET_MASK		0x0000000f
+#define PMGR_PS_ACTUAL_MASK		0x000000f0
+#define PMGR_PS_ACTUAL_SHIFT	4
+#define PMGR_PS_ACTIVE			0xf
+// set by the hardware when the domain lost its clock or power; written back
+// as ones they would be cleared, so they are masked out of every write
+#define PMGR_PS_WAS_PWRGATED	0x00000100
+#define PMGR_PS_WAS_CLKGATED	0x00000200
+#define PMGR_PS_FLAGS			(PMGR_PS_WAS_PWRGATED | PMGR_PS_WAS_CLKGATED)
+#define PMGR_PS_TIMEOUT			50000	// us; a domain takes far less
+#define PMGR_MAX_DEPTH			8
+
+// DART (the IOMMU), "t8020" type: M1 family
+#define DART_PARAMS2			0x0004
+#define  DART_PARAMS2_BYPASS_SUPPORT (1 << 0)
+#define DART_T8020_TCR(stream)	(0x0100 + 4 * (stream))
+#define  DART_T8020_TCR_BYPASS_DART	(1 << 8)
+#define  DART_T8020_TCR_BYPASS_DAPF	(1 << 12)
+#define DART_T8020_STREAMS		16
+#define DART_REGISTER_SIZE		0x4000
+
+
+bool
+apple_soc_present()
+{
+	return gFDT != NULL
+		&& fdt_node_check_compatible(gFDT, 0, "apple,arm-platform") == 0;
+}
+
+
+static uint64
+read_cells(const fdt32_t* cells, int count)
+{
+	uint64 value = 0;
+	for (int i = 0; i < count; i++)
+		value = (value << 32) | fdt32_to_cpu(cells[i]);
+	return value;
+}
+
+
+static int
+cell_count(int node, const char* property, int defaultCount)
+{
+	int length;
+	const fdt32_t* cells = (const fdt32_t*)fdt_getprop(gFDT, node, property,
+		&length);
+	if (cells == NULL || length != 4)
+		return defaultCount;
+	return fdt32_to_cpu(*cells);
+}
+
+
+/*!	The first "reg" entry of \a node as a CPU physical address: the SoC bus'
+	"ranges" are the identity on these machines, so only the cell counts of
+	the parent matter.
+*/
+static bool
+node_reg(int node, phys_addr_t* _base, size_t* _size)
+{
+	int parent = fdt_parent_offset(gFDT, node);
+	if (parent < 0)
+		return false;
+	int addressCells = cell_count(parent, "#address-cells", 2);
+	int sizeCells = cell_count(parent, "#size-cells", 1);
+	int length;
+	const fdt32_t* reg = (const fdt32_t*)fdt_getprop(gFDT, node, "reg",
+		&length);
+	if (reg == NULL || addressCells < 1 || addressCells > 2 || sizeCells < 1
+		|| sizeCells > 2 || length < (addressCells + sizeCells) * 4) {
+		return false;
+	}
+	*_base = read_cells(reg, addressCells);
+	*_size = read_cells(reg + addressCells, sizeCells);
+	return true;
+}
+
+
+int
+apple_fdt_node_at(const char* compatible, phys_addr_t base)
+{
+	if (gFDT == NULL)
+		return -1;
+	int node = -1;
+	while ((node = fdt_node_offset_by_compatible(gFDT, node, compatible))
+			>= 0) {
+		phys_addr_t nodeBase;
+		size_t size;
+		if (node_reg(node, &nodeBase, &size) && nodeBase == base)
+			return node;
+	}
+	return -1;
+}
+
+
+//	#pragma mark - power manager
+
+
+static status_t
+pmgr_domain_on(int domain, int depth)
+{
+	if (depth > PMGR_MAX_DEPTH
+		|| fdt_node_check_compatible(gFDT, domain, "apple,pmgr-pwrstate")
+			!= 0) {
+		return B_BAD_DATA;
+	}
+	const char* label = (const char*)fdt_getprop(gFDT, domain, "label", NULL);
+	if (label == NULL)
+		label = fdt_get_name(gFDT, domain, NULL);
+
+	// what this domain depends on comes first
+	int length;
+	const fdt32_t* parents = (const fdt32_t*)fdt_getprop(gFDT, domain,
+		"power-domains", &length);
+	for (int i = 0; parents != NULL && i < length / 4; i++) {
+		int parent = fdt_node_offset_by_phandle(gFDT,
+			fdt32_to_cpu(parents[i]));
+		if (parent < 0)
+			return B_BAD_DATA;
+		status_t status = pmgr_domain_on(parent, depth + 1);
+		if (status != B_OK)
+			return status;
+	}
+
+	// the domain's register: an offset into the PMGR block it sits in
+	int pmgr = fdt_parent_offset(gFDT, domain);
+	phys_addr_t pmgrBase;
+	size_t pmgrSize;
+	const fdt32_t* reg = (const fdt32_t*)fdt_getprop(gFDT, domain, "reg",
+		&length);
+	if (pmgr < 0 || !node_reg(pmgr, &pmgrBase, &pmgrSize) || reg == NULL
+		|| length < 8 || fdt32_to_cpu(reg[0]) + 4 > pmgrSize) {
+		return B_BAD_DATA;
+	}
+	phys_addr_t address = pmgrBase + fdt32_to_cpu(reg[0]);
+
+	void* mapped;
+	area_id area = map_physical_memory("apple pmgr power state",
+		address & ~(phys_addr_t)(B_PAGE_SIZE - 1), B_PAGE_SIZE,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		&mapped);
+	if (area < 0)
+		return area;
+	volatile uint32* state = (volatile uint32*)((addr_t)mapped
+		+ (address & (B_PAGE_SIZE - 1)));
+
+	status_t status = B_OK;
+	uint32 before = *state;
+	if (((before & PMGR_PS_ACTUAL_MASK) >> PMGR_PS_ACTUAL_SHIFT)
+			!= PMGR_PS_ACTIVE
+		|| (before & PMGR_PS_TARGET_MASK) != PMGR_PS_ACTIVE) {
+		*state = (before & ~(PMGR_PS_FLAGS | PMGR_PS_TARGET_MASK))
+			| PMGR_PS_ACTIVE;
+		bigtime_t deadline = system_time() + PMGR_PS_TIMEOUT;
+		while (((*state & PMGR_PS_ACTUAL_MASK) >> PMGR_PS_ACTUAL_SHIFT)
+				!= PMGR_PS_ACTIVE) {
+			if (system_time() > deadline) {
+				status = B_TIMED_OUT;
+				break;
+			}
+			spin(10);
+		}
+		dprintf("apple pmgr: power domain %s at %#" B_PRIxPHYSADDR ": %#"
+			B_PRIx32 " -> %#" B_PRIx32 "%s\n", label, address, before, *state,
+			status == B_OK ? "" : " (did not come up)");
+	}
+
+	delete_area(area);
+	return status;
+}
+
+
+status_t
+apple_pmgr_power_on(int node, const char* name)
+{
+	if (gFDT == NULL || node < 0)
+		return B_BAD_VALUE;
+	int length;
+	const fdt32_t* domains = (const fdt32_t*)fdt_getprop(gFDT, node,
+		"power-domains", &length);
+	if (domains == NULL)
+		return B_OK;
+
+	// "#power-domain-cells" is 0 for these domains: a list of phandles
+	for (int i = 0; i < length / 4; i++) {
+		int domain = fdt_node_offset_by_phandle(gFDT,
+			fdt32_to_cpu(domains[i]));
+		status_t status = domain < 0 ? B_BAD_DATA : pmgr_domain_on(domain, 0);
+		if (status != B_OK) {
+			dprintf("apple pmgr: %s: power domain %d of %d: %s\n", name, i,
+				length / 4, strerror(status));
+			return status;
+		}
+	}
+	return B_OK;
+}
+
+
+//	#pragma mark - DART
+
+
+status_t
+apple_dart_bypass(int node, const char* name)
+{
+	if (gFDT == NULL || node < 0)
+		return B_BAD_VALUE;
+	int length;
+	const fdt32_t* iommus = (const fdt32_t*)fdt_getprop(gFDT, node, "iommus",
+		&length);
+	if (iommus == NULL)
+		return B_OK;
+
+	// "#iommu-cells" is 1 for a DART: pairs of phandle and stream
+	if (length % 8 != 0)
+		return B_BAD_DATA;
+	for (int i = 0; i < length / 4; i += 2) {
+		int dart = fdt_node_offset_by_phandle(gFDT, fdt32_to_cpu(iommus[i]));
+		uint32 stream = fdt32_to_cpu(iommus[i + 1]);
+		phys_addr_t base;
+		size_t size;
+		if (dart < 0 || stream >= DART_T8020_STREAMS
+			|| !node_reg(dart, &base, &size) || size < DART_REGISTER_SIZE) {
+			return B_BAD_DATA;
+		}
+		if (fdt_node_check_compatible(gFDT, dart, "apple,t8103-dart") != 0) {
+			dprintf("apple dart: %s: DART at %#" B_PRIxPHYSADDR " is of an "
+				"unsupported type\n", name, base);
+			return B_NOT_SUPPORTED;
+		}
+
+		// the DART has a power domain of its own
+		status_t status = apple_pmgr_power_on(dart, name);
+		if (status != B_OK)
+			return status;
+
+		void* mapped;
+		area_id area = map_physical_memory("apple dart", base,
+			DART_REGISTER_SIZE, B_ANY_KERNEL_ADDRESS,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mapped);
+		if (area < 0)
+			return area;
+		volatile uint32* registers = (volatile uint32*)mapped;
+
+		if ((registers[DART_PARAMS2 / 4] & DART_PARAMS2_BYPASS_SUPPORT) == 0) {
+			dprintf("apple dart: %s: DART at %#" B_PRIxPHYSADDR " cannot "
+				"bypass\n", name, base);
+			status = B_NOT_SUPPORTED;
+		} else {
+			uint32 before = registers[DART_T8020_TCR(stream) / 4];
+			registers[DART_T8020_TCR(stream) / 4]
+				= DART_T8020_TCR_BYPASS_DART | DART_T8020_TCR_BYPASS_DAPF;
+			dprintf("apple dart: %s: DART at %#" B_PRIxPHYSADDR " stream %"
+				B_PRIu32 ": bypass (TCR %#" B_PRIx32 " -> %#" B_PRIx32 ")\n",
+				name, base, stream, before,
+				registers[DART_T8020_TCR(stream) / 4]);
+		}
+		delete_area(area);
+		if (status != B_OK)
+			return status;
+	}
+	return B_OK;
+}

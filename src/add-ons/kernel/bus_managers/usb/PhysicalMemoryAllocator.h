@@ -20,7 +20,8 @@ public:
 										size_t minSize,
 										size_t maxSize,
 										uint32 maxBlockCount,
-										bool uncached = false);
+										bool uncached = false,
+										bool anyAddress = false);
 									~PhysicalMemoryAllocator();
 
 		status_t					InitCheck() { return fStatus; }
@@ -28,7 +29,8 @@ public:
 static	area_id					AllocateArea(const char* name, size_t size,
 										void** logicalAddress,
 										phys_addr_t* physicalAddress,
-										bool uncached, uint32 flags = 0);
+										bool uncached, uint32 flags = 0,
+										bool anyAddress = false);
 
 		status_t					Allocate(size_t size,
 										void **logicalAddress,
@@ -49,6 +51,9 @@ private:
 		char						*fName;
 		status_t					fStatus;
 		bool						fUncached;
+		bool						fAnyAddress;
+			// the memory may lie above 4 GB: for controllers that take
+			// 64 bit addresses, on machines without memory below
 
 		mutex						fLock;
 		Chunk*						fChunks;

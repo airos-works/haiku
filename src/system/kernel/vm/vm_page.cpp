@@ -3684,4 +3684,15 @@ vm_page_max_address()
 }
 
 
+/*!	Returns the address of the first page of physical memory. Above 4 GB on
+	machines that have their memory there (Apple Silicon): a restriction to
+	32 bit physical addresses cannot be met at all then.
+*/
+phys_addr_t
+vm_page_min_address()
+{
+	return (phys_addr_t)sPhysicalPageOffset * B_PAGE_SIZE;
+}
+
+
 RANGE_MARKER_FUNCTION_END(vm_page)

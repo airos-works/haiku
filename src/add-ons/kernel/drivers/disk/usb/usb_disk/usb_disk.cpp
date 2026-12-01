@@ -24,6 +24,7 @@
 #include <fs/devfs.h>
 #include <syscall_restart.h>
 #include <util/AutoLock.h>
+#include <vm/vm_page.h>
 
 #include "IOSchedulerSimple.h"
 
@@ -1107,7 +1108,12 @@ usb_disk_update_capacity(device_lun* lun)
 
 	if (lun->io_scheduler == NULL) {
 		dma_restrictions restrictions = {};
-		restrictions.high_address = UINT32_MAX;
+		// A host controller may take the buffers' physical addresses as
+		// they are, and then 32 bit ones only. A machine whose memory
+		// starts above 4 GB (Apple Silicon) has no such controller, and no
+		// memory that could meet the restriction either.
+		if (vm_page_min_address() <= UINT32_MAX)
+			restrictions.high_address = UINT32_MAX;
 		restrictions.max_transfer_size = (lun->block_size * MAX_IO_BLOCKS);
 		if (lun->device->bulk_max_packet_size >= 1024
 			&& lun->block_size <= MAX_SUPERSPEED_IO_SIZE) {

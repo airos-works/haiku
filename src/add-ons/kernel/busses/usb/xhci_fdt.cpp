@@ -23,6 +23,10 @@
 #include "usb_fdt.h"
 #include "xhci.h"
 
+#ifdef __aarch64__
+#include "apple_soc.h"
+#endif
+
 
 extern device_manager_info* gDeviceManager;
 extern usb_for_controller_interface* gUSB;
@@ -35,6 +39,9 @@ extern usb_for_controller_interface* gUSB;
 #define DWC3_GCTL					0xc110
 #define DWC3_GCTL_PRTCAPDIR_MASK	(3 << 12)
 #define DWC3_GCTL_PRTCAPDIR_HOST	(1 << 12)
+#define DWC3_GCTL_CORESOFTRESET		(1 << 11)
+#define DWC3_GCTL_SCALEDOWN_MASK	(3 << 4)
+#define DWC3_GCTL_DISSCRAMBLE		(1 << 3)
 #define DWC3_GSNPSID				0xc120
 #define DWC3_GLOBALS_END			0xc200
 
@@ -120,8 +127,10 @@ extern usb_for_controller_interface* gUSB;
 #define DWC3_GUSB2PHYCFG0			0xc200
 #define DWC3_GUSB2PHYCFG_SUSPHY		(1u << 6)
 #define DWC3_GUSB2PHYCFG_ENBLSLPM	(1u << 8)
+#define DWC3_GUSB2PHYCFG_PHYSOFTRST	(1u << 31)
 #define DWC3_GUSB3PIPECTL0			0xc2c0
 #define DWC3_GUSB3PIPECTL_SUSPHY	(1u << 17)
+#define DWC3_GUSB3PIPECTL_PHYSOFTRST (1u << 31)
 #define DWC3_GLOBALS_MAPPED			0xc300
 
 struct xhci_fdt_info {
@@ -131,7 +140,11 @@ struct xhci_fdt_info {
 
 
 static const char* const kCompatible[] = {
-	"snps,dwc3", "generic-xhci", "xhci-platform", NULL
+	"snps,dwc3", "generic-xhci", "xhci-platform",
+	// The DWC3 cores of Apple's M1 family, one per Thunderbolt port. Their
+	// node says nothing of "snps,dwc3", the glue registers follow the
+	// core's.
+	"apple,t8103-dwc3", NULL
 };
 
 
@@ -543,6 +556,83 @@ dwc3_prepare_host(phys_addr_t base, size_t size, const char* name,
 }
 
 
+#ifdef __aarch64__
+
+
+/*!	A DWC3 core of an Apple M1 (t8103). m1n1 set up the USB 2 part of the
+	port's Type-C PHY, and U-Boot ran the core as a host, but switched its
+	power domain off again when it left. So: power for the core and its two
+	DARTs, the DARTs in bypass (they can, and the core takes 64 bit
+	addresses), then the reset and host mode set up of U-Boot's xhci-dwc3.
+*/
+static status_t
+apple_dwc3_power_up(phys_addr_t base, const char* name,
+	bool* _brokenPortDisable)
+{
+	int node = apple_fdt_node_at("apple,t8103-dwc3", base);
+	if (node < 0)
+		return B_ENTRY_NOT_FOUND;
+
+	status_t status = apple_pmgr_power_on(node, name);
+	if (status == B_OK)
+		status = apple_dart_bypass(node, name);
+	if (status != B_OK)
+		return status;
+
+	void* address;
+	area_id area = map_physical_memory("DWC3 globals (xhci)", base,
+		DWC3_GLOBALS_MAPPED, B_ANY_KERNEL_ADDRESS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &address);
+	if (area < 0)
+		return area;
+	volatile uint32* registers = (volatile uint32*)address;
+
+	uint32 id = registers[DWC3_GSNPSID / 4];
+	uint32 product = id >> 16;
+	if (product != 0x5533 && product != 0x3331 && product != 0x3332) {
+		dprintf("xhci: %s: not a DesignWare USB3 core (GSNPSID %#" B_PRIx32
+			")\n", name, id);
+		delete_area(area);
+		return B_NOT_SUPPORTED;
+	}
+
+	// core soft reset with both PHY interfaces held in reset meanwhile
+	uint32 controlBefore = registers[DWC3_GCTL / 4];
+	registers[DWC3_GCTL / 4] = controlBefore | DWC3_GCTL_CORESOFTRESET;
+	registers[DWC3_GUSB3PIPECTL0 / 4] |= DWC3_GUSB3PIPECTL_PHYSOFTRST;
+	registers[DWC3_GUSB2PHYCFG0 / 4] |= DWC3_GUSB2PHYCFG_PHYSOFTRST;
+	snooze(100000);
+	registers[DWC3_GUSB3PIPECTL0 / 4] &= ~DWC3_GUSB3PIPECTL_PHYSOFTRST;
+	registers[DWC3_GUSB2PHYCFG0 / 4] &= ~DWC3_GUSB2PHYCFG_PHYSOFTRST;
+	snooze(100000);
+	registers[DWC3_GCTL / 4] &= ~DWC3_GCTL_CORESOFTRESET;
+
+	// host mode, and the USB 2 PHY neither suspended nor sleeping (the
+	// tree's "snps,dis_u2_susphy_quirk" and "snps,dis_enblslpm_quirk" of
+	// older bindings)
+	uint32 control = registers[DWC3_GCTL / 4];
+	control &= ~(DWC3_GCTL_PRTCAPDIR_MASK | DWC3_GCTL_SCALEDOWN_MASK
+		| DWC3_GCTL_DISSCRAMBLE);
+	control |= DWC3_GCTL_PRTCAPDIR_HOST;
+	registers[DWC3_GCTL / 4] = control;
+	registers[DWC3_GUSB2PHYCFG0 / 4] &= ~(DWC3_GUSB2PHYCFG_SUSPHY
+		| DWC3_GUSB2PHYCFG_ENBLSLPM);
+	snooze(1000);
+
+	*_brokenPortDisable = product == 0x5533 && (id & 0xffff) <= 0x300a;
+	dprintf("xhci: %s: Apple DWC3 core %#" B_PRIx32 " up: GCTL %#" B_PRIx32
+		" -> %#" B_PRIx32 ", GUSB2PHYCFG %#" B_PRIx32 ", GUSB3PIPECTL %#"
+		B_PRIx32 "\n", name, id, controlBefore, registers[DWC3_GCTL / 4],
+		registers[DWC3_GUSB2PHYCFG0 / 4], registers[DWC3_GUSB3PIPECTL0 / 4]);
+
+	delete_area(area);
+	return B_OK;
+}
+
+
+#endif	// __aarch64__
+
+
 /*!	The SC8280XP's DWC3 cores, as the Qualcomm UEFI leaves them. Reading an
 	unpowered or unclocked core is a fatal bus error, so look at the global
 	clock controller first. Their DMA goes through the apps SMMU (MMU-500,
@@ -695,8 +785,14 @@ supports_fdt(device_node* parent)
 	// power, from a Type-C controller that nothing here drives yet. On the
 	// ROCK 5 ITX running that core (usb@fc000000) as a host froze the
 	// system early in the boot.
-	if (fdt->get_prop(device, "usb-role-switch", NULL) != NULL)
+	// An Apple port's Type-C controller negotiates and powers the port by
+	// itself, and the tree says which role the core takes meanwhile.
+	if (fdt->get_prop(device, "usb-role-switch", NULL) != NULL
+		&& !(usb_fdt_has_string(fdt, device, "compatible", "apple,t8103-dwc3")
+			&& usb_fdt_has_string(fdt, device, "role-switch-default-mode",
+				"host"))) {
 		return 0;
+	}
 	return 0.8f;
 }
 
@@ -759,7 +855,21 @@ init_fdt(device_node* node, void** cookie)
 		}
 		gDeviceManager->put_node(glue);
 	}
-	if (resources.iommu && !qualcomm) {
+	bool apple = false;
+#ifdef __aarch64__
+	apple = usb_fdt_has_string(fdt, device, "compatible", "apple,t8103-dwc3");
+	if (status == B_OK && apple) {
+		status = apple_dwc3_power_up(resources.register_base, name,
+			&platform.broken_port_disable);
+		// Memory starts above 4 GB here and the DARTs are bypassed.
+		platform.dma_64bit = true;
+		// SuperSpeed needs the Type-C PHY set up for the cable's
+		// orientation, which nothing does yet: the firmware leaves the
+		// ports running at high speed.
+		platform.usb2_only = true;
+	}
+#endif
+	if (resources.iommu && !qualcomm && !apple) {
 		dprintf("xhci: unsupported IOMMU for %s\n", name);
 		status = B_NOT_SUPPORTED;
 	}
