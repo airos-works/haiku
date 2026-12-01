@@ -56,6 +56,24 @@ Things to know:
   and `dd if=/dev/disk/nvme/0/raw ...` under air/OS. Compare ranges outside
   the partitions Fedora has mounted (those change while it runs).
 
+## The install on the internal SSD
+
+- Partition 10 "airOS" (blocks 89056006 to 98784773, 37 GiB) was made in free
+  space with `sgdisk` from Fedora; the table before that is in
+  `state/ref/gpt-before-airos.bin`. An image goes in from Fedora:
+  `gzip -c image | ssh ... 'gunzip | sudo dd of=/dev/disk/by-partlabel/airOS'`.
+- `state/apple_nvme.settings` holds the driver settings with that range; the
+  build directory's `UserBuildConfig` names it (`APPLE_LAB_NVME_SETTINGS`).
+- A bundle without a boot archive (`lab.sh bundle --efi <loader>`, then
+  `lab.sh boot`) boots the install as a hypervisor guest: the loader finds
+  the SSD's system first.
+- Standalone: in Fedora, `sudo grub2-reboot airos && sudo systemctl reboot`.
+  There is no console then. A file `/boot/home/run-once.sh` on the install is
+  run once at the next boot, its output kept in `run-once.log`; end it with
+  `shutdown -r` and the Mac comes back to Fedora by itself.
+- `run/nvme/` has the reference checksums (`sentinels*.txt`, `fedref.sh`):
+  ranges outside the air/OS partition that must never change.
+
 ## Setting it up
 
 `/mnt/Documents/AppleSiliconLab.txt` is what the owner did: macOS settings,

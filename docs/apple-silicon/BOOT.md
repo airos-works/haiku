@@ -46,6 +46,33 @@ file. It can be
   serial console and a way to look into the machine,
 - or installed as stage 2.
 
+## Booting from the internal SSD
+
+The installed system needs none of that. The lab Mac has a GPT partition
+"airOS" (the BFS type) in the free space between the other systems, and the
+image copied into it. The image's file system has blocks of 4 KiB, the size
+of the disk's sectors, and is "growable": it takes the whole partition at the
+first boot.
+
+U-Boot starts the EFI boot manager of the EFI system partition it is paired
+with, here Fedora's GRUB. A menu entry there chainloads the air/OS loader:
+
+	menuentry "air/OS" --id airos {
+		insmod part_gpt
+		insmod fat
+		insmod chain
+		search --no-floppy --fs-uuid --set=root <UUID of the ESP>
+		chainloader /EFI/airos/haiku_loader.efi
+	}
+
+The loader prefers the disk it came from, finds the BFS partition and loads
+the kernel and `apple_nvme` from it. `sudo grub2-reboot airos` in Fedora picks
+the entry for the next start only.
+
+The driver writes only if its settings on the boot volume say so
+(`home/config/settings/kernel/drivers/apple_nvme`): `writable true`, and in
+the lab `write_first_block` / `write_last_block` with the partition's blocks.
+
 ## What the kernel finds, and does about it
 
 - **No GIC.** Device interrupts come through Apple's AIC and raise IRQ. The
