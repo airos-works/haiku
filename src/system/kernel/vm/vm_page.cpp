@@ -66,6 +66,13 @@
 #define SCRUB_SIZE 32
 	// this many pages will be cleared at once in the page scrubber thread
 
+#if B_HAIKU_64_BIT && !DEBUG_PAGE_QUEUE && !DEBUG_PAGE_ACCESS \
+	&& !VM_PAGE_ALLOCATION_TRACKING_AVAILABLE
+// There is one for every page of the physical address range: keep it to a
+// cache line.
+STATIC_ASSERT(sizeof(vm_page) == 64);
+#endif
+
 
 // The page reserve an allocation of the certain priority must not touch.
 static const size_t kPageReserveForPriority[] = {
@@ -168,6 +175,7 @@ update_cache_churn()
 static vm_page *sPages;
 static page_num_t sPhysicalPageOffset;
 vm_page* gPageArrayOrigin;
+vm_page* gPageLinkBase;
 static page_num_t sNumPages;
 static page_num_t sNonExistingPages;
 	// pages in the sPages array that aren't backed by physical memory
@@ -971,7 +979,7 @@ dump_page_long(int argc, char **argv)
 		kprintf("physical_number: - (not in the page array)\n");
 	kprintf("cache:           %p\n", page->Cache());
 	kprintf("cache_offset:    %" B_PRIuPHYSADDR "\n", page->cache_offset);
-	kprintf("cache_next:      %p\n", page->cache_next);
+	kprintf("cache_next:      %p\n", (vm_page*)page->cache_next);
 	kprintf("state:           %s\n", page_state_to_string(page->State()));
 	kprintf("wired_count:     %d\n", page->WiredCount());
 	kprintf("usage_count:     %d\n", page->usage_count);
@@ -2782,12 +2790,20 @@ vm_page_init(kernel_args *args)
 
 	new (&sPageReservationWaiters) PageReservationWaiterList;
 
+	// VMPageLink holds a page's index plus one in 32 bits
+	if (sNumPages >= 0xffffffff) {
+		panic("vm_page_init: too many pages for 32-bit links: %#"
+			B_PRIxPHYSADDR, sNumPages);
+	}
+
 	// map in the new free page table
 	sPages = (vm_page *)vm_allocate_early(args, sNumPages * sizeof(vm_page),
 		~0L, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0);
 	// a page's number is its distance from here (vm_page::PhysicalPageNumber())
 	gPageArrayOrigin = (vm_page*)((addr_t)sPages
 		- (addr_t)sPhysicalPageOffset * sizeof(vm_page));
+	// a link to a page is its index plus one (VMPageLink)
+	gPageLinkBase = sPages - 1;
 
 	TRACE(("vm_init: putting free_page_table @ %p, # ents %" B_PRIuPHYSADDR
 		" (size %#" B_PRIxPHYSADDR ")\n", sPages, sNumPages,

@@ -65,7 +65,7 @@ struct VMCachePagesTreeDefinition {
 			: (key < node->cache_offset ? -1 : 1);
 	}
 
-	static NodeType** GetListLink(NodeType* node)
+	static VMPageLink* GetListLink(NodeType* node)
 	{
 		return &node->cache_next;
 	}

@@ -32,6 +32,7 @@
 
 
 class AsyncIOCallback;
+struct vm_page;
 struct vm_page_mapping;
 struct VMCache;
 struct VMCacheRef;
@@ -112,6 +113,30 @@ struct VMCacheRef {
 };
 
 
+/*!	A link from one page descriptor to another in 32 bits, where a pointer
+	takes 64: the linked page's index in the page array plus one, or 0 for
+	none. It converts from and to vm_page*, so code that sets or follows the
+	link reads as it would with a pointer. Only descriptors in the page array
+	can be linked; vm_page_init() makes sure that the indices fit (2^32 pages
+	are 16 TiB of physical address range).
+*/
+class VMPageLink {
+public:
+	inline						VMPageLink();
+
+	inline						operator vm_page*() const;
+	inline	VMPageLink&			operator=(vm_page* page);
+	inline	bool				operator==(const vm_page* page) const;
+	inline	bool				operator!=(const vm_page* page) const;
+
+private:
+	static	inline uint32		_Index(const vm_page* page);
+
+private:
+			uint32				fIndex;
+};
+
+
 struct vm_page {
 	// The physical page number is not stored: it is the page's place in the
 	// page array (PhysicalPageNumber()).
@@ -127,7 +152,6 @@ public:
 								// Introduce a new 64 bit type page_off_t!
 
 	SplayTreeLink<vm_page>	cache_link;
-	vm_page*				cache_next;
 
 	vm_page_mappings		mappings;
 
@@ -178,6 +202,11 @@ public:
 
 private:
 	uint16					fWiredCount;
+
+public:
+	VMPageLink				cache_next;
+		// the next page of the cache (VMCachePagesTree); it goes beside the
+		// four bytes above, where the struct had padding
 };
 
 
@@ -210,6 +239,61 @@ extern vm_page* gPageArrayOrigin;
 	// Where the page array would start if it began at physical page 0, so
 	// that a page's number is its distance from here. Set up by
 	// vm_page_init(); never dereferenced.
+extern vm_page* gPageLinkBase;
+	// One descriptor before the page array: a VMPageLink is the linked
+	// page's distance from here, so that 0 can stand for none. Set up by
+	// vm_page_init(); never dereferenced.
+
+
+inline
+VMPageLink::VMPageLink()
+	:
+	fIndex(0)
+{
+}
+
+
+inline
+VMPageLink::operator vm_page*() const
+{
+	return fIndex != 0 ? gPageLinkBase + fIndex : NULL;
+}
+
+
+inline VMPageLink&
+VMPageLink::operator=(vm_page* page)
+{
+	fIndex = _Index(page);
+	return *this;
+}
+
+
+inline bool
+VMPageLink::operator==(const vm_page* page) const
+{
+	return fIndex == _Index(page);
+}
+
+
+inline bool
+VMPageLink::operator!=(const vm_page* page) const
+{
+	return fIndex != _Index(page);
+}
+
+
+/*static*/ inline uint32
+VMPageLink::_Index(const vm_page* page)
+{
+	// a constant NULL folds to 0
+	if (page == NULL)
+		return 0;
+
+	ASSERT_PRINT(page > gPageLinkBase
+			&& (page_num_t)(page - gPageLinkBase) <= 0xffffffff,
+		"page %p cannot be linked", page);
+	return page - gPageLinkBase;
+}
 
 
 /*!	Only for pages in the page array: the markers that are not (see

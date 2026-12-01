@@ -32,6 +32,9 @@
 		// for IteratableSplayTree only
 		static NodeType** GetListLink(NodeType* node);
 	};
+
+	GetListLink() may also return a pointer to a link of another type, as
+	long as that type can be assigned a NodeType* and converts to one.
 */
 
 
@@ -499,14 +502,15 @@ public:
 		if (!fTree.Insert(node))
 			return false;
 
-		Node** previousNext;
-		if (Node* previous = fTree.PreviousDontSplay(Definition::GetKey(node)))
-			previousNext = Definition::GetListLink(previous);
-		else
-			previousNext = &fFirst;
-
-		*Definition::GetListLink(node) = *previousNext;
-		*previousNext = node;
+		// fFirst is a Node*, the list links need not be (see the top)
+		Node* previous = fTree.PreviousDontSplay(Definition::GetKey(node));
+		if (previous != NULL) {
+			*Definition::GetListLink(node) = *Definition::GetListLink(previous);
+			*Definition::GetListLink(previous) = node;
+		} else {
+			*Definition::GetListLink(node) = fFirst;
+			fFirst = node;
+		}
 
 		return true;
 	}
@@ -517,14 +521,7 @@ public:
 		if (node == NULL)
 			return NULL;
 
-		Node** previousNext;
-		if (Node* previous = fTree.PreviousDontSplay(key))
-			previousNext = Definition::GetListLink(previous);
-		else
-			previousNext = &fFirst;
-
-		*previousNext = *Definition::GetListLink(node);
-
+		_RemoveFromList(node, fTree.PreviousDontSplay(key));
 		return node;
 	}
 
@@ -533,14 +530,8 @@ public:
 		if (!fTree.Remove(node))
 			return false;
 
-		Node** previousNext;
-		if (Node* previous = fTree.PreviousDontSplay(Definition::GetKey(node)))
-			previousNext = Definition::GetListLink(previous);
-		else
-			previousNext = &fFirst;
-
-		*previousNext = *Definition::GetListLink(node);
-
+		_RemoveFromList(node,
+			fTree.PreviousDontSplay(Definition::GetKey(node)));
 		return true;
 	}
 
@@ -608,6 +599,15 @@ public:
 		fTree = other.fTree;
 		fFirst = other.fFirst;
 		return *this;
+	}
+
+private:
+	void _RemoveFromList(Node* node, Node* previous)
+	{
+		if (previous != NULL)
+			*Definition::GetListLink(previous) = *Definition::GetListLink(node);
+		else
+			fFirst = *Definition::GetListLink(node);
 	}
 
 protected:
