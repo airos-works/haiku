@@ -11,4 +11,17 @@
 
 bool flush_va_if_accessed(uint64_t pte, addr_t va, int asid);
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Device memory in this physical range takes posted writes: it is mapped
+// Device-nGnRE where other device memory is Device-nGnRnE. To be called before
+// anything maps it.
+void arm64_add_posted_mmio_range(phys_addr_t base, phys_size_t size);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif /* _KERNEL_ARCH_ARM64_ARCH_VM_H_ */

@@ -25,6 +25,15 @@
 uint32_t VMSAv8TranslationMap::fHwFeature;
 uint64_t VMSAv8TranslationMap::fMair;
 
+// Device memory that takes posted writes, see arm64_add_posted_mmio_range().
+// Filled during the boot, before anything maps such memory; only read later.
+static const int32 kMaxPostedRanges = 8;
+static struct {
+	phys_addr_t	base;
+	phys_addr_t	end;
+} sPostedRanges[kMaxPostedRanges];
+static int32 sPostedRangeCount = 0;
+
 // ASID Management
 static constexpr size_t kAsidBits = 8;
 static constexpr size_t kNumAsids = (1 << kAsidBits);
@@ -648,6 +657,50 @@ VMSAv8TranslationMap::ProcessRange(phys_addr_t ptPa, int level, addr_t va, size_
 }
 
 
+/*!	Device memory is mapped Device-nGnRnE: a write has reached the device
+	when the instruction is done. Some machines have device memory that only
+	takes posted writes (Device-nGnRE) and answers the other kind with an
+	SError: on Apple Silicon the windows of the PCIe host bridge, while every
+	register of the SoC itself needs the non-posted kind. Whoever knows about
+	such a range names it here before it is mapped; B_UNCACHED_MEMORY inside
+	it then means Device-nGnRE.
+*/
+void
+arm64_add_posted_mmio_range(phys_addr_t base, phys_size_t size)
+{
+	if (size == 0 || sPostedRangeCount >= kMaxPostedRanges) {
+		dprintf("posted device memory: no room for %#" B_PRIxPHYSADDR "\n",
+			base);
+		return;
+	}
+	sPostedRanges[sPostedRangeCount].base = base;
+	sPostedRanges[sPostedRangeCount].end = base + size - 1;
+	sPostedRangeCount++;
+	dprintf("posted device memory (Device-nGnRE): %#" B_PRIxPHYSADDR " to %#"
+		B_PRIxPHYSADDR "\n", base, base + size - 1);
+}
+
+
+/*!	The attributes \a attr for the page at \a pa: those of non-posted device
+	memory become those of posted device memory inside a posted range.
+*/
+uint64_t
+VMSAv8TranslationMap::DeviceMemoryAttr(uint64_t attr, phys_addr_t pa)
+{
+	if (sPostedRangeCount == 0
+		|| ((attr >> 2) & 7) != MairIndex(MAIR_DEVICE_nGnRnE)) {
+		return attr;
+	}
+	for (int32 i = 0; i < sPostedRangeCount; i++) {
+		if (pa >= sPostedRanges[i].base && pa <= sPostedRanges[i].end) {
+			return (attr & ~(7UL << 2))
+				| ((uint64_t)MairIndex(MAIR_DEVICE_nGnRE) << 2);
+		}
+	}
+	return attr;
+}
+
+
 uint8_t
 VMSAv8TranslationMap::MairIndex(uint8_t type)
 {
@@ -785,7 +838,8 @@ VMSAv8TranslationMap::Map(addr_t va, phys_addr_t pa, uint32 attributes, uint32 m
 
 			while (true) {
 				uint64_t oldPte = atomic_get64((int64*)ptePtr);
-				uint64_t newPte = effectivePa | attr | kPteTypeL3Page;
+				uint64_t newPte = effectivePa
+					| DeviceMemoryAttr(attr, effectivePa) | kPteTypeL3Page;
 
 				if (newPte == oldPte)
 					return;
@@ -1070,7 +1124,7 @@ VMSAv8TranslationMap::Protect(addr_t start, addr_t end, uint32 attributes, uint3
 			while (true) {
 				uint64_t oldPte = atomic_get64((int64_t*)ptePtr);
 				uint64_t newPte = oldPte & ~kPteAttrMask;
-				newPte |= attr;
+				newPte |= DeviceMemoryAttr(attr, oldPte & kPteAddrMask);
 
 				// Preserve access bit.
 				newPte |= oldPte & kAttrAF;
