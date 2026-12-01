@@ -25,7 +25,7 @@ local usbBusses = <usb>xhci ;
 local fileSystems = bfs packagefs ;
 local generic = dpc scsi_periph ;
 local partitioningSystems = intel efi_gpt session ;
-local diskDrivers = usb_disk ;
+local diskDrivers = apple_nvme usb_disk ;
 local scsiDrivers = scsi_disk ;
 
 AddFilesToContainer $(container) : system add-ons kernel bus_managers
