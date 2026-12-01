@@ -145,6 +145,7 @@ there is in [STATUS.md](STATUS.md).
 | DMA interface for drivers | `headers/os/drivers/bus/PCIDma.h`, `src/add-ons/kernel/bus_managers/pci/`, `src/libs/compat/freebsd_network/` (`malloc.cpp`, `bus_dma.cpp`) |
 | Posted device memory | `src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp`, `arch_platform.cpp` |
 | System management controller: GPIOs, clock, power, sensors | `src/add-ons/kernel/generic/apple_smc/` |
+| I2C controllers (not yet run) | `src/add-ons/kernel/busses/i2c/apple/`; devices from the device tree: `src/add-ons/kernel/bus_managers/i2c/`, `headers/private/i2c/i2c.h` |
 | Power management chip's registers (SPMI, nvmem cells) | `src/add-ons/kernel/drivers/common/apple/apple_spmi.cpp` |
 | Clock and power hooks of the kernel | `headers/private/kernel/arch/arm64/arch_platform_hooks.h`, `src/system/kernel/arch/arm64/arch_real_time_clock.cpp`, `arch_cpu.cpp` |
 | Panel size for the frame buffer (display scale) | `src/system/kernel/arch/arm64/arch_platform.cpp`, `src/add-ons/accelerants/framebuffer/` |

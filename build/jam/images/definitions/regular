@@ -14,7 +14,7 @@ SYSTEM_BIN += [ FFilterByBuildFeatures
 	CortexAddOnHost
 	dpms
 	FirstBootPrompt
-	<bin>i2c@x86,x86_64
+	<bin>i2c@x86,x86_64,arm64
 	audio_output@riscv64	# StarFive JH7110 audio: jack or HDMI
 	hmulti_tone@riscv64		# and a test tone (both from Beacon-OS)
 	installsound

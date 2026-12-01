@@ -46,6 +46,15 @@ typedef void* i2c_bus;
 // device cookie, issued by i2c bus manager
 typedef void* i2c_device;
 
+// A device described by a flattened device tree (not by ACPI) has these
+// attributes besides, where an ACPI device has its HID, CID and handle:
+// the offset of its node in the kernel's device tree (uint32)
+#define I2C_DEVICE_FDT_NODE_ITEM "fdt/node"
+// the node's name (string)
+#define I2C_DEVICE_FDT_NAME_ITEM "fdt/name"
+// its "compatible" strings (string, one attribute for each)
+#define I2C_DEVICE_FDT_COMPATIBLE_ITEM "fdt/compatible"
+
 // bus manager device interface for peripheral driver
 typedef struct {
 	driver_module_info info;
@@ -94,6 +103,14 @@ typedef struct {
 
 	status_t (*register_device)(i2c_bus bus, i2c_addr slaveAddress,
 		char* hid, char** cid, acpi_handle acpiHandle);
+
+	// A child node of the controller's node in the device tree: the
+	// device's node gets the I2C_DEVICE_FDT_* attributes. \a compatible is
+	// the node's "compatible" property, \a compatibleLength bytes of
+	// strings that each end with a 0.
+	status_t (*register_fdt_device)(i2c_bus bus, i2c_addr slaveAddress,
+		uint32 fdtNode, const char* name, const char* compatible,
+		size_t compatibleLength);
 } i2c_for_controller_interface;
 
 #define I2C_FOR_CONTROLLER_MODULE_NAME "bus_managers/i2c/controller/driver_v1"

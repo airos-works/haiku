@@ -495,6 +495,81 @@ function is reset and the chip starts a second time.
 11. The BCM4387 and BCM4388 of later Macs are in the table with the
     reference's values; nobody here has one.
 
+## I2C
+
+`src/add-ons/kernel/busses/i2c/apple` drives the SoC's I2C controllers
+("apple,i2c") in air/OS's I2C framework. **It has never run.** Written after
+OpenBSD's `apliic.c` and m1n1's `i2c.c`; it polls, and uses the pins as the
+firmware left them. It is in every arm64 image and attaches only if
+`/boot/home/config/settings/kernel/drivers/apple_i2c` says `enable true`
+(`trace true` logs every transfer). `APPLE_LAB_I2C = 1 ;` in the build
+directory's `UserBuildConfig` gives a lab image that file (and the minimum
+image the `i2c` tool, which the full image has); or write the file on the
+running system and restart.
+
+The enabled controllers of the lab Mac, in the order they get their bus
+numbers: `i2c@235010000` (bus 0: the two USB Type-C port controllers at
+0x38 and 0x3f), `i2c@235014000` (bus 1: the headphone codec at 0x48),
+`i2c@23501c000` (bus 2: nothing in the device tree). Each device tree child
+becomes an I2C device node with the attributes `fdt/node`, `fdt/name` and
+`fdt/compatible`, which a device's driver matches (`i2c.h`).
+
+### Test steps
+
+As a hypervisor guest first (`lab.sh run`): a driver that stops the boot of
+a standalone Mac leaves nothing to look at.
+
+	# UserBuildConfig: APPLE_LAB_I2C = 1 ;
+	jam -q @minimum-apple build
+	tools/lab.sh stick && tools/lab.sh ssd && tools/lab.sh run
+	tools/lab.sh log 'apple_i2c|i2c:'
+	tools/lab.sh sh 'ls /dev/bus/i2c/*'
+	tools/lab.sh sh 'i2c /dev/bus/i2c/0/bus_raw' 20
+	tools/lab.sh sh 'i2c /dev/bus/i2c/1/bus_raw' 20
+	tools/lab.sh sh 'i2c /dev/bus/i2c/2/bus_raw' 20
+
+Pass:
+
+- one line per controller: `apple_i2c: i2c@235010000: registers
+  0x235010000, revision N, control 0x... -> 0x..., clock divider D (the
+  device tree's: 15), status 0x...`, and no panic (an SError here means the
+  power domain was not up when the registers were read);
+- `apple_i2c: i2c@235010000: device usb-pd@38 at 0x38 (apple,cd321x): No
+  error`, the same for `usb-pd@3f` and, on bus 1, `codec@48`
+  (`cirrus,cs42l83`);
+- the scan of bus 0 prints `38` and `3f` and `--` everywhere else, bus 1
+  prints `48`, bus 2 nothing. (The scan reads register 0 of every address:
+  each empty address costs the driver's 100 ms only if "no acknowledge"
+  does not show as such; a scan that takes 13 s instead of one says so.)
+- Linux has the same devices: `lab.sh fed 'ls /sys/bus/i2c/devices'`
+  (`0-0038`, `0-003f`, `1-0048`).
+
+If bus 1 answers nothing, its pins may not be muxed by the firmware (bus 0's
+are: m1n1 uses it): `apple_pinctrl_select()` of `apple_soc.cpp` applies a
+node's "pinctrl-0" and would go into `init_driver()`.
+
+### Assumed, not verified
+
+1. **A transfer is written into the transmit FIFO as a whole** (address
+   with the start flag, the bytes, the stop flag or a read command with a
+   count) without asking for room, as both references do; nothing says how
+   deep the FIFO is. Writes are limited to 72 bytes, reads to 255.
+2. **"Transfer ended" (SMSTA bit 27) comes once**, at the stop, also for a
+   write followed by a read with a repeated start.
+3. **CTL bits 9 and 10 empty the FIFOs** and clear themselves (m1n1 sets
+   them before every transfer; so does this driver).
+4. **The clock divider**: the firmware's is kept if it set one; else the
+   device tree's, as OpenBSD computes it (24 MHz / (16 x 100 kHz), rounded
+   up: 15). The log line shows both.
+5. **The enable bit** (CTL bit 11) is set for controller revisions from 6
+   on, as OpenBSD does; the M1's revision is in the log line.
+6. **No acknowledge** shows as SMSTA bit 21 and ends the wait at once.
+7. **Power**: the node's power domain is switched on before the first
+   register is read, and that is enough (no clock to enable, no reset).
+8. **Under the hypervisor** m1n1 talks to the port controllers on bus 0
+   only before it starts the guest and after it ends.
+9. The controller's interrupt (AIC inputs 627 to 631) is not used.
+
 ## The install on the internal SSD
 
 - Partition 10 "airOS" (blocks 89056006 to 98784773, 37 GiB) was made in free

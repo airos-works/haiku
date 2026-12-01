@@ -1,4 +1,7 @@
 SubDir HAIKU_TOP src add-ons kernel busses i2c ;
 
+if $(TARGET_ARCH) = arm64 {
+	SubInclude HAIKU_TOP src add-ons kernel busses i2c apple ;
+}
 SubInclude HAIKU_TOP src add-ons kernel busses i2c ocores ;
 SubInclude HAIKU_TOP src add-ons kernel busses i2c pch ;

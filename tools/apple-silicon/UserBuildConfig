@@ -169,6 +169,21 @@ rule UserBuildConfigRulePreImage
 				: $(bluetoothSettings) : bcm4377 ;
 		}
 
+		# The I2C controllers' driver (apple_i2c, which no one has run on
+		# hardware yet: it does nothing without its settings file), and
+		# the tool that scans a bus, which only the full image has.
+		if $(APPLE_LAB_I2C) = 1 {
+			local i2cSettings = <apple-lab>apple_i2c.settings ;
+			SEARCH on $(i2cSettings)
+				= [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+			AddFilesToHaikuImage home config settings kernel drivers
+				: $(i2cSettings) : apple_i2c ;
+			if ! $(APPLE_AIROS_IMAGE) {
+				AddFilesToHaikuImage home config non-packaged bin
+					: <bin>i2c ;
+			}
+		}
+
 		# What makes a lab machine reachable over its Wi-Fi without anyone
 		# at it: the saved network net_server joins at its start, and
 		# mcp_server's settings with the service on and the lab's token.

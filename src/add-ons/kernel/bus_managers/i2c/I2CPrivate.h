@@ -75,6 +75,10 @@ public:
 			status_t			RegisterDevice(i2c_addr slaveAddress,
 									char* hid, char** cid,
 									acpi_handle acpiHandle);
+			status_t			RegisterFDTDevice(i2c_addr slaveAddress,
+									uint32 fdtNode, const char* name,
+									const char* compatible,
+									size_t compatibleLength);
 			status_t			AcquireBus();
 			void				ReleaseBus();
 

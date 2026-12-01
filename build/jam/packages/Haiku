@@ -44,6 +44,9 @@ AddFilesToPackage add-ons kernel busses ata :
 	;
 
 AddFilesToPackage add-ons kernel busses i2c :
+	# Apple Silicon Macs' I2C controllers. Not yet run on hardware: attaches
+	# only with "enable true" in its settings file (docs/apple-silicon/LAB.md)
+	apple_i2c@arm64
 	pch_i2c@x86,x86_64
 	;
 AddFilesToPackage add-ons kernel busses mmc :
