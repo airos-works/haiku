@@ -6,6 +6,8 @@ UsePrivateKernelHeaders ;
 SubDirHdrs $(HAIKU_TOP) src system kernel device_manager ;
 UseLibraryHeaders [ FDirName libfdt ] ;
 SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+# trim_range.h, what nvme_disk makes of a trim's byte ranges
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers disk nvme ;
 
 # The internal SSD of Apple Silicon Macs: Apple's NVMe variant behind a
 # coprocessor (RTKit), with the helpers every Apple driver compiles in.

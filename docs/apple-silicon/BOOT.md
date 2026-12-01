@@ -143,6 +143,18 @@ the lab `write_first_block` / `write_last_block` with the partition's blocks.
 
 ## Things that were not obvious
 
+- **Bluetooth: no reset of its function alone.** Wi-Fi (01:00.0) and
+  Bluetooth (01:00.1) are one chip. Linux' Bluetooth driver resets its
+  function (FLR) at probe and works, because the Wi-Fi driver attaches right
+  after and resets the whole chip. In air/OS Wi-Fi is up long before
+  Bluetooth is opened; after an FLR of 01:00.1 the chip answered every read
+  of its BAR2 with a target abort (status bit 11 of the function, an L2C
+  error, a synchronous external abort in the kernel), with the Wi-Fi driver
+  present or not and wherever the BAR was placed. Without the FLR the boot
+  ROM is at stage 0 anyway: the host bridge resets the whole chip with
+  PERST# when it brings the link up. `function_reset true` in the `bcm4377`
+  settings brings the reset back.
+
 - The loader died with a data abort while scanning the internal disk. The
   disk has two small extra NVMe namespaces without a partition table; they
   failed to mount, and the code that then dropped them wrote through a NULL

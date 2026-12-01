@@ -1,0 +1,11 @@
+# Lab image for Apple Silicon (APPLE_LAB_USB_HOTPLUG = 1), installed as the
+# "xhci" driver settings: a new connection that the port controller's driver
+# (apple_cd321x) reports resets the port's USB controller and sets it up
+# again. Not tried on hardware yet; without this file a port works as
+# before, with the devices that are there at boot
+# (docs/apple-silicon/LAB.md).
+apple_hotplug true
+# what is redone for a new connection: "core" (the DWC3 core's reset and
+# host mode, then the xHCI's reset: the default) or "xhci" (the xHCI's reset
+# only, as OpenBSD does)
+#apple_hotplug_reset xhci

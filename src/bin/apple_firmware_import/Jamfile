@@ -1,0 +1,19 @@
+SubDir HAIKU_TOP src bin apple_firmware_import ;
+
+# Copies the Wi-Fi and Bluetooth firmware of an Apple Silicon Mac from the
+# vendor firmware archive on its EFI system partition to where the drivers
+# look for it (docs/apple-silicon/LAB.md). In arm64 images, started at every
+# boot (data/launch/system); it does nothing on other machines.
+#
+# Everything but the main file is free of the system's headers: test/run.sh
+# builds the program for the build host and runs it against disk images.
+Application apple_firmware_import :
+	apple_firmware_import.cpp
+	ByteReader.cpp
+	DeviceTree.cpp
+	FatVolume.cpp
+	FirmwareArchive.cpp
+	GptTable.cpp
+	Importer.cpp
+	: be network bnetapi [ TargetLibstdc++ ]
+;

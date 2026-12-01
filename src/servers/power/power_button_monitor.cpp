@@ -13,6 +13,7 @@
 #include "power_policy.h"
 
 #include <string.h>
+#include <syslog.h>
 
 #include <Directory.h>
 #include <Messenger.h>
@@ -23,6 +24,12 @@
 
 
 static const char* kBasePath = "/dev/power/button";
+
+// What a button's device reads after a press: 1 shut down; 2 ask the user
+// first (a machine that cannot be switched on again without someone at it,
+// an Apple Silicon Mac: apple_smc_button), and without a desktop to ask on,
+// nothing.
+static const uint8 kPressedAskFirst = 2;
 
 
 PowerButtonMonitor::PowerButtonMonitor(PowerPolicy* policy)
@@ -66,6 +73,12 @@ PowerButtonMonitor::HandleEvent(int fd)
 		BRoster roster;
 		BRoster::Private rosterPrivate(roster);
 
-		rosterPrivate.ShutDown(false, false, false);
+		bool askFirst = button_pressed == kPressedAskFirst;
+		if (askFirst && !roster.IsRunning("application/x-vnd.Haiku-app_server")) {
+			syslog(LOG_NOTICE, "power_daemon: power button pressed; no "
+				"desktop to ask whether to shut down: ignored");
+			return;
+		}
+		rosterPrivate.ShutDown(false, askFirst, false);
 	}
 }

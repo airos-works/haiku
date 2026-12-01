@@ -1,0 +1,137 @@
+/dts-v1/;
+
+/*
+ * A small tree with the audio nodes of an Apple Silicon Mac, as the Linux
+ * bindings have them, for the audio driver's host test (run.sh). Written
+ * for the test; not a machine's tree.
+ */
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "apple,test", "apple,arm-platform";
+
+	nco_ref: clock-ref-nco {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <900000000>;
+	};
+
+	soc {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		aic: interrupt-controller@23b100000 {
+			compatible = "apple,t8103-aic", "apple,aic";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			reg = <0x2 0x3b100000 0x0 0x8000>;
+		};
+
+		sio_dart: iommu@235004000 {
+			compatible = "apple,t8103-dart";
+			reg = <0x2 0x35004000 0x0 0x4000>;
+			#iommu-cells = <1>;
+		};
+
+		i2c@235014000 {
+			compatible = "apple,t8103-i2c", "apple,i2c";
+			reg = <0x2 0x35014000 0x0 0x4000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			jack_codec: codec@48 {
+				compatible = "cirrus,cs42l83";
+				reg = <0x48>;
+				#sound-dai-cells = <0>;
+				cirrus,ts-inv = <1>;
+			};
+
+			/* a codec no link names */
+			spare_codec: codec@49 {
+				compatible = "cirrus,cs42l83";
+				reg = <0x49>;
+				#sound-dai-cells = <0>;
+			};
+
+			amp_left: amp@31 {
+				compatible = "ti,tas5770l";
+				reg = <0x31>;
+				#sound-dai-cells = <0>;
+			};
+
+			amp_right: amp@34 {
+				compatible = "ti,tas5770l";
+				reg = <0x34>;
+				#sound-dai-cells = <0>;
+			};
+		};
+
+		admac: dma-controller@238200000 {
+			compatible = "apple,t8103-admac", "apple,admac";
+			reg = <0x2 0x38200000 0x0 0x34000>;
+			dma-channels = <24>;
+			interrupts-extended = <0>, <&aic 0 626 4>, <0>, <0>;
+			#dma-cells = <1>;
+			iommus = <&sio_dart 2>;
+		};
+
+		mca: i2s@238400000 {
+			compatible = "apple,t8103-mca", "apple,mca";
+			reg = <0x2 0x38400000 0x0 0x18000>,
+				<0x2 0x38300000 0x0 0x30000>;
+			clocks = <&nco 0>, <&nco 1>, <&nco 2>, <&nco 3>, <&nco 4>,
+				<&nco 4>;
+			dmas = <&admac 0>, <&admac 1>, <&admac 2>, <&admac 3>,
+				<&admac 4>, <&admac 5>, <&admac 6>, <&admac 7>,
+				<&admac 8>, <&admac 9>, <&admac 10>, <&admac 11>,
+				<&admac 12>, <&admac 13>, <&admac 14>, <&admac 15>,
+				<&admac 16>, <&admac 17>, <&admac 18>, <&admac 19>,
+				<&admac 20>, <&admac 21>, <&admac 22>, <&admac 23>;
+			dma-names = "tx0a", "rx0a", "tx0b", "rx0b",
+				"tx1a", "rx1a", "tx1b", "rx1b",
+				"tx2a", "rx2a", "tx2b", "rx2b",
+				"tx3a", "rx3a", "tx3b", "rx3b",
+				"tx4a", "rx4a", "tx4b", "rx4b",
+				"tx5a", "rx5a", "tx5b", "rx5b";
+			#sound-dai-cells = <1>;
+		};
+
+		nco: clock-controller@23b044000 {
+			compatible = "apple,t8103-nco", "apple,nco";
+			reg = <0x2 0x3b044000 0x0 0x14000>;
+			clocks = <&nco_ref>;
+			#clock-cells = <1>;
+		};
+	};
+
+	sound {
+		compatible = "apple,test-macaudio", "apple,macaudio";
+		model = "Test Mac";
+
+		dai-link@0 {
+			link-name = "Speakers";
+
+			cpu {
+				sound-dai = <&mca 0>, <&mca 1>;
+			};
+
+			codec {
+				sound-dai = <&amp_left>, <&amp_right>;
+			};
+		};
+
+		dai-link@1 {
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&mca 2>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+	};
+};

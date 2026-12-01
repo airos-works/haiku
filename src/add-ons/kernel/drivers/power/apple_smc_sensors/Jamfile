@@ -1,0 +1,20 @@
+SubDir HAIKU_TOP src add-ons kernel drivers power apple_smc_sensors ;
+
+UsePrivateKernelHeaders ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+
+local libFDTSources =
+	fdt.c
+	fdt_ro.c
+;
+
+# The sensors of Apple Silicon Macs' system management controller, in the
+# thermal drivers' text form
+KernelAddon <driver>apple_smc_sensors :
+	apple_smc_sensors.cpp
+	$(libFDTSources)
+	;
+
+SEARCH on [ FGristFiles $(libFDTSources) ]
+	= [ FDirName $(HAIKU_TOP) src libs libfdt ] ;

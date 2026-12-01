@@ -1,0 +1,17 @@
+SubDir HAIKU_TOP src add-ons kernel power cpufreq apple_cluster ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateKernelHeaders ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+
+# CPU frequency scaling of Apple Silicon Macs (M1 family)
+KernelAddon apple_cluster :
+	apple_cluster.cpp
+	cluster_opp.cpp
+	fdt.c
+	fdt_ro.c
+	;
+
+SEARCH on [ FGristFiles fdt.c fdt_ro.c ]
+	= [ FDirName $(HAIKU_TOP) src libs libfdt ] ;

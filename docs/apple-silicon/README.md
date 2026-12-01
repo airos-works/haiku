@@ -7,7 +7,9 @@ SoC (T8103) is in the Mac mini, MacBook Air and 13 inch MacBook Pro of 2020.
 It boots to the desktop from a USB stick or the internal SSD, natively and
 as a guest of m1n1's hypervisor (writing to the SSD is switched off unless
 the driver's settings say otherwise: the disk holds macOS). PCIe works, and
-with it Wi-Fi, given the Mac's own firmware files. The clock, restart and
+with it Wi-Fi, given the Mac's own firmware files (a program that fetches
+them from the Mac's EFI system partition at boot is written and tested
+everywhere but on a Mac; a Bluetooth driver is written and has not run). The clock, restart and
 power off work, and the dense panel is drawn at 200 %. Many of the machine's
 devices have no driver yet: see
 [STATUS.md](STATUS.md). How the machine starts is in [BOOT.md](BOOT.md), how
@@ -27,7 +29,19 @@ kernel, and with a port of U-Boot that provides UEFI. air/OS uses both:
 
 The drivers are written for air/OS from published sources: m1n1 (MIT),
 OpenBSD's Apple drivers (ISC), U-Boot, the Linux device tree bindings and the
-Asahi documentation.
+Asahi documentation. Where Linux drivers were read to understand how the
+hardware behaves (the port controllers' status fields, why a USB controller
+has to start over for a new connection), nothing of them was copied. Two more since 2026-12-01, by the owner's decision that
+published Asahi and Linux code may be a reference for this downstream work:
+Linux' Bluetooth driver for these chips (`hci_bcm4377.c`, "GPL-2.0-only OR
+MIT", used under MIT), which is the only description of that protocol, and
+the Asahi installer's firmware packaging code (MIT) for the layout of the
+vendor firmware archive. Since 2026-12-02 also Linux' `macsmc.c` and
+`macsmc-input.c` (both "GPL-2.0-only OR MIT", used under MIT) for the
+system management controller's notifications. The headphone codec's
+driver is written from the CS42L42 data sheet and m1n1's recording
+experiment (MIT); Linux' audio drivers (GPL) were read for the order the
+hardware wants, nothing of them copied.
 
 **Nothing of this goes to the Asahi Linux project.** They do not accept work
 made with AI tools (<https://asahilinux.org/llm-policy/>), and this port is
@@ -43,18 +57,83 @@ In a build directory configured for arm64 whose `UserBuildConfig` includes
 
 	jam -q haiku_loader.efi airos-apple-boot-archive
 	jam -q @minimum-apple build
+	jam -q @apple-airos build
 
 - `haiku_loader.efi`: the EFI loader, as on every arm64 UEFI machine.
 - `airos-apple-boot.tgz`: the boot archive, the kernel and the modules that
   mount the boot volume.
-- `airos-apple-minimum.image`: the minimum system as a bare BFS image, for a
-  USB stick. A lab image unless `APPLE_LAB_IMAGE = 0` is set: it has a shell
-  without a password on the serial port, and whatever else the lab's
-  `APPLE_LAB_*` variables name (LAB.md lists what only a lab image may
-  contain).
+- `airos-apple-minimum.image` (`@minimum-apple`): the minimum system as a
+  bare BFS image, for a USB stick; 600 MiB.
+- `airos-apple.image` (`@apple-airos`): the full air/OS desktop, as the
+  other arm64 machines have it; 3 GiB, of which 1.6 GiB are used. See below.
+
+Both images are bare BFS images with blocks of 4 KiB (the sector size of a
+Mac's SSD) that grow into the partition they are copied to. Both are lab
+images unless `APPLE_LAB_IMAGE = 0` is set: they have a shell without a
+password on the serial port, and whatever else the lab's `APPLE_LAB_*`
+variables name (LAB.md lists what only a lab image may contain).
 
 `tools/mkbundle.py` in the m1n1 fork glues m1n1, the device tree, U-Boot, the
 loader and the boot archive into one file that the Mac starts from memory.
+
+### The full image
+
+`@apple-airos` is the regular image definition (71 applications, 25
+preference panels, the demos) with what air/OS's arm64 release images add
+to it, from the same inputs: Summit and its engine, the owner's
+applications, Mail, the Office, Media and Developer sets, OpenSSH, git,
+nano, Python, Node.js, wpa_supplicant, FFmpeg, the picture libraries of the
+translators, FreeType, HarfBuzz and the Noto fonts, the firmware packages of
+other vendors' Wi-Fi and Bluetooth adapters, `haiku_devel` and binutils:
+115 packages. `tools/apple-silicon/UserBuildConfig` includes
+`tools/airos/ci/UserBuildConfig` for it, and the build directory's
+`UserBuildConfig` names the inputs the way airos-ci does for its own
+images (its `images/build-image.sh` stages them; a copy of the staged
+directories serves):
+
+	HAIKU_ARM64_ZSTD_PACKAGES_DIR = <inputs>/zstd ;
+	HAIKU_PACKAGE_DEFAULT_COMPRESSION = zstd ;
+	AIROS_CI_PACKAGES = <inputs>/packages ;
+	AIROS_CI_FONTS = <inputs>/fonts ;
+	HAIKU_ARM64_FREETYPE_PACKAGES_DIR = <inputs>/freetype ;
+	HAIKU_ARM64_LIBPNG_PACKAGES_DIR = <inputs>/libpng ;
+	HAIKU_ARM64_IMAGE_LIBRARIES_DIR = <inputs>/imagelibs ;
+	HAIKU_ARM64_OPENSSL_PACKAGE = <inputs>/packages/airos_openssl-<version>-arm64.hpkg ;
+	HAIKU_ARM64_FFMPEG_PACKAGES_DIR = <inputs>/ffmpeg ;
+	AIROS_CI_FLUIDLITE = <airos-ci's deps>/arm64/boot/system ;
+	AIROS_CI_LIBS = <inputs>/libs ;
+	AIROS_CI_EGL = <inputs>/egl ;
+	AIROS_CI_DEMOS = <inputs>/demos ;
+	AIROS_CI_ADDONS = <inputs>/add-ons ;
+	include <tree>/tools/apple-silicon/UserBuildConfig ;
+
+These change what the `haiku` package is built against (FreeType, OpenSSL,
+zstd), so the full image has a build directory of its own, apart from the
+minimum image's. The loader and the boot archive for a boot from memory come
+from the same directory as the image they start.
+
+What the other arm64 images have and this one leaves out:
+
+- **Every GPU driver's user land and firmware** (`AIROS_CI_FIRMWARE`,
+  `AIROS_CI_ADRENO`: the Mali and Adreno firmware, Turnip and zink for the
+  Adreno) and the ROCK 5's drivers and settings: no GPU of these Macs has a
+  driver. OpenGL is there and drawn by the CPU: libglvnd and the Mesa
+  library of the arm64 images, which falls back to its software rasterizer
+  where it finds no GPU (GLTeapot runs that way).
+- **The ROCK 5's hardware video decoder** inside the FFmpeg package, hidden
+  by `/boot/system/settings/packages` as on the Raspberry Pi: video is
+  decoded by the CPU.
+- **GLInfo**, which the release images carry in their payload package.
+- **The release identity** (`airos_release`, `airos_payload`): no update
+  feed is published for these machines, so System Updater has nothing to
+  offer and the image keeps Haiku's own repository entry.
+- **Apple's Wi-Fi and Bluetooth firmware**, as in every image:
+  `apple_firmware_import` fetches a Mac's own at boot (a lab image carries
+  the lab Mac's).
+
+`tools/apple-silicon/qemu-image-test.sh` boots either image in an arm64
+QEMU (it adds the EFI system partition a Mac does not need): what was seen
+there is in [STATUS.md](STATUS.md).
 
 ## Where the code is
 
@@ -66,15 +145,25 @@ loader and the boot archive into one file that the Mac starts from memory.
 | Boot archive contents | `build/jam/images/AppleBootImage` |
 | Power domains (PMGR), DART bypass | `src/add-ons/kernel/drivers/common/apple/` |
 | USB (DWC3 as xHCI) | `src/add-ons/kernel/busses/usb/xhci_fdt.cpp` |
-| Internal SSD (ANS) | `src/add-ons/kernel/drivers/disk/apple_nvme/` |
+| USB Type-C port controllers, hot plug (not yet run) | `src/add-ons/kernel/drivers/power/apple_cd321x/` (host test: `test/run.sh`), `headers/private/drivers/usb_role_switch.h`, `xhci_fdt.cpp`, `XHCI::PlatformConnected()` |
+| CPU frequency scaling (not yet run) | `src/add-ons/kernel/power/cpufreq/apple_cluster/` (host test: `test/run.sh`) |
+| Pin interrupts of the SoC's pin controllers | `src/add-ons/kernel/drivers/common/apple/apple_soc.cpp` |
+| Internal SSD (ANS); its TRIM not yet run | `src/add-ons/kernel/drivers/disk/apple_nvme/` (host test of the trim checks: `test/run.sh`) |
 | Coprocessors (RTKit, mailbox) | `src/add-ons/kernel/drivers/common/apple/apple_rtkit.cpp` |
 | PCIe host bridge, MSIs | `src/add-ons/kernel/busses/pci/apple/` |
 | IOMMU translation (DART) | `src/add-ons/kernel/drivers/common/apple/apple_dart.cpp` |
 | DMA interface for drivers | `headers/os/drivers/bus/PCIDma.h`, `src/add-ons/kernel/bus_managers/pci/`, `src/libs/compat/freebsd_network/` (`malloc.cpp`, `bus_dma.cpp`) |
 | Posted device memory | `src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp`, `arch_platform.cpp` |
-| System management controller: GPIOs, clock, power, sensors | `src/add-ons/kernel/generic/apple_smc/` |
+| System management controller: GPIOs, clock, power, sensors, notifications | `src/add-ons/kernel/generic/apple_smc/` |
+| Sensors of the controller: temperatures for AirTop and the like, power, voltage, current, fan (not yet run) | `src/add-ons/kernel/drivers/power/apple_smc_sensors/` |
+| Power button (the controller's notifications; not yet run) | `src/add-ons/kernel/drivers/power/apple_smc_button/`, `src/servers/power/power_button_monitor.cpp` |
+| Headphone jack: I2S (MCA), its clock (NCO), audio DMA (ADMAC), the CS42L83 codec (not yet run; never the speakers) | `src/add-ons/kernel/drivers/audio/apple/` (host test: `test/run.sh`) |
+| I2C controllers (not yet run) | `src/add-ons/kernel/busses/i2c/apple/`; devices from the device tree: `src/add-ons/kernel/bus_managers/i2c/`, `headers/private/i2c/i2c.h` |
 | Power management chip's registers (SPMI, nvmem cells) | `src/add-ons/kernel/drivers/common/apple/apple_spmi.cpp` |
 | Clock and power hooks of the kernel | `headers/private/kernel/arch/arm64/arch_platform_hooks.h`, `src/system/kernel/arch/arm64/arch_real_time_clock.cpp`, `arch_cpu.cpp` |
 | Panel size for the frame buffer (display scale) | `src/system/kernel/arch/arm64/arch_platform.cpp`, `src/add-ons/accelerants/framebuffer/` |
 | Wi-Fi (BCM4378), Ethernet (BCM57762) | `src/add-ons/kernel/drivers/network/wlan/broadcomfmac/`, `.../ether/broadcom570x/` |
+| Wi-Fi and Bluetooth firmware from the Mac's EFI system partition | `src/bin/apple_firmware_import/` (host test: `test/run.sh`), `data/launch/system` |
+| Bluetooth (BCM4378's second function; not yet run) | `src/add-ons/kernel/drivers/bluetooth/pcie/bcm4377/` |
 | Serial port for user land, lab shell, lab network overlay | `src/add-ons/kernel/drivers/misc/debug_serial.cpp`, `tools/apple-silicon/` |
+| Image profiles (`minimum-apple`, `apple-airos`), QEMU check | `tools/apple-silicon/UserBuildConfig`, `tools/apple-silicon/qemu-image-test.sh`, `tools/airos/ci/UserBuildConfig` |

@@ -87,11 +87,72 @@ the other lab machines:
   air/OS through its `mcp_server` instead of cutting its power.
 - A screenshot through `mcp_server` is the desktop as the app_server drew it,
   natively too. `lab.sh shot` reads the frame buffer through the hypervisor.
-- No sshd: the minimum image has neither OpenSSL nor `grep`/`sed`, which the
-  arm64 OpenSSH package needs (libedit too). `mcp_server` runs commands and
-  moves files; an image with the regular package set can carry sshd.
+- No sshd in the minimum image: it has neither OpenSSL nor `grep`/`sed`,
+  which the arm64 OpenSSH package needs (libedit too). `mcp_server` runs
+  commands and moves files. The full image has sshd (next section).
 - The minimum image has no `sed`, `grep`, `tar` or `nc`: filter on the build
   server.
+
+## The full image
+
+`@apple-airos` (README.md, "The full image") is built in a directory of its
+own, `/mnt/HaikuWork/m1imac/build-airos`, whose `UserBuildConfig` names a
+copy of the inputs airos-ci staged for its arm64 image
+(`/mnt/HaikuWork/m1imac/image-inputs`, taken from
+`/data2/airos/work/image-arm64` on 2026-12-01; CI makes that directory anew
+for every build, so the build reads the copy) and the same lab overlay as
+the minimum image's, without `APPLE_LAB_PACKAGES` and
+`APPLE_LAB_NET_DRIVERS`: the full image has wpa_supplicant and
+`broadcomfmac` itself.
+
+	cd /mnt/HaikuWork/m1imac/build-airos
+	jam -q -j16 @apple-airos build
+	jam -q -j16 haiku_loader.efi airos-apple-boot-archive
+	tools/lab.sh stick build-airos/airos-apple.image    # the Mac is in Fedora
+	tools/lab.sh ssd build-airos/airos-apple.image
+	LAB_BUILD=/mnt/HaikuWork/m1imac/build-airos tools/lab.sh run   # as a guest
+	tools/lab.sh airos                                  # or standalone
+
+- The loader and the boot archive of a guest run have to be this build
+  directory's (`LAB_BUILD`): its packages are compressed with zstd, which
+  the minimum build's packagefs does not read.
+- `APPLE_LAB_SSH_AUTHORIZED_KEYS` names a file of public keys
+  (`state/lab-overlay/authorized_keys`, the build server's): the image gets
+  it as `~/config/settings/ssh/authorized_keys`, and
+  `ssh baron@$(cat state/airos-address)` logs in. At an image's first boot
+  the host keys are made about a minute in, after net_server has tried to
+  start sshd; the lab boot script starts it then (seen in QEMU: no sshd in
+  the first boot without that).
+- Everything the minimum image's lab overlay does, it does here too: the
+  serial shell, `mcp_server`, the saved network, the SSD's write range, the
+  Mac's own Wi-Fi firmware.
+
+First boot on the Mac, as a guest so that there is a console: pass is the
+desktop in `lab.sh shot` at 200 %, `lab.sh log 'PANIC|apple_'` without a
+panic, the Wi-Fi network joined (`lab.sh ash 'ifconfig'`), `ssh` working,
+`lab.sh ash 'ls /boot/system/packages | wc -l'` giving 115 and
+`lab.sh alog 'package_daemon.*(fail|problem)'` nothing. Then Summit with a
+page from the network, and a video in airTime (decoded and scaled by the
+CPU: what it costs is the thing to measure).
+
+### Without the Mac
+
+`tools/apple-silicon/qemu-image-test.sh` boots an image in an arm64 QEMU
+(EDK2, a USB stick with an EFI system partition added in front of the
+image, 1024x768, port 22 forwarded):
+
+	tools/apple-silicon/qemu-image-test.sh start airos-apple.image \
+		objects/haiku/arm64/release/system/boot/efi/haiku_loader.efi <dir>
+	ssh -p 22437 baron@127.0.0.1
+	tools/apple-silicon/qemu-image-test.sh sh <dir> 'listdev'   # serial shell
+	tools/apple-silicon/qemu-image-test.sh shot <dir> desktop
+	tools/apple-silicon/qemu-image-test.sh stop <dir>
+
+It shows the image itself (packages, first-boot scripts, the desktop, the
+applications) and that the Apple pieces keep still elsewhere. It is not a
+Mac: ACPI instead of a device tree, no Apple device at all. A lab image run
+there carries the lab's files into the virtual machine; nothing of it
+leaves the build server (no network but the forwarded port).
 
 ## What only a lab image may contain
 
@@ -108,9 +169,12 @@ and so has none of this:
 | the serial shell (`apple_serial_shell`, `debug_serial`) and the lab boot script | a shell without a password on a wire; a script that runs whatever is left in `/boot/home/run-once.sh` |
 | `apple_nvme` settings with `writable true` and a block range (`APPLE_LAB_NVME_SETTINGS`) | the range is that of one disk's partition; a user's install gets its own from the installer |
 | a run-once script (`APPLE_LAB_RUN_ONCE`) | lab only |
+| keys that may log in over ssh (`APPLE_LAB_SSH_AUTHORIZED_KEYS`) | a login for whoever holds the lab's key |
+| the Bluetooth stack outside the package and the `bcm4377` settings (`APPLE_LAB_BLUETOOTH`) | switches on a driver that has not been run on hardware |
+| the `apple_audio` settings (`APPLE_LAB_AUDIO`) | switches on a driver that has not been run on hardware |
 
-The lab's image files (`build/airos-apple-minimum.image`, the stick, the
-SSD's partition) therefore never leave the lab, and nothing under `state/`
+The lab's image files (`build/airos-apple-minimum.image`,
+`build-airos/airos-apple.image`, the stick, the SSD's partition) therefore never leave the lab, and nothing under `state/`
 is ever committed.
 
 Things to know:
@@ -155,17 +219,10 @@ Things to know:
   `/boot/system/non-packaged/data/firmware/broadcomfmac/apple-bwfm/`.
   `APPLE_LAB_PACKAGES` adds wpa_supplicant (an arm64 package of the ROCK 5
   work), `APPLE_LAB_NET_DRIVERS` the driver.
-- **No importer yet** for a user's own firmware. The plan
-  (`state/pcie-wifi-plan.md`, 3.4): the Asahi installer left the files in
-  `vendorfw/firmware.tar` (or `.cpio`) on the EFI system partition that
-  holds `m1n1/boot.bin`, the one `/chosen` names in
-  `asahi,efi-system-partition`. A program at boot would mount that
-  partition read-only, take the files named after the Wi-Fi node's
-  `brcm,board-type` (`brcmfmac*-pcie.apple,santorini*` here: the five files
-  the lab has) into the directory above, and bring the interface up again,
-  which makes the driver try once more. It needs the device tree in user
-  land, which nothing offers yet. Until then an image without
-  `APPLE_LAB_WIFI_FIRMWARE` has no Wi-Fi on a Mac.
+- A user's own firmware is imported at boot by `apple_firmware_import`
+  (next section). An image without `APPLE_LAB_WIFI_FIRMWARE` depends on it
+  for its Wi-Fi; the lab's images do not, and so do not show whether it
+  works.
 - The network's passphrase is in `state/wifi-credentials.txt` (mode 600), in
   the overlay made from it and in the lab images. To join another network
   from the build server without showing a passphrase:
@@ -186,6 +243,1004 @@ Things to know:
 - Never run `sed -i` (or anything else that replaces the file) on
   `~/m1/log/vuart.log` on the Pi while the catcher runs: it keeps writing to
   the old file, and the console seems dead.
+
+## The firmware importer
+
+`apple_firmware_import` (`src/bin/apple_firmware_import`, in every arm64
+image, started at every boot by the job `apple-firmware-import` in
+`data/launch/system`) gives a Mac the firmware no image may carry:
+
+1. It reads the device tree (`/dev/bus/fdt/blob`). No tree, or a root node
+   that is not "apple,arm-platform": it quits. From the tree it takes
+   `/chosen` `asahi,efi-system-partition` (the GUID of the partition with
+   `m1n1/boot.bin` and `vendorfw/`) and every `brcm,board-type`
+   ("apple,santorini" here).
+2. It looks at every disk under `/dev/disk` for a GUID partition table with
+   that partition. If none has it, any EFI system partition with the
+   archive will do (a copy of `vendorfw/` on a USB stick's).
+3. It reads `vendorfw/firmware.tar`, or `firmware.cpio` if there is no tar,
+   from the partition's FAT file system. **Nothing is mounted and nothing
+   can be written**: the disk is opened for reading, and the partition
+   table, FAT (12, 16 and 32, long names, blocks of 512 to 4096 bytes) and
+   both archive formats are read by the program itself. (Nothing in air/OS
+   gives a program a partition by its GUID, so the table had to be read
+   anyway; a mount would also have shown up on the desktop.)
+4. From the archive it takes the files of this Mac's board:
+   `brcm/brcmfmac*-pcie.apple,<board>[-.]*` into
+   `/boot/system/non-packaged/data/firmware/broadcomfmac/apple-bwfm/`
+   (where the Wi-Fi driver looks) and `brcm/brcmbt*-apple,<board>-*` into
+   `.../firmware/bcm4377/` (the Bluetooth driver's). Most files of the
+   archive are hard links to another file with the same contents, often
+   another board's: the archive is indexed first and links are followed.
+   A device tree without a board type gets the files of all boards.
+5. The files appear under their names only when all of them are written,
+   the firmware image last, and what was imported is written down in
+   `.../firmware/apple_firmware_import.stamp`. At later boots the program
+   compares that with the archive's directory entry (size, time, first
+   cluster) and the checksum of `vendorfw/manifest.txt`, sees that the
+   files are still there, and quits.
+6. If there was no Wi-Fi firmware image before and the driver's interface
+   was already up, the interface is taken down and up again: bringing it
+   up makes the driver look for its firmware once more, then it scans, and
+   the net_server joins the saved network on the first scan result. No
+   second boot. A driver that had firmware (a lab image, an archive that
+   changed after a macOS update) is left alone and gets the new files at
+   its next start: the net_server joins a network by itself only once per
+   interface, so a restart would cost a working interface its network.
+
+`apple_firmware_import -v` says what it does; `-n` only lists, `-f` imports
+again, `--archive <file>` takes a `firmware.tar` from anywhere, and
+`--fdt`, `--disk`, `--wifi`, `--bluetooth`, `--stamp` replace what it would
+find by itself (the tests use them).
+
+What the layout is known from: the installer's packaging code
+(`asahi_firmware/core.py`, `cpio.py`, `wifi.py`, `bluetooth.py`, MIT; a
+copy is in `/mnt/HaikuWork/refs/asahi-installer`). Names in the tar are
+`brcm/brcmfmac<chip><rev>-pcie.apple,<board>[-<module>[-<vendor>[-<version>
+[-<antenna>]]]].<bin|txt|clm_blob|txcap_blob>`, cut as short as the
+contents allow, and `brcm/brcmbt<chip><stepping>-apple,<board>[-<vendor>]
+.<bin|ptb>`; the cpio has the same with `vendorfw/` in front, and a link
+there is an entry without data that shares the first file's inode.
+
+### What was tested (2026-12-01, without the Mac)
+
+- `src/bin/apple_firmware_import/test/run.sh` on the build host: the
+  program itself, built for Linux with the address sanitizer, against disk
+  images made with `sfdisk`, `mkfs.vfat` and mtools: GPT with blocks of 512
+  and of 4096 bytes, FAT32, FAT16 and FAT12, the archive's clusters in
+  pieces, a second EFI system partition without the firmware in front,
+  tar and cpio, a second run (nothing to do, nothing touched), a file gone
+  missing, a changed archive, a device tree that names another partition,
+  one that is no Mac's, a destination that cannot be written. The installed
+  files are compared with what went into the archive by checksum. The
+  readers also get some 30000 damaged device trees, archives and disks:
+  none crashes.
+- The same with **this Mac's real files and device tree**
+  (`run.sh /mnt/HaikuWork/m1imac/state/wifi-fw`, and `--fdt
+  state/ref/fedora-7.2.12.dtb`), and with archives written by the
+  installer's own, unchanged packaging code: the five files come out
+  byte for byte as the lab has them.
+- Inside air/OS, arm64, in QEMU (`test/guest-test.sh`; the rig in
+  `/mnt/HaikuWork/tmp/i207/v2` with `-device usb-storage,
+  logical_block_size=4096` for the test disk, read-only): the program from
+  the image's `haiku` package finds the disk under `/dev/disk`, reads GPT
+  and FAT32 from a device with blocks of 4096 bytes, installs into the
+  real directories, writes its stamp and its line in the syslog, and does
+  nothing the second time (0.6 s, emulated); without `--fdt` (the virtual
+  machine has no device tree) it quits at once. The launch daemon's log
+  has the job launched in the same second as the first servers and
+  "terminated: No error" two seconds later. The disk image had the same
+  checksum afterwards.
+
+### What was not, and has to be on the Mac
+
+- The real archive on the real partition (`nvme0n1p7`, through
+  `apple_nvme`). List it first:
+  `lab.sh fed 'sudo tar tvf /boot/efi/vendorfw/firmware.tar | grep -c .;
+  sudo tar tvf /boot/efi/vendorfw/firmware.tar | grep santorini'`
+  (where Fedora mounts the partition: `findmnt -S PARTUUID=<the GUID in /chosen>`).
+  Expected: the five `brcmfmac4378b1-pcie.apple,santorini*` names of
+  `state/wifi-fw`, some as "link to", and `brcmbt4378b1-apple,santorini-*`
+  `.bin` and `.ptb`.
+- **The restart of the interface** (step 6), and with it "Wi-Fi at the
+  first boot": nothing but the Mac has the driver. If the interface stays
+  without a network after the import, look at the order in the syslog
+  (`bwfm` "failed loadfirmware", the importer's "installed ...",
+  "restarted /dev/net/broadcomfmac/0") and try `ifconfig
+  /dev/net/broadcomfmac/0 down; ifconfig /dev/net/broadcomfmac/0 up` by
+  hand. The importer only restarts an interface that was up before it
+  installed the files; one that comes up later finds them. In a lab image
+  (which has the firmware) it never restarts anything.
+- Whether the launch job is early enough to beat the driver (then there
+  is no restart at all).
+- A lab image has both the lab's files and the importer: its first boot
+  imports the archive's files over the lab's (the same five, if all is
+  right; compare `sha256sum` of the directory with `state/wifi-fw`
+  afterwards) and restarts nothing.
+
+Steps, with a console (as a guest of the hypervisor, so that a Mac
+without Wi-Fi can still be talked to):
+
+	# build directory's UserBuildConfig: comment out APPLE_LAB_WIFI_FIRMWARE
+	jam -q haiku_loader.efi airos-apple-boot-archive
+	jam -q @minimum-apple build
+	tools/lab.sh stick && tools/lab.sh ssd      # the Mac is in Fedora
+	tools/lab.sh run
+	tools/lab.sh log 'apple_firmware_import|bwfm|broadcomfmac'
+	tools/lab.sh sh 'ls -l /boot/system/non-packaged/data/firmware/broadcomfmac/apple-bwfm /boot/system/non-packaged/data/firmware/bcm4377'
+	tools/lab.sh sh 'apple_firmware_import -v'       # "nothing to do"
+	tools/lab.sh sh 'ifconfig /dev/net/broadcomfmac/0'
+
+Pass: the syslog has "installed 5 Wi-Fi and N Bluetooth firmware files",
+the interface has the device tree's address (`local-mac-address`; the
+lab's reference dump is in `state/ref`) and joins the saved
+network without anyone's help, and Fedora's checksums of the EFI system
+partition's files are what they were (`lab.sh fed 'sudo sha256sum
+/boot/efi/vendorfw/*'` before and after). Then the same started
+standalone (`lab.sh airos`), which only works if the import does.
+
+Known limits: the Wi-Fi driver asks for the firmware image, the regulatory
+and the transmit power table by board only
+(`brcmfmac4378b1-pcie.apple,santorini.bin`), which is what this Mac's
+archive has; a Mac whose archive names them by module or antenna too needs
+the longer names tried in `bwfm_loadfirmware()` (`pcie-wifi-plan.md`, 3.3).
+A boot volume that cannot be written gets no firmware.
+
+## Bluetooth
+
+`src/add-ons/kernel/drivers/bluetooth/pcie/bcm4377` drives the module's
+second PCIe function (`01:00.1`, 14e4:5f69). **It has never run.** It was
+written after Linux' `hci_bcm4377.c` (dual licensed, used under the MIT
+license; a copy is in `/mnt/HaikuWork/refs/linux-mit`), which is the only
+description of the chip's protocol there is; the file's header says how the
+chip is started. It is in every arm64 image and does nothing unless
+`/boot/home/config/settings/kernel/drivers/bcm4377` says `enable true`
+(`trace true` logs every ring entry). A lab image gets that file, the
+Bluetooth stack the minimum image lacks (outside the package: `hci`,
+`btCoreData`, `bluetooth`, `l2cap`, `libbluetooth.so`, `bluetooth_server`)
+and a line in the boot script that starts the server, with
+`APPLE_LAB_BLUETOOTH = 1 ;` in the build directory's `UserBuildConfig`.
+The image builds that way; nothing of it was started.
+
+It needs the firmware the importer installs
+(`brcmbt4378b1-apple,santorini-<vendor>.bin` and `.ptb` in
+`.../firmware/bcm4377/`); the lab has no copy of those, so the import has
+to work first (or copy the two files from Fedora's
+`/lib/firmware/vendor/brcm/` by hand).
+
+### Test plan
+
+As a hypervisor guest first (`lab.sh run`, serial console): a driver that
+hangs the boot of a standalone Mac leaves nothing to look at.
+
+	# UserBuildConfig: APPLE_LAB_BLUETOOTH = 1 ;
+	jam -q haiku_loader.efi airos-apple-boot-archive
+	jam -q @minimum-apple build
+	tools/lab.sh stick && tools/lab.sh ssd && tools/lab.sh run
+	tools/lab.sh log 'bcm4377|bluetooth|apple dart'
+
+The syslog, in order (each line is a step that worked; the first one
+missing is where to look):
+
+| Line | Means |
+| --- | --- |
+| `BCM4378 at 1:0:1, board "apple,santorini", DMA through an IOMMU` | found, device tree read, the DART's module answers |
+| `function level reset` | or "power state reset"; "no way to reset" is a finding |
+| `OTP: chip "s=B1 ...", board "... V=u ..."`, `stepping "b1", vendor "u"` | BAR0's windows are right, the OTP is where the reference says |
+| `.../brcmbt4378b1-apple,santorini-u.bin, N bytes` | the importer's file was found |
+| `bootstage = 0 -> 2` and `firmware has booted` | the chip took the firmware through the DART |
+| `rti state = 0 -> 1`, `1 -> 2`, `control ring is ready` | the context was read |
+| `all rings created` | ten control messages, each acknowledged within a second |
+| `calibration data sent`, `PTB sent` | HCI commands and events work |
+| `address xx:xx:xx:xx:xx:xx (from the device tree)` | `local-bd-address` read backwards (`state/ref` has the lab Mac's); or "(the chip's own)" |
+| `up: N interrupts on vector V, M things found by looking without one` | N must not be 0 ("no interrupt has arrived": the MSI is dead and the driver polls every 50 ms); M should be small against N |
+
+No "apple dart ... FAULT" line may appear at any point.
+
+Then the stack (`bluetooth_server` logs "looking for radios" at its start;
+the lab image starts it from the boot script):
+
+	tools/lab.sh sh 'ls /dev/bluetooth/pcie/bcm4377'
+	tools/lab.sh sh 'bt_le scan'          # LE devices nearby
+	tools/lab.sh sh 'bt_le inquiry'       # classic devices in pairing mode
+
+Compare the address and the scan with Linux (`lab.sh fed 'bluetoothctl
+show; bluetoothctl --timeout 10 scan on'`): the address has to be the
+one Linux shows. Pairing a keyboard needs the Bluetooth preferences (not
+in the minimum image: a regular image, or the `Bluetooth` preferences
+added the way the stack is) and someone to put the keyboard into pairing
+mode and type the code; the lab's Keychron K4 pairs with the Cubie that
+way (`docs/cubie-a7s`). Pass: it types, and reconnects after `lab.sh run`.
+Last: close and open (`bluetooth_server --finish`, start it again): the
+function is reset and the chip starts a second time.
+
+### Assumed, not verified
+
+1. **How the function is reset.** Linux calls its PCI core, which tries
+   several ways; the driver uses a function level reset if the function
+   says it can (Linux' 108 ms between "resetting" and "reset done" fit
+   that), else D3hot and back, and puts the base registers back itself.
+2. **The reset leaves the chip in boot stage 0** also after the firmware
+   ran (a second open). If not: "bootstage is N and not 0".
+3. **DMA is coherent** with the CPU caches (the bridge's "dma-coherent" in
+   the device tree): rings and buffers are ordinary cached memory with
+   barriers. The Wi-Fi driver's rings are uncached, so this is new.
+4. **One reader of the stage registers.** The reference reads boot stage
+   and RTI status in its interrupt handler and takes the first change;
+   this driver has a thread that reads them after an interrupt and, while
+   the chip is being started, every 50 ms as well, and waits for the value
+   it needs. If reading BAR2 at such times upsets the chip, set the
+   interval up (`kBringUpPollInterval`).
+5. **The completion rings are polled once a second** when no interrupt
+   comes (host memory only, no register is read): a safety net that should
+   never find anything.
+6. **Sizes told to the firmware** are the reference's (ACL 1032, events
+   262, voice 258 bytes; 128 entries; ids and doorbells), not air/OS's
+   constants. The voice rings are created, as the reference does, though
+   the stack has no voice: what comes in is dropped.
+7. **The address** in the device tree is low byte first, as the chip
+   takes it: the bytes f0 .. .. .. .. 9c are the address 9c:..:f0 (its
+   first three bytes are those of the Wi-Fi address, which is what says
+   so).
+8. **Calibration**: stepping "b1" or "b3" takes `brcm,taurus-bf-cal-blob`,
+   others `brcm,taurus-cal-blob`; a chunk that is refused ends the start,
+   as in the reference.
+9. **The HCI layer's packets** are what the rings carry: commands, events
+   and ACL data without a type byte, an ACL packet no longer than 1032
+   bytes.
+10. **Quirks the reference tells its stack about** and air/OS's does not
+    know: the chip claims LE Coded PHY and MWS transport configuration and
+    refuses to use them, and puts flags into reserved bits of the PHY
+    fields of LE Extended Advertising Reports. If an LE scan or the
+    server's start-up stops at a refused command, this is why.
+11. The BCM4387 and BCM4388 of later Macs are in the table with the
+    reference's values; nobody here has one.
+
+## I2C
+
+`src/add-ons/kernel/busses/i2c/apple` drives the SoC's I2C controllers
+("apple,i2c") in air/OS's I2C framework. **It has never run.** Written after
+OpenBSD's `apliic.c` and m1n1's `i2c.c`; it polls, and uses the pins as the
+firmware left them. It is in every arm64 image and attaches only if
+`/boot/home/config/settings/kernel/drivers/apple_i2c` says `enable true`
+(`trace true` logs every transfer). `APPLE_LAB_I2C = 1 ;` in the build
+directory's `UserBuildConfig` gives a lab image that file (and the minimum
+image the `i2c` tool, which the full image has); or write the file on the
+running system and restart.
+
+The enabled controllers of the lab Mac, in the order they get their bus
+numbers: `i2c@235010000` (bus 0: the two USB Type-C port controllers at
+0x38 and 0x3f), `i2c@235014000` (bus 1: the headphone codec at 0x48),
+`i2c@23501c000` (bus 2: nothing in the device tree). Each device tree child
+becomes an I2C device node with the attributes `fdt/node`, `fdt/name` and
+`fdt/compatible`, which a device's driver matches (`i2c.h`).
+
+### Test steps
+
+As a hypervisor guest first (`lab.sh run`): a driver that stops the boot of
+a standalone Mac leaves nothing to look at.
+
+	# UserBuildConfig: APPLE_LAB_I2C = 1 ;
+	jam -q @minimum-apple build
+	tools/lab.sh stick && tools/lab.sh ssd && tools/lab.sh run
+	tools/lab.sh log 'apple_i2c|i2c:'
+	tools/lab.sh sh 'ls /dev/bus/i2c/*'
+	tools/lab.sh sh 'i2c /dev/bus/i2c/0/bus_raw' 20
+	tools/lab.sh sh 'i2c /dev/bus/i2c/1/bus_raw' 20
+	tools/lab.sh sh 'i2c /dev/bus/i2c/2/bus_raw' 20
+
+Pass:
+
+- one line per controller: `apple_i2c: i2c@235010000: registers
+  0x235010000, revision N, control 0x... -> 0x..., clock divider D (the
+  device tree's: 15), status 0x...`, and no panic (an SError here means the
+  power domain was not up when the registers were read);
+- `apple_i2c: i2c@235010000: device usb-pd@38 at 0x38 (apple,cd321x): No
+  error`, the same for `usb-pd@3f` and, on bus 1, `codec@48`
+  (`cirrus,cs42l83`);
+- the scan of bus 0 prints `38` and `3f` and `--` everywhere else, bus 1
+  prints `48`, bus 2 nothing. (The scan reads register 0 of every address:
+  each empty address costs the driver's 100 ms only if "no acknowledge"
+  does not show as such; a scan that takes 13 s instead of one says so.)
+- Linux has the same devices: `lab.sh fed 'ls /sys/bus/i2c/devices'`
+  (`0-0038`, `0-003f`, `1-0048`).
+
+If bus 1 answers nothing, its pins may not be muxed by the firmware (bus 0's
+are: m1n1 uses it): `apple_pinctrl_select()` of `apple_soc.cpp` applies a
+node's "pinctrl-0" and would go into `init_driver()`.
+
+### Assumed, not verified
+
+1. **A transfer is written into the transmit FIFO as a whole** (address
+   with the start flag, the bytes, the stop flag or a read command with a
+   count) without asking for room, as both references do; nothing says how
+   deep the FIFO is. Writes are limited to 72 bytes, reads to 255.
+2. **"Transfer ended" (SMSTA bit 27) comes once**, at the stop, also for a
+   write followed by a read with a repeated start.
+3. **CTL bits 9 and 10 empty the FIFOs** and clear themselves (m1n1 sets
+   them before every transfer; so does this driver).
+4. **The clock divider**: the firmware's is kept if it set one; else the
+   device tree's, as OpenBSD computes it (24 MHz / (16 x 100 kHz), rounded
+   up: 15). The log line shows both.
+5. **The enable bit** (CTL bit 11) is set for controller revisions from 6
+   on, as OpenBSD does; the M1's revision is in the log line.
+6. **No acknowledge** shows as SMSTA bit 21 and ends the wait at once.
+7. **Power**: the node's power domain is switched on before the first
+   register is read, and that is enough (no clock to enable, no reset).
+8. **Under the hypervisor** m1n1 talks to the port controllers on bus 0
+   only before it starts the guest and after it ends.
+9. The controller's interrupt (AIC inputs 627 to 631) is not used.
+
+## USB Type-C port controllers, USB hot plug
+
+Two pieces, **neither has ever run**:
+
+- `src/add-ons/kernel/drivers/power/apple_cd321x` listens to the port
+  controllers ("apple,cd321x", at 0x38 and 0x3f of I2C bus 0; after
+  OpenBSD's `tipd.c` and m1n1's `tps6598x.c`): it reads each port's status,
+  takes their shared interrupt (pin 106 of `pinctrl@23c100000`, low while a
+  controller has an unmasked event; the pin controller's group 0 is AIC
+  input 190, vector 222), and reports a port's role when it changes: host
+  (a device was plugged in), nothing (the plug was pulled), device (anything
+  else is plugged in). Off unless
+  `/boot/home/config/settings/kernel/drivers/apple_cd321x` says
+  `enable true`; `interrupt false` there makes it read only (no write to the
+  controllers, no interrupt, a look every `poll_interval` ms).
+  `APPLE_LAB_TYPEC = 1 ;` gives a lab image the file, with
+  `interrupt false` and `trace true` for the first try.
+- The USB controllers (`xhci_fdt.cpp`, `XHCI::PlatformConnected()`) act on
+  the reports only if the `xhci` driver settings say `apple_hotplug true`
+  (`APPLE_LAB_USB_HOTPLUG = 1 ;`): for "host" the controller starts over
+  (devices detached, halted, the DWC3 core's soft reset and host mode as at
+  boot, the xHCI's reset and set up, the hub looks again), for "nothing"
+  whatever was attached is detached, for "device" nothing is touched.
+  `apple_hotplug_reset xhci` leaves the DWC3 core's reset out (what OpenBSD
+  does: the xHCI's reset alone).
+
+What could be tried without the Mac was: the role rule and the way through
+the device tree, on the build host (below); and the USB controller's part
+that is not Apple's, in QEMU, with a test hook that is not in the tree
+calling `XHCI::PlatformDisconnected()` and `PlatformConnected()` on the
+emulated xHCI of the "virt" machine while a keyboard, a tablet and a stick
+were attached (the system on NVMe): the devices are let go, the controller
+is halted, reset and set up again, and all three are found again and work
+(the stick's first 16 MiB read back the same), twice in a row. The first
+version hung there: it explored the bus from the caller's thread, which
+deadlocks with the stack's explore thread over the device manager's lock;
+the explore thread does it now.
+
+Which is which on the lab Mac (the driver's host test resolves the real
+device tree: `src/add-ons/kernel/drivers/power/apple_cd321x/test/run.sh
+state/ref/fedora-7.2.12.dtb`):
+
+| Port controller | Connector | USB controller | In the lab |
+| --- | --- | --- | --- |
+| `usb-pd@38` | "USB-C Back-right" | `usb@382280000` | the tether to the Pi: a host on the other end, and m1n1's own port under the hypervisor |
+| `usb-pd@3f` | "USB-C Back-left" | `usb@502280000` | the USB stick |
+
+**The tether.** The Pi is a host, so the Mac's end of that cable is a
+device's (upstream facing): its controller's Status register says so, and
+`cd321x_port_role()` gives "host" only if a plug is in, the connection
+state is "connected", the Status register says "downstream facing" **and**
+the Data Status register was read and does not say "upstream facing".
+Everything else that is plugged in is "device", for which the USB
+controller is never reset or set up. Two limits to know: at boot the DWC3
+cores are still both set up as hosts as before, whatever is on the other
+end (the port controller's driver comes later and changes nothing at its
+start); and under the hypervisor `usb@382280000` is m1n1's, so the reports
+for it find no controller ("B_ENTRY_NOT_FOUND", logged with `trace true`).
+
+### Test steps
+
+Each stage in a new boot, as a hypervisor guest first (a serial console,
+and the tether port not ours). The settings files can be written on the
+running system instead of building an image (`lab.sh sh 'echo "enable
+true" > /boot/home/config/settings/kernel/drivers/apple_cd321x'`, then
+`shutdown -r`).
+
+**1. Read only** (needs the I2C stage to pass):
+
+	# UserBuildConfig: APPLE_LAB_I2C = 1 ; APPLE_LAB_TYPEC = 1 ;
+	jam -q @minimum-apple build
+	tools/lab.sh stick && tools/lab.sh ssd && tools/lab.sh run
+	tools/lab.sh log 'apple_cd321x|apple pinctrl'
+
+Pass: for each controller a line `usb-pd@3f (USB-C Back-left): mode "APP
+", power state 0, power status 0x..., interrupt mask 0x..., events 0x...,
+USB controller usb@502280000` and a line `... at the start: status 0x...
+(plug, connection state 6, not flipped, power source, data downstream
+facing), data status 0x...: host` for the port with the stick, and for the
+tether port `(plug, ..., power sink, data upstream facing) ...: device`.
+Compare with Linux: `lab.sh fed 'grep . /sys/class/typec/port*/{data_role,
+power_role,orientation}'` (the role in brackets). A mode other than "APP "
+or a power state other than 0 is a finding (the controller is not in its
+running state: m1n1's `tps6598x_powerup()` shows what to send). Nothing is
+written to the controllers in this stage.
+
+**2. The interrupt**: comment `interrupt false` out, restart.
+
+	tools/lab.sh log 'apple_cd321x|apple pinctrl|unhandled io interrupt'
+
+Pass: `apple pinctrl: usb-pd@..: interrupt of pin 106 (trigger 8) in group
+0, vector 222; pin register 0x... -> 0x...`, no `Disabling unhandled io
+interrupt 222` (that would mean the pin's status bit is not what the
+handler asks for: the kernel then switches the vector off and the driver
+goes on by the clock), no `interrupts in a row without an event`, and no
+`a plug event was found by looking, not by its interrupt` when something
+is plugged in. Events without anyone at the Mac, in a native run
+(`lab.sh airos`; not under the hypervisor, whose link this is): cut the
+Pi's VBUS and bring it back, `lab.sh pi 'sudo uhubctl -l 1-1 -a off; sleep
+5; sudo uhubctl -l 1-1 -a on'` (untried; any way to make the Pi's port drop
+VBUS will do). Expected in `lab.sh alog apple_cd321x`: `usb-pd@38 ...
+changed: ... (no plug ...): nothing plugged in`, then `changed: ... (plug,
+... upstream facing) ...: device`, and with `apple_hotplug` on, `xhci:
+usb@382280000: the port is a device's now (a host is connected): left
+alone`. That is the tether rule seen working.
+
+**3. Hot plug** (someone at the Mac): `APPLE_LAB_USB_HOTPLUG = 1 ;` (or the
+`xhci` settings file with `apple_hotplug true`), started from the SSD so
+that the stick's port is free.
+
+	tools/lab.sh alog 'xhci|apple_cd321x|usb hub|usb_disk'
+	tools/lab.sh ash 'listusb'
+
+Pull the stick: `apple_cd321x: usb-pd@3f ... nothing plugged in`, `xhci:
+usb@502280000: unplugged`, and `listusb` loses it. Plug it in: `... host`,
+`xhci: usb@502280000: new connection as host`, `Apple DWC3 core ... up`,
+`started over: No error; usbcmd ..., usbsts ..., port 0 0x...` (bit 0 of
+the port status is "connected"), and the stick is in `listusb` and mounts.
+Then: again, flipped; a hub with a keyboard; a second pull and plug; the
+other port (the tether's cable out, a device in). If nothing enumerates
+after "started over", try `apple_hotplug_reset xhci`, and after that the
+USB 2 PHY's reset, which nothing does yet: Linux' `dwc3-apple.c` notes say
+the port controller resets a repeater on the USB 2 lines at every plug and
+the PHY has to be reset to match (m1n1's `usb_phy_bringup()` has the
+registers; check that its `atc-phy` base is the device tree's "usb2phy"
+region before writing there).
+
+**4. The tether stays what it is**: with `apple_hotplug true`, natively,
+the Pi still catches m1n1 at the next restart (`lab.sh fresh`), and the
+log has no `new connection as host` for `usb@382280000`.
+
+### Assumed, not verified
+
+The port controllers:
+
+1. **Registers** as OpenBSD and m1n1 have them: a read sends the register
+   number and gets a count byte and the bytes. The interrupt registers
+   (event 0x14, mask 0x16, clear 0x18) are read and written with 8 bytes, as
+   OpenBSD and Linux do on these Macs; m1n1 saves 9 (it also serves other
+   models). A ninth mask byte would stay as Apple's boot loader left it.
+2. **Status (0x1a) and Data Status (0x5f) fields** are those of TI's
+   TPS6598x (plug bit 0, connection state bits 1 to 3, orientation bit 4,
+   power role bit 5, data role bit 6; Data Status bit 7 "upstream facing"),
+   which Linux' tipd driver uses for these controllers too.
+3. **The plug event** is bit 1 of the event register on Apple's variant
+   (OpenBSD) and comes for a plug and for a pull. The mask is set to that
+   bit alone; the mask found is written back when the driver goes.
+4. **The pin**: `GPIO_PIN(pin) = 4 * pin` with the mode in bits 1 to 3
+   (3: interrupt while low, 7: off), input enable bit 9, group bits 16 to
+   18; a group's status bits at `0x800 + 64 * group + 4 * (pin / 32)`,
+   cleared by writing them (OpenBSD's `aplpinctrl.c`). The handler switches
+   the pin's interrupt off until the thread has cleared the controllers'
+   events over I2C. The pin becomes a plain input of function 0 in group 0;
+   its register before and after is in the log.
+5. **No command is needed**: m1n1 put the controllers into power state 0
+   before the kernel started.
+6. **300 ms** (`debounce`) after a new plug are enough for the roles to be
+   settled; a role that changes later is reported then.
+7. **Under the hypervisor** m1n1 does not talk to `usb-pd@38` while the
+   guest runs, and does not mind its interrupt mask being set (it left it
+   at 0; nothing but this driver takes the pin's interrupt).
+8. Read only (`interrupt false`), a pull and a plug within one
+   `poll_interval` are not seen.
+
+Hot plug:
+
+9. **What these cores need for a new connection.** OpenBSD resets the xHCI
+   and sets it up again; this does that after the DWC3 core's own soft
+   reset and host mode set up, the sequence that works at boot. Whether
+   the USB 2 PHY needs its reset too is open (step 3 above).
+10. **After the reset** the root port shows the device ("connected") and
+    has power; the hub is told to look at every port again, and a port
+    without power gets it.
+11. **The DARTs stay in bypass** over the core's reset (they are devices of
+    their own, and the power domain stays on).
+12. **A pulled plug**: the stack's devices are detached by reporting every
+    root port as disconnected until the explore thread has let them all go
+    (10 s at most; a controller with a device left is not reset). Nothing
+    of the controller is touched. If a root port went on reporting a device
+    that is gone, the hub would try to set it up again and again.
+13. **The role at boot is not asked for**: the port controller's driver
+    starts after the USB controllers, and says nothing of what it finds
+    then.
+
+## CPU frequency scaling
+
+`src/add-ons/kernel/power/cpufreq/apple_cluster` is a cpufreq module for the
+M1's two clusters (after OpenBSD's `aplcpu.c` and m1n1's `cpufreq.c`).
+**It has never run.** Each cluster has one P-state for its four cores, set
+through a register of its controller
+(`performance-controller@210e20000` for the efficiency cores,
+`@211e20000` for the performance cores); the device tree gives the
+operating points: 600 to 2064 MHz in five steps (P-states 1 to 5) for the
+efficiency cores, 600 to 3204 MHz in fifteen for the performance cores, of
+which the last three (3096, 3144, 3204 MHz) are "turbo-mode" points. The
+scheduler asks every CPU for more or less performance as its load changes;
+a cluster runs at what its most demanding core asks for. A core that idles
+asks for nothing, and a cluster whose cores all idle is brought down to
+its slowest point by a kernel daemon within 200 ms (the scheduler asks only
+when it switches threads).
+
+It does not load unless the kernel settings
+(`/boot/home/config/settings/kernel/drivers/kernel`) say so:
+
+	apple_cpufreq true
+	apple_cpufreq_trace true        # every 10 s in the syslog: what it did
+	#apple_cpufreq_max_mhz 2988     # see below
+
+`APPLE_LAB_CPUFREQ = 1 ;` gives a lab image that file. Without the first
+line the syslog says "apple cpufreq: off" and "no valid cpufreq module
+found", and everything is as before.
+
+**What the cores run at today.** Nothing in air/OS sets or measures it: the
+3204 MHz that About and `sysinfo` show for the performance cores is the
+device tree's maximum. m1n1 leaves the clusters in the P-states of its own
+table (`t8103_clusters` in `src/cpufreq.c`): 5 for the efficiency cores,
+their fastest (2064 MHz), and 7 for the performance cores, which the device
+tree makes 1956 MHz. If that is what the module finds (its first lines say),
+the performance cores have run at 61 % of their top speed all along, and
+scaling is not only a matter of power. The module is careful about it: a
+cluster never runs faster than it was found, unless
+`apple_cpufreq_max_mhz` names a limit; then up to the point at or below
+it, and never a turbo-mode point (those are not for all four cores at
+once, and nothing here watches temperatures).
+
+### Test steps
+
+As a hypervisor guest first.
+
+	# UserBuildConfig: APPLE_LAB_CPUFREQ = 1 ;   (or the two lines by hand)
+	jam -q @minimum-apple build
+	tools/lab.sh stick && tools/lab.sh ssd && tools/lab.sh run
+	tools/lab.sh log 'cpufreq|scheduler switches'
+
+1. **It loads, and what it finds.** Expected: `found power/cpufreq module:
+   power/cpufreq/apple_cluster/v1`, then `apple cpufreq: cluster 0 at
+   0x210e20000: 4 CPUs, 5 points from 600 to 2064 MHz, found at 2064 MHz
+   (P-state 5, command 0x..., status 0x...), used up to 2064 MHz` and
+   `cluster 1 at 0x211e20000: 4 CPUs, 15 points from 600 to 3204 MHz, found
+   at 1956 MHz (P-state 7, ...), used up to 1956 MHz`, and `scheduler
+   switches: ..., cpu load tracking: true`. "found at" answers what the
+   cores run at today. A line `apple cpufreq: not used: ...` says what was
+   not as expected (then nothing was written, and nothing changed).
+   Linux for comparison: `lab.sh fed 'grep . /sys/devices/system/cpu/
+   cpufreq/policy*/{scaling_cur_freq,scaling_available_frequencies}'`.
+2. **Idle.** After a minute at the desktop, `lab.sh log 'apple cpufreq'`
+   (the trace, every 10 s): both clusters mostly at 600 MHz, "the
+   hardware: N" the same P-state as the one before it, "times busy" small
+   against "changes". Any time: `lab.sh sh 'kernel_debugger "x@!apple_cpufreq;
+   continue"'` (as a guest; the output is on the serial log).
+3. **Load.** `lab.sh sh 'for i in 1 2 3 4 5 6 7 8; do (while :; do :; done)
+   & done; sleep 30; kill $(jobs -p)'`: during it both clusters at their
+   limit, afterwards back down within a second or two.
+4. **Nothing got slower.** The same single thread job with the module off
+   and on, a few runs each: `lab.sh sh 'time sh -c "i=0; while [ \$i -lt
+   500000 ]; do i=\$((i+1)); done"'`. With the default limit the times
+   should be within a few percent (the job starts on a cluster that is
+   slow and has to ask its way up: 22 requests from the slowest point to
+   the fastest of fifteen at the scheduler's largest step).
+5. **Power.** `tools/lab.sh watts` idle at the desktop, module off and on
+   (the plug showed 17 to 25 W so far).
+6. **The limit lifted**: `apple_cpufreq_max_mhz 2988`, restart. The first
+   lines say "used up to 2988 MHz" for cluster 1; the job of step 4 should
+   take about two thirds of the time. Watch the plug's power under the
+   load of step 3, and the machine: nothing here reads temperatures (the
+   system management controller runs the fan by itself).
+
+### Assumed, not verified
+
+1. **The registers** (OpenBSD, m1n1): the command register at 0x20, 64
+   bits: the wanted P-state in bits 0 to 4 (and again in 12 to 15), "set"
+   bit 25, "busy" bit 31; the status register at 0x50 with the P-state the
+   cluster is in in bits 4 to 7 (the M1's layout: only controllers
+   compatible with "apple,t8103-cluster-cpufreq" are taken).
+2. **A switch is one write** of the P-state with the "set" bit while the
+   busy bit is clear; voltage and clock follow by themselves. The module
+   never waits for a switch to end: a request that finds the cluster busy
+   is dropped, the next one tries again ("times busy").
+3. **The second P-state field** (bits 12 to 15) is written with the first
+   if the boot loader left the two equal (m1n1 writes both on the M1),
+   else left alone (OpenBSD writes the first only). The first lines say
+   which.
+4. **"opp-level" is the P-state number**, and the cluster is in one of the
+   table's when the module loads; else it does not load.
+5. **The controllers need no power domain or clock** switched on: m1n1
+   reads and writes them, and the device tree names none.
+6. **From any core**: a cluster's register is written by whichever of its
+   cores the scheduler runs the request on.
+7. **The scheduler** starts tracking the CPUs' load once a cpufreq module
+   is there (as on every x86 machine): its decisions change with that, not
+   only the clocks.
+8. **Rates**: a cluster's P-state rises at most every millisecond and
+   falls at most every 20 ms; the hardware takes up to 56 us for a switch
+   ("clock-latency-ns").
+9. **As a guest** of m1n1's hypervisor the registers are the hardware's
+   (nothing traps them).
+10. **Which cores idle** is told by the ID of the thread a CPU runs: CPU
+    n's idle thread is thread n + 1 (checked by name when the module loads;
+    a CPU for which it does not hold always counts as busy). A cluster
+    stays fast for up to 200 ms after its last core went idle.
+
+## SSD TRIM
+
+`apple_nvme` takes `B_TRIM_DEVICE` (what `fstrim` sends; nothing in air/OS
+trims by itself) as `nvme_disk` does: the byte ranges become blocks (partial
+blocks at the ends stay), and up to 256 of them go in one NVMe Dataset
+Management command with the "deallocate" attribute, its range list in a
+page of DMA memory the NVMMU's TCB names (as for a write: data to the
+device, the TCB's length the command's, here 0, as Linux has it). **It
+has never run.** It is there only if
+
+- the controller says it has the command (Identify Controller, ONCS bit
+  2; the start's log line now says `optional commands 0x..., TRIM` or `no
+  TRIM`: Linux turns discard on for this disk, so "TRIM" is expected);
+- writing is on (`writable true`), else `Read-only device`;
+- every range lies inside `write_first_block` to `write_last_block`: all
+  are checked before anything is sent, and one outside refuses the
+  request (`apple_nvme: trim of blocks A to B refused: outside the
+  writable range`), as a write is refused.
+
+The checks pass a host test with the lab Mac's disk and partition
+(`src/add-ons/kernel/drivers/disk/apple_nvme/test/run.sh`: the edges of
+the range, ranges across them, partial blocks, 256 and 257 ranges, a
+range longer than one DSM range can be).
+
+### Test steps
+
+Natively or as a guest, started from the SSD's air/OS partition with the
+lab's `apple_nvme` settings (writable, the partition's range). Only the
+air/OS partition is ever trimmed in these steps; even a wrong check could
+reach nothing else.
+
+1. **It is offered.** `tools/lab.sh log apple_nvme`: `optional commands
+   0x..` with `TRIM`. Without it, nothing else to try.
+2. **Refusal** first, where a mistake costs nothing: write a settings file
+   whose range is the partition's first half (`write_last_block` =
+   89056006 + 4800000), restart, and trim a piece of the second half
+   through the raw device:
+
+	tools/lab.sh sh 'fstrim --discard-device -f -o $((95000000 * 4096)) -l 1048576 /dev/disk/nvme/0/raw'
+
+   Expected: `Trimming failed: Read-only device`, and `trim of blocks
+   95000000 to 95000255 refused` in the log. Then the real settings back.
+3. **A volume** (the air/OS partition mounted at `/boot`): first a test
+   file with a known checksum (the 512 MiB of the write test), then
+
+	tools/lab.sh sh 'fstrim -f -v /boot'
+
+   Expected: `Trimmed N bytes`, `apple_nvme: first trim: K ranges, M
+   blocks from block B` with B inside the partition, no `failed` and no
+   timeout. The test file's checksum is the same afterwards and after a
+   restart; `checkfs /boot` is clean.
+4. **Nothing else changed**: `run/nvme/fedref.sh` in Fedora, the 14
+   reference ranges outside the partition hash as before.
+
+### Assumed, not verified
+
+1. **ONCS bit 2** is what the controller says if it takes the command, and
+   it does (Linux has discard on for this disk; that alone says Linux saw
+   the bit).
+2. **The NVMMU's TCB** for the command: opcode 0x09, "to the device", the
+   range list's page as PRP1, length 0 (Linux fills it from the same field
+   of every command). If the controller wanted the range list's size
+   there, the command would fail, not trim elsewhere.
+3. **No limits** beyond the command's own: at most 256 ranges, each at most
+   2^32 - 1 blocks (the controller gives no Dataset Management limits in
+   Identify that this driver reads).
+4. **A deallocated block** reads back as zeros or its old data; nothing
+   here depends on which.
+
+## Sensors
+
+`src/add-ons/kernel/drivers/power/apple_smc_sensors` publishes the
+controller's sensors. **It has never run.** Which: the subnodes of the
+controller's "hwmon" node (on the lab Mac `PSTR` total system power,
+`PDTR` AC input power, `PMVR` a 3.8 V rail the Mac lacks, `TH0x` the NAND
+flash's temperature, `VD0R` and `ID0R` AC input voltage and current), and,
+if the controller has them, `F0Ac` (the fan, rpm), `TW0P`, `Ts0P`,
+`Ts1P`, `TB0T` and `TCHP` (OpenBSD's `aplsmc.c` reads those). A key is used
+only if the controller's key information says "flt " and 4 bytes (the new
+`get_key_info()` of the `apple_smc` module, command 0x13); the others are
+named once in the log as "not used". Nothing is written to the controller.
+
+- `/dev/power/apple_smc_thermal/<n>`, one for each temperature, read as
+  `  Current Temperature: 38.6 C` (the text of the other thermal drivers:
+  AirTop scans `/dev/power` for "thermal" and shows the hottest;
+  `B_GET_DEVICE_NAME` gives the label);
+- `/dev/power/apple_smc/sensors`, all of them, a line each:
+  `PSTR Total System Power: 17.600 W`, `F0Ac Fan Speed: 1200 rpm`.
+
+It loads when something opens `/dev/power` (power_daemon does at boot), is
+on in every arm64 image, and `enable false` in
+`/boot/home/config/settings/kernel/drivers/apple_smc_sensors` switches it
+off.
+
+### Test steps
+
+Any image (the boot archive from the same tree: the `apple_smc` module has
+the new key information command), as a guest or natively:
+
+	tools/lab.sh log 'apple_smc'
+	tools/lab.sh sh 'ls /dev/power/apple_smc /dev/power/apple_smc_thermal'
+	tools/lab.sh sh 'cat /dev/power/apple_smc/sensors'
+	tools/lab.sh sh 'cat /dev/power/apple_smc_thermal/0'
+
+Expected: `apple_smc_sensors: PMVR (3.8 V Rail Power): not used: Name not
+found` (the key this Mac lacks), the same for keys of the laptops, and
+`N sensors, M of them temperatures`. The values close to the module's own
+log line at boot (`apple_smc: sensor PSTR (Total System Power): 17.6...
+W`) and to Linux': `lab.sh fed 'sensors'` (macsmc-hwmon). The fan: if
+`F0Ac` is there, its rpm should rise under load (the CPU frequency test's
+load loop) and fall again; if it is "not used", note what the log says.
+AirTop (full image) shows the flash's temperature as the machine's.
+
+### Assumed, not verified
+
+1. **Key information** (command 0x13) puts the key's size, its type (four
+   characters) and flags into the shared memory, as OpenBSD and Linux
+   read it.
+2. **"flt " values** are 32 bit IEEE floats, low byte first (what the
+   module's log at boot already decodes sensibly).
+3. **`F0Ac`** is the fan's actual speed in rpm on this iMac, and the iMac
+   has one fan (OpenBSD reads it as a fan; Linux on this Mac lists no fan).
+4. **Reading a key now and then** (whenever a program reads a device; AirTop
+   does every second) costs the controller nothing that matters.
+
+## Power button
+
+The system management controller reports the power button (and, on the
+laptops, the lid) as notifications on its RTKit endpoint once the key
+`NTAP` is 1. **This has never run.** `src/add-ons/kernel/drivers/power/apple_smc_button`
+asks for them through the `apple_smc` module (`set_notification_hook()`),
+whose thread then looks at the controller's mailbox every 100 ms (nothing
+of RTKit here takes an interrupt) and hands each notification over
+without holding the module's lock. The driver publishes
+`/dev/power/button/power` in acpi_button's form, which `power_daemon`
+already watches on every machine:
+
+- a short press (type 0x7201, button 1, state 1) reads as **2**, "ask
+  first": `power_daemon` has the registrar shut down with its "Shut down?"
+  dialog (Cancel, Restart, Shut down), where the other machines' buttons
+  (1) shut down without asking. Without a desktop (no app_server) it
+  does nothing and says so in the syslog. Reason: a Mac that switched
+  itself off stays off until someone presses its button.
+- "held a moment" (0xfe) is logged; "held long" (0x00, sent just before
+  the controller cuts the power, about four seconds later) syncs the file
+  systems; the power off itself is the hardware's.
+- anything else: `apple_smc: notification 0x........ (type ..., ..., state
+  ...) not handled` once for each kind.
+
+It is on in every arm64 image (`enable false` in
+`/boot/home/config/settings/kernel/drivers/apple_smc_button` switches it
+off, and the notifications stay off then); it loads when `power_daemon`
+opens `/dev/power/button` at boot. At restart and power off the module
+switches the notifications off again, as Linux does.
+
+References: Linux' `macsmc.c` and `macsmc-input.c` (GPL-2.0-only OR MIT,
+used under MIT) and OpenBSD's `aplsmc.c` (ISC); m1n1's
+`proxyclient/experiments/smc_watcher.py` watches them from the host.
+
+### Test steps
+
+As a hypervisor guest first, someone at the Mac for steps 2 and 3. **Never
+choose "Shut down" in the dialog** (the lab Mac would stay off): Cancel or
+Restart.
+
+	# the boot archive too: its apple_smc module has to be the one the
+	# button's driver was built against
+	jam -q haiku_loader.efi airos-apple-boot-archive
+	jam -q @minimum-apple build    # or the full image; nothing to switch on
+	tools/lab.sh stick && tools/lab.sh ssd && tools/lab.sh run
+	tools/lab.sh log 'apple_smc|power_daemon|registrar'
+	tools/lab.sh sh 'ls -l /dev/power/button'
+
+1. **On.** `apple_smc: notifications on: No error`, and `power` in
+   `/dev/power/button`. Unasked notifications (power source, temperature)
+   would show as `... not handled` lines now, one for each kind: note them
+   (step 4).
+2. **A short press** (a person): `apple_smc_button: the power button was
+   pressed (1)`, and the registrar's "Shut down?" dialog on the screen
+   (`tools/lab.sh shot`). Cancel. A second press: the dialog again.
+3. **Held** (a person, a second or two, then let go before ten): `the power
+   button is held down`; whatever comes after it. Holding it until the
+   controller switches off is the hardware's own and leaves the lab Mac
+   off: not in the lab.
+4. **Linux for comparison**, for the codes: `lab.sh fed 'sudo evtest'`
+   on "Apple SMC power/lid events" while someone presses the button.
+5. **Restart still works** with the notifications on: `lab.sh sh 'shutdown
+   -r'`; the log ends with `notifications off` and `restart`.
+
+### Assumed, not verified
+
+1. **The key `NTAP`** takes one byte, 1 to switch the notifications on and
+   0 off (Linux and OpenBSD write it that way); without it the controller
+   sends none.
+2. **A notification** is a message on the SMC endpoint whose low byte is
+   0x18 and whose upper 32 bits are the event: type in bits 16 to 31,
+   button in 8 to 15, state in 0 to 7. The iMac's button is "1" (the
+   laptops' Touch ID button "6").
+3. **Polling the mailbox** every 100 ms keeps up: a press and its release
+   are two messages; the queue holds 16 between two looks, and losing any
+   is logged.
+4. **The registrar's dialog** comes up for a press from `power_daemon`
+   (`BRoster::Private::ShutDown(false, true, false)`, what the Deskbar's
+   "Shut down" asks for); a press during the shutdown of another changes
+   nothing.
+5. **"Held long" leaves time to sync**: Linux says about four seconds.
+
+## Headphone jack
+
+`src/add-ons/kernel/drivers/audio/apple` is the driver of the jack (the
+only sound output of this Mac that needs nothing but the SoC and one
+codec). **It has never run.** Four pieces, each after its references:
+
+- the I2S controller (`mca.cpp`, "apple,mca": cluster 2 of 6, the jack's
+  port) and its clock (a channel of the NCO, from the 900 MHz reference):
+  OpenBSD's `aplmca.c`/`aplnco.c`, m1n1's `hw/mca.py`/`hw/nco.py`; the frame
+  is Linux' for this link (I2S, the codec a clock follower, 64 bit clocks a
+  frame, slots of 32 bits);
+- the audio DMA controller (`admac.cpp`, "apple,admac": channel 8 out,
+  channel 9 in), behind stream 2 of the SIO DART, which it translates
+  (or bypasses, if that DART is busy): OpenBSD's `apldma.c`, m1n1's
+  `hw/admac.py`;
+- the codec (`cs42l83.cpp`, a CS42L83 on I2C bus 1 at 0x48, the CS42L42's
+  register map): the CS42L42 data sheet's registers and PLL table, m1n1's
+  `experiments/audio_capture.py` for this codec on M1 machines (its reset
+  line, the microphone's settings);
+- the way through the device tree (`audio_tree.cpp`), which a host test
+  checks, also on the lab Mac's real tree:
+
+	src/add-ons/kernel/drivers/audio/apple/test/run.sh state/ref/fedora-7.2.12.dtb
+
+  `codec@48: "iMac J457", link "Headphone Jack" (1 of 1), i2s@238400000
+  cluster 2 of 6, dma-controller@238200000 channels 8 and 9 of 24,
+  interrupt output 1 (AIC 626), iommu@235004000 stream 2,
+  clock-controller@23b044000 channel 2 of 5 from 900000000 Hz, tip sense
+  inverted`.
+
+What Linux' drivers (GPL) were read for, not copied from: the order the
+hardware wants (the NCO before the cluster's power domain, which is
+clocked from it; a serializer reset with its sync parked before its DMA
+starts, and 100 µs after; the codec's PLL only while its amplifier or ADC
+is powered; the codec onto the bit clock only once that runs, and back to
+its oscillator before it stops).
+
+**The speakers: never.** Their SSM3515 amplifiers can destroy them without
+a model of the voice coils' temperature (Linux leaves them off on this
+Mac too, see `state/remaining-hardware.md` 9). The driver binds only to the
+"cirrus,cs42l83" I2C device, writes to no other, and refuses a device tree
+in which the jack's I2S cluster also appears in another link of the sound
+node (the host test has such trees).
+
+It is in every arm64 image and does nothing unless
+`/boot/home/config/settings/kernel/drivers/apple_audio` says `enable true`;
+the I2C driver has to be on too (`apple_i2c`, its own `enable true`). The
+media server, which plays through it, is in the full image only:
+
+	enable true
+	trace true             # every codec register written, every start and stop
+	interrupt false        # the jack looked at every poll_interval ms only
+	poll_interval 2000
+	volume -30             # the headphones' volume at the start, dB (0 to -62)
+	capture true           # the headset microphone as an input
+	headset omtp           # its plug, if not Apple's (ctia)
+
+`APPLE_LAB_AUDIO = 1 ;` (with `APPLE_LAB_I2C = 1 ;`) gives a lab image
+`tools/apple-silicon/apple_audio.settings`: the first three lines and
+`volume -30`. It publishes `/dev/audio/hmulti/apple/0`, "Headphones": 48
+kHz, two channels, 24 bits in 32 bit words, volume (0 to -62 dB) and mute
+in the mixer; with capture, two input channels (the microphone on both) and
+its gain (-12 to +32 dB).
+
+### Test steps
+
+As a hypervisor guest first. The full image, because of the media server:
+
+	# UserBuildConfig: APPLE_LAB_I2C = 1 ; APPLE_LAB_AUDIO = 1 ;
+	jam -q @apple-airos build         # in m1imac/build-airos
+	(the image to the stick or the SSD as LAB.md's "The full image" says)
+	tools/lab.sh run
+	tools/lab.sh log 'apple_audio|apple dart|apple pmgr|apple_i2c'
+
+1. **It attaches, nothing plays.** Expected, in order: `apple_audio:
+   codec@48: "iMac J457", link "Headphone Jack": I2S cluster 2, DMA
+   channels 8 and 9, clock 2 from 900000000 Hz`; `cluster 2: clock status
+   ..., NCO channel 2: control ...` (what Apple's boot loader left: logged
+   before anything is written); `DMA controller: channels 8 (out) and 9
+   (in), interrupt output 1 on vector 658, FIFO memory N and M bytes,
+   translated by its IOMMU` (or "IOMMU bypassed": then the DART was busy,
+   which is a finding); `codec: CS42L83 revision 0x.., the headphone jack
+   is empty` (or "in use"). No `FAULT` of the DART, no SError. A line
+   `not used: ...` says what was missing; then nothing was written.
+   `lab.sh sh 'ls -l /dev/audio/hmulti/apple'`. Linux for comparison:
+   `lab.sh fed 'cat /proc/asound/cards; amixer -c 0 contents | head -40'`.
+2. **The jack** (someone at the Mac, or `trace` and a look later): plug
+   headphones in and out: `headphone jack: something plugged in` and
+   `... empty` within the debounce (about a second). Then with the
+   interrupt (comment `interrupt false` out, restart): the same, and no
+   `Disabling unhandled io interrupt`.
+3. **Playback** (someone with headphones on, the volume low):
+
+	tools/lab.sh sh 'desklink --audio-devices'        # the node of "Headphones"
+	tools/lab.sh sh 'desklink --audio-output=<node>'
+	tools/lab.sh sh 'beep'
+	# a music file copied over (scp: the full image has OpenSSH):
+	tools/lab.sh sh '/boot/system/apps/MediaPlayer /boot/home/test.wav &'
+
+   `trace` shows `clocks: NCO divider ..., increments 2880000 and -192000
+   (3072000 Hz)`, `codec: started from the bit clock (PLL locked)`,
+   `started: 1024 frames a buffer`, and no `no buffer finished for 0.5 s`.
+   Listen for: the right pitch (wrong: the clock), left and right the
+   right way round (a file with sound on the left only), no crackle (the
+   buffers' memory type, the DMA), no click at start and stop. The mixer
+   (Media preferences, or the Deskbar's volume) changes the volume in 1 dB
+   steps; mute mutes. Pull the plug while it plays: nothing breaks.
+4. **Capture** (`capture true`, a headset with a microphone): the input
+   "Headphones" in Media preferences, its level meter moves when one
+   speaks; record with SoundRecorder and play it back.
+   `headset omtp` if the level stays at nothing (a plug of the other kind).
+
+### Assumed, not verified
+
+1. **The clock.** The NCO's arithmetic is OpenBSD's and m1n1's (the host
+   test checks that 3.072 MHz comes back from its own setting); the
+   reference clock is 900 MHz ("clock-ref-nco"); the bit clock is the
+   NCO's output divided by one (`MCLK_CONF` 1).
+2. **The frame.** The cluster's frame sync is high for the first 32 bit
+   clocks and low for the next 32, the transmitter changes data with the
+   polarity bit clear and one bit clock after the edge (Linux' "I2S,
+   inverted bit clock and frame" for this link, which it states as the
+   only one this controller does as a clock provider). The codec takes the
+   same with its frame sync and clock polarity inverted, 50/50 frames, a
+   delay of one bit clock, the left sample in the low half (its sense). A
+   swapped left and right means the codec's channel positions; noise means
+   the bit clock polarity.
+3. **The DMA adapter** gets "pad 0" (the Media Kit's 32 bit samples go out
+   whole, the codec takes the upper 24) and two channels; Linux writes the
+   same fields with the pad of its own formats. 16 bit samples are not
+   offered: OpenBSD and Linux disagree on how they go.
+4. **The DMA controller**: a share of the FIFO memory (the first 2 KiB
+   block of each direction) is given to the channel, as Linux does (OpenBSD
+   does not, and plays); frames of two words; FIFO limits as both
+   references set them. Two descriptors are queued at a time, one for each
+   buffer; every finished one interrupts.
+5. **Memory**: the buffers are write-combining (uncached) for the CPU, as
+   Linux has them, so nothing depends on whether the controller's reads
+   see the CPU's caches. The DART translates the stream (it is reset when
+   the driver starts: nothing else in air/OS uses the SIO DART, and m1n1
+   and macOS's boot loader leave it alone, assumed).
+6. **The reset and power.** The audio block's power domain ("audio_p",
+   the MCA's first) is reset once at the start, which also resets the DMA
+   controller (both name it); the cluster's domain comes up only after its
+   NCO channel runs.
+7. **The codec's reset line** (pin 11 of `pinctrl@23d1f0000`) runs the codec
+   when high and holds it in reset when low: the binding's flag says active
+   high and m1n1 writes 0, then 1. Its identity: 0x42, 0xa8, 0x3x in the
+   three ID registers.
+8. **The codec's PLL** for a 3.072 MHz bit clock: the data sheet's table
+   (×62.5, ÷16: 12 MHz internal), locked within 10 ms; the sample rate
+   converters set for rates up to 48 kHz.
+9. **The tip sense**: inverted as "cirrus,ts-inv" says; the plug status
+   register's bits 2 and 3 both set is "plugged", neither is "empty". Its
+   interrupt pin (183 of `pinctrl@23c100000`, low while an event waits) is
+   in group 0, which the USB-C port controllers' pin shares; each handler
+   asks for its own pin.
+10. **The microphone** (with `capture true` only): the switches of a CTIA
+    plug (Apple's) or OMTP, the headset bias and its short-circuit sense,
+    the ADC on both slots, as m1n1's recording does; the receiver is
+    serializer A of the cluster (m1n1 records with it; Linux uses B).
+    No headset type detection, no buttons.
 
 ## The install on the internal SSD
 

@@ -1,0 +1,13 @@
+# Lab image for Apple Silicon (APPLE_LAB_CPUFREQ = 1), installed as the
+# kernel settings: lets the cpufreq module of the Mac's CPU clusters load
+# (add-ons/kernel/power/cpufreq/apple_cluster). It has not been run on
+# hardware yet and does not load without the first line
+# (docs/apple-silicon/LAB.md).
+apple_cpufreq true
+# every ten seconds in the syslog: each cluster's speed, how often it
+# changed, how long it was at each speed
+apple_cpufreq_trace true
+# Without this a cluster never runs faster than the boot loader left it
+# (the performance cores: 1956 MHz). With it, up to the operating point at
+# or below this many MHz; never a turbo-mode point (above 2988 MHz).
+#apple_cpufreq_max_mhz 2988

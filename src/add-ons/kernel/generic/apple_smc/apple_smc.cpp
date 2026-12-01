@@ -17,7 +17,12 @@
 
 	Nothing here takes an interrupt: a command is sent and the mailbox polled
 	until its answer is there. The controller also sends notifications of its
-	own (power button, lid); they are dropped.
+	own (power button, lid) once the key "NTAP" says so; that is switched on
+	while a driver has a hook for them (apple_smc_button), and a thread of
+	this module then looks at the mailbox every 100 ms and hands them over.
+	Without a hook they are not asked for and, if they come anyway, dropped.
+	The protocol of the notifications: Linux' macsmc.c and macsmc-input.c
+	(GPL-2.0-only OR MIT, used under MIT), OpenBSD's aplsmc.c.
 
 	The controller is also the machine's clock and its power switch, which
 	the kernel gets as its platform hooks (arch_platform_hooks.h):
@@ -69,6 +74,7 @@ extern void* gFDT;
 // commands
 #define SMC_READ_KEY			0x10
 #define SMC_WRITE_KEY			0x11
+#define SMC_GET_KEY_INFO		0x13
 #define SMC_GET_SRAM_ADDRESS	0x17
 #define SMC_NOTIFICATION		0x18
 
@@ -89,6 +95,12 @@ extern void* gFDT;
 #define SMC_SRAM_SIZE			0x4000
 #define SMC_MAX_DATA			0xff
 #define SMC_TIMEOUT				1000000
+
+// notifications: on while the key is 1
+#define SMC_KEY_NOTIFICATIONS	APPLE_SMC_KEY('N', 'T', 'A', 'P')
+#define SMC_NOTIFICATION_QUEUE	16
+#define SMC_NOTIFICATION_POLL	100000
+#define SMC_NOTIFICATION_KINDS	16
 
 // a GPIO is a key "gP" plus its number in two hexadecimal digits
 #define SMC_GPIO_OUTPUT			(1u << 24)
@@ -121,6 +133,18 @@ static bool sAnswered;
 static uint64 sAnswer;
 static uint32 sWaitingFor;
 static uint32 sNotifications;
+// notifications: queued while the lock is held (whoever polls the mailbox),
+// handed to the hook by the notification thread without it
+static uint32 sQueue[SMC_NOTIFICATION_QUEUE];
+static uint32 sQueued;
+static uint32 sQueueOverflows;
+static apple_smc_notification_hook sHook;
+static void* sHookCookie;
+static thread_id sNotificationThread = -1;
+static sem_id sNotificationSem = -1;
+static volatile bool sNotificationQuit;
+static uint32 sKindsSeen[SMC_NOTIFICATION_KINDS];
+static uint32 sKindsSeenCount;
 static int sRtcNode = -1;
 static int sRebootNode = -1;
 static arm64_platform_hooks sPlatformHooks;
@@ -132,10 +156,18 @@ smc_handle_message(void* cookie, uint32 endpoint, uint64 message)
 	if (endpoint != SMC_ENDPOINT)
 		return;
 	if (SMC_RESULT(message) == SMC_NOTIFICATION) {
-		// buttons, lid, power source: nobody listens yet
-		if (sNotifications++ < 4) {
-			TRACE_ALWAYS("notification %#" B_PRIx64 " dropped\n", message);
+		// buttons, lid, power source: for the hook, if there is one
+		if (sHook == NULL) {
+			if (sNotifications++ < 4) {
+				TRACE_ALWAYS("notification %#" B_PRIx64 " dropped\n",
+					message);
+			}
+			return;
 		}
+		if (sQueued < SMC_NOTIFICATION_QUEUE)
+			sQueue[sQueued++] = SMC_RESULT_VALUE(message);
+		else
+			sQueueOverflows++;
 		return;
 	}
 	// The answer to "where is the shared memory" is the address alone, with
@@ -316,6 +348,22 @@ smc_read_key(uint32 key, void* data, size_t length, size_t* _length)
 }
 
 
+/*!	The lock is held, the controller is up. */
+static status_t
+smc_write_key_locked(uint32 key, const void* data, size_t length)
+{
+	for (size_t i = 0; i < length; i++)
+		sSram[i] = ((const uint8*)data)[i];
+	memory_write_barrier();
+
+	uint64 answer;
+	status_t status = smc_command(SMC_WRITE_KEY, key, length, &answer);
+	if (status == B_OK)
+		status = smc_result_to_status(answer);
+	return status;
+}
+
+
 static status_t
 smc_write_key(uint32 key, const void* data, size_t length)
 {
@@ -325,16 +373,30 @@ smc_write_key(uint32 key, const void* data, size_t length)
 	status_t status = smc_ensure_init();
 	if (status != B_OK)
 		return status;
+	return smc_write_key_locked(key, data, length);
+}
 
-	for (size_t i = 0; i < length; i++)
-		sSram[i] = ((const uint8*)data)[i];
-	memory_write_barrier();
+
+/*!	What the controller says of a key: in the shared memory, its size (one
+	byte), its type (four) and flags (one), as OpenBSD reads it.
+*/
+static status_t
+smc_get_key_info(uint32 key, uint8* _size, uint32* _type)
+{
+	MutexLocker locker(sLock);
+	status_t status = smc_ensure_init();
+	if (status != B_OK)
+		return status;
 
 	uint64 answer;
-	status = smc_command(SMC_WRITE_KEY, key, length, &answer);
+	status = smc_command(SMC_GET_KEY_INFO, key, 0, &answer);
 	if (status == B_OK)
 		status = smc_result_to_status(answer);
-	return status;
+	if (status != B_OK)
+		return status;
+	*_size = sSram[0];
+	*_type = APPLE_SMC_KEY(sSram[1], sSram[2], sSram[3], sSram[4]);
+	return B_OK;
 }
 
 
@@ -427,6 +489,125 @@ smc_set_clock(uint64 seconds)
 }
 
 
+//	#pragma mark - notifications
+
+
+/*!	Logs the first notification of each kind (type and subtype) that no hook
+	took.
+*/
+static void
+smc_log_unhandled(uint32 event)
+{
+	uint32 kind = event >> 8;
+	for (uint32 i = 0; i < sKindsSeenCount; i++) {
+		if (sKindsSeen[i] == kind)
+			return;
+	}
+	if (sKindsSeenCount < SMC_NOTIFICATION_KINDS)
+		sKindsSeen[sKindsSeenCount++] = kind;
+	TRACE_ALWAYS("notification %#010" B_PRIx32 " (type %#06" B_PRIx32
+		", %#04" B_PRIx32 ", state %" B_PRIu32 ") not handled; more of this "
+		"kind are not logged\n", event, APPLE_SMC_EVENT_TYPE(event),
+		APPLE_SMC_EVENT_SUBTYPE(event), APPLE_SMC_EVENT_STATE(event));
+}
+
+
+static int32
+smc_notification_thread(void*)
+{
+	while (!sNotificationQuit) {
+		status_t status = acquire_sem_etc(sNotificationSem, 1,
+			B_RELATIVE_TIMEOUT, SMC_NOTIFICATION_POLL);
+		if (status != B_OK && status != B_TIMED_OUT)
+			break;
+		if (sNotificationQuit)
+			break;
+
+		uint32 events[SMC_NOTIFICATION_QUEUE];
+		uint32 count;
+		uint32 overflows;
+		apple_smc_notification_hook hook;
+		void* cookie;
+		{
+			MutexLocker locker(sLock);
+			// what came in since the last command or look
+			if (sRTKit->Poll() != B_OK)
+				break;
+			count = sQueued;
+			memcpy(events, sQueue, count * sizeof(uint32));
+			sQueued = 0;
+			overflows = sQueueOverflows;
+			sQueueOverflows = 0;
+			hook = sHook;
+			cookie = sHookCookie;
+		}
+
+		if (overflows > 0) {
+			TRACE_ALWAYS("%" B_PRIu32 " notifications lost\n", overflows);
+		}
+		for (uint32 i = 0; i < count; i++) {
+			if (hook == NULL || !hook(cookie, events[i]))
+				smc_log_unhandled(events[i]);
+		}
+	}
+	return 0;
+}
+
+
+static status_t
+smc_set_notification_hook(apple_smc_notification_hook hook, void* cookie)
+{
+	MutexLocker locker(sLock);
+	status_t status = smc_ensure_init();
+	if (status != B_OK)
+		return status;
+
+	if (hook != NULL) {
+		if (sHook != NULL)
+			return B_BUSY;
+		sNotificationSem = create_sem(0, "apple smc notifications");
+		if (sNotificationSem < 0)
+			return sNotificationSem;
+		sNotificationQuit = false;
+		sNotificationThread = spawn_kernel_thread(smc_notification_thread,
+			"apple smc notifications", B_LOW_PRIORITY, NULL);
+		if (sNotificationThread < 0) {
+			status = sNotificationThread;
+			delete_sem(sNotificationSem);
+			sNotificationSem = -1;
+			return status;
+		}
+		sHook = hook;
+		sHookCookie = cookie;
+		sQueued = 0;
+		uint8 on = 1;
+		status = smc_write_key_locked(SMC_KEY_NOTIFICATIONS, &on, sizeof(on));
+		TRACE_ALWAYS("notifications on: %s\n", strerror(status));
+		resume_thread(sNotificationThread);
+		return B_OK;
+	}
+
+	if (sHook == NULL)
+		return B_OK;
+	uint8 off = 0;
+	status = smc_write_key_locked(SMC_KEY_NOTIFICATIONS, &off, sizeof(off));
+	TRACE_ALWAYS("notifications off: %s\n", strerror(status));
+	sHook = NULL;
+	sHookCookie = NULL;
+	sQueued = 0;
+	thread_id thread = sNotificationThread;
+	sNotificationThread = -1;
+	sNotificationQuit = true;
+	delete_sem(sNotificationSem);
+	sNotificationSem = -1;
+	locker.Unlock();
+
+	// (after this, the hook is not called again)
+	wait_for_thread(thread, NULL);
+	return B_OK;
+}
+
+
 //	#pragma mark - power
 
 
@@ -434,6 +615,13 @@ static status_t
 smc_shutdown(bool reboot)
 {
 	TRACE_ALWAYS("%s\n", reboot ? "restart" : "power off");
+
+	// no notifications from here on, as Linux does it: nobody would take
+	// them (the thread may still look at the mailbox)
+	if (sHook != NULL) {
+		uint8 off = 0;
+		smc_write_key(SMC_KEY_NOTIFICATIONS, &off, sizeof(off));
+	}
 
 	uint32 value = reboot ? SMC_RESTART_WARNING : SMC_POWER_OFF_WARNING;
 	status_t status = smc_write_key(SMC_KEY_POWER, &value, sizeof(value));
@@ -486,7 +674,7 @@ float_to_milli(uint32 bits)
 
 /*!	Logs what the device tree lists of the controller's sensors (the node
 	"hwmon": power, temperature, voltage, current; each a key of the type
-	"flt "). Nothing reads them regularly yet.
+	"flt "), once. The apple_smc_sensors driver publishes them.
 */
 static void
 smc_log_sensors(int smcNode)
@@ -627,7 +815,9 @@ static apple_smc_module_info sAppleSmcModule = {
 	},
 	smc_read_key,
 	smc_write_key,
-	smc_set_gpio
+	smc_set_gpio,
+	smc_get_key_info,
+	smc_set_notification_hook
 };
 
 

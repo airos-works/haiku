@@ -1,0 +1,6 @@
+# Lab images only (APPLE_LAB_BLUETOOTH): lets the driver of the Mac's
+# Bluetooth function (src/add-ons/kernel/drivers/bluetooth/pcie/bcm4377)
+# start. It has not been run on hardware yet and does nothing without this.
+enable true
+# what goes through the rings, in the syslog
+trace true

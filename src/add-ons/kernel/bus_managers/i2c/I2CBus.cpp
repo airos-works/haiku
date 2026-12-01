@@ -81,6 +81,55 @@ I2CBus::RegisterDevice(i2c_addr slaveAddress, char* hid, char** cid,
 }
 
 
+/*!	A device that a flattened device tree describes: a child node of the
+	controller's node. Its driver recognizes it by the "compatible" strings,
+	and finds the rest (interrupts, GPIOs) in the tree by the node's offset.
+*/
+status_t
+I2CBus::RegisterFDTDevice(i2c_addr slaveAddress, uint32 fdtNode,
+	const char* name, const char* compatible, size_t compatibleLength)
+{
+	CALLED();
+
+	const size_t kMaxCompatible = 8;
+	device_attr attrs[6 + kMaxCompatible + 1];
+	size_t count = 0;
+
+	attrs[count++] = { B_DEVICE_PRETTY_NAME, B_STRING_TYPE,
+		{ .string = name != NULL && name[0] != '\0' ? name : "I2C device" }};
+	attrs[count++] = { I2C_DEVICE_SLAVE_ADDR_ITEM, B_UINT16_TYPE,
+		{ .ui16 = slaveAddress }};
+	attrs[count++] = { B_DEVICE_BUS, B_STRING_TYPE, { .string = "i2c" }};
+	attrs[count++] = { B_DEVICE_FLAGS, B_UINT32_TYPE,
+		{ .ui32 = B_FIND_MULTIPLE_CHILDREN }};
+	attrs[count++] = { I2C_DEVICE_FDT_NODE_ITEM, B_UINT32_TYPE,
+		{ .ui32 = fdtNode }};
+	attrs[count++] = { I2C_DEVICE_FDT_NAME_ITEM, B_STRING_TYPE,
+		{ .string = name != NULL ? name : "" }};
+
+	size_t compatibleCount = 0;
+	while (compatible != NULL && compatibleLength > 0
+		&& compatibleCount < kMaxCompatible) {
+		const char* end = (const char*)memchr(compatible, 0,
+			compatibleLength);
+		if (end == NULL)
+			break;
+		if (end != compatible) {
+			attrs[count++] = { I2C_DEVICE_FDT_COMPATIBLE_ITEM, B_STRING_TYPE,
+				{ .string = compatible }};
+			compatibleCount++;
+		}
+		compatibleLength -= end - compatible + 1;
+		compatible = end + 1;
+	}
+
+	attrs[count] = { NULL };
+
+	return gDeviceManager->register_node(fNode, I2C_DEVICE_MODULE_NAME, attrs,
+		NULL, NULL);
+}
+
+
 status_t
 I2CBus::Scan()
 {

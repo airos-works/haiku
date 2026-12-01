@@ -24,6 +24,10 @@
 #include "xhci.h"
 
 #ifdef __aarch64__
+#include <lock.h>
+#include <usb_role_switch.h>
+#include <util/AutoLock.h>
+
 #include "apple_soc.h"
 #endif
 
@@ -136,6 +140,8 @@ extern usb_for_controller_interface* gUSB;
 struct xhci_fdt_info {
 	device_node* node;
 	xhci_platform_info platform;
+	int32 apple_port;
+		// index in sApplePorts, or -1
 };
 
 
@@ -559,26 +565,17 @@ dwc3_prepare_host(phys_addr_t base, size_t size, const char* name,
 #ifdef __aarch64__
 
 
-/*!	A DWC3 core of an Apple M1 (t8103). m1n1 set up the USB 2 part of the
-	port's Type-C PHY, and U-Boot ran the core as a host, but switched its
-	power domain off again when it left. So: power for the core and its two
-	DARTs, the DARTs in bypass (they can, and the core takes 64 bit
-	addresses), then the reset and host mode set up of U-Boot's xhci-dwc3.
+/*!	A DWC3 core of an Apple M1 (t8103) through its reset and into host
+	mode, as U-Boot's xhci-dwc3 does it: the core's soft reset with both PHY
+	interfaces held in reset meanwhile, then host mode with the USB 2 PHY
+	neither suspended nor sleeping. Needs the core's power domain on. Done
+	once when the controller is attached, and again for every new connection
+	its port controller reports (apple_role_switch_set_role()).
 */
 static status_t
-apple_dwc3_power_up(phys_addr_t base, const char* name,
+apple_dwc3_core_set_up(phys_addr_t base, const char* name,
 	bool* _brokenPortDisable)
 {
-	int node = apple_fdt_node_at("apple,t8103-dwc3", base);
-	if (node < 0)
-		return B_ENTRY_NOT_FOUND;
-
-	status_t status = apple_pmgr_power_on(node, name);
-	if (status == B_OK)
-		status = apple_dart_bypass(node, name);
-	if (status != B_OK)
-		return status;
-
 	void* address;
 	area_id area = map_physical_memory("DWC3 globals (xhci)", base,
 		DWC3_GLOBALS_MAPPED, B_ANY_KERNEL_ADDRESS,
@@ -619,7 +616,8 @@ apple_dwc3_power_up(phys_addr_t base, const char* name,
 		| DWC3_GUSB2PHYCFG_ENBLSLPM);
 	snooze(1000);
 
-	*_brokenPortDisable = product == 0x5533 && (id & 0xffff) <= 0x300a;
+	if (_brokenPortDisable != NULL)
+		*_brokenPortDisable = product == 0x5533 && (id & 0xffff) <= 0x300a;
 	dprintf("xhci: %s: Apple DWC3 core %#" B_PRIx32 " up: GCTL %#" B_PRIx32
 		" -> %#" B_PRIx32 ", GUSB2PHYCFG %#" B_PRIx32 ", GUSB3PIPECTL %#"
 		B_PRIx32 "\n", name, id, controlBefore, registers[DWC3_GCTL / 4],
@@ -628,6 +626,230 @@ apple_dwc3_power_up(phys_addr_t base, const char* name,
 	delete_area(area);
 	return B_OK;
 }
+
+
+/*!	A DWC3 core of an Apple M1 (t8103). m1n1 set up the USB 2 part of the
+	port's Type-C PHY, and U-Boot ran the core as a host, but switched its
+	power domain off again when it left. So: power for the core and its two
+	DARTs, the DARTs in bypass (they can, and the core takes 64 bit
+	addresses), then the reset and host mode set up of U-Boot's xhci-dwc3.
+*/
+static status_t
+apple_dwc3_power_up(phys_addr_t base, const char* name,
+	bool* _brokenPortDisable)
+{
+	int node = apple_fdt_node_at("apple,t8103-dwc3", base);
+	if (node < 0)
+		return B_ENTRY_NOT_FOUND;
+
+	status_t status = apple_pmgr_power_on(node, name);
+	if (status == B_OK)
+		status = apple_dart_bypass(node, name);
+	if (status != B_OK)
+		return status;
+
+	return apple_dwc3_core_set_up(base, name, _brokenPortDisable);
+}
+
+
+// #pragma mark - Apple: new connections
+
+
+/*!	These cores report the first connection after they were set up and no
+	other (the port's status is right, but no event comes, and the USB 2
+	lines pass a repeater that the port's Type-C controller resets with
+	every plug). So the port controller's driver (apple_cd321x) tells us of
+	every plug, through the role switch module below, and the controller
+	starts over for it: what OpenBSD's xhci_snps_connect() does ("we need
+	to reset the controller when we see a new connection on this
+	hardware").
+
+	Not yet tried on hardware, and off unless the "xhci" driver settings
+	say
+
+		apple_hotplug true
+		# what is redone for a new connection:
+		#	core	the DWC3 core's reset and host mode, then the xHCI's
+		#			reset and set up (the default: the boot's sequence)
+		#	xhci	the xHCI's reset and set up only (OpenBSD's)
+		apple_hotplug_reset core
+
+	Without them, or without the port controller's driver, a port works
+	as before: devices that are there when the controller is attached.
+	A port that the port controller reports as a device's (a host on the
+	other end, such as the lab's tether) is never touched.
+*/
+struct apple_usb_port {
+	int			node;
+		// offset of the core's node in the device tree; -1: unused
+	phys_addr_t	base;
+	char		name[32];
+	XHCI*		xhci;
+	bool		hotplug;
+	bool		reset_core;
+	uint32		role;
+	bool		reported;
+	bool		busy;
+		// a role switch is at work on the controller
+};
+
+static apple_usb_port sApplePorts[4];
+static mutex sApplePortsLock = MUTEX_INITIALIZER("apple usb ports");
+static bool sApplePortsInitialized;
+
+
+static int32
+apple_port_add(phys_addr_t base, const char* name)
+{
+	int node = apple_fdt_node_at("apple,t8103-dwc3", base);
+	if (node < 0)
+		return -1;
+
+	void* settings = load_driver_settings("xhci");
+	bool hotplug = get_driver_boolean_parameter(settings, "apple_hotplug",
+		false, true);
+	const char* reset = get_driver_parameter(settings, "apple_hotplug_reset",
+		"core", "core");
+	bool resetCore = strcmp(reset, "xhci") != 0;
+	unload_driver_settings(settings);
+
+	MutexLocker locker(sApplePortsLock);
+	if (!sApplePortsInitialized) {
+		for (size_t i = 0; i < B_COUNT_OF(sApplePorts); i++)
+			sApplePorts[i].node = -1;
+		sApplePortsInitialized = true;
+	}
+	for (size_t i = 0; i < B_COUNT_OF(sApplePorts); i++) {
+		apple_usb_port& port = sApplePorts[i];
+		if (port.node >= 0 && port.node != node)
+			continue;
+		port.node = node;
+		port.base = base;
+		strlcpy(port.name, name != NULL ? name : "usb", sizeof(port.name));
+		port.xhci = NULL;
+		port.hotplug = hotplug;
+		port.reset_core = resetCore;
+		port.role = USB_PORT_ROLE_NONE;
+		port.reported = false;
+		port.busy = false;
+		dprintf("xhci: %s: new connections %s\n", port.name, !hotplug
+			? "are not acted on (apple_hotplug in the xhci settings)"
+			: resetCore ? "reset the DWC3 core and the xHCI"
+			: "reset the xHCI");
+		return i;
+	}
+	return -1;
+}
+
+
+static status_t
+apple_port_set_up(void* cookie)
+{
+	apple_usb_port* port = (apple_usb_port*)cookie;
+	if (!port->reset_core)
+		return B_OK;
+	return apple_dwc3_core_set_up(port->base, port->name, NULL);
+}
+
+
+/*!	The lock is not held while the controller works: that explores the
+	bus, which waits for the device manager, which may be waiting for the
+	lock in init_fdt(). The port is marked busy instead.
+*/
+static status_t
+apple_role_switch_set_role(uint32 fdtNode, uint32 role, uint32 flags)
+{
+	static const char* const kRoles[] = { "nothing plugged in", "host",
+		"device" };
+	if (role >= B_COUNT_OF(kRoles))
+		return B_BAD_VALUE;
+
+	MutexLocker locker(sApplePortsLock);
+
+	apple_usb_port* port = NULL;
+	for (size_t i = 0; sApplePortsInitialized && i < B_COUNT_OF(sApplePorts);
+			i++) {
+		if (sApplePorts[i].node == (int)fdtNode)
+			port = &sApplePorts[i];
+	}
+	if (port == NULL)
+		return B_ENTRY_NOT_FOUND;
+
+	if (!port->hotplug) {
+		if (!port->reported) {
+			dprintf("xhci: %s: port controller says \"%s\"; not acted on "
+				"(apple_hotplug in the xhci settings)\n", port->name,
+				kRoles[role]);
+			port->reported = true;
+		}
+		return B_NOT_ALLOWED;
+	}
+	if (port->xhci == NULL)
+		return B_NO_INIT;
+	if (port->busy)
+		return B_BUSY;
+
+	XHCI* xhci = port->xhci;
+	uint32 previous = port->role;
+	port->role = role;
+	port->busy = true;
+	locker.Unlock();
+
+	status_t status = B_OK;
+	switch (role) {
+		case USB_PORT_ROLE_HOST:
+			dprintf("xhci: %s: new connection as host%s\n", port->name,
+				(flags & USB_PORT_ROLE_FLIPPED) != 0 ? " (plug flipped)" : "");
+			status = xhci->PlatformConnected(apple_port_set_up, port);
+			break;
+
+		case USB_PORT_ROLE_DEVICE:
+			// A host is on the other end. The core is not ours to turn
+			// around (no device mode here), and above all it is never set
+			// up as a host for this: only what was attached is let go.
+			dprintf("xhci: %s: the port is a device's now (a host is "
+				"connected): left alone\n", port->name);
+			if (previous == USB_PORT_ROLE_HOST)
+				status = xhci->PlatformDisconnected();
+			break;
+
+		default:
+			dprintf("xhci: %s: unplugged\n", port->name);
+			status = xhci->PlatformDisconnected();
+			break;
+	}
+	if (status != B_OK) {
+		dprintf("xhci: %s: \"%s\" failed: %s\n", port->name, kRoles[role],
+			strerror(status));
+	}
+
+	locker.Lock();
+	port->busy = false;
+	return status;
+}
+
+
+static status_t
+apple_role_switch_std_ops(int32 op, ...)
+{
+	switch (op) {
+		case B_MODULE_INIT:
+		case B_MODULE_UNINIT:
+			return B_OK;
+		default:
+			return B_ERROR;
+	}
+}
+
+
+usb_role_switch_module_info gXHCIRoleSwitchModule = {
+	{
+		USB_ROLE_SWITCH_MODULE_NAME,
+		0,
+		apple_role_switch_std_ops
+	},
+	apple_role_switch_set_role
+};
 
 
 #endif	// __aarch64__
@@ -856,6 +1078,7 @@ init_fdt(device_node* node, void** cookie)
 		gDeviceManager->put_node(glue);
 	}
 	bool apple = false;
+	int32 applePort = -1;
 #ifdef __aarch64__
 	apple = usb_fdt_has_string(fdt, device, "compatible", "apple,t8103-dwc3");
 	if (status == B_OK && apple) {
@@ -867,6 +1090,8 @@ init_fdt(device_node* node, void** cookie)
 		// orientation, which nothing does yet: the firmware leaves the
 		// ports running at high speed.
 		platform.usb2_only = true;
+		if (status == B_OK)
+			applePort = apple_port_add(resources.register_base, name);
 	}
 #endif
 	if (resources.iommu && !qualcomm && !apple) {
@@ -920,6 +1145,7 @@ init_fdt(device_node* node, void** cookie)
 		return B_NO_MEMORY;
 	info->node = node;
 	info->platform = platform;
+	info->apple_port = applePort;
 	*cookie = info;
 	dprintf("xhci: FDT %s, registers %#" B_PRIxPHYSADDR ", IRQ %" B_PRIu32
 		", DMA %s%s%s; retaining firmware PHY/clock configuration\n", name,
@@ -979,6 +1205,12 @@ init_fdt_bus(device_node* node, void** cookie)
 		delete xhci;
 		return status;
 	}
+#ifdef __aarch64__
+	if (info->apple_port >= 0) {
+		MutexLocker locker(sApplePortsLock);
+		sApplePorts[info->apple_port].xhci = xhci;
+	}
+#endif
 	*cookie = xhci;
 	return B_OK;
 }
@@ -987,6 +1219,25 @@ init_fdt_bus(device_node* node, void** cookie)
 static void
 uninit_fdt_bus(void* cookie)
 {
+#ifdef __aarch64__
+	{
+		// No more role switches for this controller; one at work on it
+		// ends first (it cannot if it waits for the device manager while
+		// that waits here: then go on after a while).
+		MutexLocker locker(sApplePortsLock);
+		for (size_t i = 0; i < B_COUNT_OF(sApplePorts); i++) {
+			apple_usb_port& port = sApplePorts[i];
+			if (port.xhci != (XHCI*)cookie)
+				continue;
+			port.xhci = NULL;
+			for (int32 tries = 0; port.busy && tries < 100; tries++) {
+				locker.Unlock();
+				snooze(100000);
+				locker.Lock();
+			}
+		}
+	}
+#endif
 	delete (XHCI*)cookie;
 }
 
@@ -1048,6 +1299,7 @@ init_platform(device_node* node, void** cookie)
 	if (info == NULL)
 		return B_NO_MEMORY;
 	info->node = node;
+	info->apple_port = -1;
 	info->platform = {};
 	info->platform.register_base = base;
 	info->platform.register_size = size;

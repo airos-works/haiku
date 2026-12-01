@@ -1,0 +1,22 @@
+SubDir HAIKU_TOP src add-ons kernel drivers power apple_cd321x ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateHeaders drivers i2c ;
+UsePrivateKernelHeaders ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+
+# The USB Type-C port controllers of Apple Silicon Macs
+KernelAddon apple_cd321x :
+	apple_cd321x.cpp
+	cd321x_port.cpp
+	apple_soc.cpp
+	fdt.c
+	fdt_ro.c
+;
+
+SEARCH on [ FGristFiles apple_soc.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel drivers common apple ] ;
+SEARCH on [ FGristFiles fdt.c fdt_ro.c ]
+	= [ FDirName $(HAIKU_TOP) src libs libfdt ] ;

@@ -52,6 +52,17 @@ i2c_register_device(i2c_bus _bus, i2c_addr slaveAddress, char* hid,
 }
 
 
+status_t
+i2c_register_fdt_device(i2c_bus _bus, i2c_addr slaveAddress, uint32 fdtNode,
+	const char* name, const char* compatible, size_t compatibleLength)
+{
+	CALLED();
+	I2CBus* bus = (I2CBus*)_bus;
+	return bus->RegisterFDTDevice(slaveAddress, fdtNode, name, compatible,
+		compatibleLength);
+}
+
+
 static status_t
 std_ops(int32 op, ...)
 {
@@ -87,6 +98,7 @@ i2c_for_controller_interface gI2CForControllerModule = {
 	},
 
 	i2c_register_device,
+	i2c_register_fdt_device,
 };
 
 

@@ -57,6 +57,17 @@ extern void* gFDT;
 #define GPIO_PIN_MODE_OUTPUT	(1 << 1)
 #define GPIO_PIN_FUNC_MASK		(3 << 5)
 #define GPIO_PIN_FUNC_SHIFT		5
+#define GPIO_PIN_MODE_IRQ_HIGH	(2 << 1)
+#define GPIO_PIN_MODE_IRQ_LOW	(3 << 1)
+#define GPIO_PIN_MODE_IRQ_RISING	(4 << 1)
+#define GPIO_PIN_MODE_IRQ_FALLING	(5 << 1)
+#define GPIO_PIN_MODE_IRQ_ANY	(6 << 1)
+#define GPIO_PIN_MODE_IRQ_OFF	(7 << 1)
+#define GPIO_PIN_INPUT_ENABLE	(1 << 9)
+#define GPIO_PIN_GROUP_MASK		(7 << 16)
+// interrupt status of a group's pins, a bit each, cleared by writing it
+#define GPIO_IRQ_STATUS(group, pin)	(0x800 + (group) * 64 + ((pin) >> 5) * 4)
+#define GPIO_INTERRUPT_MAPPED	0x1000
 
 
 bool
@@ -267,6 +278,28 @@ apple_pmgr_power_on(int node, const char* name)
 
 
 status_t
+apple_pmgr_power_on_index(int node, int index, const char* name)
+{
+	if (gFDT == NULL || node < 0 || index < 0)
+		return B_BAD_VALUE;
+	int length;
+	const fdt32_t* domains = (const fdt32_t*)fdt_getprop(gFDT, node,
+		"power-domains", &length);
+	if (domains == NULL || index >= length / 4)
+		return B_ENTRY_NOT_FOUND;
+
+	int domain = fdt_node_offset_by_phandle(gFDT,
+		fdt32_to_cpu(domains[index]));
+	status_t status = domain < 0 ? B_BAD_DATA : pmgr_domain_on(domain, 0);
+	if (status != B_OK) {
+		dprintf("apple pmgr: %s: power domain %d of %d: %s\n", name, index,
+			length / 4, strerror(status));
+	}
+	return status;
+}
+
+
+status_t
 apple_pmgr_reset(int node, const char* name)
 {
 	if (gFDT == NULL || node < 0)
@@ -455,6 +488,181 @@ apple_gpio_output(const void* _spec, bool asserted)
 
 	delete_area(area);
 	return B_OK;
+}
+
+
+//	#pragma mark - pin interrupts
+
+
+status_t
+apple_gpio_interrupt_init(int node, int index,
+	apple_gpio_interrupt* _interrupt, const char* name)
+{
+	if (gFDT == NULL || node < 0 || index < 0 || _interrupt == NULL)
+		return B_BAD_VALUE;
+
+	// the controller: the "interrupt-parent" of the node, or of the first
+	// node above it that names one
+	int controller = -1;
+	for (int from = node; from >= 0; from = fdt_parent_offset(gFDT, from)) {
+		int length;
+		const fdt32_t* parent = (const fdt32_t*)fdt_getprop(gFDT, from,
+			"interrupt-parent", &length);
+		if (parent != NULL && length == 4) {
+			controller = fdt_node_offset_by_phandle(gFDT,
+				fdt32_to_cpu(*parent));
+			break;
+		}
+	}
+	if (controller < 0)
+		return B_BAD_DATA;
+	if (fdt_node_check_compatible(gFDT, controller, "apple,pinctrl") != 0)
+		return B_NOT_SUPPORTED;
+	if (cell_count(controller, "#interrupt-cells", 0) != 2)
+		return B_BAD_DATA;
+
+	int length;
+	const fdt32_t* cells = (const fdt32_t*)fdt_getprop(gFDT, node,
+		"interrupts", &length);
+	if (cells == NULL || length < (index + 1) * 8)
+		return B_BAD_DATA;
+	uint32 pin = fdt32_to_cpu(cells[index * 2]);
+	uint32 trigger = fdt32_to_cpu(cells[index * 2 + 1]);
+	uint32 mode;
+	switch (trigger) {
+		case 1:
+			mode = GPIO_PIN_MODE_IRQ_RISING;
+			break;
+		case 2:
+			mode = GPIO_PIN_MODE_IRQ_FALLING;
+			break;
+		case 3:
+			mode = GPIO_PIN_MODE_IRQ_ANY;
+			break;
+		case 4:
+			mode = GPIO_PIN_MODE_IRQ_HIGH;
+			break;
+		case 8:
+			mode = GPIO_PIN_MODE_IRQ_LOW;
+			break;
+		default:
+			return B_BAD_DATA;
+	}
+
+	phys_addr_t base;
+	size_t size;
+	if (!node_reg(controller, &base, &size) || size < GPIO_INTERRUPT_MAPPED
+		|| pin >= 256) {
+		return B_BAD_DATA;
+	}
+	const fdt32_t* pins = (const fdt32_t*)fdt_getprop(gFDT, controller,
+		"apple,npins", &length);
+	if (pins != NULL && length == 4 && pin >= fdt32_to_cpu(*pins))
+		return B_BAD_DATA;
+
+	// The controller's own interrupts go to the SoC's interrupt controller,
+	// three or four cells each: the kind (0: a device interrupt), the
+	// input, the trigger. The first is group 0's; input n is vector 32 + n.
+	int interruptCells = 0;
+	{
+		const fdt32_t* parent = (const fdt32_t*)fdt_getprop(gFDT, controller,
+			"interrupt-parent", &length);
+		int aic = parent != NULL && length == 4
+			? fdt_node_offset_by_phandle(gFDT, fdt32_to_cpu(*parent)) : -1;
+		if (aic >= 0)
+			interruptCells = cell_count(aic, "#interrupt-cells", 0);
+	}
+	cells = (const fdt32_t*)fdt_getprop(gFDT, controller, "interrupts",
+		&length);
+	if (cells == NULL || interruptCells < 3 || interruptCells > 4
+		|| length < interruptCells * 4 || fdt32_to_cpu(cells[0]) != 0) {
+		return B_BAD_DATA;
+	}
+	int32 vector = 32 + fdt32_to_cpu(cells[1]);
+
+	status_t status = apple_pmgr_power_on(controller, "pinctrl");
+	if (status != B_OK)
+		return status;
+
+	void* mapped;
+	area_id area = map_physical_memory("apple pinctrl interrupt", base,
+		GPIO_INTERRUPT_MAPPED, B_ANY_KERNEL_ADDRESS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mapped);
+	if (area < 0)
+		return area;
+
+	_interrupt->area = area;
+	_interrupt->registers = (volatile uint32*)mapped;
+	_interrupt->pin = pin;
+	_interrupt->mode = mode;
+	_interrupt->vector = vector;
+
+	// a plain input (function 0) in group 0, its interrupt off for now
+	uint32 before = _interrupt->registers[pin];
+	uint32 value = before & ~(GPIO_PIN_DATA | GPIO_PIN_FUNC_MASK
+		| GPIO_PIN_MODE_MASK | GPIO_PIN_GROUP_MASK);
+	value |= GPIO_PIN_MODE_IRQ_OFF | GPIO_PIN_INPUT_ENABLE;
+	_interrupt->registers[pin] = value;
+	apple_gpio_interrupt_acknowledge(_interrupt);
+
+	dprintf("apple pinctrl: %s: interrupt of pin %" B_PRIu32 " (trigger %"
+		B_PRIu32 ") in group 0, vector %" B_PRId32 "; pin register %#"
+		B_PRIx32 " -> %#" B_PRIx32 "\n", name, pin, trigger, vector, before,
+		_interrupt->registers[pin]);
+	return B_OK;
+}
+
+
+void
+apple_gpio_interrupt_uninit(apple_gpio_interrupt* interrupt)
+{
+	if (interrupt->area < 0)
+		return;
+	apple_gpio_interrupt_disable(interrupt);
+	delete_area(interrupt->area);
+	interrupt->area = -1;
+	interrupt->registers = NULL;
+}
+
+
+void
+apple_gpio_interrupt_enable(apple_gpio_interrupt* interrupt)
+{
+	uint32 value = interrupt->registers[interrupt->pin];
+	interrupt->registers[interrupt->pin] = (value & ~GPIO_PIN_MODE_MASK)
+		| interrupt->mode;
+}
+
+
+void
+apple_gpio_interrupt_disable(apple_gpio_interrupt* interrupt)
+{
+	uint32 value = interrupt->registers[interrupt->pin];
+	interrupt->registers[interrupt->pin] = (value & ~GPIO_PIN_MODE_MASK)
+		| GPIO_PIN_MODE_IRQ_OFF;
+}
+
+
+bool
+apple_gpio_interrupt_pending(apple_gpio_interrupt* interrupt)
+{
+	return (interrupt->registers[GPIO_IRQ_STATUS(0, interrupt->pin) / 4]
+		& (1u << (interrupt->pin & 31))) != 0;
+}
+
+
+void
+apple_gpio_interrupt_acknowledge(apple_gpio_interrupt* interrupt)
+{
+	interrupt->registers[GPIO_IRQ_STATUS(0, interrupt->pin) / 4]
+		= 1u << (interrupt->pin & 31);
+}
+
+
+bool
+apple_gpio_interrupt_level(apple_gpio_interrupt* interrupt)
+{
+	return (interrupt->registers[interrupt->pin] & GPIO_PIN_DATA) != 0;
 }
 
 

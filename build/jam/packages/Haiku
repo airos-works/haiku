@@ -44,6 +44,9 @@ AddFilesToPackage add-ons kernel busses ata :
 	;
 
 AddFilesToPackage add-ons kernel busses i2c :
+	# Apple Silicon Macs' I2C controllers. Not yet run on hardware: attaches
+	# only with "enable true" in its settings file (docs/apple-silicon/LAB.md)
+	apple_i2c@arm64
 	pch_i2c@x86,x86_64
 	;
 AddFilesToPackage add-ons kernel busses mmc :
@@ -127,6 +130,10 @@ AddFilesToPackage add-ons kernel interrupt_controllers :
 	openpic@ppc
 	;
 AddFilesToPackage add-ons kernel power cpufreq :
+	# Apple Silicon Macs' cluster P-states. Not yet run on hardware: loads
+	# only with "apple_cpufreq true" in the kernel settings
+	# (docs/apple-silicon/LAB.md)
+	apple_cluster@arm64
 	amd_pstates@x86,x86_64
 	intel_pstates@x86,x86_64
 	;
@@ -200,6 +207,9 @@ AddNewDriversToPackage display :
 #	display_adapter@x86
 	;
 AddNewDriversToPackage audio hmulti :
+	# Apple Silicon Macs' headphone jack. Not yet run on hardware: attaches
+	# only with "enable true" in its settings file (docs/apple-silicon/LAB.md)
+	apple_audio@arm64
 	pwmdac_jh7110@riscv64
 	qcom_audio@arm64
 #	virtio_sound
@@ -232,6 +242,12 @@ if $(TARGET_ARCH) = arm64 {
 	AddDriversToPackage bluetooth h4 :
 		h4bcm
 		;
+	# the Bluetooth function of Apple Silicon Macs' Broadcom modules. Not
+	# run on hardware yet: it stays off unless its settings file says
+	# "enable true" (docs/apple-silicon/LAB.md)
+	AddDriversToPackage bluetooth pcie :
+		bcm4377
+		;
 }
 if $(TARGET_ARCH) = arm64 {
 	# the Raspberry Pi's firmware services: sound output, and the message
@@ -257,9 +273,14 @@ if $(TARGET_ARCH) = arm64 {
 		qcom_iris
 		;
 	# the SoC temperature, in the thermal drivers' format: from the Pi's
-	# firmware, from the Qualcomm SoCs' TSENS (Dragon Q8B); the Qualcomm
-	# PMICs' power key, as acpi_button's power button
+	# firmware, from the Qualcomm SoCs' TSENS (Dragon Q8B), from Apple
+	# Silicon Macs' system management controller (with its other sensors);
+	# the Qualcomm PMICs' power key and Apple Silicon Macs' power button
+	# (from their system management controller), as acpi_button's power
+	# button
 	AddDriversToPackage power :
+		<driver>apple_smc_button
+		<driver>apple_smc_sensors
 		<driver>qcom_pwrkey
 		<driver>qcom_thermal
 		<driver>rpi_thermal

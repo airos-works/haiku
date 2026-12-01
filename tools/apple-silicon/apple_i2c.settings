@@ -1,0 +1,6 @@
+# Lab image for Apple Silicon (APPLE_LAB_I2C = 1): lets the driver of the
+# Mac's I2C controllers attach. It has not been run on hardware yet and does
+# nothing without this file (docs/apple-silicon/LAB.md).
+enable true
+# every transfer in the syslog:
+#trace true

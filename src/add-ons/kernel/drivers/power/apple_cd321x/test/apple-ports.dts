@@ -1,0 +1,164 @@
+/dts-v1/;
+
+/* The parts of an Apple Silicon Mac's device tree the port controller
+ * driver walks, in the shape of the Linux bindings (usb-c-connector, the
+ * graph of ports and endpoints): two port controllers on an I2C bus, each
+ * with a connector whose port 0 leads to a USB controller. The third has a
+ * connector that leads nowhere, the fourth none at all. */
+
+/ {
+	compatible = "apple,j457", "apple,t8103", "apple,arm-platform";
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		pinctrl: pinctrl@23c100000 {
+			compatible = "apple,t8103-pinctrl", "apple,pinctrl";
+			reg = <0x2 0x3c100000 0x0 0x100000>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
+		i2c@235010000 {
+			compatible = "apple,t8103-i2c", "apple,i2c";
+			reg = <0x2 0x35010000 0x0 0x4000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			usb-pd@38 {
+				compatible = "apple,cd321x";
+				reg = <0x38>;
+				interrupt-parent = <&pinctrl>;
+				interrupts = <106 8>;
+
+				connector {
+					compatible = "usb-c-connector";
+					label = "USB-C Back-right";
+
+					ports {
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						port@1 {
+							reg = <1>;
+							endpoint {
+								remote-endpoint = <&phy0_ss>;
+							};
+						};
+
+						port@0 {
+							reg = <0>;
+							hs0: endpoint {
+								remote-endpoint = <&usb0_hs>;
+							};
+						};
+					};
+				};
+			};
+
+			usb-pd@3f {
+				compatible = "apple,cd321x";
+				reg = <0x3f>;
+				interrupt-parent = <&pinctrl>;
+				interrupts = <106 8>;
+
+				connector {
+					compatible = "usb-c-connector";
+					label = "USB-C Back-left";
+
+					ports {
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						port@0 {
+							reg = <0>;
+							hs1: endpoint {
+								remote-endpoint = <&usb1_hs>;
+							};
+						};
+					};
+				};
+			};
+
+			usb-pd@40 {
+				compatible = "apple,cd321x";
+				reg = <0x40>;
+
+				connector {
+					compatible = "usb-c-connector";
+
+					ports {
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						port@0 {
+							reg = <0>;
+							endpoint {
+							};
+						};
+					};
+				};
+			};
+
+			usb-pd@41 {
+				compatible = "apple,cd321x";
+				reg = <0x41>;
+			};
+		};
+
+		usb@382280000 {
+			compatible = "apple,t8103-dwc3";
+			reg = <0x3 0x82280000 0x0 0x100000>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					usb0_hs: endpoint {
+						remote-endpoint = <&hs0>;
+					};
+				};
+			};
+		};
+
+		usb@502280000 {
+			compatible = "apple,t8103-dwc3";
+			reg = <0x5 0x02280000 0x0 0x100000>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					usb1_hs: endpoint {
+						remote-endpoint = <&hs1>;
+					};
+				};
+			};
+		};
+
+		phy@383000000 {
+			compatible = "apple,t8103-atcphy";
+			reg = <0x3 0x83000000 0x0 0x4c000>;
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					phy0_ss: endpoint {
+					};
+				};
+			};
+		};
+	};
+};

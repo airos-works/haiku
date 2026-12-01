@@ -1,0 +1,11 @@
+# Lab image for Apple Silicon (APPLE_LAB_TYPEC = 1): lets the driver of the
+# Mac's USB Type-C port controllers attach. It has not been run on hardware
+# yet and does nothing without this file (docs/apple-silicon/LAB.md). Needs
+# the I2C driver (APPLE_LAB_I2C = 1).
+enable true
+# First try: only read the ports' status once a second, write nothing to the
+# controllers, take no interrupt. Then comment this out.
+interrupt false
+#poll_interval 1000
+#debounce 300
+trace true
