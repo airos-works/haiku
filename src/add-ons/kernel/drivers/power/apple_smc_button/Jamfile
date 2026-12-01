@@ -1,0 +1,21 @@
+SubDir HAIKU_TOP src add-ons kernel drivers power apple_smc_button ;
+
+UsePrivateKernelHeaders ;
+UsePrivateSystemHeaders ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+
+local libFDTSources =
+	fdt.c
+	fdt_ro.c
+;
+
+# The power button of Apple Silicon Macs, from the system management
+# controller's notifications, as acpi_button's /dev/power/button/power
+KernelAddon <driver>apple_smc_button :
+	apple_smc_button.cpp
+	$(libFDTSources)
+	;
+
+SEARCH on [ FGristFiles $(libFDTSources) ]
+	= [ FDirName $(HAIKU_TOP) src libs libfdt ] ;

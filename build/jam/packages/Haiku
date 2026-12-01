@@ -274,8 +274,10 @@ if $(TARGET_ARCH) = arm64 {
 		;
 	# the SoC temperature, in the thermal drivers' format: from the Pi's
 	# firmware, from the Qualcomm SoCs' TSENS (Dragon Q8B); the Qualcomm
-	# PMICs' power key, as acpi_button's power button
+	# PMICs' power key and Apple Silicon Macs' power button (from their
+	# system management controller), as acpi_button's power button
 	AddDriversToPackage power :
+		<driver>apple_smc_button
 		<driver>qcom_pwrkey
 		<driver>qcom_thermal
 		<driver>rpi_thermal

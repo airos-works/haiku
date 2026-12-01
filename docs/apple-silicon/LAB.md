@@ -872,6 +872,88 @@ As a hypervisor guest first.
     a CPU for which it does not hold always counts as busy). A cluster
     stays fast for up to 200 ms after its last core went idle.
 
+## Power button
+
+The system management controller reports the power button (and, on the
+laptops, the lid) as notifications on its RTKit endpoint once the key
+`NTAP` is 1. **This has never run.** `src/add-ons/kernel/drivers/power/apple_smc_button`
+asks for them through the `apple_smc` module (`set_notification_hook()`),
+whose thread then looks at the controller's mailbox every 100 ms (nothing
+of RTKit here takes an interrupt) and hands each notification over
+without holding the module's lock. The driver publishes
+`/dev/power/button/power` in acpi_button's form, which `power_daemon`
+already watches on every machine:
+
+- a short press (type 0x7201, button 1, state 1) reads as **2**, "ask
+  first": `power_daemon` has the registrar shut down with its "Shut down?"
+  dialog (Cancel, Restart, Shut down), where the other machines' buttons
+  (1) shut down without asking. Without a desktop (no app_server) it
+  does nothing and says so in the syslog. Reason: a Mac that switched
+  itself off stays off until someone presses its button.
+- "held a moment" (0xfe) is logged; "held long" (0x00, sent just before
+  the controller cuts the power, about four seconds later) syncs the file
+  systems; the power off itself is the hardware's.
+- anything else: `apple_smc: notification 0x........ (type ..., ..., state
+  ...) not handled` once for each kind.
+
+It is on in every arm64 image (`enable false` in
+`/boot/home/config/settings/kernel/drivers/apple_smc_button` switches it
+off, and the notifications stay off then); it loads when `power_daemon`
+opens `/dev/power/button` at boot. At restart and power off the module
+switches the notifications off again, as Linux does.
+
+References: Linux' `macsmc.c` and `macsmc-input.c` (GPL-2.0-only OR MIT,
+used under MIT) and OpenBSD's `aplsmc.c` (ISC); m1n1's
+`proxyclient/experiments/smc_watcher.py` watches them from the host.
+
+### Test steps
+
+As a hypervisor guest first, someone at the Mac for steps 2 and 3. **Never
+choose "Shut down" in the dialog** (the lab Mac would stay off): Cancel or
+Restart.
+
+	# the boot archive too: its apple_smc module has to be the one the
+	# button's driver was built against
+	jam -q haiku_loader.efi airos-apple-boot-archive
+	jam -q @minimum-apple build    # or the full image; nothing to switch on
+	tools/lab.sh stick && tools/lab.sh ssd && tools/lab.sh run
+	tools/lab.sh log 'apple_smc|power_daemon|registrar'
+	tools/lab.sh sh 'ls -l /dev/power/button'
+
+1. **On.** `apple_smc: notifications on: No error`, and `power` in
+   `/dev/power/button`. Unasked notifications (power source, temperature)
+   would show as `... not handled` lines now, one for each kind: note them
+   (step 4).
+2. **A short press** (a person): `apple_smc_button: the power button was
+   pressed (1)`, and the registrar's "Shut down?" dialog on the screen
+   (`tools/lab.sh shot`). Cancel. A second press: the dialog again.
+3. **Held** (a person, a second or two, then let go before ten): `the power
+   button is held down`; whatever comes after it. Holding it until the
+   controller switches off is the hardware's own and leaves the lab Mac
+   off: not in the lab.
+4. **Linux for comparison**, for the codes: `lab.sh fed 'sudo evtest'`
+   on "Apple SMC power/lid events" while someone presses the button.
+5. **Restart still works** with the notifications on: `lab.sh sh 'shutdown
+   -r'`; the log ends with `notifications off` and `restart`.
+
+### Assumed, not verified
+
+1. **The key `NTAP`** takes one byte, 1 to switch the notifications on and
+   0 off (Linux and OpenBSD write it that way); without it the controller
+   sends none.
+2. **A notification** is a message on the SMC endpoint whose low byte is
+   0x18 and whose upper 32 bits are the event: type in bits 16 to 31,
+   button in 8 to 15, state in 0 to 7. The iMac's button is "1" (the
+   laptops' Touch ID button "6").
+3. **Polling the mailbox** every 100 ms keeps up: a press and its release
+   are two messages; the queue holds 16 between two looks, and losing any
+   is logged.
+4. **The registrar's dialog** comes up for a press from `power_daemon`
+   (`BRoster::Private::ShutDown(false, true, false)`, what the Deskbar's
+   "Shut down" asks for); a press during the shutdown of another changes
+   nothing.
+5. **"Held long" leaves time to sync**: Linux says about four seconds.
+
 ## Headphone jack
 
 `src/add-ons/kernel/drivers/audio/apple` is the driver of the jack (the

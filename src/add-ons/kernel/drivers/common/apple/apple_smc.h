@@ -22,6 +22,21 @@
 	((uint32)(a) << 24 | (uint32)(b) << 16 | (uint32)(c) << 8 | (uint32)(d))
 
 
+/*!	A notification of the controller: its type in bits 16 to 31 (0x7201 a
+	button, 0x7203 a lid), what it is about in bits 8 to 15 (for a button:
+	which, or how long it is held) and its state in bits 0 to 7 (1 pressed,
+	0 released). The hook says whether it took it; the module logs the
+	first notification of each kind nobody took.
+*/
+typedef bool (*apple_smc_notification_hook)(void* cookie, uint32 event);
+
+#define APPLE_SMC_EVENT_TYPE(event)		((event) >> 16)
+#define APPLE_SMC_EVENT_SUBTYPE(event)	(((event) >> 8) & 0xff)
+#define APPLE_SMC_EVENT_STATE(event)	((event) & 0xff)
+#define APPLE_SMC_EVENT_BUTTON			0x7201
+#define APPLE_SMC_EVENT_LID				0x7203
+
+
 typedef struct apple_smc_module_info {
 	module_info	info;
 
@@ -36,6 +51,15 @@ typedef struct apple_smc_module_info {
 		output at the level \a high.
 	*/
 	status_t	(*set_gpio)(uint32 pin, bool high);
+
+	/*!	Switches the controller's notifications on (a hook) or off (NULL).
+		The hook is called from a thread of the module that looks at the
+		controller's mailbox every 100 ms, without any lock of the module
+		held: it may read and write keys. One hook at a time
+		(B_BUSY for a second one).
+	*/
+	status_t	(*set_notification_hook)(apple_smc_notification_hook hook,
+					void* cookie);
 } apple_smc_module_info;
 
 

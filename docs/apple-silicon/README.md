@@ -149,7 +149,8 @@ there is in [STATUS.md](STATUS.md).
 | IOMMU translation (DART) | `src/add-ons/kernel/drivers/common/apple/apple_dart.cpp` |
 | DMA interface for drivers | `headers/os/drivers/bus/PCIDma.h`, `src/add-ons/kernel/bus_managers/pci/`, `src/libs/compat/freebsd_network/` (`malloc.cpp`, `bus_dma.cpp`) |
 | Posted device memory | `src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp`, `arch_platform.cpp` |
-| System management controller: GPIOs, clock, power, sensors | `src/add-ons/kernel/generic/apple_smc/` |
+| System management controller: GPIOs, clock, power, sensors, notifications | `src/add-ons/kernel/generic/apple_smc/` |
+| Power button (the controller's notifications; not yet run) | `src/add-ons/kernel/drivers/power/apple_smc_button/`, `src/servers/power/power_button_monitor.cpp` |
 | Headphone jack: I2S (MCA), its clock (NCO), audio DMA (ADMAC), the CS42L83 codec (not yet run; never the speakers) | `src/add-ons/kernel/drivers/audio/apple/` (host test: `test/run.sh`) |
 | I2C controllers (not yet run) | `src/add-ons/kernel/busses/i2c/apple/`; devices from the device tree: `src/add-ons/kernel/bus_managers/i2c/`, `headers/private/i2c/i2c.h` |
 | Power management chip's registers (SPMI, nvmem cells) | `src/add-ons/kernel/drivers/common/apple/apple_spmi.cpp` |
