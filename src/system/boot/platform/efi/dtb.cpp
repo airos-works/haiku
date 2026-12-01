@@ -653,6 +653,9 @@ dtb_get_clock_frequency(const void* fdt, int node)
 }
 
 
+addr_range gBootArchive = {0, 0};
+
+
 static void
 dtb_handle_fdt(const void* fdt, int node)
 {
@@ -696,12 +699,40 @@ dtb_handle_fdt(const void* fdt, int node)
 }
 
 
+static uint64
+dtb_read_cells(const void* property, int length)
+{
+	if (length == 8)
+		return fdt64_to_cpu(*(const fdt64_t*)property);
+	if (length == 4)
+		return fdt32_to_cpu(*(const fdt32_t*)property);
+	return 0;
+}
+
+
 static void
 dtb_handle_chosen_node(const void *fdt)
 {
 	int chosen = fdt_path_offset(fdt, "/chosen");
 	if (chosen < 0)
 		return;
+
+	// A boot archive the firmware loaded next to us (the "initrd"): a tgz of
+	// the kernel and the modules that mount the boot volume. See devices.cpp.
+	int startLength, endLength;
+	const void* start = fdt_getprop(fdt, chosen, "linux,initrd-start",
+		&startLength);
+	const void* end = fdt_getprop(fdt, chosen, "linux,initrd-end", &endLength);
+	if (start != NULL && end != NULL) {
+		uint64 startAddress = dtb_read_cells(start, startLength);
+		uint64 endAddress = dtb_read_cells(end, endLength);
+		if (startAddress != 0 && endAddress > startAddress) {
+			gBootArchive.start = startAddress;
+			gBootArchive.size = endAddress - startAddress;
+			dprintf("boot archive: %#" B_PRIx64 ", %" B_PRIu64 " bytes\n",
+				gBootArchive.start, gBootArchive.size);
+		}
+	}
 
 	int len;
 	const char *stdoutPath = (const char *)fdt_getprop(fdt, chosen, "stdout-path", &len);
