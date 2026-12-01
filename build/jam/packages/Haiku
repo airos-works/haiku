@@ -232,6 +232,12 @@ if $(TARGET_ARCH) = arm64 {
 	AddDriversToPackage bluetooth h4 :
 		h4bcm
 		;
+	# the Bluetooth function of Apple Silicon Macs' Broadcom modules. Not
+	# run on hardware yet: it stays off unless its settings file says
+	# "enable true" (docs/apple-silicon/LAB.md)
+	AddDriversToPackage bluetooth pcie :
+		bcm4377
+		;
 }
 if $(TARGET_ARCH) = arm64 {
 	# the Raspberry Pi's firmware services: sound output, and the message

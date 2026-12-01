@@ -144,6 +144,9 @@ void BluetoothServer::ReadyToRun(void)
 	fDeviceManager->StartMonitoringDevice("bluetooth/h3");
 	fDeviceManager->StartMonitoringDevice("bluetooth/h4");
 	fDeviceManager->StartMonitoringDevice("bluetooth/h5");
+	// controllers that are PCIe functions, with a transport of their own
+	// (the Broadcom modules of Apple Silicon Macs: bcm4377)
+	fDeviceManager->StartMonitoringDevice("bluetooth/pcie");
 	LogStartup("watching for radios");
 }
 

@@ -8,6 +8,12 @@ chmod -f 600 /boot/system/settings/network/wireless_networks \
 	/boot/home/config/settings/mcp_server/settings
 chmod -f 700 /boot/home/config/settings/mcp_server
 
+# A lab image with Bluetooth (APPLE_LAB_BLUETOOTH) has the server outside the
+# package, where the launch daemon does not look for it.
+if [ -x /boot/system/non-packaged/servers/bluetooth_server ]; then
+	/boot/system/non-packaged/servers/bluetooth_server &
+fi
+
 # A native boot has no console. Whatever the lab wants to know from one, it
 # leaves as a script that runs once; its output stays on the disk.
 if [ -f /boot/home/run-once.sh ]; then

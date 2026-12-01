@@ -1,0 +1,15 @@
+SubDir HAIKU_TOP src add-ons kernel drivers bluetooth pcie bcm4377 ;
+
+UsePrivateHeaders net kernel bluetooth drivers ;
+UsePrivateKernelHeaders ;
+SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+
+# The Bluetooth function of the Broadcom modules of Apple Silicon Macs
+# (BCM4378, BCM4387, BCM4388): HCI over shared memory rings. Board type,
+# calibration data and address are in the device tree (libapple_pci_fdt.a).
+# Off unless its settings file says "enable true": see the file's header.
+KernelAddon bcm4377 :
+	bcm4377.cpp
+	:
+	libapple_pci_fdt.a
+	;

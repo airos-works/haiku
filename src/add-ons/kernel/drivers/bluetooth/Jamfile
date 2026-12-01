@@ -4,4 +4,5 @@ SubInclude HAIKU_TOP src add-ons kernel drivers bluetooth h2 ;
 
 if $(TARGET_ARCH) = arm64 {
 	SubInclude HAIKU_TOP src add-ons kernel drivers bluetooth h4 ;
+	SubInclude HAIKU_TOP src add-ons kernel drivers bluetooth pcie ;
 }

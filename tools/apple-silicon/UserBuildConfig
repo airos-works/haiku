@@ -81,6 +81,29 @@ rule UserBuildConfigRulePreImage
 			AddDriversToHaikuImage net : $(APPLE_LAB_NET_DRIVERS) ;
 		}
 
+		# Bluetooth, to try the driver of the Mac's controller (bcm4377,
+		# which no one has run on hardware yet: it does nothing without
+		# its settings file). The minimum image has no Bluetooth stack, so
+		# the pieces come along outside the package, and the lab boot
+		# script starts the server (docs/apple-silicon/LAB.md).
+		if $(APPLE_LAB_BLUETOOTH) = 1 {
+			AddFilesToHaikuImage system non-packaged add-ons kernel bluetooth
+				: hci btCoreData ;
+			AddFilesToHaikuImage system non-packaged add-ons kernel network
+				protocols : bluetooth l2cap ;
+			AddFilesToHaikuImage system non-packaged lib
+				: [ MultiArchDefaultGristFiles libbluetooth.so ] ;
+			AddFilesToHaikuImage system non-packaged servers
+				: bluetooth_server ;
+				# (bt_le, which every image has, is the tool to look
+				# around with)
+			local bluetoothSettings = <apple-lab>bcm4377.settings ;
+			SEARCH on $(bluetoothSettings)
+				= [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+			AddFilesToHaikuImage home config settings kernel drivers
+				: $(bluetoothSettings) : bcm4377 ;
+		}
+
 		# What makes a lab machine reachable over its Wi-Fi without anyone
 		# at it: the saved network net_server joins at its start, and
 		# mcp_server's settings with the service on and the lab's token.
