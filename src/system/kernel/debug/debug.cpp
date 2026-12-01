@@ -2070,6 +2070,62 @@ debug_init_post_thread(struct kernel_args* args)
 
 
 #ifdef __aarch64__
+// What came in on the serial port while the system runs. The break hook is
+// the only reader of the port then, so it keeps the characters for whoever
+// wants them: the debug_serial driver, which gives a lab image a shell on a
+// board whose serial port is its only connection.
+static const uint32 kSerialInputSize = 1024;
+static char sSerialInput[kSerialInputSize];
+static uint32 sSerialInputHead;
+	// written by the hook only
+static uint32 sSerialInputTail;
+	// written by the reader only
+static timer sSerialBreakTimer;
+static bool sSerialBreakTimerRuns;
+
+static int32 serial_break_hook(struct timer* timer);
+
+
+/*!	Takes up to \a size characters that came in on the serial port; returns
+	how many there were, without waiting. For one reader at a time.
+*/
+ssize_t
+debug_serial_input_read(char* buffer, size_t size)
+{
+	size_t count = 0;
+	uint32 tail = sSerialInputTail;
+	uint32 head = (uint32)atomic_get((int32*)&sSerialInputHead);
+	while (count < size && tail != head)
+		buffer[count++] = sSerialInput[tail++ % kSerialInputSize];
+	sSerialInputTail = tail;
+	return count;
+}
+
+
+/*!	How often the serial port is looked at: \a interval microseconds. The
+	port's FIFO holds 16 characters, so a reader that expects typed or pasted
+	lines asks for a shorter interval than the break hook's default.
+*/
+status_t
+debug_serial_input_set_interval(bigtime_t interval)
+{
+	if (!sSerialBreakTimerRuns)
+		return B_NOT_SUPPORTED;
+	cancel_timer(&sSerialBreakTimer);
+	add_timer(&sSerialBreakTimer, &serial_break_hook, interval,
+		B_PERIODIC_TIMER);
+	return B_OK;
+}
+
+
+void
+debug_serial_output_write(const char* buffer, size_t size)
+{
+	for (size_t i = 0; i < size; i++)
+		arch_debug_serial_putchar(buffer[i]);
+}
+
+
 /*!	Looks at the serial port a few times a second and enters the kernel
 	debugger when "+++" has come in: the way in when the system no longer
 	runs the threads a keyboard needs, on boards whose serial console is all
@@ -2087,6 +2143,13 @@ serial_break_hook(struct timer* timer)
 		int c = arch_debug_serial_try_getchar();
 		if (c < 0)
 			break;
+
+		// kept for a reader in user land (debug_serial_input_read())
+		uint32 head = sSerialInputHead;
+		if (head - sSerialInputTail < kSerialInputSize) {
+			sSerialInput[head % kSerialInputSize] = c;
+			atomic_set((int32*)&sSerialInputHead, head + 1);
+		}
 
 		sMatched = c == '+' ? sMatched + 1 : 0;
 		if (sMatched == 3) {
@@ -2108,9 +2171,9 @@ debug_init_post_modules(struct kernel_args* args)
 
 #ifdef __aarch64__
 	if (sSerialDebugEnabled) {
-		static timer sSerialBreakTimer;
 		add_timer(&sSerialBreakTimer, &serial_break_hook, 200000,
 			B_PERIODIC_TIMER);
+		sSerialBreakTimerRuns = true;
 	}
 #endif
 
