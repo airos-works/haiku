@@ -872,6 +872,75 @@ As a hypervisor guest first.
     a CPU for which it does not hold always counts as busy). A cluster
     stays fast for up to 200 ms after its last core went idle.
 
+## SSD TRIM
+
+`apple_nvme` takes `B_TRIM_DEVICE` (what `fstrim` sends; nothing in air/OS
+trims by itself) as `nvme_disk` does: the byte ranges become blocks (partial
+blocks at the ends stay), and up to 256 of them go in one NVMe Dataset
+Management command with the "deallocate" attribute, its range list in a
+page of DMA memory the NVMMU's TCB names (as for a write: data to the
+device, the TCB's length the command's, here 0, as Linux has it). **It
+has never run.** It is there only if
+
+- the controller says it has the command (Identify Controller, ONCS bit
+  2; the start's log line now says `optional commands 0x..., TRIM` or `no
+  TRIM`: Linux turns discard on for this disk, so "TRIM" is expected);
+- writing is on (`writable true`), else `Read-only device`;
+- every range lies inside `write_first_block` to `write_last_block`: all
+  are checked before anything is sent, and one outside refuses the
+  request (`apple_nvme: trim of blocks A to B refused: outside the
+  writable range`), as a write is refused.
+
+The checks pass a host test with the lab Mac's disk and partition
+(`src/add-ons/kernel/drivers/disk/apple_nvme/test/run.sh`: the edges of
+the range, ranges across them, partial blocks, 256 and 257 ranges, a
+range longer than one DSM range can be).
+
+### Test steps
+
+Natively or as a guest, started from the SSD's air/OS partition with the
+lab's `apple_nvme` settings (writable, the partition's range). Only the
+air/OS partition is ever trimmed in these steps; even a wrong check could
+reach nothing else.
+
+1. **It is offered.** `tools/lab.sh log apple_nvme`: `optional commands
+   0x..` with `TRIM`. Without it, nothing else to try.
+2. **Refusal** first, where a mistake costs nothing: write a settings file
+   whose range is the partition's first half (`write_last_block` =
+   89056006 + 4800000), restart, and trim a piece of the second half
+   through the raw device:
+
+	tools/lab.sh sh 'fstrim --discard-device -f -o $((95000000 * 4096)) -l 1048576 /dev/disk/nvme/0/raw'
+
+   Expected: `Trimming failed: Read-only device`, and `trim of blocks
+   95000000 to 95000255 refused` in the log. Then the real settings back.
+3. **A volume** (the air/OS partition mounted at `/boot`): first a test
+   file with a known checksum (the 512 MiB of the write test), then
+
+	tools/lab.sh sh 'fstrim -f -v /boot'
+
+   Expected: `Trimmed N bytes`, `apple_nvme: first trim: K ranges, M
+   blocks from block B` with B inside the partition, no `failed` and no
+   timeout. The test file's checksum is the same afterwards and after a
+   restart; `checkfs /boot` is clean.
+4. **Nothing else changed**: `run/nvme/fedref.sh` in Fedora, the 14
+   reference ranges outside the partition hash as before.
+
+### Assumed, not verified
+
+1. **ONCS bit 2** is what the controller says if it takes the command, and
+   it does (Linux has discard on for this disk; that alone says Linux saw
+   the bit).
+2. **The NVMMU's TCB** for the command: opcode 0x09, "to the device", the
+   range list's page as PRP1, length 0 (Linux fills it from the same field
+   of every command). If the controller wanted the range list's size
+   there, the command would fail, not trim elsewhere.
+3. **No limits** beyond the command's own: at most 256 ranges, each at most
+   2^32 - 1 blocks (the controller gives no Dataset Management limits in
+   Identify that this driver reads).
+4. **A deallocated block** reads back as zeros or its old data; nothing
+   here depends on which.
+
 ## Sensors
 
 `src/add-ons/kernel/drivers/power/apple_smc_sensors` publishes the

@@ -38,6 +38,12 @@
 	The device is read-only unless the driver settings file "apple_nvme" has
 	"writable true": this disk holds macOS and the machine's recovery system.
 	"write_first_block" and "write_last_block" restrict writing to a range.
+
+	TRIM (B_TRIM_DEVICE) is the NVMe Dataset Management command with the
+	"deallocate" attribute, as nvme_disk sends it: only where the controller
+	says it has the command (Identify Controller, ONCS bit 2), only while
+	writing is allowed, and only inside the writable range, which a trim is
+	held to as a write is (every range is checked before anything is sent).
 */
 
 
@@ -74,6 +80,8 @@ extern "C" {
 #include "apple_rtkit.h"
 #include "apple_sart.h"
 #include "apple_soc.h"
+#include "trim_check.h"
+#include "trim_range.h"
 
 
 extern void* gFDT;
@@ -146,6 +154,12 @@ extern void* gFDT;
 #define NVME_CMD_FLUSH			0x00
 #define NVME_CMD_WRITE			0x01
 #define NVME_CMD_READ			0x02
+#define NVME_CMD_DSM			0x09
+#define  NVME_DSM_DEALLOCATE	(1 << 2)
+	// command dword 11
+#define NVME_ONCS_DSM			(1 << 2)
+#define NVME_DSM_MAX_RANGES		256
+	// a page of ranges: one command's worth
 
 #define TCB_DMA_FROM_DEVICE		(1 << 0)
 #define TCB_DMA_TO_DEVICE		(1 << 1)
@@ -287,6 +301,7 @@ public:
 									const generic_io_vec* vecs, uint32 count,
 									generic_size_t length);
 			status_t			Flush();
+			status_t			Trim(fs_trim_data* trimData);
 
 			uint64				BlockCount() const { return fBlockCount; }
 			uint32				BlockSize() const { return fBlockSize; }
@@ -348,6 +363,11 @@ private:
 			ans_queue			fIOQueue;
 			dma_memory			fPRPList;
 			dma_memory			fIdentifyBuffer;
+			dma_memory			fDSMBuffer;
+				// the ranges of a trim
+			bool				fDeallocate;
+				// the controller has Dataset Management
+			int64				fTrims;
 
 			bool				fWritable;
 			uint64				fWriteFirstBlock;
@@ -432,6 +452,8 @@ AppleNVMe::AppleNVMe()
 	fIOQueueCreated(false),
 	fShutdownHook(false),
 	fDead(false),
+	fDeallocate(false),
+	fTrims(0),
 	fWritable(false),
 	fWriteFirstBlock(0),
 	fWriteLastBlock(UINT64_MAX),
@@ -452,7 +474,7 @@ AppleNVMe::AppleNVMe()
 		= fAdminQueue.tcb_memory.area = -1;
 	fIOQueue.command_memory.area = fIOQueue.completion_memory.area
 		= fIOQueue.tcb_memory.area = -1;
-	fPRPList.area = fIdentifyBuffer.area = -1;
+	fPRPList.area = fIdentifyBuffer.area = fDSMBuffer.area = -1;
 	fModel[0] = fSerial[0] = fFirmware[0] = '\0';
 }
 
@@ -631,6 +653,10 @@ AppleNVMe::Init(fdt_device_module_info* fdt, fdt_device* device)
 		status = _Identify();
 	if (status == B_OK)
 		status = _CreateIOQueue();
+	if (status == B_OK && fDeallocate && fWritable) {
+		status = allocate_dma_memory("apple_nvme trim ranges",
+			NVME_DSM_MAX_RANGES * sizeof(apple_nvme_dsm_range), fDSMBuffer);
+	}
 	if (status != B_OK) {
 		TRACE_ERROR("bring-up failed: %s\n", strerror(status));
 		return status;
@@ -756,7 +782,9 @@ AppleNVMe::_Identify()
 	copy_identify_string(fFirmware, sizeof(fFirmware), data + 64, 8);
 	uint8 maxTransferShift = data[77];
 	uint32 namespaces = B_LENDIAN_TO_HOST_INT32(*(const uint32*)(data + 516));
+	uint16 optionalCommands = data[520] | (data[521] << 8);
 	bool writeCache = (data[525] & 1) != 0;
+	fDeallocate = (optionalCommands & NVME_ONCS_DSM) != 0;
 
 	fMaxTransferSize = APPLE_NVME_MAX_TRANSFER;
 	if (maxTransferShift != 0 && maxTransferShift < 8)
@@ -782,10 +810,11 @@ AppleNVMe::_Identify()
 	uint8 blockShift = formatData[2];
 
 	TRACE_ALWAYS("%" B_PRIu32 " namespaces, largest transfer %" B_PRIuSIZE
-		" bytes (MDTS %u), %svolatile write cache; namespace 1: format %u, "
-		"block shift %u, metadata %u\n", namespaces, fMaxTransferSize,
-		maxTransferShift, writeCache ? "" : "no ", format, blockShift,
-		metadataSize);
+		" bytes (MDTS %u), %svolatile write cache, optional commands %#x "
+		"(%sTRIM); namespace 1: format %u, block shift %u, metadata %u\n",
+		namespaces, fMaxTransferSize, maxTransferShift,
+		writeCache ? "" : "no ", optionalCommands, fDeallocate ? "" : "no ",
+		format, blockShift, metadataSize);
 
 	// What the transfer code relies on: whole pages per block, no metadata.
 	// Apple's disks have 4096 byte blocks.
@@ -907,9 +936,9 @@ AppleNVMe::_Stop()
 		apple_pmgr_reset(fNode, "apple_nvme");
 		fFirmwareStarted = false;
 		TRACE_ALWAYS("shut down after %" B_PRId64 " commands (%" B_PRId64
-			" completions found without an interrupt, %" B_PRId32 " stray, %"
-			B_PRId32 " NVMMU errors)\n", fCommands, fPolledCompletions,
-			fStrayCompletions, fTCBErrors);
+			" trims, %" B_PRId64 " completions found without an interrupt, %"
+			B_PRId32 " stray, %" B_PRId32 " NVMMU errors)\n", fCommands,
+			fTrims, fPolledCompletions, fStrayCompletions, fTCBErrors);
 	}
 	fSART.Clear();
 
@@ -917,6 +946,7 @@ AppleNVMe::_Stop()
 	_FreeQueue(fIOQueue);
 	free_dma_memory(fPRPList);
 	free_dma_memory(fIdentifyBuffer);
+	free_dma_memory(fDSMBuffer);
 	delete_area(fRegisterArea);
 	fRegisterArea = -1;
 	fRegisters = NULL;
@@ -1011,7 +1041,8 @@ AppleNVMe::_Execute(ans_queue& queue, nvme_command& command,
 		if (!fWritable)
 			return B_READ_ONLY_DEVICE;
 		if (command.opcode != NVME_CMD_WRITE
-			&& command.opcode != NVME_CMD_FLUSH) {
+			&& command.opcode != NVME_CMD_FLUSH
+			&& (command.opcode != NVME_CMD_DSM || !fDeallocate)) {
 			return B_NOT_ALLOWED;
 		}
 	}
@@ -1187,6 +1218,103 @@ AppleNVMe::Flush()
 	command.opcode = NVME_CMD_FLUSH;
 	command.nsid = 1;
 	return _Execute(fIOQueue, command, IO_TIMEOUT);
+}
+
+
+/*!	Deallocates the byte ranges of \a trimData (offsets on the whole disk)
+	with Dataset Management commands of up to 256 ranges each. Partial
+	blocks at either end of a range are left alone. Every range is checked
+	against the disk and the writable range before the first command; one
+	outside the writable range refuses the whole request, as a write would
+	be refused.
+*/
+status_t
+AppleNVMe::Trim(fs_trim_data* trimData)
+{
+	trimData->trimmed_size = 0;
+	if (!fWritable)
+		return B_READ_ONLY_DEVICE;
+	if (!fDeallocate)
+		return B_UNSUPPORTED;
+	if (fBlockSize == 0 || fBlockCount > (uint64)INT64_MAX / fBlockSize
+		|| trimData->range_count > NVME_DSM_MAX_RANGES) {
+		return B_BAD_VALUE;
+	}
+	if (trimData->range_count == 0)
+		return B_OK;
+
+	const uint64 deviceSize = fBlockCount * fBlockSize;
+	uint64 total = 0;
+	for (uint32 i = 0; i < trimData->range_count; i++) {
+		uint64 lba, blocks;
+		if (!nvme_normalize_trim_range(deviceSize, fBlockSize,
+				trimData->ranges[i].offset, trimData->ranges[i].size, lba,
+				blocks)) {
+			return B_BAD_VALUE;
+		}
+		if (!apple_nvme_trim_writable(lba, blocks, fWriteFirstBlock,
+				fWriteLastBlock)) {
+			TRACE_ERROR("trim of blocks %" B_PRIu64 " to %" B_PRIu64
+				" refused: outside the writable range %" B_PRIu64 " to %"
+				B_PRIu64 "\n", lba, lba + blocks - 1, fWriteFirstBlock,
+				fWriteLastBlock);
+			return B_READ_ONLY_DEVICE;
+		}
+		total += blocks;
+	}
+	if (total == 0)
+		return B_OK;
+
+	MutexLocker locker(fLock);
+	if (fDSMBuffer.address == NULL)
+		return B_DEV_NOT_READY;
+	apple_nvme_dsm_range* ranges = (apple_nvme_dsm_range*)fDSMBuffer.address;
+
+	// a range of the command has at most 2^32 - 1 blocks
+	NVMeTrimBatch batch(NVME_DSM_MAX_RANGES, UINT32_MAX, 0);
+	auto submit = [&]() -> status_t {
+		if (batch.Count() == 0)
+			return B_OK;
+		nvme_command command = {};
+		command.opcode = NVME_CMD_DSM;
+		command.nsid = 1;
+		command.prp1 = fDSMBuffer.physical_address;
+		command.cdw10 = batch.Count() - 1;
+		command.cdw11 = NVME_DSM_DEALLOCATE;
+		status_t status = _Execute(fIOQueue, command, IO_TIMEOUT);
+		if (status != B_OK)
+			return status;
+		if (fTrims++ == 0) {
+			TRACE_ALWAYS("first trim: %u ranges, %" B_PRIu64 " blocks from "
+				"block %" B_PRIu64 "\n", (unsigned)batch.Count(),
+				batch.Blocks(), B_LENDIAN_TO_HOST_INT64(ranges[0].starting_lba));
+		}
+		trimData->trimmed_size += batch.Blocks() * fBlockSize;
+		batch.Reset();
+		return B_OK;
+	};
+
+	for (uint32 i = 0; i < trimData->range_count; i++) {
+		uint64 lba, blocks;
+		nvme_normalize_trim_range(deviceSize, fBlockSize,
+			trimData->ranges[i].offset, trimData->ranges[i].size, lba, blocks);
+		while (blocks != 0) {
+			uint32 count = batch.Add(blocks);
+			if (count == 0) {
+				status_t status = submit();
+				if (status != B_OK)
+					return status;
+				continue;
+			}
+			apple_nvme_dsm_range& range = ranges[batch.Count() - 1];
+			range.attributes = 0;
+			range.length = B_HOST_TO_LENDIAN_INT32(count);
+			range.starting_lba = B_HOST_TO_LENDIAN_INT64(lba);
+			lba += count;
+			blocks -= count;
+		}
+	}
+	return submit();
 }
 
 
@@ -1453,6 +1581,13 @@ apple_nvme_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 
 		case B_FLUSH_DRIVE_CACHE:
 			return controller->Flush();
+
+		case B_TRIM_DEVICE:
+			// devfs has copied the ranges into the kernel and moved them by
+			// the partition's offset
+			if (buffer == NULL || IS_USER_ADDRESS(buffer))
+				return B_BAD_ADDRESS;
+			return controller->Trim((fs_trim_data*)buffer);
 	}
 
 	return B_DEV_INVALID_IOCTL;

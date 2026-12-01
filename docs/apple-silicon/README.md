@@ -143,7 +143,7 @@ there is in [STATUS.md](STATUS.md).
 | USB Type-C port controllers, hot plug (not yet run) | `src/add-ons/kernel/drivers/power/apple_cd321x/` (host test: `test/run.sh`), `headers/private/drivers/usb_role_switch.h`, `xhci_fdt.cpp`, `XHCI::PlatformConnected()` |
 | CPU frequency scaling (not yet run) | `src/add-ons/kernel/power/cpufreq/apple_cluster/` (host test: `test/run.sh`) |
 | Pin interrupts of the SoC's pin controllers | `src/add-ons/kernel/drivers/common/apple/apple_soc.cpp` |
-| Internal SSD (ANS) | `src/add-ons/kernel/drivers/disk/apple_nvme/` |
+| Internal SSD (ANS); its TRIM not yet run | `src/add-ons/kernel/drivers/disk/apple_nvme/` (host test of the trim checks: `test/run.sh`) |
 | Coprocessors (RTKit, mailbox) | `src/add-ons/kernel/drivers/common/apple/apple_rtkit.cpp` |
 | PCIe host bridge, MSIs | `src/add-ons/kernel/busses/pci/apple/` |
 | IOMMU translation (DART) | `src/add-ons/kernel/drivers/common/apple/apple_dart.cpp` |
