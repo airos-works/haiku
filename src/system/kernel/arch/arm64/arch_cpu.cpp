@@ -36,6 +36,13 @@ static uint32 sPsciConduit = ARM64_PSCI_NONE;
 
 static volatile uint32* sBcm2835Watchdog;
 
+// the Apple watchdog's second timer, which resets the SoC
+static volatile uint32* sAppleWatchdog = NULL;
+static const uint32 kAppleWatchdogTime = 0x10 / 4;
+static const uint32 kAppleWatchdogBarkTime = 0x14 / 4;
+static const uint32 kAppleWatchdogControl = 0x1c / 4;
+static const uint32 kAppleWatchdogResetEnable = 1 << 2;
+
 
 static int32
 psci_call(uint32 function)
@@ -455,11 +462,68 @@ bcm2835_watchdog_shutdown(bool reboot)
 }
 
 
+/*!	Apple Silicon has no PSCI either. Its watchdog (apple,wdt) restarts the
+	machine, and it has to be looked after for another reason: U-Boot arms it
+	with a minute's time and leaves it running when it starts the system, so
+	a kernel that does nothing about it is reset a minute into the boot.
+	The registers are those of U-Boot's apple_wdt.c.
+*/
+static void
+init_apple_watchdog(kernel_args* args)
+{
+	const void* fdt = args->arch_args.fdt;
+	if (fdt == NULL || fdt_check_header(fdt) != 0)
+		return;
+
+	int node = fdt_node_offset_by_compatible(fdt, -1, "apple,wdt");
+	if (node < 0)
+		return;
+
+	// The SoC bus' addresses are the CPU's: two cells each.
+	int length;
+	const fdt32_t* reg = (const fdt32_t*)fdt_getprop(fdt, node, "reg", &length);
+	int bus = fdt_parent_offset(fdt, node);
+	if (reg == NULL || length < 16 || bus < 0
+		|| fdt_cells(fdt, bus, "#address-cells") != 2) {
+		return;
+	}
+	uint64 address = (uint64)fdt32_to_cpu(reg[0]) << 32 | fdt32_to_cpu(reg[1]);
+
+	void* mapped;
+	area_id area = map_physical_memory("apple watchdog",
+		address & ~(phys_addr_t)(B_PAGE_SIZE - 1), B_PAGE_SIZE,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		&mapped);
+	if (area < 0)
+		return;
+
+	sAppleWatchdog = (volatile uint32*)((addr_t)mapped
+		+ (address & (B_PAGE_SIZE - 1)));
+	uint32 control = sAppleWatchdog[kAppleWatchdogControl];
+	sAppleWatchdog[kAppleWatchdogControl] = 0;
+	dprintf("restart through the Apple watchdog at %#" B_PRIx64 "; %s\n",
+		address, (control & kAppleWatchdogResetEnable) != 0
+			? "stopped it, the firmware left it running" : "it was stopped");
+}
+
+
+static void
+apple_watchdog_restart()
+{
+	// runs out at once; the reset follows within 25 ms
+	sAppleWatchdog[kAppleWatchdogTime] = 0;
+	sAppleWatchdog[kAppleWatchdogBarkTime] = 0;
+	sAppleWatchdog[kAppleWatchdogControl] = kAppleWatchdogResetEnable;
+}
+
+
 status_t
 arch_cpu_init_post_vm(kernel_args *args)
 {
-	if (sPsciConduit == ARM64_PSCI_NONE)
+	if (sPsciConduit == ARM64_PSCI_NONE) {
 		init_bcm2835_watchdog(args);
+		init_apple_watchdog(args);
+	}
 
 	return B_OK;
 }
@@ -486,6 +550,19 @@ arch_cpu_init_post_modules(kernel_args *args)
 status_t
 arch_cpu_shutdown(bool reboot)
 {
+	if (sPsciConduit == ARM64_PSCI_NONE && sAppleWatchdog != NULL) {
+		// Switching off needs the system management controller, which has
+		// no driver yet.
+		if (!reboot)
+			return B_NOT_SUPPORTED;
+
+		dprintf("watchdog: system reset\n");
+		disable_interrupts();
+		apple_watchdog_restart();
+		while (true)
+			asm volatile("wfi");
+	}
+
 	if (sPsciConduit == ARM64_PSCI_NONE) {
 		if (sBcm2835Watchdog == NULL)
 			return B_NOT_SUPPORTED;
