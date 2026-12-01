@@ -23,12 +23,26 @@ bool apple_soc_present();
 */
 int apple_fdt_node_at(const char* compatible, phys_addr_t base);
 
+/*!	The "reg" entry \a index of \a node as a CPU physical address and a size.
+	The SoC bus' "ranges" are the identity on these machines.
+*/
+bool apple_fdt_node_reg(int node, int index, phys_addr_t* _base,
+	size_t* _size);
+
 /*!	Switches on every power domain the node \a node names in "power-domains",
 	and the domains those depend on, parents first. A domain is a power state
 	register of the power manager (PMGR, "apple,pmgr-pwrstate"); nothing is
 	ever switched off here. \a name is for the log.
 */
 status_t apple_pmgr_power_on(int node, const char* name);
+
+/*!	Resets the device at \a node: every power state register "resets" names
+	has its reset asserted (the device held disabled meanwhile) and released
+	again. Only a domain that is switched on is reset. What a coprocessor was
+	doing is gone afterwards, which is the point: m1n1 and U-Boot leave one
+	they have stopped this way.
+*/
+status_t apple_pmgr_reset(int node, const char* name);
 
 /*!	Lets the DMA of the device at \a node through its IOMMUs untranslated:
 	every stream "iommus" names is put in bypass on its DART. Fails with

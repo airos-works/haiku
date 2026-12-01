@@ -32,6 +32,8 @@ extern void* gFDT;
 #define PMGR_PS_WAS_PWRGATED	0x00000100
 #define PMGR_PS_WAS_CLKGATED	0x00000200
 #define PMGR_PS_FLAGS			(PMGR_PS_WAS_PWRGATED | PMGR_PS_WAS_CLKGATED)
+#define PMGR_PS_DEV_DISABLE		0x00000400
+#define PMGR_PS_RESET			0x80000000
 #define PMGR_PS_TIMEOUT			50000	// us; a domain takes far less
 #define PMGR_MAX_DEPTH			8
 
@@ -75,13 +77,13 @@ cell_count(int node, const char* property, int defaultCount)
 }
 
 
-/*!	The first "reg" entry of \a node as a CPU physical address: the SoC bus'
-	"ranges" are the identity on these machines, so only the cell counts of
-	the parent matter.
-*/
-static bool
-node_reg(int node, phys_addr_t* _base, size_t* _size)
+bool
+apple_fdt_node_reg(int node, int index, phys_addr_t* _base, size_t* _size)
 {
+	if (gFDT == NULL || node < 0 || index < 0)
+		return false;
+	// only the cell counts of the parent matter: its "ranges" are the
+	// identity
 	int parent = fdt_parent_offset(gFDT, node);
 	if (parent < 0)
 		return false;
@@ -91,12 +93,22 @@ node_reg(int node, phys_addr_t* _base, size_t* _size)
 	const fdt32_t* reg = (const fdt32_t*)fdt_getprop(gFDT, node, "reg",
 		&length);
 	if (reg == NULL || addressCells < 1 || addressCells > 2 || sizeCells < 1
-		|| sizeCells > 2 || length < (addressCells + sizeCells) * 4) {
+		|| sizeCells > 2
+		|| length < (index + 1) * (addressCells + sizeCells) * 4) {
 		return false;
 	}
+	reg += index * (addressCells + sizeCells);
 	*_base = read_cells(reg, addressCells);
 	*_size = read_cells(reg + addressCells, sizeCells);
 	return true;
+}
+
+
+//!	The first "reg" entry of \a node.
+static bool
+node_reg(int node, phys_addr_t* _base, size_t* _size)
+{
+	return apple_fdt_node_reg(node, 0, _base, _size);
 }
 
 
@@ -118,6 +130,38 @@ apple_fdt_node_at(const char* compatible, phys_addr_t base)
 
 
 //	#pragma mark - power manager
+
+
+/*!	Maps the power state register of the domain \a domain: an offset into
+	the PMGR block the domain's node sits in.
+*/
+static area_id
+pmgr_map_domain(int domain, volatile uint32** _state, phys_addr_t* _address)
+{
+	int pmgr = fdt_parent_offset(gFDT, domain);
+	phys_addr_t pmgrBase;
+	size_t pmgrSize;
+	int length;
+	const fdt32_t* reg = (const fdt32_t*)fdt_getprop(gFDT, domain, "reg",
+		&length);
+	if (pmgr < 0 || !node_reg(pmgr, &pmgrBase, &pmgrSize) || reg == NULL
+		|| length < 8 || fdt32_to_cpu(reg[0]) + 4 > pmgrSize) {
+		return B_BAD_DATA;
+	}
+	phys_addr_t address = pmgrBase + fdt32_to_cpu(reg[0]);
+
+	void* mapped;
+	area_id area = map_physical_memory("apple pmgr power state",
+		address & ~(phys_addr_t)(B_PAGE_SIZE - 1), B_PAGE_SIZE,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		&mapped);
+	if (area < 0)
+		return area;
+	*_state = (volatile uint32*)((addr_t)mapped
+		+ (address & (B_PAGE_SIZE - 1)));
+	*_address = address;
+	return area;
+}
 
 
 static status_t
@@ -146,27 +190,11 @@ pmgr_domain_on(int domain, int depth)
 			return status;
 	}
 
-	// the domain's register: an offset into the PMGR block it sits in
-	int pmgr = fdt_parent_offset(gFDT, domain);
-	phys_addr_t pmgrBase;
-	size_t pmgrSize;
-	const fdt32_t* reg = (const fdt32_t*)fdt_getprop(gFDT, domain, "reg",
-		&length);
-	if (pmgr < 0 || !node_reg(pmgr, &pmgrBase, &pmgrSize) || reg == NULL
-		|| length < 8 || fdt32_to_cpu(reg[0]) + 4 > pmgrSize) {
-		return B_BAD_DATA;
-	}
-	phys_addr_t address = pmgrBase + fdt32_to_cpu(reg[0]);
-
-	void* mapped;
-	area_id area = map_physical_memory("apple pmgr power state",
-		address & ~(phys_addr_t)(B_PAGE_SIZE - 1), B_PAGE_SIZE,
-		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
-		&mapped);
+	volatile uint32* state;
+	phys_addr_t address;
+	area_id area = pmgr_map_domain(domain, &state, &address);
 	if (area < 0)
 		return area;
-	volatile uint32* state = (volatile uint32*)((addr_t)mapped
-		+ (address & (B_PAGE_SIZE - 1)));
 
 	status_t status = B_OK;
 	uint32 before = *state;
@@ -187,6 +215,12 @@ pmgr_domain_on(int domain, int depth)
 		dprintf("apple pmgr: power domain %s at %#" B_PRIxPHYSADDR ": %#"
 			B_PRIx32 " -> %#" B_PRIx32 "%s\n", label, address, before, *state,
 			status == B_OK ? "" : " (did not come up)");
+	} else if ((before & (PMGR_PS_RESET | PMGR_PS_DEV_DISABLE)) != 0) {
+		// on, but someone left the device behind it in reset: say so, the
+		// device's driver decides
+		dprintf("apple pmgr: power domain %s at %#" B_PRIxPHYSADDR " is on "
+			"with its device held in reset or disabled (%#" B_PRIx32 ")\n",
+			label, address, before);
 	}
 
 	delete_area(area);
@@ -215,6 +249,52 @@ apple_pmgr_power_on(int node, const char* name)
 				length / 4, strerror(status));
 			return status;
 		}
+	}
+	return B_OK;
+}
+
+
+status_t
+apple_pmgr_reset(int node, const char* name)
+{
+	if (gFDT == NULL || node < 0)
+		return B_BAD_VALUE;
+	int length;
+	const fdt32_t* resets = (const fdt32_t*)fdt_getprop(gFDT, node, "resets",
+		&length);
+	if (resets == NULL)
+		return B_ENTRY_NOT_FOUND;
+
+	// "#reset-cells" is 0 for these domains: a list of phandles
+	for (int i = 0; i < length / 4; i++) {
+		int domain = fdt_node_offset_by_phandle(gFDT, fdt32_to_cpu(resets[i]));
+		if (domain < 0 || fdt_node_check_compatible(gFDT, domain,
+				"apple,pmgr-pwrstate") != 0) {
+			return B_BAD_DATA;
+		}
+		volatile uint32* state;
+		phys_addr_t address;
+		area_id area = pmgr_map_domain(domain, &state, &address);
+		if (area < 0)
+			return area;
+
+		uint32 before = *state;
+		if (((before & PMGR_PS_ACTUAL_MASK) >> PMGR_PS_ACTUAL_SHIFT)
+				!= PMGR_PS_ACTIVE) {
+			dprintf("apple pmgr: %s: domain at %#" B_PRIxPHYSADDR " is off (%#"
+				B_PRIx32 "), not reset\n", name, address, before);
+			delete_area(area);
+			return B_NOT_ALLOWED;
+		}
+		*state = (*state & ~PMGR_PS_FLAGS) | PMGR_PS_DEV_DISABLE;
+		*state = (*state & ~PMGR_PS_FLAGS) | PMGR_PS_RESET;
+		spin(10);
+		*state = *state & ~(PMGR_PS_FLAGS | PMGR_PS_RESET);
+		*state = *state & ~(PMGR_PS_FLAGS | PMGR_PS_DEV_DISABLE);
+		dprintf("apple pmgr: %s: reset of the domain at %#" B_PRIxPHYSADDR
+			": %#" B_PRIx32 " -> %#" B_PRIx32 "\n", name, address, before,
+			*state);
+		delete_area(area);
 	}
 	return B_OK;
 }

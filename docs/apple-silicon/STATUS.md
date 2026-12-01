@@ -17,7 +17,7 @@ Tested 2026-12-01 with the minimum image on a USB stick, started from memory
 | Restart | works | watchdog |
 | Power off | no | needs the SMC |
 | Clock | no | RTC is behind the SMC; the system starts in 1970 |
-| Internal SSD | no | Apple's NVMe variant (ANS) needs RTKit and SART |
+| Internal SSD | reads; writing is off by default | `apple_nvme` (Apple's NVMe variant, ANS, behind RTKit and the SART): APPLE SSD AP0512Q, 122138133 blocks of 4096 bytes, all 11 partitions listed. 30 ranges (start, beyond 4 GB, end of the disk, odd sizes and offsets) have Linux' SHA-256 as a hypervisor guest, 12 of them natively too. 2.2 to 2.4 GB/s at 1 MiB per read, 168 (guest) to 220 MB/s (native) at 4 KiB; Linux reads the same ranges at 2.2 GB/s and 202 MB/s. One command at a time, completions by interrupt. Clean NVMe shutdown at restart. The write path exists and has never run: it needs `writable true` in the `apple_nvme` driver settings. Only namespace 1; no TRIM |
 | Wi-Fi, Bluetooth | no | BCM4378 on PCIe; needs the PCIe host bridge and DART translation |
 | Ethernet | not on this machine | the two-port iMac has none |
 | Sound | no | |

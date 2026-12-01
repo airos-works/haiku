@@ -144,6 +144,7 @@ AddNewDriversToPackage :
 	wmi@x86,x86_64
 	;
 AddNewDriversToPackage disk :
+	apple_nvme@arm64
 	nvme_disk
 	usb_disk
 	;
@@ -418,6 +419,7 @@ AddFilesToPackage data profile.d : <terminal>airos-terminal.sh ;
 AddBootModuleSymlinksToPackage
 	acpi@x86,x86_64,arm64
 	ahci
+	apple_nvme@arm64
 	ata
 	ata_adapter
 	bcm2711_emmc2@arm64

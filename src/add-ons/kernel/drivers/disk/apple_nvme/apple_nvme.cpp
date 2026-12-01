@@ -1,0 +1,1614 @@
+/*
+ * Copyright 2026, air/OS. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ *
+ * The internal SSD of Apple Silicon Macs ("ANS", "apple,nvme-ans2").
+ * The hardware side follows m1n1 (src/nvme.c; MIT) and OpenBSD (aplns(4);
+ * ISC); U-Boot's drivers/nvme/nvme_apple.c was read for understanding.
+ */
+
+
+/*!	Apple's SSD controller speaks NVMe, but it is not a PCI device and not
+	quite NVMe either:
+
+	- It is a coprocessor running a firmware on RTKit. The boot loaders stop
+	  it before the system starts, so this driver starts it: power domains,
+	  the address filter (SART) for the buffers RTKit asks for, RTKit's
+	  handshake over the mailbox, then a status register says the NVMe side
+	  is ready.
+	- The submission queues are not rings ("linear" queues): a command goes
+	  into the slot of its tag, and the tag is written to the doorbell.
+	- Every command needs a second description in a parallel array (a TCB),
+	  from which the controller's IOMMU (NVMMU) learns which memory the
+	  command may touch. The TCB is invalidated when the command is done.
+	- Tags are 8 bits wide and shared by the admin and the I/O queue.
+
+	Everything else is standard NVMe: controller registers, admin commands,
+	the completion queues, PRP lists.
+
+	This driver runs one command at a time (always tag 0), waits for its
+	completion interrupt, and falls back to looking at the completion queue
+	itself if the interrupt does not come. The mailbox is polled before each
+	command.
+
+	When the system goes down the controller is shut down the NVMe way and
+	the coprocessor stopped and reset (a shutdown hook), which is how the
+	boot loaders leave it too.
+
+	The device is read-only unless the driver settings file "apple_nvme" has
+	"writable true": this disk holds macOS and the machine's recovery system.
+	"write_first_block" and "write_last_block" restrict writing to a range.
+*/
+
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <new>
+
+#include <ByteOrder.h>
+#include <Drivers.h>
+#include <KernelExport.h>
+#include <bus/FDT.h>
+#include <device_manager.h>
+#include <driver_settings.h>
+
+#include <arch/atomic.h>
+#include <condition_variable.h>
+#include <fs/devfs.h>
+#include <kernel.h>
+#include <lock.h>
+#include <shutdown_hooks.h>
+#include <util/AutoLock.h>
+#include <vm/vm.h>
+
+extern "C" {
+#include <libfdt.h>
+}
+
+#include "dma_resources.h"
+#include "IORequest.h"
+#include "IOSchedulerSimple.h"
+
+#include "apple_rtkit.h"
+#include "apple_sart.h"
+#include "apple_soc.h"
+
+
+extern void* gFDT;
+
+
+#define TRACE_ALWAYS(x...)	dprintf("apple_nvme: " x)
+#define TRACE_ERROR(x...)	dprintf("\33[33mapple_nvme:\33[0m " x)
+
+#define APPLE_NVME_DRIVER_MODULE_NAME	"drivers/disk/apple_nvme/driver_v1"
+#define APPLE_NVME_DEVICE_MODULE_NAME	"drivers/disk/apple_nvme/device_v1"
+// shared with nvme_disk: both publish their disks as disk/nvme/<id>
+#define NVME_DISK_DEVICE_ID_GENERATOR	"nvme_disk/device_id"
+
+#define APPLE_NVME_SETTINGS		"apple_nvme"
+
+// standard NVMe controller registers
+#define NVME_CAP				0x00
+#define NVME_VS					0x08
+#define NVME_CC					0x14
+#define  NVME_CC_EN				(1 << 0)
+#define  NVME_CC_SHN_MASK		(3 << 14)
+#define  NVME_CC_SHN_NORMAL		(1 << 14)
+#define  NVME_CC_IOSQES			(6 << 16)	// 64 byte commands
+#define  NVME_CC_IOCQES			(4 << 20)	// 16 byte completions
+#define NVME_CSTS				0x1c
+#define  NVME_CSTS_RDY			(1 << 0)
+#define  NVME_CSTS_CFS			(1 << 1)
+#define  NVME_CSTS_SHST_MASK	(3 << 2)
+#define  NVME_CSTS_SHST_DONE	(2 << 2)
+#define NVME_AQA				0x24
+#define NVME_ASQ				0x28
+#define NVME_ACQ				0x30
+#define NVME_DB_ACQ				0x1004
+#define NVME_DB_IOCQ			0x100c
+
+// Apple's additions
+#define ANS_MAX_PEND_CMDS_CTRL	0x1210
+#define ANS_BOOT_STATUS			0x1300
+#define  ANS_BOOT_STATUS_OK		0xde71ce55
+#define ANS_MODESEL				0x1304
+#define ANS_LINEAR_SQ_CTRL		0x24908
+#define  ANS_LINEAR_SQ_CTRL_EN	(1 << 0)
+#define ANS_LINEAR_ASQ_DB		0x2490c
+#define ANS_LINEAR_IOSQ_DB		0x24910
+#define ANS_NVMMU_NUM			0x28100
+#define ANS_NVMMU_BASE_ASQ		0x28108
+#define ANS_NVMMU_BASE_IOSQ		0x28110
+#define ANS_NVMMU_TCB_INVAL		0x28118
+#define ANS_NVMMU_TCB_STAT		0x28120
+
+#define ANS_REGISTER_SIZE		0x40000
+#define ANS_QUEUE_DEPTH			64
+#define ANS_TCB_COUNT			128
+	// the size of a queue's TCB array, whatever the queue's depth
+#define ANS_DMA_ALIGNMENT		16384
+	// the coprocessor's page size
+
+#define NVME_PAGE_SIZE			4096
+	// CC.MPS stays 0; also the size of the kernel's pages
+#define NVME_PRP_LIST_ENTRIES	(NVME_PAGE_SIZE / 8)
+
+#define NVME_ADMIN_DELETE_SQ	0x00
+#define NVME_ADMIN_CREATE_SQ	0x01
+#define NVME_ADMIN_DELETE_CQ	0x04
+#define NVME_ADMIN_CREATE_CQ	0x05
+#define NVME_ADMIN_IDENTIFY		0x06
+#define  NVME_QUEUE_CONTIGUOUS	(1 << 0)
+#define  NVME_CQ_INTERRUPT		(1 << 1)
+
+#define NVME_CMD_FLUSH			0x00
+#define NVME_CMD_WRITE			0x01
+#define NVME_CMD_READ			0x02
+
+#define TCB_DMA_FROM_DEVICE		(1 << 0)
+#define TCB_DMA_TO_DEVICE		(1 << 1)
+
+#define APPLE_NVME_MAX_TRANSFER	(1024 * 1024)
+
+#define BOOT_TIMEOUT			2000000
+#define ENABLE_TIMEOUT			5000000
+#define SHUTDOWN_TIMEOUT		5000000
+#define ADMIN_TIMEOUT			5000000
+#define IO_TIMEOUT				30000000
+// how long a waiter trusts the interrupt before it looks itself
+#define INTERRUPT_GRACE			20000
+#define POLL_INTERVAL			200
+
+struct nvme_command {
+	uint8	opcode;
+	uint8	flags;
+	uint8	tag;
+	uint8	reserved;
+		// NVMe has a 16 bit command identifier here
+	uint32	nsid;
+	uint32	cdw2;
+	uint32	cdw3;
+	uint64	metadata;
+	uint64	prp1;
+	uint64	prp2;
+	uint32	cdw10;
+	uint32	cdw11;
+	uint32	cdw12;
+	uint32	cdw13;
+	uint32	cdw14;
+	uint32	cdw15;
+} _PACKED;
+
+struct nvme_completion {
+	uint64	result;
+	uint32	reserved;
+		// NVMe has the submission queue's head and identifier here
+	uint16	tag;
+	uint16	status;
+} _PACKED;
+
+struct nvmmu_tcb {
+	uint8	opcode;
+	uint8	dma_flags;
+	uint8	tag;
+	uint8	unknown0;
+	uint32	length;
+		// as in the command: blocks minus one
+	uint64	unknown1[2];
+	uint64	prp1;
+	uint64	prp2;
+	uint64	unknown2[2];
+	uint8	aes_iv[8];
+	uint8	aes_unknown[64];
+} _PACKED;
+
+STATIC_ASSERT(sizeof(nvme_command) == 64);
+STATIC_ASSERT(sizeof(nvme_completion) == 16);
+STATIC_ASSERT(sizeof(nvmmu_tcb) == 128);
+
+
+static device_manager_info* sDeviceManager;
+
+
+static const uint8 kDriveIcon[] = {
+	0x6e, 0x63, 0x69, 0x66, 0x08, 0x03, 0x01, 0x00, 0x00, 0x02, 0x00, 0x16,
+	0x02, 0x3c, 0xc7, 0xee, 0x38, 0x9b, 0xc0, 0xba, 0x16, 0x57, 0x3e, 0x39,
+	0xb0, 0x49, 0x77, 0xc8, 0x42, 0xad, 0xc7, 0x00, 0xff, 0xff, 0xd3, 0x02,
+	0x00, 0x06, 0x02, 0x3c, 0x96, 0x32, 0x3a, 0x4d, 0x3f, 0xba, 0xfc, 0x01,
+	0x3d, 0x5a, 0x97, 0x4b, 0x57, 0xa5, 0x49, 0x84, 0x4d, 0x00, 0x47, 0x47,
+	0x47, 0xff, 0xa5, 0xa0, 0xa0, 0x02, 0x00, 0x16, 0x02, 0xbc, 0x59, 0x2f,
+	0xbb, 0x29, 0xa7, 0x3c, 0x0c, 0xe4, 0xbd, 0x0b, 0x7c, 0x48, 0x92, 0xc0,
+	0x4b, 0x79, 0x66, 0x00, 0x7d, 0xff, 0xd4, 0x02, 0x00, 0x06, 0x02, 0x38,
+	0xdb, 0xb4, 0x39, 0x97, 0x33, 0xbc, 0x4a, 0x33, 0x3b, 0xa5, 0x42, 0x48,
+	0x6e, 0x66, 0x49, 0xee, 0x7b, 0x00, 0x59, 0x67, 0x56, 0xff, 0xeb, 0xb2,
+	0xb2, 0x03, 0xa7, 0xff, 0x00, 0x03, 0xff, 0x00, 0x00, 0x04, 0x01, 0x80,
+	0x07, 0x0a, 0x06, 0x22, 0x3c, 0x22, 0x49, 0x44, 0x5b, 0x5a, 0x3e, 0x5a,
+	0x31, 0x39, 0x25, 0x0a, 0x04, 0x22, 0x3c, 0x44, 0x4b, 0x5a, 0x31, 0x39,
+	0x25, 0x0a, 0x04, 0x44, 0x4b, 0x44, 0x5b, 0x5a, 0x3e, 0x5a, 0x31, 0x0a,
+	0x04, 0x22, 0x3c, 0x22, 0x49, 0x44, 0x5b, 0x44, 0x4b, 0x08, 0x02, 0x27,
+	0x43, 0xb8, 0x14, 0xc1, 0xf1, 0x08, 0x02, 0x26, 0x43, 0x29, 0x44, 0x0a,
+	0x05, 0x44, 0x5d, 0x49, 0x5d, 0x60, 0x3e, 0x5a, 0x3b, 0x5b, 0x3f, 0x08,
+	0x0a, 0x07, 0x01, 0x06, 0x00, 0x0a, 0x00, 0x01, 0x00, 0x10, 0x01, 0x17,
+	0x84, 0x00, 0x04, 0x0a, 0x01, 0x01, 0x01, 0x00, 0x0a, 0x02, 0x01, 0x02,
+	0x00, 0x0a, 0x03, 0x01, 0x03, 0x00, 0x0a, 0x04, 0x01, 0x04, 0x10, 0x01,
+	0x17, 0x85, 0x20, 0x04, 0x0a, 0x06, 0x01, 0x05, 0x30, 0x24, 0xb3, 0x99,
+	0x01, 0x17, 0x82, 0x00, 0x04, 0x0a, 0x05, 0x01, 0x05, 0x30, 0x20, 0xb2,
+	0xe6, 0x01, 0x17, 0x82, 0x00, 0x04
+};
+
+
+//	#pragma mark - controller
+
+
+/*!	Memory the controller reads and writes by itself: physically contiguous
+	and aligned to the coprocessor's pages. (m1n1 uses it without any cache
+	maintenance, and so does this: the controller's DMA is coherent with the
+	CPU caches.)
+*/
+struct dma_memory {
+	area_id		area;
+	uint8*		address;
+	phys_addr_t	physical_address;
+	size_t		size;
+};
+
+
+struct ans_queue {
+	bool				admin;
+	dma_memory			command_memory;
+	dma_memory			completion_memory;
+	dma_memory			tcb_memory;
+	nvme_command*		commands;
+	nvme_completion*	completions;
+	nvmmu_tcb*			tcbs;
+	uint32				head;
+	uint32				phase;
+		// completion queue: next entry, and the phase bit new entries have
+
+	// the one command on its way (tag 0)
+	bool				pending;
+	bool				done;
+	nvme_completion		completion;
+};
+
+
+class AppleNVMe {
+public:
+								AppleNVMe();
+								~AppleNVMe();
+
+			status_t			Init(fdt_device_module_info* fdt,
+									fdt_device* device);
+			void				Shutdown();
+
+			status_t			ReadWrite(bool write, off_t offset,
+									const generic_io_vec* vecs, uint32 count,
+									generic_size_t length);
+			status_t			Flush();
+
+			uint64				BlockCount() const { return fBlockCount; }
+			uint32				BlockSize() const { return fBlockSize; }
+			size_t				MaxTransferSize() const
+									{ return fMaxTransferSize; }
+			bool				IsWritable() const { return fWritable; }
+			const char*			Model() const { return fModel; }
+			const char*			Serial() const { return fSerial; }
+
+private:
+			uint32				_Read32(uint32 offset) const
+									{ return fRegisters[offset / 4]; }
+			void				_Write32(uint32 offset, uint32 value)
+									{ fRegisters[offset / 4] = value; }
+			void				_Write64(uint32 offset, uint64 value);
+			status_t			_WaitStatus(uint32 mask, uint32 value,
+									bigtime_t timeout);
+
+			status_t			_AllocateQueue(ans_queue& queue, bool admin);
+			void				_FreeQueue(ans_queue& queue);
+			void				_ResetQueue(ans_queue& queue);
+
+			status_t			_StartFirmware();
+			status_t			_EnableController();
+			status_t			_Identify();
+			status_t			_CreateIOQueue();
+			void				_Stop();
+	static	void				_ShutdownHook(bool reboot, void* cookie);
+
+			status_t			_Execute(ans_queue& queue,
+									nvme_command& command, bigtime_t timeout,
+									uint64* _result = NULL);
+			bool				_ProcessCompletions(ans_queue& queue);
+	static	int32				_InterruptHandler(void* data);
+
+			mutex				fLock;
+				// one command at a time, the mailbox, bring-up and shutdown
+			spinlock			fQueueLock;
+				// the completion queues, shared with the interrupt handler
+			ConditionVariable	fCompletion;
+
+			int					fNode;
+			area_id				fRegisterArea;
+			volatile uint32*	fRegisters;
+			uint32				fInterrupt;
+			bool				fInterruptInstalled;
+
+			AppleSART			fSART;
+			AppleRTKit			fRTKit;
+			bool				fFirmwareStarted;
+			bool				fControllerEnabled;
+			bool				fIOQueueCreated;
+			bool				fShutdownHook;
+			bool				fDead;
+				// a command timed out or the firmware crashed: nothing more
+				// is sent, the controller may still be busy with our memory
+
+			ans_queue			fAdminQueue;
+			ans_queue			fIOQueue;
+			dma_memory			fPRPList;
+			dma_memory			fIdentifyBuffer;
+
+			bool				fWritable;
+			uint64				fWriteFirstBlock;
+			uint64				fWriteLastBlock;
+			uint64				fBlockCount;
+			uint32				fBlockSize;
+			size_t				fMaxTransferSize;
+			char				fModel[41];
+			char				fSerial[21];
+			char				fFirmware[9];
+
+			// statistics, for the log at shutdown
+			int64				fCommands;
+			int64				fPolledCompletions;
+			int32				fStrayCompletions;
+			int32				fTCBErrors;
+};
+
+
+static status_t
+allocate_dma_memory(const char* name, size_t size, dma_memory& memory)
+{
+	size = ROUNDUP(size, ANS_DMA_ALIGNMENT);
+	virtual_address_restrictions virtualRestrictions = {};
+	virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
+	physical_address_restrictions physicalRestrictions = {};
+	physicalRestrictions.alignment = ANS_DMA_ALIGNMENT;
+		// no address limit: all memory is above 4 GB on these machines, and
+		// the controller takes 64 bit addresses
+	void* address;
+	area_id area = create_area_etc(B_SYSTEM_TEAM, name, size, B_CONTIGUOUS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0, &virtualRestrictions,
+		&physicalRestrictions, &address);
+	if (area < 0)
+		return area;
+	physical_entry entry;
+	status_t status = get_memory_map(address, size, &entry, 1);
+	if (status != B_OK) {
+		delete_area(area);
+		return status;
+	}
+	memset(address, 0, size);
+	memory.area = area;
+	memory.address = (uint8*)address;
+	memory.physical_address = entry.address;
+	memory.size = size;
+	return B_OK;
+}
+
+
+static void
+free_dma_memory(dma_memory& memory)
+{
+	if (memory.area >= 0)
+		delete_area(memory.area);
+	memory.area = -1;
+	memory.address = NULL;
+}
+
+
+static void
+copy_identify_string(char* to, size_t toSize, const uint8* from, size_t length)
+{
+	while (length > 0 && (from[length - 1] == ' ' || from[length - 1] == '\0'))
+		length--;
+	length = min_c(length, toSize - 1);
+	memcpy(to, from, length);
+	to[length] = '\0';
+}
+
+
+AppleNVMe::AppleNVMe()
+	:
+	fNode(-1),
+	fRegisterArea(-1),
+	fRegisters(NULL),
+	fInterrupt(0),
+	fInterruptInstalled(false),
+	fRTKit("ans"),
+	fFirmwareStarted(false),
+	fControllerEnabled(false),
+	fIOQueueCreated(false),
+	fShutdownHook(false),
+	fDead(false),
+	fWritable(false),
+	fWriteFirstBlock(0),
+	fWriteLastBlock(UINT64_MAX),
+	fBlockCount(0),
+	fBlockSize(0),
+	fMaxTransferSize(0),
+	fCommands(0),
+	fPolledCompletions(0),
+	fStrayCompletions(0),
+	fTCBErrors(0)
+{
+	mutex_init(&fLock, "apple_nvme command");
+	B_INITIALIZE_SPINLOCK(&fQueueLock);
+	fCompletion.Init(this, "apple_nvme completion");
+	memset(&fAdminQueue, 0, sizeof(fAdminQueue));
+	memset(&fIOQueue, 0, sizeof(fIOQueue));
+	fAdminQueue.command_memory.area = fAdminQueue.completion_memory.area
+		= fAdminQueue.tcb_memory.area = -1;
+	fIOQueue.command_memory.area = fIOQueue.completion_memory.area
+		= fIOQueue.tcb_memory.area = -1;
+	fPRPList.area = fIdentifyBuffer.area = -1;
+	fModel[0] = fSerial[0] = fFirmware[0] = '\0';
+}
+
+
+AppleNVMe::~AppleNVMe()
+{
+	Shutdown();
+	mutex_destroy(&fLock);
+}
+
+
+void
+AppleNVMe::_Write64(uint32 offset, uint64 value)
+{
+	_Write32(offset, (uint32)value);
+	_Write32(offset + 4, (uint32)(value >> 32));
+}
+
+
+status_t
+AppleNVMe::_WaitStatus(uint32 mask, uint32 value, bigtime_t timeout)
+{
+	bigtime_t deadline = system_time() + timeout;
+	while ((_Read32(NVME_CSTS) & mask) != value) {
+		if (system_time() > deadline)
+			return B_TIMED_OUT;
+		// the firmware talks while it works
+		fRTKit.Poll();
+		snooze(100);
+	}
+	return B_OK;
+}
+
+
+status_t
+AppleNVMe::_AllocateQueue(ans_queue& queue, bool admin)
+{
+	queue.admin = admin;
+	status_t status = allocate_dma_memory("apple_nvme commands",
+		ANS_QUEUE_DEPTH * sizeof(nvme_command), queue.command_memory);
+	if (status == B_OK) {
+		status = allocate_dma_memory("apple_nvme completions",
+			ANS_QUEUE_DEPTH * sizeof(nvme_completion),
+			queue.completion_memory);
+	}
+	if (status == B_OK) {
+		status = allocate_dma_memory("apple_nvme tcbs",
+			ANS_TCB_COUNT * sizeof(nvmmu_tcb), queue.tcb_memory);
+	}
+	if (status != B_OK)
+		return status;
+	queue.commands = (nvme_command*)queue.command_memory.address;
+	queue.completions = (nvme_completion*)queue.completion_memory.address;
+	queue.tcbs = (nvmmu_tcb*)queue.tcb_memory.address;
+	_ResetQueue(queue);
+	return B_OK;
+}
+
+
+void
+AppleNVMe::_FreeQueue(ans_queue& queue)
+{
+	free_dma_memory(queue.command_memory);
+	free_dma_memory(queue.completion_memory);
+	free_dma_memory(queue.tcb_memory);
+	queue.commands = NULL;
+	queue.completions = NULL;
+	queue.tcbs = NULL;
+}
+
+
+void
+AppleNVMe::_ResetQueue(ans_queue& queue)
+{
+	memset(queue.commands, 0, queue.command_memory.size);
+	memset(queue.completions, 0, queue.completion_memory.size);
+	memset(queue.tcbs, 0, queue.tcb_memory.size);
+	queue.head = 0;
+	queue.phase = 1;
+	queue.pending = false;
+	queue.done = false;
+}
+
+
+//	#pragma mark - bring-up
+
+
+status_t
+AppleNVMe::Init(fdt_device_module_info* fdt, fdt_device* device)
+{
+	MutexLocker locker(fLock);
+
+	uint64 base, size, coprocessorBase, coprocessorSize, interrupt;
+	if (!fdt->get_reg(device, 0, &base, &size) || size < ANS_REGISTER_SIZE
+		|| !fdt->get_reg(device, 1, &coprocessorBase, &coprocessorSize)
+		|| !fdt->get_interrupt(device, 0, NULL, &interrupt)) {
+		TRACE_ERROR("no registers or interrupt in the device tree\n");
+		return B_BAD_DATA;
+	}
+	fInterrupt = interrupt;
+
+	// the node again, in the kernel's own copy of the tree, for what the
+	// bus manager has no calls for: power domains, the mailbox, the SART
+	fNode = apple_fdt_node_at("apple,nvme-ans2", base);
+	int length;
+	const fdt32_t* phandle = fNode < 0 ? NULL
+		: (const fdt32_t*)fdt_getprop(gFDT, fNode, "mboxes", &length);
+	int mailboxNode = phandle == NULL || length < 4 ? -1
+		: fdt_node_offset_by_phandle(gFDT, fdt32_to_cpu(*phandle));
+	phandle = fNode < 0 ? NULL
+		: (const fdt32_t*)fdt_getprop(gFDT, fNode, "apple,sart", &length);
+	int sartNode = phandle == NULL || length < 4 ? -1
+		: fdt_node_offset_by_phandle(gFDT, fdt32_to_cpu(*phandle));
+	phys_addr_t mailboxBase;
+	size_t mailboxSize;
+	if (mailboxNode < 0 || sartNode < 0
+		|| !apple_fdt_node_reg(mailboxNode, 0, &mailboxBase, &mailboxSize)) {
+		TRACE_ERROR("no mailbox or SART in the device tree\n");
+		return B_BAD_DATA;
+	}
+
+	void* settings = load_driver_settings(APPLE_NVME_SETTINGS);
+	fWritable = get_driver_boolean_parameter(settings, "writable", false,
+		false);
+	// "write_first_block" and "write_last_block" narrow what may be written
+	// to one range of blocks (a partition): whoever tries the write path on
+	// a disk that also holds macOS wants the rest out of reach.
+	const char* first = get_driver_parameter(settings, "write_first_block",
+		NULL, NULL);
+	const char* last = get_driver_parameter(settings, "write_last_block",
+		NULL, NULL);
+	fWriteFirstBlock = first != NULL ? strtoull(first, NULL, 0) : 0;
+	fWriteLastBlock = last != NULL ? strtoull(last, NULL, 0) : UINT64_MAX;
+	unload_driver_settings(settings);
+
+	status_t status = apple_pmgr_power_on(fNode, "apple_nvme");
+	if (status == B_OK)
+		status = apple_pmgr_power_on(mailboxNode, "apple_nvme mailbox");
+	if (status != B_OK)
+		return status;
+
+	void* address;
+	fRegisterArea = map_physical_memory("apple_nvme registers", base,
+		ANS_REGISTER_SIZE, B_ANY_KERNEL_ADDRESS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &address);
+	if (fRegisterArea < 0)
+		return fRegisterArea;
+	fRegisters = (volatile uint32*)address;
+
+	status = fSART.Init(sartNode);
+	if (status == B_OK)
+		status = fRTKit.Init(coprocessorBase, mailboxBase, &fSART);
+	if (status == B_OK)
+		status = _AllocateQueue(fAdminQueue, true);
+	if (status == B_OK)
+		status = _AllocateQueue(fIOQueue, false);
+	if (status == B_OK) {
+		status = allocate_dma_memory("apple_nvme prp list", NVME_PAGE_SIZE,
+			fPRPList);
+	}
+	if (status == B_OK) {
+		status = allocate_dma_memory("apple_nvme identify", NVME_PAGE_SIZE,
+			fIdentifyBuffer);
+	}
+	if (status != B_OK)
+		return status;
+
+	TRACE_ALWAYS("registers %#" B_PRIx64 ", coprocessor %#" B_PRIx64
+		", mailbox %#" B_PRIxPHYSADDR ", interrupt %" B_PRIu32 "\n", base,
+		coprocessorBase, mailboxBase, fInterrupt);
+
+	status = _StartFirmware();
+	if (status == B_OK)
+		status = _EnableController();
+	if (status == B_OK)
+		status = _Identify();
+	if (status == B_OK)
+		status = _CreateIOQueue();
+	if (status != B_OK) {
+		TRACE_ERROR("bring-up failed: %s\n", strerror(status));
+		return status;
+	}
+
+	// a restart is a reset of the whole machine: the controller is told
+	// before, as it is by every other system
+	fShutdownHook = register_shutdown_hook(_ShutdownHook, this) == B_OK;
+
+	TRACE_ALWAYS("%s, firmware %s: %" B_PRIu64 " blocks of %" B_PRIu32
+		" bytes (%" B_PRIu64 " MiB), %s\n", fModel, fFirmware, fBlockCount,
+		fBlockSize, fBlockCount * fBlockSize / (1024 * 1024),
+		fWritable ? "WRITABLE (driver settings)"
+			: "read-only (\"writable true\" in the apple_nvme driver "
+				"settings allows writing)");
+	if (fWritable && (fWriteFirstBlock != 0 || fWriteLastBlock != UINT64_MAX)) {
+		TRACE_ALWAYS("writing only to blocks %" B_PRIu64 " to %" B_PRIu64
+			"\n", fWriteFirstBlock, fWriteLastBlock);
+	}
+	return B_OK;
+}
+
+
+status_t
+AppleNVMe::_StartFirmware()
+{
+	if (fRTKit.IsRunning()) {
+		// Whoever started it gave it buffers in memory that is ours now, and
+		// may have left commands behind: not a state to build on.
+		TRACE_ERROR("the coprocessor is already running (boot status %#"
+			B_PRIx32 "); not touching it\n", _Read32(ANS_BOOT_STATUS));
+		return B_BUSY;
+	}
+
+	// from here on Shutdown() has to stop the coprocessor again
+	fFirmwareStarted = true;
+	status_t status = fRTKit.Boot();
+	if (status != B_OK)
+		return status;
+
+	bigtime_t deadline = system_time() + BOOT_TIMEOUT;
+	while (_Read32(ANS_BOOT_STATUS) != ANS_BOOT_STATUS_OK) {
+		if (system_time() > deadline) {
+			TRACE_ERROR("the firmware did not get ready (boot status %#"
+				B_PRIx32 ")\n", _Read32(ANS_BOOT_STATUS));
+			return B_TIMED_OUT;
+		}
+		fRTKit.Poll();
+		snooze(100);
+	}
+	return B_OK;
+}
+
+
+status_t
+AppleNVMe::_EnableController()
+{
+	TRACE_ALWAYS("NVMe version %#" B_PRIx32 ", CAP %#" B_PRIx32 "%08" B_PRIx32
+		", CC %#" B_PRIx32 ", CSTS %#" B_PRIx32 ", mode %#" B_PRIx32 "\n",
+		_Read32(NVME_VS), _Read32(NVME_CAP + 4), _Read32(NVME_CAP),
+		_Read32(NVME_CC), _Read32(NVME_CSTS), _Read32(ANS_MODESEL));
+
+	// linear submission queues, as many commands on their way as there are
+	// tags, and where the NVMMU finds the TCBs
+	_Write32(ANS_LINEAR_SQ_CTRL, ANS_LINEAR_SQ_CTRL_EN);
+	_Write32(ANS_MAX_PEND_CMDS_CTRL,
+		(ANS_QUEUE_DEPTH << 16) | ANS_QUEUE_DEPTH);
+	_Write32(ANS_NVMMU_NUM, ANS_TCB_COUNT - 1);
+	_Write64(ANS_NVMMU_BASE_ASQ, fAdminQueue.tcb_memory.physical_address);
+	_Write64(ANS_NVMMU_BASE_IOSQ, fIOQueue.tcb_memory.physical_address);
+	_Write32(ANS_MODESEL, 0);
+
+	// the standard part: admin queue, enable
+	_Write32(NVME_CC, _Read32(NVME_CC) & ~NVME_CC_EN);
+	status_t status = _WaitStatus(NVME_CSTS_RDY, 0, ENABLE_TIMEOUT);
+	if (status != B_OK) {
+		TRACE_ERROR("the controller does not get disabled (CSTS %#" B_PRIx32
+			")\n", _Read32(NVME_CSTS));
+		return status;
+	}
+
+	// The interrupt is level triggered and stays up while a completion
+	// queue has entries nobody took: the handler has to be there first.
+	status = install_io_interrupt_handler(fInterrupt, _InterruptHandler, this,
+		0);
+	if (status != B_OK) {
+		TRACE_ERROR("no interrupt handler: %s\n", strerror(status));
+		return status;
+	}
+	fInterruptInstalled = true;
+
+	_Write64(NVME_ASQ, fAdminQueue.command_memory.physical_address);
+	_Write64(NVME_ACQ, fAdminQueue.completion_memory.physical_address);
+	_Write32(NVME_AQA, ((ANS_QUEUE_DEPTH - 1) << 16) | (ANS_QUEUE_DEPTH - 1));
+	fControllerEnabled = true;
+	_Write32(NVME_CC, NVME_CC_IOCQES | NVME_CC_IOSQES | NVME_CC_EN);
+	status = _WaitStatus(NVME_CSTS_RDY, NVME_CSTS_RDY, ENABLE_TIMEOUT);
+	if (status != B_OK) {
+		TRACE_ERROR("the controller does not get ready (CSTS %#" B_PRIx32
+			")\n", _Read32(NVME_CSTS));
+	}
+	return status;
+}
+
+
+status_t
+AppleNVMe::_Identify()
+{
+	const uint8* data = fIdentifyBuffer.address;
+
+	// the controller
+	nvme_command command = {};
+	command.opcode = NVME_ADMIN_IDENTIFY;
+	command.prp1 = fIdentifyBuffer.physical_address;
+	command.cdw10 = 1;
+	status_t status = _Execute(fAdminQueue, command, ADMIN_TIMEOUT);
+	if (status != B_OK) {
+		TRACE_ERROR("identify controller: %s\n", strerror(status));
+		return status;
+	}
+	copy_identify_string(fSerial, sizeof(fSerial), data + 4, 20);
+	copy_identify_string(fModel, sizeof(fModel), data + 24, 40);
+	copy_identify_string(fFirmware, sizeof(fFirmware), data + 64, 8);
+	uint8 maxTransferShift = data[77];
+	uint32 namespaces = B_LENDIAN_TO_HOST_INT32(*(const uint32*)(data + 516));
+	bool writeCache = (data[525] & 1) != 0;
+
+	fMaxTransferSize = APPLE_NVME_MAX_TRANSFER;
+	if (maxTransferShift != 0 && maxTransferShift < 8)
+		fMaxTransferSize = (size_t)NVME_PAGE_SIZE << maxTransferShift;
+
+	// its first namespace: the disk. (The others are small, hold data of
+	// the firmware's and of Apple's boot loader, and have no partitions.)
+	memset(fIdentifyBuffer.address, 0, NVME_PAGE_SIZE);
+	command = {};
+	command.opcode = NVME_ADMIN_IDENTIFY;
+	command.nsid = 1;
+	command.prp1 = fIdentifyBuffer.physical_address;
+	command.cdw10 = 0;
+	status = _Execute(fAdminQueue, command, ADMIN_TIMEOUT);
+	if (status != B_OK) {
+		TRACE_ERROR("identify namespace 1: %s\n", strerror(status));
+		return status;
+	}
+	uint64 blockCount = B_LENDIAN_TO_HOST_INT64(*(const uint64*)data);
+	uint8 format = data[26] & 0xf;
+	const uint8* formatData = data + 128 + 4 * format;
+	uint16 metadataSize = formatData[0] | (formatData[1] << 8);
+	uint8 blockShift = formatData[2];
+
+	TRACE_ALWAYS("%" B_PRIu32 " namespaces, largest transfer %" B_PRIuSIZE
+		" bytes (MDTS %u), %svolatile write cache; namespace 1: format %u, "
+		"block shift %u, metadata %u\n", namespaces, fMaxTransferSize,
+		maxTransferShift, writeCache ? "" : "no ", format, blockShift,
+		metadataSize);
+
+	// What the transfer code relies on: whole pages per block, no metadata.
+	// Apple's disks have 4096 byte blocks.
+	if (blockCount == 0 || blockShift < 12 || blockShift > 16
+		|| metadataSize != 0) {
+		TRACE_ERROR("unsupported namespace format\n");
+		return B_NOT_SUPPORTED;
+	}
+	fBlockCount = blockCount;
+	fBlockSize = 1 << blockShift;
+	if (fMaxTransferSize < fBlockSize)
+		return B_NOT_SUPPORTED;
+	return B_OK;
+}
+
+
+status_t
+AppleNVMe::_CreateIOQueue()
+{
+	nvme_command command = {};
+	command.opcode = NVME_ADMIN_CREATE_CQ;
+	command.prp1 = fIOQueue.completion_memory.physical_address;
+	command.cdw10 = 1 | ((ANS_QUEUE_DEPTH - 1) << 16);
+	command.cdw11 = NVME_QUEUE_CONTIGUOUS | NVME_CQ_INTERRUPT;
+	status_t status = _Execute(fAdminQueue, command, ADMIN_TIMEOUT);
+	if (status != B_OK) {
+		TRACE_ERROR("create completion queue: %s\n", strerror(status));
+		return status;
+	}
+
+	command = {};
+	command.opcode = NVME_ADMIN_CREATE_SQ;
+	command.prp1 = fIOQueue.command_memory.physical_address;
+	command.cdw10 = 1 | ((ANS_QUEUE_DEPTH - 1) << 16);
+	command.cdw11 = NVME_QUEUE_CONTIGUOUS | (1 << 16);
+		// completions go to queue 1
+	status = _Execute(fAdminQueue, command, ADMIN_TIMEOUT);
+	if (status != B_OK) {
+		TRACE_ERROR("create submission queue: %s\n", strerror(status));
+		command = {};
+		command.opcode = NVME_ADMIN_DELETE_CQ;
+		command.cdw10 = 1;
+		_Execute(fAdminQueue, command, ADMIN_TIMEOUT);
+		return status;
+	}
+	fIOQueueCreated = true;
+	return B_OK;
+}
+
+
+/*!	Leaves the controller the way the boot loaders do: queues deleted, a
+	normal NVMe shutdown, the firmware asleep, its CPU stopped and the device
+	reset. Also the way out of a failed bring-up.
+*/
+void
+AppleNVMe::Shutdown()
+{
+	// not with fLock held: the hook may be running, and takes it
+	if (fShutdownHook) {
+		unregister_shutdown_hook(_ShutdownHook, this);
+		fShutdownHook = false;
+	}
+	_Stop();
+}
+
+
+void
+AppleNVMe::_ShutdownHook(bool reboot, void* cookie)
+{
+	// The file systems were synced. What still comes afterwards fails.
+	((AppleNVMe*)cookie)->_Stop();
+}
+
+
+void
+AppleNVMe::_Stop()
+{
+	MutexLocker locker(fLock);
+	if (fRegisters == NULL)
+		return;
+
+	if (fIOQueueCreated && !fDead) {
+		nvme_command command = {};
+		command.opcode = NVME_ADMIN_DELETE_SQ;
+		command.cdw10 = 1;
+		if (_Execute(fAdminQueue, command, ADMIN_TIMEOUT) != B_OK)
+			TRACE_ERROR("delete submission queue failed\n");
+		command = {};
+		command.opcode = NVME_ADMIN_DELETE_CQ;
+		command.cdw10 = 1;
+		if (_Execute(fAdminQueue, command, ADMIN_TIMEOUT) != B_OK)
+			TRACE_ERROR("delete completion queue failed\n");
+	}
+	fIOQueueCreated = false;
+
+	if (fControllerEnabled) {
+		_Write32(NVME_CC, (_Read32(NVME_CC) & ~NVME_CC_SHN_MASK)
+			| NVME_CC_SHN_NORMAL);
+		if (_WaitStatus(NVME_CSTS_SHST_MASK, NVME_CSTS_SHST_DONE,
+				SHUTDOWN_TIMEOUT) != B_OK) {
+			TRACE_ERROR("the controller does not shut down (CSTS %#" B_PRIx32
+				")\n", _Read32(NVME_CSTS));
+		}
+		_Write32(NVME_CC, _Read32(NVME_CC) & ~NVME_CC_EN);
+		if (_WaitStatus(NVME_CSTS_RDY, 0, ENABLE_TIMEOUT) != B_OK) {
+			TRACE_ERROR("the controller does not get disabled (CSTS %#"
+				B_PRIx32 ")\n", _Read32(NVME_CSTS));
+		}
+		fControllerEnabled = false;
+	}
+
+	if (fInterruptInstalled) {
+		remove_io_interrupt_handler(fInterrupt, _InterruptHandler, this);
+		fInterruptInstalled = false;
+	}
+
+	if (fFirmwareStarted) {
+		fRTKit.Sleep();
+		apple_pmgr_reset(fNode, "apple_nvme");
+		fFirmwareStarted = false;
+		TRACE_ALWAYS("shut down after %" B_PRId64 " commands (%" B_PRId64
+			" completions found without an interrupt, %" B_PRId32 " stray, %"
+			B_PRId32 " NVMMU errors)\n", fCommands, fPolledCompletions,
+			fStrayCompletions, fTCBErrors);
+	}
+	fSART.Clear();
+
+	_FreeQueue(fAdminQueue);
+	_FreeQueue(fIOQueue);
+	free_dma_memory(fPRPList);
+	free_dma_memory(fIdentifyBuffer);
+	delete_area(fRegisterArea);
+	fRegisterArea = -1;
+	fRegisters = NULL;
+}
+
+
+//	#pragma mark - commands
+
+
+/*!	Takes what the controller has completed off \a queue. Called with
+	fQueueLock held, by the interrupt handler or by a waiter that lost
+	patience.
+*/
+bool
+AppleNVMe::_ProcessCompletions(ans_queue& queue)
+{
+	if (queue.completions == NULL)
+		return false;
+
+	bool found = false;
+	while (true) {
+		memory_full_barrier();
+		nvme_completion completion = queue.completions[queue.head];
+		if ((uint32)(completion.status & 1) != queue.phase)
+			break;
+		found = true;
+
+		if (queue.pending && completion.tag == 0) {
+			queue.completion = completion;
+			queue.pending = false;
+			queue.done = true;
+		} else
+			fStrayCompletions++;
+
+		// the command's memory is the controller's no longer
+		if (completion.tag < ANS_TCB_COUNT)
+			memset(&queue.tcbs[completion.tag], 0, sizeof(nvmmu_tcb));
+		memory_write_barrier();
+		_Write32(ANS_NVMMU_TCB_INVAL, completion.tag);
+		if (_Read32(ANS_NVMMU_TCB_STAT) != 0)
+			fTCBErrors++;
+
+		if (++queue.head == ANS_QUEUE_DEPTH) {
+			queue.head = 0;
+			queue.phase ^= 1;
+		}
+		_Write32(queue.admin ? NVME_DB_ACQ : NVME_DB_IOCQ, queue.head);
+	}
+	return found;
+}
+
+
+int32
+AppleNVMe::_InterruptHandler(void* data)
+{
+	AppleNVMe* self = (AppleNVMe*)data;
+
+	SpinLocker locker(self->fQueueLock);
+	bool found = self->_ProcessCompletions(self->fIOQueue);
+	found |= self->_ProcessCompletions(self->fAdminQueue);
+	if (!found)
+		return B_UNHANDLED_INTERRUPT;
+	self->fCompletion.NotifyAll();
+	return B_INVOKE_SCHEDULER;
+}
+
+
+/*!	Runs one command and waits for it. fLock is held: there is one command
+	on its way at any time, on either queue, and it has tag 0.
+*/
+status_t
+AppleNVMe::_Execute(ans_queue& queue, nvme_command& command,
+	bigtime_t timeout, uint64* _result)
+{
+	ASSERT_LOCKED_MUTEX(&fLock);
+
+	// The last line of defence for what is on the disk: nothing but reads
+	// while the device is read-only, and never an admin command that this
+	// driver has no use for (format, namespace management, firmware, ...).
+	if (queue.admin) {
+		switch (command.opcode) {
+			case NVME_ADMIN_DELETE_SQ:
+			case NVME_ADMIN_CREATE_SQ:
+			case NVME_ADMIN_DELETE_CQ:
+			case NVME_ADMIN_CREATE_CQ:
+			case NVME_ADMIN_IDENTIFY:
+				break;
+			default:
+				return B_NOT_ALLOWED;
+		}
+	} else if (command.opcode != NVME_CMD_READ) {
+		if (!fWritable)
+			return B_READ_ONLY_DEVICE;
+		if (command.opcode != NVME_CMD_WRITE
+			&& command.opcode != NVME_CMD_FLUSH) {
+			return B_NOT_ALLOWED;
+		}
+	}
+
+	if (fDead || fRegisters == NULL)
+		return B_DEV_NOT_READY;
+	// the firmware's log, its buffer requests, its crash report
+	if (fRTKit.Poll() != B_OK && fRTKit.HasCrashed()) {
+		fDead = true;
+		return B_DEV_NOT_READY;
+	}
+	if ((_Read32(NVME_CSTS) & NVME_CSTS_CFS) != 0) {
+		TRACE_ERROR("the controller reports a fatal error (CSTS %#" B_PRIx32
+			")\n", _Read32(NVME_CSTS));
+		fDead = true;
+		return B_DEV_NOT_READY;
+	}
+
+	const uint8 tag = 0;
+	command.tag = tag;
+	queue.commands[tag] = command;
+
+	nvmmu_tcb& tcb = queue.tcbs[tag];
+	memset(&tcb, 0, sizeof(tcb));
+	tcb.opcode = command.opcode;
+	if (command.prp1 != 0) {
+		// the two low bits of an NVMe opcode are the direction of its data
+		if ((command.opcode & 1) != 0)
+			tcb.dma_flags |= TCB_DMA_TO_DEVICE;
+		if ((command.opcode & 2) != 0)
+			tcb.dma_flags |= TCB_DMA_FROM_DEVICE;
+	}
+	tcb.tag = tag;
+	tcb.length = command.cdw12 & 0xffff;
+	tcb.prp1 = command.prp1;
+	tcb.prp2 = command.prp2;
+
+	InterruptsSpinLocker queueLocker(fQueueLock);
+	queue.pending = true;
+	queue.done = false;
+	// command, TCB and PRP list have to be in memory before the doorbell
+	memory_full_barrier();
+	_Write32(queue.admin ? ANS_LINEAR_ASQ_DB : ANS_LINEAR_IOSQ_DB, tag);
+	fCommands++;
+
+	bigtime_t start = system_time();
+	while (!queue.done) {
+		ConditionVariableEntry entry;
+		fCompletion.Add(&entry);
+		queueLocker.Unlock();
+		bigtime_t waited = system_time() - start;
+		status_t status = entry.Wait(B_RELATIVE_TIMEOUT,
+			waited < INTERRUPT_GRACE ? INTERRUPT_GRACE : POLL_INTERVAL);
+		queueLocker.Lock();
+		if (queue.done)
+			break;
+		if (status == B_TIMED_OUT && _ProcessCompletions(queue)) {
+			// the interrupt should have told us
+			if (fPolledCompletions++ == 0) {
+				queueLocker.Unlock();
+				TRACE_ERROR("a completion came without its interrupt\n");
+				queueLocker.Lock();
+			}
+			continue;
+		}
+		if (system_time() - start > timeout) {
+			// The controller may still be working on it, with the memory
+			// the command names: nothing may reuse the slot or that memory.
+			queue.pending = false;
+			fDead = true;
+			queueLocker.Unlock();
+			TRACE_ERROR("command %#x on the %s queue timed out (CSTS %#"
+				B_PRIx32 "); giving the controller up\n", command.opcode,
+				queue.admin ? "admin" : "I/O", _Read32(NVME_CSTS));
+			return B_TIMED_OUT;
+		}
+	}
+	nvme_completion completion = queue.completion;
+	queueLocker.Unlock();
+
+	uint16 status = completion.status >> 1;
+	if (status != 0) {
+		TRACE_ERROR("command %#x on the %s queue failed: status type %u code "
+			"%#x%s\n", command.opcode, queue.admin ? "admin" : "I/O",
+			(status >> 8) & 7, status & 0xff,
+			(status & 0x4000) != 0 ? " (do not retry)" : "");
+		return B_IO_ERROR;
+	}
+	if (_result != NULL)
+		*_result = completion.result;
+	return B_OK;
+}
+
+
+status_t
+AppleNVMe::ReadWrite(bool write, off_t offset, const generic_io_vec* vecs,
+	uint32 count, generic_size_t length)
+{
+	if (write && !fWritable)
+		return B_READ_ONLY_DEVICE;
+	if (write && fBlockSize != 0
+		&& ((uint64)offset / fBlockSize < fWriteFirstBlock
+			|| ((uint64)offset + length - 1) / fBlockSize > fWriteLastBlock)) {
+		TRACE_ERROR("write to blocks %" B_PRIu64 " to %" B_PRIu64 " refused: "
+			"outside the writable range %" B_PRIu64 " to %" B_PRIu64 "\n",
+			(uint64)offset / fBlockSize,
+			((uint64)offset + length - 1) / fBlockSize, fWriteFirstBlock,
+			fWriteLastBlock);
+		return B_READ_ONLY_DEVICE;
+	}
+	if (fBlockSize == 0 || length == 0 || offset < 0
+		|| offset % fBlockSize != 0 || length % fBlockSize != 0
+		|| length > fMaxTransferSize
+		|| (uint64)offset / fBlockSize + length / fBlockSize > fBlockCount) {
+		return B_BAD_VALUE;
+	}
+
+	MutexLocker locker(fLock);
+	if (fPRPList.address == NULL)
+		return B_DEV_NOT_READY;
+
+	// One PRP entry per page: the first two are in the command, and with
+	// more than two the second is the address of a list of all the others.
+	// The DMAResource hands out whole pages only.
+	uint64* list = (uint64*)fPRPList.address;
+	uint64 first = 0, second = 0;
+	uint32 pages = 0;
+	generic_size_t total = 0;
+	for (uint32 i = 0; i < count; i++) {
+		if (((vecs[i].base | vecs[i].length) & (NVME_PAGE_SIZE - 1)) != 0)
+			return B_BAD_VALUE;
+		for (generic_size_t done = 0; done < vecs[i].length;
+				done += NVME_PAGE_SIZE) {
+			uint64 page = vecs[i].base + done;
+			if (pages == 0)
+				first = page;
+			else if (pages == 1)
+				second = page;
+			if (pages >= 1) {
+				if (pages - 1 >= NVME_PRP_LIST_ENTRIES)
+					return B_BAD_VALUE;
+				list[pages - 1] = B_HOST_TO_LENDIAN_INT64(page);
+			}
+			pages++;
+		}
+		total += vecs[i].length;
+	}
+	if (total != length)
+		return B_BAD_VALUE;
+
+	uint64 block = offset / fBlockSize;
+	nvme_command command = {};
+	command.opcode = write ? NVME_CMD_WRITE : NVME_CMD_READ;
+	command.nsid = 1;
+	command.prp1 = first;
+	command.prp2 = pages > 2 ? fPRPList.physical_address : second;
+	command.cdw10 = (uint32)block;
+	command.cdw11 = (uint32)(block >> 32);
+	command.cdw12 = length / fBlockSize - 1;
+	return _Execute(fIOQueue, command, IO_TIMEOUT);
+}
+
+
+status_t
+AppleNVMe::Flush()
+{
+	// nothing can have been written
+	if (!fWritable)
+		return B_OK;
+
+	MutexLocker locker(fLock);
+	nvme_command command = {};
+	command.opcode = NVME_CMD_FLUSH;
+	command.nsid = 1;
+	return _Execute(fIOQueue, command, IO_TIMEOUT);
+}
+
+
+//	#pragma mark - device module API
+
+
+struct apple_nvme_info {
+	device_node*	node;
+	AppleNVMe*		controller;
+	DMAResource*	dma_resource;
+	IOScheduler*	scheduler;
+};
+
+
+static status_t
+do_io(void* cookie, IOOperation* operation)
+{
+	apple_nvme_info* info = (apple_nvme_info*)cookie;
+
+	status_t status = info->controller->ReadWrite(operation->IsWrite(),
+		operation->Offset(), operation->Vecs(), operation->VecCount(),
+		operation->Length());
+	info->scheduler->OperationCompleted(operation, status,
+		status == B_OK ? operation->Length() : 0);
+	return status;
+}
+
+
+static void
+apple_nvme_uninit_device(void* cookie)
+{
+	apple_nvme_info* info = (apple_nvme_info*)cookie;
+
+	delete info->scheduler;
+	info->scheduler = NULL;
+	delete info->dma_resource;
+	info->dma_resource = NULL;
+	delete info->controller;
+	info->controller = NULL;
+}
+
+
+static status_t
+apple_nvme_init_device(void* _info, void** _cookie)
+{
+	apple_nvme_info* info = (apple_nvme_info*)_info;
+
+	device_node* parent = sDeviceManager->get_parent_node(info->node);
+	fdt_device_module_info* fdt;
+	fdt_device* device;
+	status_t status = sDeviceManager->get_driver(parent,
+		(driver_module_info**)&fdt, (void**)&device);
+	sDeviceManager->put_node(parent);
+	if (status != B_OK)
+		return status;
+
+	info->controller = new(std::nothrow) AppleNVMe;
+	if (info->controller == NULL)
+		return B_NO_MEMORY;
+	status = info->controller->Init(fdt, device);
+
+	if (status == B_OK) {
+		// Whole pages, so that every one is a PRP entry; as many as the
+		// largest transfer has. No address limit: the controller takes
+		// 64 bit addresses, and there is no memory below 4 GB anyway.
+		dma_restrictions restrictions = {};
+		restrictions.alignment = NVME_PAGE_SIZE;
+		restrictions.max_transfer_size = info->controller->MaxTransferSize();
+		restrictions.max_segment_count
+			= info->controller->MaxTransferSize() / NVME_PAGE_SIZE;
+
+		info->dma_resource = new(std::nothrow) DMAResource;
+		status = info->dma_resource == NULL ? B_NO_MEMORY
+			: info->dma_resource->Init(restrictions,
+				info->controller->BlockSize(), 1, 1);
+	}
+	if (status == B_OK) {
+		info->scheduler = new(std::nothrow) IOSchedulerSimple(
+			info->dma_resource);
+		status = info->scheduler == NULL ? B_NO_MEMORY
+			: info->scheduler->Init("apple_nvme");
+	}
+	if (status != B_OK) {
+		apple_nvme_uninit_device(info);
+		return status;
+	}
+	info->scheduler->SetCallback(do_io, info);
+	info->scheduler->SetDeviceCapacity(info->controller->BlockCount()
+		* info->controller->BlockSize());
+
+	*_cookie = info;
+	return B_OK;
+}
+
+
+static status_t
+apple_nvme_open(void* _info, const char* path, int openMode, void** _cookie)
+{
+	*_cookie = _info;
+	return B_OK;
+}
+
+
+static status_t
+apple_nvme_close(void* cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+apple_nvme_free(void* cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+apple_nvme_io(void* cookie, io_request* request)
+{
+	apple_nvme_info* info = (apple_nvme_info*)cookie;
+	AppleNVMe* controller = info->controller;
+
+	status_t status = B_OK;
+	off_t size = controller->BlockCount() * controller->BlockSize();
+	if (request->IsWrite() && !controller->IsWritable())
+		status = B_READ_ONLY_DEVICE;
+	else if (request->Offset() < 0 || request->Offset() > size
+		|| request->Length() > (generic_size_t)(size - request->Offset())) {
+		status = ERANGE;
+	}
+	if (status != B_OK) {
+		request->SetStatusAndNotify(status);
+		return status;
+	}
+	return info->scheduler->ScheduleRequest(request);
+}
+
+
+/*!	read() and write() end at the end of the disk, with what fits: the disk's
+	size is no multiple of the sizes programs read with.
+*/
+static status_t
+read_write(apple_nvme_info* info, bool write, off_t position, void* buffer,
+	size_t* _length)
+{
+	AppleNVMe* controller = info->controller;
+	size_t length = *_length;
+	*_length = 0;
+
+	if (write && !controller->IsWritable())
+		return B_READ_ONLY_DEVICE;
+	off_t size = controller->BlockCount() * controller->BlockSize();
+	if (position < 0 || position > size)
+		return B_BAD_VALUE;
+	if (length > (uint64)(size - position))
+		length = size - position;
+	if (length == 0)
+		return write ? B_DEVICE_FULL : B_OK;
+
+	IORequest request;
+	status_t status = request.Init(position, (addr_t)buffer, length, write, 0);
+	if (status != B_OK)
+		return status;
+	status = info->scheduler->ScheduleRequest(&request);
+	if (status != B_OK)
+		return status;
+	status = request.Wait(0, 0);
+	*_length = request.TransferredBytes();
+	return status;
+}
+
+
+static status_t
+apple_nvme_read(void* cookie, off_t position, void* buffer, size_t* _length)
+{
+	return read_write((apple_nvme_info*)cookie, false, position, buffer,
+		_length);
+}
+
+
+static status_t
+apple_nvme_write(void* cookie, off_t position, const void* buffer,
+	size_t* _length)
+{
+	return read_write((apple_nvme_info*)cookie, true, position, (void*)buffer,
+		_length);
+}
+
+
+static status_t
+apple_nvme_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
+{
+	apple_nvme_info* info = (apple_nvme_info*)cookie;
+	AppleNVMe* controller = info->controller;
+
+	switch (op) {
+		case B_GET_MEDIA_STATUS:
+		{
+			status_t mediaStatus = B_OK;
+			return user_memcpy(buffer, &mediaStatus, sizeof(status_t));
+		}
+
+		case B_GET_DEVICE_SIZE:
+		{
+			size_t size = controller->BlockCount() * controller->BlockSize();
+			return user_memcpy(buffer, &size, sizeof(size_t));
+		}
+
+		case B_GET_GEOMETRY:
+		{
+			if (buffer == NULL || length > sizeof(device_geometry))
+				return B_BAD_VALUE;
+
+			device_geometry geometry;
+			devfs_compute_geometry_size(&geometry, controller->BlockCount(),
+				controller->BlockSize());
+			geometry.bytes_per_physical_sector = controller->BlockSize();
+			geometry.device_type = B_DISK;
+			geometry.removable = false;
+			geometry.read_only = !controller->IsWritable();
+			geometry.write_once = false;
+			return user_memcpy(buffer, &geometry, length);
+		}
+
+		case B_GET_DEVICE_NAME:
+		{
+			status_t status = user_strlcpy((char*)buffer, controller->Model(),
+				length);
+			return status < B_OK ? status : B_OK;
+		}
+
+		case B_GET_DEVICE_SERIAL_NUMBER:
+		{
+			status_t status = user_strlcpy((char*)buffer, controller->Serial(),
+				length);
+			return status < B_OK ? status : B_OK;
+		}
+
+		case B_GET_ICON_NAME:
+			return user_strlcpy((char*)buffer, "devices/drive-harddisk",
+				B_FILE_NAME_LENGTH);
+
+		case B_GET_VECTOR_ICON:
+		{
+			device_icon iconData;
+			if (length != sizeof(device_icon))
+				return B_BAD_VALUE;
+			if (user_memcpy(&iconData, buffer, sizeof(device_icon)) != B_OK)
+				return B_BAD_ADDRESS;
+
+			if (iconData.icon_size >= (int32)sizeof(kDriveIcon)) {
+				// the pointer in the structure is the caller's as well
+				if (!IS_USER_ADDRESS(iconData.icon_data)
+					|| user_memcpy(iconData.icon_data, kDriveIcon,
+						sizeof(kDriveIcon)) != B_OK) {
+					return B_BAD_ADDRESS;
+				}
+			}
+
+			iconData.icon_size = sizeof(kDriveIcon);
+			return user_memcpy(buffer, &iconData, sizeof(device_icon));
+		}
+
+		case B_FLUSH_DRIVE_CACHE:
+			return controller->Flush();
+	}
+
+	return B_DEV_INVALID_IOCTL;
+}
+
+
+//	#pragma mark - driver module API
+
+
+static bool
+has_string(fdt_device_module_info* fdt, fdt_device* device,
+	const char* property, const char* value)
+{
+	int length;
+	const char* data = (const char*)fdt->get_prop(device, property, &length);
+	while (data != NULL && length > 0) {
+		const char* end = (const char*)memchr(data, 0, length);
+		if (end == NULL)
+			return false;
+		if (strcmp(data, value) == 0)
+			return true;
+		length -= end - data + 1;
+		data = end + 1;
+	}
+	return false;
+}
+
+
+static float
+apple_nvme_supports_device(device_node* parent)
+{
+	const char* bus;
+	if (sDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false)
+			!= B_OK || strcmp(bus, "fdt") != 0) {
+		return 0.0f;
+	}
+	fdt_device_module_info* fdt;
+	fdt_device* device;
+	if (sDeviceManager->get_driver(parent, (driver_module_info**)&fdt,
+			(void**)&device) != B_OK) {
+		return 0.0f;
+	}
+	if (!has_string(fdt, device, "compatible", "apple,nvme-ans2"))
+		return 0.0f;
+	if (fdt->get_prop(device, "status", NULL) != NULL
+		&& !has_string(fdt, device, "status", "okay")
+		&& !has_string(fdt, device, "status", "ok")) {
+		return 0.0f;
+	}
+	return 1.0f;
+}
+
+
+static status_t
+apple_nvme_register_device(device_node* parent)
+{
+	device_attr attrs[] = {
+		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE,
+			{ .string = "Apple NVMe (ANS)" } },
+		{ NULL }
+	};
+
+	return sDeviceManager->register_node(parent, APPLE_NVME_DRIVER_MODULE_NAME,
+		attrs, NULL, NULL);
+}
+
+
+static status_t
+apple_nvme_init_driver(device_node* node, void** _cookie)
+{
+	apple_nvme_info* info = (apple_nvme_info*)calloc(1,
+		sizeof(apple_nvme_info));
+	if (info == NULL)
+		return B_NO_MEMORY;
+	info->node = node;
+	*_cookie = info;
+	return B_OK;
+}
+
+
+static void
+apple_nvme_uninit_driver(void* cookie)
+{
+	apple_nvme_info* info = (apple_nvme_info*)cookie;
+	// uninit_device() is skipped if init_device() failed half way
+	apple_nvme_uninit_device(info);
+	free(info);
+}
+
+
+static status_t
+apple_nvme_register_child_devices(void* cookie)
+{
+	apple_nvme_info* info = (apple_nvme_info*)cookie;
+
+	int32 id = sDeviceManager->create_id(NVME_DISK_DEVICE_ID_GENERATOR);
+	if (id < 0)
+		return id;
+
+	char name[64];
+	snprintf(name, sizeof(name), "disk/nvme/%" B_PRId32 "/raw", id);
+
+	status_t status = sDeviceManager->publish_device(info->node, name,
+		APPLE_NVME_DEVICE_MODULE_NAME);
+	if (status != B_OK)
+		sDeviceManager->free_id(NVME_DISK_DEVICE_ID_GENERATOR, id);
+	return status;
+}
+
+
+module_dependency module_dependencies[] = {
+	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&sDeviceManager },
+	{ NULL }
+};
+
+struct device_module_info sAppleNVMeDevice = {
+	{
+		APPLE_NVME_DEVICE_MODULE_NAME,
+		0,
+		NULL
+	},
+
+	apple_nvme_init_device,
+	apple_nvme_uninit_device,
+	NULL,	// remove
+
+	apple_nvme_open,
+	apple_nvme_close,
+	apple_nvme_free,
+	apple_nvme_read,
+	apple_nvme_write,
+	apple_nvme_io,
+	apple_nvme_ioctl,
+
+	NULL,	// select
+	NULL,	// deselect
+};
+
+struct driver_module_info sAppleNVMeDriver = {
+	{
+		APPLE_NVME_DRIVER_MODULE_NAME,
+		0,
+		NULL
+	},
+
+	apple_nvme_supports_device,
+	apple_nvme_register_device,
+	apple_nvme_init_driver,
+	apple_nvme_uninit_driver,
+	apple_nvme_register_child_devices,
+	NULL,	// rescan
+	NULL,	// removed
+};
+
+module_info* modules[] = {
+	(module_info*)&sAppleNVMeDriver,
+	(module_info*)&sAppleNVMeDevice,
+	NULL
+};

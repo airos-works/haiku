@@ -42,6 +42,20 @@ memory is cleared at restart, and there is no camera on the screen. What it
 did is in the syslog on the stick: copy the stick back through Fedora and
 read it with `bfs_shell`.
 
+Things to know:
+
+- Nothing may be typed into the guest's serial port before the kernel is up:
+  U-Boot reads it too, and any character stops its autoboot ("Hit any key").
+  `run bootcmd` from that prompt took another path and crashed U-Boot. Wait
+  for the kernel's messages in `lab.sh log`, then use `lab.sh sh`.
+- A driver that is in the boot archive but not in the image on the stick
+  works, and leaves "failed to normalize path of module image" in the log.
+  Write the stick again when the list of boot modules changes.
+- The internal disk is the owner's. Linux is the reference for what is on
+  it: `sudo dd if=/dev/nvme0n1 bs=4096 skip=... count=... | sha256sum` there
+  and `dd if=/dev/disk/nvme/0/raw ...` under air/OS. Compare ranges outside
+  the partitions Fedora has mounted (those change while it runs).
+
 ## Setting it up
 
 `/mnt/Documents/AppleSiliconLab.txt` is what the owner did: macOS settings,
