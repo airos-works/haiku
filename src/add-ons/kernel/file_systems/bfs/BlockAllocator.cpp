@@ -1556,14 +1556,23 @@ BlockAllocator::Trim(uint64 offset, uint64 size, uint64& trimmedSize)
 	trimData->range_count = 0;
 	trimmedSize = 0;
 
+	// The bitmap's last block has bits beyond the volume's end. They are no
+	// blocks: on a volume grown into its partition they made a free run that
+	// started at the partition's end, which devfs refuses (B_BAD_VALUE), so
+	// the whole trim failed.
+	const uint64 numBlocks = fVolume->NumBlocks();
+
 	AllocationBlock cached(fVolume);
-	for (int32 groupIndex = 0; groupIndex <= lastGroup; groupIndex++) {
+	for (int32 groupIndex = 0; groupIndex <= lastGroup
+			&& currentBlock < numBlocks; groupIndex++) {
 		AllocationGroup& group = fGroups[groupIndex];
 
-		for (uint32 block = firstBlock; block < group.NumBitmapBlocks(); block++) {
+		for (uint32 block = firstBlock; block < group.NumBitmapBlocks()
+				&& currentBlock < numBlocks; block++) {
 			cached.SetTo(group, block);
 
-			for (uint32 i = firstBit; i < cached.NumBlockBits(); i++) {
+			for (uint32 i = firstBit; i < cached.NumBlockBits()
+					&& currentBlock < numBlocks; i++) {
 				if (cached.IsUsed(i)) {
 					// Block is in use
 					if (freeLength > 0) {
