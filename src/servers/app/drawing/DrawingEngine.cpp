@@ -1797,6 +1797,13 @@ DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds)
 		? fGraphicsCard->DrawingBuffer() : fGraphicsCard->FrontBuffer();
 	if (buffer == NULL)
 		return B_ERROR;
+	// A frame buffer of 10 bits per channel (B_RGB30) is nothing a bitmap
+	// can import. The drawing buffer has the same desktop in 32 bits.
+	if (scale == 1 && buffer->ColorSpace() == B_RGB30
+		&& fGraphicsCard->DrawingBuffer() != NULL
+		&& fGraphicsCard->DrawingBuffer()->ColorSpace() != B_RGB30) {
+		buffer = fGraphicsCard->DrawingBuffer();
+	}
 
 	if (scale != 1) {
 		// The screen has more pixels than the caller's bitmap: average each

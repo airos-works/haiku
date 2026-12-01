@@ -50,6 +50,11 @@ struct vesa_shared_info {
 
 	char			name[32];
 	uint32			vram_size;
+
+	// The panel's size where the platform knows it without an EDID (the
+	// frame buffer driver: a device tree's panel node); 0 if not.
+	uint32			panel_width_mm;
+	uint32			panel_height_mm;
 };
 
 //----------------- ioctl() interface ----------------

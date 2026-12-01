@@ -80,8 +80,10 @@ the lab `write_first_block` / `write_last_block` with the partition's blocks.
   source it was: the handler asks each. Vector 32 + n is AIC input n, the way
   the FDT bus manager decodes the three-cell specifiers.
 - **No PSCI.** The CPUs were started by m1n1 and wait in a spin table, which
-  the loader already knew. Restart is the watchdog running out. Switching off
-  needs the system management controller (no driver yet).
+  the loader already knew. Restart and power off are the system management
+  controller's: its module gives the kernel both as "platform hooks"
+  (`arch_platform_hooks.h`). The watchdog running out restarts the machine
+  too, which is what the kernel debugger uses.
 - **The watchdog is running.** U-Boot arms it with 60 seconds and leaves it.
   The kernel stops it early in the boot.
 - **All memory is above 4 GB** (it starts at 0x8_0000_0000). A request for
@@ -123,8 +125,21 @@ the lab `write_first_block` / `write_last_block` with the partition's blocks.
   before it trains port 0, so `apple_smc` is a boot module.
 - **The frame buffer has 10 bits per channel** (x2r10g10b10), 4480x2520 on the
   iMac. Loader, kernel console, frame buffer driver and app_server take it.
-- **No clock.** The real time clock is behind the system management
-  controller; the system starts in 1970.
+- **The frame buffer has no EDID**, so nothing says how large a pixel is,
+  and the iMac's are small (218 per inch). The device tree does: the
+  "simple-framebuffer" node names its panel, and the panel node has
+  "width-mm" and "height-mm". The kernel passes them on as a boot item, the
+  frame buffer driver and its accelerant as the monitor's size, and the
+  app_server starts such a display at 200 %, as it does a 4K monitor whose
+  EDID says the same. Nothing in that is Apple's: any device tree with a
+  panel node gets it.
+- **The clock is a counter and an offset.** The system management controller
+  counts (key "CLKM": 48 bits at 32768 Hz, not settable); the power management
+  chip keeps the offset that makes a time of it, with the other bytes that
+  outlive a power cut. That chip is on an SPMI bus of its own, and the device
+  tree names each of its registers as an "nvmem cell". `apple_smc` reads both
+  when it loads (the PCIe bridge loads it before the boot volume is mounted;
+  the kernel does otherwise) and sets the system time. The clock keeps UTC.
 
 ## Things that were not obvious
 
@@ -203,3 +218,24 @@ the lab `write_first_block` / `write_last_block` with the partition's blocks.
   list of boot modules too, not only in the boot archive: the first
   standalone boot had no Wi-Fi because `apple_smc` was not ("Search for
   generic/apple_smc/v1 failed").
+- Power off is three steps: the warning ("offw" to the SMC key "MBSE"), the
+  shutdown flag in the power management chip, then "off1". Without the flag
+  "off1" restarts the machine. A Mac that was switched off this way stays off
+  when power is cut and restored: only one that was running starts again.
+- The power management chip also has the stage the boot reached and two
+  counters of failed boots, for Apple's boot loader. Linux and OpenBSD clear
+  the counters and set the stage to "kernel started" (0x30; m1n1 leaves
+  0x2f); `apple_smc` does the same, and sets 0 before a restart or power off.
+- The kernel writes the time it has just read back to the hardware clock, in
+  whole seconds. Written as a new offset, the clock would lose half a second
+  at every boot: a clock that is right to the second is left alone.
+- The Time preferences take the hardware clock for local time unless told
+  otherwise. On these machines it is UTC, and one offset shared with macOS
+  and Linux: images get `RTC_time_settings` saying so
+  (`tools/apple-silicon/UserBuildConfig`).
+- A screen of 10 bits per channel is `B_RGB30`, which no bitmap code
+  converts: screenshots failed with "Invalid Argument". The app_server now
+  reads its 32 bit drawing buffer for them, and `BScreen::GetBitmap()` makes
+  a 32 bit bitmap.
+- The SMC lists a sensor in the device tree that this Mac does not have
+  (`PMVR`): a missing key is normal.

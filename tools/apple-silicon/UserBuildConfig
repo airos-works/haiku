@@ -31,6 +31,13 @@ DeferredSubInclude HAIKU_TOP tools apple-silicon ;
 
 rule UserBuildConfigRulePreImage
 {
+	# The clock of these machines keeps UTC, as macOS and Linux expect of
+	# it (it is one offset in the power management chip that all of them
+	# share). The default of the Time preferences is local time.
+	local rtcSettings = <apple>RTC_time_settings ;
+	SEARCH on $(rtcSettings) = [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+	AddFilesToHaikuImage home config settings : $(rtcSettings) ;
+
 	if $(APPLE_LAB_IMAGE) = 1 {
 		AddDriversToHaikuImage misc : <driver>debug_serial ;
 		AddFilesToHaikuImage home config non-packaged bin
@@ -72,6 +79,24 @@ rule UserBuildConfigRulePreImage
 		}
 		if $(APPLE_LAB_NET_DRIVERS) {
 			AddDriversToHaikuImage net : $(APPLE_LAB_NET_DRIVERS) ;
+		}
+
+		# What makes a lab machine reachable over its Wi-Fi without anyone
+		# at it: the saved network net_server joins at its start, and
+		# mcp_server's settings with the service on and the lab's token.
+		# tools/apple-silicon/lab-overlay.py makes both from files a lab
+		# keeps outside the tree. Credentials: lab images only.
+		if $(APPLE_LAB_WIRELESS_NETWORKS) {
+			local networks = <apple-lab>$(APPLE_LAB_WIRELESS_NETWORKS:BS) ;
+			SEARCH on $(networks) = $(APPLE_LAB_WIRELESS_NETWORKS:D) ;
+			AddFilesToHaikuImage system settings network
+				: $(networks) : wireless_networks ;
+		}
+		if $(APPLE_LAB_MCP_SETTINGS) {
+			local mcpSettings = <apple-lab>$(APPLE_LAB_MCP_SETTINGS:BS) ;
+			SEARCH on $(mcpSettings) = $(APPLE_LAB_MCP_SETTINGS:D) ;
+			AddFilesToHaikuImage home config settings mcp_server
+				: $(mcpSettings) : settings ;
 		}
 
 		# A script the image runs once at its first boot (UserBootscript):

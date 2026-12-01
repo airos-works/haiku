@@ -346,7 +346,12 @@ BPrivateScreen::GetBitmap(BBitmap**_bitmap, bool drawCursor, BRect* bounds)
 	else
 		rect = Frame();
 
-	BBitmap* bitmap = new (std::nothrow) BBitmap(rect, ColorSpace());
+	// A screen of 10 bits per channel is read as one of 8: nothing that
+	// takes a bitmap (translators, BBitmap::ImportBits()) knows B_RGB30.
+	color_space space = ColorSpace();
+	if (space == B_RGB30)
+		space = B_RGB32;
+	BBitmap* bitmap = new (std::nothrow) BBitmap(rect, space);
 	if (bitmap == NULL)
 		return B_NO_MEMORY;
 
