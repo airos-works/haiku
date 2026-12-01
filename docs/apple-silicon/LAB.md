@@ -171,6 +171,7 @@ and so has none of this:
 | a run-once script (`APPLE_LAB_RUN_ONCE`) | lab only |
 | keys that may log in over ssh (`APPLE_LAB_SSH_AUTHORIZED_KEYS`) | a login for whoever holds the lab's key |
 | the Bluetooth stack outside the package and the `bcm4377` settings (`APPLE_LAB_BLUETOOTH`) | switches on a driver that has not been run on hardware |
+| the `apple_audio` settings (`APPLE_LAB_AUDIO`) | switches on a driver that has not been run on hardware |
 
 The lab's image files (`build/airos-apple-minimum.image`,
 `build-airos/airos-apple.image`, the stick, the SSD's partition) therefore never leave the lab, and nothing under `state/`
@@ -870,6 +871,169 @@ As a hypervisor guest first.
     n's idle thread is thread n + 1 (checked by name when the module loads;
     a CPU for which it does not hold always counts as busy). A cluster
     stays fast for up to 200 ms after its last core went idle.
+
+## Headphone jack
+
+`src/add-ons/kernel/drivers/audio/apple` is the driver of the jack (the
+only sound output of this Mac that needs nothing but the SoC and one
+codec). **It has never run.** Four pieces, each after its references:
+
+- the I2S controller (`mca.cpp`, "apple,mca": cluster 2 of 6, the jack's
+  port) and its clock (a channel of the NCO, from the 900 MHz reference):
+  OpenBSD's `aplmca.c`/`aplnco.c`, m1n1's `hw/mca.py`/`hw/nco.py`; the frame
+  is Linux' for this link (I2S, the codec a clock follower, 64 bit clocks a
+  frame, slots of 32 bits);
+- the audio DMA controller (`admac.cpp`, "apple,admac": channel 8 out,
+  channel 9 in), behind stream 2 of the SIO DART, which it translates
+  (or bypasses, if that DART is busy): OpenBSD's `apldma.c`, m1n1's
+  `hw/admac.py`;
+- the codec (`cs42l83.cpp`, a CS42L83 on I2C bus 1 at 0x48, the CS42L42's
+  register map): the CS42L42 data sheet's registers and PLL table, m1n1's
+  `experiments/audio_capture.py` for this codec on M1 machines (its reset
+  line, the microphone's settings);
+- the way through the device tree (`audio_tree.cpp`), which a host test
+  checks, also on the lab Mac's real tree:
+
+	src/add-ons/kernel/drivers/audio/apple/test/run.sh state/ref/fedora-7.2.12.dtb
+
+  `codec@48: "iMac J457", link "Headphone Jack" (1 of 1), i2s@238400000
+  cluster 2 of 6, dma-controller@238200000 channels 8 and 9 of 24,
+  interrupt output 1 (AIC 626), iommu@235004000 stream 2,
+  clock-controller@23b044000 channel 2 of 5 from 900000000 Hz, tip sense
+  inverted`.
+
+What Linux' drivers (GPL) were read for, not copied from: the order the
+hardware wants (the NCO before the cluster's power domain, which is
+clocked from it; a serializer reset with its sync parked before its DMA
+starts, and 100 µs after; the codec's PLL only while its amplifier or ADC
+is powered; the codec onto the bit clock only once that runs, and back to
+its oscillator before it stops).
+
+**The speakers: never.** Their SSM3515 amplifiers can destroy them without
+a model of the voice coils' temperature (Linux leaves them off on this
+Mac too, see `state/remaining-hardware.md` 9). The driver binds only to the
+"cirrus,cs42l83" I2C device, writes to no other, and refuses a device tree
+in which the jack's I2S cluster also appears in another link of the sound
+node (the host test has such trees).
+
+It is in every arm64 image and does nothing unless
+`/boot/home/config/settings/kernel/drivers/apple_audio` says `enable true`;
+the I2C driver has to be on too (`apple_i2c`, its own `enable true`). The
+media server, which plays through it, is in the full image only:
+
+	enable true
+	trace true             # every codec register written, every start and stop
+	interrupt false        # the jack looked at every poll_interval ms only
+	poll_interval 2000
+	volume -30             # the headphones' volume at the start, dB (0 to -62)
+	capture true           # the headset microphone as an input
+	headset omtp           # its plug, if not Apple's (ctia)
+
+`APPLE_LAB_AUDIO = 1 ;` (with `APPLE_LAB_I2C = 1 ;`) gives a lab image
+`tools/apple-silicon/apple_audio.settings`: the first three lines and
+`volume -30`. It publishes `/dev/audio/hmulti/apple/0`, "Headphones": 48
+kHz, two channels, 24 bits in 32 bit words, volume (0 to -62 dB) and mute
+in the mixer; with capture, two input channels (the microphone on both) and
+its gain (-12 to +32 dB).
+
+### Test steps
+
+As a hypervisor guest first. The full image, because of the media server:
+
+	# UserBuildConfig: APPLE_LAB_I2C = 1 ; APPLE_LAB_AUDIO = 1 ;
+	jam -q @apple-airos build         # in m1imac/build-airos
+	(the image to the stick or the SSD as LAB.md's "The full image" says)
+	tools/lab.sh run
+	tools/lab.sh log 'apple_audio|apple dart|apple pmgr|apple_i2c'
+
+1. **It attaches, nothing plays.** Expected, in order: `apple_audio:
+   codec@48: "iMac J457", link "Headphone Jack": I2S cluster 2, DMA
+   channels 8 and 9, clock 2 from 900000000 Hz`; `cluster 2: clock status
+   ..., NCO channel 2: control ...` (what Apple's boot loader left: logged
+   before anything is written); `DMA controller: channels 8 (out) and 9
+   (in), interrupt output 1 on vector 658, FIFO memory N and M bytes,
+   translated by its IOMMU` (or "IOMMU bypassed": then the DART was busy,
+   which is a finding); `codec: CS42L83 revision 0x.., the headphone jack
+   is empty` (or "in use"). No `FAULT` of the DART, no SError. A line
+   `not used: ...` says what was missing; then nothing was written.
+   `lab.sh sh 'ls -l /dev/audio/hmulti/apple'`. Linux for comparison:
+   `lab.sh fed 'cat /proc/asound/cards; amixer -c 0 contents | head -40'`.
+2. **The jack** (someone at the Mac, or `trace` and a look later): plug
+   headphones in and out: `headphone jack: something plugged in` and
+   `... empty` within the debounce (about a second). Then with the
+   interrupt (comment `interrupt false` out, restart): the same, and no
+   `Disabling unhandled io interrupt`.
+3. **Playback** (someone with headphones on, the volume low):
+
+	tools/lab.sh sh 'desklink --audio-devices'        # the node of "Headphones"
+	tools/lab.sh sh 'desklink --audio-output=<node>'
+	tools/lab.sh sh 'beep'
+	# a music file copied over (scp: the full image has OpenSSH):
+	tools/lab.sh sh '/boot/system/apps/MediaPlayer /boot/home/test.wav &'
+
+   `trace` shows `clocks: NCO divider ..., increments 2880000 and -192000
+   (3072000 Hz)`, `codec: started from the bit clock (PLL locked)`,
+   `started: 1024 frames a buffer`, and no `no buffer finished for 0.5 s`.
+   Listen for: the right pitch (wrong: the clock), left and right the
+   right way round (a file with sound on the left only), no crackle (the
+   buffers' memory type, the DMA), no click at start and stop. The mixer
+   (Media preferences, or the Deskbar's volume) changes the volume in 1 dB
+   steps; mute mutes. Pull the plug while it plays: nothing breaks.
+4. **Capture** (`capture true`, a headset with a microphone): the input
+   "Headphones" in Media preferences, its level meter moves when one
+   speaks; record with SoundRecorder and play it back.
+   `headset omtp` if the level stays at nothing (a plug of the other kind).
+
+### Assumed, not verified
+
+1. **The clock.** The NCO's arithmetic is OpenBSD's and m1n1's (the host
+   test checks that 3.072 MHz comes back from its own setting); the
+   reference clock is 900 MHz ("clock-ref-nco"); the bit clock is the
+   NCO's output divided by one (`MCLK_CONF` 1).
+2. **The frame.** The cluster's frame sync is high for the first 32 bit
+   clocks and low for the next 32, the transmitter changes data with the
+   polarity bit clear and one bit clock after the edge (Linux' "I2S,
+   inverted bit clock and frame" for this link, which it states as the
+   only one this controller does as a clock provider). The codec takes the
+   same with its frame sync and clock polarity inverted, 50/50 frames, a
+   delay of one bit clock, the left sample in the low half (its sense). A
+   swapped left and right means the codec's channel positions; noise means
+   the bit clock polarity.
+3. **The DMA adapter** gets "pad 0" (the Media Kit's 32 bit samples go out
+   whole, the codec takes the upper 24) and two channels; Linux writes the
+   same fields with the pad of its own formats. 16 bit samples are not
+   offered: OpenBSD and Linux disagree on how they go.
+4. **The DMA controller**: a share of the FIFO memory (the first 2 KiB
+   block of each direction) is given to the channel, as Linux does (OpenBSD
+   does not, and plays); frames of two words; FIFO limits as both
+   references set them. Two descriptors are queued at a time, one for each
+   buffer; every finished one interrupts.
+5. **Memory**: the buffers are write-combining (uncached) for the CPU, as
+   Linux has them, so nothing depends on whether the controller's reads
+   see the CPU's caches. The DART translates the stream (it is reset when
+   the driver starts: nothing else in air/OS uses the SIO DART, and m1n1
+   and macOS's boot loader leave it alone, assumed).
+6. **The reset and power.** The audio block's power domain ("audio_p",
+   the MCA's first) is reset once at the start, which also resets the DMA
+   controller (both name it); the cluster's domain comes up only after its
+   NCO channel runs.
+7. **The codec's reset line** (pin 11 of `pinctrl@23d1f0000`) runs the codec
+   when high and holds it in reset when low: the binding's flag says active
+   high and m1n1 writes 0, then 1. Its identity: 0x42, 0xa8, 0x3x in the
+   three ID registers.
+8. **The codec's PLL** for a 3.072 MHz bit clock: the data sheet's table
+   (×62.5, ÷16: 12 MHz internal), locked within 10 ms; the sample rate
+   converters set for rates up to 48 kHz.
+9. **The tip sense**: inverted as "cirrus,ts-inv" says; the plug status
+   register's bits 2 and 3 both set is "plugged", neither is "empty". Its
+   interrupt pin (183 of `pinctrl@23c100000`, low while an event waits) is
+   in group 0, which the USB-C port controllers' pin shares; each handler
+   asks for its own pin.
+10. **The microphone** (with `capture true` only): the switches of a CTIA
+    plug (Apple's) or OMTP, the headset bias and its short-circuit sense,
+    the ADC on both slots, as m1n1's recording does; the receiver is
+    serializer A of the cluster (m1n1 records with it; Linux uses B).
+    No headset type detection, no buttons.
 
 ## The install on the internal SSD
 

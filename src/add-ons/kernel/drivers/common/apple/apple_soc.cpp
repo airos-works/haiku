@@ -278,6 +278,28 @@ apple_pmgr_power_on(int node, const char* name)
 
 
 status_t
+apple_pmgr_power_on_index(int node, int index, const char* name)
+{
+	if (gFDT == NULL || node < 0 || index < 0)
+		return B_BAD_VALUE;
+	int length;
+	const fdt32_t* domains = (const fdt32_t*)fdt_getprop(gFDT, node,
+		"power-domains", &length);
+	if (domains == NULL || index >= length / 4)
+		return B_ENTRY_NOT_FOUND;
+
+	int domain = fdt_node_offset_by_phandle(gFDT,
+		fdt32_to_cpu(domains[index]));
+	status_t status = domain < 0 ? B_BAD_DATA : pmgr_domain_on(domain, 0);
+	if (status != B_OK) {
+		dprintf("apple pmgr: %s: power domain %d of %d: %s\n", name, index,
+			length / 4, strerror(status));
+	}
+	return status;
+}
+
+
+status_t
 apple_pmgr_reset(int node, const char* name)
 {
 	if (gFDT == NULL || node < 0)

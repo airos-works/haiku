@@ -195,6 +195,17 @@ rule UserBuildConfigRulePreImage
 			AddFilesToHaikuImage home config settings kernel drivers
 				: $(typecSettings) : apple_cd321x ;
 		}
+		# The headphone jack's driver (apple_audio; needs APPLE_LAB_I2C),
+		# which no one has run on hardware yet and which does nothing
+		# without its settings file. It needs the media server, which only
+		# the full image (@apple-airos) has. Never the speakers.
+		if $(APPLE_LAB_AUDIO) = 1 {
+			local audioSettings = <apple-lab>apple_audio.settings ;
+			SEARCH on $(audioSettings)
+				= [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+			AddFilesToHaikuImage home config settings kernel drivers
+				: $(audioSettings) : apple_audio ;
+		}
 		if $(APPLE_LAB_USB_HOTPLUG) = 1 {
 			local hotplugSettings = <apple-lab>xhci-hotplug.settings ;
 			SEARCH on $(hotplugSettings)

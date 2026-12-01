@@ -1,0 +1,15 @@
+# Lab image for Apple Silicon (APPLE_LAB_AUDIO = 1): lets the driver of the
+# Mac's headphone jack attach. It has not been run on hardware yet and does
+# nothing without this file (docs/apple-silicon/LAB.md). Needs the I2C driver
+# (APPLE_LAB_I2C = 1). It never drives the speakers.
+enable true
+trace true
+# First try: the jack looked at every two seconds, its interrupt not used.
+# Then comment this out.
+interrupt false
+#poll_interval 2000
+# the headphones' volume at the start, dB (0 to -62)
+volume -30
+# the headset's microphone as an input (after playback works):
+#capture true
+#headset ctia
