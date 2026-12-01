@@ -13,10 +13,13 @@ extern "C" {
 
 #include <arch/cpu.h>
 #include <arch/arm64/arch_cpu_type.h>
+#include <arch/arm64/arch_platform_hooks.h>
 #include <arch/arm64/cache_line_size.h>
 #include <boot/kernel_args.h>
 #include <commpage.h>
+#include <debug.h>
 #include <elf.h>
+#include <interrupts.h>
 #include <vm/vm.h>
 
 
@@ -543,6 +546,18 @@ status_t
 arch_cpu_init_post_modules(kernel_args *args)
 {
 	arm64_cpu_idle_init();
+
+	// On Apple Silicon the clock and the power switch are the system
+	// management controller's. Its module registers both when it is
+	// loaded, which a driver may have done already (the PCIe bridge).
+	if (sAppleWatchdog != NULL && arm64_get_platform_hooks() == NULL) {
+		module_info* module;
+		status_t status = get_module("generic/apple_smc/v1", &module);
+		if (status != B_OK) {
+			dprintf("no system management controller module (%s): no clock, "
+				"no power off\n", strerror(status));
+		}
+	}
 	return B_OK;
 }
 
@@ -550,9 +565,19 @@ arch_cpu_init_post_modules(kernel_args *args)
 status_t
 arch_cpu_shutdown(bool reboot)
 {
+	// A platform driver's way first (Apple's system management controller).
+	// It sleeps and takes locks: not from the kernel debugger.
+	const arm64_platform_hooks* hooks = arm64_get_platform_hooks();
+	if (sPsciConduit == ARM64_PSCI_NONE && hooks != NULL
+		&& hooks->shutdown != NULL && are_interrupts_enabled()
+		&& !debug_debugger_running()) {
+		status_t status = hooks->shutdown(reboot);
+		dprintf("the platform's %s did not happen: %s\n",
+			reboot ? "restart" : "power off", strerror(status));
+	}
+
 	if (sPsciConduit == ARM64_PSCI_NONE && sAppleWatchdog != NULL) {
-		// Switching off needs the system management controller, which has
-		// no driver yet.
+		// Switching off is the system management controller's alone.
 		if (!reboot)
 			return B_NOT_SUPPORTED;
 

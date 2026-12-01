@@ -18,6 +18,22 @@
 	Nothing here takes an interrupt: a command is sent and the mailbox polled
 	until its answer is there. The controller also sends notifications of its
 	own (power button, lid); they are dropped.
+
+	The controller is also the machine's clock and its power switch, which
+	the kernel gets as its platform hooks (arch_platform_hooks.h):
+
+	- The clock is the key "CLKM", a counter of 48 bits that runs at 32768 Hz
+	  and cannot be set. What makes a time of it is an offset the power
+	  management chip keeps (the cell "rtc_offset" of the node "rtc", see
+	  apple_spmi.h): time = (counter + offset) / 32768, seconds since 1970,
+	  UTC. Setting the clock writes a new offset. macOS and Linux read the
+	  same two values.
+	- Switching off and restarting is the key "MBSE": a warning first ("offw"
+	  or "rest"), then "off1" or "phra". "off1" alone restarts the machine:
+	  it stays off only if the chip's "shutdown_flag" was set before. The
+	  chip also has the stage the boot has reached and two counters of
+	  failed boots, which Apple's boot loader looks at; a system clears the
+	  counters and says that it runs, as Linux and OpenBSD do.
 */
 
 
@@ -36,8 +52,11 @@ extern "C" {
 #include <libfdt.h>
 }
 
+#include <arch/arm64/arch_platform_hooks.h>
+
 #include "apple_rtkit.h"
 #include "apple_soc.h"
+#include "apple_spmi.h"
 
 
 #define TRACE_ALWAYS(x...)	dprintf("apple_smc: " x)
@@ -74,6 +93,23 @@ extern void* gFDT;
 // a GPIO is a key "gP" plus its number in two hexadecimal digits
 #define SMC_GPIO_OUTPUT			(1u << 24)
 
+// the clock: a counter of 48 bits at 32768 Hz
+#define SMC_KEY_CLOCK			APPLE_SMC_KEY('C', 'L', 'K', 'M')
+#define SMC_CLOCK_LENGTH		6
+#define SMC_CLOCK_MASK			((1ull << 48) - 1)
+#define SMC_CLOCK_SHIFT			15
+
+// power: what is written to the key "MBSE"
+#define SMC_KEY_POWER			APPLE_SMC_KEY('M', 'B', 'S', 'E')
+#define SMC_POWER_OFF_WARNING	APPLE_SMC_KEY('o', 'f', 'f', 'w')
+#define SMC_POWER_OFF			APPLE_SMC_KEY('o', 'f', 'f', '1')
+#define SMC_RESTART_WARNING		APPLE_SMC_KEY('r', 'e', 's', 't')
+#define SMC_RESTART				APPLE_SMC_KEY('p', 'h', 'r', 'a')
+
+// the boot stage cell of the power management chip
+#define BOOT_STAGE_SHUTDOWN			0x00
+#define BOOT_STAGE_KERNEL_STARTED	0x30
+
 
 static mutex sLock = MUTEX_INITIALIZER("apple smc");
 static AppleRTKit* sRTKit;
@@ -85,6 +121,9 @@ static bool sAnswered;
 static uint64 sAnswer;
 static uint32 sWaitingFor;
 static uint32 sNotifications;
+static int sRtcNode = -1;
+static int sRebootNode = -1;
+static arm64_platform_hooks sPlatformHooks;
 
 
 static void
@@ -315,16 +354,261 @@ smc_set_gpio(uint32 pin, bool high)
 }
 
 
+//	#pragma mark - clock
+
+
+static uint64
+get_le48(const uint8* data)
+{
+	uint64 value = 0;
+	for (int i = SMC_CLOCK_LENGTH - 1; i >= 0; i--)
+		value = value << 8 | data[i];
+	return value;
+}
+
+
+static status_t
+smc_clock_counter(uint64* _counter)
+{
+	uint8 data[SMC_CLOCK_LENGTH];
+	size_t length = 0;
+	status_t status = smc_read_key(SMC_KEY_CLOCK, data, sizeof(data),
+		&length);
+	if (status != B_OK)
+		return status;
+	if (length != sizeof(data))
+		return B_BAD_DATA;
+	*_counter = get_le48(data);
+	return B_OK;
+}
+
+
+static status_t
+smc_get_clock(uint64* _seconds)
+{
+	uint8 data[SMC_CLOCK_LENGTH];
+	status_t status = apple_nvmem_read(sRtcNode, "rtc_offset", data,
+		sizeof(data));
+	if (status != B_OK)
+		return status;
+	uint64 counter;
+	status = smc_clock_counter(&counter);
+	if (status != B_OK)
+		return status;
+	*_seconds = ((counter + get_le48(data)) & SMC_CLOCK_MASK)
+		>> SMC_CLOCK_SHIFT;
+	return B_OK;
+}
+
+
+static status_t
+smc_set_clock(uint64 seconds)
+{
+	// The kernel writes back what it has just read, and it has no fractions
+	// of a second: a clock that is right already is left alone, or it would
+	// lose half a second at every boot.
+	uint64 current;
+	status_t status = smc_get_clock(&current);
+	if (status == B_OK && current + 1 >= seconds && seconds + 1 >= current)
+		return B_OK;
+
+	uint64 counter;
+	status = smc_clock_counter(&counter);
+	if (status != B_OK)
+		return status;
+	uint64 offset = ((seconds << SMC_CLOCK_SHIFT) - counter) & SMC_CLOCK_MASK;
+	uint8 data[SMC_CLOCK_LENGTH];
+	for (int i = 0; i < SMC_CLOCK_LENGTH; i++)
+		data[i] = offset >> (8 * i);
+	status = apple_nvmem_write(sRtcNode, "rtc_offset", data, sizeof(data));
+	TRACE_ALWAYS("clock set to %" B_PRIu64 " s (was %" B_PRIu64 "): %s\n",
+		seconds, current, strerror(status));
+	return status;
+}
+
+
+//	#pragma mark - power
+
+
+static status_t
+smc_shutdown(bool reboot)
+{
+	TRACE_ALWAYS("%s\n", reboot ? "restart" : "power off");
+
+	uint32 value = reboot ? SMC_RESTART_WARNING : SMC_POWER_OFF_WARNING;
+	status_t status = smc_write_key(SMC_KEY_POWER, &value, sizeof(value));
+	if (status != B_OK)
+		TRACE_ALWAYS("the warning was not taken: %s\n", strerror(status));
+
+	// a clean end, for Apple's boot loader
+	uint8 stage = BOOT_STAGE_SHUTDOWN;
+	apple_nvmem_write(sRebootNode, "boot_stage", &stage, sizeof(stage));
+	// and whether the machine is to stay off
+	uint8 flag = reboot ? 0 : 1;
+	status = apple_nvmem_write(sRebootNode, "shutdown_flag", &flag,
+		sizeof(flag));
+	if (status != B_OK) {
+		TRACE_ALWAYS("shutdown flag not written: %s\n", strerror(status));
+		if (!reboot) {
+			// the machine would come straight back
+			return status;
+		}
+	}
+
+	value = reboot ? SMC_RESTART : SMC_POWER_OFF;
+	status = smc_write_key(SMC_KEY_POWER, &value, sizeof(value));
+	if (status != B_OK && status != B_TIMED_OUT)
+		return status;
+	// the controller takes a moment
+	snooze(5000000);
+	return B_ERROR;
+}
+
+
+//	#pragma mark - sensors
+
+
+/*!	An IEEE 754 single as thousandths, without floating point. */
+static int64
+float_to_milli(uint32 bits)
+{
+	int exponent = (int)((bits >> 23) & 0xff) - 127;
+	if (exponent < -20)
+		return 0;
+	if (exponent > 30)
+		exponent = 30;
+	int64 mantissa = (int64)((bits & 0x7fffff) | 0x800000) * 1000;
+	int64 value = exponent < 23 ? mantissa >> (23 - exponent)
+		: mantissa << (exponent - 23);
+	return (bits >> 31) != 0 ? -value : value;
+}
+
+
+/*!	Logs what the device tree lists of the controller's sensors (the node
+	"hwmon": power, temperature, voltage, current; each a key of the type
+	"flt "). Nothing reads them regularly yet.
+*/
+static void
+smc_log_sensors(int smcNode)
+{
+	int hwmon = fdt_subnode_offset(gFDT, smcNode, "hwmon");
+	if (hwmon < 0)
+		return;
+	int sensor;
+	fdt_for_each_subnode(sensor, gFDT, hwmon) {
+		int length;
+		const char* key = (const char*)fdt_getprop(gFDT, sensor,
+			"apple,key-id", &length);
+		if (key == NULL || length < 5)
+			continue;
+		const char* label = (const char*)fdt_getprop(gFDT, sensor, "label",
+			&length);
+		const char* name = fdt_get_name(gFDT, sensor, NULL);
+		const char* unit = "";
+		if (name != NULL) {
+			if (strncmp(name, "power-", 6) == 0)
+				unit = "W";
+			else if (strncmp(name, "temperature-", 12) == 0)
+				unit = "\xc2\xb0""C";
+			else if (strncmp(name, "voltage-", 8) == 0)
+				unit = "V";
+			else if (strncmp(name, "current-", 8) == 0)
+				unit = "A";
+		}
+
+		uint32 bits = 0;
+		size_t size = 0;
+		status_t status = smc_read_key(APPLE_SMC_KEY(key[0], key[1], key[2],
+			key[3]), &bits, sizeof(bits), &size);
+		if (status != B_OK || size != sizeof(bits)) {
+			TRACE_ALWAYS("sensor %.4s (%s): %s\n", key,
+				label != NULL ? label : "?", strerror(status));
+			continue;
+		}
+		int64 milli = float_to_milli(bits);
+		TRACE_ALWAYS("sensor %.4s (%s): %s%" B_PRId64 ".%03" B_PRId64
+			" %s\n", key, label != NULL ? label : "?", milli < 0 ? "-" : "",
+			(milli < 0 ? -milli : milli) / 1000,
+			(milli < 0 ? -milli : milli) % 1000, unit);
+	}
+}
+
+
+//	#pragma mark - module
+
+
+/*!	Starts the controller and gives the kernel its clock and its power
+	switch. Without the controller the module still loads: its callers get
+	the error then.
+*/
+static void
+smc_register_platform()
+{
+	MutexLocker locker(sLock);
+	status_t status = smc_ensure_init();
+	locker.Unlock();
+	if (status != B_OK) {
+		TRACE_ALWAYS("not started: %s\n", strerror(status));
+		return;
+	}
+
+	int node = fdt_node_offset_by_compatible(gFDT, -1, "apple,smc");
+	sRtcNode = fdt_subnode_offset(gFDT, node, "rtc");
+	sRebootNode = fdt_subnode_offset(gFDT, node, "reboot");
+
+	if (sRebootNode >= 0) {
+		// Apple's boot loader counts boots that did not get this far
+		uint8 errors = 0, panics = 0;
+		if (apple_nvmem_read(sRebootNode, "boot_error_count", &errors, 1)
+				== B_OK
+			&& apple_nvmem_read(sRebootNode, "panic_count", &panics, 1)
+				== B_OK
+			&& (errors != 0 || panics != 0)) {
+			TRACE_ALWAYS("%u boot errors and %u panics were counted; "
+				"cleared\n", errors, panics);
+			uint8 zero = 0;
+			apple_nvmem_write(sRebootNode, "panic_count", &zero, 1);
+			apple_nvmem_write(sRebootNode, "boot_error_count", &zero, 1);
+		}
+		uint8 stage = 0;
+		status = apple_nvmem_read(sRebootNode, "boot_stage", &stage, 1);
+		uint8 started = BOOT_STAGE_KERNEL_STARTED;
+		if (status == B_OK) {
+			status = apple_nvmem_write(sRebootNode, "boot_stage", &started,
+				1);
+		}
+		TRACE_ALWAYS("boot stage %#x -> %#x: %s\n", stage, started,
+			strerror(status));
+		if (status == B_OK)
+			sPlatformHooks.shutdown = &smc_shutdown;
+	}
+
+	uint64 seconds;
+	if (sRtcNode >= 0) {
+		status = smc_get_clock(&seconds);
+		if (status == B_OK) {
+			sPlatformHooks.get_clock = &smc_get_clock;
+			sPlatformHooks.set_clock = &smc_set_clock;
+		} else
+			TRACE_ALWAYS("no clock: %s\n", strerror(status));
+	}
+
+	smc_log_sensors(node);
+	arm64_set_platform_hooks(&sPlatformHooks);
+}
+
+
 static status_t
 smc_std_ops(int32 op, ...)
 {
 	switch (op) {
 		case B_MODULE_INIT:
-			// nothing without the controller; it is started when first used
+			// nothing without the controller
 			if (gFDT == NULL || fdt_node_offset_by_compatible(gFDT, -1,
 					"apple,smc") < 0) {
 				return B_NOT_SUPPORTED;
 			}
+			smc_register_platform();
 			return B_OK;
 		case B_MODULE_UNINIT:
 			return B_OK;

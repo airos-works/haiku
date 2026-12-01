@@ -31,6 +31,13 @@ DeferredSubInclude HAIKU_TOP tools apple-silicon ;
 
 rule UserBuildConfigRulePreImage
 {
+	# The clock of these machines keeps UTC, as macOS and Linux expect of
+	# it (it is one offset in the power management chip that all of them
+	# share). The default of the Time preferences is local time.
+	local rtcSettings = <apple>RTC_time_settings ;
+	SEARCH on $(rtcSettings) = [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+	AddFilesToHaikuImage home config settings : $(rtcSettings) ;
+
 	if $(APPLE_LAB_IMAGE) = 1 {
 		AddDriversToHaikuImage misc : <driver>debug_serial ;
 		AddFilesToHaikuImage home config non-packaged bin
