@@ -1265,3 +1265,21 @@ As a hypervisor guest first. The full image, because of the media server:
 `/mnt/Documents/AppleSiliconLab.txt` is what the owner did: macOS settings,
 the Asahi installer, the Pi. What came after is in the m1n1 fork's `AGENTS.md`
 and in `tools/lab.sh`.
+
+## The GRUB entry's loader must match the image
+
+GRUB's "air/OS" entry starts `EFI/airos/haiku_loader.efi` on Fedora's EFI
+system partition, not a loader from the install. A loader older than the
+installed image may not read it: on 2026-12-02 the loader of 12-01 could not
+decompress the full image's zstd packages ("Failed to decompress chunk data:
+Operation not supported") and stopped in its boot menu with no volume. That
+looks like a hang from outside: no network, 18 W, and power cycles did not
+help while GRUB kept choosing the entry. `lab.sh ssd` now copies the loader of
+the same build directory to the EFI partition with every install.
+
+Seeing such a boot needs the hypervisor and m1n1's knowledge of the EFI
+partition: `lab.sh bundle --var "chosen.asahi,efi-system-partition=<PARTUUID>"`
+(without it U-Boot falls back to the disk's first EFI partition, here an old
+Haiku loader on partition 4), then `tools/pi/grub_pick_first.sh` holds the
+up arrow from GRUB's first line to stop its countdown (drawing the menu over
+the serial line takes longer than the timeout).
