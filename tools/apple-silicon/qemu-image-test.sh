@@ -23,6 +23,8 @@
 # it (apple_serial_shell): "sh" types a command there and prints what the
 # log gained in the next SECONDS (default 5). "shot" writes DIR/NAME.png.
 # "restart" starts the machine again with the disk as it is (a second boot).
+# DISK=nvme in the environment makes the disk an NVMe drive instead of the
+# stick (the bus stays free to be played with); QEMU_EXTRA adds options.
 # The firmware can sit for minutes before it starts the loader when the host
 # is busy; an emulated boot to the desktop takes a few more.
 #
@@ -55,6 +57,8 @@ for name, arguments in (("qmp_capabilities", {}),
 }
 
 run_qemu() {	# run_qemu PORT, in the directory with disk.img
+	local disk=usb-storage,bus=xhci.0,drive=disk
+	[[ ${DISK:-usb} != nvme ]] || disk=nvme,drive=disk,serial=airos
 	rm -f serial.log serial.sock qmp.sock
 	cp /usr/share/AAVMF/AAVMF_VARS.fd vars.fd
 	qemu-system-aarch64 -M virt -cpu cortex-a72 -smp 4 -m "${MEM:-4096}" \
@@ -62,14 +66,15 @@ run_qemu() {	# run_qemu PORT, in the directory with disk.img
 		-drive if=pflash,format=raw,file=vars.fd \
 		-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 \
 		-device usb-tablet,bus=xhci.0 \
-		-drive if=none,id=stick,format=raw,file=disk.img \
-		-device usb-storage,bus=xhci.0,drive=stick \
+		-drive if=none,id=disk,format=raw,file=disk.img \
+		-device "$disk" \
 		-device ramfb \
 		-nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$1-:22" \
 		-display none \
 		-chardev socket,id=serial,path=serial.sock,server=on,wait=off,logfile=serial.log \
 		-serial chardev:serial \
-		-qmp unix:qmp.sock,server=on,wait=off -pidfile qemu.pid -daemonize
+		-qmp unix:qmp.sock,server=on,wait=off -pidfile qemu.pid -daemonize \
+		${QEMU_EXTRA:-}
 	echo "started: $PWD/serial.log, ssh -p $1 user@127.0.0.1"
 }
 

@@ -570,6 +570,190 @@ node's "pinctrl-0" and would go into `init_driver()`.
    only before it starts the guest and after it ends.
 9. The controller's interrupt (AIC inputs 627 to 631) is not used.
 
+## USB Type-C port controllers, USB hot plug
+
+Two pieces, **neither has ever run**:
+
+- `src/add-ons/kernel/drivers/power/apple_cd321x` listens to the port
+  controllers ("apple,cd321x", at 0x38 and 0x3f of I2C bus 0; after
+  OpenBSD's `tipd.c` and m1n1's `tps6598x.c`): it reads each port's status,
+  takes their shared interrupt (pin 106 of `pinctrl@23c100000`, low while a
+  controller has an unmasked event; the pin controller's group 0 is AIC
+  input 190, vector 222), and reports a port's role when it changes: host
+  (a device was plugged in), nothing (the plug was pulled), device (anything
+  else is plugged in). Off unless
+  `/boot/home/config/settings/kernel/drivers/apple_cd321x` says
+  `enable true`; `interrupt false` there makes it read only (no write to the
+  controllers, no interrupt, a look every `poll_interval` ms).
+  `APPLE_LAB_TYPEC = 1 ;` gives a lab image the file, with
+  `interrupt false` and `trace true` for the first try.
+- The USB controllers (`xhci_fdt.cpp`, `XHCI::PlatformConnected()`) act on
+  the reports only if the `xhci` driver settings say `apple_hotplug true`
+  (`APPLE_LAB_USB_HOTPLUG = 1 ;`): for "host" the controller starts over
+  (devices detached, halted, the DWC3 core's soft reset and host mode as at
+  boot, the xHCI's reset and set up, the hub looks again), for "nothing"
+  whatever was attached is detached, for "device" nothing is touched.
+  `apple_hotplug_reset xhci` leaves the DWC3 core's reset out (what OpenBSD
+  does: the xHCI's reset alone).
+
+What could be tried without the Mac was: the role rule and the way through
+the device tree, on the build host (below); and the USB controller's part
+that is not Apple's, in QEMU, with a test hook that is not in the tree
+calling `XHCI::PlatformDisconnected()` and `PlatformConnected()` on the
+emulated xHCI of the "virt" machine while a keyboard, a tablet and a stick
+were attached (the system on NVMe): the devices are let go, the controller
+is halted, reset and set up again, and all three are found again and work
+(the stick's first 16 MiB read back the same), twice in a row. The first
+version hung there: it explored the bus from the caller's thread, which
+deadlocks with the stack's explore thread over the device manager's lock;
+the explore thread does it now.
+
+Which is which on the lab Mac (the driver's host test resolves the real
+device tree: `src/add-ons/kernel/drivers/power/apple_cd321x/test/run.sh
+state/ref/fedora-7.2.12.dtb`):
+
+| Port controller | Connector | USB controller | In the lab |
+| --- | --- | --- | --- |
+| `usb-pd@38` | "USB-C Back-right" | `usb@382280000` | the tether to the Pi: a host on the other end, and m1n1's own port under the hypervisor |
+| `usb-pd@3f` | "USB-C Back-left" | `usb@502280000` | the USB stick |
+
+**The tether.** The Pi is a host, so the Mac's end of that cable is a
+device's (upstream facing): its controller's Status register says so, and
+`cd321x_port_role()` gives "host" only if a plug is in, the connection
+state is "connected", the Status register says "downstream facing" **and**
+the Data Status register was read and does not say "upstream facing".
+Everything else that is plugged in is "device", for which the USB
+controller is never reset or set up. Two limits to know: at boot the DWC3
+cores are still both set up as hosts as before, whatever is on the other
+end (the port controller's driver comes later and changes nothing at its
+start); and under the hypervisor `usb@382280000` is m1n1's, so the reports
+for it find no controller ("B_ENTRY_NOT_FOUND", logged with `trace true`).
+
+### Test steps
+
+Each stage in a new boot, as a hypervisor guest first (a serial console,
+and the tether port not ours). The settings files can be written on the
+running system instead of building an image (`lab.sh sh 'echo "enable
+true" > /boot/home/config/settings/kernel/drivers/apple_cd321x'`, then
+`shutdown -r`).
+
+**1. Read only** (needs the I2C stage to pass):
+
+	# UserBuildConfig: APPLE_LAB_I2C = 1 ; APPLE_LAB_TYPEC = 1 ;
+	jam -q @minimum-apple build
+	tools/lab.sh stick && tools/lab.sh ssd && tools/lab.sh run
+	tools/lab.sh log 'apple_cd321x|apple pinctrl'
+
+Pass: for each controller a line `usb-pd@3f (USB-C Back-left): mode "APP
+", power state 0, power status 0x..., interrupt mask 0x..., events 0x...,
+USB controller usb@502280000` and a line `... at the start: status 0x...
+(plug, connection state 6, not flipped, power source, data downstream
+facing), data status 0x...: host` for the port with the stick, and for the
+tether port `(plug, ..., power sink, data upstream facing) ...: device`.
+Compare with Linux: `lab.sh fed 'grep . /sys/class/typec/port*/{data_role,
+power_role,orientation}'` (the role in brackets). A mode other than "APP "
+or a power state other than 0 is a finding (the controller is not in its
+running state: m1n1's `tps6598x_powerup()` shows what to send). Nothing is
+written to the controllers in this stage.
+
+**2. The interrupt**: comment `interrupt false` out, restart.
+
+	tools/lab.sh log 'apple_cd321x|apple pinctrl|unhandled io interrupt'
+
+Pass: `apple pinctrl: usb-pd@..: interrupt of pin 106 (trigger 8) in group
+0, vector 222; pin register 0x... -> 0x...`, no `Disabling unhandled io
+interrupt 222` (that would mean the pin's status bit is not what the
+handler asks for: the kernel then switches the vector off and the driver
+goes on by the clock), no `interrupts in a row without an event`, and no
+`a plug event was found by looking, not by its interrupt` when something
+is plugged in. Events without anyone at the Mac, in a native run
+(`lab.sh airos`; not under the hypervisor, whose link this is): cut the
+Pi's VBUS and bring it back, `lab.sh pi 'sudo uhubctl -l 1-1 -a off; sleep
+5; sudo uhubctl -l 1-1 -a on'` (untried; any way to make the Pi's port drop
+VBUS will do). Expected in `lab.sh alog apple_cd321x`: `usb-pd@38 ...
+changed: ... (no plug ...): nothing plugged in`, then `changed: ... (plug,
+... upstream facing) ...: device`, and with `apple_hotplug` on, `xhci:
+usb@382280000: the port is a device's now (a host is connected): left
+alone`. That is the tether rule seen working.
+
+**3. Hot plug** (someone at the Mac): `APPLE_LAB_USB_HOTPLUG = 1 ;` (or the
+`xhci` settings file with `apple_hotplug true`), started from the SSD so
+that the stick's port is free.
+
+	tools/lab.sh alog 'xhci|apple_cd321x|usb hub|usb_disk'
+	tools/lab.sh ash 'listusb'
+
+Pull the stick: `apple_cd321x: usb-pd@3f ... nothing plugged in`, `xhci:
+usb@502280000: unplugged`, and `listusb` loses it. Plug it in: `... host`,
+`xhci: usb@502280000: new connection as host`, `Apple DWC3 core ... up`,
+`started over: No error; usbcmd ..., usbsts ..., port 0 0x...` (bit 0 of
+the port status is "connected"), and the stick is in `listusb` and mounts.
+Then: again, flipped; a hub with a keyboard; a second pull and plug; the
+other port (the tether's cable out, a device in). If nothing enumerates
+after "started over", try `apple_hotplug_reset xhci`, and after that the
+USB 2 PHY's reset, which nothing does yet: Linux' `dwc3-apple.c` notes say
+the port controller resets a repeater on the USB 2 lines at every plug and
+the PHY has to be reset to match (m1n1's `usb_phy_bringup()` has the
+registers; check that its `atc-phy` base is the device tree's "usb2phy"
+region before writing there).
+
+**4. The tether stays what it is**: with `apple_hotplug true`, natively,
+the Pi still catches m1n1 at the next restart (`lab.sh fresh`), and the
+log has no `new connection as host` for `usb@382280000`.
+
+### Assumed, not verified
+
+The port controllers:
+
+1. **Registers** as OpenBSD and m1n1 have them: a read sends the register
+   number and gets a count byte and the bytes. The interrupt registers
+   (event 0x14, mask 0x16, clear 0x18) are read and written with 8 bytes, as
+   OpenBSD and Linux do on these Macs; m1n1 saves 9 (it also serves other
+   models). A ninth mask byte would stay as Apple's boot loader left it.
+2. **Status (0x1a) and Data Status (0x5f) fields** are those of TI's
+   TPS6598x (plug bit 0, connection state bits 1 to 3, orientation bit 4,
+   power role bit 5, data role bit 6; Data Status bit 7 "upstream facing"),
+   which Linux' tipd driver uses for these controllers too.
+3. **The plug event** is bit 1 of the event register on Apple's variant
+   (OpenBSD) and comes for a plug and for a pull. The mask is set to that
+   bit alone; the mask found is written back when the driver goes.
+4. **The pin**: `GPIO_PIN(pin) = 4 * pin` with the mode in bits 1 to 3
+   (3: interrupt while low, 7: off), input enable bit 9, group bits 16 to
+   18; a group's status bits at `0x800 + 64 * group + 4 * (pin / 32)`,
+   cleared by writing them (OpenBSD's `aplpinctrl.c`). The handler switches
+   the pin's interrupt off until the thread has cleared the controllers'
+   events over I2C. The pin becomes a plain input of function 0 in group 0;
+   its register before and after is in the log.
+5. **No command is needed**: m1n1 put the controllers into power state 0
+   before the kernel started.
+6. **300 ms** (`debounce`) after a new plug are enough for the roles to be
+   settled; a role that changes later is reported then.
+7. **Under the hypervisor** m1n1 does not talk to `usb-pd@38` while the
+   guest runs, and does not mind its interrupt mask being set (it left it
+   at 0; nothing but this driver takes the pin's interrupt).
+8. Read only (`interrupt false`), a pull and a plug within one
+   `poll_interval` are not seen.
+
+Hot plug:
+
+9. **What these cores need for a new connection.** OpenBSD resets the xHCI
+   and sets it up again; this does that after the DWC3 core's own soft
+   reset and host mode set up, the sequence that works at boot. Whether
+   the USB 2 PHY needs its reset too is open (step 3 above).
+10. **After the reset** the root port shows the device ("connected") and
+    has power; the hub is told to look at every port again, and a port
+    without power gets it.
+11. **The DARTs stay in bypass** over the core's reset (they are devices of
+    their own, and the power domain stays on).
+12. **A pulled plug**: the stack's devices are detached by reporting every
+    root port as disconnected until the explore thread has let them all go
+    (10 s at most; a controller with a device left is not reset). Nothing
+    of the controller is touched. If a root port went on reporting a device
+    that is gone, the hub would try to set it up again and again.
+13. **The role at boot is not asked for**: the port controller's driver
+    starts after the USB controllers, and says nothing of what it finds
+    then.
+
 ## The install on the internal SSD
 
 - Partition 10 "airOS" (blocks 89056006 to 98784773, 37 GiB) was made in free

@@ -184,6 +184,25 @@ rule UserBuildConfigRulePreImage
 			}
 		}
 
+		# The USB Type-C port controllers' driver (apple_cd321x; needs
+		# APPLE_LAB_I2C), and what the USB controllers do with its reports
+		# (the "xhci" settings): neither has been run on hardware, and
+		# neither does anything without its settings file.
+		if $(APPLE_LAB_TYPEC) = 1 {
+			local typecSettings = <apple-lab>apple_cd321x.settings ;
+			SEARCH on $(typecSettings)
+				= [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+			AddFilesToHaikuImage home config settings kernel drivers
+				: $(typecSettings) : apple_cd321x ;
+		}
+		if $(APPLE_LAB_USB_HOTPLUG) = 1 {
+			local hotplugSettings = <apple-lab>xhci-hotplug.settings ;
+			SEARCH on $(hotplugSettings)
+				= [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+			AddFilesToHaikuImage home config settings kernel drivers
+				: $(hotplugSettings) : xhci ;
+		}
+
 		# What makes a lab machine reachable over its Wi-Fi without anyone
 		# at it: the saved network net_server joins at its start, and
 		# mcp_server's settings with the service on and the lab's token.

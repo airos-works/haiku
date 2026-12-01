@@ -23,6 +23,9 @@
 #include <driver_settings.h>
 #include <kdevice_manager.h>
 #include <util/AutoLock.h>
+#ifdef __aarch64__
+#include <usb_role_switch.h>
+#endif
 
 #include "xhci.h"
 #include "PhysicalMemoryAllocator.h"
@@ -38,6 +41,10 @@ usb_for_controller_interface* gUSB;
 extern driver_module_info gXHCIFDTDriver;
 extern driver_module_info gXHCIPlatformDriver;
 extern usb_bus_interface gXHCIFDTBus;
+#ifdef __aarch64__
+// for Apple Silicon's ports (xhci_fdt.cpp)
+extern usb_role_switch_module_info gXHCIRoleSwitchModule;
+#endif
 
 
 #define XHCI_PCI_DEVICE_MODULE_NAME "busses/usb/xhci/pci/driver_v1"
@@ -358,6 +365,9 @@ module_info* modules[] = {
 	(module_info* )&gXHCIFDTDriver,
 	(module_info* )&gXHCIPlatformDriver,
 	(module_info* )&gXHCIFDTBus,
+#ifdef __aarch64__
+	(module_info* )&gXHCIRoleSwitchModule,
+#endif
 	NULL
 };
 
@@ -1152,6 +1162,130 @@ XHCI::Resume()
 	// let the hub explore connected devices again
 	fPortsDisconnected = false;
 	return B_OK;
+}
+
+
+/*!	Has every device of this controller detached: the root ports report
+	themselves as disconnected until the stack's explore thread has let all
+	devices go. The explore thread has to do it, not the caller: exploring
+	registers and unregisters device nodes, which takes the device manager's
+	lock, and the explore thread holds that lock while it waits for a round
+	of exploring another thread has started (a deadlock seen in QEMU).
+	The ports stay reported as disconnected when this returns.
+*/
+status_t
+XHCI::_DetachDevices()
+{
+	fPortsDisconnected = true;
+
+	bigtime_t deadline = system_time() + 10000000;
+	while (true) {
+		fStack->TriggerExplore();
+		snooze(50000);
+
+		bool attached = false;
+		for (int32 slot = 1; slot < XHCI_MAX_DEVICES; slot++) {
+			if (fDevices[slot].slot != 0) {
+				attached = true;
+				break;
+			}
+		}
+		if (!attached)
+			return B_OK;
+		if (system_time() > deadline) {
+			TRACE_ERROR("devices are still attached after 10 s\n");
+			return B_TIMED_OUT;
+		}
+	}
+}
+
+
+/*!	The port controller of this controller's port saw the plug pulled (or
+	the port stop being a host's). Whatever was attached is gone with it:
+	the devices are detached here, whether or not the root ports showed the
+	disconnect. Nothing of the controller is touched.
+*/
+status_t
+XHCI::PlatformDisconnected()
+{
+	if (fIdleSuspended || fS3Suspended || fIdlePoweredDown || fIdleKeptRunning)
+		return B_BUSY;
+
+	status_t status = _DetachDevices();
+	fPortsDisconnected = false;
+	return status;
+}
+
+
+/*!	The port controller of this controller's port saw a new connection
+	with the port as the host. On hardware that needs it (Apple's DWC3
+	cores: only the first connection after a set up is ever reported) the
+	controller starts over: anything still attached is detached, the
+	controller halted, \a setUp (the platform's part: the core's own reset
+	and host mode) called, and the controller reset and programmed again as
+	after a sleep that lost its state. The hub then finds the new device.
+*/
+status_t
+XHCI::PlatformConnected(status_t (*setUp)(void* cookie), void* cookie)
+{
+	if (fIdleSuspended || fS3Suspended || fIdlePoweredDown || fIdleKeptRunning)
+		return B_BUSY;
+
+	TRACE_ALWAYS("new connection: the controller starts over\n");
+
+	// With a device left attached the controller is not reset under it:
+	// everything stays as it is.
+	status_t status = _DetachDevices();
+	if (status != B_OK) {
+		fPortsDisconnected = false;
+		return status;
+	}
+
+	// (commands are refused meanwhile; none should come with every device
+	// detached)
+	fIdleHalted = true;
+	ControllerHalt();
+
+	status = setUp != NULL ? setUp(cookie) : B_OK;
+	if (status != B_OK) {
+		TRACE_ERROR("the platform could not set the controller up again: "
+			"%s\n", strerror(status));
+	}
+	fIdleHalted = false;
+
+	// The hub is to look at every port again, whether or not the port
+	// reports the connection as a change.
+	for (uint8 i = 0; i < fPortCount; i++) {
+		if (!_IsDisabledSuperSpeedPort(i))
+			fPortLost[i] = true;
+	}
+
+	// Also after a failed set up: this leaves a controller that runs, as
+	// it did before. (The ports are reported as they are from here on.)
+	status_t resumeStatus = Resume();
+	if (status == B_OK)
+		status = resumeStatus;
+	fPortsDisconnected = false;
+
+	// A root port that came out of the reset without power stays empty.
+	for (uint8 i = 0; i < fPortCount; i++) {
+		if (_IsDisabledSuperSpeedPort(i))
+			continue;
+		uint32 portStatus = ReadOpReg(XHCI_PORTSC(i));
+		if ((portStatus & PS_PP) == 0) {
+			WriteOpReg(XHCI_PORTSC(i), (portStatus & ~PS_CLEAR) | PS_PP);
+			TRACE_ALWAYS("port %" B_PRIu8 " powered (%#" B_PRIx32 ")\n", i,
+				portStatus);
+		}
+	}
+
+	TRACE_ALWAYS("started over: %s; usbcmd %#" B_PRIx32 ", usbsts %#" B_PRIx32
+		", port 0 %#" B_PRIx32 "\n", strerror(status), ReadOpReg(XHCI_CMD),
+		ReadOpReg(XHCI_STS), ReadOpReg(XHCI_PORTSC(0)));
+
+	// the explore thread finds what is there now
+	fStack->TriggerExplore();
+	return status;
 }
 
 

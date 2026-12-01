@@ -12,6 +12,7 @@
 */
 
 
+#include <OS.h>
 #include <SupportDefs.h>
 
 
@@ -62,6 +63,42 @@ status_t apple_dart_bypass(int node, const char* name);
 	and touches nothing.
 */
 status_t apple_gpio_output(const void* spec, bool asserted);
+
+/*!	An interrupt of a pin of one of the SoC's pin controllers
+	("apple,pinctrl"), which is how a chip on a board signals (the USB
+	Type-C port controllers, the audio codec). Every controller gathers its
+	pins' interrupts in groups with one interrupt of the SoC each; a pin
+	used here is put in group 0, as OpenBSD does.
+*/
+struct apple_gpio_interrupt {
+	area_id				area;
+	volatile uint32*	registers;
+	uint32				pin;
+	uint32				mode;
+		// the pin's mode bits while its interrupt is enabled
+	int32				vector;
+		// of group 0: for install_io_interrupt_handler()
+};
+
+/*!	Reads the entry \a index of the "interrupts" of \a node, whose
+	"interrupt-parent" has to be a pin controller (B_NOT_SUPPORTED if it is
+	anything else), switches that controller on, and makes the pin an input
+	in group 0 with its interrupt disabled. The handler installed on
+	\a _interrupt->vector shares it with every other pin of the group: it
+	asks apple_gpio_interrupt_pending().
+	Enabling, disabling and acknowledging change the pin's register and are
+	the caller's to serialize.
+*/
+status_t apple_gpio_interrupt_init(int node, int index,
+	apple_gpio_interrupt* _interrupt, const char* name);
+void apple_gpio_interrupt_uninit(apple_gpio_interrupt* interrupt);
+void apple_gpio_interrupt_enable(apple_gpio_interrupt* interrupt);
+void apple_gpio_interrupt_disable(apple_gpio_interrupt* interrupt);
+//!	Whether the pin has raised its group's interrupt.
+bool apple_gpio_interrupt_pending(apple_gpio_interrupt* interrupt);
+void apple_gpio_interrupt_acknowledge(apple_gpio_interrupt* interrupt);
+//!	The level at the pin.
+bool apple_gpio_interrupt_level(apple_gpio_interrupt* interrupt);
 
 /*!	Applies the pin configuration "pinctrl-0" of \a node: every pin named in
 	a "pinmux" property of the nodes it lists is switched to its function.

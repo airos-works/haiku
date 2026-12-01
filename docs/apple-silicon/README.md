@@ -29,7 +29,9 @@ kernel, and with a port of U-Boot that provides UEFI. air/OS uses both:
 
 The drivers are written for air/OS from published sources: m1n1 (MIT),
 OpenBSD's Apple drivers (ISC), U-Boot, the Linux device tree bindings and the
-Asahi documentation. Two more since 2026-12-01, by the owner's decision that
+Asahi documentation. Where Linux drivers were read to understand how the
+hardware behaves (the port controllers' status fields, why a USB controller
+has to start over for a new connection), nothing of them was copied. Two more since 2026-12-01, by the owner's decision that
 published Asahi and Linux code may be a reference for this downstream work:
 Linux' Bluetooth driver for these chips (`hci_bcm4377.c`, "GPL-2.0-only OR
 MIT", used under MIT), which is the only description of that protocol, and
@@ -138,6 +140,8 @@ there is in [STATUS.md](STATUS.md).
 | Boot archive contents | `build/jam/images/AppleBootImage` |
 | Power domains (PMGR), DART bypass | `src/add-ons/kernel/drivers/common/apple/` |
 | USB (DWC3 as xHCI) | `src/add-ons/kernel/busses/usb/xhci_fdt.cpp` |
+| USB Type-C port controllers, hot plug (not yet run) | `src/add-ons/kernel/drivers/power/apple_cd321x/` (host test: `test/run.sh`), `headers/private/drivers/usb_role_switch.h`, `xhci_fdt.cpp`, `XHCI::PlatformConnected()` |
+| Pin interrupts of the SoC's pin controllers | `src/add-ons/kernel/drivers/common/apple/apple_soc.cpp` |
 | Internal SSD (ANS) | `src/add-ons/kernel/drivers/disk/apple_nvme/` |
 | Coprocessors (RTKit, mailbox) | `src/add-ons/kernel/drivers/common/apple/apple_rtkit.cpp` |
 | PCIe host bridge, MSIs | `src/add-ons/kernel/busses/pci/apple/` |

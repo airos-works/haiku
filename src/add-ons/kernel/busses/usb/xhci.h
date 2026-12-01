@@ -170,6 +170,13 @@ public:
 			status_t			Start();
 			status_t			Suspend(int32 state);
 			status_t			Resume();
+
+			// What a port controller says of a controller whose port does
+			// not show everything itself (xhci_fdt.cpp)
+			status_t			PlatformDisconnected();
+			status_t			PlatformConnected(
+									status_t (*setUp)(void* cookie),
+									void* cookie);
 	virtual	status_t			SubmitTransfer(Transfer *transfer);
 			status_t			SubmitControlRequest(Transfer *transfer);
 			status_t			SubmitNormalRequest(Transfer *transfer);
@@ -215,6 +222,7 @@ private:
 			status_t			_PowerDown();
 			status_t			_PowerUp();
 			status_t			_StartOver();
+			status_t			_DetachDevices();
 			void				_SetInterruptModeration();
 
 			// Interrupt functions
