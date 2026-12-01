@@ -62,10 +62,13 @@ public:
 
 private:
 	inline	PackageLeafNode*	_ActivePackageNode() const;
+	inline	bool				_IsFinal() const;
 
 private:
 			PackageLeafNodeList	fPackageNodes;
-			PackageLeafNode*	fFinalPackageNode;
+				// After PrepareForRemoval() or CloneTransferPackageNodes()
+				// its head is the final package node, which we keep a
+				// reference to, and it doesn't change anymore.
 };
 
 

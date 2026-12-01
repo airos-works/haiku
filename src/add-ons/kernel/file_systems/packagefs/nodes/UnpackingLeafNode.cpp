@@ -22,16 +22,17 @@ CLASS_CACHE(UnpackingLeafNode);
 
 UnpackingLeafNode::UnpackingLeafNode(ino_t id)
 	:
-	Node(id),
-	fFinalPackageNode(NULL)
+	Node(id)
 {
 }
 
 
 UnpackingLeafNode::~UnpackingLeafNode()
 {
-	if (fFinalPackageNode != NULL)
-		fFinalPackageNode->ReleaseReference();
+	if (_IsFinal()) {
+		if (PackageLeafNode* packageNode = fPackageNodes.Head())
+			packageNode->ReleaseReference();
+	}
 }
 
 
@@ -114,7 +115,7 @@ UnpackingLeafNode::GetNode()
 status_t
 UnpackingLeafNode::AddPackageNode(PackageNode* packageNode, dev_t deviceID)
 {
-	ASSERT(fFinalPackageNode == NULL);
+	ASSERT(!_IsFinal());
 
 	if (S_ISDIR(packageNode->Mode()))
 		return B_IS_A_DIRECTORY;
@@ -143,7 +144,7 @@ UnpackingLeafNode::AddPackageNode(PackageNode* packageNode, dev_t deviceID)
 void
 UnpackingLeafNode::RemovePackageNode(PackageNode* packageNode, dev_t deviceID)
 {
-	ASSERT(fFinalPackageNode == NULL);
+	ASSERT(!_IsFinal());
 
 	bool isNewest = packageNode == fPackageNodes.Head();
 	fPackageNodes.Remove(dynamic_cast<PackageLeafNode*>(packageNode));
@@ -178,7 +179,7 @@ UnpackingLeafNode::GetPackageNode()
 bool
 UnpackingLeafNode::IsOnlyPackageNode(PackageNode* node) const
 {
-	ASSERT(fFinalPackageNode == NULL);
+	ASSERT(!_IsFinal());
 
 	PackageLeafNode* head = fPackageNodes.Head();
 	return node == head && fPackageNodes.GetNext(head) == NULL;
@@ -201,20 +202,28 @@ UnpackingLeafNode::WillBeFirstPackageNode(PackageNode* packageNode) const
 void
 UnpackingLeafNode::PrepareForRemoval()
 {
-	ASSERT(fFinalPackageNode == NULL);
+	ASSERT(!_IsFinal());
 
-	fFinalPackageNode = fPackageNodes.Head();
-	if (fFinalPackageNode != NULL) {
-		fFinalPackageNode->AcquireReference();
-		fPackageNodes.MakeEmpty();
+	// Keep the head as the final package node and drop the others. The head
+	// stays first all along, so that Read() and the other hooks, which don't
+	// lock, always find a package node.
+	PackageLeafNode* finalPackageNode = fPackageNodes.Head();
+	if (finalPackageNode != NULL) {
+		finalPackageNode->AcquireReference();
+		while (PackageLeafNode* packageNode
+				= fPackageNodes.GetNext(finalPackageNode)) {
+			fPackageNodes.Remove(packageNode);
+		}
 	}
+
+	fFlags |= NODE_FLAG_FINAL_PACKAGE_NODE;
 }
 
 
 status_t
 UnpackingLeafNode::CloneTransferPackageNodes(ino_t id, UnpackingNode*& _newNode)
 {
-	ASSERT(fFinalPackageNode == NULL);
+	ASSERT(!_IsFinal());
 
 	UnpackingLeafNode* clone = new UnpackingLeafNode(id);
 	if (clone == NULL)
@@ -226,13 +235,19 @@ UnpackingLeafNode::CloneTransferPackageNodes(ino_t id, UnpackingNode*& _newNode)
 		return error;
 	}
 
-	// We keep the old head as fFinalPackageNode, which will make us to behave
-	// exactly as before with respect to FS operations.
-	fFinalPackageNode = fPackageNodes.Head();
-	if (fFinalPackageNode != NULL) {
-		fFinalPackageNode->AcquireReference();
-		clone->fPackageNodes.TakeFrom(&fPackageNodes);
+	// We keep the old head as the final package node, which will make us to
+	// behave exactly as before with respect to FS operations. The clone takes
+	// the list over from a copy of ours, which leaves our head in place for
+	// the hooks that don't lock. We only ever look at the head from now on,
+	// so the clone may change the links as it likes.
+	PackageLeafNode* finalPackageNode = fPackageNodes.Head();
+	if (finalPackageNode != NULL) {
+		finalPackageNode->AcquireReference();
+		PackageLeafNodeList packageNodes(fPackageNodes);
+		clone->fPackageNodes.TakeFrom(&packageNodes);
 	}
+
+	fFlags |= NODE_FLAG_FINAL_PACKAGE_NODE;
 
 	_newNode = clone;
 	return B_OK;
@@ -333,7 +348,12 @@ UnpackingLeafNode::IndexCookieForAttribute(const StringKey& name) const
 PackageLeafNode*
 UnpackingLeafNode::_ActivePackageNode() const
 {
-	if (PackageLeafNode* packageNode = fPackageNodes.Head())
-		return packageNode;
-	return fFinalPackageNode;
+	return fPackageNodes.Head();
+}
+
+
+bool
+UnpackingLeafNode::_IsFinal() const
+{
+	return (fFlags & NODE_FLAG_FINAL_PACKAGE_NODE) != 0;
 }

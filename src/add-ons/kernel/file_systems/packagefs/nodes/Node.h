@@ -32,6 +32,8 @@ enum {
 		// used by subclasses
 	NODE_FLAG_INDEXED			= 0x04,
 		// the indices hold the node (Volume::_NotifyNodeAdded())
+	NODE_FLAG_FINAL_PACKAGE_NODE	= 0x08,
+		// UnpackingLeafNode: the package node list is frozen
 };
 
 
