@@ -27,7 +27,7 @@ static const size_t kMaxIndexKeyLength = 256;
 
 class Index {
 public:
-								Index();
+								Index(bool builtOnDemand = false);
 	virtual						~Index();
 
 			status_t			Init(Volume* volume, const char* name,
@@ -41,6 +41,10 @@ public:
 			bool				HasFixedKeyLength() const
 									{ return fFixedKeyLength; }
 			size_t				KeyLength() const		{ return fKeyLength; }
+
+			bool				IsBuilt() const			{ return fBuilt; }
+			status_t			Build();
+									// the volume must be write-locked
 
 	virtual	int32				CountEntries() const = 0;
 
@@ -57,6 +61,8 @@ public:
 			void				Dump();
 
 protected:
+	virtual	status_t			InternalBuild();
+									// fills an index built on demand
 	virtual	AbstractIndexIterator* InternalGetIterator() = 0;
 	virtual	AbstractIndexIterator* InternalFind(const void* key,
 									size_t length) = 0;
@@ -70,6 +76,7 @@ protected:
 			uint32				fType;
 			size_t				fKeyLength;
 			bool				fFixedKeyLength;
+			bool				fBuilt;
 };
 
 

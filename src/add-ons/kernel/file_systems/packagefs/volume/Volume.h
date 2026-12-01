@@ -71,6 +71,11 @@ public:
 
 			Node*				FindNode(ino_t nodeID) const
 									{ return fNodes.Lookup(nodeID); }
+			NodeIDHashTable::Iterator GetNodeIterator() const
+									{ return fNodes.GetIterator(); }
+			int32				CountIndexedNodes() const
+									{ return fIndexedNodeCount; }
+									// the nodes Node::IsIndexed() is true for
 
 			status_t			IOCtl(Node* node, uint32 operation,
 									void* buffer, size_t size);
@@ -205,6 +210,7 @@ private:
 			QueryList			fQueries;
 			IndexHashTable		fIndices;
 			LastModifiedIndex*	fLastModifiedIndex;
+			int32				fIndexedNodeCount;
 
 			ino_t				fNextNodeID;
 };

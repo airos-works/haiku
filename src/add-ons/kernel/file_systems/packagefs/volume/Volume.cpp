@@ -174,6 +174,7 @@ Volume::Volume(fs_volume* fsVolume)
 	fPackagesDirectoriesByNodeRef(),
 	fPackageSettings(),
 	fLastModifiedIndex(NULL),
+	fIndexedNodeCount(0),
 	fNextNodeID(kRootDirectoryID + 1)
 {
 	rw_lock_init(&fLock, "packagefs volume");
@@ -1973,9 +1974,19 @@ Volume::_SystemVolumeIfNotSelf() const
 }
 
 
+/*!	Tells the indices and other listeners about a new node. The node is
+	marked as indexed: the indices built on demand (Index::Build()) take the
+	nodes so marked, which are exactly the ones the always built indices hold.
+	Callers hold the locks Node::SetIndexed() needs.
+*/
 void
 Volume::_NotifyNodeAdded(Node* node)
 {
+	if (!node->IsIndexed()) {
+		node->SetIndexed(true);
+		fIndexedNodeCount++;
+	}
+
 	Node* key = node;
 
 	for (int i = 0; i < 2; i++) {
@@ -2021,6 +2032,11 @@ Volume::_NotifyNodeRemoved(Node* node)
 		}
 
 		key = NULL;
+	}
+
+	if (node->IsIndexed()) {
+		node->SetIndexed(false);
+		fIndexedNodeCount--;
 	}
 }
 

@@ -29,6 +29,7 @@ private:
 									const OldNodeAttributes& oldAttributes);
 
 protected:
+	virtual	status_t			InternalBuild();
 	virtual	AbstractIndexIterator* InternalGetIterator();
 	virtual	AbstractIndexIterator* InternalFind(const void* key,
 									size_t length);

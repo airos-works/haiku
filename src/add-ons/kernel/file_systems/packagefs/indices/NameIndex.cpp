@@ -112,7 +112,7 @@ struct NameIndex::Iterator : public GenericIndexIterator<IteratorPolicy> {
 
 NameIndex::NameIndex()
 	:
-	Index(),
+	Index(true),
 	fEntries(NULL)
 {
 }
@@ -138,11 +138,9 @@ NameIndex::Init(Volume* volume)
 	if (error != B_OK)
 		return error;
 
+	// The entries are added when the index is built, but live queries need
+	// to hear of new and removed nodes from the start.
 	fVolume->AddNodeListener(this, NULL);
-
-	fEntries = new(std::nothrow) EntryTree;
-	if (fEntries == NULL)
-		return B_NO_MEMORY;
 
 	return B_OK;
 }
@@ -151,14 +149,15 @@ NameIndex::Init(Volume* volume)
 int32
 NameIndex::CountEntries() const
 {
-	return fEntries->CountItems();
+	return IsBuilt() ? fEntries->CountItems() : fVolume->CountIndexedNodes();
 }
 
 
 void
 NameIndex::NodeAdded(Node* node)
 {
-	fEntries->Insert(node);
+	if (IsBuilt())
+		fEntries->Insert(node);
 
 	// update live queries
 	_UpdateLiveQueries(node, NULL, node->Name());
@@ -168,7 +167,8 @@ NameIndex::NodeAdded(Node* node)
 void
 NameIndex::NodeRemoved(Node* node)
 {
-	fEntries->Remove(node, node);
+	if (IsBuilt())
+		fEntries->Remove(node, node);
 
 	// update live queries
 	_UpdateLiveQueries(node, node->Name(), NULL);
@@ -180,6 +180,31 @@ NameIndex::NodeChanged(Node* node, uint32 statFields,
 	const OldNodeAttributes& oldAttributes)
 {
 	// nothing to do -- the name remains the same
+}
+
+
+status_t
+NameIndex::InternalBuild()
+{
+	EntryTree* entries = new(std::nothrow) EntryTree;
+	if (entries == NULL)
+		return B_NO_MEMORY;
+
+	for (NodeIDHashTable::Iterator it = fVolume->GetNodeIterator();
+			Node* node = it.Next();) {
+		if (!node->IsIndexed())
+			continue;
+
+		status_t error = entries->Insert(node);
+		if (error != B_OK) {
+			delete entries;
+			return error;
+		}
+	}
+
+	delete fEntries;
+	fEntries = entries;
+	return B_OK;
 }
 
 

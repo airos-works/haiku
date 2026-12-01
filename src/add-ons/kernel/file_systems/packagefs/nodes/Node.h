@@ -30,6 +30,8 @@ enum {
 	NODE_FLAG_KNOWN_TO_VFS		= 0x01,
 	NODE_FLAG_VFS_INIT_ERROR	= 0x02,
 		// used by subclasses
+	NODE_FLAG_INDEXED			= 0x04,
+		// the indices hold the node (Volume::_NotifyNodeAdded())
 };
 
 
@@ -63,6 +65,12 @@ public:
 									// base class version must be called
 	inline	bool				IsKnownToVFS() const;
 	inline	bool				HasVFSInitError() const;
+
+	inline	bool				IsIndexed() const;
+	inline	void				SetIndexed(bool indexed);
+									// the volume must be write-locked and the
+									// node's directory (or the parent's for
+									// other nodes) as well, like for VFSInit()
 
 	virtual	mode_t				Mode() const = 0;
 	virtual	uid_t				UserID() const;
@@ -113,6 +121,23 @@ bool
 Node::HasVFSInitError() const
 {
 	return (fFlags & NODE_FLAG_VFS_INIT_ERROR) != 0;
+}
+
+
+bool
+Node::IsIndexed() const
+{
+	return (fFlags & NODE_FLAG_INDEXED) != 0;
+}
+
+
+void
+Node::SetIndexed(bool indexed)
+{
+	if (indexed)
+		fFlags |= NODE_FLAG_INDEXED;
+	else
+		fFlags &= ~(uint32)NODE_FLAG_INDEXED;
 }
 
 

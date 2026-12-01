@@ -6,22 +6,32 @@
 
 #include "Index.h"
 
+#include <team.h>
+
 #include "DebugSupport.h"
 #include "Directory.h"
 #include "Node.h"
 #include "IndexImpl.h"
+#include "Volume.h"
 
 
 // #pragma mark - Index
 
 
-Index::Index()
+/*!	An index built on demand holds no entries until the first query needs it
+	(Build()). Until then it still listens to node changes, so that live
+	queries are notified as before, but it doesn't keep a tree of the nodes:
+	that costs some 40 bytes per node and index, and queries on a package
+	volume are rare.
+*/
+Index::Index(bool builtOnDemand)
 	:
 	fVolume(NULL),
 	fName(),
 	fType(0),
 	fKeyLength(0),
-	fFixedKeyLength(true)
+	fFixedKeyLength(true),
+	fBuilt(!builtOnDemand)
 {
 }
 
@@ -47,10 +57,39 @@ Index::Init(Volume* volume, const char* name, uint32 type, bool fixedKeyLength,
 }
 
 
+status_t
+Index::Build()
+{
+	if (fBuilt)
+		return B_OK;
+
+	ASSERT(fVolume->IsWriteLocked());
+
+	bigtime_t startTime = system_time();
+	status_t error = InternalBuild();
+	if (error != B_OK) {
+		ERROR("Failed to build the \"%s\" index: %s\n", fName.Data(),
+			strerror(error));
+		return error;
+	}
+
+	fBuilt = true;
+
+	// Say so: from now on the index takes memory for every node.
+	dprintf("packagefs: built the \"%s\" index of volume \"%s\" for team "
+		"%" B_PRId32 ": %" B_PRId32 " nodes in %" B_PRId64 " ms\n",
+		fName.Data(), fVolume->RootDirectory()->Name().Data(),
+		team_get_current_team_id(), CountEntries(),
+		(system_time() - startTime) / 1000);
+	return B_OK;
+}
+
+
 bool
 Index::GetIterator(IndexIterator& iterator)
 {
-	AbstractIndexIterator* actualIterator = InternalGetIterator();
+	AbstractIndexIterator* actualIterator
+		= Build() == B_OK ? InternalGetIterator() : NULL;
 	iterator.SetIterator(actualIterator);
 
 	return actualIterator != NULL;
@@ -61,10 +100,17 @@ bool
 Index::Find(const void* key, size_t length, IndexIterator& iterator)
 {
 	AbstractIndexIterator* actualIterator
-		= key != NULL ? InternalFind(key, length) : NULL;
+		= key != NULL && Build() == B_OK ? InternalFind(key, length) : NULL;
 	iterator.SetIterator(actualIterator);
 
 	return actualIterator != NULL;
+}
+
+
+status_t
+Index::InternalBuild()
+{
+	return B_OK;
 }
 
 

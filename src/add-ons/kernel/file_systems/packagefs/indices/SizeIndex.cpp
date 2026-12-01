@@ -135,7 +135,7 @@ public:
 
 SizeIndex::SizeIndex()
 	:
-	Index(),
+	Index(true),
 	fNodes(NULL),
 	fIteratorsToUpdate(NULL)
 {
@@ -162,11 +162,12 @@ SizeIndex::Init(Volume* volume)
 	if (error != B_OK)
 		return error;
 
+	// The nodes are added when the index is built, but live queries need
+	// to hear of changes from the start.
 	fVolume->AddNodeListener(this, NULL);
 
-	fNodes = new(std::nothrow) NodeTree;
 	fIteratorsToUpdate = new(std::nothrow) IteratorList;
-	if (fNodes == NULL || fIteratorsToUpdate == NULL)
+	if (fIteratorsToUpdate == NULL)
 		return B_NO_MEMORY;
 
 	return B_OK;
@@ -176,21 +177,23 @@ SizeIndex::Init(Volume* volume)
 int32
 SizeIndex::CountEntries() const
 {
-	return fNodes->CountItems();
+	return IsBuilt() ? fNodes->CountItems() : fVolume->CountIndexedNodes();
 }
 
 
 void
 SizeIndex::NodeAdded(Node* node)
 {
-	fNodes->Insert(node);
+	if (IsBuilt())
+		fNodes->Insert(node);
 }
 
 
 void
 SizeIndex::NodeRemoved(Node* node)
 {
-	fNodes->Remove(node, node);
+	if (IsBuilt())
+		fNodes->Remove(node, node);
 }
 
 
@@ -205,6 +208,16 @@ SizeIndex::NodeChanged(Node* node, uint32 statFields,
 	off_t newSize = node->FileSize();
 	if (newSize == oldSize)
 		return;
+
+	if (!IsBuilt()) {
+		// There is no tree to update, but live queries still need to know.
+		if (node->IsIndexed()) {
+			fVolume->UpdateLiveQueries(node, Name(), Type(),
+				(const uint8*)&oldSize, sizeof(oldSize),
+				(const uint8*)&newSize, sizeof(newSize));
+		}
+		return;
+	}
 
 	NodeTree::Iterator nodeIterator;
 	Node** foundNode = fNodes->Find(SizeIndexPrimaryKey(node, oldSize), node,
@@ -238,6 +251,31 @@ SizeIndex::NodeChanged(Node* node, uint32 statFields,
 	fVolume->UpdateLiveQueries(node, Name(), Type(),
 		(const uint8*)&oldSize, sizeof(oldSize), (const uint8*)&newSize,
 		sizeof(newSize));
+}
+
+
+status_t
+SizeIndex::InternalBuild()
+{
+	NodeTree* nodes = new(std::nothrow) NodeTree;
+	if (nodes == NULL)
+		return B_NO_MEMORY;
+
+	for (NodeIDHashTable::Iterator it = fVolume->GetNodeIterator();
+			Node* node = it.Next();) {
+		if (!node->IsIndexed())
+			continue;
+
+		status_t error = nodes->Insert(node);
+		if (error != B_OK) {
+			delete nodes;
+			return error;
+		}
+	}
+
+	delete fNodes;
+	fNodes = nodes;
+	return B_OK;
 }
 
 
