@@ -458,6 +458,15 @@ static const char* sDeviceNames[] = { DEVICE_PATH, NULL };
 
 static pci_info sInfo;
 static const chip_info* sChip;
+// No function level reset by default. The reference resets the function at
+// every probe, and on Linux that is harmless because the Wi-Fi driver resets
+// the whole chip right after it. Here Wi-Fi is up long before Bluetooth is
+// opened, and after a reset of this function alone the chip answered every
+// read of BAR2 with a target abort (M1 iMac, BCM4378). The chip is reset as
+// a whole anyway when the PCIe host bridge brings up the link (PERST#), so
+// the first open finds the boot ROM. "function_reset true" in the driver
+// settings brings the reference's behaviour back.
+static bool sFunctionReset = false;
 static pci_dma_info sDmaInfo;
 static bool sTrace;
 
@@ -2334,9 +2343,12 @@ bring_up()
 		return status;
 	}
 
-	status = reset_function();
-	if (status != B_OK)
-		return status;
+	if (sFunctionReset) {
+		status = reset_function();
+		if (status != B_OK)
+			return status;
+	} else
+		INFO("no function reset (driver settings)\n");
 
 	config_write(PCI_command, 2, PCI_command_memory | PCI_command_master
 		| PCI_command_int_disable);
@@ -2372,7 +2384,12 @@ bring_up()
 	sMsiConfigured = true;
 
 	sRunning = true;
-	sPollStage = true;
+	// The stage registers are read after an interrupt only, as the reference
+	// does it. Wi-Fi is the other function of the same chip: while its driver
+	// resets the chip (at every firmware start), a read of BAR2 does not
+	// complete and is a bus error. Polling them during the bring-up hit that
+	// on the M1 iMac (the firmware importer had just restarted Wi-Fi).
+	sPollStage = false;
 	sPollInterval = kBringUpPollInterval;
 	sWorker = spawn_kernel_thread(worker_thread, DRIVER_NAME " worker",
 		B_URGENT_DISPLAY_PRIORITY, NULL);
@@ -2635,6 +2652,8 @@ find_chip(bool report)
 	bool enabled = get_driver_boolean_parameter(settings, "enable", false,
 		true);
 	sTrace = get_driver_boolean_parameter(settings, "trace", false, true);
+	sFunctionReset = get_driver_boolean_parameter(settings, "function_reset",
+		false, true);
 	unload_driver_settings(settings);
 
 	if (!enabled && report) {
