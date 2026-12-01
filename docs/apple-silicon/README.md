@@ -50,18 +50,83 @@ In a build directory configured for arm64 whose `UserBuildConfig` includes
 
 	jam -q haiku_loader.efi airos-apple-boot-archive
 	jam -q @minimum-apple build
+	jam -q @apple-airos build
 
 - `haiku_loader.efi`: the EFI loader, as on every arm64 UEFI machine.
 - `airos-apple-boot.tgz`: the boot archive, the kernel and the modules that
   mount the boot volume.
-- `airos-apple-minimum.image`: the minimum system as a bare BFS image, for a
-  USB stick. A lab image unless `APPLE_LAB_IMAGE = 0` is set: it has a shell
-  without a password on the serial port, and whatever else the lab's
-  `APPLE_LAB_*` variables name (LAB.md lists what only a lab image may
-  contain).
+- `airos-apple-minimum.image` (`@minimum-apple`): the minimum system as a
+  bare BFS image, for a USB stick; 600 MiB.
+- `airos-apple.image` (`@apple-airos`): the full air/OS desktop, as the
+  other arm64 machines have it; 3 GiB, of which 1.6 GiB are used. See below.
+
+Both images are bare BFS images with blocks of 4 KiB (the sector size of a
+Mac's SSD) that grow into the partition they are copied to. Both are lab
+images unless `APPLE_LAB_IMAGE = 0` is set: they have a shell without a
+password on the serial port, and whatever else the lab's `APPLE_LAB_*`
+variables name (LAB.md lists what only a lab image may contain).
 
 `tools/mkbundle.py` in the m1n1 fork glues m1n1, the device tree, U-Boot, the
 loader and the boot archive into one file that the Mac starts from memory.
+
+### The full image
+
+`@apple-airos` is the regular image definition (71 applications, 25
+preference panels, the demos) with what air/OS's arm64 release images add
+to it, from the same inputs: Summit and its engine, the owner's
+applications, Mail, the Office, Media and Developer sets, OpenSSH, git,
+nano, Python, Node.js, wpa_supplicant, FFmpeg, the picture libraries of the
+translators, FreeType, HarfBuzz and the Noto fonts, the firmware packages of
+other vendors' Wi-Fi and Bluetooth adapters, `haiku_devel` and binutils:
+115 packages. `tools/apple-silicon/UserBuildConfig` includes
+`tools/airos/ci/UserBuildConfig` for it, and the build directory's
+`UserBuildConfig` names the inputs the way airos-ci does for its own
+images (its `images/build-image.sh` stages them; a copy of the staged
+directories serves):
+
+	HAIKU_ARM64_ZSTD_PACKAGES_DIR = <inputs>/zstd ;
+	HAIKU_PACKAGE_DEFAULT_COMPRESSION = zstd ;
+	AIROS_CI_PACKAGES = <inputs>/packages ;
+	AIROS_CI_FONTS = <inputs>/fonts ;
+	HAIKU_ARM64_FREETYPE_PACKAGES_DIR = <inputs>/freetype ;
+	HAIKU_ARM64_LIBPNG_PACKAGES_DIR = <inputs>/libpng ;
+	HAIKU_ARM64_IMAGE_LIBRARIES_DIR = <inputs>/imagelibs ;
+	HAIKU_ARM64_OPENSSL_PACKAGE = <inputs>/packages/airos_openssl-<version>-arm64.hpkg ;
+	HAIKU_ARM64_FFMPEG_PACKAGES_DIR = <inputs>/ffmpeg ;
+	AIROS_CI_FLUIDLITE = <airos-ci's deps>/arm64/boot/system ;
+	AIROS_CI_LIBS = <inputs>/libs ;
+	AIROS_CI_EGL = <inputs>/egl ;
+	AIROS_CI_DEMOS = <inputs>/demos ;
+	AIROS_CI_ADDONS = <inputs>/add-ons ;
+	include <tree>/tools/apple-silicon/UserBuildConfig ;
+
+These change what the `haiku` package is built against (FreeType, OpenSSL,
+zstd), so the full image has a build directory of its own, apart from the
+minimum image's. The loader and the boot archive for a boot from memory come
+from the same directory as the image they start.
+
+What the other arm64 images have and this one leaves out:
+
+- **Every GPU driver's user land and firmware** (`AIROS_CI_FIRMWARE`,
+  `AIROS_CI_ADRENO`: the Mali and Adreno firmware, Turnip and zink for the
+  Adreno) and the ROCK 5's drivers and settings: no GPU of these Macs has a
+  driver. OpenGL is there and drawn by the CPU: libglvnd and the Mesa
+  library of the arm64 images, which falls back to its software rasterizer
+  where it finds no GPU (GLTeapot runs that way).
+- **The ROCK 5's hardware video decoder** inside the FFmpeg package, hidden
+  by `/boot/system/settings/packages` as on the Raspberry Pi: video is
+  decoded by the CPU.
+- **GLInfo**, which the release images carry in their payload package.
+- **The release identity** (`airos_release`, `airos_payload`): no update
+  feed is published for these machines, so System Updater has nothing to
+  offer and the image keeps Haiku's own repository entry.
+- **Apple's Wi-Fi and Bluetooth firmware**, as in every image:
+  `apple_firmware_import` fetches a Mac's own at boot (a lab image carries
+  the lab Mac's).
+
+`tools/apple-silicon/qemu-image-test.sh` boots either image in an arm64
+QEMU (it adds the EFI system partition a Mac does not need): what was seen
+there is in [STATUS.md](STATUS.md).
 
 ## Where the code is
 
@@ -87,3 +152,4 @@ loader and the boot archive into one file that the Mac starts from memory.
 | Wi-Fi and Bluetooth firmware from the Mac's EFI system partition | `src/bin/apple_firmware_import/` (host test: `test/run.sh`), `data/launch/system` |
 | Bluetooth (BCM4378's second function; not yet run) | `src/add-ons/kernel/drivers/bluetooth/pcie/bcm4377/` |
 | Serial port for user land, lab shell, lab network overlay | `src/add-ons/kernel/drivers/misc/debug_serial.cpp`, `tools/apple-silicon/` |
+| Image profiles (`minimum-apple`, `apple-airos`), QEMU check | `tools/apple-silicon/UserBuildConfig`, `tools/apple-silicon/qemu-image-test.sh`, `tools/airos/ci/UserBuildConfig` |

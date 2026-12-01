@@ -2,6 +2,7 @@
 # build directory's UserBuildConfig.
 #
 #	jam -q @minimum-apple build
+#	jam -q @apple-airos build
 #	jam -q airos-apple-boot-archive haiku_loader.efi
 #
 # minimum-apple is the small bring-up image (a profile name starting with
@@ -9,6 +10,25 @@
 # USB stick. The Mac starts it from memory: m1n1 carries the EFI loader and
 # the boot archive (docs/apple-silicon/BOOT.md), and the kernel then finds
 # the system on the stick.
+#
+# apple-airos is the full air/OS desktop, as the other arm64 machines have
+# it: the regular image definition plus the applications, Summit, OpenSSH,
+# wpa_supplicant, fonts and libraries of the arm64 release images, from the
+# same inputs. The build directory's UserBuildConfig names them the way
+# airos-ci names them for its own images (tools/airos/ci/UserBuildConfig:
+# AIROS_CI_PACKAGES, AIROS_CI_FONTS, HAIKU_ARM64_FREETYPE_PACKAGES_DIR,
+# HAIKU_ARM64_LIBPNG_PACKAGES_DIR, HAIKU_ARM64_IMAGE_LIBRARIES_DIR,
+# HAIKU_ARM64_OPENSSL_PACKAGE, HAIKU_ARM64_FFMPEG_PACKAGES_DIR,
+# AIROS_CI_FLUIDLITE, and HAIKU_ARM64_ZSTD_PACKAGES_DIR with
+# HAIKU_PACKAGE_DEFAULT_COMPRESSION = zstd). Those change what the haiku
+# package is built against, so the two profiles need a build directory each.
+# No GPU has a driver on these machines: the image gets no GPU firmware and
+# no GPU user land. AIROS_CI_LIBS, AIROS_CI_EGL, AIROS_CI_DEMOS and
+# AIROS_CI_ADDONS may name libglvnd, the Mesa library (it draws in software
+# where it finds no GPU), GLTeapot and Terminal's OpenGL renderer; leave out
+# AIROS_CI_FIRMWARE and AIROS_CI_ADRENO. Not a release image (no
+# AIROS_CI_RELEASE_VERSION): no update feed is published for these machines.
+# docs/apple-silicon/README.md has an example.
 
 if $(HAIKU_BUILD_PROFILE) = minimum-apple {
 	HAIKU_IMAGE_SIZE = 600 ;
@@ -21,6 +41,17 @@ HAIKU_IMAGE_LABEL = airOS ;
 
 DefineBuildProfile minimum-apple : image : "airos-apple-minimum.image" ;
 
+APPLE_AIROS_IMAGE = ;
+if $(HAIKU_BUILD_PROFILE) = apple-airos {
+	APPLE_AIROS_IMAGE = 1 ;
+	# The arm64 release images' rules, for this machine: its packages, fonts
+	# and libraries (AirosCIPreImage, called below).
+	AIROS_APPLE = 1 ;
+	include [ FDirName $(HAIKU_TOP) tools airos ci UserBuildConfig ] ;
+	HAIKU_IMAGE_SIZE = $(AIROS_CI_IMAGE_SIZE:E=3072) ;
+}
+DefineBuildProfile apple-airos : image : "airos-apple.image" ;
+
 # The lab overlay: a shell on the serial port (the virtual one of m1n1's
 # hypervisor), which is how the lab runs commands while the machine has no
 # network. A shell without a password on a wire: lab images only.
@@ -31,6 +62,38 @@ DeferredSubInclude HAIKU_TOP tools apple-silicon ;
 
 rule UserBuildConfigRulePreImage
 {
+	# (the build calls this more than once with the same container)
+	if $(APPLE_PRE_IMAGE_DONE) {
+		return ;
+	}
+	APPLE_PRE_IMAGE_DONE = 1 ;
+
+	if $(APPLE_AIROS_IMAGE) {
+		AirosCIPreImage ;
+
+		local rpi = [ FDirName $(HAIKU_TOP) data boot rpi ] ;
+		# An installed system, not an installer medium: straight to the
+		# desktop, as the SD card images of the boards go.
+		local localeSettings = "<apple>Locale settings" ;
+		SEARCH on $(localeSettings) = $(rpi) ;
+		AddFilesToHaikuImage home config settings : $(localeSettings) ;
+		# The FFmpeg package carries the ROCK 5's hardware decoder, which
+		# takes H.264 from FFmpeg's own and then fails where there is no
+		# RK3588 (data/boot/rpi/packages).
+		local packageSettings = <apple>packages ;
+		SEARCH on $(packageSettings) = $(rpi) ;
+		AddFilesToHaikuImage system settings : $(packageSettings) ;
+		# Joins a remembered Wi-Fi network at start. (A lab image has its
+		# own boot script, below, and its network saved where net_server
+		# reads it.)
+		if $(APPLE_LAB_IMAGE) != 1 {
+			local bootScript = <airos-ci>UserBootscript ;
+			SEARCH on $(bootScript)
+				= [ FDirName $(HAIKU_TOP) tools airos ci boot ] ;
+			AddFilesToHaikuImage home config settings boot : $(bootScript) ;
+		}
+	}
+
 	# The clock of these machines keeps UTC, as macOS and Linux expect of
 	# it (it is one offset in the power management chip that all of them
 	# share). The default of the Time preferences is local time.
@@ -71,7 +134,9 @@ rule UserBuildConfigRulePreImage
 		}
 
 		# What the minimum image lacks for Wi-Fi: packages (wpa_supplicant)
-		# and network drivers (broadcomfmac) a lab names.
+		# and network drivers (broadcomfmac) a lab names. The full image
+		# has both: name neither there (a second copy of a driver outside
+		# the package gets loaded over the first).
 		if $(APPLE_LAB_PACKAGES) {
 			local labPackages = <apple-lab-pkg>$(APPLE_LAB_PACKAGES:BS) ;
 			SEARCH on $(labPackages) = $(APPLE_LAB_PACKAGES:D) ;
@@ -120,6 +185,16 @@ rule UserBuildConfigRulePreImage
 			SEARCH on $(mcpSettings) = $(APPLE_LAB_MCP_SETTINGS:D) ;
 			AddFilesToHaikuImage home config settings mcp_server
 				: $(mcpSettings) : settings ;
+		}
+
+		# Keys that may log in over ssh (the full image has OpenSSH, and
+		# net_server starts sshd): a file of public keys a lab keeps
+		# outside the tree.
+		if $(APPLE_LAB_SSH_AUTHORIZED_KEYS) {
+			local keys = <apple-lab>$(APPLE_LAB_SSH_AUTHORIZED_KEYS:BS) ;
+			SEARCH on $(keys) = $(APPLE_LAB_SSH_AUTHORIZED_KEYS:D) ;
+			AddFilesToHaikuImage home config settings ssh
+				: $(keys) : authorized_keys ;
 		}
 
 		# A script the image runs once at its first boot (UserBootscript):

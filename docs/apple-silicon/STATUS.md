@@ -2,13 +2,15 @@
 
 Machine: iMac (24-inch, M1, 2021, two ports), iMac21,2 / J457, 16 GB.
 Tested 2026-12-01 with the minimum image: on a USB stick, started from memory,
-and installed on the internal SSD (see [BOOT.md](BOOT.md)). Wi-Fi was tried
+and installed on the internal SSD (see [BOOT.md](BOOT.md)). The full image
+(first row) was built after that and has not been on the Mac. Wi-Fi was tried
 with the lab image, which has this Mac's own firmware files and the lab's
 network (see [LAB.md](LAB.md)); started by itself from the SSD, that image
 is reached over Wi-Fi.
 
 | Area | State | Evidence, notes |
 | --- | --- | --- |
+| Full desktop image (`@apple-airos`) | built, run in QEMU; not yet on a Mac | `airos-apple.image`: 3 GiB, 1.58 GiB used, BFS with 4 KiB blocks, growable; 115 packages (71 applications, 25 preference panels), what the arm64 release images have less the GPU stacks ([README.md](README.md)). In an arm64 QEMU (`tools/apple-silicon/qemu-image-test.sh`, 2026-12-01): desktop in the first boot, every package activated, GLTeapot drawn by the CPU, Summit and Terminal start, sshd takes the lab's key at the first boot, `apple_firmware_import` quits ("not an Apple Silicon Mac"), no Apple driver loads. What only the Mac can show: the same on its hardware, at 200 % on the 4480x2520 panel, and how the software-drawn desktop feels there |
 | Boot, natively (EL2) | works | syslog on the stick: EL2, physical timer, both USB controllers, user land up |
 | Boot from the internal SSD, standalone | works | GRUB entry "air/OS" on the Fedora ESP chainloads `EFI/airos/haiku_loader.efi`; the loader, kernel and system come from the SSD (partition "airOS"), no USB stick and no tether. The lab image joins its Wi-Fi network by itself and answers on the network 36 s after the start (`mcp_server`: commands, the syslog, screenshots): EL2, boot volume `/dev/disk/nvme/0/9` |
 | Boot under m1n1's hypervisor (EL1) | works | serial console, kernel debugger, shell, pictures of the screen |

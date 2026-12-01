@@ -14,6 +14,24 @@ if [ -x /boot/system/non-packaged/servers/bluetooth_server ]; then
 	/boot/system/non-packaged/servers/bluetooth_server &
 fi
 
+# The full image has OpenSSH. At its first boot the host keys are made after
+# net_server has tried to start sshd, which then gives up: start it once the
+# keys are there, so that the lab reaches a fresh image without a restart.
+if [ -x /boot/system/bin/sshd ]; then
+	(
+		tries=0
+		while [ ! -s /boot/system/settings/ssh/ssh_host_ed25519_key.pub ] \
+				&& [ $tries -lt 150 ]; do
+			sleep 2
+			tries=$((tries + 1))
+		done
+		sleep 2
+		if ! ps | grep -q '[s]shd -D'; then
+			/boot/system/bin/sshd
+		fi
+	) &
+fi
+
 # A native boot has no console. Whatever the lab wants to know from one, it
 # leaves as a script that runs once; its output stays on the disk.
 if [ -f /boot/home/run-once.sh ]; then

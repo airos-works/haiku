@@ -87,11 +87,72 @@ the other lab machines:
   air/OS through its `mcp_server` instead of cutting its power.
 - A screenshot through `mcp_server` is the desktop as the app_server drew it,
   natively too. `lab.sh shot` reads the frame buffer through the hypervisor.
-- No sshd: the minimum image has neither OpenSSL nor `grep`/`sed`, which the
-  arm64 OpenSSH package needs (libedit too). `mcp_server` runs commands and
-  moves files; an image with the regular package set can carry sshd.
+- No sshd in the minimum image: it has neither OpenSSL nor `grep`/`sed`,
+  which the arm64 OpenSSH package needs (libedit too). `mcp_server` runs
+  commands and moves files. The full image has sshd (next section).
 - The minimum image has no `sed`, `grep`, `tar` or `nc`: filter on the build
   server.
+
+## The full image
+
+`@apple-airos` (README.md, "The full image") is built in a directory of its
+own, `/mnt/HaikuWork/m1imac/build-airos`, whose `UserBuildConfig` names a
+copy of the inputs airos-ci staged for its arm64 image
+(`/mnt/HaikuWork/m1imac/image-inputs`, taken from
+`/data2/airos/work/image-arm64` on 2026-12-01; CI makes that directory anew
+for every build, so the build reads the copy) and the same lab overlay as
+the minimum image's, without `APPLE_LAB_PACKAGES` and
+`APPLE_LAB_NET_DRIVERS`: the full image has wpa_supplicant and
+`broadcomfmac` itself.
+
+	cd /mnt/HaikuWork/m1imac/build-airos
+	jam -q -j16 @apple-airos build
+	jam -q -j16 haiku_loader.efi airos-apple-boot-archive
+	tools/lab.sh stick build-airos/airos-apple.image    # the Mac is in Fedora
+	tools/lab.sh ssd build-airos/airos-apple.image
+	LAB_BUILD=/mnt/HaikuWork/m1imac/build-airos tools/lab.sh run   # as a guest
+	tools/lab.sh airos                                  # or standalone
+
+- The loader and the boot archive of a guest run have to be this build
+  directory's (`LAB_BUILD`): its packages are compressed with zstd, which
+  the minimum build's packagefs does not read.
+- `APPLE_LAB_SSH_AUTHORIZED_KEYS` names a file of public keys
+  (`state/lab-overlay/authorized_keys`, the build server's): the image gets
+  it as `~/config/settings/ssh/authorized_keys`, and
+  `ssh baron@$(cat state/airos-address)` logs in. At an image's first boot
+  the host keys are made about a minute in, after net_server has tried to
+  start sshd; the lab boot script starts it then (seen in QEMU: no sshd in
+  the first boot without that).
+- Everything the minimum image's lab overlay does, it does here too: the
+  serial shell, `mcp_server`, the saved network, the SSD's write range, the
+  Mac's own Wi-Fi firmware.
+
+First boot on the Mac, as a guest so that there is a console: pass is the
+desktop in `lab.sh shot` at 200 %, `lab.sh log 'PANIC|apple_'` without a
+panic, the Wi-Fi network joined (`lab.sh ash 'ifconfig'`), `ssh` working,
+`lab.sh ash 'ls /boot/system/packages | wc -l'` giving 115 and
+`lab.sh alog 'package_daemon.*(fail|problem)'` nothing. Then Summit with a
+page from the network, and a video in airTime (decoded and scaled by the
+CPU: what it costs is the thing to measure).
+
+### Without the Mac
+
+`tools/apple-silicon/qemu-image-test.sh` boots an image in an arm64 QEMU
+(EDK2, a USB stick with an EFI system partition added in front of the
+image, 1024x768, port 22 forwarded):
+
+	tools/apple-silicon/qemu-image-test.sh start airos-apple.image \
+		objects/haiku/arm64/release/system/boot/efi/haiku_loader.efi <dir>
+	ssh -p 22437 baron@127.0.0.1
+	tools/apple-silicon/qemu-image-test.sh sh <dir> 'listdev'   # serial shell
+	tools/apple-silicon/qemu-image-test.sh shot <dir> desktop
+	tools/apple-silicon/qemu-image-test.sh stop <dir>
+
+It shows the image itself (packages, first-boot scripts, the desktop, the
+applications) and that the Apple pieces keep still elsewhere. It is not a
+Mac: ACPI instead of a device tree, no Apple device at all. A lab image run
+there carries the lab's files into the virtual machine; nothing of it
+leaves the build server (no network but the forwarded port).
 
 ## What only a lab image may contain
 
@@ -108,10 +169,11 @@ and so has none of this:
 | the serial shell (`apple_serial_shell`, `debug_serial`) and the lab boot script | a shell without a password on a wire; a script that runs whatever is left in `/boot/home/run-once.sh` |
 | `apple_nvme` settings with `writable true` and a block range (`APPLE_LAB_NVME_SETTINGS`) | the range is that of one disk's partition; a user's install gets its own from the installer |
 | a run-once script (`APPLE_LAB_RUN_ONCE`) | lab only |
+| keys that may log in over ssh (`APPLE_LAB_SSH_AUTHORIZED_KEYS`) | a login for whoever holds the lab's key |
 | the Bluetooth stack outside the package and the `bcm4377` settings (`APPLE_LAB_BLUETOOTH`) | switches on a driver that has not been run on hardware |
 
-The lab's image files (`build/airos-apple-minimum.image`, the stick, the
-SSD's partition) therefore never leave the lab, and nothing under `state/`
+The lab's image files (`build/airos-apple-minimum.image`,
+`build-airos/airos-apple.image`, the stick, the SSD's partition) therefore never leave the lab, and nothing under `state/`
 is ever committed.
 
 Things to know:

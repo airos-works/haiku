@@ -131,6 +131,11 @@
 #
 # Unlike the lab configurations (tools/rock5-itx, tools/rpi4) this adds no
 # remote shell, password, keys, probes or diagnostics.
+#
+# tools/apple-silicon/UserBuildConfig includes this file for its apple-airos
+# profile (Apple Silicon Macs: the same inputs as the other arm64 images, in
+# a bare BFS image) with AIROS_APPLE = 1, and calls AirosCIPreImage from its
+# own UserBuildConfigRulePreImage.
 
 HAIKU_IMAGE_LABEL = airOS ;
 HAIKU_IMAGE_HOST_NAME ?= airos ;
@@ -146,6 +151,8 @@ AIROS_ROCK5 = ;
 AIROS_RPI4 = ;
 AIROS_CUBIE = ;
 AIROS_RISCV64 = ;
+# (AIROS_APPLE is set by tools/apple-silicon/UserBuildConfig, before it
+# includes this file)
 switch $(HAIKU_BUILD_PROFILE) {
 	case nightly-airos-x86_64 : {
 		AIROS_X86_64 = 1 ;
@@ -223,7 +230,7 @@ switch $(HAIKU_BUILD_PROFILE) {
 # packages (AIROS_CI_BASE_PACKAGES, UserBuildConfigRulePreImage), and so does
 # zstd, which haiku requires with the zstd build feature: dependency
 # resolution sees those, not the files of AIROS_CI_PACKAGES.
-if $(AIROS_ROCK5) || $(AIROS_RPI4) || $(AIROS_CUBIE) {
+if $(AIROS_ROCK5) || $(AIROS_RPI4) || $(AIROS_CUBIE) || $(AIROS_APPLE) {
 	local package ;
 	for package in [ Glob $(AIROS_CI_PACKAGES) : *.hpkg ] {
 		local name = [ Match "^([^-]+)-" : $(package:BS) ] ;
@@ -373,7 +380,10 @@ rule AirosMoveToPayload package
 }
 
 
-rule UserBuildConfigRulePreImage
+# What the image gets from CI's inputs. A rule of its own, so that a
+# configuration that includes this file (tools/apple-silicon) can add to it:
+# jam keeps one definition of UserBuildConfigRulePreImage, the last.
+rule AirosCIPreImage
 {
 	# The build calls this before the image and again before the CD
 	# (build/jam/images/HaikuCD), with the same container: add everything
@@ -448,7 +458,7 @@ rule UserBuildConfigRulePreImage
 			: $(gpuUserLandJob) ;
 	}
 
-	if $(AIROS_ROCK5) || $(AIROS_RPI4) || $(AIROS_CUBIE) {
+	if $(AIROS_ROCK5) || $(AIROS_RPI4) || $(AIROS_CUBIE) || $(AIROS_APPLE) {
 		# CI stages this architecture-neutral package with zlib, since the
 		# arm64 release package readers may not support the repository's zstd.
 		if ! [ Glob $(AIROS_CI_PACKAGES) : ca_root_certificates-*-any.hpkg ] {
@@ -663,4 +673,10 @@ rule UserBuildConfigRulePreImage
 		AirosRemoveImageFile system cache package-repositories : Haiku ;
 	}
 
+}
+
+
+rule UserBuildConfigRulePreImage
+{
+	AirosCIPreImage ;
 }
