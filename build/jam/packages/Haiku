@@ -99,6 +99,7 @@ AddFilesToPackage add-ons kernel debugger :
 AddFilesToPackage add-ons kernel file_systems
 	: $(SYSTEM_ADD_ONS_FILE_SYSTEMS) ;
 AddFilesToPackage add-ons kernel generic :
+	apple_smc@arm64
 	ata_adapter
 	bios@x86,x86_64
 	dpc

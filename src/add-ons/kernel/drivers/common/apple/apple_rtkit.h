@@ -39,6 +39,13 @@ public:
 };
 
 
+/*!	What an application endpoint (32 and up) received. Called from Poll(),
+	in the context of whoever called that.
+*/
+typedef void (*apple_rtkit_handler)(void* cookie, uint32 endpoint,
+	uint64 message);
+
+
 class AppleRTKit {
 public:
 								AppleRTKit(const char* name);
@@ -58,6 +65,14 @@ public:
 		its "on" power state and knows that the main CPU is up.
 	*/
 			status_t			Boot();
+
+	/*!	Starts an application endpoint of the firmware (32 to 63): from then
+		on it takes messages on it and sends its own, which go to the handler.
+	*/
+			status_t			StartEndpoint(uint32 endpoint);
+			status_t			Send(uint32 endpoint, uint64 message);
+			void				SetHandler(apple_rtkit_handler handler,
+									void* cookie);
 
 	/*!	Handles what the coprocessor has sent: buffer requests, its log.
 		Fails with B_DEV_NOT_READY once the firmware has crashed (its crash
@@ -105,6 +120,8 @@ private:
 			uint64				fEndpoints;
 				// the system endpoints (below 32) the firmware has
 			bool				fCrashed;
+			apple_rtkit_handler	fHandler;
+			void*				fHandlerCookie;
 
 			Buffer				fLogBuffer;
 			Buffer				fCrashBuffer;

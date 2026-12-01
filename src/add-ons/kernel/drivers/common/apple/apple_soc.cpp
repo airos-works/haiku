@@ -13,6 +13,9 @@
 #include <string.h>
 
 #include <KernelExport.h>
+#include <module.h>
+
+#include "apple_smc.h"
 
 extern "C" {
 #include <libfdt.h>
@@ -423,6 +426,18 @@ apple_gpio_output(const void* _spec, bool asserted)
 		return B_BAD_DATA;
 	uint32 pin = fdt32_to_cpu(spec[1]);
 	bool high = asserted != ((fdt32_to_cpu(spec[2]) & 1) != 0);
+
+	if (fdt_node_check_compatible(gFDT, controller, "apple,smc-gpio") == 0) {
+		// a pin of the system management controller: its module has it
+		apple_smc_module_info* smc;
+		status_t status = get_module(APPLE_SMC_MODULE_NAME,
+			(module_info**)&smc);
+		if (status != B_OK)
+			return B_NOT_SUPPORTED;
+		status = smc->set_gpio(pin, high);
+		put_module(APPLE_SMC_MODULE_NAME);
+		return status;
+	}
 
 	volatile uint32* pinRegister;
 	area_id area = pinctrl_map_pin(controller, pin, &pinRegister);

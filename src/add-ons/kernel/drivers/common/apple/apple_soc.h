@@ -56,9 +56,10 @@ status_t apple_dart_bypass(int node, const char* name);
 /*!	Drives a GPIO as an output. \a spec are the three cells of a "*-gpios"
 	entry: the controller's phandle, the pin and the flags (bit 0: active
 	low). \a asserted is the logical level. Works on the SoC's own pin
-	controllers ("apple,pinctrl"); for any other controller (the system
-	management controller's GPIOs) it returns B_NOT_SUPPORTED and touches
-	nothing.
+	controllers ("apple,pinctrl") and, through the apple_smc module, on the
+	GPIOs of the system management controller ("apple,smc-gpio"). For any
+	other controller, or without that module, it returns B_NOT_SUPPORTED
+	and touches nothing.
 */
 status_t apple_gpio_output(const void* spec, bool asserted);
 

@@ -26,7 +26,9 @@ local busManagers = fdt pci scsi usb ;
 local pciBusses = <pci>apple_pcie ;
 local usbBusses = <usb>xhci ;
 local fileSystems = bfs packagefs ;
-local generic = dpc scsi_periph ;
+# apple_smc: the PCIe bridge switches devices on through the system
+# management controller
+local generic = apple_smc dpc scsi_periph ;
 local partitioningSystems = intel efi_gpt session ;
 local diskDrivers = apple_nvme usb_disk ;
 local scsiDrivers = scsi_disk ;

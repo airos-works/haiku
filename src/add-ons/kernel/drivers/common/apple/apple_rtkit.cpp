@@ -135,6 +135,8 @@ AppleRTKit::AppleRTKit(const char* name)
 	fMainPower(POWER_OFF),
 	fEndpoints(0),
 	fCrashed(false),
+	fHandler(NULL),
+	fHandlerCookie(NULL),
 	fLogEntries(0),
 	fLogEntrySize(0)
 {
@@ -470,12 +472,50 @@ AppleRTKit::_Handle(uint32 endpoint, uint64 message)
 			break;
 
 		default:
+			if (endpoint >= EP_FIRST_APPLICATION && fHandler != NULL) {
+				fHandler(fHandlerCookie, endpoint, message);
+				return B_OK;
+			}
 			break;
 	}
 
 	TRACE_ALWAYS("%s: unhandled message %#" B_PRIx64 " for endpoint %" B_PRIu32
 		"\n", fName, message, endpoint);
 	return B_OK;
+}
+
+
+status_t
+AppleRTKit::StartEndpoint(uint32 endpoint)
+{
+	if (endpoint < EP_FIRST_APPLICATION || endpoint >= 64)
+		return B_BAD_VALUE;
+	if ((fEndpoints & (1ULL << endpoint)) == 0) {
+		TRACE_ALWAYS("%s: the firmware has no endpoint %" B_PRIu32 "\n", fName,
+			endpoint);
+		return B_NAME_NOT_FOUND;
+	}
+	return _SendManagement(MGMT_START_ENDPOINT,
+		((uint64)endpoint << 32) | MGMT_START_ENDPOINT_FLAG);
+}
+
+
+status_t
+AppleRTKit::Send(uint32 endpoint, uint64 message)
+{
+	if (fCrashed)
+		return B_DEV_NOT_READY;
+	if (fMailbox == NULL)
+		return B_NO_INIT;
+	return _Send(endpoint, message);
+}
+
+
+void
+AppleRTKit::SetHandler(apple_rtkit_handler handler, void* cookie)
+{
+	fHandler = handler;
+	fHandlerCookie = cookie;
 }
 
 

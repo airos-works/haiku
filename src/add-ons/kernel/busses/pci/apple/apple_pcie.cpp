@@ -609,12 +609,10 @@ ApplePCIeController::_InitPort(int node)
 	// the device's power
 	if (powerGpio != NULL) {
 		status = apple_gpio_output(powerGpio, true);
-		if (status == B_NOT_SUPPORTED) {
-			// It is a GPIO of the system management controller, which has no
-			// driver here. The boot loader leaves the device powered.
-			INFO("port %" B_PRIu32 ": the power enable GPIO is not the "
-				"SoC's; left as it is\n", index);
-		} else if (status != B_OK) {
+		if (status != B_OK) {
+			// On these machines it is a GPIO of the system management
+			// controller. Without it a device that the boot loader left
+			// switched off stays off, and the link down.
 			ERROR("port %" B_PRIu32 ": power enable GPIO: %s\n", index,
 				strerror(status));
 		}
