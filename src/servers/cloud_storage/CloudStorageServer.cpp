@@ -45,6 +45,8 @@ static const bigtime_t kTickInterval = 500000;
 static const bigtime_t kSettleTime = 5000000;
 // A sync's own writes are not the user's changes.
 static const bigtime_t kQuietTime = 3000000;
+// "All files were changed" is not asked about for a folder this small.
+static const int32 kFewChanges = 20;
 // Nobody to work for: the server and its rclone go away.
 static const bigtime_t kIdleTime = 60000000;
 static const int32 kMaxActivity = 500;
@@ -91,9 +93,27 @@ is_resync_error(const BString& error)
 {
 	static const char* const kSigns[] = {
 		"must run --resync", "--resync to recover", "cannot find prior",
-		"filters file has changed", "filters file md5", NULL
+		"filters file has changed", "filters file md5",
+		// The last sync left nothing on either side, and bisync does not
+		// go on from that: "Empty prior Path1 listing".
+		"mpty prior Path", NULL
 	};
 	return contains_any(error, kSigns);
+}
+
+
+/*!	bisync does not sync a side that has lost everything it had ("Empty
+	current Path1 listing. Cannot sync to an empty directory"): an unmounted
+	disk looks like that too. Which side it is, or kCloudSideNone.
+*/
+static int32
+empty_side(const BString& error)
+{
+	if (error.IFindFirst("empty current Path1") >= 0)
+		return kCloudSideLocal;
+	if (error.IFindFirst("empty current Path2") >= 0)
+		return kCloudSideCloud;
+	return kCloudSideNone;
 }
 
 
@@ -104,6 +124,34 @@ is_delete_limit_error(const BString& error)
 		"too many deletes", "max-delete", "all files were changed", NULL
 	};
 	return contains_any(error, kSigns);
+}
+
+
+/*!	bisync stops when no file of a side is as it was at the last sync ("all
+	files were changed"): a clock that was set, or a time zone, can make a
+	whole folder look like that, and copying it all would be the result. A
+	folder of one file that was edited looks like that too. The number of
+	changes it counted on the side with the most ("Path1:    1 changes:"),
+	or -1.
+*/
+static int32
+changes_counted(const BString& output)
+{
+	int32 most = -1;
+	static const char* const kSides[] = { "Path1:", "Path2:", NULL };
+	for (int i = 0; kSides[i] != NULL; i++) {
+		int32 at = 0;
+		while ((at = output.FindFirst(kSides[i], at)) >= 0) {
+			at += strlen(kSides[i]);
+			int count;
+			char word[16];
+			if (sscanf(output.String() + at, " %d %15s", &count, word) == 2
+				&& strcmp(word, "changes:") == 0 && count > most) {
+				most = count;
+			}
+		}
+	}
+	return most;
 }
 
 
@@ -219,6 +267,82 @@ remove_entries(const char* directory, const char* part, bool atEnd)
 }
 
 
+/*!	The name at the end of a line of bisync's records, written with Go's
+	%q: in double quotes, with backslash escapes for what is not printable.
+	false for what this does not understand, and for a name that cannot be a
+	line of a list of files.
+*/
+static bool
+unquote_name(const char* quoted, BString& _name)
+{
+	_name = "";
+	if (*quoted++ != '"')
+		return false;
+	while (*quoted != '\0' && *quoted != '"') {
+		if (*quoted != '\\') {
+			_name << *quoted++;
+			continue;
+		}
+		char escape = *++quoted;
+		if (escape == '\0')
+			return false;
+		quoted++;
+		int digits = 0;
+		switch (escape) {
+			case '\\':
+			case '"':
+			case '\'':
+				_name << escape;
+				continue;
+			case 't':
+				_name << '\t';
+				continue;
+			case 'x':
+				digits = 2;
+				break;
+			case 'u':
+				digits = 4;
+				break;
+			case 'U':
+				digits = 8;
+				break;
+			default:
+				// line ends and the like
+				return false;
+		}
+		uint32 value = 0;
+		for (int i = 0; i < digits; i++) {
+			if (!isxdigit((unsigned char)*quoted))
+				return false;
+			char digit = tolower((unsigned char)*quoted++);
+			value = value * 16 + (digit <= '9' ? digit - '0' : digit - 'a' + 10);
+		}
+		if (escape == 'x') {
+			// a byte of a name that is not UTF-8
+			_name << (char)value;
+		} else if (value < 0x20 || value == 0x7f)
+			return false;
+		else if (value < 0x80)
+			_name << (char)value;
+		else if (value < 0x800) {
+			_name << (char)(0xc0 | (value >> 6))
+				<< (char)(0x80 | (value & 0x3f));
+		} else if (value < 0x10000) {
+			_name << (char)(0xe0 | (value >> 12))
+				<< (char)(0x80 | ((value >> 6) & 0x3f))
+				<< (char)(0x80 | (value & 0x3f));
+		} else if (value < 0x110000) {
+			_name << (char)(0xf0 | (value >> 18))
+				<< (char)(0x80 | ((value >> 12) & 0x3f))
+				<< (char)(0x80 | ((value >> 6) & 0x3f))
+				<< (char)(0x80 | (value & 0x3f));
+		} else
+			return false;
+	}
+	return *quoted == '"' && !_name.IsEmpty();
+}
+
+
 static bool
 is_inside(const BString& path, const BString& directory)
 {
@@ -240,6 +364,7 @@ Account::Account()
 	paused(false),
 	setupDone(false),
 	needsResync(true),
+	emptyRecords(false),
 	needsSignIn(false),
 	lastSync(0),
 	state(kCloudStateIdle),
@@ -248,8 +373,12 @@ Account::Account()
 	total(0),
 	syncRequested(false),
 	allowDeletes(false),
+	emptySide(kCloudSideNone),
+	clearing(kClearNothing),
+	told(kAskedNothing),
 	retried(false),
 	dirty(false),
+	changedInSync(false),
 	lastChange(0),
 	lastAttempt(0),
 	lastEnd(0),
@@ -548,6 +677,7 @@ CloudStorageServer::_LoadSettings()
 		account->paused = stored.GetBool("paused", false);
 		account->setupDone = stored.GetBool("setup_done", false);
 		account->needsResync = stored.GetBool("needs_resync", true);
+		account->emptyRecords = stored.GetBool("empty_records", false);
 		account->needsSignIn = stored.GetBool("needs_sign_in", false);
 		account->lastSync = (time_t)stored.GetInt64("last_sync", 0);
 		account->used = stored.GetInt64("used", 0);
@@ -602,6 +732,7 @@ CloudStorageServer::_SaveSettings()
 		stored.AddBool("paused", account->paused);
 		stored.AddBool("setup_done", account->setupDone);
 		stored.AddBool("needs_resync", account->needsResync);
+		stored.AddBool("empty_records", account->emptyRecords);
 		stored.AddBool("needs_sign_in", account->needsSignIn);
 		stored.AddInt64("last_sync", account->lastSync);
 		stored.AddBool("has_usage", account->hasUsage);
@@ -966,6 +1097,116 @@ CloudStorageServer::_RemoveRecords(const char* id)
 }
 
 
+/*!	Whether bisync's records of the account's last sync list nothing, on
+	either side. It does not sync from such records ("Empty prior Path1
+	listing"), as it takes a side without files for one that is not there;
+	the sync after an empty one has to be a new start, which merges and
+	deletes nothing. A record is a line per file after "#" comments.
+*/
+/*!	Writes the files that bisync's record of the last sync has for one side
+	of the account (kCloudSideLocal or kCloudSideCloud) as a list for
+	rclone's "files from", one name per line, and returns how many there
+	are, or a negative value if there is no such record. These are the
+	files the other side had as well.
+*/
+int32
+CloudStorageServer::_WriteKnownFiles(const Account* account, int32 side,
+	BString& _path)
+{
+	BString marker("..");
+	marker << account->id << "_";
+	BString suffix(side == kCloudSideLocal ? ".path1.lst" : ".path2.lst");
+	BString record;
+	BDirectory dir(fRclone.WorkDirectory().String());
+	BEntry entry;
+	while (record.IsEmpty() && dir.GetNextEntry(&entry) == B_OK) {
+		char name[B_FILE_NAME_LENGTH];
+		if (entry.GetName(name) != B_OK)
+			continue;
+		BString string(name);
+		if (string.FindFirst(marker) >= 0 && string.EndsWith(suffix)) {
+			record = fRclone.WorkDirectory();
+			record << "/" << string;
+		}
+	}
+	if (record.IsEmpty())
+		return -1;
+
+	FILE* in = fopen(record.String(), "r");
+	if (in == NULL)
+		return -1;
+	_path = fRclone.WorkDirectory();
+	_path << "/known" << marker << ".txt";
+	FILE* out = fopen(_path.String(), "w");
+	if (out == NULL) {
+		fclose(in);
+		return -1;
+	}
+	// "- <size> <hash> <id> <time> "<name>"": files have "-" in front,
+	// directories "d".
+	int32 count = 0;
+	BString line;
+	char buffer[4096];
+	while (fgets(buffer, sizeof(buffer), in) != NULL) {
+		line << buffer;
+		if (!line.EndsWith("\n") && !feof(in))
+			continue;
+		line.RemoveLast("\n");
+		int32 quote = line.FindFirst(" \"");
+		BString name;
+		if (line.StartsWith("- ") && quote > 0
+			&& unquote_name(line.String() + quote + 1, name)) {
+			fprintf(out, "%s\n", name.String());
+			count++;
+		}
+		line = "";
+	}
+	fclose(in);
+	if (fclose(out) != 0)
+		return -1;
+	return count;
+}
+
+
+bool
+CloudStorageServer::_RecordsAreEmpty(const char* id)
+{
+	BString marker("..");
+	marker << id << "_";
+	BDirectory dir(fRclone.WorkDirectory().String());
+	BEntry entry;
+	while (dir.GetNextEntry(&entry) == B_OK) {
+		char name[B_FILE_NAME_LENGTH];
+		if (entry.GetName(name) != B_OK)
+			continue;
+		BString string(name);
+		if (string.FindFirst(marker) < 0 || (!string.EndsWith(".path1.lst")
+				&& !string.EndsWith(".path2.lst"))) {
+			continue;
+		}
+		BPath path;
+		if (entry.GetPath(&path) != B_OK)
+			continue;
+		FILE* file = fopen(path.Path(), "r");
+		if (file == NULL)
+			continue;
+		bool empty = true;
+		char line[1024];
+		while (empty && fgets(line, sizeof(line), file) != NULL) {
+			const char* text = line;
+			while (*text == ' ' || *text == '\t')
+				text++;
+			empty = *text == '#' || *text == '\n' || *text == '\r'
+				|| *text == '\0';
+		}
+		fclose(file);
+		if (empty)
+			return true;
+	}
+	return false;
+}
+
+
 void
 CloudStorageServer::_Watch(Account* account)
 {
@@ -1016,6 +1257,11 @@ CloudStorageServer::_PathChanged(BMessage* message)
 			continue;
 		if (account->state == kCloudStateSyncing
 			|| now - account->lastEnd < kQuietTime) {
+			// The sync's own downloads look like this, and so does a file
+			// that is saved while it runs. One more look when it is quiet
+			// settles which it was; that one writes nothing if there was
+			// nothing, and so is the last.
+			account->changedInSync = true;
 			continue;
 		}
 		account->dirty = true;
@@ -1210,6 +1456,7 @@ CloudStorageServer::_SetAccount(BMessage* message)
 			return;
 		}
 		account->needsResync = true;
+		account->emptySide = kCloudSideNone;
 		account->syncRequested = account->setupDone;
 		if (account->state == kCloudStateNoFolder
 			|| account->state == kCloudStateSyncing
@@ -1237,6 +1484,7 @@ CloudStorageServer::_SetAccount(BMessage* message)
 		account->mode = mode;
 		// Two-way starts from what both sides have now.
 		account->needsResync = true;
+		account->emptySide = kCloudSideNone;
 		account->syncRequested = account->setupDone;
 		_Watch(account);
 	}
@@ -1311,6 +1559,7 @@ CloudStorageServer::_SetFolders(BMessage* message)
 		account->setupDone = true;
 		// bisync wants a new start after its rules change.
 		account->needsResync = true;
+		account->emptySide = kCloudSideNone;
 		account->syncRequested = true;
 		if (account->state == kCloudStateSetup
 			|| account->state == kCloudStateSyncing
@@ -1399,6 +1648,7 @@ CloudStorageServer::_SetSettings(BMessage* message)
 		for (int32 i = 0; i < fAccounts.CountItems(); i++) {
 			Account* account = fAccounts.ItemAt(i);
 			account->dirty = false;
+			account->changedInSync = false;
 			_Watch(account);
 		}
 	}
@@ -1951,8 +2201,11 @@ CloudStorageServer::_IsDue(const Account* account, bigtime_t now) const
 {
 	if (!account->setupDone || account->paused || account->needsSignIn)
 		return false;
+	// One that waits for a confirmation is looked at again as well: the
+	// files may be back.
 	if (account->state != kCloudStateIdle
 		&& account->state != kCloudStateError
+		&& account->state != kCloudStateNeedsConfirmation
 		&& account->state != kCloudStateWaiting
 		&& account->state != kCloudStateNoFolder) {
 		return false;
@@ -1962,8 +2215,11 @@ CloudStorageServer::_IsDue(const Account* account, bigtime_t now) const
 	// A folder that is gone is looked for at the pace of a failing sync.
 	if (account->lastAttempt == 0)
 		return true;
-	if (fWatch && account->dirty && now - account->lastChange >= kSettleTime
-		&& now - account->lastEnd >= kQuietTime && account->failures == 0) {
+	if (fWatch && now - account->lastEnd >= kQuietTime
+		&& account->failures == 0
+		&& (account->changedInSync
+			|| (account->dirty
+				&& now - account->lastChange >= kSettleTime))) {
 		return true;
 	}
 	if (fInterval <= 0)
@@ -2056,6 +2312,7 @@ CloudStorageServer::_StartSync(Account* account)
 	account->lastAttempt = now;
 	account->syncRequested = false;
 	account->dirty = false;
+	account->changedInSync = false;
 
 	if (!_FolderIsUsable(account)) {
 		if (account->state != kCloudStateNoFolder) {
@@ -2084,11 +2341,46 @@ CloudStorageServer::_StartSync(Account* account)
 	remote << ":";
 	JsonObject params;
 	const char* method;
-	if (account->mode == kCloudSyncTwoWay) {
+	account->clearing = kClearNothing;
+	if (account->mode != kCloudSyncTwoWay)
+		account->emptySide = kCloudSideNone;
+	if (account->mode == kCloudSyncTwoWay && account->allowDeletes
+		&& account->emptySide != kCloudSideNone && !account->needsResync
+		&& !account->emptyRecords) {
+		// One side has lost all its files, and the user has said that
+		// this is meant. bisync does not go on from there, so what it
+		// would have done is done here: the files that both sides had at
+		// the last sync are deleted on the other side, then the
+		// directories this leaves empty, and bisync starts anew with what
+		// is left. A file that the other side has got since is not in
+		// that record, and stays.
+		int32 other = account->emptySide == kCloudSideLocal
+			? kCloudSideCloud : kCloudSideLocal;
+		BString known;
+		if (_WriteKnownFiles(account, other, known) > 0) {
+			method = "operations/delete";
+			params.Add("fs", other == kCloudSideCloud
+				? remote : account->folder);
+			BStringList files;
+			files.Add(known);
+			JsonObject filter;
+			filter.AddArray("FilesFromRaw", files);
+			params.AddObject("_filter", filter);
+			account->clearing = kClearFiles;
+		} else {
+			// Nothing is known of the last sync: a new start, which
+			// deletes nothing.
+			account->needsResync = true;
+			account->emptySide = kCloudSideNone;
+		}
+	}
+	if (account->clearing != kClearNothing) {
+		// method and params are set
+	} else if (account->mode == kCloudSyncTwoWay) {
 		method = "sync/bisync";
 		params.Add("path1", account->folder);
 		params.Add("path2", remote);
-		if (account->needsResync) {
+		if (account->needsResync || account->emptyRecords) {
 			// A new start merges both sides and deletes nothing; of two
 			// different files with one name the newer one is kept. (Only
 			// then: "resyncMode" alone makes rclone start anew.)
@@ -2199,12 +2491,53 @@ CloudStorageServer::_SyncFinished(Account* account, const Job* job,
 
 	_SaveActivity();
 
+	int32 cleared = account->clearing;
+	account->clearing = kClearNothing;
+	if (cleared == kClearFiles && success) {
+		// The second step: the directories the deleted files were in.
+		int32 other = account->emptySide == kCloudSideLocal
+			? kCloudSideCloud : kCloudSideLocal;
+		BString remote(account->id);
+		remote << ":";
+		BString filters;
+		JsonObject params;
+		params.Add("fs", other == kCloudSideCloud ? remote : account->folder);
+		params.Add("remote", "");
+		params.Add("leaveRoot", true);
+		if (_WriteFilters(account, filters) == B_OK) {
+			BStringList files;
+			files.Add(filters);
+			JsonObject filter;
+			filter.AddArray("FilterFrom", files);
+			params.AddObject("_filter", filter);
+			if (_StartJob(kJobSync, account->id, "operations/rmdirs", params,
+					NULL) == B_OK) {
+				account->clearing = kClearDirectories;
+				account->state = kCloudStateSyncing;
+				return;
+			}
+		}
+	}
+	// A directory that could not be removed comes back empty, no more.
+	if (cleared == kClearDirectories)
+		success = true;
+
 	if (success) {
 		bool first = account->lastSync == 0;
 		account->state = kCloudStateIdle;
 		account->error = "";
 		account->needsResync = false;
+		account->emptyRecords = false;
+		if (cleared != kClearNothing) {
+			// bisync's records are of before: it starts anew with what
+			// is left.
+			account->needsResync = true;
+			account->syncRequested = true;
+		} else if (account->mode == kCloudSyncTwoWay)
+			account->emptyRecords = _RecordsAreEmpty(account->id);
+		account->told = kAskedNothing;
 		account->allowDeletes = false;
+		account->emptySide = kCloudSideNone;
 		account->retried = false;
 		account->failures = 0;
 		account->lastSync = time(NULL);
@@ -2232,13 +2565,56 @@ CloudStorageServer::_SyncFinished(Account* account, const Job* job,
 			"again. Nothing syncs until then."), true);
 		return;
 	}
-	if (is_delete_limit_error(all)) {
+	int32 side = cleared != kClearNothing
+		? (int32)kCloudSideNone : empty_side(all);
+	if (side != kCloudSideNone) {
+		// Said once: this is looked at again with every change and check.
+		bool told = account->told == side;
+		account->told = side;
+		account->emptySide = side;
+		account->allowDeletes = false;
 		account->state = kCloudStateNeedsConfirmation;
-		account->error = text;
-		_Notify(account, B_TRANSLATE("Many files were deleted. The sync "
-			"waits for you to confirm that in Cloud Storage."), true);
+		// The panel says it in its own words; bisync's are about a file
+		// of its records.
+		account->error = "";
+		if (!told) {
+			_Notify(account, side == kCloudSideLocal
+				? B_TRANSLATE("All files are gone from the folder on this "
+					"computer. The sync waits for you to confirm that in "
+					"Cloud Storage.")
+				: B_TRANSLATE("All files are gone from the cloud. The sync "
+					"waits for you to confirm that in Cloud Storage."), true);
+		}
 		return;
 	}
+	account->emptySide = kCloudSideNone;
+	if (!account->retried && all.FindFirst("all files were changed") >= 0
+		&& all.FindFirst("too many deletes") < 0) {
+		// The deletions were within the limit, or that would have been
+		// the error. A few changed files are an ordinary sync of a small
+		// folder; what is safe to do about them is to do it.
+		int32 changes = changes_counted(all);
+		if (changes >= 0 && changes <= kFewChanges) {
+			account->retried = true;
+			account->allowDeletes = true;
+			account->state = kCloudStateIdle;
+			account->syncRequested = true;
+			return;
+		}
+	}
+	if (is_delete_limit_error(all)) {
+		bool told = account->told == kAskedDeleteLimit;
+		account->told = kAskedDeleteLimit;
+		account->state = kCloudStateNeedsConfirmation;
+		account->error = text;
+		if (!told) {
+			_Notify(account, B_TRANSLATE("Many files were deleted or "
+				"changed. The sync waits for you to confirm that in Cloud "
+				"Storage."), true);
+		}
+		return;
+	}
+	account->told = kAskedNothing;
 	// What a second try repairs: the lock of a sync that died, and
 	// bisync's records not matching the folders any more.
 	if (!account->retried && (is_resync_error(all) || is_lock_error(all))) {
@@ -2400,6 +2776,7 @@ CloudStorageServer::_FillAccount(const Account* account,
 	message.AddInt64("used", account->used);
 	message.AddInt64("total", account->total);
 	message.AddBool("first_sync", account->needsResync);
+	message.AddInt32("empty_side", account->emptySide);
 	for (int32 i = 0; i < account->excluded.CountStrings(); i++)
 		message.AddString("excluded", account->excluded.StringAt(i));
 	if (account->state == kCloudStateSyncing) {

@@ -22,6 +22,22 @@ class JsonObject;
 struct cloud_provider;
 
 
+// What a sync job does in place of a sync, when one side of a two-way sync
+// has lost all its files and the user has confirmed it (Account::clearing).
+enum {
+	kClearNothing		= 0,
+	kClearFiles			= 1,	// deleting the other side's files
+	kClearDirectories	= 2		// ... and the directories left empty
+};
+
+// The confirmation that the user has been told about (Account::told): one
+// of these, or the cloud_side that lost its files.
+enum {
+	kAskedNothing		= -1,
+	kAskedDeleteLimit	= 0
+};
+
+
 struct Account {
 								Account();
 
@@ -35,6 +51,7 @@ struct Account {
 	bool						paused;
 	bool						setupDone;		// folders chosen, sync started
 	bool						needsResync;	// the next two-way sync merges
+	bool						emptyRecords;	// the last one left nothing
 	bool						needsSignIn;
 	time_t						lastSync;
 	BStringList					excluded;
@@ -47,8 +64,13 @@ struct Account {
 	int64						total;
 	bool						syncRequested;
 	bool						allowDeletes;
+	int32						emptySide;		// kCloudSide*: lost all files
+	int32						clearing;		// kClear*: what the job does
+	int32						told;			// the confirmation asked for:
+												// a cloud_side, or less
 	bool						retried;		// one repair per failure
 	bool						dirty;			// files changed since the last sync
+	bool						changedInSync;	// ... or during it: look again
 	bigtime_t					lastChange;
 	bigtime_t					lastAttempt;	// 0: none in this session
 	bigtime_t					lastEnd;
@@ -129,6 +151,9 @@ private:
 			void				_RemoveAccount(Account* account,
 									bool deleteRemote);
 			void				_RemoveRecords(const char* id);
+			bool				_RecordsAreEmpty(const char* id);
+			int32				_WriteKnownFiles(const Account* account,
+									int32 side, BString& _path);
 			void				_Watch(Account* account);
 			void				_Unwatch(Account* account);
 			void				_PathChanged(BMessage* message);

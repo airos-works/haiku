@@ -78,7 +78,22 @@ login, notifications, and upload and download limits.
   with "Folder missing" and nothing is touched in the cloud.
 - **Mass deletions wait.** A sync that would delete more than half of the
   files on one side stops (rclone's `--max-delete`); the panel says how many
-  and offers **Delete and sync**.
+  and offers **Delete and sync**. So does one in which no file of a side is
+  as it was (bisync's "all files were changed": a clock that was set can do
+  that), unless it is 20 files or fewer: in a folder with one document,
+  editing the document is that.
+- **A side that has lost all its files waits too**, and is told apart from a
+  folder that is gone: the folder is there and empty, or the cloud is, while
+  the other side still has the files. bisync stops there ("Cannot sync to an
+  empty directory"). The panel says which side it is. Putting files back
+  ends the wait by itself. **Delete and sync** deletes, on the other side,
+  the files that both sides had at the last sync, and the directories that
+  leaves empty; a file the other side got since then is not one of them, and
+  is synced as usual afterwards.
+- **Starting with nothing works.** bisync does not go on from a sync that
+  left no file on either side ("Empty prior Path1 listing"); the sync after
+  such a one is a merge again, which is the same thing when there was
+  nothing.
 - **Removing an account** removes the sign-in and stops the syncing. The
   folder and its files stay; nothing is deleted in the cloud.
 - **Changing the folder** does not move files: the new folder is merged with
@@ -143,14 +158,17 @@ service.
 | the folders of an account | `operations/list` with `dirsOnly` |
 | storage used | `operations/about` |
 | a two-way sync | `sync/bisync` with `resilient`, `recover`, `maxLock 2m`, `conflictResolve newer`, `conflictLoser num`, `createEmptySrcDirs`, the filters file and the work directory; `resync` with `resyncMode newer` for a merge; `force` after **Delete and sync** |
+| **Delete and sync** for a side without files | `operations/delete` on the other side with bisync's record of the last sync as `FilesFromRaw`, `operations/rmdirs` with `leaveRoot`, then a merge |
 | a one-way sync | `sync/copy` with the filters as `_filter` |
 | progress, what was moved | `job/status`, `core/stats` and `core/transferred` of the job's group; deletions and conflicts from bisync's output |
 | limits | `core/bwlimit` |
 
 An account is due for a sync when it was asked for one, when its files
-changed and have been quiet for five seconds (`BPathMonitor`; the server's own
-writes during a sync and three seconds after it do not count), or when the
-interval is over. A failed sync is tried again at the interval, up to four
+changed and have been quiet for five seconds (`BPathMonitor`), or when the
+interval is over. Changes during a sync and three seconds after it are the
+sync's own downloads, or a file saved meanwhile: one more sync follows, which
+finds nothing in the first case and is then the last. An account that waits
+for a confirmation is looked at again in the same way. A failed sync is tried again at the interval, up to four
 intervals apart; a stale lock or bisync's "must run --resync" is repaired once
 by itself. Errors that mean the service does not accept the saved sign-in any
 more put the account in "Sign in again".
@@ -198,6 +216,11 @@ the host:
 - 19 checks of syncing: local and cloud changes, deletions and conflicts in
   both directions, pause, the delete limit and its confirmation, a missing
   and a replaced folder, an unreachable service and its recovery;
+- 28 checks of empty sides (added with the fixes of 2026-12-01): a first sync
+  with nothing on either side and a file saved right after it, a folder and
+  a cloud that lose all their files, with the files put back and with the
+  confirmation (odd names, empty directories, a file added meanwhile), back
+  to nothing and on from there, no sync without a change afterwards;
 - 38 checks of accounts: folders that are refused, a wrong password, a second
   account with unselected folders, download only and upload only, another
   folder, settings, accounts and activity over a restart of the server,
@@ -207,9 +230,16 @@ the host:
   questions (Google's shared client, a client ID) are asked in the window,
   cancelling leaves nothing behind.
 
+On a real account, 2026-12-01: Proton Drive, signed in with a password and a
+two-factor code on an x86_64 desktop; four files went up. The account had
+never used Proton Drive, which rclone reported as a refused redirect; the
+fork's rclone now says to open drive.proton.me once. Its first sync, with
+nothing on either side, is what showed that bisync does not go on from
+there.
+
 Not tested: a completed sign-in to a real Dropbox, Google, Microsoft, Box,
-pCloud, Proton, MEGA or Apple account, and with it those services' own
-behaviour (their storage figures, their two-factor questions); arm64 and
+pCloud, MEGA or Apple account, and with it those services' own behaviour
+(their storage figures, their two-factor questions); arm64 and
 riscv64 at run time (the server, the preferences and rclone are built for
 them; the image test above runs on arm64 as far as an emulated processor
 lets it); an installed system rather than a live session.

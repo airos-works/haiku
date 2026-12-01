@@ -111,6 +111,7 @@ enum {
 //	"error"			string	what went wrong, when something did
 //	"last_sync"		int64	time_t of the last successful sync, 0: never
 //	"first_sync"	bool	the next two-way sync merges the two sides
+//	"empty_side"	int32	cloud_side, with kCloudStateNeedsConfirmation
 //	"has_usage"		bool	"used" and "total" (int64, bytes) are known
 //	"excluded"		strings	folders that do not sync
 //	while syncing:
@@ -135,6 +136,15 @@ enum cloud_sync_mode {
 	kCloudSyncUpload		= 2
 };
 
+// The side of a two-way sync that has no files any more, while the other one
+// still has them: nothing syncs until kCloudAllowDeletes says that this is
+// meant, and the other side is then emptied as well.
+enum cloud_side {
+	kCloudSideNone			= 0,
+	kCloudSideLocal			= 1,	// the folder on this computer
+	kCloudSideCloud			= 2
+};
+
 enum cloud_account_state {
 	// signing in: waiting for the browser or for an answer
 	kCloudStateSigningIn	= 0,
@@ -147,7 +157,8 @@ enum cloud_account_state {
 	kCloudStateError		= 5,
 	// the account does not let us in any more: sign in again
 	kCloudStateNeedsSignIn	= 6,
-	// a sync would delete more than the safety limit: kCloudAllowDeletes
+	// a sync would delete more than the safety limit, or one side has lost
+	// all its files ("empty_side"): kCloudAllowDeletes
 	kCloudStateNeedsConfirmation = 7,
 	// waiting its turn
 	kCloudStateWaiting		= 8,

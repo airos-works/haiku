@@ -539,9 +539,26 @@ AccountView::_UpdateOverview(bool newAccount)
 			action = B_TRANSLATE("Sign in" B_UTF8_ELLIPSIS);
 			break;
 		case kCloudStateNeedsConfirmation:
-			text = B_TRANSLATE("This sync would delete many files, more "
-				"than a sync usually does. If you deleted them on purpose, "
-				"let it continue.");
+			switch (fAccount.GetInt32("empty_side", kCloudSideNone)) {
+				case kCloudSideLocal:
+					text = B_TRANSLATE("All files are gone from the folder "
+						"on this computer, and the cloud still has them. "
+						"If you deleted them on purpose, let the sync "
+						"delete them in the cloud too. If not, put files "
+						"back into the folder.");
+					break;
+				case kCloudSideCloud:
+					text = B_TRANSLATE("All files are gone from the cloud, "
+						"and the folder on this computer still has them. "
+						"If you deleted them on purpose, let the sync "
+						"delete them on this computer too.");
+					break;
+				default:
+					text = B_TRANSLATE("This sync would delete or replace "
+						"far more files than a sync usually does. If you "
+						"deleted or changed them on purpose, let it "
+						"continue.");
+			}
 			action = B_TRANSLATE("Delete and sync");
 			break;
 		case kCloudStateNoFolder:
