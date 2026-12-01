@@ -12,7 +12,6 @@
 */
 
 
-#include <GraphicsDefs.h>
 #include <SupportDefs.h>
 
 
@@ -34,7 +33,6 @@ struct cloud_provider {
 	const char*			id;
 	const char*			backend;	// the rclone backend
 	const char*			name;		// a brand name: not translated
-	rgb_color			color;		// of its badge in lists
 	bool				browser;	// signs in on a web page (OAuth)
 	const char*			description;	// B_TRANSLATE_MARKed
 	const cloud_provider_field* fields;	// ends with a NULL key; may be NULL

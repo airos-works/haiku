@@ -22,6 +22,8 @@ Application CloudStorage :
 ;
 
 Depends CloudStorage : libcolumnlistview.a ;
+Depends [ FGristFiles CloudStorage.rsrc ]
+	: [ GLOB [ FDirName $(SUBDIR) icons ] : *.png ] ;
 
 DoCatalogs CloudStorage :
 	x-vnd.Haiku-CloudStorage

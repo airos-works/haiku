@@ -138,8 +138,10 @@ SignInWindow::SignInWindow(BWindow* owner, const BMessage& state,
 			}
 			fName->SetText(account.GetString("name", ""));
 		}
-	} else
+	} else {
 		fProviders->Select(0);
+		fProviders->MakeFocus(true);
+	}
 	_ProviderSelected();
 
 	BMessage subscribe(kCloudSubscribe);
@@ -230,17 +232,23 @@ SignInWindow::_MakeChooseCard()
 	scroll->SetExplicitMaxSize(BSize(be_plain_font->StringWidth("M") * 13,
 		B_SIZE_UNLIMITED));
 
-	fDescription = make_text("description", 2);
-	fName = new BTextControl("name", B_TRANSLATE("Name:"), "", NULL);
+	fServiceName = new BStringView("service name", "");
+	BFont title(be_bold_font);
+	title.SetSize(be_plain_font->Size() * 1.2f);
+	fServiceName->SetFont(&title);
+	fDescription = make_text("description", 1);
+	fName = new BTextControl("name", B_TRANSLATE("Account name:"), "", NULL);
+	fName->SetAlignment(B_ALIGN_RIGHT, B_ALIGN_LEFT);
 	fName->SetModificationMessage(new BMessage(kMsgNameModified));
-	fFolder = new BTextControl("folder", B_TRANSLATE("Folder:"), "", NULL);
+	fFolder = new BTextControl("folder", B_TRANSLATE("Local folder:"), "", NULL);
+	fFolder->SetAlignment(B_ALIGN_RIGHT, B_ALIGN_LEFT);
 	fFolder->SetToolTip(B_TRANSLATE("The folder on this computer that the "
 		"account syncs to. A folder that has files already is merged with "
 		"the account."));
 	fChoose = new BButton("choose", B_TRANSLATE("Choose" B_UTF8_ELLIPSIS),
 		new BMessage(kMsgChooseFolder));
 
-	fHelp = new BButton("help", B_TRANSLATE("How to get these"
+	fHelp = new BButton("help", B_TRANSLATE("OAuth client setup"
 		B_UTF8_ELLIPSIS), new BMessage(kMsgHelp));
 	fSignIn = new BButton("sign in", B_TRANSLATE("Sign in"),
 		new BMessage(kMsgSignIn));
@@ -257,7 +265,10 @@ SignInWindow::_MakeChooseCard()
 		.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING)
 			.Add(scroll)
 			.AddGroup(B_VERTICAL, B_USE_DEFAULT_SPACING)
-				.Add(fDescription)
+				.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING, 0)
+					.Add(fServiceName)
+					.Add(fDescription, 0)
+				.End()
 				.AddGrid(B_USE_DEFAULT_SPACING, B_USE_SMALL_SPACING)
 					.GetLayout(&fGrid)
 					.Add(fName->CreateLabelLayoutItem(), 0, 0)
@@ -392,7 +403,7 @@ BView*
 SignInWindow::_MakeFoldersCard()
 {
 	BStringView* heading = new BStringView("heading",
-		B_TRANSLATE("Signed in. What should sync to this computer?"));
+		B_TRANSLATE("Choose folders to sync"));
 	BFont bold(be_bold_font);
 	heading->SetFont(&bold);
 	fFolders = new FoldersView("folders");
@@ -414,8 +425,7 @@ SignInWindow::_MakeFoldersCard()
 	BLayoutBuilder::Group<>(card, B_VERTICAL, B_USE_SMALL_SPACING)
 		.SetInsets(B_USE_WINDOW_INSETS)
 		.Add(heading)
-		.Add(new BStringView("hint", B_TRANSLATE("Checked folders sync. "
-			"The others stay in the cloud only.")))
+		.Add(new BStringView("hint", B_TRANSLATE("Unchecked folders stay in the cloud.")))
 		.Add(scroll)
 		.Add(fFoldersNote)
 		.AddStrut(B_USE_SMALL_SPACING)
@@ -436,6 +446,7 @@ SignInWindow::_ProviderSelected()
 	if (provider == NULL)
 		return;
 
+	fServiceName->SetText(provider->name);
 	fDescription->SetText(B_TRANSLATE_NOCOLLECT_ALL(provider->description,
 		"Providers", NULL));
 	if (!fAgain) {
@@ -484,6 +495,7 @@ SignInWindow::_ProviderSelected()
 				"after the label of a field that may stay empty");
 		}
 		BTextControl* control = new BTextControl(field->key, label, "", NULL);
+		control->SetAlignment(B_ALIGN_RIGHT, B_ALIGN_LEFT);
 		if (field->kind == kCloudFieldPassword)
 			control->TextView()->HideTyping(true);
 		if (field->hint != NULL) {
@@ -766,7 +778,7 @@ SignInWindow::_StateChanged(BMessage* state)
 	fOwner.SendMessage(&show);
 	if (accountState == kCloudStateSetup && !fAgain) {
 		BString note;
-		note.SetToFormat(B_TRANSLATE("They sync to %s"),
+		note.SetToFormat(B_TRANSLATE("Local folder: %s"),
 			account.GetString("folder", ""));
 		fFoldersNote->SetText(note);
 		fFolders->SetAccount(fAccountID, BStringList());

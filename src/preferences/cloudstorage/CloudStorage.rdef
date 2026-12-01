@@ -26,3 +26,16 @@ resource vector_icon {
 	$"3C4D364D364031400A07494F51464C464C3A463A46464146050A000100000A01"
 	$"0401020304000A020405060708000A030109000A04010A00"
 };
+
+// Resource names match the stable service IDs in Providers.cpp.
+resource(1, "dropbox") #'PNG ' import "icons/dropbox.png";
+resource(2, "drive") #'PNG ' import "icons/drive.png";
+resource(3, "onedrive") #'PNG ' import "icons/onedrive.png";
+resource(4, "box") #'PNG ' import "icons/box.png";
+resource(5, "pcloud") #'PNG ' import "icons/pcloud.png";
+resource(6, "protondrive") #'PNG ' import "icons/protondrive.png";
+resource(7, "mega") #'PNG ' import "icons/mega.png";
+resource(8, "icloud") #'PNG ' import "icons/icloud.png";
+resource(9, "nextcloud") #'PNG ' import "icons/nextcloud.png";
+resource(10, "webdav") #'PNG ' import "icons/webdav.png";
+resource(11, "sftp") #'PNG ' import "icons/sftp.png";

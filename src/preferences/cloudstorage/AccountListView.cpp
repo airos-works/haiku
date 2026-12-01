@@ -84,8 +84,8 @@ AccountItem::DrawItem(BView* owner, BRect frame, bool complete)
 	float padding = be_control_look->DefaultLabelSpacing();
 	BRect badge(frame.left + padding, frame.top + padding,
 		frame.left + padding + 2 * fLineHeight, frame.bottom - padding);
-	DrawProviderBadge(owner, badge,
-		FindCloudProvider(fAccount.GetString("provider", "")));
+	DrawProviderIcon(owner, badge,
+		fAccount.GetString("provider", ""));
 
 	rgb_color text = ui_color(IsSelected()
 		? B_LIST_SELECTED_ITEM_TEXT_COLOR : B_LIST_ITEM_TEXT_COLOR);
@@ -160,7 +160,7 @@ ProviderItem::DrawItem(BView* owner, BRect frame, bool complete)
 	BRect badge(frame.left + padding, frame.top + padding / 2,
 		frame.left + padding + frame.Height() - padding,
 		frame.bottom - padding / 2);
-	DrawProviderBadge(owner, badge, provider);
+	DrawProviderIcon(owner, badge, provider->id);
 	owner->SetHighColor(ui_color(IsSelected()
 		? B_LIST_SELECTED_ITEM_TEXT_COLOR : B_LIST_ITEM_TEXT_COLOR));
 	owner->DrawString(provider->name,

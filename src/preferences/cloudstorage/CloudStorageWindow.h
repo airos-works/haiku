@@ -18,6 +18,7 @@ class BButton;
 class BCardLayout;
 class BCheckBox;
 class BFilePanel;
+class BGroupLayout;
 class BMenuField;
 class BMessageRunner;
 class BPopUpMenu;
@@ -57,6 +58,7 @@ private:
 			team_id				fServerTeam;
 			BMessageRunner*		fRetry;
 
+			BGroupLayout*		fSidebar;
 			AccountListView*	fList;
 			BButton*			fAdd;
 			BButton*			fRemove;

@@ -82,6 +82,7 @@ private:
 			BCardLayout*		fCards;
 
 			BListView*			fProviders;
+			BStringView*		fServiceName;
 			BTextView*			fDescription;
 			BTextControl*		fName;
 			BTextControl*		fFolder;

@@ -13,8 +13,8 @@
 #include <String.h>
 
 
+class BBitmap;
 class BView;
-struct cloud_provider;
 
 
 // The server, started when it does not run yet.
@@ -24,9 +24,9 @@ BMessenger	CloudServer();
 status_t	CloudRequest(BMessage& request, BMessage* _reply = NULL,
 				BString* _text = NULL);
 
-// A service's mark in lists: a cloud on the service's color.
-void		DrawProviderBadge(BView* view, BRect frame,
-				const cloud_provider* provider, bool enabled = true);
+// The application owns the icons used by both windows.
+const BBitmap* ProviderIconFor(const char* providerID);
+void		DrawProviderIcon(BView* view, BRect frame, const char* providerID);
 
 // One line about an account ("account" message of the server's state).
 BString		AccountStatusText(const BMessage& account);

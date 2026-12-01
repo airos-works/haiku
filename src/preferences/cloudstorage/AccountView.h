@@ -61,7 +61,9 @@ private:
 			BTabView*			fTabs;
 
 			BTextControl*		fName;
+			BCardLayout*		fUsageCards;
 			BStatusBar*			fUsage;
+			BStringView*		fUsageText;
 			BStringView*		fFolder;
 			BButton*			fOpen;
 			BButton*			fChange;

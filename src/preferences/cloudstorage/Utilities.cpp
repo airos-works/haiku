@@ -8,8 +8,8 @@
 
 #include <time.h>
 
+#include <Bitmap.h>
 #include <Catalog.h>
-#include <ControlLook.h>
 #include <DateTimeFormat.h>
 #include <Entry.h>
 #include <FindDirectory.h>
@@ -21,8 +21,6 @@
 #include <View.h>
 
 #include <CloudStorage.h>
-
-#include "Providers.h"
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -65,43 +63,25 @@ CloudRequest(BMessage& request, BMessage* _reply, BString* _text)
 
 
 void
-DrawProviderBadge(BView* view, BRect frame, const cloud_provider* provider,
-	bool enabled)
+DrawProviderIcon(BView* view, BRect frame, const char* providerID)
 {
-	rgb_color color = provider != NULL
-		? provider->color : (rgb_color){ 120, 130, 140, 255 };
-	if (!enabled)
-		color = tint_color(view->LowColor(), B_DARKEN_2_TINT);
+	const BBitmap* bitmap = ProviderIconFor(providerID);
+	if (bitmap == NULL)
+		return;
+
+	float side = floorf(min_c(frame.Width(), frame.Height()));
+	BRect tile(0, 0, side, side);
+	tile.OffsetTo(floorf(frame.left + (frame.Width() - side) / 2),
+		floorf(frame.top + (frame.Height() - side) / 2));
 
 	view->PushState();
-	view->SetDrawingMode(B_OP_OVER);
-	view->SetFlags(view->Flags() | B_SUBPIXEL_PRECISE);
-
-	// a square as wide as the frame is high, with soft corners
-	float size = floorf(min_c(frame.Width(), frame.Height()));
-	BRect square(frame.left, frame.top + floorf((frame.Height() - size) / 2),
-		frame.left + size, 0);
-	square.bottom = square.top + size;
-	float radius = size / 4.5f;
-	view->SetHighColor(color);
-	view->FillRoundRect(square, radius, radius);
-	view->SetHighColor(tint_color(color, B_DARKEN_2_TINT));
-	view->SetPenSize(1);
-	view->StrokeRoundRect(square, radius, radius);
-
-	// the cloud: three puffs on a bar
-	float unit = size / 32.0f;
-	BPoint origin = square.LeftTop();
-	view->SetHighColor(255, 255, 255, enabled ? 255 : 200);
-	view->FillEllipse(origin + BPoint(11.0f * unit, 18.5f * unit),
-		4.8f * unit, 4.8f * unit);
-	view->FillEllipse(origin + BPoint(16.6f * unit, 14.4f * unit),
-		6.4f * unit, 6.4f * unit);
-	view->FillEllipse(origin + BPoint(22.0f * unit, 18.8f * unit),
-		4.4f * unit, 4.4f * unit);
-	view->FillRoundRect(BRect(origin.x + 6.4f * unit, origin.y + 17.2f * unit,
-		origin.x + 26.2f * unit, origin.y + 23.2f * unit), 3 * unit, 3 * unit);
-
+	view->SetHighColor(255, 255, 255);
+	view->FillRoundRect(tile, side / 5, side / 5);
+	float inset = ceilf(side * 0.09f);
+	tile.InsetBy(inset, inset);
+	view->SetDrawingMode(B_OP_ALPHA);
+	view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+	view->DrawBitmap(bitmap, bitmap->Bounds(), tile, B_FILTER_BITMAP_BILINEAR);
 	view->PopState();
 }
 
@@ -201,7 +181,7 @@ UsageText(const BMessage& account)
 {
 	BString text;
 	if (!account.GetBool("has_usage", false)) {
-		text = B_TRANSLATE("The service does not say how much is used.");
+		text = B_TRANSLATE("Usage unavailable");
 		return text;
 	}
 	char used[32];

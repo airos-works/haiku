@@ -21,14 +21,13 @@
 #include <File.h>
 #include <FilePanel.h>
 #include <FindDirectory.h>
-#include <IconUtils.h>
+#include <GroupLayout.h>
 #include <LayoutBuilder.h>
 #include <MenuField.h>
 #include <MenuItem.h>
 #include <MessageRunner.h>
 #include <Path.h>
 #include <PopUpMenu.h>
-#include <Resources.h>
 #include <Roster.h>
 #include <Screen.h>
 #include <ScrollView.h>
@@ -63,26 +62,10 @@ public:
 	IconView(float size)
 		:
 		BView("icon", B_WILL_DRAW),
-		fBitmap(NULL)
+		fBitmap(ProviderIconFor(""))
 	{
 		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 		SetExplicitSize(BSize(size - 1, size - 1));
-		size_t length;
-		const void* data = be_app->AppResources()->LoadResource(
-			B_VECTOR_ICON_TYPE, "BEOS:ICON", &length);
-		if (data == NULL)
-			return;
-		fBitmap = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
-		if (BIconUtils::GetVectorIcon((const uint8*)data, length, fBitmap)
-				!= B_OK) {
-			delete fBitmap;
-			fBitmap = NULL;
-		}
-	}
-
-	virtual ~IconView()
-	{
-		delete fBitmap;
 	}
 
 	virtual void Draw(BRect updateRect)
@@ -91,11 +74,11 @@ public:
 			return;
 		SetDrawingMode(B_OP_ALPHA);
 		SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
-		DrawBitmap(fBitmap, BPoint(0, 0));
+		DrawBitmap(fBitmap, fBitmap->Bounds(), Bounds(), B_FILTER_BITMAP_BILINEAR);
 	}
 
 private:
-	BBitmap*	fBitmap;
+	const BBitmap* fBitmap;
 };
 
 
@@ -123,6 +106,13 @@ CloudStorageWindow::CloudStorageWindow()
 		new BMessage(kMsgRemoveAccount));
 	fRemove->SetEnabled(false);
 
+	BStringView* accountsLabel = new BStringView("accounts label",
+		B_TRANSLATE("Accounts"));
+	accountsLabel->SetFont(be_bold_font);
+	BStringView* settingsLabel = new BStringView("settings label",
+		B_TRANSLATE("Sync settings for all accounts"));
+	settingsLabel->SetFont(be_bold_font);
+
 	fAccountView = new AccountView;
 	BView* cards = new BView("cards", 0);
 	fCards = new BCardLayout;
@@ -135,6 +125,8 @@ CloudStorageWindow::CloudStorageWindow()
 		.SetInsets(B_USE_WINDOW_INSETS)
 		.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING)
 			.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING, 0)
+				.GetLayout(&fSidebar)
+				.Add(accountsLabel)
 				.Add(scroll)
 				.AddGroup(B_HORIZONTAL, B_USE_SMALL_SPACING)
 					.Add(fAdd)
@@ -145,7 +137,11 @@ CloudStorageWindow::CloudStorageWindow()
 			.Add(cards, 1)
 		.End()
 		.Add(new BSeparatorView(B_HORIZONTAL))
-		.Add(_MakeSettings());
+		.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING, 0)
+			.Add(settingsLabel)
+			.Add(_MakeSettings())
+		.End();
+	fSidebar->SetVisible(false);
 
 	_LoadFrame();
 	_Connect();
@@ -193,13 +189,13 @@ CloudStorageWindow::_MakeEmptyCard()
 	rgb_color color = ui_color(B_PANEL_TEXT_COLOR);
 	fEmptyText->SetFontAndColor(be_plain_font, B_FONT_ALL, &color);
 	fEmptyText->SetAlignment(B_ALIGN_CENTER);
-	fEmptyText->SetExplicitMinSize(BSize(be_plain_font->Size() * 28,
-		be_plain_font->Size() * 6));
-	fEmptyText->SetExplicitMaxSize(BSize(be_plain_font->Size() * 34,
-		be_plain_font->Size() * 6));
+	fEmptyText->SetExplicitMinSize(BSize(be_plain_font->Size() * 24,
+		B_SIZE_UNSET));
+	fEmptyText->SetExplicitMaxSize(BSize(be_plain_font->Size() * 32,
+		B_SIZE_UNLIMITED));
 
 	fEmptyAdd = new BButton("empty add",
-		B_TRANSLATE("Add an account" B_UTF8_ELLIPSIS),
+		B_TRANSLATE("Add account" B_UTF8_ELLIPSIS),
 		new BMessage(kMsgAddAccount));
 
 	BView* card = new BView("empty", 0);
@@ -213,9 +209,9 @@ CloudStorageWindow::_MakeEmptyCard()
 			.AddGlue()
 		.End()
 		.Add(fEmptyTitle)
-		.AddGroup(B_HORIZONTAL)
+		.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING, 0)
 			.AddGlue()
-			.Add(fEmptyText)
+			.Add(fEmptyText, 0)
 			.AddGlue()
 		.End()
 		.AddGroup(B_HORIZONTAL)
@@ -255,7 +251,7 @@ CloudStorageWindow::_MakeSettings()
 		B_TRANSLATE_MARK("Every 15 minutes"),
 		B_TRANSLATE_MARK("Every 30 minutes"),
 		B_TRANSLATE_MARK("Every hour"),
-		B_TRANSLATE_MARK("Only when I ask")
+		B_TRANSLATE_MARK("Manually")
 	};
 	static const int32 kLimits[] = { 0, 128, 512, 1024, 5120, 20480 };
 	static const char* const kLimitLabels[] = {
@@ -268,18 +264,18 @@ CloudStorageWindow::_MakeSettings()
 	};
 
 	BMenuField* interval = _MakeMenu("interval",
-		B_TRANSLATE("Look for changes in the cloud:"), "interval", kIntervals,
+		B_TRANSLATE("Check cloud for changes:"), "interval", kIntervals,
 		kIntervalLabels, 6, &fIntervalMenu);
-	BMenuField* upload = _MakeMenu("upload limit", B_TRANSLATE("Upload:"),
+	BMenuField* upload = _MakeMenu("upload limit", B_TRANSLATE("Upload limit:"),
 		"upload_limit", kLimits, kLimitLabels, 6, &fUploadMenu);
 	BMenuField* download = _MakeMenu("download limit",
-		B_TRANSLATE("Download:"), "download_limit", kLimits, kLimitLabels, 6,
+		B_TRANSLATE("Download limit:"), "download_limit", kLimits, kLimitLabels, 6,
 		&fDownloadMenu);
 
 	BMessage* message = new BMessage(kMsgSettingChanged);
 	message->AddString("check", "watch");
 	fWatch = new BCheckBox("watch",
-		B_TRANSLATE("Sync as soon as files in a folder change"), message);
+		B_TRANSLATE("Sync when local files change"), message);
 	message = new BMessage(kMsgSettingChanged);
 	message->AddString("check", "autostart");
 	fAutostart = new BCheckBox("autostart",
@@ -287,7 +283,7 @@ CloudStorageWindow::_MakeSettings()
 	message = new BMessage(kMsgSettingChanged);
 	message->AddString("check", "notify");
 	fNotify = new BCheckBox("notify",
-		B_TRANSLATE("Show notifications about problems and conflicts"),
+		B_TRANSLATE("Notify me about sync problems and conflicts"),
 		message);
 
 	BView* view = new BView("settings", 0);
@@ -378,6 +374,7 @@ CloudStorageWindow::_StateChanged(BMessage* state)
 	const char* selected = fList->SelectedID();
 	BString keep(selected != NULL ? selected : "");
 	fList->SetAccounts(shown);
+	fSidebar->SetVisible(fList->CountItems() > 0);
 	if (fList->CurrentSelection() < 0 && fList->CountItems() > 0) {
 		if (!keep.IsEmpty())
 			fList->SelectID(keep);
@@ -396,10 +393,8 @@ CloudStorageWindow::_StateChanged(BMessage* state)
 		fEmptyTitle->SetText(B_TRANSLATE("Cloud Storage cannot sync"));
 		fEmptyText->SetText(state->GetString("engine_message", ""));
 	} else {
-		fEmptyTitle->SetText(B_TRANSLATE("No accounts yet"));
-		fEmptyText->SetText(B_TRANSLATE("Add an account to keep a folder on "
-			"this computer in sync with Dropbox, Google Drive, OneDrive, "
-			"Proton Drive, Nextcloud and other cloud storage."));
+		fEmptyTitle->SetText(B_TRANSLATE("Connect a cloud account"));
+		fEmptyText->SetText(B_TRANSLATE("Sync a local folder with your cloud storage."));
 	}
 
 	BMessage settings;

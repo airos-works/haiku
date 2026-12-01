@@ -89,45 +89,44 @@ static const char* const kWebDAVOptions[] = { "vendor", "other", NULL };
 
 
 static const cloud_provider kProviders[] = {
-	{ "dropbox", "dropbox", "Dropbox", { 0, 97, 255, 255 }, true,
+	{ "dropbox", "dropbox", "Dropbox", true,
 		B_TRANSLATE_MARK("Sign in on Dropbox's web page."),
 		NULL, NULL, NULL },
-	{ "drive", "drive", "Google Drive", { 15, 157, 88, 255 }, true,
-		B_TRANSLATE_MARK("Sign in on Google's web page, best with an OAuth "
-			"client of your own."),
+	{ "drive", "drive", "Google Drive", true,
+		B_TRANSLATE_MARK("Sign in with Google in your browser. If you have an "
+			"OAuth client, enter its details below."),
 		kGoogleFields, kGoogleOptions,
 		"https://rclone.org/drive/#making-your-own-client-id" },
-	{ "onedrive", "onedrive", "OneDrive", { 0, 120, 212, 255 }, true,
-		B_TRANSLATE_MARK("Sign in on Microsoft's web page. Personal, work "
-			"and school accounts."),
+	{ "onedrive", "onedrive", "OneDrive", true,
+		B_TRANSLATE_MARK("Sign in with your personal, work or school Microsoft "
+			"account in your browser."),
 		NULL, NULL, NULL },
-	{ "box", "box", "Box", { 0, 97, 213, 255 }, true,
+	{ "box", "box", "Box", true,
 		B_TRANSLATE_MARK("Sign in on Box's web page."),
 		NULL, NULL, NULL },
-	{ "pcloud", "pcloud", "pCloud", { 23, 190, 208, 255 }, true,
+	{ "pcloud", "pcloud", "pCloud", true,
 		B_TRANSLATE_MARK("Sign in on pCloud's web page."),
 		NULL, NULL, NULL },
-	{ "protondrive", "protondrive", "Proton Drive", { 109, 74, 255, 255 },
-		false,
+	{ "protondrive", "protondrive", "Proton Drive", false,
 		B_TRANSLATE_MARK("End-to-end encrypted storage. Sign in with your "
 			"Proton account."),
 		kProtonFields, NULL, NULL },
-	{ "mega", "mega", "MEGA", { 217, 39, 46, 255 }, false,
+	{ "mega", "mega", "MEGA", false,
 		B_TRANSLATE_MARK("Sign in with your MEGA e-mail address and "
 			"password."),
 		kMegaFields, NULL, NULL },
-	{ "icloud", "iclouddrive", "iCloud Drive", { 54, 147, 243, 255 }, false,
+	{ "icloud", "iclouddrive", "iCloud Drive", false,
 		B_TRANSLATE_MARK("Sign in with your Apple Account and a verification "
 			"code."),
 		kICloudFields, kICloudOptions, NULL },
-	{ "nextcloud", "webdav", "Nextcloud", { 0, 130, 201, 255 }, false,
-		B_TRANSLATE_MARK("A Nextcloud server, yours or a hosted one."),
+	{ "nextcloud", "webdav", "Nextcloud", false,
+		B_TRANSLATE_MARK("Enter the WebDAV address from your Nextcloud Files settings."),
 		kWebDAVFields, kNextcloudOptions, NULL },
-	{ "webdav", "webdav", "WebDAV", { 90, 107, 123, 255 }, false,
-		B_TRANSLATE_MARK("Any server that speaks WebDAV."),
+	{ "webdav", "webdav", "WebDAV", false,
+		B_TRANSLATE_MARK("Enter the WebDAV address provided by your server."),
 		kWebDAVFields, kWebDAVOptions, NULL },
-	{ "sftp", "sftp", "SFTP", { 77, 91, 102, 255 }, false,
-		B_TRANSLATE_MARK("A folder on a server you reach with SSH."),
+	{ "sftp", "sftp", "SFTP", false,
+		B_TRANSLATE_MARK("Connect to your server with an SSH key or password."),
 		kSFTPFields, NULL, NULL }
 };
 

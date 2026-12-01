@@ -127,8 +127,8 @@ public:
 	{
 		BRect bounds = Bounds();
 		BRect badge(0, 0, bounds.Height(), bounds.Height());
-		DrawProviderBadge(this, badge,
-			FindCloudProvider(fAccount.GetString("provider", "")));
+		DrawProviderIcon(this, badge,
+			fAccount.GetString("provider", ""));
 
 		float left = badge.right + be_control_look->DefaultItemSpacing();
 		float width = bounds.right - left;
@@ -237,7 +237,13 @@ AccountView::_MakeOverview()
 
 	fName = new BTextControl("name", NULL, "", new BMessage(kMsgRename));
 	fUsage = new BStatusBar("usage");
-	fUsage->SetBarHeight(be_plain_font->Size() * 0.9f);
+	fUsage->SetBarHeight(be_plain_font->Size() * 0.7f);
+	fUsageText = new BStringView("usage text", "");
+	BView* storage = new BView("storage", 0);
+	fUsageCards = new BCardLayout;
+	storage->SetLayout(fUsageCards);
+	fUsageCards->AddView(fUsage);
+	fUsageCards->AddView(fUsageText);
 	fFolder = new BStringView("folder", "");
 	fFolder->SetTruncation(B_TRUNCATE_MIDDLE);
 	fFolder->SetExplicitMinSize(BSize(be_plain_font->Size() * 10,
@@ -323,11 +329,11 @@ AccountView::_MakeOverview()
 		.SetInsets(B_USE_SMALL_INSETS, B_USE_DEFAULT_SPACING,
 			B_USE_SMALL_INSETS, 0)
 		.AddGrid(B_USE_DEFAULT_SPACING, B_USE_SMALL_SPACING)
-			.Add(make_label(B_TRANSLATE("Name:")), 0, 0)
+			.Add(make_label(B_TRANSLATE("Account name:")), 0, 0)
 			.Add(fName, 1, 0, 3)
 			.Add(make_label(B_TRANSLATE("Storage:")), 0, 1)
-			.Add(fUsage, 1, 1, 3)
-			.Add(make_label(B_TRANSLATE("Folder:")), 0, 2)
+			.Add(storage, 1, 1, 3)
+			.Add(make_label(B_TRANSLATE("Local folder:")), 0, 2)
 			.Add(fFolder, 1, 2)
 			.Add(fOpen, 2, 2)
 			.Add(fChange, 3, 2)
@@ -409,7 +415,7 @@ AccountView::_MakeActivity()
 	whatWidth += 2 * em;
 	fActivity->AddColumn(new BStringColumn(B_TRANSLATE("Time"), timeWidth,
 		em * 4, em * 30, B_TRUNCATE_END), 0);
-	fActivity->AddColumn(new BStringColumn(B_TRANSLATE("What"), whatWidth,
+	fActivity->AddColumn(new BStringColumn(B_TRANSLATE("Action"), whatWidth,
 		em * 4, em * 30, B_TRUNCATE_END), 1);
 	fActivity->AddColumn(new BStringColumn(B_TRANSLATE("File"), em * 22,
 		em * 6, em * 80, B_TRUNCATE_MIDDLE), 2);
@@ -419,8 +425,6 @@ AccountView::_MakeActivity()
 	BLayoutBuilder::Group<>(view, B_VERTICAL, B_USE_SMALL_SPACING)
 		.SetInsets(B_USE_SMALL_INSETS, B_USE_DEFAULT_SPACING,
 			B_USE_SMALL_INSETS, 0)
-		.Add(make_note("activity note", B_TRANSLATE("What the "
-			"account's syncs did, newest first.")))
 		.Add(fActivity);
 	return view;
 }
@@ -474,10 +478,15 @@ AccountView::_UpdateOverview(bool newAccount)
 	int64 used = fAccount.GetInt64("used", 0);
 	int64 total = fAccount.GetInt64("total", 0);
 	bool hasUsage = fAccount.GetBool("has_usage", false);
-	fUsage->SetMaxValue(total > 0 ? 1000 : 1);
-	fUsage->SetTo(total > 0 && hasUsage
-		? (float)((double)used / (double)total * 1000.0) : 0,
-		UsageText(fAccount), "");
+	BString usage = UsageText(fAccount);
+	if (hasUsage && total > 0) {
+		fUsage->SetMaxValue(1000);
+		fUsage->SetTo((float)((double)used / total * 1000), usage, "");
+		fUsageCards->SetVisibleItem((int32)0);
+	} else {
+		fUsageText->SetText(usage);
+		fUsageCards->SetVisibleItem(1);
+	}
 
 	fFolder->SetText(fAccount.GetString("folder", ""));
 	fFolder->SetToolTip(fAccount.GetString("folder", ""));
