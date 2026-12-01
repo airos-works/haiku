@@ -1,0 +1,44 @@
+/dts-v1/;
+
+/* What apple_firmware_import reads of an Apple Silicon Mac's device tree, as
+   m1n1 and U-Boot hand it over (the test's stand-in; see run.sh). */
+
+/ {
+	compatible = "apple,j457", "apple,t8103", "apple,arm-platform";
+	model = "Apple iMac (24-inch, 2x USB-C, M1, 2021)";
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	chosen {
+		bootargs = "";
+		asahi,efi-system-partition = "5e1f0c2a-7b3d-4e9a-8c41-2d6b9a0e7f13";
+	};
+
+	soc {
+		#address-cells = <2>;
+		#size-cells = <2>;
+
+		pcie@690000000 {
+			#address-cells = <3>;
+			#size-cells = <2>;
+
+			pci@0,0 {
+				#address-cells = <3>;
+				#size-cells = <2>;
+
+				wifi@0,0 {
+					compatible = "pci14e4,4425";
+					local-mac-address = [02 00 00 00 00 01];
+					apple,antenna-sku = "X3";
+					brcm,board-type = "apple,santorini";
+				};
+
+				bluetooth@0,1 {
+					compatible = "pci14e4,5f69";
+					local-bd-address = [01 00 00 00 00 02];
+					brcm,board-type = "apple,santorini";
+				};
+			};
+		};
+	};
+};

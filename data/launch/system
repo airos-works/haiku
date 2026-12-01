@@ -59,6 +59,18 @@ service x-vnd.Haiku-net_server {
 	legacy
 }
 
+# air/OS: an Apple Silicon Mac's Wi-Fi and Bluetooth firmware is Apple's and
+# in no image: this copies it from the vendor firmware archive the Asahi
+# Linux installer left on the Mac's EFI system partition, which it only reads
+# (docs/apple-silicon/LAB.md), and then has the Wi-Fi driver try again. After
+# the first boot it stops at a look at the archive. It quits at once on
+# other machines; only arm64 images have it.
+job apple-firmware-import {
+	launch /system/bin/apple_firmware_import
+	if file_exists /system/bin/apple_firmware_import
+	no_safemode
+}
+
 service x-vnd.Be-PSRV {
 	launch /system/servers/print_server
 	no_safemode

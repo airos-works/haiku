@@ -3,6 +3,7 @@
 SYSTEM_BIN = [ FFilterByBuildFeatures
 	addattr
 	alert
+	apple_firmware_import@arm64
 	arp
 	autologin
 	beep
