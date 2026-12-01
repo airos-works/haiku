@@ -723,6 +723,97 @@ hda_widget_prepare_pin_ctrl(hda_audio_group* audioGroup, hda_widget* widget,
 }
 
 
+//	#pragma mark - Realtek vendor setup
+
+
+/*!	Realtek codecs keep vendor settings in processing coefficients of their
+	vendor widget 0x20.
+*/
+static void
+hda_realtek_write_coef(hda_codec* codec, uint16 index, uint16 value)
+{
+	hda_verb_write(codec, 0x20, VID_SET_COEFFICIENT_INDEX, index);
+	hda_verb_write(codec, 0x20, VID_SET_PROCESSING_COEFFICIENT, value);
+}
+
+
+static void
+hda_realtek_update_coef(hda_codec* codec, uint16 index, uint16 mask,
+	uint16 bits)
+{
+	uint32 value = 0;
+	hda_verb_write(codec, 0x20, VID_SET_COEFFICIENT_INDEX, index);
+	if (hda_verb_read(codec, 0x20, VID_GET_PROCESSING_COEFFICIENT, &value)
+			!= B_OK) {
+		return;
+	}
+	hda_realtek_write_coef(codec, index, (value & ~mask) | bits);
+}
+
+
+/*!	The ALC287 as Linux sets it up (alc_fill_eapd_coef()), and the speakers
+	of the machines whose amplifiers it drives through coefficient 0x26: the
+	Lenovo ThinkPad X12 Detachable Gen 1 and the Legion 7i ones (Linux's
+	ALC287_FIXUP_LEGION_15IMHG05_SPEAKERS). Without that the speaker
+	amplifiers stay off, and the speakers silent.
+*/
+static void
+hda_realtek_alc287_init(hda_codec* codec)
+{
+	hda_realtek_update_coef(codec, 0x10, 1 << 9, 0);
+	hda_realtek_write_coef(codec, 0x08, 0x4ab7);
+
+	switch (codec->subsystem_id) {
+		case 0x17aa508b:	// ThinkPad X12 Detachable Gen 1
+		case 0x17aa3811:	// Legion S7 15IMH05
+		case 0x17aa3813:	// Legion 7i 15IMHG05
+			break;
+		default:
+			return;
+	}
+
+	// Each amplifier (0x41 left, 0x42 right, picked by coefficient 0x24)
+	// gets two commands of four words through coefficient 0x26, which takes
+	// one word after the other.
+	static const struct {
+		uint32 verb;
+		uint16 payload;
+	} kSpeakerVerbs[] = {
+		{ VID_SET_COEFFICIENT_INDEX, 0x24 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x41 },
+		{ VID_SET_COEFFICIENT_INDEX, 0x26 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x0c },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x00 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x1a },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0xb020 },
+		{ VID_SET_COEFFICIENT_INDEX, 0x26 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x02 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x00 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x00 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0xb020 },
+
+		{ VID_SET_COEFFICIENT_INDEX, 0x24 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x42 },
+		{ VID_SET_COEFFICIENT_INDEX, 0x26 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x0c },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x00 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x2a },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0xb020 },
+		{ VID_SET_COEFFICIENT_INDEX, 0x26 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x02 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x00 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0x00 },
+		{ VID_SET_PROCESSING_COEFFICIENT, 0xb020 },
+	};
+	for (uint32 i = 0; i < B_COUNT_OF(kSpeakerVerbs); i++) {
+		hda_verb_write(codec, 0x20, kSpeakerVerbs[i].verb,
+			kSpeakerVerbs[i].payload);
+	}
+	dprintf("hda: ALC287 speaker amplifiers on (subsystem %08" B_PRIx32 ")\n",
+		codec->subsystem_id);
+}
+
+
 //	#pragma mark - audio group functions
 
 
@@ -921,6 +1012,9 @@ hda_codec_parse_audio_group(hda_audio_group* audioGroup)
 				(tmp & 0xf0) == 0x20 ? 0x830 : 0x3030);
 			break;
 		}
+		case 0x10ec0287:
+			hda_realtek_alc287_init(codec);
+			break;
 	}
 
 	return B_OK;
