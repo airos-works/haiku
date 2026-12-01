@@ -64,6 +64,17 @@ file. It can be
   and are. Those of PCIe and the display cannot.
 - **U-Boot switches devices off when it leaves**, the USB controllers among
   them. A driver powers its device up through the power manager (PMGR).
+- **The SSD is a coprocessor that has to be started.** Apple's controller
+  (ANS) speaks NVMe, but it is a firmware on RTKit behind a mailbox, and the
+  boot loaders stop and reset it when they leave. The driver (`apple_nvme`)
+  powers it, starts its CPU, goes through RTKit's handshake (version 12; the
+  firmware asks for buffers for its log, its crash report and its statistics,
+  which have to be entered in an address filter, the SART), and waits for a
+  status register to say the NVMe side is ready. From there it is NVMe 1.1
+  with three changes: a command goes into the queue slot of its tag (no ring),
+  every command is described a second time for the controller's IOMMU, and
+  tags are shared by the admin and the I/O queue. The disk is read-only
+  unless the driver settings say otherwise.
 - **The frame buffer has 10 bits per channel** (x2r10g10b10), 4480x2520 on the
   iMac. Loader, kernel console, frame buffer driver and app_server take it.
 - **No clock.** The real time clock is behind the system management
@@ -86,5 +97,27 @@ file. It can be
   They are counted, not reported. Natively there are none.
 - Memory does not survive a restart: Apple's boot loader clears it. There is
   no "previous syslog" to recover from memory.
+- The SSD's address filter (SART) has five entries in use before any driver
+  comes (0 to 3 and 5, one with flags 0xea instead of 0xff): Apple's boot
+  loader's. A driver may only take free ones, and may only clear its own.
+- The SSD controller's DMA is coherent with the CPU caches: no cache
+  maintenance, checked with reads through one reused bounce buffer against
+  Linux' checksums. (The USB controllers' is treated as not coherent.)
+- The controller's one interrupt (AIC input 590, level) stays up while a
+  completion queue has entries that were not taken: the handler takes them
+  itself, there is nothing to mask. Every command completed by interrupt,
+  under the hypervisor and natively.
+- The disk has 122138133 blocks, which is no multiple of 1 MiB. A `read()`
+  across the end has to return what is left; refusing it loses the last 21
+  blocks for everyone who reads in megabytes. Found by comparing with Linux.
+- The controller's `CC` register already holds the queue entry sizes
+  (0x460000) when the firmware comes up, and the largest transfer is 1 MiB
+  (MDTS 8). There are three namespaces; 2 and 3 are small (3 MiB, 128 MiB),
+  without partitions, and not ours to use.
+- A restart is a reset of the whole machine, so the kernel's shutdown hook
+  tells the SSD first: queues deleted, NVMe shutdown, RTKit to sleep, CPU
+  stopped, device reset. The firmware logs it ("NVMe shutdown start", "saveCtx
+  1 took 73 ms"), and the disk's count of unsafe shutdowns stayed where it
+  was over the restarts that went this way.
 - The hypervisor shell of m1n1 has an `exec` of its own (it assembles its
   argument). Python's is `builtins.exec`.

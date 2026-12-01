@@ -5,7 +5,8 @@ air/OS runs on Apple's M1. The work started on 2026-12-01 on an M1 iMac
 SoC (T8103) is in the Mac mini, MacBook Air and 13 inch MacBook Pro of 2020.
 
 It boots to the desktop from a USB stick, natively and as a guest of m1n1's
-hypervisor. Most of the machine's devices have no driver yet: see
+hypervisor, and reads the internal SSD (writing to it is switched off: the
+disk holds macOS). Most of the machine's devices have no driver yet: see
 [STATUS.md](STATUS.md). How the machine starts is in [BOOT.md](BOOT.md), how
 the lab drives it in [LAB.md](LAB.md).
 
@@ -60,4 +61,6 @@ loader and the boot archive into one file that the Mac starts from memory.
 | Boot archive contents | `build/jam/images/AppleBootImage` |
 | Power domains (PMGR), DART bypass | `src/add-ons/kernel/drivers/common/apple/` |
 | USB (DWC3 as xHCI) | `src/add-ons/kernel/busses/usb/xhci_fdt.cpp` |
+| Internal SSD (ANS) | `src/add-ons/kernel/drivers/disk/apple_nvme/` |
+| Coprocessors (RTKit, mailbox) | `src/add-ons/kernel/drivers/common/apple/apple_rtkit.cpp` |
 | Serial port for user land, lab shell | `src/add-ons/kernel/drivers/misc/debug_serial.cpp`, `tools/apple-silicon/` |
