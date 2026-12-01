@@ -36,7 +36,12 @@ published Asahi and Linux code may be a reference for this downstream work:
 Linux' Bluetooth driver for these chips (`hci_bcm4377.c`, "GPL-2.0-only OR
 MIT", used under MIT), which is the only description of that protocol, and
 the Asahi installer's firmware packaging code (MIT) for the layout of the
-vendor firmware archive.
+vendor firmware archive. Since 2026-12-02 also Linux' `macsmc.c` and
+`macsmc-input.c` (both "GPL-2.0-only OR MIT", used under MIT) for the
+system management controller's notifications. The headphone codec's
+driver is written from the CS42L42 data sheet and m1n1's recording
+experiment (MIT); Linux' audio drivers (GPL) were read for the order the
+hardware wants, nothing of them copied.
 
 **Nothing of this goes to the Asahi Linux project.** They do not accept work
 made with AI tools (<https://asahilinux.org/llm-policy/>), and this port is
