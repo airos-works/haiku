@@ -27,7 +27,11 @@
 	  demultiplex: MSI n is one vector.
 
 	The devices' DMA goes through an IOMMU (a DART per port) that cannot be
-	bypassed: see apple_dart.h. */
+	bypassed (apple_dart.h). Once the bus manager has found the devices, each
+	function is entered in its port's table of requesters with its stream
+	("iommu-map"), and the stream gets an empty address space. Drivers have
+	their memory mapped through the PCI bus manager's DMA module
+	(bus/PCIDma.h), for which this driver is the provider. */
 
 
 #include <stdio.h>
@@ -37,6 +41,7 @@
 
 #include <KernelExport.h>
 #include <bus/PCI.h>
+#include <bus/PCIDma.h>
 #include <device_manager.h>
 
 #include <AutoDeleterDrivers.h>
@@ -48,6 +53,7 @@ extern "C" {
 #include <libfdt.h>
 }
 
+#include "apple_dart.h"
 #include "apple_soc.h"
 
 
@@ -55,6 +61,7 @@ extern "C" {
 #define ERROR(x...)	dprintf("apple_pcie: " x)
 
 #define APPLE_PCIE_DRIVER_MODULE_NAME "busses/pci/apple/driver_v1"
+#define APPLE_PCIE_DMA_MODULE_NAME "busses/pci/apple/dma_v1"
 
 
 extern void* gFDT;
@@ -110,6 +117,7 @@ extern void* gFDT;
 
 #define MAX_PORTS					4
 #define MAX_RANGES					4
+#define MAX_IOMMUS					4
 
 
 device_manager_info* gDeviceManager;
@@ -136,6 +144,15 @@ public:
 									pci_resource_range* range);
 			status_t			Finalize();
 
+			status_t			GetDmaInfo(uint8 bus, uint8 device,
+									uint8 function, pci_dma_info* info);
+			status_t			MapDma(uint8 bus, uint8 device, uint8 function,
+									phys_addr_t physicalAddress, size_t size,
+									uint64* _deviceAddress);
+			status_t			UnmapDma(uint8 bus, uint8 device,
+									uint8 function, uint64 deviceAddress,
+									size_t size);
+
 	// MSIInterface
 	virtual	status_t			AllocateVectors(uint32 count,
 									uint32& startVector, uint64& address,
@@ -154,6 +171,15 @@ private:
 		uint8					subordinateBus;
 	};
 
+	// an entry of "iommu-map": requesters and the streams of a DART they are
+	struct Iommu {
+		uint32					firstRequester;
+		uint32					count;
+		uint32					firstStream;
+		int						node;
+		AppleDart*				dart;
+	};
+
 	static	int					_FindNode(device_node* parent);
 			status_t			_Init();
 			area_id				_MapReg(const char* name, const char* areaName,
@@ -161,6 +187,12 @@ private:
 									phys_addr_t* _base, size_t* _size);
 			status_t			_ParseRanges();
 			void				_InitPort(int node);
+			void				_InitIommus();
+			bool				_FindStream(uint8 bus, uint8 device,
+									uint8 function, AppleDart*& _dart,
+									uint32& _stream);
+			status_t			_MapRequester(Port& port, uint32 index,
+									uint16 requester, uint32 stream);
 			void				_SetupBridge(uint32 index);
 			volatile uint8*		_ConfigAddress(uint8 bus, uint8 device,
 									uint8 function, uint16 offset);
@@ -183,6 +215,10 @@ private:
 			Port				fPorts[MAX_PORTS];
 			pci_resource_range	fRanges[MAX_RANGES];
 			uint32				fRangeCount;
+
+			Iommu				fIommus[MAX_IOMMUS];
+			uint32				fIommuCount;
+			uint32				fIommuMask;
 
 			spinlock			fMsiLock;
 			uint32				fMsiFirstVector;
@@ -219,6 +255,8 @@ ApplePCIeController::ApplePCIeController()
 	fRc(NULL),
 	fRcSize(0),
 	fRangeCount(0),
+	fIommuCount(0),
+	fIommuMask(0xffff),
 	fMsiFirstVector(0),
 	fMsiCount(0),
 	fMsiUsed(0)
@@ -305,6 +343,9 @@ ApplePCIeController::RegisterDevice(device_node* parent)
 		{B_PCI_MSI_CONTROLLER_ADDRESS, B_UINT64_TYPE, {.ui64 = base}},
 		{B_PCI_MSI_REQUESTER_BASE, B_UINT32_TYPE, {.ui32 = 0}},
 		{B_PCI_MSI_REQUESTER_COUNT, B_UINT32_TYPE, {.ui32 = 0x10000}},
+		// the devices' DMA is translated: the bridge maps memory for them
+		{B_PCI_DMA_CONTROLLER_MODULE, B_STRING_TYPE,
+			{.string = APPLE_PCIE_DMA_MODULE_NAME}},
 		{}
 	};
 
@@ -471,10 +512,113 @@ ApplePCIeController::_Init()
 			_SetupBridge(port);
 	}
 
+	_InitIommus();
+
 	if (fMsiCount > 0)
 		msi_set_interface(this);
 
 	return B_OK;
+}
+
+
+/*!	"iommu-map": <first requester, DART, first stream, count> for each range
+	of requester IDs, which are masked with "iommu-map-mask" first. On the
+	M1 every function behind a port is the one stream 1 of that port's DART.
+*/
+void
+ApplePCIeController::_InitIommus()
+{
+	int length;
+	const fdt32_t* mask = (const fdt32_t*)fdt_getprop(gFDT, fFdtNode,
+		"iommu-map-mask", &length);
+	if (mask != NULL && length == 4)
+		fIommuMask = fdt32_to_cpu(*mask);
+	const fdt32_t* map = (const fdt32_t*)fdt_getprop(gFDT, fFdtNode,
+		"iommu-map", &length);
+	if (map == NULL) {
+		ERROR("no \"iommu-map\": no device will be able to do DMA\n");
+		return;
+	}
+
+	for (int i = 0; i + 4 <= length / 4 && fIommuCount < MAX_IOMMUS; i += 4) {
+		Iommu& iommu = fIommus[fIommuCount];
+		iommu.firstRequester = fdt32_to_cpu(map[i]);
+		iommu.node = fdt_node_offset_by_phandle(gFDT, fdt32_to_cpu(map[i + 1]));
+		iommu.firstStream = fdt32_to_cpu(map[i + 2]);
+		iommu.count = fdt32_to_cpu(map[i + 3]);
+		iommu.dart = NULL;
+		if (iommu.node < 0)
+			continue;
+
+		// several ranges may name one DART
+		for (uint32 j = 0; j < fIommuCount; j++) {
+			if (fIommus[j].node == iommu.node)
+				iommu.dart = fIommus[j].dart;
+		}
+		if (iommu.dart == NULL) {
+			AppleDart* dart = new(std::nothrow) AppleDart();
+			status_t status = dart != NULL ? dart->Init(iommu.node)
+				: B_NO_MEMORY;
+			if (status != B_OK) {
+				ERROR("DART of requesters %#" B_PRIx32 " and up: %s\n",
+					iommu.firstRequester, strerror(status));
+				delete dart;
+				continue;
+			}
+			iommu.dart = dart;
+		}
+		fIommuCount++;
+	}
+}
+
+
+bool
+ApplePCIeController::_FindStream(uint8 bus, uint8 device, uint8 function,
+	AppleDart*& _dart, uint32& _stream)
+{
+	uint32 requester = ((uint32)bus << 8 | (uint32)device << 3 | function)
+		& fIommuMask;
+	for (uint32 i = 0; i < fIommuCount; i++) {
+		if (requester >= fIommus[i].firstRequester
+			&& requester - fIommus[i].firstRequester < fIommus[i].count) {
+			_dart = fIommus[i].dart;
+			_stream = fIommus[i].firstStream + requester
+				- fIommus[i].firstRequester;
+			return true;
+		}
+	}
+	return false;
+}
+
+
+/*!	Tells the port which stream of its DART the requester \a requester is: a
+	table of 64 entries per port. Without an entry the requester's DMA goes
+	nowhere.
+*/
+status_t
+ApplePCIeController::_MapRequester(Port& port, uint32 index, uint16 requester,
+	uint32 stream)
+{
+	for (int i = 0; i < PORT_RID2SID_COUNT; i++) {
+		volatile uint32& entry = port.registers[PORT_RID2SID(i) / 4];
+		uint32 value = entry;
+		if ((value & PORT_RID2SID_VALID) != 0) {
+			if ((value & PORT_RID2SID_RID_MASK) == requester)
+				return B_OK;
+			continue;
+		}
+		value = stream << PORT_RID2SID_SID_SHIFT | requester
+			| PORT_RID2SID_VALID;
+		entry = value;
+		// not every entry is there on every machine
+		if (entry != value)
+			return B_DEVICE_FULL;
+		INFO("port %" B_PRIu32 ": requester %02x:%02x.%x is stream %" B_PRIu32
+			" (entry %d: %#" B_PRIx32 ")\n", index, requester >> 8,
+			(requester >> 3) & 0x1f, requester & 7, stream, i, value);
+		return B_OK;
+	}
+	return B_DEVICE_FULL;
 }
 
 
@@ -838,10 +982,101 @@ ApplePCIeController::GetRange(uint32 index, pci_resource_range* range)
 }
 
 
+/*!	Called when the PCI bus manager knows the devices: every function found
+	behind a port gets its stream, and the stream an address space of its
+	own, empty to begin with.
+*/
 status_t
 ApplePCIeController::Finalize()
 {
+	for (uint32 index = 0; index < MAX_PORTS; index++) {
+		Port& port = fPorts[index];
+		if (!port.present || !port.linkUp)
+			continue;
+		for (uint32 bus = port.secondaryBus; bus <= port.subordinateBus;
+				bus++) {
+			for (uint32 device = 0; device < 32; device++) {
+				for (uint32 function = 0; function < 8; function++) {
+					uint32 vendor;
+					ReadConfig(bus, device, function, PCI_vendor_id, 2,
+						vendor);
+					if (vendor == 0xffff) {
+						if (function == 0)
+							break;
+						continue;
+					}
+					AppleDart* dart;
+					uint32 stream;
+					if (!_FindStream(bus, device, function, dart, stream)) {
+						ERROR("%02" B_PRIx32 ":%02" B_PRIx32 ".%" B_PRIx32
+							": no stream of a DART: no DMA\n", bus, device,
+							function);
+						continue;
+					}
+					status_t status = _MapRequester(port, index,
+						bus << 8 | device << 3 | function, stream);
+					if (status == B_OK)
+						status = dart->AttachStream(stream);
+					if (status != B_OK) {
+						ERROR("%02" B_PRIx32 ":%02" B_PRIx32 ".%" B_PRIx32
+							": stream %" B_PRIu32 ": %s\n", bus, device,
+							function, stream, strerror(status));
+					}
+				}
+			}
+		}
+	}
 	return B_OK;
+}
+
+
+//	#pragma mark - DMA
+
+
+status_t
+ApplePCIeController::GetDmaInfo(uint8 bus, uint8 device, uint8 function,
+	pci_dma_info* info)
+{
+	info->granule = APPLE_DART_PAGE_SIZE;
+	if (bus == 0) {
+		// the root ports do none
+		info->translated = false;
+		info->address_limit = UINT64_MAX;
+		return B_OK;
+	}
+	AppleDart* dart;
+	uint32 stream;
+	if (!_FindStream(bus, device, function, dart, stream)
+		|| !dart->IsAttached(stream)) {
+		return B_NOT_SUPPORTED;
+	}
+	info->translated = true;
+	info->address_limit = dart->AddressLimit();
+	return B_OK;
+}
+
+
+status_t
+ApplePCIeController::MapDma(uint8 bus, uint8 device, uint8 function,
+	phys_addr_t physicalAddress, size_t size, uint64* _deviceAddress)
+{
+	AppleDart* dart;
+	uint32 stream;
+	if (!_FindStream(bus, device, function, dart, stream))
+		return B_NOT_SUPPORTED;
+	return dart->Map(stream, physicalAddress, size, _deviceAddress);
+}
+
+
+status_t
+ApplePCIeController::UnmapDma(uint8 bus, uint8 device, uint8 function,
+	uint64 deviceAddress, size_t size)
+{
+	AppleDart* dart;
+	uint32 stream;
+	if (!_FindStream(bus, device, function, dart, stream))
+		return B_NOT_SUPPORTED;
+	return dart->Unmap(stream, deviceAddress, size);
 }
 
 
@@ -867,6 +1102,9 @@ ApplePCIeController::AllocateVectors(uint32 count, uint32& startVector,
 		startVector = fMsiFirstVector + first;
 		address = MSI_DOORBELL;
 		data = first;
+		locker.Unlock();
+		INFO("MSI %" B_PRIu32 " to %" B_PRIu32 " allocated: vector %" B_PRIu32
+			" and up\n", first, first + count - 1, startVector);
 		return B_OK;
 	}
 	return B_NO_MEMORY;
@@ -935,6 +1173,28 @@ static pci_controller_module_info sApplePCIeDriver = {
 	}
 };
 
+static pci_dma_controller_module_info sApplePCIeDma = {
+	.info = {
+		.name = APPLE_PCIE_DMA_MODULE_NAME,
+	},
+	.get_info = [](void* cookie, uint8 bus, uint8 device, uint8 function,
+			pci_dma_info* info) {
+		return ((ApplePCIeController*)cookie)->GetDmaInfo(bus, device,
+			function, info);
+	},
+	.map = [](void* cookie, uint8 bus, uint8 device, uint8 function,
+			phys_addr_t physicalAddress, size_t size, uint32 flags,
+			uint64* _deviceAddress) {
+		return ((ApplePCIeController*)cookie)->MapDma(bus, device, function,
+			physicalAddress, size, _deviceAddress);
+	},
+	.unmap = [](void* cookie, uint8 bus, uint8 device, uint8 function,
+			uint64 deviceAddress, size_t size) {
+		return ((ApplePCIeController*)cookie)->UnmapDma(bus, device, function,
+			deviceAddress, size);
+	}
+};
+
 module_dependency module_dependencies[] = {
 	{B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&gDeviceManager},
 	{B_PCI_MODULE_NAME, (module_info**)&gPCI},
@@ -943,5 +1203,6 @@ module_dependency module_dependencies[] = {
 
 module_info* modules[] = {
 	(module_info*)&sApplePCIeDriver,
+	(module_info*)&sApplePCIeDma,
 	NULL
 };

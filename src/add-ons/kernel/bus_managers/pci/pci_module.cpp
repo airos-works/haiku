@@ -170,6 +170,38 @@ static pci_intx_module_info sIntxModule = {
 };
 
 
+static pci_dma_module_info sDmaModule = {
+	.info = { B_PCI_DMA_MODULE_NAME, 0, pci_intx_std_ops },
+	.get_info = [](uint8 bus, uint8 device, uint8 function,
+			pci_dma_info* info) {
+		PCIDev* dev;
+		CHECK_RET(ResolveBDF(bus, device, function, dev));
+		return gPCI->GetDmaInfo(dev, info);
+	},
+	.map = [](uint8 bus, uint8 device, uint8 function,
+			phys_addr_t physicalAddress, size_t size, uint32 flags,
+			uint64* _deviceAddress) {
+		PCIDev* dev;
+		CHECK_RET(ResolveBDF(bus, device, function, dev));
+		return gPCI->MapDma(dev, physicalAddress, size, flags, _deviceAddress);
+	},
+	.unmap = [](uint8 bus, uint8 device, uint8 function, uint64 deviceAddress,
+			size_t size) {
+		PCIDev* dev;
+		CHECK_RET(ResolveBDF(bus, device, function, dev));
+		return gPCI->UnmapDma(dev, deviceAddress, size);
+	},
+	.get_address = [](uint8 bus, uint8 device, uint8 function,
+			uint8* _domain, uint8* _hardwareBus) {
+		PCIDev* dev = NULL;
+		CHECK_RET(ResolveBDF(bus, device, function, dev));
+		*_domain = dev->domain;
+		*_hardwareBus = dev->bus;
+		return (status_t)B_OK;
+	}
+};
+
+
 module_dependency module_dependencies[] = {
 	{B_DEVICE_MANAGER_MODULE_NAME, (module_info **)&gDeviceManager},
 	{}
@@ -190,6 +222,7 @@ module_info *modules[] = {
 	(module_info *)&sOldPCIModule,
 	(module_info *)&gPCIHotplugModule,
 	(module_info *)&sIntxModule,
+	(module_info *)&sDmaModule,
 	(module_info *)&gPCIRootModule,
 	(module_info *)&gPCIDeviceModule,
 	(module_info *)&gPCILegacyDriverModule,

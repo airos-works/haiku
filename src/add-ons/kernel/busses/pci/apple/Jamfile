@@ -9,12 +9,13 @@ SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
 # The PCIe host bridge of Apple Silicon Macs
 KernelAddon <pci>apple_pcie :
 	apple_pcie.cpp
+	apple_dart.cpp
 	apple_soc.cpp
 	fdt.c
 	fdt_ro.c
 ;
 
-SEARCH on [ FGristFiles apple_soc.cpp ]
+SEARCH on [ FGristFiles apple_dart.cpp apple_soc.cpp ]
 	= [ FDirName $(HAIKU_TOP) src add-ons kernel drivers common apple ] ;
 SEARCH on [ FGristFiles fdt.c fdt_ro.c ]
 	= [ FDirName $(HAIKU_TOP) src libs libfdt ] ;
