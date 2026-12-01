@@ -2,6 +2,12 @@
 # (tools/apple-silicon/serial_shell.cpp).
 /boot/home/config/non-packaged/bin/apple_serial_shell &
 
+# What a lab image knows of its network is for the owner alone, whatever
+# modes the build gave the files.
+chmod -f 600 /boot/system/settings/network/wireless_networks \
+	/boot/home/config/settings/mcp_server/settings
+chmod -f 700 /boot/home/config/settings/mcp_server
+
 # A native boot has no console. Whatever the lab wants to know from one, it
 # leaves as a script that runs once; its output stays on the disk.
 if [ -f /boot/home/run-once.sh ]; then
