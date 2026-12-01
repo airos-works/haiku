@@ -91,11 +91,24 @@ ObjectCache::Init(const char* name, size_t objectSize, size_t alignment,
 	if (smp_get_num_cpus() == 1)
 		this->flags |= CACHE_NO_DEPOT;
 
+	// A depot holds up to two magazines per CPU plus maxMagazineCount full
+	// ones, and only the low resource handler empties it, so on a machine
+	// with free memory every object that ever passed through it stays
+	// allocated. Bound the bytes a default magazine holds, and give caches
+	// of objects too large for two of them to fit no depot at all: their
+	// allocations are rare and expensive anyway, and the depot held 8 to
+	// 10 MiB of free 256 KiB packagefs buffers on an idle system (#245).
+	static const size_t kMaxMagazineBytes = 64 * 1024;
+	if (magazineCapacity == 0 && object_size * 2 > kMaxMagazineBytes)
+		this->flags |= CACHE_NO_DEPOT;
+
 	if (!(this->flags & CACHE_NO_DEPOT)) {
 		// Determine usable magazine configuration values if none had been given
 		if (magazineCapacity == 0) {
 			magazineCapacity = objectSize < 256
 				? 32 : (objectSize < 512 ? 16 : 8);
+			magazineCapacity = min_c(magazineCapacity,
+				kMaxMagazineBytes / object_size);
 		}
 		if (maxMagazineCount == 0)
 			maxMagazineCount = magazineCapacity / 2;

@@ -1148,11 +1148,17 @@ packagefs_std_ops(int32 op, ...)
 				return error;
 			}
 
+			// Each read takes one of these 256 KiB buffers and frees it
+			// when it is done. Without a depot a freed buffer goes back to
+			// its slab at once; with one, the per-CPU magazines kept every
+			// buffer that boot ever had in use at the same time wired (8 to
+			// 10 MiB on an idle 4-CPU system, #245). Reads under memory
+			// pressure still make progress through the fallback buffer.
 			object_cache* quadChunkCache;
 			PackageFileHeapAccessorBase::sQuadChunkCache = quadChunkCache =
 				create_object_cache("pkgfs heap buffers",
 					PackageFileHeapAccessorBase::kChunkSize * 4,
-					0);
+					CACHE_NO_DEPOT);
 			PackageFileHeapAccessorBase::sQuadChunkFallbackBuffer =
 				object_cache_alloc(quadChunkCache, 0);
 
