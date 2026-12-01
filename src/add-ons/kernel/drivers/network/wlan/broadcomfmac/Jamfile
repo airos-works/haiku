@@ -27,6 +27,14 @@ if $(TARGET_ARCH) = arm64 {
 	SubDirCcFlags [ FDefines BWFM_SDIO ] ;
 }
 
+local appleLibraries ;
+if $(TARGET_ARCH) = arm64 {
+	# Apple Silicon: board type, calibration data and MAC address of the
+	# BCM4378 are in the device tree
+	SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+	appleLibraries = libapple_pci_fdt.a ;
+}
+
 KernelAddon broadcomfmac :
 	bwfm.c
 	if_bwfm_pci.c
@@ -34,9 +42,11 @@ KernelAddon broadcomfmac :
 	glue.c
 	:
 	$(sdioLibraries)
+	$(appleLibraries)
 	openbsd_wlan.a
 	libfreebsd_network.a
 	;
+
 
 if $(TARGET_ARCH) = arm64 {
 	SubInclude HAIKU_TOP src add-ons kernel drivers network wlan broadcomfmac host ;

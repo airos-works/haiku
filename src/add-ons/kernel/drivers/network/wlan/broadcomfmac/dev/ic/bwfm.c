@@ -44,6 +44,8 @@
 #include <net80211/ieee80211_priv.h>
 #undef DPRINTF
 
+#include "bwfm_apple.h"
+
 #define NBPFILTER 0
 #define IPL_SOFTNET IPL_NET
 #define delay(us) DELAY(us)
@@ -338,6 +340,31 @@ bwfm_preinit(struct bwfm_softc *sc)
 	}
 
 	printf("%s: address %s\n", DEVNAME(sc), ether_sprintf(ic->ic_myaddr));
+
+#ifdef __HAIKU__
+	{
+		/* which firmware, and what it is given besides its NVRAM */
+		char version[128];
+		size_t length;
+
+		memset(version, 0, sizeof(version));
+		if (bwfm_fwvar_var_get_data(sc, "ver", version,
+		    sizeof(version) - 1) == 0) {
+			length = strlen(version);
+			while (length > 0 && (version[length - 1] == '\n'
+			    || version[length - 1] == '\r'))
+				version[--length] = '\0';
+			printf("%s: firmware: %s\n", DEVNAME(sc), version);
+		}
+		if (sc->sc_clmsize != 0 || sc->sc_txcapsize != 0
+		    || sc->sc_calsize != 0) {
+			printf("%s: regulatory data (CLM) %zu bytes, transmit "
+			    "power caps %zu bytes, calibration %zu bytes\n",
+			    DEVNAME(sc), sc->sc_clmsize, sc->sc_txcapsize,
+			    sc->sc_calsize);
+		}
+	}
+#endif
 
 	bwfm_process_blob(sc, "clmload", &sc->sc_clm, &sc->sc_clmsize);
 	bwfm_process_blob(sc, "txcapload", &sc->sc_txcap, &sc->sc_txcapsize);
@@ -3176,7 +3203,7 @@ bwfm_nvram_convert(int node, u_char **bufp, size_t *sizep, size_t *newlenp)
 		++count;
 	}
 
-#if defined(__HAVE_FDT)
+#if defined(__HAVE_FDT) || defined(BWFM_APPLE_FDT)
 	/*
 	 * Append MAC address if one is provided in the device tree.
 	 * This is needed on Apple Silicon Macs.
@@ -3191,8 +3218,18 @@ bwfm_nvram_convert(int node, u_char **bufp, size_t *sizep, size_t *newlenp)
 			    "macaddr=%02x:%02x:%02x:%02x:%02x:%02x",
 			    enaddr[0], enaddr[1], enaddr[2], enaddr[3],
 			    enaddr[4], enaddr[5]);
+#ifdef __HAIKU__
+			/*
+			 * Terminate the last variable if the file did not: *dst
+			 * is not written yet, and a second NUL after a
+			 * terminated variable ends the list before the address.
+			 */
+			if (count > 0)
+				*dst++ = '\0';
+#else
 			if (*dst)
 				*dst++ = '\0';
+#endif
 			memcpy(dst, macaddr, strlen(macaddr));
 			dst += strlen(macaddr);
 		}
