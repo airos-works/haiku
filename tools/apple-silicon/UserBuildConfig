@@ -203,6 +203,18 @@ rule UserBuildConfigRulePreImage
 				: $(hotplugSettings) : xhci ;
 		}
 
+		# CPU frequency scaling (the apple_cluster cpufreq module, which no
+		# one has run on hardware yet: it loads only if the kernel settings
+		# say so). The file takes the place of the image's kernel settings,
+		# which are all comments.
+		if $(APPLE_LAB_CPUFREQ) = 1 {
+			local cpufreqSettings = <apple-lab>kernel-cpufreq.settings ;
+			SEARCH on $(cpufreqSettings)
+				= [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+			AddFilesToHaikuImage home config settings kernel drivers
+				: $(cpufreqSettings) : kernel ;
+		}
+
 		# What makes a lab machine reachable over its Wi-Fi without anyone
 		# at it: the saved network net_server joins at its start, and
 		# mcp_server's settings with the service on and the lab's token.

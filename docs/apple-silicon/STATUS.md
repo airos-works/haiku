@@ -38,5 +38,6 @@ is reached over Wi-Fi.
 | Sound | no | |
 | GPU | no | software rendering |
 | Camera, microphones | no | |
-| CPU frequency, idle states | no | the CPUs run at the speed m1n1 set (2064 / 3204 MHz) |
+| CPU frequency | module written, not yet run; off by default | `apple_cluster` (`power/cpufreq/apple_cluster`, after OpenBSD's `aplcpu.c` and m1n1's `cpufreq.c`): one P-state per cluster from the device tree's operating points, driven by the scheduler's requests; loads only with `apple_cpufreq true` in the kernel settings. Never a turbo-mode point, and never faster than the cluster was found unless `apple_cpufreq_max_mhz` says how fast. What it reads of the device tree passes a host test, also on the lab Mac's real tree (efficiency cores 600 to 2064 MHz in 5 points, performance cores 600 to 3204 MHz in 15). Without it the clusters stay as m1n1 left them: by m1n1's table 2064 MHz for the efficiency cores and 1956 MHz (not the 3204 MHz About shows, which is the device tree's maximum) for the performance cores; the module's first log lines will say. Test steps: LAB.md |
+| CPU idle states | no | |
 | Sleep | no | |

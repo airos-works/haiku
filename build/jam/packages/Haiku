@@ -130,6 +130,10 @@ AddFilesToPackage add-ons kernel interrupt_controllers :
 	openpic@ppc
 	;
 AddFilesToPackage add-ons kernel power cpufreq :
+	# Apple Silicon Macs' cluster P-states. Not yet run on hardware: loads
+	# only with "apple_cpufreq true" in the kernel settings
+	# (docs/apple-silicon/LAB.md)
+	apple_cluster@arm64
 	amd_pstates@x86,x86_64
 	intel_pstates@x86,x86_64
 	;

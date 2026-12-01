@@ -141,6 +141,7 @@ there is in [STATUS.md](STATUS.md).
 | Power domains (PMGR), DART bypass | `src/add-ons/kernel/drivers/common/apple/` |
 | USB (DWC3 as xHCI) | `src/add-ons/kernel/busses/usb/xhci_fdt.cpp` |
 | USB Type-C port controllers, hot plug (not yet run) | `src/add-ons/kernel/drivers/power/apple_cd321x/` (host test: `test/run.sh`), `headers/private/drivers/usb_role_switch.h`, `xhci_fdt.cpp`, `XHCI::PlatformConnected()` |
+| CPU frequency scaling (not yet run) | `src/add-ons/kernel/power/cpufreq/apple_cluster/` (host test: `test/run.sh`) |
 | Pin interrupts of the SoC's pin controllers | `src/add-ons/kernel/drivers/common/apple/apple_soc.cpp` |
 | Internal SSD (ANS) | `src/add-ons/kernel/drivers/disk/apple_nvme/` |
 | Coprocessors (RTKit, mailbox) | `src/add-ons/kernel/drivers/common/apple/apple_rtkit.cpp` |

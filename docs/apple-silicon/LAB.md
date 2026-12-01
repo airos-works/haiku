@@ -754,6 +754,123 @@ Hot plug:
     starts after the USB controllers, and says nothing of what it finds
     then.
 
+## CPU frequency scaling
+
+`src/add-ons/kernel/power/cpufreq/apple_cluster` is a cpufreq module for the
+M1's two clusters (after OpenBSD's `aplcpu.c` and m1n1's `cpufreq.c`).
+**It has never run.** Each cluster has one P-state for its four cores, set
+through a register of its controller
+(`performance-controller@210e20000` for the efficiency cores,
+`@211e20000` for the performance cores); the device tree gives the
+operating points: 600 to 2064 MHz in five steps (P-states 1 to 5) for the
+efficiency cores, 600 to 3204 MHz in fifteen for the performance cores, of
+which the last three (3096, 3144, 3204 MHz) are "turbo-mode" points. The
+scheduler asks every CPU for more or less performance as its load changes;
+a cluster runs at what its most demanding core asks for. A core that idles
+asks for nothing, and a cluster whose cores all idle is brought down to
+its slowest point by a kernel daemon within 200 ms (the scheduler asks only
+when it switches threads).
+
+It does not load unless the kernel settings
+(`/boot/home/config/settings/kernel/drivers/kernel`) say so:
+
+	apple_cpufreq true
+	apple_cpufreq_trace true        # every 10 s in the syslog: what it did
+	#apple_cpufreq_max_mhz 2988     # see below
+
+`APPLE_LAB_CPUFREQ = 1 ;` gives a lab image that file. Without the first
+line the syslog says "apple cpufreq: off" and "no valid cpufreq module
+found", and everything is as before.
+
+**What the cores run at today.** Nothing in air/OS sets or measures it: the
+3204 MHz that About and `sysinfo` show for the performance cores is the
+device tree's maximum. m1n1 leaves the clusters in the P-states of its own
+table (`t8103_clusters` in `src/cpufreq.c`): 5 for the efficiency cores,
+their fastest (2064 MHz), and 7 for the performance cores, which the device
+tree makes 1956 MHz. If that is what the module finds (its first lines say),
+the performance cores have run at 61 % of their top speed all along, and
+scaling is not only a matter of power. The module is careful about it: a
+cluster never runs faster than it was found, unless
+`apple_cpufreq_max_mhz` names a limit; then up to the point at or below
+it, and never a turbo-mode point (those are not for all four cores at
+once, and nothing here watches temperatures).
+
+### Test steps
+
+As a hypervisor guest first.
+
+	# UserBuildConfig: APPLE_LAB_CPUFREQ = 1 ;   (or the two lines by hand)
+	jam -q @minimum-apple build
+	tools/lab.sh stick && tools/lab.sh ssd && tools/lab.sh run
+	tools/lab.sh log 'cpufreq|scheduler switches'
+
+1. **It loads, and what it finds.** Expected: `found power/cpufreq module:
+   power/cpufreq/apple_cluster/v1`, then `apple cpufreq: cluster 0 at
+   0x210e20000: 4 CPUs, 5 points from 600 to 2064 MHz, found at 2064 MHz
+   (P-state 5, command 0x..., status 0x...), used up to 2064 MHz` and
+   `cluster 1 at 0x211e20000: 4 CPUs, 15 points from 600 to 3204 MHz, found
+   at 1956 MHz (P-state 7, ...), used up to 1956 MHz`, and `scheduler
+   switches: ..., cpu load tracking: true`. "found at" answers what the
+   cores run at today. A line `apple cpufreq: not used: ...` says what was
+   not as expected (then nothing was written, and nothing changed).
+   Linux for comparison: `lab.sh fed 'grep . /sys/devices/system/cpu/
+   cpufreq/policy*/{scaling_cur_freq,scaling_available_frequencies}'`.
+2. **Idle.** After a minute at the desktop, `lab.sh log 'apple cpufreq'`
+   (the trace, every 10 s): both clusters mostly at 600 MHz, "the
+   hardware: N" the same P-state as the one before it, "times busy" small
+   against "changes". Any time: `lab.sh sh 'kernel_debugger "x@!apple_cpufreq;
+   continue"'` (as a guest; the output is on the serial log).
+3. **Load.** `lab.sh sh 'for i in 1 2 3 4 5 6 7 8; do (while :; do :; done)
+   & done; sleep 30; kill $(jobs -p)'`: during it both clusters at their
+   limit, afterwards back down within a second or two.
+4. **Nothing got slower.** The same single thread job with the module off
+   and on, a few runs each: `lab.sh sh 'time sh -c "i=0; while [ \$i -lt
+   500000 ]; do i=\$((i+1)); done"'`. With the default limit the times
+   should be within a few percent (the job starts on a cluster that is
+   slow and has to ask its way up: 22 requests from the slowest point to
+   the fastest of fifteen at the scheduler's largest step).
+5. **Power.** `tools/lab.sh watts` idle at the desktop, module off and on
+   (the plug showed 17 to 25 W so far).
+6. **The limit lifted**: `apple_cpufreq_max_mhz 2988`, restart. The first
+   lines say "used up to 2988 MHz" for cluster 1; the job of step 4 should
+   take about two thirds of the time. Watch the plug's power under the
+   load of step 3, and the machine: nothing here reads temperatures (the
+   system management controller runs the fan by itself).
+
+### Assumed, not verified
+
+1. **The registers** (OpenBSD, m1n1): the command register at 0x20, 64
+   bits: the wanted P-state in bits 0 to 4 (and again in 12 to 15), "set"
+   bit 25, "busy" bit 31; the status register at 0x50 with the P-state the
+   cluster is in in bits 4 to 7 (the M1's layout: only controllers
+   compatible with "apple,t8103-cluster-cpufreq" are taken).
+2. **A switch is one write** of the P-state with the "set" bit while the
+   busy bit is clear; voltage and clock follow by themselves. The module
+   never waits for a switch to end: a request that finds the cluster busy
+   is dropped, the next one tries again ("times busy").
+3. **The second P-state field** (bits 12 to 15) is written with the first
+   if the boot loader left the two equal (m1n1 writes both on the M1),
+   else left alone (OpenBSD writes the first only). The first lines say
+   which.
+4. **"opp-level" is the P-state number**, and the cluster is in one of the
+   table's when the module loads; else it does not load.
+5. **The controllers need no power domain or clock** switched on: m1n1
+   reads and writes them, and the device tree names none.
+6. **From any core**: a cluster's register is written by whichever of its
+   cores the scheduler runs the request on.
+7. **The scheduler** starts tracking the CPUs' load once a cpufreq module
+   is there (as on every x86 machine): its decisions change with that, not
+   only the clocks.
+8. **Rates**: a cluster's P-state rises at most every millisecond and
+   falls at most every 20 ms; the hardware takes up to 56 us for a switch
+   ("clock-latency-ns").
+9. **As a guest** of m1n1's hypervisor the registers are the hardware's
+   (nothing traps them).
+10. **Which cores idle** is told by the ID of the thread a CPU runs: CPU
+    n's idle thread is thread n + 1 (checked by name when the module loads;
+    a CPU for which it does not hold always counts as busy). A cluster
+    stays fast for up to 200 ms after its last core went idle.
+
 ## The install on the internal SSD
 
 - Partition 10 "airOS" (blocks 89056006 to 98784773, 37 GiB) was made in free
