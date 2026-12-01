@@ -239,8 +239,9 @@ mutex gLock;
 
 /*!	Whether air/OS's i915_drm (Linux's i915, the linux-drm fork) drives this
 	GPU, which then is not ours: two drivers on one GPU stop the machine. It
-	takes Gen 9's big cores (Skylake, Kaby Lake, Coffee Lake, Comet Lake)
-	and Gemini Lake, and every Gen 9 and later GPU with "haiku_probe all" in its settings,
+	takes Gen 9's big cores (Skylake, Kaby Lake, Coffee Lake, Comet Lake),
+	Gemini Lake and Tiger Lake, and every Gen 9 and later GPU with
+	"haiku_probe all" in its settings,
 	unless "haiku_gpus" leaves this one out, while it is installed and has
 	not given up after starts that did not finish (its start marker: a count
 	of 2 or more from an earlier boot). The same rule as is_i915_gpu() in
@@ -289,8 +290,10 @@ i915_drm_drives(const pci_info& info, uint32 type)
 			if (lowPower && !probeAll)
 				return false;
 			break;
-		case INTEL_GROUP_JSL:
 		case INTEL_GROUP_TGL:
+			// by default, as Tiger Lake is in i915_drm's own list
+			break;
+		case INTEL_GROUP_JSL:
 		case INTEL_GROUP_ALD:
 			if (probeAll)
 				break;
