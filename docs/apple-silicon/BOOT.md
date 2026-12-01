@@ -1,0 +1,90 @@
+# How an Apple Silicon Mac starts air/OS
+
+## The chain
+
+	Apple boot ROM, iBoot        signed by Apple, untouched
+	m1n1 stage 1                 installed once from macOS recovery as the
+	                             "kernel" of a small macOS stub volume
+	m1n1 stage 2                 a file on the EFI system partition
+	                             (m1n1/boot.bin), replaceable from the OS
+	U-Boot                       a payload of stage 2; provides UEFI
+	haiku_loader.efi             the EFI loader of every arm64 UEFI machine
+	kernel_arm64
+
+m1n1 does what only Apple-specific code can: it reads Apple's device tree,
+brings the CPUs, clocks, the display and the USB 2 PHYs into a known state,
+starts the secondary CPUs and parks them, and hands a flattened device tree to
+its payload. U-Boot adds UEFI: memory map, the frame buffer as GOP, block
+devices (NVMe, USB), and the device tree as a configuration table.
+
+The kernel enters at EL2: these CPUs have HCR_EL2.E2H fixed at 1, so the
+loader's VHE path is the only one, and the kernel runs at EL2 as it does on
+other VHE machines. As a guest of m1n1's hypervisor it runs at EL1.
+
+## Booting from memory
+
+Until air/OS has drivers for a Mac's storage, and for the lab's quick loop,
+nothing is read from a disk before the kernel runs. m1n1 carries two more
+payloads (airos-works/m1n1, `tools/mkbundle.py`):
+
+- `m1n1_efi_app`: the EFI loader. m1n1 copies it to an aligned block and makes
+  it U-Boot's boot command (`bootefi <address>:<size> $fdtcontroladdr`).
+- `m1n1_initramfs`: the boot archive (`airos-apple-boot.tgz`). m1n1 puts its
+  place in the device tree, `/chosen` `linux,initrd-start` and `-end`, and
+  reserves the memory.
+
+The EFI loader looks for that property. With it, the archive is the first boot
+device: a memory disk mounted with tarfs, as on the Raspberry Pi. The kernel
+is told it was "booted from an image" and looks at every disk for a BFS volume
+with a system on it.
+
+The bundle (m1n1, the device tree, U-Boot, the loader, the archive) is one
+file. It can be
+
+- sent over USB to a m1n1 in proxy mode and started (`chainload.py -r`),
+- run as a guest of m1n1's hypervisor (`run_guest.py -r`), which gives a
+  serial console and a way to look into the machine,
+- or installed as stage 2.
+
+## What the kernel finds, and does about it
+
+- **No GIC.** Device interrupts come through Apple's AIC and raise IRQ. The
+  timers and the inter-processor interrupts raise FIQ, and nothing says which
+  source it was: the handler asks each. Vector 32 + n is AIC input n, the way
+  the FDT bus manager decodes the three-cell specifiers.
+- **No PSCI.** The CPUs were started by m1n1 and wait in a spin table, which
+  the loader already knew. Restart is the watchdog running out. Switching off
+  needs the system management controller (no driver yet).
+- **The watchdog is running.** U-Boot arms it with 60 seconds and leaves it.
+  The kernel stops it early in the boot.
+- **All memory is above 4 GB** (it starts at 0x8_0000_0000). A request for
+  memory below 4 GB can never be met, so nothing may insist on one.
+- **Every device sits behind an IOMMU (DART) with 16 KiB pages**, while the
+  kernel's pages are 4 KiB. The DARTs of the USB controllers can be bypassed,
+  and are. Those of PCIe and the display cannot.
+- **U-Boot switches devices off when it leaves**, the USB controllers among
+  them. A driver powers its device up through the power manager (PMGR).
+- **The frame buffer has 10 bits per channel** (x2r10g10b10), 4480x2520 on the
+  iMac. Loader, kernel console, frame buffer driver and app_server take it.
+- **No clock.** The real time clock is behind the system management
+  controller; the system starts in 1970.
+
+## Things that were not obvious
+
+- The loader died with a data abort while scanning the internal disk. The
+  disk has two small extra NVMe namespaces without a partition table; they
+  failed to mount, and the code that then dropped them wrote through a NULL
+  pointer (a list link used for two lists). On x86 firmware that write goes
+  unnoticed. Fixed for every boot platform.
+- A USB cable that only charges looks like a working connection on the Mac
+  (the port sees power) and like nothing at all on the other end.
+- m1n1's developer window (stage 1 waits 5 seconds for a host on USB) needs
+  verbose boot and SIP disabled on the boot volume. The lab's stage 2 always
+  waits, which can be installed from the running OS.
+- Under the hypervisor, FIQs arrive for which no source asks any more (the
+  hypervisor latches a timer FIQ, the kernel reprograms the timer meanwhile).
+  They are counted, not reported. Natively there are none.
+- Memory does not survive a restart: Apple's boot loader clears it. There is
+  no "previous syslog" to recover from memory.
+- The hypervisor shell of m1n1 has an `exec` of its own (it assembles its
+  argument). Python's is `builtins.exec`.

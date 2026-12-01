@@ -1,0 +1,63 @@
+# air/OS on Apple Silicon
+
+air/OS runs on Apple's M1. The work started on 2026-12-01 on an M1 iMac
+(iMac21,2, "J457": 24 inch, two Thunderbolt ports, 16 GB, 500 GB); the same
+SoC (T8103) is in the Mac mini, MacBook Air and 13 inch MacBook Pro of 2020.
+
+It boots to the desktop from a USB stick, natively and as a guest of m1n1's
+hypervisor. Most of the machine's devices have no driver yet: see
+[STATUS.md](STATUS.md). How the machine starts is in [BOOT.md](BOOT.md), how
+the lab drives it in [LAB.md](LAB.md).
+
+![The desktop on the M1 iMac](first-desktop.png)
+
+## What it builds on
+
+A Mac only starts what Apple's boot loader accepts. The Asahi Linux project
+solved that with m1n1, a boot loader the Mac starts in place of a macOS
+kernel, and with a port of U-Boot that provides UEFI. air/OS uses both:
+
+- m1n1 from our fork, <https://github.com/airos-works/m1n1> (branch `airos`).
+- U-Boot and the device trees as Fedora Asahi Remix ships them.
+- macOS stays installed. It is the way to install m1n1, and the way back.
+
+The drivers are written for air/OS from published sources: m1n1 (MIT),
+OpenBSD's Apple drivers (ISC), U-Boot, the Linux device tree bindings and the
+Asahi documentation.
+
+**Nothing of this goes to the Asahi Linux project.** They do not accept work
+made with AI tools (<https://asahilinux.org/llm-policy/>), and this port is
+made with them. No issues, patches, traces or questions go to them; problems
+are ours (<https://github.com/airos-works/haiku/issues>). Their clean-room rule
+is kept: published sources and our own hardware only, no Apple binaries taken
+apart, no leaked material.
+
+## Building
+
+In a build directory configured for arm64 whose `UserBuildConfig` includes
+`tools/apple-silicon/UserBuildConfig`:
+
+	jam -q haiku_loader.efi airos-apple-boot-archive
+	jam -q @minimum-apple build
+
+- `haiku_loader.efi`: the EFI loader, as on every arm64 UEFI machine.
+- `airos-apple-boot.tgz`: the boot archive, the kernel and the modules that
+  mount the boot volume.
+- `airos-apple-minimum.image`: the minimum system as a bare BFS image, for a
+  USB stick. A lab image unless `APPLE_LAB_IMAGE = 0` is set: it has a shell
+  without a password on the serial port.
+
+`tools/mkbundle.py` in the m1n1 fork glues m1n1, the device tree, U-Boot, the
+loader and the boot archive into one file that the Mac starts from memory.
+
+## Where the code is
+
+| What | Where |
+| --- | --- |
+| Interrupt controller (AIC), FIQs | `src/system/kernel/arch/arm64/arch_int_apple_aic.cpp` |
+| Watchdog: stop at boot, restart | `src/system/kernel/arch/arm64/arch_cpu.cpp` |
+| Boot archive in the EFI loader | `src/system/boot/platform/efi/devices.cpp`, `dtb.cpp` |
+| Boot archive contents | `build/jam/images/AppleBootImage` |
+| Power domains (PMGR), DART bypass | `src/add-ons/kernel/drivers/common/apple/` |
+| USB (DWC3 as xHCI) | `src/add-ons/kernel/busses/usb/xhci_fdt.cpp` |
+| Serial port for user land, lab shell | `src/add-ons/kernel/drivers/misc/debug_serial.cpp`, `tools/apple-silicon/` |
