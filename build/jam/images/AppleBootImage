@@ -1,0 +1,91 @@
+# The boot archive for Apple Silicon Macs (arm64): a tgz of the kernel and the
+# modules that mount the boot volume. On these machines m1n1 can carry the
+# loader and this archive along (tools/mkbundle.py in the airos-works/m1n1
+# fork), so that air/OS starts from memory: over the USB tether, as a guest of
+# m1n1's hypervisor, or as stage 2 on the EFI system partition. The EFI loader
+# finds the archive through /chosen linux,initrd-start in the device tree.
+# See docs/apple-silicon/BOOT.md.
+#
+#	jam -q airos-apple-boot-archive
+
+HAIKU_APPLE_BOOT_ARCHIVE_CONTAINER_NAME = airos-apple-boot-archive-container ;
+HAIKU_CONTAINER_GRIST on $(HAIKU_APPLE_BOOT_ARCHIVE_CONTAINER_NAME)
+	= AppleBootArchive ;
+HAIKU_INSTALL_TARGETS_VAR on $(HAIKU_APPLE_BOOT_ARCHIVE_CONTAINER_NAME)
+	= HAIKU_APPLE_BOOT_ARCHIVE_INSTALL_TARGETS ;
+HAIKU_CONTAINER_SYSTEM_DIR_TOKENS on $(HAIKU_APPLE_BOOT_ARCHIVE_CONTAINER_NAME)
+	= system ;
+
+local container = $(HAIKU_APPLE_BOOT_ARCHIVE_CONTAINER_NAME) ;
+
+# Everything the kernel needs until it has mounted the boot volume. The
+# modules are the same builds as the ones in the system package.
+local busManagers = fdt pci scsi usb ;
+local usbBusses = <usb>xhci ;
+local fileSystems = bfs packagefs ;
+local generic = dpc scsi_periph ;
+local partitioningSystems = intel efi_gpt session ;
+local diskDrivers = usb_disk ;
+local scsiDrivers = scsi_disk ;
+
+AddFilesToContainer $(container) : system add-ons kernel bus_managers
+	: $(busManagers) ;
+AddFilesToContainer $(container) : system add-ons kernel busses usb
+	: $(usbBusses) ;
+AddFilesToContainer $(container) : system add-ons kernel file_systems
+	: $(fileSystems) ;
+AddFilesToContainer $(container) : system add-ons kernel generic
+	: $(generic) ;
+AddFilesToContainer $(container) : system add-ons kernel partitioning_systems
+	: $(partitioningSystems) ;
+AddNewDriversToContainer $(container) : disk : $(diskDrivers) ;
+AddNewDriversToContainer $(container) : disk scsi : $(scsiDrivers) ;
+
+AddFilesToContainer $(container) : system
+	: <revisioned>kernel_$(TARGET_ARCH) ;
+
+AddBootModuleSymlinksToContainer $(container) :
+	$(busManagers) $(usbBusses) $(fileSystems) $(generic)
+	$(partitioningSystems) $(diskDrivers) $(scsiDrivers)
+;
+
+
+#pragma mark - the archive
+
+
+HAIKU_APPLE_BOOT_ARCHIVE = airos-apple-boot.tgz ;
+MakeLocate $(HAIKU_APPLE_BOOT_ARCHIVE) : $(HAIKU_OUTPUT_DIR) ;
+
+NotFile $(container) ;
+
+local initVarsScript = <AppleBootArchive>airos-apple-boot-init-vars ;
+MakeLocate $(initVarsScript) : $(HAIKU_OUTPUT_DIR) ;
+Always $(initVarsScript) ;
+
+AddVariableToScript $(initVarsScript) : tmpDir
+	: [ FDirName $(HAIKU_TMP_DIR) apple-boot-archive ] ;
+AddVariableToScript $(initVarsScript) : addBuildCompatibilityLibDir
+	: "export $(HOST_ADD_BUILD_COMPATIBILITY_LIB_DIR)" ;
+AddTargetVariableToScript $(initVarsScript) : <build>copyattr ;
+
+local makeDirsScript = <AppleBootArchive>airos-apple-boot-make-dirs ;
+local copyFilesScript = <AppleBootArchive>airos-apple-boot-copy-files ;
+MakeLocate $(makeDirsScript) $(copyFilesScript) : $(HAIKU_OUTPUT_DIR) ;
+
+CreateContainerMakeDirectoriesScript $(container) : $(makeDirsScript) ;
+CreateContainerCopyFilesScript $(container) : $(copyFilesScript) ;
+
+BuildNetBootArchive $(HAIKU_APPLE_BOOT_ARCHIVE) :
+	$(initVarsScript)
+	$(makeDirsScript)
+	$(copyFilesScript)
+;
+
+RmTemps $(HAIKU_APPLE_BOOT_ARCHIVE) :
+	$(initVarsScript)
+	$(makeDirsScript)
+	$(copyFilesScript)
+;
+
+NotFile airos-apple-boot-archive ;
+Depends airos-apple-boot-archive : $(HAIKU_APPLE_BOOT_ARCHIVE) ;

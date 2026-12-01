@@ -25,6 +25,10 @@
 #include "gpt.h"
 #include "gpt_known_guids.h"
 
+#ifdef _BOOT_FDT_SUPPORT
+#include "dtb.h"
+#endif
+
 
 //#define TRACE_DEVICES
 #ifdef TRACE_DEVICES
@@ -248,6 +252,10 @@ device_contains_partition(EfiDevice *device, boot::Partition *partition)
 }
 
 
+// The boot archive as a disk, if the firmware handed one over.
+static Node* sBootArchiveDisk = NULL;
+
+
 status_t
 platform_add_boot_device(struct stage2_args *args, NodeList *devicesList)
 {
@@ -255,6 +263,23 @@ platform_add_boot_device(struct stage2_args *args, NodeList *devicesList)
 
 	efi_block_io_protocol *blockIo;
 	size_t memSize = 0;
+
+#ifdef _BOOT_FDT_SUPPORT
+	// A boot archive in memory comes before every disk: a tgz of the kernel
+	// and the modules that mount the boot volume, which m1n1 on Apple Silicon
+	// (or U-Boot with an initrd) loaded together with the loader. With it the
+	// loader needs no disk at all; the kernel then finds the system volume.
+	if (gBootArchive.size != 0 && sBootArchiveDisk == NULL) {
+		sBootArchiveDisk = new(std::nothrow) MemoryDisk(
+			(const uint8*)gBootArchive.start, gBootArchive.size, "boot.tgz");
+		if (sBootArchiveDisk != NULL) {
+			devicesList->Add(sBootArchiveDisk);
+			dprintf("diag: boot archive at %#" B_PRIx64 " (%" B_PRIu64
+				" bytes) is the first boot device\n", gBootArchive.start,
+				gBootArchive.size);
+		}
+	}
+#endif
 
 	// If the bootloader was started from the network (net_stack_init will find
 	// the ip= parameter in the LoadOptions), add network booting as the first
@@ -413,8 +438,21 @@ platform_get_boot_partitions(struct stage2_args *args, Node *bootDevice,
 {
 	NodeIterator iterator = partitions->GetIterator();
 	boot::Partition *partition = NULL;
+
+	if (bootDevice == sBootArchiveDisk) {
+		// The archive is scanned first, so the partition is its own.
+		partition = (boot::Partition*)iterator.Next();
+		if (partition == NULL)
+			return B_ENTRY_NOT_FOUND;
+		iterator.Remove();
+		bootPartitions->Insert(partition);
+		return B_OK;
+	}
+
 	while ((partition = (boot::Partition*)iterator.Next()) != NULL) {
 		if (device_contains_partition((EfiDevice*)bootDevice, partition)) {
+			// A node has one list link: move it, never link it twice.
+			iterator.Remove();
 			bootPartitions->Insert(partition);
 		}
 	}
@@ -432,6 +470,26 @@ platform_register_boot_device(Node *device, disk_identifier* defaultDiskID)
 	char buffer[11];
 	device->GetName(buffer, sizeof(buffer));
 	TRACE("Booting from %s\n", buffer);
+
+	if (device == sBootArchiveDisk) {
+		// The kernel has to find the boot volume by itself: booting "from an
+		// image" makes it look at every disk for a system.
+		disk_identifier identifier;
+		memset(&identifier, 0, sizeof(identifier));
+		identifier.bus_type = UNKNOWN_BUS;
+		identifier.device_type = UNKNOWN_DEVICE;
+		identifier.device.unknown.size = device->Size();
+		for (int32 i = 0; i < NUM_DISK_CHECK_SUMS; i++) {
+			identifier.device.unknown.check_sums[i].offset = -1;
+			identifier.device.unknown.check_sums[i].sum = 0;
+		}
+
+		gBootParams.SetInt32(BOOT_METHOD, BOOT_METHOD_HARD_DISK);
+		gBootParams.SetBool(BOOT_VOLUME_BOOTED_FROM_IMAGE, true);
+		gBootParams.SetData(BOOT_VOLUME_DISK_IDENTIFIER, B_RAW_TYPE,
+			&identifier, sizeof(identifier));
+		return B_OK;
+	}
 
 	if (strcmp(buffer, "RemoteDisk") == 0) {
 		TRACE("Booting from network\n");

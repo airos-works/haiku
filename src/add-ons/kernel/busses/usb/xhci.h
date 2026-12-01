@@ -38,6 +38,10 @@ struct xhci_platform_info {
 	bool broken_port_disable;
 		// DWC_usb3 up to 3.00a cannot disable a port (Linux
 		// "quirk-broken-port-ped").
+	bool dma_64bit;
+		// The controller's DMA reaches all of memory and has to: the
+		// machine has none below 4 GB (Apple Silicon). The controller must
+		// take 64 bit addresses (HCCPARAMS1 AC64).
 	bool usb2_only;
 		// The USB 3 root ports are not used (the attachment disconnects
 		// them from their PHY where it can): devices, and hubs' USB 2
@@ -346,6 +350,7 @@ private:
 
 			Stack *				fStack;
 			PhysicalMemoryAllocator* fDMAAllocator;
+			bool				fDMAAnyAddress;
 			uint32				fIRQ;
 			bool				fUseMSI;
 			bool				fInterruptInstalled;

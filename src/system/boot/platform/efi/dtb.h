@@ -12,6 +12,10 @@
 #include <util/FixedWidthPointer.h>
 
 
+// The boot archive the firmware handed over in /chosen (linux,initrd-start
+// and -end), or an empty range.
+extern addr_range gBootArchive;
+
 extern void dtb_init();
 extern void dtb_set_kernel_args();
 // Called right after ExitBootServices, before the native UART is used.

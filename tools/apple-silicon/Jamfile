@@ -1,0 +1,4 @@
+SubDir HAIKU_TOP tools apple-silicon ;
+
+# lab programs for the Apple Silicon port
+SimpleTest apple_serial_shell : serial_shell.cpp ;

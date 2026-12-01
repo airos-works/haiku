@@ -164,7 +164,8 @@ usb_fdt_ranges_are_identity(device_manager_info* manager, device_node* node,
 
 /*!	Reads the resources of the controller whose FDT node is \a parent. Only
 	what the drivers can honour is accepted: one level-triggered SPI routed to
-	the GICv3, and identity-mapped buses without an IOMMU.
+	the GIC (or an input of Apple's AIC), and identity-mapped buses without an
+	IOMMU.
 */
 static inline status_t
 usb_fdt_get_resources(device_manager_info* manager, device_node* parent,
@@ -210,7 +211,10 @@ usb_fdt_get_resources(device_manager_info* manager, device_node* parent,
 				&& !usb_fdt_has_string(controllerFDT, controller, "compatible",
 					"arm,gic-400")
 				&& !usb_fdt_has_string(controllerFDT, controller, "compatible",
-					"arm,cortex-a15-gic"))) {
+					"arm,cortex-a15-gic")
+				// Apple's AIC: the same three cells, inputs at vector 32 on
+				&& !usb_fdt_has_string(controllerFDT, controller, "compatible",
+					"apple,aic"))) {
 			supported = false;
 		}
 	}

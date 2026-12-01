@@ -54,9 +54,11 @@ struct PhysicalMemoryAllocator::Chunk {
 
 
 PhysicalMemoryAllocator::PhysicalMemoryAllocator(const char *name,
-	size_t minSize, size_t maxSize, uint32 maxBlockCount, bool uncached)
+	size_t minSize, size_t maxSize, uint32 maxBlockCount, bool uncached,
+	bool anyAddress)
 	:	fStatus(B_NO_INIT),
 		fUncached(uncached),
+		fAnyAddress(anyAddress),
 		fChunks(NULL),
 		fChunkCount(0),
 		fMaxChunkCount(0),
@@ -120,7 +122,7 @@ PhysicalMemoryAllocator::~PhysicalMemoryAllocator()
 area_id
 PhysicalMemoryAllocator::AllocateArea(const char* name, size_t size,
 	void** logicalAddress, phys_addr_t* physicalAddress, bool uncached,
-	uint32 flags)
+	uint32 flags, bool anyAddress)
 {
 	if (size == 0 || size > SIZE_MAX - (B_PAGE_SIZE - 1))
 		return B_BAD_VALUE;
@@ -134,14 +136,16 @@ PhysicalMemoryAllocator::AllocateArea(const char* name, size_t size,
 	virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
 	physical_address_restrictions physicalRestrictions = {};
 	area_id area = create_area_etc(B_SYSTEM_TEAM, name, size,
-		B_32_BIT_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, flags, 0,
+		anyAddress ? B_CONTIGUOUS : B_32_BIT_CONTIGUOUS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, flags, 0,
 		&virtualRestrictions, &physicalRestrictions, &address);
 	if (area < B_OK)
 		return area;
 	physical_entry entry;
 	status_t status = get_memory_map(address, size, &entry, 1);
-	if (status == B_OK && (entry.size < size || entry.address > UINT32_MAX
-			|| size - 1 > UINT32_MAX - entry.address)) {
+	if (status == B_OK && (entry.size < size
+			|| (!anyAddress && (entry.address > UINT32_MAX
+				|| size - 1 > UINT32_MAX - entry.address)))) {
 		status = B_BAD_ADDRESS;
 	}
 #ifdef __aarch64__
@@ -204,7 +208,7 @@ PhysicalMemoryAllocator::_CreateChunk(bool debugReserve)
 	chunk->area = AllocateArea(fName,
 		fChunkSize + (debugReserve ? kDebugReserveSize : 0), &logicalBase,
 		&chunk->physicalBase, fUncached,
-		CREATE_AREA_DONT_WAIT | CREATE_AREA_PRIORITY_VIP);
+		CREATE_AREA_DONT_WAIT | CREATE_AREA_PRIORITY_VIP, fAnyAddress);
 	if (chunk->area < B_OK) {
 		TRACE_ERROR(("PMA: \"%s\" could not grow: %s\n", fName,
 			strerror(chunk->area)));

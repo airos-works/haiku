@@ -372,6 +372,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fDevice(device),
 		fStack(stack),
 		fDMAAllocator(NULL),
+		fDMAAnyAddress(false),
 		fIRQ(platform != NULL ? platform->interrupt : 0),
 		fUseMSI(false),
 		fInterruptInstalled(false),
@@ -461,11 +462,15 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 	} else if (platform != NULL) {
 		physicalAddress = platform->register_base;
 		mapSize = platform->register_size;
-		if (!platform->dma_coherent) {
+		fDMAAnyAddress = platform->dma_64bit;
+		if (!platform->dma_coherent || platform->dma_64bit) {
 			// The controller does not snoop the CPU caches: every structure
-			// it reads or writes comes from uncached memory.
+			// it reads or writes comes from uncached memory. (The pool of
+			// its own is also what gives a 64 bit controller memory above
+			// 4 GB: the USB stack's pool lies below.)
 			fDMAAllocator = new(std::nothrow) PhysicalMemoryAllocator(
-				"XHCI noncoherent DMA", 8, B_PAGE_SIZE * 32, 64, true);
+				"XHCI noncoherent DMA", 8, B_PAGE_SIZE * 32, 64, true,
+				fDMAAnyAddress);
 			if (fDMAAllocator == NULL || fDMAAllocator->InitCheck() != B_OK) {
 				TRACE_ERROR("could not allocate noncoherent DMA pool\n");
 				return;
@@ -512,6 +517,11 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 	if (cparams == 0xffffffff)
 		return;
 	TRACE_ALWAYS("capability parameters: 0x%08" B_PRIx32 "\n", cparams);
+	if (fDMAAnyAddress && HCC_AC64(cparams) == 0) {
+		TRACE_ERROR("the controller takes 32 bit addresses only, and this "
+			"machine's memory lies above 4 GB\n");
+		return;
+	}
 
 	// if 64 bytes context structures, then 1
 	fContextSizeShift = HCC_CSZ(cparams);
@@ -765,7 +775,7 @@ XHCI::AllocateArea(void** logicalAddress, phys_addr_t* physicalAddress,
 {
 	if (fDMAAllocator != NULL) {
 		return PhysicalMemoryAllocator::AllocateArea(name, size, logicalAddress,
-			physicalAddress, true);
+			physicalAddress, true, 0, fDMAAnyAddress);
 	}
 	return fStack->AllocateArea(logicalAddress, physicalAddress, size, name);
 }

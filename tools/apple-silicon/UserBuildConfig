@@ -1,0 +1,38 @@
+# air/OS on Apple Silicon Macs (arm64, M1 family). Include this file from the
+# build directory's UserBuildConfig.
+#
+#	jam -q @minimum-apple build
+#	jam -q airos-apple-boot-archive haiku_loader.efi
+#
+# minimum-apple is the small bring-up image (a profile name starting with
+# "minimum-" selects the minimum image definition): a bare BFS image for a
+# USB stick. The Mac starts it from memory: m1n1 carries the EFI loader and
+# the boot archive (docs/apple-silicon/BOOT.md), and the kernel then finds
+# the system on the stick.
+
+if $(HAIKU_BUILD_PROFILE) = minimum-apple {
+	HAIKU_IMAGE_SIZE = 600 ;
+}
+HAIKU_IMAGE_LABEL = airOS ;
+
+DefineBuildProfile minimum-apple : image : "airos-apple-minimum.image" ;
+
+# The lab overlay: a shell on the serial port (the virtual one of m1n1's
+# hypervisor), which is how the lab runs commands while the machine has no
+# network. A shell without a password on a wire: lab images only.
+# Set APPLE_LAB_IMAGE = 0 before including this file for anything else.
+APPLE_LAB_IMAGE ?= 1 ;
+
+DeferredSubInclude HAIKU_TOP tools apple-silicon ;
+
+rule UserBuildConfigRulePreImage
+{
+	if $(APPLE_LAB_IMAGE) = 1 {
+		AddDriversToHaikuImage misc : <driver>debug_serial ;
+		AddFilesToHaikuImage home config non-packaged bin
+			: apple_serial_shell ;
+		local bootScript = <apple-lab>UserBootscript ;
+		SEARCH on $(bootScript) = [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+		AddFilesToHaikuImage home config settings boot : $(bootScript) ;
+	}
+}

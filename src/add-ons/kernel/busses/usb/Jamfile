@@ -27,13 +27,27 @@ KernelAddon <usb>ehci :
 	: ehci.rdef
 	;
 
+local xhciAppleSources ;
+if $(TARGET_ARCH) = arm64 {
+	# Apple Silicon: power domains and DARTs of the DWC3 cores
+	UseLibraryHeaders [ FDirName libfdt ] ;
+	SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+	xhciAppleSources = apple_soc.cpp fdt.c fdt_ro.c ;
+}
+
 KernelAddon <usb>xhci :
 	xhci.cpp
 	xhci_fdt.cpp
 	xhci_rh.cpp
+	$(xhciAppleSources)
 	: libusb.a
 	: xhci.rdef
 	;
+
+SEARCH on [ FGristFiles apple_soc.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel drivers common apple ] ;
+SEARCH on [ FGristFiles fdt.c fdt_ro.c ]
+	= [ FDirName $(HAIKU_TOP) src libs libfdt ] ;
 
 SubInclude HAIKU_TOP src add-ons kernel busses usb usb4 ;
 

@@ -9,4 +9,10 @@
 
 status_t arm64_timer_per_cpu_init();
 
+// For interrupt controllers that get the timer as an FIQ rather than as one
+// of their own inputs (Apple's AIC): the vector the timer's handler is
+// installed on, and whether the timer is asking for it right now.
+int32 arm64_timer_irq();
+bool arm64_timer_interrupt_pending();
+
 #endif // ARM64_ARCH_TIMER_H

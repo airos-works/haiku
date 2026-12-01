@@ -198,6 +198,12 @@ extern void		debug_init_post_modules(struct kernel_args *args);
 extern void		debug_early_boot_message(const char *string);
 extern void		debug_puts(const char *s, int32 length);
 extern bool		debug_debugger_running(void);
+#ifdef __aarch64__
+// the serial port as a plain byte stream, for the debug_serial driver
+extern ssize_t	debug_serial_input_read(char* buffer, size_t size);
+extern status_t	debug_serial_input_set_interval(bigtime_t interval);
+extern void		debug_serial_output_write(const char* buffer, size_t size);
+#endif
 extern bool		debug_screen_output_enabled(void);
 extern void		debug_stop_screen_debug_output(void);
 extern void		debug_set_page_fault_info(addr_t faultAddress, addr_t pc,

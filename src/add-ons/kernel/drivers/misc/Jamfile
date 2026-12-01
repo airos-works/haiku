@@ -20,6 +20,11 @@ KernelAddon <driver>test :
 	;
 
 if $(TARGET_ARCH) = arm64 {
+	# the serial debug port for a lab image's shell; in no regular image
+	KernelAddon <driver>debug_serial :
+		debug_serial.cpp
+		;
+
 	# lab device for the Raspberry Pi's firmware; in no image
 	KernelAddon <driver>rpi_property :
 		rpi_property.cpp
