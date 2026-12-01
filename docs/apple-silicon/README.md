@@ -15,7 +15,7 @@ devices have no driver yet: see
 [STATUS.md](STATUS.md). How the machine starts is in [BOOT.md](BOOT.md), how
 the lab drives it in [LAB.md](LAB.md).
 
-![The desktop on the M1 iMac](first-desktop.png)
+![The full air/OS desktop on the M1 iMac](full-desktop.png)
 
 ## What it builds on
 
