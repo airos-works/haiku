@@ -69,6 +69,23 @@ arch_timer_interrupt(void *data)
 }
 
 
+int32
+arm64_timer_irq()
+{
+	return sTimerIRQ;
+}
+
+
+bool
+arm64_timer_interrupt_pending()
+{
+	uint64 control = sUsePhysicalTimer
+		? READ_SPECIALREG(CNTP_CTL_EL0) : READ_SPECIALREG(CNTV_CTL_EL0);
+	return (control & (TIMER_ENABLE | TIMER_IMASK | TIMER_ISTATUS))
+		== (TIMER_ENABLE | TIMER_ISTATUS);
+}
+
+
 int
 arch_init_timer(kernel_args *args)
 {

@@ -23,6 +23,7 @@
 #include "VMSAv8TranslationMap.h"
 #include <string.h>
 
+#include "arch_int_apple_aic.h"
 #include "arch_int_gicv2.h"
 #include "arch_int_gicv3.h"
 #include "soc.h"
@@ -120,8 +121,18 @@ arch_int_init_post_vm(kernel_args *args)
 				args->arch_args.interrupt_controller.regs2.start, args->num_cpus);
 	}
 
-	if (ic == NULL)
+	if (strcmp(args->arch_args.interrupt_controller.kind,
+			INTC_KIND_APPLE_AIC) == 0) {
+		ic = new(std::nothrow) AppleAICInterruptController(
+			args->arch_args.interrupt_controller.regs1.start,
+			args->arch_args.interrupt_controller.regs1.size);
+	}
+
+	if (ic == NULL) {
+		dprintf("no driver for the interrupt controller \"%s\"\n",
+			args->arch_args.interrupt_controller.kind);
 		return B_ERROR;
+	}
 
 	add_debugger_command("irq_routes", &dump_irq_routes,
 		"Shows where the interrupt controller sends each shared interrupt, "
@@ -595,5 +606,11 @@ do_fiq_handler(iframe * frame)
 
 	InterruptScope scope(frame);
 
-	panic("do_fiq_handler");
+	// Only Apple's interrupt controller uses FIQs (for the timers and the
+	// inter-processor interrupts); anywhere else one is unexpected.
+	InterruptController *ic = InterruptController::Get();
+	if (ic == NULL || !ic->HandleFiq())
+		panic("do_fiq_handler");
+
+	after_exception();
 }

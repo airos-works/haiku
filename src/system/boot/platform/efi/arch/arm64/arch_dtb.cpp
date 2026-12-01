@@ -33,6 +33,7 @@ const struct supported_interrupt_controllers {
 	{"arm,gic-v3", INTC_KIND_GICV3},
 	{"ti,omap3-intc", INTC_KIND_OMAP3},
 	{"marvell,pxa-intc", INTC_KIND_PXA},
+	{"apple,aic", INTC_KIND_APPLE_AIC},
 };
 
 

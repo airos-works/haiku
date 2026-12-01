@@ -17,6 +17,13 @@ public:
 
 	virtual void HandleInterrupt() = 0;
 
+	// An FIQ arrived. Only controllers whose machine uses FIQs implement
+	// this (Apple's AIC: the timers and inter-processor interrupts); for the
+	// others an FIQ is an error, and false says so.
+	virtual bool HandleFiq() {
+		return false;
+	}
+
 	virtual void SendMulticastIci(CPUSet& cpuSet) {
 		panic("SendMulticastIci unimplemented");
 	}

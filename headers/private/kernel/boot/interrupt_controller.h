@@ -16,6 +16,7 @@
 #define		INTC_KIND_OMAP3		"omap3"
 #define		INTC_KIND_PXA		"pxa"
 #define		INTC_KIND_SUN4I		"sun4i"
+#define		INTC_KIND_APPLE_AIC	"apple-aic"	// AIC version 1 (M1 family)
 
 
 enum { GICV2 = 2, GICV3 = 3, GICV4 = 4 };
