@@ -751,17 +751,29 @@ hda_realtek_update_coef(hda_codec* codec, uint16 index, uint16 mask,
 }
 
 
-/*!	The ALC287 as Linux sets it up (alc_fill_eapd_coef()), and the speakers
-	of the machines whose amplifiers it drives through coefficient 0x26: the
-	Lenovo ThinkPad X12 Detachable Gen 1 and the Legion 7i ones (Linux's
-	ALC287_FIXUP_LEGION_15IMHG05_SPEAKERS). Without that the speaker
-	amplifiers stay off, and the speakers silent.
-*/
+//!	The ALC287 as Linux sets it up (alc_fill_eapd_coef()).
 static void
 hda_realtek_alc287_init(hda_codec* codec)
 {
 	hda_realtek_update_coef(codec, 0x10, 1 << 9, 0);
 	hda_realtek_write_coef(codec, 0x08, 0x4ab7);
+}
+
+
+/*!	The speakers of the machines whose amplifiers an ALC287 drives through
+	coefficient 0x26: the Lenovo ThinkPad X12 Detachable Gen 1 and the
+	Legion 7i ones (Linux's ALC287_FIXUP_LEGION_15IMHG05_SPEAKERS). Without
+	that the speaker amplifiers stay off, and the speakers silent. They take
+	their setup only while the codec plays (on the X12 the same sequence
+	sent when the codec is set up at boot was not kept): Linux, whose codecs
+	sleep between uses, sends it whenever the codec wakes up to play, and
+	so it is sent here when playback starts.
+*/
+static void
+hda_realtek_alc287_speakers(hda_codec* codec)
+{
+	if (((codec->vendor_id << 16) | codec->product_id) != 0x10ec0287)
+		return;
 
 	switch (codec->subsystem_id) {
 		case 0x17aa508b:	// ThinkPad X12 Detachable Gen 1
@@ -809,7 +821,7 @@ hda_realtek_alc287_init(hda_codec* codec)
 		hda_verb_write(codec, 0x20, kSpeakerVerbs[i].verb,
 			kSpeakerVerbs[i].payload);
 	}
-	dprintf("hda: ALC287 speaker amplifiers on (subsystem %08" B_PRIx32 ")\n",
+	TRACE("ALC287 speaker amplifiers on (subsystem %08" B_PRIx32 ")\n",
 		codec->subsystem_id);
 }
 
@@ -1843,6 +1855,21 @@ hda_codec_stream_started(hda_codec* codec, hda_stream* stream)
 	} else if (codec->hooks->record_start != NULL) {
 		codec->hooks->record_start(codec->hooks_cookie, stream->id,
 			stream->format, stream->num_channels);
+	}
+}
+
+
+/*!	The stream runs: the codec gets its samples and clocks. */
+void
+hda_codec_stream_running(hda_codec* codec, hda_stream* stream)
+{
+	if (stream->type != STREAM_PLAYBACK)
+		return;
+
+	if (((codec->vendor_id << 16) | codec->product_id) == 0x10ec0287) {
+		// give the link a moment to carry the stream to the amplifiers
+		snooze(10000);
+		hda_realtek_alc287_speakers(codec);
 	}
 }
 

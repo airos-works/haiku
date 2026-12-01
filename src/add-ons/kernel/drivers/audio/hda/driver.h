@@ -379,8 +379,19 @@ status_t hda_audio_group_get_widgets(hda_audio_group* audioGroup,
 hda_codec* hda_codec_new(hda_controller* controller, uint32 cad);
 uint32 hda_codec_fixed_rate(hda_codec* codec);
 void hda_codec_stream_started(hda_codec* codec, hda_stream* stream);
+void hda_codec_stream_running(hda_codec* codec, hda_stream* stream);
 void hda_codec_stream_stopped(hda_codec* codec, hda_stream* stream);
 void hda_codec_delete(hda_codec* codec);
+
+/* One verb to a codec, and its answer (what Linux's hda-verb does): for
+   finding out what a machine's codec needs. Codec addresses 0 to 15; the
+   verb is the CORB entry without the address (node << 20 | verb). */
+#define HDA_SEND_VERB	'hdav'
+typedef struct {
+	uint32	codec;
+	uint32	verb;
+	uint32	response;
+} hda_verb_request;
 
 /* hda_multi_audio.c */
 status_t multi_audio_control(void* cookie, uint32 op, void* arg, size_t length);
