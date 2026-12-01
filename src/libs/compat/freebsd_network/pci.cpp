@@ -24,6 +24,7 @@ extern "C" {
 
 pci_module_info *gPci;
 pci_intx_module_info* gPciIntx;
+pci_dma_module_info* gPciDma;
 
 
 status_t
@@ -45,6 +46,9 @@ init_pci()
 		return status;
 	}
 #endif
+	// Optional: only hosts with an IOMMU that cannot be bypassed need it.
+	if (get_module(B_PCI_DMA_MODULE_NAME, (module_info**)&gPciDma) != B_OK)
+		gPciDma = NULL;
 
 	return B_OK;
 }
@@ -53,6 +57,10 @@ init_pci()
 void
 uninit_pci()
 {
+	if (gPciDma != NULL) {
+		put_module(B_PCI_DMA_MODULE_NAME);
+		gPciDma = NULL;
+	}
 	if (gPciIntx != NULL) {
 		put_module(B_PCI_INTX_MODULE_NAME);
 		gPciIntx = NULL;

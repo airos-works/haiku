@@ -18,6 +18,8 @@ extern "C" {
 
 phys_addr_t vm_page_max_address();
 	// declared in <vm/vm_page.h> which we can't include here.
+
+#include "device.h"
 }
 
 #if defined(FBSD_NONCOHERENT_DMA)
@@ -26,6 +28,11 @@ phys_addr_t vm_page_max_address();
 
 static bool sCachedPacketBuffers = false;
 #endif
+
+// Set once a device of this driver turned out to be behind an IOMMU that
+// translates its DMA. From then on memory for a tag that names no device is
+// refused: the device could not reach it.
+static bool sTranslatedDevices = false;
 
 
 // #pragma mark - structures
@@ -47,6 +54,10 @@ struct bus_dma_tag {
 	phys_size_t		maxsize;
 	uint32			maxsegments;
 	phys_size_t		maxsegsz;
+
+	// the device, if its DMA is translated (inherited from the parent tag):
+	// the addresses of this tag are the device's, not physical ones
+	const struct fbsd_dma_device* device;
 };
 
 struct bus_dmamap {
@@ -80,6 +91,8 @@ static int _allocate_dmamem(bus_dma_tag_t dmat, phys_size_t size,
 	void** vaddr, int flags, bool cacheable = false);
 static int _prepare_bounce_buffer(bus_dmamap_t map, bus_size_t reqsize,
 	int flags);
+static bool _validate_address(bus_dma_tag_t dmat, bus_addr_t paddr,
+	bus_size_t length, bool validateAlignment = true);
 
 
 // #pragma mark - functions
@@ -166,6 +179,7 @@ bus_dma_tag_create(bus_dma_tag_t parent, bus_size_t alignment, bus_addr_t bounda
 
 	if (parent != NULL) {
 		newtag->parent = parent;
+		newtag->device = parent->device;
 		atomic_add(&parent->ref_count, 1);
 
 		newtag->lowaddr = MIN(parent->lowaddr, newtag->lowaddr);
@@ -188,6 +202,52 @@ bus_dma_tag_create(bus_dma_tag_t parent, bus_size_t alignment, bus_addr_t bounda
 
 	*dmat = newtag;
 	return 0;
+}
+
+
+extern "C" bus_dma_tag_t
+_fbsd_device_dma_tag(device_t dev)
+{
+#if defined(FBSD_NONCOHERENT_DMA)
+	if (dev == NULL || dev->root == NULL || dev->root->softc == NULL)
+		return NULL;
+	struct root_device_softc* root
+		= (struct root_device_softc*)dev->root->softc;
+	if (root->bus != root_device_softc::BUS_pci || gPciDma == NULL)
+		return NULL;
+	if (root->dma_checked)
+		return root->dma_tag;
+	root->dma_checked = true;
+
+	pci_dma_info info;
+	if (gPciDma->get_info(root->pci_info.bus, root->pci_info.device,
+			root->pci_info.function, &info) != B_OK
+		|| !info.translated) {
+		return NULL;
+	}
+
+	bus_dma_tag_t tag;
+	if (bus_dma_tag_create(NULL, 1, 0, BUS_SPACE_MAXADDR, BUS_SPACE_MAXADDR,
+			NULL, NULL, BUS_SPACE_MAXSIZE, BUS_SPACE_UNRESTRICTED,
+			BUS_SPACE_MAXSIZE, 0, NULL, NULL, &tag) != 0) {
+		return NULL;
+	}
+	root->dma_device.bus = root->pci_info.bus;
+	root->dma_device.device = root->pci_info.device;
+	root->dma_device.function = root->pci_info.function;
+	root->dma_device.granule = info.granule;
+	root->dma_device.address_limit = info.address_limit;
+	tag->device = &root->dma_device;
+	root->dma_tag = tag;
+	sTranslatedDevices = true;
+	dprintf("fbsd compat: %02x:%02x.%x: DMA through an IOMMU: device "
+		"addresses up to %#" B_PRIx64 ", pages of %" B_PRIu32 " bytes\n",
+		root->pci_info.bus, root->pci_info.device, root->pci_info.function,
+		info.address_limit, info.granule);
+	return tag;
+#else
+	return NULL;
+#endif
 }
 
 
@@ -313,6 +373,42 @@ _allocate_dmamem(bus_dma_tag_t dmat, phys_size_t size, void** vaddr, int flags,
 	// but we want to keep DMA'd memory a bit more separate, so we always use
 	// contigmalloc.
 
+#if defined(FBSD_NONCOHERENT_DMA)
+	if (dmat->device != NULL) {
+		// The device's addresses come from its IOMMU, wherever the memory
+		// is: the tag's limits are checked against the mapping.
+		*vaddr = kernel_contigmalloc_etc(size, M_DEVBUF, mflags,
+			0, BUS_SPACE_MAXADDR, dmat->alignment, boundary, cacheable,
+			dmat->device);
+		bus_addr_t deviceAddress;
+		if (*vaddr != NULL
+			&& (!_kernel_contig_device_address(*vaddr, size, &deviceAddress)
+				|| !_validate_address(dmat, deviceAddress, size))) {
+			dprintf("bus_dmamem_alloc: the IOMMU's address does not suit "
+				"the tag (low 0x%" B_PRIxPHYSADDR ", high 0x%" B_PRIxPHYSADDR
+				", alignment 0x%" B_PRIxPHYSADDR ")\n", dmat->lowaddr,
+				dmat->highaddr, dmat->alignment);
+			bus_dmamem_free_tagless(*vaddr, size);
+			*vaddr = NULL;
+			return ENOMEM;
+		}
+		if (*vaddr == NULL) {
+			dprintf("bus_dmamem_alloc: failed to allocate %d bytes for a "
+				"device behind an IOMMU\n", (int)size);
+			return ENOMEM;
+		}
+		return 0;
+	}
+	if (sTranslatedDevices) {
+		// A tag that does not descend from bus_get_dma_tag(): its memory
+		// would be out of the device's reach.
+		dprintf("bus_dmamem_alloc: DMA tag without a device in a driver "
+			"whose device is behind an IOMMU: the driver has to pass "
+			"bus_get_dma_tag() as the parent of its tags\n");
+		return ENOMEM;
+	}
+#endif
+
 	// The range specified by lowaddr, highaddr is an *exclusion* range,
 	// not an inclusion range. So we want to at least start with the low end,
 	// if possible. (The most common exclusion range is 32-bit only, and
@@ -320,7 +416,7 @@ _allocate_dmamem(bus_dma_tag_t dmat, phys_size_t size, void** vaddr, int flags,
 	if (dmat->lowaddr >= B_PAGE_SIZE - 1) {
 		*vaddr = kernel_contigmalloc_etc(size, M_DEVBUF, mflags,
 			0, dmat->lowaddr,
-			dmat->alignment, boundary, cacheable);
+			dmat->alignment, boundary, cacheable, NULL);
 		if (*vaddr == NULL)
 			dprintf("bus_dmamem_alloc: failed to allocate with lowaddr "
 				"0x%" B_PRIxPHYSADDR "\n", dmat->lowaddr);
@@ -328,7 +424,7 @@ _allocate_dmamem(bus_dma_tag_t dmat, phys_size_t size, void** vaddr, int flags,
 	if (*vaddr == NULL && dmat->highaddr < BUS_SPACE_MAXADDR) {
 		*vaddr = kernel_contigmalloc_etc(size, M_DEVBUF, mflags,
 			dmat->highaddr + 1, BUS_SPACE_MAXADDR,
-			dmat->alignment, boundary, cacheable);
+			dmat->alignment, boundary, cacheable, NULL);
 	}
 
 	if (*vaddr == NULL) {
@@ -411,7 +507,12 @@ _prepare_bounce_buffer(bus_dmamap_t map, bus_size_t reqsize, int flags)
 		map->cacheable_bounce);
 	if (error != 0)
 		return error;
-	bus_addr_t physical = vtophys(buffer);
+	bus_addr_t physical;
+#if defined(FBSD_NONCOHERENT_DMA)
+	// the address the device uses: an IOMMU may stand in between
+	if (!_kernel_contig_device_address(buffer, reqsize, &physical))
+#endif
+		physical = vtophys(buffer);
 	kernel_contigfree(map->bounce_buffer, map->bounce_buffer_size, M_DEVBUF);
 	map->bounce_buffer = buffer;
 	map->bounce_buffer_size = reqsize;
@@ -423,7 +524,7 @@ _prepare_bounce_buffer(bus_dmamap_t map, bus_size_t reqsize, int flags)
 
 static bool
 _validate_address(bus_dma_tag_t dmat, bus_addr_t paddr, bus_size_t length,
-	bool validateAlignment = true)
+	bool validateAlignment)
 {
 	if (length == 0 || length - 1 > BUS_SPACE_MAXADDR - paddr)
 		return false;

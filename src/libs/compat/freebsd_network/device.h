@@ -14,6 +14,7 @@
 
 #include <KernelExport.h>
 #include <drivers/PCI.h>
+#include <bus/PCIDma.h>
 #include <bus/PCIInterrupts.h>
 
 #include <util/list.h>
@@ -21,6 +22,7 @@
 #include <compat/sys/kernel.h>
 #include <compat/net/if.h>
 
+#include "dma_device.h"
 #include "shared.h"
 
 #ifdef __cplusplus
@@ -43,6 +45,12 @@ struct root_device_softc {
 	uint32			msi_start_vector;
 
 	struct freebsd_usb_device* usb_dev;
+
+	// A device behind an IOMMU that cannot be bypassed has a DMA tag of its
+	// own (bus_get_dma_tag()), which names it: its memory is mapped for it.
+	bool					dma_checked;
+	struct fbsd_dma_device	dma_device;
+	struct bus_dma_tag*		dma_tag;
 };
 
 enum {
@@ -58,6 +66,7 @@ enum {
 extern struct net_buffer_module_info *gBufferModule;
 extern pci_module_info *gPci;
 extern pci_intx_module_info* gPciIntx;
+extern pci_dma_module_info* gPciDma;
 
 
 static inline void

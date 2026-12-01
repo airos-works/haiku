@@ -306,6 +306,9 @@ _fbsd_init_drivers()
 		if (sProbedDevices[p].bus == BUS_pci) {
 			pci_info* info = get_device_pci_info(root);
 			*info = sProbedDevices[p].pci_info;
+			// finds out whether an IOMMU translates the device's DMA,
+			// before the driver allocates anything
+			bus_get_dma_tag(root);
 		} else {
 			sProbedDevices[p].prepare_attach(sProbedDevices[p].compat_device, device);
 		}

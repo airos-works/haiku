@@ -13,8 +13,10 @@
 #include <string.h>
 
 #include <KernelExport.h>
+#include <bus/PCIDma.h>
 #include <module.h>
 
+#include "apple_pci_fdt.h"
 #include "apple_smc.h"
 
 extern "C" {
@@ -544,4 +546,36 @@ apple_fdt_pci_node(uint8 bus, uint8 device, uint8 function)
 			return found;
 	}
 	return -1;
+}
+
+
+int
+apple_pci_fdt_getprop(uint8 bus, uint8 device, uint8 function,
+	const char* name, void* buffer, int size)
+{
+	if (!apple_soc_present() || name == NULL || size < 0)
+		return -1;
+
+	// The device tree has the bus number of the hardware, the PCI module a
+	// virtual one.
+	pci_dma_module_info* pci;
+	if (get_module(B_PCI_DMA_MODULE_NAME, (module_info**)&pci) != B_OK)
+		return -1;
+	uint8 domain;
+	uint8 hardwareBus;
+	status_t status = pci->get_address(bus, device, function, &domain,
+		&hardwareBus);
+	put_module(B_PCI_DMA_MODULE_NAME);
+	if (status != B_OK)
+		return -1;
+
+	int node = apple_fdt_pci_node(hardwareBus, device, function);
+	int length;
+	const void* property = node < 0 ? NULL
+		: fdt_getprop(gFDT, node, name, &length);
+	if (property == NULL || length < 0)
+		return -1;
+	if (buffer != NULL)
+		memcpy(buffer, property, length < size ? length : size);
+	return length;
 }
