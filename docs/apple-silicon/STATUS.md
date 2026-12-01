@@ -42,6 +42,6 @@ is reached over Wi-Fi.
 | Sound: speakers | never, on purpose | The SSM3515 amplifiers can destroy the speakers without a model of the voice coils' temperature, which nobody has for this Mac (Linux leaves them off too). The jack's driver binds to the codec only and refuses a tree in which the jack's I2S cluster also feeds another link |
 | GPU | no | software rendering |
 | Camera, microphones | no | |
-| CPU frequency | works; off by default | `apple_cluster`: on the M1 iMac (2026-12-02) the efficiency cluster moves between 600 and 2064 MHz and the performance cluster between 600 and 1956 MHz (where m1n1 left it; the tree's points go to 3204), each change confirmed by the hardware; idle clusters sit at 600 MHz. The scheduler tracks CPU load once the module is there. `apple_cpufreq true` in the kernel settings; raising the limit (`apple_cpufreq_max_mhz`) not yet tried |
+| CPU frequency | works, on by default | `apple_cluster`: on the M1 iMac (2026-12-02) both clusters follow the load between 600 MHz and their fastest point that is not a turbo-mode one (efficiency 2064, performance 2988 MHz; m1n1 had left the performance cores at 1956). A single thread hashes 2 GiB in 6.67 s instead of 10.19 s. Eight cores loaded for several minutes: 32 W, the SMC took the fan to 7042 rpm, flash at 59 °C, back to idle in seconds. The scheduler tracks CPU load once the module is there. `apple_cpufreq false` in the kernel settings turns it off, `apple_cpufreq_max_mhz <n>` limits it |
 | CPU idle states | no | |
 | Sleep | no | |
