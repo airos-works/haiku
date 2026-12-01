@@ -132,6 +132,14 @@ framebuffer_init(framebuffer_info& info)
 		memcpy(&sharedInfo.edid_info, edidInfo, sizeof(edid1_info));
 	}
 
+	// what the platform knows of the panel without an EDID
+	frame_buffer_panel_boot_info* panel = (frame_buffer_panel_boot_info*)
+		get_boot_item(FRAME_BUFFER_PANEL_BOOT_INFO, NULL);
+	if (panel != NULL) {
+		sharedInfo.panel_width_mm = panel->width_mm;
+		sharedInfo.panel_height_mm = panel->height_mm;
+	}
+
 	dprintf(DEVICE_NAME ": framebuffer_init() completed successfully!\n");
 	return B_OK;
 }

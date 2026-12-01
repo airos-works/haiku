@@ -6,6 +6,7 @@
 #include <arch/platform.h>
 #include <boot/kernel_args.h>
 #include <boot_item.h>
+#include <frame_buffer_console.h>
 #include <safemode.h>
 #include <timer.h>
 #include <vm/vm.h>
@@ -20,6 +21,7 @@ void *gFDT = NULL;
 
 static void init_lab_watchdog(bool startTimer);
 static void init_posted_device_memory();
+static void init_frame_buffer_panel();
 phys_addr_t sACPIRootPointer = 0;
 
 
@@ -59,7 +61,55 @@ arch_platform_init_post_vm(struct kernel_args *kernelArgs)
 	// the loader's lab watchdog: the time until the timer runs is long
 	init_lab_watchdog(false);
 	init_posted_device_memory();
+	init_frame_buffer_panel();
 	return B_OK;
+}
+
+
+/*!	A frame buffer the firmware set up has no EDID to tell how large its
+	pixels are. A device tree can: the "simple-framebuffer" node names its
+	panel, whose node has the size ("width-mm", "height-mm"). The frame
+	buffer driver passes it on as the monitor's size, from which the
+	app_server picks a scale to start with (a panel of over 200 dots per
+	inch, as an iMac's, is drawn at 200 %).
+*/
+static void
+init_frame_buffer_panel()
+{
+	static frame_buffer_panel_boot_info sPanel;
+
+	if (gFDT == NULL || fdt_check_header(gFDT) != 0)
+		return;
+
+	int node = -1;
+	while ((node = fdt_node_offset_by_compatible(gFDT, node,
+			"simple-framebuffer")) >= 0) {
+		int length;
+		const fdt32_t* phandle = (const fdt32_t*)fdt_getprop(gFDT, node,
+			"panel", &length);
+		if (phandle == NULL || length != 4)
+			continue;
+		int panel = fdt_node_offset_by_phandle(gFDT, fdt32_to_cpu(*phandle));
+		if (panel < 0)
+			continue;
+		const fdt32_t* width = (const fdt32_t*)fdt_getprop(gFDT, panel,
+			"width-mm", &length);
+		if (width == NULL || length != 4)
+			continue;
+		const fdt32_t* height = (const fdt32_t*)fdt_getprop(gFDT, panel,
+			"height-mm", &length);
+		if (height == NULL || length != 4)
+			continue;
+
+		sPanel.width_mm = fdt32_to_cpu(*width);
+		sPanel.height_mm = fdt32_to_cpu(*height);
+		if (sPanel.width_mm == 0 || sPanel.height_mm == 0)
+			continue;
+		dprintf("frame buffer: the panel is %" B_PRIu32 " x %" B_PRIu32
+			" mm\n", sPanel.width_mm, sPanel.height_mm);
+		add_boot_item(FRAME_BUFFER_PANEL_BOOT_INFO, &sPanel, sizeof(sPanel));
+		return;
+	}
 }
 
 

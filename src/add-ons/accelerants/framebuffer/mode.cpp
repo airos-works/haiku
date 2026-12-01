@@ -113,6 +113,29 @@ framebuffer_get_display_mode(display_mode* _currentMode)
 }
 
 
+/*!	Without an EDID, the size of the panel is all that is known of the
+	monitor, and only where the platform said (a device tree's panel node).
+	It is what the app_server needs to pick a scale for a dense panel.
+*/
+status_t
+framebuffer_get_monitor_info(monitor_info* info)
+{
+	const vesa_shared_info& sharedInfo = *gInfo->shared_info;
+	if (sharedInfo.has_edid || sharedInfo.panel_width_mm == 0
+		|| sharedInfo.panel_height_mm == 0) {
+		// the EDID says more
+		return B_NOT_SUPPORTED;
+	}
+
+	memset(info, 0, sizeof(monitor_info));
+	strlcpy(info->name, "Built-in panel", sizeof(info->name));
+	// in centimeters
+	info->width = sharedInfo.panel_width_mm / 10.0f;
+	info->height = sharedInfo.panel_height_mm / 10.0f;
+	return B_OK;
+}
+
+
 status_t
 framebuffer_get_edid_info(void* info, size_t size, uint32* _version)
 {
