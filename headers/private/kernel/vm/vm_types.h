@@ -137,6 +137,25 @@ private:
 };
 
 
+// Pages link each other in the page queues (DoublyLinkedList) and in their
+// cache's tree (SplayTree) through VMPageLinks; the list and tree templates
+// handle them as they would pointers. (VMCache's RemovedPagesQueue reads
+// cache_link as a DoublyLinkedListLink: both are two VMPageLinks.)
+
+template<>
+class DoublyLinkedListLink<vm_page> {
+public:
+	VMPageLink	next;
+	VMPageLink	previous;
+};
+
+template<>
+struct SplayTreeLink<vm_page> {
+	VMPageLink	left;
+	VMPageLink	right;
+};
+
+
 struct vm_page {
 	// The physical page number is not stored: it is the page's place in the
 	// page array (PhysicalPageNumber()).
@@ -296,7 +315,7 @@ VMPageLink::_Index(const vm_page* page)
 }
 
 
-/*!	Only for pages in the page array: the markers that are not (see
+/*!	Only for pages in the page array: the queue markers after them (see
 	vm_page_is_dummy()) have no physical page.
 */
 inline page_num_t

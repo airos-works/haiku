@@ -68,9 +68,8 @@
 
 #if B_HAIKU_64_BIT && !DEBUG_PAGE_QUEUE && !DEBUG_PAGE_ACCESS \
 	&& !VM_PAGE_ALLOCATION_TRACKING_AVAILABLE
-// There is one for every page of the physical address range: keep it to a
-// cache line.
-STATIC_ASSERT(sizeof(vm_page) == 64);
+// There is one for every page of the physical address range.
+STATIC_ASSERT(sizeof(vm_page) == 48);
 #endif
 
 
@@ -185,6 +184,18 @@ static uint64 sIgnoredPages;
 static int32 sUnreservedFreePages;
 static int32 sUnsatisfiedPageReservations;
 static int32 sModifiedTemporaryPages;
+
+// Queue markers are descriptors after the pages in the page array, so that
+// the queues can link them (VMPageLink). The first is the page daemon's, for
+// its full scans; free_cached_pages(), which any thread reserving pages can
+// call, takes one of the others.
+static const uint32 kPageMarkerPoolSize = 32;
+	// as many bits as sFreePageMarkers has
+static const uint32 kPageMarkerCount = 1 + kPageMarkerPoolSize;
+static vm_page* sPageMarkers;
+static vm_page* sPageDaemonMarker;
+static int32 sFreePageMarkers = -1;
+	// a bit for each marker of the pool that is free
 
 static ConditionVariable sFreePageCondition;
 static mutex sPageDeficitLock = MUTEX_INITIALIZER("page deficit");
@@ -961,17 +972,19 @@ dump_page_long(int argc, char **argv)
 	if (pageIndex < 0) {
 		kprintf("\taddress is before start of page array!"
 			" (offset %" B_PRIdOFF ")\n", pageOffset);
-	} else if ((page_num_t)pageIndex >= sNumPages) {
+	} else if ((page_num_t)pageIndex >= sNumPages + kPageMarkerCount) {
 		kprintf("\taddress is after end of page array!"
 			" (offset %" B_PRIdOFF ")\n", pageOffset);
+	} else if ((page_num_t)pageIndex >= sNumPages) {
+		kprintf("\ta queue marker (after the pages of the page array)\n");
 	} else if ((pageIndex * (off_t)sizeof(vm_page)) != pageOffset) {
 		kprintf("\taddress isn't a multiple of page structure size!"
 			" (offset %" B_PRIdOFF ", expected align %" B_PRIuSIZE ")\n",
 			pageOffset, sizeof(vm_page));
 	}
 
-	kprintf("queue_next,prev: %p, %p\n", page->queue_link.next,
-		page->queue_link.previous);
+	kprintf("queue_next,prev: %p, %p\n", (vm_page*)page->queue_link.next,
+		(vm_page*)page->queue_link.previous);
 	if (!vm_page_is_dummy(page)) {
 		kprintf("physical_number: %#" B_PRIxPHYSADDR "\n",
 			page->PhysicalPageNumber());
@@ -2068,6 +2081,36 @@ remove_page_marker(struct vm_page &marker)
 }
 
 
+/*!	Takes a marker from the pool, \c NULL if all are in use. */
+static vm_page*
+get_page_marker()
+{
+	int32 free = atomic_get(&sFreePageMarkers);
+	while (free != 0) {
+		uint32 index = __builtin_ctz((uint32)free);
+		int32 previous = atomic_test_and_set(&sFreePageMarkers,
+			free & ~(int32)(1u << index), free);
+		if (previous == free) {
+			vm_page& marker = sPageMarkers[1 + index];
+			init_page_marker(marker);
+			return &marker;
+		}
+		free = previous;
+	}
+
+	return NULL;
+}
+
+
+static void
+put_page_marker(vm_page* marker)
+{
+	remove_page_marker(*marker);
+	atomic_or(&sFreePageMarkers,
+		(int32)(1u << (marker - sPageMarkers - 1)));
+}
+
+
 // #pragma mark -
 
 
@@ -2093,34 +2136,38 @@ free_page_swap_space(vm_page *page)
 #endif
 
 
+/*!	Without a \a marker, it starts at the queue's head every time. */
 static vm_page *
-find_cached_page_candidate(struct vm_page &marker)
+find_cached_page_candidate(vm_page* marker)
 {
-	DEBUG_PAGE_ACCESS_CHECK(&marker);
+	if (marker != NULL)
+		DEBUG_PAGE_ACCESS_CHECK(marker);
 
 	InterruptsSpinLocker locker(sCachedPageQueue.GetLock());
 	vm_page *page;
 
-	if (marker.State() == PAGE_STATE_UNUSED) {
+	if (marker == NULL || marker->State() == PAGE_STATE_UNUSED) {
 		// Get the first free pages of the (in)active queue
 		page = sCachedPageQueue.Head();
 	} else {
 		// Get the next page of the current queue
-		if (marker.State() != PAGE_STATE_CACHED) {
-			panic("invalid marker %p state", &marker);
+		if (marker->State() != PAGE_STATE_CACHED) {
+			panic("invalid marker %p state", marker);
 			return NULL;
 		}
 
-		page = sCachedPageQueue.Next(&marker);
-		sCachedPageQueue.Remove(&marker);
-		marker.SetState(PAGE_STATE_UNUSED);
+		page = sCachedPageQueue.Next(marker);
+		sCachedPageQueue.Remove(marker);
+		marker->SetState(PAGE_STATE_UNUSED);
 	}
 
 	while (page != NULL) {
 		if (!page->busy) {
 			// we found a candidate, insert marker
-			marker.SetState(PAGE_STATE_CACHED);
-			sCachedPageQueue.InsertAfter(page, &marker);
+			if (marker != NULL) {
+				marker->SetState(PAGE_STATE_CACHED);
+				sCachedPageQueue.InsertAfter(page, marker);
+			}
 			return page;
 		}
 
@@ -2166,8 +2213,7 @@ free_cached_page(vm_page *page, bool dontWait)
 static uint32
 free_cached_pages(uint32 pagesToFree, bool dontWait)
 {
-	vm_page marker;
-	init_page_marker(marker);
+	vm_page* marker = get_page_marker();
 	forbid_page_faults();
 
 	uint32 pagesFreed = 0;
@@ -2188,10 +2234,14 @@ free_cached_pages(uint32 pagesToFree, bool dontWait)
 
 			pagesFreed++;
 			atomic_add(&sCachedPagesFreed, 1);
+		} else if (marker == NULL) {
+			// the next look would find the same page again
+			break;
 		}
 	}
 
-	remove_page_marker(marker);
+	if (marker != NULL)
+		put_page_marker(marker);
 	permit_page_faults();
 
 	sFreePageCondition.NotifyAll();
@@ -2337,7 +2387,7 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel)
 	// scale only when things get desperate.
 	uint32 maxToFlush = despairLevel <= 1 ? 32 : 10000;
 
-	vm_page marker;
+	vm_page& marker = *sPageDaemonMarker;
 	init_page_marker(marker);
 
 	VMPageQueue& queue = sInactivePageQueue;
@@ -2467,7 +2517,7 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel)
 static void
 full_scan_active_pages(page_stats& pageStats, int32 despairLevel)
 {
-	vm_page marker;
+	vm_page& marker = *sPageDaemonMarker;
 	init_page_marker(marker);
 
 	VMPageQueue& queue = sActivePageQueue;
@@ -2791,14 +2841,15 @@ vm_page_init(kernel_args *args)
 	new (&sPageReservationWaiters) PageReservationWaiterList;
 
 	// VMPageLink holds a page's index plus one in 32 bits
-	if (sNumPages >= 0xffffffff) {
+	if (sNumPages + kPageMarkerCount >= 0xffffffff) {
 		panic("vm_page_init: too many pages for 32-bit links: %#"
 			B_PRIxPHYSADDR, sNumPages);
 	}
 
-	// map in the new free page table
-	sPages = (vm_page *)vm_allocate_early(args, sNumPages * sizeof(vm_page),
-		~0L, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0);
+	// map in the new free page table, and the queue markers after it
+	sPages = (vm_page *)vm_allocate_early(args,
+		(sNumPages + kPageMarkerCount) * sizeof(vm_page), ~0L,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0);
 	// a page's number is its distance from here (vm_page::PhysicalPageNumber())
 	gPageArrayOrigin = (vm_page*)((addr_t)sPages
 		- (addr_t)sPhysicalPageOffset * sizeof(vm_page));
@@ -2818,6 +2869,15 @@ vm_page_init(kernel_args *args)
 		sPages[i].allocation_tracking_info.Clear();
 #endif
 	}
+
+	// (whoever uses a marker initializes it with init_page_marker())
+	sPageMarkers = sPages + sNumPages;
+	for (uint32 i = 0; i < kPageMarkerCount; i++) {
+		new(&sPageMarkers[i]) vm_page;
+		sPageMarkers[i].InitState(PAGE_STATE_UNUSED);
+		sPageMarkers[i].busy = true;
+	}
+	sPageDaemonMarker = &sPageMarkers[0];
 
 	sUnreservedFreePages = sNumPages;
 
@@ -2879,8 +2939,8 @@ vm_page_init_post_area(kernel_args *args)
 
 	dummy = sPages;
 	create_area("page structures", &dummy, B_EXACT_ADDRESS,
-		PAGE_ALIGN(sNumPages * sizeof(vm_page)), B_ALREADY_WIRED,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+		PAGE_ALIGN((sNumPages + kPageMarkerCount) * sizeof(vm_page)),
+		B_ALREADY_WIRED, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
 
 	add_debugger_command("list_pages", &dump_page_list,
 		"List physical pages");

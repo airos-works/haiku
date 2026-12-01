@@ -17,6 +17,10 @@
 	IteratableSplayTree: Extends SplayTree by a singly-linked list to make it
 	cheaply iteratable (requires another pointer per node).
 
+	SplayTreeLink may be specialized for a node type whose links are not
+	pointers, but values that convert from and to a node pointer and compare
+	with one (the kernel's vm_page, for instance).
+
 	Both classes are templatized over a definition parameter with the following
 	(or a compatible) interface:
 
@@ -293,7 +297,8 @@ private:
 		for (;;) {
 			int c = Definition::Compare(key, t);
 			if (c < 0) {
-				Node*& left = Definition::GetLink(t)->left;
+				Link* tLink = Definition::GetLink(t);
+				Node* left = tLink->left;
 				if (left == NULL)
 					break;
 
@@ -301,7 +306,7 @@ private:
 					// rotate right
 					Node* y = left;
 					Link* yLink = Definition::GetLink(y);
-					left = yLink->right;
+					tLink->left = yLink->right;
 					yLink->right = t;
 					t = y;
 					if (yLink->left == NULL)
@@ -314,7 +319,8 @@ private:
 				rLink = Definition::GetLink(r);
 				t = rLink->left;
 			} else if (c > 0) {
-				Node*& right = Definition::GetLink(t)->right;
+				Link* tLink = Definition::GetLink(t);
+				Node* right = tLink->right;
 				if (right == NULL)
 					break;
 
@@ -322,7 +328,7 @@ private:
 					// rotate left
 					Node* y = right;
 					Link* yLink = Definition::GetLink(y);
-					right = yLink->left;
+					tLink->right = yLink->left;
 					yLink->left = t;
 					t = y;
 					if (yLink->right == NULL)

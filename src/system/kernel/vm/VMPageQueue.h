@@ -20,6 +20,7 @@
 
 struct VMPageQueue {
 public:
+	// (vm_page's queue_link is two VMPageLinks, see vm_types.h)
 	typedef DoublyLinkedList<vm_page,
 		DoublyLinkedListMemberGetLink<vm_page, &vm_page::queue_link> > PageList;
 	typedef PageList::ConstIterator Iterator;
