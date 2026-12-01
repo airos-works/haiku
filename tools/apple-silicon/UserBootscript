@@ -1,3 +1,10 @@
 # Lab image for Apple Silicon: a shell on the serial debug port
 # (tools/apple-silicon/serial_shell.cpp).
 /boot/home/config/non-packaged/bin/apple_serial_shell &
+
+# A native boot has no console. Whatever the lab wants to know from one, it
+# leaves as a script that runs once; its output stays on the disk.
+if [ -f /boot/home/run-once.sh ]; then
+	mv /boot/home/run-once.sh /boot/home/run-once.done
+	sh /boot/home/run-once.done > /boot/home/run-once.log 2>&1 &
+fi

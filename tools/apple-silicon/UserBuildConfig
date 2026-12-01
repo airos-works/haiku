@@ -13,6 +13,10 @@
 if $(HAIKU_BUILD_PROFILE) = minimum-apple {
 	HAIKU_IMAGE_SIZE = 600 ;
 }
+# A Mac's internal SSD has sectors of 4 KiB: the file system needs blocks at
+# least that large to be written there. Growable, so that the image can be
+# copied into a larger partition and takes all of it at the first boot.
+HAIKU_BFS_GROWABLE = 1 ;
 HAIKU_IMAGE_LABEL = airOS ;
 
 DefineBuildProfile minimum-apple : image : "airos-apple-minimum.image" ;
@@ -34,5 +38,15 @@ rule UserBuildConfigRulePreImage
 		local bootScript = <apple-lab>UserBootscript ;
 		SEARCH on $(bootScript) = [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
 		AddFilesToHaikuImage home config settings boot : $(bootScript) ;
+
+		# The internal SSD is read-only unless the driver's settings say
+		# otherwise. A lab keeps its own file, outside the tree: it names the
+		# blocks of that one machine's air/OS partition.
+		if $(APPLE_LAB_NVME_SETTINGS) {
+			local nvmeSettings = <apple-lab>$(APPLE_LAB_NVME_SETTINGS:BS) ;
+			SEARCH on $(nvmeSettings) = $(APPLE_LAB_NVME_SETTINGS:D) ;
+			AddFilesToHaikuImage home config settings kernel drivers
+				: $(nvmeSettings) : apple_nvme ;
+		}
 	}
 }
