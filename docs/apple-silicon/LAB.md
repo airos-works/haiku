@@ -872,6 +872,62 @@ As a hypervisor guest first.
     a CPU for which it does not hold always counts as busy). A cluster
     stays fast for up to 200 ms after its last core went idle.
 
+## Sensors
+
+`src/add-ons/kernel/drivers/power/apple_smc_sensors` publishes the
+controller's sensors. **It has never run.** Which: the subnodes of the
+controller's "hwmon" node (on the lab Mac `PSTR` total system power,
+`PDTR` AC input power, `PMVR` a 3.8 V rail the Mac lacks, `TH0x` the NAND
+flash's temperature, `VD0R` and `ID0R` AC input voltage and current), and,
+if the controller has them, `F0Ac` (the fan, rpm), `TW0P`, `Ts0P`,
+`Ts1P`, `TB0T` and `TCHP` (OpenBSD's `aplsmc.c` reads those). A key is used
+only if the controller's key information says "flt " and 4 bytes (the new
+`get_key_info()` of the `apple_smc` module, command 0x13); the others are
+named once in the log as "not used". Nothing is written to the controller.
+
+- `/dev/power/apple_smc_thermal/<n>`, one for each temperature, read as
+  `  Current Temperature: 38.6 C` (the text of the other thermal drivers:
+  AirTop scans `/dev/power` for "thermal" and shows the hottest;
+  `B_GET_DEVICE_NAME` gives the label);
+- `/dev/power/apple_smc/sensors`, all of them, a line each:
+  `PSTR Total System Power: 17.600 W`, `F0Ac Fan Speed: 1200 rpm`.
+
+It loads when something opens `/dev/power` (power_daemon does at boot), is
+on in every arm64 image, and `enable false` in
+`/boot/home/config/settings/kernel/drivers/apple_smc_sensors` switches it
+off.
+
+### Test steps
+
+Any image (the boot archive from the same tree: the `apple_smc` module has
+the new key information command), as a guest or natively:
+
+	tools/lab.sh log 'apple_smc'
+	tools/lab.sh sh 'ls /dev/power/apple_smc /dev/power/apple_smc_thermal'
+	tools/lab.sh sh 'cat /dev/power/apple_smc/sensors'
+	tools/lab.sh sh 'cat /dev/power/apple_smc_thermal/0'
+
+Expected: `apple_smc_sensors: PMVR (3.8 V Rail Power): not used: Name not
+found` (the key this Mac lacks), the same for keys of the laptops, and
+`N sensors, M of them temperatures`. The values close to the module's own
+log line at boot (`apple_smc: sensor PSTR (Total System Power): 17.6...
+W`) and to Linux': `lab.sh fed 'sensors'` (macsmc-hwmon). The fan: if
+`F0Ac` is there, its rpm should rise under load (the CPU frequency test's
+load loop) and fall again; if it is "not used", note what the log says.
+AirTop (full image) shows the flash's temperature as the machine's.
+
+### Assumed, not verified
+
+1. **Key information** (command 0x13) puts the key's size, its type (four
+   characters) and flags into the shared memory, as OpenBSD and Linux
+   read it.
+2. **"flt " values** are 32 bit IEEE floats, low byte first (what the
+   module's log at boot already decodes sensibly).
+3. **`F0Ac`** is the fan's actual speed in rpm on this iMac, and the iMac
+   has one fan (OpenBSD reads it as a fan; Linux on this Mac lists no fan).
+4. **Reading a key now and then** (whenever a program reads a device; AirTop
+   does every second) costs the controller nothing that matters.
+
 ## Power button
 
 The system management controller reports the power button (and, on the

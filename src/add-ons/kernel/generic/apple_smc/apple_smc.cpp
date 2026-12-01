@@ -74,6 +74,7 @@ extern void* gFDT;
 // commands
 #define SMC_READ_KEY			0x10
 #define SMC_WRITE_KEY			0x11
+#define SMC_GET_KEY_INFO		0x13
 #define SMC_GET_SRAM_ADDRESS	0x17
 #define SMC_NOTIFICATION		0x18
 
@@ -376,6 +377,29 @@ smc_write_key(uint32 key, const void* data, size_t length)
 }
 
 
+/*!	What the controller says of a key: in the shared memory, its size (one
+	byte), its type (four) and flags (one), as OpenBSD reads it.
+*/
+static status_t
+smc_get_key_info(uint32 key, uint8* _size, uint32* _type)
+{
+	MutexLocker locker(sLock);
+	status_t status = smc_ensure_init();
+	if (status != B_OK)
+		return status;
+
+	uint64 answer;
+	status = smc_command(SMC_GET_KEY_INFO, key, 0, &answer);
+	if (status == B_OK)
+		status = smc_result_to_status(answer);
+	if (status != B_OK)
+		return status;
+	*_size = sSram[0];
+	*_type = APPLE_SMC_KEY(sSram[1], sSram[2], sSram[3], sSram[4]);
+	return B_OK;
+}
+
+
 static status_t
 smc_set_gpio(uint32 pin, bool high)
 {
@@ -650,7 +674,7 @@ float_to_milli(uint32 bits)
 
 /*!	Logs what the device tree lists of the controller's sensors (the node
 	"hwmon": power, temperature, voltage, current; each a key of the type
-	"flt "). Nothing reads them regularly yet.
+	"flt "), once. The apple_smc_sensors driver publishes them.
 */
 static void
 smc_log_sensors(int smcNode)
@@ -792,6 +816,7 @@ static apple_smc_module_info sAppleSmcModule = {
 	smc_read_key,
 	smc_write_key,
 	smc_set_gpio,
+	smc_get_key_info,
 	smc_set_notification_hook
 };
 

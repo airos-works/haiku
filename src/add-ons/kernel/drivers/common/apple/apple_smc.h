@@ -52,6 +52,12 @@ typedef struct apple_smc_module_info {
 	*/
 	status_t	(*set_gpio)(uint32 pin, bool high);
 
+	/*!	The size of a key's data and its type (four characters packed as
+		APPLE_SMC_KEY() packs a key: "flt ", "ui16", ...). B_NAME_NOT_FOUND
+		if the machine has no such key.
+	*/
+	status_t	(*get_key_info)(uint32 key, uint8* _size, uint32* _type);
+
 	/*!	Switches the controller's notifications on (a hook) or off (NULL).
 		The hook is called from a thread of the module that looks at the
 		controller's mailbox every 100 ms, without any lock of the module

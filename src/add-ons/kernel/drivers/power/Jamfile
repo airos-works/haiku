@@ -12,6 +12,7 @@ SubInclude HAIKU_TOP src add-ons kernel drivers power pch_thermal ;
 if $(TARGET_ARCH) = arm64 {
 	SubInclude HAIKU_TOP src add-ons kernel drivers power apple_cd321x ;
 	SubInclude HAIKU_TOP src add-ons kernel drivers power apple_smc_button ;
+	SubInclude HAIKU_TOP src add-ons kernel drivers power apple_smc_sensors ;
 	SubInclude HAIKU_TOP src add-ons kernel drivers power qcom_adsp ;
 	SubInclude HAIKU_TOP src add-ons kernel drivers power qcom_pwrkey ;
 	SubInclude HAIKU_TOP src add-ons kernel drivers power qcom_thermal ;
