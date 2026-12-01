@@ -16,8 +16,13 @@ One M1 iMac, driven without anyone at it.
   USB at every start. If the Pi's catcher has the port open, m1n1 stays in
   proxy mode; otherwise Fedora starts.
 - **The plug**: the Mac restarts by itself when power returns ("Start up
-  automatically after a power failure", set once in macOS). Never shut the Mac
-  down.
+  automatically after a power failure", set once in macOS), if it was running
+  when power went. **Never shut the Mac down**, from no system: a Mac that
+  was switched off stays off when power returns, and then somebody has to
+  press its button. This is known, not assumed: on 2026-12-01 air/OS
+  switched it off once (`shutdown`, to see that power off works: 25 W to
+  0.0 W), the plug was cycled, and three minutes later the Mac still took
+  0.0 W. Under air/OS use `shutdown -r` only; `lab.sh tofedora` does.
 
 The lab's files are in `/mnt/HaikuWork/m1imac` on the build server:
 `tools/lab.sh` (its header lists the commands), `tools/pi/` (what runs on the
@@ -38,9 +43,75 @@ to the USB stick (through Fedora, two minutes); `lab.sh fedora` brings Fedora
 back.
 
 A native run has no console: the serial port needs special hardware to reach,
-memory is cleared at restart, and there is no camera on the screen. What it
-did is in the syslog on the stick: copy the stick back through Fedora and
+memory is cleared at restart, and there is no camera on the screen. With the
+lab image it has the network instead (next section). Without it, what the
+run did is in the syslog on the stick: copy the stick back through Fedora and
 read it with `bfs_shell`.
+
+## The native install, over the network
+
+The lab image joins the lab's Wi-Fi network at boot and runs `mcp_server`
+(the on-device control server, port 7780, `docs/airos/MCP.md`) with a token
+the lab knows. Started by itself from the SSD, the Mac is then driven like
+the other lab machines:
+
+	tools/lab.sh overlay    # once, and when the network or the token changes
+	jam -q @minimum-apple build
+	tools/lab.sh stick && tools/lab.sh ssd     # write stick and SSD (through Fedora)
+	tools/lab.sh airos      # from Fedora: GRUB entry "airos" once, wait for mcp_server
+	tools/lab.sh ash 'listdev'          # a command
+	tools/lab.sh alog 'apple_smc'       # the syslog
+	tools/lab.sh ashot                  # the screen, as the app_server has it
+	tools/lab.sh mcp <tool> '<json>'    # any other tool (mcp list)
+	tools/lab.sh tofedora   # shutdown -r: the Mac comes back in Fedora (GRUB's default)
+
+- `lab.sh overlay` runs `tools/apple-silicon/lab-overlay.py`: it makes
+  `state/lab-overlay/wireless_networks` (the saved network, as net_server
+  reads it at its start from `/boot/system/settings/network/`) from
+  `state/wifi-credentials.txt`, and `mcp_server_settings` (a flattened
+  BMessage: enabled, the token) from `state/mcp.token`, which it creates.
+  All of it is mode 600, the image keeps the modes, and the boot script
+  sets them again. The build directory's `UserBuildConfig` names the two
+  files (`APPLE_LAB_WIRELESS_NETWORKS`, `APPLE_LAB_MCP_SETTINGS`).
+- `tools/airos-mcp.py` (what the `lab.sh` commands call) reads the token from
+  the file; it is never on a command line. It finds the Mac by the Wi-Fi
+  module's own address and keeps what it found in `state/airos-address`.
+- The address: air/OS uses the module's address from the device tree and
+  gets a lease of its own. Fedora shows the network a random address
+  (NetworkManager; the permanent one is the same module's), so its lease is
+  another one. Nothing is asked of the DHCP server.
+- One Wi-Fi module, two systems: only one of them is on the network at a
+  time. `lab.sh fedora` and `lab.sh airos` wait for the one they start.
+- The same works for a hypervisor guest (`lab.sh run`): the serial console
+  and the network at once. `lab.sh run` and `lab.sh fresh` restart a running
+  air/OS through its `mcp_server` instead of cutting its power.
+- A screenshot through `mcp_server` is the desktop as the app_server drew it,
+  natively too. `lab.sh shot` reads the frame buffer through the hypervisor.
+- No sshd: the minimum image has neither OpenSSL nor `grep`/`sed`, which the
+  arm64 OpenSSH package needs (libedit too). `mcp_server` runs commands and
+  moves files; an image with the regular package set can carry sshd.
+- The minimum image has no `sed`, `grep`, `tar` or `nc`: filter on the build
+  server.
+
+## What only a lab image may contain
+
+`APPLE_LAB_IMAGE = 1` (the default of `tools/apple-silicon/UserBuildConfig`)
+and the `APPLE_LAB_*` variables make an image for one machine in one lab. An
+image for anyone else is built with `APPLE_LAB_IMAGE = 0` and none of them,
+and so has none of this:
+
+| What | Why not |
+| --- | --- |
+| Apple's Wi-Fi firmware (`APPLE_LAB_WIFI_FIRMWARE`) | it is Apple's; a user's own copy is on their Mac's EFI system partition |
+| the saved Wi-Fi network (`APPLE_LAB_WIRELESS_NETWORKS`) | a passphrase |
+| `mcp_server` settings (`APPLE_LAB_MCP_SETTINGS`) | `mcp_server` is in every image but off; these switch it on with a token known outside the machine: remote control of the machine for whoever has the image |
+| the serial shell (`apple_serial_shell`, `debug_serial`) and the lab boot script | a shell without a password on a wire; a script that runs whatever is left in `/boot/home/run-once.sh` |
+| `apple_nvme` settings with `writable true` and a block range (`APPLE_LAB_NVME_SETTINGS`) | the range is that of one disk's partition; a user's install gets its own from the installer |
+| a run-once script (`APPLE_LAB_RUN_ONCE`) | lab only |
+
+The lab's image files (`build/airos-apple-minimum.image`, the stick, the
+SSD's partition) therefore never leave the lab, and nothing under `state/`
+is ever committed.
 
 Things to know:
 
@@ -84,8 +155,20 @@ Things to know:
   `/boot/system/non-packaged/data/firmware/broadcomfmac/apple-bwfm/`.
   `APPLE_LAB_PACKAGES` adds wpa_supplicant (an arm64 package of the ROCK 5
   work), `APPLE_LAB_NET_DRIVERS` the driver.
-- The network's passphrase is in `state/wifi-credentials.txt` (mode 600) and
-  nowhere else. Join from the build server without showing it:
+- **No importer yet** for a user's own firmware. The plan
+  (`state/pcie-wifi-plan.md`, 3.4): the Asahi installer left the files in
+  `vendorfw/firmware.tar` (or `.cpio`) on the EFI system partition that
+  holds `m1n1/boot.bin`, the one `/chosen` names in
+  `asahi,efi-system-partition`. A program at boot would mount that
+  partition read-only, take the files named after the Wi-Fi node's
+  `brcm,board-type` (`brcmfmac*-pcie.apple,santorini*` here: the five files
+  the lab has) into the directory above, and bring the interface up again,
+  which makes the driver try once more. It needs the device tree in user
+  land, which nothing offers yet. Until then an image without
+  `APPLE_LAB_WIFI_FIRMWARE` has no Wi-Fi on a Mac.
+- The network's passphrase is in `state/wifi-credentials.txt` (mode 600), in
+  the overlay made from it and in the lab images. To join another network
+  from the build server without showing a passphrase:
 
 		psk=$(awk -F= '/^psk=/{print $2}' state/wifi-credentials.txt)
 		tools/lab.sh sh "ifconfig /dev/net/broadcomfmac/0 join <ssid> $psk"

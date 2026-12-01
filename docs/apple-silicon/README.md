@@ -7,7 +7,8 @@ SoC (T8103) is in the Mac mini, MacBook Air and 13 inch MacBook Pro of 2020.
 It boots to the desktop from a USB stick or the internal SSD, natively and
 as a guest of m1n1's hypervisor (writing to the SSD is switched off unless
 the driver's settings say otherwise: the disk holds macOS). PCIe works, and
-with it Wi-Fi, given the Mac's own firmware files. Many of the machine's
+with it Wi-Fi, given the Mac's own firmware files. The clock, restart and
+power off work, and the dense panel is drawn at 200 %. Many of the machine's
 devices have no driver yet: see
 [STATUS.md](STATUS.md). How the machine starts is in [BOOT.md](BOOT.md), how
 the lab drives it in [LAB.md](LAB.md).
@@ -48,7 +49,9 @@ In a build directory configured for arm64 whose `UserBuildConfig` includes
   mount the boot volume.
 - `airos-apple-minimum.image`: the minimum system as a bare BFS image, for a
   USB stick. A lab image unless `APPLE_LAB_IMAGE = 0` is set: it has a shell
-  without a password on the serial port.
+  without a password on the serial port, and whatever else the lab's
+  `APPLE_LAB_*` variables name (LAB.md lists what only a lab image may
+  contain).
 
 `tools/mkbundle.py` in the m1n1 fork glues m1n1, the device tree, U-Boot, the
 loader and the boot archive into one file that the Mac starts from memory.
@@ -69,6 +72,9 @@ loader and the boot archive into one file that the Mac starts from memory.
 | IOMMU translation (DART) | `src/add-ons/kernel/drivers/common/apple/apple_dart.cpp` |
 | DMA interface for drivers | `headers/os/drivers/bus/PCIDma.h`, `src/add-ons/kernel/bus_managers/pci/`, `src/libs/compat/freebsd_network/` (`malloc.cpp`, `bus_dma.cpp`) |
 | Posted device memory | `src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp`, `arch_platform.cpp` |
-| System management controller | `src/add-ons/kernel/generic/apple_smc/` |
+| System management controller: GPIOs, clock, power, sensors | `src/add-ons/kernel/generic/apple_smc/` |
+| Power management chip's registers (SPMI, nvmem cells) | `src/add-ons/kernel/drivers/common/apple/apple_spmi.cpp` |
+| Clock and power hooks of the kernel | `headers/private/kernel/arch/arm64/arch_platform_hooks.h`, `src/system/kernel/arch/arm64/arch_real_time_clock.cpp`, `arch_cpu.cpp` |
+| Panel size for the frame buffer (display scale) | `src/system/kernel/arch/arm64/arch_platform.cpp`, `src/add-ons/accelerants/framebuffer/` |
 | Wi-Fi (BCM4378), Ethernet (BCM57762) | `src/add-ons/kernel/drivers/network/wlan/broadcomfmac/`, `.../ether/broadcom570x/` |
-| Serial port for user land, lab shell | `src/add-ons/kernel/drivers/misc/debug_serial.cpp`, `tools/apple-silicon/` |
+| Serial port for user land, lab shell, lab network overlay | `src/add-ons/kernel/drivers/misc/debug_serial.cpp`, `tools/apple-silicon/` |
