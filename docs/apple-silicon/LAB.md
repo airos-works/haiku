@@ -299,7 +299,8 @@ Steps, with a console (as a guest of the hypervisor, so that a Mac
 without Wi-Fi can still be talked to):
 
 	# build directory's UserBuildConfig: comment out APPLE_LAB_WIFI_FIRMWARE
-	jam -q @minimum-apple build haiku_loader.efi airos-apple-boot-archive
+	jam -q haiku_loader.efi airos-apple-boot-archive
+	jam -q @minimum-apple build
 	tools/lab.sh stick && tools/lab.sh ssd      # the Mac is in Fedora
 	tools/lab.sh run
 	tools/lab.sh log 'apple_firmware_import|bwfm|broadcomfmac'
@@ -350,7 +351,8 @@ As a hypervisor guest first (`lab.sh run`, serial console): a driver that
 hangs the boot of a standalone Mac leaves nothing to look at.
 
 	# UserBuildConfig: APPLE_LAB_BLUETOOTH = 1 ;
-	jam -q @minimum-apple build haiku_loader.efi airos-apple-boot-archive
+	jam -q haiku_loader.efi airos-apple-boot-archive
+	jam -q @minimum-apple build
 	tools/lab.sh stick && tools/lab.sh ssd && tools/lab.sh run
 	tools/lab.sh log 'bcm4377|bluetooth|apple dart'
 
