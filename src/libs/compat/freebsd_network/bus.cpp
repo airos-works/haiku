@@ -574,7 +574,9 @@ int bus_describe_intr(device_t dev, struct resource *irq, void *cookie,
 bus_dma_tag_t
 bus_get_dma_tag(device_t dev)
 {
-	return NULL;
+	// NULL unless an IOMMU translates the device's DMA: then every tag made
+	// from this one has the device's memory mapped for it.
+	return _fbsd_device_dma_tag(dev);
 }
 
 

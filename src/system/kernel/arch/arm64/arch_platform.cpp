@@ -9,6 +9,7 @@
 #include <safemode.h>
 #include <timer.h>
 #include <vm/vm.h>
+#include <arch/vm.h>
 
 extern "C" {
 #include <libfdt.h>
@@ -18,6 +19,7 @@ extern "C" {
 void *gFDT = NULL;
 
 static void init_lab_watchdog(bool startTimer);
+static void init_posted_device_memory();
 phys_addr_t sACPIRootPointer = 0;
 
 
@@ -56,7 +58,48 @@ arch_platform_init_post_vm(struct kernel_args *kernelArgs)
 
 	// the loader's lab watchdog: the time until the timer runs is long
 	init_lab_watchdog(false);
+	init_posted_device_memory();
 	return B_OK;
+}
+
+
+/*!	Apple Silicon: the registers of the SoC take non-posted writes only
+	(their bus is marked "nonposted-mmio"), the device memory behind the PCIe
+	host bridge posted writes only. The bridge's "ranges" name that memory.
+*/
+static void
+init_posted_device_memory()
+{
+	if (gFDT == NULL || fdt_check_header(gFDT) != 0
+		|| fdt_node_check_compatible(gFDT, 0, "apple,arm-platform") != 0) {
+		return;
+	}
+
+	int node = -1;
+	while ((node = fdt_node_offset_by_compatible(gFDT, node, "apple,pcie"))
+			>= 0) {
+		int parent = fdt_parent_offset(gFDT, node);
+		int length;
+		const fdt32_t* cells = parent < 0 ? NULL
+			: (const fdt32_t*)fdt_getprop(gFDT, parent, "#address-cells",
+				&length);
+		int parentCells = cells != NULL && length == 4
+			? fdt32_to_cpu(*cells) : 2;
+		const fdt32_t* ranges = (const fdt32_t*)fdt_getprop(gFDT, node,
+			"ranges", &length);
+		// <flags, PCI address (2 cells), CPU address, size (2 cells)>
+		int entryCells = 3 + parentCells + 2;
+		if (ranges == NULL || parentCells < 1 || parentCells > 2)
+			continue;
+		for (int i = 0; i + entryCells <= length / 4; i += entryCells) {
+			uint64 base = 0;
+			for (int j = 0; j < parentCells; j++)
+				base = base << 32 | fdt32_to_cpu(ranges[i + 3 + j]);
+			uint64 size = (uint64)fdt32_to_cpu(ranges[i + 3 + parentCells])
+				<< 32 | fdt32_to_cpu(ranges[i + 4 + parentCells]);
+			arm64_add_posted_mmio_range(base, size);
+		}
+	}
 }
 
 

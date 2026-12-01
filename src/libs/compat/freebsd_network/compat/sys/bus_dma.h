@@ -214,6 +214,10 @@ void bus_dmamem_free(bus_dma_tag_t dmat, void *vaddr, bus_dmamap_t map);
 /* Haiku extension, OpenBSD compatibility */
 void bus_dmamem_free_tagless(void *vaddr, size_t size);
 
+/* The tag of a device behind an IOMMU that cannot be bypassed (the parent of
+ * every tag its driver makes), NULL for any other device. */
+bus_dma_tag_t _fbsd_device_dma_tag(device_t dev);
+
 /*
  * Map the buffer buf into bus space using the dmamap map.
  */

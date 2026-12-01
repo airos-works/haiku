@@ -4,7 +4,7 @@
  *
  * Register layouts follow m1n1 (src/pmgr.c, src/dart.c), U-Boot
  * (drivers/power/domain/apple-pmgr.c, drivers/iommu/apple_dart.c) and
- * OpenBSD (aplpmgr(4), apldart(4)).
+ * OpenBSD (aplpmgr(4), apldart(4), aplpinctrl(4)).
  */
 
 
@@ -13,6 +13,11 @@
 #include <string.h>
 
 #include <KernelExport.h>
+#include <bus/PCIDma.h>
+#include <module.h>
+
+#include "apple_pci_fdt.h"
+#include "apple_smc.h"
 
 extern "C" {
 #include <libfdt.h>
@@ -45,6 +50,13 @@ extern void* gFDT;
 #define  DART_T8020_TCR_BYPASS_DAPF	(1 << 12)
 #define DART_T8020_STREAMS		16
 #define DART_REGISTER_SIZE		0x4000
+
+// pin controller: one register per pin
+#define GPIO_PIN_DATA			(1 << 0)
+#define GPIO_PIN_MODE_MASK		(7 << 1)
+#define GPIO_PIN_MODE_OUTPUT	(1 << 1)
+#define GPIO_PIN_FUNC_MASK		(3 << 5)
+#define GPIO_PIN_FUNC_SHIFT		5
 
 
 bool
@@ -363,4 +375,207 @@ apple_dart_bypass(int node, const char* name)
 			return status;
 	}
 	return B_OK;
+}
+
+
+//	#pragma mark - pins
+
+
+/*!	Maps the register of pin \a pin of the pin controller \a controller,
+	which is switched on first.
+*/
+static area_id
+pinctrl_map_pin(int controller, uint32 pin, volatile uint32** _register)
+{
+	phys_addr_t base;
+	size_t size;
+	if (fdt_node_check_compatible(gFDT, controller, "apple,pinctrl") != 0)
+		return B_NOT_SUPPORTED;
+	if (!node_reg(controller, &base, &size) || (pin + 1) * 4 > size)
+		return B_BAD_DATA;
+	int length;
+	const fdt32_t* pins = (const fdt32_t*)fdt_getprop(gFDT, controller,
+		"apple,npins", &length);
+	if (pins != NULL && length == 4 && pin >= fdt32_to_cpu(*pins))
+		return B_BAD_DATA;
+
+	status_t status = apple_pmgr_power_on(controller, "pinctrl");
+	if (status != B_OK)
+		return status;
+
+	phys_addr_t address = base + pin * 4;
+	void* mapped;
+	area_id area = map_physical_memory("apple pinctrl pin",
+		address & ~(phys_addr_t)(B_PAGE_SIZE - 1), B_PAGE_SIZE,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		&mapped);
+	if (area < 0)
+		return area;
+	*_register = (volatile uint32*)((addr_t)mapped
+		+ (address & (B_PAGE_SIZE - 1)));
+	return area;
+}
+
+
+status_t
+apple_gpio_output(const void* _spec, bool asserted)
+{
+	const fdt32_t* spec = (const fdt32_t*)_spec;
+	if (gFDT == NULL || spec == NULL)
+		return B_BAD_VALUE;
+	int controller = fdt_node_offset_by_phandle(gFDT, fdt32_to_cpu(spec[0]));
+	if (controller < 0)
+		return B_BAD_DATA;
+	uint32 pin = fdt32_to_cpu(spec[1]);
+	bool high = asserted != ((fdt32_to_cpu(spec[2]) & 1) != 0);
+
+	if (fdt_node_check_compatible(gFDT, controller, "apple,smc-gpio") == 0) {
+		// a pin of the system management controller: its module has it
+		apple_smc_module_info* smc;
+		status_t status = get_module(APPLE_SMC_MODULE_NAME,
+			(module_info**)&smc);
+		if (status != B_OK)
+			return B_NOT_SUPPORTED;
+		status = smc->set_gpio(pin, high);
+		put_module(APPLE_SMC_MODULE_NAME);
+		return status;
+	}
+
+	volatile uint32* pinRegister;
+	area_id area = pinctrl_map_pin(controller, pin, &pinRegister);
+	if (area < 0)
+		return area;
+
+	// the level first, so that the pin does not start with the wrong one
+	uint32 value = *pinRegister;
+	value = high ? value | GPIO_PIN_DATA : value & ~GPIO_PIN_DATA;
+	*pinRegister = value;
+	value &= ~(GPIO_PIN_FUNC_MASK | GPIO_PIN_MODE_MASK);
+	*pinRegister = value | GPIO_PIN_MODE_OUTPUT;
+
+	delete_area(area);
+	return B_OK;
+}
+
+
+status_t
+apple_pinctrl_select(int node, const char* name)
+{
+	if (gFDT == NULL || node < 0)
+		return B_BAD_VALUE;
+	int length;
+	const fdt32_t* states = (const fdt32_t*)fdt_getprop(gFDT, node,
+		"pinctrl-0", &length);
+	if (states == NULL)
+		return B_OK;
+
+	for (int i = 0; i < length / 4; i++) {
+		int state = fdt_node_offset_by_phandle(gFDT, fdt32_to_cpu(states[i]));
+		int controller = state < 0 ? -1 : fdt_parent_offset(gFDT, state);
+		int muxLength;
+		const fdt32_t* pinmux = state < 0 ? NULL
+			: (const fdt32_t*)fdt_getprop(gFDT, state, "pinmux", &muxLength);
+		if (controller < 0 || pinmux == NULL) {
+			dprintf("apple pinctrl: %s: state %d has no pins\n", name, i);
+			return B_BAD_DATA;
+		}
+		for (int j = 0; j < muxLength / 4; j++) {
+			// a cell is the function in the upper and the pin in the lower
+			// half
+			uint32 pin = fdt32_to_cpu(pinmux[j]) & 0xffff;
+			uint32 function = fdt32_to_cpu(pinmux[j]) >> 16;
+			volatile uint32* pinRegister;
+			area_id area = pinctrl_map_pin(controller, pin, &pinRegister);
+			if (area < 0) {
+				dprintf("apple pinctrl: %s: pin %" B_PRIu32 ": %s\n", name,
+					pin, strerror(area));
+				return area;
+			}
+			uint32 before = *pinRegister;
+			uint32 value = (before & ~GPIO_PIN_FUNC_MASK)
+				| ((function << GPIO_PIN_FUNC_SHIFT) & GPIO_PIN_FUNC_MASK);
+			if (value != before)
+				*pinRegister = value;
+			dprintf("apple pinctrl: %s: pin %" B_PRIu32 " function %" B_PRIu32
+				" (%#" B_PRIx32 " -> %#" B_PRIx32 ")\n", name, pin, function,
+				before, *pinRegister);
+			delete_area(area);
+		}
+	}
+	return B_OK;
+}
+
+
+//	#pragma mark - PCI
+
+
+static int
+pci_node_below(int parent, uint32 address, int depth)
+{
+	if (depth > 4)
+		return -1;
+	int child;
+	fdt_for_each_subnode(child, gFDT, parent) {
+		int length;
+		const fdt32_t* reg = (const fdt32_t*)fdt_getprop(gFDT, child, "reg",
+			&length);
+		if (reg == NULL || length < 20)
+			continue;
+		if (fdt32_to_cpu(reg[0]) == address)
+			return child;
+		int found = pci_node_below(child, address, depth + 1);
+		if (found >= 0)
+			return found;
+	}
+	return -1;
+}
+
+
+int
+apple_fdt_pci_node(uint8 bus, uint8 device, uint8 function)
+{
+	if (gFDT == NULL)
+		return -1;
+	uint32 address = (uint32)bus << 16 | (uint32)device << 11
+		| (uint32)function << 8;
+	int bridge = -1;
+	while ((bridge = fdt_node_offset_by_compatible(gFDT, bridge,
+			"apple,pcie")) >= 0) {
+		int found = pci_node_below(bridge, address, 0);
+		if (found >= 0)
+			return found;
+	}
+	return -1;
+}
+
+
+int
+apple_pci_fdt_getprop(uint8 bus, uint8 device, uint8 function,
+	const char* name, void* buffer, int size)
+{
+	if (!apple_soc_present() || name == NULL || size < 0)
+		return -1;
+
+	// The device tree has the bus number of the hardware, the PCI module a
+	// virtual one.
+	pci_dma_module_info* pci;
+	if (get_module(B_PCI_DMA_MODULE_NAME, (module_info**)&pci) != B_OK)
+		return -1;
+	uint8 domain;
+	uint8 hardwareBus;
+	status_t status = pci->get_address(bus, device, function, &domain,
+		&hardwareBus);
+	put_module(B_PCI_DMA_MODULE_NAME);
+	if (status != B_OK)
+		return -1;
+
+	int node = apple_fdt_pci_node(hardwareBus, device, function);
+	int length;
+	const void* property = node < 0 ? NULL
+		: fdt_getprop(gFDT, node, name, &length);
+	if (property == NULL || length < 0)
+		return -1;
+	if (buffer != NULL)
+		memcpy(buffer, property, length < size ? length : size);
+	return length;
 }

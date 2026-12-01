@@ -48,5 +48,38 @@ rule UserBuildConfigRulePreImage
 			AddFilesToHaikuImage home config settings kernel drivers
 				: $(nvmeSettings) : apple_nvme ;
 		}
+
+		# The firmware of Apple's Wi-Fi modules is Apple's: it is in no
+		# image or package anyone may pass on. A lab copies the files of
+		# its own machine into a directory outside the tree and names it
+		# (the Asahi installer takes them from macOS; Linux has them in
+		# /lib/firmware/vendor/brcm: "brcmfmac<chip>-pcie.apple,<board>*").
+		if $(APPLE_LAB_WIFI_FIRMWARE) {
+			local wifiFirmware = [ Glob $(APPLE_LAB_WIFI_FIRMWARE)
+				: brcmfmac* ] ;
+			wifiFirmware = <apple-lab-wifi>$(wifiFirmware:BS) ;
+			SEARCH on $(wifiFirmware) = $(APPLE_LAB_WIFI_FIRMWARE) ;
+			AddFilesToHaikuImage system non-packaged data firmware
+				broadcomfmac apple-bwfm : $(wifiFirmware) ;
+		}
+
+		# What the minimum image lacks for Wi-Fi: packages (wpa_supplicant)
+		# and network drivers (broadcomfmac) a lab names.
+		if $(APPLE_LAB_PACKAGES) {
+			local labPackages = <apple-lab-pkg>$(APPLE_LAB_PACKAGES:BS) ;
+			SEARCH on $(labPackages) = $(APPLE_LAB_PACKAGES:D) ;
+			AddFilesToHaikuImage system packages : $(labPackages) ;
+		}
+		if $(APPLE_LAB_NET_DRIVERS) {
+			AddDriversToHaikuImage net : $(APPLE_LAB_NET_DRIVERS) ;
+		}
+
+		# A script the image runs once at its first boot (UserBootscript):
+		# for a boot without a console, whose results are read later.
+		if $(APPLE_LAB_RUN_ONCE) {
+			local runOnce = <apple-lab>$(APPLE_LAB_RUN_ONCE:BS) ;
+			SEARCH on $(runOnce) = $(APPLE_LAB_RUN_ONCE:D) ;
+			AddFilesToHaikuImage home : $(runOnce) : run-once.sh ;
+		}
 	}
 }

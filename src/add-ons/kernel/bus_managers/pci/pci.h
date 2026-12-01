@@ -8,6 +8,7 @@
 #define __PCI_H__
 
 #include <bus/PCI.h>
+#include <bus/PCIDma.h>
 #include <bus/PCIInterrupts.h>
 
 #include <VectorMap.h>
@@ -85,6 +86,8 @@ struct domain_data {
 	{
 		if (intx_controller != NULL)
 			put_module(intx_controller->info.name);
+		if (dma_controller != NULL)
+			put_module(dma_controller->info.name);
 #if !(defined(__i386__) || defined(__x86_64__))
 		if (io_port_area >= 0)
 			delete_area(io_port_area);
@@ -102,6 +105,7 @@ struct domain_data {
 	Vector<pci_resource_range> ranges;
 	pci_intx_controller_module_info* intx_controller = NULL;
 	status_t			intx_status = B_OK;
+	pci_dma_controller_module_info* dma_controller = NULL;
 
 #if !(defined(__i386__) || defined(__x86_64__))
 	area_id				io_port_area = -1;
@@ -190,6 +194,13 @@ public:
 
 			status_t		GetIntxIRQ(PCIDev* device, uint32* irq);
 			status_t		SetIntxEnabled(PCIDev* device, bool enabled);
+
+			status_t		GetDmaInfo(PCIDev* device, pci_dma_info* info);
+			status_t		MapDma(PCIDev* device, phys_addr_t physicalAddress,
+								size_t size, uint32 flags,
+								uint64* _deviceAddress);
+			status_t		UnmapDma(PCIDev* device, uint64 deviceAddress,
+								size_t size);
 
 			uint32			GetMSICount(PCIDev *device);
 			status_t		ConfigureMSI(PCIDev *device, uint32 count, uint32 *startVector);

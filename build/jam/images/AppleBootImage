@@ -21,15 +21,22 @@ local container = $(HAIKU_APPLE_BOOT_ARCHIVE_CONTAINER_NAME) ;
 # Everything the kernel needs until it has mounted the boot volume. The
 # modules are the same builds as the ones in the system package.
 local busManagers = fdt pci scsi usb ;
+# The PCIe host bridge: on some Macs the USB controller of the ports a boot
+# stick is in sits behind it.
+local pciBusses = <pci>apple_pcie ;
 local usbBusses = <usb>xhci ;
 local fileSystems = bfs packagefs ;
-local generic = dpc scsi_periph ;
+# apple_smc: the PCIe bridge switches devices on through the system
+# management controller
+local generic = apple_smc dpc scsi_periph ;
 local partitioningSystems = intel efi_gpt session ;
 local diskDrivers = apple_nvme usb_disk ;
 local scsiDrivers = scsi_disk ;
 
 AddFilesToContainer $(container) : system add-ons kernel bus_managers
 	: $(busManagers) ;
+AddFilesToContainer $(container) : system add-ons kernel busses pci
+	: $(pciBusses) ;
 AddFilesToContainer $(container) : system add-ons kernel busses usb
 	: $(usbBusses) ;
 AddFilesToContainer $(container) : system add-ons kernel file_systems
@@ -41,12 +48,19 @@ AddFilesToContainer $(container) : system add-ons kernel partitioning_systems
 AddNewDriversToContainer $(container) : disk : $(diskDrivers) ;
 AddNewDriversToContainer $(container) : disk scsi : $(scsiDrivers) ;
 
+# A lab can try network drivers from the archive, without writing a system
+# image for each build: APPLE_BOOT_ARCHIVE_NET_DRIVERS in UserBuildConfig.
+local netDrivers = $(APPLE_BOOT_ARCHIVE_NET_DRIVERS) ;
+if $(netDrivers) {
+	AddDriversToContainer $(container) : net : $(netDrivers) ;
+}
+
 AddFilesToContainer $(container) : system
 	: <revisioned>kernel_$(TARGET_ARCH) ;
 
 AddBootModuleSymlinksToContainer $(container) :
-	$(busManagers) $(usbBusses) $(fileSystems) $(generic)
-	$(partitioningSystems) $(diskDrivers) $(scsiDrivers)
+	$(busManagers) $(pciBusses) $(usbBusses) $(fileSystems) $(generic)
+	$(partitioningSystems) $(diskDrivers) $(scsiDrivers) $(netDrivers)
 ;
 
 

@@ -17,3 +17,7 @@ KernelAddon console :
 KernelAddon usb_modeswitch :
 	usb_modeswitch.cpp
 	;
+
+if $(TARGET_ARCH) = arm64 {
+	SubInclude HAIKU_TOP src add-ons kernel drivers common apple ;
+}

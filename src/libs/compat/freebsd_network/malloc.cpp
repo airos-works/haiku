@@ -8,6 +8,8 @@ extern "C" {
 #include <compat/sys/malloc.h>
 }
 
+#include "dma_device.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -21,7 +23,10 @@ extern "C" {
 
 #if defined(FBSD_NONCOHERENT_DMA)
 #include <arch/arm64/cache_poc.h>
+#include <bus/PCIDma.h>
 #include <util/AutoLock.h>
+
+extern pci_dma_module_info* gPciDma;
 
 struct dma_allocation {
 	dma_allocation* next;
@@ -30,6 +35,13 @@ struct dma_allocation {
 	phys_addr_t physical;
 	area_id area;
 	bool cacheable;
+
+	// what the device uses: the physical address, unless an IOMMU translates
+	// for it; then the mapping made for this allocation
+	uint64 device_address;
+	bool mapped;
+	size_t mapped_size;
+	fbsd_dma_device device;
 };
 
 static spinlock sDMAAllocationLock = B_SPINLOCK_INITIALIZER;
@@ -70,14 +82,15 @@ _kernel_contigmalloc(const char *file, int line, size_t size, int flags,
 	unsigned long boundary)
 {
 	return _kernel_contigmalloc_etc(file, line, size, flags, low, high,
-		alignment, boundary, false);
+		alignment, boundary, false, NULL);
 }
 
 
 void*
 _kernel_contigmalloc_etc(const char* file, int line, size_t size, int flags,
 	vm_paddr_t low, vm_paddr_t high, unsigned long alignment,
-	unsigned long boundary, bool cacheable)
+	unsigned long boundary, bool cacheable,
+	const struct fbsd_dma_device* device)
 {
 	const bool zero = (flags & M_ZERO) != 0, dontWait = (flags & M_NOWAIT) != 0;
 
@@ -90,6 +103,24 @@ _kernel_contigmalloc_etc(const char* file, int line, size_t size, int flags,
 	}
 #if defined(FBSD_NONCOHERENT_DMA)
 	const size_t requestedSize = size;
+	if (device != NULL) {
+		// The device gets whole pages of its IOMMU, which are larger than
+		// the CPU's: nothing else may live in them. The limits are meant for
+		// the address the device uses; that one comes from the IOMMU.
+		if (gPciDma == NULL || device->granule < B_PAGE_SIZE
+			|| (device->granule & (device->granule - 1)) != 0
+			|| size > SIZE_MAX - (device->granule - 1)) {
+			return NULL;
+		}
+		size = ROUNDUP(size, device->granule);
+		if (alignment < device->granule)
+			alignment = device->granule;
+		low = 0;
+		high = UINT64_MAX;
+	}
+#else
+	if (device != NULL)
+		return NULL;
 #endif
 	size = ROUNDUP(size, B_PAGE_SIZE);
 	// VM rounds the lower restriction down to a page. Round up here so a
@@ -182,6 +213,24 @@ _kernel_contigmalloc_etc(const char* file, int line, size_t size, int flags,
 	allocation->physical = entry.address;
 	allocation->area = area;
 	allocation->cacheable = cacheable;
+	allocation->device_address = entry.address;
+	allocation->mapped = false;
+	allocation->mapped_size = 0;
+	if (device != NULL) {
+		status_t status = gPciDma->map(device->bus, device->device,
+			device->function, entry.address, size, 0,
+			&allocation->device_address);
+		if (status != B_OK) {
+			dprintf("fbsd compat: %s: no IOMMU mapping for %" B_PRIuSIZE
+				" bytes: %s\n", name, size, strerror(status));
+			delete_area(area);
+			_kernel_free(allocation);
+			return NULL;
+		}
+		allocation->mapped = true;
+		allocation->mapped_size = size;
+		allocation->device = *device;
+	}
 	{
 		BPrivate::InterruptsSpinLocker locker(&sDMAAllocationLock);
 		allocation->next = sDMAAllocations;
@@ -216,6 +265,12 @@ _kernel_contigfree(void *addr, size_t size)
 		panic("fbsd compat: freeing unknown DMA allocation %p", addr);
 		return;
 	}
+	if (allocation->mapped) {
+		// the device loses the memory before anyone else can get it
+		gPciDma->unmap(allocation->device.bus, allocation->device.device,
+			allocation->device.function, allocation->device_address,
+			allocation->mapped_size);
+	}
 	delete_area(allocation->area);
 	_kernel_free(allocation);
 #else
@@ -225,9 +280,9 @@ _kernel_contigfree(void *addr, size_t size)
 
 
 #if defined(FBSD_NONCOHERENT_DMA)
-bool
-_kernel_contig_dma_address(const void* address, size_t size,
-	vm_paddr_t* physicalAddress)
+static bool
+contig_device_address(const void* address, size_t size, bool cacheableToo,
+	vm_paddr_t* deviceAddress)
 {
 	if (address == NULL || size == 0)
 		return false;
@@ -238,14 +293,30 @@ _kernel_contig_dma_address(const void* address, size_t size,
 	for (dma_allocation* allocation = sDMAAllocations; allocation != NULL;
 			allocation = allocation->next) {
 		addr_t offset = (addr_t)address - (addr_t)allocation->address;
-		if (!allocation->cacheable
+		if ((cacheableToo || !allocation->cacheable)
 			&& (addr_t)address >= (addr_t)allocation->address
 			&& offset < allocation->size && size <= allocation->size - offset) {
-			*physicalAddress = allocation->physical + offset;
+			*deviceAddress = allocation->device_address + offset;
 			return true;
 		}
 	}
 	return false;
+}
+
+
+bool
+_kernel_contig_dma_address(const void* address, size_t size,
+	vm_paddr_t* deviceAddress)
+{
+	return contig_device_address(address, size, false, deviceAddress);
+}
+
+
+bool
+_kernel_contig_device_address(const void* address, size_t size,
+	vm_paddr_t* deviceAddress)
+{
+	return contig_device_address(address, size, true, deviceAddress);
 }
 #endif
 

@@ -168,6 +168,7 @@ private:
 
 private:
 	static uint8_t MairIndex(uint8_t type);
+	static uint64_t DeviceMemoryAttr(uint64_t attr, phys_addr_t pa);
 	bool ValidateVa(addr_t va);
 	uint64_t* TableFromPa(phys_addr_t pa);
 	void FreeTable(phys_addr_t ptPa, uint64_t va, int level, vm_page_reservation* reservation);

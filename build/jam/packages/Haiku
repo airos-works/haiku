@@ -54,6 +54,7 @@ AddFilesToPackage add-ons kernel busses mmc :
 	;
 AddFilesToPackage add-ons kernel busses pci :
 	<pci>designware@riscv64
+	<pci>apple_pcie@arm64
 	<pci>bcm2711@arm64
 	<pci>ecam@riscv64,arm,arm64
 	<pci>qcom_pcie@arm64
@@ -98,6 +99,7 @@ AddFilesToPackage add-ons kernel debugger :
 AddFilesToPackage add-ons kernel file_systems
 	: $(SYSTEM_ADD_ONS_FILE_SYSTEMS) ;
 AddFilesToPackage add-ons kernel generic :
+	apple_smc@arm64
 	ata_adapter
 	bios@x86,x86_64
 	dpc
@@ -420,6 +422,7 @@ AddBootModuleSymlinksToPackage
 	acpi@x86,x86_64,arm64
 	ahci
 	apple_nvme@arm64
+	apple_smc@arm64
 	ata
 	ata_adapter
 	bcm2711_emmc2@arm64
@@ -441,6 +444,7 @@ AddBootModuleSymlinksToPackage
 	openpic@ppc
 	packagefs
 	pci
+	<pci>apple_pcie@arm64
 	<pci>bcm2711@arm64
 	<pci>designware@riscv64
 	<pci>ecam@riscv64,arm,arm64

@@ -836,6 +836,26 @@ PCI::InitDomainData(domain_data &data)
 				intxModule, data.intx_status);
 	}
 
+	// A host bridge behind which devices do not see physical addresses
+	// names the module that maps memory for them.
+	const char* dmaModule;
+	if (data.root_node != NULL && gDeviceManager->get_attr_string(data.root_node,
+			B_PCI_DMA_CONTROLLER_MODULE, &dmaModule, true) == B_OK) {
+		status = get_module(dmaModule, (module_info**)&data.dma_controller);
+		if (status == B_OK && (data.dma_controller->get_info == NULL
+			|| data.dma_controller->map == NULL
+			|| data.dma_controller->unmap == NULL)) {
+			put_module(dmaModule);
+			data.dma_controller = NULL;
+			status = B_BAD_VALUE;
+		}
+		if (status != B_OK) {
+			data.dma_controller = NULL;
+			dprintf("PCI: cannot load DMA controller %s: %" B_PRId32 "\n",
+				dmaModule, status);
+		}
+	}
+
 	pci_controller_module_info *ctrl = data.controller;
 	void *ctrlCookie = data.controller_cookie;
 
@@ -2406,6 +2426,55 @@ PCI::SetIntxEnabled(PCIDev* device, bool enabled)
 	}
 	device->intx_enabled = true;
 	return B_OK;
+}
+
+
+//#pragma mark - DMA
+
+
+status_t
+PCI::GetDmaInfo(PCIDev* device, pci_dma_info* info)
+{
+	if (info == NULL)
+		return B_BAD_VALUE;
+	domain_data& domain = *_GetDomainData(device->domain);
+	if (domain.dma_controller == NULL) {
+		// a device address is the physical address
+		info->translated = false;
+		info->granule = B_PAGE_SIZE;
+		info->address_limit = UINT64_MAX;
+		return B_OK;
+	}
+	return domain.dma_controller->get_info(domain.controller_cookie,
+		device->bus, device->device, device->function, info);
+}
+
+
+status_t
+PCI::MapDma(PCIDev* device, phys_addr_t physicalAddress, size_t size,
+	uint32 flags, uint64* _deviceAddress)
+{
+	if (_deviceAddress == NULL || size == 0)
+		return B_BAD_VALUE;
+	domain_data& domain = *_GetDomainData(device->domain);
+	if (domain.dma_controller == NULL) {
+		*_deviceAddress = physicalAddress;
+		return B_OK;
+	}
+	return domain.dma_controller->map(domain.controller_cookie, device->bus,
+		device->device, device->function, physicalAddress, size, flags,
+		_deviceAddress);
+}
+
+
+status_t
+PCI::UnmapDma(PCIDev* device, uint64 deviceAddress, size_t size)
+{
+	domain_data& domain = *_GetDomainData(device->domain);
+	if (domain.dma_controller == NULL)
+		return B_OK;
+	return domain.dma_controller->unmap(domain.controller_cookie, device->bus,
+		device->device, device->function, deviceAddress, size);
 }
 
 

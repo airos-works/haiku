@@ -9,6 +9,7 @@ SubInclude HAIKU_TOP src add-ons kernel generic smbios ;
 SubInclude HAIKU_TOP src add-ons kernel generic tty ;
 
 if $(TARGET_ARCH) = arm64 {
+	SubInclude HAIKU_TOP src add-ons kernel generic apple_smc ;
 	SubInclude HAIKU_TOP src add-ons kernel generic rpi_firmware ;
 	SubInclude HAIKU_TOP src add-ons kernel generic vchiq ;
 }

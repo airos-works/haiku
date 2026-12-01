@@ -13,12 +13,20 @@ SEARCH_SOURCE += [ FDirName $(SUBDIR) dev mii ] ;
 SEARCH_SOURCE += [ FDirName $(SUBDIR) dev bce ] ;
 SEARCH_SOURCE += [ FDirName $(SUBDIR) dev bge ] ;
 
+local appleLibraries ;
+if $(TARGET_ARCH) = arm64 {
+	# Apple Silicon: the MAC address is in the device tree
+	SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+	appleLibraries = libapple_pci_fdt.a ;
+}
+
 KernelAddon broadcom570x :
 	glue.c
 	brgphy.c
 	if_bge.c
-	: libfreebsd_network.a freebsd_mii.a
+	: libfreebsd_network.a freebsd_mii.a $(appleLibraries)
 	;
+
 
 ObjectHdrs [ FGristFiles brgphy$(SUFOBJ) if_bge$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;

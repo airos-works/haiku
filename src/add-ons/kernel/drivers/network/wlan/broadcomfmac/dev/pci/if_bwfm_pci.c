@@ -49,6 +49,8 @@
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
 
+#include "bwfm_apple.h"
+
 #define PCI_VENDOR_BROADCOM		0x14e4
 #define PCI_PRODUCT_BROADCOM_BCM4350	0x43a3
 #define PCI_PRODUCT_BROADCOM_BCM4356	0x43ec
@@ -282,7 +284,7 @@ int		 bwfm_pci_activate(struct device *, int);
 #endif
 void		 bwfm_pci_cleanup(struct bwfm_pci_softc *);
 
-#if defined(__HAVE_FDT)
+#if defined(__HAVE_FDT) || defined(BWFM_APPLE_FDT)
 int		 bwfm_pci_read_otp(struct bwfm_pci_softc *);
 void		 bwfm_pci_process_otp_tuple(struct bwfm_pci_softc *, uint8_t,
 		    uint8_t, uint8_t *);
@@ -532,9 +534,12 @@ bwfm_pci_attach(device_t dev)
 
 	/*
 	 * The chip gets 32 bit host addresses (as from Linux and OpenBSD);
-	 * the compatibility layer bounces buffers above 4 GB.
+	 * the compatibility layer bounces buffers above 4 GB. Behind an
+	 * IOMMU (Apple Silicon) the parent tag has the device's memory mapped
+	 * for it instead, at addresses the IOMMU keeps below 4 GB.
 	 */
-	if (bus_dma_tag_create(NULL, 1, 0, BUS_SPACE_MAXADDR_32BIT,
+	if (bus_dma_tag_create(bus_get_dma_tag(dev), 1, 0,
+	    BUS_SPACE_MAXADDR_32BIT,
 	    BUS_SPACE_MAXADDR, NULL, NULL, BUS_SPACE_MAXSIZE_32BIT,
 	    BUS_SPACE_UNRESTRICTED, BUS_SPACE_MAXSIZE_32BIT, 0, NULL, NULL,
 	    &sc->sc_dmat) != 0) {
@@ -563,9 +568,30 @@ bwfm_pci_attach(device_t dev)
 	sc->sc_pcie_iot = sc->sc_reg_iot;
 	sc->sc_pcie_ioh = sc->sc_reg_ioh + 0x2000;
 
-	/* the mailbox interrupt stays masked until the firmware is up */
-	bus_space_write_4(sc->sc_pcie_iot, sc->sc_pcie_ioh,
-	    BWFM_PCI_PCIE2REG_MAILBOXMASK, 0);
+	/*
+	 * The mailbox interrupt is masked in preinit, once the revision of
+	 * the PCIe core says where its mask register is; until then nothing
+	 * takes the chip's interrupt.
+	 */
+
+#ifdef BWFM_APPLE_FDT
+	/*
+	 * Apple Silicon: the module's node in the device tree, and the
+	 * calibration data the firmware is given once it runs.
+	 */
+	sc->sc_sc.sc_node = bwfm_apple_node(pci_get_bus(dev),
+	    pci_get_slot(dev), pci_get_function(dev));
+	if (sc->sc_sc.sc_node != 0 && sc->sc_sc.sc_cal == NULL) {
+		int length = OF_getproplen(sc->sc_sc.sc_node, "brcm,cal-blob");
+		if (length > 0) {
+			sc->sc_sc.sc_cal = malloc(length, M_DEVBUF, M_WAITOK);
+			sc->sc_sc.sc_calsize = OF_getprop(sc->sc_sc.sc_node,
+			    "brcm,cal-blob", sc->sc_sc.sc_cal, length);
+		}
+		printf("%s: device tree node, calibration data of %zu bytes\n",
+		    DEVNAME(sc), sc->sc_sc.sc_calsize);
+	}
+#endif
 
 	printf("%s: BCM%x, BAR0 %#" B_PRIxADDR ", BAR2 %#" B_PRIxADDR
 	    " (%" B_PRIuSIZE " KB)\n", DEVNAME(sc), pci_get_device(dev),
@@ -694,10 +720,35 @@ bwfm_pci_preinit(struct bwfm_softc *bwfm)
 		return 1;
 	}
 
+#ifdef __HAIKU__
+	{
+		struct bwfm_core *pcie = bwfm_chip_get_core(bwfm,
+		    BWFM_AGENT_CORE_PCIE2);
+		printf("%s: chip %s rev %d, PCIe core rev %d (%s registers)\n",
+		    DEVNAME(sc), bwfm->sc_chip.ch_name,
+		    bwfm->sc_chip.ch_chiprev, pcie != NULL ? pcie->co_rev : -1,
+		    sc->sc_pcireg64 ? "new" : "old");
+	}
+	/* masked until the firmware is up */
+	bwfm_pci_intr_disable(sc);
+#endif
+
 #if defined(__HAVE_FDT)
 	if (bwfm_pci_read_otp(sc)) {
 		printf("%s: cannot read OTP\n", DEVNAME(sc));
 		return 1;
+	}
+#elif defined(BWFM_APPLE_FDT)
+	/* names the module, for its NVRAM file; only Apple's have it */
+	if (sc->sc_sc.sc_node != 0) {
+		if (bwfm_pci_read_otp(sc)) {
+			printf("%s: cannot read OTP\n", DEVNAME(sc));
+			return 1;
+		}
+		printf("%s: board \"%s\", module \"%s\", vendor \"%s\", "
+		    "version \"%s\"\n", DEVNAME(sc), sc->sc_sc.sc_board_type,
+		    sc->sc_sc.sc_module, sc->sc_sc.sc_vendor,
+		    sc->sc_sc.sc_modrev);
 	}
 #endif
 
@@ -1172,6 +1223,10 @@ bwfm_pci_load_microcode(struct bwfm_pci_softc *sc, const u_char *ucode, size_t s
 			    bwfm->sc_buscore_ops->bc_read(bwfm,
 			    arm->co_wrapbase + BWFM_AGENT_IOCTL));
 #endif
+		/*
+		 * Apple's firmware runs and waits for ever when the NVRAM has
+		 * no "macaddr" (bwfm_nvram_convert() adds the device tree's).
+		 */
 		printf("%s: firmware did not come up\n", DEVNAME(sc));
 		return 1;
 	}
@@ -1379,7 +1434,7 @@ bwfm_pci_activate(struct device *self, int act)
 }
 #endif
 
-#if defined(__HAVE_FDT)
+#if defined(__HAVE_FDT) || defined(BWFM_APPLE_FDT)
 int
 bwfm_pci_read_otp(struct bwfm_pci_softc *sc)
 {

@@ -38,16 +38,27 @@ void _kernel_free(void *ptr);
 void *_kernel_contigmalloc(const char *file, int line, size_t size, int flags,
 	vm_paddr_t low, vm_paddr_t high, unsigned long alignment,
 	unsigned long boundary);
+/* A device whose DMA an IOMMU translates, see dma_device.h. */
+struct fbsd_dma_device;
+
+/* With a device, low and high are not applied to the physical memory (they
+ * are about what the device can address) and the allocation is made of whole
+ * pages of the IOMMU. */
 void *_kernel_contigmalloc_etc(const char *file, int line, size_t size, int flags,
 	vm_paddr_t low, vm_paddr_t high, unsigned long alignment,
-	unsigned long boundary, bool cacheable);
+	unsigned long boundary, bool cacheable,
+	const struct fbsd_dma_device *device);
 void _kernel_contigfree(void *addr, unsigned long size);
 
 #if defined(__aarch64__)
 #define FBSD_NONCOHERENT_DMA 1
-/* Only private non-cacheable allocations qualify for coherent direct DMA. */
+/* Only private non-cacheable allocations qualify for coherent direct DMA.
+ * The address is the one the device uses. */
 bool _kernel_contig_dma_address(const void *addr, size_t size,
-	vm_paddr_t *physicalAddress);
+	vm_paddr_t *deviceAddress);
+/* The address the device uses for any contigmalloc'ed memory. */
+bool _kernel_contig_device_address(const void *addr, size_t size,
+	vm_paddr_t *deviceAddress);
 #endif
 
 #define kernel_malloc(size, base, flags) \
@@ -60,9 +71,9 @@ bool _kernel_contig_dma_address(const void *addr, size_t size,
 	_kernel_contigmalloc(__FILE__, __LINE__, size, flags, low, high, \
 		alignment, boundary)
 
-#define kernel_contigmalloc_etc(size, type, flags, low, high, alignment, boundary, cacheable) \
+#define kernel_contigmalloc_etc(size, type, flags, low, high, alignment, boundary, cacheable, device) \
 	_kernel_contigmalloc_etc(__FILE__, __LINE__, size, flags, low, high, \
-		alignment, boundary, cacheable)
+		alignment, boundary, cacheable, device)
 
 #define kernel_contigfree(addr, size, base) \
 	_kernel_contigfree(addr, size)

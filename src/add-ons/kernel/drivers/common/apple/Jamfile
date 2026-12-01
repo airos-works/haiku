@@ -1,0 +1,19 @@
+SubDir HAIKU_TOP src add-ons kernel drivers common apple ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateKernelHeaders ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+
+# What a driver built on the FreeBSD/OpenBSD compatibility layers needs of
+# an Apple Silicon Mac's device tree (apple_pci_fdt.h): built apart from such
+# a driver, whose compatibility headers stand in for the system's. Other
+# drivers compile apple_soc.cpp in themselves.
+KernelStaticLibrary libapple_pci_fdt.a :
+	apple_soc.cpp
+	fdt.c
+	fdt_ro.c
+	;
+
+SEARCH on [ FGristFiles fdt.c fdt_ro.c ]
+	= [ FDirName $(HAIKU_TOP) src libs libfdt ] ;

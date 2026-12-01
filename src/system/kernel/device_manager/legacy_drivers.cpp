@@ -100,6 +100,9 @@ struct legacy_driver {
 	image_id		image;
 	uint32			devices_used;
 	bool			binary_updated;
+	bool			preload_retry;
+		// came with the boot loader and could not start before the boot
+		// volume was there: tried once more, see retry_preloaded_drivers()
 	int32			priority;
 	DeviceList		devices;
 
@@ -272,6 +275,7 @@ static DirectoryWatcher sDirectoryWatcher;
 static DirectoryNodeHash sDirectoryNodeHash;
 static recursive_lock sLock;
 static bool sWatching;
+static bool sPreloadRetries;
 
 static DriverTable* sDriverHash;
 
@@ -638,6 +642,7 @@ add_driver(const char* path, image_id image)
 	driver->last_modified = stat.st_mtim;
 	driver->devices_used = 0;
 	driver->binary_updated = false;
+	driver->preload_retry = false;
 	driver->priority = priority;
 
 	driver->api_version = 1;
@@ -1177,6 +1182,46 @@ try_drivers(DriverEntryList& list)
 }
 
 
+/*!	A driver the boot loader brought along (from a boot archive, say) is
+	started before the boot volume is mounted. Not every driver can start
+	then: a network driver needs the network stack, which is on the boot
+	volume. Such a driver kept its image; it gets its second and last chance
+	here, when devices are looked for with the boot volume there.
+*/
+static void
+retry_preloaded_drivers()
+{
+	if (!sPreloadRetries)
+		return;
+
+	RecursiveLocker locker(sLock);
+	sPreloadRetries = false;
+
+	while (true) {
+		legacy_driver* driver = NULL;
+		DriverTable::Iterator iterator = sDriverHash->GetIterator();
+		while (iterator.HasNext()) {
+			legacy_driver* candidate = iterator.Next();
+			if (candidate->preload_retry) {
+				driver = candidate;
+				break;
+			}
+		}
+		if (driver == NULL)
+			break;
+
+		driver->preload_retry = false;
+		status_t status = load_driver(driver);
+		dprintf("legacy driver \"%s\" of the boot loader, second try: %s\n",
+			driver->name, strerror(status));
+		if (status != B_OK && driver->image >= 0) {
+			unload_kernel_add_on(driver->image);
+			driver->image = status;
+		}
+	}
+}
+
+
 static status_t
 probe_for_drivers(const char* type)
 {
@@ -1184,6 +1229,8 @@ probe_for_drivers(const char* type)
 
 	if (gBootDevice < 0)
 		return B_OK;
+
+	retry_preloaded_drivers();
 
 	DriverEntryList drivers;
 
@@ -1428,6 +1475,21 @@ legacy_driver_add_preloaded(kernel_args* args)
 		if (status == B_OK)
 			status = add_driver(imagePath.Path(), image->id);
 		if (status != B_OK) {
+			{
+				// It may need the boot volume: its image stays for one more
+				// try, see retry_preloaded_drivers().
+				RecursiveLocker locker(sLock);
+				legacy_driver* driver
+					= sDriverHash->Lookup(get_leaf(imagePath.Path()));
+				if (driver != NULL && driver->image == image->id) {
+					driver->preload_retry = true;
+					sPreloadRetries = true;
+					dprintf("legacy_driver_add_preloaded: \"%s\": %s; to be "
+						"tried again with the boot volume\n",
+						(char*)image->name, strerror(status));
+					continue;
+				}
+			}
 			dprintf("legacy_driver_add_preloaded: Failed to add \"%s\": %s\n",
 				(char*)image->name, strerror(status));
 			unload_kernel_add_on(image->id);

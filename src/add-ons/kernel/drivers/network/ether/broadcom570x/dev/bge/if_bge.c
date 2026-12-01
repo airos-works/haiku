@@ -115,6 +115,10 @@
 
 #include <dev/bge/if_bgereg.h>
 
+#if defined(__HAIKU__) && defined(__aarch64__)
+#include <apple_pci_fdt.h>
+#endif
+
 #define	BGE_CSUM_FEATURES	(CSUM_IP | CSUM_TCP)
 #define	ETHER_MIN_NOPAD		(ETHER_MIN_LEN - ETHER_CRC_LEN) /* i.e., 60 */
 
@@ -6697,6 +6701,16 @@ bge_sysctl_mem_read(SYSCTL_HANDLER_ARGS)
 static int
 bge_get_eaddr_fw(struct bge_softc *sc, uint8_t ether_addr[])
 {
+#if defined(__HAIKU__) && defined(__aarch64__)
+	/*
+	 * On Apple Silicon Macs the chip has no address of its own: the
+	 * device tree has it.
+	 */
+	if (apple_pci_fdt_getprop(pci_get_bus(sc->bge_dev),
+	    pci_get_slot(sc->bge_dev), pci_get_function(sc->bge_dev),
+	    "local-mac-address", ether_addr, ETHER_ADDR_LEN) == ETHER_ADDR_LEN)
+		return (0);
+#endif
 	return (1);
 }
 
