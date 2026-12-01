@@ -16,24 +16,23 @@
 	"set" bit, a "busy" bit) and the status register (the P-state the
 	cluster is in).
 
-	Nothing here has run on hardware yet, and it changes how fast the
-	machine's cores run: the module refuses to load unless the kernel
-	settings (/boot/home/config/settings/kernel/drivers/kernel) say
+	It is on by default on Apple Silicon Macs. The kernel settings
+	(/boot/home/config/settings/kernel/drivers/kernel) turn it off with
 
-		apple_cpufreq true
+		apple_cpufreq false
 
-	Without that everything is as before: no cpufreq module, the clusters
-	stay in the P-states the boot loader (m1n1) left them in.
+	and then the clusters stay in the P-states the boot loader (m1n1) left
+	them in. Tried on the M1 iMac (2026-12-02): both clusters follow the
+	load between 600 MHz and their fastest point; an eight-core load at
+	2988 MHz for minutes ran at 32 W, the SMC took the fan to 7042 rpm.
 
 	How careful it is:
 	- Only P-states of the device tree's tables are ever written, and no
 	  "turbo-mode" point (those are not for all cores of a cluster at once).
-	- A cluster never runs faster than it did when the module loaded,
-	  unless the kernel settings name a limit: "apple_cpufreq_max_mhz 2988"
-	  allows the points up to that frequency (still no turbo-mode ones).
-	  m1n1 starts the M1's efficiency cores at their fastest point
-	  (2064 MHz) but the performance cores at 1956 MHz of 3204: lifting the
-	  limit is a gain in speed, and in heat.
+	- A cluster runs up to its fastest point that is not a turbo-mode one
+	  (the M1: 2064 MHz efficiency, 2988 MHz performance). m1n1 leaves the
+	  performance cores at 1956 MHz; at 2988 MHz a single thread hashed
+	  1.53 times as fast. "apple_cpufreq_max_mhz <n>" sets a lower limit.
 	- Anything unexpected while loading (a CPU without a cluster, a table
 	  that does not make sense, a cluster in a P-state the table does not
 	  have, a busy bit that stays) and the module does not load.
@@ -402,7 +401,7 @@ init_apple_cluster()
 
 	void* settings = load_driver_settings("kernel");
 	bool enabled = get_driver_boolean_parameter(settings, "apple_cpufreq",
-		false, true);
+		true, true);
 	sTrace = get_driver_boolean_parameter(settings, "apple_cpufreq_trace",
 		false, true);
 	const char* value = get_driver_parameter(settings, "apple_cpufreq_max_mhz",
@@ -410,8 +409,8 @@ init_apple_cluster()
 	uint64 maxHertz = strtoul(value, NULL, 10) * UINT64_C(1000000);
 	unload_driver_settings(settings);
 	if (!enabled) {
-		dprintf("apple cpufreq: off (not yet tried on hardware; "
-			"\"apple_cpufreq true\" in the kernel settings turns it on)\n");
+		dprintf("apple cpufreq: off (\"apple_cpufreq false\" in the kernel "
+			"settings)\n");
 		return B_NOT_ALLOWED;
 	}
 
@@ -540,15 +539,10 @@ init_apple_cluster()
 		// the second for kernels that leave it alone)
 		cluster->write_second_field = secondLevel == wantedLevel;
 
-		// never faster than found, unless the settings say how fast; and
-		// never a turbo-mode point
-		cluster->ceiling = point;
-		if (maxHertz != 0) {
-			cluster->ceiling = apple_cpufreq_fastest_point(&cluster->info,
-				maxHertz);
-		} else if (cluster->info.points[point].turbo) {
-			cluster->ceiling = apple_cpufreq_fastest_point(&cluster->info, 0);
-		}
+		// up to the fastest point that is not a turbo-mode one, or the
+		// settings' limit
+		cluster->ceiling = apple_cpufreq_fastest_point(&cluster->info,
+			maxHertz);
 
 		const apple_cpufreq_cluster& info = cluster->info;
 		dprintf("apple cpufreq: cluster %" B_PRId32 " at %#" B_PRIx64 ": %d "
