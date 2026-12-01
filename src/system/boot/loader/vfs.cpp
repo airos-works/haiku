@@ -839,10 +839,11 @@ get_boot_file_system(stage2_args* args, BootVolume& _bootVolume)
 		if (error != B_OK)
 			continue;
 
-		NodeIterator partitionIterator = bootPartitions.GetIterator();
-		while (partitionIterator.HasNext()) {
-			Partition *partition = (Partition*)partitionIterator.Next();
-
+		// The platform moved its candidates from gPartitions into
+		// bootPartitions. Each one leaves that list here and goes back into
+		// gPartitions unless it gets deleted.
+		Partition *partition;
+		while ((partition = (Partition*)bootPartitions.RemoveHead()) != NULL) {
 			Directory *fileSystem;
 			error = partition->Mount(&fileSystem, true);
 			dprintf("diag: partition %p (offset %" B_PRIdOFF ", size %" B_PRIdOFF
@@ -851,10 +852,11 @@ get_boot_file_system(stage2_args* args, BootVolume& _bootVolume)
 			if (error != B_OK) {
 				// this partition doesn't contain any known file system; we
 				// don't need it anymore
-				gPartitions.Remove(partition);
 				delete partition;
 				continue;
 			}
+
+			gPartitions.Add(partition, false);
 
 			// init the BootVolume
 			error = _bootVolume.SetTo(fileSystem);
@@ -862,6 +864,12 @@ get_boot_file_system(stage2_args* args, BootVolume& _bootVolume)
 				partition, error);
 			if (error != B_OK)
 				continue;
+
+			// the candidates that were not needed stay known
+			while ((partition = (Partition*)bootPartitions.RemoveHead())
+					!= NULL) {
+				gPartitions.Add(partition);
+			}
 
 			sBootDevice = device;
 			return B_OK;

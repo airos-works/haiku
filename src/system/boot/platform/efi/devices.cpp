@@ -415,6 +415,8 @@ platform_get_boot_partitions(struct stage2_args *args, Node *bootDevice,
 	boot::Partition *partition = NULL;
 	while ((partition = (boot::Partition*)iterator.Next()) != NULL) {
 		if (device_contains_partition((EfiDevice*)bootDevice, partition)) {
+			// A node has one list link: move it, never link it twice.
+			iterator.Remove();
 			bootPartitions->Insert(partition);
 		}
 	}

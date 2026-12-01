@@ -124,6 +124,8 @@ platform_get_boot_partitions(struct stage2_args *args, Node *device,
 	boot::Partition *partition = NULL;
 	while ((partition = (boot::Partition *)iterator.Next()) != NULL) {
 		// ToDo: just take the first partition for now
+		// A node has one list link: move it, never link it twice.
+		iterator.Remove();
 		partitionList->Insert(partition);
 		return B_OK;
 	}

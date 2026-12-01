@@ -51,6 +51,8 @@ platform_get_boot_partitions(struct stage2_args* args, Node* device,
 	if (partition == NULL)
 		return B_ENTRY_NOT_FOUND;
 
+	// A node has one list link: move it, never link it twice.
+	iterator.Remove();
 	partitionList->Insert(partition);
 	return B_OK;
 }
