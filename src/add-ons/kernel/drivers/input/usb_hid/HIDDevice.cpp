@@ -246,6 +246,24 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 		}
 	}
 
+	if (!hasFixedDescriptor
+		&& interface->descr->interface_subclass
+			== B_USB_HID_INTERFACE_BOOT_SUBCLASS) {
+		// The reports are parsed as the report descriptor has them. A boot
+		// interface the firmware left in boot protocol sends the short boot
+		// reports instead (the folio keyboard of the Lenovo X12 Detachable
+		// does, with its pointing devices then reading nothing but errors).
+		size_t actualLength;
+		status_t status = gUSBModule->send_request(device,
+			USB_REQTYPE_INTERFACE_OUT | USB_REQTYPE_CLASS,
+			B_USB_REQUEST_HID_SET_PROTOCOL, 1 /* report protocol */,
+			interfaceIndex, 0, NULL, &actualLength);
+		if (status != B_OK) {
+			TRACE("interface %" B_PRIuSIZE ": cannot select the report "
+				"protocol: %s\n", interfaceIndex, strerror(status));
+		}
+	}
+
 	ProtocolHandler::AddHandlers(*this, fProtocolHandlerList,
 		fProtocolHandlerCount);
 	fStatus = B_OK;
@@ -344,11 +362,36 @@ HIDDevice::MaybeScheduleTransfer(HIDReport*)
 status_t
 HIDDevice::SendReport(HIDReport *report)
 {
+	// SET_REPORT has the report type in the high byte of the value (1 input,
+	// 2 output, 3 feature): a feature report sent as an output report is one
+	// a touchpad never answers, and it stays a mouse.
+	uint8 type = 2;
+	if (report->Type() == HID_REPORT_TYPE_FEATURE)
+		type = 3;
+	else if (report->Type() == HID_REPORT_TYPE_INPUT)
+		type = 1;
+
+	// A device that numbers its reports expects the number first in the data.
+	uint8 *data = report->CurrentReport();
+	size_t length = report->ReportSize();
+	uint8 *buffer = NULL;
+	if (fParser.UsesReportIDs()) {
+		buffer = (uint8 *)malloc(length + 1);
+		if (buffer == NULL)
+			return B_NO_MEMORY;
+		buffer[0] = report->ID();
+		memcpy(buffer + 1, data, length);
+		data = buffer;
+		length++;
+	}
+
 	size_t actualLength;
-	return gUSBModule->send_request(fDevice,
+	status_t result = gUSBModule->send_request(fDevice,
 		USB_REQTYPE_INTERFACE_OUT | USB_REQTYPE_CLASS,
-		B_USB_REQUEST_HID_SET_REPORT, 0x200 | report->ID(), fInterfaceIndex,
-		report->ReportSize(), report->CurrentReport(), &actualLength);
+		B_USB_REQUEST_HID_SET_REPORT, (type << 8) | report->ID(),
+		fInterfaceIndex, length, data, &actualLength);
+	free(buffer);
+	return result;
 }
 
 
