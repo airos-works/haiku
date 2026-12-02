@@ -37,6 +37,7 @@
 #include <arch/arm64/arch_suspend.h>
 
 #include <algorithm>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -75,6 +76,18 @@ static const bigtime_t kPowerSampleInterval = 5000000;
 static const bigtime_t kResumeWatchdogTimeout = 90000000;
 
 static mutex sLock = MUTEX_INITIALIZER("s2idle");
+
+// the device interrupts in the sleep, by vector (the interrupt controller
+// reports them while sCountInterrupts is set)
+struct interrupt_count {
+	int32	vector;
+	int32	count;
+};
+static const int32 kCountedVectors = 8;
+static interrupt_count sInterruptCounts[kCountedVectors];
+static int32 sOtherInterrupts;
+static volatile bool sCountInterrupts;
+static spinlock sCountLock = B_SPINLOCK_INITIALIZER;
 static timer sResumeWatchdog;
 static const char* sWatchdogPhase;
 
@@ -90,6 +103,27 @@ resume_watchdog(timer* /*timer*/)
 	// platform driver's)
 	arch_cpu_shutdown(true);
 	return B_HANDLED_INTERRUPT;
+}
+
+
+void
+arm64_s2idle_note_interrupt(int32 vector)
+{
+	if (!sCountInterrupts)
+		return;
+	SpinLocker _(sCountLock);
+	for (int32 i = 0; i < kCountedVectors; i++) {
+		if (sInterruptCounts[i].vector == vector) {
+			sInterruptCounts[i].count++;
+			return;
+		}
+		if (sInterruptCounts[i].count == 0) {
+			sInterruptCounts[i].vector = vector;
+			sInterruptCounts[i].count = 1;
+			return;
+		}
+	}
+	sOtherInterrupts++;
 }
 
 
@@ -234,7 +268,9 @@ enter_s2idle(arm64_suspend_s2idle_args* args)
 	bigtime_t deadline = args->timeout_ms != 0
 		? start + (bigtime_t)args->timeout_ms * 1000 : 0;
 	bigtime_t nextPoll = 0;
-	bigtime_t nextSample = samplePower ? start : 0;
+	// (the first reading after a while: the controller's value lags, the
+	// backlight has just gone off)
+	bigtime_t nextSample = samplePower ? start + kPowerSampleInterval : 0;
 	bigtime_t kickAt = kickAfter >= 0 ? start + kickAfter : 0;
 	bool kicked = false;
 	bigtime_t kickedAt = 0;
@@ -249,6 +285,9 @@ enter_s2idle(arm64_suspend_s2idle_args* args)
 	uint32 pendingSkips = 0;
 	uint32 timerRounds = 0;
 	uint32 wakeReason = 0;
+	memset(sInterruptCounts, 0, sizeof(sInterruptCounts));
+	sOtherInterrupts = 0;
+	sCountInterrupts = true;
 	device_manager_suspend_trace("idling");
 
 	bool lookNow = poll;
@@ -332,6 +371,7 @@ enter_s2idle(arm64_suspend_s2idle_args* args)
 	}
 	bigtime_t loopEnd = system_time();
 	bigtime_t slept = loopEnd - start;
+	sCountInterrupts = false;
 
 	{
 		// the timers that came due get handled now
@@ -387,6 +427,22 @@ enter_s2idle(arm64_suspend_s2idle_args* args)
 		pollByClock ? "" : ", no looks by the clock", slept / 1000, rounds,
 		timerRounds, polls, pendingSkips, entryTime / 1000,
 		args->exit_us / 1000);
+	{
+		char counts[160];
+		size_t length = 0;
+		counts[0] = '\0';
+		for (int32 i = 0; i < kCountedVectors
+				&& sInterruptCounts[i].count != 0; i++) {
+			length += snprintf(counts + length, sizeof(counts) - length,
+				" %" B_PRId32 ": %" B_PRId32, sInterruptCounts[i].vector,
+				sInterruptCounts[i].count);
+			if (length >= sizeof(counts))
+				break;
+		}
+		INFO("device interrupts in the sleep (vector: count):%s%s, %"
+			B_PRId32 " others\n", counts, counts[0] == '\0' ? " none" : "",
+			sOtherInterrupts);
+	}
 	if (powerSamples != 0) {
 		INFO("power in the sleep: %" B_PRId32 " mW on average (%" B_PRId32
 			" to %" B_PRId32 ", %" B_PRIu32 " readings)\n",
