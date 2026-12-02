@@ -208,6 +208,9 @@ public:
 								overlay_dirent **entry, bool attribute = false,
 								int kind = ANY_ENTRY);
 
+		status_t			CreateSpecialNode(const char *name, mode_t mode,
+								OverlayInode **node, ino_t *nodeID);
+
 private:
 		status_t			_Open(int openMode, void **cookie);
 		off_t				_Size();
@@ -394,7 +397,7 @@ OverlayInode::SetDataModified()
 void
 OverlayInode::CreateCache()
 {
-	if (!S_ISDIR(fStat.st_mode) && !S_ISLNK(fStat.st_mode)) {
+	if (S_ISREG(fStat.st_mode)) {
 		fFileCache = file_cache_create(fStat.st_dev, fStat.st_ino, 0);
 		if (fFileCache != NULL)
 			file_cache_disable(fFileCache);
@@ -1184,6 +1187,20 @@ OverlayInode::ReadSymlink(char *buffer, size_t *bufferSize)
 
 	return fSuperVnode.ops->read_symlink(SuperVolume(), &fSuperVnode, buffer,
 		bufferSize);
+}
+
+
+/*!	A FIFO or a Unix socket is made on the overlay like any other new node.
+	It was passed on to the volume below, which made it there or failed:
+	that volume is read-only in a live session, and directories made on the
+	overlay have no node there at all (B_UNSUPPORTED).
+*/
+status_t
+OverlayInode::CreateSpecialNode(const char *name, mode_t mode,
+	OverlayInode **_node, ino_t *nodeID)
+{
+	return _CreateCommon(name, mode & S_IFMT, mode, nodeID, _node, false, 0,
+		true);
 }
 
 
@@ -2420,7 +2437,20 @@ overlay_create_special_node(fs_volume *volume, fs_vnode *vnode,
 	const char *name, fs_vnode *subVnode, mode_t mode, uint32 flags,
 	fs_vnode *_superVnode, ino_t *nodeID)
 {
-	OVERLAY_CALL(create_special_node, name, subVnode, mode, flags, _superVnode, nodeID)
+	TRACE("create_special_node: \"%s\" mode %#x\n", name, (int)mode);
+	if (name == NULL || subVnode != NULL)
+		return B_UNSUPPORTED;
+
+	OverlayInode *node = NULL;
+	status_t result = ((OverlayInode *)vnode->private_node)->CreateSpecialNode(
+		name, mode, &node, nodeID);
+	if (result != B_OK)
+		return result;
+
+	// the directory's ops are ours
+	_superVnode->private_node = node;
+	_superVnode->ops = vnode->ops;
+	return B_OK;
 }
 
 
