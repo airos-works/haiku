@@ -293,6 +293,8 @@ SubInclude HAIKU_TOP src bin tabletmode ;
 SubInclude HAIKU_TOP src bin writembr ;
 # records a multi_audio driver's input to a WAV file (driver tests)
 SubInclude HAIKU_TOP src bin hmulti_record ;
+# streams the Apple Silicon camera (apple_isp) and prints statistics
+SubInclude HAIKU_TOP src bin isp_grab ;
 
 if $(TARGET_ARCH) = riscv64 {
 	# StarFive JH7110 audio: output switch and test tone (from Beacon-OS)
