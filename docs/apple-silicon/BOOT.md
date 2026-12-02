@@ -84,6 +84,11 @@ the lab `write_first_block` / `write_last_block` with the partition's blocks.
   controller's: its module gives the kernel both as "platform hooks"
   (`arch_platform_hooks.h`). The watchdog running out restarts the machine
   too, which is what the kernel debugger uses.
+- **Idle cores power down in "deep WFI"**, not through PSCI: a core's own
+  register `CYC_OVRD` (S3_5_C15_C5_0) sets what WFI does, mode 3 (bits 24
+  and 25) powers the core down, m1n1 leaves mode 2 (clock stopped). The
+  kernel sets 3 around the WFI of an idle core and puts the value back
+  after (`arm64_apple_deep_wfi()`).
 - **The watchdog is running.** U-Boot arms it with 60 seconds and leaves it.
   The kernel stops it early in the boot.
 - **All memory is above 4 GB** (it starts at 0x8_0000_0000). A request for
@@ -294,6 +299,47 @@ the lab `write_first_block` / `write_last_block` with the partition's blocks.
   a 32 bit bitmap.
 - The SMC lists a sensor in the device tree that this Mac does not have
   (`PMVR`): a missing key is normal.
+
+### Idle cores (deep WFI)
+
+What the published sources (m1n1's `deep_wfi()` and `experiments/wfi.py`,
+OpenBSD's `aplcpu_deep_wfi`, Linux' `cpuidle-apple.c`) say and what this
+Mac showed (2026-12-02):
+
+- **The deep state loses the general purpose and the FP/SIMD registers**
+  and keeps the system registers ("architectural retention"): every core
+  came back from its first deep WFI with the two canaries the routine
+  leaves in x17 and d0 changed, natively and as a guest, and nearly every
+  deep WFI after that the same. So the routine keeps x18 to x30, d8 to d15,
+  FPCR and FPSR on the stack (Linux has its CPU PM notifiers save the FP
+  state; OpenBSD saves no FP registers). The kernel's FP state is safe
+  otherwise: an exception saves all of it in the frame, a thread switch
+  d8 to d15.
+- **m1n1's chicken bits survive**: HID5 (set by m1n1 on both kinds of core)
+  read the same before and after the first deep WFI of each core, natively
+  (the open question of `remaining-hardware.md` 17). `CYC_OVRD` itself was
+  0x2000000 (WFI mode 2) on every core.
+- **The timer and the AIC wake the core** (Linux does not mark the timer
+  as stopped either): nothing has to be due later, unlike the PSCI state of
+  the ROCK 5. Device interrupts routed to a core in deep WFI wake it too, so
+  CPU 0 and the cores with device interrupts take the state like the others.
+- **Natively there are no wake-ups without an interrupt** (Linux loops on
+  `ISR_EL1` for them, and so does the routine). Under m1n1's hypervisor
+  there are about a thousand a second for each core, the hypervisor's tick,
+  which it handles at EL2 before the guest sees anything.
+- **It works as a guest of the hypervisor.** The plan expected it not to;
+  m1n1's hypervisor passes the guest's writes of `CYC_OVRD` through (it only
+  refuses "WFI retention off" and the FIQ mode bits) and does not trap WFI,
+  so the guest's cores do power down (the registers come back lost).
+- **The exit costs about 10 us**, the latency Linux states: a 2 ms timer
+  thread was woken 18 instead of 7 us late. Linux' governor uses the state
+  only for idle periods expected to last 10 ms; air/OS from 1 ms, OpenBSD
+  from 30 us. Power at a 2 ms period was the same for 0, 100 and 1000 us.
+- **What it saves** at the idle desktop is half a watt (19.7 to 19.2 W of
+  the whole Mac at 140 nits, about what Linux saves with it: 20.25 to
+  19.62 W). With one core busy it is 3 W (26.0 to 23.1 W): the busy core's
+  cluster runs at a high P-state, and its idle cores were kept at that
+  voltage.
 
 ### The display coprocessor (DCP)
 

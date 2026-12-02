@@ -979,6 +979,90 @@ As a hypervisor guest first.
     a CPU for which it does not hold always counts as busy). A cluster
     stays fast for up to 200 ms after its last core went idle.
 
+## CPU idle: deep WFI
+
+Idle cores power down in Apple's "deep WFI" (`arch_cpu_idle.cpp`,
+`arm64_apple_deep_wfi()` in `arch_cpu_suspend.S`; BOOT.md "Idle cores").
+On by default on the M1 and the SoCs Linux' `cpuidle-apple` lists, natively
+and as a guest of the hypervisor. The kernel settings
+(`/boot/home/config/settings/kernel/drivers/kernel`):
+
+	cpu_power_down false            # plain WFI only
+	cpu_power_down_min_idle 1000    # us: recent idle periods and the time
+	                                # until the core's timer must be this long
+
+The syslog's first lines say what it does: `arm64 idle: idle cores power
+down (Apple deep WFI) after idle periods of 1000 us, EL2` (or `EL1, a
+guest`), then for each core at its first deep WFI `general purpose
+registers lost, FP/SIMD registers lost; HID5 0x... kept, CYC_OVRD 0x2000000
+kept` ("lost" is what shows the core really was powered down; HID5 holds
+chicken bits m1n1 set; at EL1 only the first part).
+
+`schedperf` (`docs/airos/scheduler`, `build.sh`; copy it over with
+`mcp file_put`) reads and changes it at run time, which is how on and off
+are compared within one boot:
+
+	tools/lab.sh ash '/boot/home/schedperf idledetail'   # per core: entries/ms down/
+	                                                     # wake-ups without an interrupt/
+	                                                     # GPRs lost/FP lost
+	tools/lab.sh ash '/boot/home/schedperf powerdown off' # WFI only (on: back)
+	tools/lab.sh ash '/boot/home/schedperf minidle 100'   # the threshold, us
+
+The measurement scripts of 2026-12-02 (they run on the Mac and read the
+SMC's `PSTR` once a second, so the network is quiet meanwhile; the plug's
+1 W steps are too coarse for idle differences) are in
+`state/cpu-idle/`: `idle-ab.sh <settle> <samples> on off ...`,
+`load-ab.sh <interval us> <seconds> off 1000 100 0 ...` (a `wakelat
+timer` thread meanwhile), `busy-ab.sh`, `soak.sh <minutes>`, and
+`summarize.py` for their output. Linux: `linux-ab.sh <seconds>` in Fedora
+switches its "CPU PD" state off and on through
+`/sys/devices/system/cpu/cpu*/cpuidle/state1/disable`.
+
+**What was seen (2026-12-02, M1 iMac, 140 nits, minimum lab image from the
+stick, kernel and archive started from memory with `lab.sh native`: EL2):**
+
+| | WFI only | deep WFI | Linux, CPU PD off | Linux, CPU PD on |
+| --- | --- | --- | --- | --- |
+| idle desktop, system power (PSTR, 3 x 30 s each) | 19.71 W | 19.18 W | 20.25 W | 19.62 W |
+| plug | 23.0 W | 23.0 W | 23 W | 23 W |
+| the full image's desktop, from the SSD, PSTR | 20.10 W | 19.66 W | | |
+| plug | 24 W (twice), 19.8 W (once) | 23.0 W | | |
+| a thread waking every 2 ms | 19.70 W | 19.17 to 19.21 W | | |
+| one thread busy | 26.0 W | 23.1 W | | |
+| its timer wake-ups late by (mean, p99) | 6.6, 8 us | 14 to 18, 21 us | | |
+| semaphore ping-pong between two threads (round trip) | 3.3 us | 3.4 us | | |
+| eight busy threads, work done in 10 s | 171.5 / 201.7 M | 171.7 / 201.7 M | | |
+
+- The threshold (0, 100 or 1000 us) made no difference to the power of
+  the 2 ms load; it decides how many wake-ups pay the 10 us exit.
+- The busy thread's case is where most is saved: its cluster runs at a
+  high P-state, and the cluster's idle cores sat in WFI at that voltage.
+- Natively no core was ever woken without an interrupt; as a guest each
+  core is woken about a thousand times a second by the hypervisor's own
+  tick (all counted as "without an interrupt") and goes back down.
+- Soak, 10 minutes (`soak.sh 10`: idle, eight busy threads for 5 s every
+  minute, a 1 s and a 10 ms timer thread all along, a ping a second from
+  the build server): 610 of 610 pings (2.9 to 10 ms, Wi-Fi), the 1 s timer
+  at most 31 us late, the 10 ms timer 27 us at p99.9 and once 1.7 ms;
+  the same for 5 minutes with deep WFI off: 1 s timer 7 us late at most,
+  10 ms timer 11 us at p99.9 and once 2.3 ms, so that one late wake-up is
+  not deep WFI's. Pings 3.25 ms on average with it, 3.17 ms without.
+- **Eight busy threads** (`wakelat fair 8 5`, which now prints each thread's
+  work): usually three threads on performance cores at full speed, three
+  at 5.16 M, two sharing (6.9 and 2.4 M), 69.5 M in all; for a while in
+  the first boot 85.8 M. Now and then a run does less (47 to 58 M, one core
+  left out for the whole 5 s): 3 of 20 runs with deep WFI and 2 of 20 in a
+  boot with `cpu_power_down false` from the start. That is the scheduler's
+  placement on these cores, not deep WFI's, and is left open.
+
+The full image with this kernel is built from the `apple-hwtest` tree in a
+build directory of its own, `/mnt/HaikuWork/m1imac/build-airos-hw`
+(configured fresh, never copied: a copied build directory loses the
+files' attributes, which the host build keeps by inode), with `build-airos`' `UserBuildConfig`.
+  CPUs 1 to 3 (efficiency cores that hardly get work) powered down 77, 58
+  and 50 times in 23 minutes, CPUs 4 to 6 (performance cores) about 390000
+  times each; 86 % of all CPU time was spent powered down.
+
 ## SSD TRIM
 
 `apple_nvme` takes `B_TRIM_DEVICE` (what `fstrim` sends; nothing in air/OS

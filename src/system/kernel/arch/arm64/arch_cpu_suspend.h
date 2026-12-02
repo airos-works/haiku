@@ -74,6 +74,7 @@ int64 arm64_cpu_suspend(arm64_suspend_context* context, uint64 powerState,
 void arm64_cpu_resume(void);
 extern char arm64_cpu_resume_end[];
 void arm64_cpu_resume_virtual(void);
+uint64 arm64_apple_deep_wfi(void);
 
 #ifdef __cplusplus
 }

@@ -282,3 +282,125 @@ FUNCTION(arm64_cpu_resume_virtual):
 	mov		x0, #1
 	ret
 FUNCTION_END(arm64_cpu_resume_virtual)
+
+
+/*	Apple Silicon: deep WFI, which powers the core down while it waits.
+
+	Apple's cores have no PSCI. A core's own register CYC_OVRD (S3_5_C15_C5_0)
+	says what WFI does: bits 24 and 25 ("WFI mode") at 3 power the core down,
+	at 2 (m1n1's setting) only stop its clock. The system registers survive
+	the deep state (the cores have "architectural retention"), the general
+	purpose and the FP/SIMD registers need not: what the caller may expect to
+	keep is saved on the stack. After a wake-up the core may be back without
+	an interrupt to take; it then waits again. The FIQ sources (the timer,
+	the inter-processor interrupts) and the AIC's IRQ wake it.
+
+	After m1n1's src/utils.c (deep_wfi, MIT), OpenBSD's aplcpu_deep_wfi (ISC)
+	and Linux' cpuidle-apple.c (GPL-2.0-only OR MIT, used under MIT).
+
+	uint64 arm64_apple_deep_wfi(void)
+	Called with interrupts disabled. Returns the number of wake-ups without
+	an interrupt in bits 0 to 31; bit 32 is set if a general purpose register
+	lost its value in the deep state, bit 33 if an FP/SIMD register did: what
+	shows that the core was powered down.
+*/
+#define APL_CYC_OVRD		S3_5_C15_C5_0
+#define WFI_CANARY_0		0x5a3c
+#define WFI_CANARY_1		0xa5c3
+
+#define DWFI_X18			0
+#define DWFI_X20			16
+#define DWFI_X22			32
+#define DWFI_X24			48
+#define DWFI_X26			64
+#define DWFI_X28			80
+#define DWFI_X30			96
+#define DWFI_D8				112
+#define DWFI_D10			128
+#define DWFI_D12			144
+#define DWFI_D14			160
+#define DWFI_FPCR			176
+#define DWFI_FPSR			184
+#define DWFI_CYC_OVRD		192
+#define DWFI_SPURIOUS		200
+#define DWFI_LOST			208
+#define DWFI_SIZE			224
+
+FUNCTION(arm64_apple_deep_wfi):
+	sub		sp, sp, #DWFI_SIZE
+	stp		x18, x19, [sp, #DWFI_X18]
+	stp		x20, x21, [sp, #DWFI_X20]
+	stp		x22, x23, [sp, #DWFI_X22]
+	stp		x24, x25, [sp, #DWFI_X24]
+	stp		x26, x27, [sp, #DWFI_X26]
+	stp		x28, x29, [sp, #DWFI_X28]
+	str		x30, [sp, #DWFI_X30]
+	stp		d8, d9, [sp, #DWFI_D8]
+	stp		d10, d11, [sp, #DWFI_D10]
+	stp		d12, d13, [sp, #DWFI_D12]
+	stp		d14, d15, [sp, #DWFI_D14]
+	mrs		x9, fpcr
+	mrs		x10, fpsr
+	stp		x9, x10, [sp, #DWFI_FPCR]
+	stp		xzr, xzr, [sp, #DWFI_SPURIOUS]
+
+	mrs		x9, APL_CYC_OVRD
+	str		x9, [sp, #DWFI_CYC_OVRD]
+	orr		x9, x9, #(3 << 24)
+	msr		APL_CYC_OVRD, x9
+	isb
+
+	// Nothing but sp is used across the WFI: the counts are in memory.
+1:	mov		x17, #WFI_CANARY_0
+	movk	x17, #WFI_CANARY_1, lsl #16
+	movk	x17, #WFI_CANARY_0, lsl #32
+	movk	x17, #WFI_CANARY_1, lsl #48
+	fmov	d0, x17
+	dsb		sy
+	wfi
+
+	mov		x16, #WFI_CANARY_0
+	movk	x16, #WFI_CANARY_1, lsl #16
+	movk	x16, #WFI_CANARY_0, lsl #32
+	movk	x16, #WFI_CANARY_1, lsl #48
+	ldr		x15, [sp, #DWFI_LOST]
+	cmp		x17, x16
+	b.eq	2f
+	orr		x15, x15, #(1 << 32)
+2:	fmov	x14, d0
+	cmp		x14, x16
+	b.eq	3f
+	orr		x15, x15, #(1 << 33)
+3:	str		x15, [sp, #DWFI_LOST]
+
+	mrs		x14, ISR_EL1
+	cbnz	x14, 4f
+	ldr		x14, [sp, #DWFI_SPURIOUS]
+	add		x14, x14, #1
+	str		x14, [sp, #DWFI_SPURIOUS]
+	b		1b
+
+4:	ldr		x9, [sp, #DWFI_CYC_OVRD]
+	msr		APL_CYC_OVRD, x9
+	isb
+
+	ldp		x9, x10, [sp, #DWFI_FPCR]
+	msr		fpcr, x9
+	msr		fpsr, x10
+	ldp		d8, d9, [sp, #DWFI_D8]
+	ldp		d10, d11, [sp, #DWFI_D10]
+	ldp		d12, d13, [sp, #DWFI_D12]
+	ldp		d14, d15, [sp, #DWFI_D14]
+	ldp		x18, x19, [sp, #DWFI_X18]
+	ldp		x20, x21, [sp, #DWFI_X20]
+	ldp		x22, x23, [sp, #DWFI_X22]
+	ldp		x24, x25, [sp, #DWFI_X24]
+	ldp		x26, x27, [sp, #DWFI_X26]
+	ldp		x28, x29, [sp, #DWFI_X28]
+	ldr		x30, [sp, #DWFI_X30]
+	ldr		w0, [sp, #DWFI_SPURIOUS]
+	ldr		x1, [sp, #DWFI_LOST]
+	orr		x0, x0, x1
+	add		sp, sp, #DWFI_SIZE
+	ret
+FUNCTION_END(arm64_apple_deep_wfi)
