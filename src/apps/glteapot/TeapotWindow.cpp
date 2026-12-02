@@ -13,6 +13,11 @@
 
 #include "TeapotWindow.h"
 
+#ifndef BGL_DEVICE_PIXELS
+#	define BGL_DEVICE_PIXELS 0x10000
+		// libGL's GLView.h has it since December 2026
+#endif
+
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "TeapotWindow"
 
@@ -21,7 +26,8 @@ TeapotWindow::TeapotWindow(BRect rect, const char* name, window_type wt,
 	:
 	BDirectWindow(rect, name, wt, something)
 {
-	GLenum type = BGL_RGB | BGL_DEPTH | BGL_DOUBLE;
+	// at the frame buffer's density on a scaled desktop, where libGL can
+	GLenum type = BGL_RGB | BGL_DEPTH | BGL_DOUBLE | BGL_DEVICE_PIXELS;
 
 	Lock();
 	BRect bounds = Bounds();

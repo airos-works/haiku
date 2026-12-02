@@ -1166,6 +1166,8 @@ buffer_exchange(hda_audio_group* audioGroup, multi_buffer_info* data)
 			audioGroup->playback_stream);
 		hda_stream_start(audioGroup->codec->controller,
 			audioGroup->playback_stream);
+		hda_codec_stream_running(audioGroup->codec,
+			audioGroup->playback_stream);
 	}
 	if (audioGroup->record_stream && !audioGroup->record_stream->running) {
 		hda_codec_stream_started(audioGroup->codec, audioGroup->record_stream);
