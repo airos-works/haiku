@@ -155,6 +155,9 @@ public:
 			//! drawn dimmed (as iTerm2 does).
 			void				SetDimmed(bool dimmed);
 
+			//! The window was minimized or restored.
+			void				SetWindowHidden(bool hidden);
+
 	virtual	void				MakeFocus(bool focusState = true);
 			bool				IsDimmed() const	{ return fDimmed; }
 
@@ -328,7 +331,7 @@ private:
 
 			// drawing
 			void				_ScheduleFrame();
-			void				_RenderFrame();
+			void				_RenderFrame(bool evenIfHidden = false);
 			bool				_Render(BBitmap& target, int32& _firstRow,
 									int32& _lastRow);
 			void				_InvalidateAll();
@@ -462,6 +465,7 @@ private:
 												// per megapixel
 			bigtime_t			fMeasured[2];
 			BBitmap*			fBitmap;
+			bool				fWindowHidden;	// minimized
 			bigtime_t			fLastFrameTime;
 			bool				fFrameNeeded;
 

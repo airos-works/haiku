@@ -1810,6 +1810,12 @@ TermWindow::Minimize(bool minimize)
 {
 	BWindow::Minimize(minimize);
 	fTerminalRoster.SetWindowInfo(IsMinimized(), Workspaces());
+
+	// the views give their frames back while they are not seen
+	std::vector<TermView*> views;
+	_AllTermViews(views);
+	for (size_t i = 0; i < views.size(); i++)
+		views[i]->SetWindowHidden(IsMinimized());
 }
 
 

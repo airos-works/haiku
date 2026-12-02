@@ -637,6 +637,7 @@ TermView::_InitObject(const ShellParameters& shellParameters)
 	fCost[0] = fCost[1] = -1;
 	fMeasured[0] = fMeasured[1] = 0;
 	fBitmap = NULL;
+	fWindowHidden = false;
 	fLastFrameTime = 0;
 	fFrameNeeded = false;
 	fLastResizeTime = 0;
@@ -2820,7 +2821,7 @@ TermView::_UpdateScrollBarRange()
 
 
 void
-TermView::_RenderFrame()
+TermView::_RenderFrame(bool evenIfHidden)
 {
 	delete fFrameRunner;
 	fFrameRunner = NULL;
@@ -2830,6 +2831,11 @@ TermView::_RenderFrame()
 
 	if (!fEvents.empty())
 		_HandleEvents();
+
+	// Nothing is drawn while the window is minimized; restoring it draws
+	// everything (see SetWindowHidden()).
+	if (fWindowHidden && !evenIfHidden)
+		return;
 
 	// the check in the background found a GPU
 	if (fGPURenderer == NULL
@@ -2987,25 +2993,33 @@ TermView::_RenderFrame()
 	}
 
 	bigtime_t renderStart = system_time();
-	// During a resize Draw() can run while a frame is still pending. Keep
-	// the last complete bitmap until we can present one at the new size.
+	// During a resize Draw() can run while a frame is still pending: it
+	// shows the last bitmap until a frame at the new size is drawn here. The
+	// old one goes before the new one is made, since both are drawn in this
+	// thread, and both at once would take twice the memory in app_server.
 	BRect bitmapBounds(0, 0, width - 1, height - 1);
-	std::unique_ptr<BBitmap> replacement;
-	BBitmap* target = fBitmap;
-	if (target == NULL || target->Bounds() != bitmapBounds) {
-		replacement.reset(new(std::nothrow) BBitmap(bitmapBounds, B_RGB32));
-		if (replacement == NULL || replacement->InitCheck() != B_OK)
+	bool newBitmap = false;
+	if (fBitmap == NULL || fBitmap->Bounds() != bitmapBounds) {
+		delete fBitmap;
+		fBitmap = new(std::nothrow) BBitmap(bitmapBounds, B_RGB32);
+		if (fBitmap == NULL || fBitmap->InitCheck() != B_OK) {
+			delete fBitmap;
+			fBitmap = NULL;
 			return;
-		target = replacement.get();
+		}
 		fFrame.allDirty = true;
+		newBitmap = true;
 	}
 
 	int32 firstRow;
 	int32 lastRow;
-	bool rendered = _Render(*target, firstRow, lastRow);
-	if (rendered && replacement != NULL) {
-		delete fBitmap;
-		fBitmap = replacement.release();
+	bool rendered = _Render(*fBitmap, firstRow, lastRow);
+	if (!rendered && newBitmap) {
+		// a new bitmap must not show what was in its memory before
+		rendered = fSoftwareRenderer->Render(fFrame, fGlyphs.Atlas(),
+			(uint8*)fBitmap->Bits(), fBitmap->BytesPerRow(), firstRow,
+			lastRow);
+		fGPUStale = true;
 	}
 
 	static bool sStatistics = getenv("TERMINAL_STATS") != NULL;
@@ -3742,6 +3756,10 @@ TermView::AttachedToWindow()
 	// reader from asking for frames again, and the tab would only redraw
 	// when its cursor blinks.
 	fFramePending = false;
+	// the frame was given back when the view was detached: draw it before
+	// the first Draw()
+	fWindowHidden = Window()->IsMinimized();
+	fLastFrameTime = 0;
 	_InvalidateAll();
 
 	// screen readers and agents read the text through this node; the
@@ -3771,9 +3789,36 @@ TermView::DetachedFromWindow()
 	delete fAnimationRunner;
 	fAnimationRunner = NULL;
 
+	// A view in a tab that is not shown is not drawn: its frame (21 MiB in
+	// app_server for a window that fills a 4K screen at 200 %) is drawn
+	// again when it is attached.
+	delete fBitmap;
+	fBitmap = NULL;
+
 	delete fStagingRunner;
 	fStagingRunner = NULL;
 	fGlyphs.ReleaseStaging(0);
+}
+
+
+/*!	The window was minimized (or restored): a minimized window's views are
+	not drawn and give their frames back, and are drawn whole again when it
+	is restored.
+*/
+void
+TermView::SetWindowHidden(bool hidden)
+{
+	if (hidden == fWindowHidden)
+		return;
+	fWindowHidden = hidden;
+	if (hidden) {
+		delete fBitmap;
+		fBitmap = NULL;
+	} else if (Window() != NULL) {
+		// at once, before the first Draw()
+		fLastFrameTime = 0;
+		_InvalidateAll();
+	}
 }
 
 
@@ -4973,7 +5018,7 @@ TermView::MessageReceived(BMessage *message)
 				&& strcmp("snapshot",
 					specifier.FindString("property", i)) == 0) {
 				// for tests: the frame as drawn, at full density
-				_RenderFrame();
+				_RenderFrame(true);
 				status_t status = B_NO_INIT;
 				const char* path = message->GetString("path",
 					"/boot/home/terminal-snapshot.png");
