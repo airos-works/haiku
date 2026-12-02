@@ -116,6 +116,13 @@
 #define MMAPA(a,sz,f)	mmap((a), (sz), PROT_READ | PROT_WRITE, \
     MAP_ANON | MAP_PRIVATE | (f), -1, 0)
 
+#ifdef __HAIKU__
+/* memory that doesn't have to come zeroed */
+#define MMAP_UNZEROED(sz,f)	MMAP(sz, (f) | MALLOC_MAP_UNZEROED)
+#else
+#define MMAP_UNZEROED(sz,f)	MMAP(sz, f)
+#endif
+
 struct region_info {
 	void *p;		/* page; low bits used to mark chunks */
 	uintptr_t size;		/* size for pages, or chunk_info pointer */
@@ -993,7 +1000,7 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 			return p;
 		}
 		if (psz <= 1) {
-			p = MMAP(cache->max * sz, d->mmap_flag);
+			p = MMAP_UNZEROED(cache->max * sz, d->mmap_flag);
 			if (p != MAP_FAILED) {
 				STATS_ADD(d->malloc_used, cache->max * sz);
 				cache->length = cache->max - 1;
@@ -1007,13 +1014,22 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 					mprotect(p, (cache->max - 1) * sz,
 					    PROT_NONE);
 				p = (char*)p + (cache->max - 1) * sz;
+#ifdef __HAIKU__
+				/* the pages weren't zeroed */
+				if (zero_fill)
+					memset(p, 0, sz);
+#else
 				/* zero fill not needed, freshly mmapped */
+#endif
 				return p;
 			}
 		}
 
 	}
-	p = MMAP(sz, d->mmap_flag);
+	if (zero_fill)
+		p = MMAP(sz, d->mmap_flag);
+	else
+		p = MMAP_UNZEROED(sz, d->mmap_flag);
 	if (p != MAP_FAILED)
 		STATS_ADD(d->malloc_used, sz);
 	/* zero fill not needed */

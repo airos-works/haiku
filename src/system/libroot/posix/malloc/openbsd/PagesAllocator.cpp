@@ -43,6 +43,16 @@ static const size_t kFreeMinimum = 128 * kPageSize;
 /*! When a free chunk encompasses a whole area and is smaller than this, unmap it. */
 static const size_t kMinimumFreeAreaSize = 16 * kPageSize;
 
+/*! Free chunks stay mapped up to the limits above, but their pages are given
+ * back to the system (MADV_FREE), largest chunks first, once more than
+ * 1/kFreeResidentDivisor of the used size or kFreeResidentMinimum, whichever is
+ * more, may be resident, until half of that is left. Without this, every team
+ * keeps up to kFreeMinimum of touched, unused memory for good: nothing trims
+ * an idle team's heap. (The first page of each free chunk holds its tree links
+ * and stays; it isn't counted.) */
+static const size_t kFreeResidentDivisor = 8;
+static const size_t kFreeResidentMinimum = 32 * kPageSize;
+
 
 namespace {
 
@@ -53,7 +63,8 @@ public:
 	PagesAllocator()
 	{
 		mutex_init(&fLock, "PagesAllocator lock");
-		fUsed = fFree = 0;
+		fUsed = fFree = fFreeResident = 0;
+		fFreeChunks = 0;
 		fLastArea = -1;
 		fForked = fLastAreaForked = false;
 		memset(fCachedAreaInfos, 0, sizeof(fCachedAreaInfos));
@@ -147,7 +158,7 @@ public:
 					if (status != B_OK)
 						return status;
 
-					chunk = _Insert((void*)chunk->NextAddress(), add);
+					chunk = _Insert((void*)chunk->NextAddress(), add, add);
 				}
 
 				// Cut the beginning?
@@ -216,7 +227,7 @@ public:
 			debugger("PagesAllocator: request to free more than allocated");
 		fUsed -= size;
 
-		FreeChunk* freedChunk = _Insert(_address, size);
+		FreeChunk* freedChunk = _Insert(_address, size, size);
 
 		if (size > kLargestUsefulChunk) {
 			// TODO: This doesn't deal with a free of a smaller number of pages
@@ -243,9 +254,8 @@ public:
 		}
 
 		if (fFree <= _FreeLimit()) {
-			// TODO: If not decommitting/unmapping, we might free the pages
-			// using MADV_FREE (perhaps on medium-sized chunks with others
-			// of equal sizes already present in the tree, at least.)
+			if (_FreeResident() > _FreeResidentLimit())
+				_DiscardFreePages();
 			return B_OK;
 		}
 
@@ -272,6 +282,8 @@ public:
 				return status;
 		}
 
+		if (_FreeResident() > _FreeResidentLimit())
+			_DiscardFreePages();
 		return B_OK;
 	}
 
@@ -280,15 +292,24 @@ private:
 	{
 		fChunksBySizeTree.Remove(chunk);
 		fChunksByAddressTree.Remove(chunk);
+		fFreeResident -= chunk->resident;
 
 		if (chunk->size == amount) {
 			// The whole chunk will be used.
-			// Nothing special to do in this case.
+			fFreeChunks--;
 		} else {
 			// Some will be left over.
 			// Break the remainder off and reinsert into the trees.
 			FreeChunk* newChunk = (FreeChunk*)((addr_t)chunk + amount);
 			newChunk->size = (chunk->size - amount);
+
+			// We don't know where the resident pages were, but the old
+			// header's page goes with the used part, and the new header's
+			// page is at most one more.
+			newChunk->resident = chunk->resident;
+			if (newChunk->resident > newChunk->size)
+				newChunk->resident = newChunk->size;
+			fFreeResident += newChunk->resident;
 
 			fChunksBySizeTree.Insert(newChunk);
 			fChunksByAddressTree.Insert(newChunk);
@@ -301,9 +322,10 @@ private:
 		return (void*)chunk;
 	}
 
-	FreeChunk* _Insert(void* _address, size_t size)
+	FreeChunk* _Insert(void* _address, size_t size, size_t resident)
 	{
 		fFree += size;
+		fFreeResident += resident;
 
 		const addr_t address = (addr_t)_address;
 		FreeChunk* chunk;
@@ -313,10 +335,13 @@ private:
 			fChunksBySizeTree.Remove(preceding);
 			chunk = preceding;
 			chunk->size += size;
+			chunk->resident += resident;
 		} else {
 			chunk = (FreeChunk*)_address;
 			chunk->size = size;
+			chunk->resident = resident;
 			fChunksByAddressTree.Insert(chunk);
+			fFreeChunks++;
 		}
 
 		FreeChunk* following = chunk->address_tree_list_link;
@@ -324,10 +349,46 @@ private:
 			fChunksBySizeTree.Remove(following);
 			fChunksByAddressTree.Remove(following);
 			chunk->size += following->size;
+			chunk->resident += following->resident;
+			fFreeChunks--;
 		}
 		fChunksBySizeTree.Insert(chunk);
 
 		return chunk;
+	}
+
+	void _DiscardFreePages()
+	{
+		// The largest chunks go first: they are the least likely to be
+		// reused soon.
+		const size_t target = _FreeResidentLimit() / 2;
+		FreeChunk* chunk = fChunksBySizeTree.FindMax();
+		while (chunk != NULL && _FreeResident() > target) {
+			FreeChunk* previous = fChunksBySizeTree.PreviousDontSplay(chunk);
+			if (chunk->resident > kPageSize) {
+				// MADV_FREE frees the pages at once. The memory reads as
+				// zeros afterwards, or (after a fork) as what it was; we don't
+				// rely on either.
+				if (_kern_memory_advice((void*)((addr_t)chunk + kPageSize),
+						chunk->size - kPageSize, MADV_FREE) == B_OK) {
+					fFreeResident -= chunk->resident - kPageSize;
+					chunk->resident = kPageSize;
+				}
+			}
+			chunk = previous;
+		}
+	}
+
+	size_t _FreeResident() const
+	{
+		// not counting the free chunks' first pages
+		return fFreeResident - fFreeChunks * kPageSize;
+	}
+
+	size_t _FreeResidentLimit() const
+	{
+		const size_t limit = fUsed / kFreeResidentDivisor;
+		return limit > kFreeResidentMinimum ? limit : kFreeResidentMinimum;
 	}
 
 	size_t _FreeLimit() const
@@ -349,7 +410,7 @@ private:
 			addr_t oldTop = fLastAreaTop;
 			status_t status = _ResizeLastArea(allocate);
 			if (status == B_OK) {
-				allocated = _Insert((void*)oldTop, allocate);
+				allocated = _Insert((void*)oldTop, allocate, allocate);
 				mostlyClear = !fLastAreaForked
 					&& allocated == (void*)oldTop;
 				return B_OK;
@@ -378,7 +439,7 @@ private:
 		fLastAreaReservedTop = newAreaBase + newReservation;
 		fLastAreaForked = false;
 
-		allocated = _Insert((void*)newAreaBase, allocate);
+		allocated = _Insert((void*)newAreaBase, allocate, allocate);
 		mostlyClear = (allocated == (void*)newAreaBase);
 		return B_OK;
 	}
@@ -405,6 +466,8 @@ private:
 		fChunksByAddressTree.Remove(chunk);
 		fChunksBySizeTree.Remove(chunk);
 		fFree -= chunk->size;
+		fFreeResident -= chunk->resident;
+		fFreeChunks--;
 
 		status_t status = _UnlockingUnmap(chunk);
 		if (relock)
@@ -417,6 +480,8 @@ private:
 			fChunksByAddressTree.Insert(chunk);
 			fChunksBySizeTree.Insert(chunk);
 			fFree += chunk->size;
+			fFreeResident += chunk->resident;
+			fFreeChunks++;
 
 			if (!relock)
 				mutex_unlock(&fLock);
@@ -534,6 +599,8 @@ private:
 		FreeChunk* size_tree_list_link;
 
 		size_t size;
+		size_t resident;
+			// how much of the chunk may be resident (at least its first page)
 
 	public:
 		inline addr_t NextAddress() const { return ((addr_t)this + size); }
@@ -607,6 +674,8 @@ private:
 
 	size_t	fUsed;
 	size_t	fFree;
+	size_t	fFreeResident;
+	size_t	fFreeChunks;
 
 	ChunksByAddressTree	fChunksByAddressTree;
 	ChunksBySizeTree	fChunksBySizeTree;
