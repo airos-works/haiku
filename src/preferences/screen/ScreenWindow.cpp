@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -318,25 +319,41 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 		"use it."));
 	fDarkModeBox->SetValue(fOriginalDarkMode ? B_CONTROL_ON : B_CONTROL_OFF);
 
-	// A 2-in-1 laptop: what happens when it is folded into a tablet. Only
-	// where the accelerometers that tell are there.
+	// A 2-in-1 laptop: what happens when it is folded into a tablet, or its
+	// keyboard is taken off. Only where the accelerometers or the firmware
+	// tell; the screen is turned only after a hinge.
 	fUprightBox = NULL;
 	fTabletViewMenu = NULL;
 	fTabletViewField = NULL;
-	int hinge = open(HINGE_DEVICE_PATH, O_RDONLY);
+	bool hasHinge = false;
+	bool hasSwitch = false;
+	int hinge = open_tablet_mode_device();
 	if (hinge >= 0) {
+		hinge_state state;
+		memset(&state, 0, sizeof(state));
+		state.version = ACCELEROMETER_API_VERSION;
+		if (ioctl(hinge, HINGE_GET_STATE, &state, sizeof(state)) == 0
+			&& (state.flags & HINGE_STATE_SWITCH) != 0) {
+			// a switch the firmware is not yet believed about may not be one
+			hasSwitch = state.mode != HINGE_MODE_UNKNOWN;
+		} else
+			hasHinge = true;
 		close(hinge);
+	}
+	if (hasHinge || hasSwitch) {
 		TabletModeSettings tablet;
 		tablet.Load();
 
-		fUprightBox = new BCheckBox("upright",
-			B_TRANSLATE("Keep the screen upright in tent and tablet modes"),
-			new BMessage(kMsgUprightRotation));
-		fUprightBox->SetToolTip(B_TRANSLATE("Folded into a tent, or held as "
-			"a tablet with the hinge at the top, the screen is turned the "
-			"right way up."));
-		fUprightBox->SetValue(tablet.uprightRotation
-			? B_CONTROL_ON : B_CONTROL_OFF);
+		if (hasHinge) {
+			fUprightBox = new BCheckBox("upright",
+				B_TRANSLATE("Keep the screen upright in tent and tablet modes"),
+				new BMessage(kMsgUprightRotation));
+			fUprightBox->SetToolTip(B_TRANSLATE("Folded into a tent, or held "
+				"as a tablet with the hinge at the top, the screen is turned "
+				"the right way up."));
+			fUprightBox->SetValue(tablet.uprightRotation
+				? B_CONTROL_ON : B_CONTROL_OFF);
+		}
 
 		fTabletViewMenu = new BPopUpMenu("tablet view", true, true);
 		BMessage* message = new BMessage(kMsgTabletView);
@@ -353,14 +370,15 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 		fTabletViewField = new BMenuField("tablet view",
 			B_TRANSLATE("In tablet mode:"), fTabletViewMenu);
 		fTabletViewField->SetToolTip(B_TRANSLATE("What the screen shows "
-			"while the keyboard is folded away: the desktop as it is, or "
-			"air/OS Mobile, a touch screen home screen with full-screen "
-			"apps and an on-screen keyboard."));
+			"while the keyboard is folded away or taken off: the desktop as "
+			"it is, or air/OS Mobile, a touch screen home screen with "
+			"full-screen apps and an on-screen keyboard."));
 	}
 	BGroupView* tabletGroup = new BGroupView(B_VERTICAL, B_USE_SMALL_SPACING);
-	if (fUprightBox != NULL) {
+	if (fTabletViewField != NULL) {
+		if (fUprightBox != NULL)
+			tabletGroup->GroupLayout()->AddView(fUprightBox);
 		BLayoutBuilder::Group<>(tabletGroup)
-			.Add(fUprightBox)
 			.AddGroup(B_HORIZONTAL, 0)
 				.Add(fTabletViewField->CreateLabelLayoutItem())
 				.Add(fTabletViewField->CreateMenuBarLayoutItem())
