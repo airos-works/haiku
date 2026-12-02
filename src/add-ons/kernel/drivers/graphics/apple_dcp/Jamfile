@@ -1,0 +1,27 @@
+SubDir HAIKU_TOP src add-ons kernel drivers graphics apple_dcp ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers graphics ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+
+# The backlight of Apple Silicon Macs' built-in panel, through the display
+# coprocessor (DCP): a legacy driver that publishes /dev/panel/apple_dcp.
+KernelAddon <driver>apple_dcp :
+	apple_dcp.cpp
+	dcp_backlight.cpp
+	dcp_iomfb.cpp
+	apple_dart.cpp
+	apple_rtkit.cpp
+	apple_soc.cpp
+	fdt.c
+	fdt_ro.c
+	fdt_strerror.c
+	;
+
+SEARCH on [ FGristFiles apple_dart.cpp apple_rtkit.cpp apple_soc.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel drivers common apple ] ;
+SEARCH on [ FGristFiles fdt.c fdt_ro.c fdt_strerror.c ]
+	= [ FDirName $(HAIKU_TOP) src libs libfdt ] ;
