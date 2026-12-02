@@ -2026,9 +2026,10 @@ functions in D3. Each of them can be measured with `sleep_statistics`.
 G13G): milestones 0 to 3 of `state/agx-gpu-plan.md`. It serves Linux'
 asahi UAPI to Mesa's asahi driver, which renders OpenGL ES off screen on
 the GPU with the same pixels as Fedora's on this Mac ("Mesa on the GPU",
-below). **Nothing is shown on screen by the GPU yet** (milestone 4), and
-the system's OpenGL is still drawn by the CPU: the GPU's Mesa is a trial
-directory a program is started with. The kernel test of milestone 2
+below), and in windows: GLTeapot, GLInfo and other BGLView applications
+on the desktop ("On screen", below; milestone 4). The GPU's Mesa is a
+trial directory a program is started with, or with `APPLE_AGX_MESA` an
+EGL vendor in the full image that is used only where the device answers. The kernel test of milestone 2
 (`agx_tool replay`, a render Mesa built on Linux) is still there. The
 design, the routes and what was found are in the plan; the not obvious
 things in BOOT.md ("The GPU").
@@ -2328,7 +2329,8 @@ SPIRV-LLVM-Translator of the build server). The result,
 	cd /boot/home/agx-mesa
 	./run ./agxgl tri 1000                # agxtri's triangle, 1000 times
 	./run ./agxgl scene 300 1024 768      # textured, lit torus, depth, RTT, blending
-	HAIKU_AGX_DEVICE=none ./run ./agxgl scene 10 1024 768   # softpipe
+	HAIKU_AGX_DEVICE=softpipe ./run ./agxgl scene 10 1024 768   # this Mesa's softpipe
+	./run /boot/system/non-packaged/demos/GLTeapot   # in a window (next section)
 
 `agxgl` (`tools/apple-silicon/mesa/agxgl.c`) builds unchanged on Fedora
 (`gcc -O2 -ffp-contract=off -o agxgl agxgl.c /usr/lib64/libEGL.so.1
@@ -2389,15 +2391,118 @@ with Mesa 26.2.5 as the reference, air/OS with Mesa 25.3.6):**
   publishes no device; the system's OpenGL and the trial directory's
   both draw with softpipe.
 
+### On screen (milestone 4)
+
+**How.** BGLView (libglvnd's `libGL.so.1`) asks EGL for a desktop OpenGL
+context and a window surface; Haiku's EGL in this Mesa draws into a
+colour buffer on the GPU and, at every `eglSwapBuffers()`, reads it
+back through Gallium's `texture_map()` (the GPU copies it to linear
+memory) into a new `B_RGBA32` bitmap that the view draws: the ROCK 5's
+bitmap path (`haiku_present_texture`). Nothing of it is Apple's; the
+app_server copies the bitmap to the boot frame buffer as any other.
+
+**Which Mesa.** This Mesa is an EGL vendor of its own
+(`libEGL_asahi.so.0`). libglvnd asks the vendors in order for a display
+and takes the first that offers one; this one offers a display only
+where `/dev/graphics/apple_agx/0` answers `DRM_IOCTL_VERSION` (the
+driver on, its firmware running: not `start false`, not crashed), and
+otherwise none, without an error, so libglvnd goes on to the next
+vendor, the system's Mesa (softpipe). The trial directory's `run` lists
+its vendor first and then the system's vendor files; the full image
+with `APPLE_AGX_MESA` (`build.sh image`, `tools/apple-silicon/
+UserBuildConfig`) has `05_mesa_asahi.json` before the image's
+`10_mesa_panfrost.json`, so every program uses the GPU where the driver
+runs, with no trial directory. `HAIKU_AGX_DEVICE=none` leaves the GPU
+out, `HAIKU_AGX_DEVICE=softpipe` draws with this Mesa's own softpipe
+(for comparisons). The check is made once per process, at its first
+`eglGetDisplay()`: a device that goes away later is seen at the next
+start.
+
+`HAIKU_EGL_STATS=<s>` (this Mesa) prints, every `<s>` seconds, a window
+surface's frames per second and the mean time of `eglSwapBuffers()`, of
+its wait for the previous frame's fence, of the presentation and of the
+read back in it (`map`): the instrumented frame rate. The lab's tools
+in the trial directory:
+
+	./run /boot/system/non-packaged/demos/GLTeapot
+	./run ./GLInfo                       # (from airos-ci's arm64 inputs: apps/GLInfo)
+	./glbench.sh gpu 5 296x269 1024x768  # GLTeapot's rate per view size (hey resizes it)
+	./glbench.sh softpipe 5 296x269 1024x768
+	./glsoak.sh 60                       # an hour of GLTeapot and window churn
+	./wsswitch <n>                       # make workspace n the current one
+
+**What was seen (2026-12-03, M1 iMac natively from the SSD, full image
+of hwtest with `APPLE_AGX_MESA`, firmware 13.5.0):**
+
+- **GLInfo**: "Apple M1 (G13G B1)", "4.6 (Compatibility Profile) Mesa
+  25.3.6": desktop OpenGL 4.6 (and ES 3.2). With the driver off the same
+  binary, through the image's own libraries, shows "softpipe", "3.3
+  (Compatibility Profile) Mesa 25.3.6 (git-d8bd4afaf6)": the image's
+  Mesa, reached through libglvnd's next vendor.
+- **GLTeapot** in a window on the GPU, by the trial directory and by the
+  image's own files (the Deskbar's GLTeapot uses the GPU once the driver
+  is on). The picture: `run/agx/m4-glteapot-gpu.png` (three GLTeapots
+  and GLInfo, during the soak).
+- **Frame rate** (`glbench.sh`, frames per second of the application,
+  each a mean over 5 s; the view's size in pixels: the desktop is at
+  200 %, so the view is half the size it has on the panel and the
+  app_server scales it):
+
+  | view | GPU | swap / of it present / of it read back | softpipe (same Mesa) |
+  | --- | --- | --- | --- |
+  | 296x269 (GLTeapot's own) | 1,806 to 1,813 | 0.31 / 0.22 / 0.15 ms | 328 to 329 |
+  | 640x480 | 1,472 to 1,476 | 0.44 / 0.35 / 0.18 ms | 177 to 179 |
+  | 1024x768 | 954 to 958 | 0.77 / 0.67 / 0.27 ms | 88 |
+  | 1025x1000 (GLTeapot's largest) | 796 to 813 (once 480 to 575) | 0.95 / 0.84 / 0.28 ms | 60 to 66 |
+
+  The image's Mesa (softpipe) shows 332 on GLTeapot's own counter at
+  296x269. The GPU's frame is mostly the presentation: the read back
+  (the GPU's copy to linear memory, waited for) and the CPU's copy into
+  a new bitmap; the render itself is small. A bitmap filled again
+  instead of a new one each frame was tried: no faster. Three GLTeapots
+  at once: 1,425 to 1,580 each.
+- **Windows**: resized (`hey ... set Frame`: the benchmark's sizes and
+  the soak's 1,764 random ones up to 1000x850), minimised and restored, moved to another workspace and
+  back, several GLTeapots and GLInfo at once, closed and started again,
+  killed: each went on drawing or came back drawing. A window just
+  uncovered can show white for a moment before its next frame.
+- **Soak** (`glsoak.sh 60`): two GLTeapots for the whole hour (1,545 and
+  1,569 frames/s at 800x578 and 600x478 in the last minute, as in the
+  first) and 441 cycles of a third GLTeapot and GLInfo started, resized
+  four times, minimised, restored, sent through a workspace switch and
+  quit (88 of them killed with `kill -9`): 15.5 million jobs, no
+  firmware crash, fault or timeout, no apple_agx line in the syslog but
+  the kills' "closed" lines (1 job in flight each time). Everything
+  closed, the driver's counts were back where they were before: 1
+  client (the reader), 54 GPU objects, 11 UAT tables, 0 faults.
+  The system's used memory (`sysinfo -mem`) grows by about 0.3 MB a
+  cycle and stays after the windows close (the hour: 588 MB before, 673
+  after); ten minutes of the same churn on this Mesa's softpipe left the
+  same (+22 MB on the GPU, +25 MB on softpipe, 73 cycles each): not the
+  GPU's (kernel slabs, cached stacks, the app_server's client heaps).
+- **Failure path**: with the driver off (no settings file, the default)
+  there is no device, and with `start false` the device is published but
+  its firmware not started, so it answers no request (as after a crash:
+  every request but the statistics returns ENODEV): both times GLInfo
+  and GLTeapot, from the image's files and from the trial directory,
+  drew with the image's softpipe ("softpipe", "3.3 ... (git-d8bd4afaf6)",
+  323 frames/s on GLTeapot's counter). A crash while programs draw was
+  not provoked (`crash_test` crashes the firmware at its start).
+- Four restarts (`shutdown -r`) in the session came back; #270 not seen.
+
 ### Not done, and how
 
 1. **The firmware log channel** delivered no message in any boot, not
    with work either (1,000 renders, a timeout and its recovery): it is
    silent at its levels as Linux' is.
-2. **On screen** (milestone 4): the trial Mesa sets Haiku EGL's window
-   path to copy the colour buffer into the window's bitmap, as the ROCK
-   5 does, but no window was drawn: GLTeapot, BGLView, the system's
-   OpenGL and the image's Mesa are the next milestone's.
+2. **Presentation is a copy** (milestone 5): every frame is read back
+   and copied into a new bitmap, which the app_server copies again; at
+   the panel's size that is about 45 MB a copy. Zero-copy presentation
+   (rendering into an imported buffer that the app_server draws, or
+   the frame buffer's clip) is not done; nor is Summit's direct present
+   (`summit_haiku_present_*`, which the image's Mesa exports and this
+   one does not). A firmware crash while programs draw (not only before
+   they start) was not tried: their jobs fail with ENODEV.
 3. **User time stamps** (timer queries) are not written: their handles
    are ignored. A hard fault (`fault_control` 0), the GPU's recovery
    while a client's jobs are queued, and buffers that are not physically
