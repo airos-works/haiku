@@ -732,7 +732,9 @@ usage(void)
 		"       schedperf place threads [seconds]\n"
 		"       schedperf burst period_ms work_us frames [bg] [priority]\n"
 		"       schedperf wake [count] [bg]\n"
-		"       schedperf mode [lowlat|powersave]\n");
+		"       schedperf mode [lowlat|powersave]\n"
+		"       schedperf idlestats | idledetail | powerdown on|off\n"
+		"       schedperf minidle microseconds   (Apple deep WFI)\n");
 	exit(1);
 }
 
@@ -802,6 +804,36 @@ main(int argc, char** argv)
 				(unsigned long long)values[c * 3 + 2] / 1000);
 		}
 		printf("\n");
+	} else if (strcmp(test, "idledetail") == 0) {
+		// arm64: per core, powered down / ms down / wake-ups without an
+		// interrupt / registers lost (general purpose, FP); Apple deep WFI
+		uint64_t buffer[2 + 5 * MAX_CPUS];
+		status_t status = _kern_generic_syscall("arm64_idle", 3, buffer,
+			sizeof(buffer));
+		if (status != B_OK) {
+			printf("R idledetail none %s\n", strerror(status));
+			return 0;
+		}
+		uint32_t* header = (uint32_t*)buffer;
+		uint64_t* values = buffer + 2;
+		printf("R idledetail enabled=%u minidle=%lluus", header[1],
+			(unsigned long long)buffer[1]);
+		for (uint32_t c = 0; c < header[0]; c++) {
+			printf(" c%u=%llu/%llums/%llu/%llu/%llu", c,
+				(unsigned long long)values[c * 5],
+				(unsigned long long)values[c * 5 + 1] / 1000,
+				(unsigned long long)values[c * 5 + 2],
+				(unsigned long long)values[c * 5 + 3],
+				(unsigned long long)values[c * 5 + 4]);
+		}
+		printf("\n");
+	} else if (strcmp(test, "minidle") == 0) {
+		// minidle us: how long idle periods must be for Apple's deep WFI
+		uint64_t minIdle = argc > 2 ? strtoull(argv[2], NULL, 10) : 1000;
+		status_t status = _kern_generic_syscall("arm64_idle", 4, &minIdle,
+			sizeof(minIdle));
+		printf("R minidle %llu %s\n", (unsigned long long)minIdle,
+			strerror(status));
 	} else if (strcmp(test, "powerdown") == 0) {
 		// powerdown on|off: arm64 idle power-down, to compare
 		uint32_t enable = argc > 2 && strcmp(argv[2], "off") != 0;

@@ -22,6 +22,15 @@
 	core that takes device interrupts stays in WFI, as CPU 0 always does:
 	in power saving mode the scheduler packs the interrupts onto the core
 	that takes the small tasks, and the others still power down.
+
+	Apple Silicon has no PSCI and no idle states in its device tree. Its
+	cores power down in a "deep WFI" instead, which a register of the core
+	itself switches on (arm64_apple_deep_wfi()). That state keeps the system
+	registers, and the timer and the interrupt controller (AIC) still wake
+	the core, so no timer has to be due later and every core may take it,
+	CPU 0 and the ones that take device interrupts too. It costs some 10 us
+	to leave, so a core goes there only when its recent idle periods and the
+	time until its timer fires are long enough ("cpu_power_down_min_idle").
 */
 
 
@@ -39,9 +48,11 @@
 
 #include <new>
 #include <scheduler.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "arch_cpu_suspend.h"
+#include "arch_timer.h"
 
 
 extern void* gFDT;
@@ -55,6 +66,13 @@ uint32 arm64_psci_conduit();
 	// { uint64 powered down, uint64 refused, uint64 microseconds down }
 #define ARM64_IDLE_SET_ENABLED	2
 	// buffer: uint32 enable
+#define ARM64_IDLE_GET_DETAILS	3
+	// buffer: uint32 count, uint32 enabled, uint64 minimum idle (us), then
+	// count x { uint64 powered down, uint64 microseconds down, uint64 wake-ups
+	// without an interrupt, uint64 general purpose registers lost, uint64
+	// FP/SIMD registers lost }
+#define ARM64_IDLE_SET_MIN_IDLE	4
+	// buffer: uint64 microseconds
 
 #define ARM64_PSCI_SMC			1
 
@@ -66,6 +84,11 @@ struct idle_stats {
 	bigtime_t	averageIdle;
 	bigtime_t	downSince;
 		// while powered down: since when (for the statistics)
+	int64		spurious;
+	int64		lostRegisters;
+	int64		lostFPRegisters;
+		// Apple's deep WFI: wake-ups without an interrupt, and how often
+		// the core came back without its registers
 } __attribute__((aligned(64)));
 
 
@@ -79,6 +102,32 @@ static arm64_suspend_context* sContexts;
 static bool sUseSMC;
 static idle_stats* sStats;
 static int32 sCPUCount;
+static bool sApple;
+static bigtime_t sAppleMinIdle;
+static bool* sAppleChecked;
+
+
+// Apple's implementation defined registers that are read around the first
+// deep WFI of each core: m1n1 sets bits in HID5 on both kinds of core
+#define APL_CYC_OVRD		"S3_5_C15_C5_0"
+#define APL_HID5			"S3_0_C15_C5_0"
+
+static inline uint64
+read_apple_register_cyc_ovrd()
+{
+	uint64 value;
+	asm volatile("mrs %0, " APL_CYC_OVRD : "=r" (value));
+	return value;
+}
+
+
+static inline uint64
+read_apple_register_hid5()
+{
+	uint64 value;
+	asm volatile("mrs %0, " APL_HID5 : "=r" (value));
+	return value;
+}
 
 
 static inline void
@@ -202,6 +251,39 @@ idle_syscall(const char* subsystem, uint32 function, void* buffer,
 		sEnabled = sAvailable && enable != 0;
 		return B_OK;
 	}
+	if (function == ARM64_IDLE_SET_MIN_IDLE) {
+		uint64 minIdle;
+		if (bufferSize < sizeof(minIdle)
+			|| user_memcpy(&minIdle, buffer, sizeof(minIdle)) != B_OK) {
+			return B_BAD_ADDRESS;
+		}
+		if (!sApple)
+			return B_NOT_SUPPORTED;
+		sAppleMinIdle = (bigtime_t)min_c(minIdle, 1000000ULL);
+		return B_OK;
+	}
+	if (function == ARM64_IDLE_GET_DETAILS) {
+		size_t size = 16 + (size_t)sCPUCount * 40;
+		if (bufferSize < size)
+			return B_BAD_VALUE;
+		uint32 header[2] = { (uint32)sCPUCount, sEnabled ? 1u : 0u };
+		uint64 minIdle = sApple ? sAppleMinIdle : 2 * sMinResidency;
+		if (user_memcpy(buffer, header, sizeof(header)) != B_OK
+			|| user_memcpy((uint8*)buffer + 8, &minIdle, 8) != B_OK) {
+			return B_BAD_ADDRESS;
+		}
+		bigtime_t now = system_time();
+		for (int32 i = 0; i < sCPUCount; i++) {
+			bigtime_t since = atomic_get64(&sStats[i].downSince);
+			int64 values[5] = { sStats[i].poweredDown,
+				sStats[i].timeDown + (since != 0 ? now - since : 0),
+				sStats[i].spurious, sStats[i].lostRegisters,
+				sStats[i].lostFPRegisters };
+			if (user_memcpy((uint8*)buffer + 16 + i * 40, values, 40) != B_OK)
+				return B_BAD_ADDRESS;
+		}
+		return B_OK;
+	}
 	if (function != ARM64_IDLE_GET_STATS)
 		return B_BAD_VALUE;
 
@@ -223,6 +305,60 @@ idle_syscall(const char* subsystem, uint32 function, void* buffer,
 }
 
 
+/*!	Apple Silicon: the SoCs whose cores Linux' cpuidle-apple puts into deep
+	WFI. The M1 (t8103) is where it was tried.
+*/
+static bool
+is_apple_deep_wfi_soc()
+{
+	if (gFDT == NULL || fdt_check_header(gFDT) != 0
+		|| fdt_node_check_compatible(gFDT, 0, "apple,arm-platform") != 0) {
+		return false;
+	}
+
+	static const char* const kSoCs[] = { "apple,t8103", "apple,t8112",
+		"apple,t6000", "apple,t6001", "apple,t6002", "apple,t6020",
+		"apple,t6021", "apple,t6022" };
+	for (size_t i = 0; i < B_COUNT_OF(kSoCs); i++) {
+		if (fdt_node_check_compatible(gFDT, 0, kSoCs[i]) == 0)
+			return true;
+	}
+	return false;
+}
+
+
+static void
+apple_idle_init(void* settings)
+{
+	bool el2 = (READ_SPECIALREG(CurrentEL) >> 2) == 2;
+	bool wanted = get_driver_boolean_parameter(settings, "cpu_power_down",
+		true, true);
+	const char* minIdle = get_driver_parameter(settings,
+		"cpu_power_down_min_idle", NULL, NULL);
+	sAppleMinIdle = minIdle != NULL ? strtoul(minIdle, NULL, 10) : 1000;
+	if (sAppleMinIdle > 1000000)
+		sAppleMinIdle = 1000000;
+
+	sAppleChecked = new(std::nothrow) bool[sCPUCount];
+	if (sAppleChecked == NULL)
+		return;
+	memset(sAppleChecked, 0, sizeof(bool) * sCPUCount);
+
+	sApple = true;
+	sAvailable = true;
+	register_generic_syscall(ARM64_IDLE_SYSCALLS, idle_syscall, 1, 0);
+
+	if (!wanted) {
+		dprintf("arm64 idle: Apple deep WFI off (kernel settings)\n");
+		return;
+	}
+	sEnabled = true;
+	dprintf("arm64 idle: idle cores power down (Apple deep WFI) after idle "
+		"periods of %" B_PRId64 " us, %s\n", sAppleMinIdle,
+		el2 ? "EL2" : "EL1, a guest");
+}
+
+
 void
 arm64_cpu_idle_init()
 {
@@ -231,6 +367,13 @@ arm64_cpu_idle_init()
 	if (sStats == NULL)
 		return;
 	memset(sStats, 0, sizeof(idle_stats) * sCPUCount);
+
+	if (is_apple_deep_wfi_soc()) {
+		void* settings = load_driver_settings("kernel");
+		apple_idle_init(settings);
+		unload_driver_settings(settings);
+		return;
+	}
 
 	// On by default only where it was tried (RK3588: ROCK 5); elsewhere
 	// "cpu_power_down true" in the kernel settings turns it on, and
@@ -308,10 +451,76 @@ arm64_cpu_idle_init()
 }
 
 
+/*!	The first deep WFI of a core: what it kept. */
+static void
+apple_check_first(int32 cpu, uint64 result, uint64 hid5, uint64 cycOverride)
+{
+	sAppleChecked[cpu] = true;
+	if ((READ_SPECIALREG(CurrentEL) >> 2) != 2) {
+		dprintf("arm64 idle: CPU %" B_PRId32 ": first deep WFI: general "
+			"purpose registers %s, FP/SIMD registers %s\n", cpu,
+			(result & (1ULL << 32)) != 0 ? "lost" : "kept",
+			(result & (1ULL << 33)) != 0 ? "lost" : "kept");
+		return;
+	}
+	uint64 hid5After = read_apple_register_hid5();
+	uint64 cycOverrideAfter = read_apple_register_cyc_ovrd();
+	dprintf("arm64 idle: CPU %" B_PRId32 ": first deep WFI: general purpose "
+		"registers %s, FP/SIMD registers %s; HID5 %#" B_PRIx64 " %s, "
+		"CYC_OVRD %#" B_PRIx64 " %s\n", cpu,
+		(result & (1ULL << 32)) != 0 ? "lost" : "kept",
+		(result & (1ULL << 33)) != 0 ? "lost" : "kept",
+		hid5, hid5 == hid5After ? "kept" : "CHANGED",
+		cycOverride, cycOverride == cycOverrideAfter ? "kept" : "CHANGED");
+}
+
+
+static void
+apple_idle(int32 cpu)
+{
+	idle_stats& stats = sStats[cpu];
+
+	cpu_status state = disable_interrupts();
+	bigtime_t start = system_time();
+	if (stats.averageIdle >= sAppleMinIdle
+		&& arm64_timer_time_left() >= sAppleMinIdle) {
+		bool check = !sAppleChecked[cpu];
+		uint64 hid5 = 0, cycOverride = 0;
+		if (check && (READ_SPECIALREG(CurrentEL) >> 2) == 2) {
+			hid5 = read_apple_register_hid5();
+			cycOverride = read_apple_register_cyc_ovrd();
+		}
+
+		atomic_set64(&stats.downSince, start);
+		uint64 result = arm64_apple_deep_wfi();
+		atomic_set64(&stats.downSince, 0);
+
+		stats.poweredDown++;
+		stats.timeDown += system_time() - start;
+		stats.spurious += (uint32)result;
+		if ((result & (1ULL << 32)) != 0)
+			stats.lostRegisters++;
+		if ((result & (1ULL << 33)) != 0)
+			stats.lostFPRegisters++;
+		if (check)
+			apple_check_first(cpu, result, hid5, cycOverride);
+	} else
+		arm64_wfi();
+	restore_interrupts(state);
+
+	bigtime_t idle = system_time() - start;
+	stats.averageIdle = (stats.averageIdle + idle) / 2;
+}
+
+
 extern "C" void
 arm64_cpu_idle()
 {
 	int32 cpu = smp_get_current_cpu();
+	if (sApple && sEnabled) {
+		apple_idle(cpu);
+		return;
+	}
 	if (!sEnabled || cpu == 0 || !gCPU[cpu].irqs.IsEmpty()) {
 		// (read without the CPU's irqs_lock: an interrupt routed here just
 		// after this look still wakes the core, a little later)
