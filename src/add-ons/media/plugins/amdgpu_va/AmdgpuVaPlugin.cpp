@@ -140,6 +140,19 @@ choose_vaapi(AVCodecContext*, const enum AVPixelFormat* formats)
 }
 
 
+/*!	Packets or pictures the GPU may refuse in a row before the decoder gives
+	up and the caller decodes in software: a damaged file, or pictures that
+	refer to ones the stream does not have ("Could not find ref with POC",
+	which Intel's iHD answers with an internal decoding error), cost the
+	pictures up to the next random access point, as libavcodec's own error
+	concealment would show them damaged, instead of the whole film's
+	hardware decoding. On the X12 Detachable's share such runs were 60 to 104
+	pictures long, and a picture can fail twice (its packet, then reading
+	it). airTime gives up on an add-on itself after 150 packets without a
+	picture. */
+static const int32 kMaxErrors = 300;
+
+
 class VaDecoder : public Decoder {
 public:
 								VaDecoder(VaCodec codec);
@@ -198,6 +211,7 @@ private:
 			VAImage				fImage;		// read into, kept for the stream
 			bool				fHaveImage;
 			bool				fHaveFrame;
+			int32				fErrors;	// in a row, see kMaxErrors
 			HevcFrame			fPixels;
 };
 
@@ -227,7 +241,8 @@ VaDecoder::VaDecoder(VaCodec codec)
 	fFrame(NULL),
 	fDisplay(NULL),
 	fHaveImage(false),
-	fHaveFrame(false)
+	fHaveFrame(false),
+	fErrors(0)
 {
 }
 
@@ -377,6 +392,7 @@ VaDecoder::Setup(media_format* input, const void* info, size_t size)
 	fHalf = fScaleFailed = false;
 	fRowBytes = 0;
 	fEnded = fDrained = false;
+	fErrors = 0;
 	fStatus = B_OK;
 	return B_OK;
 }
@@ -454,6 +470,7 @@ VaDecoder::SeekedTo(int64 frame, bigtime_t time)
 	avcodec_flush_buffers(fContext);
 	fHaveFrame = false;
 	fEnded = fDrained = false;
+	fErrors = 0;
 	return B_OK;
 }
 
@@ -469,8 +486,11 @@ VaDecoder::_Receive()
 		fDrained = true;
 		return B_OK;
 	}
-	if (result < 0)
-		return _Fail(B_ERROR, "decoding failed");
+	if (result < 0) {
+		if (++fErrors > kMaxErrors)
+			return _Fail(B_ERROR, "decoding failed");
+		return B_OK;
+	}
 	if (fFrame->format != AV_PIX_FMT_VAAPI) {
 		av_frame_unref(fFrame);
 		return _Fail(B_NOT_SUPPORTED, "not decoded by the GPU");
@@ -937,8 +957,15 @@ VaDecoder::Decode(void* buffer, int64* count, media_header* header,
 			bool skip = info != NULL && info->time_to_decode < 0
 				&& info->time_to_decode != INT64_MIN
 				&& time < -info->time_to_decode;
-			if (!skip && !_Convert(fFrame, (uint8*)buffer))
-				return _Fail(B_NOT_SUPPORTED, "cannot convert the picture");
+			if (!skip && !_Convert(fFrame, (uint8*)buffer)) {
+				// (a picture the GPU failed to decode cannot be read)
+				av_frame_unref(fFrame);
+				fHaveFrame = false;
+				if (++fErrors > kMaxErrors)
+					return _Fail(B_NOT_SUPPORTED, "cannot convert the picture");
+				continue;
+			}
+			fErrors = 0;
 			memset(header, 0, sizeof(*header));
 			header->type = B_MEDIA_RAW_VIDEO;
 			header->start_time = time;
@@ -993,8 +1020,10 @@ VaDecoder::Decode(void* buffer, int64* count, media_header* header,
 		fPacket->pts = input.start_time;
 		fPacket->dts = AV_NOPTS_VALUE;
 		int result = avcodec_send_packet(fContext, fPacket);
-		if (result < 0 && result != AVERROR(EAGAIN))
+		if (result < 0 && result != AVERROR(EAGAIN)
+			&& ++fErrors > kMaxErrors) {
 			return _Fail(B_BAD_DATA, "the decoder refused a packet");
+		}
 	}
 }
 
