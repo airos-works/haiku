@@ -106,21 +106,22 @@ check() {
 		count=$((count + 1))
 	done < "$work/vendorfw/expected.txt"
 	local found
-	found=$(find "$out/wifi" "$out/bluetooth" "$out/aop" -type f | wc -l)
+	found=$(find "$out/wifi" "$out/bluetooth" "$out/aop" "$out/isp" -type f \
+		2>/dev/null | wc -l)
 	[ "$found" = "$count" ] || {
 		echo "FAILED: $found files installed, $count expected"
 		find "$out" -type f
 		exit 1
 	}
 	[ ! -e "$out/wifi/.import" ] && [ ! -e "$out/bluetooth/.import" ] \
-		&& [ ! -e "$out/aop/.import" ]
+		&& [ ! -e "$out/aop/.import" ] && [ ! -e "$out/isp/.import" ]
 }
 
 run() {
 	local out=$1
 	shift
 	"$work/import" --wifi "$out/wifi" --bluetooth "$out/bluetooth" \
-		--aop "$out/aop" --stamp "$out/stamp" "$@"
+		--aop "$out/aop" --isp "$out/isp" --stamp "$out/stamp" "$@"
 }
 
 status=0
@@ -141,21 +142,34 @@ for layout in "512 32 300" "4096 32 300" "512 16 64" "4096 16 300" \
 	check "$out"
 
 	# again: nothing to do, nothing touched
-	touch -d '2001-01-01' "$out"/wifi/* "$out"/bluetooth/* "$out"/aop/*
+	touch -d '2001-01-01' "$out"/wifi/* "$out"/bluetooth/* "$out"/aop/* \
+		"$out"/isp/*
 	run "$out" --fdt "$work/mac.dtb" --disk "$disk" -v > "$out.log2"
 	grep -q "nothing to do" "$out.log2"
-	[ -z "$(find "$out/wifi" "$out/bluetooth" "$out/aop" -type f \
+	[ -z "$(find "$out/wifi" "$out/bluetooth" "$out/aop" "$out/isp" -type f \
 		-newermt '2002-01-01')" ]
 
 	# a stamp of version 1 (before the light sensor's calibration): done
 	# again, the calibration with it
 	rm "$out/aop/aop-als-cal.bin"
-	sed -i 's/^apple_firmware_import 2$/apple_firmware_import 1/' "$out/stamp"
+	sed -i 's/^apple_firmware_import [0-9]*$/apple_firmware_import 1/' \
+		"$out/stamp"
 	grep -v aop-als-cal "$out/stamp" > "$out/stamp1" && mv "$out/stamp1" \
 		"$out/stamp"
 	run "$out" --fdt "$work/mac.dtb" --disk "$disk" -v > "$out.log5"
 	grep -q "and the light sensor's calibration" "$out.log5" \
 		|| grep -q "aop-als-cal.bin" "$out.log5"
+	check "$out"
+
+	# a stamp of version 2 (before the camera's calibration files): done
+	# again, the camera's files with it
+	rm -r "$out/isp"
+	sed -i 's/^apple_firmware_import [0-9]*$/apple_firmware_import 2/' \
+		"$out/stamp"
+	grep -v '/isp_' "$out/stamp" > "$out/stamp1" && mv "$out/stamp1" \
+		"$out/stamp"
+	run "$out" --fdt "$work/mac.dtb" --disk "$disk" -v > "$out.log6"
+	grep -q "2 camera calibration files" "$out.log6"
 	check "$out"
 
 	# a file went missing: imported again, and the driver, which has its

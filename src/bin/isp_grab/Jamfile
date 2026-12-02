@@ -1,0 +1,9 @@
+SubDir HAIKU_TOP src bin isp_grab ;
+
+UsePrivateHeaders drivers ;
+
+# The test of the Apple Silicon camera driver (apple_isp): statistics of the
+# frames, no picture unless asked for.
+Application <bin>isp_grab :
+	isp_grab.cpp
+;

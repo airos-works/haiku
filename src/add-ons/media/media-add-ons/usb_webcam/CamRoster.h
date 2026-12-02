@@ -20,6 +20,8 @@ public:
 	virtual				~CamRoster();
 	virtual status_t	DeviceAdded(BUSBDevice* _device);
 	virtual void		DeviceRemoved(BUSBDevice* _device);
+			// the cameras that are not on USB
+			void		AddPlatformCameras();
 
 			uint32		CountCameras();
 			bool		Lock();

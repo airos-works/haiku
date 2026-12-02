@@ -19,9 +19,9 @@
 
 static const uint64_t kMaxFileSize = 64 * 1024 * 1024;
 static const char* const kStagingName = ".import";
-static const char* const kStampHeader = "apple_firmware_import 2";
-	// 2: with the light sensor's calibration (an import of version 1 left
-	// it out, and is done again)
+static const char* const kStampHeader = "apple_firmware_import 3";
+	// 2: with the light sensor's calibration, 3: with the camera's (an
+	// import of an earlier version left them out, and is done again)
 static const char* const kAOPCalibrationName = "apple/aop-als-cal.bin";
 
 
@@ -48,6 +48,13 @@ firmware_kind(const std::string& name,
 	if (name == kAOPCalibrationName) {
 		_fileName = name.substr(name.find('/') + 1);
 		return kAOPCalibration;
+	}
+	if (starts_with(name, "apple/isp_") && ends_with(name, ".dat")) {
+		std::string fileName = name.substr(6);
+		if (fileName.find('/') != std::string::npos)
+			return kNoFirmware;
+		_fileName = fileName;
+		return kISPCalibration;
 	}
 	if (!starts_with(name, "brcm/"))
 		return kNoFirmware;
@@ -203,7 +210,9 @@ import_firmware(const FirmwareArchive& archive, ByteReader& reader,
 			|| (item.kind == kBluetoothFirmware
 				&& options.bluetoothDirectory.empty())
 			|| (item.kind == kAOPCalibration
-				&& options.aopDirectory.empty())) {
+				&& options.aopDirectory.empty())
+			|| (item.kind == kISPCalibration
+				&& options.ispDirectory.empty())) {
 			continue;
 		}
 
@@ -225,10 +234,10 @@ import_firmware(const FirmwareArchive& archive, ByteReader& reader,
 
 	const std::string directories[FIRMWARE_KIND_COUNT] = {
 		options.wifiDirectory, options.bluetoothDirectory,
-		options.aopDirectory
+		options.aopDirectory, options.ispDirectory
 	};
-	const FirmwareKind kinds[FIRMWARE_KIND_COUNT]
-		= { kWifiFirmware, kBluetoothFirmware, kAOPCalibration };
+	const FirmwareKind kinds[FIRMWARE_KIND_COUNT] = { kWifiFirmware,
+		kBluetoothFirmware, kAOPCalibration, kISPCalibration };
 	struct Counter {
 		static void Count(ImportResult& result, FirmwareKind kind)
 		{
@@ -236,8 +245,10 @@ import_firmware(const FirmwareArchive& archive, ByteReader& reader,
 				result.wifiFiles++;
 			else if (kind == kBluetoothFirmware)
 				result.bluetoothFiles++;
-			else
+			else if (kind == kAOPCalibration)
 				result.aopFiles++;
+			else
+				result.ispFiles++;
 		}
 	};
 

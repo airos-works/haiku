@@ -747,6 +747,13 @@ CamDeviceAddon::Instantiate(CamRoster &roster, BUSBDevice *from)
 }
 
 
+CamDevice*
+CamDeviceAddon::InstantiatePlatform(CamRoster &roster)
+{
+	return NULL;
+}
+
+
 void
 CamDeviceAddon::SetSupportedDevices(const usb_webcam_support_descriptor *devs)
 {

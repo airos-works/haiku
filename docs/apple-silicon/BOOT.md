@@ -453,3 +453,39 @@ Mac showed (2026-12-02):
   answers 0, and sends nothing (m1n1's CT720 answered the calibration
   with 0xe00002bc instead). The plan expected uncalibrated readings.
   The sensor name comes as a "string" reply (subtype 0x8a): "Redbird".
+
+### The image signal processor (camera)
+
+- **Not RTKit.** The ISP's firmware (13.5: "RTKit 2062.141.1", release
+  47.608b) is loaded by Apple's boot loader and waits; its CPU starts at
+  the physical address in its RVBAR (0x800b0c000, the code's own place,
+  reached through the coprocessor's DRAM window, not the DART). Three
+  handshakes in eight "GPIO" words follow: the firmware posts 0x8042006
+  with its channel count, where its boot arguments go and how much heap it
+  wants (35 MiB); the host answers with the arguments' address and
+  0xf7fbdff9; the firmware names its channel table; the host posts
+  0x8042006 and waits for 0. Then rings of 64-byte messages, a doorbell
+  bit per ring, one interrupt for all (AIC 246).
+- **Without the DART's address filter the firmware never answers.** m1n1
+  sets up the ISP DART's DAPF from the ADT at every kernel boot; from
+  m1n1's proxy (no kernel boot) the coprocessor ran into status 0x28 with
+  no DART fault and no first handshake, until the filter was written (by
+  m1n1's own `dapf_init_all()` or the ADT's `filter-data-instance-0`).
+  The fabric and power writes of m1n1's Python ISP model were not needed.
+- **Three DARTs, one address space from 0.** The firmware's code and data
+  sit at device addresses 0 to 0xe54000, m1n1's heap for it up to
+  0x1000000 (the device tree's `iommu-addresses`), and everything the host
+  gives it comes after. Two of the three DARTs cannot bypass; all three
+  get the same table.
+- **The firmware asks for a lot.** 143 MiB at 1080p (its heap, temporal
+  filter, pyramids, twelve 4 MiB raw buffers, statistics), much of it in
+  pieces of up to 1 MiB, which the DART maps as one run.
+- **Power domains with "force" flags.** Three of the ISP's 14 domains are
+  marked `apple,force-disable`/`apple,force-reset`: before they are gated
+  their device is disabled and held in reset, as Linux' pmgr driver does
+  (dual-licensed, used under MIT). A coprocessor that was left running
+  does not stop at its own reset; switching the domains off does.
+- **The calibration file is padded**: the firmware gets it without its
+  trailing zero words (13996 of 14016 bytes), the length Linux sends too.
+- **The rate is the auto exposure's** (15 to 30 frames a second are asked
+  for): 30 in daylight, 24 at dusk, Linux the same.

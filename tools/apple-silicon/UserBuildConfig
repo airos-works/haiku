@@ -229,6 +229,18 @@ rule UserBuildConfigRulePreImage
 			AddFilesToHaikuImage home config non-packaged bin
 				: <bin>hmulti_record ;
 		}
+		# The built-in camera (apple_isp; on by default since 2026-12-02,
+		# the file adds nothing but a place for "trace true") and the
+		# driver test that streams it.
+		if $(APPLE_LAB_CAMERA) = 1 {
+			local cameraSettings = <apple-lab>apple_isp.settings ;
+			SEARCH on $(cameraSettings)
+				= [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+			AddFilesToHaikuImage home config settings kernel drivers
+				: $(cameraSettings) : apple_isp ;
+			AddFilesToHaikuImage home config non-packaged bin
+				: <bin>isp_grab ;
+		}
 		# A lab's own "xhci" settings (SuperSpeed on a port: apple_usb3 ...,
 		# docs/apple-silicon/LAB.md), outside the tree: in the image and in
 		# the boot archive (AppleBootImage), whose loader reads the settings

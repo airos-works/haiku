@@ -36,7 +36,9 @@ published Asahi and Linux code may be a reference for this downstream work:
 Linux' Bluetooth driver for these chips (`hci_bcm4377.c`, "GPL-2.0-only OR
 MIT", used under MIT), which is the only description of that protocol, and
 the Asahi installer's firmware packaging code (MIT) for the layout of the
-vendor firmware archive. Since 2026-12-02 also Linux' `macsmc.c` and
+vendor firmware archive. m1n1 is used as our fork's `airos` branch has it:
+every file there is MIT. Upstream m1n1 was relicensed to GPL-2.0 on
+2026-09-30 (commit ce2b8a43); nothing from after that is used. Since 2026-12-02 also Linux' `macsmc.c` and
 `macsmc-input.c` (both "GPL-2.0-only OR MIT", used under MIT) for the
 system management controller's notifications. The headphone codec's
 driver is written from the CS42L42 data sheet and m1n1's recording
@@ -167,8 +169,10 @@ there is in [STATUS.md](STATUS.md).
 | The always-on processor (AOP): a module shared by its services; the built-in microphones (its audio service and DMA) and the ambient light sensor | `src/add-ons/kernel/generic/apple_aop/` (`drivers/common/apple/apple_aop_module.h`); the drivers that publish them: `src/add-ons/kernel/drivers/audio/apple_aop/`, `.../drivers/sensor/apple_aop_als/` |
 | AFK rings and EPIC on RTKit endpoints | `src/add-ons/kernel/drivers/common/apple/apple_afk.cpp` |
 | Backlight of the built-in panel (display coprocessor, IOMFB; off by default) | `src/add-ons/kernel/drivers/graphics/apple_dcp/`, `headers/private/graphics/common/panel_control.h`, `src/add-ons/accelerants/framebuffer/panel.cpp`; DARTs adopted from the boot loader: `apple_dart.cpp` (`AdoptStream()`) |
+| Built-in camera: the image signal processor (ISP), its firmware's channels and commands; frames as NV12 | `src/add-ons/kernel/drivers/video/apple_isp/` (`headers/private/drivers/apple_isp.h`; test: `src/bin/isp_grab`); DARTs sharing one table, scattered mappings: `apple_dart.cpp` (`MirrorStream()`, `MapPages()`); power domains switched off again: `apple_soc.cpp` (`apple_pmgr_power_off_index()`) |
+| The camera in the Media Kit ("Built-in camera") | `src/add-ons/media/media-add-ons/usb_webcam/addons/apple_isp/`, `CamRoster::AddPlatformCameras()` |
 | Wi-Fi (BCM4378), Ethernet (BCM57762) | `src/add-ons/kernel/drivers/network/wlan/broadcomfmac/`, `.../ether/broadcom570x/` |
-| Wi-Fi and Bluetooth firmware, the light sensor's calibration, from the Mac's EFI system partition | `src/bin/apple_firmware_import/` (host test: `test/run.sh`), `data/launch/system` |
+| Wi-Fi and Bluetooth firmware, the light sensor's and the camera's calibration, from the Mac's EFI system partition | `src/bin/apple_firmware_import/` (host test: `test/run.sh`), `data/launch/system` |
 | Bluetooth (BCM4378's second function; not yet run) | `src/add-ons/kernel/drivers/bluetooth/pcie/bcm4377/` |
 | Serial port for user land, lab shell, lab network overlay | `src/add-ons/kernel/drivers/misc/debug_serial.cpp`, `tools/apple-silicon/` |
 | Image profiles (`minimum-apple`, `apple-airos`), QEMU check | `tools/apple-silicon/UserBuildConfig`, `tools/apple-silicon/qemu-image-test.sh`, `tools/airos/ci/UserBuildConfig` |

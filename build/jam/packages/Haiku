@@ -279,8 +279,12 @@ if $(TARGET_ARCH) = arm64 {
 		sunxi_gpio
 		sunxi_ve
 		;
-	# the SC8280XP's video codec (Dragon Q8B) for the qcom_video add-on
+	# the SC8280XP's video codec (Dragon Q8B) for the qcom_video add-on;
+	# the built-in camera of Apple Silicon Macs (the image signal processor,
+	# /dev/video/apple_isp/0); "enable false" in its settings file
+	# "apple_isp" switches it off (docs/apple-silicon/LAB.md)
 	AddDriversToPackage video :
+		apple_isp
 		qcom_iris
 		;
 	# the SoC temperature, in the thermal drivers' format: from the Pi's
