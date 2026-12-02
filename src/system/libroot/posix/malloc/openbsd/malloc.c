@@ -74,7 +74,15 @@
 #else
 #define MALLOC_INITIAL_REGIONS	(MALLOC_PAGESIZE / sizeof(struct region_info))
 #endif
+#ifdef __HAIKU__
+/* How many freed regions of 1 to 8 pages each pool keeps for reuse, per size
+ * (half as many of 9 to 16 pages, and so on), and how many bigger ones. Their
+ * pages stay resident: with 64, a team that had freed its memory kept tens of
+ * MiB of it (#252). */
+#define MALLOC_DEFAULT_CACHE	8
+#else
 #define MALLOC_DEFAULT_CACHE	64
+#endif
 #define MALLOC_CHUNK_LISTS	4
 #define CHUNK_CHECK_LENGTH	32
 

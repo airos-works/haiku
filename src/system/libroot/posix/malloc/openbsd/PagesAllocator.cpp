@@ -31,8 +31,13 @@ static const size_t kLargestUsefulChunk = 512 * kPageSize;
  * space left, so using a large value here should not hurt.) */
 static const size_t kReserveAddressSpace = 1 * 1024 * 1024 * 1024;
 
-/*! Cache up to this many percentage points of free memory (compared to used.) */
-static const size_t kFreePercentage = 25;
+/*! Cache up to this many percentage points of free memory (compared to used.)
+ * The pages of free memory don't stay resident (see kFreeResidentDivisor): it
+ * keeps the address space, and spares unmapping it and mapping it again when
+ * the pools give memory back and take it again soon after. (With 25, a malloc
+ * stress test ran a quarter to a third slower once the pools kept fewer free
+ * pages themselves.) */
+static const size_t kFreePercentage = 100;
 
 /*! Always forbid more free memory than this, even if it's below kFreePercentage. */
 static const size_t kFreeMaximum = 128 * 1024 * 1024;
