@@ -1,6 +1,7 @@
-# Lab image for Apple Silicon (APPLE_LAB_AGX = 1): switches on the GPU
-# driver (apple_agx), which starts the GPU's firmware at boot: no rendering
-# yet (docs/apple-silicon/LAB.md, "The GPU"). Off without this file.
+# Lab image for Apple Silicon (APPLE_LAB_AGX = 1): the GPU driver
+# (apple_agx), which starts the GPU's firmware at boot, with every firmware
+# message logged (docs/apple-silicon/LAB.md, "The GPU"). The driver is on
+# without this file too; "enable false" switches it off.
 enable true
 # false: only the read-only probe (ID registers, blobs compared with m1n1's)
 #start false
