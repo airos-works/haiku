@@ -115,6 +115,14 @@ test_names()
 	CHECK(firmware_kind("apple/aop-als-cal.bin.old", boards, file)
 		== kNoFirmware);
 	CHECK(firmware_kind("aop-als-cal.bin", boards, file) == kNoFirmware);
+	CHECK(firmware_kind("apple/isp_8720_01XX.dat", boards, file)
+		== kISPCalibration);
+	CHECK(file == "isp_8720_01XX.dat");
+	CHECK(firmware_kind("apple/isp_8720_01XX.dat.old", boards, file)
+		== kNoFirmware);
+	CHECK(firmware_kind("apple/sub/isp_8720_01XX.dat", boards, file)
+		== kNoFirmware);
+	CHECK(firmware_kind("isp_8720_01XX.dat", boards, file) == kNoFirmware);
 	CHECK(firmware_kind("brcmfmac4378b1-pcie.apple,santorini.bin", boards,
 		file) == kNoFirmware);
 	CHECK(firmware_kind("brcm/sub/brcmfmac4378b1-pcie.apple,santorini.bin",
