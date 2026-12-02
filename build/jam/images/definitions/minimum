@@ -388,6 +388,7 @@ SYSTEM_ADD_ONS_DRIVERS_POWER = [ FFilterByBuildFeatures
 		acpi_thermal
 		acpi_video
 		amd_thermal
+		intel_hid
 		pch_thermal
 	}@ # x86,x86_64
 	# Apple Silicon Macs' USB Type-C port controllers. Not yet run on

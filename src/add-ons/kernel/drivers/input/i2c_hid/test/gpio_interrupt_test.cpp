@@ -125,6 +125,9 @@ extern "C" status_t acquire_sem_etc(sem_id id, int32 count, uint32, bigtime_t)
 static int sTrigger = 0, sPolarity = 0, sConfiguredIrq = -1;
 void arch_int_configure_io_interrupt(int32 irq, int trigger, int polarity)
 { sConfiguredIrq = irq; sTrigger = trigger; sPolarity = polarity; }
+static std::map<int32, bool> sIrqEnabled;
+void arch_int_enable_io_interrupt(int32 irq) { sIrqEnabled[irq] = true; }
+void arch_int_disable_io_interrupt(int32 irq) { sIrqEnabled[irq] = false; }
 
 void mutex_lock(mutex* m)
 {
@@ -652,6 +655,75 @@ static void test_gemini_lake_yoga11e()
 }
 #endif
 
+// --- a plain interrupt (no GpioInt): the X12 Detachable's touch panel -----
+
+static void test_apic_x12()
+{
+	printf("\n== plain interrupt (ThinkPad X12 Detachable touch panel)\n");
+	sDevices.clear();
+	FakeDevice panel = {};
+	panel.hid = "WACF2200";
+	panel.irq = 0x2e;
+	panel.level = true;
+	panel.low = true;
+	sDevices["\\_SB.PC00.I2C1.TPL1"] = panel;
+	acpi_handle handle;
+	fake_get_handle(NULL, "\\_SB.PC00.I2C1.TPL1", &handle);
+
+	sConfiguredIrq = -1;
+	size_t handlersBefore = sHandlers.size();
+	GpioInterrupt* interrupt = NULL;
+	status_t status = GpioInterrupt::Create(&sACPI, handle, &interrupt);
+	CHECK(status == B_OK && interrupt != NULL, "created from the Interrupt resource");
+	if (interrupt == NULL)
+		return;
+	CHECK(interrupt->CanInterrupt(), "can interrupt");
+	CHECK(sConfiguredIrq == 0x2e && sTrigger == B_LEVEL_TRIGGERED
+		&& sPolarity == B_LOW_ACTIVE_POLARITY, "line configured level, active low");
+	CHECK(sHandlers.size() == handlersBefore + 1, "handler installed");
+	GpioInterrupt* twice = NULL;
+	CHECK(GpioInterrupt::Create(&sACPI, handle, &twice) == B_BUSY && twice == NULL,
+		"the same device found again: B_BUSY");
+	CHECK(strcmp(interrupt->ControllerName(), "APIC") == 0 && interrupt->Pin() == 0x2e,
+		"named APIC, pin = interrupt");
+
+	CHECK(!interrupt->Asserted(), "not asserted before it fired");
+	CHECK(interrupt->Wait(1000) == B_TIMED_OUT, "Wait() times out without an interrupt");
+	CHECK(sIrqEnabled[0x2e], "Wait() unmasks the line");
+
+	int32 result = raise_irq(0x2e);
+	CHECK(result == B_INVOKE_SCHEDULER, "handler claims the interrupt");
+	CHECK(!sIrqEnabled[0x2e], "a level triggered line is masked until the report is read");
+	CHECK(interrupt->Asserted(), "asserted after it fired");
+	CHECK(!interrupt->Asserted(), "asked again: no longer (it was read)");
+	CHECK(interrupt->Wait(1000) == B_OK, "Wait() returns for the interrupt that came");
+	CHECK(sIrqEnabled[0x2e], "and unmasked the line again");
+
+	interrupt->Mask();
+	CHECK(!sIrqEnabled[0x2e], "Mask() masks");
+	sConfiguredIrq = -1;
+	interrupt->Configure();
+	CHECK(sConfiguredIrq == 0x2e, "Configure() (after a resume) sets the line up again");
+
+	delete interrupt;
+	CHECK(sHandlers.size() == handlersBefore, "handler removed");
+	interrupt = NULL;
+	CHECK(GpioInterrupt::Create(&sACPI, handle, &interrupt) == B_OK,
+		"free again once deleted");
+	delete interrupt;
+
+	// no GpioInt and no interrupt at all: nothing to use
+	FakeDevice none = {};
+	none.hid = "PNP0C50";
+	none.irq = -1;
+	sDevices["\\_SB.PC00.I2C0.TPD0"] = none;
+	fake_get_handle(NULL, "\\_SB.PC00.I2C0.TPD0", &handle);
+	interrupt = NULL;
+	CHECK(GpioInterrupt::Create(&sACPI, handle, &interrupt) == B_ENTRY_NOT_FOUND
+		&& interrupt == NULL, "no interrupt resource: B_ENTRY_NOT_FOUND");
+}
+
+
 int main()
 {
 	test_amd();
@@ -662,6 +734,7 @@ int main()
 	test_apollo_lake_e403na();
 	test_gemini_lake_ideapad();
 	test_gemini_lake_yoga11e();
+	test_apic_x12();
 #endif
 	printf("\n%d failure%s\n", sFailures, sFailures == 1 ? "" : "s");
 	return sFailures != 0;

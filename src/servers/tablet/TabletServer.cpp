@@ -6,15 +6,18 @@
 
 /*!	tablet_server: what the desktop does as a 2-in-1 laptop is folded.
 
-	It follows the hinge (/dev/sensor/hinge/0, see <accelerometer.h>) and,
-	as the Screen preferences say (<TabletModeSettings.h>):
+	It follows the hinge (/dev/sensor/hinge/0, see <accelerometer.h>), or on
+	a 2-in-1 without one the firmware's tablet mode switch
+	(/dev/sensor/tablet_switch/0: the keyboard of a detachable taken off),
+	and, as the Screen preferences say (<TabletModeSettings.h>):
 
 	- turns the built-in panel's picture the right way up: folded into a tent
 	  the panel is upside down, and a tablet is the right way up only when it
 	  is held with the hinge at the bottom. In the stand, tent and tablet
 	  modes the accelerometer behind the screen says which way is up; while
 	  it cannot tell (the machine lies flat), a tent or a tablet is turned
-	  and a stand is not. As a laptop the picture is always as it is.
+	  and a stand is not, nor a tablet the switch tells about. As a laptop
+	  the picture is always as it is.
 	- starts air/OS Mobile (MobileShell, the touch shell) in place of the
 	  desktop while the keyboard is out of reach, and quits it when the
 	  machine is a laptop again, which puts the desktop back as it was.
@@ -23,7 +26,7 @@
 	  mobile_touch input_server filter the whole screen (a long press there
 	  is the secondary click).
 
-	On a machine without a hinge sensor it quits at once.
+	On a machine with neither it quits at once.
 */
 
 
@@ -82,6 +85,7 @@ mode_name(uint32 mode)
 class TabletServer : public BApplication {
 public:
 								TabletServer(const char* hingeFile,
+									bool hingeFileIsSwitch,
 									const char* accelerometerFile);
 	virtual						~TabletServer();
 
@@ -107,6 +111,7 @@ private:
 			BString				fHingeFile;		// for tests: text files
 			BString				fAccelerometerFile;	// instead of devices
 			int					fHinge;
+			bool				fSwitch;		// a tablet mode switch
 			int					fAccelerometer;
 			thread_id			fWatchThread;
 	volatile bool				fQuitting;
@@ -124,12 +129,14 @@ private:
 };
 
 
-TabletServer::TabletServer(const char* hingeFile, const char* accelerometerFile)
+TabletServer::TabletServer(const char* hingeFile, bool hingeFileIsSwitch,
+	const char* accelerometerFile)
 	:
 	BApplication(TABLET_SERVER_SIGNATURE),
 	fHingeFile(hingeFile),
 	fAccelerometerFile(accelerometerFile),
 	fHinge(-1),
+	fSwitch(hingeFileIsSwitch),
 	fAccelerometer(-1),
 	fWatchThread(-1),
 	fQuitting(false),
@@ -159,12 +166,17 @@ void
 TabletServer::ReadyToRun()
 {
 	if (fHingeFile.IsEmpty()) {
-		fHinge = open(HINGE_DEVICE_PATH, O_RDONLY);
+		fHinge = open_tablet_mode_device();
 		if (fHinge < 0) {
 			// not a 2-in-1 (or not one we know): nothing to do
 			Quit();
 			return;
 		}
+		hinge_state state;
+		memset(&state, 0, sizeof(state));
+		state.version = ACCELEROMETER_API_VERSION;
+		fSwitch = ioctl(fHinge, HINGE_GET_STATE, &state, sizeof(state)) == 0
+			&& (state.flags & HINGE_STATE_SWITCH) != 0;
 		_FindDisplayAccelerometer();
 	}
 
@@ -218,9 +230,10 @@ TabletServer::MessageReceived(BMessage* message)
 					fShellRestarts = 0;
 				// what way up it is when it cannot be told: a stand is
 				// upright, a tent upside down, and a tablet held as one is
-				// usually held, with the hinge at the top
+				// usually held, with the hinge at the top; one without a
+				// hinge (its keyboard taken off) is upright
 				if (up == 0 && mode != fMode)
-					fUp = mode == HINGE_MODE_STAND ? 1 : -1;
+					fUp = mode == HINGE_MODE_STAND || fSwitch ? 1 : -1;
 			}
 			fMode = mode;
 			if (up != 0)
@@ -588,24 +601,30 @@ int
 main(int argc, char** argv)
 {
 	const char* hingeFile = NULL;
+	bool hingeFileIsSwitch = false;
 	const char* accelerometerFile = NULL;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--hinge") == 0 && i + 1 < argc)
 			hingeFile = argv[++i];
-		else if (strcmp(argv[i], "--display-accelerometer") == 0
+		else if (strcmp(argv[i], "--switch") == 0 && i + 1 < argc) {
+			hingeFile = argv[++i];
+			hingeFileIsSwitch = true;
+		} else if (strcmp(argv[i], "--display-accelerometer") == 0
 			&& i + 1 < argc)
 			accelerometerFile = argv[++i];
 		else {
-			fprintf(stderr, "Usage: %s [--hinge <file> "
+			fprintf(stderr, "Usage: %s [--hinge|--switch <file> "
 				"[--display-accelerometer <file>]]\n"
-				"Follows the hinge of a 2-in-1 laptop. For tests, the files "
-				"stand in for\nthe devices: \"tablet 357\" for the hinge, "
-				"\"x y z\" for the screen's\naccelerometer.\n", argv[0]);
+				"Follows the hinge of a 2-in-1 laptop, or its tablet mode "
+				"switch. For tests,\nthe files stand in for the devices: "
+				"\"tablet 357\" for the hinge (\"tablet -1\"\nfor the "
+				"switch), \"x y z\" for the screen's accelerometer.\n",
+				argv[0]);
 			return 1;
 		}
 	}
 
-	TabletServer server(hingeFile, accelerometerFile);
+	TabletServer server(hingeFile, hingeFileIsSwitch, accelerometerFile);
 	server.Run();
 	return 0;
 }

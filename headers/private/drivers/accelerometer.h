@@ -47,10 +47,21 @@
 	The angle is only known while the hinge is not close to vertical (a
 	machine held like an open book says nothing about it); the mode stays what
 	it was until it is.
+
+	A 2-in-1 that measures no hinge but whose firmware says whether the
+	keyboard is in reach (a detachable whose keyboard comes off, or a
+	convertible with a slate mode switch) has /dev/sensor/tablet_switch/0
+	instead, which works the same but only knows "laptop" and "tablet", and
+	no angle (-1): HINGE_STATE_SWITCH says so. A tablet that came from it is
+	held upright. Until the firmware is known to tell the truth (the
+	machine's SMBIOS says it is a 2-in-1, or the switch has once changed) it
+	reports HINGE_MODE_UNKNOWN. open_tablet_mode_device() opens whichever
+	the machine has.
 */
 
 #define ACCELEROMETER_DEVICE_DIRECTORY	"/dev/sensor/accelerometer"
 #define HINGE_DEVICE_PATH				"/dev/sensor/hinge/0"
+#define TABLET_SWITCH_DEVICE_PATH		"/dev/sensor/tablet_switch/0"
 
 #define ACCELEROMETER_API_VERSION		1
 
@@ -103,9 +114,11 @@ enum {
 enum {
 	HINGE_STATE_OVERRIDDEN = 0x01,
 		// the mode was set with HINGE_SET_OVERRIDE
-	HINGE_STATE_ANGLE_VALID = 0x02
+	HINGE_STATE_ANGLE_VALID = 0x02,
 		// the angle was measured just now, and not carried over because the
 		// hinge is too close to vertical or the machine is being moved
+	HINGE_STATE_SWITCH = 0x04
+		// a tablet mode switch (TABLET_SWITCH_DEVICE_PATH), and no hinge
 };
 
 typedef struct hinge_state {
@@ -122,6 +135,23 @@ is_tablet_mode(uint32 hingeMode)
 {
 	return hingeMode >= HINGE_MODE_STAND;
 }
+
+
+#ifndef _KERNEL_MODE
+#include <fcntl.h>
+
+/*!	The hinge, or where there is none the tablet mode switch; -1 (errno set)
+	on a machine with neither.
+*/
+static inline int
+open_tablet_mode_device(void)
+{
+	int fd = open(HINGE_DEVICE_PATH, O_RDONLY);
+	if (fd < 0)
+		fd = open(TABLET_SWITCH_DEVICE_PATH, O_RDONLY);
+	return fd;
+}
+#endif
 
 
 #endif	/* _ACCELEROMETER_H */

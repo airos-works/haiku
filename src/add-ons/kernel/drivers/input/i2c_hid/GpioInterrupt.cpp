@@ -54,6 +54,14 @@ struct GpioController {
 
 
 static mutex sControllerLock = MUTEX_INITIALIZER("i2c_hid gpio");
+
+/*!	The plain interrupts in use: a device found twice (on two I2C buses) is
+	refused the second time, as a GPIO pin in use is. sControllerLock
+	protects it.
+*/
+static const int32 kMaxApicInterrupts = 8;
+static int32 sApicInterrupts[kMaxApicInterrupts];
+static int32 sApicInterruptCount;
 static GpioController* sControllers;
 
 
@@ -967,6 +975,8 @@ GpioInterrupt::GpioInterrupt(GpioController* controller, uint32 pin,
 	fCanInterrupt(false),
 	fRegistered(false),
 	fSemaphore(-1),
+	fApicIrq(-1),
+	fApicPending(0),
 	fCommunity(0),
 	fRegister(0),
 	fBit(0),
@@ -977,6 +987,24 @@ GpioInterrupt::GpioInterrupt(GpioController* controller, uint32 pin,
 
 GpioInterrupt::~GpioInterrupt()
 {
+	if (fController == NULL) {
+		// a plain interrupt
+		if (fRegistered) {
+			arch_int_disable_io_interrupt(fApicIrq);
+			remove_io_interrupt_handler(fApicIrq, &_HandleApicInterrupt, this);
+			MutexLocker locker(sControllerLock);
+			for (int32 i = 0; i < sApicInterruptCount; i++) {
+				if (sApicInterrupts[i] == fApicIrq) {
+					sApicInterrupts[i] = sApicInterrupts[--sApicInterruptCount];
+					break;
+				}
+			}
+		}
+		if (fSemaphore >= 0)
+			delete_sem(fSemaphore);
+		return;
+	}
+
 	if (!fRegistered) {
 		if (fSemaphore >= 0)
 			delete_sem(fSemaphore);
@@ -1011,7 +1039,7 @@ GpioInterrupt::Create(acpi_module_info* acpi, acpi_handle device,
 	if (status != B_OK)
 		return status;
 	if (!gpio.found)
-		return B_ENTRY_NOT_FOUND;
+		return _CreateApic(acpi, device, _interrupt);
 
 	MutexLocker locker(sControllerLock);
 
@@ -1069,9 +1097,100 @@ GpioInterrupt::Create(acpi_module_info* acpi, acpi_handle device,
 }
 
 
+/*!	A device with a plain interrupt (an Interrupt resource in its _CRS, no
+	GpioInt): the line fires, the handler masks it and says so, and the
+	caller unmasks it again in Wait() once it has read the report that
+	deasserts a level triggered line.
+*/
+/*static*/ status_t
+GpioInterrupt::_CreateApic(acpi_module_info* acpi, acpi_handle device,
+	GpioInterrupt** _interrupt)
+{
+	controller_resources resources = {};
+	resources.irq = -1;
+	status_t status = acpi->walk_resources(device, (char*)"_CRS",
+		(acpi_walk_resources_callback)parse_controller, &resources);
+	if (status != B_OK)
+		return status;
+	if (resources.irq < 0)
+		return B_ENTRY_NOT_FOUND;
+
+	MutexLocker locker(sControllerLock);
+	for (int32 i = 0; i < sApicInterruptCount; i++) {
+		if (sApicInterrupts[i] == resources.irq)
+			return B_BUSY;
+	}
+	if (sApicInterruptCount == kMaxApicInterrupts)
+		return B_NO_MEMORY;
+
+	GpioInterrupt* interrupt = new(std::nothrow) GpioInterrupt(NULL,
+		resources.irq, resources.levelTriggered, resources.activeLow);
+	if (interrupt == NULL)
+		return B_NO_MEMORY;
+	interrupt->fApicIrq = resources.irq;
+	interrupt->fCanInterrupt = true;
+	interrupt->fSemaphore = create_sem(0, "i2c_hid interrupt");
+	if (interrupt->fSemaphore < 0) {
+		status = interrupt->fSemaphore;
+		delete interrupt;
+		return status;
+	}
+
+	interrupt->_ConfigureApic();
+	status = install_io_interrupt_handler(resources.irq,
+		&_HandleApicInterrupt, interrupt, 0);
+	if (status != B_OK) {
+		ERROR("cannot install interrupt %" B_PRId32 ": %s\n", resources.irq,
+			strerror(status));
+		delete interrupt;
+		return status;
+	}
+	interrupt->fRegistered = true;
+	sApicInterrupts[sApicInterruptCount++] = resources.irq;
+
+	TRACE_ALWAYS("interrupt %" B_PRId32 " (%s, active %s)\n", resources.irq,
+		resources.levelTriggered ? "level" : "edge",
+		resources.activeLow ? "low" : "high");
+
+	*_interrupt = interrupt;
+	return B_OK;
+}
+
+
+/*static*/ int32
+GpioInterrupt::_HandleApicInterrupt(void* data)
+{
+	GpioInterrupt* interrupt = (GpioInterrupt*)data;
+	// A level triggered line stays asserted until the report is read, which
+	// takes I2C transfers: masked until then (Wait() unmasks it).
+	if (interrupt->fLevelTriggered)
+		arch_int_disable_io_interrupt(interrupt->fApicIrq);
+	atomic_set(&interrupt->fApicPending, 1);
+	release_sem_etc(interrupt->fSemaphore, 1, B_DO_NOT_RESCHEDULE);
+	return B_INVOKE_SCHEDULER;
+}
+
+
+void
+GpioInterrupt::_ConfigureApic()
+{
+	arch_int_configure_io_interrupt(fApicIrq,
+		fLevelTriggered ? B_LEVEL_TRIGGERED : B_EDGE_TRIGGERED,
+		fActiveLow ? (fLevelTriggered ? B_LOW_ACTIVE_POLARITY
+				: B_FALLING_EDGE_POLARITY)
+			: (fLevelTriggered ? B_HIGH_ACTIVE_POLARITY
+				: B_RISING_EDGE_POLARITY));
+}
+
+
 bool
 GpioInterrupt::Asserted() const
 {
+	if (fController == NULL) {
+		// the line cannot be read: whether it fired since the last time
+		return atomic_get_and_set(&fApicPending, 0) != 0;
+	}
+
 	bool high = fController->PinHigh(this);
 	return fActiveLow ? !high : high;
 }
@@ -1080,7 +1199,10 @@ GpioInterrupt::Asserted() const
 status_t
 GpioInterrupt::Wait(bigtime_t timeout)
 {
-	fController->SetUnmasked(this, true);
+	if (fController == NULL)
+		arch_int_enable_io_interrupt(fApicIrq);
+	else
+		fController->SetUnmasked(this, true);
 	return acquire_sem_etc(fSemaphore, 1, B_RELATIVE_TIMEOUT | B_CAN_INTERRUPT,
 		timeout);
 }
@@ -1089,19 +1211,25 @@ GpioInterrupt::Wait(bigtime_t timeout)
 void
 GpioInterrupt::Mask()
 {
-	fController->SetUnmasked(this, false);
+	if (fController == NULL)
+		arch_int_disable_io_interrupt(fApicIrq);
+	else
+		fController->SetUnmasked(this, false);
 }
 
 
 void
 GpioInterrupt::Configure()
 {
-	fController->Configure(this);
+	if (fController == NULL)
+		_ConfigureApic();
+	else
+		fController->Configure(this);
 }
 
 
 const char*
 GpioInterrupt::ControllerName() const
 {
-	return fController->path;
+	return fController != NULL ? fController->path : "APIC";
 }

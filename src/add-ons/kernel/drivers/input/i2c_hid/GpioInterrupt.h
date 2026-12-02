@@ -25,6 +25,14 @@ struct GpioController;
 	pad the firmware left in ACPI mode, or locked in another trigger mode) is
 	still returned: CanInterrupt() is false, and the caller watches Asserted()
 	instead.
+
+	A device may instead get a plain interrupt (an Interrupt resource, the
+	GPIO pin routed to the I/O APIC by the firmware: the touch panel of the
+	ThinkPad X12 Detachable, whose firmware hands out the GpioInt only in
+	its "GPIO mode"). The line is then masked when it fires, until the
+	caller has read the report and waits again (as Linux's one-shot threaded
+	interrupts do), and Asserted() tells whether it fired since the caller
+	last asked.
 */
 class GpioInterrupt {
 public:
@@ -48,6 +56,12 @@ private:
 									uint32 pin, bool levelTriggered,
 									bool activeLow);
 
+	static	status_t			_CreateApic(acpi_module_info* acpi,
+									acpi_handle device,
+									GpioInterrupt** _interrupt);
+	static	int32				_HandleApicInterrupt(void* data);
+			void				_ConfigureApic();
+
 			friend struct GpioController;
 			friend struct AmdGpioController;
 			friend struct IntelGpioController;
@@ -62,6 +76,10 @@ private:
 				// on its controller's list: until then deleting it only
 				// frees it (Create() holds the controllers' lock)
 			sem_id				fSemaphore;
+
+			// a plain interrupt instead of a GPIO pin (fController NULL)
+			int32				fApicIrq;
+	mutable	int32				fApicPending;
 
 			// where the controller keeps the pin (Intel)
 			uint8				fCommunity;

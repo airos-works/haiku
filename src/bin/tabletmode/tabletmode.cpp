@@ -5,7 +5,7 @@
 
 
 /*!	Says how a 2-in-1 is folded: a laptop, or a tablet with its keyboard out
-	of reach. See <accelerometer.h>.
+	of reach (folded away, or taken off). See <accelerometer.h>.
 */
 
 
@@ -38,7 +38,9 @@ usage(int status)
 		"Usage: %s [-a] [-q] [-w] [--set <mode>]\n"
 		"Prints what the machine is folded into: laptop, stand, tent or "
 		"tablet,\nand the angle of its hinge in degrees. In all but the "
-		"first the keyboard\nis out of reach.\n\n"
+		"first the keyboard\nis out of reach. A 2-in-1 that measures no "
+		"hinge but has a tablet mode\nswitch (a detachable keyboard) is "
+		"only a laptop or a tablet.\n\n"
 		"  -a, --accelerometers  print what the accelerometers measure, too\n"
 		"  -q, --quiet           print nothing, just exit with the status\n"
 		"  -w, --watch           keep running, and print every change\n"
@@ -47,7 +49,8 @@ usage(int status)
 		"                        what depends on it); \"auto\" measures "
 		"again\n\n"
 		"Exit status: 0 in a tablet mode (stand, tent, tablet), 1 as a "
-		"laptop,\n2 when the machine has no hinge sensor, or on errors.\n",
+		"laptop,\n2 when the machine has no hinge sensor or tablet mode "
+		"switch, or on errors.\n",
 		__progname);
 	exit(status);
 }
@@ -67,7 +70,10 @@ print_state(const hinge_state& state, bool timestamp)
 
 	printf("%s", state.mode <= HINGE_MODE_TABLET
 		? kModeNames[state.mode] : "?");
-	if (state.angle >= 0)
+	if ((state.flags & HINGE_STATE_SWITCH) != 0) {
+		printf(" (tablet mode switch%s)", state.mode == HINGE_MODE_UNKNOWN
+			? ": not believed before it changes" : "");
+	} else if (state.angle >= 0)
 		printf(", hinge at %" B_PRId32 " degrees", state.angle);
 	else
 		printf(", hinge angle unknown");
@@ -152,11 +158,12 @@ main(int argc, char** argv)
 	if (accelerometers && !quiet)
 		print_accelerometers();
 
-	int fd = open(HINGE_DEVICE_PATH, O_RDONLY);
+	int fd = open_tablet_mode_device();
 	if (fd < 0) {
 		if (!quiet) {
-			fprintf(stderr, "%s: this machine has no hinge sensor (%s: %s)\n",
-				__progname, HINGE_DEVICE_PATH, strerror(errno));
+			fprintf(stderr, "%s: this machine has no hinge sensor or tablet "
+				"mode switch (%s: %s)\n", __progname, HINGE_DEVICE_PATH,
+				strerror(errno));
 		}
 		return 2;
 	}
