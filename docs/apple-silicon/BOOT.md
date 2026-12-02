@@ -489,3 +489,36 @@ Mac showed (2026-12-02):
   trailing zero words (13996 of 14016 bytes), the length Linux sends too.
 - **The rate is the auto exposure's** (15 to 30 frames a second are asked
   for): 30 in daylight, 24 at dusk, Linux the same.
+
+### Sleep (suspend to idle)
+
+- **There is no sleep state to call**, so sleeping is idling well:
+  `arch_s2idle.cpp` disables every CPU but the boot CPU, keeps that one
+  at real-time priority in a loop of its own (user land and the kernel's
+  threads stand still) and lets it wait in deep WFI with no timer armed
+  but the sleep's. The disabled cores wait in deep WFI in their idle
+  threads. The core's timer and the AIC wake a core in deep WFI (see
+  "Idle cores"), so a timeout needs nothing more.
+- **The power button is a message in a mailbox that nobody reads in a
+  sleep.** The SMC's notifications are polled (`apple_smc`'s thread looks
+  every 100 ms), and that thread cannot run while the boot CPU is taken.
+  The mailbox (ASC v4) has four interrupts in the device tree; its
+  "recv-not-empty" (AIC 403, vector 435) is a level that drops once the
+  messages are read. The module switches it on for the sleep only, and the
+  sleeping thread reads the mailbox after every wake-up, with a check with
+  interrupts disabled right before it waits, so that a message that came
+  between its last look and the WFI is not missed. OpenBSD's `aplsmc(4)`
+  marks the same mailbox as a wake source and masks every other interrupt
+  in the AIC for its sleep.
+- **The SMC answers in about 185 us**, also when nothing waits for the
+  answer: a command sent 5 s into a sleep with no timer armed after it
+  ended the sleep 188 us later (natively), which is how the wake
+  interrupt was shown to work without anyone pressing the button.
+- **The sleep costs what the backlight costs.** With the backlight off
+  (DPMS through the display coprocessor) the idle Mac takes 12.8 W, asleep
+  12.4 W (11.9 W over 10 minutes with the minimum image); the panel and
+  the display pipe stay powered (the coprocessor is never put to sleep,
+  see "The display coprocessor"). Linux's s2idle on the same Mac took the
+  plug to 0.0 W after its display driver had powered the pipe off: the
+  machine has a much deeper state, which this sleep does not reach yet
+  (LAB.md, "Sleep").
