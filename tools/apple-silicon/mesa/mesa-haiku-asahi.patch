@@ -30,6 +30,41 @@ mesa-haiku-native.patch); tools/apple-silicon/mesa/build.sh applies it.
                              the device answers: libglvnd goes on to the
                              next vendor (the system's Mesa) otherwise
 
+Milestone 5 (presentation, Summit):
+  egl_haiku_agx_present.[ch] frames straight into the screen: the boot
+                             frame buffer as a GPU buffer (the driver's
+                             APPLE_AGX_HAIKU_NR_FRAME_BUFFER), one compute
+                             dispatch copies the visible rectangles into it
+                             pixel by pixel in its format (B_RGB30 or
+                             B_RGB32), enlarged where the desktop is scaled;
+                             app_server's copy for Summit through a staging
+                             buffer a helper thread copies; completion
+                             thread; HAIKU_AGX_PRESENT_TRACE=1
+  egl_haiku.cpp              summit_haiku_present_framebuffer, _wait_idle,
+                             _release, _version (1) for Summit's web process
+                             (HAIKU_AGX_DIRECT_PRESENT=0 refuses); BGLView
+                             frames through libGL's haiku_glview_api
+                             (version 2: B_RGB30 accepted) in a direct
+                             window, the bitmap copy otherwise
+                             (HGL_NO_DIRECT_PRESENT=1, HGL_TRACE=1); the
+                             next swap waits for the copy
+                             (HAIKU_AGX_PRESENT_THROTTLE=0: not); swap
+                             interval 0..1
+  haiku_glview_present.h     libGL's interface (airos-works/libglvnd,
+                             branch apple-m1-rgb30), version 2
+  egl*.sym, egl*symbols.txt  the summit_haiku_present_* exports
+  agx_bo.[ch], agx_device.c  AGX_BO_HAIKU_FOREIGN: the frame buffer's buffer
+                             object, never cached or mapped
+  agx_pipe.c, agx_public.h   agx_haiku_frame_buffer_create() (a PIPE_BUFFER
+                             over it), agx_haiku_resource_cpu_map()
+  agx_batch.c                buffers written by another context of the
+                             process (WebKit's WebGL and compositor
+                             contexts) are waited for by their writer's
+                             sync object only: no sync file to stash the
+                             fence in (asserted in the web process before)
+  agx_disk_cache.c           the shader disk cache keyed on the library's
+                             file (no dl_iterate_phdr() on Haiku)
+
 diff --git a/include/xf86drm.h b/include/xf86drm.h
 new file mode 100644
 index 0000000..9672e91
@@ -367,8 +402,50 @@ index 0000000..9672e91
 +
 +#endif /* HAIKU_AGX_XF86DRM_H */
 +#endif /* __HAIKU__ */
+diff --git a/src/asahi/lib/agx_bo.c b/src/asahi/lib/agx_bo.c
+index e28bcc4..53f3f93 100644
+--- a/src/asahi/lib/agx_bo.c
++++ b/src/asahi/lib/agx_bo.c
+@@ -137,7 +137,7 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo)
+ static bool
+ agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
+ {
+-   if (bo->flags & AGX_BO_SHARED) {
++   if (bo->flags & (AGX_BO_SHARED | AGX_BO_HAIKU_FOREIGN)) {
+       return false;
+    } else {
+       simple_mtx_lock(&dev->bo_cache.lock);
+diff --git a/src/asahi/lib/agx_bo.h b/src/asahi/lib/agx_bo.h
+index d9eed7a..e0d1ea4 100644
+--- a/src/asahi/lib/agx_bo.h
++++ b/src/asahi/lib/agx_bo.h
+@@ -37,6 +37,11 @@ enum agx_bo_flags {
+    /* BO is read-only from the GPU side
+     */
+    AGX_BO_READONLY = 1 << 5,
++
++   /* air/OS: memory that is not the driver's (the boot frame buffer,
++    * agx_bo_import_haiku_frame_buffer()): never cached, never CPU mapped
++    */
++   AGX_BO_HAIKU_FOREIGN = 1 << 6,
+ };
+ 
+ enum agx_va_flags {
+@@ -131,6 +136,12 @@ struct agx_bo *agx_bo_create(struct agx_device *dev, size_t size,
+ void agx_bo_reference(struct agx_bo *bo);
+ void agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo);
+ struct agx_bo *agx_bo_import(struct agx_device *dev, int fd);
++#ifdef __HAIKU__
++struct apple_agx_haiku_frame_buffer;
++struct agx_bo *
++agx_bo_import_haiku_frame_buffer(struct agx_device *dev,
++                                 struct apple_agx_haiku_frame_buffer *info);
++#endif
+ int agx_bo_export(struct agx_device *dev, struct agx_bo *bo);
+ void agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo);
+ 
 diff --git a/src/asahi/lib/agx_device.c b/src/asahi/lib/agx_device.c
-index 82fd609..9cc85db 100644
+index 82fd609..a2cea6e 100644
 --- a/src/asahi/lib/agx_device.c
 +++ b/src/asahi/lib/agx_device.c
 @@ -86,8 +86,14 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
@@ -404,6 +481,64 @@ index 82fd609..9cc85db 100644
     ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_GEM_MMAP_OFFSET, &gem_mmap_offset);
     if (ret) {
        fprintf(stderr, "DRM_IOCTL_ASAHI_MMAP_BO failed: %m\n");
+@@ -254,6 +271,57 @@ agx_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr)
+    }
+ }
+ 
++#ifdef __HAIKU__
++/* air/OS: the boot frame buffer as a buffer object of this device
++ * (APPLE_AGX_HAIKU_NR_FRAME_BUFFER), bound for reading and writing; info
++ * says where the pixels are in it. Not cached and never CPU mapped: freed,
++ * its handle is closed. */
++struct agx_bo *
++agx_bo_import_haiku_frame_buffer(struct agx_device *dev,
++                                 struct apple_agx_haiku_frame_buffer *info)
++{
++   if (dev->is_virtio)
++      return NULL;
++   memset(info, 0, sizeof(*info));
++   if (ioctl(dev->fd, APPLE_AGX_HAIKU_OP(APPLE_AGX_HAIKU_NR_FRAME_BUFFER),
++             info, sizeof(*info)) < 0)
++      return NULL;
++   if (info->size == 0 || (info->size & (AIL_PAGESIZE - 1)) != 0) {
++      struct drm_gem_close args = {.handle = info->handle};
++      drmIoctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &args);
++      return NULL;
++   }
++
++   pthread_mutex_lock(&dev->bo_map_lock);
++   struct agx_bo *bo = agx_lookup_bo(dev, info->handle);
++   dev->max_handle = MAX2(dev->max_handle, info->handle);
++   assert(bo->size == 0 && "a new handle");
++   bo->dev = dev;
++   bo->size = info->size;
++   bo->align = AIL_PAGESIZE;
++   bo->flags = AGX_BO_HAIKU_FOREIGN;
++   bo->handle = info->handle;
++   bo->uapi_handle = info->handle;
++   bo->prime_fd = -1;
++   bo->label = "Frame buffer";
++   p_atomic_set(&bo->refcnt, 1);
++   bo->va = agx_va_alloc(dev, bo->size, bo->align, 0, 0);
++   if (bo->va == NULL ||
++       agx_bo_bind(dev, bo, bo->va->addr, bo->size, 0,
++                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE) != 0) {
++      if (bo->va != NULL)
++         agx_va_free(dev, bo->va, false);
++      struct drm_gem_close args = {.handle = info->handle};
++      memset(bo, 0, sizeof(*bo));
++      drmIoctl(dev->fd, DRM_IOCTL_GEM_CLOSE, &args);
++      pthread_mutex_unlock(&dev->bo_map_lock);
++      return NULL;
++   }
++   pthread_mutex_unlock(&dev->bo_map_lock);
++   return bo;
++}
++#endif
++
+ struct agx_bo *
+ agx_bo_import(struct agx_device *dev, int fd)
+ {
 diff --git a/src/asahi/lib/agx_device_virtio.c b/src/asahi/lib/agx_device_virtio.c
 index 27fc522..b311c94 100644
 --- a/src/asahi/lib/agx_device_virtio.c
@@ -455,7 +590,7 @@ index 9e4c9c0..4d23bab 100644
     agxdecode_dump_stream = fopencookie(NULL, "w", funcs);
  
 diff --git a/src/egl/drivers/haiku/egl_haiku.cpp b/src/egl/drivers/haiku/egl_haiku.cpp
-index 85a937d..a1853be 100644
+index 85a937d..958dbef 100644
 --- a/src/egl/drivers/haiku/egl_haiku.cpp
 +++ b/src/egl/drivers/haiku/egl_haiku.cpp
 @@ -26,6 +26,8 @@
@@ -467,7 +602,7 @@ index 85a937d..a1853be 100644
  #include <unistd.h>
  
  #include <algorithm>
-@@ -55,6 +57,13 @@
+@@ -55,6 +57,19 @@
  #ifdef GALLIUM_PANFROST
  #include "panfrost/pan_public.h"
  #endif
@@ -477,11 +612,17 @@ index 85a937d..a1853be 100644
 +}
 +#include <fcntl.h>
 +#include <xf86drm.h>
++#include "egl_haiku_agx_present.h"
++#include "haiku_glview_present.h"
++#include "main/mtypes.h"
++#include "main/glthread.h"
++#include "state_tracker/st_context.h"
++#include "c11/threads.h"
 +#endif
  
  #include <Bitmap.h>
  
-@@ -88,12 +97,55 @@ struct haiku_egl_context {
+@@ -88,12 +103,127 @@ struct haiku_egl_context {
     struct hgl_context *ctx;
  };
  
@@ -503,6 +644,15 @@ index 85a937d..a1853be 100644
     struct hgl_buffer *fb;
     struct pipe_fence_handle *throttle_fence;
 +   struct haiku_egl_stats stats;
++#ifdef GALLIUM_ASAHI
++   /* The view's BGLView takes frames straight into the screen when its
++    * window is a direct one (haiku_glview_present.h). */
++   bool glview;
++   /* Held while a frame is presented and front and back change places, and
++    * while the last frame is put back from another thread. */
++   mtx_t present_lock;
++   uint32_t direct_frames;
++#endif
  };
  
 +static void
@@ -534,10 +684,73 @@ index 85a937d..a1853be 100644
 +   stats->start = now;
 +}
 +
++#ifdef GALLIUM_ASAHI
++/* libGL's side of haiku_glview_present.h, when it has one (version 1 and
++ * up; accept_formats() from version 2). */
++static const struct haiku_glview_api *
++glview_api(void)
++{
++   static const struct haiku_glview_api *api = [] {
++      typedef const struct haiku_glview_api *(*api_function)(void);
++      api_function function = (api_function)dlsym(RTLD_DEFAULT,
++                                                  "haiku_glview_api");
++      const struct haiku_glview_api *api = function ? function() : NULL;
++      return api != NULL && api->version >= 1 ? api : NULL;
++   }();
++   return api;
++}
++
++static void
++glview_completed(void *window)
++{
++   glview_api()->completed(window);
++}
++
++static bool
++glview_trace(void)
++{
++   static const bool trace = getenv("HGL_TRACE") != NULL;
++   return trace;
++}
++
++/* Puts the last frame back into the screen: libGL calls this when the
++ * window was uncovered after the program stopped drawing, with the view's
++ * context current on this thread. */
++static void
++glview_represent(void *data)
++{
++   struct haiku_egl_surface *hgl_surf = (struct haiku_egl_surface *)data;
++   _EGLContext *current = _eglGetCurrentContext();
++   if (current == NULL || haiku_egl_context(current)->ctx == NULL)
++      return;
++   struct st_context *st = haiku_egl_context(current)->ctx->st;
++   _mesa_glthread_finish(st->ctx);
++
++   const struct haiku_glview_api *api = glview_api();
++   void *window = hgl_surf->fb->winsysContext;
++   mtx_lock(&hgl_surf->present_lock);
++   struct pipe_resource *front = hgl_surf->fb->textures[ST_ATTACHMENT_FRONT_LEFT];
++   struct haiku_glview_target target;
++   int result = 1;
++   if (front != NULL && api->target(window, 0, &target)) {
++      result = haiku_agx_present_view(st, front, &target, NULL, NULL, NULL);
++      if (result == 0)
++         haiku_agx_present_wait_idle();
++      api->presented(window, result == 0 ? HAIKU_GLVIEW_PRESENTED
++                                         : HAIKU_GLVIEW_NOT_PRESENTED);
++   }
++   if (glview_trace()) {
++      fprintf(stderr, "egl_haiku: the last frame back into the screen: %d "
++              "(front %p)\n", result, front);
++   }
++   mtx_unlock(&hgl_surf->present_lock);
++}
++#endif
++
  static void update_size(struct hgl_buffer *buffer);
  
  /* GPU rendering with CPU presentation into Haiku's existing window bitmap.
-@@ -111,6 +163,8 @@ haiku_present_texture(struct pipe_context *pipe, struct hgl_buffer *buffer,
+@@ -111,6 +241,8 @@ haiku_present_texture(struct pipe_context *pipe, struct hgl_buffer *buffer,
        return false;
  
     const unsigned width = texture->width0, height = texture->height0;
@@ -546,7 +759,7 @@ index 85a937d..a1853be 100644
     BBitmap *bitmap = new(std::nothrow) BBitmap(
        BRect(0, 0, width - 1, height - 1), 0, B_RGBA32);
     if (!bitmap || bitmap->InitCheck() != B_OK) {
-@@ -122,8 +176,10 @@ haiku_present_texture(struct pipe_context *pipe, struct hgl_buffer *buffer,
+@@ -122,8 +254,10 @@ haiku_present_texture(struct pipe_context *pipe, struct hgl_buffer *buffer,
     struct pipe_box box;
     u_box_2d(0, 0, width, height, &box);
     struct pipe_transfer *transfer = NULL;
@@ -557,7 +770,7 @@ index 85a937d..a1853be 100644
     if (!pixels || transfer->stride < row_bytes ||
         bitmap->BytesPerRow() < int64_t(row_bytes)) {
        if (pixels)
-@@ -132,10 +188,17 @@ haiku_present_texture(struct pipe_context *pipe, struct hgl_buffer *buffer,
+@@ -132,10 +266,17 @@ haiku_present_texture(struct pipe_context *pipe, struct hgl_buffer *buffer,
        return false;
     }
  
@@ -579,7 +792,7 @@ index 85a937d..a1853be 100644
     pipe->texture_unmap(pipe, transfer);
     delete static_cast<BitmapHook *>(buffer->winsysContext)->SetBitmap(bitmap);
     return true;
-@@ -176,6 +239,7 @@ haiku_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
+@@ -176,9 +317,29 @@ haiku_create_window_surface(_EGLDisplay *disp, _EGLConfig *conf,
        return NULL;
     }
  
@@ -587,7 +800,39 @@ index 85a937d..a1853be 100644
     wgl_surf->fb->update_size = update_size;
     if (hgl_dpy->native_csf)
        wgl_surf->fb->present = haiku_present_texture;
-@@ -245,6 +309,8 @@ haiku_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
++#ifdef GALLIUM_ASAHI
++   mtx_init(&wgl_surf->present_lock, mtx_plain);
++   /* The GPU copies the frames into the frame buffer, B_RGB30 too, where
++    * libGL's view is in a direct window; HGL_NO_DIRECT_PRESENT=1: never. */
++   if (hgl_dpy->native_csf && glview_api() != NULL
++       && getenv("HGL_NO_DIRECT_PRESENT") == NULL) {
++      wgl_surf->glview = glview_api()->attach(native_window, wgl_surf,
++                                              glview_represent);
++      if (wgl_surf->glview && glview_api()->version >= 2)
++         glview_api()->accept_formats(native_window, HAIKU_GLVIEW_FORMAT_RGB30);
++   }
++   if (glview_trace()) {
++      fprintf(stderr, "egl_haiku: window surface: native %d, libGL's view "
++              "%s (version %u), %s\n", hgl_dpy->native_csf,
++              glview_api() ? "yes" : "no",
++              glview_api() ? glview_api()->version : 0,
++              wgl_surf->glview ? "attached" : "not attached");
++   }
++#endif
+    update_size(wgl_surf->fb);
+    wgl_surf->base.Width = wgl_surf->fb->newWidth;
+    wgl_surf->base.Height = wgl_surf->fb->newHeight;
+@@ -223,6 +384,9 @@ haiku_create_pbuffer_surface(_EGLDisplay *disp, _EGLConfig *conf,
+       free(wgl_surf);
+       return NULL;
+    }
++#ifdef GALLIUM_ASAHI
++   mtx_init(&wgl_surf->present_lock, mtx_plain);
++#endif
+ 
+    wgl_surf->fb->newWidth = wgl_surf->base.Width;
+    wgl_surf->fb->newHeight = wgl_surf->base.Height;
+@@ -245,10 +409,20 @@ haiku_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
        struct haiku_egl_surface *hgl_surf = haiku_egl_surface(surf);
        struct pipe_screen *screen = hgl_dpy->disp->fscreen->screen;
        screen->fence_reference(screen, &hgl_surf->throttle_fence, NULL);
@@ -596,7 +841,19 @@ index 85a937d..a1853be 100644
  
        // Unset bitmap to release ownership. Bitmap will be deleted later
        // when destroying framebuffer.
-@@ -311,6 +377,9 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
+       BitmapHook *bitmapHook = (BitmapHook*)hgl_surf->fb->winsysContext;
++#ifdef GALLIUM_ASAHI
++      if (hgl_surf->glview) {
++         /* nothing more for the view, and its copies done */
++         glview_api()->detach(bitmapHook);
++         haiku_agx_present_wait_idle();
++      }
++      mtx_destroy(&hgl_surf->present_lock);
++#endif
+       if (bitmapHook != NULL) {
+          BBitmap *bitmap = bitmapHook->SetBitmap(NULL);
+          if (hgl_surf->fb->present)
+@@ -311,6 +485,9 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
  
     struct st_context *st = hgl_ctx->ctx->st;
     struct pipe_screen *screen = hgl_dpy->disp->fscreen->screen;
@@ -606,7 +863,7 @@ index 85a937d..a1853be 100644
  
     _mesa_glthread_finish(st->ctx);
  
-@@ -325,11 +394,19 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
+@@ -325,23 +502,84 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
     struct pipe_fence_handle *new_fence = NULL;
     st_context_flush(st, ST_FLUSH_FRONT, &new_fence, NULL, NULL);
     if (hgl_surf->throttle_fence) {
@@ -626,7 +883,78 @@ index 85a937d..a1853be 100644
  
     // flush back buffer and swap buffers if double buffering is used
     if (backBuffer != NULL) {
-@@ -350,6 +427,22 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
+-      if (buffer->present) {
+-         if (!buffer->present(st->pipe, buffer, backBuffer))
+-            return _eglError(EGL_BAD_ALLOC, "Haiku EGL bitmap presentation failed");
+-      } else {
+-         screen->flush_frontbuffer(screen, st->pipe, backBuffer, 0, 0,
+-                                   buffer->winsysContext, 1, NULL);
++      bool direct = false;
++#ifdef GALLIUM_ASAHI
++      mtx_lock(&hgl_surf->present_lock);
++      /* A view in a direct window: the GPU copies the frame straight into
++       * the frame buffer, enlarged where the desktop is scaled, and nothing
++       * is read back or copied by the processor (egl_haiku_agx_present.c).
++       * libGL waits for the blank first when the swap interval asks for
++       * it. The next swap waits for this copy (the throttle fence), so the
++       * frame after next never draws into a texture still being copied. */
++      if (hgl_surf->glview) {
++         const struct haiku_glview_api *api = glview_api();
++         void *window = buffer->winsysContext;
++         struct haiku_glview_target target;
++         if (api->target(window, surf->SwapInterval, &target)) {
++            struct pipe_fence_handle *copied = NULL;
++            int result = haiku_agx_present_view(st, backBuffer, &target,
++                                                glview_completed, window,
++                                                &copied);
++            direct = result == 0;
++            api->presented(window, direct ? HAIKU_GLVIEW_PRESENTED_ASYNC
++                                          : HAIKU_GLVIEW_NOT_PRESENTED);
++            static const bool throttle_on_copy =
++               getenv("HAIKU_AGX_PRESENT_THROTTLE") == NULL
++               || strcmp(getenv("HAIKU_AGX_PRESENT_THROTTLE"), "0") != 0;
++            if (direct && throttle_on_copy) {
++               screen->fence_reference(screen, &hgl_surf->throttle_fence, NULL);
++               hgl_surf->throttle_fence = copied;
++            } else if (copied != NULL) {
++               screen->fence_reference(screen, &copied, NULL);
++            }
++            if (direct)
++               hgl_surf->direct_frames++;
++            static int said = 1;
++            if (result != said && glview_trace()) {
++               fprintf(stderr, "egl_haiku: present into the screen: %d "
++                       "(%u rects, %ux%u at %d,%d for a %ux%u frame)\n", result,
++                       target.rect_count, target.dest_width, target.dest_height,
++                       target.origin_x, target.origin_y, backBuffer->width0,
++                       backBuffer->height0);
++               said = result;
++            }
++         }
++      }
++#endif
++      if (!direct) {
++         if (buffer->present) {
++            if (!buffer->present(st->pipe, buffer, backBuffer)) {
++#ifdef GALLIUM_ASAHI
++               mtx_unlock(&hgl_surf->present_lock);
++#endif
++               return _eglError(EGL_BAD_ALLOC, "Haiku EGL bitmap presentation failed");
++            }
++         } else {
++            screen->flush_frontbuffer(screen, st->pipe, backBuffer, 0, 0,
++                                      buffer->winsysContext, 1, NULL);
++         }
+       }
+       std::swap(frontBuffer, backBuffer);
+       p_atomic_inc(&buffer->base.stamp);
++#ifdef GALLIUM_ASAHI
++      mtx_unlock(&hgl_surf->present_lock);
++#endif
+    }
+ 
+    // XXX: right front / back if HGL_STEREO?
+@@ -350,6 +588,22 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
  
     st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
  
@@ -649,7 +977,30 @@ index 85a937d..a1853be 100644
     return EGL_TRUE;
  }
  
-@@ -440,6 +533,67 @@ haiku_display_destroy(_EGLDisplay *disp)
+@@ -396,6 +650,12 @@ haiku_add_configs_for_visuals(_EGLDisplay *disp)
+    conf->base.MaxPbufferHeight = std::min<unsigned>(max_size, _EGL_MAX_PBUFFER_HEIGHT);
+    conf->base.MaxPbufferPixels = conf->base.MaxPbufferWidth * conf->base.MaxPbufferHeight;
+    conf->base.SurfaceType = EGL_PBUFFER_BIT | EGL_WINDOW_BIT;
++#ifdef GALLIUM_ASAHI
++   /* eglSwapInterval: 0 does not wait, 1 waits for the display's blank
++    * (libGL's, before a frame goes into the screen) */
++   conf->base.MinSwapInterval = 0;
++   conf->base.MaxSwapInterval = 1;
++#endif
+ 
+    TRACE("Config configuated\n");
+    if (!_eglValidateConfig(&conf->base, EGL_FALSE)) {
+@@ -432,6 +692,9 @@ haiku_display_destroy(_EGLDisplay *disp)
+ 
+    _eglCleanupDisplay(disp);
+    struct pipe_screen *screen = hgl_dpy->disp->fscreen->screen;
++#ifdef GALLIUM_ASAHI
++   haiku_agx_present_release(screen);
++#endif
+    hgl_destroy_display(hgl_dpy->disp);
+    hgl_dpy->disp = NULL;
+    screen->destroy(screen); // destroy will deallocate object
+@@ -440,6 +703,69 @@ haiku_display_destroy(_EGLDisplay *disp)
     disp->DriverData = NULL;
  }
  
@@ -710,6 +1061,8 @@ index 85a937d..a1853be 100644
 +   /* the winsys keeps a duplicate of the descriptor */
 +   struct pipe_screen *screen = asahi_drm_screen_create(fd, NULL);
 +   close(fd);
++   if (screen != NULL)
++      haiku_agx_present_add_screen(screen);
 +   return screen;
 +}
 +#endif
@@ -717,7 +1070,7 @@ index 85a937d..a1853be 100644
  static EGLBoolean
  haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
  {
-@@ -454,33 +608,47 @@ haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
+@@ -454,33 +780,47 @@ haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
     disp->DriverData = (void *)hgl_dpy;
  
     struct pipe_screen *screen = NULL;
@@ -789,6 +1142,1278 @@ index 85a937d..a1853be 100644
        }
     }
     if (!screen) {
+@@ -753,6 +1093,70 @@ haiku_make_current(_EGLDisplay *disp, _EGLSurface *dsurf, _EGLSurface *rsurf,
+    return EGL_TRUE;
+ }
+ 
++#ifdef GALLIUM_ASAHI
++/* The interval is the surface's (_EGLSurface::SwapInterval), honoured by
++ * libGL's target() at each swap that goes into the screen. */
++static EGLBoolean
++haiku_swap_interval(_EGLDisplay *disp, _EGLSurface *surf, EGLint interval)
++{
++   return EGL_TRUE;
++}
++
++/* Summit's direct present (Summit's Mesa patch 06, as Zink, the V3D and
++ * Panfrost have it): with a direct window on the screen, the web process
++ * has each composited frame copied by the GPU into the frame buffer and
++ * app_server's copy of the screen instead of reading it back; see
++ * egl_haiku_agx_present.c. Summit finds these in the first image whose name
++ * has "libEGL_mesa" in it (this library is libEGL_mesa_asahi.so.0). The
++ * framebuffer object must be bound for drawing. 0 when the copies were
++ * submitted, a negative number when the caller has to present some other
++ * way (-10: no current context of the GPU, -11: that framebuffer object is
++ * not bound or has no colour renderbuffer). HAIKU_AGX_DIRECT_PRESENT=0
++ * refuses. */
++extern "C" PUBLIC int
++summit_haiku_present_framebuffer(unsigned framebuffer,
++                                 const struct summit_haiku_present *present)
++{
++   static const bool enabled = [] {
++      const char *value = getenv("HAIKU_AGX_DIRECT_PRESENT");
++      return !value || strcmp(value, "0");
++   }();
++   struct st_context *st = st_api_get_current();
++   if (!enabled || !st || !haiku_agx_present_has_screen(st->screen))
++      return -10;
++   struct gl_context *ctx = st->ctx;
++   if (ctx->GLThread.enabled)
++      _mesa_glthread_finish(ctx);
++   struct gl_framebuffer *fb = ctx->DrawBuffer;
++   if (!fb || !framebuffer || fb->Name != framebuffer)
++      return -11;
++   struct gl_renderbuffer *rb = fb->Attachment[BUFFER_COLOR0].Renderbuffer;
++   if (!rb || !rb->texture)
++      return -11;
++   return haiku_agx_present(st, rb->texture, present);
++}
++
++extern "C" PUBLIC void
++summit_haiku_present_wait_idle(void)
++{
++   haiku_agx_present_wait_idle();
++}
++
++extern "C" PUBLIC void
++summit_haiku_present_release(void)
++{
++   haiku_agx_present_release(NULL);
++}
++
++/* The highest struct summit_haiku_present version taken: no deferred
++ * presents here. */
++extern "C" PUBLIC int
++summit_haiku_present_version(void)
++{
++   return 1;
++}
++#endif
++
+ extern "C" const _EGLDriver _eglDriver = {
+    .Initialize = haiku_initialize,
+    .Terminate = haiku_terminate,
+@@ -764,5 +1168,8 @@ extern "C" const _EGLDriver _eglDriver = {
+    .CreatePbufferSurface = haiku_create_pbuffer_surface,
+    .DestroySurface = haiku_destroy_surface,
+    .QuerySurface = haiku_query_surface,
++#ifdef GALLIUM_ASAHI
++   .SwapInterval = haiku_swap_interval,
++#endif
+    .SwapBuffers = haiku_swap_buffers,
+ };
+diff --git a/src/egl/drivers/haiku/egl_haiku_agx_present.c b/src/egl/drivers/haiku/egl_haiku_agx_present.c
+new file mode 100644
+index 0000000..c3b489c
+--- /dev/null
++++ b/src/egl/drivers/haiku/egl_haiku_agx_present.c
+@@ -0,0 +1,937 @@
++/*
++ * Copyright 2026, air/OS. SPDX-License-Identifier: MIT
++ *
++ * Presenting a finished frame straight into the screen with Apple's M1 GPU
++ * (the apple_agx driver, Mesa's asahi): Summit's web process through the
++ * summit_haiku_present_* entry points the image's other Mesas export
++ * (Zink's, the Raspberry Pi's V3D, the ROCK 5's Panfrost: this is the
++ * Panfrost one's shape, egl_haiku_panfrost_present.c on the fork's
++ * rock5 branch), and BGLView's frames in a direct window
++ * (haiku_glview_present.h), where they are otherwise read back and handed
++ * to app_server as bitmaps.
++ *
++ * The screen is the boot frame buffer (iBoot's, 30 bits a pixel on the
++ * iMac: B_RGB30), which app_server draws on through the framebuffer driver
++ * and apple_dcp keeps as its layer. apple_agx hands it out as a buffer
++ * object (APPLE_AGX_HAIKU_NR_FRAME_BUFFER): it is physically contiguous and
++ * 16 KiB aligned, as the GPU's pages want. One compute dispatch copies each
++ * visible rectangle of the frame into it, pixel by pixel in the frame
++ * buffer's format, enlarged on the way where the desktop is scaled: outside
++ * the rectangles the frame buffer holds other windows, and a render
++ * target's tile store would write whole tiles. The GPU's mappings of user
++ * memory are uncached for it (no line of a neighbour is written back).
++ *
++ * app_server's copy of the screen (its back buffer, memory of its heap) is
++ * not made of 16 KiB pages the GPU could map. Summit's presents copy its
++ * rectangles into a staging buffer in the same dispatch, which a helper
++ * thread copies into app_server's copy once the GPU is done; BGLView's
++ * presents leave app_server's copy out of date there and say so
++ * (BDirectWindow::MarkDrawingBitsStale(), libGL's part).
++ */
++
++#include <errno.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <OS.h>
++
++#include <apple_agx_haiku.h>
++
++#include "cso_cache/cso_context.h"
++#include "compiler/nir/nir_builder.h"
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++#include "util/format/u_format.h"
++#include "util/os_time.h"
++#include "util/u_atomic.h"
++#include "util/u_inlines.h"
++#include "util/u_math.h"
++#include "util/u_sampler.h"
++#include "main/mtypes.h"
++#include "state_tracker/st_atom.h"
++#include "state_tracker/st_context.h"
++
++#include "asahi/agx_public.h"
++
++#include "egl_haiku_agx_present.h"
++#include "haiku_glview_present.h"
++
++#define MAX_RECTS 256
++#define MAX_COPIES (2 * MAX_RECTS)
++#define MAX_QUEUED 4
++#define BLOCK_WIDTH 16
++#define BLOCK_HEIGHT 4
++#define PIXELS_PER_INVOCATION 4
++#define GROUP_PIXELS (BLOCK_WIDTH * PIXELS_PER_INVOCATION)
++#define MAX_GRID_X 32768
++#define MAX_SCREENS 4
++
++enum copy_target { TARGET_FRONT = 0, TARGET_STAGING = 1 };
++enum copy_format { FORMAT_BGRA8888 = 0, FORMAT_RGB30 = 1 };
++
++/* The dispatch's parameters (constant buffer 0): a header, then the copies
++ * in the order of their first workgroups. Each workgroup copies
++ * GROUP_PIXELS x BLOCK_HEIGHT pixels of one copy. Pixel (x, y) of a copy is
++ * the image's texel at normalized (u0 + x du, v0 + y dv), stored at
++ * offset + y stride + 4 x of its target. */
++struct copy_header {
++   uint32_t count, grid_x, total_groups, pad;
++};
++
++struct copy_entry {
++   uint32_t width, height, offset, stride;
++   uint32_t target, format, groups_x, first_group;
++   float u0, v0, du, dv;
++};
++
++#define HEADER_BYTES ((int)sizeof(struct copy_header))
++#define ENTRY_BYTES ((int)sizeof(struct copy_entry))
++#define FIRST_GROUP_OFFSET 28
++
++_Static_assert(sizeof(struct copy_header) == 16, "vec4 header");
++_Static_assert(sizeof(struct copy_entry) == 48, "three vec4 a copy");
++_Static_assert(offsetof(struct copy_entry, first_group) == FIRST_GROUP_OFFSET,
++               "the binary search's field");
++
++struct params {
++   struct copy_header header;
++   struct copy_entry copies[MAX_COPIES];
++};
++
++/* Rows of a staging buffer that go into app_server's copy. */
++struct back_copy {
++   uint32_t source, destination, bytes, rows, destination_stride;
++};
++
++struct staging {
++   struct pipe_resource *buffer;
++   uint8_t *map;
++   uint32_t size;
++};
++
++struct completion {
++   struct pipe_fence_handle *fence;
++   bigtime_t submitted;
++   void (*completed)(void *cookie);
++   void *cookie;
++   uint8_t *back_bits; /* NULL: nothing to copy */
++   const uint8_t *staging;
++   unsigned back_count;
++   struct back_copy back[MAX_RECTS];
++};
++
++static struct {
++   pthread_mutex_t lock;
++   pthread_cond_t changed;
++   struct pipe_screen *screens[MAX_SCREENS];
++   struct pipe_screen *screen;
++
++   /* The compute shader, for the context it was made with. */
++   struct pipe_context *shader_pipe;
++   void *shader;
++
++   /* The frame buffer as a GPU buffer, and where its pixels are. */
++   struct pipe_resource *front;
++   struct apple_agx_haiku_frame_buffer front_info;
++   bigtime_t front_refused_at;
++
++   /* One staging buffer per queue slot, for app_server's copy. */
++   struct staging staging[MAX_QUEUED];
++
++   struct params params;
++   struct completion queue[MAX_QUEUED];
++   unsigned queue_head, queue_count;
++   uint64_t submitted, finished;
++   bool thread_started;
++   pthread_t thread;
++} state = {
++   .lock = PTHREAD_MUTEX_INITIALIZER,
++   .changed = PTHREAD_COND_INITIALIZER,
++};
++
++
++/* HAIKU_AGX_PRESENT_TRACE=1: where each present's time goes, every 100. */
++static bool
++trace_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *value = getenv("HAIKU_AGX_PRESENT_TRACE");
++      enabled = value && strcmp(value, "0") != 0;
++   }
++   return enabled;
++}
++
++static struct {
++   unsigned count;
++   bigtime_t dispatch, gpu, back;
++   uint64_t pixels;
++} trace;
++
++static void
++trace_add(bigtime_t *field, bigtime_t time)
++{
++   if (trace_enabled())
++      p_atomic_add(field, time);
++}
++
++
++void
++haiku_agx_present_add_screen(struct pipe_screen *screen)
++{
++   pthread_mutex_lock(&state.lock);
++   for (unsigned i = 0; i < MAX_SCREENS; i++) {
++      if (state.screens[i] == NULL || state.screens[i] == screen) {
++         state.screens[i] = screen;
++         break;
++      }
++   }
++   pthread_mutex_unlock(&state.lock);
++}
++
++
++bool
++haiku_agx_present_has_screen(struct pipe_screen *screen)
++{
++   bool found = false;
++   pthread_mutex_lock(&state.lock);
++   for (unsigned i = 0; i < MAX_SCREENS && !found; i++)
++      found = screen != NULL && state.screens[i] == screen;
++   pthread_mutex_unlock(&state.lock);
++   return found;
++}
++
++
++static void *
++completion_thread(void *data)
++{
++   (void)data;
++   pthread_mutex_lock(&state.lock);
++   for (;;) {
++      while (state.queue_count == 0)
++         pthread_cond_wait(&state.changed, &state.lock);
++      struct completion *entry = &state.queue[state.queue_head];
++      struct pipe_screen *screen = state.screen;
++      pthread_mutex_unlock(&state.lock);
++
++      if (entry->fence != NULL) {
++         screen->fence_finish(screen, NULL, entry->fence, OS_TIMEOUT_INFINITE);
++         screen->fence_reference(screen, &entry->fence, NULL);
++      }
++      bigtime_t done = system_time();
++      trace_add(&trace.gpu, done - entry->submitted);
++      /* The GPU's writes are coherent with the processor's caches. */
++      if (entry->back_bits != NULL) {
++         for (unsigned i = 0; i < entry->back_count; i++) {
++            const struct back_copy *copy = &entry->back[i];
++            const uint8_t *source = entry->staging + copy->source;
++            uint8_t *destination = entry->back_bits + copy->destination;
++            for (uint32_t row = 0; row < copy->rows; row++) {
++               memcpy(destination, source, copy->bytes);
++               source += copy->bytes;
++               destination += copy->destination_stride;
++            }
++         }
++      }
++      trace_add(&trace.back, system_time() - done);
++      if (trace_enabled() && p_atomic_inc_return(&trace.count) % 100 == 0) {
++         fprintf(stderr, "haiku agx present: per present %.3f ms dispatch, "
++                 "%.3f ms submit to done, %.3f ms app_server's copy, "
++                 "%.2f Mpx\n", trace.dispatch / 100000.0, trace.gpu / 100000.0,
++                 trace.back / 100000.0, trace.pixels / 100.0e6);
++         trace.dispatch = trace.gpu = trace.back = 0;
++         trace.pixels = 0;
++      }
++      if (entry->completed != NULL)
++         entry->completed(entry->cookie);
++
++      pthread_mutex_lock(&state.lock);
++      state.queue_head = (state.queue_head + 1) % MAX_QUEUED;
++      state.queue_count--;
++      state.finished++;
++      pthread_cond_broadcast(&state.changed);
++   }
++   return NULL;
++}
++
++
++/* With the lock held: until the GPU has finished every present, so that
++ * nothing still writes memory that is let go of. */
++static void
++wait_idle_locked(void)
++{
++   while (state.submitted != state.finished)
++      pthread_cond_wait(&state.changed, &state.lock);
++}
++
++
++static void
++drop_front(void)
++{
++   wait_idle_locked();
++   pipe_resource_reference(&state.front, NULL);
++   memset(&state.front_info, 0, sizeof(state.front_info));
++}
++
++
++static void
++drop_staging(void)
++{
++   wait_idle_locked();
++   for (unsigned i = 0; i < MAX_QUEUED; i++) {
++      pipe_resource_reference(&state.staging[i].buffer, NULL);
++      state.staging[i].map = NULL;
++      state.staging[i].size = 0;
++   }
++}
++
++
++/* The frame buffer as a GPU buffer; bytes_per_row 0 takes it as it is. */
++static bool
++acquire_front(uint32_t bytes_per_row)
++{
++   if (state.front == NULL) {
++      const bigtime_t now = system_time();
++      /* Asking costs a round trip; after a refusal, later. */
++      if (state.front_refused_at != 0 && now - state.front_refused_at < 1000000)
++         return false;
++      state.front = agx_haiku_frame_buffer_create(state.screen,
++                                                  &state.front_info);
++      const struct apple_agx_haiku_frame_buffer *info = &state.front_info;
++      if (state.front != NULL
++          && (info->width == 0 || info->height == 0
++              || (info->depth != 30 && info->depth != 32)
++              || info->bytes_per_row < info->width * 4
++              || info->offset + (uint64_t)info->bytes_per_row * info->height
++                 > state.front->width0)) {
++         pipe_resource_reference(&state.front, NULL);
++      }
++      if (state.front == NULL) {
++         state.front_refused_at = now;
++         if (trace_enabled())
++            fprintf(stderr, "haiku agx present: no frame buffer (%s)\n",
++                    strerror(errno));
++         return false;
++      }
++      state.front_refused_at = 0;
++      if (trace_enabled()) {
++         fprintf(stderr, "haiku agx present: frame buffer %ux%u, %u bytes a "
++                 "row, depth %u, at %#llx\n", info->width, info->height,
++                 info->bytes_per_row, info->depth,
++                 (unsigned long long)info->physical);
++      }
++   }
++   return bytes_per_row == 0 || bytes_per_row == state.front_info.bytes_per_row;
++}
++
++
++static bool
++acquire_staging(unsigned slot, uint32_t size)
++{
++   struct staging *staging = &state.staging[slot];
++   if (staging->buffer != NULL && staging->size >= size)
++      return true;
++   pipe_resource_reference(&staging->buffer, NULL);
++   staging->map = NULL;
++   staging->size = 0;
++   /* grows in steps of 4 MiB */
++   size = align(size, 4 << 20);
++   struct pipe_resource templ = {
++      .target = PIPE_BUFFER,
++      .format = PIPE_FORMAT_R8_UNORM,
++      .width0 = size,
++      .height0 = 1,
++      .depth0 = 1,
++      .array_size = 1,
++      .bind = PIPE_BIND_SHADER_BUFFER,
++      .usage = PIPE_USAGE_STAGING,
++   };
++   staging->buffer = state.screen->resource_create(state.screen, &templ);
++   if (staging->buffer == NULL)
++      return false;
++   staging->map = agx_haiku_resource_cpu_map(staging->buffer);
++   if (staging->map == NULL) {
++      pipe_resource_reference(&staging->buffer, NULL);
++      return false;
++   }
++   staging->size = size;
++   return true;
++}
++
++
++static nir_def *
++load_params(nir_builder *b, unsigned components, nir_def *offset)
++{
++   return nir_load_ubo(b, components, 32, nir_imm_int(b, 0), offset,
++                       .align_mul = 4, .align_offset = 0, .range = ~0);
++}
++
++
++/* Stores the invocation's pixels at start in SSBO index: all four with one
++ * store when they are inside the copy, else the ones that are, one by one. */
++static void
++store_pixels(nir_builder *b, unsigned index, nir_def *start, nir_def *all,
++             nir_def **pixels, nir_def *whole, nir_def *first, nir_def *width)
++{
++   nir_def *buffer = nir_imm_int(b, index);
++   nir_push_if(b, whole);
++   nir_store_ssbo(b, all, buffer, start,
++                  .write_mask = (1 << PIXELS_PER_INVOCATION) - 1, .align_mul = 4);
++   nir_push_else(b, NULL);
++   for (int k = 0; k < PIXELS_PER_INVOCATION - 1; k++) {
++      nir_push_if(b, nir_ult(b, nir_iadd_imm(b, first, k), width));
++      nir_store_ssbo(b, pixels[k], buffer, nir_iadd_imm(b, start, 4 * k),
++                     .write_mask = 0x1, .align_mul = 4);
++      nir_pop_if(b, NULL);
++   }
++   nir_pop_if(b, NULL);
++}
++
++
++/* 8 bits of a channel (0 to 255) as app_server makes 10 bits of them
++ * (HWInterface::_CopyToFront(): value * 1023 / 255). */
++static nir_def *
++ten_bits(nir_builder *b, nir_def *byte)
++{
++   return nir_udiv_imm(b, nir_imul_imm(b, byte, 1023), 255);
++}
++
++
++/* One workgroup a GROUP_PIXELS x BLOCK_HEIGHT block of one copy: the copy is
++ * found by a binary search of the copies' first workgroups. */
++static void *
++create_shader(struct pipe_context *pipe)
++{
++   struct pipe_screen *screen = pipe->screen;
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
++      screen->nir_options[MESA_SHADER_COMPUTE], "haiku agx present");
++   b.shader->info.workgroup_size[0] = BLOCK_WIDTH;
++   b.shader->info.workgroup_size[1] = BLOCK_HEIGHT;
++   b.shader->info.workgroup_size[2] = 1;
++   b.shader->info.num_ubos = 1;
++   b.shader->info.num_ssbos = 2;
++   b.shader->info.num_textures = 1;
++   BITSET_SET(b.shader->info.textures_used, 0);
++   BITSET_SET(b.shader->info.samplers_used, 0);
++   nir_variable *params = nir_variable_create(b.shader, nir_var_mem_ubo,
++      glsl_array_type(glsl_uint_type(), sizeof(struct params) / 4, 0), "params");
++   params->data.driver_location = 0;
++   nir_variable *front = nir_variable_create(b.shader, nir_var_mem_ssbo,
++      glsl_array_type(glsl_uint_type(), 0, 4), "front");
++   front->data.binding = 0;
++   nir_variable *staging = nir_variable_create(b.shader, nir_var_mem_ssbo,
++      glsl_array_type(glsl_uint_type(), 0, 4), "staging");
++   staging->data.binding = 1;
++
++   nir_def *zero = nir_imm_int(&b, 0);
++   nir_def *header = load_params(&b, 4, zero);
++   nir_def *count = nir_channel(&b, header, 0);
++   nir_def *workgroup = nir_load_workgroup_id(&b);
++   nir_def *group = nir_iadd(&b,
++      nir_imul(&b, nir_channel(&b, workgroup, 1), nir_channel(&b, header, 1)),
++      nir_channel(&b, workgroup, 0));
++
++   nir_push_if(&b, nir_ult(&b, group, nir_channel(&b, header, 2)));
++   {
++      /* The last copy whose first workgroup is not past this one. */
++      nir_def *lo = zero, *hi = count;
++      for (int i = 0; i < 10; i++) {  /* 2^10 > MAX_COPIES */
++         nir_def *mid = nir_ushr_imm(&b, nir_iadd(&b, lo, hi), 1);
++         nir_def *first = load_params(&b, 1, nir_iadd_imm(&b,
++            nir_imul_imm(&b, mid, ENTRY_BYTES), HEADER_BYTES + FIRST_GROUP_OFFSET));
++         nir_def *take = nir_uge(&b, group, first);
++         lo = nir_bcsel(&b, take, mid, lo);
++         hi = nir_bcsel(&b, take, hi, mid);
++      }
++      nir_def *entry = nir_iadd_imm(&b, nir_imul_imm(&b, lo, ENTRY_BYTES),
++                                    HEADER_BYTES);
++      nir_def *e0 = load_params(&b, 4, entry);
++      nir_def *e1 = load_params(&b, 4, nir_iadd_imm(&b, entry, 16));
++      nir_def *e2 = load_params(&b, 4, nir_iadd_imm(&b, entry, 32));
++      nir_def *width = nir_channel(&b, e0, 0);
++      nir_def *height = nir_channel(&b, e0, 1);
++      nir_def *groups_x = nir_channel(&b, e1, 2);
++      nir_def *local = nir_isub(&b, group, nir_channel(&b, e1, 3));
++      nir_def *block_x = nir_umod(&b, local, groups_x);
++      nir_def *block_y = nir_udiv(&b, local, groups_x);
++      nir_def *lid = nir_load_local_invocation_id(&b);
++      nir_def *x = nir_iadd(&b, nir_imul_imm(&b, block_x, GROUP_PIXELS),
++                            nir_imul_imm(&b, nir_channel(&b, lid, 0),
++                                         PIXELS_PER_INVOCATION));
++      nir_def *y = nir_iadd(&b, nir_imul_imm(&b, block_y, BLOCK_HEIGHT),
++                            nir_channel(&b, lid, 1));
++
++      nir_push_if(&b, nir_iand(&b, nir_ult(&b, x, width), nir_ult(&b, y, height)));
++      {
++         nir_def *last = nir_iadd_imm(&b, width, -1);
++         nir_def *v = nir_ffma(&b, nir_u2f32(&b, y), nir_channel(&b, e2, 3),
++                               nir_channel(&b, e2, 1));
++         nir_def *rgb30 = nir_ieq_imm(&b, nir_channel(&b, e1, 1), FORMAT_RGB30);
++         nir_def *pixels[PIXELS_PER_INVOCATION];
++         for (int k = 0; k < PIXELS_PER_INVOCATION; k++) {
++            /* past the copy's end: fetched in it, never stored */
++            nir_def *column = nir_umin(&b, nir_iadd_imm(&b, x, k), last);
++            nir_def *u = nir_ffma(&b, nir_u2f32(&b, column),
++                                  nir_channel(&b, e2, 2), nir_channel(&b, e2, 0));
++            nir_def *texel = nir_txl(&b, nir_vec2(&b, u, v), nir_imm_float(&b, 0),
++                                     .texture_index = 0, .sampler_index = 0,
++                                     .dim = GLSL_SAMPLER_DIM_2D,
++                                     .dest_type = nir_type_float32);
++            nir_def *bytes = nir_f2u32(&b, nir_fround_even(&b,
++               nir_fmul_imm(&b, nir_fsat(&b, texel), 255.0)));
++            nir_def *r = nir_channel(&b, bytes, 0);
++            nir_def *g = nir_channel(&b, bytes, 1);
++            nir_def *bl = nir_channel(&b, bytes, 2);
++            /* B, G, R, A in memory (B_RGB32, opaque as app_server's) */
++            nir_def *bgra = nir_ior(&b,
++               nir_ior(&b, bl, nir_ishl_imm(&b, g, 8)),
++               nir_ior_imm(&b, nir_ishl_imm(&b, r, 16), 0xff000000u));
++            /* B_RGB30: blue, green, red, 10 bits each from bit 0 */
++            nir_def *ten = nir_ior(&b,
++               nir_ior(&b, ten_bits(&b, bl), nir_ishl_imm(&b, ten_bits(&b, g), 10)),
++               nir_ishl_imm(&b, ten_bits(&b, r), 20));
++            pixels[k] = nir_bcsel(&b, rgb30, ten, bgra);
++         }
++         nir_def *all = nir_vec(&b, pixels, PIXELS_PER_INVOCATION);
++         nir_def *whole = nir_ult(&b, nir_iadd_imm(&b, x, PIXELS_PER_INVOCATION - 1),
++                                  width);
++         nir_def *start = nir_iadd(&b, nir_channel(&b, e0, 2),
++            nir_iadd(&b, nir_imul(&b, y, nir_channel(&b, e0, 3)),
++                     nir_imul_imm(&b, x, 4)));
++         nir_push_if(&b, nir_ieq_imm(&b, nir_channel(&b, e1, 0), TARGET_FRONT));
++         store_pixels(&b, 0, start, all, pixels, whole, x, width);
++         nir_push_else(&b, NULL);
++         store_pixels(&b, 1, start, all, pixels, whole, x, width);
++         nir_pop_if(&b, NULL);
++      }
++      nir_pop_if(&b, NULL);
++   }
++   nir_pop_if(&b, NULL);
++
++   nir_validate_shader(b.shader, "haiku agx present");
++   struct pipe_compute_state cs = {
++      .ir_type = PIPE_SHADER_IR_NIR,
++      .prog = b.shader,
++   };
++   /* asahi takes the NIR and frees it */
++   return pipe->create_compute_state(pipe, &cs);
++}
++
++
++/* A rectangle (frame buffer pixels, both edges included) clipped to
++ * [x0, x1) x [y0, y1): its top left and size. */
++static bool
++clip_rect(const int32_t *r, int64_t x0, int64_t y0, int64_t x1, int64_t y1,
++          int32_t out[4])
++{
++   int64_t left = MAX2((int64_t)r[0], x0);
++   int64_t top = MAX2((int64_t)r[1], y0);
++   int64_t right = MIN2((int64_t)r[2] + 1, x1);
++   int64_t bottom = MIN2((int64_t)r[3] + 1, y1);
++   if (right <= left || bottom <= top)
++      return false;
++   out[0] = left;
++   out[1] = top;
++   out[2] = right - left;
++   out[3] = bottom - top;
++   return true;
++}
++
++
++/* Where the image goes: its top left in frame buffer pixels and the size it
++ * is enlarged to there. */
++struct placement {
++   int32_t origin_x, origin_y;
++   uint32_t width, height;
++};
++
++
++static void
++add_copy(enum copy_target target, enum copy_format format, const int32_t *c,
++         const struct placement *at, uint32_t offset, uint32_t stride,
++         uint32_t *total_groups)
++{
++   struct copy_header *header = &state.params.header;
++   const uint32_t groups_x = DIV_ROUND_UP(c[2], GROUP_PIXELS);
++   const uint32_t groups = groups_x * DIV_ROUND_UP(c[3], BLOCK_HEIGHT);
++   state.params.copies[header->count++] = (struct copy_entry) {
++      .width = c[2],
++      .height = c[3],
++      .offset = offset,
++      .stride = stride,
++      .target = target,
++      .format = format,
++      .groups_x = groups_x,
++      .first_group = *total_groups,
++      .u0 = (c[0] - at->origin_x + 0.5f) / at->width,
++      .v0 = (c[1] - at->origin_y + 0.5f) / at->height,
++      .du = 1.0f / at->width,
++      .dv = 1.0f / at->height,
++   };
++   *total_groups += groups;
++   if (trace_enabled())
++      trace.pixels += (uint64_t)c[2] * c[3];
++}
++
++
++static void release_at_exit(void);
++
++
++/* With the lock held: the shader, the screen, the helper thread, a slot. */
++static int
++begin_locked(struct st_context *st, struct pipe_resource *image,
++             unsigned frames_in_flight)
++{
++   struct pipe_screen *screen = st->screen;
++   if (state.screen != NULL && state.screen != screen)
++      return -1;
++   state.screen = screen;
++   if (!state.thread_started) {
++      atexit(release_at_exit);
++      if (pthread_create(&state.thread, NULL, completion_thread, NULL) != 0)
++         return -1;
++      state.thread_started = true;
++   }
++   unsigned in_flight = frames_in_flight ? MIN2(frames_in_flight, MAX_QUEUED) : 2;
++   while (state.submitted - state.finished >= in_flight
++          || state.queue_count == MAX_QUEUED)
++      pthread_cond_wait(&state.changed, &state.lock);
++   return 0;
++}
++
++
++/* With the lock held, the copies in state.params: one dispatch from image
++ * with the filter, a flush, and the queue entry for the helper. */
++static int
++dispatch_locked(struct st_context *st, struct pipe_resource *image, bool filter,
++                struct pipe_resource *staging, struct completion *entry)
++{
++   struct pipe_context *pipe = st->pipe;
++   uint32_t total_groups = state.params.header.total_groups;
++   const uint32_t grid_x = MIN2(total_groups, MAX_GRID_X);
++   const uint32_t grid_y = DIV_ROUND_UP(total_groups, grid_x);
++   state.params.header.grid_x = grid_x;
++
++   if (state.shader == NULL || state.shader_pipe != pipe) {
++      /* A shader of a context that may be gone stays behind. */
++      state.shader = create_shader(pipe);
++      state.shader_pipe = pipe;
++      if (state.shader == NULL)
++         return -1;
++   }
++
++   bigtime_t start = system_time();
++   struct cso_context *cso = st->cso_context;
++   cso_save_compute_state(cso, CSO_BIT_COMPUTE_SHADER | CSO_BIT_COMPUTE_SAMPLERS);
++   cso_set_compute_shader_handle(cso, state.shader);
++
++   struct pipe_sampler_view templ;
++   u_sampler_view_default_template(&templ, image, util_format_linear(image->format));
++   struct pipe_sampler_view *view = pipe->create_sampler_view(pipe, image, &templ);
++   if (view == NULL) {
++      cso_restore_compute_state(cso);
++      return -1;
++   }
++   pipe->set_sampler_views(pipe, MESA_SHADER_COMPUTE, 0, 1, 0, &view);
++   const enum pipe_tex_filter tex_filter =
++      filter ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
++   struct pipe_sampler_state sampler = {
++      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
++      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
++      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
++      .min_img_filter = tex_filter,
++      .mag_img_filter = tex_filter,
++      .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
++   };
++   const struct pipe_sampler_state *samplers[1] = { &sampler };
++   cso_set_samplers(cso, MESA_SHADER_COMPUTE, 1, samplers);
++
++   const unsigned params_bytes = HEADER_BYTES + state.params.header.count * ENTRY_BYTES;
++   struct pipe_constant_buffer cb = {
++      .buffer_size = params_bytes,
++      .user_buffer = &state.params,
++   };
++   pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, 0, &cb);
++
++   /* A copy into one target only still has both bound. */
++   struct pipe_resource *second = staging != NULL ? staging : state.front;
++   struct pipe_shader_buffer buffers[2] = {
++      { .buffer = state.front, .buffer_size = state.front->width0 },
++      { .buffer = second, .buffer_size = second->width0 },
++   };
++   pipe->set_shader_buffers(pipe, MESA_SHADER_COMPUTE, 0, 2, buffers,
++                            staging != NULL ? 0x3 : 0x1);
++
++   struct pipe_grid_info info = {
++      .block = { BLOCK_WIDTH, BLOCK_HEIGHT, 1 },
++      .grid = { grid_x, grid_y, 1 },
++   };
++   pipe->launch_grid(pipe, &info);
++
++   pipe->sampler_view_release(pipe, view);
++   cso_restore_compute_state(cso);
++   /* Unbound by hand: st/mesa would not, if its own shader does not use
++    * them. */
++   pipe->set_sampler_views(pipe, MESA_SHADER_COMPUTE, 0, 0,
++                           MAX2(st->state.num_sampler_views[MESA_SHADER_COMPUTE], 1),
++                           NULL);
++   st->state.num_sampler_views[MESA_SHADER_COMPUTE] = 0;
++   pipe->set_shader_buffers(pipe, MESA_SHADER_COMPUTE, 0, 2, NULL, 0);
++   pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, 0, NULL);
++   ST_SET_STATE4(st->ctx->NewDriverState, ST_NEW_CS_CONSTANTS,
++                 ST_NEW_CS_SSBOS, ST_NEW_CS_SAMPLER_VIEWS,
++                 ST_NEW_CS_SAMPLERS);
++   ST_SET_STATE(st->ctx->NewDriverState, ST_NEW_CS_UBOS);
++
++   entry->fence = NULL;
++   pipe->flush(pipe, &entry->fence, 0);
++   entry->submitted = system_time();
++   trace_add(&trace.dispatch, entry->submitted - start);
++   state.queue_count++;
++   state.submitted++;
++   pthread_cond_broadcast(&state.changed);
++   return 0;
++}
++
++
++/* Any four-channel colour image the shader can sample as floats. */
++static bool
++image_takes(const struct pipe_resource *image)
++{
++   return (image->target == PIPE_TEXTURE_2D || image->target == PIPE_TEXTURE_RECT)
++      && image->nr_samples <= 1 && !util_format_is_compressed(image->format)
++      && !util_format_is_pure_integer(image->format)
++      && !util_format_is_depth_or_stencil(image->format)
++      && image->width0 > 0 && image->height0 > 0;
++}
++
++
++int
++haiku_agx_present(struct st_context *st, struct pipe_resource *image,
++                  const struct summit_haiku_present *p)
++{
++   if (image == NULL || p == NULL || p->version < 1 || p->version > 2
++       || (p->version >= 2 && p->flags != 0)
++       || (p->rect_count > 0 && p->rects == NULL))
++      return -1;
++   if (!haiku_agx_present_has_screen(st->screen))
++      return -10;
++   if (!image_takes(image))
++      return -2;
++
++   pthread_mutex_lock(&state.lock);
++   int result = begin_locked(st, image, p->frames_in_flight);
++   if (result != 0) {
++      pthread_mutex_unlock(&state.lock);
++      return result;
++   }
++
++   bool has_front = false, has_back = false;
++   if (p->front_bytes_per_row != 0) {
++      has_front = acquire_front(p->front_bytes_per_row);
++      if (!has_front)
++         result = -3;
++   }
++   if (result == 0 && p->back_bits != NULL) {
++      if (p->back_width == 0 || p->back_height == 0
++          || p->back_bytes_per_row < p->back_width * 4)
++         result = -4;
++      else
++         has_back = true;
++   }
++   /* the dispatch binds the frame buffer whatever it copies into */
++   if (result == 0 && has_back && !has_front && !acquire_front(0))
++      result = -3;
++   if (result != 0 || (!has_front && !has_back) || p->rect_count == 0) {
++      pthread_mutex_unlock(&state.lock);
++      if (result == 0 && p->completed != NULL)
++         p->completed(p->cookie);
++      return result;
++   }
++
++   const unsigned tail = (state.queue_head + state.queue_count) % MAX_QUEUED;
++   struct completion *entry = &state.queue[tail];
++   entry->back_count = 0;
++   entry->back_bits = NULL;
++   entry->staging = NULL;
++   state.params.header = (struct copy_header) { 0 };
++   uint32_t total_groups = 0;
++   const struct placement at = {
++      .origin_x = p->origin_x, .origin_y = p->origin_y,
++      .width = image->width0, .height = image->height0,
++   };
++   const struct apple_agx_haiku_frame_buffer *fb = &state.front_info;
++   const enum copy_format front_format =
++      fb->depth == 30 ? FORMAT_RGB30 : FORMAT_BGRA8888;
++
++   /* app_server's copy: the rectangles one after the other in the slot's
++    * staging buffer */
++   int32_t back_rects[MAX_RECTS][4];
++   unsigned back_count = 0;
++   uint64_t staging_bytes = 0;
++   for (uint32_t i = 0; has_back && i < p->rect_count && i < MAX_RECTS; i++) {
++      int32_t *c = back_rects[back_count];
++      if (clip_rect(p->rects + i * 4, MAX2(at.origin_x, 0), MAX2(at.origin_y, 0),
++                    MIN2((int64_t)at.origin_x + at.width, (int64_t)p->back_width),
++                    MIN2((int64_t)at.origin_y + at.height, (int64_t)p->back_height),
++                    c)) {
++         staging_bytes += (uint64_t)c[2] * c[3] * 4;
++         back_count++;
++      }
++   }
++   if (back_count != 0
++       && (staging_bytes >= (1ull << 31) || !acquire_staging(tail, staging_bytes))) {
++      pthread_mutex_unlock(&state.lock);
++      return -4;
++   }
++
++   for (uint32_t i = 0; has_front && i < p->rect_count && i < MAX_RECTS; i++) {
++      int32_t c[4];
++      if (clip_rect(p->rects + i * 4, MAX2(at.origin_x, 0), MAX2(at.origin_y, 0),
++                    MIN2((int64_t)at.origin_x + at.width, (int64_t)fb->width),
++                    MIN2((int64_t)at.origin_y + at.height, (int64_t)fb->height),
++                    c)) {
++         add_copy(TARGET_FRONT, front_format, c, &at,
++                  fb->offset + (uint32_t)c[1] * fb->bytes_per_row + (uint32_t)c[0] * 4,
++                  fb->bytes_per_row, &total_groups);
++      }
++   }
++   uint32_t staging_offset = 0;
++   for (unsigned i = 0; i < back_count; i++) {
++      const int32_t *c = back_rects[i];
++      add_copy(TARGET_STAGING, FORMAT_BGRA8888, c, &at, staging_offset,
++               (uint32_t)c[2] * 4, &total_groups);
++      entry->back[i] = (struct back_copy) {
++         .source = staging_offset,
++         .destination = (uint32_t)c[1] * p->back_bytes_per_row + (uint32_t)c[0] * 4,
++         .bytes = (uint32_t)c[2] * 4,
++         .rows = (uint32_t)c[3],
++         .destination_stride = p->back_bytes_per_row,
++      };
++      staging_offset += (uint32_t)c[2] * c[3] * 4;
++   }
++   if (state.params.header.count == 0) {
++      pthread_mutex_unlock(&state.lock);
++      return -5;
++   }
++   state.params.header.total_groups = total_groups;
++   if (back_count != 0) {
++      entry->back_count = back_count;
++      entry->back_bits = (uint8_t *)p->back_bits;
++      entry->staging = state.staging[tail].map;
++   }
++   entry->completed = p->completed;
++   entry->cookie = p->cookie;
++   result = dispatch_locked(st, image, false,
++                            back_count != 0 ? state.staging[tail].buffer : NULL,
++                            entry);
++   pthread_mutex_unlock(&state.lock);
++   return result;
++}
++
++
++int
++haiku_agx_present_view(struct st_context *st, struct pipe_resource *image,
++                       const struct haiku_glview_target *t,
++                       void (*completed)(void *cookie), void *cookie,
++                       struct pipe_fence_handle **fence)
++{
++   if (image == NULL || t == NULL || t->rect_count == 0
++       || t->rect_count > HAIKU_GLVIEW_MAX_RECTS
++       || t->dest_width == 0 || t->dest_height == 0)
++      return -1;
++   if (!haiku_agx_present_has_screen(st->screen))
++      return -10;
++   if (!image_takes(image))
++      return -2;
++
++   pthread_mutex_lock(&state.lock);
++   int result = begin_locked(st, image, 2);
++   if (result == 0 && !acquire_front(t->front_bytes_per_row))
++      result = -3;
++   if (result != 0) {
++      pthread_mutex_unlock(&state.lock);
++      return result;
++   }
++
++   const unsigned tail = (state.queue_head + state.queue_count) % MAX_QUEUED;
++   struct completion *entry = &state.queue[tail];
++   entry->back_count = 0;
++   entry->back_bits = NULL;
++   entry->staging = NULL;
++   state.params.header = (struct copy_header) { 0 };
++   uint32_t total_groups = 0;
++   const struct placement at = {
++      .origin_x = t->origin_x, .origin_y = t->origin_y,
++      .width = t->dest_width, .height = t->dest_height,
++   };
++   const struct apple_agx_haiku_frame_buffer *fb = &state.front_info;
++   const enum copy_format front_format =
++      fb->depth == 30 ? FORMAT_RGB30 : FORMAT_BGRA8888;
++   for (uint32_t i = 0; i < t->rect_count; i++) {
++      int32_t c[4];
++      if (clip_rect(t->rects + i * 4, MAX2(at.origin_x, 0), MAX2(at.origin_y, 0),
++                    MIN2((int64_t)at.origin_x + at.width, (int64_t)fb->width),
++                    MIN2((int64_t)at.origin_y + at.height, (int64_t)fb->height),
++                    c)) {
++         add_copy(TARGET_FRONT, front_format, c, &at,
++                  fb->offset + (uint32_t)c[1] * fb->bytes_per_row + (uint32_t)c[0] * 4,
++                  fb->bytes_per_row, &total_groups);
++      }
++   }
++   if (state.params.header.count == 0) {
++      pthread_mutex_unlock(&state.lock);
++      return -5;
++   }
++   state.params.header.total_groups = total_groups;
++   entry->completed = completed;
++   entry->cookie = cookie;
++   result = dispatch_locked(st, image, t->filter != 0, NULL, entry);
++   if (result == 0 && fence != NULL)
++      st->screen->fence_reference(st->screen, fence, entry->fence);
++   pthread_mutex_unlock(&state.lock);
++   return result;
++}
++
++
++void
++haiku_agx_present_wait_idle(void)
++{
++   pthread_mutex_lock(&state.lock);
++   wait_idle_locked();
++   pthread_mutex_unlock(&state.lock);
++}
++
++
++void
++haiku_agx_present_release(struct pipe_screen *screen)
++{
++   pthread_mutex_lock(&state.lock);
++   if (state.screen != NULL && (screen == NULL || state.screen == screen)) {
++      drop_staging();
++      drop_front();
++      if (screen != NULL) {
++         state.screen = NULL;
++         state.shader = NULL;
++         state.shader_pipe = NULL;
++      }
++   }
++   if (screen != NULL) {
++      for (unsigned i = 0; i < MAX_SCREENS; i++) {
++         if (state.screens[i] == screen)
++            state.screens[i] = NULL;
++      }
++   }
++   pthread_mutex_unlock(&state.lock);
++}
++
++
++static void
++release_at_exit(void)
++{
++   haiku_agx_present_release(NULL);
++}
+diff --git a/src/egl/drivers/haiku/egl_haiku_agx_present.h b/src/egl/drivers/haiku/egl_haiku_agx_present.h
+new file mode 100644
+index 0000000..55a4a1f
+--- /dev/null
++++ b/src/egl/drivers/haiku/egl_haiku_agx_present.h
+@@ -0,0 +1,77 @@
++/*
++ * Copyright 2026, air/OS. SPDX-License-Identifier: MIT
++ *
++ * Presenting into the screen with Apple's M1 GPU (egl_haiku_agx_present.c):
++ * Summit's direct present and a BGLView's frames in a direct window.
++ */
++#ifndef EGL_HAIKU_AGX_PRESENT_H
++#define EGL_HAIKU_AGX_PRESENT_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct pipe_fence_handle;
++struct pipe_resource;
++struct pipe_screen;
++struct st_context;
++struct haiku_glview_target;
++
++/* As Summit's Mesa patches 06 and 07 have it for Zink (zink_haiku_present.h,
++ * the struct summit_haiku_present Summit's web process passes). Version 1
++ * is taken, and version 2 without flags: there is no deferred present here
++ * (summit_haiku_present_version() says 1). */
++struct summit_haiku_present {
++   uint32_t version;
++   int32_t origin_x, origin_y;
++   uint32_t rect_count;
++   const int32_t *rects;
++   uint32_t front_bytes_per_row;
++   void *back_bits;
++   uint32_t back_bytes_per_row;
++   uint32_t back_width, back_height;
++   uint32_t frames_in_flight;
++   void (*completed)(void *cookie);
++   void *cookie;
++   /* version 2 */
++   uint32_t flags;
++   int (*before_copy)(void *cookie, uint32_t attempt);
++};
++
++/* The screens of the GPU (asahi) in this process, the only ones that
++ * present this way. */
++void haiku_agx_present_add_screen(struct pipe_screen *screen);
++bool haiku_agx_present_has_screen(struct pipe_screen *screen);
++
++/* Copies the visible rectangles of image, the colour attachment of the
++ * framebuffer object the caller composited into, into the frame buffer and
++ * app_server's copy of the screen. The results of
++ * summit_haiku_present_framebuffer(): 0 when the copies were submitted, -1
++ * bad arguments, -2 an image the copy cannot take, -3 no frame buffer to be
++ * had or not the one described, -4 app_server's copy could not be written,
++ * -5 nothing visible, -10 not the GPU. */
++int haiku_agx_present(struct st_context *st, struct pipe_resource *image,
++                      const struct summit_haiku_present *present);
++
++/* A BGLView's frame (image) into the frame buffer where target says, enlarged
++ * to target's size; completed(cookie) once the GPU has done it, *fence (if
++ * not NULL) is the copy's. 0 when the copy was submitted, negative otherwise
++ * (as above). */
++int haiku_agx_present_view(struct st_context *st, struct pipe_resource *image,
++                           const struct haiku_glview_target *target,
++                           void (*completed)(void *cookie), void *cookie,
++                           struct pipe_fence_handle **fence);
++
++void haiku_agx_present_wait_idle(void);
++/* Waits for the GPU, then lets go of the frame buffer and the staging
++ * buffers (of the screen's, or of any for NULL). */
++void haiku_agx_present_release(struct pipe_screen *screen);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/egl/drivers/haiku/haiku_glview_present.h b/src/egl/drivers/haiku/haiku_glview_present.h
+new file mode 100644
+index 0000000..bc91942
+--- /dev/null
++++ b/src/egl/drivers/haiku/haiku_glview_present.h
+@@ -0,0 +1,108 @@
++/*
++ * Copyright 2026, air/OS. All rights reserved.
++ * Distributed under the terms of the MIT License.
++ *
++ * Between BGLView (libGL) and the EGL driver that renders for it (Mesa's
++ * EGL Haiku driver, libEGL_mesa), for putting a frame straight into the
++ * screen when the view is in a direct window.
++ *
++ * BGLView knows where its window is on the screen and which parts of it can
++ * be seen (BDirectWindow::DirectConnected); the EGL driver has the frame. At
++ * each swap the driver asks the view where the frame may go, copies it there
++ * with the GPU, and says what it did. The window is held where it is from the
++ * question to the answer, and the view does not let the window system move
++ * it again until the GPU has finished the copies.
++ *
++ * libGL exports haiku_glview_api(); the driver finds it with dlsym(), so an
++ * older libGL (or another BitmapHook) simply means no direct presents. The
++ * same file is in libglvnd (src/HGL) and in Mesa (src/egl/drivers/haiku);
++ * keep the two alike.
++ */
++#ifndef HAIKU_GLVIEW_PRESENT_H
++#define HAIKU_GLVIEW_PRESENT_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define HAIKU_GLVIEW_API_VERSION 2
++#define HAIKU_GLVIEW_MAX_RECTS 64
++
++/* Where a frame goes, in frame buffer pixels. */
++struct haiku_glview_target {
++	/* the frame's top left */
++	int32_t origin_x, origin_y;
++	/* the size it covers on the screen: larger than the frame on a desktop
++	 * drawn at a higher density, where it is enlarged on the way, filtered
++	 * unless the scale is a whole number */
++	uint32_t dest_width, dest_height;
++	uint32_t filter;
++	/* the frame buffer's row length, to recognise it */
++	uint32_t front_bytes_per_row;
++	/* the visible parts: left, top, right, bottom each, both edges
++	 * included, within the frame's place */
++	uint32_t rect_count;
++	int32_t rects[HAIKU_GLVIEW_MAX_RECTS * 4];
++};
++
++/* Frame buffer formats besides B_RGB32 and B_RGBA32 a driver can present
++ * into (accept_formats(), version 2). */
++enum {
++	/* B_RGB30: 10 bits each of blue, green and red from bit 0, in four
++	 * bytes (the boot frame buffer of Apple's Macs) */
++	HAIKU_GLVIEW_FORMAT_RGB30 = 1 << 0,
++};
++
++/* What a present did, for presented(). */
++enum {
++	HAIKU_GLVIEW_NOT_PRESENTED = 0,
++	/* the copies are on the GPU; completed() follows once they are done */
++	HAIKU_GLVIEW_PRESENTED_ASYNC = 1,
++	/* the copies are done */
++	HAIKU_GLVIEW_PRESENTED = 2,
++};
++
++struct haiku_glview_api {
++	uint32_t version;
++
++	/* The driver's surface for the view whose BitmapHook is window, and how
++	 * to put its last frame back into the screen: represent() is called
++	 * with the view's context current on the calling thread (the view takes
++	 * its GL lock first), when the window is uncovered after the program
++	 * stopped drawing. Returns false for a BitmapHook that is not a
++	 * BGLView's. */
++	bool (*attach)(void *window, void *surface,
++		void (*represent)(void *surface));
++	/* The surface is going away; nothing is presented for it after this. */
++	void (*detach)(void *window);
++
++	/* At a swap, with interval the surface's swap interval: whether the
++	 * frame can go into the screen, and where. Waits for the display's
++	 * blank first when interval is above 0. True holds the window where it
++	 * is until presented(). */
++	bool (*target)(void *window, int interval,
++		struct haiku_glview_target *target);
++	/* After target() returned true. */
++	void (*presented)(void *window, int result);
++	/* The GPU finished the copies of a HAIKU_GLVIEW_PRESENTED_ASYNC
++	 * present. Any thread. */
++	void (*completed)(void *window);
++
++	/* Version 2. The frame buffer formats (HAIKU_GLVIEW_FORMAT_*) the
++	 * driver can present into for the view, after attach(); without, only
++	 * B_RGB32 and B_RGBA32. The target does not say which one the frame
++	 * buffer has: the driver knows its frame buffer. */
++	void (*accept_formats)(void *window, uint32_t formats);
++};
++
++/* Exported by libGL. */
++const struct haiku_glview_api *haiku_glview_api(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* HAIKU_GLVIEW_PRESENT_H */
+diff --git a/src/egl/egl-glvnd-symbols.txt b/src/egl/egl-glvnd-symbols.txt
+index 28a74b9..4eba614 100644
+--- a/src/egl/egl-glvnd-symbols.txt
++++ b/src/egl/egl-glvnd-symbols.txt
+@@ -2,3 +2,7 @@ __egl_Main
+ MesaGLInteropEGLQueryDeviceInfo
+ MesaGLInteropEGLExportObject
+ MesaGLInteropEGLFlushObjects
++summit_haiku_present_framebuffer (optional)
++summit_haiku_present_wait_idle (optional)
++summit_haiku_present_release (optional)
++summit_haiku_present_version (optional)
+diff --git a/src/egl/egl-glvnd.sym b/src/egl/egl-glvnd.sym
+index dea13b7..7bb89ef 100644
+--- a/src/egl/egl-glvnd.sym
++++ b/src/egl/egl-glvnd.sym
+@@ -1,5 +1,9 @@
+ {
+ 	global:
++		summit_haiku_present_framebuffer;
++		summit_haiku_present_wait_idle;
++		summit_haiku_present_release;
++		summit_haiku_present_version;
+ 		__egl_Main;
+ 		MesaGLInteropEGLQueryDeviceInfo;
+ 		MesaGLInteropEGLExportObject;
+diff --git a/src/egl/egl-symbols.txt b/src/egl/egl-symbols.txt
+index cf2c453..16f2709 100644
+--- a/src/egl/egl-symbols.txt
++++ b/src/egl/egl-symbols.txt
+@@ -45,3 +45,7 @@ eglWaitSync
+ MesaGLInteropEGLQueryDeviceInfo
+ MesaGLInteropEGLExportObject
+ MesaGLInteropEGLFlushObjects
++summit_haiku_present_framebuffer (optional)
++summit_haiku_present_wait_idle (optional)
++summit_haiku_present_release (optional)
++summit_haiku_present_version (optional)
+diff --git a/src/egl/egl.sym b/src/egl/egl.sym
+index e2e7b13..ab01ebf 100644
+--- a/src/egl/egl.sym
++++ b/src/egl/egl.sym
+@@ -1,5 +1,9 @@
+ {
+ 	global:
++		summit_haiku_present_framebuffer;
++		summit_haiku_present_wait_idle;
++		summit_haiku_present_release;
++		summit_haiku_present_version;
+ 		egl*;
+ 		MesaGLInteropEGL*;
+ 	local:
 diff --git a/src/egl/main/eglglvnd.c b/src/egl/main/eglglvnd.c
 index b9bec22..e6fcfcd 100644
 --- a/src/egl/main/eglglvnd.c
@@ -819,10 +2444,20 @@ index b9bec22..e6fcfcd 100644
        assert(native_display == (void *)EGL_DEFAULT_DISPLAY);
        assert(attrib_list == NULL);
 diff --git a/src/egl/meson.build b/src/egl/meson.build
-index 7116969..554e048 100644
+index 7116969..1d1eb97 100644
 --- a/src/egl/meson.build
 +++ b/src/egl/meson.build
-@@ -148,7 +148,7 @@ elif with_platform_haiku
+@@ -142,13 +142,17 @@ elif with_platform_haiku
+     '-D_EGL_BUILT_IN_DRIVER_HAIKU',
+   ]
+   files_egl += files('drivers/haiku/egl_haiku.cpp')
++  if with_gallium_asahi
++    files_egl += files('drivers/haiku/egl_haiku_agx_present.c')
++    deps_for_egl += idep_nir
++  endif
+ 
+   incs_for_egl += [inc_gallium, inc_gallium_aux, inc_gallium_drivers, inc_gallium_winsys, inc_gallium_winsys_sw]
+   incs_for_egl += [inc_mesa]
    incs_for_egl += [include_directories('../gallium/frontends/hgl')]
  
    link_for_egl += [libmesa, libgallium, libswhgl, libsthgl, libglapi]
@@ -831,6 +2466,70 @@ index 7116969..554e048 100644
  elif with_platform_windows
    c_args_for_egl += [
      '-DEGLAPI=', '-DPUBLIC='
+diff --git a/src/gallium/drivers/asahi/agx_batch.c b/src/gallium/drivers/asahi/agx_batch.c
+index 9addbdd..6df6caa 100644
+--- a/src/gallium/drivers/asahi/agx_batch.c
++++ b/src/gallium/drivers/asahi/agx_batch.c
+@@ -702,7 +702,14 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
+    AGX_BATCH_FOREACH_BO_HANDLE(batch, handle) {
+       struct agx_bo *bo = agx_lookup_bo(dev, handle);
+ 
++#ifdef __HAIKU__
++      /* air/OS: no sync files and no buffers shared with other processes:
++       * a shared BO (the timestamp buffer) is synchronised as any other
++       * within the process, by its writer's sync object (below). */
++      if (false) {
++#else
+       if (bo->flags & AGX_BO_SHARED) {
++#endif
+          batch_debug(batch, "Waits on shared BO @ 0x%" PRIx64, bo->va->addr);
+ 
+          /* Get a sync file fd from the buffer */
+@@ -898,8 +905,13 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
+    if (ret == ENODEV)
+       abort();
+ 
+-   /* Now stash our batch fence into any shared BOs. */
+-   if (shared_bo_count) {
++   /* Now stash our batch fence into any shared BOs. (Inter-context waits
++    * leave NULL entries: nothing to stash, and on air/OS no sync file to
++    * stash it in.) */
++   bool any_shared_bo = false;
++   for (unsigned i = 0; i < shared_bo_count; i++)
++      any_shared_bo |= shared_bos[i] != NULL;
++   if (any_shared_bo) {
+       /* Convert our handle to a sync file */
+       int out_sync_fd = -1;
+       int ret = drmSyncobjExportSyncFile(dev->fd, batch->syncobj, &out_sync_fd);
+diff --git a/src/gallium/drivers/asahi/agx_disk_cache.c b/src/gallium/drivers/asahi/agx_disk_cache.c
+index 7b79070..38e8e78 100644
+--- a/src/gallium/drivers/asahi/agx_disk_cache.c
++++ b/src/gallium/drivers/asahi/agx_disk_cache.c
+@@ -208,12 +208,24 @@ agx_disk_cache_init(struct agx_screen *screen)
+ 
+    const char *renderer = screen->pscreen.get_name(&screen->pscreen);
+ 
++#ifdef __HAIKU__
++   /* Haiku has dladdr(), but not dl_iterate_phdr(): the library's file
++    * (its time stamp) identifies the build instead of its build ID note, as
++    * the air/OS V3D and Panfrost builds do. */
++   struct mesa_sha1 ctx;
++   uint8_t id_sha1[20];
++   _mesa_sha1_init(&ctx);
++   if (!disk_cache_get_function_identifier(agx_disk_cache_init, &ctx))
++      return;
++   _mesa_sha1_final(&ctx, id_sha1);
++#else
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(agx_disk_cache_init);
+    assert(note && build_id_length(note) == 20);
+ 
+    const uint8_t *id_sha1 = build_id_data(note);
+    assert(id_sha1);
++#endif
+ 
+    char timestamp[41];
+    _mesa_sha1_format(timestamp, id_sha1);
 diff --git a/src/gallium/drivers/asahi/agx_fence.c b/src/gallium/drivers/asahi/agx_fence.c
 index 51907f6..c36206b 100644
 --- a/src/gallium/drivers/asahi/agx_fence.c
@@ -903,7 +2602,7 @@ index 51907f6..c36206b 100644
     assert(!ret);
  
 diff --git a/src/gallium/drivers/asahi/agx_pipe.c b/src/gallium/drivers/asahi/agx_pipe.c
-index 226bf6c..96be22a 100644
+index 226bf6c..847eb8d 100644
 --- a/src/gallium/drivers/asahi/agx_pipe.c
 +++ b/src/gallium/drivers/asahi/agx_pipe.c
 @@ -249,9 +249,15 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
@@ -930,7 +2629,69 @@ index 226bf6c..96be22a 100644
     } else if (handle->type == WINSYS_HANDLE_TYPE_KMS) {
        rsrc_debug(rsrc, "Get handle: %p (KMS)\n", rsrc);
  
-@@ -608,8 +615,10 @@ agx_resource_destroy(struct pipe_screen *screen, struct pipe_resource *prsrc)
+@@ -590,6 +597,61 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
+    return &nresource->base;
+ }
+ 
++#ifdef __HAIKU__
++/* air/OS: the boot frame buffer as a buffer (PIPE_BUFFER) for shader stores,
++ * the GPU's way into the screen (egl_haiku_agx_present.c); info says where
++ * its pixels are. NULL where the kernel driver does not hand it out. */
++struct pipe_resource *
++agx_haiku_frame_buffer_create(struct pipe_screen *pscreen,
++                              struct apple_agx_haiku_frame_buffer *info)
++{
++   struct agx_device *dev = agx_device(pscreen);
++   struct agx_bo *bo = agx_bo_import_haiku_frame_buffer(dev, info);
++   if (bo == NULL)
++      return NULL;
++   if (bo->size >= (1ull << 32)) {
++      agx_bo_unreference(dev, bo);
++      return NULL;
++   }
++
++   struct agx_resource *rsc = CALLOC_STRUCT(agx_resource);
++   if (rsc == NULL) {
++      agx_bo_unreference(dev, bo);
++      return NULL;
++   }
++   struct pipe_resource *prsc = &rsc->base;
++   prsc->target = PIPE_BUFFER;
++   prsc->format = PIPE_FORMAT_R8_UINT;
++   prsc->width0 = bo->size;
++   prsc->height0 = 1;
++   prsc->depth0 = 1;
++   prsc->array_size = 1;
++   prsc->bind = PIPE_BIND_SHADER_BUFFER;
++   prsc->usage = PIPE_USAGE_DEFAULT;
++   prsc->screen = pscreen;
++   pipe_reference_init(&prsc->reference, 1);
++   rsc->modifier = DRM_FORMAT_MOD_LINEAR;
++   rsc->bo = bo;
++   agx_resource_setup(dev, rsc);
++   ail_make_miptree(&rsc->layout);
++   util_range_init(&rsc->valid_buffer_range);
++   util_range_add(prsc, &rsc->valid_buffer_range, 0, bo->size);
++   return prsc;
++}
++
++/* air/OS: the processor's address of a buffer of this screen's for as long
++ * as the buffer lives, without a transfer (and so without a context): for a
++ * staging buffer a helper thread reads once the GPU is done with it. */
++void *
++agx_haiku_resource_cpu_map(struct pipe_resource *prsc)
++{
++   struct agx_resource *rsrc = agx_resource(prsc);
++   if (rsrc->bo == NULL || (rsrc->bo->flags & AGX_BO_HAIKU_FOREIGN))
++      return NULL;
++   return agx_bo_map(rsrc->bo);
++}
++#endif
++
+ static struct pipe_resource *
+ agx_resource_create(struct pipe_screen *screen,
+                     const struct pipe_resource *templ)
+@@ -608,8 +670,10 @@ agx_resource_destroy(struct pipe_screen *screen, struct pipe_resource *prsrc)
     if (prsrc->target == PIPE_BUFFER)
        util_range_destroy(&rsrc->valid_buffer_range);
  
@@ -941,6 +2702,30 @@ index 226bf6c..96be22a 100644
  
     agx_bo_unreference(&agx_screen->dev, rsrc->bo);
     FREE(rsrc);
+diff --git a/src/gallium/drivers/asahi/agx_public.h b/src/gallium/drivers/asahi/agx_public.h
+index f75df1d..351e02b 100644
+--- a/src/gallium/drivers/asahi/agx_public.h
++++ b/src/gallium/drivers/asahi/agx_public.h
+@@ -14,6 +14,19 @@ struct renderonly;
+ struct pipe_screen *agx_screen_create(int fd, struct renderonly *ro,
+                                       const struct pipe_screen_config *config);
+ 
++#ifdef __HAIKU__
++struct apple_agx_haiku_frame_buffer;
++struct pipe_resource;
++
++/* air/OS: the boot frame buffer as a shader storage buffer, where the
++ * apple_agx driver hands it out (APPLE_AGX_HAIKU_NR_FRAME_BUFFER) */
++struct pipe_resource *
++agx_haiku_frame_buffer_create(struct pipe_screen *pscreen,
++                              struct apple_agx_haiku_frame_buffer *info);
++/* the processor's address of a buffer for as long as it lives */
++void *agx_haiku_resource_cpu_map(struct pipe_resource *prsc);
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/src/gallium/winsys/asahi/drm/asahi_drm_winsys.c b/src/gallium/winsys/asahi/drm/asahi_drm_winsys.c
 index f08df35..ef34be9 100644
 --- a/src/gallium/winsys/asahi/drm/asahi_drm_winsys.c

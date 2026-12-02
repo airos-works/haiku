@@ -2027,7 +2027,9 @@ G13G): milestones 0 to 3 of `state/agx-gpu-plan.md`. It serves Linux'
 asahi UAPI to Mesa's asahi driver, which renders OpenGL ES off screen on
 the GPU with the same pixels as Fedora's on this Mac ("Mesa on the GPU",
 below), and in windows: GLTeapot, GLInfo and other BGLView applications
-on the desktop ("On screen", below; milestone 4). The GPU's Mesa is a
+on the desktop ("On screen", below; milestone 4), straight into the
+screen, Summit composited on the GPU ("Into the screen, and Summit",
+below; milestone 5). The GPU's Mesa is a
 trial directory a program is started with, or with `APPLE_AGX_MESA` an
 EGL vendor in the full image that is used only where the device answers. The kernel test of milestone 2
 (`agx_tool replay`, a render Mesa built on Linux) is still there. The
@@ -2402,7 +2404,7 @@ bitmap path (`haiku_present_texture`). Nothing of it is Apple's; the
 app_server copies the bitmap to the boot frame buffer as any other.
 
 **Which Mesa.** This Mesa is an EGL vendor of its own
-(`libEGL_asahi.so.0`). libglvnd asks the vendors in order for a display
+(`libEGL_asahi.so.0`; `libEGL_mesa_asahi.so.0` since milestone 5). libglvnd asks the vendors in order for a display
 and takes the first that offers one; this one offers a display only
 where `/dev/graphics/apple_agx/0` answers `DRM_IOCTL_VERSION` (the
 driver on, its firmware running: not `start false`, not crashed), and
@@ -2490,25 +2492,192 @@ of hwtest with `APPLE_AGX_MESA`, firmware 13.5.0):**
   not provoked (`crash_test` crashes the firmware at its start).
 - Four restarts (`shutdown -r`) in the session came back; #270 not seen.
 
+### Into the screen, and Summit (milestone 5)
+
+**How.** The GPU copies a finished frame straight into the boot frame
+buffer, the one the app_server draws on (`framebuffer` driver; iBoot's,
+4480x2520 at 30 bits a pixel: `B_RGB30`, blue, green and red from bit 0;
+`apple_dcp` keeps it as its layer). `apple_agx` hands it out as a buffer
+object (`APPLE_AGX_HAIKU_NR_FRAME_BUFFER`, ABI 2: it is physically
+contiguous and 16 KiB aligned, so the UAT maps it as it is; it is never
+freed or mapped for the CPU), and Mesa binds it into its VM as a shader
+storage buffer. One compute dispatch (`egl_haiku_agx_present.c`) copies
+each visible rectangle of the frame into it, pixel by pixel in its own
+format (each 8-bit channel made 10 bits as the app_server's
+`_CopyToFront()` does), enlarged on the way where the desktop is scaled
+(nearest at 200 %, filtered at fractional scales): outside the
+rectangles the frame buffer holds other windows, and a render target's
+tile store would write whole tiles over them. A helper thread waits for
+the copy's fence and reports it done. The GPU's mappings of user memory
+are uncached for it, so no line next to a rectangle is written back.
+
+- **BGLView** (GLTeapot, any OpenGL window in a `BDirectWindow`): libGL's
+  `haiku_glview_api` (the x86 and Raspberry Pi direct present of
+  haiku#109) says where the view is on the screen and what of it can be
+  seen; Mesa copies the frame there. libGL took `B_RGB32`/`B_RGBA32`
+  frame buffers only: version 2 of that interface
+  (`accept_formats()`, airos-works/libglvnd branch `apple-m1-rgb30`) lets
+  a driver that writes the frame buffer's own format say so, and the
+  app_server now tells direct windows that a `B_RGB30` frame buffer has 32
+  bits a pixel (it said 0, "unknown colorspace"). The app_server's own
+  copy of the screen is left out of date there, as libGL says
+  (`MarkDrawingBitsStale()`); the app_server takes those pixels from the
+  frame buffer when it moves a window or reads the screen, converting
+  `B_RGB30` back to 8 bits (`HWInterface::RefreshStale()`). The next
+  swap waits for the copy. Not in a direct window, or with
+  `HGL_NO_DIRECT_PRESENT=1`, frames go through the bitmap as before.
+- **Summit**: Summit's web process composites each page with
+  TextureMapper on the GPU and hands the frame to
+  `summit_haiku_present_framebuffer()` (and `_wait_idle`, `_release`,
+  `_version` = 1), as the image's other Mesas (Zink, the Pi's V3D, the
+  ROCK 5's Panfrost) export them. Summit looks for them in the first
+  library whose name has `libEGL_mesa` in it, so this Mesa's library is
+  now `libEGL_mesa_asahi.so.0` (libglvnd loads `05_mesa_asahi.json`'s
+  library before the image's `libEGL_mesa.so.0`). The app_server's copy
+  of the screen is its heap's memory, not 16 KiB pages the GPU could
+  map: the same dispatch copies the rectangles into a staging buffer,
+  which the helper thread copies into it once the GPU is done (so the
+  software cursor and window moves see the page). `HAIKU_AGX_DIRECT_PRESENT=0`
+  refuses (Summit then reads frames back), `HAIKU_AGX_PRESENT_TRACE=1`
+  prints where a present's time goes.
+- **Several GL contexts in one process** (WebKit's WebGL and compositor
+  contexts): asahi waited for a buffer another context wrote through a
+  sync file it then "stashed" the batch's fence in; there are no sync
+  files on air/OS, and the web process asserted on the WebGL Aquarium.
+  Such buffers are now waited for by their writer's sync object only.
+- **The UAT's page tables** come from chunks of 2 MiB (128 tables) that
+  are added when needed, up to 32: a GL process takes some 20 to 30
+  tables, and with Summit's processes, the Aquarium and GLTeapots the
+  fixed 128 ran out ("bind ...: Out of memory", then an assertion in a
+  web process). The soak below used up to 208.
+- **The shader disk cache** is on (64 MB, zlib, as on the Pi), keyed on
+  the library's file (Haiku has no `dl_iterate_phdr()` for the build
+  ID): `~/.cache/mesa_shader_cache/`. `MESA_SHADER_CACHE_SHOW_STATS=true`
+  prints hits and misses at exit; `MESA_SHADER_CACHE_DISABLE=true` turns
+  it off.
+
+The lab's tools (`build.sh` builds them into the trial directory):
+
+	./run ./glviewbench 296x269|1024x768|full [s] [periods] [vsync]
+	                      # a BGLView's frames/s, and the processor time per
+	                      # frame of the program, the app_server and all cores
+	HGL_NO_DIRECT_PRESENT=1 ./run ./glviewbench ...   # through the bitmap
+	./glbench.sh gpu 4 296x269 1024x768 1025x1000     # GLTeapot, as before
+
+Summit was driven through its own MCP server (`SUMMIT_MCP=1`,
+`SUMMIT_MCP_PORT=7790`, a token of the lab's; `frame_stats` with
+`scroll=true` for a wheel burst, `graphics` for the compositor), and the
+processor time of every team over each measurement read on the Mac
+(`get_team_usage_info()`); the screen blanker was stopped before each
+(it leaves direct windows without clips).
+
+**What was seen (2026-12-03, M1 iMac natively from the SSD, full image
+of hwtest, desktop at 200 %, firmware 13.5.0):**
+
+- **GLTeapot** (`glbench.sh`, frames/s of the program; the image's
+  GLTeapot with this Mesa and the patched libGL):
+
+  | view | bitmap (milestone 4) | into the screen | swap, into the screen |
+  | --- | --- | --- | --- |
+  | 296x269 | 1,812 | 2,528 | 0.16 ms |
+  | 1024x768 | 963 | 1,366 | 0.48 ms |
+  | 1025x1000 | 800 | 1,153 | 0.58 ms |
+
+- **What a frame costs the processor** (`glviewbench`, a lit torus of
+  6,000 triangles, three periods of 5 s each, all equal to 1 %):
+
+  | view (panel pixels) | bitmap: frames/s; ms a frame program / app_server / all cores | into the screen: the same |
+  | --- | --- | --- |
+  | 296x269 (592x538) | 2,653; 0.15 / 0.38 / 0.54 | 2,973; 0.24 / 0.00 / 0.27 |
+  | 1024x768 (2048x1536) | 1,337; 0.26 / 0.75 / 1.02 | 1,307; 0.41 / 0.00 / 0.45 |
+  | whole screen 2240x1260 (4480x2520) | 675; 0.68 / 1.49 / 2.20 | 440; 1.05 / 0.00 / 1.13 |
+  | 1024x768, softpipe | 47; 21.3 / 7.0 / 28.3 | |
+
+  Through the bitmap the app_server spends a whole core at the larger
+  sizes (1.49 ms x 675 frames/s), so the program's rate there is not
+  what reaches the screen; into the screen every frame does, and the
+  processor's share halves. The whole screen is the GPU's limit: the
+  render plus a copy of 10.8 million pixels (45 MB written) take about
+  2 ms (`HAIKU_AGX_PRESENT_TRACE`: 1.96 ms from submission to done);
+  without the swap waiting for the copy (`HAIKU_AGX_PRESENT_THROTTLE=0`)
+  489 frames/s. The program's own kernel time grows with the waits
+  (0.8 ms a frame at the whole screen, 0.18 at GLTeapot's size): not
+  explained yet. There is no vertical blank on this frame buffer
+  (`BScreen::WaitForRetrace()` returns at once), so the swap interval 1
+  does not limit the rate.
+- **`gles2-draw-probe`** (Summit's GLES2 compositing probe,
+  `apps/summit/tools/mesa-vm`): PASS on the GPU, "Apple M1 (G13G B1)",
+  ES 3.2; a 1024x768 blended textured pass 0.27 ms (draw + finish), 0.55
+  ms with the read back; softpipe 52.8 ms.
+- **Summit** (summit 0.1.0~git20261130.2355 of the image, window over the
+  whole screen: a 4460x2174 page):
+
+  | | GPU, into the screen | GPU, frames read back (`HAIKU_AGX_DIRECT_PRESENT=0`) | softpipe (`HAIKU_AGX_DEVICE=none`) |
+  | --- | --- | --- | --- |
+  | WebGL Aquarium, 500 fish | 60.0 frames/s (p95 gap 19.7 ms); 0.59 cores, app_server 0 | 53.6 to 54.2; 1.27 cores, app_server 0.99 | 0.6 to 0.8; 1.02 cores |
+  | Aquarium, 5,000 fish | 60.0 (p95 20.8 ms); 0.97 cores | 56.6 to 56.8; 1.73 cores, app_server 0.99 | 0.4 to 0.6 |
+  | scrolling a long Wikipedia page (three wheel bursts of 1.5 s) | 58.0, 58.7, 60.0 frames/s; 0.20 to 0.83 cores, app_server 0 to 0.02 | 34 to 47; 0.24 to 1.07 cores, app_server up to 0.62 | 37 to 44 (gaps to 208 ms); 0.45 to 1.16 cores |
+
+  Summit's compositor renders a frame in 0.8 to 1.2 ms (median) on the
+  GPU. Its page canvases stay on the processor ("GPU canvases are
+  untested on Apple M1": Summit's own choice, `SUMMIT_SKIA_GL_CONTEXT=1`
+  forces them). The present's dispatch takes 0.6 to 0.75 ms of the
+  compositing thread (the submission waits in the kernel for the frame's
+  render), the copy into the app_server's copy 0.1 to 1.4 ms of the
+  helper thread (a whole 4460x2174 page about 4 ms).
+- **Soak** (an hour, `run/agx/m5-soak.txt` in the lab tree): Summit over
+  the whole screen with five tabs (the Aquarium with 500 and with 1,000
+  fish, three long Wikipedia pages); every 29 s the next tab selected and
+  a scroll burst measured, every tenth a reload and a `glviewbench`
+  window at the same time (12 of them). 126 cycles: 56.0 to 60.7 frames/s
+  in the bursts (mean 60.0, longest gap 49 ms), 833,535 GPU jobs, no
+  fault, timeout or firmware crash, no `apple_agx` line in the syslog but
+  the table pool's growth, no crash report from Summit; the UAT's tables
+  between 183 and 208 (two chunks), the GPU objects back to 306 at the
+  end with Summit's seven files open. Before the table pool grew, the
+  same run lost two web processes in its first minute.
+- **Shader cache**: compiled shaders in `~/.cache/mesa_shader_cache` (117
+  files, 3 MB after the soak); after a restart `gles2-draw-probe` and
+  `glviewbench` had only hits (12 + 3 and 5, no misses; with an empty cache
+  3 and 5 misses).
+- **Idle**: the firmware switches the GPU off by itself about a second
+  after the last job (`power: GPU off, last off 910 ms ago` after a
+  `glviewbench` run; the report's `hwdata_a.pwr_status` 4 and `gpu_idle`
+  1), and the system's power is back to its idle value within 3 s. The
+  SMC's total system power (PSTR, once a second, screen blanker stopped,
+  140 nits) at the idle desktop: **19.57 W with the driver on** (GPU off
+  for 187 s, 120 samples, 19.53 to 19.67) and **19.56 W with the driver
+  off** (100 samples, 19.52 to 19.66): the same. Rendering over the whole
+  screen: 27.4 W. The firmware log channel said nothing (levels 0 to 5
+  all 0), no crash.
+- Every restart of the session came back (seven `shutdown -r`, three of
+  them with the driver on after GPU work); #270 was not seen. With the driver off
+  `gles2-draw-probe` and GLTeapot drew with the image's softpipe.
+
 ### Not done, and how
 
 1. **The firmware log channel** delivered no message in any boot, not
    with work either (1,000 renders, a timeout and its recovery): it is
    silent at its levels as Linux' is.
-2. **Presentation is a copy** (milestone 5): every frame is read back
-   and copied into a new bitmap, which the app_server copies again; at
-   the panel's size that is about 45 MB a copy. Zero-copy presentation
-   (rendering into an imported buffer that the app_server draws, or
-   the frame buffer's clip) is not done; nor is Summit's direct present
-   (`summit_haiku_present_*`, which the image's Mesa exports and this
-   one does not). A firmware crash while programs draw (not only before
+2. **Presentation into the screen** (milestone 5) needs libGL with
+   `accept_formats()` (airos-works/libglvnd branch `apple-m1-rgb30`) for
+   BGLView; the image's libGL is airos-ci's, which presents into
+   `B_RGB30` frame buffers never, so a BGLView there goes through the
+   bitmap (Summit's present needs only this Mesa). The present's
+   submission waits in the kernel for the frame's render (Summit's
+   compositing thread waits 0.6 to 0.75 ms a frame there); a submission
+   queued behind its input fences would not. The app_server's copy of the
+   screen is written by the processor for Summit (a whole page about 4 ms
+   on the helper thread); a back buffer of 16 KiB pages would let the
+   GPU write it. A firmware crash while programs draw (not only before
    they start) was not tried: their jobs fail with ENODEV.
 3. **User time stamps** (timer queries) are not written: their handles
-   are ignored. A hard fault (`fault_control` 0), the GPU's recovery
-   while a client's jobs are queued, and buffers that are not physically
-   contiguous (the 16 KiB pool of the plan's 4.3) are not done; the
-   largest buffers so far (the panel's size: 45 MB) were allocated
-   without failures.
+   are ignored (WebGL's `EXT_disjoint_timer_query` reads nothing). A hard
+   fault (`fault_control` 0), the GPU's recovery while a client's jobs
+   are queued, and buffers that are not physically contiguous (the
+   16 KiB pool of the plan's 4.3) are not done; the largest buffers so far
+   (the panel's size: 45 MB) were allocated without failures, also in the
+   hour of Summit with several tabs.
 
 ### Assumed, not verified
 

@@ -295,6 +295,7 @@ struct AgxBo {
 	uint64		size;
 	uint32		flags;			// DRM_ASAHI_GEM_*
 	uint32		vm_id;			// DRM_ASAHI_GEM_VM_PRIVATE: its VM
+	bool		frame_buffer;	// the boot frame buffer: no area, never freed
 };
 
 //!	A range of a user VM bound to (part of) a buffer.

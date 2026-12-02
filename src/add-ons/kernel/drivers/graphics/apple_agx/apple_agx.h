@@ -38,21 +38,32 @@ public:
 			uint32				UsedTables() const { return fUsed; }
 
 private:
-	// the kernel half's, the kernel lower half's and the user VMs' tables
-	static	const uint32		kPoolPages = 128;
+	// The kernel half's, the kernel lower half's and the user VMs' tables:
+	// chunks of contiguous memory, the first at the start, the others when
+	// they are needed (each GL process takes some 20 to 30 tables; Summit
+	// has several such processes), never given back.
+	static	const uint32		kChunkPages = 128;	// 2 MiB
+	static	const uint32		kMaxChunks = 32;	// 4096 tables, 64 MiB
 
-			bool				_IsUsed(uint32 index) const
-									{ return (fPoolUsed[index / 32]
+	struct Chunk {
+		area_id					area;
+		uint8*					address;
+		phys_addr_t				physical;
+		uint32					used[kChunkPages / 32];	// a bit per page
+	};
+
+			status_t			_AddChunk();
+			Chunk*				_ChunkOf(phys_addr_t physical);
+	static	bool				_IsUsed(const Chunk& chunk, uint32 index)
+									{ return (chunk.used[index / 32]
 										& (1u << (index % 32))) != 0; }
 
 			area_id				fRegionArea;
 			uint8*				fRegion;
 			phys_addr_t			fRegionPhysical;
 			size_t				fRegionSize;
-			area_id				fPoolArea;
-			uint8*				fPool;
-			phys_addr_t			fPoolPhysical;
-			uint32				fPoolUsed[kPoolPages / 32];	// a bit per page
+			Chunk				fChunks[kMaxChunks];
+			uint32				fChunkCount;
 			uint32				fUsed;
 };
 

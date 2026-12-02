@@ -102,7 +102,7 @@ rule UserBuildConfigRulePreImage
 		# (softpipe). APPLE_AGX_MESA names the directory that
 		# tools/apple-silicon/mesa/build.sh makes (out/apple-image).
 		if $(APPLE_AGX_MESA) {
-			local agxMesa = <apple-agx-mesa>libEGL_asahi.so.0 ;
+			local agxMesa = <apple-agx-mesa>libEGL_mesa_asahi.so.0 ;
 			SEARCH on $(agxMesa) = $(APPLE_AGX_MESA) ;
 			AddFilesToHaikuImage system non-packaged lib : $(agxMesa) ;
 			local agxVendor = <apple-agx-mesa>05_mesa_asahi.json ;

@@ -126,7 +126,7 @@ What the other arm64 images have and this one leaves out:
   (GLTeapot runs that way). The M1's GPU driver (`apple_agx`, off by
   default) has its own Mesa (`tools/apple-silicon/mesa`, LAB.md "The
   GPU"): a trial directory, or with `APPLE_AGX_MESA` an EGL vendor in the
-  image (`libEGL_asahi.so.0`, `05_mesa_asahi.json`) that libglvnd asks
+  image (`libEGL_mesa_asahi.so.0`, `05_mesa_asahi.json`) that libglvnd asks
   first and that offers a display only where the GPU's device answers;
   with the driver off, as by default, the image's Mesa draws as before.
 - **The ROCK 5's hardware video decoder** inside the FFmpeg package, hidden

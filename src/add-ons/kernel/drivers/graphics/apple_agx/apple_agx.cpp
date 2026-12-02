@@ -90,12 +90,10 @@ KernelUatMemory::KernelUatMemory()
 	fRegion(NULL),
 	fRegionPhysical(0),
 	fRegionSize(0),
-	fPoolArea(-1),
-	fPool(NULL),
-	fPoolPhysical(0),
+	fChunkCount(0),
 	fUsed(0)
 {
-	memset(fPoolUsed, 0, sizeof(fPoolUsed));
+	memset(fChunks, 0, sizeof(fChunks));
 }
 
 
@@ -103,8 +101,8 @@ KernelUatMemory::~KernelUatMemory()
 {
 	if (fRegionArea >= 0)
 		delete_area(fRegionArea);
-	if (fPoolArea >= 0)
-		delete_area(fPoolArea);
+	for (uint32 i = 0; i < fChunkCount; i++)
+		delete_area(fChunks[i].area);
 }
 
 
@@ -120,24 +118,57 @@ KernelUatMemory::Init(phys_addr_t region, size_t regionSize)
 	fRegion = (uint8*)address;
 	fRegionPhysical = region;
 	fRegionSize = regionSize;
+	return _AddChunk();
+}
 
+
+//!	Another chunk of table pages. Under the driver's lock (a mutex).
+status_t
+KernelUatMemory::_AddChunk()
+{
+	if (fChunkCount == kMaxChunks)
+		return B_NO_MEMORY;
+	Chunk& chunk = fChunks[fChunkCount];
+	void* address;
 	virtual_address_restrictions virtualRestrictions = {};
 	virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
 	physical_address_restrictions physicalRestrictions = {};
 	physicalRestrictions.alignment = AGX_UAT_PAGE_SIZE;
-	fPoolArea = create_area_etc(B_SYSTEM_TEAM, "apple_agx uat tables",
-		kPoolPages * AGX_UAT_PAGE_SIZE, B_CONTIGUOUS,
+	area_id area = create_area_etc(B_SYSTEM_TEAM, "apple_agx uat tables",
+		kChunkPages * AGX_UAT_PAGE_SIZE, B_CONTIGUOUS,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0, &virtualRestrictions,
 		&physicalRestrictions, &address);
-	if (fPoolArea < 0)
-		return fPoolArea;
-	fPool = (uint8*)address;
+	if (area < 0)
+		return area;
 	physical_entry entry;
-	status_t status = get_memory_map(fPool, B_PAGE_SIZE, &entry, 1);
-	if (status != B_OK)
+	status_t status = get_memory_map(address, B_PAGE_SIZE, &entry, 1);
+	if (status != B_OK) {
+		delete_area(area);
 		return status;
-	fPoolPhysical = entry.address;
+	}
+	memset(&chunk, 0, sizeof(chunk));
+	chunk.area = area;
+	chunk.address = (uint8*)address;
+	chunk.physical = entry.address;
+	fChunkCount++;
+	if (fChunkCount > 1) {
+		dprintf("apple_agx: %" B_PRIu32 " tables in use: another %" B_PRIu32
+			" (%" B_PRIu32 " chunks)\n", fUsed, kChunkPages, fChunkCount);
+	}
 	return B_OK;
+}
+
+
+KernelUatMemory::Chunk*
+KernelUatMemory::_ChunkOf(phys_addr_t physical)
+{
+	for (uint32 i = 0; i < fChunkCount; i++) {
+		Chunk& chunk = fChunks[i];
+		if (physical >= chunk.physical
+			&& physical < chunk.physical + kChunkPages * AGX_UAT_PAGE_SIZE)
+			return &chunk;
+	}
+	return NULL;
 }
 
 
@@ -149,24 +180,32 @@ KernelUatMemory::TablePage(phys_addr_t physical)
 	if (physical >= fRegionPhysical
 		&& physical < fRegionPhysical + fRegionSize)
 		return (uint64*)(fRegion + (physical - fRegionPhysical));
-	if (physical >= fPoolPhysical
-		&& physical < fPoolPhysical + kPoolPages * AGX_UAT_PAGE_SIZE)
-		return (uint64*)(fPool + (physical - fPoolPhysical));
-	return NULL;
+	Chunk* chunk = _ChunkOf(physical);
+	if (chunk == NULL)
+		return NULL;
+	return (uint64*)(chunk->address + (physical - chunk->physical));
 }
 
 
 status_t
 KernelUatMemory::AllocateTable(phys_addr_t* _physical)
 {
-	for (uint32 i = 0; i < kPoolPages; i++) {
-		if (_IsUsed(i))
-			continue;
-		fPoolUsed[i / 32] |= 1u << (i % 32);
-		fUsed++;
-		memset(fPool + i * AGX_UAT_PAGE_SIZE, 0, AGX_UAT_PAGE_SIZE);
-		*_physical = fPoolPhysical + i * AGX_UAT_PAGE_SIZE;
-		return B_OK;
+	if (fUsed == fChunkCount * kChunkPages) {
+		status_t status = _AddChunk();
+		if (status != B_OK)
+			return B_NO_MEMORY;
+	}
+	for (uint32 c = 0; c < fChunkCount; c++) {
+		Chunk& chunk = fChunks[c];
+		for (uint32 i = 0; i < kChunkPages; i++) {
+			if (_IsUsed(chunk, i))
+				continue;
+			chunk.used[i / 32] |= 1u << (i % 32);
+			fUsed++;
+			memset(chunk.address + i * AGX_UAT_PAGE_SIZE, 0, AGX_UAT_PAGE_SIZE);
+			*_physical = chunk.physical + i * AGX_UAT_PAGE_SIZE;
+			return B_OK;
+		}
 	}
 	return B_NO_MEMORY;
 }
@@ -177,8 +216,9 @@ KernelUatMemory::FreeTable(phys_addr_t physical)
 {
 	if (!OwnsTable(physical))
 		return;
-	uint32 index = (physical - fPoolPhysical) / AGX_UAT_PAGE_SIZE;
-	fPoolUsed[index / 32] &= ~(1u << (index % 32));
+	Chunk* chunk = _ChunkOf(physical);
+	uint32 index = (physical - chunk->physical) / AGX_UAT_PAGE_SIZE;
+	chunk->used[index / 32] &= ~(1u << (index % 32));
 	fUsed--;
 }
 
@@ -186,10 +226,10 @@ KernelUatMemory::FreeTable(phys_addr_t physical)
 bool
 KernelUatMemory::OwnsTable(phys_addr_t physical)
 {
-	if (physical < fPoolPhysical
-		|| physical >= fPoolPhysical + kPoolPages * AGX_UAT_PAGE_SIZE)
+	Chunk* chunk = _ChunkOf(physical);
+	if (chunk == NULL)
 		return false;
-	return _IsUsed((physical - fPoolPhysical) / AGX_UAT_PAGE_SIZE);
+	return _IsUsed(*chunk, (physical - chunk->physical) / AGX_UAT_PAGE_SIZE);
 }
 
 
