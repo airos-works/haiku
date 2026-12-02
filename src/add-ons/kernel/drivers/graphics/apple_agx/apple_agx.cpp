@@ -997,11 +997,8 @@ AppleAGX::_CompareBlobs()
 status_t
 AppleAGX::_Probe()
 {
-	status_t status = _FindDevice();
-	if (status != B_OK)
-		return status;
-
-	status = apple_pmgr_power_on(fNode, "apple_agx");
+	// (_FindDevice() ran in Init())
+	status_t status = apple_pmgr_power_on(fNode, "apple_agx");
 	if (status != B_OK) {
 		snprintf(fProbeResult, sizeof(fProbeResult), "power domain: %s",
 			strerror(status));
@@ -1976,6 +1973,15 @@ AppleAGX::Init()
 	status_t status = _ReadSettings();
 	if (status != B_OK)
 		return status;
+	// What the device tree says is checked before anything is touched: on
+	// anything but the firmware this driver knows (and the memory and
+	// registers it needs), no device is published, and Mesa's asahi vendor
+	// leaves the screen to the next one.
+	status = _FindDevice();
+	if (status != B_OK) {
+		TRACE_ALWAYS("not used: %s\n", fProbeResult);
+		return status == B_NOT_SUPPORTED ? B_DEVICE_NOT_FOUND : status;
+	}
 	fThread = spawn_kernel_thread(&_ThreadEntry, "apple_agx",
 		B_NORMAL_PRIORITY, this);
 	if (fThread < 0)

@@ -107,8 +107,8 @@ directories serves):
 	AIROS_CI_EGL = <inputs>/egl ;
 	AIROS_CI_DEMOS = <inputs>/demos ;
 	AIROS_CI_ADDONS = <inputs>/add-ons ;
-	# optional: OpenGL on the M1's GPU where apple_agx runs (below)
-	APPLE_AGX_MESA = <tools/apple-silicon/mesa/build.sh's out/apple-image> ;
+	# OpenGL on the M1's GPU (below): Mesa asahi, as airos-ci built it
+	AIROS_CI_APPLE_AGX = <inputs>/apple-agx ;
 	include <tree>/tools/apple-silicon/UserBuildConfig ;
 
 These change what the `haiku` package is built against (FreeType, OpenSSL,
@@ -123,12 +123,17 @@ What the other arm64 images have and this one leaves out:
   Adreno) and the ROCK 5's drivers and settings. OpenGL is there and
   drawn by the CPU: libglvnd and the Mesa library of the arm64 images,
   which falls back to its software rasterizer where it finds no GPU
-  (GLTeapot runs that way). The M1's GPU driver (`apple_agx`, off by
-  default) has its own Mesa (`tools/apple-silicon/mesa`, LAB.md "The
-  GPU"): a trial directory, or with `APPLE_AGX_MESA` an EGL vendor in the
-  image (`libEGL_mesa_asahi.so.0`, `05_mesa_asahi.json`) that libglvnd asks
+  (GLTeapot runs that way where there is no GPU). The M1's GPU has its
+  own Mesa, the asahi driver on `apple_agx`: an EGL vendor in the image
+  (`libEGL_mesa_asahi.so.0`, `05_mesa_asahi.json`) that libglvnd asks
   first and that offers a display only where the GPU's device answers;
-  with the driver off, as by default, the image's Mesa draws as before.
+  with the driver off (`enable false`), the image's Mesa draws as before.
+  airos-ci builds it (`deps/build-gl.sh`, from airos-works/mesa branch
+  `airos-25.3.6-asahi`, with the host's `asahi_clc`) and stages it as
+  `image-inputs/arm64/apple-agx`; the full image needs it
+  (`AIROS_CI_APPLE_AGX`). `APPLE_AGX_MESA` names another directory with
+  the same two files instead (`tools/apple-silicon/mesa/build.sh`'s
+  `out/apple-image`, for a Mesa under work), or `none`.
 - **The ROCK 5's hardware video decoder** inside the FFmpeg package, hidden
   by `/boot/system/settings/packages` as on the Raspberry Pi: video is
   decoded by the CPU.
