@@ -86,6 +86,26 @@ arm64_timer_interrupt_pending()
 }
 
 
+/*!	Microseconds until the armed timer fires: 0 if it is due already,
+	B_INFINITE_TIMEOUT if none is armed. For the idle code: how long a core
+	may expect to sleep at most.
+*/
+bigtime_t
+arm64_timer_time_left()
+{
+	uint64 control = sUsePhysicalTimer
+		? READ_SPECIALREG(CNTP_CTL_EL0) : READ_SPECIALREG(CNTV_CTL_EL0);
+	if ((control & (TIMER_ENABLE | TIMER_IMASK)) != TIMER_ENABLE)
+		return B_INFINITE_TIMEOUT;
+
+	// TVAL is CVAL less the counter, as a signed 32 bit value; the timer is
+	// never set further ahead than that (sTimerMaxInterval)
+	int32 ticks = (int32)(sUsePhysicalTimer
+		? READ_SPECIALREG(CNTP_TVAL_EL0) : READ_SPECIALREG(CNTV_TVAL_EL0));
+	return ticks <= 0 ? 0 : ticks / (int64)sTimerTicksUS;
+}
+
+
 int
 arch_init_timer(kernel_args *args)
 {

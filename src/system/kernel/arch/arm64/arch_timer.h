@@ -15,4 +15,7 @@ status_t arm64_timer_per_cpu_init();
 int32 arm64_timer_irq();
 bool arm64_timer_interrupt_pending();
 
+// Microseconds until this CPU's timer fires (B_INFINITE_TIMEOUT: not armed).
+bigtime_t arm64_timer_time_left();
+
 #endif // ARM64_ARCH_TIMER_H
