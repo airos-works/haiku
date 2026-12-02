@@ -108,8 +108,12 @@ private:
 // LastModifiedIndex
 
 // constructor
+// The type must match the key size: a query converts its value to the index
+// type and positions the index with sizeof(time_t) bytes of it.
 LastModifiedIndex::LastModifiedIndex(Volume *volume)
-	: Index(volume, "last_modified", B_INT32_TYPE, true, sizeof(time_t)),
+	: Index(volume, "last_modified",
+		sizeof(time_t) == sizeof(int64) ? B_INT64_TYPE : B_INT32_TYPE, true,
+		sizeof(time_t)),
 	  fNodes(new(nothrow) NodeTree),
 	  fIterators(new(nothrow) IteratorList)
 {
