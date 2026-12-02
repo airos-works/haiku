@@ -13,7 +13,8 @@
 
 	It is installed as "amduvd": airTime and Summit load decoders by name,
 	NewDecoder(0) for H.264, NewDecoder(1) for HEVC, NewDecoder(2) for VP9
-	(profiles 0 and 2) and NewDecoder(3) for AV1 (Main), and keep their
+	(profiles 0 and 2), NewDecoder(3) for AV1 (Main), NewDecoder(4) for
+	MPEG-2 and NewDecoder(5) for VC-1, and keep their
 	software decoders for what this one refuses. Whether the GPU decodes a
 	codec at all is the driver's to say: VCN 1 and later decode VP9, VCN 3
 	and later AV1; on older GPUs (the WX 5100's UVD 6) Setup() or the first
@@ -70,8 +71,10 @@ static const int kCodecH264 = 27;
 static const int kCodecHevc = 173;
 static const int kCodecVP9 = 167;
 static const int kCodecAV1 = 226;
+static const int kCodecMpeg2 = 2;
+static const int kCodecVC1 = 70;
 
-enum VaCodec { kH264 = 0, kHevc = 1, kVP9 = 2, kAV1 = 3 };
+enum VaCodec { kH264 = 0, kHevc = 1, kVP9 = 2, kAV1 = 3, kMpeg2 = 4, kVC1 = 5 };
 
 static const struct {
 	int			mediaCodec;
@@ -88,6 +91,10 @@ static const struct {
 		"AMD VP9 hardware decoder (VA-API)", true },
 	{ kCodecAV1, AV_CODEC_ID_AV1, "amduvd av1",
 		"AMD AV1 hardware decoder (VA-API)", true },
+	{ kCodecMpeg2, AV_CODEC_ID_MPEG2VIDEO, "amduvd mpeg2",
+		"MPEG-2 hardware decoder (VA-API)", false },
+	{ kCodecVC1, AV_CODEC_ID_VC1, "amduvd vc1",
+		"VC-1 hardware decoder (VA-API)", false },
 };
 
 
@@ -273,10 +280,17 @@ VaDecoder::GetCodecInfo(media_codec_info* info)
 	driver, and the Mesa driver keeps worker threads ("frame copy") that
 	would be left in unmapped code; programs that open films one after
 	another (airTime, the Quick Look panel) then crashed. The device also
-	saves opening the driver again for each film. */
+	saves opening the driver again for each film.
+	Intel's media driver (iHD, Gen 11 and later) is different: in airTime
+	the second HEVC film decoded on the shared device failed at its first
+	picture ("internal decoding error"), each time, on the ThinkPad X12
+	Detachable's Tiger Lake; on a device of its own every film decodes.
+	There each decoder makes its own, and the shared one stays, keeping the
+	driver loaded. */
 static std::mutex sDeviceLock;
 static AVBufferRef* sDevice = NULL;
 static char sDeviceNode[64];
+static bool sOwnDevices;
 
 
 status_t
@@ -291,7 +305,17 @@ VaDecoder::_ShareDevice(const char* node)
 		// The old one, if any, goes once its last decoder does.
 		av_buffer_unref(&sDevice);
 		sDevice = device;
+		VADisplay display = ((AVVAAPIDeviceContext*)
+			((AVHWDeviceContext*)device->data)->hwctx)->display;
+		const char* vendor = vaQueryVendorString(display);
+		sOwnDevices = vendor != NULL && strstr(vendor, "Intel iHD") != NULL;
 		strlcpy(sDeviceNode, node, sizeof(sDeviceNode));
+	}
+	if (sOwnDevices) {
+		if (av_hwdevice_ctx_create(&fDevice, AV_HWDEVICE_TYPE_VAAPI, node,
+				NULL, 0) < 0)
+			return B_DEVICE_NOT_FOUND;
+		return B_OK;
 	}
 	fDevice = av_buffer_ref(sDevice);
 	return fDevice != NULL ? B_OK : B_NO_MEMORY;
@@ -923,6 +947,10 @@ VaDecoder::Decode(void* buffer, int64* count, media_header* header,
 			header->u.raw_video.display_line_count = fHeight;
 			header->u.raw_video.bytes_per_row = fRowBytes;
 			header->u.raw_video.line_count = fHeight;
+			// a picture of two woven fields (H.264, MPEG-2, VC-1), which
+			// the caller deinterlaces: the air/OS add-ons' mark for it
+			header->u.raw_video.field_sequence
+				= (fFrame->flags & AV_FRAME_FLAG_INTERLACED) != 0 ? 2 : 0;
 			av_frame_unref(fFrame);
 			fHaveFrame = false;
 			*count = 1;
@@ -975,7 +1003,7 @@ class AmdgpuVaPlugin : public DecoderPlugin {
 public:
 	virtual Decoder* NewDecoder(uint index)
 	{
-		if (index > kAV1)
+		if (index > kVC1)
 			return NULL;
 		return new(std::nothrow) VaDecoder((VaCodec)index);
 	}
