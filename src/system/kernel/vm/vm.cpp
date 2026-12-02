@@ -1167,6 +1167,15 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 		free_etc(areaOldProtections, allocationFlags);
 	}
 
+	// Wired ranges of the end section (the cut range has none) belong to the
+	// second area now: they are unwired by address, which leads there. A
+	// driver may keep user memory wired while the program frees other memory
+	// of the same area, as malloc's page areas do (a GPU driver's user
+	// pointer objects: libroot's allocator cutting a freed chunk out of the
+	// middle of the area that also holds the object's pages). The wired
+	// pages themselves stay wired, if no longer mapped until touched again.
+	area->TransferWiredRanges(secondArea, secondBase);
+
 	if (_secondArea != NULL)
 		*_secondArea = secondArea;
 
@@ -5992,6 +6001,22 @@ lock_memory(void* address, size_t numBytes, uint32 flags)
 	Note that a call to this function must balance a previous lock_memory_etc()
 	call with exactly the same parameters.
 */
+/*!	The wired page of \a area at \a address, found in the area's cache chain
+	(when it is not mapped). The cache chain must be locked.
+*/
+static vm_page*
+lookup_wired_cache_page(VMArea* area, addr_t address)
+{
+	off_t offset = area->cache_offset + (address - area->Base());
+	for (VMCache* cache = area->cache; cache != NULL; cache = cache->source) {
+		vm_page* page = cache->LookupPage(offset);
+		if (page != NULL)
+			return page->WiredCount() > 0 ? page : NULL;
+	}
+	return NULL;
+}
+
+
 status_t
 unlock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 {
@@ -6074,13 +6099,17 @@ unlock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 			phys_addr_t physicalAddress;
 			uint32 flags;
 
-			vm_page* page;
+			vm_page* page = NULL;
 			if (map->Query(nextAddress, &physicalAddress, &flags) == B_OK
-				&& (flags & PAGE_PRESENT) != 0
-				&& (page = vm_lookup_page(physicalAddress / B_PAGE_SIZE))
-					!= NULL) {
-				// Already mapped with the correct permissions -- just increment
-				// the page's wired count.
+				&& (flags & PAGE_PRESENT) != 0) {
+				page = vm_lookup_page(physicalAddress / B_PAGE_SIZE);
+			} else {
+				// No longer mapped: the area was split since it was wired
+				// (cut_area() unmaps the part that becomes an area of its
+				// own). The wired page is in the cache still.
+				page = lookup_wired_cache_page(area, nextAddress);
+			}
+			if (page != NULL) {
 				decrement_page_wired_count(page);
 			} else {
 				panic("unlock_memory_etc(): Failed to unwire page: address "

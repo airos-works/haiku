@@ -89,6 +89,27 @@ VMArea::Wire(VMAreaWiredRange* range)
 }
 
 
+/*!	Hands the wired ranges at or above \a base over to \a target, which
+	took that part of this area over (cut_area() splitting it). The ranges'
+	waiters go with them.
+	The top caches of both areas must be locked.
+*/
+void
+VMArea::TransferWiredRanges(VMArea* target, addr_t base)
+{
+	VMAreaWiredRangeList kept;
+	while (VMAreaWiredRange* range = fWiredRanges.RemoveHead()) {
+		if (range->base >= base) {
+			range->area = target;
+			target->fWiredRanges.Add(range);
+		} else
+			kept.Add(range);
+	}
+	while (VMAreaWiredRange* range = kept.RemoveHead())
+		fWiredRanges.Add(range);
+}
+
+
 /*!	Removes the given wired range from this area.
 	Must balance a previous Wire() call.
 	The area's top cache must be locked.
