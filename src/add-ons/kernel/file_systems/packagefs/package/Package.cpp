@@ -26,6 +26,8 @@
 #include <package/hpkg/PackageReaderImpl.h>
 #include <util/AutoLock.h>
 
+#include <team.h>
+
 #include "CachedDataReader.h"
 #include "DebugSupport.h"
 #include "PackageDirectory.h"
@@ -50,6 +52,17 @@ typedef BPackageKit::BHPKG::BPackageContentHandler BPackageContentHandler;
 typedef BPackageKit::BHPKG::BPackageEntry BPackageEntry;
 typedef BPackageKit::BHPKG::BPackageEntryAttribute BPackageEntryAttribute;
 typedef BPackageKit::BHPKG::BPrivate::PackageReaderImpl PackageReaderImpl;
+
+
+// A directory with fewer nodes below it is not worth leaving out of a
+// volume's node tree (Volume::_LoadStub()).
+static const uint32 kMinStubNodeCount = 64;
+
+// Nor is one higher up: the directories right below the top level
+// (documentation/packages, data/fonts, lib/python3.12) are often shared by
+// several packages, and one another package provides has to be read again
+// from the package file when the volume adds the packages.
+static const int32 kMinStubDepth = 2;
 
 
 const char* const kArchitectureNames[B_PACKAGE_ARCHITECTURE_ENUM_COUNT] = {
@@ -90,16 +103,71 @@ private:
 // #pragma mark - LoaderContentHandler
 
 
+/*!	Loads the package's entries into package nodes. Loading the whole
+	package, it can leave directories out: those at least kMinStubDepth
+	levels down, with at least kMinStubNodeCount nodes below them and none of
+	them with an attribute an index of the volume is made of (an
+	application's BEOS:APP_SIG: that index is complete from the start, and the
+	roster finds applications through it). Their children are dropped as soon
+	as they are loaded, so that the next ones reuse the memory, and the
+	package records them (Package::IsUnloadedDirectory()). Constructed with a
+	list of such directories, the handler loads only what is below them
+	instead, following the entries on the way to them. Both ways create the
+	very same nodes, package settings included, since both see every entry of
+	the package in the same order.
+*/
 struct Package::LoaderContentHandler : BPackageContentHandler {
-	LoaderContentHandler(Package* package, const PackageSettings& settings)
+	LoaderContentHandler(Package* package, const PackageSettings& settings,
+		bool leaveOutDirectories)
 		:
 		fPackage(package),
 		fSettings(settings),
 		fSettingsItem(NULL),
 		fLastSettingsEntry(NULL),
 		fLastSettingsEntryEntry(NULL),
+		fFillDirectories(NULL),
+		fFillDirectoryCount(0),
+		fFillEntry(NULL),
+		fFilledDirectoryCount(0),
+		fFrames(NULL),
+		fFrameCount(0),
+		fFrameCapacity(0),
+		fLeaveOutDirectories(leaveOutDirectories),
+		fLeftOut(NULL),
+		fLeftOutCount(0),
+		fLeftOutCapacity(0),
 		fErrorOccurred(false)
 	{
+	}
+
+	LoaderContentHandler(Package* package, const PackageSettings& settings,
+		const DirectoryInfo* fillDirectories, int32 fillDirectoryCount)
+		:
+		fPackage(package),
+		fSettings(settings),
+		fSettingsItem(settings.PackageItemFor(package->Name())),
+		fLastSettingsEntry(NULL),
+		fLastSettingsEntryEntry(NULL),
+		fFillDirectories(fillDirectories),
+		fFillDirectoryCount(fillDirectoryCount),
+		fFillEntry(NULL),
+		fFilledDirectoryCount(0),
+		fFrames(NULL),
+		fFrameCount(0),
+		fFrameCapacity(0),
+		fLeaveOutDirectories(false),
+		fLeftOut(NULL),
+		fLeftOutCount(0),
+		fLeftOutCapacity(0),
+		fErrorOccurred(false)
+	{
+	}
+
+	~LoaderContentHandler()
+	{
+		free(fFrames);
+		Package::_FreeDirectoryInfos(fLeftOut, fLeftOutCount);
+		free(fLeftOut);
 	}
 
 	status_t Init()
@@ -107,16 +175,41 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 		return B_OK;
 	}
 
+	int32 CountFilledDirectories() const
+	{
+		return fFilledDirectoryCount;
+	}
+
+	void DetachLeftOutDirectories(DirectoryInfo*& _directories,
+		int32& _count)
+	{
+		_directories = fLeftOut;
+		_count = fLeftOutCount;
+		fLeftOut = NULL;
+		fLeftOutCount = 0;
+		fLeftOutCapacity = 0;
+	}
+
 	virtual status_t HandleEntry(BPackageEntry* entry)
 	{
+		if (fFillDirectories == NULL) {
+			status_t error = _PushFrame();
+			if (error != B_OK)
+				RETURN_ERROR(error);
+		}
+
 		if (fErrorOccurred
 			|| (fLastSettingsEntry != NULL
 				&& fLastSettingsEntry->IsBlocked())) {
 			return B_OK;
 		}
 
+		// When filling directories, the entries outside of them are only
+		// followed on the way to them.
+		bool following = fFillDirectories != NULL && fFillEntry == NULL;
+
 		PackageDirectory* parentDir = NULL;
-		if (entry->Parent() != NULL) {
+		if (entry->Parent() != NULL && !following) {
 			parentDir = dynamic_cast<PackageDirectory*>(
 				(PackageNode*)entry->Parent()->UserToken());
 			if (parentDir == NULL)
@@ -124,7 +217,7 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 		}
 
 		if (fSettingsItem != NULL
-			&& (parentDir == NULL
+			&& (entry->Parent() == NULL
 				|| entry->Parent() == fLastSettingsEntryEntry)) {
 			PackageSettingsItem::Entry* settingsEntry
 				= fSettingsItem->FindEntry(fLastSettingsEntry, entry->Name());
@@ -135,6 +228,9 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 					return B_OK;
 			}
 		}
+
+		if (following)
+			return _FollowToFillDirectory(entry);
 
 		// get the file mode -- filter out write permissions
 		mode_t mode = entry->Mode() & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH);
@@ -185,6 +281,12 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 
 		entry->SetUserToken(node);
 
+		if (fFillDirectories == NULL) {
+			Frame& frame = fFrames[fFrameCount - 1];
+			frame.created = true;
+			frame.directory = dynamic_cast<PackageDirectory*>(node);
+		}
+
 		return B_OK;
 	}
 
@@ -194,6 +296,12 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 		if (fErrorOccurred
 			|| (fLastSettingsEntry != NULL
 				&& fLastSettingsEntry->IsBlocked())) {
+			return B_OK;
+		}
+
+		// A directory to fill has its own attributes already.
+		if (fFillDirectories != NULL
+			&& (fFillEntry == NULL || entry == fFillEntry)) {
 			return B_OK;
 		}
 
@@ -212,6 +320,11 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 		nodeAttribute->Init(name);
 		node->AddAttribute(nodeAttribute);
 
+		if (fFillDirectories == NULL && fFrameCount > 0
+			&& fPackage->Volume()->FindIndex(StringKey(name)) != NULL) {
+			fFrames[fFrameCount - 1].hasIndexedAttribute = true;
+		}
+
 		return B_OK;
 	}
 
@@ -222,12 +335,25 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 			fLastSettingsEntry = fLastSettingsEntry->Parent();
 		}
 
+		if (fFillDirectories != NULL) {
+			if (entry == fFillEntry) {
+				fFillEntry = NULL;
+				fFilledDirectoryCount++;
+			}
+			return B_OK;
+		}
+
+		_PopFrame();
 		return B_OK;
 	}
 
 	virtual status_t HandlePackageAttribute(
 		const BPackageInfoAttributeValue& value)
 	{
+		// The package attributes are there already when filling directories.
+		if (fFillDirectories != NULL)
+			return B_OK;
+
 		switch (value.attributeID) {
 			case B_PACKAGE_INFO_NAME:
 			{
@@ -367,11 +493,172 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 	}
 
 private:
+	// what is known of an entry being loaded and the entries below it
+	struct Frame {
+		PackageDirectory*	directory;
+			// the entry's node, if it is a directory
+		uint32				nodeCount;
+			// the nodes created below the entry so far
+		bool				created;
+			// a node was created for the entry
+		bool				hasIndexedAttribute;
+			// the entry or one below it has an attribute the volume indexes
+		int32				firstLeftOut;
+			// the directories below the entry that were left out start here
+	};
+
+private:
+	status_t _PushFrame()
+	{
+		if (fFrameCount == fFrameCapacity) {
+			int32 capacity = fFrameCapacity > 0 ? fFrameCapacity * 2 : 32;
+			Frame* frames = (Frame*)realloc(fFrames,
+				capacity * sizeof(Frame));
+			if (frames == NULL)
+				return B_NO_MEMORY;
+			fFrames = frames;
+			fFrameCapacity = capacity;
+		}
+
+		Frame& frame = fFrames[fFrameCount++];
+		frame.directory = NULL;
+		frame.nodeCount = 0;
+		frame.created = false;
+		frame.hasIndexedAttribute = false;
+		frame.firstLeftOut = fLeftOutCount;
+		return B_OK;
+	}
+
+	void _PopFrame()
+	{
+		if (fFrameCount == 0)
+			return;
+
+		Frame frame = fFrames[--fFrameCount];
+		if (!frame.created || fFrameCount == 0) {
+			// nothing to count, or nobody to count it for
+			return;
+		}
+
+		// (fFrameCount is the depth of the entry now.) The system package is
+		// in use from the first moment on.
+		if (fLeaveOutDirectories && fFrameCount >= kMinStubDepth
+			&& frame.directory != NULL
+			&& !frame.hasIndexedAttribute
+			&& frame.nodeCount >= kMinStubNodeCount
+			&& (fPackage->Flags() & BPackageKit::B_PACKAGE_FLAG_SYSTEM_PACKAGE)
+				== 0) {
+			_LeaveOut(frame);
+		}
+
+		Frame& parent = fFrames[fFrameCount - 1];
+		parent.nodeCount += 1 + frame.nodeCount;
+		if (frame.hasIndexedAttribute)
+			parent.hasIndexedAttribute = true;
+	}
+
+	/*!	Drops the children of the frame's directory and records it, with
+		the children's names: a volume tells those watching the directory
+		that they are gone, when the package goes before anyone looked into
+		it (Volume::_DropStub()). The directories left out below it go with
+		them: the volume loads a directory's contents as a whole.
+		Running out of memory is not a reason to fail: the directory just
+		stays loaded then.
+	*/
+	void _LeaveOut(const Frame& frame)
+	{
+		size_t namesSize = 0;
+		uint32 childCount = 0;
+		for (PackageNode* child = frame.directory->FirstChild();
+				child != NULL; child = frame.directory->NextChild(child)) {
+			namesSize += strlen(child->Name()) + 1;
+			childCount++;
+		}
+
+		char* names = (char*)malloc(namesSize > 0 ? namesSize : 1);
+		if (names == NULL)
+			return;
+
+		char* name = names;
+		for (PackageNode* child = frame.directory->FirstChild();
+				child != NULL; child = frame.directory->NextChild(child)) {
+			size_t size = strlen(child->Name()) + 1;
+			memcpy(name, child->Name().Data(), size);
+			name += size;
+		}
+
+		int32 index = frame.firstLeftOut;
+		if (index == fLeftOutCapacity) {
+			// (nothing was left out below the directory then)
+			int32 capacity = fLeftOutCapacity > 0 ? fLeftOutCapacity * 2 : 8;
+			DirectoryInfo* directories = (DirectoryInfo*)realloc(fLeftOut,
+				capacity * sizeof(DirectoryInfo));
+			if (directories == NULL) {
+				free(names);
+				return;
+			}
+			fLeftOut = directories;
+			fLeftOutCapacity = capacity;
+		}
+
+		Package::_FreeDirectoryInfos(fLeftOut + index, fLeftOutCount - index);
+		fLeftOutCount = index + 1;
+		DirectoryInfo& info = fLeftOut[index];
+		info.directory = frame.directory;
+		info.nodeCount = frame.nodeCount;
+		info.childNames = names;
+		info.childCount = childCount;
+		frame.directory->RemoveAllChildren();
+	}
+
+	/*!	Sets the user token of an entry that is on the way to one of the
+		directories to fill to the node it has already, and starts filling
+		when it is one of them.
+	*/
+	status_t _FollowToFillDirectory(BPackageEntry* entry)
+	{
+		PackageNode* parent = NULL;
+		if (entry->Parent() != NULL) {
+			parent = (PackageNode*)entry->Parent()->UserToken();
+			if (parent == NULL)
+				return B_OK;
+		}
+
+		for (int32 i = 0; i < fFillDirectoryCount; i++) {
+			// the directory's ancestor (or itself) in the parent
+			PackageNode* node = fFillDirectories[i].directory;
+			while (node != NULL && node->Parent() != parent)
+				node = node->Parent();
+
+			if (node == NULL || strcmp(node->Name(), entry->Name()) != 0)
+				continue;
+
+			entry->SetUserToken(node);
+			if (node == fFillDirectories[i].directory)
+				fFillEntry = entry;
+			break;
+		}
+
+		return B_OK;
+	}
+
+private:
 	Package*					fPackage;
 	const PackageSettings&		fSettings;
 	const PackageSettingsItem*	fSettingsItem;
 	PackageSettingsItem::Entry*	fLastSettingsEntry;
 	const BPackageEntry*		fLastSettingsEntryEntry;
+	const DirectoryInfo*		fFillDirectories;
+	int32						fFillDirectoryCount;
+	const BPackageEntry*		fFillEntry;
+	int32						fFilledDirectoryCount;
+	Frame*						fFrames;
+	int32						fFrameCount;
+	int32						fFrameCapacity;
+	bool						fLeaveOutDirectories;
+	DirectoryInfo*				fLeftOut;
+	int32						fLeftOutCount;
+	int32						fLeftOutCapacity;
 	bool						fErrorOccurred;
 };
 
@@ -531,7 +818,9 @@ Package::Package(::Volume* volume, PackagesDirectory* directory, dev_t deviceID,
 	fHeapReader(NULL),
 	fNodeID(nodeID),
 	fDeviceID(deviceID),
-	fFileModifiedTime()
+	fFileModifiedTime(),
+	fUnloadedDirectories(NULL),
+	fUnloadedDirectoryCount(0)
 {
 	mutex_init(&fLock, "packagefs package");
 
@@ -541,6 +830,8 @@ Package::Package(::Volume* volume, PackagesDirectory* directory, dev_t deviceID,
 
 Package::~Package()
 {
+	_FreeDirectoryInfos(fUnloadedDirectories, fUnloadedDirectoryCount);
+	free(fUnloadedDirectories);
 	delete fHeapReader;
 
 	while (PackageNode* node = fNodes.RemoveHead())
@@ -570,10 +861,15 @@ Package::Init(const char* fileName)
 }
 
 
+/*!	Loads the package's entries. With \a leaveOutDirectories, the contents of
+	large directories that hold no application are not kept in memory, but
+	read again from the package file when they are needed
+	(LoadUnloadedDirectories()).
+*/
 status_t
-Package::Load(const PackageSettings& settings)
+Package::Load(const PackageSettings& settings, bool leaveOutDirectories)
 {
-	status_t error = _Load(settings);
+	status_t error = _Load(settings, leaveOutDirectories);
 	if (error != B_OK)
 		return error;
 
@@ -769,8 +1065,132 @@ Package::CreateDataReader(const PackageData& data,
 }
 
 
+/*!	Returns whether the children of \a directory were left out when the
+	package was loaded (and not read again since), and how many nodes there
+	are below it then.
+*/
+bool
+Package::IsUnloadedDirectory(PackageDirectory* directory,
+	uint32* _nodeCount) const
+{
+	for (int32 i = 0; i < fUnloadedDirectoryCount; i++) {
+		if (fUnloadedDirectories[i].directory == directory) {
+			if (_nodeCount != NULL)
+				*_nodeCount = fUnloadedDirectories[i].nodeCount;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+
+/*!	Returns the names of the children of the unloaded \a directory (one
+	after the other, \a _count of them), or \c NULL, if the directory is not
+	unloaded.
+*/
+const char*
+Package::UnloadedDirectoryChildNames(PackageDirectory* directory,
+	uint32& _count) const
+{
+	for (int32 i = 0; i < fUnloadedDirectoryCount; i++) {
+		if (fUnloadedDirectories[i].directory == directory) {
+			_count = fUnloadedDirectories[i].childCount;
+			return fUnloadedDirectories[i].childNames;
+		}
+	}
+
+	_count = 0;
+	return NULL;
+}
+
+
+/*!	Reads the children of the unloaded \a directory, or of all unloaded
+	directories if it is \c NULL, from the package file again, as they were
+	when the package was loaded. That takes a pass over the whole table of
+	contents: its entries carry no sizes, so the reader can't skip to a
+	directory.
+	The volume must be write-locked.
+*/
 status_t
-Package::_Load(const PackageSettings& settings)
+Package::LoadUnloadedDirectories(const PackageSettings& settings,
+	PackageDirectory* directory)
+{
+	int32 first = 0;
+	int32 count = fUnloadedDirectoryCount;
+	if (directory != NULL) {
+		while (first < count
+			&& fUnloadedDirectories[first].directory != directory) {
+			first++;
+		}
+		count = first < count ? 1 : 0;
+	}
+	if (count == 0)
+		return B_OK;
+
+	DirectoryInfo* directories = fUnloadedDirectories + first;
+	bigtime_t startTime = system_time();
+
+	int fd = Open();
+	if (fd < 0)
+		RETURN_ERROR(fd);
+	PackageCloser packageCloser(this);
+
+	LoaderErrorOutput errorOutput(this);
+	PackageReaderImpl packageReader(&errorOutput);
+	status_t error = packageReader.Init(fd, false,
+		BHPKG::B_HPKG_READER_DONT_PRINT_VERSION_MISMATCH_MESSAGE);
+	if (error == B_OK) {
+		LoaderContentHandler handler(this, settings, directories, count);
+		error = packageReader.ParseContent(&handler);
+		if (error == B_OK && handler.CountFilledDirectories() != count)
+			error = B_BAD_DATA;
+	}
+
+	if (error != B_OK) {
+		ERROR("Failed to read directories of package \"%s\" again: %s\n",
+			fFileName.Data(), strerror(error));
+		for (int32 i = 0; i < count; i++)
+			directories[i].directory->RemoveAllChildren();
+		return error;
+	}
+
+	uint32 nodeCount = 0;
+	for (int32 i = 0; i < count; i++)
+		nodeCount += directories[i].nodeCount;
+
+	dprintf("packagefs: read %" B_PRId32 " directories (%" B_PRIu32 " nodes) "
+		"of package \"%s\" again for team %" B_PRId32 " in %" B_PRId64
+		" ms\n", count, nodeCount, fFileName.Data(),
+		team_get_current_team_id(), (system_time() - startTime) / 1000);
+
+	// forget them
+	_FreeDirectoryInfos(directories, count);
+	fUnloadedDirectoryCount -= count;
+	memmove(directories, directories + count,
+		(fUnloadedDirectoryCount - first) * sizeof(DirectoryInfo));
+	if (fUnloadedDirectoryCount == 0) {
+		free(fUnloadedDirectories);
+		fUnloadedDirectories = NULL;
+	}
+
+	return B_OK;
+}
+
+
+/*!	Frees what the \a count directory infos \a directories own, not the
+	array.
+*/
+/*static*/ void
+Package::_FreeDirectoryInfos(DirectoryInfo* directories, int32 count)
+{
+	for (int32 i = 0; i < count; i++)
+		free(directories[i].childNames);
+}
+
+
+status_t
+Package::_Load(const PackageSettings& settings, bool leaveOutDirectories)
 {
 	// open package file
 	int fd = Open();
@@ -788,7 +1208,7 @@ Package::_Load(const PackageSettings& settings)
 			BHPKG::B_HPKG_READER_DONT_PRINT_VERSION_MISMATCH_MESSAGE);
 		if (error == B_OK) {
 			// parse content
-			LoaderContentHandler handler(this, settings);
+			LoaderContentHandler handler(this, settings, leaveOutDirectories);
 			error = handler.Init();
 			if (error != B_OK)
 				RETURN_ERROR(error);
@@ -796,6 +1216,9 @@ Package::_Load(const PackageSettings& settings)
 			error = packageReader.ParseContent(&handler);
 			if (error != B_OK)
 				RETURN_ERROR(error);
+
+			handler.DetachLeftOutDirectories(fUnloadedDirectories,
+				fUnloadedDirectoryCount);
 
 			// get the heap reader
 			fHeapReader = packageReader.DetachCachedHeapReader();

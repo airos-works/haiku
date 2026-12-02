@@ -175,6 +175,15 @@ packagefs_lookup(fs_volume* fsVolume, fs_vnode* fsDir, const char* entryName,
 
 	// resolve normal entries -- look up the node
 	DirectoryReadLocker dirLocker(dir);
+	if (dir->IsStub()) {
+		// add the directory's contents first
+		dirLocker.Unlock();
+		status_t error = volume->LoadStub(dir);
+		if (error != B_OK)
+			RETURN_ERROR(error);
+		dirLocker.Lock();
+	}
+
 	String entryNameString;
 	Node* child = dir->FindChild(StringKey(entryName));
 	if (child == NULL)
@@ -590,6 +599,16 @@ packagefs_open_dir(fs_volume* fsVolume, fs_vnode* fsNode, void** _cookie)
 	status_t error = check_access(dir, R_OK);
 	if (error != B_OK)
 		return error;
+
+	// add the directory's contents first, if it is a stub
+	DirectoryReadLocker dirReadLocker(dir);
+	bool isStub = dir->IsStub();
+	dirReadLocker.Unlock();
+	if (isStub) {
+		error = volume->LoadStub(dir);
+		if (error != B_OK)
+			RETURN_ERROR(error);
+	}
 
 	// create a cookie
 	DirectoryWriteLocker dirLocker(dir);

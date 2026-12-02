@@ -34,6 +34,9 @@ enum {
 		// the indices hold the node (Volume::_NotifyNodeAdded())
 	NODE_FLAG_FINAL_PACKAGE_NODE	= 0x08,
 		// UnpackingLeafNode: the package node list is frozen
+	NODE_FLAG_STUB				= 0x10,
+		// UnpackingDirectory: the contents of its one package directory are
+		// not in the node tree yet (Volume::_LoadStub())
 };
 
 
@@ -73,6 +76,12 @@ public:
 									// the volume must be write-locked and the
 									// node's directory (or the parent's for
 									// other nodes) as well, like for VFSInit()
+
+	inline	bool				IsStub() const;
+	inline	void				SetStub(bool stub);
+									// like SetIndexed(); IsStub() needs the
+									// directory read-locked or the volume
+									// write-locked
 
 	virtual	mode_t				Mode() const = 0;
 	virtual	uid_t				UserID() const;
@@ -140,6 +149,23 @@ Node::SetIndexed(bool indexed)
 		fFlags |= NODE_FLAG_INDEXED;
 	else
 		fFlags &= ~(uint32)NODE_FLAG_INDEXED;
+}
+
+
+bool
+Node::IsStub() const
+{
+	return (fFlags & NODE_FLAG_STUB) != 0;
+}
+
+
+void
+Node::SetStub(bool stub)
+{
+	if (stub)
+		fFlags |= NODE_FLAG_STUB;
+	else
+		fFlags &= ~(uint32)NODE_FLAG_STUB;
 }
 
 

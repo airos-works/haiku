@@ -28,6 +28,7 @@ using BPackageKit::BPackageArchitecture;
 using BPackageKit::BHPKG::BAbstractBufferedDataReader;
 
 
+class PackageDirectory;
 class PackageLinkDirectory;
 class PackagesDirectory;
 class PackageSettings;
@@ -44,7 +45,8 @@ public:
 								~Package();
 
 			status_t			Init(const char* fileName);
-			status_t			Load(const PackageSettings& settings);
+			status_t			Load(const PackageSettings& settings,
+									bool leaveOutDirectories);
 
 			::Volume*			Volume() const		{ return fVolume; }
 			const String&		FileName() const	{ return fFileName; }
@@ -113,7 +115,32 @@ public:
 			const DependencyList& Dependencies() const
 									{ return fDependencies; }
 
+			// Directories whose children were left out when the package was
+			// loaded (Load()); a volume leaves them out of its node tree
+			// until they are first used (Volume::_LoadStub()).
+			bool				IsUnloadedDirectory(
+									PackageDirectory* directory,
+									uint32* _nodeCount = NULL) const;
+			status_t			LoadUnloadedDirectories(
+									const PackageSettings& settings,
+									PackageDirectory* directory);
+									// NULL: all of them
+			const char*			UnloadedDirectoryChildNames(
+									PackageDirectory* directory,
+									uint32& _count) const;
+									// one after the other
+
 private:
+			struct DirectoryInfo {
+				PackageDirectory*	directory;
+				uint32				nodeCount;
+					// the package nodes below the directory
+				char*				childNames;
+				uint32				childCount;
+					// the names of the directory's children, one after
+					// the other
+			};
+
 			struct LoaderErrorOutput;
 			struct LoaderContentHandler;
 			struct LoaderContentHandlerV1;
@@ -123,7 +150,11 @@ private:
 			struct CachingPackageReader;
 
 private:
-			status_t			_Load(const PackageSettings& settings);
+			status_t			_Load(const PackageSettings& settings,
+									bool leaveOutDirectories);
+	static	void				_FreeDirectoryInfos(
+									DirectoryInfo* directories,
+									int32 count);
 			bool				_InitVersionedName();
 			int					_OpenMovedFile();
 
@@ -149,6 +180,8 @@ private:
 			PackageNodeList		fNodes;
 			ResolvableList		fResolvables;
 			DependencyList		fDependencies;
+			DirectoryInfo*		fUnloadedDirectories;
+			int32				fUnloadedDirectoryCount;
 };
 
 

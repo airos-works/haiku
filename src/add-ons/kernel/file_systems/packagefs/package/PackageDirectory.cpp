@@ -22,8 +22,7 @@ PackageDirectory::PackageDirectory(Package* package, mode_t mode)
 
 PackageDirectory::~PackageDirectory()
 {
-	while (PackageNode* child = fChildren.RemoveHead())
-		child->ReleaseReference();
+	RemoveAllChildren();
 }
 
 
@@ -40,6 +39,14 @@ PackageDirectory::RemoveChild(PackageNode* node)
 {
 	fChildren.Remove(node);
 	node->ReleaseReference();
+}
+
+
+void
+PackageDirectory::RemoveAllChildren()
+{
+	while (PackageNode* child = fChildren.RemoveHead())
+		child->ReleaseReference();
 }
 
 

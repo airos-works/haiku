@@ -28,6 +28,7 @@
 
 class Directory;
 class LastModifiedIndex;
+class PackageDirectory;
 class PackageFSRoot;
 class PackagesDirectory;
 class UnpackingNode;
@@ -75,7 +76,8 @@ public:
 									{ return fNodes.GetIterator(); }
 			int32				CountIndexedNodes() const
 									{ return fIndexedNodeCount; }
-									// the nodes Node::IsIndexed() is true for
+									// the nodes Node::IsIndexed() is true for,
+									// and the nodes below stubs
 
 			status_t			IOCtl(Node* node, uint32 operation,
 									void* buffer, size_t size);
@@ -98,6 +100,13 @@ public:
 			IndexDirIterator	GetIndexDirIterator() const
 									{ return fIndices.GetIterator(); }
 
+			// stubs: directories whose contents are added to the node tree
+			// when they are first used
+			status_t			LoadStub(Directory* directory);
+									// nothing must be locked
+			status_t			LoadAllStubs();
+									// volume must be write-locked
+
 			// VFS wrappers
 			status_t			GetVNode(ino_t nodeID, Node*& _node);
 			status_t			PutVNode(ino_t nodeID);
@@ -115,6 +124,9 @@ private:
 private:
 			struct ShineThroughDirectory;
 			struct ActivationChangeRequest;
+			struct Stub;
+
+			typedef DoublyLinkedList<Stub> StubList;
 
 private:
 			status_t			_LoadOldPackagesStates(
@@ -144,7 +156,19 @@ private:
 									PackageNode* packageNode,
 									PackageNode* endPackageNode, bool notify);
 
-			status_t			_AddPackageNode(Directory* directory,
+			status_t			_AddPackageNodes(Package* package,
+									Directory* baseDirectory,
+									PackageDirectory* basePackageDirectory,
+									PackageNode* firstPackageNode,
+									bool notify);
+			void				_RemovePackageNodes(Package* package,
+									Directory* baseDirectory,
+									PackageDirectory* basePackageDirectory,
+									PackageNode* firstPackageNode,
+									PackageNode* endPackageNode, bool notify);
+
+			status_t			_AddPackageNode(Package* package,
+									Directory* directory,
 									PackageNode* packageNode, bool notify,
 									Node*& _node);
 			void				_RemovePackageNode(Directory* directory,
@@ -162,6 +186,15 @@ private:
 			status_t			_LoadPackage(
 									PackagesDirectory* packagesDirectory,
 									const char* name, Package*& _package);
+
+			Stub*				_FindStub(Directory* directory) const;
+			void				_MakeStub(Stub* stub, Directory* directory,
+									uint32 nodeCount);
+			void				_DropStub(Directory* directory,
+									PackageNode* packageNode, bool notify);
+			status_t			_LoadStub(Directory* directory);
+			void				_GetNodePath(Node* node, char* buffer,
+									size_t bufferSize);
 
 			status_t			_ChangeActivation(
 									ActivationChangeRequest& request);
@@ -211,6 +244,9 @@ private:
 			IndexHashTable		fIndices;
 			LastModifiedIndex*	fLastModifiedIndex;
 			int32				fIndexedNodeCount;
+			StubList			fStubs;
+			bool				fStubsAllowed;
+			bool				fLiveQueryUpdatesSuppressed;
 
 			ino_t				fNextNodeID;
 };

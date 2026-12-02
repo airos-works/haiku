@@ -22,6 +22,7 @@ public:
 
 			void				AddChild(PackageNode* node);
 			void				RemoveChild(PackageNode* node);
+			void				RemoveAllChildren();
 
 	inline	PackageNode*		FirstChild() const;
 	inline	PackageNode*		NextChild(PackageNode* node) const;

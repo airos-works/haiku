@@ -66,7 +66,11 @@ Index::Build()
 	ASSERT(fVolume->IsWriteLocked());
 
 	bigtime_t startTime = system_time();
-	status_t error = InternalBuild();
+
+	// The index holds all nodes, the ones below stubs included.
+	status_t error = fVolume->LoadAllStubs();
+	if (error == B_OK)
+		error = InternalBuild();
 	if (error != B_OK) {
 		ERROR("Failed to build the \"%s\" index: %s\n", fName.Data(),
 			strerror(error));

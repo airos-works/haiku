@@ -26,6 +26,7 @@
 #include <AutoDeleterDrivers.h>
 #include <PackagesDirectoryDefs.h>
 
+#include <team.h>
 #include <vfs.h>
 
 #include "AttributeIndex.h"
@@ -90,6 +91,27 @@ struct Volume::ShineThroughDirectory : public Directory {
 
 private:
 	timespec	fModifiedTime;
+};
+
+
+// #pragma mark - Stub
+
+
+/*!	A directory of the node tree whose contents are not in it yet: a
+	directory only one package provides, which left out its children when it
+	was loaded (Package::IsUnloadedDirectory(): many nodes, no application
+	among them). The nodes are read from the package file again and added
+	when the directory is first looked into (_LoadStub()); until then only
+	the names of the directory's children are kept. To queries the nodes are
+	there all along: the indices built on demand load all stubs first, and
+	the volume's count of indexed nodes includes them. To those watching the
+	directory too: when the package goes before anyone looked into it, they
+	are told that the children are gone (_DropStub()).
+*/
+struct Volume::Stub : DoublyLinkedListLinkImpl<Stub> {
+	Directory*	directory;
+	uint32		nodeCount;
+		// the nodes below the directory
 };
 
 
@@ -175,6 +197,8 @@ Volume::Volume(fs_volume* fsVolume)
 	fPackageSettings(),
 	fLastModifiedIndex(NULL),
 	fIndexedNodeCount(0),
+	fStubsAllowed(true),
+	fLiveQueryUpdatesSuppressed(false),
 	fNextNodeID(kRootDirectoryID + 1)
 {
 	rw_lock_init(&fLock, "packagefs volume");
@@ -192,6 +216,10 @@ Volume::~Volume()
 			_RemovePackageContent(package, NULL, false);
 		}
 	}
+
+	// removing the packages' content removed the stubs as well
+	while (Stub* stub = fStubs.RemoveHead())
+		delete stub;
 
 	// delete the packages
 	_RemoveAllPackages();
@@ -629,6 +657,9 @@ Volume::UpdateLiveQueries(Node* node, const char* attribute, int32 type,
 	const void* oldKey, size_t oldLength, const void* newKey,
 	size_t newLength)
 {
+	if (fLiveQueryUpdatesSuppressed)
+		return;
+
 	for (QueryList::Iterator it = fQueries.GetIterator();
 			Query* query = it.Next();) {
 		query->LiveUpdate(node, attribute, type, oldKey, oldLength, newKey,
@@ -817,6 +848,17 @@ Volume::_AddInitialPackages()
 			RETURN_ERROR(error);
 		}
 	}
+
+	int32 stubCount = 0;
+	uint32 stubNodeCount = 0;
+	for (StubList::Iterator it = fStubs.GetIterator();
+			Stub* stub = it.Next();) {
+		stubCount++;
+		stubNodeCount += stub->nodeCount;
+	}
+	dprintf("packagefs: volume \"%s\": %" B_PRId32 " directories with %"
+		B_PRIu32 " nodes are left out until they are used\n",
+		fRootDirectory->Name().Data(), stubCount, stubNodeCount);
 
 	return B_OK;
 }
@@ -1051,11 +1093,8 @@ Volume::_RemovePackageContent(Package* package, PackageNode* endNode,
 }
 
 
-/*!	This method recursively iterates through the descendents of the given
-	package root node and adds all package nodes to the node tree in
-	pre-order.
-	Due to limited kernel stack space we avoid deep recursive function calls
-	and rather use the package node stack implied by the tree.
+/*!	Adds the package root node \a rootPackageNode and its descendants to the
+	node tree (_AddPackageNodes()).
 */
 status_t
 Volume::_AddPackageContentRootNode(Package* package,
@@ -1063,29 +1102,75 @@ Volume::_AddPackageContentRootNode(Package* package,
 {
 	ASSERT_WRITE_LOCKED_RW_LOCK(&fLock);
 
-	PackageNode* packageNode = rootPackageNode;
-	Directory* directory = fRootDirectory;
-	directory->WriteLock();
+	DirectoryWriteLocker rootDirectoryLocker(fRootDirectory);
+	return _AddPackageNodes(package, fRootDirectory, NULL, rootPackageNode,
+		notify);
+}
+
+
+/*!	Removes the package root node \a rootPackageNode and its descendants from
+	the node tree, until encountering \a endPackageNode (if non-null)
+	(_RemovePackageNodes()).
+*/
+void
+Volume::_RemovePackageContentRootNode(Package* package,
+	PackageNode* rootPackageNode, PackageNode* endPackageNode, bool notify)
+{
+	ASSERT_WRITE_LOCKED_RW_LOCK(&fLock);
+
+	DirectoryWriteLocker rootDirectoryLocker(fRootDirectory);
+	_RemovePackageNodes(package, fRootDirectory, NULL, rootPackageNode,
+		endPackageNode, notify);
+}
+
+
+/*!	This method iterates through the given package nodes and their
+	descendents and adds them to the node tree in pre-order: either the
+	package root node \a firstPackageNode, to \a baseDirectory, the root
+	directory (\a basePackageDirectory is \c NULL), or all children of
+	\a basePackageDirectory, starting with \a firstPackageNode, to
+	\a baseDirectory, the stub that represents it.
+	It doesn't descend into a directory that becomes a stub.
+	Due to limited kernel stack space we avoid deep recursive function calls
+	and rather use the package node stack implied by the tree.
+	The volume and \a baseDirectory must be write-locked.
+*/
+status_t
+Volume::_AddPackageNodes(Package* package, Directory* baseDirectory,
+	PackageDirectory* basePackageDirectory, PackageNode* firstPackageNode,
+	bool notify)
+{
+	ASSERT_WRITE_LOCKED_RW_LOCK(&fLock);
+
+	if (firstPackageNode == NULL)
+		return B_OK;
+
+	PackageNode* packageNode = firstPackageNode;
+	Directory* directory = baseDirectory;
 
 	do {
 		Node* node;
-		status_t error = _AddPackageNode(directory, packageNode, notify, node);
+		status_t error = _AddPackageNode(package, directory, packageNode,
+			notify, node);
 			// returns B_OK with a NULL node, when skipping the node
 		if (error != B_OK) {
-			// unlock all directories
-			while (directory != NULL) {
+			// unlock the directories below the base directory
+			while (directory != baseDirectory) {
 				directory->WriteUnlock();
 				directory = directory->GetParentUnchecked();
 			}
 
-			// remove the added package nodes
-			_RemovePackageContentRootNode(package, rootPackageNode, packageNode,
-				notify);
+			// Remove the added package nodes. Below a stub there are only
+			// the nodes added here: remove all of them, the ancestors of the
+			// failed one included.
+			_RemovePackageNodes(package, baseDirectory, basePackageDirectory,
+				firstPackageNode,
+				basePackageDirectory == NULL ? packageNode : NULL, notify);
 			RETURN_ERROR(error);
 		}
 
 		// recurse into directory, unless we're supposed to skip the node
-		if (node != NULL) {
+		if (node != NULL && !node->IsStub()) {
 			if (PackageDirectory* packageDirectory
 					= dynamic_cast<PackageDirectory*>(packageNode)) {
 				if (packageDirectory->FirstChild() != NULL) {
@@ -1110,38 +1195,46 @@ Volume::_AddPackageContentRootNode(Package* package,
 
 			// no more siblings -- go back up the tree
 			packageNode = packageDirectory;
+			if (packageNode == basePackageDirectory)
+				break;
+
 			directory->WriteUnlock();
 			directory = directory->GetParentUnchecked();
 				// the parent is still locked, so this is safe
-		} while (packageNode != NULL);
-	} while (packageNode != NULL);
+		} while (true);
+	} while (packageNode != basePackageDirectory);
 
-	ASSERT(directory == NULL);
+	ASSERT(directory == baseDirectory);
 
 	return B_OK;
 }
 
 
-/*!	Recursively iterates through the descendents of the given package root node
-	and removes all package nodes from the node tree in post-order, until
-	encountering \a endPackageNode (if non-null).
+/*!	Iterates through the given package nodes and their descendents (as
+	_AddPackageNodes() does) and removes all package nodes from the node tree
+	in post-order, until encountering \a endPackageNode (if non-null).
+	A stub has no nodes below it to remove.
 	Due to limited kernel stack space we avoid deep recursive function calls
 	and rather use the package node stack implied by the tree.
+	The volume and \a baseDirectory must be write-locked.
 */
 void
-Volume::_RemovePackageContentRootNode(Package* package,
-	PackageNode* rootPackageNode, PackageNode* endPackageNode, bool notify)
+Volume::_RemovePackageNodes(Package* package, Directory* baseDirectory,
+	PackageDirectory* basePackageDirectory, PackageNode* firstPackageNode,
+	PackageNode* endPackageNode, bool notify)
 {
 	ASSERT_WRITE_LOCKED_RW_LOCK(&fLock);
 
-	PackageNode* packageNode = rootPackageNode;
-	Directory* directory = fRootDirectory;
-	directory->WriteLock();
+	if (firstPackageNode == NULL)
+		return;
+
+	PackageNode* packageNode = firstPackageNode;
+	Directory* directory = baseDirectory;
 
 	do {
 		if (packageNode == endPackageNode) {
-			// unlock all directories
-			while (directory != NULL) {
+			// unlock the directories below the base directory
+			while (directory != baseDirectory) {
 				directory->WriteUnlock();
 				directory = directory->GetParentUnchecked();
 			}
@@ -1152,8 +1245,9 @@ Volume::_RemovePackageContentRootNode(Package* package,
 		if (PackageDirectory* packageDirectory
 				= dynamic_cast<PackageDirectory*>(packageNode)) {
 			if (packageDirectory->FirstChild() != NULL) {
-				if (Directory* childDirectory = dynamic_cast<Directory*>(
-						directory->FindChild(packageNode->Name()))) {
+				Directory* childDirectory = dynamic_cast<Directory*>(
+					directory->FindChild(packageNode->Name()));
+				if (childDirectory != NULL && !childDirectory->IsStub()) {
 					directory = childDirectory;
 					packageNode = packageDirectory->FirstChild();
 					directory->WriteLock();
@@ -1179,25 +1273,50 @@ Volume::_RemovePackageContentRootNode(Package* package,
 
 			// no more siblings -- go back up the tree
 			packageNode = packageDirectory;
+			if (packageNode == basePackageDirectory)
+				break;
+
 			directory->WriteUnlock();
 			directory = directory->GetParentUnchecked();
 				// the parent is still locked, so this is safe
-		} while (packageNode != NULL/* && packageNode != rootPackageNode*/);
-	} while (packageNode != NULL/* && packageNode != rootPackageNode*/);
+		} while (true);
+	} while (packageNode != basePackageDirectory);
 
-	ASSERT(directory == NULL);
+	ASSERT(directory == baseDirectory);
 }
 
 
 status_t
-Volume::_AddPackageNode(Directory* directory, PackageNode* packageNode,
-	bool notify, Node*& _node)
+Volume::_AddPackageNode(Package* package, Directory* directory,
+	PackageNode* packageNode, bool notify, Node*& _node)
 {
 	bool newNode = false;
 	UnpackingNode* unpackingNode;
 	Node* node = directory->FindChild(packageNode->Name());
 	PackageNode* oldPackageNode = NULL;
 	timespec oldModifiedTime = {};
+
+	// A directory whose children the package left out becomes a stub, if
+	// no other package provides it. Otherwise it needs them back now:
+	// another package's directory is there already, or the indices have been
+	// built (then the package has no use for the others either).
+	Stub* stub = NULL;
+	uint32 stubNodeCount = 0;
+	PackageDirectory* packageDirectory
+		= dynamic_cast<PackageDirectory*>(packageNode);
+	if (packageDirectory != NULL
+		&& package->IsUnloadedDirectory(packageDirectory, &stubNodeCount)) {
+		if (node == NULL && fStubsAllowed)
+			stub = new(std::nothrow) Stub;
+
+		if (stub == NULL) {
+			status_t error = package->LoadUnloadedDirectories(
+				fPackageSettings, fStubsAllowed ? packageDirectory : NULL);
+			if (error != B_OK)
+				RETURN_ERROR(error);
+		}
+	}
+	ObjectDeleter<Stub> stubDeleter(stub);
 
 	if (node != NULL) {
 		unpackingNode = dynamic_cast<UnpackingNode*>(node);
@@ -1221,6 +1340,13 @@ Volume::_AddPackageNode(Directory* directory, PackageNode* packageNode,
 	DirectoryWriteLocker directoryNodeWriteLocker;
 	if (Directory* directory = dynamic_cast<Directory*>(node))
 		directoryNodeWriteLocker.SetTo(directory, false, true);
+
+	// Another package joins a stub: its contents must be there first.
+	if (!newNode && node->IsStub()) {
+		status_t error = _LoadStub(dynamic_cast<Directory*>(node));
+		if (error != B_OK)
+			RETURN_ERROR(error);
+	}
 
 	BReference<Node> newNodeReference;
 	DirectoryWriteLocker newDirectoryNodeWriteLocker;
@@ -1281,6 +1407,10 @@ Volume::_AddPackageNode(Directory* directory, PackageNode* packageNode,
 	}
 
 	if (newNode) {
+		if (stub != NULL) {
+			_MakeStub(stubDeleter.Detach(), dynamic_cast<Directory*>(node),
+				stubNodeCount);
+		}
 		_NotifyNodeAdded(node);
 	} else if (packageNode == unpackingNode->GetPackageNode()) {
 		_NotifyNodeChanged(node, kAllStatFields,
@@ -1340,6 +1470,10 @@ Volume::_RemovePackageNode(Directory* directory, PackageNode* packageNode,
 		// Notify before removing the node. Otherwise the indices might not
 		// find the node anymore.
 		_NotifyNodeRemoved(node);
+
+		// A stub goes without its contents ever being loaded.
+		if (node->IsStub())
+			_DropStub(dynamic_cast<Directory*>(node), packageNode, notify);
 
 		unpackingNode->PrepareForRemoval();
 
@@ -1552,12 +1686,217 @@ Volume::_LoadPackage(PackagesDirectory* packagesDirectory, const char* name,
 	if (error != B_OK)
 		return error;
 
-	error = package->Load(fPackageSettings);
+	// No directories are left out once an index needs all nodes.
+	error = package->Load(fPackageSettings, fStubsAllowed);
 	if (error != B_OK)
 		return error;
 
 	_package = packageReference.Detach();
 	return B_OK;
+}
+
+
+/*!	Adds the contents of the stub \a directory to the node tree, if it is
+	still a stub.
+	Nothing must be locked: a lookup or an open_dir() hook looks at the
+	directory with only its lock, and has to drop it to get the volume lock.
+*/
+status_t
+Volume::LoadStub(Directory* directory)
+{
+	VolumeWriteLocker volumeLocker(this);
+	DirectoryWriteLocker directoryLocker(directory);
+	if (!directory->IsStub())
+		return B_OK;
+
+	return _LoadStub(directory);
+}
+
+
+/*!	Adds the contents of all stubs to the node tree, and makes no more
+	stubs. An index built on demand (Index::Build()) needs all nodes.
+	The volume must be write-locked.
+*/
+status_t
+Volume::LoadAllStubs()
+{
+	ASSERT_WRITE_LOCKED_RW_LOCK(&fLock);
+
+	fStubsAllowed = false;
+
+	while (Stub* stub = fStubs.Head()) {
+		DirectoryWriteLocker directoryLocker(stub->directory);
+
+		// read all directories of the package in one pass
+		UnpackingDirectory* directory
+			= dynamic_cast<UnpackingDirectory*>(stub->directory);
+		status_t error = directory->GetPackageNode()->GetPackage()
+			->LoadUnloadedDirectories(fPackageSettings, NULL);
+		if (error == B_OK)
+			error = _LoadStub(stub->directory);
+		if (error != B_OK)
+			RETURN_ERROR(error);
+	}
+
+	return B_OK;
+}
+
+
+Volume::Stub*
+Volume::_FindStub(Directory* directory) const
+{
+	for (StubList::ConstIterator it = fStubs.GetIterator();
+			Stub* stub = it.Next();) {
+		if (stub->directory == directory)
+			return stub;
+	}
+
+	return NULL;
+}
+
+
+/*!	Makes the new \a directory a stub, with \a nodeCount nodes below it.
+	The volume and the directory must be write-locked.
+*/
+void
+Volume::_MakeStub(Stub* stub, Directory* directory, uint32 nodeCount)
+{
+	stub->directory = directory;
+	stub->nodeCount = nodeCount;
+	fStubs.Add(stub);
+	directory->SetStub(true);
+	fIndexedNodeCount += nodeCount;
+}
+
+
+/*!	Forgets the stub \a directory, which is being removed from the node
+	tree with its one package node \a packageNode. With \a notify, those
+	watching the directory are told that its children are gone first, as if
+	they had been loaded. They have no node IDs: they get unused ones.
+	The volume and the directory must be write-locked.
+*/
+void
+Volume::_DropStub(Directory* directory, PackageNode* packageNode, bool notify)
+{
+	Stub* stub = _FindStub(directory);
+	if (stub == NULL)
+		return;
+
+	fStubs.Remove(stub);
+	fIndexedNodeCount -= stub->nodeCount;
+	directory->SetStub(false);
+	delete stub;
+
+	PackageDirectory* packageDirectory
+		= dynamic_cast<PackageDirectory*>(packageNode);
+	if (!notify || packageDirectory == NULL)
+		return;
+
+	uint32 count;
+	const char* name = packageDirectory->GetPackage()
+		->UnloadedDirectoryChildNames(packageDirectory, count);
+	if (name != NULL) {
+		for (uint32 i = 0; i < count; i++) {
+			notify_entry_removed(ID(), directory->ID(), name, fNextNodeID++);
+			name += strlen(name) + 1;
+		}
+		return;
+	}
+
+	// read again, but not added (_LoadStub() failed)
+	for (PackageNode* child = packageDirectory->FirstChild(); child != NULL;
+			child = packageDirectory->NextChild(child)) {
+		notify_entry_removed(ID(), directory->ID(), child->Name(),
+			fNextNodeID++);
+	}
+}
+
+
+/*!	Adds the contents of the stub \a directory to the node tree: the nodes
+	of its package directory's descendants, read from the package file again
+	if they were dropped. To anyone watching, the nodes have been there all
+	along: there are no node monitoring messages and no live query updates
+	for them.
+	The volume and the directory must be write-locked.
+*/
+status_t
+Volume::_LoadStub(Directory* directory)
+{
+	ASSERT_WRITE_LOCKED_RW_LOCK(&fLock);
+
+	Stub* stub = _FindStub(directory);
+	if (stub == NULL) {
+		directory->SetStub(false);
+		return B_OK;
+	}
+
+	UnpackingDirectory* unpackingDirectory
+		= dynamic_cast<UnpackingDirectory*>(directory);
+	PackageDirectory* packageDirectory = dynamic_cast<PackageDirectory*>(
+		unpackingDirectory->GetPackageNode());
+	BReference<Package> package = packageDirectory->GetPackage();
+
+	bigtime_t startTime = system_time();
+
+	status_t error = package->LoadUnloadedDirectories(fPackageSettings,
+		packageDirectory);
+	if (error != B_OK)
+		RETURN_ERROR(error);
+
+	uint32 nodeCount = stub->nodeCount;
+	fStubs.Remove(stub);
+	fIndexedNodeCount -= nodeCount;
+	directory->SetStub(false);
+
+	bool liveQueryUpdatesSuppressed = fLiveQueryUpdatesSuppressed;
+	fLiveQueryUpdatesSuppressed = true;
+	error = _AddPackageNodes(package, directory, packageDirectory,
+		packageDirectory->FirstChild(), false);
+	fLiveQueryUpdatesSuppressed = liveQueryUpdatesSuppressed;
+
+	if (error != B_OK) {
+		// _AddPackageNodes() has removed the nodes it added
+		_MakeStub(stub, directory, nodeCount);
+		RETURN_ERROR(error);
+	}
+
+	delete stub;
+
+	// Say so, like an index build: from now on the nodes take memory.
+	char path[128];
+	_GetNodePath(directory, path, sizeof(path));
+	dprintf("packagefs: loaded \"%s\" (%" B_PRIu32 " nodes) of package \"%s\" "
+		"for team %" B_PRId32 " in %" B_PRId64 " ms\n", path, nodeCount,
+		package->FileName().Data(), team_get_current_team_id(),
+		(system_time() - startTime) / 1000);
+
+	return B_OK;
+}
+
+
+/*!	Writes the path of \a node in the volume to \a buffer, shortened at the
+	start, if needed (for messages).
+*/
+void
+Volume::_GetNodePath(Node* node, char* buffer, size_t bufferSize)
+{
+	size_t length = 0;
+	buffer[bufferSize - 1] = '\0';
+	char* start = buffer + bufferSize - 1;
+	for (; node != NULL && node != fRootDirectory;
+			node = node->GetParentUnchecked()) {
+		size_t nameLength = strlen(node->Name());
+		if (length + nameLength + 1 > bufferSize - 1)
+			break;
+		if (length > 0) {
+			*--start = '/';
+			length++;
+		}
+		start -= nameLength;
+		memcpy(start, node->Name().Data(), nameLength);
+		length += nameLength;
+	}
+	memmove(buffer, start, length + 1);
 }
 
 
