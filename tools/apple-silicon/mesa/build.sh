@@ -16,16 +16,23 @@
 #  - the air/OS tree's apple_agx_haiku.h, which the libdrm stand-in
 #    (include/xf86drm.h of the patch) includes.
 #
-#   build.sh [host|configure|build|collect|image|all]   (default: all)
+#   build.sh [host|configure|build|glvnd|collect|image|all]   (default: all)
 #
 # The result, out/agx-mesa, is a trial directory as the ROCK 5's
 # mesa-trial was (LAB.md "The GPU"): copied to /boot/home/agx-mesa,
 # "run <program>" starts a program with this Mesa before the system's.
-# This Mesa is an EGL vendor of its own (libEGL_asahi.so.0): it offers a
-# display only where apple_agx's device answers, and libglvnd otherwise
-# goes on to the system's Mesa (softpipe). out/apple-image is the same
-# library with its vendor file for the full Apple image (APPLE_AGX_MESA in
-# tools/apple-silicon/UserBuildConfig).
+# This Mesa is an EGL vendor of its own (libEGL_mesa_asahi.so.0: Summit
+# looks for its present entry points in the first library whose name has
+# "libEGL_mesa" in it): it offers a display only where apple_agx's device
+# answers, and libglvnd otherwise goes on to the system's Mesa (softpipe).
+# out/apple-image is the same library with its vendor file for the full
+# Apple image (APPLE_AGX_MESA in tools/apple-silicon/UserBuildConfig).
+#
+# The trial directory's libglvnd is built from airos-works/libglvnd
+# (GLVND_SOURCE, a checkout of the branch that lets BGLView present into a
+# B_RGB30 frame buffer: apple-m1-rgb30) with the base's cross file, so that
+# BGLView's frames go straight into the screen there; the image's libglvnd
+# is airos-ci's.
 set -euo pipefail
 
 BASE=${APPLE_MESA_BASE:-/mnt/HaikuWork/artifacts/mali-system-opengl-build/20260918T125722Z}
@@ -38,6 +45,8 @@ TREE=$(cd "$TOOLS/../../.." && pwd)
 CROSS=$WORK/build/arm64/cross-tools-arm64/bin/aarch64-unknown-haiku
 HOST=$ROOT/host
 JOBS=${HAIKU_JOBS:-16}
+GLVND_SOURCE=${GLVND_SOURCE:-/mnt/HaikuWork/m1imac/libglvnd}
+LIBRARY=libEGL_mesa_asahi.so.0
 
 export PATH=$HOST/bin:$WORK/toolchains/mesa-python/bin:$WORK/toolchains/host/usr/bin:$PATH
 export TMPDIR=${TMPDIR:-$WORK/tmp}
@@ -83,11 +92,29 @@ configure() {
 		log "applying mesa-haiku-asahi.patch"
 		git -C "$source" apply "$TOOLS/mesa-haiku-asahi.patch"
 	fi
+	# The shader disk cache (64 MB, zlib) as on the Raspberry Pi: compiled
+	# shaders go to ~/.cache/mesa_shader_cache_db and come back at the next
+	# start. The base sysroot's zlib.pc names its /packages location: one
+	# with its development paths.
+	mkdir -p "$ROOT/cache-pkgconfig"
+	cat > "$ROOT/cache-pkgconfig/zlib.pc" <<'PC'
+prefix=/boot/system/develop
+libdir=${prefix}/lib
+includedir=${prefix}/headers
+Name: zlib
+Description: zlib in the pinned Haiku ARM64 sysroot
+Version: 1.2.13
+Libs: -L${libdir} -lz
+Cflags: -I${includedir}
+PC
 	# a later cross file's options replace the base file's: the sysroot again
 	cat > "$ROOT/agx-cross.ini" <<INI
 [built-in options]
 c_args = ['--sysroot=$BASE/sysroot', '-I$TREE/headers/private/graphics/apple_agx']
 cpp_args = ['--sysroot=$BASE/sysroot', '-I$TREE/headers/private/graphics/apple_agx']
+
+[properties]
+pkg_config_libdir = ['$ROOT/cache-pkgconfig', '$BASE/sysroot/boot/system/develop/lib/pkgconfig', '$BASE/sysroot/boot/system/lib/pkgconfig']
 INI
 	local reconfigure=()
 	[ ! -f "$ROOT/build/build.ninja" ] || reconfigure=(--reconfigure)
@@ -97,11 +124,12 @@ INI
 		--prefix="$ROOT/install" --libdir=lib --buildtype=debugoptimized \
 		--wrap-mode=nofallback \
 		-Dplatforms=haiku -Dexpat=disabled -Dgallium-drivers=asahi,softpipe \
-		-Dgallium-va=disabled '-Dvulkan-drivers=[]' -Dshader-cache=disabled \
+		-Dgallium-va=disabled '-Dvulkan-drivers=[]' -Dshader-cache=enabled \
+		-Dshader-cache-max-size=64M \
 		-Dgles1=disabled -Dgles2=enabled -Dopengl=true -Dgbm=disabled \
 		-Dglx=disabled -Degl=enabled -Dglvnd=enabled -Dllvm=disabled \
 		-Dvalgrind=disabled -Dbuild-tests=false '-Dtools=[]' -Dzstd=disabled \
-		-Dzlib=disabled -Dxmlconfig=disabled -Dmesa-clc=system \
+		-Dzlib=enabled -Dxmlconfig=disabled -Dmesa-clc=system \
 		-Dprecomp-compiler=system -Dspirv-tools=disabled \
 		> "$ROOT/configure.log"
 }
@@ -116,6 +144,42 @@ build() {
 		-L"$BASE/glvnd-install/boot/system/lib" -lEGL -lGLESv2
 	"$CROSS-g++" --sysroot="$BASE/sysroot" -O2 -Wall -o "$ROOT/wsswitch" \
 		"$TOOLS/wsswitch.cpp" -lbe
+	# a GUI program needs its signature as a resource (rc, xres)
+	"$CROSS-g++" --sysroot="$BASE/sysroot" -O2 -Wall -o "$ROOT/glviewbench" \
+		"$TOOLS/glviewbench.cpp" -L"$BASE/glvnd-install/boot/system/lib" \
+		-L"${GLVND_CI_WORK:-/data2/airos/work/gl}/sysroot/boot/system/lib" \
+		-lGL -lgame -lbe -lroot
+	local tools=${HOST_TOOLS:-$TREE/../build-airos-hw/objects/linux/x86_64/release/tools}
+	printf 'resource app_signature "application/x-vnd.airos-glviewbench";\n' \
+		> "$ROOT/glviewbench.rdef"
+	LD_LIBRARY_PATH=$tools/../../../lib "$tools/rc/rc" -o "$ROOT/glviewbench.rsrc" \
+		"$ROOT/glviewbench.rdef"
+	LD_LIBRARY_PATH=$tools/../../../lib "$tools/xres" -o "$ROOT/glviewbench" \
+		"$ROOT/glviewbench.rsrc"
+}
+
+# libglvnd for the trial directory (above), with airos-ci's arm64 GL
+# sysroot and cross file (GLVND_CI_WORK: deps/build-gl.sh's work directory):
+# the base's sysroot is older than BDirectWindow's device pixels and
+# MarkDrawingBitsStale(), without which libGL presents into the screen at
+# 100 % only.
+glvnd() {
+	local ci=${GLVND_CI_WORK:-/data2/airos/work/gl}
+	local system=$ci/sysroot/boot/system
+	log "libglvnd from $GLVND_SOURCE ($(git -C "$GLVND_SOURCE" describe --always --dirty))"
+	rm -rf "$ROOT/glvnd-build" "$ROOT/glvnd-install"
+	env -u CC -u CXX -u CPPFLAGS -u CFLAGS -u CXXFLAGS -u LDFLAGS \
+		PKG_CONFIG_LIBDIR="$system/develop/lib/pkgconfig:$system/lib/pkgconfig" \
+		PKG_CONFIG_SYSROOT_DIR="$ci/sysroot" PKG_CONFIG_PATH= \
+		meson setup "$ROOT/glvnd-build" "$GLVND_SOURCE" \
+		--cross-file="$ci/cross.ini" --buildtype=debugoptimized \
+		--prefix=/boot/system --libdir=lib --includedir=develop/headers/os/opengl \
+		--sysconfdir=settings --wrap-mode=nofallback -Dx11=disabled \
+		-Dglx=disabled -Dhgl=true -Dgles1=false -Dgles2=true -Degl=true \
+		> "$ROOT/glvnd-configure.log"
+	ninja -C "$ROOT/glvnd-build" -j"$JOBS" > "$ROOT/glvnd-build.log"
+	DESTDIR=$ROOT/glvnd-install meson install -C "$ROOT/glvnd-build" \
+		--no-rebuild > /dev/null
 }
 
 collect() {
@@ -123,16 +187,18 @@ collect() {
 	local out=$ROOT/out/agx-mesa
 	rm -rf "$out"
 	mkdir -p "$out/lib"
-	cp "$ROOT/build/src/egl/libEGL_mesa.so.0.0.0" "$out/lib/libEGL_asahi.so.0"
+	cp "$ROOT/build/src/egl/libEGL_mesa.so.0.0.0" "$out/lib/$LIBRARY"
+	[ -f "$ROOT/glvnd-install/boot/system/lib/libGL.so.1" ] || glvnd
 	local name
 	for name in libEGL.so.1 libGLESv2.so.2 libGLdispatch.so.0 libOpenGL.so.0 \
 			libGL.so.1; do
-		cp -L "$BASE/glvnd-install/boot/system/lib/$name" "$out/lib/"
+		cp -L "$ROOT/glvnd-install/boot/system/lib/$name" "$out/lib/"
 	done
 	"$CROSS-strip" --strip-unneeded "$out"/lib/*
-	cp "$ROOT/agxgl" "$ROOT/wsswitch" "$TOOLS/glbench.sh" "$TOOLS/glsoak.sh" "$out/"
+	cp "$ROOT/agxgl" "$ROOT/wsswitch" "$ROOT/glviewbench" "$TOOLS/glbench.sh" \
+		"$TOOLS/glsoak.sh" "$out/"
 	"$CROSS-strip" "$out/agxgl" "$out/wsswitch"
-	vendor /boot/home/agx-mesa/lib/libEGL_asahi.so.0 > "$out/vendor.json"
+	vendor /boot/home/agx-mesa/lib/$LIBRARY > "$out/vendor.json"
 	cat > "$out/run" <<'RUN'
 #!/bin/sh
 # run <program> [arguments]: the program with this directory's Mesa first
@@ -170,9 +236,9 @@ image() {
 	local out=$ROOT/out/apple-image
 	rm -rf "$out"
 	mkdir -p "$out"
-	cp "$ROOT/build/src/egl/libEGL_mesa.so.0.0.0" "$out/libEGL_asahi.so.0"
-	"$CROSS-strip" --strip-unneeded "$out/libEGL_asahi.so.0"
-	vendor /boot/system/non-packaged/lib/libEGL_asahi.so.0 > "$out/05_mesa_asahi.json"
+	cp "$ROOT/build/src/egl/libEGL_mesa.so.0.0.0" "$out/$LIBRARY"
+	"$CROSS-strip" --strip-unneeded "$out/$LIBRARY"
+	vendor /boot/system/non-packaged/lib/$LIBRARY > "$out/05_mesa_asahi.json"
 	ls -la "$out"
 }
 
@@ -180,8 +246,9 @@ case "${1:-all}" in
 host) host ;;
 configure) configure ;;
 build) build ;;
+glvnd) glvnd ;;
 collect) collect ;;
 image) image ;;
-all) configure; build; collect; image ;;
-*) echo "usage: $0 [host|configure|build|collect|image|all]" >&2; exit 1 ;;
+all) configure; build; glvnd; collect; image ;;
+*) echo "usage: $0 [host|configure|build|glvnd|collect|image|all]" >&2; exit 1 ;;
 esac
