@@ -1727,13 +1727,8 @@ Volume::LoadAllStubs()
 	while (Stub* stub = fStubs.Head()) {
 		DirectoryWriteLocker directoryLocker(stub->directory);
 
-		// read all directories of the package in one pass
-		UnpackingDirectory* directory
-			= dynamic_cast<UnpackingDirectory*>(stub->directory);
-		status_t error = directory->GetPackageNode()->GetPackage()
-			->LoadUnloadedDirectories(fPackageSettings, NULL);
-		if (error == B_OK)
-			error = _LoadStub(stub->directory);
+		// (reads all directories of the package in one pass)
+		status_t error = _LoadStub(stub->directory);
 		if (error != B_OK)
 			RETURN_ERROR(error);
 	}
@@ -1803,7 +1798,8 @@ Volume::_DropStub(Directory* directory, PackageNode* packageNode, bool notify)
 		return;
 	}
 
-	// read again, but not added (_LoadStub() failed)
+	// read again, but not added (_LoadStub() of another of the package's
+	// stubs, or one that failed)
 	for (PackageNode* child = packageDirectory->FirstChild(); child != NULL;
 			child = packageDirectory->NextChild(child)) {
 		notify_entry_removed(ID(), directory->ID(), child->Name(),
@@ -1814,7 +1810,8 @@ Volume::_DropStub(Directory* directory, PackageNode* packageNode, bool notify)
 
 /*!	Adds the contents of the stub \a directory to the node tree: the nodes
 	of its package directory's descendants, read from the package file again
-	if they were dropped. To anyone watching, the nodes have been there all
+	if they were dropped, together with those of the package's other stubs.
+	To anyone watching, the nodes have been there all
 	along: there are no node monitoring messages and no live query updates
 	for them.
 	The volume and the directory must be write-locked.
@@ -1838,8 +1835,12 @@ Volume::_LoadStub(Directory* directory)
 
 	bigtime_t startTime = system_time();
 
-	status_t error = package->LoadUnloadedDirectories(fPackageSettings,
-		packageDirectory);
+	// Read all directories the package left out, not just this one: that
+	// takes one pass over the package's whole table of contents either way,
+	// and what uses one of them tends to go on to the others (python3.12's
+	// library directories one import after the other). The others stay
+	// stubs, without their nodes in the node tree.
+	status_t error = package->LoadUnloadedDirectories(fPackageSettings, NULL);
 	if (error != B_OK)
 		RETURN_ERROR(error);
 
