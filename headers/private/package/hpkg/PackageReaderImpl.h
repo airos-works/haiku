@@ -40,6 +40,8 @@ public:
 									BPackageContentHandler* contentHandler);
 			status_t			ParseContent(BLowLevelPackageContentHandler*
 										contentHandler);
+			status_t			ParsePackageAttributes(
+									BPackageContentHandler* contentHandler);
 
 			BPositionIO*		PackageFile() const;
 

@@ -17,7 +17,7 @@
 #include <Entry.h>
 #include <Message.h>
 #include <package/hpkg/NoErrorOutput.h>
-#include <package/hpkg/PackageReader.h>
+#include <package/hpkg/PackageReaderImpl.h>
 #include <package/hpkg/v1/PackageInfoContentHandler.h>
 #include <package/hpkg/v1/PackageReader.h>
 #include <package/PackageInfoContentHandler.h>
@@ -1179,13 +1179,16 @@ BPackageInfo::_ReadFromPackageFile(const PackageFileLocation& fileLocation)
 
 	// try current package file format version
 	{
-		BHPKG::BPackageReader packageReader(&errorOutput);
+		// Only the package attributes section is read: the TOC, which the
+		// handler would ignore, can be large (hundreds of KiB for a big
+		// package), and the package daemon reads every package at boot.
+		BHPKG::BPrivate::PackageReaderImpl packageReader(&errorOutput);
 		status_t error = fileLocation.Path() != NULL
-			? packageReader.Init(fileLocation.Path())
-			: packageReader.Init(fileLocation.FD(), false);
+			? packageReader.Init(fileLocation.Path(), 0)
+			: packageReader.Init(fileLocation.FD(), false, 0);
 		if (error == B_OK) {
 			BPackageInfoContentHandler handler(*this);
-			return packageReader.ParseContent(&handler);
+			return packageReader.ParsePackageAttributes(&handler);
 		}
 
 		if (error != B_MISMATCHED_VALUES)

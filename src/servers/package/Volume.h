@@ -173,6 +173,11 @@ private:
 									BSolverRepository& repository,
 							 		bool activeOnly, bool installed);
 
+			uint64				_ActivePackagesHash() const;
+			bool				_ReadVerificationResult(BString& _result);
+			void				_WriteVerificationResult(
+									const BString& result);
+
 			status_t			_OpenPackagesSubDirectory(
 									const RelativePath& path, bool create,
 									BDirectory& _directory);

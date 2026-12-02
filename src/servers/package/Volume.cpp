@@ -432,6 +432,42 @@ void
 Volume::InitialVerify(Volume* nextVolume, Volume* nextNextVolume)
 {
 INFORM("Volume::InitialVerify(%p, %p)\n", nextVolume, nextNextVolume);
+	// The result depends only on the active packages of this volume and the
+	// ones after it, and it is only reported. When they are the packages of
+	// the last verification, report its result again instead of running the
+	// solver, which loads the libsolv add-on and leaves megabytes of heap
+	// behind at every boot. Removing the file in the administrative directory
+	// forces a run.
+	BString hashes;
+	hashes.SetToFormat("1 %016" B_PRIx64 " %016" B_PRIx64 " %016" B_PRIx64
+		"\n", _ActivePackagesHash(),
+		nextVolume != NULL ? nextVolume->_ActivePackagesHash() : 0,
+		nextNextVolume != NULL ? nextNextVolume->_ActivePackagesHash() : 0);
+	BString lastResult;
+	if (_ReadVerificationResult(lastResult) && lastResult.StartsWith(hashes)) {
+		lastResult.Remove(0, hashes.Length());
+		if (lastResult.IsEmpty()) {
+			INFORM("Volume::InitialVerify(): volume at \"%s\" is consistent "
+				"(same packages as at the last verification)\n",
+				Path().String());
+			return;
+		}
+
+		INFORM("Volume::InitialVerify(): volume at \"%s\" has problems "
+			"(same packages as at the last verification):\n",
+			Path().String());
+		int32 start = 0;
+		while (start < lastResult.Length()) {
+			int32 end = lastResult.FindFirst('\n', start);
+			if (end < 0)
+				end = lastResult.Length();
+			BString line(lastResult.String() + start, end - start);
+			INFORM("%s\n", line.String());
+			start = end + 1;
+		}
+		return;
+	}
+
 	// create the solver
 	BSolver* solver;
 	status_t error = BSolver::Create(solver);
@@ -487,6 +523,7 @@ INFORM("Volume::InitialVerify(%p, %p)\n", nextVolume, nextNextVolume);
 	if (!solver->HasProblems()) {
 		INFORM("Volume::InitialVerify(): volume at \"%s\" is consistent\n",
 			Path().String());
+		_WriteVerificationResult(hashes);
 		return;
 	}
 
@@ -495,22 +532,34 @@ INFORM("Volume::InitialVerify(%p, %p)\n", nextVolume, nextNextVolume);
 	INFORM("Volume::InitialVerify(): volume at \"%s\" has problems:\n",
 		Path().String());
 
+	BString result(hashes);
 	int32 problemCount = solver->CountProblems();
 	for (int32 i = 0; i < problemCount; i++) {
 		BSolverProblem* problem = solver->ProblemAt(i);
-		INFORM("  %" B_PRId32 ": %s\n", i + 1, problem->ToString().String());
+		BString line;
+		line.SetToFormat("  %" B_PRId32 ": %s\n", i + 1,
+			problem->ToString().String());
+		INFORM("%s", line.String());
+		result << line;
 		int32 solutionCount = problem->CountSolutions();
 		for (int32 k = 0; k < solutionCount; k++) {
 			const BSolverProblemSolution* solution = problem->SolutionAt(k);
-			INFORM("    solution %" B_PRId32 ":\n", k + 1);
+			line.SetToFormat("    solution %" B_PRId32 ":\n", k + 1);
+			INFORM("%s", line.String());
+			result << line;
 			int32 elementCount = solution->CountElements();
 			for (int32 l = 0; l < elementCount; l++) {
 				const BSolverProblemSolutionElement* element
 					= solution->ElementAt(l);
-				INFORM("      - %s\n", element->ToString().String());
+				line.SetToFormat("      - %s\n",
+					element->ToString().String());
+				INFORM("%s", line.String());
+				result << line;
 			}
 		}
 	}
+
+	_WriteVerificationResult(result);
 }
 
 
@@ -1464,6 +1513,93 @@ Volume::_AddRepository(BSolver* solver, BSolverRepository& repository,
 	}
 
 	return B_OK;
+}
+
+
+/*!	A hash of the package info of the active packages, the input the solver
+	gets for this volume in InitialVerify(). Independent of their order.
+*/
+uint64
+Volume::_ActivePackagesHash() const
+{
+	uint64 sum = 0;
+	for (PackageFileNameHashTable::Iterator it
+			= fLatestState->ByFileNameIterator(); it.HasNext();) {
+		Package* package = it.Next();
+		if (!package->IsActive())
+			continue;
+
+		// FNV-1a of the whole package info, as the .PackageInfo text
+		BString info = package->Info().ToString();
+		uint64 hash = 0xcbf29ce484222325ULL;
+		for (const char* c = info.String(); *c != '\0'; c++) {
+			hash ^= (uint8)*c;
+			hash *= 0x100000001b3ULL;
+		}
+		sum += hash;
+	}
+
+	return sum;
+}
+
+
+bool
+Volume::_ReadVerificationResult(BString& _result)
+{
+	BDirectory adminDirectory;
+	if (_OpenPackagesSubDirectory(RelativePath(kAdminDirectoryName), false,
+			adminDirectory) != B_OK) {
+		return false;
+	}
+
+	BFile file(&adminDirectory, kVerificationResultFileName, B_READ_ONLY);
+	off_t size;
+	if (file.GetSize(&size) != B_OK || size <= 0
+		|| size > (off_t)kMaxVerificationResultFileSize) {
+		return false;
+	}
+
+	char* buffer = _result.LockBuffer(size);
+	if (buffer == NULL)
+		return false;
+
+	ssize_t bytesRead = file.Read(buffer, size);
+	_result.UnlockBuffer(bytesRead == size ? size : 0);
+	return bytesRead == size;
+}
+
+
+/*!	Writes the result of InitialVerify(), the hashes line followed by the
+	problems, if any. A temporary file renamed over the old one, so that a
+	cut short write cannot leave a matching first line with half a report.
+*/
+void
+Volume::_WriteVerificationResult(const BString& result)
+{
+	BDirectory adminDirectory;
+	status_t error = _OpenPackagesSubDirectory(
+		RelativePath(kAdminDirectoryName), false, adminDirectory);
+	BString temporaryName(kVerificationResultFileName);
+	temporaryName << ".tmp";
+	BFile file;
+	if (error == B_OK) {
+		error = file.SetTo(&adminDirectory, temporaryName,
+			B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
+	}
+	if (error == B_OK) {
+		ssize_t bytesWritten = file.Write(result.String(), result.Length());
+		if (bytesWritten != result.Length())
+			error = bytesWritten < 0 ? (status_t)bytesWritten : B_ERROR;
+	}
+	if (error == B_OK) {
+		file.Unset();
+		BEntry entry(&adminDirectory, temporaryName);
+		error = entry.Rename(kVerificationResultFileName, true);
+	}
+	if (error != B_OK) {
+		INFORM("Volume::InitialVerify(): failed to write \"%s\": %s\n",
+			kVerificationResultFileName, strerror(error));
+	}
 }
 
 

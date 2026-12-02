@@ -90,6 +90,13 @@ missing or packages it refers to cannot be found or loaded, packagefs falls back
 to activating all packages in the "packages" directory. The package daemon, once
 started, checks the state.
 
+At startup the package daemon also verifies the dependencies of the active
+packages and reports any problems in the syslog. It keeps the result, with a
+hash of the active packages' info, in
+"packages/administrative/verified-packages", and while the active packages stay
+the same it reports that result again instead of running the solver. Removing
+the file makes the daemon verify the packages at the next start.
+
 Installation via Package Manager
 --------------------------------
 While manual software installation is possible, the more comfortable way is to
