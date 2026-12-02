@@ -23,6 +23,10 @@
 #include <debug.h>
 #include <KernelExport.h>
 #include <NodeMonitor.h>
+#include <vfs.h>
+#include <vm/vm.h>
+#include <vm/vm_page.h>
+#include <vm/VMCache.h>
 
 #include "IORequest.h"
 
@@ -167,6 +171,8 @@ public:
 		status_t			Write(void *cookie, off_t position,
 								const void *buffer, size_t length,
 								IORequest *request);
+		status_t			WriteData(void *cookie, off_t position,
+								const void *buffer, size_t length);
 
 		status_t			SynchronousIO(void *cookie, IORequest *request);
 
@@ -192,8 +198,11 @@ public:
 								overlay_dirent **entry, bool attribute = false);
 
 private:
+		status_t			_Open(int openMode, void **cookie);
+		off_t				_Size();
 		void				_TrimBuffers();
-		void				_SetCacheSize();
+		void				_SyncCache(off_t offset, off_t length,
+								bool writeBack);
 
 		status_t			_PopulateStat();
 		status_t			_PopulateDirents();
@@ -521,13 +530,14 @@ OverlayInode::WriteStat(const struct stat *stat, uint32 statMask)
 	if (!fHasStat)
 		_PopulateStat();
 
+	bool sizeChanged = false;
 	if (statMask & B_STAT_SIZE) {
 		if (fStat.st_size != stat->st_size) {
 			fStat.st_size = stat->st_size;
 			if (!fIsDataModified)
 				SetDataModified();
 			_TrimBuffers();
-			_SetCacheSize();
+			sizeChanged = true;
 		}
 	}
 
@@ -552,6 +562,10 @@ OverlayInode::WriteStat(const struct stat *stat, uint32 statMask)
 	if (!fIsModified)
 		SetModified();
 
+	locker.Unlock();
+	if (sizeChanged)
+		_SyncCache(0, 0, false);
+
 	notify_stat_changed(SuperVolume()->id, -1, fInodeNumber, statMask);
 	return B_OK;
 }
@@ -574,6 +588,17 @@ OverlayInode::Create(const char *name, int openMode, int perms, void **cookie,
 status_t
 OverlayInode::Open(int openMode, void **_cookie)
 {
+	status_t result = _Open(openMode, _cookie);
+	if ((openMode & O_TRUNC) != 0)
+		_SyncCache(0, 0, false);
+
+	return result;
+}
+
+
+status_t
+OverlayInode::_Open(int openMode, void **_cookie)
+{
 	RecursiveLocker locker(fLock);
 	if (!fHasStat)
 		_PopulateStat();
@@ -590,7 +615,6 @@ OverlayInode::Open(int openMode, void **_cookie)
 		if ((openMode & O_TRUNC) && fStat.st_size != 0) {
 			fStat.st_size = 0;
 			_TrimBuffers();
-			_SetCacheSize();
 
 			notify_stat_changed(SuperVolume()->id, -1, fInodeNumber, B_STAT_SIZE);
 		}
@@ -606,7 +630,6 @@ OverlayInode::Open(int openMode, void **_cookie)
 		if (fStat.st_size != 0) {
 			fStat.st_size = 0;
 			_TrimBuffers();
-			_SetCacheSize();
 			if (!fIsDataModified)
 				SetDataModified();
 
@@ -936,9 +959,6 @@ OverlayInode::Write(void *_cookie, off_t position, const void *buffer,
 	if (newEnd > fStat.st_size) {
 		fStat.st_size = newEnd;
 		sizeChanged = true;
-
-		if (fFileCache)
-			file_cache_set_size(fFileCache, newEnd);
 	}
 
 	// populate the buffer with the existing chunks
@@ -975,6 +995,26 @@ OverlayInode::Write(void *_cookie, off_t position, const void *buffer,
 	}
 
 	return B_OK;
+}
+
+
+/*!	write(): the data goes to the write buffers like any other, and the
+	cache of the file follows (see _SyncCache()).
+*/
+status_t
+OverlayInode::WriteData(void *_cookie, off_t position, const void *buffer,
+	size_t length)
+{
+	open_cookie *cookie = (open_cookie *)_cookie;
+	if (cookie != NULL && (cookie->open_mode & O_APPEND) != 0) {
+		// where Write() appends, unless another append comes first
+		position = _Size();
+	}
+
+	_SyncCache(position, length, true);
+	status_t result = Write(_cookie, position, buffer, length, NULL);
+	_SyncCache(position, length, false);
+	return result;
 }
 
 
@@ -1229,16 +1269,68 @@ OverlayInode::RemoveEntry(const char *name, overlay_dirent **_entry,
 }
 
 
-/*!	Tells the (disabled) file cache about a new size. Its VMCache still holds
-	the pages mappings of the file read: without this, a file truncated and
-	written again kept the old pages up to the size of its first new write,
-	and mmap() showed the old data there.
+off_t
+OverlayInode::_Size()
+{
+	RecursiveLocker locker(fLock);
+	if (!fHasStat)
+		_PopulateStat();
+
+	return fStat.st_size;
+}
+
+
+/*!	Brings the cache of the node's vnode in line with a change of the file.
+	Mappings of the file see the pages in that cache, but read() and write()
+	do not go through it: the file cache the overlay creates for a file of
+	its own stays disabled, and the one of the file system below (for the
+	other files) knows nothing of the write buffers. A program rewritten in
+	place without O_TRUNC (as scp does it) and run again got pages of its
+	previous version through its mappings, mixed with the new headers that
+	the runtime loader read().
+	The cache gets the node's size, and its pages in [offset, offset +
+	length) are dropped, so that they are read again. With \a writeBack,
+	before a write() to that range, what mappings changed there is written
+	back instead, which the write's dropping the pages would lose.
+	Not with fLock held: a page that is being read in or written back
+	through the overlay stays busy until it gets fLock, and busy pages are
+	waited for.
 */
 void
-OverlayInode::_SetCacheSize()
+OverlayInode::_SyncCache(off_t offset, off_t length, bool writeBack)
 {
-	if (fFileCache != NULL)
-		file_cache_set_size(fFileCache, fStat.st_size);
+	struct vnode *vnode;
+	VMCache *cache;
+	if (fIsAttribute
+		|| vfs_lookup_vnode(Volume()->id, fInodeNumber, &vnode) != B_OK
+		|| vfs_get_vnode_cache(vnode, &cache, false) != B_OK) {
+		return;
+	}
+
+	if (writeBack) {
+		cache->Lock();
+		if (length > 0) {
+			vm_page_write_modified_page_range(cache, offset / B_PAGE_SIZE,
+				(offset + length + B_PAGE_SIZE - 1) / B_PAGE_SIZE, true);
+		}
+		cache->Unlock();
+		cache->ReleaseRef();
+		return;
+	}
+
+	// fLock (for the size) cannot be taken with the cache locked: go again
+	// if the size changed meanwhile
+	off_t size;
+	do {
+		size = _Size();
+		cache->Lock();
+		cache->Resize(size, VM_PRIORITY_USER);
+		if (length > 0)
+			cache->Discard(offset, length);
+		cache->Unlock();
+	} while (_Size() != size);
+
+	cache->ReleaseRef();
 }
 
 
@@ -2023,8 +2115,8 @@ overlay_write(fs_volume *volume, fs_vnode *vnode, void *cookie, off_t pos,
 	const void *buffer, size_t *length)
 {
 	TRACE("write\n");
-	return ((OverlayInode *)vnode->private_node)->Write(cookie, pos, buffer,
-		*length, NULL);
+	return ((OverlayInode *)vnode->private_node)->WriteData(cookie, pos,
+		buffer, *length);
 }
 
 
