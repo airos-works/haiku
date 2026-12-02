@@ -66,7 +66,9 @@ struct open_cookie {
 
 
 struct open_dir_cookie {
+	open_dir_cookie *	next;
 	uint32			index;
+	bool			attribute;
 };
 
 
@@ -240,6 +242,7 @@ private:
 		uint32				fDirentCount;
 		overlay_dirent **	fAttributeDirents;
 		uint32				fAttributeDirentCount;
+		open_dir_cookie *	fDirCookies;
 		struct stat			fStat;
 		bool				fHasStat;
 		bool				fHasDirents;
@@ -283,6 +286,7 @@ OverlayInode::OverlayInode(OverlayVolume *volume, fs_vnode *superVnode,
 		fDirentCount(0),
 		fAttributeDirents(NULL),
 		fAttributeDirentCount(0),
+		fDirCookies(NULL),
 		fHasStat(false),
 		fHasDirents(false),
 		fHasAttributeDirents(false),
@@ -1097,6 +1101,10 @@ OverlayInode::OpenDir(void **cookie, bool attribute)
 		return B_NO_MEMORY;
 
 	dirCookie->index = 0;
+	dirCookie->attribute = attribute;
+	dirCookie->next = fDirCookies;
+	fDirCookies = dirCookie;
+		// so that RemoveEntry() can keep its place
 	*cookie = dirCookie;
 	return B_OK;
 }
@@ -1112,6 +1120,14 @@ OverlayInode::CloseDir(void *cookie)
 status_t
 OverlayInode::FreeDirCookie(void *cookie)
 {
+	RecursiveLocker locker(fLock);
+	open_dir_cookie **link = &fDirCookies;
+	while (*link != NULL && *link != cookie)
+		link = &(*link)->next;
+	if (*link != NULL)
+		*link = (*link)->next;
+	locker.Unlock();
+
 	free(cookie);
 	return B_OK;
 }
@@ -1294,6 +1310,14 @@ OverlayInode::RemoveEntry(const char *name, overlay_dirent **_entry,
 				fAttributeDirentCount--;
 			else
 				fDirentCount--;
+
+			// open directories go on with the entry that followed it (the
+			// one they read next is at their index already, or has moved)
+			for (open_dir_cookie *cookie = fDirCookies; cookie != NULL;
+					cookie = cookie->next) {
+				if (cookie->attribute == attribute && cookie->index > i)
+					cookie->index--;
+			}
 
 			if (_entry != NULL)
 				*_entry = entry;
