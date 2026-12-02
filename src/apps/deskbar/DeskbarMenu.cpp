@@ -43,7 +43,10 @@ All rights reserved.
 #include <Locale.h>
 #include <Menu.h>
 #include <MenuItem.h>
+#include <Messenger.h>
 #include <Roster.h>
+
+#include <PowerDaemon.h>
 
 #include "BarApp.h"
 #include "BarView.h"
@@ -353,6 +356,21 @@ B_TRANSLATE_MARK_VOID("About this system")
 	item->SetEnabled(!dragging);
 	shutdownMenu->AddItem(item);
 
+	// Where the power daemon can put the machine to sleep on request (and
+	// something can wake it up again): an Apple Silicon Mac.
+	BMessenger powerDaemon(POWER_DAEMON_SIGNATURE);
+	BMessage canSleep(BPrivate::POWER_DAEMON_CAN_SLEEP);
+	BMessage canSleepReply;
+	if (powerDaemon.IsValid()
+		&& powerDaemon.SendMessage(&canSleep, &canSleepReply, 100000, 100000)
+			== B_OK
+		&& canSleepReply.GetBool("can sleep", false)) {
+		item = new BMenuItem(B_TRANSLATE("Sleep"),
+			new BMessage(kSleepSystem));
+		item->SetEnabled(!dragging);
+		shutdownMenu->AddItem(item);
+	}
+
 	B_TRANSLATE_MARK_VOID("Suspend");
 
 #ifdef APM_SUPPORT
@@ -427,6 +445,7 @@ TDeskbarMenu::ResetTargets()
 				case kTrackerFirst:
 				case kRebootSystem:
 				case kSuspendSystem:
+				case kSleepSystem:
 				case kShutdownSystem:
 				case kRealignReplicants:
 				case kShowHideTime:

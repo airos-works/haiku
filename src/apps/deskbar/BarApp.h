@@ -67,6 +67,8 @@ const uint32 kShutDown = 'ShDn';
 const uint32 kShutdownSystem = 301;
 const uint32 kRebootSystem = 302;
 const uint32 kSuspendSystem = 304;
+// suspend to idle, through the power daemon (PowerDaemon.h)
+const uint32 kSleepSystem = 'DbSl';
 
 // icon size constants
 const int32 kIconPadding = B_USE_SMALL_SPACING;
