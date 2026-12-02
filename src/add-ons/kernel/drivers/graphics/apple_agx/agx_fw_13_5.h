@@ -1833,6 +1833,125 @@ struct FinalizeFragment {
 };
 
 
+// The compute command (fw/compute.rs; microseq.rs' StartCompute and
+// FinalizeCompute), transcribed by test/rust2cpp.py like the rest; the
+// Rust driver's raw JobParameters1/2 of compute.rs are named Compute* here.
+// m1n1's model (WorkCommandCP, StartComputeCmd, FinalizeComputeCmd) puts
+// the micro sequence's pointer at the same offset (0x1f0) and makes the
+// two operations the same sizes (0x16c and 0x7c).
+
+struct ComputeJobParameters1 {
+	agx_gpu_pointer preempt_buf1;
+	agx_u64 cdm_ctrl_stream_base;
+	agx_gpu_pointer preempt_buf2;
+	agx_gpu_pointer preempt_buf3;
+	agx_gpu_pointer preempt_buf4;
+	agx_gpu_pointer preempt_buf5;
+	agx_u64 usc_exec_base_cp;
+	agx_u64 unk_38;
+	uint32 helper_program;
+	uint32 unk_44;
+	agx_u64 helper_arg;
+	uint32 helper_cfg;
+	uint32 unk_54;
+	uint32 unk_58;
+	uint32 unk_5c;
+	uint32 iogpu_unk_40;
+	uint8 __pad[0xfc];
+};
+
+struct ComputeJobParameters2 {
+	uint32 unk_0_0;
+	uint8 unk_0[0x24];
+	agx_gpu_pointer preempt_buf1;
+	agx_u64 cdm_ctrl_stream_end;
+	uint8 unk_34[0x20];
+	uint32 unk_g14x;
+	uint32 unk_58;
+};
+
+struct RunCompute {
+	uint32 tag;
+	agx_u64 counter;
+	uint32 unk_4;
+	uint32 vm_slot;
+	agx_gpu_pointer notifier;
+	uint32 unk_pointee;
+	uint8 __pad0[0x50];
+	ComputeJobParameters1 job_params1;
+	uint8 __pad1[0x20];
+	agx_gpu_pointer microsequence;
+	uint32 microsequence_size;
+	ComputeJobParameters2 job_params2;
+	EncoderParams encoder_params;
+	JobMeta meta;
+	agx_u64 command_time;
+	TimestampPointers timestamp_pointers;
+	TimestampPointers user_timestamp_pointers;
+	uint8 client_sequence;
+	uint8 pad_2d1[3];
+	uint32 unk_2d4;
+	uint8 unk_2d8;
+	agx_u64 context_store_req;
+	agx_u64 context_store_compl;
+	uint8 unk_2e9[0x14];
+	agx_u32 unk_flag;
+	uint8 unk_pad[0x10];
+};
+
+struct StartCompute {
+	uint32 header;
+	agx_gpu_pointer unk_pointer;
+	agx_gpu_pointer job_params1;
+	agx_gpu_pointer stats;
+	agx_gpu_pointer work_queue;
+	uint32 vm_slot;
+	uint32 unk_28;
+	uint32 event_generation;
+	agx_u64 event_seq;
+	uint32 unk_38;
+	agx_gpu_pointer job_params2;
+	uint32 unk_44;
+	uint32 uuid;
+	Attachments attachments;
+	uint32 padding;
+	agx_gpu_pointer unk_flag;
+	agx_u64 counter;
+	agx_gpu_pointer notifier_buf;
+};
+
+struct FinalizeCompute {
+	uint32 header;
+	agx_gpu_pointer stats;
+	agx_gpu_pointer work_queue;
+	uint32 vm_slot;
+	agx_gpu_pointer job_params2;
+	uint32 unk_24;
+	uint32 uuid;
+	agx_gpu_pointer fw_stamp;
+	uint32 stamp_value;
+	uint32 unk_38;
+	uint32 unk_3c;
+	uint32 unk_40;
+	uint32 unk_44;
+	uint32 unk_48;
+	uint32 unk_4c;
+	uint32 unk_50;
+	uint32 unk_54;
+	uint32 unk_58;
+	int32 restart_branch_offset;
+	uint32 has_attachments;
+	uint8 unk_64[0xd];
+	agx_gpu_pointer unk_flag;
+	uint8 unk_79[7];
+};
+
+static_assert(offsetof(RunCompute, microsequence) == 0x1f0, "RunCompute");
+static_assert(sizeof(StartCompute) == 0x16c, "StartCompute");
+static_assert(sizeof(FinalizeCompute) == 0x7c, "FinalizeCompute");
+static_assert(offsetof(FinalizeCompute, restart_branch_offset) == 0x58,
+	"FinalizeCompute");
+
 // the work submission's sizes; the micro sequences' are what the Linux
 // driver sends to this firmware (traced: 0x218 and 0x268 bytes)
 static_assert(sizeof(RunVertex) == 0x608, "RunVertex");

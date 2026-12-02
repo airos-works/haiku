@@ -4,8 +4,9 @@
  *
  * The GPU of Apple's M1 (AGX G13G), with the firmware macOS 13.5 installed:
  * bring-up, milestones 0 to 2 of the lab's plan (state/agx-gpu-plan.md):
- * the firmware's start here, work submission in agx_render.cpp (one render
- * from a kernel test). No interface for applications yet.
+ * the firmware's start here, work submission in agx_render.cpp (render and
+ * compute commands), and the asahi UAPI for Mesa in agx_uapi.cpp
+ * (milestone 3).
  *
  * The OS never drives the GPU's registers: a coprocessor (the "gfx ASC")
  * runs Apple's RTKit firmware, which schedules, powers and recovers the GPU
@@ -557,14 +558,25 @@ AppleAGX::AppleAGX(int node)
 	fNextQueueId(0),
 	fStatsVtxGpu(0),
 	fStatsFragGpu(0),
+	fStatsCompGpu(0),
 	fFaults(0),
 	fLastFaultInfo(0),
 	fEventFlags(0),
 	fSGXFaultArea(-1),
 	fSGXFaultInfo(NULL),
-	fReplayBusy(false)
+	fReplayBusy(false),
+	fFiles(NULL),
+	fNextFileId(0),
+	fJobsSubmitted(0),
+	fJobsCompleted(0),
+	fJobsInFlight(0),
+	fTvbGrows(0),
+	fTimestampsIgnored(0),
+	fRetiredSinceFlush(0),
+	fPendingGrowCount(0)
 {
 	mutex_init(&fLock, "apple_agx");
+	fChanged.Init(this, "apple_agx changed");
 	memset(&fStamps, 0, sizeof(fStamps));
 	memset(&fFwStamps, 0, sizeof(fFwStamps));
 	memset(fEventSlotsUsed, 0, sizeof(fEventSlotsUsed));
@@ -1264,6 +1276,7 @@ AppleAGX::_BuildInitData()
 	ALLOCATE(fPrivate, GpuStatsComp, statsComp, statsCompGpu);
 	fStatsVtxGpu = statsVtxGpu;
 	fStatsFragGpu = statsFragGpu;
+	fStatsCompGpu = statsCompGpu;
 	statsFrag->stats.cur_stamp_id = -1;
 	statsFrag->stats.unk_id = -1;
 	(void)statsVtx;
@@ -1802,10 +1815,19 @@ AppleAGX::_PollEvents()
 					message->channel_error.event_value);
 				break;
 			case AGX_EVENT_GROW_TVB:
+				// answered by the thread, outside of RTKit's message handler
 				TRACE_ALWAYS("event: the tiler heap of VM slot %" B_PRIu32
-					", buffer slot %" B_PRIu32 " wants to grow (not "
-					"supported yet)\n", message->grow_tvb.vm_slot,
-					message->grow_tvb.buffer_slot);
+					", buffer slot %" B_PRIu32 " wants to grow now\n",
+					message->grow_tvb.vm_slot, message->grow_tvb.buffer_slot);
+				if (fPendingGrowCount < B_COUNT_OF(fPendingGrows)) {
+					fPendingGrows[fPendingGrowCount].vm_slot
+						= message->grow_tvb.vm_slot;
+					fPendingGrows[fPendingGrowCount].buffer_slot
+						= message->grow_tvb.buffer_slot;
+					fPendingGrows[fPendingGrowCount].counter
+						= message->grow_tvb.counter;
+					fPendingGrowCount++;
+				}
 				break;
 			default:
 				TRACE_ALWAYS("event %" B_PRIu32 " from the firmware\n", type);
@@ -1888,9 +1910,18 @@ AppleAGX::_Run()
 				"the next restart\n");
 			fState = STATE_CRASHED;
 			fCrashes++;
+			_FailAllJobs(ENODEV);
 			continue;
 		}
 		_PollChannels();
+		if (fState == STATE_INITIALIZED) {
+			for (uint32 i = 0; i < fPendingGrowCount; i++) {
+				_GrowTvbNow(fPendingGrows[i].vm_slot,
+					fPendingGrows[i].buffer_slot, fPendingGrows[i].counter);
+			}
+			fPendingGrowCount = 0;
+			_RetireJobs();
+		}
 		if (system_time() - lastSample > 100000) {
 			_SamplePower();
 			lastSample = system_time();
@@ -1991,6 +2022,17 @@ AppleAGX::ReadStatus(char* buffer, size_t* _length, off_t position)
 			fKicks, fPowerOnAfterKick,
 			fLastPwrStatus, fPwrStatusChanges, fLastGpuIdle, fGpuIdleChanges,
 			fGlobals != NULL ? load(&fGlobals->pending_submissions) : 0);
+		uint32 files = 0;
+		for (AgxFile* file = fFiles; file != NULL; file = file->next)
+			files++;
+		length += snprintf(report + length, 4096 - length,
+			"clients: %" B_PRIu32 " open; jobs %" B_PRIu64 " submitted, %"
+			B_PRIu64 " completed, %" B_PRIu32 " in flight; tiler heaps "
+			"grown %" B_PRIu32 " times; GPU objects %" B_PRIu32 ", UAT "
+			"tables %" B_PRIu32 ", faults %" B_PRIu32 "\n", files,
+			fJobsSubmitted, fJobsCompleted, fJobsInFlight, fTvbGrows,
+			_LiveObjects(),
+			fUatMemory.UsedTables(), fFaults);
 	}
 	locker.Unlock();
 	if (length > 4096)
@@ -2266,6 +2308,11 @@ struct agx_driver_info {
 	module_info*	device_module;
 };
 
+struct agx_file_cookie {
+	agx_driver_info* info;
+	AgxFile*		file;
+};
+
 
 static float
 agx_supports_device(device_node* parent)
@@ -2376,7 +2423,16 @@ agx_init_device(void* driverCookie, void** _deviceCookie)
 static status_t
 agx_open(void* deviceCookie, const char* path, int openMode, void** _cookie)
 {
-	*_cookie = deviceCookie;
+	agx_file_cookie* cookie = new(std::nothrow) agx_file_cookie;
+	if (cookie == NULL)
+		return B_NO_MEMORY;
+	cookie->info = (agx_driver_info*)deviceCookie;
+	status_t status = cookie->info->agx->OpenFile(&cookie->file);
+	if (status != B_OK) {
+		delete cookie;
+		return status;
+	}
+	*_cookie = cookie;
 	return B_OK;
 }
 
@@ -2389,25 +2445,29 @@ agx_close(void* cookie)
 
 
 static status_t
-agx_free(void* cookie)
+agx_free(void* _cookie)
 {
+	// no request of this file runs any more: what it made goes
+	agx_file_cookie* cookie = (agx_file_cookie*)_cookie;
+	cookie->info->agx->CloseFile(cookie->file);
+	delete cookie;
 	return B_OK;
 }
 
 
 static status_t
-agx_read(void* cookie, off_t position, void* buffer, size_t* _length)
+agx_read(void* _cookie, off_t position, void* buffer, size_t* _length)
 {
-	agx_driver_info* info = (agx_driver_info*)cookie;
-	return info->agx->ReadStatus((char*)buffer, _length, position);
+	agx_file_cookie* cookie = (agx_file_cookie*)_cookie;
+	return cookie->info->agx->ReadStatus((char*)buffer, _length, position);
 }
 
 
 static status_t
-agx_control(void* cookie, uint32 op, void* buffer, size_t length)
+agx_control(void* _cookie, uint32 op, void* buffer, size_t length)
 {
-	agx_driver_info* info = (agx_driver_info*)cookie;
-	return info->agx->Control(op, buffer, length);
+	agx_file_cookie* cookie = (agx_file_cookie*)_cookie;
+	return cookie->info->agx->FileControl(cookie->file, op, buffer, length);
 }
 
 

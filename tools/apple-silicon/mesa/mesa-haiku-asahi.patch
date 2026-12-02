@@ -1,0 +1,733 @@
+air/OS (Haiku): Mesa's asahi Gallium driver on Apple's M1, through the
+apple_agx kernel driver's asahi UAPI (headers/private/graphics/apple_agx/
+apple_agx_haiku.h in the air/OS tree). Applies to the ROCK 5's pinned
+Mesa 25.3.6 source (pristine 25.3.6 + tools/rock5-itx/mesa/
+mesa-haiku-native.patch); tools/apple-silicon/mesa/build.sh applies it.
+
+  include/xf86drm.h          libdrm stand-in (Haiku only, #include_next
+                             elsewhere): drmIoctl() as the driver's op
+                             codes, drmGetVersion(), sync objects (binary
+                             and timeline); no PRIME or sync files
+  agx_device.c               buffers mapped by the driver (cloned areas),
+                             unmapped with delete_area()
+  agx_fence.c                fences snapshot a sync object (transfer)
+                             instead of a sync file; waits compare with 0
+                             (-ETIME is positive on Haiku)
+  agx_pipe.c                 no renderonly (KMS) on Haiku
+  agx_device_virtio.c        _IOC_SIZE as BSD's IOCPARM_LEN (unused)
+  decode.c                   Haiku's __u64 and cookie I/O
+  asahi_drm_winsys.c         the driver's driconf defaults when the
+                             caller gives no configuration
+  egl_haiku.cpp, meson.build the GPU's screen when its device exists and
+                             comes up (HAIKU_AGX_DEVICE: another device,
+                             "none": software), softpipe otherwise;
+                             presentation through the bitmap copy
+
+diff --git a/include/xf86drm.h b/include/xf86drm.h
+new file mode 100644
+index 0000000..9672e91
+--- /dev/null
++++ b/include/xf86drm.h
+@@ -0,0 +1,331 @@
++/*
++ * Copyright 2026, air/OS. All rights reserved.
++ * SPDX-License-Identifier: MIT
++ */
++
++/* air/OS (Haiku): the part of libdrm that Mesa's asahi driver uses, on top
++ * of the native "apple_agx" kernel driver of Apple's M1
++ * (/dev/graphics/apple_agx/0). Made from the Adreno driver's stand-in
++ * (tools/dragon-q8b/mesa/xf86drm.h in the air/OS tree).
++ *
++ * The kernel takes Linux's drm.h and asahi_drm.h structures unchanged. Its
++ * contract is headers/private/graphics/apple_agx/apple_agx_haiku.h in the
++ * air/OS tree: a request goes out as op code APPLE_AGX_HAIKU_OP(nr), nr
++ * being the Linux DRM ioctl number (the request's low 8 bits), with the
++ * length of the structure the request encodes (IOCPARM_LEN). So this needs
++ * no table.
++ *
++ * Semantics follow libdrm 2.4.123, with these differences:
++ *  - drmIoctl() returns -1 with errno set, as libdrm does; the sync object
++ *    functions return 0 or -errno like libdrm's, so a timed out wait gives
++ *    -ETIME (which is positive on Haiku: callers compare with -ETIME or 0,
++ *    never with "< 0");
++ *  - a sync object wait that runs out of time fails with ETIME whatever the
++ *    kernel used, and is not retried on EAGAIN.
++ * Sync object wait timeouts are absolute CLOCK_MONOTONIC nanoseconds, as on
++ * Linux (on Haiku that is system_time() * 1000); INT64_MAX waits for good.
++ *
++ * There are no file descriptors for buffers or sync objects (no PRIME, no
++ * sync files): those functions fail with EOPNOTSUPP. The asahi driver only
++ * reaches them for buffers shared with another process or API, which
++ * nothing on air/OS does yet.
++ */
++#ifndef __HAIKU__
++/* everywhere else (the host tools' build, for one): the real libdrm */
++#include_next <xf86drm.h>
++#else
++
++#ifndef HAIKU_AGX_XF86DRM_H
++#define HAIKU_AGX_XF86DRM_H
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <OS.h>
++
++#include "drm-uapi/drm.h"
++#include "drm-uapi/asahi_drm.h"
++
++/* from the air/OS tree, by path (the build adds its directory) */
++#include <apple_agx_haiku.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define DRM_CLOEXEC O_CLOEXEC
++#define DRM_RDWR O_RDWR
++
++typedef struct _drmVersion {
++   int version_major;
++   int version_minor;
++   int version_patchlevel;
++   int name_len;
++   char *name;
++   int date_len;
++   char *date;
++   int desc_len;
++   char *desc;
++} drmVersion, *drmVersionPtr;
++
++static inline int
++drmIoctl(int fd, unsigned long request, void *arg)
++{
++   int ret = ioctl(fd, APPLE_AGX_HAIKU_OP(request & 0xff), arg,
++                   (size_t)IOCPARM_LEN(request));
++   return ret < 0 ? -1 : 0;
++}
++
++static inline void
++drmFreeVersion(drmVersionPtr version)
++{
++   if (version == NULL)
++      return;
++   free(version->name);
++   free(version->date);
++   free(version->desc);
++   free(version);
++}
++
++static inline drmVersionPtr
++drmGetVersion(int fd)
++{
++   struct drm_version request;
++   memset(&request, 0, sizeof(request));
++   if (drmIoctl(fd, DRM_IOCTL_VERSION, &request) != 0)
++      return NULL;
++   drmVersionPtr version = (drmVersionPtr)calloc(1, sizeof(*version));
++   if (version == NULL)
++      return NULL;
++   version->name = (char *)calloc(1, request.name_len + 1);
++   version->date = (char *)calloc(1, request.date_len + 1);
++   version->desc = (char *)calloc(1, request.desc_len + 1);
++   if (version->name == NULL || version->date == NULL
++       || version->desc == NULL) {
++      drmFreeVersion(version);
++      return NULL;
++   }
++   request.name = version->name;
++   request.date = version->date;
++   request.desc = version->desc;
++   if (drmIoctl(fd, DRM_IOCTL_VERSION, &request) != 0) {
++      drmFreeVersion(version);
++      return NULL;
++   }
++   version->version_major = request.version_major;
++   version->version_minor = request.version_minor;
++   version->version_patchlevel = request.version_patchlevel;
++   version->name_len = request.name_len;
++   version->date_len = request.date_len;
++   version->desc_len = request.desc_len;
++   return version;
++}
++
++static inline int
++drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle)
++{
++   struct drm_syncobj_create args;
++   memset(&args, 0, sizeof(args));
++   args.flags = flags;
++   if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &args) != 0)
++      return -errno;
++   *handle = args.handle;
++   return 0;
++}
++
++static inline int
++drmSyncobjDestroy(int fd, uint32_t handle)
++{
++   struct drm_syncobj_destroy args;
++   memset(&args, 0, sizeof(args));
++   args.handle = handle;
++   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &args) != 0 ? -errno : 0;
++}
++
++static inline int
++haiku_agx_wait_result(void)
++{
++   if (errno == B_TIMED_OUT || errno == B_WOULD_BLOCK || errno == ETIME)
++      return -ETIME;
++   return -errno;
++}
++
++/* timeout_nsec is absolute (CLOCK_MONOTONIC), as in libdrm */
++static inline int
++drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
++               int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled)
++{
++   struct drm_syncobj_wait args;
++   memset(&args, 0, sizeof(args));
++   args.handles = (uint64_t)(uintptr_t)handles;
++   args.timeout_nsec = timeout_nsec;
++   args.count_handles = num_handles;
++   args.flags = flags;
++   if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &args) != 0)
++      return haiku_agx_wait_result();
++   if (first_signaled)
++      *first_signaled = args.first_signaled;
++   return 0;
++}
++
++static inline int
++drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
++                       unsigned num_handles, int64_t timeout_nsec,
++                       unsigned flags, uint32_t *first_signaled)
++{
++   struct drm_syncobj_timeline_wait args;
++   memset(&args, 0, sizeof(args));
++   args.handles = (uint64_t)(uintptr_t)handles;
++   args.points = (uint64_t)(uintptr_t)points;
++   args.timeout_nsec = timeout_nsec;
++   args.count_handles = num_handles;
++   args.flags = flags;
++   if (drmIoctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &args) != 0)
++      return haiku_agx_wait_result();
++   if (first_signaled)
++      *first_signaled = args.first_signaled;
++   return 0;
++}
++
++static inline int
++drmSyncobjReset(int fd, const uint32_t *handles, uint32_t handle_count)
++{
++   struct drm_syncobj_array args;
++   memset(&args, 0, sizeof(args));
++   args.handles = (uint64_t)(uintptr_t)handles;
++   args.count_handles = handle_count;
++   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_RESET, &args) != 0 ? -errno : 0;
++}
++
++static inline int
++drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t handle_count)
++{
++   struct drm_syncobj_array args;
++   memset(&args, 0, sizeof(args));
++   args.handles = (uint64_t)(uintptr_t)handles;
++   args.count_handles = handle_count;
++   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &args) != 0 ? -errno : 0;
++}
++
++static inline int
++drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points,
++                         uint32_t handle_count)
++{
++   struct drm_syncobj_timeline_array args;
++   memset(&args, 0, sizeof(args));
++   args.handles = (uint64_t)(uintptr_t)handles;
++   args.points = (uint64_t)(uintptr_t)points;
++   args.count_handles = handle_count;
++   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &args) != 0
++      ? -errno : 0;
++}
++
++static inline int
++drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
++                uint32_t handle_count)
++{
++   struct drm_syncobj_timeline_array args;
++   memset(&args, 0, sizeof(args));
++   args.handles = (uint64_t)(uintptr_t)handles;
++   args.points = (uint64_t)(uintptr_t)points;
++   args.count_handles = handle_count;
++   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_QUERY, &args) != 0 ? -errno : 0;
++}
++
++static inline int
++drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
++                   uint32_t src_handle, uint64_t src_point, uint32_t flags)
++{
++   struct drm_syncobj_transfer args;
++   memset(&args, 0, sizeof(args));
++   args.src_handle = src_handle;
++   args.dst_handle = dst_handle;
++   args.src_point = src_point;
++   args.dst_point = dst_point;
++   args.flags = flags;
++   return drmIoctl(fd, DRM_IOCTL_SYNCOBJ_TRANSFER, &args) != 0 ? -errno : 0;
++}
++
++/* no sync files and no PRIME on Haiku yet */
++static inline int
++drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
++{
++   (void)fd; (void)handle;
++   *sync_file_fd = -1;
++   return -EOPNOTSUPP;
++}
++
++static inline int
++drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
++{
++   (void)fd; (void)handle; (void)sync_file_fd;
++   return -EOPNOTSUPP;
++}
++
++static inline int
++drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *handle)
++{
++   (void)fd; (void)obj_fd; (void)handle;
++   return -EOPNOTSUPP;
++}
++
++static inline int
++drmSyncobjHandleToFD(int fd, uint32_t handle, int *obj_fd)
++{
++   (void)fd; (void)handle;
++   *obj_fd = -1;
++   return -EOPNOTSUPP;
++}
++
++static inline int
++drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
++{
++   (void)fd; (void)prime_fd; (void)handle;
++   errno = EOPNOTSUPP;
++   return -1;
++}
++
++static inline int
++drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd)
++{
++   (void)fd; (void)handle; (void)flags;
++   *prime_fd = -1;
++   errno = EOPNOTSUPP;
++   return -1;
++}
++
++/* APPLE_AGX_HAIKU_NR_MAP_BO: the buffer cloned into this team, at
++ * fixed_address if it is not NULL. Unmapped with delete_area(). */
++static inline void *
++haiku_agx_map_bo(int fd, uint32_t handle, void *fixed_address)
++{
++   struct apple_agx_haiku_map_bo args;
++   memset(&args, 0, sizeof(args));
++   args.handle = handle;
++   args.address = (uint64_t)(uintptr_t)fixed_address;
++   if (ioctl(fd, APPLE_AGX_HAIKU_OP(APPLE_AGX_HAIKU_NR_MAP_BO), &args,
++             sizeof(args)) < 0)
++      return NULL;
++   return (void *)(uintptr_t)args.address;
++}
++
++static inline void
++haiku_agx_unmap_bo(void *address)
++{
++   area_id area = area_for(address);
++   if (area >= 0)
++      delete_area(area);
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* HAIKU_AGX_XF86DRM_H */
++#endif /* __HAIKU__ */
+diff --git a/src/asahi/lib/agx_device.c b/src/asahi/lib/agx_device.c
+index 82fd609..9cc85db 100644
+--- a/src/asahi/lib/agx_device.c
++++ b/src/asahi/lib/agx_device.c
+@@ -86,8 +86,14 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
+ {
+    const uint64_t handle = bo->handle;
+ 
++#ifdef __HAIKU__
++   /* a clone of the driver's area (haiku_agx_map_bo()) */
++   if (bo->_map)
++      haiku_agx_unmap_bo(bo->_map);
++#else
+    if (bo->_map)
+       munmap(bo->_map, bo->size);
++#endif
+ 
+    /* Free the VA. No need to unmap the BO or unbind the VA, as the kernel will
+     * take care of that when we close it.
+@@ -236,6 +242,17 @@ agx_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr)
+                                                           bo->uapi_handle};
+    int ret, flags;
+ 
++#ifdef __HAIKU__
++   /* No mmap() of the device: the driver clones the buffer into the team */
++   (void)gem_mmap_offset;
++   (void)ret;
++   (void)flags;
++   bo->_map = haiku_agx_map_bo(dev->fd, bo->uapi_handle, fixed_addr);
++   if (bo->_map == NULL)
++      fprintf(stderr, "mapping BO %u failed: %m\n", bo->uapi_handle);
++   return;
++#endif
++
+    ret = drmIoctl(dev->fd, DRM_IOCTL_ASAHI_GEM_MMAP_OFFSET, &gem_mmap_offset);
+    if (ret) {
+       fprintf(stderr, "DRM_IOCTL_ASAHI_MMAP_BO failed: %m\n");
+diff --git a/src/asahi/lib/agx_device_virtio.c b/src/asahi/lib/agx_device_virtio.c
+index 27fc522..b311c94 100644
+--- a/src/asahi/lib/agx_device_virtio.c
++++ b/src/asahi/lib/agx_device_virtio.c
+@@ -14,6 +14,11 @@
+ 
+ #include "asahi_proto.h"
+ 
++#ifdef __HAIKU__
++/* BSD's encoding of request codes (never reached: no virtio-gpu here) */
++#define _IOC_SIZE(request) IOCPARM_LEN(request)
++#endif
++
+ /**
+  * Helper for simple pass-thru ioctls
+  */
+diff --git a/src/asahi/lib/decode.c b/src/asahi/lib/decode.c
+index 9e4c9c0..4d23bab 100644
+--- a/src/asahi/lib/decode.c
++++ b/src/asahi/lib/decode.c
+@@ -5,6 +5,11 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#ifdef __HAIKU__
++/* __u64 is uint64_t (unsigned long) on Haiku, unsigned long long on Linux:
++ * the same 64 bits for the "%llx" below */
++#pragma GCC diagnostic warning "-Wformat"
++#endif
+ #include <ctype.h>
+ #include <memory.h>
+ #include <stdarg.h>
+@@ -1069,7 +1074,7 @@ libagxdecode_writer(void *cookie, const char *buffer, size_t size)
+    return lib_config.stream_write(buffer, size);
+ }
+ 
+-#if defined(_GNU_SOURCE) && !DETECT_OS_ANDROID
++#if defined(_GNU_SOURCE) && !DETECT_OS_ANDROID && !DETECT_OS_HAIKU
+ static cookie_io_functions_t funcs = {.write = libagxdecode_writer};
+ #endif
+ 
+@@ -1078,7 +1083,7 @@ static decoder_params lib_params;
+ void
+ libagxdecode_init(struct libagxdecode_config *config)
+ {
+-#if defined(_GNU_SOURCE) && !DETECT_OS_ANDROID
++#if defined(_GNU_SOURCE) && !DETECT_OS_ANDROID && !DETECT_OS_HAIKU
+    lib_config = *config;
+    agxdecode_dump_stream = fopencookie(NULL, "w", funcs);
+ 
+diff --git a/src/egl/drivers/haiku/egl_haiku.cpp b/src/egl/drivers/haiku/egl_haiku.cpp
+index 85a937d..4e7a4bd 100644
+--- a/src/egl/drivers/haiku/egl_haiku.cpp
++++ b/src/egl/drivers/haiku/egl_haiku.cpp
+@@ -55,6 +55,12 @@
+ #ifdef GALLIUM_PANFROST
+ #include "panfrost/pan_public.h"
+ #endif
++#ifdef GALLIUM_ASAHI
++extern "C" {
++#include "asahi/drm/asahi_drm_public.h"
++}
++#include <fcntl.h>
++#endif
+ 
+ #include <Bitmap.h>
+ 
+@@ -440,6 +446,30 @@ haiku_display_destroy(_EGLDisplay *disp)
+    disp->DriverData = NULL;
+ }
+ 
++#ifdef GALLIUM_ASAHI
++/* The apple_agx driver publishes its device here. */
++static const char kHaikuDefaultAgxDevice[] = "/dev/graphics/apple_agx/0";
++
++static struct pipe_screen *
++haiku_asahi_screen_create(_EGLDisplay *disp)
++{
++   if (disp->Options.ForceSoftware)
++      return NULL;
++   const char *device = getenv("HAIKU_AGX_DEVICE");
++   if (device == NULL || *device == '\0')
++      device = kHaikuDefaultAgxDevice;
++   if (strcmp(device, "none") == 0 || access(device, R_OK | W_OK) != 0)
++      return NULL;
++   int fd = open(device, O_RDWR | O_CLOEXEC);
++   if (fd < 0)
++      return NULL;
++   /* the winsys keeps a duplicate of the descriptor */
++   struct pipe_screen *screen = asahi_drm_screen_create(fd, NULL);
++   close(fd);
++   return screen;
++}
++#endif
++
+ static EGLBoolean
+ haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
+ {
+@@ -454,33 +484,45 @@ haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
+    disp->DriverData = (void *)hgl_dpy;
+ 
+    struct pipe_screen *screen = NULL;
+-#ifdef GALLIUM_PANFROST
+-   const char *device = getenv("HAIKU_CSF_DEVICE");
+-   bool explicit_device = device != NULL && *device != '\0';
+-   if (!explicit_device && !disp->Options.ForceSoftware
+-       && access(kHaikuDefaultCsfDevice, R_OK | W_OK) == 0) {
+-      /* System default: the Mali CSF device whenever the driver published it. */
+-      device = kHaikuDefaultCsfDevice;
+-   }
+-   if (device != NULL && *device != '\0') {
++#ifdef GALLIUM_ASAHI
++   /* Apple's M1 GPU (apple_agx): whenever its driver publishes the device
++    * and the firmware runs; HAIKU_AGX_DEVICE names another device, or
++    * "none" for software. A device that does not come up (the driver
++    * switched off, the firmware crashed) leaves software rendering. */
++   screen = haiku_asahi_screen_create(disp);
++   if (screen)
+       hgl_dpy->native_csf = true;
+-      /* An explicit native device must never become a software fallback. */
+-      if (!disp->Options.ForceSoftware)
+-         screen = panfrost_haiku_screen_create(device);
+-      if (screen == NULL && !explicit_device) {
+-         /* The default device did not come up: software, as without a device. */
+-         hgl_dpy->native_csf = false;
+-         device = NULL;
+-      }
+-   }
+-   if (device == NULL || *device == '\0')
++   if (!screen)
+ #endif
+    {
+-      struct sw_winsys *winsys = hgl_create_sw_winsys();
+-      if (winsys) {
+-         screen = sw_screen_create(winsys);
+-         if (!screen)
+-            winsys->destroy(winsys);
++#ifdef GALLIUM_PANFROST
++      const char *device = getenv("HAIKU_CSF_DEVICE");
++      bool explicit_device = device != NULL && *device != '\0';
++      if (!explicit_device && !disp->Options.ForceSoftware
++          && access(kHaikuDefaultCsfDevice, R_OK | W_OK) == 0) {
++         /* System default: the Mali CSF device whenever the driver published it. */
++         device = kHaikuDefaultCsfDevice;
++      }
++      if (device != NULL && *device != '\0') {
++         hgl_dpy->native_csf = true;
++         /* An explicit native device must never become a software fallback. */
++         if (!disp->Options.ForceSoftware)
++            screen = panfrost_haiku_screen_create(device);
++         if (screen == NULL && !explicit_device) {
++            /* The default device did not come up: software, as without a device. */
++            hgl_dpy->native_csf = false;
++            device = NULL;
++         }
++      }
++      if (device == NULL || *device == '\0')
++#endif
++      {
++         struct sw_winsys *winsys = hgl_create_sw_winsys();
++         if (winsys) {
++            screen = sw_screen_create(winsys);
++            if (!screen)
++               winsys->destroy(winsys);
++         }
+       }
+    }
+    if (!screen) {
+diff --git a/src/egl/meson.build b/src/egl/meson.build
+index 7116969..554e048 100644
+--- a/src/egl/meson.build
++++ b/src/egl/meson.build
+@@ -148,7 +148,7 @@ elif with_platform_haiku
+   incs_for_egl += [include_directories('../gallium/frontends/hgl')]
+ 
+   link_for_egl += [libmesa, libgallium, libswhgl, libsthgl, libglapi]
+-  deps_for_egl += [cpp.find_library('be'), driver_swrast, driver_panfrost, idep_xmlconfig]
++  deps_for_egl += [cpp.find_library('be'), driver_swrast, driver_panfrost, driver_asahi, idep_xmlconfig]
+ elif with_platform_windows
+   c_args_for_egl += [
+     '-DEGLAPI=', '-DPUBLIC='
+diff --git a/src/gallium/drivers/asahi/agx_fence.c b/src/gallium/drivers/asahi/agx_fence.c
+index 51907f6..c36206b 100644
+--- a/src/gallium/drivers/asahi/agx_fence.c
++++ b/src/gallium/drivers/asahi/agx_fence.c
+@@ -52,8 +52,9 @@ agx_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
+    ret = drmSyncobjWait(dev->fd, &fence->syncobj, 1, abs_timeout,
+                         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+ 
+-   assert(ret >= 0 || ret == -ETIME);
+-   fence->signaled = (ret >= 0);
++   /* 0 or -ETIME (which is positive on Haiku: not "ret >= 0") */
++   assert(ret == 0 || ret == -ETIME);
++   fence->signaled = (ret == 0);
+    return fence->signaled;
+ }
+ 
+@@ -63,6 +64,12 @@ agx_fence_get_fd(struct pipe_screen *screen, struct pipe_fence_handle *f)
+    struct agx_device *dev = agx_device(screen);
+    int fd = -1;
+ 
++#ifdef __HAIKU__
++   /* no sync files */
++   (void)dev;
++   return -1;
++#endif
++
+    int ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
+    assert(ret >= 0);
+    assert(fd >= 0);
+@@ -118,6 +125,27 @@ agx_fence_create(struct agx_context *ctx)
+    struct agx_device *dev = agx_device(ctx->base.screen);
+    int fd = -1, ret;
+ 
++#ifdef __HAIKU__
++   /* No sync files on Haiku: the snapshot is a sync object of its own that
++    * the last rendering's fence is transferred into. */
++   (void)fd;
++   struct pipe_fence_handle *fence = calloc(1, sizeof(*fence));
++   if (!fence)
++      return NULL;
++   ret = drmSyncobjCreate(dev->fd, 0, &fence->syncobj);
++   if (ret == 0)
++      ret = drmSyncobjTransfer(dev->fd, fence->syncobj, 0, ctx->syncobj, 0, 0);
++   if (ret) {
++      agx_msg("fence snapshot failed\n");
++      if (fence->syncobj)
++         drmSyncobjDestroy(dev->fd, fence->syncobj);
++      free(fence);
++      return NULL;
++   }
++   pipe_reference_init(&fence->reference, 1);
++   return fence;
++#endif
++
+    /* Snapshot the last rendering out fence. We'd rather have another
+     * syncobj instead of a sync file, but this is all we get.
+     * (HandleToFD/FDToHandle just gives you another syncobj ID for the
+@@ -155,6 +183,13 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
+    int fd = -1, ret;
+    assert(!value);
+ 
++#ifdef __HAIKU__
++   /* no sync files to wait for on the GPU: waited for here */
++   (void)dev; (void)ctx; (void)fd; (void)ret;
++   agx_fence_finish(pctx->screen, pctx, f, OS_TIMEOUT_INFINITE);
++   return;
++#endif
++
+    ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
+    assert(!ret);
+ 
+diff --git a/src/gallium/drivers/asahi/agx_pipe.c b/src/gallium/drivers/asahi/agx_pipe.c
+index 226bf6c..96be22a 100644
+--- a/src/gallium/drivers/asahi/agx_pipe.c
++++ b/src/gallium/drivers/asahi/agx_pipe.c
+@@ -249,9 +249,15 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
+ 
+    struct agx_resource *rsrc = agx_resource(cur);
+ 
++#ifdef __HAIKU__
++   /* no KMS device to scan out from (no renderonly) */
++   if (false) {
++#else
+    if (handle->type == WINSYS_HANDLE_TYPE_KMS && dev->ro) {
++#endif
+       rsrc_debug(rsrc, "Get handle: %p (KMS RO)\n", rsrc);
+ 
++#ifndef __HAIKU__
+       if (!rsrc->scanout && dev->ro && (rsrc->base.bind & PIPE_BIND_SCANOUT)) {
+          rsrc->scanout =
+             renderonly_scanout_for_resource(&rsrc->base, dev->ro, NULL);
+@@ -261,6 +267,7 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
+          return false;
+ 
+       return renderonly_get_handle(rsrc->scanout, handle);
++#endif
+    } else if (handle->type == WINSYS_HANDLE_TYPE_KMS) {
+       rsrc_debug(rsrc, "Get handle: %p (KMS)\n", rsrc);
+ 
+@@ -608,8 +615,10 @@ agx_resource_destroy(struct pipe_screen *screen, struct pipe_resource *prsrc)
+    if (prsrc->target == PIPE_BUFFER)
+       util_range_destroy(&rsrc->valid_buffer_range);
+ 
++#ifndef __HAIKU__
+    if (rsrc->scanout)
+       renderonly_scanout_destroy(rsrc->scanout, agx_screen->dev.ro);
++#endif
+ 
+    agx_bo_unreference(&agx_screen->dev, rsrc->bo);
+    FREE(rsrc);
+diff --git a/src/gallium/winsys/asahi/drm/asahi_drm_winsys.c b/src/gallium/winsys/asahi/drm/asahi_drm_winsys.c
+index f08df35..ef34be9 100644
+--- a/src/gallium/winsys/asahi/drm/asahi_drm_winsys.c
++++ b/src/gallium/winsys/asahi/drm/asahi_drm_winsys.c
+@@ -19,6 +19,18 @@
+ #include "renderonly/renderonly.h"
+ #include "asahi_drm_public.h"
+ 
++#ifdef __HAIKU__
++#include "util/driconf.h"
++#include "util/xmlconfig.h"
++#include "pipe/p_screen.h"
++
++/* Haiku's EGL has no pipe loader to make the driver's options: its own
++ * defaults (driinfo_asahi.h) when the caller gives none. */
++static const driOptionDescription asahi_driconf[] = {
++#include "asahi/driinfo_asahi.h"
++};
++#endif
++
+ static struct pipe_screen *
+ asahi_screen_create(int fd, const struct pipe_screen_config *config,
+                     struct renderonly *ro)
+@@ -29,6 +41,19 @@ asahi_screen_create(int fd, const struct pipe_screen_config *config,
+ struct pipe_screen *
+ asahi_drm_screen_create(int fd, const struct pipe_screen_config *config)
+ {
++#ifdef __HAIKU__
++   static driOptionCache option_info, options;
++   static struct pipe_screen_config defaults;
++   if (config == NULL) {
++      if (defaults.options_info == NULL) {
++         driParseOptionInfo(&option_info, asahi_driconf,
++                            ARRAY_SIZE(asahi_driconf));
++         defaults.options = &options;
++         defaults.options_info = &option_info;
++      }
++      config = &defaults;
++   }
++#endif
+    return u_pipe_screen_lookup_or_create(os_dupfd_cloexec(fd), config, NULL,
+                                          asahi_screen_create);
+ }

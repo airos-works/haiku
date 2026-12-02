@@ -2023,12 +2023,15 @@ functions in D3. Each of them can be measured with `sleep_statistics`.
 ## The GPU
 
 `src/add-ons/kernel/drivers/graphics/apple_agx` drives the M1's GPU (AGX
-G13G) as far as one triangle rendered from a kernel test: milestones 0 to
-2 of `state/agx-gpu-plan.md`. The triangle is a render command Mesa built
-on Linux on this Mac, replayed by `agx_tool replay` (below); **there is no
-interface for applications yet** (no buffer objects for teams, no asahi
-UAPI, no Mesa on air/OS). The design, the routes and what was found are in
-the plan; the not obvious things in BOOT.md ("The GPU").
+G13G): milestones 0 to 3 of `state/agx-gpu-plan.md`. It serves Linux'
+asahi UAPI to Mesa's asahi driver, which renders OpenGL ES off screen on
+the GPU with the same pixels as Fedora's on this Mac ("Mesa on the GPU",
+below). **Nothing is shown on screen by the GPU yet** (milestone 4), and
+the system's OpenGL is still drawn by the CPU: the GPU's Mesa is a trial
+directory a program is started with. The kernel test of milestone 2
+(`agx_tool replay`, a render Mesa built on Linux) is still there. The
+design, the routes and what was found are in the plan; the not obvious
+things in BOOT.md ("The GPU").
 
 The OS never drives the GPU: a coprocessor (the "gfx ASC") runs Apple's
 RTKit firmware, which macOS 13.5 installed and Apple's boot loader loaded.
@@ -2284,33 +2287,144 @@ Fedora 7.2.12-402 with Mesa 26.2.5 as the reference):**
   the decode equal to its decode of Linux' render apart from the values
   above.
 
+### Mesa on the GPU (milestone 3)
+
+**The interface.** `agx_uapi.cpp` serves Linux' asahi UAPI
+(`headers/private/graphics/apple_agx/asahi_drm.h`, MIT, the header of
+mainline Linux 6.16 and later; Mesa 25.3.6's copy is the same) and the
+generic DRM requests Mesa's asahi driver uses (`drm.h`): the structures
+unchanged, behind Haiku op codes (`apple_agx_haiku.h`; op code = the
+Linux request's number, length = its structure's size: the Adreno
+driver's scheme). Per open of `/dev/graphics/apple_agx/0`: buffer objects
+(physically contiguous, 16 KiB aligned areas, cloned into the caller by
+`MAP_BO` instead of `mmap()`), VMs (`VM_BIND` replaces and splits what is
+bound, single-page repeats too), queues (a render queue each: vertex,
+fragment and compute work queues), binary and timeline sync objects,
+`GEM_BIND_OBJECT`, `GET_PARAMS` (the Rust driver's values: soft faults,
+64 commands a submission, 16 attachments), `GET_TIME`. No PRIME, no sync
+files. A submission waits for its input fences, then all its commands go
+to the firmware; the driver's thread retires jobs when their stamps are
+reached (the firmware's event "flag") and signals their fences. The
+compute command (Mesa reads compressed render targets back and makes
+mipmaps with it) and the explicit barriers between commands are the Rust
+driver's; the tiler heap grows from its statistics before a render. A
+team that exits or is killed has its jobs finished, then everything of
+its file taken down. With the driver off, or its firmware not started or
+crashed, the device does not answer and Mesa uses softpipe.
+
+**Mesa.** `tools/apple-silicon/mesa/build.sh` builds Mesa 25.3.6 with the
+`asahi` and `softpipe` Gallium drivers on the ROCK 5's pinned Haiku Mesa
+port (its sysroot, cross file, libglvnd and patched source, as the Pi's
+build does) with `mesa-haiku-asahi.patch`: a libdrm stand-in
+(`include/xf86drm.h`), buffers mapped by the driver, fences as sync
+object snapshots, Haiku's EGL taking the GPU where the device comes up.
+The asahi driver's OpenCL C library is precompiled at build time by the
+host's `asahi_clc`, which the script builds once (LLVM 18, libclc and
+SPIRV-LLVM-Translator of the build server). The result,
+`/mnt/HaikuWork/apple-silicon/mesa/out/agx-mesa`, is a trial directory:
+
+	scp -r -F state/ssh_config /mnt/HaikuWork/apple-silicon/mesa/out/agx-mesa m1air:/boot/home/
+	# on the Mac, the driver on ("enable true" in its settings, a restart):
+	cd /boot/home/agx-mesa
+	./run ./agxgl tri 1000                # agxtri's triangle, 1000 times
+	./run ./agxgl scene 300 1024 768      # textured, lit torus, depth, RTT, blending
+	HAIKU_AGX_DEVICE=none ./run ./agxgl scene 10 1024 768   # softpipe
+
+`agxgl` (`tools/apple-silicon/mesa/agxgl.c`) builds unchanged on Fedora
+(`gcc -O2 -ffp-contract=off -o agxgl agxgl.c /usr/lib64/libEGL.so.1
+/usr/lib64/libGLESv2.so.2 -lm`): every frame is read back with
+`glReadPixels()` and hashed, so the pixels of both systems can be
+compared (`AGXGL_LIST=1` lists every frame's hash). Its sine and cosine
+are its own: with the C libraries' the two systems fed the GPU vertices
+that differed in the last bit and some frames differed.
+
+**What was seen (2026-12-03, M1 iMac, firmware 13.5.0; Fedora 7.2.12-402
+with Mesa 26.2.5 as the reference, air/OS with Mesa 25.3.6):**
+
+| | Fedora | air/OS as a hypervisor guest | air/OS natively (full image, SSD) |
+| --- | --- | --- | --- |
+| `GL_RENDERER` | Apple M1 (G13G B1), ES 3.2 | Apple M1 (G13G B1), ES 3.2 | the same |
+| `tri` (64x64, FNV-1a) | d1d71333 | d1d71333, 1,000 and 10,000 runs all equal; 0.31 ms a run (`nocompress`), 0.47 ms (with compute) | d1d71333, 1,000 + 1,000 + 2,000 runs all equal; 0.30 / 0.45 ms |
+| `scene 300 256 256` (all frames) | 44ed3450, 926 to 1,120 frames/s | 44ed3450, 1,156 to 1,198 frames/s | 44ed3450, 1,170 frames/s |
+| `scene 120 1024 768` | 6a5e173a, 181 frames/s | 6a5e173a, 187 | 6a5e173a, 186 |
+| `scene 3000 1024 768` | 220254b6, 195 | 220254b6, 188 | 220254b6, 187 |
+| `scene 1000 512 512` | 8274a663, 500 | 8274a663, 489 to 490 (three processes at once) | 8274a663, 483; 473 (with three others) |
+| finer torus (120,000 triangles), 300 frames 1024x768 / 2048x1536 | abf8707e / c44efe7e, 191 / 53 frames/s | | abf8707e / c44efe7e, 178 / 52 (the tiler heap grew) |
+| softpipe, `scene` 256x256 / 1024x768 | | 72 / 8.6 frames/s | 72.5 / 8.5 |
+
+- **Frames per second** include reading every frame back (a copy by the
+  CPU; 3 MB a frame at 1024x768): the GPU itself is far faster. With
+  only the last frame read (`AGXGL_READ_EVERY=0`) natively: 3,775
+  frames/s at 1024x768 (Fedora 7,360), 2,751 at 2048x1536, 764 at the
+  panel's 4480x2520 (Fedora 729; with every frame read there: 14.7 and
+  15.3). Small frames show the cost of a submission on air/OS: about
+  0.13 ms each (two a frame) against Linux' 0.07 ms; where the GPU's work
+  is large the two are equal. Against softpipe at 1024x768: 22 times
+  with the read back, 440 times without.
+- **One native restart hung** (`shutdown -r` after the session's tests:
+  the network answered pings, sshd and `mcp_server` were gone, 22 W, for
+  9 minutes; the last syslog line "bcm4377: function level reset", as in
+  every restart). A power cycle brought Fedora back, the SSD's reference
+  ranges were as before. Not seen again: restarts after a GL run and
+  after the same sequence of kills and panel-sized renders came back in
+  53 s each. Cause unknown.
+- **Stable**: no firmware crash, fault or timeout in about 360,000 jobs
+  over four boots (three as a guest, one natively); 20 runs of 300
+  frames at 1024x768 natively gave the same 96777c2b each, Fedora's
+  value; the panel's size too (60 frames of 4480x2520: cc70dd3e, as
+  Fedora's).
+- **Teams that die**: `kill -9` of a process rendering at 1024x768
+  without reading back (so that frames queue on the GPU), 5 times as a
+  guest and 10 times natively: each time the file closed with 1 to 3 jobs
+  in flight, which were finished, then its 51 buffers, VM and queue
+  taken down in 1.1 to 2.2 ms (`apple_agx: file ... closed` in the
+  syslog); the next process rendered exactly.
+- **No leaks**: before the first client 52 GPU objects and 10 UAT table
+  pages; after it 54 and 11 for the rest of the boot (the event stamps
+  and the "gpu-ro" heap's first block stay), through hundreds of
+  processes, the kills and runs of three and four processes at once. The
+  report's last line (`tail -1 /dev/graphics/apple_agx/0`) shows clients,
+  jobs, tiler heap growths, GPU objects, UAT tables and faults.
+- **Off by default**: the full image without the driver's settings file
+  publishes no device; the system's OpenGL and the trial directory's
+  both draw with softpipe.
+
 ### Not done, and how
 
 1. **The firmware log channel** delivered no message in any boot, not
    with work either (1,000 renders, a timeout and its recovery): it is
    silent at its levels as Linux' is.
-2. **An interface for applications** (milestone 3): buffers of teams,
-   the asahi UAPI's requests, sync objects, Mesa's asahi driver built
-   for Haiku. The replay's VM, queue and render code is what it builds
-   on.
-3. **The tiler heap's growth** (event "grow TVB" and its acknowledgment)
-   is logged, not answered: a 64x64 render needs the first 8 blocks.
-   User time stamps, compute, several queues or VMs at once, a hard fault
-   (`fault_control` 0) are not tried.
+2. **On screen** (milestone 4): the trial Mesa sets Haiku EGL's window
+   path to copy the colour buffer into the window's bitmap, as the ROCK
+   5 does, but no window was drawn: GLTeapot, BGLView, the system's
+   OpenGL and the image's Mesa are the next milestone's.
+3. **User time stamps** (timer queries) are not written: their handles
+   are ignored. A hard fault (`fault_control` 0), the GPU's recovery
+   while a client's jobs are queued, and buffers that are not physically
+   contiguous (the 16 KiB pool of the plan's 4.3) are not done; the
+   largest buffers so far (the panel's size: 45 MB) were allocated
+   without failures.
 
 ### Assumed, not verified
 
 1. The firmware's register ranges (`kT8103IOMappings`) are the Rust
    driver's for the T8103; the log shows Linux' addresses one for one.
 2. Shared memory is ordinary cached memory for the CPU (as Linux has it:
-   `map_wc: false`), user buffers too; "private" objects are cached by the
-   firmware: their frees wait for a cache flush (`DestroyContext` without
-   or with a context), which the 1,000-render runs exercise every 64
-   renders and at every tear-down.
+   `map_wc: false`), user buffers too, also those Mesa asks to be
+   write-combined (the GPU is coherent with the CPU's caches); "private"
+   objects are cached by the firmware: their frees wait for a cache flush
+   (`DestroyContext` without or with a context), which the 1,000-render
+   runs exercise every 64 renders and at every tear-down, Mesa's jobs
+   every 64 retired jobs when the GPU is idle, every 1,024 freed objects
+   otherwise, and at every close of the device.
 3. The UAT's TLB is not invalidated after the kernel half's first
    mappings (nothing was mapped there before); a user VM's slot is
    invalidated with `tlbi aside1os` when it is bound and unbound, as
-   Linux does, and its own mappings are only removed after it is unbound.
+   Linux does, and after unmaps from a bound VM (the whole ASID, where
+   Linux invalidates the range).
+4. A buffer whose handle is closed while jobs of its file are in flight
+   is unmapped at once (as Linux does) and its memory freed when they are
+   done; Mesa frees buffers only after their last use anyway.
 
 ## The install on the internal SSD
 
