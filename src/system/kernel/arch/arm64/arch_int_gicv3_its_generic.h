@@ -16,7 +16,8 @@
 // lists gets its device, collection and command tables, and each requester
 // (PCI function) that asks for MSIs is mapped on demand. New LPIs target
 // the boot CPU; AssignToCpu() moves each to its CPU's collection (MOVI).
-// Tables and leases live for the kernel lifetime.
+// Tables, leases and the leases' LPI reservations live for the kernel
+// lifetime.
 class GICv3ItsGeneric : public GICv3LpiProvider {
 public:
 	static const uint32 kMaxControllers = 4;
@@ -63,6 +64,7 @@ private:
 		Memory table;
 		uint32 count = 0;
 		bool used = false;
+		bool reserved = false;	// its LPIs, with the kernel
 		uint16 collection[Gicv3Its::kEventCount] = {};
 	};
 	struct Redistributor {

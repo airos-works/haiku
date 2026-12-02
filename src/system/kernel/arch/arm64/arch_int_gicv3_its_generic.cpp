@@ -244,8 +244,9 @@ GICv3ItsGeneric::Init(volatile uint8* redistributors,
 	if (fControllerCount == 0)
 		return B_ERROR;
 
-	return reserve_io_interrupt_vectors(kMaxLeases * kEventCount, kFirstLpi,
-		INTERRUPT_TYPE_IRQ);
+	// The LPIs are reserved lease by lease, as they are first handed out:
+	// the kernel allocates the state of each LPI it is told about.
+	return B_OK;
 }
 
 
@@ -471,6 +472,14 @@ GICv3ItsGeneric::AllocateVectorsForDevice(const msi_requester* requester,
 	}
 	if (lease == nullptr)
 		return B_NO_MEMORY;
+	if (!lease->reserved) {
+		// for good, as the lease
+		status_t status = reserve_io_interrupt_vectors(kEventCount,
+			_FirstVector(lease), INTERRUPT_TYPE_IRQ);
+		if (status != B_OK)
+			return status;
+		lease->reserved = true;
+	}
 	if (lease->table.area < 0) {
 		status_t status = lease->table.Allocate("GICv3 ITS translation table",
 			B_PAGE_SIZE, B_PAGE_SIZE);

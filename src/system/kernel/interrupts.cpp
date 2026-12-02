@@ -23,6 +23,7 @@
 #include <kscheduler.h>
 #include <load_tracking.h>
 #include <util/AutoLock.h>
+#include <util/atomic.h>
 #include <smp.h>
 
 #include "kernel_debug_config.h"
@@ -52,6 +53,8 @@ struct io_vector {
 	spinlock			vector_lock;
 	int32				enable_count;
 	bool				no_lock_vector;
+	bool				allocated;
+		// reserved or allocated, see reserve_io_interrupt_vectors()
 	interrupt_type		type;
 
 	spinlock			load_lock;
@@ -60,6 +63,9 @@ struct io_vector {
 	int32				load;
 
 	irq_assignment*		assigned_cpu;
+		// this vector's own assignment, or that of the first vector of the
+		// range allocate_io_interrupt_vectors() handed out with it
+	irq_assignment		assignment;
 
 #if DEBUG_INTERRUPTS
 	int64				handled_count;
@@ -72,34 +78,174 @@ struct io_vector {
 static int32 sLastCPU;
 
 static io_vector sVectors[NUM_IO_VECTORS];
-static bool sAllocatedIOInterruptVectors[NUM_IO_VECTORS];
-static irq_assignment sVectorCPUAssignments[NUM_IO_VECTORS];
 static mutex sIOInterruptVectorAllocationLock
 	= MUTEX_INITIALIZER("io_interrupt_vector_allocation");
+
+#ifndef NUM_EXTENDED_IO_VECTORS
+#	define NUM_EXTENDED_IO_VECTORS	0
+#endif
+
+#if NUM_EXTENDED_IO_VECTORS > 0
+// Vectors past the static table, from EXTENDED_IO_VECTOR_BASE on (arm64:
+// the GICv3 LPIs, which keep their INTIDs). Few of them are ever used, and
+// only on machines with an ITS, so a static table for all of them would be
+// wired memory wasted everywhere (2 MiB on arm64). Their state comes in
+// blocks that reserve_io_interrupt_vectors() allocates. A block is never
+// freed, so that io_interrupt_handler() can look it up without a lock.
+static const int32 kExtendedVectorBlockSize = 32;
+static io_vector* sExtendedVectorBlocks[
+	NUM_EXTENDED_IO_VECTORS / kExtendedVectorBlockSize];
+#endif
+
+
+/*!	The state of interrupt vector \a vector, NULL if there is none: it is
+	out of range, or an extended vector no one reserved.
+*/
+static inline io_vector*
+get_io_vector(int32 vector)
+{
+	if (vector >= 0 && vector < NUM_IO_VECTORS)
+		return &sVectors[vector];
+
+#if NUM_EXTENDED_IO_VECTORS > 0
+	int32 index = vector - EXTENDED_IO_VECTOR_BASE;
+	if (index >= 0 && index < NUM_EXTENDED_IO_VECTORS) {
+		io_vector* block = atomic_pointer_get(
+			&sExtendedVectorBlocks[index / kExtendedVectorBlockSize]);
+		if (block != NULL)
+			return &block[index % kExtendedVectorBlockSize];
+	}
+#endif
+
+	return NULL;
+}
+
+
+/*!	The first vector after \a vector that has state, -1 if there is none.
+	Pass -1 to get the first one.
+*/
+static int32
+next_io_vector(int32 vector)
+{
+	vector++;
+	if (vector < NUM_IO_VECTORS)
+		return vector;
+
+#if NUM_EXTENDED_IO_VECTORS > 0
+	if (vector < EXTENDED_IO_VECTOR_BASE)
+		vector = EXTENDED_IO_VECTOR_BASE;
+	while (vector < EXTENDED_IO_VECTOR_BASE + NUM_EXTENDED_IO_VECTORS) {
+		if (get_io_vector(vector) != NULL)
+			return vector;
+		// skip the rest of the block that is not there
+		vector += kExtendedVectorBlockSize
+			- (vector - EXTENDED_IO_VECTOR_BASE) % kExtendedVectorBlockSize;
+	}
+#endif
+
+	return -1;
+}
+
+
+/*!	Leaves \a vector's "allocated" and "assigned_cpu" alone: the static
+	table is zeroed memory, and on x86 the PIC reserves its vectors before
+	interrupts_init_post_vm() initializes the table.
+*/
+static void
+init_io_vector(io_vector& vector, int32 number)
+{
+	B_INITIALIZE_SPINLOCK(&vector.vector_lock);
+	vector.enable_count = 0;
+	vector.no_lock_vector = false;
+	vector.type = INTERRUPT_TYPE_UNKNOWN;
+
+	B_INITIALIZE_SPINLOCK(&vector.load_lock);
+	vector.last_measure_time = 0;
+	vector.last_measure_active = 0;
+	vector.load = 0;
+
+#if DEBUG_INTERRUPTS
+	vector.handled_count = 0;
+	vector.unhandled_count = 0;
+	vector.trigger_count = 0;
+	vector.ignored_count = 0;
+#endif
+	vector.handler_list = NULL;
+
+	vector.assignment.irq = number;
+	vector.assignment.count = 1;
+	vector.assignment.handlers_count = 0;
+	vector.assignment.load = 0;
+	vector.assignment.cpu = -1;
+}
+
+
+/*!	Makes sure that the vectors \a startVector to \a startVector + \a count
+	- 1 have their state: the static ones always do, extended ones get the
+	blocks they are in. The caller holds sIOInterruptVectorAllocationLock.
+*/
+static status_t
+create_io_vectors(int32 count, int32 startVector)
+{
+	if (count < 0 || startVector < 0)
+		return B_BAD_VALUE;
+	if (count == 0)
+		return B_OK;
+	if (startVector < NUM_IO_VECTORS)
+		return count <= NUM_IO_VECTORS - startVector ? B_OK : B_BAD_VALUE;
+
+#if NUM_EXTENDED_IO_VECTORS > 0
+	int32 index = startVector - EXTENDED_IO_VECTOR_BASE;
+	if (index < 0 || count > NUM_EXTENDED_IO_VECTORS - index)
+		return B_BAD_VALUE;
+
+	for (int32 block = index / kExtendedVectorBlockSize;
+			block <= (index + count - 1) / kExtendedVectorBlockSize; block++) {
+		if (sExtendedVectorBlocks[block] != NULL)
+			continue;
+
+		io_vector* vectors = (io_vector*)malloc(
+			sizeof(io_vector) * kExtendedVectorBlockSize);
+		if (vectors == NULL)
+			return B_NO_MEMORY;
+		memset(vectors, 0, sizeof(io_vector) * kExtendedVectorBlockSize);
+		for (int32 i = 0; i < kExtendedVectorBlockSize; i++) {
+			init_io_vector(vectors[i], EXTENDED_IO_VECTOR_BASE
+				+ block * kExtendedVectorBlockSize + i);
+		}
+
+		// publish it complete
+		atomic_pointer_set(&sExtendedVectorBlocks[block], vectors);
+	}
+	return B_OK;
+#else
+	return B_BAD_VALUE;
+#endif
+}
 
 
 #if DEBUG_INTERRUPTS
 static int
 dump_int_statistics(int argc, char **argv)
 {
-	int i;
-	for (i = 0; i < NUM_IO_VECTORS; i++) {
+	for (int32 i = next_io_vector(-1); i >= 0; i = next_io_vector(i)) {
+		io_vector& vector = *get_io_vector(i);
 		struct io_handler *io;
 
-		if (!B_SPINLOCK_IS_LOCKED(&sVectors[i].vector_lock)
-			&& sVectors[i].enable_count == 0
-			&& sVectors[i].handled_count == 0
-			&& sVectors[i].unhandled_count == 0
-			&& sVectors[i].handler_list == NULL)
+		if (!B_SPINLOCK_IS_LOCKED(&vector.vector_lock)
+			&& vector.enable_count == 0
+			&& vector.handled_count == 0
+			&& vector.unhandled_count == 0
+			&& vector.handler_list == NULL)
 			continue;
 
-		kprintf("int %3d, enabled %" B_PRId32 ", handled %8" B_PRId64 ", "
-			"unhandled %8" B_PRId64 "%s%s\n", i, sVectors[i].enable_count,
-			sVectors[i].handled_count,sVectors[i].unhandled_count,
-			B_SPINLOCK_IS_LOCKED(&sVectors[i].vector_lock) ? ", ACTIVE" : "",
-			sVectors[i].handler_list == NULL ? ", no handler" : "");
+		kprintf("int %3" B_PRId32 ", enabled %" B_PRId32 ", handled %8" B_PRId64
+			", unhandled %8" B_PRId64 "%s%s\n", i, vector.enable_count,
+			vector.handled_count, vector.unhandled_count,
+			B_SPINLOCK_IS_LOCKED(&vector.vector_lock) ? ", ACTIVE" : "",
+			vector.handler_list == NULL ? ", no handler" : "");
 
-		for (io = sVectors[i].handler_list; io != NULL; io = io->next) {
+		for (io = vector.handler_list; io != NULL; io = io->next) {
 			const char *symbol, *imageName;
 			bool exactMatch;
 
@@ -135,29 +281,29 @@ dump_int_load(int argc, char** argv)
 	static const char* typeNames[]
 		= { "exception", "irq", "local irq", "syscall", "ici", "unknown" };
 
-	for (int i = 0; i < NUM_IO_VECTORS; i++) {
-		if (!B_SPINLOCK_IS_LOCKED(&sVectors[i].vector_lock)
-			&& sVectors[i].handler_list == NULL
-			&& sVectors[i].enable_count == 0)
+	for (int32 i = next_io_vector(-1); i >= 0; i = next_io_vector(i)) {
+		io_vector& vector = *get_io_vector(i);
+		if (!B_SPINLOCK_IS_LOCKED(&vector.vector_lock)
+			&& vector.handler_list == NULL
+			&& vector.enable_count == 0)
 			continue;
 
-		kprintf("int %3d, type %s, enabled %" B_PRId32 ", load %" B_PRId32
-			"%%", i, typeNames[min_c(sVectors[i].type,
+		kprintf("int %3" B_PRId32 ", type %s, enabled %" B_PRId32 ", load %"
+			B_PRId32 "%%", i, typeNames[min_c(vector.type,
 					INTERRUPT_TYPE_UNKNOWN)],
-			sVectors[i].enable_count,
-			sVectors[i].assigned_cpu != NULL
-				? sVectors[i].assigned_cpu->load / 10 : 0);
+			vector.enable_count,
+			vector.assigned_cpu != NULL ? vector.assigned_cpu->load / 10 : 0);
 
-		if (sVectors[i].type == INTERRUPT_TYPE_IRQ) {
-			ASSERT(sVectors[i].assigned_cpu != NULL);
+		if (vector.type == INTERRUPT_TYPE_IRQ) {
+			ASSERT(vector.assigned_cpu != NULL);
 
-			if (sVectors[i].assigned_cpu->cpu != -1)
-				kprintf(", cpu %" B_PRId32, sVectors[i].assigned_cpu->cpu);
+			if (vector.assigned_cpu->cpu != -1)
+				kprintf(", cpu %" B_PRId32, vector.assigned_cpu->cpu);
 			else
 				kprintf(", cpu -");
 		}
 
-		if (B_SPINLOCK_IS_LOCKED(&sVectors[i].vector_lock))
+		if (B_SPINLOCK_IS_LOCKED(&vector.vector_lock))
 			kprintf(", ACTIVE");
 		kprintf("\n");
 	}
@@ -188,34 +334,9 @@ interrupts_init(kernel_args* args)
 status_t
 interrupts_init_post_vm(kernel_args* args)
 {
-	int i;
-
 	/* initialize the vector list */
-	for (i = 0; i < NUM_IO_VECTORS; i++) {
-		B_INITIALIZE_SPINLOCK(&sVectors[i].vector_lock);
-		sVectors[i].enable_count = 0;
-		sVectors[i].no_lock_vector = false;
-		sVectors[i].type = INTERRUPT_TYPE_UNKNOWN;
-
-		B_INITIALIZE_SPINLOCK(&sVectors[i].load_lock);
-		sVectors[i].last_measure_time = 0;
-		sVectors[i].last_measure_active = 0;
-		sVectors[i].load = 0;
-
-#if DEBUG_INTERRUPTS
-		sVectors[i].handled_count = 0;
-		sVectors[i].unhandled_count = 0;
-		sVectors[i].trigger_count = 0;
-		sVectors[i].ignored_count = 0;
-#endif
-		sVectors[i].handler_list = NULL;
-
-		sVectorCPUAssignments[i].irq = i;
-		sVectorCPUAssignments[i].count = 1;
-		sVectorCPUAssignments[i].handlers_count = 0;
-		sVectorCPUAssignments[i].load = 0;
-		sVectorCPUAssignments[i].cpu = -1;
-	}
+	for (int32 i = 0; i < NUM_IO_VECTORS; i++)
+		init_io_vector(sVectors[i], i);
 
 #if DEBUG_INTERRUPTS
 	add_debugger_command("ints", &dump_int_statistics,
@@ -244,19 +365,19 @@ interrupts_init_post_device_manager(kernel_args* args)
 
 
 static void
-update_int_load(int i)
+update_int_load(io_vector& vector)
 {
-	if (!try_acquire_spinlock(&sVectors[i].load_lock))
+	if (!try_acquire_spinlock(&vector.load_lock))
 		return;
 
-	int32 oldLoad = sVectors[i].load;
-	compute_load(sVectors[i].last_measure_time, sVectors[i].last_measure_active,
-		sVectors[i].load, system_time());
+	int32 oldLoad = vector.load;
+	compute_load(vector.last_measure_time, vector.last_measure_active,
+		vector.load, system_time());
 
-	if (oldLoad != sVectors[i].load)
-		atomic_add(&sVectors[i].assigned_cpu->load, sVectors[i].load - oldLoad);
+	if (oldLoad != vector.load)
+		atomic_add(&vector.assigned_cpu->load, vector.load - oldLoad);
 
-	release_spinlock(&sVectors[i].load_lock);
+	release_spinlock(&vector.load_lock);
 }
 
 
@@ -272,19 +393,25 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 
 	bigtime_t start = system_time();
 
-	// exceptions and syscalls have their own handlers
-	ASSERT(sVectors[vector].type != INTERRUPT_TYPE_EXCEPTION
-		&& sVectors[vector].type != INTERRUPT_TYPE_SYSCALL);
+	io_vector* ioVector = get_io_vector(vector);
+	if (ioVector == NULL) {
+		dprintf("unhandled io interrupt %d\n", vector);
+		return B_UNHANDLED_INTERRUPT;
+	}
 
-	if (!sVectors[vector].no_lock_vector)
-		acquire_spinlock(&sVectors[vector].vector_lock);
+	// exceptions and syscalls have their own handlers
+	ASSERT(ioVector->type != INTERRUPT_TYPE_EXCEPTION
+		&& ioVector->type != INTERRUPT_TYPE_SYSCALL);
+
+	if (!ioVector->no_lock_vector)
+		acquire_spinlock(&ioVector->vector_lock);
 
 #if !DEBUG_INTERRUPTS
 	// The list can be empty at this place
-	if (sVectors[vector].handler_list == NULL) {
+	if (ioVector->handler_list == NULL) {
 		dprintf("unhandled io interrupt %d\n", vector);
-		if (!sVectors[vector].no_lock_vector)
-			release_spinlock(&sVectors[vector].vector_lock);
+		if (!ioVector->no_lock_vector)
+			release_spinlock(&ioVector->vector_lock);
 		return B_UNHANDLED_INTERRUPT;
 	}
 #endif
@@ -297,7 +424,7 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 	// still make sure the return code of this function will issue
 	// whatever the driver thought would be useful.
 
-	for (io = sVectors[vector].handler_list; io != NULL; io = io->next) {
+	for (io = ioVector->handler_list; io != NULL; io = io->next) {
 		status = io->func(io->data);
 
 #if DEBUG_INTERRUPTS
@@ -315,17 +442,17 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 		"interrupts enabled after calling handlers for vector %d", vector);
 
 #if DEBUG_INTERRUPTS
-	sVectors[vector].trigger_count++;
+	ioVector->trigger_count++;
 	if (status != B_UNHANDLED_INTERRUPT || handled) {
-		sVectors[vector].handled_count++;
+		ioVector->handled_count++;
 	} else {
-		sVectors[vector].unhandled_count++;
-		sVectors[vector].ignored_count++;
+		ioVector->unhandled_count++;
+		ioVector->ignored_count++;
 	}
 
-	if (sVectors[vector].trigger_count > 10000) {
-		if (sVectors[vector].ignored_count > 9900) {
-			struct io_handler *last = sVectors[vector].handler_list;
+	if (ioVector->trigger_count > 10000) {
+		if (ioVector->ignored_count > 9900) {
+			struct io_handler *last = ioVector->handler_list;
 			while (last && last->next)
 				last = last->next;
 
@@ -335,10 +462,10 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 				// so this unhandled count is inaccurate and we can't just
 				// disable
 			} else {
-				if (sVectors[vector].handler_list == NULL
-					|| sVectors[vector].handler_list->next == NULL) {
+				if (ioVector->handler_list == NULL
+					|| ioVector->handler_list->next == NULL) {
 					// this interrupt vector is not shared, disable it
-					sVectors[vector].enable_count = -100;
+					ioVector->enable_count = -100;
 					arch_int_disable_io_interrupt(vector);
 					dprintf("Disabling unhandled io interrupt %d\n", vector);
 				} else {
@@ -349,29 +476,29 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 			}
 		}
 
-		sVectors[vector].trigger_count = 0;
-		sVectors[vector].ignored_count = 0;
+		ioVector->trigger_count = 0;
+		ioVector->ignored_count = 0;
 	}
 #endif
 
-	if (!sVectors[vector].no_lock_vector)
-		release_spinlock(&sVectors[vector].vector_lock);
+	if (!ioVector->no_lock_vector)
+		release_spinlock(&ioVector->vector_lock);
 
-	SpinLocker vectorLocker(sVectors[vector].load_lock);
+	SpinLocker vectorLocker(ioVector->load_lock);
 	bigtime_t deltaTime = system_time() - start;
-	sVectors[vector].last_measure_active += deltaTime;
+	ioVector->last_measure_active += deltaTime;
 	vectorLocker.Unlock();
 
 	cpu_ent* cpu = get_cpu_struct();
-	if (sVectors[vector].type == INTERRUPT_TYPE_IRQ
-		|| sVectors[vector].type == INTERRUPT_TYPE_ICI
-		|| sVectors[vector].type == INTERRUPT_TYPE_LOCAL_IRQ) {
+	if (ioVector->type == INTERRUPT_TYPE_IRQ
+		|| ioVector->type == INTERRUPT_TYPE_ICI
+		|| ioVector->type == INTERRUPT_TYPE_LOCAL_IRQ) {
 		cpu->interrupt_time += deltaTime;
-		if (sVectors[vector].type == INTERRUPT_TYPE_IRQ)
+		if (ioVector->type == INTERRUPT_TYPE_IRQ)
 			cpu->irq_time += deltaTime;
 	}
 
-	update_int_load(vector);
+	update_int_load(*ioVector);
 
 	if (triggerMode == B_LEVEL_TRIGGERED)
 		return status;
@@ -470,7 +597,8 @@ install_io_interrupt_handler(int32 vector, interrupt_handler handler, void *data
 	struct io_handler *io = NULL;
 	cpu_status state;
 
-	if (vector < 0 || vector >= NUM_IO_VECTORS)
+	io_vector* ioVector = get_io_vector(vector);
+	if (ioVector == NULL)
 		return B_BAD_VALUE;
 
 	io = (struct io_handler *)malloc(sizeof(struct io_handler));
@@ -492,26 +620,26 @@ install_io_interrupt_handler(int32 vector, interrupt_handler handler, void *data
 	// Disable the interrupts, get the spinlock for this irq only
 	// and then insert the handler
 	state = disable_interrupts();
-	acquire_spinlock(&sVectors[vector].vector_lock);
+	acquire_spinlock(&ioVector->vector_lock);
 
 	// Initial attempt to balance IRQs, the scheduler will correct this
 	// if some cores end up being overloaded.
-	if (sVectors[vector].type == INTERRUPT_TYPE_IRQ
-		&& sVectors[vector].handler_list == NULL
-		&& sVectors[vector].assigned_cpu->cpu == -1) {
+	if (ioVector->type == INTERRUPT_TYPE_IRQ
+		&& ioVector->handler_list == NULL
+		&& ioVector->assigned_cpu->cpu == -1) {
 
 		int32 cpuID = assign_cpu();
 		cpuID = arch_int_assign_to_cpu(vector, cpuID);
-		sVectors[vector].assigned_cpu->cpu = cpuID;
+		ioVector->assigned_cpu->cpu = cpuID;
 
 		cpu_ent* cpu = &gCPU[cpuID];
 		SpinLocker _(cpu->irqs_lock);
-		atomic_add(&sVectors[vector].assigned_cpu->handlers_count, 1);
-		cpu->irqs.Add(sVectors[vector].assigned_cpu);
+		atomic_add(&ioVector->assigned_cpu->handlers_count, 1);
+		cpu->irqs.Add(ioVector->assigned_cpu);
 	}
 
 	if ((flags & B_NO_HANDLED_INFO) != 0
-		&& sVectors[vector].handler_list != NULL) {
+		&& ioVector->handler_list != NULL) {
 		// The driver registering this interrupt handler doesn't know
 		// whether or not it actually handled the interrupt after the
 		// handler returns. This is incompatible with shared interrupts
@@ -519,7 +647,7 @@ install_io_interrupt_handler(int32 vector, interrupt_handler handler, void *data
 		// resulting in interrupt storms. Therefore we enqueue this interrupt
 		// handler as the very last one, meaning all other handlers will
 		// get their go at any interrupt first.
-		struct io_handler *last = sVectors[vector].handler_list;
+		struct io_handler *last = ioVector->handler_list;
 		while (last->next)
 			last = last->next;
 
@@ -527,14 +655,14 @@ install_io_interrupt_handler(int32 vector, interrupt_handler handler, void *data
 		last->next = io;
 	} else {
 		// A normal interrupt handler, just add it to the head of the list.
-		io->next = sVectors[vector].handler_list;
-		sVectors[vector].handler_list = io;
+		io->next = ioVector->handler_list;
+		ioVector->handler_list = io;
 	}
 
 	// If B_NO_ENABLE_COUNTER is set, we're being asked to not alter
 	// whether the interrupt should be enabled or not
 	if (io->use_enable_counter) {
-		if (sVectors[vector].enable_count++ == 0)
+		if (ioVector->enable_count++ == 0)
 			arch_int_enable_io_interrupt(vector);
 	}
 
@@ -546,9 +674,9 @@ install_io_interrupt_handler(int32 vector, interrupt_handler handler, void *data
 	// would in that case defeat the purpose as it would serialize calling the
 	// handlers in parallel on different CPUs.
 	if (flags & B_NO_LOCK_VECTOR)
-		sVectors[vector].no_lock_vector = true;
+		ioVector->no_lock_vector = true;
 
-	release_spinlock(&sVectors[vector].vector_lock);
+	release_spinlock(&ioVector->vector_lock);
 
 	restore_interrupts(state);
 
@@ -565,27 +693,28 @@ remove_io_interrupt_handler(int32 vector, interrupt_handler handler, void *data)
 	struct io_handler *last = NULL;
 	cpu_status state;
 
-	if (vector < 0 || vector >= NUM_IO_VECTORS)
+	io_vector* ioVector = get_io_vector(vector);
+	if (ioVector == NULL)
 		return B_BAD_VALUE;
 
 	/* lock the structures down so it is not modified while we search */
 	state = disable_interrupts();
-	acquire_spinlock(&sVectors[vector].vector_lock);
+	acquire_spinlock(&ioVector->vector_lock);
 
 	/* loop through the available handlers and try to find a match.
 	 * We go forward through the list but this means we start with the
 	 * most recently added handlers.
 	 */
-	for (io = sVectors[vector].handler_list; io != NULL; io = io->next) {
+	for (io = ioVector->handler_list; io != NULL; io = io->next) {
 		/* we have to match both function and data */
 		if (io->func == handler && io->data == data) {
 			if (last != NULL)
 				last->next = io->next;
 			else
-				sVectors[vector].handler_list = io->next;
+				ioVector->handler_list = io->next;
 
 			// Check if we need to disable the interrupt
-			if (io->use_enable_counter && --sVectors[vector].enable_count == 0)
+			if (io->use_enable_counter && --ioVector->enable_count == 0)
 				arch_int_disable_io_interrupt(vector);
 
 			status = B_OK;
@@ -595,13 +724,13 @@ remove_io_interrupt_handler(int32 vector, interrupt_handler handler, void *data)
 		last = io;
 	}
 
-	if (sVectors[vector].handler_list == NULL
-		&& sVectors[vector].type == INTERRUPT_TYPE_IRQ
-		&& sVectors[vector].assigned_cpu != NULL
-		&& sVectors[vector].assigned_cpu->handlers_count > 0) {
+	if (ioVector->handler_list == NULL
+		&& ioVector->type == INTERRUPT_TYPE_IRQ
+		&& ioVector->assigned_cpu != NULL
+		&& ioVector->assigned_cpu->handlers_count > 0) {
 
 		int32 oldHandlersCount
-			= atomic_add(&sVectors[vector].assigned_cpu->handlers_count, -1);
+			= atomic_add(&ioVector->assigned_cpu->handlers_count, -1);
 
 		if (oldHandlersCount == 1) {
 			int32 oldCPU;
@@ -611,20 +740,20 @@ remove_io_interrupt_handler(int32 vector, interrupt_handler handler, void *data)
 			do {
 				locker.Unlock();
 
-				oldCPU = sVectors[vector].assigned_cpu->cpu;
+				oldCPU = ioVector->assigned_cpu->cpu;
 
 				ASSERT(oldCPU != -1);
 				cpu = &gCPU[oldCPU];
 
 				locker.SetTo(cpu->irqs_lock, false);
-			} while (sVectors[vector].assigned_cpu->cpu != oldCPU);
+			} while (ioVector->assigned_cpu->cpu != oldCPU);
 
-			sVectors[vector].assigned_cpu->cpu = -1;
-			cpu->irqs.Remove(sVectors[vector].assigned_cpu);
+			ioVector->assigned_cpu->cpu = -1;
+			cpu->irqs.Remove(ioVector->assigned_cpu);
 		}
 	}
 
-	release_spinlock(&sVectors[vector].vector_lock);
+	release_spinlock(&ioVector->vector_lock);
 	restore_interrupts(state);
 
 	// if the handler could be found and removed, we still have to free it
@@ -639,26 +768,47 @@ remove_io_interrupt_handler(int32 vector, interrupt_handler handler, void *data)
 	This will prevent them from being allocated by others. Only use this when
 	the reserved range is hardwired to the given vector, otherwise allocate
 	vectors using allocate_io_interrupt_vectors() instead.
+	A range may also lie in the extended vectors (EXTENDED_IO_VECTOR_BASE and
+	up, where the architecture has them): their state is allocated here.
 */
 status_t
 reserve_io_interrupt_vectors(int32 count, int32 startVector, interrupt_type type)
 {
 	MutexLocker locker(&sIOInterruptVectorAllocationLock);
 
+	if (startVector >= 0 && startVector < NUM_IO_VECTORS
+		&& count > NUM_IO_VECTORS - startVector) {
+		// Only what fits: writing past the static table would overwrite
+		// whatever follows it.
+		dprintf("reserve_io_interrupt_vectors: vectors %" B_PRId32 " to %"
+			B_PRId32 " are past the last one, %d\n", NUM_IO_VECTORS,
+			startVector + count - 1, NUM_IO_VECTORS - 1);
+		count = NUM_IO_VECTORS - startVector;
+	}
+
+	status_t status = create_io_vectors(count, startVector);
+	if (status != B_OK) {
+		dprintf("reserve_io_interrupt_vectors: cannot reserve %" B_PRId32
+			" vectors starting from %" B_PRId32 ": %s\n", count, startVector,
+			strerror(status));
+		return status;
+	}
+
 	for (int32 i = 0; i < count; i++) {
-		if (sAllocatedIOInterruptVectors[startVector + i]) {
+		if (get_io_vector(startVector + i)->allocated) {
 			panic("reserved interrupt vector range %" B_PRId32 "-%" B_PRId32 " overlaps already "
 				"allocated vector %" B_PRId32, startVector, startVector + count - 1,
 				startVector + i);
-			free_io_interrupt_vectors(i, startVector);
 			return B_BUSY;
 		}
+	}
 
-		sVectors[startVector + i].type = type;
-		sVectors[startVector + i].assigned_cpu
-			= &sVectorCPUAssignments[startVector + i];
-		sVectorCPUAssignments[startVector + i].count = 1;
-		sAllocatedIOInterruptVectors[startVector + i] = true;
+	for (int32 i = 0; i < count; i++) {
+		io_vector& vector = *get_io_vector(startVector + i);
+		vector.type = type;
+		vector.assigned_cpu = &vector.assignment;
+		vector.assignment.count = 1;
+		vector.allocated = true;
 	}
 
 	dprintf("reserve_io_interrupt_vectors: reserved %" B_PRId32 " vectors starting "
@@ -677,16 +827,17 @@ allocate_io_interrupt_vectors(int32 count, int32 *startVector,
 {
 	MutexLocker locker(&sIOInterruptVectorAllocationLock);
 
+	// from the static table only: extended vectors are hardwired ones
 	int32 vector = 0;
 	bool runFound = true;
 	for (int32 i = 0; i < NUM_IO_VECTORS - (count - 1); i++) {
-		if (sAllocatedIOInterruptVectors[i])
+		if (sVectors[i].allocated)
 			continue;
 
 		vector = i;
 		runFound = true;
 		for (uint16 j = 1; j < count; j++) {
-			if (sAllocatedIOInterruptVectors[i + j]) {
+			if (sVectors[i + j].allocated) {
 				runFound = false;
 				i += j;
 				break;
@@ -704,12 +855,12 @@ allocate_io_interrupt_vectors(int32 count, int32 *startVector,
 
 	for (int32 i = 0; i < count; i++) {
 		sVectors[vector + i].type = type;
-		sVectors[vector + i].assigned_cpu = &sVectorCPUAssignments[vector];
-		sAllocatedIOInterruptVectors[vector + i] = true;
+		sVectors[vector + i].assigned_cpu = &sVectors[vector].assignment;
+		sVectors[vector + i].allocated = true;
 	}
 
-	sVectorCPUAssignments[vector].irq = vector;
-	sVectorCPUAssignments[vector].count = count;
+	sVectors[vector].assignment.irq = vector;
+	sVectors[vector].assignment.count = count;
 
 	*startVector = vector;
 	dprintf("allocate_io_interrupt_vectors: allocated %" B_PRId32 " vectors starting "
@@ -726,10 +877,12 @@ allocate_io_interrupt_vectors(int32 count, int32 *startVector,
 void
 free_io_interrupt_vectors(int32 count, int32 startVector)
 {
-	if (startVector + count > NUM_IO_VECTORS) {
-		panic("invalid start vector %" B_PRId32 " or count %" B_PRId32 " supplied to "
-			"free_io_interrupt_vectors\n", startVector, count);
-		return;
+	for (int32 i = 0; i < count; i++) {
+		if (get_io_vector(startVector + i) == NULL) {
+			panic("invalid start vector %" B_PRId32 " or count %" B_PRId32
+				" supplied to free_io_interrupt_vectors\n", startVector, count);
+			return;
+		}
 	}
 
 	dprintf("free_io_interrupt_vectors: freeing %" B_PRId32 " vectors starting "
@@ -737,12 +890,12 @@ free_io_interrupt_vectors(int32 count, int32 startVector)
 
 	MutexLocker locker(sIOInterruptVectorAllocationLock);
 	for (int32 i = 0; i < count; i++) {
-		if (!sAllocatedIOInterruptVectors[startVector + i]) {
+		io_vector& vector = *get_io_vector(startVector + i);
+		if (!vector.allocated) {
 			panic("io interrupt vector %" B_PRId32 " was not allocated\n",
 				startVector + i);
 		}
 
-		io_vector& vector = sVectors[startVector + i];
 		InterruptsSpinLocker vectorLocker(vector.vector_lock);
 		if (vector.assigned_cpu != NULL && vector.assigned_cpu->cpu != -1) {
 			panic("freeing io interrupt vector %" B_PRId32 " that is still asigned to a "
@@ -751,7 +904,7 @@ free_io_interrupt_vectors(int32 count, int32 startVector)
 		}
 
 		vector.assigned_cpu = NULL;
-		sAllocatedIOInterruptVectors[startVector + i] = false;
+		vector.allocated = false;
 	}
 }
 
@@ -759,9 +912,12 @@ free_io_interrupt_vectors(int32 count, int32 startVector)
 void
 assign_io_interrupt_to_cpu(int32 vector, int32 newCPU)
 {
-	ASSERT(sVectors[vector].type == INTERRUPT_TYPE_IRQ);
+	io_vector* ioVector = get_io_vector(vector);
+	ASSERT(ioVector != NULL && ioVector->type == INTERRUPT_TYPE_IRQ);
+	if (ioVector == NULL)
+		return;
 
-	int32 oldCPU = sVectors[vector].assigned_cpu->cpu;
+	int32 oldCPU = ioVector->assigned_cpu->cpu;
 
 	if (newCPU == -1)
 		newCPU = assign_cpu();
@@ -773,14 +929,14 @@ assign_io_interrupt_to_cpu(int32 vector, int32 newCPU)
 	cpu_ent* cpu = &gCPU[oldCPU];
 
 	SpinLocker locker(cpu->irqs_lock);
-	ASSERT(sVectors[vector].assigned_cpu->cpu == oldCPU);
-	sVectors[vector].assigned_cpu->cpu = -1;
-	cpu->irqs.Remove(sVectors[vector].assigned_cpu);
+	ASSERT(ioVector->assigned_cpu->cpu == oldCPU);
+	ioVector->assigned_cpu->cpu = -1;
+	cpu->irqs.Remove(ioVector->assigned_cpu);
 	locker.Unlock();
 
 	newCPU = arch_int_assign_to_cpu(vector, newCPU);
-	sVectors[vector].assigned_cpu->cpu = newCPU;
+	ioVector->assigned_cpu->cpu = newCPU;
 	cpu = &gCPU[newCPU];
 	locker.SetTo(cpu->irqs_lock, false);
-	cpu->irqs.Add(sVectors[vector].assigned_cpu);
+	cpu->irqs.Add(ioVector->assigned_cpu);
 }
