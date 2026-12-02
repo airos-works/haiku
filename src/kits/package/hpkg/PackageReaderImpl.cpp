@@ -426,6 +426,28 @@ PackageReaderImpl::ParseContent(BLowLevelPackageContentHandler* contentHandler)
 }
 
 
+/*!	Like ParseContent(), but reads and parses only the package attributes
+	section. The TOC, which lists every file of the package and can be
+	hundreds of KiB, is neither read nor checked: for callers that only want
+	the package info.
+*/
+status_t
+PackageReaderImpl::ParsePackageAttributes(
+	BPackageContentHandler* contentHandler)
+{
+	status_t error = PrepareSection(fPackageAttributesSection);
+	if (error != B_OK)
+		return error;
+
+	AttributeHandlerContext context(ErrorOutput(), contentHandler,
+		B_HPKG_SECTION_PACKAGE_ATTRIBUTES,
+		MinorFormatVersion() > B_HPKG_MINOR_VERSION);
+	RootAttributeHandler rootAttributeHandler;
+
+	return ParsePackageAttributesSection(&context, &rootAttributeHandler);
+}
+
+
 status_t
 PackageReaderImpl::_PrepareSections()
 {
