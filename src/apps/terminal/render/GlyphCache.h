@@ -102,6 +102,16 @@ public:
 			//! Draws the glyphs looked up since the last call.
 			void				DrawPending();
 
+			/*!	Gives back the bitmap app_server draws new glyphs into (up
+				to 2 MiB, and a window thread in app_server) when it has not
+				been used for \a idle microseconds. Returns how long until
+				it may be given back, or B_INFINITE_TIMEOUT when there is
+				none.
+			*/
+			bigtime_t			ReleaseStaging(bigtime_t idle);
+			bool				HasStaging() const
+									{ return fStaging != NULL; }
+
 			//! Changes when every slot was given up (the atlas was full or
 			//! the font changed): renderers must look up all glyphs again.
 			uint32				Epoch() const		{ return fEpoch; }
@@ -169,6 +179,7 @@ private:
 
 			BBitmap*			fStaging;
 			BView*				fStagingView;
+			bigtime_t			fStagingUsed;
 };
 
 

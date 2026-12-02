@@ -15,6 +15,7 @@
 #include <map>
 
 #include <Bitmap.h>
+#include <OS.h>
 #include <String.h>
 #include <View.h>
 
@@ -37,7 +38,8 @@ GlyphCache::GlyphCache()
 	fEpoch(0),
 	fLigatureMode(LIGATURES_ALWAYS),
 	fStaging(NULL),
-	fStagingView(NULL)
+	fStagingView(NULL),
+	fStagingUsed(0)
 {
 	memset(&fMetrics, 0, sizeof(fMetrics));
 	memset(&fAtlas, 0, sizeof(fAtlas));
@@ -442,9 +444,25 @@ GlyphCache::SetLigatureMode(int32 mode)
 }
 
 
+bigtime_t
+GlyphCache::ReleaseStaging(bigtime_t idle)
+{
+	if (fStaging == NULL)
+		return B_INFINITE_TIMEOUT;
+	bigtime_t unused = system_time() - fStagingUsed;
+	if (unused < idle)
+		return idle - unused;
+	delete fStaging;
+	fStaging = NULL;
+	fStagingView = NULL;
+	return B_INFINITE_TIMEOUT;
+}
+
+
 bool
 GlyphCache::_EnsureStaging(int32 width, int32 height)
 {
+	fStagingUsed = system_time();
 	if (fStaging != NULL && fStaging->Bounds().IntegerWidth() + 1 >= width
 		&& fStaging->Bounds().IntegerHeight() + 1 >= height) {
 		return true;

@@ -434,6 +434,7 @@ private:
 			BMessageRunner*		fResizeRunner;
 			BMessageRunner*		fFrameRunner;
 			BMessageRunner*		fAnimationRunner;
+			BMessageRunner*		fStagingRunner;
 			BStringView*		fResizeView;
 			DefaultCharClassifier* fCharClassifier;
 

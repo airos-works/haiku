@@ -144,6 +144,7 @@ static const uint32 kAnimate = 'TAni';
 static const uint32 kClipboardReadAnswer = 'TCra';
 static const uint32 kDownloadAnswer = 'TDla';
 static const uint32 kSearchUpdate = 'TSup';
+static const uint32 kReleaseStaging = 'TRst';
 
 // at most this many frames a second
 static const bigtime_t kFrameInterval = 1000000 / 120;
@@ -158,6 +159,9 @@ static const bigtime_t kShellResizeInterval = 50000;
 static const int32 kRendererWarmUpFrames = 4;
 static const int32 kRendererSeriesFrames = 8;
 static const bigtime_t kRendererRetryInterval = 60000000;
+
+// how long the bitmap glyphs are drawn in is kept after its last use
+static const bigtime_t kStagingIdleTime = 2000000;
 
 static const int32 kCursorBlinkIntervals = 3;
 static const int32 kCursorVisibleIntervals = 2;
@@ -614,6 +618,7 @@ TermView::_InitObject(const ShellParameters& shellParameters)
 	fResizeRunner = NULL;
 	fFrameRunner = NULL;
 	fAnimationRunner = NULL;
+	fStagingRunner = NULL;
 	fResizeView = NULL;
 	fCharClassifier = NULL;
 	fEmulateBold = false;
@@ -775,6 +780,7 @@ TermView::~TermView()
 	delete fLinkClickState;
 	delete fFrameRunner;
 	delete fAnimationRunner;
+	delete fStagingRunner;
 	delete fAutoScrollRunner;
 	delete fCharClassifier;
 	delete shell;
@@ -2966,6 +2972,12 @@ TermView::_RenderFrame()
 		}
 
 		fGlyphs.DrawPending();
+		if (fGlyphs.HasStaging() && fStagingRunner == NULL) {
+			// given back when no new glyphs came for a while
+			BMessage message(kReleaseStaging);
+			fStagingRunner = new(std::nothrow) BMessageRunner(
+				BMessenger(this), &message, kStagingIdleTime, 1);
+		}
 		if (fGlyphs.Epoch() != epoch) {
 			// the atlas was full and started over: build again
 			fBuilder.Invalidate();
@@ -3758,6 +3770,10 @@ TermView::DetachedFromWindow()
 
 	delete fAnimationRunner;
 	fAnimationRunner = NULL;
+
+	delete fStagingRunner;
+	fStagingRunner = NULL;
+	fGlyphs.ReleaseStaging(0);
 }
 
 
@@ -5146,6 +5162,18 @@ TermView::MessageReceived(BMessage *message)
 		case kRenderFrame:
 			_RenderFrame();
 			break;
+		case kReleaseStaging:
+		{
+			delete fStagingRunner;
+			fStagingRunner = NULL;
+			bigtime_t wait = fGlyphs.ReleaseStaging(kStagingIdleTime);
+			if (wait != B_INFINITE_TIMEOUT) {
+				BMessage release(kReleaseStaging);
+				fStagingRunner = new(std::nothrow) BMessageRunner(
+					BMessenger(this), &release, wait, 1);
+			}
+			break;
+		}
 		case kEventsPending:
 			_HandleEvents();
 			break;
