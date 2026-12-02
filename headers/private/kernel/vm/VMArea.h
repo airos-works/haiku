@@ -80,6 +80,7 @@ typedef SinglyLinkedList<VMAreaWiredRange> VMAreaWiredRangeList;
 
 struct VMPageWiringInfo {
 	VMAreaWiredRange	range;
+	VMAddressSpace*		addressSpace;	// range.area's, referenced
 	phys_addr_t			physicalAddress;
 							// the actual physical address corresponding to
 							// the virtual address passed to vm_wire_page()
