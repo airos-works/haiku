@@ -381,6 +381,32 @@ Mac showed (2026-12-02):
   boot volume was mounted, from the system's (older) copy of the file:
   its code ran on an object of the archive's. The driver now holds its
   own device module.
+- **A render is two work queues and two pipes** (2026-12-03, milestone 2).
+  The fragment queue gets a barrier (wait for the vertex queue's stamp)
+  and the fragment command, the vertex queue the tiler heap's descriptor
+  (once per buffer slot) and the vertex command; each queue's ring is
+  announced on the pipe of its type and priority (2, Mesa's "medium") and
+  that pipe's doorbell rung, the fragment side first. The firmware writes
+  each queue's stamp (+0x100 a job) and rings the RX doorbell (message
+  0x42 on endpoint 0x20, which milestone 1 never saw) with an event "flag"
+  naming the stamps' slots.
+- **Linux 7.2.12 and the Rust driver at 201be96 differ in one field**:
+  `flush_stamps` of a job's meta data (and the micro sequence's copy,
+  m1n1's `unk_24`/`unk_584`) is 0 in what Fedora's kernel sent, 1 in the
+  newer source for the last render of a submission. air/OS sends 1; both
+  render.
+- **A command reading an unmapped address does not fault, it times
+  out.** With the fault control Linux and macOS use (`fault_control`
+  0xb in Globals), the GPU reads zeros there: a vertex stream at an
+  unmapped address hung, and about 6 s later the firmware sent a timeout
+  event and halted. The fault register then had the address (`info >> 30
+  << 6`), the VM slot and "read, unmapped"; setting `halted` 0 and
+  `resume` 1 let it go on, and it finished that job's stamps itself.
+- **The hypervisor's tracer and the SoC watchdog.** U-Boot starts the
+  watchdog (60 s) and Linux keeps it fed from a timer; a Fedora guest
+  slowed down by the GPU tracer let it bite (the Mac restarted 25 s after
+  systemd's services, twice). The lab's tracer script hooks the
+  watchdog's registers so that the guest cannot start it.
 
 ### The display coprocessor (DCP)
 

@@ -38,7 +38,12 @@ public:
 			uint32				UsedTables() const { return fUsed; }
 
 private:
-	static	const uint32		kPoolPages = 32;
+	// the kernel half's, the kernel lower half's and the user VMs' tables
+	static	const uint32		kPoolPages = 128;
+
+			bool				_IsUsed(uint32 index) const
+									{ return (fPoolUsed[index / 32]
+										& (1u << (index % 32))) != 0; }
 
 			area_id				fRegionArea;
 			uint8*				fRegion;
@@ -47,15 +52,23 @@ private:
 			area_id				fPoolArea;
 			uint8*				fPool;
 			phys_addr_t			fPoolPhysical;
-			uint32				fPoolUsed;		// a bit per page
+			uint32				fPoolUsed[kPoolPages / 32];	// a bit per page
 			uint32				fUsed;
 };
 
 
-/*!	Memory the firmware sees in the kernel half of the UAT: a range of GPU
-	addresses with one protection, filled from blocks of contiguous memory
-	that are mapped as they are needed. Nothing is ever given back (the
-	init data lives as long as the firmware).
+/*!	GPU memory of one kind: a range of GPU addresses with one protection,
+	filled from blocks of contiguous, 16 KiB aligned memory that are mapped
+	as they are needed (with a page of nothing between them). Objects are
+	cut from the blocks at a granule (0x80 for the firmware's structures)
+	and can be freed again. The firmware caches the "private" kinds: an
+	object freed there must not be handed out again before the firmware's
+	cache has been flushed (asahi alloc.rs, "garbage"), so such a heap keeps
+	freed objects on a garbage list until CollectGarbage().
+
+	Used for the kernel half (the firmware's structures) and for a user
+	VM's kernel-managed range (tiler heap, scenes). Blocks are given back
+	only by ReleaseAll(), when the address space goes.
 */
 class GpuHeap {
 public:
@@ -64,15 +77,26 @@ public:
 
 			void				Init(const char* name, UatPageTable* table,
 									uint64 start, uint64 end, uint64 prot,
-									size_t blockSize);
+									size_t blockSize, size_t granule = 0x80,
+									bool deferFree = false);
 
-	//!	Zeroed memory, aligned to 0x80 (or \a alignment).
+	//!	Zeroed memory, aligned to \a alignment (at least the granule).
 			status_t			Allocate(size_t size, void** _address,
 									uint64* _gpuAddress,
 									size_t alignment = 0x80);
+	//!	Frees (or, for a heap the firmware caches, puts on the garbage).
+			void				Free(uint64 gpuAddress, size_t size);
+	//!	Frees what was garbage: only after a firmware cache flush.
+			uint32				CollectGarbage();
+			uint32				GarbageCount() const { return fGarbageCount; }
+			size_t				GarbageBytes() const { return fGarbageBytes; }
+
+	//!	Unmaps and frees every block (the user VM goes; nothing in use).
+			void				ReleaseAll();
 
 			size_t				Used() const { return fUsed; }
 			size_t				Mapped() const { return fMapped; }
+			uint32				Objects() const { return fObjects; }
 			const char*			Name() const { return fName; }
 
 private:
@@ -81,10 +105,18 @@ private:
 				uint8*			address;
 				uint64			gpu_address;
 				size_t			size;
-				size_t			used;
+				uint32*			bitmap;		// a bit per granule in use
+				uint32			units;
+			};
+			struct Garbage {
+				uint64			gpu_address;
+				size_t			size;
 			};
 
-	static	const uint32		kMaxBlocks = 16;
+	static	const uint32		kMaxBlocks = 32;
+
+			status_t			_AddBlock(size_t size);
+			void				_Release(uint64 gpuAddress, size_t size);
 
 			const char*			fName;
 			UatPageTable*		fTable;
@@ -92,10 +124,17 @@ private:
 			uint64				fEnd;
 			uint64				fProt;
 			size_t				fBlockSize;
+			size_t				fGranule;
+			bool				fDeferFree;
 			Block				fBlocks[kMaxBlocks];
 			uint32				fBlockCount;
+			Garbage*			fGarbage;
+			uint32				fGarbageCount;
+			uint32				fGarbageCapacity;
+			size_t				fGarbageBytes;
 			size_t				fUsed;
 			size_t				fMapped;
+			uint32				fObjects;
 };
 
 

@@ -25,6 +25,10 @@ enum {
 	APPLE_AGX_ALLOCATION_TEST,
 		// apple_agx_allocation_test: the GPU's memory scheme under load
 		// (16 KiB aligned contiguous runs, one per buffer), nothing mapped
+	APPLE_AGX_REPLAY,
+		// apple_agx_replay: one render command of a capture (Mesa's
+		// buffers and asahi UAPI command buffer, agx_capture.h) run in a VM
+		// of its own, as often as asked; the kernel test of milestone 2
 };
 
 enum {
@@ -65,6 +69,74 @@ typedef struct apple_agx_allocation_test {
 	uint32	over_1ms;		// allocations that took 1 ms or more
 	uint32	largest;		// the largest size tried, bytes
 } apple_agx_allocation_test;
+
+
+
+/*!	A buffer of a replayed capture: its bytes before the render, and where
+	the driver copies them after the last run (when "result" is set).
+*/
+typedef struct apple_agx_replay_bo {
+	uint32		handle;
+	uint32		flags;			// DRM_ASAHI_GEM_*
+	uint64		size;			// a multiple of 16 KiB
+	const void*	data;
+	void*		result;
+} apple_agx_replay_bo;
+
+typedef struct apple_agx_replay_bind {
+	uint64		address;		// GPU virtual address
+	uint64		range;
+	uint64		offset;			// into the buffer
+	uint32		handle;
+	uint32		flags;			// DRM_ASAHI_BIND_READ, _WRITE
+} apple_agx_replay_bind;
+
+enum {
+	APPLE_AGX_REPLAY_FAULT = 0x1,
+		// a deliberate GPU fault: the vertex stream at an unmapped address
+	APPLE_AGX_REPLAY_DUMP = 0x2,
+		// the firmware structures of the first run into dump/dump_size
+	APPLE_AGX_REPLAY_DRY = 0x4,
+		// the structures are built (and dumped), nothing is submitted
+};
+
+typedef struct apple_agx_replay {
+	// in
+	uint64		kernel_start;	// the VM's range for the driver's objects
+	uint64		kernel_end;		// (drm_asahi_vm_create)
+	uint64		usc_exec_base;	// drm_asahi_queue_create
+	uint32		bo_count;
+	uint32		bind_count;
+	const apple_agx_replay_bo* bos;
+	const apple_agx_replay_bind* binds;
+	const void*	cmdbuf;			// asahi UAPI commands (asahi_drm_render.h)
+	uint32		cmdbuf_size;
+	uint32		iterations;
+	uint32		flags;
+	uint32		check_handle;	// the buffer hashed after every run
+	void*		dump;
+	uint32		dump_size;		// in: the buffer's, out: what was written
+	// out
+	uint32		completed;
+	uint32		failed;
+	uint32		hash_changes;	// runs whose check buffer differed from
+								// the first run's
+	uint32		first_hash;		// FNV-1a of the check buffer
+	uint32		vm_slot;
+	uint32		event_slots[2];	// vertex, fragment
+	uint32		stamps_before[2];
+	uint32		stamps_after[2];
+	uint64		total_us;
+	uint32		min_us;
+	uint32		max_us;
+	uint32		fault_count;
+	uint64		fault_info;		// the last fault's register
+	uint32		objects_before;	// the driver's GPU objects, before the VM
+	uint32		objects_after;	// and after it was torn down
+	uint32		tables_before;	// UAT table pages
+	uint32		tables_after;
+	char		error[128];
+} apple_agx_replay;
 
 
 #endif	// _APPLE_AGX_H
