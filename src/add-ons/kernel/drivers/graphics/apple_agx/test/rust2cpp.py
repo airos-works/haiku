@@ -33,6 +33,7 @@ CONSTS = {
 	"EVENT_SZ": 0x34,
 	"STATS_SZ::ver": 0x3c,
 	"IO_MAPPING_COUNT::ver": 0x19,
+	"MAX_ATTACHMENTS": 16,
 }
 
 
@@ -81,14 +82,18 @@ def split_generic(s):
 def map_type(t):
 	"""Returns (C++ base type, [array dims]) or None to drop the field."""
 	t = t.strip()
-	t = re.sub(r"^(super::|channels::|raw::|crate::fw::\w+::)+", "", t)
+	# a micro sequence operation's header is a u32 (microseq.rs, OpHeader)
+	if re.match(r"^(microseq::)?op::\w+$", t):
+		return "uint32", []
+	t = re.sub(r"^(super::|channels::|raw::|crate::fw::\w+::|fw::\w+::"
+		r"|\w+::raw::|workqueue::|event::|job::|buffer::|initdata::)+", "", t)
 	simple = {
 		"u8": "uint8", "u16": "uint16", "u32": "uint32", "u64": "uint64",
 		"i8": "int8", "i16": "int16", "i32": "int32", "i64": "int64",
 		"bool": "uint8", "F32": "agx_f32", "U32": "agx_u32",
 		"U64": "agx_u64", "AtomicU32": "uint32", "AtomicU64": "uint64",
 		"AtomicI32": "int32", "Stamp": "uint32", "FwStamp": "uint32",
-		"PipeType": "uint32",
+		"PipeType": "uint32", "CommandType": "uint32", "EventValue": "uint32",
 	}
 	if t in simple:
 		return simple[t], []

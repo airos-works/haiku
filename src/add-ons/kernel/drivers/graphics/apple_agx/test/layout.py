@@ -64,6 +64,46 @@ STRUCTS = {
 	"StatsMsg": "StatsMsg_PowerOn",
 }
 
+# The work submission's structures (fw/event.rs, job.rs, workqueue.rs,
+# buffer.rs, vertex.rs, fragment.rs, microseq.rs). m1n1's model of them has
+# not followed the firmware as the Rust driver has: it differs in sizes and
+# in places (RunVertex 1564 against 1544 bytes, RunFragment 2420 against
+# 2412, QueueInfo, the microsequence's ops). What Linux sends to this very
+# firmware decides: fwcompare.py compares the driver's structures with the
+# Linux driver's, traced on the Mac (LAB.md "The GPU"), and they matched.
+# The model's view is printed, not counted.
+WORK_STRUCTS = {
+	"LinkedListHead": "LinkedListHead",
+	"Notifier": "EventControl",
+	"JobMeta": "JobMeta",
+	"EncoderParams": "EncoderParams",
+	"TimestampPointers": "TimeStampPointers",
+	"Barrier": "WorkCommandBarrier",
+	"GpuContextData": "GPUContextData",
+	"RingState": "CommandQueuePointers",
+	"QueueInfo": "CommandQueueInfo",
+	"BufferBlockControl": "BufferManagerBlockControl",
+	"BufferCounter": "BufferManagerCounter",
+	"BufferStats": "BufferManagerMisc",
+	"BufferInfo": "BufferManagerInfo",
+	"Scene": "BufferThing",
+	"InitBuffer": "WorkCommandInitBM",
+	"TilingParameters": "TilingParameters",
+	"VertexJobParameters1": "StartTACmdStruct2",
+	"RunVertex": "WorkCommandTA",
+	"AuxFBInfo": "AuxFBInfo",
+	"FragmentJobParameters1": "Start3DStruct2",
+	"FragmentJobParameters2": "Start3DStruct1",
+	"FragmentJobParameters3": "Start3DStruct3",
+	"RunFragment": "WorkCommand3D",
+	"Attachment": "Attachment",
+	"TimestampOp": "TimestampCmd",
+	"StartVertex": "StartTACmd",
+	"FinalizeVertex": "FinalizeTACmd",
+	"StartFragment": "Start3DCmd",
+	"FinalizeFragment": "Finalize3DCmd",
+}
+
 # (header structure, header field) -> m1n1 field, where the names differ
 ALIASES = {
 	("InitData", "unk_buf"): "regionA_addr",
@@ -213,7 +253,10 @@ def check(source):
 	model, _ = model_layout(source)
 	header = compiled_layout(header_structs())
 	errors, checked, covered, named = [], 0, 0, 0
-	for struct, cls in STRUCTS.items():
+	strict = None
+	for struct, cls in list(STRUCTS.items()) + list(WORK_STRUCTS.items()):
+		if struct not in STRUCTS and strict is None:
+			strict = len(errors)
 		size, fields = header[struct]
 		msize, mfields = model[cls]
 		if size != msize and not (struct in LARGER and size > msize):
@@ -271,13 +314,18 @@ def check(source):
 				continue
 			errors.append("%s: nothing starts at %#x (m1n1's %s.%s, %d bytes)"
 				% (struct, moff, cls, mf, msz))
-	for e in errors:
+	for e in errors[:strict]:
 		print("MISMATCH", e)
+	if "-v" in sys.argv:
+		for e in errors[strict:]:
+			print("model differs:", e)
 	print("%d structures compared with m1n1's model: %d of its field offsets "
 		"found (%d inside arrays of the header), %d fields by name; %d "
-		"mismatches" % (len(STRUCTS), checked - len(errors), covered, named,
-			len(errors)))
-	return 1 if errors else 0
+		"mismatches; %d work submission structures, where the model differs "
+		"in %d places (the Linux trace decides there: fwcompare.py)"
+		% (len(STRUCTS), checked - len(errors), covered, named, strict,
+			len(WORK_STRUCTS), len(errors) - strict))
+	return 1 if strict else 0
 
 
 def offsets(source):
@@ -318,7 +366,7 @@ def offsets(source):
 
 
 def main():
-	if len(sys.argv) != 3:
+	if len(sys.argv) < 3:
 		print(__doc__)
 		return 2
 	command, source = sys.argv[1], sys.argv[2]

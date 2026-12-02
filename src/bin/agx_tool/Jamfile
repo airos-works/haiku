@@ -3,7 +3,8 @@ SubDir HAIKU_TOP src bin agx_tool ;
 UsePrivateHeaders graphics ;
 
 # The lab's tool for the Apple Silicon GPU driver (apple_agx): its report,
-# the init data's blobs saved for the host test, kicks, device control.
+# the init data's blobs saved for the host test, kicks, device control,
+# the kernel test that replays a render captured on Linux.
 Application <bin>agx_tool :
 	agx_tool.cpp
 ;
