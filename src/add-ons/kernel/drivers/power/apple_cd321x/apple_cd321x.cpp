@@ -48,8 +48,11 @@
 	wakes the thread, which reads and clears the events of every controller
 	and enables the pin again.
 
-	At its start the driver reports nothing: what is plugged in then was
-	there for the USB controller's own start. Afterwards it reports changes
+	At its start the driver reports what it finds once, marked as such
+	(USB_PORT_ROLE_INITIAL): what is plugged in then was there for the USB
+	controller's own start, which acts on it only if told to (its settings:
+	"apple_usb3_initial", to bring such a device up at SuperSpeed with the
+	plug's orientation known). Afterwards it reports changes
 	of the role (cd321x_port_role()): "host" for a new connection where
 	the port is the downstream facing one, "nothing" for a pulled plug,
 	"device" for anything else that is plugged in, which the USB controller
@@ -121,6 +124,7 @@ struct cd321x_device {
 	bool					data_status_valid;
 	cd321x_role				role;
 		// the last one told (or found at the start)
+	bool					initial_told;
 	uint64					saved_mask;
 	bool					mask_changed;
 	int32					read_errors;
@@ -311,6 +315,7 @@ struct cd321x_report {
 	char		name[32];
 	cd321x_role	role;
 	bool		flipped;
+	bool		initial;
 };
 
 struct cd321x_reports {
@@ -321,7 +326,7 @@ struct cd321x_reports {
 
 static void
 add_report(cd321x_reports* reports, cd321x_device* device, cd321x_role role,
-	bool flipped)
+	bool flipped, bool initial = false)
 {
 	if (device->usb_node < 0) {
 		TRACE("%s: no USB controller in the device tree\n", device->name);
@@ -334,6 +339,7 @@ add_report(cd321x_reports* reports, cd321x_device* device, cd321x_role role,
 	strlcpy(report.name, device->name, sizeof(report.name));
 	report.role = role;
 	report.flipped = flipped;
+	report.initial = initial;
 }
 
 
@@ -353,7 +359,8 @@ tell_usb_controller(const cd321x_report& report)
 		: report.role == CD321X_ROLE_DEVICE ? USB_PORT_ROLE_DEVICE
 		: USB_PORT_ROLE_NONE;
 	status = roleSwitch->set_role(report.usb_node, usbRole,
-		report.flipped ? USB_PORT_ROLE_FLIPPED : 0);
+		(report.flipped ? USB_PORT_ROLE_FLIPPED : 0)
+			| (report.initial ? USB_PORT_ROLE_INITIAL : 0));
 	put_module(USB_ROLE_SWITCH_MODULE_NAME);
 
 	// B_ENTRY_NOT_FOUND: the USB controller is not ours (the port a
@@ -515,6 +522,12 @@ cd321x_worker(void* data)
 		reports.count = 0;
 		for (cd321x_device* device = sDevices; device != NULL;
 				device = device->next) {
+			if (!device->initial_told) {
+				// what was found at the start, once
+				device->initial_told = true;
+				add_report(&reports, device, device->role,
+					(device->status & TPS_STATUS_PLUG_FLIPPED) != 0, true);
+			}
 			if (check_device(device, interrupted, &events, &reports) != B_OK
 				&& device->on_interrupt_line) {
 				lineClear = false;
