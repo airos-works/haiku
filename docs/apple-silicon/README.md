@@ -118,10 +118,12 @@ What the other arm64 images have and this one leaves out:
 
 - **Every GPU driver's user land and firmware** (`AIROS_CI_FIRMWARE`,
   `AIROS_CI_ADRENO`: the Mali and Adreno firmware, Turnip and zink for the
-  Adreno) and the ROCK 5's drivers and settings: no GPU of these Macs has a
-  driver. OpenGL is there and drawn by the CPU: libglvnd and the Mesa
-  library of the arm64 images, which falls back to its software rasterizer
-  where it finds no GPU (GLTeapot runs that way).
+  Adreno) and the ROCK 5's drivers and settings. OpenGL is there and
+  drawn by the CPU: libglvnd and the Mesa library of the arm64 images,
+  which falls back to its software rasterizer where it finds no GPU
+  (GLTeapot runs that way). The M1's GPU driver (`apple_agx`, off by
+  default) has its Mesa as a trial directory so far
+  (`tools/apple-silicon/mesa`, LAB.md "The GPU"), not in the image.
 - **The ROCK 5's hardware video decoder** inside the FFmpeg package, hidden
   by `/boot/system/settings/packages` as on the Raspberry Pi: video is
   decoded by the CPU.
@@ -169,7 +171,7 @@ there is in [STATUS.md](STATUS.md).
 | Panel size for the frame buffer (display scale) | `src/system/kernel/arch/arm64/arch_platform.cpp`, `src/add-ons/accelerants/framebuffer/` |
 | The always-on processor (AOP): a module shared by its services; the built-in microphones (its audio service and DMA) and the ambient light sensor | `src/add-ons/kernel/generic/apple_aop/` (`drivers/common/apple/apple_aop_module.h`); the drivers that publish them: `src/add-ons/kernel/drivers/audio/apple_aop/`, `.../drivers/sensor/apple_aop_als/` |
 | AFK rings and EPIC on RTKit endpoints | `src/add-ons/kernel/drivers/common/apple/apple_afk.cpp` |
-| GPU (AGX G13G, firmware 13.5): firmware start, init data, page tables, work submission (bring-up; off by default; a triangle from a kernel test, no interface for applications) | `src/add-ons/kernel/drivers/graphics/apple_agx/` (render: `agx_render.cpp`; host test: `test/run.sh`, `test/fwcompare.py`; `headers/private/graphics/apple_agx/`, `src/bin/agx_tool`; the Linux-side capture for its kernel test: `tools/apple-silicon/agx-capture`); a started coprocessor's RTKit: `apple_rtkit.cpp` (`BootStarted()`); reserved memory: `src/system/boot/platform/efi/dtb.cpp` (`dtb_get_apple_reserved_memory()`) |
+| GPU (AGX G13G, firmware 13.5): firmware start, init data, page tables, work submission, the asahi UAPI for Mesa (off by default; OpenGL ES off screen through a trial Mesa, nothing on screen yet) | `src/add-ons/kernel/drivers/graphics/apple_agx/` (render and compute: `agx_render.cpp`; the UAPI: `agx_uapi.cpp`; host test: `test/run.sh`, `test/fwcompare.py`; `headers/private/graphics/apple_agx/` (`apple_agx_haiku.h`, `asahi_drm.h`, `drm.h`), `src/bin/agx_tool`; the Linux-side capture for its kernel test: `tools/apple-silicon/agx-capture`); Mesa's asahi driver for air/OS and the GL test `agxgl`: `tools/apple-silicon/mesa/`; a started coprocessor's RTKit: `apple_rtkit.cpp` (`BootStarted()`); reserved memory: `src/system/boot/platform/efi/dtb.cpp` (`dtb_get_apple_reserved_memory()`) |
 | Backlight of the built-in panel (display coprocessor, IOMFB; off by default) | `src/add-ons/kernel/drivers/graphics/apple_dcp/`, `headers/private/graphics/common/panel_control.h`, `src/add-ons/accelerants/framebuffer/panel.cpp`; DARTs adopted from the boot loader: `apple_dart.cpp` (`AdoptStream()`) |
 | Built-in camera: the image signal processor (ISP), its firmware's channels and commands; frames as NV12 | `src/add-ons/kernel/drivers/video/apple_isp/` (`headers/private/drivers/apple_isp.h`; test: `src/bin/isp_grab`); DARTs sharing one table, scattered mappings: `apple_dart.cpp` (`MirrorStream()`, `MapPages()`); power domains switched off again: `apple_soc.cpp` (`apple_pmgr_power_off_index()`) |
 | The camera in the Media Kit ("Built-in camera") | `src/add-ons/media/media-add-ons/usb_webcam/addons/apple_isp/`, `CamRoster::AddPlatformCameras()` |
