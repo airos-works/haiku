@@ -74,7 +74,15 @@
 #else
 #define MALLOC_INITIAL_REGIONS	(MALLOC_PAGESIZE / sizeof(struct region_info))
 #endif
+#ifdef __HAIKU__
+/* How many freed regions of 1 to 8 pages each pool keeps for reuse, per size
+ * (half as many of 9 to 16 pages, and so on), and how many bigger ones. Their
+ * pages stay resident: with 64, a team that had freed its memory kept tens of
+ * MiB of it (#252). */
+#define MALLOC_DEFAULT_CACHE	8
+#else
 #define MALLOC_DEFAULT_CACHE	64
+#endif
 #define MALLOC_CHUNK_LISTS	4
 #define CHUNK_CHECK_LENGTH	32
 
@@ -115,6 +123,13 @@
 
 #define MMAPA(a,sz,f)	mmap((a), (sz), PROT_READ | PROT_WRITE, \
     MAP_ANON | MAP_PRIVATE | (f), -1, 0)
+
+#ifdef __HAIKU__
+/* memory that doesn't have to come zeroed */
+#define MMAP_UNZEROED(sz,f)	MMAP(sz, (f) | MALLOC_MAP_UNZEROED)
+#else
+#define MMAP_UNZEROED(sz,f)	MMAP(sz, f)
+#endif
 
 struct region_info {
 	void *p;		/* page; low bits used to mark chunks */
@@ -993,7 +1008,7 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 			return p;
 		}
 		if (psz <= 1) {
-			p = MMAP(cache->max * sz, d->mmap_flag);
+			p = MMAP_UNZEROED(cache->max * sz, d->mmap_flag);
 			if (p != MAP_FAILED) {
 				STATS_ADD(d->malloc_used, cache->max * sz);
 				cache->length = cache->max - 1;
@@ -1007,13 +1022,22 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 					mprotect(p, (cache->max - 1) * sz,
 					    PROT_NONE);
 				p = (char*)p + (cache->max - 1) * sz;
+#ifdef __HAIKU__
+				/* the pages weren't zeroed */
+				if (zero_fill)
+					memset(p, 0, sz);
+#else
 				/* zero fill not needed, freshly mmapped */
+#endif
 				return p;
 			}
 		}
 
 	}
-	p = MMAP(sz, d->mmap_flag);
+	if (zero_fill)
+		p = MMAP(sz, d->mmap_flag);
+	else
+		p = MMAP_UNZEROED(sz, d->mmap_flag);
 	if (p != MAP_FAILED)
 		STATS_ADD(d->malloc_used, sz);
 	/* zero fill not needed */

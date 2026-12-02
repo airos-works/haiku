@@ -99,6 +99,11 @@ mimmutable(void* address, size_t length)
 /* memory mapping */
 
 
+/* For memory whose content malloc.c doesn't rely on: the pages the page
+ * allocator gives out again aren't zeroed (and made resident) for nothing. */
+#define MALLOC_MAP_UNZEROED	(1 << 30)
+
+
 static void*
 malloc_mmap(void* address, size_t length, int protection, int flags, int fd, off_t offset)
 {
@@ -107,13 +112,14 @@ malloc_mmap(void* address, size_t length, int protection, int flags, int fd, off
 
 	length = (length + (B_PAGE_SIZE - 1)) & ~(B_PAGE_SIZE - 1);;
 
-	status = __allocate_pages(&address, length, flags, &cleared);
+	status = __allocate_pages(&address, length, flags & ~MALLOC_MAP_UNZEROED,
+		&cleared);
 	if (status != B_OK) {
 		__set_errno(status);
 		return MAP_FAILED;
 	}
 
-	if (!cleared)
+	if (!cleared && (flags & MALLOC_MAP_UNZEROED) == 0)
 		memset(address, 0, length);
 	return address;
 }
