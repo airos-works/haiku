@@ -127,15 +127,18 @@ amd_render_node()
 
 
 static enum AVPixelFormat
-choose_vaapi(AVCodecContext*, const enum AVPixelFormat* formats)
+choose_vaapi(AVCodecContext* context, const enum AVPixelFormat* formats)
 {
 	for (const enum AVPixelFormat* format = formats; *format != AV_PIX_FMT_NONE;
 			format++) {
 		if (*format == AV_PIX_FMT_VAAPI)
 			return *format;
 	}
-	// no hardware path for this stream: fail rather than decode in software,
-	// the caller has its own software decoder
+	// no hardware path for this stream (the driver has no profile for it):
+	// fail rather than decode in software, the caller has its own software
+	// decoder; the decoder says so at once (context->opaque)
+	if (context->opaque != NULL)
+		*(bool*)context->opaque = true;
 	return AV_PIX_FMT_NONE;
 }
 
@@ -212,6 +215,7 @@ private:
 			bool				fHaveImage;
 			bool				fHaveFrame;
 			int32				fErrors;	// in a row, see kMaxErrors
+			bool				fNoHardware;	// set by choose_vaapi()
 			HevcFrame			fPixels;
 };
 
@@ -242,7 +246,8 @@ VaDecoder::VaDecoder(VaCodec codec)
 	fDisplay(NULL),
 	fHaveImage(false),
 	fHaveFrame(false),
-	fErrors(0)
+	fErrors(0),
+	fNoHardware(false)
 {
 }
 
@@ -382,6 +387,14 @@ VaDecoder::Setup(media_format* input, const void* info, size_t size)
 	fContext->pkt_timebase = (AVRational){ 1, 1000000 };
 	fContext->hw_device_ctx = av_buffer_ref(fDevice);
 	fContext->get_format = choose_vaapi;
+	fNoHardware = false;
+	fContext->opaque = &fNoHardware;
+	// H.264 Baseline (not Constrained Baseline) has no VA-API profile on
+	// Intel's iHD: its streams almost never use what only Baseline has (FMO,
+	// ASO, redundant slices), and decode as Constrained Baseline or Main, as
+	// mpv and the web browsers decode them
+	if (kCodecs[fCodec].codecID == AV_CODEC_ID_H264)
+		fContext->hwaccel_flags |= AV_HWACCEL_FLAG_ALLOW_PROFILE_MISMATCH;
 	fContext->thread_count = 1;
 	if (avcodec_open2(fContext, codec, NULL) < 0)
 		return _Fail(B_ERROR, "cannot open the decoder");
@@ -487,6 +500,8 @@ VaDecoder::_Receive()
 		return B_OK;
 	}
 	if (result < 0) {
+		if (fNoHardware)
+			return _Fail(B_NOT_SUPPORTED, "the GPU does not decode this stream");
 		if (++fErrors > kMaxErrors)
 			return _Fail(B_ERROR, "decoding failed");
 		return B_OK;
@@ -1020,6 +1035,8 @@ VaDecoder::Decode(void* buffer, int64* count, media_header* header,
 		fPacket->pts = input.start_time;
 		fPacket->dts = AV_NOPTS_VALUE;
 		int result = avcodec_send_packet(fContext, fPacket);
+		if (fNoHardware)
+			return _Fail(B_NOT_SUPPORTED, "the GPU does not decode this stream");
 		if (result < 0 && result != AVERROR(EAGAIN)
 			&& ++fErrors > kMaxErrors) {
 			return _Fail(B_BAD_DATA, "the decoder refused a packet");
