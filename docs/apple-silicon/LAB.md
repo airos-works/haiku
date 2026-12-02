@@ -679,7 +679,8 @@ alone`. That is the tether rule seen working.
 
 **3. Hot plug** (someone at the Mac): `APPLE_LAB_USB_HOTPLUG = 1 ;` (or the
 `xhci` settings file with `apple_hotplug true`), started from the SSD so
-that the stick's port is free.
+that the stick's port is free. (In a start from memory xhci reads only the
+boot archive's settings: `APPLE_LAB_XHCI_SETTINGS`, "USB 3" below.)
 
 	tools/lab.sh alog 'xhci|apple_cd321x|usb hub|usb_disk'
 	tools/lab.sh ash 'listusb'
@@ -751,9 +752,114 @@ Hot plug:
     (10 s at most; a controller with a device left is not reset). Nothing
     of the controller is touched. If a root port went on reporting a device
     that is gone, the hub would try to set it up again and again.
-13. **The role at boot is not asked for**: the port controller's driver
-    starts after the USB controllers, and says nothing of what it finds
-    then.
+13. **The role at boot** is reported once when the port controller's
+    driver starts (`USB_PORT_ROLE_INITIAL`, since 2026-12-02; seen on the
+    Mac for both ports): the USB controller only notes it (the role, the
+    orientation) unless `apple_usb3_initial` asks it to start over for
+    SuperSpeed.
+
+## USB 3 (SuperSpeed)
+
+SuperSpeed needs the port's Type-C PHY (`drivers/common/apple/
+apple_atcphy.cpp`, compiled into xhci) set up for the plug's orientation,
+the DWC3 core held in reset meanwhile, and the core's PIPE interface
+switched from the "dummy PHY" to the USB 3 lane afterwards
+(`apple_port_start()` in `xhci_fdt.cpp`). Only for the ports the `xhci`
+settings name; every other port is set up as before (USB 2):
+
+	apple_usb3 usb@502280000        # node names; never the tether's
+	apple_usb3_orientation flipped  # auto (default) | normal | flipped
+	apple_usb3_initial false        # auto: act on the port controller's
+	                                # report at its start (not for the
+	                                # controller of the boot volume)
+	apple_usb3_trace false          # every PHY register written
+
+The orientation: given, or (`auto`) from the port controller's driver
+(`apple_cd321x`, needs `APPLE_LAB_I2C` and `APPLE_LAB_TYPEC`), which
+reports it with every new plug and, since 2026-12-02, once at its start.
+With `auto` and nothing reported yet the port stays a USB 2 port.
+
+**Where the settings have to be.** In a start from memory (`lab.sh run`,
+`lab.sh native`) xhci is a module of the boot archive, and the loader reads
+driver settings from the archive, not from the system it mounts: a lab file
+named by `APPLE_LAB_XHCI_SETTINGS` in the build directory's
+`UserBuildConfig` goes into the archive and the image (the lab's is
+`state/usb3/xhci.settings`). Rebuild the archive after changing it.
+
+	# build-hw/UserBuildConfig: APPLE_LAB_XHCI_SETTINGS = .../state/usb3/xhci.settings ;
+	jam -q -j20 haiku_loader.efi airos-apple-boot-archive
+	LAB_BUILD=/mnt/HaikuWork/m1imac/build-hw tools/lab.sh run
+	tools/lab.sh log 'xhci: usb@502|SuperSpeed|usb hub'
+	tools/lab.sh sh 'listusb -v /dev/bus/usb/0/1 | head -12'
+	tools/lab.sh sh 'dd if=/dev/disk/usb/0/0/raw of=/dev/null bs=1M count=500'
+
+Pass: `Type-C PHY phy@503000000, calibration lists (...): 11 10 91 68 68 4 4`
+(m1n1 copies them into the tree; without them: "USB 2 only"), `USB 3: power
+0x1b/0x3, misc 0x5; pipe mux 0x8 ...`, `lane mode 0x252, crossbar 0x111`
+(flipped; not flipped: 0x489, 0x110, misc 0x1), `SuperSpeed port 2: a device
+connected after N ms (port status 0x21203)`, `usb hub 2: port 1: new device
+connected`, the stick at "USB Version 3.0" with "Max Endpoint 0 Packet .. 9".
+Under the hypervisor the stick is `/dev/bus/usb/0/1`; natively the tether's
+controller is bus 0 and the stick `/dev/bus/usb/1/1` (its disk is still
+`/dev/disk/usb/0/0`).
+
+**What was seen (2026-12-02, back-left port, the lab's AV adapter, plug
+flipped):**
+
+| | air/OS, high speed | air/OS, SuperSpeed (guest) | air/OS, SuperSpeed (native) | Linux |
+| --- | --- | --- | --- | --- |
+| 500 MiB from block 0 | 30.1 MB/s | 69.7 MB/s | 70.4 MB/s | 138 MB/s (`iflag=direct`) |
+| 500 MiB from 1000 MiB | 30.0 MB/s | 80.3 MB/s | 81.9 MB/s | 138 MB/s |
+
+The SHA-256 of 300 MiB from 2000 MiB is the same at high speed, at
+SuperSpeed, natively and as a guest. The 2.4 GHz receiver (25a7:fa61,
+`usb_hid`) and the AV adapter's Billboard device stay behind the adapter's
+USB 2 hub on the USB 2 root port. Forced to the wrong orientation the link
+does not train ("Inactive"), the attach waits 1.5 s, and the stick comes up
+at high speed behind the hub (the hub warm resets the dead SuperSpeed port
+every 10 to 20 s afterwards). With `auto` the port stays at USB 2 and the
+log has `port controller found "host" (plug flipped) at its start`.
+
+**How the sequence was checked.** Linux was traced bringing up this port:
+Fedora as a guest of m1n1's hypervisor, which is a bundle without the EFI
+application (U-Boot then starts the GRUB of the EFI system partition m1n1
+names, and GRUB its default, Fedora):
+
+	tools/lab.sh bundle --var "chosen.asahi,efi-system-partition=cd3ca640-1ca5-4577-b9ac-4dbc4bab5bec"
+	tools/lab.sh boot -m m1n1/proxyclient/hv/trace_atc.py   # traces atc-phy1, usb-drd1
+	tools/lab.sh fed 'lsusb -t'                             # Fedora answers as usual
+	tools/lab.sh hv break; tools/lab.sh hv cmd "__import__('builtins').exec(open('/home/airos/m1/tools/atc_snapshot.py').read(), globals())"; tools/lab.sh hv cmd cont
+
+(`tools/pi/atc_snapshot.py` prints the registers that matter; `lab.sh sync`
+copies it.) The trace and the snapshot are in `state/usb3/`
+(`linux-atc-trace.log`, Linux' driver starts at its line 739;
+`linux-snapshot.txt`). The host test replays air/OS' sequence with the
+Mac's lists and compares it with the trace:
+
+	src/add-ons/kernel/drivers/common/apple/test/run.sh \
+		state/ref/fedora-7.2.12.dtb m1n1 state/usb3/linux-atc-trace.log 739
+
+157 writes each, in the same order; what differs and why is in
+`test/expected-diff.txt`. Fedora's `/dev/mem` is no way to read these
+registers: `IO_STRICT_DEVMEM` keeps a driver's registers from it.
+
+### Not yet run, and how
+
+1. **SuperSpeed by hot plug** (someone at the Mac; `apple_usb3
+   usb@502280000`, `apple_usb3_orientation auto`, `apple_hotplug true`,
+   started so that the stick is not the boot volume: natively from the SSD
+   with an image of this build). Pull the stick, plug it in the other way
+   round, again the first way: each time `new connection as host (plug
+   flipped)` or without, the PHY lines (`USB 3: ... lane mode 0x252` or
+   `0x489`), `SuperSpeed lane set up`, and the stick at USB 3.0 in
+   `listusb -v`. Then a USB 2 device alone, a USB 3 hub, the stick pulled
+   during a `dd`.
+2. **The start-up upgrade** (`apple_usb3_initial true`, `auto`, the stick
+   not the boot volume): `port controller found "host" (plug flipped) at
+   its start: the controller starts over for SuperSpeed`, then as above.
+3. **Nothing plugged in after an unplug**: the PHY stays in USB 3 mode with
+   nothing attached until the next plug (as the plan's first version has
+   it); Linux powers it down. Watch `tools/lab.sh watts`.
 
 ## CPU frequency scaling
 

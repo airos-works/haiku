@@ -32,6 +32,9 @@ enum {
 
 // the plug is in upside down (matters to the SuperSpeed lanes only)
 #define USB_PORT_ROLE_FLIPPED	0x1
+// what the port controller's driver found at its start, told once: not a
+// change (the USB controller has already seen what is plugged in)
+#define USB_PORT_ROLE_INITIAL	0x2
 
 struct usb_role_switch_module_info {
 	module_info	info;

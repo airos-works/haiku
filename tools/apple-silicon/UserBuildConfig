@@ -206,7 +206,16 @@ rule UserBuildConfigRulePreImage
 			AddFilesToHaikuImage home config settings kernel drivers
 				: $(audioSettings) : apple_audio ;
 		}
-		if $(APPLE_LAB_USB_HOTPLUG) = 1 {
+		# A lab's own "xhci" settings (SuperSpeed on a port: apple_usb3 ...,
+		# docs/apple-silicon/LAB.md), outside the tree: in the image and in
+		# the boot archive (AppleBootImage), whose loader reads the settings
+		# of the archive's drivers. It takes the place of the next one.
+		if $(APPLE_LAB_XHCI_SETTINGS) {
+			local xhciSettings = <apple-lab>$(APPLE_LAB_XHCI_SETTINGS:BS) ;
+			SEARCH on $(xhciSettings) = $(APPLE_LAB_XHCI_SETTINGS:D) ;
+			AddFilesToHaikuImage home config settings kernel drivers
+				: $(xhciSettings) : xhci ;
+		} else if $(APPLE_LAB_USB_HOTPLUG) = 1 {
 			local hotplugSettings = <apple-lab>xhci-hotplug.settings ;
 			SEARCH on $(hotplugSettings)
 				= [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;

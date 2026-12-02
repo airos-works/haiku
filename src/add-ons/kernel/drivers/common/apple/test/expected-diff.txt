@@ -1,0 +1,23 @@
+# How the PHY's writes differ from Linux' on the lab's M1 iMac (atc.c, traced
+# under m1n1's hypervisor on 2026-12-02, back-left port, plug flipped), as
+# diff prints them: "<" Linux, ">" ours. Lines starting with # are notes.
+#
+# The USB 2 PHY's USBCTL: Linux writes 4 (isolation); the tracer shows bit 8,
+# which the register sets by itself.
+< W usb2phy 0x0 0x104
+> W usb2phy 0x0 0x4
+# SLEEP_CTRL and CFG0: the hardware sets status bits (16, 17; 23, 24) in
+# answer to each override, which the next read-modify-write carries along.
+< W core 0x1b0 0x155500ff
+< W core 0x1b0 0x15570cff
+> W core 0x1b0 0x155400ff
+> W core 0x1b0 0x15540cff
+< W core 0x8 0x10803fef
+< W core 0x8 0x11833fef
+> W core 0x8 0x10003fef
+> W core 0x8 0x10033fef
+# The USB 2 PHY is told "host" before the DWC3 core's reset is released (the
+# order the reference documents); Linux did it last at its first plug, when
+# the hardware had cleared bits 23 and 24 of the register meanwhile.
+> W usb2phy 0x8 0x1c1700f
+< W usb2phy 0x8 0x41700f
