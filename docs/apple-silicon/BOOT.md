@@ -143,6 +143,49 @@ the lab `write_first_block` / `write_last_block` with the partition's blocks.
 
 ## Things that were not obvious
 
+- **SuperSpeed is the Type-C PHY's, and the boot loaders leave it off.** The
+  kernel finds the PHY's core block powered down and clamped (power control
+  0x4), the DWC3 core's PIPE interface on the "dummy PHY" (mux 0x22) and
+  only the USB 2 side running (m1n1's `usb_phy_bringup()`): a USB 3 stick
+  works, at high speed. The DWC3 core's reset is a register of the PHY
+  (`resets = <&phy>` in the core's node: the pipehandler's `AON_GEN`), not
+  the power manager's.
+- **Linux on this Mac, traced** (Fedora as a guest of m1n1's hypervisor with
+  `proxyclient/hv/trace_atc.py`): the port controller had entered
+  DisplayPort alternate mode for the lab's USB-C AV adapter (Data Status
+  0x573, bit 8), so Linux set the PHY up as "USB 3 + DisplayPort", plug
+  flipped: USB 3 on lane 1, the crossbar 0x11 with the lane swap. Plain USB 3
+  is the same lane set up without the AUX channel, which is what air/OS
+  does. The three Apple registers behind the DWC3 core's (0xcd38, 0xcd3c,
+  0xcd40) were written with 0x0f800f80, 0x0fc00fc0 and timers 0x14/0x0a/0x10:
+  known from our own hardware that way, not only from a GPL file.
+- The adapter passes the SuperSpeed lanes straight to its USB-A socket and
+  has a USB 2 hub (Genesys 05e3:0608) for the rest: at high speed the stick
+  is behind that hub, at SuperSpeed directly on the root port's USB 3 half.
+- The hardware sets status bits of the PHY's `CFG0` and `SLEEP_CTRL` in
+  answer to each power override, which the next read-modify-write carries
+  along; the USB 2 PHY's `USBCTL` shows bit 8 by itself.
+- **A SuperSpeed boot stick lost the race for the boot volume.** The search
+  for it takes what the first scan finds, and the first scan found only the
+  internal SSD's air/OS partition: its driver is quicker than a SuperSpeed
+  link plus the hub's next look (a second). Read-only there (no `apple_nvme`
+  settings in the archive), that partition needs `write_overlay`, which the
+  archive lacks: "could not mount boot device!". At high speed the stick
+  had always been first. The attach now waits for the SuperSpeed link (it
+  trains within the hub's first look) and explores again.
+- **The archive's drivers see the archive's settings.** The loader reads
+  driver settings from its boot volume, which for a start from memory is
+  the boot archive: xhci (a boot module from the archive) never sees
+  `/boot/home/config/settings/kernel/drivers/xhci` of the system it mounts.
+  `APPLE_LAB_XHCI_SETTINGS` puts a lab's file into both.
+- With the plug's orientation wrong the SuperSpeed link fails training
+  ("Inactive") and the device falls back to high speed; the hub then warm
+  resets the dead port every 10 to 20 seconds.
+- At SuperSpeed the stick reads 70 to 82 MB/s, natively and as a guest of
+  the hypervisor alike, where Linux reads 138 MB/s: the DWC3's DMA is not
+  coherent, and the xHCI driver passes such a controller's data through
+  uncached bounce buffers that the CPU copies afterwards.
+
 - **Bluetooth: no reset of its function alone.** Wi-Fi (01:00.0) and
   Bluetooth (01:00.1) are one chip. Linux' Bluetooth driver resets its
   function (FLR) at probe and works, because the Wi-Fi driver attaches right
