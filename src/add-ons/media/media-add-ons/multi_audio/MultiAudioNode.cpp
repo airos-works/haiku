@@ -1079,13 +1079,23 @@ MultiAudioNode::Disconnect(const media_source& what,
 	// Make sure that our connection is the one being disconnected
 	if (where == channel->fOutput.destination
 		&& what == channel->fOutput.source) {
-		BAutolock locker(fBufferLock);
-			// the output thread may be filling one of the group's buffers
-		channel->fOutput.destination = media_destination::null;
-		channel->fOutput.format = channel->fPreferredFormat;
-		delete channel->fBufferGroup;
-		channel->fBufferGroup = NULL;
-		fActiveOutputs--;
+		{
+			BAutolock locker(fBufferLock);
+				// the output thread may be filling one of the group's buffers
+			channel->fOutput.destination = media_destination::null;
+			channel->fOutput.format = channel->fPreferredFormat;
+			delete channel->fBufferGroup;
+			channel->fBufferGroup = NULL;
+			fActiveOutputs--;
+		}
+		// A device that only records has nothing to play and is nobody's
+		// time source: with its last consumer gone, the thread stops and
+		// the device with it (built-in microphones stay powered otherwise).
+		// The next connection starts it again.
+		if (fActiveOutputs == 0
+			&& fDevice->Description().output_channel_count == 0) {
+			_StopOutputThread();
+		}
 	} else {
 		fprintf(stderr, "\tDisconnect() called with wrong source/destination ("
 			"%" B_PRId32 "/%" B_PRId32 "), ours is (%" B_PRId32 "/%" B_PRId32
