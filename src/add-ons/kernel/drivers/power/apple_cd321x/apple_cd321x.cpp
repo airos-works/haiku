@@ -627,13 +627,15 @@ set_up_interrupt(cd321x_device* device)
 static bool
 load_settings()
 {
+	// On by default since 2026-12-02 (the M1 iMac: plugs and unplugs both
+	// ways round, with someone at the Mac), reading the ports' status once
+	// a second: the interrupt has not been tried on hardware. Without a
+	// settings file these are the defaults (a NULL handle gives them).
 	void* settings = load_driver_settings(CD321X_SETTINGS);
-	if (settings == NULL)
-		return false;
-	bool enabled = get_driver_boolean_parameter(settings, "enable", false,
-		false);
+	bool enabled = get_driver_boolean_parameter(settings, "enable", true,
+		true);
 	sTrace = get_driver_boolean_parameter(settings, "trace", false, true);
-	sUseInterrupt = get_driver_boolean_parameter(settings, "interrupt", true,
+	sUseInterrupt = get_driver_boolean_parameter(settings, "interrupt", false,
 		true);
 	const char* value = get_driver_parameter(settings, "poll_interval", "1000",
 		"1000");
