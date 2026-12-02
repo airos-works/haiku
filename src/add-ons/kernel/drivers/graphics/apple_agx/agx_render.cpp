@@ -2,21 +2,27 @@
  * Copyright 2026, air/OS. All rights reserved.
  * Distributed under the terms of the MIT License.
  *
- * Work submission for the M1's GPU (milestone 2 of the lab's plan,
+ * Work submission for the M1's GPU (milestones 2 and 3 of the lab's plan,
  * state/agx-gpu-plan.md): event slots and stamps, a user VM in a TTB slot,
- * work queues, the tiler heap, and the vertex and fragment commands of one
- * render. A kernel test drives it (APPLE_AGX_REPLAY): it replays a render
+ * work queues, the tiler heap (grown from its statistics), the vertex and
+ * fragment commands of a render and the compute command, with the explicit
+ * barriers between them. Mesa drives it through the asahi UAPI
+ * (agx_uapi.cpp); a kernel test too (APPLE_AGX_REPLAY): it replays a render
  * command Mesa built on Linux on this Mac (agx_tool replay, a capture of
  * tools/apple-silicon/agx-capture) in a VM of its own and gives back what
  * the GPU wrote.
  *
  * The firmware commands are built as the Asahi Linux driver builds them
- * for a G13 with firmware 13.5 (queue/render.rs, workqueue.rs, buffer.rs,
- * event.rs, mmu.rs, gpu.rs of github.com/AsahiLinux/linux commit
+ * for a G13 with firmware 13.5 (queue/render.rs, queue/compute.rs,
+ * workqueue.rs, buffer.rs, event.rs, mmu.rs, gpu.rs of
+ * github.com/AsahiLinux/linux commit
  * 201be96df565, "GPL-2.0-only OR MIT", used under the MIT license;
  * Copyright The Asahi Linux Contributors; the notice is in agx_fw_13_5.h),
- * checked byte for byte against what that driver sent for the same render
- * (m1n1's hypervisor tracer over Fedora on this Mac, LAB.md "The GPU").
+ * the render's checked byte for byte against what that driver sent for the
+ * same render (m1n1's hypervisor tracer over Fedora on this Mac, LAB.md
+ * "The GPU"); the compute command's structures checked against m1n1's
+ * model's offsets (agx_fw_13_5.h), and the pixels of renders that need it
+ * against Fedora's.
  */
 
 
@@ -52,12 +58,19 @@ static const uint32 kOpStartVertex = 0x22;
 static const uint32 kOpFinalizeVertex = 0x23;
 static const uint32 kOpStartFragment = 0x24;
 static const uint32 kOpFinalizeFragment = 0x25;
+static const uint32 kOpStartCompute = 0x29;
+static const uint32 kOpFinalizeCompute = 0x2a;
 static const uint32 kPipeVertexBit = 1 << 0;
 static const uint32 kPipeFragmentBit = 1 << 8;
+static const uint32 kPipeComputeBit = 1 << 15;
+
+// hw/t8103.rs
+static const uint32 kComputePreempt1Size = 0x7f80;
 
 // workqueue.rs, CommandType
 static const uint32 kCommandRunVertex = 0;
 static const uint32 kCommandRunFragment = 1;
+static const uint32 kCommandRunCompute = 3;
 static const uint32 kCommandBarrier = 4;
 static const uint32 kCommandInitBuffer = 6;
 
@@ -523,6 +536,11 @@ AppleAGX::_CreateWorkQueue(AgxRenderQueue& queue, AgxWorkQueue& wq,
 	info.priority.p3 = kPriorities[priority].d;
 	info.priority.p4 = kPriorities[priority].e;
 	info.priority.p5 = kPriorities[priority].f;
+	if (pipeType == AGX_PIPE_COMPUTE) {
+		// workqueue.rs: compute preemption off ("until we fix it")
+		info.priority.p0 = 0;
+		info.priority.p5 = 1;
+	}
 	info.unk_4c = -1;
 	info.uuid = queue.id;
 	info.unk_54 = -1;
@@ -610,13 +628,13 @@ AppleAGX::_CreateTilerBuffer(AgxVm& vm, AgxTilerBuffer& buffer)
 }
 
 
-//!	buffer.rs, ensure_blocks(): only while no scene uses the heap
+//!	buffer.rs, ensure_blocks()
 status_t
 AppleAGX::_EnsureTvbBlocks(AgxVm& vm, AgxTilerBuffer& buffer, uint32 count)
 {
 	if (count <= buffer.block_count)
 		return B_OK;
-	if (count > AGX_TVB_MAX_BLOCKS)
+	if (count > AGX_TVB_MAX_BLOCKS || count > buffer.max_blocks)
 		return B_NO_MEMORY;
 	uint32* pageList = as<uint32>(buffer.page_list);
 	uint32* blockList = as<uint32>(buffer.block_list);
@@ -673,7 +691,7 @@ AppleAGX::_CreateRenderQueue(AgxRenderQueue& queue, AgxVm& vm,
 	queue.vm = &vm;
 	queue.id = ++fNextQueueId;
 	queue.usc_exec_base = uscExecBase;
-	queue.vtx.event_slot = queue.frag.event_slot = -1;
+	queue.vtx.event_slot = queue.frag.event_slot = queue.comp.event_slot = -1;
 	queue.buffer.slot = -1;
 
 	// queue/mod.rs, Queue::new()
@@ -714,6 +732,8 @@ AppleAGX::_CreateRenderQueue(AgxRenderQueue& queue, AgxVm& vm,
 	status = _CreateWorkQueue(queue, queue.vtx, AGX_PIPE_VERTEX, 2);
 	if (status == B_OK)
 		status = _CreateWorkQueue(queue, queue.frag, AGX_PIPE_FRAGMENT, 2);
+	if (status == B_OK)
+		status = _CreateWorkQueue(queue, queue.comp, AGX_PIPE_COMPUTE, 2);
 	memory_sync();
 	return status;
 }
@@ -730,12 +750,115 @@ AppleAGX::_DestroyRenderQueue(AgxRenderQueue& queue)
 	}
 	_DestroyWorkQueue(queue.vtx);
 	_DestroyWorkQueue(queue.frag);
+	_DestroyWorkQueue(queue.comp);
 	if (queue.vm != NULL)
 		_DestroyTilerBuffer(*queue.vm, queue.buffer);
 	_Free(queue.context);
 	_Free(queue.notifier);
 	_Free(queue.threshold);
 	_Free(queue.notifier_list);
+}
+
+
+/*!	buffer.rs, auto_grow(): the most pages a scene took since the last
+	look, from the heap's statistics; the heap grows to three times that
+	when it has less than twice. Returns whether it grew (the firmware then
+	needs the descriptor again).
+*/
+bool
+AppleAGX::_AutoGrowTvb(AgxVm& vm, AgxTilerBuffer& buffer)
+{
+	BufferStats& stats = *as<BufferStats>(buffer.stats);
+	uint32 used = load(&stats.max_pages);
+	store(&stats.reset, (uint32)1);
+	uint32 limit = min_c((uint32)AGX_TVB_MAX_BLOCKS,
+		load(&as<BufferInfo>(buffer.info)->max_pages_nomemless) / 4);
+	uint32 need = min_c((used * 2 + 3) / 4, limit);
+	uint32 want = min_c((used * 3 + 3) / 4, limit);
+	if (need <= buffer.block_count)
+		return false;
+	if (_EnsureTvbBlocks(vm, buffer, want) != B_OK)
+		return false;
+	fTvbGrows++;
+	if (fTrace) {
+		TRACE_ALWAYS("tiler heap of buffer slot %" B_PRId32 " grown to %"
+			B_PRIu32 " blocks (%" B_PRIu32 " pages used)\n", buffer.slot,
+			buffer.block_count, used);
+	}
+	return true;
+}
+
+
+/*!	gpu.rs, ack_grow(), for the firmware's "grow TVB" event (only seen
+	with a synchronous growth the renders here do not ask for): ten blocks
+	more, then the acknowledgment.
+*/
+void
+AppleAGX::_GrowTvbNow(uint32 vmSlot, uint32 bufferSlot, uint32 counter)
+{
+	for (AgxFile* file = fFiles; file != NULL; file = file->next) {
+		for (uint32 i = 0; i < file->queue_count; i++) {
+			AgxUserQueue* queue = file->queues[i];
+			if (queue == NULL || queue->rq->buffer.slot != (int32)bufferSlot)
+				continue;
+			AgxTilerBuffer& buffer = queue->rq->buffer;
+			_EnsureTvbBlocks(queue->vm->vm,
+				buffer, min_c(buffer.block_count + 10,
+					(uint32)AGX_TVB_MAX_BLOCKS));
+		}
+	}
+	DeviceControlGrowTVBAck ack = {};
+	ack.unk_4 = 1;
+	ack.buffer_slot = bufferSlot;
+	ack.vm_slot = vmSlot;
+	ack.counter = counter;
+	set(ack.halt_count, load(&fFwStatus->flags.halt_count));
+	_SendDeviceControl(AGX_DC_GROW_TVB_ACK, &ack, sizeof(ack), NULL);
+}
+
+
+//!	Free entries of a work queue's ring (workqueue.rs, free_space()).
+uint32
+AppleAGX::_RingFree(const AgxWorkQueue& wq)
+{
+	uint32 used = (wq.wptr + wq.size - wq.freed_wptr) % wq.size;
+	return wq.size - 1 - used;
+}
+
+
+//!	Whether both stamps of a render have reached their values.
+bool
+AppleAGX::_RenderDone(const AgxRenderQueue& queue, uint32 vtxValue,
+	uint32 fragValue)
+{
+	return event_delta(_Stamp(queue.vtx.event_slot), vtxValue) >= 0
+		&& event_delta(_Stamp(queue.frag.event_slot), fragValue) >= 0;
+}
+
+
+bool
+AppleAGX::_StampReached(const AgxWorkQueue& wq, uint32 value)
+{
+	return event_delta(_Stamp(wq.event_slot), value) >= 0;
+}
+
+
+/*!	workqueue.rs, signal(): the firmware is done with the rings up to
+	these positions; one submission fewer for its power management.
+*/
+void
+AppleAGX::_RetireRender(AgxRenderQueue& queue, uint32 vtxWptr,
+	uint32 fragWptr)
+{
+	RingState& vtxState = *as<RingState>(queue.vtx.state);
+	RingState& fragState = *as<RingState>(queue.frag.state);
+	queue.vtx.freed_wptr = vtxWptr;
+	queue.frag.freed_wptr = fragWptr;
+	store(&vtxState.cpu_freeptr, vtxWptr);
+	store(&fragState.cpu_freeptr, fragWptr);
+	store(&fGlobals->pending_submissions,
+		load(&fGlobals->pending_submissions) - 1);
+	memory_sync();
 }
 
 
@@ -849,11 +972,16 @@ status_t
 AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 	const drm_asahi_attachment* vertexAttachments, uint32 vertexAttachmentCount,
 	const drm_asahi_attachment* fragmentAttachments,
-	uint32 fragmentAttachmentCount, AgxRenderJob& job, bool submit)
+	uint32 fragmentAttachmentCount, AgxRenderJob& job, bool submit,
+	const AgxWait* waits, uint32 waitCount)
 {
 	memset(&job, 0, sizeof(job));
 	AgxVm& vm = *queue.vm;
 	AgxTilerBuffer& buffer = queue.buffer;
+
+	// room for three items in each ring (barrier, descriptor, command)
+	if (_RingFree(queue.vtx) < 4 || _RingFree(queue.frag) < 2 || waitCount > 2)
+		return B_WOULD_BLOCK;
 
 	if ((cmd.flags & ~(DRM_ASAHI_RENDER_VERTEX_SCRATCH
 			| DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES
@@ -875,9 +1003,12 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 	status_t status = get_tiling_params(cmd, tile);
 	if (status != B_OK)
 		return status;
+	bool grown = buffer.bound && submit && _AutoGrowTvb(vm, buffer);
+	uint32 blocksBefore = buffer.block_count;
 	status = _EnsureTvbBlocks(vm, buffer, tile.min_tvb_blocks);
 	if (status != B_OK)
 		return status;
+	grown |= buffer.block_count != blocksBefore;
 
 #define OBJECT(heap, size, name) \
 	do { \
@@ -907,7 +1038,14 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 	const uint32 preempt1 = 0x540, preempt2 = 0x280, preempt3 = 0x20;
 	USER_OBJECT(vm.ualloc, preempt1 + preempt2 + preempt3, preemptBuffer);
 	if (buffer.tpc.cpu == NULL || buffer.tpc.size < tile.tpc_size) {
-		_Free(buffer.tpc);
+		// a render still in flight may use the old one: it goes with
+		// this job
+		if (buffer.tpc.cpu != NULL) {
+			if (job.object_count == AGX_MAX_JOB_OBJECTS)
+				return B_NO_MEMORY;
+			job.objects[job.object_count++] = buffer.tpc;
+			memset(&buffer.tpc, 0, sizeof(buffer.tpc));
+		}
 		status = _Allocate(vm.ualloc_priv, ROUNDUP(tile.tpc_size,
 			(uint32)AGX_UAT_PAGE_SIZE), buffer.tpc, AGX_TVB_PAGE_SIZE);
 		if (status != B_OK)
@@ -919,7 +1057,7 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 		set(s.user_buffer, userBuffer.gpu);
 		set(s.stats, buffer.stats.gpu);
 	}
-	bool rebind = !buffer.bound;
+	bool rebind = !buffer.bound || grown;
 	USER_OBJECT(vm.ualloc, 0x8000, auxFb);
 	job.scene = scene;
 
@@ -953,6 +1091,22 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 		b.stamp_self = fragValue;
 	}
 	job.barrier = barrier;
+
+	// queue/mod.rs: explicit barriers before the vertex part (Mesa's
+	// vdm_barrier and cdm_barrier: earlier fragment or compute work)
+	GpuObject vertexBarriers[2] = {};
+	for (uint32 i = 0; i < waitCount; i++) {
+		OBJECT(fPrivate, sizeof(Barrier), vertexBarriers[i]);
+		Barrier& b = *as<Barrier>(vertexBarriers[i]);
+		b.tag = kCommandBarrier;
+		set(b.wait_stamp, waits[i].fw_stamp);
+		b.wait_value = waits[i].value;
+		b.wait_slot = waits[i].slot;
+		b.stamp_self = vtxValue;
+		b.uuid = 0xffffbbbb;
+		b.external_barrier = 0;
+		b.internal_barrier_type = 1;
+	}
 
 	GpuObject timestamps;
 	OBJECT(fShared, sizeof(RenderTimestamps), timestamps);
@@ -1327,27 +1481,25 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 	// the commands into the rings, the fragment queue's first
 	struct {
 		AgxWorkQueue* wq;
-		uint64 items[2];
+		uint64 items[4];
 		uint32 count;
 	} submissions[2] = {
 		{ &queue.frag, { barrier.gpu, fragment.gpu }, 2 },
-		{ &queue.vtx, { initBuffer.gpu, vertex.gpu }, 2 },
+		{ &queue.vtx, {}, 0 },
 	};
-	if (!rebind) {
-		submissions[1].items[0] = vertex.gpu;
-		submissions[1].count = 1;
-	}
+	for (uint32 i = 0; i < waitCount; i++)
+		submissions[1].items[submissions[1].count++] = vertexBarriers[i].gpu;
+	if (rebind)
+		submissions[1].items[submissions[1].count++] = initBuffer.gpu;
+	submissions[1].items[submissions[1].count++] = vertex.gpu;
 	memory_sync();
 	for (int i = 0; i < 2; i++) {
 		AgxWorkQueue& wq = *submissions[i].wq;
 		uint64* ring = as<uint64>(wq.ring);
 		RingState& state = *as<RingState>(wq.state);
 		for (uint32 c = 0; c < submissions[i].count; c++) {
-			uint32 next = (wq.wptr + 1) % wq.size;
-			if (next == load(&state.gpu_doneptr))
-				return B_BUSY;
 			ring[wq.wptr] = submissions[i].items[c];
-			wq.wptr = next;
+			wq.wptr = (wq.wptr + 1) % wq.size;
 		}
 		memory_sync();
 		store(&state.cpu_wptr, wq.wptr);
@@ -1368,6 +1520,220 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 		if (status != B_OK)
 			return status;
 	}
+
+	// submitted: the next render's stamps follow these
+	queue.vtx.event_value = vtxValue;
+	queue.frag.event_value = fragValue;
+	queue.vtx.event_seq++;
+	queue.frag.event_seq++;
+	job.vtx_wptr = queue.vtx.wptr;
+	job.frag_wptr = queue.frag.wptr;
+	return B_OK;
+}
+
+
+/*!	queue/compute.rs, submit_compute(), for a G13 with firmware 13.5, no
+	user time stamps: the compute command and its micro sequence (start,
+	wait for the compute pipe, finalize, retire the stamp) after the
+	explicit barriers, on the compute work queue.
+*/
+status_t
+AppleAGX::_SubmitCompute(AgxRenderQueue& queue,
+	const drm_asahi_cmd_compute& cmd, const drm_asahi_attachment* attachments,
+	uint32 attachmentCount, AgxRenderJob& job, const AgxWait* waits,
+	uint32 waitCount)
+{
+	memset(&job, 0, sizeof(job));
+	job.compute = true;
+	AgxVm& vm = *queue.vm;
+	if (cmd.flags != 0 || attachmentCount > AGX_MAX_ATTACHMENTS
+		|| waitCount > 2 || cmd.ts.start.handle != 0
+		|| cmd.ts.end.handle != 0)
+		return B_BAD_VALUE;
+	if (_RingFree(queue.comp) < 3)
+		return B_WOULD_BLOCK;
+
+	status_t status;
+#define OBJECT(heap, size, name, alignment) \
+	do { \
+		if (job.object_count == AGX_MAX_JOB_OBJECTS) \
+			return B_NO_MEMORY; \
+		status = _Allocate(heap, size, job.objects[job.object_count], \
+			alignment); \
+		if (status != B_OK) \
+			return status; \
+		name = job.objects[job.object_count++]; \
+	} while (false)
+
+	// the preemption buffer, in the user VM
+	const uint32 preempt2 = kComputePreempt1Size;
+	const uint32 preempt3 = preempt2 + 8;
+	const uint32 preempt4 = preempt3 + 8;
+	const uint32 preempt5 = preempt4 + 8;
+	const uint32 preemptSize = preempt5 + 8;
+	GpuObject preempt, timestamps;
+	OBJECT(vm.ualloc, preemptSize, preempt, AGX_TVB_PAGE_SIZE);
+	OBJECT(fShared, sizeof(JobTimestamps), timestamps, 0x80);
+
+	status = _BindVm(vm);
+	if (status != B_OK)
+		return status;
+	uint32 vmSlot = vm.slot;
+
+	uint32 slot = queue.comp.event_slot;
+	uint32 value = queue.comp.event_value + 0x100;
+	uint64 fwStamp = fFwStamps.gpu + slot * sizeof(uint32);
+	uint64 stamp = fStamps.gpu + slot * sizeof(uint32);
+	uint64 notifierBuffer = queue.notifier.gpu + offsetof(Notifier, state)
+		+ offsetof(NotifierState, unk_buf);
+	uint64 count = queue.counter++;
+	job.comp_value = value;
+
+	GpuObject barriers[2] = {};
+	for (uint32 i = 0; i < waitCount; i++) {
+		OBJECT(fPrivate, sizeof(Barrier), barriers[i], 0x80);
+		Barrier& b = *as<Barrier>(barriers[i]);
+		b.tag = kCommandBarrier;
+		set(b.wait_stamp, waits[i].fw_stamp);
+		b.wait_value = waits[i].value;
+		b.wait_slot = waits[i].slot;
+		b.stamp_self = value;
+		b.uuid = 0xffffbbbb;
+		b.external_barrier = 0;
+		b.internal_barrier_type = 1;
+	}
+
+	GpuObject run, sequence;
+	OBJECT(fGpuRO, sizeof(RunCompute), run, 0x80);
+	const size_t sequenceSize = sizeof(StartCompute) + sizeof(uint32)
+		+ sizeof(FinalizeCompute) + sizeof(uint32);
+	OBJECT(fPrivate, sequenceSize, sequence, 0x80);
+#undef OBJECT
+	uint64 r = run.gpu;
+	{
+		uint8* ops = (uint8*)sequence.cpu;
+		StartCompute& start = *(StartCompute*)ops;
+		start.header = kOpStartCompute;
+		set(start.unk_pointer, r + offsetof(RunCompute, unk_pointee));
+		set(start.job_params1, r + offsetof(RunCompute, job_params1));
+		set(start.stats, fStatsCompGpu);
+		set(start.work_queue, queue.comp.info.gpu);
+		start.vm_slot = vmSlot;
+		start.unk_28 = 1;
+		start.event_generation = queue.id;
+		set(start.event_seq, queue.comp.event_seq);
+		set(start.job_params2, r + offsetof(RunCompute, job_params2));
+		build_attachments(start.attachments, attachments, attachmentCount);
+		set(start.unk_flag, r + offsetof(RunCompute, unk_flag));
+		set(start.counter, count);
+		set(start.notifier_buf, notifierBuffer);
+		size_t offset = sizeof(StartCompute);
+
+		*(uint32*)(ops + offset) = kOpWaitForIdle | (kPipeComputeBit << 8);
+		offset += sizeof(uint32);
+
+		FinalizeCompute& finalize = *(FinalizeCompute*)(ops + offset);
+		finalize.header = kOpFinalizeCompute;
+		set(finalize.stats, fStatsCompGpu);
+		set(finalize.work_queue, queue.comp.info.gpu);
+		finalize.vm_slot = vmSlot;
+		set(finalize.job_params2, r + offsetof(RunCompute, job_params2));
+		set(finalize.fw_stamp, fwStamp);
+		finalize.stamp_value = value;
+		finalize.restart_branch_offset = -(int32)offset;
+		finalize.has_attachments = attachmentCount > 0;
+		set(finalize.unk_flag, r + offsetof(RunCompute, unk_flag));
+		offset += sizeof(FinalizeCompute);
+
+		*(uint32*)(ops + offset) = kOpRetireStamp;
+	}
+	{
+		RunCompute& c = *as<RunCompute>(run);
+		c.tag = kCommandRunCompute;
+		set(c.counter, count);
+		c.vm_slot = vmSlot;
+		set(c.notifier, queue.notifier.gpu);
+
+		ComputeJobParameters1& p1 = c.job_params1;
+		set(p1.preempt_buf1, preempt.gpu);
+		set(p1.cdm_ctrl_stream_base, cmd.cdm_ctrl_stream_base);
+		set(p1.preempt_buf2, preempt.gpu + preempt2);
+		set(p1.preempt_buf3, preempt.gpu + preempt3);
+		set(p1.preempt_buf4, preempt.gpu + preempt4);
+		set(p1.preempt_buf5, preempt.gpu + preempt5);
+		set(p1.usc_exec_base_cp, queue.usc_exec_base);
+		set(p1.unk_38, 0x8c60);
+		p1.helper_program = cmd.helper.binary;
+		set(p1.helper_arg, cmd.helper.data);
+		p1.helper_cfg = cmd.helper.cfg;
+		p1.unk_58 = 1;
+
+		set(c.microsequence, sequence.gpu);
+		c.microsequence_size = sequenceSize;
+
+		ComputeJobParameters2& p2 = c.job_params2;
+		set(p2.preempt_buf1, preempt.gpu);
+		set(p2.cdm_ctrl_stream_end, cmd.cdm_ctrl_stream_end);
+
+		c.encoder_params.unk_mask = 0xffffffff;
+		set(c.encoder_params.sampler_array, cmd.sampler_heap);
+		c.encoder_params.sampler_count = cmd.sampler_count;
+		c.encoder_params.sampler_max = cmd.sampler_count + 1;
+
+		set(c.meta.stamp, stamp);
+		set(c.meta.fw_stamp, fwStamp);
+		c.meta.stamp_value = value;
+		c.meta.stamp_slot = slot;
+		c.meta.flush_stamps = 1;
+		c.meta.event_seq = queue.comp.event_seq;
+		set(c.timestamp_pointers.start_addr, timestamps.gpu
+			+ offsetof(JobTimestamps, start));
+		set(c.timestamp_pointers.end_addr, timestamps.gpu
+			+ offsetof(JobTimestamps, end));
+		c.client_sequence = queue.id & 0xff;
+	}
+
+	// queue/mod.rs: one notification; gpu.rs, start_op()
+	uint64* threshold = as<uint64>(queue.threshold);
+	store(threshold, load(threshold) + 1);
+	store(&fGlobals->pending_submissions,
+		load(&fGlobals->pending_submissions) + 1);
+	memory_sync();
+	status = _Doorbell(kMessageTxDoorbell | kDoorbellKick);
+	if (status != B_OK)
+		return status;
+
+	AgxWorkQueue& wq = queue.comp;
+	uint64* ring = as<uint64>(wq.ring);
+	RingState& state = *as<RingState>(wq.state);
+	for (uint32 i = 0; i < waitCount; i++) {
+		ring[wq.wptr] = barriers[i].gpu;
+		wq.wptr = (wq.wptr + 1) % wq.size;
+	}
+	ring[wq.wptr] = run.gpu;
+	wq.wptr = (wq.wptr + 1) % wq.size;
+	memory_sync();
+	store(&state.cpu_wptr, wq.wptr);
+
+	PipeMsg message = {};
+	message.pipe_type = wq.pipe_type;
+	set(message.work_queue, wq.info.gpu);
+	message.wptr = wq.wptr;
+	message.event_slot = wq.event_slot;
+	message.is_new = wq.is_new;
+	status = _ChannelSend(fPipes[wq.pipe_type][wq.priority], &message,
+		sizeof(message));
+	if (status != B_OK)
+		return status;
+	wq.is_new = false;
+	status = _Doorbell(kMessageTxDoorbell | kDoorbellPipe | wq.pipe_type
+		| ((uint64)wq.priority << 2));
+	if (status != B_OK)
+		return status;
+
+	wq.event_value = value;
+	wq.event_seq++;
+	job.comp_wptr = wq.wptr;
 	return B_OK;
 }
 
@@ -1380,10 +1746,7 @@ AppleAGX::_WaitRender(AgxRenderQueue& queue, AgxRenderJob& job,
 	uint32 faults = fFaults;
 	status_t status = B_OK;
 	while (true) {
-		uint32 vtx = _Stamp(queue.vtx.event_slot);
-		uint32 frag = _Stamp(queue.frag.event_slot);
-		if (event_delta(vtx, job.vtx_value) >= 0
-			&& event_delta(frag, job.frag_value) >= 0)
+		if (_RenderDone(queue, job.vtx_value, job.frag_value))
 			break;
 		if (fRTKit.HasCrashed() || fState == STATE_CRASHED) {
 			status = B_DEV_NOT_READY;
@@ -1402,17 +1765,7 @@ AppleAGX::_WaitRender(AgxRenderQueue& queue, AgxRenderJob& job,
 		status = B_IO_ERROR;
 
 	// what the work queues have done (workqueue.rs, signal())
-	RingState& vtxState = *as<RingState>(queue.vtx.state);
-	RingState& fragState = *as<RingState>(queue.frag.state);
-	store(&vtxState.cpu_freeptr, queue.vtx.wptr);
-	store(&fragState.cpu_freeptr, queue.frag.wptr);
-	queue.vtx.event_value = job.vtx_value;
-	queue.frag.event_value = job.frag_value;
-	queue.vtx.event_seq++;
-	queue.frag.event_seq++;
-	store(&fGlobals->pending_submissions,
-		load(&fGlobals->pending_submissions) - 1);
-	memory_sync();
+	_RetireRender(queue, job.vtx_wptr, job.frag_wptr);
 	return status;
 }
 

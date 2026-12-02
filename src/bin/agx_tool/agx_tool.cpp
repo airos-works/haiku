@@ -30,7 +30,7 @@
 
 #include <apple_agx/agx_capture.h>
 #include <apple_agx/apple_agx.h>
-#include <apple_agx/asahi_drm_render.h>
+#include <apple_agx/asahi_drm.h>
 
 
 static const char* kDevice = "/dev/graphics/apple_agx/0";
