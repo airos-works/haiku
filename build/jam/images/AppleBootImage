@@ -58,6 +58,18 @@ if $(netDrivers) {
 AddFilesToContainer $(container) : system
 	: <revisioned>kernel_$(TARGET_ARCH) ;
 
+# The loader reads the drivers' settings from its boot volume, which for a
+# start from memory is this archive: a driver in it (xhci) sees no settings
+# of the system it mounts later. A lab gives the USB controllers theirs
+# with APPLE_LAB_XHCI_SETTINGS (a file outside the tree; the lab image gets
+# it too, tools/apple-silicon/UserBuildConfig).
+if $(APPLE_LAB_XHCI_SETTINGS) {
+	local xhciSettings = <apple-boot>$(APPLE_LAB_XHCI_SETTINGS:BS) ;
+	SEARCH on $(xhciSettings) = $(APPLE_LAB_XHCI_SETTINGS:D) ;
+	AddFilesToContainer $(container) : home config settings kernel drivers
+		: $(xhciSettings) : xhci ;
+}
+
 AddBootModuleSymlinksToContainer $(container) :
 	$(busManagers) $(pciBusses) $(usbBusses) $(fileSystems) $(generic)
 	$(partitioningSystems) $(diskDrivers) $(scsiDrivers) $(netDrivers)

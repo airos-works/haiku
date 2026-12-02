@@ -28,6 +28,7 @@
 #include <usb_role_switch.h>
 #include <util/AutoLock.h>
 
+#include "apple_atcphy_fdt.h"
 #include "apple_soc.h"
 #endif
 
@@ -136,6 +137,18 @@ extern usb_for_controller_interface* gUSB;
 #define DWC3_GUSB3PIPECTL_SUSPHY	(1u << 17)
 #define DWC3_GUSB3PIPECTL_PHYSOFTRST (1u << 31)
 #define DWC3_GLOBALS_MAPPED			0xc300
+// Apple's registers behind a DWC3 core's ("dwc3-apple" in the device tree).
+// Without them USB 3 devices sometimes do not work (Linux); the values are
+// what Linux wrote on the lab's M1 iMac (traced, 2026-12-02).
+#define APPLE_DWC3_CIO_LFPS_OFFSET			0xcd38
+#define  APPLE_DWC3_CIO_LFPS_OFFSET_VALUE	0x0f800f80
+#define APPLE_DWC3_CIO_BW_NGT_OFFSET		0xcd3c
+#define  APPLE_DWC3_CIO_BW_NGT_OFFSET_VALUE	0x0fc00fc0
+#define APPLE_DWC3_CIO_LINK_TIMER			0xcd40
+#define  APPLE_DWC3_CIO_LINK_TIMER_MASK		0x00ffffff
+#define  APPLE_DWC3_CIO_LINK_TIMER_VALUE	0x00140a10
+	// pending hot plug timer 0x14, PM LC timer 0x0a, PM entry timer 0x10
+#define APPLE_DWC3_MAPPED					0xd000
 
 struct xhci_fdt_info {
 	device_node* node;
@@ -574,11 +587,11 @@ dwc3_prepare_host(phys_addr_t base, size_t size, const char* name,
 */
 static status_t
 apple_dwc3_core_set_up(phys_addr_t base, const char* name,
-	bool* _brokenPortDisable)
+	bool* _brokenPortDisable, bool usb3 = false)
 {
 	void* address;
 	area_id area = map_physical_memory("DWC3 globals (xhci)", base,
-		DWC3_GLOBALS_MAPPED, B_ANY_KERNEL_ADDRESS,
+		usb3 ? APPLE_DWC3_MAPPED : DWC3_GLOBALS_MAPPED, B_ANY_KERNEL_ADDRESS,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &address);
 	if (area < 0)
 		return area;
@@ -612,8 +625,25 @@ apple_dwc3_core_set_up(phys_addr_t base, const char* name,
 		| DWC3_GCTL_DISSCRAMBLE);
 	control |= DWC3_GCTL_PRTCAPDIR_HOST;
 	registers[DWC3_GCTL / 4] = control;
-	registers[DWC3_GUSB2PHYCFG0 / 4] &= ~(DWC3_GUSB2PHYCFG_SUSPHY
-		| DWC3_GUSB2PHYCFG_ENBLSLPM);
+	if (usb3) {
+		// Apple's settings behind the core's, then both PHY interfaces
+		// may suspend: the PIPE mux is switched only with them so (Linux
+		// runs USB 2 devices this way too)
+		registers[APPLE_DWC3_CIO_LFPS_OFFSET / 4]
+			= APPLE_DWC3_CIO_LFPS_OFFSET_VALUE;
+		registers[APPLE_DWC3_CIO_BW_NGT_OFFSET / 4]
+			= APPLE_DWC3_CIO_BW_NGT_OFFSET_VALUE;
+		registers[APPLE_DWC3_CIO_LINK_TIMER / 4]
+			= (registers[APPLE_DWC3_CIO_LINK_TIMER / 4]
+				& ~APPLE_DWC3_CIO_LINK_TIMER_MASK)
+			| APPLE_DWC3_CIO_LINK_TIMER_VALUE;
+		registers[DWC3_GUSB3PIPECTL0 / 4] |= DWC3_GUSB3PIPECTL_SUSPHY;
+		registers[DWC3_GUSB2PHYCFG0 / 4] |= DWC3_GUSB2PHYCFG_SUSPHY
+			| DWC3_GUSB2PHYCFG_ENBLSLPM;
+	} else {
+		registers[DWC3_GUSB2PHYCFG0 / 4] &= ~(DWC3_GUSB2PHYCFG_SUSPHY
+			| DWC3_GUSB2PHYCFG_ENBLSLPM);
+	}
 	snooze(1000);
 
 	if (_brokenPortDisable != NULL)
@@ -632,11 +662,11 @@ apple_dwc3_core_set_up(phys_addr_t base, const char* name,
 	port's Type-C PHY, and U-Boot ran the core as a host, but switched its
 	power domain off again when it left. So: power for the core and its two
 	DARTs, the DARTs in bypass (they can, and the core takes 64 bit
-	addresses), then the reset and host mode set up of U-Boot's xhci-dwc3.
+	addresses). The reset and host mode set up (U-Boot's xhci-dwc3's)
+	follow in apple_port_start().
 */
 static status_t
-apple_dwc3_power_up(phys_addr_t base, const char* name,
-	bool* _brokenPortDisable)
+apple_dwc3_power_up(phys_addr_t base, const char* name)
 {
 	int node = apple_fdt_node_at("apple,t8103-dwc3", base);
 	if (node < 0)
@@ -645,10 +675,7 @@ apple_dwc3_power_up(phys_addr_t base, const char* name,
 	status_t status = apple_pmgr_power_on(node, name);
 	if (status == B_OK)
 		status = apple_dart_bypass(node, name);
-	if (status != B_OK)
-		return status;
-
-	return apple_dwc3_core_set_up(base, name, _brokenPortDisable);
+	return status;
 }
 
 
@@ -678,6 +705,26 @@ apple_dwc3_power_up(phys_addr_t base, const char* name,
 	as before: devices that are there when the controller is attached.
 	A port that the port controller reports as a device's (a host on the
 	other end, such as the lab's tether) is never touched.
+
+	SuperSpeed needs the port's Type-C PHY (apple_atcphy.h) set up for the
+	plug's orientation, the DWC3 core's PIPE interface switched to it, and
+	the core reset and set up in between, in an order that may not change
+	(Linux' dwc3-apple and atc drivers describe it; checked against a trace
+	of Linux on the lab's Mac). Off unless the "xhci" settings name the
+	port's controller:
+
+		apple_usb3 usb@502280000		# node names, or "false"
+		# the plug's orientation: from the port controller (auto), or
+		# given, for a port whose device is there at boot
+		apple_usb3_orientation auto		# normal | flipped
+		# with "auto": a device found at boot is brought up at SuperSpeed
+		# when the port controller's driver reports it (the controller
+		# starts over: not for the controller of the boot volume)
+		apple_usb3_initial false
+		apple_usb3_trace false			# every PHY register written
+
+	A port without the setting, or whose PHY has no calibration lists in
+	the device tree (m1n1 copies them), stays as it was: USB 2.
 */
 struct apple_usb_port {
 	int			node;
@@ -691,11 +738,40 @@ struct apple_usb_port {
 	bool		reported;
 	bool		busy;
 		// a role switch is at work on the controller
+
+	apple_atcphy* atcphy;
+		// SuperSpeed asked for (apple_usb3) and possible; NULL: USB 2
+	int32		orientation;
+		// -1: from the port controller, 0 normal, 1 flipped
+	bool		flipped_known;
+	bool		flipped;
+		// as the port controller last reported it
+	bool		usb3_initial;
+	bool		usb3_up;
 };
 
 static apple_usb_port sApplePorts[4];
 static mutex sApplePortsLock = MUTEX_INITIALIZER("apple usb ports");
 static bool sApplePortsInitialized;
+
+
+/*!	Whether \a list (the "apple_usb3" setting: node names separated by
+	spaces or commas) names \a name.
+*/
+static bool
+apple_name_listed(const char* list, const char* name)
+{
+	size_t length = strlen(name);
+	while (list != NULL && *list != '\0') {
+		while (*list == ' ' || *list == ',')
+			list++;
+		size_t wordLength = strcspn(list, " ,");
+		if (wordLength == length && strncmp(list, name, length) == 0)
+			return true;
+		list += wordLength;
+	}
+	return false;
+}
 
 
 static int32
@@ -711,7 +787,34 @@ apple_port_add(phys_addr_t base, const char* name)
 	const char* reset = get_driver_parameter(settings, "apple_hotplug_reset",
 		"core", "core");
 	bool resetCore = strcmp(reset, "xhci") != 0;
+	bool usb3 = name != NULL && apple_name_listed(
+		get_driver_parameter(settings, "apple_usb3", "", ""), name);
+	const char* orientationName = get_driver_parameter(settings,
+		"apple_usb3_orientation", "auto", "auto");
+	int32 orientation = strcmp(orientationName, "normal") == 0 ? 0
+		: strcmp(orientationName, "flipped") == 0 ? 1 : -1;
+	bool usb3Initial = get_driver_boolean_parameter(settings,
+		"apple_usb3_initial", false, true);
+	bool usb3Trace = get_driver_boolean_parameter(settings,
+		"apple_usb3_trace", false, true);
 	unload_driver_settings(settings);
+
+	apple_atcphy* atcphy = NULL;
+	if (usb3) {
+		atcphy = apple_atcphy_create(node, name, usb3Trace);
+		AppleAtcPhy* phy = apple_atcphy_get(atcphy);
+		if (phy != NULL && !phy->HasTunables()) {
+			apple_atcphy_delete(atcphy);
+			atcphy = NULL;
+		}
+		dprintf("xhci: %s: SuperSpeed %s\n", name, atcphy == NULL
+			? "not possible: USB 2 only"
+			: orientation == 0 ? "with the plug's orientation given: normal"
+			: orientation == 1 ? "with the plug's orientation given: flipped"
+			: usb3Initial ? "once the port controller reports the plug, also "
+				"for a device there at boot"
+			: "once the port controller reports a new plug");
+	}
 
 	MutexLocker locker(sApplePortsLock);
 	if (!sApplePortsInitialized) {
@@ -732,6 +835,12 @@ apple_port_add(phys_addr_t base, const char* name)
 		port.role = USB_PORT_ROLE_NONE;
 		port.reported = false;
 		port.busy = false;
+		port.atcphy = atcphy;
+		port.orientation = orientation;
+		port.flipped_known = false;
+		port.flipped = false;
+		port.usb3_initial = usb3Initial;
+		port.usb3_up = false;
 		dprintf("xhci: %s: new connections %s\n", port.name, !hotplug
 			? "are not acted on (apple_hotplug in the xhci settings)"
 			: resetCore ? "reset the DWC3 core and the xHCI"
@@ -742,13 +851,162 @@ apple_port_add(phys_addr_t base, const char* name)
 }
 
 
+/*!	The port's controller through its reset and into host mode, with its
+	Type-C PHY if SuperSpeed was asked for: at the controller's attach
+	(\a boot), and for every new connection (the xHCI is halted then).
+	Without a PHY this is the core's reset and set up alone, as before. With
+	one, the PHY is set up for USB 3 if the plug's orientation is known (the
+	settings' or the port controller's), the core reset and set up in
+	between, and the PIPE interface switched over; if any of that fails,
+	the port is left a USB 2 port (the PHY off, the PIPE interface on the
+	dummy PHY), which is what it was before.
+*/
+static status_t
+apple_port_start(apple_usb_port* port, bool boot, bool* _brokenPortDisable)
+{
+	AppleAtcPhy* phy = apple_atcphy_get(port->atcphy);
+	if (phy == NULL) {
+		return apple_dwc3_core_set_up(port->base, port->name,
+			_brokenPortDisable);
+	}
+
+	bool usb3 = port->orientation >= 0 || port->flipped_known;
+	bool flipped = port->orientation >= 0 ? port->orientation == 1
+		: port->flipped;
+
+	if (boot) {
+		// as the boot loaders left it; then everything into a known state
+		phy->Dump("found");
+		phy->Reset();
+	}
+
+	// down: the core held in reset (the PIPE interface back on the dummy
+	// PHY, the USB 2 PHY off), the PHY off
+	phy->ControllerReset(true);
+	if (phy->Mode() != ATCPHY_MODE_OFF)
+		phy->Configure(ATCPHY_MODE_OFF, false);
+	port->usb3_up = false;
+
+	// up
+	if (usb3) {
+		status_t status = phy->Configure(ATCPHY_MODE_USB3, flipped);
+		if (status != B_OK) {
+			dprintf("xhci: %s: the Type-C PHY did not come up for USB 3: "
+				"%s; USB 2 only\n", port->name, strerror(status));
+			phy->Configure(ATCPHY_MODE_OFF, false);
+			usb3 = false;
+		}
+	}
+	if (!usb3)
+		phy->PowerUSB2();
+	phy->SetUSB2Host(true);
+	phy->ControllerReset(false);
+
+	status_t status = apple_dwc3_core_set_up(port->base, port->name,
+		_brokenPortDisable, usb3);
+	if (status != B_OK)
+		return status;
+
+	if (usb3) {
+		status = phy->SetPipe(true);
+		if (status != B_OK) {
+			dprintf("xhci: %s: the PIPE interface did not switch to the "
+				"Type-C PHY: %s; USB 2 only\n", port->name, strerror(status));
+			phy->SetPipe(false);
+			usb3 = false;
+		}
+	}
+	port->usb3_up = usb3;
+	phy->Dump(usb3 ? "USB 3" : "USB 2");
+	dprintf("xhci: %s: %s\n", port->name, usb3
+		? (flipped ? "SuperSpeed lane set up, plug flipped"
+			: "SuperSpeed lane set up, plug not flipped")
+		: "USB 2 only (the plug's orientation is not known yet)");
+	return B_OK;
+}
+
+
+/*!	Waits until the SuperSpeed root ports of the controller at \a base
+	have trained their links (a device connected) or have stayed empty for
+	a while. A device that is there at boot is then found by the explore
+	that follows, which the search for the boot volume waits for: at USB 2
+	it is there at once, a SuperSpeed link takes some hundred milliseconds
+	longer (and the internal SSD's driver is quicker than that).
+	Returns whether a SuperSpeed device is connected.
+*/
+static bool
+apple_wait_for_superspeed(phys_addr_t base, const char* name)
+{
+	void* address;
+	area_id area = map_physical_memory("xhci superspeed ports", base,
+		B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA, &address);
+	if (area < 0)
+		return false;
+	volatile uint32* registers = (volatile uint32*)address;
+
+	// the ports of the USB 3 protocol: the "supported protocol" capability
+	// with major revision 3
+	uint32 capLength = registers[0] & 0xff;
+	uint32 offset = (registers[0x10 / 4] >> 16) << 2;
+	uint32 first = 0, count = 0;
+	for (int32 i = 0; offset != 0 && offset + 12 <= B_PAGE_SIZE && i < 32;
+			i++) {
+		uint32 header = registers[offset / 4];
+		if ((header & 0xff) == 2 && (header >> 24) == 3) {
+			uint32 ports = registers[offset / 4 + 2];
+			first = ports & 0xff;
+			count = (ports >> 8) & 0xff;
+			break;
+		}
+		uint32 next = (header >> 8) & 0xff;
+		offset = next != 0 ? offset + next * 4 : 0;
+	}
+	if (first == 0 || count == 0
+		|| capLength + 0x400 + 0x10 * (first - 1 + count) > B_PAGE_SIZE) {
+		delete_area(area);
+		return false;
+	}
+
+	// a link is trained within some hundred milliseconds (the port in
+	// Polling meanwhile); one that is not training after a while has
+	// nothing on it, or nothing it can reach
+	const bigtime_t kQuiet = 300000;
+	const bigtime_t kLimit = 1500000;
+	bigtime_t start = system_time();
+	bool connected = false;
+	uint32 portStatus = 0;
+	while (true) {
+		bool busy = false;
+		for (uint32 i = first - 1; i < first - 1 + count; i++) {
+			portStatus = registers[(capLength + 0x400 + 0x10 * i) / 4];
+			// (Inactive: training failed, as with the plug's orientation
+			// wrong; the hub warm resets such a port now and then)
+			if ((portStatus & PS_CCS) != 0)
+				connected = true;
+			else if ((portStatus & PS_PLS_MASK) == PS_XDEV_POLLING)
+				busy = true;
+		}
+		bigtime_t waited = system_time() - start;
+		if (connected || waited >= kLimit || (!busy && waited >= kQuiet))
+			break;
+		snooze(10000);
+	}
+	dprintf("xhci: %s: SuperSpeed port%s %" B_PRIu32 ": %s after %" B_PRIdBIGTIME
+		" ms (port status %#" B_PRIx32 ")\n", name, count > 1 ? "s from" : "",
+		first, connected ? "a device connected" : "nothing connected",
+		(system_time() - start) / 1000, portStatus);
+	delete_area(area);
+	return connected;
+}
+
+
 static status_t
 apple_port_set_up(void* cookie)
 {
 	apple_usb_port* port = (apple_usb_port*)cookie;
-	if (!port->reset_core)
+	if (port->atcphy == NULL && !port->reset_core)
 		return B_OK;
-	return apple_dwc3_core_set_up(port->base, port->name, NULL);
+	return apple_port_start(port, false, NULL);
 }
 
 
@@ -775,7 +1033,26 @@ apple_role_switch_set_role(uint32 fdtNode, uint32 role, uint32 flags)
 	if (port == NULL)
 		return B_ENTRY_NOT_FOUND;
 
-	if (!port->hotplug) {
+	if (role == USB_PORT_ROLE_HOST) {
+		port->flipped = (flags & USB_PORT_ROLE_FLIPPED) != 0;
+		port->flipped_known = true;
+	}
+
+	if ((flags & USB_PORT_ROLE_INITIAL) != 0) {
+		// What was plugged in at the port controller's start: the
+		// controller has seen it already, at USB 2 if its PHY waited for
+		// the orientation. Brought up again at SuperSpeed only if asked.
+		port->role = role;
+		bool upgrade = role == USB_PORT_ROLE_HOST && port->atcphy != NULL
+			&& port->orientation < 0 && port->usb3_initial && !port->usb3_up
+			&& port->xhci != NULL && !port->busy;
+		dprintf("xhci: %s: port controller found \"%s\"%s at its start%s\n",
+			port->name, kRoles[role], (flags & USB_PORT_ROLE_FLIPPED) != 0
+				? " (plug flipped)" : "",
+			upgrade ? ": the controller starts over for SuperSpeed" : "");
+		if (!upgrade)
+			return B_OK;
+	} else if (!port->hotplug) {
 		if (!port->reported) {
 			dprintf("xhci: %s: port controller says \"%s\"; not acted on "
 				"(apple_hotplug in the xhci settings)\n", port->name,
@@ -1082,16 +1359,25 @@ init_fdt(device_node* node, void** cookie)
 #ifdef __aarch64__
 	apple = usb_fdt_has_string(fdt, device, "compatible", "apple,t8103-dwc3");
 	if (status == B_OK && apple) {
-		status = apple_dwc3_power_up(resources.register_base, name,
-			&platform.broken_port_disable);
+		status = apple_dwc3_power_up(resources.register_base, name);
 		// Memory starts above 4 GB here and the DARTs are bypassed.
 		platform.dma_64bit = true;
 		// SuperSpeed needs the Type-C PHY set up for the cable's
-		// orientation, which nothing does yet: the firmware leaves the
-		// ports running at high speed.
+		// orientation, which happens only where the settings ask for it
+		// (apple_port_start()): the firmware leaves the ports running at
+		// high speed.
 		platform.usb2_only = true;
 		if (status == B_OK)
 			applePort = apple_port_add(resources.register_base, name);
+		if (status == B_OK && applePort >= 0) {
+			apple_usb_port* port = &sApplePorts[applePort];
+			status = apple_port_start(port, true,
+				&platform.broken_port_disable);
+			platform.usb2_only = port->atcphy == NULL;
+		} else if (status == B_OK) {
+			status = apple_dwc3_core_set_up(resources.register_base, name,
+				&platform.broken_port_disable);
+		}
 	}
 #endif
 	if (resources.iommu && !qualcomm && !apple) {
@@ -1207,8 +1493,16 @@ init_fdt_bus(device_node* node, void** cookie)
 	}
 #ifdef __aarch64__
 	if (info->apple_port >= 0) {
+		apple_usb_port& port = sApplePorts[info->apple_port];
+		// A device on the SuperSpeed lane at boot connects later than the
+		// explore of the controller's start looks: once more, as the
+		// initial device scan does (inline, before the boot volume is
+		// searched for).
+		if (port.usb3_up
+			&& apple_wait_for_superspeed(port.base, port.name))
+			stack->Explore();
 		MutexLocker locker(sApplePortsLock);
-		sApplePorts[info->apple_port].xhci = xhci;
+		port.xhci = xhci;
 	}
 #endif
 	*cookie = xhci;
