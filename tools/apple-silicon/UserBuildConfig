@@ -215,6 +215,19 @@ rule UserBuildConfigRulePreImage
 			AddFilesToHaikuImage home config settings kernel drivers
 				: $(dcpSettings) : apple_dcp ;
 		}
+		# The built-in microphones through the always-on processor
+		# (apple_aop; on by default since 2026-12-02, the file adds
+		# tracing) and the driver test that records them.
+		if $(APPLE_LAB_MICS) = 1 {
+			local micSettings = <apple-lab>apple_aop.settings ;
+			SEARCH on $(micSettings)
+				= [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+			AddFilesToHaikuImage home config settings kernel drivers
+				: $(micSettings) : apple_aop ;
+			# the driver test: records the device to a WAV file
+			AddFilesToHaikuImage home config non-packaged bin
+				: <bin>hmulti_record ;
+		}
 		# A lab's own "xhci" settings (SuperSpeed on a port: apple_usb3 ...,
 		# docs/apple-silicon/LAB.md), outside the tree: in the image and in
 		# the boot archive (AppleBootImage), whose loader reads the settings

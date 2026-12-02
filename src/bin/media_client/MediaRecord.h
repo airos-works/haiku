@@ -9,7 +9,9 @@
 #include <SupportDefs.h>
 
 
-int media_record(bigtime_t duration);
+/*!	Records from the system's audio input; with \a path, into that WAV
+	file. */
+int media_record(bigtime_t duration, const char* path = NULL);
 
 
 #endif	// _MEDIA_RECORD_H
