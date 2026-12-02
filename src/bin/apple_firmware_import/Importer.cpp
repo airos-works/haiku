@@ -19,7 +19,10 @@
 
 static const uint64_t kMaxFileSize = 64 * 1024 * 1024;
 static const char* const kStagingName = ".import";
-static const char* const kStampHeader = "apple_firmware_import 1";
+static const char* const kStampHeader = "apple_firmware_import 2";
+	// 2: with the light sensor's calibration (an import of version 1 left
+	// it out, and is done again)
+static const char* const kAOPCalibrationName = "apple/aop-als-cal.bin";
 
 
 static bool
@@ -42,6 +45,10 @@ FirmwareKind
 firmware_kind(const std::string& name,
 	const std::vector<std::string>& boardTypes, std::string& _fileName)
 {
+	if (name == kAOPCalibrationName) {
+		_fileName = name.substr(name.find('/') + 1);
+		return kAOPCalibration;
+	}
 	if (!starts_with(name, "brcm/"))
 		return kNoFirmware;
 	std::string fileName = name.substr(5);
@@ -194,7 +201,9 @@ import_firmware(const FirmwareArchive& archive, ByteReader& reader,
 			continue;
 		if ((item.kind == kWifiFirmware && options.wifiDirectory.empty())
 			|| (item.kind == kBluetoothFirmware
-				&& options.bluetoothDirectory.empty())) {
+				&& options.bluetoothDirectory.empty())
+			|| (item.kind == kAOPCalibration
+				&& options.aopDirectory.empty())) {
 			continue;
 		}
 
@@ -214,9 +223,23 @@ import_firmware(const FirmwareArchive& archive, ByteReader& reader,
 	}
 	std::sort(items.begin(), items.end(), ImageLast());
 
-	const std::string directories[2]
-		= { options.wifiDirectory, options.bluetoothDirectory };
-	const FirmwareKind kinds[2] = { kWifiFirmware, kBluetoothFirmware };
+	const std::string directories[FIRMWARE_KIND_COUNT] = {
+		options.wifiDirectory, options.bluetoothDirectory,
+		options.aopDirectory
+	};
+	const FirmwareKind kinds[FIRMWARE_KIND_COUNT]
+		= { kWifiFirmware, kBluetoothFirmware, kAOPCalibration };
+	struct Counter {
+		static void Count(ImportResult& result, FirmwareKind kind)
+		{
+			if (kind == kWifiFirmware)
+				result.wifiFiles++;
+			else if (kind == kBluetoothFirmware)
+				result.bluetoothFiles++;
+			else
+				result.aopFiles++;
+		}
+	};
 
 	for (size_t i = 0; i < items.size(); i++) {
 		struct stat st;
@@ -230,14 +253,10 @@ import_firmware(const FirmwareArchive& archive, ByteReader& reader,
 
 	if (options.dryRun) {
 		for (size_t i = 0; i < items.size(); i++) {
-			const std::string& directory
-				= directories[items[i].kind == kWifiFirmware ? 0 : 1];
+			const std::string& directory = directories[items[i].kind - 1];
 			result.files.push_back(directory + "/" + items[i].fileName);
 			result.bytes += items[i].data->size;
-			if (items[i].kind == kWifiFirmware)
-				result.wifiFiles++;
-			else
-				result.bluetoothFiles++;
+			Counter::Count(result, items[i].kind);
 		}
 		return true;
 	}
@@ -246,7 +265,7 @@ import_firmware(const FirmwareArchive& archive, ByteReader& reader,
 	// volume), and only when all of it is there do the files get their
 	// names.
 	bool ok = true;
-	for (int d = 0; d < 2 && ok; d++) {
+	for (int d = 0; d < FIRMWARE_KIND_COUNT && ok; d++) {
 		bool any = false;
 		for (size_t i = 0; i < items.size() && !any; i++)
 			any = items[i].kind == kinds[d];
@@ -282,8 +301,7 @@ import_firmware(const FirmwareArchive& archive, ByteReader& reader,
 	}
 
 	for (size_t i = 0; i < items.size() && ok; i++) {
-		const std::string& directory
-			= directories[items[i].kind == kWifiFirmware ? 0 : 1];
+		const std::string& directory = directories[items[i].kind - 1];
 		std::string from = directory + "/" + kStagingName + "/"
 			+ items[i].fileName;
 		std::string to = directory + "/" + items[i].fileName;
@@ -294,13 +312,10 @@ import_firmware(const FirmwareArchive& archive, ByteReader& reader,
 		}
 		result.files.push_back(to);
 		result.bytes += items[i].data->size;
-		if (items[i].kind == kWifiFirmware)
-			result.wifiFiles++;
-		else
-			result.bluetoothFiles++;
+		Counter::Count(result, items[i].kind);
 	}
 
-	for (int d = 0; d < 2; d++) {
+	for (int d = 0; d < FIRMWARE_KIND_COUNT; d++) {
 		if (!directories[d].empty())
 			remove_staging(directories[d] + "/" + kStagingName);
 	}

@@ -5,7 +5,8 @@
 
 
 /*!	apple_firmware_import gives an Apple Silicon Mac the firmware of its
-	Wi-Fi and Bluetooth module.
+	Wi-Fi and Bluetooth module, and the calibration of its ambient light
+	sensor.
 
 	The firmware is Apple's and comes with macOS; no air/OS image may carry
 	it. The Asahi Linux installer copies it out of the user's macOS once and
@@ -23,6 +24,11 @@
 
 		<non-packaged data>/firmware/broadcomfmac/apple-bwfm/	Wi-Fi
 		<non-packaged data>/firmware/bcm4377/					Bluetooth
+
+	and the light sensor's calibration ("apple/aop-als-cal.bin", the one of
+	the Mac whose macOS the archive was made from) to
+
+		<non-packaged data>/firmware/apple_aop/					apple_aop
 
 	Then it takes the Wi-Fi interface down and up again, if the driver was
 	there before any firmware was: that makes the driver try once more. What
@@ -482,6 +488,7 @@ usage(FILE* out)
 		"      --fdt <file>      the device tree (default %s)\n"
 		"      --wifi <dir>      where Wi-Fi firmware goes\n"
 		"      --bluetooth <dir> where Bluetooth firmware goes\n"
+		"      --aop <dir>       where the light sensor's calibration goes\n"
 		"      --stamp <file>    where the record of the import is kept\n",
 		kProgramName, kDeviceTreePath);
 }
@@ -498,6 +505,7 @@ main(int argc, char** argv)
 	std::vector<std::string> disks;
 	std::string wifiDirectory;
 	std::string bluetoothDirectory;
+	std::string aopDirectory;
 	std::string stampPath;
 
 	for (int i = 1; i < argc; i++) {
@@ -531,6 +539,9 @@ main(int argc, char** argv)
 			i++;
 		} else if (value != NULL && strcmp(argument, "--bluetooth") == 0) {
 			bluetoothDirectory = value;
+			i++;
+		} else if (value != NULL && strcmp(argument, "--aop") == 0) {
+			aopDirectory = value;
 			i++;
 		} else if (value != NULL && strcmp(argument, "--stamp") == 0) {
 			stampPath = value;
@@ -588,6 +599,8 @@ main(int argc, char** argv)
 		wifiDirectory = firmwareDirectory + "/broadcomfmac/apple-bwfm";
 	if (bluetoothDirectory.empty())
 		bluetoothDirectory = firmwareDirectory + "/bcm4377";
+	if (aopDirectory.empty())
+		aopDirectory = firmwareDirectory + "/apple_aop";
 	if (stampPath.empty())
 		stampPath = firmwareDirectory + "/apple_firmware_import.stamp";
 #else
@@ -649,6 +662,7 @@ main(int argc, char** argv)
 	options.boardTypes = tree.boardTypes;
 	options.wifiDirectory = wifiDirectory;
 	options.bluetoothDirectory = bluetoothDirectory;
+	options.aopDirectory = aopDirectory;
 	options.dryRun = dryRun;
 	options.verbose = sVerbose;
 
@@ -685,9 +699,10 @@ main(int argc, char** argv)
 			strerror(errno));
 	}
 
-	report(false, "installed %u Wi-Fi and %u Bluetooth firmware files "
+	report(false, "installed %u Wi-Fi and %u Bluetooth firmware files%s "
 		"(%llu KiB) of %s from %s", (unsigned)result.wifiFiles,
-		(unsigned)result.bluetoothFiles,
+		(unsigned)result.bluetoothFiles, result.aopFiles > 0
+			? " and the light sensor's calibration" : "",
 		(unsigned long long)(result.bytes / 1024),
 		boards.empty() ? "all modules" : boards.c_str(),
 		source.description.c_str());

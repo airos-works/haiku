@@ -109,6 +109,12 @@ test_names()
 	CHECK(firmware_kind("brcm/brcmfmac4378b1-pcie.apple.bin", boards, file)
 		== kNoFirmware);
 	CHECK(firmware_kind("apple/dcp-j457.bin", boards, file) == kNoFirmware);
+	CHECK(firmware_kind("apple/aop-als-cal.bin", boards, file)
+		== kAOPCalibration);
+	CHECK(file == "aop-als-cal.bin");
+	CHECK(firmware_kind("apple/aop-als-cal.bin.old", boards, file)
+		== kNoFirmware);
+	CHECK(firmware_kind("aop-als-cal.bin", boards, file) == kNoFirmware);
 	CHECK(firmware_kind("brcmfmac4378b1-pcie.apple,santorini.bin", boards,
 		file) == kNoFirmware);
 	CHECK(firmware_kind("brcm/sub/brcmfmac4378b1-pcie.apple,santorini.bin",

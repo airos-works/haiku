@@ -8,17 +8,18 @@
 
 #include <KernelExport.h>
 #include <OS.h>
+#include <condition_variable.h>
 #include <lock.h>
 	// (before hmulti_audio.h: the kernel's ASSERT, not the Support Kit's)
 #include <hmulti_audio.h>
 
 #include "apple_afk.h"
+#include "apple_aop_module.h"
 #include "apple_dart.h"
 #include "apple_rtkit.h"
 
 
 #define APPLE_AOP_SETTINGS		"apple_aop"
-#define APPLE_AOP_DEVICE_NAME	"audio/hmulti/apple_aop/0"
 
 #define INFO(x...)	dprintf("apple_aop: " x)
 #define TRACE(x...)	do { if (gAppleAOPTrace) dprintf("apple_aop: " x); } \
@@ -50,9 +51,28 @@ float apple_aop_gain_factor(int32 dB);
 
 #define AFK_FIRST_ENDPOINT		0x20
 #define AFK_ENDPOINT_COUNT		15
+#define AOP_MAX_SERVICES		16
 
 
 class AppleAOP;
+class AOPLightSensor;
+
+
+/*!	A service of the coprocessor's firmware, as it announced itself: its
+	name ("aop-audio", "als", ...), the endpoint and the channel on it.
+*/
+struct aop_service {
+	char				name[24];
+	uint32				endpoint;
+	uint32				channel;
+};
+
+/*!	A report of a service (EPIC "fakehid" report): what comes after the
+	EPIC header. Called with the coprocessor's lock held, from whichever
+	thread reads the mailbox: it must not call the coprocessor.
+*/
+typedef void (*aop_report_hook)(void* cookie, const uint8* data,
+	size_t length);
 
 
 /*!	The coprocessor's memory: stream 0 of its DART, translated. */
@@ -130,6 +150,11 @@ struct aop_capture {
 };
 
 
+/*!	The always-on processor: started once, and shared by its services. It
+	owns the coprocessor (RTKit, the AFK endpoints, the thread that reads
+	its mailbox) and the audio service (the microphones); the light sensor
+	(aop_als.cpp) attaches to it through Call() and SetReportHook().
+*/
 class AppleAOP {
 public:
 								AppleAOP(int node);
@@ -139,6 +164,10 @@ public:
 			void				Uninit();
 			void				Shutdown();
 
+			bool				HasMicrophones() const
+									{ return fAudioReady; }
+			AOPLightSensor*		LightSensor() const { return fLightSensor; }
+
 	// the multi audio interface (multi_audio.cpp)
 			status_t			Control(uint32 op, void* buffer,
 									size_t length);
@@ -147,12 +176,35 @@ public:
 
 			const char*			FriendlyName() const { return fFriendlyName; }
 
+	// for the other services
+	/*!	An EPIC call of \a service: a "notify" of \a subtype, answered by
+		a reply with a return code and, if \a output is given, up to
+		\a *_outputLength bytes after it.
+	*/
+			status_t			Call(const aop_service& service,
+									uint16 subtype, const void* data,
+									size_t length, uint32* _retcode,
+									void* output = NULL,
+									size_t* _outputLength = NULL,
+									bigtime_t timeout = 2000000);
+	//!	Reports of \a service go to \a hook (NULL: dropped again).
+			void				SetReportHook(const aop_service& service,
+									aop_report_hook hook, void* cookie);
+
 private:
 	friend class AOPMemory;
 
 	static	status_t			_ThreadEntry(void* data);
 			void				_Run();
 			status_t			_FindDevices();
+			status_t			_FindAudioDevices();
+			const aop_service*	_FindService(const char* name) const;
+			bool				_WaitForServices(bool audio, bool als);
+			status_t			_Call(const aop_service& service,
+									uint16 subtype, const void* data,
+									size_t length, uint32* _retcode,
+									void* output, size_t* _outputLength,
+									bigtime_t timeout, const char* what);
 			status_t			_PatchBootArguments();
 			status_t			_Start();
 			void				_Stop();
@@ -211,6 +263,9 @@ private:
 
 			int					fNode;
 			int					fAudioNode;
+			int					fLightSensorNode;
+			bool				fWantMicrophones;
+			bool				fWantLightSensor;
 			int					fDartNode;
 			phys_addr_t			fNub;
 			size_t				fNubSize;
@@ -239,6 +294,20 @@ private:
 			bool				fRTKitAwake;
 			AppleAFKEndpoint	fEndpoints[AFK_ENDPOINT_COUNT];
 
+			// what announced itself
+			aop_service			fServices[AOP_MAX_SERVICES];
+			int32				fServiceCount;
+			// who gets the reports of which service
+			struct ReportHook {
+				uint32			endpoint;
+				uint32			channel;
+				aop_report_hook	hook;
+				void*			cookie;
+			};
+			ReportHook			fReportHooks[2];
+
+			AOPLightSensor*		fLightSensor;
+
 			// the audio service
 			int32				fAudioEndpoint;
 			uint32				fAudioChannel;
@@ -253,6 +322,63 @@ private:
 			float				fGainFactor;
 			bigtime_t			fIdleStop;
 			int32				fOpenCount;
+};
+
+
+/*!	The ambient light sensor, the AOP's service "als" (aop_als.cpp):
+	published as /dev/sensor/apple_als/0, which reads as acpi_als' devices
+	do (the illuminance in lux, a whole number and a new line). The sensor
+	runs while the device is open.
+*/
+class AOPLightSensor {
+public:
+								AOPLightSensor(AppleAOP& aop,
+									const aop_service& service);
+								~AOPLightSensor();
+
+			status_t			Init();
+			void				Uninit();
+
+			status_t			Open();
+			void				Close();
+			status_t			Read(off_t position, void* buffer,
+									size_t* _length);
+			status_t			Control(uint32 op, void* buffer,
+									size_t length);
+
+private:
+	static	void				_Report(void* cookie, const uint8* data,
+									size_t length);
+			status_t			_GetProperty(uint32 key, void* output,
+									size_t* _length);
+			status_t			_SetProperty(uint32 key, const void* data,
+									size_t length, uint32* _retcode);
+			status_t			_SendCalibration();
+			status_t			_Enable(bool enable);
+
+			AppleAOP&			fAOP;
+			aop_service			fService;
+			mutex				fLock;
+				// opening, closing, the calls
+			char				fSensorName[20];
+			uint32				fLuxOffset;
+				// of the lux (a float) in a report
+			int32				fOpenCount;
+			bool				fEnabled;
+			uint32				fEnableCount;
+			bool				fCalibrated;
+			bool				fCalibrationMissingLogged;
+			uint32				fInterval;
+				// us between reports
+
+			// the reports', under fReportLock
+			spinlock			fReportLock;
+			float				fLux;
+			uint32				fReports;
+			uint32				fReportsSinceEnable;
+			bigtime_t			fLastReport;
+			uint32				fBadReports;
+			ConditionVariable	fReportCondition;
 };
 
 

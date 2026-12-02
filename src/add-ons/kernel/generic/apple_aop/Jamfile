@@ -1,0 +1,34 @@
+SubDir HAIKU_TOP src add-ons kernel generic apple_aop ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateHeaders audio drivers ;
+UsePrivateKernelHeaders ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+
+# The always-on processor (AOP) of Apple Silicon Macs and two of its
+# services, the built-in microphones and the ambient light sensor: a module
+# (apple_aop_module.h), which the drivers apple_aop_audio and apple_aop_als
+# publish. "enable false" in its settings file "apple_aop" switches it off
+# (docs/apple-silicon/LAB.md).
+KernelAddon apple_aop :
+	apple_aop.cpp
+	aop_als.cpp
+	aop_audio.cpp
+	aop_capture.cpp
+	multi_audio.cpp
+	apple_afk.cpp
+	apple_dart.cpp
+	apple_rtkit.cpp
+	apple_soc.cpp
+	fdt.c
+	fdt_ro.c
+	fdt_strerror.c
+	;
+
+SEARCH on [ FGristFiles apple_afk.cpp apple_dart.cpp apple_rtkit.cpp
+		apple_soc.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel drivers common apple ] ;
+SEARCH on [ FGristFiles fdt.c fdt_ro.c fdt_strerror.c ]
+	= [ FDirName $(HAIKU_TOP) src libs libfdt ] ;
