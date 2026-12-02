@@ -169,7 +169,10 @@ AddNewDriversToPackage disk virtual :
 	ram_disk
 	virtio_block@arm,arm64,riscv64
 	;
+# apple_agx: the M1's GPU (bring-up only; off unless its settings say
+# "enable true", docs/apple-silicon/LAB.md)
 AddNewDriversToPackage graphics :
+	apple_agx@arm64
 	rpi_display@arm64
 	rpi_dsi@arm64
 	powervr@arm64

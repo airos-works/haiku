@@ -55,6 +55,27 @@ if $(netDrivers) {
 	AddDriversToContainer $(container) : net : $(netDrivers) ;
 }
 
+# The lab can start the GPU driver (apple_agx) from the archive, to try a
+# new build without writing a system image (APPLE_BOOT_ARCHIVE_AGX = 1),
+# with its settings from the archive (APPLE_LAB_AGX_SETTINGS, a file
+# outside the tree, else the lab's tools/apple-silicon/apple_agx.settings).
+local graphicsDrivers ;
+if $(APPLE_BOOT_ARCHIVE_AGX) = 1 {
+	graphicsDrivers = apple_agx ;
+	AddNewDriversToContainer $(container) : graphics : $(graphicsDrivers) ;
+	local agxSettings ;
+	if $(APPLE_LAB_AGX_SETTINGS) {
+		agxSettings = <apple-boot>$(APPLE_LAB_AGX_SETTINGS:BS) ;
+		SEARCH on $(agxSettings) = $(APPLE_LAB_AGX_SETTINGS:D) ;
+	} else {
+		agxSettings = <apple-boot>apple_agx.settings ;
+		SEARCH on $(agxSettings)
+			= [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+	}
+	AddFilesToContainer $(container) : home config settings kernel drivers
+		: $(agxSettings) : apple_agx ;
+}
+
 AddFilesToContainer $(container) : system
 	: <revisioned>kernel_$(TARGET_ARCH) ;
 
@@ -73,6 +94,7 @@ if $(APPLE_LAB_XHCI_SETTINGS) {
 AddBootModuleSymlinksToContainer $(container) :
 	$(busManagers) $(pciBusses) $(usbBusses) $(fileSystems) $(generic)
 	$(partitioningSystems) $(diskDrivers) $(scsiDrivers) $(netDrivers)
+	$(graphicsDrivers)
 ;
 
 

@@ -1,0 +1,13 @@
+# Lab image for Apple Silicon (APPLE_LAB_AGX = 1): switches on the GPU
+# driver (apple_agx), which starts the GPU's firmware at boot: no rendering
+# yet (docs/apple-silicon/LAB.md, "The GPU"). Off without this file.
+enable true
+# false: only the read-only probe (ID registers, blobs compared with m1n1's)
+#start false
+# every firmware log line, every power change, the I/O mappings
+trace true
+# the idle time stamp update m1n1 sends after its init
+#idle_timestamp false
+# a lab build with APPLE_LAB_AGX_CRASH_TEST = 1 only: the init data points
+# the firmware to unmapped memory, which crashes it
+#crash_test true
