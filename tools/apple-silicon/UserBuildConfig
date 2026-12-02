@@ -22,11 +22,12 @@
 # AIROS_CI_FLUIDLITE, and HAIKU_ARM64_ZSTD_PACKAGES_DIR with
 # HAIKU_PACKAGE_DEFAULT_COMPRESSION = zstd). Those change what the haiku
 # package is built against, so the two profiles need a build directory each.
-# No GPU has a driver on these machines: the image gets no GPU firmware and
-# no GPU user land. AIROS_CI_LIBS, AIROS_CI_EGL, AIROS_CI_DEMOS and
-# AIROS_CI_ADDONS may name libglvnd, the Mesa library (it draws in software
-# where it finds no GPU), GLTeapot and Terminal's OpenGL renderer; leave out
-# AIROS_CI_FIRMWARE and AIROS_CI_ADRENO. Not a release image (no
+# The image gets no GPU firmware (the M1's is Apple's, loaded before air/OS)
+# and by default no GPU user land. AIROS_CI_LIBS, AIROS_CI_EGL, AIROS_CI_DEMOS
+# and AIROS_CI_ADDONS may name libglvnd, the Mesa library (it draws in
+# software where it finds no GPU), GLTeapot and Terminal's OpenGL renderer;
+# leave out AIROS_CI_FIRMWARE and AIROS_CI_ADRENO. APPLE_AGX_MESA adds Mesa's
+# asahi driver for the M1's GPU (apple_agx, off by default), below. Not a release image (no
 # AIROS_CI_RELEASE_VERSION): no update feed is published for these machines.
 # docs/apple-silicon/README.md has an example.
 
@@ -91,6 +92,23 @@ rule UserBuildConfigRulePreImage
 			SEARCH on $(bootScript)
 				= [ FDirName $(HAIKU_TOP) tools airos ci boot ] ;
 			AddFilesToHaikuImage home config settings boot : $(bootScript) ;
+		}
+
+		# OpenGL on the GPU: Mesa's asahi driver as an EGL vendor of its
+		# own, read before the image's Mesa (05_ before 10_), which offers
+		# a display only where apple_agx's device answers (the driver on,
+		# its firmware running). Everywhere else, and with the driver off
+		# as it is by default, libglvnd goes on to the image's Mesa
+		# (softpipe). APPLE_AGX_MESA names the directory that
+		# tools/apple-silicon/mesa/build.sh makes (out/apple-image).
+		if $(APPLE_AGX_MESA) {
+			local agxMesa = <apple-agx-mesa>libEGL_asahi.so.0 ;
+			SEARCH on $(agxMesa) = $(APPLE_AGX_MESA) ;
+			AddFilesToHaikuImage system non-packaged lib : $(agxMesa) ;
+			local agxVendor = <apple-agx-mesa>05_mesa_asahi.json ;
+			SEARCH on $(agxVendor) = $(APPLE_AGX_MESA) ;
+			AddFilesToHaikuImage system non-packaged add-ons opengl
+				egl_vendor.d : $(agxVendor) ;
 		}
 	}
 

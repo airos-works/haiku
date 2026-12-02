@@ -16,11 +16,16 @@
 #  - the air/OS tree's apple_agx_haiku.h, which the libdrm stand-in
 #    (include/xf86drm.h of the patch) includes.
 #
-#   build.sh [host|configure|build|collect|all]   (default: all)
+#   build.sh [host|configure|build|collect|image|all]   (default: all)
 #
 # The result, out/agx-mesa, is a trial directory as the ROCK 5's
 # mesa-trial was (LAB.md "The GPU"): copied to /boot/home/agx-mesa,
-# "run <program>" starts a program with this Mesa instead of the system's.
+# "run <program>" starts a program with this Mesa before the system's.
+# This Mesa is an EGL vendor of its own (libEGL_asahi.so.0): it offers a
+# display only where apple_agx's device answers, and libglvnd otherwise
+# goes on to the system's Mesa (softpipe). out/apple-image is the same
+# library with its vendor file for the full Apple image (APPLE_AGX_MESA in
+# tools/apple-silicon/UserBuildConfig).
 set -euo pipefail
 
 BASE=${APPLE_MESA_BASE:-/mnt/HaikuWork/artifacts/mali-system-opengl-build/20260918T125722Z}
@@ -109,6 +114,8 @@ build() {
 	"$CROSS-gcc" --sysroot="$BASE/sysroot" -O2 -g -fno-omit-frame-pointer \
 		-ffp-contract=off -Wall -Wextra -Wno-unused-parameter -o "$ROOT/agxgl" "$TOOLS/agxgl.c" \
 		-L"$BASE/glvnd-install/boot/system/lib" -lEGL -lGLESv2
+	"$CROSS-g++" --sysroot="$BASE/sysroot" -O2 -Wall -o "$ROOT/wsswitch" \
+		"$TOOLS/wsswitch.cpp" -lbe
 }
 
 collect() {
@@ -116,28 +123,57 @@ collect() {
 	local out=$ROOT/out/agx-mesa
 	rm -rf "$out"
 	mkdir -p "$out/lib"
-	cp "$ROOT/build/src/egl/libEGL_mesa.so.0.0.0" "$out/lib/libEGL_mesa.so.0"
+	cp "$ROOT/build/src/egl/libEGL_mesa.so.0.0.0" "$out/lib/libEGL_asahi.so.0"
 	local name
 	for name in libEGL.so.1 libGLESv2.so.2 libGLdispatch.so.0 libOpenGL.so.0 \
 			libGL.so.1; do
 		cp -L "$BASE/glvnd-install/boot/system/lib/$name" "$out/lib/"
 	done
 	"$CROSS-strip" --strip-unneeded "$out"/lib/*
-	cp "$ROOT/agxgl" "$out/"
-	"$CROSS-strip" "$out/agxgl"
-	printf '{\n  "file_format_version": "1.0.0",\n  "ICD": {\n    "library_path": "/boot/home/agx-mesa/lib/libEGL_mesa.so.0"\n  }\n}\n' \
-		> "$out/vendor.json"
+	cp "$ROOT/agxgl" "$ROOT/wsswitch" "$TOOLS/glbench.sh" "$TOOLS/glsoak.sh" "$out/"
+	"$CROSS-strip" "$out/agxgl" "$out/wsswitch"
+	vendor /boot/home/agx-mesa/lib/libEGL_asahi.so.0 > "$out/vendor.json"
 	cat > "$out/run" <<'RUN'
 #!/bin/sh
-# run <program> [arguments]: the program with this directory's Mesa (the
-# asahi driver on the GPU where apple_agx runs, else softpipe)
+# run <program> [arguments]: the program with this directory's Mesa first
+# (the asahi driver where apple_agx's device answers), then the system's
+# (softpipe); HAIKU_AGX_DEVICE=none: the system's
 here=/boot/home/agx-mesa
 export LIBRARY_PATH=$here/lib:/boot/system/lib:/boot/system/non-packaged/lib:/boot/home/config/lib:/boot/home/config/non-packaged/lib
-export __EGL_VENDOR_LIBRARY_FILENAMES=$here/vendor.json
+vendors=$here/vendor.json
+for dir in /boot/home/config/non-packaged/add-ons/opengl/egl_vendor.d \
+		/boot/home/config/add-ons/opengl/egl_vendor.d \
+		/boot/system/non-packaged/add-ons/opengl/egl_vendor.d \
+		/boot/system/add-ons/opengl/egl_vendor.d; do
+	for file in "$dir"/*.json; do
+		# the image's own asahi vendor (APPLE_AGX_MESA) is this one's twin
+		case "$file" in *_mesa_asahi.json) continue ;; esac
+		[ -f "$file" ] && vendors=$vendors:$file
+	done
+done
+export __EGL_VENDOR_LIBRARY_FILENAMES=$vendors
 exec "$@"
 RUN
 	chmod 755 "$out/run"
 	ls -la "$out" "$out/lib"
+}
+
+vendor() {
+	printf '{\n  "file_format_version": "1.0.0",\n  "ICD": {\n    "library_path": "%s"\n  }\n}\n' "$1"
+}
+
+# The library and its vendor file for the full Apple image: libglvnd reads
+# the vendor files of a directory in name order, so 05_mesa_asahi.json
+# comes before the image's 10_mesa_*.json.
+image() {
+	log "image: $ROOT/out/apple-image"
+	local out=$ROOT/out/apple-image
+	rm -rf "$out"
+	mkdir -p "$out"
+	cp "$ROOT/build/src/egl/libEGL_mesa.so.0.0.0" "$out/libEGL_asahi.so.0"
+	"$CROSS-strip" --strip-unneeded "$out/libEGL_asahi.so.0"
+	vendor /boot/system/non-packaged/lib/libEGL_asahi.so.0 > "$out/05_mesa_asahi.json"
+	ls -la "$out"
 }
 
 case "${1:-all}" in
@@ -145,6 +181,7 @@ host) host ;;
 configure) configure ;;
 build) build ;;
 collect) collect ;;
-all) configure; build; collect ;;
-*) echo "usage: $0 [host|configure|build|collect|all]" >&2; exit 1 ;;
+image) image ;;
+all) configure; build; collect; image ;;
+*) echo "usage: $0 [host|configure|build|collect|image|all]" >&2; exit 1 ;;
 esac
