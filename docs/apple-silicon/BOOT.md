@@ -341,6 +341,47 @@ Mac showed (2026-12-02):
   cluster runs at a high P-state, and its idle cores were kept at that
   voltage.
 
+### The GPU (AGX)
+
+- **The GPU's reserved memory was free memory.** U-Boot gives every
+  /reserved-memory node without "no-map" to the EFI memory map as boot
+  services data, which the kernel took as RAM: m1n1's three init data
+  blobs (hw-cal-a, hw-cal-b, globals), the UAT's page tables, TTBs and
+  handoff page (which the GPU's firmware uses as its own) and Apple's
+  device tree were in the page allocator's free lists (the driver's probe
+  found 104 of 104 pages free). The EFI loader now removes an Apple
+  Mac's reserved ranges from the RAM it reports; nothing changes on other
+  boards.
+- **The firmware has to run before RTKit comes up.** Its CPU is started
+  first, so that it answers the handoff page (its magic came back after
+  1 ms); it then says hello by itself and, after the endpoint list, waits
+  for the main CPU's "on". RTKit's usual start (an "init" before the
+  hello, then waiting for the coprocessor's "on") got no power state from
+  it: `AppleRTKit::BootStarted()` sends the "on" with the answer to the
+  list, as m1n1 does.
+- **Buffer addresses in RTKit messages have 44 bits.** The GPU's are in
+  the UAT's kernel half (0xffffffae00000000): sent whole, their upper bits
+  ran into the message's type and size and the firmware stopped. Linux
+  masks them.
+- **The kernel half of the UAT is empty when the kernel comes** (all
+  eight top entries zero, TTB slot 0 zero, handoff magic zero): the
+  firmware's own mappings appear only once it runs. The driver's range
+  (0xffffffa000000000 on) gets a table of its own.
+- **m1n1's blobs and the device tree disagree on the base P-state.** The
+  Linux tree says 3 (`apple,perf-base-pstate`); m1n1 takes Apple's
+  `gpu-perf-base-pstate`, which the iMac does not have, and uses 1. The
+  driver (like Linux) uses the tree's: its HwDataA and HwDataB differ
+  from m1n1's in the five fields computed from it (Linux' "Hwdata A
+  first mismatch: 68, B: 4056"); built with 1 they are byte for byte
+  m1n1's. Globals is m1n1's byte for byte once "fault_control" is 0xb,
+  the Rust driver's default.
+- **A boot module's device half can come from another file.** A
+  device-manager driver in the boot archive keeps its driver module
+  loaded, but its device module was loaded at the first open, after the
+  boot volume was mounted, from the system's (older) copy of the file:
+  its code ran on an object of the archive's. The driver now holds its
+  own device module.
+
 ### The display coprocessor (DCP)
 
 - **The picture is the coprocessor's**, and m1n1 leaves it running: it
