@@ -6,6 +6,7 @@ usbKitLibraryName = libdevice.so ;
 
 # source directories
 local sourceDirs =
+	addons/apple_isp
 	addons/quickcam
 	addons/sonix
 	addons/uvc
@@ -25,6 +26,7 @@ for sourceDir in $(sourceDirs) {
 ## addon sources
 local addonSources ;
 addonSources =
+	AppleISPCamDevice.cpp
 	QuickCamDevice.cpp
 	SonixCamDevice.cpp
 	NW80xCamDevice.cpp

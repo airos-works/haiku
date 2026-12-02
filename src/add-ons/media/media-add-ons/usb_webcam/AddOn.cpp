@@ -35,6 +35,7 @@ WebCamMediaAddOn::WebCamMediaAddOn(image_id imid)
 	FillDefaultFlavorInfo(&fDefaultFlavorInfo);
 
 	fRoster = new CamRoster(this);
+	fRoster->AddPlatformCameras();
 	fRoster->Start();
 //	if( fRoster->CountCameras() < 1 )
 /*		fInitStatus = B_ERROR;

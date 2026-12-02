@@ -165,6 +165,9 @@ class CamDeviceAddon {
 	virtual const char*	BrandName();
 	virtual status_t	Sniff(BUSBDevice *device);
 	virtual CamDevice*	Instantiate(CamRoster &roster, BUSBDevice *from);
+	// a camera that is not on USB (built into the machine): looked for once
+	// when the add-on starts
+	virtual CamDevice*	InstantiatePlatform(CamRoster &roster);
 
 	void				SetSupportedDevices(const usb_webcam_support_descriptor *devs);
 	const usb_webcam_support_descriptor*	SupportedDevices() const

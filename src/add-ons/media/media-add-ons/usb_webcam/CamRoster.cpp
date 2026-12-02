@@ -65,6 +65,28 @@ CamRoster::DeviceAdded(BUSBDevice* _device)
 
 
 void
+CamRoster::AddPlatformCameras()
+{
+	for (int32 i = 0; i < fCamerasAddons.CountItems(); i++) {
+		CamDeviceAddon* ao = (CamDeviceAddon*)fCamerasAddons.ItemAt(i);
+		CamDevice* cam = ao->InstantiatePlatform(*this);
+		if (cam == NULL)
+			continue;
+		if (cam->InitCheck() < B_OK) {
+			delete cam;
+			continue;
+		}
+		PRINT((CH ": found camera %s:%s" CT, cam->BrandName(),
+			cam->ModelName()));
+		fLocker.Lock();
+		fCameras.AddItem(cam);
+		fLocker.Unlock();
+		fAddon->CameraAdded(cam);
+	}
+}
+
+
+void
 CamRoster::DeviceRemoved(BUSBDevice* _device)
 {
 	PRINT((CH "()" CT));
