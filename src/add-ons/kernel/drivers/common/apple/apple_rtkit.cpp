@@ -160,7 +160,9 @@ AppleRTKit::AppleRTKit(const char* name)
 	fVector(-1),
 	fLogEntries(0),
 	fLogEntrySize(0),
-	fHaveCrashBuffer(false)
+	fHaveCrashBuffer(false),
+	fMainPowerAtMap(false),
+	fTrace(false)
 {
 	strlcpy(fName, name, sizeof(fName));
 	memset(&fLogBuffer, 0, sizeof(fLogBuffer));
@@ -386,6 +388,10 @@ AppleRTKit::_Send(uint32 endpoint, uint64 message)
 		spin(10);
 	}
 
+	if (fTrace) {
+		TRACE_ALWAYS("%s: -> %#" B_PRIx64 " endpoint %" B_PRIu32 "\n", fName,
+			message, endpoint);
+	}
 	// whatever the message points to has to be in memory before it
 	memory_write_barrier();
 	*(volatile uint64*)(fMailbox + MBOX_A2I_SEND0) = message;
@@ -455,6 +461,11 @@ AppleRTKit::_HandleManagement(uint64 message)
 					((uint64)endpoint << 32) | MGMT_START_ENDPOINT_FLAG);
 				if (status != B_OK)
 					return status;
+			}
+			if (fMainPowerAtMap) {
+				// A firmware that starts by itself (BootStarted()) waits
+				// for the main CPU's "on" here, as m1n1 sends it.
+				return _SendManagement(MGMT_MAIN_POWER, POWER_ON);
 			}
 			return B_OK;
 		}
@@ -544,8 +555,10 @@ AppleRTKit::_HandleBufferRequest(uint32 endpoint, uint64 message,
 	buffer.size = size;
 	buffer.borrowed = false;
 
+	// the address field has 44 bits: a GPU's kernel half address
+	// (0xffffffae00000000) goes without its upper bits, as Linux sends it
 	return _Send(endpoint, MSG_MAKE(MSG_BUFFER_REQUEST,
-		((uint64)pages << 44) | deviceAddress));
+		((uint64)pages << 44) | (deviceAddress & ((1ULL << 44) - 1))));
 }
 
 
@@ -624,6 +637,10 @@ status_t
 AppleRTKit::_Handle(uint32 endpoint, uint64 message)
 {
 	uint32 type = MSG_TYPE(message);
+	if (fTrace) {
+		TRACE_ALWAYS("%s: <- %#" B_PRIx64 " endpoint %" B_PRIu32 "\n", fName,
+			message, endpoint);
+	}
 	switch (endpoint) {
 		case EP_MANAGEMENT:
 			return _HandleManagement(message);
@@ -860,6 +877,52 @@ AppleRTKit::Boot()
 	if (status != B_OK) {
 		TRACE_ALWAYS("%s: main CPU power state not taken: %s\n", fName,
 			strerror(status));
+	}
+	return status;
+}
+
+
+status_t
+AppleRTKit::BootStarted()
+{
+	if (fMailbox == NULL)
+		return B_NO_INIT;
+	if (!IsRunning())
+		return B_NOT_ALLOWED;
+
+	fCoprocessorPower = POWER_OFF;
+	fMainPower = POWER_OFF;
+	fEndpoints = 0;
+	fCrashed = false;
+
+	// No "init": the firmware says hello by itself once its CPU runs, and
+	// lists its endpoints; the main CPU's "on" goes with the answer to the
+	// list (_HandleManagement()), and both sides report "on".
+	bigtime_t deadline = system_time() + HELLO_TIMEOUT;
+	uint64 message;
+	uint32 endpoint;
+	while (!_Receive(message, endpoint)) {
+		if (system_time() > deadline) {
+			TRACE_ALWAYS("%s: the firmware does not say hello\n", fName);
+			return B_TIMED_OUT;
+		}
+		snooze(100);
+	}
+	if (endpoint != EP_MANAGEMENT || MSG_TYPE(message) != MGMT_HELLO) {
+		TRACE_ALWAYS("%s: expected a hello, got %#" B_PRIx64 " for endpoint %"
+			B_PRIu32 "\n", fName, message, endpoint);
+		return B_BAD_DATA;
+	}
+	fMainPowerAtMap = true;
+	status_t status = _Handle(endpoint, message);
+	if (status == B_OK)
+		status = _WaitFor(fMainPower, POWER_ON, POWER_TIMEOUT);
+	if (status == B_OK)
+		status = _WaitFor(fCoprocessorPower, POWER_ON, POWER_TIMEOUT);
+	fMainPowerAtMap = false;
+	if (status != B_OK) {
+		TRACE_ALWAYS("%s: the firmware did not come up: %s (power states %#x/"
+			"%#x)\n", fName, strerror(status), fCoprocessorPower, fMainPower);
 	}
 	return status;
 }
