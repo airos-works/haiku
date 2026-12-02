@@ -1785,7 +1785,25 @@ layer registers unchanged.
   that was then removed, the light sensor opened and closed before. Not
   seen again in about 20 tries of the same sequence and of plain writes,
   with and without the light sensor, after clean and unclean starts,
-  natively and as a guest. Only a power cycle ends it. Cause unknown.
+  natively and as a guest. Only a power cycle ends it.
+  **Cause (#269, fixed in the I/O scheduler):** BFS writes its superblock
+  as 512 bytes at offset 512, which on this 4 KiB disk is a write of part
+  of a block: the block is read, then written, and between the two the
+  operation waits in its owner's list with the driver's only DMA buffer.
+  When the iteration that prepared it had gone on to another thread with
+  a request, every following iteration started with that thread again,
+  found nothing free and ended empty: a loop that never gave the waiting
+  write its turn. Any sync while something else used the disk could end
+  there. Reproduced at will since: `tools/apple-silicon/nvme-stress-269.sh
+  sync 120`, copied to the Mac (three readers of the raw disk while a file
+  is created, removed and synced in a loop), hung the old kernel within a
+  second; with the fix 4 runs of 120 s made about 3000 syncs each, and
+  `nvme-stress-269.sh raw 120 /dev/disk/nvme/0/9` (rewrites the unused
+  bytes 2048 to 2559 of the partition's first block with what they hold)
+  10426 such writes. Should the scheduler ever again find nothing it can
+  start, it logs "I/O scheduler apple_nvme 1: ... iterations in a row
+  started no operation" with its owners, requests and buffers, every 10 s
+  while it lasts, and stops spinning.
 
 ## Setting it up
 
