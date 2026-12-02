@@ -7,6 +7,7 @@
 
 
 #include <OS.h>
+#include <pthread.h>
 
 #include <atomic>
 #include <vector>
@@ -15,12 +16,15 @@
 
 
 /*!	Draws frames with the processor. A large frame (scrolling) is shared
-	out row by row among a few threads.
+	out row by row among a few threads, started when the first one comes.
+	One renderer serves all views of a process (Default()).
 */
 class SoftwareRenderer : public TermRenderer {
 public:
 								SoftwareRenderer();
 	virtual						~SoftwareRenderer();
+
+	static	SoftwareRenderer*	Default();
 
 	virtual	const char*			Name() const	{ return "software"; }
 
@@ -33,10 +37,14 @@ private:
 	static	const int64			kShareMinimum = 512 * 1024;	// pixels
 	static	const int32			kRowsAtOnce = 2;
 
+			bool				_StartHelpers();
 			void				_DrawRows();
 	static	status_t			_HelperEntry(void* data);
 
 private:
+			pthread_mutex_t		fLock;		// views in other windows
+			int32				fHelperCount;
+			bool				fHelpersStarted;
 			std::vector<thread_id> fHelpers;
 			sem_id				fStart;
 			sem_id				fDone;

@@ -45,6 +45,8 @@ class FrameBuilder {
 public:
 								FrameBuilder(GlyphCache* glyphs);
 
+			void				SetGlyphs(GlyphCache* glyphs)
+									{ fGlyphs = glyphs; fForceAll = true; }
 			void				Invalidate()	{ fForceAll = true; }
 
 			//! Builds the frame. The terminal must be locked. Glyphs that

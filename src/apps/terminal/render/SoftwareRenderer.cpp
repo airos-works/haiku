@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <new>
 
 
 static inline uint32
@@ -446,6 +447,8 @@ render_row(const RenderFrame& frame, const GlyphAtlasInfo& atlas,
 
 SoftwareRenderer::SoftwareRenderer()
 	:
+	fHelperCount(0),
+	fHelpersStarted(false),
 	fStart(-1),
 	fDone(-1),
 	fQuit(false),
@@ -455,26 +458,12 @@ SoftwareRenderer::SoftwareRenderer()
 	fPixelsPerRow(0),
 	fNextRow(0)
 {
+	pthread_mutex_init(&fLock, NULL);
+
 	// up to three helpers, for the frames large enough to share
 	system_info info;
-	int32 helpers = 0;
 	if (get_system_info(&info) == B_OK)
-		helpers = std::min((int32)info.cpu_count - 1, (int32)3);
-	if (helpers <= 0)
-		return;
-
-	fStart = create_sem(0, "software renderer start");
-	fDone = create_sem(0, "software renderer done");
-	if (fStart < 0 || fDone < 0)
-		return;
-	for (int32 i = 0; i < helpers; i++) {
-		thread_id thread = spawn_thread(&_HelperEntry, "software renderer",
-			B_DISPLAY_PRIORITY, this);
-		if (thread < 0)
-			break;
-		fHelpers.push_back(thread);
-		resume_thread(thread);
-	}
+		fHelperCount = std::min((int32)info.cpu_count - 1, (int32)3);
 }
 
 
@@ -491,6 +480,45 @@ SoftwareRenderer::~SoftwareRenderer()
 		delete_sem(fStart);
 	if (fDone >= 0)
 		delete_sem(fDone);
+	pthread_mutex_destroy(&fLock);
+}
+
+
+/*!	The renderer of the process: views draw one at a time (those of a window
+	in its thread), and only large frames need the helpers, so one set of
+	them does for all.
+*/
+/*static*/ SoftwareRenderer*
+SoftwareRenderer::Default()
+{
+	static SoftwareRenderer* sDefault = new(std::nothrow) SoftwareRenderer;
+	return sDefault;
+}
+
+
+//!	Starts the helpers when the first frame comes that is worth sharing.
+bool
+SoftwareRenderer::_StartHelpers()
+{
+	if (fHelpersStarted)
+		return !fHelpers.empty();
+	fHelpersStarted = true;
+	if (fHelperCount <= 0)
+		return false;
+
+	fStart = create_sem(0, "software renderer start");
+	fDone = create_sem(0, "software renderer done");
+	if (fStart < 0 || fDone < 0)
+		return false;
+	for (int32 i = 0; i < fHelperCount; i++) {
+		thread_id thread = spawn_thread(&_HelperEntry, "software renderer",
+			B_DISPLAY_PRIORITY, this);
+		if (thread < 0)
+			break;
+		fHelpers.push_back(thread);
+		resume_thread(thread);
+	}
+	return !fHelpers.empty();
 }
 
 
@@ -499,6 +527,7 @@ SoftwareRenderer::Render(const RenderFrame& frame,
 	const GlyphAtlasInfo& atlas, uint8* bitsBytes, int32 bytesPerRow,
 	int32& _firstRow, int32& _lastRow)
 {
+	pthread_mutex_lock(&fLock);
 	uint32* bits = (uint32*)bitsBytes;
 	int32 pixelsPerRow = bytesPerRow / 4;
 	const RenderMetrics& metrics = frame.metrics;
@@ -524,8 +553,8 @@ SoftwareRenderer::Render(const RenderFrame& frame,
 	}
 
 	// Rows only draw into their own band, so helpers can take some.
-	if (!fHelpers.empty()
-		&& (int64)fRows.size() * cellHeight * frame.width >= kShareMinimum) {
+	if ((int64)fRows.size() * cellHeight * frame.width >= kShareMinimum
+		&& _StartHelpers()) {
 		fFrame = &frame;
 		fAtlas = &atlas;
 		fBits = bits;
@@ -542,16 +571,16 @@ SoftwareRenderer::Render(const RenderFrame& frame,
 			render_row(frame, atlas, bits, pixelsPerRow, fRows[i]);
 	}
 
-	if (fRows.empty() && !frame.allDirty)
-		return false;
-	if (fRows.empty()) {
+	bool drawn = !fRows.empty() || frame.allDirty;
+	if (fRows.empty() && drawn) {
 		_firstRow = 0;
 		_lastRow = std::max((int32)0, frame.rows - 1);
-	} else {
+	} else if (drawn) {
 		_firstRow = fRows.front();
 		_lastRow = fRows.back();
 	}
-	return true;
+	pthread_mutex_unlock(&fLock);
+	return drawn;
 }
 
 

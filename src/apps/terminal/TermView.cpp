@@ -414,7 +414,10 @@ TermView::TermView(BRect frame, const ShellParameters& shellParameters,
 	BView(frame, "termview", B_FOLLOW_ALL,
 		B_WILL_DRAW | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE),
 	fListener(NULL),
-	fBuilder(&fGlyphs),
+	fGlyphs(NULL),
+	fGlyphConsumer(-1),
+	fLigatureMode(LIGATURES_ALWAYS),
+	fBuilder(NULL),
 	fColumns(COLUMNS_DEFAULT),
 	fRows(ROWS_DEFAULT),
 	fEncoding(M_UTF8),
@@ -434,7 +437,10 @@ TermView::TermView(int rows, int columns,
 	BView(BRect(0, 0, 0, 0), "termview", B_FOLLOW_ALL,
 		B_WILL_DRAW | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE),
 	fListener(NULL),
-	fBuilder(&fGlyphs),
+	fGlyphs(NULL),
+	fGlyphConsumer(-1),
+	fLigatureMode(LIGATURES_ALWAYS),
+	fBuilder(NULL),
 	fColumns(columns),
 	fRows(rows),
 	fEncoding(M_UTF8),
@@ -453,7 +459,10 @@ TermView::TermView(BMessage* archive)
 	:
 	BView(archive),
 	fListener(NULL),
-	fBuilder(&fGlyphs),
+	fGlyphs(NULL),
+	fGlyphConsumer(-1),
+	fLigatureMode(LIGATURES_ALWAYS),
+	fBuilder(NULL),
 	fColumns(COLUMNS_DEFAULT),
 	fRows(ROWS_DEFAULT),
 	fEncoding(M_UTF8),
@@ -721,7 +730,8 @@ TermView::_InitObject(const ShellParameters& shellParameters)
 	if (fCharClassifier == NULL)
 		return B_NO_MEMORY;
 
-	fSoftwareRenderer = new(std::nothrow) SoftwareRenderer;
+	// one for all views, whose threads start with the first large frame
+	fSoftwareRenderer = SoftwareRenderer::Default();
 	if (fSoftwareRenderer == NULL)
 		return B_NO_MEMORY;
 	fRenderer = fSoftwareRenderer;
@@ -793,8 +803,11 @@ TermView::~TermView()
 	// destroyed
 	if (fGPURenderer != NULL && !fGPURenderer->IsBroken())
 		delete fGPURenderer;
-	delete fSoftwareRenderer;
 	delete fBitmap;
+	if (fGlyphs != NULL) {
+		fGlyphs->RemoveConsumer(fGlyphConsumer);
+		fGlyphs->Put();
+	}
 	BAccessible::Detach(this);
 	delete fAccessible;
 	delete fTerminal;
@@ -1671,10 +1684,10 @@ TermView::SetTermFont(const BFont *font)
 	// kitty's disable_ligatures: never (the default), cursor or always
 	const char* ligatures = PrefHandler::Default() == NULL ? NULL
 		: PrefHandler::Default()->getString(PREF_DISABLE_LIGATURES);
-	fGlyphs.SetLigatureMode(ligatures != NULL
-		&& strcmp(ligatures, "cursor") == 0 ? LIGATURES_NOT_AT_CURSOR
+	fLigatureMode = ligatures != NULL && strcmp(ligatures, "cursor") == 0
+		? LIGATURES_NOT_AT_CURSOR
 		: ligatures != NULL && strcmp(ligatures, "always") == 0
-			? LIGATURES_NEVER : LIGATURES_ALWAYS);
+			? LIGATURES_NEVER : LIGATURES_ALWAYS;
 
 	_UpdateMetrics();
 
@@ -1701,11 +1714,27 @@ void
 TermView::_UpdateMetrics()
 {
 	fScale = Window() != NULL ? _DeviceScale() : fScale;
-	fGlyphs.SetFont(fFont, fScale, fAllowBold, fEmulateBold);
-	fFontWidth = fGlyphs.CellWidth();
-	fFontHeight = fGlyphs.CellHeight();
 
-	const RenderMetrics& metrics = fGlyphs.Metrics();
+	// the glyphs of the other tabs and panes with the font, if there are
+	GlyphCache* glyphs = GlyphCache::Get(fFont, fScale, fAllowBold,
+		fEmulateBold, fLigatureMode);
+	if (glyphs == NULL && fGlyphs == NULL)
+		return;
+	if (glyphs != NULL && glyphs != fGlyphs) {
+		if (fGlyphs != NULL) {
+			fGlyphs->RemoveConsumer(fGlyphConsumer);
+			fGlyphs->Put();
+		}
+		fGlyphs = glyphs;
+		fGlyphConsumer = fGlyphs->AddConsumer();
+		fBuilder.SetGlyphs(fGlyphs);
+	} else if (glyphs != NULL)
+		glyphs->Put();
+
+	fFontWidth = fGlyphs->CellWidth();
+	fFontHeight = fGlyphs->CellHeight();
+
+	const RenderMetrics& metrics = fGlyphs->Metrics();
 	fTerminal->Lock();
 	fTerminal->SetCellSize(metrics.cellWidth, metrics.cellHeight);
 	fTerminal->SetPixelScale(fScale);
@@ -2826,7 +2855,7 @@ TermView::_RenderFrame(bool evenIfHidden)
 	delete fFrameRunner;
 	fFrameRunner = NULL;
 
-	if (Window() == NULL || fRenderer == NULL)
+	if (Window() == NULL || fRenderer == NULL || fGlyphs == NULL)
 		return;
 
 	if (!fEvents.empty())
@@ -2848,6 +2877,9 @@ TermView::_RenderFrame(bool evenIfHidden)
 		(int32)ceilf((bounds.Width() + 1) * fScale));
 	int32 height = std::max((int32)1,
 		(int32)ceilf((bounds.Height() + 1) * fScale));
+
+	// the glyph cache, from the lookups to the frame drawn from it
+	BAutolock glyphsLocker(fGlyphs->Locker());
 
 	bigtime_t frameStart = system_time();
 	for (int32 attempt = 0; attempt < 2; attempt++) {
@@ -2947,7 +2979,7 @@ TermView::_RenderFrame(bool evenIfHidden)
 			state.highlights.push_back(highlight);
 		}
 
-		uint32 epoch = fGlyphs.Epoch();
+		uint32 epoch = fGlyphs->Epoch();
 		fBuilder.Build(fTerminal, state, width, height, fFrame);
 
 		TerminalGraphics* graphics = fTerminal->Graphics();
@@ -2977,14 +3009,14 @@ TermView::_RenderFrame(bool evenIfHidden)
 				BMessenger(this), &message, 10000, 1);
 		}
 
-		fGlyphs.DrawPending();
-		if (fGlyphs.HasStaging() && fStagingRunner == NULL) {
+		fGlyphs->DrawPending();
+		if (fGlyphs->HasStaging() && fStagingRunner == NULL) {
 			// given back when no new glyphs came for a while
 			BMessage message(kReleaseStaging);
 			fStagingRunner = new(std::nothrow) BMessageRunner(
 				BMessenger(this), &message, kStagingIdleTime, 1);
 		}
-		if (fGlyphs.Epoch() != epoch) {
+		if (fGlyphs->Epoch() != epoch) {
 			// the atlas was full and started over: build again
 			fBuilder.Invalidate();
 			continue;
@@ -3016,7 +3048,8 @@ TermView::_RenderFrame(bool evenIfHidden)
 	bool rendered = _Render(*fBitmap, firstRow, lastRow);
 	if (!rendered && newBitmap) {
 		// a new bitmap must not show what was in its memory before
-		rendered = fSoftwareRenderer->Render(fFrame, fGlyphs.Atlas(),
+		rendered = fSoftwareRenderer->Render(fFrame,
+			fGlyphs->Atlas(fGlyphConsumer),
 			(uint8*)fBitmap->Bits(), fBitmap->BytesPerRow(), firstRow,
 			lastRow);
 		fGPUStale = true;
@@ -3069,7 +3102,7 @@ TermView::_RenderFrame(bool evenIfHidden)
 bool
 TermView::_Render(BBitmap& target, int32& _firstRow, int32& _lastRow)
 {
-	const GlyphAtlasInfo& atlas = fGlyphs.Atlas();
+	GlyphAtlasInfo atlas = fGlyphs->Atlas(fGlyphConsumer);
 	uint8* bits = (uint8*)target.Bits();
 	int32 bytesPerRow = target.BytesPerRow();
 
@@ -3797,7 +3830,8 @@ TermView::DetachedFromWindow()
 
 	delete fStagingRunner;
 	fStagingRunner = NULL;
-	fGlyphs.ReleaseStaging(0);
+	if (fGlyphs != NULL)
+		fGlyphs->ReleaseStaging(0);
 }
 
 
@@ -3923,14 +3957,14 @@ TermView::FrameResized(float width, float height)
 void
 TermView::_UpdateShellSize(bool force)
 {
-	if (!fShellSizePending || fShell == NULL)
+	if (!fShellSizePending || fShell == NULL || fGlyphs == NULL)
 		return;
 
 	bigtime_t now = system_time();
 	if (!force && now - fLastShellResize < kShellResizeInterval)
 		return;
 
-	const RenderMetrics& metrics = fGlyphs.Metrics();
+	const RenderMetrics& metrics = fGlyphs->Metrics();
 	fShell->UpdateWindowSize(fRows, fColumns, fColumns * metrics.cellWidth,
 		fRows * metrics.cellHeight);
 	fShellSizePending = false;
@@ -5211,7 +5245,9 @@ TermView::MessageReceived(BMessage *message)
 		{
 			delete fStagingRunner;
 			fStagingRunner = NULL;
-			bigtime_t wait = fGlyphs.ReleaseStaging(kStagingIdleTime);
+			bigtime_t wait = B_INFINITE_TIMEOUT;
+			if (fGlyphs != NULL)
+				wait = fGlyphs->ReleaseStaging(kStagingIdleTime);
 			if (wait != B_INFINITE_TIMEOUT) {
 				BMessage release(kReleaseStaging);
 				fStagingRunner = new(std::nothrow) BMessageRunner(

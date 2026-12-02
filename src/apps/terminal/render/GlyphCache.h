@@ -6,11 +6,13 @@
 #define GLYPH_CACHE_H
 
 
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include <Font.h>
+#include <Locker.h>
 
 #include "ColorEmoji.h"
 #include "Ligatures.h"
@@ -56,16 +58,35 @@ struct MulticellShape {
 	here instead, to meet exactly from cell to cell, and so are emoji when a
 	color emoji font is installed: into color pages beside the coverage
 	ones.
+
+	One cache serves all views of the process that draw with the same font
+	at the same scale: the tabs and panes of a window. The views of a window
+	share its thread; views in more than one window (replicants) hold
+	Locker() while they look up glyphs, draw them and render a frame, which
+	is all the methods but Get(), Put(), AddConsumer(), RemoveConsumer() and
+	ReleaseStaging() need.
 */
 class GlyphCache {
 public:
-								GlyphCache();
-								~GlyphCache();
+			/*!	The cache for a font, at its size in view coordinates, and
+				with \a scale frame buffer pixels a view coordinate. Put()
+				gives it back. Returns NULL when out of memory.
+			*/
+	static	GlyphCache*			Get(const BFont& font, float scale,
+									bool allowBold, bool emulateBold,
+									int32 ligatureMode);
+			void				Put();
 
-			//! Sets the font, at its size in view coordinates, and how
-			//! many frame buffer pixels a view coordinate has.
-			void				SetFont(const BFont& font, float scale,
-									bool allowBold, bool emulateBold);
+			BLocker&			Locker()	{ return fLock; }
+
+			/*!	A renderer that keeps a copy of the atlas (the OpenGL one,
+				in textures) learns the areas that changed since it last
+				took them from the atlas of its consumer. A new consumer
+				finds all of it changed.
+			*/
+			int32				AddConsumer();
+			void				RemoveConsumer(int32 consumer);
+
 			const RenderMetrics& Metrics() const	{ return fMetrics; }
 			//! The cell size in view coordinates.
 			float				CellWidth() const;
@@ -92,7 +113,6 @@ public:
 			*/
 			bool				LookupRun(const uint32* codePoints,
 									int32 count, uint32 style, uint32* slots);
-			void				SetLigatureMode(int32 mode);
 			int32				LigatureMode() const
 									{ return fLigatureMode; }
 
@@ -112,13 +132,23 @@ public:
 			bool				HasStaging() const
 									{ return fStaging != NULL; }
 
-			//! Changes when every slot was given up (the atlas was full or
-			//! the font changed): renderers must look up all glyphs again.
+			//! Changes when every slot was given up (the atlas was full):
+			//! renderers must look up all glyphs again. No two caches have
+			//! the same epoch.
 			uint32				Epoch() const		{ return fEpoch; }
 
-			const GlyphAtlasInfo& Atlas() const		{ return fAtlas; }
+			GlyphAtlasInfo		Atlas(int32 consumer);
 
 private:
+								GlyphCache();
+								~GlyphCache();
+
+			void				_SetFont(const BFont& font, float scale,
+									bool allowBold, bool emulateBold);
+			bool				_Matches(const BFont& font, float scale,
+									bool allowBold, bool emulateBold,
+									int32 ligatureMode) const;
+
 			struct Pending {
 				uint32			slot;
 				std::string		text;
@@ -146,6 +176,10 @@ private:
 			void				_DrawRuns();
 
 private:
+			BLocker				fLock;
+			int32				fReferences;
+
+			BFont				fFont;			// as asked for
 			BFont				fFonts[4];		// by style
 			float				fScale;
 			bool				fAllowBold;
@@ -174,7 +208,9 @@ private:
 									// slots by style and text, empty for
 									// runs without ligatures
 			std::vector<PendingRun> fPendingRuns;
-			std::vector<GlyphAtlasInfo::Dirty> fDirty;
+			typedef std::vector<GlyphAtlasInfo::Dirty> DirtyList;
+			std::map<int32, DirtyList> fConsumers;
+			int32				fNextConsumer;
 			GlyphAtlasInfo		fAtlas;
 
 			BBitmap*			fStaging;

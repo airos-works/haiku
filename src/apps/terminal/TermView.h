@@ -450,7 +450,9 @@ private:
 			float				fScale;
 
 			// drawing
-			GlyphCache			fGlyphs;
+			GlyphCache*			fGlyphs;		// shared with other views
+			int32				fGlyphConsumer;
+			int32				fLigatureMode;
 			FrameBuilder		fBuilder;
 			RenderFrame			fFrame;
 			TermRenderer*		fRenderer;

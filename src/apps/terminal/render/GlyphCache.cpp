@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <map>
+#include <new>
 
+#include <Autolock.h>
 #include <Bitmap.h>
 #include <OS.h>
 #include <String.h>
@@ -27,9 +29,15 @@ static const int32 kMaxPages = 4;
 static const int32 kStagingColumns = 16;
 static const int32 kStagingRows = 8;
 
+static BLocker sCachesLock("glyph caches");
+static std::vector<GlyphCache*> sCaches;
+static int32 sLastEpoch = 0;
+
 
 GlyphCache::GlyphCache()
 	:
+	fLock("glyph cache"),
+	fReferences(1),
 	fScale(1),
 	fAllowBold(true),
 	fEmulateBold(false),
@@ -37,6 +45,7 @@ GlyphCache::GlyphCache()
 	fNextSlot(1),
 	fEpoch(0),
 	fLigatureMode(LIGATURES_ALWAYS),
+	fNextConsumer(0),
 	fStaging(NULL),
 	fStagingView(NULL),
 	fStagingUsed(0)
@@ -76,12 +85,90 @@ decode_utf8(const char* text, uint32* codePoints, int32 maxCount)
 }
 
 
-void
-GlyphCache::SetFont(const BFont& font, float scale, bool allowBold,
-	bool emulateBold)
+/*static*/ GlyphCache*
+GlyphCache::Get(const BFont& font, float scale, bool allowBold,
+	bool emulateBold, int32 ligatureMode)
 {
 	if (scale < 1)
 		scale = 1;
+
+	BAutolock locker(sCachesLock);
+	for (size_t i = 0; i < sCaches.size(); i++) {
+		if (sCaches[i]->_Matches(font, scale, allowBold, emulateBold,
+				ligatureMode)) {
+			sCaches[i]->fReferences++;
+			return sCaches[i];
+		}
+	}
+
+	GlyphCache* cache = new(std::nothrow) GlyphCache;
+	if (cache == NULL)
+		return NULL;
+	sCaches.push_back(cache);
+	cache->fLigatureMode = ligatureMode;
+	cache->_SetFont(font, scale, allowBold, emulateBold);
+	return cache;
+}
+
+
+void
+GlyphCache::Put()
+{
+	BAutolock locker(sCachesLock);
+	if (--fReferences > 0)
+		return;
+	sCaches.erase(std::find(sCaches.begin(), sCaches.end(), this));
+	delete this;
+}
+
+
+bool
+GlyphCache::_Matches(const BFont& font, float scale, bool allowBold,
+	bool emulateBold, int32 ligatureMode) const
+{
+	return font == fFont && font.Flags() == fFont.Flags() && scale == fScale
+		&& allowBold == fAllowBold && emulateBold == fEmulateBold
+		&& ligatureMode == fLigatureMode;
+}
+
+
+int32
+GlyphCache::AddConsumer()
+{
+	BAutolock locker(fLock);
+	int32 consumer = fNextConsumer++;
+	// what it has (from another cache) is not this atlas
+	GlyphAtlasInfo::Dirty all = { 0, kPageSize };
+	fConsumers[consumer].assign(fPages.size(), all);
+	return consumer;
+}
+
+
+void
+GlyphCache::RemoveConsumer(int32 consumer)
+{
+	BAutolock locker(fLock);
+	fConsumers.erase(consumer);
+}
+
+
+GlyphAtlasInfo
+GlyphCache::Atlas(int32 consumer)
+{
+	GlyphAtlasInfo atlas = fAtlas;
+	DirtyList& dirty = fConsumers[consumer];
+	GlyphAtlasInfo::Dirty clean = { 0, 0 };
+	dirty.resize(fPages.size(), clean);
+	atlas.dirty = dirty.data();
+	return atlas;
+}
+
+
+void
+GlyphCache::_SetFont(const BFont& font, float scale, bool allowBold,
+	bool emulateBold)
+{
+	fFont = font;
 	fScale = scale;
 	fAllowBold = allowBold;
 	fEmulateBold = emulateBold;
@@ -187,7 +274,7 @@ GlyphCache::_Reset()
 	fRuns.clear();
 	fPendingRuns.clear();
 	fNextSlot = 1;
-	fEpoch++;
+	fEpoch = atomic_add(&sLastEpoch, 1) + 1;
 
 	for (size_t i = 0; i < fPages.size(); i++) {
 		free(fPages[i]);
@@ -195,7 +282,10 @@ GlyphCache::_Reset()
 	}
 	fPages.clear();
 	fColorPages.clear();
-	fDirty.clear();
+	for (std::map<int32, DirtyList>::iterator i = fConsumers.begin();
+			i != fConsumers.end(); i++) {
+		i->second.clear();
+	}
 
 	fAtlas.pageSize = kPageSize;
 	fAtlas.cellWidth = fMetrics.cellWidth;
@@ -227,12 +317,9 @@ GlyphCache::_AddPage()
 		return false;
 	fPages.push_back(page);
 	fColorPages.push_back(NULL);
-	GlyphAtlasInfo::Dirty dirty = { 0, 0 };
-	fDirty.push_back(dirty);
 	fAtlas.pageCount = fPages.size();
 	fAtlas.pages = fPages.data();
 	fAtlas.colorPages = fColorPages.data();
-	fAtlas.dirty = fDirty.data();
 	fAtlas.generation++;
 	return true;
 }
@@ -276,15 +363,22 @@ GlyphCache::_AllocateSlot(int32 cells)
 void
 GlyphCache::_MarkDirty(int32 page, int32 top, int32 bottom)
 {
-	if (page < 0 || page >= (int32)fDirty.size())
+	if (page < 0 || page >= (int32)fPages.size())
 		return;
-	GlyphAtlasInfo::Dirty& dirty = fDirty[page];
-	if (dirty.top >= dirty.bottom) {
-		dirty.top = top;
-		dirty.bottom = bottom;
-	} else {
-		dirty.top = std::min(dirty.top, top);
-		dirty.bottom = std::max(dirty.bottom, bottom);
+	GlyphAtlasInfo::Dirty clean = { 0, 0 };
+	for (std::map<int32, DirtyList>::iterator i = fConsumers.begin();
+			i != fConsumers.end(); i++) {
+		DirtyList& list = i->second;
+		if ((int32)list.size() <= page)
+			list.resize(fPages.size(), clean);
+		GlyphAtlasInfo::Dirty& dirty = list[page];
+		if (dirty.top >= dirty.bottom) {
+			dirty.top = top;
+			dirty.bottom = bottom;
+		} else {
+			dirty.top = std::min(dirty.top, top);
+			dirty.bottom = std::max(dirty.bottom, bottom);
+		}
 	}
 	fAtlas.generation++;
 }
@@ -434,19 +528,10 @@ GlyphCache::LookupRun(const uint32* codePoints, int32 count, uint32 style,
 }
 
 
-void
-GlyphCache::SetLigatureMode(int32 mode)
-{
-	if (mode == fLigatureMode)
-		return;
-	fLigatureMode = mode;
-	_Reset();
-}
-
-
 bigtime_t
 GlyphCache::ReleaseStaging(bigtime_t idle)
 {
+	BAutolock locker(fLock);
 	if (fStaging == NULL)
 		return B_INFINITE_TIMEOUT;
 	bigtime_t unused = system_time() - fStagingUsed;
