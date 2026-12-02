@@ -1004,6 +1004,14 @@ ProcessGroup::~ProcessGroup()
 {
 	TRACE(("ProcessGroup::~ProcessGroup(): id = %" B_PRId32 "\n", id));
 
+	// Remove the group from the hash table first: until then Get() still
+	// finds it (and refuses it, see TryAcquireReference()), and setpgid()
+	// cannot publish a new group with this ID.
+	if (fSession != NULL) {
+		InterruptsSpinLocker groupHashLocker(sGroupHashLock);
+		sGroupHash.RemoveUnchecked(this);
+	}
+
 	// If the group is in the orphaned check list, remove it.
 	MutexLocker orphanedCheckLocker(sOrphanedCheckLock);
 
@@ -1012,14 +1020,9 @@ ProcessGroup::~ProcessGroup()
 
 	orphanedCheckLocker.Unlock();
 
-	// remove group from the hash table and from the session
-	if (fSession != NULL) {
-		InterruptsSpinLocker groupHashLocker(sGroupHashLock);
-		sGroupHash.RemoveUnchecked(this);
-		groupHashLocker.Unlock();
-
+	// release the session
+	if (fSession != NULL)
 		fSession->ReleaseReference();
-	}
 
 	mutex_destroy(&fLock);
 }
@@ -1030,9 +1033,36 @@ ProcessGroup::Get(pid_t id)
 {
 	InterruptsSpinLocker groupHashLocker(sGroupHashLock);
 	ProcessGroup* group = sGroupHash.Lookup(id);
-	if (group != NULL)
-		group->AcquireReference();
+	if (group != NULL && !group->TryAcquireReference())
+		group = NULL;
 	return group;
+}
+
+
+/*!	Acquires a reference to the group, unless its last reference is gone.
+	Such a group is being destroyed, but the hash table and the orphaned check
+	list, which hold no references, can still return it until its destructor
+	has removed it. A reference acquired then would bring the count back from
+	zero, and the destructor would run a second time when it is released,
+	releasing the session twice ("reference count is negative" in
+	~ProcessGroup(), when a team's death entry was reaped while the dying team
+	signalled its foreground process group).
+	\return \c true, if a reference has been acquired, \c false, if the group
+		is being destroyed.
+*/
+bool
+ProcessGroup::TryAcquireReference()
+{
+	int32 count = atomic_get(&fReferenceCount);
+	while (count > 0) {
+		int32 previous = atomic_test_and_set(&fReferenceCount, count + 1,
+			count);
+		if (previous == count)
+			return true;
+		count = previous;
+	}
+
+	return false;
 }
 
 
@@ -2778,7 +2808,12 @@ orphaned_process_group_check()
 			return;
 
 		group->UnsetOrphanedCheck();
-		BReference<ProcessGroup> groupReference(group);
+
+		// The list holds no reference: a group whose last reference is gone
+		// is being destroyed and has no teams left to check.
+		if (!group->TryAcquireReference())
+			continue;
+		BReference<ProcessGroup> groupReference(group, true);
 
 		orphanedCheckLocker.Unlock();
 
@@ -4324,6 +4359,17 @@ _user_setsid(void)
 	// the team must not already be a process group leader
 	if (is_process_group_leader(team))
 		return B_NOT_ALLOWED;
+
+	// Nor may a process group with the team's ID exist, one the team has left
+	// for another group (POSIX): a second group with that ID would be
+	// published next to it, and lookups by ID would find the wrong one.
+	// Holding the locks of the team and its group, no one else can create a
+	// group with this ID in the meantime.
+	{
+		InterruptsSpinLocker groupHashLocker(sGroupHashLock);
+		if (sGroupHash.Lookup(team->id) != NULL)
+			return B_NOT_ALLOWED;
+	}
 
 	// remove the team from the old and add it to the new process group
 	remove_team_from_group(team);
