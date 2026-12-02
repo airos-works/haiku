@@ -274,7 +274,10 @@ image, started at every boot by the job `apple-firmware-import` in
    2026-12-02, the light sensor's calibration `apple/aop-als-cal.bin`
    into `.../firmware/apple_aop/` (one per archive: the Mac's own). The
    stamp's version went to 2 with it, so a Mac imported with version 1
-   imports once more, the calibration with it, and restarts nothing. Most files of the
+   imports once more, the calibration with it, and restarts nothing.
+   Since 2026-12-02 (version 3) also the camera modules' calibration
+   files, all of them (`apple/isp_*.dat`, six on the lab Mac), into
+   `.../firmware/apple_isp/` ("The built-in camera"). Most files of the
    archive are hard links to another file with the same contents, often
    another board's: the archive is indexed first and links are followed.
    A device tree without a board type gets the files of all boards.
@@ -295,7 +298,7 @@ image, started at every boot by the job `apple-firmware-import` in
 
 `apple_firmware_import -v` says what it does; `-n` only lists, `-f` imports
 again, `--archive <file>` takes a `firmware.tar` from anywhere, and
-`--fdt`, `--disk`, `--wifi`, `--bluetooth`, `--aop`, `--stamp` replace
+`--fdt`, `--disk`, `--wifi`, `--bluetooth`, `--aop`, `--isp`, `--stamp` replace
 what it would find by itself (the tests use them). On the lab Mac
 (2026-12-02, full image, natively) its first boot logged "installed 5
 Wi-Fi and 4 Bluetooth firmware files and the light sensor's calibration
@@ -1756,6 +1759,137 @@ layer registers unchanged.
 4. The mailbox's "recv-not-empty" interrupt (AIC 430, vector 462) is a
    level that drops once the words are read; the driver's thread is woken
    by it and otherwise waits a second at a time.
+
+## The built-in camera
+
+`src/add-ons/kernel/drivers/video/apple_isp` drives the image signal
+processor (ISP, "apple,t8103-isp") and the Sony IMX364 behind it. The ISP
+is a coprocessor whose firmware Apple's boot loader has loaded
+("pre-loaded"), but not an RTKit one: the driver starts it through three
+handshakes in its "GPIO" words, and then both sides talk through rings of
+64-byte messages in memory (BOOT.md "The image signal processor").
+Everything happens only while frames are wanted: `APPLE_ISP_START` powers
+the ISP (14 power domains), sets up its three DARTs (one table for all
+three, from device address 0, where the firmware is), boots the firmware,
+sends the channel's configuration and hands over buffers; `APPLE_ISP_STOP`
+undoes all of it, the domains go off again. It is on in every arm64 image
+and attaches only to firmware 13.5.0 (`apple,firmware-compat`) and to a
+node whose firmware memory the boot loaders reserved. In
+`/boot/home/config/settings/kernel/drivers/apple_isp`:
+
+	enable false           # leave the camera alone
+	trace true             # the firmware's log and every command
+	buffers 4              # frame buffers given to the firmware (2 to 8)
+
+`/dev/video/apple_isp/0` (`headers/private/drivers/apple_isp.h`):
+`APPLE_ISP_GET_INFO` (sensor, module, the device tree's eight presets;
+starts the firmware once, for 200 ms, the first time), `APPLE_ISP_START`
+(a preset), `APPLE_ISP_READ_FRAME` (the newest frame, NV12, Rec. 709,
+limited range; older ones that nobody read go back to the firmware),
+`APPLE_ISP_STOP`, `APPLE_ISP_GET_STATS`. The Media Kit gets it through the
+`usb_webcam` add-on (`addons/apple_isp`, a camera that is not on USB:
+`CamRoster::AddPlatformCameras()` at the add-on's start): a node "Built-in
+camera" that gives B_RGB32 at whatever size the consumer asks for, from the
+smallest preset that is at least as large and of the closest aspect.
+Nobody has looked at the camera's green light yet.
+
+**The sensor's calibration** ("setfile") is Apple's data:
+`apple_firmware_import` installs the camera files of the vendor firmware
+archive (`apple/isp_*.dat`, six on the lab Mac, 14 to 44 KiB) into
+`.../data/firmware/apple_isp/` (stamp version 3; a Mac imported with an
+earlier version imports once more). For the IMX364 the driver loads
+`isp_8720_01XX.dat`, else `isp_8723_01XX.dat` (the archive has both; Linux
+takes the first too), after checking that the file starts with its
+module's number, without its zero padding (13996 of 14016 bytes, the
+length Linux sends). Without it the camera works with wrong colours (U 151,
+V 114 where 123, 132 are right) and the syslog says why.
+
+`APPLE_LAB_CAMERA = 1 ;` gives a lab image the settings file (`enable
+true`, a place for `trace true`) and `isp_grab` in `~/config/non-packaged/bin`.
+
+### Test steps
+
+	tools/lab.sh ash 'isp_grab -n 0'           # what the driver found
+	tools/lab.sh ash 'isp_grab -n 150'         # 1080p, 5 s: rate, delay, statistics
+	tools/lab.sh ash 'for p in 0 1 2 3 4 5 6 7; do isp_grab -q -p $p -n 60; done'
+	tools/lab.sh alog 'apple_isp|FAULT'
+	run/isp/air-power.sh                        # on the Mac: PSTR idle, streaming, after
+	tools/lab.sh fed 'sudo bash /tmp/linux-ref.sh 1920 1080 150'   # Linux (run/isp/linux-ref.sh)
+
+`isp_grab` (`src/bin/isp_grab`) prints the sensor and presets, the start's
+time, each frame's rate by its time stamps, the delay from a finished frame
+to its reader, and for the first, middle and last frame the mean and
+variance of Y, U and V and a checksum; `-o file.ppm -s 8` keeps the last
+frame downscaled (the one picture kept in the lab: `run/isp/
+isp-test-240x135.png`). Pass: `found sensor 364 DNM21840Q6YNCH22U`,
+`calibration isp_8720_01XX.dat (0x87200103, 13996 of 14016 bytes)`, frames
+at 15 to 30 fps (the auto exposure's range), no dropped frames, no DART
+`FAULT`. The Media Kit: `camgrab 640 480 5` from the UVC work
+(`docs/x399-workstation/tests/camgrab.cpp`, cross-built for arm64 against
+the build directory's `libbe.so`/`libmedia.so`, copied over with
+`tools/mcp-put.py`) prints `connected: 640x480, 30 per second, "Built-in
+camera"` and the frames' rate.
+
+**What was seen (2026-12-02, M1 iMac, the lab's room):**
+
+| | air/OS | Linux |
+| --- | --- | --- |
+| sensor | 364, module DNM21840Q6YNCH22U, 1 channel | the same (`found sensor 364 DNM21840Q6YNCH22U on ch 0`) |
+| firmware up (reset to the third handshake) | 28 to 45 ms | about 9 ms (its log) |
+| start to first frame (1080p) | 265 to 290 ms | about 140 ms from the reset to its first buffer list |
+| 1080p, daylight (guest, 19:41) | 29.992 to 29.998 fps | 30.00 fps (19:08) |
+| 1080p, dusk (native, 19:55 / 19:58) | 24.0 to 24.2 fps, every preset the same | 20.2 fps |
+| 1080p, night (native, the final image, 20:07) | 15.4 fps (the exposure's lower limit); Media Kit at 1280x720 15.6 | |
+| frame 75, daylight: Y, U, V means | 118.4, 123.2, 132.1 | 120.3, 123.3, 132.5 |
+| frame 75, dusk | 113.8, 127.7, 128.6 | 110.6, 128.6, 127.2 |
+| finished frame to its reader (1080p) | 0.46 ms mean, 1.1 ms max | |
+| SMC system power: idle, 1080p streaming, after | 19.55, 20.10, 19.54 W | 19.7, 20.47, 19.7 W (30 fps) |
+| the plug | 23 W in all three | 23 to 24 W |
+| memory the firmware asks for | 143 MiB at 1080p, 133 MiB at 640x480 | |
+
+The rate is the auto exposure's: the driver asks for 15 to 30 frames a
+second, as Linux does, and in a dim room the firmware takes longer
+exposures. Natively 20 sessions in a row (each preset) left no area and no
+memory behind, and `shutdown -r` while streaming came back to Fedora. The
+full image with default settings (no settings file) has the camera from
+its first boot: the importer's files, the driver, "Built-in camera" in the
+Media Kit. In an arm64 QEMU (`qemu-image-test.sh`, no Apple hardware) the
+same image publishes no camera, logs nothing of `apple_isp`, and the media
+add-on server runs with `usb_webcam` loaded. The 14 reference ranges of
+the SSD outside the air/OS partition hashed as before afterwards.
+
+### Not seen, and how
+
+1. **A person in front of it.** The test frame shows the room right; faces,
+   motion and the light going on and off (the exposure's response) want
+   someone at the Mac, with CodyCam or a browser's camera page.
+2. **Other Macs and other firmware.** The driver refuses anything but 13.5;
+   other sensors (the laptops' IMX248, IMX558) have their calibration
+   files listed but have never run.
+3. **Days of streaming, and sleep.** The longest run was 900 frames.
+4. **The firmware's other features** (face detection, other output
+   formats, the second scaler of later SoCs): not asked for.
+
+### Assumed, not verified
+
+1. **The DART's address filter (DAPF)** is m1n1's to set up: it does at
+   every kernel boot (`dapf_init_all()`), and without it the firmware never
+   reaches its first handshake (seen from m1n1's proxy, where m1n1 has not
+   booted a kernel: coprocessor status 0x28, no fault). The driver says
+   so when that handshake does not come.
+2. **The ISP's DMA is not coherent**: everything shared is write combining
+   for the CPU, except the frame buffers, which are cached, written back
+   when allocated and invalidated before each read (a frame copied out of
+   write-combining memory took 15 ms; now 0.46 ms).
+3. **Buffer lists in memory of their own**: each slot of the channel
+   `BUF_H2T` has its own list, and a slot is used again only once it was
+   answered, so the driver never waits for the firmware's answer when it
+   hands buffers back (Linux sends them from the command buffer and
+   waits).
+4. **The firmware's memory requests are kept until it stops** (it uses
+   some of what it "frees", as Linux notes too).
+5. **The main power domain ("isp_sys") goes off with the others** at the
+   end of a session; the DARTs are in it and are set up anew each time.
 
 ## The install on the internal SSD
 
