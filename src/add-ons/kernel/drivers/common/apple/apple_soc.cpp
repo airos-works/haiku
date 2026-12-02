@@ -38,6 +38,10 @@ extern void* gFDT;
 #define PMGR_PS_WAS_CLKGATED	0x00000200
 #define PMGR_PS_FLAGS			(PMGR_PS_WAS_PWRGATED | PMGR_PS_WAS_CLKGATED)
 #define PMGR_PS_DEV_DISABLE		0x00000400
+#define PMGR_PS_DOMAIN_RESET	0x00001000
+	// the domain's own reset, which "apple,force-reset" asks for at power off
+#define PMGR_PS_AUTO_ENABLE		0x10000000
+#define PMGR_PS_PWRGATE			0x0
 #define PMGR_PS_RESET			0x80000000
 #define PMGR_PS_TIMEOUT			50000	// us; a domain takes far less
 #define PMGR_MAX_DEPTH			8
@@ -295,6 +299,72 @@ apple_pmgr_power_on_index(int node, int index, const char* name)
 		dprintf("apple pmgr: %s: power domain %d of %d: %s\n", name, index,
 			length / 4, strerror(status));
 	}
+	return status;
+}
+
+
+status_t
+apple_pmgr_power_off_index(int node, int index, const char* name)
+{
+	if (gFDT == NULL || node < 0 || index < 0)
+		return B_BAD_VALUE;
+	int length;
+	const fdt32_t* domains = (const fdt32_t*)fdt_getprop(gFDT, node,
+		"power-domains", &length);
+	if (domains == NULL || index >= length / 4)
+		return B_ENTRY_NOT_FOUND;
+	int domain = fdt_node_offset_by_phandle(gFDT,
+		fdt32_to_cpu(domains[index]));
+	if (domain < 0 || fdt_node_check_compatible(gFDT, domain,
+			"apple,pmgr-pwrstate") != 0) {
+		return B_BAD_DATA;
+	}
+
+	volatile uint32* state;
+	phys_addr_t address;
+	area_id area = pmgr_map_domain(domain, &state, &address);
+	if (area < 0)
+		return area;
+
+	// After Linux' pmgr-pwrstate.c ("GPL-2.0-only OR MIT", used under MIT):
+	// such a domain gets its device disabled and its reset asserted, and
+	// both have to be seen set, before it is gated.
+	uint32 before = *state;
+	uint32 extra = 0;
+	if (fdt_getprop(gFDT, domain, "apple,force-disable", NULL) != NULL)
+		extra |= PMGR_PS_DEV_DISABLE;
+	if (fdt_getprop(gFDT, domain, "apple,force-reset", NULL) != NULL)
+		extra |= PMGR_PS_DOMAIN_RESET;
+	status_t status = B_OK;
+	if (extra != 0) {
+		*state = (before & ~(PMGR_PS_FLAGS | PMGR_PS_AUTO_ENABLE)) | extra;
+		bigtime_t deadline = system_time() + PMGR_PS_TIMEOUT;
+		while ((*state & extra) != extra) {
+			if (system_time() > deadline) {
+				status = B_TIMED_OUT;
+				break;
+			}
+			spin(10);
+		}
+	}
+	*state = (*state & ~(PMGR_PS_FLAGS | PMGR_PS_AUTO_ENABLE
+		| PMGR_PS_DEV_DISABLE | PMGR_PS_DOMAIN_RESET | PMGR_PS_TARGET_MASK))
+		| PMGR_PS_PWRGATE;
+	bigtime_t deadline = system_time() + PMGR_PS_TIMEOUT;
+	while (((*state & PMGR_PS_ACTUAL_MASK) >> PMGR_PS_ACTUAL_SHIFT)
+			!= PMGR_PS_PWRGATE) {
+		if (system_time() > deadline) {
+			status = B_TIMED_OUT;
+			break;
+		}
+		spin(10);
+	}
+	if (status != B_OK) {
+		dprintf("apple pmgr: %s: power domain %d at %#" B_PRIxPHYSADDR
+			" did not go off: %#" B_PRIx32 " -> %#" B_PRIx32 "\n", name, index,
+			address, before, *state);
+	}
+	delete_area(area);
 	return status;
 }
 

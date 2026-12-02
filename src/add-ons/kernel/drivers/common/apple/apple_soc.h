@@ -43,6 +43,14 @@ status_t apple_pmgr_power_on(int node, const char* name);
 */
 status_t apple_pmgr_power_on_index(int node, int index, const char* name);
 
+/*!	Switches the one domain at \a index of the node's "power-domains" off
+	again (power gated), for a device that is only powered while it is used
+	(the camera's image processor). A domain marked "apple,force-disable" or
+	"apple,force-reset" in the device tree has its device disabled or held
+	in reset first, as the power manager wants it. Its parents stay on.
+*/
+status_t apple_pmgr_power_off_index(int node, int index, const char* name);
+
 /*!	Resets the device at \a node: every power state register "resets" names
 	has its reset asserted (the device held disabled meanwhile) and released
 	again. Only a domain that is switched on is reset. What a coprocessor was

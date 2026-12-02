@@ -17,7 +17,7 @@
 #
 # Next to the archives: expected.txt, "<kind> <name> <sha256>" for every
 # file the importer has to install for the board "apple,santorini" (kinds
-# wifi, bluetooth, aop).
+# wifi, bluetooth, aop, isp).
 
 import hashlib
 import io
@@ -69,6 +69,10 @@ def made_up_files():
     # what other drivers get: the light sensor's calibration (193 bytes on
     # the M1 iMac), and things nothing here takes
     files["apple/aop-als-cal.bin"] = blob("als", 193)
+    # the camera modules' calibration files, all of them (two sizes of the
+    # M1 iMac's archive; their contents here are made up)
+    files["apple/isp_8720_01XX.dat"] = blob("isp8720", 14016)
+    files["apple/isp_1921_01XX.dat"] = blob("isp1921", 44352)
     files["apple/dcp-j457.bin"] = blob("dcp", 4096)
     files["asmedia/asm2214a-apple.bin"] = blob("asm", 131072)
     # a name too long for a plain tar header
@@ -198,6 +202,10 @@ def main():
             if name == "apple/aop-als-cal.bin":
                 sha = hashlib.sha256(files[name]).hexdigest()
                 target.write(f"aop aop-als-cal.bin {sha}\n")
+                continue
+            if name.startswith("apple/isp_") and name.endswith(".dat"):
+                sha = hashlib.sha256(files[name]).hexdigest()
+                target.write(f"isp {name[len('apple/'):]} {sha}\n")
                 continue
             base = name[len("brcm/"):]
             if not name.startswith("brcm/"):
