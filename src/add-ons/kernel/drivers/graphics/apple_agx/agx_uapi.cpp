@@ -38,6 +38,8 @@
 #include <kernel.h>
 #include <team.h>
 #include <AutoDeleter.h>
+#include <boot_item.h>
+#include <frame_buffer_console.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
@@ -521,6 +523,11 @@ AppleAGX::_ReleaseBo(AgxFile* file, AgxBo* bo)
 {
 	if (--bo->refs > 0)
 		return;
+	if (bo->frame_buffer) {
+		// nothing of it is ours to free
+		free(bo);
+		return;
+	}
 	if (_OldestJob(file) < file->next_seq) {
 		AgxDeferredFree* entry
 			= (AgxDeferredFree*)malloc(sizeof(AgxDeferredFree));
@@ -1280,6 +1287,8 @@ argument_size(uint32 nr)
 			return sizeof(apple_agx_haiku_map_bo);
 		case APPLE_AGX_HAIKU_NR_STATS:
 			return sizeof(apple_agx_haiku_stats);
+		case APPLE_AGX_HAIKU_NR_FRAME_BUFFER:
+			return sizeof(apple_agx_haiku_frame_buffer);
 	}
 	return 0;
 }
@@ -1302,7 +1311,9 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			for (uint32 i = 0; i < f->queue_count; i++)
 				stats.queues += f->queues[i] != NULL;
 			for (uint32 i = 0; i < f->bo_count; i++) {
-				if (f->bos[i] != NULL) {
+				if (f->bos[i] != NULL && f->bos[i]->frame_buffer)
+					stats.frame_buffers++;
+				else if (f->bos[i] != NULL) {
 					stats.buffers++;
 					stats.buffer_bytes += f->bos[i]->size;
 				}
@@ -1468,6 +1479,8 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			AgxBo* bo = lookup_handle(file->bos, file->bo_count, args->handle);
 			if (bo == NULL)
 				return ENOENT;
+			if (bo->frame_buffer)
+				return EINVAL;
 			void* address = (void*)(addr_t)args->address;
 			bool exact = address != NULL;
 			if (exact && !IS_USER_ADDRESS(address))
@@ -1482,6 +1495,56 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			args->area = area;
 			args->address = (addr_t)address;
 			args->size = bo->size;
+			return B_OK;
+		}
+
+		case APPLE_AGX_HAIKU_NR_FRAME_BUFFER:
+		{
+			apple_agx_haiku_frame_buffer* args
+				= (apple_agx_haiku_frame_buffer*)data;
+			if (args->flags != 0)
+				return EINVAL;
+			// the boot loader's frame buffer, which the "framebuffer"
+			// driver hands the app_server: physically contiguous, and the
+			// same for the whole boot (apple_dcp keeps it as its layer)
+			frame_buffer_boot_info* info = (frame_buffer_boot_info*)
+				get_boot_item(FRAME_BUFFER_BOOT_INFO, NULL);
+			if (info == NULL || info->physical_frame_buffer == 0
+				|| info->width <= 0 || info->height <= 0
+				|| info->bytes_per_row <= 0)
+				return ENODEV;
+			phys_addr_t start = info->physical_frame_buffer;
+			phys_addr_t base = ROUNDDOWN(start, AGX_UAT_PAGE_SIZE);
+			uint64 end = (uint64)start
+				+ (uint64)info->bytes_per_row * info->height;
+			uint64 size = ROUNDUP(end, AGX_UAT_PAGE_SIZE) - base;
+			AgxBo* bo = (AgxBo*)calloc(1, sizeof(AgxBo));
+			if (bo == NULL)
+				return ENOMEM;
+			bo->refs = 1;
+			bo->area = -1;
+			bo->physical = base;
+			bo->size = size;
+			bo->frame_buffer = true;
+			args->handle = add_handle(file->bos, file->bo_count, bo);
+			if (args->handle == 0) {
+				free(bo);
+				return ENOMEM;
+			}
+			args->size = size;
+			args->offset = start - base;
+			args->physical = start;
+			args->width = info->width;
+			args->height = info->height;
+			args->bytes_per_row = info->bytes_per_row;
+			args->depth = info->depth;
+			memset(args->reserved, 0, sizeof(args->reserved));
+			if (fTrace) {
+				TRACE_ALWAYS("frame buffer %#" B_PRIxPHYSADDR " (%" B_PRId32
+					"x%" B_PRId32 ", %" B_PRId32 " bytes a row, depth %" B_PRId32 ") as "
+					"handle %" B_PRIu32 "\n", start, info->width, info->height,
+					info->bytes_per_row, info->depth, args->handle);
+			}
 			return B_OK;
 		}
 

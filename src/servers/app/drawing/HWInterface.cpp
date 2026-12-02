@@ -578,6 +578,28 @@ HWInterface::RefreshStale(const BRegion& region)
 
 	uint32 frontBPR = front->BytesPerRow();
 	uint32 backBPR = back->BytesPerRow();
+	if (front->ColorSpace() == B_RGB30) {
+		// 10 bits each of blue, green and red from bit 0 (_CopyToFront()):
+		// back to the 8 bits each _CopyToFront() made them from
+		for (int32 i = 0; i < count; i++) {
+			clipping_rect r = refresh.RectAtInt(i);
+			for (int32 y = r.top; y <= r.bottom; y++) {
+				const uint32* src = (const uint32*)((const uint8*)front->Bits()
+					+ y * frontBPR) + r.left;
+				uint8* dst = (uint8*)back->Bits() + y * backBPR + r.left * 4;
+				for (int32 x = r.left; x <= r.right; x++, dst += 4) {
+					uint32 pixel = *src++;
+					dst[0] = ((pixel & 0x3ff) * 255 + 1022) / 1023;
+					dst[1] = (((pixel >> 10) & 0x3ff) * 255 + 1022) / 1023;
+					dst[2] = (((pixel >> 20) & 0x3ff) * 255 + 1022) / 1023;
+					dst[3] = 255;
+				}
+			}
+		}
+		fStaleRegion.Exclude(&refresh);
+		atomic_set(&fHasStale, fStaleRegion.CountRects() > 0 ? 1 : 0);
+		return;
+	}
 	for (int32 i = 0; i < count; i++) {
 		clipping_rect r = refresh.RectAtInt(i);
 		size_t bytes = (r.right - r.left + 1) * 4;

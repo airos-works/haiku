@@ -30,6 +30,9 @@
 	  CPU's 4 KiB); a buffer's size is rounded up to 16 KiB.
 	- User time stamps (drm_asahi_timestamps, for timer queries) are not
 	  written: their handles are ignored.
+	- APPLE_AGX_HAIKU_NR_FRAME_BUFFER hands out the boot frame buffer (the
+	  one the app_server draws on) as a buffer object, so that a frame can
+	  be copied into the screen by the GPU (direct presentation).
 	- A team that dies or closes the device has its jobs finished by the
 	  GPU, then everything of it taken down (VMs, queues, buffers, sync
 	  objects).
@@ -73,8 +76,9 @@
 // Haiku-only
 #define APPLE_AGX_HAIKU_NR_MAP_BO		0xe0	// struct apple_agx_haiku_map_bo
 #define APPLE_AGX_HAIKU_NR_STATS		0xe1	// struct apple_agx_haiku_stats
+#define APPLE_AGX_HAIKU_NR_FRAME_BUFFER	0xe2	// struct apple_agx_haiku_frame_buffer
 
-#define APPLE_AGX_HAIKU_ABI_VERSION		1
+#define APPLE_AGX_HAIKU_ABI_VERSION		2
 
 
 /*	APPLE_AGX_HAIKU_OP(APPLE_AGX_HAIKU_NR_MAP_BO) replaces
@@ -89,6 +93,29 @@ struct apple_agx_haiku_map_bo {
 	uint64	size;					// out
 	uint32	flags;					// in: none yet
 	uint32	reserved;
+};
+
+/*	APPLE_AGX_HAIKU_OP(APPLE_AGX_HAIKU_NR_FRAME_BUFFER) (ABI 2): a handle of
+	the calling file for the boot frame buffer (the boot loader's, which the
+	app_server draws on through the "framebuffer" driver), to be bound into
+	a VM like any buffer and written by the GPU. The buffer starts at the
+	16 KiB page the frame buffer starts in and ends at the 16 KiB page it
+	ends in; the first pixel is at "offset". Its memory is never freed and
+	it cannot be mapped (MAP_BO fails): the CPU writes the frame buffer
+	through the framebuffer driver's clone. "depth" is the boot frame
+	buffer's: 30 is B_RGB30 (10 bits each of red, green and blue from bit
+	0 up), 32 B_RGB32. ENODEV: no frame buffer. */
+struct apple_agx_haiku_frame_buffer {
+	uint32	flags;					// in: none yet
+	uint32	handle;					// out: buffer handle
+	uint64	size;					// out: the buffer's size
+	uint64	offset;					// out: the first pixel's
+	uint64	physical;				// out: the frame buffer's address
+	uint32	width;					// out: pixels
+	uint32	height;					// out: rows
+	uint32	bytes_per_row;			// out
+	uint32	depth;					// out: bits per pixel (30, 32, ...)
+	uint32	reserved[4];
 };
 
 /*	APPLE_AGX_HAIKU_OP(APPLE_AGX_HAIKU_NR_STATS): what the driver holds, for
@@ -109,7 +136,8 @@ struct apple_agx_haiku_stats {
 	uint32	tvb_grows;				// tiler heaps grown before a render
 	uint64	deferred_bytes;			// buffer memory waiting for jobs
 	uint32	vm_slots;				// TTB slots bound
-	uint32	reserved[7];
+	uint32	frame_buffers;			// frame buffer handles (ABI 2)
+	uint32	reserved[6];
 };
 
 
