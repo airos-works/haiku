@@ -55,6 +55,7 @@ public:
 		mutex_init(&fLock, "PagesAllocator lock");
 		fUsed = fFree = 0;
 		fLastArea = -1;
+		fForked = fLastAreaForked = false;
 		memset(fCachedAreaInfos, 0, sizeof(fCachedAreaInfos));
 	}
 
@@ -69,6 +70,12 @@ public:
 
 	void AfterFork(bool parent)
 	{
+		// The pages of the areas that exist now are shared with the other
+		// team, below a cache of each team's own. An area that is shrunk
+		// and grown again shows them again instead of zeros, so what such an
+		// area grows by can't be taken as cleared any more.
+		fForked = fLastAreaForked = true;
+
 		if (parent) {
 			mutex_unlock(&fLock);
 		} else {
@@ -163,7 +170,7 @@ public:
 			status_t status = _ResizeLastArea(allocate);
 			if (status == B_OK) {
 				fUsed += allocate;
-				cleared = true;
+				cleared = !fLastAreaForked;
 				return B_OK;
 			}
 			return status;
@@ -192,7 +199,7 @@ public:
 		if (status == B_OK) {
 			locker.Lock();
 			fUsed += allocate;
-			cleared = true;
+			cleared = !fForked;
 			return B_OK;
 		}
 
@@ -343,7 +350,8 @@ private:
 			status_t status = _ResizeLastArea(allocate);
 			if (status == B_OK) {
 				allocated = _Insert((void*)oldTop, allocate);
-				mostlyClear = (allocated == (void*)oldTop);
+				mostlyClear = !fLastAreaForked
+					&& allocated == (void*)oldTop;
 				return B_OK;
 			}
 		}
@@ -368,6 +376,7 @@ private:
 		fLastAreaTop = newAreaBase + allocate;
 		fLastAreaSize = allocate;
 		fLastAreaReservedTop = newAreaBase + newReservation;
+		fLastAreaForked = false;
 
 		allocated = _Insert((void*)newAreaBase, allocate);
 		mostlyClear = (allocated == (void*)newAreaBase);
@@ -601,6 +610,9 @@ private:
 
 	ChunksByAddressTree	fChunksByAddressTree;
 	ChunksBySizeTree	fChunksBySizeTree;
+
+	bool		fForked;
+	bool		fLastAreaForked;
 
 	area_id		fLastArea;
 	addr_t		fLastAreaTop;
