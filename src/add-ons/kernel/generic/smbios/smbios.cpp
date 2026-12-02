@@ -28,6 +28,7 @@
 static device_manager_info* gDeviceManager;
 static char* sHardwareVendor = NULL;
 static char* sHardwareProduct = NULL;
+static uint8 sChassisType = 0;
 
 struct smbios {
 	uint32		anchor_string;
@@ -79,6 +80,8 @@ struct smbios_structure_header {
 enum {
 	SMBIOS_TYPE_BIOS 	= 0,
 	SMBIOS_TYPE_SYSTEM,
+	SMBIOS_TYPE_CHASSIS	= 3,
+	SMBIOS_TYPE_END		= 127
 };
 
 
@@ -92,6 +95,13 @@ struct smbios_system {
 	uint8		wakeup_type;
 	uint8		sku_number;
 	uint8		family;
+} _PACKED;
+
+
+struct smbios_chassis {
+	struct smbios_structure_header header;
+	uint8		manufacturer;
+	uint8		type;			// bit 7: the chassis has a lock
 } _PACKED;
 
 
@@ -195,7 +205,15 @@ smbios_scan()
 		struct smbios_structure_header* table
 			= (struct smbios_structure_header*)addr;
 
-		if (table->type == SMBIOS_TYPE_SYSTEM) {
+		if (table->type == SMBIOS_TYPE_END)
+			break;
+		if (table->type == SMBIOS_TYPE_CHASSIS && sChassisType == 0
+			&& table->length >= sizeof(struct smbios_chassis)) {
+			sChassisType = ((struct smbios_chassis*)table)->type & 0x7f;
+			TRACE("found chassis type %u\n", sChassisType);
+		}
+		if (table->type == SMBIOS_TYPE_SYSTEM && sHardwareVendor == NULL
+			&& sHardwareProduct == NULL) {
 			struct smbios_system *system = (struct smbios_system*)table;
 			TRACE("found System Information at %p\n", table);
 			TRACE("found vendor %u product %u\n", system->manufacturer,
@@ -208,7 +226,6 @@ smbios_scan()
 				sHardwareVendor = strdup(vendor);
 			if (product != NULL)
 				sHardwareProduct = strdup(product);
-			break;
 		}
 		addr += table->length;
 		for (; addr + 1 < tableEnd; addr++) {
@@ -223,6 +240,13 @@ smbios_scan()
 		sHardwareProduct);
 err:
 	delete_area(smbiosArea);
+}
+
+
+static uint8
+smbios_chassis_type()
+{
+	return sChassisType;
 }
 
 
@@ -258,6 +282,7 @@ static smbios_module_info sSMBIOSModule = {
 	},
 
 	smbios_match_vendor_product,
+	smbios_chassis_type,
 };
 
 
