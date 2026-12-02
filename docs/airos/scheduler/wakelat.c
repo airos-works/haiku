@@ -240,8 +240,11 @@ fair(int threads, int seconds, int priority)
 			max = v;
 	}
 	printf("KP fair threads=%d prio=%d total=%.0f min=%.0f max=%.0f "
-		"min/mean=%.2f kloops\n", threads, priority, total, min, max,
+		"min/mean=%.2f kloops each", threads, priority, total, min, max,
 		min * threads / total);
+	for (int i = 0; i < threads; i++)
+		printf("%c%.0f", i == 0 ? '=' : ',', sCounters[i * 8] / 4096.0 / 1000.0);
+	printf("\n");
 	fflush(stdout);
 }
 
