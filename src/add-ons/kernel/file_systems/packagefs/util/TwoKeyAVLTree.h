@@ -625,19 +625,19 @@ TWO_KEY_AVL_TREE_CLASS_NAME::_FindFirst(const PrimaryKey& key,
 	const NodeStrategy& strategy = fTreeMap.GetNodeStrategy();
 	Node* node = fTreeMap.RootNode();
 	Node* parent = NULL;
+	Node* found = NULL;
 
 	while (node) {
 		int cmp = fPrimaryKeyCompare(key, fGetPrimaryKey(
 			strategy.GetValue(node)));
 		if (cmp == 0) {
-			// found a matching node, now get the left-most node with that key
-			while (node->left && fPrimaryKeyCompare(key,
-				   	fGetPrimaryKey(strategy.GetValue(
-						strategy.GetNode(node->left)))) == 0) {
-				node = strategy.GetNode(node->left);
-			}
-
-			return node;
+			// A matching node, but not necessarily the left-most one: more
+			// can be anywhere in its left subtree, also below a smaller left
+			// child. Following only left children that match would miss
+			// those, and with them entries of an index query.
+			found = node;
+			node = strategy.GetNode(node->left);
+			continue;
 		}
 
 		parent = node;
@@ -647,6 +647,9 @@ TWO_KEY_AVL_TREE_CLASS_NAME::_FindFirst(const PrimaryKey& key,
 		else
 			node = strategy.GetNode(node->right);
 	}
+
+	if (found != NULL)
+		return found;
 
 	if (_parent != NULL)
 		*_parent = parent;
