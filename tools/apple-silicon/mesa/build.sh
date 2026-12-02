@@ -28,6 +28,13 @@
 # out/apple-image is the same library with its vendor file for the full
 # Apple image (APPLE_AGX_MESA in tools/apple-silicon/UserBuildConfig).
 #
+# The image's own copy is airos-ci's (deps/build-gl.sh, staged as
+# image-inputs/arm64/apple-agx: AIROS_CI_APPLE_AGX): built from
+# airos-works/mesa branch airos-25.3.6-asahi, which has this patch as
+# commits (on the same base) and a copy of apple_agx_haiku.h in include/.
+# A change to the patch or to that header goes to the branch as well, and
+# its new commit into airos-ci's forks/forks.lock.json (mesa-asahi).
+#
 # The trial directory's libglvnd is built from airos-works/libglvnd
 # (GLVND_SOURCE, a checkout of the branch that lets BGLView present into a
 # B_RGB30 frame buffer: apple-m1-rgb30) with the base's cross file, so that

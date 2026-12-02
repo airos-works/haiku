@@ -107,8 +107,8 @@ directories serves):
 	AIROS_CI_EGL = <inputs>/egl ;
 	AIROS_CI_DEMOS = <inputs>/demos ;
 	AIROS_CI_ADDONS = <inputs>/add-ons ;
-	# optional: OpenGL on the M1's GPU where apple_agx runs (below)
-	APPLE_AGX_MESA = <tools/apple-silicon/mesa/build.sh's out/apple-image> ;
+	# OpenGL on the M1's GPU (below): Mesa asahi, as airos-ci built it
+	AIROS_CI_APPLE_AGX = <inputs>/apple-agx ;
 	include <tree>/tools/apple-silicon/UserBuildConfig ;
 
 These change what the `haiku` package is built against (FreeType, OpenSSL,
@@ -123,12 +123,17 @@ What the other arm64 images have and this one leaves out:
   Adreno) and the ROCK 5's drivers and settings. OpenGL is there and
   drawn by the CPU: libglvnd and the Mesa library of the arm64 images,
   which falls back to its software rasterizer where it finds no GPU
-  (GLTeapot runs that way). The M1's GPU driver (`apple_agx`, off by
-  default) has its own Mesa (`tools/apple-silicon/mesa`, LAB.md "The
-  GPU"): a trial directory, or with `APPLE_AGX_MESA` an EGL vendor in the
-  image (`libEGL_mesa_asahi.so.0`, `05_mesa_asahi.json`) that libglvnd asks
+  (GLTeapot runs that way where there is no GPU). The M1's GPU has its
+  own Mesa, the asahi driver on `apple_agx`: an EGL vendor in the image
+  (`libEGL_mesa_asahi.so.0`, `05_mesa_asahi.json`) that libglvnd asks
   first and that offers a display only where the GPU's device answers;
-  with the driver off, as by default, the image's Mesa draws as before.
+  with the driver off (`enable false`), the image's Mesa draws as before.
+  airos-ci builds it (`deps/build-gl.sh`, from airos-works/mesa branch
+  `airos-25.3.6-asahi`, with the host's `asahi_clc`) and stages it as
+  `image-inputs/arm64/apple-agx`; the full image needs it
+  (`AIROS_CI_APPLE_AGX`). `APPLE_AGX_MESA` names another directory with
+  the same two files instead (`tools/apple-silicon/mesa/build.sh`'s
+  `out/apple-image`, for a Mesa under work), or `none`.
 - **The ROCK 5's hardware video decoder** inside the FFmpeg package, hidden
   by `/boot/system/settings/packages` as on the Raspberry Pi: video is
   decoded by the CPU.
@@ -176,7 +181,7 @@ there is in [STATUS.md](STATUS.md).
 | Panel size for the frame buffer (display scale) | `src/system/kernel/arch/arm64/arch_platform.cpp`, `src/add-ons/accelerants/framebuffer/` |
 | The always-on processor (AOP): a module shared by its services; the built-in microphones (its audio service and DMA) and the ambient light sensor | `src/add-ons/kernel/generic/apple_aop/` (`drivers/common/apple/apple_aop_module.h`); the drivers that publish them: `src/add-ons/kernel/drivers/audio/apple_aop/`, `.../drivers/sensor/apple_aop_als/` |
 | AFK rings and EPIC on RTKit endpoints | `src/add-ons/kernel/drivers/common/apple/apple_afk.cpp` |
-| GPU (AGX G13G, firmware 13.5): firmware start, init data, page tables, work submission, the asahi UAPI for Mesa (off by default; OpenGL 4.6 and ES 3.2 through Mesa's asahi driver, a trial directory or `APPLE_AGX_MESA` in the image: GLTeapot in windows) | `src/add-ons/kernel/drivers/graphics/apple_agx/` (render and compute: `agx_render.cpp`; the UAPI: `agx_uapi.cpp`; host test: `test/run.sh`, `test/fwcompare.py`; `headers/private/graphics/apple_agx/` (`apple_agx_haiku.h`, `asahi_drm.h`, `drm.h`), `src/bin/agx_tool`; the Linux-side capture for its kernel test: `tools/apple-silicon/agx-capture`); Mesa's asahi driver for air/OS and the GL test `agxgl`: `tools/apple-silicon/mesa/`; a started coprocessor's RTKit: `apple_rtkit.cpp` (`BootStarted()`); reserved memory: `src/system/boot/platform/efi/dtb.cpp` (`dtb_get_apple_reserved_memory()`) |
+| GPU (AGX G13G, firmware 13.5): firmware start, init data, page tables, work submission, the asahi UAPI for Mesa (on by default; OpenGL 4.6 and ES 3.2 through Mesa's asahi driver, which airos-ci builds from airos-works/mesa `airos-25.3.6-asahi` for the full image: GLTeapot and Summit on the GPU, straight into the screen) | `src/add-ons/kernel/drivers/graphics/apple_agx/` (render and compute: `agx_render.cpp`; the UAPI: `agx_uapi.cpp`; host test: `test/run.sh`, `test/fwcompare.py`; `headers/private/graphics/apple_agx/` (`apple_agx_haiku.h`, `asahi_drm.h`, `drm.h`), `src/bin/agx_tool`; the Linux-side capture for its kernel test: `tools/apple-silicon/agx-capture`); Mesa's asahi driver for air/OS (the patch and a trial build; the image's copy is airos-ci's `deps/build-gl.sh`) and the GL test `agxgl`: `tools/apple-silicon/mesa/`; a started coprocessor's RTKit: `apple_rtkit.cpp` (`BootStarted()`); reserved memory: `src/system/boot/platform/efi/dtb.cpp` (`dtb_get_apple_reserved_memory()`) |
 | Backlight of the built-in panel (display coprocessor, IOMFB; off by default) | `src/add-ons/kernel/drivers/graphics/apple_dcp/`, `headers/private/graphics/common/panel_control.h`, `src/add-ons/accelerants/framebuffer/panel.cpp`; DARTs adopted from the boot loader: `apple_dart.cpp` (`AdoptStream()`) |
 | Built-in camera: the image signal processor (ISP), its firmware's channels and commands; frames as NV12 | `src/add-ons/kernel/drivers/video/apple_isp/` (`headers/private/drivers/apple_isp.h`; test: `src/bin/isp_grab`); DARTs sharing one table, scattered mappings: `apple_dart.cpp` (`MirrorStream()`, `MapPages()`); power domains switched off again: `apple_soc.cpp` (`apple_pmgr_power_off_index()`) |
 | The camera in the Media Kit ("Built-in camera") | `src/add-ons/media/media-add-ons/usb_webcam/addons/apple_isp/`, `CamRoster::AddPlatformCameras()` |

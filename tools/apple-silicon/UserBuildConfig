@@ -22,14 +22,15 @@
 # AIROS_CI_FLUIDLITE, and HAIKU_ARM64_ZSTD_PACKAGES_DIR with
 # HAIKU_PACKAGE_DEFAULT_COMPRESSION = zstd). Those change what the haiku
 # package is built against, so the two profiles need a build directory each.
-# The image gets no GPU firmware (the M1's is Apple's, loaded before air/OS)
-# and by default no GPU user land. AIROS_CI_LIBS, AIROS_CI_EGL, AIROS_CI_DEMOS
-# and AIROS_CI_ADDONS may name libglvnd, the Mesa library (it draws in
-# software where it finds no GPU), GLTeapot and Terminal's OpenGL renderer;
-# leave out AIROS_CI_FIRMWARE and AIROS_CI_ADRENO. APPLE_AGX_MESA adds Mesa's
-# asahi driver for the M1's GPU (apple_agx, off by default), below. Not a release image (no
-# AIROS_CI_RELEASE_VERSION): no update feed is published for these machines.
-# docs/apple-silicon/README.md has an example.
+# The image gets no GPU firmware (the M1's is Apple's, loaded before air/OS).
+# AIROS_CI_LIBS, AIROS_CI_EGL, AIROS_CI_DEMOS and AIROS_CI_ADDONS name
+# libglvnd, the Mesa library (it draws in software where it finds no GPU),
+# GLTeapot and Terminal's OpenGL renderer; AIROS_CI_APPLE_AGX names Mesa's
+# asahi driver for the M1's GPU (airos-ci's deps/build-gl.sh stages it), which
+# the full image needs (below); leave out AIROS_CI_FIRMWARE and
+# AIROS_CI_ADRENO. Not a release image (no AIROS_CI_RELEASE_VERSION): no
+# update feed is published for these machines. docs/apple-silicon/README.md
+# has an example.
 
 if $(HAIKU_BUILD_PROFILE) = minimum-apple {
 	HAIKU_IMAGE_SIZE = 600 ;
@@ -98,15 +99,27 @@ rule UserBuildConfigRulePreImage
 		# own, read before the image's Mesa (05_ before 10_), which offers
 		# a display only where apple_agx's device answers (the driver on,
 		# its firmware running). Everywhere else, and with the driver off
-		# as it is by default, libglvnd goes on to the image's Mesa
-		# (softpipe). APPLE_AGX_MESA names the directory that
-		# tools/apple-silicon/mesa/build.sh makes (out/apple-image).
-		if $(APPLE_AGX_MESA) {
+		# ("enable false" in its settings), libglvnd goes on to the image's
+		# Mesa (softpipe). The library and its vendor file come from
+		# airos-ci (AIROS_CI_APPLE_AGX: deps/build-gl.sh builds them from
+		# airos-works/mesa airos-25.3.6-asahi); APPLE_AGX_MESA names another
+		# directory with the same two files (tools/apple-silicon/mesa/
+		# build.sh's out/apple-image, a Mesa under work), or "none".
+		local agxMesaDir = $(APPLE_AGX_MESA) ;
+		if ! $(agxMesaDir) {
+			agxMesaDir = $(AIROS_CI_APPLE_AGX) ;
+		}
+		if ! $(agxMesaDir) {
+			Exit "error: the Apple image needs the M1's Mesa: set"
+				"AIROS_CI_APPLE_AGX to airos-ci's staged apple-agx inputs"
+				"(or APPLE_AGX_MESA = none for an image without it)" ;
+		}
+		if $(agxMesaDir) != none {
 			local agxMesa = <apple-agx-mesa>libEGL_mesa_asahi.so.0 ;
-			SEARCH on $(agxMesa) = $(APPLE_AGX_MESA) ;
+			SEARCH on $(agxMesa) = $(agxMesaDir) ;
 			AddFilesToHaikuImage system non-packaged lib : $(agxMesa) ;
 			local agxVendor = <apple-agx-mesa>05_mesa_asahi.json ;
-			SEARCH on $(agxVendor) = $(APPLE_AGX_MESA) ;
+			SEARCH on $(agxVendor) = $(agxMesaDir) ;
 			AddFilesToHaikuImage system non-packaged add-ons opengl
 				egl_vendor.d : $(agxVendor) ;
 		}
@@ -233,9 +246,9 @@ rule UserBuildConfigRulePreImage
 			AddFilesToHaikuImage home config settings kernel drivers
 				: $(dcpSettings) : apple_dcp ;
 		}
-		# The GPU (apple_agx): off by default, as it starts a firmware that
-		# only a restart can stop; the tool shows what it did
-		# (docs/apple-silicon/LAB.md, "The GPU").
+		# The GPU (apple_agx, on by default): a lab's settings (tracing,
+		# "start false", the crash test) and the tool that shows what it
+		# did (docs/apple-silicon/LAB.md, "The GPU").
 		if $(APPLE_LAB_AGX) = 1 {
 			# a lab's own file (APPLE_LAB_AGX_SETTINGS, also the boot
 			# archive's: AppleBootImage), else the tree's

@@ -173,7 +173,7 @@ and so has none of this:
 | the Bluetooth stack outside the package and the `bcm4377` settings (`APPLE_LAB_BLUETOOTH`) | switches on a driver that has not been run on hardware |
 | the `apple_audio` settings (`APPLE_LAB_AUDIO`) | switches on a driver that has not been run on hardware |
 | the `apple_dcp` settings (`APPLE_LAB_DCP`) | switches on the panel's backlight driver, which talks to the coprocessor that shows the picture; nobody has looked at the panel while it runs |
-| the `apple_agx` settings and `agx_tool` (`APPLE_LAB_AGX`), the driver in the boot archive (`APPLE_BOOT_ARCHIVE_AGX`), a driver that can crash the firmware (`APPLE_LAB_AGX_CRASH_TEST`) | starts the GPU's firmware, which only a restart stops; the crash test on purpose |
+| the `apple_agx` settings and `agx_tool` (`APPLE_LAB_AGX`), the driver in the boot archive (`APPLE_BOOT_ARCHIVE_AGX`), a driver that can crash the firmware (`APPLE_LAB_AGX_CRASH_TEST`) | the driver is on in every image; these add the lab's tracing and tools, a driver from outside the system, and the crash test on purpose |
 
 The lab's image files (`build/airos-apple-minimum.image`,
 `build-airos/airos-apple.image`, the stick, the SSD's partition) therefore never leave the lab, and nothing under `state/`
@@ -2029,9 +2029,11 @@ the GPU with the same pixels as Fedora's on this Mac ("Mesa on the GPU",
 below), and in windows: GLTeapot, GLInfo and other BGLView applications
 on the desktop ("On screen", below; milestone 4), straight into the
 screen, Summit composited on the GPU ("Into the screen, and Summit",
-below; milestone 5). The GPU's Mesa is a
-trial directory a program is started with, or with `APPLE_AGX_MESA` an
-EGL vendor in the full image that is used only where the device answers. The kernel test of milestone 2
+below; milestone 5). The GPU's Mesa is an EGL vendor in the full image
+that is used only where the device answers, built by airos-ci from
+airos-works/mesa branch `airos-25.3.6-asahi` ("Shipping", below;
+milestone 6); `tools/apple-silicon/mesa/build.sh` still makes a trial
+directory a program is started with, for a Mesa under work. The kernel test of milestone 2
 (`agx_tool replay`, a render Mesa built on Linux) is still there. The
 design, the routes and what was found are in the plan; the not obvious
 things in BOOT.md ("The GPU").
@@ -2078,15 +2080,20 @@ statistics, events, ktrace) on every mailbox interrupt and ten times a
 second. The firmware switches the GPU on and off by itself; a "kick"
 doorbell wakes it.
 
-It refuses any firmware but 13.5.0 (`apple,firmware-compat`), any GPU but
-a G13G with one cluster, and a second start in one boot (a driver loaded
+It refuses any firmware but 13.5.0 (`apple,firmware-compat`; checked
+before anything else, with the device tree's other properties the driver
+needs: on anything else it logs "not used: ..." and publishes no device),
+any GPU but a G13G with one cluster (the ID registers, read once its power
+domain is on: "not used: not a G13G ..."; the device then answers no
+request), and a second start in one boot (a driver loaded
 again: a firmware cannot be started twice). It never touches the frame
 buffer or the display coprocessor. A crashed firmware stays crashed until
 the Mac restarts; the driver then says so and does nothing more.
 
-Off unless `/boot/home/config/settings/kernel/drivers/apple_agx` says so:
+On by default since milestone 6; `/boot/home/config/settings/kernel/drivers/apple_agx`
+switches it off and holds the lab's options:
 
-	enable true
+	enable false           # off: no firmware start, no device (Mesa's asahi vendor steps aside)
 	start false            # only the probe: the firmware is not contacted
 	trace true             # every RTKit message, every GPU on/off, the I/O mappings
 	idle_timestamp false   # leave out m1n1's idle time stamp update
@@ -2654,16 +2661,81 @@ of hwtest, desktop at 200 %, firmware 13.5.0):**
   them with the driver on after GPU work); #270 was not seen. With the driver off
   `gles2-draw-probe` and GLTeapot drew with the image's softpipe.
 
+### Shipping (milestone 6)
+
+**How it is built.** The Mesa of the image is no longer a local build:
+airos-works/mesa has a branch `airos-25.3.6-asahi` (the native Panfrost
+commit of `airos-25.3.6`, the base `mesa-haiku-asahi.patch` applies to;
+that branch's hgl build race and program name fixes; the patch as the
+five commits of milestones 3 to 5; a copy of `apple_agx_haiku.h` in
+`include/`, so that no Haiku tree is on the include path). airos-ci pins
+it (`forks/forks.lock.json`, `mesa-asahi`) and its arm64 GL build
+(`deps/build-gl.sh`, which every ROCK 5 and Pi image build and the
+dependencies workflow run) builds `asahi_clc` for the host once, then the
+library, and stages `libEGL_mesa_asahi.so.0` and `05_mesa_asahi.json` as
+`image-inputs/arm64/apple-agx`; an arm64 image build copies them into its
+inputs (`apple-agx`, `AIROS_CI_APPLE_AGX`). No CI image carries them.
+The Apple image (`@apple-airos`) needs them: `tools/apple-silicon/UserBuildConfig`
+takes `AIROS_CI_APPLE_AGX` (or `APPLE_AGX_MESA`, a directory with the same
+two files, or `none`) and stops the build without. The build refuses the
+asahi Mesa (a warning; the other boards' GL goes on) when the branch's
+`apple_agx_haiku.h` is not the Haiku tree's. `tools/apple-silicon/mesa/build.sh`
+stays, for a Mesa under work; a change to the patch goes to the branch too.
+
+**The driver** is on by default (`enable false` switches it off). It
+checks the device tree before it starts anything: firmware compatibility
+13.5.0 and the registers, mailbox and reserved memory it needs, else "not
+used: ..." in the syslog and no device; the compatible is
+`apple,agx-t8103`, and a GPU that is not a G13G (ID registers) gets a
+device that answers no request. Mesa's vendor then offers no display and
+libglvnd goes on to the image's Mesa.
+
+**What was seen (2026-12-03, M1 iMac natively from the SSD, full image of
+hwtest 82a879aac6 with the driver's default on, no `apple_agx` settings
+file; the image's inputs: airos-ci's arm64 staging of 2026-12-03 with the
+GL stack and `apple-agx` from `deps/build-gl.sh`, whose library is byte for
+byte the one CI's run of airos-ci e4beccd staged):**
+
+- At start the driver came up by itself ("initialized", firmware 13.5.0);
+  `gles2-draw-probe`: "Apple M1 (G13G B1)", PASS; Summit composited on the
+  GPU and presented into the screen; 115 packages; nothing of the earlier
+  trial setup on the disk (`~/agx-mesa`, the patched libGL in
+  `system/non-packaged/lib`, `~/ci-libs`).
+- **Soak, two hours** (`run/agx/m6-soak.py`, `m6-soak.txt` in the lab
+  tree): Summit over the whole screen with five tabs (the Aquarium with 500
+  and with 1,000 fish, three long Wikipedia pages); every 29 s the next tab
+  selected and a scroll burst measured (`frame_stats`), the driver's report
+  read; every fifth cycle a GLTeapot started, two cycles later quit (50
+  times); every tenth a reload and a `glviewbench` window at 1024x768 for
+  5 s (24 times); every 7 minutes one of the Aquarium tabs reloaded (13
+  times). 249 cycles: 55.3 to 60.7 frames/s in the bursts (mean 59.9,
+  median p95 gap 16.8 ms, longest gap 54.1 ms), 11,625,617 GPU jobs, no
+  fault, timeout or firmware crash, no `apple_agx` line in the syslog
+  (the table pool had grown to two chunks before the start), no crash
+  report or lost web process; the UAT's tables between 190 and 214, GPU
+  objects at most 1,319 and back to 293 at the end with Summit's seven
+  files open (306 at the start).
+- **Restarts** (`run/agx/m6-restarts.txt`): four `shutdown -r` after GPU
+  work (`gles2-draw-probe` and a GLTeapot each time), back in Fedora in 52
+  to 53 s and in the install again 62 to 63 s later, the driver
+  initialized every time; two more around the off switch (`enable false`
+  in the settings: "off", no device, `gles2-draw-probe` PASS on the
+  image's softpipe; the file then removed). #270 was not seen.
+- **Elsewhere** (`tools/apple-silicon/qemu-image-test.sh`, an arm64 QEMU,
+  the same image): no `apple_agx` line, no device; GLES drawn by the
+  image's Mesa (`GL_RENDERER=softpipe`, "Mesa 25.3.6 (git-d8bd4afaf6)",
+  the Panfrost build): the asahi vendor offered nothing.
+- The SSD's 14 reference ranges outside the partition unchanged
+  (`run/agx/sentinels-m6-start.txt`, `-end.txt`).
+
 ### Not done, and how
 
 1. **The firmware log channel** delivered no message in any boot, not
    with work either (1,000 renders, a timeout and its recovery): it is
    silent at its levels as Linux' is.
-2. **Presentation into the screen** (milestone 5) needs libGL with
-   `accept_formats()` (airos-works/libglvnd branch `apple-m1-rgb30`) for
-   BGLView; the image's libGL is airos-ci's, which presents into
-   `B_RGB30` frame buffers never, so a BGLView there goes through the
-   bitmap (Summit's present needs only this Mesa). The present's
+2. **Presentation into the screen**: BGLView needs libGL with
+   `accept_formats()`, which airos-ci's libglvnd has since b202d11 (the
+   image's libGL since milestone 6). The present's
    submission waits in the kernel for the frame's render (Summit's
    compositing thread waits 0.6 to 0.75 ms a frame there); a submission
    queued behind its input fences would not. The app_server's copy of the
@@ -2677,7 +2749,13 @@ of hwtest, desktop at 200 %, firmware 13.5.0):**
    are queued, and buffers that are not physically contiguous (the
    16 KiB pool of the plan's 4.3) are not done; the largest buffers so far
    (the panel's size: 45 MB) were allocated without failures, also in the
-   hour of Summit with several tabs.
+   hour of Summit with several tabs and in milestone 6's two hours.
+   Both were left out of milestone 6: user time stamps need the user's
+   time stamp buffers mapped into the firmware's half of the GPU's
+   address space for as long as their jobs run (and the time base Mesa is
+   given checked against what the firmware writes), a change to the
+   submission path after the soak that would want a soak of its own; no
+   allocation has failed yet to make the pool pressing.
 
 ### Assumed, not verified
 
