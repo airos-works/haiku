@@ -1634,12 +1634,31 @@ driver_module_info gXHCIFDTDriver = {
 	NULL
 };
 
+/*!	Suspend to idle (arm64's arch_s2idle.cpp, the only caller on these
+	machines): the controller stays powered, its ports go to U3 and it is
+	halted, as on PCI (XHCI::Suspend()). */
+static status_t
+suspend_fdt_bus(void* cookie, int32 state)
+{
+	return ((XHCI*)cookie)->Suspend(state);
+}
+
+
+static status_t
+resume_fdt_bus(void* cookie)
+{
+	return ((XHCI*)cookie)->Resume();
+}
+
+
 usb_bus_interface gXHCIFDTBus = {
 	{
 		{ XHCI_FDT_BUS, 0, NULL },
 		NULL, NULL,
 		init_fdt_bus,
 		uninit_fdt_bus,
-		NULL, NULL, NULL
+		NULL, NULL, NULL,
+		suspend_fdt_bus,
+		resume_fdt_bus
 	}
 };

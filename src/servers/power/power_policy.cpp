@@ -34,6 +34,11 @@
 
 extern "C" status_t _kern_generic_syscall(const char* subsystem,
 	uint32 function, void* buffer, size_t bufferSize);
+#elif defined(__aarch64__)
+#	include <arch/arm64/arch_suspend.h>
+
+extern "C" status_t _kern_generic_syscall(const char* subsystem,
+	uint32 function, void* buffer, size_t bufferSize);
 #endif
 
 
@@ -65,7 +70,15 @@ PowerPolicy::PowerPolicy(BServer* server)
 	fSawExternal(false),
 	fNoExternalSince(0),
 	fACBrightness(-1),
-	fWokeUp(0)
+	fWokeUp(0),
+	fSleeping(false),
+	fSleepStatistics(false),
+	fSleepOnRequest(false),
+	fLastSleepStatus(B_NO_INIT),
+	fLastSlept(0),
+	fLastEntry(0),
+	fLastExit(0),
+	fLastPower(-1)
 {
 	LoadSettings();
 }
@@ -90,8 +103,12 @@ PowerPolicy::SettingsPath()
 	action applies with external displays, too), "deep_sleep_minutes 30",
 	"deep_sleep auto" (or "s3", suspend to RAM, or "s2idle", suspend to
 	idle; auto is S3 where the firmware does not ask for suspend to idle)
-	and "sleep_check_seconds 0". A changed file applies to the current power
-	source at once.
+	and "sleep_check_seconds 0"; "sleep_on_request false" (whether the
+	Deskbar and systemsleep may put the machine to sleep, where the platform
+	can wake it again; off until someone has woken a Mac with its button)
+	and
+	"sleep_statistics false" (the machine's power read in the sleep). A
+	changed file applies to the current power source at once.
 */
 void
 PowerPolicy::LoadSettings()
@@ -145,6 +162,11 @@ PowerPolicy::LoadSettings()
 			else
 				fDeepSleepState = -1;
 		}
+
+		fSleepOnRequest = get_driver_boolean_parameter(handle,
+			"sleep_on_request", false, true);
+		fSleepStatistics = get_driver_boolean_parameter(handle,
+			"sleep_statistics", false, true);
 		unload_driver_settings(handle);
 	}
 
@@ -398,7 +420,123 @@ bool
 PowerPolicy::JustWokeUp()
 {
 	BAutolock _(fLock);
-	return fWokeUp != 0 && system_time() - fWokeUp < 3000000;
+	return fSleeping || (fWokeUp != 0 && system_time() - fWokeUp < 3000000);
+}
+
+
+void
+PowerPolicy::_SetSleeping(bool sleeping)
+{
+	BAutolock _(fLock);
+	fSleeping = sleeping;
+	if (!sleeping)
+		fWokeUp = system_time();
+}
+
+
+/*!	Whether the machine may be put to sleep on request ("Sleep" in the
+	Deskbar, systemsleep): if the settings say so ("sleep_on_request true")
+	and the platform says something can wake it again (an Apple Silicon
+	Mac: its power button). Off by default: the button has not ended a sleep
+	yet with someone at the Mac (its interrupt has, see the Apple Silicon
+	LAB.md, "Sleep"). Not on x86 yet, whose machines sleep when their lid
+	is closed.
+*/
+bool
+PowerPolicy::CanSleepOnRequest()
+{
+	{
+		BAutolock _(fLock);
+		if (!fSleepOnRequest)
+			return false;
+	}
+#if defined(__aarch64__)
+	arm64_suspend_info info = {};
+	if (_kern_generic_syscall(ARM64_SUSPEND_SYSCALLS, ARM64_SUSPEND_GET_INFO,
+			&info, sizeof(info)) != B_OK) {
+		return false;
+	}
+	return info.can_sleep != 0;
+#else
+	return false;
+#endif
+}
+
+
+/*!	Sleeps until a wake event, or until \a timeoutSeconds passed (0 never):
+	the display off, the wired interfaces down, as for a closed lid. After
+	a while the sleep gets deeper, as there.
+*/
+void
+PowerPolicy::SleepOnRequest(int32 timeoutSeconds, BMessage& reply)
+{
+	if (!CanSleepOnRequest()) {
+		printf("power_daemon: asked to sleep; this machine cannot\n");
+		reply.AddInt32("status", B_NOT_SUPPORTED);
+		return;
+	}
+	printf("power_daemon: going to sleep on request%s\n",
+		timeoutSeconds > 0 ? " (with a timeout)" : "");
+
+	bool gui = _InitGUI();
+	if (gui)
+		BScreen().SetDPMS(B_DPMS_OFF);
+
+	InterfaceList interfaces;
+	_TakeDownWiredInterfaces(interfaces);
+
+	bigtime_t end = timeoutSeconds > 0
+		? real_time_clock_usecs() + timeoutSeconds * 1000000LL : 0;
+	bigtime_t deepAt = 0;
+	{
+		BAutolock _(fLock);
+		if (fDeepSleepMinutes > 0 && end == 0) {
+			deepAt = real_time_clock_usecs()
+				+ fDeepSleepMinutes * 60000000LL;
+		}
+	}
+
+	bool deep = false;
+	bigtime_t slept = 0;
+	sleep_result result;
+	while (true) {
+		bigtime_t timeout = 0;
+		if (end != 0) {
+			timeout = std::max(end - real_time_clock_usecs(),
+				(bigtime_t)1000);
+		} else if (!deep && deepAt != 0) {
+			timeout = std::max(deepAt - real_time_clock_usecs(),
+				(bigtime_t)1000);
+		}
+		result = _Sleep(deep, timeout);
+		{
+			BAutolock _(fLock);
+			slept += fLastSlept;
+		}
+		if (result == kSleepTimedOut && end == 0 && !deep) {
+			printf("power_daemon: asleep for %" B_PRId32 " minutes, sleeping "
+				"deeper\n", fDeepSleepMinutes);
+			deep = true;
+			continue;
+		}
+		break;
+	}
+
+	_BringUpInterfaces(interfaces);
+	if (gui)
+		BScreen().SetDPMS(B_DPMS_ON);
+
+	BAutolock _(fLock);
+	reply.AddInt32("status", result == kSleepFailed ? fLastSleepStatus : B_OK);
+	if (result != kSleepFailed) {
+		reply.AddInt64("slept", slept);
+		reply.AddString("woken by", result == kSleepTimedOut
+			? "the timeout" : fLastWokenBy.String());
+		reply.AddInt64("entry", fLastEntry);
+		reply.AddInt64("exit", fLastExit);
+		if (fLastPower >= 0)
+			reply.AddInt32("power", fLastPower);
+	}
 }
 
 
@@ -565,6 +703,57 @@ PowerPolicy::_Sleep(bool deep, bigtime_t timeout)
 		args.s0i3_blockers);
 	// (the RTC alarm or the deadline, which do not come early)
 	if (args.wake_reason == X86_S2IDLE_WAKE_TIMEOUT && forTimeout)
+		return kSleepTimedOut;
+	return kWokeUp;
+#elif defined(__aarch64__)
+	// Suspend to idle is the only sleep (Apple Silicon has no firmware
+	// sleep state). The kernel refuses a sleep without a timeout where
+	// nothing could wake the machine.
+	arm64_suspend_s2idle_args args = {};
+	if (!deep)
+		args.flags = ARM64_SUSPEND_LIGHT_SLEEP;
+	{
+		BAutolock _(fLock);
+		if (fSleepStatistics)
+			args.flags |= ARM64_SUSPEND_SAMPLE_POWER;
+		if (fSleepCheck > 0)
+			args.timeout_ms = fSleepCheck * 1000;
+	}
+	bool forTimeout = false;
+	if (timeout > 0 && (args.timeout_ms == 0
+			|| timeout / 1000 < (bigtime_t)args.timeout_ms)) {
+		args.timeout_ms = std::max(timeout / 1000, (bigtime_t)1);
+		forTimeout = true;
+	}
+	_SetSleeping(true);
+	status_t status = _kern_generic_syscall(ARM64_SUSPEND_SYSCALLS,
+		ARM64_SUSPEND_ENTER_S2IDLE, &args, sizeof(args));
+	_SetSleeping(false);
+
+	BAutolock _(fLock);
+	fLastSleepStatus = status;
+	if (status != B_OK) {
+		printf("power_daemon: cannot sleep: %s\n", strerror(status));
+		return kSleepFailed;
+	}
+	fLastSlept = args.slept_us;
+	fLastEntry = args.entry_us;
+	fLastExit = args.exit_us;
+	fLastPower = args.power_mw_average;
+	fLastWokenBy = args.wake_reason == ARM64_S2IDLE_WAKE_TIMEOUT
+		? "the timeout" : args.wake_source;
+	printf("power_daemon: woke up from a%s sleep after %" B_PRIu64 " s (%s); "
+		"%" B_PRIu32 " wake-ups, going to sleep took %" B_PRIu64 " ms, waking "
+		"up %" B_PRIu64 " ms\n", deep ? " deep" : "", args.slept_us / 1000000,
+		fLastWokenBy.String(), args.idle_rounds, args.entry_us / 1000,
+		args.exit_us / 1000);
+	if (args.power_samples > 0) {
+		printf("power_daemon: power in the sleep %" B_PRId32 ".%03" B_PRId32
+			" W on average (%" B_PRIu32 " readings)\n",
+			args.power_mw_average / 1000, args.power_mw_average % 1000,
+			args.power_samples);
+	}
+	if (args.wake_reason == ARM64_S2IDLE_WAKE_TIMEOUT && forTimeout)
 		return kSleepTimedOut;
 	return kWokeUp;
 #else

@@ -513,6 +513,38 @@ apple_idle(int32 cpu)
 }
 
 
+/*!	The sleep's idle (arch_s2idle.cpp): called with interrupts disabled, so
+	that whoever calls it can look for a wake-up first without missing one;
+	a pending interrupt ends the wait all the same. The deepest state that
+	keeps the core's timer and interrupts: Apple's deep WFI (where it is
+	on), else WFI (a PSCI power-down would need a timer due later, see
+	above). Returns whether the core was powered down.
+*/
+bool
+arm64_cpu_idle_interrupts_disabled()
+{
+	int32 cpu = smp_get_current_cpu();
+	if (!sApple || !sEnabled) {
+		arm64_wfi();
+		return false;
+	}
+
+	idle_stats& stats = sStats[cpu];
+	bigtime_t start = system_time();
+	atomic_set64(&stats.downSince, start);
+	uint64 result = arm64_apple_deep_wfi();
+	atomic_set64(&stats.downSince, 0);
+	stats.poweredDown++;
+	stats.timeDown += system_time() - start;
+	stats.spurious += (uint32)result;
+	if ((result & (1ULL << 32)) != 0)
+		stats.lostRegisters++;
+	if ((result & (1ULL << 33)) != 0)
+		stats.lostFPRegisters++;
+	return true;
+}
+
+
 extern "C" void
 arm64_cpu_idle()
 {

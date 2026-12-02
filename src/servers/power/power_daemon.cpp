@@ -13,10 +13,12 @@
 #include "power_policy.h"
 #include "thermal_trip_monitor.h"
 
+#include <Autolock.h>
 #include <Roster.h>
 #include <Server.h>
 
 #include <PathMonitor.h>
+#include <PowerDaemon.h>
 
 #include <map>
 
@@ -39,8 +41,17 @@ private:
 			void				_EventLoop();
 	static	status_t			_EventLooper(void *arg);
 
+			void				_HandleSleepRequests();
+
 			thread_id			fEventThread;
 			PowerPolicy			fPolicy;
+			sem_id				fSleepRequestSem;
+			BLocker				fSleepRequestLock;
+			BObjectList<BMessage, true> fSleepRequests;
+				// detached POWER_DAEMON_SLEEP messages, answered by the
+				// event thread after the sleep (as the lid's sleep, so that
+				// the press of the power button that woke the machine is
+				// seen after it)
 			PowerMonitor*		fPowerMonitors[4];
 			uint32				fMonitorCount;
 
@@ -62,6 +73,9 @@ PowerManagementDaemon::PowerManagementDaemon()
 	:
 	BServer("application/x-vnd.Haiku-powermanagement", false, NULL),
 	fPolicy(this),
+	fSleepRequestSem(create_sem(0, "power daemon sleep requests")),
+	fSleepRequestLock("power daemon sleep requests"),
+	fSleepRequests(4),
 	fMonitorCount(0),
 	fQuitRequested(false)
 {
@@ -114,6 +128,7 @@ PowerManagementDaemon::PowerManagementDaemon()
 PowerManagementDaemon::~PowerManagementDaemon()
 {
 	fQuitRequested = true;
+	delete_sem(fSleepRequestSem);
 	for (uint32 i = 0; i < fMonitorCount; i++)
 		delete fPowerMonitors[i];
 	status_t status;
@@ -136,6 +151,18 @@ PowerManagementDaemon::MessageReceived(BMessage* message)
 		}
 		return;
 	}
+	if (message->what == BPrivate::POWER_DAEMON_CAN_SLEEP) {
+		BMessage reply(B_REPLY);
+		reply.AddBool("can sleep", fPolicy.CanSleepOnRequest());
+		message->SendReply(&reply);
+		return;
+	}
+	if (message->what == BPrivate::POWER_DAEMON_SLEEP) {
+		BAutolock _(fSleepRequestLock);
+		if (fSleepRequests.AddItem(DetachCurrentMessage()))
+			release_sem(fSleepRequestSem);
+		return;
+	}
 	if (message->what == B_SOME_APP_QUIT) {
 		int32 team;
 		if (message->FindInt32("be:team", &team) == B_OK)
@@ -156,19 +183,38 @@ PowerManagementDaemon::_EventLooper(void* arg)
 }
 
 
+/*!	Sleeps for each request in turn, and answers it afterwards. */
+void
+PowerManagementDaemon::_HandleSleepRequests()
+{
+	while (acquire_sem_etc(fSleepRequestSem, 1, B_RELATIVE_TIMEOUT, 0)
+			== B_OK) {
+		BMessage* request;
+		{
+			BAutolock _(fSleepRequestLock);
+			request = fSleepRequests.RemoveItemAt(0);
+		}
+		if (request == NULL)
+			continue;
+		BMessage reply(B_REPLY);
+		fPolicy.SleepOnRequest(request->GetInt32("timeout", 0), reply);
+		request->SendReply(&reply);
+		delete request;
+	}
+}
+
+
 void
 PowerManagementDaemon::_EventLoop()
 {
-	if (fMonitorCount == 0)
-		return;
-
 	std::map<int, PowerMonitor*> descriptorMap;
 
 	size_t fdCount = 0;
 	for (uint32 i = 0; i < fMonitorCount; i++)
 		fdCount += fPowerMonitors[i]->FDs().size();
 
-	object_wait_info info[fdCount];
+	// (and the sleep requests' semaphore, the last one)
+	object_wait_info info[fdCount + 1];
 	uint32 index = 0;
 	for (uint32 i = 0; i < fMonitorCount; i++) {
 		const std::set<int>& fds = fPowerMonitors[i]->FDs();
@@ -180,11 +226,15 @@ PowerManagementDaemon::_EventLoop()
 			++index;
 		}
 	}
+	info[fdCount].object = fSleepRequestSem;
+	info[fdCount].type = B_OBJECT_TYPE_SEMAPHORE;
+	info[fdCount].events = B_EVENT_ACQUIRE_SEMAPHORE;
 	while (!fQuitRequested) {
 		bigtime_t timeout = fPolicy.PollInterval();
 		ssize_t count = timeout == B_INFINITE_TIMEOUT
-			? wait_for_objects(info, fdCount)
-			: wait_for_objects_etc(info, fdCount, B_RELATIVE_TIMEOUT, timeout);
+			? wait_for_objects(info, fdCount + 1)
+			: wait_for_objects_etc(info, fdCount + 1, B_RELATIVE_TIMEOUT,
+				timeout);
 		if (count > 0) {
 			// handle events and reset events
 			for (uint32 i = 0; i < fdCount; i++) {
@@ -193,10 +243,16 @@ PowerManagementDaemon::_EventLoop()
 				else
 					info[i].events = B_EVENT_READ;
 			}
+			if ((info[fdCount].events & B_EVENT_ACQUIRE_SEMAPHORE) != 0)
+				_HandleSleepRequests();
+			info[fdCount].events = B_EVENT_ACQUIRE_SEMAPHORE;
 		} else {
 			for (uint32 i = 0; i < fdCount; i++)
 				info[i].events = B_EVENT_READ;
+			info[fdCount].events = B_EVENT_ACQUIRE_SEMAPHORE;
 		}
+		if (fQuitRequested)
+			break;
 		fPolicy.Poll();
 	}
 }

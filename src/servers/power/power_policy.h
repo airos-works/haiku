@@ -7,6 +7,7 @@
 
 
 #include <Locker.h>
+#include <Message.h>
 #include <NetworkAddress.h>
 #include <ObjectList.h>
 #include <String.h>
@@ -41,6 +42,13 @@ public:
 
 			bool				JustWokeUp();
 				// a power button press right after sleeping woke the machine
+				// (or while it sleeps)
+
+			bool				CanSleepOnRequest();
+			void				SleepOnRequest(int32 timeoutSeconds,
+									BMessage& reply);
+				// "Sleep" in the Deskbar, systemsleep: until a wake event
+				// (the power button), or the timeout (seconds, 0 none)
 
 			bigtime_t			PollInterval();
 			void				Poll();
@@ -76,6 +84,7 @@ private:
 			void				_LidClosed(lid_action action,
 									bool clamshell);
 			sleep_result		_Sleep(bool deep, bigtime_t timeout);
+			void				_SetSleeping(bool sleeping);
 			int32				_DeepSleepState();
 			bool				_WaitForLidOpen(bigtime_t timeout);
 			void				_TakeDownWiredInterfaces(
@@ -120,6 +129,21 @@ private:
 			float				fACBrightness;
 				// what it was on AC, restored when plugged in again
 			bigtime_t			fWokeUp;
+			bool				fSleeping;
+			bool				fSleepStatistics;
+				// "sleep_statistics true": the kernel reads the machine's
+				// power in the sleep (where the platform can), for the log
+			bool				fSleepOnRequest;
+				// "sleep_on_request": the Deskbar and systemsleep may put the
+				// machine to sleep (where the platform can wake it again)
+
+			// the last sleep, for the reply to a request
+			status_t			fLastSleepStatus;
+			bigtime_t			fLastSlept;
+			bigtime_t			fLastEntry;
+			bigtime_t			fLastExit;
+			int32				fLastPower;
+			BString				fLastWokenBy;
 
 			std::set<team_id>	fPerformanceTeams;
 };

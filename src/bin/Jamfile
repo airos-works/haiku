@@ -25,6 +25,8 @@ AddResources urlwrapper : urlwrapper.rdef ;
 
 ObjectSysHdrs listimage.c :
 	[ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
+# systemsleep -k: the kernel's suspend interface
+ObjectHdrs systemsleep.cpp : [ FDirName $(HAIKU_TOP) headers private kernel ] ;
 
 # standard commands that don't need any additional library
 StdBinCommands
@@ -128,6 +130,7 @@ StdBinCommands
 	setdecor.cpp
 	settype.cpp
 	spybmessage.cpp
+	systemsleep.cpp
 	urlwrapper.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] : $(haiku-utils_rsrc) ;
 

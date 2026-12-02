@@ -16,6 +16,7 @@ KernelMergeObject kernel_arch_arm64.o :
 	arch_cpu.cpp
 	arch_cpu_idle.cpp
 	arch_cpu_suspend.S
+	arch_s2idle.cpp
 	arch_debug_console.cpp
 	arch_debug.cpp
 	arch_user_debugger.cpp

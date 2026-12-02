@@ -155,6 +155,7 @@ AppleRTKit::AppleRTKit(const char* name)
 	fQueueHead(0),
 	fQueueCount(0),
 	fQueueLost(0),
+	fInterruptMessages(0),
 	fQueueSem(-1),
 	fVector(-1),
 	fLogEntries(0),
@@ -237,7 +238,9 @@ AppleRTKit::_ReadMailbox(uint64& message, uint32& endpoint)
 bool
 AppleRTKit::_Receive(uint64& message, uint32& endpoint)
 {
-	if (fVector < 0)
+	// (what the interrupt handler queued is taken after DisableInterrupt(),
+	// too)
+	if (fVector < 0 && fQueueCount == 0)
 		return _ReadMailbox(message, endpoint);
 
 	cpu_status state = disable_interrupts();
@@ -279,6 +282,7 @@ AppleRTKit::_HandleInterrupt(void* data)
 		if (!rtkit->_ReadMailbox(queued.message, queued.endpoint))
 			break;
 		rtkit->fQueueCount++;
+		rtkit->fInterruptMessages++;
 		received++;
 	}
 	release_spinlock(&rtkit->fQueueLock);
@@ -327,6 +331,17 @@ AppleRTKit::DisableInterrupt()
 	(void)vector;
 	delete_sem(fQueueSem);
 	fQueueSem = -1;
+}
+
+
+bool
+AppleRTKit::HasReceived()
+{
+	if (fMailbox == NULL)
+		return false;
+	return fQueueCount > 0
+		|| (*(volatile uint32*)(fMailbox + MBOX_I2A_CONTROL)
+			& MBOX_CONTROL_EMPTY) == 0;
 }
 
 

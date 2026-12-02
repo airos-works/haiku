@@ -117,6 +117,15 @@ public:
 	//!	Ends a WaitForMessage() early (from another thread).
 			void				Wake();
 
+	/*!	Whether something was received that Poll() has not taken yet (queued
+		by the interrupt, or still in the mailbox). Can be called with
+		interrupts disabled.
+	*/
+			bool				HasReceived();
+	//!	How many messages the interrupt handler has taken so far.
+			uint32				InterruptMessages() const
+									{ return fInterruptMessages; }
+
 			bool				HasCrashed() const { return fCrashed; }
 
 	//!	Whether the firmware listed \a endpoint (known after Boot()).
@@ -183,6 +192,7 @@ private:
 			uint32				fQueueHead;
 			uint32				fQueueCount;
 			uint32				fQueueLost;
+			uint32				fInterruptMessages;
 			sem_id				fQueueSem;
 			int32				fVector;
 			uint32				fLogEntries;

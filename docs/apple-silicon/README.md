@@ -160,6 +160,7 @@ there is in [STATUS.md](STATUS.md).
 | Posted device memory | `src/system/kernel/arch/arm64/VMSAv8TranslationMap.cpp`, `arch_platform.cpp` |
 | System management controller: GPIOs, clock, power, sensors, notifications | `src/add-ons/kernel/generic/apple_smc/` |
 | Sensors of the controller: temperatures for AirTop and the like, power, voltage, current, fan (not yet run) | `src/add-ons/kernel/drivers/power/apple_smc_sensors/` |
+| Sleep (suspend to idle): the arm64 half, the SMC's wake interrupt, sleep on request | `src/system/kernel/arch/arm64/arch_s2idle.cpp` (`headers/private/kernel/arch/arm64/arch_suspend.h`, the hooks in `arch_platform_hooks.h`), `src/add-ons/kernel/generic/apple_smc/` (`smc_sleep_*`), `src/servers/power/power_policy.cpp` (`SleepOnRequest()`), `src/bin/systemsleep.cpp`, the Deskbar's Shutdown menu |
 | Power button (the controller's notifications; not yet run) | `src/add-ons/kernel/drivers/power/apple_smc_button/`, `src/servers/power/power_button_monitor.cpp` |
 | Headphone jack: I2S (MCA), its clock (NCO), audio DMA (ADMAC), the CS42L83 codec (not yet run; never the speakers) | `src/add-ons/kernel/drivers/audio/apple/` (host test: `test/run.sh`) |
 | I2C controllers (not yet run) | `src/add-ons/kernel/busses/i2c/apple/`; devices from the device tree: `src/add-ons/kernel/bus_managers/i2c/`, `headers/private/i2c/i2c.h` |
