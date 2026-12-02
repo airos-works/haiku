@@ -24,6 +24,14 @@
 	The protocol of the notifications: Linux' macsmc.c and macsmc-input.c
 	(GPL-2.0-only OR MIT, used under MIT), OpenBSD's aplsmc.c.
 
+	In a suspend to idle (arch_s2idle.cpp) no thread of this module runs:
+	the power button that is to end the sleep is a notification all the
+	same. The module gives the kernel hooks for it: for the sleep the
+	mailbox's "recv-not-empty" interrupt is switched on, which wakes the
+	boot CPU, and the sleeping thread itself takes what came in and hands
+	the notifications to the hook (apple_smc_button reports a press as the
+	wake event). OpenBSD's aplsmc(4) wakes the same way.
+
 	The controller is also the machine's clock and its power switch, which
 	the kernel gets as its platform hooks (arch_platform_hooks.h):
 
@@ -50,6 +58,7 @@
 
 #include <KernelExport.h>
 
+#include <kdevice_manager.h>
 #include <lock.h>
 #include <util/AutoLock.h>
 
@@ -149,12 +158,32 @@ static int sRtcNode = -1;
 static int sRebootNode = -1;
 static arm64_platform_hooks sPlatformHooks;
 
+// suspend to idle: the mailbox's "recv-not-empty" interrupt, on for the sleep
+static int32 sMailboxVector = -1;
+static bool sSleepInterrupt;
+static uint32 sSleepInterruptMessages;
+static uint32 sSleepNotifications;
+// the test of the wake interrupt: a command whose answer ends the sleep
+static bool sKickPending;
+static bool sKickAnswered;
+static uint32 sKickId;
+static bigtime_t sKickSent;
+static bigtime_t sKickAnsweredAt;
+
 
 static void
 smc_handle_message(void* cookie, uint32 endpoint, uint64 message)
 {
 	if (endpoint != SMC_ENDPOINT)
 		return;
+	if (sKickPending && SMC_RESULT(message) != SMC_NOTIFICATION
+		&& SMC_RESULT_ID(message) == sKickId) {
+		// the test's answer (arch_s2idle.cpp), which nobody waits for
+		sKickPending = false;
+		sKickAnswered = true;
+		sKickAnsweredAt = system_time();
+		return;
+	}
 	if (SMC_RESULT(message) == SMC_NOTIFICATION) {
 		// buttons, lid, power source: for the hook, if there is one
 		if (sHook == NULL) {
@@ -253,6 +282,16 @@ smc_init()
 		|| !apple_fdt_node_reg(mailboxNode, 0, &mailboxBase, &mailboxSize)) {
 		TRACE_ALWAYS("no registers or mailbox in the device tree\n");
 		return B_BAD_DATA;
+	}
+
+	// the mailbox's "recv-not-empty" interrupt, for a suspend to idle
+	int index = fdt_stringlist_search(gFDT, mailboxNode, "interrupt-names",
+		"recv-not-empty");
+	const fdt32_t* interrupts = (const fdt32_t*)fdt_getprop(gFDT, mailboxNode,
+		"interrupts", &length);
+	if (index >= 0 && interrupts != NULL && length >= (index + 1) * 12
+		&& fdt32_to_cpu(interrupts[index * 3]) == 0) {
+		sMailboxVector = 32 + fdt32_to_cpu(interrupts[index * 3 + 1]);
 	}
 
 	status_t status = apple_pmgr_power_on(node, "apple_smc");
@@ -722,6 +761,157 @@ smc_log_sensors(int smcNode)
 }
 
 
+//	#pragma mark - suspend to idle
+
+
+/*!	The power button can end a sleep: its driver has a hook for the
+	notifications. */
+static bool
+smc_sleep_can_wake()
+{
+	return sInitStatus == B_OK && sHook != NULL;
+}
+
+
+static status_t
+smc_sleep_begin()
+{
+	MutexLocker locker(sLock);
+	if (sInitStatus != B_OK)
+		return sInitStatus;
+	sSleepNotifications = 0;
+	sSleepInterruptMessages = sRTKit->InterruptMessages();
+	sKickPending = false;
+	sKickAnswered = false;
+	if (sMailboxVector < 0)
+		return B_NOT_SUPPORTED;
+	status_t status = sRTKit->EnableInterrupt(sMailboxVector);
+	sSleepInterrupt = status == B_OK;
+	device_manager_suspend_trace("apple_smc: the mailbox's interrupt (vector %"
+		B_PRId32 ") for the sleep: %s", sMailboxVector, strerror(status));
+	return status;
+}
+
+
+static bool
+smc_sleep_pending()
+{
+	// (interrupts are disabled: no lock)
+	return sRTKit != NULL && sRTKit->HasReceived();
+}
+
+
+/*!	Takes what came in and hands the notifications to the hook (the power
+	button's driver reports a press as a wake event). (A thread that holds
+	the lock gets the CPU while this one waits for it: the module's own
+	thread, frozen in the middle of a look.)
+*/
+static void
+smc_take_notifications()
+{
+	uint32 events[SMC_NOTIFICATION_QUEUE];
+	uint32 count;
+	apple_smc_notification_hook hook;
+	void* cookie;
+	bool kickAnswered = false;
+	{
+		MutexLocker locker(sLock);
+		if (sInitStatus != B_OK || sRTKit->Poll() != B_OK)
+			return;
+		count = sQueued;
+		memcpy(events, sQueue, count * sizeof(uint32));
+		sQueued = 0;
+		hook = sHook;
+		cookie = sHookCookie;
+		if (sKickAnswered) {
+			sKickAnswered = false;
+			kickAnswered = true;
+		}
+	}
+
+	for (uint32 i = 0; i < count; i++) {
+		sSleepNotifications++;
+		device_manager_suspend_trace("apple_smc: notification %#010" B_PRIx32
+			" in the sleep", events[i]);
+		if (hook == NULL || !hook(cookie, events[i]))
+			smc_log_unhandled(events[i]);
+	}
+	if (kickAnswered) {
+		device_manager_suspend_trace("apple_smc: the test command was "
+			"answered %" B_PRIdBIGTIME " us after it was sent",
+			sKickAnsweredAt - sKickSent);
+		device_manager_wakeup_event("test: the controller's answer");
+	}
+}
+
+
+static bigtime_t
+smc_sleep_poll()
+{
+	smc_take_notifications();
+	// With the interrupt a look by the clock is only a safety net.
+	return sSleepInterrupt ? 1000000 : SMC_NOTIFICATION_POLL;
+}
+
+
+static void
+smc_sleep_end()
+{
+	// what came in until now, before the interrupt goes
+	smc_take_notifications();
+
+	MutexLocker locker(sLock);
+	if (sInitStatus != B_OK)
+		return;
+	uint32 messages = sRTKit->InterruptMessages() - sSleepInterruptMessages;
+	if (sSleepInterrupt) {
+		sRTKit->DisableInterrupt();
+		sSleepInterrupt = false;
+	}
+	sKickPending = false;
+	device_manager_suspend_trace("apple_smc: %" B_PRIu32 " messages came "
+		"through the interrupt in the sleep, %" B_PRIu32 " notifications",
+		messages, sSleepNotifications);
+}
+
+
+/*!	Sends a command without waiting for its answer, which then has to wake
+	the sleeping CPU through the mailbox's interrupt. */
+static status_t
+smc_sleep_test_kick()
+{
+	MutexLocker locker(sLock);
+	if (sInitStatus != B_OK)
+		return sInitStatus;
+	sKickAnswered = false;
+	sKickId = sNextId & 0xf;
+	sKickPending = true;
+	sKickSent = system_time();
+	status_t status = sRTKit->Send(SMC_ENDPOINT,
+		SMC_MESSAGE(SMC_READ_KEY, sNextId++, 1, SMC_KEY_NOTIFICATIONS));
+	if (status != B_OK)
+		sKickPending = false;
+	return status;
+}
+
+
+/*!	The machine's power ("PSTR", total system power) in milliwatts. */
+static status_t
+smc_read_power(int32* _milliwatts)
+{
+	uint32 bits = 0;
+	size_t size = 0;
+	status_t status = smc_read_key(APPLE_SMC_KEY('P', 'S', 'T', 'R'), &bits,
+		sizeof(bits), &size);
+	if (status != B_OK)
+		return status;
+	if (size != sizeof(bits))
+		return B_BAD_DATA;
+	*_milliwatts = (int32)float_to_milli(bits);
+	return B_OK;
+}
+
+
 //	#pragma mark - module
 
 
@@ -780,6 +970,15 @@ smc_register_platform()
 		} else
 			TRACE_ALWAYS("no clock: %s\n", strerror(status));
 	}
+
+	sPlatformHooks.sleep_can_wake = &smc_sleep_can_wake;
+	sPlatformHooks.sleep_begin = &smc_sleep_begin;
+	sPlatformHooks.sleep_pending = &smc_sleep_pending;
+	sPlatformHooks.sleep_poll = &smc_sleep_poll;
+	sPlatformHooks.sleep_end = &smc_sleep_end;
+	sPlatformHooks.sleep_test_kick = &smc_sleep_test_kick;
+	sPlatformHooks.read_power = &smc_read_power;
+	sPlatformHooks.name = "Apple SMC";
 
 	smc_log_sensors(node);
 	arm64_set_platform_hooks(&sPlatformHooks);

@@ -10,6 +10,9 @@
 
 #include "arch_int_apple_aic.h"
 
+// arch_s2idle.cpp: which interrupts wake the sleeping machine
+void arm64_s2idle_note_interrupt(int32 vector);
+
 #include <arch_cpu.h>
 #include <arch/arm64/arm_registers.h>
 #include <cpu.h>
@@ -231,6 +234,7 @@ AppleAICInterruptController::HandleInterrupt()
 			continue;
 
 		CountDeviceInterrupt();
+		arm64_s2idle_note_interrupt(AIC_FIRST_VECTOR + input);
 		io_interrupt_handler(AIC_FIRST_VECTOR + input, B_LEVEL_TRIGGERED);
 
 		SpinLocker locker(fLock);

@@ -14,6 +14,7 @@ extern "C" {
 #include <arch/cpu.h>
 #include <arch/arm64/arch_cpu_type.h>
 #include <arch/arm64/arch_platform_hooks.h>
+#include <arch/arm64/arch_suspend.h>
 #include <arch/arm64/cache_line_size.h>
 #include <boot/kernel_args.h>
 #include <commpage.h>
@@ -546,6 +547,7 @@ status_t
 arch_cpu_init_post_modules(kernel_args *args)
 {
 	arm64_cpu_idle_init();
+	arm64_suspend_init();
 
 	// On Apple Silicon the clock and the power switch are the system
 	// management controller's. Its module registers both when it is

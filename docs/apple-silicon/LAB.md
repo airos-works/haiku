@@ -1891,6 +1891,134 @@ the SSD outside the air/OS partition hashed as before afterwards.
 5. **The main power domain ("isp_sys") goes off with the others** at the
    end of a session; the DARTs are in it and are set up anew each time.
 
+## Sleep (suspend to idle)
+
+These Macs have no firmware sleep state (no PSCI). They sleep as Linux and
+OpenBSD let them: user land stands still, the devices are suspended, the
+backlight is off and every core waits in deep WFI until a wake event.
+`src/system/kernel/arch/arm64/arch_s2idle.cpp` is the arm64 half of the
+fork's suspend to idle (the x86 half, ACPI LPS0 and the SCI, is
+untouched); the device manager's suspend and power hooks are the same as
+on x86. How it works, and what was not obvious, is in BOOT.md ("Sleep").
+
+- **Wake sources.** The power button: a notification of the system
+  management controller, which `apple_smc` otherwise polls every 100 ms.
+  For the sleep the module switches on the SMC mailbox's "recv-not-empty"
+  interrupt (vector 435), which wakes the boot CPU; the sleeping thread
+  takes the message and `apple_smc_button` reports a press as the wake
+  event. And a timeout (the core's timer keeps running in deep WFI).
+  Nothing else: no USB keyboard, no network.
+- **What sleeps.** The display (DPMS off: the backlight, through
+  `apple_dcp`, which is off by default; without it the backlight stays
+  on), the USB controllers (ports in U3, halted; a controller with a disk
+  stays running), the network interfaces (down, up again afterwards: Wi-Fi
+  joins again about 2 s after the wake), every core (the boot CPU in deep
+  WFI with all others disabled). The SSD, Bluetooth, the AOP and the
+  display coprocessor stay as they are, idle.
+- **On request only, and off by default.** `systemsleep` and "Sleep" in
+  the Deskbar's Shutdown menu ask power_daemon, which does it only with
+  `sleep_on_request true` in `~/config/settings/system/power` (and a
+  platform that can wake: the button's driver loaded). Nobody has yet
+  pressed the button in a sleep (no one at the Mac): its interrupt was
+  shown to end the sleep (below), the button's own notification not.
+  Nothing puts the Mac to sleep by itself (no idle timeout).
+
+Commands (on the Mac; the network goes down while it sleeps, so start a
+sleep with `mcp run_start` and read its output afterwards):
+
+	systemsleep -q                 # may it sleep on request?
+	systemsleep [-t <seconds>]     # through power_daemon: display, network, sleep
+	systemsleep -k -t 30 -f 0x200  # through the kernel only (flags: arch_suspend.h)
+	systemsleep -k -t 60 -K 5000 -f 0x800   # test: the SMC's answer, through its
+	                               # interrupt alone, ends the sleep 5 s in
+	systemsleep --trace            # the kernel's trace of the last sleep
+
+`sleep_statistics true` in the power settings (or `-f 0x200` with `-k`)
+has the kernel read the SMC's system power (PSTR) every 5 s in the sleep,
+which is the only way to see it: nothing else runs then. The syslog gets
+`s2idle: woke up (...)` with the wake-ups of the boot CPU and `device
+interrupts in the sleep (vector: count)`. `state/s2idle/s2idle-power.sh`
+measures awake, backlight off, asleep and awake again in one go.
+
+**What was seen (2026-12-02, M1 iMac, natively):**
+
+| | system power (PSTR) | plug |
+| --- | --- | --- |
+| awake, idle desktop, 140 nits | 19.56 W | 23 W |
+| awake, backlight off (`dpms off`) | 12.80 W | 14 W |
+| asleep 5 minutes (`systemsleep -t 300`, 59 readings) | 12.43 W (12.42 to 12.45) | 14 W |
+| awake again, 140 nits | 19.77 W | 23 W |
+| asleep 10 minutes (the minimum image, started from memory) | 11.94 W (11.86 W after the first of 120 readings) | 14 W |
+
+(The full image of the final tree, with `apple_dcp` on and the lab's USB
+stick in; an earlier run of 2 minutes: 19.56, 12.77, 12.69, 19.74 W.)
+
+- Going to sleep takes 0.4 to 0.5 s (0.3 s of it the wait for the syslog
+  to be written), waking 50 ms through power_daemon (Ethernet's interface
+  already down), 270 ms with `-k`; the backlight is on again right after,
+  Wi-Fi joins again within about 2 s, `mcp_server` answers.
+- **The interrupt wakes the Mac.** `-K 5000 -f 0x800` (no looks by the
+  clock, so only an interrupt can wake the CPU after the command): "the
+  test command was answered 183 us after it was sent", "the CPU waited for
+  the answer; the sleep ended 188 us after it" natively, 186 us as a guest.
+  The button's notification takes the same way (the same mailbox, the
+  same handler).
+- 10 sleeps of 30 s in a row through power_daemon: all woke on time
+  (30.001 to 30.003 s), the network came back each time.
+- What wakes the boot CPU in the sleep (the log's `device interrupts in
+  the sleep`): over 5 minutes 6834 times, 6792 of them the USB controller
+  of the back-left port (vector 889), 59 the SMC's mailbox (the power
+  readings), 5 the SSD. That controller stays running because of the
+  lab's USB stick: the disk device manager keeps every disk open, and
+  `usb_disk` then keeps its bus out of U3 (as on x86), with the keyboard,
+  mice and receiver behind the same hub. The other controller (the
+  tether's port) is suspended. In a 5 s sleep the CPU woke only 3 times,
+  so the controller's interrupts come in bursts. What they cost was not
+  measured.
+- As a guest of the hypervisor it all works too (the serial console shows
+  the steps), with more wake-ups.
+
+What sleep saves over the backlight off is small (0.4 W): the CPUs were idle
+anyway, and the panel, the display pipe and the coprocessors stay
+powered.
+
+**Linux goes much deeper.** Fedora's `systemctl suspend` (s2idle, the
+only state it offers here) on the same Mac, 2026-12-02: the plug fell from
+23 W to **0.0 W** (below its resolution) within 5 s and stayed there for
+two minutes. Its journal (`run/linux-s2idle-journal.txt`) ends with the
+display coprocessor powering its pipe off (`power_down_M3`,
+`VideoInterfaceIOAV::did_power_off: setPower(0)`, "display HPD removed",
+`set_device_enabled_gated: requested state: 0`, `dcp_poweroff() done`)
+and `PM: suspend entry (s2idle)`. Linux cannot be woken remotely either
+(its `macsmc-rtc` has no alarm): a power cycle ended it, the Mac came back
+in Fedora 37 s later, and the SSD's 14 reference ranges hashed as before
+(`run/nvme/sentinels-after-s2idle.txt`). Whether it would have woken on
+the button is not seen. So the SoC and the machine have a far deeper idle
+than this sleep reaches. The next steps, in the order Linux takes them:
+the display coprocessor's power off and on again (`apple_dcp`: the pipe
+off, then on with the boot frame buffer as its layer again: nobody here
+knows yet whether the picture comes back), the SSD's controller asleep
+(`apple_nvme` has no suspend yet; Linux puts ANS to RTKit's sleep), the
+power domains of idle devices off (PMGR), the Wi-Fi and Bluetooth
+functions in D3. Each of them can be measured with `sleep_statistics`.
+
+### Not seen, and how
+
+1. **The power button ending a sleep** (someone at the Mac): `sleep_on_request
+   true`, "Sleep" in the Deskbar's Shutdown menu, the screen goes dark;
+   a short press: the picture comes back, `apple_smc_button: the power
+   button was pressed`, `s2idle: woke up (wake event: power button)`, and
+   no "Shut down?" dialog for that press. Then it can be on by default.
+2. **USB devices in U3** on these controllers: the lab's stick keeps the
+   keyboard's bus running. Without a USB disk, the receiver, keyboard and
+   mice should come back after the sleep (`listusb`, they type).
+3. **A keyboard or mouse as a wake source**: not done. It needs remote
+   wake-up enabled on the devices and hubs and the controller running with
+   its ports in U3, or the bus left running and HID input taken as a wake
+   event.
+4. **Hours asleep.** The longest sleep was 10 minutes.
+5. **The SoC's deep sleep** that Linux reaches (0 W at the plug): above.
+
 ## The install on the internal SSD
 
 - Partition 10 "airOS" (blocks 89056006 to 98784773, 37 GiB) was made in free

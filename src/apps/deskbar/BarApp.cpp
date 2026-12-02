@@ -60,6 +60,7 @@ All rights reserved.
 
 #include <DeskbarPrivate.h>
 #include <InterfacePrivate.h>
+#include <PowerDaemon.h>
 #include <RosterPrivate.h>
 #include "tracker_private.h"
 
@@ -714,6 +715,17 @@ TBarApp::MessageReceived(BMessage* message)
 		case kSuspendSystem:
 			// TODO: Call BRoster?
 			break;
+
+		case kSleepSystem:
+		{
+			// the power daemon answers when the machine is awake again
+			BMessage request(BPrivate::POWER_DAEMON_SLEEP);
+			status_t error = BMessenger(POWER_DAEMON_SIGNATURE).SendMessage(
+				&request, (BHandler*)NULL, 1000000);
+			if (error != B_OK)
+				fprintf(stderr, "Sleep failed: %s\n", strerror(error));
+			break;
+		}
 
 		case kRebootSystem:
 		case kShutdownSystem:

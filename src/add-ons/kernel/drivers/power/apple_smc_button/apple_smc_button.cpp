@@ -25,6 +25,11 @@
 	is the hardware's own: the controller switches off whatever the system
 	does; the file systems are synced in the seconds that are left.
 
+	A press is also the wake event that ends a sleep (suspend to idle,
+	arch_s2idle.cpp): the apple_smc module hands the notification over from
+	the sleeping thread then. power_daemon does not take the press that
+	woke the machine for one that asks to shut it down.
+
 	Settings (/boot/home/config/settings/kernel/drivers/apple_smc_button):
 		enable false	the controller's notifications stay off
 */
@@ -37,6 +42,7 @@
 #include <KernelExport.h>
 #include <driver_settings.h>
 #include <fs/select_sync_pool.h>
+#include <kdevice_manager.h>
 #include <lock.h>
 #include <syscalls.h>
 #include <util/AutoLock.h>
@@ -86,6 +92,7 @@ button_notification(void* cookie, uint32 event)
 		{
 			if (!down)
 				return true;
+			device_manager_wakeup_event("power button");
 			MutexLocker locker(sLock);
 			sPressed = PRESSED_ASK_FIRST;
 			if (sSelectPool != NULL)
