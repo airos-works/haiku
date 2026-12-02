@@ -606,20 +606,23 @@ class SetPageState : public AbstractTraceEntry {
 
 #if VM_PAGE_ALLOCATION_TRACKING_AVAILABLE
 
-namespace BKernel {
+// These classes are local to this file: slab/Slab.cpp has classes of the same
+// names for the slab's allocation tracking, with other member functions. With
+// both kinds of tracking on, shared names would merge the two sets of vtables
+// at link time, and with only page tracking on, the base class destructor
+// (defined in Slab.cpp) was missing.
+namespace {
 
 class AllocationTrackingCallback {
 public:
-	virtual						~AllocationTrackingCallback();
+	virtual						~AllocationTrackingCallback()
+								{
+								}
 
 	virtual	bool				ProcessTrackingInfo(
 									AllocationTrackingInfo* info,
 									page_num_t pageNumber) = 0;
 };
-
-}
-
-using BKernel::AllocationTrackingCallback;
 
 
 class AllocationCollectorCallback : public AllocationTrackingCallback {
@@ -759,6 +762,8 @@ public:
 private:
 	addr_t	fCaller;
 };
+
+}	// namespace
 
 #endif	// VM_PAGE_ALLOCATION_TRACKING_AVAILABLE
 

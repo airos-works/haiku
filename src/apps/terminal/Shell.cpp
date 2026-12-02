@@ -121,10 +121,18 @@ Shell::Close()
 {
 	if (fFd >= 0) {
 		close(fFd);
-		kill(-fShellInfo.ProcessID(), SIGHUP);
+		pid_t processID = fShellInfo.ProcessID();
+		kill(-processID, SIGHUP);
 		fShellInfo.SetProcessID(-1);
+
+		// Reap this shell only. A Terminal has more children: the shells of
+		// its other tabs and panes, and for a while the OpenGL check. A
+		// wait() for any child could reap one of those instead and leave
+		// this shell a zombie.
 		int status;
-		wait(&status);
+		while (processID > 0 && waitpid(processID, &status, 0) < 0
+				&& errno == EINTR) {
+		}
 		fFd = -1;
 	}
 }

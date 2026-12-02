@@ -738,6 +738,8 @@ public:
 
 	static	ProcessGroup*		Get(pid_t id);
 
+			bool				TryAcquireReference();
+
 			bool				Lock()
 									{ mutex_lock(&fLock); return true; }
 			bool				TryLock()

@@ -1158,14 +1158,23 @@ handle_signals(Thread* thread)
 					groupLocker.Unlock();
 
 					// Suspend the thread, unless there's already a signal to
-					// continue or kill pending.
+					// continue or kill pending. Announce the suspension before
+					// looking, under the signal lock: a continue or kill signal
+					// is sent under that lock too and clears going_to_suspend,
+					// so one that comes after the check keeps the thread from
+					// suspending, or wakes it, instead of being lost while the
+					// thread is still running (resume_thread() right after
+					// suspend_thread() left the thread suspended for good).
 					locker.Lock();
+					thread_prepare_suspend();
 					bool resume = (thread->AllPendingSignals()
 								& (CONTINUE_SIGNALS | KILL_SIGNALS)) != 0;
+					if (resume)
+						thread->going_to_suspend = false;
 					locker.Unlock();
 
 					if (!resume)
-						thread_suspend();
+						thread_suspend(true);
 
 					continue;
 				}
@@ -1494,7 +1503,7 @@ send_signal_to_thread_locked(Thread* thread, uint32 signalNumber,
 				mainThread->AddPendingSignal(SIGKILLTHR);
 
 				// wake up main thread
-				thread->going_to_suspend = false;
+				mainThread->going_to_suspend = false;
 				update_thread_signals_flag(mainThread);
 
 				SpinLocker locker(mainThread->scheduler_lock);
