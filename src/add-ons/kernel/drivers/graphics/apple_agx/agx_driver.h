@@ -11,8 +11,18 @@
 
 #include "apple_agx.h"
 
+#include <condition_variable.h>
+
 #include <graphics/apple_agx/apple_agx.h>
-#include <graphics/apple_agx/asahi_drm_render.h>
+#include <graphics/apple_agx/asahi_drm.h>
+#include <graphics/apple_agx/apple_agx_haiku.h>
+
+static_assert(sizeof(struct drm_asahi_cmd_header) == 8, "cmd_header");
+static_assert(sizeof(struct drm_asahi_attachment) == 24, "attachment");
+static_assert(sizeof(struct drm_asahi_cmd_render) == 240, "cmd_render");
+static_assert(sizeof(struct drm_asahi_params_global) == 592, "params");
+static_assert(sizeof(struct drm_asahi_gem_bind_op) == 32, "bind_op");
+static_assert(sizeof(struct drm_asahi_submit) == 40, "submit");
 
 
 namespace agx {
@@ -137,7 +147,7 @@ struct GpuObject {
 #define AGX_TVB_PAGE_SIZE		0x8000	// buffer.rs, PAGE_SIZE
 #define AGX_TVB_BLOCK_SIZE		0x20000	// 4 pages
 #define AGX_TVB_INITIAL_BLOCKS	8		// asahi.rs, initial_tvb_size
-#define AGX_TVB_MAX_BLOCKS		64		// what this driver grows to
+#define AGX_TVB_MAX_BLOCKS		256		// what this driver grows to (32 MiB)
 #define AGX_MAX_ATTACHMENTS		16
 
 /*!	A work queue (workqueue.rs): a ring of pointers to work items the
@@ -154,8 +164,9 @@ struct AgxWorkQueue {
 	uint32		priority;		// the pipe index: 0 to 3
 	bool		is_new;
 	int32		event_slot;		// -1: none yet
-	uint32		event_value;	// where the slot's stamp is when idle
+	uint32		event_value;	// the stamp of the last item submitted
 	uint64		event_seq;
+	uint32		freed_wptr;		// the ring up to here is done (cpu_freeptr)
 };
 
 /*!	A tiler heap (buffer.rs, "Buffer"): blocks of 128 KiB in the user VM
@@ -216,6 +227,7 @@ struct AgxVm {
 */
 struct AgxRenderQueue {
 	AgxVm*		vm;
+	uint32		tvb_grows;
 	uint32		id;
 	uint64		usc_exec_base;
 	GpuObject	notifier_list;	// NotifierList, shared
@@ -225,10 +237,20 @@ struct AgxRenderQueue {
 	AgxTilerBuffer buffer;
 	AgxWorkQueue vtx;
 	AgxWorkQueue frag;
+	AgxWorkQueue comp;
 	uint64		counter;		// V13_0B4's command counter
 };
 
-#define AGX_MAX_JOB_OBJECTS		16
+#define AGX_MAX_JOB_OBJECTS		20
+
+/*!	A barrier: the work item that follows waits until the stamp of an
+	event slot has reached a value (queue/mod.rs, explicit barriers).
+*/
+struct AgxWait {
+	uint32		slot;
+	uint64		fw_stamp;
+	uint32		value;
+};
 
 //!	One render in flight: its objects, freed once its stamps are reached.
 struct AgxRenderJob {
@@ -236,6 +258,11 @@ struct AgxRenderJob {
 	uint32		object_count;
 	uint32		vtx_value;		// the stamps that mean "done"
 	uint32		frag_value;
+	uint32		vtx_wptr;		// where the work queues' rings are after it
+	uint32		frag_wptr;
+	bool		compute;		// a compute command: comp_* only
+	uint32		comp_value;
+	uint32		comp_wptr;
 	GpuObject	run_vertex;		// for a dump
 	GpuObject	run_fragment;
 	GpuObject	vtx_sequence;
@@ -243,6 +270,126 @@ struct AgxRenderJob {
 	GpuObject	scene;
 	GpuObject	barrier;
 	GpuObject	init_buffer;
+};
+
+
+//	#pragma mark - the interface for applications (agx_uapi.cpp)
+
+
+//!	The end of a job, which sync objects hold (a dma_fence's part).
+struct AgxFence {
+	int32		refs;
+	bool		signaled;
+	status_t	error;
+};
+
+/*!	A buffer object: physically contiguous, 16 KiB aligned memory (the
+	GPU's pages are 16 KiB, the CPU's 4 KiB), referenced by its handle and
+	by every mapping into a VM.
+*/
+struct AgxBo {
+	int32		refs;
+	area_id		area;
+	uint8*		address;
+	phys_addr_t	physical;
+	uint64		size;
+	uint32		flags;			// DRM_ASAHI_GEM_*
+	uint32		vm_id;			// DRM_ASAHI_GEM_VM_PRIVATE: its VM
+};
+
+//!	A range of a user VM bound to (part of) a buffer.
+struct AgxMapping {
+	AgxMapping*	next;
+	uint64		gpu;
+	uint64		size;
+	AgxBo*		bo;
+	uint64		offset;			// into the buffer
+	uint64		prot;
+	bool		single_page;	// the page at offset, repeated
+};
+
+struct AgxUserVm {
+	AgxVm		vm;
+	uint32		id;
+	uint64		kernel_start;
+	uint64		kernel_end;
+	AgxMapping*	mappings;
+	int32		queues;			// queues on it
+	bool		destroyed;		// its handle is gone
+};
+
+//!	One submission: its renders' objects and the stamps that end it.
+struct AgxJob {
+	AgxJob*		next;
+	uint64		seq;			// of its file
+	AgxFence*	fence;
+	AgxRenderJob* renders;		// and compute commands
+	uint32		render_count;	// of both
+	uint32		renders_only;	// render commands
+	uint32		vtx_value;		// the last command's stamps per queue
+	uint32		frag_value;
+	uint32		comp_value;
+	uint32		vtx_wptr;
+	uint32		frag_wptr;
+	uint32		comp_wptr;
+	bool		has_render;
+	bool		has_compute;
+	bigtime_t	submitted;
+};
+
+struct AgxUserQueue {
+	uint32		id;
+	AgxUserVm*	vm;
+	AgxRenderQueue* rq;
+	AgxJob*		head;			// in submission order
+	AgxJob*		tail;
+	uint32		in_flight;
+};
+
+struct AgxSyncPoint {
+	uint64		point;
+	AgxFence*	fence;			// NULL: signaled
+};
+
+/*!	A DRM sync object: points of a timeline, each with the fence that
+	signals it; a binary one holds point 0 only. A timeline point is
+	signaled when it and all earlier ones are; "completed" is the highest
+	such point.
+*/
+struct AgxSyncobj {
+	AgxSyncPoint* points;
+	uint32		count;
+	uint32		capacity;
+	uint64		completed;
+	bool		has_fence;
+};
+
+//!	A buffer's memory, freed once the jobs that might use it are done.
+struct AgxDeferredFree {
+	AgxDeferredFree* next;
+	area_id		area;
+	uint64		size;
+	uint64		before_seq;		// jobs of the file before this one
+};
+
+//!	One open of the device: what a client made.
+struct AgxFile {
+	AgxFile*	next;
+	uint32		id;
+	team_id		team;
+	AgxBo**		bos;
+	uint32		bo_count;
+	AgxSyncobj** syncobjs;
+	uint32		syncobj_count;
+	AgxUserVm**	vms;
+	uint32		vm_count;
+	AgxUserQueue** queues;
+	uint32		queue_count;
+	AgxBo**		objects;		// GEM_BIND_OBJECT's (time stamp buffers)
+	uint32		object_count;
+	uint64		next_seq;
+	AgxDeferredFree* deferred;
+	bool		closing;
 };
 
 
@@ -279,6 +426,12 @@ public:
 									off_t position);
 			status_t			Control(uint32 op, void* buffer,
 									size_t length);
+
+			// the interface for applications (agx_uapi.cpp)
+			status_t			OpenFile(AgxFile** _file);
+			void				CloseFile(AgxFile* file);
+			status_t			FileControl(AgxFile* file, uint32 op,
+									void* buffer, size_t length);
 
 private:
 	static	status_t			_ThreadEntry(void* data);
@@ -357,7 +510,25 @@ private:
 									uint32 vertexAttachmentCount,
 									const drm_asahi_attachment* fragmentAttachments,
 									uint32 fragmentAttachmentCount,
-									AgxRenderJob& job, bool submit);
+									AgxRenderJob& job, bool submit,
+									const AgxWait* waits = NULL,
+									uint32 waitCount = 0);
+			status_t			_SubmitCompute(AgxRenderQueue& queue,
+									const drm_asahi_cmd_compute& cmd,
+									const drm_asahi_attachment* attachments,
+									uint32 attachmentCount, AgxRenderJob& job,
+									const AgxWait* waits, uint32 waitCount);
+			bool				_StampReached(const AgxWorkQueue& wq,
+									uint32 value);
+			uint32				_RingFree(const AgxWorkQueue& wq);
+			bool				_RenderDone(const AgxRenderQueue& queue,
+									uint32 vtxValue, uint32 fragValue);
+			void				_RetireRender(AgxRenderQueue& queue,
+									uint32 vtxWptr, uint32 fragWptr);
+			bool				_AutoGrowTvb(AgxVm& vm,
+									AgxTilerBuffer& buffer);
+			void				_GrowTvbNow(uint32 vmSlot, uint32 bufferSlot,
+									uint32 counter);
 			status_t			_WaitRender(AgxRenderQueue& queue,
 									AgxRenderJob& job, bigtime_t timeout);
 			void				_FinishRender(AgxRenderJob& job);
@@ -365,6 +536,34 @@ private:
 			size_t				_DumpJob(const AgxRenderJob& job,
 									const AgxRenderQueue& queue, uint8* out,
 									size_t size);
+
+			// the interface for applications (agx_uapi.cpp)
+			status_t			_Dispatch(AgxFile* file, uint32 nr,
+									void* data);
+			void				_RetireJobs();
+			void				_FailAllJobs(status_t error);
+			void				_FreeDeferred(AgxFile* file, bool all);
+			uint64				_OldestJob(AgxFile* file);
+			status_t			_WaitForChange(bigtime_t deadline);
+			void				_ReleaseBo(AgxFile* file, AgxBo* bo);
+			status_t			_UnbindRange(AgxFile* file, AgxUserVm* vm,
+									uint64 start, uint64 size);
+			status_t			_BindRange(AgxFile* file, AgxUserVm* vm,
+									const drm_asahi_gem_bind_op& op);
+			void				_DropBoMappings(AgxFile* file, AgxBo* bo);
+			void				_PutUserVm(AgxFile* file, AgxUserVm* vm);
+			status_t			_WaitQueueIdle(AgxUserQueue* queue,
+									bigtime_t timeout);
+			void				_DestroyUserQueue(AgxFile* file,
+									AgxUserQueue* queue);
+			status_t			_Submit(AgxFile* file,
+									drm_asahi_submit& submit);
+			status_t			_SyncobjWait(AgxFile* file,
+									const uint32* handles,
+									const uint64* points, uint32 count,
+									uint32 flags, bigtime_t deadline,
+									uint32* _first);
+			status_t			_GetParams(drm_asahi_get_params& args);
 
 			int					fNode;
 			mutex				fLock;
@@ -477,12 +676,31 @@ private:
 			uint32				fNextQueueId;
 			uint64				fStatsVtxGpu;
 			uint64				fStatsFragGpu;
+			uint64				fStatsCompGpu;
 			volatile uint32		fFaults;
 			uint64				fLastFaultInfo;
 			uint32				fEventFlags;
 			area_id				fSGXFaultArea;
 			volatile uint64*	fSGXFaultInfo;
 			bool				fReplayBusy;
+
+			// the interface for applications
+			AgxFile*			fFiles;
+			uint32				fNextFileId;
+			ConditionVariable	fChanged;		// a fence signaled, a sync
+												// object changed
+			uint64				fJobsSubmitted;
+			uint64				fJobsCompleted;
+			uint32				fJobsInFlight;
+			uint32				fTvbGrows;
+			uint32				fTimestampsIgnored;
+			uint32				fRetiredSinceFlush;
+			struct {
+				uint32			vm_slot;
+				uint32			buffer_slot;
+				uint32			counter;
+			}					fPendingGrows[8];
+			uint32				fPendingGrowCount;
 };
 
 

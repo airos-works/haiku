@@ -109,7 +109,7 @@ typedef struct apple_agx_replay {
 	uint32		bind_count;
 	const apple_agx_replay_bo* bos;
 	const apple_agx_replay_bind* binds;
-	const void*	cmdbuf;			// asahi UAPI commands (asahi_drm_render.h)
+	const void*	cmdbuf;			// asahi UAPI commands (asahi_drm.h)
 	uint32		cmdbuf_size;
 	uint32		iterations;
 	uint32		flags;

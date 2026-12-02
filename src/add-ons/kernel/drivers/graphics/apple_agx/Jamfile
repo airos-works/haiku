@@ -14,11 +14,13 @@ if $(APPLE_LAB_AGX_CRASH_TEST) = 1 {
 }
 
 # The GPU of Apple's M1 (AGX G13G, firmware 13.5): bring-up, one render
-# from a kernel test (agx_tool replay), no interface for applications yet.
+# from a kernel test (agx_tool replay), and the asahi UAPI for Mesa
+# (apple_agx_haiku.h).
 # Off unless its settings say "enable true" (docs/apple-silicon/LAB.md).
 KernelAddon apple_agx :
 	apple_agx.cpp
 	agx_render.cpp
+	agx_uapi.cpp
 	agx_initdata.cpp
 	agx_uat.cpp
 	apple_rtkit.cpp
