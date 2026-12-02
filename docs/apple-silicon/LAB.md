@@ -172,6 +172,7 @@ and so has none of this:
 | keys that may log in over ssh (`APPLE_LAB_SSH_AUTHORIZED_KEYS`) | a login for whoever holds the lab's key |
 | the Bluetooth stack outside the package and the `bcm4377` settings (`APPLE_LAB_BLUETOOTH`) | switches on a driver that has not been run on hardware |
 | the `apple_audio` settings (`APPLE_LAB_AUDIO`) | switches on a driver that has not been run on hardware |
+| the `apple_dcp` settings (`APPLE_LAB_DCP`) | switches on the panel's backlight driver, which talks to the coprocessor that shows the picture; nobody has looked at the panel while it runs |
 
 The lab's image files (`build/airos-apple-minimum.image`,
 `build-airos/airos-apple.image`, the stick, the SSD's partition) therefore never leave the lab, and nothing under `state/`
@@ -1347,6 +1348,120 @@ As a hypervisor guest first. The full image, because of the media server:
     the ADC on both slots, as m1n1's recording does; the receiver is
     serializer A of the cluster (m1n1 records with it; Linux uses B).
     No headset type detection, no buttons.
+
+## The panel's backlight (display coprocessor)
+
+`src/add-ons/kernel/drivers/graphics/apple_dcp` sets the built-in panel's
+brightness and switches its backlight off and on through the display
+coprocessor (DCP), whose firmware runs Apple's IOMobileFramebuffer: a swap
+that changes no layer and carries the backlight's value. The picture stays
+the boot frame buffer, which the frame buffer driver draws on as before.
+The design and its references are in `state/dcp-display-plan.md`; what it
+got wrong is in BOOT.md ("The display coprocessor").
+
+It is a legacy driver in every arm64 image (`drivers/dev/panel`), loaded
+when the frame buffer accelerant looks into `/dev/panel` at the app_server's
+start, and does nothing unless
+`/boot/home/config/settings/kernel/drivers/apple_dcp` says `enable true`
+(`trace true` logs every call and callback once, `mode_set false` leaves out
+the `set_digital_out_mode` Linux sends). It attaches only to a DCP node
+with a `panel` and `apple,firmware-compat` 13.5.0. `APPLE_LAB_DCP = 1 ;`
+gives a lab image `tools/apple-silicon/apple_dcp.settings` (both lines on).
+It is not a boot module: the system's settings count, also in a start
+from memory.
+
+What it publishes: `/dev/panel/apple_dcp` (`panel_control.h`: brightness 0
+to 1, power). The accelerant turns that into `B_GET/SET_BRIGHTNESS` (so
+`screenmode -b`, the Screen preferences' slider, the brightness keys'
+shortcuts and the level the app_server restores at its start) and DPMS
+(every "off" state is the backlight off). The slider's 0 to 1 is 4 to 509
+nits along a square (0.5 is 130 nits); nothing ever switches the backlight
+off but DPMS.
+
+### Test steps
+
+As a hypervisor guest first (a console):
+
+	# build-hw/UserBuildConfig: APPLE_LAB_DCP = 1 ;
+	jam -q -j20 haiku_loader.efi airos-apple-boot-archive
+	jam -q -j20 @minimum-apple build
+	tools/lab.sh stick build-hw/airos-apple-minimum.image
+	LAB_BUILD=/mnt/HaikuWork/m1imac/build-hw tools/lab.sh run
+	tools/lab.sh log 'apple_dcp|apple dart: 0x231|PANIC|FAULT'
+
+Pass, in order: the device tree line (`mailbox ... (vector 462), 7 register
+ranges, bandwidth 0x23b738014/0x23bc3c000, clock 533333328 Hz, panel up to
+509 nits`), both DARTs `adopted ... window 0xf0000000 to 0xfbffffff is free`,
+`RTKit awake`, `endpoint 1 brought its own buffer at 0xf00267000 ...
+mapped`, `IOMobileFramebuffer initialized`, the firmware's log as in
+`state/ref/fedora-dmesg.txt` 544-575 (with `Using Legacy, scratch
+23b738014`), `started in N ms`, `main display: 1, brightness 140 nits`,
+`ready`. No `FAULT`, no `the firmware has crashed`, no callback "unknown".
+
+	tools/lab.sh ash 'screenmode -B'               # 0.519: 140 nits
+	tools/lab.sh ash 'screenmode -b 1'; tools/lab.sh watts
+	tools/lab.sh ash 'cat /dev/power/apple_smc/sensors'   # PSTR
+	tools/dcp-levels.sh                            # five levels, plug and SMC
+
+`dpms` is only in the full image; for the minimum one copy
+`objects/haiku/arm64/release/bin/dpms` over with `mcp file_put`. The layer
+registers through the hypervisor (`lab.sh hv break`, then `lab.sh hv cmd
+"print(hex(p.read32(0x230050054)), hex(p.read32(0x230051018)))"`, `lab.sh hv
+cmd cont`; the answer is in the Pi's `log/hv.log`): 0x13f4000 both, the
+boot frame buffer. Restart with the catcher running (stopping it stops the
+guest's serial log too): `apple_dcp: quiesced: No error` before
+`apple_smc: restart`.
+
+**What was seen (2026-12-02):** the SMC's system power (PSTR, after 14 s)
+and the plug:
+
+| Level | Linux (Fedora) | air/OS, guest | air/OS, native |
+| --- | --- | --- | --- |
+| 509 nits | 41.2 W, 47 W | 41.7 W, 47 W | 41.2 W |
+| 300 nits | 29.9 W, 35 W | 30.4 W, 35 W | 30.2 W, 35 W |
+| 140 nits (the boot level) | 19.9 W, 23 W | 20.3 W, 24 W | 20.0 W, 23-24 W |
+| 50 nits | 15.1 W, 19 W | 15.7 W, 19 W | 15.2 W |
+| dimmest (Linux 2, air/OS 4 nits) | 12.2 W, 14 W | 13.2 W, 15 W | 13.2 W, 15 W |
+| backlight off | 12.4 W, 14 W | 13.0 to 13.3 W, 15 W | 12.9 W, 15 W |
+
+Linux was measured at its login screen (`/sys/class/backlight/apple-panel-bl`,
+`tools/dcp-linux-levels.sh`). The level set before a restart came back at the
+next start (50 nits: `swap 17: backlight on, 50 nits` right after `ready`),
+and `shutdown -r` came back natively and as a guest. Before any code, the
+same sequence ran from m1n1's proxy (`tools/pi/dcp_bl.py`, after m1n1's
+`experiments/dcp.py`; `lab.sh fresh; lab.sh sync; lab.sh py -u
+tools/dcp_bl.py --scan 300 off 140`): 17, 29, 9 and 17 W at the plug, the
+layer registers unchanged.
+
+### Not seen, and how
+
+1. **The picture.** Nobody has looked at the panel while the driver runs.
+   The evidence is the layer registers and that no swap names a layer; a
+   look at the panel (picture there, brightness follows `screenmode -b`,
+   black with `dpms off`, back with `dpms on`) settles it.
+2. **The Screen preferences' slider** and the screen saver's DPMS (the
+   full image has both; the minimum image has no screen saver add-on).
+3. **The full image** has not run with the driver on.
+4. **Firmware other than 13.5** (a Mac whose macOS stub was made with
+   another version): the driver does not attach.
+5. **A crash of the coprocessor** after the start (seen once, from a call
+   with a wrong length, while starting): the crash report goes to the
+   syslog and the driver stops talking to it; the picture then was not
+   checked. A restart brings everything back.
+
+### Assumed, not verified
+
+1. Answers to callbacks are Linux' (13.3/13.5 table) where m1n1's model
+   and Linux differ (D100 calls A374, D206/D207 call A131/A132, D401 is
+   "none"); none came back as unknown on this firmware.
+2. The display DART's "piodma" stream gets the D451 buffers at the
+   coprocessor's device addresses, as Linux maps them (four buffers, no
+   fault).
+3. Buffers given to the coprocessor are never taken back: D454 is answered
+   "done" and nothing is freed while it runs.
+4. The mailbox's "recv-not-empty" interrupt (AIC 430, vector 462) is a
+   level that drops once the words are read; the driver's thread is woken
+   by it and otherwise waits a second at a time.
 
 ## The install on the internal SSD
 

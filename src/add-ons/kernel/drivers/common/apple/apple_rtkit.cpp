@@ -84,6 +84,13 @@
 #define MSG_IOREPORT_UNKNOWN1	8
 #define MSG_IOREPORT_UNKNOWN2	0xc
 
+// the oslog endpoint has a format of its own: type in bits 56 to 63, size in
+// bytes in 36 to 55, the address in pages in 0 to 35
+#define OSLOG_TYPE(message)			((message) >> 56)
+#define OSLOG_SIZE(message)			(((message) >> 36) & 0xfffff)
+#define OSLOG_ADDRESS(message)		(((message) & 0xfffffffffULL) << 12)
+#define OSLOG_BUFFER_REQUEST		1
+
 #define RTKIT_PAGE_SIZE			4096
 #define RTKIT_BUFFER_ALIGNMENT	16384
 	// the coprocessors' own page size
@@ -124,6 +131,14 @@ AppleRTKitMemory::~AppleRTKitMemory()
 }
 
 
+status_t
+AppleRTKitMemory::Lookup(uint64 deviceAddress, size_t size,
+	phys_addr_t* _address)
+{
+	return B_UNSUPPORTED;
+}
+
+
 AppleRTKit::AppleRTKit(const char* name)
 	:
 	fCPUArea(-1),
@@ -137,19 +152,29 @@ AppleRTKit::AppleRTKit(const char* name)
 	fCrashed(false),
 	fHandler(NULL),
 	fHandlerCookie(NULL),
+	fQueueHead(0),
+	fQueueCount(0),
+	fQueueLost(0),
+	fQueueSem(-1),
+	fVector(-1),
 	fLogEntries(0),
-	fLogEntrySize(0)
+	fLogEntrySize(0),
+	fHaveCrashBuffer(false)
 {
 	strlcpy(fName, name, sizeof(fName));
 	memset(&fLogBuffer, 0, sizeof(fLogBuffer));
 	memset(&fCrashBuffer, 0, sizeof(fCrashBuffer));
 	memset(&fReportBuffer, 0, sizeof(fReportBuffer));
-	fLogBuffer.area = fCrashBuffer.area = fReportBuffer.area = -1;
+	memset(&fOSLogBuffer, 0, sizeof(fOSLogBuffer));
+	fLogBuffer.area = fCrashBuffer.area = fReportBuffer.area
+		= fOSLogBuffer.area = -1;
+	B_INITIALIZE_SPINLOCK(&fQueueLock);
 }
 
 
 AppleRTKit::~AppleRTKit()
 {
+	DisableInterrupt();
 	// The firmware may still write to its buffers unless it was put to
 	// sleep: they are only given back by Sleep(), and leak otherwise.
 	if (fCPUArea >= 0)
@@ -194,7 +219,7 @@ AppleRTKit::IsRunning() const
 
 
 bool
-AppleRTKit::_Receive(uint64& message, uint32& endpoint)
+AppleRTKit::_ReadMailbox(uint64& message, uint32& endpoint)
 {
 	if ((*(volatile uint32*)(fMailbox + MBOX_I2A_CONTROL)
 			& MBOX_CONTROL_EMPTY) != 0) {
@@ -203,6 +228,132 @@ AppleRTKit::_Receive(uint64& message, uint32& endpoint)
 	message = *(volatile uint64*)(fMailbox + MBOX_I2A_RECV0);
 	endpoint = (uint32)*(volatile uint64*)(fMailbox + MBOX_I2A_RECV1);
 	return true;
+}
+
+
+/*!	The next message, in the order it came: what the interrupt handler has
+	queued first, then the mailbox.
+*/
+bool
+AppleRTKit::_Receive(uint64& message, uint32& endpoint)
+{
+	if (fVector < 0)
+		return _ReadMailbox(message, endpoint);
+
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&fQueueLock);
+	bool found = false;
+	if (fQueueCount > 0) {
+		const Message& queued = fQueue[fQueueHead];
+		message = queued.message;
+		endpoint = queued.endpoint;
+		fQueueHead = (fQueueHead + 1) % B_COUNT_OF(fQueue);
+		fQueueCount--;
+		found = true;
+	} else
+		found = _ReadMailbox(message, endpoint);
+	release_spinlock(&fQueueLock);
+	restore_interrupts(state);
+	return found;
+}
+
+
+int32
+AppleRTKit::_HandleInterrupt(void* data)
+{
+	AppleRTKit* rtkit = (AppleRTKit*)data;
+	int32 received = 0;
+	acquire_spinlock(&rtkit->fQueueLock);
+	while (true) {
+		if (rtkit->fQueueCount == B_COUNT_OF(rtkit->fQueue)) {
+			// Nobody takes them: the oldest goes. The interrupt is a
+			// level and would come back at once while the mailbox is full.
+			rtkit->fQueueHead = (rtkit->fQueueHead + 1)
+				% B_COUNT_OF(rtkit->fQueue);
+			rtkit->fQueueCount--;
+			rtkit->fQueueLost++;
+		}
+		uint32 index = (rtkit->fQueueHead + rtkit->fQueueCount)
+			% B_COUNT_OF(rtkit->fQueue);
+		Message& queued = rtkit->fQueue[index];
+		if (!rtkit->_ReadMailbox(queued.message, queued.endpoint))
+			break;
+		rtkit->fQueueCount++;
+		received++;
+	}
+	release_spinlock(&rtkit->fQueueLock);
+	if (received == 0)
+		return B_UNHANDLED_INTERRUPT;
+	release_sem_etc(rtkit->fQueueSem, 1, B_DO_NOT_RESCHEDULE);
+	return B_INVOKE_SCHEDULER;
+}
+
+
+status_t
+AppleRTKit::EnableInterrupt(uint32 vector)
+{
+	if (fMailbox == NULL)
+		return B_NO_INIT;
+	if (fVector >= 0)
+		return B_OK;
+	fQueueSem = create_sem(0, "apple rtkit mailbox");
+	if (fQueueSem < 0)
+		return fQueueSem;
+	fVector = vector;
+	status_t status = install_io_interrupt_handler(vector, &_HandleInterrupt,
+		this, 0);
+	if (status != B_OK) {
+		fVector = -1;
+		delete_sem(fQueueSem);
+		fQueueSem = -1;
+	}
+	return status;
+}
+
+
+void
+AppleRTKit::DisableInterrupt()
+{
+	if (fVector < 0)
+		return;
+	remove_io_interrupt_handler(fVector, &_HandleInterrupt, this);
+	// what was queued stays, and is taken by the next Poll()
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&fQueueLock);
+	int32 vector = fVector;
+	fVector = -1;
+	release_spinlock(&fQueueLock);
+	restore_interrupts(state);
+	(void)vector;
+	delete_sem(fQueueSem);
+	fQueueSem = -1;
+}
+
+
+void
+AppleRTKit::Wake()
+{
+	if (fQueueSem >= 0)
+		release_sem_etc(fQueueSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+status_t
+AppleRTKit::WaitForMessage(bigtime_t timeout)
+{
+	if (fVector < 0) {
+		snooze(min_c(timeout, 1000));
+		return B_OK;
+	}
+	status_t status = acquire_sem_etc(fQueueSem, 1, B_RELATIVE_TIMEOUT,
+		timeout);
+	// one release may stand for many messages, and Poll() takes them all
+	int32 count;
+	if (status == B_OK && get_sem_count(fQueueSem, &count) == B_OK
+		&& count > 0) {
+		acquire_sem_etc(fQueueSem, count, B_RELATIVE_TIMEOUT, 0);
+	}
+	return status;
 }
 
 
@@ -319,10 +470,33 @@ AppleRTKit::_HandleBufferRequest(uint32 endpoint, uint64 message,
 	size_t pages = BUFFER_REQUEST_PAGES(message);
 	uint64 address = BUFFER_REQUEST_ADDRESS(message);
 	if (address != 0) {
-		// A buffer the firmware brought along: coprocessors behind an IOMMU
-		// do that, and nothing here reads those yet.
-		TRACE_ALWAYS("%s: endpoint %" B_PRIu32 " has its own buffer at %#"
-			B_PRIx64 "\n", fName, endpoint, address);
+		// A buffer the firmware brought along (coprocessors behind an IOMMU
+		// do that): mapped if the owner knows where it is, and never
+		// answered.
+		phys_addr_t physical = 0;
+		status_t status = B_UNSUPPORTED;
+		size_t size = ROUNDUP(pages * RTKIT_PAGE_SIZE, B_PAGE_SIZE);
+		if (fMemory != NULL && buffer.area < 0 && pages != 0)
+			status = fMemory->Lookup(address, size, &physical);
+		if (status == B_OK) {
+			phys_addr_t base = ROUNDDOWN(physical, B_PAGE_SIZE);
+			void* mapped;
+			area_id area = map_physical_memory("apple rtkit firmware buffer",
+				base, ROUNDUP(physical + size, B_PAGE_SIZE) - base,
+				B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA, &mapped);
+			if (area >= 0) {
+				buffer.area = area;
+				buffer.address = (uint8*)mapped + (physical - base);
+				buffer.physical_address = physical;
+				buffer.size = size;
+				buffer.borrowed = true;
+			} else
+				status = area;
+		}
+		TRACE_ALWAYS("%s: endpoint %" B_PRIu32 " brought its own buffer at %#"
+			B_PRIx64 " (%" B_PRIuSIZE " pages)%s%s\n", fName, endpoint,
+			address, pages, status == B_OK ? ", mapped" : ": ",
+			status == B_OK ? "" : strerror(status));
 		return B_OK;
 	}
 	if (pages == 0 || buffer.area >= 0 || fMemory == NULL)
@@ -353,6 +527,7 @@ AppleRTKit::_HandleBufferRequest(uint32 endpoint, uint64 message,
 	buffer.address = (uint8*)virtualAddress;
 	buffer.physical_address = entry.address;
 	buffer.size = size;
+	buffer.borrowed = false;
 
 	return _Send(endpoint, MSG_MAKE(MSG_BUFFER_REQUEST,
 		((uint64)pages << 44) | deviceAddress));
@@ -441,8 +616,11 @@ AppleRTKit::_Handle(uint32 endpoint, uint64 message)
 		case EP_CRASHLOG:
 			if (type != MSG_BUFFER_REQUEST)
 				break;
-			if (fCrashBuffer.area < 0)
+			if (!fHaveCrashBuffer) {
+				// mapped here or not, the firmware has one now
+				fHaveCrashBuffer = true;
 				return _HandleBufferRequest(endpoint, message, fCrashBuffer);
+			}
 			// asking a second time is how the firmware says it crashed
 			fCrashed = true;
 			_PrintCrashReport();
@@ -471,6 +649,9 @@ AppleRTKit::_Handle(uint32 endpoint, uint64 message)
 				return _Send(endpoint, message);
 			break;
 
+		case EP_OSLOG:
+			return _HandleOSLog(message);
+
 		default:
 			if (endpoint >= EP_FIRST_APPLICATION && fHandler != NULL) {
 				fHandler(fHandlerCookie, endpoint, message);
@@ -482,6 +663,56 @@ AppleRTKit::_Handle(uint32 endpoint, uint64 message)
 	TRACE_ALWAYS("%s: unhandled message %#" B_PRIx64 " for endpoint %" B_PRIu32
 		"\n", fName, message, endpoint);
 	return B_OK;
+}
+
+
+/*!	The oslog endpoint asks for its buffer in a format of its own. One the
+	firmware brought along is not answered (as for the other endpoints).
+*/
+status_t
+AppleRTKit::_HandleOSLog(uint64 message)
+{
+	if (OSLOG_TYPE(message) != OSLOG_BUFFER_REQUEST) {
+		TRACE_ALWAYS("%s: oslog message %#" B_PRIx64 "\n", fName, message);
+		return B_OK;
+	}
+	size_t size = OSLOG_SIZE(message);
+	uint64 address = OSLOG_ADDRESS(message);
+	if (address != 0) {
+		TRACE_ALWAYS("%s: oslog brought its own buffer at %#" B_PRIx64 " (%"
+			B_PRIuSIZE " bytes)\n", fName, address, size);
+		return B_OK;
+	}
+	if (size == 0 || fOSLogBuffer.area >= 0 || fMemory == NULL)
+		return B_BAD_DATA;
+
+	size_t allocated = ROUNDUP(size, RTKIT_BUFFER_ALIGNMENT);
+	virtual_address_restrictions virtualRestrictions = {};
+	virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
+	physical_address_restrictions physicalRestrictions = {};
+	physicalRestrictions.alignment = RTKIT_BUFFER_ALIGNMENT;
+	void* virtualAddress;
+	area_id area = create_area_etc(B_SYSTEM_TEAM, "apple rtkit oslog",
+		allocated, B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0,
+		0, &virtualRestrictions, &physicalRestrictions, &virtualAddress);
+	if (area < 0)
+		return area;
+	physical_entry entry;
+	status_t status = get_memory_map(virtualAddress, allocated, &entry, 1);
+	uint64 deviceAddress = 0;
+	if (status == B_OK)
+		status = fMemory->Map(entry.address, allocated, &deviceAddress);
+	if (status != B_OK) {
+		delete_area(area);
+		return status;
+	}
+	fOSLogBuffer.area = area;
+	fOSLogBuffer.address = (uint8*)virtualAddress;
+	fOSLogBuffer.physical_address = entry.address;
+	fOSLogBuffer.size = allocated;
+	fOSLogBuffer.borrowed = false;
+	return _Send(EP_OSLOG, ((uint64)OSLOG_BUFFER_REQUEST << 56)
+		| ((uint64)size << 36) | (deviceAddress >> 12));
 }
 
 
@@ -624,7 +855,7 @@ AppleRTKit::_FreeBuffer(Buffer& buffer)
 {
 	if (buffer.area < 0)
 		return;
-	if (fMemory != NULL)
+	if (fMemory != NULL && !buffer.borrowed)
 		fMemory->Unmap(buffer.physical_address, buffer.size);
 	delete_area(buffer.area);
 	buffer.area = -1;
@@ -660,7 +891,53 @@ AppleRTKit::Sleep()
 	_FreeBuffer(fLogBuffer);
 	_FreeBuffer(fCrashBuffer);
 	_FreeBuffer(fReportBuffer);
+	_FreeBuffer(fOSLogBuffer);
+	fHaveCrashBuffer = false;
 	fLogEntries = 0;
 	fLogEntrySize = 0;
+	return status;
+}
+
+
+status_t
+AppleRTKit::_SetPowerState(uint32 type, uint16& state, uint16 wanted)
+{
+	status_t status = _SendManagement(type, wanted);
+	if (status == B_OK)
+		status = _WaitFor(state, wanted, POWER_TIMEOUT);
+	return status;
+}
+
+
+status_t
+AppleRTKit::Quiesce()
+{
+	if (fMailbox == NULL)
+		return B_NO_INIT;
+	if (fCrashed)
+		return B_DEV_NOT_READY;
+
+	// the main CPU's state first: a restart does not work otherwise
+	status_t status = _SetPowerState(MGMT_MAIN_POWER, fMainPower,
+		POWER_QUIESCED);
+	if (status == B_OK) {
+		status = _SetPowerState(MGMT_COPROCESSOR_POWER, fCoprocessorPower,
+			POWER_QUIESCED);
+	}
+	if (status != B_OK) {
+		TRACE_ALWAYS("%s: the firmware did not quiesce: %s (power states %#x,"
+			" %#x)\n", fName, strerror(status), fMainPower, fCoprocessorPower);
+	}
+	// Woken again, the firmware asks for all of its buffers anew (Linux
+	// gives them back here too); its CPU runs on but no longer uses them.
+	if (status == B_OK) {
+		_FreeBuffer(fLogBuffer);
+		_FreeBuffer(fCrashBuffer);
+		_FreeBuffer(fReportBuffer);
+		_FreeBuffer(fOSLogBuffer);
+		fHaveCrashBuffer = false;
+		fLogEntries = 0;
+		fLogEntrySize = 0;
+	}
 	return status;
 }

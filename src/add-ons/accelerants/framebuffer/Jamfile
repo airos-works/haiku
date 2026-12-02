@@ -9,5 +9,6 @@ Addon framebuffer.accelerant :
 	accelerant.cpp
 	hooks.cpp
 	mode.cpp
+	panel.cpp
 	: libaccelerantscommon.a
 ;

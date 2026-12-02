@@ -205,6 +205,16 @@ rule UserBuildConfigRulePreImage
 			AddFilesToHaikuImage home config settings kernel drivers
 				: $(audioSettings) : apple_audio ;
 		}
+		# The built-in panel's backlight through the display coprocessor
+		# (apple_dcp): off by default, as it talks to the coprocessor that
+		# shows the picture.
+		if $(APPLE_LAB_DCP) = 1 {
+			local dcpSettings = <apple-lab>apple_dcp.settings ;
+			SEARCH on $(dcpSettings)
+				= [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+			AddFilesToHaikuImage home config settings kernel drivers
+				: $(dcpSettings) : apple_dcp ;
+		}
 		# A lab's own "xhci" settings (SuperSpeed on a port: apple_usb3 ...,
 		# docs/apple-silicon/LAB.md), outside the tree: in the image and in
 		# the boot archive (AppleBootImage), whose loader reads the settings

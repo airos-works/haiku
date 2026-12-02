@@ -285,6 +285,12 @@ if $(TARGET_ARCH) = arm64 {
 		<driver>qcom_thermal
 		<driver>rpi_thermal
 		;
+	# the backlight of Apple Silicon Macs' built-in panel, through the
+	# display coprocessor (panel_control.h; the frame buffer accelerant
+	# opens /dev/panel). Off unless its settings file says "enable true"
+	AddDriversToPackage panel :
+		<driver>apple_dcp
+		;
 }
 AddDriversToPackage midi :
 	$(SYSTEM_ADD_ONS_DRIVERS_MIDI) ;

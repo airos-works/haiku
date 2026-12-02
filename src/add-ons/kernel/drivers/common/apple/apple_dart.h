@@ -19,6 +19,13 @@
 
 	Meant for memory that lives long (rings, buffer pools): a mapping costs
 	a flush of the DART's TLB. Map() and Unmap() may block.
+
+	A DART that Apple's boot loader set up and locked (the display
+	coprocessor's) or left translating (the display's) is not ours to reset:
+	Init() with \a adopt leaves every register as it is, and AdoptStream()
+	takes over a window of a stream's address space in the boot loader's
+	own tables. Only first level entries that are free are ever written,
+	so whatever the boot loader mapped stays mapped.
 */
 
 
@@ -41,13 +48,31 @@ public:
 		that is locked or already translates (the display's): those are not
 		ours to reset.
 	*/
-			status_t			Init(int node);
+			status_t			Init(int node, bool adopt = false);
 
 	/*!	Gives the stream an empty address space and switches its translation
 		on: from here on every access of the stream that is not mapped faults.
 	*/
 			status_t			AttachStream(uint32 stream);
 			bool				IsAttached(uint32 stream) const;
+
+	/*!	For a DART that was adopted: Map() of the stream hands out device
+		addresses from \a windowBase on (a multiple of 32 MiB, below 4 GiB),
+		\a windowSize bytes of them, in the tables the stream already has.
+		Fails with B_BUSY if the boot loader's tables use any of it.
+	*/
+			status_t			AdoptStream(uint32 stream, uint64 windowBase,
+									uint64 windowSize);
+
+	/*!	The physical address the stream reaches at \a deviceAddress, from the
+		tables (anyone's): for buffers a coprocessor brings along.
+	*/
+			status_t			Translate(uint32 stream, uint64 deviceAddress,
+									phys_addr_t* _physicalAddress);
+
+	/*!	Maps at a device address of the caller's choice, inside the window. */
+			status_t			MapAt(uint32 stream, uint64 deviceAddress,
+									phys_addr_t physicalAddress, size_t size);
 
 	/*!	\a physicalAddress and \a size are multiples of 16 KiB. */
 			status_t			Map(uint32 stream, phys_addr_t physicalAddress,
@@ -56,6 +81,8 @@ public:
 									size_t size);
 
 			uint64				AddressLimit() const;
+
+			struct Stream;
 			phys_addr_t			Base() const { return fBase; }
 
 private:
@@ -64,10 +91,17 @@ private:
 				uint64*			entries;
 				phys_addr_t		physical_address;
 			};
-			struct Stream;
 
 	static	int32				_HandleFault(void* data);
+			void				_InstallFaultHandler(int node);
 			status_t			_AllocateTable(Table& table);
+			status_t			_EnsureTables(Stream* stream, uint32 first,
+									uint32 pages);
+			void				_SetPages(Stream* stream, uint32 first,
+									uint32 pages, phys_addr_t physicalAddress);
+			uint64				_ReadL1(Stream* stream, uint32 index) const;
+			void				_WriteL1(Stream* stream, uint32 index,
+									uint64 entry);
 			void				_FlushTlb(uint32 stream);
 
 			uint32				_Read(uint32 offset) const
@@ -81,6 +115,7 @@ private:
 			volatile uint32*	fRegisters;
 			uint32				fVector;
 			bool				fHandlerInstalled;
+			bool				fAdopted;
 			Stream*				fStreams[16];
 			int32				fFaults;
 };

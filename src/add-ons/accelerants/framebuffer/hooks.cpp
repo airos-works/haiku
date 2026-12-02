@@ -48,6 +48,23 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)framebuffer_get_frame_buffer_config;
 		case B_GET_PIXEL_CLOCK_LIMITS:
 			return (void*)framebuffer_get_pixel_clock_limits;
+
+		/* a panel's own backlight driver: only if there is one */
+		case B_SET_BRIGHTNESS:
+			return framebuffer_has_panel_brightness()
+				? (void*)framebuffer_set_brightness : NULL;
+		case B_GET_BRIGHTNESS:
+			return framebuffer_has_panel_brightness()
+				? (void*)framebuffer_get_brightness : NULL;
+		case B_DPMS_CAPABILITIES:
+			return framebuffer_has_panel_power()
+				? (void*)framebuffer_dpms_capabilities : NULL;
+		case B_DPMS_MODE:
+			return framebuffer_has_panel_power()
+				? (void*)framebuffer_dpms_mode : NULL;
+		case B_SET_DPMS_MODE:
+			return framebuffer_has_panel_power()
+				? (void*)framebuffer_set_dpms_mode : NULL;
 	}
 
 	return NULL;
