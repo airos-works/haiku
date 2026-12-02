@@ -153,7 +153,7 @@ private:
 };
 
 
-template<bool stackTraceDepth>
+template<int32 stackTraceDepth>
 struct AbstractTraceEntrySelector {
 	typedef AbstractTraceEntryWithStackTrace Type;
 };
