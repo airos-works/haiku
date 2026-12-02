@@ -57,6 +57,7 @@ Application Terminal :
 	HyperLink.cpp
 	ImageCodecs.cpp
 	InlineInput.cpp
+	OpenGLLoader.cpp
 	PaneView.cpp
 	PatternEvaluator.cpp
 	PrefHandler.cpp

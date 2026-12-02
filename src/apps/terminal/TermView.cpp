@@ -75,7 +75,6 @@
 
 #include <Accessible.h>
 #include <Window.h>
-#include <image.h>
 
 #include "ActiveProcessInfo.h"
 #include "Base64.h"
@@ -84,6 +83,7 @@
 #include "Colors.h"
 #include "FindBar.h"
 #include "InlineInput.h"
+#include "OpenGLLoader.h"
 #include "PrefHandler.h"
 #include "Shell.h"
 #include "ShellParameters.h"
@@ -625,6 +625,7 @@ TermView::_InitObject(const ShellParameters& shellParameters)
 	fSoftwareRenderer = NULL;
 	fGPURenderer = NULL;
 	fChooseRenderer = true;
+	fRendererGeneration = -1;
 	fGPUStale = false;
 	fWarmUpFrames = kRendererWarmUpFrames;
 	fMeasuredFrames = 0;
@@ -2824,6 +2825,12 @@ TermView::_RenderFrame()
 	if (!fEvents.empty())
 		_HandleEvents();
 
+	// the check in the background found a GPU
+	if (fGPURenderer == NULL
+		&& fRendererGeneration != OpenGLLoader::Generation()) {
+		_LoadRenderer();
+	}
+
 	BRect bounds = Bounds();
 	int32 width = std::max((int32)1,
 		(int32)ceilf((bounds.Width() + 1) * fScale));
@@ -3895,11 +3902,12 @@ TermView::DisableResizeView(int32 disableCount)
 // #pragma mark - the renderer
 
 
-/*!	Loads the OpenGL renderer add-on, unless OpenGL is not there or runs in
-	software (Terminal's own renderer is faster than Mesa's). _Render() then
-	uses whichever of it and the software renderer is faster. The
-	TERMINAL_RENDERER environment variable or the "Renderer" setting can
-	choose one: "software" or "opengl" (Mesa's software renderers included).
+/*!	Gets the OpenGL renderer, unless OpenGL is not there or runs in software
+	(Terminal's own renderer is faster than Mesa's), which OpenGLLoader finds
+	out once and remembers. _Render() then uses whichever of it and the
+	software renderer is faster. The TERMINAL_RENDERER environment variable
+	or the "Renderer" setting can choose one: "software" or "opengl" (Mesa's
+	software renderers included).
 */
 void
 TermView::_LoadRenderer()
@@ -3907,75 +3915,15 @@ TermView::_LoadRenderer()
 	if (fGPURenderer != NULL)
 		return;
 
-	BString choice = getenv("TERMINAL_RENDERER");
-	if (choice.IsEmpty() && PrefHandler::Default() != NULL) {
-		const char* setting = PrefHandler::Default()->getString("Renderer");
-		if (setting != NULL)
-			choice = setting;
-	}
-	if (choice == "software")
+	fRendererGeneration = OpenGLLoader::Generation();
+	bool choose = true;
+	TermRenderer* renderer = OpenGLLoader::CreateRenderer(choose);
+	if (renderer == NULL)
 		return;
-
-	static image_id sAddOn = -1;
-	static create_terminal_renderer_func sCreate = NULL;
-	if (sAddOn < 0) {
-		// next to the application, or in the add-on directories
-		const char* const kNames[] = {
-			"Terminal-OpenGL",
-			NULL
-		};
-		BPath path;
-		app_info info;
-		if (be_app->GetAppInfo(&info) == B_OK) {
-			BEntry entry(&info.ref);
-			BPath appPath;
-			if (entry.GetPath(&appPath) == B_OK
-				&& appPath.GetParent(&path) == B_OK) {
-				path.Append(kNames[0]);
-				sAddOn = load_add_on(path.Path());
-			}
-		}
-		const directory_which kDirectories[] = {
-			B_USER_NONPACKAGED_ADDONS_DIRECTORY,
-			B_USER_ADDONS_DIRECTORY,
-			B_SYSTEM_NONPACKAGED_ADDONS_DIRECTORY,
-			B_SYSTEM_ADDONS_DIRECTORY
-		};
-		for (size_t i = 0; sAddOn < 0
-				&& i < sizeof(kDirectories) / sizeof(kDirectories[0]); i++) {
-			if (find_directory(kDirectories[i], &path) != B_OK)
-				continue;
-			path.Append("Terminal");
-			path.Append(kNames[0]);
-			sAddOn = load_add_on(path.Path());
-		}
-		if (sAddOn < 0 || get_image_symbol(sAddOn, TERMINAL_RENDERER_ENTRY,
-				B_SYMBOL_TYPE_TEXT, (void**)&sCreate) != B_OK) {
-			sCreate = NULL;
-		}
-	}
-	if (sCreate == NULL)
-		return;
-
-	const char* error = NULL;
-	TermRenderer* renderer = sCreate(&error);
-	if (renderer == NULL) {
-		if (error != NULL)
-			fprintf(stderr, "Terminal: no OpenGL renderer: %s\n", error);
-		return;
-	}
-
-	// Mesa's software renderers are slower than drawing ourselves
-	if (choice != "opengl" && (strstr(renderer->Name(), "llvmpipe") != NULL
-			|| strstr(renderer->Name(), "softpipe") != NULL
-			|| strstr(renderer->Name(), "Software") != NULL)) {
-		delete renderer;
-		return;
-	}
 
 	fGPURenderer = renderer;
 	fRenderer = renderer;
-	fChooseRenderer = choice != "opengl";
+	fChooseRenderer = choose;
 	fBuilder.Invalidate();
 }
 

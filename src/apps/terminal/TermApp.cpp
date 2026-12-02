@@ -38,6 +38,7 @@
 
 #include "Arguments.h"
 #include "Globals.h"
+#include "OpenGLLoader.h"
 #include "PrefHandler.h"
 #include "TermConst.h"
 #include "TermWindow.h"
@@ -49,8 +50,12 @@ static bool sNoWindow = false;
 rgb_color TermApp::fDefaultPalette[kTermColorCount];
 
 int
-main()
+main(int argc, char** argv)
 {
+	// the helper that finds out whether OpenGL runs on a GPU
+	if (OpenGLLoader::IsProbe(argc, argv))
+		return OpenGLLoader::Probe();
+
 	TermApp app;
 	app.Run();
 

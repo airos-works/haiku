@@ -453,6 +453,7 @@ private:
 			TermRenderer*		fSoftwareRenderer;
 			TermRenderer*		fGPURenderer;
 			bool				fChooseRenderer;
+			int32				fRendererGeneration;
 			bool				fGPUStale;
 			int32				fWarmUpFrames;
 			int32				fMeasuredFrames;
