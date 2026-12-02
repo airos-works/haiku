@@ -22,3 +22,10 @@ enum { B_OK = 0, B_ERROR = -1, B_NO_MEMORY = -2147483646, B_BAD_VALUE = -2147483
 	B_DEVICE_NOT_FOUND = -2147454970 };
 #endif
 #define B_PAGE_SIZE 4096
+#ifndef TEST_STUB_ATOMICS
+#define TEST_STUB_ATOMICS
+static inline void atomic_set(int32* value, int32 newValue)
+	{ __atomic_store_n(value, newValue, __ATOMIC_SEQ_CST); }
+static inline int32 atomic_get_and_set(int32* value, int32 newValue)
+	{ return __atomic_exchange_n(value, newValue, __ATOMIC_SEQ_CST); }
+#endif
