@@ -1,0 +1,13 @@
+SubDir HAIKU_TOP src add-ons kernel drivers sensor apple_aop_als ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateKernelHeaders ;
+SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+
+# The ambient light sensor of Apple Silicon Macs: publishes
+# /dev/sensor/apple_als/0 for the always-on processor's module
+# (generic/apple_aop), which drives it.
+KernelAddon apple_aop_als :
+	apple_aop_als.cpp
+	;

@@ -106,20 +106,21 @@ check() {
 		count=$((count + 1))
 	done < "$work/vendorfw/expected.txt"
 	local found
-	found=$(find "$out/wifi" "$out/bluetooth" -type f | wc -l)
+	found=$(find "$out/wifi" "$out/bluetooth" "$out/aop" -type f | wc -l)
 	[ "$found" = "$count" ] || {
 		echo "FAILED: $found files installed, $count expected"
 		find "$out" -type f
 		exit 1
 	}
-	[ ! -e "$out/wifi/.import" ] && [ ! -e "$out/bluetooth/.import" ]
+	[ ! -e "$out/wifi/.import" ] && [ ! -e "$out/bluetooth/.import" ] \
+		&& [ ! -e "$out/aop/.import" ]
 }
 
 run() {
 	local out=$1
 	shift
 	"$work/import" --wifi "$out/wifi" --bluetooth "$out/bluetooth" \
-		--stamp "$out/stamp" "$@"
+		--aop "$out/aop" --stamp "$out/stamp" "$@"
 }
 
 status=0
@@ -140,10 +141,22 @@ for layout in "512 32 300" "4096 32 300" "512 16 64" "4096 16 300" \
 	check "$out"
 
 	# again: nothing to do, nothing touched
-	touch -d '2001-01-01' "$out"/wifi/* "$out"/bluetooth/*
+	touch -d '2001-01-01' "$out"/wifi/* "$out"/bluetooth/* "$out"/aop/*
 	run "$out" --fdt "$work/mac.dtb" --disk "$disk" -v > "$out.log2"
 	grep -q "nothing to do" "$out.log2"
-	[ -z "$(find "$out/wifi" "$out/bluetooth" -type f -newermt '2002-01-01')" ]
+	[ -z "$(find "$out/wifi" "$out/bluetooth" "$out/aop" -type f \
+		-newermt '2002-01-01')" ]
+
+	# a stamp of version 1 (before the light sensor's calibration): done
+	# again, the calibration with it
+	rm "$out/aop/aop-als-cal.bin"
+	sed -i 's/^apple_firmware_import 2$/apple_firmware_import 1/' "$out/stamp"
+	grep -v aop-als-cal "$out/stamp" > "$out/stamp1" && mv "$out/stamp1" \
+		"$out/stamp"
+	run "$out" --fdt "$work/mac.dtb" --disk "$disk" -v > "$out.log5"
+	grep -q "and the light sensor's calibration" "$out.log5" \
+		|| grep -q "aop-als-cal.bin" "$out.log5"
+	check "$out"
 
 	# a file went missing: imported again, and the driver, which has its
 	# firmware image and runs, is not to be restarted for it

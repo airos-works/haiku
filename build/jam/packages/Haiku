@@ -102,6 +102,7 @@ AddFilesToPackage add-ons kernel debugger :
 AddFilesToPackage add-ons kernel file_systems
 	: $(SYSTEM_ADD_ONS_FILE_SYSTEMS) ;
 AddFilesToPackage add-ons kernel generic :
+	apple_aop@arm64
 	apple_smc@arm64
 	ata_adapter
 	bios@x86,x86_64
@@ -259,11 +260,15 @@ if $(TARGET_ARCH) = arm64 {
 		bcm2835_audio
 		bcm2712_hdmi_audio
 		;
-	# the built-in microphones of Apple Silicon Macs, through the always-on
-	# processor (AOP); "enable false" in its settings file switches it off
+	# the built-in microphones and the ambient light sensor of Apple Silicon
+	# Macs, through the always-on processor (the module generic/apple_aop);
+	# "enable false" in its settings file "apple_aop" switches it off
 	# (docs/apple-silicon/LAB.md)
 	AddDriversToPackage audio hmulti :
-		apple_aop
+		apple_aop_audio
+		;
+	AddDriversToPackage sensor :
+		apple_aop_als
 		;
 	AddDriversToPackage misc :
 		<driver>vchiq

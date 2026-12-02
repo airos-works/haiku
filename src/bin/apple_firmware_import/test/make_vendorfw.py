@@ -16,7 +16,8 @@
 # take the place of the made-up ones of the same name.
 #
 # Next to the archives: expected.txt, "<kind> <name> <sha256>" for every
-# file the importer has to install for the board "apple,santorini".
+# file the importer has to install for the board "apple,santorini" (kinds
+# wifi, bluetooth, aop).
 
 import hashlib
 import io
@@ -65,7 +66,9 @@ def made_up_files():
             files[base + ".bin"] = blob("btbin" + board + vendor, 300123)
             # the same table for both vendors of a board
             files[base + ".ptb"] = blob("ptb" + board, 13579)
-    # what other drivers get
+    # what other drivers get: the light sensor's calibration (193 bytes on
+    # the M1 iMac), and things nothing here takes
+    files["apple/aop-als-cal.bin"] = blob("als", 193)
     files["apple/dcp-j457.bin"] = blob("dcp", 4096)
     files["asmedia/asm2214a-apple.bin"] = blob("asm", 131072)
     # a name too long for a plain tar header
@@ -192,6 +195,10 @@ def main():
 
     with open(os.path.join(out, "expected.txt"), "w") as target:
         for name in sorted(files):
+            if name == "apple/aop-als-cal.bin":
+                sha = hashlib.sha256(files[name]).hexdigest()
+                target.write(f"aop aop-als-cal.bin {sha}\n")
+                continue
             base = name[len("brcm/"):]
             if not name.startswith("brcm/"):
                 continue
