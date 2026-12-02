@@ -23,14 +23,14 @@
 	feeds another link (audio_tree.cpp); it writes to no other I2C device
 	and to no other cluster.
 
-	Settings (all but "enable" optional):
-		enable true			attach at all
+	Settings (all optional; on by default since 2026-12-02):
+		enable false		do not attach
 		trace true			log every codec register written, every start
 		capture true		the headset microphone as an input
 		headset omtp		its kind of plug (default ctia: Apple's)
 		interrupt false		look at the jack every poll_interval ms only
 		poll_interval 2000	how often the jack is looked at besides
-		volume -20			the headphones' starting volume, dB (0 to -62)
+		volume -30			the headphones' starting volume, dB (0 to -62)
 */
 
 
@@ -76,19 +76,21 @@ load_settings(audio_settings* settings)
 	settings->interrupt = true;
 	settings->headset_type = 1;
 	settings->poll_interval = 2000000;
-	settings->volume = -20;
+	settings->volume = -30;
 
+	// On by default since 2026-12-02: the M1 iMac's headphone jack plays
+	// (a test tone heard, jack detection works). Never the speakers.
+	// A NULL handle gives the defaults.
 	void* handle = load_driver_settings(APPLE_AUDIO_SETTINGS);
-	if (handle == NULL)
-		return false;
-	settings->enable = get_driver_boolean_parameter(handle, "enable", false,
-		false);
+	settings->enable = get_driver_boolean_parameter(handle, "enable", true,
+		true);
 	settings->trace = get_driver_boolean_parameter(handle, "trace", false,
 		true);
 	settings->capture = get_driver_boolean_parameter(handle, "capture", false,
 		true);
+	// polling the jack is what ran on hardware
 	settings->interrupt = get_driver_boolean_parameter(handle, "interrupt",
-		true, true);
+		false, true);
 	const char* value = get_driver_parameter(handle, "headset", "ctia",
 		"ctia");
 	settings->headset_type = strcmp(value, "omtp") == 0 ? 2 : 1;
@@ -96,7 +98,7 @@ load_settings(audio_settings* settings)
 	settings->poll_interval = (bigtime_t)strtoul(value, NULL, 10) * 1000;
 	if (settings->poll_interval < 200000)
 		settings->poll_interval = 200000;
-	value = get_driver_parameter(handle, "volume", "-20", "-20");
+	value = get_driver_parameter(handle, "volume", "-30", "-30");
 	settings->volume = strtol(value, NULL, 10);
 	if (settings->volume > 0)
 		settings->volume = 0;

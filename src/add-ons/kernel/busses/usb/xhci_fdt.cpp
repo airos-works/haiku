@@ -761,6 +761,8 @@ static bool sApplePortsInitialized;
 static bool
 apple_name_listed(const char* list, const char* name)
 {
+	if (list != NULL && strcmp(list, "all") == 0)
+		return true;
 	size_t length = strlen(name);
 	while (list != NULL && *list != '\0') {
 		while (*list == ' ' || *list == ',')
@@ -782,13 +784,16 @@ apple_port_add(phys_addr_t base, const char* name)
 		return -1;
 
 	void* settings = load_driver_settings("xhci");
+	// On by default since 2026-12-02: on the M1 iMac's back-left port,
+	// unplugging and plugging an adapter (hub, keyboard, mice, a USB 3
+	// stick) both ways round worked with someone at the Mac.
 	bool hotplug = get_driver_boolean_parameter(settings, "apple_hotplug",
-		false, true);
+		true, true);
 	const char* reset = get_driver_parameter(settings, "apple_hotplug_reset",
 		"core", "core");
 	bool resetCore = strcmp(reset, "xhci") != 0;
 	bool usb3 = name != NULL && apple_name_listed(
-		get_driver_parameter(settings, "apple_usb3", "", ""), name);
+		get_driver_parameter(settings, "apple_usb3", "all", "all"), name);
 	const char* orientationName = get_driver_parameter(settings,
 		"apple_usb3_orientation", "auto", "auto");
 	int32 orientation = strcmp(orientationName, "normal") == 0 ? 0

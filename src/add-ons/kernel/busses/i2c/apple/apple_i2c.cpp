@@ -133,11 +133,12 @@ write32(apple_i2c_bus* bus, uint32 offset, uint32 value)
 static bool
 settings_enabled()
 {
+	// On by default since 2026-12-02: run on the M1 iMac (both buses
+	// scanned; the USB-C port controllers and the headphone codec on them
+	// work). "enable false" turns it off.
 	void* settings = load_driver_settings(APPLE_I2C_SETTINGS);
-	if (settings == NULL)
-		return false;
-	bool enabled = get_driver_boolean_parameter(settings, "enable", false,
-		false);
+	bool enabled = get_driver_boolean_parameter(settings, "enable", true,
+		true);
 	sTrace = get_driver_boolean_parameter(settings, "trace", false, true);
 	unload_driver_settings(settings);
 	return enabled;
