@@ -1,0 +1,5 @@
+SubDir HAIKU_TOP src tests add-ons kernel file_systems write_overlay ;
+
+SimpleTest write_overlay_semantics_test :
+	write_overlay_semantics_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;

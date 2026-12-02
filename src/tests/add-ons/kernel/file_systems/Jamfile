@@ -9,4 +9,5 @@ HaikuSubInclude shared ;
 HaikuSubInclude udf ;
 HaikuSubInclude ufs2 ;
 HaikuSubInclude userlandfs ;
+HaikuSubInclude write_overlay ;
 HaikuSubInclude xfs ;
