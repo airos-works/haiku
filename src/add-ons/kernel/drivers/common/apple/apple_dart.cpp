@@ -112,10 +112,14 @@ AppleDart::AppleDart()
 	fVector(0),
 	fHandlerInstalled(false),
 	fAdopted(false),
-	fFaults(0)
+	fFaults(0),
+	fMirrorCount(0),
+	fMirrorOf(NULL)
 {
 	mutex_init(&fLock, "apple dart");
 	memset(fStreams, 0, sizeof(fStreams));
+	memset(fMirrors, 0, sizeof(fMirrors));
+	memset(fMirrorStreams, 0, sizeof(fMirrorStreams));
 }
 
 
@@ -291,6 +295,11 @@ AppleDart::_FlushTlb(uint32 stream)
 	_Write(DART_TLB_COMMAND, DART_TLB_COMMAND_FLUSH);
 	while ((_Read(DART_TLB_COMMAND) & DART_TLB_COMMAND_BUSY) != 0)
 		spin(1);
+	// the DARTs that walk the same tables
+	for (int32 i = 0; i < fMirrorCount; i++) {
+		if (fMirrorStreams[i] == stream)
+			fMirrors[i]->_FlushTlb(stream);
+	}
 }
 
 
@@ -366,18 +375,29 @@ allocate_stream(uint64 windowBase, uint32 windowPages)
 status_t
 AppleDart::AttachStream(uint32 streamIndex)
 {
+	return AttachStream(streamIndex, DART_WINDOW_BASE);
+}
+
+
+status_t
+AppleDart::AttachStream(uint32 streamIndex, uint64 windowBase)
+{
 	if (fRegisters == NULL)
 		return B_NO_INIT;
-	if (streamIndex >= DART_STREAM_COUNT)
+	if (streamIndex >= DART_STREAM_COUNT
+		|| (windowBase & ((1ULL << 25) - 1)) != 0
+		|| windowBase + (uint64)DART_WINDOW_PAGES * APPLE_DART_PAGE_SIZE
+			> (1ULL << 32)) {
 		return B_BAD_VALUE;
-	if (fAdopted)
+	}
+	if (fAdopted || fMirrorOf != NULL)
 		return B_NOT_ALLOWED;
 
 	MutexLocker locker(fLock);
 	if (fStreams[streamIndex] != NULL)
 		return B_OK;
 
-	Stream* stream = allocate_stream(DART_WINDOW_BASE, DART_WINDOW_PAGES);
+	Stream* stream = allocate_stream(windowBase, DART_WINDOW_PAGES);
 	if (stream == NULL)
 		return B_NO_MEMORY;
 	status_t status = _AllocateTable(stream->l1);
@@ -402,6 +422,114 @@ AppleDart::AttachStream(uint32 streamIndex)
 		"(table at %#" B_PRIxPHYSADDR ", TCR %#" B_PRIx32 ", TTBR %#" B_PRIx32
 		")\n", fBase, streamIndex, stream->l1.physical_address,
 		_Read(DART_TCR(streamIndex)), _Read(DART_TTBR(streamIndex, 0)));
+	return B_OK;
+}
+
+
+status_t
+AppleDart::MirrorStream(uint32 streamIndex, AppleDart& primary)
+{
+	if (fRegisters == NULL || primary.fRegisters == NULL)
+		return B_NO_INIT;
+	if (streamIndex >= DART_STREAM_COUNT || &primary == this)
+		return B_BAD_VALUE;
+	if (fAdopted || fStreams[streamIndex] != NULL)
+		return B_NOT_ALLOWED;
+
+	MutexLocker primaryLocker(primary.fLock);
+	if (primary.fStreams[streamIndex] == NULL || primary.fMirrorCount
+			>= (int32)(sizeof(primary.fMirrors) / sizeof(primary.fMirrors[0]))) {
+		return B_NOT_ALLOWED;
+	}
+	uint32 ttbr = primary._Read(DART_TTBR(streamIndex, 0));
+	_Write(DART_TTBR(streamIndex, 0), ttbr);
+	for (uint32 i = 1; i < DART_TTBR_COUNT; i++)
+		_Write(DART_TTBR(streamIndex, i), 0);
+	_Write(DART_STREAM_ENABLE,
+		_Read(DART_STREAM_ENABLE) | (1u << streamIndex));
+	_Write(DART_TCR(streamIndex), DART_TCR_TRANSLATE_ENABLE);
+	memory_full_barrier();
+	_Write(DART_TLB_STREAMS, 1u << streamIndex);
+	_Write(DART_TLB_COMMAND, DART_TLB_COMMAND_FLUSH);
+	while ((_Read(DART_TLB_COMMAND) & DART_TLB_COMMAND_BUSY) != 0)
+		spin(1);
+
+	primary.fMirrors[primary.fMirrorCount] = this;
+	primary.fMirrorStreams[primary.fMirrorCount] = streamIndex;
+	primary.fMirrorCount++;
+	fMirrorOf = &primary;
+	TRACE_ALWAYS("%#" B_PRIxPHYSADDR ": stream %" B_PRIu32 " translating with "
+		"the tables of %#" B_PRIxPHYSADDR " (TTBR %#" B_PRIx32 ")\n", fBase,
+		streamIndex, primary.fBase, ttbr);
+	return B_OK;
+}
+
+
+void
+AppleDart::_FreeStream(Stream* stream)
+{
+	for (uint32 i = 0; i < DART_WINDOW_TABLES; i++) {
+		if (stream->l2[i].area >= 0)
+			delete_area(stream->l2[i].area);
+	}
+	if (stream->l1.area >= 0)
+		delete_area(stream->l1.area);
+	free(stream);
+}
+
+
+status_t
+AppleDart::DetachStream(uint32 streamIndex)
+{
+	if (fRegisters == NULL)
+		return B_NO_INIT;
+	if (streamIndex >= DART_STREAM_COUNT || fAdopted)
+		return B_BAD_VALUE;
+
+	_Write(DART_TCR(streamIndex), 0);
+	for (uint32 i = 0; i < DART_TTBR_COUNT; i++)
+		_Write(DART_TTBR(streamIndex, i), 0);
+	_Write(DART_STREAM_ENABLE,
+		_Read(DART_STREAM_ENABLE) & ~(1u << streamIndex));
+	memory_full_barrier();
+	_Write(DART_TLB_STREAMS, 1u << streamIndex);
+	_Write(DART_TLB_COMMAND, DART_TLB_COMMAND_FLUSH);
+	while ((_Read(DART_TLB_COMMAND) & DART_TLB_COMMAND_BUSY) != 0)
+		spin(1);
+
+	if (fMirrorOf != NULL) {
+		AppleDart* primary = fMirrorOf;
+		MutexLocker locker(primary->fLock);
+		for (int32 i = 0; i < primary->fMirrorCount; i++) {
+			if (primary->fMirrors[i] != this
+				|| primary->fMirrorStreams[i] != streamIndex) {
+				continue;
+			}
+			primary->fMirrorCount--;
+			primary->fMirrors[i] = primary->fMirrors[primary->fMirrorCount];
+			primary->fMirrorStreams[i]
+				= primary->fMirrorStreams[primary->fMirrorCount];
+			break;
+		}
+		bool other = false;
+		for (int32 i = 0; i < primary->fMirrorCount; i++)
+			other |= primary->fMirrors[i] == this;
+		if (!other)
+			fMirrorOf = NULL;
+		return B_OK;
+	}
+
+	MutexLocker locker(fLock);
+	Stream* stream = fStreams[streamIndex];
+	if (stream == NULL)
+		return B_OK;
+	fStreams[streamIndex] = NULL;
+	if (!stream->adopted)
+		_FreeStream(stream);
+	else {
+		delete_area(stream->l1.area);
+		free(stream);
+	}
 	return B_OK;
 }
 
@@ -549,24 +677,13 @@ AppleDart::_SetPages(Stream* stream, uint32 first, uint32 pages,
 }
 
 
-status_t
-AppleDart::Map(uint32 streamIndex, phys_addr_t physicalAddress, size_t size,
-	uint64* _deviceAddress)
+/*!	The first run of \a pages free pages of the window, first fit from where
+	the last search ended; the window's size if there is none. Called with the
+	lock held.
+*/
+uint32
+AppleDart::_FindRun(Stream* stream, uint32 pages)
 {
-	if (streamIndex >= DART_STREAM_COUNT || size == 0
-		|| (physicalAddress & (APPLE_DART_PAGE_SIZE - 1)) != 0
-		|| (size & (APPLE_DART_PAGE_SIZE - 1)) != 0) {
-		return B_BAD_VALUE;
-	}
-	uint32 pages = size >> DART_PAGE_SHIFT;
-
-	MutexLocker locker(fLock);
-	Stream* stream = fStreams[streamIndex];
-	if (stream == NULL)
-		return B_NO_INIT;
-	if (pages > stream->windowPages)
-		return B_NO_MEMORY;
-
 	// a run of free pages, first fit from where the last search ended
 	uint32 windowPages = stream->windowPages;
 	uint32 alignment = 1;
@@ -589,7 +706,69 @@ AppleDart::Map(uint32 streamIndex, phys_addr_t physicalAddress, size_t size,
 		}
 		start = 0;
 	}
-	if (first == windowPages) {
+
+	return first;
+}
+
+
+status_t
+AppleDart::MapPages(uint32 streamIndex, const phys_addr_t* pages, uint32 count,
+	uint64* _deviceAddress)
+{
+	if (streamIndex >= DART_STREAM_COUNT || count == 0 || pages == NULL)
+		return B_BAD_VALUE;
+	for (uint32 i = 0; i < count; i++) {
+		if ((pages[i] & (APPLE_DART_PAGE_SIZE - 1)) != 0)
+			return B_BAD_VALUE;
+	}
+
+	MutexLocker locker(fLock);
+	Stream* stream = fStreams[streamIndex];
+	if (stream == NULL)
+		return B_NO_INIT;
+	if (count > stream->windowPages)
+		return B_NO_MEMORY;
+	uint32 first = _FindRun(stream, count);
+	if (first == stream->windowPages) {
+		TRACE_ALWAYS("%#" B_PRIxPHYSADDR ": stream %" B_PRIu32 ": no room for "
+			"%" B_PRIu32 " pages (%" B_PRIu32 " in use)\n", fBase, streamIndex,
+			count, stream->usedPages);
+		return B_NO_MEMORY;
+	}
+	status_t status = _EnsureTables(stream, first, count);
+	if (status != B_OK)
+		return status;
+	for (uint32 i = 0; i < count; i++)
+		_SetPages(stream, first + i, 1, pages[i]);
+	stream->next = first + count;
+	_FlushTlb(streamIndex);
+
+	*_deviceAddress = stream->windowBase
+		+ (uint64)first * APPLE_DART_PAGE_SIZE;
+	return B_OK;
+}
+
+
+status_t
+AppleDart::Map(uint32 streamIndex, phys_addr_t physicalAddress, size_t size,
+	uint64* _deviceAddress)
+{
+	if (streamIndex >= DART_STREAM_COUNT || size == 0
+		|| (physicalAddress & (APPLE_DART_PAGE_SIZE - 1)) != 0
+		|| (size & (APPLE_DART_PAGE_SIZE - 1)) != 0) {
+		return B_BAD_VALUE;
+	}
+	uint32 pages = size >> DART_PAGE_SHIFT;
+
+	MutexLocker locker(fLock);
+	Stream* stream = fStreams[streamIndex];
+	if (stream == NULL)
+		return B_NO_INIT;
+	if (pages > stream->windowPages)
+		return B_NO_MEMORY;
+
+	uint32 first = _FindRun(stream, pages);
+	if (first == stream->windowPages) {
 		TRACE_ALWAYS("%#" B_PRIxPHYSADDR ": stream %" B_PRIu32 ": no room for "
 			"%" B_PRIu32 " pages (%" B_PRIu32 " in use)\n", fBase, streamIndex,
 			pages, stream->usedPages);

@@ -54,7 +54,25 @@ public:
 		on: from here on every access of the stream that is not mapped faults.
 	*/
 			status_t			AttachStream(uint32 stream);
+	/*!	The same with the window of Map() at \a windowBase (a multiple of
+		32 MiB): 1 GiB from there. A coprocessor whose firmware sits at
+		device address 0 (the camera's) asks for 0.
+	*/
+			status_t			AttachStream(uint32 stream, uint64 windowBase);
 			bool				IsAttached(uint32 stream) const;
+
+	/*!	Lets this DART's \a stream translate with the tables of the same
+		stream of \a primary, which has to be attached: for a device behind
+		several DARTs that must see one address space (the camera's three).
+		The primary then flushes this DART's TLB with its own at every
+		change. DetachStream() here before the primary's.
+	*/
+			status_t			MirrorStream(uint32 stream, AppleDart& primary);
+
+	/*!	Switches the stream's translation off and frees its tables (of a
+		mirror: only the former). The device behind it has to be stopped.
+	*/
+			status_t			DetachStream(uint32 stream);
 
 	/*!	For a DART that was adopted: Map() of the stream hands out device
 		addresses from \a windowBase on (a multiple of 32 MiB, below 4 GiB),
@@ -79,6 +97,12 @@ public:
 									size_t size, uint64* _deviceAddress);
 			status_t			Unmap(uint32 stream, uint64 deviceAddress,
 									size_t size);
+	/*!	Maps \a count pages of 16 KiB, each anywhere in memory, to one run of
+		device addresses.
+	*/
+			status_t			MapPages(uint32 stream,
+									const phys_addr_t* pages, uint32 count,
+									uint64* _deviceAddress);
 
 			uint64				AddressLimit() const;
 
@@ -95,6 +119,8 @@ private:
 	static	int32				_HandleFault(void* data);
 			void				_InstallFaultHandler(int node);
 			status_t			_AllocateTable(Table& table);
+			uint32				_FindRun(Stream* stream, uint32 pages);
+			void				_FreeStream(Stream* stream);
 			status_t			_EnsureTables(Stream* stream, uint32 first,
 									uint32 pages);
 			void				_SetPages(Stream* stream, uint32 first,
@@ -118,6 +144,10 @@ private:
 			bool				fAdopted;
 			Stream*				fStreams[16];
 			int32				fFaults;
+			AppleDart*			fMirrors[4];
+			uint32				fMirrorStreams[4];
+			int32				fMirrorCount;
+			AppleDart*			fMirrorOf;
 };
 
 
