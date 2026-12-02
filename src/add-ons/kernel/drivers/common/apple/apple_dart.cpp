@@ -73,6 +73,8 @@ extern void* gFDT;
 // accessed, from and to in units of four bytes (here: all of it)
 #define DART_L2_VALID				(1 << 0)
 #define DART_L2_WHOLE_PAGE			(0xfffULL << 40)
+#define DART_PTE_ADDRESS			0xffffffc000ULL
+	// bits 14 to 39 of an entry: the page (or the table) it points to
 
 // what Map() hands out: 1 GiB from 64 MiB on
 #define DART_WINDOW_BASE			0x04000000ULL
@@ -88,6 +90,13 @@ extern void* gFDT;
 
 struct AppleDart::Stream {
 	Table	l1;
+		// ours; for an adopted stream area is -1 and physical_address is
+		// the boot loader's table, which is read and written by address
+	bool	adopted;
+	uint64	windowBase;
+	uint32	windowPages;
+	uint32	firstTable;
+		// the first level index of windowBase
 	Table	l2[DART_WINDOW_TABLES];
 	uint32	used[DART_WINDOW_PAGES / 32];
 	uint32	usedPages;
@@ -102,6 +111,7 @@ AppleDart::AppleDart()
 	fRegisters(NULL),
 	fVector(0),
 	fHandlerInstalled(false),
+	fAdopted(false),
 	fFaults(0)
 {
 	mutex_init(&fLock, "apple dart");
@@ -122,7 +132,7 @@ AppleDart::~AppleDart()
 
 
 status_t
-AppleDart::Init(int node)
+AppleDart::Init(int node, bool adopt)
 {
 	if (gFDT == NULL || node < 0)
 		return B_BAD_VALUE;
@@ -163,8 +173,16 @@ AppleDart::Init(int node)
 		"bypass%s%s\n", fBase,
 		(_Read(DART_PARAMS2) & DART_PARAMS2_BYPASS_SUPPORT) != 0 ? "" : "no ",
 		locked ? ", locked" : "", translating ? ", translating" : "");
-	if (locked || translating)
+	if ((locked || translating) && !adopt)
 		return B_BUSY;
+
+	fAdopted = adopt;
+	if (adopt) {
+		// Every register stays as the boot loader left it; the fault
+		// interrupt may be shared with another DART (the display's two are).
+		_InstallFaultHandler(node);
+		return B_OK;
+	}
 
 	// nothing translates, no tables, nothing remembered
 	for (uint32 stream = 0; stream < DART_STREAM_COUNT; stream++)
@@ -179,8 +197,17 @@ AppleDart::Init(int node)
 		spin(1);
 	_Write(DART_ERROR, _Read(DART_ERROR));
 
+	_InstallFaultHandler(node);
+	return B_OK;
+}
+
+
+void
+AppleDart::_InstallFaultHandler(int node)
+{
 	// "interrupts": <type number flags> of the interrupt controller, whose
 	// input n is vector 32 + n
+	status_t status;
 	int length;
 	const fdt32_t* interrupts = (const fdt32_t*)fdt_getprop(gFDT, node,
 		"interrupts", &length);
@@ -193,7 +220,6 @@ AppleDart::Init(int node)
 		TRACE_ALWAYS("%#" B_PRIxPHYSADDR ": no interrupt: faults will not be "
 			"reported\n", fBase);
 	}
-	return B_OK;
 }
 
 
@@ -283,6 +309,60 @@ AppleDart::AddressLimit() const
 }
 
 
+
+
+/*!	A first level entry of a stream's table. The boot loader's tables are in
+	memory the kernel does not map ("no-map" in the device tree): they are
+	reached through a mapping of their own.
+*/
+uint64
+AppleDart::_ReadL1(Stream* stream, uint32 index) const
+{
+	return ((volatile uint64*)stream->l1.entries)[index];
+}
+
+
+void
+AppleDart::_WriteL1(Stream* stream, uint32 index, uint64 entry)
+{
+	((volatile uint64*)stream->l1.entries)[index] = entry;
+}
+
+
+/*!	A table entry anywhere in memory, mapped for the moment. */
+static status_t
+read_table_entry(phys_addr_t table, uint32 index, uint64* _entry)
+{
+	void* mapped;
+	area_id area = map_physical_memory("apple dart table lookup", table,
+		APPLE_DART_PAGE_SIZE, B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA,
+		&mapped);
+	if (area < 0)
+		return area;
+	*_entry = ((volatile uint64*)mapped)[index];
+	delete_area(area);
+	return B_OK;
+}
+
+
+static AppleDart::Stream*
+allocate_stream(uint64 windowBase, uint32 windowPages)
+{
+	AppleDart::Stream* stream
+		= (AppleDart::Stream*)malloc(sizeof(AppleDart::Stream));
+	if (stream == NULL)
+		return NULL;
+	memset(stream, 0, sizeof(AppleDart::Stream));
+	stream->l1.area = -1;
+	for (uint32 i = 0; i < DART_WINDOW_TABLES; i++)
+		stream->l2[i].area = -1;
+	stream->windowBase = windowBase;
+	stream->windowPages = windowPages;
+	stream->firstTable = DART_L1_INDEX(windowBase);
+	return stream;
+}
+
+
 status_t
 AppleDart::AttachStream(uint32 streamIndex)
 {
@@ -290,18 +370,16 @@ AppleDart::AttachStream(uint32 streamIndex)
 		return B_NO_INIT;
 	if (streamIndex >= DART_STREAM_COUNT)
 		return B_BAD_VALUE;
+	if (fAdopted)
+		return B_NOT_ALLOWED;
 
 	MutexLocker locker(fLock);
 	if (fStreams[streamIndex] != NULL)
 		return B_OK;
 
-	Stream* stream = (Stream*)malloc(sizeof(Stream));
+	Stream* stream = allocate_stream(DART_WINDOW_BASE, DART_WINDOW_PAGES);
 	if (stream == NULL)
 		return B_NO_MEMORY;
-	memset(stream, 0, sizeof(Stream));
-	stream->l1.area = -1;
-	for (uint32 i = 0; i < DART_WINDOW_TABLES; i++)
-		stream->l2[i].area = -1;
 	status_t status = _AllocateTable(stream->l1);
 	if (status != B_OK) {
 		free(stream);
@@ -329,6 +407,149 @@ AppleDart::AttachStream(uint32 streamIndex)
 
 
 status_t
+AppleDart::AdoptStream(uint32 streamIndex, uint64 windowBase,
+	uint64 windowSize)
+{
+	if (fRegisters == NULL)
+		return B_NO_INIT;
+	if (!fAdopted || streamIndex >= DART_STREAM_COUNT || windowSize == 0
+		|| (windowBase & ((1ULL << 25) - 1)) != 0
+		|| (windowSize & ((1ULL << 25) - 1)) != 0
+		|| windowSize > (uint64)DART_WINDOW_PAGES * APPLE_DART_PAGE_SIZE
+		|| windowBase + windowSize > (1ULL << 32)) {
+		return B_BAD_VALUE;
+	}
+
+	MutexLocker locker(fLock);
+	if (fStreams[streamIndex] != NULL)
+		return B_BUSY;
+
+	uint32 tcr = _Read(DART_TCR(streamIndex));
+	uint32 ttbr = _Read(DART_TTBR(streamIndex, 0));
+	if ((tcr & DART_TCR_TRANSLATE_ENABLE) == 0
+		|| (ttbr & DART_TTBR_VALID) == 0) {
+		TRACE_ALWAYS("%#" B_PRIxPHYSADDR ": stream %" B_PRIu32 " does not "
+			"translate (TCR %#" B_PRIx32 ", TTBR %#" B_PRIx32 "): nothing to "
+			"adopt\n", fBase, streamIndex, tcr, ttbr);
+		return B_NOT_SUPPORTED;
+	}
+
+	Stream* stream = allocate_stream(windowBase,
+		windowSize / APPLE_DART_PAGE_SIZE);
+	if (stream == NULL)
+		return B_NO_MEMORY;
+	stream->adopted = true;
+	stream->l1.physical_address
+		= (phys_addr_t)(ttbr & ~DART_TTBR_VALID) << DART_TTBR_SHIFT;
+	void* mapped;
+	stream->l1.area = map_physical_memory("apple dart adopted table",
+		stream->l1.physical_address, APPLE_DART_PAGE_SIZE,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		&mapped);
+	if (stream->l1.area < 0) {
+		status_t status = stream->l1.area;
+		free(stream);
+		return status;
+	}
+	stream->l1.entries = (uint64*)mapped;
+
+	// The window has to be free in the boot loader's table: its first level
+	// entries are what is written later, never one that is in use.
+	uint32 used = 0;
+	uint32 tables = (uint32)(windowSize >> 25);
+	for (uint32 i = 0; i < tables; i++) {
+		if ((_ReadL1(stream, stream->firstTable + i) & DART_L2_VALID) != 0)
+			used++;
+	}
+	uint32 taken = 0;
+	for (uint32 i = 0; i < DART_TABLE_ENTRIES; i++) {
+		if ((_ReadL1(stream, i) & DART_L2_VALID) != 0)
+			taken++;
+	}
+	TRACE_ALWAYS("%#" B_PRIxPHYSADDR ": stream %" B_PRIu32 " adopted: TCR %#"
+		B_PRIx32 ", table at %#" B_PRIxPHYSADDR " with %" B_PRIu32 " of 2048 "
+		"first level entries in use; window %#" B_PRIx64 " to %#" B_PRIx64
+		"%s\n", fBase, streamIndex, tcr, stream->l1.physical_address, taken,
+		windowBase, windowBase + windowSize - 1,
+		used != 0 ? " is NOT free" : " is free");
+	if (used != 0) {
+		delete_area(stream->l1.area);
+		free(stream);
+		return B_BUSY;
+	}
+
+	fStreams[streamIndex] = stream;
+	return B_OK;
+}
+
+
+status_t
+AppleDart::Translate(uint32 streamIndex, uint64 deviceAddress,
+	phys_addr_t* _physicalAddress)
+{
+	if (streamIndex >= DART_STREAM_COUNT || fRegisters == NULL)
+		return B_BAD_VALUE;
+	uint32 ttbr = _Read(DART_TTBR(streamIndex, 0));
+	if ((ttbr & DART_TTBR_VALID) == 0 || deviceAddress >= (1ULL << 36))
+		return B_ENTRY_NOT_FOUND;
+	phys_addr_t table = (phys_addr_t)(ttbr & ~DART_TTBR_VALID)
+		<< DART_TTBR_SHIFT;
+
+	uint64 entry = 0;
+	status_t status = read_table_entry(table, DART_L1_INDEX(deviceAddress),
+		&entry);
+	if (status != B_OK)
+		return status;
+	if ((entry & DART_L2_VALID) == 0)
+		return B_ENTRY_NOT_FOUND;
+	status = read_table_entry(entry & DART_PTE_ADDRESS,
+		DART_L2_INDEX(deviceAddress), &entry);
+	if (status != B_OK)
+		return status;
+	if ((entry & DART_L2_VALID) == 0)
+		return B_ENTRY_NOT_FOUND;
+	*_physicalAddress = (entry & DART_PTE_ADDRESS)
+		+ (deviceAddress & (APPLE_DART_PAGE_SIZE - 1));
+	return B_OK;
+}
+
+
+/*!	The second level tables for pages \a first to \a first + \a pages - 1 of
+	the window, made where missing. Called with the lock held.
+*/
+status_t
+AppleDart::_EnsureTables(Stream* stream, uint32 first, uint32 pages)
+{
+	for (uint32 table = first / DART_TABLE_ENTRIES;
+			table <= (first + pages - 1) / DART_TABLE_ENTRIES; table++) {
+		if (stream->l2[table].area >= 0)
+			continue;
+		status_t status = _AllocateTable(stream->l2[table]);
+		if (status != B_OK)
+			return status;
+		_WriteL1(stream, stream->firstTable + table,
+			stream->l2[table].physical_address | DART_L1_TABLE);
+	}
+	return B_OK;
+}
+
+
+void
+AppleDart::_SetPages(Stream* stream, uint32 first, uint32 pages,
+	phys_addr_t physicalAddress)
+{
+	for (uint32 i = 0; i < pages; i++) {
+		uint32 page = first + i;
+		stream->l2[page / DART_TABLE_ENTRIES].entries[page % DART_TABLE_ENTRIES]
+			= (physicalAddress + (phys_addr_t)i * APPLE_DART_PAGE_SIZE)
+				| DART_L2_VALID | DART_L2_WHOLE_PAGE;
+		stream->used[page / 32] |= 1u << (page % 32);
+	}
+	stream->usedPages += pages;
+}
+
+
+status_t
 AppleDart::Map(uint32 streamIndex, phys_addr_t physicalAddress, size_t size,
 	uint64* _deviceAddress)
 {
@@ -338,22 +559,23 @@ AppleDart::Map(uint32 streamIndex, phys_addr_t physicalAddress, size_t size,
 		return B_BAD_VALUE;
 	}
 	uint32 pages = size >> DART_PAGE_SHIFT;
-	if (pages > DART_WINDOW_PAGES)
-		return B_NO_MEMORY;
 
 	MutexLocker locker(fLock);
 	Stream* stream = fStreams[streamIndex];
 	if (stream == NULL)
 		return B_NO_INIT;
+	if (pages > stream->windowPages)
+		return B_NO_MEMORY;
 
 	// a run of free pages, first fit from where the last search ended
+	uint32 windowPages = stream->windowPages;
 	uint32 alignment = 1;
 	while (alignment < pages && alignment < DART_MAX_ALIGNED_PAGES)
 		alignment <<= 1;
-	uint32 first = DART_WINDOW_PAGES;
+	uint32 first = windowPages;
 	uint32 start = (stream->next + alignment - 1) & ~(alignment - 1);
-	for (int pass = 0; pass < 2 && first == DART_WINDOW_PAGES; pass++) {
-		for (uint32 page = start; page + pages <= DART_WINDOW_PAGES;) {
+	for (int pass = 0; pass < 2 && first == windowPages; pass++) {
+		for (uint32 page = start; page + pages <= windowPages;) {
 			uint32 i = 0;
 			while (i < pages && (stream->used[(page + i) / 32]
 					& (1u << ((page + i) % 32))) == 0) {
@@ -367,37 +589,57 @@ AppleDart::Map(uint32 streamIndex, phys_addr_t physicalAddress, size_t size,
 		}
 		start = 0;
 	}
-	if (first == DART_WINDOW_PAGES) {
+	if (first == windowPages) {
 		TRACE_ALWAYS("%#" B_PRIxPHYSADDR ": stream %" B_PRIu32 ": no room for "
 			"%" B_PRIu32 " pages (%" B_PRIu32 " in use)\n", fBase, streamIndex,
 			pages, stream->usedPages);
 		return B_NO_MEMORY;
 	}
 
-	// the second level tables the run needs
-	for (uint32 table = first / DART_TABLE_ENTRIES;
-			table <= (first + pages - 1) / DART_TABLE_ENTRIES; table++) {
-		if (stream->l2[table].area >= 0)
-			continue;
-		status_t status = _AllocateTable(stream->l2[table]);
-		if (status != B_OK)
-			return status;
-		stream->l1.entries[DART_FIRST_TABLE + table]
-			= stream->l2[table].physical_address | DART_L1_TABLE;
-	}
-
-	for (uint32 i = 0; i < pages; i++) {
-		uint32 page = first + i;
-		stream->l2[page / DART_TABLE_ENTRIES].entries[page % DART_TABLE_ENTRIES]
-			= (physicalAddress + (phys_addr_t)i * APPLE_DART_PAGE_SIZE)
-				| DART_L2_VALID | DART_L2_WHOLE_PAGE;
-		stream->used[page / 32] |= 1u << (page % 32);
-	}
-	stream->usedPages += pages;
+	status_t status = _EnsureTables(stream, first, pages);
+	if (status != B_OK)
+		return status;
+	_SetPages(stream, first, pages, physicalAddress);
 	stream->next = first + pages;
 	_FlushTlb(streamIndex);
 
-	*_deviceAddress = DART_WINDOW_BASE + (uint64)first * APPLE_DART_PAGE_SIZE;
+	*_deviceAddress = stream->windowBase
+		+ (uint64)first * APPLE_DART_PAGE_SIZE;
+	return B_OK;
+}
+
+
+status_t
+AppleDart::MapAt(uint32 streamIndex, uint64 deviceAddress,
+	phys_addr_t physicalAddress, size_t size)
+{
+	if (streamIndex >= DART_STREAM_COUNT || size == 0
+		|| (physicalAddress & (APPLE_DART_PAGE_SIZE - 1)) != 0
+		|| (deviceAddress & (APPLE_DART_PAGE_SIZE - 1)) != 0
+		|| (size & (APPLE_DART_PAGE_SIZE - 1)) != 0) {
+		return B_BAD_VALUE;
+	}
+
+	MutexLocker locker(fLock);
+	Stream* stream = fStreams[streamIndex];
+	if (stream == NULL)
+		return B_NO_INIT;
+	if (deviceAddress < stream->windowBase)
+		return B_BAD_VALUE;
+	uint64 first = (deviceAddress - stream->windowBase) >> DART_PAGE_SHIFT;
+	uint64 pages = size >> DART_PAGE_SHIFT;
+	if (first + pages > stream->windowPages)
+		return B_BAD_VALUE;
+	for (uint64 page = first; page < first + pages; page++) {
+		if ((stream->used[page / 32] & (1u << (page % 32))) != 0)
+			return B_BUSY;
+	}
+
+	status_t status = _EnsureTables(stream, first, pages);
+	if (status != B_OK)
+		return status;
+	_SetPages(stream, first, pages, physicalAddress);
+	_FlushTlb(streamIndex);
 	return B_OK;
 }
 
@@ -406,26 +648,27 @@ status_t
 AppleDart::Unmap(uint32 streamIndex, uint64 deviceAddress, size_t size)
 {
 	if (streamIndex >= DART_STREAM_COUNT || size == 0
-		|| deviceAddress < DART_WINDOW_BASE
 		|| (deviceAddress & (APPLE_DART_PAGE_SIZE - 1)) != 0
 		|| (size & (APPLE_DART_PAGE_SIZE - 1)) != 0) {
 		return B_BAD_VALUE;
 	}
-	uint64 first = (deviceAddress - DART_WINDOW_BASE) >> DART_PAGE_SHIFT;
-	uint64 pages = size >> DART_PAGE_SHIFT;
-	if (first + pages > DART_WINDOW_PAGES)
-		return B_BAD_VALUE;
 
 	MutexLocker locker(fLock);
 	Stream* stream = fStreams[streamIndex];
 	if (stream == NULL)
 		return B_NO_INIT;
+	if (deviceAddress < stream->windowBase)
+		return B_BAD_VALUE;
+	uint64 first = (deviceAddress - stream->windowBase) >> DART_PAGE_SHIFT;
+	uint64 pages = size >> DART_PAGE_SHIFT;
+	if (first + pages > stream->windowPages)
+		return B_BAD_VALUE;
 
 	for (uint64 page = first; page < first + pages; page++) {
 		if ((stream->used[page / 32] & (1u << (page % 32))) == 0) {
 			TRACE_ALWAYS("%#" B_PRIxPHYSADDR ": stream %" B_PRIu32 ": %#"
 				B_PRIx64 " is not mapped\n", fBase, streamIndex,
-				(uint64)(DART_WINDOW_BASE + page * APPLE_DART_PAGE_SIZE));
+				(uint64)(stream->windowBase + page * APPLE_DART_PAGE_SIZE));
 			continue;
 		}
 		stream->l2[page / DART_TABLE_ENTRIES].entries[page % DART_TABLE_ENTRIES]

@@ -35,6 +35,17 @@ status_t framebuffer_get_frame_buffer_config(frame_buffer_config *config);
 status_t framebuffer_get_pixel_clock_limits(display_mode *dm, uint32 *low,
 	uint32 *high);
 
+// a panel with a backlight driver of its own (panel.cpp)
+void framebuffer_open_panel(void);
+void framebuffer_close_panel(void);
+bool framebuffer_has_panel_brightness(void);
+bool framebuffer_has_panel_power(void);
+status_t framebuffer_set_brightness(float brightness);
+status_t framebuffer_get_brightness(float* brightness);
+uint32 framebuffer_dpms_capabilities(void);
+uint32 framebuffer_dpms_mode(void);
+status_t framebuffer_set_dpms_mode(uint32 mode);
+
 #ifdef __cplusplus
 }
 #endif

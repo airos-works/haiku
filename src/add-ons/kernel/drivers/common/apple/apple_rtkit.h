@@ -13,12 +13,14 @@
 	management protocol with it (version, endpoints, power state), give it the
 	buffers it asks for and print what it logs.
 
-	The mailbox is polled, nothing here takes an interrupt: the owner calls
-	Poll() when it has reason to (before it talks to the device, say). The
-	owner also serialises the calls.
+	The mailbox is polled unless the owner asks for its interrupt
+	(EnableInterrupt()): the owner calls Poll() when it has reason to (before
+	it talks to the device, say, or when WaitForMessage() says something
+	came). The owner also serialises the calls.
 */
 
 
+#include <KernelExport.h>
 #include <OS.h>
 #include <SupportDefs.h>
 
@@ -36,6 +38,13 @@ public:
 	virtual	status_t			Map(phys_addr_t address, size_t size,
 									uint64* _deviceAddress) = 0;
 	virtual	void				Unmap(phys_addr_t address, size_t size) = 0;
+
+	/*!	A buffer the firmware brought along (its own memory, at a device
+		address it names): where it is for the main CPU. Coprocessors
+		behind an IOMMU do that; the default knows of none.
+	*/
+	virtual	status_t			Lookup(uint64 deviceAddress, size_t size,
+									phys_addr_t* _address);
 };
 
 
@@ -85,6 +94,29 @@ public:
 	*/
 			status_t			Sleep();
 
+	/*!	Puts the main CPU's and the firmware's power state to "quiesced", as
+		the boot loaders leave a coprocessor that keeps working by itself
+		(the display's): its CPU keeps running and Boot() wakes it again;
+		the shared buffers are given back. A restart needs the main CPU's
+		state "quiesced".
+	*/
+			status_t			Quiesce();
+
+	/*!	Takes the mailbox's "something received" interrupt (\a vector, a
+		level): its handler moves what came into a queue and wakes
+		WaitForMessage(). Poll() works as before.
+	*/
+			status_t			EnableInterrupt(uint32 vector);
+			void				DisableInterrupt();
+
+	/*!	Waits until something was received or \a timeout passed (B_TIMED_OUT);
+		without the interrupt it sleeps a millisecond and says B_OK.
+	*/
+			status_t			WaitForMessage(bigtime_t timeout);
+
+	//!	Ends a WaitForMessage() early (from another thread).
+			void				Wake();
+
 			bool				HasCrashed() const { return fCrashed; }
 
 private:
@@ -93,9 +125,21 @@ private:
 				uint8*			address;
 				phys_addr_t		physical_address;
 				size_t			size;
+				bool			borrowed;
+					// the firmware's own memory, only mapped here
+			};
+
+			struct Message {
+				uint64			message;
+				uint32			endpoint;
 			};
 
 			bool				_Receive(uint64& message, uint32& endpoint);
+			bool				_ReadMailbox(uint64& message, uint32& endpoint);
+	static	int32				_HandleInterrupt(void* data);
+			status_t			_SetPowerState(uint32 type, uint16& state,
+									uint16 wanted);
+			status_t			_HandleOSLog(uint64 message);
 			status_t			_Send(uint32 endpoint, uint64 message);
 			status_t			_SendManagement(uint32 type, uint64 data);
 			status_t			_Handle(uint32 endpoint, uint64 message);
@@ -126,8 +170,18 @@ private:
 			Buffer				fLogBuffer;
 			Buffer				fCrashBuffer;
 			Buffer				fReportBuffer;
+			Buffer				fOSLogBuffer;
+
+			spinlock			fQueueLock;
+			Message				fQueue[256];
+			uint32				fQueueHead;
+			uint32				fQueueCount;
+			uint32				fQueueLost;
+			sem_id				fQueueSem;
+			int32				fVector;
 			uint32				fLogEntries;
 			uint32				fLogEntrySize;
+			bool				fHaveCrashBuffer;
 };
 
 

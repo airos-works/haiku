@@ -118,6 +118,7 @@ framebuffer_init_accelerant(int device)
 	gInfo->frame_buffer_area = info.area;
 	gInfo->frame_buffer = info.address;
 
+	framebuffer_open_panel();
 	return B_OK;
 }
 
@@ -184,6 +185,7 @@ framebuffer_uninit_accelerant(void)
 	delete_area(gInfo->mode_list_area);
 	gInfo->mode_list = NULL;
 
+	framebuffer_close_panel();
 	uninit_common();
 }
 

@@ -1,0 +1,12 @@
+# Lab image for Apple Silicon (APPLE_LAB_DCP = 1): switches on the backlight
+# driver of the built-in panel (the display coprocessor, apple_dcp). It
+# publishes /dev/panel/apple_dcp; the frame buffer accelerant then offers
+# brightness (screenmode -b, the Screen preferences) and DPMS (the backlight
+# off). Off without this file (docs/apple-silicon/LAB.md, "The panel's
+# backlight").
+enable true
+# every call and callback, once each
+trace true
+# set_digital_out_mode with the panel's one mode before the first swap, as
+# Linux does (false: leave the mode m1n1 set)
+#mode_set false
