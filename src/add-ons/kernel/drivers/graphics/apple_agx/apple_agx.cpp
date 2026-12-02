@@ -32,10 +32,11 @@
  *  5. the firmware takes the command off the ring (its read pointer
  *     reaches ours): it accepted the init data.
  *
- * Off unless /boot/home/config/settings/kernel/drivers/apple_agx says
- * "enable true"; "start false" stops after the read-only probe (the ID
- * registers, the blobs compared with m1n1's). Refuses anything but a G13G
- * with firmware 13.5.0. The frame buffer and the desktop are not touched.
+ * On by default (since milestone 6); "enable false" in
+ * /boot/home/config/settings/kernel/drivers/apple_agx switches it off,
+ * "start false" stops after the read-only probe (the ID registers, the
+ * blobs compared with m1n1's). Refuses anything but a G13G with firmware
+ * 13.5.0. The frame buffer and the desktop are not touched.
  * A crashed firmware stays crashed until the machine restarts: the driver
  * then says so and does nothing more.
  */
@@ -672,7 +673,7 @@ status_t
 AppleAGX::_ReadSettings()
 {
 	void* settings = load_driver_settings(APPLE_AGX_SETTINGS);
-	bool enabled = get_driver_boolean_parameter(settings, "enable", false,
+	bool enabled = get_driver_boolean_parameter(settings, "enable", true,
 		true);
 	fStartFirmware = get_driver_boolean_parameter(settings, "start", true,
 		true);
@@ -685,8 +686,7 @@ AppleAGX::_ReadSettings()
 #endif
 	unload_driver_settings(settings);
 	if (!enabled) {
-		TRACE_ALWAYS("off (\"enable true\" in its settings switches it "
-			"on)\n");
+		TRACE_ALWAYS("off (\"enable false\" in its settings)\n");
 		return B_DEVICE_NOT_FOUND;
 	}
 	return B_OK;

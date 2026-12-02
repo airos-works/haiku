@@ -246,9 +246,9 @@ rule UserBuildConfigRulePreImage
 			AddFilesToHaikuImage home config settings kernel drivers
 				: $(dcpSettings) : apple_dcp ;
 		}
-		# The GPU (apple_agx): off by default, as it starts a firmware that
-		# only a restart can stop; the tool shows what it did
-		# (docs/apple-silicon/LAB.md, "The GPU").
+		# The GPU (apple_agx, on by default): a lab's settings (tracing,
+		# "start false", the crash test) and the tool that shows what it
+		# did (docs/apple-silicon/LAB.md, "The GPU").
 		if $(APPLE_LAB_AGX) = 1 {
 			# a lab's own file (APPLE_LAB_AGX_SETTINGS, also the boot
 			# archive's: AppleBootImage), else the tree's
