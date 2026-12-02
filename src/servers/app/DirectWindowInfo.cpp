@@ -164,6 +164,10 @@ DirectWindowInfo::SetState(direct_buffer_state bufferState,
 			case B_RGBA32:
 			case B_RGB32_BIG:
 			case B_RGBA32_BIG:
+			case B_RGB30:
+			case B_RGB30_BIG:
+				// (B_RGB30: 10 bits each of blue, green and red from bit 0,
+				// in four bytes; pixel_format tells it from B_RGB32)
 				fBufferInfo->bits_per_pixel = 32;
 				break;
 			case B_RGB24:
