@@ -8,6 +8,7 @@
 #include <boot/stage2.h>
 #include <efi/types.h>
 
+#include "dtb.h"
 #include "efi_platform.h"
 #include "generic_mmu.h"
 #include "mmu.h"
@@ -305,6 +306,17 @@ arch_mmu_allocate_kernel_page_tables(void)
 }
 
 
+static void
+remove_reserved_range(uint64 start, uint64 size)
+{
+	uint64 end = ROUNDUP(start + size, B_PAGE_SIZE);
+	start = ROUNDDOWN(start, B_PAGE_SIZE);
+	remove_physical_memory_range(start, end - start);
+	dprintf("reserved range %#" B_PRIx64 "-%#" B_PRIx64 " removed from RAM\n",
+		start, end);
+}
+
+
 phys_addr_t
 arch_mmu_generate_post_efi_page_tables(size_t memory_map_size,
 	efi_memory_descriptor* memory_map, size_t descriptor_size,
@@ -319,6 +331,12 @@ arch_mmu_generate_post_efi_page_tables(size_t memory_map_size,
 	build_physical_memory_list(memory_map_size, memory_map,
 		descriptor_size, descriptor_version,
 		PHYSICAL_MEMORY_LOW, PHYSICAL_MEMORY_HIGH);
+
+	// Apple Silicon: memory the device tree reserves is not RAM for the
+	// kernel, whatever the EFI memory map says (dtb_get_apple_reserved_memory())
+	dtb_get_apple_reserved_memory(remove_reserved_range);
+	sort_address_ranges(gKernelArgs.physical_memory_range,
+		gKernelArgs.num_physical_memory_ranges);
 
 	TRACE("Mapping EFI memory\n");
 	for (size_t i = 0; i < memory_map_size / descriptor_size; ++i) {
