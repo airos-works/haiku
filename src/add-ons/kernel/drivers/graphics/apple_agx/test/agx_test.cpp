@@ -421,6 +421,14 @@ test_uat(const char* directory)
 			0x840000000ULL, 0x4000);
 		fclose(expected);
 		lower.Unmap(0x2000000000ULL, 0x4000);
+		// the tables below the first 64 GiB are ours too (a user VM's
+		// buffers start at 4 GiB): freed with the rest
+		CHECK(lower.Map(0x100000000ULL, 0x840000000ULL, 0x8000,
+			AGX_PROT_GPU_SHARED_RO) == B_OK, "map at 4 GiB");
+		lower.Unmap(0x100000000ULL, 0x8000);
+		lower.FreeEmptyTables();
+		CHECK(lower.AllocatedTables() == 0, "%u tables of the lower half "
+			"left", (unsigned)lower.AllocatedTables());
 	}
 	CHECK(memory.Used() == 0, "%zu table pages leaked by the lower half",
 		memory.Used());

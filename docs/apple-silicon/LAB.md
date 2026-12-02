@@ -2023,10 +2023,12 @@ functions in D3. Each of them can be measured with `sleep_statistics`.
 ## The GPU
 
 `src/add-ons/kernel/drivers/graphics/apple_agx` drives the M1's GPU (AGX
-G13G) as far as the firmware's init: milestones 0 and 1 of
-`state/agx-gpu-plan.md`. **Nothing is rendered**: no buffer objects, no
-work queues, no Mesa. The design, the routes and what was found are in the
-plan; the not obvious things in BOOT.md ("The GPU").
+G13G) as far as one triangle rendered from a kernel test: milestones 0 to
+2 of `state/agx-gpu-plan.md`. The triangle is a render command Mesa built
+on Linux on this Mac, replayed by `agx_tool replay` (below); **there is no
+interface for applications yet** (no buffer objects for teams, no asahi
+UAPI, no Mesa on air/OS). The design, the routes and what was found are in
+the plan; the not obvious things in BOOT.md ("The GPU").
 
 The OS never drives the GPU: a coprocessor (the "gfx ASC") runs Apple's
 RTKit firmware, which macOS 13.5 installed and Apple's boot loader loaded.
@@ -2050,6 +2052,20 @@ pages, three levels) and rings doorbells through its mailbox:
 5. the firmware takes "Initialize" off the ring: it accepted the init
    data. Then a cache flush (the Rust driver's `DestroyContext` of no
    context) and m1n1's idle time stamp update, each waited for.
+6. a render (`agx_render.cpp`, after the Rust driver's `queue/render.rs`,
+   `workqueue.rs`, `buffer.rs`, `event.rs`, `mmu.rs`): a user VM (a lower
+   half of its own, bound to a TTB slot 1 to 63, the slot's ASID
+   invalidated by a `tlbi aside1os`), its buffers mapped where the
+   capture had them; event slots with their stamps; a render queue (a
+   notifier, a GPU context, a tiler heap of 128 KiB blocks in the VM's
+   driver range with its descriptor in a buffer manager slot, a vertex
+   and a fragment work queue); per render a scene, the fragment command
+   behind a barrier on the vertex queue's stamp, the tiler heap's
+   descriptor (once) and the vertex command, each with its micro sequence
+   (start, wait for idle, finalize, retire the stamp); the rings
+   announced on pipe 2 of their type and rung; done when both stamps
+   reach their values. Freed objects of the heaps the firmware caches
+   wait for a firmware cache flush before they are used again.
 
 Afterwards the driver's thread reads the firmware's channels (log,
 statistics, events, ktrace) on every mailbox interrupt and ten times a
@@ -2078,6 +2094,8 @@ image's `~/config/non-packaged/bin`):
 	agx_tool kick [<n> [<ms>]]  # ring the kick doorbell
 	agx_tool dc flush|idle_ts   # one device control command, timed
 	agx_tool alloc <MiB> <s>    # the 16 KiB allocation stress test
+	agx_tool replay <capture> [<runs>] [fault] [dry] [dump <f>] [ppm <f>]
+	                            # the kernel test: one render of a capture
 
 ### The bring-up loop
 
@@ -2102,6 +2120,54 @@ build-hw/airos-apple-minimum.image`). `run/agx/` has the loop's scripts:
 `waitlog.sh` (waits for a new run's log line), `boots.sh <n> <file>`
 (n starts, one line each), `sentinels.sh` (the SSD's reference ranges, after
 every power cycle).
+
+**The kernel test (milestone 2).** A GL program's submission on Fedora is
+the reference: `tools/apple-silicon/agx-capture` has `agxtri.c` (a
+64x64 GLES2 triangle, EGL without a window, the pixels' FNV-1a printed)
+and `agxcap.c` (an `LD_PRELOAD` that writes each asahi UAPI submission
+with every bound buffer before and after the job, `agx_capture.h`).
+Built and run in Fedora (`/tmp` is cleared at its restart):
+
+	scp agxcap.c agxtri.c headers/private/graphics/apple_agx/agx_capture.h m1fed:/tmp/agxcap-src/
+	cd /tmp/agxcap-src && gcc -O2 -shared -fPIC -o agxcap.so agxcap.c -ldl \
+		&& gcc -O2 -o agxtri agxtri.c /usr/lib64/libEGL.so.1 /usr/lib64/libGLESv2.so.2
+	AGXCAP_DIR=/tmp/agxcap ASAHI_MESA_DEBUG=nosoft,nocompress LD_PRELOAD=./agxcap.so ./agxtri out.ppm
+
+(`nosoft`: no reliance on soft faults; `nocompress`: a plain twiddled
+render target.) `agxcap_dump.py` shows a capture. The lab's capture is
+`run/agx/cap/submit-000.agxcap` (5 MB, not in git: Mesa's shaders and
+command streams). On air/OS (`mcp-put.py` it and `agx_tool` to
+`/boot/home`):
+
+	agx_tool replay tri.agxcap 1000 [ppm out.ppm]   # 1000 renders, compared with Linux'
+	agx_tool replay tri.agxcap 1 dry dump d.bin     # the firmware structures, nothing submitted
+	agx_tool replay tri.agxcap 5 fault              # the first render reads unmapped memory
+
+It maps the capture's buffers into a VM of its own, runs the render
+command, hashes the render target after every run, takes everything down
+and copies the buffers back; the tool compares them with Linux' "after"
+bytes and detiles the render target into the order `glReadPixels()` has.
+Pass: `equal to Linux' (0 bytes differ)`, `FNV-1a d1d71333 in
+glReadPixels() order`, `0 with another hash than the first`, the same
+object count before and after.
+
+**The tracer over Linux and over air/OS.** `tools/pi/trace_agx_light.py`
+(`lab.sh sync` copies it) is m1n1's `hv/trace_agx.py` without the walk of
+a whole user context at every TTB write and with the SoC watchdog hooked
+(BOOT.md); it decodes the init data, every channel message and every work
+item, and saves each work item's raw bytes as `gfxdumps/raw-*.bin` on the
+Pi:
+
+	tools/lab.sh bundle --var "chosen.asahi,efi-system-partition=cd3ca640-1ca5-4577-b9ac-4dbc4bab5bec"
+	tools/lab.sh boot -m tools/trace_agx_light.py        # Fedora, about 3 min to ssh
+	tools/lab.sh hv break; tools/lab.sh hv cmd 'agx_tracer.pause()'; tools/lab.sh hv cmd cont
+	LAB_BUILD=/mnt/HaikuWork/m1imac/build-hw tools/lab.sh run -m tools/trace_agx_light.py   # air/OS
+
+(Pause it while KDE's login screen renders, `resume()` before the program
+to trace.) `run/agx/trace-initdata-diff.py` compares two traces' init
+data, `run/agx/trace-wi-diff.py` their work items, and
+`test/fwcompare.py <struct> <raw.bin> <dump> <name>` a work item of
+Linux' with `agx_tool replay ... dump`'s field by field.
 
 Host test, no Mac (`test/run.sh`): the structures against m1n1's model,
 the soft float, the blobs from the Mac's real device tree and, with the
@@ -2170,32 +2236,81 @@ No "crashed", no "not started".
 - What the probe found in the device tree and in m1n1's blobs, and the
   reserved memory that was free: BOOT.md ("The GPU").
 
+**What was seen in milestone 2 (2026-12-03, M1 iMac, firmware 13.5.0,
+Fedora 7.2.12-402 with Mesa 26.2.5 as the reference):**
+
+- **Linux' start traced against air/OS'** (both as guests, the light
+  tracer): the init data m1n1's model decodes (7,539 lines) is the same
+  apart from addresses and the rings' physical pages; RTKit's messages
+  are the same (air/OS sends the main CPU's "on" with the endpoint list's
+  answer, Linux after the firmware's buffer request); the ID registers
+  are read the same way. Linux follows the init with context
+  invalidations, air/OS with the Rust driver's cache flush (the same
+  command, no context). Nothing to fix (`run/agx/trace-*`).
+- **The capture**: `agxtri` under `agxcap.so` on Fedora natively and as
+  a traced guest: one submission (a fragment attachment command and a
+  render command, 280 bytes), 16 buffers in 19 binds, one buffer written
+  (the 64x64 render target, 16 KiB, twiddled); `glReadPixels()` FNV-1a
+  d1d71333 in every run.
+- **Dry run first** (`replay ... dry dump`): air/OS' structures against
+  Linux' raw work items for the same render (`test/fwcompare.py`):
+  RunVertex, RunFragment, both micro sequences (0x218 and 0x268 bytes),
+  the barrier, the tiler heap's descriptor and init command, the scene,
+  the notifier: equal except addresses, VM and buffer slots, event slots
+  and stamp values, the queue's number, and `flush_stamps` (BOOT.md).
+- **The first submission rendered** the triangle: the render target equal
+  to Linux' (0 bytes differ, FNV-1a 4d5a8ed3), FNV-1a d1d71333 in
+  `glReadPixels()` order, the PPM the same file as Fedora's; 649 us.
+
+| | as a hypervisor guest | natively (`lab.sh native`, mcp_server) |
+| --- | --- | --- |
+| boots, 1,000 renders each (`run/agx/replays-*.txt`) | 3 of 3 (plus 1,000 + 1 in the first boot) | 3 of 3 |
+| renders equal to Linux' | 4,001 of 4,001 | 3,000 of 3,000 |
+| time per render (submit to both stamps) | 207 to 1,151 us, 239 us mean | 181 to 1,117 us, 251 us mean |
+| stamps per 1,000 renders | 0 -> 0x3e800 and 0x1000000 -> 0x103e800 | the same |
+| GPU objects before and after | 54 and 54 | 54 and 54 |
+
+- **The fault test** (`replay ... 5 fault`): the first render's vertex
+  stream at 0x3e00000000, where nothing is mapped. No fault event (the
+  GPU reads zeros: soft faults, `fault_control` 0xb); 6 s later a
+  timeout event for the vertex queue's slot; the fault register said
+  "unmapped read at 0x3e00000000, VM slot 1, unit 0xa7"; the firmware's
+  status "halted, halt count 1"; resumed, it finished that job's stamps
+  and the next four renders were equal to Linux'. Objects 54 and 54. The
+  first try, without the resume, left the firmware halted: no device
+  control command was taken any more (a restart, hands-free).
+- **Under the tracer** (`run -m tools/trace_agx_light.py`): two renders
+  of air/OS, every work item decoded by m1n1's model, no parse failure;
+  the decode equal to its decode of Linux' render apart from the values
+  above.
+
 ### Not done, and how
 
-1. **The tracer.** The plan wanted m1n1's `hv/trace_agx.py` over a Fedora
-   boot as a reference of Linux' init, and over air/OS' to compare. Not
-   run: the init was accepted without it. It is the tool for milestone 2,
-   when work items need checking (`tools/lab.sh bundle --var
-   "chosen.asahi,efi-system-partition=<PARTUUID>"; tools/lab.sh boot -m
-   m1n1/proxyclient/hv/trace_agx.py`, as for the Type-C PHY).
-2. **The firmware log channel** delivered no message in any boot, idle or
-   kicked (the statistics channel did); Linux' log at its levels shows
-   none either. Something has to go wrong, or a work item run, for it to
-   speak.
-3. **No RX doorbell** (message 0x42 << 48 on endpoint 0x20) came in any
-   boot: the statistics were found by the thread's look ten times a
-   second. Whether the firmware rings only for events (work done, faults)
-   is for milestone 2.
+1. **The firmware log channel** delivered no message in any boot, not
+   with work either (1,000 renders, a timeout and its recovery): it is
+   silent at its levels as Linux' is.
+2. **An interface for applications** (milestone 3): buffers of teams,
+   the asahi UAPI's requests, sync objects, Mesa's asahi driver built
+   for Haiku. The replay's VM, queue and render code is what it builds
+   on.
+3. **The tiler heap's growth** (event "grow TVB" and its acknowledgment)
+   is logged, not answered: a 64x64 render needs the first 8 blocks.
+   User time stamps, compute, several queues or VMs at once, a hard fault
+   (`fault_control` 0) are not tried.
 
 ### Assumed, not verified
 
 1. The firmware's register ranges (`kT8103IOMappings`) are the Rust
    driver's for the T8103; the log shows Linux' addresses one for one.
 2. Shared memory is ordinary cached memory for the CPU (as Linux has it:
-   `map_wc: false`); "private" objects are cached by the firmware, which
-   matters only once something is freed (never yet).
-3. The UAT's TLB is not invalidated after the first mappings: nothing was
-   mapped there before (all top entries were zero).
+   `map_wc: false`), user buffers too; "private" objects are cached by the
+   firmware: their frees wait for a cache flush (`DestroyContext` without
+   or with a context), which the 1,000-render runs exercise every 64
+   renders and at every tear-down.
+3. The UAT's TLB is not invalidated after the kernel half's first
+   mappings (nothing was mapped there before); a user VM's slot is
+   invalidated with `tlbi aside1os` when it is bound and unbound, as
+   Linux does, and its own mappings are only removed after it is unbound.
 
 ## The install on the internal SSD
 

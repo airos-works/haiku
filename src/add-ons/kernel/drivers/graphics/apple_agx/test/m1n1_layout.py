@@ -15,7 +15,8 @@ os.environ["AGX_FWVER"] = "V13_5"
 os.environ["AGX_GPU"] = "G13"
 from m1n1.constructutils import ConstructClass
 
-for module in ("m1n1.fw.agx.initdata", "m1n1.fw.agx.channels"):
+for module in ("m1n1.fw.agx.initdata", "m1n1.fw.agx.channels",
+		"m1n1.fw.agx.cmdqueue", "m1n1.fw.agx.microsequence"):
 	m = importlib.import_module(module)
 	for name, cls in sorted(vars(m).items()):
 		if not (inspect.isclass(cls) and issubclass(cls, ConstructClass)

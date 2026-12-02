@@ -7,7 +7,8 @@
  * messages. One firmware, one GPU generation: nothing else may use them.
  *
  * Transcribed from the Asahi Linux GPU driver, drivers/gpu/drm/asahi/fw/
- * initdata.rs and fw/channels.rs of github.com/AsahiLinux/linux, commit
+ * initdata.rs, channels.rs, event.rs, job.rs, workqueue.rs, buffer.rs,
+ * vertex.rs, fragment.rs and microseq.rs of github.com/AsahiLinux/linux, commit
  * 201be96df565 ("SPDX-License-Identifier: GPL-2.0-only OR MIT"), used here
  * under the MIT license:
  *
@@ -1146,6 +1147,707 @@ struct StatsMsg {
 #define AGX_FWLOG_LEVELS		6
 #define AGX_FWLOG_RING_SIZE		0x100
 #define AGX_FWLOG_BUFFER_SIZE	0x100
+
+//	#pragma mark - work submission (fw/event.rs, job.rs, workqueue.rs,
+//	buffer.rs, vertex.rs, fragment.rs, microseq.rs)
+
+
+struct LinkedListHead {
+	agx_gpu_pointer prev;
+	agx_gpu_pointer next;
+};
+
+struct NotifierList {
+	LinkedListHead list_head;
+	agx_u64 unkptr_10;
+};
+
+struct NotifierState {
+	uint32 unk_14;
+	agx_u64 unk_18;
+	uint32 unk_20;
+	uint32 vm_slot;
+	uint32 has_vtx;
+	agx_u64 pstamp_vtx[4];
+	uint32 has_frag;
+	agx_u64 pstamp_frag[4];
+	uint32 has_comp;
+	agx_u64 pstamp_comp[4];
+	uint32 in_list;
+	LinkedListHead list_head;
+	uint8 unk_buf[8];
+};
+
+struct Notifier {
+	agx_gpu_pointer threshold;
+	uint32 generation;
+	uint32 cur_count;
+	uint32 unk_10;
+	NotifierState state;
+};
+
+struct JobMeta {
+	uint16 unk_0;
+	uint8 unk_2;
+	uint8 no_preemption;
+	agx_gpu_pointer stamp;
+	agx_gpu_pointer fw_stamp;
+	uint32 stamp_value;
+	uint32 stamp_slot;
+	uint32 evctl_index;
+	uint32 flush_stamps;
+	uint32 uuid;
+	uint32 event_seq;
+};
+
+struct EncoderParams {
+	uint32 unk_8;
+	uint32 sync_grow;
+	uint32 unk_10;
+	uint32 encoder_id;
+	uint32 unk_18;
+	uint32 unk_mask;
+	agx_u64 sampler_array;
+	uint32 sampler_count;
+	uint32 sampler_max;
+};
+
+struct JobTimestamps {
+	uint64 start;
+	uint64 end;
+};
+
+struct RenderTimestamps {
+	JobTimestamps vtx;
+	JobTimestamps frag;
+};
+
+struct TimestampPointers {
+	agx_gpu_pointer start_addr;
+	agx_gpu_pointer end_addr;
+};
+
+// A work queue's priority (fw/workqueue.rs, Priority, a tuple struct)
+struct Priority {
+	uint32 p0;
+	uint32 p1;
+	agx_u64 p2;
+	uint32 p3;
+	uint32 p4;
+	uint32 p5;
+};
+
+struct Barrier {
+	uint32 tag;
+	agx_gpu_pointer wait_stamp;
+	uint32 wait_value;
+	uint32 wait_slot;
+	uint32 stamp_self;
+	uint32 uuid;
+	uint32 external_barrier;
+	uint32 internal_barrier_type;
+	uint8 padding[0x1c];
+};
+
+struct GpuContextData {
+	uint8 unk_0;
+	uint8 unk_1;
+	uint8 unk_2[2];
+	uint8 unk_4;
+	uint8 unk_5;
+	uint8 unk_6[0x18];
+	uint8 unk_1e;
+	uint8 unk_1f;
+	uint8 unk_20[3];
+	uint8 unk_23;
+	uint8 unk_24[0x1c];
+};
+
+struct RingState {
+	uint32 gpu_doneptr;
+	uint8 __pad0[0xc];
+	uint32 unk_10;
+	uint8 __pad1[0xc];
+	uint32 unk_20;
+	uint8 __pad2[0xc];
+	uint32 gpu_rptr;
+	uint8 __pad3[0xc];
+	uint32 cpu_wptr;
+	uint8 __pad4[0xc];
+	uint32 rb_size;
+	uint8 __pad5[0xc];
+	uint32 cpu_freeptr;
+	uint8 __pad6[0xc];
+};
+
+struct QueueInfo {
+	agx_gpu_pointer state;
+	agx_gpu_pointer ring;
+	agx_gpu_pointer notifier_list;
+	agx_gpu_pointer gpu_buf;
+	uint32 gpu_rptr1;
+	uint32 gpu_rptr2;
+	uint32 gpu_rptr3;
+	int32 event_id;
+	Priority priority;
+	int32 unk_4c;
+	uint32 uuid;
+	int32 unk_54;
+	agx_u64 unk_58;
+	uint32 busy;
+	uint8 __pad[0x20];
+	uint32 unk_84_0;
+	uint32 unk_84_state;
+	uint32 error_count;
+	uint32 unk_8c;
+	uint32 unk_90;
+	uint32 unk_94;
+	uint32 pending;
+	uint32 unk_9c;
+	agx_gpu_pointer gpu_context;
+	agx_u64 unk_a8;
+	uint32 unk_b0;
+};
+
+struct BufferBlockControl {
+	uint32 total;
+	uint32 wptr;
+	uint32 unk;
+	uint8 pad[0x34];
+};
+
+struct BufferCounter {
+	uint32 count;
+	uint8 __pad[0x3c];
+};
+
+struct BufferStats {
+	uint32 max_pages;
+	uint32 max_b;
+	uint32 overflow_count;
+	uint32 gpu_c;
+	uint8 __pad0[0x10];
+	uint32 reset;
+	uint8 __pad1[0x1c];
+};
+
+struct BufferInfo {
+	uint32 gpu_counter;
+	uint32 unk_4;
+	int32 last_id;
+	int32 cur_id;
+	uint32 unk_10;
+	uint32 gpu_counter2;
+	uint32 unk_18;
+	agx_gpu_pointer page_list;
+	uint32 page_list_size;
+	uint32 page_count;
+	uint32 max_blocks;
+	uint32 block_count;
+	uint32 unk_38;
+	agx_gpu_pointer block_list;
+	agx_gpu_pointer block_ctl;
+	uint32 last_page;
+	uint32 gpu_page_ptr1;
+	uint32 gpu_page_ptr2;
+	uint32 unk_58;
+	uint32 block_size;
+	agx_u64 unk_60;
+	agx_gpu_pointer counter;
+	uint32 unk_70;
+	uint32 unk_74;
+	uint32 unk_78;
+	uint32 unk_7c;
+	uint32 unk_80;
+	uint32 max_pages;
+	uint32 max_pages_nomemless;
+	uint32 unk_8c;
+	uint8 unk_90[0x30];
+};
+
+struct Scene {
+	uint32 pass_page_count;
+	uint32 unk_4;
+	agx_u64 unk_8;
+	agx_u64 unk_10;
+	agx_gpu_pointer user_buffer;
+	uint32 unk_20;
+	agx_u64 unk_28;
+	agx_gpu_pointer stats;
+	uint32 total_page_count;
+	agx_u64 unk_30;
+	agx_u64 unk_38;
+};
+
+struct InitBuffer {
+	uint32 tag;
+	uint32 vm_slot;
+	uint32 buffer_slot;
+	uint32 unk_c;
+	uint32 block_count;
+	agx_gpu_pointer buffer;
+	uint32 stamp_value;
+};
+
+struct TilingParameters {
+	uint32 rgn_size;
+	uint32 unk_4;
+	uint32 ppp_ctrl;
+	uint16 x_max;
+	uint16 y_max;
+	uint32 te_screen;
+	uint32 te_mtile1;
+	uint32 te_mtile2;
+	uint32 tiles_per_mtile;
+	uint32 tpc_stride;
+	uint32 unk_24;
+	uint32 unk_28;
+	uint32 helper_cfg;
+	uint8 __pad[0x70];
+};
+
+struct VertexJobParameters1 {
+	agx_u64 unk_0;
+	agx_f32 unk_8;
+	agx_f32 unk_c;
+	agx_gpu_pointer tvb_tilemap;
+	agx_gpu_pointer tvb_cluster_tilemaps;
+	agx_gpu_pointer tpc;
+	agx_gpu_pointer tvb_heapmeta;
+	agx_u64 iogpu_unk_54;
+	agx_u64 iogpu_unk_56;
+	agx_gpu_pointer tvb_cluster_meta1;
+	uint32 utile_config;
+	uint32 unk_4c;
+	agx_u64 ppp_multisamplectl;
+	agx_gpu_pointer tvb_layermeta;
+	agx_gpu_pointer tvb_cluster_layermeta;
+	uint32 core_mask[2];
+	agx_gpu_pointer preempt_buf1;
+	agx_gpu_pointer preempt_buf2;
+	agx_u64 unk_80;
+	agx_gpu_pointer preempt_buf3;
+	agx_u64 vdm_ctrl_stream_base;
+	agx_gpu_pointer tvb_cluster_meta2;
+	agx_gpu_pointer tvb_cluster_meta3;
+	uint32 tiling_control;
+	uint32 unk_ac;
+	agx_u64 unk_b0[6];
+	agx_u64 usc_exec_base_ta;
+	agx_gpu_pointer tvb_cluster_meta4;
+	agx_u64 unk_f0;
+	agx_u64 unk_f8;
+	uint32 helper_program;
+	uint32 unk_104;
+	agx_u64 helper_arg;
+	agx_u64 unk_110;
+	uint32 unk_118;
+	uint8 __pad[0x268];
+};
+
+struct VertexJobParameters2 {
+	uint32 unk_480[4];
+	agx_u64 unk_498;
+	uint32 unk_4a0;
+	agx_gpu_pointer preempt_buf1;
+	uint32 unk_4ac;
+	agx_u64 unk_4b0;
+	uint32 unk_4b8;
+	agx_u64 unk_4bc;
+	uint8 unk_4c4_padding[0x48];
+	uint32 unk_50c;
+	agx_u64 unk_510;
+	agx_u64 unk_518;
+	agx_u64 unk_520;
+};
+
+struct RunVertex {
+	uint32 tag;
+	agx_u64 counter;
+	uint32 vm_slot;
+	uint32 unk_8;
+	agx_gpu_pointer notifier;
+	uint32 buffer_slot;
+	uint32 unk_1c;
+	agx_gpu_pointer buffer;
+	agx_gpu_pointer scene;
+	agx_gpu_pointer unk_buffer_buf;
+	uint32 unk_34;
+	VertexJobParameters1 job_params1;
+	TilingParameters tiling_params;
+	agx_gpu_pointer tpc;
+	agx_u64 tpc_size;
+	agx_gpu_pointer microsequence;
+	uint32 microsequence_size;
+	uint32 fragment_stamp_slot;
+	uint32 fragment_stamp_value;
+	uint32 unk_pointee;
+	uint32 unk_pad;
+	VertexJobParameters2 job_params2;
+	EncoderParams encoder_params;
+	uint32 unk_55c;
+	uint32 unk_560;
+	uint32 sync_grow;
+	uint32 unk_568;
+	uint32 uses_scratch;
+	JobMeta meta;
+	uint32 unk_after_meta;
+	agx_u64 unk_buf_0;
+	agx_u64 unk_buf_8;
+	agx_u64 unk_buf_10;
+	agx_u64 command_time;
+	TimestampPointers timestamp_pointers;
+	TimestampPointers user_timestamp_pointers;
+	uint8 client_sequence;
+	uint8 pad_5d5[3];
+	uint32 unk_5d8;
+	uint8 unk_5dc;
+	agx_u64 unk_ts;
+	uint8 unk_5dd_8[0x1b];
+};
+
+struct BackgroundProgram {
+	agx_u64 rsrc_spec;
+	agx_u64 address;
+};
+
+struct EotProgram {
+	agx_u64 unk_0;
+	uint32 unk_8;
+	uint32 rsrc_spec;
+	uint32 unk_10;
+	uint32 address;
+	uint32 unk_18;
+	uint32 unk_1c_padding;
+};
+
+struct ArrayAddr {
+	agx_u64 ptr;
+	agx_u64 unk_padding;
+};
+
+struct AuxFBInfo {
+	uint32 isp_ctl;
+	uint32 unk2;
+	uint32 width;
+	uint32 height;
+	agx_u64 unk3;
+};
+
+struct FragmentJobParameters1 {
+	uint32 utile_config;
+	uint32 unk_4;
+	BackgroundProgram bg;
+	agx_u64 ppp_multisamplectl;
+	agx_u64 isp_scissor_base;
+	agx_u64 isp_dbias_base;
+	AuxFBInfo aux_fb_info;
+	agx_u64 isp_zls_pixels;
+	agx_u64 isp_oclqry_base;
+	agx_u64 zls_ctrl;
+	agx_u64 z_load;
+	agx_u64 z_store;
+	agx_u64 s_load;
+	agx_u64 s_store;
+	agx_u64 z_load_stride;
+	agx_u64 z_store_stride;
+	agx_u64 s_load_stride;
+	agx_u64 s_store_stride;
+	agx_u64 z_load_comp;
+	agx_u64 z_load_comp_stride;
+	agx_u64 z_store_comp;
+	agx_u64 z_store_comp_stride;
+	agx_u64 s_load_comp;
+	agx_u64 s_load_comp_stride;
+	agx_u64 s_store_comp;
+	agx_u64 s_store_comp_stride;
+	agx_gpu_pointer tvb_tilemap;
+	agx_gpu_pointer tvb_layermeta;
+	agx_u64 mtile_stride_dwords;
+	agx_gpu_pointer tvb_heapmeta;
+	agx_u64 tile_config;
+	agx_gpu_pointer aux_fb;
+	agx_u64 unk_108[6];
+	agx_u64 usc_exec_base_isp;
+	agx_u64 unk_140;
+	uint32 helper_program;
+	uint32 unk_14c;
+	agx_u64 helper_arg;
+	agx_u64 unk_158;
+	agx_u64 unk_160;
+	uint8 __pad[0x1d8];
+};
+
+struct FragmentJobParameters2 {
+	uint32 eot_rsrc_spec;
+	uint32 eot_usc;
+	uint32 unk_8;
+	uint32 unk_c;
+	agx_f32 isp_merge_upper_x;
+	agx_f32 isp_merge_upper_y;
+	agx_u64 unk_18;
+	uint16 utiles_per_mtile_y;
+	uint16 utiles_per_mtile_x;
+	uint32 unk_24;
+	uint32 tile_counts;
+	uint32 tib_blocks;
+	uint32 isp_bgobjdepth;
+	uint32 isp_bgobjvals;
+	uint32 unk_38;
+	uint32 unk_3c;
+	uint32 helper_cfg;
+	uint8 __pad[0xac];
+};
+
+struct FragmentJobParameters3 {
+	ArrayAddr isp_dbias_base;
+	ArrayAddr isp_scissor_base;
+	agx_u64 isp_oclqry_base;
+	agx_u64 unk_118;
+	agx_u64 unk_120[0x25];
+	BackgroundProgram unk_partial_bg;
+	agx_u64 unk_258;
+	agx_u64 unk_260;
+	agx_u64 unk_268;
+	agx_u64 unk_270;
+	BackgroundProgram partial_bg;
+	agx_u64 zls_ctrl;
+	agx_u64 unk_290;
+	agx_u64 z_load;
+	agx_u64 z_partial_stride;
+	agx_u64 z_partial_comp_stride;
+	agx_u64 z_store;
+	agx_u64 z_partial;
+	agx_u64 z_partial_comp;
+	agx_u64 s_load;
+	agx_u64 s_partial_stride;
+	agx_u64 s_partial_comp_stride;
+	agx_u64 s_store;
+	agx_u64 s_partial;
+	agx_u64 s_partial_comp;
+	agx_u64 unk_2f8[2];
+	uint32 tib_blocks;
+	uint32 unk_30c;
+	AuxFBInfo aux_fb_info;
+	agx_u64 tile_config;
+	uint8 unk_328_padding[8];
+	EotProgram unk_partial_eot;
+	EotProgram partial_eot;
+	uint32 isp_bgobjdepth;
+	uint32 isp_bgobjvals;
+	uint32 sample_size;
+	uint32 unk_37c;
+	agx_u64 unk_380;
+	agx_u64 unk_388;
+	agx_u64 unk_390_0;
+	agx_u64 isp_zls_pixels;
+};
+
+struct RunFragment {
+	uint32 tag;
+	agx_u64 counter;
+	uint32 vm_slot;
+	uint32 unk_8;
+	agx_gpu_pointer microsequence;
+	uint32 microsequence_size;
+	agx_gpu_pointer notifier;
+	agx_gpu_pointer buffer;
+	agx_gpu_pointer scene;
+	agx_gpu_pointer unk_buffer_buf;
+	agx_gpu_pointer tvb_tilemap;
+	agx_u64 ppp_multisamplectl;
+	uint32 samples;
+	uint16 tiles_per_mtile_y;
+	uint16 tiles_per_mtile_x;
+	agx_u64 unk_50;
+	agx_u64 unk_58;
+	agx_f32 isp_merge_upper_x;
+	agx_f32 isp_merge_upper_y;
+	agx_u64 unk_68;
+	agx_u64 tile_count;
+	FragmentJobParameters1 job_params1;
+	FragmentJobParameters2 job_params2;
+	FragmentJobParameters3 job_params3;
+	uint32 unk_758_flag;
+	uint32 unk_75c_flag;
+	uint8 unk_buf[0x110];
+	uint32 busy_flag;
+	uint32 tvb_overflow_count;
+	uint32 unk_878;
+	EncoderParams encoder_params;
+	uint32 process_empty_tiles;
+	uint32 no_clear_pipeline_textures;
+	uint32 msaa_zs;
+	uint32 unk_pointee;
+	uint32 unk_v13_3;
+	JobMeta meta;
+	uint32 unk_after_meta;
+	agx_u64 unk_buf_0;
+	agx_u64 unk_buf_8;
+	agx_u64 unk_buf_10;
+	agx_u64 command_time;
+	TimestampPointers timestamp_pointers;
+	TimestampPointers user_timestamp_pointers;
+	uint8 client_sequence;
+	uint8 pad_925[3];
+	uint32 unk_928;
+	uint8 unk_92c;
+	agx_u64 unk_ts;
+	uint8 unk_92d_8[0x1b];
+};
+
+struct Attachment {
+	agx_u64 address;
+	uint32 size;
+	uint16 unk_c;
+	uint16 unk_e;
+};
+
+struct Attachments {
+	Attachment list[0x10];
+	uint32 count;
+};
+
+struct TimestampOp {
+	uint32 header;
+	agx_gpu_pointer command_time;
+	agx_gpu_pointer ts_pointers;
+	agx_gpu_pointer update_ts;
+	agx_gpu_pointer work_queue;
+	agx_gpu_pointer user_ts_pointers;
+	agx_gpu_pointer unk_ts;
+	uint32 uuid;
+	uint32 unk_30_padding;
+};
+
+struct StartVertex {
+	uint32 header;
+	agx_gpu_pointer tiling_params;
+	agx_gpu_pointer job_params1;
+	agx_gpu_pointer buffer;
+	agx_gpu_pointer scene;
+	agx_gpu_pointer stats;
+	agx_gpu_pointer work_queue;
+	uint32 vm_slot;
+	uint32 unk_38;
+	uint32 event_generation;
+	uint32 buffer_slot;
+	uint32 unk_44;
+	agx_u64 event_seq;
+	uint32 unk_50;
+	agx_gpu_pointer unk_pointer;
+	agx_gpu_pointer unk_job_buf;
+	uint32 unk_64;
+	uint32 unk_68;
+	uint32 uuid;
+	Attachments attachments;
+	uint32 padding;
+	agx_u64 counter;
+	agx_gpu_pointer notifier_buf;
+	uint32 unk_178;
+};
+
+struct FinalizeVertex {
+	uint32 header;
+	agx_gpu_pointer scene;
+	agx_gpu_pointer buffer;
+	agx_gpu_pointer stats;
+	agx_gpu_pointer work_queue;
+	uint32 vm_slot;
+	uint32 unk_28;
+	agx_gpu_pointer unk_pointer;
+	uint32 unk_34;
+	uint32 uuid;
+	agx_gpu_pointer fw_stamp;
+	uint32 stamp_value;
+	agx_u64 unk_48;
+	uint32 unk_50;
+	uint32 unk_54;
+	agx_u64 unk_58;
+	uint32 unk_60;
+	uint32 unk_64;
+	uint32 unk_68;
+	int32 restart_branch_offset;
+	uint32 has_attachments;
+	uint8 unk_74[0x10];
+};
+
+struct StartFragment {
+	uint32 header;
+	agx_gpu_pointer job_params2;
+	agx_gpu_pointer job_params1;
+	agx_gpu_pointer scene;
+	agx_gpu_pointer stats;
+	agx_gpu_pointer busy_flag;
+	agx_gpu_pointer tvb_overflow_count;
+	agx_gpu_pointer unk_pointer;
+	agx_gpu_pointer work_queue;
+	agx_gpu_pointer work_item;
+	uint32 vm_slot;
+	uint32 unk_50;
+	uint32 event_generation;
+	uint32 buffer_slot;
+	uint32 sync_grow;
+	agx_u64 event_seq;
+	uint32 unk_68;
+	agx_gpu_pointer unk_758_flag;
+	agx_gpu_pointer unk_job_buf;
+	agx_u64 unk_7c_0;
+	uint32 unk_7c;
+	uint32 unk_80;
+	uint32 unk_84;
+	uint32 uuid;
+	Attachments attachments;
+	uint32 padding;
+	agx_u64 counter;
+	agx_gpu_pointer notifier_buf;
+};
+
+struct FinalizeFragment {
+	uint32 header;
+	uint32 uuid;
+	uint32 unk_8;
+	agx_gpu_pointer fw_stamp;
+	uint32 stamp_value;
+	uint32 unk_18;
+	agx_gpu_pointer scene;
+	agx_gpu_pointer buffer;
+	agx_u64 unk_2c;
+	agx_gpu_pointer stats;
+	agx_gpu_pointer unk_pointer;
+	agx_gpu_pointer busy_flag;
+	agx_gpu_pointer work_queue;
+	agx_gpu_pointer work_item;
+	uint32 vm_slot;
+	uint32 unk_60;
+	agx_gpu_pointer unk_758_flag;
+	agx_u64 unk_6c_0;
+	agx_u64 unk_6c;
+	agx_u64 unk_74;
+	agx_u64 unk_7c;
+	agx_u64 unk_84;
+	agx_u64 unk_8c;
+	int32 restart_branch_offset;
+	uint32 has_attachments;
+	uint8 unk_9c[0x10];
+};
+
+
+// the work submission's sizes; the micro sequences' are what the Linux
+// driver sends to this firmware (traced: 0x218 and 0x268 bytes)
+static_assert(sizeof(RunVertex) == 0x608, "RunVertex");
+static_assert(sizeof(RunFragment) == 0x96c, "RunFragment");
+static_assert(sizeof(StartVertex) + 4 + sizeof(FinalizeVertex) + 4 == 0x218,
+	"vertex micro sequence");
+static_assert(sizeof(StartFragment) + 4 + sizeof(FinalizeFragment) + 4
+	== 0x268, "fragment micro sequence");
+static_assert(sizeof(Barrier) == 0x40, "Barrier");
+static_assert(sizeof(InitBuffer) == 0x20, "InitBuffer");
+static_assert(sizeof(QueueInfo) == 0xb8, "QueueInfo");
+static_assert(sizeof(RingState) == 0x70, "RingState");
+static_assert(sizeof(Notifier) == 0xb0, "Notifier");
+static_assert(sizeof(BufferInfo) == 0xbc, "BufferInfo");
+static_assert(sizeof(Scene) == 0x48, "Scene");
 
 // sizes the Rust driver asserts, for what m1n1's model has as register maps
 static_assert(sizeof(ChannelRing) == 0x10, "ChannelRing");

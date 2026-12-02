@@ -3,8 +3,9 @@
  * Distributed under the terms of the MIT License.
  *
  * The GPU of Apple's M1 (AGX G13G), with the firmware macOS 13.5 installed:
- * bring-up, milestones 0 and 1 of the lab's plan (state/agx-gpu-plan.md).
- * Nothing is rendered yet.
+ * bring-up, milestones 0 to 2 of the lab's plan (state/agx-gpu-plan.md):
+ * the firmware's start here, work submission in agx_render.cpp (one render
+ * from a kernel test). No interface for applications yet.
  *
  * The OS never drives the GPU's registers: a coprocessor (the "gfx ASC")
  * runs Apple's RTKit firmware, which schedules, powers and recovers the GPU
@@ -39,7 +40,7 @@
  */
 
 
-#include "apple_agx.h"
+#include "agx_driver.h"
 
 #include <new>
 #include <stdio.h>
@@ -78,105 +79,6 @@ extern void* gFDT;
 namespace agx {
 
 
-// gpu.rs
-static const uint32 kEndpointFirmware = 0x20;
-static const uint32 kEndpointDoorbell = 0x21;
-static const uint64 kMessageInit = 0x81ULL << 48;
-static const uint64 kInitDataMask = (1ULL << 44) - 1;
-static const uint64 kMessageTxDoorbell = 0x83ULL << 48;
-static const uint64 kMessageFwCtl __attribute__((unused)) = 0x84ULL << 48;
-static const uint64 kMessageRxDoorbell = 0x42ULL << 48;
-static const uint64 kDoorbellKick = 0x10;
-static const uint64 kDoorbellDeviceControl = 0x11;
-
-static const uint64 kIovaPrivate = 0xffffffa000000000ULL;
-static const uint64 kIovaGpuRO = 0xffffffa600000000ULL;
-static const uint64 kIovaShared = 0xffffffa800000000ULL;
-static const uint64 kIovaSharedRO = 0xffffffaa00000000ULL;
-static const uint64 kIovaGpu = 0xffffffac00000000ULL;
-static const uint64 kIovaRTKit = 0xffffffae00000000ULL;
-static const uint64 kIovaRTKitEnd = 0xffffffae10000000ULL;
-static const uint64 kIovaMMIO = 0xffffffaf00000000ULL;
-static const uint64 kIovaMMIOEnd = 0xffffffb000000000ULL;
-
-// mmu.rs
-static const uint64 kPPLMagic = 0x4b1d000000000002ULL;
-
-// regs.rs
-static const uint32 kSGXFaultInfo __attribute__((unused)) = 0x17030;
-static const uint32 kSGXIdVersion = 0xd04000;
-static const uint32 kSGXCoreMask0 = 0xd01500;
-static const uint32 kSGXCoreMask1 = 0xd01514;
-static const uint32 kASCCPUControl = 0x44;
-static const uint32 kASCCPURun = 1 << 4;
-
-// channel sizes (gpu.rs, channel.rs)
-static const uint32 kPipes = 4;
-static const uint32 kTxRingSize = 0x100;
-static const uint32 kEventRingSize = 0x100;
-static const uint32 kKTraceRingSize = 0x200;
-static const uint32 kStatsRingSize = 0x100;
-
-
-struct Handoff {
-	uint64	magic_ap;
-	uint64	magic_fw;
-	uint8	lock_ap;
-	uint8	lock_fw;
-	uint16	__pad0;
-	uint32	turn;
-	uint32	cur_slot;
-	uint32	__pad1;
-	struct {
-		uint64	state;
-		uint64	address;
-		uint64	size;
-	} flush[AGX_UAT_NUM_CONTEXTS + 1];
-	uint8	unk2;
-	uint8	__pad2[7];
-	uint64	unk3;
-};
-static_assert(offsetof(Handoff, flush) == 0x20, "handoff");
-static_assert(offsetof(Handoff, unk2) == 0x638, "handoff");
-static_assert(offsetof(Handoff, unk3) == 0x640, "handoff");
-
-struct TTBSlot {
-	uint64	ttb0;
-	uint64	ttb1;
-};
-
-
-template<typename T>
-static inline T
-load(const T* address)
-{
-	return __atomic_load_n(address, __ATOMIC_ACQUIRE);
-}
-
-
-template<typename T, typename V>
-static inline void
-store(T* address, V value)
-{
-	__atomic_store_n(address, (T)value, __ATOMIC_RELEASE);
-}
-
-
-static inline void
-memory_sync()
-{
-	__asm__ __volatile__("dsb sy" ::: "memory");
-}
-
-
-static agx_u64
-gpu_pointer(uint64 address)
-{
-	agx_u64 pointer;
-	pointer.value = address;
-	return pointer;
-}
-
 
 //	#pragma mark - KernelUatMemory
 
@@ -190,9 +92,9 @@ KernelUatMemory::KernelUatMemory()
 	fPoolArea(-1),
 	fPool(NULL),
 	fPoolPhysical(0),
-	fPoolUsed(0),
 	fUsed(0)
 {
+	memset(fPoolUsed, 0, sizeof(fPoolUsed));
 }
 
 
@@ -257,9 +159,9 @@ status_t
 KernelUatMemory::AllocateTable(phys_addr_t* _physical)
 {
 	for (uint32 i = 0; i < kPoolPages; i++) {
-		if ((fPoolUsed & (1u << i)) != 0)
+		if (_IsUsed(i))
 			continue;
-		fPoolUsed |= 1u << i;
+		fPoolUsed[i / 32] |= 1u << (i % 32);
 		fUsed++;
 		memset(fPool + i * AGX_UAT_PAGE_SIZE, 0, AGX_UAT_PAGE_SIZE);
 		*_physical = fPoolPhysical + i * AGX_UAT_PAGE_SIZE;
@@ -274,7 +176,8 @@ KernelUatMemory::FreeTable(phys_addr_t physical)
 {
 	if (!OwnsTable(physical))
 		return;
-	fPoolUsed &= ~(1u << ((physical - fPoolPhysical) / AGX_UAT_PAGE_SIZE));
+	uint32 index = (physical - fPoolPhysical) / AGX_UAT_PAGE_SIZE;
+	fPoolUsed[index / 32] &= ~(1u << (index % 32));
 	fUsed--;
 }
 
@@ -285,8 +188,7 @@ KernelUatMemory::OwnsTable(phys_addr_t physical)
 	if (physical < fPoolPhysical
 		|| physical >= fPoolPhysical + kPoolPages * AGX_UAT_PAGE_SIZE)
 		return false;
-	return (fPoolUsed & (1u << ((physical - fPoolPhysical)
-		/ AGX_UAT_PAGE_SIZE))) != 0;
+	return _IsUsed((physical - fPoolPhysical) / AGX_UAT_PAGE_SIZE);
 }
 
 
@@ -308,28 +210,32 @@ GpuHeap::GpuHeap()
 	fEnd(0),
 	fProt(0),
 	fBlockSize(0),
+	fGranule(0x80),
+	fDeferFree(false),
 	fBlockCount(0),
+	fGarbage(NULL),
+	fGarbageCount(0),
+	fGarbageCapacity(0),
+	fGarbageBytes(0),
 	fUsed(0),
-	fMapped(0)
+	fMapped(0),
+	fObjects(0)
 {
 }
 
 
 GpuHeap::~GpuHeap()
 {
-	// Only reached when the firmware never ran: the mappings go, then the
-	// memory.
-	for (uint32 i = 0; i < fBlockCount; i++) {
-		if (fTable != NULL)
-			fTable->Unmap(fBlocks[i].gpu_address, fBlocks[i].size);
-		delete_area(fBlocks[i].area);
-	}
+	// Only reached when the firmware never ran (the kernel half) or the
+	// user VM is gone: the mappings go, then the memory.
+	ReleaseAll();
+	free(fGarbage);
 }
 
 
 void
 GpuHeap::Init(const char* name, UatPageTable* table, uint64 start,
-	uint64 end, uint64 prot, size_t blockSize)
+	uint64 end, uint64 prot, size_t blockSize, size_t granule, bool deferFree)
 {
 	fName = name;
 	fTable = table;
@@ -337,6 +243,77 @@ GpuHeap::Init(const char* name, UatPageTable* table, uint64 start,
 	fEnd = end;
 	fProt = prot;
 	fBlockSize = blockSize;
+	fGranule = granule;
+	fDeferFree = deferFree;
+}
+
+
+void
+GpuHeap::ReleaseAll()
+{
+	for (uint32 i = 0; i < fBlockCount; i++) {
+		if (fTable != NULL)
+			fTable->Unmap(fBlocks[i].gpu_address, fBlocks[i].size);
+		delete_area(fBlocks[i].area);
+		free(fBlocks[i].bitmap);
+	}
+	fBlockCount = 0;
+	fUsed = fMapped = 0;
+	fObjects = 0;
+	fGarbageCount = 0;
+	fGarbageBytes = 0;
+}
+
+
+status_t
+GpuHeap::_AddBlock(size_t size)
+{
+	if (fBlockCount == kMaxBlocks)
+		return B_NO_MEMORY;
+	size_t blockSize = ROUNDUP(size > fBlockSize ? size : fBlockSize,
+		AGX_UAT_PAGE_SIZE);
+	// blocks start at the granule (a tiler heap's 32 KiB pages)
+	uint64 gpu = ROUNDUP(fNext, (uint64)max_c(fGranule, AGX_UAT_PAGE_SIZE));
+	if (gpu + blockSize > fEnd)
+		return B_NO_MEMORY;
+
+	uint32 units = blockSize / fGranule;
+	uint32* bitmap = (uint32*)calloc((units + 31) / 32, sizeof(uint32));
+	if (bitmap == NULL)
+		return B_NO_MEMORY;
+	void* address;
+	virtual_address_restrictions virtualRestrictions = {};
+	virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
+	physical_address_restrictions physicalRestrictions = {};
+	physicalRestrictions.alignment = AGX_UAT_PAGE_SIZE;
+	area_id area = create_area_etc(B_SYSTEM_TEAM, "apple_agx heap",
+		blockSize, B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		0, 0, &virtualRestrictions, &physicalRestrictions, &address);
+	if (area < 0) {
+		free(bitmap);
+		return area;
+	}
+	memset(address, 0, blockSize);
+	physical_entry entry;
+	status_t status = get_memory_map(address, B_PAGE_SIZE, &entry, 1);
+	if (status == B_OK)
+		status = fTable->Map(gpu, entry.address, blockSize, fProt);
+	if (status != B_OK) {
+		delete_area(area);
+		free(bitmap);
+		return status;
+	}
+	Block& block = fBlocks[fBlockCount++];
+	block.area = area;
+	block.address = (uint8*)address;
+	block.gpu_address = gpu;
+	block.size = blockSize;
+	block.bitmap = bitmap;
+	block.units = units;
+	// a guard page of nothing between blocks
+	fNext = gpu + blockSize + AGX_UAT_PAGE_SIZE;
+	fMapped += blockSize;
+	return B_OK;
 }
 
 
@@ -346,51 +323,104 @@ GpuHeap::Allocate(size_t size, void** _address, uint64* _gpuAddress,
 {
 	if (size == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0)
 		return B_BAD_VALUE;
-	Block* block = fBlockCount > 0 ? &fBlocks[fBlockCount - 1] : NULL;
-	size_t offset = block != NULL ? ROUNDUP(block->used, alignment) : 0;
-	if (block == NULL || offset + size > block->size) {
-		if (fBlockCount == kMaxBlocks)
-			return B_NO_MEMORY;
-		size_t blockSize = ROUNDUP(size > fBlockSize ? size : fBlockSize,
-			AGX_UAT_PAGE_SIZE);
-		if (fNext + blockSize > fEnd)
-			return B_NO_MEMORY;
+	if (alignment < fGranule)
+		alignment = fGranule;
+	uint32 count = (size + fGranule - 1) / fGranule;
+	uint32 step = alignment / fGranule;
 
-		void* address;
-		virtual_address_restrictions virtualRestrictions = {};
-		virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
-		physical_address_restrictions physicalRestrictions = {};
-		physicalRestrictions.alignment = AGX_UAT_PAGE_SIZE;
-		area_id area = create_area_etc(B_SYSTEM_TEAM, "apple_agx heap",
-			blockSize, B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
-			0, 0, &virtualRestrictions, &physicalRestrictions, &address);
-		if (area < 0)
-			return area;
-		memset(address, 0, blockSize);
-		physical_entry entry;
-		status_t status = get_memory_map(address, B_PAGE_SIZE, &entry, 1);
-		if (status == B_OK)
-			status = fTable->Map(fNext, entry.address, blockSize, fProt);
-		if (status != B_OK) {
-			delete_area(area);
-			return status;
+	for (int pass = 0; pass < 2; pass++) {
+		for (uint32 b = 0; b < fBlockCount; b++) {
+			Block& block = fBlocks[b];
+			// blocks are aligned to the page, units to the granule
+			for (uint32 unit = 0; unit + count <= block.units;
+					unit += step) {
+				uint32 run = 0;
+				while (run < count && (block.bitmap[(unit + run) / 32]
+						& (1u << ((unit + run) % 32))) == 0)
+					run++;
+				if (run < count) {
+					// skip past the unit in use
+					unit = ROUNDDOWN(unit + run, step);
+					continue;
+				}
+				for (uint32 i = unit; i < unit + count; i++)
+					block.bitmap[i / 32] |= 1u << (i % 32);
+				uint8* address = block.address + (size_t)unit * fGranule;
+				memset(address, 0, (size_t)count * fGranule);
+				*_address = address;
+				*_gpuAddress = block.gpu_address + (size_t)unit * fGranule;
+				fUsed += (size_t)count * fGranule;
+				fObjects++;
+				return B_OK;
+			}
 		}
-		block = &fBlocks[fBlockCount++];
-		block->area = area;
-		block->address = (uint8*)address;
-		block->gpu_address = fNext;
-		block->size = blockSize;
-		block->used = 0;
-		// a guard page of nothing between blocks
-		fNext += blockSize + AGX_UAT_PAGE_SIZE;
-		fMapped += blockSize;
-		offset = 0;
+		if (pass == 0) {
+			status_t status = _AddBlock(size);
+			if (status != B_OK)
+				return status;
+		}
 	}
-	*_address = block->address + offset;
-	*_gpuAddress = block->gpu_address + offset;
-	block->used = offset + size;
-	fUsed += size;
-	return B_OK;
+	return B_NO_MEMORY;
+}
+
+
+void
+GpuHeap::_Release(uint64 gpuAddress, size_t size)
+{
+	for (uint32 b = 0; b < fBlockCount; b++) {
+		Block& block = fBlocks[b];
+		if (gpuAddress < block.gpu_address
+			|| gpuAddress >= block.gpu_address + block.size)
+			continue;
+		uint32 unit = (gpuAddress - block.gpu_address) / fGranule;
+		uint32 count = (size + fGranule - 1) / fGranule;
+		for (uint32 i = unit; i < unit + count && i < block.units; i++)
+			block.bitmap[i / 32] &= ~(1u << (i % 32));
+		fUsed -= (size_t)count * fGranule;
+		fObjects--;
+		return;
+	}
+	dprintf("apple_agx: %s heap: free of %#" B_PRIx64 " outside it\n", fName,
+		gpuAddress);
+}
+
+
+void
+GpuHeap::Free(uint64 gpuAddress, size_t size)
+{
+	if (gpuAddress == 0 || size == 0)
+		return;
+	if (!fDeferFree) {
+		_Release(gpuAddress, size);
+		return;
+	}
+	if (fGarbageCount == fGarbageCapacity) {
+		uint32 capacity = fGarbageCapacity == 0 ? 64 : fGarbageCapacity * 2;
+		Garbage* garbage = (Garbage*)realloc(fGarbage,
+			capacity * sizeof(Garbage));
+		if (garbage == NULL) {
+			// leaked rather than handed out too early
+			return;
+		}
+		fGarbage = garbage;
+		fGarbageCapacity = capacity;
+	}
+	fGarbage[fGarbageCount].gpu_address = gpuAddress;
+	fGarbage[fGarbageCount].size = size;
+	fGarbageCount++;
+	fGarbageBytes += size;
+}
+
+
+uint32
+GpuHeap::CollectGarbage()
+{
+	uint32 count = fGarbageCount;
+	for (uint32 i = 0; i < count; i++)
+		_Release(fGarbage[i].gpu_address, fGarbage[i].size);
+	fGarbageCount = 0;
+	fGarbageBytes = 0;
+	return count;
 }
 
 
@@ -466,179 +496,6 @@ GpuRTKitMemory::Lookup(uint64 deviceAddress, size_t size,
 //	#pragma mark - AppleAGX
 
 
-struct TxChannel {
-	uint32*				read_ptr;
-	uint32*				write_ptr;
-	uint8*				ring;
-	uint32				count;
-	uint32				message_size;
-	uint32				wptr;
-	ChannelRing			raw;
-};
-
-struct RxChannel {
-	ChannelState*		state;		// one per sub-channel
-	uint8*				ring;
-	uint32				count;
-	uint32				message_size;
-	uint32				sub_channels;
-	uint32				rptr[AGX_FWLOG_LEVELS];
-	ChannelRing			raw;
-};
-
-
-class AppleAGX {
-public:
-								AppleAGX(int node);
-								~AppleAGX();
-
-			status_t			Init();
-			void				Uninit();
-
-			status_t			ReadStatus(char* buffer, size_t* _length,
-									off_t position);
-			status_t			Control(uint32 op, void* buffer,
-									size_t length);
-
-private:
-	static	status_t			_ThreadEntry(void* data);
-			void				_Run();
-
-			status_t			_ReadSettings();
-			status_t			_FindDevice();
-			status_t			_Probe();
-			status_t			_ReadIdRegisters();
-			status_t			_ReadM1n1Blobs();
-			void				_CheckReservedMemory();
-			void				_CompareBlobs();
-			status_t			_Start();
-			status_t			_InitUat();
-			status_t			_HandoffInit();
-			bool				_HandoffLock();
-			void				_HandoffUnlock();
-			status_t			_BuildInitData();
-			status_t			_MakeTx(TxChannel& channel, GpuHeap& ring,
-									uint32 count, uint32 messageSize,
-									bool fwctl);
-			status_t			_MakeRx(RxChannel& channel, uint32 count,
-									uint32 messageSize, uint32 subChannels);
-			status_t			_MapIO();
-			status_t			_SendDeviceControl(uint32 type,
-									const void* payload, size_t payloadSize,
-									bigtime_t* _latency);
-			status_t			_Doorbell(uint64 message);
-
-	static	void				_HandleMessage(void* cookie, uint32 endpoint,
-									uint64 message);
-			void				_PollChannels();
-			void				_PollEvents();
-			void				_PollFwLog();
-			void				_PollStats();
-			void				_PollKTrace();
-			void				_SamplePower();
-
-			int					fNode;
-			mutex				fLock;
-			thread_id			fThread;
-			volatile bool		fQuit;
-
-			// settings
-			bool				fStartFirmware;
-			bool				fTrace;
-			bool				fIdleTimestamp;
-			bool				fCrashTest;
-
-			// what the probe found
-			phys_addr_t			fASC;
-			phys_addr_t			fSGX;
-			phys_addr_t			fMailbox;
-			int32				fMailboxVector;
-			phys_addr_t			fRegions[6];
-			size_t				fRegionSizes[6];
-			uint32				fBlobSizes[3];
-			uint8*				fM1n1Blobs[3];
-			uint32				fFirmware[3];
-			GpuId				fId;
-			PowerConfig			fPower;
-			uint32				fCPUControlFound;
-			char				fProbeResult[160];
-			char				fReservedResult[512];
-			char				fBlobResult[512];
-
-			// the firmware
-			KernelUatMemory		fUatMemory;
-			UatPageTable*		fKernelTable;
-			UatPageTable*		fLowerTable;
-			area_id				fHandoffArea;
-			Handoff*			fHandoff;
-			area_id				fTTBSArea;
-			TTBSlot*			fTTBS;
-			area_id				fMarkerArea;
-			GpuHeap				fPrivate;
-			GpuHeap				fShared;
-			GpuHeap				fSharedRO;
-			GpuHeap				fGpu;
-			GpuHeap				fGpuRO;
-			GpuRTKitMemory		fRTKitMemory;
-			AppleRTKit			fRTKit;
-			bool				fRTKitUp;
-			area_id				fBufferManagerArea;
-			uint64				fNextMMIO;
-
-			InitData*			fInitData;
-			uint64				fInitDataGpu;
-			RuntimePointers*	fRuntimePointers;
-			HwDataA*			fHwDataA;
-			HwDataB*			fHwDataB;
-			Globals*			fGlobals;
-			FwStatus*			fFwStatus;
-
-			TxChannel			fDeviceControl;
-			TxChannel			fFwCtl;
-			TxChannel			fPipes[3][kPipes];
-			RxChannel			fEvents;
-			RxChannel			fFwLog;
-			RxChannel			fKTrace;
-			RxChannel			fStats;
-			RawFwLogPayloadMsg*	fFwLogPayload;
-			uint64				fFwLogPayloadGpu;
-
-			// what happened
-			enum {
-				STATE_OFF = 0,
-				STATE_PROBED,
-				STATE_HANDOFF,
-				STATE_INITIALIZED,
-				STATE_FAILED,
-				STATE_CRASHED,
-			}					fState;
-			char				fFailure[160];
-			bigtime_t			fStartTime;
-			bigtime_t			fHandoffTime;
-			bigtime_t			fRTKitTime;
-			bigtime_t			fInitializedTime;
-			uint32				fDeviceControlSent;
-			uint32				fDeviceControlTaken;
-			bigtime_t			fDeviceControlLatency[4];
-			uint32				fRxDoorbells;
-			uint32				fUnknownMessages;
-			uint32				fLogMessages[AGX_FWLOG_LEVELS];
-			uint32				fLogErrors;
-			uint32				fStatsMessages[16];
-			uint32				fEventMessages[16];
-			uint32				fKTraceMessages;
-			uint32				fKicks;
-			bigtime_t			fLastPowerOn;
-			bigtime_t			fLastPowerOff;
-			bool				fPoweredOn;
-			uint32				fPowerOnAfterKick;
-			bigtime_t			fLastKick;
-			uint32				fLastPwrStatus;
-			uint32				fPwrStatusChanges;
-			uint32				fLastGpuIdle;
-			uint32				fGpuIdleChanges;
-			uint32				fCrashes;
-};
 
 
 AppleAGX::AppleAGX(int node)
@@ -696,9 +553,25 @@ AppleAGX::AppleAGX(int node)
 	fPwrStatusChanges(0),
 	fLastGpuIdle(0),
 	fGpuIdleChanges(0),
-	fCrashes(0)
+	fCrashes(0),
+	fNextQueueId(0),
+	fStatsVtxGpu(0),
+	fStatsFragGpu(0),
+	fFaults(0),
+	fLastFaultInfo(0),
+	fEventFlags(0),
+	fSGXFaultArea(-1),
+	fSGXFaultInfo(NULL),
+	fReplayBusy(false)
 {
 	mutex_init(&fLock, "apple_agx");
+	memset(&fStamps, 0, sizeof(fStamps));
+	memset(&fFwStamps, 0, sizeof(fFwStamps));
+	memset(fEventSlotsUsed, 0, sizeof(fEventSlotsUsed));
+	memset(fBufferSlotsUsed, 0, sizeof(fBufferSlotsUsed));
+	memset(fVmSlotsUsed, 0, sizeof(fVmSlotsUsed));
+	// TTB slot 0 is the kernel's
+	fVmSlotsUsed[0] = 1;
 	memset(fRegions, 0, sizeof(fRegions));
 	memset(fRegionSizes, 0, sizeof(fRegionSizes));
 	memset(fBlobSizes, 0, sizeof(fBlobSizes));
@@ -1178,10 +1051,12 @@ AppleAGX::_InitUat()
 	if (fLowerTable == NULL)
 		return B_NO_MEMORY;
 
+	// the firmware caches "private" and "gpu-ro": their frees wait for a
+	// cache flush
 	fPrivate.Init("private", fKernelTable, kIovaPrivate, kIovaGpuRO,
-		AGX_PROT_FW_PRIV_RW, 1024 * 1024);
+		AGX_PROT_FW_PRIV_RW, 1024 * 1024, 0x80, true);
 	fGpuRO.Init("gpu-ro", fKernelTable, kIovaGpuRO, kIovaShared,
-		AGX_PROT_GPU_RO_FW_PRIV_RW, 1024 * 1024);
+		AGX_PROT_GPU_RO_FW_PRIV_RW, 1024 * 1024, 0x80, true);
 	fShared.Init("shared", fKernelTable, kIovaShared, kIovaSharedRO,
 		AGX_PROT_FW_SHARED_RW, 1024 * 1024);
 	fSharedRO.Init("shared-ro", fKernelTable, kIovaSharedRO, kIovaGpu,
@@ -1387,6 +1262,8 @@ AppleAGX::_BuildInitData()
 	ALLOCATE(fPrivate, GpuGlobalStatsVtx, statsVtx, statsVtxGpu);
 	ALLOCATE(fPrivate, GpuGlobalStatsFrag, statsFrag, statsFragGpu);
 	ALLOCATE(fPrivate, GpuStatsComp, statsComp, statsCompGpu);
+	fStatsVtxGpu = statsVtxGpu;
+	fStatsFragGpu = statsFragGpu;
 	statsFrag->stats.cur_stamp_id = -1;
 	statsFrag->stats.unk_id = -1;
 	(void)statsVtx;
@@ -1652,6 +1529,16 @@ AppleAGX::_Start()
 	delete_area(area);
 	fState = STATE_HANDOFF;
 
+	// the GPU's fault register (regs.rs, FAULT_INFO), read on a fault event
+	void* sgx;
+	fSGXFaultArea = map_physical_memory("apple_agx sgx fault",
+		fSGX + ROUNDDOWN(kSGXFaultInfo, B_PAGE_SIZE), B_PAGE_SIZE,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA, &sgx);
+	if (fSGXFaultArea >= 0) {
+		fSGXFaultInfo = (volatile uint64*)((uint8*)sgx
+			+ (kSGXFaultInfo & (B_PAGE_SIZE - 1)));
+	}
+
 	status = _HandoffInit();
 	if (status != B_OK)
 		return status;
@@ -1890,8 +1777,40 @@ AppleAGX::_PollEvents()
 			+ ch.rptr[0] * ch.message_size);
 		uint32 type = message->type;
 		fEventMessages[type < 16 ? type : 15]++;
-		// nothing is submitted yet: every event is worth a line
-		TRACE_ALWAYS("event %" B_PRIu32 " from the firmware\n", type);
+		switch (type) {
+			case AGX_EVENT_FLAG:
+				// stamps were written: the waiters look at them themselves
+				fEventFlags++;
+				break;
+			case AGX_EVENT_FAULT:
+				_HandleFault();
+				break;
+			case AGX_EVENT_TIMEOUT:
+				// gpu.rs, handle_timeout(): a fault if the register has one,
+				// and the halted firmware resumed either way
+				TRACE_ALWAYS("event: timeout, counter %" B_PRIu32 ", slot %"
+					B_PRId32 "\n", message->timeout.counter,
+					message->timeout.event_slot);
+				_HandleFault();
+				break;
+			case AGX_EVENT_CHANNEL_ERROR:
+				TRACE_ALWAYS("event: channel error %" B_PRIu32 ", pipe %"
+					B_PRIu32 ", slot %" B_PRIu32 ", value %#" B_PRIx32 "\n",
+					message->channel_error.error_type,
+					message->channel_error.pipe_type,
+					message->channel_error.event_slot,
+					message->channel_error.event_value);
+				break;
+			case AGX_EVENT_GROW_TVB:
+				TRACE_ALWAYS("event: the tiler heap of VM slot %" B_PRIu32
+					", buffer slot %" B_PRIu32 " wants to grow (not "
+					"supported yet)\n", message->grow_tvb.vm_slot,
+					message->grow_tvb.buffer_slot);
+				break;
+			default:
+				TRACE_ALWAYS("event %" B_PRIu32 " from the firmware\n", type);
+				break;
+		}
 		ch.rptr[0] = (ch.rptr[0] + 1) % ch.count;
 		store(&ch.state[0].read_ptr, ch.rptr[0]);
 	}
@@ -2274,6 +2193,25 @@ AppleAGX::Control(uint32 op, void* buffer, size_t length)
 				test.misaligned, test.peak_bytes >> 20, test.mean_us,
 				test.max_us, test.over_1ms);
 			if (user_memcpy(buffer, &test, sizeof(test)) != B_OK)
+				return B_BAD_ADDRESS;
+			return status;
+		}
+
+		case APPLE_AGX_REPLAY:
+		{
+			apple_agx_replay replay;
+			if (length < sizeof(replay) || !IS_USER_ADDRESS(buffer)
+				|| user_memcpy(&replay, buffer, sizeof(replay)) != B_OK)
+				return B_BAD_ADDRESS;
+			replay.error[0] = '\0';
+			MutexLocker locker(fLock);
+			if (fReplayBusy)
+				return B_BUSY;
+			fReplayBusy = true;
+			status_t status = _Replay(replay);
+			fReplayBusy = false;
+			locker.Unlock();
+			if (user_memcpy(buffer, &replay, sizeof(replay)) != B_OK)
 				return B_BAD_ADDRESS;
 			return status;
 		}

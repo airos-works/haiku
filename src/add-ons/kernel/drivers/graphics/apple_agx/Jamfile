@@ -13,10 +13,12 @@ if $(APPLE_LAB_AGX_CRASH_TEST) = 1 {
 	SubDirC++Flags -DAGX_CRASH_TEST ;
 }
 
-# The GPU of Apple's M1 (AGX G13G, firmware 13.5): bring-up, no rendering
-# yet. Off unless its settings say "enable true" (docs/apple-silicon/LAB.md).
+# The GPU of Apple's M1 (AGX G13G, firmware 13.5): bring-up, one render
+# from a kernel test (agx_tool replay), no interface for applications yet.
+# Off unless its settings say "enable true" (docs/apple-silicon/LAB.md).
 KernelAddon apple_agx :
 	apple_agx.cpp
+	agx_render.cpp
 	agx_initdata.cpp
 	agx_uat.cpp
 	apple_rtkit.cpp

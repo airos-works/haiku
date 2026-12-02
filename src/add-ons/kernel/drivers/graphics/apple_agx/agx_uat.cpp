@@ -179,7 +179,9 @@ UatPageTable::FreeEmptyTables()
 	uint64* top = fMemory.TablePage(fTTB);
 	if (top == NULL)
 		return;
-	uint64 start = fVAStart;
+	// a lower half of our own is ours from address 0 (its first page is
+	// only kept free of mappings); the kernel half only in our range
+	uint64 start = fOwned ? 0 : fVAStart;
 	uint64 end = fVAEnd != 0 ? fVAEnd : (1ULL << AGX_UAT_IAS);
 	const uint64 topSpan = 1ULL << (AGX_UAT_PAGE_BITS + 22);
 	const uint64 midSpan = 1ULL << (AGX_UAT_PAGE_BITS + 11);
