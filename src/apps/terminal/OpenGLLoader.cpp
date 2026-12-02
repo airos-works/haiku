@@ -7,6 +7,7 @@
 #include "OpenGLLoader.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -510,6 +511,18 @@ OpenGLLoader::Probe()
 	// without the debugger's alert: Terminal takes that as "no OpenGL".
 	disable_debugger(1);
 
+	// The answer goes out on what is standard output now. The GL libraries
+	// print to standard output as well (the OpenGL kit lists every add-on
+	// it loads, Gallium the driver it picked), which would come first and
+	// make a GPU look like no answer: they get /dev/null instead.
+	int answerFD = dup(STDOUT_FILENO);
+	int nullFD = open("/dev/null", O_WRONLY);
+	if (answerFD < 0 || nullFD < 0)
+		return 1;
+	fflush(stdout);
+	dup2(nullFD, STDOUT_FILENO);
+	close(nullFD);
+
 	// app_server, and so the GL stacks, expect an application; one with
 	// Terminal's signature shows as part of it in the Deskbar
 	BApplication application(TERM_SIGNATURE);
@@ -527,8 +540,8 @@ OpenGLLoader::Probe()
 				renderer->Name());
 		}
 	}
-	printf("%s\n", answer.String());
-	fflush(stdout);
+	answer << "\n";
+	write(answerFD, answer.String(), answer.Length());
 
 	// Without tearing the GL stack down: not all of them survive that
 	// (Zink asserts in its exit handler), and the process ends anyway.
