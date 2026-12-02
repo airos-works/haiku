@@ -17,6 +17,7 @@
 
 #include <fcntl.h>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <Certificate.h>
@@ -321,11 +322,21 @@ static void apps_ssl_info_callback(const SSL *s, int where, int ret)
 /* static */ void
 OpenSSLBackend::Socket::_CreateContext()
 {
-	// "SSLv23" means "any SSL or TLS version". We disable SSL v2 and v3 below
-	// to keep only TLS 1.0 and above.
-	sContext = SSL_CTX_new(SSLv23_method());
+	X509_VERIFY_PARAM* verifyParam = NULL;
+#ifdef TRACE_SESSION_KEY
+	FILE *keylog = NULL;
+	const char *logpath = NULL;
+#endif
+
+	// Use TLS-only version negotiation and require at least TLS 1.2. TLS 1.0
+	// and 1.1 are obsolete and must not be enabled merely because the runtime
+	// OpenSSL defaults still allow them.
+	sContext = SSL_CTX_new(TLS_client_method());
 	if (sContext == NULL)
 		return;
+
+	if (SSL_CTX_set_min_proto_version(sContext, TLS1_2_VERSION) != 1)
+		goto fail;
 
 #if TRACE_SSL
 	// For debugging purposes: get all SSL messages to the standard error.
@@ -344,9 +355,11 @@ OpenSSLBackend::Socket::_CreateContext()
 	// Setup cipher suites.
 	// Only accept reasonably secure ones ("HIGH") and disable some known
 	// broken stuff (https://wiki.openssl.org/index.php/SSL/TLS_Client)
-	SSL_CTX_set_cipher_list(sContext, "HIGH:!aNULL:!PSK:!SRP:!MD5:!RC4");
+	if (SSL_CTX_set_cipher_list(sContext, "HIGH:!aNULL:!PSK:!SRP:!MD5:!RC4") != 1)
+		goto fail;
 
-	// Setup certificate verification
+	// Setup certificate verification. A failure here is not fatal: the CA
+	// bundle is loaded by name below when OpenSSL's default file is missing.
 	SSL_CTX_set_default_verify_file(sContext);
 
 	// HaikuPorts' OpenSSL names Haiku's CA bundle as its default file. One
@@ -373,22 +386,21 @@ OpenSSLBackend::Socket::_CreateContext()
 	// recognized certificate is found in the chain, instead of validating the
 	// whole chain, then seeing if the root certificate is known.
 #ifdef X509_V_FLAG_TRUSTED_FIRST
-	X509_VERIFY_PARAM* verifyParam = X509_VERIFY_PARAM_new();
-	X509_VERIFY_PARAM_set_flags(verifyParam, X509_V_FLAG_TRUSTED_FIRST);
-	SSL_CTX_set1_param(sContext, verifyParam);
-
-	// TODO we need to free this after freeing the SSL context (which we
-	// currently never do)
-	// X509_VERIFY_PARAM_free(verifyParam);
+	verifyParam = SSL_CTX_get0_param(sContext);
+	if (verifyParam == NULL
+		|| X509_VERIFY_PARAM_set_flags(verifyParam, X509_V_FLAG_TRUSTED_FIRST) != 1) {
+		goto fail;
+	}
 #endif
 
 	// Get an unique index number for storing application data in SSL
 	// structs. We will store a pointer to the BSecureSocket class there.
 	sDataIndex = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
+	if (sDataIndex < 0)
+		goto fail;
 
 #ifdef TRACE_SESSION_KEY
-	FILE *keylog = NULL;
-	const char *logpath = getenv("SSLKEYLOGFILE");
+	logpath = getenv("SSLKEYLOGFILE");
 	if (logpath)
 		keylog = fopen(logpath, "w+");
 	if (keylog) {
@@ -396,6 +408,11 @@ OpenSSLBackend::Socket::_CreateContext()
 		sKeyLogBIO = BIO_new_fp(keylog, BIO_NOCLOSE);
 	}
 #endif
+	return;
+
+fail:
+	SSL_CTX_free(sContext);
+	sContext = NULL;
 }
 
 
@@ -534,31 +551,35 @@ OpenSSLBackend::Socket::HasPendingData() const
 }
 
 
+extern "C" time_t timegm(struct tm* tm);
+
+
 static time_t
-parse_ASN1(ASN1_GENERALIZEDTIME *asn1)
+parse_ASN1(const ASN1_TIME* asn1)
 {
-	// Get the raw string data out of the ASN1 container. It looks like this:
-	// "YYMMDDHHMMSSZ"
-	struct tm time;
+	if (asn1 == NULL)
+		return B_BAD_DATA;
 
-	if (sscanf((char*)asn1->data, "%2d%2d%2d%2d%2d%2d", &time.tm_year,
-			&time.tm_mon, &time.tm_mday, &time.tm_hour, &time.tm_min,
-			&time.tm_sec) == 6) {
+	// Certificates use either ASN1_UTCTIME or ASN1_GENERALIZEDTIME depending
+	// on the represented year. Let OpenSSL parse either format instead of
+	// assuming a two-digit year, then interpret the result as UTC.
+	struct tm time = {};
+	if (ASN1_TIME_to_tm(asn1, &time) != 1)
+		return B_BAD_DATA;
 
-		// Month is 0 based, and year is 1900-based for mktime.
-		time.tm_year += 100;
-		time.tm_mon -= 1;
-
-		return mktime(&time);
-	}
-	return B_BAD_DATA;
+	return timegm(&time);
 }
 
 
 static BString
 decode_X509_NAME(X509_NAME* name)
 {
+	if (name == NULL)
+		return BString();
+
 	char* buffer = X509_NAME_oneline(name, NULL, 0);
+	if (buffer == NULL)
+		return BString();
 
 	BString result(buffer);
 	OPENSSL_free(buffer);
@@ -638,7 +659,13 @@ BString
 OpenSSLBackend::Certificate::String() const
 {
 	BIO *buffer = BIO_new(BIO_s_mem());
-	X509_print_ex(buffer, fX509, XN_FLAG_COMPAT, X509_FLAG_COMPAT);
+	if (buffer == NULL)
+		return BString();
+
+	if (X509_print_ex(buffer, fX509, XN_FLAG_COMPAT, X509_FLAG_COMPAT) != 1) {
+		BIO_free(buffer);
+		return BString();
+	}
 
 	char* pointer;
 	long length = BIO_get_mem_data(buffer, &pointer);
