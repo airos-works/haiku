@@ -9,8 +9,8 @@ SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
 
 # The built-in microphones of Apple Silicon Macs, through the always-on
 # processor (AOP): a legacy driver that publishes
-# /dev/audio/hmulti/apple_aop/0. Off unless its settings file says
-# "enable true" (docs/apple-silicon/LAB.md).
+# /dev/audio/hmulti/apple_aop/0. "enable false" in its settings file
+# switches it off (docs/apple-silicon/LAB.md).
 KernelAddon apple_aop :
 	apple_aop.cpp
 	aop_audio.cpp

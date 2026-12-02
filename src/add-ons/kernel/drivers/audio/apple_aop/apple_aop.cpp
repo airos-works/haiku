@@ -15,8 +15,8 @@
  * are theirs), m1n1's proxyclient/m1n1/fw/aop and experiments/aop_audio.py
  * (MIT). Never the speakers: nothing here touches the I2S controllers.
  *
- * Off unless /boot/home/config/settings/kernel/drivers/apple_aop says
- * "enable true". Publishes /dev/audio/hmulti/apple_aop/0.
+ * On unless /boot/home/config/settings/kernel/drivers/apple_aop says
+ * "enable false". Publishes /dev/audio/hmulti/apple_aop/0.
  */
 
 
@@ -838,12 +838,11 @@ init_driver()
 		return B_DEVICE_NOT_FOUND;
 
 	void* settings = load_driver_settings(APPLE_AOP_SETTINGS);
-	bool enabled = get_driver_boolean_parameter(settings, "enable", false,
+	bool enabled = get_driver_boolean_parameter(settings, "enable", true,
 		true);
 	unload_driver_settings(settings);
 	if (!enabled) {
-		dprintf("apple_aop: off (\"enable true\" in its settings switches it "
-			"on)\n");
+		dprintf("apple_aop: off (\"enable false\" in its settings)\n");
 		return B_DEVICE_NOT_FOUND;
 	}
 

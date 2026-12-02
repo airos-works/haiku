@@ -216,7 +216,8 @@ rule UserBuildConfigRulePreImage
 				: $(dcpSettings) : apple_dcp ;
 		}
 		# The built-in microphones through the always-on processor
-		# (apple_aop): off by default, as it starts a coprocessor.
+		# (apple_aop; on by default since 2026-12-02, the file adds
+		# tracing) and the driver test that records them.
 		if $(APPLE_LAB_MICS) = 1 {
 			local micSettings = <apple-lab>apple_aop.settings ;
 			SEARCH on $(micSettings)
