@@ -31,6 +31,7 @@ KernelMergeObject kernel_core.o :
 	cpu.cpp
 	DPC.cpp
 	elf.cpp
+	hardware_watchdog.cpp
 	heap.cpp
 	image.cpp
 	interrupts.cpp

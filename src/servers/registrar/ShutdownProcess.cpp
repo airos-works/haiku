@@ -40,6 +40,8 @@
 #include <TokenSpace.h>
 #include <util/DoublyLinkedList.h>
 
+#include <generic_syscall_defs.h>
+#include <hardware_watchdog_defs.h>
 #include <syscalls.h>
 
 #include "AppInfoListMessagingTargetSet.h"
@@ -145,6 +147,55 @@ void
 throw_error(status_t error)
 {
 	throw error;
+}
+
+
+
+// The restart's safety net: where the kernel has a hardware watchdog, it is
+// armed once a restart can no longer be cancelled (the second phase), and a
+// restart that hangs from there on ends in a reset (<hardware_watchdog.h>).
+// It is paused while the restart waits for a person (a debugger's alert, a
+// modal panel), and disarmed when the shutdown is cancelled. Elsewhere the
+// calls fail and nothing happens.
+static bool sRestartGuardArmed = false;
+
+
+static void
+restart_guard_arm()
+{
+	if (_kern_generic_syscall(HARDWARE_WATCHDOG_SYSCALLS,
+			HARDWARE_WATCHDOG_RESTART_GUARD, NULL, 0) == B_OK) {
+		sRestartGuardArmed = true;
+	}
+}
+
+
+static void
+restart_guard_pause()
+{
+	if (sRestartGuardArmed) {
+		_kern_generic_syscall(HARDWARE_WATCHDOG_SYSCALLS,
+			HARDWARE_WATCHDOG_RESTART_GUARD_PAUSE, NULL, 0);
+	}
+}
+
+
+static void
+restart_guard_resume()
+{
+	if (sRestartGuardArmed)
+		restart_guard_arm();
+}
+
+
+static void
+restart_guard_cancel()
+{
+	if (sRestartGuardArmed) {
+		_kern_generic_syscall(HARDWARE_WATCHDOG_SYSCALLS,
+			HARDWARE_WATCHDOG_DISARM, NULL, 0);
+		sRestartGuardArmed = false;
+	}
 }
 
 
@@ -1400,6 +1451,8 @@ ShutdownProcess::_Worker()
 		PRINT("ShutdownProcess::_Worker(): error while shutting down: %s\n",
 			strerror(error));
 
+		restart_guard_cancel();
+
 		fShutdownError = error;
 	}
 
@@ -1516,26 +1569,43 @@ ShutdownProcess::_WorkerDoShutdown()
 	// tell TRoster not to accept new applications anymore
 	fRoster->SetShuttingDown(true);
 
+	// From here on a restart cannot be cancelled but by a debugged team:
+	// one that hangs ends in a reset, where the machine has a watchdog.
+	// The phases also go to the kernel's syslog buffer: the syslog daemon
+	// ends in the fourth, and a report of a hang shows them.
+	if (fReboot)
+		restart_guard_arm();
+
 	// phase 2: terminate the system apps
+	debug_printf("registrar: %s: phase 2, system applications (%" B_PRId64
+		" ms)\n", fReboot ? "restart" : "power off", system_time() / 1000);
 	_SetPhase(SYSTEM_APP_TERMINATION_PHASE);
 	_QuitApps(fSystemApps, true);
 	_WaitForDebuggedTeams();
 	sync();
 
 	// phase 3: terminate the background apps
+	debug_printf("registrar: phase 3, background applications (%" B_PRId64
+		" ms)\n", system_time() / 1000);
 	_SetPhase(BACKGROUND_APP_TERMINATION_PHASE);
 	_QuitBackgroundApps();
 	_WaitForDebuggedTeams();
 	sync();
 
 	// phase 4: terminate the other processes
+	debug_printf("registrar: phase 4, other processes (%" B_PRId64 " ms)\n",
+		system_time() / 1000);
 	_SetPhase(OTHER_PROCESSES_TERMINATION_PHASE);
 	_QuitNonApps();
 	_ScheduleTimeoutEvent(kBackgroundAppQuitTimeout, -1);
 	_WaitForBackgroundApps();
 	_KillBackgroundApps();
 	_WaitForDebuggedTeams();
+	debug_printf("registrar: phase 4 done, syncing (%" B_PRId64 " ms)\n",
+		system_time() / 1000);
 	sync();
+	debug_printf("registrar: synced, handing over to the kernel (%" B_PRId64
+		" ms)\n", system_time() / 1000);
 
 	// we're through: do the shutdown
 	_SetPhase(DONE_PHASE);
@@ -1940,7 +2010,9 @@ ShutdownProcess::_QuitBlockingApp(AppInfoList& list, team_id team,
 	}
 
 	if (modal || debugged || busy) {
-		// wait for something to happen
+		// wait for something to happen (a person, perhaps: no reset meanwhile)
+		if (modal || debugged)
+			restart_guard_pause();
 		bool appGone = false;
 		while (true) {
 			uint32 event;
@@ -2001,6 +2073,8 @@ ShutdownProcess::_QuitBlockingApp(AppInfoList& list, team_id team,
 			BAutolock _(fWorkerLock);
 			fEventQueue->RemoveEvent(fTimeoutEvent);
 		}
+		if (modal || debugged)
+			restart_guard_resume();
 
 		_SetShutdownWindowKillButtonEnabled(false);
 		_SetShutdownWindowWaitAnimationEnabled(false);
@@ -2112,7 +2186,9 @@ ShutdownProcess::_WaitForDebuggedTeams()
 
 	PRINT("  not empty!\n");
 
-	// wait for something to happen
+	// wait for something to happen: for a person, at a debugger's alert, so
+	// no reset meanwhile
+	restart_guard_pause();
 	while (true) {
 		uint32 event;
 		team_id eventTeam;
@@ -2127,6 +2203,7 @@ ShutdownProcess::_WaitForDebuggedTeams()
 		BAutolock _(fWorkerLock);
 		if (fDebuggedTeams.Size() == 0) {
 			PRINT("  out empty");
+			restart_guard_resume();
 			return;
 		}
 	}

@@ -1426,6 +1426,23 @@ syslog_write(const char* text, int32 length, bool notify)
 }
 
 
+/*!	Copies the last \a size bytes (at most) of the syslog buffer: what the
+	kernel and its drivers said lately, also what the syslog daemon has not
+	taken yet. For a report of a hang (the restart watchdog's).
+*/
+size_t
+debug_copy_syslog_tail(char* buffer, size_t size)
+{
+	InterruptsSpinLocker locker(sSpinlock);
+	if (sSyslogBuffer == NULL || size == 0)
+		return 0;
+
+	size_t readable = ring_buffer_readable(sSyslogBuffer);
+	size_t length = std::min(readable, size);
+	return ring_buffer_peek(sSyslogBuffer, readable - length, buffer, length);
+}
+
+
 static status_t
 syslog_init_post_threads(void)
 {
