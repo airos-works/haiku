@@ -1,0 +1,7 @@
+SubDir HAIKU_TOP src bin hmulti_record ;
+
+UsePrivateHeaders audio ;
+
+Application <bin>hmulti_record :
+	hmulti_record.cpp
+;

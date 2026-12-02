@@ -259,6 +259,12 @@ if $(TARGET_ARCH) = arm64 {
 		bcm2835_audio
 		bcm2712_hdmi_audio
 		;
+	# the built-in microphones of Apple Silicon Macs, through the always-on
+	# processor (AOP); "enable false" in its settings file switches it off
+	# (docs/apple-silicon/LAB.md)
+	AddDriversToPackage audio hmulti :
+		apple_aop
+		;
 	AddDriversToPackage misc :
 		<driver>vchiq
 		<driver>rpi_hevc

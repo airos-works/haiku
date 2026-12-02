@@ -1433,6 +1433,112 @@ As a hypervisor guest first. The full image, because of the media server:
     serializer A of the cluster (m1n1 records with it; Linux uses B).
     No headset type detection, no buttons.
 
+## The built-in microphones
+
+`src/add-ons/kernel/drivers/audio/apple_aop` drives the three microphones
+through the always-on processor (AOP; BOOT.md "The always-on processor"):
+it starts the coprocessor, its AFK endpoints
+(`drivers/common/apple/apple_afk.cpp`) and its audio service, and takes the
+samples from the AOP's audio DMA controller. Written after Linux'
+`aop.rs` and `aop_audio.rs` ("GPL-2.0-only OR MIT", used under MIT; copies
+in `/mnt/HaikuWork/refs/linux-mit/aop`) and m1n1's `fw/aop`, `fw/afk` and
+`experiments/aop_audio.py` (MIT). Nothing here touches the I2S
+controllers, so never the speakers.
+
+It is a legacy driver in every arm64 image (`drivers/dev/audio/hmulti`),
+loaded when the media add-on server looks into `/dev/audio/hmulti` at its
+start (or `ls /dev/audio/hmulti`), and on unless
+`/boot/home/config/settings/kernel/drivers/apple_aop` says `enable
+false`:
+
+	enable false           # leave the AOP alone
+	trace true             # the firmware's log, every AFK message and call
+	gain 20                # dB at the start, 0 to 60 (the mixer changes it)
+
+It publishes `/dev/audio/hmulti/apple_aop/0`, "Built-in microphones": an
+input of three channels (left, centre, right of one bus: one output of
+three channels in the Media Kit; which microphone is where is not known),
+48 kHz, 32 bit integers, and a "Gain" in the mixer. The microphones are
+powered from the first buffer exchange until the client stops the device,
+the last one closes it, or two seconds pass without an exchange; and at
+restart. `APPLE_LAB_MICS = 1 ;` gives a lab image
+`tools/apple-silicon/apple_aop.settings` (`trace true`) and `hmulti_record`
+in `~/config/non-packaged/bin`.
+
+### Test steps
+
+	# build-hw/UserBuildConfig: APPLE_LAB_MICS = 1 ;
+	jam -q -j20 kernel_arm64 haiku_loader.efi airos-apple-boot-archive
+	jam -q -j20 @minimum-apple build
+	tools/lab.sh stick build-hw/airos-apple-minimum.image
+	LAB_BUILD=/mnt/HaikuWork/m1imac/build-hw tools/lab.sh run
+	tools/lab.sh sh 'ls /dev/audio/hmulti'           # loads the driver
+	tools/lab.sh log 'apple_aop|apple afk|apple dart: 0x24a|FAULT'
+	tools/lab.sh sh 'hmulti_record -t 5 -s'          # statistics only
+	tools/lab.sh sh 'hmulti_record -t 6 -g 0 /boot/home/aop.wav'
+	tools/mcp-fetch.py /boot/home/aop.wav run/mic/aop.wav    # (m1imac/tools)
+	tools/micstats.py run/mic/aop.wav                # per channel: RMS, bands, correlation
+
+Pass: `boot argument EC0p: 0x0 -> 0x20000` (and `nCal`, `alig`, `AOPt`),
+`RTKit up`, `8 AFK endpoints started, 8 running; the audio service is on
+endpoint 0x27`, the firmware's log as in `state/ref/fedora-dmesg.txt`
+518-534 and 878-879, `attach pdm0/hpai/lpai`, `lpai channels`, `PDM
+configuration`, `decimator` each answered `0x0`, `the microphones' state is
+"idle"`, `ready`. When recording: `"pw1 "`, `"pwrd"`, `the microphones are
+on`, and at the end `the microphones are off (...): N buffers ..., 0
+overruns, 0 ring errors`. `hmulti_record` prints the rate by the driver's
+clock and by the wall clock (48000 Hz +- a few) and each channel's level.
+No DART fault. Through the Media Kit (full image): `media_client record 6
+/boot/home/mk.wav` records the system's audio input ("Built-in
+microphones" when no headset microphone is on: `desklink
+--audio-devices`). Recordings of the room stay in `run/mic` and are
+deleted once their statistics are kept (`micstats.py --json`).
+
+Linux for comparison (Fedora): `sudo arecord -D hw:0,0 -c 3 -r 48000 -f
+FLOAT_LE -d 5 /tmp/x.wav` (card "AppleJ457HPAI"; as a user arecord finds
+no card).
+
+**What was seen (2026-12-02, the lab's quiet room, gain 0 dB, the first
+0.5 s left out: the microphones settle):**
+
+| | air/OS, guest | Linux |
+| --- | --- | --- |
+| idle, RMS per channel | -88.5, -88.5, -84.9 dBFS | -88.7, -88.6, -85.0 dBFS |
+| idle, 1 to 4 kHz | -115.3, -115.3, -112.8 dBFS | -116.0, -116.2, -114.5 dBFS |
+| 8 busy threads, 3 min (fan 7000 rpm), 1 to 4 kHz | -109.6, -109.9, -104.3 dBFS | -110.6, -110.9, -105.5 dBFS |
+| correlation between channels | 0.96 to 0.97 | 0.96 to 0.97 |
+| rate | 48000.2 Hz (driver), 47999.4 Hz (wall) | 48000 Hz |
+
+Natively from the SSD (full image, Media Kit, +20 dB): 48000.1 Hz by the
+buffers' time stamps, -67.9, -67.9, -64.3 dBFS (the guest's levels plus
+20 dB). The statistics are in `run/mic/*.stats.json`; the fan script is
+`run/mic/fan.sh`, Linux' `run/mic/linux-fan.sh`. Most of the room's
+energy is below 100 Hz (-94 dBFS); the fan shows between 1 and 12 kHz.
+
+### Not seen, and how
+
+1. **Speech.** Nobody has spoken near the Mac: someone saying something
+   while `media_client record 5 /boot/home/x.wav` runs should give peaks
+   far above the room's (and SoundRecorder plays it back).
+2. **Which microphone is which.** Tapping near each one in turn while
+   recording.
+3. **Restart while a long recording runs in the Media Kit**: the shutdown
+   hook switches them off; tried with `hmulti_record` only.
+4. **The driver unloaded and loaded again** (a new driver file): the
+   endpoints are shut down and RTKit quiesced, then started again without
+   patching the boot arguments. Not tried.
+
+### Assumed, not verified
+
+1. **Coherent memory**: the AFK rings are ordinary cached memory with
+   barriers, as the display coprocessor's shared memory is (the AOP's node
+   is not "dma-coherent"; nothing went wrong). The DMA buffers are
+   uncached.
+2. **Frames of four words** for three channels (Linux' "port window" 4):
+   the channels kept their levels over minutes, nothing rotated.
+3. **The other services** (light sensor, voice trigger, wake hint) are
+   started but asked for nothing; their reports would be read and dropped.
+
 ## The panel's backlight (display coprocessor)
 
 `src/add-ons/kernel/drivers/graphics/apple_dcp` sets the built-in panel's

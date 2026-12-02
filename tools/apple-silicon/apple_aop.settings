@@ -1,0 +1,11 @@
+# Lab image for Apple Silicon (APPLE_LAB_MICS = 1): the driver of the
+# built-in microphones (apple_aop: the always-on processor's audio service;
+# on by default since 2026-12-02) with its trace, and hmulti_record in the
+# image. It publishes /dev/audio/hmulti/apple_aop/0, "Built-in microphones":
+# three channels, 48 kHz (docs/apple-silicon/LAB.md, "The built-in
+# microphones").
+enable true
+# the coprocessor's log, every AFK message, every call and state
+trace true
+# the gain at the start, dB (0 to 60; the mixer changes it)
+#gain 20

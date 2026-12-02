@@ -391,3 +391,48 @@ Mac showed (2026-12-02):
 - **"Backlight off" costs what the dimmest level costs** (12.9 to 13.3 W for the
   whole Mac against 13.2 W at 4 nits, 20 W at 140): Linux' "off" is no
   different (12.4 W against 12.2 W at 2 nits).
+
+### The always-on processor (AOP) and the microphones
+
+- **The three microphones are the AOP's.** They are PDM parts on the
+  always-on processor, a coprocessor whose RTKit firmware Apple's boot
+  loader has loaded but not started: its CPU is stopped when the kernel
+  comes. Nothing in the SoC's I2S controllers reaches them. The AOP
+  decimates them itself and pushes the samples into an audio DMA
+  controller of its own (`dma-controller@24a980000`, channel 1), which the
+  main CPU runs: three channels of 32 bit floats at 48 kHz, interleaved.
+- **Before its CPU runs**, four of the firmware's boot arguments (a list of
+  four-character keys in the AOP's own memory, at the offset its register
+  0x22c names) are set as Linux sets them for the t8103: `EC0p` 0x20000,
+  `nCal` 0, `alig` 128, `AOPt` 1. On the lab Mac they were 0, 1, 0, 0.
+- **Its DART** (`iommu@24a808000`) is neither locked nor translating when
+  the kernel comes, and nothing else uses it: it is reset, and stream 0
+  (the coprocessor) and stream 7 (its DMA controller) translate. No power
+  domain has to be switched on.
+- **RTKit** starts as for the other coprocessors (protocol 12, 8 ms); the
+  firmware lists the application endpoints 0x20 to 0x22, 0x24 to 0x28,
+  each with an AFK ring pair (the audio endpoint asks for 0xb8000 bytes,
+  the others for 0x10000). Its services announce themselves once every
+  endpoint is started: "SPUApp" and "i2c" (0x20), "als" (0x24), "wakehint"
+  (0x25), "aop-audio" (0x27), "aop-voicetrigger" (0x28). The firmware's
+  log is Linux' line for line ("aop-audio v240.10 ... ready!!", "AOP IS
+  READY", "PDMDev<pdm0> LPClkCfg=Src:pll ,Freq:2400000").
+- **AFK is not the display coprocessor's transport.** The DCP driver talks
+  to IOMobileFramebuffer through a call/callback protocol of its own; the
+  rings and EPIC had to be written (`apple_afk.cpp`), for both
+  coprocessors' later use.
+- **The audio service** answers each call in 60 to 350 us. The
+  microphones go "idle" -> "pw1 " -> "pwrd" (2 ms and 0.6 ms) and back;
+  the DMA controller is set up only once they are "pw1 ", when the AOP has
+  powered it.
+- **The DMA controller's wired interrupt is its output 2** (AIC 321); the
+  first two outputs are empty in the device tree.
+- **The Media Kit's multi_audio add-on does not take floats**
+  (`select_format()`), so the driver converts to 32 bit integers, with the
+  gain, while it hands a buffer over. It also kept a device that only
+  records exchanging buffers after its last consumer left, which kept the
+  microphones powered: a record-only device's thread now stops with its
+  last connection.
+- **The levels are low.** A quiet room reads -88 dBFS (Linux the same):
+  the driver's gain starts at +20 dB. The third channel is 3.6 dB louder
+  than the other two, under Linux too.
