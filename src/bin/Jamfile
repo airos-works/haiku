@@ -291,6 +291,8 @@ SubInclude HAIKU_TOP src bin screen_blanker ;
 SubInclude HAIKU_TOP src bin screenmode ;
 SubInclude HAIKU_TOP src bin tabletmode ;
 SubInclude HAIKU_TOP src bin writembr ;
+# records a multi_audio driver's input to a WAV file (driver tests)
+SubInclude HAIKU_TOP src bin hmulti_record ;
 
 if $(TARGET_ARCH) = riscv64 {
 	# StarFive JH7110 audio: output switch and test tone (from Beacon-OS)
