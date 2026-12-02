@@ -436,3 +436,20 @@ Mac showed (2026-12-02):
 - **The levels are low.** A quiet room reads -88 dBFS (Linux the same):
   the driver's gain starts at +20 dB. The third channel is 3.6 dB louder
   than the other two, under Linux too.
+- **One owner, kept loaded.** The coprocessor is started once; the
+  microphones and the light sensor are two services of it. A legacy
+  driver that owned it and was linked into two directories
+  (`audio/hmulti`, `sensor`) was reloaded by the device file system at
+  boot (a driver found again in another directory counts as updated and
+  is reloaded while nothing has it open), and the new instance could not
+  start the quiesced AOP again ("its DART: Device/File/Resource busy"):
+  no microphones. The AOP is a module now (`generic/apple_aop`,
+  `B_KEEP_LOADED`), and two thin drivers publish its devices.
+- **The light sensor needs its calibration.** The firmware finds the
+  sensor itself (its log: "VD6286 device found"), answers the calibration
+  (193 bytes of Apple's data from the vendor firmware archive) and the
+  interval with 0, and sends a report of 122 bytes every 200 ms, the lux
+  as a float at 0x28. Without the calibration it takes the interval,
+  answers 0, and sends nothing (m1n1's CT720 answered the calibration
+  with 0xe00002bc instead). The plan expected uncalibrated readings.
+  The sensor name comes as a "string" reply (subtype 0x8a): "Redbird".

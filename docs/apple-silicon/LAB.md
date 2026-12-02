@@ -270,7 +270,11 @@ image, started at every boot by the job `apple-firmware-import` in
    `brcm/brcmfmac*-pcie.apple,<board>[-.]*` into
    `/boot/system/non-packaged/data/firmware/broadcomfmac/apple-bwfm/`
    (where the Wi-Fi driver looks) and `brcm/brcmbt*-apple,<board>-*` into
-   `.../firmware/bcm4377/` (the Bluetooth driver's). Most files of the
+   `.../firmware/bcm4377/` (the Bluetooth driver's); and, since
+   2026-12-02, the light sensor's calibration `apple/aop-als-cal.bin`
+   into `.../firmware/apple_aop/` (one per archive: the Mac's own). The
+   stamp's version went to 2 with it, so a Mac imported with version 1
+   imports once more, the calibration with it, and restarts nothing. Most files of the
    archive are hard links to another file with the same contents, often
    another board's: the archive is indexed first and links are followed.
    A device tree without a board type gets the files of all boards.
@@ -291,8 +295,11 @@ image, started at every boot by the job `apple-firmware-import` in
 
 `apple_firmware_import -v` says what it does; `-n` only lists, `-f` imports
 again, `--archive <file>` takes a `firmware.tar` from anywhere, and
-`--fdt`, `--disk`, `--wifi`, `--bluetooth`, `--stamp` replace what it would
-find by itself (the tests use them).
+`--fdt`, `--disk`, `--wifi`, `--bluetooth`, `--aop`, `--stamp` replace
+what it would find by itself (the tests use them). On the lab Mac
+(2026-12-02, full image, natively) its first boot logged "installed 5
+Wi-Fi and 4 Bluetooth firmware files and the light sensor's calibration
+(2088 KiB)"; the file has Linux' SHA-256 (59118c77...).
 
 What the layout is known from: the installer's packaging code
 (`asahi_firmware/core.py`, `cpio.py`, `wifi.py`, `bluetooth.py`, MIT; a
@@ -1445,13 +1452,24 @@ in `/mnt/HaikuWork/refs/linux-mit/aop`) and m1n1's `fw/aop`, `fw/afk` and
 `experiments/aop_audio.py` (MIT). Nothing here touches the I2S
 controllers, so never the speakers.
 
-It is a legacy driver in every arm64 image (`drivers/dev/audio/hmulti`),
-loaded when the media add-on server looks into `/dev/audio/hmulti` at its
-start (or `ls /dev/audio/hmulti`), and on unless
-`/boot/home/config/settings/kernel/drivers/apple_aop` says `enable
-false`:
+Since 2026-12-02 (the light sensor) the AOP is a module,
+`generic/apple_aop` (`src/add-ons/kernel/generic/apple_aop`, interface
+`drivers/common/apple/apple_aop_module.h`): it starts the coprocessor
+when it is first asked for, once, and stays loaded. Two thin legacy
+drivers publish its services: `apple_aop_audio` (`drivers/dev/audio/
+hmulti`, loaded when the media add-on server looks into
+`/dev/audio/hmulti` at its start, or `ls /dev/audio/hmulti`) and
+`apple_aop_als` (`drivers/dev/sensor`, next section). Why a module: the
+device file system reloads an idle legacy driver whenever it finds it in
+a second directory, and a quiesced AOP cannot be started a second time
+(seen: one driver linked into both directories was reloaded at boot, and
+the second start failed with "its DART: Device/File/Resource busy"). All
+of it is on in every arm64 image unless
+`/boot/home/config/settings/kernel/drivers/apple_aop` says otherwise:
 
 	enable false           # leave the AOP alone
+	microphones false      # leave out the microphones
+	light_sensor false     # leave out the light sensor
 	trace true             # the firmware's log, every AFK message and call
 	gain 20                # dB at the start, 0 to 60 (the mixer changes it)
 
@@ -1511,7 +1529,11 @@ no card).
 
 Natively from the SSD (full image, Media Kit, +20 dB): 48000.1 Hz by the
 buffers' time stamps, -67.9, -67.9, -64.3 dBFS (the guest's levels plus
-20 dB). The statistics are in `run/mic/*.stats.json`; the fan script is
+20 dB). Again after the move into the module (2026-12-02, 16:56, light
+sensor running too): -68.8, -68.8, -65.1 dBFS, correlation 0.96 to 0.97,
+283 buffers in 6.04 s, 0 overruns (`run/mic/air-native-mediakit-gain20-
+als.stats.json`); as a guest with `hmulti_record` and the light sensor
+open: 47999.5 Hz, 0 buffers missed. The statistics are in `run/mic/*.stats.json`; the fan script is
 `run/mic/fan.sh`, Linux' `run/mic/linux-fan.sh`. Most of the room's
 energy is below 100 Hz (-94 dBFS); the fan shows between 1 and 12 kHz.
 
@@ -1536,8 +1558,90 @@ energy is below 100 Hz (-94 dBFS); the fan shows between 1 and 12 kHz.
    uncached.
 2. **Frames of four words** for three channels (Linux' "port window" 4):
    the channels kept their levels over minutes, nothing rotated.
-3. **The other services** (light sensor, voice trigger, wake hint) are
-   started but asked for nothing; their reports would be read and dropped.
+3. **The other services** (voice trigger, wake hint) are started but
+   asked for nothing; their reports would be read and dropped.
+
+## The ambient light sensor
+
+The M1 iMac's light sensor (an ST VD6286; the firmware calls it
+"Redbird") is driven by the AOP's firmware: its service "als" (endpoint
+0x24) sends a report every 200 ms once it has its calibration and an
+interval. `src/add-ons/kernel/generic/apple_aop/aop_als.cpp` asks the
+service for the sensor's name (EPIC subtype 0x0a, property 0x0f), takes
+the place of the lux in a report from it (VD6286: a float at 0x28; the
+CT720 of other Macs: 0x1d), and on the first open sends the calibration
+(subtype 0x04, property 0x0b) and the interval (property 0, 200000 us;
+0 when the last reader closes). References: Linux' `aop_als.rs` and
+`aop_sensors.rs` ("GPL-2.0-only OR MIT", used under MIT; copies in
+`/mnt/HaikuWork/refs/linux-mit/aop`), m1n1's `experiments/aop_als.py`
+and `fw/aop/ipc.py` (MIT).
+
+`apple_aop_als` publishes `/dev/sensor/apple_als/0`, which reads as
+`acpi_als`' devices do: the illuminance in lux, a whole number (cut, as
+Linux' IIO device gives it), and a new line. The sensor runs while the
+device is open; the first read after it was switched on waits for the
+first report (up to 2 s):
+
+	cat /dev/sensor/apple_als/0                 # on, one report, off
+	exec 3</dev/sensor/apple_als/0              # kept on, for a series
+	cat /dev/sensor/apple_als/0; exec 3<&-
+
+**The calibration is Apple's data** (`aop-als-cal.bin`, 193 bytes on the
+lab Mac): never in the tree or an image. It is in the Mac's vendor
+firmware archive as `apple/aop-als-cal.bin`, and `apple_firmware_import`
+installs it into `.../data/firmware/apple_aop/` ("The firmware
+importer"). Without it the firmware switches the sensor on and sends no
+report at all (seen on the lab Mac: "Device not ready" after 2 s, 0
+reports); the device then cannot be opened ("Device not ready" at once,
+the syslog says why), and the file is looked for again at every open: no
+restart is needed once the importer has run.
+
+### Test steps
+
+	tools/lab.sh ash 'cat /dev/sensor/apple_als/0'
+	tools/lab.sh alog 'light sensor|apple_firmware_import'
+	tools/lab.sh fed 'cat /sys/bus/iio/devices/iio:device0/in_illuminance_input'   # Linux
+	run/als/linux-als.sh                        # Linux: lux at panel levels (copy to Fedora)
+
+Pass: `light sensor: "Redbird" (ST VD6286) on endpoint 0x24, ..., lux at
+0x28 of its reports`, then at the first open `calibration sent (..., 193
+bytes), the firmware answers 0x0` and `light sensor on: a report every
+200 ms`; readings within the daylight's own change of Linux' a minute
+before or after. With `trace true` the first report is logged whole (122
+bytes, starting `ec`; the float at 0x28).
+
+**What was seen (2026-12-02, the lab's room in the afternoon, daylight
+through clouds):**
+
+| Time (AEDT) | Linux | air/OS |
+| --- | --- | --- |
+| 16:46:47 / 16:48:05 | 1013 | 1010, 1007 (guest) |
+| 16:54:29 / 16:55:29 | 831 (falling 0.5 lux/s) | 808 (native) |
+| 17:15:54 / 17:16:49 | 731 | 754 (native, falling 0.5 lux/s) |
+| 17:28:58 / 17:30:11 | 413 (falling) | 383 (native) |
+| 17:30:30 / 17:31:26 | 385 | 377 (native) |
+
+Over the afternoon the readings went from 1440 (17:07, sun) to 377
+(17:30) in both systems. The panel's own light did not move them: Linux
+at 509, 140 and 4 nits and with the backlight off read 940 to 960 lux, a
+steady rise of 0.5 lux/s through all levels; air/OS as a guest with
+`apple_dcp` at 509, 140 and 4 nits 832 to 826, the same fall as before
+and after. The sensor does not see the panel. Microphones and sensor run
+together (above). A guest's and a native start behave the same.
+
+### Not seen, and how
+
+1. **Darkness.** Readings at night, and a hand over the sensor (someone
+   at the Mac), against Linux.
+2. **Other Macs** with the CT720 ("FireFish2", offset 0x1d from Linux):
+   untested; an unknown sensor name leaves the device out.
+3. **Automatic brightness** is not part of this. User land would need a
+   daemon that keeps `/dev/sensor/apple_als/0` open, reads it every second
+   or so, smooths it, maps lux to a level with hysteresis and an offset
+   the user's own changes move, and sets it through the frame buffer
+   accelerant (`BScreen::SetBrightness()`, what `screenmode -b` does),
+   which needs `apple_dcp` (off by default). The same daemon could read
+   `acpi_als` on x86 laptops: nothing in user land reads either today.
 
 ## The panel's backlight (display coprocessor)
 
@@ -1670,6 +1774,18 @@ layer registers unchanged.
   `shutdown -r` and the Mac comes back to Fedora by itself.
 - `run/nvme/` has the reference checksums (`sentinels*.txt`, `fedref.sh`):
   ranges outside the air/OS partition that must never change.
+- **A stall seen twice, natively (2026-12-02, full image of `apple-hwtest`
+  with the vm_page change #243):** `sync` never returned, and every read
+  that missed the cache waited too (`dd` of the raw disk, the syslog);
+  the kernel thread "apple_nvme scheduler 1" ran without pause (485 s of
+  CPU in 8 minutes), "apple_nvme notifier" waited, nothing more reached
+  the syslog. Once at the restart's `sync` two minutes after the first
+  boot of a new image, once at a `sync` a minute after a boot that
+  replayed the log; both times after a Media Kit recording to a file
+  that was then removed, the light sensor opened and closed before. Not
+  seen again in about 20 tries of the same sequence and of plain writes,
+  with and without the light sensor, after clean and unclean starts,
+  natively and as a guest. Only a power cycle ends it. Cause unknown.
 
 ## Setting it up
 

@@ -164,11 +164,11 @@ there is in [STATUS.md](STATUS.md).
 | Power management chip's registers (SPMI, nvmem cells) | `src/add-ons/kernel/drivers/common/apple/apple_spmi.cpp` |
 | Clock and power hooks of the kernel | `headers/private/kernel/arch/arm64/arch_platform_hooks.h`, `src/system/kernel/arch/arm64/arch_real_time_clock.cpp`, `arch_cpu.cpp` |
 | Panel size for the frame buffer (display scale) | `src/system/kernel/arch/arm64/arch_platform.cpp`, `src/add-ons/accelerants/framebuffer/` |
-| Built-in microphones: the always-on processor (AOP), its audio service and DMA | `src/add-ons/kernel/drivers/audio/apple_aop/` |
+| The always-on processor (AOP): a module shared by its services; the built-in microphones (its audio service and DMA) and the ambient light sensor | `src/add-ons/kernel/generic/apple_aop/` (`drivers/common/apple/apple_aop_module.h`); the drivers that publish them: `src/add-ons/kernel/drivers/audio/apple_aop/`, `.../drivers/sensor/apple_aop_als/` |
 | AFK rings and EPIC on RTKit endpoints | `src/add-ons/kernel/drivers/common/apple/apple_afk.cpp` |
 | Backlight of the built-in panel (display coprocessor, IOMFB; off by default) | `src/add-ons/kernel/drivers/graphics/apple_dcp/`, `headers/private/graphics/common/panel_control.h`, `src/add-ons/accelerants/framebuffer/panel.cpp`; DARTs adopted from the boot loader: `apple_dart.cpp` (`AdoptStream()`) |
 | Wi-Fi (BCM4378), Ethernet (BCM57762) | `src/add-ons/kernel/drivers/network/wlan/broadcomfmac/`, `.../ether/broadcom570x/` |
-| Wi-Fi and Bluetooth firmware from the Mac's EFI system partition | `src/bin/apple_firmware_import/` (host test: `test/run.sh`), `data/launch/system` |
+| Wi-Fi and Bluetooth firmware, the light sensor's calibration, from the Mac's EFI system partition | `src/bin/apple_firmware_import/` (host test: `test/run.sh`), `data/launch/system` |
 | Bluetooth (BCM4378's second function; not yet run) | `src/add-ons/kernel/drivers/bluetooth/pcie/bcm4377/` |
 | Serial port for user land, lab shell, lab network overlay | `src/add-ons/kernel/drivers/misc/debug_serial.cpp`, `tools/apple-silicon/` |
 | Image profiles (`minimum-apple`, `apple-airos`), QEMU check | `tools/apple-silicon/UserBuildConfig`, `tools/apple-silicon/qemu-image-test.sh`, `tools/airos/ci/UserBuildConfig` |
