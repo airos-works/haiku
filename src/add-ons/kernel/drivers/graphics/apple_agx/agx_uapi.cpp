@@ -785,6 +785,7 @@ AppleAGX::_Submit(AgxFile* file, drm_asahi_submit& args)
 		return EINVAL;
 	uint32 syncCount = args.in_sync_count + args.out_sync_count;
 	if (syncCount > MAX_SYNCS || args.in_sync_count > MAX_SYNCS
+		|| args.out_sync_count > MAX_SYNCS
 		|| args.cmdbuf_size == 0 || args.cmdbuf_size > MAX_CMDBUF_SIZE)
 		return EINVAL;
 	if (lookup_handle(file->queues, file->queue_count, args.queue_id) == NULL)
