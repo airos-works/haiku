@@ -1,7 +1,23 @@
 # Full density for programs that draw at the logical size
 
-Status: design, not implemented (October 2026). See `SCALING.md` for what
-fractional scaling does today.
+Status: design (October 2026); Option A's `BGLView` part is implemented
+(December 2026, see below). See `SCALING.md` for what fractional scaling does
+today.
+
+## Implemented: `BGL_DEVICE_PIXELS` (December 2026)
+
+libGL's `BGLView` (libglvnd `airos-1.7.0`, `include/HGL/opengl/GLView.h`) takes
+`BGL_DEVICE_PIXELS` (0x10000) in its options: on a scaled desktop the frame has
+the frame buffer pixels the view covers (counted as the direct present places
+the view), is drawn one to one with `B_DEVICE_PIXEL_BITMAP`, or presented into
+the screen without being enlarged; `BGLView::DrawableSize()` gives the program
+its size for `glViewport()`. Without the option, or with
+`HGL_NO_DEVICE_PIXELS`, nothing changes. GLTeapot uses it, finding
+`DrawableSize()` at run time so that it still runs with an older libGL. On the
+ThinkPad X12 Detachable (Iris Xe, 150 %) the teapot is sharp, at 993 frames a
+second uncapped with iris presenting straight into the screen (Mesa
+`airos-amdgpu`). SDL's high-DPI flag and the offscreen-view programs are still
+to do.
 
 ## The problem
 
