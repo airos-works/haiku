@@ -2649,7 +2649,9 @@ find_chip(bool report)
 		return false;
 
 	void* settings = load_driver_settings(DRIVER_NAME);
-	bool enabled = get_driver_boolean_parameter(settings, "enable", false,
+	// On by default since 2026-12-02: the M1 iMac's BCM4378 scans (LE,
+	// 28 devices found)
+	bool enabled = get_driver_boolean_parameter(settings, "enable", true,
 		true);
 	sTrace = get_driver_boolean_parameter(settings, "trace", false, true);
 	sFunctionReset = get_driver_boolean_parameter(settings, "function_reset",
@@ -2657,9 +2659,8 @@ find_chip(bool report)
 	unload_driver_settings(settings);
 
 	if (!enabled && report) {
-		INFO("BCM%04x Bluetooth at %u:%u:%u: this driver has not been run on "
-			"hardware yet and stays off unless \"enable true\" is in "
-			"kernel/drivers/" DRIVER_NAME "\n", sChip->id, sInfo.bus,
+		INFO("BCM%04x Bluetooth at %u:%u:%u: off (\"enable false\" in "
+			"kernel/drivers/" DRIVER_NAME ")\n", sChip->id, sInfo.bus,
 			sInfo.device, sInfo.function);
 	}
 	return enabled;

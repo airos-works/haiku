@@ -169,9 +169,9 @@ rule UserBuildConfigRulePreImage
 				: $(bluetoothSettings) : bcm4377 ;
 		}
 
-		# The I2C controllers' driver (apple_i2c, which no one has run on
-		# hardware yet: it does nothing without its settings file), and
-		# the tool that scans a bus, which only the full image has.
+		# The I2C controllers' driver (apple_i2c: on by default since
+		# 2026-12-02; the file only states it), and the tool that scans a
+		# bus, which only the full image has.
 		if $(APPLE_LAB_I2C) = 1 {
 			local i2cSettings = <apple-lab>apple_i2c.settings ;
 			SEARCH on $(i2cSettings)
@@ -184,10 +184,10 @@ rule UserBuildConfigRulePreImage
 			}
 		}
 
-		# The USB Type-C port controllers' driver (apple_cd321x; needs
-		# APPLE_LAB_I2C), and what the USB controllers do with its reports
-		# (the "xhci" settings): neither has been run on hardware, and
-		# neither does anything without its settings file.
+		# The USB Type-C port controllers' driver (apple_cd321x), and what
+		# the USB controllers do with its reports (the "xhci" settings):
+		# both on by default since 2026-12-02 (hot plug and USB 3 on the M1
+		# iMac); these lab files only add tracing or force an orientation.
 		if $(APPLE_LAB_TYPEC) = 1 {
 			local typecSettings = <apple-lab>apple_cd321x.settings ;
 			SEARCH on $(typecSettings)
@@ -195,10 +195,9 @@ rule UserBuildConfigRulePreImage
 			AddFilesToHaikuImage home config settings kernel drivers
 				: $(typecSettings) : apple_cd321x ;
 		}
-		# The headphone jack's driver (apple_audio; needs APPLE_LAB_I2C),
-		# which no one has run on hardware yet and which does nothing
-		# without its settings file. It needs the media server, which only
-		# the full image (@apple-airos) has. Never the speakers.
+		# The headphone jack's driver (apple_audio; on by default since
+		# 2026-12-02, the file adds tracing). It needs the media server,
+		# which only the full image (@apple-airos) has. Never the speakers.
 		if $(APPLE_LAB_AUDIO) = 1 {
 			local audioSettings = <apple-lab>apple_audio.settings ;
 			SEARCH on $(audioSettings)
