@@ -559,6 +559,10 @@ OverlayInode::WriteStat(const struct stat *stat, uint32 statMask)
 			if (!fIsDataModified)
 				SetDataModified();
 			_TrimBuffers();
+			// what was cut off the original is gone, also once the file
+			// grows again: that part reads as zeros now
+			if (fOriginalNodeLength > fStat.st_size)
+				fOriginalNodeLength = fStat.st_size;
 			sizeChanged = true;
 		}
 	}
@@ -657,6 +661,7 @@ OverlayInode::_Open(int openMode, void **_cookie)
 
 			notify_stat_changed(SuperVolume()->id, -1, fInodeNumber, B_STAT_SIZE);
 		}
+		fOriginalNodeLength = 0;
 	}
 
 	openMode &= ~(O_RDWR | O_WRONLY | O_TRUNC | O_CREAT);
@@ -672,22 +677,6 @@ OverlayInode::_Open(int openMode, void **_cookie)
 	if (result != B_OK) {
 		free(cookie);
 		return result;
-	}
-
-	if (fOriginalNodeLength < 0) {
-		struct stat stat;
-		if (fIsAttribute) {
-			result = fSuperVnode.ops->read_attr_stat(SuperVolume(),
-				&fSuperVnode, cookie->super_cookie, &stat);
-		} else {
-			result = fSuperVnode.ops->read_stat(SuperVolume(),
-				&fSuperVnode, &stat);
-		}
-
-		if (result != B_OK)
-			return result;
-
-		fOriginalNodeLength = stat.st_size;
 	}
 
 	return B_OK;
@@ -1443,6 +1432,8 @@ OverlayInode::_PopulateStat()
 
 		result = fSuperVnode.ops->read_attr_stat(SuperVolume(), &fSuperVnode,
 			cookie, &fStat);
+		if (result == B_OK)
+			fOriginalNodeLength = fStat.st_size;
 
 		if (fSuperVnode.ops->close_attr != NULL)
 			fSuperVnode.ops->close_attr(SuperVolume(), &fSuperVnode, cookie);
@@ -1458,7 +1449,12 @@ OverlayInode::_PopulateStat()
 	if (fSuperVnode.ops->read_stat == NULL)
 		return B_UNSUPPORTED;
 
-	return fSuperVnode.ops->read_stat(SuperVolume(), &fSuperVnode, &fStat);
+	status_t result = fSuperVnode.ops->read_stat(SuperVolume(), &fSuperVnode,
+		&fStat);
+	if (result == B_OK)
+		fOriginalNodeLength = fStat.st_size;
+
+	return result;
 }
 
 
