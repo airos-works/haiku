@@ -163,6 +163,7 @@ there is in [STATUS.md](STATUS.md).
 | Power management chip's registers (SPMI, nvmem cells) | `src/add-ons/kernel/drivers/common/apple/apple_spmi.cpp` |
 | Clock and power hooks of the kernel | `headers/private/kernel/arch/arm64/arch_platform_hooks.h`, `src/system/kernel/arch/arm64/arch_real_time_clock.cpp`, `arch_cpu.cpp` |
 | Panel size for the frame buffer (display scale) | `src/system/kernel/arch/arm64/arch_platform.cpp`, `src/add-ons/accelerants/framebuffer/` |
+| Backlight of the built-in panel (display coprocessor, IOMFB; off by default) | `src/add-ons/kernel/drivers/graphics/apple_dcp/`, `headers/private/graphics/common/panel_control.h`, `src/add-ons/accelerants/framebuffer/panel.cpp`; DARTs adopted from the boot loader: `apple_dart.cpp` (`AdoptStream()`) |
 | Wi-Fi (BCM4378), Ethernet (BCM57762) | `src/add-ons/kernel/drivers/network/wlan/broadcomfmac/`, `.../ether/broadcom570x/` |
 | Wi-Fi and Bluetooth firmware from the Mac's EFI system partition | `src/bin/apple_firmware_import/` (host test: `test/run.sh`), `data/launch/system` |
 | Bluetooth (BCM4378's second function; not yet run) | `src/add-ons/kernel/drivers/bluetooth/pcie/bcm4377/` |

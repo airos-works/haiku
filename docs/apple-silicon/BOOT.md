@@ -294,3 +294,54 @@ the lab `write_first_block` / `write_last_block` with the partition's blocks.
   a 32 bit bitmap.
 - The SMC lists a sensor in the device tree that this Mac does not have
   (`PMVR`): a missing key is normal.
+
+### The display coprocessor (DCP)
+
+- **The picture is the coprocessor's**, and m1n1 leaves it running: it
+  power cycles the panel, sets the mode and the boot frame buffer as layer
+  0 through the boot loader's own endpoint, then puts RTKit to "quiesced".
+  A driver wakes it from there (INIT, hello, the endpoint map) in 3 ms and
+  must put it back at restart (`apple_dcp`'s shutdown hook). It is never
+  reset and never put to RTKit's "sleep": nobody knows what that does to
+  the built-in panel's picture.
+- **Brightness is three fields of a swap**, not a register: a swap that
+  changes no layer (`swap_enabled` 0) and carries the backlight's DAC
+  value changes only the backlight. The display pipe's layer registers
+  (0x230050054 and 0x230051018) hold the boot frame buffer's device address
+  (0x13f4000) before the driver starts, after its start and after every
+  swap and "backlight off": read through the hypervisor.
+- **Both DARTs of the display are locked** by Apple's boot loader and
+  translate with its tables (the plan expected the display's to be only
+  translating). The tables lie in "no-map" memory, outside the kernel's
+  map of physical memory: `vm_memcpy_from_physical()` faults there, a
+  mapping of their own works. The coprocessor's stream 0 had 6 of 2048
+  first level entries in use, the display DART's "piodma" stream 4 one;
+  0xf0000000 to 0xfbffffff was free in both, and is where `apple_dcp` maps.
+- **The firmware brings its crash log and its oslog buffer** (at device
+  addresses 0xf00267000 and 0xf0025f000: the bits above 32 are not the
+  DART's) and asks for its syslog and I/O report buffers. Our addresses go
+  to it without those bits, as Linux sends them.
+- **The endpoint's shared memory message needs its flag** (4 in bits 4 to
+  7). m1n1's Python model leaves it out; the firmware then answers with a
+  message 0x140 and never says it is initialized.
+- **A call is sent with room for its output**, used or not: A374
+  (`vi_set_temperature_hint`) sent without its four bytes crashed the
+  firmware at once (its crash report arrived, the start stopped; a
+  restart brought everything back).
+- **D411 asks for register ranges 5 and 6** after the five of the node:
+  the power manager's bandwidth scratch and doorbell
+  (`apple,bw-scratch`/`-doorbell` name the index). Without them the
+  firmware logs "Couldn't map PMP Scratch registers" and runs with its
+  real-time bandwidth "DISABLED"; with them its log matches Linux' line for
+  line ("Using Legacy, scratch 23b738014", "Doorbell 23bc3c000, bit 2").
+- **The mode is already set**: `set_digital_out_mode` (colour 1, timing
+  2, the panel's only mode) returns 0x8000000b on this firmware, under
+  Linux too, and nothing changes.
+- **The level after a start is always 140 nits** (published as property
+  15 in nits times "Brightness_Scale", 65536), whatever air/OS had set
+  before the restart: Apple's boot loader or m1n1 sets it. The firmware
+  does not publish a new level after a swap. The app_server applies the
+  stored level once the driver is up.
+- **"Backlight off" costs what the dimmest level costs** (12.9 to 13.3 W for the
+  whole Mac against 13.2 W at 4 nits, 20 W at 140): Linux' "off" is no
+  different (12.4 W against 12.2 W at 2 nits).
