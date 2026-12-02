@@ -19,3 +19,4 @@ const char* const kFirstBootProcessingNeededFileName
 const char* const kWritableFilesDirectoryName = "writable-files";
 const char* const kPackageFileAttribute = "SYS:PACKAGE";
 const char* const kQueuedScriptsDirectoryName = "queued-scripts";
+const char* const kVerificationResultFileName = "verified-packages";
