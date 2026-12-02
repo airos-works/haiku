@@ -1,0 +1,32 @@
+SubDir HAIKU_TOP src add-ons kernel drivers graphics apple_agx ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers graphics ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+
+# A lab build that can make the GPU firmware crash on purpose ("crash_test
+# true" in the driver's settings): never in an image for anyone else.
+if $(APPLE_LAB_AGX_CRASH_TEST) = 1 {
+	SubDirC++Flags -DAGX_CRASH_TEST ;
+}
+
+# The GPU of Apple's M1 (AGX G13G, firmware 13.5): bring-up, no rendering
+# yet. Off unless its settings say "enable true" (docs/apple-silicon/LAB.md).
+KernelAddon apple_agx :
+	apple_agx.cpp
+	agx_initdata.cpp
+	agx_uat.cpp
+	apple_rtkit.cpp
+	apple_soc.cpp
+	fdt.c
+	fdt_ro.c
+	fdt_strerror.c
+	;
+
+SEARCH on [ FGristFiles apple_rtkit.cpp apple_soc.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel drivers common apple ] ;
+SEARCH on [ FGristFiles fdt.c fdt_ro.c fdt_strerror.c ]
+	= [ FDirName $(HAIKU_TOP) src libs libfdt ] ;

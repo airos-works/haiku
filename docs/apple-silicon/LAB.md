@@ -173,6 +173,7 @@ and so has none of this:
 | the Bluetooth stack outside the package and the `bcm4377` settings (`APPLE_LAB_BLUETOOTH`) | switches on a driver that has not been run on hardware |
 | the `apple_audio` settings (`APPLE_LAB_AUDIO`) | switches on a driver that has not been run on hardware |
 | the `apple_dcp` settings (`APPLE_LAB_DCP`) | switches on the panel's backlight driver, which talks to the coprocessor that shows the picture; nobody has looked at the panel while it runs |
+| the `apple_agx` settings and `agx_tool` (`APPLE_LAB_AGX`), the driver in the boot archive (`APPLE_BOOT_ARCHIVE_AGX`), a driver that can crash the firmware (`APPLE_LAB_AGX_CRASH_TEST`) | starts the GPU's firmware, which only a restart stops; the crash test on purpose |
 
 The lab's image files (`build/airos-apple-minimum.image`,
 `build-airos/airos-apple.image`, the stick, the SSD's partition) therefore never leave the lab, and nothing under `state/`
@@ -2018,6 +2019,183 @@ functions in D3. Each of them can be measured with `sleep_statistics`.
    event.
 4. **Hours asleep.** The longest sleep was 10 minutes.
 5. **The SoC's deep sleep** that Linux reaches (0 W at the plug): above.
+
+## The GPU
+
+`src/add-ons/kernel/drivers/graphics/apple_agx` drives the M1's GPU (AGX
+G13G) as far as the firmware's init: milestones 0 and 1 of
+`state/agx-gpu-plan.md`. **Nothing is rendered**: no buffer objects, no
+work queues, no Mesa. The design, the routes and what was found are in the
+plan; the not obvious things in BOOT.md ("The GPU").
+
+The OS never drives the GPU: a coprocessor (the "gfx ASC") runs Apple's
+RTKit firmware, which macOS 13.5 installed and Apple's boot loader loaded.
+The driver shares memory with it through the GPU's MMU (the UAT, 16 KiB
+pages, three levels) and rings doorbells through its mailbox:
+
+1. the "gfx" power domain, the ID registers, m1n1's init data blobs from
+   reserved memory, compared with the driver's own (the probe; nothing is
+   written);
+2. the coprocessor's CPU started; the handoff page: our magic in, the
+   firmware's back; TTB slot 0: a lower half of our own, the boot loader's
+   kernel half;
+3. the init data (a tree of some 70 structures: HwDataA, HwDataB, Globals,
+   the channels' rings, statistics) in the kernel half, from 0xffffffa000000000,
+   and the ten register ranges the firmware wants mapped for it, at the
+   addresses Linux uses;
+4. "Initialize" on the device control ring, RTKit started
+   (`BootStarted()`, interrupt-driven), endpoints 0x20 and 0x21, the init
+   message with the init data's address, the device control doorbell, a
+   kick;
+5. the firmware takes "Initialize" off the ring: it accepted the init
+   data. Then a cache flush (the Rust driver's `DestroyContext` of no
+   context) and m1n1's idle time stamp update, each waited for.
+
+Afterwards the driver's thread reads the firmware's channels (log,
+statistics, events, ktrace) on every mailbox interrupt and ten times a
+second. The firmware switches the GPU on and off by itself; a "kick"
+doorbell wakes it.
+
+It refuses any firmware but 13.5.0 (`apple,firmware-compat`), any GPU but
+a G13G with one cluster, and a second start in one boot (a driver loaded
+again: a firmware cannot be started twice). It never touches the frame
+buffer or the display coprocessor. A crashed firmware stays crashed until
+the Mac restarts; the driver then says so and does nothing more.
+
+Off unless `/boot/home/config/settings/kernel/drivers/apple_agx` says so:
+
+	enable true
+	start false            # only the probe: the firmware is not contacted
+	trace true             # every RTKit message, every GPU on/off, the I/O mappings
+	idle_timestamp false   # leave out m1n1's idle time stamp update
+	crash_test true        # only in a build with APPLE_LAB_AGX_CRASH_TEST = 1
+
+`/dev/graphics/apple_agx/0` reads as a report. `agx_tool` (the lab
+image's `~/config/non-packaged/bin`):
+
+	agx_tool                    # the report
+	agx_tool blobs <dir>        # m1n1's and the driver's blobs, for the host test
+	agx_tool kick [<n> [<ms>]]  # ring the kick doorbell
+	agx_tool dc flush|idle_ts   # one device control command, timed
+	agx_tool alloc <MiB> <s>    # the 16 KiB allocation stress test
+
+### The bring-up loop
+
+Every firmware start as a guest of m1n1's hypervisor first (a crashed
+firmware needs a restart, which the hypervisor makes hands-free). The
+driver can come from the boot archive, so that a new build needs no new
+image on the stick:
+
+	# build-hw/UserBuildConfig (before the include):
+	APPLE_LAB_AGX = 1 ;            # the settings and agx_tool in the image
+	APPLE_BOOT_ARCHIVE_AGX = 1 ;   # the driver and its settings in the archive
+	APPLE_LAB_AGX_SETTINGS = /mnt/HaikuWork/m1imac/state/agx/apple_agx.settings ;
+
+	jam -q -j20 airos-apple-boot-archive
+	LAB_BUILD=/mnt/HaikuWork/m1imac/build-hw tools/lab.sh run
+	tools/lab.sh log 'apple_agx|apple rtkit: apple_agx'
+	tools/lab.sh ash '/boot/home/config/non-packaged/bin/agx_tool'
+
+The image on the stick needs writing only when the tool changes or the
+image's own copy of the driver should be the one (`lab.sh stick
+build-hw/airos-apple-minimum.image`). `run/agx/` has the loop's scripts:
+`waitlog.sh` (waits for a new run's log line), `boots.sh <n> <file>`
+(n starts, one line each), `sentinels.sh` (the SSD's reference ranges, after
+every power cycle).
+
+Host test, no Mac (`test/run.sh`): the structures against m1n1's model,
+the soft float, the blobs from the Mac's real device tree and, with the
+blobs `agx_tool blobs` saved on the Mac (`state/agx/blobs`), against
+m1n1's field by field, the page tables walked by m1n1's own decoding:
+
+	PYTHON=/mnt/HaikuWork/m1imac/venv/bin/python \
+	src/add-ons/kernel/drivers/graphics/apple_agx/test/run.sh \
+		state/ref/fedora-7.2.12.dtb m1n1/proxyclient state/agx/blobs
+
+Pass, in the log (`trace true`):
+
+	apple_agx: GPU ID registers: 0x4021100 0x40a04 0x30808 0x40404 0x1320300 0x101311, core masks 0xbf 0x0
+	apple_agx: reserved memory: ttbs ...: 4 pages not the kernel's, 0 free ...
+	apple_agx: blobs: HwDataA: first mismatch at 68, 11 bytes differ (equal with base P-state 1 ...); HwDataB: ... 4056 ...; Globals: match (74644 bytes)
+	apple_agx: handoff: the firmware answered after 1006 us; TTB slot 0 set
+	apple_agx: initialized: RTKit up in 436 us, "Initialize" taken 418 us after the init message, 2382 us from the start
+	apple_agx: cache flush (DestroyContext, no context): No error, 60 us
+	apple_agx: idle time stamp update: No error, 30 us
+	apple_agx: GPU on, after ... ticks off
+	apple_agx: GPU off, after 50321 ticks on
+
+No "crashed", no "not started".
+
+**What was seen (2026-12-02, M1 iMac, firmware 13.5.0):**
+
+| | as a hypervisor guest | natively (from memory, `lab.sh native`) |
+| --- | --- | --- |
+| starts that reached "initialized" | 20 of 20 (`run/agx/boots-hv.txt`), each about 50 s from `lab.sh run` | 5 of 5 (`run/agx/natives.txt`; the report read through `mcp_server`), each about 65 s from `lab.sh native` |
+| handoff answered | 1005 to 1006 us | 1004 us |
+| RTKit up (hello to both power states "on") | 435 to 441 us | 427 us |
+| "Initialize" taken after the init message | 417 to 423 us | 411 us |
+| cache flush, idle time stamp update taken | 60 to 61 us, 30 to 31 us | 61 us, 30 us |
+| the GPU on, then off again by itself | 50200 to 50331 ticks of 24 MHz (2.1 ms) after the init | the same |
+
+- **Idle and kick.** After 10 minutes 25 s with nothing to do (the GPU off
+  for 625 s by the firmware's statistics), the firmware was alive: three
+  kicks woke the GPU three times (each on for 2.1 ms), a cache flush was
+  taken in 280 us, the idle time stamp update in 21 us; no crash, no
+  firmware log line. (The SMC's system power was 19.8 W with the GPU off;
+  what the GPU saves when off was not measured.)
+- **The 16 KiB memory scheme** (`agx_tool alloc 2048 600`: up to 2 GiB of
+  contiguous, 16 KiB aligned runs of 16 KiB to 8 MiB, a third of them freed
+  whenever 2 GiB are reached): as a guest 2632349 allocations in 10
+  minutes (1.37 TB in all), none failed, every one aligned and contiguous;
+  193 us mean (the kernel clears the pages), 2.45 ms at most, 7270
+  (0.28 %) of 1 ms or more, all of them runs of several MiB. Natively for
+  2 minutes: 548083 allocations, 192 us mean, 2.21 ms at most, 0.27 %
+  over 1 ms.
+- **A deliberate crash** (a build with `APPLE_LAB_AGX_CRASH_TEST = 1`,
+  `crash_test true`: the init data's HwDataB pointer at unmapped memory):
+  RTKit came up as always, and right after the init message and the
+  doorbells the firmware asked for its crash buffer a second time: `apple
+  rtkit: apple_agx: the firmware has crashed`, a crash report of nine
+  entries ("Cver", "Ctim", "Crg8", "Ccst", "CasC", "Cmbx", "Crtk",
+  "Ccdp", "Csta"); the device control ring was never taken. The driver
+  logged "not started: the firmware crashed while taking the init data"
+  and did nothing more. The rest of the system went on (Wi-Fi,
+  mcp_server); `lab.sh run` restarted it through `shutdown -r` and the next
+  start reached "initialized" 38 s after the command, hands-free.
+- **The full image** of the same tree with default settings (no
+  `apple_agx` file) on the SSD, started natively: the syslog says
+  `apple_agx: off`, no device is published, the loader's 16 reserved
+  ranges are out of RAM, and the desktop comes up as before; the SSD's 14
+  reference ranges hash as before.
+- What the probe found in the device tree and in m1n1's blobs, and the
+  reserved memory that was free: BOOT.md ("The GPU").
+
+### Not done, and how
+
+1. **The tracer.** The plan wanted m1n1's `hv/trace_agx.py` over a Fedora
+   boot as a reference of Linux' init, and over air/OS' to compare. Not
+   run: the init was accepted without it. It is the tool for milestone 2,
+   when work items need checking (`tools/lab.sh bundle --var
+   "chosen.asahi,efi-system-partition=<PARTUUID>"; tools/lab.sh boot -m
+   m1n1/proxyclient/hv/trace_agx.py`, as for the Type-C PHY).
+2. **The firmware log channel** delivered no message in any boot, idle or
+   kicked (the statistics channel did); Linux' log at its levels shows
+   none either. Something has to go wrong, or a work item run, for it to
+   speak.
+3. **No RX doorbell** (message 0x42 << 48 on endpoint 0x20) came in any
+   boot: the statistics were found by the thread's look ten times a
+   second. Whether the firmware rings only for events (work done, faults)
+   is for milestone 2.
+
+### Assumed, not verified
+
+1. The firmware's register ranges (`kT8103IOMappings`) are the Rust
+   driver's for the T8103; the log shows Linux' addresses one for one.
+2. Shared memory is ordinary cached memory for the CPU (as Linux has it:
+   `map_wc: false`); "private" objects are cached by the firmware, which
+   matters only once something is freed (never yet).
+3. The UAT's TLB is not invalidated after the first mappings: nothing was
+   mapped there before (all top entries were zero).
 
 ## The install on the internal SSD
 

@@ -410,6 +410,39 @@ dtb_has_fdt_string(const char* prop, int size, const char* pattern)
 
 bool dtb_get_reg(const void* fdt, int node, size_t idx, addr_range& range);
 
+/*!	The /reserved-memory nodes of an Apple Silicon Mac's tree, "no-map" or
+	not. U-Boot gives the memory of those without "no-map" to the EFI memory
+	map as boot services data, which becomes free memory for the kernel; but
+	they are not free: m1n1's init data for the GPU (hw-cal-a, hw-cal-b,
+	globals), the GPU's page tables, TTBs and handoff page, which its
+	firmware uses (uat-*), and Apple's device tree. Nothing on other
+	machines.
+*/
+void
+dtb_get_apple_reserved_memory(void (*callback)(uint64 start, uint64 size))
+{
+	if (sDtbTable == NULL
+		|| fdt_node_check_compatible(sDtbTable, 0, "apple,arm-platform") != 0)
+		return;
+	int parent = fdt_path_offset(sDtbTable, "/reserved-memory");
+	if (parent < 0)
+		return;
+	int node;
+	fdt_for_each_subnode(node, sDtbTable, parent) {
+		const char* status = (const char*)fdt_getprop(sDtbTable, node,
+			"status", NULL);
+		if (status != NULL && strcmp(status, "okay") != 0
+			&& strcmp(status, "ok") != 0)
+			continue;
+		addr_range range;
+		for (size_t i = 0; dtb_get_reg(sDtbTable, node, i, range); i++) {
+			if (range.size != 0)
+				callback(range.start, range.size);
+		}
+	}
+}
+
+
 // Beacon: firmware regions the kernel must never touch. U-Boot normally
 // carves these out of the EFI memory map itself, but the VisionFive 2 Lite
 // SDK U-Boot reports the OpenSBI region as EfiBootServicesData.

@@ -75,6 +75,14 @@ public:
 	*/
 			status_t			Boot();
 
+	/*!	The same for a coprocessor whose CPU the owner has started itself
+		(the GPU's, which sets up memory shared with the driver before RTKit
+		comes up): no "init" is sent, the firmware's hello is awaited, and
+		the main CPU's "on" goes with the answer to the endpoint list, as
+		m1n1 does it. Boot() as before for every other owner.
+	*/
+			status_t			BootStarted();
+
 	/*!	Starts an application endpoint of the firmware (32 to 63): from then
 		on it takes messages on it and sends its own, which go to the handler.
 	*/
@@ -127,6 +135,9 @@ public:
 									{ return fInterruptMessages; }
 
 			bool				HasCrashed() const { return fCrashed; }
+
+	//!	Every message received and sent into the syslog (off by default).
+			void				SetTrace(bool trace) { fTrace = trace; }
 
 	//!	Whether the firmware listed \a endpoint (known after Boot()).
 			bool				HasEndpoint(uint32 endpoint) const
@@ -198,6 +209,8 @@ private:
 			uint32				fLogEntries;
 			uint32				fLogEntrySize;
 			bool				fHaveCrashBuffer;
+			bool				fMainPowerAtMap;
+			bool				fTrace;
 };
 
 

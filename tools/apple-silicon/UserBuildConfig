@@ -215,6 +215,26 @@ rule UserBuildConfigRulePreImage
 			AddFilesToHaikuImage home config settings kernel drivers
 				: $(dcpSettings) : apple_dcp ;
 		}
+		# The GPU (apple_agx): off by default, as it starts a firmware that
+		# only a restart can stop; the tool shows what it did
+		# (docs/apple-silicon/LAB.md, "The GPU").
+		if $(APPLE_LAB_AGX) = 1 {
+			# a lab's own file (APPLE_LAB_AGX_SETTINGS, also the boot
+			# archive's: AppleBootImage), else the tree's
+			local agxSettings ;
+			if $(APPLE_LAB_AGX_SETTINGS) {
+				agxSettings = <apple-lab>$(APPLE_LAB_AGX_SETTINGS:BS) ;
+				SEARCH on $(agxSettings) = $(APPLE_LAB_AGX_SETTINGS:D) ;
+			} else {
+				agxSettings = <apple-lab>apple_agx.settings ;
+				SEARCH on $(agxSettings)
+					= [ FDirName $(HAIKU_TOP) tools apple-silicon ] ;
+			}
+			AddFilesToHaikuImage home config settings kernel drivers
+				: $(agxSettings) : apple_agx ;
+			AddFilesToHaikuImage home config non-packaged bin
+				: <bin>agx_tool ;
+		}
 		# The built-in microphones and the ambient light sensor through the
 		# always-on processor (apple_aop; on by default since 2026-12-02,
 		# the file adds tracing) and the driver test that records the

@@ -1,0 +1,2520 @@
+/*
+ * Copyright 2026, air/OS. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ *
+ * The GPU of Apple's M1 (AGX G13G), with the firmware macOS 13.5 installed:
+ * bring-up, milestones 0 and 1 of the lab's plan (state/agx-gpu-plan.md).
+ * Nothing is rendered yet.
+ *
+ * The OS never drives the GPU's registers: a coprocessor (the "gfx ASC")
+ * runs Apple's RTKit firmware, which schedules, powers and recovers the GPU
+ * by itself. The driver shares memory with it through the GPU's MMU (the
+ * UAT, agx_uat.h), whose kernel half the boot loader set up and the
+ * firmware already uses, and rings doorbells through the ASC's mailbox.
+ *
+ * The start, as the Asahi Linux driver does it (gpu.rs, mmu.rs, regs.rs,
+ * channel.rs of github.com/AsahiLinux/linux commit 201be96df565,
+ * "GPL-2.0-only OR MIT", used under the MIT license; Copyright The Asahi
+ * Linux Contributors, the notice is in agx_fw_13_5.h; m1n1's Python driver,
+ * proxyclient/m1n1/agx, MIT, for the second device control command):
+ *
+ *  1. the "gfx" power domain on, the coprocessor's CPU started;
+ *  2. the handoff page: our magic in, the firmware's magic back (it runs
+ *     and reads our memory); TTB slot 0: our lower half, the boot loader's
+ *     kernel half;
+ *  3. the init data built in the kernel half (agx_initdata.cpp) with its
+ *     channels, the registers the firmware wants mapped for it;
+ *  4. "Initialize" put on the device control channel, RTKit booted,
+ *     endpoints 0x20 and 0x21 started, the init message with the init
+ *     data's address, the device control doorbell, a kick;
+ *  5. the firmware takes the command off the ring (its read pointer
+ *     reaches ours): it accepted the init data.
+ *
+ * Off unless /boot/home/config/settings/kernel/drivers/apple_agx says
+ * "enable true"; "start false" stops after the read-only probe (the ID
+ * registers, the blobs compared with m1n1's). Refuses anything but a G13G
+ * with firmware 13.5.0. The frame buffer and the desktop are not touched.
+ * A crashed firmware stays crashed until the machine restarts: the driver
+ * then says so and does nothing more.
+ */
+
+
+#include "apple_agx.h"
+
+#include <new>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <Drivers.h>
+#include <KernelExport.h>
+#include <bus/FDT.h>
+#include <device_manager.h>
+#include <driver_settings.h>
+#include <kernel.h>
+#include <util/AutoLock.h>
+#include <vm/vm.h>
+#include <vm/vm_page.h>
+
+#include <graphics/apple_agx/apple_agx.h>
+
+extern "C" {
+#include <libfdt.h>
+}
+
+#include "apple_soc.h"
+
+
+#define TRACE_ALWAYS(x...)	dprintf("apple_agx: " x)
+
+#define APPLE_AGX_DRIVER_MODULE_NAME	"drivers/graphics/apple_agx/driver_v1"
+#define APPLE_AGX_DEVICE_MODULE_NAME	"drivers/graphics/apple_agx/device_v1"
+#define APPLE_AGX_SETTINGS				"apple_agx"
+#define APPLE_AGX_MARKER_AREA			"apple_agx firmware started"
+
+extern void* gFDT;
+
+
+namespace agx {
+
+
+// gpu.rs
+static const uint32 kEndpointFirmware = 0x20;
+static const uint32 kEndpointDoorbell = 0x21;
+static const uint64 kMessageInit = 0x81ULL << 48;
+static const uint64 kInitDataMask = (1ULL << 44) - 1;
+static const uint64 kMessageTxDoorbell = 0x83ULL << 48;
+static const uint64 kMessageFwCtl __attribute__((unused)) = 0x84ULL << 48;
+static const uint64 kMessageRxDoorbell = 0x42ULL << 48;
+static const uint64 kDoorbellKick = 0x10;
+static const uint64 kDoorbellDeviceControl = 0x11;
+
+static const uint64 kIovaPrivate = 0xffffffa000000000ULL;
+static const uint64 kIovaGpuRO = 0xffffffa600000000ULL;
+static const uint64 kIovaShared = 0xffffffa800000000ULL;
+static const uint64 kIovaSharedRO = 0xffffffaa00000000ULL;
+static const uint64 kIovaGpu = 0xffffffac00000000ULL;
+static const uint64 kIovaRTKit = 0xffffffae00000000ULL;
+static const uint64 kIovaRTKitEnd = 0xffffffae10000000ULL;
+static const uint64 kIovaMMIO = 0xffffffaf00000000ULL;
+static const uint64 kIovaMMIOEnd = 0xffffffb000000000ULL;
+
+// mmu.rs
+static const uint64 kPPLMagic = 0x4b1d000000000002ULL;
+
+// regs.rs
+static const uint32 kSGXFaultInfo __attribute__((unused)) = 0x17030;
+static const uint32 kSGXIdVersion = 0xd04000;
+static const uint32 kSGXCoreMask0 = 0xd01500;
+static const uint32 kSGXCoreMask1 = 0xd01514;
+static const uint32 kASCCPUControl = 0x44;
+static const uint32 kASCCPURun = 1 << 4;
+
+// channel sizes (gpu.rs, channel.rs)
+static const uint32 kPipes = 4;
+static const uint32 kTxRingSize = 0x100;
+static const uint32 kEventRingSize = 0x100;
+static const uint32 kKTraceRingSize = 0x200;
+static const uint32 kStatsRingSize = 0x100;
+
+
+struct Handoff {
+	uint64	magic_ap;
+	uint64	magic_fw;
+	uint8	lock_ap;
+	uint8	lock_fw;
+	uint16	__pad0;
+	uint32	turn;
+	uint32	cur_slot;
+	uint32	__pad1;
+	struct {
+		uint64	state;
+		uint64	address;
+		uint64	size;
+	} flush[AGX_UAT_NUM_CONTEXTS + 1];
+	uint8	unk2;
+	uint8	__pad2[7];
+	uint64	unk3;
+};
+static_assert(offsetof(Handoff, flush) == 0x20, "handoff");
+static_assert(offsetof(Handoff, unk2) == 0x638, "handoff");
+static_assert(offsetof(Handoff, unk3) == 0x640, "handoff");
+
+struct TTBSlot {
+	uint64	ttb0;
+	uint64	ttb1;
+};
+
+
+template<typename T>
+static inline T
+load(const T* address)
+{
+	return __atomic_load_n(address, __ATOMIC_ACQUIRE);
+}
+
+
+template<typename T, typename V>
+static inline void
+store(T* address, V value)
+{
+	__atomic_store_n(address, (T)value, __ATOMIC_RELEASE);
+}
+
+
+static inline void
+memory_sync()
+{
+	__asm__ __volatile__("dsb sy" ::: "memory");
+}
+
+
+static agx_u64
+gpu_pointer(uint64 address)
+{
+	agx_u64 pointer;
+	pointer.value = address;
+	return pointer;
+}
+
+
+//	#pragma mark - KernelUatMemory
+
+
+KernelUatMemory::KernelUatMemory()
+	:
+	fRegionArea(-1),
+	fRegion(NULL),
+	fRegionPhysical(0),
+	fRegionSize(0),
+	fPoolArea(-1),
+	fPool(NULL),
+	fPoolPhysical(0),
+	fPoolUsed(0),
+	fUsed(0)
+{
+}
+
+
+KernelUatMemory::~KernelUatMemory()
+{
+	if (fRegionArea >= 0)
+		delete_area(fRegionArea);
+	if (fPoolArea >= 0)
+		delete_area(fPoolArea);
+}
+
+
+status_t
+KernelUatMemory::Init(phys_addr_t region, size_t regionSize)
+{
+	void* address;
+	fRegionArea = map_physical_memory("apple_agx uat pagetables", region,
+		regionSize, B_ANY_KERNEL_ADDRESS | B_WRITE_BACK_MEMORY,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &address);
+	if (fRegionArea < 0)
+		return fRegionArea;
+	fRegion = (uint8*)address;
+	fRegionPhysical = region;
+	fRegionSize = regionSize;
+
+	virtual_address_restrictions virtualRestrictions = {};
+	virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
+	physical_address_restrictions physicalRestrictions = {};
+	physicalRestrictions.alignment = AGX_UAT_PAGE_SIZE;
+	fPoolArea = create_area_etc(B_SYSTEM_TEAM, "apple_agx uat tables",
+		kPoolPages * AGX_UAT_PAGE_SIZE, B_CONTIGUOUS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0, &virtualRestrictions,
+		&physicalRestrictions, &address);
+	if (fPoolArea < 0)
+		return fPoolArea;
+	fPool = (uint8*)address;
+	physical_entry entry;
+	status_t status = get_memory_map(fPool, B_PAGE_SIZE, &entry, 1);
+	if (status != B_OK)
+		return status;
+	fPoolPhysical = entry.address;
+	return B_OK;
+}
+
+
+uint64*
+KernelUatMemory::TablePage(phys_addr_t physical)
+{
+	if ((physical & AGX_UAT_PAGE_MASK) != 0)
+		return NULL;
+	if (physical >= fRegionPhysical
+		&& physical < fRegionPhysical + fRegionSize)
+		return (uint64*)(fRegion + (physical - fRegionPhysical));
+	if (physical >= fPoolPhysical
+		&& physical < fPoolPhysical + kPoolPages * AGX_UAT_PAGE_SIZE)
+		return (uint64*)(fPool + (physical - fPoolPhysical));
+	return NULL;
+}
+
+
+status_t
+KernelUatMemory::AllocateTable(phys_addr_t* _physical)
+{
+	for (uint32 i = 0; i < kPoolPages; i++) {
+		if ((fPoolUsed & (1u << i)) != 0)
+			continue;
+		fPoolUsed |= 1u << i;
+		fUsed++;
+		memset(fPool + i * AGX_UAT_PAGE_SIZE, 0, AGX_UAT_PAGE_SIZE);
+		*_physical = fPoolPhysical + i * AGX_UAT_PAGE_SIZE;
+		return B_OK;
+	}
+	return B_NO_MEMORY;
+}
+
+
+void
+KernelUatMemory::FreeTable(phys_addr_t physical)
+{
+	if (!OwnsTable(physical))
+		return;
+	fPoolUsed &= ~(1u << ((physical - fPoolPhysical) / AGX_UAT_PAGE_SIZE));
+	fUsed--;
+}
+
+
+bool
+KernelUatMemory::OwnsTable(phys_addr_t physical)
+{
+	if (physical < fPoolPhysical
+		|| physical >= fPoolPhysical + kPoolPages * AGX_UAT_PAGE_SIZE)
+		return false;
+	return (fPoolUsed & (1u << ((physical - fPoolPhysical)
+		/ AGX_UAT_PAGE_SIZE))) != 0;
+}
+
+
+void
+KernelUatMemory::Barrier()
+{
+	memory_sync();
+}
+
+
+//	#pragma mark - GpuHeap
+
+
+GpuHeap::GpuHeap()
+	:
+	fName("?"),
+	fTable(NULL),
+	fNext(0),
+	fEnd(0),
+	fProt(0),
+	fBlockSize(0),
+	fBlockCount(0),
+	fUsed(0),
+	fMapped(0)
+{
+}
+
+
+GpuHeap::~GpuHeap()
+{
+	// Only reached when the firmware never ran: the mappings go, then the
+	// memory.
+	for (uint32 i = 0; i < fBlockCount; i++) {
+		if (fTable != NULL)
+			fTable->Unmap(fBlocks[i].gpu_address, fBlocks[i].size);
+		delete_area(fBlocks[i].area);
+	}
+}
+
+
+void
+GpuHeap::Init(const char* name, UatPageTable* table, uint64 start,
+	uint64 end, uint64 prot, size_t blockSize)
+{
+	fName = name;
+	fTable = table;
+	fNext = start;
+	fEnd = end;
+	fProt = prot;
+	fBlockSize = blockSize;
+}
+
+
+status_t
+GpuHeap::Allocate(size_t size, void** _address, uint64* _gpuAddress,
+	size_t alignment)
+{
+	if (size == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0)
+		return B_BAD_VALUE;
+	Block* block = fBlockCount > 0 ? &fBlocks[fBlockCount - 1] : NULL;
+	size_t offset = block != NULL ? ROUNDUP(block->used, alignment) : 0;
+	if (block == NULL || offset + size > block->size) {
+		if (fBlockCount == kMaxBlocks)
+			return B_NO_MEMORY;
+		size_t blockSize = ROUNDUP(size > fBlockSize ? size : fBlockSize,
+			AGX_UAT_PAGE_SIZE);
+		if (fNext + blockSize > fEnd)
+			return B_NO_MEMORY;
+
+		void* address;
+		virtual_address_restrictions virtualRestrictions = {};
+		virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
+		physical_address_restrictions physicalRestrictions = {};
+		physicalRestrictions.alignment = AGX_UAT_PAGE_SIZE;
+		area_id area = create_area_etc(B_SYSTEM_TEAM, "apple_agx heap",
+			blockSize, B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+			0, 0, &virtualRestrictions, &physicalRestrictions, &address);
+		if (area < 0)
+			return area;
+		memset(address, 0, blockSize);
+		physical_entry entry;
+		status_t status = get_memory_map(address, B_PAGE_SIZE, &entry, 1);
+		if (status == B_OK)
+			status = fTable->Map(fNext, entry.address, blockSize, fProt);
+		if (status != B_OK) {
+			delete_area(area);
+			return status;
+		}
+		block = &fBlocks[fBlockCount++];
+		block->area = area;
+		block->address = (uint8*)address;
+		block->gpu_address = fNext;
+		block->size = blockSize;
+		block->used = 0;
+		// a guard page of nothing between blocks
+		fNext += blockSize + AGX_UAT_PAGE_SIZE;
+		fMapped += blockSize;
+		offset = 0;
+	}
+	*_address = block->address + offset;
+	*_gpuAddress = block->gpu_address + offset;
+	block->used = offset + size;
+	fUsed += size;
+	return B_OK;
+}
+
+
+//	#pragma mark - GpuRTKitMemory
+
+
+GpuRTKitMemory::GpuRTKitMemory()
+	:
+	fTable(NULL),
+	fNext(kIovaRTKit)
+{
+	memset(fMappings, 0, sizeof(fMappings));
+}
+
+
+void
+GpuRTKitMemory::Init(UatPageTable* table)
+{
+	fTable = table;
+}
+
+
+status_t
+GpuRTKitMemory::Map(phys_addr_t address, size_t size, uint64* _deviceAddress)
+{
+	size = ROUNDUP(size, AGX_UAT_PAGE_SIZE);
+	for (size_t i = 0; i < B_COUNT_OF(fMappings); i++) {
+		if (fMappings[i].size != 0)
+			continue;
+		if (fNext + size > kIovaRTKitEnd)
+			return B_NO_MEMORY;
+		status_t status = fTable->Map(fNext, address, size,
+			AGX_PROT_FW_SHARED_RW);
+		if (status != B_OK)
+			return status;
+		fMappings[i].address = address;
+		fMappings[i].device_address = fNext;
+		fMappings[i].size = size;
+		*_deviceAddress = fNext;
+		fNext += size + AGX_UAT_PAGE_SIZE;
+		return B_OK;
+	}
+	return B_NO_MEMORY;
+}
+
+
+void
+GpuRTKitMemory::Unmap(phys_addr_t address, size_t size)
+{
+	// RTKit gives its buffers back only when the coprocessor sleeps, which
+	// this driver never asks for: the firmware could still use them.
+	(void)address;
+	(void)size;
+}
+
+
+status_t
+GpuRTKitMemory::Lookup(uint64 deviceAddress, size_t size,
+	phys_addr_t* _address)
+{
+	// A buffer of the firmware's own, at an address of its part of the
+	// kernel half: the tables say where.
+	uint64 pte = fTable->Lookup(deviceAddress & ~AGX_UAT_PAGE_MASK);
+	if (pte == 0)
+		return B_ENTRY_NOT_FOUND;
+	*_address = UatPageTable::OutputAddress(pte, AGX_T8103_UAT_OAS)
+		+ (deviceAddress & AGX_UAT_PAGE_MASK);
+	(void)size;
+	return B_OK;
+}
+
+
+//	#pragma mark - AppleAGX
+
+
+struct TxChannel {
+	uint32*				read_ptr;
+	uint32*				write_ptr;
+	uint8*				ring;
+	uint32				count;
+	uint32				message_size;
+	uint32				wptr;
+	ChannelRing			raw;
+};
+
+struct RxChannel {
+	ChannelState*		state;		// one per sub-channel
+	uint8*				ring;
+	uint32				count;
+	uint32				message_size;
+	uint32				sub_channels;
+	uint32				rptr[AGX_FWLOG_LEVELS];
+	ChannelRing			raw;
+};
+
+
+class AppleAGX {
+public:
+								AppleAGX(int node);
+								~AppleAGX();
+
+			status_t			Init();
+			void				Uninit();
+
+			status_t			ReadStatus(char* buffer, size_t* _length,
+									off_t position);
+			status_t			Control(uint32 op, void* buffer,
+									size_t length);
+
+private:
+	static	status_t			_ThreadEntry(void* data);
+			void				_Run();
+
+			status_t			_ReadSettings();
+			status_t			_FindDevice();
+			status_t			_Probe();
+			status_t			_ReadIdRegisters();
+			status_t			_ReadM1n1Blobs();
+			void				_CheckReservedMemory();
+			void				_CompareBlobs();
+			status_t			_Start();
+			status_t			_InitUat();
+			status_t			_HandoffInit();
+			bool				_HandoffLock();
+			void				_HandoffUnlock();
+			status_t			_BuildInitData();
+			status_t			_MakeTx(TxChannel& channel, GpuHeap& ring,
+									uint32 count, uint32 messageSize,
+									bool fwctl);
+			status_t			_MakeRx(RxChannel& channel, uint32 count,
+									uint32 messageSize, uint32 subChannels);
+			status_t			_MapIO();
+			status_t			_SendDeviceControl(uint32 type,
+									const void* payload, size_t payloadSize,
+									bigtime_t* _latency);
+			status_t			_Doorbell(uint64 message);
+
+	static	void				_HandleMessage(void* cookie, uint32 endpoint,
+									uint64 message);
+			void				_PollChannels();
+			void				_PollEvents();
+			void				_PollFwLog();
+			void				_PollStats();
+			void				_PollKTrace();
+			void				_SamplePower();
+
+			int					fNode;
+			mutex				fLock;
+			thread_id			fThread;
+			volatile bool		fQuit;
+
+			// settings
+			bool				fStartFirmware;
+			bool				fTrace;
+			bool				fIdleTimestamp;
+			bool				fCrashTest;
+
+			// what the probe found
+			phys_addr_t			fASC;
+			phys_addr_t			fSGX;
+			phys_addr_t			fMailbox;
+			int32				fMailboxVector;
+			phys_addr_t			fRegions[6];
+			size_t				fRegionSizes[6];
+			uint32				fBlobSizes[3];
+			uint8*				fM1n1Blobs[3];
+			uint32				fFirmware[3];
+			GpuId				fId;
+			PowerConfig			fPower;
+			uint32				fCPUControlFound;
+			char				fProbeResult[160];
+			char				fReservedResult[512];
+			char				fBlobResult[512];
+
+			// the firmware
+			KernelUatMemory		fUatMemory;
+			UatPageTable*		fKernelTable;
+			UatPageTable*		fLowerTable;
+			area_id				fHandoffArea;
+			Handoff*			fHandoff;
+			area_id				fTTBSArea;
+			TTBSlot*			fTTBS;
+			area_id				fMarkerArea;
+			GpuHeap				fPrivate;
+			GpuHeap				fShared;
+			GpuHeap				fSharedRO;
+			GpuHeap				fGpu;
+			GpuHeap				fGpuRO;
+			GpuRTKitMemory		fRTKitMemory;
+			AppleRTKit			fRTKit;
+			bool				fRTKitUp;
+			area_id				fBufferManagerArea;
+			uint64				fNextMMIO;
+
+			InitData*			fInitData;
+			uint64				fInitDataGpu;
+			RuntimePointers*	fRuntimePointers;
+			HwDataA*			fHwDataA;
+			HwDataB*			fHwDataB;
+			Globals*			fGlobals;
+			FwStatus*			fFwStatus;
+
+			TxChannel			fDeviceControl;
+			TxChannel			fFwCtl;
+			TxChannel			fPipes[3][kPipes];
+			RxChannel			fEvents;
+			RxChannel			fFwLog;
+			RxChannel			fKTrace;
+			RxChannel			fStats;
+			RawFwLogPayloadMsg*	fFwLogPayload;
+			uint64				fFwLogPayloadGpu;
+
+			// what happened
+			enum {
+				STATE_OFF = 0,
+				STATE_PROBED,
+				STATE_HANDOFF,
+				STATE_INITIALIZED,
+				STATE_FAILED,
+				STATE_CRASHED,
+			}					fState;
+			char				fFailure[160];
+			bigtime_t			fStartTime;
+			bigtime_t			fHandoffTime;
+			bigtime_t			fRTKitTime;
+			bigtime_t			fInitializedTime;
+			uint32				fDeviceControlSent;
+			uint32				fDeviceControlTaken;
+			bigtime_t			fDeviceControlLatency[4];
+			uint32				fRxDoorbells;
+			uint32				fUnknownMessages;
+			uint32				fLogMessages[AGX_FWLOG_LEVELS];
+			uint32				fLogErrors;
+			uint32				fStatsMessages[16];
+			uint32				fEventMessages[16];
+			uint32				fKTraceMessages;
+			uint32				fKicks;
+			bigtime_t			fLastPowerOn;
+			bigtime_t			fLastPowerOff;
+			bool				fPoweredOn;
+			uint32				fPowerOnAfterKick;
+			bigtime_t			fLastKick;
+			uint32				fLastPwrStatus;
+			uint32				fPwrStatusChanges;
+			uint32				fLastGpuIdle;
+			uint32				fGpuIdleChanges;
+			uint32				fCrashes;
+};
+
+
+AppleAGX::AppleAGX(int node)
+	:
+	fNode(node),
+	fThread(-1),
+	fQuit(false),
+	fStartFirmware(true),
+	fTrace(false),
+	fIdleTimestamp(true),
+	fCrashTest(false),
+	fASC(0),
+	fSGX(0),
+	fMailbox(0),
+	fMailboxVector(-1),
+	fCPUControlFound(0),
+	fKernelTable(NULL),
+	fLowerTable(NULL),
+	fHandoffArea(-1),
+	fHandoff(NULL),
+	fTTBSArea(-1),
+	fTTBS(NULL),
+	fMarkerArea(-1),
+	fRTKit("apple_agx"),
+	fRTKitUp(false),
+	fBufferManagerArea(-1),
+	fNextMMIO(kIovaMMIO),
+	fInitData(NULL),
+	fInitDataGpu(0),
+	fRuntimePointers(NULL),
+	fHwDataA(NULL),
+	fHwDataB(NULL),
+	fGlobals(NULL),
+	fFwStatus(NULL),
+	fFwLogPayload(NULL),
+	fFwLogPayloadGpu(0),
+	fState(STATE_OFF),
+	fStartTime(0),
+	fHandoffTime(0),
+	fRTKitTime(0),
+	fInitializedTime(0),
+	fDeviceControlSent(0),
+	fDeviceControlTaken(0),
+	fRxDoorbells(0),
+	fUnknownMessages(0),
+	fLogErrors(0),
+	fKTraceMessages(0),
+	fKicks(0),
+	fLastPowerOn(0),
+	fLastPowerOff(0),
+	fPoweredOn(false),
+	fPowerOnAfterKick(0),
+	fLastKick(0),
+	fLastPwrStatus(0),
+	fPwrStatusChanges(0),
+	fLastGpuIdle(0),
+	fGpuIdleChanges(0),
+	fCrashes(0)
+{
+	mutex_init(&fLock, "apple_agx");
+	memset(fRegions, 0, sizeof(fRegions));
+	memset(fRegionSizes, 0, sizeof(fRegionSizes));
+	memset(fBlobSizes, 0, sizeof(fBlobSizes));
+	memset(fM1n1Blobs, 0, sizeof(fM1n1Blobs));
+	memset(fFirmware, 0, sizeof(fFirmware));
+	memset(&fId, 0, sizeof(fId));
+	strcpy(fProbeResult, "not probed");
+	fReservedResult[0] = '\0';
+	strcpy(fBlobResult, "not compared");
+	fFailure[0] = '\0';
+	memset(fDeviceControlLatency, 0, sizeof(fDeviceControlLatency));
+	memset(fLogMessages, 0, sizeof(fLogMessages));
+	memset(fStatsMessages, 0, sizeof(fStatsMessages));
+	memset(fEventMessages, 0, sizeof(fEventMessages));
+	memset(&fDeviceControl, 0, sizeof(fDeviceControl));
+	memset(&fFwCtl, 0, sizeof(fFwCtl));
+	memset(fPipes, 0, sizeof(fPipes));
+	memset(&fEvents, 0, sizeof(fEvents));
+	memset(&fFwLog, 0, sizeof(fFwLog));
+	memset(&fKTrace, 0, sizeof(fKTrace));
+	memset(&fStats, 0, sizeof(fStats));
+}
+
+
+AppleAGX::~AppleAGX()
+{
+	for (int i = 0; i < 3; i++)
+		free(fM1n1Blobs[i]);
+	if (fState == STATE_HANDOFF || fState == STATE_INITIALIZED
+		|| fState == STATE_CRASHED || fRTKitUp) {
+		// The firmware runs (or ran) and may read any of it: everything
+		// stays, the memory is leaked on purpose.
+		return;
+	}
+	delete fKernelTable;
+	delete fLowerTable;
+	if (fHandoffArea >= 0)
+		delete_area(fHandoffArea);
+	if (fTTBSArea >= 0)
+		delete_area(fTTBSArea);
+	mutex_destroy(&fLock);
+}
+
+
+status_t
+AppleAGX::_ReadSettings()
+{
+	void* settings = load_driver_settings(APPLE_AGX_SETTINGS);
+	bool enabled = get_driver_boolean_parameter(settings, "enable", false,
+		true);
+	fStartFirmware = get_driver_boolean_parameter(settings, "start", true,
+		true);
+	fTrace = get_driver_boolean_parameter(settings, "trace", false, true);
+	fIdleTimestamp = get_driver_boolean_parameter(settings, "idle_timestamp",
+		true, true);
+#ifdef AGX_CRASH_TEST
+	fCrashTest = get_driver_boolean_parameter(settings, "crash_test", false,
+		true);
+#endif
+	unload_driver_settings(settings);
+	if (!enabled) {
+		TRACE_ALWAYS("off (\"enable true\" in its settings switches it "
+			"on)\n");
+		return B_DEVICE_NOT_FOUND;
+	}
+	return B_OK;
+}
+
+
+static bool
+fdt_reg_of(int node, int index, phys_addr_t* _base, size_t* _size)
+{
+	return apple_fdt_node_reg(node, index, _base, _size);
+}
+
+
+status_t
+AppleAGX::_FindDevice()
+{
+	int length;
+	const fdt32_t* compat = (const fdt32_t*)fdt_getprop(gFDT, fNode,
+		"apple,firmware-compat", &length);
+	if (compat == NULL || length != 12) {
+		snprintf(fProbeResult, sizeof(fProbeResult),
+			"no apple,firmware-compat");
+		return B_NOT_SUPPORTED;
+	}
+	for (int i = 0; i < 3; i++)
+		fFirmware[i] = fdt32_to_cpu(compat[i]);
+	if (((fFirmware[0] << 16) | (fFirmware[1] << 8) | fFirmware[2])
+			!= AGX_FIRMWARE_13_5) {
+		snprintf(fProbeResult, sizeof(fProbeResult), "firmware %" B_PRIu32
+			".%" B_PRIu32 ".%" B_PRIu32 ": only 13.5.0 is known", fFirmware[0],
+			fFirmware[1], fFirmware[2]);
+		return B_NOT_SUPPORTED;
+	}
+
+	size_t size;
+	if (!fdt_reg_of(fNode, 0, &fASC, &size) || !fdt_reg_of(fNode, 1, &fSGX,
+			&size)) {
+		snprintf(fProbeResult, sizeof(fProbeResult), "no asc/sgx registers");
+		return B_BAD_DATA;
+	}
+
+	// the mailbox, and its "recv-not-empty" interrupt
+	const fdt32_t* mboxes = (const fdt32_t*)fdt_getprop(gFDT, fNode, "mboxes",
+		&length);
+	int mailbox = mboxes != NULL && length >= 4
+		? fdt_node_offset_by_phandle(gFDT, fdt32_to_cpu(mboxes[0])) : -1;
+	if (mailbox < 0 || !fdt_reg_of(mailbox, 0, &fMailbox, &size)) {
+		snprintf(fProbeResult, sizeof(fProbeResult), "no mailbox");
+		return B_BAD_DATA;
+	}
+	int index = fdt_stringlist_search(gFDT, mailbox, "interrupt-names",
+		"recv-not-empty");
+	const fdt32_t* interrupts = (const fdt32_t*)fdt_getprop(gFDT, mailbox,
+		"interrupts", &length);
+	if (index >= 0 && interrupts != NULL && length >= (index + 1) * 12
+		&& fdt32_to_cpu(interrupts[index * 3]) == 0)
+		fMailboxVector = 32 + fdt32_to_cpu(interrupts[index * 3 + 1]);
+
+	// reserved memory: ttbs, pagetables, handoff, hw-cal-a, hw-cal-b,
+	// globals (in the order the node names them)
+	static const char* kNames[6] = { "ttbs", "pagetables", "handoff",
+		"hw-cal-a", "hw-cal-b", "globals" };
+	int regionsLength;
+	const fdt32_t* regions = (const fdt32_t*)fdt_getprop(gFDT, fNode,
+		"memory-region", &regionsLength);
+	for (int i = 0; i < 6; i++) {
+		int nameIndex = fdt_stringlist_search(gFDT, fNode,
+			"memory-region-names", kNames[i]);
+		if (regions == NULL || nameIndex < 0
+			|| regionsLength < (nameIndex + 1) * 4) {
+			snprintf(fProbeResult, sizeof(fProbeResult),
+				"no reserved memory \"%s\"", kNames[i]);
+			return B_BAD_DATA;
+		}
+		int region = fdt_node_offset_by_phandle(gFDT,
+			fdt32_to_cpu(regions[nameIndex]));
+		const fdt32_t* reg = region >= 0 ? (const fdt32_t*)fdt_getprop(gFDT,
+			region, "reg", &length) : NULL;
+		if (reg == NULL || length != 16) {
+			snprintf(fProbeResult, sizeof(fProbeResult),
+				"reserved memory \"%s\" has no reg", kNames[i]);
+			return B_BAD_DATA;
+		}
+		fRegions[i] = ((uint64)fdt32_to_cpu(reg[0]) << 32)
+			| fdt32_to_cpu(reg[1]);
+		fRegionSizes[i] = ((uint64)fdt32_to_cpu(reg[2]) << 32)
+			| fdt32_to_cpu(reg[3]);
+	}
+
+	static const char* kSizes[3] = { "debug,hw-cal-a-size",
+		"debug,hw-cal-b-size", "debug,globals-size" };
+	for (int i = 0; i < 3; i++) {
+		const fdt32_t* value = (const fdt32_t*)fdt_getprop(gFDT, fNode,
+			kSizes[i], &length);
+		fBlobSizes[i] = value != NULL && length == 4
+			? fdt32_to_cpu(*value) : 0;
+	}
+
+	char error[128];
+	status_t status = read_power_config(gFDT, fNode, fPower, error,
+		sizeof(error));
+	if (status != B_OK) {
+		snprintf(fProbeResult, sizeof(fProbeResult), "power configuration: "
+			"%s", error);
+		return status;
+	}
+	return B_OK;
+}
+
+
+status_t
+AppleAGX::_ReadIdRegisters()
+{
+	void* address;
+	area_id area = map_physical_memory("apple_agx sgx id", fSGX + 0xd00000,
+		0x8000, B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA, &address);
+	if (area < 0)
+		return area;
+	volatile uint8* sgx = (volatile uint8*)address - 0xd00000;
+	fId.id_version = *(volatile uint32*)(sgx + kSGXIdVersion);
+	fId.id_unk08 = *(volatile uint32*)(sgx + kSGXIdVersion + 0x8);
+	fId.id_counts_1 = *(volatile uint32*)(sgx + kSGXIdVersion + 0x10);
+	fId.id_counts_2 = *(volatile uint32*)(sgx + kSGXIdVersion + 0x14);
+	fId.id_unk18 = *(volatile uint32*)(sgx + kSGXIdVersion + 0x18);
+	fId.id_clusters = *(volatile uint32*)(sgx + kSGXIdVersion + 0x1c);
+	fId.core_mask_0 = *(volatile uint32*)(sgx + kSGXCoreMask0);
+	fId.core_mask_1 = *(volatile uint32*)(sgx + kSGXCoreMask1);
+	delete_area(area);
+
+	TRACE_ALWAYS("GPU ID registers: %#" B_PRIx32 " %#" B_PRIx32 " %#"
+		B_PRIx32 " %#" B_PRIx32 " %#" B_PRIx32 " %#" B_PRIx32 ", core masks %#"
+		B_PRIx32 " %#" B_PRIx32 "\n", fId.id_version, fId.id_unk08,
+		fId.id_counts_1, fId.id_counts_2, fId.id_unk18, fId.id_clusters,
+		fId.core_mask_0, fId.core_mask_1);
+
+	char error[128];
+	status_t status = decode_gpu_id(fId, error, sizeof(error));
+	if (status != B_OK) {
+		snprintf(fProbeResult, sizeof(fProbeResult), "%s", error);
+		return status;
+	}
+	return B_OK;
+}
+
+
+status_t
+AppleAGX::_ReadM1n1Blobs()
+{
+	// regions 3, 4, 5: hw-cal-a, hw-cal-b, globals
+	for (int i = 0; i < 3; i++) {
+		phys_addr_t base = fRegions[3 + i];
+		size_t size = fRegionSizes[3 + i];
+		if (fBlobSizes[i] == 0 || fBlobSizes[i] > size)
+			continue;
+		void* address;
+		area_id area = map_physical_memory("apple_agx m1n1 blob",
+			ROUNDDOWN(base, B_PAGE_SIZE), ROUNDUP(size, B_PAGE_SIZE),
+			B_ANY_KERNEL_ADDRESS | B_WRITE_BACK_MEMORY, B_KERNEL_READ_AREA,
+			&address);
+		if (area < 0)
+			return area;
+		fM1n1Blobs[i] = (uint8*)malloc(fBlobSizes[i]);
+		if (fM1n1Blobs[i] != NULL) {
+			memcpy(fM1n1Blobs[i], (uint8*)address + (base & (B_PAGE_SIZE - 1)),
+				fBlobSizes[i]);
+		}
+		delete_area(area);
+	}
+	return B_OK;
+}
+
+
+void
+AppleAGX::_CheckReservedMemory()
+{
+	static const char* kNames[6] = { "ttbs", "pagetables", "handoff",
+		"hw-cal-a", "hw-cal-b", "globals" };
+	size_t length = 0;
+	fReservedResult[0] = '\0';
+	for (int i = 0; i < 6; i++) {
+		uint32 unmanaged = 0, free = 0, used = 0;
+		for (phys_addr_t page = ROUNDDOWN(fRegions[i], B_PAGE_SIZE);
+				page < fRegions[i] + fRegionSizes[i]; page += B_PAGE_SIZE) {
+			vm_page* vmPage = vm_lookup_page(page / B_PAGE_SIZE);
+			if (vmPage == NULL)
+				unmanaged++;
+			else if (vmPage->State() == PAGE_STATE_FREE
+				|| vmPage->State() == PAGE_STATE_CLEAR)
+				free++;
+			else
+				used++;
+		}
+		length += snprintf(fReservedResult + length,
+			sizeof(fReservedResult) - length, "%s%s %#" B_PRIxPHYSADDR
+			"+%#" B_PRIxSIZE ": %" B_PRIu32 " pages not the kernel's, %"
+			B_PRIu32 " free, %" B_PRIu32 " in use", i > 0 ? "; " : "",
+			kNames[i], fRegions[i], fRegionSizes[i], unmanaged, free, used);
+		if (length >= sizeof(fReservedResult))
+			break;
+	}
+	TRACE_ALWAYS("reserved memory: %s\n", fReservedResult);
+}
+
+
+static void
+first_difference(const uint8* a, const uint8* b, size_t size,
+	ssize_t* _first, uint32* _count)
+{
+	*_first = -1;
+	*_count = 0;
+	for (size_t i = 0; i < size; i++) {
+		if (a[i] != b[i]) {
+			if (*_first < 0)
+				*_first = i;
+			(*_count)++;
+		}
+	}
+}
+
+
+void
+AppleAGX::_CompareBlobs()
+{
+	// ours, with the device tree's base P-state (as Linux), compared with
+	// m1n1's; then with every other base P-state, to see whether m1n1's
+	// differs from ours in that alone
+	HwDataA* a = (HwDataA*)malloc(sizeof(HwDataA));
+	HwDataB* b = (HwDataB*)malloc(sizeof(HwDataB));
+	Globals* g = (Globals*)malloc(sizeof(Globals));
+	if (a == NULL || b == NULL || g == NULL) {
+		free(a);
+		free(b);
+		free(g);
+		return;
+	}
+	const size_t sizes[3] = { sizeof(HwDataA), sizeof(HwDataB),
+		sizeof(Globals) };
+	const void* ours[3] = { a, b, g };
+	static const char* kNames[3] = { "HwDataA", "HwDataB", "Globals" };
+
+	build_hwdata_a(*a, fPower, fId);
+	build_hwdata_b(*b, fPower, fId, fRegions[0]);
+	build_globals(*g, fPower);
+
+	size_t length = 0;
+	for (int i = 0; i < 3; i++) {
+		const char* separator = i > 0 ? "; " : "";
+		if (fM1n1Blobs[i] == NULL) {
+			length += snprintf(fBlobResult + length,
+				sizeof(fBlobResult) - length, "%s%s: m1n1 left none",
+				separator, kNames[i]);
+			continue;
+		}
+		if (fBlobSizes[i] != sizes[i]) {
+			length += snprintf(fBlobResult + length,
+				sizeof(fBlobResult) - length, "%s%s: m1n1's has %" B_PRIu32
+				" bytes, ours %" B_PRIuSIZE, separator, kNames[i],
+				fBlobSizes[i], sizes[i]);
+			continue;
+		}
+		ssize_t first;
+		uint32 count;
+		first_difference((const uint8*)ours[i], fM1n1Blobs[i], sizes[i],
+			&first, &count);
+		if (first < 0) {
+			length += snprintf(fBlobResult + length,
+				sizeof(fBlobResult) - length, "%s%s: match (%" B_PRIuSIZE
+				" bytes)", separator, kNames[i], sizes[i]);
+			continue;
+		}
+		length += snprintf(fBlobResult + length, sizeof(fBlobResult) - length,
+			"%s%s: first mismatch at %" B_PRIdSSIZE ", %" B_PRIu32 " bytes "
+			"differ", separator, kNames[i], first, count);
+		if (i == 2)
+			continue;
+		// the same with m1n1's choice of base P-state?
+		PowerConfig other = fPower;
+		for (uint32 base = 1; base < fPower.perf_max_pstate; base++) {
+			if (base == fPower.perf_base_pstate)
+				continue;
+			other.perf_base_pstate = base;
+			if (i == 0)
+				build_hwdata_a(*a, other, fId);
+			else
+				build_hwdata_b(*b, other, fId, fRegions[0]);
+			first_difference((const uint8*)ours[i], fM1n1Blobs[i], sizes[i],
+				&first, &count);
+			if (first < 0) {
+				length += snprintf(fBlobResult + length,
+					sizeof(fBlobResult) - length, " (equal with base P-state "
+					"%" B_PRIu32 " where the device tree has %" B_PRIu32 ")",
+					base, fPower.perf_base_pstate);
+				break;
+			}
+		}
+		if (i == 0)
+			build_hwdata_a(*a, fPower, fId);
+		else
+			build_hwdata_b(*b, fPower, fId, fRegions[0]);
+	}
+	TRACE_ALWAYS("blobs: %s\n", fBlobResult);
+	free(a);
+	free(b);
+	free(g);
+}
+
+
+status_t
+AppleAGX::_Probe()
+{
+	status_t status = _FindDevice();
+	if (status != B_OK)
+		return status;
+
+	status = apple_pmgr_power_on(fNode, "apple_agx");
+	if (status != B_OK) {
+		snprintf(fProbeResult, sizeof(fProbeResult), "power domain: %s",
+			strerror(status));
+		return status;
+	}
+
+	status = _ReadIdRegisters();
+	if (status != B_OK)
+		return status;
+
+	// the coprocessor's CPU as the boot loaders left it
+	void* address;
+	area_id area = map_physical_memory("apple_agx asc", fASC, B_PAGE_SIZE,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA, &address);
+	if (area >= 0) {
+		fCPUControlFound = ((volatile uint32*)address)[kASCCPUControl / 4];
+		delete_area(area);
+	}
+
+	_ReadM1n1Blobs();
+	_CheckReservedMemory();
+	_CompareBlobs();
+
+	snprintf(fProbeResult, sizeof(fProbeResult), "G%" B_PRIu32 "%c rev %#"
+		B_PRIx32 ", %" B_PRIu32 " cluster, %" B_PRIu32 " cores (mask %#"
+		B_PRIx32 ", %" B_PRIu32 " active), %" B_PRIu32 " GPs; firmware %"
+		B_PRIu32 ".%" B_PRIu32 ".%" B_PRIu32 "; ASC CPU control %#" B_PRIx32,
+		fId.gpu_gen, fId.gpu_variant, (fId.id_version >> 8) & 0xff,
+		fId.num_clusters, fId.num_cores, fId.core_mask, fId.total_active_cores,
+		fId.num_gps, fFirmware[0], fFirmware[1], fFirmware[2],
+		fCPUControlFound);
+	TRACE_ALWAYS("%s\n", fProbeResult);
+	TRACE_ALWAYS("power: %" B_PRIu32 " P-states up to %" B_PRIu32 " MHz and %"
+		B_PRIu32 " mW, base P-state %" B_PRIu32 ", leakage %#" B_PRIx32 "/%#"
+		B_PRIx32 "\n", fPower.perf_state_count, fPower.max_freq_mhz,
+		fPower.max_power_mw, fPower.perf_base_pstate,
+		fPower.core_leak_coef.Bits(), fPower.sram_leak_coef.Bits());
+	fState = STATE_PROBED;
+	return B_OK;
+}
+
+
+//	#pragma mark - UAT, handoff
+
+
+status_t
+AppleAGX::_InitUat()
+{
+	status_t status = fUatMemory.Init(fRegions[1], fRegionSizes[1]);
+	if (status != B_OK)
+		return status;
+
+	void* address;
+	fHandoffArea = map_physical_memory("apple_agx handoff", fRegions[2],
+		ROUNDUP(fRegionSizes[2], B_PAGE_SIZE),
+		B_ANY_KERNEL_ADDRESS | B_WRITE_BACK_MEMORY,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &address);
+	if (fHandoffArea < 0)
+		return fHandoffArea;
+	fHandoff = (Handoff*)address;
+	fTTBSArea = map_physical_memory("apple_agx ttbs", fRegions[0],
+		ROUNDUP(fRegionSizes[0], B_PAGE_SIZE),
+		B_ANY_KERNEL_ADDRESS | B_WRITE_BACK_MEMORY,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &address);
+	if (fTTBSArea < 0)
+		return fTTBSArea;
+	fTTBS = (TTBSlot*)address;
+
+	// what the boot loaders left: the kernel half's top table and slot 0
+	uint64* top = fUatMemory.TablePage(fRegions[1]);
+	char entries[160];
+	size_t length = 0;
+	for (int i = 0; i < 8; i++) {
+		length += snprintf(entries + length, sizeof(entries) - length, " %#"
+			B_PRIx64, top[i]);
+		if (length >= sizeof(entries))
+			break;
+	}
+	TRACE_ALWAYS("UAT: kernel half's top table at %#" B_PRIxPHYSADDR
+		":%s; slot 0 %#" B_PRIx64 "/%#" B_PRIx64 "; handoff magic %#" B_PRIx64
+		"/%#" B_PRIx64 "\n", fRegions[1], entries, fTTBS[0].ttb0,
+		fTTBS[0].ttb1, fHandoff->magic_ap, fHandoff->magic_fw);
+	if ((top[2] & 3) == 3
+		&& fUatMemory.TablePage(UatPageTable::OutputAddress(top[2],
+			AGX_T8103_UAT_OAS)) == NULL) {
+		// a table of our range we cannot reach
+		snprintf(fFailure, sizeof(fFailure), "the kernel half's entry 2 "
+			"(%#" B_PRIx64 ") points outside the pagetables region", top[2]);
+		return B_BAD_DATA;
+	}
+
+	fKernelTable = new(std::nothrow) UatPageTable(fUatMemory, fRegions[1],
+		false, AGX_IOVA_KERN_BASE, AGX_IOVA_KERN_TOP, AGX_T8103_UAT_OAS);
+	phys_addr_t lowerTTB;
+	if (fKernelTable == NULL || fUatMemory.AllocateTable(&lowerTTB) != B_OK)
+		return B_NO_MEMORY;
+	fLowerTable = new(std::nothrow) UatPageTable(fUatMemory, lowerTTB, true,
+		AGX_UAT_PAGE_SIZE, AGX_IOVA_USER_TOP, AGX_T8103_UAT_OAS);
+	if (fLowerTable == NULL)
+		return B_NO_MEMORY;
+
+	fPrivate.Init("private", fKernelTable, kIovaPrivate, kIovaGpuRO,
+		AGX_PROT_FW_PRIV_RW, 1024 * 1024);
+	fGpuRO.Init("gpu-ro", fKernelTable, kIovaGpuRO, kIovaShared,
+		AGX_PROT_GPU_RO_FW_PRIV_RW, 1024 * 1024);
+	fShared.Init("shared", fKernelTable, kIovaShared, kIovaSharedRO,
+		AGX_PROT_FW_SHARED_RW, 1024 * 1024);
+	fSharedRO.Init("shared-ro", fKernelTable, kIovaSharedRO, kIovaGpu,
+		AGX_PROT_FW_SHARED_RO, 64 * 1024);
+	fGpu.Init("gpu", fKernelTable, kIovaGpu, kIovaRTKit,
+		AGX_PROT_GPU_FW_SHARED_RW, 64 * 1024);
+	fRTKitMemory.Init(fKernelTable);
+	return B_OK;
+}
+
+
+bool
+AppleAGX::_HandoffLock()
+{
+	// Dekker's algorithm with the firmware (mmu.rs, Handoff::lock()); the
+	// firmware holds it for microseconds, a second is a firmware that hangs
+	bigtime_t start = system_time();
+	store(&fHandoff->lock_ap, 1);
+	memory_sync();
+	while (load(&fHandoff->lock_fw) != 0) {
+		if (load(&fHandoff->turn) != 0) {
+			store(&fHandoff->lock_ap, 0);
+			while (load(&fHandoff->turn) != 0) {
+				if (system_time() - start > 1000000)
+					return false;
+			}
+			store(&fHandoff->lock_ap, 1);
+			memory_sync();
+		}
+		if (system_time() - start > 1000000) {
+			store(&fHandoff->lock_ap, 0);
+			return false;
+		}
+	}
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	return true;
+}
+
+
+void
+AppleAGX::_HandoffUnlock()
+{
+	store(&fHandoff->turn, (uint32)1);
+	store(&fHandoff->lock_ap, (uint8)0);
+}
+
+
+status_t
+AppleAGX::_HandoffInit()
+{
+	store(&fHandoff->magic_ap, kPPLMagic);
+	store(&fHandoff->cur_slot, (uint32)0);
+	store(&fHandoff->unk3, (uint64)0);
+	memory_sync();
+
+	bigtime_t start = system_time();
+	if (!_HandoffLock()) {
+		snprintf(fFailure, sizeof(fFailure), "handoff: its lock is held "
+			"(lock_fw %u, turn %" B_PRIu32 ")", fHandoff->lock_fw,
+			fHandoff->turn);
+		return B_TIMED_OUT;
+	}
+	while (system_time() - start < 1000000) {
+		if (load(&fHandoff->magic_fw) == kPPLMagic)
+			break;
+		_HandoffUnlock();
+		snooze(1000);
+		if (!_HandoffLock()) {
+			snprintf(fFailure, sizeof(fFailure), "handoff: the firmware "
+				"holds its lock");
+			return B_TIMED_OUT;
+		}
+	}
+	uint64 magic = load(&fHandoff->magic_fw);
+	_HandoffUnlock();
+	if (magic != kPPLMagic) {
+		snprintf(fFailure, sizeof(fFailure), "handoff: the firmware did not "
+			"answer in 1 s (its magic %#" B_PRIx64 ")", magic);
+		return B_TIMED_OUT;
+	}
+	fHandoffTime = system_time() - start;
+
+	for (uint32 i = 0; i <= AGX_UAT_NUM_CONTEXTS; i++) {
+		store(&fHandoff->flush[i].state, (uint64)0);
+		store(&fHandoff->flush[i].address, (uint64)0);
+		store(&fHandoff->flush[i].size, (uint64)0);
+	}
+	memory_sync();
+
+	// TTB slot 0: our lower half, the boot loader's kernel half; the others
+	// empty
+	if (!_HandoffLock()) {
+		snprintf(fFailure, sizeof(fFailure), "handoff: the firmware holds "
+			"its lock");
+		return B_TIMED_OUT;
+	}
+	store(&fTTBS[0].ttb0, fLowerTable->TTB() | AGX_TTBR_VALID);
+	store(&fTTBS[0].ttb1, (uint64)fRegions[1] | AGX_TTBR_VALID);
+	for (uint32 i = 1; i < AGX_UAT_NUM_CONTEXTS; i++) {
+		store(&fTTBS[i].ttb0, (uint64)0);
+		store(&fTTBS[i].ttb1, (uint64)0);
+	}
+	memory_sync();
+	_HandoffUnlock();
+	return B_OK;
+}
+
+
+//	#pragma mark - init data, channels
+
+
+status_t
+AppleAGX::_MakeTx(TxChannel& channel, GpuHeap& ringHeap, uint32 count,
+	uint32 messageSize, bool fwctl)
+{
+	void* state;
+	uint64 stateGpu;
+	status_t status = fShared.Allocate(fwctl ? sizeof(FwCtlChannelState)
+		: sizeof(ChannelState), &state, &stateGpu);
+	if (status != B_OK)
+		return status;
+	void* ring;
+	uint64 ringGpu;
+	status = ringHeap.Allocate(count * messageSize, &ring, &ringGpu);
+	if (status != B_OK)
+		return status;
+	if (fwctl) {
+		FwCtlChannelState* s = (FwCtlChannelState*)state;
+		channel.read_ptr = &s->read_ptr;
+		channel.write_ptr = &s->write_ptr;
+	} else {
+		ChannelState* s = (ChannelState*)state;
+		channel.read_ptr = &s->read_ptr;
+		channel.write_ptr = &s->write_ptr;
+	}
+	channel.ring = (uint8*)ring;
+	channel.count = count;
+	channel.message_size = messageSize;
+	channel.wptr = 0;
+	channel.raw.state = gpu_pointer(stateGpu);
+	channel.raw.ring = gpu_pointer(ringGpu);
+	return B_OK;
+}
+
+
+status_t
+AppleAGX::_MakeRx(RxChannel& channel, uint32 count, uint32 messageSize,
+	uint32 subChannels)
+{
+	void* state;
+	uint64 stateGpu;
+	status_t status = fShared.Allocate(subChannels * sizeof(ChannelState),
+		&state, &stateGpu);
+	if (status != B_OK)
+		return status;
+	void* ring;
+	uint64 ringGpu;
+	status = fShared.Allocate(subChannels * count * messageSize, &ring,
+		&ringGpu);
+	if (status != B_OK)
+		return status;
+	channel.state = (ChannelState*)state;
+	channel.ring = (uint8*)ring;
+	channel.count = count;
+	channel.message_size = messageSize;
+	channel.sub_channels = subChannels;
+	channel.raw.state = gpu_pointer(stateGpu);
+	channel.raw.ring = gpu_pointer(ringGpu);
+	return B_OK;
+}
+
+
+status_t
+AppleAGX::_BuildInitData()
+{
+#define ALLOCATE(heap, type, pointer, gpu) \
+	do { \
+		void* _address; \
+		status_t _status = (heap).Allocate(sizeof(type), &_address, &(gpu)); \
+		if (_status != B_OK) \
+			return _status; \
+		pointer = (type*)_address; \
+	} while (false)
+#define ALLOCATE_ARRAY(heap, size, gpu) \
+	do { \
+		void* _address; \
+		status_t _status = (heap).Allocate((size), &_address, &(gpu)); \
+		if (_status != B_OK) \
+			return _status; \
+	} while (false)
+
+	uint64 hwdataA, hwdataB, globals, fwStatus, runtimePointers;
+	ALLOCATE(fPrivate, HwDataA, fHwDataA, hwdataA);
+	ALLOCATE(fPrivate, HwDataB, fHwDataB, hwdataB);
+	build_hwdata_a(*fHwDataA, fPower, fId);
+	build_hwdata_b(*fHwDataB, fPower, fId, fRegions[0]);
+
+	// RuntimePointers' own objects (initdata.rs, runtime_pointers())
+	GpuGlobalStatsVtx* statsVtx;
+	GpuGlobalStatsFrag* statsFrag;
+	GpuStatsComp* statsComp;
+	uint64 statsVtxGpu, statsFragGpu, statsCompGpu;
+	ALLOCATE(fPrivate, GpuGlobalStatsVtx, statsVtx, statsVtxGpu);
+	ALLOCATE(fPrivate, GpuGlobalStatsFrag, statsFrag, statsFragGpu);
+	ALLOCATE(fPrivate, GpuStatsComp, statsComp, statsCompGpu);
+	statsFrag->stats.cur_stamp_id = -1;
+	statsFrag->stats.unk_id = -1;
+	(void)statsVtx;
+	(void)statsComp;
+	uint64 unk190, unk198, unk1b8, unk1c0, unk1c8;
+	ALLOCATE_ARRAY(fPrivate, 0x80, unk190);
+	ALLOCATE_ARRAY(fPrivate, 0xc0, unk198);
+	ALLOCATE_ARRAY(fPrivate, 0x1000, unk1b8);
+	ALLOCATE_ARRAY(fPrivate, 0x300, unk1c0);
+	ALLOCATE_ARRAY(fPrivate, 0x1000, unk1c8);
+
+	// the buffer manager's control page, mapped twice (gpu.rs)
+	{
+		void* address;
+		virtual_address_restrictions virtualRestrictions = {};
+		virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
+		physical_address_restrictions physicalRestrictions = {};
+		physicalRestrictions.alignment = AGX_UAT_PAGE_SIZE;
+		fBufferManagerArea = create_area_etc(B_SYSTEM_TEAM,
+			"apple_agx buffer manager control", AGX_UAT_PAGE_SIZE,
+			B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0,
+			&virtualRestrictions, &physicalRestrictions, &address);
+		if (fBufferManagerArea < 0)
+			return fBufferManagerArea;
+		memset(address, 0, AGX_UAT_PAGE_SIZE);
+		physical_entry entry;
+		status_t status = get_memory_map(address, B_PAGE_SIZE, &entry, 1);
+		if (status == B_OK) {
+			status = fLowerTable->Map(AGX_IOVA_KERN_GPU_BUFMGR_LOW,
+				entry.address, AGX_UAT_PAGE_SIZE, AGX_PROT_GPU_SHARED_RW);
+		}
+		if (status == B_OK) {
+			status = fKernelTable->Map(AGX_IOVA_KERN_GPU_BUFMGR_HIGH,
+				entry.address, AGX_UAT_PAGE_SIZE, AGX_PROT_FW_SHARED_RW);
+		}
+		if (status != B_OK)
+			return status;
+	}
+
+	ALLOCATE(fPrivate, RuntimePointers, fRuntimePointers, runtimePointers);
+	RuntimePointers& rp = *fRuntimePointers;
+	rp.stats_vtx = gpu_pointer(statsVtxGpu);
+	rp.stats_frag = gpu_pointer(statsFragGpu);
+	rp.stats_comp = gpu_pointer(statsCompGpu);
+	rp.hwdata_a = gpu_pointer(hwdataA);
+	rp.unkptr_190 = gpu_pointer(unk190);
+	rp.unkptr_198 = gpu_pointer(unk198);
+	rp.hwdata_b = gpu_pointer(hwdataB);
+	rp.hwdata_b_2 = gpu_pointer(hwdataB);
+	rp.unkptr_1b8 = gpu_pointer(unk1b8);
+	rp.unkptr_1c0 = gpu_pointer(unk1c0);
+	rp.unkptr_1c8 = gpu_pointer(unk1c8);
+	rp.buffer_mgr_ctl_gpu_addr = gpu_pointer(AGX_IOVA_KERN_GPU_BUFMGR_LOW);
+	rp.buffer_mgr_ctl_fw_addr = gpu_pointer(AGX_IOVA_KERN_GPU_BUFMGR_HIGH);
+	rp.gpu_scratch.unk_6b38 = 0xff;
+
+	ALLOCATE(fPrivate, Globals, fGlobals, globals);
+	build_globals(*fGlobals, fPower);
+	ALLOCATE(fShared, FwStatus, fFwStatus, fwStatus);
+
+	uint64 unkBuf;
+	ALLOCATE_ARRAY(fSharedRO, 0x4000, unkBuf);
+
+	ALLOCATE(fPrivate, InitData, fInitData, fInitDataGpu);
+	InitData& init = *fInitData;
+	init.ver_info[0] = 0x6ba0;
+	init.ver_info[1] = 0x1f28;
+	init.ver_info[2] = 0x601;
+	init.ver_info[3] = 0xb0;
+	init.unk_buf = gpu_pointer(unkBuf);
+	init.runtime_pointers = gpu_pointer(runtimePointers);
+	init.globals = gpu_pointer(globals);
+	init.fw_status = gpu_pointer(fwStatus);
+	init.uat_page_size = 0x4000;
+	init.uat_page_bits = 14;
+	init.uat_num_levels = 3;
+	init.uat_level_info[0] = uat_level_info(36, 8);
+	init.uat_level_info[1] = uat_level_info(25, 2048);
+	init.uat_level_info[2] = uat_level_info(14, 2048);
+	init.host_mapped_fw_allocations = 1;
+
+	// the channels (gpu.rs, make_mgr())
+	for (uint32 i = 0; i < kPipes; i++) {
+		for (uint32 type = 0; type < 3; type++) {
+			status_t status = _MakeTx(fPipes[type][i], fPrivate, kTxRingSize,
+				sizeof(PipeMsg), false);
+			if (status != B_OK)
+				return status;
+		}
+		rp.pipes[i].vtx = fPipes[AGX_PIPE_VERTEX][i].raw;
+		rp.pipes[i].frag = fPipes[AGX_PIPE_FRAGMENT][i].raw;
+		rp.pipes[i].comp = fPipes[AGX_PIPE_COMPUTE][i].raw;
+	}
+	status_t status = _MakeTx(fFwCtl, fShared, kTxRingSize, sizeof(FwCtlMsg),
+		true);
+	if (status == B_OK) {
+		status = _MakeTx(fDeviceControl, fPrivate, kTxRingSize,
+			sizeof(DeviceControlMsg), false);
+	}
+	if (status == B_OK)
+		status = _MakeRx(fEvents, kEventRingSize, sizeof(EventMsg), 1);
+	if (status == B_OK) {
+		status = _MakeRx(fFwLog, AGX_FWLOG_RING_SIZE, sizeof(RawFwLogMsg),
+			AGX_FWLOG_LEVELS);
+	}
+	if (status == B_OK)
+		status = _MakeRx(fKTrace, kKTraceRingSize, sizeof(RawKTraceMsg), 1);
+	if (status == B_OK)
+		status = _MakeRx(fStats, kStatsRingSize, sizeof(StatsMsg), 1);
+	if (status != B_OK)
+		return status;
+	void* payload;
+	status = fShared.Allocate(AGX_FWLOG_BUFFER_SIZE * AGX_FWLOG_LEVELS
+		* sizeof(RawFwLogPayloadMsg), &payload, &fFwLogPayloadGpu);
+	if (status != B_OK)
+		return status;
+	fFwLogPayload = (RawFwLogPayloadMsg*)payload;
+
+	fFwStatus->fwctl_channel = fFwCtl.raw;
+	rp.device_control = fDeviceControl.raw;
+	rp.event = fEvents.raw;
+	rp.fw_log = fFwLog.raw;
+	rp.ktrace = fKTrace.raw;
+	rp.stats = fStats.raw;
+	rp.fwlog_buf = gpu_pointer(fFwLogPayloadGpu);
+
+#ifdef AGX_CRASH_TEST
+	if (fCrashTest) {
+		// a pointer to nothing: the firmware's first look at HwDataB faults
+		TRACE_ALWAYS("crash test: HwDataB points to unmapped memory\n");
+		rp.hwdata_b = gpu_pointer(kIovaPrivate + 0x5000000000ULL);
+		rp.hwdata_b_2 = rp.hwdata_b;
+	}
+#endif
+
+#undef ALLOCATE
+#undef ALLOCATE_ARRAY
+	return B_OK;
+}
+
+
+status_t
+AppleAGX::_MapIO()
+{
+	for (uint32 i = 0; i < AGX_IO_MAPPING_SLOTS; i++) {
+		const IOMappingConfig& map = kT8103IOMappings[i];
+		if (map.size == 0)
+			continue;
+		uint64 offset = map.base & AGX_UAT_PAGE_MASK;
+		uint64 base = map.base - offset;
+		uint64 end = ROUNDUP(map.base + map.size, AGX_UAT_PAGE_SIZE);
+		uint64 size = end - base;
+		uint64 iova = fNextMMIO;
+		if (iova + size > kIovaMMIOEnd)
+			return B_NO_MEMORY;
+		fNextMMIO += size + AGX_UAT_PAGE_SIZE;
+		status_t status = fKernelTable->Map(iova, base, size, map.writable
+			? AGX_PROT_FW_MMIO_RW : AGX_PROT_FW_MMIO_RO);
+		if (status != B_OK)
+			return status;
+		if (fTrace) {
+			TRACE_ALWAYS("I/O mapping %" B_PRIu32 " (%s): %#" B_PRIx64 ":%#"
+				B_PRIx64 " -> %#" B_PRIx64 "\n", i, map.name, base, size, iova);
+		}
+		IOMapping& out = fHwDataB->io_mappings[i];
+		out.phys_addr = gpu_pointer(map.base);
+		out.virt_addr = gpu_pointer(iova + offset);
+		out.total_size = map.size;
+		out.element_size = map.size;
+		out.readwrite = gpu_pointer(map.writable ? 1 : 0);
+	}
+	return B_OK;
+}
+
+
+status_t
+AppleAGX::_Doorbell(uint64 message)
+{
+	return fRTKit.Send(kEndpointDoorbell, message);
+}
+
+
+status_t
+AppleAGX::_SendDeviceControl(uint32 type, const void* payload,
+	size_t payloadSize, bigtime_t* _latency)
+{
+	TxChannel& ch = fDeviceControl;
+	uint32 next = (ch.wptr + 1) % ch.count;
+	if (next == load(ch.read_ptr))
+		return B_BUSY;
+	DeviceControlMsg* message = (DeviceControlMsg*)(ch.ring
+		+ ch.wptr * ch.message_size);
+	memset(message, 0, sizeof(*message));
+	message->type = type;
+	if (payload != NULL)
+		memcpy(message->raw, payload, payloadSize);
+	memory_sync();
+	store(ch.write_ptr, next);
+	ch.wptr = next;
+	fDeviceControlSent++;
+	if (!fRTKitUp) {
+		// before the boot: the firmware finds it with the init data
+		return B_OK;
+	}
+
+	bigtime_t start = system_time();
+	status_t status = _Doorbell(kMessageTxDoorbell | kDoorbellDeviceControl);
+	if (status != B_OK)
+		return status;
+	while (load(ch.read_ptr) != next) {
+		if (system_time() - start > 1000000)
+			return B_TIMED_OUT;
+		if (fRTKit.HasCrashed())
+			return B_DEV_NOT_READY;
+		spin(10);
+	}
+	fDeviceControlTaken++;
+	if (_latency != NULL)
+		*_latency = system_time() - start;
+	return B_OK;
+}
+
+
+status_t
+AppleAGX::_Start()
+{
+	// Not a second time in one boot: the firmware cannot be started again.
+	if (find_area(APPLE_AGX_MARKER_AREA) >= 0) {
+		snprintf(fFailure, sizeof(fFailure), "the firmware was started "
+			"earlier in this boot (driver reloaded?): left alone");
+		return B_BUSY;
+	}
+
+	fStartTime = system_time();
+	status_t status = _InitUat();
+	if (status != B_OK) {
+		if (fFailure[0] == '\0')
+			snprintf(fFailure, sizeof(fFailure), "UAT: %s", strerror(status));
+		return status;
+	}
+	status = fRTKit.Init(fASC, fMailbox, &fRTKitMemory);
+	if (status != B_OK) {
+		snprintf(fFailure, sizeof(fFailure), "RTKit: %s", strerror(status));
+		return status;
+	}
+
+	// The coprocessor's CPU first, so that its firmware sets up the
+	// handoff (driver.rs: "Start the coprocessor CPU, so UAT can initialize
+	// the handoff").
+	void* marker;
+	fMarkerArea = create_area(APPLE_AGX_MARKER_AREA, &marker,
+		B_ANY_KERNEL_ADDRESS, B_PAGE_SIZE, B_FULL_LOCK,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	void* address;
+	area_id area = map_physical_memory("apple_agx asc", fASC, B_PAGE_SIZE,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		&address);
+	if (area < 0)
+		return area;
+	volatile uint32* control = (volatile uint32*)address
+		+ kASCCPUControl / 4;
+	*control = *control | kASCCPURun;
+	delete_area(area);
+	fState = STATE_HANDOFF;
+
+	status = _HandoffInit();
+	if (status != B_OK)
+		return status;
+	TRACE_ALWAYS("handoff: the firmware answered after %" B_PRId64 " us; TTB "
+		"slot 0 set\n", fHandoffTime);
+
+	status = _BuildInitData();
+	if (status == B_OK)
+		status = _MapIO();
+	if (status != B_OK) {
+		snprintf(fFailure, sizeof(fFailure), "init data: %s",
+			strerror(status));
+		return status;
+	}
+	TRACE_ALWAYS("init data at %#" B_PRIx64 ": private %" B_PRIuSIZE
+		", shared %" B_PRIuSIZE ", shared RO %" B_PRIuSIZE " bytes; %"
+		B_PRIu32 " table pages\n", fInitDataGpu, fPrivate.Used(),
+		fShared.Used(), fSharedRO.Used(), fUatMemory.UsedTables());
+
+	// gpu.rs, init()
+	status = _SendDeviceControl(AGX_DC_INITIALIZE, NULL, 0, NULL);
+	if (status != B_OK)
+		return status;
+
+	fRTKit.SetHandler(&_HandleMessage, this);
+	fRTKit.SetTrace(fTrace);
+	if (fMailboxVector >= 0) {
+		status = fRTKit.EnableInterrupt(fMailboxVector);
+		if (status != B_OK) {
+			TRACE_ALWAYS("no mailbox interrupt (%s): polled\n",
+				strerror(status));
+		}
+	}
+	bigtime_t rtkitStart = system_time();
+	status = fRTKit.BootStarted();
+	if (status != B_OK) {
+		snprintf(fFailure, sizeof(fFailure), "RTKit boot: %s",
+			strerror(status));
+		return status;
+	}
+	fRTKitUp = true;
+	fRTKitTime = system_time() - rtkitStart;
+	status = fRTKit.StartEndpoint(kEndpointFirmware);
+	if (status == B_OK)
+		status = fRTKit.StartEndpoint(kEndpointDoorbell);
+	if (status == B_OK) {
+		status = fRTKit.Send(kEndpointFirmware,
+			kMessageInit | (fInitDataGpu & kInitDataMask));
+	}
+	bigtime_t initSent = system_time();
+	if (status == B_OK)
+		status = _Doorbell(kMessageTxDoorbell | kDoorbellDeviceControl);
+	if (status == B_OK)
+		status = _Doorbell(kMessageTxDoorbell | kDoorbellKick);
+	if (status != B_OK) {
+		snprintf(fFailure, sizeof(fFailure), "init message: %s",
+			strerror(status));
+		return status;
+	}
+
+	// "Initialize" taken off the ring: the firmware accepted the init data
+	while (load(fDeviceControl.read_ptr) != fDeviceControl.wptr) {
+		fRTKit.Poll();
+		if (fRTKit.HasCrashed()) {
+			snprintf(fFailure, sizeof(fFailure), "the firmware crashed while "
+				"taking the init data");
+			fState = STATE_CRASHED;
+			fCrashes++;
+			return B_DEV_NOT_READY;
+		}
+		if (system_time() - initSent > 2000000) {
+			snprintf(fFailure, sizeof(fFailure), "the firmware did not take "
+				"\"Initialize\" in 2 s (read pointer %" B_PRIu32 ")",
+				load(fDeviceControl.read_ptr));
+			return B_TIMED_OUT;
+		}
+		snooze(100);
+	}
+	fDeviceControlTaken++;
+	fDeviceControlLatency[0] = system_time() - initSent;
+	fInitializedTime = system_time() - fStartTime;
+	fState = STATE_INITIALIZED;
+	TRACE_ALWAYS("initialized: RTKit up in %" B_PRId64 " us, \"Initialize\" "
+		"taken %" B_PRId64 " us after the init message, %" B_PRId64 " us from "
+		"the start\n", fRTKitTime, fDeviceControlLatency[0],
+		fInitializedTime);
+
+	// A second command: the cache flush Linux uses ("DestroyContext" of no
+	// context), then the idle time stamp update m1n1 sends after its init.
+	DeviceControlDestroyContext flush = {};
+	flush.ctx_0 = 0xff;
+	flush.ctx_1 = 0xff;
+	status = _SendDeviceControl(AGX_DC_DESTROY_CONTEXT, &flush, sizeof(flush),
+		&fDeviceControlLatency[1]);
+	TRACE_ALWAYS("cache flush (DestroyContext, no context): %s, %" B_PRId64
+		" us\n", strerror(status), fDeviceControlLatency[1]);
+	if (status == B_OK && fIdleTimestamp) {
+		status = _SendDeviceControl(AGX_DC_UPDATE_IDLE_TS, NULL, 0,
+			&fDeviceControlLatency[2]);
+		TRACE_ALWAYS("idle time stamp update: %s, %" B_PRId64 " us\n",
+			strerror(status), fDeviceControlLatency[2]);
+	}
+	if (status != B_OK) {
+		snprintf(fFailure, sizeof(fFailure), "device control after the "
+			"init: %s", strerror(status));
+	}
+	return B_OK;
+}
+
+
+//	#pragma mark - what the firmware sends
+
+
+/*static*/ void
+AppleAGX::_HandleMessage(void* cookie, uint32 endpoint, uint64 message)
+{
+	AppleAGX* self = (AppleAGX*)cookie;
+	if (endpoint == kEndpointFirmware && message == kMessageRxDoorbell) {
+		self->fRxDoorbells++;
+		self->_PollChannels();
+		return;
+	}
+	if (self->fUnknownMessages++ < 8) {
+		TRACE_ALWAYS("unknown message %#" B_PRIx64 " on endpoint %#" B_PRIx32
+			"\n", message, endpoint);
+	}
+}
+
+
+void
+AppleAGX::_PollChannels()
+{
+	if (fState != STATE_INITIALIZED)
+		return;
+	_PollFwLog();
+	_PollKTrace();
+	_PollStats();
+	_PollEvents();
+}
+
+
+void
+AppleAGX::_PollFwLog()
+{
+	RxChannel& ch = fFwLog;
+	for (uint32 level = 0; level < AGX_FWLOG_LEVELS; level++) {
+		uint32 wptr = load(&ch.state[level].write_ptr);
+		if (wptr >= ch.count) {
+			fLogErrors++;
+			continue;
+		}
+		while (ch.rptr[level] != wptr) {
+			const RawFwLogMsg* message = (const RawFwLogMsg*)(ch.ring
+				+ (level * ch.count + ch.rptr[level]) * ch.message_size);
+			uint64 index = message->msg_index.value;
+			if (message->msg_type != 2 || index >= AGX_FWLOG_BUFFER_SIZE) {
+				fLogErrors++;
+			} else {
+				const RawFwLogPayloadMsg& payload = fFwLogPayload[
+					level * AGX_FWLOG_BUFFER_SIZE + index];
+				if (payload.msg_type != 3) {
+					fLogErrors++;
+				} else {
+					char text[sizeof(payload.msg) + 1];
+					memcpy(text, payload.msg, sizeof(payload.msg));
+					text[sizeof(payload.msg)] = '\0';
+					fLogMessages[level]++;
+					// levels 0 and 1 are chatty (debug, info)
+					if (level >= 2 || fTrace || fLogMessages[level] <= 20) {
+						TRACE_ALWAYS("firmware log %" B_PRIu32 ": %s\n", level,
+							text);
+					}
+				}
+			}
+			ch.rptr[level] = (ch.rptr[level] + 1) % ch.count;
+			store(&ch.state[level].read_ptr, ch.rptr[level]);
+		}
+	}
+}
+
+
+void
+AppleAGX::_PollKTrace()
+{
+	RxChannel& ch = fKTrace;
+	uint32 wptr = load(&ch.state[0].write_ptr);
+	while (wptr < ch.count && ch.rptr[0] != wptr) {
+		fKTraceMessages++;
+		ch.rptr[0] = (ch.rptr[0] + 1) % ch.count;
+		store(&ch.state[0].read_ptr, ch.rptr[0]);
+	}
+}
+
+
+void
+AppleAGX::_PollStats()
+{
+	RxChannel& ch = fStats;
+	uint32 wptr = load(&ch.state[0].write_ptr);
+	while (wptr < ch.count && ch.rptr[0] != wptr) {
+		const StatsMsg* message = (const StatsMsg*)(ch.ring
+			+ ch.rptr[0] * ch.message_size);
+		uint32 type = message->type;
+		fStatsMessages[type < 16 ? type : 15]++;
+		bigtime_t now = system_time();
+		if (type == AGX_STATS_POWER_ON) {
+			fPoweredOn = true;
+			fLastPowerOn = now;
+			if (fLastKick != 0 && now - fLastKick < 100000)
+				fPowerOnAfterKick++;
+			if (fTrace) {
+				TRACE_ALWAYS("GPU on, after %" B_PRIu64 " ticks off\n",
+					message->power_on.off_time.value);
+			}
+		} else if (type == AGX_STATS_POWER_OFF) {
+			fPoweredOn = false;
+			fLastPowerOff = now;
+			if (fTrace) {
+				TRACE_ALWAYS("GPU off, after %" B_PRIu64 " ticks on\n",
+					message->power_off.on_time.value);
+			}
+		}
+		ch.rptr[0] = (ch.rptr[0] + 1) % ch.count;
+		store(&ch.state[0].read_ptr, ch.rptr[0]);
+	}
+}
+
+
+void
+AppleAGX::_PollEvents()
+{
+	RxChannel& ch = fEvents;
+	uint32 wptr = load(&ch.state[0].write_ptr);
+	while (wptr < ch.count && ch.rptr[0] != wptr) {
+		const EventMsg* message = (const EventMsg*)(ch.ring
+			+ ch.rptr[0] * ch.message_size);
+		uint32 type = message->type;
+		fEventMessages[type < 16 ? type : 15]++;
+		// nothing is submitted yet: every event is worth a line
+		TRACE_ALWAYS("event %" B_PRIu32 " from the firmware\n", type);
+		ch.rptr[0] = (ch.rptr[0] + 1) % ch.count;
+		store(&ch.state[0].read_ptr, ch.rptr[0]);
+	}
+}
+
+
+void
+AppleAGX::_SamplePower()
+{
+	if (fState != STATE_INITIALIZED)
+		return;
+	uint32 status = load(&fHwDataA->pwr_status);
+	if (status != fLastPwrStatus) {
+		fPwrStatusChanges++;
+		fLastPwrStatus = status;
+	}
+	uint32 idle = load(&fRuntimePointers->gpu_scratch.gpu_idle);
+	if (idle != fLastGpuIdle) {
+		fGpuIdleChanges++;
+		fLastGpuIdle = idle;
+	}
+}
+
+
+//	#pragma mark - the thread
+
+
+/*static*/ status_t
+AppleAGX::_ThreadEntry(void* data)
+{
+	((AppleAGX*)data)->_Run();
+	return B_OK;
+}
+
+
+void
+AppleAGX::_Run()
+{
+	MutexLocker locker(fLock);
+	status_t status = _Probe();
+	if (status != B_OK) {
+		TRACE_ALWAYS("not used: %s\n", fProbeResult);
+		fState = STATE_FAILED;
+		return;
+	}
+	if (!fStartFirmware) {
+		TRACE_ALWAYS("probe only (\"start false\"): the firmware is not "
+			"contacted\n");
+		return;
+	}
+	status = _Start();
+	if (status != B_OK) {
+		if (fRTKit.HasCrashed()) {
+			fState = STATE_CRASHED;
+			if (fCrashes == 0)
+				fCrashes++;
+		} else if (fState != STATE_CRASHED)
+			fState = STATE_FAILED;
+		TRACE_ALWAYS("not started: %s (%s)\n", fFailure, strerror(status));
+		if (!fRTKitUp)
+			return;
+	}
+
+	bigtime_t lastSample = 0;
+	while (!fQuit) {
+		locker.Unlock();
+		fRTKit.WaitForMessage(100000);
+		locker.Lock();
+		if (fQuit)
+			break;
+		if (fState == STATE_CRASHED)
+			continue;
+		if (fRTKit.Poll() != B_OK && fRTKit.HasCrashed()) {
+			TRACE_ALWAYS("the firmware has crashed: the GPU is gone until "
+				"the next restart\n");
+			fState = STATE_CRASHED;
+			fCrashes++;
+			continue;
+		}
+		_PollChannels();
+		if (system_time() - lastSample > 100000) {
+			_SamplePower();
+			lastSample = system_time();
+		}
+	}
+}
+
+
+status_t
+AppleAGX::Init()
+{
+	status_t status = _ReadSettings();
+	if (status != B_OK)
+		return status;
+	fThread = spawn_kernel_thread(&_ThreadEntry, "apple_agx",
+		B_NORMAL_PRIORITY, this);
+	if (fThread < 0)
+		return fThread;
+	resume_thread(fThread);
+	return B_OK;
+}
+
+
+void
+AppleAGX::Uninit()
+{
+	fQuit = true;
+	fRTKit.Wake();
+	if (fThread >= 0) {
+		status_t result;
+		wait_for_thread(fThread, &result);
+		fThread = -1;
+	}
+}
+
+
+status_t
+AppleAGX::ReadStatus(char* buffer, size_t* _length, off_t position)
+{
+	static const char* kStates[] = { "off", "probed", "handoff",
+		"initialized", "failed", "crashed" };
+	char* report = (char*)malloc(4096);
+	if (report == NULL)
+		return B_NO_MEMORY;
+	MutexLocker locker(fLock);
+	_SamplePower();
+	size_t length = snprintf(report, 4096,
+		"state: %s%s%s\n"
+		"probe: %s\n"
+		"reserved memory: %s\n"
+		"blobs: %s\n",
+		kStates[fState], fFailure[0] != '\0' ? "; " : "", fFailure,
+		fProbeResult, fReservedResult, fBlobResult);
+	if (fState == STATE_INITIALIZED || fState == STATE_CRASHED) {
+		bigtime_t now = system_time();
+		length += snprintf(report + length, 4096 - length,
+			"handoff: %" B_PRId64 " us; RTKit: %" B_PRId64 " us; initialized "
+			"%" B_PRId64 " us after the start\n"
+			"device control: %" B_PRIu32 " sent, %" B_PRIu32 " taken (%"
+			B_PRId64 ", %" B_PRId64 ", %" B_PRId64 " us)\n"
+			"firmware: %" B_PRIu32 " doorbells, %" B_PRIu32 " unknown "
+			"messages, crashed %" B_PRIu32 "\n"
+			"log: %" B_PRIu32 " %" B_PRIu32 " %" B_PRIu32 " %" B_PRIu32 " %"
+			B_PRIu32 " %" B_PRIu32 " (levels 0 to 5), %" B_PRIu32 " bad\n"
+			"stats: power %" B_PRIu32 ", on %" B_PRIu32 ", off %" B_PRIu32
+			", utilization %" B_PRIu32 ", average power %" B_PRIu32 ", power "
+			"state %" B_PRIu32 ", busy %" B_PRIu32 ", other %" B_PRIu32 "\n"
+			"events: %" B_PRIu32 "; ktrace %" B_PRIu32 "\n"
+			"power: GPU %s, last on %" B_PRId64 " ms ago, last off %" B_PRId64
+			" ms ago; kicks %" B_PRIu32 ", on after a kick %" B_PRIu32 "\n"
+			"hwdata_a.pwr_status %" B_PRIu32 " (%" B_PRIu32 " changes), "
+			"gpu_idle %" B_PRIu32 " (%" B_PRIu32 " changes), pending "
+			"submissions %" B_PRIu32 "\n",
+			fHandoffTime, fRTKitTime, fInitializedTime,
+			fDeviceControlSent, fDeviceControlTaken,
+			fDeviceControlLatency[0], fDeviceControlLatency[1],
+			fDeviceControlLatency[2],
+			fRxDoorbells, fUnknownMessages, fCrashes,
+			fLogMessages[0], fLogMessages[1], fLogMessages[2],
+			fLogMessages[3], fLogMessages[4], fLogMessages[5], fLogErrors,
+			fStatsMessages[AGX_STATS_POWER],
+			fStatsMessages[AGX_STATS_POWER_ON],
+			fStatsMessages[AGX_STATS_POWER_OFF],
+			fStatsMessages[AGX_STATS_UTILIZATION],
+			fStatsMessages[AGX_STATS_AVG_POWER],
+			fStatsMessages[AGX_STATS_POWER_STATE],
+			fStatsMessages[AGX_STATS_FW_BUSY],
+			fStatsMessages[1] + fStatsMessages[5] + fStatsMessages[6]
+				+ fStatsMessages[7] + fStatsMessages[8]
+				+ fStatsMessages[AGX_STATS_TEMPERATURE]
+				+ fStatsMessages[AGX_STATS_PSTATE]
+				+ fStatsMessages[AGX_STATS_TEMP_SENSOR] + fStatsMessages[15],
+			fEventMessages[0] + fEventMessages[1] + fEventMessages[4]
+				+ fEventMessages[7] + fEventMessages[8], fKTraceMessages,
+			fPoweredOn ? "on" : "off",
+			fLastPowerOn ? (now - fLastPowerOn) / 1000 : -1,
+			fLastPowerOff ? (now - fLastPowerOff) / 1000 : -1,
+			fKicks, fPowerOnAfterKick,
+			fLastPwrStatus, fPwrStatusChanges, fLastGpuIdle, fGpuIdleChanges,
+			fGlobals != NULL ? load(&fGlobals->pending_submissions) : 0);
+	}
+	locker.Unlock();
+	if (length > 4096)
+		length = 4096;
+	if (position >= (off_t)length) {
+		*_length = 0;
+	} else {
+		size_t count = min_c(*_length, length - (size_t)position);
+		if (user_memcpy(buffer, report + position, count) != B_OK) {
+			free(report);
+			return B_BAD_ADDRESS;
+		}
+		*_length = count;
+	}
+	free(report);
+	return B_OK;
+}
+
+
+/*!	The memory scheme the driver uses for everything the GPU maps: one
+	physically contiguous, 16 KiB aligned run per object (agx-gpu-plan.md,
+	4.3, option 2), under load. Sizes from 16 KiB to 8 MiB, most of them
+	small, as a GL program's buffers; up to \a test.live_bytes allocated at
+	once, a random one freed when that is reached or an allocation fails.
+*/
+static status_t
+allocation_test(apple_agx_allocation_test& test)
+{
+	struct Run {
+		area_id	area;
+		size_t	size;
+	};
+	const uint32 kMaxRuns = 65536;
+	Run* runs = (Run*)malloc(kMaxRuns * sizeof(Run));
+	if (runs == NULL)
+		return B_NO_MEMORY;
+	uint32 count = 0;
+	uint64 live = 0;
+	uint64 random = test.seed != 0 ? test.seed : 1;
+	bigtime_t totalTime = 0;
+	bigtime_t end = system_time() + (bigtime_t)test.seconds * 1000000;
+	test.allocations = test.frees = test.failures = test.misaligned = 0;
+	test.bytes = test.peak_bytes = 0;
+	test.max_us = test.over_1ms = test.largest = 0;
+
+	while (system_time() < end) {
+		random = random * 6364136223846793005ULL + 1442695040888963407ULL;
+		uint32 r = (uint32)(random >> 33);
+		// 16 KiB * 2^k: 60 % up to 64 KiB, 30 % up to 1 MiB, 10 % up to 8 MiB
+		uint32 bucket = r % 10;
+		uint32 shift = bucket < 6 ? (r >> 8) % 3 : bucket < 9
+			? 2 + (r >> 8) % 5 : 6 + (r >> 8) % 4;
+		size_t size = (size_t)AGX_UAT_PAGE_SIZE << shift;
+		size += ((r >> 16) % 4) * AGX_UAT_PAGE_SIZE;
+		if (size > test.largest)
+			test.largest = size;
+
+		bool full = count == kMaxRuns || live + size > test.live_bytes;
+		if (!full) {
+			void* address;
+			virtual_address_restrictions virtualRestrictions = {};
+			virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
+			physical_address_restrictions physicalRestrictions = {};
+			physicalRestrictions.alignment = AGX_UAT_PAGE_SIZE;
+			bigtime_t start = system_time();
+			area_id area = create_area_etc(B_SYSTEM_TEAM, "apple_agx test",
+				size, B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+				0, 0, &virtualRestrictions, &physicalRestrictions, &address);
+			bigtime_t took = system_time() - start;
+			if (area < 0) {
+				test.failures++;
+				full = true;
+			} else {
+				totalTime += took;
+				if (took > test.max_us)
+					test.max_us = took;
+				if (took >= 1000)
+					test.over_1ms++;
+				physical_entry entries[2];
+				uint32 entryCount = 2;
+				if (get_memory_map_etc(B_SYSTEM_TEAM, address, size, entries,
+						&entryCount) != B_OK || entryCount != 1
+					|| entries[0].size != size
+					|| (entries[0].address & AGX_UAT_PAGE_MASK) != 0)
+					test.misaligned++;
+				runs[count].area = area;
+				runs[count].size = size;
+				count++;
+				live += size;
+				test.allocations++;
+				test.bytes += size;
+				if (live > test.peak_bytes)
+					test.peak_bytes = live;
+			}
+		}
+		if (full && count > 0) {
+			// free a random third of what is there
+			for (uint32 i = 0; i < count / 3 + 1 && count > 0; i++) {
+				random = random * 6364136223846793005ULL
+					+ 1442695040888963407ULL;
+				uint32 index = (uint32)(random >> 33) % count;
+				delete_area(runs[index].area);
+				live -= runs[index].size;
+				runs[index] = runs[--count];
+				test.frees++;
+			}
+		}
+	}
+	for (uint32 i = 0; i < count; i++) {
+		delete_area(runs[i].area);
+		test.frees++;
+	}
+	free(runs);
+	test.mean_us = test.allocations > 0 ? totalTime / test.allocations : 0;
+	return B_OK;
+}
+
+
+status_t
+AppleAGX::Control(uint32 op, void* buffer, size_t length)
+{
+	switch (op) {
+		case APPLE_AGX_GET_BLOB:
+		{
+			apple_agx_blob blob;
+			if (length < sizeof(blob) || !IS_USER_ADDRESS(buffer)
+				|| user_memcpy(&blob, buffer, sizeof(blob)) != B_OK)
+				return B_BAD_ADDRESS;
+			MutexLocker locker(fLock);
+			const void* data = NULL;
+			uint32 size = 0;
+			void* built = NULL;
+			if (blob.which < 3) {
+				data = fM1n1Blobs[blob.which];
+				size = fBlobSizes[blob.which];
+			} else if (blob.which < APPLE_AGX_BLOB_COUNT
+				&& fState >= STATE_PROBED && fState != STATE_FAILED) {
+				// built anew from what the probe read: the init data's own
+				// copies may have been changed by the firmware
+				if (blob.which == APPLE_AGX_BLOB_HWDATA_A) {
+					size = sizeof(HwDataA);
+					built = malloc(size);
+					if (built != NULL)
+						build_hwdata_a(*(HwDataA*)built, fPower, fId);
+				} else if (blob.which == APPLE_AGX_BLOB_HWDATA_B) {
+					size = sizeof(HwDataB);
+					built = malloc(size);
+					if (built != NULL) {
+						build_hwdata_b(*(HwDataB*)built, fPower, fId,
+							fRegions[0]);
+					}
+				} else {
+					size = sizeof(Globals);
+					built = malloc(size);
+					if (built != NULL)
+						build_globals(*(Globals*)built, fPower);
+				}
+				data = built;
+			}
+			if (data == NULL) {
+				free(built);
+				return B_ENTRY_NOT_FOUND;
+			}
+			status_t status = B_OK;
+			if (blob.size < size || !IS_USER_ADDRESS(blob.buffer))
+				status = B_BUFFER_OVERFLOW;
+			else
+				status = user_memcpy(blob.buffer, data, size);
+			blob.size = size;
+			free(built);
+			if (user_memcpy(buffer, &blob, sizeof(blob)) != B_OK)
+				return B_BAD_ADDRESS;
+			return status;
+		}
+
+		case APPLE_AGX_KICK:
+		{
+			MutexLocker locker(fLock);
+			if (fState != STATE_INITIALIZED)
+				return B_DEV_NOT_READY;
+			fKicks++;
+			fLastKick = system_time();
+			return _Doorbell(kMessageTxDoorbell | kDoorbellKick);
+		}
+
+		case APPLE_AGX_ALLOCATION_TEST:
+		{
+			apple_agx_allocation_test test;
+			if (length < sizeof(test) || !IS_USER_ADDRESS(buffer)
+				|| user_memcpy(&test, buffer, sizeof(test)) != B_OK)
+				return B_BAD_ADDRESS;
+			if (test.seconds > 3600 || test.live_bytes > (8ULL << 30))
+				return B_BAD_VALUE;
+			status_t status = allocation_test(test);
+			TRACE_ALWAYS("allocation test: %" B_PRIu64 " allocations (%"
+				B_PRIu64 " MiB), %" B_PRIu64 " failed, %" B_PRIu64 " not "
+				"aligned or contiguous; peak %" B_PRIu64 " MiB; %" B_PRIu32
+				" us mean, %" B_PRIu32 " us at most, %" B_PRIu32 " of 1 ms or "
+				"more\n", test.allocations, test.bytes >> 20, test.failures,
+				test.misaligned, test.peak_bytes >> 20, test.mean_us,
+				test.max_us, test.over_1ms);
+			if (user_memcpy(buffer, &test, sizeof(test)) != B_OK)
+				return B_BAD_ADDRESS;
+			return status;
+		}
+
+		case APPLE_AGX_DEVICE_CONTROL:
+		{
+			apple_agx_device_control request;
+			if (length < sizeof(request) || !IS_USER_ADDRESS(buffer)
+				|| user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+				return B_BAD_ADDRESS;
+			MutexLocker locker(fLock);
+			if (fState != STATE_INITIALIZED)
+				return B_DEV_NOT_READY;
+			// only what is known to do no harm
+			status_t status;
+			bigtime_t latency = 0;
+			if (request.type == AGX_DC_DESTROY_CONTEXT) {
+				DeviceControlDestroyContext flush = {};
+				flush.ctx_0 = 0xff;
+				flush.ctx_1 = 0xff;
+				status = _SendDeviceControl(request.type, &flush,
+					sizeof(flush), &latency);
+			} else if (request.type == AGX_DC_UPDATE_IDLE_TS) {
+				status = _SendDeviceControl(request.type, NULL, 0, &latency);
+			} else
+				return B_NOT_ALLOWED;
+			request.result = (uint32)latency;
+			if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
+				return B_BAD_ADDRESS;
+			return status;
+		}
+	}
+	return B_DEV_INVALID_IOCTL;
+}
+
+
+}	// namespace agx
+
+
+using namespace agx;
+
+
+//	#pragma mark - device manager
+
+
+static device_manager_info* sDeviceManager;
+
+
+struct agx_driver_info {
+	device_node*	node;
+	AppleAGX*		agx;
+	module_info*	device_module;
+};
+
+
+static float
+agx_supports_device(device_node* parent)
+{
+	const char* bus;
+	if (sDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false)
+			!= B_OK || strcmp(bus, "fdt") != 0) {
+		return 0.0f;
+	}
+	const char* compatible;
+	if (sDeviceManager->get_attr_string(parent, "fdt/compatible", &compatible,
+			false) != B_OK || strcmp(compatible, "apple,agx-t8103") != 0) {
+		return 0.0f;
+	}
+	return 1.0f;
+}
+
+
+static status_t
+agx_register_device(device_node* parent)
+{
+	device_attr attrs[] = {
+		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE,
+			{ .string = "Apple AGX G13G GPU" } },
+		{ B_DEVICE_FLAGS, B_UINT32_TYPE, { .ui32 = B_KEEP_DRIVER_LOADED } },
+		{}
+	};
+	return sDeviceManager->register_node(parent, APPLE_AGX_DRIVER_MODULE_NAME,
+		attrs, NULL, NULL);
+}
+
+
+static status_t
+agx_init_driver(device_node* node, void** _cookie)
+{
+	device_node* parent = sDeviceManager->get_parent_node(node);
+	fdt_device_module_info* fdt;
+	fdt_device* device;
+	status_t status = sDeviceManager->get_driver(parent,
+		(driver_module_info**)&fdt, (void**)&device);
+	sDeviceManager->put_node(parent);
+	if (status != B_OK)
+		return status;
+
+	uint64 base, size;
+	if (gFDT == NULL || !fdt->get_reg(device, 0, &base, &size))
+		return B_BAD_DATA;
+	int fdtNode = apple_fdt_node_at("apple,agx-t8103", base);
+	if (fdtNode < 0)
+		return B_DEVICE_NOT_FOUND;
+
+	agx_driver_info* info = new(std::nothrow) agx_driver_info;
+	if (info == NULL)
+		return B_NO_MEMORY;
+	info->node = node;
+	info->agx = new(std::nothrow) AppleAGX(fdtNode);
+	if (info->agx == NULL) {
+		delete info;
+		return B_NO_MEMORY;
+	}
+	status = info->agx->Init();
+	if (status != B_OK) {
+		delete info->agx;
+		delete info;
+		return status;
+	}
+	// The device module stays the one of this image: loaded on its own at
+	// the first open, it could come from another file than the driver
+	// (a lab's boot archive and the system's copy), with code that does not
+	// match the object it is given.
+	if (get_module(APPLE_AGX_DEVICE_MODULE_NAME, &info->device_module)
+			!= B_OK)
+		info->device_module = NULL;
+	*_cookie = info;
+	return B_OK;
+}
+
+
+static void
+agx_uninit_driver(void* cookie)
+{
+	agx_driver_info* info = (agx_driver_info*)cookie;
+	if (info->device_module != NULL)
+		put_module(APPLE_AGX_DEVICE_MODULE_NAME);
+	info->agx->Uninit();
+	delete info->agx;
+	delete info;
+}
+
+
+static status_t
+agx_register_child_devices(void* cookie)
+{
+	agx_driver_info* info = (agx_driver_info*)cookie;
+	return sDeviceManager->publish_device(info->node,
+		"graphics/apple_agx/0", APPLE_AGX_DEVICE_MODULE_NAME);
+}
+
+
+static status_t
+agx_init_device(void* driverCookie, void** _deviceCookie)
+{
+	*_deviceCookie = driverCookie;
+	return B_OK;
+}
+
+
+static status_t
+agx_open(void* deviceCookie, const char* path, int openMode, void** _cookie)
+{
+	*_cookie = deviceCookie;
+	return B_OK;
+}
+
+
+static status_t
+agx_close(void* cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+agx_free(void* cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+agx_read(void* cookie, off_t position, void* buffer, size_t* _length)
+{
+	agx_driver_info* info = (agx_driver_info*)cookie;
+	return info->agx->ReadStatus((char*)buffer, _length, position);
+}
+
+
+static status_t
+agx_control(void* cookie, uint32 op, void* buffer, size_t length)
+{
+	agx_driver_info* info = (agx_driver_info*)cookie;
+	return info->agx->Control(op, buffer, length);
+}
+
+
+module_dependency module_dependencies[] = {
+	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&sDeviceManager },
+	{}
+};
+
+static device_module_info sAgxDevice = {
+	{
+		APPLE_AGX_DEVICE_MODULE_NAME,
+		0,
+		NULL
+	},
+	agx_init_device,
+	NULL,	// uninit_device
+	NULL,	// removed
+	agx_open,
+	agx_close,
+	agx_free,
+	agx_read,
+	NULL,	// write
+	NULL,	// io
+	agx_control,
+	NULL,	// select
+	NULL,	// deselect
+};
+
+static driver_module_info sAgxDriver = {
+	{
+		APPLE_AGX_DRIVER_MODULE_NAME,
+		0,
+		NULL
+	},
+	agx_supports_device,
+	agx_register_device,
+	agx_init_driver,
+	agx_uninit_driver,
+	agx_register_child_devices,
+	NULL,	// rescan
+	NULL,	// removed
+};
+
+module_info* modules[] = {
+	(module_info*)&sAgxDriver,
+	(module_info*)&sAgxDevice,
+	NULL
+};
