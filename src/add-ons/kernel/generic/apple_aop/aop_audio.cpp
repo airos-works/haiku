@@ -211,35 +211,16 @@ AppleAOP::_AudioCall(const char* what, const void* data, size_t length,
 {
 	if (fAudioEndpoint < 0)
 		return B_NO_INIT;
-	AppleAFKEndpoint& endpoint
-		= fEndpoints[fAudioEndpoint - AFK_FIRST_ENDPOINT];
+	aop_service service;
+	strlcpy(service.name, "aop-audio", sizeof(service.name));
+	service.endpoint = fAudioEndpoint;
+	service.channel = fAudioChannel;
 
-	int32 tag;
-	status_t status = endpoint.Call(fAudioChannel, EPIC_SUBTYPE_WRAPPED_CALL,
-		data, length, &tag);
-	if (status != B_OK) {
-		INFO("%s: not sent: %s\n", what, strerror(status));
-		return status;
-	}
-
-	bigtime_t start = system_time();
 	uint32 retcode;
-	while (!endpoint.CallDone(tag, &retcode)) {
-		if (system_time() - start > timeout) {
-			endpoint.CancelCall(tag);
-			INFO("%s: no answer within %" B_PRId64 " ms\n", what,
-				timeout / 1000);
-			return B_TIMED_OUT;
-		}
-		_WaitForMessages(2000);
-		status = _Pump();
-		if (status != B_OK) {
-			INFO("%s: %s\n", what, strerror(status));
-			return status;
-		}
-	}
-	TRACE("%s: %#" B_PRIx32 " after %" B_PRId64 " us\n", what, retcode,
-		system_time() - start);
+	status_t status = _Call(service, EPIC_SUBTYPE_WRAPPED_CALL, data, length,
+		&retcode, NULL, NULL, timeout, what);
+	if (status != B_OK)
+		return status;
 	if (retcode != 0) {
 		INFO("%s: the firmware answers %#" B_PRIx32 "\n", what, retcode);
 		return B_ERROR;
@@ -375,8 +356,6 @@ AppleAOP::_AudioState(uint32 device, uint32* _state)
 {
 	if (fAudioEndpoint < 0)
 		return B_NO_INIT;
-	AppleAFKEndpoint& endpoint
-		= fEndpoints[fAudioEndpoint - AFK_FIRST_ENDPOINT];
 
 	aop_get_property call;
 	memset(&call, 0, sizeof(call));
@@ -387,25 +366,18 @@ AppleAOP::_AudioState(uint32 device, uint32* _state)
 	call.property = PROPERTY_STATE;
 	call.data = 1;
 
-	int32 tag;
-	status_t status = endpoint.Call(fAudioChannel, EPIC_SUBTYPE_WRAPPED_CALL,
-		&call, sizeof(call), &tag);
-	if (status != B_OK)
-		return status;
-	bigtime_t deadline = system_time() + 1000000;
+	aop_service service;
+	strlcpy(service.name, "aop-audio", sizeof(service.name));
+	service.endpoint = fAudioEndpoint;
+	service.channel = fAudioChannel;
+
 	uint32 retcode;
 	uint32 reply[2];
 	size_t replyLength = sizeof(reply);
-	while (!endpoint.CallDone(tag, &retcode, reply, &replyLength)) {
-		if (system_time() > deadline) {
-			endpoint.CancelCall(tag);
-			return B_TIMED_OUT;
-		}
-		_WaitForMessages(2000);
-		status = _Pump();
-		if (status != B_OK)
-			return status;
-	}
+	status_t status = _Call(service, EPIC_SUBTYPE_WRAPPED_CALL, &call,
+		sizeof(call), &retcode, reply, &replyLength, 1000000, "state");
+	if (status != B_OK)
+		return status;
 	if (retcode != 0 || replyLength < sizeof(reply))
 		return B_ERROR;
 	*_state = reply[1];

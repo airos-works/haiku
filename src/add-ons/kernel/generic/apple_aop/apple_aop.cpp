@@ -2,13 +2,23 @@
  * Copyright 2026, air/OS. All rights reserved.
  * Distributed under the terms of the MIT License.
  *
- * The built-in microphones of Apple Silicon Macs (M1 generation), which are
- * wired to the always-on processor (AOP): a coprocessor whose RTKit
- * firmware Apple's boot loader has loaded. The main CPU starts it, talks to
- * its audio service over AFK/EPIC (apple_afk.cpp), has it set up the PDM
- * microphones and their decimation filters, and switches the "high power
- * audio input" on. The samples (three channels, 48 kHz, 32 bit floats) then
- * arrive through the AOP's own audio DMA controller (aop_capture.cpp).
+ * The always-on processor (AOP) of Apple Silicon Macs (M1 generation): a
+ * coprocessor whose RTKit firmware Apple's boot loader has loaded. This
+ * driver starts it once and serves two of its services over AFK/EPIC
+ * (apple_afk.cpp):
+ *
+ * - the built-in microphones, which are wired to it: the audio service sets
+ *   up the PDM microphones and their decimation filters and switches the
+ *   "high power audio input" on; the samples (three channels, 48 kHz, 32 bit
+ *   floats) arrive through the AOP's own audio DMA controller
+ *   (aop_capture.cpp). The driver apple_aop_audio publishes them as
+ *   /dev/audio/hmulti/apple_aop/0.
+ * - the ambient light sensor (aop_als.cpp), which apple_aop_als publishes
+ *   as /dev/sensor/apple_als/0.
+ *
+ * A module (apple_aop_module.h), kept loaded: the coprocessor is started
+ * once and shared by the services' drivers, which the device file system
+ * may reload.
  *
  * References: Linux' drivers/soc/apple/aop.rs and sound/soc/apple/
  * aop_audio.rs ("GPL-2.0-only OR MIT", used under MIT; the filter tables
@@ -16,7 +26,8 @@
  * (MIT). Never the speakers: nothing here touches the I2S controllers.
  *
  * On unless /boot/home/config/settings/kernel/drivers/apple_aop says
- * "enable false". Publishes /dev/audio/hmulti/apple_aop/0.
+ * "enable false" (the AOP is left alone); "microphones false" and
+ * "light_sensor false" leave one service out.
  */
 
 
@@ -49,11 +60,9 @@ extern "C" {
 
 extern void* gFDT;
 
-int32 api_version = B_CUR_DRIVER_API_VERSION;
 bool gAppleAOPTrace = false;
 
 static AppleAOP* sAOP;
-static const char* sDeviceNames[] = { APPLE_AOP_DEVICE_NAME, NULL };
 
 
 static inline uint32
@@ -134,6 +143,9 @@ AppleAOP::AppleAOP(int node)
 	:
 	fNode(node),
 	fAudioNode(-1),
+	fLightSensorNode(-1),
+	fWantMicrophones(true),
+	fWantLightSensor(true),
 	fDartNode(-1),
 	fNub(0),
 	fNubSize(0),
@@ -151,6 +163,8 @@ AppleAOP::AppleAOP(int node)
 	fMemory(fDart, 0),
 	fRTKit("apple_aop"),
 	fRTKitAwake(false),
+	fServiceCount(0),
+	fLightSensor(NULL),
 	fAudioEndpoint(-1),
 	fAudioChannel(0),
 	fAudioReady(false),
@@ -173,6 +187,8 @@ AppleAOP::AppleAOP(int node)
 	fCapture.completed_sem = -1;
 	fCapture.vector = -1;
 	B_INITIALIZE_SPINLOCK(&fCapture.lock);
+	memset(fServices, 0, sizeof(fServices));
+	memset(fReportHooks, 0, sizeof(fReportHooks));
 }
 
 
@@ -180,6 +196,7 @@ AppleAOP::~AppleAOP()
 {
 	// What the coprocessor was given (RTKit's buffers, the AFK buffers)
 	// stays unless it let go of it.
+	delete fLightSensor;
 	if (fReadySem >= 0)
 		delete_sem(fReadySem);
 	mutex_destroy(&fLock);
@@ -233,18 +250,43 @@ AppleAOP::_FindDevices()
 	if (!read_phandle_cells(fNode, "iommus", fDartNode, fStream))
 		return B_BAD_DATA;
 
-	// the audio service's node, and its DMA controller's channel
+	// the services' nodes
 	for (int child = fdt_first_subnode(gFDT, fNode); child >= 0;
 			child = fdt_next_subnode(gFDT, child)) {
-		if (fdt_node_check_compatible(gFDT, child, "apple,aop-audio") == 0) {
+		const char* status = (const char*)fdt_getprop(gFDT, child, "status",
+			NULL);
+		if (status != NULL && strcmp(status, "okay") != 0)
+			continue;
+		if (fAudioNode < 0
+			&& fdt_node_check_compatible(gFDT, child, "apple,aop-audio") == 0) {
 			fAudioNode = child;
-			break;
+		}
+		if (fLightSensorNode < 0
+			&& fdt_node_check_compatible(gFDT, child, "apple,aop-als") == 0) {
+			fLightSensorNode = child;
 		}
 	}
+
+	INFO("AOP %#" B_PRIxPHYSADDR " (coprocessor %#" B_PRIxPHYSADDR
+		"), mailbox %#" B_PRIxPHYSADDR " (vector %" B_PRIu32 "), DART stream %"
+		B_PRIu32 "; services in the device tree:%s%s\n", fNub, fCoprocessor,
+		fMailbox, fMailboxVector, fStream, fAudioNode >= 0 ? " audio" : "",
+		fLightSensorNode >= 0 ? " light sensor" : "");
+	if (fMailboxVector == 0)
+		return B_BAD_DATA;
+	return B_OK;
+}
+
+
+/*!	The audio service's node, and its DMA controller's channel. */
+status_t
+AppleAOP::_FindAudioDevices()
+{
 	if (fAudioNode < 0) {
 		INFO("no audio node below the AOP\n");
 		return B_DEVICE_NOT_FOUND;
 	}
+	int length;
 	if (!read_phandle_cells(fAudioNode, "dmas", fCapture.node,
 			fCapture.channel)
 		|| fdt_node_check_compatible(gFDT, fCapture.node, "apple,admac") != 0
@@ -297,18 +339,13 @@ AppleAOP::_FindDevices()
 	const char* chassis = (const char*)fdt_getprop(gFDT, fAudioNode,
 		"apple,chassis-name", NULL);
 
-	INFO("AOP %#" B_PRIxPHYSADDR " (coprocessor %#" B_PRIxPHYSADDR
-		"), mailbox %#" B_PRIxPHYSADDR " (vector %" B_PRIu32 "), DART stream %"
-		B_PRIu32 "; microphones of \"%s %s\": DMA channel %" B_PRIu32
-		" (stream %" B_PRIu32 "), interrupt output %" B_PRIu32 " (AIC %"
-		B_PRIu32 ")%s\n", fNub, fCoprocessor, fMailbox, fMailboxVector,
-		fStream, kind != NULL ? kind : "?", chassis != NULL ? chassis : "?",
+	INFO("microphones of \"%s %s\": DMA channel %" B_PRIu32 " (stream %"
+		B_PRIu32 "), interrupt output %" B_PRIu32 " (AIC %" B_PRIu32 ")%s\n",
+		kind != NULL ? kind : "?", chassis != NULL ? chassis : "?",
 		fCapture.channel, fCapture.dart_stream, fCapture.interrupt_index,
 		fCapture.interrupt,
 		fdt_getprop(gFDT, fAudioNode, "apple,no-beamforming", NULL) != NULL
 			? ", no beam forming" : "");
-	if (fMailboxVector == 0)
-		return B_BAD_DATA;
 	return B_OK;
 }
 
@@ -421,6 +458,28 @@ AppleAOP::_ServiceAnnounced(void* cookie, uint32 endpoint, uint32 channel,
 		aop->fAudioEndpoint = endpoint;
 		aop->fAudioChannel = channel;
 	}
+	if (aop->_FindService(name) != NULL)
+		return;
+	if (aop->fServiceCount >= AOP_MAX_SERVICES) {
+		INFO("service \"%s\": no room\n", name);
+		return;
+	}
+	aop_service& service = aop->fServices[aop->fServiceCount];
+	strlcpy(service.name, name, sizeof(service.name));
+	service.endpoint = endpoint;
+	service.channel = channel;
+	aop->fServiceCount++;
+}
+
+
+const aop_service*
+AppleAOP::_FindService(const char* name) const
+{
+	for (int32 i = 0; i < fServiceCount; i++) {
+		if (strcmp(fServices[i].name, name) == 0)
+			return &fServices[i];
+	}
+	return NULL;
 }
 
 
@@ -428,10 +487,131 @@ void
 AppleAOP::_ReportReceived(void* cookie, uint32 endpoint, uint32 channel,
 	uint16 subtype, const uint8* data, size_t length)
 {
-	// (the light sensor's reports, voice trigger events and the like: none
-	// is asked for)
+	AppleAOP* aop = (AppleAOP*)cookie;
+	if (subtype == EPIC_SUBTYPE_FAKEHID_REPORT) {
+		for (size_t i = 0; i < B_COUNT_OF(aop->fReportHooks); i++) {
+			ReportHook& hook = aop->fReportHooks[i];
+			if (hook.hook != NULL && hook.endpoint == endpoint
+				&& hook.channel == channel) {
+				hook.hook(hook.cookie, data, length);
+				return;
+			}
+		}
+	}
+	// (voice trigger events and the like: none is asked for)
 	TRACE("report %#x on endpoint %#" B_PRIx32 ", channel %" B_PRIu32 ", %"
 		B_PRIuSIZE " bytes\n", subtype, endpoint, channel, length);
+}
+
+
+void
+AppleAOP::SetReportHook(const aop_service& service, aop_report_hook hook,
+	void* cookie)
+{
+	MutexLocker locker(fLock);
+	ReportHook* unused = NULL;
+	for (size_t i = 0; i < B_COUNT_OF(fReportHooks); i++) {
+		ReportHook& entry = fReportHooks[i];
+		if (entry.hook != NULL && entry.endpoint == service.endpoint
+			&& entry.channel == service.channel) {
+			// replaced, or (NULL) given up
+			entry.hook = hook;
+			entry.cookie = cookie;
+			return;
+		}
+		if (entry.hook == NULL && unused == NULL)
+			unused = &entry;
+	}
+	if (hook == NULL)
+		return;
+	if (unused == NULL) {
+		INFO("no room for the reports of \"%s\"\n", service.name);
+		return;
+	}
+	unused->endpoint = service.endpoint;
+	unused->channel = service.channel;
+	unused->cookie = cookie;
+	unused->hook = hook;
+}
+
+
+/*!	fLock is held. Reads the mailbox itself until the reply came. */
+status_t
+AppleAOP::_Call(const aop_service& service, uint16 subtype, const void* data,
+	size_t length, uint32* _retcode, void* output, size_t* _outputLength,
+	bigtime_t timeout, const char* what)
+{
+	if (!fRTKitAwake || fFailed || fShutDown)
+		return B_DEV_NOT_READY;
+	if (service.endpoint < AFK_FIRST_ENDPOINT
+		|| service.endpoint >= AFK_FIRST_ENDPOINT + AFK_ENDPOINT_COUNT) {
+		return B_BAD_VALUE;
+	}
+	AppleAFKEndpoint& endpoint
+		= fEndpoints[service.endpoint - AFK_FIRST_ENDPOINT];
+
+	int32 tag;
+	status_t status = endpoint.Call(service.channel, subtype, data, length,
+		&tag);
+	if (status != B_OK) {
+		INFO("%s: not sent: %s\n", what, strerror(status));
+		return status;
+	}
+
+	bigtime_t start = system_time();
+	uint32 retcode;
+	while (!endpoint.CallDone(tag, &retcode, output, _outputLength)) {
+		if (system_time() - start > timeout) {
+			endpoint.CancelCall(tag);
+			INFO("%s: no answer within %" B_PRId64 " ms\n", what,
+				timeout / 1000);
+			return B_TIMED_OUT;
+		}
+		_WaitForMessages(2000);
+		status = _Pump();
+		if (status != B_OK) {
+			INFO("%s: %s\n", what, strerror(status));
+			return status;
+		}
+	}
+	TRACE("%s: %#" B_PRIx32 " after %" B_PRId64 " us\n", what, retcode,
+		system_time() - start);
+	*_retcode = retcode;
+	return B_OK;
+}
+
+
+status_t
+AppleAOP::Call(const aop_service& service, uint16 subtype, const void* data,
+	size_t length, uint32* _retcode, void* output, size_t* _outputLength,
+	bigtime_t timeout)
+{
+	MutexLocker locker(fLock);
+	char what[48];
+	snprintf(what, sizeof(what), "%s call %#x", service.name, subtype);
+	return _Call(service, subtype, data, length, _retcode, output,
+		_outputLength, timeout, what);
+}
+
+
+/*!	Until the services that are wanted have announced themselves (they do
+	once every endpoint is started). fLock is held.
+*/
+bool
+AppleAOP::_WaitForServices(bool audio, bool als)
+{
+	bigtime_t deadline = system_time() + SERVICE_TIMEOUT;
+	while (true) {
+		if (_Pump() != B_OK)
+			return false;
+		bool missing = (audio && fAudioEndpoint < 0)
+			|| (als && _FindService("als") == NULL);
+		if (!missing)
+			return true;
+		if (system_time() > deadline)
+			return false;
+		_WaitForMessages(10000);
+	}
 }
 
 
@@ -458,12 +638,23 @@ AppleAOP::_Start()
 		return status;
 	}
 
+	bool microphones = fWantMicrophones;
+	if (microphones && _FindAudioDevices() != B_OK) {
+		INFO("the microphones are left out\n");
+		microphones = false;
+	}
+	bool lightSensor = fWantLightSensor && fLightSensorNode >= 0;
+	if (!microphones && !lightSensor) {
+		INFO("no service to serve\n");
+		return B_DEVICE_NOT_FOUND;
+	}
+
 	// Nothing else uses this DART: reset, and translating for the
 	// coprocessor and its DMA controller (as Linux has it).
 	status = fDart.Init(fDartNode);
 	if (status == B_OK)
 		status = fDart.AttachStream(fStream);
-	if (status == B_OK)
+	if (status == B_OK && microphones)
 		status = fDart.AttachStream(fCapture.dart_stream);
 	if (status != B_OK) {
 		INFO("its DART: %s\n", strerror(status));
@@ -521,20 +712,12 @@ AppleAOP::_Start()
 		started++;
 	}
 
-	// until the audio service has announced itself
-	bigtime_t deadline = system_time() + SERVICE_TIMEOUT;
-	while (fAudioEndpoint < 0) {
-		status = _Pump();
-		if (status != B_OK)
-			return status;
-		if (fAudioEndpoint >= 0)
-			break;
-		if (system_time() > deadline) {
-			INFO("no audio service announced within %d s (%" B_PRIu32
-				" endpoints started)\n", SERVICE_TIMEOUT / 1000000, started);
-			return B_TIMED_OUT;
-		}
-		_WaitForMessages(10000);
+	// until the services have announced themselves
+	if (!_WaitForServices(microphones, lightSensor)) {
+		if (fRTKit.HasCrashed())
+			return B_ERROR;
+		INFO("not every service announced itself within %d s (%" B_PRIu32
+			" endpoints started)\n", SERVICE_TIMEOUT / 1000000, started);
 	}
 	// what the other endpoints still have to say about their rings
 	_Pump();
@@ -542,21 +725,65 @@ AppleAOP::_Start()
 	uint32 running = 0;
 	for (uint32 i = 0; i < AFK_ENDPOINT_COUNT; i++)
 		running += fEndpoints[i].Running() ? 1 : 0;
-	INFO("%" B_PRIu32 " AFK endpoints started, %" B_PRIu32 " running; the "
-		"audio service is on endpoint %#" B_PRIx32 ", channel %" B_PRIu32
-		" (%" B_PRId64 " ms)\n", started, running, fAudioEndpoint,
-		fAudioChannel, (system_time() - start) / 1000);
-
-	status = _AudioSetup();
-	if (status != B_OK)
-		return status;
-	fAudioReady = true;
-
-	status = _CaptureInit();
-	if (status != B_OK) {
-		INFO("the DMA controller: %s\n", strerror(status));
-		return status;
+	char services[128];
+	size_t used = 0;
+	services[0] = '\0';
+	for (int32 i = 0; i < fServiceCount && used < sizeof(services); i++) {
+		used += snprintf(services + used, sizeof(services) - used,
+			"%s%s (%#" B_PRIx32 ")", i > 0 ? ", " : "", fServices[i].name,
+			fServices[i].endpoint);
 	}
+	INFO("%" B_PRIu32 " AFK endpoints started, %" B_PRIu32 " running; "
+		"services: %s (%" B_PRId64 " ms)\n", started, running,
+		fServiceCount > 0 ? services : "none", (system_time() - start) / 1000);
+
+	if (microphones && fAudioEndpoint < 0) {
+		INFO("no audio service: no microphones\n");
+		microphones = false;
+	}
+	if (microphones) {
+		INFO("the audio service is on endpoint %#" B_PRIx32 ", channel %"
+			B_PRIu32 "\n", fAudioEndpoint, fAudioChannel);
+		status = _AudioSetup();
+		if (status == B_OK) {
+			status = _CaptureInit();
+			if (status != B_OK)
+				INFO("the DMA controller: %s\n", strerror(status));
+		}
+		if (status == B_OK)
+			fAudioReady = true;
+		else {
+			INFO("no microphones: %s\n", strerror(status));
+			_CaptureUninit();
+		}
+	}
+
+	const aop_service* als = lightSensor ? _FindService("als") : NULL;
+	if (lightSensor && als == NULL)
+		INFO("no light sensor service\n");
+	if (als != NULL) {
+		AOPLightSensor* sensor = new(std::nothrow) AOPLightSensor(*this,
+			*als);
+		if (sensor == NULL)
+			status = B_NO_MEMORY;
+		else {
+			// (its calls take the lock and read the mailbox themselves)
+			mutex_unlock(&fLock);
+			status = sensor->Init();
+			mutex_lock(&fLock);
+		}
+		if (status == B_OK)
+			fLightSensor = sensor;
+		else {
+			INFO("no light sensor: %s\n", strerror(status));
+			if (sensor != NULL)
+				sensor->Uninit();
+			delete sensor;
+		}
+	}
+
+	if (!fAudioReady && fLightSensor == NULL)
+		return B_DEVICE_NOT_FOUND;
 	return B_OK;
 }
 
@@ -621,7 +848,8 @@ AppleAOP::_Run()
 		return;
 	}
 	fReady = true;
-	INFO("ready: %s\n", APPLE_AOP_DEVICE_NAME);
+	INFO("ready:%s%s\n", fAudioReady ? " microphones" : "",
+		fLightSensor != NULL ? " light sensor" : "");
 	release_sem(fReadySem);
 
 	// From here on: whatever the coprocessor says, read as it comes (its
@@ -664,6 +892,10 @@ AppleAOP::Init()
 		fGain = strtol(gain, NULL, 10);
 		fGain = max_c(min_c(fGain, GAIN_MAX), GAIN_MIN);
 	}
+	fWantMicrophones = get_driver_boolean_parameter(settings, "microphones",
+		true, true);
+	fWantLightSensor = get_driver_boolean_parameter(settings, "light_sensor",
+		true, true);
 	unload_driver_settings(settings);
 	fGainFactor = apple_aop_gain_factor(fGain);
 
@@ -690,6 +922,8 @@ AppleAOP::Init()
 void
 AppleAOP::Uninit()
 {
+	if (fLightSensor != NULL)
+		fLightSensor->Uninit();
 	{
 		MutexLocker streamLocker(fStreamLock);
 		if (fCapturing)
@@ -729,69 +963,7 @@ AppleAOP::Shutdown()
 }
 
 
-//	#pragma mark - device
-
-
-static status_t
-aop_open(const char* name, uint32 flags, void** _cookie)
-{
-	*_cookie = NULL;
-	if (sAOP == NULL)
-		return B_NO_INIT;
-	sAOP->Opened();
-	return B_OK;
-}
-
-
-static status_t
-aop_close(void* cookie)
-{
-	if (sAOP != NULL)
-		sAOP->Closed();
-	return B_OK;
-}
-
-
-static status_t
-aop_free(void* cookie)
-{
-	return B_OK;
-}
-
-
-static status_t
-aop_read(void* cookie, off_t position, void* buffer, size_t* _length)
-{
-	*_length = 0;
-	return B_NOT_ALLOWED;
-}
-
-
-static status_t
-aop_write(void* cookie, off_t position, const void* buffer, size_t* _length)
-{
-	*_length = 0;
-	return B_NOT_ALLOWED;
-}
-
-
-static status_t
-aop_control(void* cookie, uint32 op, void* buffer, size_t length)
-{
-	if (sAOP == NULL)
-		return B_NO_INIT;
-	return sAOP->Control(op, buffer, length);
-}
-
-
-static device_hooks sDeviceHooks = {
-	aop_open,
-	aop_close,
-	aop_free,
-	aop_control,
-	aop_read,
-	aop_write,
-};
+//	#pragma mark - module
 
 
 static void
@@ -802,8 +974,8 @@ aop_shutdown_hook(bool reboot, void* cookie)
 }
 
 
-/*!	The AOP of an M1 (t8103) with an audio service node: the boot arguments
-	written here are that SoC's.
+/*!	The AOP of an M1 (t8103): the boot arguments written here are that
+	SoC's.
 */
 static int
 find_node()
@@ -823,19 +995,92 @@ find_node()
 }
 
 
-status_t
-init_hardware()
+static bool
+aop_has_microphones()
 {
-	return find_node() >= 0 ? B_OK : B_DEVICE_NOT_FOUND;
+	return sAOP != NULL && sAOP->HasMicrophones();
 }
 
 
-status_t
-init_driver()
+static void
+aop_microphones_opened()
+{
+	if (sAOP != NULL)
+		sAOP->Opened();
+}
+
+
+static void
+aop_microphones_closed()
+{
+	if (sAOP != NULL)
+		sAOP->Closed();
+}
+
+
+static status_t
+aop_microphones_control(uint32 op, void* buffer, size_t length)
+{
+	if (!aop_has_microphones())
+		return B_NO_INIT;
+	return sAOP->Control(op, buffer, length);
+}
+
+
+static bool
+aop_has_light_sensor()
+{
+	return sAOP != NULL && sAOP->LightSensor() != NULL;
+}
+
+
+static status_t
+aop_light_sensor_open()
+{
+	if (!aop_has_light_sensor())
+		return B_NO_INIT;
+	return sAOP->LightSensor()->Open();
+}
+
+
+static void
+aop_light_sensor_close()
+{
+	if (aop_has_light_sensor())
+		sAOP->LightSensor()->Close();
+}
+
+
+static status_t
+aop_light_sensor_read(off_t position, void* buffer, size_t* _length)
+{
+	if (!aop_has_light_sensor()) {
+		*_length = 0;
+		return B_NO_INIT;
+	}
+	return sAOP->LightSensor()->Read(position, buffer, _length);
+}
+
+
+static status_t
+aop_light_sensor_control(uint32 op, void* buffer, size_t length)
+{
+	if (!aop_has_light_sensor())
+		return B_NO_INIT;
+	return sAOP->LightSensor()->Control(op, buffer, length);
+}
+
+
+/*!	The coprocessor is started when the module is first asked for, once:
+	whatever comes of it stays (B_KEEP_LOADED), so that the drivers of its
+	services can be reloaded without a second start.
+*/
+static status_t
+aop_init()
 {
 	int node = find_node();
 	if (node < 0)
-		return B_DEVICE_NOT_FOUND;
+		return B_NOT_SUPPORTED;
 
 	void* settings = load_driver_settings(APPLE_AOP_SETTINGS);
 	bool enabled = get_driver_boolean_parameter(settings, "enable", true,
@@ -843,7 +1088,7 @@ init_driver()
 	unload_driver_settings(settings);
 	if (!enabled) {
 		dprintf("apple_aop: off (\"enable false\" in its settings)\n");
-		return B_DEVICE_NOT_FOUND;
+		return B_OK;
 	}
 
 	AppleAOP* aop = new(std::nothrow) AppleAOP(node);
@@ -851,9 +1096,10 @@ init_driver()
 		return B_NO_MEMORY;
 	status_t status = aop->Init();
 	if (status != B_OK) {
+		// not tried again before the next start
 		aop->Uninit();
 		delete aop;
-		return status;
+		return B_OK;
 	}
 	sAOP = aop;
 	register_shutdown_hook(aop_shutdown_hook, NULL);
@@ -861,8 +1107,8 @@ init_driver()
 }
 
 
-void
-uninit_driver()
+static void
+aop_uninit()
 {
 	if (sAOP == NULL)
 		return;
@@ -873,15 +1119,42 @@ uninit_driver()
 }
 
 
-const char**
-publish_devices()
+static status_t
+aop_std_ops(int32 op, ...)
 {
-	return sDeviceNames;
+	switch (op) {
+		case B_MODULE_INIT:
+			return aop_init();
+		case B_MODULE_UNINIT:
+			aop_uninit();
+			return B_OK;
+		default:
+			return B_ERROR;
+	}
 }
 
 
-device_hooks*
-find_device(const char* name)
-{
-	return &sDeviceHooks;
-}
+static apple_aop_module_info sAppleAOPModule = {
+	{
+		APPLE_AOP_MODULE_NAME,
+		// The coprocessor is started once: a quiesced AOP is not started
+		// a second time.
+		B_KEEP_LOADED,
+		aop_std_ops
+	},
+	aop_has_microphones,
+	aop_microphones_opened,
+	aop_microphones_closed,
+	aop_microphones_control,
+	aop_has_light_sensor,
+	aop_light_sensor_open,
+	aop_light_sensor_close,
+	aop_light_sensor_read,
+	aop_light_sensor_control
+};
+
+
+module_info* modules[] = {
+	(module_info*)&sAppleAOPModule,
+	NULL
+};
