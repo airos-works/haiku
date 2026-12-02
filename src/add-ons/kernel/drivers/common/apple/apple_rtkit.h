@@ -119,6 +119,12 @@ public:
 
 			bool				HasCrashed() const { return fCrashed; }
 
+	//!	Whether the firmware listed \a endpoint (known after Boot()).
+			bool				HasEndpoint(uint32 endpoint) const
+									{ return endpoint < 64
+										&& (fEndpoints & (1ULL << endpoint))
+											!= 0; }
+
 private:
 			struct Buffer {
 				area_id			area;
