@@ -20,16 +20,23 @@ enum FirmwareKind {
 	kWifiFirmware,
 		// "brcm/brcmfmac<chip>-pcie.apple,<board>...": the firmware, its
 		// NVRAM files, the regulatory and the transmit power tables
-	kBluetoothFirmware
+	kBluetoothFirmware,
 		// "brcm/brcmbt<chip>-apple,<board>...": the firmware and its
 		// "PTB" table
+	kAOPCalibration
+		// "apple/aop-als-cal.bin": the calibration of the ambient light
+		// sensor behind the always-on processor (the archive has the one of
+		// the Mac it was made on)
 };
+
+#define FIRMWARE_KIND_COUNT	3
 
 
 /*!	Whether the archive's file \a name is firmware of a Broadcom Wi-Fi or
 	Bluetooth module of this machine: of a board in \a boardTypes (the
 	device tree's "brcm,board-type" values, as "apple,santorini"), or of any
-	board if the list is empty. \a _fileName is the name without directory.
+	board if the list is empty; or the light sensor's calibration. \a
+	_fileName is the name without directory.
 */
 FirmwareKind firmware_kind(const std::string& name,
 	const std::vector<std::string>& boardTypes, std::string& _fileName);
@@ -39,6 +46,7 @@ struct ImportOptions {
 	std::vector<std::string>	boardTypes;
 	std::string					wifiDirectory;
 	std::string					bluetoothDirectory;
+	std::string					aopDirectory;
 	bool						dryRun;
 	bool						verbose;
 
@@ -50,6 +58,7 @@ struct ImportResult {
 		// the paths of what is installed now
 	uint32_t					wifiFiles;
 	uint32_t					bluetoothFiles;
+	uint32_t					aopFiles;
 	uint64_t					bytes;
 	bool						hadWifiImage;
 		// a Wi-Fi firmware image of this machine was there before: its
@@ -59,7 +68,8 @@ struct ImportResult {
 	std::string					error;
 
 	ImportResult()
-		: wifiFiles(0), bluetoothFiles(0), bytes(0), hadWifiImage(false) {}
+		: wifiFiles(0), bluetoothFiles(0), aopFiles(0), bytes(0),
+		hadWifiImage(false) {}
 };
 
 

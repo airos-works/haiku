@@ -24,7 +24,7 @@ fail() {
 
 echo "-- on this machine as it is (no Mac): nothing may happen"
 rm -rf "$firmware/broadcomfmac/apple-bwfm" "$firmware/bcm4377" \
-	"$firmware/apple_firmware_import.stamp"
+	"$firmware/apple_aop" "$firmware/apple_firmware_import.stamp"
 apple_firmware_import -v || fail "exit status $?"
 [ -e "$firmware/apple_firmware_import.stamp" ] && fail "something was imported"
 
@@ -34,14 +34,16 @@ count=0
 while read -r kind file sum; do
 	if [ $kind = wifi ]; then
 		path=$firmware/broadcomfmac/apple-bwfm/$file
+	elif [ $kind = aop ]; then
+		path=$firmware/apple_aop/$file
 	else
 		path=$firmware/bcm4377/$file
 	fi
 	[ "$(sha256sum < "$path" | cut -d' ' -f1)" = $sum ] || fail "$path"
 	count=$((count + 1))
 done < "$expected"
-found=$(find "$firmware/broadcomfmac/apple-bwfm" "$firmware/bcm4377" -type f \
-	| wc -l)
+found=$(find "$firmware/broadcomfmac/apple-bwfm" "$firmware/bcm4377" \
+	"$firmware/apple_aop" -type f | wc -l)
 [ $found = $count ] || fail "$found files, $count expected"
 cat "$firmware/apple_firmware_import.stamp"
 
