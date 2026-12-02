@@ -10,8 +10,17 @@
 #include <kernel/arch/arm64/arm_registers.h>
 
 
-// GICv3 physical LPIs start at INTID 8192. Retain hardware IDs in dispatch.
-#define NUM_IO_VECTORS			16384
+// The kernel's static interrupt tables cover INTIDs 0 to 1023: the GIC's
+// SGIs, PPIs and SPIs, the Apple AIC's inputs, and the vectors PCIe
+// controllers allocate for the MSIs they demultiplex themselves.
+#define NUM_IO_VECTORS			1024
+
+// GICv3 physical LPIs keep their INTIDs (8192 and up, 14 ID bits as the ITS
+// drivers set them up) as vector numbers. Only an ITS hands them out, so
+// the kernel allocates their state when the ITS driver reserves them
+// (interrupts.cpp) instead of in the static tables.
+#define EXTENDED_IO_VECTOR_BASE		8192
+#define NUM_EXTENDED_IO_VECTORS		8192
 
 static inline void
 arch_int_enable_interrupts_inline(void)

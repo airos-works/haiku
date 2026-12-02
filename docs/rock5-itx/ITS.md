@@ -49,9 +49,11 @@ Initialization refuses active LPIs on any Redistributor and requires ITS1 to
 be disabled and quiescent before writing table descriptors. Device and
 collection tables are flat, with 64 KiB pages; the command queue is 64 KiB.
 Register readbacks must match. CPU 0 receives its own pending table; property
-IDbits is 13, covering hardware IDs through 16383. Kernel vector storage now
-covers that range and dispatch decodes the complete 24-bit IAR. IDs 8192 through
-8223 are reserved for this initial profile; LPIs use edge-triggered dispatch.
+IDbits is 13, covering hardware IDs through 16383. Vector numbers are the
+hardware IDs: the kernel allocates the state of an LPI vector when the ITS
+reserves it (its static tables cover IDs below 1024 only, #255), and dispatch
+decodes the complete 24-bit IAR. IDs 8192 through 8223 are reserved for this
+initial profile; LPIs use edge-triggered dispatch.
 Other CPU Redistributors remain without LPI tables.
 
 The PCI core now accepts optional host attributes for the MSI controller and
