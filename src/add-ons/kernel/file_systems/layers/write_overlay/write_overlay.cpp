@@ -50,6 +50,14 @@ status_t publish_overlay_vnode(fs_volume *volume, ino_t inodeNumber,
 
 class OverlayInode;
 
+// what RemoveEntry() may remove: unlink() and rmdir() each want their own
+// kind, and an entry that is replaced has to be of the kind replacing it
+enum {
+	ANY_ENTRY = 0,
+	DIRECTORY_ENTRY,
+	NON_DIRECTORY_ENTRY
+};
+
 struct open_cookie {
 	OverlayInode *	node;
 	int				open_mode;
@@ -146,6 +154,7 @@ public:
 		void				SetParentDir(OverlayInode *parentDir);
 		OverlayInode *		ParentDir() { return fParentDir; }
 
+		bool				IsDirectory();
 		bool				IsNonEmptyDirectory();
 
 		status_t			Lookup(const char *name, ino_t *inodeNumber);
@@ -193,9 +202,11 @@ public:
 		status_t			ReadSymlink(char *buffer, size_t *bufferSize);
 
 		status_t			AddEntry(overlay_dirent *entry,
-								bool attribute = false);
+								bool attribute = false,
+								int replaceKind = ANY_ENTRY);
 		status_t			RemoveEntry(const char *name,
-								overlay_dirent **entry, bool attribute = false);
+								overlay_dirent **entry, bool attribute = false,
+								int kind = ANY_ENTRY);
 
 private:
 		status_t			_Open(int openMode, void **cookie);
@@ -398,6 +409,17 @@ OverlayInode::SetParentDir(OverlayInode *parentDir)
 	fParentDir = parentDir;
 	if (fHasDirents && fDirentCount >= 2)
 		fDirents[1]->inode_number = parentDir->InodeNumber();
+}
+
+
+bool
+OverlayInode::IsDirectory()
+{
+	RecursiveLocker locker(fLock);
+	if (!fHasStat)
+		_PopulateStat();
+
+	return S_ISDIR(fStat.st_mode);
 }
 
 
@@ -1056,7 +1078,7 @@ OverlayInode::CreateDir(const char *name, int perms)
 status_t
 OverlayInode::RemoveDir(const char *name)
 {
-	return RemoveEntry(name, NULL);
+	return RemoveEntry(name, NULL, false, DIRECTORY_ENTRY);
 }
 
 
@@ -1176,8 +1198,11 @@ OverlayInode::ReadSymlink(char *buffer, size_t *bufferSize)
 }
 
 
+/*!	Adds \a entry, replacing one of the same name; that one has to be of
+	\a replaceKind (for rename(), the kind of \a entry).
+*/
 status_t
-OverlayInode::AddEntry(overlay_dirent *entry, bool attribute)
+OverlayInode::AddEntry(overlay_dirent *entry, bool attribute, int replaceKind)
 {
 	RecursiveLocker locker(fLock);
 	if (!attribute && !fHasDirents)
@@ -1185,9 +1210,9 @@ OverlayInode::AddEntry(overlay_dirent *entry, bool attribute)
 	else if (attribute && !fHasAttributeDirents)
 		_PopulateAttributeDirents();
 
-	status_t result = RemoveEntry(entry->name, NULL, attribute);
+	status_t result = RemoveEntry(entry->name, NULL, attribute, replaceKind);
 	if (result != B_OK && result != B_ENTRY_NOT_FOUND)
-		return B_FILE_EXISTS;
+		return replaceKind == ANY_ENTRY ? B_FILE_EXISTS : result;
 
 	overlay_dirent **newDirents = (overlay_dirent **)realloc(
 		attribute ? fAttributeDirents : fDirents,
@@ -1211,10 +1236,18 @@ OverlayInode::AddEntry(overlay_dirent *entry, bool attribute)
 }
 
 
+/*!	Removes the entry \a name. With \a _entry, it is only taken out of the
+	directory and returned; otherwise it is removed for good, and it has to
+	be of \a kind, as BFS checks it: unlink() of a directory fails with
+	B_IS_A_DIRECTORY, rmdir() of anything else with B_NOT_A_DIRECTORY.
+*/
 status_t
 OverlayInode::RemoveEntry(const char *name, overlay_dirent **_entry,
-	bool attribute)
+	bool attribute, int kind)
 {
+	if (!attribute && (strcmp(name, ".") == 0 || strcmp(name, "..") == 0))
+		return B_NOT_ALLOWED;
+
 	RecursiveLocker locker(fLock);
 	if (!attribute && !fHasDirents)
 		_PopulateDirents();
@@ -1227,7 +1260,7 @@ OverlayInode::RemoveEntry(const char *name, overlay_dirent **_entry,
 		overlay_dirent *entry = dirents[i];
 		if (strcmp(entry->name, name) == 0) {
 			if (_entry == NULL && !attribute) {
-				// check for non-empty directories when trying
+				// check the kind, and for non-empty directories, when trying
 				// to dispose the entry
 				OverlayInode *node = NULL;
 				status_t result = get_vnode(Volume(), entry->inode_number,
@@ -1235,7 +1268,12 @@ OverlayInode::RemoveEntry(const char *name, overlay_dirent **_entry,
 				if (result != B_OK)
 					return result;
 
-				if (node->IsNonEmptyDirectory())
+				bool isDirectory = node->IsDirectory();
+				if (kind == DIRECTORY_ENTRY && !isDirectory)
+					result = B_NOT_A_DIRECTORY;
+				else if (kind == NON_DIRECTORY_ENTRY && isDirectory)
+					result = B_IS_A_DIRECTORY;
+				else if (node->IsNonEmptyDirectory())
 					result = B_DIRECTORY_NOT_EMPTY;
 
 				put_vnode(Volume(), entry->inode_number);
@@ -1989,7 +2027,8 @@ static status_t
 overlay_unlink(fs_volume *volume, fs_vnode *vnode, const char *name)
 {
 	TRACE("unlink: \"%s\"\n", name);
-	return ((OverlayInode *)vnode->private_node)->RemoveEntry(name, NULL);
+	return ((OverlayInode *)vnode->private_node)->RemoveEntry(name, NULL,
+		false, NON_DIRECTORY_ENTRY);
 }
 
 
@@ -2006,6 +2045,14 @@ overlay_rename(fs_volume *volume, fs_vnode *vnode,
 	if (result != B_OK)
 		return result;
 
+	// an entry it replaces has to be of its kind, as on BFS
+	int kind = ANY_ENTRY;
+	OverlayInode *node = NULL;
+	if (get_vnode(volume, entry->inode_number, (void **)&node) == B_OK) {
+		kind = node->IsDirectory() ? DIRECTORY_ENTRY : NON_DIRECTORY_ENTRY;
+		put_vnode(volume, entry->inode_number);
+	}
+
 	char *oldName = entry->name;
 	entry->name = strdup(toName);
 	if (entry->name == NULL) {
@@ -2016,7 +2063,7 @@ overlay_rename(fs_volume *volume, fs_vnode *vnode,
 		return B_NO_MEMORY;
 	}
 
-	result = toNode->AddEntry(entry);
+	result = toNode->AddEntry(entry, false, kind);
 	if (result != B_OK) {
 		free(entry->name);
 		entry->name = oldName;
@@ -2026,7 +2073,7 @@ overlay_rename(fs_volume *volume, fs_vnode *vnode,
 		return result;
 	}
 
-	OverlayInode *node = NULL;
+	node = NULL;
 	result = get_vnode(volume, entry->inode_number, (void **)&node);
 	if (result == B_OK && node != NULL) {
 		node->SetName(entry->name);
