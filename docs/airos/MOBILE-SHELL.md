@@ -121,6 +121,15 @@ Both are in every image and do nothing until a running shell asks
     word by word. When it lifts, the shell shows the edit menu over the
     selection. Over Tracker's windows, whose contents are icons, a long
     press is the secondary click (context menus) instead.
+  - Where an application asked for direct touch (Mobile Kit's
+    `SetDirectTouch()`, a drawing canvas), a finger is a mouse: the press
+    goes out at once, the moves and the release as they come, with no
+    scrolling, axis lock, selection or edit menu. The application sends the
+    shell `'mVdt'` with its window's messenger, the view's rectangle on the
+    screen and the flag, again whenever the rectangle changes; the shell
+    passes the rectangles of the window in front (up to eight, clipped to it
+    and to the work area) to the filter as `kMobileDirectAreas`. A shell or
+    filter from before this ignores the message, and the finger scrolls.
 
 One fix this needed is in the system rather than in the shell: the tablet
 device add-on now sends the pointer's move before a press that lands

@@ -30,6 +30,11 @@
 	  the primary button over what was pressed). Where it asks for a secondary click instead (over Tracker's
 	  windows, and on the desktop), that is what a long press does, and the
 	  rest of that touch is dropped.
+	- Where the application draws with the finger (a canvas that asked
+	  through Mobile Kit's SetDirectTouch(), and the shell passed on as a
+	  "direct" rectangle), a finger that comes down is a mouse: the press
+	  goes out at once, the moves and the release as they come. Held
+	  still, it stays pressed. Only a tap's release waits as a tap's does.
 
 	It only ever does this
 	- while the application that asked for it runs (it writes the rectangle
@@ -107,11 +112,14 @@ private:
 				kGliding,		// it has lifted, the page glides on
 				kMenuPressed,	// a long press clicked the secondary
 								// button; the rest of the touch goes
-				kSelecting		// a long press selects; the rest of the
+				kSelecting,		// a long press selects; the rest of the
 								// touch drags as it is
+				kDirect			// in a direct rectangle: the touch goes
+								// as it is
 			};
 
 			bool				_Wanted(BPoint where);
+			bool				_Direct(BPoint where) const;
 			void				_Wake();
 	static	status_t			_Watcher(void* data);
 			bigtime_t			_NextDeadline() const;
@@ -132,6 +140,8 @@ private:
 			BMessenger			fOwnerMessenger;
 			BRect				fArea;
 			uint32				fFlags;
+			BRect				fDirect[kMaxDirectAreas];
+			int32				fDirectCount;
 
 			// Never started: it is only here to enqueue events from the
 			// watcher thread.
@@ -172,6 +182,7 @@ MobileTouchFilter::MobileTouchFilter()
 	:
 	fOwner(-1),
 	fFlags(0),
+	fDirectCount(0),
 	fInjector(NULL),
 	fLock("mobile touch"),
 	fWatcher(-1),
@@ -278,6 +289,16 @@ MobileTouchFilter::Filter(BMessage* message, BList* outList)
 				_Tell(began);
 			}
 
+			if (_Direct(where)) {
+				// a mouse: the press goes now
+				fOrigin = where;
+				fDownTime = system_time();
+				fState = kDirect;
+				if (!outList->IsEmpty())
+					outList->AddItem(new BMessage(*message));
+				return B_DISPATCH_MESSAGE;
+			}
+
 			fHeld = new BMessage(*message);
 			fOrigin = where;
 			fDownTime = system_time();
@@ -322,6 +343,17 @@ MobileTouchFilter::Filter(BMessage* message, BList* outList)
 			switch (fState) {
 				case kMenuPressed:
 					fState = kIdle;
+					return B_SKIP_MESSAGE;
+
+				case kDirect:
+					fState = kIdle;
+					if (system_time() >= fDownTime + kTapLength)
+						return B_DISPATCH_MESSAGE;
+					// a tap: its release waits as a held back tap's does
+					fRelease = new BMessage(*message);
+					fRelease->AddBool(kLateField, true);
+					fReleaseAt = fDownTime + kTapLength;
+					_Wake();
 					return B_SKIP_MESSAGE;
 
 				case kSelecting:
@@ -405,6 +437,20 @@ MobileTouchFilter::_Wanted(BPoint where)
 }
 
 
+/*!	Whether \a where is in one of the direct rectangles. Called with the lock
+	held.
+*/
+bool
+MobileTouchFilter::_Direct(BPoint where) const
+{
+	for (int32 i = 0; i < fDirectCount; i++) {
+		if (fDirect[i].Contains(where))
+			return true;
+	}
+	return false;
+}
+
+
 /*!	Has the watcher look at the deadlines again. */
 void
 MobileTouchFilter::_Wake()
@@ -460,7 +506,8 @@ MobileTouchFilter::_NextDeadline() const
 void
 MobileTouchFilter::_ReadPort(const port_message_info& info)
 {
-	char buffer[sizeof(mobile_hold_area)];
+	char buffer[sizeof(mobile_hold_area) > sizeof(mobile_direct_areas)
+		? sizeof(mobile_hold_area) : sizeof(mobile_direct_areas)];
 	int32 code;
 	ssize_t size = read_port_etc(fPort, &code, buffer, sizeof(buffer),
 		B_RELATIVE_TIMEOUT, 0);
@@ -478,11 +525,30 @@ MobileTouchFilter::_ReadPort(const port_message_info& info)
 				if (info.sender_team != fOwner) {
 					fOwner = info.sender_team;
 					fOwnerMessenger = BMessenger(NULL, fOwner);
+					fDirectCount = 0;
 				}
 				fArea.Set(area.left, area.top, area.right, area.bottom);
 				fFlags = area.flags;
-			} else if (info.sender_team == fOwner)
+			} else if (info.sender_team == fOwner) {
 				fOwner = -1;
+				fDirectCount = 0;
+			}
+			break;
+		}
+
+		case kMobileDirectAreas:
+		{
+			mobile_direct_areas areas;
+			if (size != (ssize_t)sizeof(areas) || info.sender_team != fOwner)
+				break;
+			memcpy(&areas, buffer, sizeof(areas));
+			fDirectCount = 0;
+			for (int32 i = 0; i < areas.count && i < kMaxDirectAreas; i++) {
+				BRect rect(areas.rects[i][0], areas.rects[i][1],
+					areas.rects[i][2], areas.rects[i][3]);
+				if (rect.IsValid())
+					fDirect[fDirectCount++] = rect;
+			}
 			break;
 		}
 

@@ -101,6 +101,22 @@ The system Open, Save and folder-selection panels adapt automatically. Use the o
 
 The kit is header-only. An application that is built with SDKs older than the air/OS release it targets can carry a copy of `MobileKit.h` and include it by path; `B_MOBILE_KIT_VERSION` tells which version a copy provides.
 
+## Direct touch (version 4)
+
+Under the shell a finger that moves scrolls what is under it, locked to one axis when it starts mostly one way, and a finger held still selects text and brings up the shell's edit menu. On a canvas a finger should draw instead. `B_MOBILE_KIT_VERSION` 4 adds
+
+```cpp
+BMobileKit::SetDirectTouch(fCanvas, true);       // the whole view
+BMobileKit::SetDirectTouch(fGpuView, canvasRect); // part of it, in its coordinates
+BMobileKit::SetDirectTouch(this, true);           // a whole window
+```
+
+A finger that comes down inside such a view is a mouse there: the view gets `MouseDown()` where the finger lands, `MouseMoved()` with the primary button down as it moves, in any direction, and `MouseUp()` where it lifts. A finger held still stays pressed: no selection, no edit menu, no secondary click. A tap is a click. Fingers elsewhere in the window scroll and select as before, so put direct touch on the canvas only and keep its scroll bars or a hand tool for panning, or switch it off while a pan or select tool is chosen (`SetDirectTouch(view, false)`). Mice, touchpads and the desktop are not affected.
+
+Call it with the window locked and the view attached (the window's constructor is fine). The kit keeps the shell told of the view's rectangle on the screen as the window moves and resizes, as the layout moves the view, and as it hides and shows, and tells a shell that starts later when it adopts the window. The variant with a rectangle is for a view that draws a whole interface itself, such as the GPU surface of an egui application: call it again whenever the canvas moves within the view, and with an invalid rectangle to switch it off. Switch direct touch off before removing a view; a view that is removed anyway is dropped at the window's next update.
+
+Without a shell, and with a shell or touch filter from before version 4, nothing changes: the finger scrolls as before. A canvas that wants to draw under such a shell too can keep reading the scroll gesture (`be:wheel_phase` and `be:wheel_pixel_delta_*`), as airShot does.
+
 ## Preferences panels
 
 The preferences panels share a touch layout after the iPhone's Settings, in the private header `headers/private/preferences/MobilePreferences.h` (`UsePrivateHeaders preferences` in a Jamfile). A `Page` is a metal bar with Back and a title over a `TableView` or other content; `AddHeader`, `AddRow` (a value with a chevron), `AddSwitch` and `AddChoice` (a check mark) fill it, and `AddMenuChoices` lists a desktop pop-up menu's items as choices that `InvokeMenuChoice` marks and invokes as the menu would. A `Navigator` drills down from its root page; made with `split` true, a window at least 18 touch targets wide shows the root as a column on the left and the page opened from it on the right, as on an iPad. `Presentation::Set(window, desktop, mobile, on)` swaps the desktop view and the navigator, frees the window's size limits while mobile and puts them back after; `DesktopFrame()` is the frame to save while mobile. `ColorPalette` and `SwatchBitmap` are a palette of colours to tap and a colour row's icon.
