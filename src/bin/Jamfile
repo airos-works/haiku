@@ -303,6 +303,8 @@ SubInclude HAIKU_TOP src bin writembr ;
 SubInclude HAIKU_TOP src bin hmulti_record ;
 # streams the Apple Silicon camera (apple_isp) and prints statistics
 SubInclude HAIKU_TOP src bin isp_grab ;
+# decodes H.264 on the Apple Silicon video decoder (apple_avd), checks it
+SubInclude HAIKU_TOP src bin avd_decode ;
 # the lab's tool for the Apple Silicon GPU driver (apple_agx)
 SubInclude HAIKU_TOP src bin agx_tool ;
 
