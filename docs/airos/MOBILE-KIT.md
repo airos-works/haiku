@@ -101,6 +101,12 @@ The system Open, Save and folder-selection panels adapt automatically. Use the o
 
 The kit is header-only. An application that is built with SDKs older than the air/OS release it targets can carry a copy of `MobileKit.h` and include it by path; `B_MOBILE_KIT_VERSION` tells which version a copy provides.
 
+## Preferences panels
+
+The preferences panels share a touch layout after the iPhone's Settings, in the private header `headers/private/preferences/MobilePreferences.h` (`UsePrivateHeaders preferences` in a Jamfile). A `Page` is a metal bar with Back and a title over a `TableView` or other content; `AddHeader`, `AddRow` (a value with a chevron), `AddSwitch` and `AddChoice` (a check mark) fill it, and `AddMenuChoices` lists a desktop pop-up menu's items as choices that `InvokeMenuChoice` marks and invokes as the menu would. A `Navigator` drills down from its root page; made with `split` true, a window at least 18 touch targets wide shows the root as a column on the left and the page opened from it on the right, as on an iPad. `Presentation::Set(window, desktop, mobile, on)` swaps the desktop view and the navigator, frees the window's size limits while mobile and puts them back after; `DesktopFrame()` is the frame to save while mobile. `ColorPalette` and `SwatchBitmap` are a palette of colours to tap and a colour row's icon.
+
+The rows work the panel's desktop controls (or its settings code), so saving, Apply and Revert stay in one place; a panel rebuilds its pages after each change. Appearance, Backgrounds, Notifications, Power and Screen are built this way.
+
 ## Try both presentations
 
 Open a document on the desktop, note its frame, then start MobileShell or fold a convertible configured for air/OS Mobile. Select the running window from the switcher. Go home, launch a second supporting application and open the on-screen keyboard in a text field. Quit MobileShell or unfold the convertible. Both apps should show their desktop controls with their document or playback state intact. A desktop-only application should be absent from the launcher and have a labeled, closeable card in the task switcher.

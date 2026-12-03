@@ -38,8 +38,9 @@ does not list itself among the running applications.
 |---|---|---|
 | Status bar | `Panels.cpp` | Clock, network and battery. Tap it or pull it down for the action drawer. |
 | Navigation panel | `Panels.cpp` | Task switcher, home and close buttons; the keyboard's button on the right. Swiping up from it opens the task switcher. |
-| Home screen | `HomeScreen.cpp` | Clock, favourite applications and a dock over the desktop's own picture. Swipe up (or tap the chevron) for the drawer with the applications and preferences panels declaring Mobile Kit support; flick to scroll it, pull down to close it. |
-| Action drawer | `ActionDrawer.cpp` | Date and time, and quick settings: Network, Keyboard, Screenshot, Settings (the preferences panels). |
+| Home screen | `HomeScreen.cpp` | Clock, favourite applications and a dock over the desktop's own picture, with a **Preferences** folder last in the grid. Swipe up (or tap the chevron) for the drawer with the applications declaring Mobile Kit support and the same folder among them by name; flick to scroll it, pull down to close it. |
+| Preferences folder | `HomeScreen.cpp` | The preferences panels declaring Mobile Kit support, which are never loose on the home screen or in the drawer. Its tile shows the first nine panels' icons in small. Tapping it opens the folder over the dimmed screen, after iOS: a rounded panel with the name and a grid of the panels (up to six columns, fewer on a phone), scrolled with a finger when they do not fit. A tap outside it, its ✕ or the Home button closes it. |
+| Action drawer | `ActionDrawer.cpp` | Date and time, and quick settings: Network, Keyboard, Screenshot, Settings (opens the Preferences folder). |
 | Task switcher | `TaskSwitcher.cpp` | A card for every open window, with a picture of it: tap to switch, ✕ to close. Desktop-only windows have a labeled card and can be closed. Swipe horizontally for more cards. |
 | Windows | `WindowTracker.cpp` | Each supported application window loses its border and fills the screen between the panels (above the keyboard while it is up). Windows that cannot be that size keep theirs, centred, with a line around them. |
 | Edit menu | `EditMenu.cpp` | Cut, Copy, Paste, Select all and … over a selection a long press made (see below). The buttons type the shortcuts (Alt-X, -C, -V, -A) through the keyboard add-on, so they work in any application; … clicks the secondary button where the finger was held, for the application's own menu. A finger coming down elsewhere puts it away. |
@@ -168,7 +169,9 @@ where the previous touch had ended.
 - Only applications from the applications and preferences directories are
   listed, including the non-packaged `apps` and `preferences` folders of
   `/boot/system/non-packaged` and `~/config/non-packaged` (a panel copied to
-  a `preferences` folder there is listed with the preferences).
+  a `preferences` folder there goes in the Preferences folder).
+- There is one folder, Preferences; the user cannot make folders or move
+  icons in and out of it.
   `AppList.cpp` is where another kind of application would be added.
 
 ## Testing
