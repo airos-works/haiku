@@ -28,6 +28,7 @@
 #include <StringItem.h>
 #include <TextControl.h>
 #include <TextView.h>
+#include <TLS.h>
 
 #include <MessageFilter.h>
 #include <MessageRunner.h>
@@ -395,12 +396,20 @@ enum SkinStyle {
 
 namespace Detail {
 
-// Each window draws on its own thread, so the choice is kept per thread.
+// Each window draws on its own thread, so the choice is kept per thread: in
+// a Haiku TLS slot rather than a thread_local. runtime_loader has no static
+// TLS block, so a thread_local in this header breaks programs whose linker
+// relaxes the access to initial or local exec (Rust programs that link it
+// through C++: a TPOFF64 relocation fails to load, an %fs:-4 access writes
+// below the thread's slot array). A new slot reads as 0, B_PANEL_SKIN.
 inline SkinStyle&
 ThreadSkin()
 {
-	static thread_local SkinStyle style = B_PANEL_SKIN;
-	return style;
+	static const int32 slot = tls_allocate();
+	static SkinStyle shared = B_PANEL_SKIN;
+	if (slot < 0)
+		return shared;
+	return *reinterpret_cast<SkinStyle*>(tls_address(slot));
 }
 
 
