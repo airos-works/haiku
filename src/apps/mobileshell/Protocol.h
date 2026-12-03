@@ -25,6 +25,12 @@
 	  secondary button where the shell asks for that instead. The filter
 	  tells the shell when a touch begins and when a selection is made, so
 	  that it can offer Cut, Copy and Paste.
+	  Inside the area the shell can name a few "direct" rectangles, the
+	  canvases of drawing applications that asked for it (Mobile Kit's
+	  SetDirectTouch()): a finger that comes down in one of those is a mouse
+	  there, pressing, dragging and releasing where it goes, and a finger
+	  held still is just held. An older filter does not know the message
+	  and leaves it; an older shell never sends it.
 
 	  tablet_server gives the filter the whole screen while the machine is
 	  folded and the shell is not the one to run: scrolling then works on
@@ -53,7 +59,10 @@ enum {
 	kMobileMenuAt		= 'mmnu',	// float x, y (screen): click the
 									// secondary button there (from whoever
 									// set the area)
-	kMobileWake			= 'mwak'	// no data; the filter to its own timer
+	kMobileWake			= 'mwak',	// no data; the filter to its own timer
+	kMobileDirectAreas	= 'mdir'	// a mobile_direct_areas (from whoever
+									// set the area; a new area owner
+									// starts with none)
 };
 
 // from the keyboard add-on to the shell's messenger
@@ -96,6 +105,19 @@ struct mobile_hold_area {
 	float	right;
 	float	bottom;
 	uint32	flags;		// kTouch*
+};
+
+
+// Where a finger is a mouse: presses in these rectangles go out as they
+// are, moves and release too, with no scrolling, selecting or secondary
+// click. Only those inside the hold area count.
+enum {
+	kMaxDirectAreas		= 8
+};
+
+struct mobile_direct_areas {
+	int32	count;		// 0 to kMaxDirectAreas
+	float	rects[kMaxDirectAreas][4];	// left, top, right, bottom (screen)
 };
 
 
