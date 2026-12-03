@@ -32,10 +32,37 @@
 #include "BackgroundImage.h"
 
 
+#include <MobilePreferences.h>
+
+
 #define SETTINGS_FILE		"Backgrounds_settings"
 
 
+const uint32 kMsgApplySettings = 'aply';
+const uint32 kMsgRevertSettings = 'rvrt';
+
+const uint32 kMsgUpdateColor = 'upcl';
+const uint32 kMsgAllWorkspaces = 'alwk';
+const uint32 kMsgCurrentWorkspace = 'crwk';
+const uint32 kMsgDefaultFolder = 'dffl';
+const uint32 kMsgOtherFolder = 'otfl';
+const uint32 kMsgNoImage = 'noim';
+const uint32 kMsgOtherImage = 'otim';
+const uint32 kMsgImageSelected = 'imsl';
+const uint32 kMsgFolderSelected = 'flsl';
+
+const uint32 kMsgCenterPlacement = 'cnpl';
+const uint32 kMsgManualPlacement = 'mnpl';
+const uint32 kMsgScalePlacement = 'scpl';
+const uint32 kMsgTilePlacement = 'tlpl';
+const uint32 kMsgIconLabelOutline = 'ilol';
+
+const uint32 kMsgImagePlacement = 'xypl';
+const uint32 kMsgUpdatePreviewPlacement = 'pvpl';
+
+
 class ImageFilePanel;
+class MobilePreview;
 
 
 class BGImageMenuItem : public BMenuItem {
@@ -109,13 +136,18 @@ public:
 
 			void				RefsReceived(BMessage* message);
 
-			void				SaveSettings();
+			void				SaveSettings(BPoint windowPosition);
 			void				WorkspaceActivated(uint32 oldWorkspaces,
 									bool active);
 			int32				AddImage(BPath path);
 			Image*				GetImage(int32 imageIndex);
 
 			bool				FoundPositionSetting();
+
+	// the touch layout (BackgroundsMobile.cpp)
+			BMobilePreferences::Navigator* CreateMobileView();
+			void				SetMobile(bool mobile);
+			bool				MobileMessage(BMessage* message);
 
 protected:
 			void				_Save();
@@ -134,6 +166,13 @@ protected:
 									bool notifyApp = false);
 
 	static	int32				_NotifyThread(void* data);
+
+			void				_RefreshMobile();
+			void				_UpdateMobilePreview();
+			void				_BuildMobilePage(
+									BMobilePreferences::Page* page);
+			BMobilePreferences::Page* _NewMobilePage(const char* id,
+									const char* title);
 
 			BGImageMenuItem*	_FindImageItem(const int32 imageIndex);
 
@@ -176,6 +215,11 @@ protected:
 			FramePart*			fBottomRight;
 
 			bool				fFoundPositionSetting;
+
+			BMobilePreferences::Navigator* fMobile;
+			bool				fMobileShown;
+			MobilePreview*		fMobilePreview;
+			BFilePanel*			fMobilePanel;
 };
 
 #endif	// BACKGROUNDS_VIEW_H

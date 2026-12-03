@@ -5,6 +5,7 @@ UsePrivateHeaders preferences shared tracker ;
 Application Backgrounds :
 	BackgroundImage.cpp
 	Backgrounds.cpp
+	BackgroundsMobile.cpp
 	BackgroundsView.cpp
 	ImageFilePanel.cpp
 	: be tracker translation [ TargetLibsupc++ ] localestub
@@ -15,6 +16,7 @@ DoCatalogs Backgrounds :
 	x-vnd.Haiku-Backgrounds
 	:
 	Backgrounds.cpp
+	BackgroundsMobile.cpp
 	BackgroundsView.cpp
 	ImageFilePanel.cpp
 ;
