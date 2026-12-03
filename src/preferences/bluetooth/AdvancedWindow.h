@@ -11,7 +11,10 @@
 
 #include <bluetooth/LocalDevice.h>
 
+#include <MobileSettingsView.h>
 
+
+class BButton;
 class BluetoothSettingsView;
 class BOptionPopUp;
 
@@ -25,9 +28,13 @@ public:
 	virtual	void				MessageReceived(BMessage* message);
 
 private:
+			void				_SetMobile(bool mobile);
+
 			BluetoothSettingsView* fSettingsView;
 			BOptionPopUp*		fLogLevel;
 			LocalDevice*		fDevice;
+			BButton*			fDoneButton;
+			MobileDialogFitter	fFitter;
 };
 
 

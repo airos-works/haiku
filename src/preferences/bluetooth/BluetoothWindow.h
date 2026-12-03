@@ -14,6 +14,8 @@
 #include <map>
 #include <vector>
 
+#include <MobileSettingsView.h>
+
 #include "DeviceModel.h"
 #include "NearbyScanner.h"
 
@@ -41,7 +43,12 @@ public:
 	virtual	void				MessageReceived(BMessage* message);
 	virtual	void				Minimize(bool minimize);
 
+			void				SetMobileView(bool mobile);
+
 private:
+	friend class BluetoothDevicePage;
+	friend class BluetoothRootPage;
+
 			struct Adapter {
 				Bluetooth::LocalDevice*	device;
 				int32			id;
@@ -135,6 +142,13 @@ private:
 
 			void				_OpenAdvanced();
 
+			// BluetoothMobile.cpp
+			MobilePage*			_MakeMobilePage(const BMessage& key);
+			bool				_MobileMessageReceived(BMessage* message);
+			void				_RefreshMobile();
+			bool				_SelectDevice(DeviceListView* list,
+									device_key key);
+
 			// Header
 			HeaderIconView*		fIconView;
 			BStringView*		fTitleView;
@@ -200,6 +214,10 @@ private:
 			bigtime_t			fOperationStarted;
 
 			bool				fMinimized;
+
+			MobileWindowSwitch*	fMobile;
+			MobileSettingsView*	fMobileView;
+			bool				fMobileRefreshPending;
 };
 
 
