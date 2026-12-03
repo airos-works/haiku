@@ -754,7 +754,7 @@ ISOMount(const char *path, uint32 flags, iso9660_volume **_newVolume,
 					dprintf("iso9660: invalid root directory record\n");
 					break;
 				}
-				strncpy(volume->devicePath,path,127);
+				strlcpy(volume->devicePath, path, sizeof(volume->devicePath));
 				volume->id = ISO_ROOTNODE_ID;
 				TRACE(("ISO9660: volume->blockSize = %d\n", volume->logicalBlkSize[FS_DATA_FORMAT]));
 
