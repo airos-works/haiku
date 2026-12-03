@@ -29,21 +29,30 @@
 
 #include <MobileKit.h>
 
+#include <AppFileInfo.h>
+#include <Application.h>
+#include <Bitmap.h>
 #include <Box.h>
 #include <Button.h>
 #include <CheckBox.h>
-#include <MenuField.h>
-#include <RadioButton.h>
-#include <TextControl.h>
+#include <Control.h>
+#include <File.h>
 #include <GroupLayout.h>
 #include <GroupView.h>
+#include <LayoutUtils.h>
+#include <MenuField.h>
+#include <RadioButton.h>
+#include <Roster.h>
 #include <ScrollBar.h>
 #include <ScrollView.h>
 #include <String.h>
 #include <StringView.h>
+#include <TextControl.h>
 #include <Window.h>
 
 #include <algorithm>
+#include <math.h>
+#include <string.h>
 #include <functional>
 #include <vector>
 
@@ -144,13 +153,19 @@ private:
 /*!	Grey explanatory text under a group of rows, wrapped to the table's
 	width. It cannot be tapped.
 */
+// Asks the page that holds `owner` to fill its rows again (defined below)
+inline void MobileRequestRefresh(BView* owner);
+
+
 class MobileNoteRow : public BMobileKit::TableRow {
 public:
 	explicit MobileNoteRow(const char* text, bool error = false)
 		:
 		BMobileKit::TableRow(text),
 		fError(error),
-		fFont(*be_plain_font)
+		fFont(*be_plain_font),
+		fWrapWidth(-1),
+		fRefreshAsked(false)
 	{
 		SetHeader(true);
 	}
@@ -162,7 +177,8 @@ public:
 	{
 		BListItem::Update(owner, font);
 		float size = be_plain_font->Size();
-		_Wrap(owner->Bounds().Width() - 2 * size);
+		fWrapWidth = owner->Bounds().Width() - 2 * size;
+		_Wrap(fWrapWidth);
 		font_height height;
 		fFont.GetHeight(&height);
 		float line = ceilf(height.ascent + height.descent + height.leading);
@@ -172,6 +188,14 @@ public:
 	virtual void DrawItem(BView* owner, BRect frame, bool complete = false)
 	{
 		float size = be_plain_font->Size();
+		// Wrapped for another width (the list was filled before its page
+		// was laid out, or it was resized): the page fills it again, and
+		// the new rows wrap for this width.
+		if (fabsf(frame.Width() - 2 * size - fWrapWidth) > 1
+			&& !fRefreshAsked) {
+			fRefreshAsked = true;
+			MobileRequestRefresh(owner);
+		}
 		rgb_color background = ui_color(B_LIST_BACKGROUND_COLOR);
 		rgb_color text = ui_color(B_LIST_ITEM_TEXT_COLOR);
 		owner->PushState();
@@ -266,10 +290,68 @@ private:
 	bool					fError;
 	BFont					fFont;
 	std::vector<BString>	fLines;
+	float					fWrapWidth;
+	bool					fRefreshAsked;
 };
 
 
 // #pragma mark - Pages
+
+
+/*!	An ON/OFF option in a form, drawn like a table row with a switch: the
+	label on the left, the switch on the right, a touch target tall. Its
+	value is B_CONTROL_ON or B_CONTROL_OFF, as a check box's.
+*/
+class MobileFormSwitch : public BControl {
+public:
+	MobileFormSwitch(const char* name, const char* label, BMessage* message)
+		:
+		BControl(name, label, message, B_WILL_DRAW | B_NAVIGABLE)
+	{
+		SetViewUIColor(B_LIST_BACKGROUND_COLOR);
+		SetExplicitMinSize(BSize(B_SIZE_UNSET, BMobileKit::TargetSize()));
+		SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED,
+			BMobileKit::TargetSize()));
+	}
+
+	virtual BSize MinSize()
+	{
+		BSize size(StringWidth(Label()) + BMobileKit::TargetSize() * 3,
+			BMobileKit::TargetSize());
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(), size);
+	}
+
+	virtual BSize PreferredSize()
+	{
+		return MinSize();
+	}
+
+	virtual void Draw(BRect updateRect)
+	{
+		BMobileKit::TableRow row(Label());
+		row.SetAccessory(BMobileKit::B_ROW_SWITCH);
+		row.SetSwitch(Value() == B_CONTROL_ON);
+		if (!IsEnabled())
+			row.SetEnabled(false);
+		row.DrawItem(this, Bounds(), true);
+	}
+
+	virtual void MouseDown(BPoint where)
+	{
+		if (!IsEnabled())
+			return;
+		SetValue(Value() == B_CONTROL_ON ? B_CONTROL_OFF : B_CONTROL_ON);
+		Invoke();
+	}
+
+	virtual void KeyDown(const char* bytes, int32 count)
+	{
+		if (bytes[0] == B_SPACE || bytes[0] == B_ENTER)
+			MouseDown(B_ORIGIN);
+		else
+			BControl::KeyDown(bytes, count);
+	}
+};
 
 
 /*!	A form inside a page: rows of native controls (text fields, check boxes,
@@ -304,7 +386,9 @@ public:
 	Control* AddControl(Control* control)
 	{
 		BMobileKit::TouchTarget(control);
-		control->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
+		// as wide as the form, and still a touch target tall
+		control->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED,
+			control->ExplicitMaxSize().height));
 		GroupLayout()->AddView(control);
 		return control;
 	}
@@ -324,6 +408,14 @@ public:
 	void AddView(BView* view, float weight = 1.0f)
 	{
 		GroupLayout()->AddView(view, weight);
+	}
+
+	MobileFormSwitch* AddSwitch(const char* name, const char* label,
+		BMessage* message = NULL)
+	{
+		MobileFormSwitch* control = new MobileFormSwitch(name, label, message);
+		GroupLayout()->AddView(control);
+		return control;
 	}
 
 	void AddSpace()
@@ -539,6 +631,14 @@ public:
 			fBack->SetTarget(this);
 		for (size_t i = 0; i < fTables.size(); i++)
 			fTables[i]->SetTarget(this);
+		// The bar's buttons talk to the page too (what it does not handle
+		// goes on to the window, its next handler)
+		for (BView* child = fRightHolder->ChildAt(0); child != NULL;
+				child = child->NextSibling()) {
+			BControl* control = dynamic_cast<BControl*>(child);
+			if (control != NULL && !control->Messenger().IsValid())
+				control->SetTarget(this);
+		}
 	}
 
 	virtual void MessageReceived(BMessage* message);
@@ -668,6 +768,67 @@ private:
 // #pragma mark - MobileSettingsView
 
 
+/*!	What a tablet's detail column shows while nothing is chosen: the
+	application's icon, faint, in the middle.
+*/
+class MobileEmptyDetailView : public BView {
+public:
+	MobileEmptyDetailView()
+		:
+		BView("empty detail", B_WILL_DRAW | B_FRAME_EVENTS),
+		fIcon(NULL)
+	{
+		SetViewUIColor(B_LIST_BACKGROUND_COLOR);
+		SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
+		app_info info;
+		if (be_app != NULL && be_app->GetAppInfo(&info) == B_OK) {
+			float size = ceilf(BMobileKit::TargetSize() * 2.4f);
+			BBitmap* icon = new BBitmap(BRect(0, 0, size - 1, size - 1),
+				B_RGBA32);
+			// From the executable's resources as well: a copied binary
+			// may have no icon attribute
+			BFile file(&info.ref, B_READ_ONLY);
+			BAppFileInfo appInfo(&file);
+			appInfo.SetInfoLocation(B_USE_BOTH_LOCATIONS);
+			if (appInfo.GetIcon(icon, (icon_size)(int32)size) == B_OK) {
+				// faint: a quarter of its opacity
+				uint8* bits = (uint8*)icon->Bits();
+				for (int32 i = 3; i < (int32)icon->BitsLength(); i += 4)
+					bits[i] = bits[i] / 4;
+				fIcon = icon;
+			} else
+				delete icon;
+		}
+	}
+
+	virtual ~MobileEmptyDetailView()
+	{
+		delete fIcon;
+	}
+
+	virtual void Draw(BRect updateRect)
+	{
+		if (fIcon == NULL)
+			return;
+		BRect bounds = Bounds();
+		BRect icon = fIcon->Bounds();
+		icon.OffsetTo(floorf((bounds.Width() - icon.Width()) / 2),
+			floorf((bounds.Height() - icon.Height()) / 2));
+		SetDrawingMode(B_OP_ALPHA);
+		SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+		DrawBitmap(fIcon, icon);
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		Invalidate();
+	}
+
+private:
+	BBitmap*	fIcon;
+};
+
+
 class MobileSettingsView : public BGroupView {
 public:
 	typedef std::function<MobilePage*(const BMessage& key)> Factory;
@@ -676,6 +837,7 @@ public:
 		:
 		BGroupView("mobile settings", B_HORIZONTAL, 0),
 		fFactory(factory),
+		fSplit(true),
 		fTablet(false),
 		fBuilt(false),
 		fMaster(NULL),
@@ -688,12 +850,23 @@ public:
 	}
 
 	// The page shown on the right of a tablet while only the master page is
-	// open (for example the first item of the master list).
+	// open (for example the first item of the master list); an empty
+	// message for none. Setting the same key again changes nothing.
 	void SetDefaultDetail(const BMessage& key)
 	{
+		if (_SameKey(key, fDefaultDetail))
+			return;
 		fDefaultDetail = key;
 		if (fBuilt && fTablet && fKeys.size() == 1)
-			_Build();
+			_BuildDetail();
+	}
+
+	// Without a split the pages are one stack at every width, for a panel
+	// whose first page is all there is to it (a tablet shows it like a
+	// detail page of the system's settings).
+	void SetSplit(bool split)
+	{
+		fSplit = split;
 	}
 
 	bool IsTablet() const { return fTablet; }
@@ -839,8 +1012,23 @@ public:
 	}
 
 private:
+	static bool _SameKey(const BMessage& a, const BMessage& b)
+	{
+		if (a.what != b.what || a.IsEmpty() != b.IsEmpty())
+			return false;
+		ssize_t size = a.FlattenedSize();
+		if (size != b.FlattenedSize())
+			return false;
+		std::vector<char> first(size), second(size);
+		return a.Flatten(first.data(), size) == B_OK
+			&& b.Flatten(second.data(), size) == B_OK
+			&& memcmp(first.data(), second.data(), size) == 0;
+	}
+
 	bool _WantsTablet(float width) const
 	{
+		if (!fSplit)
+			return false;
 		if (width < 10)
 			return fTablet;
 		return WantsTablet(width);
@@ -930,9 +1118,10 @@ private:
 			fKeys.push_back(fDefaultDetail);
 		}
 		if (fKeys.size() == 1) {
-			// nothing to show on the right: an empty page
+			// nothing to show on the right: the panel's icon
 			MobilePage* empty = new MobilePage("", BMessage());
 			empty->fSettings = this;
+			empty->ContentLayout()->AddView(new MobileEmptyDetailView, 1);
 			fNavigation->Push(empty);
 			return;
 		}
@@ -948,6 +1137,7 @@ private:
 
 private:
 	Factory						fFactory;
+	bool						fSplit;
 	std::vector<BMessage>		fKeys;
 	BMessage					fDefaultDetail;
 	bool						fTablet;
@@ -958,9 +1148,29 @@ private:
 };
 
 
+static const uint32 kMsgMobilePageRefresh = 'mpRf';
+
+
+inline void
+MobileRequestRefresh(BView* owner)
+{
+	for (BView* view = owner; view != NULL; view = view->Parent()) {
+		if (dynamic_cast<MobilePage*>(view) != NULL) {
+			if (view->Looper() != NULL)
+				view->Looper()->PostMessage(kMsgMobilePageRefresh, view);
+			return;
+		}
+	}
+}
+
+
 inline void
 MobilePage::MessageReceived(BMessage* message)
 {
+	if (message->what == kMsgMobilePageRefresh) {
+		Refresh();
+		return;
+	}
 	if (message->what == kMsgMobilePageBack && fSettings != NULL) {
 		// Back destroys this page: let the settings view do it after this
 		// message is handled.
@@ -1150,6 +1360,7 @@ private:
 
 using BPrivate::kMsgMobilePageBack;
 using BPrivate::MobileDialogFitter;
+using BPrivate::MobileFormSwitch;
 using BPrivate::MobileFormView;
 using BPrivate::MobileNoteRow;
 using BPrivate::MobilePage;
