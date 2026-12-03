@@ -24,6 +24,7 @@
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
+#include <arch/arm64/arch_kernel.h>
 #include <arch/arm64/cache_poc.h>
 
 extern "C" {
@@ -292,12 +293,7 @@ AppleAVD::Open(uint32* _client)
 			pages[i] = agx::agx_memory_physical(fifo,
 				(uint64)i * APPLE_DART_PAGE_SIZE, NULL);
 		}
-		for (addr_t line = (addr_t)fifo->address;
-				line < (addr_t)fifo->address + AVD_FIFO_SIZE;
-				line += fCacheLine) {
-			arm64_clean_invalidate_data_cache_line_poc(line);
-		}
-		asm volatile("dsb sy" ::: "memory");
+		_CacheOp(fifo, 0, AVD_FIFO_SIZE, CACHE_CLEAN_INVALIDATE);
 		status = fDart->MapPages(fStream, pages,
 			AVD_FIFO_SIZE / APPLE_DART_PAGE_SIZE, &deviceAddress);
 	}
@@ -544,10 +540,7 @@ AppleAVD::Allocate(uint32 clientID, apple_avd_allocate* request)
 	if (status != B_OK)
 		return status;
 	// no dirty line may be written back over what the block writes
-	for (addr_t line = (addr_t)memory->address;
-			line < (addr_t)memory->address + memory->size; line += fCacheLine)
-		arm64_clean_invalidate_data_cache_line_poc(line);
-	asm volatile("dsb sy" ::: "memory");
+	_CacheOp(memory, 0, memory->size, CACHE_CLEAN_INVALIDATE);
 
 	uint32 pageCount = memory->size / APPLE_DART_PAGE_SIZE;
 	phys_addr_t* pages = (phys_addr_t*)malloc(pageCount * sizeof(phys_addr_t));
@@ -625,20 +618,51 @@ AppleAVD::Sync(uint32 client, const apple_avd_sync& request)
 		|| request.size > memory->size - request.offset) {
 		return B_BAD_VALUE;
 	}
-	addr_t start = ROUNDDOWN((addr_t)memory->address + request.offset,
-		fCacheLine);
-	addr_t end = ROUNDUP((addr_t)memory->address + request.offset
-		+ request.size, fCacheLine);
-	if (request.direction == APPLE_AVD_SYNC_FOR_DEVICE) {
-		for (addr_t line = start; line < end; line += fCacheLine)
-			arm64_clean_data_cache_line_poc(line);
-	} else if (request.direction == APPLE_AVD_SYNC_FOR_CPU) {
-		for (addr_t line = start; line < end; line += fCacheLine)
-			arm64_invalidate_data_cache_line_poc(line);
-	} else
+	if (request.direction == APPLE_AVD_SYNC_FOR_DEVICE)
+		_CacheOp(memory, request.offset, request.size, CACHE_CLEAN);
+	else if (request.direction == APPLE_AVD_SYNC_FOR_CPU)
+		_CacheOp(memory, request.offset, request.size, CACHE_INVALIDATE);
+	else
 		return B_BAD_VALUE;
-	asm volatile("dsb sy" ::: "memory");
 	return B_OK;
+}
+
+
+/*!	Cache maintenance of a buffer's bytes \a offset to \a offset + \a size,
+	through the kernel's linear map of physical memory (KERNEL_PMAP_BASE),
+	piece by piece. Not through the buffer's own kernel area: a "dc ivac"
+	there took a permission fault the VM could not resolve (a panic in
+	Sync(), seen on the M1 iMac with the GPU busy, 2026-12-04); the data
+	cache is physically indexed, so any mapping of the line does.
+*/
+void
+AppleAVD::_CacheOp(const agx::AgxMemory* memory, uint64 offset, uint64 size,
+	cache_op op)
+{
+	uint64 pieceStart = 0;
+	for (uint32 p = 0; p < memory->piece_count && size > 0; p++) {
+		const agx::AgxPiece& piece = memory->pieces[p];
+		uint64 pieceEnd = pieceStart + piece.size;
+		if (offset < pieceEnd) {
+			uint64 from = offset - pieceStart;
+			uint64 length = min_c(size, piece.size - from);
+			addr_t start = ROUNDDOWN(KERNEL_PMAP_BASE + piece.physical + from,
+				fCacheLine);
+			addr_t end = KERNEL_PMAP_BASE + piece.physical + from + length;
+			for (addr_t line = start; line < end; line += fCacheLine) {
+				if (op == CACHE_CLEAN)
+					arm64_clean_data_cache_line_poc(line);
+				else if (op == CACHE_INVALIDATE)
+					arm64_invalidate_data_cache_line_poc(line);
+				else
+					arm64_clean_invalidate_data_cache_line_poc(line);
+			}
+			offset += length;
+			size -= length;
+		}
+		pieceStart = pieceEnd;
+	}
+	asm volatile("dsb sy" ::: "memory");
 }
 
 

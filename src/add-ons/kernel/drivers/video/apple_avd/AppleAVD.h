@@ -69,6 +69,13 @@ private:
 				uint32			fifo_address;
 			};
 
+			enum cache_op {
+				CACHE_CLEAN,
+				CACHE_INVALIDATE,
+				CACHE_CLEAN_INVALIDATE
+			};
+			void				_CacheOp(const agx::AgxMemory* memory,
+									uint64 offset, uint64 size, cache_op op);
 			status_t			_PowerUp();
 			void				_PowerDown();
 			status_t			_Reset(const char* why);
