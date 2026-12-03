@@ -682,6 +682,24 @@ public:
 		return view;
 	}
 
+	//! A view that fills the whole page and scrolls itself (no sections).
+	BView* AddFill(BView* view)
+	{
+		fTable = NULL;
+		fFill = true;
+		fBody->GroupLayout()->AddView(view);
+		return view;
+	}
+
+	//! Runs when the page comes on top: opened, or shown again after Back.
+	void SetShownHook(Action hook) { fShownHook = hook; }
+
+	void Shown()
+	{
+		if (fShownHook)
+			fShownHook();
+	}
+
 	//! An explanation between sections.
 	void AddText(const char* text)
 	{
@@ -758,7 +776,8 @@ public:
 			fBuilder(this);
 		fTable = NULL;
 		// the sections stay at the top of a page they do not fill
-		fBody->GroupLayout()->AddItem(BSpaceLayoutItem::CreateGlue());
+		if (!fFill)
+			fBody->GroupLayout()->AddItem(BSpaceLayoutItem::CreateGlue());
 		_SetTargets();
 		fBuilt = true;
 	}
@@ -951,6 +970,7 @@ private:
 		fTickers.clear();
 		fLinks.clear();
 		fTable = NULL;
+		fFill = false;
 	}
 
 	void _SetTargets()
@@ -1006,6 +1026,8 @@ private:
 	BString fBarLabel;
 	Glyph fBarGlyph = B_GLYPH_NONE;
 	Action fBarAction;
+	Action fShownHook;
+	bool fFill = false;
 	bool fBuilt;
 	int32 fSelected;
 
@@ -1334,9 +1356,11 @@ private:
 
 	void _UpdateBar()
 	{
+		FormPage* top = TopPage();
+		if (top != NULL)
+			top->Shown();
 		if (fBar == NULL)
 			return;
-		FormPage* top = TopPage();
 		size_t depth = fStack.size();
 		bool back = fPhone ? depth > 0 : depth > 1;
 		if (back) {
