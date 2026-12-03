@@ -2199,8 +2199,8 @@ levels, which suspend and wake by themselves):
   "Ignoring DHCP_ACK not for us" right after the join): the Mac was
   awake (23 W) but unreachable, and a plug cycle brought it back. The 10
   sleeps of 2026-12-02 and the 21 wakes of the second series were clean.
-  Not understood yet; it is `broadcomfmac`'s and net_server's resume, not
-  one of the steps here as far as the logs say.
+  airos-works/haiku#285: "Wi-Fi after a sleep" below.
+
 - **USB with a disk in U3** (step G, 1.45 W). A disk on a bus kept the
   bus running in a sleep (x86's rule: a card reader may come back as
   another device and its volumes with it), here the back-left one with
@@ -2231,6 +2231,85 @@ levels, which suspend and wake by themselves):
   `PM: suspend entry (s2idle)`). So the 0 W of 2026-12-02 may have been the
   same hang rather than a sleep that could have been woken. `pm_test freezer`
   came back. No more Linux suspends were tried.
+
+### Wi-Fi after a sleep (airos-works/haiku#285)
+
+The network goes down for the sleep in the kernel (the compatibility
+layer's power hook takes the interface down: `bwfm_stop`, the firmware
+leaves the network) and up after it (`bwfm_init`, a scan, the firmware's
+join, net80211's handshake, then DHCP in INIT-REBOOT). What could leave
+it hanging, and what now catches it:
+
+- **A join that never ends.** The firmware joins by itself and reports a
+  failed join as `BWFM_E_SET_SSID`, which the driver did not ask for;
+  net80211's management timer, which gives up a join without an answer,
+  is not armed for the firmware's join. Nothing ever left AUTH. Now the
+  driver asks for the event (a failed one: "join failed in AUTH ...,
+  scanning again") and gives up a join that is not done 10 s after it
+  started, the handshake included ("join of ... not done after 10 s, in
+  AUTH ...: scanning again").
+- **Joined, no traffic.** What the 7 minutes looked like is what a join
+  whose pairwise key never reached the firmware does (made on purpose,
+  below): link up, DHCP requests out, no answer. Nothing restarted
+  anything. Now net_server (`AutoconfigLooper`) restarts a wireless
+  interface that is up, auto-configured and has a link but no lease 30 s
+  after the link came, or no link 60 s after it went ("no DHCP lease 32 s
+  after the link came: restarting the interface (restart 1)"): down and
+  up, so the firmware resets and joins again. Each restart without a
+  lease in between doubles the wait (up to 16 times); from the second one
+  net_server may also join a saved network again. An interface taken
+  down, configured by hand or told to leave its network is left alone.
+  This is not Apple-specific: every Wi-Fi driver gets it.
+- **Transmits blocked for good** (a flowring that never opens, a queue
+  restart that never comes) would look the same; `bwfm_start` now asks
+  the bus again instead of waiting for a restart, and the PCIe bus logs
+  a block of more than 5 s ("no transmits for N s: ..." with the
+  flowrings' states and the packet IDs in use).
+- The driver logs authentication, association, deauthentication and
+  link-loss events after a join with status and reason.
+
+Neither failure came back in the series below, so which of the two
+causes it was is not known; the recovery was seen for both on purpose.
+The lab switches (`~/config/settings/kernel/drivers/broadcomfmac`, the
+first n occasions since the driver was loaded):
+
+	test_stall_join 1          # the firmware is not asked to join
+	test_drop_pairwise_key 1   # the handshake's pairwise key never reaches it
+
+Seen on 2026-12-03 (natively, the image of apple-hwtest after the fix),
+one 20 s sleep each: `test_stall_join 1`: the join timed out after 10 s,
+the next one worked, the gateway answered 15 s after the wake;
+`test_stall_join 8`: eight joins timed out one after the other,
+net_server restarted the interface 68 s after the wake (its "no link"
+wait), the ninth join worked, 100 s; `test_drop_pairwise_key 1`: joined,
+DHCP got no answer, net_server restarted the interface after 32 s, the
+lease came 3 s later (39 s after the wake). Leaving the network on
+purpose (`ifconfig ... leave`) for 150 s: no restart.
+
+The series: `state/wifi285/wifi-cycles.sh <cycles> "<seconds> ..." <tag>`
+on the Mac (sleeps of the given lengths in turn, through power_daemon;
+after each the time to the association and to the gateway's first
+answer, whether DHCP finished, 20 pings of 1400 bytes; the cycle's Wi-Fi
+events in `wifi-<tag>-events.txt`; a cycle without an answer in 120 s
+gets its diagnostics in `wifi-<tag>-fail-N.txt`). Results in
+`run/wifi285/`:
+
+- before the fix (the image of e9f04cee30, sleeps of 30 s, the display
+  pipe left on): 28 of 28 clean, the gateway answered 3 s after each wake.
+- after it (the image of apple-hwtest, the display pipe off and the
+  SSD's controller asleep in each sleep, as in the first series): 110 of
+  110 clean, sleeps of 30, 60, 120 and 300 s in turn (77, 11, 11 and 11
+  of them, 2.1 hours asleep): the gateway answered 3 s after the wake
+  (twice 4 s), DHCP renewed the lease every time, 20 of 20 pings of 1400
+  bytes each time, no join failed or timed out, net_server restarted
+  nothing. (A first try of the series stopped after 10 cycles: the
+  system time goes on in a sleep, and net_server counted a sleep of 60 s
+  or more as a lost link and restarted the interface at the wake; fixed
+  before the 110.) Seen meanwhile, not Wi-Fi: from a 120 s sleep on, the
+  USB bus with the lab's stick logged transfer timeouts after most
+  wakes (`hub 12: error updating port status`, `max transfers count
+  exceeded`, `usb_disk: acquire_sem failed`), and from the 37th cycle
+  going to sleep took 9.5 to 13.6 s instead of 0.7 s (airos-works/haiku#286).
 
 ### Not seen, and how
 

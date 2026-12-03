@@ -10,15 +10,19 @@
 
 #include "AutoconfigLooper.h"
 
+#include <algorithm>
 #include <errno.h>
 #include <net/if_dl.h>
 #include <net/if_media.h>
 #include <net/if_types.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
+#include <syslog.h>
 
 #include <MessageRunner.h>
+#include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkNotifications.h>
 
@@ -32,6 +36,17 @@ static const uint32 kMsgCheckConfiguration = 'ckcf';
 static const bigtime_t kCheckConfigurationInterval = 10000000LL;
 	// how often the lease's address and default route are verified
 
+// A wireless interface that is up but stays without a lease after its link
+// came, or without the link it had, is restarted (down and up: the driver
+// resets the chip and joins again). After a sleep the M1 iMac's Wi-Fi once
+// stayed joined without a DHCP answer for 7 minutes, and once in the middle
+// of a join, and nothing else would have brought it back
+// (airos-works/haiku#285). Each restart without a lease in between doubles
+// the wait, up to 16 times.
+static const bigtime_t kLeaseWait = 30000000LL;
+static const bigtime_t kLinkWait = 60000000LL;
+static const int32 kMaxWaitShift = 4;
+
 
 AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device)
 	: BLooper(device),
@@ -40,7 +55,11 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device)
 	fCurrentClient(NULL),
 	fCheckRunner(NULL),
 	fLastMediaStatus(0),
-	fJoiningNetwork(false)
+	fJoiningNetwork(false),
+	fLinkChanged(system_time()),
+	fHadLink(false),
+	fLastLinkCheck(0),
+	fRestarts(0)
 {
 	BMessage ready(kMsgReadyToRun);
 	PostMessage(&ready);
@@ -155,6 +174,8 @@ AutoconfigLooper::_ReadyToRun()
 		// Also make sure we don't spuriously try to configure again from
 		// a link changed notification that might race us.
 		fLastMediaStatus |= IFM_ACTIVE;
+		fHadLink = true;
+		fLinkChanged = system_time();
 	}
 }
 
@@ -212,6 +233,12 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 			int32 media;
 			if (message->FindInt32("media", &media) != B_OK)
 				break;
+
+			if (((fLastMediaStatus ^ media) & IFM_ACTIVE) != 0) {
+				fLinkChanged = system_time();
+				if ((media & IFM_ACTIVE) != 0)
+					fHadLink = true;
+			}
 
 			if ((fLastMediaStatus & IFM_ACTIVE) != 0
 				&& (media & IFM_ACTIVE) != 0) {
@@ -272,6 +299,98 @@ AutoconfigLooper::_CheckConfiguration()
 }
 
 
+/*!	Restarts a wireless interface that is up and configured by us when it
+	has a link but no lease \a kLeaseWait after the link came, or no link
+	\a kLinkWait after it went (see kLeaseWait).
+*/
+void
+AutoconfigLooper::_CheckWirelessLink()
+{
+	// The system time goes on in a sleep, where the interface is down on
+	// purpose: after a gap in these checks the wait starts again.
+	bigtime_t now = system_time();
+	if (fLastLinkCheck != 0
+		&& now - fLastLinkCheck > 3 * kCheckConfigurationInterval) {
+		fLinkChanged = now;
+	}
+	fLastLinkCheck = now;
+
+	BNetworkInterface interface(fDevice.String());
+	if (!interface.Exists())
+		return;
+
+	uint32 flags = interface.Flags();
+	if ((flags & IFF_UP) == 0
+		|| (flags & (IFF_AUTO_CONFIGURED | IFF_CONFIGURING)) == 0
+		|| !BNetworkDevice(fDevice.String()).IsWireless()) {
+		// taken down or configured by hand: not ours to restart
+		fRestarts = 0;
+		return;
+	}
+
+	bigtime_t wait = (interface.HasLink() ? kLeaseWait : kLinkWait)
+		<< std::min(fRestarts, kMaxWaitShift);
+	bigtime_t since = now - fLinkChanged;
+
+	if (interface.HasLink()) {
+		if (fCurrentClient == NULL) {
+			// linked, but the notification that would have started the
+			// client got lost (or came while it was being restarted)
+			if ((fLastMediaStatus & IFM_ACTIVE) == 0 && since > 5000000LL) {
+				fLastMediaStatus |= IFM_ACTIVE;
+				fHadLink = true;
+				_ConfigureIPv4();
+			}
+			return;
+		}
+		if (fCurrentClient->HasLease()) {
+			fRestarts = 0;
+			return;
+		}
+		if (since > wait)
+			_RestartWireless("no DHCP lease", since);
+		return;
+	}
+
+	if (fHadLink && since > wait)
+		_RestartWireless("the link did not come back", since);
+}
+
+
+void
+AutoconfigLooper::_RestartWireless(const char* reason, bigtime_t since)
+{
+	syslog(LOG_NOTICE, "%s: %s %" B_PRIdBIGTIME " s after the link %s: "
+		"restarting the interface (restart %" B_PRId32 ")\n", fDevice.String(),
+		reason, since / 1000000,
+		BNetworkInterface(fDevice.String()).HasLink() ? "came" : "went",
+		fRestarts + 1);
+
+	// The lease stays ours: the next client asks for the same address.
+	if (fCurrentClient != NULL)
+		fCurrentClient->KeepLease();
+	_RemoveClient();
+	fLastMediaStatus &= ~IFM_ACTIVE;
+	fLinkChanged = system_time();
+	fRestarts++;
+
+	// From the second restart on, net_server may also join a saved
+	// network again after the next scan (the driver may have lost the
+	// network it was told to join).
+	if (fRestarts > 1)
+		fJoiningNetwork = false;
+
+	BNetworkInterface interface(fDevice.String());
+	uint32 flags = interface.Flags();
+	interface.SetFlags(flags & ~IFF_UP);
+	status_t status = interface.SetFlags(flags | IFF_UP);
+	if (status != B_OK) {
+		syslog(LOG_ERR, "%s: could not take the interface up again: %s\n",
+			fDevice.String(), strerror(status));
+	}
+}
+
+
 void
 AutoconfigLooper::MessageReceived(BMessage* message)
 {
@@ -286,6 +405,12 @@ AutoconfigLooper::MessageReceived(BMessage* message)
 
 		case kMsgCheckConfiguration:
 			_CheckConfiguration();
+			_CheckWirelessLink();
+			break;
+
+		case kMsgLeftNetwork:
+			fHadLink = false;
+			fRestarts = 0;
 			break;
 
 		case B_NETWORK_MONITOR:

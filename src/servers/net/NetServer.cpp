@@ -1307,6 +1307,11 @@ NetServer::_LeaveNetwork(const BMessage& message)
 	if (message.FindString("device", &deviceName) != B_OK)
 		return B_BAD_VALUE;
 
+	// Left on purpose: the link is not to come back by itself.
+	AutoconfigLooper* looper = _LooperForDevice(deviceName);
+	if (looper != NULL)
+		looper->PostMessage(kMsgLeftNetwork);
+
 	int32 reason;
 	if (message.FindInt32("reason", &reason) != B_OK)
 		reason = IEEE80211_REASON_AUTH_LEAVE;
