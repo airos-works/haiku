@@ -27,6 +27,10 @@ public:
 									// makes sure the interface still has
 									// what the lease configured (address,
 									// default route) and restores it if not
+	virtual	bool				HasLease() const { return true; }
+									// it got an address since it was
+									// started (the looper restarts a
+									// wireless interface that gets none)
 
 			const BMessenger&	Target() const { return fTarget; }
 			const char*			Device() const { return fDevice.String(); }

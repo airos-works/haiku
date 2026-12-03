@@ -198,6 +198,9 @@ struct bwfm_softc {
 	u_char			*sc_cal;
 	size_t			 sc_calsize;
 	int			 sc_key_tasks;
+#ifdef __HAIKU__
+	int			 sc_join_timer;	/* seconds left for a join */
+#endif
 
 	char			 sc_board_type[128];
 	char			 sc_module[8];

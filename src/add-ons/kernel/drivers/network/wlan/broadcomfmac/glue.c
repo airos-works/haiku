@@ -54,6 +54,34 @@ attach_allowed()
 }
 
 
+/*!	Lab switches in the same file, to see the recovery from failures that
+	are rare otherwise (airos-works/haiku#285): "<name> <n>" makes the first
+	n occasions since the driver was loaded fail, counted in \a done.
+	"test_stall_join": the firmware is not asked to join (as when its join
+	ends without an event). "test_drop_pairwise_key": the pairwise key of the
+	handshake is not given to the firmware (joined, but no unicast traffic).
+*/
+int bwfm_haiku_test_switch(const char* name, int* done);
+
+int
+bwfm_haiku_test_switch(const char* name, int* done)
+{
+	void* settings = load_driver_settings("broadcomfmac");
+	if (settings == NULL)
+		return 0;
+
+	const char* value = get_driver_parameter(settings, name, NULL, NULL);
+	int wanted = value != NULL ? (int)strtol(value, NULL, 10) : 0;
+	unload_driver_settings(settings);
+
+	if (*done >= wanted)
+		return 0;
+	(*done)++;
+	dprintf("broadcomfmac: %s (%d of %d)\n", name, *done, wanted);
+	return 1;
+}
+
+
 void
 __haiku_init_hardware()
 {

@@ -42,6 +42,7 @@ public:
 	virtual	status_t			Start();
 	virtual	void				KeepLease() { fKeepLease = true; }
 	virtual	void				CheckConfiguration();
+	virtual	bool				HasLease() const { return fLeased; }
 
 	virtual	void				MessageReceived(BMessage* message);
 
@@ -88,6 +89,8 @@ private:
 			bigtime_t			fLeaseDuration;
 				// the same as the last reply gave them, from fRequestTime on
 			bool				fKeepLease;
+			bool				fLeased;
+				// a server answered since the client was created
 			status_t			fStatus;
 };
 
