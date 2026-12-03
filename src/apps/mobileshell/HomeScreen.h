@@ -11,6 +11,13 @@
 	picture where it has one); swipe up (or tap the handle) for the drawer
 	with every application, swipe down to close it again. The drawer scrolls
 	with the finger and keeps going after a flick.
+
+	The preferences panels sit in a "Preferences" folder, the last tile of
+	the home grid and a tile of the drawer, as on a phone: tapping it opens
+	the folder over the screen, a panel with the folder's name and a grid
+	of the panels that scrolls with the finger; a tap outside it, its close
+	button or the Home button closes it. The action drawer's Settings opens
+	the same folder (ShowSettings()).
 */
 
 #include <View.h>
@@ -43,6 +50,7 @@ public:
 			void				ShowSettings();
 
 private:
+	// A tile: an application, or the Preferences folder (app NULL).
 	struct Cell {
 		BRect		frame;
 		AppEntry*	app;
@@ -57,7 +65,12 @@ private:
 			void				_RenderCell(BView* view, const Cell& cell,
 									float offset);
 			void				_RenderClock(BView* view);
-			void				_SetDrawer(bool open, bool settings = false);
+			void				_RenderFolderIcon(BView* view, BRect icon);
+			void				_RenderFolder(BView* view);
+			void				_LayoutFolder();
+			void				_SetDrawer(bool open);
+			void				_SetFolder(bool open);
+			float&				_ScrollValue();
 			float				_MaxScroll() const;
 			const Cell*			_CellAt(BPoint where) const;
 			void				_StopFling();
@@ -76,8 +89,19 @@ private:
 			bool				fCompactClock;	// the date beside the time
 
 			bool				fDrawerOpen;
-			bool				fSettingsOnly;
 			float				fScroll;
+
+			// The Preferences folder: its panel, the title strip with the
+			// close button, the part of the panel that scrolls, and its
+			// tiles (in content coordinates: add fFolderContent.top -
+			// fFolderScroll).
+			bool				fFolderOpen;
+			BRect				fFolderFrame;
+			BRect				fFolderClose;
+			BRect				fFolderContent;
+			std::vector<Cell>	fFolderCells;
+			float				fFolderScroll;
+			bool				fDownInFolder;
 			float				fScrollAtDown;
 			bool				fTracking;
 			bool				fMoved;
