@@ -133,8 +133,15 @@ blank_thread(void*)
 	BScreen screen(B_MAIN_SCREEN_ID);
 	bigtime_t previous = 0;
 	while (!sQuit) {
-		if (screen.WaitForRetrace(100000) != B_OK)
+		if (screen.WaitForRetrace(100000) != B_OK) {
+			// no blanks from this display's driver (the M1's frame buffer):
+			// no phase then, and no core spun asking for them
+			if (previous == 0) {
+				fprintf(stderr, "vkswap: the display gives no blanks, no phase\n");
+				return B_OK;
+			}
 			continue;
+		}
 		bigtime_t now = system_time();
 		if (previous != 0) {
 			bigtime_t period = now - previous;
