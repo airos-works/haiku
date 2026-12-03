@@ -56,143 +56,10 @@
 #include "ScreenCornerSelector.h"
 #include "ScreenSaverItem.h"
 #include "ScreenSaverShared.h"
+#include "ScreenSaverViews.h"
 
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "ScreenSaver"
-
-
-const uint32 kPreviewMonitorGap = 16;
-const uint32 kMinSettingsWidth = 230;
-const uint32 kMinSettingsHeight = 120;
-
-const int32 kMsgSaverSelected = 'SSEL';
-const int32 kMsgPasswordCheckBox = 'PWCB';
-const int32 kMsgRunSliderChanged = 'RSch';
-const int32 kMsgRunSliderUpdate = 'RSup';
-const int32 kMsgPasswordSliderChanged = 'PWch';
-const int32 kMsgPasswordSliderUpdate = 'PWup';
-const int32 kMsgChangePassword = 'PWBT';
-const int32 kMsgEnableScreenSaverBox = 'ESCH';
-
-const int32 kMsgTurnOffCheckBox = 'TUOF';
-const int32 kMsgTurnOffSliderChanged = 'TUch';
-const int32 kMsgTurnOffSliderUpdate = 'TUup';
-
-const int32 kMsgFadeCornerChanged = 'fdcc';
-const int32 kMsgNeverFadeCornerChanged = 'nfcc';
-
-const float kWindowWidth = 446.0f;
-const float kWindowHeight = 325.0f;
-const float kDefaultItemSpacingAt12pt = 12.0f * 0.85;
-
-
-class TimeSlider : public BSlider {
-public:
-								TimeSlider(const char* name,
-									uint32 changedMessage,
-									uint32 updateMessage);
-	virtual						~TimeSlider();
-
-	virtual	void				SetValue(int32 value);
-
-			void				SetTime(bigtime_t useconds);
-			bigtime_t			Time() const;
-
-private:
-			void				_TimeToString(bigtime_t useconds,
-									BString& string);
-};
-
-
-class TabView : public BTabView {
-public:
-								TabView();
-
-	virtual	void				MouseDown(BPoint where);
-};
-
-
-class FadeView : public BView {
-public:
-								FadeView(const char* name,
-									ScreenSaverSettings& settings);
-
-	virtual	void				AttachedToWindow();
-	virtual	void				MessageReceived(BMessage* message);
-
-			void				UpdateTurnOffScreen();
-			void				UpdateStatus();
-
-private:
-			void				_UpdateColors();
-			ScreenSaverSettings&	fSettings;
-			uint32				fTurnOffScreenFlags;
-
-			BCheckBox*			fEnableCheckBox;
-			TimeSlider*			fRunSlider;
-
-			BTextView*			fTurnOffNotSupported;
-			BCheckBox*			fTurnOffCheckBox;
-			TimeSlider*			fTurnOffSlider;
-
-			BTextView*			fFadeNeverText;
-			BTextView*			fFadeNowText;
-
-			BCheckBox*			fPasswordCheckBox;
-			TimeSlider*			fPasswordSlider;
-			BButton*			fPasswordButton;
-
-			ScreenCornerSelector*	fFadeNow;
-			ScreenCornerSelector*	fFadeNever;
-};
-
-
-class ModulesView : public BView {
-public:
-								ModulesView(const char* name,
-									ScreenSaverSettings& settings);
-	virtual						~ModulesView();
-
-	virtual	void				DetachedFromWindow();
-	virtual	void				AttachedToWindow();
-	virtual	void				AllAttached();
-	virtual	void				MessageReceived(BMessage* message);
-
-			void				EmptyScreenSaverList();
-			void				PopulateScreenSaverList();
-
-			void				SaveState();
-
-			BScreenSaver*		ScreenSaver();
-
-private:
-	friend class TabView;
-
-	static	int					_CompareScreenSaverItems(const void* left,
-									const void* right);
-
-			void				_CloseSaver();
-			void				_OpenSaver();
-			void				_AddNewScreenSaverToList(const char* name,
-								BPath* path);
-			void				_RemoveScreenSaverFromList(const char* name);
-
-private:
-		ScreenSaverSettings&	fSettings;
-
-			BListView*			fScreenSaversListView;
-			BButton*			fTestButton;
-
-			ScreenSaverRunner*	fSaverRunner;
-			BString				fCurrentName;
-
-			BBox*				fSettingsBox;
-			BView*				fSettingsView;
-
-			PreviewView*		fPreviewView;
-
-			team_id				fScreenSaverTestTeam;
-};
 
 
 //	#pragma mark - TimeSlider
@@ -261,6 +128,15 @@ bigtime_t
 TimeSlider::Time() const
 {
 	return 1000000LL * kTimeInUnits[Value()];
+}
+
+
+/*static*/ bigtime_t
+TimeSlider::TimeAt(int32 value)
+{
+	if (value < 0 || value >= kTimeUnitCount)
+		return 0;
+	return 1000000LL * kTimeInUnits[value];
 }
 
 
@@ -1030,7 +906,14 @@ ScreenSaverWindow::ScreenSaverWindow()
 	:
 	BWindow(BRect(50.0f, 50.0f, 50.0f + kWindowWidth, 50.0f + kWindowHeight),
 		B_TRANSLATE_SYSTEM_NAME("ScreenSaver"), B_TITLED_WINDOW,
-		B_ASYNCHRONOUS_CONTROLS | B_AUTO_UPDATE_SIZE_LIMITS)
+		B_ASYNCHRONOUS_CONTROLS | B_AUTO_UPDATE_SIZE_LIMITS),
+	fMobileNavigation(NULL),
+	fMobileTable(NULL),
+	fMobilePageTable(NULL),
+	fMobileOptions(NULL),
+	fMobilePassword(NULL),
+	fMobileConfirm(NULL),
+	fMobilePage(kMobileNoPage)
 {
 	fSettings.Load();
 
@@ -1084,12 +967,17 @@ ScreenSaverWindow::ScreenSaverWindow()
 	}
 
 	CenterOnScreen();
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 }
 
 
 ScreenSaverWindow::~ScreenSaverWindow()
 {
 	Hide();
+	_SetMobileView(false);
 	fFadeView->UpdateStatus();
 	fSettings.SetWindowTab(fTabView->Selection());
 
@@ -1104,6 +992,9 @@ ScreenSaverWindow::~ScreenSaverWindow()
 void
 ScreenSaverWindow::MessageReceived(BMessage* message)
 {
+	if (_HandleMobileMessage(message))
+		return;
+
 	switch (message->what) {
 		case kMsgChangePassword:
 			fPasswordWindow->CenterIn(Frame());
@@ -1113,6 +1004,7 @@ ScreenSaverWindow::MessageReceived(BMessage* message)
 		case kMsgUpdateList:
 			fModulesView->EmptyScreenSaverList();
 			fModulesView->PopulateScreenSaverList();
+			_UpdateMobile();
 			break;
 
 		default:
