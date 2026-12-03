@@ -193,6 +193,60 @@ ColorsView::MessageReceived(BMessage* message)
 }
 
 
+bool
+ColorsView::AutoSelect() const
+{
+	return fAutoSelectCheckBox->Value() == B_CONTROL_ON;
+}
+
+
+void
+ColorsView::SetAutoSelect(bool autoSelect)
+{
+	fAutoSelectCheckBox->SetValue(autoSelect ? B_CONTROL_ON : B_CONTROL_OFF);
+	_CreateItems();
+}
+
+
+int32
+ColorsView::CountColors() const
+{
+	return fAttrList->CountItems();
+}
+
+
+const char*
+ColorsView::ColorLabelAt(int32 index) const
+{
+	BColorItem* item = dynamic_cast<BColorItem*>(fAttrList->ItemAt(index));
+	return item != NULL ? item->Text() : NULL;
+}
+
+
+color_which
+ColorsView::ColorWhichAt(int32 index) const
+{
+	BColorItem* item = dynamic_cast<BColorItem*>(fAttrList->ItemAt(index));
+	return item != NULL ? item->ColorWhich() : B_NO_COLOR;
+}
+
+
+void
+ColorsView::SetColor(color_which which, rgb_color color)
+{
+	for (int32 i = 0; i < fAttrList->CountItems(); i++) {
+		if (ColorWhichAt(i) != which)
+			continue;
+		if (i == fAttrList->CurrentSelection())
+			_SetCurrentColor(color);
+		else
+			_SetColor(i, color);
+		Window()->PostMessage(kMsgUpdate);
+		return;
+	}
+}
+
+
 void
 ColorsView::LoadSettings()
 {

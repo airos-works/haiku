@@ -55,6 +55,13 @@ public:
 			bool				DefaultsPossible();
 			bool				UseDefaultRevertButtons();
 
+			// For the touch layout (PrefletWinMobile.cpp)
+			const appusage_t&	Applications() const { return fAppFilters; }
+			void				SetAllowed(const char* signature,
+									bool allowed);
+			void				RemoveApplication(const char* signature);
+			void				AddApplication();
+
 private:
 			status_t			Load(BMessage&);
 			status_t			Save(BMessage&);

@@ -323,6 +323,73 @@ GeneralView::UseDefaultRevertButtons()
 }
 
 
+bool
+GeneralView::NotificationsEnabled() const
+{
+	return fNotificationBox->Value() == B_CONTROL_ON;
+}
+
+
+void
+GeneralView::SetNotificationsEnabled(bool enabled)
+{
+	fNotificationBox->SetValue(enabled ? B_CONTROL_ON : B_CONTROL_OFF);
+	BMessage message(kToggleNotifications);
+	MessageReceived(&message);
+}
+
+
+int32
+GeneralView::Timeout() const
+{
+	return fDurationSlider->Value();
+}
+
+
+void
+GeneralView::SetTimeout(int32 seconds)
+{
+	fDurationSlider->SetValue(seconds);
+	BMessage message(kTimeoutChanged);
+	MessageReceived(&message);
+}
+
+
+/*!	The width in the slider's steps (times kWidthStep). */
+int32
+GeneralView::Width() const
+{
+	return fWidthSlider->Value();
+}
+
+
+void
+GeneralView::SetWidth(int32 value)
+{
+	fWidthSlider->SetValue(value);
+	BMessage message(kWidthChanged);
+	MessageReceived(&message);
+}
+
+
+void
+GeneralView::GetWidthLimits(int32* minimum, int32* maximum) const
+{
+	fWidthSlider->GetLimits(minimum, maximum);
+}
+
+
+void
+GeneralView::SetPosition(int32 index)
+{
+	BMenuItem* item = fPositionMenu->ItemAt(index);
+	if (item == NULL)
+		return;
+	item->SetMarked(true);
+	MessageReceived(item->Message());
+}
+
+
 void
 GeneralView::_EnableControls()
 {

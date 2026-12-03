@@ -48,11 +48,10 @@ static const char* kDefaultGrid[] = {
 	"application/x-vnd.Haiku-SoundRecorder",
 	"application/x-vnd.Haiku-ActivityMonitor",
 	"application/x-vnd.airos-SystemUpdater",
-	"application/x-vnd.Haiku-Screen",
-	"application/x-vnd.Haiku-Network",
-	"application/x-vnd.Haiku-Appearance",
 	NULL
 };
+// The preferences panels are not on this list: the grid ends with the
+// "Preferences" folder that holds them (HomeScreen.cpp).
 
 // What makes no sense in the shell: what it stands in for, what lives in the
 // Deskbar's tray, and what fights it for the screen.
@@ -113,6 +112,11 @@ AppList::Scan()
 	std::sort(fApps.begin(), fApps.end(), [](AppEntry* a, AppEntry* b) {
 		return a->name.ICompare(b->name) < 0;
 	});
+
+	for (AppEntry* app : fApps) {
+		if (app->preference)
+			fPreferences.push_back(app);
+	}
 
 	_LoadFavorites();
 }
@@ -188,7 +192,8 @@ AppList::_LoadFavorites()
 			fDock.push_back(app);
 	}
 	for (int32 i = 0; kDefaultGrid[i] != NULL; i++) {
-		if (AppEntry* app = FindBySignature(kDefaultGrid[i]))
+		AppEntry* app = FindBySignature(kDefaultGrid[i]);
+		if (app != NULL && !app->preference)
 			fFavorites.push_back(app);
 	}
 }
@@ -202,6 +207,7 @@ AppList::_Clear()
 		delete app;
 	}
 	fApps.clear();
+	fPreferences.clear();
 	fFavorites.clear();
 	fDock.clear();
 }

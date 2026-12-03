@@ -48,6 +48,16 @@ using Theme::F;
 static const float kFlingFriction = 0.06f;
 static const bigtime_t kFlingInterval = 16000;
 
+// The folder that holds the preferences panels.
+static const char* kFolderName = "Preferences";
+// The folder's panel: at most this many columns of tiles, its padding, the
+// strip with its name and the close button, and how far it keeps from the
+// edges of the screen.
+static const int32 kFolderMaxColumns = 6;
+#define kFolderPadding S(20)
+#define kFolderTitleHeight S(96)
+#define kFolderMargin S(28)
+
 
 static rgb_color
 with_alpha(rgb_color color, uint8 alpha)
@@ -67,8 +77,10 @@ HomeView::HomeView(BRect frame, AppList* apps)
 	fClockTop(0),
 	fCompactClock(false),
 	fDrawerOpen(false),
-	fSettingsOnly(false),
 	fScroll(0),
+	fFolderOpen(false),
+	fFolderScroll(0),
+	fDownInFolder(false),
 	fScrollAtDown(0),
 	fTracking(false),
 	fMoved(false),
@@ -133,7 +145,8 @@ HomeView::MouseDown(BPoint where)
 	fTracking = true;
 	fMoved = flinging;
 	fDownPoint = where;
-	fScrollAtDown = fScroll;
+	fDownInFolder = fFolderOpen && fFolderFrame.Contains(where);
+	fScrollAtDown = _ScrollValue();
 	fVelocity = 0;
 	fLastPoint = where;
 	fLastTime = system_time();
@@ -168,6 +181,19 @@ HomeView::MouseMoved(BPoint where, uint32 transit, const BMessage* dragMessage)
 		fPressedCell = NULL;
 	}
 
+	// In the open folder a drag on its panel scrolls the panels; one that
+	// started outside does nothing (and a tap there closes the folder).
+	if (fFolderOpen) {
+		if (!fDownInFolder)
+			return;
+		float scroll = std::clamp(fScrollAtDown - dy, 0.0f, _MaxScroll());
+		if (scroll != fFolderScroll) {
+			fFolderScroll = scroll;
+			_Render();
+		}
+		return;
+	}
+
 	if (!fDrawerOpen) {
 		if (dy < -kDrawerSwipe) {
 			fTracking = false;
@@ -200,7 +226,8 @@ HomeView::MouseUp(BPoint where)
 
 	if (!tap) {
 		// A finger that rested before lifting doesn't flick.
-		if (fDrawerOpen && system_time() - fLastTime < 100000
+		bool scrolling = fFolderOpen ? fDownInFolder : fDrawerOpen;
+		if (scrolling && system_time() - fLastTime < 100000
 			&& fabsf(fVelocity) > kFlingMinVelocity) {
 			fFlingTime = system_time();
 			BMessage tick(kMsgAnimate);
@@ -212,12 +239,28 @@ HomeView::MouseUp(BPoint where)
 	}
 
 	if (pressed != NULL && pressed == _CellAt(where)) {
+		if (pressed->app == NULL) {
+			_SetFolder(true);
+			return;
+		}
 		BMessage launch(kMsgLaunch);
 		launch.AddRef("ref", &pressed->app->ref);
 		be_app->PostMessage(&launch);
+		// Back to the home screen behind the application.
+		fFolderOpen = false;
 		if (fDrawerOpen)
 			_SetDrawer(false);
 		else
+			_Render();
+		return;
+	}
+
+	if (fFolderOpen) {
+		// The close button, or a tap beside the folder, closes it.
+		if (!fFolderFrame.Contains(where)
+			|| fFolderClose.InsetByCopy(-S(8), -S(8)).Contains(where)) {
+			_SetFolder(false);
+		} else
 			_Render();
 		return;
 	}
@@ -256,15 +299,21 @@ HomeView::MessageReceived(BMessage* message)
 void
 HomeView::ShowHome()
 {
-	if (fDrawerOpen)
-		_SetDrawer(false);
+	if (!fDrawerOpen && !fFolderOpen)
+		return;
+	fFolderOpen = false;
+	fFolderScroll = 0;
+	_SetDrawer(false);
 }
 
 
+/*!	The Preferences folder, open over the home screen. */
 void
 HomeView::ShowSettings()
 {
-	_SetDrawer(true, true);
+	fDrawerOpen = false;
+	fScroll = 0;
+	_SetFolder(true);
 }
 
 
@@ -432,12 +481,21 @@ HomeView::_Layout()
 		gridTop = fClockTop + S(120);
 	}
 
-	fHomeCells.clear();
-	const std::vector<AppEntry*>& favorites = fApps->Favorites();
+	// The favourites, then the Preferences folder, which always gets a
+	// place: the last favourites give it theirs on a small screen.
+	bool folder = !fApps->Preferences().empty();
+	std::vector<AppEntry*> grid = fApps->Favorites();
 	int32 rows = std::max((int32)1, (int32)((fHandle.top - gridTop)
 		/ cellHeight));
+	if (folder) {
+		if ((int32)grid.size() >= rows * columns)
+			grid.resize(rows * columns - 1);
+		grid.push_back(NULL);
+	}
+
+	fHomeCells.clear();
 	// a last row that isn't full stands in the middle
-	int32 shown = std::min((int32)favorites.size(), rows * columns);
+	int32 shown = std::min((int32)grid.size(), rows * columns);
 	for (int32 i = 0; i < shown; i++) {
 		int32 column = i % columns;
 		int32 row = i / columns;
@@ -445,7 +503,7 @@ HomeView::_Layout()
 		float left = floorf((bounds.Width() - inRow * cellWidth) / 2);
 		BRect frame(0, 0, cellWidth - 1, cellHeight - 1);
 		frame.OffsetTo(left + column * cellWidth, gridTop + row * cellHeight);
-		fHomeCells.push_back({frame, favorites[i], true});
+		fHomeCells.push_back({frame, grid[i], true});
 	}
 
 	float dockCell = fDock.Width() / dockCells;
@@ -456,10 +514,23 @@ HomeView::_Layout()
 		fHomeCells.push_back({frame, dock[i], false});
 	}
 
-	fDrawerCells.clear();
+	// The drawer: the applications by name, with the Preferences folder
+	// among them in its place in the alphabet.
+	std::vector<AppEntry*> drawer;
 	for (AppEntry* app : fApps->Apps()) {
-		if (fSettingsOnly && !app->preference)
+		if (app->preference)
 			continue;
+		if (folder && app->name.ICompare(kFolderName) > 0) {
+			drawer.push_back(NULL);
+			folder = false;
+		}
+		drawer.push_back(app);
+	}
+	if (folder)
+		drawer.push_back(NULL);
+
+	fDrawerCells.clear();
+	for (AppEntry* app : drawer) {
 		int32 i = fDrawerCells.size();
 		int32 column = i % columns;
 		int32 row = i / columns;
@@ -467,6 +538,58 @@ HomeView::_Layout()
 		frame.OffsetTo(column * cellWidth, _DrawerTop() + row * cellHeight);
 		fDrawerCells.push_back({frame, app, true});
 	}
+
+	_LayoutFolder();
+}
+
+
+/*!	The open folder: a panel in the middle of the space between the status
+	bar and the navigation panel, as wide as its columns of tiles (fewer on
+	a phone, more on a tablet) and as high as its rows need, up to that
+	space; the tiles scroll inside it below the title.
+*/
+void
+HomeView::_LayoutFolder()
+{
+	BRect bounds = Bounds();
+	const std::vector<AppEntry*>& panels = fApps->Preferences();
+	float cellWidth = floorf(bounds.Width() / Theme::GridColumns(
+		bounds.Width()));
+	float cellHeight = Theme::CellHeight();
+
+	float available = bounds.Width() - 2 * kFolderMargin - 2 * kFolderPadding;
+	int32 columns = std::clamp((int32)(available / cellWidth), (int32)3,
+		kFolderMaxColumns);
+	cellWidth = std::min(cellWidth, floorf(available / columns));
+	float width = columns * cellWidth + 2 * kFolderPadding;
+	int32 rows = std::max((int32)1,
+		(int32)((panels.size() + columns - 1) / columns));
+
+	float areaTop = Theme::StatusBarHeight() + kFolderMargin;
+	float areaBottom = bounds.bottom - Theme::NavBarHeight() - kFolderMargin;
+	float height = std::min(kFolderTitleHeight + rows * cellHeight
+		+ kFolderPadding, areaBottom - areaTop);
+	float left = floorf((bounds.Width() - width) / 2);
+	float top = floorf(areaTop + (areaBottom - areaTop - height) / 2);
+	fFolderFrame = BRect(left, top, left + width - 1, top + height - 1);
+	fFolderContent = BRect(left, top + kFolderTitleHeight,
+		fFolderFrame.right, fFolderFrame.bottom - S(8));
+
+	float closeSize = S(56);
+	fFolderClose = BRect(0, 0, closeSize - 1, closeSize - 1);
+	fFolderClose.OffsetTo(fFolderFrame.right - kFolderPadding - closeSize
+		+ S(6), top + floorf((kFolderTitleHeight - closeSize) / 2));
+
+	fFolderCells.clear();
+	for (size_t i = 0; i < panels.size(); i++) {
+		int32 column = i % columns;
+		int32 row = i / columns;
+		BRect frame(0, 0, cellWidth - 1, cellHeight - 1);
+		frame.OffsetTo(left + kFolderPadding + column * cellWidth,
+			row * cellHeight);
+		fFolderCells.push_back({frame, panels[i], true});
+	}
+	fFolderScroll = std::min(fFolderScroll, _MaxScroll());
 }
 
 
@@ -514,7 +637,7 @@ HomeView::_Render()
 		view->SetFont(be_bold_font);
 		view->SetFontSize(F(26));
 		view->SetHighColor(Theme::kText);
-		view->DrawString(fSettingsOnly ? "Settings" : "Applications",
+		view->DrawString("Applications",
 			BPoint(S(28), Theme::StatusBarHeight() + S(58)));
 
 		// A grabber to pull the drawer closed.
@@ -523,6 +646,9 @@ HomeView::_Render()
 			Theme::StatusBarHeight() + S(12), floorf(bounds.Width() / 2)
 				+ S(32), Theme::StatusBarHeight() + S(17)), 3, 3);
 	}
+
+	if (fFolderOpen)
+		_RenderFolder(view);
 
 	view->Sync();
 	fBuffer->Unlock();
@@ -546,7 +672,9 @@ HomeView::_RenderCell(BView* view, const Cell& cell, float offset)
 			Theme::Corner());
 	}
 
-	if (cell.app->icon != NULL)
+	if (cell.app == NULL)
+		_RenderFolderIcon(view, icon);
+	else if (cell.app->icon != NULL)
 		view->DrawBitmap(cell.app->icon, icon);
 	else {
 		view->SetHighColor(Theme::kSurfaceRaised);
@@ -560,7 +688,7 @@ HomeView::_RenderCell(BView* view, const Cell& cell, float offset)
 	font.SetSize(F(16));
 	font.SetFlags(B_FORCE_ANTIALIASING);
 	view->SetFont(&font);
-	BString label = cell.app->name;
+	BString label = cell.app != NULL ? cell.app->name : BString(kFolderName);
 	font.TruncateString(&label, B_TRUNCATE_END, frame.Width() - S(12));
 	float width = font.StringWidth(label.String());
 	BPoint where(frame.left + floorf((frame.Width() - width) / 2),
@@ -620,24 +748,143 @@ HomeView::_RenderClock(BView* view)
 }
 
 
+/*!	The folder's tile: a frosted square with the first nine panels' icons
+	in a little grid, as a folder on a phone shows what is inside it.
+*/
 void
-HomeView::_SetDrawer(bool open, bool settings)
+HomeView::_RenderFolderIcon(BView* view, BRect icon)
+{
+	float corner = Theme::Corner();
+	view->SetHighColor(255, 255, 255, 70);
+	view->FillRoundRect(icon, corner, corner);
+	view->SetHighColor(255, 255, 255, 110);
+	view->StrokeRoundRect(icon, corner, corner);
+
+	float padding = roundf(icon.Width() * 0.15f);
+	float gap = std::max(2.0f, roundf(icon.Width() * 0.06f));
+	float mini = floorf((icon.Width() + 1 - 2 * padding - 2 * gap) / 3);
+	float inset = floorf((icon.Width() + 1 - 3 * mini - 2 * gap) / 2);
+	const std::vector<AppEntry*>& panels = fApps->Preferences();
+	for (size_t i = 0; i < std::min<size_t>(9, panels.size()); i++) {
+		BRect frame(0, 0, mini - 1, mini - 1);
+		frame.OffsetTo(icon.left + inset + (i % 3) * (mini + gap),
+			icon.top + inset + (i / 3) * (mini + gap));
+		if (panels[i]->icon != NULL) {
+			view->DrawBitmap(panels[i]->icon, panels[i]->icon->Bounds(),
+				frame, B_FILTER_BITMAP_BILINEAR);
+		} else {
+			view->SetHighColor(Theme::kSurfaceRaised);
+			view->FillRoundRect(frame, 3, 3);
+		}
+	}
+}
+
+
+/*!	The open folder over whatever is behind it (the home screen or the
+	drawer), dimmed.
+*/
+void
+HomeView::_RenderFolder(BView* view)
+{
+	BRect bounds = view->Bounds();
+	view->SetHighColor(0, 0, 0, 140);
+	view->FillRect(bounds);
+
+	float corner = Theme::Corner() * 1.5f;
+	view->SetHighColor(with_alpha(Theme::kPanel, 242));
+	view->FillRoundRect(fFolderFrame, corner, corner);
+	view->SetHighColor(with_alpha(Theme::kText, 46));
+	view->StrokeRoundRect(fFolderFrame, corner, corner);
+
+	BFont font(be_bold_font);
+	font.SetSize(F(26));
+	font.SetFlags(B_FORCE_ANTIALIASING);
+	view->SetFont(&font);
+	font_height height;
+	font.GetHeight(&height);
+	view->SetHighColor(Theme::kText);
+	view->DrawString(kFolderName, BPoint(fFolderFrame.left + kFolderPadding
+			+ S(12), fFolderFrame.top + floorf((kFolderTitleHeight
+				+ height.ascent - height.descent) / 2)));
+
+	view->SetHighColor(Theme::kSurface);
+	view->FillEllipse(fFolderClose);
+	draw_glyph(view, kGlyphClose, fFolderClose.InsetByCopy(S(12), S(12)),
+		Theme::kText);
+
+	view->SetHighColor(with_alpha(Theme::kText, 30));
+	view->StrokeLine(BPoint(fFolderFrame.left + kFolderPadding,
+			fFolderContent.top - 1),
+		BPoint(fFolderFrame.right - kFolderPadding, fFolderContent.top - 1));
+
+	BRegion region(fFolderContent);
+	view->ConstrainClippingRegion(&region);
+	float offset = fFolderContent.top - fFolderScroll;
+	for (const Cell& cell : fFolderCells) {
+		if (cell.frame.bottom + offset >= fFolderContent.top
+			&& cell.frame.top + offset <= fFolderContent.bottom) {
+			_RenderCell(view, cell, offset);
+		}
+	}
+	view->ConstrainClippingRegion(NULL);
+
+	// Where the list is when there is more of it than fits.
+	float maxScroll = _MaxScroll();
+	if (maxScroll > 0) {
+		float track = fFolderContent.Height() - S(16);
+		float knob = std::max(S(40), track * fFolderContent.Height()
+			/ (fFolderContent.Height() + maxScroll));
+		float knobTop = fFolderContent.top + S(8)
+			+ (track - knob) * fFolderScroll / maxScroll;
+		view->SetHighColor(with_alpha(Theme::kText, 90));
+		view->FillRoundRect(BRect(fFolderFrame.right - S(10), knobTop,
+			fFolderFrame.right - S(5), knobTop + knob), S(3), S(3));
+	}
+}
+
+
+void
+HomeView::_SetDrawer(bool open)
 {
 	_StopFling();
 	fDrawerOpen = open;
-	if (settings != fSettingsOnly) {
-		fSettingsOnly = settings;
-		_Layout();
-	}
 	fScroll = 0;
 	fPressedCell = NULL;
 	_Render();
 }
 
 
+void
+HomeView::_SetFolder(bool open)
+{
+	_StopFling();
+	fFolderOpen = open;
+	fFolderScroll = 0;
+	fPressedCell = NULL;
+	_Render();
+}
+
+
+/*!	What a drag scrolls: the open folder, else the drawer. */
+float&
+HomeView::_ScrollValue()
+{
+	return fFolderOpen ? fFolderScroll : fScroll;
+}
+
+
 float
 HomeView::_MaxScroll() const
 {
+	if (fFolderOpen) {
+		if (fFolderCells.empty())
+			return 0;
+		// the last row and the padding under it, less what the panel's
+		// rounded bottom keeps (S(8)), against the height on show
+		float more = fFolderCells.back().frame.bottom + kFolderPadding - S(8)
+			- fFolderContent.Height();
+		return more > 1 ? more : 0;
+	}
 	if (fDrawerCells.empty())
 		return 0;
 	float contentBottom = fDrawerCells.back().frame.bottom + S(24);
@@ -649,6 +896,17 @@ HomeView::_MaxScroll() const
 const HomeView::Cell*
 HomeView::_CellAt(BPoint where) const
 {
+	if (fFolderOpen) {
+		if (!fFolderContent.Contains(where))
+			return NULL;
+		float offset = fFolderContent.top - fFolderScroll;
+		for (const Cell& cell : fFolderCells) {
+			if (cell.frame.OffsetByCopy(0, offset).Contains(where))
+				return &cell;
+		}
+		return NULL;
+	}
+
 	if (fDrawerOpen) {
 		if (where.y < _DrawerTop() - S(12)
 			|| where.y > Bounds().bottom - Theme::NavBarHeight()) {
@@ -685,10 +943,11 @@ HomeView::_Fling()
 	fFlingTime = now;
 
 	fVelocity *= powf(kFlingFriction, seconds);
-	float scroll = std::clamp(fScroll - fVelocity * seconds, 0.0f,
+	float& value = _ScrollValue();
+	float scroll = std::clamp(value - fVelocity * seconds, 0.0f,
 		_MaxScroll());
-	bool stopped = scroll == fScroll || fabsf(fVelocity) < S(20);
-	fScroll = scroll;
+	bool stopped = scroll == value || fabsf(fVelocity) < S(20);
+	value = scroll;
 	_Render();
 	if (stopped)
 		_StopFling();

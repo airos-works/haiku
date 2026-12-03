@@ -46,27 +46,6 @@
 #define B_TRANSLATION_CONTEXT "Main View"
 
 
-static const uint32 kMsgApplySettings = 'aply';
-static const uint32 kMsgRevertSettings = 'rvrt';
-
-static const uint32 kMsgUpdateColor = 'upcl';
-static const uint32 kMsgAllWorkspaces = 'alwk';
-static const uint32 kMsgCurrentWorkspace = 'crwk';
-static const uint32 kMsgDefaultFolder = 'dffl';
-static const uint32 kMsgOtherFolder = 'otfl';
-static const uint32 kMsgNoImage = 'noim';
-static const uint32 kMsgOtherImage = 'otim';
-static const uint32 kMsgImageSelected = 'imsl';
-static const uint32 kMsgFolderSelected = 'flsl';
-
-static const uint32 kMsgCenterPlacement = 'cnpl';
-static const uint32 kMsgManualPlacement = 'mnpl';
-static const uint32 kMsgScalePlacement = 'scpl';
-static const uint32 kMsgTilePlacement = 'tlpl';
-static const uint32 kMsgIconLabelOutline = 'ilol';
-
-static const uint32 kMsgImagePlacement = 'xypl';
-static const uint32 kMsgUpdatePreviewPlacement = 'pvpl';
 
 
 BackgroundsView::BackgroundsView()
@@ -78,7 +57,11 @@ BackgroundsView::BackgroundsView()
 	fRecentFoldersLimit(10),
 	fPathList(1),
 	fImageList(1),
-	fFoundPositionSetting(false)
+	fFoundPositionSetting(false),
+	fMobile(NULL),
+	fMobileShown(false),
+	fMobilePreview(NULL),
+	fMobilePanel(NULL)
 {
 	SetBorder(B_NO_BORDER);
 
@@ -259,6 +242,7 @@ BackgroundsView::~BackgroundsView()
 	// The order matter. The last panel saves the state
 	delete fFolderPanel;
 	delete fPanel;
+	delete fMobilePanel;
 }
 
 
@@ -771,14 +755,14 @@ BackgroundsView::_NotifyThread(void* data)
 
 
 void
-BackgroundsView::SaveSettings(void)
+BackgroundsView::SaveSettings(BPoint windowPosition)
 {
 	BPath path;
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK) {
 		path.Append(SETTINGS_FILE);
 		BFile file(path.Path(), B_READ_WRITE | B_CREATE_FILE | B_ERASE_FILE);
 
-		BPoint point = Window()->Frame().LeftTop();
+		BPoint point = windowPosition;
 		if (fSettings.ReplacePoint("pos", point) != B_OK)
 			fSettings.AddPoint("pos", point);
 
@@ -914,6 +898,8 @@ BackgroundsView::_UpdatePreview()
 
 	fPreview->SetViewColor(fPicker->ValueAsColor());
 	fPreview->Invalidate();
+
+	_UpdateMobilePreview();
 }
 
 
@@ -980,6 +966,9 @@ BackgroundsView::_UpdateButtons()
 
 	fApply->SetEnabled(hasChanged);
 	fRevert->SetEnabled(hasChanged);
+
+	// every change ends here
+	_RefreshMobile();
 }
 
 

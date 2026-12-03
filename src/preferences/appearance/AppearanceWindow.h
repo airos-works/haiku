@@ -17,6 +17,8 @@
 #include <Message.h>
 #include <TabView.h>
 
+#include <MobilePreferences.h>
+
 class ColorsView;
 class AntialiasingSettingsView;
 class FontView;
@@ -33,6 +35,19 @@ private:
 			bool					_IsDefaultable() const;
 			bool					_IsRevertable() const;
 
+			// the touch layout (AppearanceMobile.cpp)
+			void					_BuildMobile();
+			void					_SetMobileView(bool mobile);
+			void					_RefreshMobile();
+			void					_BuildPage(
+										BMobilePreferences::Page* page);
+			BMobilePreferences::Page* _NewPage(const char* id);
+			bool					_MobileMessage(BMessage* message);
+
+		BGroupView*					fDesktop;
+		BMobilePreferences::Navigator* fMobile;
+		BMobilePreferences::Presentation fPresentation;
+
 		ColorsView*					fColorsView;
 		BButton*					fDefaultsButton;
 		BButton*					fRevertButton;
@@ -44,6 +59,8 @@ private:
 
 
 static const int32 kMsgUpdate = 'updt';
+static const uint32 kMsgSetDefaults = 'dflt';
+static const uint32 kMsgRevert = 'rvrt';
 
 
 #endif /* APPEARANCE_WINDOW_H */

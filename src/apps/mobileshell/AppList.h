@@ -9,7 +9,9 @@
 /*	AppList: the applications the home screen and the application drawer
 	show. Today they all come from the applications and preferences
 	directories (_ScanDirectory()); another kind of application gets its
-	entries in from Scan() the same way.
+	entries in from Scan() the same way. The preferences panels are kept
+	apart: the home screen and the drawer show them in a "Preferences"
+	folder, not among the applications.
 */
 
 #include <Entry.h>
@@ -37,7 +39,11 @@ public:
 
 			void				Scan();
 
+			// every entry, sorted by name
 			const std::vector<AppEntry*>& Apps() const { return fApps; }
+			// the preferences panels, sorted by name
+			const std::vector<AppEntry*>& Preferences() const
+									{ return fPreferences; }
 			const std::vector<AppEntry*>& Favorites() const
 									{ return fFavorites; }
 			const std::vector<AppEntry*>& Dock() const { return fDock; }
@@ -51,6 +57,7 @@ private:
 			void				_Clear();
 
 			std::vector<AppEntry*> fApps;		// sorted by name
+			std::vector<AppEntry*> fPreferences;	// sorted by name
 			std::vector<AppEntry*> fFavorites;	// home grid
 			std::vector<AppEntry*> fDock;		// bottom row
 };

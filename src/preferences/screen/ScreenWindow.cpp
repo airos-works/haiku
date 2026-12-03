@@ -402,7 +402,8 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 		new BMessage(BUTTON_APPLY_MSG));
 	fApplyButton->SetEnabled(false);
 
-	BLayoutBuilder::Group<>(this, B_VERTICAL, B_USE_DEFAULT_SPACING)
+	fDesktop = new BGroupView(B_VERTICAL, B_USE_DEFAULT_SPACING);
+	BLayoutBuilder::Group<>(fDesktop)
 		.SetInsets(B_USE_WINDOW_SPACING)
 		.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING)
 			.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING, 1.0f)
@@ -429,6 +430,11 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 			.Add(fApplyButton)
 			.End();
 
+	_BuildMobile();
+	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(fDesktop)
+		.Add(fMobile);
+
 	_UpdateArrangementView();
 	_UpdateDetails();
 	if (!fHasLayout)
@@ -436,6 +442,10 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 	_CheckApplyEnabled();
 
 	MoveOnScreen();
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 }
 
 
@@ -449,7 +459,7 @@ ScreenWindow::~ScreenWindow()
 bool
 ScreenWindow::QuitRequested()
 {
-	fSettings->SetWindowFrame(Frame());
+	fSettings->SetWindowFrame(fPresentation.DesktopFrame(this));
 
 	// Write mode of workspace 0 (the boot workspace) to the vesa settings file
 	screen_mode vesaMode;
@@ -1255,6 +1265,27 @@ ScreenWindow::_UpdateLayoutMenus(const display_state& display)
 void
 ScreenWindow::_UpdateTitle(const display_state& display)
 {
+	BString title;
+	BString subtitle;
+	_DisplayTitle(display, title, subtitle);
+
+	fTitleView->SetText(title.String());
+	fSubtitleView->SetText(subtitle.String());
+	if (subtitle.Length() == 0) {
+		if (!fSubtitleView->IsHidden(fSubtitleView))
+			fSubtitleView->Hide();
+	} else if (fSubtitleView->IsHidden(fSubtitleView))
+		fSubtitleView->Show();
+}
+
+
+/*!	The name of a display (vendor and model) and a line about it: its size,
+	connector, native mode, density, what it mirrors.
+*/
+void
+ScreenWindow::_DisplayTitle(const display_state& display, BString& title,
+	BString& subtitle)
+{
 	BString vendor;
 	if (display.vendor.Length() > 0) {
 		const char* name
@@ -1279,7 +1310,7 @@ ScreenWindow::_UpdateTitle(const display_state& display)
 		model.Remove(0, display.vendor.Length());
 	model.Trim();
 
-	BString title;
+	title = "";
 	if (vendor.Length() > 0 && model.Length() > 0)
 		title << vendor << " " << model;
 	else if (model.Length() > 0)
@@ -1291,9 +1322,7 @@ ScreenWindow::_UpdateTitle(const display_state& display)
 	else
 		title = B_TRANSLATE("Display");
 
-	fTitleView->SetText(title.String());
-
-	BString subtitle;
+	subtitle = "";
 	BString part;
 
 	float diagonal = display.DiagonalInches();
@@ -1323,13 +1352,6 @@ ScreenWindow::_UpdateTitle(const display_state& display)
 			fPendingLayout.NumberOf(display.mirrorOf));
 		add_part(subtitle, part);
 	}
-
-	fSubtitleView->SetText(subtitle.String());
-	if (subtitle.Length() == 0) {
-		if (!fSubtitleView->IsHidden(fSubtitleView))
-			fSubtitleView->Hide();
-	} else if (fSubtitleView->IsHidden(fSubtitleView))
-		fSubtitleView->Show();
 }
 
 
@@ -1986,6 +2008,9 @@ ScreenWindow::_CheckApplyEnabled()
 		|| rows != fOriginalWorkspacesRows
 		|| brightness != fOriginalBrightness
 		|| (fDarkModeBox->Value() == B_CONTROL_ON) != fOriginalDarkMode);
+
+	// every change ends here
+	_RefreshMobile();
 }
 
 
@@ -2064,6 +2089,9 @@ ScreenWindow::WindowActivated(bool active)
 void
 ScreenWindow::MessageReceived(BMessage* message)
 {
+	if (_MobileMessage(message))
+		return;
+
 	switch (message->what) {
 		case WORKSPACE_CHECK_MSG:
 			_CheckApplyEnabled();

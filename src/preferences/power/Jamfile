@@ -1,5 +1,7 @@
 SubDir HAIKU_TOP src preferences power ;
 
+UsePrivateHeaders preferences ;
+
 Application Power : Power.cpp
 	: be localestub [ TargetLibstdc++ ]
 	: Power.rdef
