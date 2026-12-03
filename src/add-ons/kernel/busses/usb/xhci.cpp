@@ -2517,11 +2517,7 @@ XHCI::CancelDebugTransfer(Transfer* transfer)
 }
 
 
-/*!	A device whose driver powered part of it down (a network adapter's
-	PHY) keeps its root port out of U3 in a suspend to idle: in U3 the device
-	may power it up again on its own. The controller still halts: a
-	SuperSpeed link just stays in U0, idle.
-*/
+//! What a bus with a disk does in a suspend to idle, unless the settings say.
 void
 XHCI::SetIdleSuspendDisksDefault(bool suspend)
 {
@@ -2530,6 +2526,11 @@ XHCI::SetIdleSuspendDisksDefault(bool suspend)
 }
 
 
+/*!	A device whose driver powered part of it down (a network adapter's
+	PHY) keeps its root port out of U3 in a suspend to idle: in U3 the device
+	may power it up again on its own. The controller still halts: a
+	SuperSpeed link just stays in U0, idle.
+*/
 status_t
 XHCI::SetKeepAwake(Device *usbDevice, bool keepAwake)
 {
