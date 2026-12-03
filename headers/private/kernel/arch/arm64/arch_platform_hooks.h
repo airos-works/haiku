@@ -35,6 +35,8 @@ typedef struct arm64_platform_hooks {
 
 		- sleep_can_wake(): whether something can end a sleep without a
 		  timeout (the power button's notifications are on).
+		- sleep_prepare(): before the devices are suspended, while files
+		  can still be read (its settings).
 		- sleep_begin(): before the boot CPU starts to idle: the wake
 		  sources' interrupts on. B_OK if one is armed.
 		- sleep_pending(): with interrupts disabled, right before the boot
@@ -52,6 +54,7 @@ typedef struct arm64_platform_hooks {
 		  statistics of the sleep.
 	*/
 	bool		(*sleep_can_wake)(void);
+	void		(*sleep_prepare)(void);
 	status_t	(*sleep_begin)(void);
 	bool		(*sleep_pending)(void);
 	bigtime_t	(*sleep_poll)(void);

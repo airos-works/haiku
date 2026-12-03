@@ -67,6 +67,15 @@ public:
 	//!	Restart, power off: the coprocessor goes back to "quiesced".
 			void				Shutdown();
 
+	/*!	A system sleep (the device manager's power hook): with
+		"sleep_power_off true" in the settings, the display pipe is powered
+		off as Linux does it for DPMS off, and on again with the boot frame
+		buffer as its layer 0 after the sleep. Otherwise nothing happens
+		(the backlight is off already: DPMS through power_daemon).
+	*/
+			status_t			Suspend();
+			status_t			Resume();
+
 private:
 			struct MemoryDescriptor {
 				area_id			area;
@@ -104,6 +113,17 @@ private:
 									uint32* _result = NULL);
 			status_t			_SwapBacklight(uint32 nits, bool on);
 			status_t			_ApplyRequests();
+
+			// the display pipe off and on (a system sleep)
+			status_t			_WaitForPipe(int32 request);
+			void				_ApplyPipeRequest();
+			status_t			_PipeOff();
+			status_t			_PipeOn();
+			status_t			_Swap(const char* what, bool layer,
+									bool clear, uint32 nits, bool on);
+			void				_FindFrameBuffer();
+			void				_ReadLayers(const char* when);
+			uint32				_RequestedNits() const;
 
 			uint32				_AllocateDescriptor();
 			status_t			_AllocateBuffer(uint64 size, uint64* _device,
@@ -182,6 +202,24 @@ private:
 			uint32				fAppliedNits;
 			bool				fAppliedPower;
 			bool				fApplied;
+
+			// the display pipe in a system sleep
+			int32				fPipeRequest;
+				// kPipe*, under fRequestLock; the thread sets it back to
+				// kPipeNone when done
+			status_t			fPipeStatus;
+			bool				fPipeOff;
+			uint32				fPipeCycles;
+			// the boot frame buffer, layer 0 of the pipe
+			uint64				fFrameBufferDevice;
+			uint32				fFrameBufferWidth;
+			uint32				fFrameBufferHeight;
+			uint32				fFrameBufferStride;
+			uint32				fLayerFormat;
+			area_id				fLayerArea;
+			volatile uint32*	fLayerRegisters;
+				// 0x230050000: the layer address registers at 0x54 and
+				// 0x1018 (BOOT.md, "The display coprocessor")
 };
 
 

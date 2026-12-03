@@ -242,6 +242,8 @@ enter_s2idle(arm64_suspend_s2idle_args* args)
 	sWatchdogPhase = "suspend";
 	add_timer(&sResumeWatchdog, &resume_watchdog, kResumeWatchdogTimeout,
 		B_ONE_SHOT_RELATIVE_TIMER);
+	if (hooks != NULL && hooks->sleep_prepare != NULL)
+		hooks->sleep_prepare();
 	if (devices)
 		device_manager_suspend(ACPI_POWER_STATE_ON, deviceFlags);
 

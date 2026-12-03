@@ -399,6 +399,8 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fS3Suspended(false),
 		fResettingDevices(false),
 		fIdleKeptRunning(false),
+		fIdleSuspendDisks(false),
+		fIdleSuspendDisksSet(false),
 		fIdleHalted(false),
 		fIdleD3Allowed(false),
 		fIdlePoweredDown(false),
@@ -701,6 +703,16 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 	unload_driver_settings(settings);
 	if (fIdleD3Allowed)
 		TRACE_ALWAYS("%s: D3 while suspended to idle\n", location);
+
+	// "idle_suspend_disks true": a bus with a disk on it is suspended to
+	// idle like any other (off unless the platform says otherwise, see
+	// Suspend())
+	settings = load_driver_settings("xhci");
+	fIdleSuspendDisksSet = get_driver_parameter(settings,
+		"idle_suspend_disks", NULL, NULL) != NULL;
+	fIdleSuspendDisks = get_driver_boolean_parameter(settings,
+		"idle_suspend_disks", false, true);
+	unload_driver_settings(settings);
 
 	fInitOK = true;
 	TRACE("driver construction successful\n");
@@ -1068,8 +1080,15 @@ XHCI::Suspend(int32 state)
 		// storage device may not come back from a suspend as the same device
 		// (a card reader that connects again), and its volumes would go with
 		// it, the boot volume of a machine started from a USB disk too.
+		// ("idle_suspend_disks true" suspends it anyway: a USB stick
+		// comes back from U3 as the same device)
 		for (int32 slot = 1; slot < XHCI_MAX_DEVICES; slot++) {
 			if (fDevices[slot].slot != 0 && fDevices[slot].keep_running) {
+				if (fIdleSuspendDisks) {
+					TRACE_ALWAYS("slot %" B_PRId32 " holds a file system; "
+						"suspended all the same (idle_suspend_disks)\n", slot);
+					break;
+				}
 				TRACE_ALWAYS("slot %" B_PRId32 " holds a file system, the bus "
 					"keeps running\n", slot);
 				fIdleKeptRunning = true;
@@ -2495,6 +2514,15 @@ XHCI::CancelDebugTransfer(Transfer* transfer)
 {
 	while (CheckDebugTransfer(transfer) == B_DEV_PENDING)
 		spin(100);
+}
+
+
+//! What a bus with a disk does in a suspend to idle, unless the settings say.
+void
+XHCI::SetIdleSuspendDisksDefault(bool suspend)
+{
+	if (!fIdleSuspendDisksSet)
+		fIdleSuspendDisks = suspend;
 }
 
 

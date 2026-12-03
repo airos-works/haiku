@@ -1499,6 +1499,11 @@ init_fdt_bus(device_node* node, void** cookie)
 #ifdef __aarch64__
 	if (info->apple_port >= 0) {
 		apple_usb_port& port = sApplePorts[info->apple_port];
+		// A disk on the bus does not keep it running in a sleep: the M1
+		// iMac's back-left bus (hub, keyboard, mouse, a stick, a card
+		// reader) took 1.45 W, and came back from 20 sleeps in U3 with
+		// every device ("idle_suspend_disks false" keeps it running).
+		xhci->SetIdleSuspendDisksDefault(true);
 		// A device on the SuperSpeed lane at boot connects later than the
 		// explore of the controller's start looks: once more, as the
 		// initial device scan does (inline, before the boot volume is
