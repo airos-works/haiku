@@ -374,6 +374,8 @@ SetDirectTouch(BView* view, bool direct = true)
 {
 	if (view == NULL || view->Window() == NULL)
 		return B_BAD_VALUE;
+	if (!view->Window()->IsLocked())
+		return B_NOT_ALLOWED;
 	Detail::DirectTouchFilter::For(view->Window())->Set(view, BRect(), true,
 		direct);
 	return B_OK;
@@ -388,6 +390,8 @@ SetDirectTouch(BView* view, BRect area)
 {
 	if (view == NULL || view->Window() == NULL)
 		return B_BAD_VALUE;
+	if (!view->Window()->IsLocked())
+		return B_NOT_ALLOWED;
 	Detail::DirectTouchFilter::For(view->Window())->Set(view, area, false,
 		area.IsValid());
 	return B_OK;
@@ -400,6 +404,8 @@ SetDirectTouch(BWindow* window, bool direct = true)
 {
 	if (window == NULL)
 		return B_BAD_VALUE;
+	if (!window->IsLocked())
+		return B_NOT_ALLOWED;
 	Detail::DirectTouchFilter::For(window)->Set(NULL, BRect(), true, direct);
 	return B_OK;
 }
