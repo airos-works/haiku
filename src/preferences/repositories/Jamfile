@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src preferences repositories ;
 
-UsePrivateHeaders interface ;
+UsePrivateHeaders interface shared ;
 UsePrivateHeaders package ;
 
 Application Repositories :
@@ -9,6 +9,7 @@ Application Repositories :
 	Repositories.cpp
 	RepositoriesView.cpp
 	RepositoriesWindow.cpp
+	RepositoriesWindowMobile.cpp
 	RepositoriesSettings.cpp
 	TaskLooper.cpp
 	TaskTimer.cpp
@@ -27,6 +28,7 @@ DoCatalogs Repositories :
 	Repositories.cpp
 	RepositoriesView.cpp
 	RepositoriesWindow.cpp
+	RepositoriesWindowMobile.cpp
 	TaskLooper.cpp
 	TaskTimer.cpp
 	;
