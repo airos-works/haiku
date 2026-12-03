@@ -560,8 +560,12 @@ ConfigWindow::_MobileMessageReceived(BMessage* message)
 void
 ConfigWindow::_RefreshMobile()
 {
-	if (fMobileView != NULL && fMobile != NULL && fMobile->IsMobile())
-		fMobileView->Refresh();
+	if (fMobileView == NULL || fMobile == NULL || !fMobile->IsMobile())
+		return;
+	// A tablet shows the first account next to the list
+	fMobileView->SetDefaultDetail(fAccounts.IsEmpty()
+		? BMessage() : AccountKey(fAccounts.ItemAt(0)));
+	fMobileView->Refresh();
 }
 
 
