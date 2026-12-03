@@ -43,6 +43,11 @@ public:
 			void				Update(BView* owner, const BFont* font);
 
 	inline	const char*			Name() const { return fInterface.Name(); }
+			const char*			DeviceName() const { return fDeviceName; }
+			const char*			Subtitle() const { return fSubtitle; }
+			const char*			StateText() const { return _StateText(); }
+			const BBitmap*		Icon() const { return fIcon; }
+			BNetworkInterfaceType Type() const { return fType; }
 
 	virtual	void				ConfigurationUpdated(const BMessage& message);
 

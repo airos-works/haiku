@@ -40,7 +40,8 @@ AutoConfigWindow::AutoConfigWindow(BRect rect, ConfigWindow *parent)
 	fAccount(NULL),
 	fMainConfigState(true),
 	fServerConfigState(false),
-	fAutoConfigServer(true)
+	fAutoConfigServer(true),
+	fFitter(this)
 {
 	fContainerView = new BGroupView("config container");
 
@@ -52,6 +53,11 @@ AutoConfigWindow::AutoConfigWindow(BRect rect, ConfigWindow *parent)
 		new BMessage(kOkMsg));
 	fNextButton->MakeDefault(true);
 
+	// Only shown under the mobile shell, where the window has no tab
+	fCancelButton = new BButton("cancel", B_TRANSLATE("Cancel"),
+		new BMessage(B_QUIT_REQUESTED));
+	fCancelButton->Hide();
+
 	fMainView = new AutoConfigView(fAutoConfig);
 	fMainView->SetLabel(B_TRANSLATE("Account settings"));
 	fContainerView->AddChild(fMainView);
@@ -60,17 +66,36 @@ AutoConfigWindow::AutoConfigWindow(BRect rect, ConfigWindow *parent)
 		.SetInsets(B_USE_DEFAULT_SPACING)
 		.Add(fContainerView)
 		.AddGroup(B_HORIZONTAL)
+			.Add(fCancelButton)
 			.AddGlue()
 			.Add(fBackButton)
 			.Add(fNextButton);
 
 	// Add a shortcut to close the window using Command-W
 	AddShortcut('W', B_COMMAND_KEY, new BMessage(B_QUIT_REQUESTED));
+
+	// Under the mobile shell the wizard fills the screen like a sheet
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobile(mobile);
+	});
 }
 
 
 AutoConfigWindow::~AutoConfigWindow()
 {
+	fFitter.Restore();
+}
+
+
+void
+AutoConfigWindow::_SetMobile(bool mobile)
+{
+	// Under the shell the window has no tab to close it with
+	if (mobile && fCancelButton->IsHidden(fCancelButton))
+		fCancelButton->Show();
+	else if (!mobile && !fCancelButton->IsHidden(fCancelButton))
+		fCancelButton->Hide();
+	fFitter.Set(mobile);
 }
 
 
@@ -81,6 +106,10 @@ AutoConfigWindow::MessageReceived(BMessage* msg)
 	BAlert* invalidMailAlert = NULL;
 
 	switch (msg->what) {
+		case BMobileKit::B_MOBILE_VIEW_CHANGED:
+			_SetMobile(msg->GetBool("mobile", false));
+			break;
+
 		case kOkMsg:
 			if (fMainConfigState) {
 				fMainView->GetBasicAccountInfo(fAccountInfo);
@@ -113,6 +142,7 @@ AutoConfigWindow::MessageReceived(BMessage* msg)
 
 				fBackButton->SetEnabled(true);
 				fNextButton->SetLabel(B_TRANSLATE("Finish"));
+				fFitter.Update();
 			} else {
 				fServerView->GetServerInfo(fAccountInfo);
 				fParentWindow->Lock();
@@ -129,8 +159,10 @@ AutoConfigWindow::MessageReceived(BMessage* msg)
 				fMainConfigState = true;
 				fServerConfigState = false;
 
+				fFitter.Restore();
 				fContainerView->RemoveChild(fServerView);
 				delete fServerView;
+				fFitter.Update();
 
 				fMainView->Show();
 				fBackButton->SetEnabled(false);

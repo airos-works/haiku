@@ -48,6 +48,8 @@
 #include "ServiceListItem.h"
 #include "ServiceOrderWindow.h"
 
+#include <MobileKit.h>
+
 
 const char* kNetworkStatusSignature = "application/x-vnd.Haiku-NetworkStatus";
 
@@ -102,7 +104,9 @@ NetworkWindow::NetworkWindow()
 	fServicesItem(NULL),
 	fDialUpItem(NULL),
 	fVPNItem(NULL),
-	fOtherItem(NULL)
+	fOtherItem(NULL),
+	fMobile(NULL),
+	fMobileView(NULL)
 {
 	// Profiles section
 #if ENABLE_PROFILES
@@ -150,7 +154,8 @@ NetworkWindow::NetworkWindow()
 	fInterfaceView = new InterfaceView();
 
 	// Build the layout
-	BLayoutBuilder::Group<>(this, B_VERTICAL)
+	BGroupView* desktop = new BGroupView(B_VERTICAL);
+	BLayoutBuilder::Group<>(desktop)
 		.SetInsets(B_USE_WINDOW_SPACING)
 
 #if ENABLE_PROFILES
@@ -175,6 +180,9 @@ NetworkWindow::NetworkWindow()
 			.Add(fRevertButton)
 			.AddGlue()
 		.End();
+	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(desktop);
+	fShowReplicantCheckBox = showReplicantCheckBox;
 
 	gNetworkWindow = this;
 
@@ -200,6 +208,11 @@ NetworkWindow::NetworkWindow()
 	fSettings.StartMonitoring(this);
 	start_watching_network(B_WATCH_NETWORK_INTERFACE_CHANGES
 		| B_WATCH_NETWORK_LINK_CHANGES | B_WATCH_NETWORK_WLAN_CHANGES, this);
+
+	fMobile = new MobileWindowSwitch(this, desktop);
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		SetMobileView(mobile);
+	});
 }
 
 
@@ -207,6 +220,7 @@ NetworkWindow::~NetworkWindow()
 {
 	stop_watching_network(this);
 	fSettings.StopMonitoring(this);
+	delete fMobile;
 }
 
 
@@ -221,6 +235,9 @@ NetworkWindow::QuitRequested()
 void
 NetworkWindow::MessageReceived(BMessage* message)
 {
+	if (_MobileMessageReceived(message))
+		return;
+
 	switch (message->what) {
 		case kMsgProfileNew:
 			break;
@@ -581,8 +598,12 @@ NetworkWindow::_SelectItem(BListItem* listItem)
 		}
 	}
 
-	if (nextView != NULL)
+	if (nextView != NULL) {
+		// The mobile view may have shown it
+		if (nextView->Parent() != NULL)
+			nextView->RemoveSelf();
 		fAddOnShellView->AddChild(nextView);
+	}
 }
 
 
@@ -639,6 +660,7 @@ NetworkWindow::_UpdateRevertButton()
 	}
 
 	fRevertButton->SetEnabled(enabled);
+	_RefreshMobile();
 }
 
 

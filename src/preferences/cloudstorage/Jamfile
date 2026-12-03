@@ -11,6 +11,7 @@ Application CloudStorage :
 	AccountListView.cpp
 	AccountView.cpp
 	CloudStorage.cpp
+	CloudStorageMobile.cpp
 	CloudStorageWindow.cpp
 	FoldersView.cpp
 	SignInWindow.cpp
@@ -31,6 +32,7 @@ DoCatalogs CloudStorage :
 	AccountListView.cpp
 	AccountView.cpp
 	CloudStorage.cpp
+	CloudStorageMobile.cpp
 	CloudStorageWindow.cpp
 	FoldersView.cpp
 	SignInWindow.cpp

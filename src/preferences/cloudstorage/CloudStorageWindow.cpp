@@ -36,6 +36,7 @@
 #include <TextView.h>
 
 #include <CloudStorage.h>
+#include <MobileKit.h>
 
 #include "AccountListView.h"
 #include "AccountView.h"
@@ -93,7 +94,9 @@ CloudStorageWindow::CloudStorageWindow()
 	fConnected(false),
 	fServerTeam(-1),
 	fRetry(NULL),
-	fPanel(NULL)
+	fPanel(NULL),
+	fMobile(NULL),
+	fMobileView(NULL)
 {
 	fList = new AccountListView("accounts");
 	fList->SetSelectionMessage(new BMessage(kMsgAccountSelected));
@@ -121,7 +124,8 @@ CloudStorageWindow::CloudStorageWindow()
 	fCards->AddView(fAccountView);
 	fCards->SetVisibleItem((int32)kCardEmpty);
 
-	BLayoutBuilder::Group<>(this, B_VERTICAL, B_USE_DEFAULT_SPACING)
+	BGroupView* desktop = new BGroupView(B_VERTICAL, B_USE_DEFAULT_SPACING);
+	BLayoutBuilder::Group<>(desktop)
 		.SetInsets(B_USE_WINDOW_INSETS)
 		.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING)
 			.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING, 0)
@@ -142,14 +146,24 @@ CloudStorageWindow::CloudStorageWindow()
 			.Add(_MakeSettings())
 		.End();
 	fSidebar->SetVisible(false);
+	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(desktop);
 
 	_LoadFrame();
 	_Connect();
+
+	fMobile = new MobileWindowSwitch(this, desktop);
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		SetMobileView(mobile);
+	});
 }
 
 
 CloudStorageWindow::~CloudStorageWindow()
 {
+	fMobileView = NULL;
+	delete fMobile;
+	fMobile = NULL;
 	delete fRetry;
 	delete fPanel;
 }
@@ -158,7 +172,9 @@ CloudStorageWindow::~CloudStorageWindow()
 bool
 CloudStorageWindow::QuitRequested()
 {
-	_SaveFrame();
+	// Under the shell the window fills the screen; keep the desktop's frame
+	if (fMobile == NULL || !fMobile->IsMobile())
+		_SaveFrame();
 	if (fSignIn.IsValid())
 		fSignIn.SendMessage(B_QUIT_REQUESTED);
 	BMessenger server(kCloudStorageServerSignature);
@@ -336,6 +352,7 @@ CloudStorageWindow::_Connect()
 	fEmptyAdd->SetEnabled(false);
 	fAdd->SetEnabled(false);
 	fCards->SetVisibleItem((int32)kCardEmpty);
+	_RefreshMobile();
 }
 
 
@@ -401,6 +418,7 @@ CloudStorageWindow::_StateChanged(BMessage* state)
 	if (state->FindMessage("settings", &settings) == B_OK)
 		_UpdateSettings(settings);
 	_UpdateSelection();
+	_MobileStateChanged();
 }
 
 
@@ -488,6 +506,9 @@ CloudStorageWindow::_Alert(const char* text)
 void
 CloudStorageWindow::MessageReceived(BMessage* message)
 {
+	if (_MobileMessageReceived(message))
+		return;
+
 	switch (message->what) {
 		case kCloudStateChanged:
 			_StateChanged(message);

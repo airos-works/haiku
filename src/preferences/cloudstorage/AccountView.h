@@ -31,6 +31,8 @@ class HeaderView;
 */
 class AccountView : public BView {
 public:
+	friend class CloudAccountPage;
+
 								AccountView();
 
 	virtual	void				AttachedToWindow();

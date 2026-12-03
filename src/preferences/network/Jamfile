@@ -14,6 +14,7 @@ SubDirHdrs $(HAIKU_TOP) src preferences wifi ;
 Application Network :
 	Network.cpp
 	NetworkWindow.cpp
+	NetworkMobile.cpp
 	NetworkProfile.cpp
 	NetworkSettingsAddOn.cpp
 	InterfaceListItem.cpp
@@ -51,6 +52,7 @@ DoCatalogs Network :
 	ThroughputView.cpp
 	WiFiController.cpp
 	NetworkWindow.cpp
+	NetworkMobile.cpp
 	NetworkProfile.cpp
 	NetworkSettingsAddOn.cpp
 	RadioView.cpp

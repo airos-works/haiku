@@ -15,6 +15,8 @@
 
 #include "MailSettings.h"
 
+#include <MobileSettingsView.h>
+
 
 class BPopup;
 class BTextControl;
@@ -64,7 +66,22 @@ public:
 			BMailAccountSettings*	AddAccount();
 			void				AccountUpdated(BMailAccountSettings* account);
 
+			void				SetMobileView(bool mobile);
+
 private:
+	friend class MailAccountPage;
+	friend class MailConfigPage;
+	friend class MailRootPage;
+
+			// MailMobile.cpp
+			MobilePage*			_MakeMobilePage(const BMessage& key);
+			bool				_MobileMessageReceived(BMessage* message);
+			void				_RefreshMobile();
+			void				_MobileAccountsChanged();
+			void				_SetDirectionEnabled(
+									BMailAccountSettings* account,
+									bool inbound, bool enabled);
+
 			BView*				_BuildHowToView();
 
 			void				_LoadSettings();
@@ -96,6 +113,10 @@ private:
 			bool				fSaveSettings;
 			BObjectList<BMailAccountSettings>	fAccounts;
 			BObjectList<BMailAccountSettings>	fToDeleteAccounts;
+
+			BButton*			fEditMenuButton;
+			MobileWindowSwitch*	fMobile;
+			MobileSettingsView*	fMobileView;
 };
 
 #endif	/* CONFIG_WINDOW_H */

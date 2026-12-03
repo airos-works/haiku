@@ -9,6 +9,7 @@ Application Bluetooth :
 	AdvancedWindow.cpp
 	BluetoothDeviceView.cpp
 	BluetoothMain.cpp
+	BluetoothMobile.cpp
 	BluetoothSettings.cpp
 	BluetoothSettingsView.cpp
 	BluetoothWindow.cpp
@@ -27,6 +28,7 @@ DoCatalogs Bluetooth :
 	AdvancedWindow.cpp
 	BluetoothDeviceView.cpp
 	BluetoothMain.cpp
+	BluetoothMobile.cpp
 	BluetoothSettingsView.cpp
 	BluetoothWindow.cpp
 	DeviceModel.cpp
