@@ -179,16 +179,21 @@ AddChoice(TableView* table, const char* title, bool chosen, BMessage* message,
 }
 
 
-// The items of a desktop pop-up menu as choices. A tap sends `what` with
-// "menu" and "item"; hand that to InvokeMenuChoice(), which marks the item
-// and invokes it, as choosing it from the menu does.
+// The items of a desktop pop-up menu as choices (not the disabled ones,
+// nor those that send `skip`, such as an item that opens a dialog). A tap
+// sends `what` with "menu" and "item"; hand that to InvokeMenuChoice(),
+// which marks the item and invokes it, as choosing it from the menu does.
 inline void
-AddMenuChoices(TableView* table, BMenu* menu, uint32 what)
+AddMenuChoices(TableView* table, BMenu* menu, uint32 what, uint32 skip = 0)
 {
 	for (int32 i = 0; i < menu->CountItems(); i++) {
 		BMenuItem* item = menu->ItemAt(i);
-		if (item->Label() == NULL || item->Label()[0] == '\0')
+		if (item->Label() == NULL || item->Label()[0] == '\0'
+			|| !item->IsEnabled()
+			|| (skip != 0 && item->Message() != NULL
+				&& item->Message()->what == skip)) {
 			continue;
+		}
 		BMessage* message = new BMessage(what);
 		message->AddPointer("menu", menu);
 		message->AddInt32("item", i);
@@ -440,6 +445,11 @@ public:
 
 	bool IsMobile() const { return fMobile; }
 
+	// The window's frame on the desktop: save this, not Frame(), while
+	// the window is in the touch layout.
+	BRect DesktopFrame(BWindow* window) const
+		{ return fMobile ? fDesktopFrame : window->Frame(); }
+
 	// Call with the window locked (as the PrepareWindow callback and
 	// B_MOBILE_VIEW_CHANGED are). Returns false when nothing changed.
 	bool Set(BWindow* window, BView* desktop, BView* mobile, bool on)
@@ -448,6 +458,7 @@ public:
 			return false;
 		fMobile = on;
 		if (on) {
+			fDesktopFrame = window->Frame();
 			fFlags = window->Flags();
 			window->GetSizeLimits(&fMinWidth, &fMaxWidth, &fMinHeight,
 				&fMaxHeight);
@@ -475,6 +486,7 @@ public:
 
 private:
 	bool fMobile;
+	BRect fDesktopFrame;
 	uint32 fFlags;
 	float fMinWidth, fMaxWidth, fMinHeight, fMaxHeight;
 };
