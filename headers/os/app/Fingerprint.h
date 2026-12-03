@@ -63,6 +63,9 @@ enum {
 	B_FINGERPRINT_ERASE_READER		= 'fpER',
 		// removes every print the reader holds, including those other
 		// systems put there
+	B_FINGERPRINT_RENAME_PRINT		= 'fpRN',
+		// "id" (string) or "finger" (int32), and "name" (string): the
+		// print's new name (the list's only; the reader does not keep it)
 	B_FINGERPRINT_START_WATCHING	= 'fpSW',
 	B_FINGERPRINT_STOP_WATCHING		= 'fpXW',
 		// "target" (messenger): B_FINGERPRINT_CHANGED is sent there when a

@@ -175,6 +175,19 @@ PrintGallery::Remove(const char* reader, const char* id)
 }
 
 
+bool
+PrintGallery::Rename(const char* reader, const char* id, const char* name)
+{
+	for (size_t i = 0; i < fPrints.size(); i++) {
+		if (fPrints[i].reader == reader && fPrints[i].id == id) {
+			fPrints[i].name = name;
+			return true;
+		}
+	}
+	return false;
+}
+
+
 int32
 PrintGallery::RemoveAll(const char* reader)
 {

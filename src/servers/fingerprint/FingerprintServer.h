@@ -76,6 +76,7 @@ private:
 			void				_HandleCancel(BMessage* message);
 			void				_HandleDelete(BMessage* message);
 			void				_HandleErase(BMessage* message);
+			void				_HandleRename(BMessage* message);
 			void				_HandleWatching(BMessage* message);
 
 			void				_HandleJobEvent(BMessage* message);
