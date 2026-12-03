@@ -85,6 +85,10 @@ public:
 			bool				HasPendingJobs() const;
 
 			const char* 		Name() const { return fName.String(); }
+			const char*			Comments() const
+									{ return fComments.String(); }
+			const char*			PendingJobs() const
+									{ return fPendingJobs.String(); }
 			const char*			Driver() const { return fDriverName.String(); }
 			const char*			Transport() const { return fTransport.String(); }
 			const char*			TransportAddress() const

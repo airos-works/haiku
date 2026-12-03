@@ -4,8 +4,10 @@ UsePrivateHeaders shared print ;
 
 Application Printers :
 	AddPrinterDialog.cpp
+	AddPrinterDialogMobile.cpp
 	Printers.cpp
 	PrintersWindow.cpp
+	PrintersWindowMobile.cpp
 	PrinterListView.cpp
 	JobListView.cpp
 	ScreenSettings.cpp
@@ -27,9 +29,11 @@ DoCatalogs Printers :
 	x-vnd.Be-PRNT
 	:
 	AddPrinterDialog.cpp
+	AddPrinterDialogMobile.cpp
 	JobListView.cpp
 	PrinterListView.cpp
 	PrintersWindow.cpp
+	PrintersWindowMobile.cpp
 	TestPageView.cpp
 	TransportMenu.cpp
 ;
