@@ -379,8 +379,12 @@ public:
 			delete fContent;
 		}
 		fContent = content;
-		if (content != NULL)
+		if (content != NULL) {
+			// the page fills its column, whatever the content's own limits
+			content->SetExplicitMaxSize(
+				BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
 			GroupLayout()->AddView(content, 1);
+		}
 	}
 
 	// Makes a TableView in a touch scroll view the page's content.
