@@ -170,6 +170,11 @@ StdBinCommands
 	mountvolume.cpp
 	: be [ TargetLibstdc++ ] : $(haiku-utils_rsrc) ;
 
+# air/OS: the fingerprint reader (docs/airos/FINGERPRINT.md)
+StdBinCommands
+	fingerprint.cpp
+	: be [ TargetLibstdc++ ] : $(haiku-utils_rsrc) ;
+
 # commands that need libstdc++ only
 StdBinCommands
 	diff_zip.cpp

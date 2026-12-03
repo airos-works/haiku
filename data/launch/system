@@ -121,6 +121,14 @@ service x-vnd.Haiku-quick_look_server {
 	on_demand
 }
 
+# air/OS: owns the fingerprint reader; started by the first application that
+# asks for it (docs/airos/FINGERPRINT.md)
+service x-vnd.Haiku-fingerprint_server {
+	launch /system/servers/fingerprint_server
+	no_safemode
+	on_demand
+}
+
 service x-vnd.Haiku-power_daemon {
 	launch /system/servers/power_daemon
 	no_safemode
