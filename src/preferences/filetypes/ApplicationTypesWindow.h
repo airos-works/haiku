@@ -8,7 +8,10 @@
 
 #include <Alert.h>
 #include <Mime.h>
+#include <String.h>
 #include <Window.h>
+
+#include <MobilePrefsKit.h>
 
 class BButton;
 class BListView;
@@ -29,12 +32,21 @@ class ApplicationTypesWindow : public BWindow {
 
 		virtual void MessageReceived(BMessage* message);
 		virtual bool QuitRequested();
+		virtual void FrameResized(float width, float height);
 
 	private:
 		BRect _Frame(const BMessage& settings) const;
 		void _SetType(BMimeType* type, int32 forceUpdate = 0);
 		void _UpdateCounter();
 		void _RemoveUninstalled();
+
+		// Touch presentation (ApplicationTypesWindowMobile.cpp)
+		void _SetMobileView(bool mobile);
+		void _RebuildMobile();
+		BView* _BuildMobileList(bool phone);
+		BView* _BuildMobileApp(bool phone);
+		void _UpdateMobile();
+		bool _HandleMobileMessage(BMessage* message);
 
 	private:
 		BMimeType		fCurrentType;
@@ -53,6 +65,12 @@ class ApplicationTypesWindow : public BWindow {
 		BButton*		fTrackerButton;
 		BButton*		fLaunchButton;
 		BButton*		fEditButton;
+
+		BPrivate::MobilePrefs::WindowPresentation fPresentation;
+		BMobileKit::NavigationView* fMobileNavigation;
+		BMobileKit::TableView* fMobileList;
+		BMobileKit::TableView* fMobileApp;
+		BString			fMobileSignature;
 };
 
 #endif	// APPLICATION_TYPES_WINDOW_H

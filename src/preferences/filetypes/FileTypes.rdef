@@ -5,6 +5,8 @@ resource app_name_catalog_entry "x-vnd.Haiku-FileTypes:System name:FileTypes";
 
 resource app_flags B_SINGLE_LAUNCH;
 
+resource(1, "Mobile Kit") #'MOBV' $"01";
+
 resource file_types message {
 	"types" = "application/x-be-resource",
 	"types" = "application/octet-stream"

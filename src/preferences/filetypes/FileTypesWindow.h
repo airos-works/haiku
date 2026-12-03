@@ -8,7 +8,10 @@
 
 #include <Alert.h>
 #include <Mime.h>
+#include <String.h>
 #include <Window.h>
+
+#include <MobilePrefsKit.h>
 
 
 class BBox;
@@ -43,6 +46,8 @@ public:
 
 			void				PlaceSubWindow(BWindow* window);
 
+	virtual	void				FrameResized(float width, float height);
+
 private:
 			BRect				_Frame(const BMessage& settings) const;
 			void				_ShowSnifferRule(bool show);
@@ -54,6 +59,27 @@ private:
 			void				_SetType(BMimeType* type,
 									int32 forceUpdate = 0);
 			void				_MoveUpAttributeIndex(int32 index);
+
+			// Touch presentation (FileTypesWindowMobile.cpp)
+			enum MobileEdit {
+				kMobileEditNone,
+				kMobileEditName,
+				kMobileEditDescription,
+				kMobileEditExtension,
+				kMobileEditRule
+			};
+
+			void				_SetMobileView(bool mobile);
+			void				_RebuildMobile();
+			BView*				_BuildMobileSupertypes(bool phone);
+			BView*				_BuildMobileTypes(bool phone);
+			BView*				_BuildMobileType(bool phone);
+			BView*				_BuildMobileEdit(bool phone);
+			void				_ShowMobile(const char* supertype,
+									const char* type, MobileEdit edit);
+			void				_UpdateMobile();
+			void				_ApplyMobileEdit();
+			bool				_HandleMobileMessage(BMessage* message);
 
 private:
 			BMimeType			fCurrentType;
@@ -91,6 +117,17 @@ private:
 			BButton*			fMoveDownAttributeButton;
 
 			BWindow*			fNewTypeWindow;
+			BButton*			fAddTypeButton;
+
+			BPrivate::MobilePrefs::WindowPresentation fPresentation;
+			BMobileKit::NavigationView* fMobileNavigation;
+			BMobileKit::TableView* fMobileSupertypes;
+			BMobileKit::TableView* fMobileTypes;
+			BMobileKit::TableView* fMobileType;
+			BTextControl*		fMobileEditControl;
+			BString				fMobileSupertype;
+			BString				fMobileTypeName;
+			MobileEdit			fMobileEdit;
 };
 
 
