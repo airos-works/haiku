@@ -23,6 +23,8 @@
 #include <CardLayout.h>
 #include <GroupLayout.h>
 #include <LayoutBuilder.h>
+#include <Menu.h>
+#include <MenuItem.h>
 #include <SpaceLayoutItem.h>
 #include <String.h>
 #include <View.h>
@@ -177,9 +179,44 @@ AddChoice(TableView* table, const char* title, bool chosen, BMessage* message,
 }
 
 
+// The items of a desktop pop-up menu as choices. A tap sends `what` with
+// "menu" and "item"; hand that to InvokeMenuChoice(), which marks the item
+// and invokes it, as choosing it from the menu does.
+inline void
+AddMenuChoices(TableView* table, BMenu* menu, uint32 what)
+{
+	for (int32 i = 0; i < menu->CountItems(); i++) {
+		BMenuItem* item = menu->ItemAt(i);
+		if (item->Label() == NULL || item->Label()[0] == '\0')
+			continue;
+		BMessage* message = new BMessage(what);
+		message->AddPointer("menu", menu);
+		message->AddInt32("item", i);
+		AddChoice(table, item->Label(), item->IsMarked(), message);
+	}
+}
+
+
+inline bool
+InvokeMenuChoice(const BMessage* message)
+{
+	BMenu* menu = NULL;
+	if (message->FindPointer("menu", (void**)&menu) != B_OK || menu == NULL)
+		return false;
+	BMenuItem* item = menu->ItemAt(message->GetInt32("item", -1));
+	if (item == NULL)
+		return false;
+	item->SetMarked(true);
+	// (BMenuItem::Invoke() is protected; it is BInvoker's, virtual)
+	static_cast<BInvoker*>(item)->Invoke();
+	return true;
+}
+
+
 // The pages of a panel: one stack on a phone; on a tablet (when the panel
 // asks for it) the first page as a column on the left and a second stack
-// for the section on show on the right.
+// for the section on show on the right. The layout follows the width of
+// the view, not the screen's: two columns from 18 touch targets on.
 class Navigator : public BGroupView {
 public:
 	Navigator(const char* name, bool split)
@@ -310,16 +347,13 @@ public:
 		BGroupView::MessageReceived(message);
 	}
 
-	// Phone or tablet, from the width (not the screen's): narrower than
-	// 15 touch targets is a phone.
-	static bool IsPhoneWidth(float width) { return width < TargetSize() * 15; }
-
 private:
 	void _UpdateLayout(float width)
 	{
 		if (Window() == NULL)
 			return;
-		bool compact = IsPhoneWidth(width);
+		// two columns want more room than a tablet's minimum width
+		bool compact = width < TargetSize() * 18;
 		if (compact == fCompact && fMain->CardLayout()->CountItems() > 0
 			&& (compact || !fSplit || fDetail->CardLayout()->CountItems() > 0))
 			return;
