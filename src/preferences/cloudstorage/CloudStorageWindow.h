@@ -46,6 +46,9 @@ private:
 	friend class CloudAccountPage;
 	friend class CloudNamePage;
 	friend class CloudRootPage;
+	friend class CloudSyncPage;
+	friend class CloudSyncOnPage;
+	friend class CloudDeviceNamePage;
 
 			// CloudStorageMobile.cpp
 			MobilePage*			_MakeMobilePage(const BMessage& key);
