@@ -4225,7 +4225,8 @@ enum ActionStyle {
 // (large glyph buttons with a caption), then a column of glossy buttons, then
 // Cancel. Each choice carries its original BMessage (including IDs or refs),
 // sent to the owner. Escape, Cancel or a tap above the sheet dismisses it.
-// A long sheet scrolls.
+// A long sheet scrolls. It stays on the bottom edge of its owner when the
+// owner's frame changes (the shell's keyboard going, the screen turning).
 class ActionSheet : public BWindow {
 public:
 	ActionSheet(BWindow* owner, const char* title)
@@ -4256,21 +4257,40 @@ public:
 		fSheet->Add(label, action, glyph, B_ACTION_DEFAULT, true);
 	}
 
+	virtual ~ActionSheet()
+	{
+		delete fFollow;
+	}
+
 	void Open()
 	{
-		float width = fArea.Width() + 1;
-		fSheet->ResizeTo(width - 1, 10);
-		float content = fSheet->ContentHeight(width);
-		float height = fminf(fArea.Height() * 0.85f, content);
-		ResizeTo(width - 1, height - 1);
-		fSheet->ResizeTo(width - 1, height - 1);
-		MoveTo(fArea.left, fArea.bottom - height + 1);
+		_Place();
 		fSheet->MakeFocus(true);
 		Show();
+		// The owner's frame changes under the sheet when the shell's
+		// keyboard comes or goes, or the screen turns: the sheet asks for it
+		// now and then and stays on its bottom edge.
+		BMessage follow('mVaf');
+		fFollow = new BMessageRunner(BMessenger(this), &follow, 100000);
 	}
 
 	virtual void MessageReceived(BMessage* message)
 	{
+		if (message->what == 'mVaf') {
+			BMessage get(B_GET_PROPERTY);
+			get.AddSpecifier("Frame");
+			fOwner.SendMessage(&get, this, 0);
+			return;
+		}
+		BRect area;
+		if (message->what == B_REPLY
+			&& message->FindRect("result", &area) == B_OK) {
+			if (area.IsValid() && area != fArea) {
+				fArea = area;
+				_Place();
+			}
+			return;
+		}
 		if (message->what != 'mVok') {
 			BWindow::MessageReceived(message);
 			return;
@@ -4621,10 +4641,22 @@ private:
 		float fScroll;
 	};
 
+	void _Place()
+	{
+		float width = fArea.Width() + 1;
+		fSheet->ResizeTo(width - 1, 10);
+		float content = fSheet->ContentHeight(width);
+		float height = fminf(fArea.Height() * 0.85f, content);
+		ResizeTo(width - 1, height - 1);
+		fSheet->ResizeTo(width - 1, height - 1);
+		MoveTo(fArea.left, fArea.bottom - height + 1);
+	}
+
 	BMessenger fOwner;
 	BRect fArea;
 	Sheet* fSheet;
 	bool fShown = false;
+	BMessageRunner* fFollow = NULL;
 };
 
 
