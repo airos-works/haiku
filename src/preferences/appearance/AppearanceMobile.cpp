@@ -77,30 +77,6 @@ font_description(const BFont& font)
 }
 
 
-/*!	A square of `color` with a thin edge, for the rows of the colour list. */
-static BBitmap*
-swatch_bitmap(rgb_color color)
-{
-	int32 size = (int32)ceilf(be_plain_font->Size() * 2.2f);
-	BBitmap* bitmap = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
-	uint8* bits = (uint8*)bitmap->Bits();
-	int32 stride = bitmap->BytesPerRow();
-	rgb_color edge = tint_color(color, color.IsDark() ? 0.6f : 1.4f);
-	for (int32 y = 0; y < size; y++) {
-		uint8* pixel = bits + y * stride;
-		for (int32 x = 0; x < size; x++, pixel += 4) {
-			bool border = x == 0 || y == 0 || x == size - 1 || y == size - 1;
-			rgb_color c = border ? edge : color;
-			pixel[0] = c.blue;
-			pixel[1] = c.green;
-			pixel[2] = c.red;
-			pixel[3] = 255;
-		}
-	}
-	return bitmap;
-}
-
-
 namespace {
 
 
@@ -195,169 +171,6 @@ public:
 private:
 	color_which fWhich;
 	BString fLabel;
-};
-
-
-/*!	A palette of colours as large squares to tap: a row of greys, then the
-	hues in four shades each. A tap sends `message` with "color".
-*/
-class ColorPalette : public BView {
-public:
-	ColorPalette(BMessage* message)
-		:
-		BView("palette", B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE
-			| B_FRAME_EVENTS),
-		fMessage(message),
-		fPressed(-1)
-	{
-		SetViewUIColor(B_LIST_BACKGROUND_COLOR);
-		static const float kGreys[] = {
-			1.0f, 0.95f, 0.9f, 0.82f, 0.72f, 0.6f, 0.5f, 0.4f, 0.3f, 0.2f,
-			0.1f, 0.0f
-		};
-		for (float grey : kGreys) {
-			uint8 value = (uint8)(grey * 255);
-			fColors.push_back(make_color(value, value, value));
-		}
-		static const float kHues[] = {
-			0, 25, 45, 60, 100, 145, 175, 200, 220, 250, 280, 320
-		};
-		static const float kShades[][2] = {
-			{ 0.85f, 0.75f }, { 0.65f, 0.6f }, { 0.5f, 0.45f },
-			{ 0.35f, 0.3f }
-		};
-		for (const float* shade : kShades) {
-			for (float hue : kHues)
-				fColors.push_back(_FromHSL(hue, shade[1], shade[0]));
-		}
-	}
-
-	virtual ~ColorPalette()
-	{
-		delete fMessage;
-	}
-
-	virtual bool HasHeightForWidth() { return true; }
-
-	virtual void GetHeightForWidth(float width, float* min, float* max,
-		float* preferred)
-	{
-		float height = _Rows(width) * _Cell(width) + _Inset() * 2;
-		if (min != NULL)
-			*min = height;
-		if (max != NULL)
-			*max = height;
-		if (preferred != NULL)
-			*preferred = height;
-	}
-
-	virtual BSize MinSize()
-	{
-		return BSize(TargetSize() * 4, TargetSize() * 2);
-	}
-
-	virtual void Draw(BRect update)
-	{
-		float cell = _Cell(Bounds().Width());
-		for (size_t i = 0; i < fColors.size(); i++) {
-			BRect frame = _Frame(i, cell).InsetByCopy(3, 3);
-			if (!frame.Intersects(update))
-				continue;
-			rgb_color color = fColors[i];
-			SetHighColor(color);
-			FillRoundRect(frame, 5, 5);
-			SetHighColor(tint_color(color, color.IsDark() ? 0.6f : 1.25f));
-			StrokeRoundRect(frame, 5, 5);
-			if ((int32)i == fPressed) {
-				SetHighUIColor(B_CONTROL_HIGHLIGHT_COLOR);
-				SetPenSize(3);
-				StrokeRoundRect(frame.InsetByCopy(-2, -2), 6, 6);
-				SetPenSize(1);
-			}
-		}
-	}
-
-	virtual void MouseDown(BPoint where)
-	{
-		fPressed = _IndexAt(where);
-		Invalidate();
-		SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
-	}
-
-	virtual void MouseUp(BPoint where)
-	{
-		int32 index = _IndexAt(where);
-		int32 pressed = fPressed;
-		fPressed = -1;
-		Invalidate();
-		if (index < 0 || index != pressed)
-			return;
-		BMessage message(*fMessage);
-		message.AddData("color", B_RGB_COLOR_TYPE, &fColors[index],
-			sizeof(rgb_color));
-		Window()->PostMessage(&message);
-	}
-
-private:
-	float _Inset() const { return be_plain_font->Size(); }
-
-	// a row for each shade where there is the room, else half a row
-	int32 _Columns(float width) const
-	{
-		int32 columns = (int32)((width - 2 * _Inset()) / (TargetSize() * 1.2f));
-		return columns >= 12 ? 12 : columns >= 6 ? 6 : 4;
-	}
-
-	int32 _Rows(float width) const
-	{
-		int32 columns = _Columns(width);
-		return (fColors.size() + columns - 1) / columns;
-	}
-
-	float _Cell(float width) const
-	{
-		return floorf((width - 2 * _Inset()) / _Columns(width));
-	}
-
-	BRect _Frame(int32 index, float cell) const
-	{
-		int32 columns = _Columns(Bounds().Width());
-		BRect frame(0, 0, cell - 1, cell - 1);
-		frame.OffsetTo(_Inset() + (index % columns) * cell,
-			_Inset() + (index / columns) * cell);
-		return frame;
-	}
-
-	int32 _IndexAt(BPoint where) const
-	{
-		float cell = _Cell(Bounds().Width());
-		for (size_t i = 0; i < fColors.size(); i++) {
-			if (_Frame(i, cell).Contains(where))
-				return i;
-		}
-		return -1;
-	}
-
-	static rgb_color _FromHSL(float hue, float saturation, float lightness)
-	{
-		float c = (1 - fabsf(2 * lightness - 1)) * saturation;
-		float h = hue / 60;
-		float x = c * (1 - fabsf(fmodf(h, 2) - 1));
-		float r = 0, g = 0, b = 0;
-		if (h < 1) { r = c; g = x; }
-		else if (h < 2) { r = x; g = c; }
-		else if (h < 3) { g = c; b = x; }
-		else if (h < 4) { g = x; b = c; }
-		else if (h < 5) { r = x; b = c; }
-		else { r = c; b = x; }
-		float m = lightness - c / 2;
-		return make_color((uint8)((r + m) * 255), (uint8)((g + m) * 255),
-			(uint8)((b + m) * 255));
-	}
-
-	std::vector<rgb_color> fColors;
-	BMessage* fMessage;
-	int32 fPressed;
 };
 
 
@@ -487,7 +300,7 @@ AppearanceWindow::_BuildPage(Page* page)
 				->CurrentFont()),
 			open_message("fonts", B_TRANSLATE("Fonts")))
 			->SetGlyph(BMobileKit::B_GLYPH_BOOK);
-		BBitmap* swatch = swatch_bitmap(ui_color(B_PANEL_BACKGROUND_COLOR));
+		BBitmap* swatch = SwatchBitmap(ui_color(B_PANEL_BACKGROUND_COLOR));
 		AddRow(table, B_TRANSLATE("Colors"), NULL,
 			open_message("colors", B_TRANSLATE("Colors")))->SetIcon(swatch);
 		delete swatch;
@@ -602,7 +415,7 @@ AppearanceWindow::_BuildPage(Page* page)
 			page.SetToFormat("color:%d", (int)which);
 			TableRow* row = AddRow(table, fColorsView->ColorLabelAt(i), NULL,
 				open_message(page, fColorsView->ColorLabelAt(i)));
-			BBitmap* swatch = swatch_bitmap(ui_color(which));
+			BBitmap* swatch = SwatchBitmap(ui_color(which));
 			row->SetIcon(swatch);
 			delete swatch;
 		}
