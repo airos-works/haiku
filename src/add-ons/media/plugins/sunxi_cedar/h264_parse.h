@@ -101,6 +101,9 @@ typedef struct {
 	int	lumaLog2Denom, chromaLog2Denom;
 	int	lumaWeight[2][32], lumaOffset[2][32];
 	int	chromaWeight[2][32][2], chromaOffset[2][32][2];
+	/* which of them the slice gave (luma_weight_lX_flag and
+	   chroma_weight_lX_flag); the others are the defaults above */
+	uint8_t	lumaWeightFlag[2][32], chromaWeightFlag[2][32];
 	/* dec_ref_pic_marking */
 	int	noOutputOfPriorPics, longTermReference;
 	int	adaptiveMarking, mmcoCount;
