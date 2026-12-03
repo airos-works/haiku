@@ -193,7 +193,8 @@ SettingsSync::SettingsSync(const Rclone& rclone, const BPath& settings)
 	fDeviceWritten(0),
 	fNextRemote(0),
 	fNextLocal(0),
-	fVerified(false)
+	fVerified(false),
+	fPassAgain(false)
 {
 	fDirectory = settings;
 	fDirectory.Append("settings-sync");
@@ -1093,6 +1094,11 @@ SettingsSync::_Pass(bool remoteToo, const char* onlyItem)
 	bigtime_t interval = fInterval > 0 ? fInterval * 60000000LL
 		: 60 * 60000000LL;
 	fNextRemote = system_time() + interval;
+	if (fPassAgain) {
+		// what an application merged goes out soon
+		fPassAgain = false;
+		fNextRemote = system_time() + 5000000;
+	}
 	_SaveSettings();
 	_Changed();
 }
@@ -1371,6 +1377,12 @@ SettingsSync::_SyncItem(const SyncItemDefinition& item,
 	BAutolock _(fLock);
 	state->base = remote.hash;
 	state->baseLocal = afterHash;
+	if (item.exporter && afterHash != remote.hash) {
+		// The application merged them with what it has here (an account
+		// added here): the merge goes out with the next pass.
+		state->baseLocal = "";
+		fPassAgain = true;
+	}
 	state->lastSync = time(NULL);
 	state->direction = 2;
 	state->source = sourceName;

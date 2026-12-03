@@ -149,6 +149,7 @@ private:
 			bigtime_t			fNextLocal;
 			bool				fVerified;
 			BString				fApplying;
+			bool				fPassAgain;
 };
 
 
