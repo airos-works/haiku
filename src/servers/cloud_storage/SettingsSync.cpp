@@ -629,7 +629,8 @@ SettingsSync::_Process(BMessage* command)
 				for (int32 i = 0; i < fStates.CountItems(); i++) {
 					fStates.ItemAt(i)->keysRefused = false;
 					fStates.ItemAt(i)->lastExport = 0;
-					fStates.ItemAt(i)->fingerprint = "";
+					// never a fingerprint: read again
+					fStates.ItemAt(i)->fingerprint = "-";
 				}
 			}
 			_Pass(true, NULL);

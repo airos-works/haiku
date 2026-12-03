@@ -1069,6 +1069,24 @@ BundleFileCount(const BMessage& bundle)
 }
 
 
+
+bool
+SyncPresentFileExists(const SyncItemDefinition& item)
+{
+	BPath base = item.BasePath();
+	for (int32 i = 0; i < item.present.CountStrings(); i++) {
+		const char* name = item.present.StringAt(i);
+		if (strpbrk(name, "*?[") != NULL)
+			continue;
+		BString path(base.Path());
+		path << "/" << name;
+		struct stat st;
+		if (lstat(path.String(), &st) == 0)
+			return true;
+	}
+	return false;
+}
+
 BString
 SyncFingerprint(const SyncItemDefinition& item)
 {
@@ -1104,8 +1122,11 @@ SyncFingerprint(const SyncItemDefinition& item)
 		} else
 			md5_string(context, "keys unavailable");
 	}
-	if (files.empty() && !withKeys)
-		return "";
+	if (files.empty() && !withKeys) {
+		// An exporter keeps its settings elsewhere (a database): its
+		// "present" file says it is used here, and is asked once.
+		return item.exporter && SyncPresentFileExists(item) ? "present" : "";
+	}
 	return md5_result(context);
 }
 

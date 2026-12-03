@@ -91,6 +91,9 @@ void			LoadSyncItems(SyncItemList& items);
 // A summary of the item's files that changes when they do: names, sizes,
 // times and attributes. "" when there are none.
 BString			SyncFingerprint(const SyncItemDefinition& item);
+// Whether one of the item's "present" files is there (not a pattern): an
+// application used here even when the files it syncs are missing
+bool			SyncPresentFileExists(const SyncItemDefinition& item);
 
 // When the item's files were last changed; 0 when it does not know.
 time_t			SyncNewestChange(const SyncItemDefinition& item);
