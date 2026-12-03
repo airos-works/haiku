@@ -12,6 +12,8 @@
 #include "usb_private.h"
 #include <USB_rle.h>
 
+#include <ByteOrder.h>
+
 #define USB_MODULE_NAME "module"
 
 Stack *gUSBStack = NULL;
@@ -501,6 +503,84 @@ cancel_queued_requests(usb_device dev)
 }
 
 
+/*!	Switches remote wake-up on (or off) for \a device, where its
+	configuration offers it, and returns its device status (bit 1: remote
+	wake-up on), or a negative error.
+*/
+static int32
+set_remote_wakeup(Device *device, bool on)
+{
+	const usb_configuration_info *configuration = device->Configuration();
+	if (configuration == NULL || configuration->descr == NULL
+		|| (configuration->descr->attributes & 0x20) == 0) {
+		return B_NOT_SUPPORTED;
+	}
+
+	size_t actualLength;
+	status_t status = device->DefaultPipe()->SendRequest(
+		USB_REQTYPE_DEVICE_OUT | USB_REQTYPE_STANDARD,
+		on ? USB_REQUEST_SET_FEATURE : USB_REQUEST_CLEAR_FEATURE,
+		USB_FEATURE_DEVICE_REMOTE_WAKEUP, 0, 0, NULL, 0, &actualLength);
+	if (status != B_OK)
+		return status;
+
+	uint16 deviceStatus = 0;
+	status = device->DefaultPipe()->SendRequest(
+		USB_REQTYPE_DEVICE_IN | USB_REQTYPE_STANDARD, USB_REQUEST_GET_STATUS,
+		0, 0, sizeof(deviceStatus), &deviceStatus, sizeof(deviceStatus),
+		&actualLength);
+	if (status != B_OK)
+		return status;
+	return B_LENDIAN_TO_HOST_INT16(deviceStatus);
+}
+
+
+/*!	Lets \a device wake the system from a suspend to idle where its
+	controller can be woken by its devices: remote wake-up on for it and for
+	every hub between it and the controller (a hub passes the wake-up of a
+	device behind it on only with its own on). Remote wake-up stays on while
+	the system is awake, where it does nothing: a device signals it only
+	when suspended. Turned off again, only the device's own goes off (a hub
+	may be on the way of another wake source).
+*/
+static status_t
+set_wake_source(Device *device, bool wake)
+{
+	status_t status = device->GetBusManager()->SetWakeSource(device, wake);
+	if (status != B_OK)
+		return status;
+
+	char name[128];
+	uint32 index = 0;
+	if (device->BuildDeviceName(name, &index, sizeof(name), NULL) != B_OK)
+		strlcpy(name, "?", sizeof(name));
+
+	Object *rootObject = device->GetBusManager()->RootObject();
+	Device *current = device;
+	while (current != NULL && current->Parent() != rootObject) {
+		int32 result = set_remote_wakeup(current, wake);
+		const usb_device_descriptor *descriptor = current->DeviceDescriptor();
+		dprintf("usb: wake source %s: remote wake-up %s for %04x:%04x: %s "
+			"(device status %#" B_PRIx32 ")\n", name, wake ? "on" : "off",
+			descriptor->vendor_id, descriptor->product_id,
+			result < 0 ? strerror(result) : "done",
+			result < 0 ? 0 : (uint32)result);
+		if (current == device && result < 0 && result != B_NOT_SUPPORTED) {
+			device->GetBusManager()->SetWakeSource(device, false);
+			return result;
+		}
+		if (!wake)
+			break;
+
+		Object *parent = current->Parent();
+		if (parent == NULL || (parent->Type() & USB_OBJECT_HUB) == 0)
+			break;
+		current = (Device *)parent;
+	}
+	return B_OK;
+}
+
+
 status_t
 usb_ioctl(uint32 opcode, void *buffer, size_t bufferSize)
 {
@@ -543,6 +623,17 @@ usb_ioctl(uint32 opcode, void *buffer, size_t bufferSize)
 			Device *device = (Device *)object.Get();
 			return device->GetBusManager()->SetKeepRunning(device,
 				args->keep_awake);
+		}
+
+		case B_USB_WAKE_SOURCE: {
+			if (buffer == NULL || bufferSize != sizeof(usb_keep_awake_args))
+				return B_BAD_VALUE;
+			usb_keep_awake_args *args = (usb_keep_awake_args *)buffer;
+			BReference<Object> object(gUSBStack->GetObject(args->device),
+				true);
+			if (!object.IsSet() || (object->Type() & USB_OBJECT_DEVICE) == 0)
+				return B_BAD_VALUE;
+			return set_wake_source((Device *)object.Get(), args->keep_awake);
 		}
 
 		case B_USB_GET_DEVICE_SPEED: {

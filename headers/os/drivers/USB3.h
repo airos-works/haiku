@@ -285,6 +285,15 @@ typedef struct usb_keep_awake_args {
 #define	B_USB_KEEP_BUS_RUNNING		'kprn'
 
 /*
+ * usb_ioctl() opcode (usb_keep_awake_args, keep_awake: whether it may): let
+ * a device wake the system from a suspend to idle, a keyboard by a key
+ * press. Where the controller can be woken by its devices, remote wake-up is
+ * switched on for the device and the hubs between it and the controller.
+ * B_NOT_SUPPORTED where it cannot.
+ */
+#define	B_USB_WAKE_SOURCE			'kpwk'
+
+/*
  * usb_ioctl() opcode: the speed a device runs at, one of the
  * B_USB_DEVICE_SPEED_* below. (A high-speed device's isochronous endpoints
  * count their interval in 125 us microframes, a full-speed one's in 1 ms

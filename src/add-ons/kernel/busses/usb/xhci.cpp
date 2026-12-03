@@ -402,6 +402,14 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fIdleSuspendDisks(false),
 		fIdleSuspendDisksSet(false),
 		fIdleHalted(false),
+		fIdleWake(false),
+		fIdleWakeSet(false),
+		fIdleWakeTest(false),
+		fIdleWakeArmed(false),
+		fIdleWakeReported(0),
+		fIdleWakePortStatus(0),
+		fIdleWakeStatus(0),
+		fIdleWakePort(0),
 		fIdleD3Allowed(false),
 		fIdlePoweredDown(false),
 		fCmdCompSem(-1),
@@ -424,6 +432,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fLastTransferErrorCode(COMP_INVALID)
 {
 	memset(fPortLost, 0, sizeof(fPortLost));
+	memset(fPortWakeArmed, 0, sizeof(fPortWakeArmed));
 	B_INITIALIZE_SPINLOCK(&fSpinlock);
 	mutex_init(&fIdleLock, "XHCI suspend to idle");
 	mutex_init(&fFinishedLock, "XHCI finished transfers");
@@ -713,6 +722,16 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		"idle_suspend_disks", NULL, NULL) != NULL;
 	fIdleSuspendDisks = get_driver_boolean_parameter(settings,
 		"idle_suspend_disks", false, true);
+	// "idle_wake true": a keyboard may end a suspend to idle (off unless
+	// the platform says otherwise); "test_idle_wake true": the controller
+	// sends an event every 2 s in such a sleep (MFINDEX wrap events),
+	// which ends it as a keyboard's would
+	fIdleWakeSet = get_driver_parameter(settings, "idle_wake", NULL, NULL)
+		!= NULL;
+	fIdleWake = get_driver_boolean_parameter(settings, "idle_wake", false,
+		true);
+	fIdleWakeTest = get_driver_boolean_parameter(settings, "test_idle_wake",
+		false, true);
 	unload_driver_settings(settings);
 
 	fInitOK = true;
@@ -1657,6 +1676,7 @@ XHCI::_SuspendToIdle()
 	// So do the ports of devices whose drivers asked to keep them awake.
 	bool superSpeedHub[XHCI_MAX_PORTS] = {};
 	bool keepAwake[XHCI_MAX_PORTS] = {};
+	bool wakeSource[XHCI_MAX_PORTS] = {};
 	for (int32 slot = 1; slot < XHCI_MAX_DEVICES; slot++) {
 		xhci_device* device = &fDevices[slot];
 		if (device->slot == 0 || device->input_ctx == NULL)
@@ -1673,6 +1693,8 @@ XHCI::_SuspendToIdle()
 		}
 		if (device->keep_awake)
 			keepAwake[rhPort - 1] = true;
+		if (device->wake_source && fIdleWake)
+			wakeSource[rhPort - 1] = true;
 	}
 
 	int32 suspendedPorts = 0;
@@ -1724,17 +1746,122 @@ XHCI::_SuspendToIdle()
 		}
 	}
 
+	// A port in U3 with a wake source (a keyboard) behind it: the
+	// controller keeps running, its endpoints stopped and its doorbells
+	// held back, so that the device's resume signalling becomes a port
+	// status change event, and an interrupt (a halted controller reports
+	// none, and these controllers have no wake line of their own).
+	int32 wakePorts = 0;
+	for (uint8 i = 0; i < fPortCount; i++) {
+		fPortWakeArmed[i] = false;
+		if (!wakeSource[i] || !fPortIdleSuspended[i])
+			continue;
+		uint32 portStatus = ReadOpReg(XHCI_PORTSC(i));
+		if ((portStatus & PS_PLS_MASK) != PS_XDEV_U3)
+			continue;
+		// (the link change of our own suspend is no wake event)
+		if ((portStatus & PS_PLC) != 0)
+			WriteOpReg(XHCI_PORTSC(i), (portStatus & ~PS_CLEAR) | PS_PLC);
+		fPortWakeArmed[i] = true;
+		wakePorts++;
+	}
+
 	fIdleHalted = true;
-	status_t status = ControllerHalt();
+	status_t status = B_OK;
+	if (wakePorts > 0) {
+		// The events of the suspend itself (link changes) are taken now:
+		// from here on an event is a wake event (_CheckIdleWake()).
+		for (uint8 i = 0; i < fPortCount; i++) {
+			uint32 portStatus = ReadOpReg(XHCI_PORTSC(i));
+			if (fPortIdleSuspended[i] && (portStatus & PS_PLC) != 0) {
+				WriteOpReg(XHCI_PORTSC(i),
+					(portStatus & ~PS_CLEAR) | PS_PLC);
+			}
+		}
+		snooze(1000);
+		// (after the event thread's round, if it is in one: ProcessEvents()
+		// only tries the lock)
+		mutex_lock(&fEventLock);
+		mutex_unlock(&fEventLock);
+		ProcessEvents();
+		fIdleWakeReported = 0;
+		fIdleWakePortStatus = 0;
+		fIdleWakeStatus = 0;
+		if (fIdleWakeTest)
+			WriteOpReg(XHCI_CMD, ReadOpReg(XHCI_CMD) | CMD_EWE);
+		fIdleWakeArmed = true;
+		for (uint8 i = 0; i < fPortCount; i++) {
+			if (fPortWakeArmed[i]) {
+				TRACE_ALWAYS("port %" B_PRIu8 " wakes the system: portsc %#"
+					B_PRIx32 ", controller left running (usbcmd %#" B_PRIx32
+					", usbsts %#" B_PRIx32 ")\n", i,
+					ReadOpReg(XHCI_PORTSC(i)), ReadOpReg(XHCI_CMD),
+					ReadOpReg(XHCI_STS));
+			}
+		}
+		if (fIdleWakeTest) {
+			TRACE_ALWAYS("test: MFINDEX wrap events on, the first ends the "
+				"sleep\n");
+		}
+	} else
+		status = ControllerHalt();
 
 	// With nothing left running behind it, the controller itself can sleep,
 	// which the SoC may need before it enters its deepest state.
-	bool poweredDown = status == B_OK && !portsKeptUp && _PowerDown() == B_OK;
+	bool poweredDown = status == B_OK && !portsKeptUp && !fIdleWakeArmed
+		&& _PowerDown() == B_OK;
 
 	TRACE_ALWAYS("suspended to idle: %" B_PRId32 " endpoints stopped, %"
-		B_PRId32 " ports suspended%s\n", stoppedEndpoints, suspendedPorts,
-		poweredDown ? ", controller in D3" : "");
+		B_PRId32 " ports suspended%s%s\n", stoppedEndpoints, suspendedPorts,
+		poweredDown ? ", controller in D3" : "",
+		fIdleWakeArmed ? ", running for wake-up" : "");
 	return status;
+}
+
+
+/*!	In a suspend to idle with a wake source (fIdleWakeArmed), from the
+	interrupt handler: nothing else runs then, so the handler decides. With
+	the endpoints stopped, the doorbells held back, no commands and the
+	events of the suspend itself taken (_SuspendToIdle()), what the
+	controller still reports is a port's: a device's remote wake-up (its
+	port in Resume), or a device that came or went. Any such event ends the
+	sleep (one interrupt only: the next waits for the event ring to be
+	read). With fSpinlock held.
+*/
+void
+XHCI::_CheckIdleWake(uint32 status)
+{
+	if ((status & (STS_EINT | STS_PCD)) == 0
+		|| atomic_get(&fIdleWakeReported) != 0) {
+		return;
+	}
+
+	const char* what = fIdleWakeTest
+		? "USB controller event (test)" : "USB controller event";
+	uint8 port = 0;
+	uint32 portStatus = 0;
+	for (uint8 i = 0; i < fPortCount; i++) {
+		uint32 current = ReadOpReg(XHCI_PORTSC(i));
+		if (fPortWakeArmed[i]
+			&& (current & PS_PLS_MASK) == PS_XDEV_RESUME) {
+			what = "USB device (remote wake-up)";
+			port = i;
+			portStatus = current;
+			break;
+		}
+		if ((current & (PS_CSC | PS_PLC)) != 0 && portStatus == 0) {
+			what = "USB port change";
+			port = i;
+			portStatus = current;
+		}
+	}
+
+	if (atomic_add(&fIdleWakeReported, 1) == 0) {
+		fIdleWakePort = port;
+		fIdleWakePortStatus = portStatus;
+		fIdleWakeStatus = status;
+		device_manager_wakeup_event(what);
+	}
 }
 
 
@@ -1884,6 +2011,18 @@ XHCI::_ResumeFromIdle()
 
 	MutexLocker idleLocker(fIdleLock);
 
+	bool wakeArmed = fIdleWakeArmed;
+	fIdleWakeArmed = false;
+	if (wakeArmed) {
+		if (fIdleWakeTest)
+			WriteOpReg(XHCI_CMD, ReadOpReg(XHCI_CMD) & ~CMD_EWE);
+		if (atomic_get(&fIdleWakeReported) != 0) {
+			TRACE_ALWAYS("the sleep was ended by port %" B_PRIu8 ": portsc %#"
+				B_PRIx32 ", usbsts %#" B_PRIx32 "\n", fIdleWakePort,
+				fIdleWakePortStatus, fIdleWakeStatus);
+		}
+	}
+
 	if (_PowerUp() != B_OK) {
 		idleLocker.Unlock();
 		return _StartOver();
@@ -1905,8 +2044,18 @@ XHCI::_ResumeFromIdle()
 			continue;
 
 		uint32 portStatus = ReadOpReg(XHCI_PORTSC(i));
+		if ((portStatus & PS_PLS_MASK) == PS_XDEV_RESUME) {
+			// Woken by its device (remote wake-up): a USB 2 port signals
+			// resume until it is told U0 (below), a SuperSpeed link goes
+			// back to U0 by itself. (XHCI 1.2 § 4.15.2.3)
+			TRACE_ALWAYS("port %" B_PRIu8 " was woken by its device: %#"
+				B_PRIx32 "\n", i, portStatus);
+			if (fPortSpeeds[i] < USB_SPEED_SUPERSPEED)
+				usb2Resume = true;
+			continue;
+		}
 		if ((portStatus & PS_PLS_MASK) != PS_XDEV_U3) {
-			// gone, or woken by the device: the hub sees to it
+			// gone: the hub sees to it
 			fPortIdleSuspended[i] = false;
 			continue;
 		}
@@ -2665,6 +2814,37 @@ XHCI::SetKeepRunning(Device *usbDevice, bool keepRunning)
 		return B_BAD_VALUE;
 
 	device->keep_running = keepRunning;
+	return B_OK;
+}
+
+
+//! Whether devices may wake the system, unless the settings say.
+void
+XHCI::SetIdleWakeDefault(bool wake)
+{
+	if (!fIdleWakeSet)
+		fIdleWake = wake;
+}
+
+
+/*!	A device whose driver lets it wake the system (a keyboard): in a
+	suspend to idle its root port is suspended (U3) as any other, but the
+	controller keeps running, so that the port's resume signalling (the
+	device's remote wake-up, passed on by its hubs) becomes a port status
+	change and an interrupt; the interrupt handler reports it as a wake
+	event (_CheckIdleWake()). The caller switches remote wake-up on.
+*/
+status_t
+XHCI::SetWakeSource(Device *usbDevice, bool wake)
+{
+	if (!fIdleWake)
+		return B_NOT_SUPPORTED;
+
+	xhci_device* device = (xhci_device*)usbDevice->ControllerCookie();
+	if (device == NULL || device->slot == 0)
+		return B_BAD_VALUE;
+
+	device->wake_source = wake;
 	return B_OK;
 }
 
@@ -4457,6 +4637,10 @@ XHCI::Interrupt()
 
 	int32 result = B_HANDLED_INTERRUPT;
 
+	if (fIdleWakeArmed) {
+		// in a suspend to idle, with a wake source
+		_CheckIdleWake(status);
+	}
 
 	if ((status & STS_HCH) != 0) {
 		TRACE_ERROR("Host Controller halted\n");

@@ -1,0 +1,5 @@
+SubDir HAIKU_TOP src tests kits device usbhubport ;
+
+SimpleTest usbhubport :
+	usbhubport.cpp
+	: be libdevice.so ;

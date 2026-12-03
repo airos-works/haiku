@@ -335,6 +335,14 @@ BusManager::SetKeepRunning(Device *device, bool keepRunning)
 }
 
 
+status_t
+BusManager::SetWakeSource(Device *device, bool wake)
+{
+	// overridden by the controllers that let a device wake the system
+	return B_NOT_SUPPORTED;
+}
+
+
 /*!	Resets the device behind root hub port \a index by platform means, for an
 	internal device that no longer answers on the bus at all. The device
 	connects again once it is out of reset.
