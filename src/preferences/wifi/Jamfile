@@ -8,6 +8,7 @@ UseHeaders [ FDirName $(HAIKU_TOP) src libs compat freebsd_wlan ] : true ;
 Application WiFi :
 	WiFi.cpp
 	WiFiWindow.cpp
+	WiFiMobile.cpp
 	WiFiController.cpp
 	NetworkListView.cpp
 	JoinOtherWindow.cpp
@@ -20,6 +21,7 @@ DoCatalogs WiFi :
 	:
 	WiFi.cpp
 	WiFiWindow.cpp
+	WiFiMobile.cpp
 	WiFiController.cpp
 	NetworkListView.cpp
 	JoinOtherWindow.cpp

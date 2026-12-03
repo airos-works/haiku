@@ -9,6 +9,8 @@
 #include <String.h>
 #include <Window.h>
 
+#include <MobileSettingsView.h>
+
 #include "WiFiController.h"
 
 
@@ -21,6 +23,10 @@ class BStringView;
 class BTextControl;
 class NetworkListView;
 class SignalView;
+class WiFiJoinOtherPage;
+class WiFiNetworkPage;
+class WiFiPasswordPage;
+class WiFiRootPage;
 
 
 class WiFiWindow : public BWindow {
@@ -31,7 +37,14 @@ public:
 	virtual	bool				QuitRequested();
 	virtual	void				MessageReceived(BMessage* message);
 
+			void				SetMobileView(bool mobile);
+
 private:
+	friend class WiFiJoinOtherPage;
+	friend class WiFiNetworkPage;
+	friend class WiFiPasswordPage;
+	friend class WiFiRootPage;
+
 			void				_SetState(const WiFiState& state);
 			void				_UpdateCurrent();
 			void				_UpdateDevices();
@@ -47,6 +60,15 @@ private:
 			void				_SetMessage(const char* text, bool error);
 			void				_Forget();
 			void				_ShowJoinOther();
+
+			// WiFiMobile.cpp
+			MobilePage*			_MakeMobilePage(const BMessage& key);
+			bool				_MobileMessageReceived(BMessage* message);
+			void				_RefreshMobile();
+			void				_MobilePromptShown();
+			void				_MobilePromptHidden();
+			void				_MobileJoin(const char* name);
+			void				_MobileForget(const char* name);
 
 private:
 			WiFiController*		fController;
@@ -88,6 +110,10 @@ private:
 			BString				fRequestedName;
 			uint32				fRequestedAuthentication;
 			bigtime_t			fRequestedTime;
+
+			MobileWindowSwitch*	fMobile;
+			MobileSettingsView*	fMobileView;
+			bool				fMessageIsError;
 };
 
 

@@ -27,6 +27,8 @@
 #include "JoinOtherWindow.h"
 #include "NetworkListView.h"
 
+#include <MobileKit.h>
+
 
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "WiFiWindow"
@@ -73,7 +75,10 @@ WiFiWindow::WiFiWindow()
 	fShowingNetServerError(false),
 	fPromptAuthentication(B_NETWORK_AUTHENTICATION_NONE),
 	fRequestedAuthentication(B_NETWORK_AUTHENTICATION_NONE),
-	fRequestedTime(0)
+	fRequestedTime(0),
+	fMobile(NULL),
+	fMobileView(NULL),
+	fMessageIsError(false)
 {
 	IconView* icon = new IconView(B_LARGE_ICON);
 	size_t iconSize;
@@ -178,7 +183,8 @@ WiFiWindow::WiFiWindow()
 		new BMessage(kMsgJoinSelected));
 	fJoinButton->SetEnabled(false);
 
-	BLayoutBuilder::Group<>(this, B_VERTICAL, B_USE_DEFAULT_SPACING)
+	BGroupView* desktop = new BGroupView(B_VERTICAL, B_USE_DEFAULT_SPACING);
+	BLayoutBuilder::Group<>(desktop)
 		.SetInsets(B_USE_WINDOW_SPACING)
 		.AddGroup(B_HORIZONTAL)
 			.Add(icon)
@@ -215,6 +221,8 @@ WiFiWindow::WiFiWindow()
 			.AddGlue()
 			.Add(fJoinButton)
 		.End();
+	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(desktop);
 
 	fPromptBox->Hide();
 	fDeviceField->Hide();
@@ -231,6 +239,11 @@ WiFiWindow::WiFiWindow()
 		fController = NULL;
 		_SetMessage(B_TRANSLATE("Could not start the Wi-Fi monitor."), true);
 	}
+
+	fMobile = new MobileWindowSwitch(this, desktop);
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		SetMobileView(mobile);
+	});
 }
 
 
@@ -238,6 +251,7 @@ WiFiWindow::~WiFiWindow()
 {
 	if (fControllerMessenger.IsValid())
 		fControllerMessenger.SendMessage(B_QUIT_REQUESTED);
+	delete fMobile;
 }
 
 
@@ -253,6 +267,9 @@ WiFiWindow::QuitRequested()
 void
 WiFiWindow::MessageReceived(BMessage* message)
 {
+	if (_MobileMessageReceived(message))
+		return;
+
 	switch (message->what) {
 		case kMsgWiFiStateChanged:
 		{
@@ -303,7 +320,7 @@ WiFiWindow::MessageReceived(BMessage* message)
 			const WiFiNetworkInfo* selected = list->SelectedNetwork();
 			if (selected != NULL) {
 				other->DeselectAll();
-				if (fPromptBox->IsHidden() == false
+				if (fPromptBox->IsHidden(fPromptBox) == false
 					&& selected->name != fPromptName) {
 					_HidePrompt();
 				}
@@ -349,7 +366,7 @@ WiFiWindow::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgPromptJoin:
-			if (!fPromptBox->IsHidden())
+			if (!fPromptBox->IsHidden(fPromptBox))
 				_JoinFromPrompt();
 			break;
 
@@ -451,10 +468,11 @@ WiFiWindow::_SetState(const WiFiState& state)
 		fShowingNetServerError = false;
 	}
 
-	if (!on && !fPromptBox->IsHidden())
+	if (!on && !fPromptBox->IsHidden(fPromptBox))
 		_HidePrompt();
 
 	_UpdateButtons();
+	_RefreshMobile();
 }
 
 
@@ -545,9 +563,9 @@ WiFiWindow::_UpdateDevices()
 		item->SetMarked(true);
 
 	bool show = fState.devices.size() > 1;
-	if (show && fDeviceField->IsHidden())
+	if (show && fDeviceField->IsHidden(fDeviceField))
 		fDeviceField->Show();
-	else if (!show && !fDeviceField->IsHidden())
+	else if (!show && !fDeviceField->IsHidden(fDeviceField))
 		fDeviceField->Hide();
 }
 
@@ -585,12 +603,12 @@ WiFiWindow::_JoinResult(BMessage* message)
 			_SetMessage(error, false);
 	} else {
 		const WiFiNetworkInfo* info = fState.FindNetwork(name);
-		if (fPromptBox->IsHidden() && info != NULL && info->saved
+		if (fPromptBox->IsHidden(fPromptBox) && info != NULL && info->saved
 			&& info->secured && info->inRange) {
 			// The saved password did not work, ask for a new one
 			_ShowPrompt(name, info->authentication);
 		}
-		if (!fPromptBox->IsHidden() && fPromptName == name) {
+		if (!fPromptBox->IsHidden(fPromptBox) && fPromptName == name) {
 			BString label(B_TRANSLATE("Enter the password for " QUOTED_NAME
 				"."));
 			label.ReplaceAll("%name%", name);
@@ -606,6 +624,7 @@ WiFiWindow::_JoinResult(BMessage* message)
 	}
 
 	_UpdateButtons();
+	_RefreshMobile();
 }
 
 
@@ -661,11 +680,13 @@ WiFiWindow::_ShowPrompt(const char* name, uint32 authentication)
 	fPromptLabel->SetText(label);
 	fPromptError->SetText("");
 
-	if (fPromptBox->IsHidden())
+	if (fPromptBox->IsHidden(fPromptBox))
 		fPromptBox->Show();
-	SetDefaultButton(fPromptJoinButton);
+	if (fMobile == NULL || !fMobile->IsMobile())
+		SetDefaultButton(fPromptJoinButton);
 	fPasswordControl->MakeFocus(true);
 	_UpdateButtons();
+	_MobilePromptShown();
 }
 
 
@@ -675,10 +696,12 @@ WiFiWindow::_HidePrompt()
 	fPasswordControl->SetText("");
 	fPromptError->SetText("");
 	fPromptName = "";
-	if (!fPromptBox->IsHidden())
+	if (!fPromptBox->IsHidden(fPromptBox))
 		fPromptBox->Hide();
-	SetDefaultButton(fJoinButton);
+	if (fMobile == NULL || !fMobile->IsMobile())
+		SetDefaultButton(fJoinButton);
 	_UpdateButtons();
+	_MobilePromptHidden();
 }
 
 
@@ -711,6 +734,7 @@ WiFiWindow::_JoinFromPrompt()
 	fPromptError->SetText("");
 	_SetMessage("", false);
 	_UpdateButtons();
+	_RefreshMobile();
 }
 
 
@@ -721,6 +745,8 @@ WiFiWindow::_SetMessage(const char* text, bool error)
 		: B_PANEL_TEXT_COLOR);
 	fMessageView->SetText(text);
 	fMessageView->SetToolTip(text != NULL && text[0] != '\0' ? text : NULL);
+	fMessageIsError = error;
+	_RefreshMobile();
 }
 
 
