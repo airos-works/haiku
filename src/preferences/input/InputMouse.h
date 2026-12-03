@@ -27,6 +27,7 @@ class DeviceListView;
 
 class InputMouse : public BView {
 public:
+	friend class InputWindow;
 					InputMouse(BInputDevice* dev, MouseSettings* settings);
 	virtual			~InputMouse();
 	void			SetMouseType(int32 type);

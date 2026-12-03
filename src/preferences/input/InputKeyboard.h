@@ -20,6 +20,7 @@
 class InputKeyboard : public BView
 {
 public:
+	friend class InputWindow;
 			InputKeyboard(BInputDevice* dev);
 
 	void	MessageReceived(BMessage* message);
