@@ -13,6 +13,8 @@
 #include <String.h>
 #include <Window.h>
 
+#include <MobileSettingsPanel.h>
+
 #include "MediaModel.h"
 
 
@@ -21,6 +23,11 @@ class BGroupView;
 class BMessageRunner;
 class Page;
 class Sidebar;
+
+
+//! The pages that are not in the sidebar: services stopped or restarting.
+static const char* const kRestartPageKey = "restarting";
+static const char* const kServerPageKey = "server";
 
 
 class MediaWindow : public BWindow {
@@ -38,6 +45,9 @@ public:
 
 			const BString&		PageKey() const { return fPageKey; }
 
+	//! Before Show(): lets air/OS Mobile show the touch layout.
+			void				PrepareMobile();
+
 private:
 			void				_InitWindow();
 			void				_StartWatching();
@@ -49,6 +59,17 @@ private:
 			void				_ShowServerDown();
 			void				_SetDefault(BMessage* message);
 			bool				_HandleScripting(BMessage* message);
+
+			// touch layout (MediaWindowMobile.cpp)
+			void				_SetMobileView(bool mobile);
+			MobileSettings::FormPage* _MobileRoot();
+			MobileSettings::FormPage* _MobilePage(const BString& key,
+									const BString& title);
+			void				_MobileOpen(const char* key);
+			void				_MobileClaim(MobileSettings::FormPage* page,
+									const BString& key);
+			void				_MobileRelease();
+			void				_MobileSidebarChanged();
 
 	static	status_t			_RestartThread(void* data);
 	static	bool				_RestartProgress(int stage,
@@ -67,6 +88,11 @@ private:
 			bool				fWatching;
 			thread_id			fRestartThread;
 			BMessageRunner*		fRescanRunner;
+
+			BGroupView*			fDesktopSlot;
+			MobileSettings::WindowMode fMobileMode;
+			MobileSettings::Navigator* fNavigator;
+			BString				fMobileKeys;
 };
 
 
