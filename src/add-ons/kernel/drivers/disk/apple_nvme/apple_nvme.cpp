@@ -35,6 +35,16 @@
 	the coprocessor stopped and reset (a shutdown hook), which is how the
 	boot loaders leave it too.
 
+	With "sleep_suspend true" in the settings a system sleep does the same
+	(the driver's suspend hook), and the resume brings the controller up
+	again as at boot: firmware, controller, I/O queue. Meanwhile every read
+	and write waits (nothing fails): the command lock is free, but a command
+	only goes out once the controller is back. "sleep_power_off true" also
+	switches its power domains off (and on again first thing in the
+	resume). Off by default: on the M1 iMac it saved 0.04 W of 12.4 W
+	(the controller idles as well by itself), which is not worth a risk to
+	a disk that also holds macOS.
+
 	The device is read-only unless the driver settings file "apple_nvme" has
 	"writable true": this disk holds macOS and the machine's recovery system.
 	"write_first_block" and "write_last_block" restrict writing to a range.
@@ -303,6 +313,10 @@ public:
 			status_t			Flush();
 			status_t			Trim(fs_trim_data* trimData);
 
+			// a system sleep
+			status_t			Suspend();
+			status_t			Resume();
+
 			uint64				BlockCount() const { return fBlockCount; }
 			uint32				BlockSize() const { return fBlockSize; }
 			size_t				MaxTransferSize() const
@@ -329,6 +343,8 @@ private:
 			status_t			_Identify();
 			status_t			_CreateIOQueue();
 			void				_Stop();
+			void				_StopController();
+			void				_WaitWhileSuspended(MutexLocker& locker);
 	static	void				_ShutdownHook(bool reboot, void* cookie);
 
 			status_t			_Execute(ans_queue& queue,
@@ -358,6 +374,13 @@ private:
 			bool				fDead;
 				// a command timed out or the firmware crashed: nothing more
 				// is sent, the controller may still be busy with our memory
+			bool				fSuspended;
+				// asleep: commands wait for fResumed
+			bool				fPoweredOff;
+				// its power domains are off for the sleep
+			ConditionVariable	fResumed;
+			uint32				fSuspends;
+			bigtime_t			fLastResumeTime;
 
 			ans_queue			fAdminQueue;
 			ans_queue			fIOQueue;
@@ -452,6 +475,10 @@ AppleNVMe::AppleNVMe()
 	fIOQueueCreated(false),
 	fShutdownHook(false),
 	fDead(false),
+	fSuspended(false),
+	fPoweredOff(false),
+	fSuspends(0),
+	fLastResumeTime(0),
 	fDeallocate(false),
 	fTrims(0),
 	fWritable(false),
@@ -468,6 +495,7 @@ AppleNVMe::AppleNVMe()
 	mutex_init(&fLock, "apple_nvme command");
 	B_INITIALIZE_SPINLOCK(&fQueueLock);
 	fCompletion.Init(this, "apple_nvme completion");
+	fResumed.Init(this, "apple_nvme resumed");
 	memset(&fAdminQueue, 0, sizeof(fAdminQueue));
 	memset(&fIOQueue, 0, sizeof(fIOQueue));
 	fAdminQueue.command_memory.area = fAdminQueue.completion_memory.area
@@ -896,6 +924,29 @@ AppleNVMe::_Stop()
 	if (fRegisters == NULL)
 		return;
 
+	_StopController();
+
+	_FreeQueue(fAdminQueue);
+	_FreeQueue(fIOQueue);
+	free_dma_memory(fPRPList);
+	free_dma_memory(fIdentifyBuffer);
+	free_dma_memory(fDSMBuffer);
+	delete_area(fRegisterArea);
+	fRegisterArea = -1;
+	fRegisters = NULL;
+}
+
+
+/*!	Queues deleted, a normal NVMe shutdown (which writes the controller's
+	cache out), the interrupt handler gone, the firmware asleep, its CPU
+	stopped and the device reset: the boot loaders' state, from which
+	_StartFirmware() starts it. The memory stays.
+*/
+void
+AppleNVMe::_StopController()
+{
+	ASSERT_LOCKED_MUTEX(&fLock);
+
 	if (fIOQueueCreated && !fDead) {
 		nvme_command command = {};
 		command.opcode = NVME_ADMIN_DELETE_SQ;
@@ -941,15 +992,119 @@ AppleNVMe::_Stop()
 			fTrims, fPolledCompletions, fStrayCompletions, fTCBErrors);
 	}
 	fSART.Clear();
+}
 
-	_FreeQueue(fAdminQueue);
-	_FreeQueue(fIOQueue);
-	free_dma_memory(fPRPList);
-	free_dma_memory(fIdentifyBuffer);
-	free_dma_memory(fDSMBuffer);
-	delete_area(fRegisterArea);
-	fRegisterArea = -1;
-	fRegisters = NULL;
+
+void
+AppleNVMe::_WaitWhileSuspended(MutexLocker& locker)
+{
+	while (fSuspended) {
+		ConditionVariableEntry entry;
+		fResumed.Add(&entry);
+		locker.Unlock();
+		entry.Wait();
+		locker.Lock();
+	}
+}
+
+
+/*!	The device manager's suspend hook: the controller goes down as for a
+	restart. What the file systems wrote was synced before; the shutdown
+	makes the controller write its own cache out.
+*/
+status_t
+AppleNVMe::Suspend()
+{
+	// (read before the lock: reading the file may need this disk)
+	void* settings = load_driver_settings(APPLE_NVME_SETTINGS);
+	bool suspend = get_driver_boolean_parameter(settings, "sleep_suspend",
+		false, true);
+	bool powerOff = get_driver_boolean_parameter(settings, "sleep_power_off",
+		false, true);
+	unload_driver_settings(settings);
+	if (!suspend)
+		return B_OK;
+
+	MutexLocker locker(fLock);
+	if (fRegisters == NULL || fDead || !fIOQueueCreated || fSuspended)
+		return B_OK;
+
+	bigtime_t start = system_time();
+	status_t flushStatus = B_OK;
+	if (fWritable) {
+		nvme_command command = {};
+		command.opcode = NVME_CMD_FLUSH;
+		command.nsid = 1;
+		flushStatus = _Execute(fIOQueue, command, IO_TIMEOUT);
+	}
+	fSuspended = true;
+	_StopController();
+
+	status_t powerStatus = B_OK;
+	if (powerOff) {
+		// "apcie0" (apcie_st) depends on "ans" (ans2): the child first
+		int length;
+		const fdt32_t* domains = (const fdt32_t*)fdt_getprop(gFDT, fNode,
+			"power-domains", &length);
+		int count = domains != NULL ? length / 4 : 0;
+		for (int i = count - 1; i >= 0 && powerStatus == B_OK; i--)
+			powerStatus = apple_pmgr_power_off_index(fNode, i, "apple_nvme");
+		fPoweredOff = true;
+	}
+	fSuspends++;
+	TRACE_ALWAYS("asleep (sleep %" B_PRIu32 "): flush %s, power domains %s, "
+		"in %" B_PRId64 " ms\n", fSuspends, strerror(flushStatus),
+		powerOff ? strerror(powerStatus) : "left on",
+		(system_time() - start) / 1000);
+	return B_OK;
+}
+
+
+/*!	Brings the controller up again as at boot. Commands that came meanwhile
+	go out afterwards. If it does not come up, it is tried once more; then
+	the disk is given up (every command fails).
+*/
+status_t
+AppleNVMe::Resume()
+{
+	MutexLocker locker(fLock);
+	if (!fSuspended)
+		return B_OK;
+
+	bigtime_t start = system_time();
+	status_t status = B_OK;
+	for (int attempt = 0; attempt < 2; attempt++) {
+		if (attempt > 0) {
+			TRACE_ERROR("resume: %s; once more\n", strerror(status));
+			_StopController();
+		}
+		if (fPoweredOff) {
+			status = apple_pmgr_power_on(fNode, "apple_nvme");
+			if (status != B_OK)
+				continue;
+		}
+		_ResetQueue(fAdminQueue);
+		_ResetQueue(fIOQueue);
+		status = _StartFirmware();
+		if (status == B_OK)
+			status = _EnableController();
+		if (status == B_OK)
+			status = _CreateIOQueue();
+		if (status == B_OK)
+			break;
+	}
+	fPoweredOff = false;
+	if (status != B_OK) {
+		TRACE_ERROR("the controller did not come back from the sleep: %s; "
+			"the disk is given up\n", strerror(status));
+		fDead = true;
+	}
+	fSuspended = false;
+	fResumed.NotifyAll();
+	fLastResumeTime = system_time() - start;
+	TRACE_ALWAYS("awake (sleep %" B_PRIu32 "): %s in %" B_PRId64 " ms\n",
+		fSuspends, strerror(status), fLastResumeTime / 1000);
+	return status;
 }
 
 
@@ -1161,6 +1316,7 @@ AppleNVMe::ReadWrite(bool write, off_t offset, const generic_io_vec* vecs,
 	}
 
 	MutexLocker locker(fLock);
+	_WaitWhileSuspended(locker);
 	if (fPRPList.address == NULL)
 		return B_DEV_NOT_READY;
 
@@ -1214,6 +1370,7 @@ AppleNVMe::Flush()
 		return B_OK;
 
 	MutexLocker locker(fLock);
+	_WaitWhileSuspended(locker);
 	nvme_command command = {};
 	command.opcode = NVME_CMD_FLUSH;
 	command.nsid = 1;
@@ -1266,6 +1423,7 @@ AppleNVMe::Trim(fs_trim_data* trimData)
 		return B_OK;
 
 	MutexLocker locker(fLock);
+	_WaitWhileSuspended(locker);
 	if (fDSMBuffer.address == NULL)
 		return B_DEV_NOT_READY;
 	apple_nvme_dsm_range* ranges = (apple_nvme_dsm_range*)fDSMBuffer.address;
@@ -1679,6 +1837,26 @@ apple_nvme_uninit_driver(void* cookie)
 
 
 static status_t
+apple_nvme_suspend(void* cookie, int32 state)
+{
+	apple_nvme_info* info = (apple_nvme_info*)cookie;
+	if (info->controller == NULL)
+		return B_OK;
+	return info->controller->Suspend();
+}
+
+
+static status_t
+apple_nvme_resume(void* cookie)
+{
+	apple_nvme_info* info = (apple_nvme_info*)cookie;
+	if (info->controller == NULL)
+		return B_OK;
+	return info->controller->Resume();
+}
+
+
+static status_t
 apple_nvme_register_child_devices(void* cookie)
 {
 	apple_nvme_info* info = (apple_nvme_info*)cookie;
@@ -1740,6 +1918,8 @@ struct driver_module_info sAppleNVMeDriver = {
 	apple_nvme_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
+	apple_nvme_suspend,
+	apple_nvme_resume,
 };
 
 module_info* modules[] = {
