@@ -84,7 +84,7 @@ private:
 			void				_SendHoldArea(const mobile_hold_area& area);
 			void				_HelloKeyboard();
 			void				_Launch(entry_ref ref);
-			void				_HideOverlays();
+			void				_HideOverlays(bool now = false);
 			bool				_OverlayShown();
 			void				_DismissEditMenu();
 
@@ -323,6 +323,10 @@ ShellApp::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgScreenChanged:
+			// The drawer and the switcher dim a picture of the screen as it
+			// was, and the edit menu points at a selection that moved.
+			_DismissEditMenu();
+			_HideOverlays(true);
 			_LayoutWindows();
 			_UpdateWorkArea();
 			_UpdateHoldArea();
@@ -681,15 +685,19 @@ ShellApp::_Launch(entry_ref ref)
 
 
 void
-ShellApp::_HideOverlays()
+ShellApp::_HideOverlays(bool now)
 {
 	if (fDrawerWindow->Lock()) {
-		if (!fDrawerWindow->IsHidden())
+		if (!fDrawerWindow->IsHidden() && now)
+			fDrawer->Dismiss();
+		else if (!fDrawerWindow->IsHidden())
 			fDrawer->Close();
 		fDrawerWindow->Unlock();
 	}
 	if (fTasksWindow->Lock()) {
-		if (!fTasksWindow->IsHidden())
+		if (!fTasksWindow->IsHidden() && now)
+			fTasks->Dismiss();
+		else if (!fTasksWindow->IsHidden())
 			fTasks->Close();
 		fTasksWindow->Unlock();
 	}

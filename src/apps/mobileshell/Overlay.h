@@ -37,6 +37,8 @@ public:
 			// Captures the screen; call before the window shows.
 			void				Prepare();
 			void				Render();
+			// Closes it at once, without the animation.
+			void				Dismiss();
 
 protected:
 	virtual	void				RenderContent(BView* view) = 0;

@@ -49,7 +49,10 @@ does not list itself among the running applications.
 Sizes follow the system's font size, so the shell scales with the rest of
 the system (`Theme.h`), and the layout follows the screen: more columns and
 the date beside the time on a wide screen, the phone-like arrangement on a
-tall one. It lays itself out again when the screen changes.
+tall one. It lays itself out again when the screen changes (a tablet
+turned): the panels, home screen and keyboard take the new size, the
+applications' windows are fitted again, and an open drawer, task switcher or
+edit menu is put away, as it shows the screen as it was.
 
 ## Taking the desktop over, and giving it back
 
