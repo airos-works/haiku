@@ -15,6 +15,7 @@
 #include "QuirkyDevices.h"
 
 #include <joystick_driver.h>
+#include <kdevice_manager.h>
 #include <usb/USB_hid.h>
 
 #include <stdlib.h>
@@ -36,6 +37,7 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 		fProductID(0),
 		fEndpointAddress(0),
 		fTransferScheduled(0),
+		fReportResumeCount(device_manager_resume_count()),
 		fTransferBufferSize(0),
 		fTransferBuffer(NULL),
 		fReportBuffer(NULL),
@@ -267,6 +269,22 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 	ProtocolHandler::AddHandlers(*this, fProtocolHandlerList,
 		fProtocolHandlerCount);
 	fStatus = B_OK;
+
+	// A keyboard wakes the system from a suspend to idle where the
+	// controller can be woken by its devices (B_NOT_SUPPORTED elsewhere).
+	for (ProtocolHandler* handler = fProtocolHandlerList; handler != NULL;
+			handler = handler->NextHandler()) {
+		if (strncmp(handler->BasePath(), "input/keyboard/", 15) != 0)
+			continue;
+		usb_keep_awake_args args = { device, true };
+		status_t status = gUSBModule->usb_ioctl(B_USB_WAKE_SOURCE, &args,
+			sizeof(args));
+		if (status != B_OK && status != B_NOT_SUPPORTED) {
+			TRACE_ALWAYS("interface %" B_PRIuSIZE ": cannot wake the system: "
+				"%s\n", interfaceIndex, strerror(status));
+		}
+		break;
+	}
 
 	_Start();
 }
@@ -526,6 +544,22 @@ HIDDevice::_TransferCallback(void *cookie, status_t status, void *data,
 	}
 
 	atomic_set(&device->fTransferScheduled, 0);
+
+	if (status == B_OK && actualLength > 0) {
+		// The first report after a wake: a keyboard that woke the system
+		// by remote wake-up reports its key next.
+		uint32 resumeCount = device_manager_resume_count();
+		if (resumeCount != device->fReportResumeCount) {
+			device->fReportResumeCount = resumeCount;
+			const usb_device_descriptor* descriptor
+				= gUSBModule->get_device_descriptor(device->fDevice);
+			TRACE_ALWAYS("%04x:%04x endpoint %#x: first report since the "
+				"wake (%" B_PRIuSIZE " bytes)\n",
+				descriptor != NULL ? descriptor->vendor_id : 0,
+				descriptor != NULL ? descriptor->product_id : 0,
+				device->fEndpointAddress, actualLength);
+		}
+	}
 
 	quirky_translate_function translate = device->fQuirkyIndex >= 0
 		? gQuirkyDevices[device->fQuirkyIndex].translate_function : NULL;

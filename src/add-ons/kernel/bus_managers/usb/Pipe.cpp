@@ -9,6 +9,8 @@
 
 #include "usb_private.h"
 
+#include <kdevice_manager.h>
+
 
 Pipe::Pipe(Object *parent)
 	:	Object(parent),
@@ -466,7 +468,9 @@ ControlPipe::SendRequest(uint8 requestType, uint8 request, uint16 value,
 
 	// The sem will be released unconditionally in the callback after the
 	// result data was filled in. Use a 5 seconds timeout for control transfers.
-	if (acquire_sem_etc(fNotifySem, 1, B_RELATIVE_TIMEOUT, 5000000) < B_OK) {
+	// (Not counting a sleep: a request queued while the bus was suspended
+	// waits for the sleep's end; at the wake the system time has gone on.)
+	if (device_manager_acquire_sem_awake(fNotifySem, 5000000) < B_OK) {
 		TRACE_ERROR("timeout waiting for queued request to complete\n");
 
 		CancelQueuedTransfers(false);

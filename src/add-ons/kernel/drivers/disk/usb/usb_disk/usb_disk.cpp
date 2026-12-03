@@ -258,7 +258,10 @@ usb_disk_transfer_data(disk_device* device, bool directionIn, const transfer_dat
 
 	mutex_unlock(&device->lock);
 	do {
-		result = acquire_sem_etc(device->notify, 1, B_RELATIVE_TIMEOUT, 10 * 1000 * 1000);
+		// (not counting a sleep: the transfer may have been queued while
+		// the bus was suspended)
+		result = device_manager_acquire_sem_awake(device->notify,
+			10 * 1000 * 1000);
 		if (result == B_TIMED_OUT) {
 			// Cancel the transfer and collect the sem that should now be
 			// released through the callback on cancel. Handling of device

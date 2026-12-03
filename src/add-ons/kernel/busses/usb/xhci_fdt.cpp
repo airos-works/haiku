@@ -1490,6 +1490,13 @@ init_fdt_bus(device_node* node, void** cookie)
 	if (xhci == NULL)
 		return B_NO_MEMORY;
 	status = xhci->InitCheck();
+#ifdef __aarch64__
+	// A keyboard wakes the Mac from a suspend to idle: its root port in U3,
+	// the controller left running ("idle_wake false" halts it, as before).
+	// Before the start: the devices it finds are set up for it.
+	if (status == B_OK && info->apple_port >= 0)
+		xhci->SetIdleWakeDefault(true);
+#endif
 	if (status == B_OK)
 		status = xhci->Start();
 	if (status != B_OK) {

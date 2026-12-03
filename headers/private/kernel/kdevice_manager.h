@@ -62,6 +62,12 @@ uint32 device_manager_resume_count(void);
 uint32 device_manager_resumes_finished(void);
 	// how many of those resumes are through: every device and power hook
 	// is back (a driver that needs its bus waits for this one)
+bigtime_t device_manager_suspended_time(void);
+	// the time the devices spent suspended so far (the system time goes on
+	// in a sleep)
+status_t device_manager_acquire_sem_awake(sem_id sem, bigtime_t timeout);
+	// acquire_sem_etc() with a relative timeout that does not count the
+	// time the devices spent suspended: for a wait on a device
 
 void device_manager_wakeup_event(const char* source);
 int32 device_manager_wakeup_events(void);

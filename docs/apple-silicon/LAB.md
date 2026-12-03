@@ -1998,11 +1998,13 @@ on x86. How it works, and what was not obvious, is in BOOT.md ("Sleep").
   takes the message and `apple_smc_button` reports a press as the wake
   event. And a timeout (the core's timer keeps running in deep WFI), also
   as a time of day: `systemsleep -u 07:30` (there is no alarm in the SMC's
-  clock to set; the timer is what wakes it). Nothing else: no USB
-  keyboard, no network (below, "Not seen").
+  clock to set; the timer is what wakes it). And a USB keyboard, by
+  remote wake-up (since 2026-12-03, below: "A USB keyboard wakes the
+  Mac"; the key press itself is the owner's test). No network wake.
 - **What sleeps.** The display (DPMS off: the backlight, through
   `apple_dcp`, which is off by default; without it the backlight stays
-  on), the USB controllers (ports in U3, halted; on Apple Silicon also
+  on), the USB controllers (ports in U3, halted, or left running when a
+  keyboard is behind a port, so that it can wake the Mac; on Apple Silicon also
   with a disk on the bus: `idle_suspend_disks`, below), the network interfaces (down, up again afterwards: Wi-Fi
   joins again about 2 s after the wake), every core (the boot CPU in deep
   WFI with all others disabled), and the power domains of four blocks
@@ -2311,6 +2313,184 @@ gets its diagnostics in `wifi-<tag>-fail-N.txt`). Results in
   exceeded`, `usb_disk: acquire_sem failed`), and from the 37th cycle
   going to sleep took 9.5 to 13.6 s instead of 0.7 s (airos-works/haiku#286).
 
+### USB after a sleep (airos-works/haiku#286)
+
+In the 110 sleeps of #285 the back-left bus (the Genesys hub, the
+keyboard's hub, keyboard, mouse, the 2.4 GHz receiver, the AV adapter's
+Billboard device and the lab's stick, all at high speed or slower: the
+port runs USB 2 until the port controller reports a new plug) logged
+transfer timeouts after most wakes, and from the 37th sleep on going to
+sleep took 9.5 to 13.6 s instead of 0.7 s. The logs (`run/wifi285/
+long-syslog*.txt`) show the order:
+
+- At each wake, before `xhci` resumed, "control pipe 13: timeout waiting
+  for queued request to complete" (pipe 13 is the hub's: its port status,
+  asked every second) and `usb_disk: acquire_sem failed ... timed out`.
+  Requests queued while the bus was suspended wait for the sleep's end,
+  and the system time goes on in a sleep: their 5 s and 10 s timeouts
+  were over at the wake. 30 s sleeps did it too, every other one.
+- The waiters then cancelled their transfers while the controller was
+  still halted. `StopEndpoint()` found the endpoint stopped (by the
+  suspend) and succeeded, the ring was cleared and its descriptors freed,
+  and Set TR Dequeue was refused without a word ("controller halted"):
+  the controller's dequeue pointer stayed on the freed TRBs. The next
+  request after the resume never completed ("TRB ... was not found in
+  the endpoint" 5 s later, when its cancel reset the ring properly).
+- Each time the controller went on in memory the endpoint had given to
+  other transfers meanwhile. From the 37th sleep the cancels' Stop
+  Endpoint commands timed out (one raced the halt), every resume logged
+  "HCH start up timeout", the hub's ring filled ("max transfers count
+  exceeded"), `usb_disk` timed out every 10 s, and each suspend sent one
+  Stop Endpoint after another to a controller that no longer answered:
+  800 ms each, the 9.5 s.
+
+Fixed in `apple-hwtest` c25db3b82a:
+
+- `device_manager_suspended_time()` counts the time the devices spent
+  suspended (from the end of `device_manager_suspend()` to the start of
+  `device_manager_resume()`), and `device_manager_acquire_sem_awake()` is
+  a wait whose timeout leaves it out. `ControlPipe::SendRequest()` and
+  `usb_disk`'s transfers use it: a request queued in a sleep completes
+  after it. A wait inside a suspend hook still times out as before.
+- A cancel while the bus is suspended to idle cancels the transfers but
+  leaves their descriptors on the ring and the endpoint closed to new ones
+  (`cancel_deferred`); the resume clears the ring once the controller
+  takes commands again ("ring cleared after the cancel in the sleep").
+  `fIdleLock` keeps cancels out of the suspend and the resume themselves.
+- A suspend stops sending Stop Endpoint after the first one timed out;
+  a failed Set TR Dequeue and the controller's status at an HCH timeout
+  are logged.
+
+The series (`state/usb286/usb-cycles.sh <cycles> "<seconds> ..." <tag>
+stress` on the Mac: sleeps of the given lengths in turn through
+power_daemon; with "stress" a reader of 64 MiB of the stick's raw device
+is started right before each sleep, so that its transfers are under way
+while the bus is suspended; after each wake the USB lines of the syslog,
+`listusb` and a hash of the stick's first 16 MiB; results in
+`run/usb286/`):
+
+- before the fix: the 110 sleeps of #285 above (no reader: the hub's
+  own requests did it), timeouts after most wakes from the first 120 s
+  sleep, 9.5 to 13.6 s to go to sleep from the 37th.
+- after it (2026-12-03, the image of `apple-hwtest`, natively, the
+  display pipe off in each sleep, the keyboard's wake armed, below): 44
+  sleeps of 120, 300, 150 and 180 s in turn (11 each, 2.2 hours asleep),
+  the reader under way at every suspend: no USB error line at all in the
+  syslog (no timeout, no "not found", no cancel in a sleep was needed:
+  the readers' transfers simply finished after the wakes), going to sleep
+  in 566 to 625 ms, waking in 294 to 330 ms, the same 9 USB devices and
+  the same hash of the stick's first 16 MiB after each wake, 3.02 to 3.13
+  W asleep (3.04 W on average, with the stick's reads). 43 of the 44 woke
+  by the timeout; cycle 38 ended 38 s into a 300 s sleep "by USB device
+  (remote wake-up)": the controller's interrupt (vector 889, once) woke
+  the CPU, the root port was in Resume (portsc 0x400fe3). Nobody is known
+  to have been at the Mac (21:24 local time); which device sent it is not
+  known (the keyboard, or the 2.4 GHz receiver, whose own keyboard and
+  mouse are nearby). See "A USB keyboard wakes the Mac".
+
+### A USB keyboard wakes the Mac
+
+The way of "Not seen" 3 (a) below, remote wake-up (`apple-hwtest`
+92ec4069ee):
+
+- `usb_hid` asks for each device with a keyboard handler to be a wake
+  source (`usb_ioctl(B_USB_WAKE_SOURCE)`). Where the controller can be
+  woken by its devices (`xhci` with `idle_wake`, on by default for Apple
+  Silicon's ports since `xhci_fdt` says so, off elsewhere), the bus
+  manager switches remote wake-up on (SET_FEATURE DEVICE_REMOTE_WAKEUP)
+  for the device and for every hub between it and the controller, where
+  their configuration offers it, and reads the device status back. It
+  stays on while the Mac is awake, where it does nothing. The syslog:
+  `usb: wake source 1/0/2/1: remote wake-up on for 05ac:0220: done (device
+  status 0x2)`, then the same for the keyboard's hub 05ac:1006 (0x2) and
+  the Genesys hub 05e3:0608 (0x3: self-powered and remote wake-up). The
+  2.4 GHz receiver (25a7:fa61) has a keyboard too and is armed the same
+  way; the Logitech mouse is not.
+- In a sleep the root port with a wake source behind it goes to U3 as
+  before, but the controller is not halted: its endpoints are stopped,
+  its doorbells held back and commands refused, the events of the
+  suspend itself taken, and then it only reports what a port does. A
+  keyboard's remote wake-up comes up through its hubs as resume
+  signalling, the root port goes to Resume (link state 15), and the
+  port status change event interrupts the boot CPU (the controller's
+  vector, 889 for the back-left port). No thread runs in a sleep, so
+  `xhci`'s interrupt handler reports the wake event itself
+  (`device_manager_wakeup_event()`): "USB device (remote wake-up)" when
+  an armed port is in Resume, "USB port change" for a device that came
+  or went. The resume drives the port from Resume to U0 after 20 ms, as
+  for a resume of its own.
+- `idle_wake false` in `~/config/settings/kernel/drivers/xhci` halts the
+  controller in a sleep, as before; `test_idle_wake true` has the
+  controller send an event every 2 s in a sleep (MFINDEX wrap events),
+  which ends it as a key press would (needs a restart, as all `xhci`
+  settings; not tried on the Mac: the hub test below did more).
+
+Nobody can press a key in the lab, but the keyboard's hub can make the
+same signal: it switches its ports' power one by one (wHubCharacteristics
+0x8d), and a hub with remote wake-up on that is suspended with a port
+change pending wakes its host at once. `usbhubport` (`src/tests/kits/device/usbhubport`,
+a test tool through `usb_raw`: `jam -q usbhubport`, copied to the Mac)
+switches the mouse's port off and on right before a sleep; the mouse
+connects 5 ms after the power, and the change waits for the stack's next
+look at the hub, up to a second later (`state/usb286/wake-pending.sh`):
+
+- 2026-12-03, natively: of 5 such sleeps through power_daemon, 4 ended
+  at once, "woken by USB device (remote wake-up)" (going to sleep 413 to
+  423 ms, awake again 62 ms later): the root port in Resume when the
+  interrupt came (`the sleep was ended by port 0: portsc 0x400fe3, usbsts
+  0x18`), driven to U0 by the resume, the mouse enumerated afterwards. In
+  the fifth, and in one through the kernel only (`systemsleep -k`), the
+  stack had taken the change before the suspend ("new device connected"
+  before "wakes the system"): nothing was pending, and the sleep lasted
+  its 60 s. (The hub then also logs "new device on a port that is already
+  in use" and a halted endpoint of the old mouse: switching the power off
+  sets no change bit, so the stack never saw the mouse go. That is the
+  test's doing.)
+- A wake in the middle of a sleep, with the CPU in deep WFI: cycle 38 of
+  the series above (38 s in, the controller's interrupt once); and in the
+  #285 sleeps with the bus kept running, vector 889 woke the CPU 6792
+  times in 5 minutes.
+- What it costs: nothing measurable. The same boot of the image, two
+  sleeps of 60 s each way, SMC PSTR: with the display pipe on 10.80 W
+  armed (10.797, 10.802) against 10.79 W with `idle_wake false`
+  (10.791, 10.788); with the pipe off 2.92 W both ways (2.922, 2.917
+  against 2.911, 2.924). The controller in a sleep raises no interrupt
+  unless a port does something (`device interrupts in the sleep`: only the
+  SMC's 435).
+- After every wake, armed or not, the Apple keyboard sends one report
+  (8 bytes, `usb_hid: 05ac:0220 endpoint 0x81: first report since the
+  wake`, logged since), whatever ended the sleep.
+
+Spurious wakes, the keyboard and everything else on the bus left alone:
+in the 44 sleeps of the #286 series (2.2 hours asleep, wake armed
+throughout) one ended early, cycle 38, by a remote wake-up from a device
+nobody knowingly touched; then `usb-cycles.sh 14 "300 600" idle`
+(2026-12-03, 11:03 to 12:51 UTC, the display pipe left on, no reader):
+14 of 14 woke by the timeout, 1.75 hours asleep, no USB error, the same 9
+devices, and the controller's vector never once in `device interrupts in
+the sleep`. So 57 of 58 sleeps, 3.9 hours, without a wake nobody asked
+for; the one is not explained. Candidates: the 2.4 GHz receiver (armed
+for its keyboard; its wireless mouse and keyboard are near the Mac and
+may send something), or someone at the Mac. If it comes back, the
+`usb_hid ... first report since the wake` lines show which devices
+reported right after it, and `idle_wake false` switches the feature off.
+
+What only someone at the Mac can show (the owner's test):
+
+1. Start air/OS from the SSD with this image; `grep "wake source"
+   /var/log/syslog` lists the keyboard 05ac:0220 with device status 0x2.
+2. `sleep_on_request true` in `~/config/settings/system/power`, then
+   "Sleep" in the Deskbar's Shutdown menu (or `systemsleep -t 600` in a
+   Terminal), and wait until the screen is dark (5 s).
+3. Press a key (Shift will do) on the Apple keyboard. The picture comes
+   back within about a second; `systemsleep` prints "woken by USB device
+   (remote wake-up)"; the syslog has `usb xhci 1: the sleep was ended by
+   port 0: portsc 0x...fe3` and `port 0 was woken by its device`, and the
+   keyboard types afterwards.
+4. The same with a key on the keyboard of the 2.4 GHz receiver (if it
+   wakes too, that is the receiver's remote wake-up). Moving or clicking
+   the Logitech mouse should not wake the Mac.
+
 ### Not seen, and how
 
 1. **The power button ending a sleep** (someone at the Mac): `sleep_on_request
@@ -2321,9 +2501,10 @@ gets its diagnostics in `wifi-<tag>-fail-N.txt`). Results in
 2. **USB devices in U3** on these controllers: the lab's stick keeps the
    keyboard's bus running. Without a USB disk, the receiver, keyboard and
    mice should come back after the sleep (`listusb`, they type).
-3. **A keyboard or mouse as a wake source**: not done, and nothing in
-   the lab can test it (the Pi is a USB host, nothing on the Mac's ports
-   sends by itself). Two ways, both for someone at the Mac: (a) remote
+3. **A key press ending a sleep** (someone at the Mac): way (a) below is
+   done ("A USB keyboard wakes the Mac", with the owner's test); the
+   bus's part was shown with the keyboard's hub. What was written before:
+   two ways, both for someone at the Mac: (a) remote
    wake-up: SET_FEATURE(DEVICE_REMOTE_WAKEUP) to the keyboard and its hub
    before the sleep, the controller left running (not halted) with its
    ports in U3, and a port status change event whose link state is

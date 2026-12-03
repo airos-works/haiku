@@ -102,6 +102,9 @@ private:
 			uint8				fEndpointAddress;
 
 			int32				fTransferScheduled;
+			uint32				fReportResumeCount;
+				// the system's resumes when the last report came: the
+				// first after a wake is logged (which device woke it?)
 			size_t				fTransferBufferSize;
 			uint8 *				fTransferBuffer;
 			uint8 *				fReportBuffer;
