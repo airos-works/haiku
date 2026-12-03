@@ -151,15 +151,21 @@ AppList::_ScanDirectory(const char* path, bool preference)
 		if (info.InitCheck() != B_OK || info.GetSignature(signature) != B_OK)
 			continue;
 
-		uint32 flags = 0;
-		if (info.GetAppFlags(&flags) == B_OK && (flags & B_BACKGROUND_APP) != 0)
-			continue;
 		if (is_hidden(signature) || FindBySignature(signature) != NULL)
 			continue;
 
 		entry_ref ref;
 		if (entry.GetRef(&ref) != B_OK || !BMobileKit::SupportsMobileView(ref))
 			continue;
+
+		// Background applications are left out, except launchers that
+		// declare support themselves: the Tracker preferences launcher
+		// opens a window of Tracker's, which supports the mobile view.
+		uint32 flags = 0;
+		if (!preference && info.GetAppFlags(&flags) == B_OK
+			&& (flags & B_BACKGROUND_APP) != 0) {
+			continue;
+		}
 
 		AppEntry* app = new AppEntry;
 		app->ref = ref;
