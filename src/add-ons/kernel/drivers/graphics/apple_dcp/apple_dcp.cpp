@@ -24,6 +24,11 @@
  *
  * Off unless /boot/home/config/settings/kernel/drivers/apple_dcp says
  * "enable true". Publishes /dev/panel/apple_dcp (panel_control.h).
+ *
+ * A system sleep can power the display pipe off and on again, as Linux does
+ * for DPMS off ("sleep_power_off true", off by default: the picture after
+ * the power on has not been seen by anyone yet). The pipe and the panel take
+ * 7.8 W of the 12.3 W an idle M1 iMac draws with its backlight off.
  */
 
 
@@ -36,6 +41,7 @@
 #include <Drivers.h>
 #include <KernelExport.h>
 #include <driver_settings.h>
+#include <kdevice_manager.h>
 #include <shutdown_hooks.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
@@ -71,6 +77,16 @@ static const struct {
 extern void* gFDT;
 
 int32 api_version = B_CUR_DRIVER_API_VERSION;
+
+// the display pipe's requests in a system sleep
+static const int32 kPipeNone = 0;
+static const int32 kPipeOff = 1;
+static const int32 kPipeOn = 2;
+
+// the layer address registers of the display pipe: at 0x54 and 0x1018 of
+// this part of its "disp-0" registers (0x230050000 on the M1)
+static const phys_addr_t kLayerRegistersOffset = 0x50000;
+static const size_t kLayerRegistersSize = 0x2000;
 
 static AppleDCP* sDCP;
 static const char* sDeviceNames[] = { DEVICE_NAME, NULL };
@@ -177,7 +193,18 @@ AppleDCP::AppleDCP(int node)
 	fResend(false),
 	fAppliedNits(0),
 	fAppliedPower(true),
-	fApplied(false)
+	fApplied(false),
+	fPipeRequest(kPipeNone),
+	fPipeStatus(B_OK),
+	fPipeOff(false),
+	fPipeCycles(0),
+	fFrameBufferDevice(0),
+	fFrameBufferWidth(0),
+	fFrameBufferHeight(0),
+	fFrameBufferStride(0),
+	fLayerFormat(DCP_FORMAT_W30R),
+	fLayerArea(-1),
+	fLayerRegisters(NULL)
 {
 	mutex_init(&fLock, "apple_dcp");
 	B_INITIALIZE_SPINLOCK(&fRequestLock);
@@ -199,6 +226,8 @@ AppleDCP::~AppleDCP()
 {
 	// The coprocessor may still read what was given to it (its RTKit
 	// buffers, the shared memory, the D451 buffers): those areas stay.
+	if (fLayerArea >= 0)
+		delete_area(fLayerArea);
 	mutex_destroy(&fLock);
 }
 
@@ -487,6 +516,8 @@ AppleDCP::Init()
 	fModeSet = get_driver_boolean_parameter(settings, "mode_set", true, true);
 	unload_driver_settings(settings);
 
+	_FindFrameBuffer();
+
 	fThread = spawn_kernel_thread(&_ThreadEntry, "apple_dcp",
 		B_DISPLAY_PRIORITY, this);
 	if (fThread < 0)
@@ -574,6 +605,11 @@ AppleDCP::_Stop()
 status_t
 AppleDCP::_ApplyRequests()
 {
+	// the pipe is off for a sleep: the requests wait until it is on again
+	// (its power on applies the level and the backlight's state)
+	if (fPipeOff)
+		return B_OK;
+
 	cpu_status state = disable_interrupts();
 	acquire_spinlock(&fRequestLock);
 	bool wanted = fBrightnessRequested || fPowerRequested || fResend;
@@ -635,6 +671,7 @@ AppleDCP::_Run()
 			}
 			continue;
 		}
+		_ApplyPipeRequest();
 		_ApplyRequests();
 	}
 
@@ -721,6 +758,179 @@ AppleDCP::Flags() const
 		return 0;
 	return PANEL_HAS_BRIGHTNESS | PANEL_HAS_POWER
 		| (fStarted ? PANEL_READY : 0);
+}
+
+
+//	#pragma mark - the display pipe in a system sleep
+
+
+/*!	The boot frame buffer as the display pipe knows it: its size from the
+	"simple-framebuffer" node, its device address (display DART, stream 0)
+	from the pipe's layer register as the boot loader left it, else from the
+	"iommu-addresses" of the coprocessor's "framebuffer" memory region.
+*/
+void
+AppleDCP::_FindFrameBuffer()
+{
+	int node = fdt_node_offset_by_compatible(gFDT, -1, "simple-framebuffer");
+	if (node >= 0) {
+		int length;
+		const fdt32_t* value = (const fdt32_t*)fdt_getprop(gFDT, node, "width",
+			&length);
+		if (value != NULL && length == 4)
+			fFrameBufferWidth = fdt32_to_cpu(*value);
+		value = (const fdt32_t*)fdt_getprop(gFDT, node, "height", &length);
+		if (value != NULL && length == 4)
+			fFrameBufferHeight = fdt32_to_cpu(*value);
+		value = (const fdt32_t*)fdt_getprop(gFDT, node, "stride", &length);
+		if (value != NULL && length == 4)
+			fFrameBufferStride = fdt32_to_cpu(*value);
+	}
+
+	phys_addr_t display;
+	size_t displaySize;
+	int displayIndex = fdt_stringlist_search(gFDT, fNode, "reg-names",
+		"disp-0");
+	void* mapped;
+	if (displayIndex >= 0
+		&& apple_fdt_node_reg(fNode, displayIndex, &display, &displaySize)
+		&& displaySize >= kLayerRegistersOffset + kLayerRegistersSize) {
+		fLayerArea = map_physical_memory("apple_dcp layers",
+			display + kLayerRegistersOffset, kLayerRegistersSize,
+			B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA, &mapped);
+	}
+	if (fLayerArea >= 0) {
+		fLayerRegisters = (volatile uint32*)mapped;
+		fFrameBufferDevice = fLayerRegisters[0x1018 / 4];
+	}
+
+	uint64 fromTree = 0;
+	int length;
+	const fdt32_t* phandle = (const fdt32_t*)fdt_getprop(gFDT, fNode,
+		"phandle", &length);
+	int index = fdt_stringlist_search(gFDT, fNode, "memory-region-names",
+		"framebuffer");
+	const fdt32_t* regions = (const fdt32_t*)fdt_getprop(gFDT, fNode,
+		"memory-region", &length);
+	if (phandle != NULL && index >= 0 && regions != NULL
+		&& (index + 1) * 4 <= length) {
+		int region = fdt_node_offset_by_phandle(gFDT,
+			fdt32_to_cpu(regions[index]));
+		const fdt32_t* entries = region >= 0 ? (const fdt32_t*)fdt_getprop(
+			gFDT, region, "iommu-addresses", &length) : NULL;
+		for (int i = 0; entries != NULL && (i + 5) * 4 <= length; i += 5) {
+			if (entries[i] == *phandle) {
+				fromTree = ((uint64)fdt32_to_cpu(entries[i + 1]) << 32)
+					| fdt32_to_cpu(entries[i + 2]);
+				break;
+			}
+		}
+	}
+	if (fFrameBufferDevice == 0)
+		fFrameBufferDevice = fromTree;
+
+	TRACE_ALWAYS("boot frame buffer: %" B_PRIu32 "x%" B_PRIu32 ", stride %"
+		B_PRIu32 ", device address %#" B_PRIx64 " (layer register), %#"
+		B_PRIx64 " (device tree)\n", fFrameBufferWidth, fFrameBufferHeight,
+		fFrameBufferStride, fFrameBufferDevice, fromTree);
+}
+
+
+/*!	What the pipe's two layer address registers hold: the boot frame buffer's
+	device address while it shows the boot frame buffer. Read only while the
+	pipe is powered.
+*/
+void
+AppleDCP::_ReadLayers(const char* when)
+{
+	if (fLayerRegisters == NULL || fPipeOff)
+		return;
+	TRACE_ALWAYS("layer registers %s: %#" B_PRIx32 " %#" B_PRIx32 "\n", when,
+		fLayerRegisters[0x54 / 4], fLayerRegisters[0x1018 / 4]);
+}
+
+
+uint32
+AppleDCP::_RequestedNits() const
+{
+	if (fApplied)
+		return fAppliedNits;
+	if (fRequestedLevel >= 0)
+		return dcp_level_to_nits(fRequestedLevel, fMaximumNits);
+	return fNits != 0 ? fNits : fMaximumNits / 4;
+}
+
+
+/*!	Runs in the thread: what Suspend() or Resume() asked for. */
+void
+AppleDCP::_ApplyPipeRequest()
+{
+	int32 request = atomic_get(&fPipeRequest);
+	if (request == kPipeNone)
+		return;
+
+	status_t status = B_OK;
+	if (request == kPipeOff && !fPipeOff)
+		status = _PipeOff();
+	else if (request == kPipeOn && fPipeOff)
+		status = _PipeOn();
+	fPipeStatus = status;
+	atomic_set(&fPipeRequest, kPipeNone);
+}
+
+
+status_t
+AppleDCP::_WaitForPipe(int32 request)
+{
+	if (!fStarted || fFailed)
+		return B_DEV_NOT_READY;
+
+	fPipeStatus = B_BUSY;
+	atomic_set(&fPipeRequest, request);
+	fRTKit.Wake();
+	// the power on waits up to 10 s for the firmware's set_power_state and
+	// 8.5 s for the mode, as Linux does
+	bigtime_t deadline = system_time() + 30000000;
+	while (atomic_get(&fPipeRequest) != kPipeNone) {
+		if (system_time() > deadline || fFailed) {
+			TRACE_ALWAYS("the display pipe's power %s did not finish\n",
+				request == kPipeOff ? "off" : "on");
+			return fFailed ? B_DEV_NOT_READY : B_TIMED_OUT;
+		}
+		snooze(5000);
+	}
+	return fPipeStatus;
+}
+
+
+status_t
+AppleDCP::Suspend()
+{
+	if (!fStarted || fFailed)
+		return B_OK;
+
+	// read at every sleep: the lab switches it without a restart
+	void* settings = load_driver_settings(APPLE_DCP_SETTINGS);
+	bool powerOff = get_driver_boolean_parameter(settings, "sleep_power_off",
+		false, true);
+	const char* format = get_driver_parameter(settings, "sleep_layer_format",
+		"w30r", "w30r");
+	fLayerFormat = strcmp(format, "l10r") == 0
+		? DCP_FORMAT_L10R : DCP_FORMAT_W30R;
+	unload_driver_settings(settings);
+	if (!powerOff)
+		return B_OK;
+
+	return _WaitForPipe(kPipeOff);
+}
+
+
+status_t
+AppleDCP::Resume()
+{
+	if (!fStarted || fFailed || !fPipeOff)
+		return B_OK;
+	return _WaitForPipe(kPipeOn);
 }
 
 
@@ -838,6 +1048,15 @@ static device_hooks sDeviceHooks = {
 };
 
 
+static status_t
+dcp_power_hook(void* cookie, bool resume, int32 state)
+{
+	if (sDCP == NULL)
+		return B_OK;
+	return resume ? sDCP->Resume() : sDCP->Suspend();
+}
+
+
 static void
 dcp_shutdown_hook(bool reboot, void* cookie)
 {
@@ -917,6 +1136,7 @@ init_driver()
 		return status;
 	}
 	register_shutdown_hook(dcp_shutdown_hook, NULL);
+	device_manager_add_power_hook(dcp_power_hook, NULL, "apple_dcp");
 	return B_OK;
 }
 
@@ -927,6 +1147,7 @@ uninit_driver()
 	if (sDCP == NULL)
 		return;
 	unregister_shutdown_hook(dcp_shutdown_hook, NULL);
+	device_manager_remove_power_hook(dcp_power_hook, NULL);
 	sDCP->Uninit();
 	// The memory the coprocessor was given stays (the destructor frees
 	// none of it); the DARTs' and the mailbox's interrupt handlers go.
