@@ -17,6 +17,10 @@
 class AutoconfigClient;
 class BMessageRunner;
 
+static const uint32 kMsgLeftNetwork = 'lfnw';
+	// to the looper of a wireless device that was told to leave its network:
+	// it is not restarted for having lost its link
+
 class AutoconfigLooper : public BLooper {
 public:
 								AutoconfigLooper(BMessenger target,
@@ -34,6 +38,9 @@ private:
 			void				_ReadyToRun();
 			void				_NetworkMonitorNotification(BMessage* message);
 			void				_CheckConfiguration();
+			void				_CheckWirelessLink();
+			void				_RestartWireless(const char* reason,
+									bigtime_t since);
 
 			BMessenger			fTarget;
 			BString				fDevice;
@@ -41,6 +48,13 @@ private:
 			BMessageRunner*		fCheckRunner;
 			int32				fLastMediaStatus;
 			bool				fJoiningNetwork;
+			bigtime_t			fLinkChanged;
+				// when the link last came or went
+			bool				fHadLink;
+			bigtime_t			fLastLinkCheck;
+			int32				fRestarts;
+				// restarts of a wireless interface since it last had a
+				// lease
 };
 
 #endif	// AUTOCONFIG_LOOPER_H

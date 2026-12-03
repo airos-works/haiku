@@ -511,7 +511,8 @@ DHCPClient::DHCPClient(BMessenger target, const char* device)
 	fRenewalDuration(0),
 	fRebindingDuration(0),
 	fLeaseDuration(0),
-	fKeepLease(false)
+	fKeepLease(false),
+	fLeased(false)
 {
 	fTransactionID = (uint32)system_time() ^ rand();
 
@@ -598,6 +599,8 @@ DHCPClient::_NegotiatorThread(void* data)
 	DHCPClient* client = (DHCPClient*)data;
 	client->LockLooper();
 	client->fStatus = client->_Negotiate();
+	if (client->fStatus == B_OK)
+		client->fLeased = true;
 	syslog(LOG_DEBUG, "%s: DHCP status = %s\n", client->Device(), strerror(client->fStatus));
 	client->fNegotiateThread = -1;
 	client->UnlockLooper();
