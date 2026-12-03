@@ -65,7 +65,7 @@ When it starts it
 
 - hides the Deskbar's windows and Tracker's desktop window, and shows its own
   home screen in the desktop's place;
-- switches supporting applications to their touch layouts and fits their windows to the work area;
+- switches supporting applications to their touch layouts and fits their windows to the work area, including dialogs that were prepared for it (`PrepareWindow`) before the shell started;
 - minimizes desktop-only applications and keeps their cards in the switcher.
 
 The capability declaration, window callback and touch controls are described in [Mobile Kit](MOBILE-KIT.md).

@@ -56,6 +56,31 @@ namespace BMobileKit {
 const uint32 B_MOBILE_WINDOW_QUERY = 'mVwq';
 const uint32 B_MOBILE_VIEW_CHANGED = 'mVch'; // "mobile" (bool)
 
+namespace Detail {
+
+// Tells a shell that starts while the window is open (a dialog, which the
+// shell otherwise leaves alone) that the window was prepared, so that it
+// adopts the window as it would one that is opened later.
+class PreparedFilter : public BMessageFilter {
+public:
+	PreparedFilter()
+		:
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'mVpd')
+	{
+	}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target)
+	{
+		BMessage reply(B_REPLY);
+		reply.AddBool("prepared", true);
+		message->SendReply(&reply);
+		return B_SKIP_MESSAGE;
+	}
+};
+
+} // namespace Detail
+
+
 // In a primary window constructor, after building the desktop layout and
 // before Show(). The shell records that frame before the first mobile draw.
 // The system file panel supplies its own tablet UI regardless of its host.
@@ -63,6 +88,18 @@ template<class ChangeView>
 inline void
 PrepareWindow(BWindow* window, ChangeView change, bool filePanel = false)
 {
+	if (window->IsLocked()) {
+		bool known = false;
+		BList* filters = window->CommonFilterList();
+		for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+			BMessageFilter* filter = (BMessageFilter*)filters->ItemAt(i);
+			known = known || (!filter->FiltersAnyCommand()
+				&& filter->Command() == 'mVpd');
+		}
+		if (!known)
+			window->AddCommonFilter(new Detail::PreparedFilter);
+	}
+
 	BMessenger shell("application/x-vnd.airOS-MobileShell");
 	if (!shell.IsValid())
 		return;

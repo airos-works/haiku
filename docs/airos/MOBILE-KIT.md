@@ -22,7 +22,7 @@ BMobileKit::PrepareWindow(this, [this](bool mobile) {
 });
 ```
 
-In a running shell this registers the desktop frame and look for restoration, calls the supplied function on the window's thread, then fits the borderless window between the system panels. On the desktop the constructor keeps the layout it built. Dialogs can use ordinary modal or subset windows.
+In a running shell this registers the desktop frame and look for restoration, calls the supplied function on the window's thread, then fits the borderless window between the system panels. On the desktop the constructor keeps the layout it built. Dialogs can use ordinary modal or subset windows. The shell leaves dialogs alone unless they called `PrepareWindow`; one that did and is already open when the shell starts is adopted then, as `PrepareWindow` leaves a message filter on the window that answers the shell's question (copies of the header from before December 2026 lack it).
 
 Handle mode changes on the same window looper. A window can receive the same mode more than once, including after the shell recovers.
 
