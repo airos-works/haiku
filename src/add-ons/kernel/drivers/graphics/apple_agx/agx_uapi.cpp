@@ -846,14 +846,16 @@ AppleAGX::_UnbindRange(AgxFile* file, AgxUserVm* vm, uint64 start,
 {
 	uint64 end = start + size;
 	bool unmapped = false;
-	AgxMapping** link = &vm->mappings;
-	while (*link != NULL) {
-		AgxMapping* mapping = *link;
+	// the first mapping that may reach into the range: the last one
+	// starting at or before it (they do not overlap), else the first after
+	AgxMapping* mapping = vm->mappings.FindClosest(start, true);
+	if (mapping == NULL)
+		mapping = vm->mappings.LeftMost();
+	else if (mapping->gpu + mapping->size <= start)
+		mapping = vm->mappings.Next(mapping);
+	while (mapping != NULL && mapping->gpu < end) {
+		AgxMapping* next = vm->mappings.Next(mapping);
 		uint64 mappingEnd = mapping->gpu + mapping->size;
-		if (mappingEnd <= start || mapping->gpu >= end) {
-			link = &mapping->next;
-			continue;
-		}
 		uint64 cutStart = max_c(start, mapping->gpu);
 		uint64 cutEnd = min_c(end, mappingEnd);
 		vm->vm.table->Unmap(cutStart, cutEnd - cutStart);
@@ -863,37 +865,39 @@ AppleAGX::_UnbindRange(AgxFile* file, AgxUserVm* vm, uint64 start,
 		bool keepRight = cutEnd < mappingEnd;
 		if (keepLeft && keepRight) {
 			AgxMapping* right = (AgxMapping*)malloc(sizeof(AgxMapping));
+			mapping->size = cutStart - mapping->gpu;
 			if (right == NULL) {
 				// the right part stays mapped without a record: it goes
 				// with the VM
-				mapping->size = cutStart - mapping->gpu;
-				link = &mapping->next;
+				mapping = next;
 				continue;
 			}
-			*right = *mapping;
 			right->gpu = cutEnd;
 			right->size = mappingEnd - cutEnd;
+			right->bo = mapping->bo;
+			right->offset = mapping->offset;
 			if (!mapping->single_page)
 				right->offset += cutEnd - mapping->gpu;
+			right->prot = mapping->prot;
+			right->single_page = mapping->single_page;
 			mapping->bo->refs++;
-			mapping->size = cutStart - mapping->gpu;
-			right->next = mapping->next;
-			mapping->next = right;
-			link = &right->next;
+			mapping->bo->bound++;
+			vm->mappings.Insert(right);
 		} else if (keepLeft) {
 			mapping->size = cutStart - mapping->gpu;
-			link = &mapping->next;
 		} else if (keepRight) {
+			// its key grows within its own old range: the order stays
 			if (!mapping->single_page)
 				mapping->offset += cutEnd - mapping->gpu;
 			mapping->size = mappingEnd - cutEnd;
 			mapping->gpu = cutEnd;
-			link = &mapping->next;
 		} else {
-			*link = mapping->next;
+			vm->mappings.Remove(mapping);
+			mapping->bo->bound--;
 			_ReleaseBo(file, mapping->bo);
 			free(mapping);
 		}
+		mapping = next;
 	}
 	if (unmapped && vm->vm.slot >= 0)
 		tlbi_asid(vm->vm.slot);
@@ -964,9 +968,9 @@ AppleAGX::_BindRange(AgxFile* file, AgxUserVm* vm,
 	mapping->offset = op.offset;
 	mapping->prot = prot;
 	mapping->single_page = singlePage;
-	mapping->next = vm->mappings;
-	vm->mappings = mapping;
+	vm->mappings.Insert(mapping);
 	bo->refs++;
+	bo->bound++;
 	return B_OK;
 }
 
@@ -1006,23 +1010,25 @@ AppleAGX::_MapBo(AgxUserVm* vm, uint64 address, AgxBo* bo, uint64 offset,
 void
 AppleAGX::_DropBoMappings(AgxFile* file, AgxBo* bo)
 {
-	for (uint32 i = 0; i < file->vm_count; i++) {
+	// Mesa unbinds its buffers before it closes them: nothing to look for
+	for (uint32 i = 0; bo->bound > 0 && i < file->vm_count; i++) {
 		AgxUserVm* vm = file->vms[i];
 		if (vm == NULL)
 			continue;
 		bool unmapped = false;
-		AgxMapping** link = &vm->mappings;
-		while (*link != NULL) {
-			AgxMapping* mapping = *link;
-			if (mapping->bo != bo) {
-				link = &mapping->next;
+		AgxMappingTree::Iterator iterator = vm->mappings.GetIterator();
+		while (AgxMapping* mapping = iterator.Next()) {
+			if (mapping->bo != bo)
 				continue;
-			}
 			vm->vm.table->Unmap(mapping->gpu, mapping->size);
 			unmapped = true;
-			*link = mapping->next;
-			_ReleaseBo(file, mapping->bo);
+			iterator.Remove();
+			bo->bound--;
+			_ReleaseBo(file, bo);
+				// the handle's reference keeps it
 			free(mapping);
+			if (bo->bound == 0)
+				break;
 		}
 		if (unmapped && vm->vm.slot >= 0)
 			tlbi_asid(vm->vm.slot);
@@ -1036,10 +1042,10 @@ AppleAGX::_PutUserVm(AgxFile* file, AgxUserVm* vm)
 {
 	if (!vm->destroyed || vm->queues > 0)
 		return;
-	while (vm->mappings != NULL) {
-		AgxMapping* mapping = vm->mappings;
-		vm->mappings = mapping->next;
+	while (AgxMapping* mapping = vm->mappings.LeftMost()) {
+		vm->mappings.Remove(mapping);
 		vm->vm.table->Unmap(mapping->gpu, mapping->size);
+		mapping->bo->bound--;
 		_ReleaseBo(file, mapping->bo);
 		free(mapping);
 	}
@@ -2018,7 +2024,6 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			AgxUserVm* vm = new(std::nothrow) AgxUserVm;
 			if (vm == NULL)
 				return ENOMEM;
-			vm->mappings = NULL;
 			vm->queues = 0;
 			vm->destroyed = false;
 			vm->kernel_start = args->kernel_start;
@@ -2062,6 +2067,12 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 				args->vm_id);
 			if (vm == NULL)
 				return ENOENT;
+			bigtime_t bindStart = system_time();
+			fBindOps += args->num_binds;
+			struct BindTimer {
+				bigtime_t& total; bigtime_t start;
+				~BindTimer() { total += system_time() - start; }
+			} bindTimer = { fBindTime, bindStart };
 			for (uint32 i = 0; i < args->num_binds; i++) {
 				drm_asahi_gem_bind_op op = {};
 				status_t status = copy_from_user(&op,

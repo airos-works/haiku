@@ -2538,7 +2538,10 @@ screen, Summit composited on the GPU ("Into the screen, and Summit",
 below; milestone 5). The GPU's Mesa is an EGL vendor in the full image
 that is used only where the device answers, built by airos-ci from
 airos-works/mesa branch `airos-25.3.6-asahi` ("Shipping", below;
-milestone 6); `tools/apple-silicon/mesa/build.sh` still makes a trial
+milestone 6). Vulkan 1.4 runs on it too: Mesa's asahi Vulkan driver
+(honeykrisp) with Khronos' loader, windows through Mesa's Wayland WSI and
+Haiku's in-process Wayland server, from the same branch and build
+("Vulkan", below); `tools/apple-silicon/mesa/build.sh` still makes a trial
 directory a program is started with, for a Mesa under work. The kernel test of milestone 2
 (`agx_tool replay`, a render Mesa built on Linux) is still there. The
 design, the routes and what was found are in the plan; the not obvious
@@ -3389,6 +3392,140 @@ on and ended cleanly, `gles2-draw-probe` started afterwards drew with
 softpipe (PASS), and `shutdown -r` with Summit and seven web processes
 still open came back in Fedora in 52 s.
 
+### Vulkan (2026-12-04)
+
+Mesa's asahi Vulkan driver, honeykrisp, runs on `apple_agx` as the GL
+driver does: the same asahi UAPI, no new request. Vulkan 1.4.328 (Mesa
+25.3.6's), "Apple M1 (G13G B1)", conformance version 1.4.0.0 as on Fedora.
+
+**What it is made of.** arm64 has no HaikuPorts Wayland and no Vulkan
+loader, so airos-ci builds them (`deps/build-gl.sh`, after the asahi GL
+library) and stages them in `image-inputs/arm64/apple-agx/vulkan`, which
+the Apple image takes (`tools/apple-silicon/UserBuildConfig`):
+
+| file in the image | what | from |
+| --- | --- | --- |
+| `system/non-packaged/lib/libvulkan_asahi.so` | honeykrisp | airos-works/mesa `airos-25.3.6-asahi`, a second build with only the Wayland platform (the GL library stays without libwayland) |
+| `system/non-packaged/add-ons/vulkan/icd.d/asahi_icd.aarch64.json` | its manifest, where the loader looks on Haiku | the build's, path changed |
+| `system/non-packaged/lib/libvulkan.so.1` | Khronos' loader 1.4.367 | release tarball with HaikuPorts' patches (`find_paths()` for the manifests) |
+| `system/non-packaged/lib/libwayland-client.so.0`, `libwayland-server.so.0` | libwayland | X547/wayland 149e9d7 (HaikuPorts' source) with air/OS's disconnect call |
+| `system/non-packaged/lib/wayland-server-inproc.so` | Haiku's in-process Wayland server: an xdg-shell window per surface, wl_shm | airos-works/wayland-server `airos` |
+| `system/non-packaged/bin/vulkaninfo`, `system/non-packaged/demos/vkcube` | Vulkan-Tools 1.4.367 | release tarball, a small Haiku patch |
+
+A machine without the M1's GPU (or with `enable false`) has the files but
+no device: honeykrisp's device list asks `/dev/graphics/apple_agx/0` for
+its version and finds nothing. The Mesa changes for it
+(airos-works/mesa 7905f4ce to 8c033ead): the Wayland WSI's Haiku fixes
+from airos-amdgpu (haiku#111: wl_shm for hardware drivers, the wait for
+the GPU before the copy, no FIFO spin); in `include/xf86drm.h` (the libdrm
+stand-in) device enumeration (one platform device, the render node
+`/dev/graphics/apple_agx/0`), `drmGetCap()`, `drmSyncobjQuery2()`; the
+Vulkan runtime's and util's DRM code built on Haiku (Mesa's libdrm stubs
+return `-ENOENT`, which is positive on Haiku: the runtime took it for a
+device count); the driver's build identified by its file (no
+`dl_iterate_phdr()`); no extensions that pass file descriptors of buffers
+or sync objects (external memory/semaphore/fence fd, dma-buf, DRM format
+modifiers) and no `VK_EXT_physical_device_drm`: `apple_agx` has neither
+PRIME nor sync files. They are on the branch only:
+`tools/apple-silicon/mesa/mesa-haiku-asahi.patch` (the GL trial
+directory's) stays the GL patch of b404fdf6.
+
+**Windows.** A Vulkan program draws into an xdg-shell window of the
+in-process server: the GPU renders, blits the image into host memory,
+Mesa's WSI waits for it and copies it into the window's wl_shm buffer,
+the server draws that into its window (two processor copies, no zero-copy:
+`apple_agx` cannot map a team's memory into the GPU, which needs physically
+contiguous 16 KiB pages). FIFO is paced by the server's frame clock (60 Hz;
+this frame buffer gives no blanks).
+
+Two crashes of Wayland programs were the in-process server's
+(airos-works/wayland-server 3929694): libwayland-client `dlclose()`s the
+server in `wl_display_disconnect()` while its application and loopers live
+on in the team, so the next look at the team's loopers (the accessibility
+bridge's `dynamic_cast`, with `mcp_server` running) found unmapped vtables:
+vulkaninfo, which connects and disconnects at once, crashed 5 times in 6;
+the server now keeps itself loaded. And requests dispatched by the server
+after the disconnect sent events into the freed display (vkcube crashed at
+its exit): the client library now tells the server
+(`wl_ips_client_disconnected`) and the server drops them. x86_64's
+HaikuPorts libwayland-client does not make that call
+(airos-works/haiku#288).
+
+**Sparse binding.** honeykrisp offers sparse buffers and 2D images
+(`sparseResidencyBuffer`, `sparseResidencyImage2D`, aliased, strict
+non-resident reads); it maps a scratch page over everything unbound
+(`DRM_ASAHI_BIND_SINGLE_PAGE`) and replaces mappings in place, which
+`apple_agx` had. A user VM's mappings were a list every bind walked; they
+are a tree by address now (hwtest 1ccd815a84), and the device's report
+counts binds and their time.
+
+**What was seen (M1 iMac natively from the SSD, full image of hwtest
+a7b146f707 with airos-ci's staging of this branch; Fedora: Linux 7.2.12,
+Mesa 26.2.5; `run/agx/vk/` in the lab tree):**
+
+- `vulkaninfo`: "Apple M1 (G13G B1)", Honeykrisp, Vulkan 1.4.328,
+  VK_KHR_wayland_surface with FIFO and mailbox, 131 device and 16 instance
+  extensions;
+  8 runs in a row end cleanly.
+- **Frames equal to Fedora's** (`tools/apple-silicon/vulkan/vkagx`: 300 to
+  1,000 textured, depth-tested, blended triangles four times a frame, the
+  last frame's FNV-1a; a compute shader's 1M words checked):
+
+  | run | air/OS | Fedora |
+  | --- | --- | --- |
+  | 100 frames 1024x768 | 82bf1ade, 2,389 frames/s, GPU 375 us a frame | 82bf1ade, 1,849, 426 us |
+  | the same, 4x MSAA | 0662c506, 1,347, 676 us | 0662c506, 1,099, 777 us |
+  | 30 frames 4480x2520, 1,000 triangles | cb93876b, 108, 9.14 ms | cb93876b, 107, 9.06 ms |
+  | 200 frames 256x256, 50 triangles | e19c020e, 3,606, 185 us | e19c020e, 4,647, 111 us |
+  | Fedora's llvmpipe (no Vulkan in software on air/OS arm64: no LLVM) | | 5a3bf926, 51 frames/s at 1024x768, 1.7 at 4480x2520 |
+
+  (The smallest frames take longer on the GPU here than on Fedora; not
+  looked at: firmware power settings are the first suspect.)
+- **Windows** (`vkswap`, every presented frame looked for in the server's
+  buffers; processor time of the program per frame):
+
+  | | frames/s | presenting thread / whole program per frame | frames stale or torn |
+  | --- | --- | --- | --- |
+  | FIFO 1024x768 | 60.1 | 0.47 / 0.61 ms | 0 of 601 |
+  | mailbox 1024x768 | 1,595 | 0.24 / 0.26 ms | 0 of 15,948 |
+  | FIFO 1920x1080 | 60.1 | 0.56 / 0.70 ms | 0 of 601 |
+  | mailbox 1920x1080 | 886 | 0.46 / 0.47 ms | 0 of 8,858 |
+  | FIFO 2240x1260 | 60.0 | 0.66 / 0.78 ms | 0 of 601 |
+
+  vkcube in a window, lit and textured as on Linux, 3 % of a core;
+  Summit's Aquarium stays at 60 frames/s with vkcube and a vkswap window
+  drawing at the same time.
+- **Sparse** (`vksparse`, random binds/unbinds/rebinds, every block
+  checked): all blocks right; a 64 MiB buffer, 114 binds a round: 0.59 ms
+  per `vkQueueBindSparse` (Fedora 1.09; with the list 5.71); 1 GiB, 900
+  binds: 4.41 ms (Fedora 11.49; with the list 160.8).
+- **OpenGL unchanged**: `agxgl` frames as before (`tri` d1d71333, `scene`
+  44ed3450, 6a5e173a, 220254b6, 8274a663, cc70dd3e), GLTeapot 2,500
+  frames/s at its size, the Aquarium at 60.
+- **Soak, an hour** (`run/agx/vk/vk-soak.py`, `vk-soak.txt`; the
+  milestone 6 soak with Vulkan added): Summit over the whole screen with
+  six tabs (the Aquarium with 500 and 1,000 fish, three Wikipedia pages,
+  the start page), every 29 s the next tab and a scroll burst, GLTeapot
+  started and quit every fifth cycle, a reload and a `glviewbench` window
+  every tenth; and every cycle `vkagx` (its hash checked), every third a
+  vkcube window for 50 s, every fourth `vkswap` FIFO for 5 s (every frame
+  checked), every sixth `vksparse`. 126 cycles, 6.57 million GPU jobs, no
+  fault, timeout or firmware crash, no `apple_agx` line but the table
+  pool's growth (to 3 chunks); vkagx 127 runs, vkswap 31 (60.0 to 60.2
+  frames/s, all frames whole), vksparse 21, vkcube 43: no failure. Scroll
+  bursts of the five pages: 103 at 58.0 to 60.7 frames/s (the two others
+  3 s after a reload of the Aquarium, before its first frame), longest gap
+  40.1 ms. GPU objects 478 at the start, 310 at the end. One team ended in
+  the debugger as it exited ("looper must be locked before proceeding";
+  by the timing vkcube finishing its frames; not reproduced in 44 more
+  exits: airos-works/haiku#291).
+
+Build the tests: `tools/apple-silicon/vulkan/build.sh <sysroot> <out>`
+(the GL sysroot of airos-ci's `deps/build-gl.sh`, the host's
+wayland-scanner in PATH); vkagx and vksparse also build on Fedora.
+`LD_PRELOAD=segvtrace.so` prints where a program crashed (arm64 has no
+Debugger).
+
 ### Not done, and how
 
 1. **The firmware log channel** delivered no message in any boot, not
@@ -3415,6 +3552,18 @@ still open came back in Fedora in 52 s.
    before (Mesa waits for the batch first) would see the old value. Their
    objects are allocated per command in the firmware's window (64 MiB);
    nothing checks that window's use under many contexts.
+5. **Vulkan windows** are copied twice by the processor (into wl_shm, by
+   the server into its window); GL's direct present has no Vulkan
+   counterpart yet (airos-works/haiku#289). Buffers and sync objects
+   cannot be shared between processes or APIs (no PRIME, no sync files):
+   the extensions for it are hidden (airos-works/haiku#290). x86_64's
+   Wayland programs keep the exit race the arm64 libwayland fixed
+   (airos-works/haiku#288).
+6. **Vulkan's conformance tests** (dEQP-VK) were not run; what was run is
+   the lab's three programs, vulkaninfo and vkcube. A Wayland program's
+   exit ended in the debugger once in 43 vkcube runs (#291). Queues of high or
+   real-time priority are refused by Mesa itself, as on Linux without
+   privileges.
 
 ### Assumed, not verified
 

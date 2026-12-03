@@ -621,6 +621,8 @@ AppleAGX::AppleAGX(int node)
 	fJobsInFlight(0),
 	fTvbGrows(0),
 	fTimestampsWritten(0),
+	fBindOps(0),
+	fBindTime(0),
 	fRetiredSinceFlush(0),
 	fPendingGrowCount(0),
 	fTimeouts(0),
@@ -2148,13 +2150,14 @@ AppleAGX::ReadStatus(char* buffer, size_t* _length, off_t position)
 			"tables %" B_PRIu32 ", faults %" B_PRIu32 "\n"
 			"failures: %" B_PRIu32 " timeouts, %" B_PRIu32 " queues lost, %"
 			B_PRIu32 " submissions refused; fault control %#" B_PRIx32 ", %"
-			B_PRIu32 " injected; %" B_PRIu32 " user time stamps written\n",
+			B_PRIu32 " injected; %" B_PRIu32 " user time stamps written\n"
+			"binds: %" B_PRIu64 " binds and unbinds, %" B_PRIu64 " us in all\n",
 			files,
 			fJobsSubmitted, fJobsCompleted, fJobsInFlight, fTvbGrows,
 			_LiveObjects(),
 			fUatMemory.UsedTables(), fFaults, fTimeouts, fLostQueues,
 			fRefusedSubmissions, fFaultControl, fInjected,
-			fTimestampsWritten);
+			fTimestampsWritten, fBindOps, (uint64)fBindTime);
 	}
 	locker.Unlock();
 	if (length > 4096)
