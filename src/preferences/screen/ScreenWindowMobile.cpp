@@ -136,7 +136,7 @@ ScreenWindow::_NewPage(const char* id, const char* title)
 {
 	Page* page = new Page(id, title);
 	BString name(id);
-	if (name == "root" || name == "display") {
+	if (name == "root") {
 		page->AddBarView(new BMobileKit::MetalButton("apply",
 			B_TRANSLATE("Apply"), command_message(BUTTON_APPLY_MSG)));
 	}
@@ -303,6 +303,11 @@ ScreenWindow::_BuildPage(Page* page)
 				AddRow(table, extra.title, marked_label(extra.field->Menu()),
 					open_message(extra.page, extra.title));
 			}
+			if (shown(fWorkspaceField)) {
+				AddRow(table, B_TRANSLATE("Apply to"),
+					marked_label(fWorkspaceField->Menu()),
+					open_message("workspace", B_TRANSLATE("Apply to")));
+			}
 		}
 		if (fHasLayout) {
 			if (fEnabledBox->IsEnabled() || !selected->enabled) {
@@ -359,7 +364,8 @@ ScreenWindow::_BuildPage(Page* page)
 		{ "combine", fCombineMenu, B_TRANSLATE("Combine displays") },
 		{ "swap", fSwapDisplaysMenu, B_TRANSLATE("Swap displays") },
 		{ "laptop", fUseLaptopPanelMenu, B_TRANSLATE("Use laptop panel") },
-		{ "tv", fTVStandardMenu, B_TRANSLATE("Video format") }
+		{ "tv", fTVStandardMenu, B_TRANSLATE("Video format") },
+		{ "workspace", fWorkspaceField->Menu(), B_TRANSLATE("Apply to") }
 	};
 	for (const auto& choice : menus) {
 		if (id != choice.page)
