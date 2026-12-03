@@ -1,0 +1,10 @@
+{
+	"id": "amp",
+	"name": "Amp",
+	"description": "Library folders and artwork sources (with their keys)",
+	"signature": "application/x-vnd.Amp",
+	"files": [ "Amp/settings.json" ],
+	"keep_local": {
+		"Amp/settings.json": [ "ui", "labels", "scannerVersion" ]
+	}
+}

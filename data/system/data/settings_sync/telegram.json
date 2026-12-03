@@ -1,0 +1,15 @@
+{
+	"id": "telegram",
+	"name": "Telegram",
+	"description": "The signed-in Telegram accounts and Telegram's settings, for computers that have no Telegram account yet",
+	"signature": "application/x-vnd.telegram",
+	"policy": "seed",
+	"files": [
+		"TelegramDesktop/tdata/key_data*",
+		"TelegramDesktop/tdata/settings[s01]",
+		"TelegramDesktop/tdata/shortcuts-custom.json",
+		"TelegramDesktop/tdata/[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][s01]",
+		"TelegramDesktop/tdata/[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]/**"
+	],
+	"present": [ "TelegramDesktop/tdata/*/maps" ]
+}

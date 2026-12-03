@@ -1,0 +1,12 @@
+{
+	"id": "proton-vpn",
+	"name": "Proton VPN",
+	"description": "The Proton account's name, the protocol, kill switch, features and pinned servers. Proton gives each computer a sign-in of its own: the first start asks for the password only",
+	"signature": "application/x-vnd.ProtonVPN",
+	"files": [
+		"Proton VPN/settings.json",
+		"Proton VPN/app-config.json",
+		"Proton VPN/account.json"
+	],
+	"present": [ "Proton VPN/account.json", "Proton VPN/settings.json" ]
+}

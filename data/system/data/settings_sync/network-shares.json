@@ -1,0 +1,6 @@
+{
+	"id": "network-shares",
+	"name": "Network shares",
+	"description": "The SMB shares that are mounted at /<name>, with their passwords (Amp's music on a share comes with them)",
+	"handler": "network_shares"
+}

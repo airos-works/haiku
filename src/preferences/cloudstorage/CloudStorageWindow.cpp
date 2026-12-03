@@ -27,6 +27,8 @@
 #include <MenuItem.h>
 #include <MessageRunner.h>
 #include <Path.h>
+#include <ListItem.h>
+#include <ListView.h>
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <Screen.h>
@@ -41,6 +43,7 @@
 #include "AccountListView.h"
 #include "AccountView.h"
 #include "Messages.h"
+#include "SettingsSyncView.h"
 #include "SignInWindow.h"
 #include "Utilities.h"
 
@@ -50,10 +53,49 @@
 
 
 static const uint32 kMsgRetry = 'wret';
+static const uint32 kMsgSyncSettingsAsked = 'wssa';
 
 enum {
 	kCardEmpty = 0,
-	kCardAccount = 1
+	kCardAccount = 1,
+	kCardSettingsSync = 2
+};
+
+
+/*!	"Settings Sync" in the sidebar, below the accounts. */
+class SyncSidebarItem : public BStringItem {
+public:
+	SyncSidebarItem()
+		:
+		BStringItem(B_TRANSLATE("Settings Sync"))
+	{
+	}
+
+	virtual void Update(BView* owner, const BFont* font)
+	{
+		BStringItem::Update(owner, font);
+		font_height height;
+		font->GetHeight(&height);
+		float line = ceilf(height.ascent + height.descent + height.leading);
+		SetHeight(ceilf(line * 1.6f));
+	}
+
+	virtual void DrawItem(BView* owner, BRect frame, bool complete)
+	{
+		rgb_color background = IsSelected()
+			? ui_color(B_LIST_SELECTED_BACKGROUND_COLOR)
+			: ui_color(B_LIST_BACKGROUND_COLOR);
+		owner->SetLowColor(background);
+		owner->FillRect(frame, B_SOLID_LOW);
+		owner->SetHighUIColor(IsSelected()
+			? B_LIST_SELECTED_ITEM_TEXT_COLOR : B_LIST_ITEM_TEXT_COLOR);
+		font_height height;
+		owner->GetFontHeight(&height);
+		float baseline = floorf(frame.top + (frame.Height() + height.ascent
+			- height.descent) / 2);
+		owner->DrawString(Text(), BPoint(frame.left
+			+ be_control_look->DefaultLabelSpacing() * 2, baseline));
+	}
 };
 
 
@@ -116,13 +158,29 @@ CloudStorageWindow::CloudStorageWindow()
 		B_TRANSLATE("Sync settings for all accounts"));
 	settingsLabel->SetFont(be_bold_font);
 
+	fSyncList = new BListView("settings sync list");
+	fSyncList->AddItem(new SyncSidebarItem);
+	fSyncList->SetSelectionMessage(new BMessage(kMsgSettingsSyncSelected));
+	BScrollView* syncScroll = new BScrollView("settings sync scroll",
+		fSyncList, 0, false, false);
+	{
+		font_height height;
+		be_plain_font->GetHeight(&height);
+		float line = ceilf(height.ascent + height.descent + height.leading);
+		syncScroll->SetExplicitMaxSize(BSize(B_SIZE_UNSET,
+			ceilf(line * 1.6f) + 3));
+	}
+
 	fAccountView = new AccountView;
+	fSyncView = new SettingsSyncView;
 	BView* cards = new BView("cards", 0);
 	fCards = new BCardLayout;
 	cards->SetLayout(fCards);
 	fCards->AddView(_MakeEmptyCard());
 	fCards->AddView(fAccountView);
+	fCards->AddView(fSyncView);
 	fCards->SetVisibleItem((int32)kCardEmpty);
+	fHaveState = false;
 
 	BGroupView* desktop = new BGroupView(B_VERTICAL, B_USE_DEFAULT_SPACING);
 	BLayoutBuilder::Group<>(desktop)
@@ -137,6 +195,8 @@ CloudStorageWindow::CloudStorageWindow()
 					.Add(fRemove)
 					.AddGlue()
 				.End()
+				.AddStrut(B_USE_DEFAULT_SPACING)
+				.Add(syncScroll)
 			.End()
 			.Add(cards, 1)
 		.End()
@@ -392,7 +452,10 @@ CloudStorageWindow::_StateChanged(BMessage* state)
 	BString keep(selected != NULL ? selected : "");
 	fList->SetAccounts(shown);
 	fSidebar->SetVisible(fList->CountItems() > 0);
-	if (fList->CurrentSelection() < 0 && fList->CountItems() > 0) {
+	fSyncView->SetState(*state);
+	_AskAboutSettings(*state);
+	if (fList->CurrentSelection() < 0 && fList->CountItems() > 0
+		&& fSyncList->CurrentSelection() < 0) {
 		if (!keep.IsEmpty())
 			fList->SelectID(keep);
 		if (fList->CurrentSelection() < 0)
@@ -422,6 +485,38 @@ CloudStorageWindow::_StateChanged(BMessage* state)
 }
 
 
+/*!	Asks whether an account that was added since the window opened has
+	settings of other computers: then the window offers to turn on settings
+	sync with it.
+*/
+void
+CloudStorageWindow::_AskAboutSettings(const BMessage& state)
+{
+	BMessage sync;
+	bool enabled = state.FindMessage("settings_sync", &sync) == B_OK
+		&& sync.GetBool("enabled", false);
+	BMessage account;
+	for (int32 i = 0; state.FindMessage("account", i, &account) == B_OK;
+			i++) {
+		const char* id = account.GetString("id", "");
+		int32 accountState = account.GetInt32("state", 0);
+		bool ready = accountState != kCloudStateSigningIn
+			&& accountState != kCloudStateNeedsSignIn;
+		if (fHaveState && !ready)
+			continue;
+		if (fReadyAccounts.HasString(id))
+			continue;
+		fReadyAccounts.Add(id);
+		if (!fHaveState || enabled)
+			continue;
+		BMessage probe(kCloudSettingsSyncProbe);
+		probe.AddString("account", id);
+		CloudServer().SendMessage(&probe, this);
+	}
+	fHaveState = true;
+}
+
+
 void
 CloudStorageWindow::_UpdateSelection()
 {
@@ -429,6 +524,12 @@ CloudStorageWindow::_UpdateSelection()
 	const char* id = fList->SelectedID();
 	bool usable = fState.GetInt32("engine", kCloudEngineReady)
 		== kCloudEngineReady;
+	if (usable && fSyncList->CurrentSelection() == 0
+		&& fList->CountItems() > 0) {
+		fCards->SetVisibleItem((int32)kCardSettingsSync);
+		fRemove->SetEnabled(false);
+		return;
+	}
 	if (id == NULL || !usable || !_FindAccount(id, account)) {
 		fCards->SetVisibleItem((int32)kCardEmpty);
 		fRemove->SetEnabled(id != NULL);
@@ -526,7 +627,49 @@ CloudStorageWindow::MessageReceived(BMessage* message)
 		}
 
 		case kMsgAccountSelected:
+			if (fList->CurrentSelection() >= 0)
+				fSyncList->DeselectAll();
 			_UpdateSelection();
+			break;
+
+		case kMsgSettingsSyncSelected:
+			if (fSyncList->CurrentSelection() >= 0)
+				fList->DeselectAll();
+			_UpdateSelection();
+			break;
+
+		case kCloudSettingsSyncProbe:
+		{
+			// an account added since the window opened has settings of
+			// other computers
+			BString id(message->GetString("account", ""));
+			BMessage sync;
+			if (message->GetInt32("error", B_ERROR) != B_OK
+				|| !message->GetBool("exists", false)
+				|| (fState.FindMessage("settings_sync", &sync) == B_OK
+					&& sync.GetBool("enabled", false))) {
+				break;
+			}
+			BString text;
+			text.SetToFormat(B_TRANSLATE("\"%s\" has the settings of your "
+				"other computers.\n\nTurn on Settings Sync to get your "
+				"applications' accounts and settings on this computer too."),
+				SettingsSyncAccountName(fState, id).String());
+			BAlert* alert = new BAlert(B_TRANSLATE("Settings Sync"), text,
+				B_TRANSLATE("Not now"), B_TRANSLATE("Set up" B_UTF8_ELLIPSIS),
+				NULL, B_WIDTH_AS_USUAL, B_INFO_ALERT);
+			alert->SetShortcut(0, B_ESCAPE);
+			BMessage* invoke = new BMessage(kMsgSyncSettingsAsked);
+			invoke->AddString("account", id);
+			alert->Go(new BInvoker(invoke, this));
+			break;
+		}
+
+		case kMsgSyncSettingsAsked:
+			if (message->GetInt32("which", 0) != 1)
+				break;
+			fSyncList->Select(0);
+			fSyncView->SelectAccount(message->GetString("account", ""));
 			break;
 
 		case kMsgAddAccount:

@@ -18,6 +18,9 @@
 #include "Rclone.h"
 
 
+class SettingsSync;
+
+
 class JsonObject;
 struct cloud_provider;
 
@@ -254,6 +257,8 @@ private:
 			BString				fEventID;
 			BString				fEventError;
 			BPath				fSettingsPath;
+			SettingsSync*		fSettingsSync;
+			bool				fSettingsSyncLaunch;
 };
 
 

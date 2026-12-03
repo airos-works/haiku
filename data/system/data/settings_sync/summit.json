@@ -1,0 +1,35 @@
+{
+	"id": "summit",
+	"name": "Summit",
+	"description": "Preferences, bookmarks, history, site settings and the extensions with their settings",
+	"signature": "application/x-vnd.Kunanyi-Summit",
+	"files": [
+		"SummitModern/profile.json",
+		"SummitModern/profiles.json",
+		"SummitModern/form-history.json",
+		"SummitModern/Dictionaries/words.txt",
+		"SummitModern/ContentBlocker/settings.json",
+		"SummitModern/ContentBlocker/my-filters.txt",
+		"SummitModern/SafeBrowsing/settings.json",
+		"SummitModern/Extensions/catalog.json",
+		"SummitModern/Extensions/packages/**",
+		"SummitModern/WebKit/WebExtensions/**",
+		"SummitModern/Profiles/*/profile.json",
+		"SummitModern/Profiles/*/form-history.json",
+		"SummitModern/Profiles/*/Dictionaries/words.txt",
+		"SummitModern/Profiles/*/ContentBlocker/settings.json",
+		"SummitModern/Profiles/*/ContentBlocker/my-filters.txt",
+		"SummitModern/Profiles/*/Extensions/catalog.json",
+		"SummitModern/Profiles/*/Extensions/packages/**",
+		"SummitModern/Profiles/*/WebKit/WebExtensions/**"
+	],
+	"exclude": [
+		"**/*-shm",
+		"**/State.damaged.json"
+	],
+	"keep_local": {
+		"SummitModern/profile.json": [ "windows", "updates", "mcp", "webApps" ],
+		"SummitModern/Profiles/*/profile.json": [ "windows", "updates", "mcp", "webApps" ]
+	},
+	"present": [ "SummitModern/profile.json" ]
+}
