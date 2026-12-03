@@ -78,8 +78,8 @@ inline bool
 IsPhoneWidth(float width)
 {
 	// "about 15 touch targets": a 720 pixel wide phone at the default font
-	// size (45 pixel targets) is still a phone
-	return width < TargetSize() * 17;
+	// size (45 pixel targets) is still a phone; 18 as MobilePreferences.h
+	return width < TargetSize() * 18;
 }
 
 
@@ -177,15 +177,6 @@ public:
 	virtual BSize PreferredSize()
 	{
 		return BSize(TargetSize() * 6, ContentHeight());
-	}
-
-	virtual status_t Invoke(BMessage* message = NULL)
-	{
-		// BListView notifies a change of the selection through Invoke():
-		// only a tap that is released (or Enter) opens a row.
-		if (InvokeKind() == B_CONTROL_MODIFIED)
-			return BListView::Invoke(message);
-		return TableView::Invoke(message);
 	}
 
 	//! After rows gained or lost a detail line.
@@ -342,24 +333,110 @@ public:
 };
 
 
-//! A paragraph under a section.
-inline BTextView*
+/*!	A paragraph under a section. Its lines are wrapped to its width; the
+	height follows the line count (no height-for-width layout, which the
+	scrolling page body does not do).
+*/
+class ParagraphView : public BView {
+public:
+	ParagraphView(const char* text)
+		:
+		BView("paragraph", B_WILL_DRAW | B_FRAME_EVENTS),
+		fText(text),
+		fLineCount(1)
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		SetLowUIColor(B_PANEL_BACKGROUND_COLOR);
+		SetHighUIColor(B_PANEL_TEXT_COLOR);
+		BFont font(be_plain_font);
+		font.SetSize(ceilf(be_plain_font->Size() * 0.95f));
+		SetFont(&font);
+	}
+
+	virtual BSize MinSize()
+	{
+		return BSize(TargetSize() * 3, _Height(fLineCount));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BSize(B_SIZE_UNLIMITED, _Height(fLineCount));
+	}
+
+	virtual BSize PreferredSize()
+	{
+		return BSize(TargetSize() * 6, _Height(fLineCount));
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		BView::FrameResized(width, height);
+		int32 count = (int32)_Lines(width).size();
+		if (count != fLineCount) {
+			fLineCount = count;
+			InvalidateLayout();
+		}
+		Invalidate();
+	}
+
+	virtual void Draw(BRect update)
+	{
+		font_height metrics;
+		GetFontHeight(&metrics);
+		float inset = be_plain_font->Size();
+		float line = ceilf(metrics.ascent + metrics.descent + metrics.leading);
+		float y = inset * 0.5f + ceilf(metrics.ascent);
+		std::vector<BString> lines = _Lines(Bounds().Width());
+		for (size_t i = 0; i < lines.size(); i++, y += line)
+			DrawString(lines[i].String(), BPoint(inset, y));
+	}
+
+private:
+	float _Height(int32 lines)
+	{
+		font_height metrics;
+		GetFontHeight(&metrics);
+		float line = ceilf(metrics.ascent + metrics.descent + metrics.leading);
+		return ceilf(lines * line + be_plain_font->Size());
+	}
+
+	std::vector<BString> _Lines(float width)
+	{
+		float room = width - 2 * be_plain_font->Size();
+		std::vector<BString> lines;
+		BString line;
+		int32 start = 0;
+		while (start < fText.Length()) {
+			int32 end = fText.FindFirst(' ', start);
+			if (end < 0)
+				end = fText.Length();
+			BString word;
+			fText.CopyInto(word, start, end - start);
+			start = end + 1;
+			BString longer(line);
+			if (longer.Length() > 0)
+				longer << ' ';
+			longer << word;
+			if (line.Length() > 0 && StringWidth(longer.String()) > room) {
+				lines.push_back(line);
+				line = word;
+			} else
+				line = longer;
+		}
+		if (line.Length() > 0 || lines.empty())
+			lines.push_back(line);
+		return lines;
+	}
+
+	BString fText;
+	int32 fLineCount;
+};
+
+
+inline BView*
 MakeParagraph(const char* text)
 {
-	BTextView* view = new BTextView("paragraph");
-	view->SetText(text);
-	view->MakeEditable(false);
-	view->MakeSelectable(false);
-	view->SetWordWrap(true);
-	view->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
-	view->SetLowUIColor(B_PANEL_BACKGROUND_COLOR);
-	BFont font(be_plain_font);
-	font.SetSize(ceilf(be_plain_font->Size() * 0.95f));
-	rgb_color color = ui_color(B_PANEL_TEXT_COLOR);
-	view->SetFontAndColor(&font, B_FONT_ALL, &color);
-	float inset = be_plain_font->Size();
-	view->SetInsets(inset, inset * 0.5f, inset, inset * 0.5f);
-	return view;
+	return new ParagraphView(text);
 }
 
 
@@ -961,7 +1038,8 @@ public:
 		fTitleView(NULL),
 		fAction(NULL),
 		fNavigation(NULL),
-		fMasterBar(NULL)
+		fMasterBar(NULL),
+		fMaster(NULL)
 	{
 		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 		SetFlags(Flags() | B_FRAME_EVENTS);
@@ -1061,8 +1139,12 @@ public:
 	{
 		BGroupView::FrameResized(width, height);
 		// not while the window lays itself out
-		if (IsPhoneWidth(width) != fPhone && Looper() != NULL)
+		if ((IsPhoneWidth(width) != fPhone
+				|| (fMaster != NULL && _MasterWidth(width)
+					!= fMaster->ExplicitMinSize().width))
+			&& Looper() != NULL) {
 			Looper()->PostMessage(kMsgLayout, this);
+		}
 	}
 
 	virtual void MessageReceived(BMessage* message)
@@ -1082,9 +1164,20 @@ public:
 				Refresh();
 				break;
 			case kMsgLayout:
-				if (IsPhoneWidth(Bounds().Width()) != fPhone)
+			{
+				float width = Bounds().Width();
+				if (IsPhoneWidth(width) != fPhone)
 					_Build(!fPhone);
+				else if (fMaster != NULL) {
+					// a window made at its desktop size, then resized
+					float masterWidth = _MasterWidth(width);
+					fMaster->SetExplicitMinSize(
+						BSize(masterWidth, B_SIZE_UNSET));
+					fMaster->SetExplicitMaxSize(
+						BSize(masterWidth, B_SIZE_UNLIMITED));
+				}
 				break;
+			}
 			default:
 				BGroupView::MessageReceived(message);
 		}
@@ -1096,6 +1189,11 @@ private:
 		FormPage* page;
 		int32 section;	// the root page's row that opened it, or -1
 	};
+
+	static float _MasterWidth(float total)
+	{
+		return fmaxf(TargetSize() * 6.5f, floorf(total * 0.34f));
+	}
 
 	FormPage* _Make(Factory factory)
 	{
@@ -1126,6 +1224,7 @@ private:
 		fAction = NULL;
 		fNavigation = NULL;
 		fMasterBar = NULL;
+		fMaster = NULL;
 		for (size_t i = 0; i < fStack.size(); i++)
 			fStack[i].page = NULL;
 	}
@@ -1171,7 +1270,8 @@ private:
 			master->GroupLayout()->AddView(fRootPage);
 			float total = Window() != NULL ? Window()->Bounds().Width()
 				: Bounds().Width();
-			float width = fmaxf(TargetSize() * 6, floorf(total * 0.36f));
+			float width = _MasterWidth(total);
+			fMaster = master;
 			master->SetExplicitMinSize(BSize(width, B_SIZE_UNSET));
 			master->SetExplicitMaxSize(BSize(width, B_SIZE_UNLIMITED));
 
@@ -1253,6 +1353,7 @@ private:
 	MetalButton* fAction;
 	NavigationView* fNavigation;
 	MetalBar* fMasterBar;
+	BView* fMaster;
 };
 
 
@@ -1393,11 +1494,14 @@ AddMirrorRadios(FormPage* page, std::vector<BRadioButton*> radios)
 }
 
 
-//! Invokes a menu item as a click on it would (BMenuItem::Invoke is
-//! protected; it is public as the BInvoker's).
+//! Invokes a menu item as a click on it would: marked first in a radio
+//! mode menu (BMenuItem::Invoke is protected; it is public as the
+//! BInvoker's).
 inline void
 InvokeItem(BMenuItem* item)
 {
+	if (item->Menu() != NULL && item->Menu()->IsRadioMode())
+		item->SetMarked(true);
 	static_cast<BInvoker*>(item)->Invoke();
 }
 
@@ -1554,6 +1658,14 @@ public:
 			| B_NOT_H_RESIZABLE | B_NOT_V_RESIZABLE
 			| B_AUTO_UPDATE_SIZE_LIMITS));
 		window->SetSizeLimits(0, 32768, 0, 32768);
+
+		// a hidden desktop text field would keep the shell keyboard up
+		BView* focus = window->CurrentFocus();
+		BView* parent = focus;
+		while (parent != NULL && parent != mobile)
+			parent = parent->Parent();
+		if (focus != NULL && parent == NULL)
+			focus->MakeFocus(false);
 	}
 
 	void Leave()
