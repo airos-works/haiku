@@ -4,6 +4,7 @@
 #ifndef _MOBILE_KIT_H
 #define _MOBILE_KIT_H
 
+#include <AppDefs.h>
 #include <Bitmap.h>
 #include <Button.h>
 #include <CardLayout.h>
@@ -45,7 +46,9 @@
 // 3: per-window skins, browser and list glyphs, plain bar buttons with a count,
 //    bar progress, TableView, CardGrid, TabBar, TitleView, Toast and a
 //    share-sheet look for ActionSheet (activities, destructive actions).
-#define B_MOBILE_KIT_VERSION 3
+// 4: direct touch (SetDirectTouch): a finger draws on a canvas instead of
+//    scrolling it.
+#define B_MOBILE_KIT_VERSION 4
 
 
 namespace BMobileKit {
@@ -117,6 +120,288 @@ PrepareWindow(BWindow* window, ChangeView change, bool filePanel = false)
 	window->SetLook(B_NO_BORDER_WINDOW_LOOK);
 	window->MoveTo(area.LeftTop());
 	window->ResizeTo(area.Width(), area.Height());
+}
+
+
+namespace Detail {
+
+// What SetDirectTouch() tells the shell: "window" (BMessenger), "id"
+// (int64, which of the window's views), "rect" (BRect, screen coordinates;
+// invalid: none) and "direct" (bool).
+const uint32 kDirectTouchMessage = 'mVdt';
+// The filter to itself, once the window has laid out what moved.
+const uint32 kDirectTouchRefresh = 'mVdr';
+
+
+// Keeps the shell told where in a window a finger is a mouse: the screen
+// rectangles of the views SetDirectTouch() was given, as the window moves,
+// resizes, lays out, hides and shows them. A shell that starts later hears
+// of them when it adopts the window (B_MOBILE_VIEW_CHANGED). Without a
+// shell it sends nothing and costs a port check per update.
+class DirectTouchFilter : public BMessageFilter {
+public:
+	DirectTouchFilter()
+		:
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE),
+		fPending(false),
+		fForce(false)
+	{
+	}
+
+	static DirectTouchFilter* For(BWindow* window);
+
+	virtual filter_result Filter(BMessage* message, BHandler** target)
+	{
+		switch (message->what) {
+			case B_MOBILE_VIEW_CHANGED:
+				// a shell that adopts the window: tell it all
+				fShell = BMessenger("application/x-vnd.airOS-MobileShell");
+				fForce = true;
+				_Schedule();
+				break;
+
+			case B_WINDOW_MOVED:
+			case B_WINDOW_RESIZED:
+			case B_VIEW_MOVED:
+			case B_VIEW_RESIZED:
+			case B_SCREEN_CHANGED:
+			case B_WORKSPACE_ACTIVATED:
+			case _UPDATE_:
+				_Schedule();
+				break;
+		}
+		return B_DISPATCH_MESSAGE;
+	}
+
+	// The window has handled what moved: kDirectTouchRefresh.
+	void Refreshed()
+	{
+		fPending = false;
+		Refresh(fForce);
+		fForce = false;
+	}
+
+	// view NULL: the whole window. area in the view's coordinates; whole:
+	// the view's bounds, whatever they become.
+	void Set(BView* view, BRect area, bool whole, bool direct)
+	{
+		size_t index = 0;
+		while (index < fEntries.size() && fEntries[index].view != view)
+			index++;
+		if (!direct) {
+			if (index < fEntries.size()) {
+				if (fEntries[index].told)
+					_Send(fEntries[index].view, BRect());
+				fEntries.erase(fEntries.begin() + index);
+			}
+			return;
+		}
+		if (index == fEntries.size()) {
+			Entry entry = { view, area, whole, BRect(), false };
+			fEntries.push_back(entry);
+		}
+		fEntries[index].area = area;
+		fEntries[index].whole = whole;
+		if (view != NULL && (view->Flags() & B_FRAME_EVENTS) == 0)
+			view->SetFlags(view->Flags() | B_FRAME_EVENTS);
+		if (!fShell.IsValid())
+			fShell = BMessenger("application/x-vnd.airOS-MobileShell");
+		Refresh(false);
+	}
+
+	// Tells the shell what changed (everything with force).
+	void Refresh(bool force)
+	{
+		BWindow* window = _Window();
+		if (window == NULL || !fShell.IsValid())
+			return;
+		for (size_t i = 0; i < fEntries.size();) {
+			Entry& entry = fEntries[i];
+			if (entry.view != NULL && !_Contains(window, entry.view)) {
+				// gone without a word: the pointer is not touched
+				if (entry.told)
+					_Send(entry.view, BRect());
+				fEntries.erase(fEntries.begin() + i);
+				continue;
+			}
+			BRect rect = _ScreenRect(window, entry);
+			if (force || !entry.told || rect != entry.sent) {
+				entry.told = _Send(entry.view, rect);
+				entry.sent = rect;
+			}
+			i++;
+		}
+	}
+
+private:
+	struct Entry {
+		BView*	view;
+		BRect	area;
+		bool	whole;
+		BRect	sent;	// screen; invalid: none
+		bool	told;	// the shell has sent
+	};
+
+	BWindow* _Window() const
+	{
+		// only ever added to windows
+		return static_cast<BWindow*>(Looper());
+	}
+
+	// After the message: the window lays out while it handles it.
+	void _Schedule()
+	{
+		if (fPending || fEntries.empty() || !fShell.IsValid())
+			return;
+		fPending = Looper()->PostMessage(kDirectTouchRefresh) == B_OK;
+	}
+
+	static bool _Contains(BWindow* window, BView* view)
+	{
+		for (int32 i = 0; i < window->CountChildren(); i++) {
+			if (_Contains(window->ChildAt(i), view))
+				return true;
+		}
+		return false;
+	}
+
+	static bool _Contains(BView* parent, BView* view)
+	{
+		for (BView* child = parent; child != NULL;
+				child = child->NextSibling()) {
+			if (child == view || _Contains(child->ChildAt(0), view))
+				return true;
+		}
+		return false;
+	}
+
+	static BRect _ScreenRect(BWindow* window, const Entry& entry)
+	{
+		if (window->IsHidden())
+			return BRect();
+		BRect frame = window->Frame();
+		if (entry.view == NULL)
+			return frame;
+		BView* view = entry.view;
+		if (view->IsHidden())
+			return BRect();
+		BRect rect = entry.whole ? view->Bounds() : entry.area & view->Bounds();
+		if (!rect.IsValid())
+			return BRect();
+		rect = view->ConvertToScreen(rect);
+		// what the parents show of it
+		for (BView* parent = view->Parent(); parent != NULL;
+				parent = parent->Parent()) {
+			rect = rect & parent->ConvertToScreen(parent->Bounds());
+		}
+		rect = rect & frame;
+		return rect.IsValid() ? rect : BRect();
+	}
+
+	bool _Send(BView* view, BRect rect)
+	{
+		BMessage message(kDirectTouchMessage);
+		message.AddMessenger("window", BMessenger(Looper()));
+		message.AddInt64("id", (int64)(addr_t)view);
+		message.AddRect("rect", rect);
+		message.AddBool("direct", rect.IsValid());
+		// never waits on a busy shell; what failed goes again next time
+		return fShell.SendMessage(&message, (BHandler*)NULL, 0) == B_OK;
+	}
+
+	std::vector<Entry>	fEntries;
+	BMessenger			fShell;
+	bool				fPending;
+	bool				fForce;
+};
+
+
+// Takes the filter's kDirectTouchRefresh, and is how the window's filter is
+// found again (by its command: no RTTI needed).
+class DirectTouchRefreshFilter : public BMessageFilter {
+public:
+	DirectTouchRefreshFilter(DirectTouchFilter* filter)
+		:
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, kDirectTouchRefresh),
+		fFilter(filter)
+	{
+	}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target)
+	{
+		fFilter->Refreshed();
+		return B_SKIP_MESSAGE;
+	}
+
+	DirectTouchFilter* fFilter;
+};
+
+
+inline DirectTouchFilter*
+DirectTouchFilter::For(BWindow* window)
+{
+	BList* filters = window->CommonFilterList();
+	for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+		BMessageFilter* filter = (BMessageFilter*)filters->ItemAt(i);
+		if (!filter->FiltersAnyCommand()
+			&& filter->Command() == kDirectTouchRefresh) {
+			return static_cast<DirectTouchRefreshFilter*>(filter)->fFilter;
+		}
+	}
+	DirectTouchFilter* filter = new DirectTouchFilter;
+	window->AddCommonFilter(filter);
+	window->AddCommonFilter(new DirectTouchRefreshFilter(filter));
+	return filter;
+}
+
+} // namespace Detail
+
+
+// Direct touch: under the shell a finger that moves scrolls, and one held
+// still selects. On a canvas it should draw instead. A finger that comes
+// down inside a view given here is a mouse: the view gets MouseDown() where
+// the finger lands, MouseMoved() as it moves (no scrolling, no locking to
+// one axis) and MouseUp() where it lifts; a finger held still stays pressed
+// (no selection, no edit menu). A tap is a click. Elsewhere in the window
+// fingers scroll as before. The rectangle follows the view as it moves,
+// resizes, hides and shows. Call with the window locked and the view
+// attached; switch it off again before the view goes (a view that is
+// removed or deleted is noticed at the window's next update).
+// Without a shell, or with one older than this (version 4), nothing changes:
+// keep the canvas usable with touch scrolling as well.
+inline status_t
+SetDirectTouch(BView* view, bool direct = true)
+{
+	if (view == NULL || view->Window() == NULL)
+		return B_BAD_VALUE;
+	Detail::DirectTouchFilter::For(view->Window())->Set(view, BRect(), true,
+		direct);
+	return B_OK;
+}
+
+
+// Only \a area of the view (in its coordinates), for a view that draws
+// panels and a canvas itself (a GPU surface showing a whole application).
+// Call it again when the area changes; an invalid area switches it off.
+inline status_t
+SetDirectTouch(BView* view, BRect area)
+{
+	if (view == NULL || view->Window() == NULL)
+		return B_BAD_VALUE;
+	Detail::DirectTouchFilter::For(view->Window())->Set(view, area, false,
+		area.IsValid());
+	return B_OK;
+}
+
+
+// The whole window (with it locked).
+inline status_t
+SetDirectTouch(BWindow* window, bool direct = true)
+{
+	if (window == NULL)
+		return B_BAD_VALUE;
+	Detail::DirectTouchFilter::For(window)->Set(NULL, BRect(), true, direct);
+	return B_OK;
 }
 
 
