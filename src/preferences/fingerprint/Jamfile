@@ -1,0 +1,16 @@
+SubDir HAIKU_TOP src preferences fingerprint ;
+
+UsePrivateHeaders shared ;
+
+# the fingerprint glyph, as the server's window draws it
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src servers fingerprint ] ;
+SubDirHdrs $(HAIKU_TOP) src servers fingerprint ;
+
+Application Fingerprint :
+	FingerprintPreferences.cpp
+	FingerprintView.cpp
+	: be localestub [ TargetLibstdc++ ]
+	: Fingerprint.rdef
+;
+
+DoCatalogs Fingerprint : x-vnd.Haiku-Fingerprint : FingerprintPreferences.cpp ;

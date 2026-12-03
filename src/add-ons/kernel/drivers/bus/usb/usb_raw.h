@@ -38,6 +38,11 @@ typedef enum {
 	B_USB_RAW_COMMAND_INTERRUPT_TRANSFER,
 	B_USB_RAW_COMMAND_BULK_TRANSFER,
 	B_USB_RAW_COMMAND_ISOCHRONOUS_TRANSFER,
+	// Bulk and interrupt transfers that give up after transfer_etc.timeout:
+	// the transfer is then cancelled and its status is
+	// B_USB_RAW_STATUS_TIMEOUT. An older driver answers B_DEV_INVALID_IOCTL.
+	B_USB_RAW_COMMAND_INTERRUPT_TRANSFER_ETC,
+	B_USB_RAW_COMMAND_BULK_TRANSFER_ETC,
 
 	// A continuous isochronous IN stream: the driver keeps several transfers
 	// queued at all times and collects what arrives, so that no service
@@ -194,6 +199,16 @@ typedef union {
 		void							*data;
 		size_t							length;
 	} transfer;
+
+	struct {
+		// begins as "transfer" does
+		status_t						status;
+		uint32							interface;
+		uint32							endpoint;
+		void							*data;
+		size_t							length;
+		bigtime_t						timeout;
+	} transfer_etc;
 
 	struct {
 		status_t						status;

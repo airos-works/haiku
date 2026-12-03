@@ -196,6 +196,66 @@ BUSBEndpoint::BulkTransfer(void *data, size_t length) const
 }
 
 
+static ssize_t
+timed_transfer(int rawFD, uint32 op, uint32 interface, uint32 endpoint,
+	void *data, size_t length, bigtime_t timeout)
+{
+	if (length > 0 && data == NULL)
+		return B_BAD_VALUE;
+
+	usb_raw_command command;
+	command.transfer_etc.interface = interface;
+	command.transfer_etc.endpoint = endpoint;
+	command.transfer_etc.data = data;
+	command.transfer_etc.length = length;
+	command.transfer_etc.timeout = timeout;
+
+	if (ioctl(rawFD, op, &command, sizeof(command)) != 0) {
+		if (errno == B_DEV_INVALID_IOCTL)
+			return B_NOT_SUPPORTED;
+		return errno < 0 ? errno : B_ERROR;
+	}
+
+	switch (command.transfer_etc.status) {
+		case B_USB_RAW_STATUS_SUCCESS:
+			return command.transfer_etc.length;
+		case B_USB_RAW_STATUS_TIMEOUT:
+			return B_TIMED_OUT;
+		case B_USB_RAW_STATUS_ABORTED:
+			return B_CANCELED;
+		case B_USB_RAW_STATUS_STALLED:
+			return B_DEV_STALLED;
+		case B_USB_RAW_STATUS_CRC_ERROR:
+			return B_DEV_CRC_ERROR;
+		case B_USB_RAW_STATUS_NO_MEMORY:
+			return B_NO_MEMORY;
+		case B_USB_RAW_STATUS_INVALID_CONFIGURATION:
+		case B_USB_RAW_STATUS_INVALID_INTERFACE:
+		case B_USB_RAW_STATUS_INVALID_ENDPOINT:
+			return B_BAD_VALUE;
+		default:
+			return B_ERROR;
+	}
+}
+
+
+ssize_t
+BUSBEndpoint::InterruptTransfer(void *data, size_t length,
+	bigtime_t timeout) const
+{
+	return timed_transfer(fRawFD, B_USB_RAW_COMMAND_INTERRUPT_TRANSFER_ETC,
+		fInterface->Index(), fIndex, data, length, timeout);
+}
+
+
+ssize_t
+BUSBEndpoint::BulkTransfer(void *data, size_t length, bigtime_t timeout) const
+{
+	return timed_transfer(fRawFD, B_USB_RAW_COMMAND_BULK_TRANSFER_ETC,
+		fInterface->Index(), fIndex, data, length, timeout);
+}
+
+
 ssize_t
 BUSBEndpoint::IsochronousTransfer(void *data, size_t length,
 	usb_iso_packet_descriptor *packetDescriptors, uint32 packetCount) const

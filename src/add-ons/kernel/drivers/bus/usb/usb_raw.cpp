@@ -386,12 +386,23 @@ usb_raw_callback(void *cookie, status_t status, void *data, size_t actualLength)
 	given up then (no more ioctls), and the caller must leave everything the
 	transfer uses allocated: a leak, but the thread and with it its team can
 	end, and the device lock is not held for good.
+
+	A transfer that has not completed after \a timeout is cancelled the same
+	way, and \a _timedOut is set; the callback may still report it complete
+	if it finished while it was being cancelled.
 */
 static bool
-usb_raw_wait_for_transfer(raw_device *device, usb_pipe pipe)
+usb_raw_wait_for_transfer(raw_device *device, usb_pipe pipe,
+	bigtime_t timeout = B_INFINITE_TIMEOUT, bool *_timedOut = NULL)
 {
-	if (acquire_sem_etc(device->notify, 1, B_KILL_CAN_INTERRUPT, 0) == B_OK)
+	uint32 flags = B_KILL_CAN_INTERRUPT;
+	if (timeout != B_INFINITE_TIMEOUT)
+		flags |= B_RELATIVE_TIMEOUT;
+	status_t status = acquire_sem_etc(device->notify, 1, flags, timeout);
+	if (status == B_OK)
 		return true;
+	if (_timedOut != NULL && (status == B_TIMED_OUT || status == B_WOULD_BLOCK))
+		*_timedOut = true;
 
 	bigtime_t start = system_time();
 	do {
@@ -1309,9 +1320,23 @@ usb_raw_do_command(raw_device *device, uint32 op, void *buffer, size_t length)
 		case B_USB_RAW_COMMAND_INTERRUPT_TRANSFER:
 		case B_USB_RAW_COMMAND_BULK_TRANSFER:
 		case B_USB_RAW_COMMAND_ISOCHRONOUS_TRANSFER:
+		case B_USB_RAW_COMMAND_INTERRUPT_TRANSFER_ETC:
+		case B_USB_RAW_COMMAND_BULK_TRANSFER_ETC:
 		{
 			if (length < sizeof(command.transfer))
 				return B_BUFFER_OVERFLOW;
+
+			bigtime_t timeout = B_INFINITE_TIMEOUT;
+			if (op == B_USB_RAW_COMMAND_INTERRUPT_TRANSFER_ETC
+				|| op == B_USB_RAW_COMMAND_BULK_TRANSFER_ETC) {
+				if (length < sizeof(command.transfer_etc))
+					return B_BUFFER_OVERFLOW;
+				if (command.transfer_etc.timeout >= 0)
+					timeout = command.transfer_etc.timeout;
+				op = op == B_USB_RAW_COMMAND_INTERRUPT_TRANSFER_ETC
+					? B_USB_RAW_COMMAND_INTERRUPT_TRANSFER
+					: B_USB_RAW_COMMAND_BULK_TRANSFER;
+			}
 
 			status = B_OK;
 			const usb_configuration_info *configurationInfo =
@@ -1416,7 +1441,9 @@ usb_raw_do_command(raw_device *device, uint32 op, void *buffer, size_t length)
 				break;
 			}
 
-			if (!usb_raw_wait_for_transfer(device, endpointInfo->handle)) {
+			bool timedOut = false;
+			if (!usb_raw_wait_for_transfer(device, endpointInfo->handle,
+					timeout, &timedOut)) {
 				descriptorsDeleter.Detach();
 				dataDeleter.Detach();
 				return B_DEV_NOT_READY;
@@ -1425,6 +1452,8 @@ usb_raw_do_command(raw_device *device, uint32 op, void *buffer, size_t length)
 			status = B_OK;
 			command.transfer.status = device->status;
 			command.transfer.length = device->actual_length;
+			if (timedOut && device->status == B_USB_RAW_STATUS_ABORTED)
+				command.transfer.status = B_USB_RAW_STATUS_TIMEOUT;
 			deviceLocker.Unlock();
 
 			if (command.transfer.status == B_OK)

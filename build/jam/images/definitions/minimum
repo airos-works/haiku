@@ -32,6 +32,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	filepanel
 	finddir
 	findpaths
+	fingerprint
 	fortune
 	fstrim
 	ftpd
@@ -189,6 +190,7 @@ SYSTEM_PREFERENCES = [ FFilterByBuildFeatures
 	CloudStorage
 	<preference>Deskbar
 	FileTypes
+	Fingerprint
 	Input
 	Keymap
 	Locale
@@ -249,6 +251,7 @@ SYSTEM_SERVERS = [ FFilterByBuildFeatures
 	cloud_storage_server
 	debug_server
 	dns_resolver_server
+	fingerprint_server
 	input_server
 	keystore_server
 	launch_daemon
