@@ -570,11 +570,11 @@ public:
 			B_TRANSLATE("Password:"), "",
 			new BMessage(kMsgMobilePasswordJoin)));
 		fPassword->TextView()->HideTyping(true);
-		fShow = form->AddControl(new BCheckBox("show",
+		fShow = form->AddSwitch("show",
 			B_TRANSLATE("Show password"),
-			new BMessage(kMsgMobileShowPassword)));
-		fRemember = form->AddControl(new BCheckBox("remember",
-			B_TRANSLATE("Remember this network"), NULL));
+			new BMessage(kMsgMobileShowPassword));
+		fRemember = form->AddSwitch("remember",
+			B_TRANSLATE("Remember this network"), NULL);
 		fRemember->SetValue(fWindow->fRememberCheck->Value());
 		form->AddSpace();
 		fError = form->AddText("", true);
@@ -637,8 +637,8 @@ private:
 	WiFiWindow*		fWindow;
 	BStringView*	fLabel;
 	BTextControl*	fPassword;
-	BCheckBox*		fShow;
-	BCheckBox*		fRemember;
+	MobileFormSwitch*	fShow;
+	MobileFormSwitch*	fRemember;
 	BStringView*	fError;
 };
 
@@ -684,11 +684,11 @@ public:
 		fPassword->TextView()->HideTyping(true);
 		fPassword->SetModificationMessage(
 			new BMessage(kMsgMobileOtherChanged));
-		fShow = form->AddControl(new BCheckBox("show",
+		fShow = form->AddSwitch("show",
 			B_TRANSLATE("Show password"),
-			new BMessage(kMsgMobileShowPassword)));
-		fRemember = form->AddControl(new BCheckBox("remember",
-			B_TRANSLATE("Remember this network"), NULL));
+			new BMessage(kMsgMobileShowPassword));
+		fRemember = form->AddSwitch("remember",
+			B_TRANSLATE("Remember this network"), NULL);
 		fRemember->SetValue(B_CONTROL_ON);
 	}
 
@@ -785,8 +785,8 @@ private:
 	BTextControl*				fName;
 	mk::SegmentedControl*		fSecurity;
 	BTextControl*				fPassword;
-	BCheckBox*					fShow;
-	BCheckBox*					fRemember;
+	MobileFormSwitch*			fShow;
+	MobileFormSwitch*			fRemember;
 };
 
 
@@ -799,6 +799,8 @@ WiFiWindow::SetMobileView(bool mobile)
 	fMobile->Set(mobile, [this]() {
 		fMobileView = new MobileSettingsView(BMessage(kPageRoot),
 			[this](const BMessage& key) { return _MakeMobilePage(key); });
+		// One page is the panel: no master and detail columns
+		fMobileView->SetSplit(false);
 		return fMobileView;
 	});
 	if (mobile && !fPromptBox->IsHidden(fPromptBox))
