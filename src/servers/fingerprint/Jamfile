@@ -1,0 +1,22 @@
+SubDir HAIKU_TOP src servers fingerprint ;
+
+UsePrivateHeaders app shared ;
+
+Application fingerprint_server :
+	FingerprintDevice.cpp
+	FingerprintServer.cpp
+	FingerprintView.cpp
+	PrintGallery.cpp
+	Reader.cpp
+	SynapticsDevice.cpp
+	VerifyWindow.cpp
+	: be device localestub [ TargetLibstdc++ ]
+	: fingerprint_server.rdef
+;
+
+DoCatalogs fingerprint_server :
+	x-vnd.Haiku-fingerprint_server
+	:
+	FingerprintServer.cpp
+	VerifyWindow.cpp
+;

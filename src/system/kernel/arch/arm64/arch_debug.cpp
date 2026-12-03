@@ -373,6 +373,38 @@ arch_debug_save_registers(struct arch_debug_registers* registers)
 bool
 arch_debug_walk_stack(Thread* thread, bool (*callback)(void*, addr_t), void* context)
 {
+	// The kernel frames only, through the frame records (x29, x30), each of
+	// which has to lie in the thread's kernel stack: a thread that is not
+	// running cannot change them, and nothing outside its stack is read.
+	// Another CPU's running thread is not walked.
+	addr_t fp;
+	if (thread == thread_get_current_thread())
+		fp = arm64_get_fp();
+	else if (thread->state == B_THREAD_RUNNING)
+		return false;
+	else {
+		// where the context switch left it (x29 and x30 follow x19 to x28)
+		if (callback(context, thread->arch_info.regs[11]))
+			return true;
+		fp = thread->arch_info.regs[10];
+	}
+
+	addr_t base = thread->kernel_stack_base
+		+ KERNEL_STACK_GUARD_PAGES * B_PAGE_SIZE;
+	addr_t top = thread->kernel_stack_top;
+	for (int32 i = 0; i < 64; i++) {
+		if (fp < base || fp > top - 2 * sizeof(addr_t) || (fp & 7) != 0)
+			break;
+		addr_t next = ((addr_t*)fp)[0];
+		addr_t ip = ((addr_t*)fp)[1];
+		if (ip == 0 || !IS_KERNEL_ADDRESS(ip))
+			break;
+		if (callback(context, ip))
+			return true;
+		if (next <= fp)
+			break;
+		fp = next;
+	}
 	return false;
 }
 
