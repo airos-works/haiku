@@ -135,6 +135,14 @@ no times, no paths or ids of the computer, no sync state), or every computer
 would see a change. Import merges: what is new comes in, and an account is
 removed only when it went away on another computer.
 
+The server asks for an export when one of `files` changed, or once when a
+`present` file appears (Mail lists its database there, and a small file it
+touches when its accounts change in `files`). It never starts an application
+none of whose files are on the computer just to export: there is nothing to
+export. An import on a new computer does start it. When the merged result
+differs from what came (an account added here as well), it goes out with a
+pass a few seconds later. **Sync now** asks every application again.
+
 ### Limits
 
 - An item is at most 20000 files and 256 MiB.
