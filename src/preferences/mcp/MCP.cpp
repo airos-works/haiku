@@ -123,6 +123,8 @@ public:
 				[this](const BMessage&) -> MobilePage* {
 					return new MCPMobilePage(this);
 				});
+			// One page is the panel: no master and detail columns
+			fMobileView->SetSplit(false);
 			return fMobileView;
 		});
 	}
