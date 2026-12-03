@@ -49,6 +49,7 @@
 #include <TextView.h>
 
 #include <MailPrivate.h>
+#include <MobileKit.h>
 
 #include "AutoConfigWindow.h"
 
@@ -206,7 +207,9 @@ ConfigWindow::ConfigWindow()
 		B_TITLED_WINDOW,
 		B_ASYNCHRONOUS_CONTROLS | B_NOT_ZOOMABLE | B_AUTO_UPDATE_SIZE_LIMITS),
 	fLastSelectedAccount(NULL),
-	fSaveSettings(false)
+	fSaveSettings(false),
+	fMobile(NULL),
+	fMobileView(NULL)
 {
 	BTabView* tabView = new BTabView("tab", B_WIDTH_FROM_WIDEST);
 	tabView->SetBorder(B_NO_BORDER);
@@ -320,7 +323,8 @@ ConfigWindow::ConfigWindow()
 	BButton* revertButton = new BButton("revert", B_TRANSLATE("Revert"),
 		new BMessage(kMsgRevertSettings));
 
-	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+	BGroupView* desktop = new BGroupView(B_VERTICAL, 0);
+	BLayoutBuilder::Group<>(desktop)
 		.SetInsets(0, B_USE_DEFAULT_SPACING, 0, B_USE_WINDOW_SPACING)
 		.Add(tabView)
 		.Add(new BSeparatorView(B_HORIZONTAL))
@@ -330,6 +334,9 @@ ConfigWindow::ConfigWindow()
 			.Add(applyButton)
 			.SetInsets(B_USE_WINDOW_SPACING, B_USE_DEFAULT_SPACING,
 				B_USE_WINDOW_SPACING, 0);
+	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(desktop);
+	fEditMenuButton = editMenuButton;
 
 	_LoadSettings();
 
@@ -338,11 +345,19 @@ ConfigWindow::ConfigWindow()
 
 	ResizeToPreferred();
 	CenterOnScreen();
+
+	fMobile = new MobileWindowSwitch(this, desktop);
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		SetMobileView(mobile);
+	});
 }
 
 
 ConfigWindow::~ConfigWindow()
 {
+	fMobileView = NULL;
+	delete fMobile;
+	fMobile = NULL;
 	while (fAccounts.CountItems() > 0)
 		_RemoveAccount(fAccounts.ItemAt(0));
 	for (int32 i = 0; i < fToDeleteAccounts.CountItems(); i++)
@@ -528,6 +543,9 @@ ConfigWindow::MessageReceived(BMessage *msg)
 	BRect frame;
 
 	AutoConfigWindow *autoConfigWindow = NULL;
+	if (_MobileMessageReceived(msg))
+		return;
+
 	switch (msg->what) {
 		case B_COLORS_UPDATED:
 		{
@@ -678,6 +696,7 @@ ConfigWindow::AddAccount()
 		return NULL;
 	fAccounts.AddItem(account);
 	_AddAccountToView(account);
+	_RefreshMobile();
 	return account;
 }
 
@@ -697,6 +716,7 @@ ConfigWindow::AccountUpdated(BMailAccountSettings* account)
 			}
 		}
 	}
+	_RefreshMobile();
 }
 
 
@@ -767,6 +787,7 @@ ConfigWindow::_RevertToLastSettings()
 
 	fAccounts.MakeEmpty();
 	_LoadAccounts();
+	_MobileAccountsChanged();
 }
 
 
@@ -803,6 +824,7 @@ ConfigWindow::_RemoveAccount(BMailAccountSettings* account)
 	_RemoveAccountFromListView(account);
 	fAccounts.RemoveItem(account);
 	fToDeleteAccounts.AddItem(account);
+	_MobileAccountsChanged();
 }
 
 

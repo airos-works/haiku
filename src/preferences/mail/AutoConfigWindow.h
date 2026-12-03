@@ -17,6 +17,8 @@
 #include "AutoConfigView.h"
 #include "ConfigWindow.h"
 
+#include <MobileSettingsView.h>
+
 
 // message constants
 const int32	kBackMsg = '?bac';
@@ -37,6 +39,7 @@ private:
 
 			BMailAccountSettings*
 								GenerateBasicAccount();
+			void				_SetMobile(bool mobile);
 
 			BView*				fContainerView;
 			ConfigWindow*		fParentWindow;
@@ -46,12 +49,15 @@ private:
 			ServerSettingsView*	fServerView;
 			BButton*			fBackButton;
 			BButton*			fNextButton;
+			BButton*			fCancelButton;
 
 			bool				fMainConfigState;
 			bool				fServerConfigState;
 			bool				fAutoConfigServer;
 
 			AutoConfig			fAutoConfig;
+
+			MobileDialogFitter	fFitter;
 };
 
 
