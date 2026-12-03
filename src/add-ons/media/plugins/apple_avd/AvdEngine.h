@@ -92,6 +92,20 @@ public:
 			uint32				LastStatus() const { return fLastStatus; }
 			const char*			LastError() const { return fError; }
 
+#ifdef AVD_TEST_HOOKS
+			/*!	avd_decode's isolation test (-I): called with a picture's
+				words just before they go to the device; it may change
+				them. Not in the Media Kit add-on. */
+			typedef void		(*TestHook)(AvdEngine& engine,
+									AvdFrame& current,
+									std::vector<uint32>& words, void* cookie);
+			void				SetTestHook(TestHook hook, void* cookie)
+									{ fTestHook = hook; fTestCookie = cookie; }
+			const AvdBuffer&	SliceBuffer() const { return fSlices; }
+			size_t				SliceUsed() const { return fSliceUsed; }
+			AvdDevice&			Device() { return fDevice; }
+#endif
+
 private:
 			void				_Push(uint32 word) { fWords.push_back(word); }
 			void				_PushScaling(const H264Pps& pps);
@@ -121,6 +135,10 @@ private:
 			int32				fSliceCount;
 			uint32				fLastStatus;
 			char				fError[96];
+#ifdef AVD_TEST_HOOKS
+			TestHook			fTestHook;
+			void*				fTestCookie;
+#endif
 };
 
 

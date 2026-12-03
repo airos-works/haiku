@@ -97,6 +97,10 @@ AvdEngine::AvdEngine(AvdDevice& device)
 	fDpbCount(0),
 	fSliceCount(0),
 	fLastStatus(0)
+#ifdef AVD_TEST_HOOKS
+	, fTestHook(NULL),
+	fTestCookie(NULL)
+#endif
 {
 	memset(fReferenceOffsets, 0, sizeof(fReferenceOffsets));
 	memset(fTileOffsets, 0, sizeof(fTileOffsets));
@@ -576,6 +580,10 @@ AvdEngine::EndH264Picture(AvdFrame& current)
 		return B_BAD_DATA;
 	}
 	_Push(OP_EXEC | EXEC_END);
+#ifdef AVD_TEST_HOOKS
+	if (fTestHook != NULL)
+		fTestHook(*this, current, fWords, fTestCookie);
+#endif
 	fDevice.SyncForDevice(fSlices, 0, round_up(fSliceUsed + 64, 64));
 	status_t status = fDevice.Decode(APPLE_AVD_PIPE_H264, fWords.data(),
 		(uint32)fWords.size(), fLastStatus);

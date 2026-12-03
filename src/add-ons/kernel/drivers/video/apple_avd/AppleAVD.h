@@ -59,13 +59,26 @@ private:
 				uint32			client;
 			};
 
+			/*!	A file descriptor: an address space of its own in the
+				DART (its buffers and its instruction FIFO, nothing else),
+				selected for its pictures only. */
+			struct Client {
+				uint32			id;		// 0: a free slot
+				uint32			space;
+				agx::AgxMemory*	fifo;
+				uint32			fifo_address;
+			};
+
 			status_t			_PowerUp();
 			void				_PowerDown();
-			status_t			_MapAll();
 			status_t			_Reset(const char* why);
+			Client*				_Client(uint32 id);
+			status_t			_SelectSpace(const Client& client);
 			void				_Tunables();
 			void				_FreeBuffers(uint32 client);
 			Buffer*				_Buffer(uint32 client, uint32 index);
+			status_t			_WaitQueue(uint32 vp, bigtime_t deadline,
+									uint32* _room, uint32* _status);
 			status_t			_WaitStatus(uint32 mask, uint32 value,
 									bigtime_t deadline, uint32* _status);
 
@@ -87,12 +100,12 @@ private:
 			uint32				fCacheLine;
 
 			Buffer				fBuffers[APPLE_AVD_MAX_BUFFERS];
-			agx::AgxMemory*		fFifo;
-			uint32				fFifoAddress;
+			Client				fClientSlots[APPLE_AVD_MAX_CLIENTS];
 
 			uint32				fDecodes;
 			uint32				fTimeouts;
 			uint32				fResets;
+			uint32				fQueueWaits;
 			bigtime_t			fBusyTime;
 };
 
