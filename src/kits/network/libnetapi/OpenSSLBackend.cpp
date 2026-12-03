@@ -331,7 +331,7 @@ OpenSSLBackend::Socket::_CreateContext()
 	// Use TLS-only version negotiation and require at least TLS 1.2. TLS 1.0
 	// and 1.1 are obsolete and must not be enabled merely because the runtime
 	// OpenSSL defaults still allow them.
-	sContext = SSL_CTX_new(TLS_client_method());
+	sContext = SSL_CTX_new(TLS_method());
 	if (sContext == NULL)
 		return;
 
