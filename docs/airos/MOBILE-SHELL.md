@@ -49,7 +49,10 @@ does not list itself among the running applications.
 Sizes follow the system's font size, so the shell scales with the rest of
 the system (`Theme.h`), and the layout follows the screen: more columns and
 the date beside the time on a wide screen, the phone-like arrangement on a
-tall one. It lays itself out again when the screen changes.
+tall one. It lays itself out again when the screen changes (a tablet
+turned): the panels, home screen and keyboard take the new size, the
+applications' windows are fitted again, and an open drawer, task switcher or
+edit menu is put away, as it shows the screen as it was.
 
 ## Taking the desktop over, and giving it back
 
@@ -62,7 +65,7 @@ When it starts it
 
 - hides the Deskbar's windows and Tracker's desktop window, and shows its own
   home screen in the desktop's place;
-- switches supporting applications to their touch layouts and fits their windows to the work area;
+- switches supporting applications to their touch layouts and fits their windows to the work area, including dialogs that were prepared for it (`PrepareWindow`) before the shell started;
 - minimizes desktop-only applications and keeps their cards in the switcher.
 
 The capability declaration, window callback and touch controls are described in [Mobile Kit](MOBILE-KIT.md).
@@ -72,7 +75,8 @@ frame, whether it was minimized). The notes are kept in memory and in
 `/tmp/mobile_shell_state` (`SavedState.cpp`), written whenever they change.
 
 When it is asked to quit (`B_QUIT_REQUESTED`, or `SIGTERM`) it puts every
-window back: look and frame as noted, the windows it minimized for the home
+window back: look and frame as noted (moved onto the screen, and made
+smaller where the application lets it, if the screen changed meanwhile), the windows it minimized for the home
 screen up again in their order, windows that were minimized before still
 minimized; then the Deskbar and the desktop reappear, and the notes are
 deleted.

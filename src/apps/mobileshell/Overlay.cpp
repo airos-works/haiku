@@ -55,7 +55,12 @@ OverlayView::AttachedToWindow()
 void
 OverlayView::FrameResized(float width, float height)
 {
+	// The screen changed under it: the picture of it is of another size.
+	delete fBackdrop;
+	fBackdrop = NULL;
 	_MakeBuffer();
+	if (!Window()->IsHidden())
+		Render();
 }
 
 
@@ -144,6 +149,17 @@ OverlayView::StartAnimation(bool opening)
 	BMessage tick(kMsgAnimate);
 	fAnimation = new BMessageRunner(BMessenger(this), &tick, 16000);
 	Render();
+}
+
+
+/*!	Closes the overlay at once, without sliding away. */
+void
+OverlayView::Dismiss()
+{
+	delete fAnimation;
+	fAnimation = NULL;
+	fProgress = 0;
+	AnimationDone(false);
 }
 
 

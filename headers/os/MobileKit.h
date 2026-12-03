@@ -56,6 +56,31 @@ namespace BMobileKit {
 const uint32 B_MOBILE_WINDOW_QUERY = 'mVwq';
 const uint32 B_MOBILE_VIEW_CHANGED = 'mVch'; // "mobile" (bool)
 
+namespace Detail {
+
+// Tells a shell that starts while the window is open (a dialog, which the
+// shell otherwise leaves alone) that the window was prepared, so that it
+// adopts the window as it would one that is opened later.
+class PreparedFilter : public BMessageFilter {
+public:
+	PreparedFilter()
+		:
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'mVpd')
+	{
+	}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target)
+	{
+		BMessage reply(B_REPLY);
+		reply.AddBool("prepared", true);
+		message->SendReply(&reply);
+		return B_SKIP_MESSAGE;
+	}
+};
+
+} // namespace Detail
+
+
 // In a primary window constructor, after building the desktop layout and
 // before Show(). The shell records that frame before the first mobile draw.
 // The system file panel supplies its own tablet UI regardless of its host.
@@ -63,6 +88,18 @@ template<class ChangeView>
 inline void
 PrepareWindow(BWindow* window, ChangeView change, bool filePanel = false)
 {
+	if (window->IsLocked()) {
+		bool known = false;
+		BList* filters = window->CommonFilterList();
+		for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+			BMessageFilter* filter = (BMessageFilter*)filters->ItemAt(i);
+			known = known || (!filter->FiltersAnyCommand()
+				&& filter->Command() == 'mVpd');
+		}
+		if (!known)
+			window->AddCommonFilter(new Detail::PreparedFilter);
+	}
+
 	BMessenger shell("application/x-vnd.airOS-MobileShell");
 	if (!shell.IsValid())
 		return;
@@ -4225,7 +4262,8 @@ enum ActionStyle {
 // (large glyph buttons with a caption), then a column of glossy buttons, then
 // Cancel. Each choice carries its original BMessage (including IDs or refs),
 // sent to the owner. Escape, Cancel or a tap above the sheet dismisses it.
-// A long sheet scrolls.
+// A long sheet scrolls. It stays on the bottom edge of its owner when the
+// owner's frame changes (the shell's keyboard going, the screen turning).
 class ActionSheet : public BWindow {
 public:
 	ActionSheet(BWindow* owner, const char* title)
@@ -4256,21 +4294,40 @@ public:
 		fSheet->Add(label, action, glyph, B_ACTION_DEFAULT, true);
 	}
 
+	virtual ~ActionSheet()
+	{
+		delete fFollow;
+	}
+
 	void Open()
 	{
-		float width = fArea.Width() + 1;
-		fSheet->ResizeTo(width - 1, 10);
-		float content = fSheet->ContentHeight(width);
-		float height = fminf(fArea.Height() * 0.85f, content);
-		ResizeTo(width - 1, height - 1);
-		fSheet->ResizeTo(width - 1, height - 1);
-		MoveTo(fArea.left, fArea.bottom - height + 1);
+		_Place();
 		fSheet->MakeFocus(true);
 		Show();
+		// The owner's frame changes under the sheet when the shell's
+		// keyboard comes or goes, or the screen turns: the sheet asks for it
+		// now and then and stays on its bottom edge.
+		BMessage follow('mVaf');
+		fFollow = new BMessageRunner(BMessenger(this), &follow, 100000);
 	}
 
 	virtual void MessageReceived(BMessage* message)
 	{
+		if (message->what == 'mVaf') {
+			BMessage get(B_GET_PROPERTY);
+			get.AddSpecifier("Frame");
+			fOwner.SendMessage(&get, this, 0);
+			return;
+		}
+		BRect area;
+		if (message->what == B_REPLY
+			&& message->FindRect("result", &area) == B_OK) {
+			if (area.IsValid() && area != fArea) {
+				fArea = area;
+				_Place();
+			}
+			return;
+		}
 		if (message->what != 'mVok') {
 			BWindow::MessageReceived(message);
 			return;
@@ -4621,10 +4678,22 @@ private:
 		float fScroll;
 	};
 
+	void _Place()
+	{
+		float width = fArea.Width() + 1;
+		fSheet->ResizeTo(width - 1, 10);
+		float content = fSheet->ContentHeight(width);
+		float height = fminf(fArea.Height() * 0.85f, content);
+		ResizeTo(width - 1, height - 1);
+		fSheet->ResizeTo(width - 1, height - 1);
+		MoveTo(fArea.left, fArea.bottom - height + 1);
+	}
+
 	BMessenger fOwner;
 	BRect fArea;
 	Sheet* fSheet;
 	bool fShown = false;
+	BMessageRunner* fFollow = NULL;
 };
 
 

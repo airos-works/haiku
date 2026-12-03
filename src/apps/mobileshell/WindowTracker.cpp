@@ -416,10 +416,20 @@ WindowTracker::_IsMobileDialogOrPlayer(const client_window_info& info)
 		return false;
 	if (reply.GetBool("file panel", false))
 		return true;
-	if (info.feel == B_FLOATING_ALL_WINDOW_FEEL && reply.GetBool("primary", false)) {
-		app_info app;
-		return be_roster->GetRunningAppInfo(info.team, &app) == B_OK
-			&& BMobileKit::SupportsMobileView(app.ref);
+	app_info app;
+	bool supported = be_roster->GetRunningAppInfo(info.team, &app) == B_OK
+		&& BMobileKit::SupportsMobileView(app.ref);
+	if (info.feel == B_FLOATING_ALL_WINDOW_FEEL && reply.GetBool("primary", false))
+		return supported;
+	// A dialog prepared for the touch layout before the shell started (one
+	// prepared since is known already): it can tell.
+	if (supported && info.feel != B_FLOATING_ALL_WINDOW_FEEL) {
+		BMessage prepared('mVpd');
+		reply.MakeEmpty();
+		if (window.SendMessage(&prepared, &reply, kSendTimeout, kSendTimeout) == B_OK
+			&& reply.GetBool("prepared", false)) {
+			return true;
+		}
 	}
 	if (fAuxiliary.size() > 512)
 		fAuxiliary.clear();

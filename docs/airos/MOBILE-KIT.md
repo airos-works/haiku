@@ -22,7 +22,7 @@ BMobileKit::PrepareWindow(this, [this](bool mobile) {
 });
 ```
 
-In a running shell this registers the desktop frame and look for restoration, calls the supplied function on the window's thread, then fits the borderless window between the system panels. On the desktop the constructor keeps the layout it built. Dialogs can use ordinary modal or subset windows.
+In a running shell this registers the desktop frame and look for restoration, calls the supplied function on the window's thread, then fits the borderless window between the system panels. On the desktop the constructor keeps the layout it built. Dialogs can use ordinary modal or subset windows. The shell leaves dialogs alone unless they called `PrepareWindow`; one that did and is already open when the shell starts is adopted then, as `PrepareWindow` leaves a message filter on the window that answers the shell's question (copies of the header from before December 2026 lack it).
 
 Handle mode changes on the same window looper. A window can receive the same mode more than once, including after the shell recovers.
 
@@ -59,7 +59,7 @@ A primary window with `B_FLOATING_ALL_WINDOW_FEEL`, such as a full-screen movie 
 | Drill-down and back | `NavigationView::Push(page)` displays a new page and keeps earlier views alive. `Back()` removes the top page and returns false at the root. Wire a Back action to it. Use a `BCardView` to keep peer destinations alive when switching tabs. |
 | Buttons, search, forms and settings | `Action`, `TextField`, `Toggle` and `Slider` create native Be controls and take ordinary BMessages. A text field participates in the shell keyboard and edit menu. `TouchTarget(control)` sizes another native control for touch. |
 | Lists, grids and scrolling | Use `ListItem` in a BListView for font-scaled rows. `Scroll(name, content)` provides native vertical scrolling. Lay out image cards with BGridLayout and use the same touch target dimensions for hit testing. |
-| Pickers and overflow menus | Construct `ActionSheet(owner, title)`, call `AddAction(label, message)` for each choice, then `Open()`. The scrollable sheet accepts taps and keyboard invocation and sends the original message to its owner. Cancel and Escape dismiss it. Keep a BMessenger to dismiss transient UI when switching presentations. |
+| Pickers and overflow menus | Construct `ActionSheet(owner, title)`, call `AddAction(label, message)` for each choice, then `Open()`. The scrollable sheet accepts taps and keyboard invocation and sends the original message to its owner. Cancel and Escape dismiss it. It stays on its owner's bottom edge when the owner's frame changes, as when the shell's keyboard goes away or the screen turns. Keep a BMessenger to dismiss transient UI when switching presentations. |
 | Dialogs, feedback and progress | Use BAlert or a modal subset BWindow for confirmation, BStatusBar for determinate work and BStringView for status. Set custom surfaces to named interface colors so Appearance changes apply. |
 
 A newly allocated control or page belongs to its parent once added. An action control owns the BMessage pointer supplied to it. A sheet copies each action message. `TargetSize()` gives custom controls the same minimum tap size as the kit's controls. Text, focus, keyboard shortcuts and control messages follow Interface Kit conventions.

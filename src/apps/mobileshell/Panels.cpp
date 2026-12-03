@@ -46,7 +46,8 @@ PanelWindow::PanelWindow(BRect frame, const char* name)
 
 StatusBarView::StatusBarView(BRect frame)
 	:
-	BView(frame, "status bar", B_FOLLOW_ALL, B_WILL_DRAW),
+	BView(frame, "status bar", B_FOLLOW_ALL,
+		B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE),
 	fTracking(false),
 	fRefreshCountdown(0)
 {
@@ -159,7 +160,8 @@ StatusBarView::MessageReceived(BMessage* message)
 
 NavBarView::NavBarView(BRect frame)
 	:
-	BView(frame, "navigation", B_FOLLOW_ALL, B_WILL_DRAW),
+	BView(frame, "navigation", B_FOLLOW_ALL,
+		B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE),
 	fPressed(kNone)
 {
 	SetViewColor(B_TRANSPARENT_COLOR);
