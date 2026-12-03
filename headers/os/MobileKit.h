@@ -3100,9 +3100,13 @@ public:
 
 	virtual status_t Invoke(BMessage* message = NULL)
 	{
+		// BListView reports a change of the selection through Invoke() as
+		// well (InvokeNotify(), B_CONTROL_MODIFIED): the press that
+		// highlights a row is not a tap on it.
 		int32 index = CurrentSelection();
 		TableRow* row = RowAt(index);
-		if (message == NULL && row != NULL && row->Message() != NULL) {
+		if (message == NULL && InvokeKind() == B_CONTROL_INVOKED
+			&& row != NULL && row->Message() != NULL) {
 			_Send(row->Message(), index);
 			return B_OK;
 		}
