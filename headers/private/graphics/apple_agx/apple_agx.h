@@ -29,7 +29,29 @@ enum {
 		// apple_agx_replay: one render command of a capture (Mesa's
 		// buffers and asahi UAPI command buffer, agx_capture.h) run in a VM
 		// of its own, as often as asked; the kernel test of milestone 2
+	APPLE_AGX_INJECT,
+		// apple_agx_inject: a deliberate failure in a coming submission of
+		// a client (only with "lab_faults true" in the driver's settings)
 };
+
+enum {
+	APPLE_AGX_INJECT_NONE = 0,
+	APPLE_AGX_INJECT_TIMEOUT,
+		// the vertex stream of a render at an unmapped address: with soft
+		// faults (fault_control 0xb, the default) the GPU reads zeros and
+		// the firmware times the job out after about 6 s; with
+		// "fault_control 0" in the settings the GPU faults at once
+	APPLE_AGX_INJECT_CRASH,
+		// a work item at an unmapped address of the firmware's own half of
+		// the GPU's address space: the firmware crashes reading it
+};
+
+typedef struct apple_agx_inject {
+	uint32	kind;		// APPLE_AGX_INJECT_*
+	int32	team;		// only a submission of this team (-1: anyone's)
+	uint32	delay_jobs;	// after this many more submissions
+	uint32	injected;	// out: how many were injected since the start
+} apple_agx_inject;
 
 enum {
 	APPLE_AGX_BLOB_M1N1_HWDATA_A = 0,	// m1n1's, as it was in reserved memory

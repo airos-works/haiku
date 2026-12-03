@@ -37,8 +37,13 @@
  * "start false" stops after the read-only probe (the ID registers, the
  * blobs compared with m1n1's). Refuses anything but a G13G with firmware
  * 13.5.0. The frame buffer and the desktop are not touched.
- * A crashed firmware stays crashed until the machine restarts: the driver
- * then says so and does nothing more.
+ * A crashed firmware stays crashed until the machine restarts (Apple's
+ * firmware cannot be started again without a reset): the GPU is then lost
+ * (agx_uapi.cpp, _DeviceLost()): its jobs fail, new programs draw with
+ * softpipe, the programs already drawing go on without it. A GPU fault or
+ * timeout loses only the queue whose work caused it; the firmware is
+ * resumed. The lab makes all three on purpose ("lab_faults true",
+ * agx_tool inject; "fault_control 0" for hard faults).
  */
 
 
@@ -549,6 +554,9 @@ AppleAGX::AppleAGX(int node)
 	fTrace(false),
 	fIdleTimestamp(true),
 	fCrashTest(false),
+	fFaultControl(0xb),
+	fLabFaults(false),
+	fWatchdog(30000000),
 	fASC(0),
 	fSGX(0),
 	fMailbox(0),
@@ -614,8 +622,17 @@ AppleAGX::AppleAGX(int node)
 	fTvbGrows(0),
 	fTimestampsIgnored(0),
 	fRetiredSinceFlush(0),
-	fPendingGrowCount(0)
+	fPendingGrowCount(0),
+	fTimeouts(0),
+	fLostQueues(0),
+	fRefusedSubmissions(0),
+	fLastProgress(0),
+	fInjectKind(APPLE_AGX_INJECT_NONE),
+	fInjectAtJob(0),
+	fInjectTeam(-1),
+	fInjected(0)
 {
+	fInjectAfter[0] = fInjectAfter[1] = 0;
 	mutex_init(&fLock, "apple_agx");
 	fChanged.Init(this, "apple_agx changed");
 	memset(&fStamps, 0, sizeof(fStamps));
@@ -684,7 +701,35 @@ AppleAGX::_ReadSettings()
 	fCrashTest = get_driver_boolean_parameter(settings, "crash_test", false,
 		true);
 #endif
+	// the lab's failures (docs/apple-silicon/LAB.md, "Failures while
+	// programs draw"): hard faults instead of soft ones, deliberate GPU
+	// timeouts and a firmware crash, by agx_tool or after n submissions
+	const char* value = get_driver_parameter(settings, "fault_control", NULL,
+		NULL);
+	if (value != NULL)
+		fFaultControl = strtoul(value, NULL, 0);
+	fLabFaults = get_driver_boolean_parameter(settings, "lab_faults", false,
+		true);
+	value = get_driver_parameter(settings, "inject_timeout_after", NULL, NULL);
+	if (value != NULL)
+		fInjectAfter[0] = strtoull(value, NULL, 0);
+	value = get_driver_parameter(settings, "inject_crash_after", NULL, NULL);
+	if (value != NULL)
+		fInjectAfter[1] = strtoull(value, NULL, 0);
+	value = get_driver_parameter(settings, "watchdog", NULL, NULL);
+	if (value != NULL) {
+		// seconds; 0: none
+		fWatchdog = (bigtime_t)strtoul(value, NULL, 0) * 1000000;
+	}
 	unload_driver_settings(settings);
+	if (fFaultControl != 0xb || fInjectAfter[0] != 0 || fInjectAfter[1] != 0
+		|| fLabFaults) {
+		TRACE_ALWAYS("lab settings: fault control %#" B_PRIx32 "%s, a "
+			"timeout after %" B_PRIu64 " jobs, a crash after %" B_PRIu64
+			" (0: none), agx_tool inject %s\n", fFaultControl,
+			fFaultControl == 0xb ? " (soft faults)" : "", fInjectAfter[0],
+			fInjectAfter[1], fLabFaults ? "allowed" : "not allowed");
+	}
 	if (!enabled) {
 		TRACE_ALWAYS("off (\"enable false\" in its settings)\n");
 		return B_DEVICE_NOT_FOUND;
@@ -1372,6 +1417,8 @@ AppleAGX::_BuildInitData()
 
 	ALLOCATE(fPrivate, Globals, fGlobals, globals);
 	build_globals(*fGlobals, fPower);
+	// 0xb (soft faults) unless the lab's settings say otherwise
+	fGlobals->fault_control = fFaultControl;
 	ALLOCATE(fShared, FwStatus, fFwStatus, fwStatus);
 
 	uint64 unkBuf;
@@ -1833,7 +1880,7 @@ AppleAGX::_PollEvents()
 				fEventFlags++;
 				break;
 			case AGX_EVENT_FAULT:
-				_HandleFault();
+				_HandleFault(-1, false);
 				break;
 			case AGX_EVENT_TIMEOUT:
 				// gpu.rs, handle_timeout(): a fault if the register has one,
@@ -1841,7 +1888,8 @@ AppleAGX::_PollEvents()
 				TRACE_ALWAYS("event: timeout, counter %" B_PRIu32 ", slot %"
 					B_PRId32 "\n", message->timeout.counter,
 					message->timeout.event_slot);
-				_HandleFault();
+				fTimeouts++;
+				_HandleFault(message->timeout.event_slot, true);
 				break;
 			case AGX_EVENT_CHANNEL_ERROR:
 				TRACE_ALWAYS("event: channel error %" B_PRIu32 ", pipe %"
@@ -1943,11 +1991,8 @@ AppleAGX::_Run()
 		if (fState == STATE_CRASHED)
 			continue;
 		if (fRTKit.Poll() != B_OK && fRTKit.HasCrashed()) {
-			TRACE_ALWAYS("the firmware has crashed: the GPU is gone until "
-				"the next restart\n");
-			fState = STATE_CRASHED;
 			fCrashes++;
-			_FailAllJobs(ENODEV);
+			_DeviceLost("the firmware crashed");
 			continue;
 		}
 		_PollChannels();
@@ -1958,6 +2003,7 @@ AppleAGX::_Run()
 			}
 			fPendingGrowCount = 0;
 			_RetireJobs();
+			_CheckProgress();
 		}
 		if (system_time() - lastSample > 100000) {
 			_SamplePower();
@@ -2075,10 +2121,14 @@ AppleAGX::ReadStatus(char* buffer, size_t* _length, off_t position)
 			"clients: %" B_PRIu32 " open; jobs %" B_PRIu64 " submitted, %"
 			B_PRIu64 " completed, %" B_PRIu32 " in flight; tiler heaps "
 			"grown %" B_PRIu32 " times; GPU objects %" B_PRIu32 ", UAT "
-			"tables %" B_PRIu32 ", faults %" B_PRIu32 "\n", files,
+			"tables %" B_PRIu32 ", faults %" B_PRIu32 "\n"
+			"failures: %" B_PRIu32 " timeouts, %" B_PRIu32 " queues lost, %"
+			B_PRIu32 " submissions refused; fault control %#" B_PRIx32 ", %"
+			B_PRIu32 " injected\n", files,
 			fJobsSubmitted, fJobsCompleted, fJobsInFlight, fTvbGrows,
 			_LiveObjects(),
-			fUatMemory.UsedTables(), fFaults);
+			fUatMemory.UsedTables(), fFaults, fTimeouts, fLostQueues,
+			fRefusedSubmissions, fFaultControl, fInjected);
 	}
 	locker.Unlock();
 	if (length > 4096)
@@ -2302,6 +2352,30 @@ AppleAGX::Control(uint32 op, void* buffer, size_t length)
 			if (user_memcpy(buffer, &replay, sizeof(replay)) != B_OK)
 				return B_BAD_ADDRESS;
 			return status;
+		}
+
+		case APPLE_AGX_INJECT:
+		{
+			apple_agx_inject request;
+			if (length < sizeof(request) || !IS_USER_ADDRESS(buffer)
+				|| user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+				return B_BAD_ADDRESS;
+			MutexLocker locker(fLock);
+			if (!fLabFaults)
+				return B_NOT_ALLOWED;
+			if (request.kind > APPLE_AGX_INJECT_CRASH)
+				return B_BAD_VALUE;
+			fInjectKind = request.kind;
+			fInjectAtJob = fJobsSubmitted + request.delay_jobs;
+			fInjectTeam = request.team;
+			TRACE_ALWAYS("lab: a %s armed for submission %" B_PRIu64 " (team %"
+				B_PRId32 ")\n", request.kind == APPLE_AGX_INJECT_CRASH
+					? "firmware crash" : request.kind == APPLE_AGX_INJECT_TIMEOUT
+					? "GPU timeout" : "nothing", fInjectAtJob, fInjectTeam);
+			request.injected = fInjected;
+			if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
+				return B_BAD_ADDRESS;
+			return B_OK;
 		}
 
 		case APPLE_AGX_DEVICE_CONTROL:

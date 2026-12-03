@@ -345,6 +345,9 @@ struct AgxUserQueue {
 	AgxJob*		head;			// in submission order
 	AgxJob*		tail;
 	uint32		in_flight;
+	status_t	lost;			// B_OK, or why its work is refused: a GPU
+								// fault or timeout it caused
+	bool		used;			// the firmware has had work of it
 };
 
 struct AgxSyncPoint {
@@ -513,7 +516,8 @@ private:
 									uint32 fragmentAttachmentCount,
 									AgxRenderJob& job, bool submit,
 									const AgxWait* waits = NULL,
-									uint32 waitCount = 0);
+									uint32 waitCount = 0,
+									uint64 crashItem = 0);
 			status_t			_SubmitCompute(AgxRenderQueue& queue,
 									const drm_asahi_cmd_compute& cmd,
 									const drm_asahi_attachment* attachments,
@@ -533,7 +537,16 @@ private:
 			status_t			_WaitRender(AgxRenderQueue& queue,
 									AgxRenderJob& job, bigtime_t timeout);
 			void				_FinishRender(AgxRenderJob& job);
-			void				_HandleFault();
+			void				_HandleFault(int32 culpritSlot, bool timeout);
+			uint32				_MarkPendingEvents(int32 culpritSlot,
+										int32 faultVmSlot, status_t error);
+			bool				_FindEventOwner(uint32 slot, AgxFile*& _file,
+										AgxUserQueue*& _queue,
+										AgxWorkQueue*& _wq);
+			void				_LoseQueue(AgxFile* file, AgxUserQueue* queue,
+										status_t error);
+			void				_DeviceLost(const char* reason);
+			void				_CheckProgress();
 			size_t				_DumpJob(const AgxRenderJob& job,
 									const AgxRenderQueue& queue, uint8* out,
 									size_t size);
@@ -559,6 +572,10 @@ private:
 									AgxUserQueue* queue);
 			status_t			_Submit(AgxFile* file,
 									drm_asahi_submit& submit);
+			void				_RefuseSubmission(AgxFile* file,
+									const drm_asahi_sync* syncs,
+									uint32 inCount, uint32 count,
+									status_t error);
 			status_t			_SyncobjWait(AgxFile* file,
 									const uint32* handles,
 									const uint64* points, uint32 count,
@@ -576,6 +593,10 @@ private:
 			bool				fTrace;
 			bool				fIdleTimestamp;
 			bool				fCrashTest;
+			uint32				fFaultControl;	// Globals.fault_control
+			bool				fLabFaults;		// agx_tool inject allowed
+			bigtime_t			fWatchdog;		// no progress for this long
+												// with jobs in flight: lost
 
 			// what the probe found
 			phys_addr_t			fASC;
@@ -702,6 +723,20 @@ private:
 				uint32			counter;
 			}					fPendingGrows[8];
 			uint32				fPendingGrowCount;
+
+			// failures, and the lab's deliberate ones (agx_tool inject,
+			// the "inject_*" settings)
+			uint32				fTimeouts;
+			uint32				fLostQueues;
+			uint32				fRefusedSubmissions;
+			bigtime_t			fLastProgress;	// a job retired (or the first
+												// went out)
+			uint32				fInjectKind;	// APPLE_AGX_INJECT_*, armed
+			uint64				fInjectAtJob;	// at this submission or later
+			team_id				fInjectTeam;	// of this team only (-1: any)
+			uint32				fInjected;
+			uint64				fInjectAfter[2];	// the settings': a timeout,
+												// a crash at the n-th job
 };
 
 

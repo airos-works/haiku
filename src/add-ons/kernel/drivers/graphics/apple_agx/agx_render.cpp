@@ -207,6 +207,13 @@ AppleAGX::_ChannelSend(TxChannel& channel, const void* message, size_t size)
 status_t
 AppleAGX::_FlushFirmwareCache(uint64 context, const GpuContextData* data)
 {
+	if (fState == STATE_CRASHED) {
+		// a lost GPU: no firmware caches anything any more, and what it
+		// may still have used (the queues it had work of) is not freed
+		fPrivate.CollectGarbage();
+		fGpuRO.CollectGarbage();
+		return B_OK;
+	}
 	DeviceControlDestroyContext message = {};
 	if (data != NULL) {
 		message.ctx_23 = data->unk_23;
@@ -973,7 +980,7 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 	const drm_asahi_attachment* vertexAttachments, uint32 vertexAttachmentCount,
 	const drm_asahi_attachment* fragmentAttachments,
 	uint32 fragmentAttachmentCount, AgxRenderJob& job, bool submit,
-	const AgxWait* waits, uint32 waitCount)
+	const AgxWait* waits, uint32 waitCount, uint64 crashItem)
 {
 	memset(&job, 0, sizeof(job));
 	AgxVm& vm = *queue.vm;
@@ -1491,7 +1498,10 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 		submissions[1].items[submissions[1].count++] = vertexBarriers[i].gpu;
 	if (rebind)
 		submissions[1].items[submissions[1].count++] = initBuffer.gpu;
-	submissions[1].items[submissions[1].count++] = vertex.gpu;
+	// the lab's deliberate firmware crash: the vertex command's item at an
+	// address the firmware has nothing at (agx_uapi.cpp, "inject")
+	submissions[1].items[submissions[1].count++]
+		= crashItem != 0 ? crashItem : vertex.gpu;
 	memory_sync();
 	for (int i = 0; i < 2; i++) {
 		AgxWorkQueue& wq = *submissions[i].wq;
@@ -1780,18 +1790,22 @@ AppleAGX::_FinishRender(AgxRenderJob& job)
 
 
 /*!	gpu.rs, handle_fault(), handle_timeout() and recover(): the fault's
-	register, then the halted firmware is told to go on. With the fault
-	control the Rust driver (and macOS) use (Globals.fault_control 0xb),
-	the GPU reads zeros where nothing is mapped instead of faulting: a
-	command reading garbage hangs and ends in a timeout event.
+	register, the work the firmware still waited on marked failed (the
+	culprit's queue is lost: _MarkPendingEvents()), then the halted
+	firmware is told to go on. With the fault control the Rust driver (and
+	macOS) use (Globals.fault_control 0xb), the GPU reads zeros where
+	nothing is mapped instead of faulting: a command reading garbage hangs
+	and ends in a timeout event of its event slot (\a culpritSlot).
 */
 void
-AppleAGX::_HandleFault()
+AppleAGX::_HandleFault(int32 culpritSlot, bool timeout)
 {
 	uint64 info = fSGXFaultInfo != NULL ? *fSGXFaultInfo : 0;
 	fLastFaultInfo = info;
 	fFaults++;
+	int32 faultVmSlot = -1;
 	if ((info & 1) != 0) {
+		faultVmSlot = (info >> 17) & 0x3f;
 		// regs.rs, get_fault_info()
 		static const char* kReasons[] = { "unmapped", "AF fault",
 			"write only", "read only", "no access", "?", "?", "?" };
@@ -1804,6 +1818,13 @@ AppleAGX::_HandleFault()
 			(info >> 23) & 0x7f);
 	} else
 		TRACE_ALWAYS("GPU fault or timeout: no fault recorded\n");
+
+	// workqueue.rs' errors: a fault EIO, a timeout ETIMEDOUT, else ENODATA
+	status_t error = faultVmSlot >= 0 ? EIO : timeout ? ETIMEDOUT : ENODATA;
+	if (fState == STATE_INITIALIZED && fGlobals != NULL)
+		_MarkPendingEvents(culpritSlot, faultVmSlot, error);
+	// a stall that ended counts as progress (_CheckProgress())
+	fLastProgress = system_time();
 
 	FwStatusFlags& flags = fFwStatus->flags;
 	bigtime_t start = system_time();

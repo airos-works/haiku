@@ -464,8 +464,34 @@ main(int argc, char** argv)
 	}
 	if (strcmp(argv[1], "replay") == 0 && argc >= 3)
 		return replay(fd, argc, argv);
+	if (strcmp(argv[1], "inject") == 0 && argc >= 3) {
+		// a deliberate failure in a coming submission ("lab_faults true"
+		// in the driver's settings)
+		apple_agx_inject request = {};
+		if (strcmp(argv[2], "timeout") == 0)
+			request.kind = APPLE_AGX_INJECT_TIMEOUT;
+		else if (strcmp(argv[2], "crash") == 0)
+			request.kind = APPLE_AGX_INJECT_CRASH;
+		else if (strcmp(argv[2], "none") == 0)
+			request.kind = APPLE_AGX_INJECT_NONE;
+		else {
+			fprintf(stderr, "inject: timeout, crash or none\n");
+			return 2;
+		}
+		request.team = argc > 3 ? atoi(argv[3]) : -1;
+		request.delay_jobs = argc > 4 ? atoi(argv[4]) : 0;
+		if (ioctl(fd, APPLE_AGX_INJECT, &request, sizeof(request)) != 0) {
+			fprintf(stderr, "inject %s: %s\n", argv[2], strerror(errno));
+			return 1;
+		}
+		printf("inject %s: armed for team %d after %u submissions (%u "
+			"injected so far)\n", argv[2], (int)request.team,
+			(unsigned)request.delay_jobs, (unsigned)request.injected);
+		return 0;
+	}
 	fprintf(stderr, "usage: agx_tool [blobs <directory> | kick [<count> "
 		"[<ms>]] | dc flush|idle_ts | alloc <MiB> <seconds> | replay "
-		"<capture> [<runs>] [fault] [dry] [dump <file>] [ppm <file>]]\n");
+		"<capture> [<runs>] [fault] [dry] [dump <file>] [ppm <file>] | "
+		"inject timeout|crash|none [<team> [<after jobs>]]]\n");
 	return 2;
 }
