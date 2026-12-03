@@ -122,7 +122,9 @@ void MyWindow::MessageReceived(BMessage* message)
 - `B_FINGERPRINT_ENROLL` (`target`, `finger`, `name`): `ENROLL_PROGRESS`
   (`stage` of `stages`), `RETRY`, then `DONE` with the new print's `id`.
 - `B_FINGERPRINT_RENAME_PRINT` (`id` or `finger`, `name`): a new name for a
-  print; only the server's list keeps names, the reader is not asked.
+  print; only the server's list keeps names, the reader is not asked (like a
+  delete it still answers `B_FINGERPRINT_NO_READER` when no reader is
+  plugged in).
 - `B_FINGERPRINT_CANCEL`, `B_FINGERPRINT_DELETE_PRINT`,
   `B_FINGERPRINT_ERASE_READER`, `B_FINGERPRINT_LIST_PRINTS`, and
   `B_FINGERPRINT_START_WATCHING`/`STOP_WATCHING` (`B_FINGERPRINT_CHANGED`
