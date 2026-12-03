@@ -29,7 +29,44 @@ enum {
 		// apple_agx_replay: one render command of a capture (Mesa's
 		// buffers and asahi UAPI command buffer, agx_capture.h) run in a VM
 		// of its own, as often as asked; the kernel test of milestone 2
+	APPLE_AGX_INJECT,
+		// apple_agx_inject: a deliberate failure in a coming submission of
+		// a client (only with "lab_faults true" in the driver's settings)
+	APPLE_AGX_FRAGMENT,
+		// apple_agx_fragment: free memory cut into runs of 16 KiB at most
+		// and kept so, or given back (bytes 0; "lab_faults true" too)
 };
+
+typedef struct apple_agx_fragment {
+	uint64	bytes;		// in: how much free memory to cut (0: give back)
+	uint64	held;		// out: what the driver keeps of it
+} apple_agx_fragment;
+
+enum {
+	APPLE_AGX_ALLOCATION_CONTIGUOUS = 0,
+		// one physically contiguous run per allocation (create_area_etc())
+	APPLE_AGX_ALLOCATION_RUNS,
+		// what buffer objects are made of: 16 KiB aligned runs
+};
+
+enum {
+	APPLE_AGX_INJECT_NONE = 0,
+	APPLE_AGX_INJECT_TIMEOUT,
+		// the vertex stream of a render at an unmapped address: with soft
+		// faults (fault_control 0xb, the default) the GPU reads zeros and
+		// the firmware times the job out after about 6 s; with
+		// "fault_control 0" in the settings the GPU faults at once
+	APPLE_AGX_INJECT_CRASH,
+		// a work item at an unmapped address of the firmware's own half of
+		// the GPU's address space: the firmware crashes reading it
+};
+
+typedef struct apple_agx_inject {
+	uint32	kind;		// APPLE_AGX_INJECT_*
+	int32	team;		// only a submission of this team (-1: anyone's)
+	uint32	delay_jobs;	// after this many more submissions
+	uint32	injected;	// out: how many were injected since the start
+} apple_agx_inject;
 
 enum {
 	APPLE_AGX_BLOB_M1N1_HWDATA_A = 0,	// m1n1's, as it was in reserved memory
@@ -68,6 +105,8 @@ typedef struct apple_agx_allocation_test {
 	uint32	mean_us;
 	uint32	over_1ms;		// allocations that took 1 ms or more
 	uint32	largest;		// the largest size tried, bytes
+	uint32	mode;			// in: APPLE_AGX_ALLOCATION_*
+	uint64	pieces;			// out: runs the allocations were made of
 } apple_agx_allocation_test;
 
 

@@ -65,9 +65,19 @@ Milestone 5 (presentation, Summit):
   agx_disk_cache.c           the shader disk cache keyed on the library's
                              file (no dl_iterate_phdr() on Haiku)
 
+Robustness (2026-12-04):
+  agx_batch.c, agx_pipe.c,   a submission apple_agx refuses (ECANCELED:
+  agx_state.h                the context's work made the GPU fault or time
+                             out; ENODEV: the GPU is lost) marks the context
+                             lost (glGetGraphicsResetStatus) instead of
+                             asserting; the kernel signals its sync objects
+  agx_device.c, agx_pipe.c   no queue (a lost GPU): no context, rather than
+                             an assertion
+  egl_haiku.cpp              a lost context's swaps paced at 60 a second
+
 diff --git a/include/xf86drm.h b/include/xf86drm.h
 new file mode 100644
-index 0000000..9672e91
+index 00000000..9672e91c
 --- /dev/null
 +++ b/include/xf86drm.h
 @@ -0,0 +1,331 @@
@@ -403,7 +413,7 @@ index 0000000..9672e91
 +#endif /* HAIKU_AGX_XF86DRM_H */
 +#endif /* __HAIKU__ */
 diff --git a/src/asahi/lib/agx_bo.c b/src/asahi/lib/agx_bo.c
-index e28bcc4..53f3f93 100644
+index e28bcc43..53f3f931 100644
 --- a/src/asahi/lib/agx_bo.c
 +++ b/src/asahi/lib/agx_bo.c
 @@ -137,7 +137,7 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo)
@@ -416,7 +426,7 @@ index e28bcc4..53f3f93 100644
     } else {
        simple_mtx_lock(&dev->bo_cache.lock);
 diff --git a/src/asahi/lib/agx_bo.h b/src/asahi/lib/agx_bo.h
-index d9eed7a..e0d1ea4 100644
+index d9eed7ac..e0d1ea42 100644
 --- a/src/asahi/lib/agx_bo.h
 +++ b/src/asahi/lib/agx_bo.h
 @@ -37,6 +37,11 @@ enum agx_bo_flags {
@@ -445,7 +455,7 @@ index d9eed7a..e0d1ea4 100644
  void agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo);
  
 diff --git a/src/asahi/lib/agx_device.c b/src/asahi/lib/agx_device.c
-index 82fd609..a2cea6e 100644
+index 82fd6095..2c0c1e82 100644
 --- a/src/asahi/lib/agx_device.c
 +++ b/src/asahi/lib/agx_device.c
 @@ -86,8 +86,14 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
@@ -539,8 +549,22 @@ index 82fd609..a2cea6e 100644
  struct agx_bo *
  agx_bo_import(struct agx_device *dev, int fd)
  {
+@@ -760,6 +828,13 @@ agx_create_command_queue(struct agx_device *dev,
+       asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_QUEUE_CREATE, &queue_create);
+    if (ret) {
+       fprintf(stderr, "DRM_IOCTL_ASAHI_QUEUE_CREATE failed: %m\n");
++#ifdef __HAIKU__
++      /* air/OS: apple_agx makes no queue once the GPU is lost (its
++       * firmware crashed): the context is not created (agx_pipe.c) */
++      if (dev->debug & AGX_DBG_1QUEUE)
++         simple_mtx_unlock(&dev->vma_lock);
++      return 0;
++#endif
+       assert(0);
+    }
+ 
 diff --git a/src/asahi/lib/agx_device_virtio.c b/src/asahi/lib/agx_device_virtio.c
-index 27fc522..b311c94 100644
+index 27fc522d..b311c947 100644
 --- a/src/asahi/lib/agx_device_virtio.c
 +++ b/src/asahi/lib/agx_device_virtio.c
 @@ -14,6 +14,11 @@
@@ -556,7 +580,7 @@ index 27fc522..b311c94 100644
   * Helper for simple pass-thru ioctls
   */
 diff --git a/src/asahi/lib/decode.c b/src/asahi/lib/decode.c
-index 9e4c9c0..4d23bab 100644
+index 9e4c9c08..4d23baba 100644
 --- a/src/asahi/lib/decode.c
 +++ b/src/asahi/lib/decode.c
 @@ -5,6 +5,11 @@
@@ -590,7 +614,7 @@ index 9e4c9c0..4d23bab 100644
     agxdecode_dump_stream = fopencookie(NULL, "w", funcs);
  
 diff --git a/src/egl/drivers/haiku/egl_haiku.cpp b/src/egl/drivers/haiku/egl_haiku.cpp
-index 85a937d..958dbef 100644
+index 85a937d3..d62d3fd5 100644
 --- a/src/egl/drivers/haiku/egl_haiku.cpp
 +++ b/src/egl/drivers/haiku/egl_haiku.cpp
 @@ -26,6 +26,8 @@
@@ -853,7 +877,7 @@ index 85a937d..958dbef 100644
        if (bitmapHook != NULL) {
           BBitmap *bitmap = bitmapHook->SetBitmap(NULL);
           if (hgl_surf->fb->present)
-@@ -311,6 +485,9 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
+@@ -311,9 +485,21 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
  
     struct st_context *st = hgl_ctx->ctx->st;
     struct pipe_screen *screen = hgl_dpy->disp->fscreen->screen;
@@ -863,7 +887,19 @@ index 85a937d..958dbef 100644
  
     _mesa_glthread_finish(st->ctx);
  
-@@ -325,23 +502,84 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
++#ifdef GALLIUM_ASAHI
++   /* A context whose work the GPU no longer takes (apple_agx refused it:
++    * its work made the GPU fault, or the GPU is lost) draws nothing more:
++    * its swaps are paced at 60 a second instead of spinning a core. */
++   if (st->pipe->get_device_reset_status != NULL &&
++       st->pipe->get_device_reset_status(st->pipe) != PIPE_NO_RESET)
++      snooze(16667);
++#endif
++
+    struct hgl_buffer *buffer = hgl_surf->fb;
+    auto &frontBuffer = buffer->textures[ST_ATTACHMENT_FRONT_LEFT];
+    auto &backBuffer = buffer->textures[ST_ATTACHMENT_BACK_LEFT];
+@@ -325,23 +511,84 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
     struct pipe_fence_handle *new_fence = NULL;
     st_context_flush(st, ST_FLUSH_FRONT, &new_fence, NULL, NULL);
     if (hgl_surf->throttle_fence) {
@@ -954,7 +990,7 @@ index 85a937d..958dbef 100644
     }
  
     // XXX: right front / back if HGL_STEREO?
-@@ -350,6 +588,22 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
+@@ -350,6 +597,22 @@ haiku_swap_buffers(_EGLDisplay *disp, _EGLSurface *surf)
  
     st_context_invalidate_state(st, ST_INVALIDATE_FB_STATE);
  
@@ -977,7 +1013,7 @@ index 85a937d..958dbef 100644
     return EGL_TRUE;
  }
  
-@@ -396,6 +650,12 @@ haiku_add_configs_for_visuals(_EGLDisplay *disp)
+@@ -396,6 +659,12 @@ haiku_add_configs_for_visuals(_EGLDisplay *disp)
     conf->base.MaxPbufferHeight = std::min<unsigned>(max_size, _EGL_MAX_PBUFFER_HEIGHT);
     conf->base.MaxPbufferPixels = conf->base.MaxPbufferWidth * conf->base.MaxPbufferHeight;
     conf->base.SurfaceType = EGL_PBUFFER_BIT | EGL_WINDOW_BIT;
@@ -990,7 +1026,7 @@ index 85a937d..958dbef 100644
  
     TRACE("Config configuated\n");
     if (!_eglValidateConfig(&conf->base, EGL_FALSE)) {
-@@ -432,6 +692,9 @@ haiku_display_destroy(_EGLDisplay *disp)
+@@ -432,6 +701,9 @@ haiku_display_destroy(_EGLDisplay *disp)
  
     _eglCleanupDisplay(disp);
     struct pipe_screen *screen = hgl_dpy->disp->fscreen->screen;
@@ -1000,7 +1036,7 @@ index 85a937d..958dbef 100644
     hgl_destroy_display(hgl_dpy->disp);
     hgl_dpy->disp = NULL;
     screen->destroy(screen); // destroy will deallocate object
-@@ -440,6 +703,69 @@ haiku_display_destroy(_EGLDisplay *disp)
+@@ -440,6 +712,69 @@ haiku_display_destroy(_EGLDisplay *disp)
     disp->DriverData = NULL;
  }
  
@@ -1070,7 +1106,7 @@ index 85a937d..958dbef 100644
  static EGLBoolean
  haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
  {
-@@ -454,33 +780,47 @@ haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
+@@ -454,33 +789,47 @@ haiku_initialize_impl(_EGLDisplay *disp, void *platformDisplay)
     disp->DriverData = (void *)hgl_dpy;
  
     struct pipe_screen *screen = NULL;
@@ -1142,7 +1178,7 @@ index 85a937d..958dbef 100644
        }
     }
     if (!screen) {
-@@ -753,6 +1093,70 @@ haiku_make_current(_EGLDisplay *disp, _EGLSurface *dsurf, _EGLSurface *rsurf,
+@@ -753,6 +1102,70 @@ haiku_make_current(_EGLDisplay *disp, _EGLSurface *dsurf, _EGLSurface *rsurf,
     return EGL_TRUE;
  }
  
@@ -1213,7 +1249,7 @@ index 85a937d..958dbef 100644
  extern "C" const _EGLDriver _eglDriver = {
     .Initialize = haiku_initialize,
     .Terminate = haiku_terminate,
-@@ -764,5 +1168,8 @@ extern "C" const _EGLDriver _eglDriver = {
+@@ -764,5 +1177,8 @@ extern "C" const _EGLDriver _eglDriver = {
     .CreatePbufferSurface = haiku_create_pbuffer_surface,
     .DestroySurface = haiku_destroy_surface,
     .QuerySurface = haiku_query_surface,
@@ -1224,7 +1260,7 @@ index 85a937d..958dbef 100644
  };
 diff --git a/src/egl/drivers/haiku/egl_haiku_agx_present.c b/src/egl/drivers/haiku/egl_haiku_agx_present.c
 new file mode 100644
-index 0000000..c3b489c
+index 00000000..c3b489c5
 --- /dev/null
 +++ b/src/egl/drivers/haiku/egl_haiku_agx_present.c
 @@ -0,0 +1,937 @@
@@ -2167,7 +2203,7 @@ index 0000000..c3b489c
 +}
 diff --git a/src/egl/drivers/haiku/egl_haiku_agx_present.h b/src/egl/drivers/haiku/egl_haiku_agx_present.h
 new file mode 100644
-index 0000000..55a4a1f
+index 00000000..55a4a1f0
 --- /dev/null
 +++ b/src/egl/drivers/haiku/egl_haiku_agx_present.h
 @@ -0,0 +1,77 @@
@@ -2250,7 +2286,7 @@ index 0000000..55a4a1f
 +#endif
 diff --git a/src/egl/drivers/haiku/haiku_glview_present.h b/src/egl/drivers/haiku/haiku_glview_present.h
 new file mode 100644
-index 0000000..bc91942
+index 00000000..bc919420
 --- /dev/null
 +++ b/src/egl/drivers/haiku/haiku_glview_present.h
 @@ -0,0 +1,108 @@
@@ -2363,7 +2399,7 @@ index 0000000..bc91942
 +
 +#endif /* HAIKU_GLVIEW_PRESENT_H */
 diff --git a/src/egl/egl-glvnd-symbols.txt b/src/egl/egl-glvnd-symbols.txt
-index 28a74b9..4eba614 100644
+index 28a74b9f..4eba6149 100644
 --- a/src/egl/egl-glvnd-symbols.txt
 +++ b/src/egl/egl-glvnd-symbols.txt
 @@ -2,3 +2,7 @@ __egl_Main
@@ -2375,7 +2411,7 @@ index 28a74b9..4eba614 100644
 +summit_haiku_present_release (optional)
 +summit_haiku_present_version (optional)
 diff --git a/src/egl/egl-glvnd.sym b/src/egl/egl-glvnd.sym
-index dea13b7..7bb89ef 100644
+index dea13b7e..7bb89efe 100644
 --- a/src/egl/egl-glvnd.sym
 +++ b/src/egl/egl-glvnd.sym
 @@ -1,5 +1,9 @@
@@ -2389,7 +2425,7 @@ index dea13b7..7bb89ef 100644
  		MesaGLInteropEGLQueryDeviceInfo;
  		MesaGLInteropEGLExportObject;
 diff --git a/src/egl/egl-symbols.txt b/src/egl/egl-symbols.txt
-index cf2c453..16f2709 100644
+index cf2c4534..16f27091 100644
 --- a/src/egl/egl-symbols.txt
 +++ b/src/egl/egl-symbols.txt
 @@ -45,3 +45,7 @@ eglWaitSync
@@ -2401,7 +2437,7 @@ index cf2c453..16f2709 100644
 +summit_haiku_present_release (optional)
 +summit_haiku_present_version (optional)
 diff --git a/src/egl/egl.sym b/src/egl/egl.sym
-index e2e7b13..ab01ebf 100644
+index e2e7b138..ab01ebf8 100644
 --- a/src/egl/egl.sym
 +++ b/src/egl/egl.sym
 @@ -1,5 +1,9 @@
@@ -2415,7 +2451,7 @@ index e2e7b13..ab01ebf 100644
  		MesaGLInteropEGL*;
  	local:
 diff --git a/src/egl/main/eglglvnd.c b/src/egl/main/eglglvnd.c
-index b9bec22..e6fcfcd 100644
+index b9bec229..e6fcfcd9 100644
 --- a/src/egl/main/eglglvnd.c
 +++ b/src/egl/main/eglglvnd.c
 @@ -57,10 +57,24 @@ __eglGLVNDGetVendorString(int name)
@@ -2444,7 +2480,7 @@ index b9bec22..e6fcfcd 100644
        assert(native_display == (void *)EGL_DEFAULT_DISPLAY);
        assert(attrib_list == NULL);
 diff --git a/src/egl/meson.build b/src/egl/meson.build
-index 7116969..1d1eb97 100644
+index 71169690..1d1eb974 100644
 --- a/src/egl/meson.build
 +++ b/src/egl/meson.build
 @@ -142,13 +142,17 @@ elif with_platform_haiku
@@ -2467,7 +2503,7 @@ index 7116969..1d1eb97 100644
    c_args_for_egl += [
      '-DEGLAPI=', '-DPUBLIC='
 diff --git a/src/gallium/drivers/asahi/agx_batch.c b/src/gallium/drivers/asahi/agx_batch.c
-index 9addbdd..6df6caa 100644
+index 9addbdd5..f7c00c25 100644
 --- a/src/gallium/drivers/asahi/agx_batch.c
 +++ b/src/gallium/drivers/asahi/agx_batch.c
 @@ -702,7 +702,14 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
@@ -2485,7 +2521,33 @@ index 9addbdd..6df6caa 100644
           batch_debug(batch, "Waits on shared BO @ 0x%" PRIx64, bo->va->addr);
  
           /* Get a sync file fd from the buffer */
-@@ -898,8 +905,13 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
+@@ -878,6 +885,25 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
+ 
+    u_rwlock_rdunlock(&screen->destroy_lock);
+ 
++#ifdef __HAIKU__
++   /* air/OS' apple_agx refuses the work of a context whose work made the
++    * GPU fault or time out (ECANCELED) and all work once the GPU is lost
++    * (ENODEV: its firmware crashed), and signals the submission's sync
++    * objects itself, so nothing waits for it. The context reports the loss
++    * (GL robustness) and goes on drawing nothing, rather than abort. */
++   if (ret) {
++      int error = errno;
++      if (!ctx->any_faults) {
++         fprintf(stderr, "asahi: the GPU refused this context's work (%s): "
++                 "the context is lost\n", strerror(error));
++      }
++      ctx->any_faults = true;
++      ctx->reset_status = error == ENODEV ? PIPE_UNKNOWN_CONTEXT_RESET
++                                          : PIPE_GUILTY_CONTEXT_RESET;
++      ret = 0;
++   }
++#endif
++
+    if (ret) {
+       if (compute) {
+          fprintf(stderr, "DRM_IOCTL_ASAHI_SUBMIT compute failed: %m\n");
+@@ -898,8 +924,13 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
     if (ret == ENODEV)
        abort();
  
@@ -2502,7 +2564,7 @@ index 9addbdd..6df6caa 100644
        int out_sync_fd = -1;
        int ret = drmSyncobjExportSyncFile(dev->fd, batch->syncobj, &out_sync_fd);
 diff --git a/src/gallium/drivers/asahi/agx_disk_cache.c b/src/gallium/drivers/asahi/agx_disk_cache.c
-index 7b79070..38e8e78 100644
+index 7b790706..38e8e78e 100644
 --- a/src/gallium/drivers/asahi/agx_disk_cache.c
 +++ b/src/gallium/drivers/asahi/agx_disk_cache.c
 @@ -208,12 +208,24 @@ agx_disk_cache_init(struct agx_screen *screen)
@@ -2531,7 +2593,7 @@ index 7b79070..38e8e78 100644
     char timestamp[41];
     _mesa_sha1_format(timestamp, id_sha1);
 diff --git a/src/gallium/drivers/asahi/agx_fence.c b/src/gallium/drivers/asahi/agx_fence.c
-index 51907f6..c36206b 100644
+index 51907f65..c36206bd 100644
 --- a/src/gallium/drivers/asahi/agx_fence.c
 +++ b/src/gallium/drivers/asahi/agx_fence.c
 @@ -52,8 +52,9 @@ agx_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
@@ -2602,7 +2664,7 @@ index 51907f6..c36206b 100644
     assert(!ret);
  
 diff --git a/src/gallium/drivers/asahi/agx_pipe.c b/src/gallium/drivers/asahi/agx_pipe.c
-index 226bf6c..847eb8d 100644
+index 226bf6c0..f689e027 100644
 --- a/src/gallium/drivers/asahi/agx_pipe.c
 +++ b/src/gallium/drivers/asahi/agx_pipe.c
 @@ -249,9 +249,15 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
@@ -2702,8 +2764,34 @@ index 226bf6c..847eb8d 100644
  
     agx_bo_unreference(&agx_screen->dev, rsrc->bo);
     FREE(rsrc);
+@@ -1718,6 +1782,10 @@ asahi_get_device_reset_status(struct pipe_context *pipe)
+ {
+    struct agx_context *ctx = agx_context(pipe);
+ 
++#ifdef __HAIKU__
++   if (ctx->any_faults)
++      return ctx->reset_status;
++#endif
+    return ctx->any_faults ? PIPE_GUILTY_CONTEXT_RESET : PIPE_NO_RESET;
+ }
+ 
+@@ -1756,6 +1824,14 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
+     */
+ 
+    ctx->queue_id = agx_create_command_queue(agx_device(screen), priority);
++#ifdef __HAIKU__
++   /* No queue: the GPU is lost (apple_agx), no new context on it */
++   if (ctx->queue_id == 0) {
++      u_upload_destroy(pctx->stream_uploader);
++      ralloc_free(ctx);
++      return NULL;
++   }
++#endif
+    ctx->virt_ring_idx = priority + 1;
+ 
+    pctx->destroy = agx_destroy_context;
 diff --git a/src/gallium/drivers/asahi/agx_public.h b/src/gallium/drivers/asahi/agx_public.h
-index f75df1d..351e02b 100644
+index f75df1d1..351e02b2 100644
 --- a/src/gallium/drivers/asahi/agx_public.h
 +++ b/src/gallium/drivers/asahi/agx_public.h
 @@ -14,6 +14,19 @@ struct renderonly;
@@ -2726,8 +2814,25 @@ index f75df1d..351e02b 100644
  #ifdef __cplusplus
  }
  #endif
+diff --git a/src/gallium/drivers/asahi/agx_state.h b/src/gallium/drivers/asahi/agx_state.h
+index 40e13304..28ace518 100644
+--- a/src/gallium/drivers/asahi/agx_state.h
++++ b/src/gallium/drivers/asahi/agx_state.h
+@@ -696,6 +696,12 @@ struct agx_context {
+    struct agx_bg_eot_cache bg_eot;
+ 
+    bool any_faults;
++#ifdef __HAIKU__
++   /* What glGetGraphicsResetStatus() reports once the kernel refused a
++    * submission: the context's own work made the GPU fault or time out
++    * (guilty), or the GPU is gone (unknown). */
++   enum pipe_reset_status reset_status;
++#endif
+ 
+    uint32_t syncobj;
+    uint32_t dummy_syncobj;
 diff --git a/src/gallium/winsys/asahi/drm/asahi_drm_winsys.c b/src/gallium/winsys/asahi/drm/asahi_drm_winsys.c
-index f08df35..ef34be9 100644
+index f08df35e..ef34be92 100644
 --- a/src/gallium/winsys/asahi/drm/asahi_drm_winsys.c
 +++ b/src/gallium/winsys/asahi/drm/asahi_drm_winsys.c
 @@ -19,6 +19,18 @@

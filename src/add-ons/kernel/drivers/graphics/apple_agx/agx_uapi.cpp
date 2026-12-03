@@ -178,6 +178,15 @@ deadline_from_nanoseconds(int64 nanoseconds)
 }
 
 
+//!	The CPU's counter (24 MHz) in nanoseconds: GET_TIME's and the user
+//!	time stamps' unit.
+static inline uint64
+ticks_to_nanoseconds(uint64 ticks)
+{
+	return ticks / 3 * 125 + (ticks % 3) * 125 / 3;
+}
+
+
 //	#pragma mark - fences, sync objects
 
 
@@ -394,8 +403,11 @@ AppleAGX::_RetireJobs()
 				store(&fGlobals->pending_submissions,
 					load(&fGlobals->pending_submissions) - job->render_count);
 				memory_sync();
-				for (uint32 r = 0; r < job->render_count; r++)
+				for (uint32 r = 0; r < job->render_count; r++) {
+					_FinishUserTimestamps(file, job->renders[r],
+						job->fence->error == B_OK);
 					_FinishRender(job->renders[r]);
+				}
 				queue->head = job->next;
 				if (queue->head == NULL)
 					queue->tail = NULL;
@@ -403,6 +415,7 @@ AppleAGX::_RetireJobs()
 				fJobsInFlight--;
 				fJobsCompleted++;
 				fRetiredSinceFlush++;
+				fLastProgress = system_time();
 				job->fence->signaled = true;
 				fence_put(job->fence);
 				free(job->renders);
@@ -442,6 +455,8 @@ AppleAGX::_FailAllJobs(status_t error)
 			while (queue->head != NULL) {
 				AgxJob* job = queue->head;
 				queue->head = job->next;
+				for (uint32 r = 0; r < job->render_count; r++)
+					_FinishUserTimestamps(file, job->renders[r], false);
 				job->fence->error = error;
 				job->fence->signaled = true;
 				fence_put(job->fence);
@@ -456,6 +471,278 @@ AppleAGX::_FailAllJobs(status_t error)
 	}
 	if (any)
 		fChanged.NotifyAll();
+}
+
+
+/*!	The GPU is gone for good (a firmware that stopped answering, or one
+	that crashed): every job ends with ENODEV, new clients are not taken
+	(the device answers no DRM_IOCTL_VERSION, so Mesa's asahi vendor steps
+	aside and new programs draw with softpipe), and the programs already
+	drawing go on without it: their submissions are refused, everything
+	else (buffers, sync objects) still answers.
+*/
+void
+AppleAGX::_DeviceLost(const char* reason)
+{
+	if (fState == STATE_CRASHED)
+		return;
+	strlcpy(fFailure, reason, sizeof(fFailure));
+	fState = STATE_CRASHED;
+	uint32 inFlight = fJobsInFlight;
+	_FailAllJobs(ENODEV);
+	TRACE_ALWAYS("the GPU is lost (%s): %" B_PRIu32 " jobs failed; new "
+		"programs draw without it until the next restart\n", reason,
+		inFlight);
+}
+
+
+/*!	The driver's thread, ten times a second: jobs in flight and none
+	retired for "watchdog" seconds (30 by default; the firmware itself
+	gives up on a job after about 6 s and is resumed) is a GPU that will
+	not come back: lost, rather than waits that never end.
+*/
+void
+AppleAGX::_CheckProgress()
+{
+	if (fJobsInFlight == 0 || fWatchdog <= 0 || fState != STATE_INITIALIZED)
+		return;
+	bigtime_t now = system_time();
+	if (fLastProgress == 0 || now - fLastProgress < fWatchdog)
+		return;
+	char reason[96];
+	snprintf(reason, sizeof(reason), "no job finished in %" B_PRId64 " s "
+		"with %" B_PRIu32 " in flight", (now - fLastProgress) / 1000000,
+		fJobsInFlight);
+	_DeviceLost(reason);
+}
+
+
+//!	The queue and the file that own an event slot.
+bool
+AppleAGX::_FindEventOwner(uint32 slot, AgxFile*& _file, AgxUserQueue*& _queue,
+	AgxWorkQueue*& _wq)
+{
+	for (AgxFile* file = fFiles; file != NULL; file = file->next) {
+		for (uint32 i = 0; i < file->queue_count; i++) {
+			AgxUserQueue* queue = file->queues[i];
+			if (queue == NULL)
+				continue;
+			AgxRenderQueue& rq = *queue->rq;
+			AgxWorkQueue* wqs[3] = { &rq.vtx, &rq.frag, &rq.comp };
+			for (int w = 0; w < 3; w++) {
+				if (wqs[w]->event_slot == (int32)slot) {
+					_file = file;
+					_queue = queue;
+					_wq = wqs[w];
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+
+/*!	A queue whose work made the GPU fault or time out: what it submits from
+	now on is refused (ECANCELED, Mesa then reports a lost context), what
+	is in flight finishes as the firmware lets it.
+*/
+void
+AppleAGX::_LoseQueue(AgxFile* file, AgxUserQueue* queue, status_t error)
+{
+	if (queue->lost != B_OK)
+		return;
+	queue->lost = error;
+	fLostQueues++;
+	TRACE_ALWAYS("queue %" B_PRIu32 " of file %" B_PRIu32 " (team %" B_PRId32
+		") lost: %s; %" B_PRIu32 " of its jobs in flight\n", queue->id,
+		file->id, file->team, strerror(error), queue->in_flight);
+}
+
+
+/*!	gpu.rs, mark_pending_events(): after a fault or a timeout, the work of
+	the event slots the firmware still waits on fails: with \a error where
+	it caused the failure (the event slot of a timeout, the VM slot of a
+	fault), ECANCELED elsewhere. Returns how many slots were pending.
+*/
+uint32
+AppleAGX::_MarkPendingEvents(int32 culpritSlot, int32 faultVmSlot,
+	status_t error)
+{
+	uint32 pending = 0;
+	for (uint32 i = 0; i < B_COUNT_OF(fGlobals->pending_stamps); i++) {
+		PendingStamp& stamp = fGlobals->pending_stamps[i];
+		uint32 info = load(&stamp.info);
+		if ((info & 1) == 0)
+			continue;
+		uint32 slot = (info >> 4) & 0x7f;
+		uint32 value = load(&stamp.wait_value);
+		pending++;
+		AgxFile* file;
+		AgxUserQueue* queue;
+		AgxWorkQueue* wq;
+		bool owned = _FindEventOwner(slot, file, queue, wq);
+		bool guilty = false;
+		if (owned) {
+			if (faultVmSlot >= 0)
+				guilty = queue->vm->vm.slot == faultVmSlot;
+			else if (culpritSlot >= 0)
+				guilty = (int32)slot == culpritSlot;
+			else
+				guilty = true;	// nothing tells which: all that waited
+			bool compute = wq == &queue->rq->comp;
+			uint32 failed = 0;
+			for (AgxJob* job = queue->head; job != NULL; job = job->next) {
+				if (compute ? !job->has_compute : !job->has_render)
+					continue;
+				uint32 jobValue = wq == &queue->rq->vtx ? job->vtx_value
+					: wq == &queue->rq->frag ? job->frag_value
+					: job->comp_value;
+				if (event_delta(jobValue, value) > 0)
+					break;
+				if (job->fence->error == B_OK) {
+					job->fence->error = guilty ? error : ECANCELED;
+					failed++;
+				}
+			}
+			if (guilty)
+				_LoseQueue(file, queue, error);
+			TRACE_ALWAYS("  pending: slot %" B_PRIu32 " (queue %" B_PRIu32
+				" of team %" B_PRId32 ") at %#" B_PRIx32 ": %" B_PRIu32
+				" jobs failed%s\n", slot, queue->id, file->team, value, failed,
+				guilty ? ", the culprit" : "");
+		} else {
+			TRACE_ALWAYS("  pending: slot %" B_PRIu32 " at %#" B_PRIx32 ", no "
+				"queue of ours\n", slot, value);
+		}
+		store(&stamp.info, (uint32)0);
+		store(&stamp.wait_value, (uint32)0);
+	}
+	// a fault names its VM: its queues are the culprits even where no
+	// stamp was pending any more
+	if (faultVmSlot >= 0) {
+		for (AgxFile* file = fFiles; file != NULL; file = file->next) {
+			for (uint32 i = 0; i < file->queue_count; i++) {
+				AgxUserQueue* queue = file->queues[i];
+				if (queue != NULL && queue->vm->vm.slot == faultVmSlot
+					&& queue->in_flight > 0)
+					_LoseQueue(file, queue, error);
+			}
+		}
+	}
+	memory_sync();
+	return pending;
+}
+
+
+/*!	A submission that does not go to the GPU (the GPU is lost, or its
+	queue): its output sync objects still get a fence, signaled with the
+	error, so that nothing waits for it for ever (Mesa's waits on the
+	batch, the other contexts' on the screen's timeline).
+*/
+void
+AppleAGX::_RefuseSubmission(AgxFile* file, const drm_asahi_sync* syncs,
+	uint32 inCount, uint32 count, status_t error)
+{
+	fRefusedSubmissions++;
+	AgxFence* fence = fence_create();
+	if (fence == NULL)
+		return;
+	fence->signaled = true;
+	fence->error = error;
+	for (uint32 i = inCount; i < count; i++) {
+		AgxSyncobj* syncobj = lookup_handle(file->syncobjs,
+			file->syncobj_count, syncs[i].handle);
+		if (syncobj == NULL)
+			continue;
+		if (syncs[i].sync_type == DRM_ASAHI_SYNC_SYNCOBJ)
+			syncobj_replace(syncobj, fence);
+		else
+			syncobj_add_point(syncobj, syncs[i].timeline_value, fence);
+	}
+	fence_put(fence);
+	fChanged.NotifyAll();
+}
+
+
+//	#pragma mark - user time stamps
+
+
+/*!	file.rs / queue/common.rs, get_timestamp_object(): the time stamp
+	objects a command names (handle 0: none), each referenced for the job;
+	bit n of \a _mask for the n-th.
+*/
+status_t
+AppleAGX::_ResolveTimestamps(AgxFile* file,
+	const drm_asahi_timestamp* const* stamps, uint32 count,
+	AgxTimestampObject** targets, uint64* offsets, uint32& _mask)
+{
+	_mask = 0;
+	for (uint32 i = 0; i < count; i++) {
+		if (stamps[i]->handle == 0)
+			continue;
+		AgxTimestampObject* object = lookup_handle(file->objects,
+			file->object_count, stamps[i]->handle);
+		status_t status = object == NULL ? ENOENT
+			: stamps[i]->offset > object->size - 8 || object->size < 8
+				? ERANGE : B_OK;
+		if (status != B_OK) {
+			for (uint32 j = 0; j < i; j++) {
+				if (targets[j] != NULL)
+					_PutTimestampObject(file, targets[j]);
+				targets[j] = NULL;
+			}
+			_mask = 0;
+			return status;
+		}
+		object->refs++;
+		targets[i] = object;
+		offsets[i] = stamps[i]->offset;
+		_mask |= 1u << i;
+	}
+	return B_OK;
+}
+
+
+void
+AppleAGX::_PutTimestampObject(AgxFile* file, AgxTimestampObject* object)
+{
+	if (--object->refs > 0)
+		return;
+	_ReleaseBo(file, object->bo);
+	free(object);
+}
+
+
+/*!	A job's user time stamps, which the firmware wrote into the job's own
+	object (_SubmitRender(): in its window for them), copied into the
+	buffers the user named (\a copy: the job ended well), the objects let
+	go. The firmware writes nanoseconds (the CPU's 24 MHz counter scaled,
+	GET_TIME's time base): measured on the M1 iMac, the values are the
+	counter's ticks times 125 / 3 (its own time stamps, which the driver
+	asks for in every command, are ticks).
+*/
+void
+AppleAGX::_FinishUserTimestamps(AgxFile* file, AgxRenderJob& job, bool copy)
+{
+	const uint64* written = (const uint64*)job.user_ts.cpu;
+	for (uint32 i = 0; i < 4; i++) {
+		AgxTimestampObject* object = job.user_ts_targets[i].object;
+		if (object == NULL)
+			continue;
+		job.user_ts_targets[i].object = NULL;
+		if (copy && written != NULL && object->bo->memory != NULL) {
+			uint64 value = load(&written[i]);
+			fTimestampsWritten++;
+			if (fTrace) {
+				TRACE_ALWAYS("user time stamp %" B_PRIu32 ": %" B_PRIu64
+					" ns\n", i, value);
+			}
+			memcpy(object->bo->memory->address + object->offset
+				+ job.user_ts_targets[i].offset, &value, sizeof(value));
+		}
+		_PutTimestampObject(file, object);
+	}
 }
 
 
@@ -484,7 +771,7 @@ AppleAGX::_FreeDeferred(AgxFile* file, bool all)
 		AgxDeferredFree* entry = *link;
 		if (all || entry->before_seq <= oldest) {
 			*link = entry->next;
-			delete_area(entry->area);
+			agx_memory_free(entry->memory);
 			free(entry);
 		} else
 			link = &entry->next;
@@ -532,7 +819,7 @@ AppleAGX::_ReleaseBo(AgxFile* file, AgxBo* bo)
 		AgxDeferredFree* entry
 			= (AgxDeferredFree*)malloc(sizeof(AgxDeferredFree));
 		if (entry != NULL) {
-			entry->area = bo->area;
+			entry->memory = bo->memory;
 			entry->size = bo->size;
 			entry->before_seq = file->next_seq;
 			entry->next = file->deferred;
@@ -545,7 +832,7 @@ AppleAGX::_ReleaseBo(AgxFile* file, AgxBo* bo)
 		free(bo);
 		return;
 	}
-	delete_area(bo->area);
+	agx_memory_free(bo->memory);
 	free(bo);
 }
 
@@ -658,15 +945,13 @@ AppleAGX::_BindRange(AgxFile* file, AgxUserVm* vm,
 	if (singlePage) {
 		for (uint64 offset = 0; status == B_OK && offset < op.range;
 				offset += AGX_UAT_PAGE_SIZE) {
-			status = vm->vm.table->Map(op.addr + offset,
-				bo->physical + op.offset, AGX_UAT_PAGE_SIZE, prot);
+			status = _MapBo(vm, op.addr + offset, bo, op.offset,
+				AGX_UAT_PAGE_SIZE, prot);
 			if (status != B_OK)
 				vm->vm.table->Unmap(op.addr, offset);
 		}
-	} else {
-		status = vm->vm.table->Map(op.addr, bo->physical + op.offset,
-			op.range, prot);
-	}
+	} else
+		status = _MapBo(vm, op.addr, bo, op.offset, op.range, prot);
 	if (status != B_OK) {
 		free(mapping);
 		TRACE_ALWAYS("bind of %#" B_PRIx64 "+%#" B_PRIx64 ": %s\n", op.addr,
@@ -682,6 +967,37 @@ AppleAGX::_BindRange(AgxFile* file, AgxUserVm* vm,
 	mapping->next = vm->mappings;
 	vm->mappings = mapping;
 	bo->refs++;
+	return B_OK;
+}
+
+
+/*!	[\a offset, \a offset + \a size) of a buffer at \a address of a VM:
+	its runs one by one (agx_memory.h); all or nothing.
+*/
+status_t
+AppleAGX::_MapBo(AgxUserVm* vm, uint64 address, AgxBo* bo, uint64 offset,
+	uint64 size, uint64 prot)
+{
+	if (bo->memory == NULL)
+		return vm->vm.table->Map(address, bo->physical + offset, size, prot);
+	uint64 done = 0;
+	while (done < size) {
+		uint64 contiguous;
+		phys_addr_t physical = agx_memory_physical(bo->memory, offset + done,
+			&contiguous);
+		if (contiguous == 0) {
+			vm->vm.table->Unmap(address, done);
+			return B_BAD_VALUE;
+		}
+		uint64 length = min_c(contiguous, size - done);
+		status_t status = vm->vm.table->Map(address + done, physical, length,
+			prot);
+		if (status != B_OK) {
+			vm->vm.table->Unmap(address, done);
+			return status;
+		}
+		done += length;
+	}
 	return B_OK;
 }
 
@@ -763,7 +1079,7 @@ void
 AppleAGX::_DestroyUserQueue(AgxFile* file, AgxUserQueue* queue)
 {
 	AgxUserVm* vm = queue->vm;
-	if (queue->in_flight > 0 || fState == STATE_CRASHED) {
+	if (queue->in_flight > 0 || (fState == STATE_CRASHED && queue->used)) {
 		TRACE_ALWAYS("queue %" B_PRIu32 ": %" B_PRIu32 " jobs never finished;"
 			" its memory is left to the GPU\n", queue->id, queue->in_flight);
 		// the VM and everything mapped stays too
@@ -881,18 +1197,37 @@ AppleAGX::_Submit(AgxFile* file, drm_asahi_submit& args)
 	if (commandCount == 0 || commandCount > MAX_COMMANDS_PER_SUBMISSION)
 		return EINVAL;
 
+	// a lost GPU or a lost queue: nothing more goes out
+	{
+		AgxUserQueue* queue = lookup_handle(file->queues, file->queue_count,
+			args.queue_id);
+		status_t refused = fState != STATE_INITIALIZED ? ENODEV
+			: queue->lost;
+		if (refused != B_OK) {
+			_RefuseSubmission(file, syncs, args.in_sync_count, syncCount,
+				refused);
+			return refused;
+		}
+	}
+
 	// the input fences and room in the rings (the firmware's own work
 	// only: they come)
 	bigtime_t deadline = system_time() + FENCE_TIMEOUT;
 	AgxUserQueue* queue;
 	while (true) {
 		_RetireJobs();
-		if (fState != STATE_INITIALIZED)
-			return ENODEV;
 		queue = lookup_handle(file->queues, file->queue_count,
 			args.queue_id);
 		if (queue == NULL)
 			return ENOENT;
+		// the GPU or the queue may have been lost while this waited
+		status_t refused = fState != STATE_INITIALIZED ? ENODEV
+			: queue->lost;
+		if (refused != B_OK) {
+			_RefuseSubmission(file, syncs, args.in_sync_count, syncCount,
+				refused);
+			return refused;
+		}
 		bool ready = true;
 		for (uint32 i = 0; i < inFenceCount; i++) {
 			if (!fence_done(inFences[i]))
@@ -935,6 +1270,24 @@ AppleAGX::_Submit(AgxFile* file, drm_asahi_submit& args)
 	// queue/mod.rs: what explicit barriers can wait for: index 0 is the
 	// work of earlier submissions (if any is left), n the n-th render
 	// (fragment) or compute command of this one
+	// the lab's deliberate failures (agx_tool inject, "inject_*_after")
+	uint32 inject = APPLE_AGX_INJECT_NONE;
+	if (renders > 0) {
+		if (fInjectAfter[0] != 0 && fJobsSubmitted + 1 >= fInjectAfter[0]) {
+			inject = APPLE_AGX_INJECT_TIMEOUT;
+			fInjectAfter[0] = 0;
+		} else if (fInjectAfter[1] != 0
+			&& fJobsSubmitted + 1 >= fInjectAfter[1]) {
+			inject = APPLE_AGX_INJECT_CRASH;
+			fInjectAfter[1] = 0;
+		} else if (fInjectKind != APPLE_AGX_INJECT_NONE
+			&& fJobsSubmitted >= fInjectAtJob
+			&& (fInjectTeam < 0 || fInjectTeam == file->team)) {
+			inject = fInjectKind;
+			fInjectKind = APPLE_AGX_INJECT_NONE;
+		}
+	}
+
 	struct Event {
 		bool valid;
 		uint32 value;
@@ -1030,15 +1383,25 @@ AppleAGX::_Submit(AgxFile* file, drm_asahi_submit& args)
 					drm_asahi_cmd_compute compute = {};
 					memcpy(&compute, body, min_c((size_t)header.size,
 						sizeof(compute)));
-					if (compute.ts.start.handle != 0
-						|| compute.ts.end.handle != 0) {
-						if (fTimestampsIgnored++ < 4)
-							TRACE_ALWAYS("submit: time stamps not written\n");
-						memset(&compute.ts, 0, sizeof(compute.ts));
-					}
+					// user time stamps (file.rs, get_timestamp_object())
+					const drm_asahi_timestamp* stamps[2] = {
+						&compute.ts.start, &compute.ts.end };
+					AgxTimestampObject* targets[4] = {};
+					uint64 offsets[4] = {};
+					uint32 mask = 0;
+					status = _ResolveTimestamps(file, stamps, 2, targets,
+						offsets, mask);
+					if (status != B_OK)
+						break;
+					memset(&compute.ts, 0, sizeof(compute.ts));
 					status = _SubmitCompute(rq, compute, computeAttachments,
-						computeCount, renderJob, waits, waitCount);
+						computeCount, renderJob, waits, waitCount, mask);
+					for (uint32 t = 0; t < 2; t++) {
+						renderJob.user_ts_targets[t].object = targets[t];
+						renderJob.user_ts_targets[t].offset = offsets[t];
+					}
 					if (status != B_OK) {
+						_FinishUserTimestamps(file, renderJob, false);
 						_FinishRender(renderJob);
 						TRACE_ALWAYS("submit: compute %" B_PRIu32 " of %"
 							B_PRIu32 ": %s\n", job->render_count + 1,
@@ -1059,20 +1422,63 @@ AppleAGX::_Submit(AgxFile* file, drm_asahi_submit& args)
 				drm_asahi_cmd_render render = {};
 				memcpy(&render, body, min_c((size_t)header.size,
 					sizeof(render)));
-				if (render.ts_vtx.start.handle != 0
-					|| render.ts_vtx.end.handle != 0
-					|| render.ts_frag.start.handle != 0
-					|| render.ts_frag.end.handle != 0) {
-					// user time stamps (timer queries) are not written yet
-					if (fTimestampsIgnored++ < 4)
-						TRACE_ALWAYS("submit: time stamps not written\n");
-					memset(&render.ts_vtx, 0, sizeof(render.ts_vtx));
-					memset(&render.ts_frag, 0, sizeof(render.ts_frag));
+				// user time stamps (timer queries): written by the firmware
+				// into an object of the job, copied when it is done
+				const drm_asahi_timestamp* stamps[4] = { &render.ts_vtx.start,
+					&render.ts_vtx.end, &render.ts_frag.start,
+					&render.ts_frag.end };
+				AgxTimestampObject* targets[4] = {};
+				uint64 offsets[4] = {};
+				uint32 mask = 0;
+				status = _ResolveTimestamps(file, stamps, 4, targets, offsets,
+					mask);
+				if (status != B_OK)
+					break;
+				memset(&render.ts_vtx, 0, sizeof(render.ts_vtx));
+				memset(&render.ts_frag, 0, sizeof(render.ts_frag));
+				uint64 crashItem = 0;
+				if (inject == APPLE_AGX_INJECT_TIMEOUT) {
+					// a vertex stream where the VM has nothing (soft faults:
+					// the GPU reads zeros and hangs; hard: it faults)
+					static const uint64 kCandidates[] = { 0x3e00000000ULL,
+						0x5e00000000ULL, 0x6e00000000ULL, 0x1e00000000ULL };
+					for (uint32 c = 0; c < B_COUNT_OF(kCandidates); c++) {
+						uint64 address = kCandidates[c];
+						if (queue->vm->vm.table->Lookup(address) != 0
+							|| (address + AGX_UAT_PAGE_SIZE
+									> queue->vm->kernel_start
+								&& address < queue->vm->kernel_end))
+							continue;
+						render.vdm_ctrl_stream_base = address;
+						fInjected++;
+						TRACE_ALWAYS("lab: the vertex stream of a render of "
+							"team %" B_PRId32 " (queue %" B_PRIu32 ") at %#"
+							B_PRIx64 ", where nothing is mapped\n",
+							file->team, queue->id, address);
+						break;
+					}
+					inject = APPLE_AGX_INJECT_NONE;
+				} else if (inject == APPLE_AGX_INJECT_CRASH) {
+					// the end of the firmware-private heap's range, never
+					// mapped (agx_driver.h): the firmware reads its work
+					// item there
+					crashItem = kIovaGpuRO - 0x100000;
+					fInjected++;
+					TRACE_ALWAYS("lab: the vertex work item of a render of "
+						"team %" B_PRId32 " (queue %" B_PRIu32 ") at %#"
+						B_PRIx64 ", where nothing is mapped: the firmware "
+						"will crash\n", file->team, queue->id, crashItem);
+					inject = APPLE_AGX_INJECT_NONE;
 				}
 				status = _SubmitRender(rq, render, vertexAttachments,
 					vertexCount, fragmentAttachments, fragmentCount,
-					renderJob, true, waits, waitCount);
+					renderJob, true, waits, waitCount, crashItem, mask);
+				for (uint32 t = 0; t < 4; t++) {
+					renderJob.user_ts_targets[t].object = targets[t];
+					renderJob.user_ts_targets[t].offset = offsets[t];
+				}
 				if (status != B_OK) {
+					_FinishUserTimestamps(file, renderJob, false);
 					_FinishRender(renderJob);
 					TRACE_ALWAYS("submit: render %" B_PRIu32 " of %" B_PRIu32
 						" (%ux%u): %s\n", job->render_count + 1, commandCount,
@@ -1110,7 +1516,9 @@ AppleAGX::_Submit(AgxFile* file, drm_asahi_submit& args)
 		queue->head = job;
 	queue->tail = job;
 	queue->in_flight++;
-	fJobsInFlight++;
+	queue->used = true;
+	if (fJobsInFlight++ == 0)
+		fLastProgress = job->submitted;
 	fJobsSubmitted++;
 
 	for (uint32 i = args.in_sync_count; i < syncCount; i++) {
@@ -1228,8 +1636,8 @@ AppleAGX::_GetParams(drm_asahi_get_params& args)
 	// user time stamps are always in nanoseconds
 	params.command_timestamp_frequency_hz = 1000000000;
 	// soft faults: the fault control Linux and macOS use (0xb), which
-	// Globals has (agx_initdata.cpp)
-	params.features = DRM_ASAHI_FEATURE_SOFT_FAULTS;
+	// Globals has unless the lab's settings say otherwise (file.rs)
+	params.features = fFaultControl == 0xb ? DRM_ASAHI_FEATURE_SOFT_FAULTS : 0;
 	size_t size = min_c((size_t)args.size, sizeof(params));
 	return copy_to_user(args.pointer, &params, size);
 }
@@ -1335,8 +1743,18 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 		stats.vm_slots--;	// slot 0 is the kernel's
 		return B_OK;
 	}
-	if (fState != STATE_INITIALIZED)
-		return ENODEV;
+	if (fState != STATE_INITIALIZED) {
+		// A lost GPU (its firmware crashed or stopped): no new clients
+		// (VERSION is Mesa's probe), no new contexts (QUEUE_CREATE: Mesa
+		// then makes none, and a program that recreates its contexts after
+		// a reset learns that the GPU is gone) and no work; what the
+		// programs already drawing hold still answers, so that they go on
+		// without the GPU instead of failing everywhere (Mesa asserts on
+		// most errors: _DeviceLost())
+		if (fState != STATE_CRASHED || nr == APPLE_AGX_HAIKU_NR_VERSION
+			|| nr == DRM_COMMAND_BASE + DRM_ASAHI_QUEUE_CREATE)
+			return ENODEV;
+	}
 
 	switch (nr) {
 		case APPLE_AGX_HAIKU_NR_VERSION:
@@ -1386,8 +1804,7 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 				return EINVAL;
 			uint64 ticks;
 			__asm__ __volatile__("isb; mrs %0, cntpct_el0" : "=r"(ticks));
-			// 24 MHz to nanoseconds
-			time->gpu_timestamp = ticks / 3 * 125 + (ticks % 3) * 125 / 3;
+			time->gpu_timestamp = ticks_to_nanoseconds(ticks);
 			return B_OK;
 		}
 
@@ -1409,36 +1826,25 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			AgxBo* bo = (AgxBo*)calloc(1, sizeof(AgxBo));
 			if (bo == NULL)
 				return ENOMEM;
-			void* address;
-			virtual_address_restrictions virtualRestrictions = {};
-			virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
-			physical_address_restrictions physicalRestrictions = {};
-			physicalRestrictions.alignment = AGX_UAT_PAGE_SIZE;
-			// not under the lock: the kernel clears the pages
+			// not under the lock: the pages are cleared
 			locker.Unlock();
-			area_id area = create_area_etc(B_SYSTEM_TEAM, "apple_agx bo",
-				size, B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA
-					| B_CLONEABLE_AREA, 0, 0, &virtualRestrictions,
-				&physicalRestrictions, &address);
-			if (area >= 0)
-				memset(address, 0, size);
+			AgxMemory* memory;
+			status_t status = agx_memory_allocate(size, &memory);
 			locker.Lock();
-			if (area < 0) {
+			if (status != B_OK) {
 				free(bo);
+				TRACE_ALWAYS("no buffer of %" B_PRIu64 " bytes: %s\n", size,
+					strerror(status));
 				return ENOMEM;
 			}
-			physical_entry entry;
-			get_memory_map(address, B_PAGE_SIZE, &entry, 1);
 			bo->refs = 1;
-			bo->area = area;
-			bo->address = (uint8*)address;
-			bo->physical = entry.address;
+			bo->memory = memory;
 			bo->size = size;
 			bo->flags = args->flags;
 			bo->vm_id = args->vm_id;
 			args->handle = add_handle(file->bos, file->bo_count, bo);
 			if (args->handle == 0) {
-				delete_area(area);
+				agx_memory_free(memory);
 				free(bo);
 				return ENOMEM;
 			}
@@ -1479,7 +1885,7 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			AgxBo* bo = lookup_handle(file->bos, file->bo_count, args->handle);
 			if (bo == NULL)
 				return ENOENT;
-			if (bo->frame_buffer)
+			if (bo->frame_buffer || bo->memory == NULL)
 				return EINVAL;
 			void* address = (void*)(addr_t)args->address;
 			bool exact = address != NULL;
@@ -1488,7 +1894,8 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			area_id area = vm_clone_area(team_get_current_team_id(),
 				"apple_agx bo", &address,
 				exact ? B_EXACT_ADDRESS : B_RANDOMIZED_ANY_ADDRESS,
-				B_READ_AREA | B_WRITE_AREA, REGION_NO_PRIVATE_MAP, bo->area,
+				B_READ_AREA | B_WRITE_AREA, REGION_NO_PRIVATE_MAP,
+				bo->memory->area,
 				true);
 			if (area < 0)
 				return area;
@@ -1522,7 +1929,7 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			if (bo == NULL)
 				return ENOMEM;
 			bo->refs = 1;
-			bo->area = -1;
+			bo->memory = NULL;
 			bo->physical = base;
 			bo->size = size;
 			bo->frame_buffer = true;
@@ -1565,10 +1972,20 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 				if (args->offset + args->range < args->offset
 					|| args->offset + args->range > bo->size)
 					return EINVAL;
-				uint32 handle = add_handle(file->objects, file->object_count,
-					bo);
-				if (handle == 0)
+				AgxTimestampObject* object = (AgxTimestampObject*)malloc(
+					sizeof(AgxTimestampObject));
+				if (object == NULL)
 					return ENOMEM;
+				object->refs = 1;
+				object->bo = bo;
+				object->offset = args->offset;
+				object->size = args->range;
+				uint32 handle = add_handle(file->objects, file->object_count,
+					object);
+				if (handle == 0) {
+					free(object);
+					return ENOMEM;
+				}
 				bo->refs++;
 				args->object_handle = handle;
 				return B_OK;
@@ -1577,12 +1994,12 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 				if (args->range != 0 || args->offset != 0 || args->flags != 0
 					|| args->handle != 0)
 					return EINVAL;
-				AgxBo* bo = lookup_handle(file->objects, file->object_count,
-					args->object_handle);
-				if (bo == NULL)
+				AgxTimestampObject* object = lookup_handle(file->objects,
+					file->object_count, args->object_handle);
+				if (object == NULL)
 					return ENOENT;
 				file->objects[args->object_handle - 1] = NULL;
-				_ReleaseBo(file, bo);
+				_PutTimestampObject(file, object);
 				return B_OK;
 			}
 			return EINVAL;
@@ -1945,7 +2362,7 @@ AppleAGX::CloseFile(AgxFile* file)
 	uint32 buffers = 0;
 	for (uint32 i = 0; i < file->object_count; i++) {
 		if (file->objects[i] != NULL)
-			_ReleaseBo(file, file->objects[i]);
+			_PutTimestampObject(file, file->objects[i]);
 	}
 	for (uint32 i = 0; i < file->vm_count; i++) {
 		AgxUserVm* vm = file->vms[i];
