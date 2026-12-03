@@ -32,6 +32,21 @@ enum {
 	APPLE_AGX_INJECT,
 		// apple_agx_inject: a deliberate failure in a coming submission of
 		// a client (only with "lab_faults true" in the driver's settings)
+	APPLE_AGX_FRAGMENT,
+		// apple_agx_fragment: free memory cut into runs of 16 KiB at most
+		// and kept so, or given back (bytes 0; "lab_faults true" too)
+};
+
+typedef struct apple_agx_fragment {
+	uint64	bytes;		// in: how much free memory to cut (0: give back)
+	uint64	held;		// out: what the driver keeps of it
+} apple_agx_fragment;
+
+enum {
+	APPLE_AGX_ALLOCATION_CONTIGUOUS = 0,
+		// one physically contiguous run per allocation (create_area_etc())
+	APPLE_AGX_ALLOCATION_RUNS,
+		// what buffer objects are made of: 16 KiB aligned runs
 };
 
 enum {
@@ -90,6 +105,8 @@ typedef struct apple_agx_allocation_test {
 	uint32	mean_us;
 	uint32	over_1ms;		// allocations that took 1 ms or more
 	uint32	largest;		// the largest size tried, bytes
+	uint32	mode;			// in: APPLE_AGX_ALLOCATION_*
+	uint64	pieces;			// out: runs the allocations were made of
 } apple_agx_allocation_test;
 
 

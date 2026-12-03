@@ -20,7 +20,9 @@
  *	agxgl info
  *		GL_RENDERER, GL_VERSION, GL_EXTENSIONS' length
  *
- * Environment: AGXGL_LIST=1 prints every frame's hash; AGXGL_READ_EVERY=n
+ * Environment: AGXGL_LIST=1 prints every frame's hash; AGXGL_TIMER=1 times
+ * each frame with EXT_disjoint_timer_query (GL_TIME_ELAPSED_EXT, a
+ * GL_TIMESTAMP_EXT against glGetInteger64v()); AGXGL_READ_EVERY=n
  * reads back every n-th frame only (0: the last; frames queue up on the
  * GPU); AGXGL_RINGS and AGXGL_SIDES make the torus finer (more geometry
  * than the tiler heap holds at first). The trigonometry is the program's
@@ -72,6 +74,7 @@ extern EGLBoolean eglMakeCurrent(EGLDisplay, EGLSurface, EGLSurface,
 extern EGLBoolean eglDestroyContext(EGLDisplay, EGLContext);
 extern EGLint eglGetError(void);
 extern EGLBoolean eglTerminate(EGLDisplay);
+extern void (*eglGetProcAddress(const char*))(void);
 
 typedef unsigned int GLenum;
 typedef unsigned int GLuint;
@@ -128,6 +131,16 @@ typedef intptr_t GLsizeiptr;
 #define GL_STATIC_DRAW			0x88E4
 #define GL_NO_ERROR				0
 
+// EXT_disjoint_timer_query (AGXGL_TIMER=1)
+#define GL_QUERY_RESULT_EXT		0x8866
+#define GL_TIME_ELAPSED_EXT		0x88BF
+#define GL_TIMESTAMP_EXT		0x8E28
+typedef void (*GenQueries)(GLsizei, GLuint*);
+typedef void (*BeginQuery)(GLenum, GLuint);
+typedef void (*EndQuery)(GLenum);
+typedef void (*QueryCounter)(GLuint, GLenum);
+typedef void (*GetQueryObjectui64)(GLuint, GLenum, uint64_t*);
+typedef void (*GetInteger64)(GLenum, int64_t*);
 extern void glGenFramebuffers(GLsizei, GLuint*);
 extern void glBindFramebuffer(GLenum, GLuint);
 extern void glGenRenderbuffers(GLsizei, GLuint*);
@@ -741,8 +754,45 @@ run_scene(int frames, int width, int height, const char* ppm)
 	int readEvery = getenv("AGXGL_READ_EVERY") != NULL
 		? atoi(getenv("AGXGL_READ_EVERY")) : 1;
 	uint32_t all = 0x811c9dc5, firstHash = 0, lastHash = 0;
+	// AGXGL_TIMER=1: each frame's GPU time (GL_TIME_ELAPSED_EXT) against
+	// the processor's for draw and read back, and a GL_TIMESTAMP_EXT at its
+	// start against glGetInteger64v(GL_TIMESTAMP_EXT) just before
+	int timer = getenv("AGXGL_TIMER") != NULL;
+	GenQueries genQueries = NULL;
+	BeginQuery beginQuery = NULL;
+	EndQuery endQuery = NULL;
+	QueryCounter queryCounter = NULL;
+	GetQueryObjectui64 getQueryObject = NULL;
+	GetInteger64 getInteger64 = NULL;
+	GLuint queries[2];
+	double gpuSum = 0, cpuSum = 0, gpuMin = 1e30, gpuMax = 0;
+	double stampMin = 1e30, stampMax = -1e30;
+	int timed = 0;
+	if (timer) {
+		genQueries = (GenQueries)eglGetProcAddress("glGenQueriesEXT");
+		beginQuery = (BeginQuery)eglGetProcAddress("glBeginQueryEXT");
+		endQuery = (EndQuery)eglGetProcAddress("glEndQueryEXT");
+		queryCounter = (QueryCounter)eglGetProcAddress("glQueryCounterEXT");
+		getQueryObject = (GetQueryObjectui64)eglGetProcAddress(
+			"glGetQueryObjectui64vEXT");
+		getInteger64 = (GetInteger64)eglGetProcAddress("glGetInteger64vEXT");
+		if (genQueries == NULL || beginQuery == NULL || endQuery == NULL
+			|| queryCounter == NULL || getQueryObject == NULL
+			|| getInteger64 == NULL) {
+			fprintf(stderr, "no EXT_disjoint_timer_query\n");
+			return 1;
+		}
+		genQueries(2, queries);
+	}
 	double start = now_seconds();
 	for (int frame = 0; frame < frames; frame++) {
+		double frameStart = now_seconds();
+		int64_t cpuStamp = 0;
+		if (timer) {
+			getInteger64(GL_TIMESTAMP_EXT, &cpuStamp);
+			queryCounter(queries[1], GL_TIMESTAMP_EXT);
+			beginQuery(GL_TIME_ELAPSED_EXT, queries[0]);
+		}
 		// pass 1: the torus, turned by a degree a frame
 		glBindFramebuffer(GL_FRAMEBUFFER, framebuffers[0]);
 		glViewport(0, 0, width, height);
@@ -787,6 +837,31 @@ run_scene(int frames, int width, int height, const char* ppm)
 		glUseProgram(blend);
 		glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, kTriangle);
 		glDrawArrays(GL_TRIANGLES, 0, 3);
+		if (timer) {
+			endQuery(GL_TIME_ELAPSED_EXT);
+			glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+			uint64_t elapsed = 0, stamp = 0;
+			getQueryObject(queries[0], GL_QUERY_RESULT_EXT, &elapsed);
+			getQueryObject(queries[1], GL_QUERY_RESULT_EXT, &stamp);
+			double cpu = (now_seconds() - frameStart) * 1e9;
+			gpuSum += elapsed;
+			cpuSum += cpu;
+			if (elapsed < gpuMin)
+				gpuMin = elapsed;
+			if (elapsed > gpuMax)
+				gpuMax = elapsed;
+			double difference = (double)stamp - (double)cpuStamp;
+			if (difference < stampMin)
+				stampMin = difference;
+			if (difference > stampMax)
+				stampMax = difference;
+			timed++;
+			if (listFrames) {
+				printf("frame %d: GPU %llu ns, processor %.0f ns, time stamp "
+					"%+.0f ns after glGetInteger64v()'s\n", frame,
+					(unsigned long long)elapsed, cpu, difference);
+			}
+		}
 
 		if (frame != frames - 1
 			&& (readEvery <= 0 || frame % readEvery != 0))
@@ -805,6 +880,12 @@ run_scene(int frames, int width, int height, const char* ppm)
 		" %.1f frames/s (%.2f ms a frame, read back included); GL error %#x\n",
 		frames, width, height, all, firstHash, lastHash, frames / seconds,
 		seconds * 1000 / frames, glGetError());
+	if (timed > 0) {
+		printf("timer: %d frames, GPU %.0f ns a frame (%.0f to %.0f), the "
+			"processor's draw and wait %.0f ns; GL_TIMESTAMP_EXT %+.0f to "
+			"%+.0f ns from glGetInteger64v()'s\n", timed, gpuSum / timed,
+			gpuMin, gpuMax, cpuSum / timed, stampMin, stampMax);
+	}
 	if (ppm != NULL)
 		write_ppm(ppm, pixels, width, height);
 	free(pixels);

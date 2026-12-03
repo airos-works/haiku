@@ -58,6 +58,7 @@ static const uint32 kOpStartVertex = 0x22;
 static const uint32 kOpFinalizeVertex = 0x23;
 static const uint32 kOpStartFragment = 0x24;
 static const uint32 kOpFinalizeFragment = 0x25;
+static const uint32 kOpTimestamp = 0x19;
 static const uint32 kOpStartCompute = 0x29;
 static const uint32 kOpFinalizeCompute = 0x2a;
 static const uint32 kPipeVertexBit = 1 << 0;
@@ -143,6 +144,38 @@ fnv1a(const uint8* data, size_t size)
 }
 
 
+/*!	microseq.rs, Timestamp: the firmware writes the time into the
+	command's user time stamp pointers (\a start: the start's, before the
+	wait for the pipe; else the end's, after it). The offsets are those of
+	the command's (\a run) fields.
+*/
+static size_t
+add_timestamp_op(uint8* ops, size_t offset, bool start, uint64 run,
+	size_t commandTime, size_t pointers, size_t userPointers, size_t unkTs,
+	uint64 workQueue)
+{
+	TimestampOp& op = *(TimestampOp*)(ops + offset);
+	op.header = kOpTimestamp | (start ? 1u << 31 : 0);
+	set(op.command_time, run + commandTime);
+	set(op.ts_pointers, run + pointers);
+	set(op.update_ts, run + pointers + (start
+		? offsetof(TimestampPointers, start_addr)
+		: offsetof(TimestampPointers, end_addr)));
+	set(op.work_queue, workQueue);
+	set(op.user_ts_pointers, run + userPointers);
+	set(op.unk_ts, run + unkTs);
+	op.uuid = 0;
+	op.unk_30_padding = 0;
+	return offset + sizeof(TimestampOp);
+}
+
+#define TIMESTAMP_OP(ops, offset, start, type, run, workQueue) \
+	add_timestamp_op(ops, offset, start, run, offsetof(type, command_time), \
+		offsetof(type, timestamp_pointers), \
+		offsetof(type, user_timestamp_pointers), offsetof(type, unk_ts), \
+		workQueue)
+
+
 //	#pragma mark - objects
 
 
@@ -180,7 +213,7 @@ uint32
 AppleAGX::_LiveObjects()
 {
 	return fPrivate.Objects() + fGpuRO.Objects() + fShared.Objects()
-		+ fSharedRO.Objects() + fGpu.Objects();
+		+ fSharedRO.Objects() + fGpu.Objects() + fTimestamps.Objects();
 }
 
 
@@ -980,7 +1013,8 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 	const drm_asahi_attachment* vertexAttachments, uint32 vertexAttachmentCount,
 	const drm_asahi_attachment* fragmentAttachments,
 	uint32 fragmentAttachmentCount, AgxRenderJob& job, bool submit,
-	const AgxWait* waits, uint32 waitCount, uint64 crashItem)
+	const AgxWait* waits, uint32 waitCount, uint64 crashItem,
+	uint32 userTimestamps)
 {
 	memset(&job, 0, sizeof(job));
 	AgxVm& vm = *queue.vm;
@@ -1137,11 +1171,24 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 	const uint32 tilingControl = 0xa041 | 1;	// t8103.rs; no clustering
 	const uint32 clientSequence = queue.id & 0xff;
 
+	// user time stamps (timer queries): the firmware writes them into an
+	// object of ours, the driver copies them into the user's buffer when
+	// the job is done (agx_uapi.cpp): no user memory in the firmware's half
+	const bool vertexTimestamps = (userTimestamps & 3) != 0;
+	const bool fragmentTimestamps = (userTimestamps & 0xc) != 0;
+	GpuObject userTs = {};
+	if (userTimestamps != 0) {
+		OBJECT(fTimestamps, sizeof(RenderTimestamps), userTs);
+		memset(userTs.cpu, 0, sizeof(RenderTimestamps));
+		job.user_ts = userTs;
+	}
+
 	// the fragment command and its micro sequence
 	GpuObject fragment, fragmentSequence;
 	OBJECT(fGpuRO, sizeof(RunFragment), fragment);
 	const size_t fragmentSequenceSize = sizeof(StartFragment) + sizeof(uint32)
-		+ sizeof(FinalizeFragment) + sizeof(uint32);
+		+ sizeof(FinalizeFragment) + sizeof(uint32)
+		+ (fragmentTimestamps ? 2 * sizeof(TimestampOp) : 0);
 	OBJECT(fPrivate, fragmentSequenceSize, fragmentSequence);
 	job.run_fragment = fragment;
 	job.frag_sequence = fragmentSequence;
@@ -1174,8 +1221,16 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 		set(start.notifier_buf, notifierBuffer);
 		size_t offset = sizeof(StartFragment);
 
+		if (fragmentTimestamps) {
+			offset = TIMESTAMP_OP(ops, offset, true, RunFragment, f,
+				queue.frag.info.gpu);
+		}
 		*(uint32*)(ops + offset) = kOpWaitForIdle | (kPipeFragmentBit << 8);
 		offset += sizeof(uint32);
+		if (fragmentTimestamps) {
+			offset = TIMESTAMP_OP(ops, offset, false, RunFragment, f,
+				queue.frag.info.gpu);
+		}
 
 		FinalizeFragment& finalize = *(FinalizeFragment*)(ops + offset);
 		finalize.header = kOpFinalizeFragment;
@@ -1327,6 +1382,14 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 			+ offsetof(JobTimestamps, start));
 		set(r.timestamp_pointers.end_addr, timestamps.gpu
 			+ offsetof(RenderTimestamps, frag) + offsetof(JobTimestamps, end));
+		if (fragmentTimestamps) {
+			set(r.user_timestamp_pointers.start_addr, userTs.gpu
+				+ offsetof(RenderTimestamps, frag)
+				+ offsetof(JobTimestamps, start));
+			set(r.user_timestamp_pointers.end_addr, userTs.gpu
+				+ offsetof(RenderTimestamps, frag)
+				+ offsetof(JobTimestamps, end));
+		}
 		r.client_sequence = clientSequence;
 	}
 
@@ -1347,7 +1410,8 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 	GpuObject vertex, vertexSequence;
 	OBJECT(fGpuRO, sizeof(RunVertex), vertex);
 	const size_t vertexSequenceSize = sizeof(StartVertex) + sizeof(uint32)
-		+ sizeof(FinalizeVertex) + sizeof(uint32);
+		+ sizeof(FinalizeVertex) + sizeof(uint32)
+		+ (vertexTimestamps ? 2 * sizeof(TimestampOp) : 0);
 	OBJECT(fPrivate, vertexSequenceSize, vertexSequence);
 	job.run_vertex = vertex;
 	job.vtx_sequence = vertexSequence;
@@ -1377,8 +1441,16 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 		start.unk_178 = 1;	// no clustering
 		size_t offset = sizeof(StartVertex);
 
+		if (vertexTimestamps) {
+			offset = TIMESTAMP_OP(ops, offset, true, RunVertex, v,
+				queue.vtx.info.gpu);
+		}
 		*(uint32*)(ops + offset) = kOpWaitForIdle | (kPipeVertexBit << 8);
 		offset += sizeof(uint32);
+		if (vertexTimestamps) {
+			offset = TIMESTAMP_OP(ops, offset, false, RunVertex, v,
+				queue.vtx.info.gpu);
+		}
 
 		FinalizeVertex& finalize = *(FinalizeVertex*)(ops + offset);
 		finalize.header = kOpFinalizeVertex;
@@ -1461,6 +1533,14 @@ AppleAGX::_SubmitRender(AgxRenderQueue& queue, const drm_asahi_cmd_render& cmd,
 			+ offsetof(RenderTimestamps, vtx) + offsetof(JobTimestamps, start));
 		set(r.timestamp_pointers.end_addr, timestamps.gpu
 			+ offsetof(RenderTimestamps, vtx) + offsetof(JobTimestamps, end));
+		if (vertexTimestamps) {
+			set(r.user_timestamp_pointers.start_addr, userTs.gpu
+				+ offsetof(RenderTimestamps, vtx)
+				+ offsetof(JobTimestamps, start));
+			set(r.user_timestamp_pointers.end_addr, userTs.gpu
+				+ offsetof(RenderTimestamps, vtx)
+				+ offsetof(JobTimestamps, end));
+		}
 		r.client_sequence = clientSequence;
 	}
 #undef OBJECT
@@ -1551,7 +1631,7 @@ status_t
 AppleAGX::_SubmitCompute(AgxRenderQueue& queue,
 	const drm_asahi_cmd_compute& cmd, const drm_asahi_attachment* attachments,
 	uint32 attachmentCount, AgxRenderJob& job, const AgxWait* waits,
-	uint32 waitCount)
+	uint32 waitCount, uint32 userTimestamps)
 {
 	memset(&job, 0, sizeof(job));
 	job.compute = true;
@@ -1613,10 +1693,18 @@ AppleAGX::_SubmitCompute(AgxRenderQueue& queue,
 		b.internal_barrier_type = 1;
 	}
 
+	// user time stamps, as for a render (_SubmitRender())
+	GpuObject userTs = {};
+	if (userTimestamps != 0) {
+		OBJECT(fTimestamps, sizeof(JobTimestamps), userTs, 0x80);
+		memset(userTs.cpu, 0, sizeof(JobTimestamps));
+		job.user_ts = userTs;
+	}
 	GpuObject run, sequence;
 	OBJECT(fGpuRO, sizeof(RunCompute), run, 0x80);
 	const size_t sequenceSize = sizeof(StartCompute) + sizeof(uint32)
-		+ sizeof(FinalizeCompute) + sizeof(uint32);
+		+ sizeof(FinalizeCompute) + sizeof(uint32)
+		+ (userTimestamps != 0 ? 2 * sizeof(TimestampOp) : 0);
 	OBJECT(fPrivate, sequenceSize, sequence, 0x80);
 #undef OBJECT
 	uint64 r = run.gpu;
@@ -1639,8 +1727,24 @@ AppleAGX::_SubmitCompute(AgxRenderQueue& queue,
 		set(start.notifier_buf, notifierBuffer);
 		size_t offset = sizeof(StartCompute);
 
+		if (userTimestamps != 0) {
+			// compute.rs: its "unk_ts" is the context store request
+			offset = add_timestamp_op(ops, offset, true, r,
+				offsetof(RunCompute, command_time),
+				offsetof(RunCompute, timestamp_pointers),
+				offsetof(RunCompute, user_timestamp_pointers),
+				offsetof(RunCompute, context_store_req), queue.comp.info.gpu);
+		}
 		*(uint32*)(ops + offset) = kOpWaitForIdle | (kPipeComputeBit << 8);
 		offset += sizeof(uint32);
+		if (userTimestamps != 0) {
+			// compute.rs: its "unk_ts" is the context store request
+			offset = add_timestamp_op(ops, offset, false, r,
+				offsetof(RunCompute, command_time),
+				offsetof(RunCompute, timestamp_pointers),
+				offsetof(RunCompute, user_timestamp_pointers),
+				offsetof(RunCompute, context_store_req), queue.comp.info.gpu);
+		}
 
 		FinalizeCompute& finalize = *(FinalizeCompute*)(ops + offset);
 		finalize.header = kOpFinalizeCompute;
@@ -1700,6 +1804,12 @@ AppleAGX::_SubmitCompute(AgxRenderQueue& queue,
 			+ offsetof(JobTimestamps, start));
 		set(c.timestamp_pointers.end_addr, timestamps.gpu
 			+ offsetof(JobTimestamps, end));
+		if (userTimestamps != 0) {
+			set(c.user_timestamp_pointers.start_addr, userTs.gpu
+				+ offsetof(JobTimestamps, start));
+			set(c.user_timestamp_pointers.end_addr, userTs.gpu
+				+ offsetof(JobTimestamps, end));
+		}
 		c.client_sequence = queue.id & 0xff;
 	}
 

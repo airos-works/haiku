@@ -10,6 +10,7 @@
 
 
 #include "apple_agx.h"
+#include "agx_memory.h"
 
 #include <condition_variable.h>
 
@@ -46,6 +47,8 @@ static const uint64 kIovaSharedRO = 0xffffffaa00000000ULL;
 static const uint64 kIovaGpu = 0xffffffac00000000ULL;
 static const uint64 kIovaRTKit = 0xffffffae00000000ULL;
 static const uint64 kIovaRTKitEnd = 0xffffffae10000000ULL;
+static const uint64 kIovaTimestamps = 0xffffffae10000000ULL;	// gpu.rs:
+static const uint64 kIovaTimestampsEnd = 0xffffffae14000000ULL;	// user ones
 static const uint64 kIovaMMIO = 0xffffffaf00000000ULL;
 static const uint64 kIovaMMIOEnd = 0xffffffb000000000ULL;
 
@@ -270,6 +273,13 @@ struct AgxRenderJob {
 	GpuObject	scene;
 	GpuObject	barrier;
 	GpuObject	init_buffer;
+	GpuObject	user_ts;		// what the firmware wrote for the user's time
+								// stamps (RenderTimestamps, JobTimestamps)
+	struct {
+		struct AgxTimestampObject* object;	// referenced; NULL: none
+		uint64	offset;
+	}			user_ts_targets[4];	// render: vertex start, end, fragment
+									// start, end; compute: start, end
 };
 
 
@@ -283,19 +293,28 @@ struct AgxFence {
 	status_t	error;
 };
 
-/*!	A buffer object: physically contiguous, 16 KiB aligned memory (the
-	GPU's pages are 16 KiB, the CPU's 4 KiB), referenced by its handle and
-	by every mapping into a VM.
+/*!	A buffer object: 16 KiB aligned runs of memory (the GPU's pages are
+	16 KiB, the CPU's 4 KiB: agx_memory.h), referenced by its handle and by
+	every mapping into a VM.
 */
 struct AgxBo {
 	int32		refs;
-	area_id		area;
-	uint8*		address;
-	phys_addr_t	physical;
+	AgxMemory*	memory;			// NULL: the frame buffer
+	phys_addr_t	physical;		// the frame buffer's
 	uint64		size;
 	uint32		flags;			// DRM_ASAHI_GEM_*
 	uint32		vm_id;			// DRM_ASAHI_GEM_VM_PRIVATE: its VM
 	bool		frame_buffer;	// the boot frame buffer: no area, never freed
+};
+
+/*!	A buffer's range bound as a time stamp object (GEM_BIND_OBJECT): the
+	driver copies the user time stamps of the jobs that name it there.
+*/
+struct AgxTimestampObject {
+	int32		refs;			// its handle and the jobs that name it
+	AgxBo*		bo;				// referenced
+	uint64		offset;
+	uint64		size;
 };
 
 //!	A range of a user VM bound to (part of) a buffer.
@@ -371,7 +390,7 @@ struct AgxSyncobj {
 //!	A buffer's memory, freed once the jobs that might use it are done.
 struct AgxDeferredFree {
 	AgxDeferredFree* next;
-	area_id		area;
+	AgxMemory*	memory;
 	uint64		size;
 	uint64		before_seq;		// jobs of the file before this one
 };
@@ -389,7 +408,7 @@ struct AgxFile {
 	uint32		vm_count;
 	AgxUserQueue** queues;
 	uint32		queue_count;
-	AgxBo**		objects;		// GEM_BIND_OBJECT's (time stamp buffers)
+	AgxTimestampObject** objects;	// GEM_BIND_OBJECT's (time stamps)
 	uint32		object_count;
 	uint64		next_seq;
 	AgxDeferredFree* deferred;
@@ -517,12 +536,14 @@ private:
 									AgxRenderJob& job, bool submit,
 									const AgxWait* waits = NULL,
 									uint32 waitCount = 0,
-									uint64 crashItem = 0);
+									uint64 crashItem = 0,
+									uint32 userTimestamps = 0);
 			status_t			_SubmitCompute(AgxRenderQueue& queue,
 									const drm_asahi_cmd_compute& cmd,
 									const drm_asahi_attachment* attachments,
 									uint32 attachmentCount, AgxRenderJob& job,
-									const AgxWait* waits, uint32 waitCount);
+									const AgxWait* waits, uint32 waitCount,
+									uint32 userTimestamps = 0);
 			bool				_StampReached(const AgxWorkQueue& wq,
 									uint32 value);
 			uint32				_RingFree(const AgxWorkQueue& wq);
@@ -537,6 +558,15 @@ private:
 			status_t			_WaitRender(AgxRenderQueue& queue,
 									AgxRenderJob& job, bigtime_t timeout);
 			void				_FinishRender(AgxRenderJob& job);
+			void				_FinishUserTimestamps(AgxFile* file,
+										AgxRenderJob& job, bool copy);
+			void				_PutTimestampObject(AgxFile* file,
+										AgxTimestampObject* object);
+			status_t			_ResolveTimestamps(AgxFile* file,
+										const drm_asahi_timestamp* const* stamps,
+										uint32 count,
+										AgxTimestampObject** targets,
+										uint64* offsets, uint32& _mask);
 			void				_HandleFault(int32 culpritSlot, bool timeout);
 			uint32				_MarkPendingEvents(int32 culpritSlot,
 										int32 faultVmSlot, status_t error);
@@ -565,6 +595,9 @@ private:
 			status_t			_BindRange(AgxFile* file, AgxUserVm* vm,
 									const drm_asahi_gem_bind_op& op);
 			void				_DropBoMappings(AgxFile* file, AgxBo* bo);
+			status_t			_MapBo(AgxUserVm* vm, uint64 address,
+										AgxBo* bo, uint64 offset, uint64 size,
+										uint64 prot);
 			void				_PutUserVm(AgxFile* file, AgxUserVm* vm);
 			status_t			_WaitQueueIdle(AgxUserQueue* queue,
 									bigtime_t timeout);
@@ -629,6 +662,7 @@ private:
 			GpuHeap				fSharedRO;
 			GpuHeap				fGpu;
 			GpuHeap				fGpuRO;
+			GpuHeap				fTimestamps;	// user time stamps
 			GpuRTKitMemory		fRTKitMemory;
 			AppleRTKit			fRTKit;
 			bool				fRTKitUp;
@@ -715,7 +749,7 @@ private:
 			uint64				fJobsCompleted;
 			uint32				fJobsInFlight;
 			uint32				fTvbGrows;
-			uint32				fTimestampsIgnored;
+			uint32				fTimestampsWritten;
 			uint32				fRetiredSinceFlush;
 			struct {
 				uint32			vm_slot;

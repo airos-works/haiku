@@ -1961,6 +1961,7 @@ static_assert(sizeof(StartVertex) + 4 + sizeof(FinalizeVertex) + 4 == 0x218,
 static_assert(sizeof(StartFragment) + 4 + sizeof(FinalizeFragment) + 4
 	== 0x268, "fragment micro sequence");
 static_assert(sizeof(Barrier) == 0x40, "Barrier");
+static_assert(sizeof(TimestampOp) == 0x3c, "TimestampOp");
 static_assert(sizeof(InitBuffer) == 0x20, "InitBuffer");
 static_assert(sizeof(QueueInfo) == 0xb8, "QueueInfo");
 static_assert(sizeof(RingState) == 0x70, "RingState");

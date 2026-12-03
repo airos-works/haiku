@@ -620,7 +620,7 @@ AppleAGX::AppleAGX(int node)
 	fJobsCompleted(0),
 	fJobsInFlight(0),
 	fTvbGrows(0),
-	fTimestampsIgnored(0),
+	fTimestampsWritten(0),
 	fRetiredSinceFlush(0),
 	fPendingGrowCount(0),
 	fTimeouts(0),
@@ -716,6 +716,13 @@ AppleAGX::_ReadSettings()
 	value = get_driver_parameter(settings, "inject_crash_after", NULL, NULL);
 	if (value != NULL)
 		fInjectAfter[1] = strtoull(value, NULL, 0);
+	// the largest run of a buffer's memory (agx_memory.h); 16: every
+	// buffer in runs of 16 KiB, as on a machine whose memory is fragmented
+	value = get_driver_parameter(settings, "bo_run_kib", NULL, NULL);
+	agx_memory_init(value != NULL ? strtoull(value, NULL, 0) * 1024
+		: 2 * 1024 * 1024);
+	if (value != NULL)
+		TRACE_ALWAYS("lab settings: buffers in runs of %s KiB at most\n", value);
 	value = get_driver_parameter(settings, "watchdog", NULL, NULL);
 	if (value != NULL) {
 		// seconds; 0: none
@@ -1157,6 +1164,10 @@ AppleAGX::_InitUat()
 		AGX_PROT_FW_SHARED_RO, 64 * 1024);
 	fGpu.Init("gpu", fKernelTable, kIovaGpu, kIovaRTKit,
 		AGX_PROT_GPU_FW_SHARED_RW, 64 * 1024);
+	// the firmware writes user time stamps only into its window for them
+	// (gpu.rs, IOVA_KERN_TIMESTAMP_RANGE): elsewhere it leaves them alone
+	fTimestamps.Init("timestamps", fKernelTable, kIovaTimestamps,
+		kIovaTimestampsEnd, AGX_PROT_FW_SHARED_RW, 64 * 1024);
 	fRTKitMemory.Init(fKernelTable);
 	return B_OK;
 }
@@ -2008,6 +2019,8 @@ AppleAGX::_Run()
 		if (system_time() - lastSample > 100000) {
 			_SamplePower();
 			lastSample = system_time();
+			// buffers no team maps any more (agx_memory.h)
+			agx_memory_collect();
 		}
 	}
 }
@@ -2117,6 +2130,17 @@ AppleAGX::ReadStatus(char* buffer, size_t* _length, off_t position)
 		uint32 files = 0;
 		for (AgxFile* file = fFiles; file != NULL; file = file->next)
 			files++;
+		AgxMemoryStats memory;
+		agx_memory_get_stats(memory);
+		length += snprintf(report + length, 4096 - length,
+			"buffers: %" B_PRIu64 " (%" B_PRIu64 " MiB) in %" B_PRIu64 " runs,"
+			" %" B_PRIu64 " of one run; %" B_PRIu64 " freed and still mapped "
+			"(%" B_PRIu64 " MiB); %" B_PRIu64 " allocations, %" B_PRIu64
+			" failed, %" B_PRIu64 " runs of 16 KiB, %" B_PRIu64 " smaller "
+			"runs taken\n", memory.buffers, memory.bytes >> 20, memory.pieces,
+			memory.single, memory.waiting, memory.waiting_bytes >> 20,
+			memory.allocations, memory.failures, memory.smallest_runs,
+			memory.run_failures);
 		length += snprintf(report + length, 4096 - length,
 			"clients: %" B_PRIu32 " open; jobs %" B_PRIu64 " submitted, %"
 			B_PRIu64 " completed, %" B_PRIu32 " in flight; tiler heaps "
@@ -2124,11 +2148,13 @@ AppleAGX::ReadStatus(char* buffer, size_t* _length, off_t position)
 			"tables %" B_PRIu32 ", faults %" B_PRIu32 "\n"
 			"failures: %" B_PRIu32 " timeouts, %" B_PRIu32 " queues lost, %"
 			B_PRIu32 " submissions refused; fault control %#" B_PRIx32 ", %"
-			B_PRIu32 " injected\n", files,
+			B_PRIu32 " injected; %" B_PRIu32 " user time stamps written\n",
+			files,
 			fJobsSubmitted, fJobsCompleted, fJobsInFlight, fTvbGrows,
 			_LiveObjects(),
 			fUatMemory.UsedTables(), fFaults, fTimeouts, fLostQueues,
-			fRefusedSubmissions, fFaultControl, fInjected);
+			fRefusedSubmissions, fFaultControl, fInjected,
+			fTimestampsWritten);
 	}
 	locker.Unlock();
 	if (length > 4096)
@@ -2159,8 +2185,12 @@ allocation_test(apple_agx_allocation_test& test)
 {
 	struct Run {
 		area_id	area;
+		AgxMemory* memory;
 		size_t	size;
 	};
+	// APPLE_AGX_ALLOCATION_RUNS: what buffer objects are made of
+	// (agx_memory.h), with buffers of up to 64 MiB too
+	bool runsMode = test.mode == APPLE_AGX_ALLOCATION_RUNS;
 	const uint32 kMaxRuns = 65536;
 	Run* runs = (Run*)malloc(kMaxRuns * sizeof(Run));
 	if (runs == NULL)
@@ -2180,14 +2210,58 @@ allocation_test(apple_agx_allocation_test& test)
 		// 16 KiB * 2^k: 60 % up to 64 KiB, 30 % up to 1 MiB, 10 % up to 8 MiB
 		uint32 bucket = r % 10;
 		uint32 shift = bucket < 6 ? (r >> 8) % 3 : bucket < 9
-			? 2 + (r >> 8) % 5 : 6 + (r >> 8) % 4;
+			? 2 + (r >> 8) % 5 : 6 + (r >> 8) % (runsMode ? 7 : 4);
 		size_t size = (size_t)AGX_UAT_PAGE_SIZE << shift;
 		size += ((r >> 16) % 4) * AGX_UAT_PAGE_SIZE;
 		if (size > test.largest)
 			test.largest = size;
 
 		bool full = count == kMaxRuns || live + size > test.live_bytes;
-		if (!full) {
+		if (!full && runsMode) {
+			bigtime_t start = system_time();
+			AgxMemory* memory;
+			status_t status = agx_memory_allocate(size, &memory);
+			bigtime_t took = system_time() - start;
+			if (status != B_OK) {
+				test.failures++;
+				full = true;
+			} else {
+				totalTime += took;
+				if (took > test.max_us)
+					test.max_us = took;
+				if (took >= 1000)
+					test.over_1ms++;
+				// every run 16 KiB aligned, all of them the size, cleared
+				uint64 total = 0;
+				bool bad = false;
+				for (uint32 i = 0; i < memory->piece_count; i++) {
+					const AgxPiece& piece = memory->pieces[i];
+					if (((piece.physical | piece.size) & AGX_UAT_PAGE_MASK) != 0
+						|| piece.size == 0)
+						bad = true;
+					total += piece.size;
+				}
+				const uint64* words = (const uint64*)memory->address;
+				if (total != size || words[0] != 0
+					|| words[size / sizeof(uint64) - 1] != 0)
+					bad = true;
+				if (bad)
+					test.misaligned++;
+				// dirty it, so that a run handed out again shows uncleared
+				memset(memory->address, 0xa5, B_PAGE_SIZE);
+				memset(memory->address + size - B_PAGE_SIZE, 0xa5, B_PAGE_SIZE);
+				test.pieces += memory->piece_count;
+				runs[count].area = -1;
+				runs[count].memory = memory;
+				runs[count].size = size;
+				count++;
+				live += size;
+				test.allocations++;
+				test.bytes += size;
+				if (live > test.peak_bytes)
+					test.peak_bytes = live;
+			}
+		} else if (!full) {
 			void* address;
 			virtual_address_restrictions virtualRestrictions = {};
 			virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
@@ -2215,6 +2289,7 @@ allocation_test(apple_agx_allocation_test& test)
 					|| (entries[0].address & AGX_UAT_PAGE_MASK) != 0)
 					test.misaligned++;
 				runs[count].area = area;
+				runs[count].memory = NULL;
 				runs[count].size = size;
 				count++;
 				live += size;
@@ -2230,7 +2305,10 @@ allocation_test(apple_agx_allocation_test& test)
 				random = random * 6364136223846793005ULL
 					+ 1442695040888963407ULL;
 				uint32 index = (uint32)(random >> 33) % count;
-				delete_area(runs[index].area);
+				if (runs[index].memory != NULL)
+					agx_memory_free(runs[index].memory);
+				else
+					delete_area(runs[index].area);
 				live -= runs[index].size;
 				runs[index] = runs[--count];
 				test.frees++;
@@ -2238,7 +2316,10 @@ allocation_test(apple_agx_allocation_test& test)
 		}
 	}
 	for (uint32 i = 0; i < count; i++) {
-		delete_area(runs[i].area);
+		if (runs[i].memory != NULL)
+			agx_memory_free(runs[i].memory);
+		else
+			delete_area(runs[i].area);
 		test.frees++;
 	}
 	free(runs);
@@ -2350,6 +2431,21 @@ AppleAGX::Control(uint32 op, void* buffer, size_t length)
 			fReplayBusy = false;
 			locker.Unlock();
 			if (user_memcpy(buffer, &replay, sizeof(replay)) != B_OK)
+				return B_BAD_ADDRESS;
+			return status;
+		}
+
+		case APPLE_AGX_FRAGMENT:
+		{
+			apple_agx_fragment request;
+			if (length < sizeof(request) || !IS_USER_ADDRESS(buffer)
+				|| user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+				return B_BAD_ADDRESS;
+			if (!fLabFaults)
+				return B_NOT_ALLOWED;
+			status_t status = agx_memory_fragment(request.bytes,
+				&request.held);
+			if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
 				return B_BAD_ADDRESS;
 			return status;
 		}

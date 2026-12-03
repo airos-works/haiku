@@ -178,6 +178,15 @@ deadline_from_nanoseconds(int64 nanoseconds)
 }
 
 
+//!	The CPU's counter (24 MHz) in nanoseconds: GET_TIME's and the user
+//!	time stamps' unit.
+static inline uint64
+ticks_to_nanoseconds(uint64 ticks)
+{
+	return ticks / 3 * 125 + (ticks % 3) * 125 / 3;
+}
+
+
 //	#pragma mark - fences, sync objects
 
 
@@ -394,8 +403,11 @@ AppleAGX::_RetireJobs()
 				store(&fGlobals->pending_submissions,
 					load(&fGlobals->pending_submissions) - job->render_count);
 				memory_sync();
-				for (uint32 r = 0; r < job->render_count; r++)
+				for (uint32 r = 0; r < job->render_count; r++) {
+					_FinishUserTimestamps(file, job->renders[r],
+						job->fence->error == B_OK);
 					_FinishRender(job->renders[r]);
+				}
 				queue->head = job->next;
 				if (queue->head == NULL)
 					queue->tail = NULL;
@@ -443,6 +455,8 @@ AppleAGX::_FailAllJobs(status_t error)
 			while (queue->head != NULL) {
 				AgxJob* job = queue->head;
 				queue->head = job->next;
+				for (uint32 r = 0; r < job->render_count; r++)
+					_FinishUserTimestamps(file, job->renders[r], false);
 				job->fence->error = error;
 				job->fence->signaled = true;
 				fence_put(job->fence);
@@ -651,6 +665,87 @@ AppleAGX::_RefuseSubmission(AgxFile* file, const drm_asahi_sync* syncs,
 }
 
 
+//	#pragma mark - user time stamps
+
+
+/*!	file.rs / queue/common.rs, get_timestamp_object(): the time stamp
+	objects a command names (handle 0: none), each referenced for the job;
+	bit n of \a _mask for the n-th.
+*/
+status_t
+AppleAGX::_ResolveTimestamps(AgxFile* file,
+	const drm_asahi_timestamp* const* stamps, uint32 count,
+	AgxTimestampObject** targets, uint64* offsets, uint32& _mask)
+{
+	_mask = 0;
+	for (uint32 i = 0; i < count; i++) {
+		if (stamps[i]->handle == 0)
+			continue;
+		AgxTimestampObject* object = lookup_handle(file->objects,
+			file->object_count, stamps[i]->handle);
+		status_t status = object == NULL ? ENOENT
+			: stamps[i]->offset > object->size - 8 || object->size < 8
+				? ERANGE : B_OK;
+		if (status != B_OK) {
+			for (uint32 j = 0; j < i; j++) {
+				if (targets[j] != NULL)
+					_PutTimestampObject(file, targets[j]);
+				targets[j] = NULL;
+			}
+			_mask = 0;
+			return status;
+		}
+		object->refs++;
+		targets[i] = object;
+		offsets[i] = stamps[i]->offset;
+		_mask |= 1u << i;
+	}
+	return B_OK;
+}
+
+
+void
+AppleAGX::_PutTimestampObject(AgxFile* file, AgxTimestampObject* object)
+{
+	if (--object->refs > 0)
+		return;
+	_ReleaseBo(file, object->bo);
+	free(object);
+}
+
+
+/*!	A job's user time stamps, which the firmware wrote into the job's own
+	object (_SubmitRender(): in its window for them), copied into the
+	buffers the user named (\a copy: the job ended well), the objects let
+	go. The firmware writes nanoseconds (the CPU's 24 MHz counter scaled,
+	GET_TIME's time base): measured on the M1 iMac, the values are the
+	counter's ticks times 125 / 3 (its own time stamps, which the driver
+	asks for in every command, are ticks).
+*/
+void
+AppleAGX::_FinishUserTimestamps(AgxFile* file, AgxRenderJob& job, bool copy)
+{
+	const uint64* written = (const uint64*)job.user_ts.cpu;
+	for (uint32 i = 0; i < 4; i++) {
+		AgxTimestampObject* object = job.user_ts_targets[i].object;
+		if (object == NULL)
+			continue;
+		job.user_ts_targets[i].object = NULL;
+		if (copy && written != NULL && object->bo->memory != NULL) {
+			uint64 value = load(&written[i]);
+			fTimestampsWritten++;
+			if (fTrace) {
+				TRACE_ALWAYS("user time stamp %" B_PRIu32 ": %" B_PRIu64
+					" ns\n", i, value);
+			}
+			memcpy(object->bo->memory->address + object->offset
+				+ job.user_ts_targets[i].offset, &value, sizeof(value));
+		}
+		_PutTimestampObject(file, object);
+	}
+}
+
+
 //!	The sequence number of the file's oldest job in flight (or the next).
 uint64
 AppleAGX::_OldestJob(AgxFile* file)
@@ -676,7 +771,7 @@ AppleAGX::_FreeDeferred(AgxFile* file, bool all)
 		AgxDeferredFree* entry = *link;
 		if (all || entry->before_seq <= oldest) {
 			*link = entry->next;
-			delete_area(entry->area);
+			agx_memory_free(entry->memory);
 			free(entry);
 		} else
 			link = &entry->next;
@@ -724,7 +819,7 @@ AppleAGX::_ReleaseBo(AgxFile* file, AgxBo* bo)
 		AgxDeferredFree* entry
 			= (AgxDeferredFree*)malloc(sizeof(AgxDeferredFree));
 		if (entry != NULL) {
-			entry->area = bo->area;
+			entry->memory = bo->memory;
 			entry->size = bo->size;
 			entry->before_seq = file->next_seq;
 			entry->next = file->deferred;
@@ -737,7 +832,7 @@ AppleAGX::_ReleaseBo(AgxFile* file, AgxBo* bo)
 		free(bo);
 		return;
 	}
-	delete_area(bo->area);
+	agx_memory_free(bo->memory);
 	free(bo);
 }
 
@@ -850,15 +945,13 @@ AppleAGX::_BindRange(AgxFile* file, AgxUserVm* vm,
 	if (singlePage) {
 		for (uint64 offset = 0; status == B_OK && offset < op.range;
 				offset += AGX_UAT_PAGE_SIZE) {
-			status = vm->vm.table->Map(op.addr + offset,
-				bo->physical + op.offset, AGX_UAT_PAGE_SIZE, prot);
+			status = _MapBo(vm, op.addr + offset, bo, op.offset,
+				AGX_UAT_PAGE_SIZE, prot);
 			if (status != B_OK)
 				vm->vm.table->Unmap(op.addr, offset);
 		}
-	} else {
-		status = vm->vm.table->Map(op.addr, bo->physical + op.offset,
-			op.range, prot);
-	}
+	} else
+		status = _MapBo(vm, op.addr, bo, op.offset, op.range, prot);
 	if (status != B_OK) {
 		free(mapping);
 		TRACE_ALWAYS("bind of %#" B_PRIx64 "+%#" B_PRIx64 ": %s\n", op.addr,
@@ -874,6 +967,37 @@ AppleAGX::_BindRange(AgxFile* file, AgxUserVm* vm,
 	mapping->next = vm->mappings;
 	vm->mappings = mapping;
 	bo->refs++;
+	return B_OK;
+}
+
+
+/*!	[\a offset, \a offset + \a size) of a buffer at \a address of a VM:
+	its runs one by one (agx_memory.h); all or nothing.
+*/
+status_t
+AppleAGX::_MapBo(AgxUserVm* vm, uint64 address, AgxBo* bo, uint64 offset,
+	uint64 size, uint64 prot)
+{
+	if (bo->memory == NULL)
+		return vm->vm.table->Map(address, bo->physical + offset, size, prot);
+	uint64 done = 0;
+	while (done < size) {
+		uint64 contiguous;
+		phys_addr_t physical = agx_memory_physical(bo->memory, offset + done,
+			&contiguous);
+		if (contiguous == 0) {
+			vm->vm.table->Unmap(address, done);
+			return B_BAD_VALUE;
+		}
+		uint64 length = min_c(contiguous, size - done);
+		status_t status = vm->vm.table->Map(address + done, physical, length,
+			prot);
+		if (status != B_OK) {
+			vm->vm.table->Unmap(address, done);
+			return status;
+		}
+		done += length;
+	}
 	return B_OK;
 }
 
@@ -1259,15 +1383,25 @@ AppleAGX::_Submit(AgxFile* file, drm_asahi_submit& args)
 					drm_asahi_cmd_compute compute = {};
 					memcpy(&compute, body, min_c((size_t)header.size,
 						sizeof(compute)));
-					if (compute.ts.start.handle != 0
-						|| compute.ts.end.handle != 0) {
-						if (fTimestampsIgnored++ < 4)
-							TRACE_ALWAYS("submit: time stamps not written\n");
-						memset(&compute.ts, 0, sizeof(compute.ts));
-					}
+					// user time stamps (file.rs, get_timestamp_object())
+					const drm_asahi_timestamp* stamps[2] = {
+						&compute.ts.start, &compute.ts.end };
+					AgxTimestampObject* targets[4] = {};
+					uint64 offsets[4] = {};
+					uint32 mask = 0;
+					status = _ResolveTimestamps(file, stamps, 2, targets,
+						offsets, mask);
+					if (status != B_OK)
+						break;
+					memset(&compute.ts, 0, sizeof(compute.ts));
 					status = _SubmitCompute(rq, compute, computeAttachments,
-						computeCount, renderJob, waits, waitCount);
+						computeCount, renderJob, waits, waitCount, mask);
+					for (uint32 t = 0; t < 2; t++) {
+						renderJob.user_ts_targets[t].object = targets[t];
+						renderJob.user_ts_targets[t].offset = offsets[t];
+					}
 					if (status != B_OK) {
+						_FinishUserTimestamps(file, renderJob, false);
 						_FinishRender(renderJob);
 						TRACE_ALWAYS("submit: compute %" B_PRIu32 " of %"
 							B_PRIu32 ": %s\n", job->render_count + 1,
@@ -1288,16 +1422,20 @@ AppleAGX::_Submit(AgxFile* file, drm_asahi_submit& args)
 				drm_asahi_cmd_render render = {};
 				memcpy(&render, body, min_c((size_t)header.size,
 					sizeof(render)));
-				if (render.ts_vtx.start.handle != 0
-					|| render.ts_vtx.end.handle != 0
-					|| render.ts_frag.start.handle != 0
-					|| render.ts_frag.end.handle != 0) {
-					// user time stamps (timer queries) are not written yet
-					if (fTimestampsIgnored++ < 4)
-						TRACE_ALWAYS("submit: time stamps not written\n");
-					memset(&render.ts_vtx, 0, sizeof(render.ts_vtx));
-					memset(&render.ts_frag, 0, sizeof(render.ts_frag));
-				}
+				// user time stamps (timer queries): written by the firmware
+				// into an object of the job, copied when it is done
+				const drm_asahi_timestamp* stamps[4] = { &render.ts_vtx.start,
+					&render.ts_vtx.end, &render.ts_frag.start,
+					&render.ts_frag.end };
+				AgxTimestampObject* targets[4] = {};
+				uint64 offsets[4] = {};
+				uint32 mask = 0;
+				status = _ResolveTimestamps(file, stamps, 4, targets, offsets,
+					mask);
+				if (status != B_OK)
+					break;
+				memset(&render.ts_vtx, 0, sizeof(render.ts_vtx));
+				memset(&render.ts_frag, 0, sizeof(render.ts_frag));
 				uint64 crashItem = 0;
 				if (inject == APPLE_AGX_INJECT_TIMEOUT) {
 					// a vertex stream where the VM has nothing (soft faults:
@@ -1334,8 +1472,13 @@ AppleAGX::_Submit(AgxFile* file, drm_asahi_submit& args)
 				}
 				status = _SubmitRender(rq, render, vertexAttachments,
 					vertexCount, fragmentAttachments, fragmentCount,
-					renderJob, true, waits, waitCount, crashItem);
+					renderJob, true, waits, waitCount, crashItem, mask);
+				for (uint32 t = 0; t < 4; t++) {
+					renderJob.user_ts_targets[t].object = targets[t];
+					renderJob.user_ts_targets[t].offset = offsets[t];
+				}
 				if (status != B_OK) {
+					_FinishUserTimestamps(file, renderJob, false);
 					_FinishRender(renderJob);
 					TRACE_ALWAYS("submit: render %" B_PRIu32 " of %" B_PRIu32
 						" (%ux%u): %s\n", job->render_count + 1, commandCount,
@@ -1661,8 +1804,7 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 				return EINVAL;
 			uint64 ticks;
 			__asm__ __volatile__("isb; mrs %0, cntpct_el0" : "=r"(ticks));
-			// 24 MHz to nanoseconds
-			time->gpu_timestamp = ticks / 3 * 125 + (ticks % 3) * 125 / 3;
+			time->gpu_timestamp = ticks_to_nanoseconds(ticks);
 			return B_OK;
 		}
 
@@ -1684,36 +1826,25 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			AgxBo* bo = (AgxBo*)calloc(1, sizeof(AgxBo));
 			if (bo == NULL)
 				return ENOMEM;
-			void* address;
-			virtual_address_restrictions virtualRestrictions = {};
-			virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
-			physical_address_restrictions physicalRestrictions = {};
-			physicalRestrictions.alignment = AGX_UAT_PAGE_SIZE;
-			// not under the lock: the kernel clears the pages
+			// not under the lock: the pages are cleared
 			locker.Unlock();
-			area_id area = create_area_etc(B_SYSTEM_TEAM, "apple_agx bo",
-				size, B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA
-					| B_CLONEABLE_AREA, 0, 0, &virtualRestrictions,
-				&physicalRestrictions, &address);
-			if (area >= 0)
-				memset(address, 0, size);
+			AgxMemory* memory;
+			status_t status = agx_memory_allocate(size, &memory);
 			locker.Lock();
-			if (area < 0) {
+			if (status != B_OK) {
 				free(bo);
+				TRACE_ALWAYS("no buffer of %" B_PRIu64 " bytes: %s\n", size,
+					strerror(status));
 				return ENOMEM;
 			}
-			physical_entry entry;
-			get_memory_map(address, B_PAGE_SIZE, &entry, 1);
 			bo->refs = 1;
-			bo->area = area;
-			bo->address = (uint8*)address;
-			bo->physical = entry.address;
+			bo->memory = memory;
 			bo->size = size;
 			bo->flags = args->flags;
 			bo->vm_id = args->vm_id;
 			args->handle = add_handle(file->bos, file->bo_count, bo);
 			if (args->handle == 0) {
-				delete_area(area);
+				agx_memory_free(memory);
 				free(bo);
 				return ENOMEM;
 			}
@@ -1754,7 +1885,7 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			AgxBo* bo = lookup_handle(file->bos, file->bo_count, args->handle);
 			if (bo == NULL)
 				return ENOENT;
-			if (bo->frame_buffer)
+			if (bo->frame_buffer || bo->memory == NULL)
 				return EINVAL;
 			void* address = (void*)(addr_t)args->address;
 			bool exact = address != NULL;
@@ -1763,7 +1894,8 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			area_id area = vm_clone_area(team_get_current_team_id(),
 				"apple_agx bo", &address,
 				exact ? B_EXACT_ADDRESS : B_RANDOMIZED_ANY_ADDRESS,
-				B_READ_AREA | B_WRITE_AREA, REGION_NO_PRIVATE_MAP, bo->area,
+				B_READ_AREA | B_WRITE_AREA, REGION_NO_PRIVATE_MAP,
+				bo->memory->area,
 				true);
 			if (area < 0)
 				return area;
@@ -1797,7 +1929,7 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			if (bo == NULL)
 				return ENOMEM;
 			bo->refs = 1;
-			bo->area = -1;
+			bo->memory = NULL;
 			bo->physical = base;
 			bo->size = size;
 			bo->frame_buffer = true;
@@ -1840,10 +1972,20 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 				if (args->offset + args->range < args->offset
 					|| args->offset + args->range > bo->size)
 					return EINVAL;
-				uint32 handle = add_handle(file->objects, file->object_count,
-					bo);
-				if (handle == 0)
+				AgxTimestampObject* object = (AgxTimestampObject*)malloc(
+					sizeof(AgxTimestampObject));
+				if (object == NULL)
 					return ENOMEM;
+				object->refs = 1;
+				object->bo = bo;
+				object->offset = args->offset;
+				object->size = args->range;
+				uint32 handle = add_handle(file->objects, file->object_count,
+					object);
+				if (handle == 0) {
+					free(object);
+					return ENOMEM;
+				}
 				bo->refs++;
 				args->object_handle = handle;
 				return B_OK;
@@ -1852,12 +1994,12 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 				if (args->range != 0 || args->offset != 0 || args->flags != 0
 					|| args->handle != 0)
 					return EINVAL;
-				AgxBo* bo = lookup_handle(file->objects, file->object_count,
-					args->object_handle);
-				if (bo == NULL)
+				AgxTimestampObject* object = lookup_handle(file->objects,
+					file->object_count, args->object_handle);
+				if (object == NULL)
 					return ENOENT;
 				file->objects[args->object_handle - 1] = NULL;
-				_ReleaseBo(file, bo);
+				_PutTimestampObject(file, object);
 				return B_OK;
 			}
 			return EINVAL;
@@ -2220,7 +2362,7 @@ AppleAGX::CloseFile(AgxFile* file)
 	uint32 buffers = 0;
 	for (uint32 i = 0; i < file->object_count; i++) {
 		if (file->objects[i] != NULL)
-			_ReleaseBo(file, file->objects[i]);
+			_PutTimestampObject(file, file->objects[i]);
 	}
 	for (uint32 i = 0; i < file->vm_count; i++) {
 		AgxUserVm* vm = file->vms[i];

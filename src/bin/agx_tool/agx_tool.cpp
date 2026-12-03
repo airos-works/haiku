@@ -441,10 +441,25 @@ main(int argc, char** argv)
 			(unsigned)request.result);
 		return 0;
 	}
-	if (strcmp(argv[1], "alloc") == 0 && argc == 4) {
+	if (strcmp(argv[1], "fragment") == 0 && argc == 3) {
+		// "fragment <MiB>": free memory cut into runs of 16 KiB at most;
+		// "fragment 0": given back
+		apple_agx_fragment request = {};
+		request.bytes = (uint64)atoll(argv[2]) << 20;
+		if (ioctl(fd, APPLE_AGX_FRAGMENT, &request, sizeof(request)) != 0) {
+			fprintf(stderr, "fragment: %s\n", strerror(errno));
+			return 1;
+		}
+		printf("fragment: %llu KiB of pages held\n",
+			(unsigned long long)(request.held >> 10));
+		return 0;
+	}
+	if (strcmp(argv[1], "alloc") == 0 && (argc == 4 || argc == 5)) {
 		apple_agx_allocation_test test = {};
 		test.live_bytes = (uint64)atoll(argv[2]) << 20;
 		test.seconds = atoi(argv[3]);
+		if (argc == 5 && strcmp(argv[4], "runs") == 0)
+			test.mode = APPLE_AGX_ALLOCATION_RUNS;
 		test.seed = (uint32)system_time();
 		if (ioctl(fd, APPLE_AGX_ALLOCATION_TEST, &test, sizeof(test)) != 0) {
 			fprintf(stderr, "alloc: %s\n", strerror(errno));
@@ -460,6 +475,11 @@ main(int argc, char** argv)
 			(unsigned long long)test.misaligned,
 			(unsigned long long)(test.peak_bytes >> 20), (unsigned)test.mean_us,
 			(unsigned)test.max_us, (unsigned)test.over_1ms);
+		if (test.mode == APPLE_AGX_ALLOCATION_RUNS) {
+			printf("in %llu runs (%.2f per allocation)\n",
+				(unsigned long long)test.pieces, test.allocations > 0
+					? (double)test.pieces / test.allocations : 0.0);
+		}
 		return test.failures != 0 || test.misaligned != 0 ? 1 : 0;
 	}
 	if (strcmp(argv[1], "replay") == 0 && argc >= 3)
@@ -490,7 +510,8 @@ main(int argc, char** argv)
 		return 0;
 	}
 	fprintf(stderr, "usage: agx_tool [blobs <directory> | kick [<count> "
-		"[<ms>]] | dc flush|idle_ts | alloc <MiB> <seconds> | replay "
+		"[<ms>]] | dc flush|idle_ts | alloc <MiB> <seconds> [runs] | "
+		"fragment <MiB> | replay "
 		"<capture> [<runs>] [fault] [dry] [dump <file>] [ppm <file>] | "
 		"inject timeout|crash|none [<team> [<after jobs>]]]\n");
 	return 2;
