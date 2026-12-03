@@ -71,7 +71,26 @@ enum {
 	// this serial): the reply has "entry" messages
 	kCloudGetActivity		= 'CSga',
 	// "id": lets the next sync delete more files than the safety limit
-	kCloudAllowDeletes		= 'CSad'
+	kCloudAllowDeletes		= 'CSad',
+
+	// Settings sync (docs/airos/SETTINGS-SYNC.md): the accounts and settings
+	// of applications, the same on every computer that uses one account
+	// for it. Any of: "enabled" (bool; to turn it on also "account" (an
+	// account's id), "passphrase" and "prefer" (cloud_settings_prefer)),
+	// "device_name", "item" (an item's id) with "item_enabled" (bool). The
+	// reply to turning it on comes when the cloud has answered; a wrong
+	// passphrase is B_PERMISSION_DENIED.
+	kCloudSetSettingsSync	= 'CSys',
+	// syncs the settings now
+	kCloudSettingsSyncNow	= 'CSyn',
+	// "item": quits the applications that keep settings that came from
+	// another computer from being put in place, puts them in place and
+	// starts the applications again
+	kCloudSettingsSyncApply	= 'CSya',
+	// "account": whether it has settings of other computers. The reply,
+	// which comes when the cloud has answered, has "account" and "exists"
+	// (bool).
+	kCloudSettingsSyncProbe	= 'CSyp'
 };
 
 // Notifications to subscribers: the state, as kCloudGetState's reply. Once
@@ -98,6 +117,50 @@ enum {
 	kCloudEngineMissing		= 2,
 	// rclone does not start or keeps dying ("engine_message")
 	kCloudEngineFailed		= 3
+};
+
+// "settings_sync" (a message of the state)
+//	"enabled"		bool
+//	"account"		string	the account the settings are kept in
+//	"state"			int32	cloud_settings_state
+//	"error"			string
+//	"last_sync"		int64	time_t
+//	"device_id", "device_name"	string	this computer
+//	"prefer"		int32	cloud_settings_prefer
+//	"item"			messages, one per application:
+//		"id", "name", "description", "signature" (strings), "enabled",
+//		"seed" (bools: settings that only go to computers that have none),
+//		"state" (int32, cloud_settings_item_state), "error", "last_sync"
+//		(int64), "direction" (int32: 0, 1 uploaded, 2 downloaded), "source"
+//		(string: the computer they came from), "waiting_for" (string: the
+//		application that has to quit)
+//	"device"		messages: "id", "name", "this" (bool)
+//	"probed"		messages: "account", "exists" (bool)
+
+enum cloud_settings_state {
+	kCloudSettingsOff		= 0,
+	kCloudSettingsIdle		= 1,
+	kCloudSettingsWorking	= 2,
+	kCloudSettingsError		= 3,
+	kCloudSettingsStarting	= 4
+};
+
+enum cloud_settings_item_state {
+	kCloudItemIdle			= 0,
+	// settings from another computer wait for an application to quit
+	kCloudItemWaiting		= 1,
+	kCloudItemError			= 2,
+	kCloudItemOff			= 3,
+	kCloudItemSyncing		= 4,
+	// the application is not installed (and has to be, to take them)
+	kCloudItemNotInstalled	= 5
+};
+
+// What happens when settings sync is turned on and both this computer and
+// the cloud have settings of an application.
+enum cloud_settings_prefer {
+	kCloudPreferCloud		= 0,
+	kCloudPreferLocal		= 1
 };
 
 // "account" fields

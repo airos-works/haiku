@@ -16,10 +16,12 @@
 
 #include "CloudStorageWindow.h"
 
+#include <Alert.h>
 #include <Button.h>
 #include <CardLayout.h>
 #include <Catalog.h>
 #include <CheckBox.h>
+#include <MenuField.h>
 #include <MenuItem.h>
 #include <PopUpMenu.h>
 #include <StatusBar.h>
@@ -33,6 +35,7 @@
 #include "AccountView.h"
 #include "Messages.h"
 #include "Providers.h"
+#include "SettingsSyncView.h"
 #include "Utilities.h"
 
 
@@ -46,6 +49,9 @@ namespace mk = BMobileKit;
 static const uint32 kPageRoot = 'csRt';
 static const uint32 kPageAccount = 'csAc';
 static const uint32 kPageName = 'csNm';
+static const uint32 kPageSync = 'csSy';
+static const uint32 kPageSyncOn = 'csSo';
+static const uint32 kPageDeviceName = 'csDn';
 
 static const uint32 kMsgMobileAccount = 'csma';
 static const uint32 kMsgMobileCheck = 'csmc';
@@ -54,6 +60,18 @@ static const uint32 kMsgMobileName = 'csmn';
 static const uint32 kMsgMobileMode = 'csmo';
 static const uint32 kMsgMobileSaveName = 'csms';
 static const uint32 kMsgMobileRemove = 'csmr';
+static const uint32 kMsgMobileSync = 'csys';
+static const uint32 kMsgMobileSyncItem = 'csyi';
+static const uint32 kMsgMobileSyncApply = 'csya';
+static const uint32 kMsgMobileSyncNow = 'csyn';
+static const uint32 kMsgMobileSyncOff = 'csyo';
+static const uint32 kMsgMobileSyncOffConfirmed = 'csyc';
+static const uint32 kMsgMobileSyncTurnOn = 'csyt';
+static const uint32 kMsgMobileSyncOnPage = 'csyp';
+static const uint32 kMsgMobileSyncAccount = 'csyA';
+static const uint32 kMsgMobileSyncEdit = 'csyE';
+static const uint32 kMsgMobileDeviceName = 'csdn';
+static const uint32 kMsgMobileSaveDevice = 'csds';
 
 // The account view's requests (AccountView.cpp)
 static const uint32 kMsgMode = 'vmod';
@@ -138,6 +156,16 @@ public:
 		if (!w->fConnected)
 			return;
 
+		if (usable && count > 0) {
+			BMessage sync;
+			w->fState.FindMessage("settings_sync", &sync);
+			fill.Header("");
+			fill.Value(B_TRANSLATE("Settings Sync"),
+				sync.GetBool("enabled", false) ? B_TRANSLATE("On")
+					: B_TRANSLATE("Off"), new BMessage(kMsgMobileSync),
+				mk::B_ROW_CHEVRON);
+		}
+
 		fill.Header(B_TRANSLATE("Sync settings for all accounts"));
 		_Check(fill, w->fWatch, "watch");
 		_Check(fill, w->fAutostart, "autostart");
@@ -160,6 +188,11 @@ public:
 
 			case kMsgAddAccount:
 				w->PostMessage(message);
+				break;
+
+			case kMsgMobileSync:
+				if (Settings() != NULL)
+					Settings()->Push(BMessage(kPageSync), this);
 				break;
 
 			case kMsgMobileCheck:
@@ -455,6 +488,422 @@ private:
 };
 
 
+// #pragma mark - CloudSyncPage
+
+
+/*!	Settings sync: how it is doing and which applications it syncs, or
+	(when it is off) the way to turn it on.
+*/
+class CloudSyncPage : public MobilePage {
+public:
+	CloudSyncPage(CloudStorageWindow* window)
+		:
+		MobilePage(B_TRANSLATE("Settings Sync"), BMessage(kPageSync)),
+		fWindow(window)
+	{
+		fTable = AddTable();
+	}
+
+	virtual void Refresh()
+	{
+		BMessage sync;
+		fWindow->fState.FindMessage("settings_sync", &sync);
+		MobileTableFiller fill(fTable);
+
+		if (!sync.GetBool("enabled", false)) {
+			fill.Header("");
+			fill.Note(B_TRANSLATE("Keep your accounts and the settings of "
+				"your applications the same on all your computers: set up a "
+				"new computer by signing in to your cloud storage and "
+				"turning this on. The settings are kept encrypted in a "
+				"hidden folder of the account."));
+			if (sync.GetInt32("state", 0) == kCloudSettingsOff
+				&& sync.GetString("error", "")[0] != '\0') {
+				fill.Note(sync.GetString("error", ""), true);
+			}
+			fill.Row(B_TRANSLATE("Turn on" B_UTF8_ELLIPSIS), NULL,
+				new BMessage(kMsgMobileSyncOnPage), mk::B_ROW_CHEVRON);
+			return;
+		}
+
+		fill.Header("");
+		int32 state = sync.GetInt32("state", 0);
+		fill.Value(B_TRANSLATE("Status"),
+			SettingsSyncStatusText(sync).String());
+		if (state == kCloudSettingsError)
+			fill.Note(sync.GetString("error", ""), true);
+		fill.Value(B_TRANSLATE("Kept in"), SettingsSyncAccountName(
+			fWindow->fState, sync.GetString("account", "")).String());
+		fill.Value(B_TRANSLATE("This computer"),
+			sync.GetString("device_name", ""),
+			new BMessage(kMsgMobileDeviceName), mk::B_ROW_CHEVRON);
+		fill.Value(B_TRANSLATE("Computers"),
+			SettingsSyncDevicesText(sync).String());
+		if (state == kCloudSettingsIdle || state == kCloudSettingsError)
+			fill.Action(B_TRANSLATE("Sync now"),
+				new BMessage(kMsgMobileSyncNow));
+
+		fill.Header(B_TRANSLATE("Applications"));
+		BMessage item;
+		for (int32 i = 0; sync.FindMessage("item", i, &item) == B_OK; i++) {
+			BMessage* message = new BMessage(kMsgMobileSyncItem);
+			message->AddString("item", item.GetString("id", ""));
+			message->AddBool("enabled", !item.GetBool("enabled", true));
+			BString status = SettingsItemStatusText(item);
+			fill.Switch(item.GetString("name", ""),
+				item.GetBool("enabled", true), message, status.String());
+			if (item.GetInt32("state", 0) == kCloudItemWaiting) {
+				BString label;
+				label.SetToFormat(B_TRANSLATE("Apply %s settings now"),
+					item.GetString("name", ""));
+				message = new BMessage(kMsgMobileSyncApply);
+				message->AddString("item", item.GetString("id", ""));
+				fill.Action(label, message);
+			}
+		}
+
+		fill.Header("");
+		fill.Action(B_TRANSLATE("Turn off Settings Sync"),
+			new BMessage(kMsgMobileSyncOff), true);
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		CloudStorageWindow* w = fWindow;
+		switch (message->what) {
+			case kMsgMobileSyncOnPage:
+				if (Settings() != NULL)
+					Settings()->Push(BMessage(kPageSyncOn), this);
+				break;
+
+			case kMsgMobileDeviceName:
+				if (Settings() != NULL)
+					Settings()->Push(BMessage(kPageDeviceName), this);
+				break;
+
+			case kMsgMobileSyncNow:
+			{
+				BMessage request(kCloudSettingsSyncNow);
+				_Send(request);
+				break;
+			}
+
+			case kMsgMobileSyncItem:
+			{
+				BMessage request(kCloudSetSettingsSync);
+				request.AddString("item", message->GetString("item", ""));
+				request.AddBool("item_enabled",
+					message->GetBool("enabled", true));
+				_Send(request);
+				break;
+			}
+
+			case kMsgMobileSyncApply:
+			{
+				BMessage request(kCloudSettingsSyncApply);
+				request.AddString("item", message->GetString("item", ""));
+				_Send(request);
+				break;
+			}
+
+			case kMsgMobileSyncOff:
+			{
+				mk::ActionSheet* sheet = new mk::ActionSheet(w,
+					B_TRANSLATE("Stop syncing settings on this computer? The "
+						"settings stay as they are here and in the cloud, "
+						"and other computers go on syncing them."));
+				BMessage confirmed(kMsgMobileSyncOffConfirmed);
+				sheet->AddAction(B_TRANSLATE("Turn off"), confirmed,
+					mk::B_ACTION_DESTRUCTIVE);
+				sheet->Open();
+				break;
+			}
+
+			default:
+				MobilePage::MessageReceived(message);
+		}
+	}
+
+private:
+	// The reply goes to the desktop's view, which tells about failures.
+	void _Send(BMessage& request)
+	{
+		CloudServer().SendMessage(&request, fWindow->fSyncView);
+	}
+
+	CloudStorageWindow*	fWindow;
+	mk::TableView*		fTable;
+};
+
+
+// #pragma mark - CloudSyncOnPage
+
+
+/*!	Turning settings sync on: the account, the passphrase and, when the
+	account has settings of other computers already, which settings win.
+*/
+class CloudSyncOnPage : public MobilePage {
+public:
+	CloudSyncOnPage(CloudStorageWindow* window)
+		:
+		MobilePage(B_TRANSLATE("Turn on"), BMessage(kPageSyncOn)),
+		fWindow(window),
+		fProbedExists(false),
+		fTurningOn(false)
+	{
+		fTurnOn = new mk::MetalButton("turn on", B_TRANSLATE("Turn on"),
+			new BMessage(kMsgMobileSyncTurnOn));
+		SetRightView(fTurnOn);
+
+		MobileFormView* form = AddForm();
+		form->AddHeading(B_TRANSLATE("Keep settings in"));
+		fAccountMenu = new BPopUpMenu(B_TRANSLATE("Choose an account"));
+		BMessage accounts;
+		SettingsSyncAccounts(window->fState, accounts);
+		BMessage account;
+		for (int32 i = 0; accounts.FindMessage("account", i, &account)
+				== B_OK; i++) {
+			BMessage* message = new BMessage(kMsgMobileSyncAccount);
+			message->AddString("id", account.GetString("id", ""));
+			BMenuItem* item = new BMenuItem(account.GetString("name", ""),
+				message);
+			fAccountMenu->AddItem(item);
+			if (i == 0)
+				item->SetMarked(true);
+		}
+		fAccount = form->AddControl(new BMenuField("account", NULL,
+			fAccountMenu));
+		fFound = form->AddText("");
+		form->AddHeading(B_TRANSLATE("Passphrase"));
+		fPassphrase = form->AddControl(new BTextControl("passphrase", NULL,
+			"", NULL));
+		fPassphrase->TextView()->HideTyping(true);
+		fPassphrase->SetModificationMessage(
+			new BMessage(kMsgMobileSyncEdit));
+		fRepeatHeading = form->AddHeading(B_TRANSLATE("Repeat"));
+		fRepeat = form->AddControl(new BTextControl("repeat", NULL, "",
+			NULL));
+		fRepeat->TextView()->HideTyping(true);
+		fRepeat->SetModificationMessage(new BMessage(kMsgMobileSyncEdit));
+		form->AddSpace();
+		fKeepLocal = form->AddSwitch("keep local",
+			B_TRANSLATE("Keep this computer's settings where both have "
+				"some"));
+		form->AddGlue();
+	}
+
+	virtual void AttachedToWindow()
+	{
+		MobilePage::AttachedToWindow();
+		fTurnOn->SetTarget(this);
+		fAccountMenu->SetTargetForItems(this);
+		fPassphrase->SetTarget(this);
+		fRepeat->SetTarget(this);
+		_Probe();
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		switch (message->what) {
+			case kMsgMobileSyncAccount:
+				_Probe();
+				break;
+
+			case kMsgMobileSyncEdit:
+				_Update();
+				break;
+
+			case kMsgMobileSyncTurnOn:
+			{
+				BString account = _Account();
+				BString passphrase(fPassphrase->Text());
+				if (fTurningOn || account.IsEmpty() || fProbed != account
+					|| passphrase.IsEmpty()) {
+					break;
+				}
+				if (!fProbedExists && passphrase != fRepeat->Text()) {
+					fWindow->_Alert(B_TRANSLATE("The two passphrases are not "
+						"the same."));
+					break;
+				}
+				BMessage request(kCloudSetSettingsSync);
+				request.AddBool("enabled", true);
+				request.AddString("account", account);
+				request.AddString("passphrase", passphrase);
+				request.AddInt32("prefer",
+					fKeepLocal->Value() == B_CONTROL_ON
+						? kCloudPreferLocal : kCloudPreferCloud);
+				fTurningOn = true;
+				CloudServer().SendMessage(&request, this);
+				_Update();
+				break;
+			}
+
+			case kCloudSettingsSyncProbe:
+				if (fProbing != message->GetString("account", "")) {
+					break;
+				}
+				if (message->GetInt32("error", B_ERROR) == B_OK) {
+					fProbed = fProbing;
+					fProbedExists = message->GetBool("exists", false);
+				}
+				fProbing = "";
+				_Update();
+				break;
+
+			case kCloudSetSettingsSync:
+			{
+				fTurningOn = false;
+				if (message->GetInt32("error", B_ERROR) != B_OK) {
+					BString text(message->GetString("message", ""));
+					if (text.IsEmpty())
+						text = B_TRANSLATE("Settings Sync could not be "
+							"turned on.");
+					fWindow->_Alert(text);
+					_Update();
+					break;
+				}
+				if (Settings() != NULL)
+					Looper()->PostMessage(kMsgMobilePageBack, this);
+				break;
+			}
+
+			default:
+				MobilePage::MessageReceived(message);
+		}
+	}
+
+private:
+	BString _Account() const
+	{
+		BMenuItem* item = fAccountMenu->FindMarked();
+		return item != NULL ? item->Message()->GetString("id", "") : "";
+	}
+
+	void _Probe()
+	{
+		fProbed = "";
+		fProbing = _Account();
+		if (!fProbing.IsEmpty()) {
+			BMessage request(kCloudSettingsSyncProbe);
+			request.AddString("account", fProbing);
+			CloudServer().SendMessage(&request, this);
+		}
+		_Update();
+	}
+
+	void _Update()
+	{
+		bool known = !fProbed.IsEmpty() && fProbed == _Account();
+		bool existing = known && fProbedExists;
+		if (_Account().IsEmpty()) {
+			fFound->SetText(B_TRANSLATE("Add a cloud account first."));
+		} else if (!fProbing.IsEmpty()) {
+			fFound->SetText(B_TRANSLATE("Looking for settings"
+				B_UTF8_ELLIPSIS));
+		} else if (!known) {
+			fFound->SetText(B_TRANSLATE("The account does not answer."));
+		} else if (existing) {
+			fFound->SetText(B_TRANSLATE("It has settings from another "
+				"computer: use the passphrase you chose there."));
+		} else {
+			fFound->SetText(B_TRANSLATE("Choose a passphrase; it cannot be "
+				"recovered."));
+		}
+		if (fRepeat->IsHidden(fRepeat) != existing) {
+			if (existing) {
+				fRepeatHeading->Hide();
+				fRepeat->Hide();
+			} else {
+				fRepeatHeading->Show();
+				fRepeat->Show();
+			}
+		}
+		if (fKeepLocal->IsHidden(fKeepLocal) == existing) {
+			if (existing)
+				fKeepLocal->Show();
+			else
+				fKeepLocal->Hide();
+		}
+		fTurnOn->SetEnabled(known && !fTurningOn
+			&& fPassphrase->Text()[0] != '\0'
+			&& (existing || fRepeat->Text()[0] != '\0'));
+	}
+
+	CloudStorageWindow*	fWindow;
+	BPopUpMenu*			fAccountMenu;
+	BMenuField*			fAccount;
+	BStringView*		fFound;
+	BTextControl*		fPassphrase;
+	BStringView*		fRepeatHeading;
+	BTextControl*		fRepeat;
+	MobileFormSwitch*	fKeepLocal;
+	mk::MetalButton*	fTurnOn;
+	BString				fProbing;
+	BString				fProbed;
+	bool				fProbedExists;
+	bool				fTurningOn;
+};
+
+
+// #pragma mark - CloudDeviceNamePage
+
+
+class CloudDeviceNamePage : public MobilePage {
+public:
+	CloudDeviceNamePage(CloudStorageWindow* window)
+		:
+		MobilePage(B_TRANSLATE("This computer"), BMessage(kPageDeviceName)),
+		fWindow(window)
+	{
+		fSave = new mk::MetalButton("save", B_TRANSLATE("Save"),
+			new BMessage(kMsgMobileSaveDevice));
+		SetRightView(fSave);
+		MobileFormView* form = AddForm();
+		BMessage sync;
+		window->fState.FindMessage("settings_sync", &sync);
+		fName = form->AddControl(new BTextControl("name", NULL,
+			sync.GetString("device_name", ""),
+			new BMessage(kMsgMobileSaveDevice)));
+		form->AddText(B_TRANSLATE("The name other computers show when "
+			"settings come from this one."));
+		form->AddGlue();
+	}
+
+	virtual void AttachedToWindow()
+	{
+		MobilePage::AttachedToWindow();
+		fSave->SetTarget(this);
+		fName->SetTarget(this);
+		fName->MakeFocus(true);
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what != kMsgMobileSaveDevice) {
+			MobilePage::MessageReceived(message);
+			return;
+		}
+		BString name(fName->Text());
+		name.Trim();
+		if (!name.IsEmpty()) {
+			BMessage request(kCloudSetSettingsSync);
+			request.AddString("device_name", name);
+			BString text;
+			if (CloudRequest(request, NULL, &text) != B_OK)
+				fWindow->_Alert(text);
+		}
+		if (Settings() != NULL)
+			Looper()->PostMessage(kMsgMobilePageBack, this);
+	}
+
+private:
+	CloudStorageWindow*	fWindow;
+	BTextControl*		fName;
+	mk::MetalButton*	fSave;
+};
+
+
 // #pragma mark - CloudStorageWindow
 
 
@@ -473,8 +922,16 @@ CloudStorageWindow::SetMobileView(bool mobile)
 MobilePage*
 CloudStorageWindow::_MakeMobilePage(const BMessage& key)
 {
-	if (key.what == kPageRoot)
-		return new CloudRootPage(this);
+	switch (key.what) {
+		case kPageRoot:
+			return new CloudRootPage(this);
+		case kPageSync:
+			return new CloudSyncPage(this);
+		case kPageSyncOn:
+			return new CloudSyncOnPage(this);
+		case kPageDeviceName:
+			return new CloudDeviceNamePage(this);
+	}
 
 	BMessage account;
 	if (!_FindAccount(key.GetString("id", NULL), account))
@@ -497,6 +954,16 @@ CloudStorageWindow::_MobileMessageReceived(BMessage* message)
 		case BMobileKit::B_MOBILE_VIEW_CHANGED:
 			SetMobileView(message->GetBool("mobile", false));
 			return true;
+
+		case kMsgMobileSyncOffConfirmed:
+		{
+			// from the settings sync page's sheet; the desktop's view gets
+			// the reply
+			BMessage request(kCloudSetSettingsSync);
+			request.AddBool("enabled", false);
+			CloudServer().SendMessage(&request, fSyncView);
+			return true;
+		}
 
 		case kMsgMode:
 		{
@@ -544,8 +1011,9 @@ CloudStorageWindow::_MobileStateChanged()
 	// Close the pages of accounts that are gone
 	fMobileView->PopWhile([this](const BMessage& key) {
 		BMessage account;
-		return key.what != kPageRoot
-			&& !_FindAccount(key.GetString("id", NULL), account);
+		if (key.what != kPageAccount && key.what != kPageName)
+			return false;
+		return !_FindAccount(key.GetString("id", NULL), account);
 	});
 	_RefreshMobile();
 }

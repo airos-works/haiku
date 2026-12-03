@@ -14,6 +14,7 @@ Application CloudStorage :
 	CloudStorageMobile.cpp
 	CloudStorageWindow.cpp
 	FoldersView.cpp
+	SettingsSyncView.cpp
 	SignInWindow.cpp
 	Utilities.cpp
 
@@ -35,6 +36,7 @@ DoCatalogs CloudStorage :
 	CloudStorageMobile.cpp
 	CloudStorageWindow.cpp
 	FoldersView.cpp
+	SettingsSyncView.cpp
 	SignInWindow.cpp
 	Utilities.cpp
 	Providers.cpp
