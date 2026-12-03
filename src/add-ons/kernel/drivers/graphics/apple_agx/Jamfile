@@ -23,6 +23,7 @@ KernelAddon apple_agx :
 	agx_uapi.cpp
 	agx_initdata.cpp
 	agx_uat.cpp
+	agx_memory.cpp
 	apple_rtkit.cpp
 	apple_soc.cpp
 	fdt.c
