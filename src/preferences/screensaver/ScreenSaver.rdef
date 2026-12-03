@@ -5,6 +5,8 @@ resource app_name_catalog_entry "x-vnd.Haiku-ScreenSaver:System name:ScreenSaver
 
 resource app_flags B_SINGLE_LAUNCH;
 
+resource(1, "Mobile Kit") #'MOBV' $"01";
+
 resource app_version {
 	major  = 1,
 	middle = 0,

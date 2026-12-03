@@ -101,15 +101,24 @@ PrintersWindow::PrintersWindow(ScreenSettings* settings)
 		B_TITLED_WINDOW, B_AUTO_UPDATE_SIZE_LIMITS),
 	fSettings(settings),
 	fSelectedPrinter(NULL),
-	fAddingPrinter(false)
+	fAddingPrinter(false),
+	fMobileNavigation(NULL),
+	fMobileList(NULL),
+	fMobileDetail(NULL),
+	fMobileRunner(NULL)
 {
 	_BuildGUI();
 	MoveOnScreen();
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 }
 
 
 PrintersWindow::~PrintersWindow()
 {
+	_SetMobileView(false);
 	delete fSettings;
 }
 
@@ -130,6 +139,9 @@ PrintersWindow::QuitRequested()
 void
 PrintersWindow::MessageReceived(BMessage* msg)
 {
+	if (_HandleMobileMessage(msg))
+		return;
+
 	switch (msg->what) {
 		case kMsgPrinterSelected:
 		{
@@ -152,6 +164,7 @@ PrintersWindow::MessageReceived(BMessage* msg)
 			}
 			_UpdateJobButtons();
 			_UpdatePrinterButtons();
+			_UpdateMobile();
 			break;
 		}
 
@@ -226,6 +239,7 @@ PrintersWindow::MessageReceived(BMessage* msg)
 					break;
 				}
 			}
+			_UpdateMobile();
 		}	break;
 
 		default:
@@ -266,6 +280,7 @@ PrintersWindow::AddJob(SpoolFolder* folder, Job* job)
 		fJobListView->AddJob(job);
 	fPrinterListView->UpdateItem(folder->Item());
 	_UpdatePrinterButtons();
+	_UpdateMobile();
 }
 
 
@@ -276,6 +291,7 @@ PrintersWindow::RemoveJob(SpoolFolder* folder, Job* job)
 		fJobListView->RemoveJob(job);
 	fPrinterListView->UpdateItem(folder->Item());
 	_UpdatePrinterButtons();
+	_UpdateMobile();
 }
 
 
@@ -288,6 +304,7 @@ PrintersWindow::UpdateJob(SpoolFolder* folder, Job* job)
 	}
 	fPrinterListView->UpdateItem(folder->Item());
 	_UpdatePrinterButtons();
+	_UpdateMobile();
 }
 
 

@@ -5,6 +5,7 @@ UsePrivateHeaders shared system ;
 Application VirtualMemory :
 	VirtualMemory.cpp
 	SettingsWindow.cpp
+	SettingsWindowMobile.cpp
 	Settings.cpp
 	$(DRIVER_SETTINGS)
 
@@ -22,4 +23,5 @@ DoCatalogs VirtualMemory :
     :
     VirtualMemory.cpp
     SettingsWindow.cpp
+    SettingsWindowMobile.cpp
 ;

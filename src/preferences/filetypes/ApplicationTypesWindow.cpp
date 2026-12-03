@@ -161,7 +161,10 @@ ProgressWindow::MessageReceived(BMessage* message)
 ApplicationTypesWindow::ApplicationTypesWindow(const BMessage& settings)
 	: BWindow(_Frame(settings), B_TRANSLATE("Application types"),
 		B_TITLED_WINDOW,
-		B_NOT_ZOOMABLE | B_ASYNCHRONOUS_CONTROLS | B_AUTO_UPDATE_SIZE_LIMITS)
+		B_NOT_ZOOMABLE | B_ASYNCHRONOUS_CONTROLS | B_AUTO_UPDATE_SIZE_LIMITS),
+	fMobileNavigation(NULL),
+	fMobileList(NULL),
+	fMobileApp(NULL)
 {
 	float padding = be_control_look->DefaultItemSpacing();
 	BAlignment labelAlignment = be_control_look->DefaultLabelAlignment();
@@ -178,6 +181,7 @@ ApplicationTypesWindow::ApplicationTypesWindow(const BMessage& settings)
 
 	BButton* button = new BButton("remove", B_TRANSLATE("Remove uninstalled"),
 		new BMessage(kMsgRemoveUninstalled));
+	fRemoveTypeButton = button;
 
 	// "Information" group
 
@@ -263,11 +267,16 @@ ApplicationTypesWindow::ApplicationTypesWindow(const BMessage& settings)
 
 	BMimeType::StartWatching(this);
 	_SetType(NULL);
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 }
 
 
 ApplicationTypesWindow::~ApplicationTypesWindow()
 {
+	_SetMobileView(false);
 	BMimeType::StopWatching(this);
 }
 
@@ -501,6 +510,9 @@ ApplicationTypesWindow::_SetType(BMimeType* type, int32 forceUpdate)
 void
 ApplicationTypesWindow::MessageReceived(BMessage* message)
 {
+	if (_HandleMobileMessage(message))
+		return;
+
 	switch (message->what) {
 		case kMsgTypeSelected:
 		{
@@ -561,6 +573,7 @@ ApplicationTypesWindow::MessageReceived(BMessage* message)
 				else
 					_SetType(NULL);
 			}
+			_UpdateMobile();
 			break;
 		}
 

@@ -55,6 +55,11 @@ public:
 									bool complete);
 
 			Job* 				GetJob() const { return fJob; }
+			const char*			Name() const { return fName.String(); }
+			const char*			Pages() const { return fPages.String(); }
+			const char*			Status() const { return fStatus.String(); }
+			const char*			Size() const { return fSize.String(); }
+			const BBitmap*		Icon() const { return fIcon; }
 
 private:
 			Job*				fJob;

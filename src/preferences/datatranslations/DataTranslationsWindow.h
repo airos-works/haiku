@@ -20,6 +20,8 @@
 
 #include "TranslatorListView.h"
 
+#include <MobilePrefsKit.h>
+
 
 class BTranslatorReleaseDelegate;
 class BTextView;
@@ -32,6 +34,7 @@ public:
 
 	virtual	bool			QuitRequested();
 	virtual	void			MessageReceived(BMessage* message);
+	virtual	void			FrameResized(float width, float height);
 
 private:
 			void			_ShowInfoView();
@@ -42,6 +45,16 @@ private:
 			status_t		_PopulateListView();
 			void			_SetupViews();
 
+			// Touch presentation (DataTranslationsWindowMobile.cpp)
+			void			_SetMobileView(bool mobile);
+			BView*			_BuildMobileView();
+			BView*			_BuildMobileDetail(int32 id, bool phone);
+			void			_UpdateMobileList();
+			void			_ShowMobileTranslator(int32 id);
+			void			_RebuildMobile(int32 shown);
+			void			_ReleaseMobileTranslator();
+			bool			_HandleMobileMessage(BMessage* message);
+
 			TranslatorListView*	fTranslatorListView;
 			BTranslatorReleaseDelegate*		fRelease;
 
@@ -50,6 +63,13 @@ private:
 			IconView*		fIconView;
 			BButton*		fButton;
 			BTextView*		fInfoText;
+
+			BPrivate::MobilePrefs::WindowPresentation fPresentation;
+			BMobileKit::NavigationView* fMobileNavigation;
+			BMobileKit::TableView* fMobileList;
+			BMobileKit::NavigationView* fMobileDetailHolder;
+			int32			fMobileTranslator;
+			BTranslatorReleaseDelegate* fMobileRelease;
 };
 
 

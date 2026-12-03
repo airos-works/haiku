@@ -43,13 +43,6 @@
 #define B_TRANSLATION_CONTEXT "SettingsWindow"
 
 
-static const uint32 kMsgDefaults = 'dflt';
-static const uint32 kMsgRevert = 'rvrt';
-static const uint32 kMsgSliderUpdate = 'slup';
-static const uint32 kMsgSwapEnabledUpdate = 'swen';
-static const uint32 kMsgSwapAutomaticUpdate = 'swat';
-static const uint32 kMsgVolumeSelected = 'vlsl';
-static const off_t kMegaByte = 1024 * 1024;
 static dev_t gBootDev = -1;
 
 
@@ -129,7 +122,11 @@ SettingsWindow::SettingsWindow()
 	fWarningStringView(NULL),
 	fVolumeMenuField(NULL),
 	fSwapUsageBar(NULL),
-	fSetupComplete(false)
+	fSetupComplete(false),
+	fMobileNavigation(NULL),
+	fMobileTable(NULL),
+	fMobileSizeSlider(NULL),
+	fMobileSizeTable(NULL)
 {
 	gBootDev = dev_for_path("/boot");
 	BAlignment align(B_ALIGN_LEFT, B_ALIGN_MIDDLE);
@@ -261,12 +258,19 @@ SettingsWindow::SettingsWindow()
 	// TODO: We may want to run this at an interval
 	_UpdateSwapInfo();
 	fSetupComplete = true;
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 }
 
 
 void
 SettingsWindow::MessageReceived(BMessage* message)
 {
+	if (_HandleMobileMessage(message))
+		return;
+
 	switch (message->what) {
 		case B_NODE_MONITOR:
 		{
@@ -481,6 +485,8 @@ SettingsWindow::_Update()
 		&& !fSwapAutomaticCheckBox->Value());
 	fVolumeMenuField->SetEnabled(fSettings.SwapEnabled()
 		&& !fSwapAutomaticCheckBox->Value());
+
+	_UpdateMobile();
 }
 
 
@@ -501,6 +507,7 @@ SettingsWindow::_UpdateSwapInfo()
 		sizeof(sizeStr));
 
 	BString string = swapUsedStr << " / " << swapSizeStr;
+	fSwapUsage = string;
 
 	fSwapUsageBar->SetMaxValue(currentSwapSize / kMegaByte);
 	fSwapUsageBar->Update(currentSwapUsed / kMegaByte,

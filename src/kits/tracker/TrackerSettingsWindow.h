@@ -44,15 +44,28 @@ All rights reserved.
 #include "SettingsViews.h"
 
 
+namespace BMobileKit {
+	class NavigationView;
+	class TableView;
+}
+
+
 namespace BPrivate {
+
+namespace MobilePrefs {
+	class ControlMirror;
+	class WindowPresentation;
+}
 
 class TrackerSettingsWindow : public BWindow {
 public:
 	TrackerSettingsWindow();
+	~TrackerSettingsWindow();
 
 	bool QuitRequested();
 	void MessageReceived(BMessage* message);
 	void Show();
+	void FrameResized(float width, float height);
 
 	enum SettingsPage {
 		kDesktopSettings,
@@ -73,10 +86,26 @@ private:
 	void _HandleChangedSettingsView();
 	void _UpdateButtons();
 
+	// Touch presentation (TrackerSettingsWindowMobile.cpp)
+	void _SetMobileView(bool mobile);
+	void _RebuildMobile();
+	BView* _BuildMobileView();
+	BView* _BuildMobilePage(int32 index, bool phone);
+	void _ShowMobilePage(int32 index);
+	void _UpdateMobile();
+	bool _HandleMobileMessage(BMessage* message);
+
 	BListView*	fSettingsTypeListView;
 	BBox*		fSettingsContainerBox;
 	BButton*	fDefaultsButton;
 	BButton*	fRevertButton;
+
+	MobilePrefs::WindowPresentation* fPresentation;
+	MobilePrefs::ControlMirror* fMirror;
+	BMobileKit::NavigationView* fMobileNavigation;
+	BMobileKit::TableView* fMobileList;
+	BMobileKit::TableView* fMobileDetail;
+	int32		fMobilePage;
 
 	typedef BWindow _inherited;
 };

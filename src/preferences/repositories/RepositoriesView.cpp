@@ -740,6 +740,9 @@ RepositoriesView::_UpdateButtons()
 		fDisableButton->SetEnabled(false);
 		fRemoveButton->SetEnabled(false);
 	}
+
+	if (Window() != NULL)
+		Window()->PostMessage(kMsgMobileRefresh);
 }
 
 
@@ -753,4 +756,7 @@ RepositoriesView::_UpdateStatusView()
 		fListStatusView->SetText(text);
 	} else
 		fListStatusView->SetText("");
+
+	if (Window() != NULL)
+		Window()->PostMessage(kMsgMobileRefresh);
 }

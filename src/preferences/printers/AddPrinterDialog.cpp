@@ -42,10 +42,16 @@ AddPrinterDialog::AddPrinterDialog(BWindow *parent)
 		B_TITLED_WINDOW_LOOK, B_MODAL_APP_WINDOW_FEEL,
 		B_NOT_ZOOMABLE | B_AUTO_UPDATE_SIZE_LIMITS
 		| B_CLOSE_ON_ESCAPE),
-	fPrintersPrefletMessenger(parent)
+	fPrintersPrefletMessenger(parent),
+	fMobileTable(NULL),
+	fMobileName(NULL),
+	fMobileAdd(NULL)
 {
 	_BuildGUI(0);
 
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 	Show();
 }
 
@@ -61,6 +67,9 @@ AddPrinterDialog::QuitRequested()
 void
 AddPrinterDialog::MessageReceived(BMessage* msg)
 {
+	if (_HandleMobileMessage(msg))
+		return;
+
 	switch(msg->what) {
 		case B_OK:
 			_AddPrinter(msg);
@@ -403,4 +412,5 @@ AddPrinterDialog::_Update()
 		&& (fTransportText != "" || fPrinterText == "Preview"));
 
 	fTransport->SetEnabled(fPrinterText != "Preview");
+	_UpdateMobile();
 }

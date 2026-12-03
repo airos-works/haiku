@@ -10,7 +10,10 @@
 
 
 #include <Box.h>
+#include <String.h>
 #include <Window.h>
+
+#include <MobilePrefsKit.h>
 
 
 class PrintersWindow;
@@ -36,6 +39,8 @@ public:
 	void		RemoveJob(SpoolFolder* folder, Job* job);
 	void		UpdateJob(SpoolFolder* folder, Job* job);
 
+	virtual	void	FrameResized(float width, float height);
+
 private:
 	ScreenSettings*	fSettings;
 	void		_BuildGUI();
@@ -59,6 +64,24 @@ private:
 	PrinterItem*	fSelectedPrinter;
 
 	bool		fAddingPrinter;
+
+	// Touch presentation (PrintersWindowMobile.cpp)
+	void		_SetMobileView(bool mobile);
+	void		_RebuildMobile();
+	BView*		_BuildMobileView();
+	BView*		_BuildMobilePrinter(bool phone);
+	void		_ShowMobilePrinter(const char* name);
+	void		_SelectPrinter(const char* name);
+	void		_UpdateMobile();
+	bool		_HandleMobileMessage(BMessage* message);
+
+	BPrivate::MobilePrefs::WindowPresentation fPresentation;
+	BMobileKit::NavigationView* fMobileNavigation;
+	BMobileKit::TableView* fMobileList;
+	BMobileKit::TableView* fMobileDetail;
+	BString		fMobilePrinter;
+	BString		fMobileListState;
+	BMessageRunner*	fMobileRunner;
 };
 
 #endif	// _PRINTERS_WINDOW_H

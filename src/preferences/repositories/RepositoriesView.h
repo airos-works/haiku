@@ -38,6 +38,10 @@ public:
 	bool					IsTaskRunning() { return fRunningTaskCount > 0; }
 
 private:
+	friend class RepositoriesWindow;
+		// its touch presentation works the list and buttons
+
+private:
 	// Message helpers
 	void					_AddSelectedRowsToQueue();
 	void					_TaskStarted(RepoRow* rowItem, int16 count);

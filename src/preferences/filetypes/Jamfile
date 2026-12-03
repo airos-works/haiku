@@ -9,7 +9,9 @@ SubDirSysHdrs $(HAIKU_TOP) src kits tracker ;
 Application FileTypes :
 	FileTypes.cpp
 	FileTypesWindow.cpp
+	FileTypesWindowMobile.cpp
 	ApplicationTypesWindow.cpp
+	ApplicationTypesWindowMobile.cpp
 	AttributeListView.cpp
 	DropTargetListView.cpp
 	MimeTypeListView.cpp
@@ -33,12 +35,14 @@ DoCatalogs FileTypes :
 	:
 	ApplicationTypeWindow.cpp
 	ApplicationTypesWindow.cpp
+	ApplicationTypesWindowMobile.cpp
 	AttributeListView.cpp
 	AttributeWindow.cpp
 	ExtensionWindow.cpp
 	FileTypes.cpp
 	FileTypeWindow.cpp
 	FileTypesWindow.cpp
+	FileTypesWindowMobile.cpp
 	IconView.cpp
 	NewFileTypeWindow.cpp
 	PreferredAppMenu.cpp

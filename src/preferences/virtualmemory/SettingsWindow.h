@@ -21,12 +21,27 @@
 
 #include "Settings.h"
 
+#include <MobilePrefsKit.h>
+
+
+static const uint32 kMsgDefaults = 'dflt';
+static const uint32 kMsgRevert = 'rvrt';
+static const uint32 kMsgSliderUpdate = 'slup';
+static const uint32 kMsgSwapEnabledUpdate = 'swen';
+static const uint32 kMsgSwapAutomaticUpdate = 'swat';
+static const uint32 kMsgVolumeSelected = 'vlsl';
+static const off_t kMegaByte = 1024 * 1024;
+
 
 class BStringView;
 class BCheckBox;
 class BSlider;
 class BButton;
 class BMenuField;
+namespace BMobileKit {
+	class NavigationView;
+	class TableView;
+}
 
 
 class SizeSlider : public BSlider {
@@ -74,6 +89,13 @@ private:
 			void			_Update();
 			void			_UpdateSwapInfo();
 
+			// Touch presentation (SettingsWindowMobile.cpp)
+			void			_SetMobileView(bool mobile);
+			BView*			_BuildMobileView();
+			void			_UpdateMobile();
+			bool			_HandleMobileMessage(BMessage* message);
+			void			_PushSizePage();
+
 			BCheckBox*		fSwapEnabledCheckBox;
 			BCheckBox*		fSwapAutomaticCheckBox;
 			BSlider*		fSizeSlider;
@@ -84,6 +106,13 @@ private:
 			BStatusBar*		fSwapUsageBar;
 			Settings		fSettings;
 			bool			fSetupComplete;
+
+			BPrivate::MobilePrefs::WindowPresentation fPresentation;
+			BMobileKit::NavigationView* fMobileNavigation;
+			BMobileKit::TableView* fMobileTable;
+			SizeSlider*		fMobileSizeSlider;
+			BMobileKit::TableView* fMobileSizeTable;
+			BString			fSwapUsage;
 };
 
 #endif	/* SETTINGS_WINDOW_H */
