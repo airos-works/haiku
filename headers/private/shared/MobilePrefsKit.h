@@ -195,6 +195,9 @@ private:
 				group->AddView(root, 1000.0f);
 			else
 				layout->AddView(root);
+			// A replaced root is not always laid out by the next pass on
+			// its own: lay the whole window out now.
+			window->Layout(true);
 		} else {
 			root->SetResizingMode(B_FOLLOW_ALL);
 			root->MoveTo(0, 0);
@@ -453,6 +456,19 @@ AddSwitch(TableView* table, const char* title, bool on, BMessage* message,
 }
 
 
+// Lights a row as the one on show (the iPad's master list) without sending
+// its message: TableView::Select() would send it, as a tap does.
+inline void
+HighlightRow(TableView* table, int32 index)
+{
+	BListItem* item = table->ItemAt(index);
+	if (item == NULL || item->IsSelected())
+		return;
+	item->Select();
+	table->InvalidateItem(index);
+}
+
+
 // Empties a table before it is filled again, keeping its scroll position.
 class TableRefill {
 public:
@@ -498,9 +514,8 @@ ReplacePages(NavigationView* navigation, BView* page)
 		layout->RemoveView(old);
 		delete old;
 	}
-	// A page added beside an already laid out master column is not always
-	// laid out by itself.
-	navigation->InvalidateLayout(true);
+	if (navigation->Window() != NULL)
+		navigation->Window()->Layout(true);
 }
 
 
@@ -606,7 +621,7 @@ public:
 			if (menu == NULL || fOwner == NULL)
 				return true;
 			ActionSheet* sheet = new ActionSheet(fOwner,
-				_Label(field->Label(), field));
+				RowTitle(field->Label()));
 			for (int32 i = 0; BMenuItem* menuItem = menu->ItemAt(i); i++) {
 				if (menuItem->Label() == NULL || menuItem->Label()[0] == '\0'
 					|| !menuItem->IsEnabled() || menuItem->Submenu() != NULL)

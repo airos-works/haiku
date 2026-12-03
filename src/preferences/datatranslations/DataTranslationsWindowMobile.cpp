@@ -208,7 +208,7 @@ DataTranslationsWindow::_UpdateMobileList()
 		if ((int32)item->ID() == fMobileTranslator) {
 			found = true;
 			if (!phone)
-				fMobileList->Select(fMobileList->CountItems() - 1);
+				HighlightRow(fMobileList, fMobileList->CountItems() - 1);
 		}
 	}
 
