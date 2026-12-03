@@ -64,10 +64,11 @@ find_node()
 static status_t
 avd_open(const char* name, uint32 flags, void** _cookie)
 {
-	status_t status = sAVD->Open();
+	uint32 client;
+	status_t status = sAVD->Open(&client);
 	if (status != B_OK)
 		return status;
-	*_cookie = NULL;
+	*_cookie = (void*)(addr_t)client;
 	return B_OK;
 }
 
@@ -75,7 +76,7 @@ avd_open(const char* name, uint32 flags, void** _cookie)
 static status_t
 avd_close(void* cookie)
 {
-	sAVD->Close();
+	sAVD->Close((uint32)(addr_t)cookie);
 	return B_OK;
 }
 
@@ -106,13 +107,14 @@ avd_write(void* cookie, off_t position, const void* buffer, size_t* _length)
 static status_t
 avd_control(void* cookie, uint32 op, void* buffer, size_t length)
 {
+	uint32 client = (uint32)(addr_t)cookie;
 	switch (op) {
 		case APPLE_AVD_GET_INFO:
 		{
 			if (buffer == NULL || length < sizeof(apple_avd_info))
 				return B_BAD_VALUE;
 			apple_avd_info info;
-			status_t status = sAVD->GetInfo(&info);
+			status_t status = sAVD->GetInfo(client, &info);
 			if (status != B_OK)
 				return status;
 			return user_memcpy(buffer, &info, sizeof(info));
@@ -125,11 +127,11 @@ avd_control(void* cookie, uint32 op, void* buffer, size_t length)
 				|| user_memcpy(&request, buffer, sizeof(request)) != B_OK) {
 				return B_BAD_VALUE;
 			}
-			status_t status = sAVD->Allocate(&request);
+			status_t status = sAVD->Allocate(client, &request);
 			if (status != B_OK)
 				return status;
 			if (user_memcpy(buffer, &request, sizeof(request)) != B_OK) {
-				sAVD->Free(request.buffer);
+				sAVD->Free(client, request.buffer);
 				return B_BAD_ADDRESS;
 			}
 			return B_OK;
@@ -142,7 +144,7 @@ avd_control(void* cookie, uint32 op, void* buffer, size_t length)
 				|| user_memcpy(&index, buffer, sizeof(index)) != B_OK) {
 				return B_BAD_VALUE;
 			}
-			return sAVD->Free(index);
+			return sAVD->Free(client, index);
 		}
 
 		case APPLE_AVD_SYNC:
@@ -152,7 +154,7 @@ avd_control(void* cookie, uint32 op, void* buffer, size_t length)
 				|| user_memcpy(&request, buffer, sizeof(request)) != B_OK) {
 				return B_BAD_VALUE;
 			}
-			return sAVD->Sync(request);
+			return sAVD->Sync(client, request);
 		}
 
 		case APPLE_AVD_DECODE:
@@ -162,7 +164,7 @@ avd_control(void* cookie, uint32 op, void* buffer, size_t length)
 				|| user_memcpy(&request, buffer, sizeof(request)) != B_OK) {
 				return B_BAD_VALUE;
 			}
-			status_t status = sAVD->Decode(request.pipe, request.words,
+			status_t status = sAVD->Decode(client, request.pipe, request.words,
 				request.count, request.timeout, &request.status,
 				&request.pipe_time);
 			if (status != B_OK && status != B_TIMED_OUT)

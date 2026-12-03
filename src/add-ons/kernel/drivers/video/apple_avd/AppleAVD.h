@@ -35,14 +35,18 @@ public:
 
 			status_t			Init();
 
-			status_t			Open();
-			void				Close();
+			//!	\a _client identifies the file descriptor from then on.
+			status_t			Open(uint32* _client);
+			void				Close(uint32 client);
 
-			status_t			GetInfo(apple_avd_info* info);
-			status_t			Allocate(apple_avd_allocate* request);
-			status_t			Free(uint32 buffer);
-			status_t			Sync(const apple_avd_sync& request);
-			status_t			Decode(uint32 pipe, const uint32* userWords,
+			status_t			GetInfo(uint32 client, apple_avd_info* info);
+			status_t			Allocate(uint32 client,
+									apple_avd_allocate* request);
+			status_t			Free(uint32 client, uint32 buffer);
+			status_t			Sync(uint32 client,
+									const apple_avd_sync& request);
+			status_t			Decode(uint32 client, uint32 pipe,
+									const uint32* userWords,
 									uint32 count, bigtime_t timeout,
 									uint32* _status, uint32* _pipeTime);
 
@@ -52,6 +56,7 @@ private:
 			struct Buffer {
 				agx::AgxMemory*	memory;
 				uint32			device_address;
+				uint32			client;
 			};
 
 			status_t			_PowerUp();
@@ -59,7 +64,8 @@ private:
 			status_t			_MapAll();
 			status_t			_Reset(const char* why);
 			void				_Tunables();
-			void				_FreeBuffers();
+			void				_FreeBuffers(uint32 client);
+			Buffer*				_Buffer(uint32 client, uint32 index);
 			status_t			_WaitStatus(uint32 mask, uint32 value,
 									bigtime_t deadline, uint32* _status);
 
@@ -76,7 +82,8 @@ private:
 			volatile uint32*	fCtrl;
 			AppleDart*			fDart;
 			bool				fPowered;
-			bool				fOpen;
+			int32				fClients;
+			uint32				fNextClient;
 			uint32				fCacheLine;
 
 			Buffer				fBuffers[APPLE_AVD_MAX_BUFFERS];

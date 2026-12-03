@@ -162,7 +162,8 @@ AppleAVD::AppleAVD(int node)
 	fCtrl(NULL),
 	fDart(NULL),
 	fPowered(false),
-	fOpen(false),
+	fClients(0),
+	fNextClient(1),
 	fCacheLine(64),
 	fFifo(NULL),
 	fFifoAddress(0),
@@ -178,7 +179,10 @@ AppleAVD::AppleAVD(int node)
 
 AppleAVD::~AppleAVD()
 {
-	Close();
+	_PowerDown();
+	_FreeBuffers(0);
+	if (fFifo != NULL)
+		agx::agx_memory_free(fFifo);
 	if (fCtrlArea >= 0)
 		delete_area(fCtrlArea);
 	mutex_destroy(&fLock);
@@ -235,11 +239,14 @@ AppleAVD::Init()
 
 
 status_t
-AppleAVD::Open()
+AppleAVD::Open(uint32* _client)
 {
 	MutexLocker locker(fLock);
-	if (fOpen)
-		return B_BUSY;
+	if (fClients > 0) {
+		fClients++;
+		*_client = fNextClient++;
+		return B_OK;
+	}
 	agx::agx_memory_collect();
 	status_t status = _PowerUp();
 	if (status != B_OK) {
@@ -272,7 +279,8 @@ AppleAVD::Open()
 		_PowerDown();
 		return status;
 	}
-	fOpen = true;
+	fClients = 1;
+	*_client = fNextClient++;
 	fDecodes = fTimeouts = fResets = 0;
 	fBusyTime = 0;
 	TRACE_ALWAYS("open: status %#" B_PRIx32 ", instruction FIFO at %#" B_PRIx32
@@ -281,24 +289,38 @@ AppleAVD::Open()
 }
 
 
+/*!	The client's buffers go; the last client's close powers the block
+	down. The pipes are idle (Decode() returns only then, or after a
+	reset): nothing walks the client's pages any more.
+*/
 void
-AppleAVD::Close()
+AppleAVD::Close(uint32 client)
 {
 	MutexLocker locker(fLock);
-	if (!fOpen)
+	if (fClients <= 0)
 		return;
+	for (int32 i = 0; i < APPLE_AVD_MAX_BUFFERS; i++) {
+		Buffer& buffer = fBuffers[i];
+		if (buffer.memory != NULL && buffer.client == client
+			&& fDart != NULL) {
+			fDart->Unmap(fStream, buffer.device_address,
+				buffer.memory->size);
+		}
+	}
+	_FreeBuffers(client);
+	if (--fClients > 0) {
+		agx::agx_memory_collect();
+		return;
+	}
 	TRACE_ALWAYS("closed: %" B_PRIu32 " pictures, %" B_PRIu32 " timeouts, %"
 		B_PRIu32 " resets, pipe time %" B_PRId64 " ms\n", fDecodes, fTimeouts,
 		fResets, fBusyTime / 1000);
-	// the pipes are idle (Decode() returns only then, or after a reset):
-	// nothing walks the tables
 	_PowerDown();
-	_FreeBuffers();
+	_FreeBuffers(0);
 	if (fFifo != NULL)
 		agx::agx_memory_free(fFifo);
 	fFifo = NULL;
 	agx::agx_memory_collect();
-	fOpen = false;
 }
 
 
@@ -403,19 +425,34 @@ AppleAVD::_Reset(const char* why)
 }
 
 
+//!	\a client 0: everyone's.
 void
-AppleAVD::_FreeBuffers()
+AppleAVD::_FreeBuffers(uint32 client)
 {
 	for (int32 i = 0; i < APPLE_AVD_MAX_BUFFERS; i++) {
-		if (fBuffers[i].memory != NULL)
-			agx::agx_memory_free(fBuffers[i].memory);
+		if (fBuffers[i].memory == NULL
+			|| (client != 0 && fBuffers[i].client != client)) {
+			continue;
+		}
+		agx::agx_memory_free(fBuffers[i].memory);
 		fBuffers[i].memory = NULL;
 	}
 }
 
 
+AppleAVD::Buffer*
+AppleAVD::_Buffer(uint32 client, uint32 index)
+{
+	if (index >= APPLE_AVD_MAX_BUFFERS || fBuffers[index].memory == NULL
+		|| fBuffers[index].client != client) {
+		return NULL;
+	}
+	return &fBuffers[index];
+}
+
+
 status_t
-AppleAVD::GetInfo(apple_avd_info* info)
+AppleAVD::GetInfo(uint32 client, apple_avd_info* info)
 {
 	MutexLocker locker(fLock);
 	memset(info, 0, sizeof(*info));
@@ -425,7 +462,7 @@ AppleAVD::GetInfo(apple_avd_info* info)
 	info->timeouts = fTimeouts;
 	info->resets = fResets;
 	for (int32 i = 0; i < APPLE_AVD_MAX_BUFFERS; i++) {
-		if (fBuffers[i].memory != NULL) {
+		if (fBuffers[i].memory != NULL && fBuffers[i].client == client) {
 			info->buffers++;
 			info->buffer_bytes += fBuffers[i].memory->size;
 		}
@@ -436,10 +473,10 @@ AppleAVD::GetInfo(apple_avd_info* info)
 
 
 status_t
-AppleAVD::Allocate(apple_avd_allocate* request)
+AppleAVD::Allocate(uint32 client, apple_avd_allocate* request)
 {
 	MutexLocker locker(fLock);
-	if (!fOpen || fDart == NULL)
+	if (fClients <= 0 || fDart == NULL)
 		return B_NO_INIT;
 	if (request->size == 0 || request->size > 512 * 1024 * 1024)
 		return B_BAD_VALUE;
@@ -497,6 +534,7 @@ AppleAVD::Allocate(apple_avd_allocate* request)
 	}
 	fBuffers[index].memory = memory;
 	fBuffers[index].device_address = (uint32)deviceAddress;
+	fBuffers[index].client = client;
 	request->size = memory->size;
 	request->buffer = index;
 	request->area = area;
@@ -507,12 +545,13 @@ AppleAVD::Allocate(apple_avd_allocate* request)
 
 
 status_t
-AppleAVD::Free(uint32 index)
+AppleAVD::Free(uint32 client, uint32 index)
 {
 	MutexLocker locker(fLock);
-	if (index >= APPLE_AVD_MAX_BUFFERS || fBuffers[index].memory == NULL)
+	Buffer* found = _Buffer(client, index);
+	if (found == NULL)
 		return B_BAD_VALUE;
-	Buffer& buffer = fBuffers[index];
+	Buffer& buffer = *found;
 	// the pipes are idle between Decode()s
 	if (fDart != NULL)
 		fDart->Unmap(fStream, buffer.device_address, buffer.memory->size);
@@ -524,14 +563,13 @@ AppleAVD::Free(uint32 index)
 
 
 status_t
-AppleAVD::Sync(const apple_avd_sync& request)
+AppleAVD::Sync(uint32 client, const apple_avd_sync& request)
 {
 	MutexLocker locker(fLock);
-	if (request.buffer >= APPLE_AVD_MAX_BUFFERS
-		|| fBuffers[request.buffer].memory == NULL) {
+	Buffer* buffer = _Buffer(client, request.buffer);
+	if (buffer == NULL)
 		return B_BAD_VALUE;
-	}
-	AgxMemory* memory = fBuffers[request.buffer].memory;
+	AgxMemory* memory = buffer->memory;
 	if (request.offset > memory->size
 		|| request.size > memory->size - request.offset) {
 		return B_BAD_VALUE;
@@ -577,7 +615,7 @@ AppleAVD::_WaitStatus(uint32 mask, uint32 value, bigtime_t deadline,
 
 
 status_t
-AppleAVD::Decode(uint32 pipeIndex, const uint32* userWords, uint32 count,
+AppleAVD::Decode(uint32 client, uint32 pipeIndex, const uint32* userWords, uint32 count,
 	bigtime_t timeout, uint32* _status, uint32* _pipeTime)
 {
 	if (pipeIndex != APPLE_AVD_PIPE_H264)
@@ -591,7 +629,7 @@ AppleAVD::Decode(uint32 pipeIndex, const uint32* userWords, uint32 count,
 	const pipe_info& pipe = kPipes[pipeIndex];
 
 	MutexLocker locker(fLock);
-	if (!fOpen || fDart == NULL)
+	if (fClients <= 0 || fDart == NULL)
 		return B_NO_INIT;
 
 	const uint32 fifo = 0;
