@@ -101,6 +101,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			TrackerScripting.cpp
 			TrackerSettings.cpp
 			TrackerSettingsWindow.cpp
+			TrackerSettingsWindowMobile.cpp
 			TrackerString.cpp
 			TrashWatcher.cpp
 			Utilities.cpp
@@ -168,6 +169,7 @@ DoCatalogs libtracker.so :
 	Tracker.cpp
 	TrackerInitialState.cpp
 	TrackerSettingsWindow.cpp
+	TrackerSettingsWindowMobile.cpp
 	VirtualDirectoryWindow.cpp
 	WidgetAttributeText.cpp
 ;

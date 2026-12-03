@@ -38,6 +38,7 @@ All rights reserved.
 #include <InterfaceDefs.h>
 #include <LayoutBuilder.h>
 #include <Locale.h>
+#include <MobilePrefsKit.h>
 #include <ScrollView.h>
 
 #include "NetworkSharesSettings.h"
@@ -79,7 +80,13 @@ TrackerSettingsWindow::TrackerSettingsWindow()
 	BWindow(BRect(80, 80, 450, 350), B_TRANSLATE("Tracker preferences"),
 		B_TITLED_WINDOW, B_NOT_MINIMIZABLE | B_NOT_RESIZABLE
 			| B_ASYNCHRONOUS_CONTROLS | B_NOT_ZOOMABLE
-			| B_AUTO_UPDATE_SIZE_LIMITS)
+			| B_AUTO_UPDATE_SIZE_LIMITS),
+	fPresentation(new MobilePrefs::WindowPresentation()),
+	fMirror(new MobilePrefs::ControlMirror()),
+	fMobileNavigation(NULL),
+	fMobileList(NULL),
+	fMobileDetail(NULL),
+	fMobilePage(-1)
 {
 	fSettingsTypeListView = new BListView("List View",
 		B_SINGLE_SELECTION_LIST);
@@ -140,6 +147,13 @@ TrackerSettingsWindow::TrackerSettingsWindow()
 }
 
 
+TrackerSettingsWindow::~TrackerSettingsWindow()
+{
+	delete fMirror;
+	delete fPresentation;
+}
+
+
 bool
 TrackerSettingsWindow::QuitRequested()
 {
@@ -154,6 +168,9 @@ TrackerSettingsWindow::QuitRequested()
 void
 TrackerSettingsWindow::MessageReceived(BMessage* message)
 {
+	if (_HandleMobileMessage(message))
+		return;
+
 	switch (message->what) {
 		case kSettingsContentsModified:
 			_HandleChangedContents();
@@ -199,6 +216,12 @@ TrackerSettingsWindow::Show()
 	if (IsHidden()) {
 		// move to current workspace
 		SetWorkspaces(B_CURRENT_WORKSPACE);
+
+		// The window lives in Tracker, which has no touch layout of its
+		// own: like the file panel, it opts in by itself.
+		BMobileKit::PrepareWindow(this, [this](bool mobile) {
+			_SetMobileView(mobile);
+		}, true);
 	}
 
 	_inherited::Show();
@@ -234,6 +257,8 @@ TrackerSettingsWindow::_HandleChangedContents()
 	_UpdateButtons();
 
 	TrackerSettings().SaveSettings(false);
+
+	_UpdateMobile();
 }
 
 
