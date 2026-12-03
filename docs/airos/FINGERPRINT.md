@@ -5,7 +5,7 @@ that it is the user: an application asks `fingerprint_server`, which shows
 its own window ("*Summit* wants to sign in to webauthn.io with a passkey."),
 waits for a finger and answers whether it was one the user enrolled. Summit
 uses it for its passkeys, so a site's (or 1Password's) passkey sign-in is
-confirmed by a fingerprint. Since branch `fingerprint` (2026-12-03), first on
+confirmed by a fingerprint. Since master 24e1b948cc (2026-12-03), first on
 the Lenovo ThinkPad X12 Detachable.
 
 ## Readers
@@ -28,7 +28,15 @@ and a finger enrolled under Windows is "not recognized".
 
 ## Using it
 
-There is no preferences panel yet; the `fingerprint` command enrolls:
+**Fingerprint** preferences (Deskbar → Preferences) list the enrolled
+fingers. *Add fingerprint…* picks a finger (those already enrolled are
+greyed out) and asks for eight touches, the glyph lighting up ridge by ridge;
+*Remove* asks first, then deletes the print from the reader and the list;
+*Test* asks for a finger and says whose it was. The panel follows the server
+(`B_FINGERPRINT_START_WATCHING`): a reader plugged in or out, or prints
+changed by the command, show without reopening it.
+
+The `fingerprint` command does the same from a Terminal:
 
 ```
 $ fingerprint enroll right-index "Right index"
@@ -121,6 +129,7 @@ src/servers/fingerprint/              fingerprint_server
   PrintGallery.*                      ~/config/settings/system/fingerprint/prints
   VerifyWindow.*, FingerprintView.*   the system's window and glyph
 src/bin/fingerprint.cpp               the command
+src/preferences/fingerprint/          Fingerprint preferences (uses the server's FingerprintView)
 src/add-ons/kernel/drivers/bus/usb/usb_raw.*   timed bulk and interrupt transfers
 src/kits/device/USBEndpoint.cpp       BUSBEndpoint::BulkTransfer/InterruptTransfer(..., timeout)
 ```
@@ -196,6 +205,14 @@ that (native messaging), and there is no 1Password app for air/OS.
 - Summit on https://webauthn.io: Register → "Create a passkey for
   webauthn.io?" with the glyph and Cancel only → finger → created;
   Authenticate → "Sign in to webauthn.io with a passkey?" → finger →
-  "You're logged in!"; the passkey chosen in the field's autofill → the
-  system's window ("Summit wants to sign in to webauthn.io with a
-  passkey.") → finger → signed in.
+  "You're logged in!" (again with the merged code: a scripted press of the
+  sheet's button did nothing, the finger signed in, score 97). The passkey
+  chosen in the field's autofill brought up the system's window ("Summit
+  wants to sign in to webauthn.io with a passkey."); only its timeout was
+  tried there (the page went on waiting, the tab said why), not a finger.
+- Fingerprint preferences: the list, the *Add fingerprint…* menu and *Test*
+  (recognized the right index); enrolling and removing were done with the
+  command, not the panel.
+- After a restart with the repacked `haiku.hpkg`: the server starts on the
+  first request, finds the reader and the print, and the panel runs from
+  `/boot/system/preferences`.
