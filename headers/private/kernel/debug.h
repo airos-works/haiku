@@ -261,6 +261,7 @@ extern BKernel_Thread* debug_get_debugged_thread();
 extern bool debug_is_debugged_team(team_id teamID);
 
 extern struct arch_debug_registers* debug_get_debug_registers(int32 cpu);
+extern size_t	debug_copy_syslog_tail(char* buffer, size_t size);
 
 extern status_t _user_kernel_debugger(const char *message);
 extern void _user_register_syslog_daemon(port_id port);
