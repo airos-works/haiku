@@ -110,6 +110,11 @@ struct xhci_endpoint {
 		// rung once it has been.
 	uint8			halt_errors;
 		// transfers in a row that halted it with an error other than a stall
+	bool			cancel_deferred;
+		// its transfers were cancelled while the bus was suspended to idle:
+		// their descriptors stay linked (the controller's dequeue pointer
+		// is still on them) and new ones are refused (cancel_count stays
+		// raised) until _ResumeFromIdle() clears the ring
 
 	xhci_trb*		trbs; // [XHCI_ENDPOINT_RING_SIZE]
 	phys_addr_t 	trb_addr;
@@ -223,6 +228,8 @@ private:
 									uint8 port);
 			status_t			_SuspendToIdle();
 			status_t			_ResumeFromIdle();
+			status_t			_ClearEndpointRing(xhci_endpoint* endpoint);
+			void				_FinishDeferredCancels();
 			status_t			_PowerDown();
 			status_t			_PowerUp();
 			status_t			_StartOver();
@@ -397,6 +404,9 @@ private:
 				// the settings say which
 			bool				fIdleHalted;
 				// commands are refused
+			mutex				fIdleLock;
+				// a suspend to idle and its resume against cancelling
+				// transfers (which sends commands, or may not)
 			bool				fPortIdleSuspended[XHCI_MAX_PORTS];
 			bool				fIdleD3Allowed;
 				// not yet by default: "idle_d3 true" in the xhci driver

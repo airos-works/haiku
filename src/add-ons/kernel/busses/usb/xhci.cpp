@@ -425,6 +425,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 {
 	memset(fPortLost, 0, sizeof(fPortLost));
 	B_INITIALIZE_SPINLOCK(&fSpinlock);
+	mutex_init(&fIdleLock, "XHCI suspend to idle");
 	mutex_init(&fFinishedLock, "XHCI finished transfers");
 	mutex_init(&fEventLock, "XHCI event handler");
 	mutex_init(&fChunkLock, "XHCI descriptor chunks");
@@ -737,6 +738,7 @@ XHCI::~XHCI()
 	mutex_destroy(&fFinishedLock);
 	mutex_destroy(&fEventLock);
 	mutex_destroy(&fChunkLock);
+	mutex_destroy(&fIdleLock);
 
 	if (fInterruptInstalled)
 		remove_io_interrupt_handler(fIRQ, InterruptHandler, (void *)this);
@@ -1614,12 +1616,18 @@ XHCI::_SuspendToIdle()
 {
 	TRACE_ALWAYS("suspending to idle\n");
 
+	// (held until the end: transfers are not cancelled meanwhile)
+	MutexLocker idleLocker(fIdleLock);
 	fIdleSuspended = true;
 
 	// Stop every running endpoint, so that the devices are idle before
 	// their ports are suspended. (XHCI 1.2 § 4.15.1)
+	// A controller that does not answer one command does not answer the
+	// next either: no more are sent then (each costs 800 ms).
 	int32 stoppedEndpoints = 0;
-	for (int32 slot = 1; slot < XHCI_MAX_DEVICES; slot++) {
+	status_t commandStatus = B_OK;
+	for (int32 slot = 1; slot < XHCI_MAX_DEVICES
+			&& commandStatus != B_TIMED_OUT; slot++) {
 		xhci_device* device = &fDevices[slot];
 		if (device->slot == 0)
 			continue;
@@ -1630,8 +1638,16 @@ XHCI::_SuspendToIdle()
 				|| _GetEndpointState(endpoint) != ENDPOINT_STATE_RUNNING) {
 				continue;
 			}
-			if (StopEndpoint(true, endpoint) == B_OK)
+			commandStatus = StopEndpoint(true, endpoint);
+			if (commandStatus == B_OK)
 				stoppedEndpoints++;
+			else if (commandStatus == B_TIMED_OUT) {
+				TRACE_ERROR("stopping endpoint %" B_PRId32 " of slot %"
+					B_PRId32 " timed out (usbsts %#" B_PRIx32 "): no more "
+					"endpoints stopped\n", i + 1, slot,
+					ReadOpReg(XHCI_STS));
+				break;
+			}
 		}
 	}
 
@@ -1866,12 +1882,19 @@ XHCI::_ResumeFromIdle()
 {
 	TRACE_ALWAYS("resuming from idle\n");
 
-	if (_PowerUp() != B_OK)
+	MutexLocker idleLocker(fIdleLock);
+
+	if (_PowerUp() != B_OK) {
+		idleLocker.Unlock();
 		return _StartOver();
+	}
 
 	WriteOpReg(XHCI_CMD, ReadOpReg(XHCI_CMD) | CMD_RUN);
-	if (WaitOpBits(XHCI_STS, STS_HCH, 0) != B_OK)
-		TRACE_ERROR("HCH start up timeout after suspend to idle\n");
+	if (WaitOpBits(XHCI_STS, STS_HCH, 0) != B_OK) {
+		TRACE_ERROR("HCH start up timeout after suspend to idle: usbcmd %#"
+			B_PRIx32 ", usbsts %#" B_PRIx32 "\n", ReadOpReg(XHCI_CMD),
+			ReadOpReg(XHCI_STS));
+	}
 	fIdleHalted = false;
 
 	// A SuperSpeed link goes back to U0 directly, a USB 2 port signals
@@ -1939,6 +1962,7 @@ XHCI::_ResumeFromIdle()
 	if (usb2Resume)
 		snooze(10000);
 
+	_FinishDeferredCancels();
 	fIdleSuspended = false;
 
 	// Restart the endpoints that still have transfers queued.
@@ -2326,6 +2350,53 @@ XHCI::SubmitNormalRequest(Transfer* transfer)
 }
 
 
+/*!	Stops \a endpoint and empties its ring: the controller's dequeue pointer
+	back to the ring's start. The endpoint's descriptors are left to the
+	caller (in its list still). Called with fIdleLock held, the endpoint's
+	lock not; locks it for the ring. A status other than B_OK: the endpoint
+	could not be stopped, and the ring is left as it is.
+*/
+status_t
+XHCI::_ClearEndpointRing(xhci_endpoint* endpoint)
+{
+	status_t status = StopEndpoint(false, endpoint);
+	if (status != B_OK && status != B_DEV_STALLED) {
+		// It is possible that the endpoint was stopped by the controller at the
+		// same time our STOP command was in progress, causing a "Context State"
+		// error. In that case, try again; if the endpoint is already stopped,
+		// StopEndpoint will notice this. (XHCI 1.2 § 4.6.9 p137.)
+		status = StopEndpoint(false, endpoint);
+	}
+	if (status == B_DEV_STALLED) {
+		// Only exit from a Halted state is a RESET. (XHCI 1.2 § 4.8.3 p163.)
+		TRACE_ERROR("cancel queued transfers: halted endpoint, reset!\n");
+		status = ResetEndpoint(false, endpoint);
+	}
+	if (status != B_OK)
+		return status;
+
+	MutexLocker endpointLocker(endpoint->lock);
+
+	// Clear the endpoint's TRBs.
+	memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
+	endpoint->used = 0;
+	endpoint->next = 0;
+
+	// Set dequeue pointer location to the beginning of the ring.
+	status = SetTRDequeue(endpoint->trb_addr, 0, endpoint->id + 1,
+		endpoint->device->slot);
+	if (status != B_OK) {
+		TRACE_ERROR("cancel queued transfers: cannot set the dequeue pointer "
+			"of slot %" B_PRIu8 " endpoint %" B_PRIu8 ": %s\n",
+			endpoint->device->slot, endpoint->id + 1, strerror(status));
+	}
+
+	// We don't need to do anything else to restart the ring, as it will resume
+	// operation as normal upon the next doorbell. (XHCI 1.2 § 4.6.9 p136.)
+	return B_OK;
+}
+
+
 status_t
 XHCI::CancelQueuedTransfers(Pipe* pipe, bool force)
 {
@@ -2344,6 +2415,9 @@ XHCI::CancelQueuedTransfers(Pipe* pipe, bool force)
 			endpoint->used, pipe, pipe->EndpointAddress());
 	}
 
+	// (not while the bus is being suspended to idle or resumed: what is sent
+	// to the controller depends on it)
+	MutexLocker idleLocker(fIdleLock);
 	MutexLocker endpointLocker(endpoint->lock);
 
 	endpoint->cancel_count++;
@@ -2364,56 +2438,52 @@ XHCI::CancelQueuedTransfers(Pipe* pipe, bool force)
 		td->transfer = NULL;
 	}
 
-	// It is possible that while waiting for the stop-endpoint command to
-	// complete, one of the queued transfers posts a completion event, so in
-	// order to avoid a deadlock, we must unlock the endpoint.
-	endpointLocker.Unlock();
-	status_t status = StopEndpoint(false, endpoint);
-	if (status != B_OK && status != B_DEV_STALLED) {
-		// It is possible that the endpoint was stopped by the controller at the
-		// same time our STOP command was in progress, causing a "Context State"
-		// error. In that case, try again; if the endpoint is already stopped,
-		// StopEndpoint will notice this. (XHCI 1.2 § 4.6.9 p137.)
-		status = StopEndpoint(false, endpoint);
-	}
-	if (status == B_DEV_STALLED) {
-		// Only exit from a Halted state is a RESET. (XHCI 1.2 § 4.8.3 p163.)
-		TRACE_ERROR("cancel queued transfers: halted endpoint, reset!\n");
-		status = ResetEndpoint(false, endpoint);
-	}
-	endpointLocker.Lock();
-
-	// Remove all TDs from the endpoint.
 	DoublyLinkedList<xhci_td> tdList;
-	tdList.TakeFrom(&endpoint->td_list);
-
-	if (status == B_OK) {
-		// Clear the endpoint's TRBs.
-		memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
-		endpoint->used = 0;
-		endpoint->next = 0;
-
-		// Set dequeue pointer location to the beginning of the ring.
-		SetTRDequeue(endpoint->trb_addr, 0, endpoint->id + 1,
-			endpoint->device->slot);
-
-		// We don't need to do anything else to restart the ring, as it will resume
-		// operation as normal upon the next doorbell. (XHCI 1.2 § 4.6.9 p136.)
+	const bool deferred = fIdleSuspended;
+	if (deferred) {
+		// The bus is suspended to idle: the endpoint is stopped, and the
+		// controller takes no commands (it may be halted). Its dequeue
+		// pointer is still on these descriptors, so they stay linked: the
+		// ring is cleared on resume, and until then the endpoint takes no
+		// new transfers. (Clearing it here, and freeing the descriptors,
+		// left the controller to continue in freed TRBs at the resume:
+		// airos-works/haiku#286.) Their transfers are cancelled now.
+		if (endpoint->cancel_deferred)
+			endpoint->cancel_count--;
+		endpoint->cancel_deferred = true;
+		TRACE_ALWAYS("%" B_PRId32 " transfers of slot %" B_PRIu8 " endpoint %"
+			B_PRIu8 " cancelled while suspended to idle; the ring is cleared "
+			"on resume\n", transfersCount, endpoint->device->slot,
+			endpoint->id + 1);
+		endpointLocker.Unlock();
+		idleLocker.Unlock();
 	} else {
-		// We couldn't stop the endpoint. Most likely the device has been
-		// removed and the endpoint was stopped by the hardware, or is
-		// for some reason busy and cannot be stopped.
-		TRACE_ERROR("cancel queued transfers: could not stop endpoint: %s!\n",
-			strerror(status));
+		// It is possible that while waiting for the stop-endpoint command to
+		// complete, one of the queued transfers posts a completion event, so
+		// in order to avoid a deadlock, we must unlock the endpoint.
+		endpointLocker.Unlock();
+		status_t status = _ClearEndpointRing(endpoint);
+		endpointLocker.Lock();
 
-		// Instead of freeing the TDs, we want to leave them in the endpoint
-		// so that when/if the hardware returns, they can be properly unlinked,
-		// as otherwise the endpoint could get "stuck" by having the "used"
-		// slowly accumulate due to "dead" transfers.
-		endpoint->td_list.TakeFrom(&tdList);
+		if (status == B_OK) {
+			// Remove all TDs from the endpoint.
+			tdList.TakeFrom(&endpoint->td_list);
+		} else {
+			// We couldn't stop the endpoint. Most likely the device has been
+			// removed and the endpoint was stopped by the hardware, or is
+			// for some reason busy and cannot be stopped.
+			TRACE_ERROR("cancel queued transfers: could not stop endpoint: %s!\n",
+				strerror(status));
+
+			// Instead of freeing the TDs, we want to leave them in the endpoint
+			// so that when/if the hardware returns, they can be properly unlinked,
+			// as otherwise the endpoint could get "stuck" by having the "used"
+			// slowly accumulate due to "dead" transfers.
+		}
+
+		endpointLocker.Unlock();
+		idleLocker.Unlock();
 	}
-
-	endpointLocker.Unlock();
 
 	for (int32 i = 0; i < transfersCount; i++) {
 		// If the transfer is canceled by force, the one causing the
@@ -2429,10 +2499,54 @@ XHCI::CancelQueuedTransfers(Pipe* pipe, bool force)
 	while ((td = tdList.RemoveHead()) != NULL)
 		FreeDescriptor(td);
 
-	endpointLocker.Lock();
-	endpoint->cancel_count--;
+	if (!deferred) {
+		endpointLocker.Lock();
+		endpoint->cancel_count--;
+	}
 
 	return B_OK;
+}
+
+
+/*!	Clears the rings of the endpoints whose transfers were cancelled while
+	the bus was suspended to idle (CancelQueuedTransfers()), now that the
+	controller takes commands again: their descriptors are freed, and they
+	take transfers again. Called from _ResumeFromIdle(), fIdleLock held.
+*/
+void
+XHCI::_FinishDeferredCancels()
+{
+	for (int32 slot = 1; slot < XHCI_MAX_DEVICES; slot++) {
+		xhci_device* device = &fDevices[slot];
+		if (device->slot == 0)
+			continue;
+
+		for (int32 i = 0; i < XHCI_MAX_ENDPOINTS - 1; i++) {
+			xhci_endpoint* endpoint = &device->endpoints[i];
+			if (endpoint->trbs == NULL || !endpoint->cancel_deferred)
+				continue;
+
+			status_t status = _ClearEndpointRing(endpoint);
+
+			MutexLocker endpointLocker(endpoint->lock);
+			DoublyLinkedList<xhci_td> tdList;
+			if (status == B_OK)
+				tdList.TakeFrom(&endpoint->td_list);
+			endpoint->cancel_deferred = false;
+			endpoint->cancel_count--;
+			endpointLocker.Unlock();
+
+			int32 freed = 0;
+			xhci_td* td;
+			while ((td = tdList.RemoveHead()) != NULL) {
+				FreeDescriptor(td);
+				freed++;
+			}
+			TRACE_ALWAYS("slot %" B_PRId32 " endpoint %" B_PRId32 ": ring "
+				"cleared after the cancel in the sleep (%" B_PRId32
+				" descriptors): %s\n", slot, i + 1, freed, strerror(status));
+		}
+	}
 }
 
 
@@ -4342,6 +4456,7 @@ XHCI::Interrupt()
 	WriteRunReg32(XHCI_IMAN(0), temp);
 
 	int32 result = B_HANDLED_INTERRUPT;
+
 
 	if ((status & STS_HCH) != 0) {
 		TRACE_ERROR("Host Controller halted\n");

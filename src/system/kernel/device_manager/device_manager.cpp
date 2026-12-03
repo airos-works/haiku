@@ -2823,6 +2823,56 @@ device_manager_light_sleep()
 }
 
 
+/*!	The time the devices spent suspended: from the end of
+	device_manager_suspend() to the start of device_manager_resume(), the
+	sleep under way included. The system time goes on in a sleep, and a wait
+	for a device that was suspended meanwhile would otherwise time out at
+	the wake; see device_manager_acquire_sem_awake(). (The suspend and the
+	resume themselves are not counted: a wait in a suspend hook still times
+	out as it would otherwise.)
+*/
+static spinlock sSuspendTimeLock = B_SPINLOCK_INITIALIZER;
+static bigtime_t sSuspendedTime;
+static bigtime_t sSuspendStart;
+	// while the devices are suspended, else 0
+
+
+bigtime_t
+device_manager_suspended_time(void)
+{
+	InterruptsSpinLocker locker(sSuspendTimeLock);
+	bigtime_t total = sSuspendedTime;
+	if (sSuspendStart != 0)
+		total += system_time() - sSuspendStart;
+	return total;
+}
+
+
+/*!	acquire_sem_etc() with a relative timeout that leaves out the time the
+	devices spent suspended meanwhile: a transfer queued while its bus was
+	suspended does not time out because the machine slept. Returns what
+	acquire_sem_etc() returns (B_TIMED_OUT once the awake time is over).
+*/
+status_t
+device_manager_acquire_sem_awake(sem_id sem, bigtime_t timeout)
+{
+	bigtime_t suspended = device_manager_suspended_time();
+	bigtime_t deadline = system_time() + timeout;
+	while (true) {
+		status_t status = acquire_sem_etc(sem, 1, B_ABSOLUTE_TIMEOUT,
+			deadline);
+		if (status != B_TIMED_OUT)
+			return status;
+
+		bigtime_t suspendedNow = device_manager_suspended_time();
+		if (suspendedNow == suspended)
+			return status;
+		deadline += suspendedNow - suspended;
+		suspended = suspendedNow;
+	}
+}
+
+
 status_t
 device_manager_suspend(int32 state, uint32 flags)
 {
@@ -2873,6 +2923,9 @@ device_manager_suspend(int32 state, uint32 flags)
 
 	if ((flags & DEVICE_MANAGER_SKIP_DEVICE_TREE) == 0)
 		suspend_nodes(state);
+
+	InterruptsSpinLocker locker(sSuspendTimeLock);
+	sSuspendStart = system_time();
 	return B_OK;
 }
 
@@ -2902,6 +2955,13 @@ status_t
 device_manager_resume(uint32 flags)
 {
 	RecursiveLocker _(sLock);
+	{
+		InterruptsSpinLocker locker(sSuspendTimeLock);
+		if (sSuspendStart != 0) {
+			sSuspendedTime += system_time() - sSuspendStart;
+			sSuspendStart = 0;
+		}
+	}
 	atomic_add(&sResumeCount, 1);
 	if ((flags & DEVICE_MANAGER_SKIP_DEVICE_TREE) == 0)
 		resume_nodes();
