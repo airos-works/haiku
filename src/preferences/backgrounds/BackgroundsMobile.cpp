@@ -612,7 +612,7 @@ BackgroundsView::_BuildMobilePage(Page* page)
 		for (int32 i = 0; i < fImageList.CountItems(); i++) {
 			BPath path = fImageList.ItemAt(i)->GetPath();
 			paths.push_back(path.Path());
-			pictures.push_back({ path.Path(), fImageList.ItemAt(i)->GetName() });
+			pictures.push_back({ path.Path(), path.Leaf() });
 		}
 		static const directory_which kArtwork[] = {
 			B_USER_NONPACKAGED_DATA_DIRECTORY,
@@ -638,12 +638,14 @@ BackgroundsView::_BuildMobilePage(Page* page)
 					continue;
 				}
 				paths.push_back(filePath);
-				BString name(file.Leaf());
-				int32 dot = name.FindLast('.');
-				if (dot > 0)
-					name.Truncate(dot);
-				pictures.push_back({ filePath, name });
+				pictures.push_back({ filePath, file.Leaf() });
 			}
+		}
+		for (PictureGrid::Tile& picture : pictures) {
+			// the name without its extension
+			int32 dot = picture.name.FindLast('.');
+			if (dot > 0)
+				picture.name.Truncate(dot);
 		}
 		std::sort(pictures.begin(), pictures.end(),
 			[](const PictureGrid::Tile& a, const PictureGrid::Tile& b) {
