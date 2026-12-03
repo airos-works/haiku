@@ -6,9 +6,13 @@
  * file and prints FFmpeg's framemd5 of the pictures (NV12, as
  * "ffmpeg -i f.264 -pix_fmt nv12 -f framemd5" does), or compares them with
  * such a file. Without the device (-f) it prints the instruction words of
- * every picture instead.
+ * every picture instead. With -m it decodes the first video track of any
+ * file through the Media Kit instead (BMediaFile, as MediaPlayer does) and
+ * says which decoder did it, how fast and at what processor cost
+ * (APPLE_AVD_SOFTWARE=1 in the environment: the FFmpeg add-on's).
  *
  *	avd_decode [-c ref.framemd5] [-o out.nv12] [-n pictures] [-q] [-f] file
+ *	avd_decode -m 422|rgb32|nv12|i420 [-n pictures] file
  */
 
 
@@ -20,6 +24,10 @@
 
 #include <string>
 #include <vector>
+
+#include <Entry.h>
+#include <MediaFile.h>
+#include <MediaTrack.h>
 
 #include "AvdDecoder.h"
 #include "bits.h"
@@ -99,6 +107,101 @@ take_pictures(AvdDecoder& decoder)
 }
 
 
+static bigtime_t
+team_cpu_time()
+{
+	team_usage_info usage;
+	if (get_team_usage_info(B_CURRENT_TEAM, B_TEAM_USAGE_SELF, &usage)
+			!= B_OK) {
+		return 0;
+	}
+	return usage.user_time + usage.kernel_time;
+}
+
+
+//!	The first video track through the Media Kit (sunxi_cedar's media_probe).
+static int
+media_kit_decode(const char* path, const char* spaceName, int64 wanted)
+{
+	color_space space = B_YCbCr422;
+	if (strcmp(spaceName, "rgb32") == 0)
+		space = B_RGB32;
+	else if (strcmp(spaceName, "nv12") == 0)
+		space = (color_space)0x4e563132;
+	else if (strcmp(spaceName, "i420") == 0)
+		space = (color_space)0x49343230;
+
+	entry_ref ref;
+	if (get_ref_for_path(path, &ref) != B_OK) {
+		fprintf(stderr, "%s: not found\n", path);
+		return 1;
+	}
+	BMediaFile file(&ref);
+	if (file.InitCheck() != B_OK) {
+		fprintf(stderr, "%s: %s\n", path, strerror(file.InitCheck()));
+		return 1;
+	}
+	for (int32 i = 0; i < file.CountTracks(); i++) {
+		BMediaTrack* track = file.TrackAt(i);
+		media_format encoded;
+		if (track == NULL || track->EncodedFormat(&encoded) != B_OK
+			|| encoded.type != B_MEDIA_ENCODED_VIDEO) {
+			if (track != NULL)
+				file.ReleaseTrack(track);
+			continue;
+		}
+		uint32 width = encoded.u.encoded_video.output.display.line_width;
+		uint32 height = encoded.u.encoded_video.output.display.line_count;
+		media_format decoded;
+		decoded.type = B_MEDIA_RAW_VIDEO;
+		decoded.u.raw_video = media_raw_video_format::wildcard;
+		decoded.u.raw_video.display.format = space;
+		decoded.u.raw_video.display.line_width = width;
+		decoded.u.raw_video.display.line_count = height;
+		status_t status = track->DecodedFormat(&decoded);
+		media_codec_info info;
+		memset(&info, 0, sizeof(info));
+		track->GetCodecInfo(&info);
+		printf("track %d: %ux%u, decoder \"%s\" (%s), output %#x, %u bytes "
+			"a row: %s\n", (int)i, (unsigned)width, (unsigned)height,
+			info.pretty_name, info.short_name,
+			(unsigned)decoded.u.raw_video.display.format,
+			(unsigned)decoded.u.raw_video.display.bytes_per_row,
+			strerror(status));
+		if (status != B_OK)
+			return 1;
+
+		size_t size = (size_t)decoded.u.raw_video.display.bytes_per_row
+			* height * 2;
+		uint8* buffer = (uint8*)malloc(size);
+		bigtime_t start = system_time();
+		bigtime_t cpuStart = team_cpu_time();
+		int64 pictures = 0;
+		while (wanted == 0 || pictures < wanted) {
+			int64 count = 0;
+			media_header header;
+			status = track->ReadFrames(buffer, &count, &header);
+			if (status != B_OK)
+				break;
+			pictures += count;
+		}
+		bigtime_t elapsed = system_time() - start;
+		bigtime_t cpu = team_cpu_time() - cpuStart;
+		printf("%d pictures in %.3f s: %.1f pictures/s, processor %.3f s "
+			"(%.0f %% of one core)%s%s\n", (int)pictures, elapsed / 1000000.0,
+			pictures * 1000000.0 / (elapsed > 0 ? elapsed : 1),
+			cpu / 1000000.0, 100.0 * cpu / (elapsed > 0 ? elapsed : 1),
+			status != B_OK ? ", ended: " : "",
+			status != B_OK ? strerror(status) : "");
+		free(buffer);
+		file.ReleaseTrack(track);
+		return 0;
+	}
+	fprintf(stderr, "%s: no video track\n", path);
+	return 1;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -106,14 +209,16 @@ main(int argc, char** argv)
 	const char* output = NULL;
 	uint32 limit = 0;
 	bool fake = false;
+	const char* mediaKit = NULL;
 	int option;
-	while ((option = getopt(argc, argv, "c:o:n:qf")) != -1) {
+	while ((option = getopt(argc, argv, "c:o:n:qfm:")) != -1) {
 		switch (option) {
 			case 'c': reference = optarg; break;
 			case 'o': output = optarg; break;
 			case 'n': limit = strtoul(optarg, NULL, 10); break;
 			case 'q': sQuiet = true; break;
 			case 'f': fake = sFake = true; break;
+			case 'm': mediaKit = optarg; break;
 			default:
 				fprintf(stderr, "usage: %s [-c ref.framemd5] [-o out.nv12] "
 					"[-n pictures] [-q] [-f] file.264\n", argv[0]);
@@ -125,6 +230,8 @@ main(int argc, char** argv)
 			"[-n pictures] [-q] [-f] file.264\n", argv[0]);
 		return 1;
 	}
+	if (mediaKit != NULL)
+		return media_kit_decode(argv[optind], mediaKit, limit);
 	if (reference != NULL)
 		read_reference(reference);
 	if (output != NULL) {

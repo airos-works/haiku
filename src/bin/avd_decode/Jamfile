@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src bin avd_decode ;
 
-UsePrivateHeaders drivers ;
+UsePrivateHeaders drivers media ;
 SubDirHdrs $(HAIKU_TOP) src add-ons media plugins apple_avd ;
 SubDirHdrs $(HAIKU_TOP) src add-ons media plugins sunxi_cedar ;
 
@@ -15,7 +15,7 @@ Application avd_decode :
 	AvdEngine.cpp
 	bits.c
 	h264_parse.c
-	: [ TargetLibstdc++ ]
+	: be media [ TargetLibstdc++ ]
 ;
 
 SEARCH on [ FGristFiles AvdDecoder.cpp AvdDevice.cpp AvdEngine.cpp ]
