@@ -582,12 +582,13 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 			rootDirSector = cntobn(fatVolume, fatVolume->pm_rootdirblk);
 		rootDirSector = BLOCK_TO_SECTOR(fatVolume, rootDirSector);
 		daddr_t dirOffset = bsdVolume->mnt_volentry * sizeof(direntry);
+		uint32 offsetInSector = dirOffset % fatVolume->pm_BytesPerSec;
 		rootDirSector += dirOffset / fatVolume->pm_BytesPerSec;
 
 		status = block_cache_get_writable_etc(blockCache, rootDirSector, -1,
 			reinterpret_cast<void**>(&rootDirBuffer));
 		if (status == B_OK) {
-			direntry* label_direntry = reinterpret_cast<direntry*>(rootDirBuffer + dirOffset);
+			direntry* label_direntry = reinterpret_cast<direntry*>(rootDirBuffer + offsetInSector);
 
 			char rootLabel[LABEL_CSTRING];
 			memcpy(rootLabel, label_direntry->deName, LABEL_LENGTH);
