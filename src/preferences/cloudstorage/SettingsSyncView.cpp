@@ -136,6 +136,14 @@ SettingsItemStatusText(const BMessage& item)
 			break;
 	}
 
+	const char* signature = item.GetString("signature", "");
+	entry_ref ref;
+	if (signature[0] != '\0'
+		&& be_roster->FindApp(signature, &ref) != B_OK) {
+		return B_TRANSLATE("Not installed here: its settings are ready for "
+			"when it is");
+	}
+
 	if (item.GetInt64("last_sync", 0) == 0) {
 		return item.GetBool("seed", false)
 			? BString(B_TRANSLATE("Given to computers that have none yet"))

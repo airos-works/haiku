@@ -1178,6 +1178,13 @@ SettingsSync::_SyncItem(const SyncItemDefinition& item,
 			// this computer's sign-in is the one the others get
 			action = kUpload;
 		}
+	} else if (!present && item.handler.IsEmpty()
+		&& !state->base.IsEmpty()) {
+		// The application is not set up here any more (signed out, its
+		// settings deleted): that is this computer's business, the others
+		// keep theirs. It gets them again when they change.
+		if (haveRemote && remote.hash != state->base && local != remote.hash)
+			action = kDownload;
 	} else if (!haveRemote) {
 		if (present || !state->base.IsEmpty())
 			action = kUpload;
