@@ -77,6 +77,8 @@ public:
 		SetExplicitAlignment(BAlignment(B_ALIGN_LEFT, B_ALIGN_MIDDLE));
 	}
 
+	const char* Text() const { return fText.String(); }
+
 	void SetStatus(const char* text, rgb_color color)
 	{
 		if (fText == text && fColor == color)
@@ -249,6 +251,51 @@ InterfaceView::SetTo(const char* name)
 	fDNSAge = 0;
 	if (Window() != NULL)
 		_Update();
+}
+
+
+void
+InterfaceView::Update()
+{
+	_Update(true);
+}
+
+
+void
+InterfaceView::GetRows(BMessage& rows) const
+{
+	rows.MakeEmpty();
+	rows.AddString("status", fStatusField->Text());
+	const Row* list[] = {
+		&fAddressRow, &fIPv6Row, &fRouteRow, &fDNSRow, &fSearchDomainRow,
+		&fLinkSpeedRow, &fMacAddressRow, &fMTURow,
+		&fSecurityRow, &fBSSIDRow, &fChannelRow, &fRSSIRow, &fTxRateRow,
+		&fPhyModeRow,
+		&fSentRow, &fReceivedRow
+	};
+	for (size_t i = 0; i < B_COUNT_OF(list); i++) {
+		if (list[i]->label->IsHidden(list[i]->label))
+			continue;
+		BString label(list[i]->label->Text());
+		label.RemoveLast(":");
+		rows.AddString("label", label);
+		rows.AddString("value", list[i]->value->Text());
+	}
+}
+
+
+bool
+InterfaceView::IsUp() const
+{
+	return (fInterface.Flags() & IFF_UP) != 0;
+}
+
+
+void
+InterfaceView::Toggle()
+{
+	BMessage toggle(kMsgInterfaceToggle);
+	MessageReceived(&toggle);
 }
 
 

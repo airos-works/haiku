@@ -31,6 +31,15 @@ public:
 	virtual						~InterfaceView();
 
 			void				SetTo(const char* name);
+			const char*			Name() const { return fInterface.Name(); }
+
+			// For the mobile view: read the interface again, and what the
+			// view shows: "status" (string), and "label" and "value"
+			// (strings) for each row that is shown.
+			void				Update();
+			void				GetRows(BMessage& rows) const;
+			bool				IsUp() const;
+			void				Toggle();
 
 	virtual	void				MessageReceived(BMessage* message);
 	virtual void				AttachedToWindow();

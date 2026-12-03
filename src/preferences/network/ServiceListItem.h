@@ -32,6 +32,7 @@ public:
 	virtual	void				Update(BView* owner, const BFont* font);
 
 	inline	const char*			Name() const { return fName; }
+			bool				Enabled() const { return fEnabled; }
 
 	virtual	void				SettingsUpdated(uint32 type);
 
