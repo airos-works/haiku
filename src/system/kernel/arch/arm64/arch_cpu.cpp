@@ -20,6 +20,7 @@ extern "C" {
 #include <commpage.h>
 #include <debug.h>
 #include <elf.h>
+#include <hardware_watchdog.h>
 #include <interrupts.h>
 #include <vm/vm.h>
 
@@ -40,12 +41,15 @@ static uint32 sPsciConduit = ARM64_PSCI_NONE;
 
 static volatile uint32* sBcm2835Watchdog;
 
-// the Apple watchdog's second timer, which resets the SoC
+// The Apple watchdog's second timer, which resets the SoC: a counter that
+// runs at the reference clock (24 MHz), and the count at which the reset
+// comes ("bite"). Writing 0 to the counter pets it.
 static volatile uint32* sAppleWatchdog = NULL;
 static const uint32 kAppleWatchdogTime = 0x10 / 4;
-static const uint32 kAppleWatchdogBarkTime = 0x14 / 4;
+static const uint32 kAppleWatchdogBiteTime = 0x14 / 4;
 static const uint32 kAppleWatchdogControl = 0x1c / 4;
 static const uint32 kAppleWatchdogResetEnable = 1 << 2;
+static uint64 sAppleWatchdogFrequency = 24000000;
 
 
 static int32
@@ -505,8 +509,20 @@ init_apple_watchdog(kernel_args* args)
 		+ (address & (B_PAGE_SIZE - 1)));
 	uint32 control = sAppleWatchdog[kAppleWatchdogControl];
 	sAppleWatchdog[kAppleWatchdogControl] = 0;
-	dprintf("restart through the Apple watchdog at %#" B_PRIx64 "; %s\n",
-		address, (control & kAppleWatchdogResetEnable) != 0
+
+	// the counter's clock: a fixed clock in the device tree
+	const fdt32_t* clock = (const fdt32_t*)fdt_getprop(fdt, node, "clocks",
+		&length);
+	int clockNode = clock != NULL && length >= 4
+		? fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(*clock)) : -1;
+	uint32 frequency = clockNode >= 0
+		? fdt_cells(fdt, clockNode, "clock-frequency") : 0;
+	if (frequency >= 1000000)
+		sAppleWatchdogFrequency = frequency;
+
+	dprintf("restart through the Apple watchdog at %#" B_PRIx64 " (%" B_PRIu64
+		" Hz); %s\n", address, sAppleWatchdogFrequency,
+		(control & kAppleWatchdogResetEnable) != 0
 			? "stopped it, the firmware left it running" : "it was stopped");
 }
 
@@ -516,9 +532,63 @@ apple_watchdog_restart()
 {
 	// runs out at once; the reset follows within 25 ms
 	sAppleWatchdog[kAppleWatchdogTime] = 0;
-	sAppleWatchdog[kAppleWatchdogBarkTime] = 0;
+	sAppleWatchdog[kAppleWatchdogBiteTime] = 0;
 	sAppleWatchdog[kAppleWatchdogControl] = kAppleWatchdogResetEnable;
 }
+
+
+//	#pragma mark - the Apple watchdog as the kernel's hardware watchdog
+
+
+static status_t
+apple_watchdog_arm(bigtime_t timeout)
+{
+	uint64 ticks = (uint64)timeout * sAppleWatchdogFrequency / 1000000;
+	if (ticks > UINT32_MAX)
+		return B_BAD_VALUE;
+	sAppleWatchdog[kAppleWatchdogTime] = 0;
+	sAppleWatchdog[kAppleWatchdogBiteTime] = (uint32)ticks;
+	sAppleWatchdog[kAppleWatchdogControl] = kAppleWatchdogResetEnable;
+	return B_OK;
+}
+
+
+static void
+apple_watchdog_pet()
+{
+	sAppleWatchdog[kAppleWatchdogTime] = 0;
+}
+
+
+static void
+apple_watchdog_disarm()
+{
+	sAppleWatchdog[kAppleWatchdogControl] = 0;
+}
+
+
+static bigtime_t
+apple_watchdog_remaining()
+{
+	if ((sAppleWatchdog[kAppleWatchdogControl] & kAppleWatchdogResetEnable)
+			== 0) {
+		return -1;
+	}
+	uint32 time = sAppleWatchdog[kAppleWatchdogTime];
+	uint32 bite = sAppleWatchdog[kAppleWatchdogBiteTime];
+	return time >= bite ? 0
+		: (bigtime_t)((uint64)(bite - time) * 1000000 / sAppleWatchdogFrequency);
+}
+
+
+static hardware_watchdog sAppleHardwareWatchdog = {
+	"Apple watchdog",
+	0,
+	&apple_watchdog_arm,
+	&apple_watchdog_pet,
+	&apple_watchdog_disarm,
+	&apple_watchdog_remaining
+};
 
 
 status_t
@@ -548,6 +618,12 @@ arch_cpu_init_post_modules(kernel_args *args)
 {
 	arm64_cpu_idle_init();
 	arm64_suspend_init();
+
+	if (sAppleWatchdog != NULL) {
+		sAppleHardwareWatchdog.max_timeout
+			= (bigtime_t)((uint64)UINT32_MAX * 1000000 / sAppleWatchdogFrequency);
+		hardware_watchdog_register(&sAppleHardwareWatchdog);
+	}
 
 	// On Apple Silicon the clock and the power switch are the system
 	// management controller's. Its module registers both when it is

@@ -9,6 +9,7 @@
 
 #include <OS.h>
 
+#include <hardware_watchdog.h>
 #include <kernel.h>
 #include <lock.h>
 #include <shutdown_hooks.h>
@@ -38,6 +39,7 @@ static const char* volatile sShutdownStep;
 static int64 sShutdownStepStart;
 static int64 sShutdownStepLimit;
 static int32 sShutdownStepsDone;
+static bool sShutdownReboot;
 
 static const bigtime_t kShutdownTeamsLimit = 10000000;
 static const bigtime_t kShutdownSyncLimit = 60000000;
@@ -47,10 +49,15 @@ static const bigtime_t kShutdownHookLimit = 20000000;
 static void
 shutdown_step(const char* step, bigtime_t limit)
 {
-	dprintf("shutdown: %s\n", step);
+	dprintf("shutdown: %s (%" B_PRId64 " ms)\n", step, system_time() / 1000);
 	sShutdownStep = step;
 	atomic_set64(&sShutdownStepLimit, limit);
 	atomic_set64(&sShutdownStepStart, system_time());
+
+	// The hardware watchdog (if any) gives the step its time and more: the
+	// limit above is what ends a step that hangs, the watchdog what ends a
+	// machine that hangs anyway.
+	hardware_watchdog_restart_guard(sShutdownReboot, limit);
 }
 
 
@@ -167,6 +174,11 @@ system_shutdown(bool reboot)
 	team_info info;
 
 	gKernelShutdown = true;
+	sShutdownReboot = reboot;
+
+	// A restart that hangs from here on ends in a reset, where the machine
+	// has a watchdog; a power off disarms it.
+	hardware_watchdog_restart_guard(reboot, 0);
 
 	// Each step is logged: the EFI loader keeps the syslog of a session that
 	// ended in a hang, and it shows where the shutdown stopped.
@@ -184,13 +196,22 @@ system_shutdown(bool reboot)
 	// TODO: Once we are sure we can shutdown the system on all hardware
 	// checking reboot may not be necessary anymore.
 	if (reboot) {
-		dprintf("shutdown: ending the teams\n");
+		dprintf("shutdown: ending the teams (%" B_PRId64 " ms)\n",
+			system_time() / 1000);
 		while (get_next_team_info(&cookie, &info) == B_OK) {
 			if (info.team == B_SYSTEM_TEAM)
 				continue;
 			kill_team(info.team);
 		}
 		wait_for_teams(team_get_current_team_id(), kShutdownTeamsLimit);
+
+		if (hardware_watchdog_test_hang_restart()) {
+			// a test of the safety net: a restart that never finishes, as
+			// one seen with the teams already gone (airos-works/haiku#270)
+			dprintf("shutdown: test: hanging here on purpose\n");
+			while (true)
+				snooze(1000000);
+		}
 	}
 
 	// The rest runs in a kernel thread: for a reboot, the calling thread's
@@ -222,6 +243,7 @@ system_shutdown(bool reboot)
 	}
 
 	dprintf("shutdown: %s\n", reboot ? "resetting" : "powering off");
+	hardware_watchdog_restart_guard(reboot, 10000000);
 	status = arch_cpu_shutdown(reboot);
 	dprintf("shutdown: %s failed: %s\n", reboot ? "reset" : "power off",
 		strerror(status));

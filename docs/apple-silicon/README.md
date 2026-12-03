@@ -154,7 +154,8 @@ there is in [STATUS.md](STATUS.md).
 | What | Where |
 | --- | --- |
 | Interrupt controller (AIC), FIQs | `src/system/kernel/arch/arm64/arch_int_apple_aic.cpp` |
-| Watchdog: stop at boot, restart | `src/system/kernel/arch/arm64/arch_cpu.cpp` |
+| Watchdog: stop at boot, restart, the kernel's hardware watchdog (arm, pet, disarm) | `src/system/kernel/arch/arm64/arch_cpu.cpp` |
+| Restart safety net (watchdog armed through a restart, hang report) | `src/system/kernel/hardware_watchdog.cpp`, `shutdown.cpp`, `src/servers/registrar/ShutdownProcess.cpp` |
 | Boot archive in the EFI loader | `src/system/boot/platform/efi/devices.cpp`, `dtb.cpp` |
 | Boot archive contents | `build/jam/images/AppleBootImage` |
 | Power domains (PMGR), DART bypass | `src/add-ons/kernel/drivers/common/apple/` |
