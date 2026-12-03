@@ -360,6 +360,18 @@ public:
 										size_t length) const;
 		ssize_t						BulkTransfer(void *data,
 										size_t length) const;
+
+		// The same with a time limit: a transfer that has not completed
+		// after timeout is cancelled and B_TIMED_OUT is returned. Errors
+		// are specific (B_DEV_STALLED, B_CANCELED, ...), and an older
+		// usb_raw driver gives B_NOT_SUPPORTED.
+		ssize_t						InterruptTransfer(void *data,
+										size_t length,
+										bigtime_t timeout) const;
+		ssize_t						BulkTransfer(void *data,
+										size_t length,
+										bigtime_t timeout) const;
+
 		ssize_t						IsochronousTransfer(void *data,
 										size_t length,
 										usb_iso_packet_descriptor *packetDescriptors,
