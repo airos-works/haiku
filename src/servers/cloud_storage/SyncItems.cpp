@@ -290,6 +290,7 @@ json_minified(const BString& text)
 			continue;
 		out[count++] = c;
 	}
+	out[count] = '\0';
 	result.UnlockBuffer(count);
 	return result;
 }
@@ -768,8 +769,6 @@ add_file(BMessage& bundle, const char* relative, const char* absolute,
 	if (error != B_OK)
 		return error;
 	BStringList keys;
-	if (item != NULL && is_json_path(relative))
-		data = json_minified(data);
 	if (item != NULL && item->IsKeptLocal(relative, &keys))
 		data = json_without(data, keys);
 
@@ -1025,7 +1024,28 @@ BundleHash(const BMessage& bundle)
 		md5_string(context, it->first.c_str());
 		int32 mode = file.GetInt32("mode", 0);
 		MD5_Update(&context, &mode, sizeof(mode));
-		md5_data(context, file, "data");
+		if (is_json_path(it->first.c_str())) {
+			// The files keep their bytes; the hash leaves out the white
+			// space, so the same settings saved by two programs (or
+			// pretty-printed or not) are the same.
+			const void* data;
+			ssize_t size = 0;
+			BString text;
+			if (file.FindData("data", B_RAW_TYPE, &data, &size) == B_OK
+				&& size > 0) {
+				char* buffer = text.LockBuffer(size);
+				if (buffer != NULL) {
+					memcpy(buffer, data, size);
+					text.UnlockBuffer(size);
+				}
+			}
+			BString minified = json_minified(text);
+			uint64 length = minified.Length();
+			MD5_Update(&context, &length, sizeof(length));
+			if (length > 0)
+				MD5_Update(&context, minified.String(), length);
+		} else
+			md5_data(context, file, "data");
 		BMessage attribute;
 		for (int32 j = 0; file.FindMessage("attr", j, &attribute) == B_OK;
 				j++) {
@@ -1298,8 +1318,15 @@ file_data(const BMessage& file)
 	const void* data;
 	ssize_t size;
 	BString result;
-	if (file.FindData("data", B_RAW_TYPE, &data, &size) == B_OK && size > 0)
-		result.SetTo((const char*)data, size);
+	if (file.FindData("data", B_RAW_TYPE, &data, &size) == B_OK && size > 0) {
+		// not SetTo(data, size): that stops at the first NUL, and most
+		// files that are not text have one
+		char* buffer = result.LockBuffer(size);
+		if (buffer != NULL) {
+			memcpy(buffer, data, size);
+			result.UnlockBuffer(size);
+		}
+	}
 	return result;
 }
 

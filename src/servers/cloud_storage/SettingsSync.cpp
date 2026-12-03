@@ -767,6 +767,12 @@ SettingsSync::_ConfigureLocal(BMessage* command)
 		if (state->enabled != itemEnabled) {
 			state->enabled = itemEnabled;
 			state->state = itemEnabled ? kCloudItemIdle : kCloudItemOff;
+			if (itemEnabled) {
+				// Turned on again: as on a new computer, so settings
+				// removed here while it was synced come back.
+				state->base = "";
+				state->baseLocal = "";
+			}
 			fNextRemote = 0;
 		}
 	}
