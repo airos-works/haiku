@@ -1199,6 +1199,95 @@ AirTop (full image) shows the flash's temperature as the machine's.
 4. **Reading a key now and then** (whenever a program reads a device; AirTop
    does every second) costs the controller nothing that matters.
 
+## Restart safety net (the SoC watchdog)
+
+U-Boot leaves the SoC watchdog (`apple,wdt`, 24 MHz, at most 178 s) armed;
+the kernel stops it early in the boot, restarts with it when the SMC is
+not there (the kernel debugger's `reboot`), and since 2026-12-03 also
+registers it as the kernel's hardware watchdog
+(`headers/private/kernel/hardware_watchdog.h`,
+`src/system/kernel/hardware_watchdog.cpp`): arm, pet, disarm, and a
+**restart safety net**. Once a restart can no longer be cancelled (the
+registrar's second phase, then again in `system_shutdown()` and at each of
+its steps, with the step's limit and 15 s more) the watchdog is armed with
+60 s: a restart that hangs anywhere after that ends in a reset. A power off
+never arms it and disarms it on the way in (the SMC's "offw" stays off).
+The registrar pauses it while the restart waits for a person (a crash
+alert in the first three phases, a modal panel) and disarms it when the
+shutdown is cancelled. There is no watchdog for the running system.
+
+Kernel settings (`~/config/settings/kernel/drivers/kernel`):
+
+	restart_watchdog false          # the safety net off
+	restart_watchdog_timeout 90     # seconds, 10 to 178 (default 60)
+
+15 s before the reset a kernel thread writes
+`/var/log/restart_watchdog_report`, if the disk still takes it: the end of
+the kernel's syslog buffer (the registrar's phases and the shutdown's
+steps with their times in ms, which the syslog file does not get: the
+syslog daemon ends in the fourth phase, and nothing after the third
+phase's sync reaches the disk), the teams left, and every thread with its
+state, what it waits for (semaphore, condition variable, mutex by name)
+and its kernel stack, symbolized. The kernel debugger's `watchdog` shows
+the state; `watchdog off` disarms it (a debugger session under the
+hypervisor during a restart). User land: the generic syscall
+`hardware_watchdog` (`headers/private/system/hardware_watchdog_defs.h`).
+
+### Test steps
+
+`run/i270/wdtest/wdtest` (`wdtest.c`, cross-built against the build
+directory's libroot; not in the image) calls the syscall: `info`,
+`arm <s>`, `pet`, `off`, and `hang`, which makes the next restart hang in
+the kernel on purpose, after the teams have ended (the state of
+airos-works/haiku#270: pings answered, sshd gone).
+
+	cat run/i270/wdtest/wdtest | ssh ... m1air 'cat > /boot/home/wdtest; chmod +x /boot/home/wdtest'
+	ssh ... m1air '/boot/home/wdtest info; /boot/home/wdtest hang; shutdown -r'
+	# pings stop about 63 s later, Fedora answers about 50 s after that
+	tools/lab.sh airos; ssh ... m1air cat /var/log/restart_watchdog_report
+
+`run/i270/loop2.sh N` restarts the native install N times after a
+workload (GPU processes killed with -9, the camera, the microphones, a
+Bluetooth scan, 150 MB over Wi-Fi, every other time 400 MB still being
+written when `shutdown -r` comes), copies any report to the build server
+and calls a restart that takes more than 85 s SLOW, one that never reaches
+Fedora a HANG (then the plug).
+
+**What was seen (2026-12-03, M1 iMac, natively from the SSD):**
+
+- `wdtest arm 30`: `info` 29998 ms left, 2 s later 27993, `pet` 29998
+  again, `off` not armed. The counter runs at the device tree's 24 MHz.
+- **A restart made to hang** (`wdtest hang`, after the teams ended): the
+  network answered until 63 s after `shutdown -r`, Fedora answered at
+  112 s (a normal restart: 52 s). The report (47 KB, 56 threads) had the
+  registrar's phases and the shutdown's steps with their times, and the
+  shutdown worker's kernel stack in `system_shutdown()`'s snooze. Once,
+  at an image's first boot, the first phase waited 60 s for SystemUpdater
+  (a user application, before the net is armed); the reset then came
+  132 s after the command.
+- `restart_watchdog false`: "restart safety net off (kernel settings)"
+  at boot, `wdtest info` 0 s, the next restart without an "armed" line.
+- **43 restarts after workloads** (5 with the image before, 32 with the
+  net, 6 with the fix below; half of them with 400 MB still being
+  written): 51 to 54 s each, no hang, no report, no SLOW one.
+- **airos-works/haiku#270 reproduced**: a process that writes through
+  NULL on SIGTERM (`run/i270/wdtest/crashterm.c`), left running, made
+  `shutdown -r` hang for good with the image before the fix: 251 s later
+  pings answered, ssh refused, mcp_server gone, 22 W; the plug ended it,
+  the SSD's 14 reference ranges were unchanged. The registrar's fourth
+  phase sends SIGTERM to every team that is left and kills it; the crash
+  opened the debug_server's alert, the kill does not close it, and the
+  registrar waited for it for ever (nothing after the third phase's sync
+  reaches the syslog file, hence the last line "bcm4377: function level
+  reset"). Fixed in the registrar: the same restart came back in 54 s;
+  with a test hang added, the report shows the crash, "waiting for 1
+  team(s) with a debugger's alert open", "team 338 ... is gone: not
+  waiting for it", the fourth phase done in 0.6 s. What crashed in the
+  two sightings is not known.
+- Power off was not tried with the net (a switched-off Mac needs its
+  button): the kernel disarms the watchdog on entering a power off, the
+  registrar never arms it for one.
+
 ## Power button
 
 The system management controller reports the power button (and, on the
@@ -2378,7 +2467,9 @@ with Mesa 26.2.5 as the reference, air/OS with Mesa 25.3.6):**
   every restart). A power cycle brought Fedora back, the SSD's reference
   ranges were as before. Not seen again: restarts after a GL run and
   after the same sequence of kills and panel-sized renders came back in
-  53 s each. Cause unknown.
+  53 s each. Cause unknown then; one that matches it, a crash on SIGTERM in
+  the registrar's fourth phase, is fixed (2026-12-03, "Restart safety
+  net"), and a restart that still hangs now ends in a reset.
 - **Stable**: no firmware crash, fault or timeout in about 360,000 jobs
   over four boots (three as a guest, one natively); 20 runs of 300
   frames at 1024x768 natively gave the same 96777c2b each, Fedora's
