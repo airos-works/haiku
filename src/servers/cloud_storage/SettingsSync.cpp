@@ -624,8 +624,13 @@ SettingsSync::_Process(BMessage* command)
 		{
 			{
 				BAutolock _(fLock);
-				for (int32 i = 0; i < fStates.CountItems(); i++)
+				// asked for: the key store asks again, and running
+				// applications export now
+				for (int32 i = 0; i < fStates.CountItems(); i++) {
 					fStates.ItemAt(i)->keysRefused = false;
+					fStates.ItemAt(i)->lastExport = 0;
+					fStates.ItemAt(i)->fingerprint = "";
+				}
 			}
 			_Pass(true, NULL);
 			break;
@@ -1436,7 +1441,12 @@ SettingsSync::_Snapshot(const SyncItemDefinition& item, ItemState* state,
 			_present = state->localPresent;
 			return B_OK;
 		}
-		if (item.exporter) {
+		if (item.exporter && fingerprint.IsEmpty()) {
+			// None of its files: the application is not used here, and is
+			// not started for nothing.
+			_present = false;
+			status = B_OK;
+		} else if (item.exporter) {
 			BPath directory(fDirectory);
 			directory.Append("exchange");
 			create_directory(directory.Path(), 0700);
