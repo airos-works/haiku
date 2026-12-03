@@ -277,6 +277,25 @@ LookAndFeelSettingsView::MessageReceived(BMessage* message)
 }
 
 
+bool
+LookAndFeelSettingsView::DoubleScrollBarArrows()
+{
+	return _DoubleScrollBarArrows();
+}
+
+
+/*!	As choosing one of the two scroll bars does. */
+void
+LookAndFeelSettingsView::SetDoubleScrollBarArrows(bool doubleArrows)
+{
+	(doubleArrows ? fArrowStyleDouble : fArrowStyleSingle)->SetValue(
+		B_CONTROL_ON);
+	(doubleArrows ? fArrowStyleSingle : fArrowStyleDouble)->SetValue(
+		B_CONTROL_OFF);
+	_SetDoubleScrollBarArrows(doubleArrows);
+}
+
+
 //	#pragma mark - LookAndFeelSettingsView private methods
 
 

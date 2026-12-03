@@ -37,6 +37,13 @@ public:
 			bool				IsRevertable();
 			void				Revert();
 
+			// for the touch layout (AppearanceMobile.cpp)
+			BPopUpMenu*			DecorMenu() const { return fDecorMenu; }
+			BPopUpMenu*			ControlLookMenu() const
+									{ return fControlLookMenu; }
+			bool				DoubleScrollBarArrows();
+			void				SetDoubleScrollBarArrows(bool doubleArrows);
+
 private:
 			void				_SetDecor(const BString& name);
 			void				_SetDecor(BPrivate::DecorInfo* decorInfo);

@@ -30,9 +30,6 @@
 #define B_TRANSLATION_CONTEXT "APRWindow"
 
 
-static const uint32 kMsgSetDefaults = 'dflt';
-static const uint32 kMsgRevert = 'rvrt';
-
 
 AppearanceWindow::AppearanceWindow(BRect frame)
 	:
@@ -66,7 +63,8 @@ AppearanceWindow::AppearanceWindow(BRect frame)
 
 	_UpdateButtons();
 
-	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+	fDesktop = new BGroupView(B_VERTICAL, 0);
+	BLayoutBuilder::Group<>(fDesktop)
 		.SetInsets(0, B_USE_DEFAULT_SPACING, 0, B_USE_DEFAULT_SPACING)
 		.Add(tabView)
 		.Add(new BSeparatorView(B_HORIZONTAL))
@@ -76,15 +74,28 @@ AppearanceWindow::AppearanceWindow(BRect frame)
 			.SetInsets(B_USE_WINDOW_SPACING, B_USE_DEFAULT_SPACING,
 				B_USE_DEFAULT_SPACING, 0)
 			.AddGlue();
+
+	_BuildMobile();
+	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(fDesktop)
+		.Add(fMobile);
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 }
 
 
 void
 AppearanceWindow::MessageReceived(BMessage *message)
 {
+	if (_MobileMessage(message))
+		return;
+
 	switch (message->what) {
 		case kMsgUpdate:
 			_UpdateButtons();
+			_RefreshMobile();
 			break;
 
 		case kMsgSetDefaults:
@@ -94,6 +105,7 @@ AppearanceWindow::MessageReceived(BMessage *message)
 			fAntialiasingSettings->SetDefaults();
 
 			_UpdateButtons();
+			_RefreshMobile();
 			break;
 
 		case kMsgRevert:
@@ -103,6 +115,7 @@ AppearanceWindow::MessageReceived(BMessage *message)
 			fAntialiasingSettings->Revert();
 
 			_UpdateButtons();
+			_RefreshMobile();
 			break;
 
 		default:

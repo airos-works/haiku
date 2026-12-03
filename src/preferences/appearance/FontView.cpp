@@ -149,6 +149,21 @@ FontView::MessageReceived(BMessage* message)
 }
 
 
+FontSelectionView*
+FontView::SelectionView(const char* name) const
+{
+	if (strcmp(name, "plain") == 0)
+		return fPlainView;
+	if (strcmp(name, "bold") == 0)
+		return fBoldView;
+	if (strcmp(name, "fixed") == 0)
+		return fFixedView;
+	if (strcmp(name, "menu") == 0)
+		return fMenuView;
+	return NULL;
+}
+
+
 void
 FontView::Revert()
 {

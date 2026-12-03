@@ -2,11 +2,12 @@ SubDir HAIKU_TOP src preferences appearance ;
 
 AddSubDirSupportedPlatforms libbe_test ;
 
-UsePrivateHeaders shared app interface [ FDirName servers app ] ;
+UsePrivateHeaders shared app interface preferences [ FDirName servers app ] ;
 
 Application Appearance :
 	AntialiasingSettingsView.cpp
 	Appearance.cpp
+	AppearanceMobile.cpp
 	AppearanceWindow.cpp
 	Colors.cpp
 	ColorsView.cpp
@@ -24,6 +25,7 @@ DoCatalogs Appearance :
 	:
 	AntialiasingSettingsView.cpp
 	ColorsView.cpp
+	AppearanceMobile.cpp
 	AppearanceWindow.cpp
 	Colors.cpp
 	LookAndFeelSettingsView.cpp

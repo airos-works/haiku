@@ -48,6 +48,15 @@ public:
 			bool				IsDefaultable();
 			bool				IsRevertable();
 
+			// for the touch layout (AppearanceMobile.cpp): the colours
+			// the list shows, and changing one as the picker does
+			bool				AutoSelect() const;
+			void				SetAutoSelect(bool autoSelect);
+			int32				CountColors() const;
+			const char*			ColorLabelAt(int32 index) const;
+			color_which			ColorWhichAt(int32 index) const;
+			void				SetColor(color_which which, rgb_color color);
+
 private:
 			void				_CreateItems();
 			void				_UpdatePreviews(const BMessage& colors);

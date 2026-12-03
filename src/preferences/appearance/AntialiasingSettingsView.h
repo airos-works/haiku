@@ -28,6 +28,16 @@ public:
 			bool			IsDefaultable();
 			bool			IsRevertable();
 
+			// for the touch layout (AppearanceMobile.cpp)
+			BPopUpMenu*		AntialiasingMenu() const
+								{ return fAntialiasingMenu; }
+			BPopUpMenu*		HintingMenu() const { return fHintingMenu; }
+			bool			SubpixelAntialiasing() const
+								{ return fCurrentSubpixelAntialiasing; }
+			int32			AverageWeight() const
+								{ return fCurrentAverageWeight; }
+			void			SetAverageWeight(int32 weight);
+
 private:
 			void			_BuildAntialiasingMenu();
 			void			_SetCurrentAntialiasing();

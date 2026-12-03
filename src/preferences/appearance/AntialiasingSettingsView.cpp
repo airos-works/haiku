@@ -191,6 +191,16 @@ AntialiasingSettingsView::MessageReceived(BMessage *msg)
 }
 
 
+/*!	As the strength slider does. */
+void
+AntialiasingSettingsView::SetAverageWeight(int32 weight)
+{
+	fAverageWeightControl->SetValue(weight);
+	BMessage message(kMsgSetAverageWeight);
+	MessageReceived(&message);
+}
+
+
 void
 AntialiasingSettingsView::_BuildAntialiasingMenu()
 {

@@ -44,6 +44,11 @@ public:
 
 			void				UpdateFontsMenu();
 
+			// for the touch layout (AppearanceMobile.cpp)
+			BPopUpMenu*			FontsMenu() const { return fFontsMenu; }
+			const BFont&		CurrentFont() const { return fCurrentFont; }
+			void				SetFontSize(int32 size);
+
 private:
 			void				_SelectCurrentFont(bool select);
 			void				_SelectCurrentSize();

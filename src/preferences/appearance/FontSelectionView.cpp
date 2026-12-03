@@ -228,6 +228,16 @@ FontSelectionView::MessageReceived(BMessage* msg)
 }
 
 
+/*!	Sets the size as the size spinner does. */
+void
+FontSelectionView::SetFontSize(int32 size)
+{
+	fFontSizeSpinner->SetValue(size);
+	BMessage message(kMsgSetSize);
+	MessageReceived(&message);
+}
+
+
 void
 FontSelectionView::_SelectCurrentFont(bool select)
 {
