@@ -501,6 +501,19 @@ NetworkWindow::_MobileMessageReceived(BMessage* message)
 void
 NetworkWindow::_RefreshMobile()
 {
-	if (fMobileView != NULL && fMobile != NULL && fMobile->IsMobile())
-		fMobileView->Refresh();
+	if (fMobileView == NULL || fMobile == NULL || !fMobile->IsMobile())
+		return;
+	// A tablet shows the first interface next to the list
+	BMessage first;
+	for (int32 i = 0; i < fListView->FullListCountItems(); i++) {
+		InterfaceListItem* item = dynamic_cast<InterfaceListItem*>(
+			fListView->FullListItemAt(i));
+		if (item != NULL) {
+			first.what = kPageInterface;
+			first.AddString("name", item->Name());
+			break;
+		}
+	}
+	fMobileView->SetDefaultDetail(first);
+	fMobileView->Refresh();
 }
