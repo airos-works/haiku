@@ -15,6 +15,8 @@
 
 #include <Window.h>
 
+#include <MobilePreferences.h>
+
 #include "DisplayLayoutState.h"
 #include "ScreenMode.h"
 
@@ -96,7 +98,23 @@ private:
 
 			bool				_IsVesa() const { return fIsVesa; }
 
+			void				_DisplayTitle(const display_state& display,
+									BString& title, BString& subtitle);
+
+	// the touch layout (ScreenWindowMobile.cpp)
+			void				_BuildMobile();
+			void				_SetMobileView(bool mobile);
+			void				_RefreshMobile();
+			BMobilePreferences::Page* _NewPage(const char* id,
+									const char* title);
+			void				_BuildPage(BMobilePreferences::Page* page);
+			bool				_MobileMessage(BMessage* message);
+
 private:
+			BGroupView*			fDesktop;
+			BMobilePreferences::Navigator* fMobile;
+			BMobilePreferences::Presentation fPresentation;
+
 			ScreenSettings*		fSettings;
 			bool				fIsVesa;
 			bool				fHasLayout;
