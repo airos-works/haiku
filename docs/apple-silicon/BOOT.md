@@ -581,11 +581,34 @@ Mac showed (2026-12-02):
   answer: a command sent 5 s into a sleep with no timer armed after it
   ended the sleep 188 us later (natively), which is how the wake
   interrupt was shown to work without anyone pressing the button.
-- **The sleep costs what the backlight costs.** With the backlight off
-  (DPMS through the display coprocessor) the idle Mac takes 12.8 W, asleep
-  12.4 W (11.9 W over 10 minutes with the minimum image); the panel and
-  the display pipe stay powered (the coprocessor is never put to sleep,
-  see "The display coprocessor"). Linux's s2idle on the same Mac took the
-  plug to 0.0 W after its display driver had powered the pipe off: the
-  machine has a much deeper state, which this sleep does not reach yet
-  (LAB.md, "Sleep").
+- **The display pipe is what a sleep can save.** With the backlight off
+  the idle Mac takes 12.8 W, asleep 12.3 W; with the pipe powered off (as
+  Linux does for DPMS off: a swap that clears the layers, abort_swaps,
+  last_client_close, setPowerState(0)) 4.4 W. The coprocessor itself
+  stays up, as Linux keeps it in its sleep: setPowerState(1), the mode,
+  and a swap that names the boot frame buffer as layer 0 bring the pipe
+  back in 0.2 s, with the layer registers at the boot frame buffer's
+  address again. The swap's surface is the boot frame buffer described
+  as Linux describes a linear frame buffer (`dcp_surface`, 0x22c bytes on
+  13.5; format `w30r` as m1n1 sets it). Off by default
+  (`sleep_power_off`), as nobody has seen the picture after it yet.
+- **Then USB.** A bus with a disk on it stayed running in a sleep (the
+  rule from x86, for card readers); on Apple Silicon it goes to U3 like
+  the others (`idle_suspend_disks`), which took the back-left bus with
+  its hubs, keyboard, mouse, stick and card reader from 4.4 to 2.9 W
+  (pipe off) and from 12.3 to 10.9 W (pipe on); all of them were back
+  after each of 20 sleeps.
+- **The rest is small.** The SSD's controller asleep (RTKit's sleep, as
+  for a restart) saved nothing measurable, with its power domains off
+  0.04 W; four domains the boot loaders leave on and nobody uses (the
+  external display's coprocessor, the neural engine, the logic analyser)
+  0.11 W. A domain is switched off only when no domain that depends on
+  it is on, and on again before the drivers resume. The settings file of
+  a module in a sleep has to be read before the devices suspend (the
+  SSD's controller may be asleep afterwards): `sleep_prepare` of the
+  platform hooks.
+- **Linux goes lower, but did not come back.** Its `pm_test devices`
+  (every driver suspended, then a timed resume) took the plug to 0 to 3 W
+  and never resumed; the 0 W of its full s2idle may have been the same.
+  Measured part by part with its pipe off: USB 1.3 W, Wi-Fi's radio
+  0.26 W, Ethernet 0.17 W, Bluetooth nothing (LAB.md, "Sleep").
