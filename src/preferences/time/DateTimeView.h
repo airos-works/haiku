@@ -31,6 +31,9 @@ using BPrivate::TimeEdit;
 
 class DateTimeView : public BGroupView {
 public:
+	// the touch layout mirrors the controls
+	friend class TTimeWindow;
+
 								DateTimeView(const char* name);
 	virtual 					~DateTimeView();
 

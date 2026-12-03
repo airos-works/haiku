@@ -18,6 +18,9 @@ class BRadioButton;
 
 class ClockView : public BView {
 public:
+	// the touch layout mirrors the controls
+	friend class TTimeWindow;
+
 								ClockView(const char* name);
 	virtual 					~ClockView();
 
