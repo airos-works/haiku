@@ -2594,7 +2594,10 @@ domain is on: "not used: not a G13G ..."; the device then answers no
 request), and a second start in one boot (a driver loaded
 again: a firmware cannot be started twice). It never touches the frame
 buffer or the display coprocessor. A crashed firmware stays crashed until
-the Mac restarts; the driver then says so and does nothing more.
+the Mac restarts: the GPU is then lost, new programs draw with softpipe
+and those that were drawing go on without it; a GPU fault or timeout
+loses only the queue that caused it ("Failures while programs draw",
+below).
 
 On by default since milestone 6; `/boot/home/config/settings/kernel/drivers/apple_agx`
 switches it off and holds the lab's options:
@@ -2604,6 +2607,12 @@ switches it off and holds the lab's options:
 	trace true             # every RTKit message, every GPU on/off, the I/O mappings
 	idle_timestamp false   # leave out m1n1's idle time stamp update
 	crash_test true        # only in a build with APPLE_LAB_AGX_CRASH_TEST = 1
+	lab_faults true        # agx_tool inject and fragment allowed ("Failures while programs draw")
+	fault_control 0        # hard GPU faults (default 0xb: soft faults, as Linux and macOS)
+	inject_timeout_after <n>   # a GPU timeout in the n-th submission of the boot
+	inject_crash_after <n>     # a firmware crash in the n-th submission
+	watchdog <s>           # no job finished in <s> s with jobs in flight: the GPU is lost (30; 0: never)
+	bo_run_kib <k>         # the largest run of a buffer's memory (2048; 16: all in 16 KiB runs)
 
 `/dev/graphics/apple_agx/0` reads as a report. `agx_tool` (the lab
 image's `~/config/non-packaged/bin`):
@@ -2614,6 +2623,9 @@ image's `~/config/non-packaged/bin`):
 	agx_tool dc flush|idle_ts   # one device control command, timed
 	agx_tool alloc <MiB> <s>    # the 16 KiB allocation stress test
 	agx_tool replay <capture> [<runs>] [fault] [dry] [dump <f>] [ppm <f>]
+	agx_tool alloc <MiB> <s> runs   # the same with buffer memory (16 KiB aligned runs)
+	agx_tool inject timeout|crash|none [<team> [<after jobs>]]   # a failure in a coming submission
+	agx_tool fragment <MiB>|0   # free memory cut into runs of 16 KiB at most, held; 0 gives it back
 	                            # the kernel test: one render of a capture
 
 ### The bring-up loop
@@ -3236,34 +3248,173 @@ byte the one CI's run of airos-ci e4beccd staged):**
 - The SSD's 14 reference ranges outside the partition unchanged
   (`run/agx/sentinels-m6-start.txt`, `-end.txt`).
 
+### Failures while programs draw, buffers in runs, time stamps (2026-12-04)
+
+**Failures while programs draw.** What happens to the programs drawing
+when the GPU faults, times out or its firmware crashes, and how the lab
+makes each happen on purpose. The switches are in the driver's settings
+(the list at the top of "The GPU"): `lab_faults true` lets `agx_tool
+inject` arm a failure for a coming submission (of one team, or anyone's),
+`inject_timeout_after <n>` / `inject_crash_after <n>` arm one for the
+n-th submission of the boot without a tool, `fault_control 0` gives hard
+faults instead of the soft ones Linux and macOS use. No lab build is
+needed; nothing of it happens unless the settings say so.
+
+- **A GPU timeout or fault** (`agx_tool inject timeout <team>`: one render
+  of that team gets its vertex stream at an address its VM has nothing
+  at). The driver marks the work the firmware still waited on as failed
+  (Globals' pending stamps, as `gpu.rs`' `mark_pending_events()`) and
+  loses the queue that caused it, found by the fault's VM slot or the
+  timeout's event slot; the firmware is resumed. A lost queue's later
+  submissions are refused (ECANCELED), their output sync objects signaled
+  with the error, so nothing waits for them; Mesa then reports a lost
+  context (`glGetGraphicsResetStatus()`: guilty) and draws nothing more,
+  its swaps paced at 60 a second (airos-works/mesa `airos-25.3.6-asahi`
+  b404fdf6). The other queues go on.
+- **A firmware crash** (`agx_tool inject crash <team>`: a render's vertex
+  work item at an address of the firmware's half where nothing is
+  mapped; the firmware reads it and crashes). Apple's firmware cannot be
+  started again without a reset of the Mac, so the GPU is lost until the
+  next restart: every job fails with ENODEV; `DRM_IOCTL_VERSION` and
+  `QUEUE_CREATE` answer ENODEV (new programs draw with the image's
+  softpipe, Mesa makes no new context on the GPU instead of asserting);
+  submissions are refused and their sync objects signaled; everything
+  else (buffers, binds, sync objects, closes) still answers, so that the
+  programs already drawing go on without the GPU (Mesa asserts on most
+  errors). Their Mesa reports the reset as "unknown". The same happens
+  when no job finishes for `watchdog` seconds (30) with jobs in flight:
+  a firmware that stopped answering (not provoked).
+
+What was seen (M1 iMac natively, full image of hwtest 63e4974609 and
+later, Summit's WebGL Aquarium and GLTeapot drawing; `run/agx/rob/`):
+
+| | GLTeapot (the culprit) | Summit (the Aquarium) | after |
+| --- | --- | --- | --- |
+| timeout injected into GLTeapot (soft faults) | the firmware's timeout event at once, with the fault register (unmapped read at 0x3e00000000, its VM slot); its queue lost with EIO, 1 job failed; Mesa: "the context is lost"; window shows its last frame | 60 frames/s throughout | GLTeapot quits cleanly; the driver's objects back to 54, UAT tables 11 |
+| timeout injected into Summit's web process | | one of the web process' queues lost (by the timing the WebGL context's); Summit's frame statistics stay at 60 frames/s; after a reload of the tab no submission is refused any more (a new context) | |
+| the same with `fault_control 0` (hard faults) | the same: the firmware reports it as a timeout event with the fault register, queue lost, resumed | 60 frames/s; GL and WebGL drew normally with hard faults for the minutes tried (this ran before GET_PARAMS stopped offering soft faults with `fault_control 0`: Mesa still thought it had them; not run again since) | |
+| firmware crash injected into GLTeapot | crash report of nine entries; "the GPU is lost (the firmware crashed): 2 jobs failed"; GLTeapot keeps running (paced, about 60 refused submissions a second) and quits cleanly | Summit and its web processes stay; its compositor sees the reset and tries to make a new context about 24 times a second for good (airos-works/summit#356); the page stops drawing | `gles2-draw-probe` started after the crash: PASS on softpipe (53.6 ms a frame); `shutdown -r` to Fedora in 53 s, no restart watchdog report |
+
+Before contexts were refused after a crash, Summit made about 300 new
+contexts in 12 s (each a queue the firmware would never run), the
+private heap ran out (freed objects there wait for a firmware cache
+flush that never comes) and both web processes aborted on Mesa's
+assertion. Now a crashed GPU's freed objects are collected without a
+flush (nothing reads them any more), and no queue is made.
+
+**Buffers in 16 KiB runs** (the plan's 4.3, option 1 without a pool of
+its own: the page allocator is the pool). A buffer object is made of
+physically contiguous, 16 KiB aligned runs as large as the page
+allocator has them, up to `bo_run_kib` (2 MiB), halving down to 16 KiB
+where a size is not found (`agx_memory.cpp`). A size that was not found
+is not tried again for 2 s: a search that fails walks the whole page
+array under the allocator's lock. The runs are mapped as one kernel
+area (`vm_map_physical_memory_vecs()`, a device cache, cached like any
+RAM), which MAP_BO clones into the teams, and into the UAT run by run;
+the pages go back to the allocator only when no area maps them any more
+(the cache's area list, which also has clones a `fork()` made). The boot
+frame buffer's buffer is as it was. `agx_tool fragment <MiB>` takes that
+much free memory in runs of 32 KiB and keeps one page of each (in its
+middle): what is left free there has no aligned run longer than 16 KiB.
+
+- **Pixels**: `agxgl` frames equal to Fedora's with the default runs and
+  with `bo_run_kib 16` (every buffer in 16 KiB runs): `tri` d1d71333,
+  `scene 300 256 256` 44ed3450, `120 1024 768` 6a5e173a, `3000 1024 768`
+  220254b6, `1000 512 512` 8274a663, `60 4480 2520` cc70dd3e, at the
+  same rates as before; Summit's Aquarium at 60 frames/s and GLTeapot
+  with every buffer in 16 KiB runs (574 buffers, 269 MiB, in 910 runs).
+- **Stress under fragmented memory** (`agx_tool fragment 12288`: 12 GiB
+  cut, 1.5 GiB held; then `agx_tool alloc 2048 600 runs`: up to 2 GiB of
+  buffer memory live, buffers of 16 KiB to 64 MiB, a third freed whenever
+  2 GiB are reached, every run checked for alignment and for cleared
+  pages; Summit's Aquarium and GLTeapot drawing all along): 1,634,627
+  allocations (2.9 TB) in 10 minutes, none failed, none misaligned or not
+  cleared, 94 runs per allocation, 331 us mean, 78 ms at most (a 64 MiB
+  buffer in 4,096 runs), 5.5 % over 1 ms; Summit at 60 frames/s at every
+  look (every 25 s); afterwards, still fragmented, `agxgl` `tri`,
+  `scene 120 1024 768` and `scene 60 4480 2520` equal to Fedora's. The
+  old scheme (one contiguous run, `agx_tool alloc 2048 60`) under the
+  same fragmentation: 180 of 14,355 allocations failed, never more than
+  272 MiB live, 4.0 ms mean.
+- **A hang on the way**: the first version tried 2 MiB first for every
+  buffer, and each failed search walked the page array twice under the
+  allocator's lock; natively the Mac stopped answering about 3 minutes
+  into the same stress (33 W, nothing in the syslog), as a hypervisor
+  guest the stress finished (30,864 allocations, 19.4 ms mean, 173 ms at
+  most). Not seen again since sizes that were not found are remembered;
+  the cause (most likely everything else starved of pages) is not
+  proven (airos-works/haiku#287).
+
+**User time stamps** (timer queries: GL's `ARB_timer_query`, WebGL's
+`EXT_disjoint_timer_query`). A render or compute command that names time
+stamp objects gets the firmware's time stamp operations in its micro
+sequences (`microseq.rs`, before and after the wait for its pipe); the
+firmware writes them into an object of the job, which the driver copies
+into the user's `GEM_BIND_OBJECT` range when the job is done. No user
+memory is mapped into the firmware's half. Found on the way: the
+firmware writes user time stamps only inside its window for them
+(0xffffffae10000000, `gpu.rs`' `IOVA_KERN_TIMESTAMP_RANGE`; an object
+elsewhere stayed zero), and writes nanoseconds there (the counter's
+ticks times 125 / 3: GET_TIME's base), while its own time stamps (the
+`timestamp_pointers` of every command) are counter ticks. `agxgl` with
+`AGXGL_TIMER=1` times each frame with `GL_TIME_ELAPSED_EXT` and a
+`GL_TIMESTAMP_EXT` against `glGetInteger64v(GL_TIMESTAMP_EXT)`:
+
+| | Fedora (Linux 7.2.12, Mesa 26.2.5) | air/OS |
+| --- | --- | --- |
+| `scene 300 1024 768`: GPU time a frame | 169.1 us (156.5 to 1,685.6) | 170.4 us (157.3 to 735.2) |
+| `scene 100 4480 2520` | 1.738 ms (1.416 to 3.296) | 1.597 ms (1.415 to 1.623) |
+| `GL_TIMESTAMP_EXT` after `glGetInteger64v()`'s | +333 to +19,666 ns | +333 to +112,916 ns |
+
+**After all of it** (image of hwtest d595f5ea85, default settings but
+`lab_faults true`): GLTeapot 2,497 frames/s at its size (milestone 5:
+2,528), the Aquarium at 60 frames/s, the GPU off a second after its last
+job and the idle desktop at 18.35 W (120 samples of the SMC's PSTR,
+16.72 to 19.97; milestone 5: 19.57 W at 140 nits). **Soak**, an hour
+(`run/agx/m6-soak.py`, `run/agx/rob/soak-r7.txt`): Summit with six tabs
+(the Aquarium with 500 and with 1,000 fish, three long Wikipedia pages,
+a start page), every 29 s the next tab selected and a scroll burst
+measured, every fifth cycle a GLTeapot started and two cycles later
+quit, every tenth a reload and a `glviewbench` window: 125 cycles, 6.4
+million GPU jobs, no fault, timeout or firmware crash, no `apple_agx`
+line in the syslog, no crash report; 121 bursts at 59.3 to 60.7
+frames/s (mean 60.0, longest gap 33.6 ms); the other four, each 3 s
+after a reload of the 1,000-fish tab, had no frames yet (a reload tried
+afterwards: 52 frames/s after 3 s, 60 after 9; the tab's next turn was
+at 60 each time); UAT tables between 144 and 178, GPU objects 356 at the
+end (707 at the start). Then a **firmware crash** with GLTeapot, `agxgl
+scene` with timer queries and Summit drawing: GPU lost, 2 jobs failed;
+GLTeapot and `agxgl` (its 3,000 frames finished, drawing nothing) went
+on and ended cleanly, `gles2-draw-probe` started afterwards drew with
+softpipe (PASS), and `shutdown -r` with Summit and seven web processes
+still open came back in Fedora in 52 s.
+
 ### Not done, and how
 
 1. **The firmware log channel** delivered no message in any boot, not
-   with work either (1,000 renders, a timeout and its recovery): it is
-   silent at its levels as Linux' is.
-2. **Presentation into the screen**: BGLView needs libGL with
-   `accept_formats()`, which airos-ci's libglvnd has since b202d11 (the
-   image's libGL since milestone 6). The present's
-   submission waits in the kernel for the frame's render (Summit's
-   compositing thread waits 0.6 to 0.75 ms a frame there); a submission
-   queued behind its input fences would not. The app_server's copy of the
+   with work either (1,000 renders, timeouts and their recovery, a
+   crash): it is silent at its levels as Linux' is.
+2. **Presentation into the screen**: the present's submission waits in
+   the kernel for its input fences (the frame's render): Summit's
+   compositing thread waits 0.6 to 0.75 ms a frame there; a submission
+   queued behind its input fences (the driver's thread sending it on when
+   they signal) would not. Not started. The app_server's copy of the
    screen is written by the processor for Summit (a whole page about 4 ms
-   on the helper thread); a back buffer of 16 KiB pages would let the
-   GPU write it. A firmware crash while programs draw (not only before
-   they start) was not tried: their jobs fail with ENODEV.
-3. **User time stamps** (timer queries) are not written: their handles
-   are ignored (WebGL's `EXT_disjoint_timer_query` reads nothing). A hard
-   fault (`fault_control` 0), the GPU's recovery while a client's jobs
-   are queued, and buffers that are not physically contiguous (the
-   16 KiB pool of the plan's 4.3) are not done; the largest buffers so far
-   (the panel's size: 45 MB) were allocated without failures, also in the
-   hour of Summit with several tabs and in milestone 6's two hours.
-   Both were left out of milestone 6: user time stamps need the user's
-   time stamp buffers mapped into the firmware's half of the GPU's
-   address space for as long as their jobs run (and the time base Mesa is
-   given checked against what the firmware writes), a change to the
-   submission path after the soak that would want a soak of its own; no
-   allocation has failed yet to make the pool pressing.
+   on the helper thread); a back buffer of 16 KiB pages would let the GPU
+   write it. The program's unexplained kernel time while it waits
+   (0.8 ms a frame at the whole screen) was not looked at.
+3. **The GPU after a firmware crash** stays lost until the Mac restarts;
+   starting Apple's firmware again without a reset was not tried (Linux
+   does not either). Programs that were drawing go on without it, but
+   only a program started anew draws again (with softpipe); Summit keeps
+   trying to make GPU contexts (airos-works/summit#356). The watchdog
+   (no job finished for 30 s) was not provoked; a GPU fault event (as
+   opposed to a timeout event that carries a fault) was never seen, also
+   with hard faults: its path is the timeout's.
+4. **User time stamps** are copied when the job is done: a query read
+   before (Mesa waits for the batch first) would see the old value. Their
+   objects are allocated per command in the firmware's window (64 MiB);
+   nothing checks that window's use under many contexts.
 
 ### Assumed, not verified
 
