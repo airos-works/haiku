@@ -37,6 +37,19 @@ public:
 			bool			DefaultsPossible();
 			bool			UseDefaultRevertButtons();
 
+			// For the touch layout (PrefletWinMobile.cpp): the settings
+			// of the controls, changed as the controls change them.
+			bool			NotificationsEnabled() const;
+			void			SetNotificationsEnabled(bool enabled);
+			int32			Timeout() const;
+			void			SetTimeout(int32 seconds);
+			int32			Width() const;
+			void			SetWidth(int32 value);
+			void			GetWidthLimits(int32* minimum,
+								int32* maximum) const;
+			BMenu*			PositionMenu() const { return fPositionMenu; }
+			void			SetPosition(int32 index);
+
 private:
 		BCheckBox*			fNotificationBox;
 		BSlider*			fDurationSlider;

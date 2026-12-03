@@ -252,6 +252,48 @@ NotificationsView::MessageReceived(BMessage* msg)
 }
 
 
+void
+NotificationsView::SetAllowed(const char* signature, bool allowed)
+{
+	appusage_t::iterator it = fAppFilters.find(signature);
+	if (it == fAppFilters.end())
+		return;
+	it->second->SetAllowed(allowed);
+	for (int32 i = 0; i < fApplications->CountRows(); i++) {
+		AppRow* row = dynamic_cast<AppRow*>(fApplications->RowAt(i));
+		if (row != NULL && strcmp(row->Signature(), signature) == 0)
+			row->SetAllowed(allowed);
+	}
+	_RecallItemSettings();
+	Window()->PostMessage(kApply);
+}
+
+
+void
+NotificationsView::RemoveApplication(const char* signature)
+{
+	for (int32 i = 0; i < fApplications->CountRows(); i++) {
+		AppRow* row = dynamic_cast<AppRow*>(fApplications->RowAt(i));
+		if (row != NULL && strcmp(row->Signature(), signature) == 0) {
+			fApplications->DeselectAll();
+			fApplications->AddToSelection(row);
+			_UpdateSelectedItem();
+			BMessage message(kRemoveApplication);
+			MessageReceived(&message);
+			return;
+		}
+	}
+}
+
+
+void
+NotificationsView::AddApplication()
+{
+	BMessage message(kAddApplication);
+	MessageReceived(&message);
+}
+
+
 status_t
 NotificationsView::Load(BMessage& settings)
 {

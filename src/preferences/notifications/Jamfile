@@ -2,12 +2,13 @@ SubDir HAIKU_TOP src preferences notifications ;
 
 UseHeaders [ FDirName $(HAIKU_TOP) src servers notification ] : true ;
 
-UsePrivateHeaders interface notification ;
+UsePrivateHeaders interface notification preferences ;
 
 Application Notifications :
 	AppRefFilter.cpp
 	Notifications.cpp
 	PrefletWin.cpp
+	PrefletWinMobile.cpp
 	PrefletView.cpp
 	SettingsPane.cpp
 	GeneralView.cpp
@@ -24,6 +25,7 @@ DoCatalogs Notifications :
 	:
 	GeneralView.cpp
 	PrefletWin.cpp
+	PrefletWinMobile.cpp
 	PrefletView.cpp
 	NotificationsView.cpp
 	;

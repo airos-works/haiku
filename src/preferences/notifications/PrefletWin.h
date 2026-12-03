@@ -12,6 +12,8 @@
 #include <Message.h>
 #include <Window.h>
 
+#include <MobilePreferences.h>
+
 #include "SettingsHost.h"
 
 class BButton;
@@ -34,7 +36,18 @@ private:
 			status_t		_Defaults();
 			bool			_DefaultsPossible();
 			void			_SendExampleNotification();
-			
+
+			// the touch layout (PrefletWinMobile.cpp)
+			void			_BuildMobile();
+			void			_SetMobileView(bool mobile);
+			void			_RefreshMobile();
+			void			_BuildPage(BMobilePreferences::Page* page);
+			bool			_MobileMessage(BMessage* message);
+
+			BGroupView*		fDesktop;
+			BMobilePreferences::Navigator* fMobile;
+			BMobilePreferences::Presentation fPresentation;
+
 			PrefletView*	fMainView;
 			BGroupView*		fButtonsView;
 			BButton*		fDefaults;

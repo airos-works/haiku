@@ -65,17 +65,27 @@ PrefletWin::PrefletWin()
 		.End();
 	fButtonsLayout = fButtonsView->GroupLayout();
 	
-	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+	fDesktop = new BGroupView(B_VERTICAL, 0);
+	BLayoutBuilder::Group<>(fDesktop)
 		.SetInsets(0, B_USE_DEFAULT_SPACING, 0, 0)
 		.Add(fMainView)
 		.Add(fButtonsView)
 	.End();
 	fMainView->SetExplicitMinSize(BSize(Frame().Width(), B_SIZE_UNSET));
 
+	_BuildMobile();
+	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(fDesktop)
+		.Add(fMobile)
+	.End();
+
 	ReloadSettings();
 
 	// Center this window on screen and show it
 	CenterOnScreen();
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 	Show();
 }
 
@@ -83,6 +93,9 @@ PrefletWin::PrefletWin()
 void
 PrefletWin::MessageReceived(BMessage* msg)
 {
+	if (_MobileMessage(msg))
+		return;
+
 	switch (msg->what) {
 		case kApply:
 		case kApplyWithExample:
@@ -127,6 +140,7 @@ PrefletWin::MessageReceived(BMessage* msg)
 			if (msg->what == kApplyWithExample)
 				_SendExampleNotification();
 
+			_RefreshMobile();
 			break;
 		}
 		case kDefaults:
