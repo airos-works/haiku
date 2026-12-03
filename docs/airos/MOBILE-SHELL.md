@@ -75,7 +75,8 @@ frame, whether it was minimized). The notes are kept in memory and in
 `/tmp/mobile_shell_state` (`SavedState.cpp`), written whenever they change.
 
 When it is asked to quit (`B_QUIT_REQUESTED`, or `SIGTERM`) it puts every
-window back: look and frame as noted, the windows it minimized for the home
+window back: look and frame as noted (moved onto the screen, and made
+smaller where the application lets it, if the screen changed meanwhile), the windows it minimized for the home
 screen up again in their order, windows that were minimized before still
 minimized; then the Deskbar and the desktop reappear, and the notes are
 deleted.
