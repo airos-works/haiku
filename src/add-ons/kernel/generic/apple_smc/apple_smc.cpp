@@ -52,11 +52,14 @@
 
 #include "apple_smc.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <new>
 
 #include <KernelExport.h>
+#include <driver_settings.h>
 
 #include <kdevice_manager.h>
 #include <lock.h>
@@ -169,6 +172,12 @@ static bool sKickAnswered;
 static uint32 sKickId;
 static bigtime_t sKickSent;
 static bigtime_t sKickAnsweredAt;
+// power domains of devices nobody uses, off for the sleep ("sleep_power_off"
+// in the module's settings, read before the devices suspend)
+#define SMC_SLEEP_DOMAINS		32
+static int sSleepDomains[SMC_SLEEP_DOMAINS];
+static int32 sSleepDomainCount;
+static bool sSleepDomainOff[SMC_SLEEP_DOMAINS];
 
 
 static void
@@ -773,9 +782,128 @@ smc_sleep_can_wake()
 }
 
 
+/*!	The power manager's domains that are on, into the syslog: what keeps
+	power in the sleep. */
+static void
+smc_log_power_domains(const char* when)
+{
+	const size_t size = 4096;
+	char* buffer = (char*)malloc(size);
+	if (buffer == NULL)
+		return;
+	int32 count = apple_pmgr_list_on(buffer, size);
+	TRACE_ALWAYS("power domains on %s (%" B_PRId32 ", without the always-on "
+		"ones):\n", when, count);
+	// in pieces: the syslog's lines are short
+	char* line = buffer;
+	while (*line != '\0') {
+		size_t length = strlen(line);
+		if (length > 200) {
+			length = 200;
+			while (length > 0 && line[length] != ' ')
+				length--;
+			if (length == 0)
+				length = 200;
+		}
+		TRACE_ALWAYS("  %.*s\n", (int)length, line);
+		line += length;
+		while (*line == ' ')
+			line++;
+	}
+	free(buffer);
+}
+
+
+/*!	Which power domains go off in the sleep: "sleep_power_off <label> ..."
+	in the settings file "apple_smc" (children before their parents), or
+	the default list. Read before the devices are suspended (the file is on
+	the internal SSD, whose controller sleeps too).
+*/
+static void
+smc_sleep_prepare()
+{
+	// Domains the boot loaders leave on and nothing in air/OS uses (Linux
+	// has them off while it runs): the second display coprocessor (for an
+	// external display; disabled in the device tree), the neural engine,
+	// the SoC's on-chip logic analyser.
+	static const char* const kDefault[] = {
+		"dispext_cpu0", "dispext_fe", "ane_sys", "pmgr_soc_ocla", NULL
+	};
+
+	sSleepDomainCount = 0;
+	void* handle = load_driver_settings("apple_smc");
+	const driver_settings* settings = get_driver_settings(handle);
+	const driver_parameter* list = NULL;
+	for (int32 i = 0; settings != NULL && i < settings->parameter_count;
+			i++) {
+		if (strcmp(settings->parameters[i].name, "sleep_power_off") == 0)
+			list = &settings->parameters[i];
+	}
+	int32 count = list != NULL ? list->value_count : 0;
+	for (int32 i = 0; list != NULL ? i < count : kDefault[i] != NULL; i++) {
+		const char* label = list != NULL ? list->values[i] : kDefault[i];
+		if (strcmp(label, "none") == 0 || strcmp(label, "false") == 0)
+			continue;
+		int domain = apple_pmgr_find_domain(label);
+		if (domain < 0) {
+			TRACE_ALWAYS("sleep: no power domain \"%s\"\n", label);
+			continue;
+		}
+		if (sSleepDomainCount < SMC_SLEEP_DOMAINS)
+			sSleepDomains[sSleepDomainCount++] = domain;
+	}
+	unload_driver_settings(handle);
+}
+
+
+static void
+smc_sleep_domains_off()
+{
+	char done[256];
+	size_t length = 0;
+	done[0] = '\0';
+	for (int32 i = 0; i < sSleepDomainCount; i++) {
+		int domain = sSleepDomains[i];
+		const char* label = (const char*)fdt_getprop(gFDT, domain, "label",
+			NULL);
+		sSleepDomainOff[i] = false;
+		status_t status = B_OK;
+		if (apple_pmgr_domain_is_on(domain)) {
+			status = apple_pmgr_domain_off(domain, label);
+			sSleepDomainOff[i] = status == B_OK;
+		} else
+			status = B_ENTRY_NOT_FOUND;
+		int written = snprintf(done + length, sizeof(done) - length, " %s%s",
+			label, status == B_OK ? "" : status == B_ENTRY_NOT_FOUND
+				? " (was off)" : status == B_BUSY ? " (busy)" : " (failed)");
+		if (written > 0)
+			length = min_c(length + written, sizeof(done) - 1);
+	}
+	if (sSleepDomainCount > 0)
+		TRACE_ALWAYS("power domains off for the sleep:%s\n", done);
+}
+
+
+static void
+smc_sleep_domains_on()
+{
+	for (int32 i = sSleepDomainCount - 1; i >= 0; i--) {
+		if (!sSleepDomainOff[i])
+			continue;
+		const char* label = (const char*)fdt_getprop(gFDT, sSleepDomains[i],
+			"label", NULL);
+		apple_pmgr_domain_on(sSleepDomains[i], label);
+		sSleepDomainOff[i] = false;
+	}
+}
+
+
 static status_t
 smc_sleep_begin()
 {
+	smc_sleep_domains_off();
+	smc_log_power_domains("in the sleep");
+
 	MutexLocker locker(sLock);
 	if (sInitStatus != B_OK)
 		return sInitStatus;
@@ -859,6 +987,7 @@ smc_sleep_end()
 {
 	// what came in until now, before the interrupt goes
 	smc_take_notifications();
+	smc_sleep_domains_on();
 
 	MutexLocker locker(sLock);
 	if (sInitStatus != B_OK)
@@ -972,6 +1101,7 @@ smc_register_platform()
 	}
 
 	sPlatformHooks.sleep_can_wake = &smc_sleep_can_wake;
+	sPlatformHooks.sleep_prepare = &smc_sleep_prepare;
 	sPlatformHooks.sleep_begin = &smc_sleep_begin;
 	sPlatformHooks.sleep_pending = &smc_sleep_pending;
 	sPlatformHooks.sleep_poll = &smc_sleep_poll;

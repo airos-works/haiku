@@ -189,6 +189,10 @@ public:
 	virtual	status_t			NotifyPipeChange(Pipe *pipe,
 									usb_change change);
 	virtual	status_t			SetKeepAwake(Device *device, bool keepAwake);
+
+			// what a bus with a disk does in a suspend to idle, unless the
+			// settings say ("idle_suspend_disks"): the platform's default
+			void				SetIdleSuspendDisksDefault(bool suspend);
 	virtual	status_t			SetKeepRunning(Device *device,
 									bool keepRunning);
 	virtual	status_t			PlatformResetPort(uint8 index);
@@ -386,6 +390,11 @@ private:
 			bool				fPortLost[XHCI_MAX_PORTS];
 			bool				fIdleKeptRunning;
 				// transfers are refused and doorbells held back
+			bool				fIdleSuspendDisks;
+				// "idle_suspend_disks true" in the xhci driver settings: a
+				// bus with a disk is suspended to idle too
+			bool				fIdleSuspendDisksSet;
+				// the settings say which
 			bool				fIdleHalted;
 				// commands are refused
 			bool				fPortIdleSuspended[XHCI_MAX_PORTS];

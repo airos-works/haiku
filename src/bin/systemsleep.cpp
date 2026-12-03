@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <Message.h>
 #include <Messenger.h>
@@ -34,13 +35,17 @@ extern "C" status_t _kern_generic_syscall(const char* subsystem,
 static void
 usage(const char* program)
 {
-	fprintf(stderr, "usage: %s [-q] [-t <seconds>]\n"
-		"       %s -k [-t <seconds>] [-f <flags>] [-K <ms>] [-v]\n"
+	fprintf(stderr, "usage: %s [-q] [-t <seconds> | -u <time>]\n"
+		"       %s -k [-t <seconds> | -u <time>] [-f <flags>] [-K <ms>] "
+			"[-v]\n"
 		"       %s --trace\n"
 		"Puts the machine to sleep until something wakes it (the power "
 			"button).\n"
 		"  -q            only say whether this machine can sleep on request\n"
 		"  -t <seconds>  wake up after so many seconds at the latest\n"
+		"  -u <time>     wake up at this time at the latest: HH:MM[:SS] "
+			"(local,\n"
+		"                the next one), +<seconds>, or seconds since 1970\n"
 		"  -k            ask the kernel directly (no display off, no network "
 			"down)\n"
 		"  -f <flags>    the kernel's flags (arch_suspend.h), with -k\n"
@@ -71,6 +76,43 @@ print_trace()
 #else
 	fprintf(stderr, "no trace on this architecture\n");
 #endif
+}
+
+
+/*!	The seconds from now until \a when: "HH:MM[:SS]" (local time, today or
+	tomorrow), "+<seconds>" or a Unix time. 0 if it cannot be read or is not
+	in the future. (The sleep's timeout counts on the CPU's timer, which runs
+	on in a sleep: there is no alarm of a clock chip to set.)
+*/
+static uint32
+seconds_until(const char* when)
+{
+	time_t now = time(NULL);
+	if (when[0] == '+')
+		return strtoul(when + 1, NULL, 10);
+
+	unsigned hour, minute, second = 0;
+	if (strchr(when, ':') != NULL) {
+		int fields = sscanf(when, "%u:%u:%u", &hour, &minute, &second);
+		if (fields < 2 || hour > 23 || minute > 59 || second > 59)
+			return 0;
+		struct tm local;
+		localtime_r(&now, &local);
+		local.tm_hour = hour;
+		local.tm_min = minute;
+		local.tm_sec = second;
+		local.tm_isdst = -1;
+		time_t at = mktime(&local);
+		if (at <= now)
+			at += 24 * 60 * 60;
+		return (uint32)(at - now);
+	}
+
+	char* end;
+	unsigned long long at = strtoull(when, &end, 10);
+	if (*end != '\0' || (time_t)at <= now)
+		return 0;
+	return (uint32)((time_t)at - now);
 }
 
 
@@ -127,11 +169,12 @@ main(int argc, char** argv)
 
 	static struct option kLongOptions[] = {
 		{ "trace", no_argument, NULL, 'T' },
+		{ "until", required_argument, NULL, 'u' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 }
 	};
 	int c;
-	while ((c = getopt_long(argc, argv, "qkvt:f:K:h", kLongOptions, NULL))
+	while ((c = getopt_long(argc, argv, "qkvt:u:f:K:h", kLongOptions, NULL))
 			!= -1) {
 		switch (c) {
 			case 'q':
@@ -145,6 +188,15 @@ main(int argc, char** argv)
 				break;
 			case 't':
 				seconds = strtoul(optarg, NULL, 0);
+				break;
+			case 'u':
+				seconds = seconds_until(optarg);
+				if (seconds == 0) {
+					fprintf(stderr, "%s: not a time to come\n", optarg);
+					return 1;
+				}
+				printf("waking up in %" B_PRIu32 " s at the latest\n",
+					seconds);
 				break;
 			case 'f':
 				flags = strtoul(optarg, NULL, 0);

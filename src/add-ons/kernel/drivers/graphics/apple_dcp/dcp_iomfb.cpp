@@ -729,6 +729,25 @@ AppleDCP::_StartIomfb()
 status_t
 AppleDCP::_SwapBacklight(uint32 nits, bool on)
 {
+	return _Swap(NULL, false, false, nits, on);
+}
+
+
+/*!	A swap: the backlight's level and power always; with \a clear every
+	layer goes and the background is black (the pipe's power off, as Linux
+	does it); with \a layer the boot frame buffer becomes layer 0 (after the
+	pipe's power on). \a what names it in the log (NULL: a backlight swap).
+*/
+status_t
+AppleDCP::_Swap(const char* what, bool layer, bool clear, uint32 nits,
+	bool on)
+{
+	if (layer && (fFrameBufferDevice == 0 || fFrameBufferWidth == 0
+			|| fFrameBufferHeight == 0 || fFrameBufferStride == 0)) {
+		TRACE_ALWAYS("no boot frame buffer to show\n");
+		return B_NO_INIT;
+	}
+
 	dcp_swap_start_request startRequest = {};
 	startRequest.client.flag2 = 1;
 	dcp_swap_start_response startResponse = {};
@@ -755,6 +774,51 @@ AppleDCP::_SwapBacklight(uint32 nits, bool on)
 	request.unknown_u32_pointer_null = 1;
 	request.unknown_u32_out_null = 1;
 
+	if (clear) {
+		request.swap.swap_enabled = DCP_SET_BACKGROUND | 0xf;
+		request.swap.background_color = 0xff000000;
+	}
+	if (layer) {
+		// a linear 10 bit surface, as Linux describes its frame buffers
+		// (plane.c: apple_plane_atomic_update())
+		const uint32 kSurfaceId = 1;
+		uint32 size = fFrameBufferStride * fFrameBufferHeight;
+		request.swap.swap_enabled |= 1;
+		request.swap.surface_ids[0] = kSurfaceId;
+		request.swap.source[0].width = fFrameBufferWidth;
+		request.swap.source[0].height = fFrameBufferHeight;
+		request.swap.destination[0] = request.swap.source[0];
+
+		dcp_surface* surface = (dcp_surface*)request.surfaces[0];
+		surface->plane_count = 1;
+		surface->plane_count2 = 1;
+		surface->format = fLayerFormat;
+		surface->transfer_function = DCP_XFER_FUNC_SDR;
+		surface->colorspace = DCP_COLORSPACE_NATIVE;
+		surface->stride = fFrameBufferStride;
+		surface->pixel_size = 1;
+		surface->pel_width = 1;
+		surface->pel_height = 1;
+		surface->width = fFrameBufferWidth;
+		surface->height = fFrameBufferHeight;
+		surface->buffer_size = size;
+		surface->surface_id = kSurfaceId;
+		surface->has_components = 1;
+		surface->planes[0].width = fFrameBufferWidth;
+		surface->planes[0].height = fFrameBufferHeight;
+		surface->planes[0].stride = fFrameBufferStride;
+		surface->planes[0].size = size;
+		surface->planes[0].tile_size = 1;
+		surface->planes[0].tile_width = 1;
+		surface->planes[0].tile_height = 1;
+		surface->planes[0].address_format = DCP_ADDRESS_FORMAT_LINEAR;
+		surface->has_planes = 1;
+		surface->has_compression_info = 1;
+		request.surface_addresses[0] = fFrameBufferDevice;
+		request.surface_null[0] = 0;
+	}
+	request.swap.swap_completed = request.swap.swap_enabled;
+
 	dcp_swap_submit_response response = {};
 	uint32 completed = fSwapsCompleted;
 	status = _Call(DCP_SWAP_SUBMIT, &request, sizeof(request), &response,
@@ -762,8 +826,9 @@ AppleDCP::_SwapBacklight(uint32 nits, bool on)
 	if (status != B_OK)
 		return status;
 	if (response.result != 0) {
-		TRACE_ALWAYS("swap %" B_PRIu32 " refused: %" B_PRIu32 "\n",
-			startResponse.swap_id, response.result);
+		TRACE_ALWAYS("swap %" B_PRIu32 "%s%s refused: %" B_PRIu32 "\n",
+			startResponse.swap_id, what != NULL ? " " : "",
+			what != NULL ? what : "", response.result);
 		return B_ERROR;
 	}
 
@@ -772,9 +837,122 @@ AppleDCP::_SwapBacklight(uint32 nits, bool on)
 	while (fSwapsCompleted == completed && system_time() < deadline
 		&& _Pump(20000) == B_OK) {
 	}
-	TRACE_ALWAYS("swap %" B_PRIu32 ": backlight %s, %" B_PRIu32 " nits (DAC %#"
-		B_PRIx32 ")%s\n", startResponse.swap_id, on ? "on" : "off", nits,
-		request.swap.backlight_value,
-		fSwapsCompleted != completed ? "" : ", not completed yet");
+	if (what != NULL) {
+		TRACE_ALWAYS("swap %" B_PRIu32 " (%s): backlight %s, %" B_PRIu32
+			" nits%s\n", startResponse.swap_id, what, on ? "on" : "off", nits,
+			fSwapsCompleted != completed ? "" : ", not completed yet");
+	} else {
+		TRACE_ALWAYS("swap %" B_PRIu32 ": backlight %s, %" B_PRIu32 " nits "
+			"(DAC %#" B_PRIx32 ")%s\n", startResponse.swap_id,
+			on ? "on" : "off", nits, request.swap.backlight_value,
+			fSwapsCompleted != completed ? "" : ", not completed yet");
+	}
 	return B_OK;
+}
+
+
+/*!	The display pipe off, as Linux' iomfb_poweroff() (iomfb_template.c,
+	13.x firmware): a swap that clears every layer with the backlight off,
+	abort_swaps_dcp, last_client_close, setPowerState(0). The coprocessor
+	stays up (Linux keeps its power domains on in a sleep too).
+*/
+status_t
+AppleDCP::_PipeOff()
+{
+	_ReadLayers("before the power off");
+	bigtime_t start = system_time();
+	status_t status = _Swap("clear", false, true, 0, false);
+	if (status != B_OK)
+		return status;
+	// from here on the pipe is powered on again after the sleep
+	fPipeOff = true;
+	fAppliedPower = false;
+
+	dcp_abort_swaps_request abort = {};
+	abort.client.flag2 = 1;
+	dcp_abort_swaps_response abortResult = {};
+	status = _Call(DCP_ABORT_SWAPS, &abort, sizeof(abort), &abortResult,
+		sizeof(abortResult));
+	uint32 closeResult = 0;
+	if (status == B_OK) {
+		dcp_last_client_close_request close = {};
+		status = _Call(DCP_LAST_CLIENT_CLOSE, &close, sizeof(close),
+			&closeResult, sizeof(closeResult));
+	}
+	dcp_set_power_state_response powerResult = {};
+	if (status == B_OK) {
+		dcp_set_power_state_request power = {};
+		power.state = 0;
+		status = _Call(DCP_SET_POWER_STATE, &power, sizeof(power),
+			&powerResult, sizeof(powerResult), 5000000);
+	}
+	TRACE_ALWAYS("display pipe off: %s in %" B_PRId64 " ms (abort_swaps %"
+		B_PRIu32 ", last_client_close %" B_PRIu32 ", set_power_state %"
+		B_PRIu32 ")\n", strerror(status), (system_time() - start) / 1000,
+		abortResult.result, closeResult, powerResult.result);
+	return status;
+}
+
+
+/*!	The display pipe on again, as Linux' iomfb_poweron() and the mode set
+	and first swap after it: set_display_device(0), setPowerState(1),
+	set_digital_out_mode, then a swap with the boot frame buffer as layer 0
+	and the backlight as it was asked for (Linux: the firmware's idea of the
+	brightness is lost in a power change, so it is sent again).
+*/
+status_t
+AppleDCP::_PipeOn()
+{
+	bigtime_t start = system_time();
+	uint32 device = 0;
+	uint32 deviceResult = 0;
+	status_t status = _Call(DCP_SET_DISPLAY_DEVICE, &device, sizeof(device),
+		&deviceResult, sizeof(deviceResult));
+	dcp_set_power_state_response powerResult = {};
+	if (status == B_OK) {
+		dcp_set_power_state_request power = {};
+		power.state = 1;
+		status = _Call(DCP_SET_POWER_STATE, &power, sizeof(power),
+			&powerResult, sizeof(powerResult), 10000000);
+	}
+	if (status != B_OK) {
+		TRACE_ALWAYS("display pipe on: %s\n", strerror(status));
+		return status;
+	}
+	bigtime_t powered = system_time();
+	fPipeOff = false;
+
+	uint32 modeResult = 0;
+	if (fModeSet) {
+		uint32 mode[2] = { 1, 2 };
+		status = _Call(DCP_SET_DIGITAL_OUT_MODE, mode, sizeof(mode),
+			&modeResult, sizeof(modeResult), 8500000);
+		if (status != B_OK)
+			return status;
+	}
+	bigtime_t modeSet = system_time();
+
+	bool on = fRequestedPower;
+	uint32 nits = _RequestedNits();
+	status = _Swap("frame buffer as layer 0", true, false, nits, on);
+	if (status == B_ERROR && fLayerFormat == DCP_FORMAT_W30R) {
+		// refused: Linux' format for its 10 bit frame buffers
+		fLayerFormat = DCP_FORMAT_L10R;
+		status = _Swap("frame buffer as layer 0, l10r", true, false, nits,
+			on);
+	}
+	if (status == B_OK) {
+		fApplied = true;
+		fAppliedNits = nits;
+		fAppliedPower = on;
+	}
+	fPipeCycles++;
+	TRACE_ALWAYS("display pipe on: %s in %" B_PRId64 " ms (set_display_device "
+		"%" B_PRIu32 ", set_power_state %" B_PRIu32 " after %" B_PRId64
+		" ms, mode %#" B_PRIx32 " after %" B_PRId64 " ms), cycle %" B_PRIu32
+		"\n", strerror(status), (system_time() - start) / 1000, deviceResult,
+		powerResult.result, (powered - start) / 1000, modeResult,
+		(modeSet - powered) / 1000, fPipeCycles);
+	_ReadLayers("after the power on");
+	return status;
 }
