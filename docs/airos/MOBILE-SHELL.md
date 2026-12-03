@@ -166,7 +166,10 @@ where the previous touch had ended.
 - The favourites and dock use a fixed order for installed mobile applications.
 - No list of notifications in the action drawer.
 - Only applications from the applications and preferences directories are
-  listed (`AppList.cpp` is where another kind of application would be added).
+  listed, including the non-packaged `apps` and `preferences` folders of
+  `/boot/system/non-packaged` and `~/config/non-packaged` (a panel copied to
+  a `preferences` folder there is listed with the preferences).
+  `AppList.cpp` is where another kind of application would be added.
 
 ## Testing
 

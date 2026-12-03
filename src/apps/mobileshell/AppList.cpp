@@ -105,8 +105,10 @@ AppList::Scan()
 	_ScanDirectory("/boot/system/apps", false);
 	_ScanDirectory("/boot/system/preferences", true);
 	_ScanDirectory("/boot/system/non-packaged/apps", false);
+	_ScanDirectory("/boot/system/non-packaged/preferences", true);
 	_ScanDirectory("/boot/home/config/apps", false);
 	_ScanDirectory("/boot/home/config/non-packaged/apps", false);
+	_ScanDirectory("/boot/home/config/non-packaged/preferences", true);
 
 	std::sort(fApps.begin(), fApps.end(), [](AppEntry* a, AppEntry* b) {
 		return a->name.ICompare(b->name) < 0;
