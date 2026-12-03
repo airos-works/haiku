@@ -90,6 +90,7 @@ private:
 									const char* appName, bool cancelAllowed);
 			void				_DisplayAbortingApp(team_id team);
 			void				_WaitForDebuggedTeams();
+			bool				_ForgetGoneDebuggedTeams();
 
 private:
 	class TimeoutEvent;

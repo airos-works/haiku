@@ -2178,34 +2178,69 @@ void
 ShutdownProcess::_WaitForDebuggedTeams()
 {
 	PRINT("ShutdownProcess::_WaitForDebuggedTeams()\n");
-	{
-		BAutolock _(fWorkerLock);
-		if (fDebuggedTeams.Size() == 0)
-			return;
-	}
+	if (_ForgetGoneDebuggedTeams())
+		return;
 
 	PRINT("  not empty!\n");
 
-	// wait for something to happen: for a person, at a debugger's alert, so
-	// no reset meanwhile
-	restart_guard_pause();
+	// Wait for something to happen: for a person, at a debugger's alert, so
+	// no reset meanwhile - but not in the fourth phase, which has killed
+	// every team that was left: whatever still has an alert open there
+	// does not go away by anyone's choice. The debug_server's alert stays
+	// when its team is killed, and then nobody would tell us that the team
+	// is gone: we look ourselves, every 100 ms. Waiting for such a team
+	// kept a restart from ever finishing, with the network up and sshd
+	// gone (airos-works/haiku#270).
+	bool forPerson = fCurrentPhase != OTHER_PROCESSES_TERMINATION_PHASE;
+	{
+		BAutolock _(fWorkerLock);
+		debug_printf("registrar: waiting for %" B_PRId32 " team(s) with a "
+			"debugger's alert open\n", fDebuggedTeams.Size());
+	}
+	if (forPerson)
+		restart_guard_pause();
 	while (true) {
 		uint32 event;
 		team_id eventTeam;
 		int32 phase;
-		status_t error = _GetNextEvent(event, eventTeam, phase, true);
+		status_t error = _GetNextEvent(event, eventTeam, phase, false);
 		if (error != B_OK)
 			throw_error(error);
 
 		if (event == ABORT_EVENT)
 			throw_error(B_SHUTDOWN_CANCELLED);
+		if (event == NO_EVENT)
+			snooze(100000);
 
-		BAutolock _(fWorkerLock);
-		if (fDebuggedTeams.Size() == 0) {
+		if (_ForgetGoneDebuggedTeams()) {
 			PRINT("  out empty");
-			restart_guard_resume();
+			if (forPerson)
+				restart_guard_resume();
 			return;
 		}
 	}
+}
+
+
+/*!	Removes the teams that no longer exist from those with a debugger's
+	alert open. Returns whether none is left.
+*/
+bool
+ShutdownProcess::_ForgetGoneDebuggedTeams()
+{
+	BAutolock _(fWorkerLock);
+	TeamHash::Iterator it = fDebuggedTeams.GetIterator();
+	while (it.HasNext()) {
+		team_id team = it.Next().value;
+		team_info info;
+		if (get_team_info(team, &info) != B_OK) {
+			syslog(LOG_NOTICE, "registrar: team %" B_PRId32 " had a debugger's "
+				"alert open and is gone: not waiting for it\n", team);
+			debug_printf("registrar: team %" B_PRId32 " had a debugger's alert "
+				"open and is gone: not waiting for it\n", team);
+			fDebuggedTeams.Remove(it);
+		}
+	}
+	return fDebuggedTeams.Size() == 0;
 }
 
