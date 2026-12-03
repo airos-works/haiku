@@ -244,6 +244,10 @@ struct bwfm_pci_softc {
 	struct bwfm_pci_pkts	 sc_rx_pkts;
 	struct bwfm_pci_pkts	 sc_tx_pkts;
 	int			 sc_tx_pkts_full;
+#ifdef __HAIKU__
+	bigtime_t		 sc_tx_blocked_since;
+	int			 sc_tx_blocked_logged;
+#endif
 
 	uint8_t			 sc_mbdata_done;
 	uint8_t			 sc_pcireg64;
@@ -2617,6 +2621,48 @@ bwfm_pci_stop(struct bwfm_softc *bwfm)
 	}
 }
 
+#ifdef __HAIKU__
+/*
+ * Says so when the upper layers have been kept from sending for long: a
+ * flowring that never opened, or packet IDs that never came back, stop
+ * all transmits for good (airos-works/haiku#285).
+ */
+static void
+bwfm_pci_tx_blocked(struct bwfm_pci_softc *sc, const char *why)
+{
+	char rings[128];
+	size_t length = 0;
+	bigtime_t now = system_time();
+	uint32_t used = 0;
+	int i;
+
+	if (sc->sc_tx_blocked_since == 0) {
+		sc->sc_tx_blocked_since = now;
+		return;
+	}
+	if (sc->sc_tx_blocked_logged || now - sc->sc_tx_blocked_since < 5000000)
+		return;
+	sc->sc_tx_blocked_logged = 1;
+
+	rings[0] = '\0';
+	for (i = 0; i < sc->sc_max_flowrings && length < sizeof(rings) - 16;
+	    i++) {
+		if (sc->sc_flowrings[i].status == RING_CLOSED)
+			continue;
+		length += snprintf(rings + length, sizeof(rings) - length,
+		    " %d:%d", i, sc->sc_flowrings[i].status);
+	}
+	for (i = 0; i < (int)sc->sc_tx_pkts.npkt; i++) {
+		if (sc->sc_tx_pkts.pkts[i].bb_m != NULL)
+			used++;
+	}
+	printf("%s: no transmits for %d s: %s (flowrings, 3 = opening:%s; "
+	    "%u packet IDs in use; %d commands queued)\n", DEVNAME(sc),
+	    (int)((now - sc->sc_tx_blocked_since) / 1000000), why, rings, used,
+	    sc->sc_sc.sc_cmdq.queued);
+}
+#endif
+
 int
 bwfm_pci_txcheck(struct bwfm_softc *bwfm)
 {
@@ -2627,15 +2673,26 @@ bwfm_pci_txcheck(struct bwfm_softc *bwfm)
 	/* If we are transitioning, we cannot send. */
 	for (i = 0; i < sc->sc_max_flowrings; i++) {
 		ring = &sc->sc_flowrings[i];
-		if (ring->status == RING_OPENING)
+		if (ring->status == RING_OPENING) {
+#ifdef __HAIKU__
+			bwfm_pci_tx_blocked(sc, "a flowring is opening");
+#endif
 			return ENOBUFS;
+		}
 	}
 
 	if (bwfm_pci_pktid_avail(sc, &sc->sc_tx_pkts)) {
 		sc->sc_tx_pkts_full = 1;
+#ifdef __HAIKU__
+		bwfm_pci_tx_blocked(sc, "all packet IDs in use");
+#endif
 		return ENOBUFS;
 	}
 
+#ifdef __HAIKU__
+	sc->sc_tx_blocked_since = 0;
+	sc->sc_tx_blocked_logged = 0;
+#endif
 	return 0;
 }
 

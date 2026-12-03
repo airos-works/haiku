@@ -190,6 +190,23 @@ int	 bwfm_newstate(struct ieee80211com *, enum ieee80211_state, int);
 void	 bwfm_set_key_cb(struct bwfm_softc *, void *);
 void	 bwfm_delete_key_cb(struct bwfm_softc *, void *);
 void	 bwfm_rx_event_cb(struct bwfm_softc *, struct mbuf *);
+#ifdef __HAIKU__
+void	 bwfm_join_timeout_cb(struct bwfm_softc *, void *);
+
+/*
+ * Seconds from the start of a join (AUTH) until the port is valid, the
+ * handshake included. The firmware joins by itself; net80211's management
+ * timer, which gives up a join that gets no answer, is not armed for it,
+ * and a join that failed without an AUTH or ASSOC event stayed in AUTH
+ * until the interface was reset (airos-works/haiku#285).
+ */
+#define BWFM_JOIN_TIMEOUT	10
+
+/* glue.c: lab switches that make a join or a key fail */
+int	 bwfm_haiku_test_switch(const char *, int *);
+static int bwfm_test_stalled_joins;
+static int bwfm_test_dropped_keys;
+#endif
 
 struct mbuf *bwfm_newbuf(void);
 #ifndef IEEE80211_STA_ONLY
@@ -503,8 +520,21 @@ bwfm_start(struct ifnet *ifp)
 
 	if (!(ifp->if_flags & IFF_RUNNING))
 		return;
-	if (ifq_is_oactive(&ifp->if_snd))
+	if (ifq_is_oactive(&ifp->if_snd)) {
+#ifdef __HAIKU__
+		/*
+		 * Blocked until the bus restarts the queue. Ask it again: a
+		 * restart that never comes would keep the interface from
+		 * sending for good, and the bus says how long it has been
+		 * (airos-works/haiku#285).
+		 */
+		if (sc->sc_bus_ops->bs_txcheck(sc))
+			return;
+		ifq_clr_oactive(&ifp->if_snd);
+#else
 		return;
+#endif
+	}
 	if (ifq_empty(&ifp->if_snd))
 		return;
 
@@ -607,6 +637,10 @@ bwfm_init(struct ifnet *ifp)
 	switch (ic->ic_opmode) {
 	case IEEE80211_M_STA:
 		BWFM_EVENT(BWFM_E_IF);
+#ifdef __HAIKU__
+		/* the end of the firmware's join, also of one that failed */
+		BWFM_EVENT(BWFM_E_SET_SSID);
+#endif
 		BWFM_EVENT(BWFM_E_LINK);
 		BWFM_EVENT(BWFM_E_AUTH);
 		BWFM_EVENT(BWFM_E_ASSOC);
@@ -790,6 +824,15 @@ bwfm_watchdog(struct ifnet *ifp)
 
 	ifp->if_timer = 0;
 
+#ifdef __HAIKU__
+	if (sc->sc_join_timer > 0) {
+		/* in the task, which may wait for the firmware */
+		if (--sc->sc_join_timer == 0)
+			bwfm_do_async(sc, bwfm_join_timeout_cb, NULL, 0);
+		else
+			ifp->if_timer = 1;
+	}
+#endif
 	if (sc->sc_tx_timer > 0) {
 		if (--sc->sc_tx_timer == 0) {
 			printf("%s: device timeout\n", DEVNAME(sc));
@@ -2186,6 +2229,15 @@ bwfm_connect(struct bwfm_softc *sc)
 	bwfm_fwvar_var_set_int(sc, "auth", BWFM_AUTH_OPEN);
 	bwfm_fwvar_var_set_int(sc, "mfp", BWFM_MFP_NONE);
 
+#ifdef __HAIKU__
+	if (bwfm_haiku_test_switch("test_stall_join",
+	    &bwfm_test_stalled_joins)) {
+		printf("%s: test: the firmware is not asked to join\n",
+		    DEVNAME(sc));
+		return;
+	}
+#endif
+
 	if (ic->ic_des_esslen && ic->ic_des_esslen <= BWFM_MAX_SSID_LEN) {
 		/* net80211 has just selected this BSS from a scan. Do not make
 		 * the firmware scan every channel again before associating. */
@@ -2826,23 +2878,65 @@ bwfm_rx_event_cb(struct bwfm_softc *sc, struct mbuf *m)
 		free(res, M_TEMP, reslen);
 		break;
 		}
+#ifdef __HAIKU__
+	case BWFM_E_SET_SSID:
+		/*
+		 * The firmware's join ended. A failed one may send no AUTH or
+		 * ASSOC event at all.
+		 */
+		if (ntohl(e->msg.status) != BWFM_E_STATUS_SUCCESS &&
+		    (ic->ic_state == IEEE80211_S_AUTH ||
+		    ic->ic_state == IEEE80211_S_ASSOC)) {
+			printf("%s: join failed in %s (status %u, reason %u), "
+			    "scanning again\n", DEVNAME(sc),
+			    ieee80211_state_name[ic->ic_state],
+			    ntohl(e->msg.status), ntohl(e->msg.reason));
+			ieee80211_begin_scan(ifp);
+		}
+		break;
+#endif
 	case BWFM_E_AUTH:
+#ifdef __HAIKU__
+		printf("%s: authentication event in %s (status %u, reason %u)"
+		    "\n", DEVNAME(sc), ieee80211_state_name[ic->ic_state],
+		    ntohl(e->msg.status), ntohl(e->msg.reason));
+#endif
 		if (ntohl(e->msg.status) != BWFM_E_STATUS_SUCCESS &&
 		    ic->ic_state == IEEE80211_S_AUTH)
 			ieee80211_begin_scan(ifp);
 		break;
 	case BWFM_E_ASSOC:
+#ifdef __HAIKU__
+		printf("%s: association event in %s (status %u, reason %u)\n",
+		    DEVNAME(sc), ieee80211_state_name[ic->ic_state],
+		    ntohl(e->msg.status), ntohl(e->msg.reason));
+#endif
 		if (ntohl(e->msg.status) != BWFM_E_STATUS_SUCCESS &&
 		    ic->ic_state == IEEE80211_S_ASSOC)
 			ieee80211_begin_scan(ifp);
 		break;
 	case BWFM_E_DEAUTH:
 	case BWFM_E_DISASSOC:
+#ifdef __HAIKU__
+		/* (after a join; those of bwfm_stop() are expected) */
+		if (ic->ic_state > IEEE80211_S_SCAN)
+			printf("%s: %s in %s (status %u, reason %u)\n",
+			    DEVNAME(sc), ntohl(e->msg.event_type) == BWFM_E_DEAUTH
+				? "deauthenticated" : "disassociated",
+			    ieee80211_state_name[ic->ic_state],
+			    ntohl(e->msg.status), ntohl(e->msg.reason));
+#endif
 		if (ic->ic_state > IEEE80211_S_SCAN)
 			ieee80211_begin_scan(ifp);
 		break;
 	case BWFM_E_LINK:
 		/* Link status has changed */
+#ifdef __HAIKU__
+		if (ic->ic_state > IEEE80211_S_SCAN)
+			printf("%s: link lost in %s (status %u, reason %u)\n",
+			    DEVNAME(sc), ieee80211_state_name[ic->ic_state],
+			    ntohl(e->msg.status), ntohl(e->msg.reason));
+#endif
 		if (ic->ic_state > IEEE80211_S_SCAN)
 			ieee80211_begin_scan(ifp);
 		break;
@@ -2998,6 +3092,15 @@ bwfm_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
 	struct bwfm_softc *sc = ic->ic_softc;
 	struct bwfm_cmd_key cmd;
 
+#ifdef __HAIKU__
+	if ((k->k_flags & IEEE80211_KEY_GROUP) == 0 &&
+	    bwfm_haiku_test_switch("test_drop_pairwise_key",
+	    &bwfm_test_dropped_keys)) {
+		printf("%s: test: the pairwise key is not given to the "
+		    "firmware\n", DEVNAME(sc));
+		return 0;
+	}
+#endif
 	cmd.ni = ni;
 	cmd.k = k;
 	bwfm_do_async(sc, bwfm_set_key_cb, &cmd, sizeof(cmd));
@@ -3070,6 +3173,9 @@ bwfm_set_key_cb(struct bwfm_softc *sc, void *arg)
 		    ether_sprintf(cmd->ni->ni_macaddr)));
 		cmd->ni->ni_port_valid = 1;
 		ieee80211_set_link_state(ic, LINK_STATE_UP);
+#ifdef __HAIKU__
+		sc->sc_join_timer = 0;
+#endif
 	}
 }
 
@@ -3107,6 +3213,10 @@ bwfm_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 
 	s = splnet();
 
+#ifdef __HAIKU__
+	if (nstate == IEEE80211_S_INIT || nstate == IEEE80211_S_SCAN)
+		sc->sc_join_timer = 0;
+#endif
 	switch (nstate) {
 	case IEEE80211_S_INIT:
 		if (ic->ic_state == IEEE80211_S_SCAN)
@@ -3142,6 +3252,10 @@ bwfm_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 		return 0;
 	case IEEE80211_S_AUTH:
 		ic->ic_bss->ni_rsn_supp_state = RSNA_SUPP_INITIALIZE;
+#ifdef __HAIKU__
+		sc->sc_join_timer = BWFM_JOIN_TIMEOUT;
+		ifp->if_timer = 1;
+#endif
 		bwfm_connect(sc);
 		if (ifp->if_flags & IFF_DEBUG)
 			printf("%s: %s -> %s\n", DEVNAME(sc),
@@ -3162,9 +3276,38 @@ bwfm_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 		break;
 	}
 	sc->sc_newstate(ic, nstate, arg);
+#ifdef __HAIKU__
+	/* without a handshake, the link is up now */
+	if (nstate == IEEE80211_S_RUN && !(ic->ic_flags & IEEE80211_F_RSNON))
+		sc->sc_join_timer = 0;
+#endif
 	splx(s);
 	return 0;
 }
+
+#ifdef __HAIKU__
+void
+bwfm_join_timeout_cb(struct bwfm_softc *sc, void *arg)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+
+	if (!(ifp->if_flags & IFF_RUNNING))
+		return;
+	if (ic->ic_state != IEEE80211_S_AUTH &&
+	    ic->ic_state != IEEE80211_S_ASSOC &&
+	    (ic->ic_state != IEEE80211_S_RUN ||
+	    ifp->if_link_state == LINK_STATE_UP))
+		return;
+
+	printf("%s: join of %s not done after %d s, in %s (handshake state "
+	    "%d, %d key tasks): scanning again\n", DEVNAME(sc),
+	    ether_sprintf(ic->ic_bss->ni_macaddr), BWFM_JOIN_TIMEOUT,
+	    ieee80211_state_name[ic->ic_state],
+	    ic->ic_bss->ni_rsn_supp_state, sc->sc_key_tasks);
+	ieee80211_begin_scan(ifp);
+}
+#endif
 
 int
 bwfm_nvram_convert(int node, u_char **bufp, size_t *sizep, size_t *newlenp)
