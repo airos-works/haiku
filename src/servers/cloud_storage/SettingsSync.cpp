@@ -1439,8 +1439,9 @@ SettingsSync::_Snapshot(const SyncItemDefinition& item, ItemState* state,
 			return status;
 	} else {
 		BString fingerprint = SyncFingerprint(item);
-		bool exportDue = !item.exporter
-			|| system_time() - state->lastExport > kExportInterval
+		// A running application changes its files all along (Summit's
+		// history): they are read again every few minutes, and as it quits.
+		bool exportDue = system_time() - state->lastExport > kExportInterval
 			|| !_IsRunning(item);
 		if (!force && !state->localHash.IsEmpty()
 			&& (fingerprint == state->fingerprint || !exportDue)) {
@@ -1466,8 +1467,10 @@ SettingsSync::_Snapshot(const SyncItemDefinition& item, ItemState* state,
 			RemoveTree(directory.Path());
 			state->lastExport = system_time();
 			_present = BundleFileCount(_bundle) > 0;
-		} else
+		} else {
 			status = BuildFileBundle(item, _bundle, _present, _error);
+			state->lastExport = system_time();
+		}
 		if (status != B_OK)
 			return status;
 		BAutolock _(fLock);
