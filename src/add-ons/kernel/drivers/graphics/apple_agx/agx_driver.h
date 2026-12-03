@@ -13,6 +13,7 @@
 #include "agx_memory.h"
 
 #include <condition_variable.h>
+#include <util/AVLTree.h>
 
 #include <graphics/apple_agx/apple_agx.h>
 #include <graphics/apple_agx/asahi_drm.h>
@@ -299,6 +300,7 @@ struct AgxFence {
 */
 struct AgxBo {
 	int32		refs;
+	uint32		bound;			// its mappings in user VMs
 	AgxMemory*	memory;			// NULL: the frame buffer
 	phys_addr_t	physical;		// the frame buffer's
 	uint64		size;
@@ -319,7 +321,7 @@ struct AgxTimestampObject {
 
 //!	A range of a user VM bound to (part of) a buffer.
 struct AgxMapping {
-	AgxMapping*	next;
+	AVLTreeNode	tree_node;
 	uint64		gpu;
 	uint64		size;
 	AgxBo*		bo;
@@ -328,12 +330,33 @@ struct AgxMapping {
 	bool		single_page;	// the page at offset, repeated
 };
 
+/*!	A user VM's mappings by address: they never overlap, so a bind finds the
+	ones its range cuts in O(log n). (A list made every bind walk all of
+	them: honeykrisp's sparse buffers are thousands of mappings, a scratch
+	page over everything not bound, split by every bound block.)
+*/
+struct AgxMappingTreeDefinition {
+	typedef uint64		Key;
+	typedef AgxMapping	Value;
+
+	AVLTreeNode* GetAVLTreeNode(Value* value) const
+		{ return &value->tree_node; }
+	Value* GetValue(AVLTreeNode* node) const
+		{ return (Value*)((uint8*)node - offsetof(AgxMapping, tree_node)); }
+	int Compare(const Key& a, const Value* b) const
+		{ return a < b->gpu ? -1 : (a > b->gpu ? 1 : 0); }
+	int Compare(const Value* a, const Value* b) const
+		{ return Compare(a->gpu, b); }
+};
+
+typedef AVLTree<AgxMappingTreeDefinition> AgxMappingTree;
+
 struct AgxUserVm {
 	AgxVm		vm;
 	uint32		id;
 	uint64		kernel_start;
 	uint64		kernel_end;
-	AgxMapping*	mappings;
+	AgxMappingTree mappings;
 	int32		queues;			// queues on it
 	bool		destroyed;		// its handle is gone
 };
@@ -750,6 +773,8 @@ private:
 			uint32				fJobsInFlight;
 			uint32				fTvbGrows;
 			uint32				fTimestampsWritten;
+			uint64				fBindOps;		// VM_BIND's binds and unbinds
+			bigtime_t			fBindTime;
 			uint32				fRetiredSinceFlush;
 			struct {
 				uint32			vm_slot;
