@@ -62,6 +62,15 @@ folder change (five seconds after the last change), how often to look for
 changes in the cloud (1 minute to 1 hour, or only on **Sync now**), start at
 login, notifications, and upload and download limits.
 
+## Settings Sync
+
+**Settings Sync**, below the accounts, keeps the accounts and settings of
+applications (Mail, airCal, Summit with its extensions, Telegram, MSGA, Amp,
+Proton VPN, network shares) the same on every computer that turns it on with
+the same account and passphrase. They are kept encrypted in the hidden folder
+`.airos-settings-sync` of the account, which the account's own sync leaves
+alone. [SETTINGS-SYNC.md](SETTINGS-SYNC.md) describes it.
+
 ## What it will not do to your files
 
 - **A first sync, and every sync after the folder, the direction or the
@@ -134,6 +143,7 @@ Everything is in `~/config/settings/CloudStorage` (mode 0700):
 | `filters-<account>.txt` | The folders an account leaves out, as rclone filter rules, with temporary files of other systems (`.DS_Store`, `~$*`, ...). |
 | `bisync/` | rclone's record of each folder pair after its last sync. |
 | `activity` | What the syncs did (the last 500 entries). |
+| `settings-sync/` | Settings Sync's state, waiting settings and backups ([SETTINGS-SYNC.md](SETTINGS-SYNC.md#files)). |
 | `rclone.log` | rclone's log (2 MiB, one old file kept). |
 | `rcd.team` | The team of the running rclone, so a later server can end one that was left behind. |
 | `window` | The panel's position. |

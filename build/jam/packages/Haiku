@@ -462,6 +462,11 @@ SEARCH on <terminal>airos-terminal.sh
 	= [ FDirName $(HAIKU_TOP) src apps terminal shell-integration ] ;
 AddFilesToPackage data profile.d : <terminal>airos-terminal.sh ;
 
+# what settings sync carries for applications (cloud_storage_server)
+local settingsSyncItems = [ Glob $(HAIKU_TOP)/data/system/data/settings_sync
+	: "*.json" ] ;
+AddFilesToPackage data settings_sync : $(settingsSyncItems) ;
+
 # boot module links
 AddBootModuleSymlinksToPackage
 	acpi@x86,x86_64,arm64

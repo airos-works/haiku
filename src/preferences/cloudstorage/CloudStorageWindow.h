@@ -9,6 +9,7 @@
 #include <Message.h>
 #include <Messenger.h>
 #include <String.h>
+#include <StringList.h>
 #include <Window.h>
 
 #include <MobileSettingsView.h>
@@ -21,11 +22,13 @@ class BCardLayout;
 class BCheckBox;
 class BFilePanel;
 class BGroupLayout;
+class BListView;
 class BMenuField;
 class BMessageRunner;
 class BPopUpMenu;
 class BStringView;
 class BTextView;
+class SettingsSyncView;
 class SignInWindow;
 
 
@@ -43,6 +46,9 @@ private:
 	friend class CloudAccountPage;
 	friend class CloudNamePage;
 	friend class CloudRootPage;
+	friend class CloudSyncPage;
+	friend class CloudSyncOnPage;
+	friend class CloudDeviceNamePage;
 
 			// CloudStorageMobile.cpp
 			MobilePage*			_MakeMobilePage(const BMessage& key);
@@ -60,6 +66,7 @@ private:
 			void				_Connect();
 			void				_StateChanged(BMessage* state);
 			void				_UpdateSelection();
+			void				_AskAboutSettings(const BMessage& state);
 			void				_UpdateSettings(const BMessage& settings);
 			bool				_FindAccount(const char* id,
 									BMessage& account) const;
@@ -79,6 +86,12 @@ private:
 			BButton*			fRemove;
 			BCardLayout*		fCards;
 			AccountView*		fAccountView;
+			BListView*			fSyncList;
+			SettingsSyncView*	fSyncView;
+			// accounts that were ready, and whether the window has had a
+			// state: one added later may bring settings of other computers
+			BStringList			fReadyAccounts;
+			bool				fHaveState;
 			BStringView*		fEmptyTitle;
 			BTextView*			fEmptyText;
 			BButton*			fEmptyAdd;

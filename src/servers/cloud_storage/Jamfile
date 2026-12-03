@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src servers cloud_storage ;
 
-UsePrivateHeaders shared storage ;
+UsePrivateHeaders mount shared storage ;
 SubDirC++Flags -std=c++17 ;
 
 Application cloud_storage_server :
@@ -8,6 +8,8 @@ Application cloud_storage_server :
 	Json.cpp
 	Providers.cpp
 	Rclone.cpp
+	SettingsSync.cpp
+	SyncItems.cpp
 	: be shared network localestub [ TargetLibstdc++ ]
 	: cloud_storage_server.rdef
 ;
@@ -16,4 +18,5 @@ DoCatalogs cloud_storage_server :
 	x-vnd.Haiku-cloud_storage_server
 	:
 	CloudStorageServer.cpp
+	SettingsSync.cpp
 ;

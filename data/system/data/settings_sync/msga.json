@@ -1,0 +1,16 @@
+{
+	"id": "msga",
+	"name": "MSGA",
+	"description": "The Slack workspaces you are signed in to, and MSGA's settings",
+	"signature": "application/x-vnd.airos-msga",
+	"files": [
+		"msga/msga.conf",
+		"msga/MSGA/workspaces.json",
+		"msga/MSGA/workspaces.json.active",
+		"msga/MSGA/settings.json"
+	],
+	"keys": [
+		{ "keyring": "", "identifier": "msga/*", "secondary": "msga" }
+	],
+	"present": [ "msga/MSGA/workspaces.json" ]
+}

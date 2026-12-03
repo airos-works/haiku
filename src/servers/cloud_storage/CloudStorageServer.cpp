@@ -27,6 +27,7 @@
 
 #include "Json.h"
 #include "Providers.h"
+#include "SettingsSync.h"
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -422,7 +423,9 @@ CloudStorageServer::CloudStorageServer()
 	fDownloadLimit(0),
 	fTicker(NULL),
 	fChanged(false),
-	fCleanupTime(0)
+	fCleanupTime(0),
+	fSettingsSync(NULL),
+	fSettingsSyncLaunch(false)
 {
 }
 
@@ -452,6 +455,13 @@ CloudStorageServer::ReadyToRun()
 	_LoadActivity();
 	fSavedSerial = fSerial;
 
+	fSettingsSync = new SettingsSync(fRclone, settings);
+	AddHandler(fSettingsSync);
+	fSettingsSync->SetInterval(fInterval);
+	_Changed();
+	fSettingsSync->Start();
+	fSettingsSyncLaunch = fSettingsSync->IsEnabled();
+
 	BString binary;
 	if (!Rclone::FindBinary(binary)) {
 		fEngine = kCloudEngineMissing;
@@ -477,6 +487,12 @@ CloudStorageServer::QuitRequested()
 	}
 	_SaveSettings();
 	_SaveActivity();
+	if (fSettingsSync != NULL) {
+		fSettingsSync->Stop();
+		RemoveHandler(fSettingsSync);
+		delete fSettingsSync;
+		fSettingsSync = NULL;
+	}
 	fRclone.Stop();
 	// what the syncs of removed accounts wrote as they were stopped
 	for (int32 i = 0; i < fCleanup.CountStrings(); i++) {
@@ -505,6 +521,23 @@ CloudStorageServer::MessageReceived(BMessage* message)
 
 		case B_PATH_MONITOR:
 			_PathChanged(message);
+			break;
+
+		case kMsgSettingsSyncChanged:
+			if (fSettingsSync != NULL
+				&& fSettingsSync->IsEnabled() != fSettingsSyncLaunch) {
+				fSettingsSyncLaunch = fSettingsSync->IsEnabled();
+				_SaveSettings();
+			}
+			_Changed();
+			break;
+
+		case kCloudSetSettingsSync:
+		case kCloudSettingsSyncNow:
+		case kCloudSettingsSyncApply:
+		case kCloudSettingsSyncProbe:
+			if (fSettingsSync != NULL)
+				fSettingsSync->HandleRequest(DetachCurrentMessage());
 			break;
 
 		case kCloudGetState:
@@ -745,7 +778,8 @@ CloudStorageServer::_SaveSettings()
 	}
 	// What the launch_daemon looks at (data/launch/user): the server starts
 	// at login when there is something to sync and the user wants it to.
-	settings.AddBool("launch", fAutostart && kept > 0);
+	settings.AddBool("launch", (fAutostart && kept > 0)
+		|| (fSettingsSync != NULL && fSettingsSync->IsEnabled()));
 
 	// Written beside and renamed: a crash leaves the old settings.
 	BPath path(fSettingsPath);
@@ -868,6 +902,8 @@ CloudStorageServer::_EngineStarted(BMessage* message)
 		fEngine = kCloudEngineReady;
 		fEngineMessage = "";
 		_ApplyLimits();
+		if (fSettingsSync != NULL)
+			fSettingsSync->SetEngineReady(true);
 		for (int32 i = 0; i < fAccounts.CountItems(); i++) {
 			Account* account = fAccounts.ItemAt(i);
 			_Watch(account);
@@ -892,6 +928,9 @@ CloudStorageServer::_EngineExited(BMessage* message)
 	// An exit the server asked for (Stop) or of a daemon before this one
 	if (fRclone.IsRunning() || fEngine != kCloudEngineReady)
 		return;
+
+	if (fSettingsSync != NULL)
+		fSettingsSync->SetEngineReady(false);
 
 	// Whatever ran is gone with it.
 	while (!fJobs.IsEmpty()) {
@@ -1640,8 +1679,11 @@ void
 CloudStorageServer::_SetSettings(BMessage* message)
 {
 	int32 interval;
-	if (message->FindInt32("interval", &interval) == B_OK && interval >= 0)
+	if (message->FindInt32("interval", &interval) == B_OK && interval >= 0) {
 		fInterval = interval;
+		if (fSettingsSync != NULL)
+			fSettingsSync->SetInterval(interval);
+	}
 	bool flag;
 	if (message->FindBool("watch", &flag) == B_OK && flag != fWatch) {
 		fWatch = flag;
@@ -2108,7 +2150,10 @@ CloudStorageServer::_JobFinished(Job* job, bool success, const BString& error,
 				for (int32 i = 0; i < count; i++) {
 					BMessage item;
 					if (JsonItemAt(output, "list", i, item)
-						&& JsonBool(item, "IsDir", true)) {
+						&& JsonBool(item, "IsDir", true)
+						&& !(job->request->GetString("path", "")[0] == '\0'
+							&& JsonString(item, "Name")
+								== SettingsSync::FolderName())) {
 						folders.Add(JsonString(item, "Name"));
 					}
 				}
@@ -2274,6 +2319,8 @@ CloudStorageServer::_WriteFilters(const Account* account, BString& _path) const
 	rules << account->id << "; changes are lost.\n";
 	for (int i = 0; kAlwaysExcluded[i] != NULL; i++)
 		rules << "- " << kAlwaysExcluded[i] << "\n";
+	// settings sync's folder, which is encrypted and not the user's files
+	rules << "- /" << SettingsSync::FolderName() << "/**\n";
 	for (int32 i = 0; i < account->excluded.CountStrings(); i++) {
 		rules << "- " << filter_escape(account->excluded.StringAt(i))
 			<< "/**\n";
@@ -2818,6 +2865,8 @@ CloudStorageServer::_FillState(BMessage& state) const
 		_FillAccount(fAccounts.ItemAt(i), account);
 		state.AddMessage("account", &account);
 	}
+	if (fSettingsSync != NULL)
+		fSettingsSync->FillState(state);
 }
 
 
@@ -2832,6 +2881,20 @@ void
 CloudStorageServer::_Broadcast()
 {
 	fChanged = false;
+	if (fSettingsSync != NULL) {
+		// which accounts there are, signed in
+		BMessage accounts;
+		for (int32 i = 0; i < fAccounts.CountItems(); i++) {
+			const Account* account = fAccounts.ItemAt(i);
+			if (account->isNew && account->state == kCloudStateSigningIn)
+				continue;
+			BMessage entry;
+			entry.AddString("id", account->id);
+			entry.AddString("name", account->name);
+			accounts.AddMessage("account", &entry);
+		}
+		fSettingsSync->SetAccounts(accounts);
+	}
 	BMessage state(kCloudStateChanged);
 	_FillState(state);
 	if (!fEventID.IsEmpty()) {
