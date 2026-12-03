@@ -344,6 +344,9 @@ SettingsSync::HandleRequest(BMessage* message)
 				message->SendReply(&reply);
 				delete message;
 				_Changed();
+				// a sync soon for an item turned on, or the new name
+				if (fNextRemote == 0)
+					release_sem(fWake);
 				return;
 			}
 			break;
