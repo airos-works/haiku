@@ -119,6 +119,7 @@ class HttpBodyDecompression : public HttpBodyParser
 {
 public:
 								HttpBodyDecompression(std::unique_ptr<HttpBodyParser> bodyParser);
+	virtual						~HttpBodyDecompression() override;
 	virtual	BodyParseResult		ParseBody(HttpBuffer& buffer, HttpTransferFunction writeToBody,
 									bool readEnd) override;
 
