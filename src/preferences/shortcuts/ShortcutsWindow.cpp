@@ -33,6 +33,7 @@
 #include <MenuBar.h>
 #include <MenuItem.h>
 #include <MessageFilter.h>
+#include <MobileKit.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <Screen.h>
@@ -112,7 +113,8 @@ ShortcutsWindow::ShortcutsWindow()
 	fOpenPanel(NULL),
 	fSelectPanel(NULL),
 	fKeySetModified(false),
-	fLastOpenWasAppend(false)
+	fLastOpenWasAppend(false),
+	fNavigator(NULL)
 {
 	ShortcutsSpec::InitializeMetaMaps();
 
@@ -251,6 +253,10 @@ ShortcutsWindow::ShortcutsWindow()
 				.End()
 			.End()
 		.End();
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 
 	Show();
 }
@@ -410,7 +416,7 @@ ShortcutsWindow::_SaveWindowSettings(BEntry& saveEntry)
 		return;
 
 	BMessage saveMsg;
-	saveMsg.AddRect("window frame", Frame());
+	saveMsg.AddRect("window frame", fMobileMode.DesktopFrame(this));
 
 	BMessage columnsState;
 	fColumnListView->SaveState(&columnsState);
@@ -478,7 +484,29 @@ ShortcutsWindow::_AddNewSpec(const char* defaultCommand, uint32 keyCode)
 void
 ShortcutsWindow::MessageReceived(BMessage* message)
 {
+	// the touch layout shows what the message changed: a key set loaded,
+	// a shortcut removed or added, a command chosen
+	if (fNavigator != NULL && fMobileMode.IsMobile()) {
+		switch (message->what) {
+			case B_REFS_RECEIVED:
+			case B_SIMPLE_DATA:
+			case ADD_HOTKEY_ITEM:
+			case REMOVE_HOTKEY_ITEM:
+			case SELECT_APPLICATION:
+			case HOTKEY_ITEM_MODIFIED:
+				fNavigator->RebuildSoon();
+				break;
+			default:
+				fNavigator->RefreshSoon();
+				break;
+		}
+	}
+
 	switch (message->what) {
+		case BMobileKit::B_MOBILE_VIEW_CHANGED:
+			_SetMobileView(message->GetBool("mobile", false));
+			break;
+
 		case OPEN_KEYSET:
 		case APPEND_KEYSET:
 			fLastOpenWasAppend = (message->what == APPEND_KEYSET);
@@ -779,6 +807,20 @@ ShortcutsWindow::Quit()
 void
 ShortcutsWindow::DispatchMessage(BMessage* message, BHandler* handler)
 {
+	if (fMobileMode.IsMobile()) {
+		// the keys and the clipboard are the touch layout's text field's:
+		// the list that takes them here is hidden
+		switch (message->what) {
+			case B_KEY_DOWN:
+			case B_UNMAPPED_KEY_DOWN:
+			case B_COPY:
+			case B_CUT:
+			case B_PASTE:
+				BWindow::DispatchMessage(message, handler);
+				return;
+		}
+	}
+
 	switch (message->what) {
 		case B_SIMPLE_DATA:
 			MessageReceived(message);

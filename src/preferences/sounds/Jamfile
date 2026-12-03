@@ -1,10 +1,11 @@
 SubDir HAIKU_TOP src preferences sounds ;
 
-UsePrivateHeaders interface ;
+UsePrivateHeaders interface shared ;
 
 Application Sounds :
 	HApp.cpp
 	HWindow.cpp
+	HWindowMobile.cpp
 	HEventList.cpp
 	SoundFilePanel.cpp
 	: be libcolumnlistview.a game localestub tracker libmedia.so
@@ -17,6 +18,7 @@ DoCatalogs Sounds :
 	:
 	HApp.cpp
 	HWindow.cpp
+	HWindowMobile.cpp
 	HEventList.cpp
 	SoundFilePanel.cpp
 	: en.catalog

@@ -29,6 +29,9 @@ class TTZDisplay;
 
 class TimeZoneView : public BGroupView {
 public:
+	// the touch layout mirrors the controls
+	friend class TTimeWindow;
+
 								TimeZoneView(const char* name);
 	virtual						~TimeZoneView();
 

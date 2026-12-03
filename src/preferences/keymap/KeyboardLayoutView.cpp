@@ -117,6 +117,13 @@ KeyboardLayoutView::SetKeyboardLayout(KeyboardLayout* layout)
 
 
 void
+KeyboardLayoutView::SetEditable(bool editable)
+{
+	fEditable = editable;
+}
+
+
+void
 KeyboardLayoutView::SetKeymap(Keymap* keymap)
 {
 	fKeymap = keymap;

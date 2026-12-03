@@ -138,3 +138,5 @@ resource app_version {
 
 resource app_flags B_SINGLE_LAUNCH;
 
+resource(1, "Mobile Kit") #'MOBV' $"01";
+

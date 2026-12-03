@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src preferences shortcuts ;
 
-UsePrivateHeaders interface ;
+UsePrivateHeaders interface shared ;
 UseHeaders [ FDirName $(HAIKU_TOP) src add-ons input_server filters shortcut_catcher ] ;
 
 Application Shortcuts :
@@ -8,6 +8,7 @@ Application Shortcuts :
 	MetaKeyStateMap.cpp
 	ShortcutsApp.cpp
 	ShortcutsWindow.cpp
+	ShortcutsWindowMobile.cpp
 	ShortcutsSpec.cpp
 	PopUpColumn.cpp
 	EditWindow.cpp
@@ -22,6 +23,7 @@ DoCatalogs Shortcuts :
 	:
 	ShortcutsApp.cpp
 	ShortcutsWindow.cpp
+	ShortcutsWindowMobile.cpp
 	ShortcutsSpec.cpp
 ;
 

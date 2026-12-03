@@ -20,6 +20,8 @@ resource app_version {
 
 resource app_flags B_SINGLE_LAUNCH;
 
+resource(1, "Mobile Kit") #'MOBV' $"01";
+
 resource file_types message {
 	"types" = "application/x-vnd.Be-kmap"
 };

@@ -73,6 +73,9 @@ private:
 
 class NetworkTimeView : public BGroupView {
 public:
+	// the touch layout mirrors the controls
+	friend class TTimeWindow;
+
 							NetworkTimeView(const char* name);
 	virtual					~NetworkTimeView();
 

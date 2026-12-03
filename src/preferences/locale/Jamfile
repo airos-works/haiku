@@ -1,11 +1,12 @@
 SubDir HAIKU_TOP src preferences locale ;
 
-UsePrivateHeaders interface locale ;
+UsePrivateHeaders interface locale shared ;
 
 local sources =
 	LanguageListView.cpp
 	LocalePreflet.cpp
 	LocaleWindow.cpp
+	LocaleWindowMobile.cpp
 	FormatSettingsView.cpp
 ;
 

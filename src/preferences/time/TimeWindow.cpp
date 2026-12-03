@@ -16,6 +16,7 @@
 #include <LayoutBuilder.h>
 #include <LocaleRoster.h>
 #include <Message.h>
+#include <MobileKit.h>
 #include <Screen.h>
 #include <SeparatorView.h>
 #include <TabView.h>
@@ -35,12 +36,17 @@
 TTimeWindow::TTimeWindow()
 	:
 	BWindow(BRect(0, 0, 0, 0), B_TRANSLATE_SYSTEM_NAME("Time"), B_TITLED_WINDOW,
-		B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_AUTO_UPDATE_SIZE_LIMITS)
+		B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_AUTO_UPDATE_SIZE_LIMITS),
+	fNavigator(NULL)
 {
 	_InitWindow();
 	_AlignWindow();
 
 	AddShortcut('A', B_COMMAND_KEY, new BMessage(B_ABOUT_REQUESTED));
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 }
 
 
@@ -52,10 +58,12 @@ TTimeWindow::~TTimeWindow()
 bool
 TTimeWindow::QuitRequested()
 {
-	TimeSettings().SetLeftTop(Frame().LeftTop());
+	TimeSettings().SetLeftTop(fMobileMode.DesktopFrame(this).LeftTop());
 
 	fBaseView->StopWatchingAll(fTimeZoneView);
 	fBaseView->StopWatchingAll(fDateTimeView);
+	if (fNavigator != NULL)
+		fBaseView->StopWatchingAll(this);
 
 	be_app->PostMessage(B_QUIT_REQUESTED);
 
@@ -67,6 +75,15 @@ void
 TTimeWindow::MessageReceived(BMessage* message)
 {
 	switch(message->what) {
+		case BMobileKit::B_MOBILE_VIEW_CHANGED:
+			_SetMobileView(message->GetBool("mobile", false));
+			break;
+
+		case B_OBSERVER_NOTICE_CHANGE:
+			if (fNavigator != NULL && fMobileMode.IsMobile())
+				fNavigator->Tick();
+			break;
+
 		case H_USER_CHANGE:
 			fBaseView->ChangeTime(message);
 			// To make sure no old time message is in the queue

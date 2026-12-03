@@ -6,7 +6,7 @@ if ! [ FIsBuildFeatureEnabled fluidlite ] {
 	return ;
 }
 
-UsePrivateHeaders app media midi shared ;
+UsePrivateHeaders app interface media midi shared ;
 
 Application Media :
 	Cards.cpp
@@ -15,6 +15,7 @@ Application Media :
 	Media.cpp
 	MediaModel.cpp
 	MediaWindow.cpp
+	MediaWindowMobile.cpp
 	Pages.cpp
 	ParameterForm.cpp
 	Sidebar.cpp
@@ -27,6 +28,7 @@ DoCatalogs Media
 	: LiveViews.cpp
 	  MediaModel.cpp
 	  MediaWindow.cpp
+	  MediaWindowMobile.cpp
 	  Pages.cpp
 	  ParameterForm.cpp
 ;

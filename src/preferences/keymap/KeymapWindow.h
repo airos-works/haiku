@@ -20,6 +20,8 @@
 
 #include "Keymap.h"
 
+#include <MobileSettingsPanel.h>
+
 
 class BMenu;
 class BMenuBar;
@@ -27,6 +29,10 @@ class BMenuField;
 class BTextControl;
 class KeyboardLayoutView;
 class KeymapListItem;
+
+
+static const uint32 kMsgMenuFileOpen = 'mMFO';
+static const uint32 kMsgMenuFileSaveAs = 'mMFA';
 
 
 class KeymapWindow : public BWindow {
@@ -72,6 +78,14 @@ protected:
 			status_t			_SaveSettings();
 			BPath				_GetMarkedKeyboardLayoutPath(BMenu* menu);
 
+			// touch layout (KeymapWindowMobile.cpp)
+			void				_SetMobileView(bool mobile);
+			BString				_MobileKeymapName();
+			MobileSettings::FormPage* _MobileRoot();
+			MobileSettings::FormPage* _MobileKeymapPage();
+			MobileSettings::FormPage* _MobileDeadKeysPage();
+			MobileSettings::FormPage* _MobileModifiersPage();
+
 private:
 			BListView*			fSystemListView;
 			BListView*			fUserListView;
@@ -95,6 +109,10 @@ private:
 
 			BFilePanel*			fOpenPanel;
 			BFilePanel*			fSavePanel;
+
+			MobileSettings::WindowMode fMobileMode;
+			MobileSettings::Navigator* fNavigator;
+			BString				fMobileSample;
 };
 
 #endif	// KEYMAP_WINDOW_H

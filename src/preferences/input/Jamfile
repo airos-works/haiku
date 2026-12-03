@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src preferences input ;
 
-UsePrivateHeaders input ;
+UsePrivateHeaders input interface shared ;
 
 Application Input :
 	Input.cpp
@@ -11,6 +11,7 @@ Application Input :
 	InputTouchpadPref.cpp
 	InputTouchpadPrefView.cpp
 	InputWindow.cpp
+	InputWindowMobile.cpp
 	KeyboardSettings.cpp
 	KeyboardView.cpp
 	MouseView.cpp
@@ -29,6 +30,7 @@ DoCatalogs Input :
 	InputTouchpadPref.cpp
 	InputTouchpadPrefView.cpp
 	InputWindow.cpp
+	InputWindowMobile.cpp
 	KeyboardSettings.cpp
 	KeyboardView.cpp
 	MouseView.cpp

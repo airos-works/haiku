@@ -88,6 +88,7 @@ private:
 
 class TouchpadPrefView : public BGroupView {
 public:
+	friend class InputWindow;
 							TouchpadPrefView(BInputDevice* dev);
 	virtual					~TouchpadPrefView();
 	virtual	void			MessageReceived(BMessage* message);

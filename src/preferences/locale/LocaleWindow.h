@@ -9,8 +9,11 @@
 #include <Message.h>
 #include <Window.h>
 
+#include <MobileSettingsPanel.h>
+
 
 static const uint32 kMsgRevert = 'revt';
+static const uint32 kMsgMobileLanguage = 'mLla';
 
 
 class BButton;
@@ -47,6 +50,16 @@ private:
 									int32 atIndex = -1);
 			void				_Defaults();
 
+			// touch layout (LocaleWindowMobile.cpp)
+			void				_SetMobileView(bool mobile);
+			MobileSettings::FormPage* _MobileRoot();
+			MobileSettings::FormPage* _MobileLanguagesPage();
+			MobileSettings::FormPage* _MobileAddLanguagePage();
+			MobileSettings::FormPage* _MobileRegionPage();
+			MobileSettings::FormPage* _MobileFormatsPage();
+			void				_MobileLanguageAction(BMessage* message);
+
+
 			BButton*			fRevertButton;
 			LanguageListView*	fLanguageListView;
 			LanguageListView*	fPreferredListView;
@@ -55,6 +68,10 @@ private:
 			LanguageListItem*	fInitialConventionsItem;
 			LanguageListItem*	fDefaultConventionsItem;
 			BMessage			fInitialPreferredLanguages;
+
+			BButton*			fDefaultsButton;
+			MobileSettings::WindowMode fMobileMode;
+			MobileSettings::Navigator* fNavigator;
 };
 
 

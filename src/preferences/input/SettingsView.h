@@ -23,6 +23,7 @@ class MouseView;
 
 class SettingsView : public BBox {
 	public:
+		friend class InputWindow;
 								SettingsView(MouseSettings &settings);
 		virtual 				~SettingsView();
 

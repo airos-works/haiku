@@ -17,6 +17,7 @@ Application Keymap :
 	KeymapApplication.cpp
 	KeymapListItem.cpp
 	KeymapWindow.cpp
+	KeymapWindowMobile.cpp
 	ModifierKeysWindow.cpp
 	StatusMenuField.cpp
 
@@ -29,6 +30,7 @@ DoCatalogs Keymap :
 	:
 	KeyboardLayoutView.cpp
 	KeymapWindow.cpp
+	KeymapWindowMobile.cpp
 	ModifierKeysWindow.cpp
 	StatusMenuField.cpp
 ;

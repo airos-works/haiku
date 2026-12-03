@@ -14,6 +14,7 @@
 #include <Control.h>
 #include <ControlLook.h>
 #include <LayoutBuilder.h>
+#include <MobileKit.h>
 #include <ScrollView.h>
 
 #include <private/input/InputServerTypes.h>
@@ -36,7 +37,8 @@ InputWindow::InputWindow(BRect rect)
 	:
 	BWindow(rect, B_TRANSLATE_SYSTEM_NAME("Input"), B_TITLED_WINDOW,
 		B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_ASYNCHRONOUS_CONTROLS
-			| B_AUTO_UPDATE_SIZE_LIMITS | B_QUIT_ON_WINDOW_CLOSE)
+			| B_AUTO_UPDATE_SIZE_LIMITS | B_QUIT_ON_WINDOW_CLOSE),
+	fNavigator(NULL)
 {
 	fDeviceListView = new BListView(B_TRANSLATE("Device List"));
 	fDeviceListView->SetSelectionMessage(new BMessage(ITEM_SELECTED));
@@ -55,6 +57,12 @@ InputWindow::InputWindow(BRect rect)
 		.Add(fCardView, 3);
 
 	FindDevice();
+
+	// the shell keeps this frame for the desktop layout
+	CenterOnScreen();
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 }
 
 
@@ -62,6 +70,10 @@ void
 InputWindow::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case BMobileKit::B_MOBILE_VIEW_CHANGED:
+			_SetMobileView(message->GetBool("mobile", false));
+			break;
+
 		case ITEM_SELECTED:
 		{
 			int32 index = message->GetInt32("index", 0);
@@ -82,6 +94,9 @@ InputWindow::MessageReceived(BMessage* message)
 		{
 			PostMessage(
 				message, fCardView->CardLayout()->VisibleItem()->View());
+			// the touch layout shows the result
+			if (fNavigator != NULL)
+				fNavigator->RefreshSoon();
 			break;
 		}
 		case SCROLL_AREA_CHANGED:
@@ -94,6 +109,9 @@ InputWindow::MessageReceived(BMessage* message)
 		{
 			PostMessage(
 				message, fCardView->CardLayout()->VisibleItem()->View());
+			// the touch layout shows the result
+			if (fNavigator != NULL)
+				fNavigator->RefreshSoon();
 			break;
 		}
 		case kMsgSliderrepeatrate:
@@ -101,6 +119,9 @@ InputWindow::MessageReceived(BMessage* message)
 		{
 			PostMessage(
 				message, fCardView->CardLayout()->VisibleItem()->View());
+			// the touch layout shows the result
+			if (fNavigator != NULL)
+				fNavigator->RefreshSoon();
 			break;
 		}
 
@@ -128,6 +149,15 @@ InputWindow::MessageReceived(BMessage* message)
 				}
 			}
 
+			// the touch layout lists the devices again (a page of a removed
+			// one would show its deleted controls)
+			if (fNavigator != NULL) {
+				if (operation == B_INPUT_DEVICE_REMOVED)
+					fNavigator->Reset();
+				else
+					fNavigator->Rebuild();
+			}
+
 			break;
 		}
 
@@ -141,7 +171,8 @@ InputWindow::MessageReceived(BMessage* message)
 void
 InputWindow::Show()
 {
-	CenterOnScreen();
+	if (!fMobileMode.IsMobile())
+		CenterOnScreen();
 	BWindow::Show();
 	watch_input_devices(this, true);
 }

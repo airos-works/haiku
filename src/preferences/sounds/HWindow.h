@@ -18,8 +18,11 @@
 #include <FilePanel.h>
 #include <Window.h>
 
+#include <MobileSettingsPanel.h>
+
 
 class HEventList;
+class HEventRow;
 class HTypeList;
 
 
@@ -52,6 +55,12 @@ private:
 			void				_SetupMenuField();
 			void				_UpdateZoomLimits();
 
+			// touch layout (HWindowMobile.cpp)
+			void				_SetMobileView(bool mobile);
+			MobileSettings::FormPage* _MobileRoot();
+			MobileSettings::FormPage* _MobileEventPage(const char* name);
+			HEventRow*			_FindEvent(const char* name);
+
 private:
 			HEventList*			fEventList;
 			SoundFilePanel*		fFilePanel;
@@ -59,6 +68,9 @@ private:
 			BFileGameSound*		fPlayer;
 			BRect				fFrame;
 			entry_ref			fPathRef;
+
+			MobileSettings::WindowMode fMobileMode;
+			MobileSettings::Navigator* fNavigator;
 };
 
 

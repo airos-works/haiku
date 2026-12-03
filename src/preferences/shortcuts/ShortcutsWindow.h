@@ -14,6 +14,8 @@
 #include <Entry.h>
 #include <Window.h>
 
+#include <MobileSettingsPanel.h>
+
 
 class BButton;
 class BColumnListView;
@@ -67,6 +69,18 @@ private:
 			void 				_SaveWindowSettings(BEntry& saveEntry);
 			bool				_GetWindowSettingsFile(entry_ref* ref);
 
+			// touch layout (ShortcutsWindowMobile.cpp)
+			void				_SetMobileView(bool mobile);
+			bool				_MobileHasSpec(ShortcutsSpec* spec);
+			void				_MobileSpecChanged(ShortcutsSpec* spec);
+			BString				_MobileModifierState(ShortcutsSpec* spec,
+									int32 column);
+			MobileSettings::FormPage* _MobileRoot();
+			MobileSettings::FormPage* _MobileSpecPage(ShortcutsSpec* spec);
+			MobileSettings::FormPage* _MobileModifierPage(
+									ShortcutsSpec* spec, int32 column);
+			MobileSettings::FormPage* _MobileKeyPage(ShortcutsSpec* spec);
+
 			BButton*			fAddButton;
 			BButton*			fRemoveButton;
 			BButton*			fSaveButton;
@@ -88,6 +102,9 @@ private:
 			bool				fLastOpenWasAppend;
 
 			BRow*				fSelectedRow;
+
+			MobileSettings::WindowMode fMobileMode;
+			MobileSettings::Navigator* fNavigator;
 };
 
 

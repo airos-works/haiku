@@ -19,6 +19,8 @@
 
 #include "MouseSettings.h"
 
+#include <MobileSettingsPanel.h>
+
 
 class InputWindow : public BWindow
 {
@@ -32,11 +34,23 @@ private:
 		status_t			FindDevice();
 		void				AddDevice(BInputDevice* device);
 
+		// touch layout (InputWindowMobile.cpp)
+		void				_SetMobileView(bool mobile);
+		MobileSettings::FormPage* _MobileRoot();
+		MobileSettings::FormPage* _MobileDevicePage(const char* name);
+		MobileSettings::FormPage* _MobileButtonsPage(const char* name);
+		int32				_DeviceIndex(const char* name);
+		void				_ShowDevice(const char* name);
+
 private:
 		BListView*			fDeviceListView;
 		BCardView*			fCardView;
 
 		MultipleMouseSettings 	fMultipleMouseSettings;
+
+		MobileSettings::WindowMode fMobileMode;
+		MobileSettings::Navigator* fNavigator;
+		BString				fMobileTypingTest;
 };
 
 #endif /* INPUT_WINDOW_H */
