@@ -11,6 +11,8 @@
 #include <String.h>
 #include <Window.h>
 
+#include <MobileSettingsView.h>
+
 
 class AccountListView;
 class AccountView;
@@ -35,7 +37,20 @@ public:
 	virtual	void				MessageReceived(BMessage* message);
 	virtual	bool				QuitRequested();
 
+			void				SetMobileView(bool mobile);
+
 private:
+	friend class CloudAccountPage;
+	friend class CloudNamePage;
+	friend class CloudRootPage;
+
+			// CloudStorageMobile.cpp
+			MobilePage*			_MakeMobilePage(const BMessage& key);
+			bool				_MobileMessageReceived(BMessage* message);
+			void				_RefreshMobile();
+			void				_MobileStateChanged();
+			void				_ShowAccount(const char* id);
+
 			BView*				_MakeEmptyCard();
 			BView*				_MakeSettings();
 			BMenuField*			_MakeMenu(const char* name, const char* label,
@@ -79,6 +94,9 @@ private:
 			BString				fPendingID;
 			BString				fPendingFolder;
 			BMessenger			fSignIn;
+
+			MobileWindowSwitch*	fMobile;
+			MobileSettingsView*	fMobileView;
 };
 
 

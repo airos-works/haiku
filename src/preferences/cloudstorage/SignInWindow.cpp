@@ -109,7 +109,8 @@ SignInWindow::SignInWindow(BWindow* owner, const BMessage& state,
 	fSigningIn(false),
 	fCard(kCardChoose),
 	fFields(4),
-	fPanel(NULL)
+	fPanel(NULL),
+	fFitter(this)
 {
 	SetLook(B_TITLED_WINDOW_LOOK);
 	if (fAgain)
@@ -152,11 +153,15 @@ SignInWindow::SignInWindow(BWindow* owner, const BMessage& state,
 		CenterIn(owner->Frame());
 	else
 		CenterOnScreen();
+
+	// Under the mobile shell the window fills the screen like a sheet
+	fFitter.Prepare();
 }
 
 
 SignInWindow::~SignInWindow()
 {
+	fFitter.Restore();
 	delete fPanel;
 }
 
@@ -474,6 +479,7 @@ SignInWindow::_ProviderSelected()
 	}
 
 	// what this service wants to know, below the name and the folder
+	fFitter.Restore();
 	for (int32 i = 0; i < fFields.CountItems(); i++) {
 		Field* field = fFields.ItemAt(i);
 		fGrid->RemoveItem(field->label);
@@ -519,6 +525,7 @@ SignInWindow::_ProviderSelected()
 
 	fSignIn->SetLabel(provider->browser
 		? B_TRANSLATE("Continue in browser") : B_TRANSLATE("Sign in"));
+	fFitter.Update();
 	if (fAgain && fFields.CountItems() > 0)
 		fFields.ItemAt(0)->control->MakeFocus(true);
 }
@@ -794,6 +801,10 @@ void
 SignInWindow::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case BMobileKit::B_MOBILE_VIEW_CHANGED:
+			fFitter.Set(message->GetBool("mobile", false));
+			break;
+
 		case kCloudStateChanged:
 			_StateChanged(message);
 			break;
