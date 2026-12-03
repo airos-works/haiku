@@ -66,7 +66,8 @@ enum {
 	kMsgBack			= 'mSbk',
 	kMsgBarAction		= 'mSba',
 	kMsgRefresh			= 'mSrf',
-	kMsgLayout			= 'mSlo'
+	kMsgLayout			= 'mSlo',
+	kMsgRebuild			= 'mSrb'
 };
 
 
@@ -1072,6 +1073,12 @@ public:
 			return;
 		fStack.pop_back();
 		fNavigation->Back();
+		// a phone's page shows no row as chosen when it is back on top
+		if (fPhone) {
+			FormPage* top = TopPage();
+			if (top != NULL)
+				top->SetSelectedAction(-1);
+		}
 		_UpdateBar();
 	}
 
@@ -1120,6 +1127,13 @@ public:
 			Window()->PostMessage(kMsgRefresh, this);
 	}
 
+	//! Asks for a rebuild after the messages that are queued now.
+	void RebuildSoon()
+	{
+		if (Window() != NULL)
+			Window()->PostMessage(kMsgRebuild, this);
+	}
+
 	//! Starts again from the root page (a different device list...).
 	void Reset()
 	{
@@ -1162,6 +1176,9 @@ public:
 			}
 			case kMsgRefresh:
 				Refresh();
+				break;
+			case kMsgRebuild:
+				Rebuild();
 				break;
 			case kMsgLayout:
 			{
