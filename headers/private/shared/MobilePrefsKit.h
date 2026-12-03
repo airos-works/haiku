@@ -62,11 +62,14 @@ RowTitle(const char* label)
 
 
 // A window narrower than this is laid out as a phone (one column, drill-down
-// with Back); a wider one as a tablet (list and page side by side).
+// with Back); a wider one as a tablet (list and page side by side). The
+// settings lists need more room than a browser before a split pays off:
+// 18 touch targets keep a 720 pixel wide phone (12 point font) a phone and
+// make a 1024 pixel wide portrait tablet a tablet.
 inline bool
 IsPhoneWidth(float width)
 {
-	return width < 15 * TargetSize();
+	return width < 18 * TargetSize();
 }
 
 
@@ -95,6 +98,14 @@ public:
 
 	// Whether the last root was built for a phone-sized window.
 	bool IsPhoneLayout() const { return fPhone; }
+
+	// Whether the window changed between phone and tablet size since the
+	// root was built (call from FrameResized() and rebuild from a posted
+	// message, not from within the resize).
+	bool NeedsRebuild(BWindow* window) const
+	{
+		return fMobile && IsPhone(window) != fPhone;
+	}
 
 	// Hides the desktop views and shows `root` filling the window. Called
 	// again while mobile, it replaces the touch root view.
@@ -203,6 +214,110 @@ private:
 	std::vector<BView*> fHidden;
 	std::vector<BLayoutItem*> fHiddenItems;
 };
+
+
+// #pragma mark - ScrollPane
+
+
+// Holds a view that may be larger than the screen (a translator's or a
+// screen saver's settings view) and lets it scroll, without passing the
+// view's minimum size on to the page around it. Put it in Scrolled().
+class ScrollPane : public BView {
+public:
+	ScrollPane(const char* name, BView* content)
+		:
+		BView(name, B_FRAME_EVENTS),
+		fContent(content),
+		fFixed(content->GetLayout() == NULL
+			? content->Frame().Size() : BSize(0, 0))
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		AddChild(content);
+	}
+
+	BView* Content() const { return fContent; }
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(TargetSize() * 2, TargetSize() * 2));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
+	}
+
+	virtual BSize PreferredSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitPreferredSize(),
+			_ContentSize());
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		BView::FrameResized(width, height);
+		_Arrange();
+	}
+
+	virtual void AllAttached()
+	{
+		BView::AllAttached();
+		_Arrange();
+	}
+
+	virtual void LayoutChanged()
+	{
+		BView::LayoutChanged();
+		_Arrange();
+	}
+
+private:
+	BSize _ContentSize()
+	{
+		if (fContent->GetLayout() == NULL)
+			return fFixed;
+		BSize minimum = fContent->MinSize();
+		BSize preferred = fContent->PreferredSize();
+		return BSize(minimum.width, fmaxf(minimum.height, preferred.height));
+	}
+
+	void _Arrange()
+	{
+		BRect bounds = Bounds();
+		BSize size = _ContentSize();
+		float width = fmaxf(bounds.Width(), size.width);
+		float height = fmaxf(bounds.Height(), size.height);
+		fContent->MoveTo(0, 0);
+		fContent->ResizeTo(width, height);
+		if (BScrollBar* bar = ScrollBar(B_VERTICAL)) {
+			float range = fmaxf(0, height - bounds.Height());
+			bar->SetRange(0, range);
+			bar->SetProportion(range > 0 ? bounds.Height() / height : 1);
+			bar->SetSteps(be_plain_font->Size() * 2, bounds.Height() * 0.9f);
+		}
+		if (BScrollBar* bar = ScrollBar(B_HORIZONTAL)) {
+			float range = fmaxf(0, width - bounds.Width());
+			bar->SetRange(0, range);
+			bar->SetProportion(range > 0 ? bounds.Width() / width : 1);
+			bar->SetSteps(be_plain_font->Size() * 2, bounds.Width() * 0.9f);
+		}
+	}
+
+	BView* fContent;
+	BSize fFixed;
+};
+
+
+// A ScrollPane for `content` in a scroll view with a vertical scroll bar
+// (and a horizontal one where the content can be wider than a phone).
+inline BScrollView*
+Scrolled(const char* name, BView* content, bool horizontal = true)
+{
+	return new BScrollView(name, new ScrollPane("pane", content), 0,
+		horizontal, true, B_NO_BORDER);
+}
 
 
 // #pragma mark - Pages and tables
@@ -369,6 +484,24 @@ private:
 	TableView* fTable;
 	float fTop;
 };
+
+
+// Shows `page` alone in `navigation` (the detail side of a tablet split):
+// the pages that were there are deleted.
+inline void
+ReplacePages(NavigationView* navigation, BView* page)
+{
+	BCardLayout* layout = navigation->CardLayout();
+	navigation->Push(page);
+	while (layout->CountItems() > 1) {
+		BView* old = layout->ItemAt(0)->View();
+		layout->RemoveView(old);
+		delete old;
+	}
+	// A page added beside an already laid out master column is not always
+	// laid out by itself.
+	navigation->InvalidateLayout(true);
+}
 
 
 // The master column of a tablet split: a fixed share of the window width.
