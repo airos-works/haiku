@@ -26,8 +26,9 @@
 # AIROS_CI_LIBS, AIROS_CI_EGL, AIROS_CI_DEMOS and AIROS_CI_ADDONS name
 # libglvnd, the Mesa library (it draws in software where it finds no GPU),
 # GLTeapot and Terminal's OpenGL renderer; AIROS_CI_APPLE_AGX names Mesa's
-# asahi driver for the M1's GPU (airos-ci's deps/build-gl.sh stages it), which
-# the full image needs (below); leave out AIROS_CI_FIRMWARE and
+# asahi drivers for the M1's GPU, OpenGL and (in vulkan/) Vulkan with its
+# loader and Wayland (airos-ci's deps/build-gl.sh stages them), which the
+# full image needs (below); leave out AIROS_CI_FIRMWARE and
 # AIROS_CI_ADRENO. Not a release image (no AIROS_CI_RELEASE_VERSION): no
 # update feed is published for these machines. docs/apple-silicon/README.md
 # has an example.
@@ -122,6 +123,39 @@ rule UserBuildConfigRulePreImage
 			SEARCH on $(agxVendor) = $(agxMesaDir) ;
 			AddFilesToHaikuImage system non-packaged add-ons opengl
 				egl_vendor.d : $(agxVendor) ;
+
+			# Vulkan on the GPU (airos-ci stages it in vulkan/, a directory
+			# without it is an older staging): honeykrisp, Mesa's asahi
+			# Vulkan driver, where Khronos' loader looks on Haiku
+			# (add-ons/vulkan/icd.d); the loader; libwayland and the
+			# in-process Wayland server for Vulkan windows (arm64 has no
+			# HaikuPorts packages of them); vulkaninfo, and vkcube with the
+			# demos. honeykrisp finds no GPU where apple_agx's device does
+			# not answer, and the loader then has no device to offer.
+			local agxVulkanDir = [ FDirName $(agxMesaDir) vulkan ] ;
+			local agxIcd = [ Glob [ FDirName $(agxVulkanDir) icd.d ]
+				: asahi_icd.aarch64.json ] ;
+			if $(agxIcd) {
+				local agxVulkanLibs = <apple-agx-vulkan>libvulkan.so.1
+					<apple-agx-vulkan>libvulkan_asahi.so
+					<apple-agx-vulkan>libwayland-client.so.0
+					<apple-agx-vulkan>libwayland-server.so.0
+					<apple-agx-vulkan>wayland-server-inproc.so ;
+				SEARCH on $(agxVulkanLibs) = [ FDirName $(agxVulkanDir) lib ] ;
+				AddFilesToHaikuImage system non-packaged lib : $(agxVulkanLibs) ;
+				local icd = <apple-agx-vulkan>asahi_icd.aarch64.json ;
+				SEARCH on $(icd) = [ FDirName $(agxVulkanDir) icd.d ] ;
+				AddFilesToHaikuImage system non-packaged add-ons vulkan icd.d
+					: $(icd) ;
+				local vulkaninfo = <apple-agx-vulkan>vulkaninfo ;
+				local vkcube = <apple-agx-vulkan>vkcube ;
+				SEARCH on $(vulkaninfo) $(vkcube) = [ FDirName $(agxVulkanDir) bin ] ;
+				AddFilesToHaikuImage system non-packaged bin : $(vulkaninfo) ;
+				AddFilesToHaikuImage system non-packaged demos : $(vkcube) ;
+			} else {
+				Echo "warning: no Vulkan in $(agxMesaDir) (an older"
+					"staging): the image gets the GPU's OpenGL only" ;
+			}
 		}
 	}
 
