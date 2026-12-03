@@ -110,6 +110,11 @@ struct xhci_endpoint {
 		// rung once it has been.
 	uint8			halt_errors;
 		// transfers in a row that halted it with an error other than a stall
+	bool			cancel_deferred;
+		// its transfers were cancelled while the bus was suspended to idle:
+		// their descriptors stay linked (the controller's dequeue pointer
+		// is still on them) and new ones are refused (cancel_count stays
+		// raised) until _ResumeFromIdle() clears the ring
 
 	xhci_trb*		trbs; // [XHCI_ENDPOINT_RING_SIZE]
 	phys_addr_t 	trb_addr;
@@ -148,6 +153,10 @@ struct xhci_device {
 		// its driver wants its root port kept out of U3 in a suspend to idle
 	bool keep_running;
 		// its driver wants the whole bus left running in a suspend to idle
+	bool wake_source;
+		// its driver wants it to wake the system (a keyboard): remote
+		// wake-up is on for it and the hubs above it (usb.cpp), and its root
+		// port is watched in a suspend to idle
 	bool recovery_timed_out;
 		// a command to reset one of its halted endpoints got no answer
 
@@ -195,6 +204,10 @@ public:
 			void				SetIdleSuspendDisksDefault(bool suspend);
 	virtual	status_t			SetKeepRunning(Device *device,
 									bool keepRunning);
+	virtual	status_t			SetWakeSource(Device *device, bool wake);
+			// whether devices may wake the system from a suspend to idle,
+			// unless the settings say ("idle_wake"): the platform's default
+			void				SetIdleWakeDefault(bool wake);
 	virtual	status_t			PlatformResetPort(uint8 index);
 
 	virtual	Device *			AllocateDevice(Hub *parent,
@@ -223,6 +236,9 @@ private:
 									uint8 port);
 			status_t			_SuspendToIdle();
 			status_t			_ResumeFromIdle();
+			status_t			_ClearEndpointRing(xhci_endpoint* endpoint);
+			void				_FinishDeferredCancels();
+			void				_CheckIdleWake(uint32 status);
 			status_t			_PowerDown();
 			status_t			_PowerUp();
 			status_t			_StartOver();
@@ -397,6 +413,29 @@ private:
 				// the settings say which
 			bool				fIdleHalted;
 				// commands are refused
+			mutex				fIdleLock;
+				// a suspend to idle and its resume against cancelling
+				// transfers (which sends commands, or may not)
+			bool				fIdleWake;
+				// a wake source (a keyboard) may end a suspend to idle: its
+				// root port in U3 with the controller left running
+			bool				fIdleWakeSet;
+				// the settings say ("idle_wake")
+			bool				fIdleWakeTest;
+				// test ("test_idle_wake true"): the controller sends an
+				// event every 2 s in the sleep (MFINDEX wrap events), which
+				// wakes the system as a port's would
+			bool				fPortWakeArmed[XHCI_MAX_PORTS];
+				// in the sleep: a wake source is behind this port
+			bool				fIdleWakeArmed;
+				// in the sleep: the controller runs for a wake source
+			int32				fIdleWakeReported;
+				// wake events reported in the sleep
+			uint32				fIdleWakePortStatus;
+				// the port status that was reported
+			uint32				fIdleWakeStatus;
+				// and the controller's
+			uint8				fIdleWakePort;
 			bool				fPortIdleSuspended[XHCI_MAX_PORTS];
 			bool				fIdleD3Allowed;
 				// not yet by default: "idle_d3 true" in the xhci driver
