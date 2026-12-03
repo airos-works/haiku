@@ -10,6 +10,7 @@
 
 #include "apple_soc.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include <KernelExport.h>
@@ -303,21 +304,149 @@ apple_pmgr_power_on_index(int node, int index, const char* name)
 }
 
 
-status_t
-apple_pmgr_power_off_index(int node, int index, const char* name)
+int32
+apple_pmgr_list_on(char* buffer, size_t size)
 {
-	if (gFDT == NULL || node < 0 || index < 0)
-		return B_BAD_VALUE;
-	int length;
-	const fdt32_t* domains = (const fdt32_t*)fdt_getprop(gFDT, node,
-		"power-domains", &length);
-	if (domains == NULL || index >= length / 4)
-		return B_ENTRY_NOT_FOUND;
-	int domain = fdt_node_offset_by_phandle(gFDT,
-		fdt32_to_cpu(domains[index]));
-	if (domain < 0 || fdt_node_check_compatible(gFDT, domain,
+	if (gFDT == NULL || buffer == NULL || size == 0)
+		return -1;
+	buffer[0] = '\0';
+	size_t used = 0;
+
+	// each power manager block mapped once
+	struct block {
+		int			node;
+		area_id		area;
+		uint8*		base;
+		size_t		size;
+	};
+	block blocks[8];
+	int32 blockCount = 0;
+	int32 count = 0;
+
+	int domain = -1;
+	while ((domain = fdt_node_offset_by_compatible(gFDT, domain,
+			"apple,pmgr-pwrstate")) >= 0) {
+		if (fdt_getprop(gFDT, domain, "apple,always-on", NULL) != NULL)
+			continue;
+		int pmgr = fdt_parent_offset(gFDT, domain);
+		int length;
+		const fdt32_t* reg = (const fdt32_t*)fdt_getprop(gFDT, domain, "reg",
+			&length);
+		if (pmgr < 0 || reg == NULL || length < 8)
+			continue;
+
+		block* found = NULL;
+		for (int32 i = 0; i < blockCount; i++) {
+			if (blocks[i].node == pmgr)
+				found = &blocks[i];
+		}
+		if (found == NULL) {
+			phys_addr_t base;
+			size_t blockSize;
+			if (blockCount == B_COUNT_OF(blocks)
+				|| !node_reg(pmgr, &base, &blockSize)) {
+				continue;
+			}
+			void* mapped;
+			area_id area = map_physical_memory("apple pmgr list", base,
+				(blockSize + B_PAGE_SIZE - 1) / B_PAGE_SIZE * B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
+				B_KERNEL_READ_AREA, &mapped);
+			if (area < 0)
+				continue;
+			found = &blocks[blockCount++];
+			found->node = pmgr;
+			found->area = area;
+			found->base = (uint8*)mapped;
+			found->size = blockSize;
+		}
+		uint32 offset = fdt32_to_cpu(reg[0]);
+		if (offset + 4 > found->size)
+			continue;
+		uint32 state = *(volatile uint32*)(found->base + offset);
+		if (((state & PMGR_PS_ACTUAL_MASK) >> PMGR_PS_ACTUAL_SHIFT)
+				!= PMGR_PS_ACTIVE) {
+			continue;
+		}
+		count++;
+		const char* label = (const char*)fdt_getprop(gFDT, domain, "label",
+			NULL);
+		if (label == NULL)
+			label = fdt_get_name(gFDT, domain, NULL);
+		int written = snprintf(buffer + used, size - used, "%s%s",
+			used != 0 ? " " : "", label);
+		if (written > 0)
+			used = min_c(used + written, size - 1);
+	}
+
+	for (int32 i = 0; i < blockCount; i++)
+		delete_area(blocks[i].area);
+	return count;
+}
+
+
+int
+apple_pmgr_find_domain(const char* label)
+{
+	if (gFDT == NULL || label == NULL)
+		return -1;
+	int domain = -1;
+	while ((domain = fdt_node_offset_by_compatible(gFDT, domain,
+			"apple,pmgr-pwrstate")) >= 0) {
+		const char* name = (const char*)fdt_getprop(gFDT, domain, "label",
+			NULL);
+		if (name != NULL && strcmp(name, label) == 0)
+			return domain;
+	}
+	return -1;
+}
+
+
+bool
+apple_pmgr_domain_is_on(int domain)
+{
+	volatile uint32* state;
+	phys_addr_t address;
+	area_id area = pmgr_map_domain(domain, &state, &address);
+	if (area < 0)
+		return false;
+	bool on = ((*state & PMGR_PS_ACTUAL_MASK) >> PMGR_PS_ACTUAL_SHIFT)
+		== PMGR_PS_ACTIVE;
+	delete_area(area);
+	return on;
+}
+
+
+status_t
+apple_pmgr_domain_on(int domain, const char* name)
+{
+	status_t status = pmgr_domain_on(domain, 0);
+	if (status != B_OK)
+		dprintf("apple pmgr: %s: on again: %s\n", name, strerror(status));
+	return status;
+}
+
+
+static status_t
+pmgr_domain_off(int domain, const char* name, bool checkDependents)
+{
+	if (gFDT == NULL || domain < 0 || fdt_node_check_compatible(gFDT, domain,
 			"apple,pmgr-pwrstate") != 0) {
 		return B_BAD_DATA;
+	}
+
+	// a domain that depends on this one and is on keeps it on
+	int length;
+	const fdt32_t* phandle = checkDependents ? (const fdt32_t*)fdt_getprop(
+		gFDT, domain, "phandle", &length) : NULL;
+	int child = -1;
+	while (phandle != NULL && (child = fdt_node_offset_by_compatible(gFDT,
+			child, "apple,pmgr-pwrstate")) >= 0) {
+		const fdt32_t* parents = (const fdt32_t*)fdt_getprop(gFDT, child,
+			"power-domains", &length);
+		for (int i = 0; parents != NULL && i < length / 4; i++) {
+			if (parents[i] == *phandle && apple_pmgr_domain_is_on(child))
+				return B_BUSY;
+		}
 	}
 
 	volatile uint32* state;
@@ -360,12 +489,35 @@ apple_pmgr_power_off_index(int node, int index, const char* name)
 		spin(10);
 	}
 	if (status != B_OK) {
-		dprintf("apple pmgr: %s: power domain %d at %#" B_PRIxPHYSADDR
-			" did not go off: %#" B_PRIx32 " -> %#" B_PRIx32 "\n", name, index,
+		dprintf("apple pmgr: %s: power domain at %#" B_PRIxPHYSADDR
+			" did not go off: %#" B_PRIx32 " -> %#" B_PRIx32 "\n", name,
 			address, before, *state);
 	}
 	delete_area(area);
 	return status;
+}
+
+
+status_t
+apple_pmgr_domain_off(int domain, const char* name)
+{
+	return pmgr_domain_off(domain, name, true);
+}
+
+
+status_t
+apple_pmgr_power_off_index(int node, int index, const char* name)
+{
+	if (gFDT == NULL || node < 0 || index < 0)
+		return B_BAD_VALUE;
+	int length;
+	const fdt32_t* domains = (const fdt32_t*)fdt_getprop(gFDT, node,
+		"power-domains", &length);
+	if (domains == NULL || index >= length / 4)
+		return B_ENTRY_NOT_FOUND;
+	int domain = fdt_node_offset_by_phandle(gFDT,
+		fdt32_to_cpu(domains[index]));
+	return pmgr_domain_off(domain, name, false);
 }
 
 

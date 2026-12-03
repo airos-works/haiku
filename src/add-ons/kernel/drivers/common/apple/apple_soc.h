@@ -51,6 +51,29 @@ status_t apple_pmgr_power_on_index(int node, int index, const char* name);
 */
 status_t apple_pmgr_power_off_index(int node, int index, const char* name);
 
+/*!	Writes the labels of the power manager's domains that are switched on
+	(their actual state "active"; "apple,always-on" ones left out) into
+	\a buffer, separated by spaces, and returns how many there are (-1 if the
+	power manager could not be read). For a sleep's log: what still has
+	power.
+*/
+int32 apple_pmgr_list_on(char* buffer, size_t size);
+
+/*!	The power manager's domain with the label \a label ("ane_sys"): its node,
+	or -1. */
+int apple_pmgr_find_domain(const char* label);
+
+//! Whether the domain at \a domain (a node) is switched on (actually active).
+bool apple_pmgr_domain_is_on(int domain);
+
+/*!	Switches the domain at \a domain (a node) off, as
+	apple_pmgr_power_off_index() does; B_BUSY (and nothing done) while a
+	domain that depends on it is on. */
+status_t apple_pmgr_domain_off(int domain, const char* name);
+
+//!	Switches the domain at \a domain (a node) on again, parents first.
+status_t apple_pmgr_domain_on(int domain, const char* name);
+
 /*!	Resets the device at \a node: every power state register "resets" names
 	has its reset asserted (the device held disabled meanwhile) and released
 	again. Only a domain that is switched on is reset. What a coprocessor was

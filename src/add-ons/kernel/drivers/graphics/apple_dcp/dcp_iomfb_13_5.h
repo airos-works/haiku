@@ -40,6 +40,8 @@
 #define DCP_SET_DISPLAY_REFRESH_PROPS	"A463"
 #define DCP_FLUSH_SUPPORTS_POWER		"A466"
 #define DCP_SET_POWER_STATE				"A472"
+#define DCP_LAST_CLIENT_CLOSE			"A457"
+#define DCP_ABORT_SWAPS					"A467"
 
 // what the brightness is published as (D300), in nits times the scale that
 // D414 gives as "Brightness_Scale" of "IOMF"
@@ -124,8 +126,92 @@ static_assert(offsetof(dcp_swap, backlight_value) == 0x2ef, "bl_value");
 static_assert(offsetof(dcp_swap, backlight_power) == 0x2f3, "bl_power");
 
 
-// a surface description (IOSurface), not used here: only ever NULL
+// a surface description (IOSurface): the boot frame buffer as layer 0 after
+// the display pipe was powered on again (iomfb_plane.h, iomfb_template.h)
 #define DCP_SURFACE_SIZE			0x22c
+
+#define DCP_FOURCC(a, b, c, d)		((uint32)(a) | ((uint32)(b) << 8) \
+										| ((uint32)(c) << 16) | ((uint32)(d) << 24))
+// packed 10 bit RGB without alpha, wide gamut: what m1n1 shows the boot frame
+// buffer as (its iBoot format 9, "w30r")
+#define DCP_FORMAT_W30R				DCP_FOURCC('r', '0', '3', 'w')
+// packed 10 bit RGB, full range: Linux' format for XRGB2101010
+#define DCP_FORMAT_L10R				DCP_FOURCC('r', '0', '1', 'l')
+#define DCP_XFER_FUNC_SDR			13
+#define DCP_COLORSPACE_NATIVE		12
+#define DCP_ADDRESS_FORMAT_LINEAR	0
+
+struct dcp_plane_info {
+	uint32	width;
+	uint32	height;
+	uint32	base;
+	uint32	offset;
+	uint32	stride;
+	uint32	size;
+	uint16	tile_size;
+	uint8	tile_width;
+	uint8	tile_height;
+	uint8	unknown[0xd];
+	uint8	address_format;
+	uint8	unknown3[0x26];
+} _PACKED;
+
+struct dcp_component_types {
+	uint8	count;
+	uint8	types[7];
+} _PACKED;
+
+struct dcp_compression_info {
+	uint32	tile_width;
+	uint32	tile_height;
+	uint32	metadata_offset;
+	uint32	data_offset;
+	uint32	metadata_bytes;
+	uint32	tiles_width;
+	uint32	tiles_height;
+	uint32	unknown1;
+	uint32	compression_type;
+	uint32	unknown3;
+	uint8	padding[3];
+	uint32	tile_bytes;
+	uint32	row_stride;
+	uint8	padding2;
+} _PACKED;
+
+struct dcp_surface {
+	uint8					is_tiled;
+	uint8					is_tearing_allowed;
+	uint8					is_premultiplied;
+	uint32					plane_count;
+	uint32					plane_count2;
+	uint32					format;
+	uint32					ycbcr_matrix;
+	uint8					transfer_function;
+	uint8					colorspace;
+	uint32					stride;
+	uint16					pixel_size;
+	uint8					pel_width;
+	uint8					pel_height;
+	uint32					offset;
+	uint32					width;
+	uint32					height;
+	uint32					buffer_size;
+	uint64					protection_options;
+	uint32					surface_id;
+	dcp_component_types		component_types[3];
+	uint64					has_components;
+	dcp_plane_info			planes[3];
+	uint64					has_planes;
+	dcp_compression_info	compression_info[3];
+	uint64					has_compression_info;
+	uint32					unknown_numerator;
+	uint32					unknown_denominator;
+	uint8					padding[47];
+} _PACKED;
+
+static_assert(sizeof(dcp_plane_info) == 0x50, "plane info");
+static_assert(sizeof(dcp_compression_info) == 0x34, "compression info");
+static_assert(sizeof(dcp_surface) == DCP_SURFACE_SIZE, "the 13.5 surface");
 
 struct dcp_swap_submit_request {
 	dcp_swap	swap;
@@ -192,6 +278,27 @@ struct dcp_set_power_state_response {
 } _PACKED;
 
 static_assert(sizeof(dcp_set_power_state_request) == 0xc, "A472 input");
+
+
+// A467 abort_swaps_dcp, A457 last_client_close: the display pipe's power off
+struct dcp_abort_swaps_request {
+	dcp_iouserclient	client;
+	uint8				client_null;
+	uint8				padding[3];
+} _PACKED;
+
+struct dcp_abort_swaps_response {
+	dcp_iouserclient	client;
+	uint32				result;
+} _PACKED;
+
+struct dcp_last_client_close_request {
+	uint8	unknown_int_null;
+	uint8	padding[3];
+} _PACKED;
+
+static_assert(sizeof(dcp_abort_swaps_request) == 0x14, "A467 input");
+static_assert(sizeof(dcp_abort_swaps_response) == 0x14, "A467 output");
 
 
 struct dcp_get_color_remap_mode {

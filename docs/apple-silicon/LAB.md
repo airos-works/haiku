@@ -1996,15 +1996,24 @@ on x86. How it works, and what was not obvious, is in BOOT.md ("Sleep").
   For the sleep the module switches on the SMC mailbox's "recv-not-empty"
   interrupt (vector 435), which wakes the boot CPU; the sleeping thread
   takes the message and `apple_smc_button` reports a press as the wake
-  event. And a timeout (the core's timer keeps running in deep WFI).
-  Nothing else: no USB keyboard, no network.
+  event. And a timeout (the core's timer keeps running in deep WFI), also
+  as a time of day: `systemsleep -u 07:30` (there is no alarm in the SMC's
+  clock to set; the timer is what wakes it). Nothing else: no USB
+  keyboard, no network (below, "Not seen").
 - **What sleeps.** The display (DPMS off: the backlight, through
   `apple_dcp`, which is off by default; without it the backlight stays
-  on), the USB controllers (ports in U3, halted; a controller with a disk
-  stays running), the network interfaces (down, up again afterwards: Wi-Fi
+  on), the USB controllers (ports in U3, halted; on Apple Silicon also
+  with a disk on the bus: `idle_suspend_disks`, below), the network interfaces (down, up again afterwards: Wi-Fi
   joins again about 2 s after the wake), every core (the boot CPU in deep
-  WFI with all others disabled). The SSD, Bluetooth, the AOP and the
-  display coprocessor stay as they are, idle.
+  WFI with all others disabled), and the power domains of four blocks
+  nobody uses (`apple_smc`: the second display coprocessor, the neural
+  engine, the on-chip logic analyser; on again after the sleep). Behind
+  settings that are off by default: the **display pipe powered off**
+  (`apple_dcp`, `sleep_power_off true`: 10.9 W down to 2.9 W, the step
+  that matters) and the SSD's controller asleep (`apple_nvme`,
+  `sleep_suspend true`, with `sleep_power_off true` its power domains
+  too: 0.04 W). Bluetooth, the AOP, the GPU and the display coprocessor
+  itself stay as they are, idle.
 - **On request only, and off by default.** `systemsleep` and "Sleep" in
   the Deskbar's Shutdown menu ask power_daemon, which does it only with
   `sleep_on_request true` in `~/config/settings/system/power` (and a
@@ -2018,6 +2027,7 @@ sleep with `mcp run_start` and read its output afterwards):
 
 	systemsleep -q                 # may it sleep on request?
 	systemsleep [-t <seconds>]     # through power_daemon: display, network, sleep
+	systemsleep -u 07:30           # ... until a time (HH:MM[:SS], +<seconds>, Unix time)
 	systemsleep -k -t 30 -f 0x200  # through the kernel only (flags: arch_suspend.h)
 	systemsleep -k -t 60 -K 5000 -f 0x800   # test: the SMC's answer, through its
 	                               # interrupt alone, ends the sleep 5 s in
@@ -2092,6 +2102,136 @@ knows yet whether the picture comes back), the SSD's controller asleep
 power domains of idle devices off (PMGR), the Wi-Fi and Bluetooth
 functions in D3. Each of them can be measured with `sleep_statistics`.
 
+**Deeper sleep, step by step (2026-12-03, full image of `apple-hwtest`,
+natively, the lab's stick in).** System power (PSTR) through the SMC, 20
+readings awake, 11 in each 60 s sleep (`state/s2idle/sleep-steps.sh`);
+the plug's own readings come in whole watts. Linux on the same Mac the
+same day (`state/s2idle/linux-steps.sh`, Fedora 7.2.12, its `pm_test`
+levels, which suspend and wake by themselves):
+
+| | air/OS | Linux |
+| --- | --- | --- |
+| awake, idle desktop, 140 nits | 19.61 W (plug 23 W) | 19.62 W (plug 23 W) |
+| awake, backlight off | 12.81 W (plug 14 W) | 12.27 W (`brightness` 0, plug 14 W) |
+| awake, display pipe off | | 4.50 W (DPMS off through kwin: `dcp_poweroff()`, plug 5 W) |
+| A: asleep as before | 12.45 W | |
+| B: A + the SSD's controller asleep | 12.48 W | |
+| C: B + its power domains off (ans2, apcie_st) | 12.41 W | |
+| D: C + idle SoC domains off | 12.30 W | |
+| E: D + display pipe off | **4.41 W** (plug 5 W) | |
+| F: E without the SSD's steps | 4.43 W | |
+| G: F + the USB bus with the stick in U3 | **2.95 W** | |
+| final image, defaults (USB in U3, idle SoC domains off) | **10.88 W** (plug 12 W) | |
+| final image, + `apple_dcp` `sleep_power_off true` | **2.93 W** (plug 3 W) | |
+| Linux `pm_test devices` (every driver suspended) | | plug 0 to 3 W; did not come back by itself (below) |
+| awake again after each sleep | 19.76 to 19.79 W | |
+
+- **25 sleeps in a row** (`state/s2idle/sleep-cycles.sh 25 30`, all of
+  it on: the pipe off, the SSD's controller asleep with its domains off,
+  the idle SoC domains off): every one woke on time (29.999 to 30.000 s),
+  4.398 to 4.407 W asleep, going to sleep in 0.65 to 0.79 s, awake in
+  0.33 to 0.35 s; the pipe came back each time with the layer registers
+  at 0x13f4000, the SSD's controller each time (60 to 85 ms), Wi-Fi in
+  24 of 25 (below). Before each sleep a 32 MiB file was written and synced, during
+  each a second one (its writes waited for the controller); the 50
+  checksums matched in the cache, and again read from the disk after a
+  restart; the SSD's 20 reference ranges outside the air/OS partition
+  hashed as before (`run/sleep2/`). The display coprocessor's own log of
+  the power off and on (`run/sleep2/dcp-power-cycle-firmware-log.txt`)
+  is Linux's of 2026-12-02 message for message: `power_down_M3`,
+  `setPower( 0 )`, "display HPD removed", then `set_device_enabled_gated:
+  current state: 0, requested state: 1`, `setPower( 1 )`, the mode
+  (`8000000b`, as for Linux), "display HPD asserted", the M3 firmware
+  loaded, "switch to normal mode succeeded".
+- **The display pipe is the sleep.** Powering it off as Linux does for
+  DPMS off (`apple_dcp`, `sleep_power_off true`) takes 7.9 W, everything
+  else together 0.15 W. The sequence (13.5 firmware, as Linux'
+  `iomfb_poweroff()`): a swap that clears every layer with the backlight
+  off, A467 `abort_swaps_dcp`, A457 `last_client_close`, A472
+  `setPowerState(0)`: 170 ms. Back on: A410 `set_display_device(0)` (it
+  answers 2), A472 `setPowerState(1)` (answered after 3 ms), A412 the
+  mode (answers 2 at once: the mode is still set), and a swap with the
+  boot frame buffer as layer 0 (format `w30r`, 4480x2520, stride 17920,
+  device address 0x13f4000 on the display DART, which the layer register
+  and the device tree's `iommu-addresses` both give): 206 ms. The
+  firmware asks for the backlight again (D593) and gets it.
+- **What says the picture is back** (nobody has looked at the panel): the
+  pipe's layer registers read 0x13f4000 (the boot frame buffer) before
+  the power off and again after the power on; the swap with the layer is
+  accepted and completes; awake again the Mac draws 19.77 W at 140 nits,
+  what it drew before (with the pipe still off it would draw less, with
+  the backlight off 7 W less); brightness requests work after the wake
+  (`screenmode -b 1`: 41.2 W, plug 47 W; back to 0.519: 19.69 W). What
+  the owner has to see: `apple_dcp` settings `sleep_power_off true`, a
+  sleep, then the desktop as it was, its colours too (`w30r` is m1n1's
+  format; `sleep_layer_format l10r` would be Linux' for its 10 bit
+  frame buffers). If the picture stays black, the backlight still
+  answers: restart.
+- **The SSD's controller asleep saves nothing measurable** (12.48 against
+  12.45 W; with its two power domains off 0.04 W less), as ANS idles by
+  itself. It works (the controller shut down as for a restart, RTKit's
+  sleep, the domain's reset; back as at boot: firmware, controller, I/O
+  queue, in 60 to 85 ms; writes meanwhile wait), but stays off by default:
+  not worth a risk to a disk that also holds macOS.
+- **The power domains on in the sleep** are in the syslog (`apple_smc:
+  power domains on in the sleep`): 49 without the always-on ones, 43 with
+  the idle ones off. Linux, awake, has 58 domains on, always-on ones
+  included; air/OS has on besides what Linux has: every UART (only uart0
+  and uart2 have enabled nodes) and their parent uart_n, every SPI block
+  (spi1 is the NVRAM flash's, spi0 and spi3 belong to disabled nodes,
+  spi2 and spi4 to none), i2c2 and i2c4 (disabled nodes), mca1,
+  pms_sram, and the four that now go off
+  for the sleep (`dispext_cpu0`, `dispext_fe`, `ane_sys`,
+  `pmgr_soc_ocla`: 0.11 W). The list is `sleep_power_off <label> ...` in
+  the settings file `apple_smc` (children before parents; "none" for
+  none).
+- **20 more sleeps with the USB bus in U3** (`sleep-cycles.sh 20 30`, the
+  pipe off too, the SSD's controller left running): all woke on time at
+  2.93 to 2.95 W; after each the same 9 USB devices, the stick's first 16
+  MiB hashed the same, the pipe and its layer registers back, Wi-Fi and
+  DHCP back; 40 files written around the sleeps read back from the disk
+  after a restart; the reference ranges unchanged.
+- **Wi-Fi did not always come back** in the first series (not in the
+  second): of its 33 wakes (the steps, the 25 sleeps, two `systemsleep
+  -u`), once it stayed in AUTH until the next sleep 14 s later (joined
+  after that one), and once (after the second `systemsleep -u`) it
+  joined and sent DHCP requests that got no answer for 7 minutes (one
+  "Ignoring DHCP_ACK not for us" right after the join): the Mac was
+  awake (23 W) but unreachable, and a plug cycle brought it back. The 10
+  sleeps of 2026-12-02 and the 21 wakes of the second series were clean.
+  Not understood yet; it is `broadcomfmac`'s and net_server's resume, not
+  one of the steps here as far as the logs say.
+- **USB with a disk in U3** (step G, 1.45 W). A disk on a bus kept the
+  bus running in a sleep (x86's rule: a card reader may come back as
+  another device and its volumes with it), here the back-left one with
+  the Genesys hub, the keyboard's own hub, keyboard, mouse, the AV
+  adapter, the stick and a card reader. `xhci`'s setting
+  `idle_suspend_disks` suspends such a bus too; it is on by default for
+  Apple Silicon's ports only (`xhci_fdt`), off elsewhere, and
+  `idle_suspend_disks false` in the `xhci` settings brings the old way
+  back. After every sleep the same 9 devices were there and the stick
+  read back the same 16 MiB (raw) (cycles below). Not tried: a card in
+  the reader, mounted, across a sleep; a keyboard typing afterwards
+  (nobody at the Mac; its driver and devices are back).
+- **What the rest costs, by Linux** (`state/s2idle/linux-parts.sh`:
+  Fedora awake with the display pipe off through kwin, 30 readings each,
+  one part after the other): display off 4.69 W; Ethernet unbound
+  (`tg3`) 4.57 W; its root port in D3hot 4.53 W; Bluetooth blocked
+  (rfkill) 4.54 W; **USB autosuspended everywhere 3.24 W**; Wi-Fi blocked
+  (rfkill) 2.98 W; all back 4.55 W. So USB is the next 1.3 W: in air/OS's
+  sleep the back-left controller keeps running for the lab's stick and
+  card reader (a disk on a bus keeps it running, as on x86), with the
+  hub, the keyboard's hub, keyboard, mouse and adapter behind it. Wi-Fi
+  is down in the sleep already (`bwfm_stop`: "mpc" on, the radio off
+  while not joined); Bluetooth costs nothing measurable.
+- **Linux suspends, but it does not come back by itself.** `pm_test
+  devices` (every driver's suspend, then a 60 s wait and the resume) took
+  the plug to 0 to 3 W and stayed there: no network, no wake after 10
+  minutes; a plug cycle brought the Mac back in Fedora (its journal ends at
+  `PM: suspend entry (s2idle)`). So the 0 W of 2026-12-02 may have been the
+  same hang rather than a sleep that could have been woken. `pm_test freezer`
+  came back. No more Linux suspends were tried.
+
 ### Not seen, and how
 
 1. **The power button ending a sleep** (someone at the Mac): `sleep_on_request
@@ -2102,12 +2242,29 @@ functions in D3. Each of them can be measured with `sleep_statistics`.
 2. **USB devices in U3** on these controllers: the lab's stick keeps the
    keyboard's bus running. Without a USB disk, the receiver, keyboard and
    mice should come back after the sleep (`listusb`, they type).
-3. **A keyboard or mouse as a wake source**: not done. It needs remote
-   wake-up enabled on the devices and hubs and the controller running with
-   its ports in U3, or the bus left running and HID input taken as a wake
-   event.
+3. **A keyboard or mouse as a wake source**: not done, and nothing in
+   the lab can test it (the Pi is a USB host, nothing on the Mac's ports
+   sends by itself). Two ways, both for someone at the Mac: (a) remote
+   wake-up: SET_FEATURE(DEVICE_REMOTE_WAKEUP) to the keyboard and its hub
+   before the sleep, the controller left running (not halted) with its
+   ports in U3, and a port status change event whose link state is
+   "Resume" (15) reported by `xhci`'s interrupt handler as a wake event:
+   a halted DWC3 has no wake line this port knows of (no PME as on PCI);
+   (b) the keyboard's bus left running (as the lab's stick already keeps
+   the back-left one) and a completed interrupt transfer of a HID
+   keyboard taken as a wake event, in the interrupt handler, since no
+   thread runs in a sleep. (b) needs to know first what the 12 interrupts
+   a minute of that controller in a sleep are (`device interrupts in the
+   sleep`, vector 889): a receiver that reports by itself would wake the
+   Mac at once.
 4. **Hours asleep.** The longest sleep was 10 minutes.
-5. **The SoC's deep sleep** that Linux reaches (0 W at the plug): above.
+5. **The picture after the display pipe's power on** (someone at the
+   Mac): `sleep_power_off true` in `~/config/settings/kernel/drivers/
+   apple_dcp`, `systemsleep -t 20`; the desktop has to come back as it
+   was, colours too. If it does, the setting can be on by default.
+6. **Ethernet in D3.** Linux saves 0.13 W by unbinding `tg3` and 0.04 W
+   more with the root port in D3hot (below); air/OS only takes the
+   interface down (`bge_stop`), the function stays in D0.
 
 ## The GPU
 
