@@ -40,6 +40,8 @@ public:
 
 			void				Add(const Print& print);
 			bool				Remove(const char* reader, const char* id);
+			bool				Rename(const char* reader, const char* id,
+									const char* name);
 			int32				RemoveAll(const char* reader);
 
 private:

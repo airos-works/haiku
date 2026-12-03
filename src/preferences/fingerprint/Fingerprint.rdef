@@ -1,6 +1,8 @@
 resource app_signature "application/x-vnd.Haiku-Fingerprint";
 resource app_name_catalog_entry "x-vnd.Haiku-Fingerprint:System name:Fingerprint";
 resource app_flags B_SINGLE_LAUNCH;
+
+resource(1, "Mobile Kit") #'MOBV' $"01";
 resource app_version {
 	major = 1, middle = 0, minor = 0, variety = B_APPV_FINAL, internal = 0,
 	short_info = "Fingerprint preferences",

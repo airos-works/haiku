@@ -178,6 +178,9 @@ FingerprintServer::MessageReceived(BMessage* message)
 		case B_FINGERPRINT_ERASE_READER:
 			_HandleErase(message);
 			break;
+		case B_FINGERPRINT_RENAME_PRINT:
+			_HandleRename(message);
+			break;
 		case B_FINGERPRINT_START_WATCHING:
 		case B_FINGERPRINT_STOP_WATCHING:
 			_HandleWatching(message);
@@ -618,6 +621,41 @@ FingerprintServer::_HandleErase(BMessage* message)
 	job.kind = kJobErase;
 	job.request = pending;
 	reader->Queue(job);
+}
+
+
+void
+FingerprintServer::_HandleRename(BMessage* message)
+{
+	Reader* reader = _DefaultReader();
+	if (reader == NULL) {
+		_Reply(message, B_FINGERPRINT_NO_READER);
+		return;
+	}
+
+	const char* name;
+	if (message->FindString("name", &name) != B_OK) {
+		_Reply(message, B_BAD_VALUE);
+		return;
+	}
+
+	const Print* print = NULL;
+	const char* id;
+	int32 finger;
+	if (message->FindString("id", &id) == B_OK)
+		print = fGallery.Find(reader->Serial(), id);
+	else if (message->FindInt32("finger", &finger) == B_OK)
+		print = fGallery.FindFinger(reader->Serial(), finger);
+	if (print == NULL) {
+		_Reply(message, B_ENTRY_NOT_FOUND);
+		return;
+	}
+
+	// (only the list knows names: the reader is not asked)
+	fGallery.Rename(reader->Serial(), BString(print->id), name);
+	status_t status = fGallery.Save();
+	_Reply(message, status);
+	_NotifyWatchers();
 }
 
 
