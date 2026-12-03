@@ -1,0 +1,127 @@
+/*
+ * Copyright 2026, air/OS. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ */
+#ifndef AVD_ENGINE_H
+#define AVD_ENGINE_H
+
+
+#include <vector>
+
+#include "AvdDevice.h"
+#include "h264_parse.h"
+
+
+/*!	A picture in the decoder's memory and what the decoder keeps of it. */
+struct AvdFrame {
+	AvdBuffer	picture;	// NV12: luma, then Cb and Cr in pairs
+	AvdBuffer	reference;	// the pipes' own copy, for prediction ("RVRA")
+	AvdBuffer	motion;		// its motion vectors
+	int32		poc;
+	int64		pts;
+	uint32		order;		// in decoding order
+	bool		current;	// being decoded
+	bool		waiting;	// decoded, not yet in output order
+	uint8		ready;		// in output order, not yet taken
+	uint8		held;		// with the caller
+	bool		corrupt;
+	// the picture's geometry, for copying it out
+	uint32		stride;
+	size_t		lumaSize;	// where the chroma starts
+	uint32		cropLeft;
+	uint32		cropTop;
+	uint32		width;		// what is to be shown
+	uint32		height;
+
+	AvdFrame() : poc(0), pts(0), order(0), current(false), waiting(false),
+		ready(0), held(0), corrupt(false), stride(0), lumaSize(0), cropLeft(0),
+		cropTop(0), width(0), height(0) {}
+};
+
+
+/*!	H.264 on the M1's video decoder: the buffers of a stream and a
+	picture as the H.264 pipe's instruction words.
+
+	The words, the buffer sizes and the reference picture layout follow
+	Eileen Yoon's MIT-licensed model of the decoder ("avid",
+	github.com/eiln/avd, avid/h264/halv3.py and decoder.py, 2023), which
+	matched macOS on this SoC (t8103); the scaling list order and the
+	words between the slices of one picture are facts the Asahi Linux
+	driver relies on. A picture is one submission: the header, then its
+	slices with an "exec" word between them.
+*/
+class AvdEngine {
+public:
+								AvdEngine(AvdDevice& device);
+								~AvdEngine();
+
+			//!	The stream's geometry; sets up the side buffers anew when it
+			//	changed (the pictures are the caller's).
+			status_t			ConfigureH264(const H264Sps& sps);
+			void				Unconfigure();
+
+			status_t			AllocateFrame(AvdFrame& frame);
+			void				FreeFrame(AvdFrame& frame);
+
+			/*!	The header of the picture that starts: \a frames are the
+				caller's pictures, indexed by H264Ref::frame. */
+			status_t			BeginH264Picture(const H264State& state,
+									const H264Slice& slice,
+									AvdFrame& current,
+									AvdFrame* const* frames);
+			/*!	A slice of it. \a dataBit: where slice_data() starts in
+				the NAL unit as it is (emulation prevention bytes
+				included), in bits from the NAL header's first. */
+			status_t			AddH264Slice(const H264State& state,
+									const H264Slice& slice, uint32 dataBit,
+									AvdFrame* const* frames,
+									const int list0[32], const int list1[32],
+									const uint8* nal, size_t size);
+			//!	Decodes it.
+			status_t			EndH264Picture(AvdFrame& current);
+			void				AbandonPicture();
+
+			uint32				CodedWidth() const { return fWidth; }
+			uint32				CodedHeight() const { return fHeight; }
+			uint32				Stride() const { return fStride; }
+			size_t				LumaSize() const { return fLumaSize; }
+			size_t				PictureSize() const { return fPictureSize; }
+			size_t				ReferenceSize() const
+									{ return fReferenceSize; }
+			size_t				MotionSize() const { return fMotionSize; }
+			uint32				LastStatus() const { return fLastStatus; }
+			const char*			LastError() const { return fError; }
+
+private:
+			void				_Push(uint32 word) { fWords.push_back(word); }
+			void				_PushScaling(const H264Pps& pps);
+			int32				_DpbIndex(int32 frame) const;
+			status_t			_GrowSliceBuffer(size_t needed);
+
+			AvdDevice&			fDevice;
+			bool				fConfigured;
+			uint32				fWidth;		// coded, luma samples
+			uint32				fHeight;
+			uint32				fChromaFormat;
+			uint32				fStride;
+			size_t				fLumaSize;
+			size_t				fPictureSize;
+			size_t				fReferenceSize;
+			uint32				fReferenceOffsets[4];
+			size_t				fMotionSize;
+
+			AvdBuffer			fTiles;		// five line buffers
+			uint32				fTileOffsets[5];
+			AvdBuffer			fSlices;	// the coded slices of a picture
+			size_t				fSliceUsed;
+
+			std::vector<uint32>	fWords;
+			int32				fDpb[16];	// frames, as the header lists them
+			int32				fDpbCount;
+			int32				fSliceCount;
+			uint32				fLastStatus;
+			char				fError[96];
+};
+
+
+#endif	// AVD_ENGINE_H

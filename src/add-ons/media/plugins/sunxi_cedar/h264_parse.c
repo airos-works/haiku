@@ -402,10 +402,12 @@ parse_weights(BitReader *br, H264Slice *sh, int list, int chroma)
 	}
 	for (int i = 0; i < sh->numRefIdxActive[list]; i++) {
 		if (br_flag(br)) {
+			sh->lumaWeightFlag[list][i] = 1;
 			sh->lumaWeight[list][i] = br_se(br);
 			sh->lumaOffset[list][i] = br_se(br);
 		}
 		if (chroma && br_flag(br)) {
+			sh->chromaWeightFlag[list][i] = 1;
 			for (int j = 0; j < 2; j++) {
 				sh->chromaWeight[list][i][j] = br_se(br);
 				sh->chromaOffset[list][i][j] = br_se(br);

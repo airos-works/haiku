@@ -1,0 +1,30 @@
+SubDir HAIKU_TOP src add-ons kernel drivers video apple_avd ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers common apple ;
+SubDirSysHdrs $(HAIKU_TOP) src add-ons kernel drivers graphics apple_agx ;
+
+# The video decoder of Apple Silicon Macs (M1: AVD): a legacy driver that
+# publishes /dev/video/apple_avd/0 (apple_avd.h). Off unless its settings
+# say "enable true" (docs/apple-silicon/LAB.md, "The video decoder").
+KernelAddon apple_avd :
+	apple_avd.cpp
+	AppleAVD.cpp
+	agx_memory.cpp
+	apple_dart.cpp
+	apple_soc.cpp
+	fdt.c
+	fdt_ro.c
+	fdt_strerror.c
+	;
+
+SEARCH on [ FGristFiles apple_dart.cpp apple_soc.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel drivers common apple ] ;
+SEARCH on [ FGristFiles agx_memory.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel drivers graphics apple_agx ] ;
+SEARCH on [ FGristFiles fdt.c fdt_ro.c fdt_strerror.c ]
+	= [ FDirName $(HAIKU_TOP) src libs libfdt ] ;
