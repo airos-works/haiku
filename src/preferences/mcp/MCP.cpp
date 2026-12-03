@@ -13,6 +13,8 @@
 #include <Window.h>
 
 #include <MCPServer.h>
+#include <MobileKit.h>
+#include <MobileSettingsView.h>
 
 #include <string.h>
 
@@ -23,6 +25,27 @@ static const uint32 kToggle = 'mtog';
 static const uint32 kToggleUI = 'mtui';
 static const uint32 kRefresh = 'mref';
 static const uint32 kCopy = 'mcop';
+static const uint32 kMobileToggle = 'mmtg';
+static const uint32 kMobileToggleUI = 'mmtu';
+
+
+class MCPWindow;
+
+
+/*!	The touch presentation: the two switches, the status and the connection
+	details, read from the desktop controls that _Update() keeps current.
+*/
+class MCPMobilePage : public MobilePage {
+public:
+	MCPMobilePage(MCPWindow* window);
+
+	virtual void Refresh();
+	virtual void MessageReceived(BMessage* message);
+
+private:
+	MCPWindow* fWindow;
+	BMobileKit::TableView* fTable;
+};
 
 
 class MCPWindow : public BWindow {
@@ -62,7 +85,9 @@ public:
 		fCopy = new BButton("copy", B_TRANSLATE("Copy connection info"),
 			new BMessage(kCopy));
 		fCopy->SetEnabled(false);
-		BLayoutBuilder::Group<>(this, B_VERTICAL, B_USE_DEFAULT_SPACING)
+		BGroupView* desktop = new BGroupView(B_VERTICAL,
+			B_USE_DEFAULT_SPACING);
+		BLayoutBuilder::Group<>(desktop)
 			.SetInsets(B_USE_WINDOW_INSETS)
 			.Add(fEnabled)
 			.Add(description)
@@ -73,7 +98,13 @@ public:
 				.AddGlue()
 				.Add(fCopy)
 			.End();
+		BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+			.Add(desktop);
 		CenterOnScreen();
+		fMobile = new MobileWindowSwitch(this, desktop);
+		BMobileKit::PrepareWindow(this, [this](bool mobile) {
+			SetMobileView(mobile);
+		});
 		BMessage refresh(kRefresh);
 		fRunner = new BMessageRunner(BMessenger(this), &refresh, 3000000);
 		PostMessage(kRefresh);
@@ -82,18 +113,46 @@ public:
 	virtual ~MCPWindow()
 	{
 		delete fRunner;
+		delete fMobile;
+	}
+
+	void SetMobileView(bool mobile)
+	{
+		fMobile->Set(mobile, [this]() {
+			fMobileView = new MobileSettingsView(BMessage('mcpR'),
+				[this](const BMessage&) -> MobilePage* {
+					return new MCPMobilePage(this);
+				});
+			return fMobileView;
+		});
 	}
 
 	virtual void MessageReceived(BMessage* message)
 	{
-		if (message->what == kCopy) {
+		if (message->what == BMobileKit::B_MOBILE_VIEW_CHANGED) {
+			SetMobileView(message->GetBool("mobile", false));
+		} else if (message->what == kCopy) {
 			if (fCopy->IsEnabled() && be_clipboard->Lock()) {
 				be_clipboard->Clear();
 				be_clipboard->Data()->AddData("text/plain", B_MIME_TYPE,
 					fInfo->Text(), fInfo->TextLength());
 				be_clipboard->Commit();
 				be_clipboard->Unlock();
+				if (fMobile->IsMobile()) {
+					BMobileKit::ShowToast(this,
+						B_TRANSLATE("Connection info copied"));
+				}
 			}
+		} else if (message->what == kMobileToggle
+			|| message->what == kMobileToggleUI) {
+			// Flip the desktop check box and apply it the desktop's way
+			BCheckBox* box = message->what == kMobileToggle
+				? fEnabled : fUIAccess;
+			if (!box->IsEnabled())
+				return;
+			box->SetValue(box->Value() == B_CONTROL_ON
+				? B_CONTROL_OFF : B_CONTROL_ON);
+			_Update(message->what == kMobileToggle ? kToggle : kToggleUI);
 		} else if (message->what == kRefresh || message->what == kToggle
 			|| message->what == kToggleUI)
 			_Update(message->what);
@@ -141,7 +200,20 @@ private:
 		if (strcmp(fInfo->Text(), info) != 0)
 			fInfo->SetText(info);
 		fCopy->SetEnabled(running && info[0] != '\0');
+		if (fMobileView != NULL)
+			fMobileView->Refresh();
 	}
+
+public:
+	// What the mobile page shows
+	bool IsEnabledOn() const { return fEnabled->Value() == B_CONTROL_ON; }
+	bool IsAvailable() const { return fEnabled->IsEnabled(); }
+	bool UIAccessOn() const { return fUIAccess->Value() == B_CONTROL_ON; }
+	const char* Status() const { return fStatus->Text(); }
+	const char* Info() const { return fInfo->Text(); }
+	bool CanCopy() const { return fCopy->IsEnabled(); }
+
+private:
 
 	BCheckBox* fEnabled;
 	BCheckBox* fUIAccess;
@@ -149,7 +221,60 @@ private:
 	BTextView* fInfo;
 	BButton* fCopy;
 	BMessageRunner* fRunner;
+	MobileWindowSwitch* fMobile;
+	MobileSettingsView* fMobileView = NULL;
 };
+
+
+MCPMobilePage::MCPMobilePage(MCPWindow* window)
+	:
+	MobilePage(B_TRANSLATE("MCP"), BMessage('mcpR')),
+	fWindow(window)
+{
+	fTable = AddTable();
+}
+
+
+void
+MCPMobilePage::Refresh()
+{
+	MobileTableFiller fill(fTable);
+	fill.Switch(B_TRANSLATE("MCP"), fWindow->IsEnabledOn(),
+		fWindow->IsAvailable() ? new BMessage(kMobileToggle) : NULL);
+	fill.Note(B_TRANSLATE("Allow AI agents to use this computer through "
+		"the Model Context Protocol. Connected agents can run commands and "
+		"access files. Share the connection details only with agents you "
+		"trust, on a trusted network. HTTP connections are not encrypted."));
+	fill.Switch(B_TRANSLATE("Use applications"), fWindow->UIAccessOn(),
+		fWindow->IsAvailable() ? new BMessage(kMobileToggleUI) : NULL);
+	fill.Note(B_TRANSLATE("Agents read the windows and controls of running "
+		"applications and press, type and choose in them, without "
+		"screenshots. Password fields are never read; controls that ask for "
+		"confirmation wait for you."));
+	fill.Header(B_TRANSLATE("Status"));
+	fill.Note(fWindow->Status());
+	if (fWindow->CanCopy()) {
+		fill.Header(B_TRANSLATE("Connection"));
+		fill.Note(fWindow->Info(), false, be_fixed_font);
+		fill.Row(B_TRANSLATE("Copy connection info"), NULL,
+			new BMessage(kCopy))->SetGlyph(BMobileKit::B_GLYPH_ACTION);
+	}
+}
+
+
+void
+MCPMobilePage::MessageReceived(BMessage* message)
+{
+	switch (message->what) {
+		case kMobileToggle:
+		case kMobileToggleUI:
+		case kCopy:
+			Window()->PostMessage(message);
+			break;
+		default:
+			MobilePage::MessageReceived(message);
+	}
+}
 
 
 class MCPApplication : public BApplication {
