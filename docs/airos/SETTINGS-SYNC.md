@@ -67,6 +67,10 @@ bundle in the cloud, and the settings both had at the last sync:
   (the default) or **Keep this computer's**.
 - An application that is no longer set up on a computer (signed out, its
   settings removed) does not take its settings away from the other computers.
+  It gets them again when they change elsewhere, or at once when its item is
+  turned off and on again: an item turned on syncs as on a new computer.
+- Files keep their bytes (packages, databases); for the hash, JSON files leave
+  out their white space.
 
 Settings are only put in place while their application is not running. When
 it runs, they wait (the panel says so) and are put in place when it quits;
