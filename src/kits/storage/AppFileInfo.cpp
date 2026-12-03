@@ -14,6 +14,7 @@
 
 #include <AppFileInfo.h>
 #include <Bitmap.h>
+#include <DataIO.h>
 #include <File.h>
 #include <fs_attr.h>
 #include <IconUtils.h>
@@ -359,8 +360,11 @@ BAppFileInfo::GetSupportedTypes(BMessage* types) const
 			B_MESSAGE_TYPE, NULL, 0, read, &buffer);
 	}
 	// unflatten the buffer
-	if (error == B_OK)
-		error = types->Unflatten((const char*)buffer);
+	if (error == B_OK) {
+		// bounded by what was read, not by the size the data claims
+		BMemoryIO stream(buffer, read);
+		error = types->Unflatten(&stream);
+	}
 	// clean up
 	free(buffer);
 	return error;

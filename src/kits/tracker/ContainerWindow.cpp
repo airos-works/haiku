@@ -39,6 +39,7 @@ All rights reserved.
 #include <Application.h>
 #include <Catalog.h>
 #include <ControlLook.h>
+#include <DataIO.h>
 #include <Debug.h>
 #include <Directory.h>
 #include <Entry.h>
@@ -57,6 +58,7 @@ All rights reserved.
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <Screen.h>
+#include <StackOrHeapArray.h>
 #include <UnicodeChar.h>
 #include <Volume.h>
 #include <VolumeRoster.h>
@@ -4954,12 +4956,14 @@ BContainerWindow::RestoreWindowState(AttributeStreamNode* node)
 	// restore window decor settings
 	int32 size = node->Contains(kAttrWindowDecor, B_RAW_TYPE);
 	if (size > 0) {
-		char buffer[size];
-		if (((fOpenFlags & kRestoreDecor) != 0)
+		// the size comes from the attribute: not on the stack
+		BStackOrHeapArray<char, 1024> buffer(size);
+		if (buffer.IsValid() && ((fOpenFlags & kRestoreDecor) != 0)
 			&& node->Read(kAttrWindowDecor, 0, B_RAW_TYPE, size, buffer)
 				== size) {
 			BMessage decorSettings;
-			if (decorSettings.Unflatten(buffer) == B_OK)
+			BMemoryIO stream(buffer, size);
+			if (decorSettings.Unflatten(&stream) == B_OK)
 				SetDecoratorSettings(decorSettings);
 		}
 	}
