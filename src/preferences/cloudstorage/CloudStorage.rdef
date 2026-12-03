@@ -39,3 +39,5 @@ resource(8, "icloud") #'PNG ' import "icons/icloud.png";
 resource(9, "nextcloud") #'PNG ' import "icons/nextcloud.png";
 resource(10, "webdav") #'PNG ' import "icons/webdav.png";
 resource(11, "sftp") #'PNG ' import "icons/sftp.png";
+
+resource(1, "Mobile Kit") #'MOBV' $"01";

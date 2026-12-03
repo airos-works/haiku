@@ -28,6 +28,7 @@
 #include <MenuBar.h>
 #include <MenuField.h>
 #include <MenuItem.h>
+#include <MobileKit.h>
 #include <Node.h>
 #include <NodeInfo.h>
 #include <Path.h>
@@ -53,7 +54,8 @@ HWindow::HWindow(BRect rect, const char* name)
 	BWindow(rect, name, B_TITLED_WINDOW, B_AUTO_UPDATE_SIZE_LIMITS),
 	fFilePanel(NULL),
 	fPlayButton(NULL),
-	fPlayer(NULL)
+	fPlayer(NULL),
+	fNavigator(NULL)
 {
 	_InitGUI();
 
@@ -97,6 +99,10 @@ HWindow::HWindow(BRect rect, const char* name)
 		fFilePanel->SetPanelDirectory(&fPathRef);
 
 	MoveOnScreen();
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 }
 
 
@@ -133,6 +139,10 @@ void
 HWindow::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case BMobileKit::B_MOBILE_VIEW_CHANGED:
+			_SetMobileView(message->GetBool("mobile", false));
+			break;
+
 		case M_OTHER_MESSAGE:
 		{
 			BMenuField* menufield
@@ -194,6 +204,9 @@ HWindow::MessageReceived(BMessage* message)
 				get_ref_for_path(path.Path(), &fPathRef);
 				fFilePanel->SetPanelDirectory(&fPathRef);
 				fPlayButton->SetEnabled(true);
+				// the touch layout lists the new file
+				if (fNavigator != NULL)
+					fNavigator->Rebuild();
 			}
 			break;
 		}
@@ -228,6 +241,8 @@ HWindow::MessageReceived(BMessage* message)
 
 		case M_EVENT_CHANGED:
 		{
+			if (fNavigator != NULL)
+				fNavigator->RefreshSoon();
 			BMenuField* menufield
 				= dynamic_cast<BMenuField*>(FindView("filemenu"));
 			if (menufield == NULL)
@@ -295,7 +310,7 @@ HWindow::MessageReceived(BMessage* message)
 bool
 HWindow::QuitRequested()
 {
-	fFrame = Frame();
+	fFrame = fMobileMode.DesktopFrame(this);
 
 	fEventList->RemoveAll();
 	be_app->PostMessage(B_QUIT_REQUESTED);

@@ -13,6 +13,7 @@ local sources =
 	ntp.cpp
 	Time.cpp
 	TimeSettings.cpp
+	TimeWindowMobile.cpp
 	TimeWindow.cpp
 	TimeZoneListItem.cpp
 	TimeZoneListView.cpp
@@ -40,6 +41,7 @@ DoCatalogs Time :
 	ntp.cpp
 	Time.cpp
 	TimeWindow.cpp
+	TimeWindowMobile.cpp
 	TimeZoneListView.cpp
 	ZoneView.cpp
 	;

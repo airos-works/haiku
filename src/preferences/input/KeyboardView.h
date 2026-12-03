@@ -23,6 +23,7 @@
 class KeyboardView : public BGroupView
 {
 public:
+	friend class InputWindow;
 	KeyboardView();
 	virtual ~KeyboardView();
 	void	Draw(BRect frame);

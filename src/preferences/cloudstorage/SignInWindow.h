@@ -12,6 +12,8 @@
 #include <String.h>
 #include <Window.h>
 
+#include <MobileSettingsView.h>
+
 
 class BarberPole;
 class BButton;
@@ -110,6 +112,8 @@ private:
 			FoldersView*		fFolders;
 			BStringView*		fFoldersNote;
 			BButton*			fStart;
+
+			MobileDialogFitter	fFitter;
 };
 
 

@@ -40,9 +40,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <vector>
+
 
 static const uint32 kMsgTrackWindows = 'trck';
 static const uint32 kMsgScreenshotNow = 'shtN';
+// From Mobile Kit's SetDirectTouch(): "window" (BMessenger), "id" (int64,
+// which of the window's views), "rect" (BRect, screen; invalid: none),
+// "direct" (bool).
+static const uint32 kMsgDirectTouch = 'mVdt';
 
 static const bigtime_t kTrackInterval = 300000;
 // every so many polls of the windows: the Deskbar may have come back, the
@@ -82,9 +88,11 @@ private:
 			void				_UpdateWorkArea();
 			void				_UpdateHoldArea();
 			void				_SendHoldArea(const mobile_hold_area& area);
+			void				_SetDirectTouch(BMessage* message);
+			void				_PruneDirectTouch();
 			void				_HelloKeyboard();
 			void				_Launch(entry_ref ref);
-			void				_HideOverlays();
+			void				_HideOverlays(bool now = false);
 			bool				_OverlayShown();
 			void				_DismissEditMenu();
 
@@ -111,6 +119,16 @@ private:
 			int32				fPolls;
 			bool				fKeyboardShown;
 			mobile_hold_area	fHoldArea;	// as the touch filter has it
+
+			// where the applications asked for a finger to be a mouse
+			struct DirectView {
+				BMessenger		window;
+				int64			id;
+				BRect			rect;	// screen
+			};
+			std::vector<DirectView> fDirectViews;
+			mobile_direct_areas	fDirectAreas;	// as the touch filter has it
+			bool				fDirectSent;
 			int32				fFrontToken;	// the window in front
 };
 
@@ -136,9 +154,11 @@ ShellApp::ShellApp()
 	fTrackRunner(NULL),
 	fPolls(0),
 	fKeyboardShown(false),
+	fDirectSent(false),
 	fFrontToken(-1)
 {
 	memset(&fHoldArea, 0, sizeof(fHoldArea));
+	memset(&fDirectAreas, 0, sizeof(fDirectAreas));
 }
 
 
@@ -290,6 +310,11 @@ ShellApp::MessageReceived(BMessage* message)
 			message->SendReply(&reply);
 			break;
 		}
+		case kMsgDirectTouch:
+			_SetDirectTouch(message);
+			_UpdateHoldArea();
+			break;
+
 		case kMsgPulse:
 			fStatusBar->PostMessage(kMsgPulse, fStatusView);
 			fHome->PostMessage(kMsgPulse, fHome->View());
@@ -303,6 +328,7 @@ ShellApp::MessageReceived(BMessage* message)
 			if (++fPolls % kHousekeepingPolls == 0) {
 				fTracker.HideDesktop();
 				_HelloKeyboard();
+				_PruneDirectTouch();
 			}
 			fTracker.Update();
 			{
@@ -323,6 +349,10 @@ ShellApp::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgScreenChanged:
+			// The drawer and the switcher dim a picture of the screen as it
+			// was, and the edit menu points at a selection that moved.
+			_DismissEditMenu();
+			_HideOverlays(true);
 			_LayoutWindows();
 			_UpdateWorkArea();
 			_UpdateHoldArea();
@@ -610,8 +640,86 @@ ShellApp::_UpdateHoldArea()
 			area.flags |= kTouchSelect;
 		}
 	}
-	if (memcmp(&area, &fHoldArea, sizeof(area)) != 0)
+	if (memcmp(&area, &fHoldArea, sizeof(area)) != 0) {
 		_SendHoldArea(area);
+		// a new area forgets the direct rectangles
+		fDirectSent = false;
+	}
+	if (area.enabled == 0)
+		return;
+
+	// The front window's canvases, where a finger is a mouse.
+	mobile_direct_areas direct = {};
+	BRect visible = front->frame & fTracker.WorkArea();
+	for (const DirectView& view : fDirectViews) {
+		if (direct.count == kMaxDirectAreas)
+			break;
+		if (view.window != front->messenger)
+			continue;
+		BRect rect = view.rect & visible;
+		if (!rect.IsValid())
+			continue;
+		direct.rects[direct.count][0] = rect.left;
+		direct.rects[direct.count][1] = rect.top;
+		direct.rects[direct.count][2] = rect.right;
+		direct.rects[direct.count][3] = rect.bottom;
+		direct.count++;
+	}
+	if (fDirectSent && memcmp(&direct, &fDirectAreas, sizeof(direct)) == 0)
+		return;
+	port_id port = find_port(MOBILE_TOUCH_PORT);
+	if (port >= 0 && write_port_etc(port, kMobileDirectAreas, &direct,
+			sizeof(direct), B_RELATIVE_TIMEOUT, 0) == B_OK) {
+		fDirectAreas = direct;
+		fDirectSent = true;
+	}
+}
+
+
+/*!	An application says where in a window of its a finger is to be a mouse
+	(Mobile Kit's SetDirectTouch()), or no longer is.
+*/
+void
+ShellApp::_SetDirectTouch(BMessage* message)
+{
+	BMessenger window;
+	int64 id;
+	if (message->FindMessenger("window", &window) != B_OK
+		|| window.Team() != message->ReturnAddress().Team()
+		|| message->FindInt64("id", &id) != B_OK) {
+		return;
+	}
+	BRect rect = message->GetRect("rect", BRect());
+	bool direct = message->GetBool("direct", false) && rect.IsValid();
+
+	for (size_t i = 0; i < fDirectViews.size(); i++) {
+		DirectView& view = fDirectViews[i];
+		if (view.window != window || view.id != id)
+			continue;
+		if (direct)
+			view.rect = rect;
+		else
+			fDirectViews.erase(fDirectViews.begin() + i);
+		return;
+	}
+	// Plenty for any window; this only keeps a confused one in bounds.
+	if (direct && fDirectViews.size() < 256) {
+		DirectView view = { window, id, rect };
+		fDirectViews.push_back(view);
+	}
+}
+
+
+/*!	Forgets the canvases of windows that are gone. */
+void
+ShellApp::_PruneDirectTouch()
+{
+	for (size_t i = 0; i < fDirectViews.size();) {
+		if (fDirectViews[i].window.IsValid())
+			i++;
+		else
+			fDirectViews.erase(fDirectViews.begin() + i);
+	}
 }
 
 
@@ -681,15 +789,19 @@ ShellApp::_Launch(entry_ref ref)
 
 
 void
-ShellApp::_HideOverlays()
+ShellApp::_HideOverlays(bool now)
 {
 	if (fDrawerWindow->Lock()) {
-		if (!fDrawerWindow->IsHidden())
+		if (!fDrawerWindow->IsHidden() && now)
+			fDrawer->Dismiss();
+		else if (!fDrawerWindow->IsHidden())
 			fDrawer->Close();
 		fDrawerWindow->Unlock();
 	}
 	if (fTasksWindow->Lock()) {
-		if (!fTasksWindow->IsHidden())
+		if (!fTasksWindow->IsHidden() && now)
+			fTasks->Dismiss();
+		else if (!fTasksWindow->IsHidden())
 			fTasks->Close();
 		fTasksWindow->Unlock();
 	}

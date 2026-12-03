@@ -36,6 +36,20 @@ greyed out) and asks for eight touches, the glyph lighting up ridge by ridge;
 (`B_FINGERPRINT_START_WATCHING`): a reader plugged in or out, or prints
 changed by the command, show without reopening it.
 
+In air/OS Mobile (`MobileShell`) the panel has a touch layout after the
+iPhone's Touch ID settings (`FingerprintMobile.cpp`): the enrolled fingers
+as rows, each opening a page with its name (typing a new one renames the
+print) and *Delete fingerprint* (an action sheet confirms); *Edit* gives the
+rows red delete buttons. *Add a fingerprint…* lists the fingers (those
+enrolled have a check mark), then a page with a large glyph that fills in
+touch by touch, what to do next and Cancel; *Test a fingerprint* says which
+finger it recognized. *Use fingerprint for* says what asks for one (passkeys
+in Summit, applications that ask); there is no setting per use, so these
+are not switches. A window narrower than 18 touch targets is a phone (one
+column, drilling down); a wider one shows the list on the left and the page
+on the right, the test page when nothing else is open. A request started in
+one layout goes on in the other.
+
 The `fingerprint` command does the same from a Terminal:
 
 ```
@@ -52,6 +66,7 @@ Reader: Synaptics fingerprint reader (10.1)
 Enrolled: 1 (right-index)
 $ fingerprint list
 right-index   2026-12-03 11:17  FP1-20261203-7-A25A3F29-user  Right index
+$ fingerprint rename right-index "Work finger"
 $ fingerprint delete right-index
 $ fingerprint erase --yes             # every print on the reader, Windows' too
 ```
@@ -106,6 +121,10 @@ void MyWindow::MessageReceived(BMessage* message)
   poor), then `DONE` with `status`.
 - `B_FINGERPRINT_ENROLL` (`target`, `finger`, `name`): `ENROLL_PROGRESS`
   (`stage` of `stages`), `RETRY`, then `DONE` with the new print's `id`.
+- `B_FINGERPRINT_RENAME_PRINT` (`id` or `finger`, `name`): a new name for a
+  print; only the server's list keeps names, the reader is not asked (like a
+  delete it still answers `B_FINGERPRINT_NO_READER` when no reader is
+  plugged in).
 - `B_FINGERPRINT_CANCEL`, `B_FINGERPRINT_DELETE_PRINT`,
   `B_FINGERPRINT_ERASE_READER`, `B_FINGERPRINT_LIST_PRINTS`, and
   `B_FINGERPRINT_START_WATCHING`/`STOP_WATCHING` (`B_FINGERPRINT_CHANGED`

@@ -16,6 +16,8 @@
 #include <TextControl.h>
 #include <Window.h>
 
+#include <MobilePrefsKit.h>
+
 
 class AddPrinterDialog : public BWindow {
 		typedef BWindow Inherited;
@@ -44,6 +46,12 @@ private:
 			void				_AddPortSubMenu(BMenu *menu,
 									const char *transport, const char *port);
 			void 				_Update();
+
+			// Touch presentation (AddPrinterDialogMobile.cpp)
+			void				_SetMobileView(bool mobile);
+			void				_UpdateMobile();
+			bool				_HandleMobileMessage(BMessage* message);
+			void				_ChooseFrom(BMenu* menu, const char* title);
 		
 			BMessenger			fPrintersPrefletMessenger;
 
@@ -56,6 +64,11 @@ private:
 			BString 			fPrinterText;
 			BString 			fTransportText;
 			BString 			fTransportPathText;
+
+			BPrivate::MobilePrefs::WindowPresentation fPresentation;
+			BMobileKit::TableView* fMobileTable;
+			BTextControl*		fMobileName;
+			BMobileKit::MetalButton* fMobileAdd;
 };
 
 #endif // _ADD_PRINTER_DIALOG_H

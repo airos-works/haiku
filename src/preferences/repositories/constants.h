@@ -76,6 +76,10 @@ enum {
 };
 
 
+// The touch presentation shows the list again
+static const uint32 kMsgMobileRefresh = 'mRfs';
+
+
 // Repo row task state
 enum {
 	STATE_NOT_IN_QUEUE = 0,

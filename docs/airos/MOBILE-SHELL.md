@@ -38,8 +38,9 @@ does not list itself among the running applications.
 |---|---|---|
 | Status bar | `Panels.cpp` | Clock, network and battery. Tap it or pull it down for the action drawer. |
 | Navigation panel | `Panels.cpp` | Task switcher, home and close buttons; the keyboard's button on the right. Swiping up from it opens the task switcher. |
-| Home screen | `HomeScreen.cpp` | Clock, favourite applications and a dock over the desktop's own picture. Swipe up (or tap the chevron) for the drawer with the applications and preferences panels declaring Mobile Kit support; flick to scroll it, pull down to close it. |
-| Action drawer | `ActionDrawer.cpp` | Date and time, and quick settings: Network, Keyboard, Screenshot, Settings (the preferences panels). |
+| Home screen | `HomeScreen.cpp` | Clock, favourite applications and a dock over the desktop's own picture, with a **Preferences** folder last in the grid. Swipe up (or tap the chevron) for the drawer with the applications declaring Mobile Kit support and the same folder among them by name; flick to scroll it, pull down to close it. |
+| Preferences folder | `HomeScreen.cpp` | The preferences panels declaring Mobile Kit support, which are never loose on the home screen or in the drawer. Its tile shows the first nine panels' icons in small. Tapping it opens the folder over the dimmed screen, after iOS: a rounded panel with the name and a grid of the panels (up to six columns, fewer on a phone), scrolled with a finger when they do not fit. A tap outside it, its ✕ or the Home button closes it. |
+| Action drawer | `ActionDrawer.cpp` | Date and time, and quick settings: Network, Keyboard, Screenshot, Settings (opens the Preferences folder). |
 | Task switcher | `TaskSwitcher.cpp` | A card for every open window, with a picture of it: tap to switch, ✕ to close. Desktop-only windows have a labeled card and can be closed. Swipe horizontally for more cards. |
 | Windows | `WindowTracker.cpp` | Each supported application window loses its border and fills the screen between the panels (above the keyboard while it is up). Windows that cannot be that size keep theirs, centred, with a line around them. |
 | Edit menu | `EditMenu.cpp` | Cut, Copy, Paste, Select all and … over a selection a long press made (see below). The buttons type the shortcuts (Alt-X, -C, -V, -A) through the keyboard add-on, so they work in any application; … clicks the secondary button where the finger was held, for the application's own menu. A finger coming down elsewhere puts it away. |
@@ -48,7 +49,10 @@ does not list itself among the running applications.
 Sizes follow the system's font size, so the shell scales with the rest of
 the system (`Theme.h`), and the layout follows the screen: more columns and
 the date beside the time on a wide screen, the phone-like arrangement on a
-tall one. It lays itself out again when the screen changes.
+tall one. It lays itself out again when the screen changes (a tablet
+turned): the panels, home screen and keyboard take the new size, the
+applications' windows are fitted again, and an open drawer, task switcher or
+edit menu is put away, as it shows the screen as it was.
 
 ## Taking the desktop over, and giving it back
 
@@ -61,7 +65,7 @@ When it starts it
 
 - hides the Deskbar's windows and Tracker's desktop window, and shows its own
   home screen in the desktop's place;
-- switches supporting applications to their touch layouts and fits their windows to the work area;
+- switches supporting applications to their touch layouts and fits their windows to the work area, including dialogs that were prepared for it (`PrepareWindow`) before the shell started;
 - minimizes desktop-only applications and keeps their cards in the switcher.
 
 The capability declaration, window callback and touch controls are described in [Mobile Kit](MOBILE-KIT.md).
@@ -71,7 +75,8 @@ frame, whether it was minimized). The notes are kept in memory and in
 `/tmp/mobile_shell_state` (`SavedState.cpp`), written whenever they change.
 
 When it is asked to quit (`B_QUIT_REQUESTED`, or `SIGTERM`) it puts every
-window back: look and frame as noted, the windows it minimized for the home
+window back: look and frame as noted (moved onto the screen, and made
+smaller where the application lets it, if the screen changed meanwhile), the windows it minimized for the home
 screen up again in their order, windows that were minimized before still
 minimized; then the Deskbar and the desktop reappear, and the notes are
 deleted.
@@ -116,6 +121,15 @@ Both are in every image and do nothing until a running shell asks
     word by word. When it lifts, the shell shows the edit menu over the
     selection. Over Tracker's windows, whose contents are icons, a long
     press is the secondary click (context menus) instead.
+  - Where an application asked for direct touch (Mobile Kit's
+    `SetDirectTouch()`, a drawing canvas), a finger is a mouse: the press
+    goes out at once, the moves and the release as they come, with no
+    scrolling, axis lock, selection or edit menu. The application sends the
+    shell `'mVdt'` with its window's messenger, the view's rectangle on the
+    screen and the flag, again whenever the rectangle changes; the shell
+    passes the rectangles of the window in front (up to eight, clipped to it
+    and to the work area) to the filter as `kMobileDirectAreas`. A shell or
+    filter from before this ignores the message, and the finger scrolls.
 
 One fix this needed is in the system rather than in the shell: the tablet
 device add-on now sends the pointer's move before a press that lands
@@ -166,7 +180,12 @@ where the previous touch had ended.
 - The favourites and dock use a fixed order for installed mobile applications.
 - No list of notifications in the action drawer.
 - Only applications from the applications and preferences directories are
-  listed (`AppList.cpp` is where another kind of application would be added).
+  listed, including the non-packaged `apps` and `preferences` folders of
+  `/boot/system/non-packaged` and `~/config/non-packaged` (a panel copied to
+  a `preferences` folder there goes in the Preferences folder).
+- There is one folder, Preferences; the user cannot make folders or move
+  icons in and out of it.
+  `AppList.cpp` is where another kind of application would be added.
 
 ## Testing
 

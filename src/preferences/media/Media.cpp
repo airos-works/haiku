@@ -132,6 +132,7 @@ Media::ReadyToRun()
 
 	fWindow = new MediaWindow(frame, page);
 	fWindow->MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
+	fWindow->PrepareMobile();
 	fWindow->Show();
 }
 

@@ -62,7 +62,8 @@ AdvancedWindow::AdvancedWindow(const BMessenger& mainWindow,
 		B_TITLED_WINDOW, B_NOT_ZOOMABLE | B_NOT_RESIZABLE
 			| B_AUTO_UPDATE_SIZE_LIMITS | B_ASYNCHRONOUS_CONTROLS
 			| B_CLOSE_ON_ESCAPE),
-	fDevice(device)
+	fDevice(device),
+	fFitter(this)
 {
 	fSettingsView = new BluetoothSettingsView("settings", mainWindow);
 
@@ -101,13 +102,25 @@ AdvancedWindow::AdvancedWindow(const BMessenger& mainWindow,
 		.End()
 	.End();
 
+	// Only shown under the mobile shell, where the window has no tab
+	fDoneButton = new BButton("done", B_TRANSLATE("Done"),
+		new BMessage(B_QUIT_REQUESTED));
+	fDoneButton->SetExplicitAlignment(BAlignment(B_ALIGN_RIGHT,
+		B_ALIGN_MIDDLE));
+	fDoneButton->Hide();
+
 	BLayoutBuilder::Group<>(this, B_VERTICAL)
 		.SetInsets(B_USE_WINDOW_SPACING)
 		.Add(adapterBox)
 		.Add(diagnosticsBox)
+		.Add(fDoneButton)
 	.End();
 
 	CenterOnScreen();
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobile(mobile);
+	});
 
 	// Reading the adapter's properties waits for the server; do it on this
 	// window's thread once it runs.
@@ -119,6 +132,10 @@ void
 AdvancedWindow::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case BMobileKit::B_MOBILE_VIEW_CHANGED:
+			_SetMobile(message->GetBool("mobile", false));
+			break;
+
 		case kMsgLoadLocalDevice:
 			fSettingsView->SetLocalDevice(fDevice);
 			break;
@@ -154,4 +171,15 @@ AdvancedWindow::MessageReceived(BMessage* message)
 			BWindow::MessageReceived(message);
 			break;
 	}
+}
+
+
+void
+AdvancedWindow::_SetMobile(bool mobile)
+{
+	if (mobile && fDoneButton->IsHidden(fDoneButton))
+		fDoneButton->Show();
+	else if (!mobile && !fDoneButton->IsHidden(fDoneButton))
+		fDoneButton->Hide();
+	fFitter.Set(mobile);
 }

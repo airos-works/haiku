@@ -17,11 +17,13 @@
 
 #include <NetworkSettings.h>
 #include <NetworkSettingsAddOn.h>
+#include <MobileSettingsView.h>
 
 
 using namespace BNetworkKit;
 
 class BButton;
+class BCheckBox;
 class BMenu;
 class InterfaceListItem;
 class InterfaceView;
@@ -40,8 +42,19 @@ public:
 			bool				QuitRequested();
 			void				MessageReceived(BMessage* message);
 
+			void				SetMobileView(bool mobile);
+
 private:
 	typedef	BWindow				inherited;
+
+	friend class NetworkAddOnPage;
+	friend class NetworkInterfacePage;
+	friend class NetworkRootPage;
+
+			// NetworkMobile.cpp
+			MobilePage*			_MakeMobilePage(const BMessage& key);
+			bool				_MobileMessageReceived(BMessage* message);
+			void				_RefreshMobile();
 
 			void				_BuildProfilesMenu(BMenu* menu, int32 what);
 			void				_ScanInterfaces();
@@ -89,6 +102,10 @@ private:
 
 			BButton*			fRevertButton;
 			BButton*			fServiceOrderButton;
+			BCheckBox*			fShowReplicantCheckBox;
+
+			MobileWindowSwitch*	fMobile;
+			MobileSettingsView*	fMobileView;
 };
 
 

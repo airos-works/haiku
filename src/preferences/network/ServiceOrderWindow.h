@@ -10,6 +10,8 @@
 #include <StringList.h>
 #include <Window.h>
 
+#include <MobileSettingsView.h>
+
 
 class BButton;
 class ServiceOrderListView;
@@ -46,6 +48,7 @@ private:
 			BButton*			fUpButton;
 			BButton*			fDownButton;
 			BButton*			fOKButton;
+			MobileDialogFitter	fFitter;
 };
 
 

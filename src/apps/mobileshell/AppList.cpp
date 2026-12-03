@@ -48,11 +48,10 @@ static const char* kDefaultGrid[] = {
 	"application/x-vnd.Haiku-SoundRecorder",
 	"application/x-vnd.Haiku-ActivityMonitor",
 	"application/x-vnd.airos-SystemUpdater",
-	"application/x-vnd.Haiku-Screen",
-	"application/x-vnd.Haiku-Network",
-	"application/x-vnd.Haiku-Appearance",
 	NULL
 };
+// The preferences panels are not on this list: the grid ends with the
+// "Preferences" folder that holds them (HomeScreen.cpp).
 
 // What makes no sense in the shell: what it stands in for, what lives in the
 // Deskbar's tray, and what fights it for the screen.
@@ -105,12 +104,19 @@ AppList::Scan()
 	_ScanDirectory("/boot/system/apps", false);
 	_ScanDirectory("/boot/system/preferences", true);
 	_ScanDirectory("/boot/system/non-packaged/apps", false);
+	_ScanDirectory("/boot/system/non-packaged/preferences", true);
 	_ScanDirectory("/boot/home/config/apps", false);
 	_ScanDirectory("/boot/home/config/non-packaged/apps", false);
+	_ScanDirectory("/boot/home/config/non-packaged/preferences", true);
 
 	std::sort(fApps.begin(), fApps.end(), [](AppEntry* a, AppEntry* b) {
 		return a->name.ICompare(b->name) < 0;
 	});
+
+	for (AppEntry* app : fApps) {
+		if (app->preference)
+			fPreferences.push_back(app);
+	}
 
 	_LoadFavorites();
 }
@@ -145,15 +151,21 @@ AppList::_ScanDirectory(const char* path, bool preference)
 		if (info.InitCheck() != B_OK || info.GetSignature(signature) != B_OK)
 			continue;
 
-		uint32 flags = 0;
-		if (info.GetAppFlags(&flags) == B_OK && (flags & B_BACKGROUND_APP) != 0)
-			continue;
 		if (is_hidden(signature) || FindBySignature(signature) != NULL)
 			continue;
 
 		entry_ref ref;
 		if (entry.GetRef(&ref) != B_OK || !BMobileKit::SupportsMobileView(ref))
 			continue;
+
+		// Background applications are left out, except launchers that
+		// declare support themselves: the Tracker preferences launcher
+		// opens a window of Tracker's, which supports the mobile view.
+		uint32 flags = 0;
+		if (!preference && info.GetAppFlags(&flags) == B_OK
+			&& (flags & B_BACKGROUND_APP) != 0) {
+			continue;
+		}
 
 		AppEntry* app = new AppEntry;
 		app->ref = ref;
@@ -186,7 +198,8 @@ AppList::_LoadFavorites()
 			fDock.push_back(app);
 	}
 	for (int32 i = 0; kDefaultGrid[i] != NULL; i++) {
-		if (AppEntry* app = FindBySignature(kDefaultGrid[i]))
+		AppEntry* app = FindBySignature(kDefaultGrid[i]);
+		if (app != NULL && !app->preference)
 			fFavorites.push_back(app);
 	}
 }
@@ -200,6 +213,7 @@ AppList::_Clear()
 		delete app;
 	}
 	fApps.clear();
+	fPreferences.clear();
 	fFavorites.clear();
 	fDock.clear();
 }

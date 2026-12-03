@@ -10,7 +10,10 @@
 #define _TIME_WINDOW_H
 
 
+#include <String.h>
 #include <Window.h>
+
+#include <MobileSettingsPanel.h>
 
 
 class BMessage;
@@ -36,6 +39,14 @@ private:
 			void				_SendTimeChangeFinished();
 			void				_SetRevertStatus();
 
+			// touch layout (TimeWindowMobile.cpp)
+			void				_SetMobileView(bool mobile);
+			MobileSettings::FormPage* _MobileRoot();
+			MobileSettings::FormPage* _MobileDateTimePage();
+			MobileSettings::FormPage* _MobileZonePage();
+			MobileSettings::FormPage* _MobileNetworkPage();
+			MobileSettings::FormPage* _MobileClockPage();
+
 			TTimeBaseView*		fBaseView;
 
 			BTabView*			fTabView;
@@ -45,6 +56,10 @@ private:
 			ClockView*			fClockView;
 
 			BButton*			fRevertButton;
+
+			MobileSettings::WindowMode fMobileMode;
+			MobileSettings::Navigator* fNavigator;
+			BString				fMobileServer;
 };
 
 

@@ -303,7 +303,8 @@ ServiceOrderWindow::ServiceOrderWindow(BWindow* parent,
 		B_MODAL_WINDOW_LOOK, B_MODAL_APP_WINDOW_FEEL,
 		B_NOT_ZOOMABLE | B_NOT_MINIMIZABLE | B_ASYNCHRONOUS_CONTROLS
 			| B_AUTO_UPDATE_SIZE_LIMITS | B_CLOSE_ON_ESCAPE),
-	fTarget(target)
+	fTarget(target),
+	fFitter(this)
 {
 	BTextView* explanation = new BTextView("explanation");
 	explanation->SetText(B_TRANSLATE("Drag the services into the order in "
@@ -367,11 +368,15 @@ ServiceOrderWindow::ServiceOrderWindow(BWindow* parent,
 	explanation->SetExplicitMinSize(BSize(width, lines * lineHeight));
 	ResizeToPreferred();
 	CenterIn(parent->Frame());
+
+	// Under the mobile shell the window fills the screen like a sheet
+	fFitter.Prepare();
 }
 
 
 ServiceOrderWindow::~ServiceOrderWindow()
 {
+	fFitter.Restore();
 	while (fListView->CountItems() > 0)
 		delete fListView->RemoveItem((int32)0);
 }
@@ -381,6 +386,10 @@ void
 ServiceOrderWindow::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case BMobileKit::B_MOBILE_VIEW_CHANGED:
+			fFitter.Set(message->GetBool("mobile", false));
+			break;
+
 		case kMsgMoveUp:
 		case kMsgMoveDown:
 		{

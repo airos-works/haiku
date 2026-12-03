@@ -18,6 +18,7 @@ Application Screen :
 	ScreenMode.cpp
 	ScreenSettings.cpp
 	ScreenWindow.cpp
+	ScreenWindowMobile.cpp
 	Utility.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] localestub libaccelerantscommon.a
 	: Screen.rdef
@@ -37,4 +38,5 @@ DoCatalogs Screen :
 	RefreshWindow.cpp
 	ScreenApplication.cpp
 	ScreenWindow.cpp
+	ScreenWindowMobile.cpp
 	;

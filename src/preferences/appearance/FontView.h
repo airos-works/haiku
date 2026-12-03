@@ -36,6 +36,9 @@ public:
 			bool				IsDefaultable();
 			bool				IsRevertable();
 
+			// for the touch layout (AppearanceMobile.cpp): "plain",
+			// "bold", "fixed" or "menu"
+			FontSelectionView*	SelectionView(const char* name) const;
 
 
 private:

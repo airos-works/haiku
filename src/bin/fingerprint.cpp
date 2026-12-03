@@ -234,6 +234,7 @@ usage(int exitCode)
 		"       fingerprint enroll <finger> [<name>]\n"
 		"       fingerprint verify [--no-prompt] [--timeout <seconds>] "
 			"[<reason>]\n"
+		"       fingerprint rename <finger> <name>\n"
 		"       fingerprint delete <finger>\n"
 		"       fingerprint erase --yes\n"
 		"\n"
@@ -363,6 +364,26 @@ main(int argc, char** argv)
 			return 1;
 		}
 		printf("Deleted.\n");
+		return 0;
+	}
+
+	if (strcmp(command, "rename") == 0) {
+		if (argc < 4)
+			return usage(1);
+		BMessage request(B_FINGERPRINT_RENAME_PRINT);
+		int32 finger = parse_finger(argv[2]);
+		if (finger > 0)
+			request.AddInt32("finger", finger);
+		else
+			request.AddString("id", argv[2]);
+		request.AddString("name", argv[3]);
+		BMessage reply;
+		status_t status = send_request(request, reply);
+		if (status != B_OK) {
+			fprintf(stderr, "fingerprint: %s\n", result_string(status));
+			return 1;
+		}
+		printf("Renamed.\n");
 		return 0;
 	}
 

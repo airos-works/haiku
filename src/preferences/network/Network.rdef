@@ -43,3 +43,5 @@ resource vector_icon {
 	$"050108000A0301091001178100040A070109000A08010E000A09020C0D00"
 };
 
+
+resource(1, "Mobile Kit") #'MOBV' $"01";

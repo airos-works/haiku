@@ -3,12 +3,13 @@ SubDir HAIKU_TOP src preferences screensaver ;
 UseHeaders [ FDirName $(HAIKU_TOP) headers os add-ons screen_saver ] : true ;
 	# we also need our headers when build for BeOS
 
-UsePrivateHeaders screen_saver ;
+UsePrivateHeaders screen_saver shared ;
 SubDirSysHdrs $(SUBDIR) ;
 
 Application ScreenSaver :
 	ScreenSaverApp.cpp
 	ScreenSaverWindow.cpp
+	ScreenSaverWindowMobile.cpp
 	PasswordWindow.cpp
 	PreviewView.cpp
 	ScreenCornerSelector.cpp
@@ -31,4 +32,5 @@ DoCatalogs ScreenSaver :
 	PasswordWindow.cpp
 	PreviewView.cpp
 	ScreenSaverWindow.cpp
+	ScreenSaverWindowMobile.cpp
 	;

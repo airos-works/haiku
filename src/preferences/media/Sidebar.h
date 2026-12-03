@@ -24,6 +24,7 @@ public:
 			bool				IsHeading() const { return fKey.IsEmpty(); }
 			const BString&		Key() const { return fKey; }
 			const BString&		Title() const { return fTitle; }
+			const BString&		Subtitle() const { return fSubtitle; }
 
 	virtual	void				DrawItem(BView* owner, BRect frame,
 									bool complete = false);

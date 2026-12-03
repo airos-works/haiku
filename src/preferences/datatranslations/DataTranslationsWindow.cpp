@@ -59,7 +59,12 @@ DataTranslationsWindow::DataTranslationsWindow()
 		B_TRANSLATE_SYSTEM_NAME("DataTranslations"),
 		B_TITLED_WINDOW, B_ASYNCHRONOUS_CONTROLS | B_NOT_RESIZABLE
 			| B_NOT_ZOOMABLE | B_AUTO_UPDATE_SIZE_LIMITS),
-	fRelease(NULL)
+	fRelease(NULL),
+	fMobileNavigation(NULL),
+	fMobileList(NULL),
+	fMobileDetailHolder(NULL),
+	fMobileTranslator(-1),
+	fMobileRelease(NULL)
 {
 	MoveTo(DataTranslationsSettings::Instance()->WindowCorner());
 
@@ -74,6 +79,10 @@ DataTranslationsWindow::DataTranslationsWindow()
 	BTranslatorRoster* roster = BTranslatorRoster::Default();
 	roster->StartWatching(this);
 
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
+
 	Show();
 }
 
@@ -82,6 +91,7 @@ DataTranslationsWindow::~DataTranslationsWindow()
 {
 	BTranslatorRoster* roster = BTranslatorRoster::Default();
 	roster->StopWatching(this);
+	_SetMobileView(false);
 }
 
 
@@ -352,6 +362,9 @@ DataTranslationsWindow::_ShowInfoAlert(int32 id)
 void
 DataTranslationsWindow::MessageReceived(BMessage* message)
 {
+	if (_HandleMobileMessage(message))
+		return;
+
 	switch (message->what) {
 		case kMsgTranslatorInfo:
 		{
@@ -423,6 +436,7 @@ DataTranslationsWindow::MessageReceived(BMessage* message)
 			}
 
 			fTranslatorListView->SortItems();
+			_UpdateMobileList();
 			break;
 		}
 
@@ -444,6 +458,7 @@ DataTranslationsWindow::MessageReceived(BMessage* message)
 					}
 				}
 			}
+			_UpdateMobileList();
 			break;
 		}
 

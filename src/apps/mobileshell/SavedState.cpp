@@ -16,11 +16,14 @@
 #include <Messenger.h>
 #include <Path.h>
 #include <Roster.h>
+#include <Screen.h>
 #include <Window.h>
 
 #include <MessengerPrivate.h>
 #include <WindowInfo.h>
 
+#include <algorithm>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -36,6 +39,41 @@ state_path(BPath& path)
 	if (status == B_OK)
 		status = path.Append("mobile_shell_state");
 	return status;
+}
+
+
+/*!	\a frame moved onto the screen as it is now, and made smaller where it
+	no longer fits, with room for the window's border and tab: the screen
+	may have changed since the frame was noted (a tablet turned).
+*/
+static BRect
+fit_to_screen(BRect frame, int32 look)
+{
+	BRect screen = BScreen().Frame();
+	if (!screen.IsValid())
+		return frame;
+
+	// as app_server's decorator measures them
+	if (look != B_NO_BORDER_WINDOW_LOOK) {
+		float border = floorf(5 * std::max(be_bold_font->Size() / 12, 1.0f));
+		screen.InsetBy(border, border);
+		if (look == B_TITLED_WINDOW_LOOK || look == B_DOCUMENT_WINDOW_LOOK
+			|| look == B_FLOATING_WINDOW_LOOK) {
+			font_height height;
+			be_bold_font->GetHeight(&height);
+			screen.top += ceilf(height.ascent + height.descent
+				+ border * 1.4f);
+		}
+	}
+	if (screen.Contains(frame) || !screen.IsValid())
+		return frame;
+
+	frame.right = frame.left + std::min(frame.Width(), screen.Width());
+	frame.bottom = frame.top + std::min(frame.Height(), screen.Height());
+	frame.OffsetTo(
+		std::clamp(frame.left, screen.left, screen.right - frame.Width()),
+		std::clamp(frame.top, screen.top, screen.bottom - frame.Height()));
+	return frame;
 }
 
 
@@ -208,15 +246,16 @@ SavedState::Restore()
 			mode.AddBool("mobile", false);
 			messenger.SendMessage(&mode, (BHandler*)NULL, kSendTimeout);
 
+			int32 savedLook = saved->look >= 0 ? saved->look
+				: (int32)B_TITLED_WINDOW_LOOK;
 			BMessage look(B_SET_PROPERTY);
 			look.AddSpecifier("Look");
-			look.AddInt32("data", saved->look >= 0 ? saved->look
-				: (int32)B_TITLED_WINDOW_LOOK);
+			look.AddInt32("data", savedLook);
 			messenger.SendMessage(&look, (BHandler*)NULL, kSendTimeout);
 
 			BMessage frame(B_SET_PROPERTY);
 			frame.AddSpecifier("Frame");
-			frame.AddRect("data", saved->frame);
+			frame.AddRect("data", fit_to_screen(saved->frame, savedLook));
 			messenger.SendMessage(&frame, (BHandler*)NULL, kSendTimeout);
 		}
 

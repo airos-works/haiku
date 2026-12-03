@@ -15,6 +15,8 @@
 #include <TrackerAddOnAppLaunch.h>
 #include <Window.h>
 
+#include <MobilePreferences.h>
+
 #include "BackgroundsView.h"
 
 
@@ -30,6 +32,7 @@ public:
 							BackgroundsWindow();
 
 			void			RefsReceived(BMessage* message);
+	virtual	void			MessageReceived(BMessage* message);
 
 protected:
 	virtual	bool			QuitRequested();
@@ -37,6 +40,8 @@ protected:
 								bool active);
 
 			BackgroundsView*	fBackgroundsView;
+			BMobilePreferences::Navigator* fMobile;
+			BMobilePreferences::Presentation fPresentation;
 };
 
 
@@ -106,14 +111,35 @@ BackgroundsWindow::BackgroundsWindow()
 {
 	fBackgroundsView = new BackgroundsView();
 
-	BLayoutBuilder::Group<>(this)
-		.AddGroup(B_HORIZONTAL, 0)
-			.Add(fBackgroundsView)
-			.End()
+	fMobile = fBackgroundsView->CreateMobileView();
+
+	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(fBackgroundsView)
+		.Add(fMobile)
 		.End();
 
 	if (!fBackgroundsView->FoundPositionSetting())
 		CenterOnScreen();
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		if (fPresentation.Set(this, fBackgroundsView, fMobile, mobile))
+			fBackgroundsView->SetMobile(mobile);
+	});
+}
+
+
+void
+BackgroundsWindow::MessageReceived(BMessage* message)
+{
+	if (message->what == BMobileKit::B_MOBILE_VIEW_CHANGED) {
+		bool mobile = message->GetBool("mobile", false);
+		if (fPresentation.Set(this, fBackgroundsView, fMobile, mobile))
+			fBackgroundsView->SetMobile(mobile);
+		return;
+	}
+	if (fBackgroundsView->MobileMessage(message))
+		return;
+	BWindow::MessageReceived(message);
 }
 
 
@@ -128,7 +154,8 @@ BackgroundsWindow::RefsReceived(BMessage* message)
 bool
 BackgroundsWindow::QuitRequested()
 {
-	fBackgroundsView->SaveSettings();
+	fBackgroundsView->SaveSettings(
+		fPresentation.DesktopFrame(this).LeftTop());
 	be_app->PostMessage(B_QUIT_REQUESTED);
 
 	return true;

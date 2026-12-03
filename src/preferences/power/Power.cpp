@@ -16,6 +16,8 @@
 #include <StringView.h>
 #include <Window.h>
 
+#include <MobilePreferences.h>
+
 #include <driver_settings.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +29,14 @@
 static const char* kSettingsName = "system/power";
 
 static const uint32 kChanged = 'pchg';
+
+// the touch layout's rows (PowerWindow::_RefreshMobile())
+static const uint32 kMobileToggle = 'pmTg';		// "control": BCheckBox*
+static const uint32 kMobileOpen = 'pmOp';		// "page": the page's id
+static const uint32 kMobileChoose = 'pmCh';		// "field" (BMenuField*) and
+												// "choice", or "brightness"
+
+using namespace BMobilePreferences;
 
 static const char* kLidActions[] = { "sleep", "display_off", "nothing" };
 
@@ -125,30 +135,219 @@ public:
 			.Add(fExternalAwake, 1, 1)
 			.AddMenuField(fDeepSleep, 0, 2);
 
-		BLayoutBuilder::Group<>(this, B_VERTICAL, B_USE_DEFAULT_SPACING)
+		fDesktop = new BGroupView("desktop", B_VERTICAL,
+			B_USE_DEFAULT_SPACING);
+		BLayoutBuilder::Group<>(fDesktop)
 			.SetInsets(B_USE_WINDOW_INSETS)
 			.Add(battery)
 			.Add(ac)
 			.Add(lid);
 
+		// The touch layout: the same settings as table rows.
+		fMobile = new Navigator("mobile", false);
+		fMobile->SetRoot(new Page("root", B_TRANSLATE_SYSTEM_NAME("Power")));
+		fMobile->Hide();
+
+		BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+			.Add(fDesktop)
+			.Add(fMobile);
+
 		_Load();
 		CenterOnScreen();
+
+		BMobileKit::PrepareWindow(this, [this](bool mobile) {
+			_SetMobileView(mobile);
+		});
 	}
 
 	virtual void MessageReceived(BMessage* message)
 	{
-		if (message->what == kChanged) {
-			fBatteryBrightness->SetEnabled(
-				fDimOnBattery->Value() == B_CONTROL_ON);
-			_UpdateDeepSleep();
-			// (the slider sends one while it is dragged; the daemon only
-			// reads the file when the power source changes)
-			_Save();
-		} else
-			BWindow::MessageReceived(message);
+		switch (message->what) {
+			case kChanged:
+				_Changed();
+				break;
+
+			case BMobileKit::B_MOBILE_VIEW_CHANGED:
+				_SetMobileView(message->GetBool("mobile", false));
+				break;
+
+			case kMobileToggle:
+			{
+				BCheckBox* control = NULL;
+				if (message->FindPointer("control", (void**)&control) == B_OK
+					&& control != NULL) {
+					control->SetValue(control->Value() == B_CONTROL_ON
+						? B_CONTROL_OFF : B_CONTROL_ON);
+					_Changed();
+				}
+				break;
+			}
+
+			case kMobileOpen:
+			{
+				const char* id = message->GetString("page", "");
+				Page* page = new Page(id, message->GetString("title", ""));
+				fMobile->Push(page);
+				_BuildPage(page);
+				break;
+			}
+
+			case kMobileChoose:
+			{
+				BMenuField* field = NULL;
+				int32 brightness;
+				if (message->FindInt32("brightness", &brightness) == B_OK)
+					fBatteryBrightness->SetValue(brightness);
+				else if (message->FindPointer("field", (void**)&field) == B_OK
+					&& field != NULL) {
+					BMenuItem* item = field->Menu()->ItemAt(
+						message->GetInt32("choice", 0));
+					if (item != NULL)
+						item->SetMarked(true);
+				}
+				_Changed();
+				// a choice made, back to the list it was chosen for
+				fMobile->Back(fMobile->TopPage());
+				break;
+			}
+
+			default:
+				BWindow::MessageReceived(message);
+		}
 	}
 
 private:
+	void _Changed()
+	{
+		fBatteryBrightness->SetEnabled(
+			fDimOnBattery->Value() == B_CONTROL_ON);
+		_UpdateDeepSleep();
+		// (the slider sends one while it is dragged; the daemon only
+		// reads the file when the power source changes)
+		_Save();
+		_RefreshMobile();
+	}
+
+	void _SetMobileView(bool mobile)
+	{
+		if (!fPresentation.Set(this, fDesktop, fMobile, mobile))
+			return;
+		if (mobile) {
+			fMobile->PopToRoot();
+			_RefreshMobile();
+		}
+	}
+
+	void _RefreshMobile()
+	{
+		if (!fPresentation.IsMobile())
+			return;
+		fMobile->ForEachPage([this](Page* page) { _BuildPage(page); });
+	}
+
+	static BMessage* _Toggle(BCheckBox* control)
+	{
+		BMessage* message = new BMessage(kMobileToggle);
+		message->AddPointer("control", control);
+		return message;
+	}
+
+	static BMessage* _Open(const char* page, const char* title)
+	{
+		BMessage* message = new BMessage(kMobileOpen);
+		message->AddString("page", page);
+		message->AddString("title", title);
+		return message;
+	}
+
+	static const char* _Marked(BMenuField* field)
+	{
+		BMenuItem* item = field->Menu()->FindMarked();
+		return item != NULL ? item->Label() : "";
+	}
+
+	// The rows of a page: the settings of the desktop window, grouped as
+	// there, and a page for each list of choices.
+	void _BuildPage(Page* page)
+	{
+		TableView* table = page->Table();
+		table->RemoveRows();
+
+		if (page->Is("root")) {
+			AddHeader(table, B_TRANSLATE("On battery"));
+			AddSwitch(table, B_TRANSLATE("Save power"),
+				B_TRANSLATE("Slower, but the battery lasts longer"),
+				fBatterySaving->Value() == B_CONTROL_ON,
+				_Toggle(fBatterySaving));
+			AddSwitch(table, B_TRANSLATE("Dim the display when unplugged"),
+				NULL, fDimOnBattery->Value() == B_CONTROL_ON,
+				_Toggle(fDimOnBattery));
+			if (fDimOnBattery->Value() == B_CONTROL_ON) {
+				BString percent;
+				percent.SetToFormat("%" B_PRId32 "%%",
+					fBatteryBrightness->Value());
+				AddRow(table, B_TRANSLATE("Display brightness at most"),
+					percent, _Open("brightness",
+						B_TRANSLATE("Brightness")));
+			}
+
+			AddHeader(table, B_TRANSLATE("Plugged in"));
+			AddSwitch(table, B_TRANSLATE("Save power"),
+				B_TRANSLATE("Slower, but quieter and cooler"),
+				fACSaving->Value() == B_CONTROL_ON, _Toggle(fACSaving));
+
+			AddHeader(table, B_TRANSLATE("Lid"));
+			AddRow(table, B_TRANSLATE("When the lid is closed"),
+				_Marked(fLidAction), _Open("lid", B_TRANSLATE("Lid")));
+			if (fExternalAwake->IsEnabled()) {
+				AddSwitch(table,
+					B_TRANSLATE("Keep working on external displays"),
+					B_TRANSLATE("Only the computer's own display turns off"),
+					fExternalAwake->Value() == B_CONTROL_ON,
+					_Toggle(fExternalAwake));
+			}
+			if (fDeepSleep->IsEnabled()) {
+				AddRow(table, B_TRANSLATE("Sleep deeper after"),
+					_Marked(fDeepSleep), _Open("deep sleep",
+						B_TRANSLATE("Deep sleep")));
+			}
+			return;
+		}
+
+		if (page->Is("brightness")) {
+			AddHeader(table, B_TRANSLATE("Display brightness at most"));
+			for (int32 value = 100; value >= 10; value -= 10) {
+				BString label;
+				label.SetToFormat("%" B_PRId32 "%%", value);
+				BMessage* message = new BMessage(kMobileChoose);
+				message->AddInt32("brightness", value);
+				int32 current = fBatteryBrightness->Value();
+				AddChoice(table, label, current > value - 10
+					&& current <= value, message);
+			}
+			return;
+		}
+
+		BMenuField* field = page->Is("lid") ? fLidAction : fDeepSleep;
+		AddHeader(table, page->Is("lid")
+			? B_TRANSLATE("When the lid is closed")
+			: B_TRANSLATE("Sleep deeper after"));
+		BMenu* menu = field->Menu();
+		for (int32 i = 0; i < menu->CountItems(); i++) {
+			BMessage* message = new BMessage(kMobileChoose);
+			message->AddPointer("field", field);
+			message->AddInt32("choice", i);
+			AddChoice(table, menu->ItemAt(i)->Label(),
+				menu->ItemAt(i)->IsMarked(), message);
+		}
+		if (field == fDeepSleep) {
+			TableRow* note = new TableRow(B_TRANSLATE("The graphics sleep, "
+				"too: the battery lasts longer, waking up takes a little "
+				"longer."));
+			table->AddItem(note);
+		}
+	}
+
 	void _UpdateDeepSleep()
 	{
 		// (only sleeping can get deeper)
@@ -277,6 +476,10 @@ private:
 	BMenuField* fLidAction;
 	BCheckBox* fExternalAwake;
 	BMenuField* fDeepSleep;
+
+	BGroupView* fDesktop;
+	Navigator* fMobile;
+	Presentation fPresentation;
 };
 
 

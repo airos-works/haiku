@@ -32,7 +32,12 @@ RepositoriesWindow::RepositoriesWindow()
 		B_TITLED_WINDOW, B_NOT_ZOOMABLE | B_ASYNCHRONOUS_CONTROLS
 			| B_AUTO_UPDATE_SIZE_LIMITS),
 	fAddWindow(NULL),
-	fPackageNodeStatus(B_ERROR)
+	fPackageNodeStatus(B_ERROR),
+	fMobileNavigation(NULL),
+	fMobileList(NULL),
+	fMobileDetail(NULL),
+	fMobileUrl(NULL),
+	fMobileAdding(false)
 {
 	fView = new RepositoriesView();
 	BLayoutBuilder::Group<>(this, B_VERTICAL).Add(fView).End();
@@ -48,6 +53,10 @@ RepositoriesWindow::RepositoriesWindow()
 	}
 	else
 		MoveTo(frame.left, frame.top);
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 	Show();
 
 	fMessenger.SetTo(this);
@@ -78,6 +87,7 @@ RepositoriesWindow::RepositoriesWindow()
 
 RepositoriesWindow::~RepositoriesWindow()
 {
+	_SetMobileView(false);
 	_StopWatching();
 }
 
@@ -125,6 +135,9 @@ RepositoriesWindow::QuitRequested()
 void
 RepositoriesWindow::MessageReceived(BMessage* message)
 {
+	if (_HandleMobileMessage(message))
+		return;
+
 	switch (message->what)
 	{
 		case ADD_REPO_WINDOW:

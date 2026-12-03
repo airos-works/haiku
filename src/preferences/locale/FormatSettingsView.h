@@ -28,6 +28,7 @@ static const uint32 kMsgFilesystemTranslationChanged = 'fsys';
 
 class FormatSettingsView : public BView {
 public:
+	friend class LocaleWindow;
 								FormatSettingsView();
 								~FormatSettingsView();
 

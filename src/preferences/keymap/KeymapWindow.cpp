@@ -28,6 +28,7 @@
 #include <MenuBar.h>
 #include <MenuField.h>
 #include <MenuItem.h>
+#include <MobileKit.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <Screen.h>
@@ -45,9 +46,6 @@
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "Keymap window"
 
-
-static const uint32 kMsgMenuFileOpen = 'mMFO';
-static const uint32 kMsgMenuFileSaveAs = 'mMFA';
 
 static const uint32 kChangeKeyboardLayout = 'cKyL';
 
@@ -88,7 +86,8 @@ KeymapWindow::KeymapWindow()
 	:
 	BWindow(BRect(80, 50, kDefaultWidth, kDefaultHeight),
 		B_TRANSLATE_SYSTEM_NAME("Keymap"), B_TITLED_WINDOW,
-		B_ASYNCHRONOUS_CONTROLS | B_AUTO_UPDATE_SIZE_LIMITS)
+		B_ASYNCHRONOUS_CONTROLS | B_AUTO_UPDATE_SIZE_LIMITS),
+	fNavigator(NULL)
 {
 	// If the window doesn't fit the screen, make it smaller but keep the
 	// aspect ratio
@@ -173,6 +172,10 @@ KeymapWindow::KeymapWindow()
 	} else
 		CenterOnScreen();
 
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
+
 	// TODO: this might be a bug in the interface kit, but scrolling to
 	// selection does not correctly work unless the window is shown.
 	Show();
@@ -194,6 +197,9 @@ KeymapWindow::KeymapWindow()
 
 	_UpdateDeadKeyMenu();
 	_UpdateSwitchShortcutButton();
+
+	if (fNavigator != NULL)
+		fNavigator->Refresh();
 
 	Unlock();
 }
@@ -219,7 +225,16 @@ KeymapWindow::QuitRequested()
 void
 KeymapWindow::MessageReceived(BMessage* message)
 {
+	// the touch layout shows what the message changed (selecting a map in a
+	// list loads it through a message of its own)
+	if (fNavigator != NULL && fMobileMode.IsMobile())
+		fNavigator->RefreshSoon();
+
 	switch (message->what) {
+		case BMobileKit::B_MOBILE_VIEW_CHANGED:
+			_SetMobileView(message->GetBool("mobile", false));
+			break;
+
 		case B_SIMPLE_DATA:
 		case B_REFS_RECEIVED:
 		{
@@ -250,6 +265,9 @@ KeymapWindow::MessageReceived(BMessage* message)
 				_FillUserMaps();
 				fCurrentMapName = name;
 				_SelectCurrentMap();
+				// the touch layout lists the saved keymap
+				if (fNavigator != NULL)
+					fNavigator->Rebuild();
 			}
 			break;
 		}
@@ -1120,7 +1138,7 @@ KeymapWindow::_SaveSettings()
 		return status;
 
 	BMessage settings('keym');
-	settings.AddRect("window frame", Frame());
+	settings.AddRect("window frame", fMobileMode.DesktopFrame(this));
 
 	BPath path = _GetMarkedKeyboardLayoutPath(fLayoutMenu);
 	if (path.InitCheck() == B_OK)

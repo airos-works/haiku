@@ -7,6 +7,8 @@
 
 #include "BluetoothWindow.h"
 
+#include <MobileKit.h>
+
 #include <Alert.h>
 #include <Application.h>
 #include <Button.h>
@@ -233,7 +235,10 @@ BluetoothWindow::BluetoothWindow()
 	fOperationClockOffset(0),
 	fOperationStage(-1),
 	fOperationStarted(0),
-	fMinimized(false)
+	fMinimized(false),
+	fMobile(NULL),
+	fMobileView(NULL),
+	fMobileRefreshPending(false)
 {
 	fNames.Load();
 
@@ -364,7 +369,8 @@ BluetoothWindow::BluetoothWindow()
 	pairedScroll->SetExplicitMinSize(BSize(rowHeight * 9, rowHeight * 2.2f));
 	nearbyScroll->SetExplicitMinSize(BSize(rowHeight * 9, rowHeight * 7.2f));
 
-	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+	BGroupView* desktop = new BGroupView(B_VERTICAL, 0);
+	BLayoutBuilder::Group<>(desktop, B_VERTICAL, 0)
 		.Add(menuBar)
 		.AddGroup(B_VERTICAL)
 			.SetInsets(B_USE_WINDOW_SPACING)
@@ -404,6 +410,9 @@ BluetoothWindow::BluetoothWindow()
 		.End()
 	.End();
 
+	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(desktop);
+
 	fScanner = new NearbyScanner(this);
 	AddHandler(fScanner);
 
@@ -416,11 +425,19 @@ BluetoothWindow::BluetoothWindow()
 	_UpdatePairedButtons();
 	_UpdateNearbyButtons();
 	_UpdateScanStatus();
+
+	fMobile = new MobileWindowSwitch(this, desktop);
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		SetMobileView(mobile);
+	});
 }
 
 
 BluetoothWindow::~BluetoothWindow()
 {
+	fMobileView = NULL;
+	delete fMobile;
+	fMobile = NULL;
 	delete fTickRunner;
 	RemoveHandler(fScanner);
 	delete fScanner;
@@ -466,6 +483,9 @@ BluetoothWindow::Minimize(bool minimize)
 void
 BluetoothWindow::MessageReceived(BMessage* message)
 {
+	if (_MobileMessageReceived(message))
+		return;
+
 	switch (message->what) {
 		case kMsgTick:
 		{
@@ -1223,6 +1243,7 @@ BluetoothWindow::_ClearPaired()
 void
 BluetoothWindow::_UpdatePairedItem(PairedDevice* device)
 {
+	_RefreshMobile();
 	if (device->item == NULL)
 		return;
 
@@ -1261,6 +1282,7 @@ BluetoothWindow::_UpdatePairedItem(PairedDevice* device)
 void
 BluetoothWindow::_UpdatePairedButtons()
 {
+	_RefreshMobile();
 	PairedDevice* device = _SelectedPaired();
 	bool idle = fOperation == OPERATION_NONE;
 	bool classic = device != NULL && !device->isLE && fServerRunning
@@ -1438,6 +1460,7 @@ BluetoothWindow::_Nearby(const uint8 address[6])
 void
 BluetoothWindow::_UpdateNearbyItem(NearbyDevice* device)
 {
+	_RefreshMobile();
 	bool operationDevice = fOperation != OPERATION_NONE
 		&& fOperationKey == device->key && !fOperationFromPaired;
 	bool twinListed = device->companionOf != 0
@@ -1586,6 +1609,7 @@ BluetoothWindow::_ExpireNearby()
 void
 BluetoothWindow::_UpdateNearbyButtons()
 {
+	_RefreshMobile();
 	NearbyDevice* device = _SelectedNearby();
 	fPairButton->SetEnabled(device != NULL && device->CanConnect()
 		&& fOperation == OPERATION_NONE && fServerRunning
@@ -1608,6 +1632,7 @@ BluetoothWindow::_SelectedNearby() const
 void
 BluetoothWindow::_UpdateScanStatus()
 {
+	_RefreshMobile();
 	if (fScanner->IsSearching() && fSearchingSince == 0)
 		fSearchingSince = system_time();
 	else if (!fScanner->IsSearching())
@@ -2012,6 +2037,7 @@ void
 BluetoothWindow::_ShowStatus(const BString& title, const BString& text,
 	bool showLog)
 {
+	_RefreshMobile();
 	fStatusTitle->SetText(title);
 	fStatusText->SetText(text);
 
@@ -2029,6 +2055,7 @@ BluetoothWindow::_ShowStatus(const BString& title, const BString& text,
 void
 BluetoothWindow::_HideStatus()
 {
+	_RefreshMobile();
 	if (!fStatusView->IsHidden(fStatusView))
 		fStatusView->Hide();
 }

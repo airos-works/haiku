@@ -24,6 +24,7 @@
 #include <LayoutBuilder.h>
 #include <MediaRoster.h>
 #include <MessageRunner.h>
+#include <MobileKit.h>
 #include <LaunchRoster.h>
 #include <Path.h>
 #include <PropertyInfo.h>
@@ -58,8 +59,6 @@ static property_info sProperties[] = {
 
 
 static const char* kMediaServerJob = "x-vnd.haiku-media_server";
-static const char* kRestartPageKey = "restarting";
-static const char* kServerPageKey = "server";
 
 
 static float
@@ -93,7 +92,9 @@ MediaWindow::MediaWindow(BRect frame, const char* page)
 	fServerRunning(false),
 	fWatching(false),
 	fRestartThread(-1),
-	fRescanRunner(NULL)
+	fRescanRunner(NULL),
+	fDesktopSlot(NULL),
+	fNavigator(NULL)
 {
 	_InitWindow();
 
@@ -109,6 +110,10 @@ MediaWindow::MediaWindow(BRect frame, const char* page)
 MediaWindow::~MediaWindow()
 {
 	delete fRescanRunner;
+
+	// the pages go back where the desktop layout deletes them
+	if (fNavigator != NULL)
+		_MobileRelease();
 
 	BMediaRoster* roster = BMediaRoster::CurrentRoster();
 	if (fWatching && roster != NULL) {
@@ -144,7 +149,7 @@ MediaWindow::QuitRequested()
 	}
 
 	BMessage settings;
-	settings.AddRect("frame", Frame());
+	settings.AddRect("frame", fMobileMode.DesktopFrame(this));
 	settings.AddString("page", fPageKey == kServerPageKey
 		|| fPageKey == kRestartPageKey ? fWantedKey : fPageKey);
 	save_media_settings(settings);
@@ -236,6 +241,10 @@ MediaWindow::MessageReceived(BMessage* message)
 		return;
 
 	switch (message->what) {
+		case BMobileKit::B_MOBILE_VIEW_CHANGED:
+			_SetMobileView(message->GetBool("mobile", false));
+			break;
+
 		case kMsgSidebarSelection:
 		{
 			const char* key;
@@ -252,7 +261,10 @@ MediaWindow::MessageReceived(BMessage* message)
 			const char* key;
 			if (fRestartThread < 0
 				&& message->FindString("key", &key) == B_OK) {
-				_ShowPage(key);
+				if (fMobileMode.IsMobile())
+					_MobileOpen(key);
+				else
+					_ShowPage(key);
 			}
 			break;
 		}
@@ -372,6 +384,8 @@ MediaWindow::MessageReceived(BMessage* message)
 				fPageKey = "";
 			}
 			_Rescan(true);
+			if (fNavigator != NULL && fMobileMode.IsMobile())
+				fNavigator->Reset();
 			break;
 		}
 
@@ -438,11 +452,14 @@ MediaWindow::_InitWindow()
 
 	fPageHolder = new BGroupView(B_VERTICAL, 0);
 	fPageHolder->SetExplicitMinSize(BSize(ceilf(400 * scale), 200));
+	// the touch layout takes the page holder into its own pages
+	fDesktopSlot = new BGroupView(B_VERTICAL, 0);
+	fDesktopSlot->GroupLayout()->AddView(fPageHolder);
 
 	BLayoutBuilder::Group<>(this, B_HORIZONTAL, 0)
 		.Add(column, 0)
 		.Add(new BSeparatorView(B_VERTICAL, B_PLAIN_BORDER))
-		.Add(fPageHolder, 1);
+		.Add(fDesktopSlot, 1);
 }
 
 
@@ -589,6 +606,7 @@ MediaWindow::_RebuildSidebar()
 	}
 
 	fSidebar->SelectKey(fPageKey);
+	_MobileSidebarChanged();
 }
 
 
@@ -661,6 +679,7 @@ MediaWindow::_ShowServerDown()
 
 	for (int32 i = fSidebar->CountItems() - 1; i >= 0; i--)
 		delete fSidebar->RemoveItem(i);
+	_MobileSidebarChanged();
 
 	fPage = new MessagePage(kServerPageKey, GLYPH_WARNING,
 		B_TRANSLATE("Media services are not running"),

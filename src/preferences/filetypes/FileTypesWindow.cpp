@@ -336,7 +336,14 @@ FileTypesWindow::FileTypesWindow(const BMessage& settings)
 	BWindow(_Frame(settings), B_TRANSLATE_SYSTEM_NAME("FileTypes"),
 		B_TITLED_WINDOW, B_NOT_ZOOMABLE | B_ASYNCHRONOUS_CONTROLS
 		| B_AUTO_UPDATE_SIZE_LIMITS),
-	fNewTypeWindow(NULL)
+	fNewTypeWindow(NULL),
+	fAddTypeButton(NULL),
+	fMobileNavigation(NULL),
+	fMobileSupertypes(NULL),
+	fMobileTypes(NULL),
+	fMobileType(NULL),
+	fMobileEditControl(NULL),
+	fMobileEdit(kMobileEditNone)
 {
 	bool showIcons;
 	bool showRule;
@@ -394,6 +401,7 @@ FileTypesWindow::FileTypesWindow(const BMessage& settings)
 	// MIME Types list
 	BButton* addTypeButton = new BButton("add",
 		B_TRANSLATE("Add" B_UTF8_ELLIPSIS), new BMessage(kMsgAddType));
+	fAddTypeButton = addTypeButton;
 
 	fRemoveTypeButton = new BButton("remove", B_TRANSLATE("Remove"),
 		new BMessage(kMsgRemoveType) );
@@ -588,11 +596,16 @@ FileTypesWindow::FileTypesWindow(const BMessage& settings)
 	fMainSplitView->SetItemWeight(1, rightWeight, true);
 
 	BMimeType::StartWatching(this);
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 }
 
 
 FileTypesWindow::~FileTypesWindow()
 {
+	_SetMobileView(false);
 	BMimeType::StopWatching(this);
 }
 
@@ -600,6 +613,9 @@ FileTypesWindow::~FileTypesWindow()
 void
 FileTypesWindow::MessageReceived(BMessage* message)
 {
+	if (_HandleMobileMessage(message))
+		return;
+
 	switch (message->what) {
 		case B_SIMPLE_DATA:
 		{
@@ -953,6 +969,7 @@ FileTypesWindow::MessageReceived(BMessage* message)
 					_UpdatePreferredApps(&fCurrentType);
 				}
 			}
+			_UpdateMobile();
 			break;
 		}
 
@@ -1173,6 +1190,8 @@ FileTypesWindow::_SetType(BMimeType* type, int32 forceUpdate)
 	fRemoveAttributeButton->SetEnabled(false);
 	fMoveUpAttributeButton->SetEnabled(false);
 	fMoveDownAttributeButton->SetEnabled(false);
+
+	_UpdateMobile();
 }
 
 

@@ -12,6 +12,7 @@
 
 #include <Alert.h>
 #include <Application.h>
+#include <Bitmap.h>
 #include <Box.h>
 #include <Button.h>
 #include <Catalog.h>
@@ -28,7 +29,7 @@
 
 #include <stdio.h>
 
-#include "FingerprintView.h"
+#include "FingerprintWindow.h"
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -46,7 +47,10 @@ static const uint32 kMsgSelected = 'slct';
 static const uint32 kMsgRemoved = 'rmvd';
 
 
-static const char*
+using namespace BMobilePreferences;
+
+
+const char*
 finger_label(int32 finger)
 {
 	switch (finger) {
@@ -76,7 +80,7 @@ finger_label(int32 finger)
 }
 
 
-static const char*
+const char*
 result_text(status_t status)
 {
 	switch (status) {
@@ -105,16 +109,15 @@ result_text(status_t status)
 
 class PrintItem : public BStringItem {
 public:
-	PrintItem(const BMessage& print)
+	PrintItem(const PrintInfo& print)
 		:
 		BStringItem(""),
-		fID(print.GetString("id", "")),
-		fFinger(print.GetInt32("finger", 0))
+		fID(print.id),
+		fFinger(print.finger)
 	{
 		BString text(finger_label(fFinger));
 		BString date;
-		BDateFormat().Format(date, (time_t)print.GetInt64("created", 0),
-			B_MEDIUM_DATE_FORMAT);
+		BDateFormat().Format(date, print.created, B_MEDIUM_DATE_FORMAT);
 		text << "  (" << B_TRANSLATE("added") << " " << date << ")";
 		SetText(text.String());
 	}
@@ -128,39 +131,6 @@ private:
 };
 
 
-class FingerprintWindow : public BWindow {
-public:
-								FingerprintWindow();
-	virtual	bool				QuitRequested();
-	virtual	void				MessageReceived(BMessage* message);
-
-private:
-			status_t			_Send(BMessage& request, BMessage& reply);
-			void				_Refresh();
-			void				_UpdateButtons();
-			void				_Start(BMessage& request, const char* text);
-			void				_Event(BMessage* message);
-			void				_Activity(const char* text,
-									FingerprintView::state state,
-									bool active);
-	static	status_t			_RemoveThread(void* data);
-
-			BStringView*		fReader;
-			BListView*			fList;
-			BButton*			fAddButton;
-			BButton*			fRemoveButton;
-			BButton*			fTestButton;
-			BButton*			fCancelButton;
-			FingerprintView*	fGlyph;
-			BStringView*		fStatus;
-			bool				fAvailable;
-			int32				fEnrolled[B_FINGER_RIGHT_LITTLE + 1];
-			int32				fRequest;
-			uint32				fRequestWhat;
-			int32				fStages;
-};
-
-
 FingerprintWindow::FingerprintWindow()
 	:
 	BWindow(BRect(100, 100, 500, 400), B_TRANSLATE_SYSTEM_NAME("Fingerprint"),
@@ -169,7 +139,13 @@ FingerprintWindow::FingerprintWindow()
 	fAvailable(false),
 	fRequest(-1),
 	fRequestWhat(0),
-	fStages(8)
+	fRequestFinger(0),
+	fStages(8),
+	fActivityState(FingerprintView::kIdle),
+	fProgressDone(0),
+	fProgressTotal(0),
+	fMobile(NULL),
+	fPrintIcon(NULL)
 {
 	fReader = new BStringView("reader", "");
 	fReader->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
@@ -202,7 +178,8 @@ FingerprintWindow::FingerprintWindow()
 	note->SetFont(&small);
 	note->SetHighUIColor(B_PANEL_TEXT_COLOR, B_LIGHTEN_1_TINT);
 
-	BLayoutBuilder::Group<>(this, B_VERTICAL, B_USE_DEFAULT_SPACING)
+	fDesktop = new BGroupView("desktop", B_VERTICAL, B_USE_DEFAULT_SPACING);
+	BLayoutBuilder::Group<>(fDesktop)
 		.SetInsets(B_USE_WINDOW_SPACING)
 		.Add(fReader)
 		.Add(scroller)
@@ -219,6 +196,12 @@ FingerprintWindow::FingerprintWindow()
 		.End()
 		.Add(note);
 
+	_BuildMobile();
+
+	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(fDesktop)
+		.Add(fMobile);
+
 	BMessage watch(B_FINGERPRINT_START_WATCHING);
 	watch.AddMessenger("target", BMessenger(this));
 	BMessenger(B_FINGERPRINT_SERVER_SIGNATURE).SendMessage(&watch);
@@ -226,17 +209,23 @@ FingerprintWindow::FingerprintWindow()
 	_Refresh();
 	_Activity("", FingerprintView::kIdle, false);
 	CenterOnScreen();
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
+}
+
+
+FingerprintWindow::~FingerprintWindow()
+{
+	delete fPrintIcon;
 }
 
 
 bool
 FingerprintWindow::QuitRequested()
 {
-	if (fRequest >= 0) {
-		BMessage cancel(B_FINGERPRINT_CANCEL);
-		cancel.AddInt32("request", fRequest);
-		BMessenger(B_FINGERPRINT_SERVER_SIGNATURE).SendMessage(&cancel);
-	}
+	_Cancel();
 	BMessage stop(B_FINGERPRINT_STOP_WATCHING);
 	stop.AddMessenger("target", BMessenger(this));
 	BMessenger(B_FINGERPRINT_SERVER_SIGNATURE).SendMessage(&stop);
@@ -265,14 +254,16 @@ FingerprintWindow::_Refresh()
 	fAvailable = _Send(request, reply) == B_OK
 		&& reply.GetBool("available", false);
 	fStages = reply.GetInt32("enroll_stages", 8);
+	fReaderName = fAvailable ? reply.GetString("reader", "") : "";
 	if (fAvailable)
-		fReader->SetText(reply.GetString("reader", ""));
+		fReader->SetText(fReaderName);
 	else
 		fReader->SetText(B_TRANSLATE("No fingerprint reader was found."));
 
 	for (int32 i = 0; i <= B_FINGER_RIGHT_LITTLE; i++)
 		fEnrolled[i] = 0;
 
+	fPrints.clear();
 	while (BListItem* item = fList->RemoveItem((int32)0))
 		delete item;
 	BMessage listRequest(B_FINGERPRINT_LIST_PRINTS);
@@ -280,13 +271,19 @@ FingerprintWindow::_Refresh()
 	if (fAvailable && _Send(listRequest, list) == B_OK) {
 		BMessage print;
 		for (int32 i = 0; list.FindMessage("print", i, &print) == B_OK; i++) {
-			PrintItem* item = new PrintItem(print);
-			fList->AddItem(item);
-			if (item->Finger() > 0 && item->Finger() <= B_FINGER_RIGHT_LITTLE)
-				fEnrolled[item->Finger()]++;
+			PrintInfo info;
+			info.id = print.GetString("id", "");
+			info.finger = print.GetInt32("finger", 0);
+			info.name = print.GetString("name", "");
+			info.created = (time_t)print.GetInt64("created", 0);
+			fPrints.push_back(info);
+			fList->AddItem(new PrintItem(info));
+			if (info.finger > 0 && info.finger <= B_FINGER_RIGHT_LITTLE)
+				fEnrolled[info.finger]++;
 		}
 	}
 	_UpdateButtons();
+	_RefreshMobile();
 }
 
 
@@ -300,14 +297,53 @@ FingerprintWindow::_UpdateButtons()
 }
 
 
+const PrintInfo*
+FingerprintWindow::_FindPrint(const char* id) const
+{
+	for (size_t i = 0; i < fPrints.size(); i++) {
+		if (fPrints[i].id == id)
+			return &fPrints[i];
+	}
+	return NULL;
+}
+
+
 void
 FingerprintWindow::_Activity(const char* text, FingerprintView::state state,
 	bool active)
 {
-	fStatus->SetText(text);
-	fGlyph->SetState(state);
+	_SetStatus(text);
+	_SetGlyph(state);
 	if (active == fCancelButton->IsHidden(fCancelButton))
 		active ? fCancelButton->Show() : fCancelButton->Hide();
+}
+
+
+void
+FingerprintWindow::_SetStatus(const char* text)
+{
+	fStatus->SetText(text);
+	fActivityText = text;
+	_UpdateActivityPage(_ActivityPage());
+}
+
+
+void
+FingerprintWindow::_SetGlyph(FingerprintView::state state)
+{
+	fGlyph->SetState(state);
+	fActivityState = state;
+	_UpdateActivityPage(_ActivityPage());
+}
+
+
+void
+FingerprintWindow::_SetProgress(int32 done, int32 total)
+{
+	fGlyph->SetProgress(done, total);
+	fProgressDone = done;
+	fProgressTotal = total;
+	_UpdateActivityPage(_ActivityPage());
 }
 
 
@@ -323,9 +359,42 @@ FingerprintWindow::_Start(BMessage& request, const char* text)
 	}
 	fRequest = reply.GetInt32("request", -1);
 	fRequestWhat = request.what;
-	fGlyph->SetProgress(0, request.what == B_FINGERPRINT_ENROLL ? fStages : 0);
+	fRequestFinger = request.GetInt32("finger", 0);
+	_SetProgress(0, request.what == B_FINGERPRINT_ENROLL ? fStages : 0);
 	_Activity(text, FingerprintView::kWaiting, true);
 	_UpdateButtons();
+	_RefreshMobile();
+}
+
+
+void
+FingerprintWindow::_Enroll(int32 finger)
+{
+	BMessage request(B_FINGERPRINT_ENROLL);
+	request.AddInt32("finger", finger);
+	request.AddString("name", finger_label(finger));
+	_Start(request, B_TRANSLATE("Touch the fingerprint reader."));
+}
+
+
+void
+FingerprintWindow::_Test()
+{
+	BMessage request(B_FINGERPRINT_VERIFY);
+	request.AddInt32("flags", B_FINGERPRINT_NO_PROMPT);
+	request.AddInt32("attempts", 1);
+	_Start(request, B_TRANSLATE("Touch the fingerprint reader."));
+}
+
+
+void
+FingerprintWindow::_Cancel()
+{
+	if (fRequest < 0)
+		return;
+	BMessage cancel(B_FINGERPRINT_CANCEL);
+	cancel.AddInt32("request", fRequest);
+	BMessenger(B_FINGERPRINT_SERVER_SIGNATURE).SendMessage(&cancel);
 }
 
 
@@ -337,24 +406,24 @@ FingerprintWindow::_Event(BMessage* message)
 
 	switch (message->GetInt32("event", 0)) {
 		case B_FINGERPRINT_FINGER_DOWN:
-			fGlyph->SetState(FingerprintView::kFingerDown);
+			_SetGlyph(FingerprintView::kFingerDown);
 			break;
 		case B_FINGERPRINT_FINGER_UP:
-			fGlyph->SetState(FingerprintView::kWaiting);
+			_SetGlyph(FingerprintView::kWaiting);
 			break;
 		case B_FINGERPRINT_ENROLL_PROGRESS:
 		{
 			int32 stage = message->GetInt32("stage", 0);
 			int32 stages = message->GetInt32("stages", fStages);
-			fGlyph->SetProgress(stage, stages);
+			_SetProgress(stage, stages);
 			BString text;
 			text.SetToFormat(B_TRANSLATE("Lift your finger and touch the "
 				"reader again (%d of %d)."), (int)stage, (int)stages);
-			fStatus->SetText(text);
+			_SetStatus(text);
 			break;
 		}
 		case B_FINGERPRINT_RETRY:
-			fStatus->SetText(message->GetInt32("retry", 0)
+			_SetStatus(message->GetInt32("retry", 0)
 					== B_FINGERPRINT_RETRY_SAME_PLACE
 				? B_TRANSLATE("Move your finger a little, then touch again.")
 				: message->GetInt32("retry", 0)
@@ -363,15 +432,15 @@ FingerprintWindow::_Event(BMessage* message)
 					: B_TRANSLATE("That did not read well. Touch again."));
 			break;
 		case B_FINGERPRINT_NOT_RECOGNIZED:
-			fGlyph->SetState(FingerprintView::kFailed);
-			fStatus->SetText(B_TRANSLATE("Not recognized. Try again."));
+			_SetGlyph(FingerprintView::kFailed);
+			_SetStatus(B_TRANSLATE("Not recognized. Try again."));
 			break;
 		case B_FINGERPRINT_DONE:
 		{
 			status_t status = message->GetInt32("status", B_ERROR);
 			bool enroll = fRequestWhat == B_FINGERPRINT_ENROLL;
 			fRequest = -1;
-			fGlyph->SetProgress(0, 0);
+			_SetProgress(0, 0);
 			if (status == B_OK) {
 				BString text;
 				if (enroll) {
@@ -389,6 +458,25 @@ FingerprintWindow::_Event(BMessage* message)
 			_Refresh();
 			break;
 		}
+	}
+}
+
+
+void
+FingerprintWindow::_Remove(const char* id)
+{
+	// the reader takes a moment: not in the window's thread
+	_Activity(B_TRANSLATE("Removing" B_UTF8_ELLIPSIS),
+		FingerprintView::kIdle, false);
+	BMessage* request = new BMessage(B_FINGERPRINT_DELETE_PRINT);
+	request->AddString("id", id);
+	request->AddMessenger("window", BMessenger(this));
+	thread_id thread = spawn_thread(&_RemoveThread,
+		"remove fingerprint", B_NORMAL_PRIORITY, request);
+	if (thread < 0 || resume_thread(thread) != B_OK) {
+		delete request;
+		_Activity(strerror(thread < 0 ? thread : B_ERROR),
+			FingerprintView::kFailed, false);
 	}
 }
 
@@ -418,6 +506,9 @@ FingerprintWindow::_RemoveThread(void* data)
 void
 FingerprintWindow::MessageReceived(BMessage* message)
 {
+	if (_MobileMessage(message))
+		return;
+
 	switch (message->what) {
 		case kMsgAdd:
 		{
@@ -444,29 +535,13 @@ FingerprintWindow::MessageReceived(BMessage* message)
 			break;
 		}
 		case kMsgAddFinger:
-		{
-			BMessage request(B_FINGERPRINT_ENROLL);
-			int32 finger = message->GetInt32("finger", 0);
-			request.AddInt32("finger", finger);
-			request.AddString("name", finger_label(finger));
-			_Start(request, B_TRANSLATE("Touch the fingerprint reader."));
+			_Enroll(message->GetInt32("finger", 0));
 			break;
-		}
 		case kMsgTest:
-		{
-			BMessage request(B_FINGERPRINT_VERIFY);
-			request.AddInt32("flags", B_FINGERPRINT_NO_PROMPT);
-			request.AddInt32("attempts", 1);
-			_Start(request, B_TRANSLATE("Touch the fingerprint reader."));
+			_Test();
 			break;
-		}
 		case kMsgCancel:
-			if (fRequest >= 0) {
-				BMessage cancel(B_FINGERPRINT_CANCEL);
-				cancel.AddInt32("request", fRequest);
-				BMessenger(B_FINGERPRINT_SERVER_SIGNATURE).SendMessage(
-					&cancel);
-			}
+			_Cancel();
 			break;
 		case kMsgRemove:
 		{
@@ -484,20 +559,7 @@ FingerprintWindow::MessageReceived(BMessage* message)
 			alert->SetShortcut(0, B_ESCAPE);
 			if (alert->Go() != 1)
 				break;
-
-			// the reader takes a moment: not in the window's thread
-			_Activity(B_TRANSLATE("Removing" B_UTF8_ELLIPSIS),
-				FingerprintView::kIdle, false);
-			BMessage* request = new BMessage(B_FINGERPRINT_DELETE_PRINT);
-			request->AddString("id", item->ID());
-			request->AddMessenger("window", BMessenger(this));
-			thread_id thread = spawn_thread(&_RemoveThread,
-				"remove fingerprint", B_NORMAL_PRIORITY, request);
-			if (thread < 0 || resume_thread(thread) != B_OK) {
-				delete request;
-				_Activity(strerror(thread < 0 ? thread : B_ERROR),
-					FingerprintView::kFailed, false);
-			}
+			_Remove(item->ID());
 			break;
 		}
 		case kMsgRemoved:
@@ -506,8 +568,17 @@ FingerprintWindow::MessageReceived(BMessage* message)
 			if (status == B_OK) {
 				_Activity(B_TRANSLATE("The fingerprint was removed."),
 					FingerprintView::kIdle, false);
-			} else
+				if (fPresentation.IsMobile()) {
+					BMobileKit::ShowToast(this,
+						B_TRANSLATE("Fingerprint deleted"));
+				}
+			} else {
 				_Activity(result_text(status), FingerprintView::kFailed, false);
+				if (fPresentation.IsMobile()) {
+					BMobileKit::ShowToast(this, result_text(status),
+						B_GLYPH_STOP);
+				}
+			}
 			_Refresh();
 			break;
 		}

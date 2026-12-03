@@ -19,6 +19,7 @@
 #include <GroupLayout.h>
 #include <LayoutBuilder.h>
 #include <Locale.h>
+#include <MobileKit.h>
 #include <MutableLocaleRoster.h>
 #include <Screen.h>
 #include <ScrollView.h>
@@ -70,7 +71,8 @@ LocaleWindow::LocaleWindow()
 		B_QUIT_ON_WINDOW_CLOSE | B_ASYNCHRONOUS_CONTROLS
 			| B_AUTO_UPDATE_SIZE_LIMITS),
 	fInitialConventionsItem(NULL),
-	fDefaultConventionsItem(NULL)
+	fDefaultConventionsItem(NULL),
+	fNavigator(NULL)
 {
 	SetLayout(new BGroupLayout(B_HORIZONTAL));
 
@@ -256,7 +258,7 @@ LocaleWindow::LocaleWindow()
 	tabView->AddTab(languageTab);
 	tabView->AddTab(formattingTab);
 
-	BButton* button
+	BButton* button = fDefaultsButton
 		= new BButton(B_TRANSLATE("Defaults"), new BMessage(kMsgDefaults));
 
 	fRevertButton
@@ -277,6 +279,10 @@ LocaleWindow::LocaleWindow()
 	_Refresh(true);
 	_SettingsReverted();
 	CenterOnScreen();
+
+	BMobileKit::PrepareWindow(this, [this](bool mobile) {
+		_SetMobileView(mobile);
+	});
 }
 
 
@@ -288,7 +294,19 @@ LocaleWindow::~LocaleWindow()
 void
 LocaleWindow::MessageReceived(BMessage* message)
 {
+	// the touch layout shows what the message changed
+	if (fNavigator != NULL && fMobileMode.IsMobile())
+		fNavigator->RefreshSoon();
+
 	switch (message->what) {
+		case BMobileKit::B_MOBILE_VIEW_CHANGED:
+			_SetMobileView(message->GetBool("mobile", false));
+			break;
+
+		case kMsgMobileLanguage:
+			_MobileLanguageAction(message);
+			break;
+
 		case B_LOCALE_CHANGED:
 			fFormatView->MessageReceived(message);
 			break;
