@@ -227,6 +227,19 @@ static int32 sPageStocksDisabled = 1;
 static const uint32 kPageStockBatch = 32;
 static const uint32 kPageStockMax = 64;
 
+// A search for a page run looks at about this many pages of the page array
+// with the free page queues write-locked, then lets the threads waiting for
+// them go on before it looks further (#287): a search that fails walks the
+// whole array, millions of pages, and the system's other page allocations
+// wait for the queues meanwhile.
+static const page_num_t kPageRunSearchStep = 8192;
+// One search at a time: without the queues' lock held throughout, searches
+// would otherwise take turns with it, and the stocks (which a search
+// disables) would hardly ever work. A whole search held the lock before,
+// so searches were one at a time anyway. Not held while a found run's
+// cached pages are taken from their caches, which can wait.
+static mutex sPageRunSearchLock = MUTEX_INITIALIZER("page run search");
+
 #ifdef TRACK_PAGE_USAGE_STATS
 static page_num_t sPageUsageArrays[512];
 static page_num_t* sPageUsage = sPageUsageArrays;
@@ -3491,6 +3504,7 @@ vm_page_allocate_page_run(uint32 flags, page_num_t length,
 	} else
 		vm_page_reserve_pages(&reservation, length, priority);
 
+	MutexLocker searchLocker(sPageRunSearchLock);
 	WriteLocker freeClearQueueLocker(sFreePageQueuesLock);
 
 	// every free page must be in the queues while we look for a run
@@ -3510,7 +3524,23 @@ vm_page_allocate_page_run(uint32 flags, page_num_t length,
 		useCached = false;
 	}
 
+	page_num_t searched = 0;
+		// pages looked at since the queues were locked
 	for (;;) {
+		if (searched >= kPageRunSearchStep) {
+			// Let the threads waiting for the queues have them (the lock
+			// goes to them), then go on where we were: what we looked at is
+			// a hint only, a run is checked again and taken in one go below.
+			// The stocks work meanwhile, so that the others' allocations do
+			// not each need the lock; they are emptied again before we look
+			// further.
+			enable_page_stocks();
+			freeClearQueueLocker.Unlock();
+			freeClearQueueLocker.Lock();
+			disable_page_stocks();
+			searched = 0;
+		}
+
 		if (alignmentMask != 0 || boundaryMask != 0) {
 			page_num_t offsetStart = start + sPhysicalPageOffset;
 
@@ -3563,6 +3593,7 @@ vm_page_allocate_page_run(uint32 flags, page_num_t length,
 		}
 
 		if (foundRun) {
+			searchLocker.Unlock();
 			i = allocate_page_run(start, length, flags, freeClearQueueLocker);
 			if (i == length) {
 				reservation.count = 0;
@@ -3570,10 +3601,14 @@ vm_page_allocate_page_run(uint32 flags, page_num_t length,
 			}
 
 			// apparently a cached page couldn't be allocated -- skip it and
-			// continue
+			// continue (the search's lock first)
+			freeClearQueueLocker.Unlock();
+			searchLocker.Lock();
 			freeClearQueueLocker.Lock();
+			searched = 0;
 		}
 
+		searched += i + 1;
 		start += i + 1;
 	}
 }
