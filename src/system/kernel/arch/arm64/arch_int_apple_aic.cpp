@@ -315,6 +315,14 @@ AppleAICInterruptController::SendUnicastIci(int32 targetCPU)
 	uint64 target = gCPU[targetCPU].arch.mpidr;
 	uint64 self = READ_SPECIALREG(MPIDR_EL1);
 
+	// The message in the target's mailbox has to be visible before the
+	// interrupt is: the write to a system register is no memory access, and
+	// nothing else orders it after the stores before it. Without this the
+	// target could take the interrupt, find its mailbox empty and go back
+	// to sleep, while a sender of a synchronous message waits for it for
+	// ever with interrupts off (the GIC's path has the same barrier).
+	asm volatile("dsb ishst" ::: "memory");
+
 	// affinity level 1 is the cluster, level 0 the CPU in it
 	if (CPU_AFF1(target) == CPU_AFF1(self)) {
 		WRITE_SPECIALREG(APL_IPI_RR_LOCAL_EL1, (uint64)CPU_AFF0(target));

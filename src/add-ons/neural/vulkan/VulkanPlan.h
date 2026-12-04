@@ -144,7 +144,7 @@ union PlanWord {
 
 
 //! Ways a step may have to do the same thing.
-#define PLAN_MAX_VARIANTS	2
+#define PLAN_MAX_VARIANTS	3
 
 /*!	A shader and how many workgroups of it do a step. Some steps can be
 	done by more than one, with the same buffers and constants; which is
@@ -256,6 +256,9 @@ private:
 			status_t			_Mean(const neural_graph_operator& op);
 			status_t			_Pad(const neural_graph_operator& op);
 			status_t			_Resize(const neural_graph_operator& op);
+			status_t			_Transpose(const neural_graph_operator& op);
+			status_t			_BatchMatMul(
+									const neural_graph_operator& op);
 
 			const neural_graph_tensor* _Tensor(int32 index) const;
 			const neural_graph_tensor* _FloatTensor(int32 index) const;
@@ -278,6 +281,9 @@ private:
 			status_t			_AddVariant(uint32 shader, uint32 total);
 			status_t			_AddGridVariant(uint32 shader, uint32 width,
 									uint32 height, uint32 depth);
+			status_t			_AddTiledVariant(uint32 positions,
+									uint32 outGroups,
+									uint32 shader = VULKAN_SHADER_CONV_TILED);
 			status_t			_AddStep(uint32 shader, uint32 total,
 									const Params& params, int32 output,
 									int32 input, int32 second = -1,

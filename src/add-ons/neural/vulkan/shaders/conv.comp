@@ -14,6 +14,13 @@
 
 	POINTWISE: the kernel is 1 x 1, so there is no window and no edge.
 	QUAD: the same without a stride either, four positions an invocation.
+	TILED: the same as a product of matrices in tiles: a workgroup makes
+	64 positions by 8 groups of output channels, reading four groups of
+	input channels at a time into shared memory, so that each number is
+	read from the buffers once per tile instead of once per invocation.
+	TILED with WINDOW: any CONV_2D the same way, the window's rows, columns
+	and input groups counted through as one depth (the order the weights
+	are in), the input gathered from under the window.
 
 	Which of the last two is faster for a layer depends on its size and
 	on the device, in ways that are hard to tell beforehand: a program
@@ -50,9 +57,104 @@ layout(std430, binding = 1) readonly buffer Input { vec4 data[]; } a;
 layout(std430, binding = 2) readonly buffer Weights { mat4 data[]; } w;
 layout(std430, binding = 3) readonly buffer Bias { vec4 data[]; } b;
 
+#ifdef TILED
+#define TILE_M 64u
+#define TILE_N 8u
+#define TILE_K 4u
+
+shared vec4 tileA[TILE_M * TILE_K];
+shared mat4 tileW[TILE_N * TILE_K];
+#endif
+
 void
 main()
 {
+#ifdef TILED
+	// invocation: four positions (16 of them across) by two groups of
+	// output channels (4 down)
+	uint local = gl_LocalInvocationID.x;
+	uint tm = local & 15u;
+	uint tn = local >> 4u;
+	uint m0 = gl_WorkGroupID.x * TILE_M;
+	uint n0 = gl_WorkGroupID.y * TILE_N;
+	uint units = p.outGroups;
+#ifdef WINDOW
+	uint depth = uint(p.kernelHeight * p.kernelWidth) * p.inGroups;
+#else
+	uint depth = p.inGroups;
+#endif
+
+	vec4 sum[4][2];
+	for (uint j = 0u; j < 2u; j++) {
+		uint n = n0 + tn * 2u + j;
+		vec4 bias = n < units ? b.data[n] : vec4(0.0);
+		for (uint i = 0u; i < 4u; i++)
+			sum[i][j] = bias;
+	}
+
+	for (uint k0 = 0u; k0 < depth; k0 += TILE_K) {
+		// four input vectors and (half of the invocations) a matrix each
+		for (uint j = 0u; j < 4u; j++) {
+			uint slot = local + j * 64u;
+			uint m = m0 + (slot >> 2u);
+			uint k = k0 + (slot & 3u);
+#ifdef WINDOW
+			vec4 value = vec4(0.0);
+			if (m < p.positions && k < depth) {
+				uint inGroup = k % p.inGroups;
+				uint place = k / p.inGroups;
+				int kx = int(place % uint(p.kernelWidth));
+				int ky = int(place / uint(p.kernelWidth));
+				uint row = m / uint(p.outWidth);
+				int x = int(m - row * uint(p.outWidth));
+				uint batch = row / uint(p.outHeight);
+				int y = int(row - batch * uint(p.outHeight));
+				int sy = y * p.strideHeight - p.padTop + ky * p.dilationHeight;
+				int sx = x * p.strideWidth - p.padLeft + kx * p.dilationWidth;
+				if (sy >= 0 && sy < p.inHeight && sx >= 0 && sx < p.inWidth) {
+					value = a.data[((batch * uint(p.inHeight) + uint(sy))
+						* uint(p.inWidth) + uint(sx)) * p.inGroups + inGroup];
+				}
+			}
+			tileA[slot] = value;
+#else
+			tileA[slot] = m < p.positions && k < depth
+				? a.data[m * depth + k] : vec4(0.0);
+#endif
+		}
+		if (local < TILE_N * TILE_K) {
+			uint n = n0 + (local >> 2u);
+			uint k = k0 + (local & 3u);
+			tileW[local] = n < units && k < depth
+				? w.data[n * depth + k] : mat4(0.0);
+		}
+		barrier();
+
+		for (uint kk = 0u; kk < TILE_K; kk++) {
+			mat4 w0 = tileW[(tn * 2u) * TILE_K + kk];
+			mat4 w1 = tileW[(tn * 2u + 1u) * TILE_K + kk];
+			for (uint i = 0u; i < 4u; i++) {
+				vec4 value = tileA[(tm * 4u + i) * TILE_K + kk];
+				sum[i][0] += w0 * value;
+				sum[i][1] += w1 * value;
+			}
+		}
+		barrier();
+	}
+
+	for (uint i = 0u; i < 4u; i++) {
+		uint m = m0 + tm * 4u + i;
+		if (m >= p.positions)
+			break;
+		for (uint j = 0u; j < 2u; j++) {
+			uint n = n0 + tn * 2u + j;
+			if (n < units) {
+				o.data[m * units + n]
+					= clamp(sum[i][j], p.minimum, p.maximum);
+			}
+		}
+	}
+#else	// !TILED
 	uint index = INVOCATION(p.rowSize);
 	if (index >= p.total)
 		return;
@@ -135,4 +237,5 @@ main()
 		= clamp(sum, p.minimum, p.maximum);
 
 #endif	// !QUAD
+#endif	// !TILED
 }

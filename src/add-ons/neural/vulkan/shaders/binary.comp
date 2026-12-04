@@ -6,10 +6,13 @@
  * Distributed under the terms of the MIT License.
  */
 
-/*	ADD, SUB and MUL. An input is as large as the output, or it is
-	repeated: one whose shape is the end of the output's shape (a value
-	per channel, say) has countX vec4 that are read over and over, and
-	one of a single element (countX is 0) has it in its first lane.
+/*	ADD, SUB, MUL and SQUARED_DIFFERENCE. An input is as large as the
+	output, or it is repeated: one whose shape is the end of the output's
+	shape (a value per channel, say) has countX vec4 that are read over and
+	over, one of a single element (countX is 0) has it in its first lane,
+	and one with a single channel where the output has several (a value
+	per position: countX is PER_POSITION) has a vec4 per position with the
+	value in its first lane.
 */
 
 #include "common.glsl"
@@ -17,6 +20,9 @@
 #define OPERATION_ADD	0u
 #define OPERATION_SUB	1u
 #define OPERATION_MUL	2u
+#define OPERATION_SQUARED_DIFFERENCE 3u
+
+#define PER_POSITION	0xffffffffu
 
 layout(push_constant) uniform Params {
 	uint	total;
@@ -44,6 +50,8 @@ main()
 	vec4 x;
 	if (p.countA == 0u)
 		x = vec4(a.data[0].x);
+	else if (p.countA == PER_POSITION)
+		x = vec4(a.data[index / p.groups].x);
 	else if (p.countA == p.total)
 		x = a.data[index];
 	else
@@ -52,6 +60,8 @@ main()
 	vec4 y;
 	if (p.countB == 0u)
 		y = vec4(b.data[0].x);
+	else if (p.countB == PER_POSITION)
+		y = vec4(b.data[index / p.groups].x);
 	else if (p.countB == p.total)
 		y = b.data[index];
 	else
@@ -62,8 +72,10 @@ main()
 		result = x + y;
 	else if (p.operation == OPERATION_SUB)
 		result = x - y;
-	else
+	else if (p.operation == OPERATION_MUL)
 		result = x * y;
+	else
+		result = (x - y) * (x - y);
 
 	o.data[index] = mask_lanes(clamp(result, p.minimum, p.maximum),
 		index % p.groups, p.channels);

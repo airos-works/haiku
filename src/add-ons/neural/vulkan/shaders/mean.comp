@@ -8,6 +8,10 @@
 
 /*	MEAN over height and width. An invocation makes four channels of one
 	picture of the batch.
+
+	CHANNELS: MEAN over the last dimension (layer normalization), an
+	invocation per position; the result is that position's one channel.
+	"area" is then the number of channels.
 */
 
 #include "common.glsl"
@@ -31,6 +35,15 @@ main()
 	if (index >= p.total)
 		return;
 
+#ifdef CHANNELS
+	// the lanes past the last channel are zero
+	uint source = index * p.groups;
+	vec4 sum = vec4(0.0);
+	for (uint i = 0u; i < p.groups; i++)
+		sum += a.data[source + i];
+	o.data[index] = vec4((sum.x + sum.y + sum.z + sum.w) / float(p.area),
+		0.0, 0.0, 0.0);
+#else
 	uint batch = index / p.groups;
 	uint source = batch * p.area * p.groups + (index - batch * p.groups);
 
@@ -41,4 +54,5 @@ main()
 	}
 
 	o.data[index] = sum / float(p.area);
+#endif
 }

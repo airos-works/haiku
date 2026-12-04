@@ -81,6 +81,7 @@ bool try_acquire_spinlock(spinlock* lock);
 status_t smp_init(struct kernel_args *args);
 status_t smp_per_cpu_init(struct kernel_args *args, int32 cpu);
 status_t smp_init_post_generic_syscalls(void);
+void smp_start_ici_watch(void);
 bool smp_trap_non_boot_cpus(int32 cpu, uint32* rendezVous);
 void smp_wake_up_non_boot_cpus(void);
 void smp_cpu_rendezvous(uint32* var);
