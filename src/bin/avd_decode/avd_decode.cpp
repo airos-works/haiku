@@ -2,8 +2,9 @@
  * Copyright 2026, air/OS. All rights reserved.
  * Distributed under the terms of the MIT License.
  *
- * The test of the M1's video decoder (apple_avd): decodes an H.264 Annex B
- * file and prints FFmpeg's framemd5 of the pictures (NV12, as
+ * The test of the M1's video decoder (apple_avd): decodes an H.264 or HEVC
+ * Annex B file (HEVC: named *.265, *.h265 or *.hevc, or with -H) and prints
+ * FFmpeg's framemd5 of the pictures (NV12, as
  * "ffmpeg -i f.264 -pix_fmt nv12 -f framemd5" does), or compares them with
  * such a file. Without the device (-f) it prints the instruction words of
  * every picture instead. With -m it decodes the first video track of any
@@ -13,7 +14,8 @@
  * -I it tests that one program cannot reach another's buffers through
  * the decoder (isolation.cpp).
  *
- *	avd_decode [-c ref.framemd5] [-o out.nv12] [-n pictures] [-q] [-f] file
+ *	avd_decode [-c ref.framemd5] [-o out.nv12] [-n pictures] [-q] [-f] [-H]
+ *		file
  *	avd_decode -m 422|rgb32|nv12|i420 [-n pictures] file
  *	avd_decode -I file
  */
@@ -23,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include <string>
@@ -124,8 +127,11 @@ take_pictures(AvdDecoder& decoder)
 		md5_init(&md5);
 		md5_update(&md5, sBuffer.data(), size);
 		md5_final(&md5, hex);
-		if (sFake)
+		if (sFake) {
+			// (the output order is checked by the count)
+			sPictures++;
 			continue;
+		}
 		if (sOutput != NULL)
 			fwrite(sBuffer.data(), 1, size, sOutput);
 
@@ -253,8 +259,9 @@ main(int argc, char** argv)
 	bool fake = false;
 	const char* mediaKit = NULL;
 	bool isolation = false;
+	bool hevc = false;
 	int option;
-	while ((option = getopt(argc, argv, "c:o:n:qfm:I")) != -1) {
+	while ((option = getopt(argc, argv, "c:o:n:qfm:IH")) != -1) {
 		switch (option) {
 			case 'c': reference = optarg; break;
 			case 'o': output = optarg; break;
@@ -263,15 +270,16 @@ main(int argc, char** argv)
 			case 'f': fake = sFake = true; break;
 			case 'm': mediaKit = optarg; break;
 			case 'I': isolation = true; break;
+			case 'H': hevc = true; break;
 			default:
 				fprintf(stderr, "usage: %s [-c ref.framemd5] [-o out.nv12] "
-					"[-n pictures] [-q] [-f] file.264\n", argv[0]);
+					"[-n pictures] [-q] [-f] [-H] file.264|file.265\n", argv[0]);
 				return 1;
 		}
 	}
 	if (optind >= argc) {
 		fprintf(stderr, "usage: %s [-c ref.framemd5] [-o out.nv12] "
-			"[-n pictures] [-q] [-f] file.264\n", argv[0]);
+			"[-n pictures] [-q] [-f] [-H] file.264|file.265\n", argv[0]);
 		return 1;
 	}
 	if (mediaKit != NULL) {
@@ -310,7 +318,14 @@ main(int argc, char** argv)
 	(void)isolation;
 #endif
 
-	AvdDecoder decoder;
+	const char* extension = strrchr(argv[optind], '.');
+	if (extension != NULL && (strcasecmp(extension, ".265") == 0
+			|| strcasecmp(extension, ".h265") == 0
+			|| strcasecmp(extension, ".hevc") == 0
+			|| strcasecmp(extension, ".bit") == 0)) {
+		hevc = true;
+	}
+	AvdDecoder decoder(hevc ? AvdDecoder::HEVC : AvdDecoder::H264);
 #ifdef AVD_TEST_HOOKS
 	uint32 qpMinimum = 0;
 	if (getenv("AVD_TEST_QP_MIN") != NULL || getenv("AVD_TEST_PAD") != NULL) {
@@ -349,11 +364,16 @@ main(int argc, char** argv)
 	if (fake) {
 		const std::vector<std::vector<uint32> >& recorded
 			= decoder.Device().Recorded();
+		const std::vector<uint32>& submits
+			= decoder.Device().RecordedSubmits();
 		for (size_t i = 0; i < recorded.size(); i++) {
-			printf("picture %zu: %zu words\n", i, recorded[i].size());
+			printf("picture %zu: %zu words, %u submits\n", i,
+				recorded[i].size(), (unsigned)submits[i]);
 			for (size_t j = 0; j < recorded[i].size(); j++)
 				printf("  %08x\n", (unsigned)recorded[i][j]);
 		}
+		fprintf(stderr, "%zu pictures decoded, %u out\n", recorded.size(),
+			(unsigned)sPictures);
 		return 0;
 	}
 

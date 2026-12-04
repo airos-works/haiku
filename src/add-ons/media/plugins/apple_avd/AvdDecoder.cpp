@@ -3,7 +3,8 @@
  * Distributed under the terms of the MIT License.
  *
  * The picture handling (references, output order, the copies out) is
- * sunxi_cedar's CedarDecoder's, for H.264 and eight bit pictures only.
+ * sunxi_cedar's CedarDecoder's, for H.264 and HEVC and eight bit pictures
+ * only.
  */
 
 
@@ -37,14 +38,19 @@
 static const size_t kMaxFrames = 36;
 
 
-AvdDecoder::AvdDecoder()
+AvdDecoder::AvdDecoder(Codec codec)
 	:
+	fCodec(codec),
 	fEngine(fDevice),
 	fH264(NULL),
 	fSlice(NULL),
 	fFirst(NULL),
 	fPrevious(NULL),
 	fHavePrevious(false),
+	fHevc(NULL),
+	fHevcSlice(NULL),
+	fHevcFirst(NULL),
+	fNoRaslOutput(false),
 	fCurrent(-1),
 	fSkipping(false),
 	fAwaitRandomAccess(true),
@@ -87,16 +93,27 @@ AvdDecoder::Open(bool fake)
 		return _Fail(status, "%s: %s", APPLE_AVD_DEVICE_PATH,
 			strerror(status));
 	}
-	fH264 = new(std::nothrow) H264State;
-	fSlice = new(std::nothrow) H264Slice;
-	fFirst = new(std::nothrow) H264Slice;
-	fPrevious = new(std::nothrow) H264Slice;
-	if (fH264 == NULL || fSlice == NULL || fFirst == NULL
-		|| fPrevious == NULL) {
-		Close();
-		return B_NO_MEMORY;
+	if (fCodec == HEVC) {
+		fHevc = new(std::nothrow) HevcState;
+		fHevcSlice = new(std::nothrow) HevcSlice;
+		fHevcFirst = new(std::nothrow) HevcSlice;
+		if (fHevc == NULL || fHevcSlice == NULL || fHevcFirst == NULL) {
+			Close();
+			return B_NO_MEMORY;
+		}
+		hevc_init(fHevc);
+	} else {
+		fH264 = new(std::nothrow) H264State;
+		fSlice = new(std::nothrow) H264Slice;
+		fFirst = new(std::nothrow) H264Slice;
+		fPrevious = new(std::nothrow) H264Slice;
+		if (fH264 == NULL || fSlice == NULL || fFirst == NULL
+			|| fPrevious == NULL) {
+			Close();
+			return B_NO_MEMORY;
+		}
+		h264_init(fH264);
 	}
-	h264_init(fH264);
 	Reset();
 	return B_OK;
 }
@@ -121,6 +138,11 @@ AvdDecoder::Close()
 	delete fPrevious;
 	fH264 = NULL;
 	fSlice = fFirst = fPrevious = NULL;
+	delete fHevc;
+	delete fHevcSlice;
+	delete fHevcFirst;
+	fHevc = NULL;
+	fHevcSlice = fHevcFirst = NULL;
 }
 
 
@@ -132,6 +154,8 @@ AvdDecoder::PutNal(const uint8* nal, size_t size, int64 pts)
 {
 	if (!fDevice.IsOpen())
 		return B_NO_INIT;
+	if (fCodec == HEVC)
+		return size >= 2 ? _PutHevc(nal, size, pts) : B_OK;
 	if (size < 1)
 		return B_OK;
 
@@ -197,6 +221,8 @@ AvdDecoder::Drain()
 {
 	_FinishPicture();
 	_BumpAll();
+	if (fHevc != NULL)
+		fHevc->firstPicture = 1;
 }
 
 
@@ -219,6 +245,12 @@ AvdDecoder::Reset()
 			fH264->refs[i].ref = 0;
 		fH264->maxLongTermFrameIdx = -1;
 	}
+	if (fHevc != NULL) {
+		for (int i = 0; i < HEVC_MAX_DPB; i++)
+			fHevc->refs[i].used = 0;
+		fHevc->firstPicture = 1;
+	}
+	fNoRaslOutput = false;
 }
 
 
@@ -438,6 +470,13 @@ AvdDecoder::CopyPacked(const Picture& picture, uint8* target, uint32 stride,
 bool
 AvdDecoder::_IsReference(int32 index) const
 {
+	if (fHevc != NULL) {
+		for (int i = 0; i < HEVC_MAX_DPB; i++) {
+			if (fHevc->refs[i].used != 0 && fHevc->refs[i].frame == index)
+				return true;
+		}
+		return false;
+	}
 	for (int i = 0; i < H264_MAX_REFS; i++) {
 		if (fH264->refs[i].ref != 0 && fH264->refs[i].frame == index)
 			return true;
@@ -583,6 +622,8 @@ AvdDecoder::_NewFrame(uint32 width, uint32 height, uint32 cropLeft,
 	frame.waiting = false;
 	frame.ready = frame.held = 0;
 	frame.corrupt = false;
+	frame.intra = true;		// no motion vectors until it is decoded
+	frame.latency = 0;
 	frame.stride = fEngine.Stride();
 	frame.lumaSize = fEngine.LumaSize();
 	frame.cropLeft = cropLeft;
@@ -597,10 +638,20 @@ AvdDecoder::_NewFrame(uint32 width, uint32 height, uint32 cropLeft,
 void
 AvdDecoder::_FinishPicture()
 {
-	if (fCurrent < 0) {
-		fSkipping = false;
-		return;
+	if (fCurrent >= 0) {
+		if (fCodec == HEVC)
+			_FinishHevcPicture();
+		else
+			_FinishH264Picture();
 	}
+	fCurrent = -1;
+	fSkipping = false;
+}
+
+
+void
+AvdDecoder::_FinishH264Picture()
+{
 	AvdFrame& frame = *fFrames[fCurrent];
 	const H264Slice& first = *fFirst;
 
@@ -656,8 +707,6 @@ AvdDecoder::_FinishPicture()
 		while (_CountWaiting() > fReorder && _Bump()) {
 		}
 	}
-	fCurrent = -1;
-	fSkipping = false;
 }
 
 
@@ -833,4 +882,257 @@ AvdDecoder::_StartPicture(const H264Slice& slice, int64 pts)
 		return B_OK;
 	}
 	return B_OK;
+}
+
+
+//	#pragma mark - HEVC
+
+
+status_t
+AvdDecoder::_PutHevc(const uint8* nal, size_t size, int64 pts)
+{
+	int type = (nal[0] >> 1) & 0x3f;
+	int layer = ((nal[0] & 1) << 5) | (nal[1] >> 3);
+	if (layer != 0)
+		return B_OK;
+
+	if (type <= 31) {
+		// reserved ones of the slice types
+		if (type > 21 || (type > 9 && type < 16))
+			return B_OK;
+		return _HevcSlice(nal, size, pts);
+	}
+
+	switch (type) {
+		case 33:	// sequence parameter set
+		case 34:	// picture parameter set
+		{
+			_FinishPicture();
+			Rbsp rbsp;
+			if (rbsp_from_nal(&rbsp, nal, size) != 0)
+				return B_NO_MEMORY;
+			BitReader reader;
+			br_init(&reader, rbsp.data, rbsp.size);
+			int result = type == 33
+				? hevc_parse_sps(fHevc, &reader, fParseError)
+				: hevc_parse_pps(fHevc, &reader, fParseError);
+			rbsp_free(&rbsp);
+			if (result != 0) {
+				TRACE("a parameter set that cannot be used: %s\n",
+					fParseError);
+			}
+			return B_OK;
+		}
+
+		case 36:	// end of sequence
+		case 37:	// end of bitstream
+			_FinishPicture();
+			fHevc->firstPicture = 1;
+			return B_OK;
+
+		case 32:	// video parameter set
+		case 35:	// access unit delimiter
+		case 39:	// SEI before the picture
+			_FinishPicture();
+			return B_OK;
+	}
+	return B_OK;
+}
+
+
+status_t
+AvdDecoder::_HevcSlice(const uint8* nal, size_t size, int64 pts)
+{
+	Rbsp rbsp;
+	if (rbsp_from_nal(&rbsp, nal, size) != 0)
+		return B_NO_MEMORY;
+	BitReader reader;
+	br_init(&reader, rbsp.data, rbsp.size);
+	int result = hevc_parse_slice(fHevc, &reader, &rbsp, fHevcSlice,
+		fParseError);
+	rbsp_free(&rbsp);
+	if (result == -2) {
+		return _Fail(B_NOT_SUPPORTED, "the decoder does not do this stream: "
+			"%s", fParseError);
+	}
+	if (result != 0) {
+		TRACE("a slice header that cannot be read: %s\n", fParseError);
+		return B_OK;
+	}
+	const HevcSlice& slice = *fHevcSlice;
+
+	if (slice.firstSliceSegmentInPic) {
+		_FinishPicture();
+		status_t status = _StartHevcPicture(slice, pts);
+		if (status != B_OK)
+			return status;
+	}
+	if (fSkipping || fCurrent < 0)
+		return B_OK;
+	AvdFrame& current = *fFrames[fCurrent];
+	if (slice.ppsId != fHevcFirst->ppsId) {
+		current.corrupt = true;
+		return B_OK;
+	}
+
+	int list0[16], list1[16];
+	if (hevc_ref_lists(fHevc, &slice, list0, list1, fParseError) != 0) {
+		TRACE("picture %d: %s\n", (int)fHevc->curPoc, fParseError);
+		current.corrupt = true;
+		return B_OK;
+	}
+
+	status_t status = fEngine.AddHevcSlice(slice, list0, list1, nal, size);
+	if (status != B_OK) {
+		fprintf(stderr, "apple_avd: picture %u, slice at CTB %d: %s\n",
+			(unsigned)(fDecoded + fFailed), slice.segmentAddress,
+			strerror(status));
+		current.corrupt = true;
+	}
+	return B_OK;
+}
+
+
+status_t
+AvdDecoder::_StartHevcPicture(const HevcSlice& slice, int64 pts)
+{
+	const HevcPps& pps = fHevc->pps[slice.ppsId];
+	const HevcSps& sps = fHevc->sps[pps.spsId];
+	int type = slice.nalType;
+	bool randomAccess = hevc_is_irap(type);
+
+	if (fAwaitRandomAccess && !randomAccess) {
+		fSkipping = true;
+		return B_OK;
+	}
+	// the pictures that lead up to the random access point decoding
+	// started at cannot be decoded
+	if ((type == 8 || type == 9) && fNoRaslOutput) {
+		fSkipping = true;
+		return B_OK;
+	}
+	// a picture nobody wants to see and nothing refers to: one of the
+	// highest sub-layer that says so in its type
+	if (pts < fSkipBefore && hevc_is_sub_layer_non_reference(type)
+		&& slice.temporalId >= sps.maxSubLayersMinus1) {
+		fSkipping = true;
+		return B_OK;
+	}
+	fAwaitRandomAccess = false;
+
+	if (sps.chromaFormatIdc != 1 || sps.bitDepthLuma != 8
+		|| sps.bitDepthChroma != 8) {
+		return _Fail(B_NOT_SUPPORTED, "the decoder does not do this stream "
+			"yet: chroma format %d, %d bits", sps.chromaFormatIdc,
+			sps.bitDepthLuma);
+	}
+	if (sps.width < 64 || sps.height < 64 || sps.width > 4096
+		|| sps.height > 4096) {
+		return _Fail(B_NOT_SUPPORTED, "the decoder does 64x64 to 4096x4096, "
+			"this is %dx%d", sps.width, sps.height);
+	}
+
+	// C.5.2.2: at a random access point that shows nothing of what came
+	// before, all that waits goes out first (or is dropped)
+	bool noRaslOutput = randomAccess && (hevc_is_idr(type) || type <= 18
+		|| fHevc->firstPicture);
+	if (noRaslOutput) {
+		// a CRA picture there drops them whatever its flag says
+		if (slice.noOutputOfPriorPics || type == 21)
+			_DropWaiting();
+		else
+			_BumpAll();
+	}
+
+	if (hevc_start_picture(fHevc, &slice, fParseError) != 0)
+		return _Fail(B_BAD_DATA, "%s", fParseError);
+	if (randomAccess)
+		fNoRaslOutput = fHevc->noRaslOutput != 0;
+
+	status_t status = fEngine.ConfigureHevc(sps);
+	if (status != B_OK) {
+		return _Fail(status, "no memory for the decoder: %s",
+			strerror(status));
+	}
+
+	if (!noRaslOutput) {
+		uint32 reorder = sps.maxNumReorder;
+		uint32 buffering = sps.maxDecPicBuffering;
+		while (true) {
+			uint32 waiting = _CountWaiting();
+			if (waiting == 0
+				|| (waiting <= reorder && _CountHeld() < buffering)) {
+				break;
+			}
+			_Bump();
+		}
+	}
+
+	status = _NewFrame(sps.width - sps.cropLeft - sps.cropRight,
+		sps.height - sps.cropTop - sps.cropBottom, sps.cropLeft, sps.cropTop,
+		pts);
+	if (status != B_OK)
+		return status;
+	AvdFrame& frame = *fFrames[fCurrent];
+	frame.poc = fHevc->curPoc;
+	frame.corrupt = fHevc->missingReference != 0;
+	*fHevcFirst = slice;
+
+	status = fEngine.BeginHevcPicture();
+	if (status != B_OK)
+		frame.corrupt = true;
+	return B_OK;
+}
+
+
+void
+AvdDecoder::_FinishHevcPicture()
+{
+	AvdFrame& frame = *fFrames[fCurrent];
+	const HevcSlice& first = *fHevcFirst;
+	const HevcSps& sps = fHevc->sps[fHevc->pps[first.ppsId].spsId];
+
+	status_t status = fEngine.EndHevcPicture(*fHevc, frame, fFrames.data());
+	if (status != B_OK) {
+		fprintf(stderr, "apple_avd: picture %u (POC %d): %s\n",
+			(unsigned)(fDecoded + fFailed), (int)frame.poc,
+			fEngine.LastError());
+		frame.corrupt = true;
+		fFailed++;
+	} else
+		fDecoded++;
+
+	frame.current = false;
+	if (hevc_finish_picture(fHevc, &first, fCurrent) < 0)
+		fprintf(stderr, "apple_avd: more references than HEVC allows\n");
+
+	// a picture that did not decode is not shown, but stays to be
+	// referred to: the ones after it are less wrong with it than without
+	frame.waiting = first.picOutputFlag && !frame.corrupt;
+	frame.latency = 0;
+	if (frame.waiting) {
+		for (size_t i = 0; i < fFrames.size(); i++) {
+			if ((int32)i != fCurrent && fFrames[i]->waiting)
+				fFrames[i]->latency++;
+		}
+	}
+
+	// C.5.2.3
+	uint32 reorder = sps.maxNumReorder;
+	uint32 maxLatency = sps.maxLatencyIncreasePlus1 != 0
+		? reorder + sps.maxLatencyIncreasePlus1 - 1 : 0;
+	while (true) {
+		uint32 waiting = 0;
+		bool late = false;
+		for (const AvdFrame* other : fFrames) {
+			if (!other->waiting)
+				continue;
+			waiting++;
+			if (maxLatency != 0 && other->latency >= maxLatency)
+				late = true;
+		}
+		if (waiting == 0 || (waiting <= reorder && !late))
+			break;
+		_Bump();
+	}
 }

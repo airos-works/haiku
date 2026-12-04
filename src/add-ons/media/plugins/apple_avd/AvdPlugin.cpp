@@ -3,14 +3,15 @@
  * Distributed under the terms of the MIT License.
  */
 
-/*	H.264 on the video decoder of Apple's M1 (AVD), as a decoder add-on of
-	the Media Kit (AvdDecoder does the work); sunxi_cedar's add-on, for
-	H.264 only.
+/*	H.264 and HEVC on the video decoder of Apple's M1 (AVD), as a decoder
+	add-on of the Media Kit (AvdDecoder does the work); sunxi_cedar's
+	add-on, for H.264 and HEVC.
 
 	The Media Kit gives a format to one decoder and never tries another when
 	that one's Setup() fails, so the formats are only registered where the
 	decoder is (/dev/video/apple_avd/0 exists: the driver is on), and a
-	stream it does not decode (fields, more than eight bits, not 4:2:0,
+	stream it does not decode (fields, more than eight bits (HEVC Main 10
+	too, for now), not 4:2:0,
 	larger than 4096, another program has the decoder) goes on in software:
 	the decoder then hands everything to one of the FFmpeg add-on's
 	decoders. A stream whose parameter sets only come in band is found out
@@ -51,10 +52,13 @@
 
 #include "AvdDecoder.h"
 #include "h264_parse.h"
+#include "hevc_parse.h"
 
 
-// AV_CODEC_ID_H264 of the FFmpeg add-on's format descriptions
+// AV_CODEC_ID_H264 and AV_CODEC_ID_HEVC of the FFmpeg add-on's format
+// descriptions
 static const uint32 kCodecH264 = 27;
+static const uint32 kCodecHEVC = 173;
 
 static const color_space kColorSpaceNV12 = (color_space)0x4e563132;	// 'NV12'
 static const color_space kColorSpaceI420 = (color_space)0x49343230;	// 'I420'
@@ -245,7 +249,9 @@ AppleAvdDecoder::GetCodecInfo(media_codec_info* info)
 		return;
 	}
 	memset(info, 0, sizeof(*info));
-	strlcpy(info->pretty_name, "Apple M1 hardware H.264 decoder",
+	strlcpy(info->pretty_name, fCodec == kCodecHEVC
+			? "Apple M1 hardware HEVC decoder"
+			: "Apple M1 hardware H.264 decoder",
 		sizeof(info->pretty_name));
 	strlcpy(info->short_name, "apple_avd", sizeof(info->short_name));
 }
@@ -278,7 +284,7 @@ AppleAvdDecoder::_SetParameterSets(const uint8* data, size_t size)
 		return;
 	}
 
-	{
+	if (fCodec == kCodecH264) {
 		if (size < 7 || data[0] != 1)
 			return;
 		fNalLengthSize = (data[4] & 3) + 1;
@@ -298,6 +304,25 @@ AppleAvdDecoder::_SetParameterSets(const uint8* data, size_t size)
 		}
 		return;
 	}
+
+	// "hvcC": arrays of NAL units of a type
+	if (size < 23)
+		return;
+	fNalLengthSize = (data[21] & 3) + 1;
+	uint32 arrays = data[22];
+	size_t offset = 23;
+	for (uint32 i = 0; i < arrays && offset + 3 <= size; i++) {
+		uint32 count = ((uint32)data[offset + 1] << 8) | data[offset + 2];
+		offset += 3;
+		for (uint32 j = 0; j < count && offset + 2 <= size; j++) {
+			size_t length = ((size_t)data[offset] << 8) | data[offset + 1];
+			offset += 2;
+			if (offset + length > size)
+				return;
+			_AddParameterSet(data + offset, length);
+			offset += length;
+		}
+	}
 }
 
 
@@ -312,6 +337,48 @@ AppleAvdDecoder::_EngineDecodes(BString& reason) const
 	size_t size;
 	char error[160];
 	bool decodes = true;
+
+	if (fCodec == kCodecHEVC) {
+		HevcState* state = new(std::nothrow) HevcState;
+		if (state == NULL)
+			return true;
+		hevc_init(state);
+		while (decodes && annexb_next(fParameterSets.data(),
+				fParameterSets.size(), &position, &nal, &size)) {
+			if (size < 2 || ((nal[0] >> 1) & 0x3f) != 33)
+				continue;
+			Rbsp rbsp;
+			if (rbsp_from_nal(&rbsp, nal, size) != 0)
+				continue;
+			BitReader reader;
+			br_init(&reader, rbsp.data, rbsp.size);
+			int result = hevc_parse_sps(state, &reader, error);
+			rbsp_free(&rbsp);
+			if (result != 0) {
+				reason.SetToFormat("its sequence parameter set: %s", error);
+				decodes = result != -2;
+				continue;
+			}
+			for (int i = 0; i < 16 && decodes; i++) {
+				const HevcSps& sps = state->sps[i];
+				if (!sps.valid)
+					continue;
+				if (sps.chromaFormatIdc != 1 || sps.bitDepthLuma != 8
+					|| sps.bitDepthChroma != 8) {
+					reason = "the decoder decodes HEVC Main (eight bit 4:2:0) "
+						"only";
+					decodes = false;
+				} else if ((uint32)sps.width > kMaxSize
+					|| (uint32)sps.height > kMaxSize || sps.width < 64
+					|| sps.height < 64) {
+					reason = "the decoder decodes 64x64 to 4096x4096";
+					decodes = false;
+				}
+			}
+		}
+		delete state;
+		return decodes;
+	}
 
 	{
 		H264State* state = new(std::nothrow) H264State;
@@ -459,7 +526,8 @@ AppleAvdDecoder::Setup(media_format* format, const void* info,
 	if (BMediaFormats().GetCodeFor(*format, B_MISC_FORMAT_FAMILY,
 			&description) != B_OK
 		|| description.u.misc.file_format != 'ffmp'
-		|| description.u.misc.codec != kCodecH264) {
+		|| (description.u.misc.codec != kCodecH264
+			&& description.u.misc.codec != kCodecHEVC)) {
 		return B_NOT_SUPPORTED;
 	}
 
@@ -478,7 +546,8 @@ AppleAvdDecoder::Setup(media_format* format, const void* info,
 	else if (!_EngineDecodes(reason)) {
 		// (reason says why)
 	} else {
-		fDecoder = new(std::nothrow) AvdDecoder;
+		fDecoder = new(std::nothrow) AvdDecoder(fCodec == kCodecHEVC
+			? AvdDecoder::HEVC : AvdDecoder::H264);
 		if (fDecoder == NULL)
 			return B_NO_MEMORY;
 		status_t status = fDecoder->Open();
@@ -899,7 +968,7 @@ AppleAvdPlugin::NewDecoder(uint index)
 status_t
 AppleAvdPlugin::GetSupportedFormats(media_format** _formats, size_t* _count)
 {
-	static media_format sFormats[1];
+	static media_format sFormats[2];
 	*_formats = sFormats;
 	*_count = 0;
 
@@ -911,8 +980,8 @@ AppleAvdPlugin::GetSupportedFormats(media_format** _formats, size_t* _count)
 	BMediaFormats formats;
 	if (formats.InitCheck() != B_OK)
 		return B_OK;
-	const uint32 kCodecs[] = { kCodecH264 };
-	for (size_t i = 0; i < 1; i++) {
+	const uint32 kCodecs[] = { kCodecH264, kCodecHEVC };
+	for (size_t i = 0; i < 2; i++) {
 		media_format_description description;
 		description.family = B_MISC_FORMAT_FAMILY;
 		description.u.misc.file_format = 'ffmp';
@@ -926,7 +995,7 @@ AppleAvdPlugin::GetSupportedFormats(media_format** _formats, size_t* _count)
 			return B_OK;
 		sFormats[i] = format;
 	}
-	*_count = 1;
+	*_count = 2;
 	return B_OK;
 }
 
