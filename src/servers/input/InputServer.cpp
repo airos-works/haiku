@@ -1306,6 +1306,10 @@ void
 InputServer::SetActiveMethod(BInputServerMethod* method)
 {
 	CALLED();
+	// fActiveMethod is guarded by gInputMethodListLocker, which the event
+	// loop holds while it filters through the active method.
+	BAutolock lock(gInputMethodListLocker);
+
 	if (fActiveMethod)
 		fActiveMethod->fOwner->MethodActivated(false);
 
@@ -1313,6 +1317,20 @@ InputServer::SetActiveMethod(BInputServerMethod* method)
 
 	if (fActiveMethod)
 		fActiveMethod->fOwner->MethodActivated(true);
+}
+
+
+/*!	Called by the add-on manager with gInputMethodListLocker held, before
+	\a method is deleted: falls back to the keymap method if \a method is
+	the active one.
+*/
+void
+InputServer::MethodRemoved(BInputServerMethod* method)
+{
+	BAutolock lock(gInputMethodListLocker);
+
+	if (fActiveMethod == method)
+		SetActiveMethod(&gKeymapMethod);
 }
 
 
@@ -1907,12 +1925,20 @@ InputServer::_MethodizeEvents(EventList& events)
 {
 	CALLED();
 
-	if (fActiveMethod == NULL)
-		return true;
+	{
+		// Hold the method list lock while the active method is used, so
+		// that it cannot be removed and unloaded under us. The add-on
+		// manager takes its own lock before this one, never the other way
+		// round, and this thread holds no other lock here.
+		BAutolock methodLock(gInputMethodListLocker);
 
-	int32 count = events.CountItems();
-	for (int32 i = 0; i < count;) {
-		_FilterEvent(fActiveMethod, events, i, count);
+		if (fActiveMethod == NULL)
+			return true;
+
+		int32 count = events.CountItems();
+		for (int32 i = 0; i < count;) {
+			_FilterEvent(fActiveMethod, events, i, count);
+		}
 	}
 
 	{
