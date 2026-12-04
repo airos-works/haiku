@@ -3605,10 +3605,16 @@ licences are in `m1imac/state/avd-plan.md`.
   reset, its DART included), sets up the DART with translation, writes
   the tunables (Asahi's MIT `avd-fw`, `tunables_v2.h`), hands out buffers
   (16 KiB runs, `apple_agx`'s allocator) mapped into the caller and into
-  the DART, and decodes one picture at a time. A picture that is not
-  through in 200 ms resets the block and maps every buffer again at its
-  address. Several programs may have it open (MediaPlayer opens a file
-  twice); they share the DART stream's one address space.
+  the DART, and decodes one picture at a time. Several programs may have it
+  open (MediaPlayer opens a file twice), up to 16 file descriptors: each
+  has an **address space of its own** in the DART (its buffers and an
+  instruction FIFO, nothing else), which the driver selects (TTBR of the
+  stream, TLB flush) before each of its pictures, so the device addresses
+  in one program's words reach its own memory or fault, never another's
+  (#295). The words go into the pipe's instruction queue only as fast as
+  it has room (120 entries; #292). A picture that is not through in 200 ms
+  resets the block: the power cycle keeps the DART's tables in memory, the
+  registers are set up again, every buffer stays where it was.
 - `src/add-ons/media/plugins/apple_avd`: `AvdEngine` (buffer layout and
   instruction words), `AvdDecoder` (sunxi_cedar's picture handling and
   H.264 parser), `AvdPlugin` (the Media Kit add-on `00_apple_avd`,
@@ -3620,13 +3626,25 @@ licences are in `m1imac/state/avd-plan.md`.
   f.264 -pix_fmt nv12 -f framemd5 ref.framemd5`); `-f` prints the
   instruction words without the device (also on a Linux host); `-m
   rgb32|422|nv12|i420 file` decodes a file's video track through the Media
-  Kit and prints the decoder, the rate and the processor time.
+  Kit and prints the decoder, the rate and the processor time; `-I f.264`
+  is the isolation test: a second team (the victim) allocates a buffer and
+  this one decodes the first picture with words that write the output
+  into it and read the slice from it, and tries `clone_area()` of it.
+  `AVD_TEST_QP_MIN=n` and `AVD_TEST_PAD=n` change every picture's words
+  (how #292 was narrowed down). The test hooks are compiled into
+  `avd_decode` only (`AVD_TEST_HOOKS`), not into the add-on.
 
-The driver is in the `haiku` package and off unless
-`/boot/home/config/settings/kernel/drivers/apple_avd` says `enable true`;
-`APPLE_LAB_AVD = 1 ;` in the build directory's `UserBuildConfig` gives a lab
-image that file and `avd_decode`. With the driver off there is no device,
-the add-on registers nothing and the FFmpeg add-on decodes H.264 as before.
+The driver and the add-on are in the `haiku` package, and the driver is
+**on by default since 2026-12-04**; `enable false` in
+`/boot/home/config/settings/kernel/drivers/apple_avd` switches it off, and
+then there is no device, the add-on registers nothing and the FFmpeg
+add-on decodes H.264 as before. `APPLE_LAB_AVD = 1 ;` in the build
+directory's `UserBuildConfig` gives a lab image a settings file that only
+states `enable true` and `avd_decode`. The Media Kit gives a format to
+the add-on registered first; since 2026-12-04 it registers the add-ons
+of a directory by name (`AddOnManager`), so the packaged `00_apple_avd`
+comes before `ffmpeg` (packagefs lists a package's files in the
+package's order, where `ffmpeg` came first and took H.264).
 
 ### Test steps
 
@@ -3663,7 +3681,8 @@ FFmpeg needs `-flags unaligned` to crop as the standard says
   waiting stays stuck until `avd_sys` is power-cycled. eiln's model hangs
   the pipe on PPS scaling lists without 8x8 lists (h264-cqm-640x360); the
   air/OS words send the full set.
-- **Driver:** 112 of the 113 eight-bit 4:2:0 progressive H.264 vectors
+- **Driver:** 112 of the 113 eight-bit 4:2:0 progressive H.264 vectors (113
+  since the second round, below)
   byte-exact (conformance streams with CABAC, CAVLC, multiple slices,
   weighted prediction, long-term references, scaling lists, constrained
   intra prediction, cropping; x264 streams up to 2160p, open GOP).
@@ -3689,6 +3708,68 @@ FFmpeg needs `-flags unaligned` to crop as the standard says
   59,500 1080p pictures): no timeout, no reset, no DART fault, free memory
   afterwards as before (`m1imac/run/avd/soak*`).
 
+### What was seen, second round (2026-12-04, M1 iMac, full image, packaged)
+
+- **Isolation (#295):** `avd_decode -I h264-ibp-1920x1080.264` against the
+  driver of d1b3988a36: the attacker's output landed in the victim's
+  buffer (3,130,091 of 3,133,440 bytes changed) and its slice read from
+  the victim's buffer gave the picture byte-exact
+  (`m1imac/run/avd/i295-before.txt`). With an address space per client:
+  the DART faults ("no table for the address"), the victim's buffer is
+  untouched, the read gives garbage after a reset, `clone_area()` of the
+  victim's area is refused, and the victim's own decode afterwards is
+  byte-exact (`i295-after.txt`).
+- **The instruction queue (#292):** not QP 0. The H.264 VP's queue holds
+  120 words (register 0x4018 + 4 * VP; its fill level at 0x402c + 4 * VP);
+  a slice's words wait there until the slice before is decoded, and more
+  than about 13 small slices in a picture overflowed it, which the pipe
+  never finished (x264 streams with `slice-max-mbs`, QP 1 and 28 alike;
+  raising BASQP1's QP to 26 did not help, padding a one-slice picture to
+  470 words did not hurt). The driver writes only as many words as there
+  is room for: BASQP1_Sony_C and x264 streams of 20, 33 and 39 slices a
+  picture byte-exact, **113 of 113** eight-bit vectors. The pipe time of
+  the 2160p clip is unchanged (8.26 ms).
+- **Packaged:** with the add-on in the `haiku` package the Media Kit gave
+  H.264 to FFmpeg (packagefs listed `ffmpeg` first); since the Media Kit
+  registers a directory's add-ons by name, `avd_decode -m` and MediaPlayer
+  get `apple_avd` from the packaged files, with no settings file and
+  nothing in non-packaged.
+- **A panic under GPU load**, found by the soak: with GLTeapot running and
+  four programs decoding, the Mac went off the network after 1 s to 4
+  minutes (natively: no console, the plug 21 to 37 W;
+  `panic_reboot_timeout 10` in the kernel settings made it restart, so a
+  panic). As a hypervisor guest (`lab.sh bundle --efi <loader>`, `lab.sh
+  boot`: the SSD's install with a serial console) it showed `vm_page_fault:
+  unhandled page fault in kernel space` in `AppleAVD::Sync()`: a `dc ivac`
+  on the buffer's kernel area, a permission fault the arm64 VM does not
+  resolve for cache maintenance (#296). It did not depend on the
+  per-client address spaces (the same with one space for all). The driver
+  now does its cache maintenance through the linear map; the same load ran
+  15 minutes without it, before the soak below.
+- **MediaPlayer:** 1080p30 plays without a dropped frame; 2160p30 plays,
+  with 44 to 46 frames dropped in 30 s, as with the FFmpeg add-on (7 to 53
+  in three runs): MediaPlayer converts to B_RGB32 and the app_server scales
+  the 4K picture in software. **airTime** (1.0.0-41) plays 1080p30 and
+  2160p30 on the decoder with none dropped, its threads at about 40 % of
+  the processor time they take in software
+  (`m1imac/run/avd/airtime-cpu.txt`).
+- **Soak** (`m1imac/run/avd/tools/soak2.sh`, natively from the packaged
+  driver and add-on, 2026-12-03 23:16 to 2026-12-04 00:07 UTC, 50 minutes,
+  stopped there for an owner test): two GLTeapot windows on the GPU and, without a pause,
+  a 2160p I420 and a 1080p B_RGB32 Media Kit decode, the conformance suite
+  and the 2160p clip against its framemd5, with the isolation test every
+  five minutes. 405 + 181 Media Kit runs all complete on `apple_avd`, 20
+  suites all 113 of 113, 38 of 38 clip runs byte-exact, 11 of 11 isolation
+  tests passed; the driver counted 898,628 pictures, 11 timeouts and 11
+  resets (those of the isolation tests, on purpose), 23 waits for the
+  instruction queue; free memory 15.22 GB before, 15.27 GB after. Before it,
+  the same load without the isolation test for 15 minutes.
+- **Restarts:** about ten boots of the image in this round (installs,
+  setting changes, three panics before the fix), each with the driver
+  loaded and decoding afterwards. **A sleep with a decode in progress has
+  not been run yet** (`m1imac/run/avd/tools/sleep-test.sh`: two decoding
+  loops, `systemsleep -t 30`, the loops checked after the wake).
+
 ### Not done, and how
 
 1. **Interrupts.** The pipes' interrupts go to the Cortex-M3; the driver
@@ -3697,14 +3778,14 @@ FFmpeg needs `-flags unaligned` to crop as the standard says
    Thumb compiler the build server lacks (airos-works/haiku#293).
 2. **HEVC and VP9.** eiln's MIT model has HEVC (not passing all of the
    conformance suite) and VP9 parsing; the Asahi Linux driver (GPL) is
-   further. Each is a round of its own (plan, M6; #294).
+   further; `sunxi_cedar` has an HEVC parser to build on. Each is a round
+   of its own (plan, M6; #294).
 3. **Ten bits and 4:2:2.** The pipe does them (eiln); the decoder refuses
    them for now and the FFmpeg add-on decodes.
-4. **airTime** asks for hardware decoders by name (`nvdec`, `sunxi_cedar`);
-   it does not know `apple_avd` yet and decodes in software.
-5. **Isolation between programs**: one DART address space for all clients
-   (#295).
-6. **BASQP1_Sony_C** (QP 0, #292).
+4. **The pipe's own caches between clients.** The DART keeps clients
+   apart; whether the pipe keeps anything of one client's picture (line
+   buffers, reference caches) for the next is not known. Pictures of
+   different clients interleave byte-exact in the soak.
 
 ## The install on the internal SSD
 

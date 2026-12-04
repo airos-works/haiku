@@ -1,4 +1,5 @@
 # The video decoder of Apple Silicon Macs (apple_avd), for a lab image
-# (APPLE_LAB_AVD = 1): on. Without this file the driver stays off and
-# the Media Kit decodes H.264 in software (docs/apple-silicon/LAB.md).
+# (APPLE_LAB_AVD = 1). On by default since 2026-12-04: this file only
+# states it; "enable false" switches it off and the Media Kit decodes
+# H.264 in software (docs/apple-silicon/LAB.md, "The video decoder").
 enable true
