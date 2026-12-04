@@ -3848,6 +3848,30 @@ Lab image of this branch: `m1imac/build-share/airos-apple.image`
 (inputs `m1imac/image-inputs-share`: the image-inputs-vk3 set with this
 Mesa's two libraries).
 
+**What was seen on the Mac** (2026-12-05, natively from the SSD, the full
+image of `agx-sharing` on master 7fcc837f46 with these two Mesa libraries;
+desktop at 200 %; `run/agx/share/` in the lab tree):
+
+- `agxshare`: all passed; 20,000 export/import/close rounds at 10.3 us
+  each, the driver's counts back where they were.
+- `vkshare 30` and `vkshare 200`: all three kinds passed in every round,
+  6.2 ms a round; the parent's `poll()` of the child's fence (a sync file
+  of GPU work still running) waited 0.1 ms a round. The same with vkcube
+  drawing into the screen beside it. `glvkshare 20` and `100`: passed
+  (the device UUIDs equal).
+- A `vkshare 3000` killed (`kill -9`) mid-run, once the child, once the
+  parent: the other side failed or ended, and afterwards the driver's
+  counts were the baseline's (object descriptors 0, shared buffers 0,
+  buffers and sync objects as before), nothing in the syslog.
+- vulkaninfo lists the seven extensions; `VkPhysicalDeviceDrmPropertiesEXT`
+  has a render node 0:181 (the device's `st_rdev`).
+- **Regressions:** `agxgl tri` d1d71333, `scene 300 1024 768` 96777c2b,
+  `300 256 256` 44ed3450, `120 1024 768` 6a5e173a; vkagx 82bf1ade,
+  0662c506, cb93876b, e19c020e; vksparse PASS; `vulkan_backend_test` 204
+  passed; avd_decode 113 passed (2 unsupported, as before); GLTeapot 2,500
+  frames/s at its size; vkcube 298 of 300 frames into the screen;
+  Summit's WebGL Aquarium (500 fish) 60.0 frames/s, p95 gap 17.9 ms.
+
 Not done: dEQP-VK `api.external.*` (no dEQP for Haiku: its platform layer
 is not ported); EGL's dma-buf images (the Haiku EGL platform has no
 EGLImage); timeline export/import of sync files by point (the kernel takes
