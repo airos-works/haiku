@@ -70,10 +70,14 @@ In a build directory configured for arm64 whose `UserBuildConfig` includes
   other arm64 machines have it; 3 GiB, of which 1.6 GiB are used. See below.
 
 Both images are bare BFS images with blocks of 4 KiB (the sector size of a
-Mac's SSD) that grow into the partition they are copied to. Both are lab
-images unless `APPLE_LAB_IMAGE = 0` is set: they have a shell without a
-password on the serial port, and whatever else the lab's `APPLE_LAB_*`
-variables name (LAB.md lists what only a lab image may contain).
+Mac's SSD) that grow into the partition they are copied to. A build
+directory that names none of the lab's `APPLE_LAB_*` variables builds the
+product image, the one airos-ci publishes for anyone (target `apple`,
+`airos-apple.img.xz` with `airos-apple-loader.efi`; how to install it:
+[INSTALL.md](INSTALL.md)). One that names any of them builds a lab image:
+a shell without a password on the serial port, and whatever else those
+variables name (LAB.md lists what only a lab image may contain). Which
+Macs it is for, and what works on each: [MACHINES.md](MACHINES.md).
 
 `tools/mkbundle.py` in the m1n1 fork glues m1n1, the device tree, U-Boot, the
 loader and the boot archive into one file that the Mac starts from memory.

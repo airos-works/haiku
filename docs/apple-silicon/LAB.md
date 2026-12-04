@@ -156,10 +156,12 @@ leaves the build server (no network but the forwarded port).
 
 ## What only a lab image may contain
 
-`APPLE_LAB_IMAGE = 1` (the default of `tools/apple-silicon/UserBuildConfig`)
-and the `APPLE_LAB_*` variables make an image for one machine in one lab. An
-image for anyone else is built with `APPLE_LAB_IMAGE = 0` and none of them,
-and so has none of this:
+The `APPLE_LAB_*` variables (and `APPLE_LAB_IMAGE = 1`) make an image for
+one machine in one lab: a build directory that names any of them builds a
+lab image (`tools/apple-silicon/UserBuildConfig` says which it builds). An
+image for anyone else is built with none of them, the product image that
+airos-ci publishes (`APPLE_PRODUCT_IMAGE = 1` there turns any lab variable
+into an error), and so has none of this:
 
 | What | Why not |
 | --- | --- |
@@ -167,7 +169,7 @@ and so has none of this:
 | the saved Wi-Fi network (`APPLE_LAB_WIRELESS_NETWORKS`) | a passphrase |
 | `mcp_server` settings (`APPLE_LAB_MCP_SETTINGS`) | `mcp_server` is in every image but off; these switch it on with a token known outside the machine: remote control of the machine for whoever has the image |
 | the serial shell (`apple_serial_shell`, `debug_serial`) and the lab boot script | a shell without a password on a wire; a script that runs whatever is left in `/boot/home/run-once.sh` |
-| `apple_nvme` settings with `writable true` and a block range (`APPLE_LAB_NVME_SETTINGS`) | the range is that of one disk's partition; a user's install gets its own from the installer |
+| `apple_nvme` settings with `writable true` and a block range (`APPLE_LAB_NVME_SETTINGS`) | the range is that of one disk's partition; without settings the driver finds an install's own partition in the partition table (BFS type, named `airOS`, or holding BFS; [INSTALL.md](INSTALL.md)) and writes nothing else |
 | a run-once script (`APPLE_LAB_RUN_ONCE`) | lab only |
 | keys that may log in over ssh (`APPLE_LAB_SSH_AUTHORIZED_KEYS`) | a login for whoever holds the lab's key |
 | the Bluetooth stack outside the package and the `bcm4377` settings (`APPLE_LAB_BLUETOOTH`) | switches on a driver that has not been run on hardware |
