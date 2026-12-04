@@ -307,6 +307,14 @@ public:
 									speech_tensor* _tensor) = 0;
 	virtual	status_t			Run() = 0;
 
+	/*!	What of an input changed for the next Run() (see
+		BNeuralSession::SetInputChanged()); a network that cannot use it
+		ignores it. */
+	virtual	void				SetInputUnchanged(int32 index);
+	virtual	void				SetInputChanged(int32 index, size_t offset,
+									size_t size, size_t stride,
+									int32 count);
+
 	//! B_NAME_NOT_FOUND when there is no such tensor.
 			status_t			FindInput(const char* name,
 									speech_tensor* _tensor);
@@ -383,6 +391,10 @@ public:
 
 //! NULL for a family the kit does not know.
 SpeechDecoder* speech_create_decoder(const char* family);
+/*!	The inputs of a family's decoder that change with every step; the
+	others stay the same for many steps. NULL (and 0) when not known. */
+const char* const* speech_decoder_step_inputs(const char* family,
+	int32* _count);
 
 
 class SpeechListener {

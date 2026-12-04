@@ -20,6 +20,18 @@ class BLooper;
 namespace BPrivate {
 
 
+/*!	Whether a device timed at \a deviceTime is the better choice than the
+	CPU at \a cpuTime: faster by a tenth at least. A few runs one after the
+	other flatter a device (a graphics processor clocks up, and idles in
+	between when it is used for real); the CPU costs no device to wake
+	and no copies, so a near tie is the CPU's. */
+static inline bool
+neural_device_wins(bigtime_t deviceTime, bigtime_t cpuTime)
+{
+	return deviceTime * 10 < cpuTime * 9;
+}
+
+
 class NeuralGraphData;
 
 

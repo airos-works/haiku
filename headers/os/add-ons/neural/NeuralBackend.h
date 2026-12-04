@@ -131,6 +131,28 @@ struct neural_device_info {
 };
 
 
+/*!	What became of an input of a program since its last run, as the
+	session's caller says (BNeuralSession::SetInputUnchanged()). */
+enum neural_input_change_kind {
+	//! anything may have changed: the whole input is new
+	B_NEURAL_INPUT_CHANGED = 0,
+	//! the same bytes as for the last run of the program
+	B_NEURAL_INPUT_UNCHANGED,
+	/*!	only \c count blocks of \c size bytes, \c stride bytes apart,
+		from \c offset (bytes into the tensor in the graph's layout) */
+	B_NEURAL_INPUT_PARTLY_CHANGED
+};
+
+struct neural_input_change {
+	uint32				what;
+	uint32				count;
+	size_t				offset;
+	size_t				size;
+	size_t				stride;
+	uint32				_reserved[2];
+};
+
+
 /*!	A stretch of a network made ready for a device. */
 class BNeuralProgram {
 public:
@@ -152,8 +174,17 @@ public:
 		without copying in and out; 0 if not known. */
 	virtual	bigtime_t			LastDeviceTime() const;
 
+	/*!	Run() with word of what changed among the inputs since the last
+		run of this program: \a changes has an entry per input of the
+		partition, in its order. A program that keeps its inputs in the
+		device's memory between runs need copy no more than what changed;
+		after a run that failed, or before the first, it must take every
+		input as changed. The default ignores \a changes and calls Run().
+	*/
+	virtual	status_t			RunWithChanges(void* const* tensors,
+									const neural_input_change* changes);
+
 private:
-	virtual	void				_ReservedNeuralProgram1();
 	virtual	void				_ReservedNeuralProgram2();
 	virtual	void				_ReservedNeuralProgram3();
 	virtual	void				_ReservedNeuralProgram4();

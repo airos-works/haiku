@@ -54,8 +54,12 @@ static const int64 kMaxPendingSeconds = 600;
 /*!	A session as the engine sees a network. */
 class SessionNetwork : public SpeechNetwork {
 public:
+	/*!	\a changingCount >= 0: the inputs named change with every run,
+		the others are kept, which the device is timed against the CPU
+		with when the kit picks it. */
 	status_t SetTo(const char* path, const BNeuralDevice* device,
-		uint32 flags, BString& error)
+		uint32 flags, BString& error, const char* const* changing = NULL,
+		int32 changingCount = -1)
 	{
 		status_t status = fModel.SetTo(path);
 		if (status != B_OK) {
@@ -66,8 +70,10 @@ public:
 
 		if (device != NULL)
 			status = fSession.SetTo(fModel, *device, flags);
-		else
-			status = fSession.SetTo(fModel, flags);
+		else {
+			status = fSession._SetToDefault(fModel, flags, changing,
+				changingCount);
+		}
 		if (status != B_OK) {
 			error.SetToFormat("%s: no session: %s", path,
 				neural_error_string(status));
@@ -113,6 +119,17 @@ public:
 	virtual status_t Run()
 	{
 		return fSession.Run();
+	}
+
+	virtual void SetInputUnchanged(int32 index)
+	{
+		fSession.SetInputUnchanged(index);
+	}
+
+	virtual void SetInputChanged(int32 index, size_t offset, size_t size,
+		size_t stride, int32 count)
+	{
+		fSession.SetInputChanged(index, offset, size, stride, count);
 	}
 
 private:
@@ -330,7 +347,14 @@ SpeechRecognizerData::Init(const char* directory,
 	// a few large products of matrices once a window, the decoder small
 	// ones once a token), and a graphics processor that is the better
 	// choice for one may be the worse for the other.
-	status = fDecoder.SetTo(path, device, flags, error);
+	// The decoder keeps most of its inputs from step to step (what the
+	// encoder made of the window, and what the steps before left), and
+	// is timed so.
+	int32 changingCount;
+	const char* const* changing = speech_decoder_step_inputs(info.family,
+		&changingCount);
+	status = fDecoder.SetTo(path, device, flags, error, changing,
+		changing != NULL ? changingCount : -1);
 	if (status != B_OK)
 		return status;
 

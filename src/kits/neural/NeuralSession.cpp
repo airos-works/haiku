@@ -46,6 +46,10 @@ public:
 		BNeuralProgram*		program;
 		int32				failures;
 			// runs in a row the device did not manage
+		//! the program's inputs (tensors), and what became of them
+		int32*				inputs;
+		int32				input_count;
+		neural_input_change* changes;
 	};
 
 								NeuralSessionData();
@@ -55,6 +59,8 @@ public:
 									const BNeuralDevice& device,
 									uint32 flags);
 			status_t			Run();
+			status_t			SetInputChange(int32 index,
+										const neural_input_change& change);
 
 			status_t			RunAsync(const BMessenger& target,
 									const BMessage* message, int32* _token);
@@ -85,13 +91,15 @@ public:
 
 private:
 			status_t			_CreateProgram(int32 first, int32 end,
-									BNeuralProgram** _program);
+									BNeuralProgram** _program,
+									int32** _inputs, int32* _inputCount);
 			status_t			_AllocateTensor(int32 index);
 			status_t			_AllocateOperands(int32 first, int32 end);
 			status_t			_ShareMemory();
 			status_t			_PrepareInterpreter(Stage& stage);
 			status_t			_FallBack(Stage& stage);
 			status_t			_Run();
+			status_t			_RunStages();
 	static	status_t			_AsyncEntry(void* data);
 
 			BNeuralBackend*		fBackend;
@@ -99,6 +107,10 @@ private:
 
 			void**				fTensors;
 			bool*				fOwned;
+			//! per input of the model: what the caller said of it
+			neural_input_change* fChanges;
+			//! per tensor: the input of the model it is, or -1
+			int32*				fInputOfTensor;
 			//! blocks that several tensors use, one after the other
 			void**				fShared;
 			int32				fSharedCount;
@@ -129,6 +141,8 @@ NeuralSessionData::NeuralSessionData()
 	fBackendIndex(0),
 	fTensors(NULL),
 	fOwned(NULL),
+	fChanges(NULL),
+	fInputOfTensor(NULL),
 	fShared(NULL),
 	fSharedCount(0),
 	fRunning(0),
@@ -160,7 +174,11 @@ NeuralSessionData::~NeuralSessionData()
 	for (int32 i = 0; i < fStageCount; i++) {
 		delete fStages[i].interpreter;
 		delete fStages[i].program;
+		free(fStages[i].inputs);
+		free(fStages[i].changes);
 	}
+	free(fChanges);
+	free(fInputOfTensor);
 	free(fStages);
 
 	delete[] fInputs;
@@ -342,7 +360,7 @@ NeuralSessionData::_ShareMemory()
 /*!	Has the back end make a program of the operators first .. end - 1. */
 status_t
 NeuralSessionData::_CreateProgram(int32 first, int32 end,
-	BNeuralProgram** _program)
+	BNeuralProgram** _program, int32** _inputs, int32* _inputCount)
 {
 	int32 tensorCount = fGraph->CountTensors();
 	int32 opCount = fGraph->CountOperators();
@@ -424,15 +442,17 @@ NeuralSessionData::_CreateProgram(int32 first, int32 end,
 
 	free(marks);
 	free(operators);
-	free(inputs);
 	free(outputs);
 
 	if (status != B_OK) {
+		free(inputs);
 		delete program;
 		return status;
 	}
 
 	*_program = program;
+	*_inputs = inputs;
+	*_inputCount = inputCount;
 	return B_OK;
 }
 
@@ -470,13 +490,29 @@ NeuralSessionData::Init(const BNeuralModel& model,
 		sizeof(bigtime_t));
 	BNeuralProgram** programs = (BNeuralProgram**)calloc(
 		opCount > 0 ? opCount : 1, sizeof(BNeuralProgram*));
+	int32** programInputs = (int32**)calloc(opCount > 0 ? opCount : 1,
+		sizeof(int32*));
+	int32* programInputCounts = (int32*)calloc(opCount > 0 ? opCount : 1,
+		sizeof(int32));
 	fStages = (Stage*)calloc(opCount > 0 ? opCount : 1, sizeof(Stage));
+	int32 inputCount = fGraph->CountInputs();
+	fChanges = (neural_input_change*)calloc(inputCount > 0 ? inputCount : 1,
+		sizeof(neural_input_change));
+	fInputOfTensor = (int32*)malloc((tensorCount > 0 ? tensorCount : 1)
+		* sizeof(int32));
 	if (fTensors == NULL || fOwned == NULL || fOnDevice == NULL
 		|| fPartition == NULL || fDurations == NULL || programs == NULL
-		|| fStages == NULL) {
+		|| programInputs == NULL || programInputCounts == NULL
+		|| fStages == NULL || fChanges == NULL || fInputOfTensor == NULL) {
 		free(programs);
+		free(programInputs);
+		free(programInputCounts);
 		return B_NO_MEMORY;
 	}
+	for (int32 i = 0; i < tensorCount; i++)
+		fInputOfTensor[i] = -1;
+	for (int32 i = 0; i < inputCount; i++)
+		fInputOfTensor[fGraph->InputAt(i)] = i;
 
 	for (int32 i = 0; i < tensorCount; i++)
 		fTensors[i] = (void*)fGraph->Tensor(i).data;
@@ -502,7 +538,8 @@ NeuralSessionData::Init(const BNeuralModel& model,
 
 			// Whatever keeps the back end from making the program, also
 			// a device that is out of memory, the CPU runs the stretch.
-			status = _CreateProgram(first, end, &programs[first]);
+			status = _CreateProgram(first, end, &programs[first],
+				&programInputs[first], &programInputCounts[first]);
 			if (status != B_OK) {
 				for (int32 i = first; i < end; i++)
 					fOnDevice[i] = false;
@@ -514,9 +551,13 @@ NeuralSessionData::Init(const BNeuralModel& model,
 	if ((fFlags & B_NEURAL_NO_FALLBACK) != 0 && fBackend != NULL) {
 		for (int32 i = 0; i < opCount; i++) {
 			if (!fOnDevice[i]) {
-				for (int32 j = 0; j < opCount; j++)
+				for (int32 j = 0; j < opCount; j++) {
 					delete programs[j];
+					free(programInputs[j]);
+				}
 				free(programs);
+				free(programInputs);
+				free(programInputCounts);
 				return B_NEURAL_NOT_ACCELERATED;
 			}
 		}
@@ -533,6 +574,8 @@ NeuralSessionData::Init(const BNeuralModel& model,
 		status = _ShareMemory();
 		if (status != B_OK) {
 			free(programs);
+			free(programInputs);
+			free(programInputCounts);
 			return status;
 		}
 	}
@@ -556,6 +599,14 @@ NeuralSessionData::Init(const BNeuralModel& model,
 		if (stage.on_device) {
 			stage.program = programs[first];
 			programs[first] = NULL;
+			stage.inputs = programInputs[first];
+			stage.input_count = programInputCounts[first];
+			programInputs[first] = NULL;
+			stage.changes = (neural_input_change*)calloc(
+				stage.input_count > 0 ? stage.input_count : 1,
+				sizeof(neural_input_change));
+			if (stage.changes == NULL)
+				status = B_NO_MEMORY;
 			stage.partition = partitions++;
 			for (int32 i = first; i < end; i++)
 				fPartition[i] = stage.partition;
@@ -577,14 +628,17 @@ NeuralSessionData::Init(const BNeuralModel& model,
 		first = end;
 	}
 
-	for (int32 i = 0; i < opCount; i++)
+	for (int32 i = 0; i < opCount; i++) {
 		delete programs[i];
+		free(programInputs[i]);
+	}
 	free(programs);
+	free(programInputs);
+	free(programInputCounts);
 	if (status != B_OK)
 		return status;
 
 	// what the caller sees
-	int32 inputCount = fGraph->CountInputs();
 	int32 outputCount = fGraph->CountOutputs();
 	fInputs = new(std::nothrow) BTensor[inputCount > 0 ? inputCount : 1];
 	fOutputs = new(std::nothrow) BTensor[outputCount > 0 ? outputCount : 1];
@@ -682,8 +736,59 @@ NeuralSessionData::_FallBack(Stage& stage)
 }
 
 
+/*!	Runs the stages; what the caller said of the inputs holds for this
+	run only. */
 status_t
 NeuralSessionData::_Run()
+{
+	status_t status = _RunStages();
+	memset(fChanges, 0, fGraph->CountInputs() * sizeof(neural_input_change));
+	return status;
+}
+
+
+status_t
+NeuralSessionData::SetInputChange(int32 index,
+	const neural_input_change& change)
+{
+	if (index < 0 || index >= fGraph->CountInputs())
+		return B_BAD_INDEX;
+	if (IsRunning())
+		return B_BUSY;
+
+	neural_input_change& current = fChanges[index];
+	if (change.what == B_NEURAL_INPUT_UNCHANGED) {
+		// it may have been said to change already
+		if (current.what == B_NEURAL_INPUT_CHANGED && current.count == 0)
+			current.what = B_NEURAL_INPUT_UNCHANGED;
+		return B_OK;
+	}
+
+	size_t size = fGraph->Tensor(fGraph->InputAt(index)).size;
+	if (change.count == 0 || change.size == 0 || change.offset > size
+		|| change.size > size - change.offset
+		|| (change.count > 1 && (change.stride < change.size
+			|| (size - change.offset - change.size) / change.stride
+				< change.count - 1))) {
+		return B_BAD_VALUE;
+	}
+
+	// Two pieces changed: the whole is taken as changed (count 1 marks
+	// that it was said).
+	if (current.what != B_NEURAL_INPUT_UNCHANGED && current.count != 0) {
+		memset(&current, 0, sizeof(current));
+		current.what = B_NEURAL_INPUT_CHANGED;
+		current.count = 1;
+		return B_OK;
+	}
+	current = change;
+	current.what = B_NEURAL_INPUT_PARTLY_CHANGED;
+	return B_OK;
+}
+
+
+status_t
+NeuralSessionData::_RunStages()
 {
 	bool profile = (fFlags & B_NEURAL_PROFILE) != 0;
 	bigtime_t start = system_time();
@@ -693,8 +798,22 @@ NeuralSessionData::_Run()
 		Stage& stage = fStages[i];
 
 		if (stage.on_device) {
+			// what became of the program's inputs: the model's as the
+			// caller says, the others are made anew by the stages before
+			for (int32 j = 0; j < stage.input_count; j++) {
+				int32 input = fInputOfTensor[stage.inputs[j]];
+				if (input >= 0 && fChanges[input].what
+						!= B_NEURAL_INPUT_CHANGED) {
+					stage.changes[j] = fChanges[input];
+				} else {
+					memset(&stage.changes[j], 0, sizeof(neural_input_change));
+					stage.changes[j].what = B_NEURAL_INPUT_CHANGED;
+				}
+			}
+
 			bigtime_t stageStart = system_time();
-			status_t status = stage.program->Run(fTensors);
+			status_t status = stage.program->RunWithChanges(fTensors,
+				stage.changes);
 			bigtime_t duration = system_time() - stageStart;
 
 			if (status == B_OK) {
@@ -887,9 +1006,12 @@ BNeuralSession::~BNeuralSession()
 
 /*!	The best of a few runs of a session, after one that is not counted
 	(a device may have to wake up for it). B_ERROR when a run failed or
-	the device let the CPU do it. */
+	the device let the CPU do it. With \a kept, the inputs it marks are
+	said to be unchanged in the runs after the first, as the caller will
+	have them. */
 static status_t
-time_runs(BNeuralSession& session, bigtime_t* _best)
+time_runs(BNeuralSession& session, bigtime_t* _best,
+	const bool* kept = NULL)
 {
 	const int32 kRuns = 3;
 	const bigtime_t kEnough = 2000000;
@@ -897,6 +1019,11 @@ time_runs(BNeuralSession& session, bigtime_t* _best)
 	bigtime_t best = B_INFINITE_TIMEOUT;
 	bigtime_t spent = 0;
 	for (int32 i = 0; i <= kRuns && spent < kEnough; i++) {
+		for (int32 j = 0; kept != NULL && i > 0
+				&& j < session.CountInputs(); j++) {
+			if (kept[j])
+				session.SetInputUnchanged(j);
+		}
 		bigtime_t start = system_time();
 		if (session.Run() != B_OK)
 			return B_ERROR;
@@ -920,7 +1047,7 @@ time_runs(BNeuralSession& session, bigtime_t* _best)
 	device the user chose is not questioned. */
 static bool
 is_faster_than_cpu(BNeuralSession& session, NeuralSessionData* data,
-	const BNeuralModel& model)
+	const BNeuralModel& model, const bool* kept)
 {
 	NeuralRosterData* roster = NeuralRosterData::Default();
 	const char* id = data->fDevice.ID();
@@ -937,7 +1064,7 @@ is_faster_than_cpu(BNeuralSession& session, NeuralSessionData* data,
 	BNeuralDevice cpuDevice;
 	BNeuralSession cpu;
 	bigtime_t deviceTime, cpuTime;
-	if (time_runs(session, &deviceTime) != B_OK
+	if (time_runs(session, &deviceTime, kept) != B_OK
 		|| BNeuralRoster::Default()->FindDevice(
 			BPrivate::kNeuralCPUDeviceID, &cpuDevice) != B_OK
 		|| cpu.SetTo(model, cpuDevice, data->fFlags) != B_OK
@@ -946,12 +1073,25 @@ is_faster_than_cpu(BNeuralSession& session, NeuralSessionData* data,
 	}
 
 	roster->SetSpeedVerdict(data->fGraph, id, deviceTime, cpuTime);
-	return deviceTime < cpuTime;
+	return BPrivate::neural_device_wins(deviceTime, cpuTime);
 }
 
 
 status_t
 BNeuralSession::SetTo(const BNeuralModel& model, uint32 flags)
+{
+	return _SetToDefault(model, flags, NULL, -1);
+}
+
+
+/*!	SetTo() on the default device. \a changingCount >= 0: the caller keeps
+	all inputs the same from run to run but those named, and says so
+	(SetInputUnchanged()), which is how the device is timed against the
+	CPU then: a device that keeps the inputs in its memory may be faster
+	only so. */
+status_t
+BNeuralSession::_SetToDefault(const BNeuralModel& model, uint32 flags,
+	const char* const* changingInputs, int32 changingCount)
 {
 	Unset();
 
@@ -968,9 +1108,23 @@ BNeuralSession::SetTo(const BNeuralModel& model, uint32 flags)
 	if (status == B_OK) {
 		// The first time the kit picks a device for a model, it finds out
 		// whether that is faster than the CPU, and remembers.
-		if (device.Kind() != B_NEURAL_DEVICE_CPU
-			&& (flags & B_NEURAL_NO_FALLBACK) == 0
-			&& !is_faster_than_cpu(*this, fData, model)) {
+		bool* kept = NULL;
+		if (changingCount >= 0) {
+			kept = (bool*)calloc(CountInputs() + 1, sizeof(bool));
+			for (int32 i = 0; kept != NULL && i < CountInputs(); i++) {
+				const char* name = InputAt(i)->Info().Name();
+				kept[i] = true;
+				for (int32 j = 0; j < changingCount; j++) {
+					if (name != NULL && strcmp(name, changingInputs[j]) == 0)
+						kept[i] = false;
+				}
+			}
+		}
+		bool faster = device.Kind() == B_NEURAL_DEVICE_CPU
+			|| (flags & B_NEURAL_NO_FALLBACK) != 0
+			|| is_faster_than_cpu(*this, fData, model, kept);
+		free(kept);
+		if (!faster) {
 			BNeuralDevice cpu;
 			if (BNeuralRoster::Default()->FindDevice(
 					BPrivate::kNeuralCPUDeviceID, &cpu) == B_OK) {
@@ -1169,6 +1323,37 @@ BNeuralSession::GetOperatorInfo(int32 index, neural_operator_info* info) const
 	info->partition = fData->fPartition[index];
 	info->last_duration = fData->fDurations[index];
 	return B_OK;
+}
+
+
+status_t
+BNeuralSession::SetInputUnchanged(int32 index)
+{
+	if (fData == NULL)
+		return B_NO_INIT;
+	neural_input_change change;
+	memset(&change, 0, sizeof(change));
+	change.what = B_NEURAL_INPUT_UNCHANGED;
+	return fData->SetInputChange(index, change);
+}
+
+
+status_t
+BNeuralSession::SetInputChanged(int32 index, size_t offset, size_t size,
+	size_t stride, int32 count)
+{
+	if (fData == NULL)
+		return B_NO_INIT;
+	if (count < 1)
+		return B_BAD_VALUE;
+	neural_input_change change;
+	memset(&change, 0, sizeof(change));
+	change.what = B_NEURAL_INPUT_PARTLY_CHANGED;
+	change.offset = offset;
+	change.size = size;
+	change.stride = stride;
+	change.count = count;
+	return fData->SetInputChange(index, change);
 }
 
 
