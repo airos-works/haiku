@@ -14,6 +14,7 @@
 
 
 #include <new>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -160,17 +161,21 @@ avd_control(void* cookie, uint32 op, void* buffer, size_t length)
 
 		case APPLE_AVD_DECODE:
 		{
+			// (without "submits": the structure of the first driver)
 			apple_avd_decode request;
-			if (buffer == NULL || length < sizeof(request)
-				|| user_memcpy(&request, buffer, sizeof(request)) != B_OK) {
+			memset(&request, 0, sizeof(request));
+			size_t size = min_c(length, sizeof(request));
+			if (buffer == NULL
+				|| size < offsetof(apple_avd_decode, submits)
+				|| user_memcpy(&request, buffer, size) != B_OK) {
 				return B_BAD_VALUE;
 			}
 			status_t status = sAVD->Decode(client, request.pipe, request.words,
-				request.count, request.timeout, &request.status,
-				&request.pipe_time);
+				request.count, request.submits, request.timeout,
+				&request.status, &request.pipe_time);
 			if (status != B_OK && status != B_TIMED_OUT)
 				return status;
-			if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
+			if (user_memcpy(buffer, &request, size) != B_OK)
 				return B_BAD_ADDRESS;
 			return status;
 		}

@@ -10,6 +10,7 @@
 
 #include "AvdDevice.h"
 #include "h264_parse.h"
+#include "hevc_parse.h"
 
 
 /*!	A picture in the decoder's memory and what the decoder keeps of it. */
@@ -25,6 +26,8 @@ struct AvdFrame {
 	uint8		ready;		// in output order, not yet taken
 	uint8		held;		// with the caller
 	bool		corrupt;
+	bool		intra;		// HEVC: decoded as intra, no motion vectors kept
+	uint32		latency;	// HEVC: pictures decoded since it waits (C.5.2)
 	// the picture's geometry, for copying it out
 	uint32		stride;
 	size_t		lumaSize;	// where the chroma starts
@@ -34,13 +37,28 @@ struct AvdFrame {
 	uint32		height;
 
 	AvdFrame() : poc(0), pts(0), order(0), current(false), waiting(false),
-		ready(0), held(0), corrupt(false), stride(0), lumaSize(0), cropLeft(0),
-		cropTop(0), width(0), height(0) {}
+		ready(0), held(0), corrupt(false), intra(false), latency(0), stride(0),
+		lumaSize(0), cropLeft(0), cropTop(0), width(0), height(0) {}
 };
 
 
-/*!	H.264 on the M1's video decoder: the buffers of a stream and a
-	picture as the H.264 pipe's instruction words.
+/*!	A slice segment of the HEVC picture being put together: its header,
+	its final reference lists and where its NAL unit is in the slice
+	buffer. */
+struct AvdHevcSegment {
+	HevcSlice	slice;
+	int			list0[16];	// HevcState::refs[] indices, -1: none
+	int			list1[16];
+	uint32		offset;		// of its copy (the 4 byte prefix, then the NAL)
+	uint32		size;		// of the copy
+	uint32		dataOffset;	// slice_data() from the start of the copy
+};
+
+
+/*!	H.264 and HEVC on the M1's video decoder: the buffers of a stream and
+	a picture as the pipe's instruction words (HEVC: AvdHevc.cpp; a
+	picture's words are made when all its slice segments are in, as the
+	first ones depend on the later ones).
 
 	The words, the buffer sizes and the reference picture layout follow
 	Eileen Yoon's MIT-licensed model of the decoder ("avid",
@@ -79,6 +97,25 @@ public:
 									const uint8* nal, size_t size);
 			//!	Decodes it.
 			status_t			EndH264Picture(AvdFrame& current);
+
+			/*!	HEVC (AvdHevc.cpp): the stream's geometry, as for H.264. */
+			status_t			ConfigureHevc(const HevcSps& sps);
+			//!	A picture starts: its slice segments follow.
+			status_t			BeginHevcPicture();
+			/*!	A slice segment of it, with its final lists
+				(hevc_ref_lists()); the NAL unit is copied. */
+			status_t			AddHevcSlice(const HevcSlice& slice,
+									const int list0[16], const int list1[16],
+									const uint8* nal, size_t size);
+			/*!	The picture's words, from all its segments, and the
+				decode. \a frames: the caller's pictures, indexed by
+				HevcRef::frame. */
+			status_t			EndHevcPicture(const HevcState& state,
+									AvdFrame& current,
+									AvdFrame* const* frames);
+			//!	How many slice segments the picture has so far.
+			uint32				HevcSegments() const
+									{ return fHevcSegmentCount; }
 			void				AbandonPicture();
 
 			uint32				CodedWidth() const { return fWidth; }
@@ -111,6 +148,26 @@ private:
 			void				_PushScaling(const H264Pps& pps);
 			int32				_DpbIndex(int32 frame) const;
 			status_t			_GrowSliceBuffer(size_t needed);
+			void				_ConfigureOutput(uint32 width, uint32 height,
+									uint32 chromaFormat);
+
+			// HEVC
+			void				_HevcHeader(const HevcState& state,
+									const AvdHevcSegment& first, bool intra,
+									AvdFrame& current,
+									AvdFrame* const* frames);
+			void				_HevcScaling(const HevcScaling& scaling);
+			void				_HevcQuantDeblock(const HevcState& state,
+									const AvdHevcSegment& segment);
+			void				_HevcWeights(const HevcState& state,
+									const HevcSlice& slice);
+			void				_HevcMotion(const HevcState& state,
+									const AvdHevcSegment& segment,
+									bool dependent, AvdFrame* const* frames);
+			void				_HevcSegment(const HevcState& state,
+									const AvdHevcSegment& segment,
+									bool hasTiles, bool last,
+									AvdFrame* const* frames);
 
 			AvdDevice&			fDevice;
 			bool				fConfigured;
@@ -134,6 +191,25 @@ private:
 			int32				fDpbCount;
 			int32				fSliceCount;
 			uint32				fLastStatus;
+
+			// HEVC
+			bool				fHevc;		// configured for it
+			AvdBuffer			fHevcLines;	// the line buffers
+			uint32				fHevcLineOffsets[8];
+			std::vector<AvdHevcSegment> fHevcSegments;	// kept, reused
+			uint32				fHevcSegmentCount;
+			// the slice loop's state (eiln's set_slices())
+			int32				fTilePosition;	// tiles started so far
+			uint32				fLastCabac;		// of the last independent
+			bool				fLastStarted;	// the last segment had a
+												// window of its own
+			int32				fContextRow;	// the last slice's tile
+			int32				fContextColumn;
+			int32				fQ1Row;			// the last row-start tile
+			int32				fQ1Column;
+			uint32				fColumnBoundary[HEVC_MAX_TILE_COLUMNS + 1];
+			uint32				fRowBoundary[HEVC_MAX_TILE_ROWS + 1];
+			uint32				fHevcVariant;	// experiments (AvdHevc.cpp)
 			char				fError[96];
 #ifdef AVD_TEST_HOOKS
 			TestHook			fTestHook;

@@ -93,6 +93,7 @@ typedef struct {
 	int	listsModificationPresent;
 	int	log2ParallelMergeLevelMinus2;
 	int	sliceHeaderExtensionPresent;
+	int	deblockingControlPresent;	/* deblocking_filter_control_present_flag */
 } HevcPps;
 
 typedef struct {

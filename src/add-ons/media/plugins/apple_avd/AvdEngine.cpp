@@ -96,7 +96,17 @@ AvdEngine::AvdEngine(AvdDevice& device)
 	fSliceUsed(0),
 	fDpbCount(0),
 	fSliceCount(0),
-	fLastStatus(0)
+	fLastStatus(0),
+	fHevc(false),
+	fHevcSegmentCount(0),
+	fTilePosition(0),
+	fLastCabac(0),
+	fLastStarted(false),
+	fContextRow(0),
+	fContextColumn(0),
+	fQ1Row(-1),
+	fQ1Column(-1),
+	fHevcVariant(0)
 #ifdef AVD_TEST_HOOKS
 	, fTestHook(NULL),
 	fTestCookie(NULL)
@@ -104,6 +114,7 @@ AvdEngine::AvdEngine(AvdDevice& device)
 {
 	memset(fReferenceOffsets, 0, sizeof(fReferenceOffsets));
 	memset(fTileOffsets, 0, sizeof(fTileOffsets));
+	memset(fHevcLineOffsets, 0, sizeof(fHevcLineOffsets));
 	fError[0] = '\0';
 }
 
@@ -119,30 +130,27 @@ AvdEngine::Unconfigure()
 {
 	fDevice.Free(fTiles);
 	fDevice.Free(fSlices);
+	fDevice.Free(fHevcLines);
 	fConfigured = false;
+	fHevc = false;
 	fWidth = fHeight = 0;
 }
 
 
-status_t
-AvdEngine::ConfigureH264(const H264Sps& sps)
+/*!	The output picture and the reference picture of a stream of this
+	geometry (\a height in luma rows as the pipe writes them).
+*/
+void
+AvdEngine::_ConfigureOutput(uint32 width, uint32 height, uint32 chromaFormat)
 {
-	uint32 width = sps.widthMbs * 16;
-	uint32 height = sps.heightMapUnits * 16 * (sps.frameMbsOnly ? 1 : 2);
-	if (fConfigured && width == fWidth && height == fHeight
-		&& (uint32)sps.chromaFormatIdc == fChromaFormat) {
-		return B_OK;
-	}
-	Unconfigure();
-	if (width < 64 || height < 64 || width > 4096 || height > 4096)
-		return B_NOT_SUPPORTED;
 	fWidth = width;
 	fHeight = height;
-	fChromaFormat = sps.chromaFormatIdc;
+	fChromaFormat = chromaFormat;
 
-	// the output: NV12, rows of a multiple of 64 bytes
+	// the output: NV12, rows of a multiple of 64 bytes; the chroma from a
+	// multiple of 16 rows on (H.264 pictures are that already)
 	fStride = (uint32)round_up(width, 64);
-	fLumaSize = (size_t)fStride * height;
+	fLumaSize = (size_t)fStride * round_up(height, 16);
 	size_t chromaSize = fChromaFormat == 2 ? fLumaSize : fLumaSize / 2;
 	fPictureSize = fLumaSize + chromaSize;
 
@@ -163,6 +171,22 @@ AvdEngine::ConfigureH264(const H264Sps& sps)
 	fReferenceOffsets[1] = 0;
 	fReferenceOffsets[2] = (uint32)(size0 + size1 + size2);
 	fReferenceOffsets[3] = (uint32)(size0 + size1);
+}
+
+
+status_t
+AvdEngine::ConfigureH264(const H264Sps& sps)
+{
+	uint32 width = sps.widthMbs * 16;
+	uint32 height = sps.heightMapUnits * 16 * (sps.frameMbsOnly ? 1 : 2);
+	if (fConfigured && !fHevc && width == fWidth && height == fHeight
+		&& (uint32)sps.chromaFormatIdc == fChromaFormat) {
+		return B_OK;
+	}
+	Unconfigure();
+	if (width < 64 || height < 64 || width > 4096 || height > 4096)
+		return B_NOT_SUPPORTED;
+	_ConfigureOutput(width, height, sps.chromaFormatIdc);
 
 	// motion vectors of a picture ("SPS tile"): avid's size, or the Asahi
 	// Linux driver's, whichever is larger
@@ -569,6 +593,7 @@ AvdEngine::AbandonPicture()
 	fWords.clear();
 	fSliceCount = 0;
 	fSliceUsed = 0;
+	fHevcSegmentCount = 0;
 }
 
 

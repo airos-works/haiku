@@ -15,20 +15,27 @@
 #include "AvdDevice.h"
 #include "AvdEngine.h"
 #include "h264_parse.h"
+#include "hevc_parse.h"
 
 
-/*!	H.264 on the M1's video decoder, through /dev/video/apple_avd/0.
+/*!	H.264 and HEVC on the M1's video decoder, through
+	/dev/video/apple_avd/0.
 
 	The decoder makes NV12 pictures from a picture's instruction words;
 	what a decoder does around that is here: the parameter sets and slice
 	headers, the picture order, which pictures are references and when one
-	goes out (the same as sunxi_cedar's CedarDecoder, whose H.264 parser
-	this uses). NAL units go in one at a time; a picture is decoded when
-	the first slice of the next one arrives, or with EndAccessUnit().
+	goes out (the same as sunxi_cedar's CedarDecoder, whose H.264 and HEVC
+	parsers this uses). NAL units go in one at a time; a picture is decoded
+	when the first slice of the next one arrives, or with EndAccessUnit().
 	Pictures come out in output order.
 */
 class AvdDecoder {
 public:
+	enum Codec {
+		H264,
+		HEVC
+	};
+
 	struct Picture {
 		int32		frame;		// for ReleasePicture()
 		int64		pts;
@@ -38,8 +45,10 @@ public:
 		bool		corrupt;
 	};
 
-								AvdDecoder();
+								AvdDecoder(Codec codec = H264);
 								~AvdDecoder();
+
+			Codec				GetCodec() const { return fCodec; }
 
 			//!	\a fake: no device; the words are kept (AvdDevice).
 			status_t			Open(bool fake = false);
@@ -92,6 +101,15 @@ private:
 			status_t			_StartPicture(const H264Slice& slice,
 									int64 pts);
 			void				_FinishPicture();
+			void				_FinishH264Picture();
+
+			status_t			_PutHevc(const uint8* nal, size_t size,
+									int64 pts);
+			status_t			_HevcSlice(const uint8* nal, size_t size,
+									int64 pts);
+			status_t			_StartHevcPicture(const HevcSlice& slice,
+									int64 pts);
+			void				_FinishHevcPicture();
 			status_t			_NewFrame(uint32 width, uint32 height,
 									uint32 cropLeft, uint32 cropTop,
 									int64 pts);
@@ -104,6 +122,7 @@ private:
 			void				_DropWaiting();
 			void				_Output(int32 index, int64 pts);
 
+			const Codec			fCodec;
 			AvdDevice			fDevice;
 			AvdEngine			fEngine;
 			char				fError[192];
@@ -114,6 +133,13 @@ private:
 			H264Slice*			fFirst;		// of the current picture
 			H264Slice*			fPrevious;	// the last one seen
 			bool				fHavePrevious;
+
+			HevcState*			fHevc;
+			HevcSlice*			fHevcSlice;	// the slice at hand
+			HevcSlice*			fHevcFirst;	// of the current picture
+			bool				fNoRaslOutput;	// of the last random access
+												// point: its RASL pictures
+												// cannot be decoded
 
 			std::vector<AvdFrame*> fFrames;
 			int32				fCurrent;

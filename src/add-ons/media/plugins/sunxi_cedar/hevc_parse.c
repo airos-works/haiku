@@ -391,7 +391,8 @@ hevc_parse_pps(HevcState *st, BitReader *br, char *err)
 		pps.loopFilterAcrossTiles = br_flag(br);
 	}
 	pps.loopFilterAcrossSlices = br_flag(br);
-	if (br_flag(br)) {
+	pps.deblockingControlPresent = br_flag(br);
+	if (pps.deblockingControlPresent) {
 		pps.deblockingOverrideEnabled = br_flag(br);
 		pps.deblockingDisabled = br_flag(br);
 		if (!pps.deblockingDisabled) {
