@@ -248,12 +248,19 @@ fixup_entry(phys_addr_t ptPa, int level, addr_t va, bool wr, bool user,
 			return true;
 		}
 
-		if ((oldPte & kAttrAF) != 0) {
-			// Writable already: this CPU used an entry it held from before
-			// another one gave the write permission.
-			invalidate_local_entry(oldPte, va);
-			return true;
+		// Writable already: this CPU used an entry it held from before
+		// another one gave the write permission (a store, or a DC IVAC,
+		// #296). The access flag may have been cleared since without an
+		// invalidation (TestAndClearAccessed()): the access sets it again.
+		if ((oldPte & kAttrAF) == 0) {
+			uint64_t newPte = oldPte | kAttrAF;
+			if ((uint64_t)atomic_test_and_set64((int64*)pte, newPte, oldPte)
+					!= oldPte) {
+				return true;
+			}
 		}
+		invalidate_local_entry(oldPte, va);
+		return true;
 	} else if (level < 3 && type == kPteTypeL012Table) {
 		return fixup_entry(addr, level + 1, va, wr, user, pan);
 	}
@@ -399,12 +406,24 @@ do_sync_handler(iframe * frame)
 		case EXCP_DATA_ABORT_L:
 		case EXCP_DATA_ABORT:
 		{
-			// A cache maintenance instruction (DC CVAU of clear_caches()) is
-			// reported as a write (CM set), but it needs only read access:
-			// treated as a write it could not fault in a page of a
-			// read+execute area (#238).
+			// An abort of a cache maintenance instruction (CM set) is always
+			// reported as a write (WnR set). DC CVAU (clear_caches()), DC CVAC
+			// and DC CIVAC need only read access: a translation or access
+			// flag fault of one is taken as a read, so that it can fault in a
+			// page of a read+execute area (#238). DC IVAC, which may discard
+			// data, needs write access, and at EL1, which can read every page
+			// it maps (PAN does not apply to cache maintenance), a permission
+			// fault with CM set can only be that: it is a write. A clean page
+			// of a writable area (read-only until its first write, the
+			// software dirty bit) or a stale read-only TLB entry of a page
+			// another CPU made writable (only the local entry is dropped,
+			// #237) is fixed up as for a store, and the rest goes to
+			// vm_page_fault() as a write (#296). At EL0, where DC IVAC is not
+			// allowed, such a permission fault is one of read access.
+			bool cacheMaintenance = !isExec
+				&& (frame->esr & ISS_DATA_CM) != 0;
 			bool write = !isExec && (frame->esr & ISS_DATA_WnR) != 0
-				&& (frame->esr & ISS_DATA_CM) == 0;
+				&& !cacheMaintenance;
 			bool known = false;
 
 			int initialLevel = VMSAv8TranslationMap::CalcStartLevel(48, 12);
@@ -438,6 +457,8 @@ do_sync_handler(iframe * frame)
 				case ISS_DATA_DFSC_PF_L2:
 				case ISS_DATA_DFSC_PF_L3:
 					known = true;
+					if (cacheMaintenance && !isUser)
+						write = true;
 					if (write && fixup_entry(ptPa, initialLevel, frame->far,
 							true, isUser, (frame->spsr & kSpsrPAN) != 0)) {
 						return;
