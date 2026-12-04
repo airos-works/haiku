@@ -11,6 +11,12 @@
 #   vkswap    docs/x399-workstation/tests/vkswap.cpp: a swapchain in a
 #             Wayland window, every presented frame checked in the server's
 #             buffers, frames/s and processor time per frame
+#   wltest    the in-process Wayland server without a GPU (airos-works/haiku
+#             #289, #291): "exit" ends a program with its window's requests
+#             queued, "area" draws from a pool over an area
+#             (haiku_shm_area_v1), "direct" asks haiku_wl_direct_api() where
+#             frames go (also on x86_64: build it with that CROSS/SYSROOT);
+#             wlexitloop.sh runs "exit" many times and counts debugger calls
 #   segvtrace.so   LD_PRELOAD: a crash's pc, lr and frame chain as image +
 #             offset (arm64 has no Debugger); addr2line on the build host
 #
@@ -48,4 +54,12 @@ cc -O2 -c -o "$work/xdg-shell-protocol.o" "$work/xdg-shell-protocol.c"
 "${CROSS}g++" --sysroot="$SYSROOT" -specs="$SPECS" -O2 -I"$work" -o "$OUT/vkswap" \
 	"$TREE/docs/x399-workstation/tests/vkswap.cpp" "$work/xdg-shell-protocol.o" \
 	-L"$system/lib" -lwayland-client -lbe
+# wltest: xdg-shell and the server's haiku_shm_area_v1
+area=$HERE/haiku-shm-area-v1.xml
+wayland-scanner client-header "$area" "$work/haiku-shm-area-v1-client-protocol.h"
+wayland-scanner private-code "$area" "$work/haiku-shm-area-v1-protocol.c"
+cc -O2 -c -o "$work/haiku-shm-area-v1-protocol.o" "$work/haiku-shm-area-v1-protocol.c"
+"${CROSS}g++" --sysroot="$SYSROOT" -specs="$SPECS" -O2 -I"$work" -I"$HERE" -o "$OUT/wltest" \
+	"$HERE/wltest.cpp" "$work/xdg-shell-protocol.o" "$work/haiku-shm-area-v1-protocol.o" \
+	"$system/lib/libwayland-client.so" -lbe
 ls -la "$OUT"
