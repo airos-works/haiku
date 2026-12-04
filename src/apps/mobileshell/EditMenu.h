@@ -15,8 +15,15 @@
 
 	It goes away when a button is used (but Select all), and when a finger
 	comes down anywhere else.
+
+	Paste is there only while the clipboard holds text. A Mobile Kit
+	application can add its own items after Select all (Define, Replace…,
+	Bold): the shell asks the window in front, and a tap on one goes back
+	to it as B_MOBILE_KEYBOARD_ITEM with "edit item".
 */
 
+#include <Messenger.h>
+#include <String.h>
 #include <View.h>
 #include <Window.h>
 
@@ -37,15 +44,32 @@ public:
 			// the size it wants
 			BRect				PreferredFrame() const;
 			void				SetHeld(BPoint held) { fHeld = held; }
+			// Paste only with text to paste; the application's own items,
+			// for \a target
+			void				SetItems(bool canPaste,
+									const std::vector<BString>& extra,
+									BMessenger target);
 
 private:
+			struct Item {
+				BString		label;
+				char		shortcut;	// typed with Command; 0: the
+										// context menu, or the
+										// application's own
+				int32		code;		// its key on the US layout
+				bool		stays;		// the menu stays up after it
+				bool		application;	// one of the application's
+			};
+
 			int32				_ItemAt(BPoint where) const;
 			BRect				_ItemFrame(int32 index) const;
 			void				_Invoke(int32 index);
 
+			std::vector<Item>	fItems;
 			std::vector<float>	fWidths;
 			int32				fPressed;
 			BPoint				fHeld;
+			BMessenger			fTarget;
 };
 
 
@@ -55,7 +79,10 @@ public:
 
 			// Shows the menu by the selection the finger made, from \a held
 			// to \a lifted, inside \a area (screen coordinates).
-			void				ShowAt(BPoint held, BPoint lifted, BRect area);
+			void				ShowAt(BPoint held, BPoint lifted, BRect area,
+									const std::vector<BString>& extra
+										= std::vector<BString>(),
+									BMessenger target = BMessenger());
 			void				Dismiss();
 
 private:

@@ -11,6 +11,7 @@
 	never take the keyboard focus.
 */
 
+#include <MessageRunner.h>
 #include <View.h>
 #include <Window.h>
 
@@ -35,8 +36,18 @@ public:
 	virtual	void				MouseUp(BPoint where);
 	virtual	void				MessageReceived(BMessage* message);
 
+			// Mobile Kit's status bar style of the window in front (0 the
+			// theme, 1 light, 2 dark) and whether an application is busy
+			// on the network.
+			void				SetStyle(int32 style);
+			void				SetNetworkActivity(bool active);
+
 private:
 			SystemStatus		fStatus;
+			int32				fStyle = 0;
+			bool				fNetwork = false;
+			int32				fSpin = 0;
+			BMessageRunner*		fSpinner = NULL;
 			bool				fTracking;
 			BPoint				fDownPoint;
 			int32				fRefreshCountdown;

@@ -15,8 +15,10 @@
 
 #include <Alert.h>
 
+#include <algorithm>
 #include <new>
 
+#include <math.h>
 #include <stdio.h>
 
 #include <Beep.h>
@@ -32,6 +34,7 @@
 #include <MessageFilter.h>
 #include <Path.h>
 #include <Resources.h>
+#include <Roster.h>
 #include <Screen.h>
 #include <String.h>
 #include <Window.h>
@@ -685,6 +688,23 @@ BAlert::_Prepare()
 		}
 	}
 
+	// Under the mobile shell (a touch screen) the buttons are fingertip
+	// sized, as Mobile Kit's controls are (TargetSize()), and the alert is
+	// wide enough for them.
+	bool touch = be_roster->IsRunning("application/x-vnd.airOS-MobileShell");
+	if (touch) {
+		float target = ceilf(be_plain_font->Size() * 3.75f);
+		for (int32 index = 0; index < CountButtons(); index++) {
+			BButton* button = ButtonAt(index);
+			BSize size = button->ExplicitMinSize();
+			float width = std::max(target * 1.6f,
+				std::max(size.width, button->PreferredSize().width));
+			button->SetExplicitMinSize(BSize(width, target));
+			button->SetExplicitMaxSize(BSize(B_SIZE_UNSET, target));
+			button->SetExplicitPreferredSize(BSize(width, target));
+		}
+	}
+
 	if (fButtonSpacing == B_OFFSET_SPACING && CountButtons() > 1) {
 		// Insert some strut
 		fButtonLayout->AddItem(1, BSpaceLayoutItem::CreateHorizontalStrut(
@@ -696,6 +716,11 @@ BAlert::_Prepare()
 	// screen frame.
 	float minWindowWidth = (fButtonSpacing == B_OFFSET_SPACING
 		? kWindowOffsetMinWidth : kWindowMinWidth) * fontFactor;
+	if (touch) {
+		float screenWidth = BScreen(this).Frame().Width();
+		minWindowWidth = std::min(screenWidth - be_plain_font->Size() * 2,
+			std::max(minWindowWidth, be_plain_font->Size() * 30));
+	}
 	GetLayout()->SetExplicitMinSize(BSize(minWindowWidth, B_SIZE_UNSET));
 
 	ResizeToPreferred();

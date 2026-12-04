@@ -5,20 +5,38 @@
 #define _MOBILE_KIT_H
 
 #include <AppDefs.h>
+#include <Application.h>
 #include <Bitmap.h>
 #include <Button.h>
 #include <CardLayout.h>
 #include <CardView.h>
+#include <Catalog.h>
+#include <Clipboard.h>
 #include <CheckBox.h>
 #include <Control.h>
+#include <DateFormat.h>
+#include <DateTime.h>
+#include <Entry.h>
+#include <FilePanel.h>
+#include <FindDirectory.h>
+#include <FormattingConventions.h>
 #include <Font.h>
 #include <GradientLinear.h>
 #include <GroupView.h>
+#include <IconUtils.h>
+#include <Language.h>
 #include <LayoutBuilder.h>
 #include <LayoutUtils.h>
 #include <ListView.h>
+#include <Locale.h>
 #include <Message.h>
+#include <Mime.h>
+#include <Node.h>
+#include <NodeInfo.h>
+#include <Path.h>
 #include <Resources.h>
+#include <Roster.h>
+#include <Screen.h>
 #include <Messenger.h>
 #include <Window.h>
 #include <ScrollView.h>
@@ -27,6 +45,7 @@
 #include <Slider.h>
 #include <String.h>
 #include <StringItem.h>
+#include <StringView.h>
 #include <TextControl.h>
 #include <TextView.h>
 #include <TLS.h>
@@ -34,8 +53,23 @@
 #include <MessageFilter.h>
 #include <MessageRunner.h>
 #include <ScrollBar.h>
+#include <ctype.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 #include <string.h>
+
+// The system's accessibility interface, where the application sees the
+// Interface Kit's private headers (see "Accessibility" below).
+#if defined(__has_include)
+#	if __has_include(<Accessible.h>)
+#		include <Accessible.h>
+#		include <Autolock.h>
+#		include <Locker.h>
+#		define B_MOBILE_KIT_ACCESSIBILITY 1
+#	endif
+#endif
 
 #include <algorithm>
 #include <vector>
@@ -48,7 +82,17 @@
 //    share-sheet look for ActionSheet (activities, destructive actions).
 // 4: direct touch (SetDirectTouch): a finger draws on a canvas instead of
 //    scrolling it.
-#define B_MOBILE_KIT_VERSION 4
+// 5: parity with the classic iOS controls: Switch, TouchSlider, Stepper,
+//    PickerView and DatePicker, ActivityIndicator, ProgressView and HUDs,
+//    PagedView and PageControl, pull to refresh, TextInput and TextArea,
+//    keyboard traits, NavigationView with a bar, TabBarView, scopes and
+//    Cancel for SearchField, icons and badges on bar buttons, table cell
+//    styles, swipe to delete, reordering and multiple selection, GridView,
+//    ScrollView, Alert, Popover and MenuButton, SplitView and the device
+//    idiom, modal pages, FormView, gestures, orientation, full screen,
+//    badges, ShareSheet and ImagePicker, accessibility, localized strings
+//    and tints (docs/airos/MOBILE-KIT.md).
+#define B_MOBILE_KIT_VERSION 5
 
 
 namespace BMobileKit {
@@ -81,6 +125,14 @@ public:
 	}
 };
 
+// Notes the window's presentation for IsMobileView() (defined below).
+inline void SetPresentation(BWindow* window, bool mobile);
+// Routes the shell's keyboard questions to the focused view (below).
+inline void InstallKeyboardRoute(BWindow* window);
+// Gives a kit control its accessibility node, and takes it away (below).
+inline void AttachAccessible(BView* view);
+inline void DetachAccessible(BView* view);
+
 } // namespace Detail
 
 
@@ -101,6 +153,8 @@ PrepareWindow(BWindow* window, ChangeView change, bool filePanel = false)
 		}
 		if (!known)
 			window->AddCommonFilter(new Detail::PreparedFilter);
+		Detail::SetPresentation(window, false);
+		Detail::InstallKeyboardRoute(window);
 	}
 
 	BMessenger shell("application/x-vnd.airOS-MobileShell");
@@ -117,6 +171,8 @@ PrepareWindow(BWindow* window, ChangeView change, bool filePanel = false)
 		|| reply.FindRect("area", &area) != B_OK || !area.IsValid())
 		return;
 	change(true);
+	if (window->IsLocked())
+		Detail::SetPresentation(window, true);
 	window->SetLook(B_NO_BORDER_WINDOW_LOOK);
 	window->MoveTo(area.LeftTop());
 	window->ResizeTo(area.Width(), area.Height());
@@ -782,9 +838,134 @@ SetWindowSkin(BWindow* window, SkinStyle style)
 	}
 	if (!installed)
 		window->AddCommonFilter(new Detail::SkinFilter);
+	// a built-in style replaces a custom Skin (a later
+	// SetWindowSkin(window, skin) puts one back)
+	BList* all = window->CommonFilterList();
+	for (int32 i = 0; all != NULL && i < all->CountItems(); i++) {
+		BMessageFilter* filter = (BMessageFilter*)all->ItemAt(i);
+		if (!filter->FiltersAnyCommand() && filter->Command() == 'mVcs') {
+			BMessage clear('mVcs');
+			window->PostMessage(&clear);
+		}
+	}
 	BMessage message('mVsk');
 	message.AddInt32("style", style);
 	window->PostMessage(&message);
+}
+
+
+namespace Detail {
+
+// A window's own Skin (SetWindowSkin(window, skin)) and tint (SetTint()),
+// per window thread like the skin style.
+inline const Skin*&
+ThreadCustomSkin()
+{
+	static const int32 slot = tls_allocate();
+	static const Skin* shared = NULL;
+	if (slot < 0)
+		return shared;
+	return *(const Skin**)tls_address(slot);
+}
+
+
+// 0 for none, else 0xff000000 | rgb.
+inline uint32&
+ThreadTint()
+{
+	static const int32 slot = tls_allocate();
+	static uint32 shared = 0;
+	if (slot < 0)
+		return shared;
+	return *reinterpret_cast<uint32*>(tls_address(slot));
+}
+
+
+class CustomSkinFilter : public BMessageFilter {
+public:
+	CustomSkinFilter() : BMessageFilter('mVcs'), fSet(false) {}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target)
+	{
+		const void* data;
+		ssize_t size;
+		if (message->FindData("skin", B_RAW_TYPE, &data, &size) == B_OK
+			&& size == (ssize_t)sizeof(Skin)) {
+			fSkin = *(const Skin*)data;
+			fSet = true;
+		} else
+			fSet = false;
+		if (message->HasInt32("tint")) {
+			ThreadTint() = (uint32)message->GetInt32("tint", 0);
+		}
+		ThreadCustomSkin() = fSet ? &fSkin : NULL;
+		if (BWindow* window = dynamic_cast<BWindow*>(Looper()))
+			InvalidateTree(window->ChildAt(0));
+		return B_SKIP_MESSAGE;
+	}
+
+	Skin fSkin;
+	bool fSet;
+};
+
+
+inline CustomSkinFilter*
+InstallCustomSkinFilter(BWindow* window)
+{
+	BList* filters = window->CommonFilterList();
+	for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+		if (CustomSkinFilter* filter = dynamic_cast<CustomSkinFilter*>(
+				(BMessageFilter*)filters->ItemAt(i)))
+			return filter;
+	}
+	CustomSkinFilter* filter = new CustomSkinFilter;
+	window->AddCommonFilter(filter);
+	return filter;
+}
+
+} // namespace Detail
+
+
+// Gives the window's kit views a material set of the app's own: start from
+// CurrentSkin() or one of the built-in skins and change some colours. Call it
+// with the window locked (or before it is shown).
+inline void
+SetWindowSkin(BWindow* window, const Skin& skin)
+{
+	Detail::InstallCustomSkinFilter(window);
+	BMessage message('mVcs');
+	message.AddData("skin", B_RAW_TYPE, &skin, sizeof(Skin));
+	window->PostMessage(&message);
+}
+
+
+// Colours what is on, selected or filled in the window's kit views (switches,
+// sliders, progress, selected segments and tabs) with the app's colour, as
+// iOS's tintColor did. B_TRANSPARENT_COLOR goes back to the skin's blue.
+inline void
+SetTint(BWindow* window, rgb_color tint)
+{
+	Detail::CustomSkinFilter* filter = Detail::InstallCustomSkinFilter(window);
+	BMessage message('mVcs');
+	if (filter->fSet)
+		message.AddData("skin", B_RAW_TYPE, &filter->fSkin, sizeof(Skin));
+	uint32 packed = tint.alpha == 0 ? 0 : 0xff000000u
+		| ((uint32)tint.red << 16) | ((uint32)tint.green << 8) | tint.blue;
+	message.AddInt32("tint", (int32)packed);
+	window->PostMessage(&message);
+}
+
+
+// The window's tint, when it has one (on its thread).
+inline bool
+CurrentTint(rgb_color* tint)
+{
+	uint32 packed = Detail::ThreadTint();
+	if (packed == 0)
+		return false;
+	*tint = make_color((packed >> 16) & 0xff, (packed >> 8) & 0xff,
+		packed & 0xff);
+	return true;
 }
 
 
@@ -793,6 +974,8 @@ CurrentSkin()
 {
 	static const Skin aluminium = Detail::AluminiumSkin();
 	static const Skin graphite = Detail::GraphiteSkin();
+	if (const Skin* custom = Detail::ThreadCustomSkin())
+		return *custom;
 	switch (Detail::ThreadSkin()) {
 		case B_ALUMINIUM_SKIN:
 			return aluminium;
@@ -811,6 +994,25 @@ IsDarkSkin()
 	return Detail::ThreadSkin() == B_GRAPHITE_SKIN
 		|| (Detail::ThreadSkin() == B_PANEL_SKIN && IsDarkPanel());
 }
+
+
+namespace Detail {
+
+inline void
+TintColors(rgb_color& top, rgb_color& bottom)
+{
+	rgb_color tint;
+	if (!CurrentTint(&tint))
+		return;
+	// keep the gloss: the same lighter top and darker bottom around the tint
+	top = make_color((uint8)std::min(255, tint.red + 30),
+		(uint8)std::min(255, tint.green + 30),
+		(uint8)std::min(255, tint.blue + 30));
+	bottom = make_color((uint8)(tint.red * 0.82f), (uint8)(tint.green * 0.82f),
+		(uint8)(tint.blue * 0.82f));
+}
+
+} // namespace Detail
 
 
 inline rgb_color
@@ -922,7 +1124,50 @@ enum Glyph {
 	B_GLYPH_GLOBE,
 	B_GLYPH_MORE,			// three dots
 	B_GLYPH_LOCK,
-	B_GLYPH_DOWNLOAD
+	B_GLYPH_DOWNLOAD,
+	// version 5: the system items of a mail client, an editor, a camera, a
+	// file manager and a settings page
+	B_GLYPH_COMPOSE,		// a pencil over a sheet (new message, new note)
+	B_GLYPH_REPLY,
+	B_GLYPH_FORWARD,
+	B_GLYPH_TRASH,
+	B_GLYPH_CAMERA,
+	B_GLYPH_PICTURE,		// a landscape in a frame (photos)
+	B_GLYPH_EDIT,			// a pencil
+	B_GLYPH_INFO,			// an i in a circle
+	B_GLYPH_SETTINGS,		// a gear
+	B_GLYPH_UNDO,
+	B_GLYPH_REDO,
+	B_GLYPH_REMOVE,			// a minus
+	B_GLYPH_CLOSE,			// a cross in a circle
+	B_GLYPH_REWIND,
+	B_GLYPH_FAST_FORWARD,
+	B_GLYPH_ORGANIZE,		// a box (move to a folder, archive)
+	B_GLYPH_MAIL,			// an envelope
+	B_GLYPH_ATTACH,			// a paper clip
+	B_GLYPH_FLAG,
+	B_GLYPH_PERSON,			// contacts, accounts
+	B_GLYPH_LOCATION,		// a map pin
+	B_GLYPH_HOME,
+	B_GLYPH_CALENDAR,
+	B_GLYPH_LIST,
+	B_GLYPH_GRID,
+	B_GLYPH_FILTER,			// a funnel
+	B_GLYPH_SORT,			// arrows up and down
+	B_GLYPH_PRINT,
+	B_GLYPH_HEART,
+	B_GLYPH_EYE,
+	B_GLYPH_MICROPHONE,
+	B_GLYPH_WIFI,
+	B_GLYPH_WARNING,		// an exclamation mark in a triangle
+	B_GLYPH_ZOOM_IN,
+	B_GLYPH_ZOOM_OUT,
+	B_GLYPH_KEYBOARD,		// put the keyboard away
+	B_GLYPH_LAYERS,
+	B_GLYPH_BRUSH,
+	B_GLYPH_CHEVRON_UP,
+	B_GLYPH_CHEVRON_DOWN,
+	B_GLYPH_COUNT
 };
 
 
@@ -939,9 +1184,46 @@ PagesGlyphFace(BRect rect)
 }
 
 
+namespace Detail {
+
+inline void DrawGlyph5(BView* view, Glyph glyph, BPoint c, float h,
+	float size, float pen);
+
+// Right-to-left scripts read navigation the other way: Back points right.
+inline bool
+IsRightToLeft()
+{
+	static int32 cached = -1;
+	if (cached < 0) {
+		BLanguage language;
+		cached = BLocale::Default()->GetLanguage(&language) == B_OK
+			&& language.Direction() == B_RIGHT_TO_LEFT ? 1 : 0;
+	}
+	return cached == 1;
+}
+
+
+inline Glyph
+Mirrored(Glyph glyph)
+{
+	if (!IsRightToLeft())
+		return glyph;
+	switch (glyph) {
+		case B_GLYPH_BACK: return B_GLYPH_CHEVRON;
+		case B_GLYPH_CHEVRON: return B_GLYPH_BACK;
+		case B_GLYPH_ARROW_BACK: return B_GLYPH_ARROW_FORWARD;
+		case B_GLYPH_ARROW_FORWARD: return B_GLYPH_ARROW_BACK;
+		default: return glyph;
+	}
+}
+
+} // namespace Detail
+
+
 inline void
 DrawGlyph(BView* view, Glyph glyph, BRect rect, rgb_color color)
 {
+	glyph = Detail::Mirrored(glyph);
 	float size = fminf(rect.Width(), rect.Height());
 	float h = size / 2;
 	BPoint c((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
@@ -1293,9 +1575,782 @@ DrawGlyph(BView* view, Glyph glyph, BRect rect, rgb_color color)
 				BPoint(c.x + h * 0.7f, c.y + h * 0.8f));
 			break;
 		case B_GLYPH_NONE:
+		case B_GLYPH_COUNT:
+			break;
+		default:
+			Detail::DrawGlyph5(view, glyph, c, h, size, pen);
 			break;
 	}
 	view->PopState();
+}
+
+
+namespace Detail {
+
+// A thick straight stroke with square ends, as a polygon (pens draw round
+// caps that blur at small sizes).
+inline void
+FillSegment(BView* view, BPoint from, BPoint to, float width)
+{
+	float dx = to.x - from.x, dy = to.y - from.y;
+	float length = sqrtf(dx * dx + dy * dy);
+	if (length <= 0)
+		return;
+	float nx = -dy / length * width / 2, ny = dx / length * width / 2;
+	BPoint points[4] = { BPoint(from.x + nx, from.y + ny),
+		BPoint(to.x + nx, to.y + ny), BPoint(to.x - nx, to.y - ny),
+		BPoint(from.x - nx, from.y - ny) };
+	view->FillPolygon(points, 4);
+}
+
+
+// A pencil lying from its tip to the end of its body.
+inline void
+FillPencil(BView* view, BPoint tip, BPoint end, float width)
+{
+	float dx = end.x - tip.x, dy = end.y - tip.y;
+	float length = sqrtf(dx * dx + dy * dy);
+	if (length <= 0)
+		return;
+	float ux = dx / length, uy = dy / length;
+	float nx = -uy * width / 2, ny = ux * width / 2;
+	BPoint shoulder(tip.x + ux * width * 1.1f, tip.y + uy * width * 1.1f);
+	view->FillTriangle(tip, BPoint(shoulder.x + nx, shoulder.y + ny),
+		BPoint(shoulder.x - nx, shoulder.y - ny));
+	BPoint body(shoulder.x + ux * width * 0.25f,
+		shoulder.y + uy * width * 0.25f);
+	FillSegment(view, body, end, width);
+}
+
+
+inline void
+DrawGlyph5(BView* view, Glyph glyph, BPoint c, float h, float size, float pen)
+{
+	float thin = fmaxf(1.0f, roundf(size * 0.08f));
+	switch (glyph) {
+		case B_GLYPH_COMPOSE:
+		{
+			view->SetPenSize(thin);
+			BRect box(c.x - h * 0.82f, c.y - h * 0.5f, c.x + h * 0.5f,
+				c.y + h * 0.82f);
+			view->StrokeLine(BPoint(box.left + box.Width() * 0.45f, box.top),
+				box.LeftTop());
+			view->StrokeLine(box.LeftTop(), box.LeftBottom());
+			view->StrokeLine(box.LeftBottom(), box.RightBottom());
+			view->StrokeLine(box.RightBottom(),
+				BPoint(box.right, box.top + box.Height() * 0.55f));
+			FillPencil(view, BPoint(c.x - h * 0.22f, c.y + h * 0.22f),
+				BPoint(c.x + h * 0.86f, c.y - h * 0.86f), h * 0.28f);
+			break;
+		}
+		case B_GLYPH_REPLY:
+		case B_GLYPH_FORWARD:
+		{
+			float d = glyph == B_GLYPH_FORWARD ? 1 : -1;
+			BPoint head(c.x + d * h * 0.86f, c.y - h * 0.22f);
+			view->FillTriangle(head, BPoint(c.x + d * h * 0.2f, c.y - h * 0.78f),
+				BPoint(c.x + d * h * 0.2f, c.y + h * 0.34f));
+			view->SetPenSize(fmaxf(1.0f, roundf(size * 0.13f)));
+			BShape tail;
+			BPoint curve[3] = { BPoint(c.x - d * h * 0.3f, c.y - h * 0.22f),
+				BPoint(c.x - d * h * 0.8f, c.y + h * 0.1f),
+				BPoint(c.x - d * h * 0.72f, c.y + h * 0.72f) };
+			tail.MoveTo(BPoint(c.x + d * h * 0.24f, c.y - h * 0.22f));
+			tail.BezierTo(curve);
+			view->MovePenTo(B_ORIGIN);
+			view->StrokeShape(&tail);
+			break;
+		}
+		case B_GLYPH_TRASH:
+		{
+			view->SetPenSize(thin);
+			view->StrokeLine(BPoint(c.x - h * 0.78f, c.y - h * 0.56f),
+				BPoint(c.x + h * 0.78f, c.y - h * 0.56f));
+			view->StrokeRect(BRect(c.x - h * 0.22f, c.y - h * 0.82f,
+				c.x + h * 0.22f, c.y - h * 0.56f));
+			BPoint body[4] = { BPoint(c.x - h * 0.6f, c.y - h * 0.4f),
+				BPoint(c.x + h * 0.6f, c.y - h * 0.4f),
+				BPoint(c.x + h * 0.46f, c.y + h * 0.84f),
+				BPoint(c.x - h * 0.46f, c.y + h * 0.84f) };
+			view->StrokePolygon(body, 4);
+			for (int i = -1; i <= 1; i++) {
+				view->StrokeLine(BPoint(c.x + i * h * 0.24f, c.y - h * 0.18f),
+					BPoint(c.x + i * h * 0.2f, c.y + h * 0.6f));
+			}
+			break;
+		}
+		case B_GLYPH_CAMERA:
+		{
+			view->SetPenSize(thin);
+			BRect body(c.x - h * 0.86f, c.y - h * 0.46f, c.x + h * 0.86f,
+				c.y + h * 0.7f);
+			view->FillRoundRect(BRect(c.x - h * 0.34f, c.y - h * 0.7f,
+				c.x + h * 0.34f, c.y - h * 0.3f), h * 0.1f, h * 0.1f);
+			view->StrokeRoundRect(body, h * 0.16f, h * 0.16f);
+			view->StrokeEllipse(BPoint(c.x, c.y + h * 0.12f), h * 0.38f,
+				h * 0.38f);
+			view->FillEllipse(BPoint(c.x, c.y + h * 0.12f), h * 0.16f,
+				h * 0.16f);
+			break;
+		}
+		case B_GLYPH_PICTURE:
+		{
+			view->SetPenSize(thin);
+			BRect frame(c.x - h * 0.86f, c.y - h * 0.66f, c.x + h * 0.86f,
+				c.y + h * 0.66f);
+			view->StrokeRect(frame);
+			view->FillTriangle(BPoint(frame.left + thin, frame.bottom - thin),
+				BPoint(c.x - h * 0.24f, c.y - h * 0.1f),
+				BPoint(c.x + h * 0.34f, frame.bottom - thin));
+			view->FillTriangle(BPoint(c.x - h * 0.06f, frame.bottom - thin),
+				BPoint(c.x + h * 0.36f, c.y + h * 0.1f),
+				BPoint(frame.right - thin, frame.bottom - thin));
+			view->FillEllipse(BPoint(c.x + h * 0.42f, c.y - h * 0.3f),
+				h * 0.14f, h * 0.14f);
+			break;
+		}
+		case B_GLYPH_EDIT:
+			FillPencil(view, BPoint(c.x - h * 0.82f, c.y + h * 0.82f),
+				BPoint(c.x + h * 0.82f, c.y - h * 0.82f), h * 0.34f);
+			break;
+		case B_GLYPH_INFO:
+			view->SetPenSize(thin);
+			view->StrokeEllipse(c, h * 0.84f, h * 0.84f);
+			view->FillEllipse(BPoint(c.x, c.y - h * 0.4f), h * 0.11f, h * 0.11f);
+			FillSegment(view, BPoint(c.x, c.y - h * 0.14f),
+				BPoint(c.x, c.y + h * 0.5f), h * 0.18f);
+			break;
+		case B_GLYPH_SETTINGS:
+		{
+			// a gear: twelve points round, teeth every other pair
+			BPoint points[48];
+			for (int i = 0; i < 48; i++) {
+				int tooth = (i / 3) % 2;
+				float radius = tooth ? h * 0.86f : h * 0.62f;
+				float angle = (i * 7.5f) * M_PI / 180;
+				points[i] = BPoint(c.x + radius * cosf(angle),
+					c.y + radius * sinf(angle));
+			}
+			view->SetPenSize(thin);
+			view->StrokePolygon(points, 48);
+			view->StrokeEllipse(c, h * 0.26f, h * 0.26f);
+			break;
+		}
+		case B_GLYPH_UNDO:
+		case B_GLYPH_REDO:
+		{
+			float d = glyph == B_GLYPH_REDO ? 1 : -1;
+			view->SetPenSize(fmaxf(1.0f, roundf(size * 0.12f)));
+			BShape arc;
+			BPoint curve[3] = { BPoint(c.x - d * h * 0.9f, c.y + h * 0.1f),
+				BPoint(c.x - d * h * 0.4f, c.y - h * 0.34f),
+				BPoint(c.x + d * h * 0.3f, c.y - h * 0.34f) };
+			arc.MoveTo(BPoint(c.x - d * h * 0.62f, c.y + h * 0.7f));
+			arc.BezierTo(curve);
+			view->MovePenTo(B_ORIGIN);
+			view->StrokeShape(&arc);
+			view->FillTriangle(BPoint(c.x + d * h * 0.86f, c.y - h * 0.34f),
+				BPoint(c.x + d * h * 0.24f, c.y - h * 0.82f),
+				BPoint(c.x + d * h * 0.24f, c.y + h * 0.14f));
+			break;
+		}
+		case B_GLYPH_REMOVE:
+			view->SetPenSize(fmaxf(1.0f, roundf(size * 0.14f)));
+			view->StrokeLine(BPoint(c.x - h * 0.68f, c.y),
+				BPoint(c.x + h * 0.68f, c.y));
+			break;
+		case B_GLYPH_CLOSE:
+			view->SetPenSize(thin);
+			view->StrokeEllipse(c, h * 0.84f, h * 0.84f);
+			view->SetPenSize(fmaxf(1.0f, roundf(size * 0.1f)));
+			view->StrokeLine(BPoint(c.x - h * 0.34f, c.y - h * 0.34f),
+				BPoint(c.x + h * 0.34f, c.y + h * 0.34f));
+			view->StrokeLine(BPoint(c.x + h * 0.34f, c.y - h * 0.34f),
+				BPoint(c.x - h * 0.34f, c.y + h * 0.34f));
+			break;
+		case B_GLYPH_REWIND:
+		case B_GLYPH_FAST_FORWARD:
+		{
+			float d = glyph == B_GLYPH_FAST_FORWARD ? 1 : -1;
+			for (int i = 0; i < 2; i++) {
+				float base = c.x - d * h * 0.8f + d * i * h * 0.8f;
+				view->FillTriangle(BPoint(base, c.y - h * 0.56f),
+					BPoint(base, c.y + h * 0.56f),
+					BPoint(base + d * h * 0.8f, c.y));
+			}
+			break;
+		}
+		case B_GLYPH_ORGANIZE:
+			view->SetPenSize(thin);
+			view->FillRect(BRect(c.x - h * 0.86f, c.y - h * 0.7f,
+				c.x + h * 0.86f, c.y - h * 0.36f));
+			view->StrokeRect(BRect(c.x - h * 0.72f, c.y - h * 0.36f,
+				c.x + h * 0.72f, c.y + h * 0.76f));
+			view->StrokeLine(BPoint(c.x - h * 0.24f, c.y - h * 0.06f),
+				BPoint(c.x + h * 0.24f, c.y - h * 0.06f));
+			break;
+		case B_GLYPH_MAIL:
+		{
+			view->SetPenSize(thin);
+			BRect body(c.x - h * 0.86f, c.y - h * 0.6f, c.x + h * 0.86f,
+				c.y + h * 0.6f);
+			view->StrokeRect(body);
+			view->StrokeLine(body.LeftTop(), BPoint(c.x, c.y + h * 0.1f));
+			view->StrokeLine(BPoint(c.x, c.y + h * 0.1f), body.RightTop());
+			break;
+		}
+		case B_GLYPH_ATTACH:
+			view->SetPenSize(thin);
+			view->StrokeLine(BPoint(c.x + h * 0.36f, c.y - h * 0.5f),
+				BPoint(c.x + h * 0.36f, c.y + h * 0.42f));
+			view->StrokeArc(BPoint(c.x, c.y + h * 0.42f), h * 0.36f, h * 0.36f,
+				180, 180);
+			view->StrokeLine(BPoint(c.x - h * 0.36f, c.y + h * 0.42f),
+				BPoint(c.x - h * 0.36f, c.y - h * 0.58f));
+			view->StrokeArc(BPoint(c.x - h * 0.1f, c.y - h * 0.58f), h * 0.26f,
+				h * 0.26f, 0, 180);
+			view->StrokeLine(BPoint(c.x + h * 0.16f, c.y - h * 0.58f),
+				BPoint(c.x + h * 0.16f, c.y + h * 0.28f));
+			break;
+		case B_GLYPH_FLAG:
+		{
+			FillSegment(view, BPoint(c.x - h * 0.6f, c.y - h * 0.86f),
+				BPoint(c.x - h * 0.6f, c.y + h * 0.86f), h * 0.14f);
+			BPoint cloth[4] = { BPoint(c.x - h * 0.54f, c.y - h * 0.8f),
+				BPoint(c.x + h * 0.8f, c.y - h * 0.6f),
+				BPoint(c.x + h * 0.8f, c.y + h * 0.1f),
+				BPoint(c.x - h * 0.54f, c.y - h * 0.08f) };
+			view->FillPolygon(cloth, 4);
+			break;
+		}
+		case B_GLYPH_PERSON:
+			view->FillEllipse(BPoint(c.x, c.y - h * 0.38f), h * 0.34f, h * 0.38f);
+			view->FillArc(BPoint(c.x, c.y + h * 0.9f), h * 0.76f, h * 0.84f, 0,
+				180);
+			break;
+		case B_GLYPH_LOCATION:
+			view->FillEllipse(BPoint(c.x, c.y - h * 0.3f), h * 0.5f, h * 0.5f);
+			view->FillTriangle(BPoint(c.x - h * 0.42f, c.y - h * 0.04f),
+				BPoint(c.x + h * 0.42f, c.y - h * 0.04f),
+				BPoint(c.x, c.y + h * 0.9f));
+			break;
+		case B_GLYPH_HOME:
+		{
+			view->SetPenSize(thin);
+			BPoint roof[3] = { BPoint(c.x - h * 0.9f, c.y - h * 0.02f),
+				BPoint(c.x, c.y - h * 0.84f), BPoint(c.x + h * 0.9f,
+					c.y - h * 0.02f) };
+			view->StrokeLine(roof[0], roof[1]);
+			view->StrokeLine(roof[1], roof[2]);
+			view->StrokeRect(BRect(c.x - h * 0.6f, c.y - h * 0.2f,
+				c.x + h * 0.6f, c.y + h * 0.8f));
+			view->FillRect(BRect(c.x - h * 0.16f, c.y + h * 0.3f,
+				c.x + h * 0.16f, c.y + h * 0.8f));
+			break;
+		}
+		case B_GLYPH_CALENDAR:
+		{
+			view->SetPenSize(thin);
+			BRect body(c.x - h * 0.82f, c.y - h * 0.66f, c.x + h * 0.82f,
+				c.y + h * 0.8f);
+			view->StrokeRoundRect(body, h * 0.12f, h * 0.12f);
+			view->FillRect(BRect(body.left, body.top, body.right,
+				body.top + h * 0.34f));
+			view->StrokeLine(BPoint(c.x - h * 0.44f, c.y - h * 0.86f),
+				BPoint(c.x - h * 0.44f, c.y - h * 0.5f));
+			view->StrokeLine(BPoint(c.x + h * 0.44f, c.y - h * 0.86f),
+				BPoint(c.x + h * 0.44f, c.y - h * 0.5f));
+			for (int row = 0; row < 2; row++) {
+				for (int column = -1; column <= 1; column++) {
+					BPoint dot(c.x + column * h * 0.44f,
+						c.y + h * 0.04f + row * h * 0.4f);
+					view->FillRect(BRect(dot.x - h * 0.1f, dot.y - h * 0.1f,
+						dot.x + h * 0.1f, dot.y + h * 0.1f));
+				}
+			}
+			break;
+		}
+		case B_GLYPH_LIST:
+			for (int i = -1; i <= 1; i++) {
+				float y = c.y + i * h * 0.56f;
+				view->FillEllipse(BPoint(c.x - h * 0.72f, y), h * 0.13f,
+					h * 0.13f);
+				FillSegment(view, BPoint(c.x - h * 0.4f, y),
+					BPoint(c.x + h * 0.86f, y), h * 0.16f);
+			}
+			break;
+		case B_GLYPH_GRID:
+			for (int i = 0; i < 4; i++) {
+				float x = c.x + (i % 2 == 0 ? -h * 0.82f : h * 0.12f);
+				float y = c.y + (i < 2 ? -h * 0.82f : h * 0.12f);
+				view->FillRect(BRect(x, y, x + h * 0.7f, y + h * 0.7f));
+			}
+			break;
+		case B_GLYPH_FILTER:
+		{
+			BPoint funnel[6] = { BPoint(c.x - h * 0.88f, c.y - h * 0.72f),
+				BPoint(c.x + h * 0.88f, c.y - h * 0.72f),
+				BPoint(c.x + h * 0.16f, c.y + h * 0.06f),
+				BPoint(c.x + h * 0.16f, c.y + h * 0.84f),
+				BPoint(c.x - h * 0.16f, c.y + h * 0.64f),
+				BPoint(c.x - h * 0.16f, c.y + h * 0.06f) };
+			view->FillPolygon(funnel, 6);
+			break;
+		}
+		case B_GLYPH_SORT:
+		{
+			float width = h * 0.16f;
+			FillSegment(view, BPoint(c.x - h * 0.4f, c.y - h * 0.4f),
+				BPoint(c.x - h * 0.4f, c.y + h * 0.86f), width);
+			view->FillTriangle(BPoint(c.x - h * 0.4f, c.y - h * 0.86f),
+				BPoint(c.x - h * 0.8f, c.y - h * 0.32f),
+				BPoint(c.x, c.y - h * 0.32f));
+			FillSegment(view, BPoint(c.x + h * 0.4f, c.y + h * 0.4f),
+				BPoint(c.x + h * 0.4f, c.y - h * 0.86f), width);
+			view->FillTriangle(BPoint(c.x + h * 0.4f, c.y + h * 0.86f),
+				BPoint(c.x, c.y + h * 0.32f),
+				BPoint(c.x + h * 0.8f, c.y + h * 0.32f));
+			break;
+		}
+		case B_GLYPH_PRINT:
+			view->SetPenSize(thin);
+			view->StrokeRect(BRect(c.x - h * 0.5f, c.y - h * 0.86f,
+				c.x + h * 0.5f, c.y - h * 0.3f));
+			view->FillRoundRect(BRect(c.x - h * 0.88f, c.y - h * 0.34f,
+				c.x + h * 0.88f, c.y + h * 0.4f), h * 0.12f, h * 0.12f);
+			view->StrokeRect(BRect(c.x - h * 0.5f, c.y + h * 0.16f,
+				c.x + h * 0.5f, c.y + h * 0.84f));
+			break;
+		case B_GLYPH_HEART:
+		{
+			BShape heart;
+			BPoint left[3] = { BPoint(c.x - h * 1.1f, c.y + h * 0.06f),
+				BPoint(c.x - h * 0.84f, c.y - h * 0.96f),
+				BPoint(c.x, c.y - h * 0.42f) };
+			BPoint right[3] = { BPoint(c.x + h * 0.84f, c.y - h * 0.96f),
+				BPoint(c.x + h * 1.1f, c.y + h * 0.06f),
+				BPoint(c.x, c.y + h * 0.84f) };
+			heart.MoveTo(BPoint(c.x, c.y + h * 0.84f));
+			heart.BezierTo(left);
+			heart.BezierTo(right);
+			heart.Close();
+			view->MovePenTo(B_ORIGIN);
+			view->FillShape(&heart);
+			break;
+		}
+		case B_GLYPH_EYE:
+		{
+			view->SetPenSize(thin);
+			BShape eye;
+			BPoint upper[3] = { BPoint(c.x - h * 0.5f, c.y - h * 0.66f),
+				BPoint(c.x + h * 0.5f, c.y - h * 0.66f),
+				BPoint(c.x + h * 0.92f, c.y) };
+			BPoint lower[3] = { BPoint(c.x + h * 0.5f, c.y + h * 0.66f),
+				BPoint(c.x - h * 0.5f, c.y + h * 0.66f),
+				BPoint(c.x - h * 0.92f, c.y) };
+			eye.MoveTo(BPoint(c.x - h * 0.92f, c.y));
+			eye.BezierTo(upper);
+			eye.BezierTo(lower);
+			eye.Close();
+			view->MovePenTo(B_ORIGIN);
+			view->StrokeShape(&eye);
+			view->FillEllipse(c, h * 0.28f, h * 0.28f);
+			break;
+		}
+		case B_GLYPH_MICROPHONE:
+			view->FillRoundRect(BRect(c.x - h * 0.28f, c.y - h * 0.88f,
+				c.x + h * 0.28f, c.y + h * 0.22f), h * 0.28f, h * 0.28f);
+			view->SetPenSize(thin);
+			view->StrokeArc(BPoint(c.x, c.y - h * 0.06f), h * 0.54f, h * 0.54f,
+				180, 180);
+			view->StrokeLine(BPoint(c.x, c.y + h * 0.48f),
+				BPoint(c.x, c.y + h * 0.84f));
+			view->StrokeLine(BPoint(c.x - h * 0.36f, c.y + h * 0.84f),
+				BPoint(c.x + h * 0.36f, c.y + h * 0.84f));
+			break;
+		case B_GLYPH_WIFI:
+		{
+			view->SetPenSize(fmaxf(1.0f, roundf(size * 0.1f)));
+			BPoint base(c.x, c.y + h * 0.66f);
+			for (int i = 1; i <= 3; i++) {
+				float radius = h * (0.2f + i * 0.4f);
+				view->StrokeArc(base, radius, radius, 45, 90);
+			}
+			view->FillEllipse(base, h * 0.12f, h * 0.12f);
+			break;
+		}
+		case B_GLYPH_WARNING:
+		{
+			view->SetPenSize(thin);
+			BPoint triangle[3] = { BPoint(c.x, c.y - h * 0.86f),
+				BPoint(c.x + h * 0.92f, c.y + h * 0.76f),
+				BPoint(c.x - h * 0.92f, c.y + h * 0.76f) };
+			view->StrokePolygon(triangle, 3);
+			FillSegment(view, BPoint(c.x, c.y - h * 0.34f),
+				BPoint(c.x, c.y + h * 0.24f), h * 0.16f);
+			view->FillEllipse(BPoint(c.x, c.y + h * 0.48f), h * 0.1f, h * 0.1f);
+			break;
+		}
+		case B_GLYPH_ZOOM_IN:
+		case B_GLYPH_ZOOM_OUT:
+		{
+			BPoint lens(c.x - h * 0.16f, c.y - h * 0.16f);
+			float radius = h * 0.58f;
+			view->SetPenSize(thin);
+			view->StrokeEllipse(lens, radius, radius);
+			FillSegment(view, lens + BPoint(radius * 0.7f, radius * 0.7f),
+				BPoint(c.x + h * 0.86f, c.y + h * 0.86f), h * 0.2f);
+			view->StrokeLine(BPoint(lens.x - radius * 0.5f, lens.y),
+				BPoint(lens.x + radius * 0.5f, lens.y));
+			if (glyph == B_GLYPH_ZOOM_IN) {
+				view->StrokeLine(BPoint(lens.x, lens.y - radius * 0.5f),
+					BPoint(lens.x, lens.y + radius * 0.5f));
+			}
+			break;
+		}
+		case B_GLYPH_KEYBOARD:
+		{
+			view->SetPenSize(thin);
+			BRect body(c.x - h * 0.9f, c.y - h * 0.7f, c.x + h * 0.9f,
+				c.y + h * 0.3f);
+			view->StrokeRoundRect(body, h * 0.12f, h * 0.12f);
+			for (int row = 0; row < 2; row++) {
+				for (int column = 0; column < 5; column++) {
+					float x = body.left + h * (0.3f + column * 0.32f);
+					float y = body.top + h * (0.28f + row * 0.3f);
+					view->FillRect(BRect(x - h * 0.06f, y - h * 0.06f,
+						x + h * 0.06f, y + h * 0.06f));
+				}
+			}
+			view->FillTriangle(BPoint(c.x - h * 0.3f, c.y + h * 0.5f),
+				BPoint(c.x + h * 0.3f, c.y + h * 0.5f),
+				BPoint(c.x, c.y + h * 0.88f));
+			break;
+		}
+		case B_GLYPH_LAYERS:
+		{
+			view->SetPenSize(thin);
+			for (int i = 0; i < 3; i++) {
+				float y = c.y - h * 0.4f + i * h * 0.4f;
+				BPoint layer[4] = { BPoint(c.x, y - h * 0.4f),
+					BPoint(c.x + h * 0.86f, y), BPoint(c.x, y + h * 0.4f),
+					BPoint(c.x - h * 0.86f, y) };
+				if (i == 0)
+					view->FillPolygon(layer, 4);
+				else
+					view->StrokePolygon(layer, 4);
+			}
+			break;
+		}
+		case B_GLYPH_BRUSH:
+			FillSegment(view, BPoint(c.x + h * 0.86f, c.y - h * 0.86f),
+				BPoint(c.x - h * 0.06f, c.y + h * 0.06f), h * 0.2f);
+			view->FillEllipse(BPoint(c.x - h * 0.4f, c.y + h * 0.4f), h * 0.36f,
+				h * 0.36f);
+			view->FillTriangle(BPoint(c.x - h * 0.7f, c.y + h * 0.5f),
+				BPoint(c.x - h * 0.3f, c.y + h * 0.76f),
+				BPoint(c.x - h * 0.9f, c.y + h * 0.9f));
+			break;
+		case B_GLYPH_CHEVRON_UP:
+		case B_GLYPH_CHEVRON_DOWN:
+		{
+			float d = glyph == B_GLYPH_CHEVRON_DOWN ? 1 : -1;
+			view->SetPenSize(fmaxf(1.0f, roundf(size * 0.14f)));
+			view->StrokeLine(BPoint(c.x - h * 0.56f, c.y - d * h * 0.24f),
+				BPoint(c.x, c.y + d * h * 0.3f));
+			view->StrokeLine(BPoint(c.x, c.y + d * h * 0.3f),
+				BPoint(c.x + h * 0.56f, c.y - d * h * 0.24f));
+			break;
+		}
+		default:
+			break;
+	}
+	(void)pen;
+}
+
+
+// #pragma mark - Version 5 helpers
+
+// The kit's own words ("Cancel", "Delete", "Done") in the system's language:
+// they are in libbe's catalog, context "MobileKit"
+// (src/kits/interface/MobileKitStrings.cpp marks them).
+inline const char*
+KitString(const char* text)
+{
+	static BCatalog* catalog = new BCatalog("x-vnd.Haiku-libbe");
+	return catalog->GetString(text, "MobileKit");
+}
+
+
+inline float
+EaseOut(float t)
+{
+	t = fmaxf(0.0f, fminf(1.0f, t));
+	return 1 - (1 - t) * (1 - t) * (1 - t);
+}
+
+
+inline BMessenger
+ShellMessenger()
+{
+	return BMessenger("application/x-vnd.airOS-MobileShell");
+}
+
+
+// Sends `what` to a handler every frame while it runs (animations,
+// spinners, auto-repeat). The handler must be attached to a looper.
+class Ticker {
+public:
+	Ticker() : fRunner(NULL) {}
+	~Ticker() { Stop(); }
+
+	void Start(BHandler* handler, uint32 what, bigtime_t interval = 16667)
+	{
+		Stop();
+		BMessage message(what);
+		fRunner = new BMessageRunner(BMessenger(handler), &message, interval);
+		if (fRunner->InitCheck() != B_OK)
+			Stop();
+	}
+
+	void Stop()
+	{
+		delete fRunner;
+		fRunner = NULL;
+	}
+
+	bool IsRunning() const { return fRunner != NULL; }
+
+private:
+	Ticker(const Ticker&);
+	Ticker& operator=(const Ticker&);
+
+	BMessageRunner* fRunner;
+};
+
+
+} // namespace Detail
+
+
+// A picture for a button, a segment, a tab or an activity: a bitmap or an
+// HVIF vector icon. A template icon (the default) uses only its alpha: it
+// is drawn in the colour of the glyphs around it, so it follows the skin
+// and the pressed and selected states as the kit's glyphs do.
+class Icon {
+public:
+	Icon() : fSource(NULL), fRendered(NULL), fTemplate(true) {}
+	Icon(const Icon& other)
+		: fSource(NULL), fRendered(NULL), fTemplate(true)
+	{
+		*this = other;
+	}
+	~Icon() { Clear(); }
+
+	Icon& operator=(const Icon& other)
+	{
+		if (this == &other)
+			return *this;
+		Clear();
+		fSource = other.fSource != NULL ? new BBitmap(other.fSource) : NULL;
+		fVector = other.fVector;
+		fTemplate = other.fTemplate;
+		return *this;
+	}
+
+	void Clear()
+	{
+		delete fSource;
+		fSource = NULL;
+		fVector.clear();
+		_Forget();
+	}
+
+	void SetBitmap(const BBitmap* bitmap, bool isTemplate = true)
+	{
+		Clear();
+		if (bitmap != NULL && bitmap->IsValid())
+			fSource = new BBitmap(bitmap);
+		fTemplate = isTemplate;
+	}
+
+	void SetVector(const void* data, size_t size, bool isTemplate = true)
+	{
+		Clear();
+		if (data != NULL && size > 0)
+			fVector.assign((const uint8*)data, (const uint8*)data + size);
+		fTemplate = isTemplate;
+	}
+
+	bool IsSet() const { return fSource != NULL || !fVector.empty(); }
+
+	// Fits the picture into box, keeping its proportions.
+	void Draw(BView* view, BRect box, rgb_color tint)
+	{
+		if (!IsSet() || !box.IsValid())
+			return;
+		int32 size = (int32)roundf(fminf(box.Width(), box.Height())) + 1;
+		if (fRendered == NULL || fRenderedSize != size
+			|| (fTemplate && fRenderedTint != tint)) {
+			_Render(size, tint);
+		}
+		if (fRendered == NULL)
+			return;
+		BRect source = fRendered->Bounds();
+		float scale = fminf((box.Width() + 1) / (source.Width() + 1),
+			(box.Height() + 1) / (source.Height() + 1));
+		float width = (source.Width() + 1) * scale;
+		float height = (source.Height() + 1) * scale;
+		BRect target(0, 0, width - 1, height - 1);
+		target.OffsetTo(floorf((box.left + box.right - width) / 2 + 0.5f),
+			floorf((box.top + box.bottom - height) / 2 + 0.5f));
+		view->PushState();
+		view->SetDrawingMode(B_OP_ALPHA);
+		view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+		view->DrawBitmap(fRendered, source, target, B_FILTER_BITMAP_BILINEAR);
+		view->PopState();
+	}
+
+private:
+	void _Forget()
+	{
+		delete fRendered;
+		fRendered = NULL;
+		fRenderedSize = -1;
+	}
+
+	void _Render(int32 size, rgb_color tint)
+	{
+		_Forget();
+		BBitmap* picture = NULL;
+		if (!fVector.empty()) {
+			picture = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
+			if (!picture->IsValid() || BIconUtils::GetVectorIcon(
+					fVector.data(), fVector.size(), picture) != B_OK) {
+				delete picture;
+				return;
+			}
+		} else {
+			picture = new BBitmap(fSource->Bounds(), B_RGBA32);
+			if (!picture->IsValid() || picture->ImportBits(fSource) != B_OK) {
+				delete picture;
+				return;
+			}
+		}
+		if (fTemplate) {
+			uint8* bits = (uint8*)picture->Bits();
+			int32 rows = picture->Bounds().IntegerHeight() + 1;
+			int32 columns = picture->Bounds().IntegerWidth() + 1;
+			for (int32 y = 0; y < rows; y++) {
+				uint8* pixel = bits + y * picture->BytesPerRow();
+				for (int32 x = 0; x < columns; x++, pixel += 4) {
+					pixel[0] = tint.blue;
+					pixel[1] = tint.green;
+					pixel[2] = tint.red;
+					pixel[3] = (uint8)(pixel[3] * tint.alpha / 255);
+				}
+			}
+		}
+		fRendered = picture;
+		fRenderedSize = size;
+		fRenderedTint = tint;
+	}
+
+	BBitmap* fSource;
+	std::vector<uint8> fVector;
+	BBitmap* fRendered;
+	int32 fRenderedSize = -1;
+	rgb_color fRenderedTint;
+	bool fTemplate;
+};
+
+
+// A red oval with a count or a word, at the top right of a picture.
+inline void
+DrawBadge(BView* view, const char* text, BPoint topRight)
+{
+	if (text == NULL || text[0] == '\0')
+		return;
+	float size = be_plain_font->Size();
+	BFont font(be_bold_font);
+	font.SetSize(ceilf(size * 0.82f));
+	float height = ceilf(size * 1.5f);
+	float width = fmaxf(height, ceilf(font.StringWidth(text) + size * 0.9f));
+	// it sticks out as far as a round one does and grows to the left: a
+	// word stays over its tile
+	BRect badge(topRight.x + height * 0.3f - width, topRight.y - height * 0.35f,
+		topRight.x + height * 0.3f, topRight.y + height * 0.65f);
+	view->PushState();
+	view->SetDrawingMode(B_OP_ALPHA);
+	view->SetHighColor(0, 0, 0, 90);
+	view->FillRoundRect(badge.OffsetByCopy(0, 1), height / 2, height / 2);
+	view->SetHighColor(255, 255, 255);
+	view->FillRoundRect(badge, height / 2, height / 2);
+	FillGradient(view, badge.InsetByCopy(1.5f, 1.5f), Detail::MakeColor(244, 90, 84),
+		Detail::MakeColor(200, 20, 18), height / 2 - 1.5f);
+	view->SetFont(&font);
+	DrawCentered(view, text, badge, Detail::MakeColor(255, 255, 255),
+		Detail::MakeColor(0, 0, 0, 90));
+	view->PopState();
+}
+
+
+namespace Detail {
+
+// Tells, per window, whether it shows its touch layout: it hears the
+// shell's B_MOBILE_VIEW_CHANGED before the window does.
+class PresentationFilter : public BMessageFilter {
+public:
+	PresentationFilter()
+		:
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'mVch'),
+		fMobile(false)
+	{
+	}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target)
+	{
+		fMobile = message->GetBool("mobile", false);
+		return B_DISPATCH_MESSAGE;
+	}
+
+	static PresentationFilter* For(BWindow* window, bool create)
+	{
+		BList* filters = window->CommonFilterList();
+		for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+			if (PresentationFilter* filter = dynamic_cast<PresentationFilter*>(
+					(BMessageFilter*)filters->ItemAt(i)))
+				return filter;
+		}
+		if (!create)
+			return NULL;
+		PresentationFilter* filter = new PresentationFilter;
+		window->AddCommonFilter(filter);
+		return filter;
+	}
+
+	bool fMobile;
+};
+
+
+inline void
+SetPresentation(BWindow* window, bool mobile)
+{
+	PresentationFilter::For(window, true)->fMobile = mobile;
+}
+
+} // namespace Detail
+
+
+// Whether the window shows its touch layout: PrepareWindow() found a shell,
+// or the shell has switched it since. Without PrepareWindow(), false.
+inline bool
+IsMobileView(const BWindow* window)
+{
+	if (window == NULL)
+		return false;
+	Detail::PresentationFilter* filter = Detail::PresentationFilter::For(
+		const_cast<BWindow*>(window), false);
+	return filter != NULL && filter->fMobile;
 }
 
 
@@ -1421,8 +2476,16 @@ FillBarBehind(BView* view, BRect update)
 		view->FillRect(update, gradient);
 		return;
 	}
+	rgb_color color = ui_color(B_PANEL_BACKGROUND_COLOR);
+	for (BView* parent = view->Parent(); parent != NULL;
+			parent = parent->Parent()) {
+		if (parent->ViewColor() != B_TRANSPARENT_COLOR) {
+			color = parent->ViewColor();
+			break;
+		}
+	}
 	view->PushState();
-	view->SetHighColor(ui_color(B_PANEL_BACKGROUND_COLOR));
+	view->SetHighColor(color);
 	view->FillRect(update);
 	view->PopState();
 }
@@ -1527,6 +2590,33 @@ public:
 		}
 	}
 
+	// A picture in place of the glyph (version 5); a template icon takes
+	// the segment's text colour.
+	void SetSegmentIcon(int32 index, const Icon& icon)
+	{
+		if (_Valid(index)) {
+			fSegments[index].icon = icon;
+			_Changed();
+		}
+	}
+
+	// A badge on the segment (version 5).
+	void SetSegmentBadge(int32 index, const char* badge)
+	{
+		if (_Valid(index)) {
+			fSegments[index].badge = badge;
+			Invalidate();
+		}
+	}
+
+	// Segments with a glyph or an icon show their label after it too
+	// (version 5); by default the label of such a segment is only its name.
+	void SetShowsGlyphLabels(bool show)
+	{
+		fGlyphLabels = show;
+		_Changed();
+	}
+
 	void SetSegmentEnabled(int32 index, bool enabled)
 	{
 		if (_Valid(index) && fSegments[index].enabled != enabled) {
@@ -1601,17 +2691,40 @@ public:
 				: skin.controlEmboss;
 			if (!item.enabled || !IsEnabled())
 				text.alpha = 90;
-			if (item.glyph != B_GLYPH_NONE) {
+			bool pictured = item.glyph != B_GLYPH_NONE || item.icon.IsSet();
+			if (pictured) {
 				float glyph = floorf(face.Height() * 0.5f);
+				bool labelled = fGlyphLabels && !item.label.IsEmpty();
+				float labelWidth = labelled ? StringWidth(item.label.String())
+					+ glyph * 0.4f : 0;
 				BRect box(0, 0, glyph, glyph);
-				box.OffsetTo(floorf((segment.left + segment.right - glyph) / 2),
-					floorf((face.top + face.bottom - glyph) / 2));
-				DrawGlyph(this, item.glyph, box.OffsetByCopy(0, 1), emboss);
-				DrawGlyph(this, item.glyph, box, text);
+				box.OffsetTo(floorf((segment.left + segment.right - glyph
+					- labelWidth) / 2), floorf((face.top + face.bottom - glyph)
+					/ 2));
+				if (item.icon.IsSet()) {
+					const_cast<Icon&>(item.icon).Draw(this,
+						box.OffsetByCopy(0, 1), emboss);
+					const_cast<Icon&>(item.icon).Draw(this, box, text);
+				} else {
+					DrawGlyph(this, item.glyph, box.OffsetByCopy(0, 1), emboss);
+					DrawGlyph(this, item.glyph, box, text);
+				}
+				if (labelled) {
+					DrawCentered(this, item.label.String(), BRect(box.right
+						+ glyph * 0.4f, segment.top, box.right + labelWidth,
+						segment.bottom), text, emboss);
+				}
 			} else {
 				DrawCentered(this, item.label.String(),
 					segment.InsetByCopy(4, 0), text, emboss);
 			}
+		}
+		for (size_t i = 0; i < fSegments.size(); i++) {
+			if (fSegments[i].badge.IsEmpty())
+				continue;
+			BRect segment = _SegmentRect(i, plate);
+			DrawBadge(this, fSegments[i].badge.String(),
+				BPoint(segment.right - be_plain_font->Size() * 0.6f, plate.top));
 		}
 		if (IsFocus() && Window() != NULL && Window()->IsActive()) {
 			SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
@@ -1713,7 +2826,11 @@ private:
 		Glyph glyph;
 		BMessage* message;
 		bool enabled;
+		Icon icon;
+		BString badge;
 	};
+
+	bool fGlyphLabels = false;
 
 	bool _Valid(int32 index) const
 	{
@@ -1729,8 +2846,15 @@ private:
 	float _NaturalWidth(size_t index) const
 	{
 		const Segment& segment = fSegments[index];
-		if (segment.glyph != B_GLYPH_NONE)
+		if ((segment.glyph != B_GLYPH_NONE || segment.icon.IsSet())
+			&& !(fGlyphLabels && !segment.label.IsEmpty()))
 			return ceilf(TargetSize() * 1.25f);
+		if (segment.glyph != B_GLYPH_NONE || segment.icon.IsSet()) {
+			BFont font(be_bold_font);
+			font.SetSize(be_plain_font->Size());
+			return ceilf(TargetSize() * 0.9f + font.StringWidth(
+				segment.label.String()) + be_plain_font->Size() * 2);
+		}
 		BFont font(be_bold_font);
 		font.SetSize(be_plain_font->Size());
 		return fmaxf(ceilf(TargetSize() * 1.4f),
@@ -1800,6 +2924,48 @@ public:
 	void SetGlyph(Glyph glyph) { fGlyph = glyph; InvalidateLayout(); Invalidate(); }
 	Glyph GetGlyph() const { return fGlyph; }
 
+	// A picture in place of the glyph (version 5): a template icon takes
+	// the colour of the button's text.
+	using BControl::SetIcon;
+
+	void SetIcon(const Icon& icon)
+	{
+		fIcon = icon;
+		InvalidateLayout();
+		Invalidate();
+	}
+
+	void SetIconBitmap(const BBitmap* bitmap, bool isTemplate = true)
+	{
+		fIcon.SetBitmap(bitmap, isTemplate);
+		InvalidateLayout();
+		Invalidate();
+	}
+
+	void SetVectorIcon(const void* data, size_t size, bool isTemplate = true)
+	{
+		fIcon.SetVector(data, size, isTemplate);
+		InvalidateLayout();
+		Invalidate();
+	}
+
+	// A red badge with a count or a word at the top right (version 5);
+	// NULL or "" removes it.
+	void SetBadge(const char* badge)
+	{
+		fBadge = badge;
+		Invalidate();
+	}
+
+	const char* Badge() const { return fBadge.String(); }
+
+	// The blue button of a bar's main action, Done or Save (version 5).
+	void SetProminent(bool prominent)
+	{
+		fProminent = prominent;
+		Invalidate();
+	}
+
 	// Short text written inside the glyph, such as the count of open pages
 	// on B_GLYPH_PAGES.
 	void SetGlyphText(const char* text)
@@ -1833,7 +2999,7 @@ public:
 		float width = be_plain_font->Size() * 2;
 		if (Label() != NULL && Label()[0] != '\0')
 			width += font.StringWidth(Label());
-		if (fGlyph != B_GLYPH_NONE)
+		if (fGlyph != B_GLYPH_NONE || fIcon.IsSet())
 			width += ControlHeight() * 0.6f;
 		if (fShape == B_BACK_BUTTON)
 			width += ControlHeight() * 0.3f;
@@ -1861,6 +3027,15 @@ public:
 		bool down = (fPressed && fInside) || fHighlighted;
 		rgb_color top = down ? skin.pressedTop : skin.controlTop;
 		rgb_color bottom = down ? skin.pressedBottom : skin.controlBottom;
+		if (fProminent) {
+			top = Detail::MakeColor(86, 148, 236);
+			bottom = Detail::MakeColor(30, 98, 210);
+			Detail::TintColors(top, bottom);
+			if (down) {
+				top = MixColors(top, make_color(0, 0, 0), 0.2f);
+				bottom = MixColors(bottom, make_color(0, 0, 0), 0.2f);
+			}
+		}
 		BRect content = plate;
 		if (fShape == B_PLAIN_BUTTON) {
 			if (down) {
@@ -1901,13 +3076,17 @@ public:
 			gradient.AddColor(bottom, 255);
 			MovePenTo(B_ORIGIN);
 			FillShape(&inner, gradient);
-			content.left += point;
+			if (Detail::IsRightToLeft())
+				content.right -= point;
+			else
+				content.left += point;
 		} else {
 			float radius = fShape == B_PILL_BUTTON ? plate.Height() / 2
 				: ceilf(plate.Height() / 6);
 			DrawPlate(this, plate, radius, top, bottom);
 		}
-		rgb_color text = skin.controlText;
+		rgb_color text = fProminent ? make_color(255, 255, 255)
+			: skin.controlText;
 		if (!IsEnabled())
 			text.alpha = 90;
 		BFont font(be_bold_font);
@@ -1916,7 +3095,7 @@ public:
 		float glyph = floorf(plate.Height()
 			* (fShape == B_PLAIN_BUTTON ? 0.66f : 0.5f));
 		bool hasLabel = Label() != NULL && Label()[0] != '\0';
-		if (fGlyph != B_GLYPH_NONE) {
+		if (fGlyph != B_GLYPH_NONE || fIcon.IsSet()) {
 			float labelWidth = hasLabel ? font.StringWidth(Label())
 				+ glyph * 0.4f : 0;
 			float left = floorf((content.left + content.right
@@ -1926,8 +3105,14 @@ public:
 			rgb_color glyphColor = text;
 			if (fShape == B_PLAIN_BUTTON && fHighlighted)
 				glyphColor = skin.displayActive;
-			DrawGlyph(this, fGlyph, box.OffsetByCopy(0, 1), skin.controlEmboss);
-			DrawGlyph(this, fGlyph, box, glyphColor);
+			if (fIcon.IsSet()) {
+				fIcon.Draw(this, box.OffsetByCopy(0, 1), skin.controlEmboss);
+				fIcon.Draw(this, box, glyphColor);
+			} else {
+				DrawGlyph(this, fGlyph, box.OffsetByCopy(0, 1),
+					skin.controlEmboss);
+				DrawGlyph(this, fGlyph, box, glyphColor);
+			}
 			if (!fGlyphText.IsEmpty()) {
 				BRect face = fGlyph == B_GLYPH_PAGES ? PagesGlyphFace(box) : box;
 				BFont small(be_bold_font);
@@ -1944,12 +3129,28 @@ public:
 		}
 		if (hasLabel)
 			DrawCentered(this, Label(), content.InsetByCopy(2, 0), text,
-				skin.controlEmboss);
+				fProminent ? Detail::MakeColor(0, 0, 0, 70) : skin.controlEmboss);
+		if (!fBadge.IsEmpty()) {
+			DrawBadge(this, fBadge.String(), BPoint(plate.right
+				- be_plain_font->Size() * 0.6f, plate.top));
+		}
 		if (IsFocus() && Window() != NULL && Window()->IsActive()) {
 			SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
 			StrokeLine(BPoint(content.left + 4, plate.bottom - 3),
 				BPoint(content.right - 4, plate.bottom - 3));
 		}
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BControl::AttachedToWindow();
+		Detail::AttachAccessible(this);
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		BControl::DetachedFromWindow();
 	}
 
 	virtual void MouseDown(BPoint where)
@@ -1994,22 +3195,39 @@ public:
 private:
 	static void _BackShape(BShape* shape, BRect rect, float point)
 	{
+		if (Detail::IsRightToLeft()) {
+			// pointed on the right: draw it mirrored
+			_BackShapeLeft(shape, rect, point, true);
+			return;
+		}
+		_BackShapeLeft(shape, rect, point);
+	}
+
+	static void _BackShapeLeft(BShape* shape, BRect rect, float point,
+		bool mirror = false)
+	{
 		float radius = ceilf(rect.Height() / 6);
 		float middle = (rect.top + rect.bottom) / 2;
-		shape->MoveTo(BPoint(rect.left, middle));
-		shape->LineTo(BPoint(rect.left + point, rect.top));
-		shape->LineTo(BPoint(rect.right - radius, rect.top));
-		BPoint topRight[3] = { BPoint(rect.right - radius * 0.45f, rect.top),
-			BPoint(rect.right, rect.top + radius * 0.45f),
-			BPoint(rect.right, rect.top + radius) };
+		float axis = rect.left + rect.right;
+		struct Flip {
+			float axis; bool on;
+			BPoint operator()(BPoint p) const
+				{ return on ? BPoint(axis - p.x, p.y) : p; }
+		} f = { axis, mirror };
+		shape->MoveTo(f(BPoint(rect.left, middle)));
+		shape->LineTo(f(BPoint(rect.left + point, rect.top)));
+		shape->LineTo(f(BPoint(rect.right - radius, rect.top)));
+		BPoint topRight[3] = { f(BPoint(rect.right - radius * 0.45f, rect.top)),
+			f(BPoint(rect.right, rect.top + radius * 0.45f)),
+			f(BPoint(rect.right, rect.top + radius)) };
 		shape->BezierTo(topRight);
-		shape->LineTo(BPoint(rect.right, rect.bottom - radius));
-		BPoint bottomRight[3] = { BPoint(rect.right,
-				rect.bottom - radius * 0.45f),
-			BPoint(rect.right - radius * 0.45f, rect.bottom),
-			BPoint(rect.right - radius, rect.bottom) };
+		shape->LineTo(f(BPoint(rect.right, rect.bottom - radius)));
+		BPoint bottomRight[3] = { f(BPoint(rect.right,
+				rect.bottom - radius * 0.45f)),
+			f(BPoint(rect.right - radius * 0.45f, rect.bottom)),
+			f(BPoint(rect.right - radius, rect.bottom)) };
 		shape->BezierTo(bottomRight);
-		shape->LineTo(BPoint(rect.left + point, rect.bottom));
+		shape->LineTo(f(BPoint(rect.left + point, rect.bottom)));
 		shape->Close();
 	}
 
@@ -2019,6 +3237,9 @@ private:
 	bool fInside;
 	bool fHighlighted = false;
 	BString fGlyphText;
+	Icon fIcon;
+	BString fBadge;
+	bool fProminent = false;
 };
 
 
@@ -2655,6 +3876,272 @@ private:
 };
 
 
+// #pragma mark - Keyboard traits (version 5)
+
+// What a text view wants of the shell's keyboard (UITextInputTraits): the
+// shell asks the focused view when it brings the keyboard up.
+enum KeyboardType {
+	B_KEYBOARD_DEFAULT,
+	B_KEYBOARD_NUMBERS,		// digits and punctuation first
+	B_KEYBOARD_NUMBER_PAD,	// 0-9 only, as for a PIN
+	B_KEYBOARD_DECIMAL_PAD,	// 0-9 and the decimal separator
+	B_KEYBOARD_PHONE_PAD,	// 0-9, + * # and a pause
+	B_KEYBOARD_EMAIL,		// @ and . beside the space bar
+	B_KEYBOARD_URL,			// / . and .com beside the space bar
+	B_KEYBOARD_ASCII		// letters without accents or emoji
+};
+
+enum ReturnKeyType {
+	B_RETURN_DEFAULT,		// "return"
+	B_RETURN_GO,
+	B_RETURN_SEARCH,
+	B_RETURN_SEND,
+	B_RETURN_DONE,
+	B_RETURN_NEXT,
+	B_RETURN_JOIN
+};
+
+enum Capitalization {
+	B_CAPITALIZE_SENTENCES,	// the default
+	B_CAPITALIZE_NONE,
+	B_CAPITALIZE_WORDS,
+	B_CAPITALIZE_ALL
+};
+
+
+// Messages between the kit and the shell about the keyboard.
+enum {
+	// shell -> focused view: what keyboard do you want? The reply carries
+	// "type", "return", "capitalize" (int32), "autocorrect", "secure"
+	// (bool), "accessory" and "edit item" (strings).
+	B_MOBILE_KEYBOARD_QUERY = 'mVkq',
+	// shell -> focused view: an item of the accessory row ("item") or of
+	// the edit menu ("edit item") was tapped
+	B_MOBILE_KEYBOARD_ITEM = 'mVki',
+	// shell -> windows of the focused application: the keyboard came, went
+	// or changed size; "frame" (BRect, screen coordinates, invalid when it
+	// went) and "visible" (bool)
+	B_MOBILE_KEYBOARD_CHANGED = 'mVkc',
+	// kit -> shell: show ("show" true) or put away the keyboard
+	B_MOBILE_KEYBOARD_SHOW = 'mVks'
+};
+
+
+struct KeyboardTraits {
+	KeyboardType	type;
+	ReturnKeyType	returnKey;
+	Capitalization	capitalize;
+	bool			autocorrect;
+	bool			secure;
+
+	KeyboardTraits()
+		:
+		type(B_KEYBOARD_DEFAULT),
+		returnKey(B_RETURN_DEFAULT),
+		capitalize(B_CAPITALIZE_SENTENCES),
+		autocorrect(true),
+		secure(false)
+	{
+	}
+};
+
+
+namespace Detail {
+
+// On a text view: answers the shell's keyboard question, and turns taps on
+// accessory and edit menu items into the application's messages.
+class KeyboardFilter : public BMessageFilter {
+public:
+	KeyboardFilter()
+		:
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE)
+	{
+	}
+
+	virtual ~KeyboardFilter()
+	{
+		for (size_t i = 0; i < fItems.size(); i++)
+			delete fItems[i].message;
+	}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target)
+	{
+		if (message->what == B_MOBILE_KEYBOARD_QUERY) {
+			BMessage reply(B_REPLY);
+			reply.AddInt32("type", fTraits.type);
+			reply.AddInt32("return", fTraits.returnKey);
+			reply.AddInt32("capitalize", fTraits.capitalize);
+			reply.AddBool("autocorrect", fTraits.autocorrect);
+			reply.AddBool("secure", fTraits.secure);
+			for (size_t i = 0; i < fItems.size(); i++) {
+				reply.AddString(fItems[i].edit ? "edit item" : "accessory",
+					fItems[i].label.String());
+			}
+			message->SendReply(&reply);
+			return B_SKIP_MESSAGE;
+		}
+		if (message->what == B_MOBILE_KEYBOARD_ITEM) {
+			const char* label = message->GetString("item",
+				message->GetString("edit item", NULL));
+			for (size_t i = 0; label != NULL && i < fItems.size(); i++) {
+				if (fItems[i].label != label || fItems[i].message == NULL)
+					continue;
+				BMessage item(*fItems[i].message);
+				BView* view = dynamic_cast<BView*>(*target);
+				item.AddPointer("source", view);
+				// by default the text view, whose parents get what it
+				// does not handle
+				BMessenger destination = fItems[i].target.IsValid()
+					? fItems[i].target : view != NULL ? BMessenger(view)
+						: BMessenger(Looper());
+				destination.SendMessage(&item);
+				break;
+			}
+			return B_SKIP_MESSAGE;
+		}
+		return B_DISPATCH_MESSAGE;
+	}
+
+	struct Item {
+		BString label;
+		BMessage* message;
+		BMessenger target;
+		bool edit;
+	};
+
+	KeyboardTraits fTraits;
+	std::vector<Item> fItems;
+};
+
+
+// On a window: the shell asks the window, the focused view answers.
+class KeyboardRouteFilter : public BMessageFilter {
+public:
+	KeyboardRouteFilter()
+		:
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE)
+	{
+	}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target)
+	{
+		if (message->what != B_MOBILE_KEYBOARD_QUERY
+			&& message->what != B_MOBILE_KEYBOARD_ITEM)
+			return B_DISPATCH_MESSAGE;
+		BWindow* window = dynamic_cast<BWindow*>(Looper());
+		BView* focus = window != NULL ? window->CurrentFocus() : NULL;
+		if (focus == NULL)
+			return B_DISPATCH_MESSAGE;
+		BList* filters = focus->FilterList();
+		for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+			if (KeyboardFilter* filter = dynamic_cast<KeyboardFilter*>(
+					(BMessageFilter*)filters->ItemAt(i))) {
+				BHandler* handler = focus;
+				return filter->Filter(message, &handler);
+			}
+		}
+		return B_DISPATCH_MESSAGE;
+	}
+};
+
+
+inline void
+InstallKeyboardRoute(BWindow* window)
+{
+	if (window == NULL)
+		return;
+	BList* filters = window->CommonFilterList();
+	for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+		if (dynamic_cast<KeyboardRouteFilter*>(
+				(BMessageFilter*)filters->ItemAt(i)) != NULL)
+			return;
+	}
+	window->AddCommonFilter(new KeyboardRouteFilter);
+}
+
+
+inline KeyboardFilter*
+KeyboardFilterOf(BView* view, bool create)
+{
+	BList* filters = view->FilterList();
+	for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+		if (KeyboardFilter* filter = dynamic_cast<KeyboardFilter*>(
+				(BMessageFilter*)filters->ItemAt(i)))
+			return filter;
+	}
+	if (!create)
+		return NULL;
+	KeyboardFilter* filter = new KeyboardFilter;
+	view->AddFilter(filter);
+	InstallKeyboardRoute(view->Window());
+	return filter;
+}
+
+} // namespace Detail
+
+
+// Tells the shell's keyboard what this text view wants: number pads, the
+// word on the return key, capitals, corrections. A secure view also hides
+// what is typed (BTextView::HideTyping()).
+inline void
+SetKeyboardTraits(BTextView* view, const KeyboardTraits& traits)
+{
+	Detail::KeyboardFilterOf(view, true)->fTraits = traits;
+	if (traits.secure != view->IsTypingHidden())
+		view->HideTyping(traits.secure);
+}
+
+
+inline KeyboardTraits
+GetKeyboardTraits(BTextView* view)
+{
+	Detail::KeyboardFilter* filter = Detail::KeyboardFilterOf(view, false);
+	return filter != NULL ? filter->fTraits : KeyboardTraits();
+}
+
+
+// A button in the row the shell shows over its keyboard while this view
+// has the focus (inputAccessoryView): Previous, Next, Done, a formatting
+// button. A tap sends the message (owned by the view's filter) to the
+// target, or else to the text view, whose parents get what it leaves.
+inline void
+AddKeyboardAccessory(BTextView* view, const char* label, BMessage* message,
+	BMessenger target = BMessenger())
+{
+	Detail::KeyboardFilter::Item item = { label, message, target, false };
+	Detail::KeyboardFilterOf(view, true)->fItems.push_back(item);
+}
+
+
+// An item of the shell's edit menu after Cut, Copy and Paste while this
+// view has the focus (UIMenuController): Define, Replace…, Bold.
+inline void
+AddEditMenuItem(BTextView* view, const char* label, BMessage* message,
+	BMessenger target = BMessenger())
+{
+	Detail::KeyboardFilter::Item item = { label, message, target, true };
+	Detail::KeyboardFilterOf(view, true)->fItems.push_back(item);
+}
+
+
+// Brings the shell's keyboard up for the focused text view of the window,
+// or puts it away (the focus stays). Without a shell, nothing.
+inline void
+ShowKeyboard(bool show = true)
+{
+	BMessage message(B_MOBILE_KEYBOARD_SHOW);
+	message.AddBool("show", show);
+	Detail::ShellMessenger().SendMessage(&message, (BHandler*)NULL, 0);
+}
+
+
+inline void
+HideKeyboard()
+{
+	ShowKeyboard(false);
+}
+
+
 // #pragma mark - SearchField
 
 // A rounded search field with a magnifier, a placeholder and a clear button.
@@ -2710,6 +4197,7 @@ public:
 	virtual void AttachedToWindow()
 	{
 		BView::AttachedToWindow();
+		Detail::InstallKeyboardRoute(Window());
 		_LayoutEditor();
 	}
 
@@ -2773,6 +4261,19 @@ public:
 		target.SendMessage(&message);
 	}
 
+	// Hooks (version 5): the field gained or lost the focus; Enter.
+	virtual void FocusChanged(bool focused) {}
+	virtual void Searched() {}
+
+	// The return key of the shell's keyboard says Search (version 5).
+	void SetSearchKeyboard()
+	{
+		KeyboardTraits traits;
+		traits.returnKey = B_RETURN_SEARCH;
+		traits.capitalize = B_CAPITALIZE_NONE;
+		SetKeyboardTraits(fEditor, traits);
+	}
+
 private:
 	class Editor : public BTextView {
 	public:
@@ -2794,6 +4295,8 @@ private:
 		{
 			BTextView::Draw(update);
 			if (TextLength() == 0 && !IsFocus()) {
+				// BTextView leaves its text's clipping behind
+				ConstrainClippingRegion(NULL);
 				const Skin& skin = CurrentSkin();
 				font_height height;
 				be_plain_font->GetHeight(&height);
@@ -2806,14 +4309,18 @@ private:
 
 		virtual void MakeFocus(bool focus)
 		{
+			bool changed = focus != IsFocus();
 			BTextView::MakeFocus(focus);
 			Invalidate();
+			if (changed)
+				fOwner->FocusChanged(focus);
 		}
 
 		virtual void KeyDown(const char* bytes, int32 numBytes)
 		{
 			if (numBytes == 1 && bytes[0] == B_ENTER) {
 				fOwner->Modified();
+				fOwner->Searched();
 				return;
 			}
 			if (numBytes == 1 && bytes[0] == B_ESCAPE && TextLength() > 0) {
@@ -3158,12 +4665,107 @@ private:
 
 // #pragma mark - TableView (version 3)
 
+// The switch drawing, shared by Switch and TableRow (version 5).
+namespace Detail {
+
+// The switch of iOS 5: a blue ON or a grey OFF on a rounded track and a
+// round knob; position runs from 0 (off) to 1 (on).
+inline void
+DrawSwitch(BView* view, BRect track, float position, bool enabled,
+	const char* onLabel, const char* offLabel, rgb_color onTop,
+	rgb_color onBottom)
+{
+	float height = track.Height() + 1;
+	float radius = height / 2;
+	position = fmaxf(0.0f, fminf(1.0f, position));
+	view->PushState();
+	view->SetDrawingMode(B_OP_ALPHA);
+	view->SetHighColor(MakeColor(0, 0, 0, 70));
+	view->FillRoundRect(track.OffsetByCopy(0, 1), radius, radius);
+	view->SetHighColor(MakeColor(120, 122, 128));
+	view->FillRoundRect(track, radius, radius);
+	BRect inside = track.InsetByCopy(1, 1);
+	float knobLeft = track.left + position * (track.Width() + 1 - height);
+	BRect knob(knobLeft, track.top, knobLeft + height - 1, track.bottom);
+	float middle = (knob.left + knob.right) / 2;
+	// the blue part left of the knob, the grey part right of it
+	BRegion onPart(BRect(inside.left, inside.top, middle, inside.bottom));
+	view->ConstrainClippingRegion(&onPart);
+	FillGradient(view, inside, onTop, onBottom, radius - 1);
+	BRegion offPart(BRect(middle, inside.top, inside.right, inside.bottom));
+	view->ConstrainClippingRegion(&offPart);
+	FillGradient(view, inside, MakeColor(214, 215, 218),
+		MakeColor(250, 250, 251), radius - 1);
+	BRegion all(track);
+	view->ConstrainClippingRegion(&all);
+	BFont bold(be_bold_font);
+	bold.SetSize(ceilf(height * 0.43f));
+	view->SetFont(&bold);
+	float labelWidth = track.Width() + 1 - height;
+	if (onLabel != NULL && onLabel[0] != '\0') {
+		BRect label(knob.left - labelWidth, track.top, knob.left, track.bottom);
+		DrawCentered(view, onLabel, label, MakeColor(255, 255, 255),
+			MakeColor(0, 0, 0, 80));
+	}
+	if (offLabel != NULL && offLabel[0] != '\0') {
+		BRect label(knob.right, track.top, knob.right + labelWidth,
+			track.bottom);
+		DrawCentered(view, offLabel, label, MakeColor(110, 112, 118),
+			MakeColor(255, 255, 255, 160));
+	}
+	view->ConstrainClippingRegion(NULL);
+	view->SetHighColor(MakeColor(110, 112, 118));
+	view->FillEllipse(knob);
+	FillGradient(view, knob.InsetByCopy(1, 1), MakeColor(255, 255, 255),
+		MakeColor(206, 207, 212), radius - 1);
+	if (!enabled) {
+		view->SetHighColor(ui_color(B_PANEL_BACKGROUND_COLOR));
+		view->SetHighColor(view->HighColor().red, view->HighColor().green,
+			view->HighColor().blue, 110);
+		view->FillRoundRect(track.InsetByCopy(-1, -1), radius + 1, radius + 1);
+	}
+	view->PopState();
+}
+
+
+inline float
+SwitchHeight()
+{
+	return ceilf(be_plain_font->Size() * 2.2f);
+}
+
+
+inline float
+SwitchWidth()
+{
+	return ceilf(SwitchHeight() * 2.4f);
+}
+
+
+// The colour of a switch that is on, of a selection and of progress: the
+// window's tint (SetTint()), or the skin's blue.
+inline void TintColors(rgb_color& top, rgb_color& bottom);
+
+} // namespace Detail
+
+
 enum RowAccessory {
 	B_ROW_NO_ACCESSORY,
 	B_ROW_CHEVRON,		// the row opens a page with more
 	B_ROW_CHECK,		// the row is the chosen one
-	B_ROW_SWITCH		// an ON/OFF switch (SetSwitch); a tap on the row
+	B_ROW_SWITCH,		// an ON/OFF switch (SetSwitch); a tap on the row
 						// sends its message, the owner flips the setting
+	B_ROW_DETAIL_BUTTON	// a blue round button (version 5): it sends the
+						// detail message, the rest of the row its message
+};
+
+
+// How a row lays out its title and detail (version 5; UITableViewCellStyle).
+enum RowStyle {
+	B_ROW_SUBTITLE,		// the detail under the title (the default)
+	B_ROW_VALUE,		// the detail on the right, grey (Settings)
+	B_ROW_LABEL_VALUE	// a small blue label on the left, then the detail
+						// (Contacts); the title is the label
 };
 
 
@@ -3191,7 +4793,11 @@ public:
 	{
 		delete fMessage;
 		delete fDeleteMessage;
+		delete fDetailMessage;
+		delete fInsertMessage;
 		delete fIcon;
+		for (size_t i = 0; i < fSwipeActions.size(); i++)
+			delete fSwipeActions[i].message;
 	}
 
 	static rgb_color MakeTint()
@@ -3216,6 +4822,45 @@ public:
 	}
 	BMessage* DeleteMessage() const { return fDeleteMessage; }
 
+	// The word on the button that confirms (version 5): "Delete" in the
+	// system's language by default; Remove, Archive, Leave...
+	void SetDeleteLabel(const char* label) { fDeleteLabel = label; }
+	const char* DeleteLabel() const
+	{
+		return fDeleteLabel.IsEmpty() ? BMobileKit::Detail::KitString("Delete")
+			: fDeleteLabel.String();
+	}
+
+	// More buttons that a swipe across the row shows (version 5), before
+	// the Delete button: Flag, More, Mark as Read.
+	void AddSwipeAction(const char* label, BMessage* message,
+		rgb_color color = make_color(140, 144, 152))
+	{
+		SwipeAction action;
+		action.label = label;
+		action.message = message;
+		action.color = color;
+		fSwipeActions.push_back(action);
+	}
+	int32 CountSwipeActions() const { return (int32)fSwipeActions.size(); }
+
+	// In editing mode a green plus in place of the red minus (version 5): a
+	// tap sends this message (an "Add phone" row).
+	void SetInsertMessage(BMessage* message)
+	{
+		delete fInsertMessage;
+		fInsertMessage = message;
+	}
+	BMessage* InsertMessage() const { return fInsertMessage; }
+
+	// The message of the blue detail button (B_ROW_DETAIL_BUTTON).
+	void SetDetailMessage(BMessage* message)
+	{
+		delete fDetailMessage;
+		fDetailMessage = message;
+	}
+	BMessage* DetailMessage() const { return fDetailMessage; }
+
 	void SetIcon(const BBitmap* icon)
 	{
 		delete fIcon;
@@ -3231,6 +4876,18 @@ public:
 	void SetAccessory(RowAccessory accessory) { fAccessory = accessory; }
 	RowAccessory Accessory() const { return fAccessory; }
 
+	void SetStyle(RowStyle style) { fStyle = style; }
+	RowStyle Style() const { return fStyle; }
+
+	// A grey count before the accessory (version 5), as Mail shows unread
+	// messages.
+	void SetBadge(const char* badge) { fBadge = badge; }
+	const char* Badge() const { return fBadge.String(); }
+
+	// Titles and details wrap onto more lines instead of being cut
+	// (version 5).
+	void SetWrapsText(bool wraps) { fWraps = wraps; }
+
 	// The state a B_ROW_SWITCH shows.
 	void SetSwitch(bool on) { fSwitch = on; }
 	bool Switch() const { return fSwitch; }
@@ -3242,21 +4899,66 @@ public:
 	void SetHeader(bool header) { fHeader = header; }
 	bool IsHeader() const { return fHeader; }
 
-	virtual void Update(BView* owner, const BFont* font)
-	{
-		BListItem::Update(owner, font);
-		float size = be_plain_font->Size();
-		if (fHeader)
-			SetHeight(ceilf(size * 2.0f));
-		else if (fDetail.IsEmpty())
-			SetHeight(fmaxf(TargetSize(), ceilf(size * 3.6f)));
-		else
-			SetHeight(fmaxf(TargetSize(), ceilf(size * 4.4f)));
-	}
+	// A section footer (version 5): small grey text under the section that
+	// wraps, not a tappable row.
+	void SetFooter(bool footer) { fFooter = footer; fWraps = footer || fWraps; }
+	bool IsFooter() const { return fFooter; }
 
+	bool IsTappable() const { return !fHeader && !fFooter; }
+
+	// Checked in multiple selection editing (TableView::SelectedRows()).
+	bool IsChecked() const { return fChecked; }
+	void SetChecked(bool checked) { fChecked = checked; }
+
+	virtual void Update(BView* owner, const BFont* font);
 	virtual void DrawItem(BView* owner, BRect frame, bool complete = false);
 
 private:
+	friend class TableView;
+
+	struct SwipeAction {
+		BString label;
+		BMessage* message;
+		rgb_color color;
+	};
+
+	// The lines of text wrapped to a width.
+	static void _Wrap(const BFont& font, const BString& text, float width,
+		std::vector<BString>& lines)
+	{
+		lines.clear();
+		if (text.IsEmpty())
+			return;
+		BString line;
+		BString word;
+		BString rest(text);
+		rest << " ";
+		for (int32 i = 0; i < rest.Length(); i++) {
+			char c = rest[i];
+			if (c != ' ' && c != '\n') {
+				word << c;
+				continue;
+			}
+			BString candidate(line);
+			if (!candidate.IsEmpty())
+				candidate << " ";
+			candidate << word;
+			if (!line.IsEmpty() && font.StringWidth(candidate.String())
+					> width) {
+				lines.push_back(line);
+				line = word;
+			} else
+				line = candidate;
+			word.Truncate(0);
+			if (c == '\n') {
+				lines.push_back(line);
+				line.Truncate(0);
+			}
+		}
+		if (!line.IsEmpty())
+			lines.push_back(line);
+	}
+
 	BString fTitle;
 	BString fDetail;
 	BMessage* fMessage;
@@ -3268,6 +4970,17 @@ private:
 	bool fHeader;
 	bool fSwitch = false;
 	bool fDestructive = false;
+	// version 5
+	RowStyle fStyle = B_ROW_SUBTITLE;
+	BString fBadge;
+	bool fWraps = false;
+	bool fFooter = false;
+	bool fChecked = false;
+	BString fDeleteLabel;
+	std::vector<SwipeAction> fSwipeActions;
+	BMessage* fInsertMessage = NULL;
+	BMessage* fDetailMessage = NULL;
+	float fTextWidth = 0;
 };
 
 
@@ -3275,8 +4988,25 @@ private:
 // a blue highlight under the finger, disclosure chevrons and an editing mode
 // in which a red button before a row offers to delete it. Put it in Scroll()
 // for flick scrolling. Rows are TableRows; the table owns them.
+//
+// Version 5 adds a grouped style (sections as rounded cards), a section
+// index along the right edge, swipe to delete (and other swipe actions),
+// rows that can be dragged into another order, insert rows and multiple
+// selection while editing.
 class TableView : public BListView {
 public:
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		BListView::DetachedFromWindow();
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BListView::AttachedToWindow();
+		Detail::AttachAccessible(this);
+	}
+
 	explicit TableView(const char* name)
 		:
 		BListView(name, B_SINGLE_SELECTION_LIST, B_WILL_DRAW | B_NAVIGABLE
@@ -3290,6 +5020,7 @@ public:
 	virtual ~TableView()
 	{
 		RemoveRows();
+		delete fReorderMessage;
 	}
 
 	// Rows send their messages to the table's target (BInvoker::SetTarget),
@@ -3314,6 +5045,12 @@ public:
 			return;
 		fEditing = editing;
 		fConfirm = -1;
+		if (!editing) {
+			for (int32 i = 0; i < CountItems(); i++) {
+				if (TableRow* row = RowAt(i))
+					row->SetChecked(false);
+			}
+		}
 		Invalidate();
 	}
 	bool IsEditing() const { return fEditing; }
@@ -3323,27 +5060,168 @@ public:
 
 	int32 ConfirmingRow() const { return fConfirm; }
 
+	// Sections as rounded cards on a striped ground (version 5), as
+	// Settings shows them.
+	void SetGrouped(bool grouped)
+	{
+		fGrouped = grouped;
+		for (int32 i = 0; i < CountItems(); i++)
+			ItemAt(i)->Update(this, be_plain_font);
+		Invalidate();
+	}
+	bool IsGrouped() const { return fGrouped; }
+
+	// The first letters of the section headers along the right edge
+	// (version 5); a tap or a drag along it jumps to the section.
+	void SetShowsIndex(bool shows) { fShowsIndex = shows; Invalidate(); }
+
+	// While editing, rows show a grip on the right to drag them into
+	// another order (version 5). The table moves the row and sends this
+	// message with "from" and "to".
+	void SetReorderMessage(BMessage* message)
+	{
+		delete fReorderMessage;
+		fReorderMessage = message;
+	}
+
+	// While editing, a tap checks or unchecks a row instead of deleting
+	// (version 5): Mail's Edit for moving several messages.
+	void SetMultipleSelectionEditing(bool multiple)
+	{
+		fMultiple = multiple;
+		Invalidate();
+	}
+	bool IsMultipleSelectionEditing() const { return fMultiple; }
+
+	std::vector<int32> CheckedRows() const
+	{
+		std::vector<int32> rows;
+		for (int32 i = 0; i < CountItems(); i++) {
+			if (TableRow* row = RowAt(i)) {
+				if (row->IsChecked())
+					rows.push_back(i);
+			}
+		}
+		return rows;
+	}
+
 	BRect DeleteButtonRect(BRect frame) const
 	{
+		TableRow* row = NULL;
+		for (int32 i = 0; i < CountItems(); i++) {
+			if (const_cast<TableView*>(this)->ItemFrame(i) == frame) {
+				row = RowAt(i);
+				break;
+			}
+		}
 		BFont font(be_bold_font);
-		float width = font.StringWidth("Delete") + be_plain_font->Size() * 2;
+		const char* label = row != NULL ? row->DeleteLabel()
+			: BMobileKit::Detail::KitString("Delete");
+		float width = font.StringWidth(label) + be_plain_font->Size() * 2;
 		float height = fminf(frame.Height() - 10, ControlHeight());
 		float top = floorf((frame.top + frame.bottom - height) / 2);
 		return BRect(frame.right - width - 8, top, frame.right - 8,
 			top + height);
 	}
 
+	// The buttons of the swipe actions, left of the Delete button.
+	BRect SwipeActionRect(BRect frame, const TableRow* row, int32 action) const
+	{
+		BRect button = row->DeleteMessage() != NULL
+			? DeleteButtonRect(frame)
+			: BRect(frame.right - 8, 0, frame.right - 8, 0);
+		BFont font(be_bold_font);
+		for (int32 i = 0; i <= action; i++) {
+			float width = font.StringWidth(
+				row->fSwipeActions[i].label.String())
+				+ be_plain_font->Size() * 2;
+			float height = fminf(frame.Height() - 10, ControlHeight());
+			float top = floorf((frame.top + frame.bottom - height) / 2);
+			button = BRect(button.left - width - 6, top, button.left - 6,
+				top + height);
+		}
+		return button;
+	}
+
 	BRect MinusRect(BRect frame) const
 	{
 		float size = ceilf(be_plain_font->Size() * 1.6f);
 		float top = floorf((frame.top + frame.bottom - size) / 2);
-		float left = frame.left + ceilf(be_plain_font->Size() * 0.8f);
+		float left = frame.left + ceilf(be_plain_font->Size() * 0.8f)
+			+ _GroupInset();
 		return BRect(left, top, left + size, top + size);
+	}
+
+	BRect GripRect(BRect frame) const
+	{
+		float size = ceilf(be_plain_font->Size() * 1.6f);
+		float right = frame.right - ceilf(be_plain_font->Size() * 0.8f)
+			- _GroupInset() - (fShowsIndex ? _IndexWidth() : 0);
+		float top = floorf((frame.top + frame.bottom - size) / 2);
+		return BRect(right - size, top, right, top + size);
+	}
+
+	BRect DetailButtonRect(BRect frame) const
+	{
+		float size = ceilf(be_plain_font->Size() * 1.9f);
+		float right = frame.right - be_plain_font->Size() - _GroupInset()
+			- (fShowsIndex ? _IndexWidth() : 0);
+		float top = floorf((frame.top + frame.bottom - size) / 2);
+		return BRect(right - size, top, right, top + size);
+	}
+
+	bool CanReorder() const { return fEditing && fReorderMessage != NULL; }
+
+	// The inset of the rows' cards in the grouped style.
+	float GroupInset() const { return _GroupInset(); }
+	float IndexWidth() const { return fShowsIndex ? _IndexWidth() : 0; }
+
+	// Whether the row is the first or the last of its section.
+	void GetSectionEdges(int32 index, bool* first, bool* last) const
+	{
+		TableRow* before = RowAt(index - 1);
+		TableRow* after = RowAt(index + 1);
+		*first = before == NULL || !before->IsTappable();
+		*last = after == NULL || !after->IsTappable();
+	}
+
+	int32 DraggedRow() const { return fDragging ? fDragRow : -1; }
+	float DragOffset() const { return fDragOffset; }
+
+	using BListView::ScrollTo;
+	virtual void ScrollTo(BPoint where)
+	{
+		BListView::ScrollTo(where);
+		if (fShowsIndex)
+			Invalidate(_IndexRect());
 	}
 
 	virtual void Draw(BRect update)
 	{
+		if (fGrouped) {
+			// the pinstripes of grouped tables
+			rgb_color ground = MixColors(ui_color(B_LIST_BACKGROUND_COLOR),
+				make_color(110, 130, 160), 0.22f);
+			SetHighColor(ground);
+			FillRect(update);
+			SetHighColor(MixColors(ground, make_color(255, 255, 255), 0.12f));
+			float pitch = 6;
+			for (float x = floorf(update.left / pitch) * pitch;
+					x <= update.right; x += pitch)
+				StrokeLine(BPoint(x, update.top), BPoint(x, update.bottom));
+		}
 		BListView::Draw(update);
+		if (fDragging && fDragRow >= 0) {
+			// the lifted row follows the finger, with a shadow
+			BRect frame = ItemFrame(fDragRow);
+			frame.OffsetBy(0, fDragOffset);
+			PushState();
+			SetDrawingMode(B_OP_ALPHA);
+			SetHighColor(0, 0, 0, 50);
+			FillRect(frame.OffsetByCopy(0, 3));
+			PopState();
+			ItemAt(fDragRow)->DrawItem(this, frame, true);
+		}
 		if (CountItems() == 0 && !fEmpty.IsEmpty()) {
 			SetHighColor(ui_color(B_LIST_BACKGROUND_COLOR));
 			FillRect(update);
@@ -3363,6 +5241,8 @@ public:
 				- font.StringWidth(shown.String())) / 2), area.bottom));
 			PopState();
 		}
+		if (fShowsIndex)
+			_DrawIndex();
 	}
 
 	virtual void MouseDown(BPoint where)
@@ -3374,40 +5254,89 @@ public:
 			BListView::MouseDown(where);
 			return;
 		}
+		if (fShowsIndex && _IndexRect().Contains(where)) {
+			_JumpToIndex(where.y);
+			fIndexTracking = true;
+			SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+			return;
+		}
 		int32 index = IndexOf(where);
 		TableRow* row = RowAt(index);
 		fDown = -1;
-		if (row == NULL || row->IsHeader()) {
+		fDownPart = kRowBody;
+		if (row == NULL || !row->IsTappable()) {
 			if (fConfirm >= 0)
 				_SetConfirm(-1);
 			return;
 		}
 		BRect frame = ItemFrame(index);
-		if (fEditing && row->DeleteMessage() != NULL) {
-			if (fConfirm == index
-				&& DeleteButtonRect(frame).InsetByCopy(-4, -4).Contains(where)) {
+		if (fConfirm == index) {
+			// the revealed buttons
+			if (row->DeleteMessage() != NULL && DeleteButtonRect(frame)
+					.InsetByCopy(-4, -4).Contains(where)) {
 				fDown = index;
-				fDownOnDelete = true;
+				fDownPart = kRowDelete;
 				return;
 			}
-			if (MinusRect(frame).InsetByCopy(-8, -8).Contains(where)) {
-				_SetConfirm(fConfirm == index ? -1 : index);
-				return;
+			for (int32 i = 0; i < row->CountSwipeActions(); i++) {
+				if (SwipeActionRect(frame, row, i).InsetByCopy(-3, -4)
+						.Contains(where)) {
+					fDown = index;
+					fDownPart = kRowSwipeAction;
+					fDownAction = i;
+					return;
+				}
 			}
+		}
+		if (fEditing && CanReorder() && GripRect(frame).InsetByCopy(-8, -8)
+				.Contains(where)) {
+			_StartDrag(index, where.y);
+			SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS
+				| B_NO_POINTER_HISTORY);
+			return;
+		}
+		if (fEditing && fMultiple) {
+			row->SetChecked(!row->IsChecked());
+			InvalidateItem(index);
+			_Send(row->Message(), index);
+			return;
+		}
+		if (fEditing && row->InsertMessage() != NULL
+			&& MinusRect(frame).InsetByCopy(-8, -8).Contains(where)) {
+			_Send(row->InsertMessage(), index);
+			return;
+		}
+		if (fEditing && row->DeleteMessage() != NULL
+			&& MinusRect(frame).InsetByCopy(-8, -8).Contains(where)) {
+			_SetConfirm(fConfirm == index ? -1 : index);
+			return;
 		}
 		if (fConfirm >= 0) {
 			_SetConfirm(-1);
 			return;
 		}
+		if (row->Accessory() == B_ROW_DETAIL_BUTTON
+			&& DetailButtonRect(frame).InsetByCopy(-6, -6).Contains(where)) {
+			fDown = index;
+			fDownPart = kRowDetailButton;
+			return;
+		}
 		fDown = index;
-		fDownOnDelete = false;
 		Select(index);
 		SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
 	}
 
 	virtual void MouseMoved(BPoint where, uint32 transit, const BMessage* drag)
 	{
-		if (fDown >= 0 && !fDownOnDelete && IndexOf(where) != fDown) {
+		if (fIndexTracking) {
+			_JumpToIndex(where.y);
+			return;
+		}
+		if (fDragging) {
+			_DragTo(where.y);
+			return;
+		}
+		if (fDown >= 0 && fDownPart == kRowBody && IndexOf(where) != fDown) {
 			DeselectAll();
 			fDown = -1;
 		}
@@ -3416,6 +5345,14 @@ public:
 
 	virtual void MouseUp(BPoint where)
 	{
+		if (fIndexTracking) {
+			fIndexTracking = false;
+			return;
+		}
+		if (fDragging) {
+			_EndDrag();
+			return;
+		}
 		int32 index = fDown;
 		fDown = -1;
 		if (index < 0 || IndexOf(where) != index)
@@ -3423,14 +5360,32 @@ public:
 		TableRow* row = RowAt(index);
 		if (row == NULL)
 			return;
-		if (fDownOnDelete) {
-			fConfirm = -1;
-			_Send(row->DeleteMessage(), index);
-			return;
+		switch (fDownPart) {
+			case kRowDelete:
+				fConfirm = -1;
+				_Send(row->DeleteMessage(), index);
+				return;
+			case kRowSwipeAction:
+				_SetConfirm(-1);
+				if (fDownAction < row->CountSwipeActions())
+					_Send(row->fSwipeActions[fDownAction].message, index);
+				return;
+			case kRowDetailButton:
+				_Send(row->DetailMessage(), index);
+				return;
+			default:
+				break;
 		}
 		_Send(row->Message(), index);
 		// The highlight stays a moment, then goes, as on the phone.
 		DeselectAll();
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what == B_MOUSE_WHEEL_CHANGED && _Wheel(message))
+			return;
+		BListView::MessageReceived(message);
 	}
 
 	virtual bool InitiateDrag(BPoint, int32, bool) { return false; }
@@ -3463,6 +5418,217 @@ public:
 	}
 
 private:
+	enum RowPart { kRowBody, kRowDelete, kRowSwipeAction, kRowDetailButton };
+
+	float _GroupInset() const
+	{
+		return fGrouped ? ceilf(be_plain_font->Size() * 0.9f) : 0;
+	}
+
+	float _IndexWidth() const { return ceilf(be_plain_font->Size() * 1.6f); }
+
+	BRect _IndexRect() const
+	{
+		BRect bounds = Bounds();
+		return BRect(bounds.right - _IndexWidth() + 1, bounds.top,
+			bounds.right, bounds.bottom);
+	}
+
+	void _IndexEntries(std::vector<BString>& letters,
+		std::vector<int32>& rows) const
+	{
+		for (int32 i = 0; i < CountItems(); i++) {
+			TableRow* row = RowAt(i);
+			if (row == NULL || !row->IsHeader())
+				continue;
+			BString letter(row->Title());
+			// the first character, whole
+			int32 length = 1;
+			while (length < letter.Length()
+				&& (letter.ByteAt(length) & 0xc0) == 0x80)
+				length++;
+			letter.Truncate(length);
+			letters.push_back(letter);
+			rows.push_back(i);
+		}
+	}
+
+	void _DrawIndex()
+	{
+		std::vector<BString> letters;
+		std::vector<int32> rows;
+		_IndexEntries(letters, rows);
+		if (letters.empty())
+			return;
+		BRect strip = _IndexRect();
+		PushState();
+		if (fIndexTracking) {
+			SetDrawingMode(B_OP_ALPHA);
+			SetHighColor(0, 0, 0, 40);
+			FillRoundRect(strip.InsetByCopy(2, 2), strip.Width() / 2,
+				strip.Width() / 2);
+		}
+		BFont font(be_bold_font);
+		font.SetSize(ceilf(be_plain_font->Size() * 0.8f));
+		SetFont(&font);
+		float pitch = fminf(font.Size() * 1.5f, (strip.Height() - 8)
+			/ letters.size());
+		float top = (strip.top + strip.bottom - pitch * letters.size()) / 2;
+		rgb_color color = BMobileKit::Detail::MakeColor(60, 90, 150);
+		rgb_color tint;
+		if (CurrentTint(&tint))
+			color = tint;
+		for (size_t i = 0; i < letters.size(); i++) {
+			DrawCentered(this, letters[i].String(), BRect(strip.left,
+				top + i * pitch, strip.right, top + (i + 1) * pitch - 1), color,
+				BMobileKit::Detail::MakeColor(0, 0, 0, 0));
+		}
+		PopState();
+	}
+
+	void _JumpToIndex(float y)
+	{
+		std::vector<BString> letters;
+		std::vector<int32> rows;
+		_IndexEntries(letters, rows);
+		if (letters.empty())
+			return;
+		BRect strip = _IndexRect();
+		BFont font(be_bold_font);
+		font.SetSize(ceilf(be_plain_font->Size() * 0.8f));
+		float pitch = fminf(font.Size() * 1.5f, (strip.Height() - 8)
+			/ letters.size());
+		float top = (strip.top + strip.bottom - pitch * letters.size()) / 2;
+		int32 entry = (int32)floorf((y - top) / pitch);
+		entry = std::max((int32)0, std::min((int32)letters.size() - 1, entry));
+		BRect frame = ItemFrame(rows[entry]);
+		ScrollTo(BPoint(0, frame.top));
+	}
+
+	void _StartDrag(int32 index, float y)
+	{
+		fDragging = true;
+		fDragRow = index;
+		fDragStart = y;
+		fDragOffset = 0;
+		Invalidate();
+	}
+
+	void _DragTo(float y)
+	{
+		fDragOffset = y - fDragStart;
+		// the row it is over takes its place
+		BRect frame = ItemFrame(fDragRow).OffsetByCopy(0, fDragOffset);
+		float middle = (frame.top + frame.bottom) / 2;
+		int32 over = IndexOf(BPoint(frame.left + 1, middle));
+		TableRow* target = RowAt(over);
+		if (over >= 0 && over != fDragRow && target != NULL
+			&& target->IsTappable()) {
+			BRect old = ItemFrame(fDragRow);
+			MoveItem(fDragRow, over);
+			BRect moved = ItemFrame(over);
+			fDragStart += moved.top - old.top;
+			fDragOffset = y - fDragStart;
+			if (fDragFrom < 0)
+				fDragFrom = fDragRow;
+			fDragRow = over;
+		}
+		Invalidate();
+	}
+
+	void _EndDrag()
+	{
+		fDragging = false;
+		int32 from = fDragFrom;
+		int32 to = fDragRow;
+		fDragFrom = -1;
+		fDragRow = -1;
+		fDragOffset = 0;
+		Invalidate();
+		if (from >= 0 && from != to && fReorderMessage != NULL) {
+			BMessage message(*fReorderMessage);
+			message.AddInt32("from", from);
+			message.AddInt32("to", to);
+			message.AddPointer("source", this);
+			BMessenger target = Messenger().IsValid() ? Messenger()
+				: BMessenger(Window());
+			target.SendMessage(&message);
+		}
+	}
+
+	// A finger across a row reveals its buttons; along the grip it drags the
+	// row; along the index it jumps.
+	bool _Wheel(BMessage* message)
+	{
+		float pixelsX, pixelsY;
+		if (message->FindFloat("be:wheel_pixel_delta_x", &pixelsX) != B_OK
+			|| message->FindFloat("be:wheel_pixel_delta_y", &pixelsY) != B_OK)
+			return false;
+		int32 phase = message->GetInt32("be:wheel_phase",
+			BMobileKit::Detail::kWheelPhaseNone);
+		bool ended = phase == BMobileKit::Detail::kWheelPhaseEnded
+			|| phase == BMobileKit::Detail::kWheelPhaseNone
+			|| message->GetBool("be:wheel_momentum", false);
+		if (phase == BMobileKit::Detail::kWheelPhaseBegan) {
+			BPoint where;
+			uint32 buttons;
+			GetMouse(&where, &buttons, false);
+			fTouchStart = where;
+			fTouchMoved = BPoint(0, 0);
+			fTouchMode = kTouchNone;
+			int32 index = IndexOf(where);
+			TableRow* row = RowAt(index);
+			if (fShowsIndex && _IndexRect().Contains(where)) {
+				fTouchMode = kTouchIndex;
+				fIndexTracking = true;
+			} else if (row != NULL && CanReorder()
+				&& GripRect(ItemFrame(index)).InsetByCopy(-8, -8)
+					.Contains(where)) {
+				fTouchMode = kTouchGrip;
+				_StartDrag(index, where.y);
+			} else if (row != NULL && row->IsTappable() && !fEditing
+				&& fabsf(pixelsX) > fabsf(pixelsY)
+				&& (row->DeleteMessage() != NULL
+					|| row->CountSwipeActions() > 0)) {
+				fTouchMode = kTouchSwipe;
+				fSwipeRow = index;
+			}
+		}
+		switch (fTouchMode) {
+			case kTouchIndex:
+				// the finger moves against the pixel deltas
+				fTouchMoved.y -= pixelsY;
+				_JumpToIndex(fTouchStart.y + fTouchMoved.y);
+				if (ended) {
+					fIndexTracking = false;
+					fTouchMode = kTouchNone;
+					Invalidate(_IndexRect());
+				}
+				return true;
+			case kTouchGrip:
+				fTouchMoved.y -= pixelsY;
+				_DragTo(fTouchStart.y + fTouchMoved.y);
+				if (ended) {
+					_EndDrag();
+					fTouchMode = kTouchNone;
+				}
+				return true;
+			case kTouchSwipe:
+				fTouchMoved.x -= pixelsX;
+				if (ended) {
+					// a swipe either way reveals; the other way hides
+					if (fabsf(fTouchMoved.x) > TargetSize() * 0.8f) {
+						_SetConfirm(fConfirm == fSwipeRow && fTouchMoved.x > 0
+							? -1 : fSwipeRow);
+					}
+					fTouchMode = kTouchNone;
+				}
+				return true;
+			default:
+				return false;
+		}
+	}
+
 	void _SetConfirm(int32 index)
 	{
 		if (fConfirm >= 0)
@@ -3479,17 +5645,82 @@ private:
 		BMessage message(*source);
 		message.AddInt32("index", index);
 		message.AddPointer("source", this);
+		if (TableRow* row = RowAt(index))
+			message.AddBool("checked", row->IsChecked());
 		BMessenger target = Messenger().IsValid() ? Messenger()
 			: BMessenger(Window());
 		target.SendMessage(&message);
 	}
+
+	enum TouchMode { kTouchNone, kTouchIndex, kTouchGrip, kTouchSwipe };
 
 	bool fEditing;
 	int32 fConfirm;
 	int32 fDown;
 	bool fDownOnDelete = false;
 	BString fEmpty;
+	// version 5
+	bool fGrouped = false;
+	bool fShowsIndex = false;
+	bool fIndexTracking = false;
+	bool fMultiple = false;
+	BMessage* fReorderMessage = NULL;
+	RowPart fDownPart = kRowBody;
+	int32 fDownAction = 0;
+	bool fDragging = false;
+	int32 fDragRow = -1;
+	int32 fDragFrom = -1;
+	float fDragStart = 0;
+	float fDragOffset = 0;
+	TouchMode fTouchMode = kTouchNone;
+	BPoint fTouchStart;
+	BPoint fTouchMoved;
+	int32 fSwipeRow = -1;
 };
+
+
+inline void
+TableRow::Update(BView* owner, const BFont* font)
+{
+	BListItem::Update(owner, font);
+	float size = be_plain_font->Size();
+	TableView* table = dynamic_cast<TableView*>(owner);
+	bool grouped = table != NULL && table->IsGrouped();
+	if (fHeader) {
+		SetHeight(ceilf(size * (grouped ? 2.8f : 2.0f)));
+		return;
+	}
+	float minimum = fDetail.IsEmpty() || fStyle != B_ROW_SUBTITLE
+		? fmaxf(TargetSize(), ceilf(size * 3.6f))
+		: fmaxf(TargetSize(), ceilf(size * 4.4f));
+	if (!fWraps) {
+		SetHeight(minimum);
+		return;
+	}
+	// wrapped: as many lines as the text needs at the owner's width
+	float width = owner->Bounds().Width() - size * 4
+		- (table != NULL ? table->GroupInset() * 2 + table->IndexWidth() : 0);
+	if (fIcon != NULL || fGlyph != B_GLYPH_NONE)
+		width -= size * 3;
+	if (fAccessory != B_ROW_NO_ACCESSORY)
+		width -= size * 3;
+	width = fmaxf(size * 6, width);
+	fTextWidth = width;
+	BFont title(fFooter ? be_plain_font : be_bold_font);
+	title.SetSize(ceilf(size * (fFooter ? 0.9f : 1.15f)));
+	BFont detail(be_plain_font);
+	std::vector<BString> titleLines, detailLines;
+	_Wrap(title, fTitle, width, titleLines);
+	_Wrap(detail, fDetail, width, detailLines);
+	font_height titleHeight, detailHeight;
+	title.GetHeight(&titleHeight);
+	detail.GetHeight(&detailHeight);
+	float height = titleLines.size() * ceilf(titleHeight.ascent
+		+ titleHeight.descent + titleHeight.leading)
+		+ detailLines.size() * ceilf(detailHeight.ascent + detailHeight.descent
+			+ detailHeight.leading) + size * 1.4f;
+	SetHeight(fFooter ? ceilf(height) : fmaxf(minimum, ceilf(height)));
+}
 
 
 inline void
@@ -3500,8 +5731,22 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 	float size = be_plain_font->Size();
 	rgb_color background = ui_color(B_LIST_BACKGROUND_COLOR);
 	rgb_color text = ui_color(B_LIST_ITEM_TEXT_COLOR);
+	bool grouped = table != NULL && table->IsGrouped();
+	int32 index = table != NULL ? table->IndexOf(this) : -1;
 	owner->PushState();
 	if (fHeader) {
+		if (grouped) {
+			// a plain caption over the card
+			BFont font(be_bold_font);
+			font.SetSize(ceilf(size * 1.05f));
+			owner->SetFont(&font);
+			owner->SetDrawingMode(B_OP_ALPHA);
+			owner->SetHighColor(BMobileKit::Detail::MakeColor(76, 86, 108));
+			owner->DrawString(fTitle.String(), BPoint(frame.left
+				+ table->GroupInset() + size, frame.bottom - size * 0.6f));
+			owner->PopState();
+			return;
+		}
 		// a strip of brushed metal with the section's name
 		FillGradient(owner, frame, MixColors(skin.barTop, background, 0.3f),
 			MixColors(skin.barBottom, background, 0.45f));
@@ -3517,38 +5762,136 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		owner->PopState();
 		return;
 	}
-	bool selected = IsSelected();
-	if (selected) {
-		FillGradient(owner, frame, skin.fillTop, skin.fillBottom);
-		text = make_color(255, 255, 255);
-	} else {
-		owner->SetHighColor(background);
-		owner->FillRect(frame);
-	}
-	// the separator under the row
-	owner->SetHighColor(MixColors(background, text, 0.16f));
-	owner->StrokeLine(BPoint(frame.left, frame.bottom),
-		BPoint(frame.right, frame.bottom));
-	float left = frame.left + size;
-	bool editing = table != NULL && table->IsEditing() && fDeleteMessage != NULL;
-	int32 index = table != NULL ? table->IndexOf(this) : -1;
-	bool confirming = editing && table->ConfirmingRow() == index;
-	if (editing) {
-		BRect minus = table->MinusRect(frame);
+	if (fFooter) {
+		if (!grouped) {
+			owner->SetHighColor(background);
+			owner->FillRect(frame);
+		}
+		BFont font(be_plain_font);
+		font.SetSize(ceilf(size * 0.9f));
+		owner->SetFont(&font);
 		owner->SetDrawingMode(B_OP_ALPHA);
-		owner->SetHighColor(make_color(150, 20, 20));
+		owner->SetHighColor(grouped ? BMobileKit::Detail::MakeColor(76, 86, 108)
+			: MixColors(background, text, 0.55f));
+		std::vector<BString> lines;
+		float inset = table != NULL ? table->GroupInset() : 0;
+		_Wrap(font, fTitle, frame.Width() - inset * 2 - size * 2, lines);
+		font_height height;
+		font.GetHeight(&height);
+		float y = frame.top + size * 0.5f + height.ascent;
+		for (size_t i = 0; i < lines.size(); i++) {
+			float x = grouped ? floorf((frame.left + frame.right
+				- font.StringWidth(lines[i].String())) / 2)
+				: frame.left + size;
+			owner->DrawString(lines[i].String(), BPoint(x, y));
+			y += ceilf(height.ascent + height.descent + height.leading);
+		}
+		owner->PopState();
+		return;
+	}
+	bool selected = IsSelected();
+	BRect card = frame;
+	float radius = 0;
+	bool first = true, last = true;
+	if (grouped) {
+		float inset = table->GroupInset();
+		card.left += inset;
+		card.right -= inset + table->IndexWidth();
+		table->GetSectionEdges(index, &first, &last);
+		radius = ceilf(size * 0.8f);
+		// the card, rounded at the ends of its section
+		owner->SetHighColor(MixColors(background, text, 0.22f));
+		BRect outline = card;
+		if (first || last) {
+			BRect rounded = outline;
+			if (!first)
+				rounded.top -= radius * 2;
+			if (!last)
+				rounded.bottom += radius * 2;
+			BRegion clip(outline);
+			owner->ConstrainClippingRegion(&clip);
+			owner->FillRoundRect(rounded, radius, radius);
+			owner->SetHighColor(selected ? skin.fillBottom : background);
+			owner->FillRoundRect(rounded.InsetByCopy(1, 1), radius - 1,
+				radius - 1);
+			owner->ConstrainClippingRegion(NULL);
+		} else {
+			owner->FillRect(outline);
+			owner->SetHighColor(selected ? skin.fillBottom : background);
+			owner->FillRect(outline.InsetByCopy(1, 0));
+		}
+		if (selected)
+			text = make_color(255, 255, 255);
+		if (!last) {
+			owner->SetHighColor(MixColors(background, text, 0.16f));
+			owner->StrokeLine(BPoint(card.left + 1, frame.bottom),
+				BPoint(card.right - 1, frame.bottom));
+		}
+	} else {
+		if (selected) {
+			FillGradient(owner, frame, skin.fillTop, skin.fillBottom);
+			text = make_color(255, 255, 255);
+		} else {
+			owner->SetHighColor(background);
+			owner->FillRect(frame);
+		}
+		// the separator under the row
+		owner->SetHighColor(MixColors(background, text, 0.16f));
+		owner->StrokeLine(BPoint(frame.left, frame.bottom),
+			BPoint(frame.right, frame.bottom));
+	}
+	frame = card;
+	float left = frame.left + size;
+	bool editing = table != NULL && table->IsEditing();
+	bool multiple = editing && table->IsMultipleSelectionEditing();
+	bool deletable = editing && !multiple && fDeleteMessage != NULL;
+	bool insertable = editing && !multiple && fInsertMessage != NULL;
+	bool confirming = table != NULL && table->ConfirmingRow() == index;
+	if (multiple) {
+		// an empty circle, or a red one with a check
+		BRect circle = table->MinusRect(frame.OffsetByCopy(-table->GroupInset()
+			+ (grouped ? table->GroupInset() : 0), 0));
+		circle.OffsetTo(frame.left + size * 0.8f, circle.top);
+		owner->SetDrawingMode(B_OP_ALPHA);
+		if (fChecked) {
+			owner->SetHighColor(make_color(150, 20, 20));
+			owner->FillEllipse(circle);
+			FillGradient(owner, circle.InsetByCopy(1, 1),
+				make_color(240, 92, 86), make_color(204, 30, 26),
+				circle.Width() / 2);
+			DrawGlyph(owner, B_GLYPH_CHECK, circle.InsetByCopy(
+				circle.Width() * 0.22f, circle.Width() * 0.22f),
+				make_color(255, 255, 255));
+		} else {
+			owner->SetHighColor(MixColors(background, text, 0.35f));
+			owner->StrokeEllipse(circle);
+		}
+		left = circle.right + size * 0.8f;
+	} else if (deletable || insertable) {
+		BRect minus = table->MinusRect(frame.OffsetByCopy(grouped
+			? -table->GroupInset() : 0, 0));
+		owner->SetDrawingMode(B_OP_ALPHA);
+		rgb_color dark = insertable ? make_color(20, 110, 30)
+			: make_color(150, 20, 20);
+		rgb_color top = insertable ? make_color(110, 210, 100)
+			: make_color(240, 92, 86);
+		rgb_color bottom = insertable ? make_color(40, 150, 40)
+			: make_color(204, 30, 26);
+		owner->SetHighColor(dark);
 		owner->FillEllipse(minus);
-		FillGradient(owner, minus.InsetByCopy(1, 1), make_color(240, 92, 86),
-			make_color(204, 30, 26), minus.Width() / 2);
+		FillGradient(owner, minus.InsetByCopy(1, 1), top, bottom,
+			minus.Width() / 2);
 		owner->SetHighColor(255, 255, 255);
 		owner->SetPenSize(fmaxf(2.0f, roundf(minus.Height() / 7)));
-		if (confirming) {
-			// the minus turns upright while the Delete button shows
+		if (confirming || insertable) {
+			// the minus turns upright while the Delete button shows; a
+			// plus has both
 			owner->StrokeLine(BPoint((minus.left + minus.right) / 2,
 				minus.top + minus.Height() * 0.26f),
 				BPoint((minus.left + minus.right) / 2,
 					minus.bottom - minus.Height() * 0.26f));
-		} else {
+		}
+		if (!confirming || insertable) {
 			owner->StrokeLine(BPoint(minus.left + minus.Width() * 0.26f,
 				(minus.top + minus.bottom) / 2),
 				BPoint(minus.right - minus.Width() * 0.26f,
@@ -3579,53 +5922,81 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		left = box.right + size * 0.8f;
 	}
 	float right = frame.right - size;
+	if (!grouped && table != NULL)
+		right -= table->IndexWidth();
 	if (confirming) {
-		BRect button = table->DeleteButtonRect(frame);
-		DrawPlate(owner, button, ceilf(button.Height() / 6),
-			make_color(236, 84, 78), make_color(190, 24, 20));
-		BFont bold(be_bold_font);
-		owner->SetFont(&bold);
-		DrawCentered(owner, "Delete", button, make_color(255, 255, 255),
-			make_color(0, 0, 0, 110));
-		right = button.left - size * 0.5f;
+		BRect full = table->ItemFrame(index);
+		BRect button = table->DeleteButtonRect(full);
+		if (grouped)
+			button.OffsetBy(-table->GroupInset() - table->IndexWidth(), 0);
+		if (fDeleteMessage != NULL) {
+			DrawPlate(owner, button, ceilf(button.Height() / 6),
+				make_color(236, 84, 78), make_color(190, 24, 20));
+			BFont bold(be_bold_font);
+			owner->SetFont(&bold);
+			DrawCentered(owner, DeleteLabel(), button,
+				make_color(255, 255, 255), make_color(0, 0, 0, 110));
+			right = button.left - size * 0.5f;
+		} else
+			right = button.right;
+		for (int32 i = 0; i < (int32)fSwipeActions.size(); i++) {
+			BRect action = table->SwipeActionRect(full, this, i);
+			if (grouped)
+				action.OffsetBy(-table->GroupInset() - table->IndexWidth(), 0);
+			rgb_color color = fSwipeActions[i].color;
+			DrawPlate(owner, action, ceilf(action.Height() / 6),
+				MixColors(color, make_color(255, 255, 255), 0.25f), color);
+			BFont bold(be_bold_font);
+			owner->SetFont(&bold);
+			DrawCentered(owner, fSwipeActions[i].label.String(), action,
+				make_color(255, 255, 255), make_color(0, 0, 0, 110));
+			right = action.left - size * 0.5f;
+		}
+	} else if (editing && table->CanReorder() && !multiple) {
+		// the grip: three lines
+		BRect grip = table->GripRect(table->ItemFrame(index));
+		if (grouped)
+			grip.OffsetBy(0, 0);
+		owner->SetHighColor(MixColors(background, text, 0.45f));
+		for (int i = 0; i < 3; i++) {
+			float y = floorf(grip.top + grip.Height() * (0.3f + i * 0.2f));
+			owner->FillRect(BRect(grip.left, y, grip.right,
+				y + fmaxf(1.0f, roundf(size * 0.12f)) - 1));
+		}
+		right = grip.left - size * 0.6f;
 	} else if (fAccessory == B_ROW_SWITCH) {
-		// the switch of iOS 5: a blue ON or a grey OFF with a round knob
-		float height = ceilf(size * 2.2f);
-		float width = ceilf(height * 2.4f);
+		float height = BMobileKit::Detail::SwitchHeight();
+		float width = BMobileKit::Detail::SwitchWidth();
 		BRect track(right - width, floorf((frame.top + frame.bottom - height)
 			/ 2), right, floorf((frame.top + frame.bottom - height) / 2)
 				+ height);
-		float radius = height / 2;
-		owner->SetDrawingMode(B_OP_ALPHA);
-		owner->SetHighColor(make_color(0, 0, 0, 70));
-		owner->FillRoundRect(track.OffsetByCopy(0, 1), radius, radius);
-		owner->SetHighColor(make_color(120, 122, 128));
-		owner->FillRoundRect(track, radius, radius);
-		BRect inside = track.InsetByCopy(1, 1);
-		if (fSwitch) {
-			FillGradient(owner, inside, make_color(40, 104, 214),
-				make_color(92, 156, 246), radius - 1);
-		} else {
-			FillGradient(owner, inside, make_color(214, 215, 218),
-				make_color(250, 250, 251), radius - 1);
-		}
-		BFont bold(be_bold_font);
-		bold.SetSize(ceilf(size * 0.95f));
-		owner->SetFont(&bold);
-		BRect knob(0, 0, height - 1, height - 1);
-		knob.OffsetTo(fSwitch ? track.right - height + 1 : track.left,
-			track.top);
-		BRect label = fSwitch ? BRect(track.left, track.top, knob.left,
-			track.bottom) : BRect(knob.right, track.top, track.right,
-				track.bottom);
-		DrawCentered(owner, fSwitch ? "ON" : "OFF", label,
-			fSwitch ? make_color(255, 255, 255) : make_color(110, 112, 118),
-			fSwitch ? make_color(0, 0, 0, 80) : make_color(255, 255, 255, 160));
-		owner->SetHighColor(make_color(110, 112, 118));
-		owner->FillEllipse(knob);
-		FillGradient(owner, knob.InsetByCopy(1, 1), make_color(255, 255, 255),
-			make_color(206, 207, 212), radius - 1);
+		rgb_color top = BMobileKit::Detail::MakeColor(40, 104, 214);
+		rgb_color bottom = BMobileKit::Detail::MakeColor(92, 156, 246);
+		BMobileKit::Detail::TintColors(top, bottom);
+		BMobileKit::Detail::DrawSwitch(owner, track, fSwitch ? 1 : 0, true,
+			BMobileKit::Detail::KitString("ON"), BMobileKit::Detail::KitString("OFF"), top, bottom);
 		right = track.left - size * 0.6f;
+	} else if (fAccessory == B_ROW_DETAIL_BUTTON) {
+		BRect button = table != NULL
+			? table->DetailButtonRect(table->ItemFrame(index))
+			: BRect(right - size * 1.9f, frame.top, right, frame.bottom);
+		if (grouped)
+			button.OffsetBy(-table->GroupInset() + table->IndexWidth(), 0);
+		owner->SetDrawingMode(B_OP_ALPHA);
+		owner->SetHighColor(255, 255, 255);
+		owner->FillEllipse(button);
+		rgb_color top = BMobileKit::Detail::MakeColor(90, 150, 236);
+		rgb_color bottom = BMobileKit::Detail::MakeColor(30, 96, 206);
+		BMobileKit::Detail::TintColors(top, bottom);
+		FillGradient(owner, button.InsetByCopy(2, 2), top, bottom,
+			button.Width() / 2 - 2);
+		float glyph = button.Width() * 0.42f;
+		BPoint center((button.left + button.right) / 2,
+			(button.top + button.bottom) / 2);
+		DrawGlyph(owner, B_GLYPH_CHEVRON, BRect(center.x - glyph / 2,
+			center.y - glyph / 2, center.x + glyph / 2, center.y + glyph / 2),
+			make_color(255, 255, 255));
+		right = button.left - size * 0.6f;
 	} else if (fAccessory == B_ROW_CHEVRON || fAccessory == B_ROW_CHECK) {
 		float glyph = ceilf(size * (fAccessory == B_ROW_CHEVRON ? 1.1f : 1.4f));
 		BRect accessory(right - glyph, floorf((frame.top + frame.bottom
@@ -3639,6 +6010,25 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 			: B_GLYPH_CHECK, accessory, color);
 		right = accessory.left - size * 0.6f;
 	}
+	if (!fBadge.IsEmpty() && !confirming) {
+		// a grey pill with the count
+		BFont bold(be_bold_font);
+		bold.SetSize(ceilf(size * 0.9f));
+		float height = ceilf(size * 1.5f);
+		float width = fmaxf(height * 1.4f, bold.StringWidth(fBadge.String())
+			+ size * 1.2f);
+		BRect pill(right - width, floorf((frame.top + frame.bottom - height)
+			/ 2), right, floorf((frame.top + frame.bottom - height) / 2)
+				+ height);
+		owner->SetDrawingMode(B_OP_ALPHA);
+		owner->SetHighColor(selected ? make_color(255, 255, 255)
+			: BMobileKit::Detail::MakeColor(140, 152, 176));
+		owner->FillRoundRect(pill, height / 2, height / 2);
+		owner->SetFont(&bold);
+		DrawCentered(owner, fBadge.String(), pill, selected ? skin.fillBottom
+			: make_color(255, 255, 255), BMobileKit::Detail::MakeColor(0, 0, 0, 0));
+		right = pill.left - size * 0.6f;
+	}
 	BFont title(be_bold_font);
 	title.SetSize(ceilf(size * 1.15f));
 	BFont detail(be_plain_font);
@@ -3646,37 +6036,96 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 	title.GetHeight(&titleHeight);
 	detail.GetHeight(&detailHeight);
 	float width = fmaxf(0.0f, right - left);
-	BString shownTitle(fTitle), shownDetail(fDetail);
-	title.TruncateString(&shownTitle, B_TRUNCATE_END, width);
+	owner->SetDrawingMode(B_OP_ALPHA);
 	if (fDestructive) {
-		owner->SetDrawingMode(B_OP_ALPHA);
+		BString shownTitle(fTitle);
+		title.TruncateString(&shownTitle, B_TRUNCATE_END, width);
 		owner->SetFont(&title);
 		owner->SetHighColor(selected ? text : make_color(204, 34, 30));
-		font_height height;
-		title.GetHeight(&height);
 		float textWidth = title.StringWidth(shownTitle.String());
 		owner->DrawString(shownTitle.String(), BPoint(floorf((frame.left
 			+ frame.right - textWidth) / 2), floorf((frame.top + frame.bottom
-				+ height.ascent - height.descent) / 2)));
+				+ titleHeight.ascent - titleHeight.descent) / 2)));
 		owner->PopState();
 		return;
 	}
-	detail.TruncateString(&shownDetail, B_TRUNCATE_MIDDLE, width);
-	float block = titleHeight.ascent + titleHeight.descent;
-	if (!fDetail.IsEmpty())
-		block += detailHeight.ascent + detailHeight.descent + size * 0.2f;
+	rgb_color secondary = selected ? text : MixColors(background, text, 0.6f);
+	float middle = floorf((frame.top + frame.bottom + titleHeight.ascent
+		- titleHeight.descent) / 2);
+	if (fStyle == B_ROW_VALUE && !fWraps) {
+		// the title on the left, the value on the right
+		BString value(fDetail);
+		BFont plain(be_plain_font);
+		plain.SetSize(title.Size());
+		plain.TruncateString(&value, B_TRUNCATE_MIDDLE, width * 0.55f);
+		float valueWidth = plain.StringWidth(value.String());
+		BString shownTitle(fTitle);
+		title.TruncateString(&shownTitle, B_TRUNCATE_END,
+			width - valueWidth - size);
+		owner->SetFont(&title);
+		owner->SetHighColor(text);
+		owner->DrawString(shownTitle.String(), BPoint(left, middle));
+		owner->SetFont(&plain);
+		owner->SetHighColor(selected ? text : BMobileKit::Detail::MakeColor(56, 84, 135));
+		owner->DrawString(value.String(), BPoint(right - valueWidth, middle));
+		owner->PopState();
+		return;
+	}
+	if (fStyle == B_ROW_LABEL_VALUE && !fWraps) {
+		// a small blue label in a fixed column, then the value
+		BFont label(be_bold_font);
+		label.SetSize(ceilf(size * 0.9f));
+		float column = fminf(size * 6.5f, width * 0.35f);
+		BString shownLabel(fTitle);
+		label.TruncateString(&shownLabel, B_TRUNCATE_END, column - size * 0.6f);
+		owner->SetFont(&label);
+		owner->SetHighColor(selected ? text : BMobileKit::Detail::MakeColor(56, 84, 135));
+		owner->DrawString(shownLabel.String(), BPoint(left + column
+			- size * 0.6f - label.StringWidth(shownLabel.String()), middle));
+		BString value(fDetail);
+		title.TruncateString(&value, B_TRUNCATE_END, width - column);
+		owner->SetFont(&title);
+		owner->SetHighColor(text);
+		owner->DrawString(value.String(), BPoint(left + column, middle));
+		owner->PopState();
+		return;
+	}
+	std::vector<BString> titleLines, detailLines;
+	if (fWraps) {
+		_Wrap(title, fTitle, width, titleLines);
+		_Wrap(detail, fDetail, width, detailLines);
+	} else {
+		BString shownTitle(fTitle), shownDetail(fDetail);
+		title.TruncateString(&shownTitle, B_TRUNCATE_END, width);
+		detail.TruncateString(&shownDetail, B_TRUNCATE_MIDDLE, width);
+		titleLines.push_back(shownTitle);
+		if (!fDetail.IsEmpty())
+			detailLines.push_back(shownDetail);
+	}
+	float titleLine = ceilf(titleHeight.ascent + titleHeight.descent
+		+ (fWraps ? titleHeight.leading : 0));
+	float detailLine = ceilf(detailHeight.ascent + detailHeight.descent
+		+ (fWraps ? detailHeight.leading : 0));
+	float block = titleLines.size() * titleLine + detailLines.size()
+		* detailLine + (detailLines.empty() ? 0 : size * 0.2f);
 	float baseline = floorf((frame.top + frame.bottom - block) / 2
 		+ titleHeight.ascent);
-	owner->SetDrawingMode(B_OP_ALPHA);
 	owner->SetLowColor(selected ? skin.fillTop : background);
 	owner->SetFont(&title);
 	owner->SetHighColor(text);
-	owner->DrawString(shownTitle.String(), BPoint(left, baseline));
-	if (!fDetail.IsEmpty()) {
+	for (size_t i = 0; i < titleLines.size(); i++) {
+		owner->DrawString(titleLines[i].String(), BPoint(left, baseline));
+		baseline += titleLine;
+	}
+	if (!detailLines.empty()) {
 		owner->SetFont(&detail);
-		owner->SetHighColor(selected ? text : MixColors(background, text, 0.6f));
-		owner->DrawString(shownDetail.String(), BPoint(left, baseline
-			+ titleHeight.descent + size * 0.2f + detailHeight.ascent));
+		owner->SetHighColor(secondary);
+		baseline += -titleLine + titleHeight.descent + size * 0.2f
+			+ detailHeight.ascent;
+		for (size_t i = 0; i < detailLines.size(); i++) {
+			owner->DrawString(detailLines[i].String(), BPoint(left, baseline));
+			baseline += detailLine;
+		}
 	}
 	owner->PopState();
 }
@@ -4542,9 +6991,12 @@ private:
 
 // #pragma mark - ActionSheet
 
+inline bool IsCompactWidth(float width);
+
 enum ActionStyle {
 	B_ACTION_DEFAULT,
-	B_ACTION_DESTRUCTIVE	// red, for an action that removes something
+	B_ACTION_DESTRUCTIVE,	// red, for an action that removes something
+	B_ACTION_CANCEL			// dark: puts the sheet or alert away (version 5)
 };
 
 
@@ -4552,7 +7004,9 @@ enum ActionStyle {
 // after the share sheets of early iPhones: an optional row of activities
 // (large glyph buttons with a caption), then a column of glossy buttons, then
 // Cancel. Each choice carries its original BMessage (including IDs or refs),
-// sent to the owner. Escape, Cancel or a tap above the sheet dismisses it.
+// sent to the owner. Escape or Cancel dismisses it (the sheet is modal: the
+// owner takes no taps while it is up); a panel from OpenFrom(), which has
+// no Cancel, goes with a tap outside it.
 // A long sheet scrolls. It stays on the bottom edge of its owner when the
 // owner's frame changes (the shell's keyboard going, the screen turning).
 class ActionSheet : public BWindow {
@@ -4579,6 +7033,18 @@ public:
 		fSheet->Add(label, action, B_GLYPH_NONE, style, false);
 	}
 
+	// Where the choices go (version 5); the owner by default.
+	void SetTarget(const BMessenger& target) { fTarget = target; }
+
+	// A button with a check mark when checked (version 5): the current
+	// sort order, the chosen account.
+	void AddCheckedAction(const char* label, const BMessage& action,
+		bool checked)
+	{
+		fSheet->Add(label, action, B_GLYPH_NONE, B_ACTION_DEFAULT, false,
+			checked ? 1 : 0);
+	}
+
 	// A button with a glyph in the row of activities above the column.
 	void AddActivity(const char* label, Glyph glyph, const BMessage& action)
 	{
@@ -4588,6 +7054,58 @@ public:
 	virtual ~ActionSheet()
 	{
 		delete fFollow;
+	}
+
+	// Opens from a view (version 5): on a wide screen (a tablet) the sheet
+	// is a small panel beside the view, without Cancel, as on the iPad; on
+	// a phone the same as Open().
+	void OpenFrom(BView* anchor)
+	{
+		BRect rect;
+		if (anchor != NULL && anchor->LockLooper()) {
+			rect = anchor->ConvertToScreen(anchor->Bounds());
+			anchor->UnlockLooper();
+		}
+		OpenFrom(rect);
+	}
+
+	void OpenFrom(BRect anchor)
+	{
+		bool compact = IsCompactWidth(fArea.Width() + 1);
+		if (!anchor.IsValid() || compact) {
+			Open();
+			return;
+		}
+		fPanel = true;
+		fSheet->SetPanel(true);
+		// a modal window keeps every tap from its owner, and app_server
+		// does not tell it of them: floating, a tap on the owner activates
+		// the owner and the panel goes (WindowActivated())
+		if (Feel() == B_MODAL_SUBSET_WINDOW_FEEL)
+			SetFeel(B_FLOATING_SUBSET_WINDOW_FEEL);
+		else if (Feel() == B_MODAL_APP_WINDOW_FEEL)
+			SetFeel(B_FLOATING_APP_WINDOW_FEEL);
+		float width = fminf(fArea.Width() + 1, ceilf(TargetSize() * 8));
+		float content = fSheet->ContentHeight(width);
+		float height = fminf(fArea.Height() * 0.85f, content);
+		// under the anchor if there is room, else over it
+		float left = fminf(fmaxf(fArea.left, (anchor.left + anchor.right
+			- width) / 2), fArea.right - width + 1);
+		float top = anchor.bottom + 4;
+		if (top + height > fArea.bottom && anchor.top - height - 4
+				>= fArea.top)
+			top = anchor.top - height - 4;
+		top = fmaxf(fArea.top, fminf(top, fArea.bottom - height + 1));
+		if (!anchor.Intersects(fArea)) {
+			// the anchor was scrolled out of the window: in the middle
+			left = roundf((fArea.left + fArea.right - width) / 2);
+			top = roundf((fArea.top + fArea.bottom - height) / 2);
+		}
+		ResizeTo(width - 1, height - 1);
+		fSheet->ResizeTo(width - 1, height - 1);
+		MoveTo(left, top);
+		fSheet->MakeFocus(true);
+		Show();
 	}
 
 	void Open()
@@ -4625,7 +7143,8 @@ public:
 		}
 		const BMessage* action = fSheet->ActionAt(message->GetInt32("index", -1));
 		if (action != NULL) {
-			fOwner.SendMessage(const_cast<BMessage*>(action));
+			BMessenger target = fTarget.IsValid() ? fTarget : fOwner;
+			target.SendMessage(const_cast<BMessage*>(action));
 			PostMessage(B_QUIT_REQUESTED);
 		}
 	}
@@ -4647,6 +7166,7 @@ private:
 		Glyph glyph;
 		ActionStyle style;
 		bool activity;
+		int32 checked;		// -1 none, 0 unchecked, 1 checked
 	};
 
 	class Sheet : public BView {
@@ -4665,7 +7185,7 @@ private:
 		}
 
 		void Add(const char* label, const BMessage& action, Glyph glyph,
-			ActionStyle style, bool activity)
+			ActionStyle style, bool activity, int32 checked = -1)
 		{
 			Choice choice;
 			choice.label = label;
@@ -4673,8 +7193,12 @@ private:
 			choice.glyph = glyph;
 			choice.style = style;
 			choice.activity = activity;
+			choice.checked = checked;
 			fChoices.push_back(choice);
 		}
+
+		// A panel beside a view: rounded, no Cancel.
+		void SetPanel(bool panel) { fPanel = panel; }
 
 		const BMessage* ActionAt(int32 index) const
 		{
@@ -4832,6 +7356,11 @@ private:
 				fRects[i] = BRect(margin, y, width - margin - 1, y + button - 1);
 				y += button + spacing;
 			}
+			if (fPanel) {
+				// no Cancel: a tap outside puts the panel away
+				fContent = y;
+				return;
+			}
 			y += spacing;
 			// Cancel, set apart
 			fRects[fChoices.size()] = BRect(margin, y, width - margin - 1,
@@ -4887,6 +7416,8 @@ private:
 		{
 			bool cancel = index == fChoices.size();
 			BRect rect = fRects[index];
+			if (!rect.IsValid())
+				return;
 			bool pressed = (int32)index == fPressed;
 			bool focused = (int32)index == fFocus && IsFocus();
 			float size = be_plain_font->Size();
@@ -4898,6 +7429,11 @@ private:
 				text = Detail::MakeColor(255, 255, 255);
 				emboss = Detail::MakeColor(0, 0, 0, 120);
 			} else if (cancel) {
+				top = Detail::MakeColor(86, 90, 100);
+				bottom = Detail::MakeColor(34, 36, 42);
+				text = Detail::MakeColor(255, 255, 255);
+				emboss = Detail::MakeColor(0, 0, 0, 160);
+			} else if (choice->style == B_ACTION_CANCEL) {
 				top = Detail::MakeColor(86, 90, 100);
 				bottom = Detail::MakeColor(34, 36, 42);
 				text = Detail::MakeColor(255, 255, 255);
@@ -4954,8 +7490,19 @@ private:
 				return;
 			}
 			SetFont(&font);
-			DrawCentered(this, cancel ? "Cancel" : choice->label.String(),
-				rect.InsetByCopy(size, 0), text, emboss);
+			if (choice != NULL && choice->checked == 1) {
+				float glyph = floorf(rect.Height() * 0.42f);
+				BRect box(rect.left + size, floorf((rect.top + rect.bottom
+					- glyph) / 2), rect.left + size + glyph,
+					floorf((rect.top + rect.bottom + glyph) / 2));
+				DrawGlyph(this, B_GLYPH_CHECK, box, pressed ? text
+					: Detail::MakeColor(30, 92, 210));
+			}
+			float inset = choice != NULL && choice->checked >= 0
+				? size * 2.6f : size;
+			DrawCentered(this, cancel ? Detail::KitString("Cancel")
+				: choice->label.String(), rect.InsetByCopy(inset, 0), text,
+				emboss);
 		}
 
 		BString fTitle;
@@ -4967,6 +7514,7 @@ private:
 		int32 fPressed;
 		int32 fFocus;
 		float fScroll;
+		bool fPanel = false;
 	};
 
 	void _Place()
@@ -4984,6 +7532,8 @@ private:
 	BRect fArea;
 	Sheet* fSheet;
 	bool fShown = false;
+	bool fPanel = false;
+	BMessenger fTarget;
 	BMessageRunner* fFollow = NULL;
 };
 
@@ -5085,6 +7635,9134 @@ ShowToast(BWindow* owner, const char* text, Glyph glyph = B_GLYPH_CHECK)
 		(new Toast(owner, text, glyph))->Go();
 }
 
+
+// #pragma mark - Switch (version 5)
+
+
+
+// An ON/OFF switch (UISwitch). A tap flips it, a finger or the mouse can
+// drag the knob across, and the message goes with "be:value" (0 or 1) when
+// it changes. SetValue() changes it without sending the message. Works in a
+// bar, a form row or anywhere else.
+class Switch : public BControl {
+public:
+	virtual void AttachedToWindow()
+	{
+		BControl::AttachedToWindow();
+		Detail::AttachAccessible(this);
+	}
+
+	Switch(const char* name, BMessage* message, bool on = false)
+		:
+		BControl(name, NULL, message, B_WILL_DRAW | B_NAVIGABLE
+			| B_FULL_UPDATE_ON_RESIZE),
+		fPosition(on ? 1 : 0),
+		fTracking(false),
+		fDragged(false)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+		SetValueNoUpdate(on ? B_CONTROL_ON : B_CONTROL_OFF);
+	}
+
+	// The words on the track; NULL or "" for none (iOS later showed I and
+	// O). By default the system's "ON" and "OFF".
+	void SetLabels(const char* on, const char* off)
+	{
+		fOnLabel = on != NULL ? on : "";
+		fOffLabel = off != NULL ? off : "";
+		fCustomLabels = true;
+		Invalidate();
+	}
+
+	virtual void SetValue(int32 value)
+	{
+		value = value != B_CONTROL_OFF ? B_CONTROL_ON : B_CONTROL_OFF;
+		if (value == Value())
+			return;
+		BControl::SetValue(value);
+		if (Window() != NULL && !fTracking)
+			_Animate(value == B_CONTROL_ON ? 1 : 0);
+		else
+			fPosition = value == B_CONTROL_ON ? 1 : 0;
+	}
+
+	bool IsOn() const { return Value() == B_CONTROL_ON; }
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(Detail::SwitchWidth() + 4, TargetSize()));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(), MinSize());
+	}
+
+	virtual BSize PreferredSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitPreferredSize(), MinSize());
+	}
+
+	virtual void Draw(BRect update)
+	{
+		FillBarBehind(this, update);
+		BRect track = _Track();
+		rgb_color top = Detail::MakeColor(40, 104, 214);
+		rgb_color bottom = Detail::MakeColor(92, 156, 246);
+		Detail::TintColors(top, bottom);
+		Detail::DrawSwitch(this, track, fPosition, IsEnabled(),
+			fCustomLabels ? fOnLabel.String() : Detail::KitString("ON"),
+			fCustomLabels ? fOffLabel.String() : Detail::KitString("OFF"),
+			top, bottom);
+		if (IsFocus() && Window() != NULL && Window()->IsActive()) {
+			SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
+			float radius = (track.Height() + 1) / 2 + 2;
+			StrokeRoundRect(track.InsetByCopy(-2, -2), radius, radius);
+		}
+	}
+
+	virtual void MouseDown(BPoint where)
+	{
+		if (!IsEnabled())
+			return;
+		fTracking = true;
+		fDragged = false;
+		fGrab = where;
+		fGrabPosition = fPosition;
+		fTicker.Stop();
+		SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS
+			| B_NO_POINTER_HISTORY);
+	}
+
+	virtual void MouseMoved(BPoint where, uint32 transit, const BMessage* drag)
+	{
+		if (!fTracking)
+			return;
+		if (fabsf(where.x - fGrab.x) > 4)
+			fDragged = true;
+		if (fDragged)
+			_SetPosition(fGrabPosition + (where.x - fGrab.x) / _Travel());
+	}
+
+	virtual void MouseUp(BPoint where)
+	{
+		if (!fTracking)
+			return;
+		fTracking = false;
+		bool on = fDragged ? fPosition >= 0.5f : !IsOn();
+		_Settle(on);
+	}
+
+	virtual void KeyDown(const char* bytes, int32 numBytes)
+	{
+		if (numBytes == 1 && (bytes[0] == B_SPACE || bytes[0] == B_ENTER)) {
+			_Settle(!IsOn());
+			return;
+		}
+		if (numBytes == 1 && (bytes[0] == B_LEFT_ARROW
+				|| bytes[0] == B_RIGHT_ARROW)) {
+			_Settle(bytes[0] == B_RIGHT_ARROW);
+			return;
+		}
+		BControl::KeyDown(bytes, numBytes);
+	}
+
+	// A finger dragged across the switch arrives as touch scrolling.
+	virtual void MessageReceived(BMessage* message)
+	{
+		float pixelsX, pixelsY;
+		if (message->what == B_MOUSE_WHEEL_CHANGED && IsEnabled()
+			&& message->FindFloat("be:wheel_pixel_delta_x", &pixelsX) == B_OK
+			&& message->FindFloat("be:wheel_pixel_delta_y", &pixelsY) == B_OK) {
+			int32 phase = message->GetInt32("be:wheel_phase",
+				Detail::kWheelPhaseNone);
+			if (!fTracking) {
+				fTracking = true;
+				fGrabPosition = fPosition;
+				fTicker.Stop();
+			}
+			if (!message->GetBool("be:wheel_momentum", false))
+				_SetPosition(fPosition - pixelsX / _Travel());
+			if (phase == Detail::kWheelPhaseEnded
+				|| phase == Detail::kWheelPhaseNone
+				|| message->GetBool("be:wheel_momentum", false)) {
+				fTracking = false;
+				_Settle(fPosition >= 0.5f);
+			}
+			return;
+		}
+		if (message->what == 'mVsw') {
+			bigtime_t now = system_time();
+			float t = (now - fAnimationStart) / 150000.0f;
+			fPosition = fAnimationFrom + (fAnimationTo - fAnimationFrom)
+				* Detail::EaseOut(t);
+			if (t >= 1) {
+				fPosition = fAnimationTo;
+				fTicker.Stop();
+			}
+			Invalidate();
+			return;
+		}
+		BControl::MessageReceived(message);
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		fTicker.Stop();
+		fPosition = IsOn() ? 1 : 0;
+		BControl::DetachedFromWindow();
+	}
+
+private:
+	BRect _Track() const
+	{
+		BRect bounds = Bounds();
+		float height = Detail::SwitchHeight();
+		float width = Detail::SwitchWidth();
+		float left = floorf((bounds.left + bounds.right - width) / 2);
+		float top = floorf((bounds.top + bounds.bottom - height) / 2);
+		return BRect(left, top, left + width - 1, top + height - 1);
+	}
+
+	float _Travel() const
+	{
+		return fmaxf(1.0f, Detail::SwitchWidth() - Detail::SwitchHeight());
+	}
+
+	void _SetPosition(float position)
+	{
+		position = fmaxf(0.0f, fminf(1.0f, position));
+		if (position != fPosition) {
+			fPosition = position;
+			Invalidate();
+		}
+	}
+
+	void _Settle(bool on)
+	{
+		int32 value = on ? B_CONTROL_ON : B_CONTROL_OFF;
+		bool changed = value != Value();
+		BControl::SetValue(value);
+		_Animate(on ? 1 : 0);
+		if (changed)
+			Invoke();
+	}
+
+	void _Animate(float to)
+	{
+		if (Window() == NULL) {
+			fPosition = to;
+			return;
+		}
+		fAnimationFrom = fPosition;
+		fAnimationTo = to;
+		fAnimationStart = system_time();
+		fTicker.Start(this, 'mVsw');
+	}
+
+	float fPosition;
+	bool fTracking;
+	bool fDragged;
+	BPoint fGrab;
+	float fGrabPosition = 0;
+	float fAnimationFrom = 0;
+	float fAnimationTo = 0;
+	bigtime_t fAnimationStart = 0;
+	Detail::Ticker fTicker;
+	BString fOnLabel, fOffLabel;
+	bool fCustomLabels = false;
+};
+
+
+// #pragma mark - TouchSlider (version 5)
+
+namespace Detail {
+
+// The groove, its filled part and the glossy knob of the kit's sliders.
+inline void
+DrawLevel(BView* view, BRect track, float fraction, bool enabled,
+	bool focused)
+{
+	const Skin& skin = CurrentSkin();
+	float middle = floorf((track.top + track.bottom) / 2);
+	float thickness = fmaxf(5.0f, roundf(be_plain_font->Size() * 0.5f));
+	BRect groove(track.left, middle - thickness / 2, track.right,
+		middle + thickness / 2);
+	fraction = fmaxf(0.0f, fminf(1.0f, fraction));
+	float x = roundf(track.left + fraction * track.Width());
+	BRect face = DrawPlate(view, groove, thickness / 2, skin.trackTop,
+		skin.trackBottom);
+	if (x > face.left) {
+		view->PushState();
+		BRegion clip(BRect(face.left, face.top, x, face.bottom));
+		view->ConstrainClippingRegion(&clip);
+		rgb_color top = skin.fillTop, bottom = skin.fillBottom;
+		TintColors(top, bottom);
+		FillGradient(view, face, top, bottom, face.Height() / 2);
+		view->PopState();
+	}
+	float knob = floorf(ControlHeight() * 0.36f);
+	BRect circle(x - knob, middle - knob, x + knob, middle + knob);
+	view->PushState();
+	view->SetDrawingMode(B_OP_ALPHA);
+	view->SetHighColor(0, 0, 0, 70);
+	view->FillEllipse(circle.OffsetByCopy(0, 1.5f));
+	view->PopState();
+	view->SetHighColor(skin.knobBorder);
+	view->FillEllipse(circle);
+	BGradientLinear gradient(circle.LeftTop(), circle.LeftBottom());
+	gradient.AddColor(skin.knobTop, 0);
+	gradient.AddColor(skin.knobBottom, 255);
+	view->FillEllipse(circle.InsetByCopy(1, 1), gradient);
+	if (!enabled) {
+		view->PushState();
+		view->SetDrawingMode(B_OP_ALPHA);
+		rgb_color panel = ui_color(B_PANEL_BACKGROUND_COLOR);
+		panel.alpha = 120;
+		view->SetHighColor(panel);
+		view->FillRect(BRect(track.left - knob - 1, circle.top - 1,
+			track.right + knob + 1, circle.bottom + 2));
+		view->PopState();
+	}
+	if (focused) {
+		view->SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
+		view->StrokeEllipse(circle.InsetByCopy(-1, -1));
+	}
+}
+
+} // namespace Detail
+
+
+// A slider for any range (UISlider): the knob follows a finger (touch
+// scrolling) or the mouse, the modification message goes while it moves and
+// the control's message when it is let go, both with "be:value". Optional
+// glyphs or words at the ends, and a step to round to.
+class TouchSlider : public BControl {
+public:
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		BControl::DetachedFromWindow();
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BControl::AttachedToWindow();
+		Detail::AttachAccessible(this);
+	}
+
+	TouchSlider(const char* name, BMessage* message, int32 minimum = 0,
+		int32 maximum = 100, int32 value = 0)
+		:
+		BControl(name, NULL, message, B_WILL_DRAW | B_NAVIGABLE
+			| B_FULL_UPDATE_ON_RESIZE),
+		fMinimum(minimum),
+		fMaximum(std::max(minimum + 1, maximum)),
+		fStep(1),
+		fModification(NULL),
+		fMinGlyph(B_GLYPH_NONE),
+		fMaxGlyph(B_GLYPH_NONE),
+		fTracking(false),
+		fDragValue(0)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+		SetValueNoUpdate(std::max(fMinimum, std::min(fMaximum, value)));
+	}
+
+	virtual ~TouchSlider()
+	{
+		delete fModification;
+	}
+
+	void SetModificationMessage(BMessage* message)
+	{
+		delete fModification;
+		fModification = message;
+	}
+
+	void SetLimits(int32 minimum, int32 maximum)
+	{
+		fMinimum = minimum;
+		fMaximum = std::max(minimum + 1, maximum);
+		SetValue(Value());
+		Invalidate();
+	}
+
+	void GetLimits(int32* minimum, int32* maximum) const
+	{
+		if (minimum != NULL)
+			*minimum = fMinimum;
+		if (maximum != NULL)
+			*maximum = fMaximum;
+	}
+
+	// The value moves in steps of this size (1 by default).
+	void SetStep(int32 step) { fStep = std::max((int32)1, step); }
+
+	void SetLimitGlyphs(Glyph minimum, Glyph maximum)
+	{
+		fMinGlyph = minimum;
+		fMaxGlyph = maximum;
+		Invalidate();
+	}
+
+	void SetLimitLabels(const char* minimum, const char* maximum)
+	{
+		fMinLabel = minimum;
+		fMaxLabel = maximum;
+		Invalidate();
+	}
+
+	virtual void SetValue(int32 value)
+	{
+		BControl::SetValue(std::max(fMinimum, std::min(fMaximum, value)));
+	}
+
+	bool IsTracking() const { return fTracking; }
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(TargetSize() * 3 + _EndWidth(true) + _EndWidth(false),
+				TargetSize()));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, TargetSize()));
+	}
+
+	virtual void Draw(BRect update)
+	{
+		const Skin& skin = CurrentSkin();
+		FillBarBehind(this, update);
+		BRect bounds = Bounds();
+		float middle = floorf((bounds.top + bounds.bottom) / 2);
+		rgb_color text = skin.controlText;
+		if (dynamic_cast<MetalBar*>(Parent()) == NULL)
+			text = ui_color(B_PANEL_TEXT_COLOR);
+		_DrawEnd(BRect(bounds.left + 2, bounds.top, bounds.left + 2
+			+ _EndWidth(true), bounds.bottom), fMinGlyph, fMinLabel, text,
+			middle);
+		_DrawEnd(BRect(bounds.right - 2 - _EndWidth(false), bounds.top,
+			bounds.right - 2, bounds.bottom), fMaxGlyph, fMaxLabel, text,
+			middle);
+		Detail::DrawLevel(this, _Track(), _Fraction(Value()), IsEnabled(),
+			IsFocus() && Window() != NULL && Window()->IsActive());
+	}
+
+	virtual void MouseDown(BPoint where)
+	{
+		if (!IsEnabled())
+			return;
+		fTracking = true;
+		SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS
+			| B_NO_POINTER_HISTORY);
+		_TrackTo(where);
+	}
+
+	virtual void MouseMoved(BPoint where, uint32 transit, const BMessage* drag)
+	{
+		if (fTracking)
+			_TrackTo(where);
+	}
+
+	virtual void MouseUp(BPoint where)
+	{
+		if (!fTracking)
+			return;
+		_TrackTo(where);
+		fTracking = false;
+		_Invoke();
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		float pixelsX, pixelsY;
+		if (message->what == B_MOUSE_WHEEL_CHANGED && IsEnabled()
+			&& message->FindFloat("be:wheel_pixel_delta_x", &pixelsX) == B_OK
+			&& message->FindFloat("be:wheel_pixel_delta_y", &pixelsY) == B_OK) {
+			int32 phase = message->GetInt32("be:wheel_phase",
+				Detail::kWheelPhaseNone);
+			bool momentum = message->GetBool("be:wheel_momentum", false);
+			if (!fTracking && !momentum) {
+				fTracking = true;
+				fDragValue = Value();
+			}
+			if (fTracking && !momentum) {
+				BRect track = _Track();
+				if (track.Width() > 0)
+					fDragValue -= pixelsX / track.Width() * (fMaximum - fMinimum);
+				fDragValue = fmaxf(fMinimum, fminf(fMaximum, fDragValue));
+				_SetTracked(_Round(fDragValue));
+			}
+			if (fTracking && (momentum || phase == Detail::kWheelPhaseEnded
+					|| phase == Detail::kWheelPhaseNone)) {
+				fTracking = false;
+				_Invoke();
+			}
+			return;
+		}
+		if (message->what == B_MOUSE_WHEEL_CHANGED && IsEnabled()) {
+			float delta = message->GetFloat("be:wheel_delta_y", 0);
+			if (delta == 0)
+				delta = message->GetFloat("be:wheel_delta_x", 0);
+			if (delta != 0) {
+				SetValue(Value() - (int32)roundf(delta) * _KeyStep());
+				_Invoke();
+			}
+			return;
+		}
+		BControl::MessageReceived(message);
+	}
+
+	virtual void KeyDown(const char* bytes, int32 numBytes)
+	{
+		if (numBytes == 1) {
+			int32 value = Value();
+			switch (bytes[0]) {
+				case B_LEFT_ARROW: case B_DOWN_ARROW:
+					value -= _KeyStep();
+					break;
+				case B_RIGHT_ARROW: case B_UP_ARROW:
+					value += _KeyStep();
+					break;
+				case B_HOME:
+					value = fMinimum;
+					break;
+				case B_END:
+					value = fMaximum;
+					break;
+				default:
+					BControl::KeyDown(bytes, numBytes);
+					return;
+			}
+			SetValue(value);
+			_Invoke();
+			return;
+		}
+		BControl::KeyDown(bytes, numBytes);
+	}
+
+private:
+	int32 _KeyStep() const
+	{
+		return std::max(fStep, (fMaximum - fMinimum) / 20);
+	}
+
+	int32 _Round(float value) const
+	{
+		int32 steps = (int32)roundf((value - fMinimum) / fStep);
+		return std::max(fMinimum, std::min(fMaximum, fMinimum + steps * fStep));
+	}
+
+	float _Fraction(int32 value) const
+	{
+		return (float)(value - fMinimum) / (fMaximum - fMinimum);
+	}
+
+	float _EndWidth(bool minimum) const
+	{
+		Glyph glyph = minimum ? fMinGlyph : fMaxGlyph;
+		const BString& label = minimum ? fMinLabel : fMaxLabel;
+		if (glyph != B_GLYPH_NONE)
+			return floorf(ControlHeight() * 0.42f) + 6;
+		if (!label.IsEmpty())
+			return ceilf(be_plain_font->StringWidth(label.String())) + 8;
+		return 0;
+	}
+
+	void _DrawEnd(BRect box, Glyph glyph, const BString& label,
+		rgb_color color, float middle)
+	{
+		if (glyph != B_GLYPH_NONE) {
+			float size = floorf(ControlHeight() * 0.42f);
+			DrawGlyph(this, glyph, BRect(box.left, middle - size / 2,
+				box.left + size, middle + size / 2), color);
+		} else if (!label.IsEmpty()) {
+			SetFont(be_plain_font);
+			DrawCentered(this, label.String(), box, color,
+				Detail::MakeColor(0, 0, 0, 0));
+		}
+	}
+
+	BRect _Track() const
+	{
+		BRect bounds = Bounds();
+		float knob = floorf(ControlHeight() * 0.36f) + 1;
+		return BRect(bounds.left + 2 + _EndWidth(true) + knob, bounds.top,
+			bounds.right - 2 - _EndWidth(false) - knob, bounds.bottom);
+	}
+
+	void _TrackTo(BPoint where)
+	{
+		BRect track = _Track();
+		float fraction = track.Width() > 0
+			? (where.x - track.left) / track.Width() : 0;
+		fraction = fmaxf(0.0f, fminf(1.0f, fraction));
+		_SetTracked(_Round(fMinimum + fraction * (fMaximum - fMinimum)));
+	}
+
+	void _SetTracked(int32 value)
+	{
+		if (value == Value())
+			return;
+		SetValue(value);
+		if (fModification != NULL)
+			Invoke(fModification);
+	}
+
+	void _Invoke()
+	{
+		if (Message() != NULL)
+			Invoke();
+	}
+
+	int32 fMinimum;
+	int32 fMaximum;
+	int32 fStep;
+	BMessage* fModification;
+	Glyph fMinGlyph, fMaxGlyph;
+	BString fMinLabel, fMaxLabel;
+	bool fTracking;
+	float fDragValue;
+};
+
+
+// #pragma mark - Stepper (version 5)
+
+// A − and + pair (UIStepper): a tap steps the value, a press held repeats,
+// faster the longer it is held. The ends are disabled at the limits unless
+// the value wraps. The message goes with "be:value".
+class Stepper : public BControl {
+public:
+	virtual void AttachedToWindow()
+	{
+		BControl::AttachedToWindow();
+		Detail::AttachAccessible(this);
+	}
+
+	Stepper(const char* name, BMessage* message, int32 minimum = 0,
+		int32 maximum = 100, int32 value = 0, int32 step = 1)
+		:
+		BControl(name, NULL, message, B_WILL_DRAW | B_NAVIGABLE
+			| B_FULL_UPDATE_ON_RESIZE),
+		fMinimum(minimum),
+		fMaximum(std::max(minimum, maximum)),
+		fStep(std::max((int32)1, step)),
+		fWraps(false),
+		fAutoRepeat(true),
+		fPressed(0)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+		SetValueNoUpdate(std::max(fMinimum, std::min(fMaximum, value)));
+	}
+
+	void SetLimits(int32 minimum, int32 maximum)
+	{
+		fMinimum = minimum;
+		fMaximum = std::max(minimum, maximum);
+		SetValue(Value());
+		Invalidate();
+	}
+
+	void GetLimits(int32* minimum, int32* maximum) const
+	{
+		*minimum = fMinimum;
+		*maximum = fMaximum;
+	}
+
+	void SetStep(int32 step) { fStep = std::max((int32)1, step); }
+	void SetWraps(bool wraps) { fWraps = wraps; Invalidate(); }
+	void SetAutoRepeat(bool repeat) { fAutoRepeat = repeat; }
+
+	virtual void SetValue(int32 value)
+	{
+		BControl::SetValue(std::max(fMinimum, std::min(fMaximum, value)));
+	}
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(ceilf(TargetSize() * 2.3f), TargetSize()));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(), MinSize());
+	}
+
+	virtual BSize PreferredSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitPreferredSize(), MinSize());
+	}
+
+	virtual void Draw(BRect update)
+	{
+		const Skin& skin = CurrentSkin();
+		FillBarBehind(this, update);
+		BRect plate = VisibleRect(Bounds());
+		float radius = ceilf(plate.Height() / 6);
+		BRect face = DrawPlate(this, plate, radius, skin.controlTop,
+			skin.controlBottom);
+		float middle = floorf((face.left + face.right) / 2);
+		for (int32 side = -1; side <= 1; side += 2) {
+			BRect half = side < 0 ? BRect(face.left, face.top, middle - 1,
+				face.bottom) : BRect(middle + 1, face.top, face.right,
+				face.bottom);
+			if (fPressed == side) {
+				PushState();
+				BRegion clip(half);
+				ConstrainClippingRegion(&clip);
+				FillGradient(this, face, skin.pressedTop, skin.pressedBottom,
+					fmaxf(0.0f, radius - 1));
+				PopState();
+			}
+			rgb_color color = skin.controlText;
+			if (!IsEnabled() || !_CanStep(side))
+				color.alpha = 80;
+			float glyph = floorf(face.Height() * 0.46f);
+			BRect box(0, 0, glyph, glyph);
+			box.OffsetTo(floorf((half.left + half.right - glyph) / 2),
+				floorf((half.top + half.bottom - glyph) / 2));
+			Glyph symbol = side < 0 ? B_GLYPH_REMOVE : B_GLYPH_ADD;
+			DrawGlyph(this, symbol, box.OffsetByCopy(0, 1), skin.controlEmboss);
+			DrawGlyph(this, symbol, box, color);
+		}
+		SetHighColor(skin.controlBorder);
+		StrokeLine(BPoint(middle, plate.top), BPoint(middle, plate.bottom));
+		if (IsFocus() && Window() != NULL && Window()->IsActive()) {
+			SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
+			StrokeRoundRect(plate.InsetByCopy(-1, -1), radius + 1, radius + 1);
+		}
+	}
+
+	virtual void MouseDown(BPoint where)
+	{
+		if (!IsEnabled())
+			return;
+		int32 side = where.x < (Bounds().left + Bounds().right) / 2 ? -1 : 1;
+		if (!_CanStep(side))
+			return;
+		fPressed = side;
+		fRepeats = 0;
+		SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS
+			| B_NO_POINTER_HISTORY);
+		_Step(side);
+		if (fAutoRepeat) {
+			fNextRepeat = system_time() + 450000;
+			fTicker.Start(this, 'mVst', 50000);
+		}
+		Invalidate();
+	}
+
+	virtual void MouseUp(BPoint where)
+	{
+		fPressed = 0;
+		fTicker.Stop();
+		Invalidate();
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what == 'mVst') {
+			if (fPressed == 0 || system_time() < fNextRepeat)
+				return;
+			BPoint where;
+			uint32 buttons;
+			GetMouse(&where, &buttons, false);
+			if (buttons == 0) {
+				MouseUp(where);
+				return;
+			}
+			fRepeats++;
+			_Step(fPressed);
+			// faster as it goes on: 6, then 12 steps a second
+			fNextRepeat = system_time() + (fRepeats < 10 ? 160000 : 80000);
+			if (!_CanStep(fPressed))
+				MouseUp(where);
+			return;
+		}
+		BControl::MessageReceived(message);
+	}
+
+	virtual void KeyDown(const char* bytes, int32 numBytes)
+	{
+		if (numBytes == 1 && (bytes[0] == B_UP_ARROW
+				|| bytes[0] == B_RIGHT_ARROW || bytes[0] == '+')) {
+			_Step(1);
+			return;
+		}
+		if (numBytes == 1 && (bytes[0] == B_DOWN_ARROW
+				|| bytes[0] == B_LEFT_ARROW || bytes[0] == '-')) {
+			_Step(-1);
+			return;
+		}
+		BControl::KeyDown(bytes, numBytes);
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		fTicker.Stop();
+		fPressed = 0;
+		BControl::DetachedFromWindow();
+	}
+
+private:
+	bool _CanStep(int32 side) const
+	{
+		if (fWraps)
+			return true;
+		return side < 0 ? Value() > fMinimum : Value() < fMaximum;
+	}
+
+	void _Step(int32 side)
+	{
+		if (!_CanStep(side))
+			return;
+		int32 value = Value() + side * fStep;
+		if (fWraps) {
+			if (value > fMaximum)
+				value = fMinimum;
+			else if (value < fMinimum)
+				value = fMaximum;
+		}
+		SetValue(value);
+		Invalidate();
+		if (Message() != NULL)
+			Invoke();
+	}
+
+	int32 fMinimum;
+	int32 fMaximum;
+	int32 fStep;
+	bool fWraps;
+	bool fAutoRepeat;
+	int32 fPressed;		// -1 minus, 1 plus, 0 none
+	int32 fRepeats = 0;
+	bigtime_t fNextRepeat = 0;
+	Detail::Ticker fTicker;
+};
+
+
+// #pragma mark - ActivityIndicator, ProgressView, HUD (version 5)
+
+enum IndicatorStyle {
+	B_INDICATOR_SMALL,		// grey, the size of a line of text
+	B_INDICATOR_LARGE,		// white and large, for a HUD or a dark stage
+	B_INDICATOR_LARGE_DARK	// large, in the text colour
+};
+
+
+namespace Detail {
+
+// Twelve spokes, the lit one moving round: phase counts the turns in
+// twelfths.
+inline void
+DrawSpinner(BView* view, BPoint center, float radius, rgb_color color,
+	int32 phase)
+{
+	view->PushState();
+	view->SetDrawingMode(B_OP_ALPHA);
+	view->SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_OVERLAY);
+	view->SetLineMode(B_ROUND_CAP, B_ROUND_JOIN);
+	view->SetPenSize(fmaxf(1.5f, roundf(radius * 0.2f)));
+	for (int32 i = 0; i < 12; i++) {
+		float angle = (i * 30 - 90) * M_PI / 180;
+		int32 age = ((phase - i) % 12 + 12) % 12;
+		rgb_color spoke = color;
+		spoke.alpha = (uint8)(color.alpha * (1.0f - age / 13.0f));
+		view->SetHighColor(spoke);
+		view->StrokeLine(BPoint(center.x + cosf(angle) * radius * 0.5f,
+			center.y + sinf(angle) * radius * 0.5f),
+			BPoint(center.x + cosf(angle) * radius,
+				center.y + sinf(angle) * radius));
+	}
+	view->PopState();
+}
+
+} // namespace Detail
+
+
+// The spinning wheel of spokes (UIActivityIndicatorView). It turns while
+// animating, and hides itself when stopped unless told not to.
+class ActivityIndicator : public BView {
+public:
+	explicit ActivityIndicator(const char* name,
+		IndicatorStyle style = B_INDICATOR_SMALL)
+		:
+		BView(name, B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE),
+		fStyle(style),
+		fAnimating(false),
+		fHidesWhenStopped(true),
+		fPhase(0),
+		fCustomColor(false)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+	}
+
+	void StartAnimating()
+	{
+		if (fAnimating)
+			return;
+		fAnimating = true;
+		if (fHidesWhenStopped && IsHidden(this))
+			Show();
+		if (Window() != NULL)
+			fTicker.Start(this, 'mVai', 1000000 / 12);
+		Invalidate();
+	}
+
+	void StopAnimating()
+	{
+		if (!fAnimating)
+			return;
+		fAnimating = false;
+		fTicker.Stop();
+		if (fHidesWhenStopped && !IsHidden(this))
+			Hide();
+		Invalidate();
+	}
+
+	bool IsAnimating() const { return fAnimating; }
+
+	void SetHidesWhenStopped(bool hides)
+	{
+		fHidesWhenStopped = hides;
+		if (hides && !fAnimating && !IsHidden(this))
+			Hide();
+		else if (!hides && IsHidden(this))
+			Show();
+	}
+
+	void SetColor(rgb_color color)
+	{
+		fColor = color;
+		fCustomColor = true;
+		Invalidate();
+	}
+
+	virtual BSize MinSize()
+	{
+		float size = fStyle == B_INDICATOR_SMALL
+			? ceilf(be_plain_font->Size() * 1.7f)
+			: ceilf(be_plain_font->Size() * 3.4f);
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(), BSize(size, size));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(), MinSize());
+	}
+
+	virtual BSize PreferredSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitPreferredSize(), MinSize());
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BView::AttachedToWindow();
+		Detail::AttachAccessible(this);
+		if (fHidesWhenStopped && !fAnimating)
+			Hide();
+		if (fAnimating)
+			fTicker.Start(this, 'mVai', 1000000 / 12);
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		fTicker.Stop();
+		BView::DetachedFromWindow();
+	}
+
+	virtual void Draw(BRect update)
+	{
+		FillBarBehind(this, update);
+		if (Parent() != NULL && dynamic_cast<MetalBar*>(Parent()) == NULL) {
+			// over whatever the parent shows
+			SetHighColor(Parent()->ViewColor() == B_TRANSPARENT_COLOR
+				? ui_color(B_PANEL_BACKGROUND_COLOR) : Parent()->ViewColor());
+			if (Parent()->ViewColor() != B_TRANSPARENT_COLOR)
+				FillRect(update);
+		}
+		BRect bounds = Bounds();
+		float radius = fminf(bounds.Width(), bounds.Height()) / 2 - 1;
+		BPoint center((bounds.left + bounds.right) / 2,
+			(bounds.top + bounds.bottom) / 2);
+		Detail::DrawSpinner(this, center, radius, _Color(),
+			fAnimating ? fPhase : 0);
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what == 'mVai') {
+			fPhase = (fPhase + 1) % 12;
+			Invalidate();
+			return;
+		}
+		BView::MessageReceived(message);
+	}
+
+private:
+	static bool IsHidden(const BView* view) { return view->IsHidden(view); }
+
+	rgb_color _Color() const
+	{
+		if (fCustomColor)
+			return fColor;
+		if (fStyle == B_INDICATOR_LARGE)
+			return Detail::MakeColor(255, 255, 255);
+		if (dynamic_cast<MetalBar*>(Parent()) != NULL)
+			return CurrentSkin().controlText;
+		rgb_color text = ui_color(B_PANEL_TEXT_COLOR);
+		return fStyle == B_INDICATOR_SMALL
+			? MixColors(ui_color(B_PANEL_BACKGROUND_COLOR), text, 0.7f) : text;
+	}
+
+	IndicatorStyle fStyle;
+	bool fAnimating;
+	bool fHidesWhenStopped;
+	int32 fPhase;
+	rgb_color fColor;
+	bool fCustomColor;
+	Detail::Ticker fTicker;
+};
+
+
+enum ProgressStyle {
+	B_PROGRESS_DEFAULT,		// a blue bar in a grey groove
+	B_PROGRESS_BAR			// thinner, for a toolbar
+};
+
+
+// A determinate progress bar in the kit's look (UIProgressView). Progress
+// runs from 0 to 1.
+class ProgressView : public BView {
+public:
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		BView::DetachedFromWindow();
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BView::AttachedToWindow();
+		Detail::AttachAccessible(this);
+	}
+
+	explicit ProgressView(const char* name,
+		ProgressStyle style = B_PROGRESS_DEFAULT)
+		:
+		BView(name, B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE),
+		fStyle(style),
+		fProgress(0)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+	}
+
+	void SetProgress(float progress)
+	{
+		progress = fmaxf(0.0f, fminf(1.0f, progress));
+		if (progress == fProgress)
+			return;
+		fProgress = progress;
+		Invalidate();
+	}
+
+	float Progress() const { return fProgress; }
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(TargetSize() * 2, _Thickness() + 4));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, _Thickness() + 4));
+	}
+
+	virtual void Draw(BRect update)
+	{
+		const Skin& skin = CurrentSkin();
+		FillBarBehind(this, update);
+		BRect bounds = Bounds();
+		float thickness = _Thickness();
+		float middle = floorf((bounds.top + bounds.bottom) / 2);
+		BRect groove(bounds.left + 1, middle - thickness / 2, bounds.right - 1,
+			middle + thickness / 2);
+		BRect face = DrawPlate(this, groove, thickness / 2, skin.trackTop,
+			skin.trackBottom);
+		float right = face.left + floorf(face.Width() * fProgress);
+		if (fProgress > 0) {
+			PushState();
+			BRegion clip(BRect(face.left, face.top, fmaxf(right,
+				face.left + thickness), face.bottom));
+			ConstrainClippingRegion(&clip);
+			rgb_color top = skin.fillTop, bottom = skin.fillBottom;
+			Detail::TintColors(top, bottom);
+			FillGradient(this, face, top, bottom, face.Height() / 2);
+			PopState();
+		}
+	}
+
+private:
+	float _Thickness() const
+	{
+		return fStyle == B_PROGRESS_BAR
+			? fmaxf(4.0f, roundf(be_plain_font->Size() * 0.4f))
+			: fmaxf(6.0f, roundf(be_plain_font->Size() * 0.7f));
+	}
+
+	ProgressStyle fStyle;
+	float fProgress;
+};
+
+
+// A dark rounded square in the middle of a window that stays while work
+// goes on (an MBProgressHUD): a spinner, or a progress bar once
+// SetProgress() is called, over a line of text. It takes no input. Dismiss()
+// closes it, optionally after showing a glyph ("Done") for a moment.
+// Use it through a pointer from ShowHUD(); after Dismiss() the window
+// deletes itself.
+class HUD : public BWindow {
+public:
+	HUD(BWindow* owner, const char* text)
+		:
+		BWindow(BRect(0, 0, 10, 10), "hud", B_NO_BORDER_WINDOW_LOOK,
+			B_FLOATING_SUBSET_WINDOW_FEEL, B_AVOID_FOCUS | B_NOT_MOVABLE
+				| B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_NOT_MINIMIZABLE
+				| B_NOT_CLOSABLE),
+		fOwner(owner)
+	{
+		AddToSubset(owner);
+		float size = be_plain_font->Size();
+		float side = ceilf(size * 10);
+		ResizeTo(side, side);
+		BRect area = owner->Frame();
+		MoveTo(floorf(area.left + (area.Width() - side) / 2),
+			floorf(area.top + (area.Height() - side) / 2));
+		fFace = new Face(Bounds(), text);
+		AddChild(fFace);
+	}
+
+	void SetText(const char* text)
+	{
+		if (Lock()) {
+			fFace->fText = text;
+			fFace->Invalidate();
+			Unlock();
+		}
+	}
+
+	// From 0 to 1; below 0 shows the spinner again.
+	void SetProgress(float progress)
+	{
+		if (Lock()) {
+			fFace->fProgress = progress;
+			fFace->Invalidate();
+			Unlock();
+		}
+	}
+
+	// Closes it now, or shows the glyph and the text for a moment first.
+	void Dismiss(Glyph glyph = B_GLYPH_NONE, const char* text = NULL)
+	{
+		if (!Lock())
+			return;
+		if (glyph == B_GLYPH_NONE) {
+			Quit();
+			return;
+		}
+		fFace->fGlyph = glyph;
+		if (text != NULL)
+			fFace->fText = text;
+		fFace->Invalidate();
+		BMessage quit(B_QUIT_REQUESTED);
+		BMessageRunner::StartSending(BMessenger(this), &quit, 1000000, 1);
+		Unlock();
+	}
+
+private:
+	class Face : public BView {
+	public:
+		Face(BRect frame, const char* text)
+			:
+			BView(frame, "hud", B_FOLLOW_ALL, B_WILL_DRAW),
+			fText(text),
+			fProgress(-1),
+			fGlyph(B_GLYPH_NONE),
+			fPhase(0)
+		{
+			SetViewColor(B_TRANSPARENT_COLOR);
+		}
+
+		virtual void AttachedToWindow()
+		{
+			fTicker.Start(this, 'mVhd', 1000000 / 12);
+		}
+
+		virtual void DetachedFromWindow()
+		{
+			fTicker.Stop();
+		}
+
+		virtual void MessageReceived(BMessage* message)
+		{
+			if (message->what == 'mVhd') {
+				fPhase = (fPhase + 1) % 12;
+				if (fProgress < 0 && fGlyph == B_GLYPH_NONE)
+					Invalidate();
+				return;
+			}
+			BView::MessageReceived(message);
+		}
+
+		virtual void Draw(BRect update)
+		{
+			BRect bounds = Bounds();
+			float size = be_plain_font->Size();
+			FillGradient(this, bounds, Detail::MakeColor(58, 60, 64),
+				Detail::MakeColor(24, 25, 27));
+			SetHighColor(Detail::MakeColor(8, 8, 10));
+			StrokeRect(bounds);
+			rgb_color white = Detail::MakeColor(255, 255, 255);
+			BPoint center((bounds.left + bounds.right) / 2,
+				bounds.top + ceilf(size * 3.6f));
+			if (fGlyph != B_GLYPH_NONE) {
+				float glyph = ceilf(size * 3.6f);
+				DrawGlyph(this, fGlyph, BRect(center.x - glyph / 2,
+					center.y - glyph / 2, center.x + glyph / 2,
+					center.y + glyph / 2), white);
+			} else if (fProgress >= 0) {
+				const Skin& skin = CurrentSkin();
+				float thickness = ceilf(size * 0.7f);
+				BRect groove(bounds.left + size * 1.4f, center.y - thickness / 2,
+					bounds.right - size * 1.4f, center.y + thickness / 2);
+				SetHighColor(Detail::MakeColor(255, 255, 255, 60));
+				SetDrawingMode(B_OP_ALPHA);
+				FillRoundRect(groove, thickness / 2, thickness / 2);
+				SetDrawingMode(B_OP_COPY);
+				BRect fill = groove;
+				fill.right = groove.left + fmaxf(thickness,
+					groove.Width() * fminf(1.0f, fProgress));
+				FillGradient(this, fill, skin.fillTop, skin.fillBottom,
+					thickness / 2);
+			} else {
+				Detail::DrawSpinner(this, center, ceilf(size * 1.7f), white,
+					fPhase);
+			}
+			BFont font(be_bold_font);
+			font.SetSize(ceilf(size * 1.05f));
+			SetFont(&font);
+			BRect text(bounds.left + size, center.y + size * 2.2f,
+				bounds.right - size, bounds.bottom - size);
+			DrawCentered(this, fText.String(), text, white,
+				Detail::MakeColor(0, 0, 0, 160));
+			(void)update;
+		}
+
+		BString fText;
+		float fProgress;
+		Glyph fGlyph;
+		int32 fPhase;
+		Detail::Ticker fTicker;
+	};
+
+	BWindow* fOwner;
+	Face* fFace;
+};
+
+
+// Shows a HUD over the window. Keep the pointer to update and dismiss it;
+// it is only valid until Dismiss().
+inline HUD*
+ShowHUD(BWindow* owner, const char* text)
+{
+	if (owner == NULL)
+		return NULL;
+	HUD* hud = new HUD(owner, text != NULL ? text : "");
+	hud->Show();
+	return hud;
+}
+
+
+// #pragma mark - PageControl and PagedView (version 5)
+
+// The row of dots under paged content (UIPageControl). The lit dot is the
+// page on show (Value()); a tap to the left or the right of it steps one
+// page and sends the message with "be:value".
+class PageControl : public BControl {
+public:
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		BControl::DetachedFromWindow();
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BControl::AttachedToWindow();
+		Detail::AttachAccessible(this);
+	}
+
+	PageControl(const char* name, BMessage* message, int32 pages = 1)
+		:
+		BControl(name, NULL, message, B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE),
+		fPages(std::max((int32)0, pages)),
+		fHidesForSinglePage(false),
+		fOnDark(false)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+	}
+
+	void SetPageCount(int32 pages)
+	{
+		fPages = std::max((int32)0, pages);
+		if (Value() >= fPages)
+			SetValue(std::max((int32)0, fPages - 1));
+		InvalidateLayout();
+		Invalidate();
+	}
+
+	int32 PageCount() const { return fPages; }
+	void SetHidesForSinglePage(bool hides) { fHidesForSinglePage = hides; Invalidate(); }
+
+	// White dots, for a dark stage.
+	void SetOnDark(bool dark) { fOnDark = dark; Invalidate(); }
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(_Pitch() * std::max((int32)1, fPages) + _Pitch(),
+				ceilf(be_plain_font->Size() * 2.2f)));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, MinSize().height));
+	}
+
+	virtual void Draw(BRect update)
+	{
+		if (Parent() != NULL && Parent()->ViewColor() != B_TRANSPARENT_COLOR) {
+			SetHighColor(Parent()->ViewColor());
+			FillRect(update);
+		} else
+			FillBarBehind(this, update);
+		if (fPages == 0 || (fPages == 1 && fHidesForSinglePage))
+			return;
+		BRect bounds = Bounds();
+		float pitch = _Pitch();
+		float radius = ceilf(be_plain_font->Size() * 0.28f);
+		float left = (bounds.left + bounds.right) / 2 - pitch * (fPages - 1) / 2;
+		float y = (bounds.top + bounds.bottom) / 2;
+		rgb_color lit, dim;
+		if (fOnDark) {
+			lit = Detail::MakeColor(255, 255, 255);
+			dim = Detail::MakeColor(255, 255, 255, 90);
+		} else {
+			rgb_color text = ui_color(B_PANEL_TEXT_COLOR);
+			lit = text;
+			dim = text;
+			dim.alpha = 70;
+		}
+		PushState();
+		SetDrawingMode(B_OP_ALPHA);
+		for (int32 i = 0; i < fPages; i++) {
+			SetHighColor(i == Value() ? lit : dim);
+			FillEllipse(BPoint(left + i * pitch, y), radius, radius);
+		}
+		PopState();
+	}
+
+	virtual void MouseUp(BPoint where)
+	{
+		if (!IsEnabled() || fPages < 2)
+			return;
+		BRect bounds = Bounds();
+		float pitch = _Pitch();
+		float left = (bounds.left + bounds.right) / 2 - pitch * (fPages - 1) / 2;
+		float current = left + Value() * pitch;
+		int32 page = Value() + (where.x < current ? -1 : 1);
+		if (page < 0 || page >= fPages)
+			return;
+		SetValue(page);
+		if (Message() != NULL)
+			Invoke();
+	}
+
+private:
+	float _Pitch() const { return ceilf(be_plain_font->Size() * 1.4f); }
+
+	int32 fPages;
+	bool fHidesForSinglePage;
+	bool fOnDark;
+};
+
+
+// Pages side by side that a finger swipes through (a paging UIScrollView,
+// UIPageViewController): the page follows the finger and settles on the
+// nearest page, or the next one after a flick. Arrow keys and SetPage() turn
+// pages too. The message goes with "be:value" (the page) when a page
+// settles; a PageControl given to SetPageControl() follows along and turns
+// the pages when tapped. Pages are any views (the view owns them); they get
+// the paged view's whole size.
+class PagedView : public BView {
+public:
+	PagedView(const char* name, BMessage* message = NULL)
+		:
+		BView(name, B_WILL_DRAW | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE
+			| B_NAVIGABLE),
+		fMessage(message),
+		fPage(0),
+		fOffset(0),
+		fDragging(false),
+		fLastDelta(0),
+		fControl(NULL)
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+	}
+
+	virtual ~PagedView()
+	{
+		delete fMessage;
+	}
+
+	void SetTarget(const BMessenger& target) { fTarget = target; }
+
+	int32 AddPage(BView* page)
+	{
+		page->SetResizingMode(B_FOLLOW_NONE);
+		AddChild(page);
+		fPages.push_back(page);
+		_Place();
+		_UpdateControl();
+		return (int32)fPages.size() - 1;
+	}
+
+	// Removes the page and deletes it.
+	void RemovePage(int32 index)
+	{
+		if (index < 0 || index >= (int32)fPages.size())
+			return;
+		BView* page = fPages[index];
+		fPages.erase(fPages.begin() + index);
+		RemoveChild(page);
+		delete page;
+		if (fPage >= (int32)fPages.size())
+			fPage = std::max((int32)0, (int32)fPages.size() - 1);
+		fOffset = fPage * _Width();
+		_Place();
+		_UpdateControl();
+	}
+
+	int32 CountPages() const { return (int32)fPages.size(); }
+	BView* PageAt(int32 index) const
+	{
+		return index >= 0 && index < (int32)fPages.size() ? fPages[index]
+			: NULL;
+	}
+	int32 Page() const { return fPage; }
+
+	void SetPage(int32 page, bool animated = true)
+	{
+		page = std::max((int32)0, std::min((int32)fPages.size() - 1, page));
+		if (page < 0)
+			return;
+		_SettleOn(page, animated);
+	}
+
+	void SetPageControl(PageControl* control)
+	{
+		fControl = control;
+		_UpdateControl();
+	}
+
+	virtual BSize MinSize()
+	{
+		BSize size(TargetSize() * 3, TargetSize() * 3);
+		for (size_t i = 0; i < fPages.size(); i++) {
+			BSize page = fPages[i]->MinSize();
+			size.width = fmaxf(size.width, page.width);
+			size.height = fmaxf(size.height, page.height);
+		}
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(), size);
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BView::AttachedToWindow();
+		if (fControl != NULL && fControl->Message() == NULL) {
+			BMessage* message = new BMessage('mVpc');
+			fControl->SetMessage(message);
+			fControl->SetTarget(this);
+		}
+		_Place();
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		fOffset = fPage * _Width();
+		_Place();
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		float pixelsX, pixelsY;
+		if (message->what == B_MOUSE_WHEEL_CHANGED
+			&& message->FindFloat("be:wheel_pixel_delta_x", &pixelsX) == B_OK
+			&& message->FindFloat("be:wheel_pixel_delta_y", &pixelsY) == B_OK) {
+			int32 phase = message->GetInt32("be:wheel_phase",
+				Detail::kWheelPhaseNone);
+			bool momentum = message->GetBool("be:wheel_momentum", false);
+			if (!fDragging && !momentum && fabsf(pixelsX) > fabsf(pixelsY)
+				&& phase != Detail::kWheelPhaseEnded) {
+				fDragging = true;
+				fTicker.Stop();
+				fLastDelta = 0;
+			}
+			if (fDragging && !momentum) {
+				float limit = (fPages.size() > 0 ? fPages.size() - 1 : 0)
+					* _Width();
+				float offset = fOffset + pixelsX;
+				// resists at the ends
+				if (offset < 0 || offset > limit)
+					offset = fOffset + pixelsX * 0.35f;
+				fOffset = offset;
+				if (pixelsX != 0)
+					fLastDelta = pixelsX;
+				_Place();
+			}
+			if (fDragging && (momentum || phase == Detail::kWheelPhaseEnded
+					|| phase == Detail::kWheelPhaseNone)) {
+				fDragging = false;
+				float position = fOffset / _Width();
+				int32 page = (int32)roundf(position);
+				// a flick turns the page even short of half way
+				if (fabsf(fLastDelta) > 6)
+					page = fLastDelta > 0 ? (int32)ceilf(position)
+						: (int32)floorf(position);
+				SetPage(page);
+			}
+			if (fDragging || momentum || fabsf(pixelsX) > fabsf(pixelsY))
+				return;
+		}
+		if (message->what == 'mVpg') {
+			float t = (system_time() - fAnimationStart) / 280000.0f;
+			fOffset = fAnimationFrom + (fAnimationTo - fAnimationFrom)
+				* Detail::EaseOut(t);
+			if (t >= 1) {
+				fOffset = fAnimationTo;
+				fTicker.Stop();
+			}
+			_Place();
+			return;
+		}
+		if (message->what == 'mVpc') {
+			SetPage(message->GetInt32("be:value", fPage));
+			return;
+		}
+		BView::MessageReceived(message);
+	}
+
+	virtual void KeyDown(const char* bytes, int32 numBytes)
+	{
+		if (numBytes == 1 && (bytes[0] == B_LEFT_ARROW
+				|| bytes[0] == B_PAGE_UP)) {
+			SetPage(fPage - 1);
+			return;
+		}
+		if (numBytes == 1 && (bytes[0] == B_RIGHT_ARROW
+				|| bytes[0] == B_PAGE_DOWN)) {
+			SetPage(fPage + 1);
+			return;
+		}
+		BView::KeyDown(bytes, numBytes);
+	}
+
+private:
+	float _Width() const { return fmaxf(1.0f, Bounds().Width() + 1); }
+
+	void _Place()
+	{
+		BRect bounds = Bounds();
+		float width = _Width();
+		for (size_t i = 0; i < fPages.size(); i++) {
+			BView* page = fPages[i];
+			float left = i * width - fOffset;
+			bool visible = left < width && left + width > 0;
+			if (visible) {
+				if (page->Frame().Width() != bounds.Width()
+					|| page->Frame().Height() != bounds.Height())
+					page->ResizeTo(bounds.Width(), bounds.Height());
+				page->MoveTo(roundf(left), 0);
+				if (page->IsHidden(page))
+					page->Show();
+			} else if (!page->IsHidden(page))
+				page->Hide();
+		}
+	}
+
+	void _SettleOn(int32 page, bool animated)
+	{
+		bool changed = page != fPage;
+		fPage = page;
+		float target = page * _Width();
+		if (!animated || Window() == NULL) {
+			fOffset = target;
+			fTicker.Stop();
+			_Place();
+		} else {
+			fAnimationFrom = fOffset;
+			fAnimationTo = target;
+			fAnimationStart = system_time();
+			fTicker.Start(this, 'mVpg');
+		}
+		_UpdateControl();
+		if (changed && fMessage != NULL) {
+			BMessage message(*fMessage);
+			message.AddInt32("be:value", fPage);
+			message.AddPointer("source", this);
+			BMessenger target = fTarget.IsValid() ? fTarget
+				: BMessenger(Window());
+			target.SendMessage(&message);
+		}
+	}
+
+	void _UpdateControl()
+	{
+		if (fControl == NULL)
+			return;
+		if (fControl->PageCount() != (int32)fPages.size())
+			fControl->SetPageCount(fPages.size());
+		fControl->SetValue(fPage);
+	}
+
+	BMessage* fMessage;
+	BMessenger fTarget;
+	std::vector<BView*> fPages;
+	int32 fPage;
+	float fOffset;
+	bool fDragging;
+	float fLastDelta;
+	float fAnimationFrom = 0;
+	float fAnimationTo = 0;
+	bigtime_t fAnimationStart = 0;
+	Detail::Ticker fTicker;
+	PageControl* fControl;
+};
+
+
+// #pragma mark - PickerView (version 5)
+
+// Spinning wheels of rows (UIPickerView): one wheel per component, the row
+// in the glass band across the middle is the chosen one. A finger spins the
+// wheel under it and it settles on a row; a tap above or below the band
+// turns that row in; the mouse wheel and the arrow keys step it. The
+// message goes with "component" and "row" each time a wheel settles on
+// another row.
+class PickerView : public BControl {
+public:
+	PickerView(const char* name, BMessage* message)
+		:
+		BControl(name, NULL, message, B_WILL_DRAW | B_NAVIGABLE
+			| B_FULL_UPDATE_ON_RESIZE),
+		fFocusComponent(0),
+		fSpinning(-1),
+		fVisibleRows(5)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+	}
+
+	// Returns the new component's index. weight shares the width out.
+	int32 AddComponent(float weight = 1, alignment align = B_ALIGN_CENTER)
+	{
+		Component component;
+		component.weight = fmaxf(0.1f, weight);
+		component.align = align;
+		fComponents.push_back(component);
+		InvalidateLayout();
+		Invalidate();
+		return (int32)fComponents.size() - 1;
+	}
+
+	int32 CountComponents() const { return (int32)fComponents.size(); }
+
+	void RemoveAllComponents()
+	{
+		fComponents.clear();
+		fFocusComponent = 0;
+		fTicker.Stop();
+		InvalidateLayout();
+		Invalidate();
+	}
+
+	void AddRow(int32 component, const char* text)
+	{
+		if (!_Valid(component))
+			return;
+		fComponents[component].rows.push_back(text != NULL ? text : "");
+		Invalidate();
+	}
+
+	// Replaces the rows; the selection stays where it was, or as near.
+	void SetRows(int32 component, const std::vector<BString>& rows)
+	{
+		if (!_Valid(component))
+			return;
+		Component& wheel = fComponents[component];
+		wheel.rows = rows;
+		int32 last = std::max((int32)0, (int32)rows.size() - 1);
+		if (wheel.selected > last)
+			wheel.selected = last;
+		wheel.offset = wheel.selected * _RowHeight();
+		Invalidate();
+	}
+
+	void RemoveAllRows(int32 component)
+	{
+		SetRows(component, std::vector<BString>());
+	}
+
+	int32 CountRows(int32 component) const
+	{
+		return _Valid(component) ? (int32)fComponents[component].rows.size()
+			: 0;
+	}
+
+	const char* RowAt(int32 component, int32 row) const
+	{
+		if (!_Valid(component) || row < 0
+			|| row >= (int32)fComponents[component].rows.size())
+			return NULL;
+		return fComponents[component].rows[row].String();
+	}
+
+	// Rows that are there but can't be chosen (a 31st of February): a wheel
+	// stopping on one goes back to the nearest one enabled.
+	void SetRowEnabled(int32 component, int32 row, bool enabled)
+	{
+		if (!_Valid(component) || row < 0)
+			return;
+		std::vector<bool>& disabled = fComponents[component].disabled;
+		if ((int32)disabled.size() <= row)
+			disabled.resize(row + 1, false);
+		disabled[row] = !enabled;
+		Invalidate();
+	}
+
+	bool IsRowEnabled(int32 component, int32 row) const
+	{
+		if (!_Valid(component))
+			return false;
+		const std::vector<bool>& disabled = fComponents[component].disabled;
+		return row >= (int32)disabled.size() || !disabled[row];
+	}
+
+	void SelectRow(int32 component, int32 row, bool animated = false)
+	{
+		if (!_Valid(component))
+			return;
+		Component& wheel = fComponents[component];
+		row = std::max((int32)0, std::min((int32)wheel.rows.size() - 1, row));
+		if (row < 0)
+			return;
+		wheel.selected = row;
+		if (animated && Window() != NULL)
+			_AnimateTo(component, row * _RowHeight());
+		else {
+			wheel.offset = row * _RowHeight();
+			Invalidate();
+		}
+	}
+
+	int32 SelectedRow(int32 component) const
+	{
+		return _Valid(component) ? fComponents[component].selected : -1;
+	}
+
+	// How many rows show; 5 by default (odd numbers keep the band central).
+	void SetVisibleRows(int32 rows)
+	{
+		fVisibleRows = std::max((int32)3, rows | 1);
+		InvalidateLayout();
+	}
+
+	virtual BSize MinSize()
+	{
+		float width = 0;
+		BFont font;
+		GetFont(&font);
+		for (size_t i = 0; i < fComponents.size(); i++) {
+			float widest = TargetSize();
+			for (size_t r = 0; r < fComponents[i].rows.size(); r++) {
+				widest = fmaxf(widest, font.StringWidth(
+					fComponents[i].rows[r].String()) + TargetSize() * 0.6f);
+			}
+			width += widest;
+		}
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(width + _Frame() * 2, _RowHeight() * fVisibleRows
+				+ _Frame() * 2));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, MinSize().height));
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BControl::AttachedToWindow();
+		BFont font(be_plain_font);
+		font.SetSize(ceilf(be_plain_font->Size() * 1.45f));
+		font.SetFace(B_BOLD_FACE);
+		SetFont(&font);
+		for (size_t i = 0; i < fComponents.size(); i++)
+			fComponents[i].offset = fComponents[i].selected * _RowHeight();
+	}
+
+	virtual void Draw(BRect update)
+	{
+		BRect bounds = Bounds();
+		float frame = _Frame();
+		// the dark case the wheels sit in
+		FillGradient(this, bounds, Detail::MakeColor(80, 82, 92),
+			Detail::MakeColor(28, 29, 36), frame);
+		float rowHeight = _RowHeight();
+		float middle = floorf((bounds.top + bounds.bottom) / 2);
+		for (int32 i = 0; i < (int32)fComponents.size(); i++) {
+			BRect wheel = _WheelFrame(i);
+			_DrawWheel(i, wheel, middle, rowHeight);
+		}
+		// the glass band
+		BRect band(bounds.left + frame * 0.4f, middle - rowHeight / 2,
+			bounds.right - frame * 0.4f, middle + rowHeight / 2);
+		PushState();
+		SetDrawingMode(B_OP_ALPHA);
+		SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+		rgb_color top = Detail::MakeColor(196, 204, 236, 120);
+		rgb_color bottom = Detail::MakeColor(110, 124, 190, 130);
+		rgb_color tint;
+		if (CurrentTint(&tint)) {
+			top = MixColors(top, tint, 0.3f);
+			bottom = MixColors(bottom, tint, 0.4f);
+			top.alpha = 120;
+			bottom.alpha = 130;
+		}
+		BGradientLinear glass(band.LeftTop(), band.LeftBottom());
+		glass.AddColor(top, 0);
+		glass.AddColor(bottom, 255);
+		FillRect(band, glass);
+		SetHighColor(Detail::MakeColor(70, 80, 120, 180));
+		StrokeLine(band.LeftTop(), band.RightTop());
+		StrokeLine(band.LeftBottom(), band.RightBottom());
+		SetHighColor(Detail::MakeColor(255, 255, 255, 110));
+		StrokeLine(band.LeftTop() + BPoint(0, 1), band.RightTop() + BPoint(0, 1));
+		PopState();
+		if (IsFocus() && Window() != NULL && Window()->IsActive()
+			&& _Valid(fFocusComponent)) {
+			SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
+			BRect wheel = _WheelFrame(fFocusComponent);
+			StrokeRect(BRect(wheel.left + 1, band.top + 1, wheel.right - 1,
+				band.bottom - 1));
+		}
+	}
+
+	virtual void MouseDown(BPoint where)
+	{
+		if (!IsEnabled())
+			return;
+		MakeFocus(true);
+		int32 component = _ComponentAt(where);
+		if (component < 0)
+			return;
+		fFocusComponent = component;
+		fMouseComponent = component;
+		fMouseStart = where;
+		fMouseOffset = fComponents[component].offset;
+		fMouseDragged = false;
+		fTicker.Stop();
+		SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS
+			| B_NO_POINTER_HISTORY);
+	}
+
+	virtual void MouseMoved(BPoint where, uint32 transit, const BMessage* drag)
+	{
+		if (fMouseComponent < 0)
+			return;
+		if (fabsf(where.y - fMouseStart.y) > 4)
+			fMouseDragged = true;
+		if (fMouseDragged) {
+			fComponents[fMouseComponent].offset = _Clamp(fMouseComponent,
+				fMouseOffset - (where.y - fMouseStart.y), true);
+			Invalidate(_WheelFrame(fMouseComponent));
+		}
+	}
+
+	virtual void MouseUp(BPoint where)
+	{
+		int32 component = fMouseComponent;
+		fMouseComponent = -1;
+		if (component < 0)
+			return;
+		if (fMouseDragged) {
+			_Settle(component);
+			return;
+		}
+		// a tap on a row above or below the band turns it in
+		float middle = (Bounds().top + Bounds().bottom) / 2;
+		int32 steps = (int32)roundf((where.y - middle) / _RowHeight());
+		if (steps != 0)
+			_SettleOn(component, fComponents[component].selected + steps);
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		switch (message->what) {
+			case B_MOUSE_WHEEL_CHANGED:
+			{
+				if (!IsEnabled())
+					return;
+				float pixels;
+				if (message->FindFloat("be:wheel_pixel_delta_y", &pixels)
+						== B_OK) {
+					int32 phase = message->GetInt32("be:wheel_phase",
+						Detail::kWheelPhaseNone);
+					if (fSpinning < 0) {
+						BPoint where;
+						uint32 buttons;
+						GetMouse(&where, &buttons, false);
+						fSpinning = _ComponentAt(where);
+						fTicker.Stop();
+						if (fSpinning < 0)
+							return;
+						fFocusComponent = fSpinning;
+					}
+					Component& wheel = fComponents[fSpinning];
+					wheel.offset = _Clamp(fSpinning, wheel.offset + pixels,
+						true);
+					Invalidate(_WheelFrame(fSpinning));
+					if (phase == Detail::kWheelPhaseEnded
+						|| phase == Detail::kWheelPhaseNone) {
+						int32 component = fSpinning;
+						fSpinning = -1;
+						_Settle(component);
+					}
+					return;
+				}
+				float steps = message->GetFloat("be:wheel_delta_y", 0);
+				if (steps == 0)
+					return;
+				BPoint where;
+				uint32 buttons;
+				GetMouse(&where, &buttons, false);
+				int32 component = _ComponentAt(where);
+				if (component >= 0) {
+					_SettleOn(component, fComponents[component].selected
+						+ (int32)steps);
+				}
+				return;
+			}
+			case 'mVpk':
+			{
+				bigtime_t now = system_time();
+				bool running = false;
+				for (size_t i = 0; i < fComponents.size(); i++) {
+					Component& wheel = fComponents[i];
+					if (wheel.animationStart == 0)
+						continue;
+					float t = (now - wheel.animationStart) / 250000.0f;
+					wheel.offset = wheel.animationFrom + (wheel.animationTo
+						- wheel.animationFrom) * Detail::EaseOut(t);
+					if (t >= 1) {
+						wheel.offset = wheel.animationTo;
+						wheel.animationStart = 0;
+					} else
+						running = true;
+				}
+				if (!running)
+					fTicker.Stop();
+				Invalidate();
+				return;
+			}
+		}
+		BControl::MessageReceived(message);
+	}
+
+	virtual void KeyDown(const char* bytes, int32 numBytes)
+	{
+		if (numBytes == 1 && _Valid(fFocusComponent)) {
+			switch (bytes[0]) {
+				case B_UP_ARROW:
+					_SettleOn(fFocusComponent,
+						fComponents[fFocusComponent].selected - 1);
+					return;
+				case B_DOWN_ARROW:
+					_SettleOn(fFocusComponent,
+						fComponents[fFocusComponent].selected + 1);
+					return;
+				case B_LEFT_ARROW:
+					if (fFocusComponent > 0) {
+						fFocusComponent--;
+						Invalidate();
+					}
+					return;
+				case B_RIGHT_ARROW:
+					if (fFocusComponent + 1 < (int32)fComponents.size()) {
+						fFocusComponent++;
+						Invalidate();
+					}
+					return;
+			}
+		}
+		BControl::KeyDown(bytes, numBytes);
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		fTicker.Stop();
+		BControl::DetachedFromWindow();
+	}
+
+protected:
+	// Called when a wheel settles on another row, before the message goes:
+	// a DatePicker fixes up the other wheels here.
+	virtual void RowSelected(int32 component, int32 row) {}
+
+private:
+	struct Component {
+		std::vector<BString> rows;
+		std::vector<bool> disabled;
+		int32 selected = 0;
+		float offset = 0;
+		float weight = 1;
+		alignment align = B_ALIGN_CENTER;
+		float animationFrom = 0;
+		float animationTo = 0;
+		bigtime_t animationStart = 0;
+	};
+
+	bool _Valid(int32 component) const
+	{
+		return component >= 0 && component < (int32)fComponents.size();
+	}
+
+	float _RowHeight() const { return ceilf(be_plain_font->Size() * 3.0f); }
+	float _Frame() const { return ceilf(be_plain_font->Size() * 0.7f); }
+
+	BRect _WheelFrame(int32 component) const
+	{
+		BRect bounds = Bounds().InsetByCopy(_Frame(), _Frame() * 0.6f);
+		float total = 0;
+		for (size_t i = 0; i < fComponents.size(); i++)
+			total += fComponents[i].weight;
+		float gap = 3;
+		float width = bounds.Width() + 1 - gap * (fComponents.size() - 1);
+		float left = bounds.left;
+		for (int32 i = 0; i < component; i++)
+			left += floorf(width * fComponents[i].weight / total) + gap;
+		float right = component == (int32)fComponents.size() - 1
+			? bounds.right
+			: left + floorf(width * fComponents[component].weight / total) - 1;
+		if (Detail::IsRightToLeft()) {
+			// the first component on the right
+			float mirroredLeft = bounds.left + bounds.right - right;
+			right = bounds.left + bounds.right - left;
+			left = mirroredLeft;
+		}
+		return BRect(left, bounds.top, right, bounds.bottom);
+	}
+
+	int32 _ComponentAt(BPoint where) const
+	{
+		for (int32 i = 0; i < (int32)fComponents.size(); i++) {
+			BRect wheel = _WheelFrame(i);
+			if (where.x >= wheel.left - 2 && where.x <= wheel.right + 2)
+				return i;
+		}
+		return -1;
+	}
+
+	float _Clamp(int32 component, float offset, bool elastic) const
+	{
+		float last = std::max((int32)0,
+			(int32)fComponents[component].rows.size() - 1) * _RowHeight();
+		if (offset < 0)
+			return elastic ? offset * 0.4f : 0;
+		if (offset > last)
+			return elastic ? last + (offset - last) * 0.4f : last;
+		return offset;
+	}
+
+	void _DrawWheel(int32 index, BRect wheel, float middle, float rowHeight)
+	{
+		const Component& component = fComponents[index];
+		// the drum: white in the middle, darker toward the edges
+		BGradientLinear drum(wheel.LeftTop(), wheel.LeftBottom());
+		drum.AddColor(Detail::MakeColor(88, 88, 96), 0);
+		drum.AddColor(Detail::MakeColor(236, 236, 240), 70);
+		drum.AddColor(Detail::MakeColor(255, 255, 255), 128);
+		drum.AddColor(Detail::MakeColor(236, 236, 240), 185);
+		drum.AddColor(Detail::MakeColor(88, 88, 96), 255);
+		FillRect(wheel, drum);
+		SetHighColor(Detail::MakeColor(20, 20, 26));
+		StrokeRect(wheel.InsetByCopy(-1, -1));
+
+		PushState();
+		BRegion clip(wheel);
+		ConstrainClippingRegion(&clip);
+		SetDrawingMode(B_OP_ALPHA);
+		SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+		font_height metrics;
+		GetFontHeight(&metrics);
+		float radius = (wheel.Height() + 1) / 2;
+		float first = floorf((component.offset - radius) / rowHeight) - 1;
+		float last = ceilf((component.offset + radius) / rowHeight) + 1;
+		for (int32 row = std::max((int32)0, (int32)first);
+				row <= last && row < (int32)component.rows.size(); row++) {
+			// along the drum: rows bunch up and fade toward its edges
+			float distance = row * rowHeight - component.offset;
+			// a little more than a quarter turn shows on each side
+			float angle = distance / (radius * 1.25f);
+			if (fabsf(angle) >= 1.3f)
+				continue;
+			float y = middle + sinf(angle) * radius * 1.1f;
+			float fade = cosf(angle) * cosf(angle);
+			rgb_color color = IsRowEnabled(index, row)
+				? Detail::MakeColor(24, 24, 28) : Detail::MakeColor(160, 160,
+					166);
+			color.alpha = (uint8)(255 * fmaxf(0.15f, fade));
+			SetHighColor(color);
+			const char* text = component.rows[row].String();
+			float width = StringWidth(text);
+			float inset = ceilf(be_plain_font->Size() * 0.6f);
+			float x;
+			if (component.align == B_ALIGN_LEFT)
+				x = wheel.left + inset;
+			else if (component.align == B_ALIGN_RIGHT)
+				x = wheel.right - inset - width;
+			else
+				x = floorf((wheel.left + wheel.right - width) / 2);
+			DrawString(text, BPoint(x, roundf(y + (metrics.ascent
+				- metrics.descent) / 2 * fade)));
+		}
+		PopState();
+	}
+
+	void _AnimateTo(int32 component, float offset)
+	{
+		Component& wheel = fComponents[component];
+		wheel.animationFrom = wheel.offset;
+		wheel.animationTo = offset;
+		wheel.animationStart = system_time();
+		if (!fTicker.IsRunning())
+			fTicker.Start(this, 'mVpk');
+	}
+
+	void _Settle(int32 component)
+	{
+		Component& wheel = fComponents[component];
+		_SettleOn(component, (int32)roundf(_Clamp(component, wheel.offset,
+			false) / _RowHeight()));
+	}
+
+	void _SettleOn(int32 component, int32 row)
+	{
+		Component& wheel = fComponents[component];
+		if (wheel.rows.empty())
+			return;
+		row = std::max((int32)0, std::min((int32)wheel.rows.size() - 1, row));
+		// a disabled row: the nearest enabled one
+		if (!IsRowEnabled(component, row)) {
+			for (int32 distance = 1; distance < (int32)wheel.rows.size();
+					distance++) {
+				if (row - distance >= 0
+					&& IsRowEnabled(component, row - distance)) {
+					row -= distance;
+					break;
+				}
+				if (row + distance < (int32)wheel.rows.size()
+					&& IsRowEnabled(component, row + distance)) {
+					row += distance;
+					break;
+				}
+			}
+		}
+		bool changed = row != wheel.selected;
+		wheel.selected = row;
+		_AnimateTo(component, row * _RowHeight());
+		if (changed) {
+			RowSelected(component, row);
+			if (Message() != NULL) {
+				BMessage message(*Message());
+				message.AddInt32("component", component);
+				message.AddInt32("row", row);
+				Invoke(&message);
+			}
+		}
+	}
+
+	std::vector<Component> fComponents;
+	int32 fFocusComponent;
+	int32 fSpinning;
+	int32 fVisibleRows;
+	int32 fMouseComponent = -1;
+	BPoint fMouseStart;
+	float fMouseOffset = 0;
+	bool fMouseDragged = false;
+	Detail::Ticker fTicker;
+};
+
+
+// #pragma mark - DatePicker (version 5)
+
+enum DatePickerMode {
+	B_DATE_PICKER_DATE,			// month, day, year (in the locale's order)
+	B_DATE_PICKER_TIME,			// hour, minute (and AM/PM on a 12-hour clock)
+	B_DATE_PICKER_DATE_AND_TIME,	// day, hour, minute
+	B_DATE_PICKER_COUNTDOWN		// hours and minutes of a duration
+};
+
+
+// Wheels for a date, a time or a duration (UIDatePicker). The value is a
+// time_t in local time (Time()), or seconds for a countdown (Duration()).
+// The message goes with "be:value" (the time_t or the seconds) when the
+// wheels settle on another value. Limits keep the days and times outside
+// them out of reach; the minute wheel can go in steps (5, 15).
+class DatePicker : public PickerView {
+public:
+	DatePicker(const char* name, BMessage* message,
+		DatePickerMode mode = B_DATE_PICKER_DATE)
+		:
+		PickerView(name, NULL),
+		fMode(mode),
+		fMinuteInterval(1),
+		fMinimum(0),
+		fMaximum(0),
+		f24Hour(true),
+		fDayCount(0)
+	{
+		fMessage = message;
+		BFormattingConventions conventions;
+		if (BLocale::Default()->GetFormattingConventions(&conventions) == B_OK)
+			f24Hour = conventions.Use24HourClock();
+		fTime = time(NULL);
+		_Build();
+	}
+
+	virtual ~DatePicker()
+	{
+		delete fMessage;
+	}
+
+	void SetMode(DatePickerMode mode)
+	{
+		fMode = mode;
+		_Build();
+	}
+
+	DatePickerMode Mode() const { return fMode; }
+
+	void SetTime(time_t value)
+	{
+		fTime = _Limit(value);
+		_ShowValue(false);
+	}
+
+	time_t Time() const { return fTime; }
+
+	void SetDuration(int32 seconds)
+	{
+		fDuration = std::max((int32)0, std::min(seconds, 24 * 3600 - 60));
+		_ShowValue(false);
+	}
+
+	int32 Duration() const { return fDuration; }
+
+	// 0 for no limit.
+	void SetLimits(time_t minimum, time_t maximum)
+	{
+		fMinimum = minimum;
+		fMaximum = maximum;
+		_Build();
+	}
+
+	void SetMinuteInterval(int32 minutes)
+	{
+		if (minutes < 1 || 60 % minutes != 0)
+			minutes = 1;
+		fMinuteInterval = minutes;
+		_Build();
+	}
+
+	void Use24HourClock(bool use)
+	{
+		f24Hour = use;
+		_Build();
+	}
+
+protected:
+	virtual void RowSelected(int32 component, int32 row)
+	{
+		_ReadWheels();
+		if (fMode == B_DATE_PICKER_DATE) {
+			// February has no 30th: the day wheel shows what this month has
+			_UpdateDays();
+		}
+		time_t limited = _Limit(fTime);
+		if (limited != fTime) {
+			fTime = limited;
+			_ShowValue(true);
+		}
+		if (fMessage != NULL) {
+			BMessage message(*fMessage);
+			if (fMode == B_DATE_PICKER_COUNTDOWN)
+				message.AddInt32("be:value", fDuration);
+			else
+				message.AddInt64("be:value", (int64)fTime);
+			Invoke(&message);
+		}
+	}
+
+private:
+	// what each wheel holds
+	enum Field { kMonth, kDay, kYear, kDayOfYear, kHour, kMinute, kHalf,
+		kHours, kMinutes };
+
+	void _Build()
+	{
+		RemoveAllComponents();
+		fFields.clear();
+		BDateFormat format;
+		switch (fMode) {
+			case B_DATE_PICKER_DATE:
+			{
+				// the locale's order of month, day and year
+				BDateElement* elements = NULL;
+				int count = 0;
+				std::vector<Field> order;
+				if (format.GetFields(elements, count, B_SHORT_DATE_FORMAT)
+						== B_OK) {
+					for (int i = 0; i < count; i++) {
+						if (elements[i] == B_DATE_ELEMENT_MONTH)
+							order.push_back(kMonth);
+						else if (elements[i] == B_DATE_ELEMENT_DAY)
+							order.push_back(kDay);
+						else if (elements[i] == B_DATE_ELEMENT_YEAR)
+							order.push_back(kYear);
+					}
+					free(elements);
+				}
+				if (order.size() != 3) {
+					order.clear();
+					order.push_back(kMonth);
+					order.push_back(kDay);
+					order.push_back(kYear);
+				}
+				for (size_t i = 0; i < order.size(); i++)
+					_AddField(order[i]);
+				break;
+			}
+			case B_DATE_PICKER_TIME:
+				_AddField(kHour);
+				_AddField(kMinute);
+				if (!f24Hour)
+					_AddField(kHalf);
+				break;
+			case B_DATE_PICKER_DATE_AND_TIME:
+				_AddField(kDayOfYear);
+				_AddField(kHour);
+				_AddField(kMinute);
+				if (!f24Hour)
+					_AddField(kHalf);
+				break;
+			case B_DATE_PICKER_COUNTDOWN:
+				_AddField(kHours);
+				_AddField(kMinutes);
+				break;
+		}
+		_ShowValue(false);
+	}
+
+	void _AddField(Field field)
+	{
+		std::vector<BString> rows;
+		BDateFormat format;
+		float weight = 1;
+		alignment align = B_ALIGN_CENTER;
+		BString text;
+		switch (field) {
+			case kMonth:
+				for (int month = 1; month <= 12; month++) {
+					text.Truncate(0);
+					if (format.GetMonthName(month, text, B_FULL_DATE_FORMAT)
+							!= B_OK)
+						text.SetToFormat("%d", month);
+					rows.push_back(text);
+				}
+				weight = 2.2f;
+				align = B_ALIGN_LEFT;
+				break;
+			case kDay:
+				for (int day = 1; day <= 31; day++) {
+					text.SetToFormat("%d", day);
+					rows.push_back(text);
+				}
+				break;
+			case kYear:
+			{
+				int32 first = _Year(fMinimum != 0 ? fMinimum : 0, 1900);
+				int32 last = _Year(fMaximum != 0 ? fMaximum : 0, 2100);
+				fFirstYear = first;
+				for (int32 year = first; year <= last; year++) {
+					text.SetToFormat("%" B_PRId32, year);
+					rows.push_back(text);
+				}
+				weight = 1.4f;
+				break;
+			}
+			case kDayOfYear:
+			{
+				// a year of days around today: "Wed 4 Dec", "Today"
+				fDayCount = 0;
+				time_t today = _StartOfDay(time(NULL));
+				fFirstDay = today - 182 * 86400;
+				if (fMinimum != 0 && _StartOfDay(fMinimum) > fFirstDay)
+					fFirstDay = _StartOfDay(fMinimum);
+				time_t lastDay = today + 182 * 86400;
+				if (fMaximum != 0 && _StartOfDay(fMaximum) < lastDay)
+					lastDay = _StartOfDay(fMaximum);
+				for (time_t day = fFirstDay; day <= lastDay;
+						day = _AddDays(day, 1)) {
+					if (day == today)
+						text = Detail::KitString("Today");
+					else {
+						BDateFormat dates;
+						dates.Format(text, day, B_MEDIUM_DATE_FORMAT);
+					}
+					rows.push_back(text);
+					fDayCount++;
+				}
+				weight = 2.6f;
+				align = B_ALIGN_RIGHT;
+				break;
+			}
+			case kHour:
+				for (int hour = 0; hour < 24; hour++) {
+					if (f24Hour)
+						text.SetToFormat("%02d", hour);
+					else if (hour < 12)
+						text.SetToFormat("%d", hour == 0 ? 12 : hour);
+					else
+						break;
+					rows.push_back(text);
+				}
+				align = B_ALIGN_RIGHT;
+				break;
+			case kMinute:
+				for (int minute = 0; minute < 60; minute += fMinuteInterval) {
+					text.SetToFormat("%02d", minute);
+					rows.push_back(text);
+				}
+				align = B_ALIGN_LEFT;
+				break;
+			case kHalf:
+				rows.push_back(Detail::KitString("AM"));
+				rows.push_back(Detail::KitString("PM"));
+				break;
+			case kHours:
+				for (int hours = 0; hours < 24; hours++) {
+					text.SetToFormat(Detail::KitString("%d hours"), hours);
+					rows.push_back(text);
+				}
+				weight = 1.4f;
+				break;
+			case kMinutes:
+				for (int minutes = 0; minutes < 60; minutes += fMinuteInterval) {
+					text.SetToFormat(Detail::KitString("%d min"), minutes);
+					rows.push_back(text);
+				}
+				weight = 1.4f;
+				break;
+		}
+		int32 component = AddComponent(weight, align);
+		SetRows(component, rows);
+		fFields.push_back(field);
+	}
+
+	static int32 _Year(time_t value, int32 fallback)
+	{
+		if (value == 0)
+			return fallback;
+		struct tm parts;
+		localtime_r(&value, &parts);
+		return parts.tm_year + 1900;
+	}
+
+	static time_t _StartOfDay(time_t value)
+	{
+		struct tm parts;
+		localtime_r(&value, &parts);
+		parts.tm_hour = parts.tm_min = parts.tm_sec = 0;
+		parts.tm_isdst = -1;
+		return mktime(&parts);
+	}
+
+	static time_t _AddDays(time_t value, int32 days)
+	{
+		struct tm parts;
+		localtime_r(&value, &parts);
+		parts.tm_mday += days;
+		parts.tm_isdst = -1;
+		return mktime(&parts);
+	}
+
+	time_t _Limit(time_t value) const
+	{
+		if (fMinimum != 0 && value < fMinimum)
+			return fMinimum;
+		if (fMaximum != 0 && value > fMaximum)
+			return fMaximum;
+		return value;
+	}
+
+	void _ShowValue(bool animated)
+	{
+		struct tm parts;
+		localtime_r(&fTime, &parts);
+		for (int32 i = 0; i < (int32)fFields.size(); i++) {
+			int32 row = 0;
+			switch (fFields[i]) {
+				case kMonth: row = parts.tm_mon; break;
+				case kDay: row = parts.tm_mday - 1; break;
+				case kYear: row = parts.tm_year + 1900 - fFirstYear; break;
+				case kDayOfYear:
+				{
+					time_t day = _StartOfDay(fTime);
+					row = (int32)roundf((day - fFirstDay) / 86400.0f);
+					break;
+				}
+				case kHour:
+					row = f24Hour ? parts.tm_hour : parts.tm_hour % 12;
+					break;
+				case kMinute: row = parts.tm_min / fMinuteInterval; break;
+				case kHalf: row = parts.tm_hour >= 12 ? 1 : 0; break;
+				case kHours: row = fDuration / 3600; break;
+				case kMinutes:
+					row = fDuration % 3600 / 60 / fMinuteInterval;
+					break;
+			}
+			SelectRow(i, row, animated);
+		}
+		if (fMode == B_DATE_PICKER_DATE)
+			_UpdateDays();
+	}
+
+	void _ReadWheels()
+	{
+		struct tm parts;
+		localtime_r(&fTime, &parts);
+		int32 hour12 = parts.tm_hour % 12;
+		bool pm = parts.tm_hour >= 12;
+		int32 hours = fDuration / 3600, minutes = fDuration % 3600 / 60;
+		time_t day = 0;
+		for (int32 i = 0; i < (int32)fFields.size(); i++) {
+			int32 row = SelectedRow(i);
+			switch (fFields[i]) {
+				case kMonth: parts.tm_mon = row; break;
+				case kDay: parts.tm_mday = row + 1; break;
+				case kYear: parts.tm_year = fFirstYear + row - 1900; break;
+				case kDayOfYear: day = _AddDays(fFirstDay, row); break;
+				case kHour:
+					if (f24Hour)
+						parts.tm_hour = row;
+					else
+						hour12 = row;
+					break;
+				case kMinute: parts.tm_min = row * fMinuteInterval; break;
+				case kHalf: pm = row == 1; break;
+				case kHours: hours = row; break;
+				case kMinutes: minutes = row * fMinuteInterval; break;
+			}
+		}
+		if (!f24Hour)
+			parts.tm_hour = hour12 + (pm ? 12 : 0);
+		if (day != 0) {
+			struct tm date;
+			localtime_r(&day, &date);
+			parts.tm_year = date.tm_year;
+			parts.tm_mon = date.tm_mon;
+			parts.tm_mday = date.tm_mday;
+		}
+		if (fMode == B_DATE_PICKER_DATE) {
+			// stay inside the month: the 31st of a 30-day month is the 30th
+			int32 days = BDate(parts.tm_year + 1900, parts.tm_mon + 1, 1)
+				.DaysInMonth();
+			if (parts.tm_mday > days)
+				parts.tm_mday = days;
+		}
+		parts.tm_sec = 0;
+		parts.tm_isdst = -1;
+		fTime = mktime(&parts);
+		fDuration = hours * 3600 + minutes * 60;
+	}
+
+	void _UpdateDays()
+	{
+		struct tm parts;
+		localtime_r(&fTime, &parts);
+		int32 days = BDate(parts.tm_year + 1900, parts.tm_mon + 1, 1)
+			.DaysInMonth();
+		for (int32 i = 0; i < (int32)fFields.size(); i++) {
+			if (fFields[i] != kDay)
+				continue;
+			for (int32 day = 0; day < 31; day++)
+				SetRowEnabled(i, day, day < days);
+			if (SelectedRow(i) >= days)
+				SelectRow(i, days - 1, true);
+		}
+	}
+
+	DatePickerMode fMode;
+	int32 fMinuteInterval;
+	time_t fMinimum;
+	time_t fMaximum;
+	bool f24Hour;
+	time_t fTime;
+	int32 fDuration = 0;
+	int32 fFirstYear = 1900;
+	time_t fFirstDay = 0;
+	int32 fDayCount;
+	std::vector<Field> fFields;
+	BMessage* fMessage;
+};
+
+
+// #pragma mark - MonthView (version 5)
+
+// A month of days in a grid (the calendar of iOS's Calendar): the month's
+// name with arrows to the months before and after, the days of the week, and
+// six weeks of days. Today is marked; a tap selects a day and sends the
+// message with "year", "month" (1-12) and "day"; a swipe across turns the
+// month. Days can carry a dot (events on them).
+class MonthView : public BControl {
+public:
+	MonthView(const char* name, BMessage* message)
+		:
+		BControl(name, NULL, message, B_WILL_DRAW | B_NAVIGABLE
+			| B_FULL_UPDATE_ON_RESIZE),
+		fSwiped(0)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+		fSelected = BDate::CurrentDate(B_LOCAL_TIME);
+		fShown = BDate(fSelected.Year(), fSelected.Month(), 1);
+		BWeekday first = B_WEEKDAY_SUNDAY;
+		BDateFormat format;
+		if (format.GetStartOfWeek(&first) == B_OK)
+			fFirstWeekday = first;
+		else
+			fFirstWeekday = B_WEEKDAY_SUNDAY;
+	}
+
+	void SetDate(const BDate& date)
+	{
+		if (!date.IsValid())
+			return;
+		fSelected = date;
+		ShowMonth(date.Year(), date.Month());
+	}
+
+	BDate Date() const { return fSelected; }
+
+	void ShowMonth(int32 year, int32 month)
+	{
+		fShown = BDate(year, month, 1);
+		Invalidate();
+	}
+
+	int32 ShownYear() const { return fShown.Year(); }
+	int32 ShownMonth() const { return fShown.Month(); }
+
+	// A dot under the day.
+	void SetMarked(const BDate& date, bool marked)
+	{
+		int32 key = _Key(date);
+		std::vector<int32>::iterator found = std::find(fMarked.begin(),
+			fMarked.end(), key);
+		if (marked && found == fMarked.end())
+			fMarked.push_back(key);
+		else if (!marked && found != fMarked.end())
+			fMarked.erase(found);
+		Invalidate();
+	}
+
+	void ClearMarks() { fMarked.clear(); Invalidate(); }
+
+	virtual BSize MinSize()
+	{
+		float cell = ceilf(TargetSize() * 0.85f);
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(cell * 7, _HeaderHeight() + cell * 6));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
+	}
+
+	virtual void Draw(BRect update)
+	{
+		BRect bounds = Bounds();
+		rgb_color panel = ui_color(B_PANEL_BACKGROUND_COLOR);
+		rgb_color text = ui_color(B_PANEL_TEXT_COLOR);
+		bool dark = panel.IsDark();
+		SetHighColor(panel);
+		FillRect(update);
+		float size = be_plain_font->Size();
+		float header = _HeaderHeight();
+
+		// the month and the arrows
+		BRect title(bounds.left, bounds.top, bounds.right,
+			bounds.top + header * 0.6f);
+		BDateFormat format;
+		BString month, label;
+		format.GetMonthName(fShown.Month(), month, B_FULL_DATE_FORMAT);
+		label.SetToFormat("%s %" B_PRId32, month.String(), fShown.Year());
+		BFont bold(be_bold_font);
+		bold.SetSize(ceilf(size * 1.3f));
+		SetFont(&bold);
+		DrawCentered(this, label.String(), title, text,
+			Detail::MakeColor(0, 0, 0, 0));
+		float glyph = ceilf(size * 1.2f);
+		float y = (title.top + title.bottom) / 2;
+		DrawGlyph(this, B_GLYPH_BACK, BRect(title.left + size,
+			y - glyph / 2, title.left + size + glyph, y + glyph / 2), text);
+		DrawGlyph(this, B_GLYPH_CHEVRON, BRect(title.right - size - glyph,
+			y - glyph / 2, title.right - size, y + glyph / 2), text);
+
+		// the days of the week
+		BFont small(be_plain_font);
+		small.SetSize(ceilf(size * 0.85f));
+		SetFont(&small);
+		float cellWidth = (bounds.Width() + 1) / 7;
+		rgb_color secondary = MixColors(panel, text, 0.55f);
+		for (int32 column = 0; column < 7; column++) {
+			int32 weekday = _WeekdayOfColumn(column);
+			BString name;
+			format.GetDayName(weekday, name, B_SHORT_DATE_FORMAT);
+			BRect cell(_ColumnLeft(column, cellWidth), title.bottom,
+				_ColumnLeft(column, cellWidth) + cellWidth - 1,
+				bounds.top + header - 1);
+			DrawCentered(this, name.String(), cell, secondary,
+				Detail::MakeColor(0, 0, 0, 0));
+		}
+		SetHighColor(MixColors(panel, text, 0.2f));
+		StrokeLine(BPoint(bounds.left, bounds.top + header - 1),
+			BPoint(bounds.right, bounds.top + header - 1));
+
+		// the days
+		BFont plain(be_plain_font);
+		plain.SetSize(ceilf(size * 1.15f));
+		BDate today = BDate::CurrentDate(B_LOCAL_TIME);
+		int32 lead = _LeadingDays();
+		int32 days = fShown.DaysInMonth();
+		float cellHeight = (bounds.bottom - bounds.top - header + 1) / 6;
+		for (int32 index = 0; index < 42; index++) {
+			int32 day = index - lead + 1;
+			BDate date = _DateOfIndex(index);
+			BRect cell = _Cell(index, cellWidth, cellHeight, header);
+			if (!cell.Intersects(update))
+				continue;
+			bool inMonth = day >= 1 && day <= days;
+			bool selected = date == fSelected;
+			bool isToday = date == today;
+			rgb_color color = inMonth ? text : MixColors(panel, text, 0.35f);
+			float radius = fminf(cell.Width(), cell.Height()) * 0.42f;
+			BPoint center((cell.left + cell.right) / 2,
+				(cell.top + cell.bottom) / 2);
+			if (selected) {
+				rgb_color top = Detail::MakeColor(64, 132, 230);
+				rgb_color bottom = Detail::MakeColor(24, 88, 196);
+				Detail::TintColors(top, bottom);
+				SetHighColor(bottom);
+				FillEllipse(center, radius, radius);
+				color = Detail::MakeColor(255, 255, 255);
+			} else if (isToday) {
+				SetHighColor(Detail::MakeColor(220, 50, 40));
+				SetPenSize(fmaxf(1.0f, roundf(size * 0.12f)));
+				StrokeEllipse(center, radius, radius);
+				SetPenSize(1);
+			}
+			SetFont(isToday || selected ? &bold : &plain);
+			if (isToday || selected) {
+				BFont emphasis(be_bold_font);
+				emphasis.SetSize(plain.Size());
+				SetFont(&emphasis);
+			}
+			BString number;
+			number.SetToFormat("%" B_PRId32, date.Day());
+			DrawCentered(this, number.String(), cell, color,
+				Detail::MakeColor(0, 0, 0, 0));
+			if (std::find(fMarked.begin(), fMarked.end(), _Key(date))
+					!= fMarked.end()) {
+				SetHighColor(selected ? Detail::MakeColor(255, 255, 255)
+					: dark ? Detail::MakeColor(150, 170, 200)
+						: Detail::MakeColor(110, 120, 140));
+				FillEllipse(BPoint(center.x, center.y + radius * 0.72f),
+					size * 0.16f, size * 0.16f);
+			}
+		}
+		if (IsFocus() && Window() != NULL && Window()->IsActive()) {
+			SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
+			int32 index = _IndexOf(fSelected);
+			if (index >= 0)
+				StrokeRect(_Cell(index, cellWidth, cellHeight, header));
+		}
+	}
+
+	virtual void MouseUp(BPoint where)
+	{
+		if (!IsEnabled())
+			return;
+		BRect bounds = Bounds();
+		float header = _HeaderHeight();
+		if (where.y < bounds.top + header * 0.6f) {
+			if (where.x < bounds.left + bounds.Width() / 4)
+				_Turn(Detail::IsRightToLeft() ? 1 : -1);
+			else if (where.x > bounds.right - bounds.Width() / 4)
+				_Turn(Detail::IsRightToLeft() ? -1 : 1);
+			return;
+		}
+		if (where.y < bounds.top + header)
+			return;
+		float cellWidth = (bounds.Width() + 1) / 7;
+		float cellHeight = (bounds.bottom - bounds.top - header + 1) / 6;
+		for (int32 index = 0; index < 42; index++) {
+			if (_Cell(index, cellWidth, cellHeight, header).Contains(where)) {
+				_Select(_DateOfIndex(index));
+				return;
+			}
+		}
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		float pixelsX, pixelsY;
+		if (message->what == B_MOUSE_WHEEL_CHANGED
+			&& message->FindFloat("be:wheel_pixel_delta_x", &pixelsX) == B_OK
+			&& message->FindFloat("be:wheel_pixel_delta_y", &pixelsY) == B_OK) {
+			int32 phase = message->GetInt32("be:wheel_phase",
+				Detail::kWheelPhaseNone);
+			if (phase == Detail::kWheelPhaseBegan)
+				fSwiped = 0;
+			fSwiped += pixelsX;
+			if (fSwiped != 0 && fabsf(fSwiped) > TargetSize()) {
+				_Turn(fSwiped > 0 ? 1 : -1);
+				fSwiped = fSwiped > 0 ? -1e6f : 1e6f;
+					// one month per swipe
+			}
+			if (phase == Detail::kWheelPhaseEnded)
+				fSwiped = 0;
+			if (pixelsX != 0 || fabsf(pixelsY) < 0.5f)
+				return;
+		} else if (message->what == B_MOUSE_WHEEL_CHANGED) {
+			float steps = message->GetFloat("be:wheel_delta_y", 0);
+			if (steps != 0) {
+				_Turn(steps > 0 ? 1 : -1);
+				return;
+			}
+		}
+		BControl::MessageReceived(message);
+	}
+
+	virtual void KeyDown(const char* bytes, int32 numBytes)
+	{
+		if (numBytes == 1) {
+			BDate date = fSelected;
+			switch (bytes[0]) {
+				case B_LEFT_ARROW: date.AddDays(-1); break;
+				case B_RIGHT_ARROW: date.AddDays(1); break;
+				case B_UP_ARROW: date.AddDays(-7); break;
+				case B_DOWN_ARROW: date.AddDays(7); break;
+				case B_PAGE_UP: _Turn(-1); return;
+				case B_PAGE_DOWN: _Turn(1); return;
+				default:
+					BControl::KeyDown(bytes, numBytes);
+					return;
+			}
+			_Select(date);
+			return;
+		}
+		BControl::KeyDown(bytes, numBytes);
+	}
+
+private:
+	static int32 _Key(const BDate& date)
+	{
+		return date.Year() * 10000 + date.Month() * 100 + date.Day();
+	}
+
+	float _HeaderHeight() const
+	{
+		return ceilf(be_plain_font->Size() * 4.4f);
+	}
+
+	int32 _WeekdayOfColumn(int32 column) const
+	{
+		return (fFirstWeekday - 1 + column) % 7 + 1;
+	}
+
+	float _ColumnLeft(int32 column, float cellWidth) const
+	{
+		if (Detail::IsRightToLeft())
+			column = 6 - column;
+		return floorf(Bounds().left + column * cellWidth);
+	}
+
+	BRect _Cell(int32 index, float cellWidth, float cellHeight,
+		float header) const
+	{
+		float left = _ColumnLeft(index % 7, cellWidth);
+		float top = floorf(Bounds().top + header + (index / 7) * cellHeight);
+		return BRect(left, top, left + ceilf(cellWidth) - 1,
+			top + ceilf(cellHeight) - 1);
+	}
+
+	int32 _LeadingDays() const
+	{
+		// DayOfWeek(): 1 Monday ... 7 Sunday, as BWeekday
+		return (fShown.DayOfWeek() - fFirstWeekday + 7) % 7;
+	}
+
+	BDate _DateOfIndex(int32 index) const
+	{
+		BDate date = fShown;
+		date.AddDays(index - _LeadingDays());
+		return date;
+	}
+
+	int32 _IndexOf(const BDate& date) const
+	{
+		for (int32 index = 0; index < 42; index++) {
+			if (_DateOfIndex(index) == date)
+				return index;
+		}
+		return -1;
+	}
+
+	void _Turn(int32 months)
+	{
+		fShown.AddMonths(months);
+		Invalidate();
+	}
+
+	void _Select(const BDate& date)
+	{
+		fSelected = date;
+		if (date.Month() != fShown.Month() || date.Year() != fShown.Year())
+			fShown = BDate(date.Year(), date.Month(), 1);
+		Invalidate();
+		if (Message() != NULL) {
+			BMessage message(*Message());
+			message.AddInt32("year", date.Year());
+			message.AddInt32("month", date.Month());
+			message.AddInt32("day", date.Day());
+			Invoke(&message);
+		}
+	}
+
+	BDate fSelected;
+	BDate fShown;
+	int32 fFirstWeekday;
+	std::vector<int32> fMarked;
+	float fSwiped;
+};
+
+
+// #pragma mark - ScrollView (version 5)
+
+class ScrollView;
+
+namespace Detail {
+
+// Sends the shell's "scroll to the top" (a tap on the status bar) to the
+// window's scroll views that want it.
+class ScrollToTopFilter : public BMessageFilter {
+public:
+	ScrollToTopFilter() : BMessageFilter('mVtt') {}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target);
+
+	std::vector<ScrollView*> fViews;
+};
+
+} // namespace Detail
+
+
+// Scrolling the way a finger expects (UIScrollView): the content follows
+// the finger and glides on, stretches past its ends and springs back, shows
+// thin indicators over the content only while it moves, and can scroll both
+// ways. Insets keep content clear of bars over it. A pull past the top can
+// refresh (SetRefreshMessage). A tap on the shell's status bar scrolls the
+// window's scroll view back to the top.
+//
+// The content is one view (often a BGroupView with a layout); it gets the
+// width of the scroll view, or its preferred width when scrolling sideways,
+// and its preferred height (height for width when it has one).
+class ScrollView : public BView {
+public:
+	ScrollView(const char* name, BView* content, bool horizontal = false,
+		bool vertical = true)
+		:
+		BView(name, B_WILL_DRAW | B_FRAME_EVENTS | B_DRAW_ON_CHILDREN
+			| B_NAVIGABLE_JUMP),
+		fContent(content),
+		fHorizontal(horizontal),
+		fVertical(vertical),
+		fBounces(true),
+		fShowIndicators(true),
+		fScrollsToTop(true),
+		fDragging(false),
+		fIndicatorAlpha(0),
+		fRefresh(NULL),
+		fRefreshing(false),
+		fRefreshArmed(false),
+		fRefreshPhase(0),
+		fZoom(1),
+		fMinZoom(1),
+		fMaxZoom(1)
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		if (fContent != NULL)
+			AddChild(fContent);
+	}
+
+	virtual ~ScrollView()
+	{
+		delete fRefresh;
+	}
+
+	BView* Content() const { return fContent; }
+
+	// Room kept clear around the content, as under a translucent bar.
+	void SetContentInsets(float left, float top, float right, float bottom)
+	{
+		fInsets = BRect(left, top, right, bottom);
+		_LayoutContent();
+	}
+
+	void SetBounces(bool bounces) { fBounces = bounces; }
+	void SetShowsIndicators(bool show) { fShowIndicators = show; Invalidate(); }
+
+	// Whether a tap on the status bar scrolls this view to the top (the
+	// default). When a window has several, only the first that wants it
+	// does.
+	void SetScrollsToTop(bool scrolls) { fScrollsToTop = scrolls; }
+
+	// A pull past the top shows a spinner and sends this message (to the
+	// window, or SetTarget()); call EndRefreshing() when the new content is
+	// in. NULL turns pull to refresh off. The view owns the message.
+	void SetRefreshMessage(BMessage* message)
+	{
+		delete fRefresh;
+		fRefresh = message;
+	}
+
+	void SetTarget(const BMessenger& target) { fTarget = target; }
+
+	void BeginRefreshing()
+	{
+		if (fRefreshing)
+			return;
+		fRefreshing = true;
+		fRefreshTicker.Start(this, 'mVrf', 1000000 / 12);
+		ScrollTo(BPoint(fOffset.x, -_RefreshHeight()), true);
+	}
+
+	void EndRefreshing()
+	{
+		if (!fRefreshing)
+			return;
+		fRefreshing = false;
+		fRefreshTicker.Stop();
+		if (fOffset.y < 0)
+			ScrollTo(BPoint(fOffset.x, 0), true);
+		Invalidate();
+	}
+
+	bool IsRefreshing() const { return fRefreshing; }
+
+	BPoint ScrollOffset() const { return fOffset; }
+
+	using BView::ScrollTo;
+
+	// Scrolling through BView (a scroll bar, a caller of BView::ScrollTo)
+	// goes through the scroll view's limits.
+	virtual void ScrollTo(BPoint offset) { ScrollTo(offset, false); }
+
+	// Keeps the offset inside the content unless animated past it.
+	void ScrollTo(BPoint offset, bool animated)
+	{
+		offset = _Clamped(offset);
+		if (!animated || Window() == NULL) {
+			fTicker.Stop();
+			_SetOffset(offset);
+			return;
+		}
+		fAnimationFrom = fOffset;
+		fAnimationTo = offset;
+		fAnimationStart = system_time();
+		fTicker.Start(this, 'mVsc');
+	}
+
+	void ScrollToTop(bool animated = true)
+	{
+		ScrollTo(BPoint(fOffset.x, -fInsets.top), animated);
+	}
+
+	// Scrolls as little as needed to show rect (in the content's
+	// coordinates).
+	void ScrollToRect(BRect rect, bool animated = true)
+	{
+		BPoint offset = fOffset;
+		float width = Bounds().Width() + 1 - fInsets.left - fInsets.right;
+		float height = Bounds().Height() + 1 - fInsets.top - fInsets.bottom;
+		if (rect.top < offset.y)
+			offset.y = rect.top;
+		else if (rect.bottom > offset.y + height)
+			offset.y = rect.bottom - height + 1;
+		if (rect.left < offset.x)
+			offset.x = rect.left;
+		else if (rect.right > offset.x + width)
+			offset.x = rect.right - width + 1;
+		ScrollTo(offset, animated);
+	}
+
+	// Pinch zoom: between the limits (1 and 1, no zoom, by default). The
+	// scroll view keeps the scale and calls Zoomed(); the content draws at
+	// that scale (a picture, a page) and changes its preferred size.
+	void SetZoomLimits(float minimum, float maximum)
+	{
+		fMinZoom = fminf(minimum, maximum);
+		fMaxZoom = fmaxf(minimum, maximum);
+		SetZoomScale(fZoom);
+	}
+
+	void SetZoomScale(float scale, BPoint center = BPoint(-1, -1))
+	{
+		scale = fmaxf(fMinZoom, fminf(fMaxZoom, scale));
+		if (scale == fZoom)
+			return;
+		fZoom = scale;
+		Zoomed(scale, center);
+		_LayoutContent();
+	}
+
+	float ZoomScale() const { return fZoom; }
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(TargetSize() * 2, TargetSize() * 2));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
+	}
+
+	virtual BSize PreferredSize()
+	{
+		BSize size = MinSize();
+		if (fContent != NULL) {
+			BSize content = fContent->PreferredSize();
+			size.width = fmaxf(size.width, fminf(content.width, 10000));
+			size.height = fmaxf(size.height, fminf(content.height, 10000));
+		}
+		return BLayoutUtils::ComposeSize(ExplicitPreferredSize(), size);
+	}
+
+	virtual void DoLayout()
+	{
+		_LayoutContent();
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		_LayoutContent();
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BView::AttachedToWindow();
+		BList* filters = Window()->CommonFilterList();
+		Detail::ScrollToTopFilter* filter = NULL;
+		for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+			filter = dynamic_cast<Detail::ScrollToTopFilter*>(
+				(BMessageFilter*)filters->ItemAt(i));
+			if (filter != NULL)
+				break;
+		}
+		if (filter == NULL) {
+			filter = new Detail::ScrollToTopFilter;
+			Window()->AddCommonFilter(filter);
+		}
+		filter->fViews.push_back(this);
+		_LayoutContent();
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		BList* filters = Window()->CommonFilterList();
+		for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+			Detail::ScrollToTopFilter* filter
+				= dynamic_cast<Detail::ScrollToTopFilter*>(
+					(BMessageFilter*)filters->ItemAt(i));
+			if (filter == NULL)
+				continue;
+			std::vector<ScrollView*>& views = filter->fViews;
+			views.erase(std::remove(views.begin(), views.end(), this),
+				views.end());
+		}
+		fTicker.Stop();
+		fFadeTicker.Stop();
+		fRefreshTicker.Stop();
+		BView::DetachedFromWindow();
+	}
+
+	virtual void Draw(BRect update)
+	{
+		// the pull to refresh area above the content
+		if (fRefresh == NULL || fOffset.y >= 0)
+			return;
+		BRect bounds = Bounds();
+		float height = _RefreshHeight();
+		BRect area(bounds.left, bounds.top, bounds.right,
+			bounds.top + fInsets.top - fOffset.y - 1);
+		rgb_color panel = ViewColor();
+		SetHighColor(MixColors(panel, make_color(0, 0, 0), 0.05f));
+		FillRect(area & update);
+		rgb_color text = MixColors(panel, ui_color(B_PANEL_TEXT_COLOR), 0.7f);
+		BPoint center((bounds.left + bounds.right) / 2,
+			area.bottom - height / 2);
+		float size = be_plain_font->Size();
+		if (fRefreshing) {
+			Detail::DrawSpinner(this, BPoint(center.x - size * 4, center.y),
+				ceilf(size * 0.9f), text, fRefreshPhase);
+			SetFont(be_plain_font);
+			DrawCentered(this, Detail::KitString("Updating…"),
+				BRect(center.x - size * 3, center.y - size, center.x + size * 6,
+					center.y + size), text, Detail::MakeColor(0, 0, 0, 0));
+		} else {
+			// an arrow that turns over once the pull is far enough
+			bool armed = -fOffset.y >= height;
+			float glyph = ceilf(size * 1.4f);
+			BRect box(center.x - size * 5 - glyph / 2, center.y - glyph / 2,
+				center.x - size * 5 + glyph / 2, center.y + glyph / 2);
+			DrawGlyph(this, armed ? B_GLYPH_CHEVRON_UP : B_GLYPH_CHEVRON_DOWN, box,
+				text);
+			SetFont(be_plain_font);
+			DrawCentered(this, armed ? Detail::KitString("Release to refresh")
+					: Detail::KitString("Pull down to refresh"),
+				BRect(center.x - size * 3.5f, center.y - size,
+					center.x + size * 7, center.y + size), text,
+				Detail::MakeColor(0, 0, 0, 0));
+		}
+	}
+
+	virtual void DrawAfterChildren(BRect update)
+	{
+		if (!fShowIndicators || fIndicatorAlpha <= 0 || fContent == NULL)
+			return;
+		BRect bounds = Bounds();
+		BSize content = _ContentSize();
+		float thickness = fmaxf(3.0f, roundf(be_plain_font->Size() * 0.3f));
+		float margin = 2;
+		PushState();
+		SetDrawingMode(B_OP_ALPHA);
+		SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_OVERLAY);
+		bool dark = ViewColor().IsDark();
+		rgb_color color = dark ? make_color(255, 255, 255) : make_color(0, 0, 0);
+		color.alpha = (uint8)(fIndicatorAlpha * (dark ? 140 : 120));
+		SetHighColor(color);
+		float viewHeight = bounds.Height() + 1 - fInsets.top - fInsets.bottom;
+		float viewWidth = bounds.Width() + 1 - fInsets.left - fInsets.right;
+		if (fVertical && content.height > viewHeight) {
+			float track = viewHeight - margin * 2 - thickness * 2;
+			float length = fmaxf(thickness * 3, track * viewHeight
+				/ content.height);
+			float position = fOffset.y / (content.height - viewHeight);
+			// shrinks while stretched past an end
+			float over = position < 0 ? -fOffset.y
+				: fmaxf(0.0f, fOffset.y - (content.height - viewHeight));
+			length = fmaxf(thickness * 2, length - over);
+			position = fmaxf(0.0f, fminf(1.0f, position));
+			float top = bounds.top + fInsets.top + margin
+				+ position * (track - length + thickness * 2);
+			BRect bar(bounds.right - margin - thickness, top,
+				bounds.right - margin, top + length);
+			if (Detail::IsRightToLeft())
+				bar.OffsetTo(bounds.left + margin, top);
+			FillRoundRect(bar, thickness / 2, thickness / 2);
+		}
+		if (fHorizontal && content.width > viewWidth) {
+			float track = viewWidth - margin * 2 - thickness * 2;
+			float length = fmaxf(thickness * 3, track * viewWidth
+				/ content.width);
+			float position = fmaxf(0.0f, fminf(1.0f, fOffset.x
+				/ (content.width - viewWidth)));
+			float left = bounds.left + fInsets.left + margin
+				+ position * (track - length + thickness * 2);
+			BRect bar(left, bounds.bottom - margin - thickness, left + length,
+				bounds.bottom - margin);
+			FillRoundRect(bar, thickness / 2, thickness / 2);
+		}
+		PopState();
+		(void)update;
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		switch (message->what) {
+			case B_MOUSE_WHEEL_CHANGED:
+				if (_Wheel(message))
+					return;
+				break;
+			case 'mVsc':
+			{
+				float t = (system_time() - fAnimationStart) / 300000.0f;
+				float eased = Detail::EaseOut(t);
+				BPoint offset(fAnimationFrom.x + (fAnimationTo.x
+					- fAnimationFrom.x) * eased, fAnimationFrom.y
+					+ (fAnimationTo.y - fAnimationFrom.y) * eased);
+				if (t >= 1) {
+					offset = fAnimationTo;
+					fTicker.Stop();
+					ScrollingEnded();
+				}
+				_SetOffset(offset);
+				return;
+			}
+			case 'mVfd':
+			{
+				if (system_time() < fFadeAt)
+					return;
+				fIndicatorAlpha -= 0.12f;
+				if (fIndicatorAlpha <= 0) {
+					fIndicatorAlpha = 0;
+					fFadeTicker.Stop();
+				}
+				Invalidate();
+				return;
+			}
+			case 'mVrf':
+				fRefreshPhase = (fRefreshPhase + 1) % 12;
+				if (fOffset.y < 0)
+					Invalidate(BRect(Bounds().left, Bounds().top,
+						Bounds().right, Bounds().top + fInsets.top - fOffset.y));
+				return;
+		}
+		BView::MessageReceived(message);
+	}
+
+	virtual void KeyDown(const char* bytes, int32 numBytes)
+	{
+		if (numBytes == 1) {
+			float page = Bounds().Height() - fInsets.top - fInsets.bottom
+				- be_plain_font->Size() * 2;
+			float line = be_plain_font->Size() * 3;
+			switch (bytes[0]) {
+				case B_UP_ARROW:
+					ScrollTo(fOffset - BPoint(0, line), true);
+					return;
+				case B_DOWN_ARROW:
+					ScrollTo(fOffset + BPoint(0, line), true);
+					return;
+				case B_PAGE_UP:
+					ScrollTo(fOffset - BPoint(0, page), true);
+					return;
+				case B_PAGE_DOWN: case B_SPACE:
+					ScrollTo(fOffset + BPoint(0, page), true);
+					return;
+				case B_HOME:
+					ScrollToTop();
+					return;
+				case B_END:
+					ScrollTo(BPoint(fOffset.x, 1e9f), true);
+					return;
+			}
+		}
+		BView::KeyDown(bytes, numBytes);
+	}
+
+protected:
+	// Hooks: a finger started scrolling, the offset changed, the scrolling
+	// (gliding, springing back) came to rest; the zoom scale changed.
+	virtual void ScrollingStarted() {}
+	virtual void Scrolled(BPoint offset) {}
+	virtual void ScrollingEnded() {}
+	virtual void Zoomed(float scale, BPoint center) {}
+
+private:
+	friend class Detail::ScrollToTopFilter;
+
+	float _RefreshHeight() const
+	{
+		return ceilf(be_plain_font->Size() * 4.5f);
+	}
+
+	BSize _ContentSize() const
+	{
+		if (fContent == NULL)
+			return BSize(0, 0);
+		BRect frame = fContent->Frame();
+		return BSize(frame.Width() + 1, frame.Height() + 1);
+	}
+
+	// The offsets the content rests between.
+	BRect _Limits() const
+	{
+		BRect bounds = Bounds();
+		BSize content = _ContentSize();
+		float width = bounds.Width() + 1 - fInsets.left - fInsets.right;
+		float height = bounds.Height() + 1 - fInsets.top - fInsets.bottom;
+		float top = -fInsets.top + (fRefreshing ? -_RefreshHeight() : 0);
+		return BRect(-fInsets.left, top,
+			fmaxf(-fInsets.left, content.width - width - fInsets.left),
+			fmaxf(-fInsets.top, content.height - height - fInsets.top));
+	}
+
+	BPoint _Clamped(BPoint offset) const
+	{
+		BRect limits = _Limits();
+		return BPoint(fmaxf(limits.left, fminf(limits.right, offset.x)),
+			fmaxf(limits.top, fminf(limits.bottom, offset.y)));
+	}
+
+	void _LayoutContent()
+	{
+		if (fContent == NULL)
+			return;
+		BRect bounds = Bounds();
+		float width = bounds.Width() + 1 - fInsets.left - fInsets.right;
+		float height;
+		if (fHorizontal) {
+			BSize preferred = fContent->PreferredSize();
+			width = fmaxf(width, fminf(preferred.width, 100000));
+		}
+		float minimum, maximum, preferred;
+		if (fContent->HasHeightForWidth()) {
+			fContent->GetHeightForWidth(width, &minimum, &maximum, &preferred);
+			height = fmaxf(minimum, preferred);
+		} else {
+			height = fmaxf(fContent->MinSize().height,
+				fminf(fContent->PreferredSize().height, 100000));
+		}
+		if (!fVertical)
+			height = bounds.Height() + 1 - fInsets.top - fInsets.bottom;
+		height = fmaxf(height, bounds.Height() + 1 - fInsets.top
+			- fInsets.bottom);
+		width = floorf(width);
+		height = ceilf(height);
+		if (fContent->Frame().Width() + 1 != width
+			|| fContent->Frame().Height() + 1 != height)
+			fContent->ResizeTo(width - 1, height - 1);
+		fContent->MoveTo(0, 0);
+		// keep the origin where it is, within the new limits
+		if (!fDragging && !fTicker.IsRunning())
+			_SetOffset(_Clamped(fOffset));
+	}
+
+	void _SetOffset(BPoint offset)
+	{
+		bool changed = offset != fOffset;
+		fOffset = offset;
+		BView::ScrollTo(BPoint(roundf(offset.x), roundf(offset.y)));
+		if (changed) {
+			if (fRefresh != NULL && offset.y < 0)
+				Invalidate(BRect(Bounds().left, Bounds().top, Bounds().right,
+					Bounds().top + fInsets.top - offset.y));
+			_ShowIndicators();
+			Scrolled(offset);
+		}
+	}
+
+	void _ShowIndicators()
+	{
+		if (!fShowIndicators)
+			return;
+		fIndicatorAlpha = 1;
+		fFadeAt = system_time() + 500000;
+		if (!fFadeTicker.IsRunning())
+			fFadeTicker.Start(this, 'mVfd', 33333);
+		Invalidate();
+	}
+
+	bool _Wheel(BMessage* message)
+	{
+		float pixelsX = 0, pixelsY = 0;
+		bool precise = message->FindFloat("be:wheel_pixel_delta_x", &pixelsX)
+			== B_OK && message->FindFloat("be:wheel_pixel_delta_y", &pixelsY)
+			== B_OK;
+		if (!fHorizontal)
+			pixelsX = 0;
+		if (!fVertical)
+			pixelsY = 0;
+		if (!precise) {
+			float stepsX = message->GetFloat("be:wheel_delta_x", 0);
+			float stepsY = message->GetFloat("be:wheel_delta_y", 0);
+			if (!fVertical && stepsX == 0)
+				stepsX = stepsY;
+			float line = be_plain_font->Size() * 3;
+			BPoint target = _Clamped(fOffset + BPoint(fHorizontal
+				? stepsX * line : 0, fVertical ? stepsY * line : 0));
+			if (target == fOffset)
+				return false;
+			ScrollTo(target, false);
+			return true;
+		}
+		int32 phase = message->GetInt32("be:wheel_phase",
+			Detail::kWheelPhaseNone);
+		bool momentum = message->GetBool("be:wheel_momentum", false);
+		if (pixelsX == 0 && pixelsY == 0 && phase != Detail::kWheelPhaseEnded
+			&& !(momentum && fDragging))
+			return !fDragging ? false : true;
+
+		BRect limits = _Limits();
+		if (!fDragging) {
+			// only when this view can move that way: a nested scroll
+			// view gives way to its parent at its ends
+			BPoint next = fOffset + BPoint(pixelsX, pixelsY);
+			if (phase == Detail::kWheelPhaseEnded)
+				return false;
+			if (_Clamped(next) == fOffset && !fBounces)
+				return false;
+			fDragging = true;
+			fTicker.Stop();
+			ScrollingStarted();
+		}
+		if (momentum && !fMomentum) {
+			// the finger lifted: a pull far enough refreshes
+			fMomentum = true;
+			_Lifted();
+		}
+		BPoint offset = fOffset;
+		for (int axis = 0; axis < 2; axis++) {
+			float delta = axis == 0 ? pixelsX : pixelsY;
+			float& value = axis == 0 ? offset.x : offset.y;
+			float low = axis == 0 ? limits.left : limits.top;
+			float high = axis == 0 ? limits.right : limits.bottom;
+			if (delta == 0)
+				continue;
+			bool outside = value + delta < low || value + delta > high;
+			if (outside && !fBounces) {
+				value = fmaxf(low, fminf(high, value + delta));
+				continue;
+			}
+			if (outside) {
+				if (fMomentum) {
+					// a glide stops at the end, a little past it
+					float over = value < low ? low - value : value - high;
+					if (over > TargetSize() * 0.6f)
+						continue;
+					delta *= 0.3f;
+				} else
+					delta *= 0.45f;
+			}
+			value += delta;
+		}
+		_SetOffset(offset);
+		if (phase == Detail::kWheelPhaseEnded
+			|| phase == Detail::kWheelPhaseNone) {
+			if (!fMomentum)
+				_Lifted();
+			fDragging = false;
+			fMomentum = false;
+			BPoint rest = _Clamped(fOffset);
+			if (rest != fOffset)
+				ScrollTo(rest, true);
+			else
+				ScrollingEnded();
+		}
+		return true;
+	}
+
+	void _Lifted()
+	{
+		if (fRefresh == NULL || fRefreshing)
+			return;
+		if (-(fOffset.y + fInsets.top) >= _RefreshHeight()) {
+			fRefreshing = true;
+			fRefreshTicker.Start(this, 'mVrf', 1000000 / 12);
+			BMessage message(*fRefresh);
+			message.AddPointer("source", this);
+			BMessenger target = fTarget.IsValid() ? fTarget
+				: BMessenger(Window());
+			target.SendMessage(&message);
+			Invalidate();
+		}
+	}
+
+	BView* fContent;
+	bool fHorizontal;
+	bool fVertical;
+	bool fBounces;
+	bool fShowIndicators;
+	bool fScrollsToTop;
+	BRect fInsets = BRect(0, 0, 0, 0);
+	BPoint fOffset = BPoint(0, 0);
+	bool fDragging;
+	bool fMomentum = false;
+	Detail::Ticker fTicker;
+	BPoint fAnimationFrom, fAnimationTo;
+	bigtime_t fAnimationStart = 0;
+	float fIndicatorAlpha;
+	bigtime_t fFadeAt = 0;
+	Detail::Ticker fFadeTicker;
+	BMessage* fRefresh;
+	BMessenger fTarget;
+	bool fRefreshing;
+	bool fRefreshArmed;
+	int32 fRefreshPhase;
+	Detail::Ticker fRefreshTicker;
+	float fZoom, fMinZoom, fMaxZoom;
+};
+
+
+inline filter_result
+Detail::ScrollToTopFilter::Filter(BMessage* message, BHandler** target)
+{
+	for (size_t i = 0; i < fViews.size(); i++) {
+		ScrollView* view = fViews[i];
+		if (view->fScrollsToTop && !view->IsHidden()) {
+			view->ScrollToTop(true);
+			break;
+		}
+	}
+	return B_SKIP_MESSAGE;
+}
+
+
+// #pragma mark - GridView (version 5)
+
+// A grid of tiles (UICollectionView in a flow layout): pictures with a
+// caption, a subtitle and a badge, in sections with headers. Tiles flow
+// left to right and wrap; put the grid in a ScrollView. A tap sends the
+// message with "index" (and "section"); in editing mode taps toggle a check
+// on each tile and SelectedIndexes() lists them.
+class GridView : public BView {
+public:
+	struct Item {
+		BString title;
+		BString subtitle;
+		BString badge;
+		Icon icon;			// template or full colour
+		BBitmap* picture;	// fills the tile (a photo); owned by the grid
+		Glyph glyph;
+		int32 section;
+		bool selected;
+		void* data;
+
+		Item() : picture(NULL), glyph(B_GLYPH_NONE), section(0),
+			selected(false), data(NULL) {}
+	};
+
+	GridView(const char* name, BMessage* message)
+		:
+		BView(name, B_WILL_DRAW | B_FRAME_EVENTS | B_NAVIGABLE
+			| B_FULL_UPDATE_ON_RESIZE),
+		fMessage(message),
+		fTileWidth(ceilf(TargetSize() * 2.1f)),
+		fTileHeight(ceilf(TargetSize() * 2.6f)),
+		fSpacing(ceilf(be_plain_font->Size() * 0.8f)),
+		fEditing(false),
+		fPressed(-1),
+		fFocus(0),
+		fPictureOnly(false)
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+	}
+
+	virtual ~GridView()
+	{
+		RemoveAllItems();
+		delete fMessage;
+	}
+
+	void SetTarget(const BMessenger& target) { fTarget = target; }
+
+	// Starts a section with a header; items added after it belong to it.
+	int32 AddSection(const char* title)
+	{
+		fSections.push_back(title != NULL ? title : "");
+		fLayoutWidth = -1;
+		InvalidateLayout();
+		Invalidate();
+		return (int32)fSections.size() - 1;
+	}
+
+	// Takes the picture.
+	int32 AddItem(const char* title, BBitmap* picture = NULL,
+		Glyph glyph = B_GLYPH_NONE, const char* subtitle = NULL)
+	{
+		Item* item = new Item;
+		item->title = title;
+		item->subtitle = subtitle;
+		item->picture = picture;
+		item->glyph = glyph;
+		item->section = std::max((int32)0, (int32)fSections.size() - 1);
+		fItems.push_back(item);
+		fLayoutWidth = -1;
+		InvalidateLayout();
+		Invalidate();
+		return (int32)fItems.size() - 1;
+	}
+
+	Item* ItemAt(int32 index) const
+	{
+		return index >= 0 && index < (int32)fItems.size() ? fItems[index] : NULL;
+	}
+
+	int32 CountItems() const { return (int32)fItems.size(); }
+
+	void RemoveItem(int32 index)
+	{
+		if (index < 0 || index >= (int32)fItems.size())
+			return;
+		delete fItems[index]->picture;
+		delete fItems[index];
+		fItems.erase(fItems.begin() + index);
+		fLayoutWidth = -1;
+		InvalidateLayout();
+		Invalidate();
+	}
+
+	void RemoveAllItems()
+	{
+		for (size_t i = 0; i < fItems.size(); i++) {
+			delete fItems[i]->picture;
+			delete fItems[i];
+		}
+		fItems.clear();
+		fSections.clear();
+		fLayoutWidth = -1;
+		InvalidateLayout();
+		Invalidate();
+	}
+
+	void ItemChanged(int32 index)
+	{
+		if (index >= 0 && index < (int32)fItems.size())
+			Invalidate(ItemFrame(index));
+	}
+
+	void SetTileSize(float width, float height)
+	{
+		fTileWidth = width;
+		fTileHeight = height;
+		fLayoutWidth = -1;
+		InvalidateLayout();
+		Invalidate();
+	}
+
+	void SetSpacing(float spacing) { fSpacing = spacing; InvalidateLayout(); }
+
+	// Pictures edge to edge with no captions, as a photo library shows them.
+	void SetPictureOnly(bool only) { fPictureOnly = only; Invalidate(); }
+
+	void SetEditing(bool editing)
+	{
+		fEditing = editing;
+		if (!editing) {
+			for (size_t i = 0; i < fItems.size(); i++)
+				fItems[i]->selected = false;
+		}
+		Invalidate();
+	}
+
+	bool IsEditing() const { return fEditing; }
+
+	std::vector<int32> SelectedIndexes() const
+	{
+		std::vector<int32> indexes;
+		for (size_t i = 0; i < fItems.size(); i++) {
+			if (fItems[i]->selected)
+				indexes.push_back(i);
+		}
+		return indexes;
+	}
+
+	BRect ItemFrame(int32 index) const
+	{
+		_Layout(Bounds().Width() + 1);
+		if (index < 0 || index >= (int32)fFrames.size())
+			return BRect();
+		return fFrames[index];
+	}
+
+	int32 IndexAt(BPoint where) const
+	{
+		_Layout(Bounds().Width() + 1);
+		for (size_t i = 0; i < fFrames.size(); i++) {
+			if (fFrames[i].Contains(where))
+				return i;
+		}
+		return -1;
+	}
+
+	virtual bool HasHeightForWidth() { return true; }
+
+	virtual void GetHeightForWidth(float width, float* min, float* max,
+		float* preferred)
+	{
+		float height = _Layout(width);
+		if (min != NULL)
+			*min = height;
+		if (max != NULL)
+			*max = B_SIZE_UNLIMITED;
+		if (preferred != NULL)
+			*preferred = height;
+	}
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(fTileWidth + fSpacing * 2, fTileHeight + fSpacing * 2));
+	}
+
+	virtual BSize PreferredSize()
+	{
+		float width = fmaxf(Bounds().Width() + 1, fTileWidth * 4 + fSpacing * 5);
+		return BLayoutUtils::ComposeSize(ExplicitPreferredSize(),
+			BSize(width, _Layout(width)));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		fLayoutWidth = -1;
+		Invalidate();
+	}
+
+	virtual void Draw(BRect update)
+	{
+		_Layout(Bounds().Width() + 1);
+		rgb_color panel = ViewColor();
+		rgb_color text = ui_color(B_PANEL_TEXT_COLOR);
+		SetHighColor(panel);
+		FillRect(update);
+		float size = be_plain_font->Size();
+		BFont bold(be_bold_font);
+		for (size_t s = 0; s < fHeaders.size(); s++) {
+			BRect header = fHeaders[s];
+			if (!header.Intersects(update) || fSections[s].IsEmpty())
+				continue;
+			SetFont(&bold);
+			SetHighColor(MixColors(panel, text, 0.65f));
+			font_height metrics;
+			bold.GetHeight(&metrics);
+			DrawString(fSections[s].String(), BPoint(header.left + fSpacing,
+				header.bottom - metrics.descent - size * 0.3f));
+		}
+		for (size_t i = 0; i < fItems.size(); i++) {
+			BRect frame = fFrames[i];
+			if (frame.Intersects(update))
+				_DrawItem(i, frame, panel, text);
+		}
+		if (IsFocus() && Window() != NULL && Window()->IsActive()
+			&& fFocus < (int32)fFrames.size()) {
+			SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
+			StrokeRect(fFrames[fFocus].InsetByCopy(-2, -2));
+		}
+	}
+
+	virtual void MouseDown(BPoint where)
+	{
+		fPressed = IndexAt(where);
+		if (fPressed >= 0) {
+			Invalidate(fFrames[fPressed]);
+			SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+		}
+	}
+
+	virtual void MouseUp(BPoint where)
+	{
+		int32 index = fPressed;
+		fPressed = -1;
+		if (index < 0)
+			return;
+		Invalidate(fFrames[index]);
+		if (IndexAt(where) != index)
+			return;
+		fFocus = index;
+		_Activate(index);
+	}
+
+	virtual void MouseMoved(BPoint where, uint32 transit, const BMessage* drag)
+	{
+		if (fPressed >= 0 && IndexAt(where) != fPressed) {
+			Invalidate(fFrames[fPressed]);
+			fPressed = -1;
+		}
+	}
+
+	virtual void KeyDown(const char* bytes, int32 numBytes)
+	{
+		if (numBytes == 1 && !fItems.empty()) {
+			int32 columns = std::max((int32)1, fColumns);
+			int32 focus = fFocus;
+			switch (bytes[0]) {
+				case B_LEFT_ARROW: focus--; break;
+				case B_RIGHT_ARROW: focus++; break;
+				case B_UP_ARROW: focus -= columns; break;
+				case B_DOWN_ARROW: focus += columns; break;
+				case B_ENTER: case B_SPACE:
+					_Activate(fFocus);
+					return;
+				default:
+					BView::KeyDown(bytes, numBytes);
+					return;
+			}
+			fFocus = std::max((int32)0, std::min((int32)fItems.size() - 1,
+				focus));
+			ScrollView* scroll = dynamic_cast<ScrollView*>(Parent());
+			if (scroll != NULL)
+				scroll->ScrollToRect(fFrames[fFocus]);
+			Invalidate();
+			return;
+		}
+		BView::KeyDown(bytes, numBytes);
+	}
+
+protected:
+	// Draws one tile; override for tiles of another kind.
+	virtual void DrawItem(int32 index, BRect frame, bool pressed)
+	{
+		Item* item = fItems[index];
+		rgb_color text = ui_color(B_PANEL_TEXT_COLOR);
+		rgb_color panel = ViewColor();
+		float size = be_plain_font->Size();
+		BRect art = frame;
+		if (!fPictureOnly) {
+			float captions = ceilf(size * (item->subtitle.IsEmpty() ? 1.6f
+				: 2.8f));
+			art.bottom = frame.bottom - captions;
+			art = art.InsetByCopy(size * 0.2f, size * 0.2f);
+		}
+		if (item->picture != NULL) {
+			BRect source = item->picture->Bounds();
+			// fill the tile, cropping the longer side
+			float scale = fmaxf((art.Width() + 1) / (source.Width() + 1),
+				(art.Height() + 1) / (source.Height() + 1));
+			float width = (art.Width() + 1) / scale;
+			float height = (art.Height() + 1) / scale;
+			BRect crop(0, 0, width - 1, height - 1);
+			crop.OffsetTo(floorf((source.Width() + 1 - width) / 2),
+				floorf((source.Height() + 1 - height) / 2));
+			DrawBitmap(item->picture, crop, art, B_FILTER_BITMAP_BILINEAR);
+		} else {
+			FillGradient(this, art, MixColors(panel, text, 0.08f),
+				MixColors(panel, text, 0.16f), size * 0.8f);
+			float glyph = floorf(fminf(art.Width(), art.Height()) * 0.5f);
+			BRect box(0, 0, glyph, glyph);
+			box.OffsetTo(floorf((art.left + art.right - glyph) / 2),
+				floorf((art.top + art.bottom - glyph) / 2));
+			if (item->icon.IsSet())
+				item->icon.Draw(this, box, MixColors(panel, text, 0.75f));
+			else if (item->glyph != B_GLYPH_NONE)
+				DrawGlyph(this, item->glyph, box, MixColors(panel, text, 0.75f));
+		}
+		if (pressed) {
+			PushState();
+			SetDrawingMode(B_OP_ALPHA);
+			SetHighColor(0, 0, 0, 80);
+			FillRect(art);
+			PopState();
+		}
+		if (!fPictureOnly) {
+			BFont font(be_plain_font);
+			SetFont(&font);
+			font_height metrics;
+			font.GetHeight(&metrics);
+			BString title(item->title);
+			font.TruncateString(&title, B_TRUNCATE_END, frame.Width());
+			float y = art.bottom + size * 0.3f + metrics.ascent;
+			SetHighColor(text);
+			DrawString(title.String(), BPoint(floorf((frame.left + frame.right
+				- font.StringWidth(title.String())) / 2), y));
+			if (!item->subtitle.IsEmpty()) {
+				BFont small(be_plain_font);
+				small.SetSize(ceilf(size * 0.85f));
+				SetFont(&small);
+				BString subtitle(item->subtitle);
+				small.TruncateString(&subtitle, B_TRUNCATE_END, frame.Width());
+				SetHighColor(MixColors(panel, text, 0.6f));
+				DrawString(subtitle.String(), BPoint(floorf((frame.left
+					+ frame.right - small.StringWidth(subtitle.String())) / 2),
+					y + size * 1.25f));
+			}
+		}
+		if (!item->badge.IsEmpty())
+			DrawBadge(this, item->badge.String(), art.RightTop());
+		if (fEditing) {
+			// a check circle in the corner
+			float radius = ceilf(size * 0.9f);
+			BPoint center(art.right - radius - 3, art.bottom - radius - 3);
+			SetHighColor(255, 255, 255);
+			FillEllipse(center, radius, radius);
+			if (item->selected) {
+				rgb_color top = Detail::MakeColor(64, 132, 230);
+				rgb_color bottom = Detail::MakeColor(24, 88, 196);
+				Detail::TintColors(top, bottom);
+				SetHighColor(bottom);
+				FillEllipse(center, radius - 1.5f, radius - 1.5f);
+				float check = radius * 1.2f;
+				DrawGlyph(this, B_GLYPH_CHECK, BRect(center.x - check / 2,
+					center.y - check / 2, center.x + check / 2,
+					center.y + check / 2), make_color(255, 255, 255));
+			} else {
+				SetHighColor(Detail::MakeColor(150, 150, 156));
+				StrokeEllipse(center, radius - 1.5f, radius - 1.5f);
+			}
+		}
+	}
+
+private:
+	void _DrawItem(int32 index, BRect frame, rgb_color, rgb_color)
+	{
+		PushState();
+		BRegion clip(frame);
+		ConstrainClippingRegion(&clip);
+		DrawItem(index, frame, index == fPressed);
+		PopState();
+	}
+
+	void _Activate(int32 index)
+	{
+		if (index < 0 || index >= (int32)fItems.size())
+			return;
+		if (fEditing) {
+			fItems[index]->selected = !fItems[index]->selected;
+			Invalidate(fFrames[index]);
+		}
+		if (fMessage == NULL)
+			return;
+		BMessage message(*fMessage);
+		message.AddInt32("index", index);
+		message.AddInt32("section", fItems[index]->section);
+		message.AddBool("selected", fItems[index]->selected);
+		message.AddPointer("source", this);
+		BMessenger target = fTarget.IsValid() ? fTarget : BMessenger(Window());
+		target.SendMessage(&message);
+	}
+
+	// Places the tiles for a width; returns the height they need.
+	float _Layout(float width) const
+	{
+		if (width == fLayoutWidth && fFrames.size() == fItems.size())
+			return fLayoutHeight;
+		fFrames.clear();
+		fHeaders.clear();
+		float headerHeight = ceilf(be_plain_font->Size() * 2.4f);
+		int32 columns = std::max((int32)1, (int32)((width - fSpacing)
+			/ (fTileWidth + fSpacing)));
+		// the spare width goes into the tiles
+		float tile = floorf((width - fSpacing * (columns + 1)) / columns);
+		float tileHeight = fPictureOnly ? tile : fTileHeight
+			+ (tile - fTileWidth);
+		fColumns = columns;
+		float y = 0;
+		int32 section = -1;
+		int32 column = 0;
+		for (size_t i = 0; i < fItems.size(); i++) {
+			while (section < fItems[i]->section) {
+				if (column != 0) {
+					y += tileHeight + fSpacing;
+					column = 0;
+				}
+				section++;
+				float height = section < (int32)fSections.size()
+					&& !fSections[section].IsEmpty() ? headerHeight : 0;
+				fHeaders.push_back(BRect(0, y, width - 1, y + height - 1));
+				y += height;
+			}
+			if (column == 0 && i == 0 && fHeaders.empty())
+				y = 0;
+			float left = fSpacing + column * (tile + fSpacing);
+			if (Detail::IsRightToLeft())
+				left = width - left - tile;
+			fFrames.push_back(BRect(left, y + fSpacing, left + tile - 1,
+				y + fSpacing + tileHeight - 1));
+			if (++column == columns) {
+				column = 0;
+				y += tileHeight + fSpacing;
+			}
+		}
+		if (column != 0)
+			y += tileHeight + fSpacing;
+		fLayoutWidth = width;
+		fLayoutHeight = y + fSpacing;
+		return fLayoutHeight;
+	}
+
+	BMessage* fMessage;
+	BMessenger fTarget;
+	std::vector<Item*> fItems;
+	std::vector<BString> fSections;
+	float fTileWidth;
+	float fTileHeight;
+	float fSpacing;
+	bool fEditing;
+	int32 fPressed;
+	int32 fFocus;
+	bool fPictureOnly;
+	mutable std::vector<BRect> fFrames;
+	mutable std::vector<BRect> fHeaders;
+	mutable float fLayoutWidth = -1;
+	mutable float fLayoutHeight = 0;
+	mutable int32 fColumns = 1;
+};
+
+
+// #pragma mark - Idiom (version 5)
+
+enum Idiom {
+	B_IDIOM_PHONE,		// a narrow touch window: one column, bars, sheets
+	B_IDIOM_TABLET,		// a wide touch window: split views, popovers
+	B_IDIOM_DESKTOP		// the desktop layout
+};
+
+
+// The shell's B_MOBILE_IDIOM_CHANGED: the window's idiom changed (it turned,
+// a keyboard came, the shell started or ended). "idiom" holds the new one.
+enum {
+	B_MOBILE_IDIOM_CHANGED = 'mVic'
+};
+
+
+// The one threshold between phone and tablet layouts: 18 touch targets
+// (about 600 pixels at the default font size).
+inline bool
+IsCompactWidth(float width)
+{
+	return width < TargetSize() * 18;
+}
+
+
+inline Idiom
+WindowIdiom(const BWindow* window)
+{
+	if (window == NULL)
+		return B_IDIOM_DESKTOP;
+	if (!IsMobileView(window))
+		return B_IDIOM_DESKTOP;
+	return IsCompactWidth(window->Bounds().Width() + 1) ? B_IDIOM_PHONE
+		: B_IDIOM_TABLET;
+}
+
+
+// Whether views in the window should use their phone layout: a touch window
+// narrower than the threshold. On the desktop, false.
+inline bool
+IsPhone(const BWindow* window)
+{
+	return WindowIdiom(window) == B_IDIOM_PHONE;
+}
+
+
+namespace Detail {
+
+// Posts B_MOBILE_IDIOM_CHANGED to the window when its idiom changes.
+class IdiomFilter : public BMessageFilter {
+public:
+	IdiomFilter() : BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE), fLast(-1) {}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target)
+	{
+		if (message->what != B_WINDOW_RESIZED && message->what != 'mVch')
+			return B_DISPATCH_MESSAGE;
+		BWindow* window = dynamic_cast<BWindow*>(Looper());
+		if (window == NULL)
+			return B_DISPATCH_MESSAGE;
+		if (message->what == 'mVch') {
+			// after the presentation filter has seen it
+			window->PostMessage('mVi?');
+			return B_DISPATCH_MESSAGE;
+		}
+		Check(window);
+		return B_DISPATCH_MESSAGE;
+	}
+
+	void Check(BWindow* window)
+	{
+		// the screen turned: portrait or landscape
+		BRect screen = BScreen(window).Frame();
+		int32 portrait = screen.Height() > screen.Width() ? 1 : 0;
+		if (fPortrait >= 0 && portrait != fPortrait) {
+			BMessage turned('mVoc');
+			turned.AddInt32("orientation", portrait ? 0x01 : 0x02);
+			window->PostMessage(&turned);
+		}
+		fPortrait = portrait;
+		int32 idiom = WindowIdiom(window);
+		if (idiom == fLast)
+			return;
+		fLast = idiom;
+		BMessage changed(B_MOBILE_IDIOM_CHANGED);
+		changed.AddInt32("idiom", idiom);
+		window->PostMessage(&changed);
+	}
+
+	int32 fLast;
+	int32 fPortrait = -1;
+};
+
+
+class IdiomCheckFilter : public BMessageFilter {
+public:
+	IdiomCheckFilter(IdiomFilter* filter)
+		: BMessageFilter('mVi?'), fFilter(filter) {}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target)
+	{
+		if (BWindow* window = dynamic_cast<BWindow*>(Looper()))
+			fFilter->Check(window);
+		return B_SKIP_MESSAGE;
+	}
+
+	IdiomFilter* fFilter;
+};
+
+} // namespace Detail
+
+
+// Has the window post B_MOBILE_IDIOM_CHANGED to itself (and so to the views
+// that look for it in their window's messages) whenever WindowIdiom()
+// changes. Call it with the window locked; calling it again does nothing.
+inline void
+WatchIdiom(BWindow* window)
+{
+	BList* filters = window->CommonFilterList();
+	for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+		if (dynamic_cast<Detail::IdiomFilter*>(
+				(BMessageFilter*)filters->ItemAt(i)) != NULL)
+			return;
+	}
+	Detail::IdiomFilter* filter = new Detail::IdiomFilter;
+	window->AddCommonFilter(filter);
+	window->AddCommonFilter(new Detail::IdiomCheckFilter(filter));
+	filter->Check(window);
+}
+
+
+// #pragma mark - NavigationPage (version 5)
+
+class NavigationController;
+
+// A page for a NavigationView or a NavigationController
+// (UIViewController): a vertical group with a title, the title its next
+// page's Back button shows, items for the bar, and hooks for when it comes
+// and goes.
+class NavigationPage : public BGroupView {
+public:
+	explicit NavigationPage(const char* name, const char* title = NULL)
+		:
+		BGroupView(name, B_VERTICAL, 0),
+		fTitle(title != NULL ? title : name),
+		fLeft(NULL),
+		fRight(NULL),
+		fHidesBackButton(false)
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+	}
+
+	virtual ~NavigationPage()
+	{
+		// bar items not in the bar belong to the page
+		if (fLeft != NULL && fLeft->Parent() == NULL)
+			delete fLeft;
+		if (fRight != NULL && fRight->Parent() == NULL)
+			delete fRight;
+	}
+
+	void SetTitle(const char* title);
+	const char* Title() const { return fTitle.String(); }
+
+	// What the next page's Back button says (the title by default; iOS
+	// shortened long titles to "Back").
+	void SetBackTitle(const char* title) { fBackTitle = title; }
+	const char* BackTitle() const
+	{
+		return fBackTitle.IsEmpty() ? fTitle.String() : fBackTitle.String();
+	}
+
+	// A button or another view for the left (in place of Back) or the right
+	// end of the bar; the page owns it until the bar shows it.
+	void SetLeftItem(BView* item);
+	void SetRightItem(BView* item);
+	BView* LeftItem() const { return fLeft; }
+	BView* RightItem() const { return fRight; }
+
+	void SetHidesBackButton(bool hides);
+	bool HidesBackButton() const { return fHidesBackButton; }
+
+	NavigationController* Controller() const;
+
+	// Hooks, called on the window's thread: the page is about to show or
+	// has shown; is about to go or has gone (popped pages are deleted
+	// after DidDisappear()).
+	virtual void WillAppear(bool animated) {}
+	virtual void DidAppear(bool animated) {}
+	virtual void WillDisappear(bool animated) {}
+	virtual void DidDisappear(bool animated) {}
+
+private:
+	BString fTitle;
+	BString fBackTitle;
+	BView* fLeft;
+	BView* fRight;
+	bool fHidesBackButton;
+};
+
+
+// #pragma mark - NavigationView, version 5 additions
+
+namespace Detail {
+
+inline void
+PageWillAppear(BView* view, bool animated)
+{
+	if (NavigationPage* page = dynamic_cast<NavigationPage*>(view))
+		page->WillAppear(animated);
+}
+
+inline void
+PageDidAppear(BView* view, bool animated)
+{
+	if (NavigationPage* page = dynamic_cast<NavigationPage*>(view))
+		page->DidAppear(animated);
+}
+
+inline void
+PageWillDisappear(BView* view, bool animated)
+{
+	if (NavigationPage* page = dynamic_cast<NavigationPage*>(view))
+		page->WillDisappear(animated);
+}
+
+inline void
+PageDidDisappear(BView* view, bool animated)
+{
+	if (NavigationPage* page = dynamic_cast<NavigationPage*>(view))
+		page->DidDisappear(animated);
+}
+
+} // namespace Detail
+
+
+// A NavigationView with sliding transitions, the whole stack to work with
+// and a hook when it changes. NavigationView itself keeps its version 1
+// behaviour (no animation) for the programs built with it.
+class NavigationStack : public NavigationView {
+public:
+	explicit NavigationStack(const char* name)
+		:
+		NavigationView(name),
+		fAnimating(NULL),
+		fOutgoing(NULL),
+		fDeleteOutgoing(false),
+		fForward(true)
+	{
+	}
+
+	virtual ~NavigationStack()
+	{
+		fTicker.Stop();
+	}
+
+	bool Push(BView* page, bool animated = true)
+	{
+		_Finish();
+		BView* previous = TopPage();
+		Detail::PageWillAppear(page, animated);
+		if (previous != NULL)
+			Detail::PageWillDisappear(previous, animated);
+		if (!NavigationView::Push(page))
+			return false;
+		if (animated && previous != NULL && Window() != NULL
+			&& !IsHidden(this))
+			_Slide(page, previous, true, false);
+		else {
+			Detail::PageDidAppear(page, false);
+			if (previous != NULL)
+				Detail::PageDidDisappear(previous, false);
+		}
+		StackChanged();
+		return true;
+	}
+
+	bool Back(bool animated = true)
+	{
+		_Finish();
+		int32 count = CountPages();
+		if (count < 2)
+			return false;
+		BView* top = PageAt(count - 1);
+		BView* below = PageAt(count - 2);
+		Detail::PageWillDisappear(top, animated);
+		Detail::PageWillAppear(below, animated);
+		BCardLayout* layout = CardLayout();
+		layout->SetVisibleItem(count - 2);
+		if (animated && Window() != NULL && !IsHidden(this)) {
+			_Slide(below, top, false, true);
+		} else {
+			layout->RemoveView(top);
+			Detail::PageDidDisappear(top, false);
+			delete top;
+			Detail::PageDidAppear(below, false);
+		}
+		StackChanged();
+		return true;
+	}
+
+	// Pops everything above page (which stays).
+	bool PopTo(BView* page, bool animated = true)
+	{
+		int32 index = IndexOf(page);
+		if (index < 0 || index == CountPages() - 1)
+			return false;
+		_Finish();
+		// the pages between go at once; the top one slides away
+		while (CountPages() > index + 2) {
+			BView* between = PageAt(index + 1);
+			CardLayout()->RemoveView(between);
+			Detail::PageDidDisappear(between, false);
+			delete between;
+		}
+		return Back(animated);
+	}
+
+	bool PopToRoot(bool animated = true)
+	{
+		return CountPages() > 1 && PopTo(PageAt(0), animated);
+	}
+
+	// Replaces the whole stack (the views are the stack's from now on).
+	void SetPages(const std::vector<BView*>& pages)
+	{
+		_Finish();
+		BCardLayout* layout = CardLayout();
+		BView* oldTop = TopPage();
+		while (layout->CountItems() > 0) {
+			BView* page = layout->ItemAt(layout->CountItems() - 1)->View();
+			layout->RemoveView(page);
+			// pages that stay are only moved
+			if (std::find(pages.begin(), pages.end(), page) != pages.end())
+				continue;
+			Detail::PageDidDisappear(page, false);
+			delete page;
+		}
+		for (size_t i = 0; i < pages.size(); i++)
+			layout->AddView(pages[i]);
+		if (!pages.empty() && pages.back() == oldTop) {
+			layout->SetVisibleItem((int32)pages.size() - 1);
+			StackChanged();
+			return;
+		}
+		if (!pages.empty()) {
+			Detail::PageWillAppear(pages.back(), false);
+			layout->SetVisibleItem((int32)pages.size() - 1);
+			Detail::PageDidAppear(pages.back(), false);
+		}
+		StackChanged();
+	}
+
+	int32 CountPages() const
+	{
+		// a page sliding away after Back() is no longer in the stack (it is
+		// the last item until the slide ends)
+		int32 count
+			= const_cast<NavigationStack*>(this)->CardLayout()->CountItems();
+		return fAnimating != NULL && fDeleteOutgoing ? count - 1 : count;
+	}
+
+	BView* PageAt(int32 index) const
+	{
+		BLayoutItem* item = const_cast<NavigationStack*>(this)->CardLayout()
+			->ItemAt(index);
+		return item != NULL ? item->View() : NULL;
+	}
+
+	BView* TopPage() const { return PageAt(CountPages() - 1); }
+
+	int32 IndexOf(BView* page) const
+	{
+		for (int32 i = 0; i < CountPages(); i++) {
+			if (PageAt(i) == page)
+				return i;
+		}
+		return -1;
+	}
+
+	bool IsAnimating() const { return fAnimating != NULL; }
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what == 'mVnv') {
+			float t = (system_time() - fStart) / 320000.0f;
+			float width = Bounds().Width() + 1;
+			float eased = Detail::EaseOut(t);
+			if (fForward) {
+				// the new page comes in from the right over the old one,
+				// which drifts left
+				fAnimating->MoveTo(roundf(width * (1 - eased)), 0);
+				fOutgoing->MoveTo(roundf(-width * 0.3f * eased), 0);
+			} else {
+				fOutgoing->MoveTo(roundf(width * eased), 0);
+				fAnimating->MoveTo(roundf(-width * 0.3f * (1 - eased)), 0);
+			}
+			if (t >= 1)
+				_Finish();
+			return;
+		}
+		NavigationView::MessageReceived(message);
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		_Finish();
+		NavigationView::DetachedFromWindow();
+	}
+
+protected:
+	// Called after each push, pop or replacement.
+	virtual void StackChanged() {}
+
+private:
+	static bool IsHidden(const BView* view) { return view->IsHidden(view); }
+
+	void _Slide(BView* incoming, BView* outgoing, bool forward,
+		bool deleteOutgoing)
+	{
+		// lay the new page out now, then show the old one beside it
+		Layout(true);
+		fAnimating = incoming;
+		fOutgoing = outgoing;
+		fForward = forward;
+		fDeleteOutgoing = deleteOutgoing;
+		if (IsHidden(outgoing))
+			outgoing->Show();
+		float width = Bounds().Width() + 1;
+		if (forward)
+			incoming->MoveTo(width, 0);
+		fStart = system_time();
+		fTicker.Start(this, 'mVnv');
+	}
+
+	void _Finish()
+	{
+		if (fAnimating == NULL)
+			return;
+		fTicker.Stop();
+		BView* incoming = fAnimating;
+		BView* outgoing = fOutgoing;
+		fAnimating = NULL;
+		fOutgoing = NULL;
+		incoming->MoveTo(0, 0);
+		outgoing->MoveTo(0, 0);
+		if (!IsHidden(outgoing))
+			outgoing->Hide();
+		if (fDeleteOutgoing) {
+			CardLayout()->RemoveView(outgoing);
+			// RemoveView shows nothing; it was hidden by the card layout
+			// and once more above
+			Detail::PageDidDisappear(outgoing, true);
+			delete outgoing;
+		} else
+			Detail::PageDidDisappear(outgoing, true);
+		Detail::PageDidAppear(incoming, true);
+		InvalidateLayout();
+	}
+
+	Detail::Ticker fTicker;
+	BView* fAnimating;
+	BView* fOutgoing;
+	bool fDeleteOutgoing;
+	bool fForward;
+	bigtime_t fStart = 0;
+};
+
+
+// #pragma mark - NavigationController (version 5)
+
+namespace Detail {
+
+// Escape (or Command-[) goes back, unless the focus is in text.
+class BackKeyFilter : public BMessageFilter {
+public:
+	BackKeyFilter(NavigationController* controller)
+		: BMessageFilter(B_KEY_DOWN), fController(controller) {}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target);
+
+	NavigationController* fController;
+};
+
+} // namespace Detail
+
+
+// A navigation bar over a NavigationStack (UINavigationController): the
+// bar shows the top page's title, a Back button with the title of the page
+// below (or the page's left item) and the page's right item. Pages that are
+// NavigationPages fill the bar in; other views get their Name() as title.
+class NavigationController : public BGroupView {
+public:
+	NavigationController(const char* name, BView* root = NULL)
+		:
+		BGroupView(name, B_VERTICAL, 0),
+		fBarHidden(false)
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		fBar = new MetalBar("navigation bar", B_MOBILE_TOP_BAR);
+		fBack = new MetalButton("back", "", new BMessage('mVbk'),
+			B_BACK_BUTTON);
+		fTitle = new TitleView("title");
+		BarSlotLayout* leftLayout = new BarSlotLayout;
+		BarSlotLayout* rightLayout = new BarSlotLayout;
+		leftLayout->SetSibling(rightLayout);
+		rightLayout->SetSibling(leftLayout);
+		fLeftSlot = new BGroupView(B_HORIZONTAL, 0);
+		fLeftSlot->SetLayout(leftLayout);
+		fRightSlot = new BGroupView(B_HORIZONTAL, 0);
+		fRightSlot->SetLayout(rightLayout);
+		fLeftSlot->SetViewColor(B_TRANSPARENT_COLOR);
+		fRightSlot->SetViewColor(B_TRANSPARENT_COLOR);
+		fLeftSlot->GroupLayout()->AddView(fBack);
+		fBar->GroupLayout()->AddView(fLeftSlot, 0);
+		fBar->GroupLayout()->AddView(fTitle, 1);
+		fBar->GroupLayout()->AddView(fRightSlot, 0);
+		fStack = new OwnedStack(this);
+		GroupLayout()->AddView(fBar);
+		GroupLayout()->AddView(fStack, 1);
+		if (root != NULL)
+			fStack->Push(root, false);
+	}
+
+	NavigationStack* Stack() const { return fStack; }
+	MetalBar* NavigationBar() const { return fBar; }
+
+	bool Push(BView* page, bool animated = true)
+	{
+		return fStack->Push(page, animated);
+	}
+
+	bool Back(bool animated = true) { return fStack->Back(animated); }
+	bool PopTo(BView* page, bool animated = true)
+		{ return fStack->PopTo(page, animated); }
+	bool PopToRoot(bool animated = true) { return fStack->PopToRoot(animated); }
+	void SetPages(const std::vector<BView*>& pages) { fStack->SetPages(pages); }
+	int32 CountPages() const { return fStack->CountPages(); }
+	BView* TopPage() const { return fStack->TopPage(); }
+	BView* PageAt(int32 index) const { return fStack->PageAt(index); }
+
+	void SetBarHidden(bool hidden)
+	{
+		if (hidden == fBarHidden)
+			return;
+		fBarHidden = hidden;
+		if (hidden)
+			fBar->Hide();
+		else
+			fBar->Show();
+	}
+
+	bool IsBarHidden() const { return fBarHidden; }
+
+	virtual ~NavigationController()
+	{
+		// The bar goes first (it is the first child) and would take the
+		// top page's items, which are the page's own, with it: they come out
+		// of the bar here, and the pages delete them.
+		_EmptySlots();
+		if (fBack->Parent() == NULL)
+			delete fBack;
+	}
+
+	// Shows the top page's title and items; pages call it when they change.
+	void UpdateBar()
+	{
+		BView* top = fStack->TopPage();
+		NavigationPage* page = dynamic_cast<NavigationPage*>(top);
+		fTitle->SetTitle(page != NULL ? page->Title()
+			: top != NULL ? top->Name() : "");
+		// take the last page's items out of the bar (they stay its own)
+		_EmptySlots();
+		int32 count = fStack->CountPages();
+		BView* left = page != NULL ? page->LeftItem() : NULL;
+		if (left != NULL)
+			fLeftSlot->GroupLayout()->AddView(left);
+		else if (count > 1 && (page == NULL || !page->HidesBackButton())) {
+			BView* below = fStack->PageAt(count - 2);
+			NavigationPage* belowPage = dynamic_cast<NavigationPage*>(below);
+			BString title = belowPage != NULL ? belowPage->BackTitle()
+				: below->Name();
+			BFont font(be_bold_font);
+			if (font.StringWidth(title.String()) > TargetSize() * 3)
+				title = Detail::KitString("Back");
+			fBack->SetLabel(title.String());
+			fLeftSlot->GroupLayout()->AddView(fBack);
+		}
+		// the items keep to the ends of the bar
+		if (fLeftSlot->CountChildren() > 0)
+			fLeftSlot->GroupLayout()->AddItem(BSpaceLayoutItem::CreateGlue());
+		BView* right = page != NULL ? page->RightItem() : NULL;
+		if (right != NULL) {
+			fRightSlot->GroupLayout()->AddItem(BSpaceLayoutItem::CreateGlue());
+			fRightSlot->GroupLayout()->AddView(right);
+		}
+		// (the slots keep the title centred themselves)
+		fBar->InvalidateLayout(true);
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BGroupView::AttachedToWindow();
+		fBack->SetTarget(this);
+		fFilter = new Detail::BackKeyFilter(this);
+		Window()->AddCommonFilter(fFilter);
+		UpdateBar();
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		if (fFilter != NULL) {
+			Window()->RemoveCommonFilter(fFilter);
+			delete fFilter;
+			fFilter = NULL;
+		}
+		BGroupView::DetachedFromWindow();
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what == 'mVbk') {
+			fStack->Back(true);
+			return;
+		}
+		BGroupView::MessageReceived(message);
+	}
+
+private:
+	// The layout of one end of the bar: as wide as the wider end's items,
+	// so that the title stays in the middle. Worked out at each layout (a
+	// layouter gives an item that does not grow only its minimum width): an
+	// item that changes its size (Edit to Done) gets its room. (A view with
+	// a layout is in its parent's layout as that layout: the sizes are the
+	// layout's to give, not the view's.)
+	class BarSlotLayout : public BGroupLayout {
+	public:
+		BarSlotLayout()
+			:
+			BGroupLayout(B_HORIZONTAL, 0),
+			fSibling(NULL)
+		{
+		}
+
+		void SetSibling(BarSlotLayout* sibling) { fSibling = sibling; }
+
+		float ItemsWidth()
+		{
+			return CountItems() > 0
+				? BGroupLayout::BasePreferredSize().width : 0;
+		}
+
+		virtual BSize BaseMinSize()
+		{
+			return _Sized(BGroupLayout::BaseMinSize());
+		}
+
+		virtual BSize BasePreferredSize()
+		{
+			return _Sized(BGroupLayout::BasePreferredSize());
+		}
+
+		virtual BSize BaseMaxSize()
+		{
+			return _Sized(BGroupLayout::BaseMaxSize());
+		}
+
+	private:
+		BSize _Sized(BSize size)
+		{
+			size.width = fmaxf(ItemsWidth(),
+				fSibling != NULL ? fSibling->ItemsWidth() : 0);
+			return size;
+		}
+
+		BarSlotLayout* fSibling;
+	};
+
+	void _EmptySlots()
+	{
+		_EmptySlot(fLeftSlot);
+		_EmptySlot(fRightSlot);
+	}
+
+	// The items go (they stay their pages'), the glue is deleted.
+	static void _EmptySlot(BGroupView* slot)
+	{
+		BGroupLayout* layout = slot->GroupLayout();
+		while (layout->CountItems() > 0) {
+			BLayoutItem* item = layout->ItemAt(layout->CountItems() - 1);
+			BView* view = item->View();
+			if (view != NULL && view != slot && view->Parent() == slot
+				&& slot->RemoveChild(view))
+				continue;
+			layout->RemoveItem(item);
+			if (view == NULL)
+				delete item;
+		}
+		while (slot->CountChildren() > 0)
+			slot->RemoveChild(slot->ChildAt(slot->CountChildren() - 1));
+	}
+
+	class OwnedStack : public NavigationStack {
+	public:
+		OwnedStack(NavigationController* owner)
+			: NavigationStack("pages"), fOwner(owner) {}
+
+	protected:
+		virtual void StackChanged() { fOwner->UpdateBar(); }
+
+	private:
+		NavigationController* fOwner;
+	};
+
+	MetalBar* fBar;
+	MetalButton* fBack;
+	TitleView* fTitle;
+	BGroupView* fLeftSlot;
+	BGroupView* fRightSlot;
+	OwnedStack* fStack;
+	bool fBarHidden;
+	Detail::BackKeyFilter* fFilter = NULL;
+};
+
+
+inline filter_result
+Detail::BackKeyFilter::Filter(BMessage* message, BHandler** target)
+{
+	const char* bytes;
+	if (message->FindString("bytes", &bytes) != B_OK)
+		return B_DISPATCH_MESSAGE;
+	uint32 modifiers = message->GetInt32("modifiers", 0);
+	bool escape = bytes[0] == B_ESCAPE && bytes[1] == '\0';
+	bool command = bytes[0] == '[' && (modifiers & B_COMMAND_KEY) != 0;
+	if (!escape && !command)
+		return B_DISPATCH_MESSAGE;
+	BWindow* window = dynamic_cast<BWindow*>(Looper());
+	if (window == NULL || fController->IsHidden(fController))
+		return B_DISPATCH_MESSAGE;
+	if (escape && dynamic_cast<BTextView*>(window->CurrentFocus()) != NULL)
+		return B_DISPATCH_MESSAGE;
+	return fController->Back(true) ? B_SKIP_MESSAGE : B_DISPATCH_MESSAGE;
+}
+
+
+inline NavigationController*
+NavigationPage::Controller() const
+{
+	for (BView* parent = Parent(); parent != NULL; parent = parent->Parent()) {
+		if (NavigationController* controller
+				= dynamic_cast<NavigationController*>(parent))
+			return controller;
+	}
+	return NULL;
+}
+
+
+inline void
+NavigationPage::SetTitle(const char* title)
+{
+	fTitle = title;
+	if (NavigationController* controller = Controller())
+		controller->UpdateBar();
+}
+
+
+inline void
+NavigationPage::SetLeftItem(BView* item)
+{
+	if (fLeft != NULL && fLeft->Parent() != NULL)
+		fLeft->RemoveSelf();
+	delete fLeft;
+	fLeft = item;
+	if (NavigationController* controller = Controller())
+		controller->UpdateBar();
+}
+
+
+inline void
+NavigationPage::SetRightItem(BView* item)
+{
+	if (fRight != NULL && fRight->Parent() != NULL)
+		fRight->RemoveSelf();
+	delete fRight;
+	fRight = item;
+	if (NavigationController* controller = Controller())
+		controller->UpdateBar();
+}
+
+
+inline void
+NavigationPage::SetHidesBackButton(bool hides)
+{
+	fHidesBackButton = hides;
+	if (NavigationController* controller = Controller())
+		controller->UpdateBar();
+}
+
+
+// #pragma mark - TabBarView and TabbedView (version 5)
+
+// The black bar of tabs along the bottom (UITabBar): a glyph or an icon over
+// a short label for each tab, a red badge, and the lit tab in the tint.
+// A tap selects a tab and sends the message with "index".
+class TabBarView : public BControl {
+public:
+	TabBarView(const char* name, BMessage* message)
+		:
+		BControl(name, NULL, message, B_WILL_DRAW | B_NAVIGABLE
+			| B_FULL_UPDATE_ON_RESIZE),
+		fPressed(-1)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+	}
+
+	int32 AddItem(const char* label, Glyph glyph = B_GLYPH_NONE)
+	{
+		Item item;
+		item.label = label;
+		item.glyph = glyph;
+		fItems.push_back(item);
+		Invalidate();
+		return (int32)fItems.size() - 1;
+	}
+
+	void SetItemIcon(int32 index, const Icon& icon)
+	{
+		if (_Valid(index)) {
+			fItems[index].icon = icon;
+			Invalidate();
+		}
+	}
+
+	void SetItemLabel(int32 index, const char* label)
+	{
+		if (_Valid(index)) {
+			fItems[index].label = label;
+			Invalidate();
+		}
+	}
+
+	void SetItemGlyph(int32 index, Glyph glyph)
+	{
+		if (_Valid(index)) {
+			fItems[index].glyph = glyph;
+			Invalidate();
+		}
+	}
+
+	void SetBadge(int32 index, const char* badge)
+	{
+		if (_Valid(index)) {
+			fItems[index].badge = badge;
+			Invalidate();
+		}
+	}
+
+	void SetItemEnabled(int32 index, bool enabled)
+	{
+		if (_Valid(index)) {
+			fItems[index].enabled = enabled;
+			Invalidate();
+		}
+	}
+
+	void RemoveAllItems() { fItems.clear(); SetValue(0); Invalidate(); }
+
+	int32 CountItems() const { return (int32)fItems.size(); }
+
+	void Select(int32 index)
+	{
+		if (_Valid(index))
+			SetValue(index);
+	}
+
+	int32 Selected() const { return Value(); }
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(TargetSize() * std::max((int32)2, (int32)fItems.size()),
+				_Height()));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, _Height()));
+	}
+
+	virtual BSize PreferredSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitPreferredSize(),
+			BSize(MinSize().width, _Height()));
+	}
+
+	virtual void Draw(BRect update)
+	{
+		BRect bounds = Bounds();
+		// glossy black, the top half lighter
+		FillGradient(this, bounds, Detail::MakeColor(38, 38, 40),
+			Detail::MakeColor(4, 4, 6));
+		PushState();
+		SetDrawingMode(B_OP_ALPHA);
+		SetHighColor(255, 255, 255, 16);
+		FillRect(BRect(bounds.left, bounds.top, bounds.right,
+			floorf((bounds.top + bounds.bottom) / 2)));
+		SetHighColor(255, 255, 255, 40);
+		StrokeLine(bounds.LeftTop(), bounds.RightTop());
+		PopState();
+		float size = be_plain_font->Size();
+		rgb_color top = Detail::MakeColor(120, 200, 255);
+		rgb_color bottom = Detail::MakeColor(20, 120, 230);
+		Detail::TintColors(top, bottom);
+		for (int32 i = 0; i < (int32)fItems.size(); i++) {
+			BRect cell = _ItemRect(i);
+			const Item& item = fItems[i];
+			bool selected = i == Value();
+			if (selected) {
+				PushState();
+				SetDrawingMode(B_OP_ALPHA);
+				SetHighColor(255, 255, 255, 30);
+				FillRoundRect(cell.InsetByCopy(2, 2), size * 0.4f, size * 0.4f);
+				PopState();
+			}
+			if (i == fPressed) {
+				PushState();
+				SetDrawingMode(B_OP_ALPHA);
+				SetHighColor(255, 255, 255, 18);
+				FillRoundRect(cell.InsetByCopy(2, 2), size * 0.4f, size * 0.4f);
+				PopState();
+			}
+			float glyph = floorf(cell.Height() * 0.46f);
+			BRect box(0, 0, glyph, glyph);
+			box.OffsetTo(floorf((cell.left + cell.right - glyph) / 2),
+				cell.top + floorf(cell.Height() * 0.1f));
+			rgb_color dim = Detail::MakeColor(150, 150, 154);
+			if (!item.enabled)
+				dim.alpha = 90;
+			if (selected) {
+				// the lit glyph: a blue gradient through the glyph's shape
+				_DrawLit(item, box, top, bottom);
+			} else if (item.icon.IsSet())
+				const_cast<Icon&>(item.icon).Draw(this, box, dim);
+			else
+				DrawGlyph(this, item.glyph, box, dim);
+			BFont font(be_bold_font);
+			font.SetSize(ceilf(size * 0.78f));
+			SetFont(&font);
+			BString label(item.label);
+			font.TruncateString(&label, B_TRUNCATE_END, cell.Width() - 4);
+			DrawCentered(this, label.String(), BRect(cell.left, box.bottom
+				+ 1, cell.right, cell.bottom - 2), selected
+					? Detail::MakeColor(255, 255, 255) : dim,
+				Detail::MakeColor(0, 0, 0, 0));
+			if (!item.badge.IsEmpty())
+				DrawBadge(this, item.badge.String(), BPoint(box.right + glyph
+					* 0.35f, box.top + 1));
+		}
+		if (IsFocus() && Window() != NULL && Window()->IsActive()
+			&& _Valid(Value())) {
+			SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
+			StrokeRect(_ItemRect(Value()).InsetByCopy(1, 1));
+		}
+	}
+
+	virtual void MouseDown(BPoint where)
+	{
+		if (!IsEnabled())
+			return;
+		fPressed = _ItemAt(where);
+		if (fPressed >= 0 && !fItems[fPressed].enabled)
+			fPressed = -1;
+		if (fPressed >= 0) {
+			SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+			Invalidate();
+		}
+	}
+
+	virtual void MouseUp(BPoint where)
+	{
+		int32 index = fPressed;
+		fPressed = -1;
+		Invalidate();
+		if (index >= 0 && _ItemAt(where) == index)
+			_Choose(index);
+	}
+
+	virtual void KeyDown(const char* bytes, int32 numBytes)
+	{
+		if (numBytes == 1 && !fItems.empty()) {
+			int32 direction = 0;
+			if (bytes[0] == B_LEFT_ARROW)
+				direction = Detail::IsRightToLeft() ? 1 : -1;
+			else if (bytes[0] == B_RIGHT_ARROW)
+				direction = Detail::IsRightToLeft() ? -1 : 1;
+			if (direction != 0) {
+				int32 index = Value() + direction;
+				if (_Valid(index))
+					_Choose(index);
+				return;
+			}
+		}
+		BControl::KeyDown(bytes, numBytes);
+	}
+
+private:
+	struct Item {
+		BString label;
+		Glyph glyph = B_GLYPH_NONE;
+		Icon icon;
+		BString badge;
+		bool enabled = true;
+	};
+
+	bool _Valid(int32 index) const
+	{
+		return index >= 0 && index < (int32)fItems.size();
+	}
+
+	static float _Height() { return ceilf(TargetSize() * 1.1f); }
+
+	BRect _ItemRect(int32 index) const
+	{
+		BRect bounds = Bounds();
+		int32 count = std::max((int32)1, (int32)fItems.size());
+		// on a wide bar the tabs stay together in the middle
+		float width = fminf((bounds.Width() + 1) / count, TargetSize() * 2.6f);
+		float left = floorf((bounds.left + bounds.right + 1 - width * count) / 2);
+		int32 slot = Detail::IsRightToLeft() ? count - 1 - index : index;
+		return BRect(floorf(left + slot * width), bounds.top + 1,
+			floorf(left + (slot + 1) * width) - 1, bounds.bottom);
+	}
+
+	int32 _ItemAt(BPoint where) const
+	{
+		for (int32 i = 0; i < (int32)fItems.size(); i++) {
+			if (_ItemRect(i).Contains(where))
+				return i;
+		}
+		return -1;
+	}
+
+	void _Choose(int32 index)
+	{
+		SetValue(index);
+		if (Message() != NULL) {
+			BMessage message(*Message());
+			message.AddInt32("index", index);
+			Invoke(&message);
+		}
+	}
+
+	void _DrawLit(const Item& item, BRect box, rgb_color top,
+		rgb_color bottom)
+	{
+		// the glyph as a mask: draw it into a bitmap, then colour by it
+		int32 width = box.IntegerWidth() + 1;
+		int32 height = box.IntegerHeight() + 1;
+		BBitmap mask(BRect(0, 0, width - 1, height - 1), B_RGBA32, true);
+		if (!mask.IsValid()) {
+			DrawGlyph(this, item.glyph, box, bottom);
+			return;
+		}
+		BView* painter = new BView(mask.Bounds(), "mask", B_FOLLOW_NONE, 0);
+		mask.AddChild(painter);
+		if (mask.Lock()) {
+			painter->SetHighColor(0, 0, 0, 0);
+			painter->SetDrawingMode(B_OP_COPY);
+			painter->FillRect(mask.Bounds());
+			painter->SetDrawingMode(B_OP_ALPHA);
+			if (item.icon.IsSet()) {
+				const_cast<Icon&>(item.icon).Draw(painter, mask.Bounds(),
+					make_color(255, 255, 255));
+			} else {
+				DrawGlyph(painter, item.glyph, mask.Bounds(),
+					make_color(255, 255, 255));
+			}
+			painter->Sync();
+			mask.Unlock();
+		}
+		uint8* bits = (uint8*)mask.Bits();
+		for (int32 y = 0; y < height; y++) {
+			float t = height > 1 ? (float)y / (height - 1) : 0;
+			// the gloss: lighter over the top half
+			rgb_color color = MixColors(top, bottom, t < 0.5f ? t * 0.6f
+				: 0.3f + (t - 0.5f) * 1.4f);
+			uint8* pixel = bits + y * mask.BytesPerRow();
+			for (int32 x = 0; x < width; x++, pixel += 4) {
+				uint8 alpha = std::max(pixel[3], std::max(pixel[0], pixel[1]));
+				pixel[0] = color.blue;
+				pixel[1] = color.green;
+				pixel[2] = color.red;
+				pixel[3] = alpha;
+			}
+		}
+		PushState();
+		SetDrawingMode(B_OP_ALPHA);
+		SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+		DrawBitmap(&mask, box);
+		PopState();
+	}
+
+	std::vector<Item> fItems;
+	int32 fPressed;
+};
+
+
+// Pages behind a TabBarView (UITabBarController): each tab keeps its page
+// alive. More than fit (five on a phone) put the last ones under a More tab
+// that lists them. The message goes with "index" when the tab changes; the
+// pages can be NavigationControllers.
+class TabbedView : public BGroupView {
+public:
+	TabbedView(const char* name, BMessage* message = NULL)
+		:
+		BGroupView(name, B_VERTICAL, 0),
+		fMessage(message),
+		fSelected(-1),
+		fMorePage(NULL),
+		fMoreList(NULL),
+		fMoreIndex(-1)
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		fCards = new BCardView("tab pages");
+		fBar = new TabBarView("tab bar", new BMessage('mVtb'));
+		GroupLayout()->AddView(fCards, 1);
+		GroupLayout()->AddView(fBar);
+	}
+
+	virtual ~TabbedView()
+	{
+		delete fMessage;
+	}
+
+	void SetTarget(const BMessenger& target) { fTarget = target; }
+
+	// The view is the tabbed view's from now on.
+	int32 AddTab(BView* page, const char* label, Glyph glyph = B_GLYPH_NONE)
+	{
+		Tab tab;
+		tab.page = page;
+		tab.label = label;
+		tab.glyph = glyph;
+		fTabs.push_back(tab);
+		fCards->CardLayout()->AddView(page);
+		_Rebuild();
+		if (fSelected < 0)
+			Select(0);
+		return (int32)fTabs.size() - 1;
+	}
+
+	void SetTabIcon(int32 index, const Icon& icon)
+	{
+		if (index < 0 || index >= (int32)fTabs.size())
+			return;
+		fTabs[index].icon = icon;
+		fTabs[index].hasIcon = true;
+		_Rebuild();
+	}
+
+	void SetBadge(int32 index, const char* badge)
+	{
+		if (index < 0 || index >= (int32)fTabs.size())
+			return;
+		fTabs[index].badge = badge;
+		_Rebuild();
+	}
+
+	int32 CountTabs() const { return (int32)fTabs.size(); }
+	BView* PageAt(int32 index) const
+	{
+		return index >= 0 && index < (int32)fTabs.size() ? fTabs[index].page
+			: NULL;
+	}
+
+	int32 Selected() const { return fSelected; }
+	TabBarView* TabBar() const { return fBar; }
+
+	// How many tabs show before More takes the rest (5 by default, as on
+	// a phone; 8 suits a tablet).
+	void SetMaxVisibleTabs(int32 count)
+	{
+		fMaxVisible = std::max((int32)2, count);
+		_Rebuild();
+	}
+
+	void Select(int32 index)
+	{
+		if (index < 0 || index >= (int32)fTabs.size())
+			return;
+		BView* old = fSelected >= 0 ? fTabs[fSelected].page : NULL;
+		if (old != NULL && fSelected != index)
+			Detail::PageWillDisappear(old, false);
+		Detail::PageWillAppear(fTabs[index].page, false);
+		fSelected = index;
+		fCards->CardLayout()->SetVisibleItem(fCards->CardLayout()->IndexOfView(
+			fTabs[index].page));
+		if (old != NULL && old != fTabs[index].page)
+			Detail::PageDidDisappear(old, false);
+		Detail::PageDidAppear(fTabs[index].page, false);
+		int32 visible = _VisibleCount();
+		fBar->Select(index < visible ? index : fMoreIndex);
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BGroupView::AttachedToWindow();
+		fBar->SetTarget(this);
+		if (fMoreList != NULL)
+			fMoreList->SetTarget(this);
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		switch (message->what) {
+			case 'mVtb':
+			{
+				int32 index = message->GetInt32("index", 0);
+				if (index == fMoreIndex && fMoreIndex >= 0) {
+					_ShowMore();
+					return;
+				}
+				_Choose(index);
+				return;
+			}
+			case 'mVmr':
+			{
+				int32 row = fMoreList->CurrentSelection();
+				if (row >= 0) {
+					fMoreList->DeselectAll();
+					_Choose(_VisibleCount() + row);
+				}
+				return;
+			}
+		}
+		BGroupView::MessageReceived(message);
+	}
+
+private:
+	struct Tab {
+		BView* page = NULL;
+		BString label;
+		Glyph glyph = B_GLYPH_NONE;
+		Icon icon;
+		bool hasIcon = false;
+		BString badge;
+	};
+
+	int32 _VisibleCount() const
+	{
+		if ((int32)fTabs.size() <= fMaxVisible)
+			return (int32)fTabs.size();
+		return fMaxVisible - 1;
+	}
+
+	void _Rebuild()
+	{
+		fBar->RemoveAllItems();
+		int32 visible = _VisibleCount();
+		for (int32 i = 0; i < visible; i++) {
+			fBar->AddItem(fTabs[i].label.String(), fTabs[i].glyph);
+			if (fTabs[i].hasIcon)
+				fBar->SetItemIcon(i, fTabs[i].icon);
+			fBar->SetBadge(i, fTabs[i].badge.String());
+		}
+		fMoreIndex = -1;
+		if (visible < (int32)fTabs.size()) {
+			fMoreIndex = fBar->AddItem(Detail::KitString("More"),
+				B_GLYPH_MORE);
+			if (fMorePage == NULL) {
+				fMoreList = new BListView("more");
+				fMoreList->SetInvocationMessage(new BMessage('mVmr'));
+				fMoreList->SetSelectionMessage(new BMessage('mVmr'));
+				if (Window() != NULL)
+					fMoreList->SetTarget(this);
+				fMorePage = new BGroupView(B_VERTICAL, 0);
+				fMorePage->SetName(Detail::KitString("More"));
+				fMorePage->GroupLayout()->AddView(new BScrollView("more scroll",
+					fMoreList, 0, false, true, B_NO_BORDER));
+				fCards->CardLayout()->AddView(fMorePage);
+			}
+			while (fMoreList->CountItems() > 0)
+				delete fMoreList->RemoveItem(fMoreList->CountItems() - 1);
+			for (size_t i = visible; i < fTabs.size(); i++) {
+				BString label = fTabs[i].label;
+				if (!fTabs[i].badge.IsEmpty())
+					label << "  (" << fTabs[i].badge << ")";
+				fMoreList->AddItem(new ListItem(label.String()));
+			}
+		}
+		if (fSelected >= 0)
+			fBar->Select(fSelected < visible ? fSelected : fMoreIndex);
+	}
+
+	void _ShowMore()
+	{
+		BView* old = fSelected >= 0 ? fTabs[fSelected].page : NULL;
+		if (old != NULL)
+			Detail::PageWillDisappear(old, false);
+		fCards->CardLayout()->SetVisibleItem(
+			fCards->CardLayout()->IndexOfView(fMorePage));
+		if (old != NULL)
+			Detail::PageDidDisappear(old, false);
+		fSelected = -1;
+		fBar->Select(fMoreIndex);
+	}
+
+	void _Choose(int32 index)
+	{
+		bool same = index == fSelected;
+		Select(index);
+		if (same) {
+			// a second tap on the lit tab goes back to its first page
+			if (NavigationController* controller
+					= dynamic_cast<NavigationController*>(fTabs[index].page))
+				controller->PopToRoot(true);
+			else if (NavigationStack* stack
+					= dynamic_cast<NavigationStack*>(fTabs[index].page))
+				stack->PopToRoot(true);
+			return;
+		}
+		if (fMessage != NULL) {
+			BMessage message(*fMessage);
+			message.AddInt32("index", index);
+			message.AddPointer("source", this);
+			BMessenger target = fTarget.IsValid() ? fTarget
+				: BMessenger(Window());
+			target.SendMessage(&message);
+		}
+	}
+
+	BCardView* fCards;
+	TabBarView* fBar;
+	BMessage* fMessage;
+	BMessenger fTarget;
+	std::vector<Tab> fTabs;
+	int32 fSelected;
+	int32 fMaxVisible = 5;
+	BGroupView* fMorePage;
+	BListView* fMoreList;
+	int32 fMoreIndex;
+};
+
+
+// #pragma mark - SplitView (version 5)
+
+// A list beside its detail on a tablet, one at a time on a phone
+// (UISplitViewController). Wide enough (IsCompactWidth() false), the master
+// takes a third of the width (at least seven touch targets) and the detail
+// the rest; narrow, the master fills it until ShowDetail(true) and Back
+// brings it back. CollapsedChanged() tells when it switches.
+class SplitView : public BView {
+public:
+	SplitView(const char* name, BView* master, BView* detail)
+		:
+		BView(name, B_WILL_DRAW | B_FRAME_EVENTS),
+		fMaster(master),
+		fDetail(detail),
+		fFraction(0.36f),
+		fShowingDetail(false),
+		fCollapsed(-1)
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		AddChild(fMaster);
+		AddChild(fDetail);
+	}
+
+	BView* MasterView() const { return fMaster; }
+	BView* DetailView() const { return fDetail; }
+
+	// Replaces the detail view; deletes the old one.
+	void SetDetail(BView* detail)
+	{
+		if (detail == fDetail)
+			return;
+		RemoveChild(fDetail);
+		delete fDetail;
+		fDetail = detail;
+		AddChild(fDetail);
+		_Place();
+	}
+
+	void SetMasterFraction(float fraction)
+	{
+		fFraction = fmaxf(0.2f, fminf(0.6f, fraction));
+		_Place();
+	}
+
+	// On a phone, shows the detail in place of the master (or back).
+	void ShowDetail(bool show)
+	{
+		fShowingDetail = show;
+		_Place();
+	}
+
+	bool IsShowingDetail() const { return fShowingDetail; }
+	bool IsCollapsed() const { return fCollapsed == 1; }
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(TargetSize() * 6, TargetSize() * 4));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
+	}
+
+	virtual void FrameResized(float width, float height) { _Place(); }
+	virtual void DoLayout() { _Place(); }
+	virtual void AttachedToWindow() { BView::AttachedToWindow(); _Place(); }
+
+	virtual void Draw(BRect update)
+	{
+		if (IsCollapsed())
+			return;
+		SetHighColor(MixColors(ViewColor(), make_color(0, 0, 0), 0.25f));
+		BRect divider = _Divider();
+		FillRect(divider);
+	}
+
+protected:
+	virtual void CollapsedChanged(bool collapsed) {}
+
+private:
+	BRect _Divider() const
+	{
+		BRect bounds = Bounds();
+		float width = fmaxf(TargetSize() * 7, floorf((bounds.Width() + 1)
+			* fFraction));
+		float x = Detail::IsRightToLeft() ? bounds.right - width : bounds.left
+			+ width;
+		return BRect(x, bounds.top, x, bounds.bottom);
+	}
+
+	void _Place()
+	{
+		BRect bounds = Bounds();
+		bool collapsed = IsCompactWidth(bounds.Width() + 1);
+		if (collapsed) {
+			fMaster->MoveTo(bounds.LeftTop());
+			fMaster->ResizeTo(bounds.Width(), bounds.Height());
+			fDetail->MoveTo(bounds.LeftTop());
+			fDetail->ResizeTo(bounds.Width(), bounds.Height());
+			_SetHidden(fMaster, fShowingDetail);
+			_SetHidden(fDetail, !fShowingDetail);
+		} else {
+			BRect divider = _Divider();
+			BRect master(bounds.left, bounds.top, divider.left - 1,
+				bounds.bottom);
+			BRect detail(divider.right + 1, bounds.top, bounds.right,
+				bounds.bottom);
+			if (Detail::IsRightToLeft()) {
+				master = BRect(divider.right + 1, bounds.top, bounds.right,
+					bounds.bottom);
+				detail = BRect(bounds.left, bounds.top, divider.left - 1,
+					bounds.bottom);
+			}
+			fMaster->MoveTo(master.LeftTop());
+			fMaster->ResizeTo(master.Width(), master.Height());
+			fDetail->MoveTo(detail.LeftTop());
+			fDetail->ResizeTo(detail.Width(), detail.Height());
+			_SetHidden(fMaster, false);
+			_SetHidden(fDetail, false);
+		}
+		Invalidate();
+		if ((int32)collapsed != fCollapsed) {
+			fCollapsed = collapsed;
+			CollapsedChanged(collapsed);
+		}
+	}
+
+	static void _SetHidden(BView* view, bool hidden)
+	{
+		if (hidden && !view->IsHidden(view))
+			view->Hide();
+		else if (!hidden && view->IsHidden(view))
+			view->Show();
+	}
+
+	BView* fMaster;
+	BView* fDetail;
+	float fFraction;
+	bool fShowingDetail;
+	int32 fCollapsed;
+};
+
+
+// #pragma mark - Modal pages (version 5)
+
+enum ModalStyle {
+	B_MODAL_AUTOMATIC,		// full screen on a phone, a form sheet on a tablet
+	B_MODAL_FULL_SCREEN,	// covers the owner window
+	B_MODAL_FORM_SHEET,		// a centred card over the dimmed owner
+	B_MODAL_PAGE_SHEET		// the owner's height, a readable width
+};
+
+
+// A page presented over a window (presentViewController): it slides up
+// from the bottom, blocks the owner, and stays out of the task switcher.
+// It holds a NavigationController, so the page can push further pages and
+// give the bar a Cancel and a Done button (NavigationPage items). Close it
+// with DismissModal(page) or Dismiss().
+class ModalWindow : public BWindow {
+public:
+	ModalWindow(BWindow* owner, BView* page, ModalStyle style)
+		:
+		BWindow(BRect(0, 0, 100, 100), page->Name(), B_NO_BORDER_WINDOW_LOOK,
+			B_MODAL_SUBSET_WINDOW_FEEL, B_NOT_MOVABLE | B_NOT_ZOOMABLE
+				| B_NOT_MINIMIZABLE | B_ASYNCHRONOUS_CONTROLS
+				| B_AUTO_UPDATE_SIZE_LIMITS),
+		fOwner(owner),
+		fStyle(style)
+	{
+		AddToSubset(owner);
+		fController = new NavigationController("modal", page);
+		BGroupLayout* layout = new BGroupLayout(B_VERTICAL, 0);
+		SetLayout(layout);
+		layout->AddView(fController);
+		if (fStyle == B_MODAL_AUTOMATIC) {
+			fStyle = B_MODAL_FULL_SCREEN;
+			if (owner->Lock()) {
+				if (!IsCompactWidth(owner->Bounds().Width() + 1))
+					fStyle = B_MODAL_FORM_SHEET;
+				owner->Unlock();
+			}
+		}
+		fTarget = _TargetFrame();
+		MoveTo(fTarget.left, fTarget.top);
+		ResizeTo(fTarget.Width(), fTarget.Height());
+	}
+
+	NavigationController* Controller() const { return fController; }
+
+	virtual void Show()
+	{
+		// from below the owner's bottom edge up into place
+		BRect owner = _OwnerFrame();
+		MoveTo(fTarget.left, owner.bottom);
+		BWindow::Show();
+		fStart = system_time();
+		fClosing = false;
+		BMessage tick('mVmd');
+		fRunner = new BMessageRunner(BMessenger(this), &tick, 16667);
+	}
+
+	void Dismiss()
+	{
+		if (fClosing)
+			return;
+		fClosing = true;
+		fStart = system_time();
+		if (fRunner == NULL) {
+			BMessage tick('mVmd');
+			fRunner = new BMessageRunner(BMessenger(this), &tick, 16667);
+		}
+	}
+
+	// The shell asks whether this is a window of its own; it is not.
+	virtual void MessageReceived(BMessage* message)
+	{
+		switch (message->what) {
+			case 'mVmd':
+			{
+				float t = (system_time() - fStart) / 300000.0f;
+				float eased = Detail::EaseOut(t);
+				BRect owner = _OwnerFrame();
+				float from = fClosing ? fTarget.top : owner.bottom;
+				float to = fClosing ? owner.bottom : fTarget.top;
+				MoveTo(fTarget.left, roundf(from + (to - from) * eased));
+				if (t >= 1) {
+					delete fRunner;
+					fRunner = NULL;
+					if (fClosing)
+						Quit();
+				}
+				return;
+			}
+			case B_MOBILE_WINDOW_QUERY:
+			{
+				// B_MOBILE_WINDOW_QUERY: a dialog of its owner, not a
+				// window for the task switcher
+				BMessage reply(B_REPLY);
+				reply.AddBool("primary", false);
+				reply.AddBool("modal", true);
+				message->SendReply(&reply);
+				return;
+			}
+			case B_WINDOW_ACTIVATED:
+				break;
+		}
+		BWindow::MessageReceived(message);
+	}
+
+	virtual void Quit()
+	{
+		delete fRunner;
+		fRunner = NULL;
+		BWindow::Quit();
+	}
+
+private:
+	BRect _OwnerFrame() const
+	{
+		BRect frame;
+		if (fOwner->Lock()) {
+			frame = fOwner->Frame();
+			fOwner->Unlock();
+		}
+		return frame;
+	}
+
+	BRect _TargetFrame() const
+	{
+		BRect owner = _OwnerFrame();
+		float size = be_plain_font->Size();
+		switch (fStyle) {
+			case B_MODAL_FORM_SHEET:
+			{
+				float width = fminf(owner.Width() - size * 4, size * 45);
+				float height = fminf(owner.Height() - size * 6, size * 48);
+				return BRect(0, 0, width, height).OffsetToCopy(
+					floorf(owner.left + (owner.Width() - width) / 2),
+					floorf(owner.top + (owner.Height() - height) / 2));
+			}
+			case B_MODAL_PAGE_SHEET:
+			{
+				float width = fminf(owner.Width(), size * 64);
+				return BRect(floorf(owner.left + (owner.Width() - width) / 2),
+					owner.top + size, floorf(owner.left + (owner.Width()
+						+ width) / 2), owner.bottom);
+			}
+			default:
+				return owner;
+		}
+	}
+
+	BWindow* fOwner;
+	ModalStyle fStyle;
+	NavigationController* fController;
+	BRect fTarget;
+	BMessageRunner* fRunner = NULL;
+	bigtime_t fStart = 0;
+	bool fClosing = false;
+};
+
+
+// Presents page over owner and returns the window (shown already).
+inline ModalWindow*
+PresentModal(BWindow* owner, BView* page, ModalStyle style = B_MODAL_AUTOMATIC)
+{
+	if (owner == NULL || page == NULL)
+		return NULL;
+	ModalWindow* window = new ModalWindow(owner, page, style);
+	window->Show();
+	return window;
+}
+
+
+// Closes the modal window the page is in (from the page's window thread).
+inline bool
+DismissModal(BView* page)
+{
+	ModalWindow* window = page != NULL
+		? dynamic_cast<ModalWindow*>(page->Window()) : NULL;
+	if (window == NULL)
+		return false;
+	window->Dismiss();
+	return true;
+}
+
+
+// #pragma mark - TextInput and TextArea (version 5)
+
+enum TextBorder {
+	B_TEXT_BORDER_ROUNDED,	// a white field with rounded corners
+	B_TEXT_BORDER_LINE,		// a white field with a thin line
+	B_TEXT_BORDER_NONE		// no field: for a form row
+};
+
+
+// A one-line text field for touch (UITextField): a placeholder, a clear
+// button while there is text, a glyph on the left, secure entry for
+// passwords and the keyboard traits. The modification message goes as the
+// text changes, the message on Enter; both with "text".
+class TextInput : public BControl {
+public:
+	TextInput(const char* name, const char* placeholder, BMessage* message,
+		BMessage* modification = NULL)
+		:
+		BControl(name, NULL, message, B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE
+			| B_FRAME_EVENTS),
+		fPlaceholder(placeholder),
+		fModification(modification),
+		fGlyph(B_GLYPH_NONE),
+		fBorder(B_TEXT_BORDER_ROUNDED),
+		fClearButton(true)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+		fEditor = new Editor(this);
+		AddChild(fEditor);
+	}
+
+	virtual ~TextInput()
+	{
+		delete fModification;
+	}
+
+	const char* Text() const { return fEditor->Text(); }
+
+	// Changes the text without sending a message.
+	void SetText(const char* text)
+	{
+		fEditor->SetQuiet(true);
+		fEditor->SetText(text);
+		fEditor->SetQuiet(false);
+		Invalidate();
+	}
+
+	void SetPlaceholder(const char* placeholder)
+	{
+		fPlaceholder = placeholder;
+		fEditor->Invalidate();
+	}
+
+	void SetGlyph(Glyph glyph) { fGlyph = glyph; _LayoutEditor(); Invalidate(); }
+	void SetBorder(TextBorder border) { fBorder = border; Invalidate(); }
+	void SetShowsClearButton(bool shows) { fClearButton = shows; Invalidate(); }
+
+	void SetSecure(bool secure)
+	{
+		KeyboardTraits traits = GetKeyboardTraits(fEditor);
+		traits.secure = secure;
+		traits.autocorrect = !secure;
+		BMobileKit::SetKeyboardTraits(fEditor, traits);
+	}
+
+	void SetKeyboardTraits(const KeyboardTraits& traits)
+	{
+		BMobileKit::SetKeyboardTraits(fEditor, traits);
+	}
+
+	void SetModificationMessage(BMessage* message)
+	{
+		delete fModification;
+		fModification = message;
+	}
+
+	BTextView* TextView() const { return fEditor; }
+
+	virtual void MakeFocus(bool focus = true) { fEditor->MakeFocus(focus); }
+
+	virtual void SetEnabled(bool enabled)
+	{
+		BControl::SetEnabled(enabled);
+		fEditor->MakeEditable(enabled);
+		Invalidate();
+	}
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(TargetSize() * 3, TargetSize()));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, TargetSize()));
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BControl::AttachedToWindow();
+		Detail::InstallKeyboardRoute(Window());
+		_LayoutEditor();
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		_LayoutEditor();
+		Invalidate();
+	}
+
+	virtual void Draw(BRect update)
+	{
+		FillBarBehind(this, update);
+		BRect field = VisibleRect(Bounds());
+		rgb_color fieldColor = _FieldColor();
+		rgb_color text = ui_color(B_DOCUMENT_TEXT_COLOR);
+		if (fBorder != B_TEXT_BORDER_NONE) {
+			float radius = fBorder == B_TEXT_BORDER_ROUNDED
+				? ceilf(field.Height() / 5) : 0;
+			SetHighColor(MixColors(fieldColor, text, fEditor->IsFocus()
+				? 0.45f : 0.25f));
+			FillRoundRect(field, radius, radius);
+			SetHighColor(fieldColor);
+			FillRoundRect(field.InsetByCopy(1, 1), fmaxf(0.0f, radius - 1),
+				fmaxf(0.0f, radius - 1));
+			// sunk in: a shade along the top
+			PushState();
+			SetDrawingMode(B_OP_ALPHA);
+			SetHighColor(0, 0, 0, 24);
+			StrokeLine(BPoint(field.left + radius, field.top + 1),
+				BPoint(field.right - radius, field.top + 1));
+			PopState();
+		}
+		rgb_color secondary = MixColors(fieldColor, text, 0.5f);
+		if (!IsEnabled())
+			text = secondary;
+		if (fGlyph != B_GLYPH_NONE)
+			DrawGlyph(this, fGlyph, _GlyphRect(), secondary);
+		if (_ShowsClear()) {
+			BRect clear = _ClearRect();
+			SetHighColor(MixColors(fieldColor, text, 0.38f));
+			FillEllipse(clear);
+			DrawGlyph(this, B_GLYPH_CLEAR, clear.InsetByCopy(
+				clear.Width() * 0.24f, clear.Height() * 0.24f), fieldColor);
+		}
+	}
+
+	virtual void MouseDown(BPoint where)
+	{
+		if (!IsEnabled())
+			return;
+		if (_ShowsClear() && _ClearRect().InsetByCopy(-6, -6).Contains(where)) {
+			fEditor->SetText("");
+			fEditor->MakeFocus(true);
+			return;
+		}
+		fEditor->MakeFocus(true);
+	}
+
+	void Modified()
+	{
+		Invalidate();
+		if (fModification == NULL)
+			return;
+		BMessage message(*fModification);
+		message.AddString("text", fEditor->Text());
+		Invoke(&message);
+	}
+
+	void Entered()
+	{
+		if (Message() == NULL)
+			return;
+		BMessage message(*Message());
+		message.AddString("text", fEditor->Text());
+		Invoke(&message);
+	}
+
+private:
+	class Editor : public BTextView {
+	public:
+		explicit Editor(TextInput* owner)
+			:
+			BTextView(BRect(0, 0, 10, 10), "text", BRect(0, 0, 10, 10),
+				B_FOLLOW_NONE, B_WILL_DRAW | B_NAVIGABLE),
+			fOwner(owner),
+			fQuiet(false)
+		{
+			SetWordWrap(false);
+			DisallowChar(B_ENTER);
+			DisallowChar(B_TAB);
+		}
+
+		void SetQuiet(bool quiet) { fQuiet = quiet; }
+
+		virtual void Draw(BRect update)
+		{
+			BTextView::Draw(update);
+			if (TextLength() == 0) {
+				// BTextView leaves its text's clipping behind
+				ConstrainClippingRegion(NULL);
+				font_height height;
+				be_plain_font->GetHeight(&height);
+				rgb_color placeholder = MixColors(ViewColor(),
+					ui_color(B_DOCUMENT_TEXT_COLOR), 0.45f);
+				SetHighColor(placeholder);
+				SetLowColor(ViewColor());
+				BString shown(fOwner->fPlaceholder);
+				// (the text rect of a view without word wrap is as wide as
+				// its text: none)
+				be_plain_font->TruncateString(&shown, B_TRUNCATE_END,
+					Bounds().Width() - TextRect().left - 2);
+				DrawString(shown.String(), BPoint(TextRect().left + 1,
+					TextRect().top + ceilf(height.ascent)));
+			}
+		}
+
+		virtual void MakeFocus(bool focus)
+		{
+			BTextView::MakeFocus(focus);
+			Invalidate();
+			fOwner->Invalidate();
+		}
+
+		virtual void KeyDown(const char* bytes, int32 numBytes)
+		{
+			if (numBytes == 1 && bytes[0] == B_ENTER) {
+				fOwner->Entered();
+				return;
+			}
+			if (numBytes == 1 && bytes[0] == B_TAB) {
+				BView::KeyDown(bytes, numBytes);
+				return;
+			}
+			BTextView::KeyDown(bytes, numBytes);
+		}
+
+	protected:
+		virtual void InsertText(const char* text, int32 length, int32 offset,
+			const text_run_array* runs)
+		{
+			BTextView::InsertText(text, length, offset, runs);
+			if (!fQuiet)
+				fOwner->Modified();
+		}
+
+		virtual void DeleteText(int32 from, int32 to)
+		{
+			BTextView::DeleteText(from, to);
+			if (!fQuiet)
+				fOwner->Modified();
+		}
+
+	private:
+		TextInput* fOwner;
+		bool fQuiet;
+	};
+
+	rgb_color _FieldColor() const
+	{
+		if (fBorder == B_TEXT_BORDER_NONE) {
+			for (BView* parent = Parent(); parent != NULL;
+					parent = parent->Parent()) {
+				if (parent->ViewColor() != B_TRANSPARENT_COLOR)
+					return parent->ViewColor();
+			}
+			return ui_color(B_PANEL_BACKGROUND_COLOR);
+		}
+		return ui_color(B_DOCUMENT_BACKGROUND_COLOR);
+	}
+
+	bool _ShowsClear() const
+	{
+		return fClearButton && fEditor->TextLength() > 0 && IsEnabled()
+			&& fEditor->IsFocus();
+	}
+
+	BRect _GlyphRect() const
+	{
+		BRect field = VisibleRect(Bounds());
+		float glyph = floorf(field.Height() * 0.46f);
+		float left = field.left + floorf(field.Height() * 0.3f);
+		float top = floorf((field.top + field.bottom - glyph) / 2);
+		return BRect(left, top, left + glyph, top + glyph);
+	}
+
+	BRect _ClearRect() const
+	{
+		BRect field = VisibleRect(Bounds());
+		float glyph = floorf(field.Height() * 0.48f);
+		float right = field.right - floorf(field.Height() * 0.26f);
+		float top = floorf((field.top + field.bottom - glyph) / 2);
+		return BRect(right - glyph, top, right, top + glyph);
+	}
+
+	void _LayoutEditor()
+	{
+		BRect field = VisibleRect(Bounds());
+		font_height height;
+		be_plain_font->GetHeight(&height);
+		float line = ceilf(height.ascent + height.descent + height.leading) + 2;
+		float left = fGlyph != B_GLYPH_NONE ? _GlyphRect().right + 6
+			: field.left + floorf(field.Height() * 0.3f);
+		BRect frame(left, floorf((field.top + field.bottom - line) / 2),
+			_ClearRect().left - 6, floorf((field.top + field.bottom + line)
+				/ 2));
+		if (!frame.IsValid())
+			return;
+		fEditor->MoveTo(frame.LeftTop());
+		fEditor->ResizeTo(frame.Width(), frame.Height());
+		fEditor->SetTextRect(BRect(0, 1, frame.Width(), frame.Height()));
+		rgb_color color = _FieldColor();
+		fEditor->SetViewColor(color);
+		fEditor->SetLowColor(color);
+		BFont font(be_plain_font);
+		rgb_color text = ui_color(B_DOCUMENT_TEXT_COLOR);
+		fEditor->SetFontAndColor(0, fEditor->TextLength(), &font, B_FONT_ALL,
+			&text);
+		fEditor->SetFontAndColor(&font, B_FONT_ALL, &text);
+	}
+
+	BString fPlaceholder;
+	BMessage* fModification;
+	Editor* fEditor;
+	Glyph fGlyph;
+	TextBorder fBorder;
+	bool fClearButton;
+};
+
+
+// Several lines of text for touch (UITextView): a placeholder, a white
+// rounded box, and a height that grows with the text between a minimum
+// and a maximum number of lines (then it scrolls). The modification
+// message goes with "text" as it changes.
+class TextArea : public BView {
+public:
+	TextArea(const char* name, const char* placeholder,
+		BMessage* modification = NULL)
+		:
+		BView(name, B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE | B_FRAME_EVENTS),
+		fPlaceholder(placeholder),
+		fModification(modification),
+		fMinLines(3),
+		fMaxLines(10)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+		fEditor = new Editor(this);
+		fScroll = new BScrollView("text scroll", fEditor, 0, false, true,
+			B_NO_BORDER);
+		AddChild(fScroll);
+	}
+
+	virtual ~TextArea()
+	{
+		delete fModification;
+	}
+
+	const char* Text() const { return fEditor->Text(); }
+
+	void SetText(const char* text)
+	{
+		fEditor->SetQuiet(true);
+		fEditor->SetText(text);
+		fEditor->SetQuiet(false);
+		InvalidateLayout();
+	}
+
+	void SetLines(int32 minimum, int32 maximum)
+	{
+		fMinLines = std::max((int32)1, minimum);
+		fMaxLines = std::max(fMinLines, maximum);
+		InvalidateLayout();
+	}
+
+	void SetKeyboardTraits(const KeyboardTraits& traits)
+	{
+		BMobileKit::SetKeyboardTraits(fEditor, traits);
+	}
+
+	void SetTarget(const BMessenger& target) { fTarget = target; }
+	BTextView* TextView() const { return fEditor; }
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(TargetSize() * 3, _Height()));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, _Height()));
+	}
+
+	virtual BSize PreferredSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitPreferredSize(),
+			BSize(TargetSize() * 6, _Height()));
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BView::AttachedToWindow();
+		Detail::InstallKeyboardRoute(Window());
+		_Layout();
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		_Layout();
+	}
+
+	virtual void Draw(BRect update)
+	{
+		FillBarBehind(this, update);
+		BRect box = Bounds().InsetByCopy(1, 1);
+		rgb_color field = ui_color(B_DOCUMENT_BACKGROUND_COLOR);
+		rgb_color text = ui_color(B_DOCUMENT_TEXT_COLOR);
+		float radius = ceilf(be_plain_font->Size() * 0.6f);
+		SetHighColor(MixColors(field, text, fEditor->IsFocus() ? 0.45f
+			: 0.25f));
+		FillRoundRect(box, radius, radius);
+		SetHighColor(field);
+		FillRoundRect(box.InsetByCopy(1, 1), radius - 1, radius - 1);
+	}
+
+	void Modified()
+	{
+		InvalidateLayout();
+		if (fModification == NULL)
+			return;
+		BMessage message(*fModification);
+		message.AddString("text", fEditor->Text());
+		message.AddPointer("source", this);
+		BMessenger target = fTarget.IsValid() ? fTarget : BMessenger(Window());
+		target.SendMessage(&message);
+	}
+
+private:
+	class Editor : public BTextView {
+	public:
+		explicit Editor(TextArea* owner)
+			:
+			BTextView("text area"),
+			fOwner(owner),
+			fQuiet(false)
+		{
+			SetWordWrap(true);
+			SetInsets(4, 4, 4, 4);
+		}
+
+		void SetQuiet(bool quiet) { fQuiet = quiet; }
+
+		virtual void Draw(BRect update)
+		{
+			BTextView::Draw(update);
+			if (TextLength() == 0) {
+				// BTextView leaves its text's clipping behind
+				ConstrainClippingRegion(NULL);
+				font_height height;
+				be_plain_font->GetHeight(&height);
+				SetHighColor(MixColors(ViewColor(),
+					ui_color(B_DOCUMENT_TEXT_COLOR), 0.45f));
+				DrawString(fOwner->fPlaceholder.String(),
+					BPoint(TextRect().left + 1, TextRect().top
+						+ ceilf(height.ascent)));
+			}
+		}
+
+		virtual void MakeFocus(bool focus)
+		{
+			BTextView::MakeFocus(focus);
+			fOwner->Invalidate();
+		}
+
+	protected:
+		virtual void InsertText(const char* text, int32 length, int32 offset,
+			const text_run_array* runs)
+		{
+			BTextView::InsertText(text, length, offset, runs);
+			if (!fQuiet)
+				fOwner->Modified();
+		}
+
+		virtual void DeleteText(int32 from, int32 to)
+		{
+			BTextView::DeleteText(from, to);
+			if (!fQuiet)
+				fOwner->Modified();
+		}
+
+	private:
+		TextArea* fOwner;
+		bool fQuiet;
+	};
+
+	float _LineHeight() const
+	{
+		font_height height;
+		be_plain_font->GetHeight(&height);
+		return ceilf(height.ascent + height.descent + height.leading);
+	}
+
+	float _Height() const
+	{
+		int32 lines = fEditor->CountLines();
+		if (fEditor->Window() != NULL && fEditor->Bounds().Width() > 0)
+			lines = (int32)ceilf(fEditor->TextHeight(0,
+				fEditor->CountLines() - 1) / _LineHeight());
+		lines = std::max(fMinLines, std::min(fMaxLines, lines));
+		return lines * _LineHeight() + 8 + 6;
+	}
+
+	void _Layout()
+	{
+		BRect inner = Bounds().InsetByCopy(3, 3);
+		fScroll->MoveTo(inner.LeftTop());
+		fScroll->ResizeTo(inner.Width(), inner.Height());
+		rgb_color field = ui_color(B_DOCUMENT_BACKGROUND_COLOR);
+		fEditor->SetViewColor(field);
+		fEditor->SetLowColor(field);
+		fScroll->SetViewColor(field);
+	}
+
+	BString fPlaceholder;
+	BMessage* fModification;
+	BMessenger fTarget;
+	Editor* fEditor;
+	BScrollView* fScroll;
+	int32 fMinLines;
+	int32 fMaxLines;
+};
+
+
+// #pragma mark - SearchBar (version 5)
+
+// A search bar as at the top of Contacts and Mail (UISearchBar): a
+// SearchField on a metal bar; while the field has the focus a Cancel
+// button beside it, and under it a row of scopes (All, Unread, Flagged).
+// The modification message goes as the text changes, with "text" and
+// "scope"; the search message on the keyboard's Search key; the cancel
+// message on Cancel, after the field is emptied and the keyboard put away.
+class SearchBar : public MetalBar {
+public:
+	SearchBar(const char* name, const char* placeholder,
+		BMessage* modification, BMessage* search = NULL,
+		BMessage* cancel = NULL)
+		:
+		MetalBar(name),
+		fModification(modification),
+		fSearch(search),
+		fCancelMessage(cancel),
+		fScopes(NULL),
+		fCancelShown(false)
+	{
+		GroupLayout()->SetOrientation(B_VERTICAL);
+		float inset = ceilf(be_plain_font->Size() * 0.5f);
+		GroupLayout()->SetInsets(inset, inset * 0.6f, inset, inset * 0.6f);
+		GroupLayout()->SetSpacing(inset * 0.6f);
+		fRow = new BGroupView(B_HORIZONTAL, inset);
+		fRow->SetViewColor(B_TRANSPARENT_COLOR);
+		fField = new BarField(this, placeholder);
+		fField->SetSearchKeyboard();
+		fCancel = new MetalButton("cancel", Detail::KitString("Cancel"),
+			new BMessage(kCancel));
+		fRow->GroupLayout()->AddView(fField, 1);
+		fRow->GroupLayout()->AddView(fCancel, 0);
+		fCancel->Hide();
+		GroupLayout()->AddView(fRow);
+	}
+
+	virtual ~SearchBar()
+	{
+		delete fModification;
+		delete fSearch;
+		delete fCancelMessage;
+	}
+
+	SearchField* SearchFieldView() const { return fField; }
+	const char* Text() const { return fField->Text(); }
+	void SetText(const char* text) { fField->SetText(text); }
+
+	// The scopes under the field; NULL-terminated labels, or NULL for none.
+	void SetScopes(const char* const* labels)
+	{
+		if (fScopes != NULL) {
+			fScopes->RemoveSelf();
+			delete fScopes;
+			fScopes = NULL;
+		}
+		if (labels == NULL || labels[0] == NULL)
+			return;
+		fScopes = new SegmentedControl("scopes", new BMessage(kScope));
+		for (int32 i = 0; labels[i] != NULL; i++)
+			fScopes->AddSegment(labels[i]);
+		fScopes->SetValue(0);
+		GroupLayout()->AddView(fScopes);
+		if (Window() != NULL)
+			fScopes->SetTarget(this);
+	}
+
+	int32 Scope() const { return fScopes != NULL ? fScopes->Value() : -1; }
+
+	// Cancel shows only while the field has the focus (the default), always
+	// or never.
+	void SetCancelButton(bool always, bool never = false)
+	{
+		fCancelAlways = always;
+		fCancelNever = never;
+		_UpdateCancel(fField->TextView()->IsFocus());
+	}
+
+	void SetTarget(const BMessenger& target) { fTarget = target; }
+
+	virtual void AttachedToWindow()
+	{
+		MetalBar::AttachedToWindow();
+		fCancel->SetTarget(this);
+		if (fScopes != NULL)
+			fScopes->SetTarget(this);
+		fField->SetTarget(BMessenger(this));
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		switch (message->what) {
+			case kCancel:
+				fField->SetText("");
+				fField->TextView()->MakeFocus(false);
+				HideKeyboard();
+				_Send(fCancelMessage);
+				_Send(fModification);
+				return;
+			case kScope:
+			case kModified:
+				_Send(fModification);
+				return;
+		}
+		MetalBar::MessageReceived(message);
+	}
+
+private:
+	enum { kCancel = 'mVsc', kScope = 'mVso', kModified = 'mVsm' };
+
+	class BarField : public SearchField {
+	public:
+		BarField(SearchBar* owner, const char* placeholder)
+			:
+			SearchField("search", placeholder, new BMessage(kModified)),
+			fOwner(owner)
+		{
+		}
+
+		virtual void FocusChanged(bool focused)
+		{
+			fOwner->_UpdateCancel(focused);
+		}
+
+		virtual void Searched()
+		{
+			fOwner->_Send(fOwner->fSearch);
+		}
+
+	private:
+		SearchBar* fOwner;
+	};
+
+	void _UpdateCancel(bool focused)
+	{
+		bool show = !fCancelNever && (fCancelAlways || focused);
+		if (show == fCancelShown)
+			return;
+		fCancelShown = show;
+		if (show)
+			fCancel->Show();
+		else
+			fCancel->Hide();
+	}
+
+	void _Send(const BMessage* source)
+	{
+		if (source == NULL)
+			return;
+		BMessage message(*source);
+		message.AddString("text", fField->Text());
+		message.AddInt32("scope", Scope());
+		message.AddPointer("source", this);
+		BMessenger target = fTarget.IsValid() ? fTarget : BMessenger(Window());
+		target.SendMessage(&message);
+	}
+
+	BMessage* fModification;
+	BMessage* fSearch;
+	BMessage* fCancelMessage;
+	BMessenger fTarget;
+	BGroupView* fRow;
+	BarField* fField;
+	MetalButton* fCancel;
+	SegmentedControl* fScopes;
+	bool fCancelShown;
+	bool fCancelAlways = false;
+	bool fCancelNever = false;
+};
+
+
+// #pragma mark - Alert (version 5)
+
+namespace Detail {
+
+// Lines of text wrapped to a width, at spaces and line breaks.
+inline void
+WrapText(const BFont& font, const char* text, float width,
+	std::vector<BString>& lines)
+{
+	lines.clear();
+	BString line, word;
+	BString rest(text != NULL ? text : "");
+	if (rest.IsEmpty())
+		return;
+	rest << " ";
+	for (int32 i = 0; i < rest.Length(); i++) {
+		char c = rest[i];
+		if (c != ' ' && c != '\n') {
+			word << c;
+			continue;
+		}
+		BString candidate(line);
+		if (!candidate.IsEmpty())
+			candidate << " ";
+		candidate << word;
+		if (!line.IsEmpty() && font.StringWidth(candidate.String()) > width) {
+			lines.push_back(line);
+			line = word;
+		} else
+			line = candidate;
+		word.Truncate(0);
+		if (c == '\n') {
+			lines.push_back(line);
+			line.Truncate(0);
+		}
+	}
+	if (!line.IsEmpty())
+		lines.push_back(line);
+}
+
+
+inline float
+LineHeight(const BFont& font)
+{
+	font_height height;
+	font.GetHeight(&height);
+	return ceilf(height.ascent + height.descent + height.leading);
+}
+
+} // namespace Detail
+
+
+enum AlertStyle {
+	B_ALERT_PLAIN,
+	B_ALERT_TEXT_INPUT,		// one text field
+	B_ALERT_SECURE_INPUT,	// one password field
+	B_ALERT_LOGIN			// a name field and a password field
+};
+
+enum {
+	// the message an Alert button without its own sends
+	B_MOBILE_ALERT_DONE = 'mVad'
+};
+
+
+// A touch alert after those of early iPhones (UIAlertView): a box of blue
+// glass in the middle of its owner with a title, a message, optional text
+// fields and big glossy buttons, two side by side, more in a column. A
+// button sends its message (or B_MOBILE_ALERT_DONE) to the target (or the
+// owner) with "which" (the button's index) and "text" (each field's
+// text, in order). Escape is the cancel button, Enter the preferred one.
+class Alert : public BWindow {
+public:
+	Alert(BWindow* owner, const char* title, const char* message,
+		AlertStyle style = B_ALERT_PLAIN)
+		:
+		BWindow(owner->Frame(), title, B_NO_BORDER_WINDOW_LOOK,
+			B_MODAL_SUBSET_WINDOW_FEEL, B_NOT_ZOOMABLE | B_NOT_RESIZABLE
+				| B_NOT_MOVABLE | B_ASYNCHRONOUS_CONTROLS
+				| B_AUTO_UPDATE_SIZE_LIMITS),
+		fOwner(owner),
+		fArea(owner->Frame())
+	{
+		AddToSubset(owner);
+		fBox = new Box(this, title, message);
+		AddChild(fBox);
+		int32 fields = style == B_ALERT_LOGIN ? 2
+			: style == B_ALERT_PLAIN ? 0 : 1;
+		for (int32 i = 0; i < fields; i++) {
+			bool secure = style == B_ALERT_SECURE_INPUT
+				|| (style == B_ALERT_LOGIN && i == 1);
+			const char* placeholder = style == B_ALERT_LOGIN
+				? Detail::KitString(i == 0 ? "Name" : "Password")
+				: secure ? Detail::KitString("Password") : "";
+			TextInput* field = new TextInput("field", placeholder,
+				new BMessage(kEnter));
+			field->SetBorder(B_TEXT_BORDER_LINE);
+			if (secure)
+				field->SetSecure(true);
+			KeyboardTraits traits = GetKeyboardTraits(field->TextView());
+			traits.returnKey = i + 1 < fields ? B_RETURN_NEXT : B_RETURN_DONE;
+			if (style == B_ALERT_LOGIN && i == 0) {
+				traits.capitalize = B_CAPITALIZE_NONE;
+				traits.autocorrect = false;
+			}
+			field->SetKeyboardTraits(traits);
+			fBox->AddChild(field);
+			fFields.push_back(field);
+		}
+	}
+
+	virtual ~Alert()
+	{
+		for (size_t i = 0; i < fButtons.size(); i++)
+			delete fButtons[i].message;
+	}
+
+	// Adds a button; the alert owns the message. B_ACTION_CANCEL marks the
+	// button Escape presses; preferred the one Enter presses.
+	int32 AddButton(const char* label, BMessage* message = NULL,
+		ActionStyle style = B_ACTION_DEFAULT, bool preferred = false)
+	{
+		Button button;
+		button.label = label;
+		button.message = message;
+		button.style = style;
+		fButtons.push_back(button);
+		if (preferred)
+			fPreferred = (int32)fButtons.size() - 1;
+		return (int32)fButtons.size() - 1;
+	}
+
+	TextInput* TextField(int32 index) const
+	{
+		return index >= 0 && index < (int32)fFields.size() ? fFields[index]
+			: NULL;
+	}
+
+	void SetTarget(const BMessenger& target) { fTarget = target; }
+
+	// Shows the alert; it quits itself after a button.
+	void Go()
+	{
+		if (fButtons.empty())
+			AddButton(Detail::KitString("OK"), NULL, B_ACTION_DEFAULT, true);
+		_Place();
+		if (!fFields.empty())
+			fFields[0]->MakeFocus(true);
+		else
+			fBox->MakeFocus(true);
+		Show();
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		switch (message->what) {
+			case kEnter:
+			{
+				// Enter in a field: the next field, or the preferred button
+				for (size_t i = 0; i + 1 < fFields.size(); i++) {
+					if (fFields[i]->TextView()->IsFocus()) {
+						fFields[i + 1]->MakeFocus(true);
+						return;
+					}
+				}
+				_Choose(_DefaultButton());
+				return;
+			}
+			case kChoose:
+				_Choose(message->GetInt32("index", -1));
+				return;
+		}
+		BWindow::MessageReceived(message);
+	}
+
+	virtual void DispatchMessage(BMessage* message, BHandler* handler)
+	{
+		if (message->what == B_KEY_DOWN) {
+			const char* bytes = message->GetString("bytes", "");
+			if (bytes[0] == B_ESCAPE) {
+				_Choose(_CancelButton());
+				return;
+			}
+			if (bytes[0] == B_ENTER && fFields.empty()) {
+				_Choose(_DefaultButton());
+				return;
+			}
+		}
+		BWindow::DispatchMessage(message, handler);
+	}
+
+private:
+	enum { kEnter = 'mVae', kChoose = 'mVac' };
+
+	struct Button {
+		BString label;
+		BMessage* message;
+		ActionStyle style;
+		BRect frame;
+	};
+
+	class Box : public BView {
+	public:
+		Box(Alert* owner, const char* title, const char* message)
+			:
+			BView(BRect(0, 0, 10, 10), "alert", B_FOLLOW_NONE,
+				B_WILL_DRAW | B_NAVIGABLE),
+			fOwner(owner),
+			fTitle(title),
+			fMessage(message),
+			fPressed(-1)
+		{
+			SetViewColor(B_TRANSPARENT_COLOR);
+		}
+
+		// Lays out the box for a width; returns its height.
+		float Layout(float width)
+		{
+			float size = be_plain_font->Size();
+			float margin = ceilf(size * 1.1f);
+			float inner = width - margin * 2;
+			BFont bold(be_bold_font);
+			bold.SetSize(ceilf(size * 1.2f));
+			Detail::WrapText(bold, fTitle.String(), inner, fTitleLines);
+			Detail::WrapText(*be_plain_font, fMessage.String(), inner,
+				fMessageLines);
+			float y = margin;
+			fTitleTop = y;
+			y += fTitleLines.size() * Detail::LineHeight(bold);
+			if (!fTitleLines.empty() && !fMessageLines.empty())
+				y += ceilf(size * 0.4f);
+			fMessageTop = y;
+			y += fMessageLines.size() * Detail::LineHeight(*be_plain_font);
+			y += ceilf(size * 0.8f);
+			std::vector<TextInput*>& fields = fOwner->fFields;
+			for (size_t i = 0; i < fields.size(); i++) {
+				float height = ControlHeight();
+				fields[i]->MoveTo(margin, y);
+				fields[i]->ResizeTo(inner, height);
+				y += height + ceilf(size * 0.4f);
+			}
+			if (!fields.empty())
+				y += ceilf(size * 0.4f);
+			std::vector<Button>& buttons = fOwner->fButtons;
+			float height = ceilf(ControlHeight() * 1.1f);
+			float gap = ceilf(size * 0.6f);
+			if (buttons.size() == 2) {
+				float half = floorf((inner - gap) / 2);
+				buttons[0].frame = BRect(margin, y, margin + half - 1,
+					y + height - 1);
+				buttons[1].frame = BRect(width - margin - half, y,
+					width - margin - 1, y + height - 1);
+				y += height + gap;
+			} else {
+				for (size_t i = 0; i < buttons.size(); i++) {
+					buttons[i].frame = BRect(margin, y, width - margin - 1,
+						y + height - 1);
+					y += height + gap;
+				}
+			}
+			return y - gap + margin;
+		}
+
+		virtual void Draw(BRect update)
+		{
+			BRect bounds = Bounds();
+			float size = be_plain_font->Size();
+			float radius = ceilf(size * 0.8f);
+			// a white rim, then the blue glass
+			SetHighColor(Detail::MakeColor(16, 22, 40));
+			FillRect(bounds);
+			SetHighColor(Detail::MakeColor(220, 226, 240));
+			FillRoundRect(bounds, radius, radius);
+			rgb_color top = Detail::MakeColor(64, 84, 132);
+			rgb_color bottom = Detail::MakeColor(20, 32, 72);
+			FillGradient(this, bounds.InsetByCopy(2, 2), top, bottom,
+				radius - 2);
+			// the gloss over the top
+			PushState();
+			SetDrawingMode(B_OP_ALPHA);
+			SetHighColor(255, 255, 255, 40);
+			BRect gloss = bounds.InsetByCopy(2, 2);
+			gloss.bottom = gloss.top + ceilf(size * 3);
+			FillRoundRect(gloss, radius - 2, radius - 2);
+			PopState();
+			BFont bold(be_bold_font);
+			bold.SetSize(ceilf(size * 1.2f));
+			_DrawLines(fTitleLines, bold, fTitleTop);
+			_DrawLines(fMessageLines, *be_plain_font, fMessageTop);
+			std::vector<Button>& buttons = fOwner->fButtons;
+			for (size_t i = 0; i < buttons.size(); i++)
+				_DrawButton(buttons[i], (int32)i == fPressed,
+					(int32)i == fFocus && IsFocus());
+			(void)update;
+		}
+
+		virtual void MouseDown(BPoint where)
+		{
+			fPressed = _ButtonAt(where);
+			SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+			Invalidate();
+		}
+
+		virtual void MouseMoved(BPoint where, uint32, const BMessage*)
+		{
+			if (fPressed >= 0 && _ButtonAt(where) != fPressed) {
+				fPressed = -1;
+				Invalidate();
+			}
+		}
+
+		virtual void MouseUp(BPoint where)
+		{
+			int32 pressed = fPressed;
+			fPressed = -1;
+			Invalidate();
+			if (pressed >= 0 && _ButtonAt(where) == pressed) {
+				BMessage choose(kChoose);
+				choose.AddInt32("index", pressed);
+				Window()->PostMessage(&choose);
+			}
+		}
+
+		virtual void KeyDown(const char* bytes, int32 numBytes)
+		{
+			int32 count = (int32)fOwner->fButtons.size();
+			if (numBytes == 1 && count > 0) {
+				switch (bytes[0]) {
+					case B_RIGHT_ARROW: case B_DOWN_ARROW: case B_TAB:
+						fFocus = (fFocus + 1) % count;
+						Invalidate();
+						return;
+					case B_LEFT_ARROW: case B_UP_ARROW:
+						fFocus = (fFocus + count - 1) % count;
+						Invalidate();
+						return;
+					case B_SPACE:
+						if (fFocus >= 0) {
+							BMessage choose(kChoose);
+							choose.AddInt32("index", fFocus);
+							Window()->PostMessage(&choose);
+						}
+						return;
+				}
+			}
+			BView::KeyDown(bytes, numBytes);
+		}
+
+	private:
+		void _DrawLines(const std::vector<BString>& lines, const BFont& font,
+			float top)
+		{
+			SetFont(&font);
+			font_height height;
+			font.GetHeight(&height);
+			float line = Detail::LineHeight(font);
+			BRect bounds = Bounds();
+			for (size_t i = 0; i < lines.size(); i++) {
+				float width = font.StringWidth(lines[i].String());
+				BPoint where(floorf((bounds.left + bounds.right - width) / 2),
+					top + i * line + ceilf(height.ascent));
+				SetDrawingMode(B_OP_ALPHA);
+				SetHighColor(0, 0, 0, 140);
+				DrawString(lines[i].String(), where - BPoint(0, 1));
+				SetHighColor(255, 255, 255);
+				DrawString(lines[i].String(), where);
+			}
+		}
+
+		void _DrawButton(const Button& button, bool pressed, bool focused)
+		{
+			float size = be_plain_font->Size();
+			BRect rect = button.frame;
+			float radius = ceilf(size * 0.6f);
+			rgb_color top, bottom;
+			if (pressed) {
+				top = Detail::MakeColor(120, 170, 250);
+				bottom = Detail::MakeColor(40, 100, 220);
+			} else if (button.style == B_ACTION_DESTRUCTIVE) {
+				top = Detail::MakeColor(236, 96, 90);
+				bottom = Detail::MakeColor(170, 22, 20);
+			} else if (button.style == B_ACTION_CANCEL) {
+				top = Detail::MakeColor(90, 104, 140);
+				bottom = Detail::MakeColor(40, 52, 88);
+			} else {
+				top = Detail::MakeColor(126, 142, 182);
+				bottom = Detail::MakeColor(60, 78, 124);
+			}
+			PushState();
+			SetDrawingMode(B_OP_ALPHA);
+			SetHighColor(0, 0, 0, 120);
+			FillRoundRect(rect.InsetByCopy(-1, -1), radius + 1, radius + 1);
+			PopState();
+			FillGradient(this, rect, top, bottom, radius);
+			PushState();
+			SetDrawingMode(B_OP_ALPHA);
+			BRect gloss = rect.InsetByCopy(1, 1);
+			gloss.bottom = floorf((rect.top + rect.bottom) / 2);
+			SetHighColor(255, 255, 255, 50);
+			FillRoundRect(gloss, radius - 1, radius - 1);
+			if (focused) {
+				SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
+				SetPenSize(2);
+				StrokeRoundRect(rect.InsetByCopy(-2, -2), radius + 2,
+					radius + 2);
+			}
+			PopState();
+			BFont font(be_bold_font);
+			font.SetSize(ceilf(size * 1.1f));
+			SetFont(&font);
+			BString label(button.label);
+			font.TruncateString(&label, B_TRUNCATE_END, rect.Width() - size);
+			DrawCentered(this, label.String(), rect,
+				Detail::MakeColor(255, 255, 255),
+				Detail::MakeColor(0, 0, 0, 140));
+		}
+
+		int32 _ButtonAt(BPoint where) const
+		{
+			std::vector<Button>& buttons = fOwner->fButtons;
+			for (size_t i = 0; i < buttons.size(); i++) {
+				if (buttons[i].frame.InsetByCopy(-2, -3).Contains(where))
+					return (int32)i;
+			}
+			return -1;
+		}
+
+		Alert* fOwner;
+		BString fTitle;
+		BString fMessage;
+		std::vector<BString> fTitleLines;
+		std::vector<BString> fMessageLines;
+		float fTitleTop = 0;
+		float fMessageTop = 0;
+		int32 fPressed;
+		int32 fFocus = -1;
+	};
+
+	int32 _CancelButton() const
+	{
+		for (size_t i = 0; i < fButtons.size(); i++) {
+			if (fButtons[i].style == B_ACTION_CANCEL)
+				return (int32)i;
+		}
+		return fButtons.size() == 1 ? 0 : -1;
+	}
+
+	int32 _DefaultButton() const
+	{
+		if (fPreferred >= 0)
+			return fPreferred;
+		return (int32)fButtons.size() - 1;
+	}
+
+	void _Choose(int32 index)
+	{
+		if (index < 0 || index >= (int32)fButtons.size())
+			return;
+		BMessage message(fButtons[index].message != NULL
+			? *fButtons[index].message : BMessage(B_MOBILE_ALERT_DONE));
+		message.AddInt32("which", index);
+		for (size_t i = 0; i < fFields.size(); i++)
+			message.AddString("text", fFields[i]->Text());
+		BMessenger target = fTarget.IsValid() ? fTarget : fOwner;
+		target.SendMessage(&message);
+		HideKeyboard();
+		PostMessage(B_QUIT_REQUESTED);
+	}
+
+	void _Place()
+	{
+		float available = fArea.Width() + 1;
+		float width = fminf(available - be_plain_font->Size() * 2,
+			ceilf(TargetSize() * 7.2f));
+		float height = fBox->Layout(width);
+		fBox->ResizeTo(width - 1, height - 1);
+		ResizeTo(width - 1, height - 1);
+		// a little above the middle: the keyboard may come under it
+		float top = fArea.top + floorf((fArea.Height() - height)
+			* (fFields.empty() ? 0.5f : 0.3f));
+		MoveTo(fArea.left + floorf((available - width) / 2), top);
+	}
+
+	BMessenger fOwner;
+	BMessenger fTarget;
+	BRect fArea;
+	Box* fBox;
+	std::vector<TextInput*> fFields;
+	std::vector<Button> fButtons;
+	int32 fPreferred = -1;
+};
+
+
+// A one-button alert: ShowAlert(Window(), "No connection", "Try later.").
+inline void
+ShowAlert(BWindow* owner, const char* title, const char* message,
+	const char* button = NULL)
+{
+	Alert* alert = new Alert(owner, title, message);
+	alert->AddButton(button != NULL ? button : Detail::KitString("OK"), NULL,
+		B_ACTION_CANCEL, true);
+	alert->Go();
+}
+
+
+// #pragma mark - Popover and MenuButton (version 5)
+
+// A panel of any content that floats beside a view, with an arrow to it
+// (UIPopoverController): a tap outside it, or Escape, puts it away. On a
+// phone (compact width) it rises from the bottom of the owner instead.
+// The popover owns the content, which keeps its preferred size.
+class Popover : public BWindow {
+public:
+	Popover(BWindow* owner, BView* content)
+		:
+		BWindow(owner->Frame(), "popover", B_NO_BORDER_WINDOW_LOOK,
+			// not modal: app_server keeps a modal window's owner from
+			// taps without telling anyone, and a tap outside the popover
+			// (which activates the owner) is what puts it away
+			B_FLOATING_SUBSET_WINDOW_FEEL, B_NOT_ZOOMABLE | B_NOT_RESIZABLE
+				| B_NOT_MOVABLE | B_ASYNCHRONOUS_CONTROLS | B_CLOSE_ON_ESCAPE),
+		fOwner(owner),
+		fArea(owner->Frame()),
+		fContent(content)
+	{
+		AddToSubset(owner);
+		fFrame = new Frame(this);
+		AddChild(fFrame);
+		fFrame->AddChild(content);
+	}
+
+	// The size of the content; otherwise its preferred size.
+	void SetContentSize(BSize size) { fSize = size; }
+
+	BView* Content() const { return fContent; }
+
+	// A message the owner gets when the popover goes, however it goes.
+	void SetDismissMessage(BMessage* message)
+	{
+		delete fDismiss;
+		fDismiss = message;
+	}
+
+	void OpenFrom(BView* anchor)
+	{
+		BRect rect;
+		if (anchor != NULL && anchor->LockLooper()) {
+			rect = anchor->ConvertToScreen(anchor->Bounds());
+			anchor->UnlockLooper();
+		}
+		OpenFrom(rect);
+	}
+
+	void OpenFrom(BRect anchor)
+	{
+		float arrow = ceilf(be_plain_font->Size() * 0.9f);
+		float border = ceilf(be_plain_font->Size() * 0.5f);
+		BSize size = fSize;
+		if (!size.IsWidthSet() || !size.IsHeightSet()) {
+			BSize preferred = fContent->PreferredSize();
+			if (!size.IsWidthSet())
+				size.width = fmaxf(preferred.width, TargetSize() * 5);
+			if (!size.IsHeightSet())
+				size.height = fmaxf(preferred.height, TargetSize() * 2);
+		}
+		float available = fArea.Width() + 1;
+		bool compact = IsCompactWidth(available) || !anchor.IsValid();
+		// an anchor scrolled out of the window: in the middle, no arrow
+		bool centred = !compact && !anchor.Intersects(fArea);
+		BRect frame;
+		if (centred) {
+			fArrow = kNoArrow;
+			float width = fminf(size.width + border * 2, available);
+			float height = fminf(size.height + border * 2,
+				fArea.Height() * 0.85f);
+			float left = roundf((fArea.left + fArea.right - width) / 2);
+			float top = roundf((fArea.top + fArea.bottom - height) / 2);
+			frame = BRect(left, top, left + width - 1, top + height - 1);
+		} else if (compact) {
+			fArrow = kNoArrow;
+			float height = fminf(size.height + border * 2,
+				fArea.Height() * 0.85f);
+			frame = BRect(fArea.left, fArea.bottom - height + 1, fArea.right,
+				fArea.bottom);
+		} else {
+			float width = fminf(size.width + border * 2, available);
+			float height = fminf(size.height + border * 2 + arrow,
+				fArea.Height() * 0.85f);
+			float left = fminf(fmaxf(fArea.left, (anchor.left + anchor.right
+				- width) / 2), fArea.right - width + 1);
+			if (anchor.bottom + height <= fArea.bottom) {
+				fArrow = kArrowUp;
+				frame = BRect(left, anchor.bottom, left + width - 1,
+					anchor.bottom + height - 1);
+			} else {
+				fArrow = kArrowDown;
+				float top = fmaxf(fArea.top,
+					fminf(anchor.top, fArea.bottom + 1) - height);
+				frame = BRect(left, top, left + width - 1, top + height - 1);
+			}
+			fArrowX = fminf(fmaxf((anchor.left + anchor.right) / 2 - left,
+				arrow * 2), width - arrow * 2);
+		}
+		MoveTo(frame.LeftTop());
+		ResizeTo(frame.Width(), frame.Height());
+		fFrame->ResizeTo(frame.Width(), frame.Height());
+		BRect inner = fFrame->Bounds().InsetByCopy(border, border);
+		if (fArrow == kArrowUp)
+			inner.top += arrow;
+		else if (fArrow == kArrowDown)
+			inner.bottom -= arrow;
+		fContent->MoveTo(inner.LeftTop());
+		fContent->ResizeTo(inner.Width(), inner.Height());
+		Show();
+	}
+
+	void Dismiss() { PostMessage(B_QUIT_REQUESTED); }
+
+	virtual bool QuitRequested()
+	{
+		if (fDismiss != NULL) {
+			fOwner.SendMessage(fDismiss);
+			delete fDismiss;
+			fDismiss = NULL;
+		}
+		return true;
+	}
+
+	virtual void WindowActivated(bool active)
+	{
+		// a tap outside (on the owner) puts it away
+		if (!active && fShown)
+			PostMessage(B_QUIT_REQUESTED);
+		if (active)
+			fShown = true;
+		BWindow::WindowActivated(active);
+	}
+
+	virtual ~Popover()
+	{
+		delete fDismiss;
+	}
+
+private:
+	enum ArrowSide { kNoArrow, kArrowUp, kArrowDown };
+
+	class Frame : public BView {
+	public:
+		explicit Frame(Popover* owner)
+			:
+			BView(BRect(0, 0, 10, 10), "popover frame", B_FOLLOW_NONE,
+				B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE),
+			fOwner(owner)
+		{
+			SetViewColor(B_TRANSPARENT_COLOR);
+		}
+
+		virtual void Draw(BRect update)
+		{
+			BRect bounds = Bounds();
+			float size = be_plain_font->Size();
+			float arrow = ceilf(size * 0.9f);
+			float radius = ceilf(size * 0.8f);
+			// the corners and the arrow's sides show the owner's dark edge
+			SetHighColor(Detail::MakeColor(16, 22, 40));
+			FillRect(bounds);
+			BRect body = bounds;
+			if (fOwner->fArrow == kArrowUp)
+				body.top += arrow;
+			else if (fOwner->fArrow == kArrowDown)
+				body.bottom -= arrow;
+			rgb_color top = Detail::MakeColor(70, 80, 104);
+			rgb_color bottom = Detail::MakeColor(24, 30, 46);
+			FillGradient(this, body, top, bottom, radius);
+			if (fOwner->fArrow != kNoArrow) {
+				float x = fOwner->fArrowX;
+				BPoint tip, left, right;
+				if (fOwner->fArrow == kArrowUp) {
+					tip = BPoint(x, bounds.top);
+					left = BPoint(x - arrow, body.top + 1);
+					right = BPoint(x + arrow, body.top + 1);
+					SetHighColor(top);
+				} else {
+					tip = BPoint(x, bounds.bottom);
+					left = BPoint(x - arrow, body.bottom - 1);
+					right = BPoint(x + arrow, body.bottom - 1);
+					SetHighColor(bottom);
+				}
+				FillTriangle(tip, left, right);
+			}
+			// the content's well
+			BRect well = body.InsetByCopy(ceilf(size * 0.5f) - 1,
+				ceilf(size * 0.5f) - 1);
+			SetHighColor(Detail::MakeColor(8, 10, 16));
+			StrokeRect(well);
+			(void)update;
+		}
+
+	private:
+		Popover* fOwner;
+	};
+
+	BMessenger fOwner;
+	BRect fArea;
+	BView* fContent;
+	Frame* fFrame;
+	BSize fSize;
+	BMessage* fDismiss = NULL;
+	ArrowSide fArrow = kNoArrow;
+	float fArrowX = 0;
+	bool fShown = false;
+};
+
+
+// A button that opens a menu of actions beside it (UIButton with a menu):
+// on a tablet a panel beside the button, on a phone an action sheet. As a
+// pop-up (SetShowsSelection) it shows the chosen item and checks it, and
+// its own message goes with "index" and "label" when the choice changes.
+class MenuButton : public MetalButton {
+public:
+	MenuButton(const char* name, const char* label, BMessage* message = NULL,
+		ButtonShape shape = B_ROUNDED_BUTTON)
+		:
+		MetalButton(name, label, message, shape, B_GLYPH_CHEVRON_DOWN),
+		fTitle(label)
+	{
+	}
+
+	int32 AddItem(const char* label, BMessage* message = NULL,
+		ActionStyle style = B_ACTION_DEFAULT)
+	{
+		Item item;
+		item.label = label;
+		item.message = message;
+		item.style = style;
+		fItems.push_back(item);
+		return (int32)fItems.size() - 1;
+	}
+
+	virtual ~MenuButton()
+	{
+		for (size_t i = 0; i < fItems.size(); i++)
+			delete fItems[i].message;
+	}
+
+	void SetShowsSelection(bool shows)
+	{
+		fShowsSelection = shows;
+		if (shows && fSelected < 0 && !fItems.empty())
+			SetSelected(0);
+	}
+
+	void SetSelected(int32 index)
+	{
+		fSelected = index;
+		if (fShowsSelection && index >= 0 && index < (int32)fItems.size())
+			SetLabel(fItems[index].label.String());
+	}
+
+	int32 Selected() const { return fSelected; }
+
+	virtual status_t Invoke(BMessage* message = NULL)
+	{
+		if (message != NULL)
+			return MetalButton::Invoke(message);
+		// the tap: open the menu
+		ActionSheet* sheet = new ActionSheet(Window(),
+			fShowsSelection ? "" : fTitle.String());
+		for (size_t i = 0; i < fItems.size(); i++) {
+			BMessage choose(kChosen);
+			choose.AddInt32("index", (int32)i);
+			if (fShowsSelection)
+				sheet->AddCheckedAction(fItems[i].label.String(), choose,
+					(int32)i == fSelected);
+			else
+				sheet->AddAction(fItems[i].label.String(), choose,
+					fItems[i].style);
+		}
+		sheet->SetTarget(BMessenger(this));
+		sheet->OpenFrom(this);
+		return B_OK;
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what != kChosen) {
+			MetalButton::MessageReceived(message);
+			return;
+		}
+		int32 index = message->GetInt32("index", -1);
+		if (index < 0 || index >= (int32)fItems.size())
+			return;
+		BMessenger target = Messenger().IsValid() ? Messenger()
+			: BMessenger(Window());
+		if (fItems[index].message != NULL) {
+			BMessage item(*fItems[index].message);
+			item.AddInt32("index", index);
+			item.AddPointer("source", this);
+			target.SendMessage(&item);
+		}
+		if (fShowsSelection && index != fSelected) {
+			SetSelected(index);
+			if (Message() != NULL) {
+				BMessage changed(*Message());
+				changed.AddInt32("index", index);
+				changed.AddString("label", fItems[index].label);
+				changed.AddPointer("source", this);
+				target.SendMessage(&changed);
+			}
+		}
+	}
+
+private:
+	enum { kChosen = 'mVmb' };
+
+	struct Item {
+		BString label;
+		BMessage* message;
+		ActionStyle style;
+	};
+
+	BString fTitle;
+	std::vector<Item> fItems;
+	int32 fSelected = -1;
+	bool fShowsSelection = false;
+};
+
+
+// #pragma mark - Status bar, full screen, badges, network activity (version 5)
+
+// Messages from the kit to the shell; an older shell ignores them.
+enum {
+	// "window" (BMessenger), "hidden" (bool), "style" (int32
+	// StatusBarStyle): how the status bar looks while the window is in front
+	B_MOBILE_STATUS_BAR = 'mVsb',
+	// "active" (bool): the application began or ended a network request;
+	// the shell spins a wheel in the status bar while any are going
+	B_MOBILE_NETWORK_ACTIVITY = 'mVna',
+	// "signature" (string), "badge" (string, empty for none): the badge on
+	// the application's icon on the home screen
+	B_MOBILE_BADGE = 'mVbd',
+	// "window" (BMessenger), "orientations" (uint32 mask): which ways up
+	// the window works (version 5; the shell rotates only where the
+	// screen can)
+	B_MOBILE_ORIENTATIONS = 'mVor'
+};
+
+// shell -> the window in front, when the status bar is tapped in its
+// middle: ScrollViews with SetScrollsToTop() go to the top
+const uint32 B_MOBILE_SCROLL_TO_TOP = 'mVtt';
+
+
+enum StatusBarStyle {
+	B_STATUS_BAR_DEFAULT,	// the shell's theme
+	B_STATUS_BAR_LIGHT,		// dark text on a light bar
+	B_STATUS_BAR_DARK		// light text on a black bar
+};
+
+
+// How the shell's status bar looks while the window is in front (UIKit's
+// statusBarStyle and statusBarHidden).
+inline void
+SetStatusBarStyle(BWindow* window, StatusBarStyle style, bool hidden = false)
+{
+	BMessage message(B_MOBILE_STATUS_BAR);
+	message.AddMessenger("window", BMessenger(window));
+	message.AddInt32("style", style);
+	message.AddBool("hidden", hidden);
+	Detail::ShellMessenger().SendMessage(&message, (BHandler*)NULL, 0);
+}
+
+
+// Full screen for videos, games, photos and readers: the status bar goes
+// while the window is in front and the window grows into its place. The
+// navigation panel stays, so the user can always go home. Without a shell
+// the window is zoomed to the screen instead.
+inline void
+SetFullScreen(BWindow* window, bool fullScreen)
+{
+	BMessenger shell = Detail::ShellMessenger();
+	if (shell.IsValid()) {
+		SetStatusBarStyle(window, B_STATUS_BAR_DARK, fullScreen);
+		return;
+	}
+	if (fullScreen) {
+		BScreen screen(window);
+		window->MoveTo(screen.Frame().LeftTop());
+		window->ResizeTo(screen.Frame().Width(), screen.Frame().Height());
+	}
+}
+
+
+namespace Detail {
+
+inline int32&
+NetworkActivityCount()
+{
+	static int32 count = 0;
+	return count;
+}
+
+} // namespace Detail
+
+
+// The spinning wheel in the status bar while the application talks to
+// the network (networkActivityIndicatorVisible). Calls nest: each Begin
+// needs an End. The shell forgets an application's when it quits.
+inline void
+BeginNetworkActivity()
+{
+	if (atomic_add(&Detail::NetworkActivityCount(), 1) > 0)
+		return;
+	BMessage message(B_MOBILE_NETWORK_ACTIVITY);
+	message.AddBool("active", true);
+	Detail::ShellMessenger().SendMessage(&message, (BHandler*)NULL, 0);
+}
+
+
+inline void
+EndNetworkActivity()
+{
+	if (atomic_add(&Detail::NetworkActivityCount(), -1) != 1)
+		return;
+	BMessage message(B_MOBILE_NETWORK_ACTIVITY);
+	message.AddBool("active", false);
+	Detail::ShellMessenger().SendMessage(&message, (BHandler*)NULL, 0);
+}
+
+
+// The badge on the application's icon on the home screen
+// (applicationIconBadgeNumber): a count, or a word; NULL or "" for none.
+inline void
+SetApplicationBadge(const char* badge)
+{
+	app_info info;
+	if (be_app == NULL || be_app->GetAppInfo(&info) != B_OK)
+		return;
+	BMessage message(B_MOBILE_BADGE);
+	message.AddString("signature", info.signature);
+	message.AddString("badge", badge != NULL ? badge : "");
+	Detail::ShellMessenger().SendMessage(&message, (BHandler*)NULL, 0);
+}
+
+
+inline void
+SetApplicationBadge(int32 count)
+{
+	BString badge;
+	if (count > 0)
+		badge << count;
+	SetApplicationBadge(badge.String());
+}
+
+
+// #pragma mark - Orientation (version 5)
+
+enum Orientation {
+	B_ORIENTATION_PORTRAIT				= 0x01,
+	B_ORIENTATION_LANDSCAPE_LEFT		= 0x02,	// turned left: home on the right
+	B_ORIENTATION_PORTRAIT_UPSIDE_DOWN	= 0x04,
+	B_ORIENTATION_LANDSCAPE_RIGHT		= 0x08,
+	B_ORIENTATION_LANDSCAPE				= 0x0a,
+	B_ORIENTATION_ALL					= 0x0f
+};
+
+// Sent to a watched window (WatchIdiom()) when its screen turns between
+// portrait and landscape: "orientation" (int32).
+const uint32 B_MOBILE_ORIENTATION_CHANGED = 'mVoc';
+
+
+// Portrait or landscape, from the shape of the window's screen (the screen
+// turns, the window follows; an upside-down screen is reported as the
+// right way up).
+inline Orientation
+CurrentOrientation(BWindow* window)
+{
+	BRect frame = BScreen(window).Frame();
+	return frame.Height() > frame.Width() ? B_ORIENTATION_PORTRAIT
+		: B_ORIENTATION_LANDSCAPE_LEFT;
+}
+
+
+inline bool
+IsPortrait(BWindow* window)
+{
+	return CurrentOrientation(window) == B_ORIENTATION_PORTRAIT;
+}
+
+
+// Which ways up the window works (supportedInterfaceOrientations): a
+// window that works only in landscape asks the shell to keep the screen
+// that way while it is in front, where the screen can turn.
+inline void
+SetSupportedOrientations(BWindow* window, uint32 orientations)
+{
+	BMessage message(B_MOBILE_ORIENTATIONS);
+	message.AddMessenger("window", BMessenger(window));
+	message.AddUInt32("orientations", orientations);
+	Detail::ShellMessenger().SendMessage(&message, (BHandler*)NULL, 0);
+}
+
+
+// #pragma mark - Gestures (version 5)
+
+enum GestureType {
+	B_GESTURE_TAP			= 0x01,
+	B_GESTURE_DOUBLE_TAP	= 0x02,
+	B_GESTURE_LONG_PRESS	= 0x04,
+	B_GESTURE_SWIPE			= 0x08,	// a quick flick: "direction"
+	B_GESTURE_PAN			= 0x10,	// a finger moving: "translation"
+	B_GESTURE_PINCH			= 0x20,	// two fingers: "scale" (where the
+									// touch screen reports them)
+	B_GESTURE_ROTATE		= 0x40,	// two fingers: "rotation" (radians)
+	B_GESTURE_ALL			= 0x7f
+};
+
+enum GestureState {
+	B_GESTURE_BEGAN = 1,
+	B_GESTURE_CHANGED,
+	B_GESTURE_ENDED,
+	B_GESTURE_RECOGNIZED	// a gesture without a course: a tap, a swipe
+};
+
+enum SwipeDirection {
+	B_SWIPE_LEFT = 1,
+	B_SWIPE_RIGHT,
+	B_SWIPE_UP,
+	B_SWIPE_DOWN
+};
+
+// What a GestureFilter sends: "gesture" (int32 GestureType), "state"
+// (int32 GestureState), "where" (BPoint, in the view), and by gesture
+// "direction" (int32), "translation" and "velocity" (BPoint, the finger's
+// way, pixels and pixels per second), "scale" and "rotation" (float).
+const uint32 B_MOBILE_GESTURE = 'mVgs';
+
+
+// Recognizes gestures on a view (UIGestureRecognizer) from what the touch
+// screen sends it: presses and releases for taps and long presses, the
+// scrolling events of the mobile touch filter for pans and swipes, and
+// two-finger events where the screen reports them (B_MOBILE_TOUCHES).
+// Each recognized gesture goes to the target (the view by default) as a
+// B_MOBILE_GESTURE. A filter recognizing pans keeps the scroll events from
+// the view; otherwise they go on.
+//
+//	view->AddFilter(new GestureFilter(B_GESTURE_DOUBLE_TAP
+//		| B_GESTURE_LONG_PRESS | B_GESTURE_SWIPE));
+class GestureFilter : public BMessageFilter {
+public:
+	explicit GestureFilter(uint32 gestures, BMessenger target = BMessenger())
+		:
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE),
+		fGestures(gestures),
+		fTarget(target)
+	{
+	}
+
+	virtual ~GestureFilter()
+	{
+		delete fLongPress;
+		delete fTapTimer;
+	}
+
+	void SetGestures(uint32 gestures) { fGestures = gestures; }
+	uint32 Gestures() const { return fGestures; }
+
+	virtual filter_result Filter(BMessage* message, BHandler** target)
+	{
+		BView* view = dynamic_cast<BView*>(*target);
+		if (view == NULL)
+			view = fView;
+		switch (message->what) {
+			case B_MOUSE_DOWN:
+				return _Down(message, view);
+			case B_MOUSE_MOVED:
+				return _Moved(message, view);
+			case B_MOUSE_UP:
+				return _Up(message, view);
+			case B_MOUSE_WHEEL_CHANGED:
+				return _Wheel(message, view);
+			case kLongPressTimer:
+				if (fDown && !fMoved && !fLongPressed) {
+					fLongPressed = true;
+					_Send(B_GESTURE_LONG_PRESS, B_GESTURE_BEGAN, fDownWhere);
+				}
+				delete fLongPress;
+				fLongPress = NULL;
+				return B_SKIP_MESSAGE;
+			case kTapTimer:
+				// no second tap came: the first was a tap
+				delete fTapTimer;
+				fTapTimer = NULL;
+				if (fPendingTap && (fGestures & B_GESTURE_TAP) != 0)
+					_Send(B_GESTURE_TAP, B_GESTURE_RECOGNIZED, fTapWhere);
+				fPendingTap = false;
+				return B_SKIP_MESSAGE;
+			case 'mVtc':	// B_MOBILE_TOUCHES, below
+				return _Touches(message);
+		}
+		return B_DISPATCH_MESSAGE;
+	}
+
+private:
+	enum { kLongPressTimer = 'mVgl', kTapTimer = 'mVgt' };
+
+	filter_result _Down(BMessage* message, BView* view)
+	{
+		fView = view;
+		BPoint where = message->GetPoint("be:view_where", BPoint());
+		int32 buttons = message->GetInt32("buttons", B_PRIMARY_MOUSE_BUTTON);
+		if ((buttons & B_SECONDARY_MOUSE_BUTTON) != 0
+			&& (fGestures & B_GESTURE_LONG_PRESS) != 0) {
+			// the touch filter's long press, where it clicks the secondary
+			// button
+			_Send(B_GESTURE_LONG_PRESS, B_GESTURE_BEGAN, where);
+			_Send(B_GESTURE_LONG_PRESS, B_GESTURE_ENDED, where);
+			return B_SKIP_MESSAGE;
+		}
+		fDown = true;
+		fMoved = false;
+		fLongPressed = false;
+		fDownWhere = where;
+		fDownTime = system_time();
+		if ((fGestures & B_GESTURE_LONG_PRESS) != 0) {
+			delete fLongPress;
+			BMessage timer(kLongPressTimer);
+			fLongPress = new BMessageRunner(BMessenger(view), &timer,
+				500000, 1);
+		}
+		// a view with double taps waits for the second: its presses are
+		// the filter's
+		return (fGestures & B_GESTURE_DOUBLE_TAP) != 0
+			? B_SKIP_MESSAGE : B_DISPATCH_MESSAGE;
+	}
+
+	filter_result _Moved(BMessage* message, BView* view)
+	{
+		if (!fDown)
+			return B_DISPATCH_MESSAGE;
+		BPoint where = message->GetPoint("be:view_where", fDownWhere);
+		if (fabsf(where.x - fDownWhere.x) > kSlop
+			|| fabsf(where.y - fDownWhere.y) > kSlop)
+			fMoved = true;
+		if (fLongPressed) {
+			_Send(B_GESTURE_LONG_PRESS, B_GESTURE_CHANGED, where);
+			return B_SKIP_MESSAGE;
+		}
+		return B_DISPATCH_MESSAGE;
+	}
+
+	filter_result _Up(BMessage* message, BView* view)
+	{
+		if (!fDown)
+			return B_DISPATCH_MESSAGE;
+		fDown = false;
+		delete fLongPress;
+		fLongPress = NULL;
+		BPoint where = message->GetPoint("be:view_where", fDownWhere);
+		if (fLongPressed) {
+			_Send(B_GESTURE_LONG_PRESS, B_GESTURE_ENDED, where);
+			return B_SKIP_MESSAGE;
+		}
+		if (fMoved)
+			return B_DISPATCH_MESSAGE;
+		bool wantsDouble = (fGestures & B_GESTURE_DOUBLE_TAP) != 0;
+		if (wantsDouble && fPendingTap
+			&& fabsf(where.x - fTapWhere.x) < kSlop * 2
+			&& fabsf(where.y - fTapWhere.y) < kSlop * 2) {
+			fPendingTap = false;
+			delete fTapTimer;
+			fTapTimer = NULL;
+			_Send(B_GESTURE_DOUBLE_TAP, B_GESTURE_RECOGNIZED, where);
+			return B_SKIP_MESSAGE;
+		}
+		if ((fGestures & B_GESTURE_TAP) == 0 && !wantsDouble)
+			return B_DISPATCH_MESSAGE;
+		if (!wantsDouble) {
+			_Send(B_GESTURE_TAP, B_GESTURE_RECOGNIZED, where);
+			return B_DISPATCH_MESSAGE;
+		}
+		// wait to see whether a second tap comes
+		fPendingTap = true;
+		fTapWhere = where;
+		delete fTapTimer;
+		BMessage timer(kTapTimer);
+		fTapTimer = new BMessageRunner(BMessenger(view), &timer, 300000, 1);
+		return B_SKIP_MESSAGE;
+	}
+
+	filter_result _Wheel(BMessage* message, BView* view)
+	{
+		float pixelsX, pixelsY;
+		if ((fGestures & (B_GESTURE_PAN | B_GESTURE_SWIPE)) == 0
+			|| message->FindFloat("be:wheel_pixel_delta_x", &pixelsX) != B_OK
+			|| message->FindFloat("be:wheel_pixel_delta_y", &pixelsY) != B_OK)
+			return B_DISPATCH_MESSAGE;
+		fView = view;
+		int32 phase = message->GetInt32("be:wheel_phase",
+			Detail::kWheelPhaseNone);
+		bool momentum = message->GetBool("be:wheel_momentum", false);
+		bool lift = message->GetBool("be:wheel_lift", false);
+		if (momentum && !lift) {
+			// the glide: the finger is gone
+			return (fGestures & B_GESTURE_PAN) != 0 ? B_SKIP_MESSAGE
+				: B_DISPATCH_MESSAGE;
+		}
+		if (phase == Detail::kWheelPhaseBegan || !fPanning) {
+			fPanning = true;
+			fPanStart = system_time();
+			fTranslation = BPoint(0, 0);
+			BPoint where;
+			uint32 buttons;
+			view->GetMouse(&where, &buttons, false);
+			fPanWhere = where;
+			if ((fGestures & B_GESTURE_PAN) != 0)
+				_Send(B_GESTURE_PAN, B_GESTURE_BEGAN, where);
+		}
+		// the finger moves against the scrolling
+		fTranslation.x -= pixelsX;
+		fTranslation.y -= pixelsY;
+		bool ended = lift || phase == Detail::kWheelPhaseEnded
+			|| phase == Detail::kWheelPhaseNone;
+		BPoint velocity(message->GetFloat("be:wheel_velocity_x", 0) * -1,
+			message->GetFloat("be:wheel_velocity_y", 0) * -1);
+		if ((fGestures & B_GESTURE_PAN) != 0) {
+			BMessage* extra = new BMessage;
+			extra->AddPoint("translation", fTranslation);
+			extra->AddPoint("velocity", velocity);
+			_Send(B_GESTURE_PAN, ended ? B_GESTURE_ENDED : B_GESTURE_CHANGED,
+				fPanWhere + fTranslation, extra);
+		}
+		if (ended) {
+			fPanning = false;
+			bigtime_t took = system_time() - fPanStart;
+			float distance = fmaxf(fabsf(fTranslation.x),
+				fabsf(fTranslation.y));
+			if ((fGestures & B_GESTURE_SWIPE) != 0 && took < 500000
+				&& distance > TargetSize()) {
+				int32 direction;
+				if (fabsf(fTranslation.x) > fabsf(fTranslation.y))
+					direction = fTranslation.x < 0 ? B_SWIPE_LEFT
+						: B_SWIPE_RIGHT;
+				else
+					direction = fTranslation.y < 0 ? B_SWIPE_UP
+						: B_SWIPE_DOWN;
+				BMessage* extra = new BMessage;
+				extra->AddInt32("direction", direction);
+				extra->AddPoint("translation", fTranslation);
+				_Send(B_GESTURE_SWIPE, B_GESTURE_RECOGNIZED, fPanWhere, extra);
+			}
+		}
+		return (fGestures & B_GESTURE_PAN) != 0 ? B_SKIP_MESSAGE
+			: B_DISPATCH_MESSAGE;
+	}
+
+	// Two fingers (B_MOBILE_TOUCHES): "phase" (int32 wheel phase), "where"
+	// (BPoint, each finger, screen).
+	filter_result _Touches(BMessage* message)
+	{
+		BPoint a, b;
+		if (message->FindPoint("where", 0, &a) != B_OK
+			|| message->FindPoint("where", 1, &b) != B_OK)
+			return B_SKIP_MESSAGE;
+		int32 phase = message->GetInt32("phase", Detail::kWheelPhaseChanged);
+		float distance = hypotf(b.x - a.x, b.y - a.y);
+		float angle = atan2f(b.y - a.y, b.x - a.x);
+		BPoint middle((a.x + b.x) / 2, (a.y + b.y) / 2);
+		if (fView != NULL && fView->LockLooper()) {
+			fView->ConvertFromScreen(&middle);
+			fView->UnlockLooper();
+		}
+		if (phase == Detail::kWheelPhaseBegan || fPinchDistance <= 0) {
+			fPinchDistance = fmaxf(1.0f, distance);
+			fPinchAngle = angle;
+		}
+		GestureState state = phase == Detail::kWheelPhaseBegan
+			? B_GESTURE_BEGAN : phase == Detail::kWheelPhaseEnded
+				? B_GESTURE_ENDED : B_GESTURE_CHANGED;
+		if ((fGestures & B_GESTURE_PINCH) != 0) {
+			BMessage* extra = new BMessage;
+			extra->AddFloat("scale", distance / fPinchDistance);
+			_Send(B_GESTURE_PINCH, state, middle, extra);
+		}
+		if ((fGestures & B_GESTURE_ROTATE) != 0) {
+			BMessage* extra = new BMessage;
+			extra->AddFloat("rotation", angle - fPinchAngle);
+			_Send(B_GESTURE_ROTATE, state, middle, extra);
+		}
+		if (state == B_GESTURE_ENDED)
+			fPinchDistance = 0;
+		return B_SKIP_MESSAGE;
+	}
+
+	void _Send(GestureType gesture, GestureState state, BPoint where,
+		BMessage* extra = NULL)
+	{
+		BMessage message(extra != NULL ? *extra : BMessage());
+		delete extra;
+		message.what = B_MOBILE_GESTURE;
+		message.AddInt32("gesture", gesture);
+		message.AddInt32("state", state);
+		message.AddPoint("where", where);
+		message.AddInt64("when", system_time());
+		if (fTarget.IsValid())
+			fTarget.SendMessage(&message);
+		else if (fView != NULL)
+			BMessenger(fView).SendMessage(&message);
+	}
+
+	static constexpr float kSlop = 12;
+
+	uint32 fGestures;
+	BMessenger fTarget;
+	BView* fView = NULL;
+	bool fDown = false;
+	bool fMoved = false;
+	bool fLongPressed = false;
+	BPoint fDownWhere;
+	bigtime_t fDownTime = 0;
+	BMessageRunner* fLongPress = NULL;
+	BMessageRunner* fTapTimer = NULL;
+	bool fPendingTap = false;
+	BPoint fTapWhere;
+	bool fPanning = false;
+	bigtime_t fPanStart = 0;
+	BPoint fPanWhere;
+	BPoint fTranslation;
+	float fPinchDistance = 0;
+	float fPinchAngle = 0;
+};
+
+
+// Two-finger touches, from a touch screen driver that reports them to the
+// mobile touch filter, to the view under the fingers (see GestureFilter).
+const uint32 B_MOBILE_TOUCHES = 'mVtc';
+
+
+// #pragma mark - Accessibility (version 5)
+
+// The kit's controls publish what they are to assistive technologies (the
+// screen reader, agents) where the system's accessibility interface is
+// there: an application built with the Interface Kit's private headers
+// (UsePrivateHeaders interface). Elsewhere these do nothing.
+
+// (Accessible.h is included at the top, where it is there.)
+
+
+namespace Detail {
+
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+
+// The nodes the kit made, by view; the windows' threads share it.
+inline std::vector<std::pair<BView*, BAccessible*> >&
+AccessibleNodes()
+{
+	static std::vector<std::pair<BView*, BAccessible*> > nodes;
+	return nodes;
+}
+
+
+inline BLocker&
+AccessibleNodesLock()
+{
+	static BLocker lock("mobile kit accessibility");
+	return lock;
+}
+
+// A whole kit control as one node: a switch is a toggle button, a slider
+// a slider, a stepper a spin button, a page control "page 2 of 5".
+class ControlAccessible : public BAccessible {
+public:
+	explicit ControlAccessible(BView* view)
+		:
+		fView(view)
+	{
+	}
+
+	virtual accessible_role Role() const
+	{
+		if (dynamic_cast<Switch*>(fView) != NULL)
+			return B_ACCESSIBLE_ROLE_TOGGLE_BUTTON;
+		if (dynamic_cast<TouchSlider*>(fView) != NULL
+			|| dynamic_cast<PageControl*>(fView) != NULL)
+			return B_ACCESSIBLE_ROLE_SLIDER;
+		if (dynamic_cast<Stepper*>(fView) != NULL)
+			return B_ACCESSIBLE_ROLE_SPIN_BUTTON;
+		if (dynamic_cast<ProgressView*>(fView) != NULL
+			|| dynamic_cast<ActivityIndicator*>(fView) != NULL)
+			return B_ACCESSIBLE_ROLE_PROGRESS_BAR;
+		if (dynamic_cast<MetalButton*>(fView) != NULL)
+			return B_ACCESSIBLE_ROLE_BUTTON;
+		return B_ACCESSIBLE_ROLE_UNKNOWN;
+	}
+
+	virtual BString Name() const
+	{
+		BControl* control = dynamic_cast<BControl*>(fView);
+		if (control != NULL && control->Label() != NULL
+			&& control->Label()[0] != '\0')
+			return control->Label();
+		return fView->Name();
+	}
+
+	virtual BString Value() const
+	{
+		BString value;
+		if (Switch* toggle = dynamic_cast<Switch*>(fView))
+			value = KitString(toggle->IsOn() ? "On" : "Off");
+		else if (PageControl* pages = dynamic_cast<PageControl*>(fView)) {
+			value.SetToFormat(KitString("Page %d of %d"),
+				(int)pages->Value() + 1, (int)pages->PageCount());
+		} else if (ActivityIndicator* spinner
+				= dynamic_cast<ActivityIndicator*>(fView))
+			value = KitString(spinner->IsAnimating() ? "In progress" : "");
+		else if (ProgressView* progress = dynamic_cast<ProgressView*>(fView))
+			value.SetToFormat("%d%%", (int)roundf(progress->Progress() * 100));
+		else if (dynamic_cast<MetalButton*>(fView) != NULL)
+			;
+		else if (BControl* control = dynamic_cast<BControl*>(fView))
+			value << control->Value();
+		return value;
+	}
+
+	virtual bool GetRange(double& value, double& minimum,
+		double& maximum) const
+	{
+		int32 low, high;
+		if (TouchSlider* slider = dynamic_cast<TouchSlider*>(fView)) {
+			slider->GetLimits(&low, &high);
+			value = slider->Value();
+		} else if (Stepper* stepper = dynamic_cast<Stepper*>(fView)) {
+			stepper->GetLimits(&low, &high);
+			value = stepper->Value();
+		} else if (ProgressView* progress
+				= dynamic_cast<ProgressView*>(fView)) {
+			value = progress->Progress();
+			minimum = 0;
+			maximum = 1;
+			return true;
+		} else
+			return false;
+		minimum = low;
+		maximum = high;
+		return true;
+	}
+
+	virtual uint64 States() const
+	{
+		uint64 states = 0;
+		BControl* control = dynamic_cast<BControl*>(fView);
+		if (control != NULL) {
+			states |= B_ACCESSIBLE_STATE_FOCUSABLE;
+			if (!control->IsEnabled())
+				states |= B_ACCESSIBLE_STATE_DISABLED;
+			if (control->IsFocus())
+				states |= B_ACCESSIBLE_STATE_FOCUSED;
+		}
+		if (Switch* toggle = dynamic_cast<Switch*>(fView)) {
+			states |= B_ACCESSIBLE_STATE_CHECKABLE;
+			if (toggle->IsOn())
+				states |= B_ACCESSIBLE_STATE_CHECKED;
+		}
+		if (dynamic_cast<ActivityIndicator*>(fView) != NULL)
+			states |= B_ACCESSIBLE_STATE_BUSY;
+		if (fView->IsHidden())
+			states |= B_ACCESSIBLE_STATE_INVISIBLE;
+		return states;
+	}
+
+	virtual BRect Frame() const
+	{
+		return fView->ConvertToScreen(fView->Bounds());
+	}
+
+	virtual uint32 Actions() const
+	{
+		if (dynamic_cast<Switch*>(fView) != NULL
+			|| dynamic_cast<MetalButton*>(fView) != NULL)
+			return B_ACCESSIBLE_ACTION_PRESS | B_ACCESSIBLE_ACTION_FOCUS;
+		if (dynamic_cast<BControl*>(fView) != NULL)
+			return B_ACCESSIBLE_ACTION_INCREMENT
+				| B_ACCESSIBLE_ACTION_DECREMENT | B_ACCESSIBLE_ACTION_FOCUS;
+		return 0;
+	}
+
+	virtual status_t PerformAction(accessible_action action)
+	{
+		BControl* control = dynamic_cast<BControl*>(fView);
+		if (control == NULL || !control->IsEnabled())
+			return B_NOT_ALLOWED;
+		switch (action) {
+			case B_ACCESSIBLE_ACTION_FOCUS:
+				control->MakeFocus(true);
+				return B_OK;
+			case B_ACCESSIBLE_ACTION_PRESS:
+				if (Switch* toggle = dynamic_cast<Switch*>(fView)) {
+					toggle->SetValue(toggle->IsOn() ? B_CONTROL_OFF
+						: B_CONTROL_ON);
+					toggle->Invoke();
+					return B_OK;
+				}
+				if (dynamic_cast<MetalButton*>(fView) != NULL) {
+					control->Invoke();
+					return B_OK;
+				}
+				return B_NOT_SUPPORTED;
+			case B_ACCESSIBLE_ACTION_INCREMENT:
+			case B_ACCESSIBLE_ACTION_DECREMENT:
+			{
+				// as the arrow keys do
+				char key = action == B_ACCESSIBLE_ACTION_INCREMENT
+					? B_RIGHT_ARROW : B_LEFT_ARROW;
+				if (dynamic_cast<Stepper*>(fView) != NULL)
+					key = action == B_ACCESSIBLE_ACTION_INCREMENT
+						? B_UP_ARROW : B_DOWN_ARROW;
+				control->KeyDown(&key, 1);
+				return B_OK;
+			}
+			default:
+				return B_NOT_SUPPORTED;
+		}
+	}
+
+private:
+	BView* fView;
+};
+
+
+// A table as a list whose items are its rows: the title is the name, the
+// detail the description, the badge or switch the value.
+class TableAccessible;
+
+class RowAccessible : public BAccessible {
+public:
+	RowAccessible(TableAccessible* table, int32 index)
+		:
+		fTable(table),
+		fIndex(index)
+	{
+	}
+
+	virtual accessible_role Role() const;
+	virtual BString Name() const;
+	virtual BString Description() const;
+	virtual BString Value() const;
+	virtual uint64 States() const;
+	virtual BRect Frame() const;
+	virtual BAccessible* Parent() const;
+	virtual uint32 Actions() const;
+	virtual status_t PerformAction(accessible_action action);
+
+	virtual void AddProperties(BMessage& node) const;
+
+	int32 Index() const { return fIndex; }
+
+private:
+	TableRow* _Row() const;
+
+	TableAccessible* fTable;
+	int32 fIndex;
+};
+
+
+class TableAccessible : public BAccessible {
+public:
+	explicit TableAccessible(TableView* table)
+		:
+		fTable(table)
+	{
+	}
+
+	virtual ~TableAccessible()
+	{
+		for (size_t i = 0; i < fRows.size(); i++)
+			delete fRows[i];
+	}
+
+	virtual accessible_role Role() const { return B_ACCESSIBLE_ROLE_LIST; }
+	virtual BString Name() const { return fTable->Name(); }
+
+	virtual uint64 States() const
+	{
+		uint64 states = B_ACCESSIBLE_STATE_FOCUSABLE
+			| B_ACCESSIBLE_STATE_VERTICAL;
+		if (fTable->IsFocus())
+			states |= B_ACCESSIBLE_STATE_FOCUSED;
+		if (fTable->IsMultipleSelectionEditing())
+			states |= B_ACCESSIBLE_STATE_MULTI_SELECTABLE;
+		return states;
+	}
+
+	virtual BRect Frame() const
+	{
+		return fTable->ConvertToScreen(fTable->Bounds());
+	}
+
+	virtual int32 CountChildren() const { return fTable->CountItems(); }
+
+	virtual BAccessible* ChildAt(int32 index) const
+	{
+		if (index < 0 || index >= fTable->CountItems())
+			return NULL;
+		TableAccessible* self = const_cast<TableAccessible*>(this);
+		while ((int32)self->fRows.size() <= index) {
+			self->fRows.push_back(new RowAccessible(self,
+				(int32)self->fRows.size()));
+		}
+		return fRows[index];
+	}
+
+	TableView* Table() const { return fTable; }
+
+private:
+	TableView* fTable;
+	std::vector<RowAccessible*> fRows;
+};
+
+
+inline TableRow*
+RowAccessible::_Row() const
+{
+	return fTable->Table()->RowAt(fIndex);
+}
+
+
+inline accessible_role
+RowAccessible::Role() const
+{
+	TableRow* row = _Row();
+	if (row != NULL && row->IsHeader())
+		return B_ACCESSIBLE_ROLE_HEADING;
+	if (row != NULL && row->IsFooter())
+		return B_ACCESSIBLE_ROLE_LABEL;
+	if (row != NULL && row->Accessory() == B_ROW_SWITCH)
+		return B_ACCESSIBLE_ROLE_TOGGLE_BUTTON;
+	return B_ACCESSIBLE_ROLE_LIST_ITEM;
+}
+
+
+inline BString
+RowAccessible::Name() const
+{
+	TableRow* row = _Row();
+	return row != NULL ? BString(row->Title()) : BString();
+}
+
+
+inline BString
+RowAccessible::Description() const
+{
+	TableRow* row = _Row();
+	return row != NULL ? BString(row->Detail()) : BString();
+}
+
+
+inline BString
+RowAccessible::Value() const
+{
+	TableRow* row = _Row();
+	if (row == NULL)
+		return BString();
+	if (row->Accessory() == B_ROW_SWITCH)
+		return KitString(row->Switch() ? "On" : "Off");
+	return row->Badge();
+}
+
+
+inline uint64
+RowAccessible::States() const
+{
+	TableRow* row = _Row();
+	uint64 states = 0;
+	if (row == NULL)
+		return B_ACCESSIBLE_STATE_INVISIBLE;
+	if (row->IsTappable())
+		states |= B_ACCESSIBLE_STATE_SELECTABLE;
+	if (row->IsSelected())
+		states |= B_ACCESSIBLE_STATE_SELECTED;
+	if (row->Accessory() == B_ROW_CHECK || row->IsChecked())
+		states |= B_ACCESSIBLE_STATE_CHECKED;
+	if (row->Accessory() == B_ROW_SWITCH) {
+		states |= B_ACCESSIBLE_STATE_CHECKABLE;
+		if (row->Switch())
+			states |= B_ACCESSIBLE_STATE_CHECKED;
+	}
+	if (row->Accessory() == B_ROW_CHEVRON)
+		states |= B_ACCESSIBLE_STATE_HAS_POPUP;
+	TableView* table = fTable->Table();
+	BRect frame = table->ItemFrame(fIndex);
+	if (!frame.Intersects(table->Bounds()))
+		states |= B_ACCESSIBLE_STATE_OFFSCREEN;
+	return states;
+}
+
+
+inline BRect
+RowAccessible::Frame() const
+{
+	TableView* table = fTable->Table();
+	return table->ConvertToScreen(table->ItemFrame(fIndex));
+}
+
+
+inline BAccessible*
+RowAccessible::Parent() const
+{
+	return fTable;
+}
+
+
+inline uint32
+RowAccessible::Actions() const
+{
+	TableRow* row = _Row();
+	if (row == NULL || !row->IsTappable())
+		return 0;
+	return B_ACCESSIBLE_ACTION_PRESS | B_ACCESSIBLE_ACTION_SCROLL_TO;
+}
+
+
+inline status_t
+RowAccessible::PerformAction(accessible_action action)
+{
+	TableRow* row = _Row();
+	TableView* table = fTable->Table();
+	if (row == NULL || !row->IsTappable())
+		return B_NOT_ALLOWED;
+	if (action == B_ACCESSIBLE_ACTION_SCROLL_TO) {
+		table->ScrollToSelection();
+		BRect frame = table->ItemFrame(fIndex);
+		table->ScrollTo(BPoint(0, frame.top));
+		return B_OK;
+	}
+	if (action != B_ACCESSIBLE_ACTION_PRESS || row->Message() == NULL)
+		return B_NOT_SUPPORTED;
+	BMessage message(*row->Message());
+	message.AddInt32("index", fIndex);
+	message.AddPointer("source", table);
+	BMessenger target = table->Messenger().IsValid() ? table->Messenger()
+		: BMessenger(table->Window());
+	return target.SendMessage(&message);
+}
+
+
+inline void
+RowAccessible::AddProperties(BMessage& node) const
+{
+	node.AddInt32("index", fIndex);
+	node.AddInt32("count", fTable->Table()->CountItems());
+}
+
+
+inline void
+AttachAccessible(BView* view)
+{
+	BAccessible* node;
+	if (TableView* table = dynamic_cast<TableView*>(view))
+		node = new TableAccessible(table);
+	else
+		node = new ControlAccessible(view);
+	BAutolock locker(AccessibleNodesLock());
+	if (BAccessible::Attach(view, node) != B_OK) {
+		delete node;
+		return;
+	}
+	// a view deleted while it was attached never got here through
+	// DetachedFromWindow() (libbe forgot it): its node is the one to go
+	std::vector<std::pair<BView*, BAccessible*> >& nodes
+		= AccessibleNodes();
+	for (size_t i = 0; i < nodes.size(); i++) {
+		if (nodes[i].first == view) {
+			delete nodes[i].second;
+			nodes.erase(nodes.begin() + i);
+			break;
+		}
+	}
+	nodes.push_back(std::make_pair(view, node));
+}
+
+
+inline void
+DetachAccessible(BView* view)
+{
+	BAutolock locker(AccessibleNodesLock());
+	std::vector<std::pair<BView*, BAccessible*> >& nodes
+		= AccessibleNodes();
+	for (size_t i = 0; i < nodes.size(); i++) {
+		if (nodes[i].first != view)
+			continue;
+		BAccessible::Detach(view);
+		delete nodes[i].second;
+		nodes.erase(nodes.begin() + i);
+		return;
+	}
+}
+
+#else	// B_MOBILE_KIT_ACCESSIBILITY
+
+inline void AttachAccessible(BView*) {}
+inline void DetachAccessible(BView*) {}
+
+#endif	// B_MOBILE_KIT_ACCESSIBILITY
+
+} // namespace Detail
+
+
+// #pragma mark - FormView (version 5)
+
+namespace Detail {
+
+inline rgb_color
+FormGround()
+{
+	return MixColors(ui_color(B_LIST_BACKGROUND_COLOR),
+		make_color(110, 130, 160), 0.22f);
+}
+
+
+// Points the controls under root that have no target yet at target.
+inline void
+RetargetControls(BView* root, const BMessenger& target)
+{
+	for (int32 i = 0; i < root->CountChildren(); i++) {
+		BView* child = root->ChildAt(i);
+		if (BInvoker* invoker = dynamic_cast<BInvoker*>(child)) {
+			if (!invoker->Messenger().IsValid()
+				|| invoker->Target() == child->Window())
+				invoker->SetTarget(target);
+		}
+		RetargetControls(child, target);
+	}
+}
+
+} // namespace Detail
+
+
+// A row of a FormView: a white card strip with a label on the left and a
+// control (or a value) on the right, rounded at the ends of its section. A
+// row with a message is tappable as a whole (a value row that opens a
+// page, a button row).
+class FormField : public BView {
+public:
+	FormField(const char* label, BView* control = NULL,
+		BMessage* message = NULL)
+		:
+		BView(label, B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE | B_FRAME_EVENTS),
+		fLabel(label != NULL ? label : ""),
+		fControl(control),
+		fMessage(message)
+	{
+		// the card's colour: the controls in it paint what is behind them
+		// from it (Draw() paints the form's ground at the corners)
+		SetViewUIColor(B_LIST_BACKGROUND_COLOR);
+		SetLowUIColor(B_LIST_BACKGROUND_COLOR);
+		float size = be_plain_font->Size();
+		BGroupLayout* layout = new BGroupLayout(B_HORIZONTAL, size * 0.6f);
+		SetLayout(layout);
+		layout->SetInsets(_LabelInset(), 2, size * 1.6f, 2);
+		layout->AddItem(BSpaceLayoutItem::CreateGlue());
+		if (control != NULL)
+			layout->AddView(control);
+	}
+
+	virtual ~FormField()
+	{
+		delete fMessage;
+	}
+
+	BView* Control() const { return fControl; }
+	BGroupLayout* GroupLayout() const
+	{
+		return static_cast<BGroupLayout*>(GetLayout());
+	}
+
+	void SetLabel(const char* label)
+	{
+		fLabel = label;
+		GroupLayout()->SetInsets(_LabelInset(), 2,
+			be_plain_font->Size() * 1.6f, 2);
+		Invalidate();
+	}
+
+	// The grey value on the right of a row without a control.
+	void SetValue(const char* value) { fValue = value; Invalidate(); }
+	const char* Value() const { return fValue.String(); }
+
+	void SetChevron(bool chevron) { fChevron = chevron; Invalidate(); }
+	void SetStyle(ActionStyle style) { fStyle = style; Invalidate(); }
+	void SetTarget(const BMessenger& target) { fTarget = target; }
+
+	// Set by the form: where the row is in its section.
+	void SetEdges(bool first, bool last)
+	{
+		fFirst = first;
+		fLast = last;
+		Invalidate();
+	}
+
+	virtual BSize MinSize()
+	{
+		BSize size = BView::MinSize();
+		size.height = fmaxf(size.height, TargetSize());
+		size.width = fmaxf(size.width, _LabelInset() + TargetSize());
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(), size);
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, fControl != NULL
+				? fmaxf(BView::MinSize().height, TargetSize())
+				: TargetSize()));
+	}
+
+	virtual BSize PreferredSize() { return MinSize(); }
+
+	virtual void Draw(BRect update)
+	{
+		BRect bounds = Bounds();
+		float size = be_plain_font->Size();
+		float radius = ceilf(size * 0.8f);
+		rgb_color ground = Detail::FormGround();
+		rgb_color card = ui_color(B_LIST_BACKGROUND_COLOR);
+		rgb_color text = ui_color(B_LIST_ITEM_TEXT_COLOR);
+		rgb_color line = MixColors(card, text, 0.22f);
+		SetHighColor(ground);
+		FillRect(bounds);
+		BRect rounded = bounds;
+		if (!fFirst)
+			rounded.top -= radius * 2;
+		if (!fLast)
+			rounded.bottom += radius * 2;
+		SetHighColor(line);
+		FillRoundRect(rounded, radius, radius);
+		rgb_color face = fPressed ? MixColors(card, ui_color(
+			B_LIST_SELECTED_BACKGROUND_COLOR), 0.6f) : card;
+		SetHighColor(face);
+		FillRoundRect(rounded.InsetByCopy(1, 1), radius - 1, radius - 1);
+		if (!fLast) {
+			SetHighColor(MixColors(card, text, 0.14f));
+			StrokeLine(BPoint(bounds.left + size, bounds.bottom),
+				BPoint(bounds.right - 1, bounds.bottom));
+		}
+		SetDrawingMode(B_OP_ALPHA);
+		BFont font(be_plain_font);
+		font.SetSize(ceilf(size * 1.1f));
+		SetFont(&font);
+		font_height height;
+		font.GetHeight(&height);
+		float baseline = floorf((bounds.top + bounds.bottom + height.ascent
+			- height.descent) / 2);
+		if (fMessage != NULL && fControl == NULL && fValue.IsEmpty()
+			&& !fChevron) {
+			// a button row: the label centred, blue or red
+			rgb_color color = fStyle == B_ACTION_DESTRUCTIVE
+				? make_color(204, 34, 30) : Detail::MakeColor(40, 92, 190);
+			rgb_color tint;
+			if (fStyle != B_ACTION_DESTRUCTIVE && CurrentTint(&tint))
+				color = tint;
+			SetHighColor(color);
+			BFont bold(be_bold_font);
+			bold.SetSize(font.Size());
+			SetFont(&bold);
+			DrawString(fLabel.String(), BPoint(floorf((bounds.left
+				+ bounds.right - bold.StringWidth(fLabel.String())) / 2),
+				baseline));
+			return;
+		}
+		SetHighColor(IsEnabled() ? text : MixColors(card, text, 0.45f));
+		BString label(fLabel);
+		font.TruncateString(&label, B_TRUNCATE_END, bounds.Width() * 0.6f);
+		DrawString(label.String(), BPoint(bounds.left + size, baseline));
+		float right = bounds.right - size;
+		if (fChevron) {
+			float glyph = ceilf(size * 1.1f);
+			BRect chevron(right - glyph, floorf((bounds.top + bounds.bottom
+				- glyph) / 2), right, floorf((bounds.top + bounds.bottom
+					+ glyph) / 2));
+			DrawGlyph(this, B_GLYPH_CHEVRON, chevron,
+				MixColors(card, text, 0.45f));
+			right = chevron.left - size * 0.5f;
+		}
+		if (!fValue.IsEmpty()) {
+			BString value(fValue);
+			float room = right - bounds.left - size * 2
+				- font.StringWidth(label.String());
+			font.TruncateString(&value, B_TRUNCATE_MIDDLE, fmaxf(0, room));
+			SetHighColor(Detail::MakeColor(56, 84, 135));
+			DrawString(value.String(), BPoint(right
+				- font.StringWidth(value.String()), baseline));
+		}
+	}
+
+	bool IsEnabled() const { return fEnabled; }
+	void SetEnabled(bool enabled)
+	{
+		fEnabled = enabled;
+		if (BControl* control = dynamic_cast<BControl*>(fControl))
+			control->SetEnabled(enabled);
+		Invalidate();
+	}
+
+	virtual void MouseDown(BPoint where)
+	{
+		if (fMessage == NULL || !fEnabled)
+			return;
+		fPressed = true;
+		SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+		Invalidate();
+	}
+
+	virtual void MouseMoved(BPoint where, uint32, const BMessage*)
+	{
+		if (fPressed && !Bounds().Contains(where)) {
+			fPressed = false;
+			Invalidate();
+		}
+	}
+
+	virtual void MouseUp(BPoint where)
+	{
+		if (!fPressed)
+			return;
+		fPressed = false;
+		Invalidate();
+		BMessage message(*fMessage);
+		message.AddPointer("source", this);
+		BMessenger target = fTarget.IsValid() ? fTarget : BMessenger(Window());
+		target.SendMessage(&message);
+	}
+
+private:
+	float _LabelInset() const
+	{
+		BFont font(be_plain_font);
+		font.SetSize(ceilf(be_plain_font->Size() * 1.1f));
+		return be_plain_font->Size() * 2
+			+ fminf(font.StringWidth(fLabel.String()), TargetSize() * 5);
+	}
+
+	BString fLabel;
+	BString fValue;
+	BView* fControl;
+	BMessage* fMessage;
+	BMessenger fTarget;
+	ActionStyle fStyle = B_ACTION_DEFAULT;
+	bool fChevron = false;
+	bool fFirst = true;
+	bool fLast = true;
+	bool fPressed = false;
+	bool fEnabled = true;
+};
+
+
+// A settings form after iOS Settings: sections of rounded cards on a
+// grey-blue ground, each with an optional title above and a note below,
+// holding switches, text fields, sliders, choices, values that open pages,
+// and buttons. It scrolls (a kit ScrollView). Controls that have no target
+// send to the form's target, or the window.
+//
+//	FormView* form = new FormView("settings");
+//	form->AddSection("Sound");
+//	form->AddSwitch("Vibrate", new BMessage(kVibrate), true);
+//	form->AddSlider("Volume", new BMessage(kVolume), 0, 100, 60);
+//	form->AddSection(NULL, "Shown on the lock screen.");
+//	form->AddValue("Ringtone", "Marimba", new BMessage(kRingtone));
+class FormView : public BView {
+public:
+	explicit FormView(const char* name)
+		:
+		BView(name, 0)
+	{
+		SetViewColor(Detail::FormGround());
+		fContent = new BGroupView(B_VERTICAL, 0);
+		fContent->SetViewColor(Detail::FormGround());
+		float size = be_plain_font->Size();
+		fContent->GroupLayout()->SetInsets(size, size * 0.5f, size, size * 2);
+		fScroll = new ScrollView("form scroll", fContent);
+		SetLayout(new BGroupLayout(B_VERTICAL, 0));
+		AddChild(fScroll);
+	}
+
+	ScrollView* Scroller() const { return fScroll; }
+	void SetTarget(const BMessenger& target) { fTarget = target; }
+
+	// Starts a section; its title above it, its note below it (either may
+	// be NULL).
+	void AddSection(const char* title = NULL, const char* footer = NULL)
+	{
+		_EndSection();
+		float size = be_plain_font->Size();
+		if (title != NULL && title[0] != '\0') {
+			BStringView* header = new BStringView("section", title);
+			BFont font(be_bold_font);
+			font.SetSize(ceilf(size * 1.05f));
+			header->SetFont(&font);
+			header->SetHighColor(Detail::MakeColor(76, 86, 108));
+			header->SetExplicitMinSize(BSize(B_SIZE_UNSET, ceilf(size * 2.6f)));
+			header->SetAlignment(B_ALIGN_LEFT);
+			BGroupView* box = new BGroupView(B_HORIZONTAL, 0);
+			box->SetViewColor(Detail::FormGround());
+			box->GroupLayout()->SetInsets(size, size * 0.6f, size, 0);
+			box->GroupLayout()->AddView(header);
+			fContent->GroupLayout()->AddView(box);
+		} else
+			fContent->GroupLayout()->AddItem(
+				BSpaceLayoutItem::CreateVerticalStrut(size * 1.4f));
+		fFooter = footer != NULL ? footer : "";
+	}
+
+	FormField* AddRow(const char* label, BView* control = NULL,
+		BMessage* message = NULL)
+	{
+		FormField* row = new FormField(label, control, message);
+		fContent->GroupLayout()->AddView(row);
+		fSection.push_back(row);
+		return row;
+	}
+
+	Switch* AddSwitch(const char* label, BMessage* message, bool on = false)
+	{
+		Switch* toggle = new Switch(label, message, on);
+		AddRow(label, toggle);
+		return toggle;
+	}
+
+	TextInput* AddTextField(const char* label, const char* placeholder,
+		BMessage* message, const char* text = NULL)
+	{
+		TextInput* field = new TextInput(label, placeholder, message);
+		field->SetBorder(B_TEXT_BORDER_NONE);
+		if (text != NULL)
+			field->SetText(text);
+		field->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
+		FormField* row = AddRow(label, field);
+		row->GroupLayout()->RemoveItem((int32)0);
+		return field;
+	}
+
+	TouchSlider* AddSlider(const char* label, BMessage* message,
+		int32 minimum, int32 maximum, int32 value)
+	{
+		TouchSlider* slider = new TouchSlider(label, message, minimum,
+			maximum, value);
+		slider->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
+		FormField* row = AddRow(label, slider);
+		row->GroupLayout()->RemoveItem((int32)0);
+		return slider;
+	}
+
+	// A choice among a few: a pop-up that shows the chosen one. Its message
+	// goes with "index" when the choice changes.
+	MenuButton* AddChoice(const char* label, const char* const* choices,
+		int32 selected, BMessage* message)
+	{
+		MenuButton* button = new MenuButton(label, "", message,
+			B_ROUNDED_BUTTON);
+		for (int32 i = 0; choices != NULL && choices[i] != NULL; i++)
+			button->AddItem(choices[i]);
+		button->SetShowsSelection(true);
+		button->SetSelected(selected);
+		AddRow(label, button);
+		return button;
+	}
+
+	// A row with a grey value that opens a page when tapped.
+	FormField* AddValue(const char* label, const char* value, BMessage* message)
+	{
+		FormField* row = AddRow(label, NULL, message);
+		row->SetValue(value);
+		row->SetChevron(message != NULL);
+		return row;
+	}
+
+	// A whole-row button: blue, or red when destructive.
+	FormField* AddButton(const char* label, BMessage* message,
+		ActionStyle style = B_ACTION_DEFAULT)
+	{
+		FormField* row = AddRow(label, NULL, message);
+		row->SetStyle(style);
+		return row;
+	}
+
+	// Small grey text between sections.
+	void AddNote(const char* text)
+	{
+		_EndSection();
+		fContent->GroupLayout()->AddView(_Note(text));
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BView::AttachedToWindow();
+		_EndSection();
+		BMessenger target = fTarget.IsValid() ? fTarget : BMessenger(Window());
+		Detail::RetargetControls(fContent, target);
+		for (int32 i = 0; i < fContent->CountChildren(); i++) {
+			if (FormField* row = dynamic_cast<FormField*>(fContent->ChildAt(i)))
+				row->SetTarget(target);
+		}
+	}
+
+private:
+	BTextView* _Note(const char* text)
+	{
+		float size = be_plain_font->Size();
+		BTextView* note = new BTextView("note");
+		note->SetText(text);
+		note->MakeEditable(false);
+		note->MakeSelectable(false);
+		note->SetWordWrap(true);
+		note->SetViewColor(Detail::FormGround());
+		note->SetLowColor(Detail::FormGround());
+		BFont font(be_plain_font);
+		font.SetSize(ceilf(size * 0.92f));
+		rgb_color color = Detail::MakeColor(76, 86, 108);
+		note->SetFontAndColor(&font, B_FONT_ALL, &color);
+		note->SetInsets(size, size * 0.4f, size, size * 0.2f);
+		return note;
+	}
+
+	void _EndSection()
+	{
+		for (size_t i = 0; i < fSection.size(); i++)
+			fSection[i]->SetEdges(i == 0, i + 1 == fSection.size());
+		fSection.clear();
+		if (!fFooter.IsEmpty()) {
+			fContent->GroupLayout()->AddView(_Note(fFooter.String()));
+			fFooter.Truncate(0);
+		}
+	}
+
+	BGroupView* fContent;
+	ScrollView* fScroll;
+	BMessenger fTarget;
+	std::vector<FormField*> fSection;
+	BString fFooter;
+};
+
+
+// #pragma mark - TouchPresentation (version 5)
+
+// Swaps a window between its desktop views and its touch views as the
+// shell adopts it and lets it go (B_MOBILE_VIEW_CHANGED), freeing the size
+// limits for the touch presentation and putting them back, with the
+// desktop frame, afterwards. Give it to PrepareWindow():
+//
+//	fPresentation = new TouchPresentation(this, desktopRoot, touchRoot);
+//	PrepareWindow(this, *fPresentation);
+//
+// Call it again from the window's MessageReceived() on
+// B_MOBILE_VIEW_CHANGED ("mobile"). The root that is out of the window is
+// the window's to delete when it goes (DesktopRoot(), TouchRoot()).
+class TouchPresentation {
+public:
+	TouchPresentation(BWindow* window, BView* desktop, BView* touch)
+		:
+		fWindow(window),
+		fDesktop(desktop),
+		fTouch(touch),
+		fMobile(false)
+	{
+	}
+
+	bool IsMobile() const { return fMobile; }
+	BView* DesktopRoot() const { return fDesktop; }
+	BView* TouchRoot() const { return fTouch; }
+
+	// Call with the window locked; PrepareWindow() and the shell's
+	// B_MOBILE_VIEW_CHANGED do.
+	void operator()(bool mobile)
+	{
+		if (mobile == fMobile)
+			return;
+		fMobile = mobile;
+		BView* out = mobile ? fDesktop : fTouch;
+		BView* in = mobile ? fTouch : fDesktop;
+		if (mobile) {
+			fDesktopFrame = fWindow->Frame();
+			fWindow->GetSizeLimits(&fMinWidth, &fMaxWidth, &fMinHeight,
+				&fMaxHeight);
+			fWindow->SetSizeLimits(0, 100000, 0, 100000);
+		}
+		if (out != NULL && out->Window() != NULL)
+			out->RemoveSelf();
+		if (in != NULL && in->Window() == NULL) {
+			BLayout* layout = fWindow->GetLayout();
+			if (layout != NULL)
+				layout->AddView(in);
+			else
+				fWindow->AddChild(in);
+		}
+		if (!mobile) {
+			fWindow->SetSizeLimits(fMinWidth, fMaxWidth, fMinHeight,
+				fMaxHeight);
+			if (fDesktopFrame.IsValid()) {
+				fWindow->MoveTo(fDesktopFrame.LeftTop());
+				fWindow->ResizeTo(fDesktopFrame.Width(),
+					fDesktopFrame.Height());
+			}
+		}
+	}
+
+private:
+	BWindow* fWindow;
+	BView* fDesktop;
+	BView* fTouch;
+	bool fMobile;
+	BRect fDesktopFrame;
+	float fMinWidth = 0;
+	float fMaxWidth = 0;
+	float fMinHeight = 0;
+	float fMaxHeight = 0;
+};
+
+
+// #pragma mark - ShareSheet and ImagePicker (version 5)
+
+// The activities a ShareSheet can offer of its own.
+enum ShareActivity {
+	B_SHARE_COPY			= 0x01,	// the text, link or files to the clipboard
+	B_SHARE_MAIL			= 0x02,	// a new message in the mail program
+	B_SHARE_OPEN_IN			= 0x04,	// "Open in" each program for the files
+	B_SHARE_SHOW_IN_FILES	= 0x08,	// the files in a Tracker window
+	B_SHARE_ALL				= 0x0f
+};
+
+// What a ShareSheet tells its target after an activity: "activity" (int32
+// ShareActivity, or -1 for one of the application's) and "label".
+const uint32 B_MOBILE_SHARED = 'mVsd';
+
+
+// The share sheet of a phone (UIActivityViewController): what to share
+// (text, a link, files) and a sheet of activities for it: Copy, Mail, Open
+// in each program that can open the files, Show in Files, then the
+// application's own (Print, Add to Album...). Opens from a button: a panel
+// beside it on a tablet, from the bottom on a phone. It quits after a
+// choice; the target gets B_MOBILE_SHARED.
+class ShareSheet : public ActionSheet {
+public:
+	ShareSheet(BWindow* owner, const char* title = NULL)
+		:
+		ActionSheet(owner, title != NULL ? title : ""),
+		fOwnerMessenger(owner)
+	{
+	}
+
+	void SetText(const char* text) { fText = text; }
+	void SetURL(const char* url) { fURL = url; }
+	void AddFile(const entry_ref& ref) { fRefs.push_back(ref); }
+
+	// Which of the sheet's own activities to offer; all by default.
+	void SetActivities(uint32 activities) { fActivities = activities; }
+
+	// One of the application's own: a tap sends the message to the owner.
+	void AddActivity(const char* label, Glyph glyph, const BMessage& message)
+	{
+		ActionSheet::AddActivity(label, glyph, message);
+	}
+
+	void SetResultTarget(const BMessenger& target) { fResultTarget = target; }
+
+	void OpenFrom(BView* anchor)
+	{
+		_AddOwnActivities();
+		ActionSheet::OpenFrom(anchor);
+	}
+
+	void OpenFrom(BRect anchor)
+	{
+		_AddOwnActivities();
+		ActionSheet::OpenFrom(anchor);
+	}
+
+	void Open()
+	{
+		_AddOwnActivities();
+		ActionSheet::Open();
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what != kShare) {
+			ActionSheet::MessageReceived(message);
+			return;
+		}
+		int32 activity = message->GetInt32("activity", 0);
+		switch (activity) {
+			case B_SHARE_COPY:
+				_Copy();
+				break;
+			case B_SHARE_MAIL:
+				_Mail();
+				break;
+			case B_SHARE_OPEN_IN:
+			{
+				const char* signature = message->GetString("signature", NULL);
+				if (signature != NULL) {
+					BMessage refs(B_REFS_RECEIVED);
+					for (size_t i = 0; i < fRefs.size(); i++)
+						refs.AddRef("refs", &fRefs[i]);
+					be_roster->Launch(signature, &refs);
+				}
+				break;
+			}
+			case B_SHARE_SHOW_IN_FILES:
+				_ShowInFiles();
+				break;
+		}
+		BMessage shared(B_MOBILE_SHARED);
+		shared.AddInt32("activity", activity);
+		shared.AddString("label", message->GetString("label", ""));
+		BMessenger target = fResultTarget.IsValid() ? fResultTarget
+			: fOwnerMessenger;
+		target.SendMessage(&shared);
+	}
+
+private:
+	enum { kShare = 'mVsa' };
+
+	void _AddOwnActivities()
+	{
+		if (fAdded)
+			return;
+		fAdded = true;
+		SetTarget(BMessenger(this));
+		// the application's activities stay where they were added, ours
+		// come first in the row
+		if ((fActivities & B_SHARE_COPY) != 0)
+			_Add(KitString("Copy"), B_GLYPH_PAGES, B_SHARE_COPY);
+		if ((fActivities & B_SHARE_MAIL) != 0)
+			_Add(KitString("Mail"), B_GLYPH_MAIL, B_SHARE_MAIL);
+		if ((fActivities & B_SHARE_OPEN_IN) != 0 && !fRefs.empty())
+			_AddOpenIn();
+		if ((fActivities & B_SHARE_SHOW_IN_FILES) != 0 && !fRefs.empty())
+			_Add(KitString("Show in Files"), B_GLYPH_FOLDER,
+				B_SHARE_SHOW_IN_FILES);
+	}
+
+	static const char* KitString(const char* text)
+	{
+		return Detail::KitString(text);
+	}
+
+	void _Add(const char* label, Glyph glyph, int32 activity,
+		const char* signature = NULL)
+	{
+		BMessage message(kShare);
+		message.AddInt32("activity", activity);
+		message.AddString("label", label);
+		if (signature != NULL)
+			message.AddString("signature", signature);
+		ActionSheet::AddActivity(label, glyph, message);
+	}
+
+	// Up to four programs that open the first file's type.
+	void _AddOpenIn()
+	{
+		BNode node(&fRefs[0]);
+		BNodeInfo info(&node);
+		char type[B_MIME_TYPE_LENGTH];
+		if (info.InitCheck() != B_OK || info.GetType(type) != B_OK)
+			return;
+		BMimeType mime(type);
+		BMessage apps;
+		if (mime.GetSupportingApps(&apps) != B_OK)
+			return;
+		app_info self;
+		be_app->GetAppInfo(&self);
+		const char* signature;
+		int32 added = 0;
+		for (int32 i = 0; added < 4
+				&& apps.FindString("applications", i, &signature) == B_OK;
+				i++) {
+			if (strcasecmp(signature, self.signature) == 0)
+				continue;
+			entry_ref app;
+			if (be_roster->FindApp(signature, &app) != B_OK)
+				continue;
+			BString label;
+			label.SetToFormat(KitString("Open in %s"), app.name);
+			_Add(label.String(), B_GLYPH_ACTION, B_SHARE_OPEN_IN, signature);
+			added++;
+		}
+	}
+
+	BString _Plain() const
+	{
+		BString text(fText);
+		if (!fURL.IsEmpty()) {
+			if (!text.IsEmpty())
+				text << "\n";
+			text << fURL;
+		}
+		for (size_t i = 0; i < fRefs.size(); i++) {
+			BPath path(&fRefs[i]);
+			if (!text.IsEmpty())
+				text << "\n";
+			text << path.Path();
+		}
+		return text;
+	}
+
+	void _Copy()
+	{
+		if (!be_clipboard->Lock())
+			return;
+		be_clipboard->Clear();
+		BMessage* data = be_clipboard->Data();
+		BString text = _Plain();
+		data->AddData("text/plain", B_MIME_TYPE, text.String(),
+			text.Length());
+		for (size_t i = 0; i < fRefs.size(); i++)
+			data->AddRef("refs", &fRefs[i]);
+		be_clipboard->Commit();
+		be_clipboard->Unlock();
+	}
+
+	void _Mail()
+	{
+		// mailto: with the text as the body; files as paths in it
+		BString url("mailto:?body=");
+		BString body = _Plain();
+		for (int32 i = 0; i < body.Length(); i++) {
+			unsigned char c = body[i];
+			if (isalnum(c) || strchr("-_.~", c) != NULL)
+				url << (char)c;
+			else {
+				char escaped[4];
+				snprintf(escaped, sizeof(escaped), "%%%02X", c);
+				url << escaped;
+			}
+		}
+		char* argv[] = { (char*)url.String(), NULL };
+		be_roster->Launch("application/x-vnd.Be.URL.mailto", 1, argv);
+	}
+
+	void _ShowInFiles()
+	{
+		BEntry entry(&fRefs[0]);
+		BEntry parent;
+		entry_ref folder;
+		if (entry.GetParent(&parent) != B_OK || parent.GetRef(&folder) != B_OK)
+			return;
+		BMessage open(B_REFS_RECEIVED);
+		open.AddRef("refs", &folder);
+		BMessenger tracker("application/x-vnd.Be-TRAK");
+		tracker.SendMessage(&open);
+	}
+
+	BMessenger fOwnerMessenger;
+	BMessenger fResultTarget;
+	BString fText;
+	BString fURL;
+	std::vector<entry_ref> fRefs;
+	uint32 fActivities = B_SHARE_ALL;
+	bool fAdded = false;
+};
+
+
+namespace Detail {
+
+// Pictures and the folders they are in.
+class ImageRefFilter : public BRefFilter {
+public:
+	virtual bool Filter(const entry_ref* ref, BNode* node,
+		struct stat_beos* stat, const char* mimeType)
+	{
+		if (node->IsDirectory())
+			return true;
+		if (mimeType != NULL && strncmp(mimeType, "image/", 6) == 0)
+			return true;
+		// a link: what it points at
+		BEntry entry(ref, true);
+		if (entry.IsDirectory())
+			return true;
+		BNode target(&entry);
+		BNodeInfo info(&target);
+		char type[B_MIME_TYPE_LENGTH];
+		return info.InitCheck() == B_OK && info.GetType(type) == B_OK
+			&& strncmp(type, "image/", 6) == 0;
+	}
+};
+
+} // namespace Detail
+
+
+// Picks pictures (UIImagePickerController): the system's file panel, which
+// has its own touch layout under the shell, showing only pictures and
+// starting in the Pictures folder. The message goes to the target with
+// "refs" when pictures are chosen. Uses BFilePanel: link libtracker.
+class ImagePicker {
+public:
+	ImagePicker(BMessenger target, BMessage* message = NULL,
+		bool multiple = false)
+		:
+		fPanel(NULL),
+		fFilter(new Detail::ImageRefFilter)
+	{
+		BPath pictures;
+		entry_ref start;
+		bool hasStart = false;
+		if (find_directory(B_USER_DIRECTORY, &pictures) == B_OK) {
+			pictures.Append("Pictures");
+			BEntry entry(pictures.Path());
+			if (!entry.Exists())
+				find_directory(B_USER_DIRECTORY, &pictures);
+			hasStart = get_ref_for_path(pictures.Path(), &start) == B_OK;
+		}
+		fPanel = new BFilePanel(B_OPEN_PANEL, &target,
+			hasStart ? &start : NULL, B_FILE_NODE, multiple, message,
+			fFilter, true, true);
+		fPanel->Window()->SetTitle(Detail::KitString("Choose a picture"));
+	}
+
+	~ImagePicker()
+	{
+		delete fPanel;
+		delete fFilter;
+	}
+
+	void Show() { fPanel->Show(); }
+	void Hide() { fPanel->Hide(); }
+	BFilePanel* Panel() const { return fPanel; }
+
+private:
+	BFilePanel* fPanel;
+	Detail::ImageRefFilter* fFilter;
+};
+
+
+// #pragma mark - end of version 5
 
 } // namespace BMobileKit
 

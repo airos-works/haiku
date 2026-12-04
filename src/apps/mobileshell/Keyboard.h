@@ -33,11 +33,20 @@
 	by flicking the key towards one, and has no symbols page; its space bar
 	slides the cursor, and its arrow key is flicked in the arrow's
 	direction. Swipe typing is off there.
+
+	A Mobile Kit text view can say what keyboard it wants (keyboard
+	traits): the shell asks the focused window when a field gets the focus
+	and the keyboard answers with a number, decimal or phone pad, the
+	symbols first, @ or / beside the space bar, a word on the return key
+	(Go, Search, Send, Done, Next, Join) and shift for capitals. Buttons
+	the view adds above the keyboard (Previous, Next, Done) sit in the
+	suggestion strip while no word is suggested.
 */
 
 #include "EmojiPanel.h"
 #include "SwipeDecoder.h"
 
+#include <Messenger.h>
 #include <String.h>
 
 #include <View.h>
@@ -61,6 +70,12 @@ public:
 									const BMessage* dragMessage);
 	virtual	void				MouseUp(BPoint where);
 	virtual	void				MessageReceived(BMessage* message);
+
+			// What the focused view wants (B_MOBILE_KEYBOARD_QUERY's reply),
+			// or NULL for the plain keyboard; the accessory buttons tell
+			// \a target.
+			void				SetTraits(const BMessage* traits,
+									BMessenger target);
 
 			// When the keyboard goes, its menu goes with it...
 			void				CloseMenu();
@@ -106,6 +121,10 @@ private:
 			bool				_Corners() const;
 			int32				_CornerAt(const Key& key, BPoint where) const;
 			void				_SendSymbol(const char* symbol);
+			void				_LayoutPad(float top);
+			BRect				_AccessoryFrame(int32 index) const;
+			int32				_AccessoryAt(BPoint where) const;
+			void				_DrawAccessories(BView* view);
 
 			std::vector<Key>	fKeys;
 			bool				fShift;
@@ -148,6 +167,16 @@ private:
 
 			BBitmap*			fBuffer;
 			BView*				fBufferView;
+
+			// keyboard traits
+			int32				fPad;		// 0, or a B_KEYBOARD_*_PAD
+			int32				fSpaceKeys;	// B_KEYBOARD_EMAIL or _URL: @ or /
+			int32				fCapitalize;	// the field's Capitalization
+			char				fLastTyped;	// the last character before spaces
+			BString				fReturnLabel;	// empty: the glyph
+			std::vector<BString> fAccessories;
+			int32				fAccessoryPressed;
+			BMessenger			fTraitsTarget;
 };
 
 
