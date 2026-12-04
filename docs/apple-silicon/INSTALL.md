@@ -131,8 +131,10 @@ lab's partition, 37 GiB).
 air/OS writes to the internal disk only inside its own partition: the one
 of the BFS type, named `airOS`, or holding a BFS file system, as this one
 does now. macOS, its recovery system, the EFI partitions, other systems and
-the partition table itself are read-only to air/OS **[tested** on the lab
-Mac's partition table, offline; the rule's own run on the Mac is owed**]**.
+the partition table itself are read-only to air/OS **[tested]** (lab iMac,
+2026-12-04, natively and as a hypervisor guest: only the air/OS partition
+was writable, writes to the blocks around it and to a Linux partition were
+refused, reference checksums of 14 ranges elsewhere on the disk unchanged).
 
 ### 4. The loader onto the EFI partition [untested]
 
@@ -159,6 +161,18 @@ loader at the same place of their own EFI partition.
 Shut the Mac down. Press and hold the power button until "Loading startup
 options" appears, choose **air/OS**, and continue. m1n1 and U-Boot start
 air/OS's loader, which finds the system on its partition.
+
+Which loader U-Boot starts: it first tries the UEFI boot entries kept on its
+own EFI partition (the stub's: none), then `EFI/BOOT/BOOTAA64.EFI` on **every**
+EFI partition of the internal disk in the order of the partitions, then USB
+**[tested]** (the U-Boot of Fedora Asahi Remix on the lab iMac: `boot_targets`
+"nvme usb", `bootcmd` "bootflow scan -b"). On a Mac with only macOS, the
+stub's EFI partition is the only one, so it is air/OS's loader. If another
+system installed with the Asahi installer has an EFI partition **earlier** on
+the disk with its own `EFI/BOOT/BOOTAA64.EFI`, U-Boot may start that one
+instead **[untested]**; then stop U-Boot's countdown with a key (a USB
+keyboard on a USB-C port) and pick air/OS's loader by hand:
+`bootflow scan -l`, `bootflow select <number>`, `bootflow boot`.
 
 The first start takes longer: the file system grows into the partition, and
 air/OS copies the Mac's Wi-Fi, Bluetooth, camera and light sensor files from
@@ -210,20 +224,39 @@ installed, and free space beside it.
    its default, Fedora **[tested]**. A shutdown switches the Mac off; it then
    needs its power button **[tested]**.
 
+The product image (`airos-apple.img` with `airos-apple-loader.efi`) was
+installed this way on the lab iMac on 2026-12-04 and started natively: the
+desktop, the Mac's firmware files imported, Wi-Fi up, the partition grown,
+nothing written outside it.
+
 The lab Mac's m1n1 stage 2 is the lab's own build (Fedora's m1n1 version
 with a longer wait for its USB tether); GRUB, U-Boot and the air/OS side are
 Fedora's and air/OS's as described. Stock Fedora Asahi Remix is expected to
 behave the same; that exact combination is **[untested]**.
 
-## Trying it from a USB stick, without installing [untested]
+## Trying it from a USB stick, without installing
 
 U-Boot also starts `EFI/BOOT/BOOTAA64.EFI` from a USB stick's EFI partition,
 so a stick can carry air/OS: an EFI partition with the loader, and a
-partition with the image. U-Boot can use the Thunderbolt/USB-C ports only
-(not the Mac mini's USB-A ports, not the four-port iMac's two extra ports),
-at USB 2 speed. You need the UEFI environment of step 1 above, or Fedora
-Asahi Remix, for U-Boot; with Fedora installed, its own boot may come first
-or second, depending on U-Boot's order of devices.
+partition with the image **[tested]** (lab iMac, the U-Boot of Fedora Asahi
+Remix as a guest of m1n1's hypervisor: the stick's loader started, and air/OS
+ran from the stick's partition). U-Boot can use the Thunderbolt/USB-C ports
+only (not the Mac mini's USB-A ports, not the four-port iMac's two extra
+ports). You need U-Boot from the UEFI environment of step 1 above, or from
+Fedora Asahi Remix.
+
+U-Boot tries USB **last** (step 5): after the UEFI boot entries of its EFI
+partition and every internal EFI partition with a `BOOTAA64.EFI`.
+
+- With the UEFI environment of step 1 and no loader on its EFI partition yet
+  (before step 4), nothing comes first: U-Boot starts the stick by itself
+  **[untested]**.
+- With Fedora Asahi Remix, Fedora's boot entry comes first: with the stick in,
+  the Mac still starts Fedora **[tested]**, natively. Starting the stick means
+  stopping U-Boot's countdown with a key (a USB keyboard on a USB-C port) and
+  choosing it: `bootflow scan -l` lists the choices, the stick's is the one
+  with the `usb_mass_storage` device; `bootflow select <number>`, then
+  `bootflow boot` **[tested]**.
 
 From Linux, with the stick at `/dev/sdX` (everything on it is lost):
 
@@ -239,10 +272,9 @@ From Linux, with the stick at `/dev/sdX` (everything on it is lost):
     sudo cp airos-apple-loader.efi /mnt/EFI/BOOT/BOOTAA64.EFI && sudo umount /mnt
     sudo dd if=airos-apple.img of=/dev/sdX2 bs=4M conv=fsync
 
-This is the layout air/OS's automatic tests boot in an emulated arm64 PC
-(airos-ci's smoke test) **[tested there, not on a Mac]**. The stick's system
-is writable, the internal disk's air/OS partition is untouched unless there
-is one.
+This is the layout of the stick tested on the iMac and of air/OS's automatic
+tests in an emulated arm64 PC (airos-ci's smoke test). The stick's system is
+writable; on the internal disk only an air/OS partition is (none of macOS's).
 
 ## Can air/OS's own Installer install it? [not yet]
 
@@ -273,8 +305,9 @@ detail; air/OS's partition is one more partition to remove.
 ## If something goes wrong
 
 - **The Mac starts U-Boot and stops there**: the loader is not at
-  `EFI/BOOT/BOOTAA64.EFI` on the stub's own EFI partition (step 4), or a
-  stick or other disk with an EFI partition came first.
+  `EFI/BOOT/BOOTAA64.EFI` on the stub's own EFI partition (step 4).
+- **The Mac starts another system**: an EFI partition earlier on the disk
+  has its own `BOOTAA64.EFI` (step 5); choose air/OS's at U-Boot's prompt.
 - **The screen says "This Mac (...) is not supported by air/OS yet"**: the
   Mac does not have an M1. After 30 seconds the loader returns to U-Boot.
 - **air/OS's loader shows its boot menu and finds no system**: the image is

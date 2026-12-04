@@ -4122,6 +4122,39 @@ SSD's write rule without settings (`gpt_policy.h`), `xhci` leaving PCIe
 controllers behind a DART alone, the product image (no lab variables;
 airos-ci target `apple`). Host-tested only (`tools/apple-silicon/dtb-check.sh`).
 
+### Results (2026-12-04, lab iMac)
+
+- The first try hung as a guest right after "3 namespaces": the driver read
+  the partition table from Init(), which holds its lock, through ReadWrite(),
+  which takes it again. Fixed (`_ReadWriteLocked()`); a lab image with
+  `APPLE_LAB_NVME_SETTINGS` never takes that path, which is why no lab boot
+  had shown it.
+- **Product image** (`build-generic-airos/airos-apple.img`, branch rebased on
+  master 42baea0553): as a guest and natively (GRUB entry, syslog read back
+  from Fedora): desktop at 200 %, "partition 10 (blocks 89056006 to
+  98784773) is air/OS's: writable", the file system grew to 37 GiB,
+  `apple_firmware_import` installed the Wi-Fi, Bluetooth, camera and light
+  sensor files, Wi-Fi firmware up (no saved network: a product image), DCP,
+  ISP up; no serial shell.
+- **Write rule** (lab image without `apple_nvme` settings): guest and native:
+  writes of a block's own contents to block 89056005 (Fedora's root, just
+  before), 98784774 (just after) and 100000000 (a Linux partition) refused
+  ("outside what may be written"), a two-block write across the end cut at
+  the boundary; 64 MiB and 256 MiB files written and synced, a file written
+  as a guest read back natively with the same MD5; `fstrim /boot` trimmed
+  26.6 GiB. The 14 reference ranges (`run/nvme/sentinels.txt`) hash the same
+  before, after the guest run, after the native run and after the product
+  boots (`run/nvme/sentinels-*-generic*.txt`).
+- **USB stick**: Fedora's U-Boot has `boot_targets` "nvme usb" and `bootcmd`
+  "bootflow scan -b": its EFI boot manager entry (Fedora's shim on p7) first,
+  then `EFI/BOOT/BOOTAA64.EFI` on p4 and p7, then the stick. Natively with
+  the stick in, Fedora started. As a guest, stopped at U-Boot's prompt
+  (`tools/pi/uboot_stop.sh`-style key presses on the virtual UART),
+  `bootflow select 3; bootflow boot` started the stick's loader, which booted
+  the stick's BFS partition (`/boot` on `/dev/disk/usb/0/0/1`). Nothing on
+  the internal disk, Fedora's ESP, GRUB or the NVRAM was changed; the stick
+  holds the ESP-less lab image again.
+
 ### Test steps
 
 1. **The product image boots** (no lab overlay: no serial shell, no network,
