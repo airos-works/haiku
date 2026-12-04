@@ -20,6 +20,8 @@ conv_pointwise conv.comp -DPOINTWISE
 conv_quad conv.comp -DQUAD
 conv_tiled conv.comp -DTILED
 conv_window conv.comp -DTILED -DWINDOW
+conv_matvec conv.comp -DMATVEC
+conv_matvec_wide conv.comp -DMATVEC -DLANES=32u
 depthwise depthwise.comp
 depthwise_multiplier depthwise.comp -DMULTIPLIER
 depthwise_grid depthwise.comp -DGRID
@@ -34,9 +36,14 @@ mean_channels mean.comp -DCHANNELS
 pad pad.comp
 resize resize.comp
 concat concat.comp
+concat_place concat.comp -DPLACE
+gather gather.comp
 repack repack.comp
 transpose transpose.comp
 matmul matmul.comp
+matmul_row matmul.comp -DROW
+matmul_row_deep matmul.comp -DROW -DCOLUMNS=2u
+layernorm layernorm.comp
 "
 
 {
