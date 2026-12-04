@@ -70,6 +70,7 @@
 #include <vector>
 
 #include "CedarDecoder.h"
+#include "frame_scale.h"
 #include "h264_parse.h"
 #include "hevc_parse.h"
 #include "vp9_parse.h"
@@ -152,7 +153,8 @@ private:
 			status_t			_EngineFailed(void* buffer, int64* frameCount,
 									media_header* header,
 									media_decode_info* info);
-			uint32				_Stride() const;
+			uint32				_Stride() const { return _StrideFor(fWidth); }
+			uint32				_StrideFor(uint32 width) const;
 
 			const bool			fFallback;
 			CedarDecoder*		fDecoder;
@@ -172,6 +174,10 @@ private:
 			uint32				fWidth;
 			uint32				fHeight;
 			bool				fHalf;
+			// a picture of another size than negotiated, before it is
+			// scaled to that
+			std::vector<uint8>	fScaleBuffer;
+			bool				fSaidScaled;
 				// half as wide and high, as the caller asked
 
 			// chunks kept until the first picture, for the software
@@ -235,6 +241,7 @@ SunxiCedarDecoder::SunxiCedarDecoder(bool fallback)
 	fWidth(0),
 	fHeight(0),
 	fHalf(false),
+	fSaidScaled(false),
 	fRecording(false),
 	fAheadQuit(false),
 	fAheadBusy(false),
@@ -623,15 +630,15 @@ SunxiCedarDecoder::Setup(media_format* format, const void* info,
 
 
 uint32
-SunxiCedarDecoder::_Stride() const
+SunxiCedarDecoder::_StrideFor(uint32 width) const
 {
 	if (fOutputSpace == B_YCbCr422)
-		return (fWidth * 2 + 3) & ~3u;
+		return (width * 2 + 3) & ~3u;
 	if (fOutputSpace == B_RGB32)
-		return fWidth * 4;
+		return width * 4;
 	if (fOutputSpace == kColorSpaceP010)
-		return ((fWidth + 15) & ~15u) * 2;
-	return (fWidth + 15) & ~15u;
+		return ((width + 15) & ~15u) * 2;
+	return (width + 15) & ~15u;
 }
 
 
@@ -965,27 +972,60 @@ SunxiCedarDecoder::Decode(void* buffer, int64* frameCount,
 	}
 	fHavePicture = false;
 
-	if (fPicture.width != (fHalf ? fWidth * 2 : fWidth)
-		|| fPicture.height != (fHalf ? fHeight * 2 : fHeight)) {
-		// the stream changed its pictures; nothing here renegotiates
+	// A stream whose pictures change their size in the middle (adaptive
+	// streaming) goes on at the negotiated size: the Media Kit does not
+	// negotiate again. Such pictures are copied at their size and scaled to
+	// it (not halved on the way). The planes' layout follows the bit depth
+	// (CopyPlanes(): ten bits always P010): a stream that changes that
+	// ends here.
+	bool scale = fPicture.width != (fHalf ? fWidth * 2 : fWidth)
+		|| fPicture.height != (fHalf ? fHeight * 2 : fHeight);
+	bool planar = fOutputSpace == kColorSpaceNV12
+		|| fOutputSpace == kColorSpaceI420 || fOutputSpace == kColorSpaceP010;
+	if (planar
+		&& (fPicture.bitDepth > 8) != (fOutputSpace == kColorSpaceP010)) {
 		fDecoder->ReleasePicture(fPicture);
 		fprintf(stderr, "sunxi_cedar: the pictures changed to %" B_PRIu32
-			"x%" B_PRIu32 "\n", fPicture.width, fPicture.height);
+			" bits\n", fPicture.bitDepth);
 		return B_MEDIA_BAD_FORMAT;
+	}
+	if (scale && !fSaidScaled) {
+		fprintf(stderr, "sunxi_cedar: the pictures changed to %" B_PRIu32
+			"x%" B_PRIu32 "; scaled to %" B_PRIu32 "x%" B_PRIu32 "\n",
+			fPicture.width, fPicture.height, fWidth, fHeight);
+		fSaidScaled = true;
 	}
 
 	uint32 stride = _Stride();
 	bool skip = info != NULL && info->time_to_decode < 0
 		&& fPicture.pts < -info->time_to_decode;
 	_StartAhead();
-	if (!skip) {
+	if (!skip && scale) {
+		frame_layout layout = fOutputSpace == kColorSpaceNV12 ? FRAME_NV12
+			: fOutputSpace == kColorSpaceI420 ? FRAME_I420
+			: fOutputSpace == kColorSpaceP010 ? FRAME_P010
+			: fOutputSpace == B_YCbCr422 ? FRAME_YUYV : FRAME_RGB32;
+		uint32 pictureStride = _StrideFor(fPicture.width);
+		size_t bytes = frame_bytes(layout, fPicture.width, fPicture.height,
+			pictureStride);
+		if (fScaleBuffer.size() < bytes)
+			fScaleBuffer.resize(bytes);
+		if (planar) {
+			fDecoder->CopyPlanes(fPicture, fScaleBuffer.data(), pictureStride,
+				fOutputSpace != kColorSpaceI420);
+		} else {
+			fDecoder->CopyPacked(fPicture, fScaleBuffer.data(), pictureStride,
+				fOutputSpace);
+		}
+		frame_scale(layout, fScaleBuffer.data(), fPicture.width,
+			fPicture.height, pictureStride, (uint8*)buffer, fWidth, fHeight,
+			stride);
+	} else if (!skip) {
 		if (fHalf && fOutputSpace == B_RGB32)
 			fDecoder->CopyHalfPacked(fPicture, (uint8*)buffer, stride);
 		else if (fHalf)
 			fDecoder->CopyHalfPlanes(fPicture, (uint8*)buffer, stride);
-		else if (fOutputSpace == kColorSpaceNV12
-			|| fOutputSpace == kColorSpaceI420
-			|| fOutputSpace == kColorSpaceP010) {
+		else if (planar) {
 			fDecoder->CopyPlanes(fPicture, (uint8*)buffer, stride,
 				fOutputSpace != kColorSpaceI420);
 		} else

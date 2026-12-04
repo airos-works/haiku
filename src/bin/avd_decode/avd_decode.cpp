@@ -14,13 +14,14 @@
  * picture instead. With -m it decodes the first video track of any file
  * through the Media Kit instead (BMediaFile, as MediaPlayer does) and says
  * which decoder did it, how fast and at what processor cost
- * (APPLE_AVD_SOFTWARE=1 in the environment: the FFmpeg add-on's). With -I
+ * (APPLE_AVD_SOFTWARE=1 in the environment: the FFmpeg add-on's); -o
+ * then writes the pictures as the Media Kit hands them out. With -I
  * it tests that one program cannot reach another's buffers through the
  * decoder (isolation.cpp).
  *
  *	avd_decode [-c ref.framemd5] [-o out.nv12] [-n pictures] [-q] [-f] [-H]
  *		[-V] file
- *	avd_decode -m 422|rgb32|nv12|i420|p010 [-n pictures] file
+ *	avd_decode -m 422|rgb32|nv12|i420|p010 [-n pictures] [-o out] file
  *	avd_decode -I file
  */
 
@@ -274,7 +275,8 @@ team_cpu_time()
 
 //!	The first video track through the Media Kit (sunxi_cedar's media_probe).
 static int
-media_kit_decode(const char* path, const char* spaceName, int64 wanted)
+media_kit_decode(const char* path, const char* spaceName, int64 wanted,
+	const char* output)
 {
 	color_space space = B_YCbCr422;
 	if (strcmp(spaceName, "rgb32") == 0)
@@ -329,6 +331,11 @@ media_kit_decode(const char* path, const char* spaceName, int64 wanted)
 		size_t size = (size_t)decoded.u.raw_video.display.bytes_per_row
 			* height * 2;
 		uint8* buffer = (uint8*)malloc(size);
+		FILE* out = NULL;
+		if (output != NULL && (out = fopen(output, "wb")) == NULL) {
+			fprintf(stderr, "%s: %s\n", output, strerror(errno));
+			return 1;
+		}
 		bigtime_t start = system_time();
 		bigtime_t cpuStart = team_cpu_time();
 		int64 pictures = 0;
@@ -338,6 +345,12 @@ media_kit_decode(const char* path, const char* spaceName, int64 wanted)
 			status = track->ReadFrames(buffer, &count, &header);
 			if (status != B_OK)
 				break;
+			if (out != NULL && count > 0
+				&& fwrite(buffer, 1, header.size_used, out)
+					!= header.size_used) {
+				fprintf(stderr, "%s: %s\n", output, strerror(errno));
+				break;
+			}
 			pictures += count;
 		}
 		bigtime_t elapsed = system_time() - start;
@@ -348,6 +361,8 @@ media_kit_decode(const char* path, const char* spaceName, int64 wanted)
 			cpu / 1000000.0, 100.0 * cpu / (elapsed > 0 ? elapsed : 1),
 			status != B_OK ? ", ended: " : "",
 			status != B_OK ? strerror(status) : "");
+		if (out != NULL)
+			fclose(out);
 		free(buffer);
 		file.ReleaseTrack(track);
 		return 0;
@@ -395,7 +410,7 @@ main(int argc, char** argv)
 	}
 	if (mediaKit != NULL) {
 #ifdef __HAIKU__
-		return media_kit_decode(argv[optind], mediaKit, limit);
+		return media_kit_decode(argv[optind], mediaKit, limit, output);
 #else
 		fprintf(stderr, "-m: only on air/OS\n");
 		return 1;

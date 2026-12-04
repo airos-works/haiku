@@ -4444,9 +4444,9 @@ user land builds their words, no firmware (commit 5c55981fbf on
   space and the app_server shows none (B_RGBA64 and B_RGB48 exist, but no
   driver or view takes them). 4:2:2 goes out as B_YCbCr422 as it is, as
   4:2:0 (every other chroma row) in the others. A stream whose pictures
-  change their size in the middle ends there (B_MEDIA_BAD_FORMAT, as with
-  sunxi_cedar: nothing renegotiates); `avd_decode` decodes such streams
-  byte-exact.
+  change their size in the middle goes on at the negotiated size (since
+  2026-12-05, "Pictures that change their size" below); `avd_decode`
+  decodes such streams byte-exact at their own sizes.
 - **airTime 1.0.0-43** (airos-works/airTime a7a64d2, main): HEVC Main 10
   and VP9 (profiles 0 and 2) in its `00_apple_avd` entry.
 
@@ -4511,12 +4511,45 @@ and `vec10`, `run/avd/h264x/vec` and `conf`, clips `run/avd/clips` with
    parsers refuse RExt (hevc_parse) and VP9 4:4:4/4:2:2 (vp9_parse) and
    the output and reference layouts of 4:4:4 are not known. About 2 days
    with streams to test (x265 and libvpx make them), FFmpeg meanwhile.
-3. **Pictures that change their size in the middle of a Media Kit stream**
-   (adaptive streaming): the add-on ends the stream as sunxi_cedar's does;
-   scaling the new pictures to the negotiated size in the copy would keep
-   them playing (half a day).
+3. **Pictures that change their size in the middle of a Media Kit stream**:
+   done (2026-12-05, below).
 4. **Fields** (interlaced H.264, the Hi422FREXT conformance streams) are
    still FFmpeg's.
+
+### Pictures that change their size (2026-12-05)
+
+The Media Kit negotiates a decoder's output once; a stream whose pictures
+change their size later (adaptive streaming, VP9's reference scaling,
+joined clips) ended there in `00_apple_avd` and `00_sunxi_cedar`
+(B_MEDIA_BAD_FORMAT). Both add-ons now copy such a picture in the
+negotiated colour space at its own size and scale it to the negotiated
+size (`sunxi_cedar/frame_scale.c`, shared: bilinear, each channel on its
+own, chroma at its own resolution, for I420, NV12, P010, B_YCbCr422 and
+B_RGB32); the first such picture is reported once on stderr ("the
+pictures changed to 640x360; scaled to 1280x720"). sunxi_cedar's halved
+output (`fHalf`) scales from the whole picture; a ten bit picture where
+eight bit planes were negotiated (or the reverse) still ends the stream
+there, as its planes' layout follows the bit depth. Not tried on the
+Cubie: its add-on builds (arm64), and its path is the same code.
+
+Tested on the Mac (`avd_decode -m <space> -o out`, which now writes what
+the Media Kit hands out; streams `m1imac/run/avd/resize/make.sh`: segments
+of the bbb clip joined by FFmpeg's concat demuxer; the reference is
+FFmpeg's decode of each picture at its size put through the same
+`frame_scale.c` on the build host):
+
+| Stream | Sizes | Spaces | Result |
+| --- | --- | --- | --- |
+| H.264, Matroska | 40 at 1280x720, 40 at 640x360, 40 at 1920x1080 | NV12, I420 | 120 pictures, byte-exact |
+| HEVC, Matroska | the same | NV12, I420 | 120, byte-exact |
+| HEVC Main 10, Matroska | 30 at 1280x720, 30 at 960x540 | P010 | 60, byte-exact |
+| VP9, vp90-2-05-resize (WebM) | 352x288, 282x173 (odd), 352x288 | NV12, I420 | 10, byte-exact (before: 3 pictures, then "Bad media format") |
+| the H.264 stream | | B_RGB32, B_YCbCr422 | 120; PSNR against FFmpeg's bilinear scale per segment 42.5 / 33.9 / 40.1 dB (RGB: the 360-row segment is converted with BT.601, FFmpeg's with BT.709), 51.5 / 48.1 / 48.2 dB (4:2:2) |
+
+Streams that keep their size are copied as before (two H.264 and HEVC
+1080p clips byte-exact through the Media Kit; bbb1080 459 pictures/s).
+Scaling costs the copy into a buffer and a pass over it: 1280x720
+B_RGB32 at about 210 pictures/s on one core.
 
 ## CPU performance counters (2026-12-05)
 
