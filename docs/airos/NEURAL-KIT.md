@@ -205,8 +205,13 @@ the devices that run at least part of the model and are worth it:
   CPU alone.
 - The first session of a model on a device the kit chose (not one the
   program or the user named) times a few runs there and on the CPU and
-  keeps the faster. The verdict is remembered, by model, device and
-  driver version, in `~/config/cache/neural/device_speed` (a line per
+  keeps the device only when it is faster by a tenth at least (a few runs
+  one after the other flatter a graphics processor, which clocks up for
+  them and idles between real ones; a near tie goes to the CPU). The
+  speech recognizer has its decoder timed as it runs it, with all inputs
+  but token and position unchanged from run to run. The verdict is
+  remembered, by model, device, driver version and back-end file, in
+  `~/config/cache/neural/device_speed` (a line per
   model and device: the two times in microseconds), and the roster takes
   it into account from then on, so that later sessions and
   `GetDefaultDevice()` itself make the same choice without timing
@@ -283,6 +288,21 @@ and returns a token that comes back in `"neural:token"`;
 `"neural:session"` is a pointer to the session, for a handler that has
 several. `WaitForRun(timeout)` waits for such a run. Deleting a session
 waits for its run to end: a run cannot be cancelled yet.
+
+A device's back end may keep the inputs in its own memory between runs.
+What did not change since the last run need not be copied there again;
+the caller says so, for the next run:
+
+```cpp
+session.SetInputUnchanged(1);                   // the same as last time
+session.SetInputChanged(2, offset, size, stride, count);  // only these bytes
+session.Run();
+```
+
+An input not mentioned counts as changed. A speech decoder keeps what the
+encoder made of a window for every token, and its memory of the tokens
+before grows by one position a token: 18 MB that are not copied per
+token. Wrong information gives wrong results; the CPU ignores it.
 
 `GetRunInfo()` says how the model was split (operators on the device, on the
 CPU, number of device partitions) and how long runs take;
@@ -585,6 +605,13 @@ instantiate_neural_backend(image_id image)
   this run and tries the device again next time (three failures in a row
   end that); `B_NEURAL_DEVICE_LOST` hands the stretch to the CPU at once
   and for good.
+- `BNeuralProgram::RunWithChanges(tensors, changes)` is the same with
+  what the caller said of each input of the partition
+  (`B_NEURAL_INPUT_UNCHANGED`, `B_NEURAL_INPUT_PARTLY_CHANGED` with a
+  block, stride and count, or `B_NEURAL_INPUT_CHANGED`). A program that
+  keeps inputs in device memory copies only what changed; before its first
+  run and after one that failed it takes everything as changed. The
+  default calls `Run()`.
 - Programs of different sessions run at the same time: a back end is
   thread safe.
 
@@ -670,9 +697,14 @@ the M1 iMac it is Mesa's honeykrisp on `apple_agx` (see
 
 Where a step can be done by more than one shader (convolutions and fully
 connected layers: one output vector an invocation, four, or tiles of 64
-positions by 32 channels in shared memory; softmax: an invocation or a
-workgroup per row), a program times them on the device when it is made
-and keeps the fastest. The choices are kept in
+positions by 32 channels in shared memory, and for a single row a
+product with a vector, 8 or 32 invocations a group of outputs; products
+of matrices: tiles, or for a few rows 8 or 2 column groups a workgroup;
+softmax: an invocation or a workgroup per row), a program times them on
+the device when it is made and keeps the fastest. The timing runs each
+variant 8 times in a submission (a submission's round trip, about 170 us
+on the M1, would decide alone for small steps), on tensors of zeros, and
+gives the device up (the CPU takes over) when one takes longer than 10 s. The choices are kept in
 `~/config/cache/neural/vulkan_tuning`, by driver (device, driver version,
 pipeline cache identity) and shader build, so that only the first program
 of a network pays for the timing (1.8 s for Whisper's encoder on the M1;
@@ -680,6 +712,19 @@ of a network pays for the timing (1.8 s for Whisper's encoder on the M1;
 everywhere, `NEURAL_VULKAN_STATS=1` prints where a run's time went (copy
 in, submit, wait, copy out), `NEURAL_VULKAN_PROFILE=1` the time of each
 step (a submission each, so the overhead of one is in every number).
+
+A program keeps its inputs in the device's memory between runs and copies
+in only what changed (`RunWithChanges()`): the copying in is recorded for
+each run. On integrated graphics the inputs could be written straight
+into the memory the shaders read (`NEURAL_VULKAN_UNIFIED=1`); not by
+default, since the M1's GPU read what the CPU had written there up to
+three times as slowly as what it had copied itself. A layer normalization
+as converters write it (nine operators: two means, a squared difference,
+an RSQRT, ...) is one step. Before every submission the back end asks
+the driver whether the device still takes work (a fence that is signaled
+for good): honeykrisp does not survive a submission the driver refuses
+(airos-works/haiku#332), so a device found lost is not submitted to, and
+the CPU runs the network.
 
 ### AMD XDNA
 
@@ -865,7 +910,7 @@ Vulkan 1.4.328. CPU times are the kit's eight threads.
 | blaze_face_short_range_f16 | 36 of 164 (float16 weights) | | 2.7 | 6.2 | CPU |
 | quantized models (MobileNet V1, SSD, EfficientNet int8) | none | | 5.8 (MobileNet V1), 8.8 (SSD) | | CPU |
 | Whisper tiny.en encoder | 194 of 194 | agrees (relative 1e-4 on noise) | 300 | 100 | GPU |
-| Whisper tiny.en decoder | 235 of 246 (not `GATHER`, `STRIDED_SLICE`, some concatenations) | | 3.8 | 17.9 | CPU |
+| Whisper tiny.en decoder | 246 of 246 | agrees (relative 1e-5) | 3.7 | 3.5 (a token, inputs kept; 17.9 before airos-works/haiku#333) | CPU (a near tie) |
 
 - `vulkan_backend_test`: 179 cases pass, also with each shader variant
   forced in turn (`NEURAL_VULKAN_VARIANT=0`, `1`, `2`).
@@ -893,11 +938,31 @@ Vulkan 1.4.328. CPU times are the kit's eight threads.
   while the encoder ran), which a choice measured once does not know.
 - Once, a single job of the tuning (one dispatch) never finished; the
   driver's watchdog took the GPU down until a restart and honeykrisp
-  aborted the program (airos-works/haiku#332). Not seen again.
-- **Not yet:** the decoder on the GPU (airos-works/haiku#333) (its 18 MB of cross-attention keys
-  and values would be copied in for every token: device memory a session
-  keeps between runs is the missing piece, see [Open
-  points](#open-points)); float16 weights.
+  aborted the program (airos-works/haiku#332). Not seen again; the cause
+  is not known (no shader has a loop that depends on the numbers, the
+  longest variant takes milliseconds, and the firmware sent neither a
+  fault nor a timeout: see the issue). Since then (2026-12-04, image of
+  branch `neural-gpu-332-333`): a firmware crash injected into a GL
+  program while the encoder ran on the GPU had the kit go on on the CPU
+  (`neural bench` finished, no abort); a GPU timeout injected into a
+  Vulkan program lost only its queue, and its `vkWaitForFences()` failed
+  (-13) instead of honeykrisp aborting at its next submission. vkcube,
+  which submits again before it waits, still aborts in honeykrisp's
+  `queue_submit_single()` when the GPU is lost: that needs Mesa to
+  return `VK_ERROR_DEVICE_LOST` there.
+- **The decoder on the GPU** (airos-works/haiku#333, 2026-12-04): all 246
+  operators (GATHER, STRIDED_SLICE, the layer normalizations as one step
+  each, products with a vector), the encoder's keys and values and the
+  states kept in device memory between tokens (copying in 1.9 ms a token
+  before, 0.06 ms now). A token 3.4 to 3.6 ms on the GPU against 3.7 ms on
+  the CPU: a tie, which the kit gives to the CPU (the device has to be a
+  tenth faster); decoding a recording end to end was about a tenth
+  slower with the decoder on the GPU (long.wav: 0.333 s against 0.300 s
+  for 70 tokens; the GPU idles between tokens while the CPU picks the
+  next one). What is left is memory and dispatches: the last layer's
+  80 MB of weights take 1.5 ms (52 GB/s), and some 140 dispatches cost
+  about 5.5 us each. Same text with the decoder on either. Not yet:
+  float16 weights.
 
 ### AMD XDNA (Framework 13, Ryzen AI 5 340)
 
@@ -1027,7 +1092,9 @@ of the same driver installed by hand on the laptop before that.
   the hunt). Summit's WebDriver test cannot show either: an automated
   page captures from WebKit's mock microphone, a tone.
 - **On the M1 iMac's GPU** (2026-12-04): the encoder whole on `vulkan/0`
-  (Vulkan back end), the decoder on the CPU; see [the M1's
+  (Vulkan back end), the decoder on the CPU (it runs on the GPU too, at
+  the CPU's speed, with its inputs kept in device memory: the kit's
+  timing gives the tie to the CPU); see [the M1's
   status](#apple-m1-imac-honeykrisp-on-apple_agx). The recognizer lets
   each network choose its device unless the caller names one.
 
@@ -1094,10 +1161,10 @@ On the X399 (2026-11-09, GTX 1070, 200% scaling; CPU runs with
     The model's own "no speech" estimate is only used to drop silent
     windows.
   - *Devices.* The Vulkan back end runs the encoder (three times the
-    CPU's speed on the M1). The decoder stays on the CPU: on a GPU it
-    would need its caches (the encoder's keys and values) kept in device
-    memory between runs instead of copied in for every token. NPUs want
-    quantized networks.
+    CPU's speed on the M1). The decoder runs whole on a GPU too, with its
+    caches kept in device memory, but on the M1 no faster than on the
+    CPU (bandwidth of the last layer, and a dispatch per operator): the
+    kit leaves it on the CPU there. NPUs want quantized networks.
   - *Processors with fast and slow cores.* The thread pool hands the
     same share of work to every core: on the ROCK 5 eight threads are no
     faster than four, and slower in the decoder.
@@ -1109,9 +1176,12 @@ On the X399 (2026-11-09, GTX 1070, 200% scaling; CPU runs with
   - *A media node* that takes the system's audio input and gives text,
     so that every program does not open the microphone itself.
 - **Sharing device memory.** Tensors cross the boundary between a device
-  program and the CPU by copy. A back end could hand out its own buffers
-  for the session's inputs and outputs (`BNeuralProgram` has reserved
-  slots for it).
+  program and the CPU by copy; inputs the caller says are unchanged (or
+  changed in part) are not copied again (`SetInputUnchanged()`,
+  `RunWithChanges()`). A back end could still hand out its own buffers
+  for the session's inputs and outputs, so that the caller writes there
+  (on the M1 the GPU read what the CPU had written into its memory
+  slowly, so this was not done).
 - **Memory of intermediate tensors** is reused between operators when
   the CPU runs all of a model (a speech recognizer then takes 0.6 GB less).
   With a device in the session every tensor still has memory of its own:

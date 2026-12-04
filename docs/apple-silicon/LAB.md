@@ -2613,7 +2613,8 @@ switches it off and holds the lab's options:
 	fault_control 0        # hard GPU faults (default 0xb: soft faults, as Linux and macOS)
 	inject_timeout_after <n>   # a GPU timeout in the n-th submission of the boot
 	inject_crash_after <n>     # a firmware crash in the n-th submission
-	watchdog <s>           # no job finished in <s> s with jobs in flight: the GPU is lost (30; 0: never)
+	watchdog <s>           # no job finished in <s> s with jobs in flight: the GPU is lost (30; 0: never);
+	                       # at a third of it the stall is described and what can be is undone
 	bo_run_kib <k>         # the largest run of a buffer's memory (2048; 16: all in 16 KiB runs)
 
 `/dev/graphics/apple_agx/0` reads as a report. `agx_tool` (the lab
@@ -3286,6 +3287,33 @@ needed; nothing of it happens unless the settings say so.
   errors). Their Mesa reports the reset as "unknown". The same happens
   when no job finishes for `watchdog` seconds (30) with jobs in flight:
   a firmware that stopped answering (not provoked).
+- **The watchdog's first look** (airos-works/haiku#332): a third of the
+  way (10 s without a finished job) it logs which work is stuck ("no job
+  finished in 10 s with 1 in flight: team 812, queue 3, compute job of 1
+  commands, 10012 ms old; slot 9 stamp ... (firmware ...), wants ...;
+  ring: job ends at 5, firmware read 5, done 4, written 5; 1 stamps
+  pending, halted 0, GPU on"): the firmware's read pointer short of the
+  job's end means it never took the job, at it with no stamp means the
+  GPU (or the firmware) is at it. A firmware halted without the fault or
+  timeout event that says so is handled as if the event had come (the
+  stuck queue is lost, the firmware resumed); a job the firmware never
+  took has its work queue announced again (pipe message and doorbells,
+  as at submission). Only when nothing moves until the limit is the GPU
+  lost, with the description in the reason. The report counts stalls,
+  work queues announced again and halts without an event.
+- **Vulkan programs learn of a loss** (#332): honeykrisp asserts on any
+  submission the driver refuses, so a lost GPU used to abort a Vulkan
+  program at its next `vkQueueSubmit()` (the watchdog had signaled its
+  fences: `vkWaitForFences()` succeeded). Sync object waits with
+  `WAIT_FOR_SUBMIT`, which Mesa's Vulkan runtime always uses and its GL
+  driver never (GL asserts on a failed wait), now fail once the GPU or a
+  queue of the file is lost (ENODEV, EIO, ECANCELED) or a job waited for
+  failed: `vkWaitForFences()` and `vkGetFenceStatus()` return an error.
+  vulkan.neural asks a fence that is signaled for good before every
+  submission and runs on the CPU when that fails. honeykrisp itself still
+  asserts when it submits after a loss (`queue_submit_single()` in
+  `hk_queue.c`: `assert(0)` on a failed `DRM_IOCTL_ASAHI_SUBMIT`); it
+  should return `VK_ERROR_DEVICE_LOST` there (the Mesa fork's part).
 
 What was seen (M1 iMac natively, full image of hwtest 63e4974609 and
 later, Summit's WebGL Aquarium and GLTeapot drawing; `run/agx/rob/`):
