@@ -95,6 +95,14 @@ enum {
 	// horizontal scale in the top half; fails vp90-2-05-resize and
 	// vp90-2-18-resize, whose pictures change their aspect)
 	VARIANT_SCALE_ASAHI			= 16,
+	// Profiles 1 and 3 (AVD_VP9_HIGH=1 lets 4:2:2 through; none decoded
+	// on the M1: the first picture times out with all of these): the
+	// header's chroma format field (bits 24-26) the frame's; bits 19-23
+	// the profile (the Asahi Linux driver, with format 1); the line
+	// buffers twice the size
+	VARIANT_CHROMA_FORMAT		= 32,
+	VARIANT_CHROMA_PROFILE		= 128,
+	VARIANT_LINES_TWICE			= 64,
 };
 
 
@@ -139,14 +147,16 @@ divide_up(uint32 value, uint32 by)
 
 
 status_t
-AvdEngine::ConfigureVp9(uint32 width, uint32 height, uint32 bitDepth)
+AvdEngine::ConfigureVp9(uint32 width, uint32 height, uint32 bitDepth,
+	uint32 chromaFormat)
 {
 	// The pipe writes whole 64x64 blocks: the output and the reference
 	// pictures are made for a picture of them.
 	uint32 outputWidth = (uint32)round_up(width, 64);
 	uint32 outputHeight = (uint32)round_up(height, 64);
 	if (fConfigured && fVp9 && fWidth == outputWidth
-		&& fHeight == outputHeight && fBitDepth == bitDepth) {
+		&& fHeight == outputHeight && fBitDepth == bitDepth
+		&& fChromaFormat == chromaFormat) {
 		fVp9Width = width;
 		fVp9Height = height;
 		return B_OK;
@@ -174,7 +184,7 @@ AvdEngine::ConfigureVp9(uint32 width, uint32 height, uint32 bitDepth)
 	Unconfigure();
 	fVp9Buffers = buffers;
 	fVp9HaveLast = false;
-	_ConfigureOutput(outputWidth, outputHeight, 1, bitDepth);
+	_ConfigureOutput(outputWidth, outputHeight, chromaFormat, bitDepth);
 	fVp9Width = width;
 	fVp9Height = height;
 
@@ -202,6 +212,10 @@ AvdEngine::ConfigureVp9(uint32 width, uint32 height, uint32 bitDepth)
 			(size_t)depth * 36 * divide_up(h, 8)
 				+ (size_t)depth * 18 * divide_up(h, 16),
 		};
+		if ((fVp9Variant & VARIANT_LINES_TWICE) != 0) {
+			for (int i = 2; i < VP9_BUFFER_COUNT; i++)
+				sizes[i] *= 2;
+		}
 		size_t total = 0;
 		for (int i = 0; i < VP9_BUFFER_COUNT; i++) {
 			fVp9Offsets[i] = (uint32)total;
@@ -407,7 +421,12 @@ AvdEngine::DecodeVp9Frame(const Vp9Frame& frame, AvdFrame& current,
 	_Push(size16);
 	// chroma format, bit depths, the largest coding block (64), the
 	// largest transform and whether blocks choose theirs
-	_Push(1u << 24 | (uint32)((frame.bitDepth - 8) & 31) << 19
+	uint32 chroma = (fVp9Variant & VARIANT_CHROMA_FORMAT) != 0
+		? (fChromaFormat & 7) << 24 : 1u << 24;
+	chroma |= (fVp9Variant & VARIANT_CHROMA_PROFILE) != 0
+		? (uint32)(frame.profile & 31) << 19
+		: (uint32)((frame.bitDepth - 8) & 31) << 19;
+	_Push(chroma
 		| (uint32)((frame.bitDepth - 8) & 15) << 15 | 3u << 11
 		| (uint32)(frame.txMode < 3 ? frame.txMode : 3) << 7
 		| (frame.txMode == VP9_TX_MODE_SELECT ? 1u : 0));

@@ -4506,11 +4506,12 @@ and `vec10`, `run/avd/h264x/vec` and `conf`, clips `run/avd/clips` with
    apart; whether the pipe keeps anything of one client's picture (line
    buffers, reference caches) for the next is not known. Pictures of
    different clients interleave byte-exact in the soaks.
-2. **HEVC 4:2:2 and 4:4:4, twelve bits (RExt), VP9 profiles 1 and 3.** The
-   pipes are said to do them (the Asahi Linux driver's comments); the
-   parsers refuse RExt (hevc_parse) and VP9 4:4:4/4:2:2 (vp9_parse) and
-   the output and reference layouts of 4:4:4 are not known. About 2 days
-   with streams to test (x265 and libvpx make them), FFmpeg meanwhile.
+2. **HEVC 4:2:2 and 4:4:4, twelve bits**: done (2026-12-05, below); the
+   range extension's coding tools (transform skip extensions, implicit and
+   explicit RDPCM, cross-component prediction, chroma QP offset lists,
+   extended precision, persistent Rice adaptation, ...) are refused and
+   go to FFmpeg: their words are not known. **VP9 profiles 1 and 3, twelve
+   bits**: not decoded by the M1's pipe in any way tried (below).
 3. **Pictures that change their size in the middle of a Media Kit stream**:
    done (2026-12-05, below).
 4. **Fields** (interlaced H.264, the Hi422FREXT conformance streams) are
@@ -4550,6 +4551,64 @@ Streams that keep their size are copied as before (two H.264 and HEVC
 1080p clips byte-exact through the Media Kit; bbb1080 459 pictures/s).
 Scaling costs the copy into a buffer and a pass over it: 1280x720
 B_RGB32 at about 210 pictures/s on one core.
+
+### HEVC 4:2:2, 4:4:4 and twelve bits; VP9 profiles 1 and 3 (2026-12-05)
+
+The VP pipe decodes HEVC's range extension formats: 4:2:2 and 4:4:4 at 8,
+10 and 12 bits, as the Asahi Linux driver's comment says ("we can do up to
+4:4:4 12 bit"). What it takes:
+
+- **The header**: the chroma format and bit depth fields as for Main 10
+  (nothing else changes for the formats).
+- **4:4:4 output**: Cb and Cr in pairs, a pair for every luma sample (NV24,
+  P410, P412): the chroma's row length word twice the luma's (with the
+  luma's the pipe wrote half a row of pairs over the next; found on the Mac
+  by dumping its output, `AVD_DUMP_RAW`).
+- **Twelve bits**: two bytes a sample, the sample in the top twelve bits
+  (P012); the line buffers sized for twelve bits.
+- **The reference pictures**: the chroma's tile headers at the end of the
+  reference picture are counted by the chroma's own 16x16 tiles: twice as
+  many for 4:2:2, four times for 4:4:4. With 4:2:0's count, 4:2:2 at 1280x720
+  fitted by chance and 4:4:4's predicted pictures were wrong (the intra ones
+  right).
+- **The parser** (`hevc_parse`, shared with sunxi_cedar): the caller says
+  which formats its engine decodes (`HevcState.highProfiles`: Cedar none,
+  apple_avd 4:2:2, 4:4:4 and twelve bits); the VUI is read past to the SPS
+  and PPS extensions, and a stream that uses any coding tool of the range
+  extension or SCC is refused (the multilayer, 3D and reserved extension
+  bits are ignored, as decoders have to: HEVC Main's PS_B_VIDYO_3 has
+  some). Four bits of the M1's pipe that would switch those tools on are
+  not known; most of the RExt conformance streams use them.
+- **The Media Kit add-on** takes these streams: P010 (twelve bits as P012),
+  NV12, I420, B_YCbCr422 and B_RGB32 (4:4:4 as 4:2:2 or 4:2:0 by every
+  other chroma sample and row).
+
+Results on the Mac (`m1imac/run/avd/rext/`: `make.sh`, `runall-rext.sh`,
+`regress-avd.sh`; the RExt conformance streams from the ITU's
+`draft_conformance/RExt`, references FFmpeg 6.1's framemd5 in the matching
+format):
+
+| Streams | Result |
+| --- | --- |
+| x265 1280x720 4:2:2 8/10/12 bit, 4:4:4 8/10/12 bit, 4:2:0 12 bit; 1920x1080 4:4:4 10 bit and 4:2:2 12 bit; 3840x2160 4:2:2 10 bit; 1000x562 4:4:4 | 11 of 11 byte-exact (NV16, P210, P212, NV24, P410, P412, P012) |
+| RExt conformance (49) | 5 byte-exact (ADJUST_IPRED_ANGLE_A 4:2:2 10 bit, GENERAL_8b/10b/12b_420, IPCM_A 4:2:2); 34 refused for their coding tools; 10 without a reference (4:0:0, 16 bit, FFmpeg cannot) |
+| Media Kit (`avd_decode -m`) | 4:2:2 10 bit, 4:4:4 8 bit, 4:2:0 12 bit on "Apple M1 hardware HEVC decoder" in all five spaces; P010 of 12 bit equal to FFmpeg's P012, luma and the chosen chroma samples equal to FFmpeg's |
+
+Regressions (the same image's avd_decode): H.264 113 pass, 0 fail, 2
+unsupported; HEVC Main 161 of 163 (SAODBLK_A/B as before); Main 10 16 of
+16 plus the two clips (600 and 300 pictures); VP9 242 of 242 profile 0
+vectors and vp92-2-20-10bit-yuv420 (61 refused, as before), the 2160p
+VP9 and 1080p profile 2 clips; H.264 High 10 / 4:2:2 9 of 9 and 12 of 12.
+
+**VP9 profiles 1 and 3** (4:2:2, 4:4:0, 4:4:4) **and twelve bits**: the
+first picture times out in the pipe whatever the header says: the chroma
+format field of the frame (2 or 3), the Asahi Linux driver's word (format
+1, the profile in bits 19-23), both, and with line buffers twice the size
+(`AVD_VP9_HIGH=7` and `AVD_VP9_VARIANT` 32, 64, 128 in avd_decode; libvpx's
+vp91-2-04-yuv422/444, vp93-2-20-10bit-yuv422 and our 1280x720 4:2:2/4:4:4/
+4:4:0 and 12 bit streams). The pipe writes nothing of the picture. Apple's
+own decoder on the M1 is not known to do them either; they stay refused
+(FFmpeg decodes them).
 
 ## CPU performance counters (2026-12-05)
 

@@ -33,10 +33,12 @@
 	  shifted up), or
 	- B_YCbCr422 or B_RGB32, for MediaPlayer and the other Media Kit users.
 	The Media Kit has no colour space of more than eight bits a sample for
-	YCbCr, and the app_server none to show one: a ten bit picture asked for
-	in any but 'P010' is rounded to eight bits. A 4:2:2 picture (H.264 High
-	4:2:2) goes out as B_YCbCr422 as it is, as 4:2:0 with every other chroma
-	row in the others.
+	YCbCr, and the app_server none to show one: a ten or twelve bit picture
+	asked for in any but 'P010' is rounded to eight bits (twelve bits in
+	'P010' are P012: the sample's top bits are the same). A 4:2:2 picture
+	(H.264 High 4:2:2, HEVC 4:2:2) goes out as B_YCbCr422 as it is, as 4:2:0
+	with every other chroma row in the others; a 4:4:4 one (HEVC) with
+	every other chroma sample of a row (and every other row for 4:2:0).
 
 	Pictures of another size than the first (adaptive streaming, VP9's
 	reference scaling) are scaled to the negotiated size: the Media Kit
@@ -393,11 +395,16 @@ AppleAvdDecoder::_EngineDecodes(BString& reason) const
 				const HevcSps& sps = state->sps[i];
 				if (!sps.valid)
 					continue;
-				if (sps.chromaFormatIdc != 1 || (sps.bitDepthLuma != 8
-						&& sps.bitDepthLuma != 10)
+				if (sps.chromaFormatIdc == 0 || sps.separateColourPlane
+					|| (sps.bitDepthLuma != 8 && sps.bitDepthLuma != 10
+						&& sps.bitDepthLuma != 12)
 					|| sps.bitDepthChroma != sps.bitDepthLuma) {
-					reason = "the decoder decodes HEVC Main and Main 10 (eight "
-						"and ten bit 4:2:0) only";
+					reason = "the decoder decodes HEVC of 8, 10 and 12 bits, "
+						"4:2:0, 4:2:2 and 4:4:4, only";
+					decodes = false;
+				} else if (sps.extensionTools) {
+					reason = "the decoder does not do the range extension's "
+						"coding tools";
 					decodes = false;
 				} else if ((uint32)sps.width > kMaxSize
 					|| (uint32)sps.height > kMaxSize || sps.width < 64

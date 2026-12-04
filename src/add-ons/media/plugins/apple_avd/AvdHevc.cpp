@@ -160,7 +160,10 @@ AvdEngine::ConfigureHevc(const HevcSps& sps)
 	// tile of the whole picture, 20 tile columns, ten bits, any CTB size.
 	uint32 columns = (uint32)round_up(width, 64);	// luma samples
 	uint32 rows = (uint32)round_up(height, 64);
-	const uint32 depth = 10;
+	// (twelve bits: as many more; 4:4:4: everything twice, for its chroma,
+	// without knowing which of them hold chroma)
+	const uint32 depth = sps.bitDepthLuma > 10 ? 12 : 10;
+	const uint32 chromaFactor = sps.chromaFormatIdc == 3 ? 2 : 1;
 	const uint32 tileColumns = HEVC_MAX_TILE_COLUMNS;
 	uint32 sizes[LINE_COUNT] = {
 		columns / 4 * depth,
@@ -176,7 +179,7 @@ AvdEngine::ConfigureHevc(const HevcSps& sps)
 	size_t lines = 0;
 	for (int i = 0; i < LINE_COUNT; i++) {
 		fHevcLineOffsets[i] = (uint32)lines;
-		lines += round_up(max_u32(sizes[i], 0x8000), 0x4000);
+		lines += round_up(max_u32(sizes[i] * chromaFactor, 0x8000), 0x4000);
 	}
 	status_t status = fDevice.Allocate(fHevcLines, lines);
 	if (status != B_OK)
@@ -385,7 +388,7 @@ AvdEngine::_HevcHeader(const HevcState& state, const AvdHevcSegment& first,
 	_Push(current.picture.device >> 8);
 	_Push(fStride >> 4);
 	_Push((uint32)((current.picture.device + fLumaSize) >> 8));
-	_Push(fStride >> 4);
+	_Push(fChromaStride >> 4);
 	_Push(0);
 	_Push(((h - 1) & 0xffff) << 16 | ((w - 1) & 0xffff));
 

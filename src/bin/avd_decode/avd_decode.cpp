@@ -6,7 +6,8 @@
  * Annex B file (HEVC: named *.265, *.h265 or *.hevc, or with -H) and prints
  * FFmpeg's framemd5 of the pictures (NV12, as
  * "ffmpeg -i f.264 -pix_fmt nv12 -f framemd5" does; ten bit pictures as
- * P010, "-pix_fmt p010le"; H.264 4:2:2 as NV16 and P210), or compares them
+ * P010, "-pix_fmt p010le"; 4:2:2 as NV16 and P210, HEVC 4:4:4 as NV24 and
+ * P410, twelve bits as P012, P212 and P412), or compares them
  * with such a file (or one of "number hash" lines). VP9 (an IVF file,
  * *.ivf, or with -V): libvpx's MD5 of every frame as I420 (16 bit samples
  * for more than eight bits), as the libvpx test vectors' .md5 files have
@@ -124,19 +125,20 @@ read_reference(const char* path)
 static bool sVp9 = false;
 
 
-/*!	A VP9 picture as libvpx's test hashes it: I420, the chroma planes
-	(width + 1) / 2 wide; samples of more than eight bits as 16 bit
-	little endian numbers. */
+/*!	A VP9 picture as libvpx's test hashes it: I420 (4:2:2: I422), the
+	chroma planes (width + 1) / 2 wide; samples of more than eight bits as
+	16 bit little endian numbers. */
 static size_t
 vp9_planes(AvdDecoder& decoder, const AvdDecoder::Picture& picture)
 {
 	uint32 width = picture.width;
 	uint32 height = picture.height;
 	uint32 chromaWidth = (width + 1) / 2;
-	uint32 chromaHeight = (height + 1) / 2;
+	uint32 chromaHeight = picture.chromaFormat == 2 ? height
+		: (height + 1) / 2;
 	uint32 stride = (chromaWidth * 2) * 2;
 	std::vector<uint8> p010((size_t)stride * (height + chromaHeight));
-	decoder.CopyPlanes16(picture, p010.data(), stride);
+	decoder.CopyPlanes16(picture, p010.data(), stride, true);
 
 	bool wide = picture.bitDepth > 8;
 	uint32 sampleSize = wide ? 2 : 1;
@@ -178,7 +180,15 @@ static void
 take_pictures(AvdDecoder& decoder)
 {
 	AvdDecoder::Picture picture;
+	// AVD_DUMP_RAW=file: the pipe's output buffers as they are (trials)
+	static FILE* sRaw = getenv("AVD_DUMP_RAW") != NULL
+		? fopen(getenv("AVD_DUMP_RAW"), "wb") : NULL;
 	while (decoder.NextPicture(picture)) {
+		if (sRaw != NULL) {
+			const AvdFrame* frame = decoder.Frame(picture);
+			if (frame != NULL)
+				fwrite(frame->picture.address, 1, frame->picture.size, sRaw);
+		}
 		if (sVp9) {
 			size_t size = vp9_planes(decoder, picture);
 			decoder.ReleasePicture(picture);
@@ -212,12 +222,14 @@ take_pictures(AvdDecoder& decoder)
 		// (NV12 rows of an odd width have a whole last pair, as FFmpeg's)
 		// (4:2:2 as NV16 and P210, as FFmpeg's "-pix_fmt nv16" and
 		// "p210le" have them)
+		// (4:4:4 as NV24, P410 and P412; twelve bits as P012)
 		uint32 sampleSize = picture.bitDepth > 8 ? 2 : 1;
-		uint32 chromaRows = picture.chromaFormat == 2 ? picture.height
+		uint32 chromaRows = picture.chromaFormat >= 2 ? picture.height
 			: (picture.height + 1) / 2;
+		uint32 pairs = picture.chromaFormat == 3 ? picture.width
+			: (picture.width + 1) / 2;
 		size_t lumaSize = (size_t)picture.width * picture.height * sampleSize;
-		size_t chromaSize = (size_t)(picture.width + 1) / 2 * 2
-			* chromaRows * sampleSize;
+		size_t chromaSize = (size_t)pairs * 2 * chromaRows * sampleSize;
 		size_t size = lumaSize + chromaSize;
 		sBuffer.resize(size + 64);
 		if (sampleSize == 2) {
