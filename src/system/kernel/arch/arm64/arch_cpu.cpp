@@ -81,10 +81,56 @@ psci_call(uint32 function)
 }
 
 
+/*!	libgcc's switch between its two kinds of atomic operations. GCC compiles
+	every atomic operation into a call of an "outline atomic" helper, which
+	uses the LSE instructions (CAS, SWP, LDADD, ...) when this flag is set
+	and load/store-exclusive loops (LDAXR/STLXR) otherwise. Every image has
+	its own copy of the flag, hidden; libgcc's Linux build sets it from the
+	CPU's features, Haiku's never does: user land sets it in its glue code
+	(init_term_dyn.c), the kernel here, its add-ons when they are loaded
+	(elf.cpp).
+*/
+extern "C" bool __aarch64_have_lse_atomics
+	__attribute__((visibility("hidden")));
+
+
+/*!	Whether the kernel and its add-ons use the LSE atomic instructions:
+	wherever the CPU has them (ARMv8.1 and later).
+
+	On the M1 (Apple Silicon) the kernel runs at EL2. There spinlocks taken
+	by load/store-exclusive exchanges could end up held by nobody when
+	several cores contended for one with interrupts off: in a condition
+	variable's _RemoveFromVariable(), three cores spun for ever on a lock
+	whose value was the tag one of them had swapped in, and none of them
+	had taken it (airos-works/haiku#334). macOS and Linux use the LSE
+	instructions on these cores; with them the hang is gone. A Cortex-A72
+	(Raspberry Pi 4) has no LSE and keeps the exclusive loops.
+*/
+static void
+arm64_enable_lse_atomics()
+{
+	const uint64 isar0 = READ_SPECIALREG(ID_AA64ISAR0_EL1);
+	if (((isar0 >> 20) & 0xf) >= 2)
+		__aarch64_have_lse_atomics = true;
+}
+
+
+bool
+arm64_have_lse_atomics()
+{
+	return __aarch64_have_lse_atomics;
+}
+
+
 status_t
 arch_cpu_preboot_init_percpu(kernel_args *args, int curr_cpu)
 {
 	WRITE_SPECIALREG(VBAR_EL1, _exception_vectors);
+
+	// The boot CPU decides, before the others run: all cores of a system
+	// support the same instruction set.
+	if (curr_cpu == 0)
+		arm64_enable_lse_atomics();
 	return B_OK;
 }
 
@@ -375,6 +421,9 @@ arch_cpu_init(kernel_args *args)
 		}
 	} else
 		sPsciConduit = ARM64_PSCI_NONE;
+
+	dprintf("arm64: atomic operations: %s\n", __aarch64_have_lse_atomics
+		? "LSE instructions" : "load/store-exclusive loops");
 
 	for (uint32 i = 0; i < args->num_cpus; i++) {
 		cpu_ent* cpu = &gCPU[i];

@@ -1338,6 +1338,34 @@ error1:
 }
 
 
+#if defined(__aarch64__)
+extern "C" bool __aarch64_have_lse_atomics
+	__attribute__((visibility("hidden")));
+#endif
+
+
+/*!	arm64: an add-on's atomic operations as the kernel's own, with the LSE
+	instructions where the CPU has them (kernel_add_on_glue.c,
+	arch_cpu.cpp). Its copy of libgcc's flag is set once it is relocated,
+	before any of its code runs.
+*/
+static void
+set_add_on_atomics(struct elf_image_info* image)
+{
+#if defined(__aarch64__)
+	if (!__aarch64_have_lse_atomics)
+		return;
+	elf_sym* symbol = elf_find_symbol(image,
+		"__haiku_kernel_add_on_lse_atomics", NULL, true);
+	if (symbol == NULL || symbol->st_shndx == SHN_UNDEF)
+		return;
+	bool* flag = *(bool**)(symbol->st_value + image->text_region.delta);
+	if (flag != NULL)
+		*flag = true;
+#endif
+}
+
+
 static status_t
 insert_preloaded_image(preloaded_elf_image *preloadedImage, bool kernel)
 {
@@ -1381,6 +1409,7 @@ insert_preloaded_image(preloaded_elf_image *preloadedImage, bool kernel)
 		status = elf_relocate(image, sKernelImage);
 		if (status != B_OK)
 			goto error1;
+		set_add_on_atomics(image);
 	} else
 		sKernelImage = image;
 
@@ -2480,6 +2509,7 @@ load_kernel_add_on(const char *path)
 	status = elf_relocate(image, sKernelImage);
 	if (status < B_OK)
 		goto error5;
+	set_add_on_atomics(image);
 
 	// We needed to read in the contents of the "text" area, but
 	// now we can protect it read-only/execute, unless this is a

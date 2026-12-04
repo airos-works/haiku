@@ -14,6 +14,9 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			;
 		MergeObject <$(architecture)>glue_common.o : $(sources) ;
 
+		# linked into kernel add-ons only (HAIKU_KERNEL_ADDON_BEGIN_GLUE_CODE)
+		Objects kernel_add_on_glue.c ;
+
 		if $(HAIKU_CC_IS_CLANG_$(architecture)) = 1 {
 			MergeObject <$(architecture)>crtbeginS.o : crtbegin.c ;
 			MergeObject <$(architecture)>crtendS.o : crtend.c ;

@@ -3621,18 +3621,23 @@ Whisper tiny.en converted by `whisper_convert.py`).
   2,482 frames/s; vkcube 600 frames; `avd_decode` of
   h264-ibp-1920x1080 30 of 30 pictures equal to FFmpeg's.
 
-**Two problems found** (not fixed):
+**Two problems found**:
 
-1. **A native hang under process churn** (airos-works/haiku#334): short
-   multi-threaded processes that read a file mapping and exit with
-   threads blocked hang the Mac within minutes, natively only; a CPU
-   stops taking interrupts while it runs a thread of the exiting team.
-   Not the GPU's: the reproducer (`state/neural/stress/thrash.c`) uses
-   none. `neural bench` loops and the soak below hit it natively, so the
-   soak ran as a hypervisor guest. The kernel setting `ici_watch true`
-   (apple-hwtest c6b9a44cb1) reports a CPU that does not take its ICIs.
-   The AIC's IPI send had no barrier before the `IPI_RR` write (fixed in
-   214e4ee65f, not the cause).
+1. **A native hang under process churn** (airos-works/haiku#334, fixed in
+   apple-hwtest 1c7d0e4536): short multi-threaded processes that read a
+   file mapping and exit with threads blocked hung the Mac within
+   minutes, natively only; CPUs stopped taking interrupts. Not the
+   GPU's: the reproducer (`state/neural/stress/thrash.c`) uses none.
+   **Cause**: the kernel and its add-ons did every atomic operation with
+   load/store-exclusive loops (libgcc's outline atomics, whose LSE flag
+   only user land set). At EL2 on the M1 those lost a spinlock's release:
+   woken waiters of the thrash process's user mutex spun for ever, with
+   interrupts off, in `ConditionVariableEntry::_RemoveFromVariable()`'s
+   try-acquire loop on the condition variable's lock, whose value was
+   the tag that very loop swaps in, while none of them had taken it. Now
+   the kernel and its add-ons use the LSE instructions where the CPU has
+   them (as macOS and Linux do). See "Finding a CPU that takes no
+   interrupts" below for how it was found without a console.
 2. **The GPU lost once** (airos-works/haiku#332): one job of the back
    end's tuning (a single compute dispatch) never finished; after 30 s
    `apple_agx`'s watchdog declared the GPU lost until restart and
@@ -3653,7 +3658,45 @@ the long-running programs were all alive at the end. With the encoder
 running all along, MobileNet V2 on the GPU took 25 to 98 ms a run (the
 GPU runs one job at a time: a small network waits behind a 100 ms one)
 against 14 to 20 ms on the busy CPU. The log is `m1imac/run/neural/soak-guest-30min.txt`.
-Natively the same soak hung within its first minute (#334).
+Natively the same soak hung within its first minute (#334); with the fix
+it ran natively for 30 minutes (apple-hwtest 1c7d0e4536): 30 of 30
+cycles with every check passed (`agxgl` 6a5e173a, `vkagx` 82bf1ade,
+`avd_decode` 30 of 30, `neural compare` agreeing, the Kennedy text right 6
+of 6 times), the long-running programs alive throughout, MobileNet V2 on
+the GPU 17 to 73 ms a run beside the encoder. The log is
+`m1imac/run/neural/soak-native-30min.txt`.
+
+### Finding a CPU that takes no interrupts (#334)
+
+A native run has no console, memory does not survive a restart (iBoot
+clears it: a pattern written from m1n1's proxy was gone after a watchdog
+reset) and the cores' CoreSight debug registers (`coresight-reg` in the
+ADT) answer reads from another core with SErrors: no PC from outside. What
+worked is in the branch `i334-diag` (not for merging):
+
+- **A per-CPU record ring** of the last exceptions (ELR, ESR, FAR, SPSR,
+  time), context switches and breadcrumbs (`arm64_breadcrumb()`) at the
+  points to bisect; another CPU prints it.
+- **Two watch threads**, on CPU 0 and on the last CPU, that send every
+  other CPU an ICI that does nothing every 100 ms and report one whose
+  mailbox stays full for a second. One watch alone was not enough: the
+  stuck CPU could be its own.
+- **A dump straight to the disk**: the report goes to 4 GiB into the
+  airOS partition, past BFS, through a polled write of `apple_nvme`
+  (no syslog daemon, no I/O scheduler, no condition variable), and is
+  read back from Fedora (`dd` of `/dev/disk/by-partlabel/airOS`,
+  `state/i334/readdump.sh`). The stuck thread's page tables, its stack
+  (only mapped pages: `QueryInterrupt()`) and the condition variable it
+  waits on (lock value, entries) go with it.
+- **The SoC watchdog as a probe**: the watches pet it; after a dump the
+  timeout says how far the dump got. A Mac that resets by itself also
+  needs no plug cycle, and comes back in Fedora, where the dump is read.
+- **Spinlock holder tags**: a taken spinlock's value is the low bits of
+  the address that took it, so a lock held by nobody shows who wrote it
+  last.
+
+`state/i334/run.sh` starts the reproducer and watches the Mac by ping;
+`again.sh` boots the install again and runs it once more.
 
 ## The video decoder
 
