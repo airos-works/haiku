@@ -3818,7 +3818,7 @@ reference rule) has no kernel calls; `src/add-ons/kernel/drivers/graphics/
 apple_agx/test/run.sh sync` runs `sync_test.cpp` on the build host under
 ASan/UBSan, including both orders in which two files' jobs can end.
 
-**Mesa** (airos-works/mesa `airos-25.3.6-asahi` 53a102c9): the libdrm
+**Mesa** (airos-works/mesa `airos-25.3.6-asahi` 3a8c97b5): the libdrm
 stand-in has PRIME and the syncobj descriptor calls as libdrm's (0 or -1
 with errno); requests of other types than DRM's (dma-buf, sync_file) go
 to the descriptor unchanged (the driver matches type and number, so the
@@ -3830,7 +3830,9 @@ driver cannot know their usage); `agx_resource_from_memobj()` lays out
 GL's textures in such memory as honeykrisp does (linear for
 `GL_LINEAR_TILING_EXT`, else GPU-tiled). GL semaphores signal through
 `fence_server_signal()` (the work goes out, the context's last fence goes
-into the semaphore's sync object).
+into the semaphore's sync object); a transfer that maps memory for the
+processor waits for the server-side waits still queued and for a shared
+buffer's reservation first.
 
 **Tests** (`tools/apple-silicon/share/build.sh SYSROOT OUT`):
 

@@ -533,9 +533,10 @@ test_security(void)
 	pid_t child = fork();
 	if (child == 0) {
 		close(numbers[0]);
-		// the inherited descriptor is closed first: the number is free
-		close(fd);
+		// the inherited descriptor is closed (after the device is open, so
+		// that the number stays free)
 		int own = open_device();
+		close(fd);
 		uint32_t result = 0;
 		int e;
 		if (prime_import(own, fd, &e) == 0 && e == EBADF)
@@ -626,8 +627,12 @@ test_sync_files(void)
 		DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE, &pending) == 0);
 	CHECK(syncobj_wait(device, pending, 1000000) == 0);
 	close(merge.fence);
-	merge.fd2 = 0;	// stdin: no sync file
+	int pipes[2];
+	CHECK(pipe(pipes) == 0);
+	merge.fd2 = pipes[0];	// no sync file
 	CHECK(ioctl(done, SYNC_MERGE, &merge) < 0 && errno == EINVAL);
+	close(pipes[0]);
+	close(pipes[1]);
 
 	// a buffer's reservation: nothing pending, a signaled writer added
 	uint32_t handle = gem_create(device, 16384, 0, 0);
