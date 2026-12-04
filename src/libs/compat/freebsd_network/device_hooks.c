@@ -136,7 +136,14 @@ mbuf_to_net_buffer(struct mbuf *mb)
 
 	if ((mb->m_pkthdr.csum_flags & CSUM_L3_VALID) != 0)
 		buffer->buffer_flags |= NET_BUFFER_L3_CHECKSUM_VALID;
-	if ((mb->m_pkthdr.csum_flags & CSUM_L4_VALID) != 0)
+	// CSUM_L4_VALID (CSUM_DATA_VALID) only says that the device computed a
+	// sum: with CSUM_PSEUDO_HDR it is the whole checksum, 0xffff when it is
+	// right (bge, msk and others leave what their chip computed there).
+	// Without CSUM_PSEUDO_HDR the pseudo header is still to be added: that
+	// is left to the stack, which then checks the segment itself.
+	if ((mb->m_pkthdr.csum_flags & (CSUM_L4_VALID | CSUM_PSEUDO_HDR))
+			== (CSUM_L4_VALID | CSUM_PSEUDO_HDR)
+		&& mb->m_pkthdr.csum_data == 0xffff)
 		buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_VALID;
 	return buffer;
 }
