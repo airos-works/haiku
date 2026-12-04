@@ -28,6 +28,7 @@
 #include <extended_system_info_defs.h>
 
 #include <commpage.h>
+#include <cpu_counters.h>
 #include <boot_device.h>
 #include <elf.h>
 #include <file_cache.h>
@@ -450,6 +451,8 @@ Team::Team(team_id id, bool kernel)
 	dead_children.count = 0;
 	dead_children.kernel_time = 0;
 	dead_children.user_time = 0;
+	memset(dead_children.cpu_counters, 0, sizeof(dead_children.cpu_counters));
+	memset(cpu_counters, 0, sizeof(cpu_counters));
 
 	job_control_entry = new(nothrow) ::job_control_entry;
 	if (job_control_entry != NULL) {
@@ -3168,6 +3171,8 @@ team_remove_team(Team* team, pid_t& _signalGroup)
 		+ team->dead_children.kernel_time;
 	parent->dead_children.user_time += team->dead_threads_user_time
 		+ team->dead_children.user_time;
+	if (gCpuCountersUsed)
+		cpu_counters_team_removed(team, parent);
 
 	// remove the team from the hash table
 	InterruptsWriteSpinLocker teamsLocker(sTeamHashLock);

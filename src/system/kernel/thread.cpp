@@ -32,6 +32,7 @@
 #include <boot/kernel_args.h>
 #include <condition_variable.h>
 #include <cpu.h>
+#include <cpu_counters.h>
 #include <elf.h>
 #include <interrupts.h>
 #include <kimage.h>
@@ -302,6 +303,7 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
 {
 	id = threadID >= 0 ? threadID : allocate_thread_id();
 	visible = false;
+	memset(cpu_counters, 0, sizeof(cpu_counters));
 
 	// init locks
 	char lockName[32];
@@ -2252,6 +2254,8 @@ thread_exit(void)
 
 		team->dead_threads_kernel_time += thread->kernel_time;
 		team->dead_threads_user_time += thread->user_time;
+		if (gCpuCountersActive)
+			cpu_counters_thread_exits(thread);
 
 		// stop/update thread/team CPU time user timers
 		if (thread->HasActiveCPUTimeUserTimers()

@@ -1,0 +1,12 @@
+SubDir HAIKU_TOP src bin pmcstat ;
+
+UsePrivateHeaders kernel system ;
+UsePrivateSystemHeaders ;
+
+# The processors' cycle and instruction counts of a command, a team, a thread
+# or each CPU: the kernel's cpu_counters (Apple Silicon's performance monitor;
+# docs/apple-silicon/LAB.md, "CPU performance counters").
+Application pmcstat :
+	pmcstat.cpp
+	: [ TargetLibsupc++ ]
+;
