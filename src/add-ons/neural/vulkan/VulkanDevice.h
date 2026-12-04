@@ -17,6 +17,8 @@ enum vulkan_shader {
 	VULKAN_SHADER_CONV = 0,
 	VULKAN_SHADER_CONV_POINTWISE,
 	VULKAN_SHADER_CONV_QUAD,
+	VULKAN_SHADER_CONV_TILED,
+	VULKAN_SHADER_CONV_WINDOW,
 	VULKAN_SHADER_DEPTHWISE,
 	VULKAN_SHADER_DEPTHWISE_MULTIPLIER,
 	VULKAN_SHADER_DEPTHWISE_GRID,
@@ -25,11 +27,15 @@ enum vulkan_shader {
 	VULKAN_SHADER_BINARY,
 	VULKAN_SHADER_UNARY,
 	VULKAN_SHADER_SOFTMAX,
+	VULKAN_SHADER_SOFTMAX_ROWS,
 	VULKAN_SHADER_MEAN,
+	VULKAN_SHADER_MEAN_CHANNELS,
 	VULKAN_SHADER_PAD,
 	VULKAN_SHADER_RESIZE,
 	VULKAN_SHADER_CONCAT,
 	VULKAN_SHADER_REPACK,
+	VULKAN_SHADER_TRANSPOSE,
+	VULKAN_SHADER_MATMUL,
 
 	VULKAN_SHADER_COUNT
 };
@@ -124,7 +130,17 @@ public:
 	//! VK_ERROR_... as a status_t
 			status_t			Error(VkResult result);
 
+	/*!	Which variant of a step was the fastest when a program last timed
+		it on this device and driver (see VulkanProgram::_Tune()): the
+		choices are kept in a file, so that only the first program of a
+		network pays for the timing. -1 when nothing is known. */
+			int32				TunedChoice(uint64 key);
+			void				SetTunedChoice(uint64 key, uint32 choice);
+			void				SaveTunedChoices();
+
 private:
+			void				_LoadTunedChoices();
+
 			int32				_FindMemoryType(uint32 allowed,
 									bool hostVisible) const;
 
@@ -145,6 +161,17 @@ private:
 			VkPipeline			fPipelines[VULKAN_SHADER_COUNT];
 
 			int64				fAllocated;
+
+			struct Tuned {
+				uint64			key;
+				uint32			choice;
+			};
+			BLocker				fTunedLock;
+			bool				fTunedLoaded;
+			bool				fTunedChanged;
+			Tuned*				fTuned;
+			int32				fTunedCount;
+			uint64				fDriverKey;
 				// bytes of device memory, atomic
 			int32				fLost;
 };

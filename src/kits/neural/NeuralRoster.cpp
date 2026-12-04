@@ -8,6 +8,8 @@
 
 #include <new>
 #include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -22,6 +24,7 @@
 #include <NodeMonitor.h>
 #include <Path.h>
 #include <PathFinder.h>
+#include <SupportDefs.h>
 #include <StringList.h>
 #include <driver_settings.h>
 #include <image.h>
@@ -97,7 +100,10 @@ NeuralRosterData::NeuralRosterData()
 	fBackends(4),
 	fDevices(4),
 	fWatchers(4),
-	fWatchLooper(NULL)
+	fWatchLooper(NULL),
+	fCompareDevices(true),
+	fSpeedsLoaded(false),
+	fSpeeds(16)
 {
 }
 
@@ -157,6 +163,8 @@ NeuralRosterData::_ReadSettings()
 				"preferred_device", NULL, NULL);
 			if (device != NULL)
 				fPreferredDevice = device;
+			fCompareDevices = get_driver_boolean_parameter(settings,
+				"compare_devices", true, true);
 
 			const driver_settings* all = get_driver_settings(settings);
 			for (int32 i = 0; all != NULL && i < all->parameter_count; i++) {
@@ -177,6 +185,9 @@ NeuralRosterData::_ReadSettings()
 	const char* disabled = getenv("NEURAL_DISABLE_BACKENDS");
 	if (disabled != NULL)
 		fDisabledBackends << " " << disabled << " ";
+	const char* compare = getenv("NEURAL_COMPARE_DEVICES");
+	if (compare != NULL && compare[0] != '\0')
+		fCompareDevices = strcmp(compare, "0") != 0;
 }
 
 
@@ -508,9 +519,89 @@ NeuralRosterData::GetSupportedOperators(const char* id,
 }
 
 
-struct DeviceOrder {
-	uint32	flags;
-};
+/*!	Roughly how much arithmetic an operator is: multiply-adds for those
+	that multiply matrices, one per output number for the others. */
+static double
+operator_work(const NeuralGraphData* graph, int32 index)
+{
+	const neural_graph_operator& op = graph->Operator(index);
+	if (op.output_count < 1)
+		return 0;
+	double outputs = (double)NeuralGraphData::CountElements(
+		graph->Tensor(op.outputs[0]));
+
+	// the weights are the second input of all three
+	const int32 weightsInput = 1;
+	switch (op.code) {
+		case B_NEURAL_OP_CONV_2D:
+		case B_NEURAL_OP_FULLY_CONNECTED:
+		case B_NEURAL_OP_TRANSPOSE_CONV:
+		{
+			// weights: outputs first, then what makes one of them
+			if (op.input_count <= weightsInput)
+				break;
+			const neural_graph_tensor& weights
+				= graph->Tensor(op.inputs[weightsInput]);
+			if (weights.rank < 1 || weights.dimensions[0] <= 0)
+				break;
+			return outputs * ((double)NeuralGraphData::CountElements(weights)
+				/ weights.dimensions[0]);
+		}
+		case B_NEURAL_OP_DEPTHWISE_CONV_2D:
+		{
+			// weights: 1, height, width, outputs
+			if (op.input_count < 2)
+				break;
+			const neural_graph_tensor& weights = graph->Tensor(op.inputs[1]);
+			if (weights.rank < 1 || weights.dimensions[weights.rank - 1] <= 0)
+				break;
+			return outputs * ((double)NeuralGraphData::CountElements(weights)
+				/ weights.dimensions[weights.rank - 1]);
+		}
+		case B_NEURAL_OP_BATCH_MATMUL:
+		{
+			if (op.input_count < 2 || op.params == NULL)
+				break;
+			const neural_graph_tensor& a = graph->Tensor(op.inputs[0]);
+			if (a.rank < 2)
+				break;
+			bool adjoint
+				= ((const neural_batch_matmul_params*)op.params)->adjoint_a;
+			return outputs * a.dimensions[a.rank - (adjoint ? 2 : 1)];
+		}
+		default:
+			break;
+	}
+	return outputs;
+}
+
+
+/*!	Whether a graphics processor is worth it for a model when the program
+	did not ask for it: it has to take nearly all of the arithmetic, in a
+	few pieces. Every stretch the CPU runs in between costs the tensors a
+	trip through memory both see and the GPU a submission and a wait,
+	which on a model the GPU runs only part of costs more than it saves
+	(Whisper's encoder and decoder, BlazeFace: three to six times slower
+	than the CPU alone on the M1). */
+static bool
+worth_offloading(const NeuralGraphData* graph, const bool* supported)
+{
+	double total = 0;
+	double onDevice = 0;
+	int32 partitions = 0;
+	bool previous = false;
+	for (int32 i = 0; i < graph->CountOperators(); i++) {
+		double work = operator_work(graph, i);
+		total += work;
+		if (supported[i]) {
+			onDevice += work;
+			if (!previous)
+				partitions++;
+		}
+		previous = supported[i];
+	}
+	return total <= 0 || (onDevice >= 0.8 * total && partitions <= 3);
+}
 
 
 static int
@@ -553,6 +644,8 @@ NeuralRosterData::GetDefaultDevice(BNeuralDevice* device, uint32 flags,
 	int bestRank = 0;
 	for (int32 i = 0; i < fDevices.CountItems(); i++) {
 		Device* candidate = fDevices.ItemAt(i);
+		bool preferred = fPreferredDevice.Length() > 0
+			&& fPreferredDevice == candidate->device.ID();
 
 		if (graph != NULL) {
 			int32 count = GetSupportedOperators(candidate->device.ID(),
@@ -561,11 +654,26 @@ NeuralRosterData::GetDefaultDevice(BNeuralDevice* device, uint32 flags,
 				continue;
 			if ((flags & B_NEURAL_NO_FALLBACK) != 0 && count < opCount)
 				continue;
+
+			// Unasked, a device that is slower than the CPU on this model,
+			// by measurement or by the look of the model, is passed over:
+			// the CPU (which comes last) then does it.
+			if (!preferred && candidate->backend != NULL
+				&& (flags & B_NEURAL_NO_FALLBACK) == 0) {
+				bool deviceFaster;
+				if (GetSpeedVerdict(graph, candidate->device.ID(),
+						&deviceFaster) == B_OK && !deviceFaster) {
+					continue;
+				}
+				if (candidate->device.Kind() == B_NEURAL_DEVICE_GPU
+					&& !worth_offloading(graph, supported)) {
+					continue;
+				}
+			}
 		}
 
 		// what the user chose comes first when it can do the job
-		if (fPreferredDevice.Length() > 0
-			&& fPreferredDevice == candidate->device.ID()) {
+		if (preferred) {
 			best = candidate;
 			break;
 		}
@@ -584,6 +692,228 @@ NeuralRosterData::GetDefaultDevice(BNeuralDevice* device, uint32 flags,
 
 	*device = best->device;
 	return B_OK;
+}
+
+
+bool
+NeuralRosterData::IsPreferred(const char* id)
+{
+	BAutolock locker(fLock);
+	return id != NULL && fPreferredDevice.Length() > 0
+		&& fPreferredDevice == id;
+}
+
+
+// #pragma mark - speed verdicts
+
+
+static inline uint64
+fnv_add(uint64 hash, const void* data, size_t size)
+{
+	const uint8* bytes = (const uint8*)data;
+	for (size_t i = 0; i < size; i++) {
+		hash ^= bytes[i];
+		hash *= 0x100000001b3ULL;
+	}
+	return hash;
+}
+
+
+/*!	A model as a number: its operators, the shapes and types of its
+	tensors and a sample of every constant's bytes. Two files of the same
+	network give the same number; a retrained one does not. */
+static uint64
+graph_fingerprint(const NeuralGraphData* graph)
+{
+	uint64 hash = 0xcbf29ce484222325ULL;
+	for (int32 i = 0; i < graph->CountTensors(); i++) {
+		const neural_graph_tensor& tensor = graph->Tensor(i);
+		hash = fnv_add(hash, &tensor.type, sizeof(tensor.type));
+		hash = fnv_add(hash, &tensor.rank, sizeof(tensor.rank));
+		hash = fnv_add(hash, tensor.dimensions,
+			sizeof(int32) * tensor.rank);
+		if (tensor.data != NULL && tensor.size > 0) {
+			hash = fnv_add(hash, &tensor.size, sizeof(tensor.size));
+			size_t sample = tensor.size < 64 ? tensor.size : 64;
+			hash = fnv_add(hash, tensor.data, sample);
+			hash = fnv_add(hash,
+				(const uint8*)tensor.data + tensor.size - sample, sample);
+		}
+	}
+	for (int32 i = 0; i < graph->CountOperators(); i++) {
+		const neural_graph_operator& op = graph->Operator(i);
+		hash = fnv_add(hash, &op.code, sizeof(op.code));
+		hash = fnv_add(hash, op.inputs, sizeof(int32) * op.input_count);
+		hash = fnv_add(hash, op.outputs, sizeof(int32) * op.output_count);
+	}
+	return hash;
+}
+
+
+//! A device as a number: which one and its driver's version.
+uint64
+NeuralRosterData::_DeviceIdentity(const char* id)
+{
+	uint64 hash = fnv_add(0xcbf29ce484222325ULL, id, strlen(id));
+	Device* device = _FindDevice(id);
+	if (device != NULL) {
+		const char* name = device->device.Name();
+		hash = fnv_add(hash, name, strlen(name));
+	}
+	BMessage details;
+	if (GetDeviceDetails(id, &details) == B_OK) {
+		const char* driver = details.GetString("driver", "");
+		const char* version = details.GetString("version", "");
+		hash = fnv_add(hash, driver, strlen(driver));
+		hash = fnv_add(hash, version, strlen(version));
+	}
+	return hash;
+}
+
+
+static status_t
+speed_file_path(BPath& path, bool create)
+{
+	status_t status = find_directory(B_USER_CACHE_DIRECTORY, &path, create);
+	if (status == B_OK)
+		status = path.Append("neural");
+	if (status == B_OK && create)
+		create_directory(path.Path(), 0755);
+	if (status == B_OK)
+		status = path.Append("device_speed");
+	return status;
+}
+
+
+/*!	The file has a line per model and device: the two numbers, the times
+	of a run on the device and on the CPU (microseconds), the device. */
+void
+NeuralRosterData::_LoadSpeeds()
+{
+	if (fSpeedsLoaded)
+		return;
+	fSpeedsLoaded = true;
+
+	BPath path;
+	if (speed_file_path(path, false) != B_OK)
+		return;
+	FILE* file = fopen(path.Path(), "r");
+	if (file == NULL)
+		return;
+
+	char line[256];
+	while (fgets(line, sizeof(line), file) != NULL
+		&& fSpeeds.CountItems() < 256) {
+		unsigned long long model, device;
+		long long deviceTime, cpuTime;
+		char id[64];
+		if (sscanf(line, "%llx %llx %lld %lld %63s", &model, &device,
+				&deviceTime, &cpuTime, id) != 5) {
+			continue;
+		}
+		Speed* speed = new(std::nothrow) Speed;
+		if (speed == NULL)
+			break;
+		speed->model = model;
+		speed->device = device;
+		speed->device_time = deviceTime;
+		speed->cpu_time = cpuTime;
+		speed->id = id;
+		if (!fSpeeds.AddItem(speed))
+			delete speed;
+	}
+	fclose(file);
+}
+
+
+void
+NeuralRosterData::_SaveSpeeds()
+{
+	BPath path;
+	if (speed_file_path(path, true) != B_OK)
+		return;
+	BString temporary(path.Path());
+	temporary << ".new";
+	FILE* file = fopen(temporary.String(), "w");
+	if (file == NULL)
+		return;
+	for (int32 i = 0; i < fSpeeds.CountItems(); i++) {
+		const Speed* speed = fSpeeds.ItemAt(i);
+		fprintf(file, "%016llx %016llx %lld %lld %s\n",
+			(unsigned long long)speed->model,
+			(unsigned long long)speed->device, (long long)speed->device_time,
+			(long long)speed->cpu_time, speed->id.String());
+	}
+	bool written = fclose(file) == 0;
+	if (written)
+		rename(temporary.String(), path.Path());
+	else
+		unlink(temporary.String());
+}
+
+
+status_t
+NeuralRosterData::GetSpeedVerdict(const NeuralGraphData* graph,
+	const char* id, bool* _deviceFaster)
+{
+	BAutolock locker(fLock);
+	if (!fCompareDevices)
+		return B_NOT_ALLOWED;
+	if (graph == NULL || id == NULL)
+		return B_BAD_VALUE;
+
+	_LoadSpeeds();
+	uint64 model = graph_fingerprint(graph);
+	uint64 device = 0;
+	bool identified = false;
+	for (int32 i = 0; i < fSpeeds.CountItems(); i++) {
+		const Speed* speed = fSpeeds.ItemAt(i);
+		if (speed->model != model || speed->id != id)
+			continue;
+		if (!identified) {
+			device = _DeviceIdentity(id);
+			identified = true;
+		}
+		if (speed->device != device)
+			continue;
+		*_deviceFaster = speed->device_time < speed->cpu_time;
+		return B_OK;
+	}
+	return B_NAME_NOT_FOUND;
+}
+
+
+void
+NeuralRosterData::SetSpeedVerdict(const NeuralGraphData* graph,
+	const char* id, bigtime_t deviceTime, bigtime_t cpuTime)
+{
+	BAutolock locker(fLock);
+	if (graph == NULL || id == NULL || strlen(id) >= 64)
+		return;
+
+	_LoadSpeeds();
+	uint64 model = graph_fingerprint(graph);
+	for (int32 i = fSpeeds.CountItems() - 1; i >= 0; i--) {
+		Speed* speed = fSpeeds.ItemAt(i);
+		if (speed->model == model && speed->id == id)
+			delete fSpeeds.RemoveItemAt(i);
+	}
+	while (fSpeeds.CountItems() >= 255)
+		delete fSpeeds.RemoveItemAt(0);
+
+	Speed* speed = new(std::nothrow) Speed;
+	if (speed == NULL)
+		return;
+	speed->model = model;
+	speed->device = _DeviceIdentity(id);
+	speed->device_time = deviceTime;
+	speed->cpu_time = cpuTime;
+	speed->id = id;
+	if (!fSpeeds.AddItem(speed)) {
+		delete speed;
+		return;
+	}
+	_SaveSpeeds();
 }
 
 

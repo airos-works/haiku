@@ -885,6 +885,71 @@ BNeuralSession::~BNeuralSession()
 }
 
 
+/*!	The best of a few runs of a session, after one that is not counted
+	(a device may have to wake up for it). B_ERROR when a run failed or
+	the device let the CPU do it. */
+static status_t
+time_runs(BNeuralSession& session, bigtime_t* _best)
+{
+	const int32 kRuns = 3;
+	const bigtime_t kEnough = 2000000;
+		// a model that takes this long once is timed once
+	bigtime_t best = B_INFINITE_TIMEOUT;
+	bigtime_t spent = 0;
+	for (int32 i = 0; i <= kRuns && spent < kEnough; i++) {
+		bigtime_t start = system_time();
+		if (session.Run() != B_OK)
+			return B_ERROR;
+		bigtime_t time = system_time() - start;
+		spent += time;
+		if (i > 0 || spent >= kEnough)
+			best = time < best ? time : best;
+	}
+
+	neural_run_info info;
+	if (session.GetRunInfo(&info) != B_OK || info.device_failures > 0)
+		return B_ERROR;
+	*_best = best;
+	return B_OK;
+}
+
+
+/*!	Whether the device this session was set up on beats the CPU on the
+	model: what was measured before, or measured now (a few runs of the
+	inputs as they are, here and on a session of the CPU) and kept. A
+	device the user chose is not questioned. */
+static bool
+is_faster_than_cpu(BNeuralSession& session, NeuralSessionData* data,
+	const BNeuralModel& model)
+{
+	NeuralRosterData* roster = NeuralRosterData::Default();
+	const char* id = data->fDevice.ID();
+	bool deviceFaster;
+	if (roster->IsPreferred(id))
+		return true;
+	status_t status = roster->GetSpeedVerdict(data->fGraph, id,
+		&deviceFaster);
+	if (status == B_OK)
+		return deviceFaster;
+	if (status != B_NAME_NOT_FOUND)
+		return true;
+
+	BNeuralDevice cpuDevice;
+	BNeuralSession cpu;
+	bigtime_t deviceTime, cpuTime;
+	if (time_runs(session, &deviceTime) != B_OK
+		|| BNeuralRoster::Default()->FindDevice(
+			BPrivate::kNeuralCPUDeviceID, &cpuDevice) != B_OK
+		|| cpu.SetTo(model, cpuDevice, data->fFlags) != B_OK
+		|| time_runs(cpu, &cpuTime) != B_OK) {
+		return true;
+	}
+
+	roster->SetSpeedVerdict(data->fGraph, id, deviceTime, cpuTime);
+	return deviceTime < cpuTime;
+}
+
+
 status_t
 BNeuralSession::SetTo(const BNeuralModel& model, uint32 flags)
 {
@@ -900,7 +965,21 @@ BNeuralSession::SetTo(const BNeuralModel& model, uint32 flags)
 		return fStatus = status;
 
 	status = SetTo(model, device, flags);
-	if (status == B_OK || (flags & B_NEURAL_NO_FALLBACK) != 0
+	if (status == B_OK) {
+		// The first time the kit picks a device for a model, it finds out
+		// whether that is faster than the CPU, and remembers.
+		if (device.Kind() != B_NEURAL_DEVICE_CPU
+			&& (flags & B_NEURAL_NO_FALLBACK) == 0
+			&& !is_faster_than_cpu(*this, fData, model)) {
+			BNeuralDevice cpu;
+			if (BNeuralRoster::Default()->FindDevice(
+					BPrivate::kNeuralCPUDeviceID, &cpu) == B_OK) {
+				return SetTo(model, cpu, flags);
+			}
+		}
+		return B_OK;
+	}
+	if ((flags & B_NEURAL_NO_FALLBACK) != 0
 		|| device.Kind() == B_NEURAL_DEVICE_CPU) {
 		return status;
 	}

@@ -18,6 +18,8 @@ SHADERS="
 conv conv.comp
 conv_pointwise conv.comp -DPOINTWISE
 conv_quad conv.comp -DQUAD
+conv_tiled conv.comp -DTILED
+conv_window conv.comp -DTILED -DWINDOW
 depthwise depthwise.comp
 depthwise_multiplier depthwise.comp -DMULTIPLIER
 depthwise_grid depthwise.comp -DGRID
@@ -26,11 +28,15 @@ pool_maximum pool.comp -DMAXIMUM
 binary binary.comp
 unary unary.comp
 softmax softmax.comp
+softmax_rows softmax.comp -DROWS
 mean mean.comp
+mean_channels mean.comp -DCHANNELS
 pad pad.comp
 resize resize.comp
 concat concat.comp
 repack repack.comp
+transpose transpose.comp
+matmul matmul.comp
 "
 
 {

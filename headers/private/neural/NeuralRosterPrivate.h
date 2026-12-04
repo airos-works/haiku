@@ -79,6 +79,21 @@ public:
 									uint32 flags,
 									const NeuralGraphData* graph);
 
+	/*!	Whether the user named this device (settings, NEURAL_DEVICE):
+		the kit then neither questions nor times the choice. */
+			bool				IsPreferred(const char* id);
+
+	/*!	What was measured of a device against the CPU on a model (the
+		first session of a model the kit chose a device for times both,
+		see BNeuralSession::SetTo()). B_NAME_NOT_FOUND when nothing was;
+		timing is off with "compare_devices false" in the settings or
+		NEURAL_COMPARE_DEVICES=0, then B_NOT_ALLOWED. */
+			status_t			GetSpeedVerdict(const NeuralGraphData* graph,
+									const char* id, bool* _deviceFaster);
+			void				SetSpeedVerdict(const NeuralGraphData* graph,
+									const char* id, bigtime_t deviceTime,
+									bigtime_t cpuTime);
+
 			status_t			StartWatching(const BMessenger& target);
 			status_t			StopWatching(const BMessenger& target);
 
@@ -98,6 +113,17 @@ private:
 			Device*				_FindDevice(const char* id);
 			void				_ReadSettings();
 			void				_Notify(uint32 what, const Device& device);
+			uint64				_DeviceIdentity(const char* id);
+			void				_LoadSpeeds();
+			void				_SaveSpeeds();
+
+			struct Speed {
+				uint64			model;
+				uint64			device;
+				bigtime_t		device_time;
+				bigtime_t		cpu_time;
+				BString			id;
+			};
 
 			BLocker				fLock;
 			bool				fLoaded;
@@ -107,6 +133,9 @@ private:
 			BLooper*			fWatchLooper;
 			BString				fPreferredDevice;
 			BString				fDisabledBackends;
+			bool				fCompareDevices;
+			bool				fSpeedsLoaded;
+			BObjectList<Speed, true> fSpeeds;
 };
 
 

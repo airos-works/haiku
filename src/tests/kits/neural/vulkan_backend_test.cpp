@@ -837,6 +837,199 @@ check_mean(const char* name, const Shape& input, const int32* axes,
 }
 
 
+/*!	What transformers are made of (Whisper's encoder): GELU, RSQRT,
+	SQUARED_DIFFERENCE and values per position, means of the channels,
+	TRANSPOSE and BATCH_MATMUL. */
+static void
+test_transformers()
+{
+	static const Shape kShapes[] = { Shape(6, 40), Shape(2, 3, 7), Shape(9) };
+	for (int32 approximate = 0; approximate < 2; approximate++) {
+		for (int32 j = 0; j < 3; j++) {
+			neural_gelu_params params;
+			params.approximate = approximate != 0;
+			BString name;
+			name.SetToFormat("gelu%s rank %" B_PRId32,
+				approximate ? " tanh" : "", kShapes[j].rank);
+			Network network;
+			int32 input = network.Input(kShapes[j]);
+			network.Output(network.Operator(B_NEURAL_OP_GELU, kShapes[j],
+				input, -2, -2, &params, sizeof(params)));
+			check(name, network, 5);
+		}
+	}
+
+	neural_binary_params binary;
+	binary.activation = B_NEURAL_ACTIVATION_NONE;
+	neural_reduce_params reduce;
+	reduce.keep_dimensions = true;
+	static const int32 kLast[] = { -1 };
+	static const int32 kLastPositive[] = { 2 };
+
+	{
+		// positive numbers for the square root: x * x + 0.5
+		Network network;
+		int32 input = network.Input(Shape(5, 13));
+		int32 square = network.Operator(B_NEURAL_OP_MUL, Shape(5, 13), input,
+			input, -2, &binary, sizeof(binary));
+		static const float kHalf = 0.5f;
+		int32 half = network.builder.AddConstant(Shape(1).Info(), &kHalf,
+			sizeof(kHalf));
+		int32 sum = network.Operator(B_NEURAL_OP_ADD, Shape(5, 13), square,
+			half, -2, &binary, sizeof(binary));
+		network.Output(network.Operator(B_NEURAL_OP_RSQRT, Shape(5, 13),
+			sum));
+		check("rsqrt", network, 3);
+	}
+
+	check_binary("squared difference same shape",
+		B_NEURAL_OP_SQUARED_DIFFERENCE, Shape(4, 9), false, Shape(4, 9),
+		false, Shape(4, 9));
+	check_binary("squared difference per position",
+		B_NEURAL_OP_SQUARED_DIFFERENCE, Shape(2, 5, 11), false,
+		Shape(2, 5, 1), false, Shape(2, 5, 11));
+	check_binary("sub per position", B_NEURAL_OP_SUB, Shape(7, 12), false,
+		Shape(7, 1), false, Shape(7, 12));
+	check_binary("mul per position first", B_NEURAL_OP_MUL, Shape(6, 1, 1),
+		false, Shape(6, 1, 64), false, Shape(6, 1, 64));
+
+	{
+		Network network;
+		int32 input = network.Input(Shape(6, 10));
+		network.Output(network.Operator(B_NEURAL_OP_MEAN, Shape(6, 1), input,
+			network.Integers(Shape(1), kLast), -2, &reduce, sizeof(reduce)));
+		check("mean of the channels", network, 2);
+	}
+	{
+		Network network;
+		int32 input = network.Input(Shape(2, 3, 7));
+		network.Output(network.Operator(B_NEURAL_OP_MEAN, Shape(2, 3, 1),
+			input, network.Integers(Shape(1), kLastPositive), -2, &reduce,
+			sizeof(reduce)));
+		check("mean of 7 channels, rank 3", network, 2);
+	}
+	{
+		// layer normalization as converters write it
+		Shape shape(15, 24);
+		Shape one(15, 1);
+		Network network;
+		int32 x = network.Input(shape);
+		int32 axes = network.Integers(Shape(1), kLast);
+		int32 mean = network.Operator(B_NEURAL_OP_MEAN, one, x, axes, -2,
+			&reduce, sizeof(reduce));
+		int32 centered = network.Operator(B_NEURAL_OP_SUB, shape, x, mean, -2,
+			&binary, sizeof(binary));
+		int32 squares = network.Operator(B_NEURAL_OP_SQUARED_DIFFERENCE,
+			shape, x, mean);
+		int32 variance = network.Operator(B_NEURAL_OP_MEAN, one, squares,
+			axes, -2, &reduce, sizeof(reduce));
+		static const float kEpsilon = 1e-5f;
+		int32 epsilon = network.builder.AddConstant(Shape(1).Info(),
+			&kEpsilon, sizeof(kEpsilon));
+		int32 sum = network.Operator(B_NEURAL_OP_ADD, one, variance, epsilon,
+			-2, &binary, sizeof(binary));
+		int32 scale = network.Operator(B_NEURAL_OP_RSQRT, one, sum);
+		int32 normal = network.Operator(B_NEURAL_OP_MUL, shape, centered,
+			scale, -2, &binary, sizeof(binary));
+		int32 gained = network.Operator(B_NEURAL_OP_MUL, shape, normal,
+			network.Constant(Shape(24)), -2, &binary, sizeof(binary));
+		network.Output(network.Operator(B_NEURAL_OP_ADD, shape, gained,
+			network.Constant(Shape(24)), -2, &binary, sizeof(binary)));
+		check("layer normalization", network, 3);
+	}
+
+	static const struct {
+		const char*	name;
+		Shape		input;
+		int32		permutation[4];
+	} kTransposes[] = {
+		{ "transpose 2", Shape(7, 9), { 1, 0 } },
+		{ "transpose 3 heads", Shape(10, 6, 8), { 1, 0, 2 } },
+		{ "transpose 3 keys", Shape(10, 6, 8), { 1, 2, 0 } },
+		{ "transpose 3 back", Shape(6, 10, 8), { 1, 0, 2 } },
+		{ "transpose 3 odd channels", Shape(2, 3, 5), { 2, 1, 0 } },
+		{ "transpose 3 picture", Shape(1, 7, 30), { 0, 2, 1 } },
+		{ "transpose 4", Shape(1, 4, 6, 10), { 0, 2, 1, 3 } },
+		{ "transpose 4 to planes", Shape(2, 4, 6, 5), { 0, 3, 1, 2 } }
+	};
+	for (size_t i = 0; i < sizeof(kTransposes) / sizeof(kTransposes[0]);
+			i++) {
+		const Shape& input = kTransposes[i].input;
+		Shape output = input;
+		for (int32 j = 0; j < input.rank; j++) {
+			output.dimensions[j]
+				= input.dimensions[kTransposes[i].permutation[j]];
+		}
+		Network network;
+		int32 in = network.Input(input);
+		network.Output(network.Operator(B_NEURAL_OP_TRANSPOSE, output, in,
+			network.Integers(Shape(input.rank), kTransposes[i].permutation)));
+		check(kTransposes[i].name, network);
+	}
+
+	static const struct {
+		const char*	name;
+		Shape		a;
+		Shape		b;
+		Shape		output;
+	} kProducts[] = {
+		{ "batch matmul small", Shape(3, 5, 7), Shape(3, 7, 6),
+			Shape(3, 5, 6) },
+		{ "batch matmul tiles", Shape(2, 70, 33), Shape(2, 33, 90),
+			Shape(2, 70, 90) },
+		{ "batch matmul one b", Shape(4, 9, 16), Shape(1, 16, 5),
+			Shape(4, 9, 5) },
+		{ "batch matmul one a", Shape(1, 8, 12), Shape(3, 12, 4),
+			Shape(3, 8, 4) },
+		{ "batch matmul a row", Shape(6, 1, 64), Shape(6, 64, 30),
+			Shape(6, 1, 30) },
+		{ "batch matmul matrices", Shape(20, 24), Shape(24, 17),
+			Shape(20, 17) }
+	};
+	for (size_t i = 0; i < sizeof(kProducts) / sizeof(kProducts[0]); i++) {
+		neural_batch_matmul_params params;
+		params.adjoint_a = false;
+		params.adjoint_b = false;
+		Network network;
+		int32 a = network.Input(kProducts[i].a);
+		int32 b = network.Input(kProducts[i].b);
+		network.Output(network.Operator(B_NEURAL_OP_BATCH_MATMUL,
+			kProducts[i].output, a, b, -2, &params, sizeof(params)));
+		check(kProducts[i].name, network);
+	}
+
+	{
+		// rows long enough for a workgroup each
+		neural_softmax_params softmax;
+		softmax.beta = 1;
+		Network network;
+		int32 input = network.Input(Shape(3, 4, 701));
+		network.Output(network.Operator(B_NEURAL_OP_SOFTMAX, Shape(3, 4, 701),
+			input, -2, -2, &softmax, sizeof(softmax)));
+		check("softmax long rows", network, 8);
+	}
+	{
+		// one head of attention: softmax(q k) v
+		neural_batch_matmul_params params;
+		params.adjoint_a = false;
+		params.adjoint_b = false;
+		neural_softmax_params softmax;
+		softmax.beta = 1;
+		Network network;
+		int32 q = network.Input(Shape(2, 50, 16));
+		int32 k = network.Input(Shape(2, 16, 50));
+		int32 v = network.Input(Shape(2, 50, 16));
+		int32 scores = network.Operator(B_NEURAL_OP_BATCH_MATMUL,
+			Shape(2, 50, 50), q, k, -2, &params, sizeof(params));
+		int32 weights = network.Operator(B_NEURAL_OP_SOFTMAX,
+			Shape(2, 50, 50), scores, -2, -2, &softmax, sizeof(softmax));
+		network.Output(network.Operator(B_NEURAL_OP_BATCH_MATMUL,
+			Shape(2, 50, 16), weights, v, -2, &params, sizeof(params)));
+		check("attention", network);
+	}
+}
+
+
 static void
 test_means()
 {
@@ -1077,7 +1270,7 @@ test_refused()
 		network.Output(network.Operator(B_NEURAL_OP_MEAN, Shape(1, 4, 4),
 			input, network.Integers(Shape(1), kAxis), -2, &params,
 			sizeof(params)));
-		check_refused("refused: mean over the channels", network);
+		check_refused("refused: mean over the channels, dropped", network);
 	}
 	{
 		static const int32 kPaddings[8] = { 0, 0, 1, 1, 1, 1, 0, 2 };
@@ -1424,6 +1617,7 @@ main(int argc, char** argv)
 	test_reshapes();
 	test_concatenations();
 	test_means();
+	test_transformers();
 	test_pads();
 	test_resizes();
 	test_networks();

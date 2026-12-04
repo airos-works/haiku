@@ -6,10 +6,16 @@
 
 #include "VulkanDevice.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <Autolock.h>
+#include <Directory.h>
+#include <FindDirectory.h>
+#include <Path.h>
+#include <String.h>
 #include <neural/NeuralDefs.h>
 
 #include "shaders/Shaders.inc.h"
@@ -30,6 +36,8 @@ static const struct {
 	SHADER(conv),
 	SHADER(conv_pointwise),
 	SHADER(conv_quad),
+	SHADER(conv_tiled),
+	SHADER(conv_window),
 	SHADER(depthwise),
 	SHADER(depthwise_multiplier),
 	SHADER(depthwise_grid),
@@ -38,11 +46,15 @@ static const struct {
 	SHADER(binary),
 	SHADER(unary),
 	SHADER(softmax),
+	SHADER(softmax_rows),
 	SHADER(mean),
+	SHADER(mean_channels),
 	SHADER(pad),
 	SHADER(resize),
 	SHADER(concat),
-	SHADER(repack)
+	SHADER(repack),
+	SHADER(transpose),
+	SHADER(matmul)
 };
 
 #undef SHADER
@@ -94,6 +106,12 @@ VulkanDevice::VulkanDevice(const VulkanLibrary& library, int32 index)
 	fPipelineCache(VK_NULL_HANDLE),
 	fPipelineLock("vulkan neural pipelines"),
 	fAllocated(0),
+	fTunedLock("vulkan neural tuning"),
+	fTunedLoaded(false),
+	fTunedChanged(false),
+	fTuned(NULL),
+	fTunedCount(0),
+	fDriverKey(0),
 	fLost(0)
 {
 	memset(&fFunctions, 0, sizeof(fFunctions));
@@ -104,6 +122,7 @@ VulkanDevice::VulkanDevice(const VulkanLibrary& library, int32 index)
 
 VulkanDevice::~VulkanDevice()
 {
+	free(fTuned);
 	if (fDevice == VK_NULL_HANDLE)
 		return;
 
@@ -474,4 +493,165 @@ VulkanDevice::Wait(VkFence fence)
 	// touched again.
 	SetLost();
 	return B_NEURAL_DEVICE_LOST;
+}
+
+
+// #pragma mark - tuning choices
+
+
+static uint64
+fnv_add(uint64 hash, const void* data, size_t size)
+{
+	const uint8* bytes = (const uint8*)data;
+	for (size_t i = 0; i < size; i++) {
+		hash ^= bytes[i];
+		hash *= 0x100000001b3ULL;
+	}
+	return hash;
+}
+
+
+static status_t
+tuning_file(BPath& path, bool create)
+{
+	status_t status = find_directory(B_USER_CACHE_DIRECTORY, &path, create);
+	if (status == B_OK)
+		status = path.Append("neural");
+	if (status == B_OK && create)
+		create_directory(path.Path(), 0755);
+	if (status == B_OK)
+		status = path.Append("vulkan_tuning");
+	return status;
+}
+
+
+/*!	The file has a line per step: the driver (device name, driver
+	version, pipeline cache identity), the step, the variant. Lines of
+	other drivers stay. */
+void
+VulkanDevice::_LoadTunedChoices()
+{
+	if (fTunedLoaded)
+		return;
+	fTunedLoaded = true;
+
+	const VkPhysicalDeviceProperties& properties = fPhysical.properties;
+	uint64 key = fnv_add(0xcbf29ce484222325ULL, properties.deviceName,
+		strlen(properties.deviceName));
+	key = fnv_add(key, &properties.driverVersion,
+		sizeof(properties.driverVersion));
+	key = fnv_add(key, properties.pipelineCacheUUID, VK_UUID_SIZE);
+	// and the shaders, which change with this add-on
+	for (int32 i = 0; i < VULKAN_SHADER_COUNT; i++)
+		key = fnv_add(key, kShaders[i].code, kShaders[i].size);
+	fDriverKey = key;
+
+	BPath path;
+	if (tuning_file(path, false) != B_OK)
+		return;
+	FILE* file = fopen(path.Path(), "r");
+	if (file == NULL)
+		return;
+
+	char line[128];
+	while (fgets(line, sizeof(line), file) != NULL && fTunedCount < 4096) {
+		unsigned long long driver, step;
+		unsigned int choice;
+		if (sscanf(line, "%llx %llx %u", &driver, &step, &choice) != 3
+			|| driver != fDriverKey) {
+			continue;
+		}
+		if (fTunedCount % 64 == 0) {
+			Tuned* tuned = (Tuned*)realloc(fTuned,
+				(fTunedCount + 64) * sizeof(Tuned));
+			if (tuned == NULL)
+				break;
+			fTuned = tuned;
+		}
+		fTuned[fTunedCount].key = step;
+		fTuned[fTunedCount].choice = choice;
+		fTunedCount++;
+	}
+	fclose(file);
+}
+
+
+int32
+VulkanDevice::TunedChoice(uint64 key)
+{
+	BAutolock locker(fTunedLock);
+	_LoadTunedChoices();
+	for (int32 i = 0; i < fTunedCount; i++) {
+		if (fTuned[i].key == key)
+			return fTuned[i].choice;
+	}
+	return -1;
+}
+
+
+void
+VulkanDevice::SetTunedChoice(uint64 key, uint32 choice)
+{
+	BAutolock locker(fTunedLock);
+	_LoadTunedChoices();
+	for (int32 i = 0; i < fTunedCount; i++) {
+		if (fTuned[i].key == key) {
+			fTunedChanged |= fTuned[i].choice != choice;
+			fTuned[i].choice = choice;
+			return;
+		}
+	}
+	if (fTunedCount >= 4096)
+		return;
+	if (fTunedCount % 64 == 0) {
+		Tuned* tuned = (Tuned*)realloc(fTuned,
+			(fTunedCount + 64) * sizeof(Tuned));
+		if (tuned == NULL)
+			return;
+		fTuned = tuned;
+	}
+	fTuned[fTunedCount].key = key;
+	fTuned[fTunedCount].choice = choice;
+	fTunedCount++;
+	fTunedChanged = true;
+}
+
+
+//! Writes the choices of this driver, after those of other drivers.
+void
+VulkanDevice::SaveTunedChoices()
+{
+	BAutolock locker(fTunedLock);
+	if (!fTunedChanged)
+		return;
+	fTunedChanged = false;
+
+	BPath path;
+	if (tuning_file(path, true) != B_OK)
+		return;
+	BString temporary(path.Path());
+	temporary << ".new";
+	FILE* output = fopen(temporary.String(), "w");
+	if (output == NULL)
+		return;
+
+	FILE* input = fopen(path.Path(), "r");
+	if (input != NULL) {
+		char line[128];
+		while (fgets(line, sizeof(line), input) != NULL) {
+			unsigned long long driver;
+			if (sscanf(line, "%llx", &driver) == 1 && driver != fDriverKey)
+				fputs(line, output);
+		}
+		fclose(input);
+	}
+	for (int32 i = 0; i < fTunedCount; i++) {
+		fprintf(output, "%016llx %016llx %u\n",
+			(unsigned long long)fDriverKey,
+			(unsigned long long)fTuned[i].key, fTuned[i].choice);
+	}
+	if (fclose(output) == 0)
+		rename(temporary.String(), path.Path());
+	else
+		unlink(temporary.String());
 }

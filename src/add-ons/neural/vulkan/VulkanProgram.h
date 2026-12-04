@@ -95,6 +95,7 @@ private:
 			// NEURAL_VULKAN_STATS and NEURAL_VULKAN_PROFILE
 			bool				fStatistics;
 			Phase*				fPhases;
+			int32				fPhaseCount;
 			int64				fRuns;
 			bigtime_t			fCopyInTime;
 			bigtime_t			fSubmitTime;

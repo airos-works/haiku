@@ -1414,13 +1414,17 @@ test_recognizer(const char* modelName, const char* recording)
 	else
 		recognizer->Start(&format, &token);
 	receiver->Reset(token);
-	if (speech) {
-		recognizer->Feed(samples.Samples(),
-			samples.Count() * sizeof(float));
-	} else
-		recognizer->Feed(tone, toneSize);
+	// several windows' worth: on a fast device (the M1's GPU takes a
+	// window in a quarter of a second) one is done before the deletion
+	for (int32 i = 0; i < 4; i++) {
+		if (speech) {
+			recognizer->Feed(samples.Samples(),
+				samples.Count() * sizeof(float));
+		} else
+			recognizer->Feed(tone, toneSize);
+	}
 	recognizer->Finish();
-	snooze(300000);
+	snooze(100000);
 	start = system_time();
 	delete recognizer;
 	took = system_time() - start;

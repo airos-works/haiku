@@ -1,0 +1,109 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+/*
+ * Copyright 2026, air/OS contributors.
+ * Distributed under the terms of the MIT License.
+ */
+
+/*	BATCH_MATMUL: C = A B for each matrix of a batch, A of rows x depth,
+	B of depth x columns, both values of the network (no weights). Rows
+	are positions, columns channels, so a row of B is depth/4 vec4 and the
+	product of a vec4 of A with four rows of B is four columns of C.
+
+	In tiles, as conv.comp's TILED: a workgroup makes 64 rows by 8 groups
+	of columns, reading 16 of the depth at a time into shared memory.
+	Workgroups along z are the matrices; a batch of one matrix in A or B
+	is used for all of them.
+*/
+
+#include "common.glsl"
+
+#define TILE_M 64u
+#define TILE_N 8u
+#define TILE_K 4u
+
+layout(push_constant) uniform Params {
+	uint	total;
+	uint	rowSize;
+	uint	rows;
+	//! groups of A (the depth in vec4) and of B and C (the columns)
+	uint	depthGroups;
+	uint	depth;
+	uint	columnGroups;
+	//! 0 when one matrix is used for every one of the batch
+	uint	strideA;
+	uint	strideB;
+} p;
+
+layout(std430, binding = 0) writeonly buffer Output { vec4 data[]; } o;
+layout(std430, binding = 1) readonly buffer InputA { vec4 data[]; } a;
+layout(std430, binding = 2) readonly buffer InputB { vec4 data[]; } b;
+
+shared vec4 tileA[TILE_M * TILE_K];
+shared vec4 tileB[TILE_K * 4u * TILE_N];
+
+void
+main()
+{
+	uint local = gl_LocalInvocationID.x;
+	uint tm = local & 15u;
+	uint tn = local >> 4u;
+	uint m0 = gl_WorkGroupID.x * TILE_M;
+	uint n0 = gl_WorkGroupID.y * TILE_N;
+	uint matrix = gl_WorkGroupID.z;
+	uint baseA = matrix * p.strideA;
+	uint baseB = matrix * p.strideB;
+
+	vec4 sum[4][2];
+	for (uint i = 0u; i < 4u; i++) {
+		sum[i][0] = vec4(0.0);
+		sum[i][1] = vec4(0.0);
+	}
+
+	for (uint k0 = 0u; k0 < p.depthGroups; k0 += TILE_K) {
+		for (uint j = 0u; j < 4u; j++) {
+			uint slot = local + j * 64u;
+			uint m = m0 + (slot >> 2u);
+			uint k = k0 + (slot & 3u);
+			tileA[slot] = m < p.rows && k < p.depthGroups
+				? a.data[baseA + m * p.depthGroups + k] : vec4(0.0);
+		}
+		for (uint j = 0u; j < 2u; j++) {
+			uint slot = local + j * 64u;
+			uint row = k0 * 4u + (slot >> 3u);
+			uint n = n0 + (slot & 7u);
+			tileB[slot] = row < p.depth && n < p.columnGroups
+				? b.data[baseB + row * p.columnGroups + n] : vec4(0.0);
+		}
+		barrier();
+
+		for (uint kk = 0u; kk < TILE_K; kk++) {
+			for (uint j = 0u; j < 2u; j++) {
+				uint n = tn * 2u + j;
+				vec4 r0 = tileB[(kk * 4u) * TILE_N + n];
+				vec4 r1 = tileB[(kk * 4u + 1u) * TILE_N + n];
+				vec4 r2 = tileB[(kk * 4u + 2u) * TILE_N + n];
+				vec4 r3 = tileB[(kk * 4u + 3u) * TILE_N + n];
+				for (uint i = 0u; i < 4u; i++) {
+					vec4 value = tileA[(tm * 4u + i) * TILE_K + kk];
+					sum[i][j] += value.x * r0 + value.y * r1
+						+ value.z * r2 + value.w * r3;
+				}
+			}
+		}
+		barrier();
+	}
+
+	uint baseC = matrix * p.rows * p.columnGroups;
+	for (uint i = 0u; i < 4u; i++) {
+		uint m = m0 + tm * 4u + i;
+		if (m >= p.rows)
+			break;
+		for (uint j = 0u; j < 2u; j++) {
+			uint n = n0 + tn * 2u + j;
+			if (n < p.columnGroups)
+				o.data[baseC + m * p.columnGroups + n] = sum[i][j];
+		}
+	}
+}

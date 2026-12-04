@@ -3585,6 +3585,76 @@ Debugger).
    is unmapped at once (as Linux does) and its memory freed when they are
    done; Mesa frees buffers only after their last use anyway.
 
+## The Neural Kit on the GPU (2026-12-04)
+
+The Neural Kit's Vulkan back end (`vulkan.neural`) on honeykrisp: the
+"V0" milestone of the Neural Engine study (`m1imac/state/ane-plan.md`).
+What was measured, model by model, is in `docs/airos/NEURAL-KIT.md`
+("Apple M1 iMac"); this is how, and what else was seen.
+
+	m1imac/state/neural/push.sh       # models, speech model, recordings, tests, avd clips
+	m1imac/state/neural/push-dev.sh   # libneural, vulkan.neural, neural, tests of build-airos-hw
+	                                  # into ~/config/non-packaged (they shadow the packaged ones)
+	m1imac/state/neural/nk-soak.sh    # the soak, run on the Mac (sh nk-soak.sh <minutes>)
+
+Under ssh `LIBRARY_PATH` is empty, so a non-packaged `libneural.so` is not
+found: `export LIBRARY_PATH=/boot/home/config/non-packaged/lib:/boot/system/non-packaged/lib:/boot/system/lib`.
+The models come from `/mnt/HaikuWork/tmp/neural` (`fetch-models.sh`'s set,
+Whisper tiny.en converted by `whisper_convert.py`).
+
+**Results** (natively from the SSD, image of apple-hwtest 07802f2aca and
+3001483d2c with Mesa 8c033ead):
+
+- `neural devices`: `vulkan/0` "Apple M1 (G13G B1)" (Honeykrisp, Vulkan
+  1.4.328), the default for float networks. `vulkan_backend_test` passed
+  149 of 149 before any change.
+- GPU against the eight CPU threads: MobileNet V2 4.3 / 7.6 ms,
+  EfficientNet-Lite0 5.1 / 10.2, DeepLab V3 8.8 / 13.3, Whisper's encoder
+  100 / 300 ms (all agree with the CPU); BlazeFace and quantized models
+  stay on the CPU, and so does Whisper's decoder (17.9 / 3.8 ms a token on
+  the GPU / CPU: airos-works/haiku#333).
+- Speech: a 30 s window 0.24 s (encoder on the GPU) against 0.44 s on the
+  CPU; Lookout 200 runs a second on a picture, 30 a second from the
+  built-in camera, on the GPU.
+- Nothing regressed: `agxgl` `tri` d1d71333, `scene 300 256 256`
+  44ed3450, `scene 120 1024 768` 6a5e173a; `vkagx` 82bf1ade; GLTeapot
+  2,482 frames/s; vkcube 600 frames; `avd_decode` of
+  h264-ibp-1920x1080 30 of 30 pictures equal to FFmpeg's.
+
+**Two problems found** (not fixed):
+
+1. **A native hang under process churn** (airos-works/haiku#334): short
+   multi-threaded processes that read a file mapping and exit with
+   threads blocked hang the Mac within minutes, natively only; a CPU
+   stops taking interrupts while it runs a thread of the exiting team.
+   Not the GPU's: the reproducer (`state/neural/stress/thrash.c`) uses
+   none. `neural bench` loops and the soak below hit it natively, so the
+   soak ran as a hypervisor guest. The kernel setting `ici_watch true`
+   (apple-hwtest c6b9a44cb1) reports a CPU that does not take its ICIs.
+   The AIC's IPI send had no barrier before the `IPI_RR` write (fixed in
+   214e4ee65f, not the cause).
+2. **The GPU lost once** (airos-works/haiku#332): one job of the back
+   end's tuning (a single compute dispatch) never finished; after 30 s
+   `apple_agx`'s watchdog declared the GPU lost until restart and
+   honeykrisp aborted the program in its next submit. Not seen again in
+   any of the runs after.
+
+**Soak** (as a hypervisor guest, `nk-soak.sh 30`): 30 cycles of a minute (guest time, which ran at about
+half the wall clock's pace: 31 minutes of guest time, about an hour of
+wall time) with GLTeapot, a vkcube window, a `neural run` of MobileNet V2
+on `vulkan/0` and one of Whisper's encoder on `vulkan/0` running all
+along, and every cycle `agxgl scene 120 1024 768` (6a5e173a every time),
+`vkagx` (82bf1ade every time), `avd_decode` of h264-ibp-1920x1080 (30 of
+30 pictures equal to FFmpeg's every time) and `neural compare` of
+MobileNet V2 on the GPU against the CPU (agree every time); every fifth
+cycle a transcription of the Kennedy recording with the default choice
+(the text right 6 of 6 times). No fault, timeout or lost GPU, no crash;
+the long-running programs were all alive at the end. With the encoder
+running all along, MobileNet V2 on the GPU took 25 to 98 ms a run (the
+GPU runs one job at a time: a small network waits behind a 100 ms one)
+against 14 to 20 ms on the busy CPU. The log is `m1imac/run/neural/soak-guest-30min.txt`.
+Natively the same soak hung within its first minute (#334).
+
 ## The video decoder
 
 The M1's video decoder ("AVD", `apple,t8103-avd`) is a Cortex-M3 in front

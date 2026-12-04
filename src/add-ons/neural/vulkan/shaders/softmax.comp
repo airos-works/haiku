@@ -9,6 +9,12 @@
 /*	SOFTMAX along the channels. An invocation does one position: the
 	largest value first, so that no exponential overflows, then the sum,
 	then the results.
+
+	ROWS: a workgroup does one position (a workgroup along x each, rows of
+	them along y), its invocations taking every 64th group of channels
+	and combining their largest values and sums in shared memory: for
+	long rows (attention over 1500 positions) of which there are too few
+	to keep the GPU busy one invocation each.
 */
 
 #include "common.glsl"
@@ -25,9 +31,61 @@ layout(push_constant) uniform Params {
 layout(std430, binding = 0) writeonly buffer Output { vec4 data[]; } o;
 layout(std430, binding = 1) readonly buffer Input { vec4 data[]; } a;
 
+#ifdef ROWS
+shared float partial[LOCAL_SIZE];
+
+float
+reduce(float value, bool maximum)
+{
+	uint local = gl_LocalInvocationID.x;
+	partial[local] = value;
+	barrier();
+	for (uint step = LOCAL_SIZE / 2u; step > 0u; step >>= 1u) {
+		if (local < step) {
+			partial[local] = maximum
+				? max(partial[local], partial[local + step])
+				: partial[local] + partial[local + step];
+		}
+		barrier();
+	}
+	float result = partial[0];
+	barrier();
+	return result;
+}
+#endif
+
+
 void
 main()
 {
+#ifdef ROWS
+	uint index = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+	if (index >= p.total)
+		return;
+	uint local = gl_LocalInvocationID.x;
+	uint base = index * p.groups;
+	const uvec4 kLanes = uvec4(0u, 1u, 2u, 3u);
+
+	vec4 highest = vec4(-3.402823466e38);
+	for (uint i = local; i < p.groups; i += LOCAL_SIZE) {
+		highest = max(highest, mix(highest, a.data[base + i],
+			lessThan(i * 4u + kLanes, uvec4(p.channels))));
+	}
+	float top = reduce(max(max(highest.x, highest.y),
+		max(highest.z, highest.w)), true);
+
+	vec4 sums = vec4(0.0);
+	for (uint i = local; i < p.groups; i += LOCAL_SIZE) {
+		sums += mask_lanes(exp((a.data[base + i] - top) * p.beta), i,
+			p.channels);
+	}
+	float scale = 1.0 / reduce(sums.x + sums.y + sums.z + sums.w, false);
+
+	for (uint i = local; i < p.groups; i += LOCAL_SIZE) {
+		o.data[base + i] = mask_lanes(
+			exp((a.data[base + i] - top) * p.beta) * scale, i, p.channels);
+	}
+#else
 	uint index = INVOCATION(p.rowSize);
 	if (index >= p.total)
 		return;
@@ -53,4 +111,5 @@ main()
 		o.data[base + i] = mask_lanes(
 			exp((a.data[base + i] - top) * p.beta) * scale, i, p.channels);
 	}
+#endif
 }
