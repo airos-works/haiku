@@ -83,12 +83,15 @@ private:
 					bytes for each position */
 				int32			outer;
 				size_t			inner;
+				//! the decoder's input \c all is
+				int32			input;
 			};
 
 			//! what the encoder computes for the decoder
 			struct Link {
 				speech_tensor	from;
 				speech_tensor	to;
+				int32			input;
 			};
 
 			status_t			_Bind();
@@ -116,6 +119,10 @@ private:
 			int32				fStateCount;
 			Link*				fLinks;
 			int32				fLinkCount;
+	/*!	the position the last step of the window wrote its part of the
+		states at; -1 before the first step of a window: then everything
+		is new to the decoder */
+			int32				fLastPosition;
 
 	//! the prompt and what was decoded after it
 			int32*				fTokens;
@@ -152,6 +159,7 @@ WhisperDecoder::WhisperDecoder()
 	fStateCount(0),
 	fLinks(NULL),
 	fLinkCount(0),
+	fLastPosition(-1),
 	fTokens(NULL),
 	fSegments(NULL),
 	fSegmentCount(0),
@@ -295,6 +303,7 @@ WhisperDecoder::_Bind()
 			state.inner = sizeof(float);
 			for (int32 j = axis + 1; j < input.rank; j++)
 				state.inner *= input.dimensions[j];
+			state.input = i;
 			fStateCount++;
 			continue;
 		}
@@ -310,6 +319,7 @@ WhisperDecoder::_Bind()
 			return B_NEURAL_SHAPE_MISMATCH;
 		}
 		link.to = input;
+		link.input = i;
 		fLinkCount++;
 	}
 
@@ -324,12 +334,28 @@ WhisperDecoder::_Step(int32 position, int32 token)
 	*(int32*)fToken.data = token;
 	*(int32*)fPosition.data = position;
 
+	// After the first step of a window, what the encoder made of it stays
+	// the same, and of the states only the part the step before wrote:
+	// a device that keeps the inputs copies no more than that.
+	int32 positions = fModel->Info().text_context;
+	if (fLastPosition >= 0) {
+		for (int32 i = 0; i < fLinkCount; i++)
+			fDecoder->SetInputUnchanged(fLinks[i].input);
+		for (int32 i = 0; i < fStateCount; i++) {
+			const State& state = fStates[i];
+			fDecoder->SetInputChanged(state.input,
+				(size_t)fLastPosition * state.inner, state.inner,
+				(size_t)positions * state.inner, state.outer);
+		}
+	}
+
 	status_t status = fDecoder->Run();
-	if (status != B_OK)
+	if (status != B_OK) {
+		fLastPosition = -1;
 		return status;
+	}
 
 	// this step's part of what the next steps look back at
-	int32 positions = fModel->Info().text_context;
 	for (int32 i = 0; i < fStateCount; i++) {
 		const State& state = fStates[i];
 		const uint8* fresh = (const uint8*)state.fresh.data;
@@ -340,6 +366,7 @@ WhisperDecoder::_Step(int32 position, int32 token)
 			all += (size_t)positions * state.inner;
 		}
 	}
+	fLastPosition = position;
 	return B_OK;
 }
 
@@ -580,6 +607,7 @@ WhisperDecoder::DecodeWindow(const float* mel,
 		memcpy(fLinks[i].to.data, fLinks[i].from.data, fLinks[i].to.size);
 	for (int32 i = 0; i < fStateCount; i++)
 		memset(fStates[i].all.data, 0, fStates[i].all.size);
+	fLastPosition = -1;
 
 	// what the decoder is told before it writes: start of a transcript,
 	// (in which language, to be written down, not translated,) and
@@ -659,6 +687,22 @@ WhisperDecoder::DecodeWindow(const float* mel,
 
 SpeechDecoder::~SpeechDecoder()
 {
+}
+
+
+/*!	Whisper's decoder: the token and its position change with every step;
+	what the encoder made of the window (the keys and values of the audio)
+	and the states (one position more each step) do not, or hardly. */
+const char* const*
+speech_decoder_step_inputs(const char* family, int32* _count)
+{
+	static const char* const kWhisper[] = { "token", "position" };
+	if (family != NULL && strcmp(family, "whisper") == 0) {
+		*_count = B_COUNT_OF(kWhisper);
+		return kWhisper;
+	}
+	*_count = 0;
+	return NULL;
 }
 
 

@@ -14,6 +14,7 @@
 
 namespace BPrivate {
 	class NeuralSessionData;
+	class SessionNetwork;
 }
 
 
@@ -106,6 +107,20 @@ public:
 		the outputs are filled in. */
 			status_t			Run();
 
+	/*!	Say how an input differs from what it held for the last run, for
+		the next run only: a device that keeps the inputs in its own memory
+		then copies no more than what changed (the decoder of a speech
+		model, whose keys and values of the audio stay the same for many
+		runs, and whose memory of the steps before grows by one step a
+		run). An input that is not mentioned counts as changed. The bytes
+		that changed are \a count blocks of \a size bytes, \a stride
+		apart, from \a offset. Wrong information gives wrong results;
+		the CPU has no use for it. */
+			status_t			SetInputUnchanged(int32 index);
+			status_t			SetInputChanged(int32 index, size_t offset,
+									size_t size, size_t stride = 0,
+									int32 count = 1);
+
 	/*!	Starts a run and returns at once. When it is over, the message
 		(B_NEURAL_RUN_COMPLETED when none is given) is sent to the target
 		with the result in "neural:status". The inputs must be left alone
@@ -124,6 +139,16 @@ public:
 									neural_operator_info* info) const;
 
 private:
+	// SetTo() with the default device, the device timed against the CPU
+	// in runs in which only the inputs named change
+			status_t			_SetToDefault(const BNeuralModel& model,
+									uint32 flags,
+									const char* const* changingInputs,
+									int32 changingCount);
+
+private:
+	friend class BPrivate::SessionNetwork;
+
 								BNeuralSession(const BNeuralSession&);
 			BNeuralSession&		operator=(const BNeuralSession&);
 

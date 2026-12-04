@@ -11,6 +11,10 @@
 	in the input: the output's coordinates times the strides of the input
 	dimensions they come from give an element number of the input as if
 	it had no padding, which becomes a position and a channel there.
+
+	STRIDED_SLICE is the same with the strides multiplied by the slice's
+	and its first element as "base" (a negative stride wraps around in
+	32 bits and comes out right).
 */
 
 #include "common.glsl"
@@ -32,6 +36,8 @@ layout(push_constant) uniform Params {
 	//! of the input
 	uint	inChannels;
 	uint	inGroups;
+	//! the element of the input the output begins at
+	uint	base;
 } p;
 
 layout(std430, binding = 0) writeonly buffer Output { vec4 data[]; } o;
@@ -59,7 +65,7 @@ main()
 	uint i1 = rest % p.size1;
 	uint i0 = rest / p.size1;
 
-	uint base = i0 * p.stride0 + i1 * p.stride1 + i2 * p.stride2;
+	uint base = p.base + i0 * p.stride0 + i1 * p.stride1 + i2 * p.stride2;
 	uint channel = group * 4u;
 	vec4 result = vec4(0.0);
 	for (uint j = 0u; j < 4u; j++) {
