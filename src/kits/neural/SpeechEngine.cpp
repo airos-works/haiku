@@ -34,6 +34,19 @@ SpeechNetwork::~SpeechNetwork()
 }
 
 
+void
+SpeechNetwork::SetInputUnchanged(int32 index)
+{
+}
+
+
+void
+SpeechNetwork::SetInputChanged(int32 index, size_t offset, size_t size,
+	size_t stride, int32 count)
+{
+}
+
+
 status_t
 SpeechNetwork::FindInput(const char* name, speech_tensor* _tensor)
 {

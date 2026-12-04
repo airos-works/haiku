@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include <Autolock.h>
 #include <Directory.h>
@@ -750,7 +751,7 @@ graph_fingerprint(const NeuralGraphData* graph)
 }
 
 
-//! A device as a number: which one and its driver's version.
+//! A device as a number: which one, its driver's version and its back end.
 uint64
 NeuralRosterData::_DeviceIdentity(const char* id)
 {
@@ -759,6 +760,13 @@ NeuralRosterData::_DeviceIdentity(const char* id)
 	if (device != NULL) {
 		const char* name = device->device.Name();
 		hash = fnv_add(hash, name, strlen(name));
+		// a new back end may be faster or slower: its file counts too
+		struct stat st;
+		if (device->backend != NULL
+			&& stat(device->backend->path.String(), &st) == 0) {
+			hash = fnv_add(hash, &st.st_size, sizeof(st.st_size));
+			hash = fnv_add(hash, &st.st_mtime, sizeof(st.st_mtime));
+		}
 	}
 	BMessage details;
 	if (GetDeviceDetails(id, &details) == B_OK) {
@@ -876,7 +884,8 @@ NeuralRosterData::GetSpeedVerdict(const NeuralGraphData* graph,
 		}
 		if (speed->device != device)
 			continue;
-		*_deviceFaster = speed->device_time < speed->cpu_time;
+		*_deviceFaster = neural_device_wins(speed->device_time,
+			speed->cpu_time);
 		return B_OK;
 	}
 	return B_NAME_NOT_FOUND;
@@ -1245,7 +1254,25 @@ BNeuralProgram::LastDeviceTime() const
 }
 
 
-void BNeuralProgram::_ReservedNeuralProgram1() {}
+status_t
+BNeuralProgram::RunWithChanges(void* const* tensors,
+	const neural_input_change* changes)
+{
+	return Run(tensors);
+}
+
+
+/*!	RunWithChanges() took the place of the first reserved virtual: a back
+	end built before has the old name in its tables, which is this, and
+	runs as before. */
+extern "C" status_t
+_ZN14BNeuralProgram23_ReservedNeuralProgram1Ev(BNeuralProgram* program,
+	void* const* tensors, const neural_input_change* changes)
+{
+	return program->Run(tensors);
+}
+
+
 void BNeuralProgram::_ReservedNeuralProgram2() {}
 void BNeuralProgram::_ReservedNeuralProgram3() {}
 void BNeuralProgram::_ReservedNeuralProgram4() {}

@@ -23,7 +23,7 @@
 
 /*!	How long submitted work may take before the device is given up. A
 	program is a network run once: seconds at worst. */
-static const uint64 kWaitTimeout = 60ull * 1000 * 1000 * 1000;
+static const bigtime_t kWaitTimeout = 60ll * 1000 * 1000;
 
 
 #define SHADER(name) { #name, kShader_##name, sizeof(kShader_##name) }
@@ -38,6 +38,8 @@ static const struct {
 	SHADER(conv_quad),
 	SHADER(conv_tiled),
 	SHADER(conv_window),
+	SHADER(conv_matvec),
+	SHADER(conv_matvec_wide),
 	SHADER(depthwise),
 	SHADER(depthwise_multiplier),
 	SHADER(depthwise_grid),
@@ -52,9 +54,14 @@ static const struct {
 	SHADER(pad),
 	SHADER(resize),
 	SHADER(concat),
+	SHADER(concat_place),
+	SHADER(gather),
 	SHADER(repack),
 	SHADER(transpose),
-	SHADER(matmul)
+	SHADER(matmul),
+	SHADER(matmul_row),
+	SHADER(matmul_row_deep),
+	SHADER(layernorm)
 };
 
 #undef SHADER
@@ -100,6 +107,8 @@ VulkanDevice::VulkanDevice(const VulkanLibrary& library, int32 index)
 	fDevice(VK_NULL_HANDLE),
 	fQueue(VK_NULL_HANDLE),
 	fQueueLock("vulkan neural queue"),
+	fAlive(VK_NULL_HANDLE),
+	fUnified(false),
 	fMemoryBudget(false),
 	fSetLayout(VK_NULL_HANDLE),
 	fPipelineLayout(VK_NULL_HANDLE),
@@ -132,6 +141,8 @@ VulkanDevice::~VulkanDevice()
 		return;
 
 	fFunctions.DeviceWaitIdle(fDevice);
+	if (fAlive != VK_NULL_HANDLE)
+		fFunctions.DestroyFence(fDevice, fAlive, NULL);
 	for (int32 i = 0; i < VULKAN_SHADER_COUNT; i++) {
 		if (fPipelines[i] != VK_NULL_HANDLE)
 			fFunctions.DestroyPipeline(fDevice, fPipelines[i], NULL);
@@ -214,6 +225,31 @@ VulkanDevice::Init()
 #undef LOAD
 
 	fFunctions.GetDeviceQueue(fDevice, fPhysical.queue_family, 0, &fQueue);
+
+	VkFenceCreateInfo fenceInfo;
+	memset(&fenceInfo, 0, sizeof(fenceInfo));
+	fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+	result = fFunctions.CreateFence(fDevice, &fenceInfo, NULL, &fAlive);
+	if (result != VK_SUCCESS) {
+		fAlive = VK_NULL_HANDLE;
+		return Error(result);
+	}
+
+	// The memory of integrated graphics is the CPU's: tensors could be in
+	// memory both reach, and inputs written where the shaders read them
+	// (NEURAL_VULKAN_UNIFIED=1). Not by default: on the M1 the GPU read
+	// what the CPU had written there up to three times as slowly as what
+	// it copied itself (a product of a 6 x 1 x 64 query with keys of
+	// 6 x 64 x 1500 given as input: 130 against 44 us), which costs more
+	// than the copy saves; with inputs that stay the same from run to run
+	// (RunWithChanges()) the device copies little anyway.
+	fUnified = false;
+	const char* unified = getenv("NEURAL_VULKAN_UNIFIED");
+	if (unified != NULL && unified[0] != '\0') {
+		fUnified = strcmp(unified, "0") != 0
+			&& _FindMemoryType(~0u, VULKAN_MEMORY_UNIFIED) >= 0;
+	}
 
 	// one layout for all the shaders: four buffers, a block of constants
 	VkDescriptorSetLayoutBinding bindings[VULKAN_BINDING_COUNT];
@@ -314,10 +350,13 @@ VulkanDevice::GetPipeline(uint32 shader, VkPipeline* _pipeline)
 /*!	The memory type for a buffer: the device's own memory, preferably of
 	a kind the CPU does not see (on a card that is the fast one), or
 	memory the CPU reads and writes without flushing, preferably cached:
-	results are read back from it. */
+	results are read back from it; or (unified) the device's memory that
+	the CPU writes without flushing, preferably uncached. */
 int32
-VulkanDevice::_FindMemoryType(uint32 allowed, bool hostVisible) const
+VulkanDevice::_FindMemoryType(uint32 allowed, uint32 kind) const
 {
+	const VkMemoryPropertyFlags kMapped = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+		| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 	const VkPhysicalDeviceMemoryProperties& memory = fPhysical.memory;
 	int32 best = -1;
 	int32 bestScore = -1;
@@ -328,11 +367,16 @@ VulkanDevice::_FindMemoryType(uint32 allowed, bool hostVisible) const
 
 		VkMemoryPropertyFlags flags = memory.memoryTypes[i].propertyFlags;
 		int32 score;
-		if (hostVisible) {
-			const VkMemoryPropertyFlags kNeeded
-				= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-					| VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-			if ((flags & kNeeded) != kNeeded)
+		if (kind == VULKAN_MEMORY_UNIFIED) {
+			// The CPU only writes there, the device reads: uncached is
+			// better (on the M1, reading what the CPU wrote through a
+			// cached mapping was three times as slow for the GPU).
+			if ((flags & kMapped) != kMapped
+				|| (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0)
+				continue;
+			score = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) == 0 ? 1 : 0;
+		} else if (kind == VULKAN_MEMORY_HOST) {
+			if ((flags & kMapped) != kMapped)
 				continue;
 			score = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0 ? 1 : 0;
 		} else {
@@ -352,8 +396,9 @@ VulkanDevice::_FindMemoryType(uint32 allowed, bool hostVisible) const
 
 status_t
 VulkanDevice::CreateBuffer(uint64 size, VkBufferUsageFlags usage,
-	bool hostVisible, VulkanBuffer& buffer)
+	uint32 kind, VulkanBuffer& buffer)
 {
+	bool mapped = kind != VULKAN_MEMORY_DEVICE;
 	memset(&buffer, 0, sizeof(buffer));
 	if (size == 0)
 		return B_BAD_VALUE;
@@ -378,7 +423,7 @@ VulkanDevice::CreateBuffer(uint64 size, VkBufferUsageFlags usage,
 	fFunctions.GetBufferMemoryRequirements(fDevice, buffer.buffer,
 		&requirements);
 
-	int32 type = _FindMemoryType(requirements.memoryTypeBits, hostVisible);
+	int32 type = _FindMemoryType(requirements.memoryTypeBits, kind);
 	if (type < 0) {
 		DeleteBuffer(buffer);
 		return B_NOT_SUPPORTED;
@@ -398,12 +443,13 @@ VulkanDevice::CreateBuffer(uint64 size, VkBufferUsageFlags usage,
 		return Error(result);
 	}
 	buffer.size = requirements.size;
-	if (!hostVisible)
+	buffer.device_memory = kind != VULKAN_MEMORY_HOST;
+	if (buffer.device_memory)
 		atomic_add64(&fAllocated, buffer.size);
 
 	result = fFunctions.BindBufferMemory(fDevice, buffer.buffer,
 		buffer.memory, 0);
-	if (result == VK_SUCCESS && hostVisible) {
+	if (result == VK_SUCCESS && mapped) {
 		result = fFunctions.MapMemory(fDevice, buffer.memory, 0,
 			VK_WHOLE_SIZE, 0, &buffer.address);
 	}
@@ -425,7 +471,7 @@ VulkanDevice::DeleteBuffer(VulkanBuffer& buffer)
 	if (buffer.memory != VK_NULL_HANDLE) {
 		// unmaps it as well
 		fFunctions.FreeMemory(fDevice, buffer.memory, NULL);
-		if (buffer.address == NULL)
+		if (buffer.device_memory)
 			atomic_add64(&fAllocated, -(int64)buffer.size);
 	}
 	memset(&buffer, 0, sizeof(buffer));
@@ -464,17 +510,46 @@ VulkanDevice::AvailableMemory()
 }
 
 
+/*!	Whether the device still takes work, asked of the driver before every
+	submission: a driver may not survive a submission it refuses (Mesa's
+	honeykrisp asserts, airos-works/haiku#332). A wait on a fence that is
+	signaled for good costs a call into the driver, and fails where the
+	driver knows the work of this device to be lost (apple_agx answers
+	Vulkan's waits so once the GPU or a queue of ours is lost).
+*/
+bool
+VulkanDevice::_CheckAlive()
+{
+	if (IsLost())
+		return false;
+	if (fAlive == VK_NULL_HANDLE
+		|| fFunctions.GetFenceStatus(fDevice, fAlive) == VK_SUCCESS) {
+		return true;
+	}
+	SetLost();
+	return false;
+}
+
+
 status_t
 VulkanDevice::Submit(VkCommandBuffer commands, VkFence fence)
 {
-	if (IsLost())
+	return Submit(&commands, 1, fence);
+}
+
+
+status_t
+VulkanDevice::Submit(const VkCommandBuffer* commands, uint32 count,
+	VkFence fence)
+{
+	if (!_CheckAlive())
 		return B_NEURAL_DEVICE_LOST;
 
 	VkSubmitInfo info;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	info.commandBufferCount = 1;
-	info.pCommandBuffers = &commands;
+	info.commandBufferCount = count;
+	info.pCommandBuffers = commands;
 
 	BAutolock locker(fQueueLock);
 	return Error(fFunctions.QueueSubmit(fQueue, 1, &info, fence));
@@ -482,10 +557,12 @@ VulkanDevice::Submit(VkCommandBuffer commands, VkFence fence)
 
 
 status_t
-VulkanDevice::Wait(VkFence fence)
+VulkanDevice::Wait(VkFence fence, bigtime_t timeout)
 {
+	if (timeout <= 0)
+		timeout = kWaitTimeout;
 	VkResult result = fFunctions.WaitForFences(fDevice, 1, &fence, VK_TRUE,
-		kWaitTimeout);
+		(uint64)timeout * 1000);
 	if (result == VK_SUCCESS)
 		return B_OK;
 

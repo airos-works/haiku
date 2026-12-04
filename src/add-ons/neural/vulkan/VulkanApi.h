@@ -69,11 +69,13 @@
 	_(CmdPushConstants) \
 	_(CmdDispatch) \
 	_(CmdCopyBuffer) \
+	_(CmdFillBuffer) \
 	_(CmdPipelineBarrier) \
 	_(CreateFence) \
 	_(DestroyFence) \
 	_(ResetFences) \
 	_(WaitForFences) \
+	_(GetFenceStatus) \
 	_(QueueSubmit)
 
 

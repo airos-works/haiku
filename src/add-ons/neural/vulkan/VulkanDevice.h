@@ -19,6 +19,8 @@ enum vulkan_shader {
 	VULKAN_SHADER_CONV_QUAD,
 	VULKAN_SHADER_CONV_TILED,
 	VULKAN_SHADER_CONV_WINDOW,
+	VULKAN_SHADER_CONV_MATVEC,
+	VULKAN_SHADER_CONV_MATVEC_WIDE,
 	VULKAN_SHADER_DEPTHWISE,
 	VULKAN_SHADER_DEPTHWISE_MULTIPLIER,
 	VULKAN_SHADER_DEPTHWISE_GRID,
@@ -33,9 +35,14 @@ enum vulkan_shader {
 	VULKAN_SHADER_PAD,
 	VULKAN_SHADER_RESIZE,
 	VULKAN_SHADER_CONCAT,
+	VULKAN_SHADER_CONCAT_PLACE,
+	VULKAN_SHADER_GATHER,
 	VULKAN_SHADER_REPACK,
 	VULKAN_SHADER_TRANSPOSE,
 	VULKAN_SHADER_MATMUL,
+	VULKAN_SHADER_MATMUL_ROW,
+	VULKAN_SHADER_MATMUL_ROW_DEEP,
+	VULKAN_SHADER_LAYERNORM,
 
 	VULKAN_SHADER_COUNT
 };
@@ -65,12 +72,26 @@ struct VulkanLimits {
 };
 
 
+/*!	Kinds of memory for a buffer: the device's own (on a card, the fast
+	memory the CPU does not see), memory of the CPU's the device reads
+	and writes (mapped), or, on a device that shares the memory of the
+	CPU (integrated graphics), the device's memory mapped for the CPU too:
+	inputs written there need no copy by the device. */
+enum {
+	VULKAN_MEMORY_DEVICE = 0,
+	VULKAN_MEMORY_HOST = 1,
+	VULKAN_MEMORY_UNIFIED = 2
+};
+
+
 struct VulkanBuffer {
 	VkBuffer			buffer;
 	VkDeviceMemory		memory;
 	uint64				size;
 	//! for memory the CPU reaches
 	void*				address;
+	//! counted as the device's memory (UsedMemory())
+	bool				device_memory;
 };
 
 
@@ -103,11 +124,15 @@ public:
 			status_t			GetPipeline(uint32 shader,
 									VkPipeline* _pipeline);
 
-	/*!	A buffer with memory of its own: the device's, or (\a hostVisible)
-		memory that stays mapped at \c address. */
+	/*!	A buffer with memory of its own of a kind of VULKAN_MEMORY_*;
+		memory the CPU reaches stays mapped at \c address. */
 			status_t			CreateBuffer(uint64 size,
 									VkBufferUsageFlags usage,
-									bool hostVisible, VulkanBuffer& buffer);
+									uint32 kind, VulkanBuffer& buffer);
+	/*!	Whether programs write their inputs straight into the device's
+		memory (VULKAN_MEMORY_UNIFIED), which NEURAL_VULKAN_UNIFIED=1 asks
+		for where the device has memory the CPU reaches. */
+			bool				IsUnified() const { return fUnified; }
 			void				DeleteBuffer(VulkanBuffer& buffer);
 
 	//! Bytes of the device's memory that programs may still take.
@@ -116,11 +141,17 @@ public:
 			uint64				UsedMemory()
 									{ return atomic_get64(&fAllocated); }
 
+	/*!	Submits command buffers, in their order. Nothing is submitted to a
+		device that has been lost (see _CheckAlive()). */
 			status_t			Submit(VkCommandBuffer commands,
 									VkFence fence);
-	/*!	Waits for submitted work. B_NEURAL_DEVICE_LOST when it does not
-		end, and the device is not used any more then. */
-			status_t			Wait(VkFence fence);
+			status_t			Submit(const VkCommandBuffer* commands,
+									uint32 count, VkFence fence);
+	/*!	Waits for submitted work, at most \a timeout microseconds (0: what
+		a whole network may take). B_NEURAL_DEVICE_LOST when it does not
+		end or the driver says that it failed; the device is not used any
+		more then. */
+			status_t			Wait(VkFence fence, bigtime_t timeout = 0);
 
 			bool				IsLost() const
 									{ return atomic_get(
@@ -139,10 +170,11 @@ public:
 			void				SaveTunedChoices();
 
 private:
+			bool				_CheckAlive();
 			void				_LoadTunedChoices();
 
 			int32				_FindMemoryType(uint32 allowed,
-									bool hostVisible) const;
+									uint32 kind) const;
 
 			const VulkanLibrary& fLibrary;
 			VulkanPhysicalDevice fPhysical;
@@ -152,6 +184,9 @@ private:
 			VulkanDeviceFunctions fFunctions;
 			VkQueue				fQueue;
 			BLocker				fQueueLock;
+			//! signaled for good: asked about before each submission
+			VkFence				fAlive;
+			bool				fUnified;
 			bool				fMemoryBudget;
 
 			VkDescriptorSetLayout fSetLayout;

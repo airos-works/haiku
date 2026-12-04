@@ -15,6 +15,13 @@
 	of columns, reading 16 of the depth at a time into shared memory.
 	Workgroups along z are the matrices; a batch of one matrix in A or B
 	is used for all of them.
+
+	ROW: for an A of one row (or a few, a workgroup along x each), where
+	the tiles would be mostly empty: a workgroup makes COLUMNS groups of
+	columns (8, or 2 for a deep product with few columns: more workgroups
+	then), its invocations in 64 / COLUMNS rows of COLUMNS, each row of
+	them taking every so manieth of the depth (neighbours read a row of B
+	one after the other), adding up in shared memory.
 */
 
 #include "common.glsl"
@@ -40,12 +47,67 @@ layout(std430, binding = 0) writeonly buffer Output { vec4 data[]; } o;
 layout(std430, binding = 1) readonly buffer InputA { vec4 data[]; } a;
 layout(std430, binding = 2) readonly buffer InputB { vec4 data[]; } b;
 
+#ifdef ROW
+#ifndef COLUMNS
+#define COLUMNS 8u
+#endif
+#define PARTS (64u / COLUMNS)
+shared vec4 partial[64];
+#else
 shared vec4 tileA[TILE_M * TILE_K];
 shared vec4 tileB[TILE_K * 4u * TILE_N];
+#endif
 
 void
 main()
 {
+#ifdef ROW
+	uint local = gl_LocalInvocationID.x;
+	uint column = local % COLUMNS;
+	uint part = local / COLUMNS;
+	uint m = gl_WorkGroupID.x;
+	uint n = gl_WorkGroupID.y * COLUMNS + column;
+	uint matrix = gl_WorkGroupID.z;
+	uint rowA = matrix * p.strideA + m * p.depthGroups;
+	uint baseB = matrix * p.strideB;
+
+	// four of the depth at a time: the lanes of A by constant indices
+	// (a vector indexed by a variable may go through scratch memory)
+	vec4 sum = vec4(0.0);
+	if (n < p.columnGroups) {
+		uint whole = p.depth >> 2u;
+		for (uint g = part; g < whole; g += PARTS) {
+			vec4 x = a.data[rowA + g];
+			uint row = baseB + g * 4u * p.columnGroups + n;
+			sum += x.x * b.data[row];
+			sum += x.y * b.data[row + p.columnGroups];
+			sum += x.z * b.data[row + 2u * p.columnGroups];
+			sum += x.w * b.data[row + 3u * p.columnGroups];
+		}
+		// the rest of the depth, in the last group of A
+		if (part == 0u) {
+			vec4 x = a.data[rowA + whole];
+			uint row = baseB + whole * 4u * p.columnGroups + n;
+			uint left = p.depth & 3u;
+			if (left > 0u)
+				sum += x.x * b.data[row];
+			if (left > 1u)
+				sum += x.y * b.data[row + p.columnGroups];
+			if (left > 2u)
+				sum += x.z * b.data[row + 2u * p.columnGroups];
+		}
+	}
+	partial[local] = sum;
+	barrier();
+	for (uint step = PARTS / 2u; step > 0u; step >>= 1u) {
+		if (part < step)
+			partial[local] += partial[local + step * COLUMNS];
+		barrier();
+	}
+	if (part == 0u && n < p.columnGroups && m < p.rows) {
+		o.data[(matrix * p.rows + m) * p.columnGroups + n] = partial[local];
+	}
+#else
 	uint local = gl_LocalInvocationID.x;
 	uint tm = local & 15u;
 	uint tn = local >> 4u;
@@ -106,4 +168,5 @@ main()
 				o.data[baseC + m * p.columnGroups + n] = sum[i][j];
 		}
 	}
+#endif
 }

@@ -22,6 +22,13 @@
 	and input groups counted through as one depth (the order the weights
 	are in), the input gathered from under the window.
 
+	MATVEC: FULLY_CONNECTED of a single row (or a few, one a workgroup
+	along z), a matrix times a vector: all memory, every weight read once.
+	LANES invocations make a group of four outputs together, each taking
+	every LANES-th group of inputs (neighbours read neighbouring weights),
+	and add up in shared memory. LANES 8 suits layers with many outputs,
+	32 those with few.
+
 	Which of the last two is faster for a layer depends on its size and
 	on the device, in ways that are hard to tell beforehand: a program
 	tries both (see VulkanProgram::_Tune()).
@@ -57,6 +64,15 @@ layout(std430, binding = 1) readonly buffer Input { vec4 data[]; } a;
 layout(std430, binding = 2) readonly buffer Weights { mat4 data[]; } w;
 layout(std430, binding = 3) readonly buffer Bias { vec4 data[]; } b;
 
+#ifdef MATVEC
+#ifndef LANES
+#define LANES 8u
+#endif
+#define UNITS (64u / LANES)
+
+shared vec4 partial[64];
+#endif
+
 #ifdef TILED
 #define TILE_M 64u
 #define TILE_N 8u
@@ -69,7 +85,31 @@ shared mat4 tileW[TILE_N * TILE_K];
 void
 main()
 {
-#ifdef TILED
+#if defined(MATVEC)
+	uint local = gl_LocalInvocationID.x;
+	uint lane = local % LANES;
+	uint unit = gl_WorkGroupID.x * UNITS + local / LANES;
+	uint row = gl_WorkGroupID.z;
+
+	vec4 sum = vec4(0.0);
+	if (unit < p.outGroups) {
+		uint weight = unit * p.inGroups;
+		uint source = row * p.inGroups;
+		for (uint i = lane; i < p.inGroups; i += LANES)
+			sum += w.data[weight + i] * a.data[source + i];
+	}
+	partial[local] = sum;
+	barrier();
+	for (uint step = LANES / 2u; step > 0u; step >>= 1u) {
+		if (lane < step)
+			partial[local] += partial[local + step];
+		barrier();
+	}
+	if (lane == 0u && unit < p.outGroups) {
+		o.data[row * p.outGroups + unit]
+			= clamp(partial[local] + b.data[unit], p.minimum, p.maximum);
+	}
+#elif defined(TILED)
 	// invocation: four positions (16 of them across) by two groups of
 	// output channels (4 down)
 	uint local = gl_LocalInvocationID.x;

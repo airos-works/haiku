@@ -56,6 +56,8 @@ static BNeuralDevice sDevice;
 static bool sVerbose;
 static const char* sFilter;
 static uint32 sRandom = 0x2545f491;
+//! whole numbers an input of indices is filled with are below this
+static int32 sIndexLimit = 1;
 static int32 sPassed;
 static int32 sFailed;
 
@@ -236,9 +238,17 @@ check(const char* name, BNeuralModelBuilder& builder, float inputScale = 1)
 
 	for (int32 i = 0; i < session.CountInputs(); i++) {
 		BTensor* input = session.InputAt(i);
-		float* values = (float*)input->Data();
-		for (int64 j = 0; j < input->CountElements(); j++)
-			values[j] = random_float() * inputScale;
+		if (input->Type() == B_NEURAL_INT32) {
+			int32* values = (int32*)input->Data();
+			for (int64 j = 0; j < input->CountElements(); j++) {
+				values[j] = (int32)((random_float() + 1) * sIndexLimit / 2)
+					% sIndexLimit;
+			}
+		} else {
+			float* values = (float*)input->Data();
+			for (int64 j = 0; j < input->CountElements(); j++)
+				values[j] = random_float() * inputScale;
+		}
 		reference.InputAt(i)->CopyFrom(*input);
 	}
 
@@ -484,6 +494,17 @@ test_fully_connected()
 		B_NEURAL_ACTIVATION_NONE);
 	check_fully_connected("fully connected 6->1", Shape(4, 6), Shape(4, 1),
 		6, false, true, B_NEURAL_ACTIVATION_NONE);
+	// vectors, as in a decoder's step (conv.comp MATVEC)
+	check_fully_connected("fully connected vector 384->1537", Shape(1, 384),
+		Shape(1, 1537), 384, false, true, B_NEURAL_ACTIVATION_NONE);
+	check_fully_connected("fully connected vector 1536->384 relu",
+		Shape(1, 1536), Shape(1, 384), 1536, false, true,
+		B_NEURAL_ACTIVATION_RELU);
+	check_fully_connected("fully connected 2 vectors 70->9",
+		Shape(2, 70), Shape(2, 9), 70, false, false,
+		B_NEURAL_ACTIVATION_NONE);
+	check_fully_connected("fully connected vector 5->3", Shape(1, 5),
+		Shape(1, 3), 5, false, true, B_NEURAL_ACTIVATION_NONE);
 }
 
 
@@ -908,10 +929,23 @@ test_transformers()
 			sizeof(reduce)));
 		check("mean of 7 channels, rank 3", network, 2);
 	}
-	{
-		// layer normalization as converters write it
-		Shape shape(15, 24);
-		Shape one(15, 1);
+	static const struct {
+		const char*	name;
+		int32		rows;
+		int32		channels;
+		bool		meanOut;
+	} kNorms[] = {
+		{ "layer normalization", 15, 24, false },
+		{ "layer normalization of a vector", 1, 384, false },
+		{ "layer normalization, odd channels", 3, 13, false },
+		{ "layer normalization, wide", 2, 1531, false },
+		{ "layer normalization with its mean out", 4, 24, true }
+	};
+	for (size_t i = 0; i < sizeof(kNorms) / sizeof(kNorms[0]); i++) {
+		// layer normalization as converters write it (one step on the
+		// device, unless something in between is needed outside)
+		Shape shape(kNorms[i].rows, kNorms[i].channels);
+		Shape one(kNorms[i].rows, 1);
 		Network network;
 		int32 x = network.Input(shape);
 		int32 axes = network.Integers(Shape(1), kLast);
@@ -932,10 +966,14 @@ test_transformers()
 		int32 normal = network.Operator(B_NEURAL_OP_MUL, shape, centered,
 			scale, -2, &binary, sizeof(binary));
 		int32 gained = network.Operator(B_NEURAL_OP_MUL, shape, normal,
-			network.Constant(Shape(24)), -2, &binary, sizeof(binary));
+			network.Constant(Shape(kNorms[i].channels)), -2, &binary,
+			sizeof(binary));
 		network.Output(network.Operator(B_NEURAL_OP_ADD, shape, gained,
-			network.Constant(Shape(24)), -2, &binary, sizeof(binary)));
-		check("layer normalization", network, 3);
+			network.Constant(Shape(kNorms[i].channels)), -2, &binary,
+			sizeof(binary)));
+		if (kNorms[i].meanOut)
+			network.Output(mean);
+		check(kNorms[i].name, network, 3);
 	}
 
 	static const struct {
@@ -983,6 +1021,12 @@ test_transformers()
 			Shape(3, 8, 4) },
 		{ "batch matmul a row", Shape(6, 1, 64), Shape(6, 64, 30),
 			Shape(6, 1, 30) },
+		{ "batch matmul a row, keys", Shape(6, 1, 64), Shape(6, 64, 448),
+			Shape(6, 1, 448) },
+		{ "batch matmul a row, values", Shape(6, 1, 1500),
+			Shape(6, 1500, 64), Shape(6, 1, 64) },
+		{ "batch matmul three rows", Shape(2, 3, 13), Shape(2, 13, 7),
+			Shape(2, 3, 7) },
 		{ "batch matmul matrices", Shape(20, 24), Shape(24, 17),
 			Shape(20, 17) }
 	};
@@ -1222,6 +1266,226 @@ test_networks()
 	its CPU kernels cannot run, a convolution whose output has the wrong
 	size for one: those never get as far as a back end.) */
 static void
+check_gather(const char* name, const Shape& table, const Shape& indices,
+	const Shape& output, int32 axis, bool constantIndices)
+{
+	neural_gather_params params;
+	params.axis = axis;
+	params.batch_dimensions = 0;
+	Network network;
+	int32 values = network.Input(table);
+	int32 at;
+	if (constantIndices) {
+		int32 picks[64];
+		for (int32 i = 0; i < indices.Count() && i < 64; i++)
+			picks[i] = (i * 7 + 3) % table.dimensions[axis];
+		at = network.Integers(indices, picks);
+	} else {
+		at = network.builder.AddInput(indices.Info(B_NEURAL_INT32));
+	}
+	network.Output(network.Operator(B_NEURAL_OP_GATHER, output, values, at,
+		-2, &params, sizeof(params)));
+	sIndexLimit = table.dimensions[axis];
+	check(name, network);
+	sIndexLimit = 1;
+}
+
+
+static void
+check_slice(const char* name, const Shape& input, const Shape& output,
+	const int32* begin, const int32* end, const int32* strides,
+	int32 beginMask = 0, int32 endMask = 0, int32 shrinkMask = 0)
+{
+	neural_strided_slice_params params;
+	memset(&params, 0, sizeof(params));
+	params.begin_mask = beginMask;
+	params.end_mask = endMask;
+	params.shrink_axis_mask = shrinkMask;
+	Network network;
+	int32 in = network.Input(input);
+	int32 inputs[4] = { in, network.Integers(Shape(input.rank), begin),
+		network.Integers(Shape(input.rank), end),
+		network.Integers(Shape(input.rank), strides) };
+	network.Output(network.builder.AddOperator(B_NEURAL_OP_STRIDED_SLICE,
+		inputs, 4, output.Info(), &params, sizeof(params)));
+	check(name, network);
+}
+
+
+//! GATHER, STRIDED_SLICE and concatenations along any dimension.
+static void
+test_selections()
+{
+	check_gather("gather a word", Shape(50, 12), Shape(1), Shape(1, 12), 0,
+		false);
+	check_gather("gather words", Shape(40, 7), Shape(2, 3), Shape(2, 3, 7),
+		0, false);
+	check_gather("gather rows of a picture", Shape(2, 9, 5, 6), Shape(4),
+		Shape(2, 4, 5, 6), 1, true);
+	check_gather("gather a mask row", Shape(448, 448), Shape(1),
+		Shape(1, 448), 0, false);
+
+	{
+		static const int32 kBegin[] = { 0, 0, 0 };
+		static const int32 kEnd[] = { 6, 1, 448 };
+		static const int32 kOnes[] = { 1, 1, 1 };
+		check_slice("slice before", Shape(6, 1, 449), Shape(6, 1, 448),
+			kBegin, kEnd, kOnes);
+		static const int32 kOwnBegin[] = { 0, 0, 448 };
+		static const int32 kOwnEnd[] = { 6, 1, 449 };
+		check_slice("slice own", Shape(6, 1, 449), Shape(6, 1, 1),
+			kOwnBegin, kOwnEnd, kOnes);
+	}
+	{
+		static const int32 kBegin[] = { 1, 0, 2, 1 };
+		static const int32 kEnd[] = { 2, 5, 9, 7 };
+		static const int32 kStrides[] = { 1, 2, 3, 2 };
+		check_slice("slice strided 4", Shape(3, 5, 9, 7), Shape(1, 3, 3, 3),
+			kBegin, kEnd, kStrides);
+	}
+	{
+		static const int32 kBegin[] = { -1, 0 };
+		static const int32 kEnd[] = { 0, 0 };
+		static const int32 kStrides[] = { -1, 1 };
+		check_slice("slice backwards", Shape(6, 10), Shape(6, 10), kBegin,
+			kEnd, kStrides, 0, 3);
+	}
+	{
+		static const int32 kBegin[] = { 2, 0, 1 };
+		static const int32 kEnd[] = { 3, 4, 5 };
+		static const int32 kOnes[] = { 1, 1, 1 };
+		check_slice("slice shrinking", Shape(4, 4, 6), Shape(4, 4), kBegin,
+			kEnd, kOnes, 0, 0, 1);
+	}
+
+	{
+		neural_concat_params params;
+		params.axis = 0;
+		params.activation = B_NEURAL_ACTIVATION_NONE;
+		Network network;
+		int32 inputs[3];
+		inputs[0] = network.Input(Shape(2, 5, 7));
+		inputs[1] = network.Constant(Shape(1, 5, 7));
+		inputs[2] = network.Input(Shape(3, 5, 7));
+		network.Output(network.builder.AddOperator(
+			B_NEURAL_OP_CONCATENATION, inputs, 3, Shape(6, 5, 7).Info(),
+			&params, sizeof(params)));
+		check("concatenation along the first", network);
+	}
+	{
+		neural_concat_params params;
+		params.axis = -2;
+		params.activation = B_NEURAL_ACTIVATION_NONE;
+		Network network;
+		int32 inputs[2];
+		inputs[0] = network.Input(Shape(6, 1, 64));
+		inputs[1] = network.Input(Shape(6, 3, 64));
+		network.Output(network.builder.AddOperator(
+			B_NEURAL_OP_CONCATENATION, inputs, 2, Shape(6, 4, 64).Info(),
+			&params, sizeof(params)));
+		check("concatenation of positions", network);
+	}
+}
+
+
+/*!	Inputs a session is told are unchanged, or changed in part, between
+	runs: the device keeps them, and the results must still be the CPU's.
+*/
+static void
+check_kept(const char* name, const Shape& shape)
+{
+	if (!wanted(name))
+		return;
+
+	neural_binary_params params;
+	params.activation = B_NEURAL_ACTIVATION_NONE;
+	Network network;
+	int32 a = network.Input(shape);
+	int32 b = network.Input(shape);
+	int32 sum = network.Operator(B_NEURAL_OP_ADD, shape, a, b, -2, &params,
+		sizeof(params));
+	network.Output(network.Operator(B_NEURAL_OP_MUL, shape, sum, a, -2,
+		&params, sizeof(params)));
+
+	BNeuralModel model;
+	BNeuralDevice cpu;
+	if (network.builder.Build(&model) != B_OK
+		|| BNeuralRoster::Default()->FindDevice("cpu", &cpu) != B_OK) {
+		report(name, false, "no model");
+		return;
+	}
+	BNeuralSession reference(model, cpu);
+	BNeuralSession session(model, sDevice, B_NEURAL_NO_FALLBACK);
+	if (session.InitCheck() != B_OK || reference.InitCheck() != B_OK) {
+		report(name, false, "no session: %s", strerror(session.InitCheck()));
+		return;
+	}
+
+	int32 rows = shape.dimensions[0];
+	int32 rowSize = shape.Count() / rows * sizeof(float);
+	float largest = 0;
+	for (int32 run = 0; run < 6; run++) {
+		for (int32 i = 0; i < 2; i++) {
+			BTensor* input = session.InputAt(i);
+			float* values = (float*)input->Data();
+			int32 count = input->CountElements();
+			switch (run) {
+				case 0:
+				case 5:
+					// all of it, said or not
+					for (int32 j = 0; j < count; j++)
+						values[j] = random_float();
+					break;
+				case 1:
+				case 3:
+					// nothing
+					session.SetInputUnchanged(i);
+					break;
+				case 2:
+				case 4:
+				{
+					// every third row of the second one; the first one
+					// not at all
+					if (i == 0) {
+						session.SetInputUnchanged(0);
+						break;
+					}
+					int32 perRow = count / rows;
+					int32 changed = 0;
+					for (int32 r = 1; r < rows; r += 3, changed++) {
+						for (int32 j = 0; j < perRow; j++)
+							values[r * perRow + j] = random_float();
+					}
+					if (changed > 0) {
+						session.SetInputChanged(1, rowSize, rowSize,
+							3 * rowSize, changed);
+					}
+					break;
+				}
+			}
+			reference.InputAt(i)->CopyFrom(*input);
+		}
+		if (session.Run() != B_OK || reference.Run() != B_OK) {
+			report(name, false, "run %" B_PRId32 " failed", run);
+			return;
+		}
+		largest = fmaxf(largest, difference(*session.OutputAt(0),
+			*reference.OutputAt(0)));
+	}
+	report(name, largest <= kTolerance, "difference %g", largest);
+}
+
+
+static void
+test_kept_inputs()
+{
+	check_kept("kept inputs", Shape(16, 32));
+	check_kept("kept inputs, odd channels", Shape(10, 7));
+	check_kept("kept inputs, many rows", Shape(100, 8));
+}
+
+
+static void
 test_refused()
 {
 	neural_conv_params conv;
@@ -1259,7 +1523,7 @@ test_refused()
 		inputs[1] = network.Input(Shape(1, 2, 4, 4));
 		network.Output(network.builder.AddOperator(B_NEURAL_OP_CONCATENATION,
 			inputs, 2, Shape(1, 6, 4, 4).Info(), &params, sizeof(params)));
-		check_refused("refused: concatenation along the height", network);
+		check("concatenation along the height", network);
 	}
 	{
 		neural_reduce_params params;
@@ -1620,7 +1884,9 @@ main(int argc, char** argv)
 	test_transformers();
 	test_pads();
 	test_resizes();
+	test_selections();
 	test_networks();
+	test_kept_inputs();
 	test_refused();
 
 	printf("%" B_PRId32 " passed, %" B_PRId32 " failed\n", sPassed, sFailed);

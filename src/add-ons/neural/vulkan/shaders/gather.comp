@@ -1,0 +1,62 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+/*
+ * Copyright 2026, air/OS contributors.
+ * Distributed under the terms of the MIT License.
+ */
+
+/*	GATHER along a dimension before the last: whole positions of the
+	table, picked by the indices, the way a network looks up the vector of
+	a word or of a position. An invocation copies one vec4.
+
+	The indices are 32 bit integers, brought in as the bits of floats. One
+	out of range is taken as the nearest that is not (the CPU fails the
+	run instead): nothing is read outside the table.
+*/
+
+#include "common.glsl"
+
+layout(push_constant) uniform Params {
+	//! positions of the output * groups
+	uint	total;
+	uint	rowSize;
+	//! vec4 per position, of the table and the output
+	uint	groups;
+	//! positions of the table that one index picks (after the axis)
+	uint	inner;
+	//! what there is to pick from along the axis
+	uint	axisSize;
+	uint	indexCount;
+	//! the last dimension of the indices, and their vec4 per position
+	uint	indexChannels;
+	uint	indexGroups;
+} p;
+
+layout(std430, binding = 0) writeonly buffer Output { vec4 data[]; } o;
+layout(std430, binding = 1) readonly buffer Table { vec4 data[]; } a;
+layout(std430, binding = 2) readonly buffer Indices { vec4 data[]; } b;
+
+void
+main()
+{
+	uint index = INVOCATION(p.rowSize);
+	if (index >= p.total)
+		return;
+
+	uint position = index / p.groups;
+	uint group = index - position * p.groups;
+	uint slice = position / p.inner;
+	uint rest = position - slice * p.inner;
+	uint outer = slice / p.indexCount;
+	uint k = slice - outer * p.indexCount;
+
+	uint indexPosition = k / p.indexChannels;
+	uint indexChannel = k - indexPosition * p.indexChannels;
+	int at = floatBitsToInt(b.data[indexPosition * p.indexGroups
+		+ (indexChannel >> 2u)][indexChannel & 3u]);
+	at = clamp(at, 0, int(p.axisSize) - 1);
+
+	o.data[index] = a.data[((outer * p.axisSize + uint(at)) * p.inner + rest)
+		* p.groups + group];
+}

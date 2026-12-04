@@ -175,6 +175,8 @@ struct PlanStep {
 //! A tensor that is copied in before or out after the steps.
 struct PlanTransfer {
 	int32				tensor;
+	//! which of the partition's inputs or outputs it is
+	int32				index;
 	int32				value;
 	//! where it is in the memory the CPU shares with the device
 	uint64				offset;
@@ -253,22 +255,31 @@ private:
 			status_t			_Reshape(const neural_graph_operator& op);
 			status_t			_Concatenation(
 									const neural_graph_operator& op);
+			status_t			_ConcatenationPlace(
+									const neural_graph_operator& op,
+									int32 axis);
 			status_t			_Mean(const neural_graph_operator& op);
 			status_t			_Pad(const neural_graph_operator& op);
 			status_t			_Resize(const neural_graph_operator& op);
 			status_t			_Transpose(const neural_graph_operator& op);
 			status_t			_BatchMatMul(
 									const neural_graph_operator& op);
+			status_t			_Gather(const neural_graph_operator& op);
+			status_t			_LayerNorm(int32 index);
+			status_t			_StridedSlice(
+									const neural_graph_operator& op);
 
 			const neural_graph_tensor* _Tensor(int32 index) const;
 			const neural_graph_tensor* _FloatTensor(int32 index) const;
+			const neural_graph_tensor* _IndexTensor(int32 index) const;
 			const neural_graph_tensor* _Picture(int32 index) const;
 			bool				_ReadIntegers(int32 index, int32 count,
 									int64* values) const;
 
 			status_t			_NewValue(uint32 positions,
 									uint32 channels, int32* _value);
-			status_t			_InputValue(int32 tensor, int32* _value);
+			status_t			_InputValue(int32 tensor, int32* _value,
+									bool indices = false);
 			status_t			_OutputValue(int32 tensor, int32* _value);
 			status_t			_View(int32 value, uint32 positions,
 									uint32 channels, int32* _view);
@@ -281,6 +292,8 @@ private:
 			status_t			_AddVariant(uint32 shader, uint32 total);
 			status_t			_AddGridVariant(uint32 shader, uint32 width,
 									uint32 height, uint32 depth);
+			void				_AddRowsVariant(uint32 shader, uint32 x,
+									uint32 y, uint32 z);
 			status_t			_AddTiledVariant(uint32 positions,
 									uint32 outGroups,
 									uint32 shader = VULKAN_SHADER_CONV_TILED);
@@ -296,6 +309,8 @@ private:
 
 			//! per tensor of the graph: its value, or -1
 			int32*				fTensorValues;
+			//! per operator: done by the step of one before it
+			bool*				fAbsorbed;
 
 			PlanList<PlanValue>	fValues;
 			PlanList<PlanConstant> fConstants;

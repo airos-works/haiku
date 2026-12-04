@@ -1,0 +1,83 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+/*
+ * Copyright 2026, air/OS contributors.
+ * Distributed under the terms of the MIT License.
+ */
+
+/*	A layer normalization over the channels, which a converter writes as
+	nine operators (MEAN, SUB, SQUARED_DIFFERENCE, MEAN, ADD, RSQRT, MUL,
+	MUL, ADD): (x - mean) / sqrt(variance + epsilon) * weight + bias, in
+	one step (VulkanPlan::_LayerNorm()). A workgroup does one position (a
+	workgroup along x each, rows of them along y), its invocations taking
+	every 64th group of channels and adding up in shared memory.
+*/
+
+#include "common.glsl"
+
+layout(push_constant) uniform Params {
+	//! positions
+	uint	total;
+	uint	rowSize;
+	uint	groups;
+	uint	channels;
+	float	epsilon;
+} p;
+
+layout(std430, binding = 0) writeonly buffer Output { vec4 data[]; } o;
+layout(std430, binding = 1) readonly buffer Input { vec4 data[]; } a;
+layout(std430, binding = 2) readonly buffer Weights { vec4 data[]; } w;
+layout(std430, binding = 3) readonly buffer Bias { vec4 data[]; } b;
+
+shared float partial[LOCAL_SIZE];
+
+
+float
+reduce(float value)
+{
+	uint local = gl_LocalInvocationID.x;
+	partial[local] = value;
+	barrier();
+	for (uint step = LOCAL_SIZE / 2u; step > 0u; step >>= 1u) {
+		if (local < step)
+			partial[local] += partial[local + step];
+		barrier();
+	}
+	float result = partial[0];
+	barrier();
+	return result;
+}
+
+
+void
+main()
+{
+	uint index = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+	if (index >= p.total)
+		return;
+	uint local = gl_LocalInvocationID.x;
+	uint base = index * p.groups;
+
+	// the lanes past the last channel are zero
+	vec4 sums = vec4(0.0);
+	for (uint i = local; i < p.groups; i += LOCAL_SIZE)
+		sums += a.data[base + i];
+	float mean = reduce(sums.x + sums.y + sums.z + sums.w)
+		/ float(p.channels);
+
+	vec4 squares = vec4(0.0);
+	for (uint i = local; i < p.groups; i += LOCAL_SIZE) {
+		vec4 centered = mask_lanes(a.data[base + i] - mean, i, p.channels);
+		squares += centered * centered;
+	}
+	float variance = reduce(squares.x + squares.y + squares.z + squares.w)
+		/ float(p.channels);
+	// not inversesqrt(): as unary.comp's RSQRT
+	float scale = 1.0 / sqrt(variance + p.epsilon);
+
+	for (uint i = local; i < p.groups; i += LOCAL_SIZE) {
+		o.data[base + i] = mask_lanes((a.data[base + i] - mean) * scale
+			* w.data[i] + b.data[i], i, p.channels);
+	}
+}
