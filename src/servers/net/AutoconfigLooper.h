@@ -16,6 +16,8 @@
 
 class AutoconfigClient;
 class BMessageRunner;
+class DHCPv6Client;
+class SLAACClient;
 
 static const uint32 kMsgLeftNetwork = 'lfnw';
 	// to the looper of a wireless device that was told to leave its network:
@@ -29,7 +31,9 @@ static const uint32 kMsgInterfaceConfigured = 'ifcf';
 class AutoconfigLooper : public BLooper {
 public:
 								AutoconfigLooper(BMessenger target,
-									const char* device);
+									const char* device,
+									bool autoIPv4 = true,
+									bool autoIPv6 = true);
 	virtual						~AutoconfigLooper();
 
 	virtual	void				MessageReceived(BMessage* message);
@@ -38,7 +42,10 @@ public:
 
 private:
 			void				_RemoveClient();
+			void				_RemoveSLAAC();
+			void				_RemoveDHCPv6();
 			void				_ConfigureIPv4();
+			void				_ConfigureIPv6();
 			void				_ConfigureIPv4Failed();
 			void				_ReadyToRun();
 			void				_NetworkMonitorNotification(BMessage* message);
@@ -52,6 +59,8 @@ private:
 			BString				fDevice;
 			AutoconfigClient*	fCurrentClient;
 			BMessageRunner*		fCheckRunner;
+			SLAACClient*		fSLAACClient;
+			DHCPv6Client*		fDHCPv6Client;
 			int32				fLastMediaStatus;
 			bool				fJoiningNetwork;
 			bigtime_t			fJoinStarted;
@@ -70,6 +79,8 @@ private:
 			int32				fRestarts;
 				// restarts of a wireless interface since it last had a
 				// lease
+			bool				fAutoIPv4;
+			bool				fAutoIPv6;
 };
 
 #endif	// AUTOCONFIG_LOOPER_H

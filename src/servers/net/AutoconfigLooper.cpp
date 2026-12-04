@@ -30,7 +30,9 @@
 #include <syscalls.h>
 
 #include "DHCPClient.h"
+#include "DHCPv6Client.h"
 #include "NetServer.h"
+#include "SLAACClient.h"
 
 
 static const uint32 kMsgReadyToRun = 'rdyr';
@@ -61,12 +63,15 @@ static const bigtime_t kMaxAutoJoinTimeout = 300000000LL;
 static const bigtime_t kUserJoinTimeout = 120000000LL;
 
 
-AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device)
+AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
+	bool autoIPv4, bool autoIPv6)
 	: BLooper(device),
 	fTarget(target),
 	fDevice(device),
 	fCurrentClient(NULL),
 	fCheckRunner(NULL),
+	fSLAACClient(NULL),
+	fDHCPv6Client(NULL),
 	fLastMediaStatus(0),
 	fJoiningNetwork(false),
 	fJoinStarted(0),
@@ -77,7 +82,9 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device)
 	fHadLink(false),
 	fLastLinkCheck(0),
 	fSuspendGeneration(0),
-	fRestarts(0)
+	fRestarts(0),
+	fAutoIPv4(autoIPv4),
+	fAutoIPv6(autoIPv6)
 {
 	BMessage ready(kMsgReadyToRun);
 	PostMessage(&ready);
@@ -88,6 +95,8 @@ AutoconfigLooper::~AutoconfigLooper()
 {
 	delete fCheckRunner;
 	_RemoveClient();
+	_RemoveSLAAC();
+	_RemoveDHCPv6();
 }
 
 
@@ -99,6 +108,45 @@ AutoconfigLooper::_RemoveClient()
 
 	delete fCurrentClient;
 	fCurrentClient = NULL;
+}
+
+
+void
+AutoconfigLooper::_RemoveSLAAC()
+{
+	if (fSLAACClient == NULL)
+		return;
+
+	delete fSLAACClient;
+	fSLAACClient = NULL;
+}
+
+
+void
+AutoconfigLooper::_RemoveDHCPv6()
+{
+	if (fDHCPv6Client == NULL)
+		return;
+
+	delete fDHCPv6Client;
+	fDHCPv6Client = NULL;
+}
+
+
+void
+AutoconfigLooper::_ConfigureIPv6()
+{
+	if (fSLAACClient == NULL) {
+		fSLAACClient = new SLAACClient(fTarget, fDevice.String());
+		AddHandler(fSLAACClient);
+	}
+	fSLAACClient->Start();
+
+	if (fDHCPv6Client == NULL) {
+		fDHCPv6Client = new DHCPv6Client(fTarget, fDevice.String());
+		AddHandler(fDHCPv6Client);
+	}
+	fDHCPv6Client->Start();
 }
 
 
@@ -188,8 +236,10 @@ AutoconfigLooper::_ReadyToRun()
 
 	BNetworkInterface interface(fDevice.String());
 	if (interface.HasLink()) {
-		_ConfigureIPv4();
-		//_ConfigureIPv6();	// TODO: router advertisement and dhcpv6
+		if (fAutoIPv4)
+			_ConfigureIPv4();
+		if (fAutoIPv6)
+			_ConfigureIPv6();
 
 		// Also make sure we don't spuriously try to configure again from
 		// a link changed notification that might race us.
@@ -271,12 +321,16 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 				fLeftNetwork = false;
 
 				// Reconfigure the interface when we have a link again
-				_ConfigureIPv4();
-				//_ConfigureIPv6();	// TODO: router advertisement and dhcpv6
+				if (fAutoIPv4)
+					_ConfigureIPv4();
+				if (fAutoIPv6)
+					_ConfigureIPv6();
 			} else if ((media & IFM_ACTIVE) == 0) {
 				if (fCurrentClient != NULL)
 					fCurrentClient->KeepLease();
 				_RemoveClient();
+				_RemoveSLAAC();
+				_RemoveDHCPv6();
 
 				// The lease's name servers can't be reached any more: let
 				// the net_server write resolv.conf without them. The next
