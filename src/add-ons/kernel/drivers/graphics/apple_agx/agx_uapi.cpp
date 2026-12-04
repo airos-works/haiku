@@ -500,6 +500,14 @@ AppleAGX::_DeviceLost(const char* reason)
 	retired for "watchdog" seconds (30 by default; the firmware itself
 	gives up on a job after about 6 s and is resumed) is a GPU that will
 	not come back: lost, rather than waits that never end.
+
+	A third of the way there it looks first (airos-works/haiku#332): it
+	says which work is stuck and how far the firmware got with it, and it
+	tries what can be undone without a restart. A firmware that halted
+	without the event that says so (a fault or a timeout of its own) is
+	handled as if the event had come: the work it waited on fails, its
+	queue is lost, the firmware goes on. A job the firmware never took
+	from its ring has its work queue announced again.
 */
 void
 AppleAGX::_CheckProgress()
@@ -507,12 +515,45 @@ AppleAGX::_CheckProgress()
 	if (fJobsInFlight == 0 || fWatchdog <= 0 || fState != STATE_INITIALIZED)
 		return;
 	bigtime_t now = system_time();
-	if (fLastProgress == 0 || now - fLastProgress < fWatchdog)
+	if (fLastProgress == 0 || now - fLastProgress < fWatchdog / 3)
 		return;
-	char reason[96];
+
+	char description[384];
+	if (fStallSeen != fLastProgress) {
+		fStallSeen = fLastProgress;
+		fStalls++;
+		_DescribeStall(description, sizeof(description));
+		TRACE_ALWAYS("no job finished in %" B_PRId64 " s with %" B_PRIu32
+			" in flight: %s\n", (now - fLastProgress) / 1000000,
+			fJobsInFlight, description);
+
+		if (load(&fFwStatus->flags.halted) != 0) {
+			AgxFile* file;
+			AgxUserQueue* queue;
+			AgxWorkQueue* wq;
+			AgxJob* job;
+			int32 culprit = _FindStalledWork(file, queue, wq, job)
+				? wq->event_slot : -1;
+			fHaltsWithoutEvent++;
+			fTimeouts++;
+			TRACE_ALWAYS("  the firmware halted without saying why: handled "
+				"as a timeout of slot %" B_PRId32 "\n", culprit);
+			_HandleFault(culprit, true);
+			_RetireJobs();
+		} else if (_RenotifyStall()) {
+			TRACE_ALWAYS("  the firmware had not taken the job from its "
+				"ring: its work queue was announced again\n");
+		}
+		return;
+	}
+
+	if (now - fLastProgress < fWatchdog)
+		return;
+	_DescribeStall(description, sizeof(description));
+	char reason[512];
 	snprintf(reason, sizeof(reason), "no job finished in %" B_PRId64 " s "
-		"with %" B_PRIu32 " in flight", (now - fLastProgress) / 1000000,
-		fJobsInFlight);
+		"with %" B_PRIu32 " in flight; %s", (now - fLastProgress) / 1000000,
+		fJobsInFlight, description);
 	_DeviceLost(reason);
 }
 
@@ -557,6 +598,26 @@ AppleAGX::_LoseQueue(AgxFile* file, AgxUserQueue* queue, status_t error)
 	TRACE_ALWAYS("queue %" B_PRIu32 " of file %" B_PRIu32 " (team %" B_PRId32
 		") lost: %s; %" B_PRIu32 " of its jobs in flight\n", queue->id,
 		file->id, file->team, strerror(error), queue->in_flight);
+}
+
+
+/*!	Whether what a file submits can still be done: ENODEV once the GPU is
+	lost, the error of a queue of the file that is lost (ECANCELED for
+	what is not an error number a program knows from a wait), B_OK.
+*/
+status_t
+AppleAGX::_FileLoss(AgxFile* file)
+{
+	if (fState != STATE_INITIALIZED || fRTKit.HasCrashed())
+		return ENODEV;
+	for (uint32 i = 0; i < file->queue_count; i++) {
+		AgxUserQueue* queue = file->queues[i];
+		if (queue != NULL && queue->lost != B_OK) {
+			// not ETIMEDOUT: Mesa would take that for a wait that ran out
+			return queue->lost == EIO ? EIO : ECANCELED;
+		}
+	}
+	return B_OK;
 }
 
 
@@ -1557,8 +1618,21 @@ AppleAGX::_SyncobjWait(AgxFile* file, const uint32* handles,
 	bool forSubmit = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT) != 0;
 	bool available = (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) != 0;
 
+	// Mesa's Vulkan runtime waits with WAIT_FOR_SUBMIT, its GL driver never
+	// does (and asserts on a failed wait). A Vulkan program is told here
+	// that its work is lost (the GPU, one of its queues, or the job it
+	// waits for): vkWaitForFences() then fails, and the program learns of
+	// it before its next vkQueueSubmit(), which honeykrisp does not
+	// survive when the submission is refused (airos-works/haiku#332).
+	bool reportLoss = forSubmit && !available;
+
 	while (true) {
 		_RetireJobs();
+		if (reportLoss) {
+			status_t lost = _FileLoss(file);
+			if (lost != B_OK)
+				return lost;
+		}
 		uint32 done = 0, first = count;
 		bool failed = false;
 		for (uint32 i = 0; i < count; i++) {
@@ -1584,9 +1658,9 @@ AppleAGX::_SyncobjWait(AgxFile* file, const uint32* handles,
 		if ((waitAll && done == count) || (!waitAll && done > 0)) {
 			if (_first != NULL)
 				*_first = first == count ? 0 : first;
-			return B_OK;
+			// a job that ended in failure did not do its work
+			return reportLoss && failed ? ECANCELED : B_OK;
 		}
-		(void)failed;
 		if (fState != STATE_INITIALIZED)
 			return ENODEV;
 		if (deadline != B_INFINITE_TIMEOUT && system_time() >= deadline)

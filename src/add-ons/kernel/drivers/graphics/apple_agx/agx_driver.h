@@ -599,7 +599,14 @@ private:
 			void				_LoseQueue(AgxFile* file, AgxUserQueue* queue,
 										status_t error);
 			void				_DeviceLost(const char* reason);
+			status_t			_FileLoss(AgxFile* file);
 			void				_CheckProgress();
+			bool				_FindStalledWork(AgxFile*& _file,
+									AgxUserQueue*& _queue,
+									AgxWorkQueue*& _wq, AgxJob*& _job);
+			void				_DescribeStall(char* reason,
+									size_t reasonSize);
+			bool				_RenotifyStall();
 			size_t				_DumpJob(const AgxRenderJob& job,
 									const AgxRenderQueue& queue, uint8* out,
 									size_t size);
@@ -790,6 +797,11 @@ private:
 			uint32				fRefusedSubmissions;
 			bigtime_t			fLastProgress;	// a job retired (or the first
 												// went out)
+			bigtime_t			fStallSeen;		// fLastProgress of the stall
+												// the watchdog looked at
+			uint32				fStalls;		// first looks at a stall
+			uint32				fRenotifies;	// work queues announced again
+			uint32				fHaltsWithoutEvent;
 			uint32				fInjectKind;	// APPLE_AGX_INJECT_*, armed
 			uint64				fInjectAtJob;	// at this submission or later
 			team_id				fInjectTeam;	// of this team only (-1: any)

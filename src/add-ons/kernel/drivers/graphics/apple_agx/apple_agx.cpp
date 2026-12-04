@@ -629,6 +629,10 @@ AppleAGX::AppleAGX(int node)
 	fLostQueues(0),
 	fRefusedSubmissions(0),
 	fLastProgress(0),
+	fStallSeen(0),
+	fStalls(0),
+	fRenotifies(0),
+	fHaltsWithoutEvent(0),
 	fInjectKind(APPLE_AGX_INJECT_NONE),
 	fInjectAtJob(0),
 	fInjectTeam(-1),
@@ -2149,14 +2153,17 @@ AppleAGX::ReadStatus(char* buffer, size_t* _length, off_t position)
 			"grown %" B_PRIu32 " times; GPU objects %" B_PRIu32 ", UAT "
 			"tables %" B_PRIu32 ", faults %" B_PRIu32 "\n"
 			"failures: %" B_PRIu32 " timeouts, %" B_PRIu32 " queues lost, %"
-			B_PRIu32 " submissions refused; fault control %#" B_PRIx32 ", %"
+			B_PRIu32 " submissions refused; stalls %" B_PRIu32 " (%" B_PRIu32
+			" announced again, %" B_PRIu32 " halts without an event); fault "
+			"control %#" B_PRIx32 ", %"
 			B_PRIu32 " injected; %" B_PRIu32 " user time stamps written\n"
 			"binds: %" B_PRIu64 " binds and unbinds, %" B_PRIu64 " us in all\n",
 			files,
 			fJobsSubmitted, fJobsCompleted, fJobsInFlight, fTvbGrows,
 			_LiveObjects(),
 			fUatMemory.UsedTables(), fFaults, fTimeouts, fLostQueues,
-			fRefusedSubmissions, fFaultControl, fInjected,
+			fRefusedSubmissions, fStalls, fRenotifies, fHaltsWithoutEvent,
+			fFaultControl, fInjected,
 			fTimestampsWritten, fBindOps, (uint64)fBindTime);
 	}
 	locker.Unlock();

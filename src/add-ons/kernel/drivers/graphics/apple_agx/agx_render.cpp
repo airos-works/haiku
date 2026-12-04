@@ -1952,6 +1952,130 @@ AppleAGX::_HandleFault(int32 culpritSlot, bool timeout)
 }
 
 
+//	#pragma mark - stalls (the watchdog)
+
+
+/*!	The work the GPU has been at longest: the oldest job in flight, and
+	the work queue of it whose stamp has not come. Under the lock.
+*/
+bool
+AppleAGX::_FindStalledWork(AgxFile*& _file, AgxUserQueue*& _queue,
+	AgxWorkQueue*& _wq, AgxJob*& _job)
+{
+	_job = NULL;
+	for (AgxFile* file = fFiles; file != NULL; file = file->next) {
+		for (uint32 i = 0; i < file->queue_count; i++) {
+			AgxUserQueue* queue = file->queues[i];
+			if (queue == NULL || queue->head == NULL)
+				continue;
+			AgxJob* job = queue->head;
+			if (_job != NULL && job->submitted >= _job->submitted)
+				continue;
+			AgxRenderQueue& rq = *queue->rq;
+			AgxWorkQueue* wq;
+			if (job->has_compute && !_StampReached(rq.comp, job->comp_value))
+				wq = &rq.comp;
+			else if (job->has_render
+				&& event_delta(_Stamp(rq.vtx.event_slot), job->vtx_value) < 0)
+				wq = &rq.vtx;
+			else if (job->has_render)
+				wq = &rq.frag;
+			else
+				continue;
+			_file = file;
+			_queue = queue;
+			_wq = wq;
+			_job = job;
+		}
+	}
+	return _job != NULL;
+}
+
+
+/*!	What the watchdog says about a stall: which program's work the GPU is
+	at, on which pipe, and how far the firmware got with it. The firmware's
+	read pointer short of the job's place in the ring: it never took the
+	job; at it, but no stamp: the GPU is at it (or the firmware is stuck
+	with it).
+*/
+void
+AppleAGX::_DescribeStall(char* reason, size_t reasonSize)
+{
+	AgxFile* file;
+	AgxUserQueue* queue;
+	AgxWorkQueue* wq;
+	AgxJob* job;
+	FwStatusFlags& flags = fFwStatus->flags;
+	if (!_FindStalledWork(file, queue, wq, job)) {
+		snprintf(reason, reasonSize, "no job of a queue found; halted %"
+			B_PRIu32, load(&flags.halted));
+		return;
+	}
+
+	AgxRenderQueue& rq = *queue->rq;
+	const char* pipe = wq == &rq.comp ? "compute"
+		: wq == &rq.vtx ? "vertex" : "fragment";
+	uint32 expected = wq == &rq.comp ? job->comp_value
+		: wq == &rq.vtx ? job->vtx_value : job->frag_value;
+	uint32 jobWptr = wq == &rq.comp ? job->comp_wptr
+		: wq == &rq.vtx ? job->vtx_wptr : job->frag_wptr;
+	RingState& state = *as<RingState>(wq->state);
+	uint32 pending = 0;
+	for (uint32 i = 0; i < B_COUNT_OF(fGlobals->pending_stamps); i++) {
+		if ((load(&fGlobals->pending_stamps[i].info) & 1) != 0)
+			pending++;
+	}
+	snprintf(reason, reasonSize, "team %" B_PRId32 ", queue %" B_PRIu32
+		", %s job of %" B_PRIu32 " commands, %" B_PRId64 " ms old; slot %"
+		B_PRId32 " stamp %#" B_PRIx32 " (firmware %#" B_PRIx32 "), wants %#"
+		B_PRIx32 "; ring: job ends at %" B_PRIu32 ", firmware read %" B_PRIu32
+		", done %" B_PRIu32 ", written %" B_PRIu32 "; %" B_PRIu32 " stamps "
+		"pending, halted %" B_PRIu32 ", GPU %s", file->team, queue->id, pipe,
+		job->render_count, (system_time() - job->submitted) / 1000,
+		wq->event_slot, _Stamp(wq->event_slot),
+		load(&as<uint32>(fFwStamps)[wq->event_slot]), expected, jobWptr,
+		load(&state.gpu_rptr), load(&state.gpu_doneptr),
+		load(&state.cpu_wptr), pending, load(&flags.halted),
+		fPoweredOn ? "on" : "off");
+}
+
+
+/*!	A job the firmware has not taken from its work queue's ring after the
+	watchdog's first look (a notification it missed): the work queue is
+	announced again, as when the job was submitted. Harmless when it did
+	see the first one: it finds nothing new. Returns whether it did.
+*/
+bool
+AppleAGX::_RenotifyStall()
+{
+	AgxFile* file;
+	AgxUserQueue* queue;
+	AgxWorkQueue* wq;
+	AgxJob* job;
+	if (!_FindStalledWork(file, queue, wq, job))
+		return false;
+	RingState& state = *as<RingState>(wq->state);
+	if (load(&state.gpu_rptr) == load(&state.cpu_wptr))
+		return false;
+
+	PipeMsg message = {};
+	message.pipe_type = wq->pipe_type;
+	set(message.work_queue, wq->info.gpu);
+	message.wptr = wq->wptr;
+	message.event_slot = wq->event_slot;
+	message.is_new = false;
+	if (_Doorbell(kMessageTxDoorbell | kDoorbellKick) != B_OK
+		|| _ChannelSend(fPipes[wq->pipe_type][wq->priority], &message,
+			sizeof(message)) != B_OK
+		|| _Doorbell(kMessageTxDoorbell | kDoorbellPipe | wq->pipe_type
+			| ((uint64)wq->priority << 2)) != B_OK) {
+		return false;
+	}
+	fRenotifies++;
+	return true;
+}
+
+
 //	#pragma mark - the kernel test
 
 
