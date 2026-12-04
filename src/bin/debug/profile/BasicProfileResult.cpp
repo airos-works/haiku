@@ -186,11 +186,11 @@ BasicProfileResult::PrintResults(ImageProfileResultContainer* container)
 	fprintf(gOptions.output, "\nprofiling results for %s \"%s\" "
 		"(%" B_PRId32 "):\n", fEntity->EntityType(), fEntity->EntityName(),
 		fEntity->EntityID());
-	fprintf(gOptions.output, "  tick interval:  %" B_PRIdBIGTIME " us\n",
-		fInterval);
+	fprintf(gOptions.output, "  tick interval:  %" B_PRIdBIGTIME " %s\n",
+		fInterval, tick_unit());
 	fprintf(gOptions.output,
-		"  total ticks:    %" B_PRId64 " (%" B_PRId64 " us)\n",
-		totalTicks, totalTicks * fInterval);
+		"  total ticks:    %" B_PRId64 " (%" B_PRId64 " %s)\n",
+		totalTicks, totalTicks * fInterval, tick_unit());
 	if (fExpectedTicks != 0) {
 		fprintf(gOptions.output,
 			"  expected ticks: %" B_PRId64 " (missed %" B_PRId64 ")\n",
@@ -200,12 +200,12 @@ BasicProfileResult::PrintResults(ImageProfileResultContainer* container)
 		totalTicks = 1;
 
 	fprintf(gOptions.output,
-		"  unknown ticks:  %" B_PRId64 " (%" B_PRId64 " us, %6.2f%%)\n",
-		fUnknownTicks, fUnknownTicks * fInterval,
+		"  unknown ticks:  %" B_PRId64 " (%" B_PRId64 " %s, %6.2f%%)\n",
+		fUnknownTicks, fUnknownTicks * fInterval, tick_unit(),
 		100.0 * fUnknownTicks / totalTicks);
 	fprintf(gOptions.output,
-		"  dropped ticks:  %" B_PRId64 " (%" B_PRId64 " us, %6.2f%%)\n",
-		fDroppedTicks, fDroppedTicks * fInterval,
+		"  dropped ticks:  %" B_PRId64 " (%" B_PRId64 " %s, %6.2f%%)\n",
+		fDroppedTicks, fDroppedTicks * fInterval, tick_unit(),
 		100.0 * fDroppedTicks / totalTicks);
 	if (gOptions.analyze_full_stack) {
 		fprintf(gOptions.output, "  samples/tick:   %.1f\n",
@@ -228,8 +228,13 @@ BasicProfileResult::PrintResults(ImageProfileResultContainer* container)
 
 	if (hitSymbolCount > 0) {
 		fprintf(gOptions.output, "\n");
-		fprintf(gOptions.output, "        hits       in us    in %%   "
-			"image  function\n");
+		if (gOptions.counter != 0) {
+			fprintf(gOptions.output, "        hits  in %-12s  in %%   "
+				"image  function\n", tick_unit());
+		} else {
+			fprintf(gOptions.output, "        hits       in us    in %%   "
+				"image  function\n");
+		}
 		fprintf(gOptions.output, "  ---------------------------------------"
 			"---------------------------------------\n");
 		for (int32 i = 0; i < hitSymbolCount; i++) {

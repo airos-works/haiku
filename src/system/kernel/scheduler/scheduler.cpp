@@ -300,11 +300,13 @@ scheduler_new_thread_entry(Thread* thread)
 static inline void
 switch_thread(Thread* fromThread, Thread* toThread)
 {
-	// notify the user debugger code. A profiling timer the thread still has
-	// armed on this CPU must go with it even when the debugger has left
-	// meanwhile, or it fires in the context of the next thread here.
+	// notify the user debugger code. A profiling timer (or counter) the
+	// thread still has armed on this CPU must go with it even when the
+	// debugger has left meanwhile, or it fires in the context of the next
+	// thread here.
 	if ((fromThread->flags & THREAD_FLAGS_DEBUGGER_INSTALLED) != 0
-		|| fromThread->debug_info.profile.installed_timer != NULL) {
+		|| fromThread->debug_info.profile.installed_timer != NULL
+		|| fromThread->debug_info.profile.counter_armed) {
 		user_debug_thread_unscheduled(fromThread);
 	}
 

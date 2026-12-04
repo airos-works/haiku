@@ -70,6 +70,11 @@ static const char* kUsage =
 	"                   thread.\n"
 	"  -C             - Don't profile child teams. Default is to recursively\n"
 	"                   profile all teams created by a profiled team.\n"
+	"  -e <event>     - Sample every <period> (\"-p\") processor cycles\n"
+	"                   (\"cycles\") or instructions retired\n"
+	"                   (\"instructions\") of the thread instead of every\n"
+	"                   tick. Where the processors' performance counters\n"
+	"                   can interrupt (Apple Silicon); not with \"-a\".\n"
 	"  -f             - Always analyze the full caller stack. The hit count\n"
 	"                   for every encountered function will be incremented.\n"
 	"                   This increases the default for the caller stack depth\n"
@@ -82,6 +87,8 @@ static const char* kUsage =
 	"  -k             - Also profile kernel frames.\n"
 	"  -l             - Also profile loading the executable.\n"
 	"  -o <output>    - Print the results to file <output>.\n"
+	"  -p <period>    - The events between samples with \"-e\". Default\n"
+	"                   is 1000000.\n"
 	"  -r, --recorded - Don't profile, but evaluate a recorded kernel profile\n"
 	"                   data.\n"
 	"  -s <depth>     - Number of return address samples to take from the\n"
@@ -1032,7 +1039,7 @@ main(int argc, const char* const* argv)
 		};
 
 		opterr = 0; // don't print errors
-		int c = getopt_long(argc, (char**)argv, "+acCfhi:klo:rs:Sv:",
+		int c = getopt_long(argc, (char**)argv, "+acCe:fhi:klo:p:rs:Sv:",
 			sLongOptions, NULL);
 		if (c == -1)
 			break;
@@ -1046,6 +1053,14 @@ main(int argc, const char* const* argv)
 				break;
 			case 'C':
 				gOptions.profile_teams = false;
+				break;
+			case 'e':
+				if (strcmp(optarg, "cycles") == 0)
+					gOptions.counter = B_DEBUG_PROFILE_COUNTER_CYCLES;
+				else if (strcmp(optarg, "instructions") == 0)
+					gOptions.counter = B_DEBUG_PROFILE_COUNTER_INSTRUCTIONS;
+				else
+					print_usage_and_exit(true);
 				break;
 			case 'f':
 				gOptions.stack_depth = 64;
@@ -1065,6 +1080,9 @@ main(int argc, const char* const* argv)
 				break;
 			case 'o':
 				outputFile = optarg;
+				break;
+			case 'p':
+				gOptions.counter_period = strtoull(optarg, NULL, 0);
 				break;
 			case 'r':
 				dumpRecorded = true;
@@ -1089,6 +1107,11 @@ main(int argc, const char* const* argv)
 	if ((!gOptions.profile_all && !dumpRecorded && optind >= argc)
 		|| (dumpRecorded && optind != argc))
 		print_usage_and_exit(true);
+	if (gOptions.counter != 0 && (gOptions.profile_all || dumpRecorded)) {
+		fprintf(stderr, "%s: \"-e\" profiles a program, not the whole "
+			"system\n", kCommandName);
+		exit(1);
+	}
 
 	if (stackDepth != 0)
 		gOptions.stack_depth = stackDepth;

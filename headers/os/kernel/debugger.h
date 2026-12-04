@@ -421,7 +421,19 @@ typedef struct {
 										// variable number of samples per hit;
 										// cf. debug_profiler_update
 	bool				profile_kernel;	// sample kernel stack frames
+	// air/OS: a sample every counter_period events of a CPU performance
+	// counter instead of every interval (where the kernel can; a message
+	// that ends before these fields asks for the timer)
+	uint32				counter;		// B_DEBUG_PROFILE_COUNTER_*
+	uint64				counter_period;	// events between samples
 } debug_nub_start_profiler;
+
+// what debug_nub_start_profiler::counter samples by
+enum {
+	B_DEBUG_PROFILE_COUNTER_NONE			= 0,	// the timer (interval)
+	B_DEBUG_PROFILE_COUNTER_CYCLES			= 1,
+	B_DEBUG_PROFILE_COUNTER_INSTRUCTIONS	= 2
+};
 
 typedef struct {
 	status_t			error;

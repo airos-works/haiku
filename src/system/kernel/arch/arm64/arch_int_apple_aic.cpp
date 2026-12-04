@@ -45,6 +45,9 @@ void arm64_s2idle_note_interrupt(int32 vector);
 #define AIC_MASK_CLR(input)		(0x4180 + ((input) / 32) * 4)
 #define AIC_BIT(input)			(1u << ((input) % 32))
 
+// arch_cpu_counters_apple.cpp: this CPU's counter overflow interrupt
+bool arm64_apple_cpu_counters_fiq();
+
 // Apple's own system registers
 // "fast" inter-processor interrupts, delivered as FIQ
 #define APL_IPI_RR_LOCAL_EL1	s3_5_c15_c0_0	// to a CPU of this cluster
@@ -265,11 +268,15 @@ AppleAICInterruptController::HandleFiq()
 		handled = true;
 	}
 
+	// the performance counters' overflow, for the profiler
+	if (arm64_apple_cpu_counters_fiq())
+		handled = true;
+
 	if (handled)
 		return true;
 
-	// Something that should have been off since PerCpuInit(). Turn it off
-	// (again) rather than take it forever.
+	// Something that should have been off since PerCpuInit(), or that
+	// nothing asked for. Turn it off (again) rather than take it forever.
 	uint64 value = READ_SPECIALREG(APL_PMCR0_EL1);
 	if ((value & APL_PMCR0_IACT) != 0) {
 		value &= ~(uint64)(APL_PMCR0_IMODE_MASK | APL_PMCR0_IACT);

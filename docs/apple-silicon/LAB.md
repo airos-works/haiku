@@ -4614,8 +4614,8 @@ own decoder on the M1 is not known to do them either; they stay refused
 
 Cycle and instruction counts per thread, per team and per CPU from the
 M1's own performance monitor (commit 7968581779 on `apple-hwtest`), and
-the `pmcstat` tool. Sampling for `profile` (overflow interrupts) is the
-next step, not done.
+the `pmcstat` tool. Sampling for `profile` by the counters' overflow
+interrupts since the same day (below).
 
 The M1's PMU is Apple's own, not ARM's PMUv3: ten counters per core,
 `PMC0_EL1` (cycles) and `PMC1_EL1` (instructions retired) fixed,
@@ -4683,23 +4683,78 @@ line in the syslog (the Mac's says "cpu counters: Apple PMU"), and
 `pmcstat -i` says the processors have no performance counters the kernel
 knows.
 
-### Sampling for `profile`: not done, the plan
+### Sampling for `profile` by cycles or instructions (2026-12-05)
 
-1. Overflow interrupts: `PMCR0` FIQ mode and the PMI enable bits of
-   PMC0/PMC1, the AIC code passing a counter overflow (`PMCR0` bit 11) to
-   the backend instead of turning it off, the counter preset to
-   2^47 - N; at the FIQ a sample of the interrupted PC (and a frame
-   pointer stack walk) into a per-CPU buffer without locks (FIQs come
-   inside spinlocks), drained into the debugger's profiling buffer
-   (`user_debug` profiling, today filled by the profiling timer) so that
-   `profile -e cycles|instructions` works unchanged otherwise. About a
-   week, mostly the debugger side and the FIQ safety; try under m1n1's
-   hypervisor first (a wedged core shows no console natively).
-2. Events for PMC2-9 (cache misses, branch mispredictions): the event
-   numbers are in the Linux driver's table (GPL: facts only). 2-3 days
-   with a test for each.
-3. Another backend (x86's architectural events) makes the interface and
-   `pmcstat` work on the PCs too: about a week.
+`profile -e cycles|instructions [-p period] command` samples a program
+every `period` (default 1,000,000, at least 100,000) processor cycles or
+instructions retired of each of its threads, instead of every timer tick;
+the output counts in those events ("tick interval: 1000000 cycles", "hits
+in cycles"). Not with `-a` (the system profiler keeps its timer).
+
+- **The overflow interrupt** (m1n1's MIT register facts): a counter set to
+  2^47 - n counts n events until its bit 47 is set; with its PMI bit
+  (`PMCR0` bit 12 + counter) and `PMCR0`'s interrupt mode 4 (FIQ) that sets
+  `PMCR0.IACT` and raises an FIQ, `PMSR` bit n says which counter. Seen
+  with `pmcstat -T preset spin [counter]` (a lab test of the syscall
+  subsystem, pinned to one CPU): preset 2^47 - 100,000 and a spin of
+  10^6 cycles gave one interrupt, the counter at 2^47 + 626 afterwards
+  (it counts on), PMSR 0x1; a preset with bit 47 set interrupts at once.
+- **The kernel**: the AIC's FIQ handler asks the Apple backend
+  (`arm64_apple_cpu_counters_fiq()`) after the IPI and the timer; the
+  backend's `sample_arm`/`sample_disarm` hooks (`cpu_counters.h`) arm the
+  cycle (PMC0) or instruction (PMC1) counter of the CPU a profiled thread
+  runs on when it is scheduled, and disarm it, keeping what is left of
+  the period, when it leaves (`user_debug_thread_scheduled/unscheduled`,
+  as the profiling timer). At the interrupt `user_debug_counter_overflow()`
+  takes the sample as the timer's `profiling_event()` does and arms the
+  counter again. A full buffer is flushed on the way out of the interrupt
+  only when user code was interrupted (the backend reads the FIQ's
+  frame): a first version flushed from the kernel too, as the timer path
+  does on arm64 (`arch_debug_get_interrupt_pc()` is NULL there), and a
+  `profile -k` of a program in system calls left its thread stopped
+  holding something `ps` needed (the Mac had to be restarted). From the
+  kernel the flush waits for the end of the system call.
+- **Counting goes on**: a counter preset for sampling no longer counts
+  from where it was, so the backend's `read()` gives running counts (what
+  was counted before it was set plus what it counted since); `pmcstat`
+  counts the same while the profiler samples (below). FIQs are masked
+  with interrupts (DAIF.F with I), so no sample is taken inside a spin
+  lock; an overflow interrupt that keeps coming while the counter is not
+  due (1,000 in a row) switches sampling off for good, with a syslog line.
+- **ABI**: `debug_nub_start_profiler` gained `counter` and
+  `counter_period` at its end (`<debugger.h>`); a message that ends before
+  them (older senders) asks for the timer. `cpu_counters_info` gained
+  `sampling` and `overflows` (`pmcstat -i`: "sampling for the profiler
+  (profile -e): n samples so far"); the kernel takes the smaller
+  structure of older callers.
+- **Elsewhere**: no backend can sample, `profile -e` gets "Operation not
+  supported"; nothing is armed, and the AIC code is the Apple machines'
+  only. In the arm64 QEMU (`virt`, Cortex-A72) the image says "no
+  performance counters the kernel knows" and `profile -e cycles` fails
+  so, as expected. x86_64 builds (kernel, `profile`, `pmcstat`).
+
+Results on the M1 iMac (`m1imac/run/pmu/pmc_profile.c`: equal time in a
+two-instructions-a-cycle loop and in a pointer chase through 64 MiB):
+
+| Run | Result |
+| --- | --- |
+| `profile ./pmc_profile split 2` (timer, before and after) | 1,001 / 992 ticks of 1 ms: spin_fast 50.1 %, chase_slow 49.7 % |
+| `profile -e cycles` | 5,924 ticks of 10^6 cycles (5.92 * 10^9, 2.96 GHz over 2 s): spin_fast 50.1 %, chase_slow 49.7 % |
+| `profile -e instructions` | 6,157 ticks of 10^6 instructions: spin_fast 96.3 %, chase_slow 3.7 %; with the main thread 6.75 * 10^9, `pmcstat` of the same run 6.80 * 10^9 |
+| `pmcstat profile -e cycles -p 200000 ...` | `pmcstat` 6.50 * 10^9 cycles with the sampling as without it (6.51) |
+| `pmcstat -s 2` while eight threads are sampled every 100,000 cycles | the efficiency cores 2.03 GHz, the performance cores 2.91-2.99 GHz, IPC 1.02-1.05: the running counts right |
+| eight threads, period 100,000 | about 400,000 samples in 2 s, none dropped |
+| 20 runs of eight threads killed mid-way (`kill -9` of the program or of `profile`) | 6.0 million samples; afterwards no interrupt (the count still 5 s later), no "do not stop" line, nothing left running |
+| `profile -k -e cycles ./pmc_loop syscalls` (the case that hung the first version) | finished: 72.6 % `do_sync_handler` (the system call's exception entry), 25.2 % `_get_thread_info` |
+| `profile -e cycles` of GLTeapot (a GUI program drawing on the GPU, `-S`) | 21,544 ticks: `__tls_get_addr` 30.3 %, `GLObject::Draw` 30.0 %, `_glapi_get_current` 7.7 % (libglvnd's dispatch looks its thread-local state up through `__tls_get_addr` at every GL call: airos-works/haiku#336) |
+
+Not done: the system-wide mode (`profile -a -e`, the system profiler's
+per-CPU timers), events of PMC2-9 (cache misses, branch mispredictions:
+the event numbers are facts of the Linux driver's table, 2-3 days with a
+test each), another backend (x86's architectural counters, about a week),
+and the arm64 timer path's flush from the kernel (it can stop a thread in
+a system call the same way: the same "user code" test would do there, but
+it changes every arm64 machine: airos-works/haiku#335, with the lost last samples of a main thread that spins).
 
 ## The NVRAM, read only (2026-12-05)
 

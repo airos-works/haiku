@@ -17,6 +17,7 @@
 
 #include <cpu_counters.h>
 
+#include <stddef.h>
 #include <string.h>
 
 #include <AutoDeleter.h>
@@ -29,6 +30,7 @@
 #include <team.h>
 #include <thread.h>
 #include <thread_types.h>
+#include <user_debugger.h>
 #include <util/AutoLock.h>
 #include <util/ThreadAutoLock.h>
 
@@ -52,6 +54,7 @@ static const cpu_counters_backend* sBackend;
 static cpu_counters_cpu sCpus[SMP_MAX_CPUS];
 static mutex sLock = MUTEX_INITIALIZER("cpu counters");
 static uint32 sUsers;
+static int64 sOverflows;
 
 
 /*!	What the counters of this CPU went up by since the last time, and the
@@ -132,6 +135,42 @@ cpu_counters_team_removed(Team* team, Team* parent)
 			+= (uint64)atomic_get64((int64*)&team->cpu_counters[i])
 				+ team->dead_children.cpu_counters[i];
 	}
+}
+
+
+//	#pragma mark - sampling
+
+
+bool
+cpu_counters_can_sample(void)
+{
+	return sBackend != NULL && sBackend->sample_arm != NULL
+		&& sBackend->sample_disarm != NULL;
+}
+
+
+void
+cpu_counters_sample_arm(int counter, uint64 count)
+{
+	if (cpu_counters_can_sample())
+		sBackend->sample_arm(counter, count);
+}
+
+
+uint64
+cpu_counters_sample_disarm(void)
+{
+	if (!cpu_counters_can_sample())
+		return 0;
+	return sBackend->sample_disarm();
+}
+
+
+void
+cpu_counters_overflow(bool userCode)
+{
+	atomic_add64(&sOverflows, 1);
+	user_debug_counter_overflow(userCode);
 }
 
 
@@ -284,11 +323,33 @@ cpu_counters_syscall(const char* /*subsystem*/, uint32 function,
 						info.efficiency_cpus |= 1u << i;
 				}
 			}
-			if (bufferSize < sizeof(info) || !IS_USER_ADDRESS(buffer)
-				|| user_memcpy(buffer, &info, sizeof(info)) != B_OK) {
+			info.sampling = cpu_counters_can_sample();
+			info.overflows = atomic_get64(&sOverflows);
+			// (a caller of before sampling has a smaller structure)
+			size_t size = min_c(bufferSize, sizeof(info));
+			if (size < offsetof(cpu_counters_info, sampling)
+				|| !IS_USER_ADDRESS(buffer)
+				|| user_memcpy(buffer, &info, size) != B_OK) {
 				return B_BAD_ADDRESS;
 			}
 			return B_OK;
+		}
+
+		case CPU_COUNTERS_TEST_SAMPLING:
+		{
+			if (sBackend->sample_test == NULL)
+				return B_NOT_SUPPORTED;
+			cpu_counters_sampling_test test;
+			if (bufferSize < sizeof(test) || !IS_USER_ADDRESS(buffer)
+				|| user_memcpy(&test, buffer, sizeof(test)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			thread_pin_to_current_cpu(thread_get_current_thread());
+			status_t status = sBackend->sample_test(&test);
+			thread_unpin_from_current_cpu(thread_get_current_thread());
+			if (status != B_OK)
+				return status;
+			return user_memcpy(buffer, &test, sizeof(test));
 		}
 
 		case CPU_COUNTERS_START:
