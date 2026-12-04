@@ -1730,13 +1730,42 @@ together (above). A guest's and a native start behave the same.
    at the Mac), against Linux.
 2. **Other Macs** with the CT720 ("FireFish2", offset 0x1d from Linux):
    untested; an unknown sensor name leaves the device out.
-3. **Automatic brightness** is not part of this. User land would need a
-   daemon that keeps `/dev/sensor/apple_als/0` open, reads it every second
-   or so, smooths it, maps lux to a level with hysteresis and an offset
-   the user's own changes move, and sets it through the frame buffer
-   accelerant (`BScreen::SetBrightness()`, what `screenmode -b` does),
-   which needs `apple_dcp` (off by default). The same daemon could read
-   `acpi_als` on x86 laptops: nothing in user land reads either today.
+3. **Automatic brightness**: since 2026-12-05 the power daemon's
+   (next section).
+
+### Automatic brightness (2026-12-05)
+
+`src/servers/power/ambient_brightness.cpp`, in the power daemon, which
+already owns the brightness policy (dimming on battery). Off by default,
+as on every air/OS machine; "Adjust the brightness to the room's light"
+under the Screen preferences' brightness slider (shown where a light
+sensor exists; also in the Power preferences, x86 only) writes
+`auto_brightness true` into `~/config/settings/system/power`.
+
+- It keeps the first sensor open (`/dev/sensor/apple_als/0`, else
+  `/dev/sensor/acpi_als/<n>`), reads it every second, smooths
+  log10(lux + 1) (2 s brighter, 6 s darker) and moves the display only
+  when that changed by more than log10(1.25) since it was last set, in
+  steps of 0.02 every 50 ms. Level = 0.15 + 0.22 log10(lux + 1), at
+  least 0.05, at most the battery limit on battery.
+- A level that differs from what it set last is the user's (Screen
+  preferences, keys, `screenmode -b`): the difference becomes an offset
+  to the mapping, saved in `~/config/settings/system/auto_brightness`,
+  and the display stays put until the light changes again.
+- Paused while the machine sleeps (the sensor closed before the sleep)
+  and while the display is off (DPMS).
+- `auto_brightness_sensor <file>` in the settings reads the lux from a
+  file instead: the test without changing the room's light.
+
+	printf "auto_brightness true\nauto_brightness_sensor /boot/home/lux\n" > ~/config/settings/system/power
+	echo 100 > ~/lux; sleep 5; screenmode -B          # 0.58 or so
+	screenmode -b 0.35; echo 1000 > ~/lux; sleep 5; screenmode -B   # 0.56: the offset kept
+
+Seen on the lab iMac (2026-12-05): 0 lux -> 0.15 within a second, 100
+lux -> 0.58 over about 8 s, a manual 0.35 kept (offset -0.24) and kept
+at 115 lux, 1000 lux -> 0.56, 0 lux -> 0.05; with the real sensor (0
+lux at night) switched on at 0.6 it went to 0.70 (0.15 + the saved
+offset 0.55); switched off, `screenmode -b` stays where it is put.
 
 ## The panel's backlight (display coprocessor)
 
@@ -4072,6 +4101,47 @@ status register every 20 ms while it waits, so a lost word would cost
    apart; whether the pipe keeps anything of one client's picture (line
    buffers, reference caches) for the next is not known. Pictures of
    different clients interleave byte-exact in the soak.
+
+## CPU performance counters: not done, the plan (2026-12-05)
+
+What exists: `arch_int_apple_aic.cpp` only masks the PMU's FIQ
+(`PMCR0_EL1` interrupt mode, `UPMCR0_EL1`). air/OS has no performance
+counter interface on any architecture: `profile` samples threads with
+timers (the debugger's profiling timer), not with counters.
+
+The M1's PMU is Apple's own, not ARM's PMUv3: ten counters per core,
+`PMC0_EL1` (cycles) and `PMC1_EL1` (instructions retired) fixed,
+`PMC2`-`PMC9` programmable with events chosen in `PMESR0/1_EL1`;
+`PMCR0_EL1` enables them and raises an FIQ on overflow (`PMCR0` bit 11,
+the interrupt the AIC code already looks at), `PMCR1_EL1` chooses EL0
+and EL1 counting (the counters' width, said to be 47 bits, to be checked). The register facts are in
+the Linux driver (`apple_m1_cpu_pmu.c`, GPL: facts only) and in m1n1
+(MIT, pre-relicence branch). Plan:
+
+1. **Counting (2-3 days):** a kernel module that programs PMC0/PMC1 per
+   core and saves them per thread at context switch (a hook in the
+   arm64 `arch_thread_context_switch()`), and a syscall or a device
+   `/dev/misc/apple_pmu` for "cycles and instructions of this thread /
+   team / the system"; a `pmcstat <command>`-like tool (IPC, cycles per
+   core type, P- against E-cores). Tested against a known loop.
+2. **Sampling for `profile` (1-2 weeks):** overflow FIQs routed from
+   the AIC code to the module (today they are masked), a sample per N
+   cycles or instructions taken at FIQ time (the interrupted PC and a
+   frame-pointer stack walk; FIQs can arrive inside kernel critical
+   sections, so the sample goes into a per-CPU buffer without locks),
+   then the existing profiling buffer of the debugger interface
+   (`user_debug` profiling, today filled by the timer) takes those
+   samples instead of the timer's: `profile -e cycles|instructions`.
+   Event selection for PMC2-9 needs the event numbers (Linux' table,
+   facts only).
+3. **Generic interface (1 week, optional):** the same for x86 (PMU
+   architectural events) so that `profile` has one option on every
+   platform.
+
+Risks: an FIQ storm, or an overflow interrupt left pending, wedges the
+core, and natively there is no console to see it (try under m1n1's
+hypervisor first, which may itself not pass the PMU through); whether a
+core in deep WFI keeps its counters is to be found out.
 
 ## The NVRAM, read only (2026-12-05)
 
