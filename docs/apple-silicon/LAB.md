@@ -3875,6 +3875,14 @@ framemd5, `m1imac/run/avd/hevc/results/`):
   against software: HEVC 0.73 against 7.93 s at 1080p, 4.05 against 28.5 s
   at 2160p; H.264 0.74 against 2.57 s and 4.22 against 12.6 s (at 2160p
   most of the rest is its scaling threads).
+- **Soak** (`m1imac/run/avd/tools/soak-hevc.sh`, one hour, 2026-12-04,
+  `run/avd/hevc/results/soak-summary.txt`): GLTeapot on the GPU and,
+  without a pause, a 2160p I420 and a 1080p B_RGB32 HEVC Media Kit decode,
+  the HEVC vectors, the 2160p HEVC and the 2160p H.264 clip against their
+  framemd5s: 471 + 175 Media Kit runs complete on `apple_avd`, 20 suites
+  161 of 163 each (SAODBLK_A/B: FFmpeg's references), 52 + 52 clip runs
+  byte-exact; 856,580 pictures, no timeout, no reset, no DART fault, no
+  panic; free memory 15.85 GB before, 15.83 GB after.
 
 ### Not done, and how
 
