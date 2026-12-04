@@ -29,6 +29,7 @@ KernelMergeObject kernel_core.o :
 	commpage.cpp
 	condition_variable.cpp
 	cpu.cpp
+	cpu_counters.cpp
 	DPC.cpp
 	elf.cpp
 	hardware_watchdog.cpp

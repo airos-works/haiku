@@ -436,7 +436,12 @@ h264_parse_slice(H264State *st, BitReader *br, H264Slice *sh, char *err)
 
 	if (sps->separateColourPlane)
 		ERR(-2, "separate colour planes");
-	if (sps->chromaFormatIdc != 1 || sps->bitDepthLuma != 8
+	if (st->highProfiles) {
+		if ((sps->chromaFormatIdc != 1 && sps->chromaFormatIdc != 2)
+			|| (sps->bitDepthLuma != 8 && sps->bitDepthLuma != 10)
+			|| sps->bitDepthChroma != sps->bitDepthLuma)
+			ERR(-2, "only 4:2:0 and 4:2:2, 8 and 10 bit");
+	} else if (sps->chromaFormatIdc != 1 || sps->bitDepthLuma != 8
 		|| sps->bitDepthChroma != 8)
 		ERR(-2, "only 4:2:0 8-bit");
 	/* the engine has no SP and SI slices (Extended profile switching) */

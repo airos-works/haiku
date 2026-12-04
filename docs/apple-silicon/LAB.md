@@ -3911,20 +3911,26 @@ licences are in `m1imac/state/avd-plan.md`.
   resets the block: the power cycle keeps the DART's tables in memory, the
   registers are set up again, every buffer stays where it was.
 - `src/add-ons/media/plugins/apple_avd`: `AvdEngine` (buffer layout and
-  instruction words), `AvdDecoder` (sunxi_cedar's picture handling and
-  H.264 parser), `AvdPlugin` (the Media Kit add-on `00_apple_avd`,
-  sunxi_cedar's for H.264 only: formats registered only where the device
-  exists; the FFmpeg add-on for fields, more than eight bits, 4:2:2 and
-  when `APPLE_AVD_SOFTWARE` is set in the environment).
+  instruction words; `AvdHevc.cpp` and `AvdVp9.cpp` those of HEVC and
+  VP9), `AvdDecoder` (sunxi_cedar's picture handling and its H.264, HEVC
+  and VP9 parsers), `AvdPlugin` (the Media Kit add-on `00_apple_avd`,
+  sunxi_cedar's: H.264, HEVC and VP9 registered only where the device
+  exists; the FFmpeg add-on for fields, more than ten bits, 4:4:4, VP9
+  profiles 1 and 3 and pictures under 64x64, and when
+  `APPLE_AVD_SOFTWARE` is set in the environment).
 - `src/bin/avd_decode`: the test. `avd_decode -c ref.framemd5 f.264` decodes
   an Annex B file and checks FFmpeg's framemd5 of NV12 pictures (`ffmpeg -i
-  f.264 -pix_fmt nv12 -f framemd5 ref.framemd5`); `-f` prints the
-  instruction words without the device (also on a Linux host); `-m
-  rgb32|422|nv12|i420 file` decodes a file's video track through the Media
-  Kit and prints the decoder, the rate and the processor time; `-I f.264`
-  is the isolation test: a second team (the victim) allocates a buffer and
-  this one decodes the first picture with words that write the output
-  into it and read the slice from it, and tries `clone_area()` of it.
+  f.264 -pix_fmt nv12 -f framemd5 ref.framemd5`; ten bits as P010, H.264
+  4:2:2 as NV16 and P210); `f.ivf` (VP9) is checked against libvpx's
+  per-frame MD5s (I420, 16 bit samples for ten bits: the test vectors'
+  `.md5` files, or FFmpeg's framemd5 of `yuv420p`/`yuv420p10le`); `-f`
+  prints the instruction words without the device (also on a Linux host);
+  `-m rgb32|422|nv12|i420|p010 file` decodes a file's video track through
+  the Media Kit and prints the decoder, the rate and the processor time;
+  `-I f.264` is the isolation test: a second team (the victim) allocates
+  a buffer and this one decodes the first picture with words that write
+  the output into it and read the slice from it, and tries `clone_area()`
+  of it.
   `AVD_TEST_QP_MIN=n` and `AVD_TEST_PAD=n` change every picture's words
   (how #292 was narrowed down). The test hooks are compiled into
   `avd_decode` only (`AVD_TEST_HOOKS`), not into the add-on.
@@ -4204,62 +4210,222 @@ timeouts or resets in about 40,000 pictures. A decode still looks at the
 status register every 20 ms while it waits, so a lost word would cost
 20 ms, not a reset. `interrupts false`: polled again, the same output.
 
+### Ten bits, 4:2:2 and VP9 (#294, 2026-12-05)
+
+The pipes decode more than eight bit 4:2:0 H.264 and HEVC Main; as before,
+user land builds their words, no firmware (commit 5c55981fbf on
+`apple-hwtest`).
+
+- **Ten bits** (HEVC Main 10, H.264 High 10, VP9 profile 2): the header's
+  bit depth fields (luma bits 15-18, chroma 19-23); without the header's
+  "packed" flag the pipe writes P010 (two bytes a sample, the sample in
+  the top ten bits), so the output rows are twice as long; the reference
+  pictures' tile data takes two bytes a sample (their tile headers do not
+  grow), the line buffers were already made for ten bits. Nothing else:
+  weighted prediction, PCM and WPP as for eight bits.
+- **H.264 4:2:2** (High 4:2:2, eight and ten bits): the chroma plane has as
+  many rows as the luma one (NV16, P210). sunxi_cedar's `h264_parse` takes
+  such streams only for a caller that sets `H264State.highProfiles` (the
+  Cedar engine does not decode them and leaves it 0).
+- **VP9** (`AvdVp9.cpp`, VP 3, "done" 0x20000, "error" 0x10000): the header
+  in the order of eiln's avid trace of macOS, its fields from the MIT
+  avd-inst.h and (facts only) the Asahi Linux driver: the flag word
+  (references and their sign bias, reference mode, frame parallel,
+  context refresh, filter, high precision motion vectors, error
+  resilience, the last frame's motion vectors, segmentation), eight
+  segment feature words, quantiser and loop filter words, the buffers
+  kept between frames (probabilities, symbol counts, segment line, the
+  last frame's motion vectors), the line buffers, the output, then the
+  references (size, scale, the four parts of their pipe's copy); then a
+  tile at a time (data address, size, the tile's superblocks) with an exec
+  word between, and the post-processing pipe started once a tile. The
+  frame's probabilities go to memory in the pipe's layout (1905 bytes; for
+  intra frames the key frame partition and chroma mode probabilities,
+  libvpx's BSD tables); the pipe writes back the symbol counts (12252
+  bytes), mapped to libvpx's FRAME_COUNTS for sunxi_cedar's `vp9_parse`,
+  which does the forward updates, the backward adaptation, superframes,
+  hidden and shown-again frames and the reference slots. Refused (FFmpeg
+  decodes them): profiles 1 and 3 (4:4:4, 4:2:2, 4:4:0), twelve bits,
+  pictures under 64x64 or over 4096.
+- **Found on the Mac:** the reference scale word has the vertical scale in
+  its top half; the Asahi Linux driver's order (horizontal on top) fails
+  every picture whose reference has another aspect (vp90-2-05-resize 3 of
+  10, vp90-2-18-resize 94 of 100; `AVD_VP9_VARIANT=16` brings it back).
+  The other disputed words (one buffer of the last frame's motion vectors
+  for reading and writing, as the Asahi driver has it, against eiln's two
+  in turn) needed no change: the defaults pass everything.
+- **Media Kit:** `00_apple_avd` registers VP9 (FFmpeg's codec 167) and
+  takes Main 10, High 10 and High 4:2:2 streams instead of handing them to
+  FFmpeg. Ten bit pictures go out as 'P010' (airTime asks for it for ten
+  bit streams, for its tone mapping), or rounded to eight bits for 'NV12',
+  'I420', B_YCbCr422 and B_RGB32: the Media Kit has no deeper YCbCr colour
+  space and the app_server shows none (B_RGBA64 and B_RGB48 exist, but no
+  driver or view takes them). 4:2:2 goes out as B_YCbCr422 as it is, as
+  4:2:0 (every other chroma row) in the others. A stream whose pictures
+  change their size in the middle ends there (B_MEDIA_BAD_FORMAT, as with
+  sunxi_cedar: nothing renegotiates); `avd_decode` decodes such streams
+  byte-exact.
+- **airTime 1.0.0-43** (airos-works/airTime a7a64d2, main): HEVC Main 10
+  and VP9 (profiles 0 and 2) in its `00_apple_avd` entry.
+
+Results on the M1 iMac (full image of 5c55981fbf; `m1imac/run/avd/
+results-294/`, `run/avd/clips/`; vectors and clips are not committed):
+
+| Suite | Result |
+| --- | --- |
+| HEVC Main 10: 10 JCT-VC MAIN10 streams (WP_A/B, WPP_A-F, DBLK_A, INITQP_B), 4 of the Pi's suite (2160p, 1000x562, WPP with slices, 1080p), a film clip, x265 1080p and 2160p | 16 + 2 of 16 + 2 byte-exact (P010 framemd5) |
+| VP9 profile 0: the 303 libvpx vp90-2 vectors of the Cubie work | 242 of 242 byte-exact (libvpx MD5s); 61 refused (60 under 64x64, the 19200x108 one) |
+| VP9 profile 2: vp92-2-20-10bit-yuv420; libvpx 1080p and 2160p clips of profiles 0 and 2 (tiles, alt-ref superframes, backward adaptation) | 1 + 4 of 1 + 4; vp93 (4:2:2) refused |
+| H.264 High 4:2:2: the 12 progressive Hi422FR conformance streams (8 and 10 bit) | 12 of 12 byte-exact (NV16/P210); the 4 interlaced Hi422FREXT refused |
+| H.264 High 10 and High 4:2:2 x264 streams (CABAC, CAVLC, B, weighted, 8x8 and scaling lists, 1080p) | 9 of 9 |
+| H.264 Main/High eight bit (regression) | 113 pass, 0 fail, 2 unsupported (as before) |
+| HEVC Main (regression) | 161 of 163 (SAODBLK_A/B: FFmpeg 6.1 is wrong, as before) |
+
+Through the Media Kit (`avd_decode -m`), processor time a picture, the
+decoder against the FFmpeg add-on (`APPLE_AVD_SOFTWARE=1`), B_RGB32:
+
+| Clip | Decoder | Software | Rate (decoder) |
+| --- | --- | --- | --- |
+| HEVC Main 10 2160p | 5.6 ms (NV12 2.9, P010 3.9) | 136.5 ms | 119 against 32 pictures/s |
+| VP9 2160p | 4.8 ms (NV12 2.3) | 29.9 ms | 111 against 90 |
+| VP9 profile 2 2160p | 5.9 ms (NV12 2.9, P010 4.1) | 50.6 ms | 110 against 42 |
+| VP9 1080p | 1.3 ms (NV12 0.67) | 9.3 ms | 410 against 257 |
+| H.264 High 4:2:2 10 bit 1080p | 1.8 ms | 25.3 ms | 331 against 145 |
+
+airTime (`run/avd/tools/airtime-play.sh`, the cross-built 1.0.0-43):
+2160p30 HEVC Main 10 and VP9 and 1080p30 VP9 at 30 pictures a second, none
+dropped, on "Apple M1 video decoder"; processor time of airTime's threads
+in 10 s, decoder against software: HEVC Main 10 2160p 3.06 against
+15.1 s, VP9 2160p 1.73 against 4.87 s.
+
+Soak (`run/avd/tools/soak-294.sh 20`, `run/avd/results-294/soak/`): 20
+minutes with GLTeapot on the GPU and the performance counters counting,
+without a pause: a 2160p HEVC Main 10 (I420), a 2160p VP9 (B_RGB32) and a
+1080p VP9 profile 2 ('P010') Media Kit decode (205, 128 and 137 runs, all
+complete on `apple_avd`), the 2160p VP9 clip, a 2160p Main 10 stream, the
+ten bit 4:2:2 Hi422FR13, the 2160p H.264 clip against their references
+(23, 151, 3753 and 15 runs, all byte-exact) and the vp90-2-0* vectors (15
+suites, 162 of 162 each): about 183,000 pictures, no timeout, no reset,
+no DART fault; free memory 14.39 GB at the start, 15.36 GB at the end.
+
+Test steps (the vectors: `m1imac/run/avd/hevc10/vec`, `run/avd/vp9/vec`
+and `vec10`, `run/avd/h264x/vec` and `conf`, clips `run/avd/clips` with
+`make.sh`; copy them to `~/avd` after every install):
+
+	avd_decode -q -c f.p010.framemd5 f.265          # HEVC Main 10
+	DIR=~/avd/vp9 runall-vp9.sh 'vp9*'               # every VP9 vector
+	avd_decode -q -c f.framemd5 h264-hi422-*.264      # NV16 / P210
+	avd_decode -m p010 clips/bbb2160-hevc10.mkv       # Media Kit, 'P010'
+	sh soak-294.sh 20                                  # all at once, GPU busy
+
 ### Not done, and how
 
-1. **Interrupts.** The pipes' interrupts go to the Cortex-M3; the driver
-   polls (spin 50 us, then `snooze(50)`). Asahi's MIT `avd-fw` forwards
-   them to the mailbox, whose interrupt reaches the AIC (540): it needs a
-   Thumb compiler the build server lacks (airos-works/haiku#293).
-2. **VP9.** eiln's MIT model has VP9 parsing but no decoder part; the
-   Asahi Linux driver (GPL) has one (facts only). A round of its own
-   (#294). HEVC: above.
-3. **Ten bits and 4:2:2.** The pipe does them (eiln); the decoder refuses
-   them for now and the FFmpeg add-on decodes.
-4. **The pipe's own caches between clients.** The DART keeps clients
+1. **The pipe's own caches between clients.** The DART keeps clients
    apart; whether the pipe keeps anything of one client's picture (line
    buffers, reference caches) for the next is not known. Pictures of
-   different clients interleave byte-exact in the soak.
+   different clients interleave byte-exact in the soaks.
+2. **HEVC 4:2:2 and 4:4:4, twelve bits (RExt), VP9 profiles 1 and 3.** The
+   pipes are said to do them (the Asahi Linux driver's comments); the
+   parsers refuse RExt (hevc_parse) and VP9 4:4:4/4:2:2 (vp9_parse) and
+   the output and reference layouts of 4:4:4 are not known. About 2 days
+   with streams to test (x265 and libvpx make them), FFmpeg meanwhile.
+3. **Pictures that change their size in the middle of a Media Kit stream**
+   (adaptive streaming): the add-on ends the stream as sunxi_cedar's does;
+   scaling the new pictures to the negotiated size in the copy would keep
+   them playing (half a day).
+4. **Fields** (interlaced H.264, the Hi422FREXT conformance streams) are
+   still FFmpeg's.
 
-## CPU performance counters: not done, the plan (2026-12-05)
+## CPU performance counters (2026-12-05)
 
-What exists: `arch_int_apple_aic.cpp` only masks the PMU's FIQ
-(`PMCR0_EL1` interrupt mode, `UPMCR0_EL1`). air/OS has no performance
-counter interface on any architecture: `profile` samples threads with
-timers (the debugger's profiling timer), not with counters.
+Cycle and instruction counts per thread, per team and per CPU from the
+M1's own performance monitor (commit 7968581779 on `apple-hwtest`), and
+the `pmcstat` tool. Sampling for `profile` (overflow interrupts) is the
+next step, not done.
 
 The M1's PMU is Apple's own, not ARM's PMUv3: ten counters per core,
 `PMC0_EL1` (cycles) and `PMC1_EL1` (instructions retired) fixed,
 `PMC2`-`PMC9` programmable with events chosen in `PMESR0/1_EL1`;
-`PMCR0_EL1` enables them and raises an FIQ on overflow (`PMCR0` bit 11,
-the interrupt the AIC code already looks at), `PMCR1_EL1` chooses EL0
-and EL1 counting (the counters' width, said to be 47 bits, to be checked). The register facts are in
-the Linux driver (`apple_m1_cpu_pmu.c`, GPL: facts only) and in m1n1
-(MIT, pre-relicence branch). Plan:
+`PMCR0_EL1` switches them on and says how an overflow interrupts (FIQ:
+`PMCR0` bit 11, the interrupt the AIC code turns off), `PMCR1_EL1` at
+which exception levels each counter counts (a byte a level, a bit a
+counter). The register facts are m1n1's (MIT, `src/cpu_regs.h`,
+`proxyclient/experiments/lap.py`).
 
-1. **Counting (2-3 days):** a kernel module that programs PMC0/PMC1 per
-   core and saves them per thread at context switch (a hook in the
-   arm64 `arch_thread_context_switch()`), and a syscall or a device
-   `/dev/misc/apple_pmu` for "cycles and instructions of this thread /
-   team / the system"; a `pmcstat <command>`-like tool (IPC, cycles per
-   core type, P- against E-cores). Tested against a known loop.
-2. **Sampling for `profile` (1-2 weeks):** overflow FIQs routed from
-   the AIC code to the module (today they are masked), a sample per N
-   cycles or instructions taken at FIQ time (the interrupted PC and a
-   frame-pointer stack walk; FIQs can arrive inside kernel critical
-   sections, so the sample goes into a per-CPU buffer without locks),
-   then the existing profiling buffer of the debugger interface
-   (`user_debug` profiling, today filled by the timer) takes those
-   samples instead of the timer's: `profile -e cycles|instructions`.
-   Event selection for PMC2-9 needs the event numbers (Linux' table,
-   facts only).
-3. **Generic interface (1 week, optional):** the same for x86 (PMU
-   architectural events) so that `profile` has one option on every
-   platform.
+- **Kernel, generic** (`src/system/kernel/cpu_counters.cpp`,
+  `headers/private/kernel/cpu_counters.h`): a backend of an architecture
+  (start, stop, read the cycle and instruction counters, which CPUs are
+  efficiency cores) registers itself; nothing else of this runs without
+  one. While counting is on, every context switch (`switch_thread()`)
+  gives what the counters went up by since the last one to the leaving
+  thread and its team (atomically: several CPUs run a team's threads), and
+  per CPU. A thread that exits counts its last slice first; a team that
+  is gone adds its own and its children's figures to its parent's
+  "children" (in `team_remove_team()`, as the dead children's times), so
+  a program can read what a command it ran counted. Reads first count the
+  running threads' slices on every CPU (an inter-processor call), so a
+  running thread's figures are up to date. A counter that went down (a
+  core powered off, or a wrap after days) makes that slice count nothing.
+- **User interface**: the generic syscall subsystem `cpu_counters`
+  (`headers/private/system/cpu_counters_defs.h`): info, start, stop (a use
+  count: counting runs while a caller that started it has not stopped
+  it), a thread's, a team's, a team's children's and each CPU's figures:
+  cycles, instructions, and the part of each on efficiency cores. It
+  exists only where a backend registered.
+- **Apple backend** (`arch/arm64/arch_cpu_counters_apple.cpp`): PMC0 and
+  PMC1 on in `PMCR0`, counting at EL0, EL1 and EL2 in `PMCR1`, no
+  interrupts; registered from `arch_cpu_init_post_modules()` only when
+  every CPU's MIDR has Apple's implementer code (0x61): other arm64 boards
+  and other architectures register nothing, and their context switch
+  only reads a flag that stays false.
+- **`pmcstat`** (`src/bin/pmcstat`, in arm64 images): `pmcstat command`
+  runs a command and prints its cycles, instructions, instructions a
+  cycle, the performance and efficiency cores' shares, its processor time
+  and the average clock that gives; `-p team`, `-t thread` the figures of
+  a running team or thread while counting is on (`-1` switches it on,
+  `-0` off), `-s seconds` each CPU's over that time, `-i` what there is.
 
-Risks: an FIQ storm, or an overflow interrupt left pending, wedges the
-core, and natively there is no console to see it (try under m1n1's
-hypervisor first, which may itself not pass the PMU through); whether a
-core in deep WFI keeps its counters is to be found out.
+Results on the M1 iMac (`m1imac/run/pmu/`, the test program
+`run/pmu/pmc_loop.c`, a loop of "subs; b.ne"):
+
+| Test | Cycles | Instructions |
+| --- | --- | --- |
+| `pmcstat pmc_loop loop 1e9` | 1,002,108,823 (2.98 GHz over 0.336 s) | 2,002,702,290 (IPC 1.998) |
+| four threads of it | 4,004,687,671 | 8,003,999,421 |
+| eight threads | performance cores 5.31 * 10^9, efficiency 2.70 * 10^9 | 10.60 and 5.40 * 10^9 |
+| the loop in 200 parts, 5 ms sleeps between (deep WFI, switches) | 1,003,573,832 | 2,003,635,549 |
+| 10^6 `get_thread_info()` calls | 966,685,357 | 1,008,377,663: about 1,000 a call, the kernel's (EL2) counted |
+| `pmc_loop self 1e9` (its own thread, through the syscall) | 1,000,362,337 | 2,000,220,940 |
+| `pmcstat -s 1` with two threads of the loop | the two busy cores 2,988,042,346 each (2.988 GHz, the performance cluster's top) | IPC 2.000; idle efficiency cores in WFI count almost nothing |
+| `pmcstat -p` of a running loop, twice | 1.49 then 2.39 * 10^9 | up to date at each read |
+
+The 20 minute soak of the video decoder (`soak-294.sh`, above) ran with
+counting on: the kernel team (the idle threads with it) counted 3.45 *
+10^12 cycles, nothing went wrong.
+
+On another arm64 machine: the same image booted in QEMU (`virt`, four
+Cortex-A72; `tools/apple-silicon/qemu-image-test.sh`): no "cpu counters"
+line in the syslog (the Mac's says "cpu counters: Apple PMU"), and
+`pmcstat -i` says the processors have no performance counters the kernel
+knows.
+
+### Sampling for `profile`: not done, the plan
+
+1. Overflow interrupts: `PMCR0` FIQ mode and the PMI enable bits of
+   PMC0/PMC1, the AIC code passing a counter overflow (`PMCR0` bit 11) to
+   the backend instead of turning it off, the counter preset to
+   2^47 - N; at the FIQ a sample of the interrupted PC (and a frame
+   pointer stack walk) into a per-CPU buffer without locks (FIQs come
+   inside spinlocks), drained into the debugger's profiling buffer
+   (`user_debug` profiling, today filled by the profiling timer) so that
+   `profile -e cycles|instructions` works unchanged otherwise. About a
+   week, mostly the debugger side and the FIQ safety; try under m1n1's
+   hypervisor first (a wedged core shows no console natively).
+2. Events for PMC2-9 (cache misses, branch mispredictions): the event
+   numbers are in the Linux driver's table (GPL: facts only). 2-3 days
+   with a test for each.
+3. Another backend (x86's architectural events) makes the interface and
+   `pmcstat` work on the PCs too: about a week.
 
 ## The NVRAM, read only (2026-12-05)
 

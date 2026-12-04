@@ -88,6 +88,7 @@ AvdEngine::AvdEngine(AvdDevice& device)
 	fWidth(0),
 	fHeight(0),
 	fChromaFormat(1),
+	fBitDepth(8),
 	fStride(0),
 	fLumaSize(0),
 	fPictureSize(0),
@@ -106,7 +107,16 @@ AvdEngine::AvdEngine(AvdDevice& device)
 	fContextColumn(0),
 	fQ1Row(-1),
 	fQ1Column(-1),
-	fHevcVariant(0)
+	fHevcVariant(0),
+	fVp9(false),
+	fVp9BuffersWidth(0),
+	fVp9BuffersHeight(0),
+	fVp9Width(0),
+	fVp9Height(0),
+	fVp9Variant(0),
+	fVp9HaveLast(false),
+	fVp9LastSegmentation(false),
+	fVp9LastIntra(false)
 #ifdef AVD_TEST_HOOKS
 	, fTestHook(NULL),
 	fTestCookie(NULL)
@@ -115,6 +125,7 @@ AvdEngine::AvdEngine(AvdDevice& device)
 	memset(fReferenceOffsets, 0, sizeof(fReferenceOffsets));
 	memset(fTileOffsets, 0, sizeof(fTileOffsets));
 	memset(fHevcLineOffsets, 0, sizeof(fHevcLineOffsets));
+	memset(fVp9Offsets, 0, sizeof(fVp9Offsets));
 	fError[0] = '\0';
 }
 
@@ -131,33 +142,45 @@ AvdEngine::Unconfigure()
 	fDevice.Free(fTiles);
 	fDevice.Free(fSlices);
 	fDevice.Free(fHevcLines);
+	fDevice.Free(fVp9Buffers);
 	fConfigured = false;
 	fHevc = false;
+	fVp9 = false;
 	fWidth = fHeight = 0;
 }
 
 
 /*!	The output picture and the reference picture of a stream of this
 	geometry (\a height in luma rows as the pipe writes them).
+	More than eight bits: the pipe writes P010 (two bytes a sample, the
+	sample in the top ten bits; the Asahi Linux driver's output format for
+	ten bits without the header's "packed" flag) and its reference
+	pictures take two bytes a sample too.
 */
 void
-AvdEngine::_ConfigureOutput(uint32 width, uint32 height, uint32 chromaFormat)
+AvdEngine::_ConfigureOutput(uint32 width, uint32 height, uint32 chromaFormat,
+	uint32 bitDepth)
 {
 	fWidth = width;
 	fHeight = height;
 	fChromaFormat = chromaFormat;
+	fBitDepth = bitDepth;
+	uint32 sampleSize = bitDepth > 8 ? 2 : 1;
 
-	// the output: NV12, rows of a multiple of 64 bytes; the chroma from a
-	// multiple of 16 rows on (H.264 pictures are that already)
-	fStride = (uint32)round_up(width, 64);
+	// the output: NV12 (P010), rows of a multiple of 64 bytes; the chroma
+	// from a multiple of 16 rows on (H.264 pictures are that already)
+	fStride = (uint32)round_up(width * sampleSize, 64);
 	fLumaSize = (size_t)fStride * round_up(height, 16);
 	size_t chromaSize = fChromaFormat == 2 ? fLumaSize : fLumaSize / 2;
 	fPictureSize = fLumaSize + chromaSize;
 
-	// the reference picture: four parts (avid/decoder.py, calc_rvra())
+	// the reference picture: four parts (avid/decoder.py, calc_rvra());
+	// the luma's and the chroma's tile data twice as large for more than
+	// eight bits (the Asahi Linux driver: 32x32 luma and 16x16 chroma
+	// tiles of whole bytes a sample), their tile headers the same
 	size_t ws = round_up(width, 32);
 	size_t hs = round_up(height, 32);
-	size_t size0 = ws * hs + ws * hs / 4;
+	size_t size0 = (ws * hs + ws * hs / 4) * sampleSize;
 	size_t size2 = fChromaFormat == 0 ? 0
 		: fChromaFormat == 1 ? size0 / 2 : size0;
 	size_t size1 = (size_t)next_power_of_two(width)
@@ -191,13 +214,14 @@ AvdEngine::ConfigureH264(const H264Sps& sps)
 	uint32 width = sps.widthMbs * 16;
 	uint32 height = sps.heightMapUnits * 16 * (sps.frameMbsOnly ? 1 : 2);
 	if (fConfigured && !fHevc && width == fWidth && height == fHeight
-		&& (uint32)sps.chromaFormatIdc == fChromaFormat) {
+		&& (uint32)sps.chromaFormatIdc == fChromaFormat
+		&& (uint32)sps.bitDepthLuma == fBitDepth) {
 		return B_OK;
 	}
 	Unconfigure();
 	if (width < 64 || height < 64 || width > 4096 || height > 4096)
 		return B_NOT_SUPPORTED;
-	_ConfigureOutput(width, height, sps.chromaFormatIdc);
+	_ConfigureOutput(width, height, sps.chromaFormatIdc, sps.bitDepthLuma);
 
 	// motion vectors of a picture ("SPS tile"): avid's size, or the Asahi
 	// Linux driver's, whichever is larger

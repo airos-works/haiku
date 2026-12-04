@@ -18,6 +18,7 @@
 
 #include <AutoDeleter.h>
 #include <cpu.h>
+#include <cpu_counters.h>
 #include <debug.h>
 #include <interrupts.h>
 #include <kernel.h>
@@ -309,6 +310,10 @@ switch_thread(Thread* fromThread, Thread* toThread)
 
 	// stop CPU time based user timers
 	stop_cpu_timers(fromThread, toThread);
+
+	// the performance counters' share of each (where there are any)
+	if (gCpuCountersActive)
+		cpu_counters_switch(fromThread, toThread);
 
 	// update CPU and Thread structures and perform the context switch
 	cpu_ent* cpu = fromThread->cpu;
