@@ -884,9 +884,9 @@ Vulkan 1.4.328. CPU times are the kit's eight threads.
   (`HK_PERF=nobarrier`, wrong results) is no faster, and neither is
   `norobust`. The many small layers of MobileNet keep few of the GPU's
   lanes busy.
-- A 30-minute soak (as a guest of m1n1's hypervisor: natively the Mac
-  has a hang under process churn that is not the GPU's,
-  airos-works/haiku#334) with MobileNet V2 and the encoder running on the
+- A 30-minute soak (first as a guest of m1n1's hypervisor, and natively
+  once the Mac's hang under process churn, which was not the GPU's, was
+  fixed: airos-works/haiku#334) with MobileNet V2 and the encoder running on the
   GPU all along, GL, Vulkan and the video decoder working beside them and
   `neural compare` every minute: every check passed. A small network
   waits behind a large one on the GPU (MobileNet V2 25 to 98 ms a run
