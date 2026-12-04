@@ -272,6 +272,19 @@ test_dp()
 		printf("description wrong\n");
 		failures++;
 	}
+	// what the lab's adapter sent (a plug: its pins are in the other field)
+	uint8_t adapter[TPS_DP_SID_STATUS_SIZE] = { 0x03,
+		0x00, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00,
+		0x06, 0x08, 0x00, 0x00, 0x05, 0x0c, 0x00, 0x00 };
+	cd321x_parse_dp_sid(adapter, &sid);
+	cd321x_describe_dp(0x571, &sid, line, sizeof(line));
+	printf("%s\n", line);
+	if (strstr(line, "UFP_D capable, pins as DFP_D -, as UFP_D CD, plug")
+			== NULL
+		|| strstr(line, "HPD low") == NULL) {
+		printf("adapter description wrong\n");
+		failures++;
+	}
 	cd321x_describe_dp(0x571, NULL, line, sizeof(line));
 	printf("%s\n", line);
 	if (strstr(line, "HPD low (no display)") == NULL)

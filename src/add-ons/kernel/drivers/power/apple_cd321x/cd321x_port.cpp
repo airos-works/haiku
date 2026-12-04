@@ -104,10 +104,15 @@ cd321x_describe_dp(uint32_t dataStatus, const cd321x_dp_sid_status* sid,
 	if (sid == NULL || length < 0 || (size_t)length >= size)
 		return;
 
+	// Without a receptacle (a plug: an adapter, a captive cable) the two
+	// pin fields of the capabilities change places (VESA 5.2.1)
 	char configured[8], dfp[8], ufp[8];
+	bool receptacle = (sid->mode_data & DP_CAPS_RECEPTACLE) != 0;
 	pin_letters(DP_CONFIGURE_PINS(sid->configure), configured);
-	pin_letters(DP_CAPS_DFP_D_PINS(sid->mode_data), dfp);
-	pin_letters(DP_CAPS_UFP_D_PINS(sid->mode_data), ufp);
+	pin_letters(receptacle ? DP_CAPS_DFP_D_PINS(sid->mode_data)
+		: DP_CAPS_UFP_D_PINS(sid->mode_data), dfp);
+	pin_letters(receptacle ? DP_CAPS_UFP_D_PINS(sid->mode_data)
+		: DP_CAPS_DFP_D_PINS(sid->mode_data), ufp);
 	// the Status VDO's "connected" and the Capabilities VDO's "port
 	// capability" give the two roles the other way round
 	static const char* const kConnected[4] = { "nothing", "DFP_D",
@@ -130,7 +135,7 @@ cd321x_describe_dp(uint32_t dataStatus, const cd321x_dp_sid_status* sid,
 			? "the partner as UFP_D" : "USB", configured,
 		DP_CONFIGURE_SIGNALLING(sid->configure), sid->mode_data,
 		kCapable[DP_CAPS_PORT(sid->mode_data)], dfp, ufp,
-		(sid->mode_data & DP_CAPS_RECEPTACLE) != 0 ? ", receptacle" : "");
+		receptacle ? ", receptacle" : ", plug");
 }
 
 

@@ -19,8 +19,10 @@
 	   asks for.
 	3. RTKit: the coprocessor's CPU started, hello, the list of endpoints,
 	   its power state "on" and the main CPU's; the firmware's log goes to
-	   the syslog. Then it is put to sleep, its CPU stopped, and its power
-	   domain switched off again: nothing of it stays on.
+	   the syslog. Then it is left as it was found: quiesced if its CPU ran
+	   (iBoot starts it on the M1 iMac, display or not, as it does the
+	   built-in one's), else put to sleep, its CPU stopped and its power
+	   domain off again.
 
 	With "crossbar_test true" it also tries the display crossbar of the
 	back-left port (mux@50304c000, "apple,t8103-display-crossbar"), which
@@ -66,10 +68,13 @@ extern "C" {
 #define SETTINGS_NAME		"apple_dcpext"
 #define DEVICE_NAME			"misc/apple_dcpext"
 
-// the window of device addresses for RTKit's buffers: above what iBoot
-// mapped (the firmware's data and heap, below 0x1300000), in the low 4 GiB
-// the DART translates
-#define BUFFER_WINDOW_BASE	0x80000000ULL
+// windows of device addresses for RTKit's buffers: above what iBoot mapped
+// (the firmware's data and heap, below 0x1300000), below the 0xfc000000 the
+// DART translates. A window stays taken in iBoot's table once used (its
+// tables stay too: the coprocessor may still use them), so a second run in
+// the same boot takes the next.
+static const uint64 kBufferWindows[] = {
+	0x80000000ULL, 0xa0000000ULL, 0xc0000000ULL, 0xe0000000ULL };
 #define BUFFER_WINDOW_SIZE	0x10000000ULL
 
 #define LOG_SIZE			8192
@@ -318,6 +323,8 @@ crossbar_test()
 		&& (xbar.Read(XBAR_OUT_PCLK1_EN) & XBAR_ATC_DPPHY) != 0;
 	xbar.SelectForPhy(-1, 0);
 	xbar.Dump("disconnected again");
+	snooze(1000);
+	xbar.Dump("1 ms later");
 	bool released = (xbar.Read(XBAR_ATC_EN) & XBAR_ATC_DPPHY) == 0
 		&& (xbar.Read(XBAR_DISPEXT_EN) & 1) == 0;
 	note("crossbar %#" B_PRIxPHYSADDR ": selection %s, release %s\n", base,
@@ -457,8 +464,10 @@ read_fdt(DcpExt& ext)
 	returns; the power domains are the caller's.
 */
 static status_t
-start_coprocessor(DcpExt& ext)
+start_coprocessor(DcpExt& ext, bool* _wasRunning)
 {
+	// until it is known: as if it ran, so that its power stays as found
+	*_wasRunning = true;
 	AppleDart dart;
 	status_t status = dart.Init(ext.dart_node, true);
 	if (status == B_OK) {
@@ -469,8 +478,16 @@ start_coprocessor(DcpExt& ext)
 		}
 	}
 	if (status == B_OK) {
-		status = dart.AdoptStream(ext.stream, BUFFER_WINDOW_BASE,
-			BUFFER_WINDOW_SIZE);
+		status = B_BUSY;
+		for (size_t i = 0; i < B_COUNT_OF(kBufferWindows) && status == B_BUSY;
+				i++) {
+			status = dart.AdoptStream(ext.stream, kBufferWindows[i],
+				BUFFER_WINDOW_SIZE);
+			if (status == B_OK) {
+				note("buffers at %#" B_PRIx64 " of its DART\n",
+					kBufferWindows[i]);
+			}
+		}
 	}
 	if (status != B_OK) {
 		note("DART: %s\n", strerror(status));
@@ -485,8 +502,9 @@ start_coprocessor(DcpExt& ext)
 		note("RTKit: %s\n", strerror(status));
 		return status;
 	}
-	note("the coprocessor's CPU %s\n", rtkit.IsRunning()
-		? "runs already (someone started it)" : "is stopped, as expected");
+	*_wasRunning = rtkit.IsRunning();
+	note("the coprocessor's CPU %s\n", *_wasRunning
+		? "runs already (iBoot started it)" : "is stopped: started here");
 
 	bigtime_t start = system_time();
 	status = rtkit.Boot();
@@ -515,6 +533,11 @@ start_coprocessor(DcpExt& ext)
 			note("the firmware crashed after the handshake\n");
 	}
 
+	if (*_wasRunning) {
+		// as the boot loader left it, as apple_dcp leaves the built-in one
+		note("left running, quiesced: %s\n", strerror(rtkit.Quiesce()));
+		return status;
+	}
 	status_t sleep = rtkit.Sleep();
 	note("put to sleep, its CPU stopped: %s\n", strerror(sleep));
 	return status;
@@ -543,12 +566,15 @@ bring_up(DcpExt& ext)
 		return status;
 	}
 
-	status = start_coprocessor(ext);
+	bool wasRunning;
+	status = start_coprocessor(ext, &wasRunning);
 
 	// the DART and RTKit objects are gone: nothing touches its registers
 	// any more
-	apple_pmgr_power_off_index(ext.node, 0, "apple_dcpext");
-	note("power domain off again\n");
+	if (!wasRunning) {
+		apple_pmgr_power_off_index(ext.node, 0, "apple_dcpext");
+		note("power domain off again\n");
+	}
 	return status;
 }
 

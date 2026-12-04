@@ -1767,6 +1767,39 @@ at 115 lux, 1000 lux -> 0.56, 0 lux -> 0.05; with the real sensor (0
 lux at night) switched on at 0.6 it went to 0.70 (0.15 + the saved
 offset 0.55); switched off, `screenmode -b` stays where it is put.
 
+## External displays (branch `apple-dpalt`, 2026-12-05)
+
+Not merged, nothing on by default; the lab has no USB-C monitor.
+[DP-ALT.md](DP-ALT.md) has what the M1 needs, what the branch adds, what was
+seen on this Mac, the test plan for the day a display is plugged in, and the
+estimates (also for Thunderbolt). In short: the port controller had entered
+DisplayPort alternate mode by itself with the lab hub's AV adapter function
+(pin assignment D, HPD low); the Type-C PHY set up for USB 3 + DisplayPort
+read back as written while USB 3 ran beside it (82.8 MB/s); the external
+display coprocessor, which iBoot had already started, and again after it
+was stopped, answered RTKit's handshake in 4 ms with its display endpoints;
+the back-left crossbar took dispext0 and read back (one enable bit stays set
+after the release).
+
+To try it: build an image from the branch, then on the Mac
+
+	printf 'dp_alt_mode true\n' > ~/config/settings/kernel/drivers/apple_cd321x
+	printf 'apple_dp_alt true\napple_usb3_initial true\n' > ~/config/settings/kernel/drivers/xhci
+	tools/lab.sh tofedora && tools/lab.sh airos
+	tools/lab.sh alog 'apple_cd321x|xhci: usb@5'
+
+and for the coprocessor (a driver in no image; copying it into `bin` loads it
+at once, so the settings first):
+
+	printf 'enable true\ncrossbar_test true\n' > ~/config/settings/kernel/drivers/apple_dcpext
+	N=/boot/system/non-packaged/add-ons/kernel/drivers
+	mkdir -p $N/bin $N/dev/misc; cp apple_dcpext $N/bin/apple_dcpext.new
+	mv $N/bin/apple_dcpext.new $N/bin/apple_dcpext; ln -s ../../bin/apple_dcpext $N/dev/misc/
+	ls /dev/misc; cat /dev/misc/apple_dcpext
+
+Not to forget: the coprocessor stays as the driver leaves it until the next
+restart (iBoot starts it again then).
+
 ## The panel's backlight (display coprocessor)
 
 `src/add-ons/kernel/drivers/graphics/apple_dcp` sets the built-in panel's
