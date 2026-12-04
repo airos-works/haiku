@@ -4114,3 +4114,40 @@ partition: `lab.sh bundle --var "chosen.asahi,efi-system-partition=<PARTUUID>"`
 Haiku loader on partition 4), then `tools/pi/grub_pick_first.sh` holds the
 up arrow from GRUB's first line to stop its countdown (drawing the menu over
 the serial line takes longer than the timeout).
+
+## The product image and the SSD's write rule (2026-12-04)
+
+Branch `apple-generic`: the loader's check for unsupported chips, the
+SSD's write rule without settings (`gpt_policy.h`), `xhci` leaving PCIe
+controllers behind a DART alone, the product image (no lab variables;
+airos-ci target `apple`). Host-tested only (`tools/apple-silicon/dtb-check.sh`).
+
+### Test steps
+
+1. **The product image boots** (no lab overlay: no serial shell, no network,
+   so natively and judged by the screen, or as a hypervisor guest by its
+   serial log): `lab.sh ssd build-generic-airos/airos-apple.img` writes it
+   into the airOS partition with the build's loader on Fedora's ESP, then
+   `lab.sh airos`. Expect the desktop at 200 %, Wi-Fi firmware imported
+   (the Network preferences list networks), GPU (GLInfo).
+2. **The SSD's write rule**, as a hypervisor guest first (`lab.sh bundle
+   --efi <loader>; lab.sh boot`) with the product image on the SSD: the
+   syslog says "partition 10 (blocks 89056006 to 98784773) is air/OS's:
+   writable" (the lab's partition is named airOS) and nothing else; the BFS
+   volume mounts read-write, grows on first boot; `dd` to a raw block of
+   another partition (`/dev/disk/nvme/0/raw` at block 1000) is refused
+   ("outside what may be written"); `fstrim /boot` works; the reference
+   ranges (`run/nvme/fedref.sh`) are unchanged afterwards. Then the same
+   natively.
+3. **Rule variants without touching the table**: none needed on the Mac
+   (gpt_test.cpp covers them); never rename or retype partitions on the lab
+   Mac for this.
+4. **The loader's check lets the M1 through**: every boot above; the
+   "not supported" path cannot be seen without another Mac.
+5. **U-Boot starts a USB stick's loader**: a stick made as INSTALL.md
+   says (ESP with `BOOTAA64.EFI`, BFS partition), on the back-left port,
+   with the catcher stopped and Fedora's stage 2: does U-Boot start the
+   stick before Fedora's ESP? Watch with the hypervisor's log first
+   (`lab.sh bundle` without `--efi`, U-Boot's own boot order). If it
+   does, Fedora no longer starts while the stick is in: take it out
+   afterwards.
