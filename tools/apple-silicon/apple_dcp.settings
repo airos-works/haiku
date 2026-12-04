@@ -11,9 +11,10 @@ trace true
 # Linux does (false: leave the mode m1n1 set)
 #mode_set false
 # a system sleep powers the display pipe off and on again, as Linux does for
-# DPMS off (7.8 W of the idle Mac's 12.3 W with the backlight off); off by
-# default until someone has seen the picture come back. Read at every sleep.
-#sleep_power_off true
+# DPMS off (7.8 W of the idle Mac's 12.3 W with the backlight off); on by
+# default since the owner saw the picture come back (2026-12-04). Read at
+# every sleep.
+#sleep_power_off false
 # the boot frame buffer's format as layer 0 after the power on: w30r (as
 # m1n1 shows it) or l10r (Linux' 10 bit format)
 #sleep_layer_format l10r
