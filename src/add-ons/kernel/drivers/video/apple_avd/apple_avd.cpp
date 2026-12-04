@@ -10,6 +10,9 @@
  * /boot/home/config/settings/kernel/drivers/apple_avd says
  *
  *	enable false
+ *
+ * "interrupts false" there leaves the block's Cortex-M3 off and polls the
+ * status register while a picture decodes (as before #293).
  */
 
 
@@ -222,13 +225,16 @@ init_driver()
 	void* settings = load_driver_settings(APPLE_AVD_SETTINGS);
 	bool enabled = get_driver_boolean_parameter(settings, "enable", true,
 		true);
+	// "interrupts false": the status register is polled instead (#293)
+	bool interrupts = get_driver_boolean_parameter(settings, "interrupts",
+		true, true);
 	unload_driver_settings(settings);
 	if (!enabled) {
 		dprintf("apple_avd: off (\"enable false\" in its settings)\n");
 		return B_DEVICE_NOT_FOUND;
 	}
 
-	sAVD = new(std::nothrow) AppleAVD(node);
+	sAVD = new(std::nothrow) AppleAVD(node, interrupts);
 	if (sAVD == NULL)
 		return B_NO_MEMORY;
 	status_t status = sAVD->Init();

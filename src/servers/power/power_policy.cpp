@@ -78,7 +78,9 @@ PowerPolicy::PowerPolicy(BServer* server)
 	fLastSlept(0),
 	fLastEntry(0),
 	fLastExit(0),
-	fLastPower(-1)
+	fLastPower(-1),
+	fAutoBrightness(false),
+	fAmbientBrightness(server)
 {
 	LoadSettings();
 }
@@ -107,8 +109,12 @@ PowerPolicy::SettingsPath()
 	Deskbar and systemsleep may put the machine to sleep, where the platform
 	can wake it again: an Apple Silicon Mac, by its button or a USB keyboard)
 	and
-	"sleep_statistics false" (the machine's power read in the sleep). A
-	changed file applies to the current power source at once.
+	"sleep_statistics false" (the machine's power read in the sleep);
+	"auto_brightness false" (true: the built-in display's brightness follows
+	an ambient light sensor, where there is one; see AmbientBrightness;
+	"auto_brightness_sensor <file>" reads the lux from that file instead,
+	to test it). A changed file applies to the current power source at
+	once.
 */
 void
 PowerPolicy::LoadSettings()
@@ -167,8 +173,15 @@ PowerPolicy::LoadSettings()
 			"sleep_on_request", true, true);
 		fSleepStatistics = get_driver_boolean_parameter(handle,
 			"sleep_statistics", false, true);
+		fAutoBrightness = get_driver_boolean_parameter(handle,
+			"auto_brightness", false, true);
+		fAmbientBrightness.SetSensorPath(get_driver_parameter(handle,
+			"auto_brightness_sensor", NULL, NULL));
 		unload_driver_settings(handle);
 	}
+
+	fAmbientBrightness.SetLimit(_BrightnessLimit());
+	fAmbientBrightness.SetEnabled(fAutoBrightness);
 
 	if (fKnowSource)
 		_ApplyProfile();
@@ -193,6 +206,11 @@ PowerPolicy::SetOnAC(bool onAC)
 		printf("power_daemon: on %s\n", onAC ? "AC" : "battery");
 		_ApplyProfile();
 		batteryBrightness = fBatteryBrightness;
+
+		// automatic brightness keeps to the limit itself
+		fAmbientBrightness.SetLimit(_BrightnessLimit());
+		if (fAutoBrightness)
+			return;
 	}
 
 	// The display is dimmed on battery, and gets its brightness back when
@@ -431,6 +449,18 @@ PowerPolicy::_SetSleeping(bool sleeping)
 	fSleeping = sleeping;
 	if (!sleeping)
 		fWokeUp = system_time();
+	fAmbientBrightness.SetPaused(sleeping);
+}
+
+
+/*!	The highest level automatic brightness may set: the battery's limit
+	while on battery. The caller holds the lock. */
+float
+PowerPolicy::_BrightnessLimit()
+{
+	if (fKnowSource && !fOnAC && fBatteryBrightness > 0)
+		return std::min(fBatteryBrightness / 100.f, 1.0f);
+	return 1.0f;
 }
 
 

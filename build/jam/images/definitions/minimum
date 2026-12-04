@@ -74,6 +74,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	mountvolume
 	netstat
 	notify
+	nvram@arm64
 	open
 	package
 	package_repo
