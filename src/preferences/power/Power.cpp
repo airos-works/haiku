@@ -18,6 +18,7 @@
 
 #include <MobilePreferences.h>
 
+#include <dirent.h>
 #include <driver_settings.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +46,33 @@ static const int32 kDeepSleepMinutes[] = { 5, 15, 30, 60, 120, 240, 0 };
 static const int32 kDefaultDeepSleepMinutes = 30;
 
 
+// Whether there is an ambient light sensor for automatic brightness (as the
+// power daemon looks for one, src/servers/power/ambient_brightness.cpp).
+static bool
+has_light_sensor()
+{
+	static const char* kDirectories[] = {
+		"/dev/sensor/apple_als", "/dev/sensor/acpi_als" };
+	for (size_t i = 0; i < B_COUNT_OF(kDirectories); i++) {
+		DIR* directory = opendir(kDirectories[i]);
+		if (directory == NULL)
+			continue;
+		bool found = false;
+		while (dirent* entry = readdir(directory)) {
+			if (strcmp(entry->d_name, ".") != 0
+				&& strcmp(entry->d_name, "..") != 0) {
+				found = true;
+				break;
+			}
+		}
+		closedir(directory);
+		if (found)
+			return true;
+	}
+	return false;
+}
+
+
 class PowerWindow : public BWindow {
 public:
 	PowerWindow()
@@ -65,6 +93,15 @@ public:
 		fBatteryBrightness->SetHashMarkCount(10);
 		fDimOnBattery = new BCheckBox("dim on battery",
 			B_TRANSLATE("Dim the display when unplugged"), new BMessage(kChanged));
+
+		fHasLightSensor = has_light_sensor();
+		fAutoBrightness = new BCheckBox("auto brightness",
+			B_TRANSLATE("Adjust the brightness to the room's light"),
+			new BMessage(kChanged));
+		fAutoBrightness->SetToolTip(B_TRANSLATE("The light sensor sets the "
+			"display's brightness. A brightness you choose yourself (with the "
+			"keys or the Screen preferences) is kept, and followed from then "
+			"on when the light changes."));
 
 		fACSaving = new BCheckBox("ac saving",
 			B_TRANSLATE("Save power: slower, but quieter and cooler"),
@@ -135,13 +172,23 @@ public:
 			.Add(fExternalAwake, 1, 1)
 			.AddMenuField(fDeepSleep, 0, 2);
 
+		BBox* display = new BBox("display");
+		display->SetLabel(B_TRANSLATE("Display"));
+		BLayoutBuilder::Group<>(display, B_VERTICAL, B_USE_SMALL_SPACING)
+			.SetInsets(B_USE_DEFAULT_SPACING, B_USE_BIG_SPACING,
+				B_USE_DEFAULT_SPACING, B_USE_DEFAULT_SPACING)
+			.Add(fAutoBrightness);
+
 		fDesktop = new BGroupView("desktop", B_VERTICAL,
 			B_USE_DEFAULT_SPACING);
 		BLayoutBuilder::Group<>(fDesktop)
 			.SetInsets(B_USE_WINDOW_INSETS)
+			.Add(display)
 			.Add(battery)
 			.Add(ac)
 			.Add(lid);
+		if (!fHasLightSensor)
+			display->Hide();
 
 		// The touch layout: the same settings as table rows.
 		fMobile = new Navigator("mobile", false);
@@ -274,6 +321,14 @@ private:
 		table->RemoveRows();
 
 		if (page->Is("root")) {
+			if (fHasLightSensor) {
+				AddHeader(table, B_TRANSLATE("Display"));
+				AddSwitch(table, B_TRANSLATE("Automatic brightness"),
+					B_TRANSLATE("Adjust the brightness to the room's light"),
+					fAutoBrightness->Value() == B_CONTROL_ON,
+					_Toggle(fAutoBrightness));
+			}
+
 			AddHeader(table, B_TRANSLATE("On battery"));
 			AddSwitch(table, B_TRANSLATE("Save power"),
 				B_TRANSLATE("Slower, but the battery lasts longer"),
@@ -372,6 +427,7 @@ private:
 		const char* lid = "sleep";
 		bool externalAwake = true;
 		int32 deepSleep = kDefaultDeepSleepMinutes;
+		bool autoBrightness = false;
 
 		BPath path;
 		void* handle = _SettingsPath(path)
@@ -396,7 +452,10 @@ private:
 				NULL);
 			if (value != NULL)
 				deepSleep = atoi(value);
+			autoBrightness = get_driver_boolean_parameter(handle,
+				"auto_brightness", false, true);
 		}
+		fAutoBrightness->SetValue(autoBrightness);
 
 		fBatterySaving->SetValue(batterySaving);
 		fACSaving->SetValue(acSaving);
@@ -462,7 +521,10 @@ private:
 			<< "\nlid_closed " << kLidActions[lid]
 			<< "\nlid_closed_external_display "
 			<< (fExternalAwake->Value() == B_CONTROL_ON ? "awake" : "same")
-			<< "\ndeep_sleep_minutes " << deepSleep << "\n";
+			<< "\ndeep_sleep_minutes " << deepSleep
+			<< "\nauto_brightness "
+			<< (fAutoBrightness->Value() == B_CONTROL_ON ? "true" : "false")
+			<< "\n";
 
 		BFile file(path.Path(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
 		if (file.InitCheck() == B_OK)
@@ -476,6 +538,8 @@ private:
 	BMenuField* fLidAction;
 	BCheckBox* fExternalAwake;
 	BMenuField* fDeepSleep;
+	BCheckBox* fAutoBrightness;
+	bool fHasLightSensor;
 
 	BGroupView* fDesktop;
 	Navigator* fMobile;

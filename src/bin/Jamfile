@@ -307,6 +307,8 @@ SubInclude HAIKU_TOP src bin isp_grab ;
 SubInclude HAIKU_TOP src bin avd_decode ;
 # the lab's tool for the Apple Silicon GPU driver (apple_agx)
 SubInclude HAIKU_TOP src bin agx_tool ;
+# the NVRAM variables of Apple Silicon Macs (apple_nvram), read only
+SubInclude HAIKU_TOP src bin nvram ;
 
 if $(TARGET_ARCH) = riscv64 {
 	# StarFive JH7110 audio: output switch and test tone (from Beacon-OS)

@@ -63,3 +63,8 @@ if $(TARGET_ARCH) = arm64 {
 # the ports of a VirtIO serial device ("virtio-serial"), for the agents that
 # talk to the virtual machine's host (vm_agent)
 SubInclude HAIKU_TOP src add-ons kernel drivers misc virtio_console ;
+
+if $(TARGET_ARCH) = arm64 {
+	# the NVRAM of Apple Silicon Macs, read only
+	SubInclude HAIKU_TOP src add-ons kernel drivers misc apple_nvram ;
+}

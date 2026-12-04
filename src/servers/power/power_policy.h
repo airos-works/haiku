@@ -16,6 +16,8 @@
 
 #include <set>
 
+#include "ambient_brightness.h"
+
 
 class BServer;
 
@@ -85,6 +87,7 @@ private:
 									bool clamshell);
 			sleep_result		_Sleep(bool deep, bigtime_t timeout);
 			void				_SetSleeping(bool sleeping);
+			float				_BrightnessLimit();
 			int32				_DeepSleepState();
 			bool				_WaitForLidOpen(bigtime_t timeout);
 			void				_TakeDownWiredInterfaces(
@@ -146,6 +149,11 @@ private:
 			BString				fLastWokenBy;
 
 			std::set<team_id>	fPerformanceTeams;
+
+			bool				fAutoBrightness;
+				// "auto_brightness true": the display follows the room's
+				// light (off by default)
+			AmbientBrightness	fAmbientBrightness;
 };
 
 
