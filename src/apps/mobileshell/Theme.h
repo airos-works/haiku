@@ -87,7 +87,8 @@ enum {
 	kMsgOverlayChanged = 'ovlC',	// an overlay opened or closed
 	kMsgScreenChanged = 'scrC',
 	kMsgPulse = 'puls',
-	kMsgAnimate = 'anim'
+	kMsgAnimate = 'anim',
+	kMsgScrollToTop = 'sTop'		// the status bar tapped in its middle
 };
 
 

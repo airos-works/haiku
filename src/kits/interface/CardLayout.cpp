@@ -92,6 +92,16 @@ BCardLayout::SetVisibleItem(BLayoutItem* item)
 		fVisibleItem->SetVisible(true);
 
 	fMinMaxValid = minMaxValid;
+
+	// The item shown may never have been laid out: one added while another
+	// was visible is hidden at once, and the invalidation that showing it
+	// causes is lost when this happens while the owner lays itself out (a
+	// page put in beside a list from a hook). Give it the card's frame now,
+	// as DoLayout() would; the next layout pass does the same again.
+	BRect area = LayoutArea();
+	if (fVisibleItem != NULL && Owner() != NULL && area.IsValid()
+		&& area.Width() > 0 && area.Height() > 0)
+		fVisibleItem->AlignInFrame(area);
 }
 
 

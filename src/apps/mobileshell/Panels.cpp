@@ -12,6 +12,7 @@
 
 #include <Application.h>
 #include <Font.h>
+#include <MessageRunner.h>
 
 #include <algorithm>
 #include <math.h>
@@ -68,7 +69,16 @@ void
 StatusBarView::Draw(BRect updateRect)
 {
 	BRect bounds = Bounds();
-	SetHighColor(Theme::kPanel);
+	rgb_color panel = Theme::kPanel;
+	rgb_color textColor = Theme::kText;
+	if (fStyle == 1) {
+		panel = make_color(244, 244, 246);
+		textColor = make_color(20, 20, 24);
+	} else if (fStyle == 2) {
+		panel = make_color(0, 0, 0);
+		textColor = make_color(255, 255, 255);
+	}
+	SetHighColor(panel);
 	FillRect(bounds);
 
 	BString text = clock_text();
@@ -77,8 +87,8 @@ StatusBarView::Draw(BRect updateRect)
 	GetFontHeight(&height);
 	float baseline = floorf((bounds.Height() + height.ascent - height.descent)
 		/ 2) + 1;
-	SetHighColor(Theme::kText);
-	SetLowColor(Theme::kPanel);
+	SetHighColor(textColor);
+	SetLowColor(panel);
 	DrawString(text.String(), BPoint(S(20), baseline));
 
 	// Indicators, right to left.
@@ -94,10 +104,10 @@ StatusBarView::Draw(BRect updateRect)
 		float width = StringWidth(percent);
 		DrawString(percent, BPoint(icon.right - width, baseline));
 		icon.OffsetBy(-width - S(4) - size, 0);
-		draw_glyph(this, kGlyphBattery, icon, Theme::kText,
+		draw_glyph(this, kGlyphBattery, icon, textColor,
 			fStatus.batteryLevel);
 	} else
-		draw_glyph(this, kGlyphPlug, icon, Theme::kText);
+		draw_glyph(this, kGlyphPlug, icon, textColor);
 	icon.OffsetBy(-size - S(12), 0);
 
 	Glyph network = kGlyphWifiOff;
@@ -106,7 +116,57 @@ StatusBarView::Draw(BRect updateRect)
 	else if (fStatus.network == kNetworkWired)
 		network = kGlyphWired;
 	draw_glyph(this, network, icon,
-		fStatus.network == kNetworkOffline ? Theme::kTextDim : Theme::kText);
+		fStatus.network == kNetworkOffline ? Theme::kTextDim : textColor);
+
+	if (fNetwork) {
+		// the network activity wheel: twelve spokes, one bright
+		icon.OffsetBy(-size - S(12), 0);
+		BPoint center((icon.left + icon.right) / 2,
+			(icon.top + icon.bottom) / 2);
+		float outer = icon.Width() * 0.45f;
+		float inner = icon.Width() * 0.2f;
+		PushState();
+		SetDrawingMode(B_OP_ALPHA);
+		SetPenSize(std::max(1.5f, S(3)));
+		SetLineMode(B_ROUND_CAP, B_ROUND_JOIN);
+		for (int32 i = 0; i < 12; i++) {
+			float angle = (i - fSpin) * M_PI / 6;
+			rgb_color spoke = textColor;
+			spoke.alpha = (uint8)(255 - ((i + 12) % 12) * 16);
+			SetHighColor(spoke);
+			BPoint direction(sinf(angle), -cosf(angle));
+			StrokeLine(center + BPoint(direction.x * inner,
+					direction.y * inner),
+				center + BPoint(direction.x * outer, direction.y * outer));
+		}
+		PopState();
+	}
+}
+
+
+void
+StatusBarView::SetStyle(int32 style)
+{
+	if (style == fStyle)
+		return;
+	fStyle = style;
+	Invalidate();
+}
+
+
+void
+StatusBarView::SetNetworkActivity(bool active)
+{
+	if (active == fNetwork)
+		return;
+	fNetwork = active;
+	delete fSpinner;
+	fSpinner = NULL;
+	if (active) {
+		BMessage spin(kMsgAnimate);
+		fSpinner = new BMessageRunner(BMessenger(this), &spin, 83333);
+	}
+	Invalidate();
 }
 
 
@@ -133,9 +193,17 @@ StatusBarView::MouseMoved(BPoint where, uint32 transit,
 void
 StatusBarView::MouseUp(BPoint where)
 {
-	// A tap opens the drawer as well; a swipe already has.
-	if (fTracking)
-		be_app->PostMessage(kMsgShowDrawer);
+	// A tap in the middle scrolls the application in front to its top, as
+	// on a phone; elsewhere it opens the drawer as well (a swipe already
+	// has).
+	if (fTracking) {
+		BRect bounds = Bounds();
+		float third = bounds.Width() / 3;
+		if (where.x > bounds.left + third && where.x < bounds.right - third)
+			be_app->PostMessage(kMsgScrollToTop);
+		else
+			be_app->PostMessage(kMsgShowDrawer);
+	}
 	fTracking = false;
 }
 
@@ -143,6 +211,11 @@ StatusBarView::MouseUp(BPoint where)
 void
 StatusBarView::MessageReceived(BMessage* message)
 {
+	if (message->what == kMsgAnimate) {
+		fSpin = (fSpin + 1) % 12;
+		Invalidate();
+		return;
+	}
 	if (message->what == kMsgPulse) {
 		if (--fRefreshCountdown <= 0) {
 			fStatus.Refresh();

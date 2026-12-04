@@ -29,6 +29,8 @@ struct AppEntry {
 	entry_ref	ref;		// what to launch
 	BBitmap*	icon;		// Theme::IconSize(), owned by the list
 	bool		preference;	// from the preferences directory
+	BString		badge;		// Mobile Kit's SetApplicationBadge(): a
+							// count or a word on the icon
 };
 
 

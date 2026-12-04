@@ -190,6 +190,7 @@ private:
 	virtual	void				_ReservedSlider12();
 
 			BSlider&			operator=(const BSlider& other);
+			bool				_TouchDrag(BMessage* message);
 
 private:
 			BMessage*			fModificationMessage;

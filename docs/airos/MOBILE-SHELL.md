@@ -36,15 +36,15 @@ does not list itself among the running applications.
 
 | Part | Source | What it does |
 |---|---|---|
-| Status bar | `Panels.cpp` | Clock, network and battery. Tap it or pull it down for the action drawer. |
+| Status bar | `Panels.cpp` | Clock, network and battery, and a spinner while an application reports network activity. Pull it down, or tap either end, for the action drawer; a tap in the middle scrolls the front window's page to its top. Light or dark as the front window asks; hidden while that window is full screen. |
 | Navigation panel | `Panels.cpp` | Task switcher, home and close buttons; the keyboard's button on the right. Swiping up from it opens the task switcher. |
-| Home screen | `HomeScreen.cpp` | Clock, favourite applications and a dock over the desktop's own picture, with a **Preferences** folder last in the grid. Swipe up (or tap the chevron) for the drawer with the applications declaring Mobile Kit support and the same folder among them by name; flick to scroll it, pull down to close it. |
+| Home screen | `HomeScreen.cpp` | Clock, favourite applications and a dock over the desktop's own picture, with a **Preferences** folder last in the grid. An application's badge (a count or a word) is a red oval on its icon's corner. Swipe up (or tap the chevron) for the drawer with the applications declaring Mobile Kit support and the same folder among them by name; flick to scroll it, pull down to close it. |
 | Preferences folder | `HomeScreen.cpp` | The preferences panels declaring Mobile Kit support, which are never loose on the home screen or in the drawer. Its tile shows the first nine panels' icons in small. Tapping it opens the folder over the dimmed screen, after iOS: a rounded panel with the name and a grid of the panels (up to six columns, fewer on a phone), scrolled with a finger when they do not fit. A tap outside it, its ✕ or the Home button closes it. |
 | Action drawer | `ActionDrawer.cpp` | Date and time, and quick settings: Network, Keyboard, Screenshot, Settings (opens the Preferences folder). |
 | Task switcher | `TaskSwitcher.cpp` | A card for every open window, with a picture of it: tap to switch, ✕ to close. Desktop-only windows have a labeled card and can be closed. Swipe horizontally for more cards. |
 | Windows | `WindowTracker.cpp` | Each supported application window loses its border and fills the screen between the panels (above the keyboard while it is up). Windows that cannot be that size keep theirs, centred, with a line around them. |
-| Edit menu | `EditMenu.cpp` | Cut, Copy, Paste, Select all and … over a selection a long press made (see below). The buttons type the shortcuts (Alt-X, -C, -V, -A) through the keyboard add-on, so they work in any application; … clicks the secondary button where the finger was held, for the application's own menu. A finger coming down elsewhere puts it away. |
-| Keyboard | `Keyboard.cpp`, `EmojiPanel.cpp`, `SwipeDecoder.cpp` | Comes up when a text field gets the focus and goes when it loses it. The globe key opens a menu of layouts: English; Terminal, with a row of Esc, Tab, Ctrl, Alt, Home, End and arrows; Corners, with symbols in the corners of the letter keys, typed by flicking a key towards one. Emoji in place of the letters. Swiping across the letters types a word. |
+| Edit menu | `EditMenu.cpp` | Cut, Copy, Paste, Select all, the application's own items for the field and … over a selection a long press made (see below). The buttons type the shortcuts (Alt-X, -C, -V, -A) through the keyboard add-on, so they work in any application; … clicks the secondary button where the finger was held, for the application's own menu. A finger coming down elsewhere puts it away. |
+| Keyboard | `Keyboard.cpp`, `EmojiPanel.cpp`, `SwipeDecoder.cpp` | Comes up when a text field gets the focus and goes when it loses it. The globe key opens a menu of layouts: English; Terminal, with a row of Esc, Tab, Ctrl, Alt, Home, End and arrows; Corners, with symbols in the corners of the letter keys, typed by flicking a key towards one. Emoji in place of the letters. Swiping across the letters types a word. The field in front chooses the keys (see below). |
 
 Sizes follow the system's font size, so the shell scales with the rest of
 the system (`Theme.h`), and the layout follows the screen: more columns and
@@ -53,6 +53,26 @@ tall one. It lays itself out again when the screen changes (a tablet
 turned): the panels, home screen and keyboard take the new size, the
 applications' windows are fitted again, and an open drawer, task switcher or
 edit menu is put away, as it shows the screen as it was.
+
+## What applications ask of the shell (Mobile Kit 5)
+
+The shell asks the window in front, and the window answers from what the
+application set with the Mobile Kit (`docs/airos/MOBILE-KIT.md`):
+
+- **Keyboard traits.** When a text field gets the focus the keyboard asks
+  the window (`'mVkq'`, 50 ms to send, 150 ms for the reply) for the field's
+  traits: a number, decimal or phone pad in place of the letters; @ (email)
+  or / (web address) beside the space bar; the return key's word (Go,
+  Search, Send, Done, Next, Join) on an accent-coloured key; shift on for the
+  first letter, each word or every letter, and again after the end of a
+  sentence; buttons such as Previous, Next and Done in the strip above the
+  keys while no word is suggested. A tap on one sends `'mVki'` back to the
+  field. Windows that do not answer get the plain keyboard. The keyboard
+  tells the window in front its frame (`B_MOBILE_KEYBOARD_CHANGED`).
+- **Edit menu items** come the same way, with the edit menu.
+- **Status bar style, full screen** (`'mVsb'`), **network activity**
+  (`'mVna'`, counted per application, so one that quits stops its spinner)
+  and the **badge** (`'mVbd'`, only for the sender's own signature, kept until the shell restarts) are messages to the shell.
 
 ## Taking the desktop over, and giving it back
 

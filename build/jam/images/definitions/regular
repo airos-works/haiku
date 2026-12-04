@@ -122,6 +122,7 @@ SYSTEM_DEMOS += [ FFilterByBuildFeatures
 	GLTeapot@mesa
 	Lookout
 	Mandelbrot
+	MobilePlayground
 	OverlayImage
 	Pairs
 	PatchBay@fluidlite

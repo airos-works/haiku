@@ -12,6 +12,7 @@
 #include "Theme.h"
 
 #include <Application.h>
+#include <MobileKit.h>
 #include <Bitmap.h>
 #include <Region.h>
 #include <MessageRunner.h>
@@ -163,7 +164,12 @@ KeyboardView::KeyboardView(BRect frame)
 	fSlideX(0),
 	fSlid(false),
 	fBuffer(NULL),
-	fBufferView(NULL)
+	fBufferView(NULL),
+	fPad(0),
+	fSpaceKeys(0),
+	fCapitalize(BMobileKit::B_CAPITALIZE_NONE),
+	fLastTyped('\0'),
+	fAccessoryPressed(-1)
 {
 	// Draw() paints the background with the keys: app_server filling it
 	// first would show as a flash under the trail on every frame.
@@ -208,7 +214,10 @@ KeyboardView::_Render(BView* view, BRect updateRect)
 {
 	view->SetHighColor(Theme::kPanel);
 	view->FillRect(updateRect);
-	_DrawSuggestions(view);
+	if (fSuggestions.empty() && !fAccessories.empty())
+		_DrawAccessories(view);
+	else
+		_DrawSuggestions(view);
 	if (fEmoji)
 		fEmojiPanel.Draw(view, fPressedEmoji);
 
@@ -219,6 +228,9 @@ KeyboardView::_Render(BView* view, BRect updateRect)
 		const Key& key = fKeys[i];
 		bool modifier = key.special != kCharacter && key.special != kSpace;
 		rgb_color fill = modifier ? Theme::kSurface : Theme::kSurfaceRaised;
+		// a return key with a word on it is the field's action
+		if (key.special == kReturn && !fReturnLabel.IsEmpty())
+			fill = mix_color(Theme::kSurface, Theme::kAccent, 160);
 		// the category in view, tinted as the menu's current row is
 		if (key.special == kCategory && key.code == fEmojiPanel.Section())
 			fill = mix_color(Theme::kSurface, Theme::kAccent, 90);
@@ -239,8 +251,11 @@ KeyboardView::_Render(BView* view, BRect updateRect)
 				draw_glyph(view, kGlyphBackspace, icon, Theme::kText);
 				continue;
 			case kReturn:
-				draw_glyph(view, kGlyphReturn, icon, Theme::kText);
-				continue;
+				if (fReturnLabel.IsEmpty()) {
+					draw_glyph(view, kGlyphReturn, icon, Theme::kText);
+					continue;
+				}
+				break;
 			case kLayout:
 				draw_glyph(view, kGlyphGlobe, icon, Theme::kText);
 				continue;
@@ -249,7 +264,8 @@ KeyboardView::_Render(BView* view, BRect updateRect)
 		}
 
 		char label[16];
-		strlcpy(label, key.label, sizeof(label));
+		strlcpy(label, key.special == kReturn ? fReturnLabel.String()
+			: key.label, sizeof(label));
 		if (key.special == kCharacter && fShift)
 			label[0] = toupper(label[0]);
 		// characters, arrows and emoji are drawn large, names small
@@ -306,6 +322,14 @@ KeyboardView::MouseDown(BPoint where)
 {
 	if (fMenu) {
 		fMenuPressed = _MenuRowAt(where);
+		SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
+		Invalidate();
+		return;
+	}
+
+	if (where.y < kGap + Theme::SuggestionHeight()
+		&& fSuggestions.empty() && !fAccessories.empty()) {
+		fAccessoryPressed = _AccessoryAt(where);
 		SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
 		Invalidate();
 		return;
@@ -423,6 +447,19 @@ KeyboardView::MouseUp(BPoint where)
 		}
 		if (row < 0 || row == pressed)
 			CloseMenu();
+		Invalidate();
+		return;
+	}
+
+	if (fAccessoryPressed >= 0) {
+		int32 pressed = fAccessoryPressed;
+		fAccessoryPressed = -1;
+		if (_AccessoryAt(where) == pressed
+			&& pressed < (int32)fAccessories.size()) {
+			BMessage item(BMobileKit::B_MOBILE_KEYBOARD_ITEM);
+			item.AddString("item", fAccessories[pressed]);
+			fTraitsTarget.SendMessage(&item);
+		}
 		Invalidate();
 		return;
 	}
@@ -574,6 +611,164 @@ KeyboardView::MouseUp(BPoint where)
 		fShift = fControl = fAlt = false;
 		Invalidate();
 	}
+
+	// the field's capitalization turns shift back on where it wants
+	// capitals: after a space or return (words), after the end of a
+	// sentence (sentences), always (all)
+	if (typed && !fSymbols && fPad == 0) {
+		using namespace BMobileKit;
+		bool gap = key.special == kSpace || key.special == kReturn;
+		bool shift = false;
+		switch (fCapitalize) {
+			case B_CAPITALIZE_ALL:
+				shift = true;
+				break;
+			case B_CAPITALIZE_WORDS:
+				shift = gap;
+				break;
+			case B_CAPITALIZE_SENTENCES:
+				shift = key.special == kReturn || (gap
+					&& (fLastTyped == '.' || fLastTyped == '!'
+						|| fLastTyped == '?'));
+				break;
+		}
+		if (key.special == kCharacter || key.special == kNamed)
+			fLastTyped = key.special == kCharacter ? key.label[0] : key.byte;
+		if (shift != fShift) {
+			fShift = shift;
+			Invalidate();
+		}
+	}
+}
+
+
+void
+KeyboardView::SetTraits(const BMessage* traits, BMessenger target)
+{
+	using namespace BMobileKit;
+	int32 type = traits != NULL ? traits->GetInt32("type", B_KEYBOARD_DEFAULT)
+		: B_KEYBOARD_DEFAULT;
+	int32 returnKey = traits != NULL
+		? traits->GetInt32("return", B_RETURN_DEFAULT) : B_RETURN_DEFAULT;
+	int32 capitalize = traits != NULL
+		? traits->GetInt32("capitalize", B_CAPITALIZE_NONE) : B_CAPITALIZE_NONE;
+
+	fTraitsTarget = target;
+	fPad = type == B_KEYBOARD_NUMBER_PAD || type == B_KEYBOARD_DECIMAL_PAD
+		|| type == B_KEYBOARD_PHONE_PAD ? type : 0;
+	fSpaceKeys = type == B_KEYBOARD_EMAIL || type == B_KEYBOARD_URL ? type : 0;
+	bool symbols = type == B_KEYBOARD_NUMBERS;
+	static const char* const kReturnLabels[] = { "", "Go", "Search", "Send",
+		"Done", "Next", "Join" };
+	fReturnLabel = returnKey > 0 && returnKey < 7 ? kReturnLabels[returnKey]
+		: "";
+	fAccessories.clear();
+	const char* item;
+	for (int32 i = 0; traits != NULL
+			&& traits->FindString("accessory", i, &item) == B_OK; i++)
+		fAccessories.push_back(item);
+	fAccessoryPressed = -1;
+	// capitals for the first letter; all of them hold shift until the
+	// next field
+	fCapitalize = capitalize;
+	fLastTyped = '\0';
+	fShift = !fSymbols && capitalize != B_CAPITALIZE_NONE && fPad == 0;
+	if (symbols != fSymbols || fEmoji) {
+		fSymbols = symbols;
+		fEmoji = false;
+	}
+	_Layout();
+}
+
+
+/*!	The number, decimal and phone pads: three columns of digits and a
+	fourth of backspace, the pad's extra keys and return.
+*/
+void
+KeyboardView::_LayoutPad(float top)
+{
+	using namespace BMobileKit;
+	BRect bounds = Bounds();
+	float column = floorf((bounds.Width() - kGap * 5) / 4);
+	static const char* const kDigits[] = { "1", "2", "3", "4", "5", "6",
+		"7", "8", "9" };
+	auto add = [&](const char* label, Special special, int32 row,
+			int32 col) {
+		float x = kGap + col * (column + kGap);
+		float y = top + row * (kRowHeight + kGap);
+		Key key = { label, special, 1, BRect(x, y, x + column - 1,
+			y + kRowHeight), 0, 0, NULL };
+		fKeys.push_back(key);
+	};
+	for (int32 i = 0; i < 9; i++)
+		add(kDigits[i], kCharacter, i / 3, i % 3);
+	add("0", kCharacter, 3, 1);
+	add("", kBackspace, 0, 3);
+	if (fPad == B_KEYBOARD_DECIMAL_PAD)
+		add(".", kCharacter, 3, 0);
+	else if (fPad == B_KEYBOARD_PHONE_PAD) {
+		add("*", kCharacter, 3, 0);
+		add("+", kCharacter, 1, 3);
+		add("#", kCharacter, 2, 3);
+	}
+	add("", kReturn, 3, 3);
+	Invalidate();
+}
+
+
+BRect
+KeyboardView::_AccessoryFrame(int32 index) const
+{
+	BFont font(be_bold_font);
+	font.SetSize(F(18));
+	float left = kGap;
+	for (int32 i = 0; i <= index && i < (int32)fAccessories.size(); i++) {
+		float width = ceilf(font.StringWidth(fAccessories[i].String()))
+			+ S(32);
+		if (i == index) {
+			return BRect(left, floorf(kGap / 2) + S(4), left + width - 1,
+				floorf(kGap / 2) + Theme::SuggestionHeight() - S(4) - 1);
+		}
+		left += width + kGap;
+	}
+	return BRect();
+}
+
+
+int32
+KeyboardView::_AccessoryAt(BPoint where) const
+{
+	for (int32 i = 0; i < (int32)fAccessories.size(); i++) {
+		if (_AccessoryFrame(i).InsetByCopy(-kGap / 2, -kGap / 2)
+				.Contains(where))
+			return i;
+	}
+	return -1;
+}
+
+
+void
+KeyboardView::_DrawAccessories(BView* view)
+{
+	BFont font(be_bold_font);
+	font.SetSize(F(18));
+	view->SetFont(&font);
+	font_height height;
+	font.GetHeight(&height);
+	for (int32 i = 0; i < (int32)fAccessories.size(); i++) {
+		BRect frame = _AccessoryFrame(i);
+		rgb_color fill = i == fAccessoryPressed ? Theme::kAccent
+			: Theme::kSurface;
+		view->SetHighColor(fill);
+		view->FillRoundRect(frame, S(8), S(8));
+		view->SetHighColor(Theme::kText);
+		view->SetLowColor(fill);
+		const char* label = fAccessories[i].String();
+		view->DrawString(label, BPoint(frame.left
+				+ floorf((frame.Width() - font.StringWidth(label)) / 2),
+			frame.top + floorf((frame.Height() + height.ascent
+				- height.descent) / 2)));
+	}
 }
 
 
@@ -641,6 +836,10 @@ KeyboardView::_Layout()
 		fEmojiPanel.SetFrame(BRect(kGap, top, bounds.right - kGap,
 			y - kGap - 1));
 	}
+	if (fPad != 0 && !fEmoji) {
+		_LayoutPad(y);
+		return;
+	}
 	for (int32 row = fEmoji ? 3 : extras ? -1 : 0; row < 4; row++) {
 		std::vector<Key> keys;
 		float height = kRowHeight;
@@ -699,7 +898,9 @@ KeyboardView::_Layout()
 			keys = {
 				{ fSymbols ? "ABC" : "?123", kSymbols, 1.5f, BRect(), 0, 0 },
 				{ "", kLayout, 1, BRect(), 0, 0 },
-				{ ",", kCharacter, 1, BRect(), 0, 0 },
+				{ fSpaceKeys == BMobileKit::B_KEYBOARD_EMAIL ? "@"
+					: fSpaceKeys == BMobileKit::B_KEYBOARD_URL ? "/" : ",",
+					kCharacter, 1, BRect(), 0, 0 },
 				{ kLayouts[fLayout].name, kSpace, 3.5f, BRect(), 0, 0 },
 				{ ".", kCharacter, 1, BRect(), 0, 0 },
 				{ "", kReturn, 1.5f, BRect(), 0, 0 }
