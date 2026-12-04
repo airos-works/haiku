@@ -28,6 +28,7 @@
 #include <boot/addr_range.h>
 #include <boot/platform.h>
 #include <boot/stage2.h>
+#include <boot/stdio.h>
 #include <boot/uart.h>
 #include <string.h>
 #include <kernel/kernel.h>
@@ -38,6 +39,7 @@ extern "C" {
 #include <libfdt.h>
 }
 
+#include "apple_platform.h"
 #include "efi_platform.h"
 #include "serial.h"
 
@@ -440,6 +442,47 @@ dtb_get_apple_reserved_memory(void (*callback)(uint64 start, uint64 size))
 				callback(range.start, range.size);
 		}
 	}
+}
+
+
+/*!	Says so on the screen and returns false on an Apple Silicon Mac the
+	kernel cannot run on (apple_platform.h); U-Boot then tries its next boot
+	device or shows its prompt.
+*/
+bool
+dtb_platform_supported()
+{
+#ifdef __aarch64__
+	apple_platform_info info;
+	apple_platform_check(sDtbTable, info);
+	if (info.supported)
+		return true;
+
+	char chipText[64];
+	if (info.chip != NULL)
+		snprintf(chipText, sizeof(chipText), "Apple %s", info.chip);
+	else {
+		strlcpy(chipText, info.soc != NULL ? info.soc : "unknown chip",
+			sizeof(chipText));
+	}
+	char line[256];
+	snprintf(line, sizeof(line), "This Mac (%s, %s) is not supported by "
+		"air/OS yet.", info.model != NULL ? info.model : "unknown model",
+		chipText);
+	printf("\n%s\n", line);
+	dprintf("%s\n", line);
+	printf("air/OS runs on Macs with the Apple M1 chip (Mac mini, MacBook "
+		"Air,\n13-inch MacBook Pro and iMac of 2020 and 2021). This one has "
+		"an interrupt\ncontroller (%s) that air/OS has no driver for.\n\n"
+		"Going back to the firmware in 30 seconds.\n",
+		info.controller != NULL ? info.controller : "unknown");
+	dprintf("interrupt controller %s has no driver: back to the firmware\n",
+		info.controller != NULL ? info.controller : "(none found)");
+	kBootServices->Stall(30 * 1000000);
+	return false;
+#else
+	return true;
+#endif
 }
 
 

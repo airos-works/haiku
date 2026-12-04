@@ -28,6 +28,10 @@ bool dtb_has_fdt_string(const char* prop, int size, const char* pattern);
 void dtb_get_reserved_memory(void (*callback)(uint64 start, uint64 size));
 void dtb_get_apple_reserved_memory(void (*callback)(uint64 start,
 	uint64 size));
+// False on a machine the kernel cannot run on at all, after telling the
+// person in front of it why (an Apple Silicon Mac whose interrupt controller
+// has no driver); true everywhere else.
+bool dtb_platform_supported();
 
 
 #endif /* !_ASSEMBLER */
