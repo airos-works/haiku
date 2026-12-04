@@ -72,6 +72,7 @@ BLanguage::SetTo(const char* language)
 	if (fICULocale->isBogus())
 		return B_BAD_VALUE;
 
+	fDirection = fICULocale->isRightToLeft() ? B_RIGHT_TO_LEFT : B_LEFT_TO_RIGHT;
 	return B_OK;
 }
 

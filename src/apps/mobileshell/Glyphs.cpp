@@ -7,7 +7,7 @@
 
 #include "Glyphs.h"
 
-#include <Shape.h>
+#include <MobileKit.h>
 #include <View.h>
 
 #include <algorithm>
@@ -105,31 +105,15 @@ draw_glyph(BView* view, Glyph glyph, BRect frame, rgb_color color, float level)
 			break;
 
 		case kGlyphTasks:
-			view->StrokeRoundRect(pen.R(0.18f, 0.28f, 0.68f, 0.82f), pen.L(0.06f),
-				pen.L(0.06f));
-			pen.Line(0.34f, 0.16f, 0.82f, 0.16f);
-			pen.Line(0.82f, 0.16f, 0.82f, 0.66f);
+			BMobileKit::DrawGlyph(view, BMobileKit::B_GLYPH_PAGES, box, color);
 			break;
 
 		case kGlyphHome:
-		{
-			BShape shape;
-			shape.MoveTo(pen.P(0.15f, 0.48f));
-			shape.LineTo(pen.P(0.5f, 0.16f));
-			shape.LineTo(pen.P(0.85f, 0.48f));
-			view->StrokeShape(&shape);
-			BShape house;
-			house.MoveTo(pen.P(0.26f, 0.42f));
-			house.LineTo(pen.P(0.26f, 0.84f));
-			house.LineTo(pen.P(0.74f, 0.84f));
-			house.LineTo(pen.P(0.74f, 0.42f));
-			view->StrokeShape(&house);
+			BMobileKit::DrawGlyph(view, BMobileKit::B_GLYPH_HOME, box, color);
 			break;
-		}
 
 		case kGlyphClose:
-			pen.Line(0.25f, 0.25f, 0.75f, 0.75f);
-			pen.Line(0.75f, 0.25f, 0.25f, 0.75f);
+			BMobileKit::DrawGlyph(view, BMobileKit::B_GLYPH_STOP, box, color);
 			break;
 
 		case kGlyphKeyboard:
@@ -147,31 +131,15 @@ draw_glyph(BView* view, Glyph glyph, BRect frame, rgb_color color, float level)
 		}
 
 		case kGlyphCamera:
-			view->StrokeRoundRect(pen.R(0.1f, 0.3f, 0.9f, 0.8f), pen.L(0.08f),
-				pen.L(0.08f));
-			view->StrokeEllipse(pen.P(0.5f, 0.55f), pen.L(0.15f), pen.L(0.15f));
-			pen.Line(0.35f, 0.3f, 0.4f, 0.2f);
-			pen.Line(0.4f, 0.2f, 0.6f, 0.2f);
-			pen.Line(0.6f, 0.2f, 0.65f, 0.3f);
+			BMobileKit::DrawGlyph(view, BMobileKit::B_GLYPH_CAMERA, box, color);
 			break;
 
 		case kGlyphGear:
-		{
-			BPoint c = pen.P(0.5f, 0.5f);
-			for (int i = 0; i < 8; i++) {
-				float a = i * M_PI / 4;
-				BPoint from(c.x + cosf(a) * pen.L(0.24f), c.y + sinf(a) * pen.L(0.24f));
-				BPoint to(c.x + cosf(a) * pen.L(0.36f), c.y + sinf(a) * pen.L(0.36f));
-				view->StrokeLine(from, to);
-			}
-			view->StrokeEllipse(c, pen.L(0.24f), pen.L(0.24f));
-			view->StrokeEllipse(c, pen.L(0.09f), pen.L(0.09f));
+			BMobileKit::DrawGlyph(view, BMobileKit::B_GLYPH_SETTINGS, box, color);
 			break;
-		}
 
 		case kGlyphChevronUp:
-			pen.Line(0.2f, 0.62f, 0.5f, 0.38f);
-			pen.Line(0.5f, 0.38f, 0.8f, 0.62f);
+			BMobileKit::DrawGlyph(view, BMobileKit::B_GLYPH_CHEVRON_UP, box, color);
 			break;
 
 		case kGlyphShift:
@@ -204,14 +172,8 @@ draw_glyph(BView* view, Glyph glyph, BRect frame, rgb_color color, float level)
 			break;
 
 		case kGlyphGlobe:
-		{
-			BPoint c = pen.P(0.5f, 0.5f);
-			// an outline, a meridian and the equator: more runs together small
-			view->StrokeEllipse(c, pen.L(0.4f), pen.L(0.4f));
-			view->StrokeEllipse(c, pen.L(0.17f), pen.L(0.4f));
-			pen.Line(0.1f, 0.5f, 0.9f, 0.5f);
+			BMobileKit::DrawGlyph(view, BMobileKit::B_GLYPH_GLOBE, box, color);
 			break;
-		}
 	}
 
 	view->PopState();

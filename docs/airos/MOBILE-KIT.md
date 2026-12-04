@@ -82,6 +82,8 @@ The system Open, Save and folder-selection panels adapt automatically. Use the o
 | Covers | `DrawReflection(view, bitmap, rect, depth, floor)` mirrors a picture onto the floor below it, fading out, for a cover on a dark stage (`CurrentSkin().stage`). |
 | Glyphs and colours | `DrawGlyph(view, glyph, rect, color)` draws transport, repeat, shuffle, back, search, clear, speaker and note symbols. `CurrentSkin()` returns the material colours for custom views, and `ControlHeight()` the visible height of a bar control inside its `TargetSize()` touch area. |
 
+The built-in glyphs use Material Design Icons 7.4.47 from Pictogrammers. The kit embeds the outlines and draws them in the caller’s colour. Applications pick up the artwork when rebuilt with the updated header. Open **Controls → Glyphs** in MobilePlayground to browse the set by name. [Artwork and license](https://github.com/Templarian/MaterialDesign-SVG/tree/v7.4.47)
+
 ## Browser and list controls (version 3)
 
 `B_MOBILE_KIT_VERSION` 3 adds what a browser, a mail client or a reader needs on top of the materials, after Safari on the early iPhone and iPad: toolbar glyph buttons with a count, a row of tabs, a grid of page cards, touch tables with an editing mode, a share sheet and a confirmation toast. Summit's mobile view is the reference application (its `docs/mobile.md`).

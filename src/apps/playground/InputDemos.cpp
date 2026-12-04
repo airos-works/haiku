@@ -550,13 +550,13 @@ static NavigationPage* MakeAlerts() { return new AlertPage; }
 void
 AddInputDemos(std::vector<Demo>& demos)
 {
-	demos.push_back({ "Text fields", "TextInput, TextArea, keyboard traits "
-		"(#305, #306, #307)", B_GLYPH_KEYBOARD, MakeText });
-	demos.push_back({ "Search", "SearchBar with scopes and Cancel (#310)",
+	demos.push_back({ "Text fields", "TextInput, TextArea, keyboard traits",
+		B_GLYPH_KEYBOARD, MakeText });
+	demos.push_back({ "Search", "SearchBar with scopes and Cancel",
 		B_GLYPH_SEARCH, MakeSearch });
-	demos.push_back({ "Gestures", "GestureFilter (#322)", B_GLYPH_PERSON,
+	demos.push_back({ "Gestures", "GestureFilter", B_GLYPH_PERSON,
 		MakeGestures });
 	demos.push_back({ "Alerts and menus", "Alert, ActionSheet, MenuButton, "
-		"Popover, ShareSheet (#316, #317, #326)", B_GLYPH_WARNING,
+		"Popover, ShareSheet", B_GLYPH_WARNING,
 		MakeAlerts });
 }

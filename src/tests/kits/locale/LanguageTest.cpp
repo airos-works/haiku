@@ -14,6 +14,7 @@
 class LanguageTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(LanguageTest);
 	CPPUNIT_TEST(Japanese_Properties_ReturnsExpected);
+	CPPUNIT_TEST(DirectionFollowsScript);
 	CPPUNIT_TEST(FrenchInFrance_Properties_ReturnsExpected);
 	CPPUNIT_TEST(SerbianInBosniaWithLatinScript_Properties_ReturnsExpected);
 	CPPUNIT_TEST(SerbianInBosniaWithLatinScriptAndHyphenSeparator_Properties_ReturnsExpected);
@@ -22,6 +23,16 @@ class LanguageTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE_END();
 
 public:
+	void DirectionFollowsScript()
+	{
+		BLanguage language("ar");
+		CPPUNIT_ASSERT(language.Direction() == B_RIGHT_TO_LEFT);
+		CPPUNIT_ASSERT_EQUAL(B_OK, language.SetTo("az_Arab"));
+		CPPUNIT_ASSERT(language.Direction() == B_RIGHT_TO_LEFT);
+		CPPUNIT_ASSERT_EQUAL(B_OK, language.SetTo("az_Latn"));
+		CPPUNIT_ASSERT(language.Direction() == B_LEFT_TO_RIGHT);
+	}
+
 	void Japanese_Properties_ReturnsExpected()
 	{
 		BLanguage language("jp");

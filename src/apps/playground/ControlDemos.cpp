@@ -164,6 +164,9 @@ public:
 		MetalButton* mail = new MetalButton("mail", NULL, Log("Inbox"),
 			B_PLAIN_BUTTON, B_GLYPH_MAIL);
 		mail->SetBadge("12");
+		MetalButton* pages = new MetalButton("tabs", NULL, Log("Open tabs"),
+			B_PLAIN_BUTTON, B_GLYPH_PAGES);
+		pages->SetGlyphText("12");
 		MetalButton* icon = new MetalButton("icon", NULL, Log("Icon button"),
 			B_PLAIN_BUTTON);
 		BBitmap* picture = MakeSampleIcon(64, false);
@@ -175,6 +178,8 @@ public:
 			.Add(reply)
 			.AddGlue()
 			.Add(mail)
+			.AddGlue()
+			.Add(pages)
 			.AddGlue()
 			.Add(icon)
 			.AddGlue()
@@ -498,16 +503,27 @@ public:
 		:
 		DemoPage("Glyphs")
 	{
-		AddNote("Every glyph the kit draws, at the size of a tile. They "
-			"follow the text colour; the arrows and chevrons turn round in "
-			"right-to-left languages.");
+		static const char* const names[] = {
+			"Play", "Pause", "Previous", "Next", "Repeat", "Repeat one",
+			"Shuffle", "Back", "Search", "Clear", "Speaker", "Volume up",
+			"Music note", "Back arrow", "Forward arrow", "Reload",
+			"Stop loading", "Add", "Open tabs", "Bookmarks", "Share", "Clock",
+			"Folder", "Star", "Reading list", "Private browsing", "Chevron",
+			"Check", "Globe", "More", "Lock", "Download", "Compose", "Reply",
+			"Forward mail", "Trash", "Camera", "Picture", "Edit", "Info",
+			"Settings", "Undo", "Redo", "Remove", "Close", "Rewind",
+			"Fast forward", "Archive", "Mail", "Attach", "Flag", "Contact",
+			"Location", "Home", "Calendar", "List", "Grid", "Filter", "Sort",
+			"Print", "Heart", "Eye", "Microphone", "Wi-Fi", "Warning",
+			"Zoom in", "Zoom out", "Hide keyboard", "Layers", "Brush",
+			"Chevron up", "Chevron down",
+		};
+		static_assert(sizeof(names) / sizeof(names[0]) == B_GLYPH_COUNT - 1,
+			"Give each glyph a caption");
 		GridView* grid = new GridView("glyphs", Log("Glyph"));
-		grid->SetTileSize(TargetSize() * 1.6f, TargetSize() * 2.1f);
-		for (int32 glyph = B_GLYPH_PLAY; glyph < B_GLYPH_COUNT; glyph++) {
-			BString number;
-			number << glyph;
-			grid->AddItem(number.String(), NULL, (Glyph)glyph);
-		}
+		grid->SetTileSize(TargetSize() * 2.2f, TargetSize() * 2.1f);
+		for (int32 glyph = B_GLYPH_PLAY; glyph < B_GLYPH_COUNT; glyph++)
+			grid->AddItem(names[glyph - 1], NULL, (Glyph)glyph);
 		AddView(grid);
 	}
 };
@@ -529,20 +545,20 @@ static NavigationPage* MakeGlyphs() { return new GlyphPage; }
 void
 AddControlDemos(std::vector<Demo>& demos)
 {
-	demos.push_back({ "Switches and steppers", "Switch, Stepper (#298, #300)",
+	demos.push_back({ "Switches and steppers", "Switch, Stepper",
 		B_GLYPH_SETTINGS, MakeSwitches });
-	demos.push_back({ "Sliders", "TouchSlider, MetalSlider, BSlider (#299)",
+	demos.push_back({ "Sliders", "TouchSlider, MetalSlider, BSlider",
 		B_GLYPH_SPEAKER_LOUD, MakeSliders });
 	demos.push_back({ "Buttons and segments",
-		"Icons, badges, Done (#311)", B_GLYPH_STAR, MakeButtons });
-	demos.push_back({ "Pickers", "PickerView, DatePicker (#301)",
+		"Icons, badges, Done", B_GLYPH_STAR, MakeButtons });
+	demos.push_back({ "Pickers", "PickerView, DatePicker",
 		B_GLYPH_CLOCK, MakePickers });
-	demos.push_back({ "Calendar", "MonthView (#301)", B_GLYPH_CALENDAR,
+	demos.push_back({ "Calendar", "MonthView", B_GLYPH_CALENDAR,
 		MakeCalendar });
-	demos.push_back({ "Progress", "Spinners, bars, HUD (#302)",
+	demos.push_back({ "Progress", "Spinners, bars, HUD",
 		B_GLYPH_RELOAD, MakeProgress });
-	demos.push_back({ "Pages", "PagedView, PageControl (#303)",
+	demos.push_back({ "Pages", "PagedView, PageControl",
 		B_GLYPH_PAGES, MakePages });
-	demos.push_back({ "Glyphs", "All the kit's glyphs (#311)", B_GLYPH_GRID,
+	demos.push_back({ "Glyphs", "All the kit's glyphs", B_GLYPH_GRID,
 		MakeGlyphs });
 }

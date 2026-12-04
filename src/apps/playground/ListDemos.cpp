@@ -162,7 +162,7 @@ private:
 		toggle->SetMessage(new BMessage('tbSw'));
 		TableRow* detail = _Row("Detail button", "Tap the blue button");
 		detail->SetAccessory(B_ROW_DETAIL_BUTTON);
-		detail->SetDetailMessage(Log("Detail button"));
+		detail->SetDetailMessage(Log("Show details"));
 		_Row("Sign out")->SetDestructive(true);
 
 		_Header("Editing");
@@ -432,16 +432,16 @@ static NavigationPage* MakeLong() { return new LongPage; }
 void
 AddListDemos(std::vector<Demo>& demos)
 {
-	demos.push_back({ "Table", "Styles, badges, swipe, reorder, index "
-		"(#312, #313)", B_GLYPH_LIST, MakeTable });
-	demos.push_back({ "Grouped table", "Sections as cards (#312)",
+	demos.push_back({ "Table", "Styles, badges, swipe, reorder, index",
+		B_GLYPH_LIST, MakeTable });
+	demos.push_back({ "Grouped table", "Sections as cards",
 		B_GLYPH_SETTINGS, MakeGrouped });
-	demos.push_back({ "Grid", "GridView with sections and badges (#314)",
+	demos.push_back({ "Grid", "GridView with sections and badges",
 		B_GLYPH_GRID, MakeGrid });
-	demos.push_back({ "Pull to refresh", "ScrollView refresh (#304)",
+	demos.push_back({ "Pull to refresh", "ScrollView refresh",
 		B_GLYPH_RELOAD, MakeRefresh });
-	demos.push_back({ "Long page", "Indicators, bounce, scroll to top (#315)",
+	demos.push_back({ "Long page", "Indicators, bounce, scroll to top",
 		B_GLYPH_LIST, MakeLong });
-	demos.push_back({ "Both ways", "Scrolling in two directions (#315)",
+	demos.push_back({ "Both ways", "Scrolling in two directions",
 		B_GLYPH_LAYERS, MakeBothWays });
 }

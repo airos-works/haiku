@@ -424,14 +424,14 @@ static NavigationPage* MakeSkins() { return new SkinPage; }
 void
 AddNavigationDemos(std::vector<Demo>& demos)
 {
-	demos.push_back({ "Push and pop", "NavigationController (#308)",
+	demos.push_back({ "Push and pop", "NavigationController",
 		B_GLYPH_ARROW_FORWARD, MakeDepth });
-	demos.push_back({ "Split view", "SplitView and the idiom (#318)",
+	demos.push_back({ "Split view", "SplitView and the idiom",
 		B_GLYPH_LAYERS, MakeSplit });
-	demos.push_back({ "Modal pages", "PresentModal (#319)", B_GLYPH_PAGES,
+	demos.push_back({ "Modal pages", "PresentModal", B_GLYPH_PAGES,
 		MakeModal });
-	demos.push_back({ "Tab badges", "TabbedView, More (#309)", B_GLYPH_STAR,
+	demos.push_back({ "Tab badges", "TabbedView, More", B_GLYPH_STAR,
 		MakeBadges });
-	demos.push_back({ "Skins and tint", "SetWindowSkin, SetTint (#329)",
+	demos.push_back({ "Skins and tint", "SetWindowSkin, SetTint",
 		B_GLYPH_BRUSH, MakeSkins });
 }

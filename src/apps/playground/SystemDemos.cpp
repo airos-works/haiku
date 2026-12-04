@@ -333,7 +333,7 @@ public:
 		form->AddButton("Reset all settings", Log("Form Reset"),
 			B_ACTION_DESTRUCTIVE);
 		form->AddNote("FormView: sections of rounded cards with switches, "
-			"sliders, choices, text fields, values and buttons (#320).");
+			"sliders, choices, text fields, values and buttons.");
 		GroupLayout()->AddView(form, 1);
 	}
 
@@ -358,11 +358,11 @@ void
 AddSystemDemos(std::vector<Demo>& demos)
 {
 	demos.push_back({ "Status bar", "Style, full screen, network activity, "
-		"badges (#302, #324, #325)", B_GLYPH_WIFI, MakeChrome });
+		"badges", B_GLYPH_WIFI, MakeChrome });
 	demos.push_back({ "Device", "Idiom, orientation, keyboard, "
-		"accessibility (#318, #323, #327)", B_GLYPH_INFO, MakeDevice });
-	demos.push_back({ "Pictures", "ImagePicker (#326)", B_GLYPH_PICTURE,
+		"accessibility", B_GLYPH_INFO, MakeDevice });
+	demos.push_back({ "Pictures", "ImagePicker", B_GLYPH_PICTURE,
 		MakePictures });
-	demos.push_back({ "Settings form", "FormView (#320)", B_GLYPH_SETTINGS,
+	demos.push_back({ "Settings form", "FormView", B_GLYPH_SETTINGS,
 		MakeSettings });
 }
