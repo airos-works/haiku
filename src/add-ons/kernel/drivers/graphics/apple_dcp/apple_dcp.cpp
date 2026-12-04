@@ -1118,13 +1118,15 @@ init_driver()
 	if (node < 0)
 		return B_DEVICE_NOT_FOUND;
 
+	// On by default since the owner watched the panel follow brightness
+	// changes, the backlight going off and on, the Screen preferences'
+	// slider and the keyboard's brightness keys (2026-12-04).
 	void* settings = load_driver_settings(APPLE_DCP_SETTINGS);
-	bool enabled = get_driver_boolean_parameter(settings, "enable", false,
+	bool enabled = get_driver_boolean_parameter(settings, "enable", true,
 		true);
 	unload_driver_settings(settings);
 	if (!enabled) {
-		dprintf("apple_dcp: off (\"enable true\" in its settings switches it "
-			"on)\n");
+		dprintf("apple_dcp: off (\"enable false\" in its settings)\n");
 		return B_DEVICE_NOT_FOUND;
 	}
 
