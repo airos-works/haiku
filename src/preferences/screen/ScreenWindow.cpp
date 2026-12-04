@@ -41,6 +41,8 @@
 #include <LayoutBuilder.h>
 #include <MenuBar.h>
 #include <MenuField.h>
+#include <File.h>
+#include <FindDirectory.h>
 #include <MenuItem.h>
 #include <MessageRunner.h>
 #include <Messenger.h>
@@ -78,6 +80,109 @@
  * which may even happen before R1 hits the streets.
  */
 #include "multimon.h"	// the usual: DANGER WILL, ROBINSON!
+
+#include <dirent.h>
+#include <driver_settings.h>
+
+
+// Automatic brightness is the power daemon's (src/servers/power/
+// ambient_brightness.cpp): "auto_brightness" in its settings file, which
+// the Power preferences write as well.
+static const char* kPowerSettingsName = "system/power";
+
+
+static bool
+has_light_sensor()
+{
+	static const char* kDirectories[] = {
+		"/dev/sensor/apple_als", "/dev/sensor/acpi_als" };
+	for (size_t i = 0; i < B_COUNT_OF(kDirectories); i++) {
+		DIR* directory = opendir(kDirectories[i]);
+		if (directory == NULL)
+			continue;
+		bool found = false;
+		while (dirent* entry = readdir(directory)) {
+			if (strcmp(entry->d_name, ".") != 0
+				&& strcmp(entry->d_name, "..") != 0) {
+				found = true;
+				break;
+			}
+		}
+		closedir(directory);
+		if (found)
+			return true;
+	}
+	return false;
+}
+
+
+static bool
+power_settings_path(BPath& path)
+{
+	return find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK
+		&& path.Append(kPowerSettingsName) == B_OK;
+}
+
+
+static bool
+auto_brightness_enabled()
+{
+	BPath path;
+	if (!power_settings_path(path))
+		return false;
+	void* handle = load_driver_settings(path.Path());
+	if (handle == NULL)
+		return false;
+	bool enabled = get_driver_boolean_parameter(handle, "auto_brightness",
+		false, true);
+	unload_driver_settings(handle);
+	return enabled;
+}
+
+
+//!	Changes the one line of the file, keeping the others.
+static void
+set_auto_brightness(bool enabled)
+{
+	BPath path;
+	if (!power_settings_path(path))
+		return;
+	BString text;
+	BFile file(path.Path(), B_READ_ONLY);
+	off_t size;
+	if (file.InitCheck() == B_OK && file.GetSize(&size) == B_OK
+		&& size < 65536) {
+		char* buffer = text.LockBuffer(size + 1);
+		ssize_t bytesRead = buffer != NULL ? file.Read(buffer, size) : 0;
+		text.UnlockBuffer(bytesRead > 0 ? bytesRead : 0);
+	}
+	file.Unset();
+
+	BString result;
+	int32 start = 0;
+	while (start < text.Length()) {
+		int32 end = text.FindFirst('\n', start);
+		if (end < 0)
+			end = text.Length();
+		BString line;
+		text.CopyInto(line, start, end - start);
+		BString trimmed = line;
+		trimmed.Trim();
+		if (!trimmed.StartsWith("auto_brightness ")
+			&& trimmed != "auto_brightness") {
+			result << line << "\n";
+		}
+		start = end + 1;
+	}
+	result << "auto_brightness " << (enabled ? "true" : "false") << "\n";
+
+	BPath parent;
+	if (path.GetParent(&parent) == B_OK)
+		create_directory(parent.Path(), 0755);
+	file.SetTo(path.Path(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
+	if (file.InitCheck() == B_OK)
+		file.Write(result.String(), result.Length());
+}
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -745,6 +850,16 @@ ScreenWindow::_BuildDetailsPanel()
 		fBrightnessSlider->Hide();
 		fOriginalBrightness = -1;
 	}
+	fAutoBrightnessBox = new BCheckBox("auto brightness",
+		B_TRANSLATE("Adjust the brightness to the room's light"),
+		new BMessage(AUTO_BRIGHTNESS_MSG));
+	fAutoBrightnessBox->SetToolTip(B_TRANSLATE("The light sensor sets the "
+		"display's brightness. A brightness you choose yourself is kept, and "
+		"followed from then on when the light changes."));
+	if (fOriginalBrightness >= 0 && has_light_sensor())
+		fAutoBrightnessBox->SetValue(auto_brightness_enabled());
+	else
+		fAutoBrightnessBox->Hide();
 
 	// workspaces
 
@@ -810,6 +925,7 @@ ScreenWindow::_BuildDetailsPanel()
 			.End()
 		.Add(new BSeparatorView(B_HORIZONTAL))
 		.Add(fBrightnessSlider)
+		.Add(fAutoBrightnessBox)
 		.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING)
 			.Add(workspacesLabel)
 			.Add(fColumnsControl)
@@ -2552,6 +2668,10 @@ ScreenWindow::MessageReceived(BMessage* message)
 
 		case UPDATE_DESKTOP_COLOR_MSG:
 			// the desktop color is no longer shown
+			break;
+
+		case AUTO_BRIGHTNESS_MSG:
+			set_auto_brightness(fAutoBrightnessBox->Value() == B_CONTROL_ON);
 			break;
 
 		case SLIDER_BRIGHTNESS_MSG:

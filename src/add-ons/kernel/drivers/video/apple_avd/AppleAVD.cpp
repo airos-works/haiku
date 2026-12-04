@@ -34,6 +34,8 @@ extern "C" {
 #include "agx_memory.h"
 #include "apple_soc.h"
 
+#include "cm3/avd_cm3_firmware.h"
+
 
 #define TRACE_ALWAYS(x...)	dprintf("apple_avd: " x)
 
@@ -70,6 +72,35 @@ using agx::AgxMemory;
 
 #define AVD_OP_MASK					0xff000000
 #define AVD_OP_EXEC					0x2b000000
+
+// the Cortex-M3's memory and its mailbox ("code", "mbox"; the register
+// names of the MIT avd-regs.h of the Asahi Linux driver)
+#define AVD_CODE_SIZE				0xc000
+#define AVD_MBOX_SIZE				0x4000
+#define AVD_MBOX_RUN_CTRL			0x08
+#define AVD_RUN_CTRL_RUN			0x1
+#define AVD_RUN_CTRL_STOP			0xe
+#define AVD_MBOX_IRQ_ENABLE			0x48
+#define AVD_MBOX_IRQ_CLEAR			0x4c
+#define AVD_MBOX1_NOT_EMPTY			0x8
+#define AVD_MBOX1_STATUS			0x5c
+#define AVD_MBOX_ENABLE				0x1
+#define AVD_MBOX1_RETRIEVE			0x64
+#define AVD_MBOX_FLAG0_SET			0x90
+#define AVD_MBOX_FLAG0_CLEAR		0x98
+// the firmware's words (cm3/avd_cm3.S)
+#define AVD_WORD_THROUGH			0x1000
+#define AVD_WORD_DONE				0x100
+#define AVD_WORD_UNEXPECTED			0x10000
+// the picture is through: the post-processing pipe's "full" stays set
+// (its "done" the firmware clears)
+#define AVD_STATUS_PP_FULL			0x00800000
+// the post-processing pipe's "unknown" and "done" go to the Cortex-M3
+#define AVD_CM3_IRQ_PP				(0x5 << 20)
+// a decode looks at the status register at least this often while it
+// waits for the mailbox (a word lost would cost no more than this; a 2160p
+// picture takes 8.3 ms)
+#define AVD_WAKEUP_SLICE			20000
 
 #define AVD_FIFO_SIZE				(1024 * 1024)
 #define AVD_DEFAULT_TIMEOUT			200000
@@ -159,7 +190,7 @@ static const pipe_info kPipes[] = {
 };
 
 
-AppleAVD::AppleAVD(int node)
+AppleAVD::AppleAVD(int node, bool interrupts)
 	:
 	fNode(node),
 	fDartNode(-1),
@@ -175,9 +206,23 @@ AppleAVD::AppleAVD(int node)
 	fTimeouts(0),
 	fResets(0),
 	fQueueWaits(0),
-	fBusyTime(0)
+	fBusyTime(0),
+	fWantInterrupts(interrupts),
+	fCodeArea(-1),
+	fCode(NULL),
+	fMailboxArea(-1),
+	fMailbox(NULL),
+	fVector(-1),
+	fCM3Running(false),
+	fThroughCount(0),
+	fErrorCount(0),
+	fOtherCount(0),
+	fLastWord(0),
+	fInterrupts(0),
+	fMissedWakeups(0)
 {
 	mutex_init(&fLock, "apple_avd");
+	fEvent.Init(this, "apple_avd picture");
 	memset(fBuffers, 0, sizeof(fBuffers));
 	memset(fClientSlots, 0, sizeof(fClientSlots));
 }
@@ -191,6 +236,12 @@ AppleAVD::~AppleAVD()
 		if (fClientSlots[i].fifo != NULL)
 			agx::agx_memory_free(fClientSlots[i].fifo);
 	}
+	if (fVector >= 0)
+		remove_io_interrupt_handler(fVector, &_Interrupt, this);
+	if (fCodeArea >= 0)
+		delete_area(fCodeArea);
+	if (fMailboxArea >= 0)
+		delete_area(fMailboxArea);
 	if (fCtrlArea >= 0)
 		delete_area(fCtrlArea);
 	mutex_destroy(&fLock);
@@ -242,7 +293,146 @@ AppleAVD::Init()
 	fCacheLine = arm64_current_data_cache_line_size();
 	TRACE_ALWAYS("decode block at %#" B_PRIxPHYSADDR ", IOMMU stream %" B_PRIu32
 		"\n", base, fStream);
+
+	if (fWantInterrupts) {
+		status_t status = _InitInterrupts();
+		if (status != B_OK) {
+			TRACE_ALWAYS("no interrupts (%s): the status register is "
+				"polled\n", strerror(status));
+			fWantInterrupts = false;
+		}
+	} else
+		TRACE_ALWAYS("\"interrupts false\": the status register is polled\n");
 	return B_OK;
+}
+
+
+/*!	The Cortex-M3's memory and mailbox, and the mailbox's interrupt (the
+	node's second: the first is the block's own, unused). */
+status_t
+AppleAVD::_InitInterrupts()
+{
+	int length;
+	const char* names = (const char*)fdt_getprop(gFDT, fNode, "reg-names",
+		&length);
+	int codeIndex = -1;
+	int mailboxIndex = -1;
+	for (int i = 0, offset = 0; names != NULL && offset < length; i++) {
+		if (strcmp(names + offset, "code") == 0)
+			codeIndex = i;
+		else if (strcmp(names + offset, "mbox") == 0)
+			mailboxIndex = i;
+		offset += strlen(names + offset) + 1;
+	}
+	phys_addr_t codeBase, mailboxBase;
+	size_t codeSize, mailboxSize;
+	if (codeIndex < 0 || mailboxIndex < 0
+		|| !apple_fdt_node_reg(fNode, codeIndex, &codeBase, &codeSize)
+		|| !apple_fdt_node_reg(fNode, mailboxIndex, &mailboxBase,
+			&mailboxSize)
+		|| codeSize < AVD_CODE_SIZE || mailboxSize < AVD_MBOX_SIZE
+		|| sizeof(kAvdCM3Firmware) > AVD_CODE_SIZE) {
+		return B_BAD_DATA;
+	}
+
+	// "interrupts": <type number flags> each (AIC); the second one
+	const fdt32_t* interrupts = (const fdt32_t*)fdt_getprop(gFDT, fNode,
+		"interrupts", &length);
+	if (interrupts == NULL || length < 6 * 4)
+		return B_BAD_DATA;
+	uint32 interrupt = fdt32_to_cpu(interrupts[4]);
+
+	void* address;
+	fCodeArea = map_physical_memory("apple_avd cm3 code", codeBase,
+		AVD_CODE_SIZE, B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &address);
+	if (fCodeArea < 0)
+		return fCodeArea;
+	fCode = (volatile uint32*)address;
+	fMailboxArea = map_physical_memory("apple_avd cm3 mailbox", mailboxBase,
+		AVD_MBOX_SIZE, B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &address);
+	if (fMailboxArea < 0)
+		return fMailboxArea;
+	fMailbox = (volatile uint32*)address;
+
+	status_t status = install_io_interrupt_handler(32 + interrupt,
+		&_Interrupt, this, 0);
+	if (status != B_OK)
+		return status;
+	fVector = 32 + interrupt;
+	TRACE_ALWAYS("Cortex-M3 firmware of %" B_PRIuSIZE " bytes, mailbox "
+		"interrupt %" B_PRIu32 "\n", sizeof(kAvdCM3Firmware), interrupt);
+	return B_OK;
+}
+
+
+/*!	Loads the firmware into the powered block's Cortex-M3 and starts it
+	(the MIT avd-hw.c's avd_boot()); it says it is up in flag 0. */
+void
+AppleAVD::_StartCM3()
+{
+	fCM3Running = false;
+	if (!fWantInterrupts)
+		return;
+
+	uint32 words[(sizeof(kAvdCM3Firmware) + 3) / 4];
+	memset(words, 0, sizeof(words));
+	memcpy(words, kAvdCM3Firmware, sizeof(kAvdCM3Firmware));
+	for (size_t i = 0; i < B_COUNT_OF(words); i++)
+		fCode[i] = words[i];
+	asm volatile("dsb sy" ::: "memory");
+
+	fMailbox[AVD_MBOX1_STATUS / 4] = AVD_MBOX_ENABLE;
+	fMailbox[AVD_MBOX_IRQ_ENABLE / 4] = AVD_MBOX1_NOT_EMPTY;
+	fMailbox[AVD_MBOX_RUN_CTRL / 4] = AVD_RUN_CTRL_RUN;
+
+	bigtime_t start = system_time();
+	while (fMailbox[AVD_MBOX_FLAG0_SET / 4] != 1) {
+		if (system_time() - start > 10000) {
+			TRACE_ALWAYS("the Cortex-M3 did not start (flag %#" B_PRIx32
+				"): the status register is polled\n",
+				fMailbox[AVD_MBOX_FLAG0_SET / 4]);
+			_StopCM3();
+			return;
+		}
+		spin(10);
+	}
+	fCM3Running = true;
+}
+
+
+void
+AppleAVD::_StopCM3()
+{
+	if (fMailbox == NULL || !fPowered)
+		return;
+	fMailbox[AVD_MBOX_RUN_CTRL / 4] = AVD_RUN_CTRL_STOP;
+	fMailbox[AVD_MBOX_FLAG0_CLEAR / 4] = 1;
+	fMailbox[AVD_MBOX_IRQ_ENABLE / 4] = 0;
+	fCM3Running = false;
+}
+
+
+/*static*/ int32
+AppleAVD::_Interrupt(void* data)
+{
+	AppleAVD* self = (AppleAVD*)data;
+	if (self->fMailbox == NULL || !self->fCM3Running)
+		return B_UNHANDLED_INTERRUPT;
+
+	uint32 word = self->fMailbox[AVD_MBOX1_RETRIEVE / 4];
+	self->fMailbox[AVD_MBOX_IRQ_CLEAR / 4] = AVD_MBOX1_NOT_EMPTY;
+	self->fInterrupts++;
+	self->fLastWord = word;
+	if (word == AVD_WORD_THROUGH)
+		atomic_add(&self->fThroughCount, 1);
+	else if ((word & ~0x3u) == 0)
+		atomic_add(&self->fErrorCount, 1);
+	else if ((word & ~0x3u) != AVD_WORD_DONE)
+		atomic_add(&self->fOtherCount, 1);
+	self->fEvent.NotifyAll();
+	return B_INVOKE_SCHEDULER;
 }
 
 
@@ -276,6 +466,10 @@ AppleAVD::Open(uint32* _client)
 		}
 		fDecodes = fTimeouts = fResets = fQueueWaits = 0;
 		fBusyTime = 0;
+		fInterrupts = fMissedWakeups = 0;
+		fThroughCount = fErrorCount = fOtherCount = 0;
+		if (fWantInterrupts && !fCM3Running)
+			TRACE_ALWAYS("open: the Cortex-M3 is not running: polled\n");
 	}
 
 	uint32 space = 0;
@@ -355,6 +549,13 @@ AppleAVD::Close(uint32 id)
 		B_PRIu32 " resets, %" B_PRIu32 " waits for the instruction queue, pipe "
 		"time %" B_PRId64 " ms\n", fDecodes, fTimeouts, fResets, fQueueWaits,
 		fBusyTime / 1000);
+	if (fCM3Running || fInterrupts > 0) {
+		TRACE_ALWAYS("Cortex-M3: %" B_PRIu32 " interrupts, %" B_PRId32
+			" pictures through, %" B_PRId32 " errors, %" B_PRId32 " other "
+			"words (the last %#" B_PRIx32 "), %" B_PRIu32 " waits of %d ms "
+			"that ended without a word\n", fInterrupts, fThroughCount, fErrorCount,
+			fOtherCount, fLastWord, fMissedWakeups, AVD_WAKEUP_SLICE / 1000);
+	}
 	_PowerDown();
 	_FreeBuffers(0);
 	agx::agx_memory_collect();
@@ -421,6 +622,7 @@ AppleAVD::_PowerUp()
 		return status;
 	}
 	_Tunables();
+	_StartCM3();
 	return B_OK;
 }
 
@@ -429,6 +631,7 @@ AppleAVD::_PowerUp()
 void
 AppleAVD::_PowerDown()
 {
+	_StopCM3();
 	if (fDart != NULL) {
 		if (fDart->IsAttached(fStream))
 			fDart->DetachStream(fStream);
@@ -689,6 +892,38 @@ AppleAVD::_WaitStatus(uint32 mask, uint32 value, bigtime_t deadline,
 }
 
 
+/*!	Until the Cortex-M3 said the post-processing pipe is through (the
+	mailbox's word since \a before), then until the pipe's "full" says so.
+	The status register is looked at every AVD_WAKEUP_SLICE as well: a
+	word lost costs no more than that.
+*/
+status_t
+AppleAVD::_WaitThrough(int32 before, bigtime_t deadline, uint32* _status)
+{
+	while (atomic_get(&fThroughCount) == before) {
+		uint32 status = _Read(AVD_STATUS);
+		*_status = status;
+		// (the firmware has not cleared "done" yet)
+		if ((status & AVD_STATUS_THROUGH) == AVD_STATUS_THROUGH)
+			break;
+		bigtime_t now = system_time();
+		if (now >= deadline)
+			return B_TIMED_OUT;
+		ConditionVariableEntry entry;
+		fEvent.Add(&entry);
+		if (atomic_get(&fThroughCount) != before)
+			break;
+		if (entry.Wait(B_ABSOLUTE_TIMEOUT,
+				min_c(deadline, now + AVD_WAKEUP_SLICE)) == B_TIMED_OUT
+			&& atomic_get(&fThroughCount) == before) {
+			fMissedWakeups++;
+		}
+	}
+	return _WaitStatus(AVD_STATUS_PP_FULL, AVD_STATUS_PP_FULL, deadline,
+		_status);
+}
+
+
 /*!	Until the pipe's instruction queue has room: how much, in \a _room. */
 status_t
 AppleAVD::_WaitQueue(uint32 vp, bigtime_t deadline, uint32* _room,
@@ -760,7 +995,9 @@ AppleAVD::Decode(uint32 client, uint32 pipeIndex, const uint32* userWords,
 	_Write(AVD_FIFO_CACHE(fifo), 0);
 	_Write(AVD_FIFO_XFER(fifo), 0);
 	_Write(AVD_VP_CTRL(pipe.vp), 0);
-	_Write(AVD_CM3_IRQ_MASK, _Read(AVD_CM3_IRQ_MASK) | pipe.irqMask);
+	_Write(AVD_CM3_IRQ_MASK, _Read(AVD_CM3_IRQ_MASK) | pipe.irqMask
+		| (fCM3Running ? AVD_CM3_IRQ_PP : 0));
+	const int32 throughBefore = atomic_get(&fThroughCount);
 
 	bigtime_t start = system_time();
 	bigtime_t deadline = start + timeout;
@@ -799,8 +1036,12 @@ AppleAVD::Decode(uint32 client, uint32 pipeIndex, const uint32* userWords,
 			| 7);
 		for (uint32 i = 1; i < submits; i++)
 			_Write(AVD_SUBMIT, AVD_OP_EXEC | pipe.execMask | (fifo << 4) | 7);
-		result = _WaitStatus(AVD_STATUS_THROUGH, AVD_STATUS_THROUGH,
-			deadline, &status);
+		if (fCM3Running)
+			result = _WaitThrough(throughBefore, deadline, &status);
+		else {
+			result = _WaitStatus(AVD_STATUS_THROUGH, AVD_STATUS_THROUGH,
+				deadline, &status);
+		}
 	}
 	uint32 through = status;
 	if (result == B_OK) {

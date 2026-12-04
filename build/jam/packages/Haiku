@@ -273,10 +273,13 @@ if $(TARGET_ARCH) = arm64 {
 	AddDriversToPackage sensor :
 		apple_aop_als
 		;
+	# the NVRAM of Apple Silicon Macs, read only (/dev/misc/apple_nvram, for
+	# the nvram command)
 	AddDriversToPackage misc :
 		<driver>vchiq
 		<driver>rpi_hevc
 		<driver>rpi_gpio
+		apple_nvram
 		;
 	AddNewDriversToPackage misc :
 		sunxi_gpio

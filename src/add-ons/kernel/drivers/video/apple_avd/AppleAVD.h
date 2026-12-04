@@ -7,6 +7,7 @@
 
 
 #include <OS.h>
+#include <condition_variable.h>
 #include <lock.h>
 
 #include <apple_avd.h>
@@ -26,11 +27,18 @@ struct AgxMemory;
 	2023: the instruction register of each pipe, the start word, the status
 	bits) and the tunables of Asahi's MIT avd-fw (tunables_v2.h); the
 	offsets of the instruction FIFO registers are those of the MIT avd-hw.c
-	of the Asahi Linux driver. No Cortex-M3 firmware is loaded.
+	of the Asahi Linux driver.
+
+	The block's Cortex-M3 runs a firmware of ours (cm3/avd_cm3.S, after
+	Asahi's MIT avd-fw) that only turns the pipes' interrupts into mailbox
+	words, whose interrupt reaches the AIC: a decode waits for that instead
+	of polling the status register (#293). Without it ("interrupts false"
+	in the settings, or when it does not start) the status register is
+	polled as before.
 */
 class AppleAVD {
 public:
-								AppleAVD(int node);
+								AppleAVD(int node, bool interrupts);
 								~AppleAVD();
 
 			status_t			Init();
@@ -89,6 +97,12 @@ private:
 									uint32* _room, uint32* _status);
 			status_t			_WaitStatus(uint32 mask, uint32 value,
 									bigtime_t deadline, uint32* _status);
+			status_t			_WaitThrough(int32 before,
+									bigtime_t deadline, uint32* _status);
+			status_t			_InitInterrupts();
+			void				_StartCM3();
+			void				_StopCM3();
+	static	int32				_Interrupt(void* data);
 
 			uint32				_Read(uint32 offset) const
 									{ return fCtrl[offset / 4]; }
@@ -115,6 +129,23 @@ private:
 			uint32				fResets;
 			uint32				fQueueWaits;
 			bigtime_t			fBusyTime;
+
+			// the Cortex-M3 and its mailbox (#293)
+			bool				fWantInterrupts;
+			area_id				fCodeArea;
+			volatile uint32*	fCode;
+			area_id				fMailboxArea;
+			volatile uint32*	fMailbox;
+			int32				fVector;
+			bool				fCM3Running;
+			ConditionVariable	fEvent;
+			int32				fThroughCount;
+				// post-processing pipe "through" words so far
+			int32				fErrorCount;
+			int32				fOtherCount;
+			uint32				fLastWord;
+			uint32				fInterrupts;
+			uint32				fMissedWakeups;
 };
 
 
