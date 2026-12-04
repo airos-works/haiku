@@ -1517,3 +1517,96 @@ VMSAv8TranslationMap::Flush()
 	if (!fPendingInvalidations.IsEmpty())
 		fPendingInvalidations.Complete(CurrentASID());
 }
+
+
+// #334 diagnosis
+static void
+diag_validate_table(phys_addr_t tablePa, int level, uint64_t va,
+	void (*print)(const char*, ...), int32& bad, int32& valid)
+{
+	uint64_t* table = reinterpret_cast<uint64_t*>(KERNEL_PMAP_BASE + tablePa);
+	int shift = 9 * (3 - level) + 12;
+	for (int i = 0; i < 512; i++) {
+		uint64_t pte = table[i];
+		if ((pte & kPteValidMask) == 0)
+			continue;
+		uint64_t entryVa = va + ((uint64_t)i << shift);
+		phys_addr_t pa = pte & kPteAddrMask;
+		bool isTable = level < 3 && (pte & kPteTypeMask) == kPteTypeL012Table;
+		bool isPage = level == 3 && (pte & kPteTypeMask) == kPteTypeL3Page;
+		vm_page* page = vm_lookup_page(pa >> 12);
+		valid++;
+		if ((!isTable && !isPage && level != 1 && level != 2) || page == NULL
+			|| (level == 3 && (pte & kPteTypeMask) != kPteTypeL3Page)) {
+			if (bad++ < 40) {
+				print("DIAG  bad descriptor: level %d index %d va %#" B_PRIx64
+					" pte %#" B_PRIx64 " (table at %#" B_PRIxPHYSADDR
+					"), page %p\n", level, i, entryVa, pte, tablePa, page);
+			}
+			if (page == NULL)
+				continue;
+		}
+		if (isTable)
+			diag_validate_table(pa, level + 1, entryVa, print, bad, valid);
+		else if (level < 3 && bad++ < 40) {
+			print("DIAG  block: level %d va %#" B_PRIx64 " pte %#" B_PRIx64
+				"\n", level, entryVa, pte);
+		}
+	}
+}
+
+
+void
+VMSAv8TranslationMap::DiagValidate(void (*print)(const char*, ...))
+{
+	int32 bad = 0;
+	int32 valid = 0;
+	print("DIAG map %p: table %#" B_PRIxPHYSADDR " ASID %d refcount %"
+		B_PRId32 " level %d\n", this, fPageTable, fASID, fRefcount,
+		fInitialLevel);
+	if (fPageTable != 0 && vm_lookup_page(fPageTable >> 12) != NULL)
+		diag_validate_table(fPageTable, fInitialLevel, 0, print, bad, valid);
+	print("DIAG map %p: %" B_PRId32 " valid descriptors, %" B_PRId32 " bad\n",
+		this, valid, bad);
+}
+
+
+void
+VMSAv8TranslationMap::DiagWalk(addr_t va, void (*print)(const char*, ...))
+{
+	phys_addr_t tablePa = fPageTable;
+	for (int level = fInitialLevel; level <= 3; level++) {
+		if (tablePa == 0 || vm_lookup_page(tablePa >> 12) == NULL) {
+			print("DIAG  walk %#" B_PRIxADDR ": level %d table %#"
+				B_PRIxPHYSADDR " is not RAM\n", va, level, tablePa);
+			return;
+		}
+		int shift = 9 * (3 - level) + 12;
+		int index = (va >> shift) & 511;
+		uint64_t pte = reinterpret_cast<uint64_t*>(KERNEL_PMAP_BASE
+			+ tablePa)[index];
+		print("DIAG  walk %#" B_PRIxADDR ": level %d [%d] = %#" B_PRIx64
+			"\n", va, level, index, pte);
+		if ((pte & kPteValidMask) == 0)
+			return;
+		if (level == 3 || (pte & kPteTypeMask) != kPteTypeL012Table)
+			return;
+		tablePa = pte & kPteAddrMask;
+	}
+}
+
+
+extern "C" void
+arm64_diag_validate_map(VMTranslationMap* map, void (*print)(const char*, ...))
+{
+	static_cast<VMSAv8TranslationMap*>(map)->DiagValidate(print);
+}
+
+
+extern "C" void
+arm64_diag_walk(VMTranslationMap* map, addr_t va,
+	void (*print)(const char*, ...))
+{
+	VMSAv8TranslationMap* m = static_cast<VMSAv8TranslationMap*>(map);
+	m->DiagWalk(va, print);
+}

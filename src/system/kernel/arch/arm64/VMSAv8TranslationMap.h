@@ -77,6 +77,11 @@ private:
 
 struct VMSAv8TranslationMap : public VMTranslationMap {
 public:
+			// #334 diagnosis: every descriptor points to RAM
+			void				DiagValidate(
+									void (*print)(const char*, ...));
+			void				DiagWalk(addr_t va,
+									void (*print)(const char*, ...));
 	VMSAv8TranslationMap(
 		bool kernel, phys_addr_t pageTable, int pageBits, int vaBits, int minBlockLevel);
 	~VMSAv8TranslationMap();

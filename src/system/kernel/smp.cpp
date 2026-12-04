@@ -33,6 +33,7 @@
 #include <spinlock_contention.h>
 #include <hardware_watchdog.h>
 #include <kscheduler.h>
+#include <team.h>
 #include <thread.h>
 #include <util/AutoLock.h>
 #include <vm/VMAddressSpace.h>
@@ -119,14 +120,16 @@ static int32 process_pending_ici(int32 currentCPU);
 // #334 diagnosis
 extern "C" void smp_diag_dump(const char* format, ...);
 static int32 sDiagDumpedPublic;
+static int32 sDiagSpinDumped;
+extern "C" void smp_diag_dump_spin(const char* format, ...);
 static inline void
 diag_spin_check(bigtime_t& start, const char* what, void* object, uint32 value)
 {
 	bigtime_t now = system_time();
 	if (start == 0)
 		start = now;
-	else if (now - start > 1500000 && atomic_get(&sDiagDumpedPublic) == 0) {
-		smp_diag_dump("%s %p held for 1.5 s, value %#" B_PRIx32, what, object,
+	else if (now - start > 1500000 && atomic_add(&sDiagSpinDumped, 1) == 0) {
+		smp_diag_dump_spin("%s %p held for 1.5 s, value %#" B_PRIx32, what, object,
 			value);
 	}
 }
@@ -1469,6 +1472,10 @@ watch_dump_write(int32 slot)
 
 
 #ifdef __aarch64__
+extern "C" void arm64_diag_validate_map(VMTranslationMap* map,
+	void (*print)(const char*, ...));
+extern "C" void arm64_diag_walk(VMTranslationMap* map, addr_t va,
+	void (*print)(const char*, ...));
 extern "C" void arm64_dump_exception_records(int32 cpu,
 	void (*print)(const char*, ...));
 #endif
@@ -1498,11 +1505,20 @@ dump_stuck_stack(int32 cpu, Thread* thread)
 			B_PRIxPHYSADDR ", flags %#" B_PRIx32 "\n", page, strerror(status),
 			physical, flags);
 		if (status != B_OK || (flags & PAGE_PRESENT) == 0)
-			return;
+			continue;
 	}
 	for (addr_t address = thread->kernel_stack_base;
 			address + sizeof(addr_t) <= thread->kernel_stack_top && found < 96;
 			address += sizeof(addr_t)) {
+		if ((address & (B_PAGE_SIZE - 1)) == 0) {
+			phys_addr_t physical = 0;
+			uint32 flags = 0;
+			if (kernelMap->QueryInterrupt(address, &physical, &flags) != B_OK
+				|| (flags & PAGE_PRESENT) == 0) {
+				address += B_PAGE_SIZE - sizeof(addr_t);
+				continue;
+			}
+		}
 		addr_t value = *(addr_t*)address;
 		if (value < low || value >= high || (value & 3) != 0)
 			continue;
@@ -1681,13 +1697,45 @@ ici_watch(void*)
 static int32 sDiagDumped;
 static int32 sDiagFocusCPU = -1;
 
+static void smp_diag_dump_slot(int32 dumpIndex, const char* format,
+	va_list args);
+
+
 extern "C" void
 smp_diag_dump_va(const char* format, va_list args)
 {
 	int32 dumpIndex = atomic_add(&sDiagDumped, 1);
 	atomic_set(&sDiagDumpedPublic, 1);
-	if (dumpIndex >= 3 || sDumpBuffer == NULL)
+	if (dumpIndex >= 2)
 		return;
+	smp_diag_dump_slot(dumpIndex, format, args);
+}
+
+
+extern "C" void
+smp_diag_dump_spin(const char* format, ...)
+{
+	va_list args;
+	va_start(args, format);
+	smp_diag_dump_slot(2, format, args);
+	va_end(args);
+}
+
+
+static int32 sDumpBufferBusy;
+
+
+static void
+smp_diag_dump_slot(int32 dumpIndex, const char* format, va_list args)
+{
+	if (sDumpBuffer == NULL)
+		return;
+	bigtime_t waitStart = system_time();
+	while (atomic_test_and_set(&sDumpBufferBusy, 1, 0) != 0) {
+		if (system_time() - waitStart > 3000000)
+			break;
+		cpu_pause();
+	}
 	// the reset's time says how far this got: 30 s after the hang when
 	// nothing reached the disk, 60 s when the dump did
 	if (dumpIndex == 0)
@@ -1760,6 +1808,29 @@ smp_diag_dump_va(const char* format, va_list args)
 				(int)other->in_kernel, other->kernel_stack_base,
 				other->kernel_stack_top, other->arch_info.regs[12]);
 			watch_dump_write(5 + dumpIndex);
+#ifdef __aarch64__
+			iframe_stack& frames = other->arch_info.iframes;
+			if (frames.index > 0 && frames.index <= IFRAME_TRACE_DEPTH) {
+				iframe* f = frames.frames[frames.index - 1];
+				watch_printf("DIAG thread %" B_PRId32 " iframe: x0 %#" B_PRIx64
+					" x1 %#" B_PRIx64 " x2 %#" B_PRIx64 " x3 %#" B_PRIx64
+					" sp %#" B_PRIx64 " elr %#" B_PRIx64 "\n", other->id,
+					f->x[0], f->x[1], f->x[2], f->x[3], f->sp, f->elr);
+				Team* team = other->team;
+				if (team != NULL && team != team_get_kernel_team()
+					&& team->address_space != NULL) {
+					VMTranslationMap* map
+						= team->address_space->TranslationMap();
+					arm64_diag_walk(map, f->x[0], &watch_printf);
+					arm64_diag_walk(map, f->x[1], &watch_printf);
+					arm64_diag_walk(map, f->sp, &watch_printf);
+					arm64_diag_walk(map, f->elr, &watch_printf);
+					watch_dump_write(5 + dumpIndex);
+					arm64_diag_validate_map(map, &watch_printf);
+				}
+			}
+			watch_dump_write(5 + dumpIndex);
+#endif
 			dump_stuck_stack(sDiagFocusCPU, other);
 		}
 	}
@@ -1767,6 +1838,7 @@ smp_diag_dump_va(const char* format, va_list args)
 	if (dumpIndex == 0)
 		hardware_watchdog_arm(60000000);
 	sDumpQuiet = false;
+	atomic_set(&sDumpBufferBusy, 0);
 	restore_interrupts(state);
 }
 
