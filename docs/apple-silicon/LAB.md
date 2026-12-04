@@ -3871,6 +3871,12 @@ desktop at 200 %; `run/agx/share/` in the lab tree):
   passed; avd_decode 113 passed (2 unsupported, as before); GLTeapot 2,500
   frames/s at its size; vkcube 298 of 300 frames into the screen;
   Summit's WebGL Aquarium (500 fish) 60.0 frames/s, p95 gap 17.9 ms.
+- Again on the image of the branch merged with master e6f8efe45a (#294,
+  the CPU counters) and Mesa built at 3a8c97b5: agxshare, `vkshare 100`,
+  `glvkshare 50` passed, the counts at zero afterwards; the same hashes,
+  vksparse, `vulkan_backend_test` 204, avd_decode 113; vkcube 298 of 300
+  into the screen; GLTeapot 2,517 frames/s; the Aquarium 60.0 (p95 17.1
+  ms). The Mac was left on that image, installed afresh.
 
 Not done: dEQP-VK `api.external.*` (no dEQP for Haiku: its platform layer
 is not ported); EGL's dma-buf images (the Haiku EGL platform has no
