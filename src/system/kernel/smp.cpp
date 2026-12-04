@@ -1668,6 +1668,10 @@ smp_diag_dump_va(const char* format, va_list args)
 	atomic_set(&sDiagDumpedPublic, 1);
 	if (dumpIndex >= 3 || sDumpBuffer == NULL)
 		return;
+	// the reset's time says how far this got: 30 s after the hang when
+	// nothing reached the disk, 60 s when the dump did
+	if (dumpIndex == 0)
+		hardware_watchdog_arm(30000000);
 	cpu_status state = disable_interrupts();
 	sDumpQuiet = true;
 	watch_dump_begin();
@@ -1679,6 +1683,8 @@ smp_diag_dump_va(const char* format, va_list args)
 	watch_printf("DIAG on CPU %" B_PRId32 " (thread %" B_PRId32 " %s): %s\n",
 		self, current != NULL ? current->id : -1,
 		current != NULL ? current->name : "?", message);
+	// what is known so far, first
+	watch_dump_write(5 + dumpIndex);
 	watch_printf("DIAG kernel: smp_diag_dump_va at %p\n", &smp_diag_dump_va);
 
 	// this CPU's calls, by the frame pointers
@@ -1724,6 +1730,8 @@ smp_diag_dump_va(const char* format, va_list args)
 			dump_stuck_stack(j, other);
 	}
 	watch_dump_write(5 + dumpIndex);
+	if (dumpIndex == 0)
+		hardware_watchdog_arm(60000000);
 	sDumpQuiet = false;
 	restore_interrupts(state);
 }
@@ -1780,7 +1788,8 @@ diag_watch(void* data)
 	bool dumpTested = cpu != 0;
 	for (int32 round = 0;; round++) {
 		snooze(100000);
-		hardware_watchdog_arm(10000000);
+		if (atomic_get(&sDiagDumpedPublic) == 0)
+			hardware_watchdog_arm(10000000);
 		if (!dumpTested && gEmergencyDiskWrite != NULL
 			&& system_time() > 60000000) {
 			dumpTested = true;
