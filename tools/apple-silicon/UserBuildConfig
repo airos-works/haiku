@@ -53,13 +53,61 @@ if $(HAIKU_BUILD_PROFILE) = apple-airos {
 	include [ FDirName $(HAIKU_TOP) tools airos ci UserBuildConfig ] ;
 	HAIKU_IMAGE_SIZE = $(AIROS_CI_IMAGE_SIZE:E=3072) ;
 }
-DefineBuildProfile apple-airos : image : "airos-apple.image" ;
+# (airos-ci publishes it as airos-apple.img: APPLE_IMAGE_NAME)
+APPLE_IMAGE_NAME ?= airos-apple.image ;
+DefineBuildProfile apple-airos : image : $(APPLE_IMAGE_NAME) ;
 
-# The lab overlay: a shell on the serial port (the virtual one of m1n1's
-# hypervisor), which is how the lab runs commands while the machine has no
-# network. A shell without a password on a wire: lab images only.
-# Set APPLE_LAB_IMAGE = 0 before including this file for anything else.
-APPLE_LAB_IMAGE ?= 1 ;
+# Lab image or product image. A lab image has a shell without a password on
+# the serial port (the virtual one of m1n1's hypervisor: how the lab runs
+# commands while the machine has no network) and whatever the lab's
+# APPLE_LAB_* variables name (its SSD's writable blocks, its network and
+# keys, its machine's firmware, tracing settings): docs/apple-silicon/LAB.md.
+# A product image has none of it: what airos-ci builds and publishes.
+#
+# APPLE_LAB_IMAGE = 1 or 0 before including this file says which. Left
+# unset, a build directory that names any lab variable builds a lab image,
+# and one that names none builds the product. APPLE_PRODUCT_IMAGE = 1 (set
+# by airos-ci) makes any lab variable an error instead of a lab image.
+APPLE_LAB_VARIABLES =
+	APPLE_LAB_NVME_SETTINGS APPLE_LAB_WIFI_FIRMWARE APPLE_LAB_PACKAGES
+	APPLE_LAB_NET_DRIVERS APPLE_LAB_BLUETOOTH APPLE_LAB_I2C APPLE_LAB_TYPEC
+	APPLE_LAB_AUDIO APPLE_LAB_DCP APPLE_LAB_AGX APPLE_LAB_AGX_SETTINGS
+	APPLE_LAB_MICS APPLE_LAB_CAMERA APPLE_LAB_AVD APPLE_LAB_XHCI_SETTINGS
+	APPLE_LAB_USB_HOTPLUG APPLE_LAB_CPUFREQ APPLE_LAB_WIRELESS_NETWORKS
+	APPLE_LAB_MCP_SETTINGS APPLE_LAB_SSH_AUTHORIZED_KEYS APPLE_LAB_RUN_ONCE
+	APPLE_BOOT_ARCHIVE_NET_DRIVERS APPLE_BOOT_ARCHIVE_AGX
+;
+APPLE_LAB_VARIABLES_SET = ;
+for variable in $(APPLE_LAB_VARIABLES) {
+	if $($(variable)) {
+		APPLE_LAB_VARIABLES_SET += $(variable) ;
+	}
+}
+if $(APPLE_PRODUCT_IMAGE) = 1 {
+	if $(APPLE_LAB_IMAGE) = 1 || $(APPLE_LAB_VARIABLES_SET) {
+		Exit "error: a product image (APPLE_PRODUCT_IMAGE = 1) with lab"
+			"settings:" $(APPLE_LAB_VARIABLES_SET) APPLE_LAB_IMAGE=$(APPLE_LAB_IMAGE) ;
+	}
+	APPLE_LAB_IMAGE = 0 ;
+}
+if ! $(APPLE_LAB_IMAGE) {
+	if $(APPLE_LAB_VARIABLES_SET) {
+		APPLE_LAB_IMAGE = 1 ;
+	} else {
+		APPLE_LAB_IMAGE = 0 ;
+	}
+}
+if $(APPLE_LAB_IMAGE) = 1 {
+	Echo "Apple Silicon: a LAB image (lab settings:"
+		$(APPLE_LAB_VARIABLES_SET:E=none) ")" ;
+} else {
+	if $(APPLE_LAB_VARIABLES_SET) {
+		Echo "Apple Silicon: a product image; ignoring the lab settings"
+			$(APPLE_LAB_VARIABLES_SET) ;
+	} else {
+		Echo "Apple Silicon: a product image (no lab settings)" ;
+	}
+}
 
 DeferredSubInclude HAIKU_TOP tools apple-silicon ;
 
