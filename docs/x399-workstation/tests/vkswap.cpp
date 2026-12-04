@@ -18,6 +18,10 @@
  *   VKSWAP_RECREATE=n make the swapchain anew every n frames (oldSwapchain)
  *   VKSWAP_CLEANUP=1  destroy everything before exiting, instead of leaving
  *                     it to the team's end
+ *   VKSWAP_PATTERN=1  every frame the same picture instead of a colour of its
+ *                     own (B = x, G = y, R = 32 (x / 256) + 4 (y / 256), all
+ *                     modulo 256): what reaches the screen can be compared
+ *                     with a screenshot, pixel by pixel (no buffer check)
  *
  * Build (cross, against a sysroot with wayland_devel and wayland_protocols):
  *   wayland-scanner client-header xdg-shell.xml xdg-shell-client-protocol.h
@@ -238,7 +242,8 @@ main(int argc, char** argv)
 		mode = VK_PRESENT_MODE_MAILBOX_KHR;
 	else if (strcmp(modeName, "immediate") == 0)
 		mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-	const bool check = getenv("VKSWAP_NOCHECK") == NULL;
+	const bool pattern = getenv("VKSWAP_PATTERN") != NULL;
+	const bool check = getenv("VKSWAP_NOCHECK") == NULL && !pattern;
 
 	// the window
 	struct wl_display* display = wl_display_connect(NULL);
@@ -284,6 +289,7 @@ main(int argc, char** argv)
 
 	INSTANCE(vkEnumeratePhysicalDevices);
 	INSTANCE(vkGetPhysicalDeviceProperties);
+	INSTANCE(vkGetPhysicalDeviceMemoryProperties);
 	INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
 	INSTANCE(vkGetPhysicalDeviceSurfaceSupportKHR);
 	INSTANCE(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
@@ -372,6 +378,12 @@ main(int argc, char** argv)
 	DEVICE(vkResetCommandBuffer);
 	DEVICE(vkCmdPipelineBarrier);
 	DEVICE(vkCmdClearColorImage);
+	DEVICE(vkCmdCopyBufferToImage);
+	DEVICE(vkCreateBuffer);
+	DEVICE(vkGetBufferMemoryRequirements);
+	DEVICE(vkAllocateMemory);
+	DEVICE(vkBindBufferMemory);
+	DEVICE(vkMapMemory);
 	DEVICE(vkCreateSemaphore);
 	DEVICE(vkCreateFence);
 	DEVICE(vkWaitForFences);
@@ -436,6 +448,43 @@ main(int argc, char** argv)
 	CHECK(vkCreateSwapchainKHR(device, &swapInfo, NULL, &swapchain));
 	uint32_t count2 = 0;
 	vkGetSwapchainImagesKHR(device, swapchain, &count2, NULL);
+	// VKSWAP_PATTERN: the picture, in a host-visible buffer copied into each image
+	VkBuffer patternBuffer = VK_NULL_HANDLE;
+	if (pattern) {
+		VkBufferCreateInfo bufferInfo = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+		bufferInfo.size = (VkDeviceSize)width * height * 4;
+		bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		CHECK(vkCreateBuffer(device, &bufferInfo, NULL, &patternBuffer));
+		VkMemoryRequirements req;
+		vkGetBufferMemoryRequirements(device, patternBuffer, &req);
+		VkPhysicalDeviceMemoryProperties props;
+		vkGetPhysicalDeviceMemoryProperties(physical, &props);
+		uint32_t type = 0;
+		for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
+			if ((req.memoryTypeBits & (1u << i)) != 0
+				&& (props.memoryTypes[i].propertyFlags
+					& (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+					== (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+				type = i;
+				break;
+			}
+		}
+		VkMemoryAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+		allocInfo.allocationSize = req.size;
+		allocInfo.memoryTypeIndex = type;
+		VkDeviceMemory memory;
+		CHECK(vkAllocateMemory(device, &allocInfo, NULL, &memory));
+		CHECK(vkBindBufferMemory(device, patternBuffer, memory, 0));
+		uint32_t* pixels;
+		CHECK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, (void**)&pixels));
+		for (uint32_t y = 0; y < height; y++) {
+			for (uint32_t x = 0; x < width; x++) {
+				pixels[y * width + x] = 0xff000000u
+					| ((((x >> 8) * 32 + (y >> 8) * 4) & 0xff) << 16)
+					| ((y & 0xff) << 8) | (x & 0xff);
+			}
+		}
+	}
 	VkImage images[16];
 	if (count2 > 16)
 		count2 = 16;
@@ -534,9 +583,20 @@ main(int argc, char** argv)
 		clear.float32[1] = color.g / 255.0f;
 		clear.float32[2] = color.b / 255.0f;
 		clear.float32[3] = 1;
-		vkCmdClearColorImage(cmd[slot], images[index],
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1,
-			&barrier.subresourceRange);
+		if (pattern) {
+			VkBufferImageCopy region = {};
+			region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			region.imageSubresource.layerCount = 1;
+			region.imageExtent.width = width;
+			region.imageExtent.height = height;
+			region.imageExtent.depth = 1;
+			vkCmdCopyBufferToImage(cmd[slot], patternBuffer, images[index],
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		} else {
+			vkCmdClearColorImage(cmd[slot], images[index],
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1,
+				&barrier.subresourceRange);
+		}
 		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		barrier.dstAccessMask = 0;
 		barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
