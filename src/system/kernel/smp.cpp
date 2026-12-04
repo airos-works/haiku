@@ -35,6 +35,9 @@
 #include <kscheduler.h>
 #include <thread.h>
 #include <util/AutoLock.h>
+#include <vm/VMAddressSpace.h>
+#include <vm/VMTranslationMap.h>
+#include <vm/vm_types.h>
 #include <util/atomic.h>
 
 #include "kernel_debug_config.h"
@@ -1458,6 +1461,10 @@ watch_dump_write(int32 slot)
 	}
 	if (!sDumpQuiet)
 		dprintf("smp: dump slot %" B_PRId32 ": %s\n", slot, strerror(status));
+	else {
+		watch_printf("DIAG (the write before: %s, %" B_PRIuSIZE " bytes)\n",
+			strerror(status), length);
+	}
 }
 
 
@@ -1481,6 +1488,18 @@ dump_stuck_stack(int32 cpu, Thread* thread)
 	char line[256];
 	int32 length = 0;
 	int32 found = 0;
+	VMTranslationMap* kernelMap = VMAddressSpace::Kernel()->TranslationMap();
+	for (addr_t page = thread->kernel_stack_base;
+			page < thread->kernel_stack_top; page += B_PAGE_SIZE) {
+		phys_addr_t physical = 0;
+		uint32 flags = 0;
+		status_t status = kernelMap->QueryInterrupt(page, &physical, &flags);
+		watch_printf("smp: stack page %#" B_PRIxADDR ": %s, physical %#"
+			B_PRIxPHYSADDR ", flags %#" B_PRIx32 "\n", page, strerror(status),
+			physical, flags);
+		if (status != B_OK || (flags & PAGE_PRESENT) == 0)
+			return;
+	}
 	for (addr_t address = thread->kernel_stack_base;
 			address + sizeof(addr_t) <= thread->kernel_stack_top && found < 96;
 			address += sizeof(addr_t)) {
@@ -1729,8 +1748,20 @@ smp_diag_dump_va(const char* format, va_list args)
 	watch_dump_write(5 + dumpIndex);
 	if (sDiagFocusCPU >= 0 && sDiagFocusCPU < sNumCPUs) {
 		Thread* other = gCPU[sDiagFocusCPU].running_thread;
-		if (other != NULL && other->team != team_get_kernel_team())
+		if (other != NULL) {
+			watch_printf("DIAG thread %" B_PRId32 " %p: state %d"
+				" cpu %p (CPU %" B_PRId32 " is %p) previous_cpu %p team %p (%"
+				B_PRId32 ") flags %#" B_PRIx32 " in_kernel %d stack %#"
+				B_PRIxADDR " - %#" B_PRIxADDR " saved sp %#" B_PRIx64 "\n",
+				other->id, other, (int)other->state,
+				other->cpu, sDiagFocusCPU, &gCPU[sDiagFocusCPU],
+				other->previous_cpu, other->team,
+				other->team != NULL ? other->team->id : -1, other->flags,
+				(int)other->in_kernel, other->kernel_stack_base,
+				other->kernel_stack_top, other->arch_info.regs[12]);
+			watch_dump_write(5 + dumpIndex);
 			dump_stuck_stack(sDiagFocusCPU, other);
+		}
 	}
 	watch_dump_write(5 + dumpIndex);
 	if (dumpIndex == 0)
