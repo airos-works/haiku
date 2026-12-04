@@ -909,10 +909,12 @@ AppleDCP::Suspend()
 	if (!fStarted || fFailed)
 		return B_OK;
 
-	// read at every sleep: the lab switches it without a restart
+	// read at every sleep: the lab switches it without a restart. On by
+	// default since the owner saw the picture come back, 2026-12-04 (2.9 W
+	// asleep instead of 10.8 W); "sleep_power_off false" keeps the pipe on.
 	void* settings = load_driver_settings(APPLE_DCP_SETTINGS);
 	bool powerOff = get_driver_boolean_parameter(settings, "sleep_power_off",
-		false, true);
+		true, true);
 	const char* format = get_driver_parameter(settings, "sleep_layer_format",
 		"w30r", "w30r");
 	fLayerFormat = strcmp(format, "l10r") == 0

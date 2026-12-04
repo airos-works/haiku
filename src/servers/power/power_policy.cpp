@@ -73,7 +73,7 @@ PowerPolicy::PowerPolicy(BServer* server)
 	fWokeUp(0),
 	fSleeping(false),
 	fSleepStatistics(false),
-	fSleepOnRequest(false),
+	fSleepOnRequest(true),
 	fLastSleepStatus(B_NO_INIT),
 	fLastSlept(0),
 	fLastEntry(0),
@@ -103,9 +103,9 @@ PowerPolicy::SettingsPath()
 	action applies with external displays, too), "deep_sleep_minutes 30",
 	"deep_sleep auto" (or "s3", suspend to RAM, or "s2idle", suspend to
 	idle; auto is S3 where the firmware does not ask for suspend to idle)
-	and "sleep_check_seconds 0"; "sleep_on_request false" (whether the
+	and "sleep_check_seconds 0"; "sleep_on_request true" (whether the
 	Deskbar and systemsleep may put the machine to sleep, where the platform
-	can wake it again; off until someone has woken a Mac with its button)
+	can wake it again: an Apple Silicon Mac, by its button or a USB keyboard)
 	and
 	"sleep_statistics false" (the machine's power read in the sleep). A
 	changed file applies to the current power source at once.
@@ -164,7 +164,7 @@ PowerPolicy::LoadSettings()
 		}
 
 		fSleepOnRequest = get_driver_boolean_parameter(handle,
-			"sleep_on_request", false, true);
+			"sleep_on_request", true, true);
 		fSleepStatistics = get_driver_boolean_parameter(handle,
 			"sleep_statistics", false, true);
 		unload_driver_settings(handle);
@@ -437,10 +437,10 @@ PowerPolicy::_SetSleeping(bool sleeping)
 /*!	Whether the machine may be put to sleep on request ("Sleep" in the
 	Deskbar, systemsleep): if the settings say so ("sleep_on_request true")
 	and the platform says something can wake it again (an Apple Silicon
-	Mac: its power button). Off by default: the button has not ended a sleep
-	yet with someone at the Mac (its interrupt has, see the Apple Silicon
-	LAB.md, "Sleep"). Not on x86 yet, whose machines sleep when their lid
-	is closed.
+	Mac: its power button, a USB keyboard). On by default since the owner
+	woke the M1 iMac with both, 2026-12-04 (Apple Silicon LAB.md, "Sleep");
+	"sleep_on_request false" turns it off. Not on x86 yet, whose machines
+	sleep when their lid is closed.
 */
 bool
 PowerPolicy::CanSleepOnRequest()
