@@ -6,20 +6,21 @@
  * Annex B file (HEVC: named *.265, *.h265 or *.hevc, or with -H) and prints
  * FFmpeg's framemd5 of the pictures (NV12, as
  * "ffmpeg -i f.264 -pix_fmt nv12 -f framemd5" does; ten bit pictures as
- * P010, "-pix_fmt p010le"; H.264 4:2:2 as NV16 and P210), or compares them with such a file (or one of
- * "number hash" lines). VP9 (an IVF file, *.ivf, or with -V): libvpx's MD5
- * of every frame as I420 (16 bit samples for more than eight bits), as the
- * libvpx test vectors' .md5 files have them. Without the device (-f) it prints the instruction words of
- * every picture instead. With -m it decodes the first video track of any
- * file through the Media Kit instead (BMediaFile, as MediaPlayer does) and
- * says which decoder did it, how fast and at what processor cost
- * (APPLE_AVD_SOFTWARE=1 in the environment: the FFmpeg add-on's). With
- * -I it tests that one program cannot reach another's buffers through
- * the decoder (isolation.cpp).
+ * P010, "-pix_fmt p010le"; H.264 4:2:2 as NV16 and P210), or compares them
+ * with such a file (or one of "number hash" lines). VP9 (an IVF file,
+ * *.ivf, or with -V): libvpx's MD5 of every frame as I420 (16 bit samples
+ * for more than eight bits), as the libvpx test vectors' .md5 files have
+ * them. Without the device (-f) it prints the instruction words of every
+ * picture instead. With -m it decodes the first video track of any file
+ * through the Media Kit instead (BMediaFile, as MediaPlayer does) and says
+ * which decoder did it, how fast and at what processor cost
+ * (APPLE_AVD_SOFTWARE=1 in the environment: the FFmpeg add-on's). With -I
+ * it tests that one program cannot reach another's buffers through the
+ * decoder (isolation.cpp).
  *
  *	avd_decode [-c ref.framemd5] [-o out.nv12] [-n pictures] [-q] [-f] [-H]
  *		[-V] file
- *	avd_decode -m 422|rgb32|nv12|i420 [-n pictures] file
+ *	avd_decode -m 422|rgb32|nv12|i420|p010 [-n pictures] file
  *	avd_decode -I file
  */
 
@@ -282,6 +283,8 @@ media_kit_decode(const char* path, const char* spaceName, int64 wanted)
 		space = (color_space)0x4e563132;
 	else if (strcmp(spaceName, "i420") == 0)
 		space = (color_space)0x49343230;
+	else if (strcmp(spaceName, "p010") == 0)
+		space = (color_space)0x50303130;
 
 	entry_ref ref;
 	if (get_ref_for_path(path, &ref) != B_OK) {
@@ -380,8 +383,8 @@ main(int argc, char** argv)
 			case 'V': vp9 = true; break;
 			default:
 				fprintf(stderr, "usage: %s [-c ref.framemd5] [-o out.nv12] "
-					"[-n pictures] [-q] [-f] [-H] [-V] file.264|file.265|file.ivf\n",
-					argv[0]);
+					"[-n pictures] [-q] [-f] [-H] [-V] "
+					"file.264|file.265|file.ivf\n", argv[0]);
 				return 1;
 		}
 	}
