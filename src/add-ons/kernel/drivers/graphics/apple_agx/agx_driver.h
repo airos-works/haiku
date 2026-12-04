@@ -11,13 +11,23 @@
 
 #include "apple_agx.h"
 #include "agx_memory.h"
+#include "agx_sync.h"
+
+#include <stdlib.h>
+#include <string.h>
 
 #include <condition_variable.h>
+#include <sys/stat.h>
 #include <util/AVLTree.h>
 
 #include <graphics/apple_agx/apple_agx.h>
 #include <graphics/apple_agx/asahi_drm.h>
 #include <graphics/apple_agx/apple_agx_haiku.h>
+
+struct selectsync;
+
+#define APPLE_AGX_DRIVER_MODULE_NAME	"drivers/graphics/apple_agx/driver_v1"
+#define APPLE_AGX_DEVICE_MODULE_NAME	"drivers/graphics/apple_agx/device_v1"
 
 static_assert(sizeof(struct drm_asahi_cmd_header) == 8, "cmd_header");
 static_assert(sizeof(struct drm_asahi_attachment) == 24, "attachment");
@@ -287,13 +297,6 @@ struct AgxRenderJob {
 //	#pragma mark - the interface for applications (agx_uapi.cpp)
 
 
-//!	The end of a job, which sync objects hold (a dma_fence's part).
-struct AgxFence {
-	int32		refs;
-	bool		signaled;
-	status_t	error;
-};
-
 /*!	A buffer object: 16 KiB aligned runs of memory (the GPU's pages are
 	16 KiB, the CPU's 4 KiB: agx_memory.h), referenced by its handle and by
 	every mapping into a VM.
@@ -307,6 +310,10 @@ struct AgxBo {
 	uint32		flags;			// DRM_ASAHI_GEM_*
 	uint32		vm_id;			// DRM_ASAHI_GEM_VM_PRIVATE: its VM
 	bool		frame_buffer;	// the boot frame buffer: no area, never freed
+	bool		shared;			// exported or imported (ABI 3): in the VMs of
+								// several files (agx_sync.h, buffer_release())
+	uint64		id;				// a shared one's, for fstat() of its fds
+	AgxResv		resv;			// a shared one's implicit sync (dma_resv)
 };
 
 /*!	A buffer's range bound as a time stamp object (GEM_BIND_OBJECT): the
@@ -390,32 +397,48 @@ struct AgxUserQueue {
 	status_t	lost;			// B_OK, or why its work is refused: a GPU
 								// fault or timeout it caused
 	bool		used;			// the firmware has had work of it
+	uint64		fence_context;	// its jobs' fences' (agx_sync.h)
 };
 
-struct AgxSyncPoint {
-	uint64		point;
-	AgxFence*	fence;			// NULL: signaled
-};
-
-/*!	A DRM sync object: points of a timeline, each with the fence that
-	signals it; a binary one holds point 0 only. A timeline point is
-	signaled when it and all earlier ones are; "completed" is the highest
-	such point.
+/*!	A buffer's memory, freed once the jobs that might use it are done; or
+	a shared buffer's reference, let go of then (agx_sync.h,
+	buffer_release()).
 */
-struct AgxSyncobj {
-	AgxSyncPoint* points;
-	uint32		count;
-	uint32		capacity;
-	uint64		completed;
-	bool		has_fence;
-};
-
-//!	A buffer's memory, freed once the jobs that might use it are done.
 struct AgxDeferredFree {
 	AgxDeferredFree* next;
 	AgxMemory*	memory;
+	AgxBo*		bo;				// a reference instead of memory
 	uint64		size;
 	uint64		before_seq;		// jobs of the file before this one
+};
+
+/*!	A file descriptor the driver made (ABI 3, agx_share.cpp): a buffer
+	(dma-buf), a sync object or a sync file (a fence), referenced. It is
+	one of the team's file descriptors like any other: dup(), fork() and a
+	unix socket's SCM_RIGHTS hand it on, and only a team that has it can
+	import what it stands for.
+*/
+enum {
+	AGX_OBJECT_BUFFER = 1,
+	AGX_OBJECT_SYNCOBJ,
+	AGX_OBJECT_SYNC_FILE,
+};
+
+struct AgxSelector {
+	AgxSelector*	next;
+	struct selectsync* sync;
+	uint8			event;
+};
+
+struct AgxObjectFd {
+	class AppleAGX*	agx;
+	uint32			kind;
+	AgxBo*			bo;
+	AgxSyncobj*		syncobj;
+	AgxFence*		fence;		// a sync file's (NULL: signaled)
+	AgxSelector*	selectors;	// select() and poll() waiting for it
+	AgxObjectFd*	next_watched;	// in AppleAGX::fWatched while it has some
+	bool			watched;
 };
 
 //!	One open of the device: what a client made.
@@ -460,6 +483,45 @@ struct RxChannel {
 };
 
 
+//	#pragma mark - handles (agx_uapi.cpp, agx_share.cpp)
+
+
+#define MAX_HANDLES				65536
+
+
+template<typename T> static inline uint32
+add_handle(T**& table, uint32& count, T* object)
+{
+	for (uint32 i = 0; i < count; i++) {
+		if (table[i] == NULL) {
+			table[i] = object;
+			return i + 1;
+		}
+	}
+	if (count == MAX_HANDLES)
+		return 0;
+	uint32 newCount = count == 0 ? 64 : min_c(count * 2, (uint32)MAX_HANDLES);
+	T** newTable = (T**)realloc(table, newCount * sizeof(T*));
+	if (newTable == NULL)
+		return 0;
+	memset(newTable + count, 0, (newCount - count) * sizeof(T*));
+	table = newTable;
+	newTable[count] = object;
+	uint32 handle = count + 1;
+	count = newCount;
+	return handle;
+}
+
+
+template<typename T> static inline T*
+lookup_handle(T** table, uint32 count, uint32 handle)
+{
+	if (handle == 0 || handle > count)
+		return NULL;
+	return table[handle - 1];
+}
+
+
 class AppleAGX {
 public:
 								AppleAGX(int node);
@@ -478,6 +540,19 @@ public:
 			void				CloseFile(AgxFile* file);
 			status_t			FileControl(AgxFile* file, uint32 op,
 									void* buffer, size_t length);
+
+			// object file descriptors (agx_share.cpp)
+			void				ObjectFdFree(AgxObjectFd* object);
+			status_t			ObjectFdControl(AgxObjectFd* object,
+									uint32 op, void* buffer, size_t length);
+			off_t				ObjectFdSeek(AgxObjectFd* object, off_t pos,
+									int seekType);
+			status_t			ObjectFdStat(AgxObjectFd* object,
+									struct stat* stat);
+			status_t			ObjectFdSelect(AgxObjectFd* object,
+									uint8 event, struct selectsync* sync);
+			status_t			ObjectFdDeselect(AgxObjectFd* object,
+									uint8 event, struct selectsync* sync);
 
 private:
 	static	status_t			_ThreadEntry(void* data);
@@ -646,6 +721,27 @@ private:
 									uint32* _first);
 			status_t			_GetParams(drm_asahi_get_params& args);
 
+			// object file descriptors (agx_share.cpp)
+			status_t			_ObjectRequest(AgxFile* file, uint32 nr,
+										void* data, void* user);
+			AgxObjectFd*		_NewObject(uint32 kind);
+			status_t			_PublishObject(AgxObjectFd* object,
+										int flags, int32* userFd,
+										int32& _fd);
+			void				_PutObject(AgxObjectFd* object);
+			status_t			_ShareBo(AgxFile* file, AgxBo* bo);
+			uint32				_FindBoHandle(AgxFile* file, AgxBo* bo);
+			status_t			_SyncFileRequest(AgxObjectFd* object,
+										uint32 nr, void* user,
+										size_t length);
+			status_t			_BufferFdRequest(AgxObjectFd* object,
+										uint32 nr, void* user,
+										size_t length);
+			bool				_ObjectReady(AgxObjectFd* object,
+										uint8 event);
+			void				_NotifySelectors();
+			void				_SignalChanged();
+
 			int					fNode;
 			mutex				fLock;
 			thread_id			fThread;
@@ -789,6 +885,13 @@ private:
 				uint32			counter;
 			}					fPendingGrows[8];
 			uint32				fPendingGrowCount;
+
+			// shared buffers and sync objects (ABI 3, agx_share.cpp)
+			AgxObjectFd*		fWatched;		// selected, not ready yet
+			uint32				fObjectFds;		// alive
+			uint32				fSharedBos;		// alive
+			uint64				fNextFenceContext;
+			uint64				fNextBoId;
 
 			// failures, and the lab's deliberate ones (agx_tool inject,
 			// the "inject_*" settings)

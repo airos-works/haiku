@@ -71,12 +71,25 @@ struct drm_gem_close {
 	__u32 pad;
 };
 
+#define DRM_CAP_PRIME			0x5
+#define  DRM_PRIME_CAP_IMPORT		0x1
+#define  DRM_PRIME_CAP_EXPORT		0x2
 #define DRM_CAP_SYNCOBJ		0x13
 #define DRM_CAP_SYNCOBJ_TIMELINE	0x14
 
 struct drm_get_cap {
 	__u64 capability;
 	__u64 value;
+};
+
+struct drm_prime_handle {
+	__u32 handle;
+
+	/** Flags.. only applicable for handle->fd */
+	__u32 flags;
+
+	/** Returned dmabuf file descriptor */
+	__s32 fd;
 };
 
 struct drm_syncobj_create {

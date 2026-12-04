@@ -3731,7 +3731,7 @@ window by hand. The tests are built by `tools/apple-silicon/vulkan/build.sh`.
    from the blit's buffer, without the WSI's copy. The present's wait costs
    kernel time (0.25 ms a frame). Buffers and sync objects
    cannot be shared between processes or APIs (no PRIME, no sync files):
-   the extensions for it are hidden (airos-works/haiku#290). x86_64's
+   the extensions for it were hidden until #290 (below). x86_64's
    Wayland programs keep the exit race the arm64 libwayland fixed
    (airos-works/haiku#288).
 6. **Vulkan's conformance tests** (dEQP-VK) were not run; what was run is
@@ -3761,6 +3761,128 @@ window by hand. The tests are built by `tools/apple-silicon/vulkan/build.sh`.
 4. A buffer whose handle is closed while jobs of its file are in flight
    is unmapped at once (as Linux does) and its memory freed when they are
    done; Mesa frees buffers only after their last use anyway.
+
+### Sharing buffers and sync objects (#290, 2026-12-05, branch `agx-sharing`)
+
+Buffers, sync objects and sync files as file descriptors (Linux' PRIME,
+syncobj descriptors and sync files): ABI 3 of `apple_agx_haiku.h`. With
+them honeykrisp has `VK_KHR_external_memory_fd`, `_semaphore_fd`,
+`_fence_fd`, `VK_EXT_external_memory_dma_buf`,
+`VK_EXT_image_drm_format_modifier`, `VK_EXT_queue_family_foreign` and
+`VK_EXT_physical_device_drm`, and the asahi GL driver
+`GL_EXT_memory_object_fd` and `GL_EXT_semaphore_fd`, native fence file
+descriptors and the dma-buf implicit sync of shared buffers.
+
+**The design.** The first plan (in #290) was a token scheme: re-open the
+device, bind that open to an exported object, import with a one-time
+secret only the holder of the open can ask for. The tree has something
+better: a driver can make a file descriptor of its own (`alloc_fd()` with
+its `fd_ops`, `fd_hold_module()`, `new_fd_user()`; mali_csf's sync
+files were the first), which the kernel passes on as any other (`dup()`,
+`fork()`, a unix socket's `SCM_RIGHTS`). `agx_share.cpp` makes three kinds:
+a buffer (dma-buf: `lseek(SEEK_END)` is its size, as Mesa reads it;
+`fstat()`'s `st_ino` names the buffer; `poll()`; dma-buf.h's
+`EXPORT_SYNC_FILE`/`IMPORT_SYNC_FILE`), a sync object, a sync file
+(`poll()`, `SYNC_IOC_MERGE`, `SYNC_IOC_FILE_INFO`). The FD_TO_HANDLE
+requests look the number up in the caller's own table (`get_fd()`) and
+take it only if its `fd_ops` are the driver's.
+
+Security: the descriptor is the capability, as on Linux. A team that was
+never given it (by its exporter, through inheritance or a socket) cannot
+name the buffer: there is no global name, token or secret to guess, leak
+or replay; a number that is free, or another kind of descriptor (a pipe,
+the device's own, a sync file where a buffer is asked for) is refused
+(EBADF, EINVAL). Buffer handles stay per open. A buffer's memory is a
+kernel area without `B_CLONEABLE_AREA` (no team can clone it by its id)
+and its clones in teams (`APPLE_AGX_HAIKU_NR_MAP_BO`) are not cloneable
+either, so CPU access also goes only through a handle of the caller's
+open. VM-private buffers and the frame buffer are not exported (EINVAL).
+
+Lifetimes: buffers and sync objects are referenced by every open that has
+a handle, every mapping and every descriptor. Jobs use a buffer through
+their file's VMs only, and files' jobs end in no common order, so a
+*shared* buffer's reference of an open with jobs in flight is let go of
+only when those jobs are done (`agx_sync.h`, `buffer_release()`; the
+export itself drops such a reference, for jobs submitted before it); the
+last reference, whoever drops it, then frees memory no job can use. A
+buffer never shared keeps the old rule (its memory freed after its file's
+jobs). Fences can be composites (a merged sync file, a reservation): one
+level deep, per queue only the latest fence (a queue's jobs end in
+order), at most 256. The reservation (implicit sync) holds only what
+user land imports: the kernel adds no fences of its own, Mesa's asahi
+drivers synchronize explicitly (as on Linux). `poll()` and `select()`
+waiters are woken where jobs retire.
+
+`agx_sync.cpp` (fences, merges, sync objects, reservations, the
+reference rule) has no kernel calls; `src/add-ons/kernel/drivers/graphics/
+apple_agx/test/run.sh sync` runs `sync_test.cpp` on the build host under
+ASan/UBSan, including both orders in which two files' jobs can end.
+
+**Mesa** (airos-works/mesa `airos-25.3.6-asahi` 3a8c97b5): the libdrm
+stand-in has PRIME and the syncobj descriptor calls as libdrm's (0 or -1
+with errno); requests of other types than DRM's (dma-buf, sync_file) go
+to the descriptor unchanged (the driver matches type and number, so the
+BSD encoding Mesa's Haiku build uses works); `haiku_agx_has_prime()`
+(`DRM_CAP_PRIME`) turns the extensions on, so a kernel before ABI 3 gets
+none of them and the GL driver its old in-process paths. honeykrisp does
+not compress images in memory that leaves the device on Haiku (the GL
+driver cannot know their usage); `agx_resource_from_memobj()` lays out
+GL's textures in such memory as honeykrisp does (linear for
+`GL_LINEAR_TILING_EXT`, else GPU-tiled). GL semaphores signal through
+`fence_server_signal()` (the work goes out, the context's last fence goes
+into the semaphore's sync object); a transfer that maps memory for the
+processor waits for the server-side waits still queued and for a shared
+buffer's reservation first.
+
+**Tests** (`tools/apple-silicon/share/build.sh SYSROOT OUT`):
+
+	agxshare            # ioctls alone: buffers, teams (SCM_RIGHTS), security,
+	                    # sync objects, sync files, a killed team, 20,000 rounds
+	vkshare [rounds]    # two processes: images (optimal, linear, DRM modifier),
+	                    # semaphores (OPAQUE_FD, SYNC_FD), fences (SYNC_FD, poll())
+	glvkshare [rounds]  # GL ES and Vulkan on one image: memory objects, semaphores
+
+Every one compares the driver's counts (buffers, sync objects, object
+descriptors, shared buffers: `apple_agx_haiku_stats`) before and after.
+Lab image of this branch: `m1imac/build-share/airos-apple.image`
+(inputs `m1imac/image-inputs-share`: the image-inputs-vk3 set with this
+Mesa's two libraries).
+
+**What was seen on the Mac** (2026-12-05, natively from the SSD, the full
+image of `agx-sharing` on master 7fcc837f46 with these two Mesa libraries;
+desktop at 200 %; `run/agx/share/` in the lab tree):
+
+- `agxshare`: all passed; 20,000 export/import/close rounds at 10.3 us
+  each, the driver's counts back where they were.
+- `vkshare 30` and `vkshare 200`: all three kinds passed in every round,
+  6.2 ms a round; the parent's `poll()` of the child's fence (a sync file
+  of GPU work still running) waited 0.1 ms a round. The same with vkcube
+  drawing into the screen beside it. `glvkshare 20` and `100`: passed
+  (the device UUIDs equal).
+- A `vkshare 3000` killed (`kill -9`) mid-run, once the child, once the
+  parent: the other side failed or ended, and afterwards the driver's
+  counts were the baseline's (object descriptors 0, shared buffers 0,
+  buffers and sync objects as before), nothing in the syslog.
+- vulkaninfo lists the seven extensions; `VkPhysicalDeviceDrmPropertiesEXT`
+  has a render node 0:181 (the device's `st_rdev`).
+- **Regressions:** `agxgl tri` d1d71333, `scene 300 1024 768` 96777c2b,
+  `300 256 256` 44ed3450, `120 1024 768` 6a5e173a; vkagx 82bf1ade,
+  0662c506, cb93876b, e19c020e; vksparse PASS; `vulkan_backend_test` 204
+  passed; avd_decode 113 passed (2 unsupported, as before); GLTeapot 2,500
+  frames/s at its size; vkcube 298 of 300 frames into the screen;
+  Summit's WebGL Aquarium (500 fish) 60.0 frames/s, p95 gap 17.9 ms.
+- Again on the image of the branch merged with master e6f8efe45a (#294,
+  the CPU counters) and Mesa built at 3a8c97b5: agxshare, `vkshare 100`,
+  `glvkshare 50` passed, the counts at zero afterwards; the same hashes,
+  vksparse, `vulkan_backend_test` 204, avd_decode 113; vkcube 298 of 300
+  into the screen; GLTeapot 2,517 frames/s; the Aquarium 60.0 (p95 17.1
+  ms). The Mac was left on that image, installed afresh.
+
+Not done: dEQP-VK `api.external.*` (no dEQP for Haiku: its platform layer
+is not ported); EGL's dma-buf images (the Haiku EGL platform has no
+EGLImage); timeline export/import of sync files by point (the kernel takes
+`DRM_SYNCOBJ_*_FLAGS_TIMELINE` with Linux' newer `point`, Mesa's header
+has none yet).
 
 ## The Neural Kit on the GPU (2026-12-04)
 
