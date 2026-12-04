@@ -55,6 +55,9 @@
 
 static acpi_ec_cookie* sEarlyEc = NULL;
 
+static void EcGpeQueryHandler(void* context);
+static void EcQueuePendingQuery(struct acpi_ec_cookie* sc);
+
 
 uint8
 bus_space_read_1(int address)
@@ -343,7 +346,9 @@ embedded_controller_probe_ecdt()
 	if (ACPI_FAILURE(status))
 		return;
 
-	acpi_ec_cookie* sc = (acpi_ec_cookie*)malloc(sizeof(acpi_ec_cookie));
+	// calloc(): a query pending count left over in the heap would keep every
+	// query from ever being run (see EcGpeHandler())
+	acpi_ec_cookie* sc = (acpi_ec_cookie*)calloc(1, sizeof(acpi_ec_cookie));
 	if (sc == NULL)
 		return;
 
@@ -400,8 +405,13 @@ embedded_controller_init_driver(device_node* dev, void** _driverCookie)
 	*_driverCookie = sc;
 	sc->ec_dev = dev;
 
-	if (sc == sEarlyEc)
+	if (sc == sEarlyEc) {
+		// The namespace is initialized now: an event the EC raised before
+		// (the GPE is edge triggered, so it will not come again) can be
+		// run.
+		EcQueuePendingQuery(sc);
 		return 0;
+	}
 
 	sc->ec_uid = uid;
 	sc->ec_handle = ec_device->handle;
@@ -455,6 +465,7 @@ embedded_controller_init_driver(device_node* dev, void** _driverCookie)
 	if (status != B_OK)
 		goto error;
 
+	EcQueuePendingQuery(sc);
 	return 0;
 
 error:
@@ -685,6 +696,29 @@ EcGpeHandler(acpi_handle gpeDevice, uint32 gpeNumber, void* context)
 }
 
 
+/*!	Queues a query when the EC has an event and none is queued. The GPE is
+	edge triggered: an event that was raised while it was not enabled yet,
+	or whose GPE went missing, keeps EC_EVENT_SCI set without another GPE
+	ever coming, and the EC holds back all the events after it (the X12
+	Detachable's keyboard coming off, the AC adapter, ...). Linux, too,
+	looks for one after each transaction.
+*/
+static void
+EcQueuePendingQuery(struct acpi_ec_cookie* sc)
+{
+	if (sc->ec_suspending || gKernelStartup || gKernelShutdown)
+		return;
+	if ((EC_GET_CSR(sc) & EC_EVENT_SCI) == 0
+		|| atomic_add(&sc->ec_sci_pending, 1) != 0) {
+		return;
+	}
+
+	TRACE("event pending without a query: queueing one\n");
+	if (AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler, sc) != AE_OK)
+		atomic_add(&sc->ec_sci_pending, -1);
+}
+
+
 static acpi_status
 EcSpaceSetup(acpi_handle region, uint32 function, void* context,
 	void** regionContext)
@@ -768,6 +802,8 @@ EcSpaceHandler(uint32 function, acpi_physical_address address, uint32 width,
 	}
 
 	EcUnlock(sc);
+
+	EcQueuePendingQuery(sc);
 	return status;
 }
 
