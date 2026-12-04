@@ -3769,16 +3769,66 @@ FFmpeg needs `-flags unaligned` to crop as the standard says
   not been run yet** (`m1imac/run/avd/tools/sleep-test.sh`: two decoding
   loops, `systemsleep -t 30`, the loops checked after the wake).
 
+### HEVC (branch `avd-hevc`, 2026-12-04)
+
+HEVC Main (eight bits, 4:2:0) goes the same way as H.264: the words are
+built in user land and written into the HEVC pipe's slot (VP 0, 0x4004;
+"done" 0x4, "error" 0x2 in the status register), no firmware.
+
+- `AvdHevc.cpp` (part of `AvdEngine`): a picture's words are made when all
+  its slice segments are in (the first segment's words depend on the
+  later ones: avid's "tiles in a later segment"). Header, line buffers,
+  references, scaling lists and the slice segment loop (entropy, CTB and
+  motion vector windows, tiles, entry points) after eiln's MIT
+  `avid/h265/halv3.py`; where her model is known to fail conformance
+  streams, the Asahi Linux driver's facts: the block size and PCM fields,
+  bit 16 of the deblocking word, the header's TMVP bit (SPS flag, not
+  IDR), the co-located picture at `collocated_ref_idx` and only if it has
+  motion vectors (a picture decoded as intra keeps none), explicit
+  weights only where they are not the defaults, all scaling lists always
+  (size word 0x127ffff), the line buffer sizes, the post-processing pipe
+  started once a tile.
+- The driver's decode ioctl takes the HEVC pipe and `submits`: the start
+  word goes to 0x4014 once and one plain exec word more for each further
+  tile (m1n1's MIT `fw/avd` writes them all before polling); a caller
+  with the shorter structure of the first driver gets one.
+- `AVD_HEVC_VARIANT` (only `avd_decode` and its host build read it), a
+  sum: 1 avid's deblocking bit 16 (strong intra smoothing), 2 avid's
+  TMVP bit (the first slice's flag, not for IDR and CRA), 4 avid's
+  post-processing starts (one a slice and a tile), 8 avid's block size
+  and PCM fields.
+- `AvdDecoder` (HEVC: sunxi_cedar's picture handling and `hevc_parse.c`),
+  `00_apple_avd` registers HEVC (FFmpeg's codec 173, hvcC parameter
+  sets); Main 10 and other formats go to the FFmpeg add-on.
+
+Host check (`m1imac/run/avd/tools/build.sh`: `avd_decode -f` on the
+build server; `run/avd/hevc/tools/oracle265.py` runs eiln's model with
+her C parser `codecs/libh265.so`; `compare265.py`, `semantic265.py`):
+
+- 163 eight-bit HEVC streams (the Cubie work's JCT-VC HEVC_v1 vectors
+  and x265 suite): with `AVD_HEVC_VARIANT=11` **149 word for word** with
+  eiln's model (addresses masked); the other 14 only where the model is
+  incomplete: no long-term references (LTRPSPS_A, RPS_D), no reference
+  list modification (RPLM_A/B), the DPB in the order of the last slice's
+  lists, an SPS changed under the same id (RAP_B), RASL pictures after an
+  end of sequence (NoOutPrior_A), default weights sent (PPS_A), scaling
+  lists sent only in part (SLIST_*, x265 `scaling-list`). With the
+  default words 120 are equal (`run/avd/hevc/m2-compare-*.txt`).
+- Pictures out: for all 163 streams as many as FFmpeg's framemd5 has.
+- Vectors and references for the Mac: `m1imac/run/avd/hevc/vec`
+  (`*.265`, `*.nv12.framemd5`, FFmpeg `-flags unaligned -pix_fmt nv12`;
+  `bbb1080-hevc` and `bbb2160-hevc`, x265 "fast" 6 and 25 Mbit/s, as
+  `.mkv` and `.265`), `run/avd/hevc/runall-hevc.sh` for all of them.
+
 ### Not done, and how
 
 1. **Interrupts.** The pipes' interrupts go to the Cortex-M3; the driver
    polls (spin 50 us, then `snooze(50)`). Asahi's MIT `avd-fw` forwards
    them to the mailbox, whose interrupt reaches the AIC (540): it needs a
    Thumb compiler the build server lacks (airos-works/haiku#293).
-2. **HEVC and VP9.** eiln's MIT model has HEVC (not passing all of the
-   conformance suite) and VP9 parsing; the Asahi Linux driver (GPL) is
-   further; `sunxi_cedar` has an HEVC parser to build on. Each is a round
-   of its own (plan, M6; #294).
+2. **VP9.** eiln's MIT model has VP9 parsing but no decoder part; the
+   Asahi Linux driver (GPL) has one (facts only). A round of its own
+   (#294). HEVC: above.
 3. **Ten bits and 4:2:2.** The pipe does them (eiln); the decoder refuses
    them for now and the FFmpeg add-on decodes.
 4. **The pipe's own caches between clients.** The DART keeps clients
