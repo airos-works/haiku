@@ -4,11 +4,15 @@ UsePrivateHeaders drivers media ;
 SubDirHdrs $(HAIKU_TOP) src add-ons media plugins apple_avd ;
 SubDirHdrs $(HAIKU_TOP) src add-ons media plugins sunxi_cedar ;
 
+# the isolation test (-I) changes a picture's words before they go out
+SubDirC++Flags -DAVD_TEST_HOOKS ;
+
 # The test of the M1's video decoder (apple_avd): decodes an H.264 file
 # and prints or checks FFmpeg's framemd5 of its pictures
 # (docs/apple-silicon/LAB.md, "The video decoder").
 Application avd_decode :
 	avd_decode.cpp
+	isolation.cpp
 	md5.c
 	AvdDecoder.cpp
 	AvdDevice.cpp

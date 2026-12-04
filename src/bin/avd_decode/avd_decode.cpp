@@ -9,10 +9,13 @@
  * every picture instead. With -m it decodes the first video track of any
  * file through the Media Kit instead (BMediaFile, as MediaPlayer does) and
  * says which decoder did it, how fast and at what processor cost
- * (APPLE_AVD_SOFTWARE=1 in the environment: the FFmpeg add-on's).
+ * (APPLE_AVD_SOFTWARE=1 in the environment: the FFmpeg add-on's). With
+ * -I it tests that one program cannot reach another's buffers through
+ * the decoder (isolation.cpp).
  *
  *	avd_decode [-c ref.framemd5] [-o out.nv12] [-n pictures] [-q] [-f] file
  *	avd_decode -m 422|rgb32|nv12|i420 [-n pictures] file
+ *	avd_decode -I file
  */
 
 
@@ -25,14 +28,51 @@
 #include <string>
 #include <vector>
 
-#include <Entry.h>
-#include <MediaFile.h>
-#include <MediaTrack.h>
+#ifdef __HAIKU__
+#	include <Entry.h>
+#	include <MediaFile.h>
+#	include <MediaTrack.h>
+#endif
 
 #include "AvdDecoder.h"
 #include "bits.h"
 #include "md5.h"
 
+
+#ifdef AVD_TEST_HOOKS
+int isolation_test(const std::vector<uint8>& stream);
+#endif
+
+#ifdef AVD_TEST_HOOKS
+/*!	AVD_TEST_QP_MIN=n in the environment: slice QPs below n go to the
+	device as n (the pictures are then wrong; for airos-works/haiku#292:
+	which QPs the pipe finishes). */
+static void
+qp_hook(AvdEngine& engine, AvdFrame& current, std::vector<uint32>& words,
+	void* cookie)
+{
+	uint32 minimum = *(uint32*)cookie;
+	for (size_t i = 0; i < words.size(); i++) {
+		if ((words[i] & 0xfff00000) != 0x2d900000)
+			continue;
+		uint32 qp = (words[i] >> 10) & 0x7f;
+		if (qp < minimum)
+			words[i] = (words[i] & ~0x1fc00u) | minimum << 10;
+	}
+	// AVD_TEST_PAD=n: the first QP word n times more (how many words a
+	// picture may have)
+	const char* pad = getenv("AVD_TEST_PAD");
+	if (pad != NULL) {
+		for (size_t i = 0; i < words.size(); i++) {
+			if ((words[i] & 0xfff00000) == 0x2d900000) {
+				words.insert(words.begin() + i, strtoul(pad, NULL, 10),
+					words[i]);
+				break;
+			}
+		}
+	}
+}
+#endif
 
 static std::vector<std::string> sReference;
 static FILE* sOutput = NULL;
@@ -107,6 +147,7 @@ take_pictures(AvdDecoder& decoder)
 }
 
 
+#ifdef __HAIKU__
 static bigtime_t
 team_cpu_time()
 {
@@ -200,6 +241,7 @@ media_kit_decode(const char* path, const char* spaceName, int64 wanted)
 	fprintf(stderr, "%s: no video track\n", path);
 	return 1;
 }
+#endif	// __HAIKU__
 
 
 int
@@ -210,8 +252,9 @@ main(int argc, char** argv)
 	uint32 limit = 0;
 	bool fake = false;
 	const char* mediaKit = NULL;
+	bool isolation = false;
 	int option;
-	while ((option = getopt(argc, argv, "c:o:n:qfm:")) != -1) {
+	while ((option = getopt(argc, argv, "c:o:n:qfm:I")) != -1) {
 		switch (option) {
 			case 'c': reference = optarg; break;
 			case 'o': output = optarg; break;
@@ -219,6 +262,7 @@ main(int argc, char** argv)
 			case 'q': sQuiet = true; break;
 			case 'f': fake = sFake = true; break;
 			case 'm': mediaKit = optarg; break;
+			case 'I': isolation = true; break;
 			default:
 				fprintf(stderr, "usage: %s [-c ref.framemd5] [-o out.nv12] "
 					"[-n pictures] [-q] [-f] file.264\n", argv[0]);
@@ -230,8 +274,14 @@ main(int argc, char** argv)
 			"[-n pictures] [-q] [-f] file.264\n", argv[0]);
 		return 1;
 	}
-	if (mediaKit != NULL)
+	if (mediaKit != NULL) {
+#ifdef __HAIKU__
 		return media_kit_decode(argv[optind], mediaKit, limit);
+#else
+		fprintf(stderr, "-m: only on air/OS\n");
+		return 1;
+#endif
+	}
 	if (reference != NULL)
 		read_reference(reference);
 	if (output != NULL) {
@@ -253,8 +303,22 @@ main(int argc, char** argv)
 	while ((got = fread(chunk, 1, sizeof(chunk), file)) > 0)
 		stream.insert(stream.end(), chunk, chunk + got);
 	fclose(file);
+#ifdef AVD_TEST_HOOKS
+	if (isolation)
+		return isolation_test(stream);
+#else
+	(void)isolation;
+#endif
 
 	AvdDecoder decoder;
+#ifdef AVD_TEST_HOOKS
+	uint32 qpMinimum = 0;
+	if (getenv("AVD_TEST_QP_MIN") != NULL || getenv("AVD_TEST_PAD") != NULL) {
+		if (getenv("AVD_TEST_QP_MIN") != NULL)
+			qpMinimum = strtoul(getenv("AVD_TEST_QP_MIN"), NULL, 10);
+		decoder.Engine().SetTestHook(qp_hook, &qpMinimum);
+	}
+#endif
 	status_t status = decoder.Open(fake);
 	if (status != B_OK) {
 		fprintf(stderr, "%s\n", decoder.Error());

@@ -28,14 +28,17 @@
 	the program cleans what it wrote and invalidates what it is about to
 	read (APPLE_AVD_SYNC). Buffers go away with the file descriptor.
 
-	Several file descriptors may use it (a player opens a file twice); one
-	picture runs at a time, the others wait. The IOMMU stream has one
-	address space for all of them: a program can only free and sync its
-	own buffers, but the words of one could name another's (the device
-	addresses are not secret). The block is powered from the first open()
-	to the last close(). A picture that does not finish within the
-	timeout resets the block (power cycle, IOMMU set up again with every
-	buffer); the call returns B_TIMED_OUT.
+	Several file descriptors may use it (a player opens a file twice, up
+	to APPLE_AVD_MAX_CLIENTS at once); one picture runs at a time, the
+	others wait. Each file descriptor has an IOMMU address space of its
+	own, holding only its buffers (and the instruction FIFO the driver
+	keeps for it), and its pictures run with that space selected: the
+	device addresses in its words reach its own memory or fault, never
+	another descriptor's, which may well be mapped at the same device
+	addresses in its own space. The block is powered from the first
+	open() to the last close(). A picture that does not finish within the
+	timeout resets the block (power cycle, IOMMU registers set up again,
+	every buffer where it was); the call returns B_TIMED_OUT.
 
 	Off unless /boot/home/config/settings/kernel/drivers/apple_avd says
 	"enable true".
@@ -45,6 +48,7 @@
 #define APPLE_AVD_DEVICE_PATH		"/dev/video/apple_avd/0"
 #define APPLE_AVD_MAX_BUFFERS		512
 #define APPLE_AVD_MAX_WORDS			65536
+#define APPLE_AVD_MAX_CLIENTS		16
 
 enum {
 	APPLE_AVD_GET_INFO = B_DEVICE_OP_CODES_END + 0x4156,
