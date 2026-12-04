@@ -3733,12 +3733,18 @@ worked is in the branch `i334-diag` (not for merging):
 The M1's video decoder ("AVD", `apple,t8103-avd`) is a Cortex-M3 in front
 of fixed-function pipes for H.264, HEVC and VP9. Apple's driver loads a
 firmware into the Cortex-M3 that turns a "frame parameters" structure into
-instruction words for the pipes. air/OS loads **no firmware at all**: the
+instruction words for the pipes. air/OS loads none of Apple's: the
 words are built by the program that decodes (`src/add-ons/media/plugins/
 apple_avd`, after Eileen Yoon's MIT model of the decoder, github.com/eiln/avd)
 and the driver writes them into the H.264 pipe's instruction register,
-starts the post-processing pipe and polls the status register until the
-picture is through. The design study, the register facts and their
+starts the post-processing pipe and waits until the picture is through.
+The wait is an interrupt since #293: the Cortex-M3 runs a firmware of ours,
+`apple_avd/cm3/avd_cm3.S` (Asahi's MIT avd-fw written out in assembly, 996
+bytes, built by `cm3/build.sh` with LLVM 18's `llvm-mc`/`ld.lld` into the
+header the driver compiles in), which only turns the pipes' interrupts
+into mailbox words; the mailbox's interrupt (AIC 541) wakes the decode.
+`interrupts false` in the driver's settings polls the status register as
+before. The design study, the register facts and their
 licences are in `m1imac/state/avd-plan.md`.
 
 - `src/add-ons/kernel/drivers/video/apple_avd`: `/dev/video/apple_avd/0`
@@ -4026,6 +4032,30 @@ framemd5, `m1imac/run/avd/hevc/results/`):
   161 of 163 each (SAODBLK_A/B: FFmpeg's references), 52 + 52 clip runs
   byte-exact; 856,580 pictures, no timeout, no reset, no DART fault, no
   panic; free memory 15.85 GB before, 15.83 GB after.
+
+### Interrupts instead of polling (#293, 2026-12-05)
+
+Measured on the lab iMac, the same image with the old driver (polling) and
+the new one (`m1imac/run/avd/i293-before.txt`, `i293-after.txt`):
+
+| | polled | interrupt |
+| --- | --- | --- |
+| `avd_decode -m nv12` 1080p, 1802 pictures: processor time | 1.412 s | 1.116 s |
+| `avd_decode -m nv12` 2160p, 600 pictures: processor time | 1.757 s | 1.478 s |
+| `avd_decode -c` 2160p raw, 600 pictures: system time | 58.0 s | 53.4-54.6 s |
+| pipe time a picture, 1080p / 2160p | 2.03 / 8.26 ms | 2.04 / 8.25 ms |
+| airTime 1.0.0-42, 10 s of 2160p30 / 1080p30: its threads | 4.10-4.19 s / 0.70 s | 4.22-4.31 s / 0.67 s |
+
+The pipe time (submission to "through") is the same: the wake-up adds
+nothing measurable. airTime's own threads did not change beyond noise
+(most of their time is not the wait). Output byte-identical: H.264 suite
+113 pass, 0 fail, 2 unsupported, HEVC suite 161 pass, 2 fail (SAODBLK_A/B,
+as with the polled driver) both ways, the 600-picture 2160p clip 600 of
+600. Two interrupts a picture (the H.264 pipe's "done", the
+post-processing pipe's "through"); no errors, no other words, no
+timeouts or resets in about 40,000 pictures. A decode still looks at the
+status register every 20 ms while it waits, so a lost word would cost
+20 ms, not a reset. `interrupts false`: polled again, the same output.
 
 ### Not done, and how
 
