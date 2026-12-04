@@ -3,6 +3,8 @@ SubDir HAIKU_TOP src tests system kernel ;
 UsePrivateKernelHeaders ;
 UsePrivateHeaders shared ;
 
+SimpleTest scheduler_latency_test : scheduler_latency_test.cpp
+	: [ TargetLibstdc++ ] ;
 SimpleTest thread_affinity_other : thread_affinity_other.cpp ;
 
 SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
