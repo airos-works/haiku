@@ -3586,10 +3586,11 @@ Debugger).
 
 ### Vulkan follow-ups (2026-12-05, branch `vk-followups`)
 
-airos-works/mesa `airos-25.3.6-asahi` 2af82c81 to 106bfdba,
-airos-works/wayland-server `vk-followups` 3a01ecf to 032fdf0, airos-ci
+airos-works/mesa `airos-25.3.6-asahi` 2af82c81 to 30545d33,
+airos-works/wayland-server `vk-followups` 3a01ecf to 9fbfb8c, airos-ci
 branch `m1-vk-followups` (the pins and vkcube's patch). Nothing in the
-Haiku tree changes but this page.
+Haiku tree changes but this page, vkswap's `VKSWAP_PATTERN` and the lab's
+`wltest`.
 
 - **A lost GPU is VK_ERROR_DEVICE_LOST** (airos-works/haiku#332):
   honeykrisp's `queue_submit_single()` returns it for a submission
@@ -3638,11 +3639,65 @@ Haiku tree changes but this page.
   window's place, two while a native window covered half of it, one again
   after; frame callbacks every frame.
 
-Not yet on the Mac (it was busy): everything above. Image:
-`/mnt/HaikuWork/m1imac/build-vk` (`UserBuildConfig` names
-`image-inputs-vk2/apple-agx`, airos-ci's `deps/build-gl.sh` staging of
-`m1-vk-followups`); the tests are built by `tools/apple-silicon/vulkan/build.sh` (in
-`/data1/scratch/hkvk/tests-out` for arm64).
+**What was seen on the Mac** (2026-12-05, natively from the SSD, the full
+image of `vk-followups` on master 4d0d737728 with airos-ci's staging of
+these pins; desktop at 200 %; `run/agx/vk/followups/` in the lab tree):
+
+- **Regressions:** `agxgl tri` d1d71333, `scene 300 1024 768` 96777c2b,
+  `300 256 256` 44ed3450, `120 1024 768` 6a5e173a; vkagx 82bf1ade,
+  0662c506 (4x MSAA), cb93876b (4480x2520), e19c020e (256x256); vksparse
+  PASS; vulkaninfo "Apple M1 (G13G B1)", Mesa git-106bfdbadd;
+  `vulkan_backend_test` 204 passed, 0 failed; avd_decode PASS on four
+  H.264 vectors (600 of 600 pictures at 2160p), bbb1080 at 459 pictures/s;
+  GLTeapot 2,494 frames/s at its size, about 1,150 at 1024x768 (1,366 on
+  2026-12-03 through the trial directory's Mesa); Summit's WebGL Aquarium
+  at 60.0 frames/s (p95 gap 17.3 ms), also with vkcube drawing into the
+  screen next to it.
+- **Into the screen:** vkcube 598 of 600 frames into the screen (the first
+  two before the window was connected). `VKSWAP_PATTERN=1` (a fixed picture
+  every frame) compared with screenshots pixel by pixel: equal (within 1
+  of 255 per channel, the 10-bit round trip) at 200 % at three places of
+  the window after moves, equal outside a StyledEdit window put over it
+  and nothing of the picture over that window, equal at 150 % (the
+  filtered path) where the screenshot was not covered.
+- **Processor time a frame** (`vkswap` FIFO, frames all whole; the
+  program's presenting thread / app_server's whole team):
+
+  | | into the screen | wl_shm from the blit's buffer (`MESA_VK_WSI_HAIKU_DIRECT=0`) | copied as before (`MESA_VK_WSI_DEBUG=noshm`) |
+  | --- | --- | --- | --- |
+  | 1024x768 | 0.53 / 0.04 ms | 0.27 / 9.5 ms | 0.43 / 9.6 ms |
+  | 1920x1080 | 0.55 / 0.05 ms | | 0.57 / 17.2 ms |
+  | 2240x1260 | 0.52 / 0.04 ms | 0.24 / 17.3 ms | 0.67 / 17.7 ms |
+
+  app_server spent a whole core (17 ms of each 16.7 ms frame) drawing the
+  larger windows at 200 %; into the screen it spends nothing. The
+  presenting thread's extra 0.25 ms into the screen is kernel time while it
+  waits for the copy (the present's wait grows from 0.15 to 0.7 ms): the
+  unexplained kernel time of waits noted for GL ("Into the screen"); the
+  blit and the copy are one GPU job (2 jobs a frame either way). Mailbox:
+  665 frames/s into the screen at 1024x768 (every frame copied into the
+  screen, as GL's direct present does), 2,406 with the wl_shm path
+  (app_server then draws one in about 40 of them).
+- **#291:** vkcube exits (`--c 100`, 190 of them over the run) without a
+  debugger call; `wltest exit 3 dc` 0 of 400 (the server of 2026-12-04:
+  97 of 100). The first version of the freeze made it worse on the Mac (1
+  to 5 of 10 vkcube exits: "bogus pointer (double free?)" and segment
+  violations in `BBlockCache` from `~BLooper()`): a direct window's
+  destructor waits for app_server to stop its connection, the window was
+  still quitting when libbe's statics went. The freeze now waits for
+  windows that are quitting.
+- **#332:** `agx_tool inject timeout` into vkcube: "vkcube:
+  VK_ERROR_DEVICE_LOST: the GPU is lost", exit status 1, no debugger;
+  into vkagx: its `vkWaitForFences()` returned -4 (VK_ERROR_DEVICE_LOST;
+  -13 before), it exited; a firmware crash injected into vkcube: the same
+  message and exit, after which vkagx and vulkaninfo find no GPU
+  (VK_ERROR_INITIALIZATION_FAILED) instead of aborting.
+- **Found and fixed on the way:** the server sent `wl_pointer.frame` to
+  clients of `wl_seat` version 1; vkcube aborted ("listener function for
+  opcode 5 of wl_pointer is NULL") whenever the pointer entered its window.
+
+Not tried: a workspace switch while presenting, a resize of vkcube's
+window by hand. The tests are built by `tools/apple-silicon/vulkan/build.sh`.
 
 ### Not done, and how
 
@@ -3670,16 +3725,19 @@ Not yet on the Mac (it was busy): everything above. Image:
    before (Mesa waits for the batch first) would see the old value. Their
    objects are allocated per command in the firmware's window (64 MiB);
    nothing checks that window's use under many contexts.
-5. **Vulkan windows** are copied twice by the processor (into wl_shm, by
-   the server into its window); GL's direct present has no Vulkan
-   counterpart yet (airos-works/haiku#289). Buffers and sync objects
+5. **Vulkan windows** go into the screen by the GPU since the follow-ups
+   (#289, above); a window the window system draws (covered by more than
+   64 rectangles, moving, the screen blanker) is still drawn by app_server
+   from the blit's buffer, without the WSI's copy. The present's wait costs
+   kernel time (0.25 ms a frame). Buffers and sync objects
    cannot be shared between processes or APIs (no PRIME, no sync files):
    the extensions for it are hidden (airos-works/haiku#290). x86_64's
    Wayland programs keep the exit race the arm64 libwayland fixed
    (airos-works/haiku#288).
 6. **Vulkan's conformance tests** (dEQP-VK) were not run; what was run is
    the lab's three programs, vulkaninfo and vkcube. A Wayland program's
-   exit ended in the debugger once in 43 vkcube runs (#291). Queues of high or
+   exit ended in the debugger once in 43 vkcube runs (#291, fixed by the
+   follow-ups). Queues of high or
    real-time priority are refused by Mesa itself, as on Linux without
    privileges.
 
