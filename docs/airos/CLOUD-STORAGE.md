@@ -40,10 +40,13 @@ account, never emptied.
   is asked in the same window. A two-factor code is good for that sign-in
   only: it is not kept, and rclone renews the session it started (one
   session per account, shared by everything that uses the account: Proton
-  revokes a session whose refresh token was used twice). A session that is
-  lost all the same asks for a sign-in again, rather than trying the old
-  code. Proton limits sign-ins: once it answers 429 (wait an hour), rclone
-  stops asking until later instead of retrying every minute.
+  revokes a session whose refresh token was used twice). The session is
+  given up only when Proton turns it down, not when the network is not
+  there yet (at boot); rclone notes the code it used and never sends it
+  again. A session that is lost asks for a sign-in again, and while an
+  account wants one, neither its sync nor Settings Sync goes to the cloud:
+  Proton limits sign-ins per account, and once it answers 429 every
+  computer of the account waits about an hour.
 - Google Drive: Google wants each program to bring an OAuth client of its
   own. The fields for a client ID and secret may stay empty; rclone then
   warns that its shared client is being retired and asks whether to use it.
