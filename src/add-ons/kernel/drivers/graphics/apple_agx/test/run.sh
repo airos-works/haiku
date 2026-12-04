@@ -10,7 +10,9 @@
 #    (m1n1-hwdata_a.bin, m1n1-hwdata_b.bin, m1n1-globals.bin), compared
 #    byte by byte, every difference named by its field (blobdiff.py);
 #  - the UAT page tables: mappings, refusals, the tables walked by m1n1's
-#    decoding of their entries (uat_walk.py, needs <m1n1>).
+#    decoding of their entries (uat_walk.py, needs <m1n1>);
+#  - fences, sync objects, reservations and shared buffers' references
+#    (sync_test.cpp, agx_sync.cpp; also alone: run.sh sync).
 #
 # usage: run.sh <device tree blob> [<m1n1 proxyclient dir> [<blobs>]]
 #   (the lab's: state/ref/fedora-7.2.12.dtb, m1n1/proxyclient; m1n1's model
@@ -25,7 +27,18 @@ trap 'rm -rf "$work"' EXIT
 trap 'echo "FAILED at line $LINENO of run.sh"' ERR
 python=${PYTHON:-python3}
 
-[ -n "$1" ] || { sed -n '2,19p' "$0"; exit 2; }
+sync_test() {
+	c++ -std=c++17 -g -O1 -Wall -Wextra -fsanitize=address,undefined \
+		-fno-sanitize-recover=undefined -I"$here/host" -I"$here/.." \
+		-o "$work/sync_test" "$here/sync_test.cpp" "$here/../agx_sync.cpp"
+	"$work/sync_test"
+}
+if [ "$1" = sync ]; then
+	sync_test
+	exit 0
+fi
+
+[ -n "$1" ] || { sed -n '2,21p' "$0"; exit 2; }
 dtb=$1
 m1n1=$2
 blobs=$3
@@ -60,4 +73,5 @@ if [ -n "$m1n1" ]; then
 			"$work/uat-$half.expected"
 	done
 fi
+sync_test
 echo "all passed"

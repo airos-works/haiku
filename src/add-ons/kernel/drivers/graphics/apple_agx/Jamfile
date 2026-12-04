@@ -21,6 +21,8 @@ KernelAddon apple_agx :
 	apple_agx.cpp
 	agx_render.cpp
 	agx_uapi.cpp
+	agx_share.cpp
+	agx_sync.cpp
 	agx_initdata.cpp
 	agx_uat.cpp
 	agx_memory.cpp
