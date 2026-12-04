@@ -166,7 +166,7 @@ private:
 									bool dependent, AvdFrame* const* frames);
 			void				_HevcSegment(const HevcState& state,
 									const AvdHevcSegment& segment,
-									bool hasTiles, bool last,
+									bool firstOfPicture, bool last,
 									AvdFrame* const* frames);
 
 			AvdDevice&			fDevice;
@@ -198,11 +198,10 @@ private:
 			uint32				fHevcLineOffsets[8];
 			std::vector<AvdHevcSegment> fHevcSegments;	// kept, reused
 			uint32				fHevcSegmentCount;
-			// the slice loop's state (eiln's set_slices())
+			// the slice loop's state
 			int32				fTilePosition;	// tiles started so far
+			int32				fLastTile;		// of the segment before
 			uint32				fLastCabac;		// of the last independent
-			bool				fLastStarted;	// the last segment had a
-												// window of its own
 			int32				fContextRow;	// the last slice's tile
 			int32				fContextColumn;
 			int32				fQ1Row;			// the last row-start tile

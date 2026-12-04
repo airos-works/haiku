@@ -83,8 +83,9 @@ enum {
 	// the header's TMVP bit as avid has it (the first slice's flag, not
 	// for IDR and CRA) instead of the SPS' flag (not for IDR)
 	VARIANT_TMVP_AVID			= 2,
-	// start the post-processing pipe for every slice and tile (avid,
-	// m1n1) instead of once a tile (the Asahi Linux driver)
+	// start the post-processing pipe for every independent slice and
+	// entry point (avid, m1n1) instead of once a tile (the Asahi Linux
+	// driver)
 	VARIANT_SUBMIT_AVID			= 4,
 	// the block size and PCM words as avid has them (no smallest coding
 	// and transform block sizes, the PCM bit depths the other way round)
@@ -560,28 +561,59 @@ AvdEngine::_HevcMotion(const HevcState& state, const AvdHevcSegment& segment,
 }
 
 
+/*!	The tile (its index in raster order) of a CTB address. */
+static int32
+tile_of(uint32 address, uint32 widthCtbs, const uint32* columnBoundary,
+	int32 columns, const uint32* rowBoundary, int32 rows)
+{
+	uint32 x = address % widthCtbs;
+	uint32 y = address / widthCtbs;
+	int32 column = 0, row = 0;
+	for (int32 i = 0; i < columns; i++) {
+		if (x >= columnBoundary[i])
+			column = i;
+	}
+	for (int32 i = 0; i < rows; i++) {
+		if (y >= rowBoundary[i])
+			row = i;
+	}
+	return row * columns + column;
+}
+
+
 /*!	One slice segment: its coded data in one piece, or with tiles one
 	piece for each entry point, each with its windows (where the entropy
-	decoding, the CTBs and the motion vectors start and end) and the
-	slice's quantisation, deblocking, references and type. This is avid's
-	set_slice(), state and all; its tile flags (bits 28 to 31 of the CTB
-	window's end) are not understood, only copied.
+	decoding, the CTBs and the motion vectors start and end) and, at the
+	start of the segment, the slice's quantisation, deblocking,
+	references and type.
+
+	The words are avid's (set_slice()); when a piece starts a new tile is
+	the Asahi Linux driver's: at the first segment of the picture, at an
+	entry point and where a segment is in another tile than the one
+	before. Only then does it get a CTB window and count as a tile (the
+	post-processing pipe is started once a tile); avid took every slice
+	for a tile, which hangs the pipe when a tile has several slices
+	(DSLICE_C_HHI, SAODBLK_B_MainConcept). The tile flags (bits 28 to 31
+	of the CTB window's end) are avid's, not understood, only copied.
 */
 void
 AvdEngine::_HevcSegment(const HevcState& state, const AvdHevcSegment& segment,
-	bool hasTiles, bool last, AvdFrame* const* frames)
+	bool firstOfPicture, bool last, AvdFrame* const* frames)
 {
 	const HevcSlice& slice = segment.slice;
 	const HevcPps& pps = state.pps[slice.ppsId];
 	const HevcSps& sps = state.sps[pps.spsId];
 	bool dependent = slice.dependentSliceSegment != 0;
-	bool first = slice.firstSliceSegmentInPic != 0;
 	int32 columns = pps.tilesEnabled ? pps.numTileColumns : 1;
+	int32 rows = pps.tilesEnabled ? pps.numTileRows : 1;
+	int32 tile = pps.tilesEnabled ? tile_of((uint32)slice.segmentAddress,
+		sps.widthCtbs, fColumnBoundary, columns, fRowBoundary, rows) : 0;
+	uint32 sliceStart = ((uint32)slice.segmentAddress / sps.widthCtbs) << 12
+		| ((uint32)slice.segmentAddress % sps.widthCtbs);
 
 	int entries = pps.tilesEnabled ? slice.numEntryPoints : 0;
 	uint32 dataSize = segment.size - segment.dataOffset;
 	uint32 used = 0;
-	uint32 cabac = 0;
 	for (int n = 0; n <= entries; n++) {
 		uint32 size = dataSize;
 		if (entries > 0) {
@@ -591,64 +623,42 @@ AvdEngine::_HevcSegment(const HevcState& state, const AvdHevcSegment& segment,
 				size = used < dataSize ? dataSize - used : 0;
 		}
 
-		uint32 kind;
-		if (n > 0)
-			kind = 1;
-		else if (first)
-			kind = 3;
-		else if (dependent && !hasTiles)
-			kind = 0;
-		else if (dependent && !fLastStarted)
-			kind = 1;
-		else if (!hasTiles)
-			kind = 2;
-		else if (dependent)
-			kind = 0;
-		else
-			kind = 3;
+		bool newSlice = n == 0;
+		bool newTile = n > 0 || firstOfPicture || tile != fLastTile;
+		// (a dependent segment goes on with its slice)
+		uint32 kind = (newTile ? 1 : 0) | (newSlice && !dependent ? 2 : 0);
 		_Push(OP_CODED_DATA | kind << 13);
 		_Push(fSlices.device + segment.offset + segment.dataOffset + used);
 		_Push(size);
 		used += size;
 
-		int32 tileRow = fTilePosition / columns;
-		int32 tileColumn = fTilePosition % columns;
-		uint32 y, x;
-		if (n > 0 || (hasTiles && !dependent)) {
-			y = fRowBoundary[tileRow < HEVC_MAX_TILE_ROWS ? tileRow : 0];
-			x = fColumnBoundary[tileColumn];
-		} else if (!first) {
-			y = (uint32)slice.segmentAddress / sps.widthCtbs;
-			x = (uint32)slice.segmentAddress % sps.widthCtbs;
-		} else
-			y = x = 0;
-		uint32 start = (y & 0xffff) << 12 | (x & 0xffff);
+		int32 position = fTilePosition < columns * rows ? fTilePosition
+			: columns * rows - 1;
+		int32 tileRow = position / columns;
+		int32 tileColumn = position % columns;
+		uint32 boundary = (fRowBoundary[tileRow] & 0xffff) << 12
+			| (fColumnBoundary[tileColumn] & 0xffff);
+		uint32 start = newSlice ? sliceStart : boundary;
 
-		if (n == 0) {
+		if (newSlice) {
 			// a dependent segment goes on with its slice's entropy window
-			cabac = dependent ? fLastCabac : start;
-			_Push(OP_CABAC_WINDOW | cabac);
+			if (!dependent)
+				fLastCabac = sliceStart;
+			_Push(OP_CABAC_WINDOW | fLastCabac);
 			_HevcQuantDeblock(state, segment);
 		}
 
-		bool window = n > 0
-			|| ((hasTiles || first) && !(dependent && fLastStarted));
-		if (window) {
-			_Push(OP_CTB_WINDOW | (n > 0 || dependent ? start : cabac));
-			uint32 endY, endX;
-			uint32 flags = 0;
-			if (n > 0 || pps.tilesEnabled) {
-				int32 nextRow = tileRow + 1 <= HEVC_MAX_TILE_ROWS
-					? tileRow + 1 : HEVC_MAX_TILE_ROWS;
-				endY = fRowBoundary[nextRow] - 1;
-				endX = fColumnBoundary[tileColumn + 1] - 1;
+		if (newTile) {
+			_Push(OP_CTB_WINDOW | start);
+			if (pps.tilesEnabled) {
+				uint32 flags = 0;
 				if ((tileColumn != 0 && tileColumn >= fContextColumn
 						&& tileRow > fContextRow)
 					|| (tileColumn != 0 && tileColumn <= fQ1Column
 						&& tileRow > fQ1Row)) {
 					flags |= 8;
 				}
-				if (n > 0) {
+				if (!newSlice) {
 					if (tileRow != 0 && tileRow == fContextRow + 1) {
 						flags |= 4;
 						if (flags == 4) {
@@ -661,24 +671,24 @@ AvdEngine::_HevcSegment(const HevcState& state, const AvdHevcSegment& segment,
 					fContextColumn = tileColumn;
 					fQ1Row = fQ1Column = -1;
 				}
+				_Push(flags << 28 | (uint32)(tileColumn & 15) << 24
+					| ((fRowBoundary[tileRow + 1] - 1) & 0xffff) << 12
+					| ((fColumnBoundary[tileColumn + 1] - 1) & 0xffff));
 			} else {
-				endY = sps.heightCtbs - 1;
-				endX = sps.widthCtbs - 1;
+				_Push(((uint32)(sps.heightCtbs - 1) & 0xffff) << 12
+					| ((uint32)(sps.widthCtbs - 1) & 0xffff));
 			}
-			_Push(flags << 28 | (uint32)(tileColumn & 15) << 24
-				| (endY & 0xffff) << 12 | (endX & 0xffff));
 		}
-		if (n > 0 || !(dependent && fLastStarted))
-			fTilePosition++;
-		fLastStarted = window;
 
-		if (n == 0)
+		if (newSlice)
 			_HevcMotion(state, segment, dependent, frames);
 		// (avid: macOS has column 1 there; it does not matter)
 		_Push(1u << 24 | start);
 		_Push(OP_EXEC | (n == entries && last ? EXEC_END : 0));
+		if (newTile)
+			fTilePosition++;
 	}
-	fLastCabac = cabac;
+	fLastTile = tile;
 }
 
 
@@ -752,49 +762,28 @@ AvdEngine::EndHevcPicture(const HevcState& state, AvdFrame& current,
 	for (int i = 0; i < HEVC_MAX_TILE_ROWS; i++)
 		fRowBoundary[i + 1] = fRowBoundary[i] + (i < rows ? rowHeight[i] : 0);
 
-	// avid: "tiles" when a later segment of the picture has them
-	bool hasTiles = false;
-	for (uint32 s = 1; s < count; s++) {
-		if (state.pps[fHevcSegments[s].slice.ppsId].tilesEnabled)
-			hasTiles = true;
-	}
-
 	fTilePosition = 0;
+	fLastTile = -1;
 	fLastCabac = 0;
-	fLastStarted = false;
 	fContextRow = fContextColumn = 0;
 	fQ1Row = fQ1Column = -1;
-	// how often the post-processing pipe starts (the Asahi Linux driver):
-	// once at the first segment, at every segment in another tile and at
-	// every entry point of a tile
-	uint32 submits = 0;
-	int32 lastTile = -1;
 	for (uint32 s = 0; s < count; s++) {
-		const AvdHevcSegment& segment = fHevcSegments[s];
-		_HevcSegment(state, segment, hasTiles, s + 1 == count, frames);
-
-		int32 tile = 0;
-		if (pps.tilesEnabled) {
-			uint32 x = (uint32)segment.slice.segmentAddress % sps.widthCtbs;
-			uint32 y = (uint32)segment.slice.segmentAddress / sps.widthCtbs;
-			int32 column = 0, row = 0;
-			for (int i = 0; i < columns; i++) {
-				if (x >= fColumnBoundary[i])
-					column = i;
-			}
-			for (int i = 0; i < rows; i++) {
-				if (y >= fRowBoundary[i])
-					row = i;
-			}
-			tile = row * columns + column;
-			submits += segment.slice.numEntryPoints;
-		}
-		if (s == 0 || tile != lastTile)
-			submits++;
-		lastTile = tile;
+		_HevcSegment(state, fHevcSegments[s], s == 0, s + 1 == count,
+			frames);
 	}
-	if ((fHevcVariant & VARIANT_SUBMIT_AVID) != 0)
-		submits = (uint32)fTilePosition;
+	// the post-processing pipe is started once a tile (the Asahi Linux
+	// driver); avid (m1n1) once a slice and a tile
+	uint32 submits = (uint32)fTilePosition;
+	if ((fHevcVariant & VARIANT_SUBMIT_AVID) != 0) {
+		submits = 0;
+		for (uint32 s = 0; s < count; s++) {
+			const HevcSlice& slice = fHevcSegments[s].slice;
+			if (s == 0 || !slice.dependentSliceSegment)
+				submits++;
+			if (state.pps[slice.ppsId].tilesEnabled)
+				submits += slice.numEntryPoints;
+		}
+	}
 	if (submits == 0)
 		submits = 1;
 	fHevcSegmentCount = 0;

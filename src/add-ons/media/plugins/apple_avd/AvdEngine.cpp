@@ -100,8 +100,8 @@ AvdEngine::AvdEngine(AvdDevice& device)
 	fHevc(false),
 	fHevcSegmentCount(0),
 	fTilePosition(0),
+	fLastTile(-1),
 	fLastCabac(0),
-	fLastStarted(false),
 	fContextRow(0),
 	fContextColumn(0),
 	fQ1Row(-1),
@@ -164,9 +164,20 @@ AvdEngine::_ConfigureOutput(uint32 width, uint32 height, uint32 chromaFormat)
 		* next_power_of_two(height) / 32;
 	if (size1 < 0x100)
 		size1 = 0x100;
+	// The last part, after the chroma, is the chroma's tile data: 8 bytes
+	// for each 16x16 tile of chroma (32x32 of luma), the counts rounded up
+	// to powers of two (the Asahi Linux driver's size). avid's guess, a
+	// number of pages by the width, is too small for 2560x1600 (the pipe
+	// went past the buffer: DART faults, the bottom right of the chroma
+	// wrong in P and B pictures; HEVC AMP_A_Samsung, TUSIZE_A_Samsung).
 	size_t extra = width >= 3800 ? 9 : width >= 1800 ? 3
 		: width >= 1000 ? 2 : 1;
-	fReferenceSize = round_up(size0 + size1 + size2, 0x4000) + extra * 0x4000;
+	size_t chromaTiles = (size_t)next_power_of_two((width + 31) / 32)
+		* next_power_of_two((height + 31) / 32) * 8;
+	size_t tail = extra * 0x4000;
+	if (tail < chromaTiles)
+		tail = round_up(chromaTiles, 0x4000);
+	fReferenceSize = round_up(size0 + size1 + size2, 0x4000) + tail;
 	fReferenceOffsets[0] = (uint32)size0;
 	fReferenceOffsets[1] = 0;
 	fReferenceOffsets[2] = (uint32)(size0 + size1 + size2);
