@@ -143,11 +143,12 @@ AvdDevice::SyncForCpu(const AvdBuffer& buffer, size_t offset, size_t size)
 
 status_t
 AvdDevice::Decode(uint32 pipe, const uint32* words, uint32 count,
-	uint32& status)
+	uint32& status, uint32 submits)
 {
 	fPictures++;
 	if (fFake) {
 		fRecorded.push_back(std::vector<uint32>(words, words + count));
+		fRecordedSubmits.push_back(submits);
 		status = 0x2c43108;
 		return B_OK;
 	}
@@ -157,6 +158,7 @@ AvdDevice::Decode(uint32 pipe, const uint32* words, uint32 count,
 	request.pipe = pipe;
 	request.count = count;
 	request.words = words;
+	request.submits = submits;
 	status_t result = B_OK;
 	if (ioctl(fDevice, APPLE_AVD_DECODE, &request, sizeof(request)) != 0)
 		result = errno;

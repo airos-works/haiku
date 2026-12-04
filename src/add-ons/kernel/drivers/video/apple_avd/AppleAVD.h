@@ -47,8 +47,9 @@ public:
 									const apple_avd_sync& request);
 			status_t			Decode(uint32 client, uint32 pipe,
 									const uint32* userWords,
-									uint32 count, bigtime_t timeout,
-									uint32* _status, uint32* _pipeTime);
+									uint32 count, uint32 submits,
+									bigtime_t timeout, uint32* _status,
+									uint32* _pipeTime);
 
 			void				Shutdown();
 

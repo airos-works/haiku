@@ -3744,7 +3744,13 @@ FFmpeg needs `-flags unaligned` to crop as the standard says
   resolve for cache maintenance (#296). It did not depend on the
   per-client address spaces (the same with one space for all). The driver
   now does its cache maintenance through the linear map; the same load ran
-  15 minutes without it, before the soak below.
+  15 minutes without it, before the soak below. The kernel's own fix (#296,
+  master de09d57a67: a "dc ivac" abort is a write) was run on the Mac
+  with the driver's workaround taken out again: its test driver passes
+  (synthetic 7 of 7, hardware 3 of 3; the M1 has no hardware dirty bit,
+  HAFDBS 0, so a clean page takes the abort and is resolved), and GLTeapot
+  with four programs decoding ran 35 minutes without a panic (614,972
+  pictures, `m1imac/run/i296/`). The workaround stays.
 - **MediaPlayer:** 1080p30 plays without a dropped frame; 2160p30 plays,
   with 44 to 46 frames dropped in 30 s, as with the FFmpeg add-on (7 to 53
   in three runs): MediaPlayer converts to B_RGB32 and the app_server scales
@@ -3765,9 +3771,118 @@ FFmpeg needs `-flags unaligned` to crop as the standard says
   the same load without the isolation test for 15 minutes.
 - **Restarts:** about ten boots of the image in this round (installs,
   setting changes, three panics before the fix), each with the driver
-  loaded and decoding afterwards. **A sleep with a decode in progress has
-  not been run yet** (`m1imac/run/avd/tools/sleep-test.sh`: two decoding
-  loops, `systemsleep -t 30`, the loops checked after the wake).
+  loaded and decoding afterwards.
+- **Sleep with decodes in progress** (2026-12-04,
+  `m1imac/run/avd/tools/sleep-test3.sh`, `run/avd/sleep3-20261204.txt`):
+  three sleeps (`systemsleep -t` 30, 90 and 300 s; entry about 0.6 s, exit
+  0.31 s) while a 2160p H.264 clip and a 1080p conformance stream are
+  decoded and checked against FFmpeg's framemd5 without a pause, and a
+  1080p Media Kit decode: 4 of 4 and 213 of 213 runs byte-exact (runs
+  across every sleep, and runs started after each wake), 39 of 39 Media
+  Kit runs complete; 79,068 pictures, no timeout, no reset, no DART
+  fault.
+
+### HEVC (branch `avd-hevc`, 2026-12-04)
+
+HEVC Main (eight bits, 4:2:0) goes the same way as H.264: the words are
+built in user land and written into the HEVC pipe's slot (VP 0, 0x4004;
+"done" 0x4, "error" 0x2 in the status register), no firmware.
+
+- `AvdHevc.cpp` (part of `AvdEngine`): a picture's words are made when all
+  its slice segments are in (the first segment's words depend on the
+  later ones: avid's "tiles in a later segment"). Header, line buffers,
+  references, scaling lists and the slice segment loop (entropy, CTB and
+  motion vector windows, tiles, entry points) after eiln's MIT
+  `avid/h265/halv3.py`; where her model is known to fail conformance
+  streams, the Asahi Linux driver's facts: the block size and PCM fields,
+  bit 16 of the deblocking word, the header's TMVP bit (SPS flag, not
+  IDR), the co-located picture at `collocated_ref_idx` and only if it has
+  motion vectors (a picture decoded as intra keeps none), explicit
+  weights only where they are not the defaults, all scaling lists always
+  (size word 0x127ffff), the line buffer sizes, the post-processing pipe
+  started once a tile.
+- The driver's decode ioctl takes the HEVC pipe and `submits`: the start
+  word goes to 0x4014 once and one plain exec word more for each further
+  tile (m1n1's MIT `fw/avd` writes them all before polling); a caller
+  with the shorter structure of the first driver gets one.
+- `AVD_HEVC_VARIANT` (only `avd_decode` and its host build read it), a
+  sum: 1 avid's deblocking bit 16 (strong intra smoothing), 2 avid's
+  TMVP bit (the first slice's flag, not for IDR and CRA), 4 avid's
+  post-processing starts (one a slice and a tile), 8 avid's block size
+  and PCM fields.
+- `AvdDecoder` (HEVC: sunxi_cedar's picture handling and `hevc_parse.c`),
+  `00_apple_avd` registers HEVC (FFmpeg's codec 173, hvcC parameter
+  sets); Main 10 and other formats go to the FFmpeg add-on.
+
+Host check (`m1imac/run/avd/tools/build.sh`: `avd_decode -f` on the
+build server; `run/avd/hevc/tools/oracle265.py` runs eiln's model with
+her C parser `codecs/libh265.so`; `compare265.py`, `semantic265.py`):
+
+- 163 eight-bit HEVC streams (the Cubie work's JCT-VC HEVC_v1 vectors
+  and x265 suite): with `AVD_HEVC_VARIANT=11` **149 word for word** with
+  eiln's model (addresses masked); the other 14 only where the model is
+  incomplete: no long-term references (LTRPSPS_A, RPS_D), no reference
+  list modification (RPLM_A/B), the DPB in the order of the last slice's
+  lists, an SPS changed under the same id (RAP_B), RASL pictures after an
+  end of sequence (NoOutPrior_A), default weights sent (PPS_A), scaling
+  lists sent only in part (SLIST_*, x265 `scaling-list`). With the
+  default words 120 are equal (`run/avd/hevc/m2-compare-*.txt`).
+- Pictures out: for all 163 streams as many as FFmpeg's framemd5 has.
+- Vectors and references for the Mac: `m1imac/run/avd/hevc/vec`
+  (`*.265`, `*.nv12.framemd5`, FFmpeg `-flags unaligned -pix_fmt nv12`;
+  `bbb1080-hevc` and `bbb2160-hevc`, x265 "fast" 6 and 25 Mbit/s, as
+  `.mkv` and `.265`), `run/avd/hevc/runall-hevc.sh` for all of them.
+
+On the M1 iMac (2026-12-04, full image, `avd_decode` against FFmpeg's
+framemd5, `m1imac/run/avd/hevc/results/`):
+
+- First run: 157 of 163 byte-exact. Two bugs, fixed: the reference
+  picture's last part (the chroma's tile data, 8 bytes for each 16x16
+  chroma tile, counts rounded up to powers of two) was avid's guess of a
+  few pages by the width, too small at 2560x1600 (DART faults, the bottom
+  right of the chroma wrong in P and B pictures: AMP_A/B_Samsung,
+  TUSIZE_A_Samsung; H.264 had the same sizes); and a tile with several
+  slices hung the pipe (DSLICE_C_HHI, SAODBLK_B_MainConcept): a new CTB
+  window and a start of the post-processing pipe only at a tile change
+  (the Asahi Linux driver), not at every slice (avid).
+- Now **161 of 163** byte-exact with FFmpeg; SAODBLK_A and _B, where
+  FFmpeg 6.1 itself is wrong (as on the Cubie), match the conformance
+  package's MD5 of the whole decoded file: **163 of 163 correct**. H.264
+  still 113 of 113.
+- The disputed words, each switched back to avid's on the whole suite
+  (`AVD_HEVC_VARIANT`): the deblocking bit 16 as avid has it fails 11
+  streams (DBLK_C, DELTAQP_A, ipcm_C/D, POC_A ...), avid's block size
+  fields fail even the intra pictures of AMP_A and TUSIZE_A, one start of
+  the post-processing pipe a slice times out on 26 streams; the TMVP bit
+  makes no difference (161 either way). The defaults are the Asahi Linux
+  driver's facts.
+- **Through the Media Kit** (`avd_decode -m`, x265 "fast" clips,
+  `run/avd/hevc/results/mediakit-decode.txt`), processor time per picture,
+  decoder against the FFmpeg add-on: 1080p B_RGB32 1.32 ms against 19.5
+  ms, I420 0.99 against 19.6; 2160p B_RGB32 5.0 against 91.7, I420 2.85
+  against 94.6. Rate 1080p 467 against 192 pictures/s, 2160p 122 against
+  50 (FFmpeg on four to five cores).
+- **MediaPlayer** (`play-power.sh`, SMC system power PSTR, idle 19.9 W,
+  `results/mediaplayer.txt`): HEVC 1080p 25.0 W on the decoder against
+  27.4 W in software, 2160p 25.1 W against 34.8 W (software: eight
+  decoding threads at 1.1 cores); H.264 1080p 25.3 against 25.6 W, 2160p
+  25.0 against 27.9 W. The rest is MediaPlayer's conversion and the
+  app_server scaling to the panel.
+- **airTime** 1.0.0-42 (airos-works/airTime 2b9b3de: HEVC in its
+  `00_apple_avd` entry; `run/avd/tools/airtime-play.sh`,
+  `results/airtime.txt`): 1080p30 and 2160p30 play at 30 pictures a second
+  with none dropped; processor time of airTime's threads in 10 s, decoder
+  against software: HEVC 0.73 against 7.93 s at 1080p, 4.05 against 28.5 s
+  at 2160p; H.264 0.74 against 2.57 s and 4.22 against 12.6 s (at 2160p
+  most of the rest is its scaling threads).
+- **Soak** (`m1imac/run/avd/tools/soak-hevc.sh`, one hour, 2026-12-04,
+  `run/avd/hevc/results/soak-summary.txt`): GLTeapot on the GPU and,
+  without a pause, a 2160p I420 and a 1080p B_RGB32 HEVC Media Kit decode,
+  the HEVC vectors, the 2160p HEVC and the 2160p H.264 clip against their
+  framemd5s: 471 + 175 Media Kit runs complete on `apple_avd`, 20 suites
+  161 of 163 each (SAODBLK_A/B: FFmpeg's references), 52 + 52 clip runs
+  byte-exact; 856,580 pictures, no timeout, no reset, no DART fault, no
+  panic; free memory 15.85 GB before, 15.83 GB after.
 
 ### Not done, and how
 
@@ -3775,10 +3890,9 @@ FFmpeg needs `-flags unaligned` to crop as the standard says
    polls (spin 50 us, then `snooze(50)`). Asahi's MIT `avd-fw` forwards
    them to the mailbox, whose interrupt reaches the AIC (540): it needs a
    Thumb compiler the build server lacks (airos-works/haiku#293).
-2. **HEVC and VP9.** eiln's MIT model has HEVC (not passing all of the
-   conformance suite) and VP9 parsing; the Asahi Linux driver (GPL) is
-   further; `sunxi_cedar` has an HEVC parser to build on. Each is a round
-   of its own (plan, M6; #294).
+2. **VP9.** eiln's MIT model has VP9 parsing but no decoder part; the
+   Asahi Linux driver (GPL) has one (facts only). A round of its own
+   (#294). HEVC: above.
 3. **Ten bits and 4:2:2.** The pipe does them (eiln); the decoder refuses
    them for now and the FFmpeg add-on decodes.
 4. **The pipe's own caches between clients.** The DART keeps clients

@@ -3,11 +3,12 @@ SubDir HAIKU_TOP src add-ons media plugins apple_avd ;
 UsePrivateHeaders drivers media shared ;
 SubDirHdrs $(HAIKU_TOP) src add-ons media plugins sunxi_cedar ;
 
-# H.264 on the video decoder of Apple Silicon Macs (M1: AVD, the driver
-# apple_avd). "00_": the Media Kit takes the first decoder of a directory
+# H.264 and HEVC on the video decoder of Apple Silicon Macs (M1: AVD, the
+# driver apple_avd). "00_": the Media Kit takes the first decoder of a directory
 # that knows a format, in the order of their names, and the FFmpeg add-on
-# beside it in system/add-ons/media/plugins also knows H.264. It registers
-# its format only where /dev/video/apple_avd/0 exists (the driver is on).
+# beside it in system/add-ons/media/plugins also knows H.264 and HEVC. It
+# registers its formats only where /dev/video/apple_avd/0 exists (the driver
+# is on).
 local architectureObject ;
 for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
@@ -17,9 +18,11 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			AvdDecoder.cpp
 			AvdDevice.cpp
 			AvdEngine.cpp
+			AvdHevc.cpp
 			AvdPlugin.cpp
 			bits.c
 			h264_parse.c
+			hevc_parse.c
 			: be media [ TargetLibsupc++ ] [ TargetLibstdc++ ]
 		;
 	}

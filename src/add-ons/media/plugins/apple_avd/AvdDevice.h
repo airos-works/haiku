@@ -53,14 +53,20 @@ public:
 			void				SyncForCpu(const AvdBuffer& buffer,
 									size_t offset, size_t size);
 
+			/*!	\a submits: how often the post-processing pipe is
+				started (HEVC: once for each tile). */
 			status_t			Decode(uint32 pipe, const uint32* words,
-									uint32 count, uint32& status);
+									uint32 count, uint32& status,
+									uint32 submits = 1);
 
 			bigtime_t			PipeTime() const { return fPipeTime; }
 			uint32				Pictures() const { return fPictures; }
 			//!	fake: the words of every picture, in order
 			const std::vector<std::vector<uint32> >& Recorded() const
 									{ return fRecorded; }
+			//!	fake: the submits of every picture
+			const std::vector<uint32>& RecordedSubmits() const
+									{ return fRecordedSubmits; }
 
 private:
 			int					fDevice;
@@ -69,6 +75,7 @@ private:
 			bigtime_t			fPipeTime;
 			uint32				fPictures;
 			std::vector<std::vector<uint32> > fRecorded;
+			std::vector<uint32>	fRecordedSubmits;
 };
 
 

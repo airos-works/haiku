@@ -95,9 +95,11 @@ enum {
 
 /*!	One picture (or one slice of it): \a words go to the pipe's
 	instruction register in order, then the driver starts the
-	post-processing pipe and waits for both to finish. \a status is the
-	status register when the pipe was through (bits 22 and 23 set), or
-	when the timeout struck.
+	post-processing pipe (\a submits times: HEVC wants it once for each
+	tile) and waits for both to finish. \a status is the status register
+	when the pipe was through (bits 22 and 23 set), or when the timeout
+	struck. A caller that knows no \a submits (a shorter structure) gets
+	one.
 */
 struct apple_avd_decode {
 	uint32			pipe;
@@ -106,7 +108,10 @@ struct apple_avd_decode {
 	bigtime_t		timeout;	// 0: 200 ms
 	uint32			status;		// out
 	uint32			pipe_time;	// out: microseconds from start to done
+	uint32			submits;	// 0 or 1: once
 };
+
+#define APPLE_AVD_MAX_SUBMITS		1024
 
 
 #endif	// _APPLE_AVD_H
