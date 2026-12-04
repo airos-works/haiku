@@ -5,8 +5,9 @@
 # clock, the arithmetic of that clock, and the codec's arithmetic (volume,
 # microphone gain, plug state, PLL). No Haiku and no Mac needed.
 #
-# usage: run.sh [<a Mac's real device tree blob> ...]
-#   every "cirrus,cs42l83" node of a real tree has to have a route
+# usage: run.sh [<a Mac's real device tree blob> ...] [--decline <blob> ...]
+#   every "cirrus,cs42l83" node of a real tree has to have a route; the trees
+#   after --decline (Macs with another codec: M2 and later) must give none
 #
 # Needs: c++, cc, dtc.
 set -e
@@ -71,7 +72,12 @@ broken 's/<0x2 0x38400000 0x0 0x18000>,/<0x2 0x38400000 0x0 0x8000>,/'
 broken 's/sound-dai = <&mca 0>, <&mca 1>;/sound-dai = <\&mca 0>, <\&mca 2>;/'
 broken 's/sound-dai = <&mca 0>, <&mca 1>;/sound-dai = <\&mca 2>;/'
 
+mode=tree
 for tree in "$@"; do
-	"$work/audio_test" tree "$tree"
+	if [ "$tree" = --decline ]; then
+		mode=none
+		continue
+	fi
+	"$work/audio_test" $mode "$tree"
 done
 echo "all passed"
