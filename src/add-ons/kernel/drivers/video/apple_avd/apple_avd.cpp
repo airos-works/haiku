@@ -6,9 +6,10 @@
  * /dev/video/apple_avd/0 (headers/private/drivers/apple_avd.h). The work is
  * AppleAVD's; this is the legacy driver around it.
  *
- * Off unless /boot/home/config/settings/kernel/drivers/apple_avd says
+ * On by default (since 2026-12-04); off if
+ * /boot/home/config/settings/kernel/drivers/apple_avd says
  *
- *	enable true
+ *	enable false
  */
 
 
@@ -214,11 +215,11 @@ init_driver()
 		return B_DEVICE_NOT_FOUND;
 
 	void* settings = load_driver_settings(APPLE_AVD_SETTINGS);
-	bool enabled = get_driver_boolean_parameter(settings, "enable", false,
+	bool enabled = get_driver_boolean_parameter(settings, "enable", true,
 		true);
 	unload_driver_settings(settings);
 	if (!enabled) {
-		dprintf("apple_avd: off (no \"enable true\" in its settings)\n");
+		dprintf("apple_avd: off (\"enable false\" in its settings)\n");
 		return B_DEVICE_NOT_FOUND;
 	}
 
