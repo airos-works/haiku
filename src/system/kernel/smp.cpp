@@ -1660,6 +1660,7 @@ ici_watch(void*)
 	may be the only one left: no dprintf(), no lock but the SSD driver's.
 */
 static int32 sDiagDumped;
+static int32 sDiagFocusCPU = -1;
 
 extern "C" void
 smp_diag_dump_va(const char* format, va_list args)
@@ -1698,6 +1699,7 @@ smp_diag_dump_va(const char* format, va_list args)
 		watch_printf("DIAG  frame %d: lr %#" B_PRIxADDR "\n", k, frame[1]);
 		fp = frame[0];
 	}
+	watch_dump_write(5 + dumpIndex);
 
 	for (int32 j = 0; j < sNumCPUs; j++) {
 		Thread* other = gCPU[j].running_thread;
@@ -1724,10 +1726,11 @@ smp_diag_dump_va(const char* format, va_list args)
 		}
 #endif
 	}
-	for (int32 j = 0; j < sNumCPUs; j++) {
-		Thread* other = gCPU[j].running_thread;
-		if (other != NULL)
-			dump_stuck_stack(j, other);
+	watch_dump_write(5 + dumpIndex);
+	if (sDiagFocusCPU >= 0 && sDiagFocusCPU < sNumCPUs) {
+		Thread* other = gCPU[sDiagFocusCPU].running_thread;
+		if (other != NULL && other->team != team_get_kernel_team())
+			dump_stuck_stack(sDiagFocusCPU, other);
 	}
 	watch_dump_write(5 + dumpIndex);
 	if (dumpIndex == 0)
@@ -1818,6 +1821,7 @@ diag_watch(void* data)
 				|| (reports == 2 && now - firstReport > 10000000)) {
 				reports++;
 				Thread* running = gCPU[i].running_thread;
+				sDiagFocusCPU = i;
 				smp_diag_dump("watch on CPU %" B_PRId32 ": CPU %" B_PRId32
 					" has not taken an ICI for %" B_PRId32 " ms; it runs "
 					"thread %" B_PRId32 " (%s) (report %" B_PRId32 ")", cpu, i,
