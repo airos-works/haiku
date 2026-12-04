@@ -34,6 +34,7 @@
 #include <hardware_watchdog.h>
 #include <kscheduler.h>
 #include <thread.h>
+#include <util/AutoLock.h>
 #include <util/atomic.h>
 
 #include "kernel_debug_config.h"
@@ -1466,9 +1467,18 @@ ici_watch(void*)
 
 	// on the boot CPU, which takes the device interrupts when they are
 	// not spread ("irq_routing false"): the syslog has to reach the disk
+	{
+		Thread* self = thread_get_current_thread();
+		CPUSet mask;
+		mask.SetBit(0);
+		InterruptsSpinLocker schedulerLocker(self->scheduler_lock);
+		self->cpumask = mask;
+	}
 	while (smp_get_current_cpu() != 0)
 		snooze(10000);
 	thread_pin_to_current_cpu(thread_get_current_thread());
+	dprintf("smp: the ICI watch runs on CPU %" B_PRId32 "\n",
+		smp_get_current_cpu());
 
 	// #334 diagnosis: the SoC watchdog as a probe of this thread's life.
 	// Petted every round; once a CPU has been stuck for 20 s it is no
