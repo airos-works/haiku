@@ -5,8 +5,11 @@
  * The test of the M1's video decoder (apple_avd): decodes an H.264 or HEVC
  * Annex B file (HEVC: named *.265, *.h265 or *.hevc, or with -H) and prints
  * FFmpeg's framemd5 of the pictures (NV12, as
- * "ffmpeg -i f.264 -pix_fmt nv12 -f framemd5" does), or compares them with
- * such a file. Without the device (-f) it prints the instruction words of
+ * "ffmpeg -i f.264 -pix_fmt nv12 -f framemd5" does; ten bit pictures as
+ * P010, "-pix_fmt p010le"; H.264 4:2:2 as NV16 and P210), or compares them with such a file (or one of
+ * "number hash" lines). VP9 (an IVF file, *.ivf, or with -V): libvpx's MD5
+ * of every frame as I420 (16 bit samples for more than eight bits), as the
+ * libvpx test vectors' .md5 files have them. Without the device (-f) it prints the instruction words of
  * every picture instead. With -m it decodes the first video track of any
  * file through the Media Kit instead (BMediaFile, as MediaPlayer does) and
  * says which decoder did it, how fast and at what processor cost
@@ -15,7 +18,7 @@
  * the decoder (isolation.cpp).
  *
  *	avd_decode [-c ref.framemd5] [-o out.nv12] [-n pictures] [-q] [-f] [-H]
- *		file
+ *		[-V] file
  *	avd_decode -m 422|rgb32|nv12|i420 [-n pictures] file
  *	avd_decode -I file
  */
@@ -98,16 +101,74 @@ read_reference(const char* path)
 	while (fgets(line, sizeof(line), file) != NULL) {
 		if (line[0] == '#')
 			continue;
-		char* hash = strrchr(line, ',');
+		// FFmpeg's framemd5 ("0, pts, dts, 1, size, hash"), "n hash" or
+		// libvpx's "hash  name": the token of 32 hexadecimal digits
+		char* hash = NULL;
+		for (char* token = strtok(line, " ,\t\r\n"); token != NULL;
+				token = strtok(NULL, " ,\t\r\n")) {
+			if (strlen(token) == 32
+				&& strspn(token, "0123456789abcdefABCDEF") == 32) {
+				hash = token;
+			}
+		}
 		if (hash == NULL)
 			continue;
-		hash++;
-		while (*hash == ' ')
-			hash++;
-		hash[32] = '\0';
 		sReference.push_back(hash);
 	}
 	fclose(file);
+}
+
+
+static bool sVp9 = false;
+
+
+/*!	A VP9 picture as libvpx's test hashes it: I420, the chroma planes
+	(width + 1) / 2 wide; samples of more than eight bits as 16 bit
+	little endian numbers. */
+static size_t
+vp9_planes(AvdDecoder& decoder, const AvdDecoder::Picture& picture)
+{
+	uint32 width = picture.width;
+	uint32 height = picture.height;
+	uint32 chromaWidth = (width + 1) / 2;
+	uint32 chromaHeight = (height + 1) / 2;
+	uint32 stride = (chromaWidth * 2) * 2;
+	std::vector<uint8> p010((size_t)stride * (height + chromaHeight));
+	decoder.CopyPlanes16(picture, p010.data(), stride);
+
+	bool wide = picture.bitDepth > 8;
+	uint32 sampleSize = wide ? 2 : 1;
+	size_t size = ((size_t)width * height
+		+ 2 * (size_t)chromaWidth * chromaHeight) * sampleSize;
+	sBuffer.resize(size);
+	uint8* out = sBuffer.data();
+	int shift = wide ? 6 : 8;
+	for (uint32 row = 0; row < height; row++) {
+		const uint16* in = (const uint16*)(p010.data() + (size_t)row * stride);
+		for (uint32 x = 0; x < width; x++) {
+			uint16 value = in[x] >> shift;
+			if (wide) {
+				*out++ = value & 0xff;
+				*out++ = value >> 8;
+			} else
+				*out++ = (uint8)value;
+		}
+	}
+	for (int plane = 0; plane < 2; plane++) {
+		for (uint32 row = 0; row < chromaHeight; row++) {
+			const uint16* in = (const uint16*)(p010.data()
+				+ (size_t)(height + row) * stride);
+			for (uint32 x = 0; x < chromaWidth; x++) {
+				uint16 value = in[2 * x + plane] >> shift;
+				if (wide) {
+					*out++ = value & 0xff;
+					*out++ = value >> 8;
+				} else
+					*out++ = (uint8)value;
+			}
+		}
+	}
+	return size;
 }
 
 
@@ -116,10 +177,54 @@ take_pictures(AvdDecoder& decoder)
 {
 	AvdDecoder::Picture picture;
 	while (decoder.NextPicture(picture)) {
-		size_t size = (size_t)picture.width * picture.height
-			+ (size_t)picture.width * ((picture.height + 1) / 2);
-		sBuffer.resize(size);
-		decoder.CopyPlanes(picture, sBuffer.data(), picture.width, true);
+		if (sVp9) {
+			size_t size = vp9_planes(decoder, picture);
+			decoder.ReleasePicture(picture);
+			Md5 md5;
+			char hex[33];
+			md5_init(&md5);
+			md5_update(&md5, sBuffer.data(), size);
+			md5_final(&md5, hex);
+			if (sFake) {
+				sPictures++;
+				continue;
+			}
+			if (sOutput != NULL)
+				fwrite(sBuffer.data(), 1, size, sOutput);
+			bool match = true;
+			if (!sReference.empty()) {
+				match = sPictures < sReference.size()
+					&& sReference[sPictures] == hex;
+				if (!match)
+					sMismatches++;
+			}
+			if (!sQuiet || !match) {
+				printf("%s  frame %u %ux%u%s%s\n", hex, (unsigned)sPictures,
+					(unsigned)picture.width, (unsigned)picture.height,
+					picture.corrupt ? " corrupt" : "",
+					sReference.empty() ? "" : match ? "" : " MISMATCH");
+			}
+			sPictures++;
+			continue;
+		}
+		// (NV12 rows of an odd width have a whole last pair, as FFmpeg's)
+		// (4:2:2 as NV16 and P210, as FFmpeg's "-pix_fmt nv16" and
+		// "p210le" have them)
+		uint32 sampleSize = picture.bitDepth > 8 ? 2 : 1;
+		uint32 chromaRows = picture.chromaFormat == 2 ? picture.height
+			: (picture.height + 1) / 2;
+		size_t lumaSize = (size_t)picture.width * picture.height * sampleSize;
+		size_t chromaSize = (size_t)(picture.width + 1) / 2 * 2
+			* chromaRows * sampleSize;
+		size_t size = lumaSize + chromaSize;
+		sBuffer.resize(size + 64);
+		if (sampleSize == 2) {
+			decoder.CopyPlanes16(picture, sBuffer.data(),
+				picture.width * 2, true);
+		} else {
+			decoder.CopyPlanes(picture, sBuffer.data(), picture.width, true,
+				true);
+		}
 		decoder.ReleasePicture(picture);
 
 		Md5 md5;
@@ -261,7 +366,8 @@ main(int argc, char** argv)
 	bool isolation = false;
 	bool hevc = false;
 	int option;
-	while ((option = getopt(argc, argv, "c:o:n:qfm:IH")) != -1) {
+	bool vp9 = false;
+	while ((option = getopt(argc, argv, "c:o:n:qfm:IHV")) != -1) {
 		switch (option) {
 			case 'c': reference = optarg; break;
 			case 'o': output = optarg; break;
@@ -271,9 +377,11 @@ main(int argc, char** argv)
 			case 'm': mediaKit = optarg; break;
 			case 'I': isolation = true; break;
 			case 'H': hevc = true; break;
+			case 'V': vp9 = true; break;
 			default:
 				fprintf(stderr, "usage: %s [-c ref.framemd5] [-o out.nv12] "
-					"[-n pictures] [-q] [-f] [-H] file.264|file.265\n", argv[0]);
+					"[-n pictures] [-q] [-f] [-H] [-V] file.264|file.265|file.ivf\n",
+					argv[0]);
 				return 1;
 		}
 	}
@@ -325,7 +433,11 @@ main(int argc, char** argv)
 			|| strcasecmp(extension, ".bit") == 0)) {
 		hevc = true;
 	}
-	AvdDecoder decoder(hevc ? AvdDecoder::HEVC : AvdDecoder::H264);
+	if (extension != NULL && strcasecmp(extension, ".ivf") == 0)
+		vp9 = true;
+	sVp9 = vp9;
+	AvdDecoder decoder(vp9 ? AvdDecoder::VP9
+		: hevc ? AvdDecoder::HEVC : AvdDecoder::H264);
 #ifdef AVD_TEST_HOOKS
 	uint32 qpMinimum = 0;
 	if (getenv("AVD_TEST_QP_MIN") != NULL || getenv("AVD_TEST_PAD") != NULL) {
@@ -345,6 +457,35 @@ main(int argc, char** argv)
 	const uint8_t* nal;
 	size_t size;
 	int64 pts = 0;
+	if (vp9) {
+		// IVF: a 32 byte header, then frames of a 12 byte header (size,
+		// time stamp) and the data
+		if (stream.size() < 32 || memcmp(stream.data(), "DKIF", 4) != 0) {
+			fprintf(stderr, "%s: not an IVF file\n", argv[optind]);
+			return 1;
+		}
+		position = stream[6] | stream[7] << 8;
+		while (position + 12 <= stream.size()) {
+			const uint8* header = stream.data() + position;
+			size_t frameSize = header[0] | header[1] << 8 | header[2] << 16
+				| (size_t)header[3] << 24;
+			position += 12;
+			if (frameSize > stream.size() - position)
+				break;
+			status = decoder.PutVp9(stream.data() + position, frameSize, pts++);
+			position += frameSize;
+			if (status != B_OK) {
+				fprintf(stderr, "stopped: %s\n", decoder.Error());
+				break;
+			}
+			take_pictures(decoder);
+			if (limit != 0 && decoder.PicturesDecoded()
+					+ decoder.PicturesFailed() >= limit) {
+				break;
+			}
+		}
+		position = stream.size();
+	}
 	while (annexb_next(stream.data(), stream.size(), &position, &nal, &size)) {
 		status = decoder.PutNal(nal, size, pts++);
 		if (status != B_OK) {

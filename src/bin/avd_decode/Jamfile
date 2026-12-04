@@ -7,7 +7,7 @@ SubDirHdrs $(HAIKU_TOP) src add-ons media plugins sunxi_cedar ;
 # the isolation test (-I) changes a picture's words before they go out
 SubDirC++Flags -DAVD_TEST_HOOKS ;
 
-# The test of the M1's video decoder (apple_avd): decodes an H.264 or HEVC file
+# The test of the M1's video decoder (apple_avd): decodes an H.264, HEVC or VP9 file
 # and prints or checks FFmpeg's framemd5 of its pictures
 # (docs/apple-silicon/LAB.md, "The video decoder").
 Application avd_decode :
@@ -18,13 +18,18 @@ Application avd_decode :
 	AvdDevice.cpp
 	AvdEngine.cpp
 	AvdHevc.cpp
+	AvdVp9.cpp
 	bits.c
 	h264_parse.c
 	hevc_parse.c
+	vp9_parse.c
+	vp9_tables.c
 	: be media [ TargetLibstdc++ ]
 ;
 
-SEARCH on [ FGristFiles AvdDecoder.cpp AvdDevice.cpp AvdEngine.cpp AvdHevc.cpp ]
+SEARCH on [ FGristFiles AvdDecoder.cpp AvdDevice.cpp AvdEngine.cpp AvdHevc.cpp
+		AvdVp9.cpp ]
 	= [ FDirName $(HAIKU_TOP) src add-ons media plugins apple_avd ] ;
-SEARCH on [ FGristFiles bits.c h264_parse.c hevc_parse.c ]
+SEARCH on [ FGristFiles bits.c h264_parse.c hevc_parse.c vp9_parse.c
+		vp9_tables.c ]
 	= [ FDirName $(HAIKU_TOP) src add-ons media plugins sunxi_cedar ] ;

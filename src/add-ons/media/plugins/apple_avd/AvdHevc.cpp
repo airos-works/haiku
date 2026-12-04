@@ -133,7 +133,8 @@ AvdEngine::ConfigureHevc(const HevcSps& sps)
 	uint32 width = (uint32)round_up(sps.width, 2);
 	uint32 height = (uint32)round_up(sps.height, 2);
 	if (fConfigured && fHevc && width == fWidth && height == fHeight
-		&& (uint32)sps.chromaFormatIdc == fChromaFormat) {
+		&& (uint32)sps.chromaFormatIdc == fChromaFormat
+		&& (uint32)sps.bitDepthLuma == fBitDepth) {
 		return B_OK;
 	}
 	Unconfigure();
@@ -144,7 +145,7 @@ AvdEngine::ConfigureHevc(const HevcSps& sps)
 #endif
 	if (width < 64 || height < 64 || width > 4096 || height > 4096)
 		return B_NOT_SUPPORTED;
-	_ConfigureOutput(width, height, sps.chromaFormatIdc);
+	_ConfigureOutput(width, height, sps.chromaFormatIdc, sps.bitDepthLuma);
 
 	// the motion vectors of a picture ("SPS tile"): avid's size or the
 	// Asahi Linux driver's (256 bytes a 64x64 block), whichever is larger
