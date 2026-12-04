@@ -566,8 +566,11 @@ __haiku_probe_drivers(device_t device, driver_t *drivers[])
 		device->methods.device_probe
 			= resolve_device_method(drivers[i], ID_device_probe);
 
+		// The lowest result wins: BUS_PROBE_SPECIFIC (0) over a driver's
+		// BUS_PROBE_DEFAULT over BUS_PROBE_GENERIC (ukphy), our reversal
+		// of FreeBSD's negative numbers (sys/bus.h).
 		int result = device->methods.device_probe(device);
-		if (result >= 0 && (selected == NULL || result > best)) {
+		if (result >= 0 && (selected == NULL || result < best)) {
 			selected = drivers[i];
 			best = result;
 		}
