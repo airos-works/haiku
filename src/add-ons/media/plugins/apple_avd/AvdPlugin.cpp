@@ -3,20 +3,23 @@
  * Distributed under the terms of the MIT License.
  */
 
-/*	H.264 and HEVC on the video decoder of Apple's M1 (AVD), as a decoder
-	add-on of the Media Kit (AvdDecoder does the work); sunxi_cedar's
-	add-on, for H.264 and HEVC.
+/*	H.264, HEVC and VP9 on the video decoder of Apple's M1 (AVD), as a
+	decoder add-on of the Media Kit (AvdDecoder does the work); sunxi_cedar's
+	add-on, for H.264, HEVC and VP9.
 
 	The Media Kit gives a format to one decoder and never tries another when
 	that one's Setup() fails, so the formats are only registered where the
 	decoder is (/dev/video/apple_avd/0 exists: the driver is on), and a
-	stream it does not decode (fields, more than eight bits (HEVC Main 10
-	too, for now), not 4:2:0,
-	larger than 4096, another program has the decoder) goes on in software:
+	stream it does not decode (fields, more than ten bits, 4:4:4 or 4:0:0
+	(4:2:2: H.264 only), larger than 4096, another program has the
+	decoder; VP9 profiles 1 and 3, twelve bits, smaller than 64x64) goes on
+	in software:
 	the decoder then hands everything to one of the FFmpeg add-on's
 	decoders. A stream whose parameter sets only come in band is found out
 	at its first picture; the chunks read until then are given to the FFmpeg
-	decoder again.
+	decoder again. VP9 comes as FFmpeg's demuxer hands it out: a chunk is a
+	frame or a superframe, and gives one picture at most (the last one it
+	shows, as libvpx); what it is the first frame says.
 
 	airTime asks for decoder 1, which has no such fallback: it falls back to
 	libavcodec itself, and needs to know that it does.
@@ -25,7 +28,15 @@
 	- 'I420': line_count rows of luma bytes_per_row apart, then a plane of Cb
 	  and one of Cr, half as many rows of half the length, or
 	- 'NV12': as I420, but with Cb and Cr in pairs in one plane, or
+	- 'P010': as NV12, two bytes (little endian) a sample, the sample in the
+	  top bits; what the decoder makes of HEVC Main 10 (eight bit pictures
+	  shifted up), or
 	- B_YCbCr422 or B_RGB32, for MediaPlayer and the other Media Kit users.
+	The Media Kit has no colour space of more than eight bits a sample for
+	YCbCr, and the app_server none to show one: a ten bit picture asked for
+	in any but 'P010' is rounded to eight bits. A 4:2:2 picture (H.264 High
+	4:2:2) goes out as B_YCbCr422 as it is, as 4:2:0 with every other chroma
+	row in the others.
 
 	A negative time_to_decode in Decode()'s media_decode_info is, negated,
 	the time before which the caller will drop the pictures anyway (it is
@@ -55,13 +66,15 @@
 #include "hevc_parse.h"
 
 
-// AV_CODEC_ID_H264 and AV_CODEC_ID_HEVC of the FFmpeg add-on's format
-// descriptions
+// AV_CODEC_ID_H264, AV_CODEC_ID_HEVC and AV_CODEC_ID_VP9 of the FFmpeg
+// add-on's format descriptions
 static const uint32 kCodecH264 = 27;
 static const uint32 kCodecHEVC = 173;
+static const uint32 kCodecVP9 = 167;
 
 static const color_space kColorSpaceNV12 = (color_space)0x4e563132;	// 'NV12'
 static const color_space kColorSpaceI420 = (color_space)0x49343230;	// 'I420'
+static const color_space kColorSpaceP010 = (color_space)0x50303130;	// 'P010'
 
 static const uint32 kMaxSize = 4096;
 
@@ -251,6 +264,7 @@ AppleAvdDecoder::GetCodecInfo(media_codec_info* info)
 	memset(info, 0, sizeof(*info));
 	strlcpy(info->pretty_name, fCodec == kCodecHEVC
 			? "Apple M1 hardware HEVC decoder"
+			: fCodec == kCodecVP9 ? "Apple M1 hardware VP9 decoder"
 			: "Apple M1 hardware H.264 decoder",
 		sizeof(info->pretty_name));
 	strlcpy(info->short_name, "apple_avd", sizeof(info->short_name));
@@ -275,7 +289,7 @@ AppleAvdDecoder::_SetParameterSets(const uint8* data, size_t size)
 {
 	fParameterSets.clear();
 	fNalLengthSize = 0;
-	if (data == NULL || size < 4)
+	if (data == NULL || size < 4 || fCodec == kCodecVP9)
 		return;
 
 	if (data[0] == 0 && data[1] == 0 && (data[2] == 1
@@ -338,6 +352,10 @@ AppleAvdDecoder::_EngineDecodes(BString& reason) const
 	char error[160];
 	bool decodes = true;
 
+	// VP9 says what it is in its frames
+	if (fCodec == kCodecVP9)
+		return true;
+
 	if (fCodec == kCodecHEVC) {
 		HevcState* state = new(std::nothrow) HevcState;
 		if (state == NULL)
@@ -363,10 +381,11 @@ AppleAvdDecoder::_EngineDecodes(BString& reason) const
 				const HevcSps& sps = state->sps[i];
 				if (!sps.valid)
 					continue;
-				if (sps.chromaFormatIdc != 1 || sps.bitDepthLuma != 8
-					|| sps.bitDepthChroma != 8) {
-					reason = "the decoder decodes HEVC Main (eight bit 4:2:0) "
-						"only";
+				if (sps.chromaFormatIdc != 1 || (sps.bitDepthLuma != 8
+						&& sps.bitDepthLuma != 10)
+					|| sps.bitDepthChroma != sps.bitDepthLuma) {
+					reason = "the decoder decodes HEVC Main and Main 10 (eight "
+						"and ten bit 4:2:0) only";
 					decodes = false;
 				} else if ((uint32)sps.width > kMaxSize
 					|| (uint32)sps.height > kMaxSize || sps.width < 64
@@ -405,9 +424,11 @@ AppleAvdDecoder::_EngineDecodes(BString& reason) const
 				const H264Sps& sps = state->sps[i];
 				if (!sps.valid)
 					continue;
-				if (sps.chromaFormatIdc != 1 || sps.bitDepthLuma != 8
-					|| sps.bitDepthChroma != 8) {
-					reason = "the decoder decodes eight bit 4:2:0 only";
+				if ((sps.chromaFormatIdc != 1 && sps.chromaFormatIdc != 2)
+					|| (sps.bitDepthLuma != 8 && sps.bitDepthLuma != 10)
+					|| sps.bitDepthChroma != sps.bitDepthLuma) {
+					reason = "the decoder decodes eight and ten bit 4:2:0 and "
+						"4:2:2 only";
 					decodes = false;
 				} else if (!sps.frameMbsOnly) {
 					reason = "the decoder decodes no fields";
@@ -527,7 +548,8 @@ AppleAvdDecoder::Setup(media_format* format, const void* info,
 			&description) != B_OK
 		|| description.u.misc.file_format != 'ffmp'
 		|| (description.u.misc.codec != kCodecH264
-			&& description.u.misc.codec != kCodecHEVC)) {
+			&& description.u.misc.codec != kCodecHEVC
+			&& description.u.misc.codec != kCodecVP9)) {
 		return B_NOT_SUPPORTED;
 	}
 
@@ -547,7 +569,8 @@ AppleAvdDecoder::Setup(media_format* format, const void* info,
 		// (reason says why)
 	} else {
 		fDecoder = new(std::nothrow) AvdDecoder(fCodec == kCodecHEVC
-			? AvdDecoder::HEVC : AvdDecoder::H264);
+			? AvdDecoder::HEVC : fCodec == kCodecVP9 ? AvdDecoder::VP9
+			: AvdDecoder::H264);
 		if (fDecoder == NULL)
 			return B_NO_MEMORY;
 		status_t status = fDecoder->Open();
@@ -576,6 +599,8 @@ AppleAvdDecoder::_Stride() const
 		return (fWidth * 2 + 3) & ~3u;
 	if (fOutputSpace == B_RGB32)
 		return fWidth * 4;
+	if (fOutputSpace == kColorSpaceP010)
+		return (fWidth * 2 + 15) & ~15u;
 	return (fWidth + 15) & ~15u;
 }
 
@@ -612,7 +637,7 @@ AppleAvdDecoder::NegotiateOutputFormat(media_format* format)
 	// space)
 	color_space space = format->u.raw_video.display.format;
 	if (space != kColorSpaceNV12 && space != kColorSpaceI420
-		&& space != B_YCbCr422) {
+		&& space != kColorSpaceP010 && space != B_YCbCr422) {
 		space = B_RGB32;
 	}
 	fOutputSpace = space;
@@ -668,6 +693,8 @@ AppleAvdDecoder::SeekedTo(int64 frame, bigtime_t time)
 status_t
 AppleAvdDecoder::_PutUnits(const uint8* data, size_t size, int64 time)
 {
+	if (fCodec == kCodecVP9)
+		return fDecoder->PutVp9(data, size, time);
 	if (fNalLengthSize != 0) {
 		size_t offset = 0;
 		while (offset + fNalLengthSize <= size) {
@@ -904,7 +931,9 @@ AppleAvdDecoder::Decode(void* buffer, int64* frameCount,
 			|| fOutputSpace == kColorSpaceI420) {
 			fDecoder->CopyPlanes(fPicture, (uint8*)buffer, stride,
 				fOutputSpace != kColorSpaceI420);
-		} else
+		} else if (fOutputSpace == kColorSpaceP010)
+			fDecoder->CopyPlanes16(fPicture, (uint8*)buffer, stride);
+		else
 			fDecoder->CopyPacked(fPicture, (uint8*)buffer, stride, fOutputSpace);
 	}
 
@@ -913,6 +942,7 @@ AppleAvdDecoder::Decode(void* buffer, int64* frameCount,
 	header->start_time = fPicture.pts;
 	header->size_used = fOutputSpace == kColorSpaceNV12
 			|| fOutputSpace == kColorSpaceI420
+			|| fOutputSpace == kColorSpaceP010
 		? (size_t)stride * (fHeight + (fHeight + 1) / 2)
 		: (size_t)stride * fHeight;
 	header->u.raw_video.display_line_width = fWidth;
@@ -968,7 +998,7 @@ AppleAvdPlugin::NewDecoder(uint index)
 status_t
 AppleAvdPlugin::GetSupportedFormats(media_format** _formats, size_t* _count)
 {
-	static media_format sFormats[2];
+	static media_format sFormats[3];
 	*_formats = sFormats;
 	*_count = 0;
 
@@ -980,8 +1010,8 @@ AppleAvdPlugin::GetSupportedFormats(media_format** _formats, size_t* _count)
 	BMediaFormats formats;
 	if (formats.InitCheck() != B_OK)
 		return B_OK;
-	const uint32 kCodecs[] = { kCodecH264, kCodecHEVC };
-	for (size_t i = 0; i < 2; i++) {
+	const uint32 kCodecs[] = { kCodecH264, kCodecHEVC, kCodecVP9 };
+	for (size_t i = 0; i < B_COUNT_OF(kCodecs); i++) {
 		media_format_description description;
 		description.family = B_MISC_FORMAT_FAMILY;
 		description.u.misc.file_format = 'ffmp';
@@ -995,7 +1025,7 @@ AppleAvdPlugin::GetSupportedFormats(media_format** _formats, size_t* _count)
 			return B_OK;
 		sFormats[i] = format;
 	}
-	*_count = 2;
+	*_count = B_COUNT_OF(kCodecs);
 	return B_OK;
 }
 

@@ -182,6 +182,7 @@ struct team_dead_children : team_job_control_children {
 	uint32				count;
 	bigtime_t			kernel_time;
 	bigtime_t			user_time;
+	uint64				cpu_counters[4];	// <cpu_counters.h>
 };
 
 
@@ -369,6 +370,8 @@ struct Thread : TeamThreadIteratorEntry<thread_id>, KernelReferenceable {
 	bigtime_t		kernel_time;		// protected by time_lock
 	bigtime_t		last_time;			// protected by time_lock
 	bigtime_t		cpu_clock_offset;	// protected by time_lock
+	uint64			cpu_counters[4];	// <cpu_counters.h>: only the CPU
+										// it runs on adds to them
 
 	void			(*post_interrupt_callback)(void*);
 	void*			post_interrupt_data;
@@ -547,6 +550,10 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 	bigtime_t		dead_threads_user_time;
 	bigtime_t		cpu_clock_offset;
 	spinlock		time_lock;
+
+	// the processors' performance counters, its threads' and those gone
+	// (cpu_counters.h; added to atomically at context switches)
+	uint64			cpu_counters[4];
 
 	// user group information; protected by fLock
 	uid_t			saved_set_uid;

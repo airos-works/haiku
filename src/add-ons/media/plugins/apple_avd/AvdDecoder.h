@@ -18,22 +18,25 @@
 #include "hevc_parse.h"
 
 
-/*!	H.264 and HEVC on the M1's video decoder, through
+/*!	H.264, HEVC and VP9 on the M1's video decoder, through
 	/dev/video/apple_avd/0.
 
-	The decoder makes NV12 pictures from a picture's instruction words;
+	The decoder makes NV12 pictures (P010 for HEVC Main 10) from a
+	picture's instruction words;
 	what a decoder does around that is here: the parameter sets and slice
 	headers, the picture order, which pictures are references and when one
-	goes out (the same as sunxi_cedar's CedarDecoder, whose H.264 and HEVC
-	parsers this uses). NAL units go in one at a time; a picture is decoded
-	when the first slice of the next one arrives, or with EndAccessUnit().
+	goes out (the same as sunxi_cedar's CedarDecoder, whose H.264, HEVC
+	and VP9 parsers this uses). NAL units go in one at a time; a picture is
+	decoded when the first slice of the next one arrives, or with
+	EndAccessUnit(). VP9 comes in chunks (PutVp9()), each decoded at once.
 	Pictures come out in output order.
 */
 class AvdDecoder {
 public:
 	enum Codec {
 		H264,
-		HEVC
+		HEVC,
+		VP9
 	};
 
 	struct Picture {
@@ -42,6 +45,8 @@ public:
 		int32		poc;
 		uint32		width;		// what is to be shown
 		uint32		height;
+		uint32		bitDepth;	// 8, or 10 (P010 in the decoder)
+		uint32		chromaFormat;	// 1 (4:2:0), or 2 (4:2:2: H.264)
 		bool		corrupt;
 	};
 
@@ -61,6 +66,10 @@ public:
 			status_t			PutNal(const uint8* nal, size_t size,
 									int64 pts);
 			status_t			EndAccessUnit();
+			/*!	VP9: a chunk of the stream (a frame, or a superframe of
+				several); it shows one picture at most. */
+			status_t			PutVp9(const uint8* chunk, size_t size,
+									int64 pts);
 			//!	The end of the stream: every picture goes out.
 			void				Drain();
 			//!	Forgets all pictures; decoding starts again at the next
@@ -73,10 +82,20 @@ public:
 
 			/*!	The picture as planes: luma, then Cb and Cr planes of half
 				the stride (\a interleaved false) or one plane of pairs
-				(NV12). The chroma follows the last luma row. */
+				(NV12). The chroma follows the last luma row. Eight bits
+				(ten bit pictures rounded); 4:2:0 (4:2:2 pictures: every
+				other chroma row), or with \a keep422 and \a interleaved
+				all chroma rows of a 4:2:2 picture (NV16). */
 			void				CopyPlanes(const Picture& picture,
 									uint8* target, uint32 stride,
-									bool interleaved);
+									bool interleaved, bool keep422 = false);
+			/*!	As P010: luma, then the chroma pairs, two bytes a sample,
+				the sample in the top bits (eight bit pictures shifted);
+				4:2:2 pictures as for CopyPlanes() (P210 with
+				\a keep422). */
+			void				CopyPlanes16(const Picture& picture,
+									uint8* target, uint32 stride,
+									bool keep422 = false);
 			/*!	As B_YCbCr422 (Y0 Cb Y1 Cr) or B_RGB32 (BT.601 below 720
 				rows, else BT.709; studio range). */
 			void				CopyPacked(const Picture& picture,
@@ -94,6 +113,8 @@ public:
 #endif
 
 private:
+			const uint8*		_Row8(const AvdFrame& frame, int plane,
+									uint32 row, uint8* scratch) const;
 			status_t			_Fail(status_t status, const char* format,
 									...);
 			status_t			_Slice(const uint8* nal, size_t size,
@@ -110,6 +131,8 @@ private:
 			status_t			_StartHevcPicture(const HevcSlice& slice,
 									int64 pts);
 			void				_FinishHevcPicture();
+			status_t			_Vp9Frame(const uint8* data, size_t size,
+									int64 pts);
 			status_t			_NewFrame(uint32 width, uint32 height,
 									uint32 cropLeft, uint32 cropTop,
 									int64 pts);
@@ -141,6 +164,13 @@ private:
 												// point: its RASL pictures
 												// cannot be decoded
 
+			Vp9State*			fVp9;
+			Vp9Frame*			fVp9Frame;	// the frame at hand
+			Vp9Counts*			fVp9Counts;
+			int32				fVp9Slots[VP9_REF_SLOTS];	// frames
+			int32				fVp9Previous;	// the last frame decoded
+			uint32				fVp9FailedInARow;
+
 			std::vector<AvdFrame*> fFrames;
 			int32				fCurrent;
 			bool				fSkipping;
@@ -155,6 +185,7 @@ private:
 			std::deque<OutputEntry> fOutput;
 			uint32				fDecoded;
 			uint32				fFailed;
+			std::vector<uint8>	fScratch;	// rows narrowed to eight bits
 };
 
 
