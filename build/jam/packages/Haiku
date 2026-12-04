@@ -286,8 +286,8 @@ if $(TARGET_ARCH) = arm64 {
 	# the built-in camera of Apple Silicon Macs (the image signal processor,
 	# /dev/video/apple_isp/0); "enable false" in its settings file
 	# "apple_isp" switches it off (docs/apple-silicon/LAB.md); the video
-	# decoder of Apple Silicon Macs for the apple_avd add-on, off unless its
-	# settings file "apple_avd" says "enable true"
+	# decoder of Apple Silicon Macs for the apple_avd add-on (on; "enable
+	# false" in its settings file "apple_avd" switches it off)
 	AddDriversToPackage video :
 		apple_avd
 		apple_isp

@@ -40,8 +40,8 @@
 	timeout resets the block (power cycle, IOMMU registers set up again,
 	every buffer where it was); the call returns B_TIMED_OUT.
 
-	Off unless /boot/home/config/settings/kernel/drivers/apple_avd says
-	"enable true".
+	On unless /boot/home/config/settings/kernel/drivers/apple_avd says
+	"enable false".
 */
 
 

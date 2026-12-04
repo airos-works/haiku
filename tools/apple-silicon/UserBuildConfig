@@ -326,9 +326,9 @@ rule UserBuildConfigRulePreImage
 			AddFilesToHaikuImage home config non-packaged bin
 				: <bin>isp_grab ;
 		}
-		# The video decoder (apple_avd; off by default): the settings file
-		# that switches it on, and the driver test (H.264 against FFmpeg's
-		# framemd5, and the Media Kit's decoders).
+		# The video decoder (apple_avd; on by default since 2026-12-04, the
+		# file only states it) and the driver test (H.264 against FFmpeg's
+		# framemd5, the Media Kit's decoders, the isolation of clients).
 		if $(APPLE_LAB_AVD) = 1 {
 			local avdSettings = <apple-lab>apple_avd.settings ;
 			SEARCH on $(avdSettings)
