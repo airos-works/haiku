@@ -3711,8 +3711,9 @@ window by hand. The tests are built by `tools/apple-silicon/vulkan/build.sh`.
    they signal) would not. Not started. The app_server's copy of the
    screen is written by the processor for Summit (a whole page about 4 ms
    on the helper thread); a back buffer of 16 KiB pages would let the GPU
-   write it. The program's unexplained kernel time while it waits
-   (0.8 ms a frame at the whole screen) was not looked at.
+   write it. The program's "unexplained kernel time while it waits"
+   (0.8 ms a frame at the whole screen) was the firmware heap's first fit
+   search, fixed on 2026-12-05 ("Where a frame's time went", below).
 3. **The GPU after a firmware crash** stays lost until the Mac restarts;
    starting Apple's firmware again without a reset was not tried (Linux
    does not either). Programs that were drawing go on without it, but
@@ -3728,8 +3729,9 @@ window by hand. The tests are built by `tools/apple-silicon/vulkan/build.sh`.
 5. **Vulkan windows** go into the screen by the GPU since the follow-ups
    (#289, above); a window the window system draws (covered by more than
    64 rectangles, moving, the screen blanker) is still drawn by app_server
-   from the blit's buffer, without the WSI's copy. The present's wait costs
-   kernel time (0.25 ms a frame). Buffers and sync objects
+   from the blit's buffer, without the WSI's copy. The present's 0.25 ms
+   of kernel time a frame was the heap's search (fixed 2026-12-05, below).
+   Buffers and sync objects
    cannot be shared between processes or APIs (no PRIME, no sync files):
    the extensions for it were hidden until #290 (below). x86_64's
    Wayland programs keep the exit race the arm64 libwayland fixed
@@ -3883,6 +3885,64 @@ is not ported); EGL's dma-buf images (the Haiku EGL platform has no
 EGLImage); timeline export/import of sync files by point (the kernel takes
 `DRM_SYNCOBJ_*_FLAGS_TIMELINE` with Linux' newer `point`, Mesa's header
 has none yet).
+
+### Where a frame's time went (2026-12-05)
+
+GLTeapot at 1024x768 showed about 1,150 frames/s on the Mac where 1,366
+had been seen on 2026-12-03 through the trial directory's Mesa. **Not a
+regression**: GLTeapot renders at the frame buffer's density
+(`BGL_DEVICE_PIXELS`, its commit 8feea94adb with libglvnd's
+`HAIKU_DIRECT_DEVICE_PIXELS`), so its 1024x768 view is a 2048x1536 frame,
+four times the pixels of the frame of 12-03 that the present's copy
+enlarged. `HAIKU_EGL_STATS` names the frame's size: "592x538" and
+"2048x1536" now, "296x269" and "1024x768" then. At the same frame size it
+is faster than on 12-03: a 512x384 view (a 1024x768 frame) 2,370 frames/s
+(12-03: 1,366, with the enlarging copy), and `glviewbench`, which renders
+at the view's size, as on 12-03 (1,276 frames/s at 1024x768 against
+1,307; 2,966 at 296x269 against 2,973). Neither Mesa 3a8c97b5 nor the
+app_server (0.00 ms a frame) changed anything.
+
+**Where the time went**: per thread times (`get_thread_info()` before and
+after 4 s) gave GLTeapot's drawing thread 0.16 ms of kernel time a frame
+at its own size (40 % of the thread), `strace` two submissions a frame of
+44 us (the render) and 78 us (the present's copy), and `profile -a -k`
+`agx::GpuHeap::Allocate()` as the kernel's one large item: the firmware
+structures of every command come from the driver's heaps, whose search
+was first fit, a bit at a time, from the first block's start. The
+firmware caches the "private" heap: what is freed there waits on a
+garbage list for the next cache flush (every 64 retired jobs with the GPU
+idle, every 1,024 freed objects otherwise). The busier the GPU, the more
+garbage and objects in flight lay before the first free unit, so every
+allocation walked over thousands of units in use: that was the
+"unexplained kernel time while waiting" (0.8 ms a frame at the whole
+screen, 0.25 ms in Vulkan's present, 0.6 to 0.75 ms in Summit's present).
+The heap now searches on from where the last object was cut (next fit:
+objects are freed in about the order they were made) and skips whole
+words of the bitmap (`GpuHeap::_FindFree()`, checked against a plain
+search on 2 million random bitmaps on the build host).
+
+| | before | after |
+| --- | --- | --- |
+| GLTeapot, its own size (592x538 frames) | 2,504 frames/s; thread 0.24 user + 0.16 kernel ms a frame | 3,530 frames/s; 0.24 + 0.024 ms |
+| GLTeapot, 1024x768 view (2048x1536 frames, GPU-bound) | 1,077 to 1,119 | 1,056 to 1,082 (fence wait 0.47 ms) |
+| `glviewbench` 296x269 / 1024x768 / whole screen: frames/s, ms of the program a frame | 2,966 / 1,276 / (12-03: 440, 1.05 ms); 0.24 / 0.40 | 4,888 / 1,384 / 470; 0.11 / 0.31 / 0.33 |
+| `vkswap` 1024x768 into the screen, FIFO: presenting thread a frame | 0.53 ms (follow-ups) | 0.28 ms |
+| `vkswap` mailbox 1024x768 | 665 frames/s, 0.49 ms | 773 frames/s, 0.18 ms |
+| Summit, WebGL Aquarium (500 fish): the present's dispatch | 0.6 to 0.75 ms (12-03) | 0.05 ms; 60.0 frames/s, p95 gap 17.4 ms |
+
+The rest of the difference between a waiting and a busy program is the
+clock, not the kernel: `pmcstat -t` of GLTeapot's thread counts the same
+1.46 million instructions and 0.74 million cycles a frame at both sizes,
+but at the larger size the thread waits half of each frame for the GPU,
+and the performance cluster then runs at about 1.6 GHz instead of 2.84
+(cpufreq follows the load), so the same cycles take longer. A test
+program that works 250 us and sleeps 500 us shows the same (0.67 GHz;
+3 to 11 us of kernel time a wait).
+
+Regressions after the change (lab tree `run/agx/perf/`): `agxgl tri`
+d1d71333 (0.40 ms a run, 0.45 before), `scene` 96777c2b, 44ed3450,
+6a5e173a; vkagx 82bf1ade, 0662c506, cb93876b, e19c020e; vksparse PASS;
+`vulkan_backend_test` 204 passed.
 
 ## The Neural Kit on the GPU (2026-12-04)
 
