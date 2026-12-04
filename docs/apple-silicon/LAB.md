@@ -1822,13 +1822,12 @@ layer registers unchanged.
 
 ### Not seen, and how
 
-1. **The picture.** Nobody has looked at the panel while the driver runs.
-   The evidence is the layer registers and that no swap names a layer; a
-   look at the panel (picture there, brightness follows `screenmode -b`,
-   black with `dpms off`, back with `dpms on`) settles it.
-2. **The Screen preferences' slider** and the screen saver's DPMS (the
-   full image has both; the minimum image has no screen saver add-on).
-3. **The full image** has not run with the driver on.
+1. **The picture: seen 2026-12-04.** The owner watched the panel go from
+   9 to 509 nits and back with `screenmode -b`, black with `dpms off` and
+   back with `dpms on`, follow the Screen preferences' slider and the
+   keyboard's brightness keys, on the full image. The driver is on by
+   default since (`enable false` turns it off).
+2. **The screen saver's DPMS** has not been watched.
 4. **Firmware other than 13.5** (a Mac whose macOS stub was made with
    another version): the driver does not attach.
 5. **A crash of the coprocessor** after the start (seen once, from a call

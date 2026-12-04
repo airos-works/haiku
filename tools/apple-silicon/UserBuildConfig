@@ -271,8 +271,8 @@ rule UserBuildConfigRulePreImage
 				: $(audioSettings) : apple_audio ;
 		}
 		# The built-in panel's backlight through the display coprocessor
-		# (apple_dcp): off by default, as it talks to the coprocessor that
-		# shows the picture.
+		# (apple_dcp, on by default since 2026-12-04): the lab's settings
+		# trace every call.
 		if $(APPLE_LAB_DCP) = 1 {
 			local dcpSettings = <apple-lab>apple_dcp.settings ;
 			SEARCH on $(dcpSettings)
