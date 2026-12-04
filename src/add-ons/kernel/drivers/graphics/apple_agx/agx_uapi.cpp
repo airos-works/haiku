@@ -16,6 +16,10 @@
  * driver's thread retires them when their stamps are reached (the
  * firmware's event "flag") and signals their fences.
  *
+ * Buffers and sync objects can leave their open as file descriptors
+ * (ABI 3: agx_share.cpp); fences, sync objects and the rules for a shared
+ * buffer's references are in agx_sync.cpp.
+ *
  * What it does follows the Asahi Linux driver's file.rs and queue/mod.rs
  * (github.com/AsahiLinux/linux commit 201be96df565, "GPL-2.0-only OR MIT",
  * used under the MIT license; Copyright The Asahi Linux Contributors; the
@@ -56,12 +60,10 @@ namespace agx {
 #define DRIVER_DATE				"20261203"
 #define DRIVER_DESC				"Apple AGX G13G (air/OS)"
 
-#define MAX_HANDLES				65536
 #define MAX_SYNCS				128
 #define MAX_BINDS				4096
 #define MAX_CMDBUF_SIZE			(256 * 1024)
 #define MAX_BO_SIZE				(1024ULL * 1024 * 1024)
-#define MAX_TIMELINE_POINTS		4096
 #define MAX_SYNCOBJ_HANDLES		4096
 
 // file.rs
@@ -101,42 +103,6 @@ tlbi_asid(uint32 asid)
 		"tlbi aside1os, %0\n"
 		"dsb sy\n"
 		"isb\n" :: "r"(value) : "memory");
-}
-
-
-//	#pragma mark - handles
-
-
-template<typename T> static uint32
-add_handle(T**& table, uint32& count, T* object)
-{
-	for (uint32 i = 0; i < count; i++) {
-		if (table[i] == NULL) {
-			table[i] = object;
-			return i + 1;
-		}
-	}
-	if (count == MAX_HANDLES)
-		return 0;
-	uint32 newCount = count == 0 ? 64 : min_c(count * 2, (uint32)MAX_HANDLES);
-	T** newTable = (T**)realloc(table, newCount * sizeof(T*));
-	if (newTable == NULL)
-		return 0;
-	memset(newTable + count, 0, (newCount - count) * sizeof(T*));
-	table = newTable;
-	newTable[count] = object;
-	uint32 handle = count + 1;
-	count = newCount;
-	return handle;
-}
-
-
-template<typename T> static T*
-lookup_handle(T** table, uint32 count, uint32 handle)
-{
-	if (handle == 0 || handle > count)
-		return NULL;
-	return table[handle - 1];
 }
 
 
@@ -184,174 +150,6 @@ static inline uint64
 ticks_to_nanoseconds(uint64 ticks)
 {
 	return ticks / 3 * 125 + (ticks % 3) * 125 / 3;
-}
-
-
-//	#pragma mark - fences, sync objects
-
-
-static AgxFence*
-fence_create()
-{
-	AgxFence* fence = (AgxFence*)calloc(1, sizeof(AgxFence));
-	if (fence != NULL)
-		fence->refs = 1;
-	return fence;
-}
-
-
-static AgxFence*
-fence_get(AgxFence* fence)
-{
-	if (fence != NULL)
-		fence->refs++;
-	return fence;
-}
-
-
-static void
-fence_put(AgxFence* fence)
-{
-	if (fence != NULL && --fence->refs == 0)
-		free(fence);
-}
-
-
-static inline bool
-fence_done(const AgxFence* fence)
-{
-	return fence == NULL || fence->signaled;
-}
-
-
-static void
-syncobj_free(AgxSyncobj* syncobj)
-{
-	for (uint32 i = 0; i < syncobj->count; i++)
-		fence_put(syncobj->points[i].fence);
-	free(syncobj->points);
-	free(syncobj);
-}
-
-
-//!	Drops the signaled points at the start; a binary one keeps its last.
-static void
-syncobj_collect(AgxSyncobj* syncobj)
-{
-	uint32 drop = 0;
-	while (drop < syncobj->count && fence_done(syncobj->points[drop].fence)) {
-		if (syncobj->points[drop].point > syncobj->completed)
-			syncobj->completed = syncobj->points[drop].point;
-		drop++;
-	}
-	if (drop == syncobj->count && drop > 0)
-		drop--;
-	if (drop > 0) {
-		for (uint32 i = 0; i < drop; i++)
-			fence_put(syncobj->points[i].fence);
-		memmove(syncobj->points, syncobj->points + drop,
-			(syncobj->count - drop) * sizeof(AgxSyncPoint));
-		syncobj->count -= drop;
-	}
-}
-
-
-static uint64
-syncobj_last_point(AgxSyncobj* syncobj)
-{
-	return syncobj->count > 0 ? syncobj->points[syncobj->count - 1].point
-		: syncobj->completed;
-}
-
-
-/*!	Whether \a point has a fence (\a submitted) and whether it is
-	signaled; \a _fence is the fence to wait for. Point 0: the current
-	fence.
-*/
-static void
-syncobj_state(AgxSyncobj* syncobj, uint64 point, bool& submitted,
-	bool& signaled, AgxFence*& _fence)
-{
-	syncobj_collect(syncobj);
-	_fence = NULL;
-	if (point == 0) {
-		submitted = syncobj->has_fence;
-		if (syncobj->count > 0)
-			_fence = syncobj->points[syncobj->count - 1].fence;
-		signaled = submitted && fence_done(_fence);
-		return;
-	}
-	submitted = syncobj_last_point(syncobj) >= point;
-	signaled = syncobj->completed >= point;
-	if (submitted && !signaled) {
-		for (uint32 i = 0; i < syncobj->count; i++) {
-			if (!fence_done(syncobj->points[i].fence)) {
-				_fence = syncobj->points[i].fence;
-				break;
-			}
-		}
-		if (_fence == NULL)
-			signaled = true;
-	}
-}
-
-
-//!	A binary sync object's fence replaced (drm_syncobj_replace_fence()).
-static void
-syncobj_replace(AgxSyncobj* syncobj, AgxFence* fence)
-{
-	uint64 point = syncobj_last_point(syncobj);
-	for (uint32 i = 0; i < syncobj->count; i++)
-		fence_put(syncobj->points[i].fence);
-	syncobj->count = 0;
-	if (syncobj->capacity == 0) {
-		syncobj->points = (AgxSyncPoint*)malloc(8 * sizeof(AgxSyncPoint));
-		if (syncobj->points == NULL) {
-			// nothing to wait for: the closest to correct
-			syncobj->has_fence = true;
-			return;
-		}
-		syncobj->capacity = 8;
-	}
-	syncobj->points[0].point = point;
-	syncobj->points[0].fence = fence_get(fence);
-	syncobj->count = 1;
-	syncobj->has_fence = true;
-}
-
-
-/*!	A timeline point added. A point at or below the last one (two
-	submissions that took their points in one order and came in the
-	other) joins the last point: waiters on it then also wait for this
-	fence, as Linux splits the timeline there.
-*/
-static status_t
-syncobj_add_point(AgxSyncobj* syncobj, uint64 point, AgxFence* fence)
-{
-	if (point == 0) {
-		syncobj_replace(syncobj, fence);
-		return B_OK;
-	}
-	syncobj_collect(syncobj);
-	uint64 last = syncobj_last_point(syncobj);
-	if (point < last)
-		point = last;
-	if (syncobj->count == syncobj->capacity) {
-		if (syncobj->capacity >= MAX_TIMELINE_POINTS)
-			return ENOMEM;
-		uint32 capacity = syncobj->capacity == 0 ? 8 : syncobj->capacity * 2;
-		AgxSyncPoint* points = (AgxSyncPoint*)realloc(syncobj->points,
-			capacity * sizeof(AgxSyncPoint));
-		if (points == NULL)
-			return ENOMEM;
-		syncobj->points = points;
-		syncobj->capacity = capacity;
-	}
-	syncobj->points[syncobj->count].point = point;
-	syncobj->points[syncobj->count].fence = fence_get(fence);
-	syncobj->count++;
-	syncobj->has_fence = true;
-	return B_OK;
 }
 
 
@@ -427,7 +225,7 @@ AppleAGX::_RetireJobs()
 	}
 	// queues being taken down are not in their file's table any more
 	if (any)
-		fChanged.NotifyAll();
+		_SignalChanged();
 
 	// what the finished jobs left in the heaps the firmware caches may be
 	// used again once its cache has been flushed
@@ -470,7 +268,7 @@ AppleAGX::_FailAllJobs(status_t error)
 		}
 	}
 	if (any)
-		fChanged.NotifyAll();
+		_SignalChanged();
 }
 
 
@@ -832,7 +630,10 @@ AppleAGX::_FreeDeferred(AgxFile* file, bool all)
 		AgxDeferredFree* entry = *link;
 		if (all || entry->before_seq <= oldest) {
 			*link = entry->next;
-			agx_memory_free(entry->memory);
+			if (entry->bo != NULL)
+				_ReleaseBo(NULL, entry->bo);
+			else
+				agx_memory_free(entry->memory);
 			free(entry);
 		} else
 			link = &entry->next;
@@ -864,37 +665,78 @@ AppleAGX::_WaitForChange(bigtime_t deadline)
 //	#pragma mark - buffers, VMs
 
 
-//!	One reference less; the last one frees the memory, once no job of the
-//!	file submitted before can use it any more.
+/*!	One reference less (agx_sync.h, buffer_release()): the last one frees
+	the memory, once no job of the file submitted before can use it any
+	more; a shared buffer's reference of a file with jobs in flight is let
+	go of when they are done (\a file NULL: no file's, not deferred).
+*/
 void
 AppleAGX::_ReleaseBo(AgxFile* file, AgxBo* bo)
 {
-	if (--bo->refs > 0)
-		return;
-	if (bo->frame_buffer) {
-		// nothing of it is ours to free
-		free(bo);
-		return;
-	}
-	if (_OldestJob(file) < file->next_seq) {
-		AgxDeferredFree* entry
-			= (AgxDeferredFree*)malloc(sizeof(AgxDeferredFree));
-		if (entry != NULL) {
-			entry->memory = bo->memory;
-			entry->size = bo->size;
+	bool busy = file != NULL && _OldestJob(file) < file->next_seq;
+	switch (buffer_release(bo->shared, bo->refs, busy)) {
+		case AGX_RELEASE_KEEP:
+			bo->refs--;
+			return;
+
+		case AGX_RELEASE_DEFER_REFERENCE:
+		{
+			AgxDeferredFree* entry
+				= (AgxDeferredFree*)malloc(sizeof(AgxDeferredFree));
+			if (entry == NULL) {
+				// rather leaked than freed under the GPU
+				TRACE_ALWAYS("a reference of a shared buffer of %" B_PRIu64
+					" bytes leaked\n", bo->size);
+				return;
+			}
+			entry->memory = NULL;
+			entry->bo = bo;
+			entry->size = 0;
 			entry->before_seq = file->next_seq;
 			entry->next = file->deferred;
 			file->deferred = entry;
+			return;
+		}
+
+		case AGX_RELEASE_DEFER_MEMORY:
+		{
+			bo->refs--;
+			if (bo->frame_buffer) {
+				// nothing of it is ours to free
+				free(bo);
+				return;
+			}
+			AgxDeferredFree* entry
+				= (AgxDeferredFree*)malloc(sizeof(AgxDeferredFree));
+			if (entry != NULL) {
+				entry->memory = bo->memory;
+				entry->bo = NULL;
+				entry->size = bo->size;
+				entry->before_seq = file->next_seq;
+				entry->next = file->deferred;
+				file->deferred = entry;
+				free(bo);
+				return;
+			}
+			// rather leaked than reused under the GPU
+			TRACE_ALWAYS("buffer of %" B_PRIu64 " bytes leaked\n", bo->size);
 			free(bo);
 			return;
 		}
-		// rather leaked than reused under the GPU
-		TRACE_ALWAYS("buffer of %" B_PRIu64 " bytes leaked\n", bo->size);
-		free(bo);
-		return;
+
+		case AGX_RELEASE_FREE:
+			bo->refs--;
+			if (bo->frame_buffer) {
+				free(bo);
+				return;
+			}
+			if (bo->shared)
+				fSharedBos--;
+			resv_clear(bo->resv);
+			agx_memory_free(bo->memory);
+			free(bo);
+			return;
 	}
-	agx_memory_free(bo->memory);
-	free(bo);
 }
 
 
@@ -1576,6 +1418,8 @@ AppleAGX::_Submit(AgxFile* file, drm_asahi_submit& args)
 
 	// in flight (what went out of a submission that failed half way too)
 	job->seq = file->next_seq++;
+	fence->context = queue->fence_context;
+	fence->seqno = job->seq;
 	job->submitted = system_time();
 	if (queue->tail != NULL)
 		queue->tail->next = job;
@@ -1652,7 +1496,7 @@ AppleAGX::_SyncobjWait(AgxFile* file, const uint32* handles,
 				if (first == count)
 					first = i;
 			}
-			if (fence != NULL && fence->signaled && fence->error != B_OK)
+			if (fence != NULL && fence_done(fence) && fence_error(fence) != B_OK)
 				failed = true;
 		}
 		if ((waitAll && done == count) || (!waitAll && done > 0)) {
@@ -1749,6 +1593,12 @@ argument_size(uint32 nr)
 			return sizeof(drm_syncobj_timeline_array);
 		case APPLE_AGX_HAIKU_NR_SYNCOBJ_TRANSFER:
 			return sizeof(drm_syncobj_transfer);
+		case APPLE_AGX_HAIKU_NR_PRIME_HANDLE_TO_FD:
+		case APPLE_AGX_HAIKU_NR_PRIME_FD_TO_HANDLE:
+			return sizeof(drm_prime_handle);
+		case APPLE_AGX_HAIKU_NR_SYNCOBJ_HANDLE_TO_FD:
+		case APPLE_AGX_HAIKU_NR_SYNCOBJ_FD_TO_HANDLE:
+			return sizeof(drm_syncobj_handle);
 		case DRM_COMMAND_BASE + DRM_ASAHI_GET_PARAMS:
 			return sizeof(drm_asahi_get_params);
 		case DRM_COMMAND_BASE + DRM_ASAHI_GET_TIME:
@@ -1811,6 +1661,8 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			for (AgxDeferredFree* d = f->deferred; d != NULL; d = d->next)
 				stats.deferred_bytes += d->size;
 		}
+		stats.object_fds = fObjectFds;
+		stats.shared_buffers = fSharedBos;
 		stats.jobs_in_flight = fJobsInFlight;
 		stats.jobs_submitted = fJobsSubmitted;
 		stats.jobs_completed = fJobsCompleted;
@@ -1868,6 +1720,11 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			if (cap->capability == DRM_CAP_SYNCOBJ
 				|| cap->capability == DRM_CAP_SYNCOBJ_TIMELINE) {
 				cap->value = 1;
+				return B_OK;
+			}
+			if (cap->capability == DRM_CAP_PRIME) {
+				// buffers and sync objects as file descriptors (ABI 3)
+				cap->value = DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT;
 				return B_OK;
 			}
 			cap->value = 0;
@@ -2212,6 +2069,7 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 				return status == B_BUSY ? EBUSY : status;
 			}
 			vm->queues++;
+			queue->fence_context = ++fNextFenceContext;
 			args->queue_id = queue->id;
 			return B_OK;
 		}
@@ -2238,15 +2096,14 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			drm_syncobj_create* args = (drm_syncobj_create*)data;
 			if ((args->flags & ~DRM_SYNCOBJ_CREATE_SIGNALED) != 0)
 				return EINVAL;
-			AgxSyncobj* syncobj = (AgxSyncobj*)calloc(1, sizeof(AgxSyncobj));
+			AgxSyncobj* syncobj = syncobj_create(
+				(args->flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0);
 			if (syncobj == NULL)
 				return ENOMEM;
-			if ((args->flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0)
-				syncobj_replace(syncobj, NULL);
 			args->handle = add_handle(file->syncobjs, file->syncobj_count,
 				syncobj);
 			if (args->handle == 0) {
-				syncobj_free(syncobj);
+				syncobj_put(syncobj);
 				return ENOMEM;
 			}
 			return B_OK;
@@ -2260,7 +2117,7 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 			if (syncobj == NULL)
 				return EINVAL;
 			file->syncobjs[args->handle - 1] = NULL;
-			syncobj_free(syncobj);
+			syncobj_put(syncobj);
 			fChanged.NotifyAll();
 			return B_OK;
 		}
@@ -2348,10 +2205,7 @@ AppleAGX::_Dispatch(AgxFile* file, uint32 nr, void* data)
 				}
 				switch (nr) {
 					case APPLE_AGX_HAIKU_NR_SYNCOBJ_RESET:
-						for (uint32 p = 0; p < syncobj->count; p++)
-							fence_put(syncobj->points[p].fence);
-						syncobj->count = 0;
-						syncobj->has_fence = false;
+						syncobj_reset(syncobj);
 						break;
 					case APPLE_AGX_HAIKU_NR_SYNCOBJ_SIGNAL:
 						syncobj_replace(syncobj, NULL);
@@ -2475,7 +2329,7 @@ AppleAGX::CloseFile(AgxFile* file)
 	}
 	for (uint32 i = 0; i < file->syncobj_count; i++) {
 		if (file->syncobjs[i] != NULL)
-			syncobj_free(file->syncobjs[i]);
+			syncobj_put(file->syncobjs[i]);
 	}
 	free(file->bos);
 	free(file->syncobjs);
@@ -2531,7 +2385,19 @@ AppleAGX::FileControl(AgxFile* file, uint32 op, void* buffer, size_t length)
 	size_t copy = min_c(length, size);
 	if (user_memcpy(&data, buffer, copy) != B_OK)
 		return EFAULT;
-	status_t status = _Dispatch(file, nr, &data);
+	status_t status;
+	if (nr == APPLE_AGX_HAIKU_NR_PRIME_HANDLE_TO_FD
+		|| nr == APPLE_AGX_HAIKU_NR_PRIME_FD_TO_HANDLE
+		|| nr == APPLE_AGX_HAIKU_NR_SYNCOBJ_HANDLE_TO_FD
+		|| nr == APPLE_AGX_HAIKU_NR_SYNCOBJ_FD_TO_HANDLE) {
+		// file descriptors: published into the caller's table, which the
+		// driver's lock is never held for (agx_share.cpp)
+		// (Mesa's drm_syncobj_handle has no "point" yet: 16 bytes of 24)
+		if (copy < 12)
+			return EINVAL;
+		status = _ObjectRequest(file, nr, &data, buffer);
+	} else
+		status = _Dispatch(file, nr, &data);
 	if (user_memcpy(buffer, &data, copy) != B_OK)
 		return EFAULT;
 	return status;

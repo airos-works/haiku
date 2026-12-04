@@ -75,8 +75,6 @@ extern "C" {
 
 #define TRACE_ALWAYS(x...)	dprintf("apple_agx: " x)
 
-#define APPLE_AGX_DRIVER_MODULE_NAME	"drivers/graphics/apple_agx/driver_v1"
-#define APPLE_AGX_DEVICE_MODULE_NAME	"drivers/graphics/apple_agx/device_v1"
 #define APPLE_AGX_SETTINGS				"apple_agx"
 #define APPLE_AGX_MARKER_AREA			"apple_agx firmware started"
 
@@ -625,6 +623,11 @@ AppleAGX::AppleAGX(int node)
 	fBindTime(0),
 	fRetiredSinceFlush(0),
 	fPendingGrowCount(0),
+	fWatched(NULL),
+	fObjectFds(0),
+	fSharedBos(0),
+	fNextFenceContext(0),
+	fNextBoId(0),
 	fTimeouts(0),
 	fLostQueues(0),
 	fRefusedSubmissions(0),
