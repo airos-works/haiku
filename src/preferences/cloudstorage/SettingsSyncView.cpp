@@ -427,7 +427,7 @@ public:
 		fBitmap(NULL),
 		fSize(size)
 	{
-		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		SetViewUIColor(B_LIST_BACKGROUND_COLOR);
 		SetExplicitSize(BSize(size - 1, size - 1));
 	}
 
@@ -481,7 +481,9 @@ public:
 		BView("item", 0),
 		fID(item.GetString("id", ""))
 	{
-		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		// a list: white like the others, apart from the panel around it
+		SetViewUIColor(B_LIST_BACKGROUND_COLOR);
+		SetLowUIColor(B_LIST_BACKGROUND_COLOR);
 		float size = be_control_look->ComposeIconSize(32).Width() + 1;
 		fIcon = new ItemIconView(size);
 
@@ -489,6 +491,10 @@ public:
 		message->AddString("item", fID);
 		fCheck = new BCheckBox("check", item.GetString("name", ""), message);
 		fStatus = make_note("status", "");
+		fStatus->SetViewUIColor(B_LIST_BACKGROUND_COLOR);
+		fStatus->SetLowUIColor(B_LIST_BACKGROUND_COLOR);
+		fCheck->SetViewUIColor(B_LIST_BACKGROUND_COLOR);
+		fCheck->SetLowUIColor(B_LIST_BACKGROUND_COLOR);
 
 		message = new BMessage(kMsgApplyNow);
 		message->AddString("item", fID);
@@ -536,7 +542,7 @@ public:
 		if (state == kCloudItemError)
 			fStatus->SetHighColor(ui_color(B_FAILURE_COLOR));
 		else
-			fStatus->SetHighUIColor(B_PANEL_TEXT_COLOR, B_LIGHTEN_1_TINT);
+			fStatus->SetHighUIColor(B_LIST_ITEM_TEXT_COLOR, B_LIGHTEN_1_TINT);
 		fStatus->SetToolTip(status);
 		bool waiting = state == kCloudItemWaiting;
 		if (fApply->IsHidden(fApply) == waiting) {
@@ -569,7 +575,8 @@ public:
 		:
 		BGroupView("items", B_VERTICAL, B_USE_SMALL_SPACING)
 	{
-		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		SetViewUIColor(B_LIST_BACKGROUND_COLOR);
+		SetLowUIColor(B_LIST_BACKGROUND_COLOR);
 		GroupLayout()->SetInsets(B_USE_SMALL_SPACING);
 	}
 
@@ -726,7 +733,7 @@ SettingsSyncView::_MakeOn()
 	ItemsView* items = new ItemsView;
 	fItemsLayout = items->GroupLayout();
 	BScrollView* itemsScroll = new BScrollView("items scroll", items, 0,
-		false, true, B_NO_BORDER);
+		false, true, B_FANCY_BORDER);
 
 	BView* view = new BView("on", 0);
 	view->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);

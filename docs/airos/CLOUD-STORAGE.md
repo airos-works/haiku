@@ -37,7 +37,13 @@ account, never emptied.
   name and password in the window. Passwords are stored by rclone in its
   obscured form (not encryption: see "Files" below).
 - What a service asks beyond that (a two-factor code, which of several drives)
-  is asked in the same window.
+  is asked in the same window. A two-factor code is good for that sign-in
+  only: it is not kept, and rclone renews the session it started (one
+  session per account, shared by everything that uses the account: Proton
+  revokes a session whose refresh token was used twice). A session that is
+  lost all the same asks for a sign-in again, rather than trying the old
+  code. Proton limits sign-ins: once it answers 429 (wait an hour), rclone
+  stops asking until later instead of retrying every minute.
 - Google Drive: Google wants each program to bring an OAuth client of its
   own. The fields for a client ID and secret may stay empty; rclone then
   warns that its shared client is being retired and asks whether to use it.
@@ -64,12 +70,16 @@ login, notifications, and upload and download limits.
 
 ## Settings Sync
 
-**Settings Sync**, below the accounts, keeps the accounts and settings of
+**Settings Sync** keeps the accounts and settings of
 applications (Mail, airCal, Summit with its extensions, Telegram, MSGA, Amp,
 Proton VPN, network shares) the same on every computer that turns it on with
 the same account and passphrase. They are kept encrypted in the hidden folder
 `.airos-settings-sync` of the account, which the account's own sync leaves
-alone. [SETTINGS-SYNC.md](SETTINGS-SYNC.md) describes it.
+alone. Below the accounts, a check box turns it on or off: turning it on opens
+the Settings Sync dialog (which account, the passphrase), and **Settings…**
+opens the same dialog later to choose which applications are synced, see
+how each went, or sync now. [SETTINGS-SYNC.md](SETTINGS-SYNC.md) describes
+it.
 
 ## What it will not do to your files
 

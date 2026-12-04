@@ -67,6 +67,9 @@ private:
 			void				_StateChanged(BMessage* state);
 			void				_UpdateSelection();
 			void				_AskAboutSettings(const BMessage& state);
+			void				_UpdateSync(const BMessage& state);
+			void				_OpenSyncWindow(const char* account);
+			void				_SendSync(BMessage& request);
 			void				_UpdateSettings(const BMessage& settings);
 			bool				_FindAccount(const char* id,
 									BMessage& account) const;
@@ -86,8 +89,10 @@ private:
 			BButton*			fRemove;
 			BCardLayout*		fCards;
 			AccountView*		fAccountView;
-			BListView*			fSyncList;
-			SettingsSyncView*	fSyncView;
+			BCheckBox*			fSyncCheck;
+			BStringView*		fSyncStatus;
+			BButton*			fSyncSettings;
+			BWindow*			fSyncWindow;
 			// accounts that were ready, and whether the window has had a
 			// state: one added later may bring settings of other computers
 			BStringList			fReadyAccounts;

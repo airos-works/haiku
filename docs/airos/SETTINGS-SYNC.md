@@ -7,8 +7,9 @@ chose on the first one, and the mail accounts, calendars, browser, chat
 sign-ins and the rest arrive without being set up again.
 
 It is part of [Cloud Storage](CLOUD-STORAGE.md): `cloud_storage_server` does
-the work, and the Cloud Storage preferences have its panel (**Settings Sync**
-below the accounts, and a page of its own under air/OS Mobile).
+the work, and the Cloud Storage preferences have its controls (the **Settings
+Sync** check box below the accounts, whose dialog turns it on and lists the
+applications, and a page of its own under air/OS Mobile).
 
 ## What it syncs
 
@@ -52,8 +53,12 @@ hash. The name carries the hash, the computer it came from and when the
 settings changed there, so a listing is enough to decide.
 
 The server's settings sync thread looks at the items every minute (only those
-whose files changed are read again), and at the cloud at the interval of
-**Check cloud for changes** (hourly when that is Manually) and on **Sync now**.
+whose files changed are read again; those of a running application at most
+every 10 minutes, and as it quits, as Summit changes its history all along),
+and at the cloud at the interval of **Check cloud for changes** (hourly when
+that is Manually) and on **Sync now**. A cloud it cannot reach is tried again
+after 5, 15, 30 and then 60 minutes, not every few minutes: a provider that
+limits requests (Proton) counts each try against the limit.
 For each item it compares three hashes: this computer's settings, the newest
 bundle in the cloud, and the settings both had at the last sync:
 

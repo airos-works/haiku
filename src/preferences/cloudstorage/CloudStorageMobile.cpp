@@ -625,10 +625,10 @@ public:
 	}
 
 private:
-	// The reply goes to the desktop's view, which tells about failures.
+	// The reply goes to the window, which tells about failures.
 	void _Send(BMessage& request)
 	{
-		CloudServer().SendMessage(&request, fWindow->fSyncView);
+		CloudServer().SendMessage(&request, fWindow);
 	}
 
 	CloudStorageWindow*	fWindow;
@@ -957,11 +957,10 @@ CloudStorageWindow::_MobileMessageReceived(BMessage* message)
 
 		case kMsgMobileSyncOffConfirmed:
 		{
-			// from the settings sync page's sheet; the desktop's view gets
-			// the reply
+			// from the settings sync page's sheet; the window gets the reply
 			BMessage request(kCloudSetSettingsSync);
 			request.AddBool("enabled", false);
-			CloudServer().SendMessage(&request, fSyncView);
+			CloudServer().SendMessage(&request, this);
 			return true;
 		}
 
