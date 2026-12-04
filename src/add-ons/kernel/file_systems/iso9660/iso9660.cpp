@@ -320,8 +320,8 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 	char* altName = NULL;
 	char* slName = NULL;
 	char* newSlName = NULL;
-	uint16 altNameSize = 0;
-	uint16 slNameSize = 0;
+	uint32 altNameSize = 0;
+	uint32 slNameSize = 0;
 	uint8 length = 0;
 	bool done = false;
 	status_t status = B_OK;
@@ -530,7 +530,7 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 			{
 				uint8 bytePos = 3;
 				uint8 flags = 0;
-				uint16 oldEnd = altNameSize;
+				uint32 oldEnd = altNameSize;
 
 				if (length < 5) {
 					// no room for the version and the flags, let alone a name
@@ -610,6 +610,11 @@ parse_rock_ridge(iso9660_volume* volume, iso9660_inode* node, char* buffer,
 				status = init_node(volume, node, blockData,
 					volume->logicalBlkSize[FS_DATA_FORMAT], NULL, true);
 				block_cache_put(volume->fBlockCache, block);
+
+				// init_node() freed node->attr.slName, which may be our
+				// slName: a later SL entry must not grow the freed name.
+				slName = NULL;
+				slNameSize = 0;
 				if (status != B_OK) {
 					// an entry we cannot make sense of is skipped
 					status = B_UNSUPPORTED;
@@ -904,7 +909,7 @@ ISOReadDirEnt(iso9660_volume *volume, dircookie *cookie, struct dirent *dirent,
 					+ (cookie->pos & 0x3fffffff);
 				dirent->d_reclen = offsetof(struct dirent, d_name) + node.name_length + 1;
 
-				if (node.name_length <= nameBufferSize) {
+				if (node.name_length < nameBufferSize) {
 					// need to do some size checking here.
 					strlcpy(dirent->d_name, node.name, node.name_length + 1);
 					TRACE(("ISOReadDirEnt  - success, name is %s, block %lld, "
