@@ -108,6 +108,16 @@ public:
 			status_t			AdoptStream(uint32 stream, uint64 windowBase,
 									uint64 windowSize);
 
+	/*!	For an adopted DART whose stream does not translate yet, but for
+		which the boot loader built a table (Apple's device tree names it:
+		the DART's "l2-tt-0", the external display coprocessor's on the
+		M1): the stream translates with that table from now on, as the
+		boot loader would have set it up. AdoptStream() then works as for a
+		stream that was left translating. B_BUSY if it translates already.
+	*/
+			status_t			InstallTable(uint32 stream,
+									phys_addr_t table);
+
 	/*!	The physical address the stream reaches at \a deviceAddress, from the
 		tables (anyone's): for buffers a coprocessor brings along.
 	*/

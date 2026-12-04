@@ -675,6 +675,37 @@ AppleDart::RestoreStream(uint32 streamIndex)
 
 
 status_t
+AppleDart::InstallTable(uint32 streamIndex, phys_addr_t table)
+{
+	if (fRegisters == NULL)
+		return B_NO_INIT;
+	if (!fAdopted || streamIndex >= DART_STREAM_COUNT || table == 0
+		|| (table & (APPLE_DART_PAGE_SIZE - 1)) != 0) {
+		return B_BAD_VALUE;
+	}
+
+	MutexLocker locker(fLock);
+	if (fStreams[streamIndex] != NULL
+		|| (_Read(DART_TCR(streamIndex)) & DART_TCR_TRANSLATE_ENABLE) != 0) {
+		return B_BUSY;
+	}
+
+	_Write(DART_TTBR(streamIndex, 0),
+		(uint32)(table >> DART_TTBR_SHIFT) | DART_TTBR_VALID);
+	for (uint32 i = 1; i < DART_TTBR_COUNT; i++)
+		_Write(DART_TTBR(streamIndex, i), 0);
+	_FlushTlb(streamIndex);
+	_Write(DART_STREAM_ENABLE,
+		_Read(DART_STREAM_ENABLE) | (1u << streamIndex));
+	_Write(DART_TCR(streamIndex), DART_TCR_TRANSLATE_ENABLE);
+	TRACE_ALWAYS("%#" B_PRIxPHYSADDR ": stream %" B_PRIu32 " translating "
+		"with the boot loader's table at %#" B_PRIxPHYSADDR " (TCR %#" B_PRIx32
+		", TTBR %#" B_PRIx32 ")\n", fBase, streamIndex, table,
+		_Read(DART_TCR(streamIndex)), _Read(DART_TTBR(streamIndex, 0)));
+	return B_OK;
+}
+
+status_t
 AppleDart::AdoptStream(uint32 streamIndex, uint64 windowBase,
 	uint64 windowSize)
 {
