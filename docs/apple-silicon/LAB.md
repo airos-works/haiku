@@ -3820,6 +3820,30 @@ her C parser `codecs/libh265.so`; `compare265.py`, `semantic265.py`):
   `bbb1080-hevc` and `bbb2160-hevc`, x265 "fast" 6 and 25 Mbit/s, as
   `.mkv` and `.265`), `run/avd/hevc/runall-hevc.sh` for all of them.
 
+On the M1 iMac (2026-12-04, full image, `avd_decode` against FFmpeg's
+framemd5, `m1imac/run/avd/hevc/results/`):
+
+- First run: 157 of 163 byte-exact. Two bugs, fixed: the reference
+  picture's last part (the chroma's tile data, 8 bytes for each 16x16
+  chroma tile, counts rounded up to powers of two) was avid's guess of a
+  few pages by the width, too small at 2560x1600 (DART faults, the bottom
+  right of the chroma wrong in P and B pictures: AMP_A/B_Samsung,
+  TUSIZE_A_Samsung; H.264 had the same sizes); and a tile with several
+  slices hung the pipe (DSLICE_C_HHI, SAODBLK_B_MainConcept): a new CTB
+  window and a start of the post-processing pipe only at a tile change
+  (the Asahi Linux driver), not at every slice (avid).
+- Now **161 of 163** byte-exact with FFmpeg; SAODBLK_A and _B, where
+  FFmpeg 6.1 itself is wrong (as on the Cubie), match the conformance
+  package's MD5 of the whole decoded file: **163 of 163 correct**. H.264
+  still 113 of 113.
+- The disputed words, each switched back to avid's on the whole suite
+  (`AVD_HEVC_VARIANT`): the deblocking bit 16 as avid has it fails 11
+  streams (DBLK_C, DELTAQP_A, ipcm_C/D, POC_A ...), avid's block size
+  fields fail even the intra pictures of AMP_A and TUSIZE_A, one start of
+  the post-processing pipe a slice times out on 26 streams; the TMVP bit
+  makes no difference (161 either way). The defaults are the Asahi Linux
+  driver's facts.
+
 ### Not done, and how
 
 1. **Interrupts.** The pipes' interrupts go to the Cortex-M3; the driver
