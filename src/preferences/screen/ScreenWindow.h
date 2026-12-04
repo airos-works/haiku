@@ -190,6 +190,7 @@ private:
 			BStringView*		fDeviceInfo;
 
 			BSlider*			fBrightnessSlider;
+			BCheckBox*			fAutoBrightnessBox;
 			BSpinner*			fColumnsControl;
 			BSpinner*			fRowsControl;
 
