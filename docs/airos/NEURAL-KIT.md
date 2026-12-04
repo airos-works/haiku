@@ -33,7 +33,7 @@ Link with `-lneural -lbe`.
 | --- | --- | --- | --- | --- |
 | every machine | `cpu` | built into the kit | none | every operator the kit knows, float and quantized |
 | ROCK 5 ITX and other RK3588 boards | `rk3588_npu/0`, the SoC's NPU | `add-ons/neural/rk3588_npu.neural` | `drivers/npu/rk3588_npu` → `/dev/npu/rk3588/0` | quantized convolutions (see [RK3588](#rockchip-rk3588)) |
-| machines with a Vulkan driver: the X399's GTX 1070 (NVK), AMD graphics (RADV), … | `vulkan/0`, … | `add-ons/neural/vulkan.neural` | the graphics driver | float networks in compute shaders (see [Vulkan](#vulkan)) |
+| machines with a Vulkan driver: the X399's GTX 1070 (NVK), AMD graphics (RADV), the M1 iMac's GPU (honeykrisp on `apple_agx`), … | `vulkan/0`, … | `add-ons/neural/vulkan.neural` | the graphics driver | float networks in compute shaders, Whisper's encoder too (see [Vulkan](#vulkan)) |
 | Framework 13 with a Ryzen AI 300 (and other AMD XDNA NPUs) | `amdxdna/0` | `add-ons/neural/amdxdna.neural` | `amdxdna` (Linux's driver on the linux-drm compatibility layer) → `/dev/npu/amdxdna/0` | compiled NPU designs (see [AMD XDNA](#amd-xdna)) |
 
 What has been measured on which machine is under [Status](#status).
@@ -194,7 +194,27 @@ else the back end knows (driver, version, cores, clock, memory).
 
 `GetDefaultDevice(&device, flags, &model)` is the choice the kit makes when
 a program has none: an NPU, else a graphics processor, else the CPU, among
-the devices that run at least part of the model. The flags change it:
+the devices that run at least part of the model and are worth it:
+
+- A graphics processor has to take at least 80 % of the model's
+  arithmetic (multiply-adds of convolutions and products of matrices, one
+  per output number elsewhere) in at most three pieces. Every piece the
+  CPU runs in between costs the tensors two trips through memory and the
+  GPU a submission and a wait; on the M1 a model the GPU runs only part
+  of (BlazeFace: 36 of 164 operators) was 2.5 times slower than on the
+  CPU alone.
+- The first session of a model on a device the kit chose (not one the
+  program or the user named) times a few runs there and on the CPU and
+  keeps the faster. The verdict is remembered, by model, device and
+  driver version, in `~/config/cache/neural/device_speed` (a line per
+  model and device: the two times in microseconds), and the roster takes
+  it into account from then on, so that later sessions and
+  `GetDefaultDevice()` itself make the same choice without timing
+  anything. Delete the file to have the kit look again;
+  `compare_devices false` in the settings (or `NEURAL_COMPARE_DEVICES=0`)
+  turns the timing off.
+
+The flags change it:
 
 | Flag | Meaning |
 | --- | --- |
@@ -210,7 +230,10 @@ The user's choice comes first when it can do the job: the settings file
 ```
 preferred_device rk3588_npu/0      # or NEURAL_DEVICE=rk3588_npu/0
 disable_backend vulkan             # or NEURAL_DISABLE_BACKENDS="vulkan" ("all": CPU only)
+compare_devices false              # or NEURAL_COMPARE_DEVICES=0: no timing against the CPU
 ```
+
+A preferred device is neither checked for being worth it nor timed.
 
 `NEURAL_THREADS=n` sets how many threads the CPU device uses (default: one
 per CPU, at most 16).
@@ -641,7 +664,22 @@ device that is a real graphics processor. It has no link-time dependency:
 it loads `libvulkan.so.1` when the roster asks for devices and reports none
 when there is no loader or no GPU. On the X399 that is NVK on the GTX 1070:
 inference on that card with open user-space code (the kernel side there is
-still NVIDIA's resource manager, as for everything else the card does).
+still NVIDIA's resource manager, as for everything else the card does). On
+the M1 iMac it is Mesa's honeykrisp on `apple_agx` (see
+[Status](#apple-m1-imac-honeykrisp-on-apple_agx)).
+
+Where a step can be done by more than one shader (convolutions and fully
+connected layers: one output vector an invocation, four, or tiles of 64
+positions by 32 channels in shared memory; softmax: an invocation or a
+workgroup per row), a program times them on the device when it is made
+and keeps the fastest. The choices are kept in
+`~/config/cache/neural/vulkan_tuning`, by driver (device, driver version,
+pipeline cache identity) and shader build, so that only the first program
+of a network pays for the timing (1.8 s for Whisper's encoder on the M1;
+0.07 s after that). `NEURAL_VULKAN_VARIANT=<n>` forces a variant
+everywhere, `NEURAL_VULKAN_STATS=1` prints where a run's time went (copy
+in, submit, wait, copy out), `NEURAL_VULKAN_PROFILE=1` the time of each
+step (a submission each, so the overhead of one is in every number).
 
 ### AMD XDNA
 
@@ -788,11 +826,15 @@ What was measured, on which machine, on 2026-11-09. "Agrees" means
 | mobilenet_v1_0.25_128 (float) | 31 of 31 | agrees | 5.8 | 0.8 |
 
 - Float32 only: convolutions (also dilated, depthwise with any
-  multiplier), fully connected, pooling, `ADD`/`SUB`/`MUL`, the
-  activations, softmax, reshapes, channel concatenation, `MEAN` over
-  height and width, `PAD`, `RESIZE_BILINEAR`. Quantized models are left to
-  the CPU (or an NPU). `vulkan_backend_test`: 149 single-operator cases
-  pass.
+  multiplier), fully connected, pooling, `ADD`/`SUB`/`MUL`/
+  `SQUARED_DIFFERENCE` (also with one value per position), the
+  activations, `GELU`, `RSQRT`, softmax, reshapes, channel concatenation,
+  `MEAN` over height and width or over the last dimension, `PAD`,
+  `RESIZE_BILINEAR`, `TRANSPOSE` (up to four dimensions) and
+  `BATCH_MATMUL` of two values of the network. Quantized models are left
+  to the CPU (or an NPU). `vulkan_backend_test`: 149 single-operator
+  cases pass (179 since 2026-12-04, with the transformer operators: run
+  on the M1).
 - 1000 runs with identical results; two sessions and two processes at
   once; 200 sessions made and deleted without device memory growing; a
   machine without a Vulkan loader lists the CPU only.
@@ -805,6 +847,57 @@ What was measured, on which machine, on 2026-11-09. "Agrees" means
   on the twelve CPU threads.
 - Not run on Turnip, V3DV or PowerVR yet: run `vulkan_backend_test` there
   first.
+
+### Apple M1 iMac (honeykrisp on `apple_agx`)
+
+2026-12-04, M1 iMac (J457, 7-core G13G GPU, 4 + 4 CPU cores), air/OS from
+the internal SSD; Mesa 25.3.6 honeykrisp (airos-works/mesa
+`airos-25.3.6-asahi` 8c033ead), the back end of apple-hwtest 07802f2aca.
+`neural devices` lists `vulkan/0`, "Apple M1 (G13G B1)", Honeykrisp,
+Vulkan 1.4.328. CPU times are the kit's eight threads.
+
+| Model | On the GPU | Against the CPU | CPU ms | GPU ms | Default |
+| --- | --- | --- | --- | --- | --- |
+| mobilenet_v2_1.0_224 (float) | 66 of 66 | agrees (relative 2e-6); same top five on a picture (military uniform 87.4 %) | 7.6 | 4.3 | GPU |
+| mobilenet_v1_0.25_128 (float) | 31 of 31 | agrees (3e-6) | 1.0 | 0.7 | GPU |
+| efficientnet_lite0_float | 62 of 62 | agrees | 10.2 | 5.1 | GPU |
+| deeplab_v3_float | 70 of 70 | agrees | 13.3 | 8.8 | GPU |
+| blaze_face_short_range_f16 | 36 of 164 (float16 weights) | | 2.7 | 6.2 | CPU |
+| quantized models (MobileNet V1, SSD, EfficientNet int8) | none | | 5.8 (MobileNet V1), 8.8 (SSD) | | CPU |
+| Whisper tiny.en encoder | 194 of 194 | agrees (relative 1e-4 on noise) | 300 | 100 | GPU |
+| Whisper tiny.en decoder | 235 of 246 (not `GATHER`, `STRIDED_SLICE`, some concatenations) | | 3.8 | 17.9 | CPU |
+
+- `vulkan_backend_test`: 179 cases pass, also with each shader variant
+  forced in turn (`NEURAL_VULKAN_VARIANT=0`, `1`, `2`).
+- **Speech:** a window of the Kennedy recording takes 0.24 s with the
+  default choice (encoder on the GPU 0.10 s, decoder on the CPU 0.13 s for
+  27 tokens) against 0.44 s on the CPU alone; the 44 s recording (two
+  windows) 0.86 s against 1.27 s; the same text and times. `speech_test`
+  passes (59 checks). Set up of the recognizer 0.07 s once the tuning is
+  in the cache (1.85 s the first time).
+- **Lookout** on the GPU: the Grace Hopper picture continuously at 200 runs
+  a second (4.5 ms a run), the CPU's top class; the built-in camera
+  (640 x 480 through the Media Kit) at 30 runs a second, 6.5 ms a run.
+- The GPU's own time is most of a run (MobileNet V2: 4.3 ms of waiting,
+  0.18 ms copying in, 0.16 ms submitting); honeykrisp ends its compute
+  batch at every pipeline barrier, but leaving the barriers out
+  (`HK_PERF=nobarrier`, wrong results) is no faster, and neither is
+  `norobust`. The many small layers of MobileNet keep few of the GPU's
+  lanes busy.
+- A 30-minute soak (as a guest of m1n1's hypervisor: natively the Mac
+  has a hang under process churn that is not the GPU's,
+  airos-works/haiku#334) with MobileNet V2 and the encoder running on the
+  GPU all along, GL, Vulkan and the video decoder working beside them and
+  `neural compare` every minute: every check passed. A small network
+  waits behind a large one on the GPU (MobileNet V2 25 to 98 ms a run
+  while the encoder ran), which a choice measured once does not know.
+- Once, a single job of the tuning (one dispatch) never finished; the
+  driver's watchdog took the GPU down until a restart and honeykrisp
+  aborted the program (airos-works/haiku#332). Not seen again.
+- **Not yet:** the decoder on the GPU (airos-works/haiku#333) (its 18 MB of cross-attention keys
+  and values would be copied in for every token: device memory a session
+  keeps between runs is the missing piece, see [Open
+  points](#open-points)); float16 weights.
 
 ### AMD XDNA (Framework 13, Ryzen AI 5 340)
 
@@ -933,7 +1026,10 @@ of the same driver installed by hand on the laptop before that.
   no buffer - fixed on master (f5dd495c90; airos-works/summit#204 has
   the hunt). Summit's WebDriver test cannot show either: an automated
   page captures from WebKit's mock microphone, a tone.
-- **Not verified:** any device but the CPU for speech.
+- **On the M1 iMac's GPU** (2026-12-04): the encoder whole on `vulkan/0`
+  (Vulkan back end), the decoder on the CPU; see [the M1's
+  status](#apple-m1-imac-honeykrisp-on-apple_agx). The recognizer lets
+  each network choose its device unless the caller names one.
 
 ### Lookout
 
@@ -997,10 +1093,11 @@ On the X399 (2026-11-09, GTX 1070, 200% scaling; CPU runs with
     (voice activity detection): the caller says when a recording is over.
     The model's own "no speech" estimate is only used to drop silent
     windows.
-  - *Devices.* The CPU runs all of it. A graphics processor would take
-    the encoder's matrix products and fully connected layers; the Vulkan
-    back end has not been tried on these networks (`B_NEURAL_CPU_ONLY`
-    keeps a recognizer off it). NPUs want quantized networks.
+  - *Devices.* The Vulkan back end runs the encoder (three times the
+    CPU's speed on the M1). The decoder stays on the CPU: on a GPU it
+    would need its caches (the encoder's keys and values) kept in device
+    memory between runs instead of copied in for every token. NPUs want
+    quantized networks.
   - *Processors with fast and slow cores.* The thread pool hands the
     same share of work to every core: on the ROCK 5 eight threads are no
     faster than four, and slower in the decoder.
