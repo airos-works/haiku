@@ -159,6 +159,69 @@ arch_int_init_post_device_manager(struct kernel_args *args)
 // TODO: reuse things from VMSAv8TranslationMap
 
 
+
+// #334 diagnosis: the last exceptions each CPU took, for the ICI watch
+struct arm64_exception_record {
+	uint64	time;
+	uint64	elr;
+	uint64	esr;
+	uint64	far;
+	uint64	spsr;
+	uint64	kind;
+};
+static const int kExceptionRecords = 16;
+static arm64_exception_record sExceptionRecords[SMP_MAX_CPUS][kExceptionRecords];
+static uint32 sExceptionRecordIndex[SMP_MAX_CPUS];
+
+
+static inline void
+record_exception(iframe* frame, uint64 kind)
+{
+	int32 cpu = smp_get_current_cpu();
+	uint32 index = sExceptionRecordIndex[cpu]++ % kExceptionRecords;
+	arm64_exception_record& record = sExceptionRecords[cpu][index];
+	record.time = READ_SPECIALREG(CNTPCT_EL0);
+	record.elr = frame->elr;
+	record.esr = frame->esr;
+	record.far = frame->far;
+	record.spsr = frame->spsr;
+	record.kind = kind;
+}
+
+
+extern "C" void
+arm64_record_switch(uint64 from, uint64 to)
+{
+	int32 cpu = smp_get_current_cpu();
+	uint32 index = sExceptionRecordIndex[cpu]++ % kExceptionRecords;
+	arm64_exception_record& record = sExceptionRecords[cpu][index];
+	record.time = READ_SPECIALREG(CNTPCT_EL0);
+	record.elr = from;
+	record.esr = to;
+	record.far = 0;
+	record.spsr = READ_SPECIALREG(DAIF);
+	record.kind = 'W';
+}
+
+
+extern "C" void
+arm64_dump_exception_records(int32 cpu, void (*print)(const char*, ...))
+{
+	uint64 now = READ_SPECIALREG(CNTPCT_EL0);
+	uint32 last = sExceptionRecordIndex[cpu];
+	print("smp: CPU %" B_PRId32 ": %" B_PRIu32 " records\n", cpu, last);
+	for (int i = 0; i < kExceptionRecords; i++) {
+		uint32 n = last - kExceptionRecords + i;
+		arm64_exception_record& r = sExceptionRecords[cpu][n % kExceptionRecords];
+		if (r.kind == 0)
+			continue;
+		print("smp:  %c %" B_PRId64 " us ago: elr %#" B_PRIx64 " esr %#"
+			B_PRIx64 " far %#" B_PRIx64 " spsr %#" B_PRIx64 "\n",
+			(char)r.kind, (int64)(now - r.time) / 24, r.elr, r.esr, r.far,
+			r.spsr);
+	}
+}
+
 static int page_bits = 12;
 
 static uint64_t*
@@ -343,6 +406,7 @@ private:
 extern "C" void
 do_sync_handler(iframe * frame)
 {
+	record_exception(frame, 'S');
 #ifdef TRACE_ARCH_INT_IFRAMES
 	print_iframe("Sync abort", frame);
 #endif
@@ -591,6 +655,7 @@ do_sync_handler(iframe * frame)
 extern "C" void
 do_error_handler(iframe * frame)
 {
+	record_exception(frame, 'E');
 #ifdef TRACE_ARCH_INT_IFRAMES
 	print_iframe("Error", frame);
 #endif
@@ -604,6 +669,7 @@ do_error_handler(iframe * frame)
 extern "C" void
 do_irq_handler(iframe * frame)
 {
+	record_exception(frame, 'I');
 #ifdef TRACE_ARCH_INT_IFRAMES
 	print_iframe("IRQ", frame);
 #endif
@@ -621,6 +687,7 @@ do_irq_handler(iframe * frame)
 extern "C" void
 do_fiq_handler(iframe * frame)
 {
+	record_exception(frame, 'F');
 #ifdef TRACE_ARCH_INT_IFRAMES
 	print_iframe("FIQ", frame);
 #endif

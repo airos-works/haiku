@@ -87,9 +87,13 @@ arch_thread_init_tls(Thread *thread)
 extern "C" void _arch_context_swap(arch_thread *from, arch_thread *to);
 
 
+extern "C" void arm64_record_switch(uint64 from, uint64 to);
+
+
 void
 arch_thread_context_switch(Thread *from, Thread *to)
 {
+	arm64_record_switch(from->id, to->id);
 	arch_vm_aspace_swap(from->team->address_space, to->team->address_space);
 	_arch_context_swap(&from->arch_info, &to->arch_info);
 }

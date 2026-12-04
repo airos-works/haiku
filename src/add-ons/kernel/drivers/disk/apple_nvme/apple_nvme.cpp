@@ -233,6 +233,14 @@ STATIC_ASSERT(sizeof(nvme_completion) == 16);
 STATIC_ASSERT(sizeof(nvmmu_tcb) == 128);
 
 
+// #334 diagnosis (see EmergencyWrite())
+extern "C" status_t (*gEmergencyDiskWrite)(off_t offset, phys_addr_t physical,
+	size_t length);
+class AppleNVMe;
+static AppleNVMe* sEmergencyDevice;
+static status_t emergency_disk_write(off_t offset, phys_addr_t physical,
+	size_t length);
+
 static device_manager_info* sDeviceManager;
 
 
@@ -312,6 +320,8 @@ public:
 									generic_size_t length);
 			status_t			Flush();
 			status_t			Trim(fs_trim_data* trimData);
+			status_t			EmergencyWrite(off_t offset,
+									phys_addr_t physical, size_t length);
 
 			// a system sleep
 			status_t			Suspend();
@@ -351,6 +361,8 @@ private:
 									nvme_command& command, bigtime_t timeout,
 									uint64* _result = NULL);
 			bool				_ProcessCompletions(ans_queue& queue);
+			status_t			_ExecutePolled(ans_queue& queue,
+									nvme_command& command, bigtime_t timeout);
 	static	int32				_InterruptHandler(void* data);
 
 			mutex				fLock;
@@ -693,6 +705,9 @@ AppleNVMe::Init(fdt_device_module_info* fdt, fdt_device* device)
 	// a restart is a reset of the whole machine: the controller is told
 	// before, as it is by every other system
 	fShutdownHook = register_shutdown_hook(_ShutdownHook, this) == B_OK;
+
+	sEmergencyDevice = this;
+	gEmergencyDiskWrite = &emergency_disk_write;
 
 	TRACE_ALWAYS("%s, firmware %s: %" B_PRIu64 " blocks of %" B_PRIu32
 		" bytes (%" B_PRIu64 " MiB), %s\n", fModel, fFirmware, fBlockCount,
@@ -1359,6 +1374,132 @@ AppleNVMe::ReadWrite(bool write, off_t offset, const generic_io_vec* vecs,
 	command.cdw11 = (uint32)(block >> 32);
 	command.cdw12 = length / fBlockSize - 1;
 	return _Execute(fIOQueue, command, IO_TIMEOUT);
+}
+
+
+// #334 diagnosis: a write that the kernel's ICI watch can make when most of
+// the system no longer runs: polled, no condition variable, no scheduler.
+
+
+static status_t
+emergency_disk_write(off_t offset, phys_addr_t physical, size_t length)
+{
+	if (sEmergencyDevice == NULL)
+		return B_DEV_NOT_READY;
+	return sEmergencyDevice->EmergencyWrite(offset, physical, length);
+}
+
+
+status_t
+AppleNVMe::_ExecutePolled(ans_queue& queue, nvme_command& command,
+	bigtime_t timeout)
+{
+	if (fDead || fRegisters == NULL)
+		return B_DEV_NOT_READY;
+
+	const uint8 tag = 0;
+	command.tag = tag;
+	queue.commands[tag] = command;
+	nvmmu_tcb& tcb = queue.tcbs[tag];
+	memset(&tcb, 0, sizeof(tcb));
+	tcb.opcode = command.opcode;
+	if (command.prp1 != 0) {
+		if ((command.opcode & 1) != 0)
+			tcb.dma_flags |= TCB_DMA_TO_DEVICE;
+		if ((command.opcode & 2) != 0)
+			tcb.dma_flags |= TCB_DMA_FROM_DEVICE;
+	}
+	tcb.tag = tag;
+	tcb.length = command.cdw12 & 0xffff;
+	tcb.prp1 = command.prp1;
+	tcb.prp2 = command.prp2;
+
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&fQueueLock);
+	queue.pending = true;
+	queue.done = false;
+	memory_full_barrier();
+	_Write32(ANS_LINEAR_IOSQ_DB, tag);
+	fCommands++;
+	release_spinlock(&fQueueLock);
+	restore_interrupts(state);
+
+	bigtime_t start = system_time();
+	while (true) {
+		state = disable_interrupts();
+		acquire_spinlock(&fQueueLock);
+		if (!queue.done)
+			_ProcessCompletions(queue);
+		bool done = queue.done;
+		nvme_completion completion = queue.completion;
+		if (!done && system_time() - start > timeout)
+			queue.pending = false;
+		release_spinlock(&fQueueLock);
+		restore_interrupts(state);
+		if (done)
+			return (completion.status >> 1) != 0 ? B_IO_ERROR : B_OK;
+		if (system_time() - start > timeout) {
+			fDead = true;
+			return B_TIMED_OUT;
+		}
+		spin(50);
+	}
+}
+
+
+status_t
+AppleNVMe::EmergencyWrite(off_t offset, phys_addr_t physical, size_t length)
+{
+	if (!fWritable || fBlockSize == 0 || length != NVME_PAGE_SIZE
+		|| offset % fBlockSize != 0 || length % fBlockSize != 0
+		|| (uint64)offset / fBlockSize < fWriteFirstBlock
+		|| ((uint64)offset + length - 1) / fBlockSize > fWriteLastBlock) {
+		return B_BAD_VALUE;
+	}
+
+	// the driver's lock if it can be had; else, once nothing is on its way,
+	// without it (its holder may be a thread that never runs again)
+	bool locked = false;
+	bigtime_t start = system_time();
+	while (!(locked = mutex_trylock(&fLock) == B_OK)) {
+		if (system_time() - start > 3000000) {
+			bool pending;
+			cpu_status state = disable_interrupts();
+			acquire_spinlock(&fQueueLock);
+			pending = fIOQueue.pending;
+			release_spinlock(&fQueueLock);
+			restore_interrupts(state);
+			if (!pending)
+				break;
+			if (system_time() - start > 6000000)
+				return B_BUSY;
+		}
+		snooze(10000);
+	}
+	if (fSuspended || !fIOQueueCreated) {
+		if (locked)
+			mutex_unlock(&fLock);
+		return B_DEV_NOT_READY;
+	}
+
+	uint64 block = offset / fBlockSize;
+	nvme_command command = {};
+	command.opcode = NVME_CMD_WRITE;
+	command.nsid = 1;
+	command.prp1 = physical;
+	command.cdw10 = (uint32)block;
+	command.cdw11 = (uint32)(block >> 32);
+	command.cdw12 = length / fBlockSize - 1;
+	status_t status = _ExecutePolled(fIOQueue, command, 2000000);
+	if (status == B_OK) {
+		nvme_command flush = {};
+		flush.opcode = NVME_CMD_FLUSH;
+		flush.nsid = 1;
+		status = _ExecutePolled(fIOQueue, flush, 2000000);
+	}
+	if (locked)
+		mutex_unlock(&fLock);
+	return status;
 }
 
 

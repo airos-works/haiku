@@ -31,6 +31,8 @@
 #include <generic_syscall.h>
 #include <interrupts.h>
 #include <spinlock_contention.h>
+#include <hardware_watchdog.h>
+#include <kscheduler.h>
 #include <thread.h>
 #include <util/atomic.h>
 
@@ -1327,13 +1329,100 @@ smp_cpu_rendezvous(uint32* var)
 	like addresses of the kernel's code (return addresses of the calls it
 	is in, and older ones), with where they are on the stack. The address
 	of this function says where the kernel is. */
+// #334 diagnosis: what the watch reports also goes straight to the disk,
+// past the file system in the air/OS partition, through the SSD driver's
+// polled write (gEmergencyDiskWrite), which needs neither the syslog daemon
+// nor the I/O scheduler.
+extern "C" {
+status_t (*gEmergencyDiskWrite)(off_t offset, phys_addr_t physical,
+	size_t length) = NULL;
+}
+static const off_t kDumpOffset = (off_t)(89056006 + 1048576) * 4096;
+static const size_t kDumpSlotSize = 64 * 1024;
+static char* sDumpBuffer;
+static phys_addr_t sDumpPhysical;
+static size_t sDumpLength;
+
+
+static void
+watch_printf(const char* format, ...)
+{
+	char line[512];
+	va_list args;
+	va_start(args, format);
+	vsnprintf(line, sizeof(line), format, args);
+	va_end(args);
+	dprintf("%s", line);
+	if (sDumpBuffer == NULL)
+		return;
+	size_t length = strlen(line);
+	if (sDumpLength + length >= kDumpSlotSize - 1)
+		return;
+	memcpy(sDumpBuffer + sDumpLength, line, length);
+	sDumpLength += length;
+}
+
+
+static void
+watch_dump_init()
+{
+	void* address;
+	area_id area = create_area("ici watch dump", &address, B_ANY_KERNEL_ADDRESS,
+		kDumpSlotSize, B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	if (area < 0)
+		return;
+	physical_entry entry;
+	if (get_memory_map(address, B_PAGE_SIZE, &entry, 1) != B_OK)
+		return;
+	sDumpPhysical = entry.address;
+	sDumpBuffer = (char*)address;
+}
+
+
+static void
+watch_dump_begin()
+{
+	if (sDumpBuffer == NULL)
+		return;
+	memset(sDumpBuffer, 0, kDumpSlotSize);
+	sDumpLength = 0;
+	watch_printf("I334DUMP rtc %" B_PRIu32 " uptime %" B_PRId64 "\n",
+		(uint32)real_time_clock(), system_time());
+}
+
+
+static void
+watch_dump_write(int32 slot)
+{
+	if (sDumpBuffer == NULL || gEmergencyDiskWrite == NULL) {
+		dprintf("smp: no disk for the dump\n");
+		return;
+	}
+	size_t length = (sDumpLength + 4095) & ~(size_t)4095;
+	if (length == 0)
+		length = 4096;
+	status_t status = B_OK;
+	for (size_t done = 0; done < length && status == B_OK; done += 4096) {
+		status = gEmergencyDiskWrite(kDumpOffset + slot * kDumpSlotSize
+			+ done, sDumpPhysical + done, 4096);
+	}
+	dprintf("smp: dump slot %" B_PRId32 ": %s\n", slot, strerror(status));
+}
+
+
+#ifdef __aarch64__
+extern "C" void arm64_dump_exception_records(int32 cpu,
+	void (*print)(const char*, ...));
+#endif
+
+
 static void
 dump_stuck_stack(int32 cpu, Thread* thread)
 {
 	addr_t self = (addr_t)&dump_stuck_stack;
 	addr_t low = self > 0x400000 ? self - 0x400000 : 0;
 	addr_t high = self + 0x400000;
-	dprintf("smp: CPU %" B_PRId32 ": kernel stack of thread %" B_PRId32
+	watch_printf("smp: CPU %" B_PRId32 ": kernel stack of thread %" B_PRId32
 		" %#" B_PRIxADDR " - %#" B_PRIxADDR ", this function at %#"
 		B_PRIxADDR "\n", cpu, thread->id, thread->kernel_stack_base,
 		thread->kernel_stack_top, self);
@@ -1352,12 +1441,12 @@ dump_stuck_stack(int32 cpu, Thread* thread)
 			B_PRIxADDR "@%#" B_PRIxADDR, value,
 			thread->kernel_stack_top - address);
 		if (length > 200) {
-			dprintf("smp: stack:%s\n", line);
+			watch_printf("smp: stack:%s\n", line);
 			length = 0;
 		}
 	}
 	if (length > 0)
-		dprintf("smp: stack:%s\n", line);
+		watch_printf("smp: stack:%s\n", line);
 }
 
 
@@ -1381,8 +1470,40 @@ ici_watch(void*)
 		snooze(10000);
 	thread_pin_to_current_cpu(thread_get_current_thread());
 
+	// #334 diagnosis: the SoC watchdog as a probe of this thread's life.
+	// Petted every round; once a CPU has been stuck for 20 s it is no
+	// longer petted, so a reset some 30 s after a hang means the watch saw
+	// it, one some 10 s after means the watch itself stopped.
+	bool armed = false;
+	bool dumpTested = false;
+	watch_dump_init();
+	int32 stuckRounds = 0;
+	int32 heldFor[SMP_MAX_CPUS] = {};
 	for (;;) {
 		snooze(250000);
+		if (!armed)
+			armed = hardware_watchdog_arm(10000000) == B_OK;
+		if (!dumpTested && gEmergencyDiskWrite != NULL
+			&& system_time() > 60000000) {
+			dumpTested = true;
+			watch_dump_begin();
+			watch_printf("smp: the watch's dump works\n");
+			watch_dump_write(4);
+		}
+		if (armed && stuckRounds < 80)
+			hardware_watchdog_pet();
+		bool anyStuck = false;
+		for (int32 i = 0; i < sNumCPUs; i++) {
+			if (atomic_pointer_get(&gCPU[i].cpu_msg) != NULL) {
+				if (++heldFor[i] >= 8)
+					anyStuck = true;
+			} else
+				heldFor[i] = 0;
+		}
+		if (anyStuck)
+			stuckRounds++;
+		else if (stuckRounds < 80)
+			stuckRounds = 0;
 		for (int32 i = 0; i < sNumCPUs; i++) {
 			struct smp_msg* msg = atomic_pointer_get(&gCPU[i].cpu_msg);
 			if (msg == NULL || gCPU[i].disabled) {
@@ -1395,17 +1516,67 @@ ici_watch(void*)
 
 			Thread* running = gCPU[i].running_thread;
 			if (reports++ < 100 || reports % 1000 == 0) {
-				dprintf("smp: CPU %" B_PRId32 " has not taken its ICI messages "
-					"for a second (first: %" B_PRId32 ", flags %#" B_PRIx32
-					"), %" B_PRId32 " free; it runs thread %" B_PRId32 " (%s), "
-					"invoke_scheduler %d; sending its interrupt again (%"
+				bool full = reports <= 3 || reports % 5 == 0;
+				if (full)
+					watch_dump_begin();
+				watch_printf("smp: CPU %" B_PRId32 " has not taken its ICI "
+					"messages for a second (first: %" B_PRId32 ", flags %#"
+					B_PRIx32 "), %" B_PRId32 " free; it runs thread %" B_PRId32
+					" (%s), invoke_scheduler %d; sending its interrupt again (%"
 					B_PRId32 ")\n", i, msg->message, msg->flags,
 					atomic_get(&sFreeMessageCount),
 					running != NULL ? running->id : -1,
 					running != NULL ? running->name : "?",
 					(int)gCPU[i].invoke_scheduler, reports);
-				if (reports <= 3 && running != NULL)
-					dump_stuck_stack(i, running);
+				if (full) {
+					if (running != NULL) {
+						watch_printf("smp: thread %" B_PRId32 " state %d cpu %p"
+							" in_kernel %d team %" B_PRId32 " flags %#" B_PRIx32
+							" stack %#" B_PRIxADDR "\n", running->id,
+							(int)running->state, running->cpu,
+							(int)running->in_kernel, running->team != NULL
+								? running->team->id : -1, running->flags,
+							(addr_t)running->arch_info.regs[12]);
+#ifdef __aarch64__
+						iframe_stack& frames = running->arch_info.iframes;
+						int32 count = frames.index;
+						watch_printf("smp: thread %" B_PRId32 ": %" B_PRId32
+							" iframes\n", running->id, count);
+						for (int32 k = count - 1; k >= 0 && k >= count - 4
+								&& k < IFRAME_TRACE_DEPTH; k--) {
+							iframe* f = frames.frames[k];
+							if (f == NULL)
+								continue;
+							watch_printf("smp:  iframe %" B_PRId32 ": elr %#"
+								B_PRIx64 " spsr %#" B_PRIx64 " esr %#" B_PRIx64
+								" far %#" B_PRIx64 " sp %#" B_PRIx64 " lr %#"
+								B_PRIx64 " x0 %#" B_PRIx64 "\n", k, f->elr,
+								f->spsr, f->esr, f->far, f->sp, f->lr, f->x[0]);
+						}
+#endif
+						dump_stuck_stack(i, running);
+					}
+#ifdef __aarch64__
+					for (int32 j = 0; j < sNumCPUs; j++) {
+						Thread* other = gCPU[j].running_thread;
+						watch_printf("smp: CPU %" B_PRId32 " runs %" B_PRId32
+							" (%s), message %p\n", j,
+							other != NULL ? other->id : -1,
+							other != NULL ? other->name : "?",
+							atomic_pointer_get(&gCPU[j].cpu_msg));
+						arm64_dump_exception_records(j, &watch_printf);
+					}
+#endif
+					watch_dump_write(reports <= 3 ? reports - 1 : 3);
+				}
+				if (reports == 6 && !gCPU[i].disabled) {
+					dprintf("smp: taking CPU %" B_PRId32 " out of the "
+						"scheduler\n", i);
+					cpu_status state = disable_interrupts();
+					scheduler_set_cpu_enabled(i, false);
+					restore_interrupts(state);
+					dprintf("smp: CPU %" B_PRId32 " is out\n", i);
+				}
 			}
 			if (i != smp_get_current_cpu()) {
 				cpu_status state = disable_interrupts();
@@ -1444,6 +1615,7 @@ smp_start_ici_watch()
 			true);
 		unload_driver_settings(settings);
 	}
+	wanted = true;	// #334 diagnosis build
 	if (!wanted)
 		return;
 	dprintf("smp: ICI watch on\n");
