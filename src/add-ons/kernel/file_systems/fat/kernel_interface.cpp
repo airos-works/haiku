@@ -217,6 +217,10 @@ dosfs_mount(fs_volume* volume, const char* device, uint32 flags, const char* arg
 
 	// args is a command line option; dosfs doesn't use any so we can ignore it
 
+	// mount() can be called without a device, which FAT always needs
+	if (device == NULL)
+		return B_BAD_VALUE;
+
 	bool readOnly = (flags & B_MOUNT_READ_ONLY) != 0;
 	if ((flags & ~B_MOUNT_READ_ONLY) != 0) {
 		INFORM("unsupported mount flag(s) %" B_PRIx32 "\n", (flags & ~B_MOUNT_READ_ONLY));
@@ -2911,16 +2915,16 @@ dosfs_readdir(fs_volume* volume, fs_vnode* vnode, void* cookie, struct dirent* b
 
 			dirBuf->d_dev = volume->id;
 
-			// Is this direntry associated with a chain of previous winentries?
-			if (chkSum != winChksum(fatEntry->deName)) {
+			// Is this direntry associated with a chain of previous winentries? If so, use the long
+			// file name that was assembled from them, unless it can't be used (too long, or the
+			// chain is incomplete).
+			if (chkSum != winChksum(fatEntry->deName)
+				|| mbnambuf_flush(&longName, dirBuf) == NULL) {
 				// no, just read the short file name from this direntry
 				dos2unixfn(fatEntry->deName, reinterpret_cast<u_char*>(dirBuf->d_name),
 					fatEntry->deLowerCase, fatVolume);
 				dirBuf->d_reclen = GENERIC_DIRSIZ(dirBuf);
 				mbnambuf_init(&longName);
-			} else {
-				// yes, use the long file name that was assembled from the previous winentry/ies
-				mbnambuf_flush(&longName, dirBuf);
 			}
 			chkSum = -1;
 
@@ -3408,6 +3412,10 @@ fat_volume_init(vnode* devvp, mount* bsdVolume, const uint64_t fatFlags, const c
 		INFORM("number of clusters (%ld) exceeds FAT capacity (%" B_PRIu32 ") "
 			"(some clusters are inaccessible)\n", fatVolume->pm_maxcluster + 1, fatCapacity);
 		fatVolume->pm_maxcluster = fatCapacity - 1;
+	}
+	if (fatCapacity <= CLUST_FIRST || fatVolume->pm_maxcluster < CLUST_FIRST) {
+		INFORM("FAT too small\n");
+		RETURN_ERROR(B_BAD_VALUE);
 	}
 
 	// The root directory of a FAT32 volume is a cluster chain like any other, and where it

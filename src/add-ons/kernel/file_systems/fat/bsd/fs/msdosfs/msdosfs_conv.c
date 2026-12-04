@@ -1316,6 +1316,13 @@ char *
 mbnambuf_flush(struct mbnambuf *nbp, struct dirent *dp)
 {
 
+	// Haiku port: the chain of long name entries must have reached the first one (id 0), or the
+	// start of the buffer was never written.
+	if (nbp->nb_len == 0 || nbp->nb_last_id != 0) {
+		mbnambuf_init(nbp);
+		return NULL;
+	}
+
 	// Haiku port: modified to work with Haiku's struct dirent.
 	u_char *in, *out, *end;
 
