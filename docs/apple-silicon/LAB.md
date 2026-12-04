@@ -3558,7 +3558,7 @@ Debugger).
 ### Vulkan follow-ups (2026-12-05, branch `vk-followups`)
 
 airos-works/mesa `airos-25.3.6-asahi` 2af82c81 to 106bfdba,
-airos-works/wayland-server `vk-followups` 3a01ecf to 6a91e23, airos-ci
+airos-works/wayland-server `vk-followups` 3a01ecf to 032fdf0, airos-ci
 branch `m1-vk-followups` (the pins and vkcube's patch). Nothing in the
 Haiku tree changes but this page.
 
@@ -3582,7 +3582,10 @@ Haiku tree changes but this page.
   the new one in 0 of 400; without the disconnect 51 of 100 against 0 of
   800. A libbe change alone (BLooper dispatching nothing when it cannot
   lock itself) still gave 89 of 100: the window threads' path is the
-  server's (`WaylandEnv`), so libbe is unchanged.
+  server's (`WaylandEnv`), so libbe is unchanged. A request sent after
+  the freeze (a roundtrip from an exit handler) fails at once (EPIPE, -1
+  after 20 us) instead of waiting forever. `tools/apple-silicon/vulkan/wltest`
+  and `wlexitloop.sh` are the test.
 - **No processor copy into wl_shm** (#289): the server offers
   `haiku_shm_area_v1`, wl_shm pools over areas of the client's team; the
   WSI hands the buffer the GPU blits each frame into (honeykrisp's mapping
@@ -3609,7 +3612,8 @@ Haiku tree changes but this page.
 Not yet on the Mac (it was busy): everything above. Image:
 `/mnt/HaikuWork/m1imac/build-vk` (`UserBuildConfig` names
 `image-inputs-vk2/apple-agx`, airos-ci's `deps/build-gl.sh` staging of
-`m1-vk-followups`); the test client is `/data1/scratch/hkvk/wltest`.
+`m1-vk-followups`); the tests are built by `tools/apple-silicon/vulkan/build.sh` (in
+`/data1/scratch/hkvk/tests-out` for arm64).
 
 ### Not done, and how
 
