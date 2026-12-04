@@ -33,10 +33,16 @@
 	  shifted up), or
 	- B_YCbCr422 or B_RGB32, for MediaPlayer and the other Media Kit users.
 	The Media Kit has no colour space of more than eight bits a sample for
-	YCbCr, and the app_server none to show one: a ten bit picture asked for
-	in any but 'P010' is rounded to eight bits. A 4:2:2 picture (H.264 High
-	4:2:2) goes out as B_YCbCr422 as it is, as 4:2:0 with every other chroma
-	row in the others.
+	YCbCr, and the app_server none to show one: a ten or twelve bit picture
+	asked for in any but 'P010' is rounded to eight bits (twelve bits in
+	'P010' are P012: the sample's top bits are the same). A 4:2:2 picture
+	(H.264 High 4:2:2, HEVC 4:2:2) goes out as B_YCbCr422 as it is, as 4:2:0
+	with every other chroma row in the others; a 4:4:4 one (HEVC) with
+	every other chroma sample of a row (and every other row for 4:2:0).
+
+	Pictures of another size than the first (adaptive streaming, VP9's
+	reference scaling) are scaled to the negotiated size: the Media Kit
+	does not negotiate again (sunxi_cedar's frame_scale.c).
 
 	A negative time_to_decode in Decode()'s media_decode_info is, negated,
 	the time before which the caller will drop the pictures anyway (it is
@@ -62,6 +68,7 @@
 #include <vector>
 
 #include "AvdDecoder.h"
+#include "frame_scale.h"
 #include "h264_parse.h"
 #include "hevc_parse.h"
 
@@ -143,7 +150,9 @@ private:
 			status_t			_EngineFailed(void* buffer, int64* frameCount,
 									media_header* header,
 									media_decode_info* info);
-			uint32				_Stride() const;
+			uint32				_Stride() const { return _StrideFor(fWidth); }
+			uint32				_StrideFor(uint32 width) const;
+			void				_CopyPicture(uint8* target, uint32 stride);
 
 			const bool			fFallback;
 			AvdDecoder*		fDecoder;
@@ -162,6 +171,10 @@ private:
 			AvdDecoder::Picture fPicture;
 			uint32				fWidth;
 			uint32				fHeight;
+			// a picture of another size than negotiated, before it is
+			// scaled to that
+			std::vector<uint8>	fScaleBuffer;
+			bool				fSaidScaled;
 
 			// chunks kept until the first picture, for the software
 			// decoder, and those it has yet to get
@@ -218,6 +231,7 @@ AppleAvdDecoder::AppleAvdDecoder(bool fallback)
 	fHavePicture(false),
 	fWidth(0),
 	fHeight(0),
+	fSaidScaled(false),
 	fRecording(false),
 	fAheadQuit(false),
 	fAheadBusy(false),
@@ -381,11 +395,16 @@ AppleAvdDecoder::_EngineDecodes(BString& reason) const
 				const HevcSps& sps = state->sps[i];
 				if (!sps.valid)
 					continue;
-				if (sps.chromaFormatIdc != 1 || (sps.bitDepthLuma != 8
-						&& sps.bitDepthLuma != 10)
+				if (sps.chromaFormatIdc == 0 || sps.separateColourPlane
+					|| (sps.bitDepthLuma != 8 && sps.bitDepthLuma != 10
+						&& sps.bitDepthLuma != 12)
 					|| sps.bitDepthChroma != sps.bitDepthLuma) {
-					reason = "the decoder decodes HEVC Main and Main 10 (eight "
-						"and ten bit 4:2:0) only";
+					reason = "the decoder decodes HEVC of 8, 10 and 12 bits, "
+						"4:2:0, 4:2:2 and 4:4:4, only";
+					decodes = false;
+				} else if (sps.extensionTools) {
+					reason = "the decoder does not do the range extension's "
+						"coding tools";
 					decodes = false;
 				} else if ((uint32)sps.width > kMaxSize
 					|| (uint32)sps.height > kMaxSize || sps.width < 64
@@ -593,15 +612,44 @@ AppleAvdDecoder::Setup(media_format* format, const void* info,
 
 
 uint32
-AppleAvdDecoder::_Stride() const
+AppleAvdDecoder::_StrideFor(uint32 width) const
 {
 	if (fOutputSpace == B_YCbCr422)
-		return (fWidth * 2 + 3) & ~3u;
+		return (width * 2 + 3) & ~3u;
 	if (fOutputSpace == B_RGB32)
-		return fWidth * 4;
+		return width * 4;
 	if (fOutputSpace == kColorSpaceP010)
-		return (fWidth * 2 + 15) & ~15u;
-	return (fWidth + 15) & ~15u;
+		return (width * 2 + 15) & ~15u;
+	return (width + 15) & ~15u;
+}
+
+
+//!	fPicture in the output's colour space, at its own size.
+void
+AppleAvdDecoder::_CopyPicture(uint8* target, uint32 stride)
+{
+	if (fOutputSpace == kColorSpaceNV12 || fOutputSpace == kColorSpaceI420) {
+		fDecoder->CopyPlanes(fPicture, target, stride,
+			fOutputSpace != kColorSpaceI420);
+	} else if (fOutputSpace == kColorSpaceP010)
+		fDecoder->CopyPlanes16(fPicture, target, stride);
+	else
+		fDecoder->CopyPacked(fPicture, target, stride, fOutputSpace);
+}
+
+
+static frame_layout
+frame_layout_for(color_space space)
+{
+	if (space == kColorSpaceNV12)
+		return FRAME_NV12;
+	if (space == kColorSpaceI420)
+		return FRAME_I420;
+	if (space == kColorSpaceP010)
+		return FRAME_P010;
+	if (space == B_YCbCr422)
+		return FRAME_YUYV;
+	return FRAME_RGB32;
 }
 
 
@@ -914,27 +962,34 @@ AppleAvdDecoder::Decode(void* buffer, int64* frameCount,
 	}
 	fHavePicture = false;
 
-	if (fPicture.width != fWidth || fPicture.height != fHeight) {
-		// the stream changed its pictures; nothing here renegotiates
-		fDecoder->ReleasePicture(fPicture);
-		fprintf(stderr, "apple_avd: the pictures changed to %" B_PRIu32
-			"x%" B_PRIu32 "\n", fPicture.width, fPicture.height);
-		return B_MEDIA_BAD_FORMAT;
+	// A stream whose pictures change their size in the middle (adaptive
+	// streaming) goes on at the negotiated size: the Media Kit does not
+	// negotiate again. Such pictures are scaled to it.
+	bool scale = fPicture.width != fWidth || fPicture.height != fHeight;
+	if (scale && !fSaidScaled) {
+		fprintf(stderr, "apple_avd: the pictures changed to %" B_PRIu32 "x%"
+			B_PRIu32 "; scaled to %" B_PRIu32 "x%" B_PRIu32 "\n",
+			fPicture.width, fPicture.height, fWidth, fHeight);
+		fSaidScaled = true;
 	}
 
 	uint32 stride = _Stride();
 	bool skip = info != NULL && info->time_to_decode < 0
 		&& fPicture.pts < -info->time_to_decode;
 	_StartAhead();
-	if (!skip) {
-		if (fOutputSpace == kColorSpaceNV12
-			|| fOutputSpace == kColorSpaceI420) {
-			fDecoder->CopyPlanes(fPicture, (uint8*)buffer, stride,
-				fOutputSpace != kColorSpaceI420);
-		} else if (fOutputSpace == kColorSpaceP010)
-			fDecoder->CopyPlanes16(fPicture, (uint8*)buffer, stride);
-		else
-			fDecoder->CopyPacked(fPicture, (uint8*)buffer, stride, fOutputSpace);
+	if (!skip && !scale)
+		_CopyPicture((uint8*)buffer, stride);
+	else if (!skip) {
+		frame_layout layout = frame_layout_for(fOutputSpace);
+		uint32 pictureStride = _StrideFor(fPicture.width);
+		size_t bytes = frame_bytes(layout, fPicture.width, fPicture.height,
+			pictureStride);
+		if (fScaleBuffer.size() < bytes)
+			fScaleBuffer.resize(bytes);
+		_CopyPicture(fScaleBuffer.data(), pictureStride);
+		frame_scale(layout, fScaleBuffer.data(), fPicture.width,
+			fPicture.height, pictureStride, (uint8*)buffer, fWidth, fHeight,
+			stride);
 	}
 
 	memset(header, 0, sizeof(*header));

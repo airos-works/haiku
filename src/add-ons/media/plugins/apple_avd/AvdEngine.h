@@ -33,9 +33,12 @@ struct AvdFrame {
 	// the picture's geometry, for copying it out
 	uint32		referenceOffsets[4];	// of the parts of "reference"
 	uint32		stride;
-	uint32		bitDepth;	// 8, or 10: two bytes a sample (P010)
-	uint32		chromaFormat;	// 1 (4:2:0) or 2 (4:2:2: chroma rows as many
-								// as luma rows)
+	uint32		bitDepth;	// 8, or 10 and 12: two bytes a sample, the
+							// sample in the top bits (P010, P012)
+	uint32		chromaFormat;	// 1 (4:2:0), 2 (4:2:2: chroma rows as many
+								// as luma rows) or 3 (4:4:4: also a pair
+								// for every luma sample)
+	uint32		chromaStride;	// of the chroma's rows
 	size_t		lumaSize;	// where the chroma starts
 	uint32		cropLeft;
 	uint32		cropTop;
@@ -44,7 +47,8 @@ struct AvdFrame {
 
 	AvdFrame() : poc(0), pts(0), order(0), current(false), waiting(false),
 		ready(0), held(0), corrupt(false), intra(false), latency(0), stride(0),
-		bitDepth(8), chromaFormat(1), lumaSize(0), cropLeft(0), cropTop(0),
+		bitDepth(8), chromaFormat(1), chromaStride(0), lumaSize(0),
+		cropLeft(0), cropTop(0),
 		width(0), height(0)
 		{ referenceOffsets[0] = referenceOffsets[1] = referenceOffsets[2]
 			= referenceOffsets[3] = 0; }
@@ -126,7 +130,7 @@ public:
 			/*!	VP9 (AvdVp9.cpp): the stream's geometry, as for H.264; the
 				buffers between the frames go when it changes. */
 			status_t			ConfigureVp9(uint32 width, uint32 height,
-									uint32 bitDepth);
+									uint32 bitDepth, uint32 chromaFormat = 1);
 			/*!	Decodes a frame (\a data, \a size: all of it, headers
 				included). \a references: LAST, GOLDEN and ALTREF (not
 				for intra frames); \a previous: the frame decoded before
@@ -147,6 +151,8 @@ public:
 			uint32				CodedWidth() const { return fWidth; }
 			uint32				CodedHeight() const { return fHeight; }
 			uint32				Stride() const { return fStride; }
+			uint32				ChromaStride() const
+									{ return fChromaStride; }
 			uint32				BitDepth() const { return fBitDepth; }
 			uint32				ChromaFormat() const { return fChromaFormat; }
 			size_t				LumaSize() const { return fLumaSize; }
@@ -210,6 +216,7 @@ private:
 			uint32				fWidth;		// coded, luma samples
 			uint32				fHeight;
 			uint32				fChromaFormat;
+			uint32				fChromaStride;
 			uint32				fBitDepth;	// of the output and references
 			uint32				fStride;
 			size_t				fLumaSize;

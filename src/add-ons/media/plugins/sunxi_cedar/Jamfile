@@ -10,6 +10,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
 		Addon [ MultiArchDefaultGristFiles 00_sunxi_cedar ] :
 			bits.c
+			frame_scale.c
 			h264_parse.c
 			hevc_parse.c
 			vp9_parse.c

@@ -232,7 +232,9 @@ void
 Thread::UpdateCPUTime(bigtime_t time)
 {
 	bigtime_t elapsed = time - fLastCPUTime;
-	int64 expectedTicks = elapsed / fProfileResult->Interval();
+	// (by a counter's events no time is expected to bring so many)
+	int64 expectedTicks = gOptions.counter != 0
+		? 0 : elapsed / fProfileResult->Interval();
 	fLastCPUTime = time;
 
 	fProfileResult->AddExpectedTicks(expectedTicks);

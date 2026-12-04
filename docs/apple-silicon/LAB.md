@@ -3711,8 +3711,9 @@ window by hand. The tests are built by `tools/apple-silicon/vulkan/build.sh`.
    they signal) would not. Not started. The app_server's copy of the
    screen is written by the processor for Summit (a whole page about 4 ms
    on the helper thread); a back buffer of 16 KiB pages would let the GPU
-   write it. The program's unexplained kernel time while it waits
-   (0.8 ms a frame at the whole screen) was not looked at.
+   write it. The program's "unexplained kernel time while it waits"
+   (0.8 ms a frame at the whole screen) was the firmware heap's first fit
+   search, fixed on 2026-12-05 ("Where a frame's time went", below).
 3. **The GPU after a firmware crash** stays lost until the Mac restarts;
    starting Apple's firmware again without a reset was not tried (Linux
    does not either). Programs that were drawing go on without it, but
@@ -3728,8 +3729,9 @@ window by hand. The tests are built by `tools/apple-silicon/vulkan/build.sh`.
 5. **Vulkan windows** go into the screen by the GPU since the follow-ups
    (#289, above); a window the window system draws (covered by more than
    64 rectangles, moving, the screen blanker) is still drawn by app_server
-   from the blit's buffer, without the WSI's copy. The present's wait costs
-   kernel time (0.25 ms a frame). Buffers and sync objects
+   from the blit's buffer, without the WSI's copy. The present's 0.25 ms
+   of kernel time a frame was the heap's search (fixed 2026-12-05, below).
+   Buffers and sync objects
    cannot be shared between processes or APIs (no PRIME, no sync files):
    the extensions for it were hidden until #290 (below). x86_64's
    Wayland programs keep the exit race the arm64 libwayland fixed
@@ -3883,6 +3885,64 @@ is not ported); EGL's dma-buf images (the Haiku EGL platform has no
 EGLImage); timeline export/import of sync files by point (the kernel takes
 `DRM_SYNCOBJ_*_FLAGS_TIMELINE` with Linux' newer `point`, Mesa's header
 has none yet).
+
+### Where a frame's time went (2026-12-05)
+
+GLTeapot at 1024x768 showed about 1,150 frames/s on the Mac where 1,366
+had been seen on 2026-12-03 through the trial directory's Mesa. **Not a
+regression**: GLTeapot renders at the frame buffer's density
+(`BGL_DEVICE_PIXELS`, its commit 8feea94adb with libglvnd's
+`HAIKU_DIRECT_DEVICE_PIXELS`), so its 1024x768 view is a 2048x1536 frame,
+four times the pixels of the frame of 12-03 that the present's copy
+enlarged. `HAIKU_EGL_STATS` names the frame's size: "592x538" and
+"2048x1536" now, "296x269" and "1024x768" then. At the same frame size it
+is faster than on 12-03: a 512x384 view (a 1024x768 frame) 2,370 frames/s
+(12-03: 1,366, with the enlarging copy), and `glviewbench`, which renders
+at the view's size, as on 12-03 (1,276 frames/s at 1024x768 against
+1,307; 2,966 at 296x269 against 2,973). Neither Mesa 3a8c97b5 nor the
+app_server (0.00 ms a frame) changed anything.
+
+**Where the time went**: per thread times (`get_thread_info()` before and
+after 4 s) gave GLTeapot's drawing thread 0.16 ms of kernel time a frame
+at its own size (40 % of the thread), `strace` two submissions a frame of
+44 us (the render) and 78 us (the present's copy), and `profile -a -k`
+`agx::GpuHeap::Allocate()` as the kernel's one large item: the firmware
+structures of every command come from the driver's heaps, whose search
+was first fit, a bit at a time, from the first block's start. The
+firmware caches the "private" heap: what is freed there waits on a
+garbage list for the next cache flush (every 64 retired jobs with the GPU
+idle, every 1,024 freed objects otherwise). The busier the GPU, the more
+garbage and objects in flight lay before the first free unit, so every
+allocation walked over thousands of units in use: that was the
+"unexplained kernel time while waiting" (0.8 ms a frame at the whole
+screen, 0.25 ms in Vulkan's present, 0.6 to 0.75 ms in Summit's present).
+The heap now searches on from where the last object was cut (next fit:
+objects are freed in about the order they were made) and skips whole
+words of the bitmap (`GpuHeap::_FindFree()`, checked against a plain
+search on 2 million random bitmaps on the build host).
+
+| | before | after |
+| --- | --- | --- |
+| GLTeapot, its own size (592x538 frames) | 2,504 frames/s; thread 0.24 user + 0.16 kernel ms a frame | 3,530 frames/s; 0.24 + 0.024 ms |
+| GLTeapot, 1024x768 view (2048x1536 frames, GPU-bound) | 1,077 to 1,119 | 1,056 to 1,082 (fence wait 0.47 ms) |
+| `glviewbench` 296x269 / 1024x768 / whole screen: frames/s, ms of the program a frame | 2,966 / 1,276 / (12-03: 440, 1.05 ms); 0.24 / 0.40 | 4,888 / 1,384 / 470; 0.11 / 0.31 / 0.33 |
+| `vkswap` 1024x768 into the screen, FIFO: presenting thread a frame | 0.53 ms (follow-ups) | 0.28 ms |
+| `vkswap` mailbox 1024x768 | 665 frames/s, 0.49 ms | 773 frames/s, 0.18 ms |
+| Summit, WebGL Aquarium (500 fish): the present's dispatch | 0.6 to 0.75 ms (12-03) | 0.05 ms; 60.0 frames/s, p95 gap 17.4 ms |
+
+The rest of the difference between a waiting and a busy program is the
+clock, not the kernel: `pmcstat -t` of GLTeapot's thread counts the same
+1.46 million instructions and 0.74 million cycles a frame at both sizes,
+but at the larger size the thread waits half of each frame for the GPU,
+and the performance cluster then runs at about 1.6 GHz instead of 2.84
+(cpufreq follows the load), so the same cycles take longer. A test
+program that works 250 us and sleeps 500 us shows the same (0.67 GHz;
+3 to 11 us of kernel time a wait).
+
+Regressions after the change (lab tree `run/agx/perf/`): `agxgl tri`
+d1d71333 (0.40 ms a run, 0.45 before), `scene` 96777c2b, 44ed3450,
+6a5e173a; vkagx 82bf1ade, 0662c506, cb93876b, e19c020e; vksparse PASS;
+`vulkan_backend_test` 204 passed.
 
 ## The Neural Kit on the GPU (2026-12-04)
 
@@ -4384,9 +4444,9 @@ user land builds their words, no firmware (commit 5c55981fbf on
   space and the app_server shows none (B_RGBA64 and B_RGB48 exist, but no
   driver or view takes them). 4:2:2 goes out as B_YCbCr422 as it is, as
   4:2:0 (every other chroma row) in the others. A stream whose pictures
-  change their size in the middle ends there (B_MEDIA_BAD_FORMAT, as with
-  sunxi_cedar: nothing renegotiates); `avd_decode` decodes such streams
-  byte-exact.
+  change their size in the middle goes on at the negotiated size (since
+  2026-12-05, "Pictures that change their size" below); `avd_decode`
+  decodes such streams byte-exact at their own sizes.
 - **airTime 1.0.0-43** (airos-works/airTime a7a64d2, main): HEVC Main 10
   and VP9 (profiles 0 and 2) in its `00_apple_avd` entry.
 
@@ -4446,24 +4506,116 @@ and `vec10`, `run/avd/h264x/vec` and `conf`, clips `run/avd/clips` with
    apart; whether the pipe keeps anything of one client's picture (line
    buffers, reference caches) for the next is not known. Pictures of
    different clients interleave byte-exact in the soaks.
-2. **HEVC 4:2:2 and 4:4:4, twelve bits (RExt), VP9 profiles 1 and 3.** The
-   pipes are said to do them (the Asahi Linux driver's comments); the
-   parsers refuse RExt (hevc_parse) and VP9 4:4:4/4:2:2 (vp9_parse) and
-   the output and reference layouts of 4:4:4 are not known. About 2 days
-   with streams to test (x265 and libvpx make them), FFmpeg meanwhile.
-3. **Pictures that change their size in the middle of a Media Kit stream**
-   (adaptive streaming): the add-on ends the stream as sunxi_cedar's does;
-   scaling the new pictures to the negotiated size in the copy would keep
-   them playing (half a day).
+2. **HEVC 4:2:2 and 4:4:4, twelve bits**: done (2026-12-05, below); the
+   range extension's coding tools (transform skip extensions, implicit and
+   explicit RDPCM, cross-component prediction, chroma QP offset lists,
+   extended precision, persistent Rice adaptation, ...) are refused and
+   go to FFmpeg: their words are not known. **VP9 profiles 1 and 3, twelve
+   bits**: not decoded by the M1's pipe in any way tried (below).
+3. **Pictures that change their size in the middle of a Media Kit stream**:
+   done (2026-12-05, below).
 4. **Fields** (interlaced H.264, the Hi422FREXT conformance streams) are
    still FFmpeg's.
+
+### Pictures that change their size (2026-12-05)
+
+The Media Kit negotiates a decoder's output once; a stream whose pictures
+change their size later (adaptive streaming, VP9's reference scaling,
+joined clips) ended there in `00_apple_avd` and `00_sunxi_cedar`
+(B_MEDIA_BAD_FORMAT). Both add-ons now copy such a picture in the
+negotiated colour space at its own size and scale it to the negotiated
+size (`sunxi_cedar/frame_scale.c`, shared: bilinear, each channel on its
+own, chroma at its own resolution, for I420, NV12, P010, B_YCbCr422 and
+B_RGB32); the first such picture is reported once on stderr ("the
+pictures changed to 640x360; scaled to 1280x720"). sunxi_cedar's halved
+output (`fHalf`) scales from the whole picture; a ten bit picture where
+eight bit planes were negotiated (or the reverse) still ends the stream
+there, as its planes' layout follows the bit depth. Not tried on the
+Cubie: its add-on builds (arm64), and its path is the same code.
+
+Tested on the Mac (`avd_decode -m <space> -o out`, which now writes what
+the Media Kit hands out; streams `m1imac/run/avd/resize/make.sh`: segments
+of the bbb clip joined by FFmpeg's concat demuxer; the reference is
+FFmpeg's decode of each picture at its size put through the same
+`frame_scale.c` on the build host):
+
+| Stream | Sizes | Spaces | Result |
+| --- | --- | --- | --- |
+| H.264, Matroska | 40 at 1280x720, 40 at 640x360, 40 at 1920x1080 | NV12, I420 | 120 pictures, byte-exact |
+| HEVC, Matroska | the same | NV12, I420 | 120, byte-exact |
+| HEVC Main 10, Matroska | 30 at 1280x720, 30 at 960x540 | P010 | 60, byte-exact |
+| VP9, vp90-2-05-resize (WebM) | 352x288, 282x173 (odd), 352x288 | NV12, I420 | 10, byte-exact (before: 3 pictures, then "Bad media format") |
+| the H.264 stream | | B_RGB32, B_YCbCr422 | 120; PSNR against FFmpeg's bilinear scale per segment 42.5 / 33.9 / 40.1 dB (RGB: the 360-row segment is converted with BT.601, FFmpeg's with BT.709), 51.5 / 48.1 / 48.2 dB (4:2:2) |
+
+Streams that keep their size are copied as before (two H.264 and HEVC
+1080p clips byte-exact through the Media Kit; bbb1080 459 pictures/s).
+Scaling costs the copy into a buffer and a pass over it: 1280x720
+B_RGB32 at about 210 pictures/s on one core.
+
+### HEVC 4:2:2, 4:4:4 and twelve bits; VP9 profiles 1 and 3 (2026-12-05)
+
+The VP pipe decodes HEVC's range extension formats: 4:2:2 and 4:4:4 at 8,
+10 and 12 bits, as the Asahi Linux driver's comment says ("we can do up to
+4:4:4 12 bit"). What it takes:
+
+- **The header**: the chroma format and bit depth fields as for Main 10
+  (nothing else changes for the formats).
+- **4:4:4 output**: Cb and Cr in pairs, a pair for every luma sample (NV24,
+  P410, P412): the chroma's row length word twice the luma's (with the
+  luma's the pipe wrote half a row of pairs over the next; found on the Mac
+  by dumping its output, `AVD_DUMP_RAW`).
+- **Twelve bits**: two bytes a sample, the sample in the top twelve bits
+  (P012); the line buffers sized for twelve bits.
+- **The reference pictures**: the chroma's tile headers at the end of the
+  reference picture are counted by the chroma's own 16x16 tiles: twice as
+  many for 4:2:2, four times for 4:4:4. With 4:2:0's count, 4:2:2 at 1280x720
+  fitted by chance and 4:4:4's predicted pictures were wrong (the intra ones
+  right).
+- **The parser** (`hevc_parse`, shared with sunxi_cedar): the caller says
+  which formats its engine decodes (`HevcState.highProfiles`: Cedar none,
+  apple_avd 4:2:2, 4:4:4 and twelve bits); the VUI is read past to the SPS
+  and PPS extensions, and a stream that uses any coding tool of the range
+  extension or SCC is refused (the multilayer, 3D and reserved extension
+  bits are ignored, as decoders have to: HEVC Main's PS_B_VIDYO_3 has
+  some). Four bits of the M1's pipe that would switch those tools on are
+  not known; most of the RExt conformance streams use them.
+- **The Media Kit add-on** takes these streams: P010 (twelve bits as P012),
+  NV12, I420, B_YCbCr422 and B_RGB32 (4:4:4 as 4:2:2 or 4:2:0 by every
+  other chroma sample and row).
+
+Results on the Mac (`m1imac/run/avd/rext/`: `make.sh`, `runall-rext.sh`,
+`regress-avd.sh`; the RExt conformance streams from the ITU's
+`draft_conformance/RExt`, references FFmpeg 6.1's framemd5 in the matching
+format):
+
+| Streams | Result |
+| --- | --- |
+| x265 1280x720 4:2:2 8/10/12 bit, 4:4:4 8/10/12 bit, 4:2:0 12 bit; 1920x1080 4:4:4 10 bit and 4:2:2 12 bit; 3840x2160 4:2:2 10 bit; 1000x562 4:4:4 | 11 of 11 byte-exact (NV16, P210, P212, NV24, P410, P412, P012) |
+| RExt conformance (49) | 5 byte-exact (ADJUST_IPRED_ANGLE_A 4:2:2 10 bit, GENERAL_8b/10b/12b_420, IPCM_A 4:2:2); 34 refused for their coding tools; 10 without a reference (4:0:0, 16 bit, FFmpeg cannot) |
+| Media Kit (`avd_decode -m`) | 4:2:2 10 bit, 4:4:4 8 bit, 4:2:0 12 bit on "Apple M1 hardware HEVC decoder" in all five spaces; P010 of 12 bit equal to FFmpeg's P012, luma and the chosen chroma samples equal to FFmpeg's |
+
+Regressions (the same image's avd_decode): H.264 113 pass, 0 fail, 2
+unsupported; HEVC Main 161 of 163 (SAODBLK_A/B as before); Main 10 16 of
+16 plus the two clips (600 and 300 pictures); VP9 242 of 242 profile 0
+vectors and vp92-2-20-10bit-yuv420 (61 refused, as before), the 2160p
+VP9 and 1080p profile 2 clips; H.264 High 10 / 4:2:2 9 of 9 and 12 of 12.
+
+**VP9 profiles 1 and 3** (4:2:2, 4:4:0, 4:4:4) **and twelve bits**: the
+first picture times out in the pipe whatever the header says: the chroma
+format field of the frame (2 or 3), the Asahi Linux driver's word (format
+1, the profile in bits 19-23), both, and with line buffers twice the size
+(`AVD_VP9_HIGH=7` and `AVD_VP9_VARIANT` 32, 64, 128 in avd_decode; libvpx's
+vp91-2-04-yuv422/444, vp93-2-20-10bit-yuv422 and our 1280x720 4:2:2/4:4:4/
+4:4:0 and 12 bit streams). The pipe writes nothing of the picture. Apple's
+own decoder on the M1 is not known to do them either; they stay refused
+(FFmpeg decodes them).
 
 ## CPU performance counters (2026-12-05)
 
 Cycle and instruction counts per thread, per team and per CPU from the
 M1's own performance monitor (commit 7968581779 on `apple-hwtest`), and
-the `pmcstat` tool. Sampling for `profile` (overflow interrupts) is the
-next step, not done.
+the `pmcstat` tool. Sampling for `profile` by the counters' overflow
+interrupts since the same day (below).
 
 The M1's PMU is Apple's own, not ARM's PMUv3: ten counters per core,
 `PMC0_EL1` (cycles) and `PMC1_EL1` (instructions retired) fixed,
@@ -4531,23 +4683,78 @@ line in the syslog (the Mac's says "cpu counters: Apple PMU"), and
 `pmcstat -i` says the processors have no performance counters the kernel
 knows.
 
-### Sampling for `profile`: not done, the plan
+### Sampling for `profile` by cycles or instructions (2026-12-05)
 
-1. Overflow interrupts: `PMCR0` FIQ mode and the PMI enable bits of
-   PMC0/PMC1, the AIC code passing a counter overflow (`PMCR0` bit 11) to
-   the backend instead of turning it off, the counter preset to
-   2^47 - N; at the FIQ a sample of the interrupted PC (and a frame
-   pointer stack walk) into a per-CPU buffer without locks (FIQs come
-   inside spinlocks), drained into the debugger's profiling buffer
-   (`user_debug` profiling, today filled by the profiling timer) so that
-   `profile -e cycles|instructions` works unchanged otherwise. About a
-   week, mostly the debugger side and the FIQ safety; try under m1n1's
-   hypervisor first (a wedged core shows no console natively).
-2. Events for PMC2-9 (cache misses, branch mispredictions): the event
-   numbers are in the Linux driver's table (GPL: facts only). 2-3 days
-   with a test for each.
-3. Another backend (x86's architectural events) makes the interface and
-   `pmcstat` work on the PCs too: about a week.
+`profile -e cycles|instructions [-p period] command` samples a program
+every `period` (default 1,000,000, at least 100,000) processor cycles or
+instructions retired of each of its threads, instead of every timer tick;
+the output counts in those events ("tick interval: 1000000 cycles", "hits
+in cycles"). Not with `-a` (the system profiler keeps its timer).
+
+- **The overflow interrupt** (m1n1's MIT register facts): a counter set to
+  2^47 - n counts n events until its bit 47 is set; with its PMI bit
+  (`PMCR0` bit 12 + counter) and `PMCR0`'s interrupt mode 4 (FIQ) that sets
+  `PMCR0.IACT` and raises an FIQ, `PMSR` bit n says which counter. Seen
+  with `pmcstat -T preset spin [counter]` (a lab test of the syscall
+  subsystem, pinned to one CPU): preset 2^47 - 100,000 and a spin of
+  10^6 cycles gave one interrupt, the counter at 2^47 + 626 afterwards
+  (it counts on), PMSR 0x1; a preset with bit 47 set interrupts at once.
+- **The kernel**: the AIC's FIQ handler asks the Apple backend
+  (`arm64_apple_cpu_counters_fiq()`) after the IPI and the timer; the
+  backend's `sample_arm`/`sample_disarm` hooks (`cpu_counters.h`) arm the
+  cycle (PMC0) or instruction (PMC1) counter of the CPU a profiled thread
+  runs on when it is scheduled, and disarm it, keeping what is left of
+  the period, when it leaves (`user_debug_thread_scheduled/unscheduled`,
+  as the profiling timer). At the interrupt `user_debug_counter_overflow()`
+  takes the sample as the timer's `profiling_event()` does and arms the
+  counter again. A full buffer is flushed on the way out of the interrupt
+  only when user code was interrupted (the backend reads the FIQ's
+  frame): a first version flushed from the kernel too, as the timer path
+  does on arm64 (`arch_debug_get_interrupt_pc()` is NULL there), and a
+  `profile -k` of a program in system calls left its thread stopped
+  holding something `ps` needed (the Mac had to be restarted). From the
+  kernel the flush waits for the end of the system call.
+- **Counting goes on**: a counter preset for sampling no longer counts
+  from where it was, so the backend's `read()` gives running counts (what
+  was counted before it was set plus what it counted since); `pmcstat`
+  counts the same while the profiler samples (below). FIQs are masked
+  with interrupts (DAIF.F with I), so no sample is taken inside a spin
+  lock; an overflow interrupt that keeps coming while the counter is not
+  due (1,000 in a row) switches sampling off for good, with a syslog line.
+- **ABI**: `debug_nub_start_profiler` gained `counter` and
+  `counter_period` at its end (`<debugger.h>`); a message that ends before
+  them (older senders) asks for the timer. `cpu_counters_info` gained
+  `sampling` and `overflows` (`pmcstat -i`: "sampling for the profiler
+  (profile -e): n samples so far"); the kernel takes the smaller
+  structure of older callers.
+- **Elsewhere**: no backend can sample, `profile -e` gets "Operation not
+  supported"; nothing is armed, and the AIC code is the Apple machines'
+  only. In the arm64 QEMU (`virt`, Cortex-A72) the image says "no
+  performance counters the kernel knows" and `profile -e cycles` fails
+  so, as expected. x86_64 builds (kernel, `profile`, `pmcstat`).
+
+Results on the M1 iMac (`m1imac/run/pmu/pmc_profile.c`: equal time in a
+two-instructions-a-cycle loop and in a pointer chase through 64 MiB):
+
+| Run | Result |
+| --- | --- |
+| `profile ./pmc_profile split 2` (timer, before and after) | 1,001 / 992 ticks of 1 ms: spin_fast 50.1 %, chase_slow 49.7 % |
+| `profile -e cycles` | 5,924 ticks of 10^6 cycles (5.92 * 10^9, 2.96 GHz over 2 s): spin_fast 50.1 %, chase_slow 49.7 % |
+| `profile -e instructions` | 6,157 ticks of 10^6 instructions: spin_fast 96.3 %, chase_slow 3.7 %; with the main thread 6.75 * 10^9, `pmcstat` of the same run 6.80 * 10^9 |
+| `pmcstat profile -e cycles -p 200000 ...` | `pmcstat` 6.50 * 10^9 cycles with the sampling as without it (6.51) |
+| `pmcstat -s 2` while eight threads are sampled every 100,000 cycles | the efficiency cores 2.03 GHz, the performance cores 2.91-2.99 GHz, IPC 1.02-1.05: the running counts right |
+| eight threads, period 100,000 | about 400,000 samples in 2 s, none dropped |
+| 20 runs of eight threads killed mid-way (`kill -9` of the program or of `profile`) | 6.0 million samples; afterwards no interrupt (the count still 5 s later), no "do not stop" line, nothing left running |
+| `profile -k -e cycles ./pmc_loop syscalls` (the case that hung the first version) | finished: 72.6 % `do_sync_handler` (the system call's exception entry), 25.2 % `_get_thread_info` |
+| `profile -e cycles` of GLTeapot (a GUI program drawing on the GPU, `-S`) | 21,544 ticks: `__tls_get_addr` 30.3 %, `GLObject::Draw` 30.0 %, `_glapi_get_current` 7.7 % (libglvnd's dispatch looks its thread-local state up through `__tls_get_addr` at every GL call: airos-works/haiku#336) |
+
+Not done: the system-wide mode (`profile -a -e`, the system profiler's
+per-CPU timers), events of PMC2-9 (cache misses, branch mispredictions:
+the event numbers are facts of the Linux driver's table, 2-3 days with a
+test each), another backend (x86's architectural counters, about a week),
+and the arm64 timer path's flush from the kernel (it can stop a thread in
+a system call the same way: the same "user code" test would do there, but
+it changes every arm64 machine: airos-works/haiku#335, with the lost last samples of a main thread that spins).
 
 ## The NVRAM, read only (2026-12-05)
 

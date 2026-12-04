@@ -156,6 +156,100 @@ hevc_init(HevcState *st)
 }
 
 
+/* E.2.3 */
+static void
+skip_sub_layer_hrd(BitReader *br, int cpbCount, int subPicParams)
+{
+	for (int i = 0; i < cpbCount; i++) {
+		br_ue(br);
+		br_ue(br);
+		if (subPicParams) {
+			br_ue(br);
+			br_ue(br);
+		}
+		br_skip(br, 1);
+	}
+}
+
+
+/* E.2.2, with commonInfPresentFlag 1 */
+static void
+skip_hrd_parameters(BitReader *br, int maxSubLayersMinus1)
+{
+	int nal = br_flag(br);
+	int vcl = br_flag(br);
+	int subPicParams = 0;
+	if (nal || vcl) {
+		subPicParams = br_flag(br);
+		if (subPicParams)
+			br_skip(br, 8 + 5 + 1 + 5);
+		br_skip(br, 4 + 4);
+		if (subPicParams)
+			br_skip(br, 4);
+		br_skip(br, 5 + 5 + 5);
+	}
+	for (int i = 0; i <= maxSubLayersMinus1 && !br->overrun; i++) {
+		int fixedWithinCvs = 1;
+		if (!br_flag(br))		/* fixed_pic_rate_general_flag */
+			fixedWithinCvs = br_flag(br);
+		int lowDelay = 0;
+		if (fixedWithinCvs)
+			br_ue(br);			/* elemental_duration_in_tc_minus1 */
+		else
+			lowDelay = br_flag(br);
+		int cpbCount = 1;
+		if (!lowDelay)
+			cpbCount = (int)br_ue(br) + 1;
+		if (cpbCount > 32)
+			return;
+		if (nal)
+			skip_sub_layer_hrd(br, cpbCount, subPicParams);
+		if (vcl)
+			skip_sub_layer_hrd(br, cpbCount, subPicParams);
+	}
+}
+
+
+/* E.2.1: read past, nothing in it is needed */
+static void
+skip_vui_parameters(BitReader *br, int maxSubLayersMinus1)
+{
+	if (br_flag(br)) {			/* aspect_ratio_info_present_flag */
+		if (br_u(br, 8) == 255)
+			br_skip(br, 32);
+	}
+	if (br_flag(br))			/* overscan_info_present_flag */
+		br_skip(br, 1);
+	if (br_flag(br)) {			/* video_signal_type_present_flag */
+		br_skip(br, 4);
+		if (br_flag(br))
+			br_skip(br, 24);
+	}
+	if (br_flag(br)) {			/* chroma_loc_info_present_flag */
+		br_ue(br);
+		br_ue(br);
+	}
+	br_skip(br, 3);				/* neutral chroma, field_seq, frame_field */
+	if (br_flag(br)) {			/* default_display_window_flag */
+		for (int i = 0; i < 4; i++)
+			br_ue(br);
+	}
+	if (br_flag(br)) {			/* vui_timing_info_present_flag */
+		br_skip(br, 32);
+		br_skip(br, 32);
+		if (br_flag(br))
+			br_ue(br);
+		if (br_flag(br))
+			skip_hrd_parameters(br, maxSubLayersMinus1);
+	}
+	if (br_flag(br)) {			/* bitstream_restriction_flag */
+		br_skip(br, 3);
+		for (int i = 0; i < 5; i++)
+			br_ue(br);
+	}
+}
+
+
 /* 7.3.7 and 7.4.8. idx == sps->numShortTermRps means "in a slice header". */
 static int
 parse_st_rps(BitReader *br, const HevcSps *sps, int idx, HevcStRps *out,
@@ -326,9 +420,24 @@ hevc_parse_sps(HevcState *st, BitReader *br, char *err)
 	}
 	sps.temporalMvp = br_flag(br);
 	sps.strongIntraSmoothing = br_flag(br);
-	/* VUI and extensions are not needed */
 	if (br->overrun)
 		ERR(-1, "SPS truncated");
+	/* The VUI is read past for the extensions after it: a stream that uses
+	   the range extension's coding tools (or another extension) is
+	   refused. A VUI cut short (some encoders' are) leaves them unknown:
+	   none, as before this was read. */
+	if (br_flag(br))
+		skip_vui_parameters(br, maxSubLayersMinus1);
+	if (!br->overrun && br_flag(br)) {	/* sps_extension_present_flag */
+		int range = br_flag(br);
+		/* multilayer, 3D, SCC, 4 bits: only SCC changes how a picture of
+		   this layer decodes (the rest is ignored, F.7.4.3.2.1, and the
+		   4 bits' data is to be, 7.4.3.2.1: PS_B_VIDYO_3 has some) */
+		int scc = (br_u(br, 7) >> 4) & 1;
+		int tools = range ? (int)br_u(br, 9) : 0;
+		if (!br->overrun)
+			sps.extensionTools = tools != 0 || scc;
+	}
 
 	sps.ctbLog2 = sps.log2MinCbSize + sps.log2DiffMaxMinCbSize;
 	sps.ctbSize = 1 << sps.ctbLog2;
@@ -410,6 +519,27 @@ hevc_parse_pps(HevcState *st, BitReader *br, char *err)
 	pps.sliceHeaderExtensionPresent = br_flag(br);
 	if (br->overrun)
 		ERR(-1, "PPS truncated");
+	/* 7.3.2.3.2: only a range extension of nothing but its defaults
+	   leaves the decoding as it is */
+	if (br_flag(br)) {				/* pps_extension_present_flag */
+		int range = br_flag(br);
+		int scc = (br_u(br, 7) >> 4) & 1;	/* as the SPS' */
+		int tools = 0;
+		if (range) {
+			if (pps.transformSkip)
+				tools |= br_ue(br) != 0;	/* log2_max_transform_skip_... */
+			tools |= br_flag(br);		/* cross_component_prediction */
+			tools |= br_flag(br);		/* chroma_qp_offset_list */
+			/* (the list's syntax comes only with that flag, which is
+			   refused: the rest is not read then) */
+			if (!tools) {
+				tools |= br_ue(br) != 0;	/* log2_sao_offset_scale_luma */
+				tools |= br_ue(br) != 0;	/* .._chroma */
+			}
+		}
+		if (!br->overrun)
+			pps.extensionTools = tools != 0 || scc;
+	}
 	pps.valid = 1;
 	st->pps[id] = pps;
 	return 0;
@@ -483,10 +613,17 @@ hevc_parse_slice(HevcState *st, BitReader *br, const Rbsp *rbsp, HevcSlice *sh,
 	const HevcSps *sps = &st->sps[pps->spsId];
 	if (!sps->valid)
 		ERR(-1, "missing SPS %d", pps->spsId);
-	if (sps->chromaFormatIdc != 1 || sps->separateColourPlane)
-		ERR(-2, "only 4:2:0");
-	if (sps->bitDepthLuma > 10 || sps->bitDepthLuma != sps->bitDepthChroma)
+	if (sps->separateColourPlane || sps->chromaFormatIdc == 0
+		|| (sps->chromaFormatIdc == 2
+			&& (st->highProfiles & HEVC_HIGH_422) == 0)
+		|| (sps->chromaFormatIdc == 3
+			&& (st->highProfiles & HEVC_HIGH_444) == 0))
+		ERR(-2, "chroma format %d", sps->chromaFormatIdc);
+	if (sps->bitDepthLuma > ((st->highProfiles & HEVC_HIGH_12_BITS) ? 12 : 10)
+		|| sps->bitDepthLuma != sps->bitDepthChroma)
 		ERR(-2, "bit depth %d/%d", sps->bitDepthLuma, sps->bitDepthChroma);
+	if (sps->extensionTools || pps->extensionTools)
+		ERR(-2, "coding tools of the range extension (or another)");
 
 	if (!sh->firstSliceSegmentInPic) {
 		if (pps->dependentSliceSegmentsEnabled)

@@ -22,6 +22,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			AvdPlugin.cpp
 			AvdVp9.cpp
 			bits.c
+			frame_scale.c
 			h264_parse.c
 			hevc_parse.c
 			vp9_parse.c

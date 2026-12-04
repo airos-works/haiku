@@ -88,6 +88,7 @@ AvdEngine::AvdEngine(AvdDevice& device)
 	fWidth(0),
 	fHeight(0),
 	fChromaFormat(1),
+	fChromaStride(0),
 	fBitDepth(8),
 	fStride(0),
 	fLumaSize(0),
@@ -170,8 +171,13 @@ AvdEngine::_ConfigureOutput(uint32 width, uint32 height, uint32 chromaFormat,
 	// the output: NV12 (P010), rows of a multiple of 64 bytes; the chroma
 	// from a multiple of 16 rows on (H.264 pictures are that already)
 	fStride = (uint32)round_up(width * sampleSize, 64);
+	// 4:4:4: a Cb Cr pair for every luma sample, rows twice as long (the
+	// pipe's chroma row word says so: seen on the M1)
+	fChromaStride = fChromaFormat == 3 ? fStride * 2 : fStride;
 	fLumaSize = (size_t)fStride * round_up(height, 16);
-	size_t chromaSize = fChromaFormat == 2 ? fLumaSize : fLumaSize / 2;
+	// (4:4:4: twice the luma, Cb and Cr in pairs)
+	size_t chromaSize = fChromaFormat == 3 ? fLumaSize * 2
+		: fChromaFormat == 2 ? fLumaSize : fLumaSize / 2;
 	fPictureSize = fLumaSize + chromaSize;
 
 	// the reference picture: four parts (avid/decoder.py, calc_rvra());
@@ -182,7 +188,8 @@ AvdEngine::_ConfigureOutput(uint32 width, uint32 height, uint32 chromaFormat,
 	size_t hs = round_up(height, 32);
 	size_t size0 = (ws * hs + ws * hs / 4) * sampleSize;
 	size_t size2 = fChromaFormat == 0 ? 0
-		: fChromaFormat == 1 ? size0 / 2 : size0;
+		: fChromaFormat == 1 ? size0 / 2 : fChromaFormat == 2 ? size0
+		: size0 * 2;
 	size_t size1 = (size_t)next_power_of_two(width)
 		* next_power_of_two(height) / 32;
 	if (size1 < 0x100)
@@ -195,8 +202,13 @@ AvdEngine::_ConfigureOutput(uint32 width, uint32 height, uint32 chromaFormat,
 	// wrong in P and B pictures; HEVC AMP_A_Samsung, TUSIZE_A_Samsung).
 	size_t extra = width >= 3800 ? 9 : width >= 1800 ? 3
 		: width >= 1000 ? 2 : 1;
-	size_t chromaTiles = (size_t)next_power_of_two((width + 31) / 32)
-		* next_power_of_two((height + 31) / 32) * 8;
+	// (4:2:2: twice as many chroma tiles, as many rows of them as of the
+	// luma's 16x16 blocks; 4:4:4: four times)
+	uint32 tileWidth = fChromaFormat == 3 ? 16 : 32;
+	uint32 tileHeight = fChromaFormat >= 2 ? 16 : 32;
+	size_t chromaTiles = (size_t)next_power_of_two(
+			(width + tileWidth - 1) / tileWidth)
+		* next_power_of_two((height + tileHeight - 1) / tileHeight) * 8;
 	size_t tail = extra * 0x4000;
 	if (tail < chromaTiles)
 		tail = round_up(chromaTiles, 0x4000);
@@ -415,7 +427,7 @@ AvdEngine::BeginH264Picture(const H264State& state, const H264Slice& slice,
 	_Push(current.picture.device >> 8);
 	_Push(fStride >> 4);
 	_Push((uint32)((current.picture.device + fLumaSize) >> 8));
-	_Push(fStride >> 4);
+	_Push(fChromaStride >> 4);
 	_Push(0);
 	_Push(((h - 1) & 0xffff) << 16 | ((w - 1) & 0xffff));
 

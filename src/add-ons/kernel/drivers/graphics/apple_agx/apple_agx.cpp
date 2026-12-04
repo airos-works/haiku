@@ -258,6 +258,8 @@ GpuHeap::GpuHeap()
 	fGranule(0x80),
 	fDeferFree(false),
 	fBlockCount(0),
+	fCursorBlock(0),
+	fCursorUnit(0),
 	fGarbage(NULL),
 	fGarbageCount(0),
 	fGarbageCapacity(0),
@@ -303,6 +305,7 @@ GpuHeap::ReleaseAll()
 		free(fBlocks[i].bitmap);
 	}
 	fBlockCount = 0;
+	fCursorBlock = fCursorUnit = 0;
 	fUsed = fMapped = 0;
 	fObjects = 0;
 	fGarbageCount = 0;
@@ -373,39 +376,92 @@ GpuHeap::Allocate(size_t size, void** _address, uint64* _gpuAddress,
 	uint32 count = (size + fGranule - 1) / fGranule;
 	uint32 step = alignment / fGranule;
 
+	// Next fit: the search goes on where the last object was cut. Objects
+	// are mostly freed in the order they were made (jobs retire in order,
+	// the garbage goes all at once), so what lies just after the last one
+	// is usually free, and the objects in use and the garbage before it
+	// are not walked through again at every allocation (first fit spent
+	// some 40 us of every submission there with a full garbage list).
 	for (int pass = 0; pass < 2; pass++) {
-		for (uint32 b = 0; b < fBlockCount; b++) {
+		if (fCursorBlock >= fBlockCount) {
+			fCursorBlock = 0;
+			fCursorUnit = 0;
+		}
+		// the cursor's block from the cursor on, the other blocks, then
+		// runs that start before the cursor in its block
+		for (uint32 i = 0; fBlockCount > 0 && i <= fBlockCount; i++) {
+			uint32 b = (fCursorBlock + i) % fBlockCount;
 			Block& block = fBlocks[b];
-			// blocks are aligned to the page, units to the granule
-			for (uint32 unit = 0; unit + count <= block.units;
-					unit += step) {
-				uint32 run = 0;
-				while (run < count && (block.bitmap[(unit + run) / 32]
-						& (1u << ((unit + run) % 32))) == 0)
-					run++;
-				if (run < count) {
-					// skip past the unit in use
-					unit = ROUNDDOWN(unit + run, step);
-					continue;
-				}
-				for (uint32 i = unit; i < unit + count; i++)
-					block.bitmap[i / 32] |= 1u << (i % 32);
-				uint8* address = block.address + (size_t)unit * fGranule;
-				memset(address, 0, (size_t)count * fGranule);
-				*_address = address;
-				*_gpuAddress = block.gpu_address + (size_t)unit * fGranule;
-				fUsed += (size_t)count * fGranule;
-				fObjects++;
-				return B_OK;
-			}
+			uint32 from = 0, to = block.units;
+			if (i == 0)
+				from = fCursorUnit;
+			else if (i == fBlockCount)
+				to = fCursorUnit;
+			uint32 unit;
+			if (!_FindFree(block, from, to, count, step, unit))
+				continue;
+			for (uint32 j = unit; j < unit + count; j++)
+				block.bitmap[j / 32] |= 1u << (j % 32);
+			uint8* address = block.address + (size_t)unit * fGranule;
+			memset(address, 0, (size_t)count * fGranule);
+			*_address = address;
+			*_gpuAddress = block.gpu_address + (size_t)unit * fGranule;
+			fUsed += (size_t)count * fGranule;
+			fObjects++;
+			fCursorBlock = b;
+			fCursorUnit = unit + count;
+			return B_OK;
 		}
 		if (pass == 0) {
 			status_t status = _AddBlock(size);
 			if (status != B_OK)
 				return status;
+			// the new block first
+			fCursorBlock = fBlockCount - 1;
+			fCursorUnit = 0;
 		}
 	}
 	return B_NO_MEMORY;
+}
+
+
+/*!	The first run of \a count free units of the block that starts in
+	[\a from, \a to) at a multiple of \a step (it may end past \a to).
+	Whole words in use are skipped at once, whole free words taken at once.
+*/
+bool
+GpuHeap::_FindFree(const Block& block, uint32 from, uint32 to, uint32 count,
+	uint32 step, uint32& _unit)
+{
+	uint32 unit = ROUNDUP(from, step);
+	while (unit < to && unit + count <= block.units) {
+		uint32 bit = unit % 32;
+		uint32 word = block.bitmap[unit / 32] >> bit;
+		if (word == (0xffffffffu >> bit)) {
+			// the rest of this word is in use
+			unit = ROUNDUP(unit - bit + 32, step);
+			continue;
+		}
+		uint32 run = 0;
+		while (run < count) {
+			uint32 at = unit + run;
+			if (at % 32 == 0 && count - run >= 32
+				&& block.bitmap[at / 32] == 0) {
+				run += 32;
+				continue;
+			}
+			if ((block.bitmap[at / 32] & (1u << (at % 32))) != 0)
+				break;
+			run++;
+		}
+		if (run >= count) {
+			_unit = unit;
+			return true;
+		}
+		// the next aligned unit past the one in use
+		unit = ROUNDDOWN(unit + run, step) + step;
+	}
+	return false;
 }
 
 

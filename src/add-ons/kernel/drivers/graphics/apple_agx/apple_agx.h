@@ -127,6 +127,9 @@ private:
 	static	const uint32		kMaxBlocks = 32;
 
 			status_t			_AddBlock(size_t size);
+			bool				_FindFree(const Block& block, uint32 from,
+									uint32 to, uint32 count, uint32 step,
+									uint32& _unit);
 			void				_Release(uint64 gpuAddress, size_t size);
 
 			const char*			fName;
@@ -139,6 +142,8 @@ private:
 			bool				fDeferFree;
 			Block				fBlocks[kMaxBlocks];
 			uint32				fBlockCount;
+			uint32				fCursorBlock;	// next fit: where the
+			uint32				fCursorUnit;	// last object ended
 			Garbage*			fGarbage;
 			uint32				fGarbageCount;
 			uint32				fGarbageCapacity;
