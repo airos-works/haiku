@@ -16,6 +16,7 @@
 #include <new>
 
 #include <ByteOrder.h>
+#include <DataIO.h>
 #include <Message.h>
 
 #include <FdIO.h>
@@ -250,7 +251,11 @@ RepositoryReaderImpl::Init(BPositionIO* file, bool keepFile)
 
 	// unarchive repository info
 	BMessage repositoryInfoArchive;
-	error = repositoryInfoArchive.Unflatten((char*)repositoryInfoSection.data);
+	BMemoryIO repositoryInfoStream(repositoryInfoSection.data,
+		repositoryInfoSection.uncompressedLength);
+	error = repositoryInfoSection.uncompressedLength < sizeof(uint32)
+		? B_BAD_DATA
+		: repositoryInfoArchive.Unflatten(&repositoryInfoStream);
 	if (error != B_OK) {
 		ErrorOutput()->PrintError(
 			"Error: Unable to unflatten repository info archive!\n");
