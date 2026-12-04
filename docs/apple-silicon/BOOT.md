@@ -69,9 +69,14 @@ The loader prefers the disk it came from, finds the BFS partition and loads
 the kernel and `apple_nvme` from it. `sudo grub2-reboot airos` in Fedora picks
 the entry for the next start only.
 
-The driver writes only if its settings on the boot volume say so
-(`home/config/settings/kernel/drivers/apple_nvme`): `writable true`, and in
-the lab `write_first_block` / `write_last_block` with the partition's blocks.
+Without driver settings (`home/config/settings/kernel/drivers/apple_nvme`
+on the boot volume) the driver writes only air/OS's own partitions: it reads
+the partition table at start and allows the partitions of the BFS type,
+named `airOS` or holding a BFS file system, never one of Apple's types or an
+EFI system partition, and nothing at all when the table is not one to
+believe (`gpt_policy.h`). `writable false` keeps the disk read-only;
+`writable true` writes anywhere, or in the lab only from `write_first_block`
+to `write_last_block`, the partition's blocks.
 
 ## What the kernel finds, and does about it
 

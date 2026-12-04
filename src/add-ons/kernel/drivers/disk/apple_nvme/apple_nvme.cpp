@@ -45,9 +45,16 @@
 	(the controller idles as well by itself), which is not worth a risk to
 	a disk that also holds macOS.
 
-	The device is read-only unless the driver settings file "apple_nvme" has
-	"writable true": this disk holds macOS and the machine's recovery system.
-	"write_first_block" and "write_last_block" restrict writing to a range.
+	This disk holds macOS and the machine's recovery system. What may be
+	written is decided once, at the start, by the driver settings file
+	"apple_nvme":
+	- no "writable" at all (the default): the partitions that are air/OS's
+	  own by the disk's GUID partition table, of the BFS type or named
+	  "airOS" (gpt_policy.h); nothing else, not the table itself, and nothing
+	  at all if the table is not one to believe;
+	- "writable false": nothing;
+	- "writable true": the whole disk, or only the blocks from
+	  "write_first_block" to "write_last_block" (a lab names its partition).
 
 	TRIM (B_TRIM_DEVICE) is the NVMe Dataset Management command with the
 	"deallocate" attribute, as nvme_disk sends it: only where the controller
@@ -90,6 +97,7 @@ extern "C" {
 #include "apple_rtkit.h"
 #include "apple_sart.h"
 #include "apple_soc.h"
+#include "gpt_policy.h"
 #include "trim_check.h"
 #include "trim_range.h"
 
@@ -341,6 +349,13 @@ private:
 			status_t			_StartFirmware();
 			status_t			_EnableController();
 			status_t			_Identify();
+			void				_ApplyPartitionPolicy();
+			status_t			_ReadWriteLocked(bool write, off_t offset,
+									const generic_io_vec* vecs, uint32 count,
+									generic_size_t length);
+	friend	size_t				read_partition_start(void* cookie,
+									uint64_t first, const uint8_t** _data);
+			bool				_MayWrite(uint64 block, uint64 count) const;
 			status_t			_CreateIOQueue();
 			void				_Stop();
 			void				_StopController();
@@ -393,8 +408,10 @@ private:
 			int64				fTrims;
 
 			bool				fWritable;
-			uint64				fWriteFirstBlock;
-			uint64				fWriteLastBlock;
+			bool				fWritePolicy;
+				// the partition table decides (no "writable" setting)
+			apple_nvme_write_range fWriteRanges[APPLE_NVME_GPT_MAX_RANGES];
+			uint32				fWriteRangeCount;
 			uint64				fBlockCount;
 			uint32				fBlockSize;
 			size_t				fMaxTransferSize;
@@ -482,8 +499,8 @@ AppleNVMe::AppleNVMe()
 	fDeallocate(false),
 	fTrims(0),
 	fWritable(false),
-	fWriteFirstBlock(0),
-	fWriteLastBlock(UINT64_MAX),
+	fWritePolicy(false),
+	fWriteRangeCount(0),
 	fBlockCount(0),
 	fBlockSize(0),
 	fMaxTransferSize(0),
@@ -625,17 +642,27 @@ AppleNVMe::Init(fdt_device_module_info* fdt, fdt_device* device)
 	}
 
 	void* settings = load_driver_settings(APPLE_NVME_SETTINGS);
-	fWritable = get_driver_boolean_parameter(settings, "writable", false,
-		false);
-	// "write_first_block" and "write_last_block" narrow what may be written
-	// to one range of blocks (a partition): whoever tries the write path on
-	// a disk that also holds macOS wants the rest out of reach.
-	const char* first = get_driver_parameter(settings, "write_first_block",
-		NULL, NULL);
-	const char* last = get_driver_parameter(settings, "write_last_block",
-		NULL, NULL);
-	fWriteFirstBlock = first != NULL ? strtoull(first, NULL, 0) : 0;
-	fWriteLastBlock = last != NULL ? strtoull(last, NULL, 0) : UINT64_MAX;
+	// No "writable" at all: the partition table decides, once the disk can
+	// be read (_ApplyPartitionPolicy()).
+	fWritePolicy = get_driver_parameter(settings, "writable", NULL, "true")
+		== NULL;
+	fWritable = !fWritePolicy && get_driver_boolean_parameter(settings,
+		"writable", false, true);
+	if (fWritable) {
+		// "write_first_block" and "write_last_block" narrow what may be
+		// written to one range of blocks (a partition): whoever tries the
+		// write path on a disk that also holds macOS wants the rest out of
+		// reach.
+		const char* first = get_driver_parameter(settings,
+			"write_first_block", NULL, NULL);
+		const char* last = get_driver_parameter(settings, "write_last_block",
+			NULL, NULL);
+		fWriteRanges[0].first = first != NULL ? strtoull(first, NULL, 0) : 0;
+		fWriteRanges[0].last = last != NULL ? strtoull(last, NULL, 0)
+			: UINT64_MAX;
+		fWriteRanges[0].index = 0;
+		fWriteRangeCount = 1;
+	}
 	unload_driver_settings(settings);
 
 	status_t status = apple_pmgr_power_on(fNode, "apple_nvme");
@@ -681,6 +708,8 @@ AppleNVMe::Init(fdt_device_module_info* fdt, fdt_device* device)
 		status = _Identify();
 	if (status == B_OK)
 		status = _CreateIOQueue();
+	if (status == B_OK && fWritePolicy)
+		_ApplyPartitionPolicy();
 	if (status == B_OK && fDeallocate && fWritable) {
 		status = allocate_dma_memory("apple_nvme trim ranges",
 			NVME_DSM_MAX_RANGES * sizeof(apple_nvme_dsm_range), fDSMBuffer);
@@ -697,14 +726,149 @@ AppleNVMe::Init(fdt_device_module_info* fdt, fdt_device* device)
 	TRACE_ALWAYS("%s, firmware %s: %" B_PRIu64 " blocks of %" B_PRIu32
 		" bytes (%" B_PRIu64 " MiB), %s\n", fModel, fFirmware, fBlockCount,
 		fBlockSize, fBlockCount * fBlockSize / (1024 * 1024),
-		fWritable ? "WRITABLE (driver settings)"
-			: "read-only (\"writable true\" in the apple_nvme driver "
-				"settings allows writing)");
-	if (fWritable && (fWriteFirstBlock != 0 || fWriteLastBlock != UINT64_MAX)) {
+		!fWritable ? "read-only"
+			: fWritePolicy ? "writable: air/OS's partitions only"
+			: "WRITABLE (driver settings)");
+	for (uint32 i = 0; fWritable && i < fWriteRangeCount; i++) {
+		if (fWriteRanges[i].first == 0 && fWriteRanges[i].last == UINT64_MAX)
+			continue;
 		TRACE_ALWAYS("writing only to blocks %" B_PRIu64 " to %" B_PRIu64
-			"\n", fWriteFirstBlock, fWriteLastBlock);
+			"\n", fWriteRanges[i].first, fWriteRanges[i].last);
 	}
 	return B_OK;
+}
+
+
+struct partition_start_reader {
+	AppleNVMe*	controller;
+	dma_memory*	buffer;
+};
+
+
+/*!	The first block of a partition, for gpt_policy.h's look for a BFS
+	superblock.
+*/
+size_t
+read_partition_start(void* cookie, uint64_t first, const uint8_t** _data)
+{
+	partition_start_reader* reader = (partition_start_reader*)cookie;
+	uint32 blockSize = reader->controller->BlockSize();
+	*_data = NULL;
+	if (reader->buffer->area < 0 || blockSize < 1024
+		|| blockSize > reader->buffer->size) {
+		return 0;
+	}
+	generic_io_vec vec = {
+		(generic_addr_t)reader->buffer->physical_address, blockSize };
+	if (first >= reader->controller->fBlockCount
+		|| reader->controller->_ReadWriteLocked(false,
+			(off_t)(first * blockSize), &vec, 1, blockSize) != B_OK) {
+		return 0;
+	}
+	*_data = reader->buffer->address;
+	return blockSize;
+}
+
+
+/*!	Without a "writable" setting: reads the GUID partition table and lets
+	air/OS write its own partitions (gpt_policy.h), and nothing else. Any
+	doubt about the table leaves the disk read-only. Called from Init(),
+	with the lock held.
+*/
+void
+AppleNVMe::_ApplyPartitionPolicy()
+{
+	fWritable = false;
+	fWriteRangeCount = 0;
+
+	dma_memory buffer;
+	buffer.area = -1;
+	const char* why = NULL;
+	apple_nvme_gpt_header header = {};
+	status_t status = allocate_dma_memory("apple_nvme partition table",
+		fBlockSize, buffer);
+	if (status == B_OK) {
+		generic_io_vec vec = { (generic_addr_t)buffer.physical_address,
+			fBlockSize };
+		status = _ReadWriteLocked(false, fBlockSize, &vec, 1, fBlockSize);
+	}
+	if (status == B_OK) {
+		why = apple_nvme_gpt_parse_header(buffer.address, fBlockSize,
+			fBlockCount, header);
+	}
+	free_dma_memory(buffer);
+
+	if (status == B_OK && why == NULL) {
+		size_t size = ROUNDUP((size_t)header.entry_count * header.entry_size,
+			fBlockSize);
+		status = allocate_dma_memory("apple_nvme partition entries", size,
+			buffer);
+		for (size_t done = 0; status == B_OK && done < size;) {
+			size_t chunk = min_c(size - done,
+				ROUNDDOWN(fMaxTransferSize, fBlockSize));
+			generic_io_vec vec = {
+				(generic_addr_t)(buffer.physical_address + done), chunk };
+			status = _ReadWriteLocked(false,
+				(off_t)(header.entries_block * fBlockSize + done), &vec, 1,
+				chunk);
+			done += chunk;
+		}
+		if (status == B_OK) {
+			dma_memory start;
+			start.area = -1;
+			if (allocate_dma_memory("apple_nvme partition start", fBlockSize,
+					start) != B_OK) {
+				start.area = -1;
+			}
+			partition_start_reader reader = { this, &start };
+			why = apple_nvme_gpt_writable(header, buffer.address, size,
+				fWriteRanges, B_COUNT_OF(fWriteRanges), &fWriteRangeCount,
+				&read_partition_start, &reader);
+			free_dma_memory(start);
+		}
+		free_dma_memory(buffer);
+	}
+
+	if (status != B_OK) {
+		TRACE_ERROR("the partition table could not be read (%s): read-only\n",
+			strerror(status));
+		fWriteRangeCount = 0;
+		return;
+	}
+	if (why != NULL) {
+		TRACE_ALWAYS("%s: read-only\n", why);
+		fWriteRangeCount = 0;
+		return;
+	}
+	if (fWriteRangeCount == 0) {
+		TRACE_ALWAYS("no partition of air/OS (BFS, or named \"airOS\") in "
+			"the partition table: read-only\n");
+		return;
+	}
+	for (uint32 i = 0; i < fWriteRangeCount; i++) {
+		TRACE_ALWAYS("partition %" B_PRIu32 " (blocks %" B_PRIu64 " to %"
+			B_PRIu64 ") is air/OS's: writable\n", fWriteRanges[i].index,
+			fWriteRanges[i].first, fWriteRanges[i].last);
+	}
+	fWritable = true;
+}
+
+
+/*!	Whether \a count blocks from \a block lie inside one range that may be
+	written.
+*/
+bool
+AppleNVMe::_MayWrite(uint64 block, uint64 count) const
+{
+	if (!fWritable)
+		return false;
+	for (uint32 i = 0; i < fWriteRangeCount; i++) {
+		if (apple_nvme_trim_writable(block, count, fWriteRanges[i].first,
+				fWriteRanges[i].last)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 
@@ -1298,14 +1462,13 @@ AppleNVMe::ReadWrite(bool write, off_t offset, const generic_io_vec* vecs,
 {
 	if (write && !fWritable)
 		return B_READ_ONLY_DEVICE;
-	if (write && fBlockSize != 0
-		&& ((uint64)offset / fBlockSize < fWriteFirstBlock
-			|| ((uint64)offset + length - 1) / fBlockSize > fWriteLastBlock)) {
+	if (write && fBlockSize != 0 && length != 0 && offset >= 0
+		&& !_MayWrite((uint64)offset / fBlockSize,
+			((uint64)offset + length - 1) / fBlockSize
+				- (uint64)offset / fBlockSize + 1)) {
 		TRACE_ERROR("write to blocks %" B_PRIu64 " to %" B_PRIu64 " refused: "
-			"outside the writable range %" B_PRIu64 " to %" B_PRIu64 "\n",
-			(uint64)offset / fBlockSize,
-			((uint64)offset + length - 1) / fBlockSize, fWriteFirstBlock,
-			fWriteLastBlock);
+			"outside what may be written\n", (uint64)offset / fBlockSize,
+			((uint64)offset + length - 1) / fBlockSize);
 		return B_READ_ONLY_DEVICE;
 	}
 	if (fBlockSize == 0 || length == 0 || offset < 0
@@ -1317,6 +1480,17 @@ AppleNVMe::ReadWrite(bool write, off_t offset, const generic_io_vec* vecs,
 
 	MutexLocker locker(fLock);
 	_WaitWhileSuspended(locker);
+	return _ReadWriteLocked(write, offset, vecs, count, length);
+}
+
+
+/*!	ReadWrite() with the lock held (and the arguments checked): also for
+	the reads of Init(), which holds it.
+*/
+status_t
+AppleNVMe::_ReadWriteLocked(bool write, off_t offset,
+	const generic_io_vec* vecs, uint32 count, generic_size_t length)
+{
 	if (fPRPList.address == NULL)
 		return B_DEV_NOT_READY;
 
@@ -1409,12 +1583,10 @@ AppleNVMe::Trim(fs_trim_data* trimData)
 				blocks)) {
 			return B_BAD_VALUE;
 		}
-		if (!apple_nvme_trim_writable(lba, blocks, fWriteFirstBlock,
-				fWriteLastBlock)) {
+		if (blocks != 0 && !_MayWrite(lba, blocks)) {
 			TRACE_ERROR("trim of blocks %" B_PRIu64 " to %" B_PRIu64
-				" refused: outside the writable range %" B_PRIu64 " to %"
-				B_PRIu64 "\n", lba, lba + blocks - 1, fWriteFirstBlock,
-				fWriteLastBlock);
+				" refused: outside what may be written\n", lba,
+				lba + blocks - 1);
 			return B_READ_ONLY_DEVICE;
 		}
 		total += blocks;

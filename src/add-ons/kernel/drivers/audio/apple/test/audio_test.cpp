@@ -288,6 +288,42 @@ test_broken(const char* path, const char* codec)
 }
 
 
+/*!	A tree of a Mac the driver is not for (another headphone codec, or
+	none): no route may come out of it.
+*/
+static int
+test_none(const char* path)
+{
+	void* fdt = load(path);
+	int node = -1;
+	int codecs = 0;
+	while ((node = fdt_node_offset_by_compatible(fdt, node,
+			"cirrus,cs42l83")) >= 0) {
+		codecs++;
+		apple_audio_route route;
+		const char* problem = apple_audio_find_route(fdt, node, &route);
+		if (problem == NULL) {
+			printf("FAILED: %s: %s has a route\n", path,
+				fdt_get_name(fdt, node, NULL));
+			sFailures++;
+		}
+	}
+	// what the tree has instead, for the log
+	const char* other = "none";
+	static const char* const kOthers[] = { "cirrus,cs42l84", "cirrus,cs42l42" };
+	for (const char* compatible : kOthers) {
+		if (fdt_node_offset_by_compatible(fdt, -1, compatible) >= 0)
+			other = compatible;
+	}
+	if (sFailures == 0) {
+		printf("%s: declined (%d CS42L83 with a route; headphone codec: %s)\n",
+			path, 0, codecs > 0 ? "cirrus,cs42l83" : other);
+	}
+	free(fdt);
+	return sFailures;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -299,7 +335,9 @@ main(int argc, char** argv)
 		return test_tree(argv[2], argc > 3 ? argv[3] : NULL) != 0;
 	if (argc == 4 && strcmp(argv[1], "broken") == 0)
 		return test_broken(argv[2], argv[3]) != 0;
+	if (argc == 3 && strcmp(argv[1], "none") == 0)
+		return test_none(argv[2]) != 0;
 	fprintf(stderr, "usage: audio_test nco | codec | tree <dtb> [<expectations>] | "
-		"broken <dtb> <codec>\n");
+		"broken <dtb> <codec> | none <dtb>\n");
 	return 2;
 }
