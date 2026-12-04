@@ -45,8 +45,9 @@ public:
 		int32		poc;
 		uint32		width;		// what is to be shown
 		uint32		height;
-		uint32		bitDepth;	// 8, or 10 (P010 in the decoder)
-		uint32		chromaFormat;	// 1 (4:2:0), or 2 (4:2:2: H.264)
+		uint32		bitDepth;	// 8, 10 or 12 (P010, P012 in the decoder)
+		uint32		chromaFormat;	// 1 (4:2:0), 2 (4:2:2: H.264, HEVC)
+									// or 3 (4:4:4: HEVC)
 		bool		corrupt;
 	};
 
@@ -83,16 +84,18 @@ public:
 			/*!	The picture as planes: luma, then Cb and Cr planes of half
 				the stride (\a interleaved false) or one plane of pairs
 				(NV12). The chroma follows the last luma row. Eight bits
-				(ten bit pictures rounded); 4:2:0 (4:2:2 pictures: every
-				other chroma row), or with \a keep422 and \a interleaved
-				all chroma rows of a 4:2:2 picture (NV16). */
+				(ten and twelve bit pictures rounded); 4:2:0 (4:2:2 and
+				4:4:4 pictures: every other chroma row, of 4:4:4 every
+				other pair), or with \a keep422 and \a interleaved the
+				chroma as it is: NV16, or NV24 with chroma rows twice the
+				stride apart. */
 			void				CopyPlanes(const Picture& picture,
 									uint8* target, uint32 stride,
 									bool interleaved, bool keep422 = false);
 			/*!	As P010: luma, then the chroma pairs, two bytes a sample,
-				the sample in the top bits (eight bit pictures shifted);
-				4:2:2 pictures as for CopyPlanes() (P210 with
-				\a keep422). */
+				the sample in the top bits (eight bit pictures shifted,
+				twelve bit ones as P012); 4:2:2 and 4:4:4 pictures as for
+				CopyPlanes() (P210, P410 with \a keep422). */
 			void				CopyPlanes16(const Picture& picture,
 									uint8* target, uint32 stride,
 									bool keep422 = false);
@@ -110,11 +113,17 @@ public:
 			const AvdDevice&	Device() const { return fDevice; }
 #ifdef AVD_TEST_HOOKS
 			AvdEngine&			Engine() { return fEngine; }
+			const AvdFrame*		Frame(const Picture& picture) const
+									{ return picture.frame >= 0
+										&& (size_t)picture.frame
+											< fFrames.size()
+										? fFrames[picture.frame] : NULL; }
 #endif
 
 private:
 			const uint8*		_Row8(const AvdFrame& frame, int plane,
-									uint32 row, uint8* scratch) const;
+									uint32 row, uint8* scratch,
+									bool full = false) const;
 			status_t			_Fail(status_t status, const char* format,
 									...);
 			status_t			_Slice(const uint8* nal, size_t size,
@@ -186,6 +195,7 @@ private:
 			uint32				fDecoded;
 			uint32				fFailed;
 			std::vector<uint8>	fScratch;	// rows narrowed to eight bits
+	mutable	std::vector<uint8>	fChromaRow;	// a 4:4:4 row's every other pair
 };
 
 

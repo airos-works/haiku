@@ -140,6 +140,7 @@ Team::InitThread(Thread* thread)
 	if (!_SynchronousProfiling()) {
 		// start profiling
 		debug_nub_start_profiler message;
+		memset(&message, 0, sizeof(message));
 		message.reply_port = fDebugContext.reply_port;
 		message.thread = thread->ID();
 		message.interval = gOptions.interval;
@@ -147,6 +148,8 @@ Team::InitThread(Thread* thread)
 		message.stack_depth = gOptions.stack_depth;
 		message.variable_stack_depth = gOptions.analyze_full_stack;
 		message.profile_kernel = gOptions.profile_kernel;
+		message.counter = gOptions.counter;
+		message.counter_period = gOptions.counter_period;
 
 		debug_nub_start_profiler_reply reply;
 		status_t error = send_debug_message(&fDebugContext,

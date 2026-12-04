@@ -27,6 +27,10 @@
 	Counting is off after the start. CPU_COUNTERS_START switches it on for
 	as long as one caller that started it has not stopped it; what is
 	counted before is kept.
+
+	Where the counters can interrupt after so many events (sampling), the
+	profiler samples by cycles or instructions retired instead of by time
+	(<debugger.h>, debug_nub_start_profiler::counter; profile -e).
 */
 
 
@@ -40,8 +44,25 @@ enum {
 	CPU_COUNTERS_GET_THREAD,			// cpu_counters_request
 	CPU_COUNTERS_GET_TEAM,				// cpu_counters_request
 	CPU_COUNTERS_GET_CHILDREN,			// cpu_counters_request (a team)
-	CPU_COUNTERS_GET_CPUS				// cpu_counters_cpus
+	CPU_COUNTERS_GET_CPUS,				// cpu_counters_cpus
+	CPU_COUNTERS_TEST_SAMPLING			// cpu_counters_sampling_test (lab)
 };
+
+// a lab test of the overflow interrupt on the caller's CPU: the counter
+// set to "preset", interrupting, while the caller spins "spin" iterations
+// with interrupts on; what the registers said
+typedef struct cpu_counters_sampling_test {
+	uint32		counter;		// 0 cycles, 1 instructions
+	uint32		pad;
+	uint64		preset;
+	uint64		spin;
+	uint64		control_armed;	// out: PMCR0 after arming
+	uint64		control_after;	// out: PMCR0 after the spin
+	uint64		status_after;	// out: PMSR after the spin
+	uint64		counter_armed;	// out: the counter after arming
+	uint64		counter_after;	// out: and after the spin
+	uint64		interrupts;		// out: overflow interrupts meanwhile
+} cpu_counters_sampling_test;
 
 // what is counted, the indices of cpu_counter_values::values
 enum {
@@ -62,6 +83,10 @@ typedef struct cpu_counters_info {
 	uint32		users;			// callers counting (0: counting is off)
 	uint32		cpu_count;
 	uint32		efficiency_cpus;	// a bit per CPU
+	// (since the profiler samples by them; a caller's smaller structure
+	// ends before)
+	uint32		sampling;		// the counters can interrupt the profiler
+	uint64		overflows;		// samples they interrupted for so far
 } cpu_counters_info;
 
 typedef struct cpu_counters_request {

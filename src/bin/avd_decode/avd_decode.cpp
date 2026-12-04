@@ -6,7 +6,8 @@
  * Annex B file (HEVC: named *.265, *.h265 or *.hevc, or with -H) and prints
  * FFmpeg's framemd5 of the pictures (NV12, as
  * "ffmpeg -i f.264 -pix_fmt nv12 -f framemd5" does; ten bit pictures as
- * P010, "-pix_fmt p010le"; H.264 4:2:2 as NV16 and P210), or compares them
+ * P010, "-pix_fmt p010le"; 4:2:2 as NV16 and P210, HEVC 4:4:4 as NV24 and
+ * P410, twelve bits as P012, P212 and P412), or compares them
  * with such a file (or one of "number hash" lines). VP9 (an IVF file,
  * *.ivf, or with -V): libvpx's MD5 of every frame as I420 (16 bit samples
  * for more than eight bits), as the libvpx test vectors' .md5 files have
@@ -14,13 +15,14 @@
  * picture instead. With -m it decodes the first video track of any file
  * through the Media Kit instead (BMediaFile, as MediaPlayer does) and says
  * which decoder did it, how fast and at what processor cost
- * (APPLE_AVD_SOFTWARE=1 in the environment: the FFmpeg add-on's). With -I
+ * (APPLE_AVD_SOFTWARE=1 in the environment: the FFmpeg add-on's); -o
+ * then writes the pictures as the Media Kit hands them out. With -I
  * it tests that one program cannot reach another's buffers through the
  * decoder (isolation.cpp).
  *
  *	avd_decode [-c ref.framemd5] [-o out.nv12] [-n pictures] [-q] [-f] [-H]
  *		[-V] file
- *	avd_decode -m 422|rgb32|nv12|i420|p010 [-n pictures] file
+ *	avd_decode -m 422|rgb32|nv12|i420|p010 [-n pictures] [-o out] file
  *	avd_decode -I file
  */
 
@@ -123,19 +125,20 @@ read_reference(const char* path)
 static bool sVp9 = false;
 
 
-/*!	A VP9 picture as libvpx's test hashes it: I420, the chroma planes
-	(width + 1) / 2 wide; samples of more than eight bits as 16 bit
-	little endian numbers. */
+/*!	A VP9 picture as libvpx's test hashes it: I420 (4:2:2: I422), the
+	chroma planes (width + 1) / 2 wide; samples of more than eight bits as
+	16 bit little endian numbers. */
 static size_t
 vp9_planes(AvdDecoder& decoder, const AvdDecoder::Picture& picture)
 {
 	uint32 width = picture.width;
 	uint32 height = picture.height;
 	uint32 chromaWidth = (width + 1) / 2;
-	uint32 chromaHeight = (height + 1) / 2;
+	uint32 chromaHeight = picture.chromaFormat == 2 ? height
+		: (height + 1) / 2;
 	uint32 stride = (chromaWidth * 2) * 2;
 	std::vector<uint8> p010((size_t)stride * (height + chromaHeight));
-	decoder.CopyPlanes16(picture, p010.data(), stride);
+	decoder.CopyPlanes16(picture, p010.data(), stride, true);
 
 	bool wide = picture.bitDepth > 8;
 	uint32 sampleSize = wide ? 2 : 1;
@@ -177,7 +180,15 @@ static void
 take_pictures(AvdDecoder& decoder)
 {
 	AvdDecoder::Picture picture;
+	// AVD_DUMP_RAW=file: the pipe's output buffers as they are (trials)
+	static FILE* sRaw = getenv("AVD_DUMP_RAW") != NULL
+		? fopen(getenv("AVD_DUMP_RAW"), "wb") : NULL;
 	while (decoder.NextPicture(picture)) {
+		if (sRaw != NULL) {
+			const AvdFrame* frame = decoder.Frame(picture);
+			if (frame != NULL)
+				fwrite(frame->picture.address, 1, frame->picture.size, sRaw);
+		}
 		if (sVp9) {
 			size_t size = vp9_planes(decoder, picture);
 			decoder.ReleasePicture(picture);
@@ -211,12 +222,14 @@ take_pictures(AvdDecoder& decoder)
 		// (NV12 rows of an odd width have a whole last pair, as FFmpeg's)
 		// (4:2:2 as NV16 and P210, as FFmpeg's "-pix_fmt nv16" and
 		// "p210le" have them)
+		// (4:4:4 as NV24, P410 and P412; twelve bits as P012)
 		uint32 sampleSize = picture.bitDepth > 8 ? 2 : 1;
-		uint32 chromaRows = picture.chromaFormat == 2 ? picture.height
+		uint32 chromaRows = picture.chromaFormat >= 2 ? picture.height
 			: (picture.height + 1) / 2;
+		uint32 pairs = picture.chromaFormat == 3 ? picture.width
+			: (picture.width + 1) / 2;
 		size_t lumaSize = (size_t)picture.width * picture.height * sampleSize;
-		size_t chromaSize = (size_t)(picture.width + 1) / 2 * 2
-			* chromaRows * sampleSize;
+		size_t chromaSize = (size_t)pairs * 2 * chromaRows * sampleSize;
 		size_t size = lumaSize + chromaSize;
 		sBuffer.resize(size + 64);
 		if (sampleSize == 2) {
@@ -274,7 +287,8 @@ team_cpu_time()
 
 //!	The first video track through the Media Kit (sunxi_cedar's media_probe).
 static int
-media_kit_decode(const char* path, const char* spaceName, int64 wanted)
+media_kit_decode(const char* path, const char* spaceName, int64 wanted,
+	const char* output)
 {
 	color_space space = B_YCbCr422;
 	if (strcmp(spaceName, "rgb32") == 0)
@@ -329,6 +343,11 @@ media_kit_decode(const char* path, const char* spaceName, int64 wanted)
 		size_t size = (size_t)decoded.u.raw_video.display.bytes_per_row
 			* height * 2;
 		uint8* buffer = (uint8*)malloc(size);
+		FILE* out = NULL;
+		if (output != NULL && (out = fopen(output, "wb")) == NULL) {
+			fprintf(stderr, "%s: %s\n", output, strerror(errno));
+			return 1;
+		}
 		bigtime_t start = system_time();
 		bigtime_t cpuStart = team_cpu_time();
 		int64 pictures = 0;
@@ -338,6 +357,12 @@ media_kit_decode(const char* path, const char* spaceName, int64 wanted)
 			status = track->ReadFrames(buffer, &count, &header);
 			if (status != B_OK)
 				break;
+			if (out != NULL && count > 0
+				&& fwrite(buffer, 1, header.size_used, out)
+					!= header.size_used) {
+				fprintf(stderr, "%s: %s\n", output, strerror(errno));
+				break;
+			}
 			pictures += count;
 		}
 		bigtime_t elapsed = system_time() - start;
@@ -348,6 +373,8 @@ media_kit_decode(const char* path, const char* spaceName, int64 wanted)
 			cpu / 1000000.0, 100.0 * cpu / (elapsed > 0 ? elapsed : 1),
 			status != B_OK ? ", ended: " : "",
 			status != B_OK ? strerror(status) : "");
+		if (out != NULL)
+			fclose(out);
 		free(buffer);
 		file.ReleaseTrack(track);
 		return 0;
@@ -395,7 +422,7 @@ main(int argc, char** argv)
 	}
 	if (mediaKit != NULL) {
 #ifdef __HAIKU__
-		return media_kit_decode(argv[optind], mediaKit, limit);
+		return media_kit_decode(argv[optind], mediaKit, limit, output);
 #else
 		fprintf(stderr, "-m: only on air/OS\n");
 		return 1;

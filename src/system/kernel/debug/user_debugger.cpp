@@ -6,6 +6,7 @@
 
 
 #include <errno.h>
+#include <stddef.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -17,6 +18,7 @@
 #include <arch/user_debugger.h>
 #include <core_dump.h>
 #include <cpu.h>
+#include <cpu_counters.h>
 #include <debugger.h>
 #include <kernel.h>
 #include <KernelExport.h>
@@ -62,6 +64,7 @@ static timer sProfilingTimers[SMP_MAX_CPUS];
 
 
 static void schedule_profiling_timer(Thread* thread, bigtime_t interval);
+static void arm_profiling_counter(Thread* thread, bigtime_t events);
 static int32 profiling_event(timer* unused);
 static void profiling_flush(void*);
 
@@ -317,6 +320,9 @@ init_thread_debug_info(struct thread_debug_info *info)
 		info->profile.samples = NULL;
 		info->profile.flush_needed = false;
 		info->profile.installed_timer = NULL;
+		info->profile.counter = B_DEBUG_PROFILE_COUNTER_NONE;
+		info->profile.counter_armed = false;
+		info->profile.counter_left = -1;
 	}
 }
 
@@ -334,6 +340,15 @@ clear_thread_debug_info(struct thread_debug_info *info, bool dying)
 			info->profile.installed_timer->hook = NULL;
 			info->profile.installed_timer = NULL;
 		}
+		// and the counter, where it is this CPU's (another CPU's goes when
+		// the thread leaves it, or interrupts once more for nothing)
+		if (info->profile.counter_armed
+			&& info == &thread_get_current_thread()->debug_info) {
+			cpu_counters_sample_disarm();
+			info->profile.counter_armed = false;
+		}
+		info->profile.counter = B_DEBUG_PROFILE_COUNTER_NONE;
+		info->profile.counter_left = -1;
 
 		arch_clear_thread_debug_info(&info->arch_info);
 		atomic_set(&info->flags,
@@ -1199,6 +1214,11 @@ user_debug_thread_exiting(Thread* thread)
 	threadDebugInfo.profile.sample_area = -1;
 	threadDebugInfo.profile.samples = NULL;
 	threadDebugInfo.profile.flush_needed = false;
+	if (threadDebugInfo.profile.counter_armed) {
+		cpu_counters_sample_disarm();
+		threadDebugInfo.profile.counter_armed = false;
+	}
+	threadDebugInfo.profile.counter_left = -1;
 	bigtime_t lastCPUTime; {
 		SpinLocker threadTimeLocker(thread->time_lock);
 		lastCPUTime = thread->CPUTime(false);
@@ -1335,6 +1355,21 @@ schedule_profiling_timer(Thread* thread, bigtime_t interval)
 }
 
 
+/*!	Arms the performance counter the current thread is profiled by on its
+	CPU, to interrupt after \a events more.
+	The caller must hold the thread's debug info lock, interrupts off.
+*/
+static void
+arm_profiling_counter(Thread* thread, bigtime_t events)
+{
+	int counter = thread->debug_info.profile.counter
+		== B_DEBUG_PROFILE_COUNTER_INSTRUCTIONS ? 1 : 0;
+	cpu_counters_sample_arm(counter, events > 0 ? events : 1);
+	thread->debug_info.profile.counter_armed = true;
+	thread->debug_info.profile.counter_left = -1;
+}
+
+
 /*!	Returns the time remaining for the current profiling timer.
 	The caller must hold the thread's debug info lock.
 	\param thread The current thread.
@@ -1452,7 +1487,8 @@ profiling_flush(void*)
 		bool variableStackDepth = debugInfo.profile.variable_stack_depth;
 		int32 imageEvent = debugInfo.profile.image_event;
 
-		// prevent the timer from running until after we flush
+		// prevent the timer (or the counter) from running until after we
+		// flush
 		bigtime_t interval = debugInfo.profile.interval;
 		if (debugInfo.profile.installed_timer != NULL) {
 			interval = max_c(profiling_timer_left(thread), 0);
@@ -1460,7 +1496,12 @@ profiling_flush(void*)
 			debugInfo.profile.installed_timer->hook = NULL;
 			debugInfo.profile.installed_timer = NULL;
 		}
+		if (debugInfo.profile.counter_armed) {
+			interval = cpu_counters_sample_disarm();
+			debugInfo.profile.counter_armed = false;
+		}
 		debugInfo.profile.interval_left = -1;
+		debugInfo.profile.counter_left = -1;
 
 		// notify the debugger
 		debugInfo.profile.sample_count = 0;
@@ -1484,8 +1525,12 @@ profiling_flush(void*)
 
 		disable_interrupts();
 		threadDebugInfoLocker.Lock();
-		if (debugInfo.profile.samples != NULL)
-			schedule_profiling_timer(thread, interval);
+		if (debugInfo.profile.samples != NULL) {
+			if (debugInfo.profile.counter != B_DEBUG_PROFILE_COUNTER_NONE)
+				arm_profiling_counter(thread, interval);
+			else
+				schedule_profiling_timer(thread, interval);
+		}
 	}
 
 	threadDebugInfoLocker.Unlock();
@@ -1513,6 +1558,10 @@ profiling_event(timer* event)
 
 	debugInfo.profile.installed_timer = NULL;
 
+	// a timer of an earlier profiler, now that a counter samples
+	if (debugInfo.profile.counter != B_DEBUG_PROFILE_COUNTER_NONE)
+		return B_HANDLED_INTERRUPT;
+
 	if (profiling_do_sample()) {
 		// Check if the sample buffer needs to be flushed. We can't do it here,
 		// since we're in an interrupt handler, and we can't set the callback
@@ -1534,6 +1583,42 @@ profiling_event(timer* event)
 }
 
 
+/*!	The profiling counter of this CPU interrupted (cpu_counters.h): what
+	profiling_event() is to the timer. The backend has disarmed it.
+	\a userCode: user code was interrupted. Only then can a full buffer be
+	flushed on the way out of the interrupt (which stops the thread for the
+	debugger): kernel code may hold locks the debugger needs (a thread
+	stopped so in a system call kept "ps" waiting for good). From the
+	kernel the flush waits for the end of the system call
+	(user_debug_post_syscall()), samples that do not fit meanwhile are
+	dropped. Called with interrupts disabled.
+*/
+void
+user_debug_counter_overflow(bool userCode)
+{
+	Thread* thread = thread_get_current_thread();
+	if (thread == NULL)
+		return;
+	thread_debug_info& debugInfo = thread->debug_info;
+
+	SpinLocker threadDebugInfoLocker(debugInfo.lock);
+
+	// a counter armed for a thread that left without disarming it (it
+	// cannot: unscheduling disarms it) or that stopped profiling meanwhile
+	if (!debugInfo.profile.counter_armed)
+		return;
+	debugInfo.profile.counter_armed = false;
+
+	if (profiling_do_sample()) {
+		if (debugInfo.profile.flush_needed && userCode) {
+			thread->post_interrupt_callback = profiling_flush;
+			debugInfo.profile.counter_left = -1;
+		} else
+			arm_profiling_counter(thread, debugInfo.profile.interval);
+	}
+}
+
+
 /*!	Called by the scheduler when a debugged thread has been unscheduled.
 	The scheduler lock is being held.
 */
@@ -1541,6 +1626,13 @@ void
 user_debug_thread_unscheduled(Thread* thread)
 {
 	SpinLocker threadDebugInfoLocker(thread->debug_info.lock);
+
+	// a profiling counter goes with it, what is left of its period kept
+	if (thread->debug_info.profile.counter_armed) {
+		thread->debug_info.profile.counter_left
+			= (int64)cpu_counters_sample_disarm();
+		thread->debug_info.profile.counter_armed = false;
+	}
 
 	// if running, cancel the profiling timer
 	struct timer* timer = thread->debug_info.profile.installed_timer;
@@ -1570,6 +1662,14 @@ user_debug_thread_scheduled(Thread* thread)
 	SpinLocker threadDebugInfoLocker(thread->debug_info.lock);
 
 	if (thread->debug_info.profile.samples != NULL
+			&& thread->debug_info.profile.counter
+				!= B_DEBUG_PROFILE_COUNTER_NONE) {
+		// arm the profiling counter
+		if (thread->debug_info.profile.counter_left >= 0) {
+			arm_profiling_counter(thread,
+				thread->debug_info.profile.counter_left);
+		}
+	} else if (thread->debug_info.profile.samples != NULL
 			&& thread->debug_info.profile.interval_left >= 0) {
 		// install profiling timer
 		schedule_profiling_timer(thread,
@@ -1662,6 +1762,8 @@ stop_team_profilers(Thread* nubThread)
 		threadDebugInfo.profile.flush_needed = false;
 		threadDebugInfo.profile.dropped_ticks = 0;
 		threadDebugInfo.profile.interval_left = -1;
+		threadDebugInfo.profile.counter_left = -1;
+			// (an armed counter interrupts once more and finds no samples)
 
 		threadDebugInfoLocker.Unlock();
 		threadLocker.Unlock();
@@ -2423,6 +2525,28 @@ debug_nub_thread(void *)
 					B_DEBUG_MIN_PROFILE_INTERVAL);
 				status_t result = B_OK;
 
+				// by a performance counter instead of the timer: interval is
+				// the events between samples then (a sender of before ends
+				// its message before these fields)
+				uint32 counter = B_DEBUG_PROFILE_COUNTER_NONE;
+				if ((size_t)messageSize >= offsetof(debug_nub_start_profiler,
+						counter_period) + sizeof(uint64)) {
+					counter = message.start_profiler.counter;
+				}
+				if (counter != B_DEBUG_PROFILE_COUNTER_NONE) {
+					if (counter != B_DEBUG_PROFILE_COUNTER_CYCLES
+						&& counter != B_DEBUG_PROFILE_COUNTER_INSTRUCTIONS) {
+						result = B_BAD_VALUE;
+					} else if (!cpu_counters_can_sample())
+						result = B_NOT_SUPPORTED;
+					uint64 period = message.start_profiler.counter_period;
+					if (period < B_DEBUG_MIN_PROFILE_COUNTER_PERIOD)
+						period = B_DEBUG_MIN_PROFILE_COUNTER_PERIOD;
+					if (period > (uint64)1 << 46)
+						period = (uint64)1 << 46;
+					interval = (bigtime_t)period;
+				}
+
 				TRACE(("nub thread %" B_PRId32 ": B_DEBUG_START_PROFILER: "
 					"thread: %" B_PRId32 ", sample area: %" B_PRId32 "\n",
 					nubThread->id, threadID, sampleArea));
@@ -2492,7 +2616,13 @@ debug_nub_thread(void *)
 								= variableStackDepth;
 							threadDebugInfo.profile.profile_kernel = profileKernel;
 							threadDebugInfo.profile.flush_needed = false;
-							threadDebugInfo.profile.interval_left = interval;
+							threadDebugInfo.profile.counter = counter;
+							threadDebugInfo.profile.counter_left
+								= counter != B_DEBUG_PROFILE_COUNTER_NONE
+									? interval : -1;
+							threadDebugInfo.profile.interval_left
+								= counter != B_DEBUG_PROFILE_COUNTER_NONE
+									? -1 : interval;
 								// installed_timer stays: a timer still armed
 								// after an earlier B_DEBUG_STOP_PROFILER
 								// samples into the new buffer, and the

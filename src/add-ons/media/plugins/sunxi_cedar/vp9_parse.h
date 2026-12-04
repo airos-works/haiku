@@ -20,7 +20,8 @@
 	an instrumented libvpx byte for byte.
 
 	Not decoded (reported as unsupported): profiles 1 and 3 (4:4:4, 4:2:2,
-	4:4:0) and twelve bit frames. */
+	4:4:0) and twelve bit frames, unless the caller says its engine decodes
+	them (highProfiles). */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -234,7 +235,14 @@ typedef struct {
 	int		lastIntraOnly;
 	int		intraOnly;			/* as libvpx keeps it over key frames */
 	int		frameType;
+	/* set by a caller whose engine decodes more than 4:2:0 of 8 and 10
+	   bits (VP9_HIGH_*); vp9_init() leaves it 0 */
+	int		highProfiles;
 } Vp9State;
+
+#define VP9_HIGH_422		1	/* 4:2:2 (profiles 1 and 3) */
+#define VP9_HIGH_444		2	/* 4:4:4 */
+#define VP9_HIGH_12_BITS	4
 
 void vp9_init(Vp9State *state);
 /* Forgets the references (a seek): decoding resumes at a key frame. */

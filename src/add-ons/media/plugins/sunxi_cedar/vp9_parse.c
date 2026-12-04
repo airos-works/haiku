@@ -791,12 +791,14 @@ vp9_parse_frame(Vp9State *state, const uint8_t *data, size_t size,
 	if (result != 0 || frame->showExistingFrame)
 		return result;
 
-	if (frame->profile == 1 || frame->profile == 3
-		|| frame->subsamplingX != 1 || frame->subsamplingY != 1)
-		FAIL(-2, "the engine decodes 4:2:0 only (profile %d)", frame->profile);
-	if (frame->bitDepth > 10)
-		FAIL(-2, "the engine decodes up to ten bits, this is %d",
-			frame->bitDepth);
+	int sx = frame->subsamplingX, sy = frame->subsamplingY;
+	if (!(sx == 1 && sy == 1)
+		&& !(sx == 1 && sy == 0 && (state->highProfiles & VP9_HIGH_422))
+		&& !(sx == 0 && sy == 0 && (state->highProfiles & VP9_HIGH_444)))
+		FAIL(-2, "the engine does not decode this chroma (profile %d, "
+			"subsampling %d,%d)", frame->profile, sx, sy);
+	if (frame->bitDepth > ((state->highProfiles & VP9_HIGH_12_BITS) ? 12 : 10))
+		FAIL(-2, "the engine does not decode %d bits", frame->bitDepth);
 
 	if (frame->uncompressedHeaderSize + frame->compressedHeaderSize > size)
 		FAIL(-1, "the frame is shorter than its headers");

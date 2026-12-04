@@ -19,6 +19,7 @@
 #define B_DEBUG_MIN_PROFILE_INTERVAL			10			/* in us */
 #define B_DEBUG_STACK_TRACE_DEPTH				128
 #define	B_DEBUG_PROFILE_BUFFER_FLUSH_THRESHOLD	70			/* in % */
+#define B_DEBUG_MIN_PROFILE_COUNTER_PERIOD		100000		/* events */
 
 
 struct BreakpointManager;
@@ -163,6 +164,15 @@ struct thread_debug_info {
 		};
 		timer*			installed_timer;
 			// when running and being profiled: the CPU's profiling timer
+		uint32			counter;
+			// B_DEBUG_PROFILE_COUNTER_*: sampled by a performance counter's
+			// overflow instead of the timer (interval: the events between
+			// samples)
+		bool			counter_armed;
+			// the counter of the CPU the thread runs on interrupts for it
+		int64			counter_left;
+			// when unscheduled: the events left of the current period; -1:
+			// none (a flush is pending, or not profiling)
 	} profile;
 
 	struct arch_thread_debug_info	arch_info;
@@ -276,6 +286,7 @@ void user_debug_single_stepped();
 
 void user_debug_thread_unscheduled(Thread* thread);
 void user_debug_thread_scheduled(Thread* thread);
+void user_debug_counter_overflow(bool userCode);
 
 
 // syscalls

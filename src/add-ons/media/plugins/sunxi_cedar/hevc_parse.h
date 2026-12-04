@@ -11,7 +11,8 @@
 	Section numbers: ITU-T H.265 (V8, 08/2021).
 
 	Not handled (reported as unsupported): other than 4:2:0, more than 10
-	bit, range and SCC extensions. */
+	bit (unless the caller says its engine decodes them: highProfiles), the
+	range extension's coding tools, SCC and the other extensions. */
 
 #include <stdint.h>
 
@@ -66,6 +67,9 @@ typedef struct {
 	int	longTermRefPicsPresent, numLongTermRefPicsSps;
 	int	ltRefPicPocLsbSps[33], usedByCurrPicLtSps[33];
 	int	temporalMvp, strongIntraSmoothing;
+	/* a coding tool of the range extension, or another extension (7.3.2.2.2
+	   and on): what none of the callers' engines is known to decode */
+	int	extensionTools;
 	/* derived */
 	int	ctbLog2, ctbSize, widthCtbs, heightCtbs;
 } HevcSps;
@@ -94,6 +98,7 @@ typedef struct {
 	int	log2ParallelMergeLevelMinus2;
 	int	sliceHeaderExtensionPresent;
 	int	deblockingControlPresent;	/* deblocking_filter_control_present_flag */
+	int	extensionTools;		/* as HevcSps' */
 } HevcPps;
 
 typedef struct {
@@ -151,7 +156,14 @@ typedef struct {
 	/* the last independent slice segment: a dependent one takes its header */
 	HevcSlice lastIndependent;
 	int	haveIndependent;
+	/* set by a caller whose engine decodes more than 4:2:0 of 8 and 10 bits
+	   (HEVC_HIGH_*); hevc_init() leaves it 0 */
+	int	highProfiles;
 } HevcState;
+
+#define HEVC_HIGH_422		1	/* 4:2:2 */
+#define HEVC_HIGH_444		2	/* 4:4:4, without separate colour planes */
+#define HEVC_HIGH_12_BITS	4
 
 void hevc_init(HevcState *st);
 int hevc_parse_sps(HevcState *st, BitReader *br, char *err);

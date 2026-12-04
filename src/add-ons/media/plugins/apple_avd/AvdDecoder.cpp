@@ -111,6 +111,12 @@ AvdDecoder::Open(bool fake)
 			return B_NO_MEMORY;
 		}
 		vp9_init(fVp9);
+		// (profiles 1 and 3, twelve bits: the M1's pipe was not seen to
+		// decode them, AvdVp9.cpp; avd_decode: AVD_VP9_HIGH=7 tries them)
+#if defined(AVD_TEST_HOOKS) || !defined(__HAIKU__)
+		if (getenv("AVD_VP9_HIGH") != NULL)
+			fVp9->highProfiles = strtoul(getenv("AVD_VP9_HIGH"), NULL, 0);
+#endif
 	} else if (fCodec == HEVC) {
 		fHevc = new(std::nothrow) HevcState;
 		fHevcSlice = new(std::nothrow) HevcSlice;
@@ -120,6 +126,15 @@ AvdDecoder::Open(bool fake)
 			return B_NO_MEMORY;
 		}
 		hevc_init(fHevc);
+		// 4:2:2, 4:4:4 and twelve bits: the range extension's formats, not
+		// its coding tools
+		fHevc->highProfiles = HEVC_HIGH_422 | HEVC_HIGH_444
+			| HEVC_HIGH_12_BITS;
+#if defined(AVD_TEST_HOOKS) || !defined(__HAIKU__)
+		// (avd_decode: AVD_HEVC_HIGH=1 only 4:2:2, and so on)
+		if (getenv("AVD_HEVC_HIGH") != NULL)
+			fHevc->highProfiles = strtoul(getenv("AVD_HEVC_HIGH"), NULL, 0);
+#endif
 	} else {
 		fH264 = new(std::nothrow) H264State;
 		fSlice = new(std::nothrow) H264Slice;
@@ -365,15 +380,18 @@ narrow_samples(const uint16* source, uint8* target, uint32 count)
 
 /*!	A row of the picture's luma (\a plane 0) or of its chroma pairs (1),
 	cropped, as eight bit samples: where it is, or (more than eight bits)
-	narrowed into \a scratch.
+	narrowed into \a scratch. A 4:4:4 picture's chroma comes as (width + 1)
+	/ 2 pairs, every other one, in fChromaRow (with \a full: all of them,
+	as the other rows, in \a scratch).
 */
 const uint8*
 AvdDecoder::_Row8(const AvdFrame& frame, int plane, uint32 row,
-	uint8* scratch) const
+	uint8* scratch, bool full) const
 {
 	uint32 sampleSize = frame.bitDepth > 8 ? 2 : 1;
 	const uint8* source;
 	uint32 count;
+	bool decimate = false;
 	if (plane == 0) {
 		source = frame.picture.address
 			+ (size_t)(frame.cropTop + row) * frame.stride
@@ -381,12 +399,38 @@ AvdDecoder::_Row8(const AvdFrame& frame, int plane, uint32 row,
 		count = frame.width;
 	} else {
 		// (\a row: of the chroma's own rows, half as many for 4:2:0)
-		uint32 top = frame.chromaFormat == 2 ? frame.cropTop
+		uint32 top = frame.chromaFormat >= 2 ? frame.cropTop
 			: frame.cropTop / 2;
-		source = frame.picture.address + frame.lumaSize
-			+ (size_t)(top + row) * frame.stride
-			+ (size_t)(frame.cropLeft & ~1u) * sampleSize;
-		count = (frame.width + 1) / 2 * 2;
+		if (frame.chromaFormat == 3) {
+			source = frame.picture.address + frame.lumaSize
+				+ (size_t)(top + row) * frame.chromaStride
+				+ (size_t)frame.cropLeft * 2 * sampleSize;
+			count = frame.width * 2;
+			decimate = !full;
+		} else {
+			source = frame.picture.address + frame.lumaSize
+				+ (size_t)(top + row) * frame.chromaStride
+				+ (size_t)(frame.cropLeft & ~1u) * sampleSize;
+			count = (frame.width + 1) / 2 * 2;
+		}
+	}
+	if (decimate) {
+		uint32 pairs = (frame.width + 1) / 2;
+		fChromaRow.resize((size_t)pairs * 2 + 32);
+		uint8* out = fChromaRow.data();
+		if (sampleSize == 1) {
+			for (uint32 i = 0; i < pairs; i++) {
+				out[2 * i] = source[4 * i];
+				out[2 * i + 1] = source[4 * i + 1];
+			}
+		} else {
+			const uint16* wide = (const uint16*)source;
+			for (uint32 i = 0; i < pairs; i++) {
+				uint16 pair[2] = { wide[4 * i], wide[4 * i + 1] };
+				narrow_samples(pair, out + 2 * i, 2);
+			}
+		}
+		return out;
 	}
 	if (sampleSize == 1)
 		return source;
@@ -396,16 +440,16 @@ AvdDecoder::_Row8(const AvdFrame& frame, int plane, uint32 row,
 
 
 /*!	The chroma rows a copy has: those of 4:2:0, or (\a keep422, a 4:2:2
-	picture) all of them. Of a 4:2:2 picture made 4:2:0, every other row
-	is taken. */
+	or 4:4:4 picture) all of them. Of a 4:2:2 or 4:4:4 picture made 4:2:0,
+	every other row is taken. */
 static inline uint32
 chroma_rows(const AvdFrame& frame, bool keep422, uint32& step)
 {
-	if (frame.chromaFormat == 2 && keep422) {
+	if (frame.chromaFormat >= 2 && keep422) {
 		step = 1;
 		return frame.height;
 	}
-	step = frame.chromaFormat == 2 ? 2 : 1;
+	step = frame.chromaFormat >= 2 ? 2 : 1;
 	return (frame.height + 1) / 2;
 }
 
@@ -432,13 +476,18 @@ AvdDecoder::CopyPlanes(const Picture& picture, uint8* target, uint32 stride,
 
 	uint8* chromaTarget = target + (size_t)stride * frame.height;
 	uint32 step;
-	uint32 rows = chroma_rows(frame, keep422 && interleaved, step);
-	uint32 pairs = (frame.width + 1) / 2;
+	bool full = keep422 && interleaved;
+	uint32 rows = chroma_rows(frame, full, step);
+	bool full444 = full && frame.chromaFormat == 3;
+	uint32 pairs = full444 ? frame.width : (frame.width + 1) / 2;
+	// (NV24: chroma rows twice as long as the luma's)
+	uint32 chromaStride = full444 ? stride * 2 : stride;
 	if (interleaved) {
 		for (uint32 row = 0; row < rows; row++) {
-			uint8* targetRow = chromaTarget + (size_t)row * stride;
-			const uint8* source = _Row8(frame, 1, row * step, targetRow);
-			if (!wide)
+			uint8* targetRow = chromaTarget + (size_t)row * chromaStride;
+			const uint8* source = _Row8(frame, 1, row * step, targetRow,
+				full);
+			if (source != targetRow)
 				memcpy(targetRow, source, pairs * 2);
 		}
 		return;
@@ -465,14 +514,19 @@ AvdDecoder::CopyPlanes16(const Picture& picture, uint8* target,
 	const AvdFrame& frame = *fFrames[picture.frame];
 	uint32 step;
 	uint32 rows = chroma_rows(frame, keep422, step);
-	uint32 pairs = (frame.width + 1) / 2;
+	bool full = keep422 && frame.chromaFormat == 3;
+	uint32 pairs = full ? frame.width : (frame.width + 1) / 2;
+	// (P410, P412: chroma rows twice as long as the luma's)
+	uint32 chromaStride = full ? stride * 2 : stride;
 	if (frame.bitDepth <= 8) {
 		// (eight bit pictures as P010, for completeness)
 		for (uint32 row = 0; row < frame.height + rows; row++) {
 			int plane = row < frame.height ? 0 : 1;
 			uint32 planeRow = plane == 0 ? row : (row - frame.height) * step;
-			const uint8* source = _Row8(frame, plane, planeRow, NULL);
-			uint16* targetRow = (uint16*)(target + (size_t)row * stride);
+			const uint8* source = _Row8(frame, plane, planeRow, NULL, full);
+			uint16* targetRow = (uint16*)(target + (plane == 0
+				? (size_t)row * stride : (size_t)stride * frame.height
+					+ (size_t)(row - frame.height) * chromaStride));
 			uint32 count = plane == 0 ? frame.width : pairs * 2;
 			for (uint32 i = 0; i < count; i++)
 				targetRow[i] = (uint16)(source[i] << 8);
@@ -486,13 +540,36 @@ AvdDecoder::CopyPlanes16(const Picture& picture, uint8* target,
 		memcpy(target + (size_t)row * stride,
 			luma + (size_t)row * frame.stride, (size_t)frame.width * 2);
 	}
-	uint32 top = frame.chromaFormat == 2 ? frame.cropTop : frame.cropTop / 2;
-	const uint8* chroma = frame.picture.address + frame.lumaSize
-		+ (size_t)top * frame.stride + (size_t)(frame.cropLeft & ~1u) * 2;
+	uint32 top = frame.chromaFormat >= 2 ? frame.cropTop : frame.cropTop / 2;
 	uint8* chromaTarget = target + (size_t)stride * frame.height;
+	if (frame.chromaFormat == 3) {
+		const uint16* chroma = (const uint16*)(frame.picture.address
+			+ frame.lumaSize + (size_t)top * frame.chromaStride)
+			+ (size_t)frame.cropLeft * 2;
+		for (uint32 row = 0; row < rows; row++) {
+			const uint16* source = (const uint16*)((const uint8*)chroma
+				+ (size_t)row * step * frame.chromaStride);
+			uint16* targetRow = (uint16*)(chromaTarget
+				+ (size_t)row * chromaStride);
+			if (full)
+				memcpy(targetRow, source, (size_t)pairs * 4);
+			else {
+				// every other pair
+				for (uint32 i = 0; i < pairs; i++) {
+					targetRow[2 * i] = source[4 * i];
+					targetRow[2 * i + 1] = source[4 * i + 1];
+				}
+			}
+		}
+		return;
+	}
+	const uint8* chroma = frame.picture.address + frame.lumaSize
+		+ (size_t)top * frame.chromaStride
+		+ (size_t)(frame.cropLeft & ~1u) * 2;
 	for (uint32 row = 0; row < rows; row++) {
 		memcpy(chromaTarget + (size_t)row * stride,
-			chroma + (size_t)row * step * frame.stride, (size_t)pairs * 4);
+			chroma + (size_t)row * step * frame.chromaStride,
+			(size_t)pairs * 4);
 	}
 }
 
@@ -606,7 +683,7 @@ AvdDecoder::CopyPacked(const Picture& picture, uint8* target, uint32 stride,
 	for (uint32 row = 0; row < frame.height; row++) {
 		const uint8* lumaRow = _Row8(frame, 0, row, lumaScratch);
 		const uint8* chromaRow = _Row8(frame, 1,
-			frame.chromaFormat == 2 ? row : row / 2, chromaScratch);
+			frame.chromaFormat >= 2 ? row : row / 2, chromaScratch);
 		uint8* targetRow = target + (size_t)row * stride;
 		if (space == B_YCbCr422)
 			pack_ycbcr422(lumaRow, chromaRow, targetRow, frame.width / 2);
@@ -788,6 +865,7 @@ AvdDecoder::_NewFrame(uint32 width, uint32 height, uint32 cropLeft,
 	frame.stride = fEngine.Stride();
 	frame.bitDepth = fEngine.BitDepth();
 	frame.chromaFormat = fEngine.ChromaFormat();
+	frame.chromaStride = fEngine.ChromaStride();
 	frame.lumaSize = fEngine.LumaSize();
 	frame.cropLeft = cropLeft;
 	frame.cropTop = cropTop;
@@ -1185,13 +1263,8 @@ AvdDecoder::_StartHevcPicture(const HevcSlice& slice, int64 pts)
 	}
 	fAwaitRandomAccess = false;
 
-	if (sps.chromaFormatIdc != 1 || (sps.bitDepthLuma != 8
-			&& sps.bitDepthLuma != 10)
-		|| sps.bitDepthChroma != sps.bitDepthLuma) {
-		return _Fail(B_NOT_SUPPORTED, "the decoder does not do this stream "
-			"yet: chroma format %d, %d/%d bits", sps.chromaFormatIdc,
-			sps.bitDepthLuma, sps.bitDepthChroma);
-	}
+	// (hevc_parse_slice() refused the chroma formats and bit depths not
+	// in highProfiles)
 	if (sps.width < 64 || sps.height < 64 || sps.width > 4096
 		|| sps.height > 4096) {
 		return _Fail(B_NOT_SUPPORTED, "the decoder does 64x64 to 4096x4096, "
@@ -1364,10 +1437,9 @@ AvdDecoder::_Vp9Frame(const uint8* data, size_t size, int64 pts)
 		return _Fail(B_NOT_SUPPORTED, "the decoder does 64x64 to 4096x4096, "
 			"this is %dx%d", frame.width, frame.height);
 	}
-	if (frame.bitDepth != 8 && frame.bitDepth != 10) {
-		return _Fail(B_NOT_SUPPORTED, "the decoder does eight and ten bits, "
-			"this is %d", frame.bitDepth);
-	}
+	// 4:2:0, 4:2:2 or 4:4:4 (vp9_parse_frame() refused the bit depths and
+	// the chroma formats not in highProfiles)
+	uint32 chromaFormat = frame.subsamplingY ? 1 : frame.subsamplingX ? 2 : 3;
 
 	AvdFrame* references[3] = { NULL, NULL, NULL };
 	if (!intra) {
@@ -1384,7 +1456,7 @@ AvdDecoder::_Vp9Frame(const uint8* data, size_t size, int64 pts)
 	}
 
 	status_t status = fEngine.ConfigureVp9(frame.width, frame.height,
-		frame.bitDepth);
+		frame.bitDepth, chromaFormat);
 	if (status != B_OK) {
 		return _Fail(status, "no memory for the decoder: %s",
 			strerror(status));

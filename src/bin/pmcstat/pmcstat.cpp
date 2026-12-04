@@ -95,14 +95,15 @@ print_counts(const cpu_counter_values& counts, bigtime_t cpuTime,
 	if (eCycles > 0 || eInstructions > 0) {
 		uint64 pCycles = cycles - eCycles;
 		uint64 pInstructions = instructions - eInstructions;
-		printf("  performance cores: %llu cycles, %llu instructions"
-			"%s%.3f a cycle\n", (unsigned long long)pCycles,
-			(unsigned long long)pInstructions, pCycles > 0 ? ", " : "",
-			pCycles > 0 ? (double)pInstructions / pCycles : 0.0);
-		printf("  efficiency cores:  %llu cycles, %llu instructions"
-			"%s%.3f a cycle\n", (unsigned long long)eCycles,
-			(unsigned long long)eInstructions, eCycles > 0 ? ", " : "",
-			eCycles > 0 ? (double)eInstructions / eCycles : 0.0);
+		printf("  performance cores: %llu cycles, %llu instructions",
+			(unsigned long long)pCycles, (unsigned long long)pInstructions);
+		if (pCycles > 0)
+			printf(", %.3f a cycle", (double)pInstructions / pCycles);
+		printf("\n  efficiency cores:  %llu cycles, %llu instructions",
+			(unsigned long long)eCycles, (unsigned long long)eInstructions);
+		if (eCycles > 0)
+			printf(", %.3f a cycle", (double)eInstructions / eCycles);
+		printf("\n");
 	}
 	if (cpuTime > 0) {
 		printf("%22.3f  s processor time (%.2f GHz on average)\n",
@@ -278,6 +279,33 @@ main(int argc, const char** argv)
 		printf("%s: %" B_PRIu32 " CPUs, counting %s (%" B_PRIu32
 			" users)\n", info.name, info.cpu_count,
 			info.users > 0 ? "on" : "off", info.users);
+		if (info.sampling) {
+			printf("sampling for the profiler (profile -e): %" B_PRIu64
+				" samples so far\n", info.overflows);
+		}
+		return 0;
+	}
+	if (strcmp(option, "-T") == 0 && argc >= 4) {
+		// the lab's test of the overflow interrupt: -T preset spin [counter]
+		cpu_counters_sampling_test test;
+		memset(&test, 0, sizeof(test));
+		test.preset = strtoull(argv[2], NULL, 0);
+		test.spin = strtoull(argv[3], NULL, 0);
+		test.counter = argc > 4 ? atoi(argv[4]) : 0;
+		status_t status = counters_call(CPU_COUNTERS_TEST_SAMPLING, &test,
+			sizeof(test));
+		if (status != B_OK) {
+			fprintf(stderr, "test: %s\n", strerror(status));
+			return 1;
+		}
+		printf("PMCR0 armed %#llx after %#llx, PMSR after %#llx, counter "
+			"armed %#llx after %#llx, interrupts %llu\n",
+			(unsigned long long)test.control_armed,
+			(unsigned long long)test.control_after,
+			(unsigned long long)test.status_after,
+			(unsigned long long)test.counter_armed,
+			(unsigned long long)test.counter_after,
+			(unsigned long long)test.interrupts);
 		return 0;
 	}
 	if (strcmp(option, "-1") == 0)
