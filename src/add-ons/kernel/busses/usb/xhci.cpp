@@ -16,6 +16,7 @@
 
 #include <ACPI.h>
 #include <bus/PCI.h>
+#include <bus/PCIDma.h>
 #include <USB3.h>
 #include <KernelExport.h>
 
@@ -204,6 +205,35 @@ register_device(device_node* parent)
 }
 
 
+/*!	Whether the controller sees memory only through an IOMMU that cannot
+	be bypassed (PCIe on Apple Silicon: the USB-A ports of an M1 Mac mini and
+	the two extra ports of the four-port iMac are xHCI controllers there).
+	This driver gives the controller physical addresses, which it would
+	then reach nowhere: it leaves such a controller alone and says so.
+*/
+static bool
+xhci_behind_iommu(pci_device_module_info* pci, pci_device* device)
+{
+	pci_dma_module_info* dma;
+	if (get_module(B_PCI_DMA_MODULE_NAME, (module_info**)&dma) != B_OK)
+		return false;
+	pci_info info;
+	pci->get_pci_info(device, &info);
+	pci_dma_info dmaInfo = {};
+	bool translated = dma->get_info(info.bus, info.device, info.function,
+			&dmaInfo) == B_OK
+		&& dmaInfo.translated;
+	put_module(B_PCI_DMA_MODULE_NAME);
+	if (translated) {
+		dprintf("xhci: %04x:%04x at %u:%u:%u reaches memory only through an "
+			"IOMMU, which this driver cannot use yet: not attached\n",
+			info.vendor_id, info.device_id, info.bus, info.device,
+			info.function);
+	}
+	return translated;
+}
+
+
 static float
 supports_device(device_node* parent)
 {
@@ -237,6 +267,8 @@ supports_device(device_node* parent)
 			(void**)&device);
 		TRACE_MODULE("XHCI Device found!\n");
 
+		if (xhci_behind_iommu(pci, device))
+			return 0.0f;
 		return 0.8f;
 	}
 
