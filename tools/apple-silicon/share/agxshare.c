@@ -19,6 +19,7 @@
  *   churn      N export/import/close rounds (default 20000)
  *
  *   agxshare [test ...]       (default: all of them but churn, then churn)
+ *   agxshare stats            the driver's counts (after other tests)
  *
  * After every test the driver's counts (APPLE_AGX_HAIKU_NR_STATS) must be
  * back where they were: buffers, sync objects, object descriptors, shared
@@ -813,7 +814,18 @@ run(const char* name, test_function function, int rounds)
 int
 main(int argc, char** argv)
 {
+	// (no output twice from the children fork() makes)
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	int device = open_device();
+	if (argc > 1 && strcmp(argv[1], "stats") == 0) {
+		struct apple_agx_haiku_stats s = stats(device);
+		printf("files %u buffers %u (%llu bytes) syncobjs %u object fds %u "
+			"shared buffers %u deferred %llu bytes jobs in flight %u\n",
+			s.files, s.buffers, (unsigned long long)s.buffer_bytes,
+			s.syncobjs, s.object_fds, s.shared_buffers,
+			(unsigned long long)s.deferred_bytes, s.jobs_in_flight);
+		return 0;
+	}
 	struct drm_get_cap cap = { DRM_CAP_PRIME, 0 };
 	if (agx(device, APPLE_AGX_HAIKU_NR_GET_CAP, &cap, sizeof(cap)) != 0
 		|| cap.value != (DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT)) {
