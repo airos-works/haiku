@@ -660,6 +660,7 @@ arm64_psci_conduit()
 
 
 void arm64_cpu_idle_init();
+void arm64_apple_cpu_counters_init();
 
 
 status_t
@@ -667,6 +668,9 @@ arch_cpu_init_post_modules(kernel_args *args)
 {
 	arm64_cpu_idle_init();
 	arm64_suspend_init();
+	// Apple's performance monitor for the cycle and instruction counts of
+	// threads (nothing on other cores)
+	arm64_apple_cpu_counters_init();
 
 	if (sAppleWatchdog != NULL) {
 		sAppleHardwareWatchdog.max_timeout

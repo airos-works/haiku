@@ -142,6 +142,10 @@ typedef struct {
 	/* references, 8.2.5 */
 	H264Ref	refs[H264_MAX_REFS];
 	int	maxLongTermFrameIdx;	/* -1 = "no long-term frame indices" */
+
+	/* set by a caller whose engine decodes 4:2:2 and ten bit pictures
+	   (High 10, High 4:2:2); h264_init() leaves it 0: 4:2:0, 8 bit only */
+	int	highProfiles;
 } H264State;
 
 void h264_init(H264State *st);

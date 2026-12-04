@@ -967,9 +967,8 @@ AppleAVD::Decode(uint32 client, uint32 pipeIndex, const uint32* userWords,
 	uint32 count, uint32 submits, bigtime_t timeout, uint32* _status,
 	uint32* _pipeTime)
 {
-	// VP9 has no word builder yet
-	if (pipeIndex != APPLE_AVD_PIPE_H264 && pipeIndex != APPLE_AVD_PIPE_HEVC)
-		return B_NOT_SUPPORTED;
+	if (pipeIndex >= B_COUNT_OF(kPipes))
+		return B_BAD_VALUE;
 	if (count == 0 || count > APPLE_AVD_MAX_WORDS
 		|| !IS_USER_ADDRESS(userWords) || submits > APPLE_AVD_MAX_SUBMITS) {
 		return B_BAD_VALUE;
@@ -1029,8 +1028,8 @@ AppleAVD::Decode(uint32 client, uint32 pipeIndex, const uint32* userWords,
 		done += n;
 	}
 	if (result == B_OK) {
-		// the post-processing pipe: the start word, then (HEVC, a picture
-		// of several tiles) one more for each further tile (m1n1's
+		// the post-processing pipe: the start word, then (HEVC and VP9, a
+		// picture of several tiles) one more for each further tile (m1n1's
 		// fw/avd, MIT; how often: the Asahi Linux driver)
 		_Write(AVD_SUBMIT, AVD_EXEC_START | pipe.execMask | (fifo << 4)
 			| 7);

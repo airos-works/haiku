@@ -81,6 +81,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	passwd
 	pc
 	ping
+	pmcstat@arm64
 	pkgman
 	prio
 	profile

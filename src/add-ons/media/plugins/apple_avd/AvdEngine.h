@@ -11,11 +11,13 @@
 #include "AvdDevice.h"
 #include "h264_parse.h"
 #include "hevc_parse.h"
+#include "vp9_parse.h"
 
 
 /*!	A picture in the decoder's memory and what the decoder keeps of it. */
 struct AvdFrame {
-	AvdBuffer	picture;	// NV12: luma, then Cb and Cr in pairs
+	AvdBuffer	picture;	// NV12 (P010 for more than eight bits): luma,
+							// then Cb and Cr in pairs
 	AvdBuffer	reference;	// the pipes' own copy, for prediction ("RVRA")
 	AvdBuffer	motion;		// its motion vectors
 	int32		poc;
@@ -29,7 +31,11 @@ struct AvdFrame {
 	bool		intra;		// HEVC: decoded as intra, no motion vectors kept
 	uint32		latency;	// HEVC: pictures decoded since it waits (C.5.2)
 	// the picture's geometry, for copying it out
+	uint32		referenceOffsets[4];	// of the parts of "reference"
 	uint32		stride;
+	uint32		bitDepth;	// 8, or 10: two bytes a sample (P010)
+	uint32		chromaFormat;	// 1 (4:2:0) or 2 (4:2:2: chroma rows as many
+								// as luma rows)
 	size_t		lumaSize;	// where the chroma starts
 	uint32		cropLeft;
 	uint32		cropTop;
@@ -38,7 +44,10 @@ struct AvdFrame {
 
 	AvdFrame() : poc(0), pts(0), order(0), current(false), waiting(false),
 		ready(0), held(0), corrupt(false), intra(false), latency(0), stride(0),
-		lumaSize(0), cropLeft(0), cropTop(0), width(0), height(0) {}
+		bitDepth(8), chromaFormat(1), lumaSize(0), cropLeft(0), cropTop(0),
+		width(0), height(0)
+		{ referenceOffsets[0] = referenceOffsets[1] = referenceOffsets[2]
+			= referenceOffsets[3] = 0; }
 };
 
 
@@ -55,8 +64,9 @@ struct AvdHevcSegment {
 };
 
 
-/*!	H.264 and HEVC on the M1's video decoder: the buffers of a stream and
-	a picture as the pipe's instruction words (HEVC: AvdHevc.cpp; a
+/*!	H.264, HEVC and VP9 on the M1's video decoder: the buffers of a stream
+	and a picture as the pipe's instruction words (VP9: AvdVp9.cpp; HEVC:
+	AvdHevc.cpp; a
 	picture's words are made when all its slice segments are in, as the
 	first ones depend on the later ones).
 
@@ -113,6 +123,22 @@ public:
 			status_t			EndHevcPicture(const HevcState& state,
 									AvdFrame& current,
 									AvdFrame* const* frames);
+			/*!	VP9 (AvdVp9.cpp): the stream's geometry, as for H.264; the
+				buffers between the frames go when it changes. */
+			status_t			ConfigureVp9(uint32 width, uint32 height,
+									uint32 bitDepth);
+			/*!	Decodes a frame (\a data, \a size: all of it, headers
+				included). \a references: LAST, GOLDEN and ALTREF (not
+				for intra frames); \a previous: the frame decoded before
+				(VARIANT_COLOCATED_PAIR only). \a counts: where the
+				symbol counts go, for the backward adaptation (NULL:
+				not wanted). */
+			status_t			DecodeVp9Frame(const Vp9Frame& frame,
+									AvdFrame& current,
+									AvdFrame* const references[3],
+									AvdFrame* previous, const uint8* data,
+									size_t size, Vp9Counts* counts);
+
 			//!	How many slice segments the picture has so far.
 			uint32				HevcSegments() const
 									{ return fHevcSegmentCount; }
@@ -121,10 +147,14 @@ public:
 			uint32				CodedWidth() const { return fWidth; }
 			uint32				CodedHeight() const { return fHeight; }
 			uint32				Stride() const { return fStride; }
+			uint32				BitDepth() const { return fBitDepth; }
+			uint32				ChromaFormat() const { return fChromaFormat; }
 			size_t				LumaSize() const { return fLumaSize; }
 			size_t				PictureSize() const { return fPictureSize; }
 			size_t				ReferenceSize() const
 									{ return fReferenceSize; }
+			const uint32*		ReferenceOffsets() const
+									{ return fReferenceOffsets; }
 			size_t				MotionSize() const { return fMotionSize; }
 			uint32				LastStatus() const { return fLastStatus; }
 			const char*			LastError() const { return fError; }
@@ -149,7 +179,13 @@ private:
 			int32				_DpbIndex(int32 frame) const;
 			status_t			_GrowSliceBuffer(size_t needed);
 			void				_ConfigureOutput(uint32 width, uint32 height,
-									uint32 chromaFormat);
+									uint32 chromaFormat, uint32 bitDepth);
+
+			// VP9
+			void				_Vp9Probabilities(const Vp9Frame& frame,
+									uint8* target);
+			void				_Vp9Counts(const uint32* source,
+									Vp9Counts& counts);
 
 			// HEVC
 			void				_HevcHeader(const HevcState& state,
@@ -174,6 +210,7 @@ private:
 			uint32				fWidth;		// coded, luma samples
 			uint32				fHeight;
 			uint32				fChromaFormat;
+			uint32				fBitDepth;	// of the output and references
 			uint32				fStride;
 			size_t				fLumaSize;
 			size_t				fPictureSize;
@@ -209,6 +246,19 @@ private:
 			uint32				fColumnBoundary[HEVC_MAX_TILE_COLUMNS + 1];
 			uint32				fRowBoundary[HEVC_MAX_TILE_ROWS + 1];
 			uint32				fHevcVariant;	// experiments (AvdHevc.cpp)
+
+			// VP9
+			bool				fVp9;		// configured for it
+			AvdBuffer			fVp9Buffers;	// kept between the frames
+			uint32				fVp9Offsets[10];
+			uint32				fVp9BuffersWidth;	// made for
+			uint32				fVp9BuffersHeight;
+			uint32				fVp9Width;		// the frame's
+			uint32				fVp9Height;
+			uint32				fVp9Variant;	// experiments (AvdVp9.cpp)
+			bool				fVp9HaveLast;
+			bool				fVp9LastSegmentation;
+			bool				fVp9LastIntra;
 			char				fError[96];
 #ifdef AVD_TEST_HOOKS
 			TestHook			fTestHook;
