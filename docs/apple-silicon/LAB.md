@@ -3555,6 +3555,62 @@ wayland-scanner in PATH); vkagx and vksparse also build on Fedora.
 `LD_PRELOAD=segvtrace.so` prints where a program crashed (arm64 has no
 Debugger).
 
+### Vulkan follow-ups (2026-12-05, branch `vk-followups`)
+
+airos-works/mesa `airos-25.3.6-asahi` 2af82c81 to 106bfdba,
+airos-works/wayland-server `vk-followups` 3a01ecf to 6a91e23, airos-ci
+branch `m1-vk-followups` (the pins and vkcube's patch). Nothing in the
+Haiku tree changes but this page.
+
+- **A lost GPU is VK_ERROR_DEVICE_LOST** (airos-works/haiku#332):
+  honeykrisp's `queue_submit_single()` returns it for a submission
+  `apple_agx` refuses (it asserted), and the queue and device are lost
+  from then on; a wait that `apple_agx` fails (ECANCELED, ENODEV, EIO) sets
+  the device lost too (`vk_drm_syncobj.c`, it was VK_ERROR_UNKNOWN); no
+  queue from the kernel fails `vkCreateDevice()` with it. vkcube (a
+  release build: no asserts, its frame loop went on with the error) prints
+  `vkcube: VK_ERROR_DEVICE_LOST: the GPU is lost` and exits with 1
+  (airos-ci's Vulkan-Tools patch).
+- **Exits** (#291): the in-process server's loopers kept dispatching while
+  `exit()` destroyed libbe's statics under them. The server now holds its
+  own looper, its windows and its application locked from an `atexit()`
+  hook on (which runs before libbe's destructors). On an x86_64 QEMU (CI
+  image of 2026-12-04; `wltest exit 3 dc`: a window, three frames, its
+  destroy requests queued, `wl_display_disconnect()` with the arm64
+  libwayland's disconnect call, `exit()`): the old server ended in the
+  debugger in 89 of 100 exits ("looper must be locked before proceeding"),
+  the new one in 0 of 400; without the disconnect 51 of 100 against 0 of
+  800. A libbe change alone (BLooper dispatching nothing when it cannot
+  lock itself) still gave 89 of 100: the window threads' path is the
+  server's (`WaylandEnv`), so libbe is unchanged.
+- **No processor copy into wl_shm** (#289): the server offers
+  `haiku_shm_area_v1`, wl_shm pools over areas of the client's team; the
+  WSI hands the buffer the GPU blits each frame into (honeykrisp's mapping
+  of it is an area) to the server as it is (`WSI_WL_BUFFER_HAIKU_AREA`).
+  The server's clone is named "wl_shm", as vkswap expects.
+- **Into the screen** (#289): toplevels are `BDirectWindow`s
+  (`B_DIRECT_DEVICE_PIXELS`) where `/dev/graphics/apple_agx/0` exists
+  (`HAIWAY_DIRECT_WINDOWS=0|1` overrides). At each present the WSI asks
+  the server where the frame may go (`haiku_wl_direct.h`: the surface's
+  view on the screen, clipped, up to 64 rectangles) and adds one compute
+  dispatch to the present's submission, after the blit, that copies the
+  blit's buffer into the frame buffer object (`APPLE_AGX_HAIKU_NR_FRAME_BUFFER`,
+  as GL's direct present) in the frame buffer's format, enlarged at 200 %
+  (nearest) or filtered at fractional scales; the server does not draw
+  that commit again and marks app_server's copy of the screen stale there.
+  `MESA_VK_WSI_HAIKU_DIRECT=0` turns it off; `MESA_VK_WSI_HAIKU_DIRECT_TRACE=1`
+  and `HAIWAY_DIRECT_TRACE=1` say what happens. The server's side was
+  tried on the x86_64 QEMU (`wltest direct 150 cover`, the API driven by a
+  test client without a GPU): attached, 149 of 150 frames given a target
+  (the first before the window was connected), one rectangle at the
+  window's place, two while a native window covered half of it, one again
+  after; frame callbacks every frame.
+
+Not yet on the Mac (it was busy): everything above. Image:
+`/mnt/HaikuWork/m1imac/build-vk` (`UserBuildConfig` names
+`image-inputs-vk2/apple-agx`, airos-ci's `deps/build-gl.sh` staging of
+`m1-vk-followups`); the test client is `/data1/scratch/hkvk/wltest`.
+
 ### Not done, and how
 
 1. **The firmware log channel** delivered no message in any boot, not
