@@ -325,10 +325,12 @@ SpeechRecognizerData::Init(const char* directory,
 
 	if (!fModel.GetPath(info.decoder, path, sizeof(path)))
 		return B_NAME_TOO_LONG;
-	// The decoder goes where the encoder went, so that a device that
-	// takes part of the model has all of it to itself.
-	BNeuralDevice encoderDevice(fEncoder.Device());
-	status = fDecoder.SetTo(path, &encoderDevice, flags, error);
+	// A device the caller named takes both. Otherwise each network goes
+	// where it runs fastest: the two are very different work (the encoder
+	// a few large products of matrices once a window, the decoder small
+	// ones once a token), and a graphics processor that is the better
+	// choice for one may be the worse for the other.
+	status = fDecoder.SetTo(path, device, flags, error);
 	if (status != B_OK)
 		return status;
 
