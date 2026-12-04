@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src bin nvram ;
+
+# Prints the variables of an Apple Silicon Mac's NVRAM (read only), from
+# the apple_nvram driver.
+Application nvram :
+	nvram.cpp
+	: [ TargetLibstdc++ ]
+;

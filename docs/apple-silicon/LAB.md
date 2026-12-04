@@ -4073,6 +4073,43 @@ status register every 20 ms while it waits, so a lost word would cost
    buffers, reference caches) for the next is not known. Pictures of
    different clients interleave byte-exact in the soak.
 
+## The NVRAM, read only (2026-12-05)
+
+The Mac's NVRAM (what macOS' `nvram` shows: the startup disk, the startup
+chime's volume, the language, auto-boot, ...) is the "nvram" partition of
+the SPI NOR flash: 1 MiB at 0x700000, behind the controller at 0x235104000
+(`apple,spi`, chip select 0, 25 MHz from a 200 MHz clock), which m1n1
+names in the device tree's alias `nvram` from Apple's.
+
+- `src/add-ons/kernel/drivers/misc/apple_nvram`: `/dev/misc/apple_nvram`
+  reads as the raw partition. At the first open it powers the controller
+  (domain spi1), selects its pins, reads the whole partition with the
+  flash's READ command (0x03) and switches the domain off again if it was
+  off; the bytes stay in memory until the last close. **There is no write
+  path**: the device opens only read-only (`O_RDWR`/`O_WRONLY`: "Operation
+  not allowed"), its write hook refuses, and READ is the only command in
+  the source (no write enable, erase or program). The SPI part follows
+  OpenBSD's aplspi.c (ISC).
+- `src/bin/nvram`: `nvram` prints the current bank's variables like
+  macOS' `nvram -p` (bytes outside printable ASCII as `%xx`); `nvram
+  boot-volume auto-boot` only those; `-v` the banks and each variable's
+  kind (`common:`/`system:`); `-x` everything escaped; `-f file` a saved
+  copy. Formats after Asahi's MIT apple-nvram crate (asahi-nvram): v3
+  (banks of 64 KiB, store header "3VVN", the highest generation current,
+  CRC-checked records) and the older CHRP v1/v2. The values of
+  `preferred-networks`, `current-network`, `BluetoothUHEDevices` and
+  `BluetoothInfo` (macOS' Wi-Fi passwords and Bluetooth link keys) are
+  never printed, only their sizes.
+
+Seen on the lab iMac: 16 banks, 8 in use (generations 919 to 926), the
+current one with 42 variables; 1 MiB read in 1.09 s. All 38 values that
+can be shown are byte for byte what Fedora's `asahi-nvram read` printed a
+few minutes earlier (the 4 with keys not compared). A write to the device
+is refused at open.
+
+	nvram -v | head; nvram boot-volume SystemAudioVolume auto-boot
+	echo x | dd of=/dev/misc/apple_nvram      # "Operation not allowed"
+
 ## The install on the internal SSD
 
 - Partition 10 "airOS" (blocks 89056006 to 98784773, 37 GiB) was made in free
