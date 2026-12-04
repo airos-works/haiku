@@ -15,6 +15,7 @@
 
 #include <smp.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,6 +26,8 @@
 #include <arch/smp.h>
 #include <boot/kernel_args.h>
 #include <cpu.h>
+#include <safemode.h>
+#include <driver_settings.h>
 #include <generic_syscall.h>
 #include <interrupts.h>
 #include <spinlock_contention.h>
@@ -1316,6 +1319,138 @@ smp_cpu_rendezvous(uint32* var)
 
 	while (*var < (uint32)sNumCPUs)
 		cpu_wait((int32*)var, sNumCPUs);
+}
+
+
+/*!	The ICI watch: a thread that looks four times a second for a CPU whose
+	mailbox has held a message for a second (an ICI that did not arrive,
+	or a CPU that does not take interrupts any more) and for the pool of
+	messages running low, which hangs every sender (they wait for a free
+	message with interrupts off). It says so in the syslog and sends the
+	CPU's interrupt again, without another message.
+*/
+/*!	What a CPU that takes no interrupts is doing, as well as that can be
+	told from outside: the words of its thread's kernel stack that look
+	like addresses of the kernel's code (return addresses of the calls it
+	is in, and older ones), with where they are on the stack. The address
+	of this function says where the kernel is. */
+static void
+dump_stuck_stack(int32 cpu, Thread* thread)
+{
+	addr_t self = (addr_t)&dump_stuck_stack;
+	addr_t low = self > 0x400000 ? self - 0x400000 : 0;
+	addr_t high = self + 0x400000;
+	dprintf("smp: CPU %" B_PRId32 ": kernel stack of thread %" B_PRId32
+		" %#" B_PRIxADDR " - %#" B_PRIxADDR ", this function at %#"
+		B_PRIxADDR "\n", cpu, thread->id, thread->kernel_stack_base,
+		thread->kernel_stack_top, self);
+
+	char line[256];
+	int32 length = 0;
+	int32 found = 0;
+	for (addr_t address = thread->kernel_stack_base;
+			address + sizeof(addr_t) <= thread->kernel_stack_top && found < 96;
+			address += sizeof(addr_t)) {
+		addr_t value = *(addr_t*)address;
+		if (value < low || value >= high || (value & 3) != 0)
+			continue;
+		found++;
+		length += snprintf(line + length, sizeof(line) - length, " %#"
+			B_PRIxADDR "@%#" B_PRIxADDR, value,
+			thread->kernel_stack_top - address);
+		if (length > 200) {
+			dprintf("smp: stack:%s\n", line);
+			length = 0;
+		}
+	}
+	if (length > 0)
+		dprintf("smp: stack:%s\n", line);
+}
+
+
+static int32
+ici_watch(void*)
+{
+	int32 seen[SMP_MAX_CPUS] = {};
+	int32 reports = 0;
+	int32 lowReports = 0;
+
+	// on the boot CPU, which takes the device interrupts when they are
+	// not spread ("irq_routing false"): the syslog has to reach the disk
+	while (smp_get_current_cpu() != 0)
+		snooze(10000);
+	thread_pin_to_current_cpu(thread_get_current_thread());
+
+	for (;;) {
+		snooze(250000);
+		for (int32 i = 0; i < sNumCPUs; i++) {
+			struct smp_msg* msg = atomic_pointer_get(&gCPU[i].cpu_msg);
+			if (msg == NULL || gCPU[i].disabled) {
+				seen[i] = 0;
+				continue;
+			}
+			if (++seen[i] < 4)
+				continue;
+			seen[i] = 0;
+
+			Thread* running = gCPU[i].running_thread;
+			if (reports++ < 100 || reports % 1000 == 0) {
+				dprintf("smp: CPU %" B_PRId32 " has not taken its ICI messages "
+					"for a second (first: %" B_PRId32 ", flags %#" B_PRIx32
+					"), %" B_PRId32 " free; it runs thread %" B_PRId32 " (%s), "
+					"invoke_scheduler %d; sending its interrupt again (%"
+					B_PRId32 ")\n", i, msg->message, msg->flags,
+					atomic_get(&sFreeMessageCount),
+					running != NULL ? running->id : -1,
+					running != NULL ? running->name : "?",
+					(int)gCPU[i].invoke_scheduler, reports);
+				if (reports <= 3 && running != NULL)
+					dump_stuck_stack(i, running);
+			}
+			if (i != smp_get_current_cpu()) {
+				cpu_status state = disable_interrupts();
+				arch_smp_send_ici(i);
+				restore_interrupts(state);
+			}
+		}
+
+		int32 free = atomic_get(&sFreeMessageCount);
+		if (free < sNumCPUs && (lowReports++ < 100 || lowReports % 1000 == 0)) {
+			dprintf("smp: only %" B_PRId32 " ICI messages free\n", free);
+		}
+	}
+	return 0;
+}
+
+
+/*!	Starts the ICI watch when the kernel settings ask for it:
+	"ici_watch true" (a diagnosis tool, off by default: it wakes the boot
+	CPU four times a second). */
+void
+smp_start_ici_watch()
+{
+	if (sNumCPUs < 2)
+		return;
+	void* settings = load_driver_settings(B_SAFEMODE_DRIVER_SETTINGS);
+	bool wanted = false;
+	if (settings != NULL) {
+		wanted = get_driver_boolean_parameter(settings, "ici_watch", false,
+			true);
+		unload_driver_settings(settings);
+	}
+	settings = load_driver_settings("kernel");
+	if (settings != NULL) {
+		wanted |= get_driver_boolean_parameter(settings, "ici_watch", false,
+			true);
+		unload_driver_settings(settings);
+	}
+	if (!wanted)
+		return;
+	dprintf("smp: ICI watch on\n");
+	thread_id thread = spawn_kernel_thread(&ici_watch, "ici watch",
+		B_URGENT_PRIORITY, NULL);
+	if (thread >= 0)
+		resume_thread(thread);
 }
 
 
