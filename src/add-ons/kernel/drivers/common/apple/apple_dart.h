@@ -70,9 +70,35 @@ public:
 			status_t			MirrorStream(uint32 stream, AppleDart& primary);
 
 	/*!	Switches the stream's translation off and frees its tables (of a
-		mirror: only the former). The device behind it has to be stopped.
+		mirror: only the former), those of every address space it has. The
+		device behind it has to be stopped.
 	*/
 			status_t			DetachStream(uint32 stream);
+
+	/*!	Several address spaces for one attached stream, of which the
+		hardware uses one at a time: for a device that works for several
+		programs in turn, none of which may reach another's memory (the
+		video decoder's clients). AttachStream() makes space 0 and selects
+		it. CreateAddressSpace() makes another one, empty, with the same
+		window; SelectAddressSpace() puts a space's table into the stream's
+		TTBR and flushes the TLB, so the device must be idle when it is
+		called. Map(), MapAt(), MapPages(), Unmap() and Translate() work in
+		the space selected last. Not for an adopted or mirrored stream.
+	*/
+			status_t			CreateAddressSpace(uint32 stream,
+									uint32* _space);
+			status_t			SelectAddressSpace(uint32 stream,
+									uint32 space);
+	//!	Not the selected one, nor space 0.
+			status_t			DeleteAddressSpace(uint32 stream,
+									uint32 space);
+			uint32				SelectedAddressSpace(uint32 stream) const;
+
+	/*!	After the DART lost its registers (a power cycle of its domain, the
+		tables in memory kept): the stream translates again with the tables
+		of the selected address space, everything mapped where it was.
+	*/
+			status_t			RestoreStream(uint32 stream);
 
 	/*!	For a DART that was adopted: Map() of the stream hands out device
 		addresses from \a windowBase on (a multiple of 32 MiB, below 4 GiB),
@@ -143,6 +169,10 @@ private:
 			bool				fHandlerInstalled;
 			bool				fAdopted;
 			Stream*				fStreams[16];
+				// the selected address space of each stream
+			Stream*				fSpaces[16];
+				// all of them, a list through Stream::nextSpace
+			uint32				fNextSpace;
 			int32				fFaults;
 			AppleDart*			fMirrors[4];
 			uint32				fMirrorStreams[4];

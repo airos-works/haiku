@@ -80,6 +80,9 @@ public:
 			bigtime_t			PipeTime() const
 									{ return fDevice.PipeTime(); }
 			const AvdDevice&	Device() const { return fDevice; }
+#ifdef AVD_TEST_HOOKS
+			AvdEngine&			Engine() { return fEngine; }
+#endif
 
 private:
 			status_t			_Fail(status_t status, const char* format,

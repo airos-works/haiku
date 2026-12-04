@@ -14,6 +14,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <algorithm>
+#include <vector>
+
 #include <Architecture.h>
 #include <AutoDeleter.h>
 #include <Autolock.h>
@@ -303,6 +306,13 @@ AddOnManager::GetCodecInfo(media_codec_info* _codecInfo,
 // #pragma mark -
 
 
+static bool
+compare_ref_names(const entry_ref& a, const entry_ref& b)
+{
+	return strcmp(a.name, b.name) < 0;
+}
+
+
 void
 AddOnManager::RegisterAddOns()
 {
@@ -323,14 +333,22 @@ AddOnManager::RegisterAddOns()
 
 	MemoryDeleter directoriesDeleter(directories);
 
-	BPath path;
+	// The add-ons of a directory go in by name: of two decoders for one
+	// format the first one registered gets it, and a hardware decoder is
+	// called "00_..." to come before the FFmpeg add-on. BFS gives a
+	// directory's entries by name, packagefs in the order of the packages'
+	// contents (on the arm64 images "ffmpeg" before "00_apple_avd").
 	for (uint i = 0; i < directoryCount; i++) {
 		BDirectory directory;
-		if (directory.SetTo(directories[i]) == B_OK) {
-			entry_ref ref;
-			while(directory.GetNextRef(&ref) == B_OK)
-				_RegisterAddOn(ref);
-		}
+		if (directory.SetTo(directories[i]) != B_OK)
+			continue;
+		std::vector<entry_ref> refs;
+		entry_ref ref;
+		while (directory.GetNextRef(&ref) == B_OK)
+			refs.push_back(ref);
+		std::sort(refs.begin(), refs.end(), compare_ref_names);
+		for (size_t j = 0; j < refs.size(); j++)
+			_RegisterAddOn(refs[j]);
 	}
 }
 

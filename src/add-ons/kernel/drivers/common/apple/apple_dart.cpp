@@ -101,6 +101,10 @@ struct AppleDart::Stream {
 	uint32	used[DART_WINDOW_PAGES / 32];
 	uint32	usedPages;
 	uint32	next;
+	uint32	space;
+		// its number (AttachStream()'s is 0)
+	AppleDart::Stream* nextSpace;
+		// the stream's next address space
 };
 
 
@@ -118,6 +122,8 @@ AppleDart::AppleDart()
 {
 	mutex_init(&fLock, "apple dart");
 	memset(fStreams, 0, sizeof(fStreams));
+	memset(fSpaces, 0, sizeof(fSpaces));
+	fNextSpace = 1;
 	memset(fMirrors, 0, sizeof(fMirrors));
 	memset(fMirrorStreams, 0, sizeof(fMirrorStreams));
 }
@@ -418,6 +424,7 @@ AppleDart::AttachStream(uint32 streamIndex, uint64 windowBase)
 	_Write(DART_TCR(streamIndex), DART_TCR_TRANSLATE_ENABLE);
 
 	fStreams[streamIndex] = stream;
+	fSpaces[streamIndex] = stream;
 	TRACE_ALWAYS("%#" B_PRIxPHYSADDR ": stream %" B_PRIu32 " translating "
 		"(table at %#" B_PRIxPHYSADDR ", TCR %#" B_PRIx32 ", TTBR %#" B_PRIx32
 		")\n", fBase, streamIndex, stream->l1.physical_address,
@@ -524,12 +531,145 @@ AppleDart::DetachStream(uint32 streamIndex)
 	if (stream == NULL)
 		return B_OK;
 	fStreams[streamIndex] = NULL;
-	if (!stream->adopted)
-		_FreeStream(stream);
-	else {
+	if (stream->adopted) {
 		delete_area(stream->l1.area);
 		free(stream);
+		return B_OK;
 	}
+	Stream* space = fSpaces[streamIndex];
+	fSpaces[streamIndex] = NULL;
+	while (space != NULL) {
+		Stream* next = space->nextSpace;
+		_FreeStream(space);
+		space = next;
+	}
+	return B_OK;
+}
+
+
+status_t
+AppleDart::CreateAddressSpace(uint32 streamIndex, uint32* _space)
+{
+	if (fRegisters == NULL)
+		return B_NO_INIT;
+	if (streamIndex >= DART_STREAM_COUNT || _space == NULL)
+		return B_BAD_VALUE;
+	MutexLocker locker(fLock);
+	Stream* selected = fStreams[streamIndex];
+	if (selected == NULL)
+		return B_NO_INIT;
+	if (selected->adopted || fMirrorCount > 0)
+		return B_NOT_ALLOWED;
+
+	Stream* stream = allocate_stream(selected->windowBase,
+		selected->windowPages);
+	if (stream == NULL)
+		return B_NO_MEMORY;
+	status_t status = _AllocateTable(stream->l1);
+	if (status != B_OK) {
+		free(stream);
+		return status;
+	}
+	memset(stream->l1.entries, 0, APPLE_DART_PAGE_SIZE);
+	stream->space = fNextSpace++;
+	stream->nextSpace = fSpaces[streamIndex];
+	fSpaces[streamIndex] = stream;
+	*_space = stream->space;
+	return B_OK;
+}
+
+
+status_t
+AppleDart::SelectAddressSpace(uint32 streamIndex, uint32 space)
+{
+	if (fRegisters == NULL)
+		return B_NO_INIT;
+	if (streamIndex >= DART_STREAM_COUNT)
+		return B_BAD_VALUE;
+	MutexLocker locker(fLock);
+	if (fStreams[streamIndex] == NULL)
+		return B_NO_INIT;
+	if (fStreams[streamIndex]->space == space)
+		return B_OK;
+	Stream* stream = fSpaces[streamIndex];
+	while (stream != NULL && stream->space != space)
+		stream = stream->nextSpace;
+	if (stream == NULL)
+		return B_BAD_VALUE;
+
+	_Write(DART_TTBR(streamIndex, 0),
+		(uint32)(stream->l1.physical_address >> DART_TTBR_SHIFT)
+			| DART_TTBR_VALID);
+	fStreams[streamIndex] = stream;
+	// nothing of the space before may stay in the TLB
+	_FlushTlb(streamIndex);
+	return B_OK;
+}
+
+
+status_t
+AppleDart::DeleteAddressSpace(uint32 streamIndex, uint32 space)
+{
+	if (streamIndex >= DART_STREAM_COUNT || space == 0)
+		return B_BAD_VALUE;
+	MutexLocker locker(fLock);
+	if (fStreams[streamIndex] == NULL)
+		return B_NO_INIT;
+	if (fStreams[streamIndex]->space == space)
+		return B_BUSY;
+	Stream** link = &fSpaces[streamIndex];
+	while (*link != NULL && (*link)->space != space)
+		link = &(*link)->nextSpace;
+	if (*link == NULL)
+		return B_BAD_VALUE;
+	Stream* stream = *link;
+	*link = stream->nextSpace;
+	_FreeStream(stream);
+	return B_OK;
+}
+
+
+uint32
+AppleDart::SelectedAddressSpace(uint32 streamIndex) const
+{
+	if (streamIndex >= DART_STREAM_COUNT || fStreams[streamIndex] == NULL)
+		return 0;
+	return fStreams[streamIndex]->space;
+}
+
+
+status_t
+AppleDart::RestoreStream(uint32 streamIndex)
+{
+	if (fRegisters == NULL)
+		return B_NO_INIT;
+	if (streamIndex >= DART_STREAM_COUNT || fAdopted || fMirrorOf != NULL)
+		return B_BAD_VALUE;
+	MutexLocker locker(fLock);
+	Stream* stream = fStreams[streamIndex];
+	if (stream == NULL)
+		return B_NO_INIT;
+
+	// as Init() and AttachStream() leave the registers
+	for (uint32 i = 0; i < DART_STREAM_COUNT; i++)
+		_Write(DART_TCR(i), 0);
+	for (uint32 i = 0; i < DART_STREAM_COUNT; i++) {
+		for (uint32 j = 0; j < DART_TTBR_COUNT; j++)
+			_Write(DART_TTBR(i, j), 0);
+	}
+	_Write(DART_TLB_STREAMS, (1u << DART_STREAM_COUNT) - 1);
+	_Write(DART_TLB_COMMAND, DART_TLB_COMMAND_FLUSH);
+	while ((_Read(DART_TLB_COMMAND) & DART_TLB_COMMAND_BUSY) != 0)
+		spin(1);
+	_Write(DART_ERROR, _Read(DART_ERROR));
+
+	_Write(DART_TTBR(streamIndex, 0),
+		(uint32)(stream->l1.physical_address >> DART_TTBR_SHIFT)
+			| DART_TTBR_VALID);
+	_FlushTlb(streamIndex);
+	_Write(DART_STREAM_ENABLE,
+		_Read(DART_STREAM_ENABLE) | (1u << streamIndex));
+	_Write(DART_TCR(streamIndex), DART_TCR_TRANSLATE_ENABLE);
 	return B_OK;
 }
 
