@@ -1459,13 +1459,19 @@ AppleNVMe::EmergencyWrite(off_t offset, phys_addr_t physical, size_t length)
 
 	// the driver's lock if it can be had; else, once nothing is on its way,
 	// without it (its holder may be a thread that never runs again)
+	// With interrupts off (a panic, a CPU that spins), nothing may wait:
+	// the command on its way is looked for by polling, then the queue is
+	// taken.
+	bool canWait = are_interrupts_enabled();
 	bool locked = false;
 	bigtime_t start = system_time();
 	while (!(locked = mutex_trylock(&fLock) == B_OK)) {
-		if (system_time() - start > 3000000) {
+		if (!canWait || system_time() - start > 3000000) {
 			bool pending;
 			cpu_status state = disable_interrupts();
 			acquire_spinlock(&fQueueLock);
+			if (fIOQueue.pending)
+				_ProcessCompletions(fIOQueue);
 			pending = fIOQueue.pending;
 			release_spinlock(&fQueueLock);
 			restore_interrupts(state);
@@ -1474,7 +1480,10 @@ AppleNVMe::EmergencyWrite(off_t offset, phys_addr_t physical, size_t length)
 			if (system_time() - start > 6000000)
 				return B_BUSY;
 		}
-		snooze(10000);
+		if (canWait)
+			snooze(10000);
+		else
+			spin(1000);
 	}
 	if (fSuspended || !fIOQueueCreated) {
 		if (locked)

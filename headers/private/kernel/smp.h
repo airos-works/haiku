@@ -231,10 +231,20 @@ CPUSet::IsEmpty() const
 #if !DEBUG_SPINLOCKS && !B_DEBUG_SPINLOCK_CONTENTION
 
 
+#ifdef __aarch64__
+// #334 diagnosis: a held spinlock's value says where it was taken
+#	define SPINLOCK_HOLDER_TAG() ({ uint64 _pc; \
+		__asm__ __volatile__("adr %0, ." : "=r"(_pc)); \
+		(int32)(((uint32)_pc & 0x3ffffffc) | 1); })
+#else
+#	define SPINLOCK_HOLDER_TAG() 1
+#endif
+
+
 static inline bool
 try_acquire_spinlock_inline(spinlock* lock)
 {
-	return atomic_get_and_set(&lock->lock, 1) == 0;
+	return atomic_get_and_set(&lock->lock, SPINLOCK_HOLDER_TAG()) == 0;
 }
 
 

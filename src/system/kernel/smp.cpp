@@ -113,6 +113,20 @@ static int32 sNumCPUs = 1;
 
 static int32 process_pending_ici(int32 currentCPU);
 
+// #334 diagnosis
+extern "C" void smp_diag_dump(const char* format, ...);
+static inline void
+diag_spin_check(bigtime_t& start, const char* what, void* object, uint32 value)
+{
+	bigtime_t now = system_time();
+	if (start == 0)
+		start = now;
+	else if (now - start > 1500000) {
+		smp_diag_dump("%s %p held for 1.5 s, value %#" B_PRIx32, what, object,
+			value);
+	}
+}
+
 
 #if DEBUG_SPINLOCKS
 static int
@@ -300,6 +314,9 @@ acquire_spinlock(spinlock* lock)
 		const bigtime_t start = system_time();
 #endif
 		int currentCPU = smp_get_current_cpu();
+		bigtime_t spinStart = 0;
+		int32 tag = (int32)(((uint32)(addr_t)__builtin_return_address(0)
+			& 0x3ffffffc) | 1);
 		while (1) {
 			uint32 count = 0;
 			while (lock->lock != 0) {
@@ -309,11 +326,14 @@ acquire_spinlock(spinlock* lock)
 						lock->lock);
 					count = 0;
 				}
+				if ((count & 0xfffff) == 0)
+					diag_spin_check(spinStart, "acquire_spinlock", lock,
+						lock->lock);
 
 				process_all_pending_ici(currentCPU);
 				cpu_wait(&lock->lock, 0);
 			}
-			if (atomic_get_and_set(&lock->lock, 1) == 0)
+			if (atomic_get_and_set(&lock->lock, tag) == 0)
 				break;
 		}
 
@@ -389,6 +409,7 @@ acquire_write_spinlock(rw_spinlock* lock)
 {
 	uint32 count = 0;
 	int32 currentCPU = smp_get_current_cpu();
+	bigtime_t spinStart = 0;
 	while (true) {
 		if (try_acquire_write_spinlock(lock))
 			break;
@@ -400,6 +421,8 @@ acquire_write_spinlock(rw_spinlock* lock)
 				count = 0;
 			}
 
+			if ((count & 0xfffff) == 0)
+				diag_spin_check(spinStart, "rw_spinlock", lock, lock->lock);
 			process_all_pending_ici(currentCPU);
 			cpu_wait(&lock->lock, 0);
 		}
@@ -434,6 +457,7 @@ static void
 acquire_write_spinlock_cpu(int32 currentCPU, rw_spinlock* lock)
 {
 	uint32 count = 0;
+	bigtime_t spinStart = 0;
 	while (true) {
 		if (try_acquire_write_spinlock(lock))
 			break;
@@ -445,6 +469,8 @@ acquire_write_spinlock_cpu(int32 currentCPU, rw_spinlock* lock)
 				count = 0;
 			}
 
+			if ((count & 0xfffff) == 0)
+				diag_spin_check(spinStart, "rw_spinlock", lock, lock->lock);
 			process_all_pending_ici(currentCPU);
 			cpu_wait(&lock->lock, 0);
 		}
@@ -491,6 +517,7 @@ void
 acquire_read_spinlock(rw_spinlock* lock)
 {
 	uint32 count = 0;
+	bigtime_t spinStart = 0;
 	int currentCPU = smp_get_current_cpu();
 	while (1) {
 		if (try_acquire_read_spinlock(lock))
@@ -503,6 +530,8 @@ acquire_read_spinlock(rw_spinlock* lock)
 				count = 0;
 			}
 
+			if ((count & 0xfffff) == 0)
+				diag_spin_check(spinStart, "rw_spinlock", lock, lock->lock);
 			process_all_pending_ici(currentCPU);
 			cpu_wait(&lock->lock, 0);
 		}
@@ -983,7 +1012,11 @@ smp_send_ici(int32 targetCPU, int32 message, addr_t data, addr_t data2,
 		// wait for the other cpu to finish processing it
 		// the interrupt handler will ref count it to <0
 		// if the message is sync after it has removed it from the mailbox
+		uint32 syncSpins = 0;
+		bigtime_t syncStart = 0;
 		while (msg->done == 0) {
+			if ((++syncSpins & 0xfffff) == 0)
+				diag_spin_check(syncStart, "sync ICI", msg, msg->done);
 			process_all_pending_ici(currentCPU);
 			cpu_wait(&msg->done, 1);
 		}
@@ -1054,7 +1087,11 @@ smp_broadcast_ici(int32 message, addr_t data, addr_t data2, addr_t data3,
 		// if the message is sync after it has removed it from the mailbox
 		TRACE("smp_broadcast_ici: waiting for ack\n");
 
+		uint32 syncSpins = 0;
+		bigtime_t syncStart = 0;
 		while (msg->done == 0) {
+			if ((++syncSpins & 0xfffff) == 0)
+				diag_spin_check(syncStart, "sync ICI", msg, msg->done);
 			process_all_pending_ici(currentCPU);
 			cpu_wait(&msg->done, 1);
 		}
@@ -1154,7 +1191,11 @@ smp_multicast_ici(const CPUSet& cpuMask, int32 message, addr_t data,
 		// wait for the other cpus to finish processing it
 		// the interrupt handler will ref count it to <0
 		// if the message is sync after it has removed it from the mailbox
+		uint32 syncSpins = 0;
+		bigtime_t syncStart = 0;
 		while (msg->done == 0) {
+			if ((++syncSpins & 0xfffff) == 0)
+				diag_spin_check(syncStart, "sync ICI", msg, msg->done);
 			process_all_pending_ici(currentCPU);
 			cpu_wait(&msg->done, 1);
 		}
@@ -1243,7 +1284,11 @@ smp_multicast_ici_interrupts_disabled(int32 currentCPU, const CPUSet& cpuMask,
 		TRACE("smp_multicast_ici_interrupts_disabled %" B_PRId32 ": waiting for "
 			"ack\n", currentCPU);
 
+		uint32 syncSpins = 0;
+		bigtime_t syncStart = 0;
 		while (msg->done == 0) {
+			if ((++syncSpins & 0xfffff) == 0)
+				diag_spin_check(syncStart, "sync ICI", msg, msg->done);
 			process_all_pending_ici(currentCPU);
 			cpu_wait(&msg->done, 1);
 		}
@@ -1339,7 +1384,8 @@ status_t (*gEmergencyDiskWrite)(off_t offset, phys_addr_t physical,
 	size_t length) = NULL;
 }
 static const off_t kDumpOffset = (off_t)(89056006 + 1048576) * 4096;
-static const size_t kDumpSlotSize = 64 * 1024;
+static const size_t kDumpSlotSize = 128 * 1024;
+static bool sDumpQuiet;
 static char* sDumpBuffer;
 static phys_addr_t sDumpPhysical;
 static size_t sDumpLength;
@@ -1353,7 +1399,8 @@ watch_printf(const char* format, ...)
 	va_start(args, format);
 	vsnprintf(line, sizeof(line), format, args);
 	va_end(args);
-	dprintf("%s", line);
+	if (!sDumpQuiet)
+		dprintf("%s", line);
 	if (sDumpBuffer == NULL)
 		return;
 	size_t length = strlen(line);
@@ -1396,7 +1443,8 @@ static void
 watch_dump_write(int32 slot)
 {
 	if (sDumpBuffer == NULL || gEmergencyDiskWrite == NULL) {
-		dprintf("smp: no disk for the dump\n");
+		if (!sDumpQuiet)
+			dprintf("smp: no disk for the dump\n");
 		return;
 	}
 	size_t length = (sDumpLength + 4095) & ~(size_t)4095;
@@ -1407,7 +1455,8 @@ watch_dump_write(int32 slot)
 		status = gEmergencyDiskWrite(kDumpOffset + slot * kDumpSlotSize
 			+ done, sDumpPhysical + done, 4096);
 	}
-	dprintf("smp: dump slot %" B_PRId32 ": %s\n", slot, strerror(status));
+	if (!sDumpQuiet)
+		dprintf("smp: dump slot %" B_PRId32 ": %s\n", slot, strerror(status));
 }
 
 
@@ -1601,6 +1650,88 @@ ici_watch(void*)
 		}
 	}
 	return 0;
+}
+
+
+/*!	#334 diagnosis: everything the CPUs show of themselves, to the disk
+	(slot 5), once: from panic() and from a CPU that has spun on a lock or
+	on a synchronous ICI for 1.5 s. Runs with interrupts off, on a CPU that
+	may be the only one left: no dprintf(), no lock but the SSD driver's.
+*/
+static int32 sDiagDumped;
+
+extern "C" void
+smp_diag_dump_va(const char* format, va_list args)
+{
+	if (atomic_add(&sDiagDumped, 1) != 0 || sDumpBuffer == NULL)
+		return;
+	cpu_status state = disable_interrupts();
+	sDumpQuiet = true;
+	watch_dump_begin();
+
+	char message[256];
+	vsnprintf(message, sizeof(message), format, args);
+	int32 self = smp_get_current_cpu();
+	Thread* current = thread_get_current_thread();
+	watch_printf("DIAG on CPU %" B_PRId32 " (thread %" B_PRId32 " %s): %s\n",
+		self, current != NULL ? current->id : -1,
+		current != NULL ? current->name : "?", message);
+	watch_printf("DIAG kernel: smp_diag_dump_va at %p\n", &smp_diag_dump_va);
+
+	// this CPU's calls, by the frame pointers
+	addr_t fp = (addr_t)__builtin_frame_address(0);
+	for (int k = 0; k < 40 && fp != 0; k++) {
+		if (current != NULL && (fp < current->kernel_stack_base
+				|| fp + 16 > current->kernel_stack_top)) {
+			break;
+		}
+		addr_t* frame = (addr_t*)fp;
+		watch_printf("DIAG  frame %d: lr %#" B_PRIxADDR "\n", k, frame[1]);
+		fp = frame[0];
+	}
+
+	for (int32 j = 0; j < sNumCPUs; j++) {
+		Thread* other = gCPU[j].running_thread;
+		watch_printf("DIAG CPU %" B_PRId32 " runs %" B_PRId32 " (%s), "
+			"message %p, invoke_scheduler %d\n", j,
+			other != NULL ? other->id : -1, other != NULL ? other->name : "?",
+			atomic_pointer_get(&gCPU[j].cpu_msg),
+			(int)gCPU[j].invoke_scheduler);
+#ifdef __aarch64__
+		arm64_dump_exception_records(j, &watch_printf);
+		if (other != NULL) {
+			iframe_stack& frames = other->arch_info.iframes;
+			int32 count = frames.index;
+			for (int32 k = count - 1; k >= 0 && k >= count - 3
+					&& k < IFRAME_TRACE_DEPTH; k--) {
+				iframe* f = frames.frames[k];
+				if (f == NULL)
+					continue;
+				watch_printf("DIAG  iframe %" B_PRId32 ": elr %#" B_PRIx64
+					" spsr %#" B_PRIx64 " esr %#" B_PRIx64 " far %#" B_PRIx64
+					" lr %#" B_PRIx64 "\n", k, f->elr, f->spsr, f->esr,
+					f->far, f->lr);
+			}
+		}
+#endif
+	}
+	for (int32 j = 0; j < sNumCPUs; j++) {
+		Thread* other = gCPU[j].running_thread;
+		if (other != NULL)
+			dump_stuck_stack(j, other);
+	}
+	watch_dump_write(5);
+	restore_interrupts(state);
+}
+
+
+extern "C" void
+smp_diag_dump(const char* format, ...)
+{
+	va_list args;
+	va_start(args, format);
+	smp_diag_dump_va(format, args);
+	va_end(args);
 }
 
 

@@ -84,6 +84,8 @@ static const char* const kKDLMessageCommandSeparator = "@!";
 extern "C" int kgets(char* buffer, int length);
 
 void call_modules_hook(bool enter);
+extern "C" void smp_diag_dump_va(const char* format, va_list args);
+	// #334 diagnosis
 
 static void syslog_write(const char* text, int32 length, bool notify);
 
@@ -2548,6 +2550,14 @@ panic(const char* format, ...)
 	va_start(args, format);
 
 	cpu_status state = disable_interrupts();
+
+	{
+		// #334 diagnosis: what the CPUs show, to the disk
+		va_list copy;
+		va_copy(copy, args);
+		smp_diag_dump_va(format, copy);
+		va_end(copy);
+	}
 
 	kernel_debugger_internal("PANIC: ", format, args,
 		thread_get_current_thread() ? smp_get_current_cpu() : 0);
