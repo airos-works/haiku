@@ -565,6 +565,13 @@ SignInWindow::_SignIn()
 			fFields.ItemAt(i)->control->Text());
 	}
 
+	// Subscribed again: a server started since the window opened (after
+	// an update, or a crash) would not tell it how the sign-in went, and
+	// it waited for ever. The server reads its messages in order.
+	BMessage subscribe(kCloudSubscribe);
+	subscribe.AddMessenger("target", BMessenger(this));
+	CloudServer().SendMessage(&subscribe, (BHandler*)NULL);
+
 	BMessage reply;
 	BString text;
 	if (CloudRequest(request, &reply, &text) != B_OK) {
