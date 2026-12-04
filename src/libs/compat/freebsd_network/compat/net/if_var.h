@@ -295,6 +295,8 @@ struct ifnet {
 	sem_id				link_state_sem;
 	int32				open_count;
 	int32				flags;
+	struct loopback_test	*loopback_test;
+		/* ETHER_LOOPBACK_TEST running: it gets the received frames */
 };
 
 typedef void if_init_f_t(void *);

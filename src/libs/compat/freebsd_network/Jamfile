@@ -32,6 +32,7 @@ KernelStaticLibrary libfreebsd_network.a :
 	eventhandler.c
 	firmware.c
 	if.c
+	loopback_test.c
 	kthread.cpp
 	libkern.cpp
 	malloc.cpp

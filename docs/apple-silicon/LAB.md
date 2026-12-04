@@ -585,6 +585,95 @@ node's "pinctrl-0" and would go into `init_driver()`.
    only before it starts the guest and after it ends.
 9. The controller's interrupt (AIC inputs 627 to 631) is not used.
 
+## Ethernet without a cable (2026-12-05)
+
+The lab Mac's jack (in its power adapter) has never had a cable. The data
+path was tried through the chip's own loopbacks instead:
+
+	ssh m1air '~/eth/ether_loopback -m phy -j 9000 -r 3 -t 100000 /dev/net/broadcom570x/0'
+	ssh m1air '~/eth/ether_loopback -m mac -r 2 -t 100000 /dev/net/broadcom570x/0'
+
+`ether_loopback` (`src/tests/add-ons/kernel/drivers/ether_loopback`) asks
+for `ETHER_LOOPBACK_TEST` (`ether_driver.h`), through the stack when the
+stack has the device open, as here. The test is the compat layer's
+(`libs/compat/freebsd_network/loopback_test.c`), so any FreeBSD driver can
+have it; a driver only switches its loopback on and off
+(`SIOCSIFLOOPBACK`; `bge_set_loopback()` in `broadcom570x`):
+
+- **PHY**: MII control register 0x4140 (loopback, 1000 Mbit/s, full
+  duplex), the MAC's port mode GMII. **MAC**: the MAC mode's internal
+  loopback bit (`BGE_MACMODE_LOOPBACK`). Linux' tg3 self test leaves the
+  MAC's out on chips with a CPMU like this one; it worked here anyway.
+- The link is forced up for the driver meanwhile (it sends nothing without
+  one); the PHY's state machine (`mii_tick`), its link interrupt and the
+  stack's media requests see the link as before, so the stack is never
+  told of a link, and every received frame goes to the test, none to the
+  stack (`ifconfig` counts no received packet).
+- **It cannot stay on**: the call switches the loopback on and off itself,
+  and the driver ends a mode that is still on after the time the test
+  asked for (at most ten minutes, `bge_tick()`) and at `bge_stop()`. Off,
+  the MAC's loopback bit is cleared, the PHY reset and given its media
+  again (autonegotiation starts over) and the link is down until the PHY
+  reports one. Nothing in the settings, nothing at boot.
+- The frames: own address to own address, IPv4/TCP (192.0.2.1 to
+  192.0.2.2) from 66 bytes on, ether type 0x88b5 below; the payload a
+  pattern of the frame's number; with the checksums computed by the chip
+  (`CSUM_IP | CSUM_TCP`, as the stack asks for them) or in software, and a
+  run with a wrong TCP checksum each way. A frame that comes back is
+  compared byte for byte (the TCP checksum 0x0000 against 0xffff, the two
+  ways to send that sum, counts as equal).
+
+Results (`run/eth/phy.txt`, `run/eth/mac.txt`), natively, image of master
+68b5464223 with the branch's `broadcom570x` from non-packaged (the
+packaged one blocked in `/boot/system/settings/packages`):
+
+| | PHY loopback | MAC loopback |
+| --- | --- | --- |
+| runs | 270 (3 rounds, MTU 1500 and 9000) | 74 (2 rounds, MTU 1500) |
+| frames sent, back, different | 1,251,600 / all / 0 | 414,000 / all / 0 |
+| sizes | 60, 61, 64, 66, 67, 128, 256, 512, 1000, 1513, 1514; 4096, 8000, 9013, 9014 at MTU 9000 | to 1514 |
+| receive checksums | IPv4 good on every IP frame; TCP "good" on every good frame, on none with a wrong sum | the same |
+| 1514 bytes, 100,000 frames, 64 on the way | 81,000 frames/s, 981 Mbit/s (line rate: 81,274) | 80,900 frames/s, 980 Mbit/s |
+| 9014 bytes | 8,474 frames/s, 611 Mbit/s | - |
+
+- The PHY in its loopback: BMCR 0x4140, BMSR 0x794d (link up), and one
+  link-change interrupt per run (the PHY's link coming up), counted by
+  `bge_link_upd()`: the link interrupt reaches the driver. After it:
+  BMCR 0x1000, ANAR 0x01e1, 1000BASE-T control 0x0300. Linux (`mii-tool
+  -vv`, Fedora) has 0x1000, 0x05e1, 0x0300: the same, except that Linux
+  advertises symmetric pause (0x0400) and FreeBSD's bge does only for the
+  media option "flowcontrol". Linux' own self test (`ethtool -t end0
+  offline`) passes its loopback tests on the same chip.
+- **Jumbo frames** run at a steady 8,474 frames/s whatever the checksum
+  mode, about 62 % of the line. Not the copies from non-cacheable memory:
+  with `cached_packet_buffers true` in the driver's settings it was 600
+  Mbit/s too. Whether a cable link does the same is open.
+- **Found and fixed on the way** (both in the compat layer, so for every
+  FreeBSD driver, x86 too):
+  1. **The generic PHY driver won.** Since upstream's 368d09fdac (2025-09)
+     `__haiku_probe_drivers()` took the highest probe result, but our
+     results are FreeBSD's reversed (`BUS_PROBE_SPECIFIC` 0 is best,
+     `BUS_PROBE_GENERIC` 100 worst): `ukphy` was chosen over `brgphy` for
+     this PHY (BCM57765, OUI 0x001be9 model 0x24), and over any specific
+     PHY driver listed with it elsewhere. The lowest wins again.
+  2. **Bad TCP and UDP checksums were reported good.** The compat layer
+     flagged every frame with `CSUM_DATA_VALID` as checked
+     (`NET_BUFFER_L4_CHECKSUM_VALID`), but bge (and msk, fxp, ...) put the
+     sum the chip computed into `csum_data` and leave the comparison to
+     the stack: only `CSUM_PSEUDO_HDR` with 0xffff is a good checksum. The
+     loopback's "wrong checksum" runs show the chip's flag on every such
+     frame, with a sum that is not 0xffff.
+- One round with `cached_packet_buffers true` lost nothing either; one of
+  its frames (checksum by the chip) came back with 0xff.. where the TCP
+  checksum was to be 0x00.. (only that byte was logged): the "negative
+  zero" now counted as equal, presumably. The mode stays off by default.
+
+Not tried, and how: a link partner (a cable to a switch: `ifconfig`
+shows the link and its speed, DHCP gets a lease, `ping` and a 1 GB copy
+both ways), autonegotiation's result at 10, 100 and 1000 Mbit/s, the link
+lost and back (cable out, in), flow control against a partner, and the
+power saved with the jack unused (Sleep "Not seen" 6).
+
 ## USB Type-C port controllers, USB hot plug
 
 Two pieces, **neither has ever run**:

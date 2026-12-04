@@ -116,6 +116,10 @@ int driver_vprintf(const char *format, va_list vl);
 void device_sprintf_name(device_t dev, const char *format, ...)
 	__attribute__ ((format (__printf__, 2, 3)));
 
+/* loopback_test.c: ETHER_LOOPBACK_TEST */
+status_t loopback_test_run(struct ifnet *ifp, void *request, size_t length);
+void loopback_test_input(struct ifnet *ifp, struct mbuf *m);
+
 void ifq_init(struct ifqueue *, const char *);
 void ifq_uninit(struct ifqueue *);
 

@@ -472,6 +472,9 @@ static void bge_writereg_ind(struct bge_softc *, int, int);
 static int bge_miibus_readreg(device_t, int, int);
 static int bge_miibus_writereg(device_t, int, int, int);
 static void bge_miibus_statchg(device_t);
+#ifdef __HAIKU__
+static int bge_set_loopback(struct bge_softc *, struct if_loopback_request *);
+#endif
 #ifdef DEVICE_POLLING
 static int bge_poll(if_t ifp, enum poll_cmd cmd, int count);
 #endif
@@ -1214,6 +1217,10 @@ bge_miibus_statchg(device_t dev)
 	sc = device_get_softc(dev);
 	if ((if_getdrvflags(sc->bge_ifp) & IFF_DRV_RUNNING) == 0)
 		return;
+#ifdef __HAIKU__
+	if (sc->bge_loopback != IF_LOOPBACK_NONE)
+		return;
+#endif
 	mii = device_get_softc(sc->bge_miibus);
 
 	if ((mii->mii_media_status & (IFM_ACTIVE | IFM_AVALID)) ==
@@ -4786,6 +4793,15 @@ bge_tick(void *xsc)
 
 	/* XXX Add APE heartbeat check here? */
 
+#ifdef __HAIKU__
+	if (sc->bge_loopback != IF_LOOPBACK_NONE
+	    && --sc->bge_loopback_ticks <= 0) {
+		struct if_loopback_request request = { IF_LOOPBACK_NONE };
+		if_printf(sc->bge_ifp, "loopback left on, ended\n");
+		bge_set_loopback(sc, &request);
+	}
+#endif
+
 	if ((sc->bge_flags & BGE_FLAG_TBI) == 0) {
 		mii = device_get_softc(sc->bge_miibus);
 		/*
@@ -5723,6 +5739,16 @@ bge_ifmedia_sts(if_t ifp, struct ifmediareq *ifmr)
 		BGE_UNLOCK(sc);
 		return;
 	}
+#ifdef __HAIKU__
+	if (sc->bge_loopback != IF_LOOPBACK_NONE) {
+		/* Not the loopback's link: nothing goes out to a network. The
+		 * PHY is not asked either, which would tell the stack of it. */
+		ifmr->ifm_status = IFM_AVALID;
+		ifmr->ifm_active = IFM_ETHER | IFM_NONE;
+		BGE_UNLOCK(sc);
+		return;
+	}
+#endif
 	if (sc->bge_flags & BGE_FLAG_TBI) {
 		ifmr->ifm_status = IFM_AVALID;
 		ifmr->ifm_active = IFM_ETHER;
@@ -5750,6 +5776,114 @@ bge_ifmedia_sts(if_t ifp, struct ifmediareq *ifmr)
 
 	BGE_UNLOCK(sc);
 }
+
+#ifdef __HAIKU__
+/*
+ * A loopback for a test of the data path without a cable (SIOCSIFLOOPBACK,
+ * which the compat layer's ETHER_LOOPBACK_TEST uses): the MAC's internal
+ * loopback (BGE_MACMODE_LOOPBACK), or the PHY's (MII control register bit
+ * 14, at 1000 Mbit/s full duplex), the two of Linux' tg3 self test (which
+ * leaves the MAC's out on chips with a CPMU). Meanwhile the link is forced
+ * up, so that frames are sent, and neither the PHY's state machine nor the
+ * stack hears of it (bge_tick(), bge_link_upd(), bge_ifmedia_sts()).
+ * IF_LOOPBACK_NONE restores the normal link: the MAC's loopback off, the
+ * PHY reset and given its media again (autonegotiation starts over), the
+ * link down until the PHY reports one. A mode left on ends by itself after
+ * request->seconds (bge_tick()), and with bge_stop().
+ */
+static int
+bge_set_loopback(struct bge_softc *sc, struct if_loopback_request *request)
+{
+	if_t ifp = sc->bge_ifp;
+	uint32_t mac_mode;
+	int i;
+
+	BGE_LOCK_ASSERT(sc);
+
+	request->link_events = 0;
+	request->phy_control = request->phy_status = 0;
+	request->phy_advertise = request->phy_gigabit = 0;
+
+	if (request->mode == IF_LOOPBACK_NONE) {
+		if (sc->bge_loopback == IF_LOOPBACK_NONE)
+			return (0);
+		CSR_WRITE_4(sc, BGE_MAC_MODE,
+		    CSR_READ_4(sc, BGE_MAC_MODE) & ~BGE_MACMODE_LOOPBACK);
+		DELAY(40);
+		request->link_events = sc->bge_loopback_events;
+		sc->bge_loopback = IF_LOOPBACK_NONE;
+		sc->bge_link = 0;
+		if ((sc->bge_flags & BGE_FLAG_TBI) == 0 &&
+		    (if_getdrvflags(ifp) & IFF_DRV_RUNNING) != 0) {
+			/* PHY reset, media and autonegotiation as before; the
+			 * port mode follows the link (bge_miibus_statchg()) */
+			bge_ifmedia_upd_locked(ifp);
+			request->phy_control = bge_miibus_readreg(sc->bge_dev,
+			    sc->bge_phy_addr, MII_BMCR);
+			request->phy_status = bge_miibus_readreg(sc->bge_dev,
+			    sc->bge_phy_addr, MII_BMSR);
+			request->phy_advertise = bge_miibus_readreg(sc->bge_dev,
+			    sc->bge_phy_addr, MII_ANAR);
+			request->phy_gigabit = bge_miibus_readreg(sc->bge_dev,
+			    sc->bge_phy_addr, MII_100T2CR);
+		}
+		if_printf(ifp, "loopback ended (%d link events), BMCR 0x%04x, "
+		    "ANAR 0x%04x, GTCR 0x%04x\n", request->link_events,
+		    request->phy_control, request->phy_advertise,
+		    request->phy_gigabit);
+		return (0);
+	}
+
+	if (request->mode != IF_LOOPBACK_MAC && request->mode != IF_LOOPBACK_PHY)
+		return (EINVAL);
+	if ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) == 0)
+		return (ENETDOWN);
+	if (sc->bge_loopback != IF_LOOPBACK_NONE)
+		return (EBUSY);
+	if (request->mode == IF_LOOPBACK_PHY &&
+	    (sc->bge_flags & (BGE_FLAG_TBI | BGE_FLAG_MII_SERDES)) != 0)
+		return (EOPNOTSUPP);
+
+	sc->bge_loopback = request->mode;
+	sc->bge_loopback_link = sc->bge_link;
+	sc->bge_loopback_events = 0;
+	sc->bge_loopback_ticks = request->seconds > 0 && request->seconds <= 600
+	    ? request->seconds : 60;
+
+	if (request->mode == IF_LOOPBACK_PHY) {
+		bge_miibus_writereg(sc->bge_dev, sc->bge_phy_addr, MII_BMCR,
+		    BMCR_LOOP | BMCR_FDX | BMCR_S1000);
+		/* the PHY's own link comes up in its loopback, within a few
+		 * milliseconds; not waited for longer than 100 ms */
+		for (i = 0; i < 100; i++) {
+			request->phy_status = bge_miibus_readreg(sc->bge_dev,
+			    sc->bge_phy_addr, MII_BMSR);
+			request->phy_status = bge_miibus_readreg(sc->bge_dev,
+			    sc->bge_phy_addr, MII_BMSR);
+			if ((request->phy_status & BMSR_LINK) != 0)
+				break;
+			DELAY(1000);
+		}
+		request->phy_control = bge_miibus_readreg(sc->bge_dev,
+		    sc->bge_phy_addr, MII_BMCR);
+	}
+
+	mac_mode = CSR_READ_4(sc, BGE_MAC_MODE) & ~(BGE_MACMODE_PORTMODE |
+	    BGE_MACMODE_HALF_DUPLEX | BGE_MACMODE_LOOPBACK);
+	mac_mode |= BGE_PORTMODE_GMII;
+	if (request->mode == IF_LOOPBACK_MAC)
+		mac_mode |= BGE_MACMODE_LOOPBACK;
+	CSR_WRITE_4(sc, BGE_MAC_MODE, mac_mode);
+	DELAY(40);
+
+	sc->bge_link = 1;
+	if_printf(ifp, "%s loopback for %d s: MAC mode 0x%08x, BMCR 0x%04x, "
+	    "BMSR 0x%04x\n", request->mode == IF_LOOPBACK_MAC ? "MAC" : "PHY",
+	    sc->bge_loopback_ticks, CSR_READ_4(sc, BGE_MAC_MODE),
+	    request->phy_control, request->phy_status);
+	return (0);
+}
+#endif
 
 static int
 bge_ioctl(if_t ifp, u_long command, caddr_t data)
@@ -5902,6 +6036,13 @@ bge_ioctl(if_t ifp, u_long command, caddr_t data)
 		if_vlancap(ifp);
 #endif
 		break;
+#ifdef __HAIKU__
+	case SIOCSIFLOOPBACK:
+		BGE_LOCK(sc);
+		error = bge_set_loopback(sc, (struct if_loopback_request *)data);
+		BGE_UNLOCK(sc);
+		break;
+#endif
 	default:
 		error = ether_ioctl(ifp, command, data);
 		break;
@@ -5986,6 +6127,13 @@ bge_stop(struct bge_softc *sc)
 	ifp = sc->bge_ifp;
 
 	callout_stop(&sc->bge_stat_ch);
+
+#ifdef __HAIKU__
+	if (sc->bge_loopback != IF_LOOPBACK_NONE) {
+		struct if_loopback_request request = { IF_LOOPBACK_NONE };
+		bge_set_loopback(sc, &request);
+	}
+#endif
 
 	/* Disable host interrupts. */
 	BGE_SETBIT(sc, BGE_PCI_MISC_CTL, BGE_PCIMISCCTL_MASK_PCI_INTR);
@@ -6131,6 +6279,18 @@ bge_link_upd(struct bge_softc *sc)
 
 	/* Clear 'pending link event' flag. */
 	sc->bge_link_evt = 0;
+
+#ifdef __HAIKU__
+	if (sc->bge_loopback != IF_LOOPBACK_NONE) {
+		/* The PHY in loopback may say it has a link: counted, and the
+		 * link stays forced up until the loopback ends. */
+		sc->bge_loopback_events++;
+		CSR_WRITE_4(sc, BGE_MAC_STS, BGE_MACSTAT_SYNC_CHANGED |
+		    BGE_MACSTAT_CFG_CHANGED | BGE_MACSTAT_MI_COMPLETE |
+		    BGE_MACSTAT_LINK_CHANGED);
+		return;
+	}
+#endif
 
 	/*
 	 * Process link state changes.

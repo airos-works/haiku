@@ -793,6 +793,11 @@ ether_input(struct ifnet *ifp, struct mbuf *m)
 	int32 count = 0, dropCount = 0;
 
 	IF_LOCK(&ifp->receive_queue);
+	if (ifp->loopback_test != NULL) {
+		loopback_test_input(ifp, m);
+		IF_UNLOCK(&ifp->receive_queue);
+		return;
+	}
 	while (m != NULL) {
 		struct mbuf *mn = m->m_nextpkt;
 		m->m_nextpkt = NULL;

@@ -528,6 +528,9 @@ compat_control(void *cookie, uint32 op, void *arg, size_t length)
 			return compat_receive_batch(cookie, batch);
 		}
 
+		case ETHER_LOOPBACK_TEST:
+			return loopback_test_run(ifp, arg, length);
+
 		case SIOCGIFSTATS:
 		{
 			struct ifreq_stats stats;

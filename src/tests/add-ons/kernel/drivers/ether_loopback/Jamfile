@@ -1,0 +1,11 @@
+SubDir HAIKU_TOP src tests add-ons kernel drivers ether_loopback ;
+
+# ether_loopback: a network device's data path through its own loopback
+# (ETHER_LOOPBACK_TEST), without a cable.
+
+UsePrivateHeaders net ;
+
+SimpleTest ether_loopback :
+	ether_loopback.cpp
+	: network
+;

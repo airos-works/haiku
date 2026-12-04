@@ -3025,6 +3025,12 @@ struct bge_softc {
 	int			bge_txcnt;
 	int			bge_link;	/* link state */
 	int			bge_link_evt;	/* pending link event */
+#ifdef __HAIKU__
+	int			bge_loopback;	/* SIOCSIFLOOPBACK mode, 0: none */
+	int			bge_loopback_link;	/* bge_link before it */
+	int			bge_loopback_ticks;	/* seconds it has left */
+	int			bge_loopback_events;	/* link events meanwhile */
+#endif
 	int			bge_timer;
 	int			bge_forced_collapse;
 	int			bge_forced_udpcsum;
