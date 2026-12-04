@@ -66,6 +66,8 @@ static const bigtime_t kOrientationInterval = 300000;
 // The screen's top must point this far up or down (mg, of 1000 for
 // upright), and further than to the side, to count; and twice in a row.
 static const int32 kOrientationThreshold = 550;
+// how often an accelerometer that is not there (yet) is looked for
+static const bigtime_t kAccelerometerSearch = 5000000;
 // Relaunches of a shell that died while it was wanted, per folding.
 static const int32 kMaxShellRestarts = 3;
 
@@ -113,6 +115,7 @@ private:
 			int					fHinge;
 			bool				fSwitch;		// a tablet mode switch
 			int					fAccelerometer;
+			bigtime_t			fAccelerometerSearched;
 			thread_id			fWatchThread;
 	volatile bool				fQuitting;
 
@@ -138,6 +141,7 @@ TabletServer::TabletServer(const char* hingeFile, bool hingeFileIsSwitch,
 	fHinge(-1),
 	fSwitch(hingeFileIsSwitch),
 	fAccelerometer(-1),
+	fAccelerometerSearched(0),
 	fWatchThread(-1),
 	fQuitting(false),
 	fMode(HINGE_MODE_UNKNOWN),
@@ -391,6 +395,14 @@ TabletServer::_ReadHinge(uint32& mode)
 bool
 TabletServer::_ReadOrientation(int32& up)
 {
+	// A sensor hub's accelerometer may come some seconds after the switch
+	// (its firmware is started first): look for it again now and then.
+	if (fAccelerometer < 0 && fAccelerometerFile.IsEmpty()
+		&& fHingeFile.IsEmpty()
+		&& system_time() - fAccelerometerSearched > kAccelerometerSearch) {
+		_FindDisplayAccelerometer();
+	}
+
 	int32 x, y;
 	if (fAccelerometer >= 0) {
 		accelerometer_sample sample;
@@ -426,6 +438,7 @@ TabletServer::_ReadOrientation(int32& up)
 void
 TabletServer::_FindDisplayAccelerometer()
 {
+	fAccelerometerSearched = system_time();
 	DIR* directory = opendir(ACCELEROMETER_DEVICE_DIRECTORY);
 	if (directory == NULL)
 		return;
