@@ -83,7 +83,10 @@ is_sign_in_error(const BString& error)
 		"config reconnect", "token expired", "token has been revoked",
 		"unauthorized", "401 ", "please reauth", "sign in failed",
 		"couldn't login", "failed to login", "authentication failed",
-		"empty token found", "trust token", NULL
+		"empty token found", "trust token",
+		// Proton: a two-factor code is wanted, or the password changed
+		"requires a 2fa code", "incorrect login credentials",
+		"password is not correct", NULL
 	};
 	return contains_any(error, kSigns);
 }
@@ -1779,6 +1782,10 @@ CloudStorageServer::_StartSignIn(Account* account, const BMessage& fields,
 	// The server opens the browser itself (_PollBrowser).
 	if (provider->browser)
 		parameters.Add("config_auth_no_browser", "true");
+	// rclone sends no code twice (it notes the one it used): a new
+	// sign-in's code is a new one
+	if (!account->isNew && _HasOneTimeCode(provider))
+		parameters.Add("client_used_2fa", "");
 
 	JsonObject options;
 	options.Add("nonInteractive", true);
@@ -1978,35 +1985,42 @@ CloudStorageServer::_SignedIn(Account* account)
 	login counts against the provider's limit on sign-ins (Proton answers
 	429 then): without it, the account asks to be signed in again instead.
 */
+bool
+CloudStorageServer::_HasOneTimeCode(const cloud_provider* provider)
+{
+	for (const cloud_provider_field* field = provider->fields;
+			field != NULL && field->key != NULL; field++) {
+		if (strcmp(field->key, "2fa") == 0)
+			return true;
+	}
+	return false;
+}
+
+
 void
 CloudStorageServer::_ForgetOneTimeCode(Account* account)
 {
 	const cloud_provider* provider = FindCloudProvider(account->provider);
-	if (provider == NULL)
+	if (provider == NULL || !_HasOneTimeCode(provider))
 		return;
-	for (const cloud_provider_field* field = provider->fields;
-			field != NULL && field->key != NULL; field++) {
-		if (strcmp(field->key, "2fa") != 0)
-			continue;
-		JsonObject name;
-		name.Add("name", account->id);
-		BMessage config;
-		if (fRclone.Call("config/get", name.ToString(), config) != B_OK
-			|| JsonString(config, "2fa").IsEmpty()) {
-			return;
-		}
-		JsonObject parameters;
-		parameters.Add("2fa", "");
-		JsonObject options;
-		options.Add("nonInteractive", true);
-		JsonObject params;
-		params.Add("name", account->id);
-		params.AddObject("parameters", parameters);
-		params.AddObject("opt", options);
-		BMessage ignored;
-		fRclone.Call("config/update", params.ToString(), ignored);
+
+	JsonObject name;
+	name.Add("name", account->id);
+	BMessage config;
+	if (fRclone.Call("config/get", name.ToString(), config) != B_OK
+		|| JsonString(config, "2fa").IsEmpty()) {
 		return;
 	}
+	JsonObject parameters;
+	parameters.Add("2fa", "");
+	JsonObject options;
+	options.Add("nonInteractive", true);
+	JsonObject params;
+	params.Add("name", account->id);
+	params.AddObject("parameters", parameters);
+	params.AddObject("opt", options);
+	BMessage ignored;
+	fRclone.Call("config/update", params.ToString(), ignored);
 }
 
 
@@ -2932,6 +2946,7 @@ CloudStorageServer::_Broadcast()
 			BMessage entry;
 			entry.AddString("id", account->id);
 			entry.AddString("name", account->name);
+			entry.AddBool("needs_sign_in", account->needsSignIn);
 			accounts.AddMessage("account", &entry);
 		}
 		fSettingsSync->SetAccounts(accounts);

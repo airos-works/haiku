@@ -149,6 +149,10 @@ private:
 			bigtime_t			fNextRemote;
 			// passes in a row that could not reach the cloud
 			int32				fRemoteFailures;
+			// until then, only a look at the cloud may go to it
+			bigtime_t			fCloudHold;
+			// the account wants a sign-in: the cloud is left alone
+			bool				fAccountSignedOut;
 			bigtime_t			fNextLocal;
 			bool				fVerified;
 			BString				fApplying;

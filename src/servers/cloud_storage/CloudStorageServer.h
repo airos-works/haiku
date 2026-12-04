@@ -182,6 +182,8 @@ private:
 									const BMessage& output);
 			void				_SignedIn(Account* account);
 			void				_ForgetOneTimeCode(Account* account);
+			bool				_HasOneTimeCode(
+									const cloud_provider* provider);
 			void				_SignInFailed(Account* account,
 									const BString& error);
 			void				_PollBrowser(Account* account);

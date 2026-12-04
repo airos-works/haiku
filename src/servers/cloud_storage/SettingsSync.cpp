@@ -193,6 +193,8 @@ SettingsSync::SettingsSync(const Rclone& rclone, const BPath& settings)
 	fDeviceWritten(0),
 	fNextRemote(0),
 	fRemoteFailures(0),
+	fCloudHold(0),
+	fAccountSignedOut(false),
 	fNextLocal(0),
 	fVerified(false),
 	fPassAgain(false)
@@ -303,8 +305,21 @@ SettingsSync::SetAccounts(const BMessage& accounts)
 	BMessage account;
 	for (int32 i = 0; fAccounts.FindMessage("account", i, &account) == B_OK;
 			i++) {
-		if (fAccount == account.GetString("id", ""))
-			return;
+		if (fAccount != account.GetString("id", ""))
+			continue;
+		// Signed out, the account is left alone: each try would be a
+		// sign-in that fails, and providers limit those. Signed in again,
+		// the cloud gets a look at once.
+		bool signedOut = account.GetBool("needs_sign_in", false);
+		if (fAccountSignedOut && !signedOut) {
+			fNextRemote = 0;
+			fCloudHold = 0;
+			fRemoteFailures = 0;
+			if (fWake >= 0)
+				release_sem(fWake);
+		}
+		fAccountSignedOut = signedOut;
+		return;
 	}
 	// the account is gone, and settings sync with it
 	BMessage* command = new BMessage('ssof');
@@ -973,6 +988,20 @@ SettingsSync::_Pass(bool remoteToo, const char* onlyItem)
 		// applications installed since bring their definitions
 		LoadSyncItems(fItems);
 		fNextLocal = system_time() + kLocalInterval;
+		if (fAccountSignedOut) {
+			BString error = B_TRANSLATE("Sign in to the account again in "
+				"Cloud Storage.");
+			if (fState != kCloudSettingsError || fError != error) {
+				fState = kCloudSettingsError;
+				fError = error;
+				_Changed();
+			}
+			return;
+		}
+		// the cloud failed: changes here wait for the retry of the cloud
+		if (!remoteToo && fCloudHold != 0 && system_time() < fCloudHold)
+			return;
+		fCloudHold = 0;
 	}
 
 	// Without the cloud, only an item whose settings changed here needs a
@@ -1102,12 +1131,18 @@ SettingsSync::_Pass(bool remoteToo, const char* onlyItem)
 	for (int32 i = 0; i < fStates.CountItems(); i++)
 		failed |= fStates.ItemAt(i)->state == kCloudItemError;
 	fState = kCloudSettingsIdle;
-	fRemoteFailures = 0;
 	fError = failed ? B_TRANSLATE("Some settings could not be synced.") : "";
 	fLastSync = time(NULL);
 	bigtime_t interval = fInterval > 0 ? fInterval * 60000000LL
 		: 60 * 60000000LL;
 	fNextRemote = system_time() + interval;
+	if (fCloudHold != 0) {
+		// an upload failed: tried again when the hold ends
+		if (fCloudHold < fNextRemote)
+			fNextRemote = fCloudHold;
+		fPassAgain = false;
+	} else
+		fRemoteFailures = 0;
 	if (fPassAgain) {
 		// what an application merged goes out soon
 		fPassAgain = false;
@@ -1279,12 +1314,21 @@ SettingsSync::_SyncItem(const SyncItemDefinition& item,
 		BString name;
 		name << "items/" << item.id << "/" << local << "_" << fDeviceID
 			<< "_" << changed << ".bundle";
-		if (status == B_OK)
+		bool uploaded = false;
+		if (status == B_OK) {
 			status = _Upload(bundle, name.String(), error);
+			uploaded = status == B_OK;
+		}
 		BAutolock _(fLock);
 		if (status != B_OK) {
 			state->state = kCloudItemError;
 			state->error = short_text(error);
+			if (!uploaded && !error.IsEmpty() && fCloudHold == 0) {
+				// The cloud did not take it: nothing goes to it again
+				// before the next try of the whole pass, not every minute.
+				fNextRemote = system_time() + _RetryDelay();
+				fCloudHold = fNextRemote;
+			}
 			return;
 		}
 		// what is in the cloud from before goes
