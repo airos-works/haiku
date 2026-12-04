@@ -1322,13 +1322,6 @@ smp_cpu_rendezvous(uint32* var)
 }
 
 
-/*!	The ICI watch: a thread that looks four times a second for a CPU whose
-	mailbox has held a message for a second (an ICI that did not arrive,
-	or a CPU that does not take interrupts any more) and for the pool of
-	messages running low, which hangs every sender (they wait for a free
-	message with interrupts off). It says so in the syslog and sends the
-	CPU's interrupt again, without another message.
-*/
 /*!	What a CPU that takes no interrupts is doing, as well as that can be
 	told from outside: the words of its thread's kernel stack that look
 	like addresses of the kernel's code (return addresses of the calls it
@@ -1368,6 +1361,13 @@ dump_stuck_stack(int32 cpu, Thread* thread)
 }
 
 
+/*!	The ICI watch: a thread that looks four times a second for a CPU whose
+	mailbox has held a message for a second (an ICI that did not arrive,
+	or a CPU that does not take interrupts any more) and for the pool of
+	messages running low, which hangs every sender (they wait for a free
+	message with interrupts off). It says so in the syslog and sends the
+	CPU's interrupt again, without another message.
+*/
 static int32
 ici_watch(void*)
 {
