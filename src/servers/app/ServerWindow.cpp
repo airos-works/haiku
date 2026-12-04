@@ -81,6 +81,17 @@
 using std::nothrow;
 
 
+/*!	Returns whether a count of elements read from a client is not negative,
+	and small enough that its size in bytes fits in an int32 (and doesn't
+	wrap around in 32 bit).
+*/
+static inline bool
+valid_count(int32 count, size_t elementSize)
+{
+	return count >= 0 && (size_t)count <= (size_t)INT32_MAX / elementSize;
+}
+
+
 //#define TRACE_SERVER_WINDOW
 #ifdef TRACE_SERVER_WINDOW
 #	include <stdio.h>
@@ -2446,7 +2457,8 @@ fDesktop->LockSingleWindow();
 			shape.ptSize = shape.ptCount * sizeof(BPoint);
 			shape.opList = new(nothrow) uint32[shape.opCount];
 			shape.ptList = new(nothrow) BPoint[shape.ptCount];
-			if (link.Read(shape.opList, shape.opSize) >= B_OK
+			if (shape.opList != NULL && shape.ptList != NULL
+				&& link.Read(shape.opList, shape.opSize) >= B_OK
 				&& link.Read(shape.ptList, shape.ptSize) >= B_OK) {
 				fCurrentView->ClipToShape(&shape, inverse);
 				_UpdateDrawState(fCurrentView);
@@ -3178,7 +3190,8 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			const SimpleTransform transform =
 				fCurrentView->PenToScreenTransform();
 			BPoint* pointList = new(nothrow) BPoint[pointCount];
-			if (link.Read(pointList, pointCount * sizeof(BPoint)) >= B_OK) {
+			if (pointList != NULL
+				&& link.Read(pointList, pointCount * sizeof(BPoint)) >= B_OK) {
 				for (int32 i = 0; i < pointCount; i++)
 					transform.Apply(&pointList[i]);
 				transform.Apply(&polyFrame);
@@ -3209,7 +3222,8 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 				fCurrentView->PenToScreenTransform();
 			BPoint* pointList = new(nothrow) BPoint[pointCount];
 			BGradient* gradient;
-			if (link.Read(pointList, pointCount * sizeof(BPoint)) == B_OK
+			if (pointList != NULL
+				&& link.Read(pointList, pointCount * sizeof(BPoint)) == B_OK
 				&& link.ReadGradient(&gradient) == B_OK) {
 				for (int32 i = 0; i < pointCount; i++)
 					transform.Apply(&pointList[i]);
@@ -3242,7 +3256,7 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 
 			uint32* opList = new(nothrow) uint32[opCount];
 			BPoint* ptList = new(nothrow) BPoint[ptCount];
-			if (link.Read(opList, opCount * sizeof(uint32)) >= B_OK &&
+			if (opList != NULL && ptList != NULL && link.Read(opList, opCount * sizeof(uint32)) >= B_OK &&
 				link.Read(ptList, ptCount * sizeof(BPoint)) >= B_OK) {
 
 				// this might seem a bit weird, but under R5, the shapes
@@ -3284,7 +3298,7 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			uint32* opList = new(nothrow) uint32[opCount];
 			BPoint* ptList = new(nothrow) BPoint[ptCount];
 			BGradient* gradient;
-			if (link.Read(opList, opCount * sizeof(uint32)) == B_OK
+			if (opList != NULL && ptList != NULL && link.Read(opList, opCount * sizeof(uint32)) == B_OK
 				&& link.Read(ptList, ptCount * sizeof(BPoint)) == B_OK
 				&& link.ReadGradient(&gradient) == B_OK) {
 
@@ -3377,8 +3391,10 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			// 2) LineArrayData
 
 			int32 lineCount;
-			if (link.Read<int32>(&lineCount) != B_OK || lineCount <= 0)
+			if (link.Read<int32>(&lineCount) != B_OK || lineCount <= 0
+				|| !valid_count(lineCount, sizeof(ViewLineArrayInfo))) {
 				break;
+			}
 
 			// To speed things up, try to use a stack allocation and only
 			// fall back to the heap if there are enough lines...
@@ -3463,8 +3479,10 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			}
 
 			int32 glyphCount;
-			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0)
+			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0
+				|| !valid_count(glyphCount, sizeof(BPoint))) {
 				break;
+			}
 
 			// NOTE: Careful, the + 1 is for termination!
 			BStackOrHeapArray<char, 512> string(
@@ -3845,7 +3863,8 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 
 			BPoint* pointList = new(nothrow) BPoint[pointCount];
-			if (link.Read(pointList, pointCount * sizeof(BPoint)) >= B_OK) {
+			if (pointList != NULL
+				&& link.Read(pointList, pointCount * sizeof(BPoint)) >= B_OK) {
 				picture->WriteDrawPolygon(pointCount, pointList,
 					isClosed && pointCount > 2, fill);
 			}
@@ -3986,8 +4005,11 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 
 			ArrayDeleter<BPoint> pointList(new(nothrow) BPoint[pointCount]);
-			if (link.Read(pointList.Get(), pointCount * sizeof(BPoint)) != B_OK)
+			if (!pointList.IsSet()
+				|| link.Read(pointList.Get(), pointCount * sizeof(BPoint))
+					!= B_OK) {
 				break;
+			}
 
 			BGradient* gradient;
 			if (link.ReadGradient(&gradient) != B_OK)
@@ -4119,8 +4141,10 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 		case AS_STROKE_LINEARRAY:
 		{
 			int32 lineCount;
-			if (link.Read<int32>(&lineCount) != B_OK || lineCount <= 0)
+			if (link.Read<int32>(&lineCount) != B_OK || lineCount <= 0
+				|| !valid_count(lineCount, sizeof(ViewLineArrayInfo))) {
 				break;
+			}
 
 			// To speed things up, try to use a stack allocation and only
 			// fall back to the heap if there are enough lines...
@@ -4229,8 +4253,10 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			}
 
 			int32 glyphCount;
-			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0)
+			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0
+				|| !valid_count(glyphCount, sizeof(BPoint))) {
 				break;
+			}
 
 			// NOTE: Careful, the + 1 is for termination!
 			BStackOrHeapArray<char, 512> string(
@@ -4418,7 +4444,8 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			shape.ptSize = shape.ptCount * sizeof(BPoint);
 			shape.opList = new(nothrow) uint32[shape.opCount];
 			shape.ptList = new(nothrow) BPoint[shape.ptCount];
-			if (link.Read(shape.opList, shape.opSize) >= B_OK
+			if (shape.opList != NULL && shape.ptList != NULL
+				&& link.Read(shape.opList, shape.opSize) >= B_OK
 				&& link.Read(shape.ptList, shape.ptSize) >= B_OK) {
 				picture->WriteClipToShape(shape.opCount, shape.opList,
 					shape.ptCount, shape.ptList, inverse);
