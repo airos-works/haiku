@@ -3744,7 +3744,13 @@ FFmpeg needs `-flags unaligned` to crop as the standard says
   resolve for cache maintenance (#296). It did not depend on the
   per-client address spaces (the same with one space for all). The driver
   now does its cache maintenance through the linear map; the same load ran
-  15 minutes without it, before the soak below.
+  15 minutes without it, before the soak below. The kernel's own fix (#296,
+  master de09d57a67: a "dc ivac" abort is a write) was run on the Mac
+  with the driver's workaround taken out again: its test driver passes
+  (synthetic 7 of 7, hardware 3 of 3; the M1 has no hardware dirty bit,
+  HAFDBS 0, so a clean page takes the abort and is resolved), and GLTeapot
+  with four programs decoding ran 35 minutes without a panic (614,972
+  pictures, `m1imac/run/i296/`). The workaround stays.
 - **MediaPlayer:** 1080p30 plays without a dropped frame; 2160p30 plays,
   with 44 to 46 frames dropped in 30 s, as with the FFmpeg add-on (7 to 53
   in three runs): MediaPlayer converts to B_RGB32 and the app_server scales
@@ -3765,9 +3771,16 @@ FFmpeg needs `-flags unaligned` to crop as the standard says
   the same load without the isolation test for 15 minutes.
 - **Restarts:** about ten boots of the image in this round (installs,
   setting changes, three panics before the fix), each with the driver
-  loaded and decoding afterwards. **A sleep with a decode in progress has
-  not been run yet** (`m1imac/run/avd/tools/sleep-test.sh`: two decoding
-  loops, `systemsleep -t 30`, the loops checked after the wake).
+  loaded and decoding afterwards.
+- **Sleep with decodes in progress** (2026-12-04,
+  `m1imac/run/avd/tools/sleep-test3.sh`, `run/avd/sleep3-20261204.txt`):
+  three sleeps (`systemsleep -t` 30, 90 and 300 s; entry about 0.6 s, exit
+  0.31 s) while a 2160p H.264 clip and a 1080p conformance stream are
+  decoded and checked against FFmpeg's framemd5 without a pause, and a
+  1080p Media Kit decode: 4 of 4 and 213 of 213 runs byte-exact (runs
+  across every sleep, and runs started after each wake), 39 of 39 Media
+  Kit runs complete; 79,068 pictures, no timeout, no reset, no DART
+  fault.
 
 ### HEVC (branch `avd-hevc`, 2026-12-04)
 
@@ -3843,6 +3856,25 @@ framemd5, `m1imac/run/avd/hevc/results/`):
   the post-processing pipe a slice times out on 26 streams; the TMVP bit
   makes no difference (161 either way). The defaults are the Asahi Linux
   driver's facts.
+- **Through the Media Kit** (`avd_decode -m`, x265 "fast" clips,
+  `run/avd/hevc/results/mediakit-decode.txt`), processor time per picture,
+  decoder against the FFmpeg add-on: 1080p B_RGB32 1.32 ms against 19.5
+  ms, I420 0.99 against 19.6; 2160p B_RGB32 5.0 against 91.7, I420 2.85
+  against 94.6. Rate 1080p 467 against 192 pictures/s, 2160p 122 against
+  50 (FFmpeg on four to five cores).
+- **MediaPlayer** (`play-power.sh`, SMC system power PSTR, idle 19.9 W,
+  `results/mediaplayer.txt`): HEVC 1080p 25.0 W on the decoder against
+  27.4 W in software, 2160p 25.1 W against 34.8 W (software: eight
+  decoding threads at 1.1 cores); H.264 1080p 25.3 against 25.6 W, 2160p
+  25.0 against 27.9 W. The rest is MediaPlayer's conversion and the
+  app_server scaling to the panel.
+- **airTime** 1.0.0-42 (airos-works/airTime 2b9b3de: HEVC in its
+  `00_apple_avd` entry; `run/avd/tools/airtime-play.sh`,
+  `results/airtime.txt`): 1080p30 and 2160p30 play at 30 pictures a second
+  with none dropped; processor time of airTime's threads in 10 s, decoder
+  against software: HEVC 0.73 against 7.93 s at 1080p, 4.05 against 28.5 s
+  at 2160p; H.264 0.74 against 2.57 s and 4.22 against 12.6 s (at 2160p
+  most of the rest is its scaling threads).
 
 ### Not done, and how
 
