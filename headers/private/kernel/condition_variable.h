@@ -74,6 +74,11 @@ public:
 
 			const void*			Object() const		{ return fObject; }
 			const char*			ObjectType() const	{ return fObjectType; }
+			// #334 diagnosis
+			int32				DiagLockValue() const
+									{ return *(volatile int32*)&fLock.lock; }
+			int32				DiagEntriesCount() const
+									{ return fEntriesCount; }
 
 	// Debug methods.
 	static	void				ListAll();

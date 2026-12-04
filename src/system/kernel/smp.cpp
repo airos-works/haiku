@@ -25,6 +25,7 @@
 #include <arch/int.h>
 #include <arch/smp.h>
 #include <boot/kernel_args.h>
+#include <condition_variable.h>
 #include <cpu.h>
 #include <safemode.h>
 #include <driver_settings.h>
@@ -1778,6 +1779,16 @@ smp_diag_dump_slot(int32 dumpIndex, const char* format, va_list args)
 #ifdef __aarch64__
 		arm64_dump_exception_records(j, &watch_printf);
 		if (other != NULL) {
+			watch_printf("DIAG  thread %" B_PRId32 " waits: type %" B_PRIu32
+				" object %p\n", other->id, other->wait.type,
+				other->wait.object);
+			if (other->wait.type == THREAD_BLOCK_TYPE_CONDITION_VARIABLE
+				&& IS_KERNEL_ADDRESS(other->wait.object)) {
+				ConditionVariable* v = (ConditionVariable*)other->wait.object;
+				watch_printf("DIAG  variable %p: lock %#" B_PRIx32 " entries %"
+					B_PRId32 " type %p\n", v, v->DiagLockValue(),
+					v->DiagEntriesCount(), v->ObjectType());
+			}
 			iframe_stack& frames = other->arch_info.iframes;
 			int32 count = frames.index;
 			for (int32 k = count - 1; k >= 0 && k >= count - 3
@@ -1988,6 +1999,24 @@ smp_start_ici_watch()
 		unload_driver_settings(settings);
 	}
 	wanted = true;	// #334 diagnosis build
+#ifdef __aarch64__
+	{
+		// #334 diagnosis: LSE atomics for the kernel's own atomic functions
+		// when the kernel settings say "arm64_lse_atomics true"
+		extern bool __aarch64_have_lse_atomics;
+		void* kernelSettings = load_driver_settings("kernel");
+		bool lse = kernelSettings != NULL && get_driver_boolean_parameter(
+			kernelSettings, "arm64_lse_atomics", false, true);
+		if (kernelSettings != NULL)
+			unload_driver_settings(kernelSettings);
+		uint64 isar0;
+		asm volatile("mrs %0, ID_AA64ISAR0_EL1" : "=r"(isar0));
+		if (lse && ((isar0 >> 20) & 0xf) >= 2)
+			__aarch64_have_lse_atomics = true;
+		dprintf("smp: kernel atomics: %s (ISAR0 %#" B_PRIx64 ")\n",
+			__aarch64_have_lse_atomics ? "LSE" : "LL/SC", isar0);
+	}
+#endif
 	if (!wanted)
 		return;
 	dprintf("smp: ICI watch on\n");
