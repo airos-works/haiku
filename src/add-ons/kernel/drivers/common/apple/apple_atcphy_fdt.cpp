@@ -35,7 +35,7 @@ extern void* gFDT;
 #define PHY_TYPE_USB3	4
 
 static const char* const kBlockNames[ATCPHY_BLOCK_COUNT] = {
-	"core", "axi2af", "usb2phy", "pipehandler"
+	"core", "axi2af", "usb2phy", "pipehandler", "lpdptx"
 };
 
 

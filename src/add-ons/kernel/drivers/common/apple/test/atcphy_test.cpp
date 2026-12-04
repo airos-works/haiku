@@ -35,10 +35,10 @@ extern "C" {
 
 
 static const char* const kBlockNames[ATCPHY_BLOCK_COUNT] = {
-	"core", "axi2af", "usb2phy", "pipehandler"
+	"core", "axi2af", "usb2phy", "pipehandler", "lpdptx"
 };
 static const uint32 kBlockSizes[ATCPHY_BLOCK_COUNT] = {
-	0x4c000, 0x4000, 0x4000, 0x4000
+	0x4c000, 0x4000, 0x4000, 0x4000, 0x8000
 };
 
 
@@ -313,6 +313,50 @@ main(int argc, char** argv)
 				== 0x4);
 			// and up again, the other way round
 			CHECK(bring_up(phy, !flipped) == B_OK);
+		}
+
+		// DisplayPort alternate mode: USB 3 + DisplayPort (pin assignment D)
+		// and DisplayPort on both lanes (C, E), both orientations; the
+		// read-back finds what was written, the AUX channel goes back to
+		// sleep with the PHY, and only a mode with USB 3 moves the mux
+		for (int flipped = 0; flipped < 2; flipped++) {
+			FakeIO io;
+			AppleAtcPhy phy(io, "test");
+			phy.SetTunables(lists, kBlockSizes);
+			CHECK(phy.Reset() == B_OK);
+			phy.ControllerReset(true);
+			CHECK(phy.Configure(ATCPHY_MODE_USB3_DP, flipped) == B_OK);
+			CHECK(phy.CheckDP() == B_OK);
+			CHECK((io.registers[FakeIO::Key(ATCPHY_CORE, 0x4c)] & 0x1f)
+				== (flipped ? 0x11u : 0x10u));
+			CHECK((io.registers[FakeIO::Key(ATCPHY_LPDPTX, 0x4000)] & 0x17)
+				== 0x3);
+			phy.SetUSB2Host(true);
+			phy.ControllerReset(false);
+			CHECK(phy.SetPipe(true) == B_OK);
+			phy.ControllerReset(true);
+			CHECK(phy.Configure(ATCPHY_MODE_OFF, false) == B_OK);
+			CHECK((io.registers[FakeIO::Key(ATCPHY_LPDPTX, 0x4000)] & 0x17)
+				== 0x14);
+
+			CHECK(phy.Configure(ATCPHY_MODE_DP, flipped) == B_OK);
+			CHECK(phy.CheckDP() == B_OK);
+			CHECK((io.registers[FakeIO::Key(ATCPHY_CORE, 0x4c)] & 0x1f)
+				== 0x14);
+			CHECK((io.registers[FakeIO::Key(ATCPHY_CORE, 0x48)] & 0xfff)
+				== 0x492);
+			CHECK(((io.registers[FakeIO::Key(ATCPHY_CORE, 0x4c)] >> 17) & 1)
+				== (uint32)!flipped);
+			phy.ControllerReset(false);
+			CHECK(phy.SetPipe(true) == B_NOT_ALLOWED);
+			phy.ControllerReset(true);
+			CHECK(phy.Configure(ATCPHY_MODE_OFF, false) == B_OK);
+
+			// plain USB 3 has no DisplayPort AUX channel: the check says so
+			CHECK(bring_up(phy, flipped) == B_OK);
+			CHECK(phy.CheckDP() == B_OK);
+			CHECK((io.registers[FakeIO::Key(ATCPHY_LPDPTX, 0x4000)] & 0x3)
+				== 0);
 		}
 
 		// the mux is not moved unless the PHY is in USB 3 mode

@@ -722,6 +722,10 @@ apple_dwc3_power_up(phys_addr_t base, const char* name)
 		# starts over: not for the controller of the boot volume)
 		apple_usb3_initial false
 		apple_usb3_trace false			# every PHY register written
+		# DisplayPort alternate mode (apple-dpalt, off): when the port
+		# controller reports it (its "dp_alt_mode true"), the PHY is set up
+		# with DisplayPort's lanes and AUX channel too, and read back
+		apple_dp_alt false
 
 	A port without the setting, or whose PHY has no calibration lists in
 	the device tree (m1n1 copies them), stays as it was: USB 2.
@@ -748,6 +752,10 @@ struct apple_usb_port {
 		// as the port controller last reported it
 	bool		usb3_initial;
 	bool		usb3_up;
+	bool		dp_alt;
+		// "apple_dp_alt": DisplayPort alternate mode acted on
+	uint32		dp_flags;
+		// USB_PORT_ROLE_DP_* as the port controller last reported them
 };
 
 static apple_usb_port sApplePorts[4];
@@ -802,6 +810,8 @@ apple_port_add(phys_addr_t base, const char* name)
 		"apple_usb3_initial", false, true);
 	bool usb3Trace = get_driver_boolean_parameter(settings,
 		"apple_usb3_trace", false, true);
+	bool dpAlt = get_driver_boolean_parameter(settings, "apple_dp_alt", false,
+		true);
 	unload_driver_settings(settings);
 
 	apple_atcphy* atcphy = NULL;
@@ -846,6 +856,8 @@ apple_port_add(phys_addr_t base, const char* name)
 		port.flipped = false;
 		port.usb3_initial = usb3Initial;
 		port.usb3_up = false;
+		port.dp_alt = dpAlt && atcphy != NULL;
+		port.dp_flags = 0;
 		dprintf("xhci: %s: new connections %s\n", port.name, !hotplug
 			? "are not acted on (apple_hotplug in the xhci settings)"
 			: resetCore ? "reset the DWC3 core and the xHCI"
@@ -892,17 +904,33 @@ apple_port_start(apple_usb_port* port, bool boot, bool* _brokenPortDisable)
 		phy->Configure(ATCPHY_MODE_OFF, false);
 	port->usb3_up = false;
 
-	// up
+	// up; with DisplayPort's lanes when the port controller entered its
+	// alternate mode (only with "apple_dp_alt")
+	atcphy_mode mode = ATCPHY_MODE_USB3;
+	if (port->dp_alt && (port->dp_flags & USB_PORT_ROLE_DP_USB3) != 0)
+		mode = ATCPHY_MODE_USB3_DP;
+	else if (port->dp_alt && (port->dp_flags & USB_PORT_ROLE_DP_ALL) != 0)
+		mode = ATCPHY_MODE_DP;
 	if (usb3) {
-		status_t status = phy->Configure(ATCPHY_MODE_USB3, flipped);
+		status_t status = phy->Configure(mode, flipped);
+		if (status == B_OK && atcphy_mode_has_dp(mode)) {
+			dprintf("xhci: %s: DisplayPort alternate mode: the PHY set up "
+				"for %s, %s\n", port->name, mode == ATCPHY_MODE_DP
+					? "DisplayPort on both lanes (USB 2 only)"
+					: "USB 3 and DisplayPort",
+				(port->dp_flags & USB_PORT_ROLE_DP_HPD) != 0
+					? "a display is there" : "no display (HPD low)");
+			phy->CheckDP();
+		}
 		if (status != B_OK) {
 			dprintf("xhci: %s: the Type-C PHY did not come up for USB 3: "
 				"%s; USB 2 only\n", port->name, strerror(status));
 			phy->Configure(ATCPHY_MODE_OFF, false);
 			usb3 = false;
-		}
+		} else if (!atcphy_mode_has_usb3(mode))
+			usb3 = false;
 	}
-	if (!usb3)
+	if (!usb3 && !atcphy_mode_has_dp(phy->Mode()))
 		phy->PowerUSB2();
 	phy->SetUSB2Host(true);
 	phy->ControllerReset(false);
@@ -1041,6 +1069,16 @@ apple_role_switch_set_role(uint32 fdtNode, uint32 role, uint32 flags)
 	if (role == USB_PORT_ROLE_HOST) {
 		port->flipped = (flags & USB_PORT_ROLE_FLIPPED) != 0;
 		port->flipped_known = true;
+	}
+	port->dp_flags = flags & (USB_PORT_ROLE_DP_USB3 | USB_PORT_ROLE_DP_ALL
+		| USB_PORT_ROLE_DP_HPD);
+	if (port->dp_flags != 0) {
+		dprintf("xhci: %s: the port controller says DisplayPort alternate "
+			"mode (%s%s)%s\n", port->name,
+			(flags & USB_PORT_ROLE_DP_USB3) != 0 ? "pin assignment D"
+				: "all lanes", (flags & USB_PORT_ROLE_DP_HPD) != 0
+				? ", a display" : ", no display",
+			port->dp_alt ? "" : "; not acted on (apple_dp_alt)");
 	}
 
 	if ((flags & USB_PORT_ROLE_INITIAL) != 0) {

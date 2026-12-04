@@ -65,9 +65,11 @@
 #define  CROSSBAR_PROTOCOL_USB3_SWAPPED		0x0b
 #define  CROSSBAR_PROTOCOL_USB3_DP			0x10
 #define  CROSSBAR_PROTOCOL_USB3_DP_SWAPPED	0x11
+#define  CROSSBAR_PROTOCOL_DP				0x14
 #define  CROSSBAR_DP_SINGLE_PMA_SHIFT		5
 #define  CROSSBAR_DP_SINGLE_PMA_MASK		(0xfffu << 5)
 #define  CROSSBAR_DP_SINGLE_PMA_UNK008		0x008
+#define  CROSSBAR_DP_SINGLE_PMA_UNK100		0x100
 #define  CROSSBAR_DP_BOTH_PMA				BIT(17)
 #define ACIOPHY_TOP_BIST_CIOPHY_CFG1		0x84
 #define  BIST_CIOPHY_CFG1_CLK_EN			BIT(27)
@@ -90,11 +92,25 @@
 #define  SLEEP_CTRL_TX_SMALL_OV				(3u << 6)
 #define  SLEEP_CTRL_TX_CLAMP_OV				(3u << 10)
 #define AUSPLL_FSM_CTRL						0x1014
+#define ACIOPHY_PLL_COMMON_CTRL				0x1028
+#define  PLL_WAIT_FOR_CMN_READY				BIT(24)
 #define AUSPLL_APB_CMD_OVERRIDE				0x2000
 #define  AUSPLL_APB_CMD_OVERRIDE_UNK28		BIT(28)
 #define CIO3PLL_CLK_CTRL					0x2a00
 #define  CIO3PLL_CLK_PCLK_EN				BIT(1)
 #define  CIO3PLL_CLK_REFCLK_EN				BIT(5)
+#define ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0	0x7000
+#define  DPTXPHY_PMA_LANE_RESET_N			BIT(2)
+#define  DPTXPHY_PMA_LANE_RESET_N_OV		BIT(3)
+#define  DPTX_PCLK1_SELECT_MASK				(7u << 4)
+#define  DPTX_PCLK1_SELECT(x)				((x) << 4)
+#define  DPTX_PCLK2_SELECT_MASK				(7u << 7)
+#define  DPTX_PCLK2_SELECT(x)				((x) << 7)
+#define  DPRX_PCLK_SELECT_MASK				(7u << 10)
+#define  DPRX_PCLK_SELECT(x)				((x) << 10)
+#define  DPTX_PCLK1_ENABLE					BIT(13)
+#define  DPTX_PCLK2_ENABLE					BIT(14)
+#define  DPRX_PCLK_ENABLE					BIT(15)
 #define LN0_AUSPMA_RX_TOP					0x9000
 #define LN1_AUSPMA_RX_TOP					0x10000
 #define  LN_AUSPMA_RX_TOP_PMAFSM			0x10
@@ -135,6 +151,31 @@
 #define PIPEHANDLER_NONSELECTED_OVERRIDE	0x20
 #define  NONSELECTED_NATIVE_POWER_DOWN_MASK	0xfu
 #define  NONSELECTED_NATIVE_RESET			BIT(12)
+
+// lpdptx: the DisplayPort AUX channel's PHY
+#define LPDPTX_AUX_CFG_BLK_AUX_CTRL			0x0000
+#define  AUX_CTRL_PWRDN						BIT(4)
+#define  AUX_CTRL_RXOFFSET_MASK				(0xfu << 22)
+#define  AUX_CTRL_RXOFFSET(x)				((x) << 22)
+#define LPDPTX_AUX_CFG_BLK_AUX_LDO_CTRL		0x0008
+#define LPDPTX_AUX_CFG_BLK_AUX_MARGIN		0x000c
+#define  AUX_MARGIN_RCAL_RXOFFSET_EN		BIT(5)
+#define  AUX_MARGIN_RCAL_TXSWING_MASK		(0x1fu << 6)
+#define  AUX_MARGIN_RCAL_TXSWING(x)			((x) << 6)
+#define LPDPTX_AUX_SHM_CFG_BLK_AUX_CTRL_REG0	0x0204
+#define  AUX_REG0_PMA_AUX_SEL_LF_DATA		BIT(15)
+#define LPDPTX_AUX_SHM_CFG_BLK_AUX_CTRL_REG1	0x0208
+#define  AUX_REG1_PMA_PHYS_ADJ_MASK			(7u << 20)
+#define  AUX_REG1_PMA_PHYS_ADJ(x)			((x) << 20)
+#define  AUX_REG1_PMA_PHYS_ADJ_OV			BIT(19)
+#define LPDPTX_AUX_CONTROL					0x4000
+#define  AUX_CONTROL_SLEEP_B_SML_IN			0x01
+#define  AUX_CONTROL_SLEEP_B_BIG_IN			0x02
+#define  AUX_CONTROL_CLAMP_EN				0x04
+#define  AUX_CONTROL_PWN_DOWN				0x10
+#define  AUX_CONTROL_TXTERM_CODE_MASK		(0x1fu << 5)
+#define  AUX_CONTROL_TXTERM_CODE(x)			((x) << 5)
+#define  AUX_CONTROL_TXTERM_CODEMSB			0x400
 
 // the USB 2 PHY
 #define USB2PHY_USBCTL						0x00
@@ -432,7 +473,17 @@ AppleAtcPhy::_ConfigureLanes(atcphy_mode mode)
 	uint32 protocol;
 	uint32 singlePMA = 0;
 	bool swap = false;
-	if (mode == ATCPHY_MODE_USB3) {
+	bool bothPMA = false;
+	if (mode == ATCPHY_MODE_DP) {
+		// both lanes DisplayPort's; flipped, only the single PMA field
+		// differs (and no swap, as the reference has it)
+		lane[0] = lane[1] = LANE_MODE_DP;
+		dpLane[0] = dpLane[1] = true;
+		protocol = CROSSBAR_PROTOCOL_DP;
+		singlePMA = fFlipped ? CROSSBAR_DP_SINGLE_PMA_UNK008
+			: CROSSBAR_DP_SINGLE_PMA_UNK100;
+		bothPMA = !fFlipped;
+	} else if (atcphy_mode_has_usb3(mode)) {
 		lane[0] = fFlipped ? LANE_MODE_DP : LANE_MODE_USB3;
 		lane[1] = fFlipped ? LANE_MODE_USB3 : LANE_MODE_DP;
 		dpLane[0] = fFlipped;
@@ -464,7 +515,10 @@ AppleAtcPhy::_ConfigureLanes(atcphy_mode mode)
 
 	_Mask(ATCPHY_CORE, ACIOPHY_CROSSBAR, CROSSBAR_DP_SINGLE_PMA_MASK,
 		singlePMA << CROSSBAR_DP_SINGLE_PMA_SHIFT);
-	_Clear(ATCPHY_CORE, ACIOPHY_CROSSBAR, CROSSBAR_DP_BOTH_PMA);
+	if (bothPMA)
+		_Set(ATCPHY_CORE, ACIOPHY_CROSSBAR, CROSSBAR_DP_BOTH_PMA);
+	else
+		_Clear(ATCPHY_CORE, ACIOPHY_CROSSBAR, CROSSBAR_DP_BOTH_PMA);
 
 	// the receiver state machine of a DisplayPort lane is overridden
 	static const uint32 kRxTop[2] = { LN0_AUSPMA_RX_TOP, LN1_AUSPMA_RX_TOP };
@@ -490,10 +544,12 @@ AppleAtcPhy::Configure(atcphy_mode mode, bool flipped)
 			fName);
 		return B_BUSY;
 	}
-	if (mode == ATCPHY_MODE_USB3 && !fHasTunables)
+	if (mode != ATCPHY_MODE_OFF && !fHasTunables)
 		return B_NOT_SUPPORTED;
 
 	if (mode == ATCPHY_MODE_OFF) {
+		if (atcphy_mode_has_dp(fMode))
+			_DisableDPAux();
 		status_t status = _PowerOff();
 		fMode = ATCPHY_MODE_OFF;
 		return status;
@@ -509,10 +565,15 @@ AppleAtcPhy::Configure(atcphy_mode mode, bool flipped)
 	_ApplyTunable(ATCPHY_TUNABLE_COMMON_A);
 	_ApplyTunable(ATCPHY_TUNABLE_AXI2AF);
 	_ApplyTunable(ATCPHY_TUNABLE_COMMON_B);
-	_ApplyTunable(flipped ? ATCPHY_TUNABLE_LANE1_USB
-		: ATCPHY_TUNABLE_LANE0_USB);
-	_ApplyTunable(flipped ? ATCPHY_TUNABLE_LANE0_DP
-		: ATCPHY_TUNABLE_LANE1_DP);
+	if (mode == ATCPHY_MODE_DP) {
+		_ApplyTunable(ATCPHY_TUNABLE_LANE0_DP);
+		_ApplyTunable(ATCPHY_TUNABLE_LANE1_DP);
+	} else {
+		_ApplyTunable(flipped ? ATCPHY_TUNABLE_LANE1_USB
+			: ATCPHY_TUNABLE_LANE0_USB);
+		_ApplyTunable(flipped ? ATCPHY_TUNABLE_LANE0_DP
+			: ATCPHY_TUNABLE_LANE1_DP);
+	}
 
 	// the M1's power overrides after the lists
 	_Set(ATCPHY_CORE, AUSPLL_FSM_CTRL, 0x1fe000);
@@ -536,6 +597,10 @@ AppleAtcPhy::Configure(atcphy_mode mode, bool flipped)
 		fIO.Delay(10);
 	}
 
+	// DisplayPort's AUX channel, for the alternate mode
+	if (atcphy_mode_has_dp(mode))
+		_EnableDPAux();
+
 	// clocks, the lanes, and the PHY out of its reset
 	_Set(ATCPHY_CORE, CIO3PLL_CLK_CTRL, CIO3PLL_CLK_PCLK_EN);
 	_Set(ATCPHY_CORE, CIO3PLL_CLK_CTRL, CIO3PLL_CLK_REFCLK_EN);
@@ -548,6 +613,188 @@ AppleAtcPhy::Configure(atcphy_mode mode, bool flipped)
 
 
 //	#pragma mark - the DWC3 core's side
+
+
+/*!	The DisplayPort transmitter's lane reset and clocks, and the AUX
+	channel's PHY (the lpdptx block) out of its sleep and set up: the
+	values of the reference (atc.c, atcphy_enable_dp_aux()). The link's
+	rate and the lanes' swing come later, from the display coprocessor's
+	link training.
+*/
+void
+AppleAtcPhy::_EnableDPAux()
+{
+	const uint32 ctrl0 = ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0;
+	_Set(ATCPHY_CORE, ctrl0, DPTXPHY_PMA_LANE_RESET_N);
+	_Set(ATCPHY_CORE, ctrl0, DPTXPHY_PMA_LANE_RESET_N_OV);
+	_Mask(ATCPHY_CORE, ctrl0, DPRX_PCLK_SELECT_MASK, DPRX_PCLK_SELECT(1));
+	_Set(ATCPHY_CORE, ctrl0, DPRX_PCLK_ENABLE);
+	_Mask(ATCPHY_CORE, ctrl0, DPTX_PCLK1_SELECT_MASK, DPTX_PCLK1_SELECT(1));
+	_Set(ATCPHY_CORE, ctrl0, DPTX_PCLK1_ENABLE);
+	_Mask(ATCPHY_CORE, ctrl0, DPTX_PCLK2_SELECT_MASK, DPTX_PCLK2_SELECT(1));
+	_Set(ATCPHY_CORE, ctrl0, DPTX_PCLK2_ENABLE);
+	_Set(ATCPHY_CORE, ACIOPHY_PLL_COMMON_CTRL, PLL_WAIT_FOR_CMN_READY);
+
+	_Set(ATCPHY_LPDPTX, LPDPTX_AUX_CONTROL, AUX_CONTROL_CLAMP_EN);
+	_Set(ATCPHY_LPDPTX, LPDPTX_AUX_CONTROL, AUX_CONTROL_SLEEP_B_SML_IN);
+	fIO.Delay(10);
+	_Set(ATCPHY_LPDPTX, LPDPTX_AUX_CONTROL, AUX_CONTROL_SLEEP_B_BIG_IN);
+	fIO.Delay(10);
+	_Clear(ATCPHY_LPDPTX, LPDPTX_AUX_CONTROL, AUX_CONTROL_CLAMP_EN);
+	_Clear(ATCPHY_LPDPTX, LPDPTX_AUX_CONTROL, AUX_CONTROL_PWN_DOWN);
+	_Clear(ATCPHY_LPDPTX, LPDPTX_AUX_CONTROL, AUX_CONTROL_TXTERM_CODEMSB);
+	_Mask(ATCPHY_LPDPTX, LPDPTX_AUX_CONTROL, AUX_CONTROL_TXTERM_CODE_MASK,
+		AUX_CONTROL_TXTERM_CODE(0x16));
+
+	_Set(ATCPHY_LPDPTX, LPDPTX_AUX_CFG_BLK_AUX_LDO_CTRL, 0x1c00);
+	_Mask(ATCPHY_LPDPTX, LPDPTX_AUX_SHM_CFG_BLK_AUX_CTRL_REG1,
+		AUX_REG1_PMA_PHYS_ADJ_MASK, AUX_REG1_PMA_PHYS_ADJ(5));
+	_Set(ATCPHY_LPDPTX, LPDPTX_AUX_SHM_CFG_BLK_AUX_CTRL_REG1,
+		AUX_REG1_PMA_PHYS_ADJ_OV);
+	_Clear(ATCPHY_LPDPTX, LPDPTX_AUX_CFG_BLK_AUX_MARGIN,
+		AUX_MARGIN_RCAL_RXOFFSET_EN);
+	_Clear(ATCPHY_LPDPTX, LPDPTX_AUX_CFG_BLK_AUX_CTRL, AUX_CTRL_PWRDN);
+	_Set(ATCPHY_LPDPTX, LPDPTX_AUX_SHM_CFG_BLK_AUX_CTRL_REG0,
+		AUX_REG0_PMA_AUX_SEL_LF_DATA);
+	_Mask(ATCPHY_LPDPTX, LPDPTX_AUX_CFG_BLK_AUX_CTRL, AUX_CTRL_RXOFFSET_MASK,
+		AUX_CTRL_RXOFFSET(3));
+	_Mask(ATCPHY_LPDPTX, LPDPTX_AUX_CFG_BLK_AUX_MARGIN,
+		AUX_MARGIN_RCAL_TXSWING_MASK, AUX_MARGIN_RCAL_TXSWING(12));
+}
+
+
+//!	The AUX channel back to sleep, the transmitter's clocks off.
+void
+AppleAtcPhy::_DisableDPAux()
+{
+	_Set(ATCPHY_LPDPTX, LPDPTX_AUX_CONTROL, AUX_CONTROL_PWN_DOWN);
+	_Set(ATCPHY_LPDPTX, LPDPTX_AUX_CFG_BLK_AUX_CTRL, AUX_CTRL_PWRDN);
+	_Set(ATCPHY_LPDPTX, LPDPTX_AUX_CONTROL, AUX_CONTROL_CLAMP_EN);
+	_Clear(ATCPHY_LPDPTX, LPDPTX_AUX_CONTROL, AUX_CONTROL_SLEEP_B_SML_IN);
+	fIO.Delay(10);
+	_Clear(ATCPHY_LPDPTX, LPDPTX_AUX_CONTROL, AUX_CONTROL_SLEEP_B_BIG_IN);
+	fIO.Delay(10);
+	const uint32 ctrl0 = ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0;
+	_Clear(ATCPHY_CORE, ctrl0, DPTXPHY_PMA_LANE_RESET_N);
+	_Clear(ATCPHY_CORE, ctrl0, DPRX_PCLK_ENABLE);
+	_Clear(ATCPHY_CORE, ctrl0, DPTX_PCLK1_ENABLE);
+	_Clear(ATCPHY_CORE, ctrl0, DPTX_PCLK2_ENABLE);
+}
+
+
+status_t
+AppleAtcPhy::CheckDP()
+{
+	if ((_Read(ATCPHY_CORE, ATCPHY_POWER_CTRL) & POWER_APB_RESET_N) == 0) {
+		fIO.Log("%s: DisplayPort check: the PHY is off\n", fName);
+		return B_ERROR;
+	}
+
+	const bool dp = atcphy_mode_has_dp(fMode);
+	const bool both = fMode == ATCPHY_MODE_DP;
+	uint32 lane0 = both ? LANE_MODE_DP : fFlipped ? LANE_MODE_DP
+		: LANE_MODE_USB3;
+	uint32 lane1 = both ? LANE_MODE_DP : fFlipped ? LANE_MODE_USB3
+		: LANE_MODE_DP;
+	uint32 laneMode = _Read(ATCPHY_CORE, ACIOPHY_LANE_MODE);
+	uint32 crossbar = _Read(ATCPHY_CORE, ACIOPHY_CROSSBAR);
+	uint32 misc = _Read(ATCPHY_CORE, ATCPHY_MISC);
+	uint32 ctrl0 = _Read(ATCPHY_CORE, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0);
+	uint32 pll = _Read(ATCPHY_CORE, ACIOPHY_PLL_COMMON_CTRL);
+	uint32 rx0 = _Read(ATCPHY_CORE, LN0_AUSPMA_RX_TOP
+		+ LN_AUSPMA_RX_TOP_PMAFSM);
+	uint32 rx1 = _Read(ATCPHY_CORE, LN1_AUSPMA_RX_TOP
+		+ LN_AUSPMA_RX_TOP_PMAFSM);
+	uint32 auxControl = _Read(ATCPHY_LPDPTX, LPDPTX_AUX_CONTROL);
+	uint32 auxCtrl = _Read(ATCPHY_LPDPTX, LPDPTX_AUX_CFG_BLK_AUX_CTRL);
+	uint32 auxLdo = _Read(ATCPHY_LPDPTX, LPDPTX_AUX_CFG_BLK_AUX_LDO_CTRL);
+	uint32 auxMargin = _Read(ATCPHY_LPDPTX, LPDPTX_AUX_CFG_BLK_AUX_MARGIN);
+	uint32 auxReg0 = _Read(ATCPHY_LPDPTX, LPDPTX_AUX_SHM_CFG_BLK_AUX_CTRL_REG0);
+	uint32 auxReg1 = _Read(ATCPHY_LPDPTX, LPDPTX_AUX_SHM_CFG_BLK_AUX_CTRL_REG1);
+
+	fIO.Log("%s: DisplayPort check (%s, %s): lane mode %#" B_PRIx32
+		", crossbar %#" B_PRIx32 ", misc %#" B_PRIx32 ", tx dp ctrl0 %#"
+		B_PRIx32 ", pll common %#" B_PRIx32 ", rx pmafsm %#" B_PRIx32 "/%#"
+		B_PRIx32 "; aux control %#" B_PRIx32 ", ctrl %#" B_PRIx32 ", ldo %#"
+		B_PRIx32 ", margin %#" B_PRIx32 ", reg0 %#" B_PRIx32 ", reg1 %#"
+		B_PRIx32 "\n", fName, both ? "DisplayPort on both lanes"
+			: dp ? "USB 3 + DisplayPort" : "no DisplayPort",
+		fFlipped ? "flipped" : "not flipped", laneMode, crossbar, misc, ctrl0,
+		pll, rx0, rx1, auxControl, auxCtrl, auxLdo, auxMargin, auxReg0,
+		auxReg1);
+
+	int wrong = 0;
+#define EXPECT(what, condition) \
+	do { \
+		if (!(condition)) { \
+			fIO.Log("%s: DisplayPort check: %s is not as written\n", fName, \
+				what); \
+			wrong++; \
+		} \
+	} while (false)
+
+	EXPECT("lane 0 receive mode",
+		((laneMode >> LANE_MODE_RX0_SHIFT) & 7) == lane0);
+	EXPECT("lane 0 transmit mode",
+		((laneMode >> LANE_MODE_TX0_SHIFT) & 7) == lane0);
+	EXPECT("lane 1 receive mode",
+		((laneMode >> LANE_MODE_RX1_SHIFT) & 7) == lane1);
+	EXPECT("lane 1 transmit mode",
+		((laneMode >> LANE_MODE_TX1_SHIFT) & 7) == lane1);
+	EXPECT("crossbar protocol", (crossbar & CROSSBAR_PROTOCOL_MASK)
+		== (both ? CROSSBAR_PROTOCOL_DP : fFlipped
+			? CROSSBAR_PROTOCOL_USB3_DP_SWAPPED : CROSSBAR_PROTOCOL_USB3_DP));
+	EXPECT("crossbar DP single PMA", ((crossbar & CROSSBAR_DP_SINGLE_PMA_MASK)
+			>> CROSSBAR_DP_SINGLE_PMA_SHIFT)
+		== (both && !fFlipped ? CROSSBAR_DP_SINGLE_PMA_UNK100
+			: CROSSBAR_DP_SINGLE_PMA_UNK008));
+	EXPECT("crossbar DP both PMA",
+		((crossbar & CROSSBAR_DP_BOTH_PMA) != 0) == (both && !fFlipped));
+	EXPECT("lane swap", ((misc & MISC_LANE_SWAP) != 0)
+		== (!both && fFlipped));
+	EXPECT("lane 0 receiver override", ((rx0 & PMAFSM_PCS_OV) != 0)
+		== (lane0 == LANE_MODE_DP));
+	EXPECT("lane 1 receiver override", ((rx1 & PMAFSM_PCS_OV) != 0)
+		== (lane1 == LANE_MODE_DP));
+	if (dp) {
+		EXPECT("DP lane reset", (ctrl0 & (DPTXPHY_PMA_LANE_RESET_N
+				| DPTXPHY_PMA_LANE_RESET_N_OV))
+			== (DPTXPHY_PMA_LANE_RESET_N | DPTXPHY_PMA_LANE_RESET_N_OV));
+		EXPECT("DP clocks", (ctrl0 & (DPRX_PCLK_ENABLE | DPTX_PCLK1_ENABLE
+				| DPTX_PCLK2_ENABLE))
+			== (DPRX_PCLK_ENABLE | DPTX_PCLK1_ENABLE | DPTX_PCLK2_ENABLE));
+		EXPECT("DP clock selects", (ctrl0 & (DPRX_PCLK_SELECT_MASK
+				| DPTX_PCLK1_SELECT_MASK | DPTX_PCLK2_SELECT_MASK))
+			== (DPRX_PCLK_SELECT(1) | DPTX_PCLK1_SELECT(1)
+				| DPTX_PCLK2_SELECT(1)));
+		EXPECT("PLL waits for common ready",
+			(pll & PLL_WAIT_FOR_CMN_READY) != 0);
+		EXPECT("AUX awake", (auxControl & (AUX_CONTROL_SLEEP_B_SML_IN
+				| AUX_CONTROL_SLEEP_B_BIG_IN | AUX_CONTROL_CLAMP_EN
+				| AUX_CONTROL_PWN_DOWN))
+			== (AUX_CONTROL_SLEEP_B_SML_IN | AUX_CONTROL_SLEEP_B_BIG_IN));
+		EXPECT("AUX termination", (auxControl & (AUX_CONTROL_TXTERM_CODE_MASK
+				| AUX_CONTROL_TXTERM_CODEMSB))
+			== AUX_CONTROL_TXTERM_CODE(0x16));
+		EXPECT("AUX powered", (auxCtrl & AUX_CTRL_PWRDN) == 0);
+		EXPECT("AUX receive offset", (auxCtrl & AUX_CTRL_RXOFFSET_MASK)
+			== AUX_CTRL_RXOFFSET(3));
+		EXPECT("AUX LDO", (auxLdo & 0x1c00) == 0x1c00);
+		EXPECT("AUX margin", (auxMargin & (AUX_MARGIN_RCAL_RXOFFSET_EN
+				| AUX_MARGIN_RCAL_TXSWING_MASK))
+			== AUX_MARGIN_RCAL_TXSWING(12));
+		EXPECT("AUX low frequency data",
+			(auxReg0 & AUX_REG0_PMA_AUX_SEL_LF_DATA) != 0);
+		EXPECT("AUX PMA adjust", (auxReg1 & (AUX_REG1_PMA_PHYS_ADJ_MASK
+				| AUX_REG1_PMA_PHYS_ADJ_OV))
+			== (AUX_REG1_PMA_PHYS_ADJ(5) | AUX_REG1_PMA_PHYS_ADJ_OV));
+	}
+#undef EXPECT
+
+	fIO.Log("%s: DisplayPort check: %s\n", fName, wrong == 0
+		? "every field as written" : "fields differ");
+	return wrong == 0 ? B_OK : B_ERROR;
+}
 
 
 void
@@ -745,7 +992,7 @@ AppleAtcPhy::SetPipe(bool usb3)
 		fPipeUp = false;
 		return status;
 	}
-	if (fMode != ATCPHY_MODE_USB3)
+	if (!atcphy_mode_has_usb3(fMode))
 		return B_NOT_ALLOWED;
 	if (fPipeUp)
 		return B_OK;

@@ -25,17 +25,38 @@ enum atcphy_block {
 	ATCPHY_AXI2AF,
 	ATCPHY_USB2PHY,
 	ATCPHY_PIPEHANDLER,
+	ATCPHY_LPDPTX,		// the DisplayPort AUX channel's PHY
 	ATCPHY_BLOCK_COUNT
 };
 
 enum atcphy_mode {
 	ATCPHY_MODE_OFF = 0,
 		// lanes off, PHY powered down; USB 2 is the USB 2 PHY's alone
-	ATCPHY_MODE_USB3
+	ATCPHY_MODE_USB3,
 		// USB 3 on one lane (which one: the orientation), the other lane
 		// set up as DisplayPort's but without its AUX channel, as the
 		// references do: "USB 3 on both" does not work
+	ATCPHY_MODE_USB3_DP,
+		// the same with the DisplayPort AUX channel powered: DisplayPort
+		// alternate mode, pin assignment D (two lanes for DisplayPort)
+	ATCPHY_MODE_DP
+		// DisplayPort on both lanes (pin assignments C and E), the AUX
+		// channel powered; no USB 3, the PIPE interface stays on the dummy
 };
+
+//!	Whether \a mode sets the DisplayPort AUX channel up.
+static inline bool
+atcphy_mode_has_dp(int mode)
+{
+	return mode == ATCPHY_MODE_USB3_DP || mode == ATCPHY_MODE_DP;
+}
+
+//!	Whether \a mode has a USB 3 lane.
+static inline bool
+atcphy_mode_has_usb3(int mode)
+{
+	return mode == ATCPHY_MODE_USB3 || mode == ATCPHY_MODE_USB3_DP;
+}
 
 
 /*!	One entry of a calibration list ("apple,tunable-*" in the PHY's node):
@@ -97,6 +118,13 @@ public:
 
 	//!	Logs the registers that may be read in any state. Writes nothing.
 			void				Dump(const char* when);
+	/*!	Reads back what the DisplayPort part of the last Configure() wrote
+		(lane modes, crossbar, lane swap, the lanes' receiver override, the
+		DP transmitter's clocks, the AUX channel) and compares it with what
+		\a mode and the orientation need. Logs every register; returns
+		B_OK if all are as written, B_ERROR otherwise. Writes nothing.
+	*/
+			status_t			CheckDP();
 
 	/*!	Everything into a known state, as the reference does when its
 		driver starts: the DWC3 core held in reset, the USB 2 PHY off, the
@@ -157,6 +185,8 @@ private:
 			status_t			_PowerOn();
 			status_t			_PowerOff();
 			void				_ConfigureLanes(atcphy_mode mode);
+			void				_EnableDPAux();
+			void				_DisableDPAux();
 			bool				_PipeLock();
 			bool				_PipeUnlock();
 			bool				_PipeCheck();
