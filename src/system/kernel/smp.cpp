@@ -115,13 +115,14 @@ static int32 process_pending_ici(int32 currentCPU);
 
 // #334 diagnosis
 extern "C" void smp_diag_dump(const char* format, ...);
+static int32 sDiagDumpedPublic;
 static inline void
 diag_spin_check(bigtime_t& start, const char* what, void* object, uint32 value)
 {
 	bigtime_t now = system_time();
 	if (start == 0)
 		start = now;
-	else if (now - start > 1500000) {
+	else if (now - start > 1500000 && atomic_get(&sDiagDumpedPublic) == 0) {
 		smp_diag_dump("%s %p held for 1.5 s, value %#" B_PRIx32, what, object,
 			value);
 	}
@@ -1507,7 +1508,7 @@ dump_stuck_stack(int32 cpu, Thread* thread)
 	message with interrupts off). It says so in the syslog and sends the
 	CPU's interrupt again, without another message.
 */
-static int32
+static int32 __attribute__((unused))
 ici_watch(void*)
 {
 	int32 seen[SMP_MAX_CPUS] = {};
@@ -1663,7 +1664,9 @@ static int32 sDiagDumped;
 extern "C" void
 smp_diag_dump_va(const char* format, va_list args)
 {
-	if (atomic_add(&sDiagDumped, 1) != 0 || sDumpBuffer == NULL)
+	int32 dumpIndex = atomic_add(&sDiagDumped, 1);
+	atomic_set(&sDiagDumpedPublic, 1);
+	if (dumpIndex >= 3 || sDumpBuffer == NULL)
 		return;
 	cpu_status state = disable_interrupts();
 	sDumpQuiet = true;
@@ -1720,7 +1723,8 @@ smp_diag_dump_va(const char* format, va_list args)
 		if (other != NULL)
 			dump_stuck_stack(j, other);
 	}
-	watch_dump_write(5);
+	watch_dump_write(5 + dumpIndex);
+	sDumpQuiet = false;
 	restore_interrupts(state);
 }
 
@@ -1732,6 +1736,88 @@ smp_diag_dump(const char* format, ...)
 	va_start(args, format);
 	smp_diag_dump_va(format, args);
 	va_end(args);
+}
+
+
+/*!	#334 diagnosis: a watch on two CPUs (one of each cluster). Every
+	100 ms it sends each other CPU an ICI that does nothing (when its
+	mailbox is empty) and looks whether the last one was taken; a CPU that
+	has not taken one for a second is reported (smp_diag_dump(), to the
+	disk), again 3 and 10 s later. Either watch pets the SoC watchdog
+	(10 s): a machine whose watches both stopped resets.
+*/
+static void
+diag_noop(void*, int)
+{
+}
+
+
+static int32
+diag_watch(void* data)
+{
+	int32 cpu = (int32)(addr_t)data;
+	{
+		Thread* self = thread_get_current_thread();
+		CPUSet mask;
+		mask.SetBit(cpu);
+		InterruptsSpinLocker schedulerLocker(self->scheduler_lock);
+		self->cpumask = mask;
+	}
+	while (smp_get_current_cpu() != cpu)
+		snooze(10000);
+	thread_pin_to_current_cpu(thread_get_current_thread());
+	dprintf("smp: diag watch on CPU %" B_PRId32 "\n", cpu);
+	if (cpu == 0)
+		watch_dump_init();
+	else {
+		while (sDumpBuffer == NULL)
+			snooze(100000);
+	}
+
+	int32 heldFor[SMP_MAX_CPUS] = {};
+	bigtime_t firstReport = 0;
+	int32 reports = 0;
+	bool dumpTested = cpu != 0;
+	for (int32 round = 0;; round++) {
+		snooze(100000);
+		hardware_watchdog_arm(10000000);
+		if (!dumpTested && gEmergencyDiskWrite != NULL
+			&& system_time() > 60000000) {
+			dumpTested = true;
+			watch_dump_begin();
+			watch_printf("smp: the watch's dump works\n");
+			watch_dump_write(4);
+		}
+		for (int32 i = 0; i < sNumCPUs; i++) {
+			if (i == cpu || gCPU[i].disabled)
+				continue;
+			if (atomic_pointer_get(&gCPU[i].cpu_msg) != NULL) {
+				heldFor[i]++;
+				continue;
+			}
+			heldFor[i] = 0;
+			smp_send_ici(i, SMP_MSG_CALL_FUNCTION, 0, 0, 0,
+				(void*)&diag_noop, SMP_MSG_FLAG_ASYNC);
+		}
+		for (int32 i = 0; i < sNumCPUs; i++) {
+			if (heldFor[i] < 10)
+				continue;
+			bigtime_t now = system_time();
+			if (firstReport == 0)
+				firstReport = now;
+			if ((reports == 0) || (reports == 1 && now - firstReport > 3000000)
+				|| (reports == 2 && now - firstReport > 10000000)) {
+				reports++;
+				Thread* running = gCPU[i].running_thread;
+				smp_diag_dump("watch on CPU %" B_PRId32 ": CPU %" B_PRId32
+					" has not taken an ICI for %" B_PRId32 " ms; it runs "
+					"thread %" B_PRId32 " (%s) (report %" B_PRId32 ")", cpu, i,
+					heldFor[i] * 100, running != NULL ? running->id : -1,
+					running != NULL ? running->name : "?", reports);
+			}
+		}
+	}
+	return 0;
 }
 
 
@@ -1760,8 +1846,12 @@ smp_start_ici_watch()
 	if (!wanted)
 		return;
 	dprintf("smp: ICI watch on\n");
-	thread_id thread = spawn_kernel_thread(&ici_watch, "ici watch",
-		B_URGENT_PRIORITY, NULL);
+	thread_id thread = spawn_kernel_thread(&diag_watch, "diag watch 0",
+		B_URGENT_PRIORITY, (void*)(addr_t)0);
+	if (thread >= 0)
+		resume_thread(thread);
+	thread = spawn_kernel_thread(&diag_watch, "diag watch",
+		B_URGENT_PRIORITY, (void*)(addr_t)(sNumCPUs - 1));
 	if (thread >= 0)
 		resume_thread(thread);
 }
