@@ -23,15 +23,22 @@ static const uint64 kMaxInvocations = 1 << 30;
 enum {
 	kBinaryAdd = 0,
 	kBinarySub,
-	kBinaryMul
+	kBinaryMul,
+	kBinarySquaredDifference
 };
+
+//! binary.comp: an input with a value per position (its one channel)
+static const uint32 kPerPosition = 0xffffffff;
 
 enum {
 	kUnaryRelu = 0,
 	kUnaryRelu6,
 	kUnaryLogistic,
 	kUnaryTanh,
-	kUnaryHardSwish
+	kUnaryHardSwish,
+	kUnaryGelu,
+	kUnaryGeluTanh,
+	kUnaryRsqrt
 };
 
 
@@ -634,6 +641,31 @@ VulkanPlan::_AddGridVariant(uint32 shader, uint32 width, uint32 height,
 }
 
 
+/*!	The tiled product of matrices of conv.comp (TILED) for a step of
+	\a positions by \a outGroups: a workgroup per 64 positions and 8
+	groups of output channels. */
+status_t
+VulkanPlan::_AddTiledVariant(uint32 positions, uint32 outGroups,
+	uint32 shader)
+{
+	PlanStep& step = fSteps[fSteps.Count() - 1];
+	PlanVariant variant;
+	variant.shader = shader;
+	variant.groups[0] = (positions + 63) / 64;
+	variant.groups[1] = (outGroups + 7) / 8;
+	variant.groups[2] = 1;
+	variant.total = 0;
+	variant.row_size = 0;
+
+	if (step.variant_count < PLAN_MAX_VARIANTS
+		&& variant.groups[0] <= fLimits.max_groups[0]
+		&& variant.groups[1] <= fLimits.max_groups[1]) {
+		step.variants[step.variant_count++] = variant;
+	}
+	return B_OK;
+}
+
+
 status_t
 VulkanPlan::AddOperator(int32 index)
 {
@@ -675,6 +707,20 @@ VulkanPlan::AddOperator(int32 index)
 			return _Unary(*op, kUnaryTanh);
 		case B_NEURAL_OP_HARD_SWISH:
 			return _Unary(*op, kUnaryHardSwish);
+		case B_NEURAL_OP_GELU:
+			if (op->params == NULL)
+				return kUnsupported;
+			return _Unary(*op,
+				((const neural_gelu_params*)op->params)->approximate
+					? kUnaryGeluTanh : kUnaryGelu);
+		case B_NEURAL_OP_RSQRT:
+			return _Unary(*op, kUnaryRsqrt);
+		case B_NEURAL_OP_SQUARED_DIFFERENCE:
+			return _Binary(*op, kBinarySquaredDifference);
+		case B_NEURAL_OP_TRANSPOSE:
+			return _Transpose(*op);
+		case B_NEURAL_OP_BATCH_MATMUL:
+			return _BatchMatMul(*op);
 		case B_NEURAL_OP_SOFTMAX:
 			return _Softmax(*op);
 		case B_NEURAL_OP_RESHAPE:
@@ -806,8 +852,13 @@ VulkanPlan::_Convolution(const neural_graph_operator& op, bool depthwise)
 	}
 
 	if (!pointwise) {
-		return _AddStep(VULKAN_SHADER_CONV, total, constants, outValue,
+		status = _AddStep(VULKAN_SHADER_CONV, total, constants, outValue,
 			inValue, -1, weightsIndex, biasIndex);
+		if (status == B_OK) {
+			status = _AddTiledVariant(positions, outGroups,
+				VULKAN_SHADER_CONV_WINDOW);
+		}
+		return status;
 	}
 
 	status = _AddStep(VULKAN_SHADER_CONV_POINTWISE, total, constants,
@@ -816,6 +867,8 @@ VulkanPlan::_Convolution(const neural_graph_operator& op, bool depthwise)
 		&& params.stride_height == 1 && positions >= 4) {
 		status = _AddVariant(VULKAN_SHADER_CONV_QUAD,
 			outGroups * ((positions + 3) / 4));
+		if (status == B_OK)
+			status = _AddTiledVariant(positions, outGroups);
 	}
 	return status;
 }
@@ -904,6 +957,8 @@ VulkanPlan::_FullyConnected(const neural_graph_operator& op)
 	if (status == B_OK && rows >= 4) {
 		status = _AddVariant(VULKAN_SHADER_CONV_QUAD,
 			outGroups * ((rows + 3) / 4));
+		if (status == B_OK)
+			status = _AddTiledVariant(rows, outGroups);
 	}
 	return status;
 }
@@ -965,6 +1020,19 @@ broadcast_count(const neural_graph_tensor& input,
 	if (input.rank > output.rank || output.rank < 1)
 		return false;
 
+	// one value per position: the output's shape with a last dimension of
+	// one (a mean of the channels, layer normalization)
+	if (input.rank == output.rank && input.dimensions[input.rank - 1] == 1
+		&& output.dimensions[output.rank - 1] != 1) {
+		bool same = true;
+		for (int32 i = 0; i < output.rank - 1; i++)
+			same &= input.dimensions[i] == output.dimensions[i];
+		if (same) {
+			*_count = kPerPosition;
+			return true;
+		}
+	}
+
 	int32 shift = output.rank - input.rank;
 	bool repeated = false;
 	uint64 positions = 1;
@@ -986,11 +1054,16 @@ broadcast_count(const neural_graph_tensor& input,
 status_t
 VulkanPlan::_Binary(const neural_graph_operator& op, uint32 operation)
 {
-	if (op.input_count != 2 || op.params == NULL)
+	// SQUARED_DIFFERENCE has no parameters (no activation)
+	neural_binary_params params;
+	params.activation = B_NEURAL_ACTIVATION_NONE;
+	if (op.input_count != 2
+		|| (op.params == NULL && operation != kBinarySquaredDifference)) {
 		return kUnsupported;
+	}
+	if (op.params != NULL)
+		params = *(const neural_binary_params*)op.params;
 
-	const neural_binary_params& params
-		= *(const neural_binary_params*)op.params;
 	const neural_graph_tensor* a = _FloatTensor(op.inputs[0]);
 	const neural_graph_tensor* b = _FloatTensor(op.inputs[1]);
 	const neural_graph_tensor* output = _FloatTensor(op.outputs[0]);
@@ -1074,9 +1147,27 @@ VulkanPlan::_Softmax(const neural_graph_operator& op)
 		return status;
 
 	const PlanValue& value = fValues[outValue];
-	return _AddStep(VULKAN_SHADER_SOFTMAX, value.positions,
+	status = _AddStep(VULKAN_SHADER_SOFTMAX, value.positions,
 		Params().U(value.groups).U(value.channels).F(beta),
 		outValue, inValue);
+	if (status != B_OK || value.groups < 16)
+		return status;
+
+	// long rows: a workgroup each (softmax.comp, ROWS)
+	PlanStep& step = fSteps[fSteps.Count() - 1];
+	PlanVariant variant;
+	variant.shader = VULKAN_SHADER_SOFTMAX_ROWS;
+	variant.groups[0] = value.positions < fLimits.max_groups[0]
+		? value.positions : fLimits.max_groups[0];
+	variant.groups[1] = (value.positions + variant.groups[0] - 1)
+		/ variant.groups[0];
+	variant.groups[2] = 1;
+	// the shader's "total" is the number of rows here
+	variant.total = value.positions;
+	variant.row_size = 0;
+	if (variant.groups[1] <= fLimits.max_groups[1])
+		step.variants[step.variant_count++] = variant;
+	return B_OK;
 }
 
 
@@ -1186,7 +1277,8 @@ VulkanPlan::_Concatenation(const neural_graph_operator& op)
 }
 
 
-//! MEAN over height and width of pictures, which leaves the channels.
+/*!	MEAN over height and width of pictures, which leaves the channels;
+	or over the last dimension, which leaves one number per position. */
 status_t
 VulkanPlan::_Mean(const neural_graph_operator& op)
 {
@@ -1195,6 +1287,37 @@ VulkanPlan::_Mean(const neural_graph_operator& op)
 
 	const neural_reduce_params& params
 		= *(const neural_reduce_params*)op.params;
+
+	const neural_graph_tensor* any = _FloatTensor(op.inputs[0]);
+	const neural_graph_tensor* anyAxes = _Tensor(op.inputs[1]);
+	const neural_graph_tensor* anyOutput = _FloatTensor(op.outputs[0]);
+	int64 lastAxis;
+	if (any != NULL && anyAxes != NULL && anyOutput != NULL
+		&& any->rank >= 1 && element_count(*anyAxes) == 1
+		&& _ReadIntegers(op.inputs[1], 1, &lastAxis)
+		&& (lastAxis == any->rank - 1 || lastAxis == -1)) {
+		// the output keeps the shape with a last dimension of one; without
+		// the dimension its numbers would be channels of another layout
+		if (!params.keep_dimensions || anyOutput->rank != any->rank
+			|| anyOutput->dimensions[any->rank - 1] != 1) {
+			return kUnsupported;
+		}
+		for (int32 i = 0; i < any->rank - 1; i++) {
+			if (anyOutput->dimensions[i] != any->dimensions[i])
+				return kUnsupported;
+		}
+
+		int32 inValue, outValue;
+		status_t status = _InputValue(op.inputs[0], &inValue);
+		if (status == B_OK)
+			status = _OutputValue(op.outputs[0], &outValue);
+		if (status != B_OK)
+			return status;
+
+		const PlanValue& input = fValues[inValue];
+		return _AddStep(VULKAN_SHADER_MEAN_CHANNELS, input.positions,
+			Params().U(input.groups).U(input.channels), outValue, inValue);
+	}
 	const neural_graph_tensor* input = _Picture(op.inputs[0]);
 	const neural_graph_tensor* axes = _Tensor(op.inputs[1]);
 	const neural_graph_tensor* output = _FloatTensor(op.outputs[0]);
@@ -1241,6 +1364,153 @@ VulkanPlan::_Mean(const neural_graph_operator& op)
 	uint32 area = input->dimensions[1] * input->dimensions[2];
 	return _AddStep(VULKAN_SHADER_MEAN, value.positions * value.groups,
 		Params().U(value.groups).U(area), outValue, inValue);
+}
+
+
+/*!	TRANSPOSE of up to four dimensions, by a gather (transpose.comp). */
+status_t
+VulkanPlan::_Transpose(const neural_graph_operator& op)
+{
+	if (op.input_count != 2)
+		return kUnsupported;
+
+	const neural_graph_tensor* input = _FloatTensor(op.inputs[0]);
+	const neural_graph_tensor* output = _FloatTensor(op.outputs[0]);
+	if (input == NULL || output == NULL || input->rank < 1 || input->rank > 4
+		|| output->rank != input->rank) {
+		return kUnsupported;
+	}
+
+	int32 rank = input->rank;
+	int64 permutation[4];
+	if (!_ReadIntegers(op.inputs[1], rank, permutation))
+		return kUnsupported;
+	bool used[4] = {};
+	for (int32 i = 0; i < rank; i++) {
+		if (permutation[i] < 0 || permutation[i] >= rank || used[permutation[i]]
+			|| output->dimensions[i] != input->dimensions[permutation[i]]) {
+			return kUnsupported;
+		}
+		used[permutation[i]] = true;
+	}
+
+	// strides of the input's dimensions in elements, without padding
+	uint64 strides[4];
+	uint64 stride = 1;
+	for (int32 i = rank - 1; i >= 0; i--) {
+		strides[i] = stride;
+		stride *= input->dimensions[i];
+	}
+	if (stride > UINT32_MAX)
+		return kUnsupported;
+
+	// the output as four dimensions, ones in front
+	uint32 sizes[4] = { 1, 1, 1, 1 };
+	uint32 byOutput[4] = { 0, 0, 0, 0 };
+	for (int32 i = 0; i < rank; i++) {
+		sizes[4 - rank + i] = output->dimensions[i];
+		byOutput[4 - rank + i] = strides[permutation[i]];
+	}
+
+	int32 inValue, outValue;
+	status_t status = _InputValue(op.inputs[0], &inValue);
+	if (status == B_OK)
+		status = _OutputValue(op.outputs[0], &outValue);
+	if (status != B_OK)
+		return status;
+
+	const PlanValue& in = fValues[inValue];
+	const PlanValue& out = fValues[outValue];
+	return _AddStep(VULKAN_SHADER_TRANSPOSE, out.positions * out.groups,
+		Params().U(out.groups).U(out.channels).U(sizes[1]).U(sizes[2])
+			.U(byOutput[0]).U(byOutput[1]).U(byOutput[2]).U(byOutput[3])
+			.U(in.channels).U(in.groups),
+		outValue, inValue);
+}
+
+
+/*!	BATCH_MATMUL of two values of the network (matmul.comp): rows of A
+	times columns of B, matrices one for one, or one of them for all. */
+status_t
+VulkanPlan::_BatchMatMul(const neural_graph_operator& op)
+{
+	if (op.input_count != 2 || op.params == NULL)
+		return kUnsupported;
+
+	const neural_batch_matmul_params& params
+		= *(const neural_batch_matmul_params*)op.params;
+	const neural_graph_tensor* a = _FloatTensor(op.inputs[0]);
+	const neural_graph_tensor* b = _FloatTensor(op.inputs[1]);
+	const neural_graph_tensor* output = _FloatTensor(op.outputs[0]);
+	if (a == NULL || b == NULL || output == NULL || params.adjoint_a
+		|| params.adjoint_b || a->rank < 2 || b->rank < 2
+		|| output->rank < 2) {
+		return kUnsupported;
+	}
+
+	uint32 rows = a->dimensions[a->rank - 2];
+	uint32 depth = a->dimensions[a->rank - 1];
+	uint32 columns = b->dimensions[b->rank - 1];
+	if (b->dimensions[b->rank - 2] != (int32)depth
+		|| output->dimensions[output->rank - 2] != (int32)rows
+		|| output->dimensions[output->rank - 1] != (int32)columns) {
+		return kUnsupported;
+	}
+
+	// how many matrices: each input has all of the output's or one
+	int64 matrices = element_count(*output) / ((int64)rows * columns);
+	int64 matricesA = element_count(*a) / ((int64)rows * depth);
+	int64 matricesB = element_count(*b) / ((int64)depth * columns);
+	if ((matricesA != matrices && matricesA != 1)
+		|| (matricesB != matrices && matricesB != 1)
+		|| matrices > (int64)fLimits.max_groups[2]) {
+		return kUnsupported;
+	}
+
+	int32 valueA, valueB, outValue;
+	status_t status = _InputValue(op.inputs[0], &valueA);
+	if (status == B_OK)
+		status = _InputValue(op.inputs[1], &valueB);
+	if (status == B_OK)
+		status = _OutputValue(op.outputs[0], &outValue);
+	if (status != B_OK)
+		return status;
+
+	uint32 depthGroups = groups_of(depth);
+	uint32 columnGroups = groups_of(columns);
+	if (fValues[valueA].groups != depthGroups
+		|| fValues[valueB].groups != columnGroups
+		|| fValues[outValue].groups != columnGroups) {
+		return kUnsupported;
+	}
+
+	Params constants;
+	constants.U(rows).U(depthGroups).U(depth).U(columnGroups)
+		.U(matricesA == 1 ? 0 : rows * depthGroups)
+		.U(matricesB == 1 ? 0 : depth * columnGroups);
+
+	PlanStep step;
+	memset(&step, 0, sizeof(step));
+	step.op = fOperator;
+	step.variant_count = 1;
+	PlanVariant& variant = step.variants[0];
+	variant.shader = VULKAN_SHADER_MATMUL;
+	variant.groups[0] = (rows + 63) / 64;
+	variant.groups[1] = (columnGroups + 7) / 8;
+	variant.groups[2] = matrices;
+	if (variant.groups[0] > fLimits.max_groups[0]
+		|| variant.groups[1] > fLimits.max_groups[1]) {
+		return kUnsupported;
+	}
+	step.word_count = constants.Count();
+	memcpy(step.words, constants.Words(), sizeof(step.words));
+	step.bindings[0].kind = PLAN_BINDING_VALUE;
+	step.bindings[0].index = outValue;
+	step.bindings[1].kind = PLAN_BINDING_VALUE;
+	step.bindings[1].index = valueA;
+	step.bindings[2].kind = PLAN_BINDING_VALUE;
+	step.bindings[2].index = valueB;
+	return fSteps.Add(step) >= 0 ? B_OK : B_NO_MEMORY;
 }
 
 

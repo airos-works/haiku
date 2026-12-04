@@ -96,6 +96,7 @@ VulkanProgram::VulkanProgram(VulkanDevice* device)
 	fOutputCount(0),
 	fStatistics(false),
 	fPhases(NULL),
+	fPhaseCount(0),
 	fRuns(0),
 	fCopyInTime(0),
 	fSubmitTime(0),
@@ -510,6 +511,30 @@ VulkanProgram::_CreateCommands()
 }
 
 
+/*!	A step as a number for the tuning choices: its shaders, their
+	workgroups and its constants (sizes, strides), which is all the
+	timing depends on. */
+static uint64
+step_key(const PlanStep& step)
+{
+	uint64 hash = 0xcbf29ce484222325ULL;
+	const uint8* bytes;
+	for (uint32 i = 0; i < step.variant_count; i++) {
+		bytes = (const uint8*)&step.variants[i];
+		for (size_t j = 0; j < sizeof(PlanVariant); j++) {
+			hash ^= bytes[j];
+			hash *= 0x100000001b3ULL;
+		}
+	}
+	bytes = (const uint8*)step.words;
+	for (size_t j = 0; j < step.word_count * sizeof(PlanWord); j++) {
+		hash ^= bytes[j];
+		hash *= 0x100000001b3ULL;
+	}
+	return hash;
+}
+
+
 /*!	Picks the variant of each step that has a choice: each is run on the
 	device a few times, on whatever is in the tensors, and the one that
 	took the least time stays. NEURAL_VULKAN_VARIANT names one to use
@@ -549,6 +574,14 @@ VulkanProgram::_Tune(const VulkanPlan& plan)
 		const PlanStep& step = plan.StepAt(i);
 		if (step.variant_count < 2)
 			continue;
+
+		// what was found before for a step of this shape
+		uint64 key = step_key(step);
+		int32 known = fDevice->TunedChoice(key);
+		if (known >= 0 && (uint32)known < step.variant_count) {
+			fChoices[i] = known;
+			continue;
+		}
 
 		if (commands == VK_NULL_HANDLE) {
 			VkResult result = vk.AllocateCommandBuffers(device, &allocation,
@@ -591,8 +624,10 @@ VulkanProgram::_Tune(const VulkanPlan& plan)
 			}
 		}
 		fChoices[i] = best;
+		fDevice->SetTunedChoice(key, best);
 	}
 
+	fDevice->SaveTunedChoices();
 	return B_OK;
 }
 
@@ -615,9 +650,18 @@ VulkanProgram::_Record(const VulkanPlan& plan)
 	if (fCommands == NULL)
 		return B_NO_MEMORY;
 	if (profile) {
-		fPhases = (Phase*)calloc(fCommandCount, sizeof(Phase));
+		fPhaseCount = fCommandCount;
+		fPhases = (Phase*)calloc(fPhaseCount, sizeof(Phase));
 		if (fPhases == NULL)
 			return B_NO_MEMORY;
+		fPhases[0].op = -1;
+		fPhases[fPhaseCount - 1].op = -1;
+		for (int32 i = 0; i < stepCount; i++) {
+			const PlanStep& step = plan.StepAt(i);
+			fPhases[i + 1].shader = step.variants[fChoices[i]].shader;
+			fPhases[i + 1].op = step.op;
+			fPhases[i + 1].code = plan.Graph().OperatorAt(step.op)->code;
+		}
 	}
 
 	VkCommandBufferAllocateInfo allocation;
@@ -647,16 +691,10 @@ VulkanProgram::_Record(const VulkanPlan& plan)
 			for (int32 j = 0; j < stepCount && status == B_OK; j++)
 				status = _RecordStep(commands, plan, j, bound);
 			_RecordCopies(commands, plan, false);
-		} else if (i == 0 || i == fCommandCount - 1) {
+		} else if (i == 0 || i == fCommandCount - 1)
 			_RecordCopies(commands, plan, i == 0);
-			fPhases[i].op = -1;
-		} else {
-			const PlanStep& step = plan.StepAt(i - 1);
+		else
 			status = _RecordStep(commands, plan, i - 1, bound);
-			fPhases[i].shader = step.variants[fChoices[i - 1]].shader;
-			fPhases[i].op = step.op;
-			fPhases[i].code = plan.Graph().OperatorAt(step.op)->code;
-		}
 		if (status != B_OK)
 			return status;
 
@@ -743,7 +781,7 @@ VulkanProgram::_PrintStatistics() const
 
 	if (fPhases == NULL)
 		return;
-	for (int32 i = 0; i < fCommandCount; i++) {
+	for (int32 i = 0; i < fPhaseCount; i++) {
 		const Phase& phase = fPhases[i];
 		if (phase.op < 0) {
 			fprintf(stderr, "       %-22s %-22s %9.1f us\n",

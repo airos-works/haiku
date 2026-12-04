@@ -1,0 +1,70 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+/*
+ * Copyright 2026, air/OS contributors.
+ * Distributed under the terms of the MIT License.
+ */
+
+/*	TRANSPOSE of up to four dimensions. An invocation makes four channels
+	of one position of the output and gathers them from wherever they are
+	in the input: the output's coordinates times the strides of the input
+	dimensions they come from give an element number of the input as if
+	it had no padding, which becomes a position and a channel there.
+*/
+
+#include "common.glsl"
+
+layout(push_constant) uniform Params {
+	uint	total;
+	uint	rowSize;
+	//! of the output
+	uint	groups;
+	uint	channels;
+	//! the output's first three dimensions (ones for a lower rank)
+	uint	size1;
+	uint	size2;
+	//! input strides (in elements, unpadded) by output dimension
+	uint	stride0;
+	uint	stride1;
+	uint	stride2;
+	uint	stride3;
+	//! of the input
+	uint	inChannels;
+	uint	inGroups;
+} p;
+
+layout(std430, binding = 0) writeonly buffer Output { vec4 data[]; } o;
+layout(std430, binding = 1) readonly buffer Input { float data[]; } a;
+
+float
+element(uint index)
+{
+	uint position = index / p.inChannels;
+	uint channel = index - position * p.inChannels;
+	return a.data[position * p.inGroups * 4u + channel];
+}
+
+void
+main()
+{
+	uint index = INVOCATION(p.rowSize);
+	if (index >= p.total)
+		return;
+
+	uint position = index / p.groups;
+	uint group = index - position * p.groups;
+	uint i2 = position % p.size2;
+	uint rest = position / p.size2;
+	uint i1 = rest % p.size1;
+	uint i0 = rest / p.size1;
+
+	uint base = i0 * p.stride0 + i1 * p.stride1 + i2 * p.stride2;
+	uint channel = group * 4u;
+	vec4 result = vec4(0.0);
+	for (uint j = 0u; j < 4u; j++) {
+		if (channel + j < p.channels)
+			result[j] = element(base + (channel + j) * p.stride3);
+	}
+	o.data[index] = result;
+}
