@@ -13,6 +13,7 @@
 
 #include <algorithm>
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -452,7 +453,77 @@ BSlider::DetachedFromWindow()
 void
 BSlider::MessageReceived(BMessage* message)
 {
+	if (message->what == B_MOUSE_WHEEL_CHANGED && _TouchDrag(message))
+		return;
 	BControl::MessageReceived(message);
+}
+
+
+/*!	A finger on a touch screen under the mobile shell scrolls rather than
+	drags (the mobile_touch filter sends wheel events with pixel deltas and
+	a phase). A finger that moves along the bar drags the thumb with it, as
+	on a phone; one that starts across the bar scrolls the page as before.
+	The state of the touch lives in _reserved[0] (0 none, 1 dragging, 2
+	another view's) and the thumb position in _reserved[1] (float bits).
+*/
+bool
+BSlider::_TouchDrag(BMessage* message)
+{
+	float pixelsX, pixelsY;
+	if (!message->HasBool("mobile:touch")
+		|| message->FindFloat("be:wheel_pixel_delta_x", &pixelsX) != B_OK
+		|| message->FindFloat("be:wheel_pixel_delta_y", &pixelsY) != B_OK)
+		return false;
+
+	int32 phase = message->GetInt32("be:wheel_phase", 0);
+	bool momentum = message->GetBool("be:wheel_momentum", false);
+	bool horizontal = fOrientation == B_HORIZONTAL;
+	float along = horizontal ? pixelsX : pixelsY;
+	float across = horizontal ? pixelsY : pixelsX;
+	// B_WHEEL_PHASE_BEGAN 1, CHANGED 2, ENDED 3
+	if (phase == 1)
+		_reserved[0] = 0;
+	if (_reserved[0] == 2) {
+		if (phase == 3)
+			_reserved[0] = 0;
+		return false;
+	}
+	if (_reserved[0] == 0) {
+		if (momentum || phase == 3 || !IsEnabled()
+			|| fabsf(along) <= fabsf(across)) {
+			_reserved[0] = phase == 3 ? 0 : 2;
+			return false;
+		}
+		_reserved[0] = 1;
+		fInitialLocation = _Location();
+		float position = horizontal ? fInitialLocation.x
+			: fInitialLocation.y;
+		memcpy(&_reserved[1], &position, sizeof(float));
+	}
+
+	if (!momentum) {
+		// the thumb follows the finger, which goes against the scrolling
+		float position;
+		memcpy(&position, &_reserved[1], sizeof(float));
+		position -= along;
+		memcpy(&_reserved[1], &position, sizeof(float));
+		BPoint point = _Location();
+		if (horizontal)
+			point.x = position;
+		else
+			point.y = position;
+		int32 value = ValueForPoint(point);
+		if (value != Value()) {
+			SetValue(value);
+			InvokeNotify(ModificationMessage(), B_CONTROL_MODIFIED);
+		}
+	}
+	if (momentum || phase == 3 || phase == 0) {
+		_reserved[0] = 0;
+		if (_Location() != fInitialLocation)
+			Invoke();
+	}
+	return true;
 }
 
 

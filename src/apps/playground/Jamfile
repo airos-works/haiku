@@ -1,0 +1,14 @@
+SubDir HAIKU_TOP src apps playground ;
+
+UsePrivateHeaders interface ;
+
+Application MobilePlayground :
+	Playground.cpp
+	ControlDemos.cpp
+	ListDemos.cpp
+	NavigationDemos.cpp
+	InputDemos.cpp
+	SystemDemos.cpp
+	: be tracker translation [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	: MobilePlayground.rdef
+;

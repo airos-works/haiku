@@ -39,7 +39,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
+#include <algorithm>
 #include <vector>
 
 
@@ -95,6 +97,9 @@ private:
 			void				_HideOverlays(bool now = false);
 			bool				_OverlayShown();
 			void				_DismissEditMenu();
+			void				_QueryKeyboard(team_id team);
+			void				_ApplyFrontChrome();
+			void				_PruneMobileRequests();
 
 			AppList				fApps;
 			WindowTracker		fTracker;
@@ -130,6 +135,17 @@ private:
 			mobile_direct_areas	fDirectAreas;	// as the touch filter has it
 			bool				fDirectSent;
 			int32				fFrontToken;	// the window in front
+
+			// Mobile Kit's requests: the status bar of a window in front,
+			// network activity by team
+			struct StatusRequest {
+				BMessenger		window;
+				int32			style;
+				bool			hidden;
+			};
+			std::vector<StatusRequest> fStatusRequests;
+			bool				fStatusHidden = false;
+			std::vector<team_id> fNetworkTeams;
 };
 
 
@@ -329,6 +345,7 @@ ShellApp::MessageReceived(BMessage* message)
 				fTracker.HideDesktop();
 				_HelloKeyboard();
 				_PruneDirectTouch();
+				_PruneMobileRequests();
 			}
 			fTracker.Update();
 			{
@@ -338,6 +355,7 @@ ShellApp::MessageReceived(BMessage* message)
 				if (token != fFrontToken) {
 					fFrontToken = token;
 					_DismissEditMenu();
+					_ApplyFrontChrome();
 				}
 			}
 			// No application on the screen, no keyboard: the windows that
@@ -390,7 +408,22 @@ ShellApp::MessageReceived(BMessage* message)
 				|| _OverlayShown()) {
 				break;
 			}
-			fEditMenu->ShowAt(from, where, fTracker.WorkArea());
+			// the application's own items (Mobile Kit's AddEditMenuItem())
+			std::vector<BString> extra;
+			BMessenger target;
+			if (const TrackedWindow* front = fTracker.Front()) {
+				target = front->messenger;
+				BMessage query(BMobileKit::B_MOBILE_KEYBOARD_QUERY);
+				BMessage reply;
+				const char* item;
+				if (target.SendMessage(&query, &reply, 50000, 150000) == B_OK
+					&& reply.what == B_REPLY) {
+					for (int32 i = 0; reply.FindString("edit item", i, &item)
+							== B_OK; i++)
+						extra.push_back(item);
+				}
+			}
+			fEditMenu->ShowAt(from, where, fTracker.WorkArea(), extra, target);
 			break;
 		}
 
@@ -502,6 +535,93 @@ ShellApp::MessageReceived(BMessage* message)
 				fKeyboard->Unlock();
 			}
 			_SetKeyboard(text);
+			if (text)
+				_QueryKeyboard(team);
+			break;
+		}
+
+		case BMobileKit::B_MOBILE_KEYBOARD_SHOW:
+		{
+			// Mobile Kit's ShowKeyboard()/HideKeyboard(), from the
+			// application in front only
+			const TrackedWindow* front = fTracker.Front();
+			if (front == NULL
+				|| front->team != message->ReturnAddress().Team())
+				break;
+			bool show = message->GetBool("show", true);
+			_SetKeyboard(show);
+			if (show)
+				_QueryKeyboard(front->team);
+			break;
+		}
+
+		case BMobileKit::B_MOBILE_STATUS_BAR:
+		{
+			BMessenger window;
+			if (message->FindMessenger("window", &window) != B_OK
+				|| window.Team() != message->ReturnAddress().Team())
+				break;
+			StatusRequest request = { window,
+				message->GetInt32("style", 0),
+				message->GetBool("hidden", false) };
+			bool found = false;
+			for (StatusRequest& known : fStatusRequests) {
+				if (known.window == window) {
+					known = request;
+					found = true;
+				}
+			}
+			if (!found)
+				fStatusRequests.push_back(request);
+			_ApplyFrontChrome();
+			break;
+		}
+
+		case BMobileKit::B_MOBILE_NETWORK_ACTIVITY:
+		{
+			team_id team = message->ReturnAddress().Team();
+			auto at = std::find(fNetworkTeams.begin(), fNetworkTeams.end(),
+				team);
+			if (message->GetBool("active", false)) {
+				if (at == fNetworkTeams.end())
+					fNetworkTeams.push_back(team);
+			} else if (at != fNetworkTeams.end())
+				fNetworkTeams.erase(at);
+			if (fStatusBar->Lock()) {
+				fStatusView->SetNetworkActivity(!fNetworkTeams.empty());
+				fStatusBar->Unlock();
+			}
+			break;
+		}
+
+		case BMobileKit::B_MOBILE_BADGE:
+		{
+			// only for the sender itself
+			const char* signature = message->GetString("signature", "");
+			app_info info;
+			if (be_roster->GetRunningAppInfo(message->ReturnAddress().Team(),
+					&info) != B_OK
+				|| strcasecmp(info.signature, signature) != 0)
+				break;
+			if (fHome->Lock()) {
+				for (AppEntry* app : fApps.Apps()) {
+					if (app->signature.ICompare(signature) == 0)
+						app->badge = message->GetString("badge", "");
+				}
+				fHome->View()->Invalidate();
+				fHome->Unlock();
+			}
+			break;
+		}
+
+		case kMsgScrollToTop:
+		{
+			const TrackedWindow* front = fTracker.Front();
+			if (front != NULL && !_OverlayShown()) {
+				BMessage top(BMobileKit::B_MOBILE_SCROLL_TO_TOP);
+				front->messenger.SendMessage(&top, (BHandler*)NULL, 50000);
+			} else
+				PostMessage(kMsgShowDrawer);
 			break;
 		}
 
@@ -578,9 +698,89 @@ ShellApp::_LayoutWindows()
 }
 
 
+/*!	Asks the focused window of \a team what keyboard its text view wants
+	(Mobile Kit's keyboard traits) and sets the keyboard up for it. A window
+	that does not know the question gets the plain keyboard.
+*/
+void
+ShellApp::_QueryKeyboard(team_id team)
+{
+	const TrackedWindow* front = fTracker.Front();
+	BMessage reply;
+	bool answered = false;
+	BMessenger target;
+	if (front != NULL && front->team == team) {
+		target = front->messenger;
+		BMessage query(BMobileKit::B_MOBILE_KEYBOARD_QUERY);
+		answered = target.SendMessage(&query, &reply, 50000, 150000) == B_OK
+			&& reply.what == B_REPLY && reply.HasInt32("type");
+	}
+	if (fKeyboard->Lock()) {
+		fKeyboardView->SetTraits(answered ? &reply : NULL, target);
+		fKeyboard->Unlock();
+	}
+}
+
+
+/*!	The status bar as the window in front wants it (Mobile Kit's
+	SetStatusBarStyle() and SetFullScreen()).
+*/
+void
+ShellApp::_ApplyFrontChrome()
+{
+	const TrackedWindow* front = fTracker.Front();
+	int32 style = 0;
+	bool hidden = false;
+	if (front != NULL) {
+		for (const StatusRequest& request : fStatusRequests) {
+			if (request.window == front->messenger) {
+				style = request.style;
+				hidden = request.hidden;
+			}
+		}
+	}
+	if (fStatusBar->Lock()) {
+		fStatusView->SetStyle(style);
+		if (hidden && !fStatusBar->IsHidden())
+			fStatusBar->Hide();
+		else if (!hidden && fStatusBar->IsHidden())
+			fStatusBar->Show();
+		fStatusBar->Unlock();
+	}
+	if (hidden != fStatusHidden) {
+		fStatusHidden = hidden;
+		_UpdateWorkArea();
+		_UpdateHoldArea();
+	}
+}
+
+
+void
+ShellApp::_PruneMobileRequests()
+{
+	for (size_t i = fStatusRequests.size(); i-- > 0;) {
+		if (!fStatusRequests[i].window.IsValid())
+			fStatusRequests.erase(fStatusRequests.begin() + i);
+	}
+	bool changed = false;
+	for (size_t i = fNetworkTeams.size(); i-- > 0;) {
+		app_info info;
+		if (be_roster->GetRunningAppInfo(fNetworkTeams[i], &info) != B_OK) {
+			fNetworkTeams.erase(fNetworkTeams.begin() + i);
+			changed = true;
+		}
+	}
+	if (changed && fStatusBar->Lock()) {
+		fStatusView->SetNetworkActivity(!fNetworkTeams.empty());
+		fStatusBar->Unlock();
+	}
+}
+
+
 void
 ShellApp::_SetKeyboard(bool show)
 {
+	bool changed = show != fKeyboardShown;
 	if (fKeyboard->Lock()) {
 		if (show && fKeyboard->IsHidden())
 			fKeyboard->Show();
@@ -597,6 +797,20 @@ ShellApp::_SetKeyboard(bool show)
 	}
 	_UpdateWorkArea();
 	_UpdateHoldArea();
+
+	// Mobile Kit's B_MOBILE_KEYBOARD_CHANGED to the window in front
+	const TrackedWindow* front = fTracker.Front();
+	if (changed && front != NULL) {
+		BMessage notice(BMobileKit::B_MOBILE_KEYBOARD_CHANGED);
+		BRect frame;
+		if (show && fKeyboard->Lock()) {
+			frame = fKeyboard->Frame();
+			fKeyboard->Unlock();
+		}
+		notice.AddRect("frame", frame);
+		notice.AddBool("visible", show);
+		front->messenger.SendMessage(&notice, (BHandler*)NULL, 50000);
+	}
 }
 
 
@@ -604,7 +818,8 @@ void
 ShellApp::_UpdateWorkArea()
 {
 	BRect area = fScreen;
-	area.top += Theme::StatusBarHeight();
+	if (!fStatusHidden)
+		area.top += Theme::StatusBarHeight();
 	area.bottom -= Theme::NavBarHeight();
 	if (fKeyboard->Lock()) {
 		// as tall as its layout makes it

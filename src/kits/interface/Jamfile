@@ -94,6 +94,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			MenuItemPrivate.cpp
 			MenuPrivate.cpp
 			MenuWindow.cpp
+			MobileKitStrings.cpp
 			OptionControl.cpp
 			OptionPopUp.cpp
 			OutlineListView.cpp

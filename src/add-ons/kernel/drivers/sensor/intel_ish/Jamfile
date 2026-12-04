@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src add-ons kernel drivers sensor intel_ish ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateHeaders drivers ;
+UsePrivateKernelHeaders ;
+
+KernelAddon intel_ish :
+	intel_ish.cpp
+	;

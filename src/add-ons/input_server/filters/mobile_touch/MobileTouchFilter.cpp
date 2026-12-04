@@ -19,7 +19,10 @@
 	  fractions of a wheel step with the phase of the gesture (as from a
 	  touchpad: Summit scrolls by those) and in whole steps for everything
 	  else. A finger that comes down on a gliding page stops it, and that
-	  touch clicks nothing.
+	  touch clicks nothing. The glide's events say so
+	  ("be:wheel_momentum"), and the one as the finger lifts carries its
+	  velocity ("be:wheel_lift", "be:wheel_velocity_*"): Mobile Kit's
+	  controls that follow the finger stop following there.
 	- A finger held still for half a second selects: the word under it gets
 	  a double click (one press, counted as the second: a first click would
 	  follow a link at once) that stays down, so dragging on selects more,
@@ -384,6 +387,14 @@ MobileTouchFilter::Filter(BMessage* message, BList* outList)
 						fVelocity = velocity;
 						fGlideTime = now;
 						fState = kGliding;
+						// The finger is off: views that track it (a row
+						// swiped open, a switch dragged) end there, and
+						// can glide on their own with the velocity.
+						BMessage* lift = _Wheel(0, 0, B_WHEEL_PHASE_CHANGED);
+						lift->AddBool("be:wheel_lift", true);
+						lift->AddFloat("be:wheel_velocity_x", velocity.x);
+						lift->AddFloat("be:wheel_velocity_y", velocity.y);
+						outList->AddItem(lift);
 						_Wake();
 					}
 					return outList->IsEmpty()
@@ -766,6 +777,8 @@ MobileTouchFilter::_Wheel(float x, float y, int32 phase)
 	message->AddInt32("be:wheel_phase", phase);
 	message->AddFloat("be:wheel_pixel_delta_x", x);
 	message->AddFloat("be:wheel_pixel_delta_y", y);
+	// the glide after the finger lifted, not the finger
+	message->AddBool("be:wheel_momentum", fState == kGliding);
 	message->AddInt32("be:device_subtype", B_TABLET_POINTING_DEVICE);
 	message->AddBool(kLateField, true);
 	return message;

@@ -9,8 +9,10 @@
 #include "Protocol.h"
 #include "Theme.h"
 
+#include <Clipboard.h>
 #include <Font.h>
 #include <InterfaceDefs.h>
+#include <MobileKit.h>
 
 #include <algorithm>
 #include <math.h>
@@ -23,21 +25,18 @@ using Theme::F;
 
 namespace {
 
-struct Item {
-	const char*	label;
-	char		shortcut;	// typed with Command; 0: the context menu
-	int32		code;		// its key on the US layout
-	bool		stays;		// the menu stays up after it
-};
-
-const Item kItems[] = {
-	{ "Cut", 'x', 0x4d, false },
-	{ "Copy", 'c', 0x4e, false },
-	{ "Paste", 'v', 0x4f, false },
-	{ "Select all", 'a', 0x3c, true },
-	{ "\xe2\x80\xa6", 0, 0, false }		// "…"
-};
-const int32 kItemCount = sizeof(kItems) / sizeof(kItems[0]);
+// whether the clipboard holds text to paste
+bool
+clipboard_has_text()
+{
+	bool text = false;
+	if (be_clipboard->Lock()) {
+		BMessage* data = be_clipboard->Data();
+		text = data != NULL && data->HasData("text/plain", B_MIME_TYPE);
+		be_clipboard->Unlock();
+	}
+	return text;
+}
 
 
 float
@@ -73,9 +72,33 @@ EditMenuView::EditMenuView(BRect frame)
 	BFont font(be_plain_font);
 	font.SetSize(F(17));
 	SetFont(&font);
-	for (int32 i = 0; i < kItemCount; i++)
-		fWidths.push_back(ceilf(font.StringWidth(kItems[i].label))
+	SetItems(true, std::vector<BString>(), BMessenger());
+}
+
+
+void
+EditMenuView::SetItems(bool canPaste, const std::vector<BString>& extra,
+	BMessenger target)
+{
+	fTarget = target;
+	fItems.clear();
+	fItems.push_back({ "Cut", 'x', 0x4d, false, false });
+	fItems.push_back({ "Copy", 'c', 0x4e, false, false });
+	if (canPaste)
+		fItems.push_back({ "Paste", 'v', 0x4f, false, false });
+	fItems.push_back({ "Select all", 'a', 0x3c, true, false });
+	for (const BString& label : extra)
+		fItems.push_back({ label, 0, 0, false, true });
+	fItems.push_back({ "\xe2\x80\xa6", 0, 0, false, false });	// "…"
+
+	BFont font;
+	GetFont(&font);
+	fWidths.clear();
+	for (const Item& item : fItems)
+		fWidths.push_back(ceilf(font.StringWidth(item.label.String()))
 			+ 2 * item_padding());
+	fPressed = -1;
+	Invalidate();
 }
 
 
@@ -108,7 +131,7 @@ EditMenuView::Draw(BRect updateRect)
 
 	font_height height;
 	GetFontHeight(&height);
-	for (int32 i = 0; i < kItemCount; i++) {
+	for (int32 i = 0; i < (int32)fItems.size(); i++) {
 		BRect frame = _ItemFrame(i);
 		if (i == fPressed) {
 			SetHighColor(Theme::kAccent);
@@ -123,11 +146,11 @@ EditMenuView::Draw(BRect updateRect)
 		}
 		SetHighColor(Theme::kText);
 		SetLowColor(i == fPressed ? Theme::kAccent : Theme::kSurfaceRaised);
-		float x = frame.left + (frame.Width() - StringWidth(kItems[i].label))
-			/ 2;
+		const char* label = fItems[i].label.String();
+		float x = frame.left + (frame.Width() - StringWidth(label)) / 2;
 		float y = floorf(frame.top + (frame.Height() + height.ascent
 			- height.descent) / 2);
-		DrawString(kItems[i].label, BPoint(x, y));
+		DrawString(label, BPoint(x, y));
 	}
 }
 
@@ -170,7 +193,7 @@ EditMenuView::MouseUp(BPoint where)
 int32
 EditMenuView::_ItemAt(BPoint where) const
 {
-	for (int32 i = 0; i < kItemCount; i++) {
+	for (int32 i = 0; i < (int32)fItems.size(); i++) {
 		if (_ItemFrame(i).Contains(where))
 			return i;
 	}
@@ -191,8 +214,16 @@ EditMenuView::_ItemFrame(int32 index) const
 void
 EditMenuView::_Invoke(int32 index)
 {
-	const Item& item = kItems[index];
+	const Item item = fItems[index];
 	EditMenuWindow* window = static_cast<EditMenuWindow*>(Window());
+
+	if (item.application) {
+		window->Dismiss();
+		BMessage message(BMobileKit::B_MOBILE_KEYBOARD_ITEM);
+		message.AddString("edit item", item.label);
+		fTarget.SendMessage(&message, (BHandler*)NULL, 50000);
+		return;
+	}
 
 	if (item.shortcut == 0) {
 		// the application's own menu, where the finger was held
@@ -240,13 +271,16 @@ EditMenuWindow::EditMenuWindow()
 
 
 void
-EditMenuWindow::ShowAt(BPoint held, BPoint lifted, BRect area)
+EditMenuWindow::ShowAt(BPoint held, BPoint lifted, BRect area,
+	const std::vector<BString>& extra, BMessenger target)
 {
 	if (!Lock())
 		return;
 
 	fView->SetHeld(held);
+	fView->SetItems(clipboard_has_text(), extra, target);
 	BRect frame = fView->PreferredFrame();
+	ResizeTo(frame.Width(), frame.Height());
 	float width = frame.Width() + 1;
 	float height = frame.Height() + 1;
 

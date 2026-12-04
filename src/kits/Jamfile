@@ -94,6 +94,7 @@ DoCatalogs libbe.so
 	DecorInfo.cpp
 	Dragger.cpp
 	Menu.cpp
+	MobileKitStrings.cpp
 	PrintJob.cpp
 	StringForRate.cpp
 	StringForSize.cpp
