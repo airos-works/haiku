@@ -192,6 +192,7 @@ SettingsSync::SettingsSync(const Rclone& rclone, const BPath& settings)
 	fLastSync(0),
 	fDeviceWritten(0),
 	fNextRemote(0),
+	fRemoteFailures(0),
 	fNextLocal(0),
 	fVerified(false),
 	fPassAgain(false)
@@ -1035,7 +1036,7 @@ SettingsSync::_Pass(bool remoteToo, const char* onlyItem)
 				"computer?), or the account cannot be reached.");
 			if (!error.IsEmpty())
 				fError << "\n" << short_text(error);
-			fNextRemote = system_time() + 5 * 60000000LL;
+			fNextRemote = system_time() + _RetryDelay();
 			_Changed();
 			return;
 		}
@@ -1051,7 +1052,7 @@ SettingsSync::_Pass(bool remoteToo, const char* onlyItem)
 		BAutolock _(fLock);
 		fState = kCloudSettingsError;
 		fError = short_text(error);
-		fNextRemote = system_time() + 5 * 60000000LL;
+		fNextRemote = system_time() + _RetryDelay();
 		_Changed();
 		return;
 	}
@@ -1101,6 +1102,7 @@ SettingsSync::_Pass(bool remoteToo, const char* onlyItem)
 	for (int32 i = 0; i < fStates.CountItems(); i++)
 		failed |= fStates.ItemAt(i)->state == kCloudItemError;
 	fState = kCloudSettingsIdle;
+	fRemoteFailures = 0;
 	fError = failed ? B_TRANSLATE("Some settings could not be synced.") : "";
 	fLastSync = time(NULL);
 	bigtime_t interval = fInterval > 0 ? fInterval * 60000000LL
@@ -1631,6 +1633,21 @@ SettingsSync::_CallJob(const char* method, JsonObject& params,
 	if (_error != NULL)
 		*_error = B_TRANSLATE("The cloud did not answer in time.");
 	return B_TIMED_OUT;
+}
+
+
+/*!	The cloud could not be reached: tried again in 5 minutes, then waiting
+	longer each time up to an hour, as a provider that limits requests
+	(Proton answers 429 for an hour) only counts each try against it.
+	Called with the lock held.
+*/
+bigtime_t
+SettingsSync::_RetryDelay()
+{
+	if (fRemoteFailures < 4)
+		fRemoteFailures++;
+	static const bigtime_t kDelays[] = { 5, 15, 30, 60 };
+	return kDelays[fRemoteFailures - 1] * 60000000LL;
 }
 
 

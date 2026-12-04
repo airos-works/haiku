@@ -181,6 +181,7 @@ private:
 									const BString& error,
 									const BMessage& output);
 			void				_SignedIn(Account* account);
+			void				_ForgetOneTimeCode(Account* account);
 			void				_SignInFailed(Account* account,
 									const BString& error);
 			void				_PollBrowser(Account* account);

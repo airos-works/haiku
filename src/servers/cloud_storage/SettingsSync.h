@@ -104,6 +104,7 @@ private:
 									class JsonObject& params,
 									BMessage& _output, BString* _error,
 									bigtime_t timeout = 600000000);
+			bigtime_t			_RetryDelay();
 			status_t			_List(const char* fs, const char* remote,
 									bool recurse, BMessage& _list,
 									BString* _error);
@@ -146,6 +147,8 @@ private:
 
 			// the worker's own
 			bigtime_t			fNextRemote;
+			// passes in a row that could not reach the cloud
+			int32				fRemoteFailures;
 			bigtime_t			fNextLocal;
 			bool				fVerified;
 			BString				fApplying;

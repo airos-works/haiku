@@ -907,6 +907,8 @@ CloudStorageServer::_EngineStarted(BMessage* message)
 		for (int32 i = 0; i < fAccounts.CountItems(); i++) {
 			Account* account = fAccounts.ItemAt(i);
 			_Watch(account);
+			// signed in before the code was forgotten after sign-in
+			_ForgetOneTimeCode(account);
 			if (account->setupDone && !account->needsSignIn)
 				_RefreshUsage(account);
 		}
@@ -1953,6 +1955,7 @@ CloudStorageServer::_SignedIn(Account* account)
 	account->needsSignIn = false;
 	account->error = "";
 	account->failures = 0;
+	_ForgetOneTimeCode(account);
 	if (account->isNew) {
 		account->isNew = false;
 		account->state = kCloudStateSetup;
@@ -1966,6 +1969,44 @@ CloudStorageServer::_SignedIn(Account* account)
 	}
 	_SaveSettings();
 	_RefreshUsage(account);
+}
+
+
+/*!	A two-factor code is good for the one sign-in: rclone keeps the session
+	it started and renews it. Kept in the configuration, the code would
+	only be sent again, expired, if the session were lost, and each such
+	login counts against the provider's limit on sign-ins (Proton answers
+	429 then): without it, the account asks to be signed in again instead.
+*/
+void
+CloudStorageServer::_ForgetOneTimeCode(Account* account)
+{
+	const cloud_provider* provider = FindCloudProvider(account->provider);
+	if (provider == NULL)
+		return;
+	for (const cloud_provider_field* field = provider->fields;
+			field != NULL && field->key != NULL; field++) {
+		if (strcmp(field->key, "2fa") != 0)
+			continue;
+		JsonObject name;
+		name.Add("name", account->id);
+		BMessage config;
+		if (fRclone.Call("config/get", name.ToString(), config) != B_OK
+			|| JsonString(config, "2fa").IsEmpty()) {
+			return;
+		}
+		JsonObject parameters;
+		parameters.Add("2fa", "");
+		JsonObject options;
+		options.Add("nonInteractive", true);
+		JsonObject params;
+		params.Add("name", account->id);
+		params.AddObject("parameters", parameters);
+		params.AddObject("opt", options);
+		BMessage ignored;
+		fRclone.Call("config/update", params.ToString(), ignored);
+		return;
+	}
 }
 
 
