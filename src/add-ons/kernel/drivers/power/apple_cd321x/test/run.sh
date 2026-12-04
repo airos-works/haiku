@@ -32,6 +32,7 @@ c++ -std=c++17 -g -O1 -Wall -Wextra -fsanitize=address,undefined \
 	"$work"/fdt_ro.o
 
 "$work/port_test" roles
+"$work/port_test" dp
 
 dtc -q -I dts -O dtb -o "$work/ports.dtb" "$here/apple-ports.dts"
 "$work/port_test" tree "$work/ports.dtb" \

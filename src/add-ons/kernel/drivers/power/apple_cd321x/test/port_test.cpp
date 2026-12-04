@@ -210,11 +210,90 @@ test_tree(const char* path, int count, char** expectations)
 }
 
 
+/*!	DisplayPort alternate mode: TI's pin assignment encoding, and the DP SID
+	Status register's VDOs. 0x571 is what the M1 iMac's back-left port
+	reported with the lab's USB-C hub (Apple's "Digital AV Adapter" function
+	in it, no monitor): USB 2 and 3, DisplayPort pin assignment D, HPD low.
+*/
+static int
+test_dp()
+{
+	int failures = 0;
+	struct {
+		uint32_t	data_status;
+		char		pins;
+	} cases[] = {
+		{ 0x0, 0 },
+		{ 0x31, 0 },			// USB only
+		{ 0x571, 'D' },			// the lab's adapter
+		{ 0x100, 'E' }, { 0x120, 'F' }, { 0x500, 'C' }, { 0x520, 'D' },
+		{ 0x900, 'A' }, { 0xd00, 'B' }, { 0x920, 0 }, { 0xd20, 0 },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		char pins = cd321x_dp_pin_assignment(cases[i].data_status);
+		if (pins != cases[i].pins) {
+			printf("data status %#x: pin assignment %c, expected %c\n",
+				cases[i].data_status, pins ? pins : '-',
+				cases[i].pins ? cases[i].pins : '-');
+			failures++;
+		}
+	}
+
+	// a DP SID Status: mode status 3, our status, the partner's (HPD high,
+	// enabled, UFP_D connected), configure (as UFP_D, pins D, DP 1.3),
+	// the partner's capabilities (UFP_D, pins C D E as UFP_D, receptacle)
+	uint8_t bytes[TPS_DP_SID_STATUS_SIZE] = { 0x03,
+		0x01, 0x00, 0x00, 0x00,
+		0x8a, 0x00, 0x00, 0x00,
+		0x06, 0x08, 0x00, 0x00,
+		0x45, 0x00, 0x1c, 0x00 };
+	cd321x_dp_sid_status sid;
+	cd321x_parse_dp_sid(bytes, &sid);
+	if (sid.mode_status != 3 || sid.status_rx != 0x8a
+		|| sid.configure != 0x806 || sid.mode_data != 0x1c0045) {
+		printf("DP SID status parsed wrong\n");
+		failures++;
+	}
+	if ((sid.status_rx & DP_STATUS_HPD_STATE) == 0
+		|| DP_STATUS_CONNECTED(sid.status_rx) != 2
+		|| DP_CONFIGURE_SELECT(sid.configure) != 2
+		|| DP_CONFIGURE_PINS(sid.configure) != 0x08
+		|| DP_CAPS_UFP_D_PINS(sid.mode_data) != 0x1c) {
+		printf("DP SID status fields wrong\n");
+		failures++;
+	}
+	char line[512];
+	cd321x_describe_dp(0x8571, &sid, line, sizeof(line));
+	printf("%s\n", line);
+	if (strstr(line, "pin assignment D") == NULL
+		|| strstr(line, "HPD high (a display)") == NULL
+		|| strstr(line, "pins D,") == NULL
+		|| strstr(line, "as UFP_D CDE") == NULL) {
+		printf("description wrong\n");
+		failures++;
+	}
+	cd321x_describe_dp(0x571, NULL, line, sizeof(line));
+	printf("%s\n", line);
+	if (strstr(line, "HPD low (no display)") == NULL)
+		failures++;
+	// too small a buffer: cut, not overrun
+	char small[24];
+	cd321x_describe_dp(0x8571, &sid, small, sizeof(small));
+	if (strlen(small) != sizeof(small) - 1)
+		failures++;
+
+	printf("dp: %s\n", failures == 0 ? "passed" : "FAILED");
+	return failures == 0 ? 0 : 1;
+}
+
+
 int
 main(int argc, char** argv)
 {
 	if (argc == 2 && strcmp(argv[1], "roles") == 0)
 		return test_roles();
+	if (argc == 2 && strcmp(argv[1], "dp") == 0)
+		return test_dp();
 	if (argc >= 3 && strcmp(argv[1], "tree") == 0)
 		return test_tree(argv[2], argc - 3, argv + 3);
 	fprintf(stderr, "usage: port_test roles | tree <dtb> [<node>=<usb>"

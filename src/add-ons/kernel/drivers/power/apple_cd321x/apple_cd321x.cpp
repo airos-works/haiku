@@ -102,7 +102,7 @@ extern "C" {
 // the interrupt bits of Apple's variant are not the TPS6598x's
 #define CD_INT_PLUG_EVENT		(1ull << 1)
 
-#define CD321X_MAX_REGISTER		16
+#define CD321X_MAX_REGISTER		20
 
 
 extern void* gFDT;
@@ -135,6 +135,9 @@ struct cd321x_device {
 
 // settings
 static bool sTrace;
+static bool sDPAltMode;
+	// "dp_alt_mode true": DisplayPort alternate mode looked at, logged and
+	// told to the USB controller (its PHY); off by default (apple-dpalt)
 static bool sUseInterrupt = true;
 static bigtime_t sPollInterval = 1000000;
 static bigtime_t sDebounce = 300000;
@@ -305,6 +308,31 @@ log_port(cd321x_device* device, const char* what, uint32 status,
 }
 
 
+/*!	The DisplayPort alternate mode's state, with the DP SID Status register
+	(the VDOs of the VESA standard) when the port controller has entered it.
+*/
+static void
+log_dp(cd321x_device* device, const char* what, uint32 dataStatus)
+{
+	cd321x_dp_sid_status sid;
+	bool haveSid = false;
+	if ((dataStatus & TPS_DATA_STATUS_DP_CONNECTION) != 0) {
+		uint8 bytes[TPS_DP_SID_STATUS_SIZE];
+		status_t status = read_register(device, TPS_DP_SID_STATUS, bytes,
+			sizeof(bytes));
+		if (status == B_OK) {
+			cd321x_parse_dp_sid(bytes, &sid);
+			haveSid = true;
+		} else
+			INFO("%s: DP SID status not read: %s\n", device->name,
+				strerror(status));
+	}
+	char line[512];
+	cd321x_describe_dp(dataStatus, haveSid ? &sid : NULL, line, sizeof(line));
+	INFO("%s (%s): %s: %s\n", device->name, device->label, what, line);
+}
+
+
 /*!	What the USB controller behind a port is to be told: gathered while
 	the devices are looked at, delivered when the lock is released (the USB
 	controller explores its bus for it, which waits for the device manager,
@@ -316,6 +344,9 @@ struct cd321x_report {
 	cd321x_role	role;
 	bool		flipped;
 	bool		initial;
+	char		dp_pins;
+		// the DisplayPort pin assignment, 0: none (or not looked at)
+	bool		dp_hpd;
 };
 
 struct cd321x_reports {
@@ -340,6 +371,13 @@ add_report(cd321x_reports* reports, cd321x_device* device, cd321x_role role,
 	report.role = role;
 	report.flipped = flipped;
 	report.initial = initial;
+	report.dp_pins = 0;
+	report.dp_hpd = false;
+	if (sDPAltMode && role == CD321X_ROLE_HOST && device->data_status_valid) {
+		report.dp_pins = cd321x_dp_pin_assignment(device->data_status);
+		report.dp_hpd = (device->data_status & CD321X_DATA_STATUS_HPD_LEVEL)
+			!= 0;
+	}
 }
 
 
@@ -358,9 +396,15 @@ tell_usb_controller(const cd321x_report& report)
 	uint32 usbRole = report.role == CD321X_ROLE_HOST ? USB_PORT_ROLE_HOST
 		: report.role == CD321X_ROLE_DEVICE ? USB_PORT_ROLE_DEVICE
 		: USB_PORT_ROLE_NONE;
-	status = roleSwitch->set_role(report.usb_node, usbRole,
-		(report.flipped ? USB_PORT_ROLE_FLIPPED : 0)
-			| (report.initial ? USB_PORT_ROLE_INITIAL : 0));
+	uint32 flags = (report.flipped ? USB_PORT_ROLE_FLIPPED : 0)
+		| (report.initial ? USB_PORT_ROLE_INITIAL : 0);
+	if (report.dp_pins == 'D')
+		flags |= USB_PORT_ROLE_DP_USB3;
+	else if (report.dp_pins == 'C' || report.dp_pins == 'E')
+		flags |= USB_PORT_ROLE_DP_ALL;
+	if (report.dp_pins != 0 && report.dp_hpd)
+		flags |= USB_PORT_ROLE_DP_HPD;
+	status = roleSwitch->set_role(report.usb_node, usbRole, flags);
 	put_module(USB_ROLE_SWITCH_MODULE_NAME);
 
 	// B_ENTRY_NOT_FOUND: the USB controller is not ours (the port a
@@ -426,6 +470,15 @@ check_device(cd321x_device* device, bool interrupted, bool* _events,
 	cd321x_role role = cd321x_port_role(status, dataStatusValid, dataStatus);
 	bool plugChanged = ((status ^ device->status) & TPS_STATUS_PLUG_PRESENT)
 		!= 0;
+	const uint32 kDPBits = TPS_DATA_STATUS_DP_CONNECTION
+		| TPS_DATA_STATUS_DP_SINK | (3u << 10) | CD321X_DATA_STATUS_HPD_IRQ
+		| CD321X_DATA_STATUS_HPD_LEVEL;
+	if (sDPAltMode && dataStatusValid
+		&& ((dataStatus ^ device->data_status) & kDPBits) != 0) {
+		// a display plugged into the adapter, or its HPD pulse: logged,
+		// nothing else happens yet (the display coprocessor would act)
+		log_dp(device, "changed", dataStatus);
+	}
 	if (role == device->role && !plugChanged) {
 		device->status = status;
 		device->data_status = dataStatus;
@@ -635,6 +688,8 @@ load_settings()
 	bool enabled = get_driver_boolean_parameter(settings, "enable", true,
 		true);
 	sTrace = get_driver_boolean_parameter(settings, "trace", false, true);
+	sDPAltMode = get_driver_boolean_parameter(settings, "dp_alt_mode", false,
+		true);
 	sUseInterrupt = get_driver_boolean_parameter(settings, "interrupt", false,
 		true);
 	const char* value = get_driver_parameter(settings, "poll_interval", "1000",
@@ -788,6 +843,8 @@ init_driver(device_node* node, void** _cookie)
 		usbName);
 	log_port(device, "at the start", device->status,
 		device->data_status_valid, device->data_status);
+	if (sDPAltMode && device->data_status_valid)
+		log_dp(device, "at the start", device->data_status);
 
 	MutexLocker locker(sLock);
 

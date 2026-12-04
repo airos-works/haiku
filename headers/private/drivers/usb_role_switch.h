@@ -35,6 +35,13 @@ enum {
 // what the port controller's driver found at its start, told once: not a
 // change (the USB controller has already seen what is plugged in)
 #define USB_PORT_ROLE_INITIAL	0x2
+// DisplayPort alternate mode, as the port controller entered it (only told
+// with "dp_alt_mode true" in its settings): pin assignment D, DisplayPort on
+// the lane next to USB 3's; or C/E, DisplayPort on all lanes (USB 2 only);
+// and whether a display is there (HPD high)
+#define USB_PORT_ROLE_DP_USB3	0x4
+#define USB_PORT_ROLE_DP_ALL	0x8
+#define USB_PORT_ROLE_DP_HPD	0x10
 
 struct usb_role_switch_module_info {
 	module_info	info;
