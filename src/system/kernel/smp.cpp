@@ -1831,6 +1831,35 @@ smp_diag_dump_slot(int32 dumpIndex, const char* format, va_list args)
 			}
 			watch_dump_write(5 + dumpIndex);
 #endif
+			{
+				// the raw words around where it last stopped
+				addr_t top = other->kernel_stack_top;
+				addr_t from = (addr_t)other->arch_info.regs[12];
+				if (from < other->kernel_stack_base || from >= top)
+					from = top - 0x1000;
+				from = (from - 0x800) & ~(addr_t)31;
+				if (from < other->kernel_stack_base)
+					from = other->kernel_stack_base;
+				VMTranslationMap* kernelMap
+					= VMAddressSpace::Kernel()->TranslationMap();
+				for (addr_t a = from; a < top; a += 32) {
+					if ((a & (B_PAGE_SIZE - 1)) == 0 || a == from) {
+						phys_addr_t physical;
+						uint32 flags = 0;
+						if (kernelMap->QueryInterrupt(a, &physical, &flags)
+								!= B_OK || (flags & PAGE_PRESENT) == 0) {
+							a = ((a + B_PAGE_SIZE) & ~(addr_t)(B_PAGE_SIZE - 1))
+								- 32;
+							continue;
+						}
+					}
+					uint64* w = (uint64*)a;
+					watch_printf("RAW %" B_PRIxADDR ": %" B_PRIx64 " %" B_PRIx64
+						" %" B_PRIx64 " %" B_PRIx64 "\n", top - a, w[0], w[1],
+						w[2], w[3]);
+				}
+				watch_dump_write(5 + dumpIndex);
+			}
 			dump_stuck_stack(sDiagFocusCPU, other);
 		}
 	}

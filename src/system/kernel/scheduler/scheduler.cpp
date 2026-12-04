@@ -263,10 +263,19 @@ continue_cpu_timers(Thread* thread, cpu_ent* cpu)
 }
 
 
+#ifdef __aarch64__
+extern "C" void arm64_breadcrumb(uint64 code);
+#	define DIAG_BREADCRUMB(code) arm64_breadcrumb(code)
+#else
+#	define DIAG_BREADCRUMB(code)
+#endif
+
+
 static void
 thread_resumes(Thread* thread)
 {
 	cpu_ent* cpu = thread->cpu;
+	DIAG_BREADCRUMB(1);
 
 	release_spinlock(&cpu->previous_thread->scheduler_lock);
 
@@ -276,6 +285,7 @@ thread_resumes(Thread* thread)
 	// notify the user debugger code
 	if ((thread->flags & THREAD_FLAGS_DEBUGGER_INSTALLED) != 0)
 		user_debug_thread_scheduled(thread);
+	DIAG_BREADCRUMB(2);
 }
 
 

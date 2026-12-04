@@ -169,7 +169,7 @@ struct arm64_exception_record {
 	uint64	spsr;
 	uint64	kind;
 };
-static const int kExceptionRecords = 16;
+static const int kExceptionRecords = 32;
 static arm64_exception_record sExceptionRecords[SMP_MAX_CPUS][kExceptionRecords];
 static uint32 sExceptionRecordIndex[SMP_MAX_CPUS];
 
@@ -201,6 +201,21 @@ arm64_record_switch(uint64 from, uint64 to)
 	record.far = 0;
 	record.spsr = READ_SPECIALREG(DAIF);
 	record.kind = 'W';
+}
+
+
+extern "C" void
+arm64_breadcrumb(uint64 code)
+{
+	int32 cpu = smp_get_current_cpu();
+	uint32 index = sExceptionRecordIndex[cpu]++ % kExceptionRecords;
+	arm64_exception_record& record = sExceptionRecords[cpu][index];
+	record.time = READ_SPECIALREG(CNTPCT_EL0);
+	record.elr = (uint64)__builtin_return_address(0);
+	record.esr = code;
+	record.far = 0;
+	record.spsr = READ_SPECIALREG(DAIF);
+	record.kind = 'B';
 }
 
 
@@ -626,6 +641,7 @@ do_sync_handler(iframe * frame)
 
 			enable_interrupts();
 			syscall_dispatcher(syscall, (void*)args, &frame->x[0]);
+			arm64_breadcrumb(0x100 + syscall);
 			return;
 		}
 	}

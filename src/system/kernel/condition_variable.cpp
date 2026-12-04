@@ -109,6 +109,14 @@ ConditionVariableEntry::_AddToLockedVariable(ConditionVariable* variable)
 }
 
 
+#ifdef __aarch64__
+extern "C" void arm64_breadcrumb(uint64 code);
+#	define DIAG_BREADCRUMB(code) arm64_breadcrumb(code)
+#else
+#	define DIAG_BREADCRUMB(code)
+#endif
+
+
 void
 ConditionVariableEntry::_RemoveFromVariable()
 {
@@ -116,8 +124,10 @@ ConditionVariableEntry::_RemoveFromVariable()
 	// variable's thread, so we must not be interrupted during it.
 	InterruptsLocker _;
 
+	DIAG_BREADCRUMB(3);
 	ConditionVariable* variable = atomic_pointer_get(&fVariable);
 	if (atomic_pointer_get_and_set(&fThread, (Thread*)NULL) == NULL) {
+		DIAG_BREADCRUMB(4);
 		// If fThread was already NULL, that means the variable is already
 		// in the process of clearing us out (or already has finished doing so.)
 		// We thus cannot access fVariable, and must spin until it is cleared.
@@ -129,9 +139,11 @@ ConditionVariableEntry::_RemoveFromVariable()
 			cpu_pause();
 		}
 
+		DIAG_BREADCRUMB(6);
 		return;
 	}
 
+	DIAG_BREADCRUMB(5);
 	while (true) {
 		if (atomic_pointer_get(&fVariable) == NULL) {
 			// The variable must have cleared us out. Acknowledge this and return.
@@ -158,6 +170,7 @@ ConditionVariableEntry::_RemoveFromVariable()
 	atomic_pointer_set(&fVariable, (ConditionVariable*)NULL);
 	atomic_add(&variable->fEntriesCount, -1);
 	release_spinlock(&variable->fLock);
+	DIAG_BREADCRUMB(7);
 }
 
 
@@ -397,6 +410,7 @@ ConditionVariable::_NotifyLocked(bool all, status_t result)
 			// As fEntriesCount is only modified while our lock is held, nothing else
 			// will modify it while we are spinning, since we hold it at present.
 			int32 tries = 0;
+			DIAG_BREADCRUMB(8);
 			while (atomic_get(&fEntriesCount) != removedCount) {
 				tries++;
 				if ((tries % 10000) == 0)
