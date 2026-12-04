@@ -156,10 +156,12 @@ leaves the build server (no network but the forwarded port).
 
 ## What only a lab image may contain
 
-`APPLE_LAB_IMAGE = 1` (the default of `tools/apple-silicon/UserBuildConfig`)
-and the `APPLE_LAB_*` variables make an image for one machine in one lab. An
-image for anyone else is built with `APPLE_LAB_IMAGE = 0` and none of them,
-and so has none of this:
+The `APPLE_LAB_*` variables (and `APPLE_LAB_IMAGE = 1`) make an image for
+one machine in one lab: a build directory that names any of them builds a
+lab image (`tools/apple-silicon/UserBuildConfig` says which it builds). An
+image for anyone else is built with none of them, the product image that
+airos-ci publishes (`APPLE_PRODUCT_IMAGE = 1` there turns any lab variable
+into an error), and so has none of this:
 
 | What | Why not |
 | --- | --- |
@@ -167,7 +169,7 @@ and so has none of this:
 | the saved Wi-Fi network (`APPLE_LAB_WIRELESS_NETWORKS`) | a passphrase |
 | `mcp_server` settings (`APPLE_LAB_MCP_SETTINGS`) | `mcp_server` is in every image but off; these switch it on with a token known outside the machine: remote control of the machine for whoever has the image |
 | the serial shell (`apple_serial_shell`, `debug_serial`) and the lab boot script | a shell without a password on a wire; a script that runs whatever is left in `/boot/home/run-once.sh` |
-| `apple_nvme` settings with `writable true` and a block range (`APPLE_LAB_NVME_SETTINGS`) | the range is that of one disk's partition; a user's install gets its own from the installer |
+| `apple_nvme` settings with `writable true` and a block range (`APPLE_LAB_NVME_SETTINGS`) | the range is that of one disk's partition; without settings the driver finds an install's own partition in the partition table (BFS type, named `airOS`, or holding BFS; [INSTALL.md](INSTALL.md)) and writes nothing else |
 | a run-once script (`APPLE_LAB_RUN_ONCE`) | lab only |
 | keys that may log in over ssh (`APPLE_LAB_SSH_AUTHORIZED_KEYS`) | a login for whoever holds the lab's key |
 | the Bluetooth stack outside the package and the `bcm4377` settings (`APPLE_LAB_BLUETOOTH`) | switches on a driver that has not been run on hardware |
@@ -4112,3 +4114,73 @@ partition: `lab.sh bundle --var "chosen.asahi,efi-system-partition=<PARTUUID>"`
 Haiku loader on partition 4), then `tools/pi/grub_pick_first.sh` holds the
 up arrow from GRUB's first line to stop its countdown (drawing the menu over
 the serial line takes longer than the timeout).
+
+## The product image and the SSD's write rule (2026-12-04)
+
+Branch `apple-generic`: the loader's check for unsupported chips, the
+SSD's write rule without settings (`gpt_policy.h`), `xhci` leaving PCIe
+controllers behind a DART alone, the product image (no lab variables;
+airos-ci target `apple`). Host-tested only (`tools/apple-silicon/dtb-check.sh`).
+
+### Results (2026-12-04, lab iMac)
+
+- The first try hung as a guest right after "3 namespaces": the driver read
+  the partition table from Init(), which holds its lock, through ReadWrite(),
+  which takes it again. Fixed (`_ReadWriteLocked()`); a lab image with
+  `APPLE_LAB_NVME_SETTINGS` never takes that path, which is why no lab boot
+  had shown it.
+- **Product image** (`build-generic-airos/airos-apple.img`, branch rebased on
+  master 42baea0553): as a guest and natively (GRUB entry, syslog read back
+  from Fedora): desktop at 200 %, "partition 10 (blocks 89056006 to
+  98784773) is air/OS's: writable", the file system grew to 37 GiB,
+  `apple_firmware_import` installed the Wi-Fi, Bluetooth, camera and light
+  sensor files, Wi-Fi firmware up (no saved network: a product image), DCP,
+  ISP up; no serial shell.
+- **Write rule** (lab image without `apple_nvme` settings): guest and native:
+  writes of a block's own contents to block 89056005 (Fedora's root, just
+  before), 98784774 (just after) and 100000000 (a Linux partition) refused
+  ("outside what may be written"), a two-block write across the end cut at
+  the boundary; 64 MiB and 256 MiB files written and synced, a file written
+  as a guest read back natively with the same MD5; `fstrim /boot` trimmed
+  26.6 GiB. The 14 reference ranges (`run/nvme/sentinels.txt`) hash the same
+  before, after the guest run, after the native run and after the product
+  boots (`run/nvme/sentinels-*-generic*.txt`).
+- **USB stick**: Fedora's U-Boot has `boot_targets` "nvme usb" and `bootcmd`
+  "bootflow scan -b": its EFI boot manager entry (Fedora's shim on p7) first,
+  then `EFI/BOOT/BOOTAA64.EFI` on p4 and p7, then the stick. Natively with
+  the stick in, Fedora started. As a guest, stopped at U-Boot's prompt
+  (`tools/pi/uboot_stop.sh`-style key presses on the virtual UART),
+  `bootflow select 3; bootflow boot` started the stick's loader, which booted
+  the stick's BFS partition (`/boot` on `/dev/disk/usb/0/0/1`). Nothing on
+  the internal disk, Fedora's ESP, GRUB or the NVRAM was changed; the stick
+  holds the ESP-less lab image again.
+
+### Test steps
+
+1. **The product image boots** (no lab overlay: no serial shell, no network,
+   so natively and judged by the screen, or as a hypervisor guest by its
+   serial log): `lab.sh ssd build-generic-airos/airos-apple.img` writes it
+   into the airOS partition with the build's loader on Fedora's ESP, then
+   `lab.sh airos`. Expect the desktop at 200 %, Wi-Fi firmware imported
+   (the Network preferences list networks), GPU (GLInfo).
+2. **The SSD's write rule**, as a hypervisor guest first (`lab.sh bundle
+   --efi <loader>; lab.sh boot`) with the product image on the SSD: the
+   syslog says "partition 10 (blocks 89056006 to 98784773) is air/OS's:
+   writable" (the lab's partition is named airOS) and nothing else; the BFS
+   volume mounts read-write, grows on first boot; `dd` to a raw block of
+   another partition (`/dev/disk/nvme/0/raw` at block 1000) is refused
+   ("outside what may be written"); `fstrim /boot` works; the reference
+   ranges (`run/nvme/fedref.sh`) are unchanged afterwards. Then the same
+   natively.
+3. **Rule variants without touching the table**: none needed on the Mac
+   (gpt_test.cpp covers them); never rename or retype partitions on the lab
+   Mac for this.
+4. **The loader's check lets the M1 through**: every boot above; the
+   "not supported" path cannot be seen without another Mac.
+5. **U-Boot starts a USB stick's loader**: a stick made as INSTALL.md
+   says (ESP with `BOOTAA64.EFI`, BFS partition), on the back-left port,
+   with the catcher stopped and Fedora's stage 2: does U-Boot start the
+   stick before Fedora's ESP? Watch with the hypervisor's log first
+   (`lab.sh bundle` without `--efi`, U-Boot's own boot order). If it
+   does, Fedora no longer starts while the stick is in: take it out
+   afterwards.

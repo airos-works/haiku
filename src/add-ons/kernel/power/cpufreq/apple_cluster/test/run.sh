@@ -4,8 +4,9 @@
 # CPUs, their operating points), what it refuses, and the arithmetic of the
 # scheduler's requests. No Haiku and no Mac needed.
 #
-# usage: run.sh [<a Mac's real device tree blob> ...]
-#   a real tree only has to be accepted; its clusters are printed
+# usage: run.sh [<a Mac's real device tree blob> ...] [--decline <blob> ...]
+#   a real tree only has to be accepted; its clusters are printed; the trees
+#   after --decline have to be refused
 #
 # Needs: c++, cc, dtc.
 set -e
@@ -72,7 +73,19 @@ refuse "without registers" \
 	'0,/reg = <0x2 0x10e20000 0x0 0x1000>;/s///'
 refuse "no /cpus" 's/^\tcpus {/\tprocessors {/'
 
+# after --decline: trees the module has to refuse, for whatever reason it
+# gives (M2: "apple,t8112-cluster-cpufreq" without the M1's; the M1 Ultra:
+# more clusters than it keeps)
+decline=
 for tree in "$@"; do
-	"$work/opp_test" tree "$tree"
+	if [ "$tree" = --decline ]; then
+		decline=1
+		continue
+	fi
+	if [ -n "$decline" ]; then
+		"$work/opp_test" refuse "$tree" ""
+	else
+		"$work/opp_test" tree "$tree"
+	fi
 done
 echo "all passed"

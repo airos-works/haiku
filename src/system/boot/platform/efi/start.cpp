@@ -301,6 +301,8 @@ efi_main(efi_handle image, efi_system_table *systemTable)
 	acpi_init();
 #ifdef _BOOT_FDT_SUPPORT
 	dtb_init();
+	if (!dtb_platform_supported())
+		return EFI_UNSUPPORTED;
 #endif
 	timer_init();
 	smp_init();

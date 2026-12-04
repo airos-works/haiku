@@ -148,6 +148,18 @@ test_tree(const char* path, int count, char** expectations)
 			label != NULL ? label : "(none)");
 
 		if (count == 0) {
+			// A controller without a connector node is not one of a
+			// Thunderbolt port (the four-port iMac's two other USB-C ports,
+			// usb-pd@3b and @3c, whose USB is behind PCIe): the driver
+			// reports it and tells no USB controller anything.
+			if (fdt_subnode_offset(fdt, node, "connector") < 0) {
+				if (usb >= 0) {
+					printf("FAILED: %s has no connector but leads to %s\n",
+						name, usbName);
+					sFailures++;
+				}
+				continue;
+			}
 			if (usb < 0 || fdt_node_check_compatible(fdt, usb,
 					"apple,t8103-dwc3") != 0) {
 				printf("FAILED: %s does not lead to a DWC3 core\n", name);
