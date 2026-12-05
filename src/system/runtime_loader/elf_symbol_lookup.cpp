@@ -14,11 +14,61 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <syscalls.h>
+
 #include "add_ons.h"
 #include "errors.h"
 #include "images.h"
 #include "lazy_binding.h"
 #include "runtime_loader_private.h"
+
+
+SymbolLookupCache::SymbolLookupCache(image_t* image)
+	:
+	fArea(-1),
+	fTableSize(0),
+	fValues(NULL),
+	fDSOs(NULL),
+	fValuesResolved(NULL)
+{
+	size_t count = image->symhash != NULL ? image->symhash[1] : 0;
+	size_t bitmapSize = (count / 32 + (count % 32 != 0)) * sizeof(uint32);
+	if (count == 0 || count > (SIZE_MAX - bitmapSize - (B_PAGE_SIZE - 1))
+			/ (sizeof(addr_t) + sizeof(image_t*)))
+		return;
+
+	size_t size = count * (sizeof(addr_t) + sizeof(image_t*)) + bitmapSize;
+	void* buffer = NULL;
+	if (size >= 16 * 1024) {
+		// Large relocation caches only live for the relocation of one image.
+		// The loader heap would keep these pages for the life of the team.
+		size_t areaSize = (size + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1);
+		fArea = _kern_create_area("rld symbol cache", &buffer,
+			B_ANY_ADDRESS, areaSize, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+		if (fArea < 0)
+			return;
+	} else {
+		buffer = malloc(size);
+		if (buffer == NULL)
+			return;
+	}
+
+	fTableSize = count;
+	fValues = (addr_t*)buffer;
+	fDSOs = (image_t**)(fValues + count);
+	fValuesResolved = (uint32*)(fDSOs + count);
+	if (fArea < 0)
+		memset(fValuesResolved, 0, bitmapSize);
+}
+
+
+SymbolLookupCache::~SymbolLookupCache()
+{
+	if (fArea >= 0)
+		_kern_delete_area(fArea);
+	else
+		free(fValues);
+}
 
 
 /*!	Checks whether \a name matches the name of \a image.

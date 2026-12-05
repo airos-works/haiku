@@ -45,40 +45,8 @@ struct SymbolLookupInfo {
 
 
 struct SymbolLookupCache {
-	SymbolLookupCache(image_t* image)
-		:
-		fTableSize(image->symhash != NULL ? image->symhash[1] : 0),
-		fValues(NULL),
-		fDSOs(NULL),
-		fValuesResolved(NULL)
-	{
-		if (fTableSize > 0) {
-			fValues = (addr_t*)malloc(sizeof(addr_t) * fTableSize);
-			fDSOs = (image_t**)malloc(sizeof(image_t*) * fTableSize);
-
-			size_t elementCount = (fTableSize + 31) / 32;
-			fValuesResolved = (uint32*)malloc(4 * elementCount);
-
-			if (fValues == NULL || fDSOs == NULL || fValuesResolved == NULL) {
-				free(fValuesResolved);
-				fValuesResolved = NULL;
-				free(fValues);
-				fValues = NULL;
-				free(fDSOs);
-				fDSOs = NULL;
-				fTableSize = 0;
-			} else {
-				memset(fValuesResolved, 0, 4 * elementCount);
-			}
-		}
-	}
-
-	~SymbolLookupCache()
-	{
-		free(fValuesResolved);
-		free(fValues);
-		free(fDSOs);
-	}
+	explicit SymbolLookupCache(image_t* image);
+	~SymbolLookupCache();
 
 	bool IsSymbolValueCached(size_t index) const
 	{
@@ -108,6 +76,7 @@ struct SymbolLookupCache {
 	}
 
 private:
+	area_id		fArea;
 	size_t		fTableSize;
 	addr_t*		fValues;
 	image_t**	fDSOs;
