@@ -12,5 +12,8 @@
 	"keys": [
 		{ "keyring": "", "identifier": "msga/*", "secondary": "msga" }
 	],
+	"keep_local": {
+		"msga/MSGA/settings.json": [ "window", "visitedAt" ]
+	},
 	"present": [ "msga/MSGA/workspaces.json" ]
 }

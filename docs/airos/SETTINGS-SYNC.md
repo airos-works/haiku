@@ -20,7 +20,7 @@ Each application's part is an *item*, described by a JSON file in
 | --- | --- | --- |
 | **Summit** | Preferences, bookmarks, history, site settings, form history, the spelling dictionary, content blocker and Safe Browsing settings, the extensions (their packages and catalog) with their settings and storage; for every profile | Window positions, updates, MCP and web app settings stay on each computer (`keep_local`). |
 | **Telegram** | The signed-in accounts (`tdata`) and Telegram's settings | *Seed*: given only to a computer that has no Telegram account yet; after that each computer's session is its own (Telegram's sessions are per device). |
-| **MSGA** | The Slack workspaces signed in to, MSGA's settings, and its keys in the key store | |
+| **MSGA** | The Slack workspaces signed in to, MSGA's settings, and its keys in the key store | The window and when each conversation was last opened stay on each computer (`keep_local`). |
 | **Amp** | Library folders, artwork sources with their keys | The player's window, volume and label printer stay on each computer. |
 | **Network shares** | The SMB shares of the mount_server, with their passwords | Through the mount_server's messages, not its files. |
 | **Proton VPN** | The account's name, the protocol, kill switch, features, pinned servers | Proton gives each computer a sign-in of its own: the sign-in screen has the name filled in and asks for the password. |
