@@ -143,6 +143,12 @@ public:
 public:
 	int32				clickOffset;
 	bool				shiftDown;
+	bool				touchHold = false;
+	bool				movingCaret = false;
+	int					handle = 0;
+	BPoint				fingerOffset;
+	BMessenger			shell;
+	bigtime_t			loupeAt = 0;
 	BRect				selectionRect;
 	BPoint				where;
 
@@ -171,6 +177,7 @@ struct BTextView::LayoutData {
 	float				rightInset;
 	float				bottomInset;
 
+	bool				touchHandles = false;
 	BSize				min;
 	BSize				preferred;
 	bool				valid : 1;
@@ -526,6 +533,8 @@ BTextView::AttachedToWindow()
 void
 BTextView::DetachedFromWindow()
 {
+	_StopMouseTracking();
+	_SetTouchHandles(false);
 	BView::DetachedFromWindow();
 }
 
@@ -545,6 +554,78 @@ BTextView::Draw(BRect updateRect)
 	int32 endLine = _LineAt(BPoint(0.0, updateRect.bottom));
 
 	_DrawLines(startLine, endLine, -1, true);
+	if (fLayoutData->touchHandles && fSelStart < fSelEnd && fActive) {
+		PushState();
+		SetHighColor(ui_color(B_CONTROL_HIGHLIGHT_COLOR));
+		for (int handle = 1; handle <= 2; handle++) {
+			BRect box = _TouchHandleFrame(handle == 1);
+			if (!box.IsValid())
+				continue;
+			float radius = floorf(std::min(box.Height(), box.Width()) * 0.25f);
+			float x = handle == 1 ? box.right - radius : box.left + radius;
+			float y = box.bottom - radius;
+			FillEllipse(BPoint(x, y), radius, radius);
+			StrokeLine(BPoint(handle == 1 ? box.right : box.left, box.top),
+				BPoint(x, y));
+		}
+		PopState();
+	}
+}
+
+
+BRect
+BTextView::_TouchHandleFrame(bool start) const
+{
+	float lineHeight;
+	BPoint text = PointAt(start ? fSelStart : fSelEnd, &lineHeight);
+	BRect bounds = Bounds();
+	if (text.x < bounds.left || text.x > bounds.right + 1
+		|| text.y > bounds.bottom || text.y + lineHeight < bounds.top)
+		return BRect();
+
+	float size = std::min(ceilf(be_plain_font->Size() * 2.5f), bounds.Height());
+	float left = std::clamp(start ? text.x - size : text.x, bounds.left,
+		std::max(bounds.left, bounds.right - size));
+	float top = std::clamp(text.y + lineHeight - 2, bounds.top, bounds.bottom - size);
+	return BRect(left, top, left + size, top + size);
+}
+
+
+int
+BTextView::_TouchHandleAt(BPoint point) const
+{
+	if (!fLayoutData->touchHandles || !fActive || fSelStart >= fSelEnd)
+		return 0;
+	BRect start = _TouchHandleFrame(true), end = _TouchHandleFrame(false);
+	if (start.Contains(point) && end.Contains(point))
+		return fabsf(point.x - start.right) < fabsf(point.x - end.left) ? 1 : 2;
+	return start.Contains(point) ? 1 : end.Contains(point) ? 2 : 0;
+}
+
+
+void
+BTextView::_SetTouchHandles(bool visible)
+{
+	if (fLayoutData->touchHandles == visible)
+		return;
+	fLayoutData->touchHandles = visible;
+	Invalidate();
+}
+
+
+void
+BTextView::_TouchLoupe(BPoint point, bool show)
+{
+	if (fTrackingMouse == NULL || !fTrackingMouse->shell.IsValid())
+		return;
+	bigtime_t now = system_time();
+	if (show && now - fTrackingMouse->loupeAt < 30000)
+		return;
+	fTrackingMouse->loupeAt = now;
+	BMessage event('mLup');
+	event.AddBool("show", show);
+	event.AddPoint("where", ConvertToScreen(point));
+	fTrackingMouse->shell.SendMessage(&event, this, 0);
 }
 
 
@@ -574,6 +655,12 @@ BTextView::MouseDown(BPoint where)
 		currentMessage->FindInt32("clicks", &clicks);
 	}
 
+	bool touch = currentMessage != NULL && (currentMessage->GetBool("mobile:touch", false)
+		|| currentMessage->GetInt32("be:device_subtype", -1) == B_TABLET_POINTING_DEVICE);
+	bool hold = touch && clicks == 2 && currentMessage->GetBool("be:clicks_counted", false);
+	int handle = touch ? _TouchHandleAt(where) : 0;
+	_SetTouchHandles(handle != 0 || hold);
+
 	if (buttons == B_SECONDARY_MOUSE_BUTTON) {
 		_ShowContextMenu(where);
 		return;
@@ -587,6 +674,22 @@ BTextView::MouseDown(BPoint where)
 	fTrackingMouse->clickOffset = OffsetAt(where);
 	fTrackingMouse->shiftDown = modifiers & B_SHIFT_KEY;
 	fTrackingMouse->where = where;
+
+	if (hold || handle != 0) {
+		fTrackingMouse->shell = BMessenger("application/x-vnd.airOS-MobileShell");
+		fTrackingMouse->touchHold = hold;
+		fTrackingMouse->handle = handle;
+		if (handle != 0) {
+			float height;
+			BPoint text = PointAt(handle == 1 ? fSelStart : fSelEnd, &height);
+			text.y += height / 2;
+			fTrackingMouse->fingerOffset = text - where;
+			SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
+			_TouchLoupe(text, true);
+			return;
+		}
+		_TouchLoupe(where, true);
+	}
 
 	bigtime_t clickTime = system_time();
 	bigtime_t clickSpeed = 0;
@@ -728,6 +831,7 @@ BTextView::WindowActivated(bool active)
 void
 BTextView::KeyDown(const char* bytes, int32 numBytes)
 {
+	_SetTouchHandles(false);
 	const char keyPressed = bytes[0];
 
 	if (!fEditable) {
@@ -861,6 +965,8 @@ void
 BTextView::MakeFocus(bool focus)
 {
 	BView::MakeFocus(focus);
+	if (!focus)
+		_SetTouchHandles(false);
 
 	if (focus && Window() != NULL && Window()->IsActive()) {
 		if (!fActive)
@@ -1135,6 +1241,12 @@ status_t
 BTextView::Perform(perform_code code, void* _data)
 {
 	switch (code) {
+		case PERFORM_CODE_TOUCH_DRAG_HIT_TEST:
+		{
+			perform_data_touch_drag_hit_test* hit = (perform_data_touch_drag_hit_test*)_data;
+			hit->hit = _TouchHandleAt(hit->point) != 0;
+			return B_OK;
+		}
 		case PERFORM_CODE_MIN_SIZE:
 			((perform_data_min_size*)_data)->return_value
 				= BTextView::MinSize();
@@ -1613,6 +1725,9 @@ BTextView::Select(int32 startOffset, int32 endOffset)
 		fSelStart = startOffset;
 		fSelEnd = endOffset;
 	}
+
+	if (fLayoutData->touchHandles)
+		Invalidate();
 
 	if (ACCESSIBILITY_ENABLED())
 		BPrivate::accessibility_caret_moved(this);
@@ -4854,6 +4969,8 @@ BTextView::_DragCaret(int32 offset)
 void
 BTextView::_StopMouseTracking()
 {
+	if (fTrackingMouse != NULL && fTrackingMouse->loupeAt != 0)
+		_TouchLoupe(B_ORIGIN, false);
 	delete fTrackingMouse;
 	fTrackingMouse = NULL;
 }
@@ -4883,6 +5000,33 @@ BTextView::_PerformMouseMoved(BPoint where, uint32 code)
 
 	if (fTrackingMouse == NULL)
 		return false;
+
+	if (fTrackingMouse->handle != 0) {
+		BPoint text = where + fTrackingMouse->fingerOffset;
+		int32 offset = OffsetAt(text);
+		if (fTrackingMouse->handle == 1) {
+			offset = std::min(offset, _PreviousInitialByte(fSelEnd));
+			Select(offset, fSelEnd);
+		} else {
+			offset = std::max(offset, _NextInitialByte(fSelStart));
+			Select(fSelStart, offset);
+		}
+		ScrollToOffset(offset);
+		_TouchLoupe(text, true);
+		return true;
+	}
+	if (fTrackingMouse->touchHold && fEditable) {
+		BPoint delta = where - fTrackingMouse->where;
+		if (fabsf(delta.x) + fabsf(delta.y) > 6)
+			fTrackingMouse->movingCaret = true;
+		if (fTrackingMouse->movingCaret) {
+			int32 offset = OffsetAt(where);
+			Select(offset, offset);
+			ScrollToOffset(offset);
+			_TouchLoupe(where, true);
+			return true;
+		}
+	}
 
 	int32 currentOffset = OffsetAt(where);
 	if (fTrackingMouse->selectionRect.IsValid()) {
@@ -6309,6 +6453,8 @@ BTextView::TextTrackState::~TextTrackState()
 void
 BTextView::TextTrackState::SimulateMouseMovement(BTextView* textView)
 {
+	if (handle != 0)
+		return;
 	BPoint where;
 	uint32 buttons;
 	// When the mouse cursor is still and outside the textview,

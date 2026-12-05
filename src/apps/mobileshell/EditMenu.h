@@ -22,6 +22,7 @@
 	to it as B_MOBILE_KEYBOARD_ITEM with "edit item".
 */
 
+#include <Message.h>
 #include <Messenger.h>
 #include <String.h>
 #include <View.h>
@@ -48,7 +49,8 @@ public:
 			// for \a target
 			void				SetItems(bool canPaste,
 									const std::vector<BString>& extra,
-									BMessenger target);
+									BMessenger target, float maxWidth, const BMessage* commands,
+									const BMessage& available);
 
 private:
 			struct Item {
@@ -66,7 +68,8 @@ private:
 			void				_Invoke(int32 index);
 
 			std::vector<Item>	fItems;
-			std::vector<float>	fWidths;
+			std::vector<BRect>	fFrames;
+			BMessage			fCommands;
 			int32				fPressed;
 			BPoint				fHeld;
 			BMessenger			fTarget;
@@ -82,12 +85,25 @@ public:
 			void				ShowAt(BPoint held, BPoint lifted, BRect area,
 									const std::vector<BString>& extra
 										= std::vector<BString>(),
-									BMessenger target = BMessenger());
+									BMessenger target = BMessenger(),
+									const BMessage* commands = NULL,
+									const BMessage& available = BMessage());
 			void				Dismiss();
 
 private:
 			EditMenuView*		fView;
 };
 
+
+// A magnified crop of the text under a moving finger.
+class CaretLoupeWindow : public BWindow {
+public:
+								CaretLoupeWindow();
+			void				ShowAt(BPoint point, BRect area);
+			void				Dismiss();
+
+private:
+			BView*				fContents;
+};
 
 #endif	// EDIT_MENU_H

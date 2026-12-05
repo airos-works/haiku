@@ -415,6 +415,10 @@ private:
 			float				_NullStyleHeight() const;
 
 			void				_ShowContextMenu(BPoint where);
+			BRect				_TouchHandleFrame(bool start) const;
+			int					_TouchHandleAt(BPoint point) const;
+			void				_SetTouchHandles(bool visible);
+			void				_TouchLoupe(BPoint point, bool show);
 
 			void				_FilterDisallowedChars(char* text,
 									ssize_t& length, text_run_array* runArray);

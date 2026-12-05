@@ -134,6 +134,7 @@ private:
 			OverlayWindow*		fTasksWindow;
 			TaskSwitcherView*	fTasks;
 			EditMenuWindow*		fEditMenu;
+			CaretLoupeWindow*	fLoupe = NULL;
 
 			BMessageRunner*		fPulse;
 			BMessageRunner*		fTrackRunner;
@@ -273,6 +274,9 @@ ShellApp::ReadyToRun()
 	};
 
 	fEditMenu = new EditMenuWindow();
+	fLoupe = new CaretLoupeWindow();
+	fLoupe->Hide();
+	fLoupe->Show();
 
 	_LayoutWindows();
 
@@ -324,7 +328,7 @@ ShellApp::QuitRequested()
 
 		// The shell's windows go first, so that the desktop comes back
 		// from under them in one piece.
-		BWindow* windows[] = { fBannerWindow, fEditMenu, fDrawerWindow, fTasksWindow,
+		BWindow* windows[] = { fBannerWindow, fLoupe, fEditMenu, fDrawerWindow, fTasksWindow,
 			fKeyboard, fStatusBar, fNavBar };
 		for (BWindow* window : windows) {
 			if (window != NULL && window->Lock()) {
@@ -523,6 +527,41 @@ ShellApp::MessageReceived(BMessage* message)
 			}
 			break;
 
+		case 'mLup':
+		{
+			const TrackedWindow* front = fTracker.Front();
+			if (front == NULL || message->ReturnAddress().Team() != front->team)
+				break;
+			BPoint point;
+			if (message->GetBool("show", false) && !_OverlayShown()
+				&& message->FindPoint("where", &point) == B_OK)
+				fLoupe->ShowAt(point, front->frame & fTracker.WorkArea());
+			else
+				fLoupe->Dismiss();
+			break;
+		}
+
+		case 'mEdM':
+		{
+			const TrackedWindow* front = fTracker.Front();
+			BMessenger target, window;
+			BRect anchor;
+			if (front == NULL || _OverlayShown()
+				|| message->FindMessenger("target", &target) != B_OK
+				|| target.Team() != message->ReturnAddress().Team()
+				|| message->FindMessenger("window", &window) != B_OK
+				|| window != front->messenger || target.Team() != front->team
+				|| message->FindRect("anchor", &anchor) != B_OK
+				|| !message->HasMessage("command"))
+				break;
+			anchor = anchor & front->frame & fTracker.WorkArea();
+			if (anchor.IsValid()) {
+				fEditMenu->ShowAt(anchor.LeftTop(), anchor.RightBottom(),
+					fTracker.WorkArea(), {}, target, message);
+			}
+			break;
+		}
+
 		case kMsgTouchSelected:
 		{
 			// A long press selected something: offer what to do with it.
@@ -535,9 +574,13 @@ ShellApp::MessageReceived(BMessage* message)
 			}
 			// the application's own items (Mobile Kit's AddEditMenuItem())
 			std::vector<BString> extra;
+			BMessage available;
 			BMessenger target;
 			if (const TrackedWindow* front = fTracker.Front()) {
 				target = front->messenger;
+				BMessage validation('mEtQ');
+				validation.AddPoint("where", where);
+				target.SendMessage(&validation, &available, 50000, 100000);
 				BMessage query(BMobileKit::B_MOBILE_KEYBOARD_QUERY);
 				BMessage reply;
 				const char* item;
@@ -548,7 +591,7 @@ ShellApp::MessageReceived(BMessage* message)
 						extra.push_back(item);
 				}
 			}
-			fEditMenu->ShowAt(from, where, fTracker.WorkArea(), extra, target);
+			fEditMenu->ShowAt(from, where, fTracker.WorkArea(), extra, target, NULL, available);
 			break;
 		}
 
@@ -1304,6 +1347,8 @@ ShellApp::_DismissEditMenu()
 {
 	if (fEditMenu != NULL)
 		fEditMenu->Dismiss();
+	if (fLoupe != NULL)
+		fLoupe->Dismiss();
 }
 
 

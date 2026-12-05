@@ -18,6 +18,7 @@
 #include <stdlib.h>
 
 #include <Application.h>
+#include <Clipboard.h>
 #include <AppMisc.h>
 #include <AppServerLink.h>
 #include <ApplicationPrivate.h>
@@ -801,6 +802,23 @@ void
 BWindow::MessageReceived(BMessage* message)
 {
 	if (!message->HasSpecifiers()) {
+		if (message->what == 'mEtQ') {
+			BMessage reply(B_REPLY);
+			BTextView* text = dynamic_cast<BTextView*>(CurrentFocus());
+			BPoint point;
+			if (text != NULL && message->FindPoint("where", &point) == B_OK
+				&& text->Bounds().Contains(text->ConvertFromScreen(point))) {
+				int32 start, end;
+				text->GetSelection(&start, &end);
+				bool copy = start < end && !text->IsTypingHidden();
+				reply.AddBool("cut", copy && text->IsEditable());
+				reply.AddBool("copy", copy);
+				reply.AddBool("paste", text->IsEditable() && text->AcceptsPaste(be_clipboard));
+				reply.AddBool("select all", text->IsSelectable() && text->TextLength() > 0);
+			}
+			message->SendReply(&reply);
+			return;
+		}
 		if (message->what == B_KEY_DOWN)
 			_KeyboardNavigation();
 

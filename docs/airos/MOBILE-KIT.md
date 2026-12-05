@@ -147,7 +147,7 @@ Without a shell, and with a shell or touch filter from before version 4, nothing
 | Accessibility | Segments, tabs, cards, their close buttons, action-sheet choices and table row editing buttons appear individually in the accessibility tree. The playback scrubber and sliders expose their range and increment/decrement actions. Glyph-only buttons have localized names. Use `MetalButton::SetAccessibleName()` for a more specific action. `BAccessible::Announce` speaks a line. |
 | Localization | The kit's own words (Cancel, Back, Delete, ON and OFF, Copy...) are in libbe's catalog (`src/kits/interface/MobileKitStrings.cpp`). Table rows, their editing actions and section index, segments, browser cards and tabs, and sheet activities follow the language’s reading direction. Applications can override the sheet’s Cancel caption with `ActionSheet::SetCancelLabel()`. |
 
-`tools/mobile-kit/check-vendored.sh` lists the copies of `MobileKit.h` that applications carry and their versions, and checks that every word of the kit is in the catalog list. Not done yet: a multi-touch screen driver that sends two-finger points, turning the screen by 90°, the notification list in the shell's drawer, selection handles and the loupe, keyboard languages, accents and dictation, and moving the preferences panels to `FormView` (the open sub-issues of #297 say what each needs).
+`tools/mobile-kit/check-vendored.sh` lists the copies of `MobileKit.h` that applications carry and their versions, and checks that every word of the kit is in the catalog list. Not done yet: a multi-touch screen driver that sends two-finger points, turning the screen by 90°, keyboard languages, accents and dictation, and moving the preferences panels to `FormView` (the open sub-issues of #297 say what each needs).
 
 In gesture navigation, the shell sends B_MOBILE_NAVIGATE_BACK to the front window. A window prepared with PrepareWindow() invokes its visible Back button and returns whether it handled Back. At the root the shell minimizes the window and keeps its task card. Applications built with an older kit receive Escape.
 
@@ -160,3 +160,12 @@ The rows work the panel's desktop controls (or its settings code), so saving, Ap
 ## Try both presentations
 
 Open a document on the desktop, note its frame, then start MobileShell or fold a convertible configured for air/OS Mobile. Select the running window from the switcher. Go home, launch a second supporting application and open the on-screen keyboard in a text field. Quit MobileShell or unfold the convertible. Both apps should show their desktop controls with their document or playback state intact. A desktop-only application should be absent from the launcher and have a labeled, closeable card in the task switcher.
+
+
+A long press in a native text view selects a word. Drag either handle to
+adjust the selection. In editable text, hold and move the finger to place
+the caret under a 2× loupe. The shell checks the focused field before
+offering Cut, Copy, Paste and Select all. An application can call
+`ShowEditMenu(view, selectionRect, menu)` for a picture, a row or another
+selection. The rectangle uses view coordinates. Enabled menu items send
+their messages to the view, and the caller keeps ownership of the menu.

@@ -33,6 +33,8 @@
 #include <ListView.h>
 #include <Locale.h>
 #include <Message.h>
+#include <Menu.h>
+#include <MenuItem.h>
 #include <Mime.h>
 #include <Node.h>
 #include <NodeInfo.h>
@@ -4139,6 +4141,32 @@ AddEditMenuItem(BTextView* view, const char* label, BMessage* message,
 {
 	Detail::KeyboardFilter::Item item = { label, message, target, true };
 	Detail::KeyboardFilterOf(view, true)->fItems.push_back(item);
+}
+
+
+// Show actions for a selection in any view. The anchor is in the view's
+// coordinates. The caller sets the enabled state of standard or custom
+// BMenuItems before showing the menu. A tap sends a copy of the item's
+// message to the view. The caller keeps ownership of the menu.
+inline status_t
+ShowEditMenu(BView* view, BRect anchor, const BMenu& items)
+{
+	if (view == NULL || view->Window() == NULL || !anchor.IsValid())
+		return B_BAD_VALUE;
+	BMessage menu('mEdM');
+	menu.AddMessenger("target", BMessenger(view));
+	menu.AddMessenger("window", BMessenger(view->Window()));
+	menu.AddRect("anchor", view->ConvertToScreen(anchor));
+	for (int32 i = 0; i < items.CountItems(); i++) {
+		const BMenuItem* item = items.ItemAt(i);
+		if (!item->IsEnabled() || item->Label() == NULL || item->Message() == NULL)
+			continue;
+		menu.AddString("label", item->Label());
+		menu.AddMessage("command", item->Message());
+	}
+	if (!menu.HasString("label"))
+		return B_BAD_VALUE;
+	return Detail::ShellMessenger().SendMessage(&menu, view, 50000);
 }
 
 

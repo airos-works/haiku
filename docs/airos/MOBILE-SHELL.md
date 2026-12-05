@@ -172,7 +172,7 @@ where the previous touch had ended.
   would give it: the drawer and the task switcher dim a still picture of the
   screen rather than the live applications, the task switcher's cards are
   pictures taken when it opens, windows that cannot fill the screen are not
-  scaled to fit, and there is no ring around a held finger.
+  scaled to fit.
 - Windows that cannot fill the screen (fixed-size ones, and ones whose
   application limits their size, such as some preferences panels) stay
   their size in the middle of it, over whatever was open before; one larger
@@ -193,7 +193,6 @@ where the previous touch had ended.
   registers a Mobile Kit long-press recognizer. In a prepared window the
   shell asks the view under the finger and its parents whether they handle
   the hold. The closest recognizer receives the hold through release.
-- Selections have no handles to drag afterwards; long-press and drag again.
 - The keyboard follows text fields of native applications. Terminal does not
   announce its text view and is known by name; web pages in a browser do not
   announce theirs at all: use the keyboard button.
