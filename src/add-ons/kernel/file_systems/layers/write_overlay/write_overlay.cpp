@@ -100,6 +100,7 @@ struct write_buffer {
 	write_buffer *	next;
 	off_t			position;
 	size_t			length;
+	size_t			capacity;
 	uint8			buffer[1];
 };
 
@@ -899,109 +900,90 @@ OverlayInode::Write(void *_cookie, off_t position, const void *buffer,
 			position = fStat.st_size;
 	}
 
+	if (position < 0 || length > (uint64)(INT64_MAX - position))
+		return B_BAD_VALUE;
+	if (length == 0)
+		return B_OK;
+
 	if (!fIsDataModified)
 		SetDataModified();
 
-	// find insertion point
+	off_t end = position + length;
 	write_buffer **link = &fWriteBuffers;
-	write_buffer *other = fWriteBuffers;
-	write_buffer *swallow = NULL;
-	off_t newPosition = position;
-	size_t newLength = length;
-	uint32 swallowCount = 0;
+	while (*link != NULL && (*link)->position + (off_t)(*link)->length < position)
+		link = &(*link)->next;
 
-	while (other) {
-		off_t newEnd = newPosition + newLength;
-		off_t otherEnd = other->position + other->length;
-		if (otherEnd < newPosition) {
-			// other is completely before us
-			link = &other->next;
-			other = other->next;
-			continue;
-		}
-
-		if (other->position > newEnd) {
-			// other is completely past us
-			break;
-		}
-
-		swallowCount++;
-		if (swallow == NULL)
-			swallow = other;
-
-		if (other->position <= newPosition) {
-			if (swallowCount == 1 && otherEnd >= newEnd) {
-				// other chunk completely covers us, just copy
-				void *target = other->buffer + (newPosition - other->position);
-				if (ioRequest != NULL) {
-					status_t result = ioRequest->CopyData(ioRequest->Offset(),
-						target, length);
-					if (result != B_OK)
-						return result;
-				} else if (user_memcpy(target, buffer, length) < B_OK)
-					return B_BAD_ADDRESS;
-
-				fStat.st_mtime = time(NULL);
-				if (fIsAttribute) {
-					notify_attribute_changed(SuperVolume()->id, -1,
-						fInodeNumber, fName, B_ATTR_CHANGED);
-				} else {
-					notify_stat_changed(SuperVolume()->id, -1, fInodeNumber,
-						B_STAT_MODIFICATION_TIME);
-				}
-				return B_OK;
-			}
-
-			newLength += newPosition - other->position;
-			newPosition = other->position;
-		}
-
-		if (otherEnd > newEnd)
-			newLength += otherEnd - newEnd;
-
-		other = other->next;
+	write_buffer *first = *link;
+	write_buffer *after = first;
+	off_t start = position;
+	off_t mergedEnd = end;
+	while (after != NULL && after->position <= mergedEnd) {
+		start = MIN(start, after->position);
+		mergedEnd = MAX(mergedEnd, after->position + (off_t)after->length);
+		after = after->next;
 	}
 
-	write_buffer *element = (write_buffer *)malloc(sizeof(write_buffer) - 1
-		+ newLength);
-	if (element == NULL)
-		return B_NO_MEMORY;
+	const size_t maxCapacity = SIZE_MAX - sizeof(write_buffer);
+	if ((uint64)(mergedEnd - start) > maxCapacity)
+		return B_FILE_TOO_LARGE;
+	size_t newLength = mergedEnd - start;
+	write_buffer *element = NULL;
+	if (first != after && first->position == start
+		&& first->capacity >= newLength) {
+		element = first;
+	} else {
+		size_t capacity = newLength;
+		if (first != after && first->position == start
+			&& first->capacity <= maxCapacity / 2) {
+			// Leave room for appends. The total amount copied as a file
+			// grows is proportional to its final size.
+			capacity = MAX(capacity, first->capacity * 2);
+		}
+		element = (write_buffer *)malloc(sizeof(write_buffer) + capacity);
+		if (element == NULL && capacity > newLength) {
+			capacity = newLength;
+			element = (write_buffer *)malloc(sizeof(write_buffer) + capacity);
+		}
+		if (element == NULL)
+			return B_NO_MEMORY;
 
-	element->next = *link;
-	element->position = newPosition;
+		element->capacity = capacity;
+		element->position = start;
+		if (start < position)
+			memcpy(element->buffer, first->buffer, position - start);
+	}
+
+	// Only the old prefix and suffix survive this write. Keep the old
+	// buffers linked until copying the caller's data has succeeded.
+	void *target = element->buffer + (position - start);
+	status_t result = ioRequest != NULL
+		? ioRequest->CopyData(ioRequest->Offset(), target, length)
+		: user_memcpy(target, buffer, length);
+	if (result != B_OK) {
+		if (element != first)
+			free(element);
+		return result;
+	}
+
+	for (write_buffer *current = first; current != after;) {
+		write_buffer *next = current->next;
+		if (current != element) {
+			if (current->position + (off_t)current->length > end) {
+				memcpy(element->buffer + (end - start),
+					current->buffer + (end - current->position), mergedEnd - end);
+			}
+			free(current);
+		}
+		current = next;
+	}
+
 	element->length = newLength;
+	element->next = after;
 	*link = element;
 
-	bool sizeChanged = false;
-	off_t newEnd = newPosition + newLength;
-	if (newEnd > fStat.st_size) {
-		fStat.st_size = newEnd;
-		sizeChanged = true;
-	}
-
-	// populate the buffer with the existing chunks
-	if (swallowCount > 0) {
-		while (swallowCount-- > 0) {
-			memcpy(element->buffer + (swallow->position - newPosition),
-				swallow->buffer, swallow->length);
-
-			element->next = swallow->next;
-			free(swallow);
-			swallow = element->next;
-		}
-	}
-
-	void *target = element->buffer + (position - newPosition);
-	if (ioRequest != NULL) {
-		// The request's data starts at its own offset, not at 0 (only a
-		// request at the start of the file got away with 0).
-		status_t result = ioRequest->CopyData(ioRequest->Offset(), target,
-			length);
-		if (result != B_OK)
-			return result;
-	} else if (user_memcpy(target, buffer, length) < B_OK)
-		return B_BAD_ADDRESS;
-
+	bool sizeChanged = end > fStat.st_size;
+	if (sizeChanged)
+		fStat.st_size = end;
 	fStat.st_mtime = time(NULL);
 
 	if (fIsAttribute) {
@@ -1428,10 +1410,11 @@ OverlayInode::_TrimBuffers()
 		// got a crossing buffer to resize
 		size_t newLength = fStat.st_size - buffer->position;
 		write_buffer *newBuffer = (write_buffer *)realloc(buffer,
-			sizeof(write_buffer) - 1 + newLength);
+			sizeof(write_buffer) + newLength);
 
 		if (newBuffer != NULL) {
 			buffer = newBuffer;
+			buffer->capacity = newLength;
 			*link = newBuffer;
 		} else {
 			// we don't really care if it worked, if it didn't we simply
