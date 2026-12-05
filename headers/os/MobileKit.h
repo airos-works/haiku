@@ -172,6 +172,27 @@ inline void InstallKeyboardRoute(BWindow* window);
 inline void AttachAccessible(BView* view);
 inline void DetachAccessible(BView* view);
 
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+// A virtual item in a control drawn by its parent. Frames are in the
+// control's coordinates. A valid close frame adds a nested Close button.
+struct AccessibleChoice {
+	BString name;
+	BString value;
+	BRect frame;
+	BRect close;
+	accessible_role role = B_ACCESSIBLE_ROLE_BUTTON;
+	uint64 states = 0;
+	uint32 actions = B_ACCESSIBLE_ACTION_PRESS;
+	double current = 0;
+	double maximum = 0;
+};
+
+class RowAccessible;
+template<class View> class ChoiceAccessible;
+inline void AttachNode(BView* view, BAccessible* node);
+template<class View> inline void AttachChoices(View* view, accessible_role role);
+#endif
+
 } // namespace Detail
 
 
@@ -1832,6 +1853,89 @@ KitString(const char* text)
 	return catalog->GetString(text, "MobileKit");
 }
 
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+inline const char*
+GlyphName(Glyph glyph)
+{
+	switch (glyph) {
+		case B_GLYPH_PLAY: return KitString("Play");
+		case B_GLYPH_PAUSE: return KitString("Pause");
+		case B_GLYPH_PREVIOUS: return KitString("Previous");
+		case B_GLYPH_NEXT: return KitString("Next");
+		case B_GLYPH_REPEAT: return KitString("Repeat");
+		case B_GLYPH_REPEAT_ONE: return KitString("Repeat one");
+		case B_GLYPH_SHUFFLE: return KitString("Shuffle");
+		case B_GLYPH_BACK: return KitString("Back");
+		case B_GLYPH_SEARCH: return KitString("Search");
+		case B_GLYPH_CLEAR: return KitString("Clear");
+		case B_GLYPH_SPEAKER: return KitString("Volume");
+		case B_GLYPH_SPEAKER_LOUD: return KitString("Volume up");
+		case B_GLYPH_NOTE: return KitString("Music");
+		case B_GLYPH_ARROW_BACK: return KitString("Back");
+		case B_GLYPH_ARROW_FORWARD: return KitString("Forward");
+		case B_GLYPH_RELOAD: return KitString("Reload");
+		case B_GLYPH_STOP: return KitString("Stop");
+		case B_GLYPH_ADD: return KitString("Add");
+		case B_GLYPH_PAGES: return KitString("Pages");
+		case B_GLYPH_BOOK: return KitString("Bookmarks");
+		case B_GLYPH_ACTION: return KitString("Share");
+		case B_GLYPH_CLOCK: return KitString("History");
+		case B_GLYPH_FOLDER: return KitString("Folder");
+		case B_GLYPH_STAR: return KitString("Star");
+		case B_GLYPH_GLASSES: return KitString("Reading list");
+		case B_GLYPH_PRIVATE: return KitString("Private browsing");
+		case B_GLYPH_CHEVRON: return KitString("Show details");
+		case B_GLYPH_CHECK: return KitString("Check");
+		case B_GLYPH_GLOBE: return KitString("Globe");
+		case B_GLYPH_MORE: return KitString("More");
+		case B_GLYPH_LOCK: return KitString("Lock");
+		case B_GLYPH_DOWNLOAD: return KitString("Download");
+		case B_GLYPH_COMPOSE: return KitString("Compose");
+		case B_GLYPH_REPLY: return KitString("Reply");
+		case B_GLYPH_FORWARD: return KitString("Forward");
+		case B_GLYPH_TRASH: return KitString("Trash");
+		case B_GLYPH_CAMERA: return KitString("Camera");
+		case B_GLYPH_PICTURE: return KitString("Picture");
+		case B_GLYPH_EDIT: return KitString("Edit");
+		case B_GLYPH_INFO: return KitString("Info");
+		case B_GLYPH_SETTINGS: return KitString("Settings");
+		case B_GLYPH_UNDO: return KitString("Undo");
+		case B_GLYPH_REDO: return KitString("Redo");
+		case B_GLYPH_REMOVE: return KitString("Remove");
+		case B_GLYPH_CLOSE: return KitString("Close");
+		case B_GLYPH_REWIND: return KitString("Rewind");
+		case B_GLYPH_FAST_FORWARD: return KitString("Fast forward");
+		case B_GLYPH_ORGANIZE: return KitString("Organize");
+		case B_GLYPH_MAIL: return KitString("Mail");
+		case B_GLYPH_ATTACH: return KitString("Attach");
+		case B_GLYPH_FLAG: return KitString("Flag");
+		case B_GLYPH_PERSON: return KitString("Contacts");
+		case B_GLYPH_LOCATION: return KitString("Location");
+		case B_GLYPH_HOME: return KitString("Home");
+		case B_GLYPH_CALENDAR: return KitString("Calendar");
+		case B_GLYPH_LIST: return KitString("List");
+		case B_GLYPH_GRID: return KitString("Grid");
+		case B_GLYPH_FILTER: return KitString("Filter");
+		case B_GLYPH_SORT: return KitString("Sort");
+		case B_GLYPH_PRINT: return KitString("Print");
+		case B_GLYPH_HEART: return KitString("Heart");
+		case B_GLYPH_EYE: return KitString("Preview");
+		case B_GLYPH_MICROPHONE: return KitString("Microphone");
+		case B_GLYPH_WIFI: return KitString("Wi-Fi");
+		case B_GLYPH_WARNING: return KitString("Warning");
+		case B_GLYPH_ZOOM_IN: return KitString("Zoom in");
+		case B_GLYPH_ZOOM_OUT: return KitString("Zoom out");
+		case B_GLYPH_KEYBOARD: return KitString("Keyboard");
+		case B_GLYPH_LAYERS: return KitString("Layers");
+		case B_GLYPH_BRUSH: return KitString("Brush");
+		case B_GLYPH_CHEVRON_UP: return KitString("Up");
+		case B_GLYPH_CHEVRON_DOWN: return KitString("Down");
+		default: return "";
+	}
+}
+#endif
+
+
 
 inline float
 EaseOut(float t)
@@ -2282,8 +2386,23 @@ VisibleRect(BRect bounds, float height = ControlHeight())
 // message with "index". A momentary control (transport buttons, for example)
 // keeps no selection and sends each segment's own message, or the control's
 // message with "index".
+
 class SegmentedControl : public BControl {
 public:
+	virtual void AttachedToWindow()
+	{
+		BControl::AttachedToWindow();
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+		Detail::AttachChoices(this, B_ACCESSIBLE_ROLE_GROUP);
+#endif
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		BControl::DetachedFromWindow();
+	}
+
 	SegmentedControl(const char* name, BMessage* message,
 		bool momentary = false)
 		:
@@ -2300,6 +2419,7 @@ public:
 
 	virtual ~SegmentedControl()
 	{
+		Detail::DetachAccessible(this);
 		RemoveSegments();
 	}
 
@@ -2577,6 +2697,34 @@ public:
 	}
 
 private:
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+	friend class Detail::ChoiceAccessible<SegmentedControl>;
+
+	int32 _ChoiceCount() const { return CountSegments(); }
+
+	void _DescribeChoice(int32 index, Detail::AccessibleChoice& item)
+	{
+		const Segment& segment = fSegments[index];
+		item.name = segment.label.IsEmpty() ? Detail::GlyphName(segment.glyph)
+			: segment.label.String();
+		item.value = segment.badge;
+		item.frame = _SegmentRect(index, VisibleRect(Bounds()).InsetByCopy(1, 1));
+		if (!fMomentary) {
+			item.role = B_ACCESSIBLE_ROLE_RADIO_BUTTON;
+			item.states |= B_ACCESSIBLE_STATE_CHECKABLE | B_ACCESSIBLE_STATE_SELECTABLE;
+			if (Selected() == index)
+				item.states |= B_ACCESSIBLE_STATE_SELECTED | B_ACCESSIBLE_STATE_CHECKED;
+		}
+		if (!IsEnabled() || !segment.enabled)
+			item.states |= B_ACCESSIBLE_STATE_DISABLED;
+	}
+
+	void _ActOnChoice(int32 index, bool close, accessible_action action)
+	{
+		Choose(index);
+	}
+#endif
+
 	struct Segment {
 		BString label;
 		Glyph glyph;
@@ -2680,6 +2828,13 @@ public:
 	void SetGlyph(Glyph glyph) { fGlyph = glyph; InvalidateLayout(); Invalidate(); }
 	ButtonShape Shape() const { return fShape; }
 	Glyph GetGlyph() const { return fGlyph; }
+
+	void SetAccessibleName(const char* name)
+	{
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+		BAccessible::SetName(this, name);
+#endif
+	}
 
 	// A picture in place of the glyph (version 5): a template icon takes
 	// the colour of the button's text.
@@ -3027,6 +3182,20 @@ Detail::InvokeBack(BView* view)
 // when a drag along the scrubber ends.
 class NowPlayingDisplay : public BView {
 public:
+	virtual void AttachedToWindow()
+	{
+		BView::AttachedToWindow();
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+		Detail::AttachChoices(this, B_ACCESSIBLE_ROLE_GROUP);
+#endif
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		BView::DetachedFromWindow();
+	}
+
 	enum Part {
 		B_DISPLAY_SEEK = 0,
 		B_DISPLAY_ARTWORK,
@@ -3054,6 +3223,7 @@ public:
 
 	virtual ~NowPlayingDisplay()
 	{
+		Detail::DetachAccessible(this);
 		delete fArtwork;
 		for (int32 i = 0; i < B_DISPLAY_PART_COUNT; i++)
 			delete fMessages[i];
@@ -3295,6 +3465,73 @@ protected:
 	}
 
 private:
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+	friend class Detail::ChoiceAccessible<NowPlayingDisplay>;
+
+	int32 _ChoiceCount() const
+	{
+		if (fTitle.IsEmpty() || fDuration <= 0)
+			return 1;
+		return fControls ? B_DISPLAY_PART_COUNT : 2;
+	}
+
+	// Artwork is first even when the playback controls are hidden.
+	Part _ChoicePart(int32 index) const
+	{
+		return index == 0 ? B_DISPLAY_ARTWORK
+			: index == 1 ? B_DISPLAY_SEEK : (Part)index;
+	}
+
+	void _DescribeChoice(int32 index, Detail::AccessibleChoice& item)
+	{
+		_Layout();
+		Part part = _ChoicePart(index);
+		switch (part) {
+			case B_DISPLAY_ARTWORK:
+				item.frame = fArt;
+				item.role = B_ACCESSIBLE_ROLE_IMAGE;
+				item.name = fTitle.IsEmpty() ? fIdle : fTitle;
+				item.value = fArtist;
+				break;
+			case B_DISPLAY_SEEK:
+				item.frame = fTrack;
+				item.role = B_ACCESSIBLE_ROLE_SLIDER;
+				item.name = Detail::KitString("Playback position");
+				item.value = _Time(fPosition);
+				item.current = fPosition / 1000000.0;
+				item.maximum = fDuration / 1000000.0;
+				item.actions = B_ACCESSIBLE_ACTION_INCREMENT
+					| B_ACCESSIBLE_ACTION_DECREMENT;
+				break;
+			default:
+				bool repeat = part == B_DISPLAY_REPEAT;
+				item.frame = repeat ? fRepeatRect : fShuffleRect;
+				item.role = B_ACCESSIBLE_ROLE_TOGGLE_BUTTON;
+				item.name = Detail::GlyphName(repeat ? B_GLYPH_REPEAT : B_GLYPH_SHUFFLE);
+				item.states = B_ACCESSIBLE_STATE_CHECKABLE;
+				if (repeat ? fRepeat != 0 : fShuffle)
+					item.states |= B_ACCESSIBLE_STATE_CHECKED;
+				if (repeat && fRepeat == 2)
+					item.value = Detail::GlyphName(B_GLYPH_REPEAT_ONE);
+				break;
+		}
+		if (fMessages[part] == NULL)
+			item.actions = 0;
+	}
+
+	void _ActOnChoice(int32 index, bool close, accessible_action action)
+	{
+		Part part = _ChoicePart(index);
+		if (part != B_DISPLAY_SEEK) {
+			_Send(part, NULL);
+			return;
+		}
+		float fraction = (float)fPosition / fDuration;
+		fraction += action == B_ACCESSIBLE_ACTION_INCREMENT ? 0.05f : -0.05f;
+		_Seek(fmaxf(0.0f, fminf(1.0f, fraction)));
+	}
+#endif
+
 	void _Seek(float fraction)
 	{
 		fScrub = -1;
@@ -3451,8 +3688,21 @@ public:
 		SetViewColor(B_TRANSPARENT_COLOR);
 	}
 
+	virtual void AttachedToWindow()
+	{
+		BControl::AttachedToWindow();
+		Detail::AttachAccessible(this);
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		BControl::DetachedFromWindow();
+	}
+
 	virtual ~MetalSlider()
 	{
+		Detail::DetachAccessible(this);
 		delete fModification;
 	}
 
@@ -4664,6 +4914,7 @@ public:
 	bool Switch() const { return fSwitch; }
 
 	// A row whose action removes something: its title is red and centred.
+	bool IsDestructive() const { return fDestructive; }
 	void SetDestructive(bool destructive) { fDestructive = destructive; }
 
 	// A section header: a strip with small capitals, not a tappable row.
@@ -5191,6 +5442,9 @@ public:
 	}
 
 private:
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+	friend class Detail::RowAccessible;
+#endif
 	enum RowPart { kRowBody, kRowDelete, kRowSwipeAction, kRowDetailButton };
 
 	float _GroupInset() const
@@ -5411,10 +5665,10 @@ private:
 			InvalidateItem(fConfirm);
 	}
 
-	void _Send(const BMessage* source, int32 index)
+	status_t _Send(const BMessage* source, int32 index)
 	{
 		if (source == NULL)
-			return;
+			return B_BAD_VALUE;
 		BMessage message(*source);
 		message.AddInt32("index", index);
 		message.AddPointer("source", this);
@@ -5422,7 +5676,7 @@ private:
 			message.AddBool("checked", row->IsChecked());
 		BMessenger target = Messenger().IsValid() ? Messenger()
 			: BMessenger(Window());
-		target.SendMessage(&message);
+		return target.SendMessage(&message);
 	}
 
 	enum TouchMode { kTouchNone, kTouchIndex, kTouchGrip, kTouchSwipe };
@@ -5914,6 +6168,12 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 // The open and close messages go with "id" (int64) and "index".
 class CardGrid : public BView {
 public:
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		BView::DetachedFromWindow();
+	}
+
 	CardGrid(const char* name, BMessage* open, BMessage* close)
 		:
 		BView(name, B_WILL_DRAW | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE
@@ -5933,6 +6193,7 @@ public:
 
 	virtual ~CardGrid()
 	{
+		Detail::DetachAccessible(this);
 		RemoveCards();
 		delete fOpen;
 		delete fClose;
@@ -6038,6 +6299,9 @@ public:
 	virtual void AttachedToWindow()
 	{
 		BView::AttachedToWindow();
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+		Detail::AttachChoices(this, B_ACCESSIBLE_ROLE_LIST);
+#endif
 		_Relayout();
 	}
 
@@ -6180,6 +6444,30 @@ public:
 	}
 
 private:
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+	friend class Detail::ChoiceAccessible<CardGrid>;
+
+	int32 _ChoiceCount() const { return CountCards(); }
+
+	void _DescribeChoice(int32 index, Detail::AccessibleChoice& item)
+	{
+		item.frame = CardRect(index);
+		item.name = fCards[index].title;
+		item.role = B_ACCESSIBLE_ROLE_LIST_ITEM;
+		item.states = B_ACCESSIBLE_STATE_SELECTABLE;
+		if (fSelected == fCards[index].id)
+			item.states |= B_ACCESSIBLE_STATE_SELECTED;
+		item.actions = fOpen != NULL ? B_ACCESSIBLE_ACTION_PRESS : 0;
+		if (fClose != NULL)
+			item.close = _CloseRect(item.frame);
+	}
+
+	void _ActOnChoice(int32 index, bool close, accessible_action action)
+	{
+		_Send(close ? fClose : fOpen, index);
+	}
+#endif
+
 	struct Card {
 		int64 id;
 		BString title;
@@ -6453,6 +6741,20 @@ private:
 // with "id" (int64): select when a tab is tapped, close for its ✕.
 class TabBar : public BView {
 public:
+	virtual void AttachedToWindow()
+	{
+		BView::AttachedToWindow();
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+		Detail::AttachChoices(this, B_ACCESSIBLE_ROLE_TAB_LIST);
+#endif
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		BView::DetachedFromWindow();
+	}
+
 	TabBar(const char* name, BMessage* select, BMessage* close)
 		:
 		BView(name, B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE | B_FRAME_EVENTS),
@@ -6468,6 +6770,7 @@ public:
 
 	virtual ~TabBar()
 	{
+		Detail::DetachAccessible(this);
 		RemoveTabs();
 		delete fSelect;
 		delete fClose;
@@ -6614,6 +6917,31 @@ public:
 	}
 
 private:
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+	friend class Detail::ChoiceAccessible<TabBar>;
+
+	int32 _ChoiceCount() const { return (int32)fTabs.size(); }
+
+	void _DescribeChoice(int32 index, Detail::AccessibleChoice& item)
+	{
+		item.frame = TabRect(index);
+		item.name = fTabs[index].title;
+		item.role = B_ACCESSIBLE_ROLE_TAB;
+		item.states = B_ACCESSIBLE_STATE_SELECTABLE;
+		if (fSelected == fTabs[index].id) {
+			item.states |= B_ACCESSIBLE_STATE_SELECTED;
+			if (fClose != NULL)
+				item.close = _CloseRect(item.frame);
+		}
+		item.actions = fSelect != NULL ? B_ACCESSIBLE_ACTION_PRESS : 0;
+	}
+
+	void _ActOnChoice(int32 index, bool close, accessible_action action)
+	{
+		_Send(close ? fClose : fSelect, index);
+	}
+#endif
+
 	struct Tab {
 		int64 id;
 		BString title;
@@ -6956,6 +7284,22 @@ private:
 
 	class Sheet : public BView {
 	public:
+		virtual ~Sheet() { Detail::DetachAccessible(this); }
+
+		virtual void AttachedToWindow()
+		{
+			BView::AttachedToWindow();
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+			Detail::AttachChoices(this, B_ACCESSIBLE_ROLE_GROUP);
+#endif
+		}
+
+		virtual void DetachedFromWindow()
+		{
+			Detail::DetachAccessible(this);
+			BView::DetachedFromWindow();
+		}
+
 		Sheet(ActionSheet* owner, const char* title)
 			:
 			BView(BRect(0, 0, 10, 10), "action-sheet", B_FOLLOW_ALL,
@@ -7107,6 +7451,37 @@ private:
 		}
 
 	private:
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+		friend class Detail::ChoiceAccessible<Sheet>;
+
+		int32 _ChoiceCount() const { return (int32)fChoices.size() + (fPanel ? 0 : 1); }
+
+		void _DescribeChoice(int32 index, Detail::AccessibleChoice& item)
+		{
+			_Layout(Bounds().Width() + 1);
+			item.frame = fRects[index].OffsetByCopy(0, -fScroll);
+			if (index == (int32)fChoices.size()) {
+				item.name = fCancelLabel.IsEmpty() ? Detail::KitString("Cancel")
+					: fCancelLabel.String();
+				return;
+			}
+			const Choice& choice = fChoices[index];
+			item.name = choice.label.IsEmpty() ? Detail::GlyphName(choice.glyph)
+				: choice.label.String();
+			if (choice.checked >= 0) {
+				item.role = B_ACCESSIBLE_ROLE_CHECK_BOX;
+				item.states |= B_ACCESSIBLE_STATE_CHECKABLE;
+				if (choice.checked != 0)
+					item.states |= B_ACCESSIBLE_STATE_CHECKED;
+			}
+		}
+
+		void _ActOnChoice(int32 index, bool close, accessible_action action)
+		{
+			_Choose(index);
+		}
+#endif
+
 		void _Layout(float width)
 		{
 			float size = be_plain_font->Size();
@@ -7352,7 +7727,8 @@ public:
 			B_FLOATING_SUBSET_WINDOW_FEEL, B_AVOID_FOCUS | B_NOT_MOVABLE
 				| B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_NOT_MINIMIZABLE
 				| B_NOT_CLOSABLE),
-		fDuration(duration)
+		fDuration(duration),
+		fAnnouncement(text)
 	{
 		AddToSubset(owner);
 		float size = be_plain_font->Size();
@@ -7372,6 +7748,9 @@ public:
 	void Go()
 	{
 		Show();
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+		BAccessible::Announce(fAnnouncement.String());
+#endif
 		BMessage quit(B_QUIT_REQUESTED);
 		BMessageRunner::StartSending(BMessenger(this), &quit, fDuration, 1);
 	}
@@ -7425,6 +7804,7 @@ private:
 	};
 
 	bigtime_t fDuration;
+	BString fAnnouncement;
 };
 
 
@@ -12371,6 +12751,22 @@ NavigationPage::SetHidesBackButton(bool hides)
 // A tap selects a tab and sends the message with "index".
 class TabBarView : public BControl {
 public:
+	virtual ~TabBarView() { Detail::DetachAccessible(this); }
+
+	virtual void AttachedToWindow()
+	{
+		BControl::AttachedToWindow();
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+		Detail::AttachChoices(this, B_ACCESSIBLE_ROLE_TAB_LIST);
+#endif
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		Detail::DetachAccessible(this);
+		BControl::DetachedFromWindow();
+	}
+
 	TabBarView(const char* name, BMessage* message)
 		:
 		BControl(name, NULL, message, B_WILL_DRAW | B_NAVIGABLE
@@ -12578,6 +12974,31 @@ public:
 	}
 
 private:
+#ifdef B_MOBILE_KIT_ACCESSIBILITY
+	friend class Detail::ChoiceAccessible<TabBarView>;
+
+	int32 _ChoiceCount() const { return CountItems(); }
+
+	void _DescribeChoice(int32 index, Detail::AccessibleChoice& item)
+	{
+		const Item& tab = fItems[index];
+		item.name = tab.label.IsEmpty() ? Detail::GlyphName(tab.glyph) : tab.label.String();
+		item.value = tab.badge;
+		item.frame = _ItemRect(index);
+		item.role = B_ACCESSIBLE_ROLE_TAB;
+		item.states = B_ACCESSIBLE_STATE_SELECTABLE;
+		if (Selected() == index)
+			item.states |= B_ACCESSIBLE_STATE_SELECTED;
+		if (!IsEnabled() || !tab.enabled)
+			item.states |= B_ACCESSIBLE_STATE_DISABLED;
+	}
+
+	void _ActOnChoice(int32 index, bool close, accessible_action action)
+	{
+		_Choose(index);
+	}
+#endif
+
 	struct Item {
 		BString label;
 		Glyph glyph = B_GLYPH_NONE;
@@ -15387,6 +15808,161 @@ namespace Detail {
 
 #ifdef B_MOBILE_KIT_ACCESSIBILITY
 
+// The root represents the host view. Its children and their optional close
+// buttons retain their IDs while their positions are queried repeatedly.
+template<class View>
+class ChoiceAccessible : public BAccessible {
+public:
+	ChoiceAccessible(View* view, accessible_role role)
+		:
+		fView(view), fParent(NULL), fRole(role), fIndex(-1), fClose(false)
+	{
+	}
+
+	virtual ~ChoiceAccessible()
+	{
+		for (size_t i = 0; i < fChildren.size(); i++)
+			delete fChildren[i];
+	}
+
+	virtual accessible_role Role() const
+	{
+		if (fParent == NULL || fClose)
+			return fRole;
+		return _Item().role;
+	}
+
+	virtual BString Name() const
+	{
+		if (fParent == NULL)
+			return fView->Name();
+		BString name = _Item().name;
+		if (!fClose)
+			return name;
+		BString label;
+		label.SetToFormat(KitString("Close %s"), name.String());
+		return label;
+	}
+
+	virtual BString Value() const
+	{
+		return fParent != NULL && !fClose ? _Item().value : BString();
+	}
+
+	virtual BRect Frame() const
+	{
+		if (fParent == NULL)
+			return fView->ConvertToScreen(fView->Bounds());
+		AccessibleChoice item = _Item();
+		return fView->ConvertToScreen(fClose ? item.close : item.frame);
+	}
+
+	virtual uint64 States() const
+	{
+		uint64 states = fView->IsHidden() ? B_ACCESSIBLE_STATE_INVISIBLE : 0;
+		if (fParent == NULL)
+			return states;
+		AccessibleChoice item = _Item();
+		states |= fClose ? (item.states & B_ACCESSIBLE_STATE_DISABLED) : item.states;
+		if (!(fClose ? item.close : item.frame).Intersects(fView->Bounds()))
+			states |= B_ACCESSIBLE_STATE_OFFSCREEN;
+		return states;
+	}
+
+	virtual bool GetRange(double& value, double& minimum, double& maximum) const
+	{
+		if (fParent == NULL || fClose)
+			return false;
+		AccessibleChoice item = _Item();
+		if (item.maximum <= 0)
+			return false;
+		value = item.current;
+		minimum = 0;
+		maximum = item.maximum;
+		return true;
+	}
+
+	virtual BAccessible* Parent() const { return fParent; }
+
+	virtual int32 CountChildren() const
+	{
+		if (fParent == NULL)
+			return fView->_ChoiceCount();
+		return !fClose && _Item().close.IsValid() ? 1 : 0;
+	}
+
+	virtual BAccessible* ChildAt(int32 index) const
+	{
+		if (index < 0 || index >= CountChildren())
+			return NULL;
+		while ((int32)fChildren.size() <= index) {
+			bool close = fParent != NULL;
+			int32 item = close ? fIndex : (int32)fChildren.size();
+			fChildren.push_back(new ChoiceAccessible(fView, this, item, close));
+		}
+		return fChildren[index];
+	}
+
+	virtual uint32 Actions() const
+	{
+		if (fParent == NULL || fIndex >= fView->_ChoiceCount())
+			return 0;
+		AccessibleChoice item = _Item();
+		if ((item.states & B_ACCESSIBLE_STATE_DISABLED) != 0)
+			return 0;
+		if (fClose)
+			return item.close.IsValid() ? B_ACCESSIBLE_ACTION_PRESS : 0;
+		return item.actions;
+	}
+
+	virtual status_t PerformAction(accessible_action action)
+	{
+		if (action == 0 || (action & (action - 1)) != 0 || (Actions() & action) == 0)
+			return B_NOT_ALLOWED;
+		fView->_ActOnChoice(fIndex, fClose, action);
+		return B_OK;
+	}
+
+	virtual void AddProperties(BMessage& node) const
+	{
+		if (fParent != NULL && !fClose) {
+			node.AddInt32("index", fIndex);
+			node.AddInt32("count", fView->_ChoiceCount());
+		}
+	}
+
+private:
+	ChoiceAccessible(View* view, const ChoiceAccessible* parent, int32 index, bool close)
+		:
+		fView(view), fParent(const_cast<ChoiceAccessible*>(parent)),
+		fRole(B_ACCESSIBLE_ROLE_BUTTON), fIndex(index), fClose(close)
+	{
+	}
+
+	AccessibleChoice _Item() const
+	{
+		AccessibleChoice item;
+		if (fIndex >= 0 && fIndex < fView->_ChoiceCount())
+			fView->_DescribeChoice(fIndex, item);
+		return item;
+	}
+
+	View* fView;
+	ChoiceAccessible* fParent;
+	accessible_role fRole;
+	int32 fIndex;
+	bool fClose;
+	mutable std::vector<ChoiceAccessible*> fChildren;
+};
+
+template<class View>
+inline void
+AttachChoices(View* view, accessible_role role)
+{
+	AttachNode(view, new ChoiceAccessible<View>(view, role));
+}
+
+
 // The nodes the kit made, by view; the windows' threads share it.
 inline std::vector<std::pair<BView*, BAccessible*> >&
 AccessibleNodes()
@@ -15418,6 +15994,7 @@ public:
 		if (dynamic_cast<Switch*>(fView) != NULL)
 			return B_ACCESSIBLE_ROLE_TOGGLE_BUTTON;
 		if (dynamic_cast<TouchSlider*>(fView) != NULL
+			|| dynamic_cast<MetalSlider*>(fView) != NULL
 			|| dynamic_cast<PageControl*>(fView) != NULL)
 			return B_ACCESSIBLE_ROLE_SLIDER;
 		if (dynamic_cast<Stepper*>(fView) != NULL)
@@ -15436,6 +16013,11 @@ public:
 		if (control != NULL && control->Label() != NULL
 			&& control->Label()[0] != '\0')
 			return control->Label();
+		if (MetalButton* button = dynamic_cast<MetalButton*>(fView)) {
+			const char* glyph = GlyphName(button->GetGlyph());
+			if (glyph[0] != '\0')
+				return glyph;
+		}
 		return fView->Name();
 	}
 
@@ -15444,6 +16026,8 @@ public:
 		BString value;
 		if (Switch* toggle = dynamic_cast<Switch*>(fView))
 			value = KitString(toggle->IsOn() ? "On" : "Off");
+		else if (MetalSlider* slider = dynamic_cast<MetalSlider*>(fView))
+			value.SetToFormat("%d%%", (int)roundf(slider->Value() / 10.0f));
 		else if (PageControl* pages = dynamic_cast<PageControl*>(fView)) {
 			value.SetToFormat(KitString("Page %d of %d"),
 				(int)pages->Value() + 1, (int)pages->PageCount());
@@ -15463,6 +16047,12 @@ public:
 		double& maximum) const
 	{
 		int32 low, high;
+		if (MetalSlider* slider = dynamic_cast<MetalSlider*>(fView)) {
+			value = slider->Value();
+			minimum = 0;
+			maximum = 1000;
+			return true;
+		}
 		if (TouchSlider* slider = dynamic_cast<TouchSlider*>(fView)) {
 			slider->GetLimits(&low, &high);
 			value = slider->Value();
@@ -15587,11 +16177,41 @@ public:
 	virtual uint32 Actions() const;
 	virtual status_t PerformAction(accessible_action action);
 
+	virtual int32 CountChildren() const;
+	virtual BAccessible* ChildAt(int32 index) const;
+	virtual ~RowAccessible()
+	{
+		delete fEdit;
+		delete fDelete;
+	}
+
 	virtual void AddProperties(BMessage& node) const;
 
 	int32 Index() const { return fIndex; }
 
 private:
+	class EditButton : public BAccessible {
+	public:
+		EditButton(RowAccessible* row, bool confirm)
+			: fRow(row), fConfirm(confirm) {}
+
+		virtual accessible_role Role() const { return B_ACCESSIBLE_ROLE_BUTTON; }
+		virtual BString Name() const;
+		virtual BRect Frame() const;
+		virtual BAccessible* Parent() const { return fRow; }
+		virtual uint32 Actions() const;
+		virtual status_t PerformAction(accessible_action action);
+
+	private:
+		RowAccessible* fRow;
+		bool fConfirm;
+	};
+
+	bool _HasEditButton() const;
+	bool _Confirming() const;
+	status_t _Edit(bool confirm);
+	mutable EditButton* fEdit = NULL;
+	mutable EditButton* fDelete = NULL;
 	TableRow* _Row() const;
 
 	TableAccessible* fTable;
@@ -15658,6 +16278,102 @@ inline TableRow*
 RowAccessible::_Row() const
 {
 	return fTable->Table()->RowAt(fIndex);
+}
+
+
+inline bool
+RowAccessible::_HasEditButton() const
+{
+	TableRow* row = _Row();
+	TableView* view = fTable->Table();
+	return row != NULL && view->IsEditing() && !view->IsMultipleSelectionEditing()
+		&& (row->DeleteMessage() != NULL || row->InsertMessage() != NULL);
+}
+
+
+inline bool
+RowAccessible::_Confirming() const
+{
+	TableRow* row = _Row();
+	return row != NULL && row->DeleteMessage() != NULL
+		&& fTable->Table()->ConfirmingRow() == fIndex;
+}
+
+
+inline int32
+RowAccessible::CountChildren() const
+{
+	return (_HasEditButton() ? 1 : 0) + (_Confirming() ? 1 : 0);
+}
+
+
+inline BAccessible*
+RowAccessible::ChildAt(int32 index) const
+{
+	if (index < 0 || index >= CountChildren())
+		return NULL;
+	bool confirm = index == 1 || !_HasEditButton();
+	EditButton*& button = confirm ? fDelete : fEdit;
+	if (button == NULL)
+		button = new EditButton(const_cast<RowAccessible*>(this), confirm);
+	return button;
+}
+
+
+inline BString
+RowAccessible::EditButton::Name() const
+{
+	TableRow* row = fRow->_Row();
+	if (row == NULL)
+		return BString();
+	if (fConfirm)
+		return row->DeleteLabel();
+	if (row->InsertMessage() != NULL)
+		return KitString("Add");
+	return fRow->_Confirming() ? KitString("Cancel") : KitString("Show delete button");
+}
+
+
+inline BRect
+RowAccessible::EditButton::Frame() const
+{
+	TableView* table = fRow->fTable->Table();
+	BRect frame = table->ItemFrame(fRow->fIndex);
+	return table->ConvertToScreen(fConfirm ? table->DeleteButtonRect(frame)
+		: table->MinusRect(frame));
+}
+
+
+inline uint32
+RowAccessible::EditButton::Actions() const
+{
+	return (fConfirm ? fRow->_Confirming() : fRow->_HasEditButton())
+		? B_ACCESSIBLE_ACTION_PRESS : 0;
+}
+
+
+inline status_t
+RowAccessible::EditButton::PerformAction(accessible_action action)
+{
+	if (action != B_ACCESSIBLE_ACTION_PRESS || Actions() == 0)
+		return B_NOT_ALLOWED;
+	return fRow->_Edit(fConfirm);
+}
+
+
+inline status_t
+RowAccessible::_Edit(bool confirm)
+{
+	TableView* table = fTable->Table();
+	TableRow* row = _Row();
+	if (confirm) {
+		table->_SetConfirm(-1);
+		return table->_Send(row->DeleteMessage(), fIndex);
+	} else if (row->InsertMessage() != NULL)
+		return table->_Send(row->InsertMessage(), fIndex);
+	else
+		table->_SetConfirm(_Confirming() ? -1 : fIndex);
+	return B_OK;
 }
 
 
@@ -15771,12 +16487,11 @@ RowAccessible::PerformAction(accessible_action action)
 	}
 	if (action != B_ACCESSIBLE_ACTION_PRESS || row->Message() == NULL)
 		return B_NOT_SUPPORTED;
-	BMessage message(*row->Message());
-	message.AddInt32("index", fIndex);
-	message.AddPointer("source", table);
-	BMessenger target = table->Messenger().IsValid() ? table->Messenger()
-		: BMessenger(table->Window());
-	return target.SendMessage(&message);
+	if (table->IsEditing() && table->IsMultipleSelectionEditing()) {
+		row->SetChecked(!row->IsChecked());
+		table->InvalidateItem(fIndex);
+	}
+	return table->_Send(row->Message(), fIndex);
 }
 
 
@@ -15785,6 +16500,9 @@ RowAccessible::AddProperties(BMessage& node) const
 {
 	node.AddInt32("index", fIndex);
 	node.AddInt32("count", fTable->Table()->CountItems());
+	TableRow* row = _Row();
+	if (row != NULL && row->IsDestructive())
+		node.AddBool("destructive", true);
 }
 
 
@@ -15796,6 +16514,13 @@ AttachAccessible(BView* view)
 		node = new TableAccessible(table);
 	else
 		node = new ControlAccessible(view);
+	AttachNode(view, node);
+}
+
+
+inline void
+AttachNode(BView* view, BAccessible* node)
+{
 	BAutolock locker(AccessibleNodesLock());
 	if (BAccessible::Attach(view, node) != B_OK) {
 		delete node;

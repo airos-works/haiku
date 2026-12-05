@@ -1142,7 +1142,14 @@ describe_object(BAccessible* object, BMessage& node, int32 depth)
 	} else if (host != NULL)
 		parent = parent_id_of_view(host);
 
-	add_common(node, id, parent, object->Role(), object->Name(),
+	BString name = object->Name();
+	if (host != NULL && object->Parent() == NULL) {
+		BAutolock locker(sRegistryLock);
+		StringMap::const_iterator found = sNames.find(host);
+		if (found != sNames.end())
+			name = found->second;
+	}
+	add_common(node, id, parent, object->Role(), name,
 		object->States(), object->Frame(), object->Actions());
 
 	BString description = object->Description();
