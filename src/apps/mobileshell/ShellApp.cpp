@@ -32,6 +32,7 @@
 #include <MobileLauncherSettings.h>
 
 #include <Application.h>
+#include <Input.h>
 #include <MessageRunner.h>
 #include <Roster.h>
 #include <Screen.h>
@@ -126,6 +127,9 @@ private:
 			int32				fPolls;
 			bool				fKeyboardShown;
 			BMessenger			fFolderEditor;
+			bigtime_t			fPendingPress = -1;
+			BMessenger			fHoldWindow;
+			BMessenger			fHoldView;
 			mobile_hold_area	fHoldArea;	// as the touch filter has it
 
 			// where the applications asked for a finger to be a mouse
@@ -323,6 +327,13 @@ ShellApp::MessageReceived(BMessage* message)
 		return;
 	}
 
+	if (message->what == kMsgTouchBegan || message->what == kMsgAppHold) {
+		port_info info;
+		if (get_port_info(find_port(MOBILE_TOUCH_PORT), &info) != B_OK
+			|| info.team != message->ReturnAddress().Team())
+			return;
+	}
+
 	switch (message->what) {
 		case 'mVpr':
 		{
@@ -438,6 +449,16 @@ ShellApp::MessageReceived(BMessage* message)
 			BPoint where;
 			if (message->FindPoint("where", &where) != B_OK)
 				break;
+			fPendingPress = message->GetInt64("press", -1);
+			fHoldView = BMessenger();
+			const TrackedWindow* front = fTracker.Front();
+			if (front != NULL && fPendingPress >= 0) {
+				fHoldWindow = front->messenger;
+				BMessage query('mVhq');
+				query.AddPoint("where", where);
+				query.AddInt64("press", fPendingPress);
+				fHoldWindow.SendMessage(&query, this, 0);
+			}
 			if (fKeyboardShown && fKeyboard->Lock()) {
 				fKeyboardView->EndComposition();
 				fKeyboard->Unlock();
@@ -451,6 +472,34 @@ ShellApp::MessageReceived(BMessage* message)
 			}
 			break;
 		}
+
+		case 'mVhc':
+		{
+			BMessenger view;
+			const TrackedWindow* front = fTracker.Front();
+			if (front == NULL || front->messenger != fHoldWindow
+				|| message->GetInt64("press", -1) != fPendingPress
+				|| message->ReturnAddress().Team() != front->team
+				|| message->FindMessenger("view", &view) != B_OK
+				|| view.Team() != front->team)
+				break;
+			port_id port = find_port(MOBILE_TOUCH_PORT);
+			if (port >= 0 && write_port_etc(port, kMobileClaimHold,
+					&fPendingPress, sizeof(fPendingPress), B_RELATIVE_TIMEOUT,
+					0) == B_OK)
+				fHoldView = view;
+			break;
+		}
+
+		case kMsgAppHold:
+			if (message->GetInt64("press", -1) == fPendingPress
+				&& fHoldView.IsValid()) {
+				BMessage event(*message);
+				fHoldView.SendMessage(&event, (BHandler*)NULL, 0);
+				if (message->GetInt32("phase", 0) == B_WHEEL_PHASE_ENDED)
+					fHoldView = BMessenger();
+			}
+			break;
 
 		case kMsgTouchSelected:
 		{

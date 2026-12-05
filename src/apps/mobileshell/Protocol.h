@@ -60,6 +60,7 @@ enum {
 									// secondary button there (from whoever
 									// set the area)
 	kMobileWake			= 'mwak',	// no data; the filter to its own timer
+	kMobileClaimHold	= 'mhcl',	// bigtime_t: pending press, from the area owner
 	kMobileDirectAreas	= 'mdir'	// a mobile_direct_areas (from whoever
 									// set the area; a new area owner
 									// starts with none)
@@ -73,6 +74,7 @@ enum {
 
 // from the touch filter to the application that set the area
 enum {
+	kMsgAppHold			= 'mVhp',	// claimed hold: press, phase, screen point
 	kMsgEdgeBack		= 'mEBk',
 	kMsgTouchBegan		= 'tchB',	// "where": BPoint, a finger came down
 	kMsgTouchSelected	= 'tchS'	// "where": BPoint, where the finger

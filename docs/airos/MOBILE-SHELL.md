@@ -189,8 +189,10 @@ where the previous touch had ended.
   release of the primary button over what was pressed. Lift after dragging
   off it, or long-press beside it. (The phone way, a menu for the link,
   needs Summit to know about touch.)
-- A long press on an item of a list (BListView and the like) is a double
-  click: it opens the item.
+- A long press on a list item opens it by double click unless the view
+  registers a Mobile Kit long-press recognizer. In a prepared window the
+  shell asks the view under the finger and its parents whether they handle
+  the hold. The closest recognizer receives the hold through release.
 - Selections have no handles to drag afterwards; long-press and drag again.
 - The keyboard follows text fields of native applications. Terminal does not
   announce its text view and is known by name; web pages in a browser do not

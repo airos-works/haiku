@@ -154,6 +154,16 @@ public:
 	}
 };
 
+// The shell asks once at the start of a touch. Only a view interested in a
+// long press claims it; all other views retain the shell's selection gesture.
+class HoldQueryFilter : public BMessageFilter {
+public:
+	HoldQueryFilter()
+		: BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'mVhq') {}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target);
+};
+
 // Notes the window's presentation for IsMobileView() (defined below).
 inline void SetPresentation(BWindow* window, bool mobile);
 // Routes the shell's keyboard questions to the focused view (below).
@@ -183,6 +193,7 @@ PrepareWindow(BWindow* window, ChangeView change, bool filePanel = false)
 		if (!known) {
 			window->AddCommonFilter(new Detail::PreparedFilter);
 			window->AddCommonFilter(new Detail::GestureBackFilter);
+			window->AddCommonFilter(new Detail::HoldQueryFilter);
 		}
 		Detail::SetPresentation(window, false);
 		Detail::InstallKeyboardRoute(window);
@@ -5923,6 +5934,15 @@ public:
 		_Relayout();
 	}
 
+	int32 IndexAt(BPoint where) const
+	{
+		for (size_t i = 0; i < fCards.size(); i++) {
+			if (CardRect(i).Contains(where))
+				return i;
+		}
+		return -1;
+	}
+
 	int32 CountCards() const { return (int32)fCards.size(); }
 
 	// The card drawn with a ring around it (the page on show).
@@ -6014,7 +6034,7 @@ public:
 	virtual void MouseDown(BPoint where)
 	{
 		MakeFocus(true);
-		fDown = _CardAt(where);
+		fDown = IndexAt(where);
 		fDownOnClose = fDown >= 0
 			&& _CloseRect(CardRect(fDown)).InsetByCopy(-6, -6).Contains(where);
 		if (fDown >= 0) {
@@ -6025,7 +6045,7 @@ public:
 
 	virtual void MouseMoved(BPoint where, uint32 transit, const BMessage* drag)
 	{
-		if (fDown >= 0 && _CardAt(where) != fDown) {
+		if (fDown >= 0 && IndexAt(where) != fDown) {
 			Invalidate(CardRect(fDown).InsetByCopy(-8, -8));
 			fDown = -1;
 		}
@@ -6038,7 +6058,7 @@ public:
 		if (index < 0)
 			return;
 		Invalidate(CardRect(index).InsetByCopy(-8, -8));
-		if (_CardAt(where) != index)
+		if (IndexAt(where) != index)
 			return;
 		bool onClose = _CloseRect(CardRect(index)).InsetByCopy(-6, -6)
 			.Contains(where);
@@ -6060,7 +6080,7 @@ public:
 				BPoint where;
 				uint32 buttons;
 				GetMouse(&where, &buttons, false);
-				fSwiping = _CardAt(where);
+				fSwiping = IndexAt(where);
 				fSwipe = 0;
 			}
 			if (fSwiping < 0) {
@@ -6189,15 +6209,6 @@ private:
 				ScrollTo(0, limit);
 		}
 		Invalidate();
-	}
-
-	int32 _CardAt(BPoint where) const
-	{
-		for (size_t i = 0; i < fCards.size(); i++) {
-			if (CardRect(i).Contains(where))
-				return i;
-		}
-		return -1;
 	}
 
 	BRect _CloseRect(BRect card) const
@@ -6508,6 +6519,15 @@ public:
 			_DrawTab(selected, TabRect(selected), true);
 	}
 
+	int32 IndexAt(BPoint where) const
+	{
+		for (size_t i = 0; i < fTabs.size(); i++) {
+			if (TabRect(i).Contains(where))
+				return i;
+		}
+		return -1;
+	}
+
 	BRect TabRect(int32 index) const
 	{
 		float width = _TabWidth();
@@ -6518,7 +6538,7 @@ public:
 
 	virtual void MouseDown(BPoint where)
 	{
-		fDown = _TabAt(where);
+		fDown = IndexAt(where);
 		fDownOnClose = fDown >= 0 && fTabs[fDown].id == fSelected
 			&& _CloseRect(TabRect(fDown)).InsetByCopy(-6, -6).Contains(where);
 		if (fDown >= 0)
@@ -6529,7 +6549,7 @@ public:
 	{
 		int32 index = fDown;
 		fDown = -1;
-		if (index < 0 || _TabAt(where) != index)
+		if (index < 0 || IndexAt(where) != index)
 			return;
 		bool onClose = fDownOnClose && _CloseRect(TabRect(index))
 			.InsetByCopy(-6, -6).Contains(where);
@@ -6576,15 +6596,6 @@ private:
 			return width;
 		float each = floorf(width / fTabs.size());
 		return fmaxf(TargetSize() * 3.4f, fminf(each, TargetSize() * 6.5f));
-	}
-
-	int32 _TabAt(BPoint where) const
-	{
-		for (size_t i = 0; i < fTabs.size(); i++) {
-			if (TabRect(i).Contains(where))
-				return i;
-		}
-		return -1;
 	}
 
 	BRect _CloseRect(BRect tab) const
@@ -14941,11 +14952,13 @@ const uint32 B_MOBILE_GESTURE = 'mVgs';
 //		| B_GESTURE_LONG_PRESS | B_GESTURE_SWIPE));
 class GestureFilter : public BMessageFilter {
 public:
-	explicit GestureFilter(uint32 gestures, BMessenger target = BMessenger())
+	explicit GestureFilter(uint32 gestures, BMessenger target = BMessenger(),
+		const BMessage* message = NULL)
 		:
 		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE),
 		fGestures(gestures),
-		fTarget(target)
+		fTarget(target),
+		fMessage(message != NULL ? *message : BMessage(B_MOBILE_GESTURE))
 	{
 	}
 
@@ -14964,6 +14977,24 @@ public:
 		if (view == NULL)
 			view = fView;
 		switch (message->what) {
+			case 'mVhp':
+			{
+				if ((fGestures & B_GESTURE_LONG_PRESS) == 0 || view == NULL)
+					return B_DISPATCH_MESSAGE;
+				fView = view;
+				BPoint where;
+				if (message->FindPoint("where", &where) != B_OK)
+					return B_SKIP_MESSAGE;
+				view->ConvertFromScreen(&where);
+				GestureState state = B_GESTURE_CHANGED;
+				int32 phase = message->GetInt32("phase", 0);
+				if (phase == Detail::kWheelPhaseBegan)
+					state = B_GESTURE_BEGAN;
+				else if (phase == Detail::kWheelPhaseEnded)
+					state = B_GESTURE_ENDED;
+				_Send(B_GESTURE_LONG_PRESS, state, where);
+				return B_SKIP_MESSAGE;
+			}
 			case B_MOUSE_DOWN:
 				return _Down(message, view);
 			case B_MOUSE_MOVED:
@@ -15188,13 +15219,30 @@ private:
 	void _Send(GestureType gesture, GestureState state, BPoint where,
 		BMessage* extra = NULL)
 	{
-		BMessage message(extra != NULL ? *extra : BMessage());
-		delete extra;
-		message.what = B_MOBILE_GESTURE;
-		message.AddInt32("gesture", gesture);
-		message.AddInt32("state", state);
-		message.AddPoint("where", where);
-		message.AddInt64("when", system_time());
+		BMessage message(fMessage);
+		if (extra != NULL) {
+			message.Append(*extra);
+			delete extra;
+		}
+		if (gesture == B_GESTURE_LONG_PRESS) {
+			if (state == B_GESTURE_BEGAN) {
+				if (TableView* table = dynamic_cast<TableView*>(fView))
+					fHeldIndex = table->IndexOf(where);
+				else if (CardGrid* cards = dynamic_cast<CardGrid*>(fView))
+					fHeldIndex = cards->IndexAt(where);
+				else if (GridView* grid = dynamic_cast<GridView*>(fView))
+					fHeldIndex = grid->IndexAt(where);
+				else if (TabBar* tabs = dynamic_cast<TabBar*>(fView))
+					fHeldIndex = tabs->IndexAt(where);
+				else
+					fHeldIndex = -1;
+			}
+			message.SetInt32("index", fHeldIndex);
+		}
+		message.SetInt32("gesture", gesture);
+		message.SetInt32("state", state);
+		message.SetPoint("where", where);
+		message.SetInt64("when", system_time());
 		if (fTarget.IsValid())
 			fTarget.SendMessage(&message);
 		else if (fView != NULL)
@@ -15205,6 +15253,8 @@ private:
 
 	uint32 fGestures;
 	BMessenger fTarget;
+	BMessage fMessage;
+	int32 fHeldIndex = -1;
 	BView* fView = NULL;
 	bool fDown = false;
 	bool fMoved = false;
@@ -15222,6 +15272,42 @@ private:
 	float fPinchDistance = 0;
 	float fPinchAngle = 0;
 };
+
+
+inline filter_result
+Detail::HoldQueryFilter::Filter(BMessage* message, BHandler** target)
+{
+	BWindow* window = dynamic_cast<BWindow*>(Looper());
+	BPoint where;
+	if (window == NULL || message->FindPoint("where", &where) != B_OK)
+		return B_SKIP_MESSAGE;
+	for (BView* view = window->FindView(window->ConvertFromScreen(where));
+			view != NULL; view = view->Parent()) {
+		BList* filters = view->FilterList();
+		for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+			GestureFilter* filter = dynamic_cast<GestureFilter*>(
+				(BMessageFilter*)filters->ItemAt(i));
+			if (filter == NULL
+				|| (filter->Gestures() & B_GESTURE_LONG_PRESS) == 0)
+				continue;
+			BMessage claim('mVhc');
+			claim.AddInt64("press", message->GetInt64("press", -1));
+			claim.AddMessenger("view", BMessenger(view));
+			message->SendReply(&claim);
+			return B_SKIP_MESSAGE;
+		}
+	}
+	return B_SKIP_MESSAGE;
+}
+
+
+// Attach a recognizer that sends a copy of an application's message.
+inline void
+AddGesture(BView* view, uint32 gestures, const BMessage& message,
+	BMessenger target = BMessenger())
+{
+	view->AddFilter(new GestureFilter(gestures, target, &message));
+}
 
 
 // Two-finger touches, from a touch screen driver that reports them to the

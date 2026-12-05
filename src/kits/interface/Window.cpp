@@ -4155,7 +4155,7 @@ BWindow::_FindView(BView* view, BPoint point) const
 		else {
 			BView* child = view->fFirstChild;
 			while (child != NULL) {
-				BPoint childPoint = point - child->Frame().LeftTop();
+				BPoint childPoint = child->ConvertFromParent(point);
 				BView* subView  = _FindView(child, childPoint);
 				if (subView != NULL)
 					return subView;

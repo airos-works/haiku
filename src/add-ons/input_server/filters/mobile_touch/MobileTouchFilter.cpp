@@ -116,6 +116,7 @@ private:
 				kGliding,		// it has lifted, the page glides on
 				kMenuPressed,	// a long press clicked the secondary
 								// button; the rest of the touch goes
+				kAppHolding,	// the application owns this hold
 				kSelecting,		// a long press selects; the rest of the
 								// touch drags as it is
 				kDirect			// in a direct rectangle: the touch goes
@@ -131,6 +132,7 @@ private:
 			void				_Tick();
 			void				_Enqueue(BMessage* message);
 			void				_Tell(BMessage& message);
+			void				_AppHold(int32 phase, BPoint where);
 
 			void				_StartScrolling(BPoint where, BList* outList);
 			void				_Scroll(BPoint where, BList* outList);
@@ -159,6 +161,7 @@ private:
 			BMessage*			fHeld;
 			BPoint				fOrigin;
 			bigtime_t			fDownTime;
+			bool				fHoldClaimed;
 			// it stopped a glide, and clicks nothing
 			bool				fStopper;
 
@@ -193,6 +196,7 @@ MobileTouchFilter::MobileTouchFilter()
 	fState(kIdle),
 	fHeld(NULL),
 	fDownTime(0),
+	fHoldClaimed(false),
 	fStopper(false),
 	fRelease(NULL),
 	fReleaseAt(0),
@@ -287,16 +291,16 @@ MobileTouchFilter::Filter(BMessage* message, BList* outList)
 				fRelease = NULL;
 			}
 
-			if ((fFlags & kTouchSelect) != 0) {
-				BMessage began(kMsgTouchBegan);
-				began.AddPoint("where", where);
-				_Tell(began);
-			}
+			fDownTime = system_time();
+			fHoldClaimed = false;
+			BMessage began(kMsgTouchBegan);
+			began.AddInt64("press", fDownTime);
+			began.AddPoint("where", where);
+			_Tell(began);
 
 			if (_Direct(where)) {
 				// a mouse: the press goes now
 				fOrigin = where;
-				fDownTime = system_time();
 				fState = kDirect;
 				if (!outList->IsEmpty())
 					outList->AddItem(new BMessage(*message));
@@ -305,7 +309,6 @@ MobileTouchFilter::Filter(BMessage* message, BList* outList)
 
 			fHeld = new BMessage(*message);
 			fOrigin = where;
-			fDownTime = system_time();
 			fStopper = stopped;
 			fState = kPending;
 			_Wake();
@@ -315,6 +318,10 @@ MobileTouchFilter::Filter(BMessage* message, BList* outList)
 
 		case B_MOUSE_MOVED:
 			switch (fState) {
+				case kAppHolding:
+					_AppHold(B_WHEEL_PHASE_CHANGED, where);
+					return B_SKIP_MESSAGE;
+
 				case kEdgeSwipe:
 				case kMenuPressed:
 					return B_SKIP_MESSAGE;
@@ -359,6 +366,11 @@ MobileTouchFilter::Filter(BMessage* message, BList* outList)
 
 		case B_MOUSE_UP:
 			switch (fState) {
+				case kAppHolding:
+					_AppHold(B_WHEEL_PHASE_ENDED, where);
+					fState = kIdle;
+					return B_SKIP_MESSAGE;
+
 				case kEdgeSwipe:
 				{
 					float inward = fOrigin.x <= fArea.left + 18
@@ -573,6 +585,17 @@ MobileTouchFilter::_ReadPort(const port_message_info& info)
 			break;
 		}
 
+		case kMobileClaimHold:
+		{
+			bigtime_t press;
+			if (size == sizeof(press) && info.sender_team == fOwner
+				&& fState == kPending) {
+				memcpy(&press, buffer, sizeof(press));
+				fHoldClaimed = press == fDownTime;
+			}
+			break;
+		}
+
 		case kMobileDirectAreas:
 		{
 			mobile_direct_areas areas;
@@ -631,7 +654,11 @@ MobileTouchFilter::_Tick()
 		BMessage* down = fHeld;
 		fHeld = NULL;
 		down->AddBool(kLateField, true);
-		if ((fFlags & kTouchSelect) != 0) {
+		if (fHoldClaimed) {
+			delete down;
+			fState = kAppHolding;
+			_AppHold(B_WHEEL_PHASE_BEGAN, fOrigin);
+		} else if ((fFlags & kTouchSelect) != 0) {
 			// A double click selects the word, and held down, dragging
 			// selects word by word. It comes on its own, counted (app_server
 			// would count it a first click): a first click would follow a
@@ -690,6 +717,17 @@ MobileTouchFilter::_Tell(BMessage& message)
 {
 	if (fOwnerMessenger.IsValid())
 		fOwnerMessenger.SendMessage(&message, (BHandler*)NULL, 0);
+}
+
+
+void
+MobileTouchFilter::_AppHold(int32 phase, BPoint where)
+{
+	BMessage event(kMsgAppHold);
+	event.AddInt64("press", fDownTime);
+	event.AddInt32("phase", phase);
+	event.AddPoint("where", where);
+	_Tell(event);
 }
 
 
