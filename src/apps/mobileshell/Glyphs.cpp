@@ -60,6 +60,13 @@ draw_glyph(BView* view, Glyph glyph, BRect frame, rgb_color color, float level)
 	view->SetDrawingMode(B_OP_OVER);
 
 	switch (glyph) {
+		case kGlyphRotationLock:
+			view->StrokeArc(pen.R(0.06f, 0.06f, 0.92f, 0.92f), 30, 285);
+			pen.Line(0.9f, 0.17f, 0.9f, 0.35f);
+			pen.Line(0.9f, 0.35f, 0.71f, 0.35f);
+			view->StrokeRoundRect(pen.R(0.36f, 0.30f, 0.63f, 0.61f), 2, 2);
+			view->FillRect(pen.R(0.30f, 0.48f, 0.68f, 0.73f));
+			break;
 		case kGlyphWifi:
 		case kGlyphWifiOff:
 		{

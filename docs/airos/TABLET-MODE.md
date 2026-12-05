@@ -74,13 +74,11 @@ a machine without `/dev/sensor/hinge/0`) follows the hinge and does what the
 Mobile preferences specify for the tablet view. Screen preferences control rotation on machines with a hinge sensor.
 
 - **Keep the screen upright in tent and tablet modes** (on by default).
-  Folded into a tent, the panel is upside down; a tablet is upside down
-  when it is held with the hinge at the top. In the stand, tent and tablet
-  modes the accelerometer behind the screen says which way up the screen
-  is, a few times a second (the screen's top must point at least 55% of the
-  way up or down, and further than to the side, twice in a row). While it
-  cannot tell, because the machine lies flat, a tent or a tablet is turned
-  and a stand is not. As a laptop the picture is always the right way.
+  The display accelerometer measures which edge is up. Two consecutive
+  readings above 0.55 g on the dominant display axis select 0, 90, 180 or
+  270 degrees. A flat or diagonal reading keeps the last orientation.
+  Folding without a clear reading uses the hinge posture as a fallback.
+  Returning to laptop mode restores the normal display orientation.
 - **Keep the desktop** (the default) leaves the desktop as it is, but
   for the touch screen: while the machine is folded, a finger that moves
   scrolls what is under it and a long press is the secondary click, as in
@@ -95,23 +93,23 @@ The settings are kept in `~/config/settings/tablet_mode`:
 
 ```
 upright_rotation true
+locked_rotation -1      # unlocked, or 0, 90, 180, 270
 tablet_view desktop     # or mobile
 ```
 
 ### How the picture is turned
 
-The display engine turns it as it scans the frame buffer out: nothing is
-drawn again, no window moves, and screenshots stay the right way round. The
-accelerant hook `B_SET_DISPLAY_OUTPUT_ROTATION` (0 or 180 degrees; outputs
-that can do it say so with `B_DISPLAY_OUTPUT_CAN_ROTATE`) sets the
-`rotation` property of the primary plane, and of the cursor's plane where
-it has one; `amdgpu_kms` has it, for `i915_drm` (the Yoga's Gemini Lake),
-`amdgpu_drm` and `nouveau_drm`. Where the cursor's plane cannot be turned
-(amdgpu's), app_server draws the cursor into the frame buffer instead.
-Programs turn a display with a display layout request
-(`BPrivate::set_display_layout()`) holding `"rotation"` (int32) and, for
-another display than the built-in panel, its `"id"`; the layout
-(`get_display_layout()`) reports `"can rotate"` and `"rotation"` per display.
+On a single active panel, app_server can rotate the drawing buffer as it
+copies dirty rectangles to the physical display. Quarter turns swap the
+logical width and height. Windows receive `B_SCREEN_CHANGED`. Hardware
+half-turns through `B_SET_DISPLAY_OUTPUT_ROTATION` remain available for
+individual outputs on an extended desktop.
+
+A display layout request takes `"rotation"` in clockwise degrees and
+optionally the output `"id"`. The built-in panel or sole active display is
+the default. `BScreen::Rotation()` reports its angle. The MobileShell
+action drawer can lock the current angle. While an app is in front, the
+shell also applies that window's `SetSupportedOrientations()` mask.
 
 The touch screen turns with the panel. A HID digitizer that is part of a
 display (a touch screen, or the pen of one: the usages Touch Screen and
@@ -155,10 +153,8 @@ question): `src/add-ons/kernel/drivers/sensor/bosch_accel/test/run.sh`.
 
 ## What it does not do (yet)
 
-- Only the two ways up of the panel: no portrait (90 and 270 degrees),
-  which would need the desktop laid out anew rather than the picture
-  turned. The on-screen keyboard comes with air/OS Mobile, not with the
-  desktop.
+- Quarter turns currently require a single enabled panel. Extended desktops
+  can use per-output hardware half-turns.
 - A touch screen is taken to be on the built-in panel; a touch monitor on
   a laptop that has a built-in panel is mapped onto the panel.
 - The vertical blank flush cannot follow the scan of a panel shown upside

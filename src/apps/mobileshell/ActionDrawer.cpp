@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <math.h>
+#include <Screen.h>
+#include <TabletModeSettings.h>
 #include <time.h>
 
 
@@ -42,6 +44,9 @@ ActionDrawerView::ActionDrawerView(BRect frame)
 void
 ActionDrawerView::Open()
 {
+	TabletModeSettings settings;
+	settings.Load();
+	fRotationLocked = settings.lockedRotation >= 0;
 	fScroll = 0;
 	fStatus.Refresh();
 	static_cast<OverlayWindow*>(Window())->Open(this);
@@ -150,6 +155,18 @@ ActionDrawerView::MouseUp(BPoint where)
 			Close();
 			be_app->PostMessage(kMsgTakeScreenshot);
 			break;
+		case kTileRotation:
+		{
+			int32 lock = fRotationLocked ? -1 : BScreen().Rotation();
+			if (TabletModeSettings::SetRotationLock(lock) == B_OK) {
+				fRotationLocked = lock >= 0;
+				BMessenger(TABLET_SERVER_SIGNATURE).SendMessage(
+					BPrivate::kMsgTabletSettingsChanged);
+				be_app->PostMessage(BPrivate::kMsgTabletSettingsChanged);
+				Render();
+			}
+			break;
+		}
 		case kTileSettings:
 			Close();
 			be_app->PostMessage(kMsgShowSettings);
@@ -197,12 +214,14 @@ ActionDrawerView::RenderContent(BView* view)
 			"Network" },
 		{ kGlyphKeyboard, "Keyboard" },
 		{ kGlyphCamera, "Screenshot" },
-		{ kGlyphGear, "Settings" }
+		{ kGlyphGear, "Settings" },
+		{ kGlyphRotationLock, fRotationLocked ? "Locked" : "Rotate" }
 	};
 	for (int32 i = 0; i < kTileCount; i++) {
 		BRect frame = _TileFrame(i).OffsetByCopy(0, offset);
 		bool on = (i == kTileNetwork && fStatus.network != kNetworkOffline)
-			|| (i == kTileKeyboard && fKeyboardShown);
+			|| (i == kTileKeyboard && fKeyboardShown)
+			|| (i == kTileRotation && fRotationLocked);
 		rgb_color fill = on ? Theme::kAccent : Theme::kSurface;
 		if (i == fPressed)
 			fill = tint_color(fill, B_DARKEN_1_TINT);
@@ -291,7 +310,7 @@ BRect
 ActionDrawerView::_TileFrame(int32 tile) const
 {
 	float gap = S(16);
-	float width = floorf((_ContentWidth() - 3 * gap) / kTileCount);
+	float width = floorf((_ContentWidth() - (kTileCount - 1) * gap) / kTileCount);
 	float left = _ContentLeft() + tile * (width + gap);
 	return BRect(left, kTileTop, left + width, kTileTop + kTileHeight);
 }

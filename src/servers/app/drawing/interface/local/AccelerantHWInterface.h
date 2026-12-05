@@ -59,6 +59,8 @@ public:
 	virtual	status_t			SetDisplayLayout(
 									const display_output_config* configs,
 									uint32 count, bool switchMode = true);
+	virtual	bool				CanRotateInSoftware() const;
+	virtual	status_t			SetSoftwareRotation(uint16 degrees);
 	virtual	status_t			SetDisplayOutputRotation(uint32 id,
 									uint32 degrees);
 
@@ -213,6 +215,8 @@ private:
 			get_display_output_modes fAccGetDisplayOutputModes;
 			set_display_layout	fAccSetDisplayLayout;
 			set_display_output_rotation fAccSetDisplayOutputRotation;
+			BLocker				fOverlayLock;
+			int32				fOverlayChannels = 0;
 			set_display_change_port fAccSetDisplayChangePort;
 			get_display_output_retrace_semaphore
 								fAccGetDisplayOutputRetraceSemaphore;

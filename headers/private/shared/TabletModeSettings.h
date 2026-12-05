@@ -36,6 +36,23 @@ namespace BPrivate {
 
 // to tablet_server: the settings file changed
 static const uint32 kMsgTabletSettingsChanged = 'TMsc';
+static const uint32 kMsgTabletOrientationMask = 'TMom';
+
+
+// Orientation mask bits follow the Mobile Kit's clockwise scanout convention.
+inline int32
+AllowedPanelRotation(int32 desired, int32 current, bool portrait, uint32 mask)
+{
+	bool nativePortrait = portrait != (current % 180 != 0);
+	const int32 choices[] = { desired, current, (desired + 90) % 360,
+		(desired + 270) % 360, (desired + 180) % 360 };
+	for (int32 angle : choices) {
+		int32 bit = ((nativePortrait ? 0 : 1) - angle / 90 + 4) % 4;
+		if ((mask & (1U << bit)) != 0)
+			return angle;
+	}
+	return desired;
+}
 
 
 enum tablet_view {
@@ -46,6 +63,7 @@ enum tablet_view {
 
 struct TabletModeSettings {
 	bool		uprightRotation;
+	int32		lockedRotation = -1;
 	tablet_view	view;
 
 	TabletModeSettings()
@@ -74,6 +92,12 @@ struct TabletModeSettings {
 			return;
 		uprightRotation = get_driver_boolean_parameter(handle,
 			"upright_rotation", true, true);
+		const char* angle = get_driver_parameter(handle, "locked_rotation", "", "");
+		const char* angles[] = { "0", "90", "180", "270" };
+		for (int i = 0; i < 4; i++) {
+			if (strcmp(angle, angles[i]) == 0)
+				lockedRotation = i * 90;
+		}
 		const char* value = get_driver_parameter(handle, "tablet_view", NULL,
 			NULL);
 		if (value != NULL && strcmp(value, "mobile") == 0)
@@ -83,16 +107,22 @@ struct TabletModeSettings {
 
 	static status_t SetView(tablet_view view)
 	{
-		return _Update(&view, NULL);
+		return _Update(&view, NULL, NULL);
 	}
 
 	static status_t SetRotation(bool upright)
 	{
-		return _Update(NULL, &upright);
+		return _Update(NULL, &upright, NULL);
+	}
+
+	static status_t SetRotationLock(int32 angle)
+	{
+		return _Update(NULL, NULL, &angle);
 	}
 
 private:
-	static status_t _Update(const tablet_view* view, const bool* rotation)
+	static status_t _Update(const tablet_view* view, const bool* rotation,
+		const int32* lock)
 	{
 		BPath path;
 		status_t status = Path(path);
@@ -108,6 +138,8 @@ private:
 			return status;
 		TabletModeSettings settings;
 		settings.Load();
+		if (lock != NULL)
+			settings.lockedRotation = *lock;
 		if (view != NULL)
 			settings.view = *view;
 		if (rotation != NULL)
@@ -123,6 +155,7 @@ private:
 		text << "# What happens when this machine is folded into a tablet\n"
 			<< "# (the Screen and Mobile preferences set this)\n"
 			<< "upright_rotation " << (settings.uprightRotation ? "true" : "false")
+			<< "\nlocked_rotation " << settings.lockedRotation
 			<< "\ntablet_view "
 			<< (settings.view == TABLET_VIEW_MOBILE ? "mobile" : "desktop") << "\n";
 		ssize_t written = file.Write(text.String(), text.Length());

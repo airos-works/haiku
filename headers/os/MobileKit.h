@@ -12115,6 +12115,42 @@ IsPhone(const BWindow* window)
 }
 
 
+// #pragma mark - Orientation (version 5)
+
+enum Orientation {
+	B_ORIENTATION_PORTRAIT				= 0x01,
+	B_ORIENTATION_LANDSCAPE_LEFT		= 0x02,	// turned left: home on the right
+	B_ORIENTATION_PORTRAIT_UPSIDE_DOWN	= 0x04,
+	B_ORIENTATION_LANDSCAPE_RIGHT		= 0x08,
+	B_ORIENTATION_LANDSCAPE				= 0x0a,
+	B_ORIENTATION_ALL					= 0x0f
+};
+
+// WatchIdiom() posts this to the window with its new "orientation" (int32).
+const uint32 B_MOBILE_ORIENTATION_CHANGED = 'mVoc';
+
+inline Orientation
+CurrentOrientation(BWindow* window)
+{
+	BScreen screen(window);
+	BRect frame = screen.Frame();
+	int32 quarterTurns = 0;
+#ifdef B_SCREEN_HAS_ROTATION
+	quarterTurns = screen.Rotation() / 90;
+#endif
+	bool nativePortrait = (frame.Height() > frame.Width()) != ((quarterTurns & 1) != 0);
+	return (Orientation)(1 << (((nativePortrait ? 0 : 1) - quarterTurns + 4) % 4));
+}
+
+
+inline bool
+IsPortrait(BWindow* window)
+{
+	return (CurrentOrientation(window)
+		& (B_ORIENTATION_PORTRAIT | B_ORIENTATION_PORTRAIT_UPSIDE_DOWN)) != 0;
+}
+
+
 namespace Detail {
 
 // Posts B_MOBILE_IDIOM_CHANGED to the window when its idiom changes.
@@ -12124,7 +12160,8 @@ public:
 
 	virtual filter_result Filter(BMessage* message, BHandler** target)
 	{
-		if (message->what != B_WINDOW_RESIZED && message->what != 'mVch')
+		if (message->what != B_WINDOW_RESIZED && message->what != B_SCREEN_CHANGED
+			&& message->what != 'mVch')
 			return B_DISPATCH_MESSAGE;
 		BWindow* window = dynamic_cast<BWindow*>(Looper());
 		if (window == NULL)
@@ -12134,21 +12171,20 @@ public:
 			window->PostMessage('mVi?');
 			return B_DISPATCH_MESSAGE;
 		}
-		Check(window);
+		Check(window, message->what == B_SCREEN_CHANGED);
 		return B_DISPATCH_MESSAGE;
 	}
 
-	void Check(BWindow* window)
+	void Check(BWindow* window, bool screenChanged = false)
 	{
-		// the screen turned: portrait or landscape
-		BRect screen = BScreen(window).Frame();
-		int32 portrait = screen.Height() > screen.Width() ? 1 : 0;
-		if (fPortrait >= 0 && portrait != fPortrait) {
-			BMessage turned('mVoc');
-			turned.AddInt32("orientation", portrait ? 0x01 : 0x02);
+		int32 orientation = screenChanged || fOrientation < 0
+			? CurrentOrientation(window) : fOrientation;
+		if (fOrientation >= 0 && orientation != fOrientation) {
+			BMessage turned(B_MOBILE_ORIENTATION_CHANGED);
+			turned.AddInt32("orientation", orientation);
 			window->PostMessage(&turned);
 		}
-		fPortrait = portrait;
+		fOrientation = orientation;
 		int32 idiom = WindowIdiom(window);
 		if (idiom == fLast)
 			return;
@@ -12159,7 +12195,7 @@ public:
 	}
 
 	int32 fLast;
-	int32 fPortrait = -1;
+	int32 fOrientation = -1;
 };
 
 
@@ -15472,41 +15508,6 @@ SetApplicationBadge(int32 count)
 	if (count > 0)
 		badge << count;
 	SetApplicationBadge(badge.String());
-}
-
-
-// #pragma mark - Orientation (version 5)
-
-enum Orientation {
-	B_ORIENTATION_PORTRAIT				= 0x01,
-	B_ORIENTATION_LANDSCAPE_LEFT		= 0x02,	// turned left: home on the right
-	B_ORIENTATION_PORTRAIT_UPSIDE_DOWN	= 0x04,
-	B_ORIENTATION_LANDSCAPE_RIGHT		= 0x08,
-	B_ORIENTATION_LANDSCAPE				= 0x0a,
-	B_ORIENTATION_ALL					= 0x0f
-};
-
-// Sent to a watched window (WatchIdiom()) when its screen turns between
-// portrait and landscape: "orientation" (int32).
-const uint32 B_MOBILE_ORIENTATION_CHANGED = 'mVoc';
-
-
-// Portrait or landscape, from the shape of the window's screen (the screen
-// turns, the window follows; an upside-down screen is reported as the
-// right way up).
-inline Orientation
-CurrentOrientation(BWindow* window)
-{
-	BRect frame = BScreen(window).Frame();
-	return frame.Height() > frame.Width() ? B_ORIENTATION_PORTRAIT
-		: B_ORIENTATION_LANDSCAPE_LEFT;
-}
-
-
-inline bool
-IsPortrait(BWindow* window)
-{
-	return CurrentOrientation(window) == B_ORIENTATION_PORTRAIT;
 }
 
 

@@ -1363,18 +1363,15 @@ AccelerantHWInterface::_UpdateBackBuffer()
 		&& fFrontBuffer->ColorSpace() != B_RGB32)
 		return B_OK;
 
-	fBackBuffer.Unset();
 	RenderingBuffer* buffer = _CreateDeviceBackBuffer(width, height);
 	if (buffer == NULL)
 		buffer = new(nothrow) MallocBuffer(width, height);
-	fBackBuffer.SetTo(buffer);
-
-	status_t status = fBackBuffer.IsSet()
-		? fBackBuffer->InitCheck() : B_NO_MEMORY;
-	if (status < B_OK) {
-		fBackBuffer.Unset();
+	status_t status = buffer != NULL ? buffer->InitCheck() : B_NO_MEMORY;
+	if (status != B_OK) {
+		delete buffer;
 		return status;
 	}
+	fBackBuffer.SetTo(buffer);
 	// clear out backbuffer, alpha is 255 this way
 	memset(fBackBuffer->Bits(), 255, fBackBuffer->BitsLength());
 	return B_OK;
@@ -1572,6 +1569,59 @@ AccelerantHWInterface::SetDisplayLayout(const display_output_config* configs,
 }
 
 
+bool
+AccelerantHWInterface::CanRotateInSoftware() const
+{
+	if (!IsDoubleBuffered() || !fFrontBuffer.IsSet() || FrontBufferIsPartial())
+		return false;
+	switch (fFrontBuffer->ColorSpace()) {
+		case B_RGB32:
+		case B_RGBA32:
+		case B_RGB30:
+		case B_RGB24:
+		case B_RGB16:
+		case B_RGB15:
+		case B_RGBA15:
+		case B_CMAP8:
+			return true;
+		default:
+			return false;
+	}
+}
+
+
+status_t
+AccelerantHWInterface::SetSoftwareRotation(uint16 degrees)
+{
+	if (degrees % 90 != 0 || degrees >= 360)
+		return B_BAD_VALUE;
+	{
+		AutoWriteLocker _(this);
+		if (degrees == SoftwareRotation())
+			return B_OK;
+		if (degrees != 0 && !CanRotateInSoftware())
+			return B_UNSUPPORTED;
+		BAutolock overlayLock(fOverlayLock);
+		// An overlay scans out independently of the drawing buffer. Let its
+		// current owner finish before switching to software composition.
+		if (degrees != 0 && fOverlayChannels != 0)
+			return B_BUSY;
+		uint16 previous = fSoftwareRotation;
+		fSoftwareRotation = degrees;
+		status_t status = _UpdateBackBuffer();
+		if (status != B_OK) {
+			fSoftwareRotation = previous;
+			return status;
+		}
+		overlayLock.Unlock();
+		_UpdateFlushTargets();
+		_NotifyFrameBufferChanged();
+	}
+	_UpdateHardwareCursor(true);
+	return B_OK;
+}
+
+
 /*!	The display engine turns the output's picture as it scans it out; what
 	is drawn stays as it is. The cursor is set again: where the engine
 	cannot turn the cursor with the picture, it is drawn into the frame
@@ -1598,7 +1648,8 @@ AccelerantHWInterface::SetDisplayOutputRotation(uint32 id, uint32 degrees)
 overlay_token
 AccelerantHWInterface::AcquireOverlayChannel()
 {
-	if (fAccAllocateOverlay == NULL
+	BAutolock _(fOverlayLock);
+	if (SoftwareRotation() != 0 || fAccAllocateOverlay == NULL
 		|| fAccReleaseOverlay == NULL)
 		return NULL;
 
@@ -1607,7 +1658,10 @@ AccelerantHWInterface::AcquireOverlayChannel()
 	// the B_OVERLAY_COUNT hook.
 	// TODO: remove fAccOverlayCount if we're not going to need it at all.
 
-	return fAccAllocateOverlay();
+	overlay_token token = fAccAllocateOverlay();
+	if (token != NULL)
+		fOverlayChannels++;
+	return token;
 }
 
 
@@ -1617,7 +1671,9 @@ AccelerantHWInterface::ReleaseOverlayChannel(overlay_token token)
 	if (token == NULL)
 		return;
 
+	BAutolock _(fOverlayLock);
 	fAccReleaseOverlay(token);
+	fOverlayChannels--;
 }
 
 
@@ -1774,7 +1830,7 @@ AccelerantHWInterface::_UpdateHardwareCursor(bool force)
 	bool cursorSet = false;
 
 	// A software scale enlarges the frame buffer after the cursor is drawn.
-	if (fAccSetCursorBitmap != NULL && SoftwareScale() == 100
+	if (fAccSetCursorBitmap != NULL && SoftwareScale() == 100 && SoftwareRotation() == 0
 		&& (cursor->ColorSpace() == B_RGBA32
 			|| cursor->ColorSpace() == B_RGB32)) {
 		// Both are premultiplied with alpha, as the software cursor blends
@@ -1789,7 +1845,7 @@ AccelerantHWInterface::_UpdateHardwareCursor(bool force)
 	// Only a cursor as it was set has its BeOS data: one at the frame buffer's
 	// density already, without a drag bitmap.
 	if (!cursorSet && cursor->CursorData() != NULL && fAccSetCursorShape != NULL
-		&& SoftwareScale() == 100) {
+		&& SoftwareScale() == 100 && SoftwareRotation() == 0) {
 		// BeOS BCursor, 16x16 monochrome
 		uint8 size = cursor->CursorData()[0];
 		// CursorData()[1] is color depth (always monochrome)
@@ -1920,7 +1976,7 @@ AccelerantHWInterface::MoveCursorTo(float x, float y)
 RenderingBuffer*
 AccelerantHWInterface::_CreateDeviceBackBuffer(uint32 width, uint32 height)
 {
-	if (fAccCopyFrameBufferSource == NULL || _DeviceCopiesLost()
+	if (SoftwareRotation() != 0 || fAccCopyFrameBufferSource == NULL || _DeviceCopiesLost()
 		|| !fFrontBuffer.IsSet() || width > 65535 || height > 65535
 		|| fFrontBuffer->Width() != width || fFrontBuffer->Height() != height)
 		return NULL;
@@ -2000,7 +2056,7 @@ bool
 AccelerantHWInterface::_CopyShadowByDevice(RenderingBuffer* shadow,
 	const BRegion& region)
 {
-	if (fAccCopyToFrameBuffer == NULL || _DeviceCopiesLost())
+	if (SoftwareRotation() != 0 || fAccCopyToFrameBuffer == NULL || _DeviceCopiesLost())
 		return false;
 	DeviceSourceBuffer* source = dynamic_cast<DeviceSourceBuffer*>(shadow);
 	if (source == NULL)

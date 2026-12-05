@@ -42,6 +42,8 @@ typedef struct display_scan_timing {
 } display_scan_timing;
 
 
+#define B_SCREEN_HAS_ROTATION 1
+
 class BScreen {
 public:  
 								BScreen(screen_id id = B_MAIN_SCREEN_ID);
@@ -101,6 +103,7 @@ public:
 									display_mode* mode,
 									bool makeDefault = false);
 			status_t			GetDeviceInfo(accelerant_device_info* info);
+			int32				Rotation();
 			status_t			GetMonitorInfo(monitor_info* info);
 			status_t			GetPixelClockLimits(display_mode* mode,
 									uint32* _low, uint32* _high);

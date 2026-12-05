@@ -1756,7 +1756,11 @@ InputServer::_AbsolutePosition(float x, float y, bool displayDigitizer) const
 	if (displayDigitizer) {
 		if (fTouchScreen.IsValid())
 			area = fTouchScreen;
-		if (fTouchRotation == 180) {
+		if (fTouchRotation == 90 || fTouchRotation == 270) {
+			float previousX = x;
+			x = fTouchRotation == 90 ? y : 1 - y;
+			y = fTouchRotation == 90 ? 1 - previousX : previousX;
+		} else if (fTouchRotation == 180) {
 			x = 1 - x;
 			y = 1 - y;
 		}

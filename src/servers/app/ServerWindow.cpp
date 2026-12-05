@@ -4752,7 +4752,7 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 	if ((((graphicsCard->SoftwareScale() != 100
 				|| graphicsCard->RenderScale() != 100)
 			&& !devicePixels)
-			|| graphicsCard->FrontBufferIsPartial())
+			|| graphicsCard->SoftwareRotation() != 0 || graphicsCard->FrontBufferIsPartial())
 		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
 		if (!fIsDirectlyAccessing)
 			return;

@@ -39,7 +39,7 @@ protected:
 
 private:
 	enum Tile { kTileNetwork, kTileKeyboard, kTileScreenshot, kTileSettings,
-		kTileCount };
+		kTileRotation, kTileCount };
 
 			BRect				_TileFrame(int32 tile) const;
 			int32				_TileAt(BPoint where) const;
@@ -59,6 +59,7 @@ private:
 			bool				fClearPressed = false;
 			SystemStatus		fStatus;
 			bool				fKeyboardShown;
+			bool				fRotationLocked = false;
 			bool				fTracking;
 			BPoint				fDownPoint;
 			int32				fPressed;

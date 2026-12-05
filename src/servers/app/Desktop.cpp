@@ -4230,6 +4230,11 @@ status_t
 Desktop::_SetDisplayLayout(::HWInterface* interface, DisplayLayout& layout,
 	bool switchMode)
 {
+	if (layout.SoleEnabledIndex() < 0 && interface->SoftwareRotation() != 0) {
+		status_t status = interface->SetSoftwareRotation(0);
+		if (status != B_OK)
+			return status;
+	}
 	std::vector<uint16> renderScales;
 	layout.RenderScales(renderScales);
 
@@ -4263,9 +4268,12 @@ Desktop::_UpdateDisplays()
 	::HWInterface* interface = screen->HWInterface();
 
 	if (interface->HasDisplayLayout()
-		&& fDisplays.ReadOutputs(interface) == B_OK
-		&& fDisplays.Frame() == screen->Frame())
-		return;
+		&& fDisplays.ReadOutputs(interface) == B_OK) {
+		if (interface->CanRotateInSoftware())
+			fDisplays.SetPanelRotation(interface->SoftwareRotation(), screen->Frame());
+		if (fDisplays.Frame() == screen->Frame())
+			return;
+	}
 
 	// Either the hardware knows nothing of layouts, or a program set a
 	// classic mode that drives one monitor with the whole frame buffer.
@@ -4276,6 +4284,8 @@ Desktop::_UpdateDisplays()
 	fDisplays.SetSingle(screen->Frame(), interface->HasDisplayLayout()
 			? 100 : interface->RenderScale(), hasInfo ? &info : NULL,
 			&mode.timing);
+	if (interface->CanRotateInSoftware())
+		fDisplays.SetPanelRotation(interface->SoftwareRotation(), screen->Frame());
 }
 
 
@@ -4291,8 +4301,8 @@ Desktop::_UpdateInputBounds(BRect frame)
 	int32 rotation = 0;
 	for (int32 i = 0; i < fDisplays.CountDisplays(); i++) {
 		const DisplayInfo* display = fDisplays.DisplayAt(i);
-		if (display->IsInternal() && display->IsEnabled()
-			&& !display->lidClosed) {
+		if ((display->IsInternal() || i == fDisplays.SoleEnabledIndex())
+			&& display->IsEnabled() && !display->lidClosed) {
 			touchScreen = display->frame;
 			rotation = display->Rotation();
 			break;
@@ -5016,57 +5026,64 @@ Desktop::SetLidClosed(bool closed)
 }
 
 
-/*!	Shows a display's picture turned by 0 or 180 degrees: a 2-in-1 laptop
-	stood up as a tent has its panel upside down. The display engine turns
-	the picture as it scans it out, so nothing is drawn again and no window
-	moves; a touch screen on the panel is turned along with it (input_server
-	is told). \a id ~0 is the built-in panel. Not remembered: the tablet mode
-	service sets it as the laptop is folded.
+/*! Rotate the built-in or sole panel. Hardware half-turns also work in an
+	extended desktop. The software path rotates a single scanout surface.
 */
 status_t
 Desktop::SetDisplayRotation(uint32 id, int32 degrees)
 {
-	if (degrees != 0 && degrees != 180)
+	if (degrees < 0 || degrees >= 360 || degrees % 90 != 0)
 		return B_BAD_VALUE;
 
-	// in the order SetDisplayLayout() takes them: no drawing meanwhile
 	AutoWriteLocker windowLocker(fWindowLock);
-	AutoWriteLocker screenLocker(fScreenLock);
 	Screen* screen = fVirtualScreen.ScreenAt(0);
 	if (screen == NULL || screen->HWInterface() == NULL)
 		return B_NO_INIT;
 	::HWInterface* interface = screen->HWInterface();
-
-	const DisplayInfo* display = NULL;
-	if (id == ~(uint32)0) {
-		for (int32 i = 0; i < fDisplays.CountDisplays(); i++) {
-			const DisplayInfo* candidate = fDisplays.DisplayAt(i);
-			if (candidate->IsInternal() && candidate->IsConnected()) {
-				display = candidate;
-				break;
+	status_t status = B_UNSUPPORTED;
+	{
+		AutoWriteLocker screenLocker(fScreenLock);
+		int32 sole = fDisplays.SoleEnabledIndex();
+		const DisplayInfo* display = fDisplays.DisplayByID(id);
+		if (id == ~(uint32)0) {
+			display = sole >= 0 ? fDisplays.DisplayAt(sole) : NULL;
+			if (display == NULL) {
+				for (int32 i = 0; i < fDisplays.CountDisplays(); i++) {
+					const DisplayInfo* candidate = fDisplays.DisplayAt(i);
+					if (candidate->IsInternal() && candidate->IsEnabled()) {
+						display = candidate;
+						break;
+					}
+				}
 			}
 		}
-	} else
-		display = fDisplays.DisplayByID(id);
-	if (display == NULL)
-		return degrees == 0 ? B_OK : B_ENTRY_NOT_FOUND;
-	if (display->Rotation() == degrees)
-		return B_OK;
-	if (degrees != 0 && !display->CanRotate())
-		return B_UNSUPPORTED;
+		if (display == NULL)
+			return degrees == 0 ? B_OK : B_ENTRY_NOT_FOUND;
+		if (display->Rotation() == degrees)
+			return B_OK;
 
-	uint32 displayID = display->id;
-	status_t status = interface->SetDisplayOutputRotation(displayID, degrees);
-	if (status == B_OK) {
-		// the flags say how it is shown now
-		if (!interface->HasDisplayLayout()
-			|| fDisplays.ReadOutputs(interface) != B_OK)
-			_UpdateDisplays();
-		_UpdateInputBounds(fVirtualScreen.Frame());
+		_SuspendDirectFrameBufferAccess();
+		bool hardware = (display->flags & B_DISPLAY_OUTPUT_CAN_ROTATE) != 0;
+		if (hardware && degrees % 180 == 0) {
+			status = interface->SetDisplayOutputRotation(display->id, degrees);
+			if (status == B_OK) {
+				status = interface->SetSoftwareRotation(0);
+				if (status != B_OK)
+					interface->SetDisplayOutputRotation(display->id, 0);
+			}
+		}
+		if (status != B_OK && sole >= 0 && display == fDisplays.DisplayAt(sole)) {
+			bool inverted = (display->flags & B_DISPLAY_OUTPUT_ROTATED_180) != 0;
+			if (!inverted || interface->SetDisplayOutputRotation(display->id, 0) == B_OK) {
+				status = interface->SetSoftwareRotation(degrees);
+				if (status != B_OK && inverted)
+					interface->SetDisplayOutputRotation(display->id, 180);
+			}
+		}
 	}
-	syslog(status == B_OK ? LOG_INFO : LOG_WARNING,
-		"app_server: display %" B_PRIu32 " turned to %" B_PRId32
-		" degrees: %s\n", displayID, degrees, strerror(status));
+	if (status == B_OK)
+		_ScreenChanged(screen);
+	_ResumeDirectFrameBufferAccess();
 	return status;
 }
 

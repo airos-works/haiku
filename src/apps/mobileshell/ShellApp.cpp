@@ -30,6 +30,8 @@
 
 #include <MobileKit.h>
 #include <MobileLauncherSettings.h>
+#include <TabletModeSettings.h>
+#include <InterfacePrivate.h>
 
 #include <Application.h>
 #include <Input.h>
@@ -108,6 +110,7 @@ private:
 			void				_QueryKeyboard(team_id team);
 			void				_ApplyFrontChrome();
 			void				_PruneMobileRequests();
+			void				_ApplyOrientation();
 
 			AppList				fApps;
 			WindowTracker		fTracker;
@@ -165,6 +168,10 @@ private:
 				bool			hidden;
 			};
 			std::vector<StatusRequest> fStatusRequests;
+			std::vector<std::pair<BMessenger, uint32> > fOrientationRequests;
+			uint32 fSentOrientationMask = 0;
+			team_id fOrientationServer = -1;
+			int32 fManualBaseRotation = -1;
 			bool				fStatusHidden = false;
 			std::vector<team_id> fNetworkTeams;
 };
@@ -338,6 +345,11 @@ ShellApp::QuitRequested()
 			}
 		}
 		fTracker.RestoreDesktop();
+		if (fManualBaseRotation >= 0) {
+			BMessage request;
+			request.AddInt32("rotation", fManualBaseRotation);
+			BPrivate::set_display_layout(request);
+		}
 	}
 	return BApplication::QuitRequested();
 }
@@ -395,6 +407,7 @@ ShellApp::MessageReceived(BMessage* message)
 				_HelloKeyboard();
 				_PruneDirectTouch();
 				_PruneMobileRequests();
+				_ApplyOrientation();
 			}
 			fTracker.Update();
 			{
@@ -405,6 +418,7 @@ ShellApp::MessageReceived(BMessage* message)
 					fFrontToken = token;
 					_DismissEditMenu();
 					_ApplyFrontChrome();
+					_ApplyOrientation();
 				}
 			}
 			// No application on the screen, no keyboard: the windows that
@@ -755,6 +769,27 @@ ShellApp::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case BPrivate::kMsgTabletSettingsChanged:
+			fSentOrientationMask = 0;
+			_ApplyOrientation();
+			break;
+
+		case BMobileKit::B_MOBILE_ORIENTATIONS:
+		{
+			BMessenger window;
+			if (message->FindMessenger("window", &window) != B_OK
+				|| window.Team() != message->ReturnAddress().Team())
+				break;
+			uint32 mask = message->GetUInt32("orientations", 15) & 15;
+			auto end = std::remove_if(fOrientationRequests.begin(), fOrientationRequests.end(),
+				[&](const auto& item) { return item.first == window; });
+			fOrientationRequests.erase(end, fOrientationRequests.end());
+			if (mask != 0 && mask != 15)
+				fOrientationRequests.emplace_back(window, mask);
+			_ApplyOrientation();
+			break;
+		}
+
 		case BMobileKit::B_MOBILE_STATUS_BAR:
 		{
 			BMessenger window;
@@ -1079,8 +1114,58 @@ ShellApp::_ApplyFrontChrome()
 
 
 void
+ShellApp::_ApplyOrientation()
+{
+	uint32 mask = BMobileKit::B_ORIENTATION_ALL;
+	const TrackedWindow* front = fTracker.Front();
+	if (front != NULL) {
+		for (const auto& item : fOrientationRequests) {
+			if (item.first == front->messenger)
+				mask = item.second;
+		}
+	}
+	BMessenger server(TABLET_SERVER_SIGNATURE);
+	if (server.Team() == fOrientationServer && mask == fSentOrientationMask)
+		return;
+	BMessage policy(BPrivate::kMsgTabletOrientationMask);
+	policy.AddUInt32("mask", mask);
+	if (!server.IsValid()) {
+		// MobileShell also runs on machines without a hinge service.
+		TabletModeSettings settings;
+		settings.Load();
+		BScreen screen;
+		int32 current = screen.Rotation();
+		int32 desired = settings.lockedRotation;
+		if (desired < 0)
+			desired = fManualBaseRotation >= 0 ? fManualBaseRotation : current;
+		BRect frame = screen.Frame();
+		int32 angle = BPrivate::AllowedPanelRotation(desired, current,
+			frame.Height() > frame.Width(), mask);
+		if (angle != current) {
+			BMessage request;
+			request.AddInt32("rotation", angle);
+			if (BPrivate::set_display_layout(request) != B_OK)
+				return;
+			if (fManualBaseRotation < 0)
+				fManualBaseRotation = current;
+		}
+		if (mask == BMobileKit::B_ORIENTATION_ALL && settings.lockedRotation < 0)
+			fManualBaseRotation = -1;
+		fSentOrientationMask = mask;
+		fOrientationServer = -1;
+	} else if (server.SendMessage(&policy, (BHandler*)NULL, 0) == B_OK) {
+		fSentOrientationMask = mask;
+		fOrientationServer = server.Team();
+	}
+}
+
+
+void
 ShellApp::_PruneMobileRequests()
 {
+	auto end = std::remove_if(fOrientationRequests.begin(), fOrientationRequests.end(),
+		[](const auto& item) { return !item.first.IsValid(); });
+	fOrientationRequests.erase(end, fOrientationRequests.end());
 	for (size_t i = fStatusRequests.size(); i-- > 0;) {
 		if (!fStatusRequests[i].window.IsValid())
 			fStatusRequests.erase(fStatusRequests.begin() + i);

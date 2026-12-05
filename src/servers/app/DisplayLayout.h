@@ -70,10 +70,13 @@ struct DisplayInfo {
 						{ return mirrorOf != kNotMirrored; }
 	bool			IsInternal() const
 						{ return (flags & B_DISPLAY_OUTPUT_INTERNAL) != 0; }
+	int32			softwareRotation = 0;
+	bool			softwareRotatable = false;
 	bool			CanRotate() const
-						{ return (flags & B_DISPLAY_OUTPUT_CAN_ROTATE) != 0; }
+						{ return softwareRotatable || (flags & B_DISPLAY_OUTPUT_CAN_ROTATE) != 0; }
 	int32			Rotation() const
-						{ return (flags & B_DISPLAY_OUTPUT_ROTATED_180) != 0
+						{ return softwareRotation != 0 ? softwareRotation
+							: (flags & B_DISPLAY_OUTPUT_ROTATED_180) != 0
 							? 180 : 0; }
 	float			RefreshRate() const;
 	float			NativeRefreshRate() const;
@@ -106,6 +109,8 @@ public:
 			bool				IsRemembered(const BMessage& saved) const;
 									// whether the settings know every
 									// connected display
+			int32				SoleEnabledIndex() const;
+			void				SetPanelRotation(int32 degrees, BRect frame);
 			void				SetSingle(BRect frame, uint16 scale,
 									const monitor_info* info,
 									const display_timing* timing = NULL);

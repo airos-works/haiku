@@ -118,6 +118,10 @@ public:
 			void				SetLogicalSize(int32 width, int32 height);
 									// what the layout says; 0 derives it
 									// from the front buffer
+			uint16				SoftwareRotation() const { return fSoftwareRotation; }
+	virtual	bool				CanRotateInSoftware() const { return false; }
+	virtual	status_t			SetSoftwareRotation(uint16 degrees)
+									{ return degrees == 0 ? B_OK : B_UNSUPPORTED; }
 			int32				LogicalWidth() const;
 			int32				LogicalHeight() const;
 			int32				BackBufferWidth() const;
@@ -229,6 +233,7 @@ public:
 
 
 protected:
+			uint16				fSoftwareRotation = 0;
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
 
 	// The copies to the front buffer are gathered, and made once per frame
@@ -326,6 +331,8 @@ protected:
 	virtual	void				_DrawCursor(IntRect area) const;
 
 	// does the actual transfer and handles color space conversion
+			void				_CopyToFrontRotated(uint8* src, uint32 stride, int32 x,
+									int32 y, int32 right, int32 bottom) const;
 			void				_CopyToFrontScaled(uint8* src, uint32 srcBPR,
 									int32 x, int32 y, int32 right,
 									int32 bottom) const;

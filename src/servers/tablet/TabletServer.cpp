@@ -103,6 +103,7 @@ private:
 			void				_FindDisplayAccelerometer();
 
 			void				_Update();
+			void				_UpdateRotation();
 			void				_SetRotation(int32 degrees);
 			void				_StartShell();
 			void				_QuitShell();
@@ -122,13 +123,14 @@ private:
 			TabletModeSettings	fSettings;
 			uint32				fMode;
 			int32				fUp;
-			int32				fRotation;		// as last set, -1 unknown
-			bool				fRotationUnsupported;
+			uint32				fOrientationMask = 15;
+			int32				fRetryRotation = 0;
 			bool				fShellWanted;
 			bool				fShellQuitAsked;
 			team_id				fShellTeam;		// the shell started here
 			int32				fShellRestarts;
-			bool				fDesktopTouch;	// told the touch filter
+			bool				fDesktopTouch;
+			BRect				fDesktopTouchFrame;	// told the touch filter
 };
 
 
@@ -146,8 +148,6 @@ TabletServer::TabletServer(const char* hingeFile, bool hingeFileIsSwitch,
 	fQuitting(false),
 	fMode(HINGE_MODE_UNKNOWN),
 	fUp(0),
-	fRotation(-1),
-	fRotationUnsupported(false),
 	fShellWanted(false),
 	fShellQuitAsked(false),
 	fShellTeam(-1),
@@ -246,6 +246,15 @@ TabletServer::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case BPrivate::kMsgTabletOrientationMask:
+			if (message->ReturnAddress().Team() == be_roster->TeamFor(MOBILE_SHELL_SIGNATURE)) {
+				fOrientationMask = message->GetUInt32("mask", 15) & 15;
+				if (fOrientationMask == 0)
+					fOrientationMask = 15;
+				_UpdateRotation();
+			}
+			break;
+
 		case BPrivate::kMsgTabletSettingsChanged:
 			fSettings.Load();
 			_Update();
@@ -261,6 +270,10 @@ TabletServer::MessageReceived(BMessage* message)
 			team_id team = message->GetInt32("be:team", -1);
 			// only the shell started here, not a "MobileShell --restore" run
 			// (nor one started by hand)
+			if (message->what == B_SOME_APP_QUIT) {
+				fOrientationMask = 15;
+				_UpdateRotation();
+			}
 			if (message->what == B_SOME_APP_LAUNCHED || team != fShellTeam)
 				break;
 			fShellTeam = -1;
@@ -308,6 +321,7 @@ TabletServer::_Watch()
 	int32 lastUp = 0;
 	int32 candidate = 0;
 	int32 seen = 0;
+	bigtime_t lastRetry = 0;
 	while (!fQuitting) {
 		uint32 mode;
 		if (!_ReadHinge(mode)) {
@@ -330,7 +344,10 @@ TabletServer::_Watch()
 		} else
 			candidate = seen = 0;
 
-		if (mode != lastMode || (up != 0 && up != lastUp)) {
+		bool retry = atomic_get(&fRetryRotation) != 0
+			&& system_time() - lastRetry >= 2000000;
+		if (mode != lastMode || (up != 0 && up != lastUp) || retry) {
+			lastRetry = system_time();
 			BMessage state(kMsgState);
 			state.AddUInt32("mode", mode);
 			state.AddInt32("up", up);
@@ -429,6 +446,10 @@ TabletServer::_ReadOrientation(int32& up)
 		up = 1;
 	else if (y < -kOrientationThreshold && -y > abs(x))
 		up = -1;
+	else if (x > kOrientationThreshold && x > abs(y))
+		up = 2;
+	else if (x < -kOrientationThreshold && -x > abs(y))
+		up = -2;
 	else
 		up = 0;
 	return up != 0;
@@ -472,10 +493,7 @@ TabletServer::_Update()
 {
 	bool folded = is_tablet_mode(fMode);
 
-	int32 rotation = 0;
-	if (folded && fSettings.uprightRotation)
-		rotation = fUp < 0 ? 180 : 0;
-	_SetRotation(rotation);
+	_UpdateRotation();
 
 	bool wanted = folded && fSettings.view == BPrivate::TABLET_VIEW_MOBILE;
 	if (wanted && !fShellWanted)
@@ -490,11 +508,39 @@ TabletServer::_Update()
 }
 
 
+void
+TabletServer::_UpdateRotation()
+{
+	bool folded = is_tablet_mode(fMode);
+	int32 rotation = 0;
+	if (folded) {
+		if (fSettings.lockedRotation >= 0)
+			rotation = fSettings.lockedRotation;
+		else if (fSettings.uprightRotation) {
+			switch (fUp) {
+				case 2: rotation = 90; break;
+				case -1: rotation = 180; break;
+				case -2: rotation = 270; break;
+			}
+		}
+		if (fOrientationMask != 15) {
+			BScreen screen;
+			int32 current = screen.Rotation();
+			BRect frame = screen.Frame();
+			rotation = BPrivate::AllowedPanelRotation(rotation, current,
+				frame.Height() > frame.Width(), fOrientationMask);
+		}
+	}
+	_SetRotation(rotation);
+}
+
+
 /*!	Has the touch screen scroll the desktop ( on), or not any more. */
 void
 TabletServer::_SetDesktopTouch(bool on)
 {
-	if (on == fDesktopTouch)
+	BRect frame = on ? BScreen().Frame() : BRect();
+	if (on == fDesktopTouch && frame == fDesktopTouchFrame)
 		return;
 
 	port_id port = find_port(MOBILE_TOUCH_PORT);
@@ -503,7 +549,6 @@ TabletServer::_SetDesktopTouch(bool on)
 
 	mobile_hold_area area = {};
 	if (on) {
-		BRect frame = BScreen().Frame();
 		area.enabled = 1;
 		area.left = frame.left;
 		area.top = frame.top;
@@ -514,6 +559,7 @@ TabletServer::_SetDesktopTouch(bool on)
 	if (write_port_etc(port, kMobileHoldArea, &area, sizeof(area),
 			B_RELATIVE_TIMEOUT, 100000) == B_OK) {
 		fDesktopTouch = on;
+		fDesktopTouchFrame = frame;
 	}
 }
 
@@ -521,39 +567,16 @@ TabletServer::_SetDesktopTouch(bool on)
 void
 TabletServer::_SetRotation(int32 degrees)
 {
-	if (fRotationUnsupported && degrees != 0)
+	if (BScreen().Rotation() == degrees) {
+		atomic_set(&fRetryRotation, 0);
 		return;
-
-	// app_server may have been started again since: ask it how it is
-	BMessage layout;
-	if (BPrivate::get_display_layout(layout) == B_OK) {
-		BMessage display;
-		for (int32 i = 0; layout.FindMessage("display", i, &display) == B_OK;
-				i++) {
-			if (display.GetBool("internal", false)
-				&& display.GetBool("connected", false)) {
-				fRotation = display.GetInt32("rotation", 0);
-				if (degrees != 0 && !display.GetBool("can rotate", false)) {
-					fRotationUnsupported = true;
-					syslog(LOG_INFO, "tablet_server: the built-in display "
-						"cannot be turned upside down\n");
-					return;
-				}
-				break;
-			}
-		}
 	}
-	if (fRotation == degrees)
-		return;
 
 	BMessage request;
 	request.AddInt32("rotation", degrees);
 	status_t status = BPrivate::set_display_layout(request);
-	if (status == B_OK)
-		fRotation = degrees;
-	else {
-		if (status == B_UNSUPPORTED || status == B_ENTRY_NOT_FOUND)
-			fRotationUnsupported = true;
+	atomic_set(&fRetryRotation, status == B_BUSY ? 1 : 0);
+	if (status != B_OK && status != B_BUSY) {
 		syslog(LOG_WARNING, "tablet_server: could not turn the display to %"
 			B_PRId32 " degrees: %s\n", degrees, strerror(status));
 	}

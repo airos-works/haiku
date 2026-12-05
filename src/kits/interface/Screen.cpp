@@ -16,6 +16,8 @@
 
 #include <ApplicationPrivate.h>
 #include <PrivateScreen.h>
+#include <InterfacePrivate.h>
+#include <Message.h>
 #include <ServerReadOnlyMemory.h>
 
 
@@ -37,6 +39,27 @@ BScreen::BScreen(BWindow* window)
 BScreen::~BScreen()
 {
 	BPrivateScreen::Put(fScreen);
+}
+
+
+// Clockwise scanout angle of the built-in panel, or the primary display.
+int32
+BScreen::Rotation()
+{
+	BMessage layout;
+	if (fScreen == NULL || get_display_layout(layout) != B_OK)
+		return 0;
+	int32 rotation = 0;
+	BMessage display;
+	for (int32 i = 0; layout.FindMessage("display", i, &display) == B_OK; i++) {
+		if (!display.GetBool("enabled", false))
+			continue;
+		if (display.GetBool("internal", false))
+			return display.GetInt32("rotation", 0);
+		if (display.GetBool("primary", false))
+			rotation = display.GetInt32("rotation", 0);
+	}
+	return rotation;
 }
 
 

@@ -262,6 +262,35 @@ DisplayLayout::ReadOutputs(HWInterface* interface)
 /*!	For hardware without layout support: the one monitor, covering the
 	whole frame buffer.
 */
+int32
+DisplayLayout::SoleEnabledIndex() const
+{
+	int32 result = -1;
+	for (size_t i = 0; i < fDisplays.size(); i++) {
+		if (!fDisplays[i].IsEnabled())
+			continue;
+		if (result >= 0)
+			return -1;
+		result = i;
+	}
+	return result;
+}
+
+
+void
+DisplayLayout::SetPanelRotation(int32 degrees, BRect frame)
+{
+	int32 index = SoleEnabledIndex();
+	if (index < 0)
+		return;
+	DisplayInfo& display = fDisplays[index];
+	display.softwareRotatable = true;
+	display.softwareRotation = degrees;
+	if (degrees != 0)
+		display.frame = frame;
+}
+
+
 void
 DisplayLayout::SetSingle(BRect frame, uint16 scale, const monitor_info* info,
 	const display_timing* timing)

@@ -420,26 +420,30 @@ HWInterface::SetLogicalSize(int32 width, int32 height)
 int32
 HWInterface::LogicalWidth() const
 {
-	if (fLogicalWidth > 0)
-		return fLogicalWidth;
+	bool sideways = fSoftwareRotation % 180 != 0;
+	int32 dimension = sideways ? fLogicalHeight : fLogicalWidth;
+	if (dimension > 0)
+		return dimension;
 	RenderingBuffer* front = FrontBuffer();
 	if (front == NULL)
 		return 0;
 	uint16 scale = fSoftwareScale != 100 ? fSoftwareScale : fRenderScale;
-	return (front->Width() * 100 + scale / 2) / scale;
+	return ((sideways ? front->Height() : front->Width()) * 100 + scale / 2) / scale;
 }
 
 
 int32
 HWInterface::LogicalHeight() const
 {
-	if (fLogicalHeight > 0)
-		return fLogicalHeight;
+	bool sideways = fSoftwareRotation % 180 != 0;
+	int32 dimension = sideways ? fLogicalWidth : fLogicalHeight;
+	if (dimension > 0)
+		return dimension;
 	RenderingBuffer* front = FrontBuffer();
 	if (front == NULL)
 		return 0;
 	uint16 scale = fSoftwareScale != 100 ? fSoftwareScale : fRenderScale;
-	return (front->Height() * 100 + scale / 2) / scale;
+	return ((sideways ? front->Width() : front->Height()) * 100 + scale / 2) / scale;
 }
 
 
@@ -450,7 +454,7 @@ HWInterface::BackBufferWidth() const
 	if (front == NULL)
 		return 0;
 	if (fSoftwareScale == 100)
-		return front->Width();
+		return fSoftwareRotation % 180 != 0 ? front->Height() : front->Width();
 	return (LogicalWidth() * fRenderScale + 50) / 100;
 }
 
@@ -462,7 +466,7 @@ HWInterface::BackBufferHeight() const
 	if (front == NULL)
 		return 0;
 	if (fSoftwareScale == 100)
-		return front->Height();
+		return fSoftwareRotation % 180 != 0 ? front->Width() : front->Height();
 	return (LogicalHeight() * fRenderScale + 50) / 100;
 }
 
@@ -686,7 +690,7 @@ HWInterface::CopyBackToFront(const BRect& frame)
 	// make sure we don't copy out of bounds
 	area = bufferClip & area;
 
-	if (fFlushing) {
+	if (fFlushing && fSoftwareRotation == 0) {
 		// what is drawn goes into the current shadow now, from which the
 		// flush copies at a blank: a drawing op under way by then does not
 		// get into the frame
@@ -2648,12 +2652,76 @@ HWInterface::_CopyRowToFront(const uint8* row, int32 x, int32 y,
 }
 
 
+// Rotate a dirty rectangle from the drawing buffer onto the physical panel.
+// A cursor update can supply just a small temporary source rectangle.
+void
+HWInterface::_CopyToFrontRotated(uint8* src, uint32 stride, int32 x, int32 y,
+	int32 right, int32 bottom) const
+{
+	const int32 width = FrontBuffer()->Width();
+	const int32 height = FrontBuffer()->Height();
+	const int32 sourceWidth = BackBuffer()->Width();
+	const int32 sourceHeight = BackBuffer()->Height();
+	bool sideways = fSoftwareRotation != 180;
+	const int32 across = sideways ? height : width;
+	const int32 down = sideways ? width : height;
+
+	// Half-open bounds use the same sampling rule on neighbouring updates.
+	int32 x0 = ((int64)x * across + sourceWidth - 1) / sourceWidth;
+	int32 x1 = ((int64)(right + 1) * across + sourceWidth - 1) / sourceWidth;
+	int32 y0 = ((int64)y * down + sourceHeight - 1) / sourceHeight;
+	int32 y1 = ((int64)(bottom + 1) * down + sourceHeight - 1) / sourceHeight;
+	int32 left, top, end, limit;
+	if (fSoftwareRotation == 90) {
+		left = width - y1; end = width - y0;
+		top = x0; limit = x1;
+	} else if (fSoftwareRotation == 270) {
+		left = y0; end = y1;
+		top = height - x1; limit = height - x0;
+	} else {
+		left = width - x1; end = width - x0;
+		top = height - y1; limit = height - y0;
+	}
+
+	uint32 row[256];
+	for (int32 py = top; py < limit; py++) {
+		for (int32 start = left; start < end;) {
+			int32 count = min_c(end - start, 256);
+			int32 u = fSoftwareRotation == 90 ? py
+				: fSoftwareRotation == 270 ? height - 1 - py : width - 1 - start;
+			int32 v = fSoftwareRotation == 90 ? width - 1 - start
+				: fSoftwareRotation == 270 ? start : height - 1 - py;
+			int32 du = sideways ? 0 : -1;
+			int32 dv = fSoftwareRotation == 90 ? -1 : fSoftwareRotation == 270 ? 1 : 0;
+			if (sourceWidth == across && sourceHeight == down) {
+				const uint32* pixel = (const uint32*)(src + (v - y) * stride) + u - x;
+				int32 step = du + dv * (int32)(stride / 4);
+				for (int32 i = 0; i < count; i++)
+					row[i] = pixel[i * step];
+			} else {
+				for (int32 i = 0; i < count; i++, u += du, v += dv) {
+					int32 sx = (int64)u * sourceWidth / across - x;
+					int32 sy = (int64)v * sourceHeight / down - y;
+					row[i] = ((const uint32*)(src + sy * stride))[sx];
+				}
+			}
+			_CopyRowToFront((uint8*)row, start, py, count);
+			start += count;
+		}
+	}
+}
+
+
 void
 HWInterface::_CopyToFront(uint8* src, uint32 srcBPR, int32 x, int32 y,
 	int32 right, int32 bottom) const
 {
 	RenderingBuffer* frontBuffer = FrontBuffer();
 	RenderingBuffer* backBuffer = BackBuffer();
+	if (fSoftwareRotation != 0 && backBuffer != NULL) {
+		_CopyToFrontRotated(src, srcBPR, x, y, right, bottom);
+		return;
+	}
 	if (backBuffer != NULL && (backBuffer->Width() != frontBuffer->Width()
 			|| backBuffer->Height() != frontBuffer->Height())) {
 		_CopyToFrontScaled(src, srcBPR, x, y, right, bottom);
