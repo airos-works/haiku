@@ -1269,6 +1269,24 @@ IsRightToLeft()
 }
 
 
+// Convert logical (leading-to-trailing) coordinates to view coordinates.
+// Applying the same reflection to a physical rectangle recovers its layout
+// coordinates, so drawing and hit testing can share the same frames.
+inline float
+LayoutX(BRect bounds, float left, float width = 0)
+{
+	return IsRightToLeft() ? bounds.left + bounds.right - left - width : left;
+}
+
+
+inline BRect
+LayoutRect(BRect bounds, BRect rect)
+{
+	rect.OffsetTo(LayoutX(bounds, rect.left, rect.Width()), rect.top);
+	return rect;
+}
+
+
 inline Glyph
 Mirrored(Glyph glyph)
 {
@@ -2419,8 +2437,8 @@ public:
 			}
 			if (i > 0) {
 				SetHighColor(skin.controlBorder);
-				StrokeLine(BPoint(segment.left - 1, plate.top),
-					BPoint(segment.left - 1, plate.bottom));
+				float x = Detail::IsRightToLeft() ? segment.right + 1 : segment.left - 1;
+				StrokeLine(BPoint(x, plate.top), BPoint(x, plate.bottom));
 			}
 			Segment& item = fSegments[i];
 			rgb_color text = selected ? skin.selectedText : skin.controlText;
@@ -2438,6 +2456,9 @@ public:
 				box.OffsetTo(floorf((segment.left + segment.right - glyph
 					- labelWidth) / 2), floorf((face.top + face.bottom - glyph)
 					/ 2));
+				BRect caption(box.right + glyph * 0.4f, segment.top,
+					box.right + labelWidth, segment.bottom);
+				box = Detail::LayoutRect(segment, box);
 				if (item.icon.IsSet()) {
 					item.icon.Draw(this, box, text);
 				} else {
@@ -2445,9 +2466,8 @@ public:
 					DrawGlyph(this, item.glyph, box, text);
 				}
 				if (labelled) {
-					DrawCentered(this, item.label.String(), BRect(box.right
-						+ glyph * 0.4f, segment.top, box.right + labelWidth,
-						segment.bottom), text, emboss);
+					DrawCentered(this, item.label.String(),
+						Detail::LayoutRect(segment, caption), text, emboss);
 				}
 			} else {
 				DrawCentered(this, item.label.String(),
@@ -2459,7 +2479,8 @@ public:
 				continue;
 			BRect segment = _SegmentRect(i, plate);
 			DrawBadge(this, fSegments[i].badge.String(),
-				BPoint(segment.right - be_plain_font->Size() * 0.6f, plate.top));
+				BPoint(Detail::LayoutX(segment, segment.right
+					- be_plain_font->Size() * 0.6f), plate.top));
 		}
 		if (IsFocus() && Window() != NULL && Window()->IsActive()) {
 			SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
@@ -2511,12 +2532,12 @@ public:
 		int32 current = Value() < 0 ? 0 : Value();
 		switch (bytes[0]) {
 			case B_LEFT_ARROW:
-				if (!fMomentary && current > 0)
-					Choose(current - 1);
+				if (!fMomentary)
+					Choose(current + (Detail::IsRightToLeft() ? 1 : -1));
 				break;
 			case B_RIGHT_ARROW:
-				if (!fMomentary && current < count - 1)
-					Choose(current + 1);
+				if (!fMomentary)
+					Choose(current + (Detail::IsRightToLeft() ? -1 : 1));
 				break;
 			case B_SPACE:
 			case B_ENTER:
@@ -2619,8 +2640,8 @@ private:
 		float right = face.left - 1;
 		for (int32 i = 0; i <= index; i++)
 			right += _SegmentWidth(i) * scale;
-		return BRect(roundf(left) + (index > 0 ? 1 : 0), face.top,
-			roundf(right), face.bottom);
+		return Detail::LayoutRect(face, BRect(roundf(left) + (index > 0 ? 1 : 0),
+			face.top, roundf(right), face.bottom));
 	}
 
 	std::vector<Segment> fSegments;
@@ -4872,8 +4893,8 @@ public:
 		float height = fminf(frame.Height() - 10, ControlHeight());
 		float top = floorf((frame.top + frame.bottom - height) / 2);
 		float right = frame.right - GroupInset() - IndexWidth() - 8;
-		return BRect(right - width, top, right,
-			top + height);
+		return Detail::LayoutRect(frame, BRect(right - width, top, right,
+			top + height));
 	}
 
 	// The buttons of the swipe actions, left of the Delete button.
@@ -4881,7 +4902,7 @@ public:
 	{
 		float right = frame.right - GroupInset() - IndexWidth() - 8;
 		BRect button = row->DeleteMessage() != NULL
-			? DeleteButtonRect(frame)
+			? Detail::LayoutRect(frame, DeleteButtonRect(frame))
 			: BRect(right, 0, right, 0);
 		BFont font(be_bold_font);
 		for (int32 i = 0; i <= action; i++) {
@@ -4893,7 +4914,7 @@ public:
 			button = BRect(button.left - width - 6, top, button.left - 6,
 				top + height);
 		}
-		return button;
+		return Detail::LayoutRect(frame, button);
 	}
 
 	BRect MinusRect(BRect frame) const
@@ -4902,7 +4923,7 @@ public:
 		float top = floorf((frame.top + frame.bottom - size) / 2);
 		float left = frame.left + ceilf(be_plain_font->Size() * 0.8f)
 			+ _GroupInset();
-		return BRect(left, top, left + size, top + size);
+		return Detail::LayoutRect(frame, BRect(left, top, left + size, top + size));
 	}
 
 	BRect GripRect(BRect frame) const
@@ -4911,7 +4932,7 @@ public:
 		float right = frame.right - ceilf(be_plain_font->Size() * 0.8f)
 			- _GroupInset() - (fShowsIndex ? _IndexWidth() : 0);
 		float top = floorf((frame.top + frame.bottom - size) / 2);
-		return BRect(right - size, top, right, top + size);
+		return Detail::LayoutRect(frame, BRect(right - size, top, right, top + size));
 	}
 
 	BRect DetailButtonRect(BRect frame) const
@@ -4920,7 +4941,7 @@ public:
 		float right = frame.right - be_plain_font->Size() - _GroupInset()
 			- (fShowsIndex ? _IndexWidth() : 0);
 		float top = floorf((frame.top + frame.bottom - size) / 2);
-		return BRect(right - size, top, right, top + size);
+		return Detail::LayoutRect(frame, BRect(right - size, top, right, top + size));
 	}
 
 	bool CanReorder() const { return fEditing && fReorderMessage != NULL; }
@@ -5182,8 +5203,8 @@ private:
 	BRect _IndexRect() const
 	{
 		BRect bounds = Bounds();
-		return BRect(bounds.right - _IndexWidth() + 1, bounds.top,
-			bounds.right, bounds.bottom);
+		return Detail::LayoutRect(bounds, BRect(bounds.right - _IndexWidth() + 1,
+			bounds.top, bounds.right, bounds.bottom));
 	}
 
 	void _IndexEntries(std::vector<BString>& letters,
@@ -5366,7 +5387,7 @@ private:
 				}
 				return true;
 			case kTouchSwipe:
-				fTouchMoved.x -= pixelsX;
+				fTouchMoved.x += Detail::IsRightToLeft() ? pixelsX : -pixelsX;
 				if (ended) {
 					// a swipe either way reveals; the other way hides
 					if (fabsf(fTouchMoved.x) > TargetSize() * 0.8f) {
@@ -5483,6 +5504,15 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 	float size = be_plain_font->Size();
 	rgb_color background = ui_color(B_LIST_BACKGROUND_COLOR);
 	rgb_color text = ui_color(B_LIST_ITEM_TEXT_COLOR);
+	const BRect rowFrame = frame;
+	auto layout = [rowFrame](BRect rect) {
+		return Detail::LayoutRect(rowFrame, rect);
+	};
+	auto textX = [rowFrame](float left, const BFont& font, const BString& text) {
+		return Detail::IsRightToLeft()
+			? Detail::LayoutX(rowFrame, left, font.StringWidth(text.String()))
+			: left;
+	};
 	bool grouped = table != NULL && table->IsGrouped();
 	int32 index = table != NULL ? table->IndexOf(this) : -1;
 	owner->PushState();
@@ -5494,8 +5524,8 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 			owner->SetFont(&font);
 			owner->SetDrawingMode(B_OP_ALPHA);
 			owner->SetHighColor(Detail::SectionCaptionColor());
-			owner->DrawString(fTitle.String(), BPoint(frame.left
-				+ table->GroupInset() + size, frame.bottom - size * 0.6f));
+			owner->DrawString(fTitle.String(), BPoint(textX(frame.left
+				+ table->GroupInset() + size, font, fTitle), frame.bottom - size * 0.6f));
 			owner->PopState();
 			return;
 		}
@@ -5508,7 +5538,7 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		owner->SetFont(&font);
 		font_height height;
 		font.GetHeight(&height);
-		DrawEngraved(owner, fTitle.String(), BPoint(frame.left + size,
+		DrawEngraved(owner, fTitle.String(), BPoint(textX(frame.left + size, font, fTitle),
 			floorf((frame.top + frame.bottom + height.ascent
 				- height.descent) / 2)), skin.controlText, skin.controlEmboss);
 		owner->PopState();
@@ -5534,7 +5564,7 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		for (size_t i = 0; i < lines.size(); i++) {
 			float x = grouped ? floorf((frame.left + frame.right
 				- font.StringWidth(lines[i].String())) / 2)
-				: frame.left + size;
+				: textX(frame.left + size, font, lines[i]);
 			owner->DrawString(lines[i].String(), BPoint(x, y));
 			y += ceilf(height.ascent + height.descent + height.leading);
 		}
@@ -5553,7 +5583,7 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		radius = ceilf(size * 0.8f);
 		// the card, rounded at the ends of its section
 		owner->SetHighColor(MixColors(background, text, 0.22f));
-		BRect outline = card;
+		BRect outline = layout(card);
 		if (first || last) {
 			BRect rounded = outline;
 			if (!first)
@@ -5576,8 +5606,8 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 			text = make_color(255, 255, 255);
 		if (!last) {
 			owner->SetHighColor(MixColors(background, text, 0.16f));
-			owner->StrokeLine(BPoint(card.left + 1, frame.bottom),
-				BPoint(card.right - 1, frame.bottom));
+			owner->StrokeLine(BPoint(outline.left + 1, frame.bottom),
+				BPoint(outline.right - 1, frame.bottom));
 		}
 	} else {
 		if (selected) {
@@ -5592,7 +5622,6 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		owner->StrokeLine(BPoint(frame.left, frame.bottom),
 			BPoint(frame.right, frame.bottom));
 	}
-	BRect rowFrame = frame;
 	frame = card;
 	float left = frame.left + size;
 	bool editing = table != NULL && table->IsEditing();
@@ -5617,7 +5646,7 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 			owner->SetHighColor(MixColors(background, text, 0.35f));
 			owner->StrokeEllipse(circle);
 		}
-		left = circle.right + size * 0.8f;
+		left = layout(circle).right + size * 0.8f;
 	} else if (deletable || insertable) {
 		BRect minus = table->MinusRect(rowFrame);
 		owner->SetDrawingMode(B_OP_ALPHA);
@@ -5648,7 +5677,7 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 					(minus.top + minus.bottom) / 2));
 		}
 		owner->SetPenSize(1);
-		left = minus.right + size * 0.8f;
+		left = layout(minus).right + size * 0.8f;
 	}
 	float picture = ceilf(fminf(frame.Height() - size, size * 2.2f));
 	BRect box(left, floorf((frame.top + frame.bottom - picture) / 2),
@@ -5664,11 +5693,11 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		BRect target(0, 0, width - 1, height - 1);
 		target.OffsetTo(floorf((box.left + box.right - width) / 2),
 			floorf((box.top + box.bottom - height) / 2));
-		owner->DrawBitmap(fIcon, source, target, B_FILTER_BITMAP_BILINEAR);
+		owner->DrawBitmap(fIcon, source, layout(target), B_FILTER_BITMAP_BILINEAR);
 		left = box.right + size * 0.8f;
 	} else if (fGlyph != B_GLYPH_NONE) {
 		rgb_color tint = fHasGlyphTint ? fTint : MakeTint();
-		DrawGlyph(owner, fGlyph, box.InsetByCopy(picture * 0.08f,
+		DrawGlyph(owner, fGlyph, layout(box).InsetByCopy(picture * 0.08f,
 			picture * 0.08f), selected ? text : tint);
 		left = box.right + size * 0.8f;
 	}
@@ -5684,9 +5713,9 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 			owner->SetFont(&bold);
 			DrawCentered(owner, DeleteLabel(), button,
 				make_color(255, 255, 255), make_color(0, 0, 0, 110));
-			right = button.left - size * 0.5f;
+			right = layout(button).left - size * 0.5f;
 		} else
-			right = button.right;
+			right = layout(button).right;
 		for (int32 i = 0; i < (int32)fSwipeActions.size(); i++) {
 			BRect action = table->SwipeActionRect(rowFrame, this, i);
 			rgb_color color = fSwipeActions[i].color;
@@ -5696,7 +5725,7 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 			owner->SetFont(&bold);
 			DrawCentered(owner, fSwipeActions[i].label.String(), action,
 				make_color(255, 255, 255), make_color(0, 0, 0, 110));
-			right = action.left - size * 0.5f;
+			right = layout(action).left - size * 0.5f;
 		}
 	} else if (editing && table->CanReorder() && !multiple) {
 		// the grip: three lines
@@ -5707,7 +5736,7 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 			owner->FillRect(BRect(grip.left, y, grip.right,
 				y + fmaxf(1.0f, roundf(size * 0.12f)) - 1));
 		}
-		right = grip.left - size * 0.6f;
+		right = layout(grip).left - size * 0.6f;
 	} else if (fAccessory == B_ROW_SWITCH) {
 		float height = BMobileKit::Detail::SwitchHeight();
 		float width = BMobileKit::Detail::SwitchWidth();
@@ -5717,13 +5746,13 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		rgb_color top = BMobileKit::Detail::MakeColor(40, 104, 214);
 		rgb_color bottom = BMobileKit::Detail::MakeColor(92, 156, 246);
 		BMobileKit::Detail::TintColors(top, bottom);
-		BMobileKit::Detail::DrawSwitch(owner, track, fSwitch ? 1 : 0, true,
+		BMobileKit::Detail::DrawSwitch(owner, layout(track), fSwitch ? 1 : 0, true,
 			BMobileKit::Detail::KitString("ON"), BMobileKit::Detail::KitString("OFF"), top, bottom);
 		right = track.left - size * 0.6f;
 	} else if (fAccessory == B_ROW_DETAIL_BUTTON) {
 		BRect button = table != NULL
 			? table->DetailButtonRect(rowFrame)
-			: BRect(right - size * 1.9f, frame.top, right, frame.bottom);
+			: layout(BRect(right - size * 1.9f, frame.top, right, frame.bottom));
 		owner->SetDrawingMode(B_OP_ALPHA);
 		owner->SetHighColor(255, 255, 255);
 		owner->FillEllipse(button);
@@ -5738,7 +5767,7 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		DrawGlyph(owner, B_GLYPH_CHEVRON, BRect(center.x - glyph / 2,
 			center.y - glyph / 2, center.x + glyph / 2, center.y + glyph / 2),
 			make_color(255, 255, 255));
-		right = button.left - size * 0.6f;
+		right = layout(button).left - size * 0.6f;
 	} else if (fAccessory == B_ROW_CHEVRON || fAccessory == B_ROW_CHECK) {
 		float glyph = ceilf(size * 1.6f);
 		BRect accessory(right - glyph, floorf((frame.top + frame.bottom
@@ -5749,7 +5778,7 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		if (selected)
 			color = text;
 		DrawGlyph(owner, fAccessory == B_ROW_CHEVRON ? B_GLYPH_CHEVRON
-			: B_GLYPH_CHECK, accessory, color);
+			: B_GLYPH_CHECK, layout(accessory), color);
 		right = accessory.left - size * 0.6f;
 	}
 	if (!fBadge.IsEmpty() && !confirming) {
@@ -5765,9 +5794,9 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		owner->SetDrawingMode(B_OP_ALPHA);
 		owner->SetHighColor(selected ? make_color(255, 255, 255)
 			: BMobileKit::Detail::MakeColor(140, 152, 176));
-		owner->FillRoundRect(pill, height / 2, height / 2);
+		owner->FillRoundRect(layout(pill), height / 2, height / 2);
 		owner->SetFont(&bold);
-		DrawCentered(owner, fBadge.String(), pill, selected ? skin.fillBottom
+		DrawCentered(owner, fBadge.String(), layout(pill), selected ? skin.fillBottom
 			: make_color(255, 255, 255), BMobileKit::Detail::MakeColor(0, 0, 0, 0));
 		right = pill.left - size * 0.6f;
 	}
@@ -5785,8 +5814,8 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		owner->SetFont(&title);
 		owner->SetHighColor(selected ? text : make_color(204, 34, 30));
 		float textWidth = title.StringWidth(shownTitle.String());
-		owner->DrawString(shownTitle.String(), BPoint(floorf((frame.left
-			+ frame.right - textWidth) / 2), floorf((frame.top + frame.bottom
+		owner->DrawString(shownTitle.String(), BPoint(floorf(Detail::LayoutX(rowFrame,
+			(frame.left + frame.right - textWidth) / 2, textWidth)), floorf((frame.top + frame.bottom
 				+ titleHeight.ascent - titleHeight.descent) / 2)));
 		owner->PopState();
 		return;
@@ -5806,10 +5835,11 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 			width - valueWidth - size);
 		owner->SetFont(&title);
 		owner->SetHighColor(text);
-		owner->DrawString(shownTitle.String(), BPoint(left, middle));
+		owner->DrawString(shownTitle.String(), BPoint(textX(left, title, shownTitle), middle));
 		owner->SetFont(&plain);
 		owner->SetHighColor(selected ? text : BMobileKit::Detail::RowValueColor());
-		owner->DrawString(value.String(), BPoint(right - valueWidth, middle));
+		owner->DrawString(value.String(), BPoint(Detail::LayoutX(rowFrame,
+			right - valueWidth, valueWidth), middle));
 		owner->PopState();
 		return;
 	}
@@ -5822,13 +5852,13 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		label.TruncateString(&shownLabel, B_TRUNCATE_END, column - size * 0.6f);
 		owner->SetFont(&label);
 		owner->SetHighColor(selected ? text : BMobileKit::Detail::RowValueColor());
-		owner->DrawString(shownLabel.String(), BPoint(left + column
-			- size * 0.6f - label.StringWidth(shownLabel.String()), middle));
+		owner->DrawString(shownLabel.String(), BPoint(textX(left + column
+			- size * 0.6f - label.StringWidth(shownLabel.String()), label, shownLabel), middle));
 		BString value(fDetail);
 		title.TruncateString(&value, B_TRUNCATE_END, width - column);
 		owner->SetFont(&title);
 		owner->SetHighColor(text);
-		owner->DrawString(value.String(), BPoint(left + column, middle));
+		owner->DrawString(value.String(), BPoint(textX(left + column, title, value), middle));
 		owner->PopState();
 		return;
 	}
@@ -5856,7 +5886,8 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 	owner->SetFont(&title);
 	owner->SetHighColor(text);
 	for (size_t i = 0; i < titleLines.size(); i++) {
-		owner->DrawString(titleLines[i].String(), BPoint(left, baseline));
+		owner->DrawString(titleLines[i].String(),
+			BPoint(textX(left, title, titleLines[i]), baseline));
 		baseline += titleLine;
 	}
 	if (!detailLines.empty()) {
@@ -5865,7 +5896,8 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		baseline += -titleLine + titleHeight.descent + size * 0.2f
 			+ detailHeight.ascent;
 		for (size_t i = 0; i < detailLines.size(); i++) {
-			owner->DrawString(detailLines[i].String(), BPoint(left, baseline));
+			owner->DrawString(detailLines[i].String(),
+				BPoint(textX(left, detail, detailLines[i]), baseline));
 			baseline += detailLine;
 		}
 	}
@@ -5992,6 +6024,7 @@ public:
 		BRect rect(0, 0, cardWidth - 1, cardHeight - 1);
 		rect.OffsetTo(gap + column * (cardWidth + gap),
 			gap + row * (cardHeight + gap));
+		rect = Detail::LayoutRect(Bounds(), rect);
 		if (index == fSwiping)
 			rect.OffsetBy(fSwipe, 0);
 		return rect;
@@ -6123,8 +6156,8 @@ public:
 		int32 next = index;
 		if (numBytes == 1) {
 			switch (bytes[0]) {
-				case B_LEFT_ARROW: next = index - 1; break;
-				case B_RIGHT_ARROW: next = index + 1; break;
+				case B_LEFT_ARROW: next += Detail::IsRightToLeft() ? 1 : -1; break;
+				case B_RIGHT_ARROW: next += Detail::IsRightToLeft() ? -1 : 1; break;
 				case B_UP_ARROW: next = index - fColumns; break;
 				case B_DOWN_ARROW: next = index + fColumns; break;
 				case B_ENTER: case B_SPACE:
@@ -6214,8 +6247,8 @@ private:
 	BRect _CloseRect(BRect card) const
 	{
 		float strip = _Strip();
-		return BRect(card.right - strip, card.top, card.right,
-			card.top + strip - 1);
+		return Detail::LayoutRect(card, BRect(card.right - strip, card.top,
+			card.right, card.top + strip - 1));
 	}
 
 	void _DrawEmpty(BRect bounds)
@@ -6324,6 +6357,7 @@ private:
 		BRect icon(0, 0, iconSize - 1, iconSize - 1);
 		icon.OffsetTo(header.left + floorf(strip * 0.25f),
 			floorf((header.top + header.bottom - iconSize) / 2));
+		icon = Detail::LayoutRect(card, icon);
 		if (item.icon != NULL) {
 			SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
 			DrawBitmap(item.icon, item.icon->Bounds(), icon,
@@ -6343,15 +6377,15 @@ private:
 		BFont font(be_bold_font);
 		font.SetSize(be_plain_font->Size());
 		SetFont(&font);
-		BRect title(icon.right + floorf(strip * 0.2f), header.top,
-			close.left, header.bottom);
+		BRect title(Detail::LayoutRect(card, icon).right + floorf(strip * 0.2f),
+			header.top, Detail::LayoutRect(card, close).left, header.bottom);
 		BString shown(item.title);
 		font.TruncateString(&shown, B_TRUNCATE_END, title.Width());
 		font_height height;
 		font.GetHeight(&height);
 		SetHighColor(skin.controlText);
-		DrawString(shown.String(), BPoint(title.left,
-			floorf((title.top + title.bottom + height.ascent
+		DrawString(shown.String(), BPoint(Detail::LayoutX(card, title.left,
+			font.StringWidth(shown.String())), floorf((title.top + title.bottom + height.ascent
 				- height.descent) / 2)));
 		// the picture of the page, its top filling the card's width
 		BRect picture(card.left, header.bottom + 1, card.right, card.bottom);
@@ -6533,7 +6567,8 @@ public:
 		float width = _TabWidth();
 		BRect bounds = Bounds();
 		float left = bounds.left + index * width - fScroll;
-		return BRect(left, bounds.top + 3, left + width - 1, bounds.bottom);
+		return Detail::LayoutRect(bounds, BRect(left, bounds.top + 3,
+			left + width - 1, bounds.bottom));
 	}
 
 	virtual void MouseDown(BPoint where)
@@ -6562,12 +6597,13 @@ public:
 			float pixels;
 			float delta = 0;
 			if (message->FindFloat("be:wheel_pixel_delta_x", &pixels) == B_OK)
-				delta = pixels;
+				delta = Detail::IsRightToLeft() ? -pixels : pixels;
 			if (delta == 0 && message->FindFloat("be:wheel_pixel_delta_y",
 					&pixels) == B_OK)
 				delta = pixels;
 			if (delta == 0) {
-				delta = (message->GetFloat("be:wheel_delta_x", 0)
+				float x = message->GetFloat("be:wheel_delta_x", 0);
+				delta = ((Detail::IsRightToLeft() ? -x : x)
 					+ message->GetFloat("be:wheel_delta_y", 0)) * _TabWidth()
 					/ 2;
 			}
@@ -6601,7 +6637,8 @@ private:
 	BRect _CloseRect(BRect tab) const
 	{
 		float size = tab.Height();
-		return BRect(tab.left + 2, tab.top, tab.left + 2 + size, tab.bottom);
+		return Detail::LayoutRect(tab, BRect(tab.left + 2, tab.top,
+			tab.left + 2 + size, tab.bottom));
 	}
 
 	void _ScrollTo(float scroll)
@@ -6666,7 +6703,8 @@ private:
 		float size = be_plain_font->Size();
 		BRect content(tab.left + slope, tab.top, tab.right - slope, tab.bottom);
 		if (lit) {
-			BRect close = _CloseRect(tab).OffsetByCopy(slope * 0.6f, 0);
+			BRect close = _CloseRect(tab).OffsetByCopy(
+				Detail::IsRightToLeft() ? -slope * 0.6f : slope * 0.6f, 0);
 			float cross = floorf(close.Height() * 0.55f);
 			BRect box(0, 0, cross, cross);
 			box.OffsetTo(floorf((close.left + close.right - cross) / 2),
@@ -6688,6 +6726,9 @@ private:
 			left = fmaxf(left, content.left + icon * 1.4f);
 		BRect iconRect(left, floorf((tab.top + tab.bottom - icon) / 2),
 			left + icon - 1, floorf((tab.top + tab.bottom - icon) / 2) + icon - 1);
+		float textLeft = Detail::LayoutX(tab, iconRect.right + 1 + size * 0.4f,
+			textWidth);
+		iconRect = Detail::LayoutRect(tab, iconRect);
 		if (item.icon != NULL) {
 			PushState();
 			SetDrawingMode(B_OP_ALPHA);
@@ -6705,8 +6746,8 @@ private:
 		rgb_color text = skin.controlText;
 		if (!lit && !IsDarkSkin())
 			text = MixColors(text, make_color(0, 0, 0), 0.5f);
-		DrawEngraved(this, title.String(), BPoint(iconRect.right + 1
-			+ size * 0.4f, floorf((tab.top + tab.bottom + height.ascent
+		DrawEngraved(this, title.String(), BPoint(textLeft,
+			floorf((tab.top + tab.bottom + height.ascent
 				- height.descent) / 2)), text, skin.controlEmboss);
 	}
 
@@ -6767,6 +6808,8 @@ public:
 		fSheet = new Sheet(this, title);
 		AddChild(fSheet);
 	}
+
+	void SetCancelLabel(const char* label) { fSheet->SetCancelLabel(label); }
 
 	// A button in the column.
 	void AddAction(const char* label, const BMessage& action,
@@ -6942,6 +6985,12 @@ private:
 		// A panel beside a view: rounded, no Cancel.
 		void SetPanel(bool panel) { fPanel = panel; }
 
+		void SetCancelLabel(const char* label)
+		{
+			fCancelLabel = label;
+			Invalidate();
+		}
+
 		const BMessage* ActionAt(int32 index) const
 		{
 			if (index < 0 || index >= (int32)fChoices.size())
@@ -7030,9 +7079,14 @@ private:
 
 		virtual void KeyDown(const char* bytes, int32 numBytes)
 		{
-			int32 count = (int32)fChoices.size() + 1;
-			if (numBytes == 1) {
-				switch (bytes[0]) {
+			int32 count = (int32)fChoices.size() + (fPanel ? 0 : 1);
+			if (numBytes == 1 && count > 0) {
+				char key = bytes[0];
+				if (Detail::IsRightToLeft() && key == B_LEFT_ARROW)
+					key = B_RIGHT_ARROW;
+				else if (Detail::IsRightToLeft() && key == B_RIGHT_ARROW)
+					key = B_LEFT_ARROW;
+				switch (key) {
 					case B_DOWN_ARROW: case B_RIGHT_ARROW: case B_TAB:
 						fFocus = (fFocus + 1) % count;
 						_Reveal(fFocus);
@@ -7080,7 +7134,8 @@ private:
 					continue;
 				any = true;
 				float left = margin + column * (tile + gap);
-				fRects[i] = BRect(left, y, left + tile - 1, y + tile - 1);
+				fRects[i] = Detail::LayoutRect(BRect(0, 0, width - 1, 0),
+					BRect(left, y, left + tile - 1, y + tile - 1));
 				if (++column == perRow) {
 					column = 0;
 					y += tile + caption;
@@ -7237,17 +7292,20 @@ private:
 				BRect box(rect.left + size, floorf((rect.top + rect.bottom
 					- glyph) / 2), rect.left + size + glyph,
 					floorf((rect.top + rect.bottom + glyph) / 2));
-				DrawGlyph(this, B_GLYPH_CHECK, box, pressed ? text
+				DrawGlyph(this, B_GLYPH_CHECK, Detail::LayoutRect(rect, box), pressed ? text
 					: Detail::MakeColor(30, 92, 210));
 			}
 			float inset = choice != NULL && choice->checked >= 0
 				? size * 2.6f : size;
-			DrawCentered(this, cancel ? Detail::KitString("Cancel")
-				: choice->label.String(), rect.InsetByCopy(inset, 0), text,
+			const char* label = cancel ? fCancelLabel.String() : choice->label.String();
+			if (cancel && fCancelLabel.IsEmpty())
+				label = Detail::KitString("Cancel");
+			DrawCentered(this, label, rect.InsetByCopy(inset, 0), text,
 				emboss);
 		}
 
 		BString fTitle;
+		BString fCancelLabel;
 		std::vector<Choice> fChoices;
 		std::vector<BRect> fRects;
 		BRect fTitleRect;
