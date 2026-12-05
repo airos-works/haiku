@@ -86,6 +86,8 @@ TaskSwitcherView::Open(const std::vector<TrackedWindow>& windows)
 		card.icon = NULL;
 		app_info info;
 		if (be_roster->GetRunningAppInfo(window.team, &info) == B_OK) {
+			card.signature = info.signature;
+			card.signature.ToLower();
 			card.icon = new BBitmap(BRect(0, 0, kIcon - 1, kIcon - 1), B_RGBA32);
 			if (BNodeInfo::GetTrackerIcon(&info.ref, card.icon,
 					(icon_size)kIcon) != B_OK) {
@@ -309,6 +311,11 @@ TaskSwitcherView::RenderContent(BView* view)
 			view->DrawString(label, BPoint(strip.left
 				+ (strip.Width() - badge.StringWidth(label)) / 2, strip.bottom - S(9)));
 		}
+		auto badge = fBadges.find(card.signature);
+		if (badge != fBadges.end()) {
+			Theme::DrawBadge(view, badge->second,
+				BPoint(frame.left + S(100), frame.top + S(10)), S(70));
+		}
 		BFont title(be_plain_font);
 		title.SetSize(F(17));
 		BString text = card.title;
@@ -344,4 +351,18 @@ TaskSwitcherView::_Clear()
 	for (Card& card : fCards)
 		delete card.icon;
 	fCards.clear();
+}
+
+
+void
+TaskSwitcherView::SetBadge(const char* signature, const char* badge)
+{
+	BString key(signature);
+	key.ToLower();
+	if (badge[0] != 0)
+		fBadges[key] = badge;
+	else
+		fBadges.erase(key);
+	if (!Window()->IsHidden())
+		Render();
 }

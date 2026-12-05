@@ -34,6 +34,7 @@ public:
 
 			void				Open(const std::vector<TrackedWindow>& windows);
 			void				Close();
+			void SetBadge(const char* signature, const char* badge);
 			void				Capture(const TrackedWindow& window);
 
 protected:
@@ -43,6 +44,7 @@ private:
 	struct Card {
 		int32		token;
 		BString		title;
+		BString		signature;
 		bool		mobile;
 		BBitmap*	icon;
 		BRect		frame;
@@ -54,6 +56,7 @@ private:
 
 
 			std::vector<Card>	fCards;
+			std::map<BString, BString> fBadges;
 			// kept between openings, by window token
 			std::map<int32, BBitmap*> fPreviews;
 

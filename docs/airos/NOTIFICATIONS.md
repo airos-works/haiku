@@ -47,3 +47,20 @@ kitty's OSC 99 notifications (`src/apps/terminal/TermView.cpp`).
 A notification_server without this support ignores the fields and launches the
 on-click application as before, so set both if the application has to work
 there too.
+
+## MobileShell
+
+While MobileShell is running, the notification server applies its usual
+filters and sends accepted notifications to the shell. A banner appears
+below the status bar. When its timer expires, the notification stays in
+the action drawer. Tap the banner or its row to open it. Notifications
+with extra buttons offer those actions along with Open.
+
+The drawer keeps the 50 most recent entries for this shell session. A
+matching source application, group and message ID updates an entry in
+place in the history and moves it to the top. Opening or clearing an
+entry sends the closed reply with `by_user` set. Eviction and shell
+shutdown send it with `by_user` cleared. A replacement sends no closed
+reply. The launcher and task switcher show the outstanding count for
+each application. An application can set its own count or text with
+`BMobileKit::SetApplicationBadge()`, including an empty badge.

@@ -26,7 +26,12 @@
 #include <math.h>
 
 
+class BView;
+class BString;
+
 namespace Theme {
+
+void DrawBadge(BView* view, const BString& label, BPoint corner, float maxWidth);
 
 float Scale();
 

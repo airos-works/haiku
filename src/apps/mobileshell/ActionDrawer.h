@@ -12,6 +12,7 @@
 
 #include "Glyphs.h"
 #include "Overlay.h"
+#include "NotificationCenter.h"
 #include "SystemStatus.h"
 
 #include <vector>
@@ -20,6 +21,9 @@
 class ActionDrawerView : public OverlayView {
 public:
 								ActionDrawerView(BRect frame);
+
+	virtual void MessageReceived(BMessage* message);
+			void SetNotifications(const std::vector<NoticeRow>& rows);
 
 	virtual	void				MouseDown(BPoint where);
 	virtual	void				MouseMoved(BPoint where, uint32 transit,
@@ -43,6 +47,16 @@ private:
 			float				_ContentLeft() const;
 			float				_ContentWidth() const;
 
+			BRect				_NoticeArea() const;
+			BRect				_ClearFrame() const;
+			int64				_NoticeAt(BPoint point) const;
+			void				_Scroll(float position);
+			std::vector<NoticeRow> fRows;
+			float				fScroll = 0;
+			float				fStartScroll = 0;
+			int64				fPressedNotice = -1;
+			bool				fListDrag = false;
+			bool				fClearPressed = false;
 			SystemStatus		fStatus;
 			bool				fKeyboardShown;
 			bool				fTracking;

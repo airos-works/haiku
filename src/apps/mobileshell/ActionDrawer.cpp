@@ -23,8 +23,9 @@ using Theme::S;
 using Theme::F;
 
 
-#define kTileTop S(196)
-#define kTileHeight S(132)
+#define kTileTop (Bounds().Height() < S(650) && !fRows.empty() ? S(12) : S(196))
+#define kTileHeight (Bounds().Height() < S(650) && !fRows.empty() ? S(96) : S(132))
+#define kNoticeHeight S(66)
 #define kSwipeClose S(40)
 
 
@@ -41,6 +42,7 @@ ActionDrawerView::ActionDrawerView(BRect frame)
 void
 ActionDrawerView::Open()
 {
+	fScroll = 0;
 	fStatus.Refresh();
 	static_cast<OverlayWindow*>(Window())->Open(this);
 	StartAnimation(true);
@@ -69,6 +71,10 @@ ActionDrawerView::MouseDown(BPoint where)
 	fTracking = true;
 	fDownPoint = where;
 	fPressed = _TileAt(where);
+	fStartScroll = fScroll;
+	fPressedNotice = _NoticeAt(where);
+	fClearPressed = !fRows.empty() && _ClearFrame().Contains(where);
+	fListDrag = false;
 	SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
 	Render();
 }
@@ -78,6 +84,13 @@ void
 ActionDrawerView::MouseMoved(BPoint where, uint32 transit,
 	const BMessage* dragMessage)
 {
+	if (fTracking && _NoticeArea().Contains(fDownPoint)) {
+		if (fabsf(where.y - fDownPoint.y) > S(6))
+			fListDrag = true;
+		if (fListDrag)
+			_Scroll(fStartScroll + fDownPoint.y - where.y);
+		return;
+	}
 	if (fTracking && fDownPoint.y - where.y > kSwipeClose) {
 		fTracking = false;
 		fPressed = -1;
@@ -93,8 +106,19 @@ ActionDrawerView::MouseUp(BPoint where)
 	bool tap = fTracking;
 	fTracking = false;
 	fPressed = -1;
-	if (!tap)
+	if (!tap || fListDrag)
 		return;
+	if (fClearPressed && _ClearFrame().Contains(where)) {
+		be_app->PostMessage(kClearNotices);
+		return;
+	}
+	if (fPressedNotice >= 0 && fPressedNotice == _NoticeAt(where)) {
+		BMessage message(kOpenNotice);
+		message.AddInt64("serial", fPressedNotice);
+		message.AddPoint("where", ConvertToScreen(where));
+		be_app->PostMessage(&message);
+		return;
+	}
 
 	if (where.y > _PanelHeight()) {
 		Close();
@@ -156,13 +180,15 @@ ActionDrawerView::RenderContent(BView* view)
 	font.SetFlags(B_FORCE_ANTIALIASING);
 	view->SetFont(&font);
 	view->SetHighColor(Theme::kText);
-	view->DrawString(text.String(), BPoint(left + S(8), offset + S(104)));
+	if (kTileTop > S(100))
+		view->DrawString(text.String(), BPoint(left + S(8), offset + S(104)));
 	text = date_text();
 	font.SetSize(F(19));
 	font.SetFace(B_REGULAR_FACE);
 	view->SetFont(&font);
 	view->SetHighColor(Theme::kTextDim);
-	view->DrawString(text.String(), BPoint(left + S(10), offset + S(146)));
+	if (kTileTop > S(100))
+		view->DrawString(text.String(), BPoint(left + S(10), offset + S(146)));
 
 	// Tiles
 	struct { Glyph glyph; const char* label; } const kTiles[] = {
@@ -186,7 +212,7 @@ ActionDrawerView::RenderContent(BView* view)
 		float glyph = S(36);
 		BRect icon(0, 0, glyph, glyph);
 		icon.OffsetTo(frame.left + floorf((frame.Width() - glyph) / 2),
-			frame.top + S(24));
+			frame.top + (kTileHeight < S(120) ? S(8) : S(24)));
 		draw_glyph(view, kTiles[i].glyph, icon, Theme::kText);
 
 		font.SetSize(F(15));
@@ -195,7 +221,7 @@ ActionDrawerView::RenderContent(BView* view)
 		view->SetHighColor(Theme::kText);
 		view->DrawString(kTiles[i].label,
 			BPoint(frame.left + floorf((frame.Width() - width) / 2),
-				frame.top + S(92)));
+				frame.bottom - S(40)));
 
 		if (i == kTileNetwork) {
 			BString detail = fStatus.network == kNetworkOffline ? "Offline"
@@ -208,8 +234,34 @@ ActionDrawerView::RenderContent(BView* view)
 			view->SetHighColor(on ? Theme::kText : Theme::kTextDim);
 			view->DrawString(detail.String(),
 				BPoint(frame.left + floorf((frame.Width() - width) / 2),
-					frame.top + S(114)));
+					frame.bottom - S(18)));
 		}
+	}
+
+	if (!fRows.empty()) {
+		BRect clear = _ClearFrame().OffsetByCopy(0, offset);
+		font = *be_bold_font;
+		font.SetSize(F(18));
+		view->SetFont(&font);
+		view->SetHighColor(Theme::kText);
+		view->DrawString("Notifications", BPoint(left, clear.bottom - S(14)));
+		view->DrawString("Clear", BPoint(clear.right - font.StringWidth("Clear"),
+			clear.bottom - S(14)));
+
+		BRect area = _NoticeArea().OffsetByCopy(0, offset);
+		view->PushState();
+		view->ClipToRect(area);
+		BRect row(area.left, area.top - fScroll, area.right,
+			area.top - fScroll + kNoticeHeight - 1);
+		for (const NoticeRow& notice : fRows) {
+			if (area.Intersects(row)) {
+				view->SetHighColor(Theme::kSurface);
+				view->FillRoundRect(row.InsetByCopy(0, 1), S(8), S(8));
+				notice.Draw(view, row);
+			}
+			row.OffsetBy(0, kNoticeHeight);
+		}
+		view->PopState();
 	}
 
 	// the grabber, to push the drawer back up
@@ -259,5 +311,67 @@ ActionDrawerView::_TileAt(BPoint where) const
 float
 ActionDrawerView::_PanelHeight() const
 {
-	return kTileTop + kTileHeight + S(56);
+	if (fRows.empty())
+		return kTileTop + kTileHeight + S(56);
+	return std::min(Bounds().Height(), _ClearFrame().bottom + 1
+		+ kNoticeHeight * fRows.size() + S(36));
+}
+
+
+BRect
+ActionDrawerView::_ClearFrame() const
+{
+	float right = _ContentLeft() + _ContentWidth();
+	float top = kTileTop + kTileHeight;
+	return BRect(right - S(96), top, right, top + S(56));
+}
+
+
+BRect
+ActionDrawerView::_NoticeArea() const
+{
+	if (fRows.empty())
+		return BRect();
+	return BRect(_ContentLeft(), _ClearFrame().bottom + 1,
+		_ContentLeft() + _ContentWidth(), _PanelHeight() - S(36));
+}
+
+
+int64
+ActionDrawerView::_NoticeAt(BPoint point) const
+{
+	BRect area = _NoticeArea();
+	if (!area.Contains(point))
+		return -1;
+	size_t index = (size_t)((point.y - area.top + fScroll) / kNoticeHeight);
+	return index < fRows.size() ? fRows[index].serial : -1;
+}
+
+
+void
+ActionDrawerView::_Scroll(float position)
+{
+	float limit = kNoticeHeight * fRows.size() - (_NoticeArea().Height() + 1);
+	fScroll = std::clamp(position, 0.0f, std::max(limit, 0.0f));
+	if (!Window()->IsHidden())
+		Render();
+}
+
+
+void
+ActionDrawerView::SetNotifications(const std::vector<NoticeRow>& rows)
+{
+	fRows = rows;
+	_Scroll(fScroll);
+}
+
+
+void
+ActionDrawerView::MessageReceived(BMessage* message)
+{
+	if (message->what == B_MOUSE_WHEEL_CHANGED) {
+		_Scroll(fScroll + message->GetFloat("be:wheel_delta_y", 0) * kNoticeHeight);
+		return;
+	}
+	OverlayView::MessageReceived(message);
 }

@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src apps mobileshell ;
 
-UsePrivateHeaders app interface shared ;
+UsePrivateHeaders app interface notification shared ;
 UsePrivateSystemHeaders ;
 
 Application MobileShell :
@@ -12,6 +12,7 @@ Application MobileShell :
 	HomeLayout.cpp
 	HomeScreen.cpp
 	Keyboard.cpp
+	NotificationCenter.cpp
 	Overlay.cpp
 	Panels.cpp
 	SavedState.cpp

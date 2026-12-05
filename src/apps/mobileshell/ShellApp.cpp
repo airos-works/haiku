@@ -33,6 +33,9 @@
 
 #include <Application.h>
 #include <Input.h>
+#include <MenuItem.h>
+#include <Notifications.h>
+#include <PopUpMenu.h>
 #include <MessageRunner.h>
 #include <Roster.h>
 #include <Screen.h>
@@ -88,6 +91,9 @@ public:
 
 private:
 			void				_LayoutWindows();
+			void				_RefreshNotices();
+			void				_HideBanner();
+			void				_SetBadge(const BString& signature, const BString& badge);
 			void				_SetKeyboard(bool show);
 			void				_UpdateWorkArea();
 			void				_UpdateHoldArea();
@@ -118,6 +124,13 @@ private:
 			KeyboardView*		fKeyboardView;
 			OverlayWindow*		fDrawerWindow;
 			ActionDrawerView*	fDrawer;
+			NotificationCenter fNotices;
+			std::map<BString, BString> fExplicitBadges;
+			std::map<BString, int32> fNoticeCounts;
+			PanelWindow* fBannerWindow = NULL;
+			NotificationBanner* fBanner = NULL;
+			int64 fBannerSerial = -1;
+			bigtime_t fBannerEnds = 0;
 			OverlayWindow*		fTasksWindow;
 			TaskSwitcherView*	fTasks;
 			EditMenuWindow*		fEditMenu;
@@ -243,6 +256,12 @@ ShellApp::ReadyToRun()
 	fDrawer = new ActionDrawerView(fDrawerWindow->Bounds());
 	fDrawerWindow->AddChild(fDrawer);
 
+	fBannerWindow = new PanelWindow(BRect(0, 0, 10, 10), "Notification banner");
+	fBanner = new NotificationBanner(fBannerWindow->Bounds());
+	fBannerWindow->AddChild(fBanner);
+	fBannerWindow->Hide();
+	fBannerWindow->Show();
+
 	fTasksWindow = new OverlayWindow(BRect(0, 0, 10, 10), "Task switcher");
 	fTasks = new TaskSwitcherView(fTasksWindow->Bounds());
 	fTasksWindow->AddChild(fTasks);
@@ -288,6 +307,7 @@ ShellApp::QuitRequested()
 {
 	if (fStarted) {
 		fStarted = false;
+		fNotices.Clear(false);
 		delete fPulse;
 		fPulse = NULL;
 		delete fTrackRunner;
@@ -304,7 +324,7 @@ ShellApp::QuitRequested()
 
 		// The shell's windows go first, so that the desktop comes back
 		// from under them in one piece.
-		BWindow* windows[] = { fEditMenu, fDrawerWindow, fTasksWindow,
+		BWindow* windows[] = { fBannerWindow, fEditMenu, fDrawerWindow, fTasksWindow,
 			fKeyboard, fStatusBar, fNavBar };
 		for (BWindow* window : windows) {
 			if (window != NULL && window->Lock()) {
@@ -355,6 +375,8 @@ ShellApp::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgPulse:
+			if (fBannerSerial >= 0 && system_time() >= fBannerEnds)
+				_HideBanner();
 			fStatusBar->PostMessage(kMsgPulse, fStatusView);
 			fHome->PostMessage(kMsgPulse, fHome->View());
 			break;
@@ -576,6 +598,7 @@ ShellApp::MessageReceived(BMessage* message)
 		}
 
 		case kMsgShowTasks:
+			_HideBanner();
 			if (fDrawerWindow->Lock()) {
 				if (!fDrawerWindow->IsHidden())
 					fDrawer->Close();
@@ -592,6 +615,7 @@ ShellApp::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgShowDrawer:
+			_HideBanner();
 			if (fDrawerWindow->Lock()) {
 				if (fDrawerWindow->IsHidden())
 					fDrawer->Open();
@@ -721,6 +745,75 @@ ShellApp::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMobileNotification:
+		{
+			BMessenger server(kNotificationServerSignature);
+			if (!fStarted || !server.IsValid()
+				|| server.Team() != message->ReturnAddress().Team()) {
+				message->SendReply(B_MESSAGE_NOT_UNDERSTOOD);
+				break;
+			}
+			// Acknowledge before drawing. Older shells leave delivery to
+			// the notification server's desktop window.
+			if (message->SendReply(kMobileNotification) != B_OK)
+				break;
+			const MobileNotice& notice = fNotices.Add(*message);
+			_RefreshNotices();
+			if (!_OverlayShown() && fBannerWindow->Lock()) {
+				fBanner->SetNotice(notice.row);
+				fBannerSerial = notice.row.serial;
+				fBannerEnds = system_time() + std::clamp<bigtime_t>(
+					message->GetInt64("timeout", 10000000), 1000000, 60000000);
+				if (fBannerWindow->IsHidden())
+					fBannerWindow->Show();
+				fBannerWindow->Unlock();
+			}
+			break;
+		}
+
+		case kClearNotices:
+			if (message->IsSourceRemote())
+				break;
+			fNotices.Clear(true);
+			_HideBanner();
+			_RefreshNotices();
+			break;
+
+		case kOpenNotice:
+		case kChooseNotice:
+		{
+			if (message->IsSourceRemote())
+				break;
+			int64 serial = message->GetInt64("serial", -1);
+			const MobileNotice* notice = fNotices.Find(serial);
+			if (notice == NULL)
+				break;
+			if (message->what == kOpenNotice && notice->archive.HasString("_buttons")) {
+				BPopUpMenu* menu = new BPopUpMenu("Notification actions", false, false);
+				BFont font(be_plain_font);
+				font.SetSize(std::max(font.Size(), BMobileKit::TargetSize() * 0.6f));
+				menu->SetFont(&font);
+				const char* label = "Open";
+				int32 button = 0;
+				do {
+					BMessage* action = new BMessage(kChooseNotice);
+					action->AddInt64("serial", serial);
+					action->AddInt32("button", button++);
+					menu->AddItem(new BMenuItem(label, action));
+				} while (notice->archive.FindString("_buttons", button - 1, &label) == B_OK);
+				menu->SetTargetForItems(be_app_messenger);
+				menu->SetAsyncAutoDestruct(true);
+				menu->Go(message->GetPoint("where", fScreen.LeftTop()), true, true, true);
+				break;
+			}
+			_HideOverlays(true);
+			if (serial == fBannerSerial)
+				_HideBanner();
+			fNotices.Remove(serial, message->GetInt32("button", 0), true);
+			_RefreshNotices();
+			break;
+		}
+
 		case BMobileKit::B_MOBILE_BADGE:
 		{
 			// only for the sender itself
@@ -730,14 +823,11 @@ ShellApp::MessageReceived(BMessage* message)
 					&info) != B_OK
 				|| strcasecmp(info.signature, signature) != 0)
 				break;
-			if (fHome->Lock()) {
-				for (AppEntry* app : fApps.Apps()) {
-					if (app->signature.ICompare(signature) == 0)
-						app->badge = message->GetString("badge", "");
-				}
-				fHome->View()->Invalidate();
-				fHome->Unlock();
-			}
+			BString key(signature);
+			key.ToLower();
+			BString badge(message->GetString("badge", ""));
+			fExplicitBadges[key] = badge;
+			_SetBadge(key, badge);
 			break;
 		}
 
@@ -777,11 +867,63 @@ ShellApp::MessageReceived(BMessage* message)
 
 /*!	Puts the shell's windows where they belong on the screen as it is now. */
 void
+ShellApp::_SetBadge(const BString& signature, const BString& badge)
+{
+	if (fTasksWindow->Lock()) {
+		fTasks->SetBadge(signature.String(), badge.String());
+		fTasksWindow->Unlock();
+	}
+	if (fHome->Lock()) {
+		if (AppEntry* app = fApps.FindBySignature(signature.String())) {
+			app->badge = badge;
+			fHome->View()->Invalidate();
+		}
+		fHome->Unlock();
+	}
+}
+
+
+void
+ShellApp::_RefreshNotices()
+{
+	auto counts = fNotices.Counts();
+	for (const auto& entry : fNoticeCounts) {
+		if (counts.find(entry.first) == counts.end() && !fExplicitBadges.count(entry.first))
+			_SetBadge(entry.first, "");
+	}
+	for (const auto& entry : counts) {
+		if (!fExplicitBadges.count(entry.first) && fNoticeCounts[entry.first] != entry.second) {
+			BString badge;
+			badge << entry.second;
+			_SetBadge(entry.first, badge);
+		}
+	}
+	fNoticeCounts.swap(counts);
+	if (fDrawerWindow->Lock()) {
+		fDrawer->SetNotifications(fNotices.Rows());
+		fDrawerWindow->Unlock();
+	}
+}
+
+
+void
+ShellApp::_HideBanner()
+{
+	if (fBannerWindow->Lock()) {
+		if (!fBannerWindow->IsHidden())
+			fBannerWindow->Hide();
+		fBannerSerial = -1;
+		fBannerWindow->Unlock();
+	}
+}
+
+
+void
 ShellApp::_LayoutWindows()
 {
 	fScreen = BScreen().Frame();
 
-	struct { BWindow* window; BRect frame; } placed[5];
+	struct { BWindow* window; BRect frame; } placed[6];
 	BRect frame = fScreen;
 	frame.bottom = frame.top + Theme::StatusBarHeight() - 1;
 	placed[0] = { fStatusBar, frame };
@@ -808,6 +950,11 @@ ShellApp::_LayoutWindows()
 	frame.bottom -= Theme::NavBarHeight();
 	placed[3] = { fDrawerWindow, frame };
 	placed[4] = { fTasksWindow, frame };
+	float width = std::min(frame.Width(), Theme::S(672));
+	frame.left += floorf((frame.Width() - width) / 2);
+	frame.right = frame.left + width;
+	frame.bottom = frame.top + Theme::S(68) - 1;
+	placed[5] = { fBannerWindow, frame };
 
 	for (auto& place : placed) {
 		if (!place.window->Lock())

@@ -198,6 +198,20 @@ NotificationWindow::MessageReceived(BMessage* message)
 				}
 
 				if (allow) {
+					BMessenger shell("application/x-vnd.airOS-MobileShell");
+					if (shell.IsValid()) {
+						BMessage notice(*message), accepted;
+						notice.what = kMobileNotification;
+						notice.RemoveName("_icon");
+						notice.SetInt64("timeout", timeout);
+						if (shell.SendMessage(&notice, &accepted, 100000, 500000)
+								== B_OK && accepted.what == kMobileNotification) {
+							delete notification;
+							reply.AddInt32("error", B_OK);
+							message->SendReply(&reply);
+							break;
+						}
+					}
 					BString groupName(notification->Group());
 					appview_t::iterator aIt = fAppViews.find(groupName);
 					AppGroupView* group = NULL;
@@ -218,9 +232,12 @@ NotificationWindow::MessageReceived(BMessage* message)
 					_ShowHide();
 
 					reply.AddInt32("error", B_OK);
-				} else
+				} else {
+					delete notification;
 					reply.AddInt32("error", B_NOT_ALLOWED);
+				}
 			} else {
+				delete notification;
 				reply.what = B_MESSAGE_NOT_UNDERSTOOD;
 				reply.AddInt32("error", B_ERROR);
 			}

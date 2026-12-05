@@ -27,6 +27,7 @@
 #include <MessageRunner.h>
 #include <Messenger.h>
 #include <Notification.h>
+#include <NotificationActions.h>
 #include <NumberFormat.h>
 #include <Path.h>
 #include <PropertyInfo.h>
@@ -383,53 +384,7 @@ NotificationView::MouseDown(BPoint point)
 				// the sender wants to know, rather than be launched
 				_Reply(fActivatedMessage, 0);
 			} else if (!closeRect.Contains(point)) {
-				entry_ref launchRef;
-				BString launchString;
-				BMessage argMsg(B_ARGV_RECEIVED);
-				BMessage refMsg(B_REFS_RECEIVED);
-				entry_ref appRef;
-				bool useArgv = false;
-				BList messages;
-				entry_ref ref;
-
-				if (fNotification->OnClickApp() != NULL
-					&& be_roster->FindApp(fNotification->OnClickApp(), &appRef)
-				   		== B_OK) {
-					useArgv = true;
-				}
-
-				if (fNotification->OnClickFile() != NULL
-					&& be_roster->FindApp(
-							(entry_ref*)fNotification->OnClickFile(), &appRef)
-				   		== B_OK) {
-					useArgv = true;
-				}
-
-				for (int32 i = 0; i < fNotification->CountOnClickRefs(); i++)
-					refMsg.AddRef("refs", fNotification->OnClickRefAt(i));
-				messages.AddItem((void*)&refMsg);
-
-				if (useArgv) {
-					int32 argc = fNotification->CountOnClickArgs() + 1;
-					BString arg;
-
-					BPath p(&appRef);
-					argMsg.AddString("argv", p.Path());
-
-					argMsg.AddInt32("argc", argc);
-
-					for (int32 i = 0; i < argc - 1; i++) {
-						argMsg.AddString("argv",
-							fNotification->OnClickArgAt(i));
-					}
-
-					messages.AddItem((void*)&argMsg);
-				}
-
-				if (fNotification->OnClickApp() != NULL)
-					be_roster->Launch(fNotification->OnClickApp(), &messages);
-				else
-					be_roster->Launch(fNotification->OnClickFile(), &messages);
+				LaunchNotification(*fNotification);
 			} else {
 				fCloseClicked = true;
 			}

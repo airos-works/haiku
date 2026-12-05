@@ -829,34 +829,9 @@ HomeView::_RenderCell(BView* view, const Cell& cell, float offset)
 		view->FillRoundRect(icon, Theme::Corner(), Theme::Corner());
 	}
 
-	if (cell.app != NULL && !cell.app->badge.IsEmpty()) {
-		// a red badge on the top right corner of the icon
-		BFont bold(be_bold_font);
-		bold.SetSize(F(15));
-		bold.SetFlags(B_FORCE_ANTIALIASING);
-		BString text = cell.app->badge;
-		bold.TruncateString(&text, B_TRUNCATE_END, iconSize);
-		float height = S(26);
-		float width = std::max(height, bold.StringWidth(text.String()) + S(14));
-		BRect badge(icon.right - width + S(8), icon.top - S(8),
-			icon.right + S(8), icon.top - S(8) + height - 1);
-		view->PushState();
-		view->SetDrawingMode(B_OP_ALPHA);
-		view->SetHighColor(255, 255, 255);
-		view->FillRoundRect(badge.InsetByCopy(-S(2), -S(2)), height / 2 + S(2),
-			height / 2 + S(2));
-		view->SetHighColor(220, 40, 34);
-		view->FillRoundRect(badge, height / 2, height / 2);
-		view->SetFont(&bold);
-		font_height metrics;
-		bold.GetHeight(&metrics);
-		view->SetHighColor(255, 255, 255);
-		view->DrawString(text.String(), BPoint(badge.left
-				+ floorf((badge.Width() - bold.StringWidth(text.String())) / 2),
-			badge.top + floorf((badge.Height() + metrics.ascent
-				- metrics.descent) / 2)));
-		view->PopState();
-	}
+	if (cell.app != NULL)
+		Theme::DrawBadge(view, cell.app->badge,
+			BPoint(icon.right + S(8), icon.top - S(8)), iconSize);
 
 	if (!cell.label)
 		return;

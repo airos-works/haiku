@@ -37,7 +37,7 @@ does not list itself among the running applications.
 | Navigation panel | `Panels.cpp` | Task switcher, home and close buttons; the keyboard's button on the right. Swiping up from the button panel opens the task switcher. Gesture navigation is available in Mobile preferences. |
 | Home screen | `HomeScreen.cpp` | Clock, favourite applications and a dock over the chosen picture or the workspace background, with a **Preferences** folder in the grid. An application's badge (a count or a word) is a red oval on its icon's corner. Swipe up (or tap the chevron) for the drawer with the applications declaring Mobile Kit support and the same folder among them by name; flick to scroll it, pull down to close it. |
 | Preferences folder | `HomeScreen.cpp` | The preferences panels declaring Mobile Kit support, in one place. Mobile preferences also has a shortcut in the default dock. Its tile shows the first nine panels' icons in small. Tapping it opens the folder over the dimmed screen, after iOS: a rounded panel with the name and a grid of the panels (up to six columns, fewer on a phone), scrolled with a finger when they do not fit. A tap outside it, its ✕ or the Home button closes it. |
-| Action drawer | `ActionDrawer.cpp` | Date and time, and quick settings: Network, Keyboard, Screenshot, Settings (opens the Preferences folder). |
+| Action drawer | `ActionDrawer.cpp` | Date and time, and quick settings: Network, Keyboard, Screenshot, Settings (opens the Preferences folder). Recent notifications stay below the tiles after their banners expire. Tap a row to open it or choose one of its actions. Clear dismisses the list. |
 | Task switcher | `TaskSwitcher.cpp` | A card for every open window, with a picture of it: tap to switch, ✕ to close. Desktop-only windows have a labeled card and can be closed. Swipe horizontally for more cards. |
 | Windows | `WindowTracker.cpp` | Each supported application window loses its border and fills the screen between the panels (above the keyboard while it is up). Windows that cannot be that size keep theirs, centred, with a line around them. |
 | Edit menu | `EditMenu.cpp` | Cut, Copy, Paste, Select all, the application's own items for the field and … over a selection a long press made (see below). The buttons type the shortcuts (Alt-X, -C, -V, -A) through the keyboard add-on, so they work in any application; … clicks the secondary button where the finger was held, for the application's own menu. A finger coming down elsewhere puts it away. |
@@ -204,7 +204,6 @@ where the previous touch had ended.
   draws them ([COLOR-EMOJI.md](COLOR-EMOJI.md)).
 - No dictation: the microphone key is waiting for the Neural Kit's speech
   recognition ([NEURAL-KIT.md](NEURAL-KIT.md)).
-- No list of notifications in the action drawer.
 - Only applications from the applications and preferences directories are
   listed, including the non-packaged `apps` and `preferences` folders of
   `/boot/system/non-packaged` and `~/config/non-packaged` (a panel copied to

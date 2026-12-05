@@ -15,6 +15,7 @@
 
 // Messages
 const uint32 kNotificationMessage = 'nssm';
+const uint32 kMobileNotification = 'mNtf';
 
 // Settings constants
 extern const char* kSettingsFile;
