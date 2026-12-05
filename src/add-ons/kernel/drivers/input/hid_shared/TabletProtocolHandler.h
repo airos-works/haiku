@@ -10,7 +10,9 @@
 
 #include <InterfaceDefs.h>
 
+#include <keyboard_mouse_driver.h>
 #include "ProtocolHandler.h"
+#include "HIDFinger.h"
 
 
 class HIDCollection;
@@ -30,7 +32,7 @@ public:
 								TabletProtocolHandler(HIDReport &report,
 									HIDReportItem &xAxis,
 									HIDReportItem &yAxis,
-									bool displayDigitizer);
+									bool displayDigitizer, HIDCollection& collection);
 
 	static	void				AddHandlers(HIDDevice &device,
 									HIDCollection &collection,
@@ -40,7 +42,8 @@ public:
 									size_t length);
 
 private:
-			status_t			_ReadReport(void *buffer, uint32 *cookie);
+			status_t			_ReadReport(touchscreen_movement& frame, uint32 *cookie);
+			bool				_ReadContacts(touchscreen_movement& frame);
 
 			HIDReport &			fReport;
 
@@ -64,6 +67,13 @@ private:
 			bigtime_t			fLastClickTime;
 			bigtime_t			fClickSpeed;
 			bool				fDisplayDigitizer;
+			HIDFinger			fFingers[kMaxTouchscreenContacts];
+			uint32				fFingerSlots = 0;
+			HIDReportItem*		fContactCount = NULL;
+			uint32				fRemaining = 0;
+			uint32				fContactTotal = 0;
+			touchscreen_contact	fContacts[kMaxTouchscreenContacts];
+			touchscreen_contact	fPrimary = {};
 };
 
 #endif // USB_TABLET_PROTOCOL_HANDLER_H

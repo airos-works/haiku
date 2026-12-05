@@ -1749,6 +1749,22 @@ InputServer::_UpdateMouseAndKeys(EventList& events)
 }
 
 
+BPoint
+InputServer::_AbsolutePosition(float x, float y, bool displayDigitizer) const
+{
+	BRect area = fFrame;
+	if (displayDigitizer) {
+		if (fTouchScreen.IsValid())
+			area = fTouchScreen;
+		if (fTouchRotation == 180) {
+			x = 1 - x;
+			y = 1 - y;
+		}
+	}
+	return BPoint(area.left + x * area.Width(), area.top + y * area.Height());
+}
+
+
 /*!	Frees events from unwanted fields, adds missing fields, and removes
 	unwanted events altogether.
 */
@@ -1796,20 +1812,8 @@ InputServer::_SanitizeEvents(EventList& events, BPoint& position)
 					// convert them to absolute screen position
 					// (the message is supposed to contain the original
 					// absolute coordinates as "be:tablet_x/y").
-					BRect area = fFrame;
-					if (event->GetBool("be:display_digitizer", false)) {
-						// A touch screen is on the built-in panel, not on
-						// the desktop around every monitor; a panel shown
-						// upside down has it upside down as well.
-						if (fTouchScreen.IsValid())
-							area = fTouchScreen;
-						if (fTouchRotation == 180) {
-							absX = 1 - absX;
-							absY = 1 - absY;
-						}
-					}
-					where.x = area.left + absX * area.Width();
-					where.y = area.top + absY * area.Height();
+					where = _AbsolutePosition(absX, absY,
+						event->GetBool("be:display_digitizer", false));
 
 					event->RemoveName("x");
 					event->RemoveName("y");
@@ -1835,6 +1839,16 @@ InputServer::_SanitizeEvents(EventList& events, BPoint& position)
 				event->AddInt32("modifiers", fKeyInfo.modifiers);
 				break;
 	   		}
+			case 'mTFr':
+			{
+				BPoint point;
+				for (int32 i = 0; event->FindPoint("where", i, &point) == B_OK; i++) {
+					point = _AbsolutePosition(point.x, point.y, true);
+					point.ConstrainTo(fFrame);
+					event->ReplacePoint("where", i, point);
+				}
+				break;
+			}
 			case B_KEY_DOWN:
 			case B_UNMAPPED_KEY_DOWN:
 				// add modifiers

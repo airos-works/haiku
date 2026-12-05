@@ -10,6 +10,7 @@
 #include <lock.h>
 
 #include "ProtocolHandler.h"
+#include "HIDFinger.h"
 
 
 class HIDCollection;
@@ -42,14 +43,6 @@ public:
 private:
 	static	const uint32		kMaxContacts = 10;
 	static	const uint32		kMaxButtons = 3;
-
-			struct Contact {
-				HIDReportItem*	tip;
-				HIDReportItem*	confidence;
-				HIDReportItem*	id;
-				HIDReportItem*	x;
-				HIDReportItem*	y;
-			};
 
 			// a contact touching in a frame
 			struct FrameContact {
@@ -89,7 +82,7 @@ private:
 			mutex				fConfigureLock;
 				// an open and the transport's thread may both configure
 
-			Contact				fContacts[kMaxContacts];
+			HIDFinger			fContacts[kMaxContacts];
 			uint32				fContactSlots;
 			HIDReportItem*		fContactCount;
 			HIDReportItem*		fButtons[kMaxButtons];

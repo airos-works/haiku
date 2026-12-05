@@ -26,7 +26,8 @@
 
 
 TabletProtocolHandler::TabletProtocolHandler(HIDReport &report,
-	HIDReportItem &xAxis, HIDReportItem &yAxis, bool displayDigitizer)
+	HIDReportItem &xAxis, HIDReportItem &yAxis, bool displayDigitizer,
+	HIDCollection& collection)
 	:
 	ProtocolHandler(report.Device(), "input/tablet/" DEVICE_PATH_SUFFIX "/",
 		0),
@@ -48,6 +49,17 @@ TabletProtocolHandler::TabletProtocolHandler(HIDReport &report,
 	fClickSpeed(250000),
 	fDisplayDigitizer(displayDigitizer)
 {
+	if (collection.UsagePage() == B_HID_USAGE_PAGE_DIGITIZER
+		&& collection.UsageID() == B_HID_UID_DIG_TOUCH_SCREEN) {
+		fFingerSlots = FindHIDFingers(collection, report, fFingers, kMaxTouchscreenContacts);
+		// A pen or a single-touch digitizer keeps its original report path.
+		if (fFingerSlots > 0 && fFingers[0].id == NULL && fFingerSlots == 1)
+			fFingerSlots = 0;
+		fContactCount = report.FindItem(B_HID_USAGE_PAGE_DIGITIZER,
+			B_HID_UID_DIG_CONTACT_COUNT);
+	}
+	memset(fButtons, 0, sizeof(fButtons));
+	memset(fSwitches, 0, sizeof(fSwitches));
 	uint32 buttonCount = 0;
 	uint32 switchCount = 0;
 
@@ -57,19 +69,17 @@ TabletProtocolHandler::TabletProtocolHandler(HIDReport &report,
 			continue;
 
 		if (item->UsagePage() == B_HID_USAGE_PAGE_BUTTON
-			&& item->UsageID() - 1 < B_MAX_MOUSE_BUTTONS) {
+			&& item->UsageID() - 1 < B_MAX_MOUSE_BUTTONS && buttonCount < B_MAX_MOUSE_BUTTONS) {
 			fButtons[buttonCount++] = item;
 		}
 
 		if (item->UsagePage() == B_HID_USAGE_PAGE_DIGITIZER
 			&& item->UsageID() >= B_HID_UID_DIG_TIP_SWITCH
-			&& item->UsageID() <= B_HID_UID_DIG_TABLET_PICK) {
+			&& item->UsageID() <= B_HID_UID_DIG_TABLET_PICK && switchCount < B_MAX_DIGITIZER_SWITCHES) {
 			fSwitches[switchCount++] = item;
 		}
 	}
 
-	fButtons[buttonCount] = NULL;
-	fSwitches[switchCount] = NULL;
 
 	fWheel = report.FindItem(B_HID_USAGE_PAGE_GENERIC_DESKTOP,
 		B_HID_UID_GD_WHEEL);
@@ -201,7 +211,7 @@ TabletProtocolHandler::AddHandlers(HIDDevice &device, HIDCollection &collection,
 			continue;
 
 		ProtocolHandler *newHandler = new(std::nothrow) TabletProtocolHandler(
-			*inputReport, *xAxis, *yAxis, displayDigitizer);
+			*inputReport, *xAxis, *yAxis, displayDigitizer, collection);
 		if (newHandler == NULL) {
 			TRACE("failed to allocated tablet protocol handler\n");
 			continue;
@@ -225,27 +235,27 @@ TabletProtocolHandler::Control(uint32 *cookie, uint32 op, void *buffer,
 			return IOGetDeviceName(name,buffer,length);
 		}
 
+		case MS_READ_TOUCHSCREEN:
+			if (fFingerSlots == 0)
+				return B_NOT_SUPPORTED;
+			if (buffer == NULL && length == 0)
+				return B_OK;
+			// fall through
 		case MS_READ:
 		{
-			if (length < sizeof(tablet_movement))
+			size_t size = op == MS_READ ? sizeof(tablet_movement) : sizeof(touchscreen_movement);
+			if (length < size)
 				return B_BUFFER_OVERFLOW;
-
-			while (true) {
-				tablet_movement movement;
-				status_t result = _ReadReport(&movement, cookie);
-				if (result == B_INTERRUPTED)
-					return result;
-				if (result == B_BUSY)
-					continue;
-
-				if (!IS_USER_ADDRESS(buffer)
-					|| user_memcpy(buffer, &movement, sizeof(movement))
-						!= B_OK) {
-					return B_BAD_ADDRESS;
-				}
-
+			touchscreen_movement frame = {};
+			status_t result;
+			do {
+				result = _ReadReport(frame, cookie);
+			} while (result == B_BUSY);
+			if (result != B_OK)
 				return result;
-			}
+			if (!IS_USER_ADDRESS(buffer) || user_memcpy(buffer, &frame, size) != B_OK)
+				return B_BAD_ADDRESS;
+			return B_OK;
 		}
 
 		case MS_NUM_EVENTS:
@@ -275,7 +285,7 @@ TabletProtocolHandler::Control(uint32 *cookie, uint32 op, void *buffer,
 
 
 status_t
-TabletProtocolHandler::_ReadReport(void *buffer, uint32 *cookie)
+TabletProtocolHandler::_ReadReport(touchscreen_movement& frame, uint32 *cookie)
 {
 	status_t result = fReport.WaitForReport(B_INFINITE_TIMEOUT);
 	if (result != B_OK) {
@@ -351,6 +361,22 @@ TabletProtocolHandler::_ReadReport(void *buffer, uint32 *cookie)
 	if (fInRange != NULL && fInRange->Extract() == B_OK && fInRange->Valid())
 		inRange = ((fInRange->Data() & 1) != 0);
 
+	if (fFingerSlots > 0) {
+		if (!_ReadContacts(frame)) {
+			fReport.DoneProcessing();
+			return B_BUSY;
+		}
+		if (frame.count > 0) {
+			uint32 index = 0;
+			while (index < frame.count && frame.contacts[index].id != fPrimary.id)
+				index++;
+			fPrimary = frame.contacts[index < frame.count ? index : 0];
+		}
+		axisAbsoluteData[0] = fPrimary.x;
+		axisAbsoluteData[1] = fPrimary.y;
+		inRange = true;
+		switches = frame.count > 0 ? B_TIP_SWITCH : 0;
+	}
 	fReport.DoneProcessing();
 	TRACE("got tablet report\n");
 
@@ -388,7 +414,7 @@ TabletProtocolHandler::_ReadReport(void *buffer, uint32 *cookie)
 
 	fLastSwitches = switches;
 
-	tablet_movement *info = (tablet_movement *)buffer;
+	tablet_movement* info = &frame.pointer;
 	memset(info, 0, sizeof(tablet_movement));
 
 	info->xpos = axisAbsoluteData[0];
@@ -405,4 +431,49 @@ TabletProtocolHandler::_ReadReport(void *buffer, uint32 *cookie)
 	info->wheel_ydelta = -wheelData;
 
 	return B_OK;
+}
+
+// A hybrid report starts a frame with a nonzero total and sends any
+// remaining slots in reports with a zero count. Tip-up slots count towards
+// that total, but do not belong in the snapshot of active contacts.
+bool
+TabletProtocolHandler::_ReadContacts(touchscreen_movement& frame)
+{
+	uint32 count = 0;
+	if (fContactCount != NULL && fContactCount->Extract() == B_OK && fContactCount->Valid())
+		count = fContactCount->Data();
+	if (count != 0 || fRemaining == 0) {
+		fContactTotal = 0;
+		fRemaining = fContactCount == NULL ? fFingerSlots : count;
+	}
+	uint32 slots = min_c(fRemaining, fFingerSlots);
+	for (uint32 i = 0; i < slots && fContactTotal < kMaxTouchscreenContacts; i++) {
+		HIDFinger& finger = fFingers[i];
+		if (finger.tip->Extract() != B_OK || !finger.tip->Valid() || !finger.tip->Data()
+			|| finger.x->Extract() != B_OK || !finger.x->Valid()
+			|| finger.y->Extract() != B_OK || !finger.y->Valid())
+			continue;
+		if (finger.confidence != NULL && finger.confidence->Extract() == B_OK
+			&& finger.confidence->Valid() && !finger.confidence->Data())
+			continue;
+		uint32 id = i;
+		if (finger.id != NULL) {
+			if (finger.id->Extract() != B_OK || !finger.id->Valid())
+				continue;
+			id = finger.id->Data();
+		}
+		bool duplicate = false;
+		for (uint32 j = 0; j < fContactTotal; j++)
+			duplicate |= fContacts[j].id == id;
+		if (!duplicate) {
+			fContacts[fContactTotal++] = { id, finger.x->ScaledFloatData(),
+				finger.y->ScaledFloatData() };
+		}
+	}
+	fRemaining -= slots;
+	if (fRemaining != 0)
+		return false;
+	frame.count = fContactTotal;
+	memcpy(frame.contacts, fContacts, frame.count * sizeof(touchscreen_contact));
+	return true;
 }

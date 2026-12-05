@@ -123,6 +123,13 @@ private:
 								// as it is
 			};
 
+			void				_ContactFrame(BMessage* message);
+			void				_SecondaryClick(BPoint where);
+			int32				fMultiDevice = -1;
+			bigtime_t			fContactStart = 0;
+			bool				fMultiTap = false;
+			BPoint				fTapPoints[2];
+			int32				fTapIDs[2];
 			bool				_Wanted(BPoint where);
 			bool				_Direct(BPoint where) const;
 			void				_Wake();
@@ -245,6 +252,12 @@ MobileTouchFilter::InitCheck()
 filter_result
 MobileTouchFilter::Filter(BMessage* message, BList* outList)
 {
+	if (message->what == 'mTFr') {
+		BAutolock lock(fLock);
+		_ContactFrame(message);
+		return B_DISPATCH_MESSAGE;
+	}
+
 	if (message->what != B_MOUSE_DOWN && message->what != B_MOUSE_MOVED
 		&& message->what != B_MOUSE_UP) {
 		return B_DISPATCH_MESSAGE;
@@ -262,6 +275,12 @@ MobileTouchFilter::Filter(BMessage* message, BList* outList)
 		return B_DISPATCH_MESSAGE;
 
 	BAutolock _(fLock);
+
+	if (fMultiDevice >= 0 && message->GetInt32("be:touch_device", -1) == fMultiDevice) {
+		if (message->what == B_MOUSE_UP)
+			fMultiDevice = -1;
+		return B_SKIP_MESSAGE;
+	}
 
 	// Nothing going on: only a press can change that.
 	if (message->what != B_MOUSE_DOWN && fState == kIdle)
@@ -467,9 +486,87 @@ MobileTouchFilter::Filter(BMessage* message, BList* outList)
 }
 
 
-/*!	Whether a press at \a where is one to look after: someone who still
-	runs asked for it there. Called with the lock held.
-*/
+void
+MobileTouchFilter::_SecondaryClick(BPoint where)
+{
+	// Move first so app_server targets the window under the tap.
+	uint32 what[] = { B_MOUSE_MOVED, B_MOUSE_DOWN, B_MOUSE_UP };
+	for (uint32 type : what) {
+		BMessage* event = new BMessage(type);
+		event->AddPoint("where", where);
+		event->AddInt32("buttons",
+			type == B_MOUSE_DOWN ? B_SECONDARY_MOUSE_BUTTON : 0);
+		if (type == B_MOUSE_DOWN)
+			event->AddInt32("clicks", 1);
+		event->AddInt32("be:device_subtype", B_TABLET_POINTING_DEVICE);
+		event->AddBool(kLateField, true);
+		_Enqueue(event);
+	}
+}
+
+
+void
+MobileTouchFilter::_ContactFrame(BMessage* message)
+{
+	int32 device = message->GetInt32("device", -1);
+	int32 phase = message->GetInt32("phase", 0);
+	int32 active = message->GetInt32("active", 0);
+	BPoint first = message->GetPoint("where", B_ORIGIN);
+	if (phase == B_WHEEL_PHASE_BEGAN) {
+		if (device == fMultiDevice)
+			fMultiDevice = -1;
+		fContactStart = message->GetInt64("when", system_time());
+	}
+
+	if (active >= 2 && fMultiDevice < 0 && _Wanted(first)) {
+		fMultiDevice = device;
+		fMultiTap = (fState == kPending || fState == kIdle || fState == kDirect)
+			&& active == 2;
+		for (int32 i = 0; i < 2; i++) {
+			message->FindInt32("id", i, &fTapIDs[i]);
+			message->FindPoint("where", i, &fTapPoints[i]);
+		}
+		if (fState == kScrolling || fState == kGliding)
+			_Enqueue(_Wheel(0, 0, B_WHEEL_PHASE_ENDED));
+		else if (fState == kAppHolding)
+			_AppHold(B_WHEEL_PHASE_ENDED, first);
+		else if (fState == kDirect || fState == kSelecting) {
+			BMessage* up = new BMessage(B_MOUSE_UP);
+			up->AddPoint("where", first);
+			up->AddInt32("buttons", 0);
+			up->AddBool(kLateField, true);
+			_Enqueue(up);
+		}
+		delete fHeld;
+		fHeld = NULL;
+		fState = kIdle;
+	}
+	if (device != fMultiDevice || !fMultiTap)
+		return;
+	if (active > 2 || message->GetBool("canceled", false)
+		|| message->GetInt64("when", system_time()) - fContactStart > 350000) {
+		fMultiTap = false;
+		return;
+	}
+	int32 id;
+	for (int32 i = 0; message->FindInt32("id", i, &id) == B_OK; i++) {
+		BPoint p;
+		int index = id == fTapIDs[0] ? 0 : id == fTapIDs[1] ? 1 : -1;
+		if (index < 0 || message->FindPoint("where", i, &p) != B_OK
+			|| fabsf(p.x - fTapPoints[index].x) > kTapSlop
+			|| fabsf(p.y - fTapPoints[index].y) > kTapSlop) {
+			fMultiTap = false;
+			return;
+		}
+	}
+	if (phase == B_WHEEL_PHASE_ENDED) {
+		_SecondaryClick(BPoint((fTapPoints[0].x + fTapPoints[1].x) / 2,
+			(fTapPoints[0].y + fTapPoints[1].y) / 2));
+		fMultiTap = false;
+	}
+}
+
+
 bool
 MobileTouchFilter::_Wanted(BPoint where)
 {
@@ -618,21 +715,7 @@ MobileTouchFilter::_ReadPort(const port_message_info& info)
 			if (size != (ssize_t)sizeof(point) || info.sender_team != fOwner)
 				break;
 			memcpy(point, buffer, sizeof(point));
-			// the pointer goes there first: app_server takes a press's
-			// window from the last move
-			BPoint where(point[0], point[1]);
-			uint32 what[] = { B_MOUSE_MOVED, B_MOUSE_DOWN, B_MOUSE_UP };
-			for (uint32 type : what) {
-				BMessage* event = new BMessage(type);
-				event->AddPoint("where", where);
-				event->AddInt32("buttons",
-					type == B_MOUSE_DOWN ? B_SECONDARY_MOUSE_BUTTON : 0);
-				if (type == B_MOUSE_DOWN)
-					event->AddInt32("clicks", 1);
-				event->AddInt32("be:device_subtype", B_TABLET_POINTING_DEVICE);
-				event->AddBool(kLateField, true);
-				_Enqueue(event);
-			}
+			_SecondaryClick(BPoint(point[0], point[1]));
 			break;
 		}
 	}

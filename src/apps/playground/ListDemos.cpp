@@ -368,6 +368,7 @@ public:
 		NavigationPage("Both ways", "Both ways")
 	{
 		ScrollView* scroll = new ScrollView("both", new Canvas, true, true);
+		scroll->SetZoomLimits(0.5f, 4.0f);
 		GroupLayout()->AddView(scroll, 1);
 		SetRightItem(new MetalButton("top", "Top", new BMessage('bwTp')));
 		fScroll = scroll;
@@ -442,6 +443,6 @@ AddListDemos(std::vector<Demo>& demos)
 		B_GLYPH_RELOAD, MakeRefresh });
 	demos.push_back({ "Long page", "Indicators, bounce, scroll to top",
 		B_GLYPH_LIST, MakeLong });
-	demos.push_back({ "Both ways", "Scrolling in two directions",
+	demos.push_back({ "Both ways", "Scroll both ways and pinch to zoom",
 		B_GLYPH_LAYERS, MakeBothWays });
 }

@@ -14,6 +14,7 @@
 #include <Message.h>
 #include <MessageFilter.h>
 #include <Messenger.h>
+#include <map>
 #include <ObjectList.h>
 
 
@@ -135,6 +136,7 @@ class EventDispatcher : public BLocker {
 		thread_id		fCursorThread;
 
 		EventTarget*	fPreviousMouseTarget;
+		std::map<int32, BMessenger> fTouchTargets;
 		EventTarget*	fFocus;
 		bool			fSuspendFocus;
 

@@ -78,6 +78,7 @@
 
 #include <algorithm>
 #include <vector>
+#include <map>
 
 
 // 1: presentation switching and native touch controls.
@@ -166,6 +167,44 @@ public:
 	virtual filter_result Filter(BMessage* message, BHandler** target);
 };
 
+// One input frame contains parallel arrays of contact IDs, screen positions
+// and per-contact phases. Pinch and rotation keep the same pair of IDs even
+// if the digitizer changes the order of its slots.
+class TouchRouteFilter : public BMessageFilter {
+public:
+	TouchRouteFilter() : BMessageFilter('mTFr') {}
+	virtual filter_result Filter(BMessage* message, BHandler** target);
+	void SetRaw(BView* view, bool enabled)
+	{
+		BMessenger messenger(view);
+		raw.erase(std::remove(raw.begin(), raw.end(), messenger), raw.end());
+		if (enabled)
+			raw.push_back(messenger);
+	}
+	static TouchRouteFilter* For(BWindow* window)
+	{
+		BList* filters = window->CommonFilterList();
+		for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
+			auto filter = dynamic_cast<TouchRouteFilter*>((BMessageFilter*)filters->ItemAt(i));
+			if (filter != NULL)
+				return filter;
+		}
+		auto filter = new TouchRouteFilter();
+		window->AddCommonFilter(filter);
+		return filter;
+	}
+
+private:
+	struct Capture {
+		BMessenger raw, gesture, scroll;
+		int32 first = 0, second = 0;
+		bool paired = false;
+		BPoint a, b;
+	};
+	std::vector<BMessenger> raw;
+	std::map<int32, Capture> streams;
+};
+
 // Notes the window's presentation for IsMobileView() (defined below).
 inline void SetPresentation(BWindow* window, bool mobile);
 // Routes the shell's keyboard questions to the focused view (below).
@@ -220,6 +259,7 @@ PrepareWindow(BWindow* window, ChangeView change, bool systemPanel = false)
 		}
 		Detail::SetPresentation(window, false);
 		Detail::InstallKeyboardRoute(window);
+		Detail::TouchRouteFilter::For(window);
 	}
 
 	BMessenger shell("application/x-vnd.airOS-MobileShell");
@@ -491,7 +531,7 @@ DirectTouchFilter::For(BWindow* window)
 // Without a shell, or with one older than this (version 4), nothing changes:
 // keep the canvas usable with touch scrolling as well.
 inline status_t
-SetDirectTouch(BView* view, bool direct = true)
+SetDirectTouch(BView* view, bool direct, bool multipleContacts)
 {
 	if (view == NULL || view->Window() == NULL)
 		return B_BAD_VALUE;
@@ -499,7 +539,15 @@ SetDirectTouch(BView* view, bool direct = true)
 		return B_NOT_ALLOWED;
 	Detail::DirectTouchFilter::For(view->Window())->Set(view, BRect(), true,
 		direct);
+	Detail::TouchRouteFilter::For(view->Window())->SetRaw(view, direct && multipleContacts);
 	return B_OK;
+}
+
+
+inline status_t
+SetDirectTouch(BView* view, bool direct = true)
+{
+	return SetDirectTouch(view, direct, false);
 }
 
 
@@ -10978,6 +11026,8 @@ public:
 	// that scale (a picture, a page) and changes its preferred size.
 	void SetZoomLimits(float minimum, float maximum)
 	{
+		if (!isfinite(minimum) || !isfinite(maximum) || minimum <= 0 || maximum <= 0)
+			return;
 		fMinZoom = fminf(minimum, maximum);
 		fMaxZoom = fmaxf(minimum, maximum);
 		SetZoomScale(fZoom);
@@ -10988,12 +11038,17 @@ public:
 		scale = fmaxf(fMinZoom, fminf(fMaxZoom, scale));
 		if (scale == fZoom)
 			return;
+		BPoint viewport = center == BPoint(-1, -1)
+			? BPoint(Bounds().Width() / 2, Bounds().Height() / 2) : center - fOffset;
+		BPoint anchor((fOffset.x + viewport.x) / fZoom, (fOffset.y + viewport.y) / fZoom);
 		fZoom = scale;
 		Zoomed(scale, center);
 		_LayoutContent();
+		_SetOffset(_Clamped(BPoint(anchor.x * scale - viewport.x, anchor.y * scale - viewport.y)));
 	}
 
 	float ZoomScale() const { return fZoom; }
+	bool CanZoom() const { return fMaxZoom > fMinZoom; }
 
 	virtual BSize MinSize()
 	{
@@ -11031,6 +11086,7 @@ public:
 	virtual void AttachedToWindow()
 	{
 		BView::AttachedToWindow();
+		Detail::TouchRouteFilter::For(Window());
 		BList* filters = Window()->CommonFilterList();
 		Detail::ScrollToTopFilter* filter = NULL;
 		for (int32 i = 0; filters != NULL && i < filters->CountItems(); i++) {
@@ -11123,7 +11179,7 @@ public:
 		SetHighColor(color);
 		float viewHeight = bounds.Height() + 1 - fInsets.top - fInsets.bottom;
 		float viewWidth = bounds.Width() + 1 - fInsets.left - fInsets.right;
-		if (fVertical && content.height > viewHeight) {
+		if ((fVertical || fZoom > 1) && content.height > viewHeight) {
 			float track = viewHeight - margin * 2 - thickness * 2;
 			float length = fmaxf(thickness * 3, track * viewHeight
 				/ content.height);
@@ -11141,7 +11197,7 @@ public:
 				bar.OffsetTo(bounds.left + margin, top);
 			FillRoundRect(bar, thickness / 2, thickness / 2);
 		}
-		if (fHorizontal && content.width > viewWidth) {
+		if ((fHorizontal || fZoom > 1) && content.width > viewWidth) {
 			float track = viewWidth - margin * 2 - thickness * 2;
 			float length = fmaxf(thickness * 3, track * viewWidth
 				/ content.width);
@@ -11160,6 +11216,30 @@ public:
 	virtual void MessageReceived(BMessage* message)
 	{
 		switch (message->what) {
+			case 'mZom':
+			{
+				BPoint a, b;
+				if (message->FindPoint("where", 0, &a) != B_OK
+					|| message->FindPoint("where", 1, &b) != B_OK || !CanZoom())
+					return;
+				float distance = fmaxf(1, hypotf(a.x - b.x, a.y - b.y));
+				BPoint center = ConvertFromScreen(BPoint((a.x + b.x) / 2, (a.y + b.y) / 2));
+				BPoint viewport = center - fOffset;
+				if (message->GetInt32("phase", 0) == Detail::kWheelPhaseBegan) {
+					fTicker.Stop();
+					fZoomDistance = distance;
+					fZoomAtStart = fZoom;
+					fZoomAnchor.Set(center.x / fZoom, center.y / fZoom);
+				}
+				if (fZoomDistance > 0) {
+					SetZoomScale(fZoomAtStart * distance / fZoomDistance, center);
+					_SetOffset(_Clamped(BPoint(fZoomAnchor.x * fZoom - viewport.x,
+						fZoomAnchor.y * fZoom - viewport.y)));
+				}
+				if (message->GetInt32("phase", 0) == Detail::kWheelPhaseEnded)
+					fZoomDistance = 0;
+				return;
+			}
 			case B_MOUSE_WHEEL_CHANGED:
 				if (_Wheel(message))
 					return;
@@ -11237,7 +11317,14 @@ protected:
 	virtual void ScrollingStarted() {}
 	virtual void Scrolled(BPoint offset) {}
 	virtual void ScrollingEnded() {}
-	virtual void Zoomed(float scale, BPoint center) {}
+	virtual void Zoomed(float scale, BPoint center)
+	{
+		fContentScale = scale;
+		if (fContent != NULL) {
+			fContent->SetScale(scale);
+			fContent->Invalidate();
+		}
+	}
 
 private:
 	friend class Detail::ScrollToTopFilter;
@@ -11298,8 +11385,8 @@ private:
 			height = bounds.Height() + 1 - fInsets.top - fInsets.bottom;
 		height = fmaxf(height, bounds.Height() + 1 - fInsets.top
 			- fInsets.bottom);
-		width = floorf(width);
-		height = ceilf(height);
+		width = floorf(width * fContentScale);
+		height = ceilf(height * fContentScale);
 		if (fContent->Frame().Width() + 1 != width
 			|| fContent->Frame().Height() + 1 != height)
 			fContent->ResizeTo(width - 1, height - 1);
@@ -11340,9 +11427,9 @@ private:
 		bool precise = message->FindFloat("be:wheel_pixel_delta_x", &pixelsX)
 			== B_OK && message->FindFloat("be:wheel_pixel_delta_y", &pixelsY)
 			== B_OK;
-		if (!fHorizontal)
+		if (!fHorizontal && fZoom <= 1)
 			pixelsX = 0;
-		if (!fVertical)
+		if (!fVertical && fZoom <= 1)
 			pixelsY = 0;
 		if (!precise) {
 			float stepsX = message->GetFloat("be:wheel_delta_x", 0);
@@ -11350,8 +11437,9 @@ private:
 			if (!fVertical && stepsX == 0)
 				stepsX = stepsY;
 			float line = be_plain_font->Size() * 3;
-			BPoint target = _Clamped(fOffset + BPoint(fHorizontal
-				? stepsX * line : 0, fVertical ? stepsY * line : 0));
+			BPoint target = _Clamped(fOffset + BPoint(
+				(fHorizontal || fZoom > 1) ? stepsX * line : 0,
+				(fVertical || fZoom > 1) ? stepsY * line : 0));
 			if (target == fOffset)
 				return false;
 			ScrollTo(target, false);
@@ -11462,6 +11550,10 @@ private:
 	int32 fRefreshPhase;
 	Detail::Ticker fRefreshTicker;
 	float fZoom, fMinZoom, fMaxZoom;
+	float fContentScale = 1;
+	float fZoomDistance = 0;
+	float fZoomAtStart = 1;
+	BPoint fZoomAnchor;
 };
 
 
@@ -15505,6 +15597,11 @@ public:
 			case B_MOUSE_DOWN:
 				return _Down(message, view);
 			case B_MOUSE_MOVED:
+				if (view != NULL && !fWatchingTouches
+					&& (fGestures & (B_GESTURE_PINCH | B_GESTURE_ROTATE)) != 0) {
+					Detail::TouchRouteFilter::For(view->Window());
+					fWatchingTouches = true;
+				}
 				return _Moved(message, view);
 			case B_MOUSE_UP:
 				return _Up(message, view);
@@ -15526,8 +15623,17 @@ public:
 					_Send(B_GESTURE_TAP, B_GESTURE_RECOGNIZED, fTapWhere);
 				fPendingTap = false;
 				return B_SKIP_MESSAGE;
-			case 'mVtc':	// B_MOBILE_TOUCHES, below
-				return _Touches(message);
+			case 'mVtc':
+				if (message->HasInt32("contact phase"))
+					return B_DISPATCH_MESSAGE;
+				// fall through: a two-point message from an older sender
+			case 'mGst':
+				if ((fGestures & (B_GESTURE_PINCH | B_GESTURE_ROTATE)) == 0)
+					return B_DISPATCH_MESSAGE;
+				fView = view;
+				_Touches(message);
+				// Another recognizer on this view may handle the other gesture.
+				return B_DISPATCH_MESSAGE;
 		}
 		return B_DISPATCH_MESSAGE;
 	}
@@ -15715,7 +15821,8 @@ private:
 		}
 		if ((fGestures & B_GESTURE_ROTATE) != 0) {
 			BMessage* extra = new BMessage;
-			extra->AddFloat("rotation", angle - fPinchAngle);
+			extra->AddFloat("rotation", atan2f(sinf(angle - fPinchAngle),
+				cosf(angle - fPinchAngle)));
 			_Send(B_GESTURE_ROTATE, state, middle, extra);
 		}
 		if (state == B_GESTURE_ENDED)
@@ -15758,6 +15865,7 @@ private:
 
 	static constexpr float kSlop = 12;
 
+	bool fWatchingTouches = false;
 	uint32 fGestures;
 	BMessenger fTarget;
 	BMessage fMessage;
@@ -15814,12 +15922,109 @@ AddGesture(BView* view, uint32 gestures, const BMessage& message,
 	BMessenger target = BMessenger())
 {
 	view->AddFilter(new GestureFilter(gestures, target, &message));
+	if (view->Window() != NULL && view->Window()->IsLocked())
+		Detail::TouchRouteFilter::For(view->Window());
 }
 
 
 // Two-finger touches, from a touch screen driver that reports them to the
 // mobile touch filter, to the view under the fingers (see GestureFilter).
 const uint32 B_MOBILE_TOUCHES = 'mVtc';
+
+
+inline filter_result
+Detail::TouchRouteFilter::Filter(BMessage* message, BHandler**)
+{
+	BWindow* window = dynamic_cast<BWindow*>(Looper());
+	int32 device = message->GetInt32("device", -1);
+	int32 phase = message->GetInt32("phase", 0);
+	int32 active = message->GetInt32("active", 0);
+	BPoint first;
+	if (window == NULL || device < 0 || message->FindPoint("where", &first) != B_OK)
+		return B_SKIP_MESSAGE;
+	if (phase == kWheelPhaseBegan) {
+		Capture capture;
+		raw.erase(std::remove_if(raw.begin(), raw.end(),
+			[](const BMessenger& m) { return !m.IsValid(); }), raw.end());
+		for (BView* view = window->FindView(window->ConvertFromScreen(first));
+				view != NULL; view = view->Parent()) {
+			BMessenger target(view);
+			if (!capture.raw.IsValid() && std::find(raw.begin(), raw.end(), target) != raw.end())
+				capture.raw = target;
+			ScrollView* scroll = dynamic_cast<ScrollView*>(view);
+			if (!capture.scroll.IsValid() && scroll != NULL && scroll->CanZoom())
+				capture.scroll = target;
+			BList* filters = view->FilterList();
+			for (int32 i = 0; !capture.gesture.IsValid() && filters != NULL
+					&& i < filters->CountItems(); i++) {
+				GestureFilter* filter = dynamic_cast<GestureFilter*>(
+					(BMessageFilter*)filters->ItemAt(i));
+				if (filter != NULL && (filter->Gestures() & (B_GESTURE_PINCH | B_GESTURE_ROTATE)))
+					capture.gesture = target;
+			}
+		}
+		streams[device] = capture;
+	}
+	auto at = streams.find(device);
+	if (at == streams.end())
+		return B_SKIP_MESSAGE;
+	Capture& capture = at->second;
+	if (capture.raw.IsValid()) {
+		BMessage frame(*message);
+		frame.what = B_MOBILE_TOUCHES;
+		BLooper* looper = NULL;
+		BView* view = dynamic_cast<BView*>(capture.raw.Target(&looper));
+		if (view != NULL && looper == window) {
+			BPoint screen;
+			for (int32 i = 0; frame.FindPoint("where", i, &screen) == B_OK; i++)
+				frame.AddPoint("point", view->ConvertFromScreen(screen));
+			window->PostMessage(&frame, view);
+		}
+	}
+
+	auto sendPair = [&](int32 pairPhase) {
+		BMessage pair('mGst');
+		pair.AddInt32("phase", pairPhase);
+		pair.AddPoint("where", capture.a);
+		pair.AddPoint("where", capture.b);
+		if (capture.gesture.IsValid())
+			capture.gesture.SendMessage(&pair, (BHandler*)NULL, 0);
+		if (capture.scroll.IsValid()) {
+			pair.what = 'mZom';
+			capture.scroll.SendMessage(&pair, (BHandler*)NULL, 0);
+		}
+	};
+	if (capture.paired) {
+		int32 id;
+		bool hasA = false, hasB = false;
+		for (int32 i = 0; message->FindInt32("id", i, &id) == B_OK; i++) {
+			if (id == capture.first) {
+				message->FindPoint("where", i, &capture.a);
+				hasA = i < active;
+			} else if (id == capture.second) {
+				message->FindPoint("where", i, &capture.b);
+				hasB = i < active;
+			}
+		}
+		if (hasA && hasB)
+			sendPair(kWheelPhaseChanged);
+		else {
+			sendPair(kWheelPhaseEnded);
+			capture.paired = false;
+		}
+	}
+	if (!capture.paired && active >= 2
+		&& message->FindInt32("id", 0, &capture.first) == B_OK
+		&& message->FindInt32("id", 1, &capture.second) == B_OK) {
+		capture.paired = true;
+		capture.a = first;
+		message->FindPoint("where", 1, &capture.b);
+		sendPair(kWheelPhaseBegan);
+	}
+	if (phase == kWheelPhaseEnded)
+		streams.erase(at);
+	return B_SKIP_MESSAGE;
+}
 
 
 // #pragma mark - Accessibility (version 5)

@@ -67,50 +67,12 @@ TouchpadProtocolHandler::TouchpadProtocolHandler(HIDReport& report,
 	memset(fContacts, 0, sizeof(fContacts));
 	memset(fButtons, 0, sizeof(fButtons));
 
-	for (uint32 i = 0; i < collection.CountChildren()
-			&& fContactSlots < kMaxContacts; i++) {
-		HIDCollection* child = collection.ChildAt(i);
-		if (child == NULL || child->UsagePage() != B_HID_USAGE_PAGE_DIGITIZER
-			|| child->UsageID() != B_HID_UID_DIG_FINGER) {
-			continue;
-		}
-
-		Contact contact = {};
-		for (uint32 j = 0; j < child->CountItems(); j++) {
-			HIDReportItem* item = child->ItemAt(j);
-			if (item == NULL || !item->HasData() || item->Report() != &report)
-				continue;
-
-			uint16 page = item->UsagePage();
-			uint16 id = item->UsageID();
-			if (page == B_HID_USAGE_PAGE_DIGITIZER
-				&& id == B_HID_UID_DIG_TIP_SWITCH) {
-				contact.tip = item;
-			} else if (page == B_HID_USAGE_PAGE_DIGITIZER
-				&& id == B_HID_UID_DIG_TOUCH_VALID) {
-				contact.confidence = item;
-			} else if (page == B_HID_USAGE_PAGE_DIGITIZER
-				&& id == B_HID_UID_DIG_CONTACT_IDENTIFIER) {
-				contact.id = item;
-			} else if (page == B_HID_USAGE_PAGE_GENERIC_DESKTOP
-				&& id == B_HID_UID_GD_X) {
-				contact.x = item;
-			} else if (page == B_HID_USAGE_PAGE_GENERIC_DESKTOP
-				&& id == B_HID_UID_GD_Y) {
-				contact.y = item;
-			}
-		}
-
-		if (contact.tip == NULL || contact.x == NULL || contact.y == NULL)
-			continue;
-
-		if (fContactSlots == 0) {
-			fMinX = contact.x->Minimum();
-			fMaxX = contact.x->Maximum();
-			fMinY = contact.y->Minimum();
-			fMaxY = contact.y->Maximum();
-		}
-		fContacts[fContactSlots++] = contact;
+	fContactSlots = FindHIDFingers(collection, report, fContacts, kMaxContacts);
+	if (fContactSlots > 0) {
+		fMinX = fContacts[0].x->Minimum();
+		fMaxX = fContacts[0].x->Maximum();
+		fMinY = fContacts[0].y->Minimum();
+		fMaxY = fContacts[0].y->Maximum();
 	}
 
 	for (uint32 i = 0; i < collection.CountItems(); i++) {
@@ -386,7 +348,7 @@ TouchpadProtocolHandler::_ReadReport(touchpad_movement* movement,
 	FrameContact contacts[kMaxContacts];
 	uint32 touching = 0;
 	for (uint32 i = 0; i < slots; i++) {
-		Contact& contact = fContacts[i];
+		HIDFinger& contact = fContacts[i];
 		if (contact.tip->Extract() != B_OK || !contact.tip->Valid()
 			|| contact.tip->Data() == 0) {
 			continue;

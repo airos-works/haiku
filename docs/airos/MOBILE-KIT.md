@@ -141,13 +141,13 @@ Without a shell, and with a shell or touch filter from before version 4, nothing
 | Popover, menu button | `Popover(owner, content)` with `OpenFrom(view)`, an arrow to the view, `SetContentSize`, `SetDismissMessage`; a tap outside dismisses it (it is a floating window, so the tap also reaches the owner). An anchor scrolled out of the window puts it in the middle. `MenuButton` opens an action sheet of choices and can show the chosen one. |
 | Forms | `FormView`: sections of rounded cards (`AddSection(title, footer)`) with `AddSwitch`, `AddSlider`, `AddChoice` (a menu button), `AddTextField`, `AddValue` (a chevron row), `AddButton` (blue, or red for destructive) and `AddNote`, the iPhone's Settings look; `SetTarget` points every control at one handler. `TouchPresentation` is a functor for `PrepareWindow`. |
 | Share and pictures | `ShareSheet(owner)`: `SetText`, `SetURL`, `AddFile`, then Copy, Mail (mailto:), Open in (up to four programs for the file's type), Show in Files and the application's own activities; the target gets `B_MOBILE_SHARED`. `ImagePicker(target, message, multiple)` opens the file panel on Pictures, showing only pictures (link `tracker`). |
-| Gestures | `view->AddFilter(new GestureFilter(B_GESTURE_TAP \| B_GESTURE_PAN, target))`: tap, double tap, long press, pan and swipe from the touch filter's scrolling (`be:wheel_phase`, momentum and lift fields), pinch and rotate where the touch screen reports two fingers (`'mVtc'`, not sent by any driver yet). Messages `B_MOBILE_GESTURE` with `"gesture"`, `"state"`, `"where"` and the gesture's values. Use `AddGesture(view, flags, message, target)` to receive a copy of a custom message. In a window using `PrepareWindow`, a long-press recognizer receives the hold before the shell selects text. The long-press message carries the original row, card, tile or tab index in `"index"`, or -1 when no item was hit. |
+| Gestures | `view->AddFilter(new GestureFilter(B_GESTURE_TAP \| B_GESTURE_PAN, target))`: tap, double tap, long press, pan and swipe from the touch filter's scrolling (`be:wheel_phase`, momentum and lift fields), pinch and rotate where the touch screen reports two fingers (`B_MOBILE_TOUCHES`). Messages `B_MOBILE_GESTURE` with `"gesture"`, `"state"`, `"where"` and the gesture's values. Use `AddGesture(view, flags, message, target)` to receive a copy of a custom message. In a window using `PrepareWindow`, a long-press recognizer receives the hold before the shell selects text. The long-press message carries the original row, card, tile or tab index in `"index"`, or -1 when no item was hit. |
 | Device | `WindowIdiom`, `IsPhone`, `IsPortrait`, `CurrentOrientation` (from the screen's shape) and `B_MOBILE_ORIENTATION_CHANGED`; `SetSupportedOrientations` is told to the shell but not acted on yet. |
 | Status bar | `SetStatusBarStyle(window, B_STATUS_BAR_DEFAULT / LIGHT / DARK)` while the window is in front; `SetFullScreen(window, true)` hides the status bar; a tap in the middle of the status bar scrolls the front window's `ScrollView` (with `SetScrollsToTop(true)`) to its top. `SetApplicationBadge(count or word)` draws a red badge on the application's icon on the home screen. |
 | Accessibility | Segments, tabs, cards, their close buttons, action-sheet choices and table row editing buttons appear individually in the accessibility tree. The playback scrubber and sliders expose their range and increment/decrement actions. Glyph-only buttons have localized names. Use `MetalButton::SetAccessibleName()` for a more specific action. `BAccessible::Announce` speaks a line. |
 | Localization | The kit's own words (Cancel, Back, Delete, ON and OFF, Copy...) are in libbe's catalog (`src/kits/interface/MobileKitStrings.cpp`). Table rows, their editing actions and section index, segments, browser cards and tabs, and sheet activities follow the language’s reading direction. Applications can override the sheet’s Cancel caption with `ActionSheet::SetCancelLabel()`. |
 
-`tools/mobile-kit/check-vendored.sh` lists the copies of `MobileKit.h` that applications carry and their versions, and checks that every word of the kit is in the catalog list. Not done yet: a multi-touch screen driver that sends two-finger points, turning the screen by 90°, keyboard languages, accents and dictation, and moving the preferences panels to `FormView` (the open sub-issues of #297 say what each needs).
+`tools/mobile-kit/check-vendored.sh` lists the copies of `MobileKit.h` that applications carry and their versions, and checks that every word of the kit is in the catalog list. Not done yet: turning the screen by 90°, keyboard languages, accents and dictation, and moving the preferences panels to `FormView` (the open sub-issues of #297 say what each needs).
 
 In gesture navigation, the shell sends B_MOBILE_NAVIGATE_BACK to the front window. A window prepared with PrepareWindow() invokes its visible Back button and returns whether it handled Back. At the root the shell minimizes the window and keeps its task card. Applications built with an older kit receive Escape.
 
@@ -169,3 +169,19 @@ offering Cut, Copy, Paste and Select all. An application can call
 `ShowEditMenu(view, selectionRect, menu)` for a picture, a row or another
 selection. The rectangle uses view coordinates. Enabled menu items send
 their messages to the view, and the caller keeps ownership of the menu.
+
+
+HID touchscreens report each complete contact frame with stable IDs.
+Call `SetDirectTouch(view, true, true)` on an attached view to receive
+`B_MOBILE_TOUCHES`. Parallel arrays carry `id`, `where` (screen coordinates),
+`point` (view coordinates) and `contact phase` (began, changed or ended,
+using the wheel phase constants). The first finger chooses the receiving
+view for the sequence. A gesture filter recognizes pinch and rotation from
+the same two IDs until either lifts. Under the shell, tapping with two
+stationary fingers produces a secondary click.
+
+Use `ScrollView::SetZoomLimits(min, max)` to enable pinch zoom. The default
+zoom hook scales the content view's drawing. A subclass that lays out its
+own document can override `Zoomed(scale, center)` and update its preferred
+size. The scroll view keeps the content point under the moving midpoint.
+MobilePlayground's Both ways page demonstrates this on its labeled grid.

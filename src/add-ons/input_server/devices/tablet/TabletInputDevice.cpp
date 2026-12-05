@@ -23,6 +23,7 @@
 #include <Autolock.h>
 #include <Debug.h>
 #include <Directory.h>
+#include <Input.h>
 #include <Entry.h>
 #include <NodeMonitor.h>
 #include <Path.h>
@@ -81,6 +82,8 @@ private:
 			void				_ControlThreadCleanup();
 			void				_UpdateSettings();
 
+			void				_SendContacts(const touchscreen_movement& previous,
+									const touchscreen_movement& current, bool canceled = false);
 			BMessage*			_BuildMouseMessage(uint32 what,
 									uint64 when, uint32 buttons,
 									float xPosition, float yPosition) const;
@@ -89,6 +92,7 @@ private:
 			TabletInputDevice&	fTarget;
 			BString				fPath;
 			int					fDevice;
+			bool				fTouchscreen = false;
 			bool				fDisplayDigitizer;
 									// a touch screen or its pen: positions
 									// are places on that display
@@ -262,6 +266,8 @@ TabletDevice::_ControlThread()
 	_UpdateSettings();
 	fDisplayDigitizer = ioctl(fDevice, MS_IS_DISPLAY_DIGITIZER, NULL, 0) == 0;
 
+	fTouchscreen = ioctl(fDevice, MS_READ_TOUCHSCREEN, NULL, 0) == 0;
+	touchscreen_movement previous = {};
 	static const bigtime_t kTransferDelay = 1000000 / 125;
 		// 125 transfers per second should be more than enough
 	bigtime_t nextTransferTime = system_time() + kTransferDelay;
@@ -270,15 +276,34 @@ TabletDevice::_ControlThread()
 	float lastYPosition = 0;
 
 	while (fActive) {
-		tablet_movement movements;
+		touchscreen_movement sample = {};
+		tablet_movement& movements = sample.pointer;
 
 		snooze_until(nextTransferTime, B_SYSTEM_TIMEBASE);
 		nextTransferTime += kTransferDelay;
 
-		if (ioctl(fDevice, MS_READ, &movements, sizeof(movements)) != B_OK) {
+		if (ioctl(fDevice, fTouchscreen ? MS_READ_TOUCHSCREEN : MS_READ, &sample,
+				fTouchscreen ? sizeof(sample) : sizeof(movements)) != B_OK) {
 			LOG_ERR("Tablet device exiting, %s\n", strerror(errno));
-			_ControlThreadCleanup();
-			return;
+			break;
+		}
+
+		if (fTouchscreen) {
+			if (sample.count > kMaxTouchscreenContacts)
+				continue;
+			if (previous.count == 0 && sample.count > 0) {
+				// Hit-test the first contact before delivering this frame. A
+				// second finger can land in another view or another window.
+				BMessage* moved = _BuildMouseMessage(B_MOUSE_MOVED, movements.timestamp,
+					0, movements.xpos, movements.ypos);
+				if (moved != NULL)
+					fTarget.EnqueueMessage(moved);
+				lastXPosition = movements.xpos;
+				lastYPosition = movements.ypos;
+			}
+			if (previous.count != 0 || sample.count != 0)
+				_SendContacts(previous, sample);
+			previous = sample;
 		}
 
 		// take care of updating the settings first, if necessary
@@ -383,6 +408,16 @@ TabletDevice::_ControlThread()
 			}
 		}
 	}
+	if (previous.count != 0) {
+		touchscreen_movement released = {};
+		released.pointer.timestamp = system_time();
+		_SendContacts(previous, released, true);
+		BMessage* up = _BuildMouseMessage(B_MOUSE_UP, released.pointer.timestamp,
+			0, lastXPosition, lastYPosition);
+		if (up != NULL)
+			fTarget.EnqueueMessage(up);
+	}
+	_ControlThreadCleanup();
 }
 
 
@@ -417,6 +452,48 @@ TabletDevice::_UpdateSettings()
 }
 
 
+static bool
+has_contact(const touchscreen_movement& sample, uint32 id)
+{
+	for (uint32 i = 0; i < sample.count; i++) {
+		if (sample.contacts[i].id == id)
+			return true;
+	}
+	return false;
+}
+
+
+void
+TabletDevice::_SendContacts(const touchscreen_movement& previous,
+	const touchscreen_movement& current, bool canceled)
+{
+	BMessage* event = new BMessage('mTFr');
+	event->AddInt64("when", current.pointer.timestamp);
+	event->AddInt32("device", fThread);
+	event->AddInt32("phase", previous.count == 0 ? B_WHEEL_PHASE_BEGAN
+		: current.count == 0 ? B_WHEEL_PHASE_ENDED : B_WHEEL_PHASE_CHANGED);
+	event->AddInt32("active", current.count);
+	if (canceled)
+		event->AddBool("canceled", true);
+
+	auto append = [&](const touchscreen_contact& contact, int32 phase) {
+		event->AddInt32("id", contact.id);
+		event->AddPoint("where", BPoint(contact.x, contact.y));
+		event->AddInt32("contact phase", phase);
+	};
+	for (uint32 i = 0; i < current.count; i++) {
+		const touchscreen_contact& contact = current.contacts[i];
+		append(contact, has_contact(previous, contact.id)
+			? B_WHEEL_PHASE_CHANGED : B_WHEEL_PHASE_BEGAN);
+	}
+	for (uint32 i = 0; i < previous.count; i++) {
+		if (!has_contact(current, previous.contacts[i].id))
+			append(previous.contacts[i], B_WHEEL_PHASE_ENDED);
+	}
+	fTarget.EnqueueMessage(event);
+}
+
+
 BMessage*
 TabletDevice::_BuildMouseMessage(uint32 what, uint64 when, uint32 buttons,
 	float xPosition, float yPosition) const
@@ -435,6 +512,8 @@ TabletDevice::_BuildMouseMessage(uint32 what, uint64 when, uint32 buttons,
 		return NULL;
 	}
 	// input_server maps these to the display the digitizer is part of
+	if (fTouchscreen)
+		message->AddInt32("be:touch_device", fThread);
 	if (fDisplayDigitizer)
 		message->AddBool("be:display_digitizer", true);
 
