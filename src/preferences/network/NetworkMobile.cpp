@@ -85,11 +85,11 @@ ItemLabel(const BListItem* item)
 // #pragma mark - NetworkRootPage
 
 
-class NetworkRootPage : public MobilePage {
+class NetworkRootPage : public BMobileKit::Settings::ModelPage {
 public:
 	NetworkRootPage(NetworkWindow* window)
 		:
-		MobilePage(B_TRANSLATE_SYSTEM_NAME("Network"), BMessage(kPageRoot)),
+		BMobileKit::Settings::ModelPage(B_TRANSLATE_SYSTEM_NAME("Network"), BMessage(kPageRoot)),
 		fWindow(window)
 	{
 		fTable = AddTable();
@@ -98,7 +98,7 @@ public:
 	virtual void Refresh()
 	{
 		BOutlineListView* list = fWindow->fListView;
-		MobileTableFiller fill(fTable);
+		BMobileKit::Settings::TableRefill fill(fTable);
 
 		fill.Header(B_TRANSLATE("Interfaces"));
 		int32 interfaces = 0;
@@ -183,12 +183,12 @@ public:
 				break;
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
 private:
-	void _AddSection(MobileTableFiller& fill, BListItem* section)
+	void _AddSection(BMobileKit::Settings::TableRefill& fill, BListItem* section)
 	{
 		if (section == NULL)
 			return;
@@ -227,12 +227,12 @@ private:
 /*!	What the desktop's InterfaceView shows, as rows: the page keeps an
 	InterfaceView of its own (hidden) and reads its rows every second.
 */
-class NetworkInterfacePage : public MobilePage {
+class NetworkInterfacePage : public BMobileKit::Settings::ModelPage {
 public:
 	NetworkInterfacePage(NetworkWindow* window, const BMessage& key,
 		InterfaceListItem* item)
 		:
-		MobilePage(item->DeviceName(), key),
+		BMobileKit::Settings::ModelPage(item->DeviceName(), key),
 		fWindow(window),
 		fItem(item),
 		fRunner(NULL)
@@ -251,7 +251,7 @@ public:
 
 	virtual void AttachedToWindow()
 	{
-		MobilePage::AttachedToWindow();
+		BMobileKit::Settings::ModelPage::AttachedToWindow();
 		BMessage pulse(kMsgMobilePulse);
 		fRunner = new BMessageRunner(BMessenger(this), &pulse, 1000000);
 		Refresh();
@@ -261,7 +261,7 @@ public:
 	{
 		delete fRunner;
 		fRunner = NULL;
-		MobilePage::DetachedFromWindow();
+		BMobileKit::Settings::ModelPage::DetachedFromWindow();
 	}
 
 	virtual void Refresh()
@@ -272,7 +272,7 @@ public:
 		BMessage rows;
 		fView->GetRows(rows);
 
-		MobileTableFiller fill(fTable);
+		BMobileKit::Settings::TableRefill fill(fTable);
 		fill.Header(B_TRANSLATE("Status"));
 		fill.Value(B_TRANSLATE("Status"), rows.GetString("status", ""));
 		const char* label;
@@ -334,7 +334,7 @@ public:
 			}
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
@@ -354,12 +354,12 @@ private:
 	DNS, the host name, VPN, dial-up) in a page. The view is the add-on's
 	one object; the desktop takes it back when the window returns there.
 */
-class NetworkAddOnPage : public MobilePage {
+class NetworkAddOnPage : public BMobileKit::Settings::ModelPage {
 public:
 	NetworkAddOnPage(NetworkWindow* window, const BMessage& key,
 		BNetworkSettingsItem* item)
 		:
-		MobilePage(key.GetString("title", ""), key),
+		BMobileKit::Settings::ModelPage(key.GetString("title", ""), key),
 		fWindow(window),
 		fItem(item),
 		fView(item->View())
@@ -419,7 +419,7 @@ private:
 	BNetworkSettingsItem*	fItem;
 	BView*					fView;
 	BGroupView*				fHolder;
-	MobileTouchSizer		fSizer;
+	BMobileKit::Settings::TouchSizer		fSizer;
 };
 
 
@@ -430,7 +430,7 @@ void
 NetworkWindow::SetMobileView(bool mobile)
 {
 	fMobile->Set(mobile, [this]() {
-		fMobileView = new MobileSettingsView(BMessage(kPageRoot),
+		fMobileView = new BMobileKit::Settings::ModelNavigator(BMessage(kPageRoot),
 			[this](const BMessage& key) { return _MakeMobilePage(key); });
 		return fMobileView;
 	});
@@ -448,7 +448,7 @@ NetworkWindow::SetMobileView(bool mobile)
 }
 
 
-MobilePage*
+BMobileKit::Settings::ModelPage*
 NetworkWindow::_MakeMobilePage(const BMessage& key)
 {
 	switch (key.what) {

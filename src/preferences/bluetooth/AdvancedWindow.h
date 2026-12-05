@@ -11,7 +11,7 @@
 
 #include <bluetooth/LocalDevice.h>
 
-#include <MobileSettingsView.h>
+#include <MobileKit.h>
 
 
 class BButton;
@@ -34,7 +34,7 @@ private:
 			BOptionPopUp*		fLogLevel;
 			LocalDevice*		fDevice;
 			BButton*			fDoneButton;
-			MobileDialogFitter	fFitter;
+			BMobileKit::Settings::DialogFitter	fFitter;
 };
 
 

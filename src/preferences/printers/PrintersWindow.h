@@ -13,7 +13,7 @@
 #include <String.h>
 #include <Window.h>
 
-#include <MobilePrefsKit.h>
+#include <MobileKit.h>
 
 
 class PrintersWindow;
@@ -75,7 +75,7 @@ private:
 	void		_UpdateMobile();
 	bool		_HandleMobileMessage(BMessage* message);
 
-	BPrivate::MobilePrefs::WindowPresentation fPresentation;
+	BMobileKit::Settings::WindowPresentation fPresentation;
 	BMobileKit::NavigationView* fMobileNavigation;
 	BMobileKit::TableView* fMobileList;
 	BMobileKit::TableView* fMobileDetail;

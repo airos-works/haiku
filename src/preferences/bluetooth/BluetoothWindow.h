@@ -14,7 +14,7 @@
 #include <map>
 #include <vector>
 
-#include <MobileSettingsView.h>
+#include <MobileKit.h>
 
 #include "DeviceModel.h"
 #include "NearbyScanner.h"
@@ -143,7 +143,7 @@ private:
 			void				_OpenAdvanced();
 
 			// BluetoothMobile.cpp
-			MobilePage*			_MakeMobilePage(const BMessage& key);
+			BMobileKit::Settings::ModelPage*			_MakeMobilePage(const BMessage& key);
 			bool				_MobileMessageReceived(BMessage* message);
 			void				_RefreshMobile();
 			bool				_SelectDevice(DeviceListView* list,
@@ -215,8 +215,8 @@ private:
 
 			bool				fMinimized;
 
-			MobileWindowSwitch*	fMobile;
-			MobileSettingsView*	fMobileView;
+			BMobileKit::Settings::ModelWindowPresentation*	fMobile;
+			BMobileKit::Settings::ModelNavigator*	fMobileView;
 			bool				fMobileRefreshPending;
 };
 

@@ -13,7 +13,7 @@
 #include <String.h>
 #include <Window.h>
 
-#include <MobileSettingsPanel.h>
+#include <MobileKit.h>
 
 #include "MediaModel.h"
 
@@ -62,11 +62,11 @@ private:
 
 			// touch layout (MediaWindowMobile.cpp)
 			void				_SetMobileView(bool mobile);
-			MobileSettings::FormPage* _MobileRoot();
-			MobileSettings::FormPage* _MobilePage(const BString& key,
+			BMobileKit::Settings::FormPage* _MobileRoot();
+			BMobileKit::Settings::FormPage* _MobilePage(const BString& key,
 									const BString& title);
 			void				_MobileOpen(const char* key);
-			void				_MobileClaim(MobileSettings::FormPage* page,
+			void				_MobileClaim(BMobileKit::Settings::FormPage* page,
 									const BString& key);
 			void				_MobileRelease();
 			void				_MobileSidebarChanged();
@@ -90,8 +90,8 @@ private:
 			BMessageRunner*		fRescanRunner;
 
 			BGroupView*			fDesktopSlot;
-			MobileSettings::WindowMode fMobileMode;
-			MobileSettings::Navigator* fNavigator;
+			BMobileKit::Settings::WindowPresentation fMobileMode;
+			BMobileKit::Settings::FormNavigator* fNavigator;
 			BString				fMobileKeys;
 };
 

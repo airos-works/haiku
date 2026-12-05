@@ -15,7 +15,7 @@
 #include <TrackerAddOnAppLaunch.h>
 #include <Window.h>
 
-#include <MobilePreferences.h>
+#include <MobileKit.h>
 
 #include "BackgroundsView.h"
 
@@ -40,8 +40,8 @@ protected:
 								bool active);
 
 			BackgroundsView*	fBackgroundsView;
-			BMobilePreferences::Navigator* fMobile;
-			BMobilePreferences::Presentation fPresentation;
+			BMobileKit::Settings::ListNavigator* fMobile;
+			BMobileKit::Settings::WindowPresentation fPresentation;
 };
 
 
@@ -122,7 +122,7 @@ BackgroundsWindow::BackgroundsWindow()
 		CenterOnScreen();
 
 	BMobileKit::PrepareWindow(this, [this](bool mobile) {
-		if (fPresentation.Set(this, fBackgroundsView, fMobile, mobile))
+		if (fPresentation.Set(this, fMobile, mobile))
 			fBackgroundsView->SetMobile(mobile);
 	});
 }
@@ -133,7 +133,7 @@ BackgroundsWindow::MessageReceived(BMessage* message)
 {
 	if (message->what == BMobileKit::B_MOBILE_VIEW_CHANGED) {
 		bool mobile = message->GetBool("mobile", false);
-		if (fPresentation.Set(this, fBackgroundsView, fMobile, mobile))
+		if (fPresentation.Set(this, fMobile, mobile))
 			fBackgroundsView->SetMobile(mobile);
 		return;
 	}

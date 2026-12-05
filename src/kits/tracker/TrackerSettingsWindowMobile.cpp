@@ -14,7 +14,7 @@
 
 #include <Catalog.h>
 #include <Locale.h>
-#include <MobilePrefsKit.h>
+#include <MobileKit.h>
 #include <StringItem.h>
 
 #include <algorithm>
@@ -25,7 +25,7 @@
 
 
 using namespace BMobileKit;
-using namespace BPrivate::MobilePrefs;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMsgMobileBack = 'mBak';
@@ -51,7 +51,7 @@ TrackerSettingsWindow::_SetMobileView(bool mobile)
 		fMobileList = NULL;
 		fMobileDetail = NULL;
 		fMirror->Clear();
-		fPresentation->Leave(this);
+		fPresentation->Leave();
 		if (fMobilePage >= 0)
 			fSettingsTypeListView->Select(fMobilePage);
 	}
@@ -79,7 +79,7 @@ TrackerSettingsWindow::_RebuildMobile()
 	if (!phone && page < 0)
 		page = std::max((int32)0, fSettingsTypeListView->CurrentSelection());
 	fMobilePage = phone ? -1 : page;
-	fPresentation->Enter(this, _BuildMobileView());
+	fPresentation->EnterOwned(this, _BuildMobileView());
 	if (phone && page >= 0)
 		_ShowMobilePage(page);
 	_UpdateMobile();
@@ -90,8 +90,8 @@ BView*
 TrackerSettingsWindow::_BuildMobileView()
 {
 	bool phone = IsPhone(this);
-	MobilePrefs::SettingsPage* listPage
-		= new MobilePrefs::SettingsPage("pages", Title());
+	BMobileKit::Settings::SettingsPage* listPage
+		= new BMobileKit::Settings::SettingsPage("pages", Title());
 	fMobileList = listPage->SetTable();
 
 	if (phone) {
@@ -111,7 +111,7 @@ TrackerSettingsWindow::_BuildMobilePage(int32 index, bool phone)
 {
 	BStringItem* item = dynamic_cast<BStringItem*>(
 		fSettingsTypeListView->ItemAt(index));
-	MobilePrefs::SettingsPage* page = new MobilePrefs::SettingsPage("page",
+	BMobileKit::Settings::SettingsPage* page = new BMobileKit::Settings::SettingsPage("page",
 		item != NULL ? item->Text() : "",
 		phone ? B_TRANSLATE_SYSTEM_NAME("Tracker") : NULL,
 		phone ? new BMessage(kMsgMobileBack) : NULL);

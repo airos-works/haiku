@@ -4,7 +4,7 @@
  */
 
 
-//! The touch layout of Locale under air/OS Mobile (see MobileSettingsPanel.h).
+//! The touch layout of Locale under air/OS Mobile (see MobileKit.h).
 
 
 #include "LocaleWindow.h"
@@ -26,7 +26,7 @@
 #define B_TRANSLATION_CONTEXT "Locale mobile"
 
 
-using namespace MobileSettings;
+using namespace BMobileKit::Settings;
 
 
 enum {
@@ -42,7 +42,7 @@ LocaleWindow::_SetMobileView(bool mobile)
 {
 	if (mobile) {
 		if (fNavigator == NULL) {
-			fNavigator = new Navigator(B_TRANSLATE_SYSTEM_NAME("Locale"),
+			fNavigator = new FormNavigator(B_TRANSLATE_SYSTEM_NAME("Locale"),
 				[this]() { return _MobileRoot(); });
 		}
 		fMobileMode.Enter(this, fNavigator);

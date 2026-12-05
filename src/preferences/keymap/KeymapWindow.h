@@ -20,7 +20,7 @@
 
 #include "Keymap.h"
 
-#include <MobileSettingsPanel.h>
+#include <MobileKit.h>
 
 
 class BMenu;
@@ -81,10 +81,10 @@ protected:
 			// touch layout (KeymapWindowMobile.cpp)
 			void				_SetMobileView(bool mobile);
 			BString				_MobileKeymapName();
-			MobileSettings::FormPage* _MobileRoot();
-			MobileSettings::FormPage* _MobileKeymapPage();
-			MobileSettings::FormPage* _MobileDeadKeysPage();
-			MobileSettings::FormPage* _MobileModifiersPage();
+			BMobileKit::Settings::FormPage* _MobileRoot();
+			BMobileKit::Settings::FormPage* _MobileKeymapPage();
+			BMobileKit::Settings::FormPage* _MobileDeadKeysPage();
+			BMobileKit::Settings::FormPage* _MobileModifiersPage();
 
 private:
 			BListView*			fSystemListView;
@@ -110,8 +110,8 @@ private:
 			BFilePanel*			fOpenPanel;
 			BFilePanel*			fSavePanel;
 
-			MobileSettings::WindowMode fMobileMode;
-			MobileSettings::Navigator* fNavigator;
+			BMobileKit::Settings::WindowPresentation fMobileMode;
+			BMobileKit::Settings::FormNavigator* fNavigator;
 			BString				fMobileSample;
 };
 

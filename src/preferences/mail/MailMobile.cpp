@@ -92,11 +92,11 @@ SaveButton()
 // #pragma mark - MailRootPage
 
 
-class MailRootPage : public MobilePage {
+class MailRootPage : public BMobileKit::Settings::ModelPage {
 public:
 	MailRootPage(ConfigWindow* window)
 		:
-		MobilePage(B_TRANSLATE_SYSTEM_NAME("E-mail"), BMessage(kPageRoot)),
+		BMobileKit::Settings::ModelPage(B_TRANSLATE_SYSTEM_NAME("E-mail"), BMessage(kPageRoot)),
 		fWindow(window)
 	{
 		SetRightView(SaveButton());
@@ -105,7 +105,7 @@ public:
 
 	virtual void Refresh()
 	{
-		MobileTableFiller fill(fTable);
+		BMobileKit::Settings::TableRefill fill(fTable);
 		fill.Header(B_TRANSLATE("Accounts"));
 		for (int32 i = 0; i < fWindow->fAccounts.CountItems(); i++) {
 			BMailAccountSettings* account = fWindow->fAccounts.ItemAt(i);
@@ -217,7 +217,7 @@ public:
 				break;
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
@@ -230,12 +230,12 @@ private:
 // #pragma mark - MailAccountPage
 
 
-class MailAccountPage : public MobilePage {
+class MailAccountPage : public BMobileKit::Settings::ModelPage {
 public:
 	MailAccountPage(ConfigWindow* window, const BMessage& key,
 		BMailAccountSettings* account)
 		:
-		MobilePage(AccountTitle(account), key),
+		BMobileKit::Settings::ModelPage(AccountTitle(account), key),
 		fWindow(window),
 		fAccount(account)
 	{
@@ -246,7 +246,7 @@ public:
 	virtual void Refresh()
 	{
 		SetTitle(AccountTitle(fAccount));
-		MobileTableFiller fill(fTable);
+		BMobileKit::Settings::TableRefill fill(fTable);
 		fill.Header(B_TRANSLATE("Account"));
 		fill.Row(B_TRANSLATE("Account settings"), fAccount->ReturnAddress(),
 			_ConfigMessage(ACCOUNT_ITEM), mk::B_ROW_CHEVRON);
@@ -314,7 +314,7 @@ public:
 			}
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
@@ -346,12 +346,12 @@ private:
 	desktop, the page makes the view when it is shown and the view writes
 	its fields into the account when it goes away.
 */
-class MailConfigPage : public MobilePage {
+class MailConfigPage : public BMobileKit::Settings::ModelPage {
 public:
 	MailConfigPage(ConfigWindow* window, const BMessage& key,
 		BMailAccountSettings* account)
 		:
-		MobilePage("", key),
+		BMobileKit::Settings::ModelPage("", key),
 		fWindow(window),
 		fAccount(account),
 		fType((item_types)key.GetInt32("type", ACCOUNT_ITEM)),
@@ -444,7 +444,7 @@ private:
 	item_types				fType;
 	BView*					fView;
 	BGroupView*				fHolder;
-	MobileTouchSizer		fSizer;
+	BMobileKit::Settings::TouchSizer		fSizer;
 };
 
 
@@ -462,7 +462,7 @@ ConfigWindow::SetMobileView(bool mobile)
 	}
 
 	fMobile->Set(mobile, [this]() {
-		fMobileView = new MobileSettingsView(BMessage(kPageRoot),
+		fMobileView = new BMobileKit::Settings::ModelNavigator(BMessage(kPageRoot),
 			[this](const BMessage& key) { return _MakeMobilePage(key); });
 		return fMobileView;
 	});
@@ -470,7 +470,7 @@ ConfigWindow::SetMobileView(bool mobile)
 }
 
 
-MobilePage*
+BMobileKit::Settings::ModelPage*
 ConfigWindow::_MakeMobilePage(const BMessage& key)
 {
 	if (key.what == kPageRoot)
@@ -481,7 +481,7 @@ ConfigWindow::_MakeMobilePage(const BMessage& key)
 		|| !fAccounts.HasItem(account))
 		return NULL;
 
-	MobilePage* page = NULL;
+	BMobileKit::Settings::ModelPage* page = NULL;
 	switch (key.what) {
 		case kPageAccount:
 			page = new MailAccountPage(this, key, account);
@@ -510,7 +510,7 @@ ConfigWindow::_MobileMessageReceived(BMessage* message)
 			// Let the open pages write their fields, as the desktop's views
 			// do when Apply replaces them
 			if (fMobileView != NULL) {
-				fMobileView->ForEachPage([](MobilePage* page) {
+				fMobileView->ForEachPage([](BMobileKit::Settings::ModelPage* page) {
 					page->PresentationChanged(false);
 					page->PresentationChanged(true);
 				});

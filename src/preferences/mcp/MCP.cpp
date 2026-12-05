@@ -14,7 +14,7 @@
 
 #include <MCPServer.h>
 #include <MobileKit.h>
-#include <MobileSettingsView.h>
+#include <MobileKit.h>
 
 #include <string.h>
 
@@ -35,7 +35,7 @@ class MCPWindow;
 /*!	The touch presentation: the two switches, the status and the connection
 	details, read from the desktop controls that _Update() keeps current.
 */
-class MCPMobilePage : public MobilePage {
+class MCPMobilePage : public BMobileKit::Settings::ModelPage {
 public:
 	MCPMobilePage(MCPWindow* window);
 
@@ -101,7 +101,7 @@ public:
 		BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
 			.Add(desktop);
 		CenterOnScreen();
-		fMobile = new MobileWindowSwitch(this, desktop);
+		fMobile = new BMobileKit::Settings::ModelWindowPresentation(this);
 		BMobileKit::PrepareWindow(this, [this](bool mobile) {
 			SetMobileView(mobile);
 		});
@@ -119,8 +119,8 @@ public:
 	void SetMobileView(bool mobile)
 	{
 		fMobile->Set(mobile, [this]() {
-			fMobileView = new MobileSettingsView(BMessage('mcpR'),
-				[this](const BMessage&) -> MobilePage* {
+			fMobileView = new BMobileKit::Settings::ModelNavigator(BMessage('mcpR'),
+				[this](const BMessage&) -> BMobileKit::Settings::ModelPage* {
 					return new MCPMobilePage(this);
 				});
 			// One page is the panel: no master and detail columns
@@ -223,14 +223,14 @@ private:
 	BTextView* fInfo;
 	BButton* fCopy;
 	BMessageRunner* fRunner;
-	MobileWindowSwitch* fMobile;
-	MobileSettingsView* fMobileView = NULL;
+	BMobileKit::Settings::ModelWindowPresentation* fMobile;
+	BMobileKit::Settings::ModelNavigator* fMobileView = NULL;
 };
 
 
 MCPMobilePage::MCPMobilePage(MCPWindow* window)
 	:
-	MobilePage(B_TRANSLATE("MCP"), BMessage('mcpR')),
+	BMobileKit::Settings::ModelPage(B_TRANSLATE("MCP"), BMessage('mcpR')),
 	fWindow(window)
 {
 	fTable = AddTable();
@@ -240,7 +240,7 @@ MCPMobilePage::MCPMobilePage(MCPWindow* window)
 void
 MCPMobilePage::Refresh()
 {
-	MobileTableFiller fill(fTable);
+	BMobileKit::Settings::TableRefill fill(fTable);
 	fill.Switch(B_TRANSLATE("MCP"), fWindow->IsEnabledOn(),
 		fWindow->IsAvailable() ? new BMessage(kMobileToggle) : NULL);
 	fill.Note(B_TRANSLATE("Allow AI agents to use this computer through "
@@ -274,7 +274,7 @@ MCPMobilePage::MessageReceived(BMessage* message)
 			Window()->PostMessage(message);
 			break;
 		default:
-			MobilePage::MessageReceived(message);
+			BMobileKit::Settings::ModelPage::MessageReceived(message);
 	}
 }
 

@@ -4,7 +4,7 @@
  */
 
 
-//! The touch layout of Keymap under air/OS Mobile (see MobileSettingsPanel.h).
+//! The touch layout of Keymap under air/OS Mobile (see MobileKit.h).
 
 
 #include "KeymapWindow.h"
@@ -25,7 +25,7 @@
 #define B_TRANSLATION_CONTEXT "Keymap mobile"
 
 
-using namespace MobileSettings;
+using namespace BMobileKit::Settings;
 
 
 void
@@ -33,7 +33,7 @@ KeymapWindow::_SetMobileView(bool mobile)
 {
 	if (mobile) {
 		if (fNavigator == NULL) {
-			fNavigator = new Navigator(B_TRANSLATE_SYSTEM_NAME("Keymap"),
+			fNavigator = new FormNavigator(B_TRANSLATE_SYSTEM_NAME("Keymap"),
 				[this]() { return _MobileRoot(); });
 		}
 		fMobileMode.Enter(this, fNavigator);

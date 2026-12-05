@@ -23,7 +23,7 @@
 
 
 using namespace BMobileKit;
-using namespace BPrivate::MobilePrefs;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMsgMobileName = 'mNam';
@@ -42,7 +42,7 @@ AddPrinterDialog::_SetMobileView(bool mobile)
 		fMobileTable = NULL;
 		fMobileName = NULL;
 		fMobileAdd = NULL;
-		fPresentation.Leave(this);
+		fPresentation.Leave();
 		return;
 	}
 
@@ -68,7 +68,7 @@ AddPrinterDialog::_SetMobileView(bool mobile)
 	content->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 	page->SetContent(content);
 
-	fPresentation.Enter(this, page);
+	fPresentation.EnterOwned(this, page);
 	_UpdateMobile();
 	fMobileName->MakeFocus(true);
 }

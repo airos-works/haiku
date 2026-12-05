@@ -16,7 +16,7 @@
 #include <StringView.h>
 #include <Window.h>
 
-#include <MobilePreferences.h>
+#include <MobileKit.h>
 
 #include <dirent.h>
 #include <driver_settings.h>
@@ -37,7 +37,7 @@ static const uint32 kMobileOpen = 'pmOp';		// "page": the page's id
 static const uint32 kMobileChoose = 'pmCh';		// "field" (BMenuField*) and
 												// "choice", or "brightness"
 
-using namespace BMobilePreferences;
+using namespace BMobileKit::Settings;
 
 static const char* kLidActions[] = { "sleep", "display_off", "nothing" };
 
@@ -191,8 +191,8 @@ public:
 			display->Hide();
 
 		// The touch layout: the same settings as table rows.
-		fMobile = new Navigator("mobile", false);
-		fMobile->SetRoot(new Page("root", B_TRANSLATE_SYSTEM_NAME("Power")));
+		fMobile = new ListNavigator("mobile", false);
+		fMobile->SetRoot(new ListPage("root", B_TRANSLATE_SYSTEM_NAME("Power")));
 		fMobile->Hide();
 
 		BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
@@ -233,7 +233,7 @@ public:
 			case kMobileOpen:
 			{
 				const char* id = message->GetString("page", "");
-				Page* page = new Page(id, message->GetString("title", ""));
+				ListPage* page = new ListPage(id, message->GetString("title", ""));
 				fMobile->Push(page);
 				_BuildPage(page);
 				break;
@@ -277,7 +277,7 @@ private:
 
 	void _SetMobileView(bool mobile)
 	{
-		if (!fPresentation.Set(this, fDesktop, fMobile, mobile))
+		if (!fPresentation.Set(this, fMobile, mobile))
 			return;
 		if (mobile) {
 			fMobile->PopToRoot();
@@ -289,7 +289,7 @@ private:
 	{
 		if (!fPresentation.IsMobile())
 			return;
-		fMobile->ForEachPage([this](Page* page) { _BuildPage(page); });
+		fMobile->ForEachPage([this](ListPage* page) { _BuildPage(page); });
 	}
 
 	static BMessage* _Toggle(BCheckBox* control)
@@ -315,7 +315,7 @@ private:
 
 	// The rows of a page: the settings of the desktop window, grouped as
 	// there, and a page for each list of choices.
-	void _BuildPage(Page* page)
+	void _BuildPage(ListPage* page)
 	{
 		TableView* table = page->Table();
 		table->RemoveRows();
@@ -341,7 +341,7 @@ private:
 				BString percent;
 				percent.SetToFormat("%" B_PRId32 "%%",
 					fBatteryBrightness->Value());
-				AddRow(table, B_TRANSLATE("Display brightness at most"),
+				AddLinkRow(table, B_TRANSLATE("Display brightness at most"),
 					percent, _Open("brightness",
 						B_TRANSLATE("Brightness")));
 			}
@@ -352,7 +352,7 @@ private:
 				fACSaving->Value() == B_CONTROL_ON, _Toggle(fACSaving));
 
 			AddHeader(table, B_TRANSLATE("Lid"));
-			AddRow(table, B_TRANSLATE("When the lid is closed"),
+			AddLinkRow(table, B_TRANSLATE("When the lid is closed"),
 				_Marked(fLidAction), _Open("lid", B_TRANSLATE("Lid")));
 			if (fExternalAwake->IsEnabled()) {
 				AddSwitch(table,
@@ -362,7 +362,7 @@ private:
 					_Toggle(fExternalAwake));
 			}
 			if (fDeepSleep->IsEnabled()) {
-				AddRow(table, B_TRANSLATE("Sleep deeper after"),
+				AddLinkRow(table, B_TRANSLATE("Sleep deeper after"),
 					_Marked(fDeepSleep), _Open("deep sleep",
 						B_TRANSLATE("Deep sleep")));
 			}
@@ -542,8 +542,8 @@ private:
 	bool fHasLightSensor;
 
 	BGroupView* fDesktop;
-	Navigator* fMobile;
-	Presentation fPresentation;
+	ListNavigator* fMobile;
+	WindowPresentation fPresentation;
 };
 
 

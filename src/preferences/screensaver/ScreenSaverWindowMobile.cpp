@@ -33,7 +33,7 @@
 
 
 using namespace BMobileKit;
-using namespace BPrivate::MobilePrefs;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMsgMobileBack = 'mBak';
@@ -96,7 +96,7 @@ ScreenSaverWindow::_SetMobileView(bool mobile)
 		fMobileTable = NULL;
 		fMobilePageTable = NULL;
 		fMobilePassword = fMobileConfirm = NULL;
-		fPresentation.Leave(this);
+		fPresentation.Leave();
 	}
 }
 
@@ -127,7 +127,7 @@ ScreenSaverWindow::_RebuildMobile()
 	if (!phone && page == kMobileNoPage)
 		page = kMobileModules;
 	fMobilePage = phone ? kMobileNoPage : page;
-	fPresentation.Enter(this, _BuildMobileView());
+	fPresentation.EnterOwned(this, _BuildMobileView());
 	if (phone && page != kMobileNoPage)
 		_ShowMobilePage(page);
 	_UpdateMobile();

@@ -27,7 +27,7 @@
 
 
 using namespace BMobileKit;
-using namespace BPrivate::MobilePrefs;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMsgMobileBack = 'mBak';
@@ -62,7 +62,7 @@ PrintersWindow::_SetMobileView(bool mobile)
 		fMobileNavigation = NULL;
 		fMobileList = NULL;
 		fMobileDetail = NULL;
-		fPresentation.Leave(this);
+		fPresentation.Leave();
 		_SelectPrinter(fMobilePrinter);
 	}
 }
@@ -98,7 +98,7 @@ PrintersWindow::_RebuildMobile()
 	}
 	_SelectPrinter(shown);
 	fMobilePrinter = phone ? "" : shown;
-	fPresentation.Enter(this, _BuildMobileView());
+	fPresentation.EnterOwned(this, _BuildMobileView());
 	if (phone && !shown.IsEmpty())
 		_ShowMobilePrinter(shown);
 	_UpdateMobile();

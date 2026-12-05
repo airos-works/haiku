@@ -12,7 +12,7 @@
 #include <Node.h>
 #include <Window.h>
 
-#include <MobilePrefsKit.h>
+#include <MobileKit.h>
 
 #include "AddRepoWindow.h"
 #include "RepositoriesSettings.h"
@@ -51,7 +51,7 @@ private:
 	void					_UpdateMobile();
 	bool					_HandleMobileMessage(BMessage* message);
 
-	BPrivate::MobilePrefs::WindowPresentation fPresentation;
+	BMobileKit::Settings::WindowPresentation fPresentation;
 	BMobileKit::NavigationView* fMobileNavigation;
 	BMobileKit::TableView*	fMobileList;
 	BMobileKit::TableView*	fMobileDetail;

@@ -12,7 +12,7 @@
 #include <String.h>
 #include <Window.h>
 
-#include <MobileSettingsView.h>
+#include <MobileKit.h>
 
 
 class BarberPole;
@@ -113,7 +113,7 @@ private:
 			BStringView*		fFoldersNote;
 			BButton*			fStart;
 
-			MobileDialogFitter	fFitter;
+			BMobileKit::Settings::DialogFitter	fFitter;
 };
 
 

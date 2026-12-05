@@ -33,7 +33,7 @@
 
 
 using namespace BMobileKit;
-using namespace BPrivate::MobilePrefs;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMsgMobileShow = 'mShw';
@@ -97,7 +97,7 @@ FileTypesWindow::_SetMobileView(bool mobile)
 		fMobileTypes = NULL;
 		fMobileType = NULL;
 		fMobileEditControl = NULL;
-		fPresentation.Leave(this);
+		fPresentation.Leave();
 		if (!fMobileTypeName.IsEmpty())
 			fTypeListView->SelectType(fMobileTypeName);
 	}
@@ -162,7 +162,7 @@ FileTypesWindow::_RebuildMobile()
 			? _BuildMobileEdit(false) : _BuildMobileType(false));
 	}
 
-	fPresentation.Enter(this, root);
+	fPresentation.EnterOwned(this, root);
 	_UpdateMobile();
 
 	UpdateIfNeeded();

@@ -4,7 +4,7 @@
  */
 
 
-//! The touch layout of Input under air/OS Mobile (see MobileSettingsPanel.h).
+//! The touch layout of Input under air/OS Mobile (see MobileKit.h).
 
 
 #include "InputWindow.h"
@@ -26,7 +26,7 @@
 #define B_TRANSLATION_CONTEXT "Input mobile"
 
 
-using namespace MobileSettings;
+using namespace BMobileKit::Settings;
 
 
 //! The button number (1-6) a mouse button acts as.
@@ -81,7 +81,7 @@ InputWindow::_SetMobileView(bool mobile)
 {
 	if (mobile) {
 		if (fNavigator == NULL) {
-			fNavigator = new Navigator(B_TRANSLATE_SYSTEM_NAME("Input"),
+			fNavigator = new FormNavigator(B_TRANSLATE_SYSTEM_NAME("Input"),
 				[this]() { return _MobileRoot(); });
 		}
 		fMobileMode.Enter(this, fNavigator);

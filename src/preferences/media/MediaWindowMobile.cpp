@@ -4,7 +4,7 @@
  */
 
 
-/*!	The touch layout of Media under air/OS Mobile (see MobileSettingsPanel.h):
+/*!	The touch layout of Media under air/OS Mobile (see MobileKit.h):
 	the sidebar's pages as a list, each opening the page the desktop shows,
 	with its device choices and the add-ons' settings. The window's page
 	holder moves into the page on top, so the panel's own code keeps
@@ -27,7 +27,7 @@
 #define B_TRANSLATION_CONTEXT "Media mobile"
 
 
-using namespace MobileSettings;
+using namespace BMobileKit::Settings;
 
 
 static const char* kSlotName = "media page slot";
@@ -76,7 +76,7 @@ MediaWindow::_SetMobileView(bool mobile)
 {
 	if (mobile) {
 		if (fNavigator == NULL) {
-			fNavigator = new Navigator(B_TRANSLATE_SYSTEM_NAME("Media"),
+			fNavigator = new FormNavigator(B_TRANSLATE_SYSTEM_NAME("Media"),
 				[this]() { return _MobileRoot(); });
 		}
 		fMobileMode.Enter(this, fNavigator);

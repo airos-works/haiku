@@ -18,7 +18,7 @@
 #include <FilePanel.h>
 #include <Window.h>
 
-#include <MobileSettingsPanel.h>
+#include <MobileKit.h>
 
 
 class HEventList;
@@ -57,8 +57,8 @@ private:
 
 			// touch layout (HWindowMobile.cpp)
 			void				_SetMobileView(bool mobile);
-			MobileSettings::FormPage* _MobileRoot();
-			MobileSettings::FormPage* _MobileEventPage(const char* name);
+			BMobileKit::Settings::FormPage* _MobileRoot();
+			BMobileKit::Settings::FormPage* _MobileEventPage(const char* name);
 			HEventRow*			_FindEvent(const char* name);
 
 private:
@@ -69,8 +69,8 @@ private:
 			BRect				fFrame;
 			entry_ref			fPathRef;
 
-			MobileSettings::WindowMode fMobileMode;
-			MobileSettings::Navigator* fNavigator;
+			BMobileKit::Settings::WindowPresentation fMobileMode;
+			BMobileKit::Settings::FormNavigator* fNavigator;
 };
 
 

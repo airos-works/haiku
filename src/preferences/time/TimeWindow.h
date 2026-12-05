@@ -13,7 +13,7 @@
 #include <String.h>
 #include <Window.h>
 
-#include <MobileSettingsPanel.h>
+#include <MobileKit.h>
 
 
 class BMessage;
@@ -41,11 +41,11 @@ private:
 
 			// touch layout (TimeWindowMobile.cpp)
 			void				_SetMobileView(bool mobile);
-			MobileSettings::FormPage* _MobileRoot();
-			MobileSettings::FormPage* _MobileDateTimePage();
-			MobileSettings::FormPage* _MobileZonePage();
-			MobileSettings::FormPage* _MobileNetworkPage();
-			MobileSettings::FormPage* _MobileClockPage();
+			BMobileKit::Settings::FormPage* _MobileRoot();
+			BMobileKit::Settings::FormPage* _MobileDateTimePage();
+			BMobileKit::Settings::FormPage* _MobileZonePage();
+			BMobileKit::Settings::FormPage* _MobileNetworkPage();
+			BMobileKit::Settings::FormPage* _MobileClockPage();
 
 			TTimeBaseView*		fBaseView;
 
@@ -57,8 +57,8 @@ private:
 
 			BButton*			fRevertButton;
 
-			MobileSettings::WindowMode fMobileMode;
-			MobileSettings::Navigator* fNavigator;
+			BMobileKit::Settings::WindowPresentation fMobileMode;
+			BMobileKit::Settings::FormNavigator* fNavigator;
 			BString				fMobileServer;
 };
 

@@ -12,7 +12,7 @@
 #include <StringList.h>
 #include <Window.h>
 
-#include <MobileSettingsView.h>
+#include <MobileKit.h>
 
 
 class AccountListView;
@@ -51,7 +51,7 @@ private:
 	friend class CloudDeviceNamePage;
 
 			// CloudStorageMobile.cpp
-			MobilePage*			_MakeMobilePage(const BMessage& key);
+			BMobileKit::Settings::ModelPage*			_MakeMobilePage(const BMessage& key);
 			bool				_MobileMessageReceived(BMessage* message);
 			void				_RefreshMobile();
 			void				_MobileStateChanged();
@@ -113,8 +113,8 @@ private:
 			BString				fPendingFolder;
 			BMessenger			fSignIn;
 
-			MobileWindowSwitch*	fMobile;
-			MobileSettingsView*	fMobileView;
+			BMobileKit::Settings::ModelWindowPresentation*	fMobile;
+			BMobileKit::Settings::ModelNavigator*	fMobileView;
 };
 
 

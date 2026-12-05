@@ -35,7 +35,7 @@
 #define B_TRANSLATION_CONTEXT "Fingerprint"
 
 
-using namespace BMobilePreferences;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMobileOpen = 'fmOp';		// "page", "title"
@@ -87,11 +87,11 @@ added_date(const PrintInfo& print)
 
 // The navigator, telling the window when a page is left with its Back
 // button: a running request is cancelled, a new name is kept.
-class FingerprintNavigator : public Navigator {
+class FingerprintNavigator : public ListNavigator {
 public:
 	FingerprintNavigator(FingerprintWindow* window)
 		:
-		Navigator("mobile", true),
+		ListNavigator("mobile", true),
 		fWindow(window)
 	{
 	}
@@ -99,13 +99,13 @@ public:
 	virtual void MessageReceived(BMessage* message)
 	{
 		if (message->what == B_MOBILE_PAGE_BACK) {
-			Page* page = NULL;
+			ListPage* page = NULL;
 			if (message->FindPointer("page", (void**)&page) == B_OK
 				&& page != NULL) {
 				fWindow->LeavingPage(page);
 			}
 		}
-		Navigator::MessageReceived(message);
+		ListNavigator::MessageReceived(message);
 	}
 
 private:
@@ -116,11 +116,11 @@ private:
 // The page that follows the reader: the fingerprint glyph (it fills in as
 // an enrollment's touches are taken), what to do, and a button for what
 // comes next.
-class ActivityPage : public Page {
+class ActivityPage : public ListPage {
 public:
 	ActivityPage(bool enroll, int32 finger, BView* content)
 		:
-		Page("activity", "", content),
+		ListPage("activity", "", content),
 		fEnroll(enroll),
 		fFinger(finger),
 		fStarted(false)
@@ -175,7 +175,7 @@ public:
 		text->SetExplicitMaxSize(BSize(TargetSize() * 9, lines));
 
 		// (a MetalButton is drawn for a bar: off one it sits on a grey plate)
-		BButton* action = Action("action", "", NULL);
+		BButton* action = BMobileKit::Action("action", "", NULL);
 		action->SetExplicitMinSize(BSize(TargetSize() * 4.5f,
 			TargetSize()));
 		action->SetExplicitMaxSize(BSize(TargetSize() * 7, TargetSize()));
@@ -252,7 +252,7 @@ public:
 
 	virtual void AttachedToWindow()
 	{
-		Page::AttachedToWindow();
+		ListPage::AttachedToWindow();
 		fCancel->SetTarget(Window());
 		fAction->SetTarget(Window());
 	}
@@ -278,7 +278,7 @@ void
 FingerprintWindow::_BuildMobile()
 {
 	fMobile = new FingerprintNavigator(this);
-	Page* root = new Page("root", B_TRANSLATE_SYSTEM_NAME("Fingerprint"));
+	ListPage* root = new ListPage("root", B_TRANSLATE_SYSTEM_NAME("Fingerprint"));
 	MetalButton* edit = new MetalButton("edit", B_TRANSLATE("Edit"),
 		new BMessage(kMobileEdit));
 	root->AddBarView(edit);
@@ -309,7 +309,7 @@ FingerprintWindow::_BuildMobile()
 void
 FingerprintWindow::_SetMobileView(bool mobile)
 {
-	if (!fPresentation.Set(this, fDesktop, fMobile, mobile))
+	if (!fPresentation.Set(this, fMobile, mobile))
 		return;
 	if (mobile) {
 		fMobile->Root()->Table()->SetEditing(false);
@@ -429,7 +429,7 @@ FingerprintWindow::_RefreshMobile()
 	if (fMobile == NULL || !fPresentation.IsMobile())
 		return;
 
-	Page* root = fMobile->Root();
+	ListPage* root = fMobile->Root();
 	if (BView* edit = root->FindView("edit")) {
 		// (the group at the end of the bar: hidden, it takes no room)
 		BView* end = edit->Parent();
@@ -440,8 +440,8 @@ FingerprintWindow::_RefreshMobile()
 			shown ? end->Show() : end->Hide();
 	}
 
-	std::vector<Page*> gone;
-	fMobile->ForEachPage([&](Page* page) {
+	std::vector<ListPage*> gone;
+	fMobile->ForEachPage([&](ListPage* page) {
 		if (ActivityPage* activity = dynamic_cast<ActivityPage*>(page)) {
 			_UpdateActivityPage(activity);
 			return;
@@ -461,7 +461,7 @@ FingerprintWindow::_RefreshMobile()
 
 
 void
-FingerprintWindow::_BuildPage(Page* page)
+FingerprintWindow::_BuildPage(ListPage* page)
 {
 	TableView* table = page->Table();
 	if (table == NULL)
@@ -486,7 +486,7 @@ FingerprintWindow::_BuildPage(Page* page)
 				}
 				BMessage* open = new BMessage(kMobilePrint);
 				open->AddString("id", print.id);
-				TableRow* row = AddRow(table, name, detail, open);
+				TableRow* row = AddLinkRow(table, name, detail, open);
 				row->SetIcon(fPrintIcon);
 				BMessage* remove = new BMessage(kMobileAskRemove);
 				remove->AddString("id", print.id);
@@ -506,14 +506,14 @@ FingerprintWindow::_BuildPage(Page* page)
 					add->AddString("page", "add");
 					add->AddString("title", B_TRANSLATE("Add Fingerprint"));
 				}
-				TableRow* row = AddRow(table,
+				TableRow* row = AddLinkRow(table,
 					B_TRANSLATE("Add a fingerprint" B_UTF8_ELLIPSIS),
 					busy ? B_TRANSLATE("The reader is busy") : NULL, add);
 				row->SetGlyph(B_GLYPH_ADD);
 			}
 
 			if (!fPrints.empty()) {
-				TableRow* row = AddRow(table,
+				TableRow* row = AddLinkRow(table,
 					B_TRANSLATE("Test a fingerprint"),
 					busy ? B_TRANSLATE("The reader is busy")
 						: B_TRANSLATE("See which finger the reader "
@@ -523,7 +523,7 @@ FingerprintWindow::_BuildPage(Page* page)
 			}
 		} else {
 			AddHeader(table, B_TRANSLATE("Fingerprint reader"));
-			TableRow* row = AddRow(table,
+			TableRow* row = AddLinkRow(table,
 				B_TRANSLATE("No fingerprint reader was found"),
 				B_TRANSLATE("Fingerprints can be added when there is one"),
 				NULL);
@@ -533,16 +533,16 @@ FingerprintWindow::_BuildPage(Page* page)
 		// (fingerprint_server has no setting per use: whoever asks gets
 		// the reader, so these say what asks rather than switch it)
 		AddHeader(table, B_TRANSLATE("Use fingerprint for"));
-		TableRow* row = AddRow(table, B_TRANSLATE("Passkeys in Summit"),
+		TableRow* row = AddLinkRow(table, B_TRANSLATE("Passkeys in Summit"),
 			B_TRANSLATE("Signing in to websites and 1Password"), NULL);
 		row->SetGlyph(B_GLYPH_GLOBE);
-		row = AddRow(table, B_TRANSLATE("Applications that ask"),
+		row = AddLinkRow(table, B_TRANSLATE("Applications that ask"),
 			B_TRANSLATE("Each says who asks and why"), NULL);
 		row->SetGlyph(B_GLYPH_LOCK);
 
 		if (fAvailable) {
 			AddHeader(table, B_TRANSLATE("Fingerprint reader"));
-			AddRow(table, fReaderName,
+			AddLinkRow(table, fReaderName,
 				B_TRANSLATE("The prints stay on the reader"), NULL);
 		}
 		return;
@@ -555,14 +555,14 @@ FingerprintWindow::_BuildPage(Page* page)
 		for (int32 i = 0; i < B_FINGER_RIGHT_LITTLE; i++) {
 			int32 finger = fingers[i];
 			if (fEnrolled[finger] > 0) {
-				TableRow* row = AddRow(table, finger_label(finger),
+				TableRow* row = AddLinkRow(table, finger_label(finger),
 					B_TRANSLATE("Added already"), NULL);
 				row->SetAccessory(B_ROW_CHECK);
 				continue;
 			}
 			BMessage* message = new BMessage(kMobileEnroll);
 			message->AddInt32("finger", finger);
-			AddRow(table, finger_label(finger), NULL,
+			AddLinkRow(table, finger_label(finger), NULL,
 				busy ? NULL : message);
 			if (busy)
 				delete message;
@@ -586,12 +586,12 @@ FingerprintWindow::_BuildPage(Page* page)
 	}
 
 	AddHeader(table, B_TRANSLATE("Fingerprint"));
-	AddRow(table, B_TRANSLATE("Finger"), finger_label(print->finger), NULL);
-	AddRow(table, B_TRANSLATE("Added"), added_date(*print), NULL);
+	AddLinkRow(table, B_TRANSLATE("Finger"), finger_label(print->finger), NULL);
+	AddLinkRow(table, B_TRANSLATE("Added"), added_date(*print), NULL);
 	AddHeader(table, "");
 	BMessage* remove = new BMessage(kMobileAskRemove);
 	remove->AddString("id", print->id);
-	TableRow* row = AddRow(table, B_TRANSLATE("Delete fingerprint"), NULL,
+	TableRow* row = AddLinkRow(table, B_TRANSLATE("Delete fingerprint"), NULL,
 		remove, B_ROW_NO_ACCESSORY);
 	row->SetDestructive(true);
 }
@@ -641,7 +641,7 @@ FingerprintWindow::_Rename(const char* id, const char* name)
 
 
 void
-FingerprintWindow::LeavingPage(Page* page)
+FingerprintWindow::LeavingPage(ListPage* page)
 {
 	BString id(page->Id());
 	if (page->Is("activity"))
@@ -667,7 +667,7 @@ FingerprintWindow::_MobileMessage(BMessage* message)
 		case kMobileOpen:
 		{
 			// (on a tablet it replaces the section on the right)
-			Page* page = new Page(message->GetString("page", ""),
+			ListPage* page = new ListPage(message->GetString("page", ""),
 				message->GetString("title", ""));
 			fMobile->Push(page, fMobile->Root());
 			_BuildPage(page);
@@ -705,7 +705,7 @@ FingerprintWindow::_MobileMessage(BMessage* message)
 					.Add(field)
 				.End()
 				.Add(Scroll("scroll", table), 1);
-			Page* page = new Page(id, print_name(*print), content, table);
+			ListPage* page = new ListPage(id, print_name(*print), content, table);
 			fMobile->Push(page, fMobile->Root());
 			_BuildPage(page);
 			return true;
@@ -761,7 +761,7 @@ FingerprintWindow::_MobileMessage(BMessage* message)
 
 		case kMobileEdit:
 		{
-			Page* root = fMobile->Root();
+			ListPage* root = fMobile->Root();
 			bool editing = !root->Table()->IsEditing();
 			root->Table()->SetEditing(editing);
 			if (MetalButton* edit = dynamic_cast<MetalButton*>(
@@ -791,7 +791,7 @@ FingerprintWindow::_MobileMessage(BMessage* message)
 			// sends this when it goes away with its page)
 			BString id(kPrintPage);
 			id << message->GetString("id", "");
-			Page* page = fMobile->FindPage(id);
+			ListPage* page = fMobile->FindPage(id);
 			BTextControl* field = page != NULL
 				? dynamic_cast<BTextControl*>(page->FindView("name")) : NULL;
 			if (field != NULL)

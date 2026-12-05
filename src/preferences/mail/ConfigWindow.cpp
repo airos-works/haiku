@@ -346,7 +346,7 @@ ConfigWindow::ConfigWindow()
 	ResizeToPreferred();
 	CenterOnScreen();
 
-	fMobile = new MobileWindowSwitch(this, desktop);
+	fMobile = new BMobileKit::Settings::ModelWindowPresentation(this);
 	BMobileKit::PrepareWindow(this, [this](bool mobile) {
 		SetMobileView(mobile);
 	});

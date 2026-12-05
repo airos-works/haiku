@@ -20,7 +20,7 @@
 
 #include "TranslatorListView.h"
 
-#include <MobilePrefsKit.h>
+#include <MobileKit.h>
 
 
 class BTranslatorReleaseDelegate;
@@ -64,7 +64,7 @@ private:
 			BButton*		fButton;
 			BTextView*		fInfoText;
 
-			BPrivate::MobilePrefs::WindowPresentation fPresentation;
+			BMobileKit::Settings::WindowPresentation fPresentation;
 			BMobileKit::NavigationView* fMobileNavigation;
 			BMobileKit::TableView* fMobileList;
 			int32			fMobileTranslator;

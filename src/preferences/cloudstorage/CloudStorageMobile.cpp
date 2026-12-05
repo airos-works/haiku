@@ -99,11 +99,11 @@ AccountKey(uint32 what, const char* id)
 // #pragma mark - CloudRootPage
 
 
-class CloudRootPage : public MobilePage {
+class CloudRootPage : public BMobileKit::Settings::ModelPage {
 public:
 	CloudRootPage(CloudStorageWindow* window)
 		:
-		MobilePage(B_TRANSLATE_SYSTEM_NAME("Cloud Storage"),
+		BMobileKit::Settings::ModelPage(B_TRANSLATE_SYSTEM_NAME("Cloud Storage"),
 			BMessage(kPageRoot)),
 		fWindow(window)
 	{
@@ -113,7 +113,7 @@ public:
 	virtual void Refresh()
 	{
 		CloudStorageWindow* w = fWindow;
-		MobileTableFiller fill(fTable);
+		BMobileKit::Settings::TableRefill fill(fTable);
 		int32 engine = w->fState.GetInt32("engine", kCloudEngineReady);
 		bool usable = w->fConnected && engine == kCloudEngineReady;
 		bool broken = engine == kCloudEngineMissing
@@ -130,7 +130,7 @@ public:
 			}
 			BMessage* message = new BMessage(kMsgMobileAccount);
 			message->AddString("id", account.GetString("id", ""));
-			MobileValueRow* row = fill.Value(account.GetString("name", ""),
+			BMobileKit::TableRow* row = fill.Value(account.GetString("name", ""),
 				AccountStatusText(account).String(), message,
 				mk::B_ROW_CHEVRON);
 			const BBitmap* icon = ProviderIconFor(
@@ -226,19 +226,19 @@ public:
 			}
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
 private:
-	void _Check(MobileTableFiller& fill, BCheckBox* box, const char* name)
+	void _Check(BMobileKit::Settings::TableRefill& fill, BCheckBox* box, const char* name)
 	{
 		BMessage* message = new BMessage(kMsgMobileCheck);
 		message->AddString("check", name);
 		fill.Switch(box->Label(), box->Value() == B_CONTROL_ON, message);
 	}
 
-	void _Menu(MobileTableFiller& fill, const char* title, BPopUpMenu* menu)
+	void _Menu(BMobileKit::Settings::TableRefill& fill, const char* title, BPopUpMenu* menu)
 	{
 		BMessage* message = new BMessage(kMsgMobileMenu);
 		message->AddPointer("menu", menu);
@@ -260,11 +260,11 @@ private:
 	account view holds what it says about it (progress, a problem and what
 	to do about it); the page shows that and sends the view's requests.
 */
-class CloudAccountPage : public MobilePage {
+class CloudAccountPage : public BMobileKit::Settings::ModelPage {
 public:
 	CloudAccountPage(CloudStorageWindow* window, const BMessage& key)
 		:
-		MobilePage("", key),
+		BMobileKit::Settings::ModelPage("", key),
 		fWindow(window),
 		fID(key.GetString("id", ""))
 	{
@@ -282,7 +282,7 @@ public:
 			w->_ShowAccount(fID);
 		SetTitle(account.GetString("name", ""));
 
-		MobileTableFiller fill(fTable);
+		BMobileKit::Settings::TableRefill fill(fTable);
 		int32 state = account.GetInt32("state", kCloudStateIdle);
 		bool paused = account.GetBool("paused", false);
 
@@ -410,7 +410,7 @@ public:
 			}
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
@@ -424,18 +424,18 @@ private:
 // #pragma mark - CloudNamePage
 
 
-class CloudNamePage : public MobilePage {
+class CloudNamePage : public BMobileKit::Settings::ModelPage {
 public:
 	CloudNamePage(CloudStorageWindow* window, const BMessage& key)
 		:
-		MobilePage(B_TRANSLATE("Name"), key),
+		BMobileKit::Settings::ModelPage(B_TRANSLATE("Name"), key),
 		fWindow(window),
 		fID(key.GetString("id", ""))
 	{
 		fSave = new mk::MetalButton("save", B_TRANSLATE("Save"),
 			new BMessage(kMsgMobileSaveName));
 		SetRightView(fSave);
-		MobileFormView* form = AddForm();
+		BMobileKit::FormView* form = AddForm();
 		BMessage account;
 		window->_FindAccount(fID, account);
 		fName = form->AddControl(new BTextControl("name", NULL,
@@ -447,7 +447,7 @@ public:
 
 	virtual void AttachedToWindow()
 	{
-		MobilePage::AttachedToWindow();
+		BMobileKit::Settings::ModelPage::AttachedToWindow();
 		fSave->SetTarget(this);
 		fName->SetTarget(this);
 		fName->MakeFocus(true);
@@ -471,12 +471,12 @@ public:
 						fWindow->_Alert(text);
 				}
 				if (Settings() != NULL)
-					Looper()->PostMessage(kMsgMobilePageBack, this);
+					Looper()->PostMessage(BMobileKit::Settings::kMsgMobilePageBack, this);
 				break;
 			}
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
@@ -494,11 +494,11 @@ private:
 /*!	Settings sync: how it is doing and which applications it syncs, or
 	(when it is off) the way to turn it on.
 */
-class CloudSyncPage : public MobilePage {
+class CloudSyncPage : public BMobileKit::Settings::ModelPage {
 public:
 	CloudSyncPage(CloudStorageWindow* window)
 		:
-		MobilePage(B_TRANSLATE("Settings Sync"), BMessage(kPageSync)),
+		BMobileKit::Settings::ModelPage(B_TRANSLATE("Settings Sync"), BMessage(kPageSync)),
 		fWindow(window)
 	{
 		fTable = AddTable();
@@ -508,7 +508,7 @@ public:
 	{
 		BMessage sync;
 		fWindow->fState.FindMessage("settings_sync", &sync);
-		MobileTableFiller fill(fTable);
+		BMobileKit::Settings::TableRefill fill(fTable);
 
 		if (!sync.GetBool("enabled", false)) {
 			fill.Header("");
@@ -620,7 +620,7 @@ public:
 			}
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
@@ -642,11 +642,11 @@ private:
 /*!	Turning settings sync on: the account, the passphrase and, when the
 	account has settings of other computers already, which settings win.
 */
-class CloudSyncOnPage : public MobilePage {
+class CloudSyncOnPage : public BMobileKit::Settings::ModelPage {
 public:
 	CloudSyncOnPage(CloudStorageWindow* window)
 		:
-		MobilePage(B_TRANSLATE("Turn on"), BMessage(kPageSyncOn)),
+		BMobileKit::Settings::ModelPage(B_TRANSLATE("Turn on"), BMessage(kPageSyncOn)),
 		fWindow(window),
 		fProbedExists(false),
 		fTurningOn(false)
@@ -655,7 +655,7 @@ public:
 			new BMessage(kMsgMobileSyncTurnOn));
 		SetRightView(fTurnOn);
 
-		MobileFormView* form = AddForm();
+		BMobileKit::FormView* form = AddForm();
 		form->AddHeading(B_TRANSLATE("Keep settings in"));
 		fAccountMenu = new BPopUpMenu(B_TRANSLATE("Choose an account"));
 		BMessage accounts;
@@ -686,15 +686,14 @@ public:
 		fRepeat->TextView()->HideTyping(true);
 		fRepeat->SetModificationMessage(new BMessage(kMsgMobileSyncEdit));
 		form->AddSpace();
-		fKeepLocal = form->AddSwitch("keep local",
-			B_TRANSLATE("Keep this computer's settings where both have "
-				"some"));
+		fKeepLocal = form->AddSwitch(B_TRANSLATE("Keep this computer's settings where both have "
+				"some"), NULL);
 		form->AddGlue();
 	}
 
 	virtual void AttachedToWindow()
 	{
-		MobilePage::AttachedToWindow();
+		BMobileKit::Settings::ModelPage::AttachedToWindow();
 		fTurnOn->SetTarget(this);
 		fAccountMenu->SetTargetForItems(this);
 		fPassphrase->SetTarget(this);
@@ -764,12 +763,12 @@ public:
 					break;
 				}
 				if (Settings() != NULL)
-					Looper()->PostMessage(kMsgMobilePageBack, this);
+					Looper()->PostMessage(BMobileKit::Settings::kMsgMobilePageBack, this);
 				break;
 			}
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
@@ -837,7 +836,7 @@ private:
 	BTextControl*		fPassphrase;
 	BStringView*		fRepeatHeading;
 	BTextControl*		fRepeat;
-	MobileFormSwitch*	fKeepLocal;
+	BMobileKit::Switch*	fKeepLocal;
 	mk::MetalButton*	fTurnOn;
 	BString				fProbing;
 	BString				fProbed;
@@ -849,17 +848,17 @@ private:
 // #pragma mark - CloudDeviceNamePage
 
 
-class CloudDeviceNamePage : public MobilePage {
+class CloudDeviceNamePage : public BMobileKit::Settings::ModelPage {
 public:
 	CloudDeviceNamePage(CloudStorageWindow* window)
 		:
-		MobilePage(B_TRANSLATE("This computer"), BMessage(kPageDeviceName)),
+		BMobileKit::Settings::ModelPage(B_TRANSLATE("This computer"), BMessage(kPageDeviceName)),
 		fWindow(window)
 	{
 		fSave = new mk::MetalButton("save", B_TRANSLATE("Save"),
 			new BMessage(kMsgMobileSaveDevice));
 		SetRightView(fSave);
-		MobileFormView* form = AddForm();
+		BMobileKit::FormView* form = AddForm();
 		BMessage sync;
 		window->fState.FindMessage("settings_sync", &sync);
 		fName = form->AddControl(new BTextControl("name", NULL,
@@ -872,7 +871,7 @@ public:
 
 	virtual void AttachedToWindow()
 	{
-		MobilePage::AttachedToWindow();
+		BMobileKit::Settings::ModelPage::AttachedToWindow();
 		fSave->SetTarget(this);
 		fName->SetTarget(this);
 		fName->MakeFocus(true);
@@ -881,7 +880,7 @@ public:
 	virtual void MessageReceived(BMessage* message)
 	{
 		if (message->what != kMsgMobileSaveDevice) {
-			MobilePage::MessageReceived(message);
+			BMobileKit::Settings::ModelPage::MessageReceived(message);
 			return;
 		}
 		BString name(fName->Text());
@@ -894,7 +893,7 @@ public:
 				fWindow->_Alert(text);
 		}
 		if (Settings() != NULL)
-			Looper()->PostMessage(kMsgMobilePageBack, this);
+			Looper()->PostMessage(BMobileKit::Settings::kMsgMobilePageBack, this);
 	}
 
 private:
@@ -911,7 +910,7 @@ void
 CloudStorageWindow::SetMobileView(bool mobile)
 {
 	fMobile->Set(mobile, [this]() {
-		fMobileView = new MobileSettingsView(BMessage(kPageRoot),
+		fMobileView = new BMobileKit::Settings::ModelNavigator(BMessage(kPageRoot),
 			[this](const BMessage& key) { return _MakeMobilePage(key); });
 		return fMobileView;
 	});
@@ -919,7 +918,7 @@ CloudStorageWindow::SetMobileView(bool mobile)
 }
 
 
-MobilePage*
+BMobileKit::Settings::ModelPage*
 CloudStorageWindow::_MakeMobilePage(const BMessage& key)
 {
 	switch (key.what) {

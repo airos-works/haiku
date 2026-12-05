@@ -45,6 +45,7 @@ All rights reserved.
 
 
 namespace BMobileKit {
+	namespace Settings { class ControlMirror; class WindowPresentation; }
 	class NavigationView;
 	class TableView;
 }
@@ -52,10 +53,7 @@ namespace BMobileKit {
 
 namespace BPrivate {
 
-namespace MobilePrefs {
-	class ControlMirror;
-	class WindowPresentation;
-}
+
 
 class TrackerSettingsWindow : public BWindow {
 public:
@@ -100,8 +98,8 @@ private:
 	BButton*	fDefaultsButton;
 	BButton*	fRevertButton;
 
-	MobilePrefs::WindowPresentation* fPresentation;
-	MobilePrefs::ControlMirror* fMirror;
+	BMobileKit::Settings::WindowPresentation* fPresentation;
+	BMobileKit::Settings::ControlMirror* fMirror;
 	BMobileKit::NavigationView* fMobileNavigation;
 	BMobileKit::TableView* fMobileList;
 	BMobileKit::TableView* fMobileDetail;

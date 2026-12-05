@@ -14,7 +14,7 @@
 #include <Entry.h>
 #include <Window.h>
 
-#include <MobileSettingsPanel.h>
+#include <MobileKit.h>
 
 
 class BButton;
@@ -75,11 +75,11 @@ private:
 			void				_MobileSpecChanged(ShortcutsSpec* spec);
 			BString				_MobileModifierState(ShortcutsSpec* spec,
 									int32 column);
-			MobileSettings::FormPage* _MobileRoot();
-			MobileSettings::FormPage* _MobileSpecPage(ShortcutsSpec* spec);
-			MobileSettings::FormPage* _MobileModifierPage(
+			BMobileKit::Settings::FormPage* _MobileRoot();
+			BMobileKit::Settings::FormPage* _MobileSpecPage(ShortcutsSpec* spec);
+			BMobileKit::Settings::FormPage* _MobileModifierPage(
 									ShortcutsSpec* spec, int32 column);
-			MobileSettings::FormPage* _MobileKeyPage(ShortcutsSpec* spec);
+			BMobileKit::Settings::FormPage* _MobileKeyPage(ShortcutsSpec* spec);
 
 			BButton*			fAddButton;
 			BButton*			fRemoveButton;
@@ -103,8 +103,8 @@ private:
 
 			BRow*				fSelectedRow;
 
-			MobileSettings::WindowMode fMobileMode;
-			MobileSettings::Navigator* fNavigator;
+			BMobileKit::Settings::WindowPresentation fMobileMode;
+			BMobileKit::Settings::FormNavigator* fNavigator;
 };
 
 

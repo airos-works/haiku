@@ -8,14 +8,11 @@ file beside the window it changes. The desktop layout is not changed: on
 entering the touch layout the desktop views are hidden, and on leaving it
 they come back with the selection made on the touch side.
 
-The layout comes from the private header
-`headers/private/shared/MobilePrefsKit.h` (namespace
-`BPrivate::MobilePrefs`; `UsePrivateHeaders shared`). Appearance, Power,
-Screen and the other panels of the Preferences folder use the similar
-`headers/private/preferences/MobilePreferences.h`; both draw with the Mobile
-Kit's `MetalBar`, `TableView` and `ActionSheet`, so the panels look alike.
+The panels use the public `BMobileKit::Settings` namespace in
+`<MobileKit.h>`. Applications can use the same pages, navigator, table
+helpers and window presentation.
 
-## The shared header
+## Settings layouts
 
 - `WindowPresentation` puts a touch root in place of the desktop views
   (`Enter`), frees the window's size limits while it is shown and puts

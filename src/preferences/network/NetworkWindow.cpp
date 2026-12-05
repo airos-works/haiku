@@ -209,7 +209,7 @@ NetworkWindow::NetworkWindow()
 	start_watching_network(B_WATCH_NETWORK_INTERFACE_CHANGES
 		| B_WATCH_NETWORK_LINK_CHANGES | B_WATCH_NETWORK_WLAN_CHANGES, this);
 
-	fMobile = new MobileWindowSwitch(this, desktop);
+	fMobile = new BMobileKit::Settings::ModelWindowPresentation(this);
 	BMobileKit::PrepareWindow(this, [this](bool mobile) {
 		SetMobileView(mobile);
 	});

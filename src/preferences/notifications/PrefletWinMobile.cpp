@@ -36,7 +36,7 @@
 #define B_TRANSLATION_CONTEXT "PrefletWinMobile"
 
 
-using namespace BMobilePreferences;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMobileEnable = 'mnEn';
@@ -76,8 +76,8 @@ width_label(int32 steps)
 void
 PrefletWin::_BuildMobile()
 {
-	fMobile = new Navigator("mobile", false);
-	Page* root = new Page("root", B_TRANSLATE_SYSTEM_NAME("Notifications"));
+	fMobile = new ListNavigator("mobile", false);
+	ListPage* root = new ListPage("root", B_TRANSLATE_SYSTEM_NAME("Notifications"));
 	BMobileKit::MetalButton* edit = new BMobileKit::MetalButton("edit",
 		B_TRANSLATE("Edit"), new BMessage(kMobileEdit));
 	root->AddBarView(edit);
@@ -89,7 +89,7 @@ PrefletWin::_BuildMobile()
 void
 PrefletWin::_SetMobileView(bool mobile)
 {
-	if (!fPresentation.Set(this, fDesktop, fMobile, mobile))
+	if (!fPresentation.Set(this, fMobile, mobile))
 		return;
 	if (mobile) {
 		fMobile->PopToRoot();
@@ -103,12 +103,12 @@ PrefletWin::_RefreshMobile()
 {
 	if (!fPresentation.IsMobile())
 		return;
-	fMobile->ForEachPage([this](Page* page) { _BuildPage(page); });
+	fMobile->ForEachPage([this](ListPage* page) { _BuildPage(page); });
 }
 
 
 void
-PrefletWin::_BuildPage(Page* page)
+PrefletWin::_BuildPage(ListPage* page)
 {
 	GeneralView* general = dynamic_cast<GeneralView*>(fMainView->PageAt(0));
 	NotificationsView* apps
@@ -163,18 +163,18 @@ PrefletWin::_BuildPage(Page* page)
 		BMessage* message = new BMessage(kMobileOpen);
 		message->AddString("page", "duration");
 		message->AddString("title", B_TRANSLATE("Duration"));
-		AddRow(table, B_TRANSLATE("Duration"),
+		AddLinkRow(table, B_TRANSLATE("Duration"),
 			timeout_label(general->Timeout()), message);
 		message = new BMessage(kMobileOpen);
 		message->AddString("page", "width");
 		message->AddString("title", B_TRANSLATE("Width"));
-		AddRow(table, B_TRANSLATE("Window width"),
+		AddLinkRow(table, B_TRANSLATE("Window width"),
 			width_label(general->Width()), message);
 		BMenuItem* position = general->PositionMenu()->FindMarked();
 		message = new BMessage(kMobileOpen);
 		message->AddString("page", "position");
 		message->AddString("title", B_TRANSLATE("Position"));
-		AddRow(table, B_TRANSLATE("Position"),
+		AddLinkRow(table, B_TRANSLATE("Position"),
 			position != NULL ? position->Label() : "", message);
 	}
 
@@ -197,19 +197,19 @@ PrefletWin::_BuildPage(Page* page)
 		remove->AddString("signature", usage->Signature());
 		row->SetDeleteMessage(remove);
 	}
-	AddRow(table, B_TRANSLATE("Add application" B_UTF8_ELLIPSIS), NULL,
+	AddLinkRow(table, B_TRANSLATE("Add application" B_UTF8_ELLIPSIS), NULL,
 		new BMessage(kMobileAdd), B_ROW_NO_ACCESSORY)->SetGlyph(
 			BMobileKit::B_GLYPH_ADD);
 
 	if (_RevertPossible() || _DefaultsPossible()) {
 		AddHeader(table, B_TRANSLATE("Reset"));
 		if (_RevertPossible()) {
-			AddRow(table, B_TRANSLATE("Revert"),
+			AddLinkRow(table, B_TRANSLATE("Revert"),
 				B_TRANSLATE("Back to the settings from when this opened"),
 				new BMessage(kRevert), B_ROW_NO_ACCESSORY);
 		}
 		if (_DefaultsPossible()) {
-			AddRow(table, B_TRANSLATE("Defaults"), NULL,
+			AddLinkRow(table, B_TRANSLATE("Defaults"), NULL,
 				new BMessage(kDefaults), B_ROW_NO_ACCESSORY);
 		}
 	}
@@ -237,7 +237,7 @@ PrefletWin::_MobileMessage(BMessage* message)
 
 		case kMobileOpen:
 		{
-			Page* page = new Page(message->GetString("page", ""),
+			ListPage* page = new ListPage(message->GetString("page", ""),
 				message->GetString("title", ""));
 			fMobile->Push(page);
 			_BuildPage(page);

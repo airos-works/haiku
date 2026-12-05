@@ -47,7 +47,7 @@ static const uint32 kMsgSelected = 'slct';
 static const uint32 kMsgRemoved = 'rmvd';
 
 
-using namespace BMobilePreferences;
+using namespace BMobileKit::Settings;
 
 
 const char*

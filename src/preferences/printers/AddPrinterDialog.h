@@ -16,7 +16,7 @@
 #include <TextControl.h>
 #include <Window.h>
 
-#include <MobilePrefsKit.h>
+#include <MobileKit.h>
 
 
 class AddPrinterDialog : public BWindow {
@@ -65,7 +65,7 @@ private:
 			BString 			fTransportText;
 			BString 			fTransportPathText;
 
-			BPrivate::MobilePrefs::WindowPresentation fPresentation;
+			BMobileKit::Settings::WindowPresentation fPresentation;
 			BMobileKit::TableView* fMobileTable;
 			BTextControl*		fMobileName;
 			BMobileKit::MetalButton* fMobileAdd;

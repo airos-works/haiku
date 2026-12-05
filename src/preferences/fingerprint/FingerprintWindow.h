@@ -12,7 +12,7 @@
 #include <vector>
 
 #include <Fingerprint.h>
-#include <MobilePreferences.h>
+#include <MobileKit.h>
 
 #include "FingerprintView.h"
 
@@ -44,7 +44,7 @@ public:
 	virtual	void				MessageReceived(BMessage* message);
 
 			// the touch layout (FingerprintMobile.cpp)
-			void				LeavingPage(BMobilePreferences::Page* page);
+			void				LeavingPage(BMobileKit::Settings::ListPage* page);
 
 private:
 			status_t			_Send(BMessage& request, BMessage& reply);
@@ -70,7 +70,7 @@ private:
 			void				_SetMobileView(bool mobile);
 			bool				_MobileMessage(BMessage* message);
 			void				_RefreshMobile();
-			void				_BuildPage(BMobilePreferences::Page* page);
+			void				_BuildPage(BMobileKit::Settings::ListPage* page);
 			ActivityPage*		_NewActivityPage(bool enroll, int32 finger);
 			ActivityPage*		_ActivityPage();
 			void				_UpdateActivityPage(ActivityPage* page);
@@ -102,9 +102,9 @@ private:
 			int32				fProgressDone;
 			int32				fProgressTotal;
 
-			BMobilePreferences::Navigator* fMobile;
+			BMobileKit::Settings::ListNavigator* fMobile;
 			BBitmap*			fPrintIcon;
-			BMobilePreferences::Presentation fPresentation;
+			BMobileKit::Settings::WindowPresentation fPresentation;
 };
 
 

@@ -25,7 +25,7 @@
 
 
 using namespace BMobileKit;
-using namespace BPrivate::MobilePrefs;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMsgMobileApp = 'mApp';
@@ -49,7 +49,7 @@ ApplicationTypesWindow::_SetMobileView(bool mobile)
 		fMobileNavigation = NULL;
 		fMobileList = NULL;
 		fMobileApp = NULL;
-		fPresentation.Leave(this);
+		fPresentation.Leave();
 		if (!fMobileSignature.IsEmpty())
 			fTypeListView->SelectType(fMobileSignature);
 	}
@@ -100,7 +100,7 @@ ApplicationTypesWindow::_RebuildMobile()
 		root = new SplitView("split", _BuildMobileList(false), _BuildMobileApp(false));
 	}
 
-	fPresentation.Enter(this, root);
+	fPresentation.EnterOwned(this, root);
 	_UpdateMobile();
 	if (fMobileList != NULL && top > 0) {
 		UpdateIfNeeded();

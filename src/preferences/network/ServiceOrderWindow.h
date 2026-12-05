@@ -10,7 +10,7 @@
 #include <StringList.h>
 #include <Window.h>
 
-#include <MobileSettingsView.h>
+#include <MobileKit.h>
 
 
 class BButton;
@@ -48,7 +48,7 @@ private:
 			BButton*			fUpButton;
 			BButton*			fDownButton;
 			BButton*			fOKButton;
-			MobileDialogFitter	fFitter;
+			BMobileKit::Settings::DialogFitter	fFitter;
 };
 
 

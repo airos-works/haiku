@@ -32,7 +32,7 @@
 #include "BackgroundImage.h"
 
 
-#include <MobilePreferences.h>
+#include <MobileKit.h>
 
 
 #define SETTINGS_FILE		"Backgrounds_settings"
@@ -145,7 +145,7 @@ public:
 			bool				FoundPositionSetting();
 
 	// the touch layout (BackgroundsMobile.cpp)
-			BMobilePreferences::Navigator* CreateMobileView();
+			BMobileKit::Settings::ListNavigator* CreateMobileView();
 			void				SetMobile(bool mobile);
 			bool				MobileMessage(BMessage* message);
 
@@ -170,8 +170,8 @@ protected:
 			void				_RefreshMobile();
 			void				_UpdateMobilePreview();
 			void				_BuildMobilePage(
-									BMobilePreferences::Page* page);
-			BMobilePreferences::Page* _NewMobilePage(const char* id,
+									BMobileKit::Settings::ListPage* page);
+			BMobileKit::Settings::ListPage* _NewMobilePage(const char* id,
 									const char* title);
 
 			BGImageMenuItem*	_FindImageItem(const int32 imageIndex);
@@ -216,7 +216,7 @@ protected:
 
 			bool				fFoundPositionSetting;
 
-			BMobilePreferences::Navigator* fMobile;
+			BMobileKit::Settings::ListNavigator* fMobile;
 			bool				fMobileShown;
 			MobilePreview*		fMobilePreview;
 			BFilePanel*			fMobilePanel;

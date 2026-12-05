@@ -9,7 +9,7 @@
 #include <String.h>
 #include <Window.h>
 
-#include <MobileSettingsView.h>
+#include <MobileKit.h>
 
 #include "WiFiController.h"
 
@@ -62,7 +62,7 @@ private:
 			void				_ShowJoinOther();
 
 			// WiFiMobile.cpp
-			MobilePage*			_MakeMobilePage(const BMessage& key);
+			BMobileKit::Settings::ModelPage*			_MakeMobilePage(const BMessage& key);
 			bool				_MobileMessageReceived(BMessage* message);
 			void				_RefreshMobile();
 			void				_MobilePromptShown();
@@ -111,8 +111,8 @@ private:
 			uint32				fRequestedAuthentication;
 			bigtime_t			fRequestedTime;
 
-			MobileWindowSwitch*	fMobile;
-			MobileSettingsView*	fMobileView;
+			BMobileKit::Settings::ModelWindowPresentation*	fMobile;
+			BMobileKit::Settings::ModelNavigator*	fMobileView;
 			bool				fMessageIsError;
 };
 

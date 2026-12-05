@@ -230,11 +230,11 @@ private:
 // #pragma mark - WiFiRootPage
 
 
-class WiFiRootPage : public MobilePage {
+class WiFiRootPage : public BMobileKit::Settings::ModelPage {
 public:
 	WiFiRootPage(WiFiWindow* window)
 		:
-		MobilePage(B_TRANSLATE_SYSTEM_NAME("WiFi"), BMessage(kPageRoot)),
+		BMobileKit::Settings::ModelPage(B_TRANSLATE_SYSTEM_NAME("WiFi"), BMessage(kPageRoot)),
 		fWindow(window)
 	{
 		SetTitle(B_TRANSLATE("Wi-Fi"));
@@ -246,7 +246,7 @@ public:
 	virtual void Refresh()
 	{
 		const WiFiState& state = fWindow->fState;
-		MobileTableFiller fill(fTable);
+		BMobileKit::Settings::TableRefill fill(fTable);
 		if (!fWindow->fHasState) {
 			if (fWindow->fController == NULL)
 				fill.Note(fWindow->fMessageView->Text(), true);
@@ -382,12 +382,12 @@ public:
 				break;
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
 private:
-	void _AddNetwork(MobileTableFiller& fill, const WiFiNetworkInfo& info)
+	void _AddNetwork(BMobileKit::Settings::TableRefill& fill, const WiFiNetworkInfo& info)
 	{
 		const WiFiState& state = fWindow->fState;
 		bool current = IsCurrent(state, info.name);
@@ -405,7 +405,7 @@ private:
 		fill.Add(new WiFiNetworkRow(info, current, detail, message));
 	}
 
-	void _AddMessage(MobileTableFiller& fill)
+	void _AddMessage(BMobileKit::Settings::TableRefill& fill)
 	{
 		const char* text = fWindow->fMessageView->Text();
 		if (text != NULL && text[0] != '\0'
@@ -432,11 +432,11 @@ private:
 // #pragma mark - WiFiNetworkPage
 
 
-class WiFiNetworkPage : public MobilePage {
+class WiFiNetworkPage : public BMobileKit::Settings::ModelPage {
 public:
 	WiFiNetworkPage(WiFiWindow* window, const BMessage& key)
 		:
-		MobilePage(key.GetString("name", ""), key),
+		BMobileKit::Settings::ModelPage(key.GetString("name", ""), key),
 		fWindow(window),
 		fName(key.GetString("name", ""))
 	{
@@ -451,7 +451,7 @@ public:
 		bool on = state.state != WIFI_STATE_NO_ADAPTER
 			&& state.state != WIFI_STATE_OFF;
 
-		MobileTableFiller fill(fTable);
+		BMobileKit::Settings::TableRefill fill(fTable);
 		if (info == NULL && !current) {
 			fill.Note(B_TRANSLATE("This network is no longer in range or "
 				"saved."));
@@ -536,7 +536,7 @@ public:
 				fWindow->_MobileForget(fName);
 				break;
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
@@ -553,28 +553,26 @@ private:
 /*!	The desktop's password prompt as a page: what is typed here goes into
 	the prompt's own controls and _JoinFromPrompt() joins as on the desktop.
 */
-class WiFiPasswordPage : public MobilePage {
+class WiFiPasswordPage : public BMobileKit::Settings::ModelPage {
 public:
 	WiFiPasswordPage(WiFiWindow* window, const BMessage& key)
 		:
-		MobilePage(B_TRANSLATE("Enter password"), key),
+		BMobileKit::Settings::ModelPage(B_TRANSLATE("Enter password"), key),
 		fWindow(window)
 	{
 		mk::MetalButton* join = new mk::MetalButton("join",
 			B_TRANSLATE("Join"), new BMessage(kMsgMobilePasswordJoin));
 		SetRightView(join);
 
-		MobileFormView* form = AddForm();
+		BMobileKit::FormView* form = AddForm();
 		fLabel = form->AddHeading("");
 		fPassword = form->AddControl(new BTextControl("password",
 			B_TRANSLATE("Password:"), "",
 			new BMessage(kMsgMobilePasswordJoin)));
 		fPassword->TextView()->HideTyping(true);
-		fShow = form->AddSwitch("show",
-			B_TRANSLATE("Show password"),
+		fShow = form->AddSwitch(B_TRANSLATE("Show password"),
 			new BMessage(kMsgMobileShowPassword));
-		fRemember = form->AddSwitch("remember",
-			B_TRANSLATE("Remember this network"), NULL);
+		fRemember = form->AddSwitch(B_TRANSLATE("Remember this network"), NULL);
 		fRemember->SetValue(fWindow->fRememberCheck->Value());
 		form->AddSpace();
 		fError = form->AddText("", true);
@@ -587,7 +585,7 @@ public:
 
 	virtual void AttachedToWindow()
 	{
-		MobilePage::AttachedToWindow();
+		BMobileKit::Settings::ModelPage::AttachedToWindow();
 		fPassword->SetTarget(this);
 		fShow->SetTarget(this);
 		fPassword->MakeFocus(true);
@@ -622,14 +620,14 @@ public:
 				break;
 			}
 
-			case kMsgMobilePageBack:
+			case BMobileKit::Settings::kMsgMobilePageBack:
 				// Back cancels the prompt as the desktop's Cancel does; that
 				// closes this page
 				fWindow->PostMessage(kMsgPromptCancel);
 				break;
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
@@ -637,8 +635,8 @@ private:
 	WiFiWindow*		fWindow;
 	BStringView*	fLabel;
 	BTextControl*	fPassword;
-	MobileFormSwitch*	fShow;
-	MobileFormSwitch*	fRemember;
+	BMobileKit::Switch*	fShow;
+	BMobileKit::Switch*	fRemember;
 	BStringView*	fError;
 };
 
@@ -649,18 +647,18 @@ private:
 /*!	Joins a network by name, typically one that hides its SSID, with the
 	request the desktop's Join other network window sends.
 */
-class WiFiJoinOtherPage : public MobilePage {
+class WiFiJoinOtherPage : public BMobileKit::Settings::ModelPage {
 public:
 	WiFiJoinOtherPage(WiFiWindow* window, const BMessage& key)
 		:
-		MobilePage(B_TRANSLATE("Other network"), key),
+		BMobileKit::Settings::ModelPage(B_TRANSLATE("Other network"), key),
 		fWindow(window)
 	{
 		fJoin = new mk::MetalButton("join", B_TRANSLATE("Join"),
 			new BMessage(kMsgMobileOtherJoin));
 		SetRightView(fJoin);
 
-		MobileFormView* form = AddForm();
+		BMobileKit::FormView* form = AddForm();
 		form->AddHeading(B_TRANSLATE("Enter the name and security of the "
 			"network."));
 		fName = form->AddControl(new BTextControl("name",
@@ -684,11 +682,9 @@ public:
 		fPassword->TextView()->HideTyping(true);
 		fPassword->SetModificationMessage(
 			new BMessage(kMsgMobileOtherChanged));
-		fShow = form->AddSwitch("show",
-			B_TRANSLATE("Show password"),
+		fShow = form->AddSwitch(B_TRANSLATE("Show password"),
 			new BMessage(kMsgMobileShowPassword));
-		fRemember = form->AddSwitch("remember",
-			B_TRANSLATE("Remember this network"), NULL);
+		fRemember = form->AddSwitch(B_TRANSLATE("Remember this network"), NULL);
 		fRemember->SetValue(B_CONTROL_ON);
 	}
 
@@ -699,7 +695,7 @@ public:
 
 	virtual void AttachedToWindow()
 	{
-		MobilePage::AttachedToWindow();
+		BMobileKit::Settings::ModelPage::AttachedToWindow();
 		fName->SetTarget(this);
 		fSecurity->SetTarget(this);
 		fPassword->SetTarget(this);
@@ -742,13 +738,13 @@ public:
 				mk::ShowToast(fWindow, B_TRANSLATE("Joining" B_UTF8_ELLIPSIS),
 					mk::B_GLYPH_CHECK);
 				if (Settings() != NULL) {
-					Looper()->PostMessage(kMsgMobilePageBack, this);
+					Looper()->PostMessage(BMobileKit::Settings::kMsgMobilePageBack, this);
 				}
 				break;
 			}
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
@@ -785,8 +781,8 @@ private:
 	BTextControl*				fName;
 	mk::SegmentedControl*		fSecurity;
 	BTextControl*				fPassword;
-	MobileFormSwitch*			fShow;
-	MobileFormSwitch*			fRemember;
+	BMobileKit::Switch*			fShow;
+	BMobileKit::Switch*			fRemember;
 };
 
 
@@ -797,7 +793,7 @@ void
 WiFiWindow::SetMobileView(bool mobile)
 {
 	fMobile->Set(mobile, [this]() {
-		fMobileView = new MobileSettingsView(BMessage(kPageRoot),
+		fMobileView = new BMobileKit::Settings::ModelNavigator(BMessage(kPageRoot),
 			[this](const BMessage& key) { return _MakeMobilePage(key); });
 		// One page is the panel: no master and detail columns
 		fMobileView->SetSplit(false);
@@ -808,7 +804,7 @@ WiFiWindow::SetMobileView(bool mobile)
 }
 
 
-MobilePage*
+BMobileKit::Settings::ModelPage*
 WiFiWindow::_MakeMobilePage(const BMessage& key)
 {
 	switch (key.what) {
@@ -852,7 +848,7 @@ WiFiWindow::_MobilePromptShown()
 {
 	if (fMobileView == NULL || !fMobile->IsMobile())
 		return;
-	MobilePage* top = fMobileView->TopPage();
+	BMobileKit::Settings::ModelPage* top = fMobileView->TopPage();
 	if (top != NULL && top->Key().what == kPagePassword
 		&& fPromptName == top->Key().GetString("name", "")) {
 		top->Refresh();

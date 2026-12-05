@@ -153,7 +153,17 @@ In gesture navigation, the shell sends B_MOBILE_NAVIGATE_BACK to the front windo
 
 ## Preferences panels
 
-The preferences panels share a touch layout after the iPhone's Settings, in the private header `headers/private/preferences/MobilePreferences.h` (`UsePrivateHeaders preferences` in a Jamfile). A `Page` is a metal bar with Back and a title over a `TableView` or other content; `AddHeader`, `AddRow` (a value with a chevron), `AddSwitch` and `AddChoice` (a check mark) fill it, and `AddMenuChoices` lists a desktop pop-up menu's items as choices that `InvokeMenuChoice` marks and invokes as the menu would. A `Navigator` drills down from its root page; made with `split` true, a window at least 18 touch targets wide shows the root as a column on the left and the page opened from it on the right, as on an iPad. `Presentation::Set(window, desktop, mobile, on)` swaps the desktop view and the navigator, frees the window's size limits while mobile and puts them back after; `DesktopFrame()` is the frame to save while mobile. `ColorPalette` and `SwatchBitmap` are a palette of colours to tap and a colour row's icon.
+The public `BMobileKit::Settings` namespace supplies the preferences UI. A
+`SettingsPage` has a title bar and content. Use `FormPage` for grouped
+switches, choices, sliders and text fields, or `ListPage` for a table.
+`Navigator<Page>` keeps the root and detail pages attached while switching
+between a phone stack and a tablet split. `FormNavigator` opens pages made by
+callbacks, and `ModelNavigator` accepts keys identifying pages in a model.
+`WindowPresentation` saves the desktop frame, limits, flags and default
+button while the window shows its touch root. `TableRefill` preserves a
+table's scroll position when its rows change. `AddMenuChoices`,
+`InvokeMenuChoice`, `ColorPalette` and `SwatchBitmap` support choice and
+colour rows.
 
 The rows work the panel's desktop controls (or its settings code), so saving, Apply and Revert stay in one place; a panel rebuilds its pages after each change. Appearance, Backgrounds, Fingerprint, Notifications, Power and Screen are built this way.
 

@@ -12,7 +12,7 @@
 #include <Message.h>
 #include <Window.h>
 
-#include <MobilePreferences.h>
+#include <MobileKit.h>
 
 #include "SettingsHost.h"
 
@@ -41,12 +41,12 @@ private:
 			void			_BuildMobile();
 			void			_SetMobileView(bool mobile);
 			void			_RefreshMobile();
-			void			_BuildPage(BMobilePreferences::Page* page);
+			void			_BuildPage(BMobileKit::Settings::ListPage* page);
 			bool			_MobileMessage(BMessage* message);
 
 			BGroupView*		fDesktop;
-			BMobilePreferences::Navigator* fMobile;
-			BMobilePreferences::Presentation fPresentation;
+			BMobileKit::Settings::ListNavigator* fMobile;
+			BMobileKit::Settings::WindowPresentation fPresentation;
 
 			PrefletView*	fMainView;
 			BGroupView*		fButtonsView;

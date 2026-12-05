@@ -36,7 +36,7 @@
 #define B_TRANSLATION_CONTEXT "Screen mobile"
 
 
-using namespace BMobilePreferences;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMobileOpen = 'msOp';		// "page", "title"
@@ -97,10 +97,10 @@ shown(BView* view)
 void
 ScreenWindow::_BuildMobile()
 {
-	fMobile = new Navigator("mobile", true);
+	fMobile = new ListNavigator("mobile", true);
 	fMobile->SetRoot(_NewPage("root", B_TRANSLATE_SYSTEM_NAME("Screen")));
 	fMobile->SetDefaultDetail([this]() {
-		Page* page = _NewPage("display", "");
+		ListPage* page = _NewPage("display", "");
 		_BuildPage(page);
 		return page;
 	});
@@ -111,7 +111,7 @@ ScreenWindow::_BuildMobile()
 void
 ScreenWindow::_SetMobileView(bool mobile)
 {
-	if (!fPresentation.Set(this, fDesktop, fMobile, mobile))
+	if (!fPresentation.Set(this, fMobile, mobile))
 		return;
 	if (mobile) {
 		fMobile->PopToRoot();
@@ -125,14 +125,14 @@ ScreenWindow::_RefreshMobile()
 {
 	if (!fPresentation.IsMobile())
 		return;
-	fMobile->ForEachPage([this](Page* page) { _BuildPage(page); });
+	fMobile->ForEachPage([this](ListPage* page) { _BuildPage(page); });
 }
 
 
-Page*
+ListPage*
 ScreenWindow::_NewPage(const char* id, const char* title)
 {
-	Page* page = new Page(id, title);
+	ListPage* page = new ListPage(id, title);
 	BString name(id);
 	if (name == "root") {
 		page->AddBarView(new BMobileKit::MetalButton("apply",
@@ -143,7 +143,7 @@ ScreenWindow::_NewPage(const char* id, const char* title)
 
 
 void
-ScreenWindow::_BuildPage(Page* page)
+ScreenWindow::_BuildPage(ListPage* page)
 {
 	BString id(page->Id());
 	TableView* table = page->Table();
@@ -181,7 +181,7 @@ ScreenWindow::_BuildPage(Page* page)
 			}
 			BMessage* message = new BMessage(kMobileDisplay);
 			message->AddInt32("id", display->id);
-			AddRow(table, title, detail, message);
+			AddLinkRow(table, title, detail, message);
 		}
 		if (shown(fMirrorBox)) {
 			AddSwitch(table, B_TRANSLATE("Mirror displays"),
@@ -192,7 +192,7 @@ ScreenWindow::_BuildPage(Page* page)
 			AddSwitch(table, B_TRANSLATE("Maximize to one display"),
 				B_TRANSLATE("A maximized window fills the display it is on"),
 				fZoomBox->Value() == B_CONTROL_ON, toggle_message(fZoomBox));
-			AddRow(table, B_TRANSLATE("Identify displays"), NULL,
+			AddLinkRow(table, B_TRANSLATE("Identify displays"), NULL,
 				command_message(kMsgIdentifyDisplays), B_ROW_NO_ACCESSORY);
 		}
 
@@ -205,10 +205,10 @@ ScreenWindow::_BuildPage(Page* page)
 			BString percent;
 			percent.SetToFormat("%d%%",
 				(int)roundf(fBrightnessSlider->Value() * 100 / 255.0f));
-			AddRow(table, B_TRANSLATE("Brightness"), percent,
+			AddLinkRow(table, B_TRANSLATE("Brightness"), percent,
 				open_message("brightness", B_TRANSLATE("Brightness")));
 		}
-		AddRow(table, B_TRANSLATE("Background"),
+		AddLinkRow(table, B_TRANSLATE("Background"),
 			B_TRANSLATE("Opens the Backgrounds preferences"),
 			command_message(BUTTON_LAUNCH_BACKGROUNDS_MSG));
 
@@ -223,25 +223,25 @@ ScreenWindow::_BuildPage(Page* page)
 		AddHeader(table, B_TRANSLATE("Workspaces"));
 		BString value;
 		value << fColumnsControl->Value();
-		AddRow(table, B_TRANSLATE("Columns"), value,
+		AddLinkRow(table, B_TRANSLATE("Columns"), value,
 			open_message("columns", B_TRANSLATE("Columns")));
 		value = "";
 		value << fRowsControl->Value();
-		AddRow(table, B_TRANSLATE("Rows"), value,
+		AddLinkRow(table, B_TRANSLATE("Rows"), value,
 			open_message("rows", B_TRANSLATE("Rows")));
 
 		AddHeader(table, B_TRANSLATE("Changes"));
 		if (fApplyButton->IsEnabled()) {
-			AddRow(table, B_TRANSLATE("Apply"),
+			AddLinkRow(table, B_TRANSLATE("Apply"),
 				B_TRANSLATE("Try the new settings, then keep or undo them"),
 				command_message(BUTTON_APPLY_MSG), B_ROW_NO_ACCESSORY);
 		}
 		if (fRevertButton->IsEnabled()) {
-			AddRow(table, B_TRANSLATE("Revert"),
+			AddLinkRow(table, B_TRANSLATE("Revert"),
 				B_TRANSLATE("Back to the settings from when this opened"),
 				command_message(BUTTON_REVERT_MSG), B_ROW_NO_ACCESSORY);
 		}
-		AddRow(table, B_TRANSLATE("Defaults"), NULL,
+		AddLinkRow(table, B_TRANSLATE("Defaults"), NULL,
 			command_message(BUTTON_DEFAULTS_MSG), B_ROW_NO_ACCESSORY);
 		return;
 	}
@@ -253,24 +253,24 @@ ScreenWindow::_BuildPage(Page* page)
 		BString title, subtitle;
 		_DisplayTitle(*selected, title, subtitle);
 		page->SetTitle(title);
-		AddRow(table, title, subtitle, NULL);
+		AddLinkRow(table, title, subtitle, NULL);
 
 		AddHeader(table, B_TRANSLATE("Mode"));
 		if (selected->enabled) {
-			AddRow(table, B_TRANSLATE("Resolution"),
+			AddLinkRow(table, B_TRANSLATE("Resolution"),
 				marked_label(fResolutionMenu),
 				open_message("resolution", B_TRANSLATE("Resolution")));
 			if (shown(fRefreshField) && fRefreshField->IsEnabled()) {
-				AddRow(table, B_TRANSLATE("Refresh rate"),
+				AddLinkRow(table, B_TRANSLATE("Refresh rate"),
 					marked_label(fRefreshMenu),
 					open_message("refresh", B_TRANSLATE("Refresh rate")));
 			}
 			if (shown(fColorsField)) {
-				AddRow(table, B_TRANSLATE("Colors"), marked_label(fColorsMenu),
+				AddLinkRow(table, B_TRANSLATE("Colors"), marked_label(fColorsMenu),
 					open_message("colors", B_TRANSLATE("Colors")));
 			}
 			if (fScaleField->IsEnabled()) {
-				AddRow(table, B_TRANSLATE("Scale"), marked_label(fScaleMenu),
+				AddLinkRow(table, B_TRANSLATE("Scale"), marked_label(fScaleMenu),
 					open_message("scale", B_TRANSLATE("Scale")));
 			}
 			struct {
@@ -287,11 +287,11 @@ ScreenWindow::_BuildPage(Page* page)
 			for (const auto& extra : extras) {
 				if (!shown(extra.field))
 					continue;
-				AddRow(table, extra.title, marked_label(extra.field->Menu()),
+				AddLinkRow(table, extra.title, marked_label(extra.field->Menu()),
 					open_message(extra.page, extra.title));
 			}
 			if (shown(fWorkspaceField)) {
-				AddRow(table, B_TRANSLATE("Apply to"),
+				AddLinkRow(table, B_TRANSLATE("Apply to"),
 					marked_label(fWorkspaceField->Menu()),
 					open_message("workspace", B_TRANSLATE("Apply to")));
 			}
@@ -333,7 +333,7 @@ ScreenWindow::_BuildPage(Page* page)
 			}
 			BString label(line.label->Text());
 			label.RemoveLast(":");
-			AddRow(table, label, line.value->Text(), NULL);
+			AddLinkRow(table, label, line.value->Text(), NULL);
 		}
 		return;
 	}
@@ -365,7 +365,7 @@ ScreenWindow::_BuildPage(Page* page)
 			POP_OTHER_REFRESH_MSG);
 		if (id == "resolution" || id == "refresh" || id == "colors"
 			|| id == "scale") {
-			AddRow(table, B_TRANSLATE("Apply to see the change"),
+			AddLinkRow(table, B_TRANSLATE("Apply to see the change"),
 				B_TRANSLATE("The screen asks whether to keep it"), NULL);
 		}
 		return;
@@ -418,15 +418,15 @@ ScreenWindow::_MobileMessage(BMessage* message)
 				_SelectDisplay(message->GetInt32("id", -1));
 
 			// opened from the page whose table sent it
-			Page* from = NULL;
+			ListPage* from = NULL;
 			BView* source = NULL;
 			if (message->FindPointer("source", (void**)&source) == B_OK) {
-				fMobile->ForEachPage([&](Page* page) {
+				fMobile->ForEachPage([&](ListPage* page) {
 					if (page->Table() == source)
 						from = page;
 				});
 			}
-			Page* page = message->what == kMobileDisplay
+			ListPage* page = message->what == kMobileDisplay
 				? _NewPage("display", "")
 				: _NewPage(message->GetString("page", ""),
 					message->GetString("title", ""));

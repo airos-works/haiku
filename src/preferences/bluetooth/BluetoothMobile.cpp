@@ -83,11 +83,11 @@ SetDeviceIcon(mk::TableRow* row, device_kind kind)
 // #pragma mark - BluetoothRootPage
 
 
-class BluetoothRootPage : public MobilePage {
+class BluetoothRootPage : public BMobileKit::Settings::ModelPage {
 public:
 	BluetoothRootPage(BluetoothWindow* window)
 		:
-		MobilePage(B_TRANSLATE_SYSTEM_NAME("Bluetooth"), BMessage(kPageRoot)),
+		BMobileKit::Settings::ModelPage(B_TRANSLATE_SYSTEM_NAME("Bluetooth"), BMessage(kPageRoot)),
 		fWindow(window)
 	{
 		fTable = AddTable();
@@ -96,7 +96,7 @@ public:
 	virtual void Refresh()
 	{
 		BluetoothWindow* w = fWindow;
-		MobileTableFiller fill(fTable);
+		BMobileKit::Settings::TableRefill fill(fTable);
 
 		fill.Switch(B_TRANSLATE("Bluetooth"), w->fServerRunning,
 			new BMessage(kMsgMobilePower));
@@ -164,7 +164,7 @@ public:
 			if (w->fOperation != BluetoothWindow::OPERATION_NONE
 				&& w->fOperationKey == device->key)
 				state = B_TRANSLATE("Connecting" B_UTF8_ELLIPSIS);
-			MobileValueRow* row = fill.Value(device->Name().String(), state,
+			BMobileKit::TableRow* row = fill.Value(device->Name().String(), state,
 				message,
 				mk::B_ROW_CHEVRON);
 			SetDeviceIcon(row, device->Kind());
@@ -222,7 +222,7 @@ public:
 		_AddAdvanced(fill);
 	}
 
-	void _AddAdvanced(MobileTableFiller& fill)
+	void _AddAdvanced(BMobileKit::Settings::TableRefill& fill)
 	{
 		fill.Header("");
 		fill.Row(B_TRANSLATE("Advanced settings"), NULL,
@@ -282,7 +282,7 @@ public:
 				break;
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
@@ -295,12 +295,12 @@ private:
 // #pragma mark - BluetoothDevicePage
 
 
-class BluetoothDevicePage : public MobilePage {
+class BluetoothDevicePage : public BMobileKit::Settings::ModelPage {
 public:
 	BluetoothDevicePage(BluetoothWindow* window, const BMessage& key,
 		device_key device)
 		:
-		MobilePage("", key),
+		BMobileKit::Settings::ModelPage("", key),
 		fWindow(window),
 		fKey(device)
 	{
@@ -317,7 +317,7 @@ public:
 		PairedDevice* device = found->second;
 		SetTitle(device->Name().String());
 
-		MobileTableFiller fill(fTable);
+		BMobileKit::Settings::TableRefill fill(fTable);
 		fill.Header("");
 		fill.Value(B_TRANSLATE("Type"), KindLabel(device->Kind()));
 		fill.Value(B_TRANSLATE("Address"),
@@ -394,7 +394,7 @@ public:
 			}
 
 			default:
-				MobilePage::MessageReceived(message);
+				BMobileKit::Settings::ModelPage::MessageReceived(message);
 		}
 	}
 
@@ -412,7 +412,7 @@ void
 BluetoothWindow::SetMobileView(bool mobile)
 {
 	fMobile->Set(mobile, [this]() {
-		fMobileView = new MobileSettingsView(BMessage(kPageRoot),
+		fMobileView = new BMobileKit::Settings::ModelNavigator(BMessage(kPageRoot),
 			[this](const BMessage& key) { return _MakeMobilePage(key); });
 		// One page is the panel: no master and detail columns
 		fMobileView->SetSplit(false);
@@ -422,7 +422,7 @@ BluetoothWindow::SetMobileView(bool mobile)
 }
 
 
-MobilePage*
+BMobileKit::Settings::ModelPage*
 BluetoothWindow::_MakeMobilePage(const BMessage& key)
 {
 	switch (key.what) {

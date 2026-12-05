@@ -11,7 +11,7 @@
 #include <String.h>
 #include <Window.h>
 
-#include <MobilePrefsKit.h>
+#include <MobileKit.h>
 
 
 class BBox;
@@ -120,7 +120,7 @@ private:
 			BWindow*			fNewTypeWindow;
 			BButton*			fAddTypeButton;
 
-			BPrivate::MobilePrefs::WindowPresentation fPresentation;
+			BMobileKit::Settings::WindowPresentation fPresentation;
 			BMobileKit::NavigationView* fMobileNavigation;
 			BMobileKit::TableView* fMobileSupertypes;
 			BMobileKit::TableView* fMobileTypes;

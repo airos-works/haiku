@@ -76,6 +76,18 @@
 #	endif
 #endif
 
+#include <Box.h>
+#include <GridLayout.h>
+#include <GroupLayout.h>
+#include <MenuField.h>
+#include <RadioButton.h>
+#include <SeparatorView.h>
+#include <SpaceLayoutItem.h>
+#include <TwoDimensionalLayout.h>
+#include <View.h>
+#include <functional>
+#include <utility>
+
 #include <algorithm>
 #include <vector>
 #include <map>
@@ -13506,6 +13518,12 @@ public:
 		_Place();
 	}
 
+	void SetSplitEnabled(bool enabled)
+	{
+		fSplitEnabled = enabled;
+		_Place();
+	}
+
 	void SetMasterFraction(float fraction)
 	{
 		fFraction = fmaxf(0.2f, fminf(0.6f, fraction));
@@ -13564,7 +13582,7 @@ private:
 	void _Place()
 	{
 		BRect bounds = Bounds();
-		bool collapsed = IsCompactWidth(bounds.Width() + 1);
+		bool collapsed = !fSplitEnabled || IsCompactWidth(bounds.Width() + 1);
 		if (collapsed) {
 			fMaster->MoveTo(bounds.LeftTop());
 			fMaster->ResizeTo(bounds.Width(), bounds.Height());
@@ -13609,6 +13627,7 @@ private:
 	BView* fMaster;
 	BView* fDetail;
 	float fFraction;
+	bool fSplitEnabled = true;
 	bool fShowingDetail;
 	int32 fCollapsed;
 };
@@ -17068,6 +17087,58 @@ public:
 		AddChild(fScroll);
 	}
 
+	BStringView* AddHeading(const char* text)
+	{
+		BStringView* view = new BStringView("heading", text);
+		BFont font(be_bold_font);
+		view->SetFont(&font);
+		view->SetExplicitMinSize(BSize(B_SIZE_UNSET,
+			ceilf(be_plain_font->Size() * 2.6f)));
+		view->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
+		view->SetHighUIColor(B_LIST_ITEM_TEXT_COLOR);
+		fContent->GroupLayout()->AddView(view);
+		return view;
+	}
+
+	template<class Control>
+	Control* AddControl(Control* control)
+	{
+		BMobileKit::TouchTarget(control);
+		// as wide as the form, and still a touch target tall
+		control->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED,
+			control->ExplicitMaxSize().height));
+		fContent->GroupLayout()->AddView(control);
+		return control;
+	}
+
+	BStringView* AddText(const char* text, bool error = false)
+	{
+		BStringView* view = new BStringView("text", text);
+		view->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
+		if (error)
+			view->SetHighUIColor(B_FAILURE_COLOR);
+		else
+			view->SetHighUIColor(B_LIST_ITEM_TEXT_COLOR, B_LIGHTEN_1_TINT);
+		fContent->GroupLayout()->AddView(view);
+		return view;
+	}
+
+	void AddView(BView* view, float weight = 1.0f)
+	{
+		fContent->GroupLayout()->AddView(view, weight);
+	}
+	void AddSpace()
+	{
+		fContent->GroupLayout()->AddItem(BSpaceLayoutItem::CreateVerticalStrut(
+			be_plain_font->Size()));
+	}
+
+	void AddGlue()
+	{
+		fContent->GroupLayout()->AddItem(BSpaceLayoutItem::CreateGlue());
+	}
+
+	BGroupView* Content() const { return fContent; }
 	ScrollView* Scroller() const { return fScroll; }
 	void SetTarget(const BMessenger& target) { fTarget = target; }
 
@@ -17181,10 +17252,11 @@ public:
 		BView::AttachedToWindow();
 		_EndSection();
 		BMessenger target = fTarget.IsValid() ? fTarget : BMessenger(Window());
-		Detail::RetargetControls(fContent, target);
 		for (int32 i = 0; i < fContent->CountChildren(); i++) {
-			if (FormField* row = dynamic_cast<FormField*>(fContent->ChildAt(i)))
+			if (FormField* row = dynamic_cast<FormField*>(fContent->ChildAt(i))) {
+				Detail::RetargetControls(row, target);
 				row->SetTarget(target);
+			}
 		}
 	}
 
@@ -17629,6 +17701,3063 @@ private:
 	BFilePanel* fPanel;
 	Detail::ImageRefFilter* fFilter;
 };
+
+
+// #pragma mark - Settings pages and window presentation
+
+namespace Settings {
+
+using namespace BMobileKit;
+
+class WindowPresentation {
+public:
+	WindowPresentation()
+		:
+		fWindow(NULL),
+		fMobileView(NULL),
+		fMobile(false)
+	{
+	}
+
+	bool IsMobile() const { return fMobile; }
+
+	//! The window's frame on the desktop, for the panel's settings.
+	BRect DesktopFrame(const BWindow* window) const
+	{
+		return fMobile ? fDesktopFrame : window->Frame();
+	}
+
+	BView* Root() const { return fMobileView; }
+	SplitView* TabletSplit() const { return dynamic_cast<SplitView*>(Root()); }
+	bool IsPhoneLayout() const { return fPhone; }
+	bool NeedsRebuild(BWindow* window) const
+		{ return fMobile && fPhone != IsCompactWidth(window->Bounds().Width() + 1); }
+
+	bool Set(BWindow* window, BView* touch, bool mobile)
+	{
+		if (fMobile == mobile)
+			return false;
+		if (mobile)
+			Enter(window, touch);
+		else
+			Leave();
+		return true;
+	}
+
+	// The window owns a persistent root. EnterOwned transfers a generated
+	// root to the presentation and releases it on replacement or Leave.
+	void EnterOwned(BWindow* window, BView* root)
+	{
+		if (fMobile && fOwned) {
+			fMobileView->RemoveSelf();
+			delete fMobileView;
+			fPhone = IsCompactWidth(window->Bounds().Width() + 1);
+			_Attach(window, root);
+			return;
+		}
+		if (fMobile)
+			Leave();
+		fOwned = true;
+		Enter(window, root);
+	}
+
+	void Enter(BWindow* window, BView* mobile)
+	{
+		if (fMobile)
+			return;
+		fPhone = IsCompactWidth(window->Bounds().Width() + 1);
+		fDefault = window->DefaultButton();
+		window->SetDefaultButton(NULL);
+		fMobile = true;
+		fWindow = window;
+		fDesktopFrame = window->Frame();
+		fFlags = window->Flags();
+		window->GetSizeLimits(&fMinWidth, &fMaxWidth, &fMinHeight,
+			&fMaxHeight);
+
+		// hide what the desktop shows: the root layout's items (views and
+		// nested layouts), or the top views of a window without a layout
+		fHiddenItems.clear();
+		fHiddenViews.clear();
+		BLayout* layout = window->GetLayout();
+		if (layout != NULL) {
+			for (int32 i = 0; i < layout->CountItems(); i++) {
+				BLayoutItem* item = layout->ItemAt(i);
+				if (item->View() == mobile || !item->IsVisible())
+					continue;
+				fHiddenItems.push_back(item);
+				item->SetVisible(false);
+			}
+		}
+		{
+			for (int32 i = 0; BView* child = window->ChildAt(i); i++) {
+				if (child == mobile || child->IsHidden(child))
+					continue;
+				fHiddenViews.push_back(child);
+				child->Hide();
+			}
+		}
+		BTwoDimensionalLayout* grid
+			= dynamic_cast<BTwoDimensionalLayout*>(layout);
+		if (grid != NULL) {
+			grid->GetInsets(&fInsets.left, &fInsets.top, &fInsets.right,
+				&fInsets.bottom);
+			grid->SetInsets(0, 0, 0, 0);
+		}
+
+		_Attach(window, mobile);
+
+		window->SetFlags(fFlags & ~(B_NOT_RESIZABLE | B_NOT_ZOOMABLE
+			| B_NOT_H_RESIZABLE | B_NOT_V_RESIZABLE
+			| B_AUTO_UPDATE_SIZE_LIMITS));
+		window->SetSizeLimits(0, 32768, 0, 32768);
+
+		// a hidden desktop text field would keep the shell keyboard up
+		BView* focus = window->CurrentFocus();
+		BView* parent = focus;
+		while (parent != NULL && parent != mobile)
+			parent = parent->Parent();
+		if (focus != NULL && parent == NULL)
+			focus->MakeFocus(false);
+	}
+
+	void Leave()
+	{
+		if (!fMobile)
+			return;
+		fMobile = false;
+		if (fOwned) {
+			fMobileView->RemoveSelf();
+			delete fMobileView;
+			fMobileView = NULL;
+			fOwned = false;
+		} else if (fMobileView != NULL && !fMobileView->IsHidden(fMobileView))
+			fMobileView->Hide();
+		for (size_t i = 0; i < fHiddenItems.size(); i++)
+			fHiddenItems[i]->SetVisible(true);
+		for (size_t i = 0; i < fHiddenViews.size(); i++)
+			fHiddenViews[i]->Show();
+		fHiddenItems.clear();
+		fHiddenViews.clear();
+		BTwoDimensionalLayout* grid
+			= dynamic_cast<BTwoDimensionalLayout*>(fWindow->GetLayout());
+		if (grid != NULL) {
+			grid->SetInsets(fInsets.left, fInsets.top, fInsets.right,
+				fInsets.bottom);
+		}
+		fWindow->SetSizeLimits(fMinWidth, fMaxWidth, fMinHeight, fMaxHeight);
+		fWindow->SetFlags(fFlags);
+		if (fDefault != NULL)
+			fWindow->SetDefaultButton(fDefault);
+		if (fDesktopFrame.IsValid()) {
+			fWindow->MoveTo(fDesktopFrame.LeftTop());
+			fWindow->ResizeTo(fDesktopFrame.Width(), fDesktopFrame.Height());
+		}
+		if (fWindow->GetLayout() != NULL)
+			fWindow->GetLayout()->InvalidateLayout(true);
+	}
+
+private:
+	void _Attach(BWindow* window, BView* mobile)
+	{
+		BLayout* layout = window->GetLayout();
+		fMobileView = mobile;
+		if (mobile->Window() == NULL) {
+			if (layout != NULL) {
+				BGridLayout* gridLayout = dynamic_cast<BGridLayout*>(layout);
+				if (gridLayout != NULL) {
+					gridLayout->AddView(mobile, 0, gridLayout->CountRows(),
+						std::max((int32)1, gridLayout->CountColumns()), 1);
+				} else
+					layout->AddView(mobile);
+			} else {
+				mobile->SetResizingMode(B_FOLLOW_ALL);
+				mobile->MoveTo(0, 0);
+				mobile->ResizeTo(window->Bounds().Width(),
+					window->Bounds().Height());
+				window->AddChild(mobile);
+			}
+		}
+		if (fMobileView->IsHidden(fMobileView))
+			fMobileView->Show();
+
+	}
+
+	bool fOwned = false;
+	bool fPhone = false;
+	BButton* fDefault = NULL;
+	BWindow* fWindow;
+	BView* fMobileView;
+	bool fMobile;
+	BRect fDesktopFrame;
+	uint32 fFlags;
+	float fMinWidth, fMaxWidth, fMinHeight, fMaxHeight;
+	BRect fInsets;
+	std::vector<BLayoutItem*> fHiddenItems;
+	std::vector<BView*> fHiddenViews;
+};
+
+inline BString
+RowTitle(const char* label)
+{
+	BString text(label);
+	text.RemoveAll(B_UTF8_ELLIPSIS);
+	text.RemoveAll("...");
+	text.Trim();
+	while (text.EndsWith(":"))
+		text.Truncate(text.Length() - 1);
+	return text;
+}
+
+
+inline bool
+IsPhone(BWindow* window)
+{
+	return IsCompactWidth(window->Bounds().Width() + 1);
+}
+
+class ScrollPane : public BView {
+public:
+	ScrollPane(const char* name, BView* content)
+		:
+		BView(name, B_FRAME_EVENTS),
+		fContent(content),
+		fFixed(content->GetLayout() == NULL
+			? content->Frame().Size() : BSize(0, 0))
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		AddChild(content);
+	}
+
+	BView* Content() const { return fContent; }
+
+	virtual BSize MinSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMinSize(),
+			BSize(TargetSize() * 2, TargetSize() * 2));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
+	}
+
+	virtual BSize PreferredSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitPreferredSize(),
+			_ContentSize());
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		BView::FrameResized(width, height);
+		_Arrange();
+	}
+
+	virtual void AllAttached()
+	{
+		BView::AllAttached();
+		_Arrange();
+	}
+
+	virtual void LayoutChanged()
+	{
+		BView::LayoutChanged();
+		_Arrange();
+	}
+
+private:
+	BSize _ContentSize()
+	{
+		if (fContent->GetLayout() == NULL)
+			return fFixed;
+		BSize minimum = fContent->MinSize();
+		BSize preferred = fContent->PreferredSize();
+		return BSize(minimum.width, fmaxf(minimum.height, preferred.height));
+	}
+
+	void _Arrange()
+	{
+		BRect bounds = Bounds();
+		BSize size = _ContentSize();
+		float width = fmaxf(bounds.Width(), size.width);
+		float height = fmaxf(bounds.Height(), size.height);
+		fContent->MoveTo(0, 0);
+		fContent->ResizeTo(width, height);
+		if (BScrollBar* bar = ScrollBar(B_VERTICAL)) {
+			float range = fmaxf(0, height - bounds.Height());
+			bar->SetRange(0, range);
+			bar->SetProportion(range > 0 ? bounds.Height() / height : 1);
+			bar->SetSteps(be_plain_font->Size() * 2, bounds.Height() * 0.9f);
+		}
+		if (BScrollBar* bar = ScrollBar(B_HORIZONTAL)) {
+			float range = fmaxf(0, width - bounds.Width());
+			bar->SetRange(0, range);
+			bar->SetProportion(range > 0 ? bounds.Width() / width : 1);
+			bar->SetSteps(be_plain_font->Size() * 2, bounds.Width() * 0.9f);
+		}
+	}
+
+	BView* fContent;
+	BSize fFixed;
+};
+
+
+// A ScrollPane for `content` in a scroll view with a vertical scroll bar
+// (and a horizontal one where the content can be wider than a phone).
+inline BScrollView*
+Scrolled(const char* name, BView* content, bool horizontal = true)
+{
+	return new BScrollView(name, new ScrollPane("pane", content), 0,
+		horizontal, true, B_NO_BORDER);
+}
+
+
+// #pragma mark - Pages and tables
+
+
+// A page: a metal bar with an optional Back button and buttons on the right,
+// the page's title in the middle, and its content below.
+
+class SettingsPage : public BGroupView {
+public:
+	SettingsPage(const char* name, const char* title,
+		const char* backLabel = NULL, BMessage* back = NULL)
+		:
+		BGroupView(name, B_VERTICAL, 0),
+		fBack(NULL),
+		fContent(NULL)
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		fBar = new MetalBar("bar", B_MOBILE_TOP_BAR);
+		fBar->SetExplicitMinSize(BSize(0, B_SIZE_UNSET));
+		fLeading = new BGroupView(B_HORIZONTAL, 0);
+		fLeading->SetViewColor(B_TRANSPARENT_COLOR);
+		fTrailing = new BGroupView(B_HORIZONTAL, 0);
+		fTrailing->SetViewColor(B_TRANSPARENT_COLOR);
+		if (back != NULL) {
+			fBack = new MetalButton("back", backLabel, back, B_BACK_BUTTON);
+			fLeading->GroupLayout()->AddView(fBack);
+		}
+		fTitle = new TitleView("title", title);
+		fTitle->SetExplicitMinSize(BSize(0, TargetSize()));
+		fBar->GroupLayout()->AddView(fLeading, 0);
+		fBar->GroupLayout()->AddView(fTitle, 1);
+		fBar->GroupLayout()->AddView(fTrailing, 0);
+		GroupLayout()->AddView(fBar, 0);
+	}
+
+	MetalBar* Bar() const { return fBar; }
+	TitleView* TitleControl() const { return fTitle; }
+	const char* Title() const { return fTitle->Title(); }
+	void SetTitle(const char* title) { fTitle->SetTitle(title); }
+
+	void SetBack(const char* label, BMessage* message, BHandler* target)
+	{
+		fBackTarget = target;
+		if (fBack != NULL) {
+			fBack->RemoveSelf();
+			delete fBack;
+			fBack = NULL;
+		}
+		if (label == NULL) {
+			delete message;
+			return;
+		}
+		fBack = new MetalButton("back", label, message, B_BACK_BUTTON);
+		fLeading->GroupLayout()->AddView(0, fBack);
+		if (target != NULL && Window() != NULL)
+			fBack->SetTarget(target);
+	}
+
+	BView* Content() const { return fContent; }
+
+	// A button (MetalButton) at the right end of the bar.
+	void AddTrailing(BView* view)
+	{
+		fTrailing->GroupLayout()->AddView(view);
+	}
+
+	// A button at the left end of the bar, after Back.
+	void AddLeading(BView* view)
+	{
+		fLeading->GroupLayout()->AddView(view);
+	}
+
+	void SetContent(BView* content)
+	{
+		if (fContent != NULL) {
+			fContent->RemoveSelf();
+			delete fContent;
+		}
+		fContent = content;
+		if (content != NULL) {
+			// the page fills its column, whatever the content's own limits
+			content->SetExplicitMaxSize(
+				BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
+			GroupLayout()->AddView(content, 1);
+		}
+	}
+
+	// Makes a TableView in a touch scroll view the page's content.
+	TableView* SetTable(const char* name = "table")
+	{
+		TableView* table = new TableView(name);
+		SetContent(Scroll("scroll", table));
+		return table;
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BGroupView::AttachedToWindow();
+		if (fBack != NULL && fBackTarget != NULL)
+			fBack->SetTarget(fBackTarget);
+		_BalanceTitle();
+	}
+
+	virtual BSize MinSize()
+	{
+		BSize size = BGroupView::MinSize();
+		size.width = fminf(size.width, TargetSize() * 4);
+		return size;
+	}
+
+protected:
+	// Keeps the title centred: both ends get the width of the wider one.
+	void _BalanceTitle()
+	{
+		float width = fmaxf(fLeading->MinSize().width,
+			fTrailing->MinSize().width);
+		fLeading->SetExplicitMinSize(BSize(width, B_SIZE_UNSET));
+		fTrailing->SetExplicitMinSize(BSize(width, B_SIZE_UNSET));
+	}
+
+	MetalBar* fBar;
+	BGroupView* fLeading;
+	BGroupView* fTrailing;
+	MetalButton* fBack;
+	BHandler* fBackTarget = NULL;
+	TitleView* fTitle;
+	BView* fContent;
+};
+
+inline TableRow*
+AddHeader(TableView* table, const char* title)
+{
+	TableRow* row = new TableRow(title);
+	row->SetHeader(true);
+	table->AddItem(row);
+	return row;
+}
+
+
+inline TableRow*
+AddRow(TableView* table, const char* title, const char* detail,
+	BMessage* message, RowAccessory accessory = B_ROW_NO_ACCESSORY)
+{
+	TableRow* row = new TableRow(title, detail, message);
+	row->SetAccessory(accessory);
+	table->AddItem(row);
+	return row;
+}
+
+
+inline TableRow*
+AddSwitch(TableView* table, const char* title, bool on, BMessage* message,
+	const char* detail = NULL)
+{
+	TableRow* row = new TableRow(title, detail, message);
+	row->SetAccessory(B_ROW_SWITCH);
+	row->SetSwitch(on);
+	table->AddItem(row);
+	return row;
+}
+
+
+// Lights a row as the one on show (the iPad's master list) without sending
+// its message: TableView::Select() would send it, as a tap does.
+inline void
+HighlightRow(TableView* table, int32 index)
+{
+	BListItem* item = table->ItemAt(index);
+	if (item == NULL || item->IsSelected())
+		return;
+	item->Select();
+	table->InvalidateItem(index);
+}
+
+
+// Empties a table before it is filled again, keeping its scroll position.
+inline TableRow*
+AddChoice(TableView* table, const char* title, bool chosen, BMessage* message,
+	const char* detail = NULL)
+{
+	TableRow* row = new TableRow(title, detail, message);
+	row->SetAccessory(chosen ? B_ROW_CHECK : B_ROW_NO_ACCESSORY);
+	table->AddItem(row);
+	return row;
+}
+
+
+// The items of a desktop pop-up menu as choices (not the disabled ones,
+// nor those that send `skip`, such as an item that opens a dialog). A tap
+// sends `what` with "menu" and "item"; hand that to InvokeMenuChoice(),
+// which marks the item and invokes it, as choosing it from the menu does.
+inline void
+AddMenuChoices(TableView* table, BMenu* menu, uint32 what, uint32 skip = 0)
+{
+	for (int32 i = 0; i < menu->CountItems(); i++) {
+		BMenuItem* item = menu->ItemAt(i);
+		if (item->Label() == NULL || item->Label()[0] == '\0'
+			|| !item->IsEnabled()
+			|| (skip != 0 && item->Message() != NULL
+				&& item->Message()->what == skip)) {
+			continue;
+		}
+		BMessage* message = new BMessage(what);
+		message->AddPointer("menu", menu);
+		message->AddInt32("item", i);
+		AddChoice(table, item->Label(), item->IsMarked(), message);
+	}
+}
+
+
+inline bool
+InvokeMenuChoice(const BMessage* message)
+{
+	BMenu* menu = NULL;
+	if (message->FindPointer("menu", (void**)&menu) != B_OK || menu == NULL)
+		return false;
+	BMenuItem* item = menu->ItemAt(message->GetInt32("item", -1));
+	if (item == NULL)
+		return false;
+	item->SetMarked(true);
+	// (BMenuItem::Invoke() is protected; it is BInvoker's, virtual)
+	static_cast<BInvoker*>(item)->Invoke();
+	return true;
+}
+
+
+// The pages of a panel: one stack on a phone; on a tablet (when the panel
+// asks for it) the first page as a column on the left and a second stack
+// for the section on show on the right. The layout follows the width of
+// the view, not the screen's: two columns from 18 touch targets on.
+inline TableRow*
+AddLinkRow(TableView* table, const char* title, const char* detail, BMessage* message,
+	RowAccessory accessory = B_ROW_CHEVRON)
+{
+	return AddRow(table, title, detail, message, message != NULL ? accessory : B_ROW_NO_ACCESSORY);
+}
+
+
+inline TableRow*
+AddSwitch(TableView* table, const char* title, const char* detail, bool on, BMessage* message)
+{
+	return AddSwitch(table, title, on, message, detail);
+}
+
+inline void
+InvokeMenuItem(BMenuItem* item, BWindow* window)
+{
+	if (item->Message() == NULL)
+		return;
+	BMessage message(*item->Message());
+	message.AddInt64("when", system_time());
+	message.AddPointer("source", item);
+	if (item->Menu() != NULL)
+		message.AddInt32("index", item->Menu()->IndexOf(item));
+	BMessenger target = item->Messenger();
+	if (!target.IsValid() && window != NULL)
+		target = BMessenger(window);
+	target.SendMessage(&message);
+}
+
+
+// #pragma mark - ControlMirror
+
+
+// Mirrors the native controls of a desktop view as table rows. Tapping a
+// row works the desktop control (value + Invoke), so the panel's own message
+// handling applies the change; refill the table afterwards to show it.
+class ControlMirror {
+public:
+	enum {
+		kSelectItem = -1
+	};
+
+	ControlMirror() : fWhat(0), fOwner(NULL) {}
+
+	void Clear() { fEntries.clear(); }
+
+	// Adds rows for the visible, enabled controls below `root`. Row taps
+	// send `what` with "mirror" (the entry) to the table's target.
+	void Fill(TableView* table, BView* root, uint32 what, BWindow* owner)
+	{
+		fWhat = what;
+		fOwner = owner;
+		fEntries.clear();
+		fPendingHeader = NULL;
+		_Walk(table, root, root);
+		if (fPendingHeader != NULL) {
+			table->RemoveItem(fPendingHeader);
+			delete fPendingHeader;
+			fPendingHeader = NULL;
+		}
+	}
+
+	// Handles a row tap (or an ActionSheet choice). Returns false if the
+	// message was not one of this mirror's.
+	bool Activate(BMessage* message)
+	{
+		int32 index;
+		if (message->what != fWhat
+			|| message->FindInt32("mirror", &index) != B_OK
+			|| index < 0 || index >= (int32)fEntries.size())
+			return false;
+		Entry& entry = fEntries[index];
+		if (BMenuField* field = dynamic_cast<BMenuField*>(entry.view)) {
+			BMenu* menu = field->Menu();
+			int32 item;
+			if (message->FindInt32("item", &item) == B_OK) {
+				BMenuItem* menuItem = menu != NULL ? menu->ItemAt(item) : NULL;
+				if (menuItem != NULL && menuItem->IsEnabled()) {
+					if (menu->IsRadioMode())
+						menuItem->SetMarked(true);
+					InvokeMenuItem(menuItem, field->Window());
+				}
+				return true;
+			}
+			if (menu == NULL || fOwner == NULL)
+				return true;
+			ActionSheet* sheet = new ActionSheet(fOwner,
+				RowTitle(field->Label()));
+			for (int32 i = 0; BMenuItem* menuItem = menu->ItemAt(i); i++) {
+				if (menuItem->Label() == NULL || menuItem->Label()[0] == '\0'
+					|| !menuItem->IsEnabled() || menuItem->Submenu() != NULL)
+					continue;
+				BMessage choice(fWhat);
+				choice.AddInt32("mirror", index);
+				choice.AddInt32("item", i);
+				sheet->AddAction(menuItem->Label(), choice);
+			}
+			sheet->Open();
+			return true;
+		}
+		if (BListView* list = dynamic_cast<BListView*>(entry.view)) {
+			list->Select(entry.item);
+			list->ScrollToSelection();
+			return true;
+		}
+		if (BRadioButton* radio = dynamic_cast<BRadioButton*>(entry.view)) {
+			if (radio->Value() == B_CONTROL_ON)
+				return true;
+			radio->SetValue(B_CONTROL_ON);
+			radio->Invoke();
+			return true;
+		}
+		if (BCheckBox* box = dynamic_cast<BCheckBox*>(entry.view)) {
+			box->SetValue(box->Value() == B_CONTROL_ON
+				? B_CONTROL_OFF : B_CONTROL_ON);
+			box->Invoke();
+			return true;
+		}
+		if (BButton* button = dynamic_cast<BButton*>(entry.view)) {
+			button->Invoke();
+			return true;
+		}
+		return true;
+	}
+
+private:
+	struct Entry {
+		BView* view;
+		int32 item;
+	};
+
+	BMessage* _Message(int32 entry)
+	{
+		BMessage* message = new BMessage(fWhat);
+		message->AddInt32("mirror", entry);
+		return message;
+	}
+
+	int32 _Add(BView* view, int32 item = kSelectItem)
+	{
+		Entry entry = { view, item };
+		fEntries.push_back(entry);
+		fPendingHeader = NULL;
+		return (int32)fEntries.size() - 1;
+	}
+
+	void _Header(TableView* table, const char* title)
+	{
+		if (title == NULL || title[0] == '\0')
+			return;
+		if (fPendingHeader != NULL) {
+			fPendingHeader->SetTitle(title);
+			return;
+		}
+		fPendingHeader = AddHeader(table, title);
+	}
+
+	static const char* _Label(const char* label, BView* view)
+	{
+		if (label != NULL && label[0] != '\0')
+			return label;
+		return view->Name() != NULL ? view->Name() : "";
+	}
+
+	static BString _Strip(const char* label)
+	{
+		return RowTitle(label);
+	}
+
+	void _Walk(TableView* table, BView* root, BView* view)
+	{
+		for (int32 i = 0; BView* child = view->ChildAt(i); i++) {
+			if (child->IsHidden(root))
+				continue;
+			if (BMenuField* field = dynamic_cast<BMenuField*>(child)) {
+				if (!field->IsEnabled() || field->Menu() == NULL)
+					continue;
+				BMenuItem* marked = field->Menu()->FindMarked();
+				const char* value = marked != NULL ? marked->Label()
+					: field->MenuItem() != NULL ? field->MenuItem()->Label()
+					: NULL;
+				BString title = _Strip(field->Label());
+				if (title.IsEmpty() && value != NULL) {
+					title = value;
+					value = NULL;
+				}
+				AddRow(table, title, value, _Message(_Add(field)),
+					B_ROW_CHEVRON);
+				continue;
+			}
+			if (BListView* list = dynamic_cast<BListView*>(child)) {
+				bool any = false;
+				for (int32 j = 0; j < list->CountItems(); j++) {
+					BStringItem* item
+						= dynamic_cast<BStringItem*>(list->ItemAt(j));
+					if (item == NULL)
+						continue;
+					AddRow(table, item->Text(), NULL,
+						_Message(_Add(list, j)), list->IsItemSelected(j)
+							? B_ROW_CHECK : B_ROW_NO_ACCESSORY);
+					any = true;
+				}
+				(void)any;
+				continue;
+			}
+			if (BControl* control = dynamic_cast<BControl*>(child)) {
+				if (!control->IsEnabled())
+					continue;
+				if (dynamic_cast<BRadioButton*>(control) != NULL) {
+					AddRow(table, _Label(control->Label(), control), NULL,
+						_Message(_Add(control)),
+						control->Value() == B_CONTROL_ON
+							? B_ROW_CHECK : B_ROW_NO_ACCESSORY);
+				} else if (dynamic_cast<BCheckBox*>(control) != NULL) {
+					AddSwitch(table, _Label(control->Label(), control),
+						control->Value() == B_CONTROL_ON,
+						_Message(_Add(control)));
+				} else if (dynamic_cast<BButton*>(control) != NULL) {
+					AddRow(table, _Strip(control->Label()), NULL,
+						_Message(_Add(control)));
+				}
+				continue;
+			}
+			if (BBox* box = dynamic_cast<BBox*>(child)) {
+				if (box->Label() != NULL)
+					_Header(table, _Strip(box->Label()));
+			} else if (BStringView* text = dynamic_cast<BStringView*>(child)) {
+				_Header(table, _Strip(text->Text()));
+				continue;
+			}
+			_Walk(table, root, child);
+		}
+	}
+
+	std::vector<Entry> fEntries;
+	uint32 fWhat;
+	BWindow* fOwner;
+	TableRow* fPendingHeader;
+};
+
+enum {
+	B_MOBILE_PAGE_BACK = 'mpBk'		// "page": pointer to the page
+};
+
+
+// A square of `color` with a thin edge, for the icon of a colour row.
+inline BBitmap*
+SwatchBitmap(rgb_color color)
+{
+	int32 size = (int32)ceilf(be_plain_font->Size() * 2.2f);
+	BBitmap* bitmap = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
+	uint8* bits = (uint8*)bitmap->Bits();
+	int32 stride = bitmap->BytesPerRow();
+	rgb_color edge = tint_color(color, color.IsDark() ? 0.6f : 1.4f);
+	for (int32 y = 0; y < size; y++) {
+		uint8* pixel = bits + y * stride;
+		for (int32 x = 0; x < size; x++, pixel += 4) {
+			bool border = x == 0 || y == 0 || x == size - 1 || y == size - 1;
+			rgb_color c = border ? edge : color;
+			pixel[0] = c.blue;
+			pixel[1] = c.green;
+			pixel[2] = c.red;
+			pixel[3] = 255;
+		}
+	}
+	return bitmap;
+}
+
+
+// A palette of colours as large squares to tap: a row of greys, then the
+// hues in four shades each. A tap posts `message` to the window with
+// "color" (B_RGB_COLOR_TYPE).
+class ColorPalette : public BView {
+public:
+	ColorPalette(BMessage* message)
+		:
+		BView("palette", B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE
+			| B_FRAME_EVENTS),
+		fMessage(message),
+		fPressed(-1)
+	{
+		SetViewUIColor(B_LIST_BACKGROUND_COLOR);
+		static const float kGreys[] = {
+			1.0f, 0.95f, 0.9f, 0.82f, 0.72f, 0.6f, 0.5f, 0.4f, 0.3f, 0.2f,
+			0.1f, 0.0f
+		};
+		for (float grey : kGreys) {
+			uint8 value = (uint8)(grey * 255);
+			fColors.push_back(make_color(value, value, value));
+		}
+		static const float kHues[] = {
+			0, 25, 45, 60, 100, 145, 175, 200, 220, 250, 280, 320
+		};
+		static const float kShades[][2] = {
+			{ 0.85f, 0.75f }, { 0.65f, 0.6f }, { 0.5f, 0.45f },
+			{ 0.35f, 0.3f }
+		};
+		for (const float* shade : kShades) {
+			for (float hue : kHues)
+				fColors.push_back(_FromHSL(hue, shade[1], shade[0]));
+		}
+	}
+
+	virtual ~ColorPalette()
+	{
+		delete fMessage;
+	}
+
+	virtual bool HasHeightForWidth() { return true; }
+
+	virtual void GetHeightForWidth(float width, float* min, float* max,
+		float* preferred)
+	{
+		float height = _Rows(width) * _Cell(width) + _Inset() * 2;
+		if (min != NULL)
+			*min = height;
+		if (max != NULL)
+			*max = height;
+		if (preferred != NULL)
+			*preferred = height;
+	}
+
+	virtual BSize MinSize()
+	{
+		return BSize(TargetSize() * 4, TargetSize() * 2);
+	}
+
+	virtual void Draw(BRect update)
+	{
+		float cell = _Cell(Bounds().Width());
+		for (size_t i = 0; i < fColors.size(); i++) {
+			BRect frame = _Frame(i, cell).InsetByCopy(3, 3);
+			if (!frame.Intersects(update))
+				continue;
+			rgb_color color = fColors[i];
+			SetHighColor(color);
+			FillRoundRect(frame, 5, 5);
+			SetHighColor(tint_color(color, color.IsDark() ? 0.6f : 1.25f));
+			StrokeRoundRect(frame, 5, 5);
+			if ((int32)i == fPressed) {
+				SetHighUIColor(B_CONTROL_HIGHLIGHT_COLOR);
+				SetPenSize(3);
+				StrokeRoundRect(frame.InsetByCopy(-2, -2), 6, 6);
+				SetPenSize(1);
+			}
+		}
+	}
+
+	virtual void MouseDown(BPoint where)
+	{
+		fPressed = _IndexAt(where);
+		Invalidate();
+		SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+	}
+
+	virtual void MouseUp(BPoint where)
+	{
+		int32 index = _IndexAt(where);
+		int32 pressed = fPressed;
+		fPressed = -1;
+		Invalidate();
+		if (index < 0 || index != pressed)
+			return;
+		BMessage message(*fMessage);
+		message.AddData("color", B_RGB_COLOR_TYPE, &fColors[index],
+			sizeof(rgb_color));
+		Window()->PostMessage(&message);
+	}
+
+private:
+	float _Inset() const { return be_plain_font->Size(); }
+
+	// a row for each shade where there is the room, else half a row
+	int32 _Columns(float width) const
+	{
+		int32 columns = (int32)((width - 2 * _Inset()) / (TargetSize() * 1.2f));
+		return columns >= 12 ? 12 : columns >= 6 ? 6 : 4;
+	}
+
+	int32 _Rows(float width) const
+	{
+		int32 columns = _Columns(width);
+		return (fColors.size() + columns - 1) / columns;
+	}
+
+	float _Cell(float width) const
+	{
+		return floorf((width - 2 * _Inset()) / _Columns(width));
+	}
+
+	BRect _Frame(int32 index, float cell) const
+	{
+		int32 columns = _Columns(Bounds().Width());
+		BRect frame(0, 0, cell - 1, cell - 1);
+		frame.OffsetTo(_Inset() + (index % columns) * cell,
+			_Inset() + (index / columns) * cell);
+		return frame;
+	}
+
+	int32 _IndexAt(BPoint where) const
+	{
+		float cell = _Cell(Bounds().Width());
+		for (size_t i = 0; i < fColors.size(); i++) {
+			if (_Frame(i, cell).Contains(where))
+				return i;
+		}
+		return -1;
+	}
+
+	static rgb_color _FromHSL(float hue, float saturation, float lightness)
+	{
+		float c = (1 - fabsf(2 * lightness - 1)) * saturation;
+		float h = hue / 60;
+		float x = c * (1 - fabsf(fmodf(h, 2) - 1));
+		float r = 0, g = 0, b = 0;
+		if (h < 1) { r = c; g = x; }
+		else if (h < 2) { r = x; g = c; }
+		else if (h < 3) { g = c; b = x; }
+		else if (h < 4) { g = x; b = c; }
+		else if (h < 5) { r = x; b = c; }
+		else { r = c; b = x; }
+		float m = lightness - c / 2;
+		return make_color((uint8)((r + m) * 255), (uint8)((g + m) * 255),
+			(uint8)((b + m) * 255));
+	}
+
+	std::vector<rgb_color> fColors;
+	BMessage* fMessage;
+	int32 fPressed;
+};
+
+
+// A page: a metal bar with a Back button (named after the page it returns
+// to) and the title, over a table, or over other content.
+
+class ListPage : public SettingsPage {
+public:
+	ListPage(const char* id, const char* title, BView* content = NULL, TableView* table = NULL)
+		: SettingsPage(id, title), fTable(table) {
+		if (content != NULL)
+			SetContent(content);
+		else
+			fTable = SetTable();
+	}
+
+	const char* Id() const { return Name(); }
+	bool Is(const char* id) const { return strcmp(Name(), id) == 0; }
+	TableView* Table() const { return fTable; }
+	void AddBarView(BView* view) { AddTrailing(view); }
+
+	virtual void AttachedToWindow()
+	{
+		SettingsPage::AttachedToWindow();
+		if (fTable != NULL && fTable->Parent() != NULL)
+			fTable->Parent()->SetViewUIColor(B_LIST_BACKGROUND_COLOR);
+	}
+private:
+	TableView* fTable;
+};
+
+// The root and detail stack stay attached across width changes. A tablet can
+// preview a default detail without pushing it onto the phone's navigation path.
+template<class Page>
+class Navigator : public BGroupView {
+public:
+	Navigator(const char* name, bool split = true)
+		:
+		BGroupView(name, B_VERTICAL, 0),
+		fSplitEnabled(split)
+	{
+		SetFlags(Flags() | B_FRAME_EVENTS);
+		fMaster = new NavigationView("root");
+		fDetail = new NavigationView("pages");
+		fDetail->Push(new EmptyDetailView);
+		fSplit = new SplitView("settings split", fMaster, fDetail);
+		fSplit->SetSplitEnabled(split);
+		GroupLayout()->AddView(fSplit);
+	}
+
+	void SetSplit(bool enabled)
+	{
+		fSplitEnabled = enabled;
+		fSplit->SetSplitEnabled(enabled);
+		_UpdateMode(Bounds().Width());
+	}
+
+	bool IsCompact() const { return fCompact; }
+	Page* Root() const { return fRoot; }
+	size_t Depth() const { return fRoot == NULL ? 0 : fDetail->CardLayout()->CountItems(); }
+
+	Page* PageAt(size_t index) const
+	{
+		if (index == 0)
+			return fRoot;
+		BLayoutItem* item = fDetail->CardLayout()->ItemAt(index);
+		return item != NULL ? static_cast<Page*>(item->View()) : NULL;
+	}
+
+	Page* TopPage() const
+	{
+		return Depth() > 1 && !(fPreview && fCompact) ? PageAt(Depth() - 1) : fRoot;
+	}
+
+	void SetRoot(Page* root)
+	{
+		if (root == NULL || root == fRoot)
+			return;
+		ClearDetail();
+		if (fRoot != NULL) {
+			fMaster->CardLayout()->RemoveView(fRoot);
+			delete fRoot;
+		}
+		fRoot = root;
+		fMaster->Push(root);
+		Present();
+	}
+
+	void SetDefaultDetail(std::function<Page*()> factory)
+	{
+		fDefault = factory;
+		if (fPreview)
+			ClearDetail();
+		Present();
+	}
+
+	void Push(Page* page, Page* from = NULL)
+	{
+		if (page == NULL)
+			return;
+		if ((from == fRoot || from == NULL) && (!fCompact || fPreview))
+			ClearDetail();
+		fPreview = false;
+		fDetail->Push(page);
+		Present();
+	}
+
+	bool Back(Page* from = NULL)
+	{
+		if (from == fRoot || Depth() < 2 || (Depth() == 2 && !fCompact))
+			return false;
+		fDetail->Back();
+		Present();
+		return true;
+	}
+
+	void PopToRoot()
+	{
+		ClearDetail();
+		Present();
+	}
+
+	void ForEachPage(std::function<void(Page*)> visit)
+	{
+		for (size_t i = 0; i < Depth(); i++)
+			visit(PageAt(i));
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BGroupView::AttachedToWindow();
+		_UpdateMode(Window()->Bounds().Width());
+	}
+
+	virtual void AllAttached()
+	{
+		BGroupView::AllAttached();
+		Present();
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		BGroupView::FrameResized(width, height);
+		_UpdateMode(width);
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what == B_MOBILE_PAGE_BACK)
+			Back();
+		else
+			BGroupView::MessageReceived(message);
+	}
+
+protected:
+	virtual void PageShown(Page*) {}
+
+	void ClearDetail()
+	{
+		while (fDetail->Back()) {}
+		fPreview = false;
+	}
+
+	void Present()
+	{
+		if (fRoot == NULL)
+			return;
+		if (!fCompact && Depth() == 1 && fDefault) {
+			Page* page = fDefault();
+			if (page != NULL) {
+				fDetail->Push(page);
+				fPreview = true;
+			}
+		}
+		for (size_t i = 1; i < Depth(); i++) {
+			Page* page = PageAt(i);
+			const char* back = i > 1 || fCompact ? PageAt(i - 1)->Title() : NULL;
+			page->SettingsPage::SetBack(back, new BMessage(B_MOBILE_PAGE_BACK), this);
+		}
+		fSplit->ShowDetail(TopPage() != fRoot);
+		PageShown(TopPage());
+	}
+
+private:
+	void _UpdateMode(float width)
+	{
+		bool compact = !fSplitEnabled || IsCompactWidth(width + 1);
+		if (Window() != NULL && width > 1 && compact != fCompact) {
+			fCompact = compact;
+			Present();
+		}
+	}
+
+	bool fSplitEnabled;
+	bool fCompact = true;
+	bool fPreview = false;
+	Page* fRoot = NULL;
+	NavigationView* fMaster;
+	NavigationView* fDetail;
+	SplitView* fSplit;
+	std::function<Page*()> fDefault;
+};
+
+class ListNavigator : public Navigator<ListPage> {
+public:
+	using Navigator<ListPage>::Navigator;
+
+	ListPage* FindPage(const char* id)
+	{
+		for (size_t i = 0; i < Depth(); i++) {
+			if (PageAt(i)->Is(id))
+				return PageAt(i);
+		}
+		return NULL;
+	}
+};
+
+enum {
+	kMsgRow				= 'mSrw',	// "action"
+	kMsgSlider			= 'mSsl',	// "action", "be:value"
+	kMsgText			= 'mStx',	// "action"
+	kMsgSearch			= 'mSsr',
+	kMsgBack			= 'mSbk',
+	kMsgBarAction		= 'mSba',
+	kMsgRefresh			= 'mSrf',
+	kMsgLayout			= 'mSlo',
+	kMsgRebuild			= 'mSrb'
+};
+
+
+typedef std::function<void()> Action;
+
+
+//! A metal bar as tall as its controls.
+inline MetalBar*
+MakeBar(const char* name, BarPosition position = B_MOBILE_TOP_BAR)
+{
+	MetalBar* bar = new MetalBar(name, position);
+	bar->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, TargetSize() + 2));
+	return bar;
+}
+
+
+inline BString
+StripLabel(const char* label)
+{
+	// "Mouse type:" -> "Mouse type"
+	BString text(label != NULL ? label : "");
+	text.Trim();
+	if (text.EndsWith(":"))
+		text.Truncate(text.Length() - 1);
+	return text;
+}
+
+
+// #pragma mark - FormRow, FormTable
+
+
+//! A TableRow that can be shown disabled.
+class FormRow : public TableRow {
+public:
+	FormRow(const char* title, BMessage* message)
+		:
+		TableRow(title, NULL, message)
+	{
+	}
+
+	virtual void DrawItem(BView* owner, BRect frame, bool complete = false)
+	{
+		TableRow::DrawItem(owner, frame, complete);
+		if (IsEnabled() || IsHeader())
+			return;
+		rgb_color veil = ui_color(B_LIST_BACKGROUND_COLOR);
+		veil.alpha = 150;
+		owner->PushState();
+		owner->SetDrawingMode(B_OP_ALPHA);
+		owner->SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_OVERLAY);
+		owner->SetHighColor(veil);
+		owner->FillRect(frame);
+		owner->PopState();
+	}
+};
+
+
+//! A TableView as tall as its rows, for a section of a scrolling page.
+class FormTable : public TableView {
+public:
+	FormTable()
+		:
+		TableView("form table")
+	{
+	}
+
+	static float RowHeight(TableRow* row)
+	{
+		float size = be_plain_font->Size();
+		if (row->IsHeader())
+			return ceilf(size * 2.0f);
+		if (row->Detail() == NULL || row->Detail()[0] == '\0')
+			return fmaxf(TargetSize(), ceilf(size * 3.6f));
+		return fmaxf(TargetSize(), ceilf(size * 4.4f));
+	}
+
+	float ContentHeight()
+	{
+		float height = 0;
+		for (int32 i = 0; i < CountItems(); i++) {
+			TableRow* row = RowAt(i);
+			if (row != NULL)
+				height += RowHeight(row);
+		}
+		return fmaxf(1, height - 1);
+	}
+
+	virtual BSize MinSize()
+	{
+		return BSize(TargetSize() * 3, ContentHeight());
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BSize(B_SIZE_UNLIMITED, ContentHeight());
+	}
+
+	virtual BSize PreferredSize()
+	{
+		return BSize(TargetSize() * 6, ContentHeight());
+	}
+
+	//! After rows gained or lost a detail line.
+	void Relayout()
+	{
+		BFont font;
+		GetFont(&font);
+		SetFont(&font);
+		InvalidateLayout();
+		Invalidate();
+	}
+};
+
+
+// #pragma mark - cells
+
+
+//! A cell between the rows: list colours, a separator under it.
+class FormCell : public BGroupView {
+public:
+	FormCell(orientation direction = B_VERTICAL, bool panel = false)
+		:
+		BGroupView(direction, B_USE_HALF_ITEM_SPACING),
+		fPanel(panel)
+	{
+		float inset = be_plain_font->Size();
+		GroupLayout()->SetInsets(inset, inset * 0.5f, inset, inset * 0.5f);
+		color_which which = panel ? B_PANEL_BACKGROUND_COLOR
+			: B_LIST_BACKGROUND_COLOR;
+		SetViewUIColor(which);
+		SetLowUIColor(which);
+		SetFlags(Flags() | B_WILL_DRAW);
+	}
+
+	virtual void Draw(BRect update)
+	{
+		rgb_color background = ui_color(fPanel ? B_PANEL_BACKGROUND_COLOR
+			: B_LIST_BACKGROUND_COLOR);
+		rgb_color text = ui_color(B_LIST_ITEM_TEXT_COLOR);
+		SetHighColor(MixColors(background, text, 0.16f));
+		StrokeLine(Bounds().LeftBottom(), Bounds().RightBottom());
+	}
+
+private:
+	bool fPanel;
+};
+
+
+//! A title and a value on one line, drawn like a table row's title.
+class CellLabel : public BView {
+public:
+	CellLabel(const char* title)
+		:
+		BView("cell label", B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE),
+		fTitle(title)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+	}
+
+	void SetTitle(const char* title)
+	{
+		if (fTitle == title)
+			return;
+		fTitle = title;
+		Invalidate();
+	}
+
+	void SetValue(const char* value)
+	{
+		if (fValue == value)
+			return;
+		fValue = value;
+		Invalidate();
+	}
+
+	virtual BSize MinSize()
+	{
+		return BSize(TargetSize(), _Height());
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BSize(B_SIZE_UNLIMITED, _Height());
+	}
+
+	virtual BSize PreferredSize()
+	{
+		return BSize(TargetSize() * 4, _Height());
+	}
+
+	virtual void Draw(BRect update)
+	{
+		rgb_color background = Parent() != NULL ? Parent()->ViewColor()
+			: ui_color(B_LIST_BACKGROUND_COLOR);
+		rgb_color text = ui_color(B_LIST_ITEM_TEXT_COLOR);
+		if (Parent() != NULL
+			&& Parent()->ViewUIColor() == B_PANEL_BACKGROUND_COLOR)
+			text = ui_color(B_PANEL_TEXT_COLOR);
+		SetHighColor(background);
+		FillRect(update);
+		BFont title(be_bold_font);
+		title.SetSize(ceilf(be_plain_font->Size() * 1.15f));
+		font_height height;
+		title.GetHeight(&height);
+		float baseline = floorf((Bounds().top + Bounds().bottom
+			+ height.ascent - height.descent) / 2);
+		SetDrawingMode(B_OP_ALPHA);
+		BFont plain(be_plain_font);
+		float valueWidth = 0;
+		if (!fValue.IsEmpty()) {
+			BString shown(fValue);
+			plain.TruncateString(&shown, B_TRUNCATE_END, Bounds().Width() / 2);
+			valueWidth = plain.StringWidth(shown.String());
+			SetFont(&plain);
+			SetHighColor(MixColors(background, text, 0.6f));
+			DrawString(shown.String(), BPoint(Bounds().right - valueWidth,
+				baseline));
+		}
+		BString shown(fTitle);
+		title.TruncateString(&shown, B_TRUNCATE_END,
+			Bounds().Width() - valueWidth - be_plain_font->Size());
+		SetFont(&title);
+		SetHighColor(text);
+		DrawString(shown.String(), BPoint(0, baseline));
+	}
+
+private:
+	float _Height() const
+	{
+		return ceilf(be_plain_font->Size() * 2.2f);
+	}
+
+	BString fTitle;
+	BString fValue;
+};
+
+
+/*!	A slider for a finger: a MetalSlider that fills its cell. Values are
+	mapped from the desktop control's range to the kit's 0...1000.
+*/
+class CellSlider : public MetalSlider {
+public:
+	CellSlider(BMessage* message)
+		:
+		MetalSlider("cell slider", message, false)
+	{
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BLayoutUtils::ComposeSize(ExplicitMaxSize(),
+			BSize(B_SIZE_UNLIMITED, TargetSize()));
+	}
+};
+
+
+/*!	A paragraph under a section. Its lines are wrapped to its width; the
+	height follows the line count (no height-for-width layout, which the
+	scrolling page body does not do).
+*/
+class ParagraphView : public BView {
+public:
+	ParagraphView(const char* text)
+		:
+		BView("paragraph", B_WILL_DRAW | B_FRAME_EVENTS),
+		fText(text),
+		fLineCount(1)
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		SetLowUIColor(B_PANEL_BACKGROUND_COLOR);
+		SetHighUIColor(B_PANEL_TEXT_COLOR);
+		BFont font(be_plain_font);
+		font.SetSize(ceilf(be_plain_font->Size() * 0.95f));
+		SetFont(&font);
+	}
+
+	virtual BSize MinSize()
+	{
+		return BSize(TargetSize() * 3, _Height(fLineCount));
+	}
+
+	virtual BSize MaxSize()
+	{
+		return BSize(B_SIZE_UNLIMITED, _Height(fLineCount));
+	}
+
+	virtual BSize PreferredSize()
+	{
+		return BSize(TargetSize() * 6, _Height(fLineCount));
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		BView::FrameResized(width, height);
+		int32 count = (int32)_Lines(width).size();
+		if (count != fLineCount) {
+			fLineCount = count;
+			InvalidateLayout();
+		}
+		Invalidate();
+	}
+
+	virtual void Draw(BRect update)
+	{
+		font_height metrics;
+		GetFontHeight(&metrics);
+		float inset = be_plain_font->Size();
+		float line = ceilf(metrics.ascent + metrics.descent + metrics.leading);
+		float y = inset * 0.5f + ceilf(metrics.ascent);
+		std::vector<BString> lines = _Lines(Bounds().Width());
+		for (size_t i = 0; i < lines.size(); i++, y += line)
+			DrawString(lines[i].String(), BPoint(inset, y));
+	}
+
+private:
+	float _Height(int32 lines)
+	{
+		font_height metrics;
+		GetFontHeight(&metrics);
+		float line = ceilf(metrics.ascent + metrics.descent + metrics.leading);
+		return ceilf(lines * line + be_plain_font->Size());
+	}
+
+	std::vector<BString> _Lines(float width)
+	{
+		float room = width - 2 * be_plain_font->Size();
+		std::vector<BString> lines;
+		BString line;
+		int32 start = 0;
+		while (start < fText.Length()) {
+			int32 end = fText.FindFirst(' ', start);
+			if (end < 0)
+				end = fText.Length();
+			BString word;
+			fText.CopyInto(word, start, end - start);
+			start = end + 1;
+			BString longer(line);
+			if (longer.Length() > 0)
+				longer << ' ';
+			longer << word;
+			if (line.Length() > 0 && StringWidth(longer.String()) > room) {
+				lines.push_back(line);
+				line = word;
+			} else
+				line = longer;
+		}
+		if (line.Length() > 0 || lines.empty())
+			lines.push_back(line);
+		return lines;
+	}
+
+	BString fText;
+	int32 fLineCount;
+};
+
+
+inline BView*
+MakeParagraph(const char* text)
+{
+	return new ParagraphView(text);
+}
+
+
+// #pragma mark - FormPage
+
+
+class FormNavigator;
+
+
+/*!	A page of the touch layout: an optional search bar over sections that
+	scroll with a finger. The page is filled by its builder function, which
+	runs again on Rebuild() (when the lists it shows change, or the search
+	text does). Refresh() reads all values again without rebuilding.
+*/
+class FormPage : public SettingsPage {
+public:
+	typedef std::function<void(FormPage* page)> Builder;
+
+	FormPage(const char* title, Builder builder)
+		:
+		SettingsPage(title, title),
+		fBuilder(builder),
+		fNavigator(NULL),
+		fSearch(NULL),
+		fForm(new FormView("settings form")),
+		fBody(fForm->Content()),
+		fTable(NULL),
+		fBuilt(false),
+		fSelected(-1)
+	{
+		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		fBody->GroupLayout()->SetInsets(0);
+		SetContent(fForm);
+	}
+
+	virtual ~FormPage()
+	{
+	}
+
+
+	FormNavigator* GetNavigator() const { return fNavigator; }
+	void SetNavigator(FormNavigator* navigator) { fNavigator = navigator; }
+
+	// The search bar over the page; the text filters what the builder adds.
+	void SetSearchable(const char* placeholder)
+	{
+		if (fSearch != NULL)
+			return;
+		MetalBar* bar = MakeBar("search bar");
+		fSearch = new SearchField("search", placeholder,
+			new BMessage(kMsgSearch));
+		bar->GroupLayout()->AddView(fSearch);
+		GroupLayout()->AddView(1, bar);
+	}
+
+	const char* SearchText() const
+	{
+		return fSearch != NULL ? fSearch->Text() : "";
+	}
+
+	bool Matches(const char* text) const
+	{
+		const char* search = SearchText();
+		if (search[0] == '\0')
+			return true;
+		return BString(text).IFindFirst(search) >= 0;
+	}
+
+	// A button in the top bar while the page shows (one per page).
+	void SetBarAction(const char* label, Glyph glyph, Action action)
+	{
+		if (fBarButton == NULL) {
+			fBarButton = new MetalButton("action", label, new BMessage(kMsgBarAction),
+				B_ROUNDED_BUTTON);
+			AddTrailing(fBarButton);
+		}
+		fBarButton->SetLabel(label);
+		fBarButton->SetGlyph(glyph);
+		if (Window() != NULL)
+			fBarButton->SetTarget(this);
+		fBarAction = action;
+	}
+
+
+	// #pragma mark - building
+
+	//! Starts a new section, with a heading strip when there is a title.
+	void AddSection(const char* heading = NULL)
+	{
+		fTable = NULL;
+		if (heading != NULL && heading[0] != '\0') {
+			FormRow* row = new FormRow(heading, NULL);
+			row->SetHeader(true);
+			_Table()->AddItem(row);
+		}
+	}
+
+	//! A row with its own update function (title, detail, accessory).
+	FormRow* AddRow(const char* title, Action tap,
+		std::function<void(FormRow*)> update = NULL,
+		RowAccessory accessory = B_ROW_NO_ACCESSORY)
+	{
+		BMessage* message = new BMessage(kMsgRow);
+		message->AddInt32("action", (int32)fActions.size());
+		fActions.push_back(tap);
+		FormRow* row = new FormRow(title, message);
+		row->SetAccessory(accessory);
+		// the row's height follows its detail line when it is added
+		if (update) {
+			update(row);
+			fUpdates.push_back([row, update]() { update(row); });
+		}
+		_Table()->AddItem(row);
+		return row;
+	}
+
+	//! A row that opens a page made by the factory.
+	FormRow* AddLink(const char* title, std::function<FormPage*()> factory,
+		std::function<BString()> detail = NULL,
+		std::function<bool()> enabled = NULL);
+
+	//! An ON/OFF switch.
+	FormRow* AddSwitch(const char* title, std::function<bool()> get,
+		std::function<void(bool)> set, std::function<bool()> enabled = NULL)
+	{
+		FormRow* row = AddRow(title, NULL, [get, enabled](FormRow* row) {
+			row->SetSwitch(get());
+			row->SetEnabled(!enabled || enabled());
+		}, B_ROW_SWITCH);
+		fActions.back() = [this, row, get, set, enabled]() {
+			if (enabled && !enabled())
+				return;
+			set(!get());
+			row->SetSwitch(get());
+			_Invalidate(row);
+		};
+		return row;
+	}
+
+	//! One of a set of rows with a check mark on the chosen one.
+	FormRow* AddCheck(const char* title, std::function<bool()> chosen,
+		Action choose, std::function<bool()> enabled = NULL)
+	{
+		return AddRow(title, [choose, enabled]() {
+			if (!enabled || enabled())
+				choose();
+		}, [chosen, enabled](FormRow* row) {
+			row->SetAccessory(chosen() ? B_ROW_CHECK : B_ROW_NO_ACCESSORY);
+			row->SetEnabled(!enabled || enabled());
+		});
+	}
+
+	//! A row that does something when tapped.
+	FormRow* AddButton(const char* title, Action tap,
+		std::function<bool()> enabled = NULL, bool destructive = false)
+	{
+		FormRow* row = AddRow(title, [tap, enabled]() {
+			if (!enabled || enabled())
+				tap();
+		}, [enabled](FormRow* row) {
+			row->SetEnabled(!enabled || enabled());
+		});
+		row->SetDestructive(destructive);
+		return row;
+	}
+
+	//! A finger slider over a range, with the value's text beside its title.
+	CellSlider* AddSlider(const char* title, int32 minimum, int32 maximum,
+		std::function<int32()> get, std::function<void(int32)> set,
+		std::function<BString()> valueText = NULL,
+		std::function<bool()> enabled = NULL,
+		bool continuous = false)
+	{
+		fTable = NULL;
+		FormCell* cell = new FormCell(B_VERTICAL, true);
+		CellLabel* label = new CellLabel(title);
+		BMessage* message = new BMessage(kMsgSlider);
+		message->AddInt32("action", (int32)fSliders.size());
+		CellSlider* slider = new CellSlider(message);
+		if (continuous) {
+			BMessage* modification = new BMessage(kMsgSlider);
+			modification->AddInt32("action", (int32)fSliders.size());
+			slider->SetModificationMessage(modification);
+		}
+		cell->GroupLayout()->AddView(label);
+		cell->GroupLayout()->AddView(slider);
+		fBody->GroupLayout()->AddView(cell);
+		fControls.push_back(slider);
+		float range = fmaxf(1, maximum - minimum);
+		fSliders.push_back([minimum, range, set](int32 value) {
+			set(minimum + (int32)roundf(value / 1000.0f * range));
+		});
+		auto update = [slider, label, minimum, range, get, valueText,
+			enabled]() {
+			if (!slider->IsTracking()) {
+				slider->SetValue((int32)roundf((get() - minimum) / range
+					* 1000));
+			}
+			if (valueText)
+				label->SetValue(valueText());
+			bool on = !enabled || enabled();
+			if (slider->IsEnabled() != on)
+				slider->SetEnabled(on);
+		};
+		update();
+		fUpdates.push_back(update);
+		return slider;
+	}
+
+	//! A text field in a cell; the change is passed on as it is typed.
+	BTextControl* AddTextField(const char* title, std::function<BString()> get,
+		std::function<void(const char*)> set)
+	{
+		fTable = NULL;
+		FormCell* cell = new FormCell(B_VERTICAL, false);
+		BMessage* message = new BMessage(kMsgText);
+		message->AddInt32("action", (int32)fTexts.size());
+		BTextControl* field = TextField("text field", NULL, get().String(),
+			NULL);
+		field->SetModificationMessage(message);
+		if (title != NULL && title[0] != '\0')
+			cell->GroupLayout()->AddView(new CellLabel(title));
+		cell->GroupLayout()->AddView(field);
+		fBody->GroupLayout()->AddView(cell);
+		fControls.push_back(field);
+		fTexts.push_back([field, set]() { set(field->Text()); });
+		fUpdates.push_back([field, get]() {
+			BString text = get();
+			if (!field->TextView()->IsFocus() && text != field->Text())
+				field->SetText(text.String());
+		});
+		return field;
+	}
+
+	//! Any view in a cell of the page.
+	BView* AddView(BView* view, bool panel = false, bool inset = true)
+	{
+		fTable = NULL;
+		FormCell* cell = new FormCell(B_VERTICAL, panel);
+		if (!inset)
+			cell->GroupLayout()->SetInsets(0, 0, 0, 1);
+		cell->GroupLayout()->AddView(view);
+		fBody->GroupLayout()->AddView(cell);
+		return view;
+	}
+
+	//! A view that fills the whole page and scrolls itself (no sections).
+	BView* AddFill(BView* view)
+	{
+		fTable = NULL;
+		fFill = true;
+		fBody->GroupLayout()->AddView(view);
+		return view;
+	}
+
+	//! Runs when the page comes on top: opened, or shown again after Back.
+	void SetShownHook(Action hook) { fShownHook = hook; }
+
+	void Shown()
+	{
+		if (fShownHook)
+			fShownHook();
+	}
+
+	//! An explanation between sections.
+	void AddText(const char* text)
+	{
+		fTable = NULL;
+		fBody->GroupLayout()->AddView(MakeParagraph(text));
+	}
+
+	//! Space after the last section.
+	void AddSpace()
+	{
+		fTable = NULL;
+		BView* space = new BView("space", 0);
+		space->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+		space->SetExplicitMinSize(BSize(0, be_plain_font->Size()));
+		space->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED,
+			be_plain_font->Size()));
+		fBody->GroupLayout()->AddView(space);
+	}
+
+	//! Something the builder does again on Refresh().
+	void AddUpdate(Action update)
+	{
+		update();
+		fUpdates.push_back(update);
+	}
+
+	//! Something done again on Tick() (a clock), and on Refresh().
+	void AddTicker(Action tick)
+	{
+		AddUpdate(tick);
+		fTickers.push_back(tick);
+	}
+
+	//! A row whose update runs again on Tick().
+	void TickRow(FormRow* row, std::function<void(FormRow*)> update)
+	{
+		AddTicker([this, row, update]() {
+			BString detail(row->Detail());
+			update(row);
+			if (detail != row->Detail())
+				_Invalidate(row);
+		});
+	}
+
+	//! A message that runs the action, for a control of the page's own;
+	//! pass the control to Target() so it reaches the page.
+	BMessage* ActionMessage(Action action)
+	{
+		BMessage* message = new BMessage(kMsgRow);
+		message->AddInt32("action", (int32)fActions.size());
+		fActions.push_back(action);
+		return message;
+	}
+
+	template<class Control>
+	Control* Target(Control* control)
+	{
+		fControls.push_back(control);
+		return control;
+	}
+
+	void Tick()
+	{
+		for (size_t i = 0; i < fTickers.size(); i++)
+			fTickers[i]();
+	}
+
+	// #pragma mark - state
+
+	void Build()
+	{
+		_Clear();
+		if (fBuilder)
+			fBuilder(this);
+		fTable = NULL;
+		// the sections stay at the top of a page they do not fill
+		if (!fFill)
+			fBody->GroupLayout()->AddItem(BSpaceLayoutItem::CreateGlue());
+		_SetTargets();
+		fBuilt = true;
+	}
+
+	void Rebuild()
+	{
+		float scroll = fForm->Scroller()->ScrollOffset().y;
+		Build();
+		SetScrollPosition(scroll);
+	}
+
+	//! Reads the values again.
+	void Refresh()
+	{
+		for (size_t i = 0; i < fUpdates.size(); i++)
+			fUpdates[i]();
+		for (size_t i = 0; i < fTables.size(); i++) {
+			FormTable* table = fTables[i];
+			// a detail line that came or went changes the row's height
+			bool heights = false;
+			for (int32 j = 0; table->Window() != NULL
+					&& j < table->CountItems(); j++) {
+				TableRow* row = table->RowAt(j);
+				if (row != NULL && row->Height() != FormTable::RowHeight(row))
+					heights = true;
+			}
+			if (heights)
+				table->Relayout();
+			else
+				table->Invalidate();
+		}
+	}
+
+	//! Keeps a row highlighted (the section shown beside the master list).
+	void SetSelectedAction(int32 action)
+	{
+		fSelected = action;
+		_ShowSelected();
+	}
+
+	virtual void AttachedToWindow()
+	{
+		SettingsPage::AttachedToWindow();
+		if (!fBuilt)
+			Build();
+		else
+			_SetTargets();
+		if (fBarButton != NULL)
+			fBarButton->SetTarget(this);
+		if (fSearch != NULL)
+			fSearch->SetTarget(BMessenger(this));
+		_ShowSelected();
+	}
+
+	virtual void MessageReceived(BMessage* message);
+
+	//! The first page the root page links to (shown beside it on a tablet).
+	int32 FirstLink(std::function<FormPage*()>* factory) const
+	{
+		if (fLinks.empty())
+			return -1;
+		*factory = fLinks.front().second;
+		return fLinks.front().first;
+	}
+
+	float ScrollPosition() const { return fForm->Scroller()->ScrollOffset().y; }
+	void SetScrollPosition(float position) { fForm->Scroller()->ScrollTo(BPoint(0, position), false); }
+
+private:
+	FormTable* _Table()
+	{
+		if (fTable == NULL) {
+			fTable = new FormTable();
+			fBody->GroupLayout()->AddView(fTable);
+			fTables.push_back(fTable);
+		}
+		return fTable;
+	}
+
+	void _Clear()
+	{
+		while (BView* child = fBody->ChildAt(0)) {
+			child->RemoveSelf();
+			delete child;
+		}
+		// the glue
+		BGroupLayout* layout = fBody->GroupLayout();
+		while (layout->CountItems() > 0)
+			delete layout->RemoveItem((int32)0);
+		fTables.clear();
+		fControls.clear();
+		fActions.clear();
+		fSliders.clear();
+		fTexts.clear();
+		fUpdates.clear();
+		fTickers.clear();
+		fLinks.clear();
+		fTable = NULL;
+		fFill = false;
+	}
+
+	void _SetTargets()
+	{
+		if (Window() == NULL)
+			return;
+		for (size_t i = 0; i < fTables.size(); i++)
+			fTables[i]->SetTarget(this);
+		for (size_t i = 0; i < fControls.size(); i++)
+			fControls[i]->SetTarget(this);
+	}
+
+	void _ShowSelected()
+	{
+		for (size_t t = 0; t < fTables.size(); t++) {
+			FormTable* table = fTables[t];
+			for (int32 i = 0; i < table->CountItems(); i++) {
+				TableRow* row = table->RowAt(i);
+				BMessage* message = row != NULL ? row->Message() : NULL;
+				bool selected = message != NULL && fSelected >= 0
+					&& message->GetInt32("action", -1) == fSelected;
+				if (selected && !row->IsSelected())
+					table->Select(i, true);
+				else if (!selected && row != NULL && row->IsSelected())
+					table->Deselect(i);
+			}
+		}
+	}
+
+	void _Invalidate(TableRow* row)
+	{
+		for (size_t i = 0; i < fTables.size(); i++) {
+			int32 index = fTables[i]->IndexOf(row);
+			if (index >= 0)
+				fTables[i]->InvalidateItem(index);
+		}
+	}
+
+	Builder fBuilder;
+	FormNavigator* fNavigator;
+	SearchField* fSearch;
+	FormView* fForm;
+	BGroupView* fBody;
+	FormTable* fTable;
+	std::vector<FormTable*> fTables;
+	std::vector<BControl*> fControls;
+	std::vector<Action> fActions;
+	std::vector<std::function<void(int32)> > fSliders;
+	std::vector<Action> fTexts;
+	std::vector<Action> fUpdates;
+	std::vector<Action> fTickers;
+	std::vector<std::pair<int32, std::function<FormPage*()> > > fLinks;
+	MetalButton* fBarButton = NULL;
+	Action fBarAction;
+	Action fShownHook;
+	bool fFill = false;
+	bool fBuilt;
+	int32 fSelected;
+
+	friend class FormNavigator;
+};
+
+
+// #pragma mark - FormNavigator
+
+
+/*!	The pages of a panel's touch layout. Phone: one column, a metal bar with
+	Back, the page's title and its action. Tablet: the root page as a column
+	of sections; its links open their pages beside it, deeper links push.
+	Open pages retain their controls and scroll positions when the layout changes.
+*/
+class FormNavigator : public Navigator<FormPage> {
+public:
+	typedef std::function<FormPage*()> Factory;
+
+	FormNavigator(const char* title, Factory factory)
+		:
+		Navigator<FormPage>(title),
+		fFactory(factory)
+	{
+		SetDefaultDetail([this]() -> FormPage* {
+			if (!Root()->fBuilt)
+				Root()->Build();
+			Factory first;
+			fSection = Root()->FirstLink(&first);
+			return first ? _Make(first) : NULL;
+		});
+	}
+
+	virtual void AttachedToWindow()
+	{
+		if (Root() == NULL)
+			SetRoot(_Make(fFactory));
+		Navigator<FormPage>::AttachedToWindow();
+	}
+
+	bool IsPhone() const { return IsCompact(); }
+
+	void Open(FormPage* from, Factory factory, int32 action = -1)
+	{
+		if (from == Root())
+			fSection = action;
+		Push(_Make(factory), from);
+	}
+
+	void Refresh() { ForEachPage([](FormPage* page) { page->Refresh(); }); }
+	void Tick() { ForEachPage([](FormPage* page) { page->Tick(); }); }
+	void Rebuild()
+	{
+		ForEachPage([](FormPage* page) { page->Rebuild(); });
+		Present();
+	}
+
+	void Reset()
+	{
+		fSection = -1;
+		SetRoot(_Make(fFactory));
+	}
+
+	void RefreshSoon()
+	{
+		if (Looper() != NULL)
+			Looper()->PostMessage(kMsgRefresh, this);
+	}
+
+	void RebuildSoon()
+	{
+		if (Looper() != NULL)
+			Looper()->PostMessage(kMsgRebuild, this);
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		switch (message->what) {
+			case kMsgRefresh: Refresh(); break;
+			case kMsgRebuild: Rebuild(); break;
+			default: Navigator<FormPage>::MessageReceived(message);
+		}
+	}
+
+protected:
+	virtual void PageShown(FormPage* page)
+	{
+		Root()->SetSelectedAction(IsCompact() ? -1 : fSection);
+		page->Shown();
+	}
+
+private:
+	FormPage* _Make(Factory factory)
+	{
+		FormPage* page = factory();
+		if (page != NULL)
+			page->SetNavigator(this);
+		return page;
+	}
+
+	Factory fFactory;
+	int32 fSection = -1;
+};
+
+
+// #pragma mark - FormPage (after FormNavigator)
+
+
+inline FormRow*
+FormPage::AddLink(const char* title, std::function<FormPage*()> factory,
+	std::function<BString()> detail, std::function<bool()> enabled)
+{
+	int32 action = (int32)fActions.size();
+	FormRow* row = AddRow(title, NULL, [detail, enabled](FormRow* row) {
+		if (detail)
+			row->SetDetail(detail().String());
+		row->SetEnabled(!enabled || enabled());
+	}, B_ROW_CHEVRON);
+	fActions.back() = [this, factory, action, enabled]() {
+		if (fNavigator != NULL && (!enabled || enabled()))
+			fNavigator->Open(this, factory, action);
+	};
+	fLinks.push_back(std::make_pair(action, factory));
+	return row;
+}
+
+
+inline void
+FormPage::MessageReceived(BMessage* message)
+{
+	switch (message->what) {
+		case kMsgBarAction:
+			if (fBarAction)
+				fBarAction();
+			break;
+		case kMsgRow:
+		{
+			int32 action = message->GetInt32("action", -1);
+			if (action < 0 || action >= (int32)fActions.size()
+				|| !fActions[action])
+				break;
+			// copy: the action may rebuild the page
+			Action run = fActions[action];
+			run();
+			if (fNavigator != NULL)
+				fNavigator->RefreshSoon();
+			break;
+		}
+		case kMsgSlider:
+		{
+			int32 action = message->GetInt32("action", -1);
+			int32 value;
+			if (action < 0 || action >= (int32)fSliders.size()
+				|| message->FindInt32("be:value", &value) != B_OK)
+				break;
+			fSliders[action](value);
+			if (fNavigator != NULL)
+				fNavigator->RefreshSoon();
+			break;
+		}
+		case kMsgText:
+		{
+			int32 action = message->GetInt32("action", -1);
+			if (action >= 0 && action < (int32)fTexts.size())
+				fTexts[action]();
+			if (fNavigator != NULL)
+				fNavigator->RefreshSoon();
+			break;
+		}
+		case kMsgSearch:
+			Rebuild();
+			break;
+		default:
+			BGroupView::MessageReceived(message);
+	}
+}
+
+
+// #pragma mark - mirrors of desktop controls
+
+
+//! A switch for a desktop check box: the box is set and invoked.
+inline FormRow*
+AddMirrorSwitch(FormPage* page, BCheckBox* box, const char* title = NULL)
+{
+	return page->AddSwitch(title != NULL ? title : box->Label(),
+		[box]() { return box->Value() == B_CONTROL_ON; },
+		[box](bool on) {
+			box->SetValue(on ? B_CONTROL_ON : B_CONTROL_OFF);
+			box->Invoke();
+		},
+		[box]() { return box->IsEnabled(); });
+}
+
+
+//! A finger slider for a desktop slider, with its own value text.
+inline CellSlider*
+AddMirrorSlider(FormPage* page, BSlider* slider, const char* title = NULL,
+	bool showValue = true)
+{
+	int32 minimum, maximum;
+	slider->GetLimits(&minimum, &maximum);
+	return page->AddSlider(title != NULL ? title : slider->Label(), minimum,
+		maximum, [slider]() { return slider->Value(); },
+		[slider](int32 value) {
+			slider->SetValue(value);
+			slider->Invoke();
+		},
+		[slider, showValue]() {
+			if (!showValue)
+				return BString();
+			const char* text = slider->UpdateText();
+			return BString(text != NULL ? text : "");
+		},
+		[slider]() { return slider->IsEnabled(); });
+}
+
+
+//! A row that invokes a desktop button.
+inline FormRow*
+AddMirrorButton(FormPage* page, BButton* button, const char* title = NULL,
+	bool destructive = false)
+{
+	return page->AddButton(title != NULL ? title : button->Label(),
+		[button]() { button->Invoke(); },
+		[button]() { return button->IsEnabled(); }, destructive);
+}
+
+
+//! A check list of radio buttons: the chosen one is set and invoked.
+inline void
+AddMirrorRadios(FormPage* page, std::vector<BRadioButton*> radios)
+{
+	for (size_t i = 0; i < radios.size(); i++) {
+		BRadioButton* radio = radios[i];
+		page->AddCheck(radio->Label(),
+			[radio]() { return radio->Value() == B_CONTROL_ON; },
+			[radio]() {
+				radio->SetValue(B_CONTROL_ON);
+				radio->Invoke();
+			},
+			[radio]() { return radio->IsEnabled(); });
+	}
+}
+
+
+//! Invokes a menu item as a click on it would: marked first in a radio
+//! mode menu (BMenuItem::Invoke is protected; it is public as the
+//! BInvoker's).
+inline void
+InvokeItem(BMenuItem* item)
+{
+	if (item->Menu() != NULL && item->Menu()->IsRadioMode())
+		item->SetMarked(true);
+	static_cast<BInvoker*>(item)->Invoke();
+}
+
+
+//! The label of a menu's marked item.
+inline BString
+MarkedLabel(BMenu* menu)
+{
+	BMenuItem* item = menu != NULL ? menu->FindMarked() : NULL;
+	return BString(item != NULL ? item->Label() : "");
+}
+
+
+//! A page with a check mark per item of a desktop menu; a tap invokes it.
+inline FormPage*
+MakeMenuPage(const char* title, BMenu* menu, bool searchable = false)
+{
+	FormPage* page = new FormPage(title, [menu](FormPage* page) {
+		page->AddSection();
+		for (int32 i = 0; i < menu->CountItems(); i++) {
+			BMenuItem* item = menu->ItemAt(i);
+			if (item->Submenu() != NULL) {
+				// one level of submenus: a section each
+				BMenu* submenu = item->Submenu();
+				page->AddSection(item->Label());
+				for (int32 j = 0; j < submenu->CountItems(); j++) {
+					BMenuItem* subitem = submenu->ItemAt(j);
+					if (dynamic_cast<BSeparatorItem*>(subitem) != NULL
+						|| !page->Matches(subitem->Label()))
+						continue;
+					page->AddCheck(subitem->Label(),
+						[subitem]() { return subitem->IsMarked(); },
+						[subitem]() { InvokeItem(subitem); },
+						[subitem]() { return subitem->IsEnabled(); });
+				}
+				page->AddSection();
+				continue;
+			}
+			if (dynamic_cast<BSeparatorItem*>(item) != NULL
+				|| !page->Matches(item->Label()))
+				continue;
+			page->AddCheck(item->Label(),
+				[item]() { return item->IsMarked(); },
+				[item]() { InvokeItem(item); },
+				[item]() { return item->IsEnabled(); });
+		}
+		page->AddSpace();
+	});
+	if (searchable)
+		page->SetSearchable("Search");
+	return page;
+}
+
+
+//! A row with a desktop menu field's choice that opens its check list.
+inline FormRow*
+AddMirrorMenu(FormPage* page, BMenuField* field, const char* title = NULL)
+{
+	BString label = StripLabel(title != NULL ? title : field->Label());
+	BMenu* menu = field->Menu();
+	return page->AddLink(label.String(),
+		[label, menu]() { return MakeMenuPage(label.String(), menu); },
+		[menu]() { return MarkedLabel(menu); },
+		[field]() { return field->IsEnabled(); });
+}
+
+
+// #pragma mark - WindowMode
+
+
+/*!	Swaps a window's desktop views for the touch layout. The desktop views
+	stay in the window (hidden), so their state and their message handling
+	stay as they are.
+*/
+
+static const uint32 kMsgMobilePageBack = 'mpBk';
+
+class ModelNavigator;
+
+
+// #pragma mark - Rows
+
+
+/*!	A row with a value on its right, before the accessory, as in "Wi-Fi
+	MyNetwork >". When both do not fit, the value keeps at least about half
+	of the row and is shortened in the middle, and the title at its end.
+*/
+// Asks the page that holds `owner` to fill its rows again (defined below)
+inline void MobileRequestRefresh(BView* owner);
+
+
+class NoteRow : public BMobileKit::TableRow {
+public:
+	explicit NoteRow(const char* text, bool error = false)
+		:
+		BMobileKit::TableRow(text),
+		fError(error),
+		fFont(*be_plain_font),
+		fWrapWidth(-1),
+		fRefreshAsked(false)
+	{
+		SetHeader(true);
+	}
+
+	// For example be_fixed_font for connection details
+	void SetFont(const BFont& font) { fFont = font; }
+
+	virtual void Update(BView* owner, const BFont* font)
+	{
+		BListItem::Update(owner, font);
+		float size = be_plain_font->Size();
+		fWrapWidth = owner->Bounds().Width() - 2 * size;
+		_Wrap(fWrapWidth);
+		font_height height;
+		fFont.GetHeight(&height);
+		float line = ceilf(height.ascent + height.descent + height.leading);
+		SetHeight(ceilf(fLines.size() * line + size * 1.4f));
+	}
+
+	virtual void DrawItem(BView* owner, BRect frame, bool complete = false)
+	{
+		float size = be_plain_font->Size();
+		// Wrapped for another width (the list was filled before its page
+		// was laid out, or it was resized): the page fills it again, and
+		// the new rows wrap for this width.
+		if (fabsf(frame.Width() - 2 * size - fWrapWidth) > 1
+			&& !fRefreshAsked) {
+			fRefreshAsked = true;
+			MobileRequestRefresh(owner);
+		}
+		rgb_color background = ui_color(B_LIST_BACKGROUND_COLOR);
+		rgb_color text = ui_color(B_LIST_ITEM_TEXT_COLOR);
+		owner->PushState();
+		owner->SetHighColor(background);
+		owner->FillRect(frame);
+		owner->SetDrawingMode(B_OP_ALPHA);
+		owner->SetFont(&fFont);
+		owner->SetHighColor(fError ? ui_color(B_FAILURE_COLOR)
+			: BMobileKit::MixColors(background, text, 0.6f));
+		font_height height;
+		fFont.GetHeight(&height);
+		float line = ceilf(height.ascent + height.descent + height.leading);
+		float y = frame.top + size * 0.7f + height.ascent;
+		for (size_t i = 0; i < fLines.size(); i++, y += line)
+			owner->DrawString(fLines[i].String(), BPoint(frame.left + size, y));
+		owner->PopState();
+	}
+
+private:
+	// Breaks the text at spaces (and inside words longer than a line),
+	// keeping each paragraph's indentation.
+	void _Wrap(float width)
+	{
+		fLines.clear();
+		if (width < 20)
+			width = 20;
+		BString text(Title());
+		int32 start = 0;
+		while (start <= text.Length()) {
+			int32 newline = text.FindFirst('\n', start);
+			if (newline < 0)
+				newline = text.Length();
+			BString paragraph;
+			text.CopyInto(paragraph, start, newline - start);
+			start = newline + 1;
+
+			int32 indent = 0;
+			while (indent < paragraph.Length() && paragraph[indent] == ' ')
+				indent++;
+			BString prefix;
+			paragraph.CopyInto(prefix, 0, indent);
+			BString line(prefix);
+			bool empty = true;
+			int32 position = indent;
+			while (position < paragraph.Length()) {
+				int32 space = paragraph.FindFirst(' ', position);
+				if (space < 0)
+					space = paragraph.Length();
+				BString word;
+				paragraph.CopyInto(word, position, space - position);
+				position = space + 1;
+				BString candidate(line);
+				if (!empty)
+					candidate << ' ';
+				candidate << word;
+				if (fFont.StringWidth(candidate.String()) <= width) {
+					line = candidate;
+					empty = false;
+					continue;
+				}
+				if (!empty) {
+					fLines.push_back(line);
+					line = prefix;
+					empty = true;
+				}
+				// a word longer than the line is broken where it must
+				while (fFont.StringWidth((BString(line) << word).String())
+						> width && word.CountChars() > 1) {
+					int32 chars = word.CountChars();
+					int32 fit = 1;
+					while (fit < chars) {
+						BString part;
+						word.CopyCharsInto(part, 0, fit + 1);
+						if (fFont.StringWidth((BString(line) << part).String())
+								> width)
+							break;
+						fit++;
+					}
+					BString part;
+					word.CopyCharsInto(part, 0, fit);
+					fLines.push_back(BString(line) << part);
+					word.RemoveChars(0, fit);
+					line = prefix;
+				}
+				line << word;
+				empty = false;
+			}
+			fLines.push_back(line);
+		}
+	}
+
+	bool					fError;
+	BFont					fFont;
+	std::vector<BString>	fLines;
+	float					fWrapWidth;
+	bool					fRefreshAsked;
+};
+
+
+// #pragma mark - Pages
+
+
+/*!	An ON/OFF option in a form, drawn like a table row with a switch: the
+	label on the left, the switch on the right, a touch target tall. Its
+	value is B_CONTROL_ON or B_CONTROL_OFF, as a check box's.
+*/
+
+class TouchSizer {
+public:
+	~TouchSizer()
+	{
+		Restore();
+	}
+
+	void Apply(BView* root)
+	{
+		Restore();
+		_Walk(root);
+		root->InvalidateLayout(true);
+	}
+
+	//! Every view of a window (the root views have no parent view)
+	void Apply(BWindow* window)
+	{
+		Restore();
+		for (int32 i = 0; BView* child = window->ChildAt(i); i++) {
+			_Visit(child);
+			child->InvalidateLayout(true);
+		}
+	}
+
+	void Restore()
+	{
+		for (size_t i = 0; i < fSaved.size(); i++) {
+			fSaved[i].view->SetExplicitMinSize(fSaved[i].minimum);
+			fSaved[i].view->SetExplicitMaxSize(fSaved[i].maximum);
+		}
+		fSaved.clear();
+	}
+
+private:
+	struct Saved {
+		BView*	view;
+		BSize	minimum;
+		BSize	maximum;
+	};
+
+	void _Walk(BView* view)
+	{
+		for (BView* child = view->ChildAt(0); child != NULL;
+				child = child->NextSibling()) {
+			_Visit(child);
+		}
+	}
+
+	void _Visit(BView* child)
+	{
+		if (dynamic_cast<BButton*>(child) != NULL
+			|| dynamic_cast<BCheckBox*>(child) != NULL
+			|| dynamic_cast<BRadioButton*>(child) != NULL
+			|| dynamic_cast<BTextControl*>(child) != NULL
+			|| dynamic_cast<BMenuField*>(child) != NULL) {
+			Saved saved = { child, child->ExplicitMinSize(),
+				child->ExplicitMaxSize() };
+			fSaved.push_back(saved);
+			float target = BMobileKit::TargetSize();
+			BSize minimum = saved.minimum;
+			minimum.height = target;
+			child->SetExplicitMinSize(minimum);
+			if (child->MaxSize().height < target) {
+				BSize maximum = saved.maximum;
+				maximum.height = target;
+				child->SetExplicitMaxSize(maximum);
+			}
+			return;
+		}
+		_Walk(child);
+	}
+
+	std::vector<Saved>	fSaved;
+};
+
+
+/*!	A page: a metal bar with Back, the title and an optional control on the
+	right, over the page's content.
+*/
+
+class ModelPage : public SettingsPage {
+public:
+	ModelPage(const char* title, const BMessage& key)
+		: SettingsPage("settings page", title), fKey(key), fSettings(NULL)
+	{
+		BGroupView* content = new BGroupView("page content", B_VERTICAL, 0);
+		content->SetViewUIColor(B_LIST_BACKGROUND_COLOR);
+		SetContent(content);
+	}
+
+	const BMessage& Key() const { return fKey; }
+	ModelNavigator* Settings() const { return fSettings; }
+
+	// Called with the window locked when the model changed and when the
+	// page is shown again.
+	virtual void Refresh() {}
+
+	// The window goes back to its desktop layout (false) while this page
+	// stays open, or comes back to the mobile one (true): a page that shows
+	// a view of the desktop gives it back and takes it again.
+	virtual void PresentationChanged(bool mobile) {}
+
+	// A Back button labelled with the page it returns to; NULL removes it.
+	void SetBack(const char* label)
+	{
+		SettingsPage::SetBack(label, new BMessage(kMsgMobilePageBack), this);
+	}
+
+	// A control on the right of the bar (a MetalButton, usually).
+	void SetRightView(BView* view)
+	{
+		while (BView* child = fTrailing->ChildAt(0)) {
+			child->RemoveSelf();
+			delete child;
+		}
+		for (int32 i = fTrailing->GroupLayout()->CountItems(); i-- > 0;)
+			delete fTrailing->GroupLayout()->RemoveItem(i);
+		if (view == NULL)
+			return;
+		fTrailing->GroupLayout()->AddItem(BSpaceLayoutItem::CreateGlue());
+		fTrailing->GroupLayout()->AddView(view);
+	}
+
+	BGroupLayout* ContentLayout() const { return static_cast<BGroupView*>(Content())->GroupLayout(); }
+
+	// A table filling the page; its rows send their messages to the page.
+	BMobileKit::TableView* AddTable(const char* name = "table")
+	{
+		return AddTable(new BMobileKit::TableView(name));
+	}
+
+	template<class Table>
+	Table* AddTable(Table* table)
+	{
+		fTables.push_back(table);
+		ContentLayout()->AddView(BMobileKit::Scroll("table scroll", table), 1);
+		return table;
+	}
+
+	// A form in a vertically scrolling area filling the page.
+	FormView* AddForm()
+	{
+		FormView* form = new FormView("form");
+		ContentLayout()->AddView(form);
+		return form;
+	}
+
+	virtual void AttachedToWindow()
+	{
+		SettingsPage::AttachedToWindow();
+		for (int32 i = 0; i < Content()->CountChildren(); i++) {
+			if (FormView* form = dynamic_cast<FormView*>(Content()->ChildAt(i)))
+				form->SetTarget(BMessenger(this));
+		}
+		for (size_t i = 0; i < fTables.size(); i++)
+			fTables[i]->SetTarget(this);
+		// The bar's buttons talk to the page too (what it does not handle
+		// goes on to the window, its next handler)
+		for (BView* child = fTrailing->ChildAt(0); child != NULL;
+				child = child->NextSibling()) {
+			BControl* control = dynamic_cast<BControl*>(child);
+			if (control != NULL && !control->Messenger().IsValid())
+				control->SetTarget(this);
+		}
+	}
+
+	virtual void MessageReceived(BMessage* message);
+
+private:
+	friend class ModelNavigator;
+
+	BMessage						fKey;
+	ModelNavigator*				fSettings;
+	std::vector<BMobileKit::TableView*> fTables;
+};
+
+class TableRefill {
+public:
+	explicit TableRefill(TableView* table)
+		:
+		fTable(table),
+		fTop(table != NULL ? table->Bounds().top : 0)
+	{
+		if (fTable != NULL)
+			fTable->RemoveRows();
+	}
+
+	~TableRefill()
+	{
+		if (fTable == NULL)
+			return;
+		fTable->Invalidate();
+		if (fTable->Window() != NULL) {
+			fTable->Window()->UpdateIfNeeded();
+			BScrollBar* bar = fTable->ScrollBar(B_VERTICAL);
+			float maximum = 0, minimum = 0;
+			if (bar != NULL)
+				bar->GetRange(&minimum, &maximum);
+			fTable->ScrollTo(0, fminf(fTop, fmaxf(0, maximum)));
+		}
+	}
+
+	BMobileKit::TableRow* Header(const char* title)
+	{
+		BMobileKit::TableRow* row = new BMobileKit::TableRow(title);
+		row->SetHeader(true);
+		fTable->AddItem(row);
+		return row;
+	}
+
+	BMobileKit::TableRow* Row(const char* title, const char* detail,
+		BMessage* message,
+		BMobileKit::RowAccessory accessory = BMobileKit::B_ROW_NO_ACCESSORY)
+	{
+		BMobileKit::TableRow* row = new BMobileKit::TableRow(title, detail,
+			message);
+		row->SetAccessory(accessory);
+		fTable->AddItem(row);
+		return row;
+	}
+
+	TableRow* Value(const char* title, const char* value,
+		BMessage* message = NULL,
+		BMobileKit::RowAccessory accessory = BMobileKit::B_ROW_NO_ACCESSORY)
+	{
+		TableRow* row = new TableRow(title, value, message);
+		row->SetStyle(B_ROW_VALUE);
+		row->SetAccessory(accessory);
+		fTable->AddItem(row);
+		return row;
+	}
+
+	BMobileKit::TableRow* Switch(const char* title, bool on, BMessage* message,
+		const char* detail = NULL)
+	{
+		BMobileKit::TableRow* row = new BMobileKit::TableRow(title, detail,
+			message);
+		row->SetAccessory(BMobileKit::B_ROW_SWITCH);
+		row->SetSwitch(on);
+		fTable->AddItem(row);
+		return row;
+	}
+
+	BMobileKit::TableRow* Check(const char* title, bool checked,
+		BMessage* message, const char* detail = NULL)
+	{
+		BMobileKit::TableRow* row = new BMobileKit::TableRow(title, detail,
+			message);
+		row->SetAccessory(checked ? BMobileKit::B_ROW_CHECK
+			: BMobileKit::B_ROW_NO_ACCESSORY);
+		fTable->AddItem(row);
+		return row;
+	}
+
+	BMobileKit::TableRow* Action(const char* title, BMessage* message,
+		bool destructive = false)
+	{
+		BMobileKit::TableRow* row = new BMobileKit::TableRow(title, NULL,
+			message);
+		row->SetDestructive(destructive);
+		fTable->AddItem(row);
+		return row;
+	}
+
+	NoteRow* Note(const char* text, bool error = false,
+		const BFont* font = NULL)
+	{
+		NoteRow* row = new NoteRow(text, error);
+		if (font != NULL)
+			row->SetFont(*font);
+		fTable->AddItem(row);
+		return row;
+	}
+
+	void Add(BMobileKit::TableRow* row)
+	{
+		fTable->AddItem(row);
+	}
+
+private:
+	BMobileKit::TableView*	fTable;
+	float fTop;
+};
+
+class ModelNavigator : public Navigator<ModelPage> {
+public:
+	typedef std::function<ModelPage*(const BMessage& key)> Factory;
+
+	ModelNavigator(const BMessage& key, Factory factory)
+		:
+		Navigator<ModelPage>("mobile settings"),
+		fRootKey(key),
+		fFactory(factory)
+	{
+	}
+
+	void SetDefaultDetail(const BMessage& key)
+	{
+		if (_SameKey(key, fDefault))
+			return;
+		fDefault = key;
+		Navigator<ModelPage>::SetDefaultDetail([this]() {
+			return fDefault.IsEmpty() && fDefault.what == 0 ? NULL : _Make(fDefault);
+		});
+	}
+
+	bool IsTablet() const { return !IsCompact(); }
+
+	void Push(const BMessage& key, ModelPage* from = NULL)
+	{
+		if (Root() == NULL)
+			SetRoot(_Make(fRootKey));
+		Navigator<ModelPage>::Push(_Make(key), from != NULL ? from : TopPage());
+	}
+
+	const BMessage& KeyAt(size_t index) const { return PageAt(index)->Key(); }
+
+	void PopWhile(std::function<bool(const BMessage&)> remove)
+	{
+		for (size_t i = 1; i < Depth(); i++) {
+			if (remove(KeyAt(i))) {
+				if (i == 1)
+					PopToRoot();
+				else {
+					while (Depth() > i)
+						Back();
+				}
+				break;
+			}
+		}
+	}
+
+	void Refresh() { ForEachPage([](ModelPage* page) { page->Refresh(); }); }
+
+	virtual void AttachedToWindow()
+	{
+		if (Root() == NULL)
+			SetRoot(_Make(fRootKey));
+		Navigator<ModelPage>::AttachedToWindow();
+	}
+
+protected:
+	virtual void PageShown(ModelPage* page) { page->Refresh(); }
+
+private:
+	static bool _SameKey(const BMessage& a, const BMessage& b)
+	{
+		if (a.what != b.what || a.IsEmpty() != b.IsEmpty())
+			return false;
+		ssize_t size = a.FlattenedSize();
+		if (size != b.FlattenedSize())
+			return false;
+		std::vector<char> first(size), second(size);
+		return a.Flatten(first.data(), size) == B_OK
+			&& b.Flatten(second.data(), size) == B_OK
+			&& memcmp(first.data(), second.data(), size) == 0;
+	}
+
+	ModelPage* _Make(const BMessage& key)
+	{
+		ModelPage* page = fFactory(key);
+		if (page != NULL)
+			page->fSettings = this;
+		return page;
+	}
+
+	BMessage fRootKey;
+	BMessage fDefault;
+	Factory fFactory;
+};
+
+
+static const uint32 kMsgMobilePageRefresh = 'mpRf';
+
+
+inline void
+MobileRequestRefresh(BView* owner)
+{
+	for (BView* view = owner; view != NULL; view = view->Parent()) {
+		if (dynamic_cast<ModelPage*>(view) != NULL) {
+			if (view->Looper() != NULL)
+				view->Looper()->PostMessage(kMsgMobilePageRefresh, view);
+			return;
+		}
+	}
+}
+
+
+inline void
+ModelPage::MessageReceived(BMessage* message)
+{
+	if (message->what == kMsgMobilePageRefresh) {
+		Refresh();
+		return;
+	}
+	if (message->what == kMsgMobilePageBack && fSettings != NULL) {
+		// Back destroys this page: let the settings view do it after this
+		// message is handled.
+		if (Looper() != NULL)
+			Looper()->PostMessage(kMsgMobilePageBack, fSettings);
+		return;
+	}
+	BGroupView::MessageReceived(message);
+}
+
+
+// #pragma mark - ModelWindowPresentation
+
+
+/*!	Swaps a window between its desktop layout and a mobile view. The panel
+	builds its desktop layout in a view of its own (instead of in the window)
+	and puts only that view in the window's group layout:
+
+		BGroupView* desktop = new BGroupView(B_VERTICAL);
+		BLayoutBuilder::Group<>(desktop) ... ;
+		BLayoutBuilder::Group<>(this, B_VERTICAL, 0).Add(desktop);
+		fMobile = new ModelWindowPresentation(this);
+
+	While mobile the desktop view is hidden as a whole (its views keep their
+	own shown or hidden states, which some panels use as their state: ask
+	those with view->IsHidden(view), as IsHidden() is true for every view
+	of the hidden desktop), the
+	mobile view is shown in its place, and the window's flags, size limits
+	and default button are taken away; they come back for the desktop.
+*/
+
+class ModelWindowPresentation : public WindowPresentation {
+public:
+	explicit ModelWindowPresentation(BWindow* window) : fWindow(window) {}
+	BView* MobileView() const { return Root(); }
+	void Set(bool mobile, std::function<BView*()> create)
+	{
+		if (mobile == IsMobile())
+			return;
+		if (mobile)
+			Enter(fWindow, Root() != NULL ? Root() : create());
+		if (auto settings = dynamic_cast<ModelNavigator*>(Root()))
+			settings->ForEachPage([mobile](ModelPage* page) { page->PresentationChanged(mobile); });
+		if (!mobile)
+			Leave();
+	}
+private:
+	BWindow* fWindow;
+};
+
+class DialogFitter {
+public:
+	DialogFitter(BWindow* window)
+		:
+		fWindow(window),
+		fMobile(false),
+		fFlags(0)
+	{
+	}
+
+	void Prepare()
+	{
+		BMobileKit::PrepareWindow(fWindow, [this](bool mobile) {
+			Set(mobile);
+		});
+	}
+
+	bool IsMobile() const
+	{
+		return fMobile;
+	}
+
+	void Set(bool mobile)
+	{
+		if (mobile == fMobile)
+			return;
+		fMobile = mobile;
+		if (mobile) {
+			fFlags = fWindow->Flags();
+			fWindow->GetSizeLimits(&fLimits.left, &fLimits.right,
+				&fLimits.top, &fLimits.bottom);
+			fWindow->SetFlags(fFlags & ~(B_AUTO_UPDATE_SIZE_LIMITS
+				| B_NOT_ZOOMABLE | B_NOT_RESIZABLE | B_NOT_H_RESIZABLE
+				| B_NOT_V_RESIZABLE));
+			fWindow->SetSizeLimits(0, 32768, 0, 32768);
+			fSizer.Apply(fWindow);
+		} else {
+			fSizer.Restore();
+			fWindow->SetFlags(fFlags);
+			fWindow->SetSizeLimits(fLimits.left, fLimits.right, fLimits.top,
+				fLimits.bottom);
+		}
+	}
+
+	//! Before views are removed, and after views are added
+	void Restore()
+	{
+		fSizer.Restore();
+	}
+
+	void Update()
+	{
+		if (fMobile)
+			fSizer.Apply(fWindow);
+	}
+
+private:
+	BWindow*			fWindow;
+	bool				fMobile;
+	uint32				fFlags;
+	BRect				fLimits;
+	TouchSizer	fSizer;
+};
+
+} // namespace Settings
 
 
 // #pragma mark - end of version 5

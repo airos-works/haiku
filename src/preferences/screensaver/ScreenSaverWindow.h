@@ -17,7 +17,7 @@
 #include "PasswordWindow.h"
 #include "ScreenSaverSettings.h"
 
-#include <MobilePrefsKit.h>
+#include <MobileKit.h>
 
 
 class BMessage;
@@ -73,7 +73,7 @@ private:
 			ModulesView*		fModulesView;
 			TabView*			fTabView;
 
-			BPrivate::MobilePrefs::WindowPresentation fPresentation;
+			BMobileKit::Settings::WindowPresentation fPresentation;
 			BMobileKit::NavigationView* fMobileNavigation;
 			BMobileKit::TableView* fMobileTable;
 			BMobileKit::TableView* fMobilePageTable;

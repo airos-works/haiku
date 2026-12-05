@@ -24,7 +24,7 @@
 
 
 using namespace BMobileKit;
-using namespace BPrivate::MobilePrefs;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMsgMobileBack = 'mBak';
@@ -44,14 +44,14 @@ SettingsWindow::_SetMobileView(bool mobile)
 		return;
 
 	if (mobile) {
-		fPresentation.Enter(this, _BuildMobileView());
+		fPresentation.EnterOwned(this, _BuildMobileView());
 		_UpdateMobile();
 	} else {
 		fMobileNavigation = NULL;
 		fMobileTable = NULL;
 		fMobileSizeSlider = NULL;
 		fMobileSizeTable = NULL;
-		fPresentation.Leave(this);
+		fPresentation.Leave();
 	}
 }
 

@@ -17,7 +17,7 @@
 #include <Message.h>
 #include <TabView.h>
 
-#include <MobilePreferences.h>
+#include <MobileKit.h>
 
 class ColorsView;
 class AntialiasingSettingsView;
@@ -40,13 +40,13 @@ private:
 			void					_SetMobileView(bool mobile);
 			void					_RefreshMobile();
 			void					_BuildPage(
-										BMobilePreferences::Page* page);
-			BMobilePreferences::Page* _NewPage(const char* id);
+										BMobileKit::Settings::ListPage* page);
+			BMobileKit::Settings::ListPage* _NewPage(const char* id);
 			bool					_MobileMessage(BMessage* message);
 
 		BGroupView*					fDesktop;
-		BMobilePreferences::Navigator* fMobile;
-		BMobilePreferences::Presentation fPresentation;
+		BMobileKit::Settings::ListNavigator* fMobile;
+		BMobileKit::Settings::WindowPresentation fPresentation;
 
 		ColorsView*					fColorsView;
 		BButton*					fDefaultsButton;

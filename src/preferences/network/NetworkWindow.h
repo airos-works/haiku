@@ -17,7 +17,7 @@
 
 #include <NetworkSettings.h>
 #include <NetworkSettingsAddOn.h>
-#include <MobileSettingsView.h>
+#include <MobileKit.h>
 
 
 using namespace BNetworkKit;
@@ -52,7 +52,7 @@ private:
 	friend class NetworkRootPage;
 
 			// NetworkMobile.cpp
-			MobilePage*			_MakeMobilePage(const BMessage& key);
+			BMobileKit::Settings::ModelPage*			_MakeMobilePage(const BMessage& key);
 			bool				_MobileMessageReceived(BMessage* message);
 			void				_RefreshMobile();
 
@@ -104,8 +104,8 @@ private:
 			BButton*			fServiceOrderButton;
 			BCheckBox*			fShowReplicantCheckBox;
 
-			MobileWindowSwitch*	fMobile;
-			MobileSettingsView*	fMobileView;
+			BMobileKit::Settings::ModelWindowPresentation*	fMobile;
+			BMobileKit::Settings::ModelNavigator*	fMobileView;
 };
 
 

@@ -21,7 +21,7 @@
 
 #include "Settings.h"
 
-#include <MobilePrefsKit.h>
+#include <MobileKit.h>
 
 
 static const uint32 kMsgDefaults = 'dflt';
@@ -107,7 +107,7 @@ private:
 			Settings		fSettings;
 			bool			fSetupComplete;
 
-			BPrivate::MobilePrefs::WindowPresentation fPresentation;
+			BMobileKit::Settings::WindowPresentation fPresentation;
 			BMobileKit::NavigationView* fMobileNavigation;
 			BMobileKit::TableView* fMobileTable;
 			SizeSlider*		fMobileSizeSlider;

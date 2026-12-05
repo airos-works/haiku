@@ -38,7 +38,7 @@ All rights reserved.
 #include <InterfaceDefs.h>
 #include <LayoutBuilder.h>
 #include <Locale.h>
-#include <MobilePrefsKit.h>
+#include <MobileKit.h>
 #include <ScrollView.h>
 
 #include "NetworkSharesSettings.h"
@@ -81,8 +81,8 @@ TrackerSettingsWindow::TrackerSettingsWindow()
 		B_TITLED_WINDOW, B_NOT_MINIMIZABLE | B_NOT_RESIZABLE
 			| B_ASYNCHRONOUS_CONTROLS | B_NOT_ZOOMABLE
 			| B_AUTO_UPDATE_SIZE_LIMITS),
-	fPresentation(new MobilePrefs::WindowPresentation()),
-	fMirror(new MobilePrefs::ControlMirror()),
+	fPresentation(new BMobileKit::Settings::WindowPresentation()),
+	fMirror(new BMobileKit::Settings::ControlMirror()),
 	fMobileNavigation(NULL),
 	fMobileList(NULL),
 	fMobileDetail(NULL),

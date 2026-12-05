@@ -17,7 +17,7 @@
 #include "AutoConfigView.h"
 #include "ConfigWindow.h"
 
-#include <MobileSettingsView.h>
+#include <MobileKit.h>
 
 
 // message constants
@@ -57,7 +57,7 @@ private:
 
 			AutoConfig			fAutoConfig;
 
-			MobileDialogFitter	fFitter;
+			BMobileKit::Settings::DialogFitter	fFitter;
 };
 
 

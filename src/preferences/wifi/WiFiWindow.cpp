@@ -240,7 +240,7 @@ WiFiWindow::WiFiWindow()
 		_SetMessage(B_TRANSLATE("Could not start the Wi-Fi monitor."), true);
 	}
 
-	fMobile = new MobileWindowSwitch(this, desktop);
+	fMobile = new BMobileKit::Settings::ModelWindowPresentation(this);
 	BMobileKit::PrepareWindow(this, [this](bool mobile) {
 		SetMobileView(mobile);
 	});

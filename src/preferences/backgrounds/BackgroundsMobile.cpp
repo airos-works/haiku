@@ -36,7 +36,7 @@
 #define B_TRANSLATION_CONTEXT "Backgrounds mobile"
 
 
-using namespace BMobilePreferences;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMobileOpen = 'mbOp';		// "page", "title"
@@ -507,10 +507,10 @@ private:
 }	// namespace
 
 
-Navigator*
+ListNavigator*
 BackgroundsView::CreateMobileView()
 {
-	fMobile = new Navigator("mobile", false);
+	fMobile = new ListNavigator("mobile", false);
 	fMobile->SetRoot(_NewMobilePage("root",
 		B_TRANSLATE_SYSTEM_NAME("Backgrounds")));
 	fMobile->Hide();
@@ -535,7 +535,7 @@ BackgroundsView::_RefreshMobile()
 {
 	if (!fMobileShown || fMobile == NULL)
 		return;
-	fMobile->ForEachPage([this](Page* page) { _BuildMobilePage(page); });
+	fMobile->ForEachPage([this](ListPage* page) { _BuildMobilePage(page); });
 }
 
 
@@ -564,32 +564,32 @@ BackgroundsView::_UpdateMobilePreview()
 }
 
 
-Page*
+ListPage*
 BackgroundsView::_NewMobilePage(const char* id, const char* title)
 {
 	BString name(id);
-	Page* page;
+	ListPage* page;
 	if (name == "root") {
 		TableView* table = new TableView("table");
 		fMobilePreview = new MobilePreview(open_message("picture",
 			B_TRANSLATE("Picture")));
-		page = new Page(id, title, new RootContent(fMobilePreview,
+		page = new ListPage(id, title, new RootContent(fMobilePreview,
 			Scroll("scroll", table)), table);
 		page->AddBarView(new BMobileKit::MetalButton("apply",
 			B_TRANSLATE("Apply"), command_message(kMsgApplySettings)));
 	} else if (name == "picture") {
-		page = new Page(id, title, Scroll("scroll", new PictureGrid()));
+		page = new ListPage(id, title, Scroll("scroll", new PictureGrid()));
 	} else if (name == "color") {
-		page = new Page(id, title, Scroll("scroll",
+		page = new ListPage(id, title, Scroll("scroll",
 			new ColorPalette(new BMessage(kMobileColor))));
 	} else
-		page = new Page(id, title);
+		page = new ListPage(id, title);
 	return page;
 }
 
 
 void
-BackgroundsView::_BuildMobilePage(Page* page)
+BackgroundsView::_BuildMobilePage(ListPage* page)
 {
 	if (fCurrent == NULL)
 		return;
@@ -672,7 +672,7 @@ BackgroundsView::_BuildMobilePage(Page* page)
 	if (page->Is("where")) {
 		AddHeader(table, B_TRANSLATE("Set the background of"));
 		AddMenuChoices(table, fWorkspaceMenu, kMobileMenu, kMsgOtherFolder);
-		AddRow(table, B_TRANSLATE("Other folder" B_UTF8_ELLIPSIS), NULL,
+		AddLinkRow(table, B_TRANSLATE("Other folder" B_UTF8_ELLIPSIS), NULL,
 			new BMessage(kMobileOtherFolder), B_ROW_NO_ACCESSORY)->SetGlyph(
 				BMobileKit::B_GLYPH_FOLDER);
 		return;
@@ -689,22 +689,22 @@ BackgroundsView::_BuildMobilePage(Page* page)
 
 	BMenuItem* where = fWorkspaceMenu->FindMarked();
 	AddHeader(table, B_TRANSLATE("Background"));
-	AddRow(table, B_TRANSLATE("Applies to"),
+	AddLinkRow(table, B_TRANSLATE("Applies to"),
 		where != NULL ? where->Label() : "",
 		open_message("where", B_TRANSLATE("Applies to")));
-	AddRow(table, B_TRANSLATE("Picture"),
+	AddLinkRow(table, B_TRANSLATE("Picture"),
 		markedImage != NULL ? markedImage->Label() : "",
 		open_message("picture", B_TRANSLATE("Picture")));
 	if (hasImage) {
 		BMenuItem* placement = fPlacementMenu->FindMarked();
-		AddRow(table, B_TRANSLATE("Placement"),
+		AddLinkRow(table, B_TRANSLATE("Placement"),
 			placement != NULL ? placement->Label() : "",
 			open_message("placement", B_TRANSLATE("Placement")));
 		if (_FindPlacementMode() == BackgroundImage::kAtOffset) {
 			BString offset;
 			offset.SetToFormat("%d, %d", atoi(fXPlacementText->Text()),
 				atoi(fYPlacementText->Text()));
-			AddRow(table, B_TRANSLATE("Position"), offset, NULL);
+			AddLinkRow(table, B_TRANSLATE("Position"), offset, NULL);
 		}
 	}
 	AddSwitch(table, B_TRANSLATE("Icon label outline"),
@@ -717,7 +717,7 @@ BackgroundsView::_BuildMobilePage(Page* page)
 		rgb_color color = fPicker->ValueAsColor();
 		BString hex;
 		hex.SetToFormat("#%02X%02X%02X", color.red, color.green, color.blue);
-		TableRow* row = AddRow(table, B_TRANSLATE("Desktop colour"), hex,
+		TableRow* row = AddLinkRow(table, B_TRANSLATE("Desktop colour"), hex,
 			open_message("color", B_TRANSLATE("Desktop colour")));
 		BBitmap* swatch = SwatchBitmap(color);
 		row->SetIcon(swatch);
@@ -727,12 +727,12 @@ BackgroundsView::_BuildMobilePage(Page* page)
 	if (fApply->IsEnabled() || fRevert->IsEnabled()) {
 		AddHeader(table, B_TRANSLATE("Changes"));
 		if (fApply->IsEnabled()) {
-			AddRow(table, B_TRANSLATE("Apply"),
+			AddLinkRow(table, B_TRANSLATE("Apply"),
 				B_TRANSLATE("Set this background"),
 				command_message(kMsgApplySettings), B_ROW_NO_ACCESSORY);
 		}
 		if (fRevert->IsEnabled()) {
-			AddRow(table, B_TRANSLATE("Revert"),
+			AddLinkRow(table, B_TRANSLATE("Revert"),
 				B_TRANSLATE("Back to the background in use"),
 				command_message(kMsgRevertSettings), B_ROW_NO_ACCESSORY);
 		}
@@ -746,7 +746,7 @@ BackgroundsView::MobileMessage(BMessage* message)
 	switch (message->what) {
 		case kMobileOpen:
 		{
-			Page* page = _NewMobilePage(message->GetString("page", ""),
+			ListPage* page = _NewMobilePage(message->GetString("page", ""),
 				message->GetString("title", ""));
 			fMobile->Push(page);
 			_BuildMobilePage(page);

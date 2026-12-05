@@ -27,7 +27,7 @@
 
 
 using namespace BMobileKit;
-using namespace BPrivate::MobilePrefs;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMsgMobileBack = 'mBak';
@@ -58,7 +58,7 @@ RepositoriesWindow::_SetMobileView(bool mobile)
 		fMobileList = NULL;
 		fMobileDetail = NULL;
 		fMobileUrl = NULL;
-		fPresentation.Leave(this);
+		fPresentation.Leave();
 		if (RepoRow* row = _MobileRow()) {
 			fView->fListView->DeselectAll();
 			fView->fListView->AddToSelection(row);
@@ -113,7 +113,7 @@ RepositoriesWindow::_RebuildMobile()
 	}
 	fMobileRepo = phone ? "" : shown;
 	fMobileAdding = phone ? false : adding;
-	fPresentation.Enter(this, _BuildMobileView());
+	fPresentation.EnterOwned(this, _BuildMobileView());
 	if (phone && (!shown.IsEmpty() || adding))
 		_ShowMobileRepo(shown, adding);
 	_UpdateMobile();

@@ -15,7 +15,7 @@
 
 #include "MailSettings.h"
 
-#include <MobileSettingsView.h>
+#include <MobileKit.h>
 
 
 class BPopup;
@@ -74,7 +74,7 @@ private:
 	friend class MailRootPage;
 
 			// MailMobile.cpp
-			MobilePage*			_MakeMobilePage(const BMessage& key);
+			BMobileKit::Settings::ModelPage*			_MakeMobilePage(const BMessage& key);
 			bool				_MobileMessageReceived(BMessage* message);
 			void				_RefreshMobile();
 			void				_MobileAccountsChanged();
@@ -115,8 +115,8 @@ private:
 			BObjectList<BMailAccountSettings>	fToDeleteAccounts;
 
 			BButton*			fEditMenuButton;
-			MobileWindowSwitch*	fMobile;
-			MobileSettingsView*	fMobileView;
+			BMobileKit::Settings::ModelWindowPresentation*	fMobile;
+			BMobileKit::Settings::ModelNavigator*	fMobileView;
 };
 
 #endif	/* CONFIG_WINDOW_H */

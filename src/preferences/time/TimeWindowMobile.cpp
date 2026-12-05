@@ -4,7 +4,7 @@
  */
 
 
-//! The touch layout of Time under air/OS Mobile (see MobileSettingsPanel.h).
+//! The touch layout of Time under air/OS Mobile (see MobileKit.h).
 
 
 #include "TimeWindow.h"
@@ -19,7 +19,7 @@
 #include <LocaleRoster.h>
 #include <ListView.h>
 #include <MobileKit.h>
-#include <MobileSettingsPanel.h>
+#include <MobileKit.h>
 #include <OutlineListView.h>
 #include <RadioButton.h>
 #include <TextControl.h>
@@ -45,7 +45,7 @@
 #define B_TRANSLATION_CONTEXT "Time mobile"
 
 
-using namespace MobileSettings;
+using namespace BMobileKit::Settings;
 using BPrivate::BCalendarView;
 
 
@@ -154,7 +154,7 @@ TTimeWindow::_SetMobileView(bool mobile)
 {
 	if (mobile) {
 		if (fNavigator == NULL) {
-			fNavigator = new Navigator(B_TRANSLATE_SYSTEM_NAME("Time"),
+			fNavigator = new FormNavigator(B_TRANSLATE_SYSTEM_NAME("Time"),
 				[this]() { return _MobileRoot(); });
 			// the clock on the pages moves with the panel's own
 			fBaseView->StartWatchingAll(this);
@@ -196,7 +196,7 @@ TTimeWindow::_MobileRoot()
 		page->AddLink(B_TRANSLATE("Network time"),
 			[this]() { return _MobileNetworkPage(); },
 			[this]() {
-				const Settings& settings = fNetworkTimeView->fSettings;
+				const ::Settings& settings = fNetworkTimeView->fSettings;
 				const char* server = settings.GetServer(
 					settings.GetDefaultServer());
 				return BString(server != NULL ? server : "");
@@ -382,7 +382,7 @@ TTimeWindow::_MobileNetworkPage()
 			});
 
 		page->AddSection(B_TRANSLATE("Servers"));
-		const Settings& settings = view->fSettings;
+		const ::Settings& settings = view->fSettings;
 		const char* server;
 		for (int32 i = 0; (server = settings.GetServer(i)) != NULL; i++) {
 			page->AddCheck(server,

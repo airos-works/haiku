@@ -15,7 +15,7 @@
 
 #include <Window.h>
 
-#include <MobilePreferences.h>
+#include <MobileKit.h>
 
 #include "DisplayLayoutState.h"
 #include "ScreenMode.h"
@@ -105,15 +105,15 @@ private:
 			void				_BuildMobile();
 			void				_SetMobileView(bool mobile);
 			void				_RefreshMobile();
-			BMobilePreferences::Page* _NewPage(const char* id,
+			BMobileKit::Settings::ListPage* _NewPage(const char* id,
 									const char* title);
-			void				_BuildPage(BMobilePreferences::Page* page);
+			void				_BuildPage(BMobileKit::Settings::ListPage* page);
 			bool				_MobileMessage(BMessage* message);
 
 private:
 			BGroupView*			fDesktop;
-			BMobilePreferences::Navigator* fMobile;
-			BMobilePreferences::Presentation fPresentation;
+			BMobileKit::Settings::ListNavigator* fMobile;
+			BMobileKit::Settings::WindowPresentation fPresentation;
 
 			ScreenSettings*		fSettings;
 			bool				fIsVesa;

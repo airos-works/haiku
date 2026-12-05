@@ -11,7 +11,7 @@
 #include <String.h>
 #include <Window.h>
 
-#include <MobilePrefsKit.h>
+#include <MobileKit.h>
 
 class BButton;
 class BListView;
@@ -67,7 +67,7 @@ class ApplicationTypesWindow : public BWindow {
 		BButton*		fLaunchButton;
 		BButton*		fEditButton;
 
-		BPrivate::MobilePrefs::WindowPresentation fPresentation;
+		BMobileKit::Settings::WindowPresentation fPresentation;
 		BMobileKit::NavigationView* fMobileNavigation;
 		BMobileKit::TableView* fMobileList;
 		BMobileKit::TableView* fMobileApp;

@@ -19,7 +19,7 @@
 
 #include "MouseSettings.h"
 
-#include <MobileSettingsPanel.h>
+#include <MobileKit.h>
 
 
 class InputWindow : public BWindow
@@ -36,9 +36,9 @@ private:
 
 		// touch layout (InputWindowMobile.cpp)
 		void				_SetMobileView(bool mobile);
-		MobileSettings::FormPage* _MobileRoot();
-		MobileSettings::FormPage* _MobileDevicePage(const char* name);
-		MobileSettings::FormPage* _MobileButtonsPage(const char* name);
+		BMobileKit::Settings::FormPage* _MobileRoot();
+		BMobileKit::Settings::FormPage* _MobileDevicePage(const char* name);
+		BMobileKit::Settings::FormPage* _MobileButtonsPage(const char* name);
 		int32				_DeviceIndex(const char* name);
 		void				_ShowDevice(const char* name);
 
@@ -48,8 +48,8 @@ private:
 
 		MultipleMouseSettings 	fMultipleMouseSettings;
 
-		MobileSettings::WindowMode fMobileMode;
-		MobileSettings::Navigator* fNavigator;
+		BMobileKit::Settings::WindowPresentation fMobileMode;
+		BMobileKit::Settings::FormNavigator* fNavigator;
 		BString				fMobileTypingTest;
 };
 

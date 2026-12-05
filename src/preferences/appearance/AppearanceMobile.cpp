@@ -35,7 +35,7 @@
 #define B_TRANSLATION_CONTEXT "AppearanceMobile"
 
 
-using namespace BMobilePreferences;
+using namespace BMobileKit::Settings;
 using BMobileKit::TargetSize;
 
 
@@ -190,10 +190,10 @@ open_message(const char* page, const char* title)
 void
 AppearanceWindow::_BuildMobile()
 {
-	fMobile = new Navigator("mobile", true);
+	fMobile = new ListNavigator("mobile", true);
 	fMobile->SetRoot(_NewPage("root"));
 	fMobile->SetDefaultDetail([this]() {
-		Page* page = _NewPage("fonts");
+		ListPage* page = _NewPage("fonts");
 		_BuildPage(page);
 		return page;
 	});
@@ -204,7 +204,7 @@ AppearanceWindow::_BuildMobile()
 void
 AppearanceWindow::_SetMobileView(bool mobile)
 {
-	if (!fPresentation.Set(this, fDesktop, fMobile, mobile))
+	if (!fPresentation.Set(this, fMobile, mobile))
 		return;
 	if (mobile) {
 		fMobile->PopToRoot();
@@ -218,7 +218,7 @@ AppearanceWindow::_RefreshMobile()
 {
 	if (!fPresentation.IsMobile())
 		return;
-	fMobile->ForEachPage([this](Page* page) { _BuildPage(page); });
+	fMobile->ForEachPage([this](ListPage* page) { _BuildPage(page); });
 }
 
 
@@ -226,7 +226,7 @@ AppearanceWindow::_RefreshMobile()
 	"family:<name>:<index>", "colors", "color:<which>", "look" or
 	"antialiasing".
 */
-Page*
+ListPage*
 AppearanceWindow::_NewPage(const char* id)
 {
 	BString name(id);
@@ -273,15 +273,15 @@ AppearanceWindow::_NewPage(const char* id)
 			.Add(new ColorWell(which, title))
 			.Add(new ColorPalette(message))
 			.AddGlue();
-		return new Page(id, title, content);
+		return new ListPage(id, title, content);
 	}
 
-	return new Page(id, title);
+	return new ListPage(id, title);
 }
 
 
 void
-AppearanceWindow::_BuildPage(Page* page)
+AppearanceWindow::_BuildPage(ListPage* page)
 {
 	BString id(page->Id());
 	TableView* table = page->Table();
@@ -295,23 +295,23 @@ AppearanceWindow::_BuildPage(Page* page)
 	table->RemoveRows();
 
 	if (id == "root") {
-		AddRow(table, B_TRANSLATE("Fonts"),
+		AddLinkRow(table, B_TRANSLATE("Fonts"),
 			font_description(fFontSettings->SelectionView("plain")
 				->CurrentFont()),
 			open_message("fonts", B_TRANSLATE("Fonts")))
 			->SetGlyph(BMobileKit::B_GLYPH_BOOK);
 		BBitmap* swatch = SwatchBitmap(ui_color(B_PANEL_BACKGROUND_COLOR));
-		AddRow(table, B_TRANSLATE("Colors"), NULL,
+		AddLinkRow(table, B_TRANSLATE("Colors"), NULL,
 			open_message("colors", B_TRANSLATE("Colors")))->SetIcon(swatch);
 		delete swatch;
 		BMenuItem* decor = fLookAndFeelSettings->DecorMenu()->FindMarked();
-		AddRow(table, B_TRANSLATE("Look and feel"),
+		AddLinkRow(table, B_TRANSLATE("Look and feel"),
 			decor != NULL ? decor->Label() : NULL,
 			open_message("look", B_TRANSLATE("Look and feel")))
 			->SetGlyph(BMobileKit::B_GLYPH_PAGES);
 		BMenuItem* antialiasing
 			= fAntialiasingSettings->AntialiasingMenu()->FindMarked();
-		AddRow(table, B_TRANSLATE("Antialiasing"),
+		AddLinkRow(table, B_TRANSLATE("Antialiasing"),
 			antialiasing != NULL ? antialiasing->Label() : NULL,
 			open_message("antialiasing", B_TRANSLATE("Antialiasing")))
 			->SetGlyph(BMobileKit::B_GLYPH_GLASSES);
@@ -319,12 +319,12 @@ AppearanceWindow::_BuildPage(Page* page)
 		if (_IsRevertable() || _IsDefaultable()) {
 			AddHeader(table, B_TRANSLATE("Reset"));
 			if (_IsRevertable()) {
-				AddRow(table, B_TRANSLATE("Revert"),
+				AddLinkRow(table, B_TRANSLATE("Revert"),
 					B_TRANSLATE("Back to the settings from when this opened"),
 					new BMessage(kMsgRevert), B_ROW_NO_ACCESSORY);
 			}
 			if (_IsDefaultable()) {
-				AddRow(table, B_TRANSLATE("Defaults"), NULL,
+				AddLinkRow(table, B_TRANSLATE("Defaults"), NULL,
 					new BMessage(kMsgSetDefaults), B_ROW_NO_ACCESSORY);
 			}
 		}
@@ -336,7 +336,7 @@ AppearanceWindow::_BuildPage(Page* page)
 			FontSelectionView* view = fFontSettings->SelectionView(font.name);
 			BString page("font:");
 			page << font.name;
-			AddRow(table, B_TRANSLATE_NOCOLLECT(font.label),
+			AddLinkRow(table, B_TRANSLATE_NOCOLLECT(font.label),
 				font_description(view->CurrentFont()),
 				open_message(page, B_TRANSLATE_NOCOLLECT(font.label)));
 		}
@@ -366,7 +366,7 @@ AppearanceWindow::_BuildPage(Page* page)
 		table->AddItem(new FontSampleRow(font));
 		BString size;
 		size.SetToFormat(B_TRANSLATE("%d pt"), (int)font.Size());
-		AddRow(table, B_TRANSLATE("Size"), size,
+		AddLinkRow(table, B_TRANSLATE("Size"), size,
 			open_message(BString("size:") << name, B_TRANSLATE("Size")));
 		AddHeader(table, B_TRANSLATE("Family"));
 		font_style style;
@@ -376,7 +376,7 @@ AppearanceWindow::_BuildPage(Page* page)
 			BMenuItem* family = families->ItemAt(i);
 			BString page;
 			page.SetToFormat("family:%s:%" B_PRId32, name.String(), i);
-			TableRow* row = AddRow(table, family->Label(),
+			TableRow* row = AddLinkRow(table, family->Label(),
 				family->IsMarked() ? (const char*)style : NULL,
 				open_message(page, family->Label()));
 			if (family->IsMarked())
@@ -413,7 +413,7 @@ AppearanceWindow::_BuildPage(Page* page)
 			color_which which = fColorsView->ColorWhichAt(i);
 			BString page;
 			page.SetToFormat("color:%d", (int)which);
-			TableRow* row = AddRow(table, fColorsView->ColorLabelAt(i), NULL,
+			TableRow* row = AddLinkRow(table, fColorsView->ColorLabelAt(i), NULL,
 				open_message(page, fColorsView->ColorLabelAt(i)));
 			BBitmap* swatch = SwatchBitmap(ui_color(which));
 			row->SetIcon(swatch);
@@ -487,15 +487,15 @@ AppearanceWindow::_MobileMessage(BMessage* message)
 		case kMobileOpen:
 		{
 			// opened from the page whose table sent it
-			Page* from = NULL;
+			ListPage* from = NULL;
 			BView* source = NULL;
 			if (message->FindPointer("source", (void**)&source) == B_OK) {
-				fMobile->ForEachPage([&](Page* page) {
+				fMobile->ForEachPage([&](ListPage* page) {
 					if (page->Table() == source)
 						from = page;
 				});
 			}
-			Page* page = _NewPage(message->GetString("page", ""));
+			ListPage* page = _NewPage(message->GetString("page", ""));
 			fMobile->Push(page, from);
 			_BuildPage(page);
 			return true;

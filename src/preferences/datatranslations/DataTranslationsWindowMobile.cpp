@@ -26,7 +26,7 @@
 
 
 using namespace BMobileKit;
-using namespace BPrivate::MobilePrefs;
+using namespace BMobileKit::Settings;
 
 
 static const uint32 kMsgMobileBack = 'mBak';
@@ -49,14 +49,14 @@ DataTranslationsWindow::_SetMobileView(bool mobile)
 		if (item != NULL)
 			shown = item->ID();
 		fMobileTranslator = -1;
-		fPresentation.Enter(this, _BuildMobileView());
+		fPresentation.EnterOwned(this, _BuildMobileView());
 		if (shown >= 0)
 			_ShowMobileTranslator(shown);
 	} else {
 		int32 shown = fMobileTranslator;
 		fMobileNavigation = NULL;
 		fMobileList = NULL;
-		fPresentation.Leave(this);
+		fPresentation.Leave();
 		_ReleaseMobileTranslator();
 		// and back with the one chosen in the touch view
 		for (int32 i = 0; shown >= 0
@@ -267,7 +267,7 @@ DataTranslationsWindow::_RebuildMobile(int32 shown)
 	fMobileTranslator = phone ? -1 : shown;
 	fMobileNavigation = NULL;
 	fMobileList = NULL;
-	fPresentation.Enter(this, _BuildMobileView());
+	fPresentation.EnterOwned(this, _BuildMobileView());
 	if (previous != NULL)
 		previous->Release();
 	if (phone && shown >= 0)
