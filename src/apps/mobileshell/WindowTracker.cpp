@@ -103,10 +103,12 @@ WindowTracker::Update()
 
 		// Same test as the Deskbar's window menu, less our own windows and
 		// those of programs that run in the background (the Deskbar's own).
+		const SavedWindow* saved = fState.FindWindow(info->server_token, info->team);
 		bool wanted = info->team != fSelf
 			&& info->show_hide_level <= 0
 			&& !fState.IsHidden(info->server_token)
-			&& !_IsBackground(info->team)
+			&& (!_IsBackground(info->team)
+				|| (saved != NULL && saved->managed))
 			&& (info->feel == B_NORMAL_WINDOW_FEEL
 				|| ((info->feel == B_FLOATING_ALL_WINDOW_FEEL
 					|| info->feel == B_MODAL_APP_WINDOW_FEEL

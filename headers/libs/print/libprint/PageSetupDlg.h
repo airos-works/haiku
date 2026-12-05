@@ -21,13 +21,14 @@ class MarginView;
 class PageSetupView : public BView {
 public:
 	PageSetupView(JobData *job_data, PrinterData *printer_data,
-		const PrinterCap *printer_cap);
+		const PrinterCap *printer_cap, bool touch = false);
 	~PageSetupView();
 	virtual void AttachedToWindow();
 	bool UpdateJobData();
 	void MessageReceived(BMessage *msg);
 
 private:
+	bool fTouch;
 	void AddOrientationItem(const char *name, JobData::Orientation orientation);
 	JobData::Orientation GetOrientation();
 	PaperCap *GetPaperCap();

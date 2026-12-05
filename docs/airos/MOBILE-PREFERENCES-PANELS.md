@@ -74,12 +74,19 @@ open the Tracker preference. Try `screenmode 720 1280` (phone) and
 desktop window has to come back as it was, with the item chosen on the touch
 side selected.
 
+## Print and page setup
+
+Under MobileShell, print and page setup place the printer selector, paper
+settings and page range in a scrollable column. The dialog buttons stay in
+view. The Preview driver and drivers using the shared print library use
+this layout for their own paper and job settings. The panels return the
+same printer settings to the calling application as on the desktop.
+
 ## Not done
 
 - Windows these panels open from other teams or from the desktop code keep
-  their desktop look: the print server's "make default?" alert and the
-  page setup panel of Print test page; pkgman's error alert in Repositories;
-  FileTypes' New file type, attribute and application type editors; the
+  their desktop layout, including
+  FileTypes' New file type, attribute and application type editors and the
   Remove uninstalled progress window.
 - Settings views made by add-ons (translators, screensavers) keep their own
   desktop-sized controls; they are shown in a scrolling page.

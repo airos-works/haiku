@@ -39,6 +39,7 @@
 #include "JobData.h"
 #include "MarginView.h"
 #include "PageSetupDlg.h"
+#include "TouchPrintPanel.h"
 #include "PrinterData.h"
 #include "PrinterCap.h"
 #include "PrintUtils.h"
@@ -55,8 +56,9 @@ enum MSGS {
 };
 
 PageSetupView::PageSetupView(JobData *job_data, PrinterData *printer_data,
-	const PrinterCap *printer_cap)
+	const PrinterCap *printer_cap, bool touch)
 	: BView("pageSetupView", B_WILL_DRAW)
+	, fTouch(touch)
 	, fJobData(job_data)
 	, fPrinterData(printer_data)
 	, fPrinterCap(printer_cap)
@@ -189,6 +191,18 @@ PageSetupView::AttachedToWindow()
 	BButton* ok = new BButton("ok", "OK", new BMessage(kMsgOK));
 
 	ok->MakeDefault(true);
+
+	if (fTouch) {
+		TouchPrintPanel* panel = new TouchPrintPanel(Window()->Title(), cancel, ok);
+		panel->AddSetting(paperSize);
+		panel->AddSetting(orientation);
+		panel->AddSetting(resolution);
+		panel->AddSetting(fScaling);
+		panel->AddSetting(fMarginView);
+		SetLayout(new BGroupLayout(B_VERTICAL));
+		AddChild(panel);
+		return;
+	}
 
 	BGridView* settings = new BGridView();
 	BGridLayout* settingsLayout = settings->GridLayout();
@@ -355,7 +369,7 @@ PageSetupDlg::PageSetupDlg(JobData *job_data, PrinterData *printer_data, const P
 	AddShortcut('W',B_COMMAND_KEY,new BMessage(B_QUIT_REQUESTED));
 
 	fPageSetupView = new PageSetupView(job_data, printer_data,
-		printer_cap);
+		printer_cap, PrepareTouchPrintPanel(this));
 
 	SetLayout(new BGroupLayout(B_HORIZONTAL));
 	AddChild(BGroupLayoutBuilder(B_HORIZONTAL, 0)

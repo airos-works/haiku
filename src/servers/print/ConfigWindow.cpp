@@ -8,6 +8,7 @@
 
 
 #include "ConfigWindow.h"
+#include "TouchPrintPanel.h"
 
 #include <limits.h>
 #include <math.h>
@@ -150,8 +151,7 @@ ConfigWindow::ConfigWindow(config_setup_kind kind, Printer* defaultPrinter,
 	if (kind == kJobSetup)
 		SetTitle(B_TRANSLATE("Print setup"));
 
-	BView* panel = new BBox(Bounds(), "temporary", B_FOLLOW_ALL, B_WILL_DRAW);
-	AddChild(panel);
+	fTouch = PrepareTouchPrintPanel(this);
 
 	// print selection pop up menu
 	BPopUpMenu* menu = new BPopUpMenu(B_TRANSLATE("Select a printer"));
@@ -160,76 +160,82 @@ ConfigWindow::ConfigWindow(config_setup_kind kind, Printer* defaultPrinter,
 	fPrinters = new BMenuField(B_TRANSLATE("Printer:"), menu);
 
 	// page format button
-	fPageSetup = AddPictureButton(panel, "Paper setup",
-		"PAGE_SETUP", MSG_PAGE_SETUP);
+	fPageSetup = fTouch
+		? new BButton("paper", B_TRANSLATE("Paper setup"), new BMessage(MSG_PAGE_SETUP))
+		: AddPictureButton("Paper setup", "PAGE_SETUP", MSG_PAGE_SETUP);
 
-	// add description to button
-	BStringView *pageFormatTitle = new BStringView("paperSetupTitle",
-		B_TRANSLATE("Paper setup:"));
 	fPageFormatText = new BStringView("pageSetupText", "");
 
 	// page selection button
 	fJobSetup = NULL;
-	BStringView* jobSetupTitle = NULL;
 	if (kind == kJobSetup) {
-		fJobSetup = AddPictureButton(panel, "Job setup",
-			"JOB_SETUP", MSG_JOB_SETUP);
+		fJobSetup = fTouch
+			? new BButton("job", B_TRANSLATE("Print job setup"), new BMessage(MSG_JOB_SETUP))
+			: AddPictureButton("Job setup", "JOB_SETUP", MSG_JOB_SETUP);
 		// add description to button
-		jobSetupTitle = new BStringView("jobSetupTitle",
-			B_TRANSLATE("Print job setup:"));
 		fJobSetupText = new BStringView("jobSetupText", "");
 	}
-
-	// separator line
-	BBox* separator = new BBox("separator");
-	separator->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 1));
 
 	// Cancel & OK button
 	BButton* cancel = new BButton("Cancel", B_TRANSLATE("Cancel"),
 		new BMessage(B_QUIT_REQUESTED));
 	fOk = new BButton("OK", B_TRANSLATE("OK"), new BMessage(MSG_OK));
 
-	RemoveChild(panel);
-
 	SetLayout(new BGroupLayout(B_VERTICAL));
-	BGroupLayoutBuilder builder(B_VERTICAL);
+	if (fTouch) {
+		TouchPrintPanel* panel = new TouchPrintPanel(Title(), cancel, fOk);
+		panel->AddSetting(fPrinters);
+		panel->AddSetting(fPageSetup);
+		panel->AddSetting(fPageFormatText);
+		if (fJobSetup != NULL) {
+			panel->AddSetting(fJobSetup);
+			panel->AddSetting(fJobSetupText);
+		}
+		AddChild(panel);
+	} else {
+		BBox* separator = new BBox("separator");
+		separator->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 1));
+		BGroupLayoutBuilder builder(B_VERTICAL);
 
-	builder
-		.Add(fPrinters)
-		.Add(BGroupLayoutBuilder(B_HORIZONTAL, 10)
-				.Add(fPageSetup)
-				.Add(BGroupLayoutBuilder(B_VERTICAL, 0)
-						.Add(LeftAlign(pageFormatTitle))
-						.Add(LeftAlign(fPageFormatText))
-						.SetInsets(0, 0, 0, 0)
-				)
-				.AddGlue()
-		);
-
-	if (fJobSetup != NULL) {
 		builder
+			.Add(fPrinters)
 			.Add(BGroupLayoutBuilder(B_HORIZONTAL, 10)
-					.Add(fJobSetup)
+					.Add(fPageSetup)
 					.Add(BGroupLayoutBuilder(B_VERTICAL, 0)
-							.Add(LeftAlign(jobSetupTitle))
-							.Add(LeftAlign(fJobSetupText))
+							.Add(LeftAlign(new BStringView("paperSetupTitle",
+								B_TRANSLATE("Paper setup:"))))
+							.Add(LeftAlign(fPageFormatText))
 							.SetInsets(0, 0, 0, 0)
 					)
 					.AddGlue()
 			);
-	}
 
-	builder
-		.AddGlue()
-		.Add(separator)
-		.Add(BGroupLayoutBuilder(B_HORIZONTAL)
+		if (fJobSetup != NULL) {
+			builder
+				.Add(BGroupLayoutBuilder(B_HORIZONTAL, 10)
+						.Add(fJobSetup)
+						.Add(BGroupLayoutBuilder(B_VERTICAL, 0)
+								.Add(LeftAlign(new BStringView("jobSetupTitle",
+									B_TRANSLATE("Print job setup:"))))
+								.Add(LeftAlign(fJobSetupText))
+								.SetInsets(0, 0, 0, 0)
+						)
+						.AddGlue()
+				);
+		}
+
+		builder
 			.AddGlue()
-			.Add(cancel)
-			.Add(fOk)
-		)
-		.SetInsets(5, 5, 5, 5);
+			.Add(separator)
+			.Add(BGroupLayoutBuilder(B_HORIZONTAL)
+				.AddGlue()
+				.Add(cancel)
+				.Add(fOk)
+			)
+			.SetInsets(5, 5, 5, 5);
 
-	AddChild(builder);
+		AddChild(builder);
+	}
 
 	AddShortcut('a', 0, new BMessage(B_ABOUT_REQUESTED));
 
@@ -320,6 +326,8 @@ ConfigWindow::AboutRequested()
 void
 ConfigWindow::FrameMoved(BPoint p)
 {
+	if (fTouch)
+		return;
 	BRect frame = GetWindowFrame();
 	frame.OffsetTo(p);
 	SetWindowFrame(frame);
@@ -349,7 +357,7 @@ ConfigWindow::SetWindowFrame(BRect r)
 
 
 BButton*
-ConfigWindow::AddPictureButton(BView* panel, const char* name,
+ConfigWindow::AddPictureButton(const char* name,
 	const char* picture, uint32 what)
 {
 	BResources *res = BApplication::AppResources();

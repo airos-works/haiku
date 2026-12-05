@@ -10,6 +10,7 @@
  */
 
 #include "JobSetupWindow.h"
+#include "TouchPrintPanel.h"
 #include "PrinterDriver.h"
 
 
@@ -37,10 +38,10 @@ JobSetupWindow::JobSetupWindow(BMessage *msg, const char * printerName)
 	if (printerName)
 		SetTitle(BString(printerName).Append(" Job Setup").String());
 
-	int32 firstPage;
+	int32 firstPage = 1;
 	fSetupMsg->FindInt32("first_page", &firstPage);
 
-	int32 lastPage;
+	int32 lastPage = INT32_MAX;
 	fSetupMsg->FindInt32("last_page", &lastPage);
 	bool allPages = firstPage == 1 && lastPage == INT32_MAX;
 
@@ -78,14 +79,24 @@ JobSetupWindow::JobSetupWindow(BMessage *msg, const char * printerName)
 		fFrom->TextView()->DisallowChar(i);
 	}
 
-	BBox *separator = new BBox("separator");
-	separator->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 1));
-
 	BButton *cancel = new BButton("cancel", "Cancel", new BMessage(CANCEL_MSG));
 
 	BButton *ok = new BButton("ok", "OK", new BMessage(OK_MSG));
 	ok->MakeDefault(true);
 
+	if (PrepareTouchPrintPanel(this)) {
+		TouchPrintPanel* panel = new TouchPrintPanel(Title(), cancel, ok);
+		panel->AddSetting(fAll);
+		panel->AddSetting(fRange);
+		panel->AddSetting(fFrom);
+		panel->AddSetting(fTo);
+		SetLayout(new BGroupLayout(B_VERTICAL));
+		AddChild(panel);
+		return;
+	}
+
+	BBox* separator = new BBox("separator");
+	separator->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 1));
 	BGridView* settings = new BGridView();
 	BGridLayout* settingsLayout = settings->GridLayout();
 	settingsLayout->AddItem(fFrom->CreateLabelLayoutItem(), 0, 0);

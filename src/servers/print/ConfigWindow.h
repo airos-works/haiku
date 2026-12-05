@@ -47,7 +47,7 @@ public:
 	static	void	SetWindowFrame(BRect frame);
 
 private:
-			BButton* AddPictureButton(BView* panel, const char* name,
+			BButton* AddPictureButton(const char* name,
 								const char* picture, uint32 what);
 			void	PrinterForMimeType();
 			void	SetupPrintersMenu(BMenu* menu);
@@ -57,6 +57,7 @@ private:
 			void	Setup(config_setup_kind);
 
 			config_setup_kind fKind;
+			bool			fTouch = false;
 			Printer*		fDefaultPrinter;
 			BMessage*		fSettings;
 			AutoReply*		fSender;

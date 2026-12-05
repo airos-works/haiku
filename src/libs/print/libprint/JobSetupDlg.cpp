@@ -39,6 +39,7 @@
 
 #include "HalftoneView.h"
 #include "JobSetupDlg.h"
+#include "TouchPrintPanel.h"
 #include "JobData.h"
 #include "JSDSlider.h"
 #include "PagesView.h"
@@ -135,9 +136,10 @@ enum {
 
 
 JobSetupView::JobSetupView(JobData* jobData, PrinterData* printerData,
-	const PrinterCap *printerCap)
+	const PrinterCap *printerCap, bool touch)
 	:
 	BView("jobSetup", B_WILL_DRAW),
+	fTouch(touch),
 	fCopies(NULL),
 	fFromPage(NULL),
 	fToPage(NULL),
@@ -326,10 +328,6 @@ JobSetupView::AttachedToWindow()
 	if (fJobData->GetShowPreview())
 		fPreview->SetValue(B_CONTROL_ON);
 
-	// separator line
-	BBox *separator = new BBox("separator");
-	separator->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 1));
-
 	// buttons
 	BButton* cancel = new BButton("cancel", "Cancel",
 		new BMessage(kMsgCancel));
@@ -414,6 +412,24 @@ JobSetupView::AttachedToWindow()
 	pageSelectionBox->AddChild(pageSelectionGroup);
 
 	SetLayout(new BGroupLayout(B_VERTICAL));
+	if (fTouch) {
+		TouchPrintPanel* panel = new TouchPrintPanel(Window()->Title(), cancel, ok);
+		panel->AddSetting(pageRangeBox);
+		panel->AddSetting(pageSelectionBox);
+		panel->AddSetting(settings);
+		panel->AddSetting(fCollate);
+		panel->AddSetting(fReverse);
+		panel->AddSetting(fPages);
+		panel->AddSetting(qualityBox);
+		panel->AddSetting(fPreview);
+		AddChild(panel);
+		UpdateHalftonePreview();
+		UpdateButtonEnabledState();
+		return;
+	}
+
+	BBox* separator = new BBox("separator");
+	separator->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 1));
 	AddChild(BGroupLayoutBuilder(B_VERTICAL, 0)
 		.AddGroup(B_HORIZONTAL, 10, 1.0f)
 			.AddGroup(B_VERTICAL, 10, 1.0f)
@@ -1022,7 +1038,8 @@ JobSetupDlg::JobSetupDlg(JobData* jobData, PrinterData* printerData,
 	SetResult(B_ERROR);
 	AddShortcut('W', B_COMMAND_KEY, new BMessage(B_QUIT_REQUESTED));
 
-	fJobSetup = new JobSetupView(jobData, printerData, printerCap);
+	fJobSetup = new JobSetupView(jobData, printerData, printerCap,
+		PrepareTouchPrintPanel(this));
 	SetLayout(new BGroupLayout(B_VERTICAL));
 	AddChild(BGroupLayoutBuilder(B_VERTICAL, 0)
 		.Add(fJobSetup)

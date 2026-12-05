@@ -13,6 +13,7 @@
 #include "MarginView.h"
 #include "PrinterDriver.h"
 #include "PageSetupWindow.h"
+#include "TouchPrintPanel.h"
 #include "PrintUtils.h"
 
 #include <stdlib.h>
@@ -195,14 +196,24 @@ PageSetupWindow::PageSetupWindow(BMessage *msg, const char *printerName)
 
 	fScaleControl->TextView()->SetMaxBytes(3);
 
-	BBox *separator = new BBox("separator");
-	separator->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 1));
-
 	BButton *cancel = new BButton("cancel", "Cancel", new BMessage(CANCEL_MSG));
 
 	BButton *ok = new BButton("ok", "OK", new BMessage(OK_MSG));
 	ok->MakeDefault(true);
 
+	if (PrepareTouchPrintPanel(this)) {
+		TouchPrintPanel* panel = new TouchPrintPanel(Title(), cancel, ok);
+		panel->AddSetting(fPageSizeMenu);
+		panel->AddSetting(fOrientationMenu);
+		panel->AddSetting(fScaleControl);
+		panel->AddSetting(fMarginView);
+		SetLayout(new BGroupLayout(B_VERTICAL));
+		AddChild(panel);
+		return;
+	}
+
+	BBox* separator = new BBox("separator");
+	separator->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 1));
 	BGridView* settings = new BGridView();
 	BGridLayout* settingsLayout = settings->GridLayout();
 	settingsLayout->AddItem(fPageSizeMenu->CreateLabelLayoutItem(), 0, 0);

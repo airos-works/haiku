@@ -104,7 +104,7 @@ typedef Range<double, DoubleRangeCap> DoubleRange;
 class JobSetupView : public BView {
 public:
 					JobSetupView(JobData* jobData, PrinterData* printerData,
-						const PrinterCap* printerCap);
+						const PrinterCap* printerCap, bool touch = false);
 	virtual	void	AttachedToWindow();
 	virtual void	MessageReceived(BMessage* message);
 			bool	UpdateJobData();
@@ -149,7 +149,8 @@ private:
 			JobData::PaperSource	PaperSource();
 
 
-	BTextControl*		fCopies;
+	bool				fTouch;
+			BTextControl*		fCopies;
 	BTextControl*		fFromPage;
 	BTextControl*		fToPage;
 	JobData*			fJobData;

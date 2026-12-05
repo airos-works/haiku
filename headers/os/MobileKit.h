@@ -198,10 +198,10 @@ template<class View> inline void AttachChoices(View* view, accessible_role role)
 
 // In a primary window constructor, after building the desktop layout and
 // before Show(). The shell records that frame before the first mobile draw.
-// The system file panel supplies its own tablet UI regardless of its host.
+// System file and print panels supply their own touch UI regardless of host.
 template<class ChangeView>
 inline void
-PrepareWindow(BWindow* window, ChangeView change, bool filePanel = false)
+PrepareWindow(BWindow* window, ChangeView change, bool systemPanel = false)
 {
 	if (window->IsLocked()) {
 		bool known = false;
@@ -224,8 +224,8 @@ PrepareWindow(BWindow* window, ChangeView change, bool filePanel = false)
 	if (!shell.IsValid())
 		return;
 	BMessage request('mVpr'), reply;
-	if (filePanel)
-		request.AddBool("file panel", true);
+	if (systemPanel)
+		request.AddBool("file panel", true); // system panel flag on the wire
 	request.AddMessenger("window", BMessenger(window));
 	request.AddRect("frame", window->Frame());
 	request.AddInt32("look", window->Look());

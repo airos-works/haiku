@@ -27,6 +27,7 @@ StaticLibrary libprint.a :
 	PrintUtils.cpp
 	SpoolMetaData.cpp
 	StatusWindow.cpp
+	TouchPrintPanel.cpp
 	Transport.cpp
 	UIDriver.cpp
 	ValidRect.cpp
