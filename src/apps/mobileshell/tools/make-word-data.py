@@ -49,7 +49,9 @@ out.write("""/*
 
 struct SwipeWord {
 	const char*	word;
+	const char* Keys() const { return keys != nullptr ? keys : word; }
 	uint16_t	weight;		// 100 times the natural log of its count
+	const char* keys = nullptr;
 };
 
 static const SwipeWord kSwipeWords[] = {

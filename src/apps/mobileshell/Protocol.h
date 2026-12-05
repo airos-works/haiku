@@ -83,13 +83,18 @@ enum {
 };
 
 
-struct mobile_key {
+template<size_t Bytes>
+struct mobile_key_record {
 	int32	key;		// key code, 0 when the character has none
 	uint32	modifiers;	// held for this key only
-	char	bytes[8];	// UTF-8, NUL-terminated
+	char	bytes[Bytes];	// UTF-8, NUL-terminated
 	char	raw;		// the character without the modifiers: 'c' for
 						// Control-C, whose byte is 3
 };
+
+
+typedef mobile_key_record<8> mobile_key;
+typedef mobile_key_record<64> mobile_text_key;
 
 
 // what a finger does in the area

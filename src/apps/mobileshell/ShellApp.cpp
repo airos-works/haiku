@@ -415,6 +415,12 @@ ShellApp::MessageReceived(BMessage* message)
 			_UpdateHoldArea();
 			break;
 
+		case B_KEY_MAP_LOADED:
+			if (fKeyboard != NULL && fKeyboard->Lock()) {
+				fKeyboardView->ReloadKeymap();
+				fKeyboard->Unlock();
+			}
+			break;
 		case kMsgScreenChanged:
 			// The drawer and the switcher dim a picture of the screen as it
 			// was, and the edit menu points at a selection that moved.

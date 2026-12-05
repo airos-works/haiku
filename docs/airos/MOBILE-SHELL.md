@@ -41,7 +41,7 @@ does not list itself among the running applications.
 | Task switcher | `TaskSwitcher.cpp` | A card for every open window, with a picture of it: tap to switch, ✕ to close. Desktop-only windows have a labeled card and can be closed. Swipe horizontally for more cards. |
 | Windows | `WindowTracker.cpp` | Each supported application window loses its border and fills the screen between the panels (above the keyboard while it is up). Windows that cannot be that size keep theirs, centred, with a line around them. |
 | Edit menu | `EditMenu.cpp` | Cut, Copy, Paste, Select all, the application's own items for the field and … over a selection a long press made (see below). The buttons type the shortcuts (Alt-X, -C, -V, -A) through the keyboard add-on, so they work in any application; … clicks the secondary button where the finger was held, for the application's own menu. A finger coming down elsewhere puts it away. |
-| Keyboard | `Keyboard.cpp`, `EmojiPanel.cpp`, `SwipeDecoder.cpp` | Comes up when a text field gets the focus and goes when it loses it. The globe key opens a menu of layouts: English; Terminal, with a row of Esc, Tab, Ctrl, Alt, Home, End and arrows; Corners, with symbols in the corners of the letter keys, typed by flicking a key towards one. Emoji in place of the letters. Swiping across the letters types a word. The field in front chooses the keys (see below). |
+| Keyboard | `Keyboard.cpp`, `EmojiPanel.cpp`, `SwipeDecoder.cpp` | Comes up when a text field gets the focus and goes when it loses it. The globe key opens a menu of layouts: the system keymap; Terminal, with a row of Esc, Tab, Ctrl, Alt, Home, End and arrows; Corners, with symbols in the corners of the letter keys, typed by flicking a key towards one. Emoji in place of the letters. Swiping across the letters types a word. The field in front chooses the keys (see below). |
 
 ### Using the launcher
 
@@ -49,7 +49,9 @@ Open **Mobile** in the dock to choose what happens when tablet mode starts, chan
 
 Hold an icon and release to organize it. Drag a held shortcut to the side of another tile to reorder it, or onto its center to group the two apps. Drop it onto a folder to add it. The menu also moves shortcuts between Home, folders and the dock, removes shortcuts, and renames folders. Swipe horizontally between home pages when the grid fills up. The shell stores the arrangement in the user's Mobile_layout settings file.
 
-The keyboard offers completions while typing English words. Tap a suggestion to finish the word, double-tap Shift for caps lock, hold Backspace to repeat, or slide a finger along Space to move the cursor. Secure Mobile Kit fields suppress predictions.
+The keyboard follows the current system keymap. The English, French, German, Italian and Spanish dictionaries supply swipe matches and tapped suggestions. Space accepts a spelling correction. Backspace immediately after a correction restores the original word. Hold a letter and slide to an accented variant. The emoji panel includes skin tones, flags and families.
+
+Tap Mic to dictate through the default audio input, then Stop to finish. Recognition runs locally with an installed Neural Kit speech model for the keyboard language. Changing fields cancels that recording. Secure fields hide Mic. Tap a suggestion to finish the word, double-tap Shift for caps lock, hold Backspace to repeat, or slide a finger along Space to move the cursor. Secure Mobile Kit fields suppress predictions.
 
 Sizes follow the system's font size, so the shell scales with the rest of
 the system (`Theme.h`), and the layout follows the screen: more columns and
@@ -196,13 +198,7 @@ where the previous touch had ended.
 - The keyboard follows text fields of native applications. Terminal does not
   announce its text view and is known by name; web pages in a browser do not
   announce theirs at all: use the keyboard button.
-- English only: the keyboard layouts, the 10,000 words swipe typing knows, and
-  the shell's own labels.
-- The keyboard's emoji are single characters: a key carries 8 bytes, so
-  sequences (skin tones, flags, families) are left out, though the system
-  draws them ([COLOR-EMOJI.md](COLOR-EMOJI.md)).
-- No dictation: the microphone key is waiting for the Neural Kit's speech
-  recognition ([NEURAL-KIT.md](NEURAL-KIT.md)).
+- Shell labels and the Terminal and Corners key layouts use English.
 - Only applications from the applications and preferences directories are
   listed, including the non-packaged `apps` and `preferences` folders of
   `/boot/system/non-packaged` and `~/config/non-packaged` (a panel copied to
@@ -225,11 +221,11 @@ Renku OS: the home screen, panels, drawers, task switcher, keyboard and swipe
 decoder are its code, changed here to share a desktop with Tracker and the
 Deskbar, to give it back, and to fit a tablet's screen.
 
-- Swipe typing's words: the Google Books Ngram Corpus's most frequent English
+- Swipe typing's words: the Google Books Ngram Corpus's most frequent English, French, German, Italian and Spanish
   words, as cleaned in
   [orgtre/google-books-ngram-frequency](https://github.com/orgtre/google-books-ngram-frequency),
   [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)
-  (`tools/make-word-data.py` makes `WordData.h` from it).
+  (`tools/make-word-data.py` and `tools/make-latin-word-data.py` generate the dictionaries).
 - The swipe trail's widths and timings are the defaults of AOSP's LatinIME
   (Apache 2.0).
 - The Corners layout follows the idea of

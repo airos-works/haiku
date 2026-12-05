@@ -7,6 +7,7 @@
 
 #include "Keyboard.h"
 
+#include "Dictation.h"
 #include "EmojiData.h"
 #include "Glyphs.h"
 #include "Theme.h"
@@ -15,6 +16,9 @@
 #include <MobileKit.h>
 #include <Bitmap.h>
 #include <Region.h>
+#include <UnicodeChar.h>
+#include <LocaleRoster.h>
+#include <StringList.h>
 #include <MessageRunner.h>
 #include <String.h>
 #include <InterfaceDefs.h>
@@ -45,7 +49,7 @@ static const struct {
 	bool		extras;		// the row of terminal keys
 	bool		corners;	// symbols in the keys' corners
 } kLayouts[] = {
-	{ "English", "US letters", false, false },
+	{ "System", "Current keymap", false, false },
 	{ "Terminal", "US letters, Ctrl, Tab and arrows", true, false },
 	{ "Corners", "Flick a key to its corner symbols", false, true }
 };
@@ -130,12 +134,99 @@ key_code(char c)
 		{ "1234567890", 0x12 }, { "qwertyuiop", 0x27 }, { "asdfghjkl", 0x3c },
 		{ "zxcvbnm", 0x4c }
 	};
-	c = tolower(c);
+	c = tolower((unsigned char)c);
 	for (const auto& row : kRows) {
 		if (const char* at = strchr(row.keys, c))
 			return row.first + (at - row.keys);
 	}
 	return c == ' ' ? 0x5e : 0;
+}
+
+
+static bool
+is_letter(const char* text)
+{
+	return text[0] != 0 && BUnicodeChar::IsAlpha(BUnicodeChar::FromUTF8(text));
+}
+
+
+static BString
+case_like(BString word, const BString& typed, bool capsLock)
+{
+	if (!capsLock && !BUnicodeChar::IsUpper(BUnicodeChar::FromUTF8(typed.String())))
+		return word;
+	BString changed;
+	const char* at = word.String();
+	while (*at != 0) {
+		uint32 code = BUnicodeChar::FromUTF8(&at);
+		char bytes[8] = {};
+		char* end = bytes;
+		BUnicodeChar::ToUTF8(BUnicodeChar::ToUpper(code), &end);
+		changed << bytes;
+		if (!capsLock) {
+			changed << at;
+			break;
+		}
+	}
+	return changed;
+}
+
+
+void
+KeyboardView::ReloadKeymap()
+{
+	key_map* map = NULL;
+	char* buffer = NULL;
+	get_key_map(&map, &buffer);
+	if (map != NULL && buffer != NULL) {
+		for (int i = 0; i < 128; i++) {
+			const char* normal = buffer + map->normal_map[i];
+			const char* shifted = buffer + map->shift_map[i];
+			fNormal[i].SetTo(normal + 1, (uint8)*normal);
+			fShifted[i].SetTo(shifted + 1, (uint8)*shifted);
+		}
+	}
+	free(map);
+	free(buffer);
+	fMapName = "System";
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK) {
+		path.Append("Key_map");
+		BNode node(path.Path());
+		BString name;
+		if (node.ReadAttrString("keymap:name", &name) == B_OK && !name.IsEmpty())
+			fMapName = name;
+	}
+	static const struct { const char* name; const char* code; } languages[] = {
+		{ "French", "fr" }, { "Belgian", "fr" }, { "German", "de" },
+		{ "Italian", "it" }, { "Spanish", "es" }, { "Latin-American", "es" },
+		{ "US", "en" }, { "British", "en" }, { "United", "en" }
+	};
+	BMessage preferred;
+	BLocaleRoster::Default()->GetPreferredLanguages(&preferred);
+	fLanguage = preferred.GetString("language", "en");
+	fLanguage.Truncate(2);
+	for (const auto& language : languages) {
+		if (fMapName.IFindFirst(language.name) >= 0) {
+			fLanguage = language.code;
+			break;
+		}
+	}
+	fDecoder.SetLanguage(fLayout == 0 ? fLanguage.String() : "en");
+	_EndWord();
+	_Layout();
+}
+
+
+BString
+KeyboardView::_Character(const Key& key) const
+{
+	if (fShift && key.code > 0 && key.special == kCharacter && !fShifted[key.code].IsEmpty())
+		return fShifted[key.code];
+	BString value(key.label);
+	if (fShift && key.special == kCharacter)
+		value.ToUpper();
+	return value;
 }
 
 
@@ -174,12 +265,14 @@ KeyboardView::KeyboardView(BRect frame)
 	// Draw() paints the background with the keys: app_server filling it
 	// first would show as a flash under the trail on every frame.
 	SetViewColor(B_TRANSPARENT_COLOR);
-	_Layout();
+	ReloadKeymap();
 }
 
 
 KeyboardView::~KeyboardView()
 {
+	_CancelDictation();
+	delete fAccentRunner;
 	delete fDeleteRunner;
 	delete fTrailRunner;
 	delete fBuffer;
@@ -215,7 +308,14 @@ KeyboardView::_Render(BView* view, BRect updateRect)
 {
 	view->SetHighColor(Theme::kPanel);
 	view->FillRect(updateRect);
-	if (fSuggestions.empty() && !fAccessories.empty())
+	if (!fVoiceStatus.IsEmpty()) {
+		BFont font(be_plain_font);
+		font.SetSize(F(18));
+		view->SetFont(&font);
+		view->SetHighColor(Theme::kText);
+		view->SetLowColor(Theme::kPanel);
+		view->DrawString(fVoiceStatus.String(), BPoint(kGap * 2, Theme::SuggestionHeight() * .7f));
+	} else if (fSuggestions.empty() && !fAccessories.empty())
 		_DrawAccessories(view);
 	else
 		_DrawSuggestions(view);
@@ -269,11 +369,13 @@ KeyboardView::_Render(BView* view, BRect updateRect)
 				break;
 		}
 
-		char label[16];
-		strlcpy(label, key.special == kReturn ? fReturnLabel.String()
-			: key.label, sizeof(label));
-		if (key.special == kCharacter && fShift)
-			label[0] = toupper(label[0]);
+		BString label(key.label);
+		if (key.special == kReturn)
+			label = fReturnLabel;
+		else if (key.special == kCharacter)
+			label = _Character(key);
+		else if (key.special == kDictate && fDictation.IsValid())
+			label = "Stop";
 		// characters, arrows and emoji are drawn large, names small
 		bool large = key.special == kCharacter || key.special == kCategory
 			|| (key.special == kNamed && (uint8)label[0] >= 0x80);
@@ -282,8 +384,9 @@ KeyboardView::_Render(BView* view, BRect updateRect)
 		font.GetHeight(&height);
 		view->SetHighColor(key.special == kSpace ? Theme::kTextDim : Theme::kText);
 		view->SetLowColor(fill);
-		view->DrawString(label, BPoint(key.frame.left
-				+ floorf((key.frame.Width() - font.StringWidth(label)) / 2),
+		view->TruncateString(&label, B_TRUNCATE_END, key.frame.Width() - S(4));
+		view->DrawString(label.String(), BPoint(key.frame.left
+				+ floorf((key.frame.Width() - font.StringWidth(label.String())) / 2),
 			key.frame.top + floorf((key.frame.Height() + height.ascent
 				- height.descent) / 2)));
 
@@ -311,6 +414,7 @@ KeyboardView::_Render(BView* view, BRect updateRect)
 	}
 
 	_DrawTrail(view);
+	_DrawAccents(view);
 	if (fMenu)
 		_DrawMenu(view);
 }
@@ -323,9 +427,72 @@ KeyboardView::FrameResized(float width, float height)
 }
 
 
+static const char*
+accent_choices(const char* letter)
+{
+	static const struct { char base; const char* variants; } letters[] = {
+		{'a', "áàâäãåæāą"}, {'c', "çćč"}, {'d', "ďð"}, {'e', "éèêëēęě"},
+		{'g', "ğģ"}, {'i', "íìîïīį"}, {'l', "łľ"}, {'n', "ñńň"},
+		{'o', "óòôöõøœō"}, {'r', "řŕ"}, {'s', "ßśšş"}, {'t', "ťţþ"},
+		{'u', "úùûüūů"}, {'y', "ýÿ"}, {'z', "žźż"}
+	};
+	for (const auto& entry : letters) {
+		if (letter[0] == entry.base && letter[1] == 0)
+			return entry.variants;
+	}
+	return NULL;
+}
+
+
+void
+KeyboardView::_ClearAccents()
+{
+	delete fAccentRunner;
+	fAccentRunner = NULL;
+	fAccents.clear();
+	fAccent = -1;
+}
+
+
+BRect
+KeyboardView::_AccentFrame(int32 index) const
+{
+	BRect key = fKeys[fPressed].frame;
+	float width = std::min(S(48), (Bounds().Width() + 1) / fAccents.size());
+	float left = std::max(0.f, std::min(key.left, Bounds().right + 1 - width * fAccents.size()));
+	left += index * width;
+	float top = std::max(0.f, key.top - kRowHeight);
+	return BRect(left, top, left + width - 1, key.top - 1);
+}
+
+
+void
+KeyboardView::_DrawAccents(BView* view)
+{
+	BFont font(be_plain_font);
+	font.SetSize(F(24));
+	view->SetFont(&font);
+	for (size_t i = 0; i < fAccents.size(); i++) {
+		BRect frame = _AccentFrame(i);
+		rgb_color fill = (int32)i == fAccent ? Theme::kAccent : Theme::kSurfaceRaised;
+		view->SetHighColor(fill);
+		view->FillRect(frame);
+		view->SetLowColor(fill);
+		view->SetHighColor(Theme::kText);
+		const char* text = fAccents[i].String();
+		view->DrawString(text, BPoint((frame.left + frame.right - font.StringWidth(text)) / 2,
+			(frame.top + frame.bottom + font.Size() * .7f) / 2));
+	}
+}
+
+
 void
 KeyboardView::MouseDown(BPoint where)
 {
+	if (!fVoiceStatus.IsEmpty() && !fDictation.IsValid()) {
+		fVoiceStatus = "";
+		Invalidate();
+	}
 	if (fMenu) {
 		fMenuPressed = _MenuRowAt(where);
 		SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
@@ -349,6 +516,14 @@ KeyboardView::MouseDown(BPoint where)
 	}
 
 	fPressed = _KeyAt(where);
+	_ClearAccents();
+	if (fPressed >= 0 && !fSymbols && !_Corners() && !fControl && !fAlt
+		&& fKeys[fPressed].special == kCharacter && accent_choices(fKeys[fPressed].label) != NULL) {
+		fAccentStart = system_time();
+		BMessage hold('kAcc');
+		hold.AddInt64("start", fAccentStart);
+		fAccentRunner = new BMessageRunner(BMessenger(this), &hold, 450000, 1);
+	}
 	delete fDeleteRunner;
 	fDeleteRunner = NULL;
 	fRepeated = false;
@@ -378,6 +553,18 @@ void
 KeyboardView::MouseMoved(BPoint where, uint32 transit,
 	const BMessage* dragMessage)
 {
+	if (!fAccents.empty()) {
+		for (size_t i = 0; i < fAccents.size(); i++) {
+			if (_AccentFrame(i).Contains(where)) {
+				fAccent = i;
+				Invalidate();
+				break;
+			}
+		}
+		return;
+	}
+	if (fAccentRunner != NULL && hypotf(where.x - fDownPoint.x, where.y - fDownPoint.y) > kSwipeStart)
+		_ClearAccents();
 	if (fDeleteRunner != NULL && _KeyAt(where) != fPressed) {
 		delete fDeleteRunner;
 		fDeleteRunner = NULL;
@@ -450,6 +637,16 @@ KeyboardView::MouseMoved(BPoint where, uint32 transit,
 void
 KeyboardView::MouseUp(BPoint where)
 {
+	BString variant;
+	if (!fAccents.empty()) {
+		for (size_t i = 0; i < fAccents.size(); i++) {
+			if (_AccentFrame(i).Contains(where))
+				fAccent = i;
+		}
+		if (fAccent >= 0 && (fKeys[fPressed].frame.Contains(where) || _AccentFrame(fAccent).Contains(where)))
+			variant = fAccents[fAccent];
+	}
+	_ClearAccents();
 	delete fDeleteRunner;
 	fDeleteRunner = NULL;
 	if (fMenu) {
@@ -494,16 +691,12 @@ KeyboardView::MouseUp(BPoint where)
 			&& (!fSwiped.IsEmpty() || !fPrefix.IsEmpty())) {
 			BString word = fSuggestions[index];
 			if (!fPrefix.IsEmpty()) {
-				BString suffix(word.String() + fPrefix.Length());
-				if (fCapsLock)
-					suffix.ToUpper();
-				_SendText(suffix.String());
+				_ReplaceWord(fPrefix, word);
 				_EndWord();
 				fSpaceBefore = true;
 			} else {
-				if (isupper(fSwiped[0]))
-					word.SetByteAt(0, toupper(word[0]));
-				_Backspace(fSwiped.Length());
+				word = case_like(word, fSwiped, fCapsLock);
+				_Backspace(fSwiped.CountChars());
 				_SendText(word);
 				fSwiped = word;
 			}
@@ -558,34 +751,50 @@ KeyboardView::MouseUp(BPoint where)
 	if (pressed >= 0 && fKeys[pressed].special == kSpace && fSlid)
 		return;
 
-	if (pressed < 0 || _KeyAt(where) != pressed)
+	if (pressed < 0 || (variant.IsEmpty() && _KeyAt(where) != pressed))
 		return;
 
 	const Key& key = fKeys[pressed];
+	BString character(variant.IsEmpty() ? _Character(key) : variant);
 	if (key.special == kBackspace && fRepeated)
 		return;
 	bool typed = true;
 	switch (key.special) {
 		case kCharacter:
 		{
-			char c = fShift ? toupper(key.label[0]) : key.label[0];
-			// a letter after a swiped word starts the next one
-			if (fSpaceBefore && isalpha(c))
+			if (fSpaceBefore && is_letter(character.String()))
 				_SendText(" ");
-			char bytes[2] = { c, '\0' };
-			// Control and a letter type its control character, as a real
-			// keyboard does.
-			if (fControl && isalpha(c))
-				bytes[0] = tolower(c) & 0x1f;
-			_Send(bytes, key_code(c), c);
+			BString bytes(character);
+			char c = character[0];
+			if (fControl && (uint8)c < 128 && isalpha(c))
+				bytes.SetByteAt(0, tolower(c) & 0x1f);
+			_Send(bytes.String(), key.code ? key.code : key_code(c), c);
+
 			break;
 		}
 		case kSpace:
+			if (fPredict && !fPrefix.IsEmpty() && fAcceptedSpelling != fPrefix) {
+				const char* correction = fDecoder.Correction(fPrefix.String());
+				if (correction != NULL) {
+					fBeforeCorrection = fPrefix;
+					fAfterCorrection = case_like(correction, fPrefix, fCapsLock);
+					_ReplaceWord(fPrefix, fAfterCorrection);
+				}
+			}
 			_Send(" ", 0x5e, ' ');
 			break;
 		case kBackspace:
+			if (!fBeforeCorrection.IsEmpty()) {
+				_Backspace(fAfterCorrection.CountChars() + 1);
+				_SendText(fBeforeCorrection.String());
+				fPrefix = fBeforeCorrection;
+				fAcceptedSpelling = fPrefix;
+				fBeforeCorrection = fAfterCorrection = "";
+				_Suggest();
+				return;
+			}
 			// right after a swipe, the whole word goes
-			_Backspace(fSwiped.IsEmpty() ? 1 : fSwiped.Length());
+			_Backspace(fSwiped.IsEmpty() ? 1 : fSwiped.CountChars());
 			break;
 		case kReturn:
 		{
@@ -640,6 +849,24 @@ KeyboardView::MouseUp(BPoint where)
 			fEmojiPanel.JumpTo(key.code);
 			typed = false;
 			break;
+		case kDictate:
+			if (fDictation.IsValid()) {
+				if (!fFinishing) {
+					fFinishing = true;
+					fDictation.SendMessage('stop');
+				}
+			} else if (!fSecure) {
+				fShift = fCapsLock = fControl = fAlt = false;
+				_EndWord();
+				Dictation* voice = new Dictation(BMessenger(this), ++fVoiceSession, fLanguage);
+				fDictation = BMessenger(voice);
+				fVoiceStatus = "Opening microphone…";
+				fFinishing = false;
+				voice->Run();
+				voice->PostMessage('open');
+			}
+			typed = false;
+			break;
 		case kArrows:
 			// it types only when flicked
 			typed = false;
@@ -648,20 +875,21 @@ KeyboardView::MouseUp(BPoint where)
 
 	if (typed) {
 		BString prefix = fPrefix;
+		BString original = fBeforeCorrection, corrected = fAfterCorrection;
 		_EndWord();
+		if (key.special == kSpace && !prefix.IsEmpty()) {
+			fBeforeCorrection = original;
+			fAfterCorrection = corrected;
+		}
 		if (fPredict && key.special == kCharacter && !fControl && !fAlt
-			&& !fSymbols && isalpha(key.label[0]) && prefix.Length() < 64) {
-			prefix << (char)(fShift ? toupper(key.label[0]) : key.label[0]);
+			&& !fSymbols && is_letter(character.String()) && prefix.Length() < 64) {
+			prefix << character;
 			fPrefix = prefix;
 		} else if (key.special == kBackspace && !prefix.IsEmpty()) {
-			prefix.Truncate(prefix.Length() - 1);
+			prefix.TruncateChars(prefix.CountChars() - 1);
 			fPrefix = prefix;
 		}
-		if (!fPrefix.IsEmpty()) {
-			for (const char* word : SwipeDecoder::Complete(fPrefix.String(), 3))
-				fSuggestions.push_back(word);
-			Invalidate();
-		}
+		_Suggest();
 	}
 
 	// Shift, Control and Alt hold for one key.
@@ -704,6 +932,7 @@ KeyboardView::MouseUp(BPoint where)
 void
 KeyboardView::SetTraits(const BMessage* traits, BMessenger target)
 {
+	_CancelDictation();
 	using namespace BMobileKit;
 	int32 type = traits != NULL ? traits->GetInt32("type", B_KEYBOARD_DEFAULT)
 		: B_KEYBOARD_DEFAULT;
@@ -838,8 +1067,22 @@ KeyboardView::_DrawAccessories(BView* view)
 
 
 void
+KeyboardView::_CancelDictation()
+{
+	fVoiceSession++;
+	if (fDictation.IsValid())
+		fDictation.SendMessage(B_QUIT_REQUESTED);
+	fDictation = BMessenger();
+	fVoiceStatus = "";
+	fFinishing = false;
+}
+
+
+void
 KeyboardView::Reset()
 {
+	_CancelDictation();
+	_ClearAccents();
 	delete fDeleteRunner;
 	fDeleteRunner = NULL;
 	fPressed = -1;
@@ -874,6 +1117,8 @@ KeyboardView::_SetLayout(int32 layout)
 {
 	bool extras = kLayouts[fLayout].extras;
 	fLayout = layout;
+	fDecoder.SetLanguage(fLayout == 0 ? fLanguage.String() : "en");
+	_EndWord();
 	float grow = (kLayouts[fLayout].extras ? 1 : 0) - (extras ? 1 : 0);
 	if (grow == 0) {
 		_Layout();
@@ -891,9 +1136,12 @@ KeyboardView::_SetLayout(int32 layout)
 void
 KeyboardView::_Layout()
 {
+	_ClearAccents();
+	fPressed = -1;
 	fKeys.clear();
 	const char** rows = fSymbols ? kSymbolRows : kLetterRows;
 	static char characters[3][16][2];
+	static const int32 firstCode[] = { 0x27, 0x3c, 0x4c };
 	bool extras = kLayouts[fLayout].extras;
 
 	BRect bounds = Bounds();
@@ -933,11 +1181,17 @@ KeyboardView::_Layout()
 				keys.push_back({ "", fSymbols ? kCharacter : kShift, 1.5f,
 					BRect(), 0, 0 });
 			}
-			for (int32 i = 0; rows[row][i] != '\0'; i++) {
-				characters[row][i][0] = rows[row][i];
+			int32 count = strlen(rows[row]);
+			bool system = fLayout == 0 && !fSymbols;
+			for (int32 i = 0; i < count + (system ? 2 : 0); i++) {
+				int32 code = firstCode[row] + i;
+				const BString& mapped = fNormal[code];
+				if (i >= count && !is_letter(mapped.String()))
+					continue;
+				characters[row][i][0] = i < count ? rows[row][i] : 0;
 				characters[row][i][1] = '\0';
-				keys.push_back({ characters[row][i], kCharacter, 1, BRect(), 0,
-					0 });
+				const char* label = system && !mapped.IsEmpty() ? mapped.String() : characters[row][i];
+				keys.push_back({ label, kCharacter, 1, BRect(), 0, system ? code : 0 });
 				if (_Corners() && !fSymbols)
 					keys.back().corners = kCorners[rows[row][i] - 'a'];
 			}
@@ -972,18 +1226,29 @@ KeyboardView::_Layout()
 				{ fSpaceKeys == BMobileKit::B_KEYBOARD_EMAIL ? "@"
 					: fSpaceKeys == BMobileKit::B_KEYBOARD_URL ? "/" : ",",
 					kCharacter, 1, BRect(), 0, 0 },
-				{ kLayouts[fLayout].name, kSpace, 3.5f, BRect(), 0, 0 },
+				{ fLayout == 0 ? fMapName.String() : kLayouts[fLayout].name, kSpace, 3.5f, BRect(), 0, 0 },
 				{ ".", kCharacter, 1, BRect(), 0, 0 },
 				{ "", kReturn, 1.5f, BRect(), 0, 0 }
 			};
 		}
 
+		if (row == 3 && !fEmoji && !fSecure && !_Corners()) {
+			keys.insert(keys.begin() + 2, { "Mic", kDictate, .85f, BRect(), 0, 0 });
+			for (auto& key : keys) {
+				if (key.special == kSpace)
+					key.width -= .85f;
+			}
+		}
+		float rowUnits = 0;
+		for (const Key& key : keys)
+			rowUnits += key.width;
+		float rowUnit = std::min(unit, (bounds.Width() - kGap * (keys.size() + 1)) / rowUnits);
 		float total = 0;
 		for (const Key& key : keys)
-			total += key.width * unit + kGap;
+			total += key.width * rowUnit + kGap;
 		float x = floorf((bounds.Width() - total + kGap) / 2);
 		for (Key& key : keys) {
-			float width = floorf(key.width * unit);
+			float width = floorf(key.width * rowUnit);
 			key.frame = BRect(x, y, x + width, y + height);
 			x += width + kGap;
 			fKeys.push_back(key);
@@ -991,10 +1256,11 @@ KeyboardView::_Layout()
 		y += height + kGap;
 	}
 
+	fDecoder.ClearKeys();
 	fDecoder.SetKeyWidth(unit);
 	fDecoder.SetRowHeight(kRowHeight + kGap);
 	for (const Key& key : fKeys) {
-		if (key.special == kCharacter && isalpha(key.label[0])) {
+		if (key.special == kCharacter && isascii((unsigned char)key.label[0]) && isalpha(key.label[0])) {
 			BPoint center((key.frame.left + key.frame.right) / 2,
 				(key.frame.top + key.frame.bottom) / 2);
 			fDecoder.SetKey(key.label[0], { center.x, center.y });
@@ -1019,6 +1285,16 @@ KeyboardView::_Send(const char* bytes, int32 code, char raw)
 		key.modifiers |= B_CONTROL_KEY | B_LEFT_CONTROL_KEY;
 	if (fAlt)
 		key.modifiers |= B_COMMAND_KEY | B_LEFT_COMMAND_KEY;
+	if (strlen(bytes) >= sizeof(key.bytes)) {
+		mobile_text_key sequence = {};
+		if (strlcpy(sequence.bytes, bytes, sizeof(sequence.bytes)) >= sizeof(sequence.bytes))
+			return;
+		sequence.key = code;
+		sequence.modifiers = key.modifiers;
+		sequence.raw = raw;
+		write_port_etc(port, kMobileKey, &sequence, sizeof(sequence), B_RELATIVE_TIMEOUT, 100000);
+		return;
+	}
 	strlcpy(key.bytes, bytes, sizeof(key.bytes));
 	key.raw = raw;
 	write_port_etc(port, kMobileKey, &key, sizeof(key), B_RELATIVE_TIMEOUT,
@@ -1029,10 +1305,40 @@ KeyboardView::_Send(const char* bytes, int32 code, char raw)
 void
 KeyboardView::MessageReceived(BMessage* message)
 {
+	if (message->what == 'kVoc') {
+		if (message->GetInt64("session", -1) != fVoiceSession || fSecure)
+			return;
+		const char* text = message->GetString("text", "");
+		if (*text != 0)
+			_SendText(text);
+		fVoiceStatus = message->GetString("status", "");
+		if (message->GetBool("done", false)) {
+			fVoiceSession++;
+			fDictation = BMessenger();
+		}
+		Invalidate();
+		return;
+	}
+	if (message->what == 'kAcc') {
+		if (fAccentRunner == NULL || fAccentStart != message->GetInt64("start", 0)
+			|| fPressed < 0)
+			return;
+		const char* variants = accent_choices(fKeys[fPressed].label);
+		while (variants != NULL && *variants != 0) {
+			uint32 code = BUnicodeChar::FromUTF8(&variants);
+			char bytes[8] = {};
+			char* end = bytes;
+			BUnicodeChar::ToUTF8(fShift ? BUnicodeChar::ToUpper(code) : code, &end);
+			fAccents.push_back(bytes);
+		}
+		fAccent = fAccents.empty() ? -1 : 0;
+		Invalidate();
+		return;
+	}
 	if (message->what == 'kDel') {
 		if (fDeleteRunner != NULL && message->GetInt64("start", 0) == fDeleteStart
 			&& system_time() - fDeleteStart >= 400000) {
-			_Backspace(!fRepeated && !fSwiped.IsEmpty() ? fSwiped.Length() : 1);
+			_Backspace(!fRepeated && !fSwiped.IsEmpty() ? fSwiped.CountChars() : 1);
 			_EndWord();
 			fRepeated = true;
 		}
@@ -1059,9 +1365,11 @@ KeyboardView::MessageReceived(BMessage* message)
 void
 KeyboardView::_SendText(const char* text)
 {
-	for (const char* c = text; *c != '\0'; c++) {
-		char bytes[2] = { *c, '\0' };
-		_Send(bytes, key_code(*c), *c);
+	while (*text != 0) {
+		const char* start = text;
+		BUnicodeChar::FromUTF8(&text);
+		BString bytes(start, text - start);
+		_Send(bytes.String(), key_code(*start), *start);
 	}
 }
 
@@ -1079,7 +1387,7 @@ bool
 KeyboardView::_CanSwipe(int32 key) const
 {
 	return !fSecure && !fSymbols && !fEmoji && !_Corners()
-		&& fKeys[key].special == kCharacter && isalpha(fKeys[key].label[0]);
+		&& fKeys[key].special == kCharacter && is_letter(fKeys[key].label);
 }
 
 
@@ -1122,9 +1430,35 @@ KeyboardView::_CommitSwipe(const BString& swiped)
 	taken out whole any more, and it wants no space after it.
 */
 void
+KeyboardView::_ReplaceWord(const BString& before, BString after)
+{
+	_Backspace(before.CountChars());
+	_SendText(case_like(after, before, fCapsLock).String());
+}
+
+
+void
+KeyboardView::_Suggest()
+{
+	fSuggestions.clear();
+	if (!fPrefix.IsEmpty()) {
+		for (const char* word : fDecoder.Complete(fPrefix.String(), 3))
+			fSuggestions.push_back(word);
+		const char* correction = fDecoder.Correction(fPrefix.String());
+		if (correction != NULL && fSuggestions.size() < 3
+			&& std::find(fSuggestions.begin(), fSuggestions.end(), BString(correction))
+				== fSuggestions.end())
+			fSuggestions.push_back(correction);
+	}
+	Invalidate();
+}
+
+
+void
 KeyboardView::_EndWord()
 {
 	fPrefix = "";
+	fBeforeCorrection = fAfterCorrection = "";
 	fSwiped = "";
 	fSpaceBefore = false;
 	if (!fSuggestions.empty()) {
@@ -1367,7 +1701,7 @@ KeyboardView::_DrawMenu(BView* view)
 		font.SetSize(F(22));
 		view->SetFont(&font);
 		view->SetHighColor(Theme::kText);
-		view->DrawString(emoji ? "Emoji" : kLayouts[row].name,
+		view->DrawString(emoji ? "Emoji" : row == 0 ? fMapName.String() : kLayouts[row].name,
 			BPoint(frame.left + S(14), frame.top + S(24)));
 		font.SetSize(F(16));
 		view->SetFont(&font);

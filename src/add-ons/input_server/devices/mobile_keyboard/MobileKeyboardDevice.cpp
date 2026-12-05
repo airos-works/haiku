@@ -57,7 +57,8 @@ private:
 									ssize_t size);
 			void				_Forget();
 			void				_Modifiers(uint32 from, uint32 to);
-			void				_Type(const mobile_key& key);
+			template<size_t Bytes>
+			void				_Type(const mobile_key_record<Bytes>& key);
 
 			port_id				fPort;
 			thread_id			fThread;
@@ -198,14 +199,17 @@ MobileKeyboardDevice::_Reader(void* data)
 			case kMobileKey:
 			{
 				// whole, terminated keys from the shell only
-				mobile_key key;
-				if (info.sender_team != self->fShell
-					|| size != (ssize_t)sizeof(key)) {
+				if (info.sender_team != self->fShell)
 					break;
-				}
-				memcpy(&key, buffer, sizeof(key));
-				if (memchr(key.bytes, '\0', sizeof(key.bytes)) != NULL)
-					self->_Type(key);
+				auto dispatch = [&](auto key) {
+					memcpy(&key, buffer, sizeof(key));
+					if (memchr(key.bytes, '\0', sizeof(key.bytes)) != NULL)
+						self->_Type(key);
+				};
+				if (size == sizeof(mobile_key))
+					dispatch(mobile_key{});
+				else if (size == sizeof(mobile_text_key))
+					dispatch(mobile_text_key{});
 				break;
 			}
 		}
@@ -263,8 +267,9 @@ MobileKeyboardDevice::_Modifiers(uint32 from, uint32 to)
 }
 
 
+template<size_t Bytes>
 void
-MobileKeyboardDevice::_Type(const mobile_key& key)
+MobileKeyboardDevice::_Type(const mobile_key_record<Bytes>& key)
 {
 	// input_server takes the modifiers every application sees from the last
 	// key event, so they are pressed and let go around the key, as on a real

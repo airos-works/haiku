@@ -81,12 +81,13 @@ public:
 			void				CloseMenu();
 			// ...and what it knew of the word it typed last.
 			void				Reset();
+			void				ReloadKeymap();
 			void				EndComposition() { _EndWord(); }
 
 private:
 	enum Special { kCharacter, kShift, kBackspace, kReturn, kSymbols,
 		kSpace, kLayout, kControl, kAlt, kNamed, kLetters, kCategory,
-		kArrows };
+		kArrows, kDictate };
 
 	struct Key {
 		const char*	label;
@@ -98,6 +99,13 @@ private:
 		const char* const* corners;	// eight, nw to se, or NULL
 	};
 
+			BString				_Character(const Key& key) const;
+			BRect				_AccentFrame(int32 index) const;
+			void				_ClearAccents();
+			void				_CancelDictation();
+			void				_DrawAccents(BView* view);
+			void				_Suggest();
+			void				_ReplaceWord(const BString& before, BString after);
 			void				_Layout();
 			void				_SetLayout(int32 layout);
 			BRect				_MenuFrame() const;
@@ -127,6 +135,18 @@ private:
 			int32				_AccessoryAt(BPoint where) const;
 			void				_DrawAccessories(BView* view);
 
+			BMessenger			fDictation;
+			int64				fVoiceSession = 0;
+			bool				fFinishing = false;
+			BString				fVoiceStatus;
+			BString				fMapName;
+			BString				fLanguage;
+			BString				fNormal[128], fShifted[128];
+			BString				fBeforeCorrection, fAfterCorrection, fAcceptedSpelling;
+			BMessageRunner*		fAccentRunner = NULL;
+			bigtime_t			fAccentStart = 0;
+			std::vector<BString> fAccents;
+			int32				fAccent = -1;
 			std::vector<Key>	fKeys;
 			bool				fShift;
 			bool				fSymbols;

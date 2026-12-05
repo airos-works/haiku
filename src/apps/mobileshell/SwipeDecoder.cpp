@@ -8,6 +8,7 @@
 #include "SwipeDecoder.h"
 
 #include "WordData.h"
+#include "LatinWordData.h"
 
 #include <algorithm>
 #include <ctype.h>
@@ -108,10 +109,20 @@ finger_path(const std::vector<SwipePoint>& keys, float sigma, int count)
 
 SwipeDecoder::SwipeDecoder()
 	:
+	fWords(kSwipeWords),
+	fWordCount(kSwipeWordCount),
 	fKeyWidth(1),
 	fRowHeight(0)
 {
 	std::fill(fHasKey, fHasKey + 26, false);
+}
+
+
+void
+SwipeDecoder::ClearKeys()
+{
+	std::fill(fHasKey, fHasKey + 26, false);
+	fPaths.clear();
 }
 
 
@@ -162,15 +173,15 @@ SwipeDecoder::Decode(const std::vector<SwipePoint>& finger, size_t count) const
 	std::vector<SwipePoint> swipe = resample(path, kSamples);
 	float slop = kEndSlop * fKeyWidth;
 	if (fPaths.empty())
-		fPaths.resize(kSwipeWordCount);
+		fPaths.resize(fWordCount);
 
 	std::vector<SwipePoint> keys;
-	for (int w = 0; w < kSwipeWordCount; w++) {
+	for (size_t w = 0; w < fWordCount; w++) {
 		// The word's keys, a letter typed twice being one stop.
 		keys.clear();
 		bool known = true;
 		char last = 0;
-		for (const char* c = kSwipeWords[w].word; *c != '\0'; c++) {
+		for (const char* c = fWords[w].Keys(); *c != '\0'; c++) {
 			char letter = tolower(*c);
 			if (letter == '\'' || letter == last)
 				continue;
@@ -212,7 +223,7 @@ SwipeDecoder::Decode(const std::vector<SwipePoint>& finger, size_t count) const
 
 		float cost = apart + kMissWeight * missed;
 		scored.push_back({ -cost * cost / (2 * kSigma * kSigma)
-			+ kWeightScale * kSwipeWords[w].weight, kSwipeWords[w].word });
+			+ kWeightScale * fWords[w].weight, fWords[w].word });
 	}
 
 	count = std::min(count, scored.size());
@@ -225,20 +236,94 @@ SwipeDecoder::Decode(const std::vector<SwipePoint>& finger, size_t count) const
 }
 
 
+void
+SwipeDecoder::SetLanguage(const char* language)
+{
+	static const struct {
+		const char* code;
+		const SwipeWord* words;
+		size_t count;
+	} dictionaries[] = {
+		{ "fr", kFrench, sizeof(kFrench) / sizeof(*kFrench) },
+		{ "de", kGerman, sizeof(kGerman) / sizeof(*kGerman) },
+		{ "it", kItalian, sizeof(kItalian) / sizeof(*kItalian) },
+		{ "es", kSpanish, sizeof(kSpanish) / sizeof(*kSpanish) },
+		{ "en", kSwipeWords, kSwipeWordCount }
+	};
+	fWordCount = 0;
+	for (const auto& dictionary : dictionaries) {
+		if (strcmp(language, dictionary.code) == 0) {
+			fWords = dictionary.words;
+			fWordCount = dictionary.count;
+			break;
+		}
+	}
+	fPaths.clear();
+}
+
+
 std::vector<const char*>
-SwipeDecoder::Complete(const char* prefix, size_t count)
+SwipeDecoder::Complete(const char* prefix, size_t count) const
 {
 	std::vector<const char*> words;
 	size_t length = strlen(prefix);
-	if (length == 0 || count == 0)
-		return words;
-	for (const SwipeWord& candidate : kSwipeWords) {
-		if (strncasecmp(prefix, candidate.word, length) == 0
-			&& candidate.word[length] != '\0') {
-			words.push_back(candidate.word);
-			if (words.size() == count)
-				break;
-		}
+	for (size_t i = 0; length > 0 && i < fWordCount && words.size() < count; i++) {
+		const SwipeWord& word = fWords[i];
+		if (strcasecmp(prefix, word.word) != 0
+			&& (strncasecmp(prefix, word.word, length) == 0
+				|| strncasecmp(prefix, word.Keys(), length) == 0))
+			words.push_back(word.word);
 	}
 	return words;
+}
+
+
+// Correct a missed, extra, substituted or transposed ASCII letter. Be
+// conservative with short words and leave any known spelling alone.
+const char*
+SwipeDecoder::Correction(const char* word) const
+{
+	size_t length = strlen(word);
+	if (length < 3 || length > 32)
+		return NULL;
+	const char* best = NULL;
+	int bestRank = 0;
+	for (size_t i = 0; i < fWordCount; i++) {
+		const SwipeWord& candidate = fWords[i];
+		if (strcasecmp(word, candidate.word) == 0)
+			return NULL;
+		const char* keys = candidate.Keys();
+		if (strcasecmp(word, keys) == 0) {
+			best = candidate.word;
+			bestRank = 4;
+			continue;
+		}
+		size_t n = strlen(keys);
+		if (n + 1 < length || length + 1 < n)
+			continue;
+		size_t j = 0;
+		while (j < length && j < n && tolower((unsigned char)word[j])
+			== tolower((unsigned char)keys[j]))
+			j++;
+		int rank = 2;
+		bool match;
+		if (n != length)
+			match = strcasecmp(word + j + (length > n), keys + j + (n > length)) == 0;
+		else {
+			match = j + 1 < n && tolower((unsigned char)word[j])
+				== tolower((unsigned char)keys[j + 1])
+				&& tolower((unsigned char)word[j + 1]) == tolower((unsigned char)keys[j])
+				&& strcasecmp(word + j + 2, keys + j + 2) == 0;
+			rank = 3;
+			if (!match && length >= 4) {
+				match = strcasecmp(word + j + 1, keys + j + 1) == 0;
+				rank = 1;
+			}
+		}
+		if (match && rank > bestRank) {
+			best = candidate.word;
+			bestRank = rank;
+		}
+	}
+	return best;
 }

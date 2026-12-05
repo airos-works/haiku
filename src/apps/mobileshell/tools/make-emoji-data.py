@@ -5,11 +5,7 @@
 """make-emoji-data.py EMOJI-TEST.TXT > ../EmojiData.h
 
 The on-screen keyboard's emoji, from Unicode's emoji-test.txt (15.0, which the
-Noto Color Emoji font of the image covers). It keeps the fully-qualified emoji
-of one character, with or without the emoji presentation selector: each has
-to fit the 8 bytes of a key the keyboard add-on takes (mobile_key in
-Protocol.h), which leaves out the sequences (skin tones, families, flags,
-keycaps).
+Noto Color Emoji font of the image covers). Fully-qualified sequences fit a mobile_text_key.
 """
 import sys
 
@@ -22,6 +18,7 @@ CATEGORIES = [
     ("\U0001F697", ["Travel & Places"]),
     ("\U0001F4A1", ["Objects"]),
     ("❤️", ["Symbols"]),
+    ("🏁", ["Flags"]),
 ]
 
 groups = {}
@@ -36,12 +33,8 @@ for line in open(sys.argv[1], encoding="utf-8"):
     if rest.split("#", 1)[0].strip() != "fully-qualified":
         continue
     points = [int(c, 16) for c in codes.split()]
-    if len(points) == 2 and points[1] == 0xFE0F:
-        points = points[:1] + [0xFE0F]
-    elif len(points) != 1:
-        continue
     emoji = "".join(chr(p) for p in points)
-    assert len(emoji.encode()) < 8, emoji
+    assert len(emoji.encode()) < 64, emoji
     groups.setdefault(group, []).append(emoji)
 
 def literal(text):
@@ -54,8 +47,7 @@ out.write("""/*
  * Distributed under the terms of the MIT License.
  */
 
-/*	The keyboard's emoji by category: the fully-qualified emoji of one
-	character (with or without the presentation selector) of Unicode's
+/*	The keyboard's emoji by category: the fully-qualified sequences of Unicode's
 	emoji-test.txt 15.0 (Unicode License). Generated; don't edit.
 */
 #ifndef EMOJI_DATA_H

@@ -6,6 +6,7 @@ UsePrivateSystemHeaders ;
 Application MobileShell :
 	ActionDrawer.cpp
 	AppList.cpp
+	Dictation.cpp
 	EditMenu.cpp
 	EmojiPanel.cpp
 	Glyphs.cpp
@@ -22,6 +23,6 @@ Application MobileShell :
 	TaskSwitcher.cpp
 	Theme.cpp
 	WindowTracker.cpp
-	: be bnetapi network translation [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	: be neural media bnetapi network translation [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	: MobileShell.rdef
 ;

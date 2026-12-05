@@ -6,6 +6,7 @@
 
 
 #include "EmojiPanel.h"
+#include "Protocol.h"
 
 #include "EmojiData.h"
 #include "Theme.h"
@@ -246,7 +247,7 @@ EmojiPanel::_Load()
 		return;
 	}
 
-	char buffer[kMaxRecent * 8];
+	char buffer[kMaxRecent * sizeof(mobile_text_key::bytes) + 1];
 	ssize_t size = file.Read(buffer, sizeof(buffer) - 1);
 	if (size <= 0)
 		return;
@@ -255,7 +256,7 @@ EmojiPanel::_Load()
 	// one emoji a line
 	for (char* line = strtok(buffer, "\n"); line != NULL
 			&& (int)fRecent.size() < kMaxRecent; line = strtok(NULL, "\n")) {
-		if (strlen(line) < 8)
+		if (strlen(line) < sizeof(mobile_text_key::bytes))
 			fRecent.push_back(line);
 	}
 }

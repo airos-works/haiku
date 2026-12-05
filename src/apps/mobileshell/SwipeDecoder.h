@@ -23,7 +23,10 @@
 	it on the build host.
 */
 
+#include <stddef.h>
 #include <vector>
+
+struct SwipeWord;
 
 
 struct SwipePoint {
@@ -38,6 +41,7 @@ public:
 
 			// Where each letter's key is, how wide keys are, and how far
 			// apart their rows.
+			void				ClearKeys();
 			void				SetKey(char letter, SwipePoint center);
 			void				SetKeyWidth(float width);
 			void				SetRowHeight(float height);
@@ -47,10 +51,14 @@ public:
 									const std::vector<SwipePoint>& path,
 									size_t count) const;
 
-			static std::vector<const char*> Complete(const char* prefix, size_t count);
+			void				SetLanguage(const char* language);
+			std::vector<const char*> Complete(const char* prefix, size_t count) const;
+			const char*			Correction(const char* word) const;
 
 private:
-			SwipePoint			fKeys[26];
+			const SwipeWord*		fWords;
+			size_t				fWordCount;
+			SwipePoint			fKeys[26] = {};
 			bool				fHasKey[26];
 			float				fKeyWidth;
 			float				fRowHeight;		// 0: as the keys are
