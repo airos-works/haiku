@@ -12,6 +12,8 @@
 #include <ControlLook.h>
 #include <Cursor.h>
 
+#include <binary_compatibility/Interface.h>
+
 #include "SplitLayout.h"
 
 
@@ -384,6 +386,11 @@ BSplitView::_DrawDefaultSplitter(BView* view, BRect frame,
 status_t
 BSplitView::Perform(perform_code d, void* arg)
 {
+	if (d == PERFORM_CODE_TOUCH_DRAG_HIT_TEST) {
+		perform_data_touch_drag_hit_test* data = (perform_data_touch_drag_hit_test*)arg;
+		data->hit = fSplitLayout->IsAboveSplitter(data->point);
+		return B_OK;
+	}
 	return BView::Perform(d, arg);
 }
 

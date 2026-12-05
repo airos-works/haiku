@@ -1086,6 +1086,15 @@ status_t
 BScrollBar::Perform(perform_code code, void* _data)
 {
 	switch (code) {
+		case PERFORM_CODE_TOUCH_DRAG_HIT_TEST:
+		{
+			perform_data_touch_drag_hit_test* data
+				= (perform_data_touch_drag_hit_test*)_data;
+			data->hit = fPrivateData->fEnabled && fMin < fMax
+				&& fPrivateData->fThumbFrame.Contains(data->point);
+			return B_OK;
+		}
+
 		case PERFORM_CODE_MIN_SIZE:
 			((perform_data_min_size*)_data)->return_value
 				= BScrollBar::MinSize();

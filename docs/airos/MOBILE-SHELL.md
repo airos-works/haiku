@@ -181,9 +181,9 @@ where the previous touch had ended.
   Tracker window): taps on a touch screen are not counted as clicks by the
   HID driver, and app_server wants the second click within 4 pixels of the
   first.
-- Dragging scrolls everywhere on an application's window, so a finger
-  cannot drag a slider, a scroll bar's knob or a file: hold it still first,
-  and the drag that follows is a mouse's (it selects, in text).
+- A finger drags slider and scroll-bar thumbs, color ramps and split-view
+  dividers from the first movement. Dragging elsewhere scrolls. To drag a
+  file, hold it still first.
 - A long press on a link in Summit selects the link's word, and when the
   finger lifts where it was held the link is followed: WebKit clicks on any
   release of the primary button over what was pressed. Lift after dragging

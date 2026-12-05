@@ -28,6 +28,7 @@
 #include <Deskbar.h>
 #include <DirectMessageTarget.h>
 #include <FindDirectory.h>
+#include <Input.h>
 #include <InputServerTypes.h>
 #include <Layout.h>
 #include <LayoutUtils.h>
@@ -1011,6 +1012,70 @@ BWindow::MessageReceived(BMessage* message)
 }
 
 
+// mobile_touch keeps the pointer over the press while scrolling. Capture a
+// native drag handle there and follow the actual contact until it lifts.
+// A handler token also lets a view disappear during a drag.
+bool
+BWindow::_HandleTouchDrag(BMessage* message, BHandler* target)
+{
+	BPoint screenPoint;
+	if (!message->GetBool("mobile:touch", false)
+		|| message->FindPoint("mobile:contact", &screenPoint) != B_OK)
+		return false;
+
+	int32 phase = message->GetInt32("be:wheel_phase", B_WHEEL_PHASE_NONE);
+	if (phase == B_WHEEL_PHASE_BEGAN) {
+		_EndTouchDrag(screenPoint);
+		fTouchDragReleased = false;
+		BView* view = dynamic_cast<BView*>(target);
+		BPoint origin;
+		if (view == NULL || message->FindPoint("mobile:origin", &origin) != B_OK)
+			return false;
+		perform_data_touch_drag_hit_test hit
+			= { view->ConvertFromScreen(origin), false };
+		if (view->Perform(PERFORM_CODE_TOUCH_DRAG_HIT_TEST, &hit) != B_OK
+			|| !hit.hit)
+			return false;
+		fTouchDragToken = _get_object_token_(view);
+		view->MouseDown(hit.point);
+	}
+
+	if (fTouchDragToken == B_NULL_TOKEN && !fTouchDragReleased)
+		return false;
+
+	bool lifted = message->GetBool("be:wheel_lift", false);
+	if (!fTouchDragReleased) {
+		BView* view = _FindView(fTouchDragToken);
+		if (view != NULL && !lifted && phase != B_WHEEL_PHASE_ENDED) {
+			BPoint where = view->ConvertFromScreen(screenPoint);
+			view->MouseMoved(where, view->Bounds().Contains(where)
+				? B_INSIDE_VIEW : B_OUTSIDE_VIEW, NULL);
+		}
+		if (lifted || phase == B_WHEEL_PHASE_ENDED) {
+			_EndTouchDrag(screenPoint);
+			fTouchDragReleased = lifted;
+		}
+	}
+	// A fling over the released handle must not scroll the page or move
+	// the control further.
+	if (phase == B_WHEEL_PHASE_ENDED)
+		fTouchDragReleased = false;
+	return true;
+}
+
+
+void
+BWindow::_EndTouchDrag(BPoint screenPoint)
+{
+	if (fTouchDragToken == B_NULL_TOKEN)
+		return;
+	BView* view = _FindView(fTouchDragToken);
+	fTouchDragToken = B_NULL_TOKEN;
+	if (view != NULL)
+		view->MouseUp(view->ConvertFromScreen(screenPoint));
+}
+
+
 void
 BWindow::DispatchMessage(BMessage* message, BHandler* target)
 {
@@ -1018,6 +1083,11 @@ BWindow::DispatchMessage(BMessage* message, BHandler* target)
 		return;
 
 	switch (message->what) {
+		case B_MOUSE_WHEEL_CHANGED:
+			if (!_HandleTouchDrag(message, target))
+				BLooper::DispatchMessage(message, target);
+			break;
+
 		case B_ZOOM:
 			Zoom();
 			break;
@@ -2856,6 +2926,8 @@ BWindow::_InitData(BRect frame, const char* title, window_look look,
 	fTopView = NULL;
 	fFocus = NULL;
 	fLastMouseMovedView	= NULL;
+	fTouchDragToken = B_NULL_TOKEN;
+	fTouchDragReleased = false;
 	fKeyMenuBar = NULL;
 	fDefaultButton = NULL;
 	fShortcuts = NULL;

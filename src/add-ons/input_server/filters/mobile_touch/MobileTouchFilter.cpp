@@ -725,12 +725,13 @@ MobileTouchFilter::_StartScrolling(BPoint where, BList* outList)
 void
 MobileTouchFilter::_Scroll(BPoint where, BList* outList)
 {
+	if (fLast == where)
+		return;
 	float x = fScrollX ? fLast.x - where.x : 0;
 	float y = fScrollY ? fLast.y - where.y : 0;
 	fLast = where;
 	_AddSample(where, system_time());
-	if (x != 0 || y != 0)
-		outList->AddItem(_Wheel(x, y, B_WHEEL_PHASE_CHANGED));
+	outList->AddItem(_Wheel(x, y, B_WHEEL_PHASE_CHANGED));
 }
 
 
@@ -807,6 +808,9 @@ MobileTouchFilter::_Wheel(float x, float y, int32 phase)
 	message->AddBool("be:wheel_momentum", fState == kGliding);
 	message->AddInt32("be:device_subtype", B_TABLET_POINTING_DEVICE);
 	message->AddBool(kLateField, true);
+	message->AddPoint("mobile:contact", fLast);
+	if (phase == B_WHEEL_PHASE_BEGAN)
+		message->AddPoint("mobile:origin", fOrigin);
 	return message;
 }
 

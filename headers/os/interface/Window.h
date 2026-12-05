@@ -368,6 +368,8 @@ private:
 									uint32 flags);
 			void				_Switcher(int32 rawKey, uint32 modifiers,
 									bool repeat);
+			bool				_HandleTouchDrag(BMessage* message, BHandler* target);
+			void				_EndTouchDrag(BPoint screenPoint);
 			bool				_HandleKeyDown(BMessage* event);
 			bool				_HandleUnmappedKeyDown(BMessage* event);
 			void				_KeyboardNavigation();
@@ -387,7 +389,7 @@ private:
 
 private:
 			char*				fTitle;
-			int32				_unused0;
+			int32				fTouchDragToken;
 			bool				fInTransaction;
 			bool				fActive;
 			short				fShowLevel;
@@ -406,7 +408,7 @@ private:
 			bool				fUpdateRequested;
 			bool				fOffscreen;
 			bool				fIsFilePanel;
-			bool				_unused4;
+			bool				fTouchDragReleased;
 			bigtime_t			fPulseRate;
 			bool				_unused5;
 			bool				fMinimized;

@@ -51,6 +51,11 @@ struct perform_data_get_tool_tip_at {
 	bool		return_value;
 };
 
+struct perform_data_touch_drag_hit_test {
+	BPoint point;
+	bool hit;
+};
+
 struct perform_data_set_icon {
 	const BBitmap*	icon;
 	uint32			flags;
