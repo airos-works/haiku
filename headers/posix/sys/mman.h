@@ -41,6 +41,7 @@
 #define MADV_WILLNEED		4
 #define MADV_DONTNEED		5
 #define MADV_FREE			6
+#define MADV_REMOVE			7	/* discard pages of a shared anonymous area */
 
 /* posix_madvise() values */
 #define POSIX_MADV_NORMAL		MADV_NORMAL

@@ -7269,6 +7269,54 @@ dont_need_address_range(addr_t address, addr_t size)
 }
 
 
+// A writable anonymous area and its clones share the same pages. Drop all
+// mappings of the range before returning those pages to the VM.
+static status_t
+remove_shared_pages(addr_t address, size_t size)
+{
+	area_id id = vm_area_for(address, false);
+	if (id < 0)
+		return id;
+
+	VMArea* area;
+	VMCache* cache;
+	MultiAddressSpaceLocker locker;
+	status_t status = locker.AddAreaCacheAndLock(id, true, true, area, &cache);
+	if (status != B_OK)
+		return status;
+	AreaCacheLocker cacheLocker(cache);
+
+	if (area->address_space->ID() != team_get_current_team_id()
+		|| (area->protection & (B_KERNEL_AREA | B_WRITE_AREA)) != B_WRITE_AREA
+		|| area->page_protections != NULL || cache->type != CACHE_TYPE_RAM
+		|| cache->source != NULL || !cache->consumers.IsEmpty()) {
+		return B_NOT_ALLOWED;
+	}
+	if (address < area->Base() || size > area->Size()
+		|| address - area->Base() > area->Size() - size) {
+		return B_BAD_VALUE;
+	}
+
+	addr_t offset = address - area->Base();
+	for (VMArea* view = cache->areas.First(); view != NULL;
+		view = cache->areas.GetNext(view)) {
+		// Support whole-area clones. Leave partial views, wired pages
+		// and copy-on-write caches untouched.
+		if (view->cache_offset != area->cache_offset || view->Size() != area->Size()
+			|| view->wiring != B_NO_LOCK || view->IsWired(view->Base() + offset, size)) {
+			return B_BUSY;
+		}
+	}
+
+	for (VMArea* view = cache->areas.First(); view != NULL;
+		view = cache->areas.GetNext(view)) {
+		unmap_pages(view, view->Base() + offset, size);
+	}
+	cache->Discard(area->cache_offset + offset, size);
+	return B_OK;
+}
+
+
 status_t
 _user_memory_advice(void* _address, size_t size, uint32 advice)
 {
@@ -7292,6 +7340,9 @@ _user_memory_advice(void* _address, size_t size, uint32 advice)
 
 		case MADV_DONTNEED:
 			return dont_need_address_range(address, size);
+
+		case MADV_REMOVE:
+			return remove_shared_pages(address, size);
 
 		case MADV_FREE:
 		{

@@ -22,11 +22,15 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 
 #include <Autolock.h>
 
 #include "ServerApp.h"
 #include "ServerMemoryAllocator.h"
+
+
+static const size_t kDedicatedSize = 1024 * 1024;
 
 
 typedef block_list::Iterator block_iterator;
@@ -67,11 +71,13 @@ ClientMemoryAllocator::~ClientMemoryAllocator()
 void*
 ClientMemoryAllocator::Allocate(size_t size, block** _address)
 {
+	BAutolock locker(fLock);
+	if (size == 0 || size > SIZE_MAX - (B_PAGE_SIZE - 1))
+		return NULL;
+
 	// A detached allocator no longer allows any further allocations
 	if (fApplication == NULL)
 		return NULL;
-
-	BAutolock locker(fLock);
 
 	// Search best matching free block from the list
 
@@ -79,7 +85,7 @@ ClientMemoryAllocator::Allocate(size_t size, block** _address)
 	struct block* block;
 	struct block* best = NULL;
 
-	while ((block = iterator.Next()) != NULL) {
+	while (size < kDedicatedSize && (block = iterator.Next()) != NULL) {
 		if (block->size >= size && (best == NULL || block->size < best->size))
 			best = block;
 	}
@@ -95,7 +101,7 @@ ClientMemoryAllocator::Allocate(size_t size, block** _address)
 	// We need to split the chunk into two parts: the one to keep
 	// and the one to give away
 
-	if (best->size == size) {
+	if (best->size == size || best->chunk->dedicated) {
 		// The simple case: the free block has exactly the size we wanted to have
 		fFreeBlocks.Remove(best);
 		*_address = best;
@@ -185,6 +191,27 @@ ClientMemoryAllocator::Free(block* freeBlock)
 		delete_area(chunk->area);
 
 		free(chunk);
+		return;
+	}
+
+	struct chunk* chunk = freeBlock->chunk;
+	size_t start = freeBlock->base - chunk->base;
+	size_t end = start + freeBlock->size;
+	size_t firstPage = (start + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1);
+	size_t lastPage = end & ~(size_t)(B_PAGE_SIZE - 1);
+	if (lastPage <= firstPage)
+		return;
+
+	size_t unused = lastPage - firstPage;
+	if (end == chunk->size && resize_area(chunk->area, firstPage) == B_OK) {
+		chunk->size = firstPage;
+		freeBlock->size -= unused;
+		if (freeBlock->size == 0) {
+			fFreeBlocks.Remove(freeBlock);
+			free(freeBlock);
+		}
+	} else {
+		madvise(chunk->base + firstPage, unused, MADV_REMOVE);
 	}
 }
 
@@ -226,14 +253,18 @@ ClientMemoryAllocator::Dump()
 struct block*
 ClientMemoryAllocator::_AllocateChunk(size_t size)
 {
+	bool dedicated = size >= kDedicatedSize;
 	// round up to multiple of page size
 	size = (size + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
 
 	// At first, try to resize our existing areas
 
 	chunk_iterator iterator = fChunks.GetIterator();
-	struct chunk* chunk;
-	while ((chunk = iterator.Next()) != NULL) {
+	struct chunk* chunk = NULL;
+	while (!dedicated && (chunk = iterator.Next()) != NULL) {
+		if (chunk->dedicated || size > SIZE_MAX - chunk->size)
+			continue;
+
 		// Extend a free block at the end before adding a separate block. In
 		// particular, successively larger temporary bitmaps should reuse the
 		// old bitmap's space rather than grow the area by each bitmap's size.
@@ -302,6 +333,7 @@ ClientMemoryAllocator::_AllocateChunk(size_t size)
 
 		// add chunk to list
 
+		chunk->dedicated = dedicated;
 		chunk->area = area;
 		chunk->base = address;
 		chunk->size = size;

@@ -23,6 +23,7 @@ struct chunk : DoublyLinkedListLinkImpl<struct chunk> {
 	area_id	area;
 	uint8*	base;
 	size_t	size;
+	bool	dedicated;
 };
 
 struct block : DoublyLinkedListLinkImpl<struct block> {
