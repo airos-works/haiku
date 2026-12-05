@@ -172,6 +172,9 @@ AddNewDriversToPackage disk virtual :
 	ram_disk
 	virtio_block@arm,arm64,riscv64
 	;
+AddNewDriversToPackage gpio :
+	mars_status_led@riscv64
+	;
 # apple_agx: the M1's GPU (on; "enable false" in its settings switches it
 # off, docs/apple-silicon/LAB.md)
 AddNewDriversToPackage graphics :
