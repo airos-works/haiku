@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <ctype.h>
 #include <math.h>
+#include <strings.h>
+#include <string.h>
 
 
 static const int kSamples = 32;
@@ -219,5 +221,24 @@ SwipeDecoder::Decode(const std::vector<SwipePoint>& finger, size_t count) const
 	std::vector<const char*> words;
 	for (size_t i = 0; i < count; i++)
 		words.push_back(scored[i].second);
+	return words;
+}
+
+
+std::vector<const char*>
+SwipeDecoder::Complete(const char* prefix, size_t count)
+{
+	std::vector<const char*> words;
+	size_t length = strlen(prefix);
+	if (length == 0 || count == 0)
+		return words;
+	for (const SwipeWord& candidate : kSwipeWords) {
+		if (strncasecmp(prefix, candidate.word, length) == 0
+			&& candidate.word[length] != '\0') {
+			words.push_back(candidate.word);
+			if (words.size() == count)
+				break;
+		}
+	}
 	return words;
 }

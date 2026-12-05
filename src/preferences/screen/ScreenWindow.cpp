@@ -428,68 +428,34 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 	// keyboard is taken off. Only where the accelerometers or the firmware
 	// tell; the screen is turned only after a hinge.
 	fUprightBox = NULL;
-	fTabletViewMenu = NULL;
-	fTabletViewField = NULL;
 	bool hasHinge = false;
-	bool hasSwitch = false;
 	int hinge = open_tablet_mode_device();
 	if (hinge >= 0) {
 		hinge_state state;
 		memset(&state, 0, sizeof(state));
 		state.version = ACCELEROMETER_API_VERSION;
-		if (ioctl(hinge, HINGE_GET_STATE, &state, sizeof(state)) == 0
-			&& (state.flags & HINGE_STATE_SWITCH) != 0) {
-			// a switch the firmware is not yet believed about may not be one
-			hasSwitch = state.mode != HINGE_MODE_UNKNOWN;
-		} else
-			hasHinge = true;
+		hasHinge = ioctl(hinge, HINGE_GET_STATE, &state, sizeof(state)) != 0
+			|| (state.flags & HINGE_STATE_SWITCH) == 0;
 		close(hinge);
 	}
-	if (hasHinge || hasSwitch) {
+	if (hasHinge) {
 		TabletModeSettings tablet;
 		tablet.Load();
 
-		if (hasHinge) {
-			fUprightBox = new BCheckBox("upright",
-				B_TRANSLATE("Keep the screen upright in tent and tablet modes"),
-				new BMessage(kMsgUprightRotation));
-			fUprightBox->SetToolTip(B_TRANSLATE("Folded into a tent, or held "
-				"as a tablet with the hinge at the top, the screen is turned "
-				"the right way up."));
-			fUprightBox->SetValue(tablet.uprightRotation
-				? B_CONTROL_ON : B_CONTROL_OFF);
-		}
+		fUprightBox = new BCheckBox("upright",
+			B_TRANSLATE("Keep the screen upright in tent and tablet modes"),
+			new BMessage(kMsgUprightRotation));
+		fUprightBox->SetToolTip(B_TRANSLATE("Folded into a tent, or held "
+			"as a tablet with the hinge at the top, the screen is turned "
+			"the right way up."));
+		fUprightBox->SetValue(tablet.uprightRotation
+			? B_CONTROL_ON : B_CONTROL_OFF);
 
-		fTabletViewMenu = new BPopUpMenu("tablet view", true, true);
-		BMessage* message = new BMessage(kMsgTabletView);
-		message->AddInt32("view", BPrivate::TABLET_VIEW_DESKTOP);
-		BMenuItem* desktop = new BMenuItem(B_TRANSLATE("Desktop"), message);
-		fTabletViewMenu->AddItem(desktop);
-		message = new BMessage(kMsgTabletView);
-		message->AddInt32("view", BPrivate::TABLET_VIEW_MOBILE);
-		BMenuItem* mobile = new BMenuItem(
-			B_TRANSLATE("air/OS Mobile (experimental)"), message);
-		fTabletViewMenu->AddItem(mobile);
-		(tablet.view == BPrivate::TABLET_VIEW_MOBILE ? mobile : desktop)
-			->SetMarked(true);
-		fTabletViewField = new BMenuField("tablet view",
-			B_TRANSLATE("In tablet mode:"), fTabletViewMenu);
-		fTabletViewField->SetToolTip(B_TRANSLATE("What the screen shows "
-			"while the keyboard is folded away or taken off: the desktop as "
-			"it is, or air/OS Mobile, a touch screen home screen with "
-			"full-screen apps and an on-screen keyboard."));
 	}
 	BGroupView* tabletGroup = new BGroupView(B_VERTICAL, B_USE_SMALL_SPACING);
-	if (fTabletViewField != NULL) {
-		if (fUprightBox != NULL)
-			tabletGroup->GroupLayout()->AddView(fUprightBox);
-		BLayoutBuilder::Group<>(tabletGroup)
-			.AddGroup(B_HORIZONTAL, 0)
-				.Add(fTabletViewField->CreateLabelLayoutItem())
-				.Add(fTabletViewField->CreateMenuBarLayoutItem())
-				.AddGlue()
-				.End();
-	} else
+	if (fUprightBox != NULL)
+		tabletGroup->GroupLayout()->AddView(fUprightBox);
+	else
 		tabletGroup->Hide();
 
 	// The details of the selected display, on the right
@@ -2333,18 +2299,10 @@ ScreenWindow::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgUprightRotation:
-		case kMsgTabletView:
 		{
 			// take effect at once: tablet_server follows the file
-			TabletModeSettings tablet;
-			tablet.Load();
-			if (message->what == kMsgUprightRotation)
-				tablet.uprightRotation = fUprightBox->Value() == B_CONTROL_ON;
-			else {
-				tablet.view = (BPrivate::tablet_view)message->GetInt32("view",
-					BPrivate::TABLET_VIEW_DESKTOP);
-			}
-			if (tablet.Save() == B_OK) {
+			bool upright = fUprightBox->Value() == B_CONTROL_ON;
+			if (TabletModeSettings::SetRotation(upright) == B_OK) {
 				BMessenger(TABLET_SERVER_SIGNATURE).SendMessage(
 					BPrivate::kMsgTabletSettingsChanged);
 			}

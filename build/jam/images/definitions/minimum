@@ -197,6 +197,7 @@ SYSTEM_PREFERENCES = [ FFilterByBuildFeatures
 	Keymap
 	Locale
 	MCP
+	Mobile
 	Network
 	WiFi
 	Notifications

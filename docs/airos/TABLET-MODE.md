@@ -71,8 +71,7 @@ again.
 
 `tablet_server` (started at login, `src/servers/tablet`; it quits at once on
 a machine without `/dev/sensor/hinge/0`) follows the hinge and does what the
-Screen preferences say. Both settings only show there on a machine with the
-hinge sensor.
+Mobile preferences specify for the tablet view. Screen preferences control rotation on machines with a hinge sensor.
 
 - **Keep the screen upright in tent and tablet modes** (on by default).
   Folded into a tent, the panel is upside down; a tablet is upside down
@@ -82,7 +81,7 @@ hinge sensor.
   way up or down, and further than to the side, twice in a row). While it
   cannot tell, because the machine lies flat, a tent or a tablet is turned
   and a stand is not. As a laptop the picture is always the right way.
-- **In tablet mode: Desktop** (the default) leaves the desktop as it is, but
+- **Keep the desktop** (the default) leaves the desktop as it is, but
   for the touch screen: while the machine is folded, a finger that moves
   scrolls what is under it and a long press is the secondary click, as in
   the mobile shell (tablet_server hands the `mobile_touch` input_server

@@ -9,10 +9,9 @@
 /*	TaskSwitcher: a card for every open window. Tap a card to switch to it,
 	tap its close button to close it, tap anywhere else to go back.
 
-	A card shows its window as it looked when the switcher opened: the one in
-	front is cut from the picture of the screen, a covered one draws itself
-	for the card (read_window_bitmap()). A minimized window, or one that did
-	not draw in time, shows as it last did, or its application's icon.
+	Visible windows supply a screen crop or an offscreen redraw. Keep a
+	thumbnail when minimizing a window and request a redraw if the shell
+	started after it was minimized. The icon is a fallback when capture fails.
 */
 
 #include "Overlay.h"
@@ -35,6 +34,7 @@ public:
 
 			void				Open(const std::vector<TrackedWindow>& windows);
 			void				Close();
+			void				Capture(const TrackedWindow& window);
 
 protected:
 	virtual	void				RenderContent(BView* view);
@@ -51,8 +51,7 @@ private:
 
 			BRect				_CloseFrame(const Card& card) const;
 			void				_Clear();
-			void				_TakePreview(const TrackedWindow& window,
-									const Card& card, bool front);
+
 
 			std::vector<Card>	fCards;
 			// kept between openings, by window token
@@ -60,6 +59,7 @@ private:
 
 			int32				fPage;
 			int32				fPageSize;
+			bool			fTracking = false;
 			BPoint			fDown;
 			int32				fPressed;
 			bool				fPressedClose;

@@ -73,6 +73,7 @@ enum {
 
 // from the touch filter to the application that set the area
 enum {
+	kMsgEdgeBack		= 'mEBk',
 	kMsgTouchBegan		= 'tchB',	// "where": BPoint, a finger came down
 	kMsgTouchSelected	= 'tchS'	// "where": BPoint, where the finger
 									// lifted after selecting; "from":
@@ -91,6 +92,7 @@ struct mobile_key {
 
 // what a finger does in the area
 enum {
+	kTouchEdgeBack		= 0x04,
 	kTouchScroll		= 0x01,	// moving scrolls instead of dragging
 	kTouchSelect		= 0x02	// held still, it selects text (a double
 								// click held down) instead of clicking the

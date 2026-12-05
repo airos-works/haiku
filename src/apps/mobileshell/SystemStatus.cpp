@@ -7,6 +7,8 @@
 
 #include "SystemStatus.h"
 
+#include "../../shared/net/WirelessNetworkList.h"
+
 #include <DateFormat.h>
 #include <Directory.h>
 #include <Entry.h>
@@ -28,6 +30,7 @@ static void
 read_battery(SystemStatus& status)
 {
 	status.hasBattery = false;
+	status.charging = false;
 	status.batteryLevel = 0;
 
 	// the driver PowerStatus reads
@@ -45,16 +48,18 @@ read_battery(SystemStatus& status)
 		if (ioctl(fd, GET_BATTERY_INFO, &info, sizeof(info)) == 0
 			&& ioctl(fd, GET_EXTENDED_BATTERY_INFO, &extended,
 				sizeof(extended)) == 0
+			&& info.capacity != (uint32)-1
 			&& extended.last_full_charge > 0
 			&& extended.last_full_charge != (uint32)-1) {
 			status.hasBattery = true;
+			status.charging |= (info.state & BATTERY_CHARGING) != 0;
 			remaining += info.capacity;
 			full += extended.last_full_charge;
 		}
 		close(fd);
 	}
 	if (status.hasBattery && full > 0)
-		status.batteryLevel = remaining / full;
+		status.batteryLevel = std::clamp(remaining / full, 0.0f, 1.0f);
 }
 
 
@@ -63,6 +68,7 @@ read_network(SystemStatus& status)
 {
 	status.network = kNetworkOffline;
 	status.networkName = "";
+	status.wirelessBars = 0;
 
 	BNetworkRoster& roster = BNetworkRoster::Default();
 	BNetworkInterface interface;
@@ -90,9 +96,10 @@ read_network(SystemStatus& status)
 			wireless_network network;
 			uint32 networkCookie = 0;
 			status.network = kNetworkWireless;
-			if (device.GetNextAssociatedNetwork(networkCookie, network) == B_OK)
+			if (device.GetNextAssociatedNetwork(networkCookie, network) == B_OK) {
 				status.networkName = network.name;
-			else
+				status.wirelessBars = WirelessSignalBars(network);
+			} else
 				status.networkName = "Wi-Fi";
 			return;
 		}

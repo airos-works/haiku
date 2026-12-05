@@ -114,10 +114,11 @@ class UtilityBitmap;
 // windows cover included.
 class WindowCaptureRequest : public BReferenceable {
 public:
-								WindowCaptureRequest(ServerBitmap* target);
+								WindowCaptureRequest(ServerBitmap* target, bool minimized);
 	virtual						~WindowCaptureRequest();
 
 			BReference<ServerBitmap> target;
+			bool				minimized;
 			sem_id				done;
 			status_t			result;
 };
@@ -212,6 +213,7 @@ public:
 			bool				NeedsUpdate() const
 									{ return fUpdateRequested; }
 
+			bool				CanDraw() const { return fCaptureSession || IsVisible(); }
 			DrawingEngine*		GetDrawingEngine() const
 									{ return fCaptureSession
 										? fCaptureEngine.Get()
@@ -226,6 +228,7 @@ public:
 			status_t			QueueCapture(WindowCaptureRequest* request);
 			void				CancelCapture(WindowCaptureRequest* request);
 			void				StartCapture();
+			bool				CanCaptureMinimized() const;
 
 			// managing a region pool
 			::RegionPool*		RegionPool()

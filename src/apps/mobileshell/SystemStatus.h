@@ -23,6 +23,8 @@ enum NetworkState {
 struct SystemStatus {
 	NetworkState	network;
 	BString			networkName;	// interface, or the Wi-Fi network
+	int32			wirelessBars;
+	bool			charging;
 	bool			hasBattery;
 	float			batteryLevel;	// 0..1, when hasBattery
 

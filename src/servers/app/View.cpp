@@ -553,7 +553,7 @@ void
 View::_UpdateOverlayView() const
 {
 	Overlay* overlay = _Overlay();
-	if (overlay == NULL)
+	if (overlay == NULL || (fWindow != NULL && fWindow->IsHidden()))
 		return;
 
 	IntRect destination = fBitmapDestination;

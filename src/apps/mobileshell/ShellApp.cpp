@@ -29,6 +29,7 @@
 #include "WindowTracker.h"
 
 #include <MobileKit.h>
+#include <MobileLauncherSettings.h>
 
 #include <Application.h>
 #include <MessageRunner.h>
@@ -106,6 +107,7 @@ private:
 			BRect				fScreen;
 			bool				fRestoreOnly;
 			bool				fStarted;
+			bool				fGestures = false;
 
 			HomeWindow*			fHome;
 			PanelWindow*		fStatusBar;
@@ -123,6 +125,7 @@ private:
 			BMessageRunner*		fTrackRunner;
 			int32				fPolls;
 			bool				fKeyboardShown;
+			BMessenger			fFolderEditor;
 			mobile_hold_area	fHoldArea;	// as the touch filter has it
 
 			// where the applications asked for a finger to be a mouse
@@ -223,7 +226,10 @@ ShellApp::ReadyToRun()
 	fStatusBar->AddChild(fStatusView);
 
 	fNavBar = new PanelWindow(BRect(0, 0, 10, 10), "Navigation");
-	fNavBar->AddChild(new NavBarView(fNavBar->Bounds()));
+	BMessage settings;
+	MobileLauncher::Read(MobileLauncher::kPreferences, settings);
+	fGestures = settings.GetBool("gestures", false);
+	fNavBar->AddChild(new NavBarView(fNavBar->Bounds(), fGestures));
 
 	fKeyboard = new PanelWindow(BRect(0, 0, 10, 10), "Keyboard");
 	fKeyboardView = new KeyboardView(fKeyboard->Bounds());
@@ -236,6 +242,12 @@ ShellApp::ReadyToRun()
 	fTasksWindow = new OverlayWindow(BRect(0, 0, 10, 10), "Task switcher");
 	fTasks = new TaskSwitcherView(fTasksWindow->Bounds());
 	fTasksWindow->AddChild(fTasks);
+	fTracker.beforeMinimize = [this](const TrackedWindow& window) {
+		if (fTasksWindow->Lock()) {
+			fTasks->Capture(window);
+			fTasksWindow->Unlock();
+		}
+	};
 
 	fEditMenu = new EditMenuWindow();
 
@@ -361,7 +373,7 @@ ShellApp::MessageReceived(BMessage* message)
 			// No application on the screen, no keyboard: the windows that
 			// going home minimizes pass the focus along as they go, and the
 			// last word on it may have been a text field's.
-			if (fTracker.Front() == NULL && fKeyboardShown)
+			if (fTracker.Front() == NULL && fKeyboardShown && !fFolderEditor.IsValid())
 				_SetKeyboard(false);
 			_UpdateHoldArea();
 			break;
@@ -381,6 +393,44 @@ ShellApp::MessageReceived(BMessage* message)
 			_UpdateHoldArea();
 			break;
 
+		case MobileLauncher::kChanged:
+		{
+			BMessage settings;
+			MobileLauncher::Read(MobileLauncher::kPreferences, settings);
+			fGestures = settings.GetBool("gestures", false);
+			if (fNavBar->Lock()) {
+				static_cast<NavBarView*>(fNavBar->ChildAt(0))->SetGestures(fGestures);
+				fNavBar->Unlock();
+			}
+			fHome->PostMessage(MobileLauncher::kChanged, fHome->View());
+			_UpdateHoldArea();
+			break;
+		}
+		case kMsgEdgeBack:
+			if (!fGestures)
+				break;
+			if (fKeyboardShown)
+				_SetKeyboard(false);
+			else if (const TrackedWindow* front = fTracker.Front()) {
+				BMessage back(BMobileKit::B_MOBILE_NAVIGATE_BACK), reply;
+				if (front->messenger.SendMessage(&back, &reply, 50000, 150000) == B_OK
+					&& reply.HasBool("handled")) {
+					if (!reply.GetBool("handled", false))
+						fTracker.Minimize(front->token);
+					break;
+				}
+				// Older Mobile Kit navigation controllers and native Haiku apps
+				// already handle Escape as Back.
+				mobile_key key = {};
+				key.key = 1;
+				key.raw = key.bytes[0] = B_ESCAPE;
+				port_id port = find_port(MOBILE_KEYBOARD_PORT);
+				if (port >= 0)
+					write_port_etc(port, kMobileKey, &key, sizeof(key),
+						B_RELATIVE_TIMEOUT, 0);
+			}
+			break;
+
 		case kMsgTouchBegan:
 		{
 			// From the touch filter: a finger came down on an application.
@@ -388,6 +438,10 @@ ShellApp::MessageReceived(BMessage* message)
 			BPoint where;
 			if (message->FindPoint("where", &where) != B_OK)
 				break;
+			if (fKeyboardShown && fKeyboard->Lock()) {
+				fKeyboardView->EndComposition();
+				fKeyboard->Unlock();
+			}
 			if (fEditMenu->Lock()) {
 				bool on = !fEditMenu->IsHidden()
 					&& fEditMenu->Frame().Contains(where);
@@ -436,6 +490,8 @@ ShellApp::MessageReceived(BMessage* message)
 		}
 
 		case kMsgGoHome:
+			if (fFolderEditor.IsValid())
+				fFolderEditor.SendMessage(B_QUIT_REQUESTED);
 			_DismissEditMenu();
 			_HideOverlays();
 			_SetKeyboard(false);
@@ -454,6 +510,21 @@ ShellApp::MessageReceived(BMessage* message)
 				fHome->Unlock();
 			}
 			break;
+
+		case kMsgSwitchApp:
+		{
+			_HideOverlays();
+			_SetKeyboard(false);
+			fTracker.Update();
+			const TrackedWindow* front = fTracker.Front();
+			for (const TrackedWindow& window : fTracker.Windows()) {
+				if (window.mobile && &window != front) {
+					fTracker.Activate(window.token);
+					break;
+				}
+			}
+			break;
+		}
 
 		case kMsgShowTasks:
 			if (fDrawerWindow->Lock()) {
@@ -515,14 +586,21 @@ ShellApp::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMsgFolderEditor:
+			message->FindMessenger("editor", &fFolderEditor);
+			break;
+
 		case kMsgTextFocus:
 		{
 			// From the keyboard add-on: the keyboard comes up with a text
 			// field and goes with it.
 			bool text = message->GetBool("text", false);
 			team_id team = message->GetInt32("team", -1);
-			if (team == Team())
+			if (team == Team()) {
+				if (fFolderEditor.IsValid())
+					_SetKeyboard(text);
 				break;
+			}
 			app_info info;
 			if (!text && team >= 0
 				&& be_roster->GetRunningAppInfo(team, &info) == B_OK
@@ -849,6 +927,8 @@ ShellApp::_UpdateHoldArea()
 		area.right = work.right;
 		area.bottom = work.bottom;
 		area.flags = kTouchScroll;
+		if (fGestures)
+			area.flags |= kTouchEdgeBack;
 		app_info info;
 		if (be_roster->GetRunningAppInfo(front->team, &info) != B_OK
 			|| strcmp(info.signature, kTrackerSignature) != 0) {

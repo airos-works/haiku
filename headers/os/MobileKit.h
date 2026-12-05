@@ -101,6 +101,9 @@ namespace BMobileKit {
 // Sent to each adopted window before the shell fits or restores its frame.
 // A floating primary window replies with "primary" = true. Palettes and
 // auxiliary windows keep their regular window-manager semantics.
+// A system Back gesture. Prepared windows invoke their visible Back button
+// and reply with whether they navigated. At the root the shell leaves the app.
+const uint32 B_MOBILE_NAVIGATE_BACK = 'mVgb';
 const uint32 B_MOBILE_WINDOW_QUERY = 'mVwq';
 const uint32 B_MOBILE_VIEW_CHANGED = 'mVch'; // "mobile" (bool)
 
@@ -121,6 +124,29 @@ public:
 	{
 		BMessage reply(B_REPLY);
 		reply.AddBool("prepared", true);
+		message->SendReply(&reply);
+		return B_SKIP_MESSAGE;
+	}
+};
+
+inline bool InvokeBack(BView* view);
+
+class GestureBackFilter : public BMessageFilter {
+public:
+	GestureBackFilter()
+		:
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, B_MOBILE_NAVIGATE_BACK)
+	{
+	}
+
+	virtual filter_result Filter(BMessage* message, BHandler** target)
+	{
+		BWindow* window = dynamic_cast<BWindow*>(Looper());
+		bool handled = false;
+		for (int32 i = 0; window != NULL && !handled && i < window->CountChildren(); i++)
+			handled = InvokeBack(window->ChildAt(i));
+		BMessage reply(B_REPLY);
+		reply.AddBool("handled", handled);
 		message->SendReply(&reply);
 		return B_SKIP_MESSAGE;
 	}
@@ -152,8 +178,10 @@ PrepareWindow(BWindow* window, ChangeView change, bool filePanel = false)
 			known = known || (!filter->FiltersAnyCommand()
 				&& filter->Command() == 'mVpd');
 		}
-		if (!known)
+		if (!known) {
 			window->AddCommonFilter(new Detail::PreparedFilter);
+			window->AddCommonFilter(new Detail::GestureBackFilter);
+		}
 		Detail::SetPresentation(window, false);
 		Detail::InstallKeyboardRoute(window);
 	}
@@ -2616,6 +2644,7 @@ public:
 	}
 
 	void SetGlyph(Glyph glyph) { fGlyph = glyph; InvalidateLayout(); Invalidate(); }
+	ButtonShape Shape() const { return fShape; }
 	Glyph GetGlyph() const { return fGlyph; }
 
 	// A picture in place of the glyph (version 5): a template icon takes
@@ -2935,6 +2964,23 @@ private:
 	BString fBadge;
 	bool fProminent = false;
 };
+
+
+inline bool
+Detail::InvokeBack(BView* view)
+{
+	if (view->IsHidden())
+		return false;
+	MetalButton* button = dynamic_cast<MetalButton*>(view);
+	if (button != NULL && button->Shape() == B_BACK_BUTTON && button->IsEnabled())
+		return button->Invoke() == B_OK;
+	for (int32 i = view->CountChildren() - 1; i >= 0; i--) {
+		if (InvokeBack(view->ChildAt(i)))
+			return true;
+	}
+	return false;
+}
+
 
 
 // #pragma mark - NowPlayingDisplay

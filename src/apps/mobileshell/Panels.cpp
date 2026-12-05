@@ -103,8 +103,9 @@ StatusBarView::Draw(BRect updateRect)
 			(int)(fStatus.batteryLevel * 100 + 0.5f));
 		float width = StringWidth(percent);
 		DrawString(percent, BPoint(icon.right - width, baseline));
-		icon.OffsetBy(-width - S(4) - size, 0);
-		draw_glyph(this, kGlyphBattery, icon, textColor,
+		icon.OffsetBy(-ceilf(width) - S(3), 0);
+		draw_glyph(this, fStatus.charging ? kGlyphCharging : kGlyphBattery,
+			icon, textColor,
 			fStatus.batteryLevel);
 	} else
 		draw_glyph(this, kGlyphPlug, icon, textColor);
@@ -116,7 +117,8 @@ StatusBarView::Draw(BRect updateRect)
 	else if (fStatus.network == kNetworkWired)
 		network = kGlyphWired;
 	draw_glyph(this, network, icon,
-		fStatus.network == kNetworkOffline ? Theme::kTextDim : textColor);
+		fStatus.network == kNetworkOffline ? Theme::kTextDim : textColor,
+		fStatus.wirelessBars / 4.0f);
 
 	if (fNetwork) {
 		// the network activity wheel: twelve spokes, one bright
@@ -231,13 +233,24 @@ StatusBarView::MessageReceived(BMessage* message)
 // #pragma mark - NavBarView
 
 
-NavBarView::NavBarView(BRect frame)
+NavBarView::NavBarView(BRect frame, bool gestures)
 	:
 	BView(frame, "navigation", B_FOLLOW_ALL,
 		B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE),
+	fGestures(gestures),
 	fPressed(kNone)
 {
 	SetViewColor(B_TRANSPARENT_COLOR);
+}
+
+
+void
+NavBarView::SetGestures(bool enabled)
+{
+	fGestures = enabled;
+	fTracking = false;
+	fPressed = kNone;
+	Invalidate();
 }
 
 
@@ -251,7 +264,14 @@ NavBarView::Draw(BRect updateRect)
 		kGlyphTasks, kGlyphHome, kGlyphClose, kGlyphKeyboard
 	};
 
-	for (int32 i = 0; i < kButtonCount; i++) {
+	if (fGestures) {
+		float x = floorf(Bounds().Width() / 2);
+		float y = floorf(Bounds().Height() / 2);
+		SetHighColor(Theme::kText);
+		FillRoundRect(BRect(x - S(56), y - S(3), x + S(56), y + S(3)),
+			S(3), S(3));
+	}
+	for (int32 i = fGestures ? kKeyboard : 0; i < kButtonCount; i++) {
 		BRect frame = _ButtonFrame(i);
 		if (i == fPressed) {
 			SetHighColor(Theme::kSurfaceRaised);
@@ -273,6 +293,8 @@ void
 NavBarView::MouseDown(BPoint where)
 {
 	fPressed = _ButtonAt(where);
+	fTracking = true;
+	fRaisedAt = 0;
 	fDownPoint = where;
 	SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
 	Invalidate();
@@ -283,6 +305,18 @@ void
 NavBarView::MouseMoved(BPoint where, uint32 transit,
 	const BMessage* dragMessage)
 {
+	if (fGestures) {
+		if (fTracking && fDownPoint.y - where.y >= swipe_distance()) {
+			if (fRaisedAt == 0) {
+				fRaisedAt = system_time();
+				BMessage hold('nHld');
+				hold.AddInt64("raised", fRaisedAt);
+				BMessageRunner::StartSending(BMessenger(this), &hold, 260000, 1);
+			}
+		} else
+			fRaisedAt = 0;
+		return;
+	}
 	// Swiping up from the panel opens the task switcher.
 	if (fPressed != kNone && fDownPoint.y - where.y > swipe_distance()) {
 		fPressed = kNone;
@@ -293,11 +327,42 @@ NavBarView::MouseMoved(BPoint where, uint32 transit,
 
 
 void
+NavBarView::MessageReceived(BMessage* message)
+{
+	if (message->what == 'nHld') {
+		if (fGestures && fTracking && fRaisedAt != 0
+			&& message->GetInt64("raised", 0) == fRaisedAt) {
+			fTracking = false;
+			be_app->PostMessage(kMsgShowTasks);
+		}
+		return;
+	}
+	BView::MessageReceived(message);
+}
+
+
+void
 NavBarView::MouseUp(BPoint where)
 {
 	int32 pressed = fPressed;
 	fPressed = kNone;
 	Invalidate();
+	if (!fTracking)
+		return;
+	fTracking = false;
+	if (fGestures && fDownPoint.y - where.y >= swipe_distance()
+		&& fDownPoint.y - where.y > fabsf(where.x - fDownPoint.x)) {
+		be_app->PostMessage(fRaisedAt != 0 && system_time() - fRaisedAt >= 260000
+			? kMsgShowTasks : kMsgGoHome);
+		return;
+	}
+	if (fGestures && fabsf(where.x - fDownPoint.x) > S(72)
+		&& fabsf(where.y - fDownPoint.y) < swipe_distance()) {
+		be_app->PostMessage(kMsgSwitchApp);
+		return;
+	}
+	if (fGestures && pressed != kKeyboard)
+		return;
 	if (pressed == kNone || _ButtonAt(where) != pressed)
 		return;
 

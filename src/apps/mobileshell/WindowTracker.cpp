@@ -175,8 +175,11 @@ WindowTracker::Update()
 						(BHandler*)NULL, kSendTimeout) == B_OK;
 					if (window.adopted)
 						_Fit(window, true);
-				} else if (!window.minimized)
+				} else if (!window.minimized) {
+					if (beforeMinimize)
+						beforeMinimize(window);
 					do_window_action(window.token, B_MINIMIZE_WINDOW, BRect(), false);
+				}
 			}
 		} else if (!window.minimized && window.frame != _TargetFrame(window))
 			_Fit(window, false);
@@ -247,12 +250,22 @@ WindowTracker::Close(int32 token)
 
 
 void
+WindowTracker::Minimize(int32 token)
+{
+	const TrackedWindow* window = _Find(token);
+	if (window != NULL && !window->minimized) {
+		if (beforeMinimize)
+			beforeMinimize(*window);
+		do_window_action(token, B_MINIMIZE_WINDOW, BRect(), false);
+	}
+}
+
+
+void
 WindowTracker::MinimizeAll()
 {
-	for (const TrackedWindow& window : fWindows) {
-		if (!window.minimized)
-			do_window_action(window.token, B_MINIMIZE_WINDOW, BRect(), false);
-	}
+	for (const TrackedWindow& window : fWindows)
+		Minimize(window.token);
 }
 
 

@@ -668,8 +668,10 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			BReference<ServerBitmap> bitmap(GetBitmap(bitmapToken), true);
 			bool drawn = false;
+			bool thumbnail = false;
+			link.Read<bool>(&thumbnail);
 			status_t status = fDesktop->ReadWindowBitmap(windowToken,
-				bitmap.Get(), timeout, drawn);
+				bitmap.Get(), timeout, drawn, thumbnail);
 			fLink.StartMessage(status);
 			if (status == B_OK)
 				fLink.Attach<bool>(drawn);

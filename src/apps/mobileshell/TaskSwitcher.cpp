@@ -14,6 +14,7 @@
 #include <Bitmap.h>
 #include <NodeInfo.h>
 #include <Roster.h>
+#include <Screen.h>
 #include <Window.h>
 
 #include <WindowInfo.h>
@@ -56,7 +57,7 @@ void
 TaskSwitcherView::Open(const std::vector<TrackedWindow>& windows)
 {
 	_Clear();
-	// The picture of the screen: the window in front is cut from it.
+	// Take the overlay backdrop before showing any cards.
 	Prepare();
 
 	// Cards the shape of the windows: three across a wide screen, two
@@ -72,9 +73,9 @@ TaskSwitcherView::Open(const std::vector<TrackedWindow>& windows)
 		height = available - kGap;
 	int32 rows = std::max((int32)1, (int32)(available / (height + kGap)));
 
+	fTracking = false;
 	fPage = 0;
 	fPageSize = rows * columns;
-	bool front = true;
 	for (const TrackedWindow& window : windows) {
 		int32 index = fCards.size() % fPageSize;
 
@@ -110,10 +111,8 @@ TaskSwitcherView::Open(const std::vector<TrackedWindow>& windows)
 			area.left + floorf((area.Width() + 1 - previewWidth) / 2),
 			area.top + floorf((area.Height() + 1 - previewHeight) / 2));
 
-		if (!window.minimized && (int32)fCards.size() < fPageSize) {
-			_TakePreview(window, card, front);
-			front = false;
-		}
+		if (!window.minimized || fPreviews.count(window.token) == 0)
+			Capture(window);
 		fCards.push_back(card);
 	}
 
@@ -137,52 +136,38 @@ TaskSwitcherView::Open(const std::vector<TrackedWindow>& windows)
 
 /*!	The window as it looks now, at the size of its card's preview. */
 void
-TaskSwitcherView::_TakePreview(const TrackedWindow& window, const Card& card,
-	bool front)
+TaskSwitcherView::Capture(const TrackedWindow& window)
 {
 	BRect frame = window.frame;
+	if (!frame.IsValid())
+		return;
 	BRect whole = frame.OffsetToCopy(B_ORIGIN);
-	const BBitmap* source = NULL;
-	BRect sourceRect;
-	BBitmap* drawn = NULL;
-
-	if (front && Backdrop() != NULL) {
-		source = Backdrop();
-		sourceRect = frame;
-	} else {
-		drawn = new BBitmap(whole, B_RGB32);
-		bool wasDrawn = false;
-		status_t status = drawn->InitCheck();
-		if (status == B_OK) {
-			status = BPrivate::read_window_bitmap(window.token, drawn,
-				kPreviewTimeout, &wasDrawn);
-		}
-		if (status == B_OK && wasDrawn) {
-			source = drawn;
-			sourceRect = whole;
-		} else if (status == B_OK && Backdrop() != NULL) {
-			// nothing covers it: it's on the screen
-			source = Backdrop();
-			sourceRect = frame;
-		}
+	BBitmap source(whole, B_RGB32);
+	bool drawn = false;
+	if (source.InitCheck() != B_OK || BPrivate::read_window_thumbnail(window.token,
+			&source, kPreviewTimeout, &drawn) != B_OK) {
+		return;
 	}
+	if (!drawn && (window.minimized
+		|| BScreen(Window()).ReadBitmap(&source, false, &frame) != B_OK))
+		return;
 
-	if (source != NULL) {
-		BRect bounds = card.previewFrame.OffsetToCopy(B_ORIGIN);
-		BBitmap* preview = new BBitmap(bounds, B_BITMAP_ACCEPTS_VIEWS,
-			B_RGB32);
-		BView* view = new BView(bounds, "preview", B_FOLLOW_NONE, 0);
-		preview->AddChild(view);
-		if (preview->Lock()) {
-			view->DrawBitmap(source, sourceRect, bounds,
-				B_FILTER_BITMAP_BILINEAR);
-			view->Sync();
-			preview->Unlock();
-		}
-		delete fPreviews[window.token];
-		fPreviews[window.token] = preview;
+	float scale = std::min(1.0f, 512.0f / (std::max(whole.Width(),
+		whole.Height()) + 1));
+	BRect bounds(0, 0, std::max(1.0f, roundf((whole.Width() + 1) * scale)) - 1,
+		std::max(1.0f, roundf((whole.Height() + 1) * scale)) - 1);
+	BBitmap* preview = new BBitmap(bounds, B_BITMAP_ACCEPTS_VIEWS, B_RGB32);
+	if (preview->InitCheck() != B_OK || !preview->Lock()) {
+		delete preview;
+		return;
 	}
-	delete drawn;
+	BView* view = new BView(bounds, "thumbnail", B_FOLLOW_NONE, 0);
+	preview->AddChild(view);
+	view->DrawBitmap(&source, whole, bounds, B_FILTER_BITMAP_BILINEAR);
+	view->Sync();
+	preview->Unlock();
+	delete fPreviews[window.token];
+	fPreviews[window.token] = preview;
 }
 
 
@@ -196,6 +181,7 @@ TaskSwitcherView::Close()
 void
 TaskSwitcherView::MouseDown(BPoint where)
 {
+	fTracking = true;
 	fPressed = -1;
 	fDown = where;
 	for (int32 i = fPage * fPageSize; i < (int32)fCards.size()
@@ -213,6 +199,10 @@ TaskSwitcherView::MouseDown(BPoint where)
 void
 TaskSwitcherView::MouseUp(BPoint where)
 {
+	// A swipe-and-hold can open the switcher before the finger lifts.
+	if (!fTracking)
+		return;
+	fTracking = false;
 	int32 pressed = fPressed;
 	fPressed = -1;
 	int32 lastPage = fCards.empty() ? 0 : (fCards.size() - 1) / fPageSize;
@@ -291,8 +281,13 @@ TaskSwitcherView::RenderContent(BView* view)
 		BRect previewFrame = card.previewFrame.OffsetByCopy(0, offset);
 		auto preview = fPreviews.find(card.token);
 		if (preview != fPreviews.end() && preview->second != NULL) {
+			// Screen and capture buffers are opaque RGB32. Their spare byte
+			// can contain any value, including zero in native widget fills.
+			view->PushState();
+			view->SetDrawingMode(B_OP_COPY);
 			view->DrawBitmap(preview->second, preview->second->Bounds(),
 				previewFrame, B_FILTER_BITMAP_BILINEAR);
+			view->PopState();
 		} else if (card.icon != NULL) {
 			BRect icon(0, 0, kIcon - 1, kIcon - 1);
 			icon.OffsetTo(previewFrame.left

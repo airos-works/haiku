@@ -47,6 +47,8 @@ public:
 									const std::vector<SwipePoint>& path,
 									size_t count) const;
 
+			static std::vector<const char*> Complete(const char* prefix, size_t count);
+
 private:
 			SwipePoint			fKeys[26];
 			bool				fHasKey[26];

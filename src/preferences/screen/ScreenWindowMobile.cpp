@@ -28,7 +28,6 @@
 #include <Spinner.h>
 #include <StringView.h>
 
-#include <TabletModeSettings.h>
 
 #include "Constants.h"
 
@@ -45,7 +44,6 @@ static const uint32 kMobileDisplay = 'msDs';	// "id"
 static const uint32 kMobileMenu = 'msMn';		// "menu", "item"
 static const uint32 kMobileToggle = 'msTg';		// "control"
 static const uint32 kMobileBrightness = 'msBr';	// "value", 0 to 255
-static const uint32 kMobileTablet = 'msTb';		// "view"
 static const uint32 kMobileWorkspaces = 'msWs';	// "columns" or "rows"
 static const uint32 kMobileCommand = 'msCm';	// "command"
 
@@ -214,23 +212,12 @@ ScreenWindow::_BuildPage(Page* page)
 			B_TRANSLATE("Opens the Backgrounds preferences"),
 			command_message(BUTTON_LAUNCH_BACKGROUNDS_MSG));
 
-		AddHeader(table, B_TRANSLATE("Tablet mode"));
-		TabletModeSettings tablet;
-		tablet.Load();
-		AddRow(table, B_TRANSLATE("In tablet mode"),
-			tablet.view == BPrivate::TABLET_VIEW_MOBILE
-				? B_TRANSLATE("air/OS Mobile (experimental)")
-				: B_TRANSLATE("Desktop"),
-			open_message("tablet", B_TRANSLATE("Tablet mode")));
 		if (fUprightBox != NULL) {
+			AddHeader(table, B_TRANSLATE("Rotation"));
 			AddSwitch(table, B_TRANSLATE("Keep the screen upright"),
 				B_TRANSLATE("In tent and tablet modes"),
 				fUprightBox->Value() == B_CONTROL_ON,
 				toggle_message(fUprightBox));
-		} else if (fTabletViewMenu == NULL) {
-			AddRow(table, B_TRANSLATE("No tablet mode sensor"),
-				B_TRANSLATE("This computer does not tell when it is folded"),
-				NULL);
 		}
 
 		AddHeader(table, B_TRANSLATE("Workspaces"));
@@ -399,24 +386,6 @@ ScreenWindow::_BuildPage(Page* page)
 		return;
 	}
 
-	if (id == "tablet") {
-		TabletModeSettings tablet;
-		tablet.Load();
-		AddHeader(table, B_TRANSLATE("When the keyboard is folded away"));
-		BMessage* message = new BMessage(kMobileTablet);
-		message->AddInt32("view", BPrivate::TABLET_VIEW_DESKTOP);
-		AddChoice(table, B_TRANSLATE("Desktop"),
-			tablet.view == BPrivate::TABLET_VIEW_DESKTOP, message,
-			B_TRANSLATE("The desktop as it is"));
-		message = new BMessage(kMobileTablet);
-		message->AddInt32("view", BPrivate::TABLET_VIEW_MOBILE);
-		AddChoice(table, B_TRANSLATE("air/OS Mobile (experimental)"),
-			tablet.view == BPrivate::TABLET_VIEW_MOBILE, message,
-			B_TRANSLATE("A home screen, full-screen apps and a keyboard on "
-				"the screen"));
-		return;
-	}
-
 	if (id == "columns" || id == "rows") {
 		BSpinner* spinner = id == "columns" ? fColumnsControl : fRowsControl;
 		AddHeader(table, id == "columns" ? B_TRANSLATE("Workspace columns")
@@ -495,22 +464,6 @@ ScreenWindow::_MobileMessage(BMessage* message)
 			changed.AddInt32("be:value", value);
 			MessageReceived(&changed);
 			fMobile->Back(fMobile->TopPage());
-			return true;
-		}
-
-		case kMobileTablet:
-		{
-			BMessage changed(kMsgTabletView);
-			changed.AddInt32("view", message->GetInt32("view", 0));
-			MessageReceived(&changed);
-			if (fTabletViewMenu != NULL) {
-				BMenuItem* item = fTabletViewMenu->ItemAt(
-					message->GetInt32("view", 0));
-				if (item != NULL)
-					item->SetMarked(true);
-			}
-			fMobile->Back(fMobile->TopPage());
-			_RefreshMobile();
 			return true;
 		}
 

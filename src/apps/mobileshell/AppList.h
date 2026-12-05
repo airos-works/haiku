@@ -40,6 +40,7 @@ public:
 								~AppList();
 
 			void				Scan();
+			void				UpdateIconSize(float density);
 
 			// every entry, sorted by name
 			const std::vector<AppEntry*>& Apps() const { return fApps; }
@@ -58,6 +59,7 @@ private:
 			void				_LoadFavorites();
 			void				_Clear();
 
+			int32				fIconSize = 0;
 			std::vector<AppEntry*> fApps;		// sorted by name
 			std::vector<AppEntry*> fPreferences;	// sorted by name
 			std::vector<AppEntry*> fFavorites;	// home grid

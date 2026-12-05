@@ -18,19 +18,20 @@
 #include <LocaleRoster.h>
 #include <NodeInfo.h>
 #include <Roster.h>
+#include <Screen.h>
 
 #include <algorithm>
 #include <string.h>
 
 
-// The favourites are a fixed list for now: whichever of these are installed,
-// in this order. A settings file comes with a way to edit the home screen.
+// Initial shortcuts for a new home screen, in display order.
 static const char* kDefaultDock[] = {
 	"application/x-vnd.Kunanyi-Summit",
 	"application/x-vnd.air-Mail",
 	"application/x-vnd.Be-MAIL",
 	"application/x-vnd.Haiku-Terminal",
 	"application/x-vnd.airOS-airTime",
+	"application/x-vnd.airOS-Mobile",
 	NULL
 };
 
@@ -118,6 +119,7 @@ AppList::Scan()
 			fPreferences.push_back(app);
 	}
 
+	UpdateIconSize(BScreen().DeviceScale());
 	_LoadFavorites();
 }
 
@@ -177,15 +179,28 @@ AppList::_ScanDirectory(const char* path, bool preference)
 			app->name = app->ref.name;
 		}
 
-		int32 size = (int32)Theme::IconSize();
+		app->icon = NULL;
+
+		fApps.push_back(app);
+	}
+}
+
+
+void
+AppList::UpdateIconSize(float density)
+{
+	int32 size = std::max(1L, lroundf(Theme::IconSize() * density));
+	if (size == fIconSize)
+		return;
+	fIconSize = size;
+	for (AppEntry* app : fApps) {
+		delete app->icon;
 		app->icon = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
 		if (BNodeInfo::GetTrackerIcon(&app->ref, app->icon, (icon_size)size)
 				!= B_OK) {
 			delete app->icon;
 			app->icon = NULL;
 		}
-
-		fApps.push_back(app);
 	}
 }
 
@@ -212,6 +227,7 @@ AppList::_Clear()
 		delete app->icon;
 		delete app;
 	}
+	fIconSize = 0;
 	fApps.clear();
 	fPreferences.clear();
 	fFavorites.clear();

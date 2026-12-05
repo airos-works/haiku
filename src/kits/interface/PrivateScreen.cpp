@@ -397,7 +397,7 @@ BPrivateScreen::ReadBitmap(BBitmap* bitmap, bool drawCursor, BRect* bounds)
 
 status_t
 BPrivateScreen::ReadWindowBitmap(int32 windowToken, BBitmap* bitmap,
-	bigtime_t timeout, bool* _drawn)
+	bigtime_t timeout, bool* _drawn, bool thumbnail)
 {
 	if (_drawn != NULL)
 		*_drawn = false;
@@ -409,6 +409,8 @@ BPrivateScreen::ReadWindowBitmap(int32 windowToken, BBitmap* bitmap,
 	link.Attach<int32>(windowToken);
 	link.Attach<int32>(bitmap->_ServerToken());
 	link.Attach<bigtime_t>(timeout);
+	if (thumbnail)
+		link.Attach<bool>(true);
 
 	status_t status = B_ERROR;
 	if (link.FlushWithReply(status) < B_OK)

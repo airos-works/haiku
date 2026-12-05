@@ -1822,6 +1822,20 @@ read_window_bitmap(int32 serverToken, BBitmap* bitmap, bigtime_t timeout,
 
 
 status_t
+read_window_thumbnail(int32 serverToken, BBitmap* bitmap, bigtime_t timeout,
+	bool* _drawn)
+{
+	BPrivateScreen* screen = BPrivateScreen::Get(B_MAIN_SCREEN_ID.id);
+	if (screen == NULL)
+		return B_ERROR;
+	status_t status = screen->ReadWindowBitmap(serverToken, bitmap, timeout,
+		_drawn, true);
+	BPrivateScreen::Put(screen);
+	return status;
+}
+
+
+status_t
 get_window_order(int32 workspace, int32** _tokens, int32* _count)
 {
 	BPrivate::AppServerLink link;

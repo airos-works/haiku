@@ -180,6 +180,7 @@ KeyboardView::KeyboardView(BRect frame)
 
 KeyboardView::~KeyboardView()
 {
+	delete fDeleteRunner;
 	delete fTrailRunner;
 	delete fBuffer;
 }
@@ -246,6 +247,11 @@ KeyboardView::_Render(BView* view, BRect updateRect)
 		switch (key.special) {
 			case kShift:
 				draw_glyph(view, kGlyphShift, icon, Theme::kText, fShift ? 1 : 0);
+				if (fCapsLock) {
+					view->SetHighColor(Theme::kText);
+					view->StrokeLine(BPoint(icon.left + icon.Width() * 0.3f, icon.bottom),
+						BPoint(icon.right - icon.Width() * 0.3f, icon.bottom));
+				}
 				continue;
 			case kBackspace:
 				draw_glyph(view, kGlyphBackspace, icon, Theme::kText);
@@ -343,6 +349,15 @@ KeyboardView::MouseDown(BPoint where)
 	}
 
 	fPressed = _KeyAt(where);
+	delete fDeleteRunner;
+	fDeleteRunner = NULL;
+	fRepeated = false;
+	if (fPressed >= 0 && fKeys[fPressed].special == kBackspace) {
+		fDeleteStart = system_time();
+		BMessage repeat('kDel');
+		repeat.AddInt64("start", fDeleteStart);
+		fDeleteRunner = new BMessageRunner(BMessenger(this), &repeat, 70000);
+	}
 	fDownPoint = where;
 	fCorner = -1;
 	fSlideX = where.x;
@@ -363,7 +378,11 @@ void
 KeyboardView::MouseMoved(BPoint where, uint32 transit,
 	const BMessage* dragMessage)
 {
-	if (_Corners() && fPressed >= 0) {
+	if (fDeleteRunner != NULL && _KeyAt(where) != fPressed) {
+		delete fDeleteRunner;
+		fDeleteRunner = NULL;
+	}
+	if (fPressed >= 0 && (_Corners() || fKeys[fPressed].special == kSpace)) {
 		const Key& key = fKeys[fPressed];
 		if (key.special == kSpace) {
 			// the space bar slides the cursor, a character a step
@@ -374,6 +393,7 @@ KeyboardView::MouseMoved(BPoint where, uint32 transit,
 				_Send(bytes, right ? 0x63 : 0x61, bytes[0]);
 				fSlideX += right ? kSlideStep : -kSlideStep;
 				fSlid = true;
+				_EndWord();
 			}
 			return;
 		}
@@ -430,6 +450,8 @@ KeyboardView::MouseMoved(BPoint where, uint32 transit,
 void
 KeyboardView::MouseUp(BPoint where)
 {
+	delete fDeleteRunner;
+	fDeleteRunner = NULL;
 	if (fMenu) {
 		// A row acts when the finger lifts on it; a press outside the menu
 		// only closes it.
@@ -469,13 +491,22 @@ KeyboardView::MouseUp(BPoint where)
 		int32 slot = _SuggestionAt(where);
 		int32 index = slot == 1 ? 0 : slot == 0 ? 1 : 2;
 		if (slot == fSuggestionPressed && index < (int32)fSuggestions.size()
-			&& !fSwiped.IsEmpty()) {
+			&& (!fSwiped.IsEmpty() || !fPrefix.IsEmpty())) {
 			BString word = fSuggestions[index];
-			if (isupper(fSwiped[0]))
-				word.SetByteAt(0, toupper(word[0]));
-			_Backspace(fSwiped.Length());
-			_SendText(word);
-			fSwiped = word;
+			if (!fPrefix.IsEmpty()) {
+				BString suffix(word.String() + fPrefix.Length());
+				if (fCapsLock)
+					suffix.ToUpper();
+				_SendText(suffix.String());
+				_EndWord();
+				fSpaceBefore = true;
+			} else {
+				if (isupper(fSwiped[0]))
+					word.SetByteAt(0, toupper(word[0]));
+				_Backspace(fSwiped.Length());
+				_SendText(word);
+				fSwiped = word;
+			}
 		}
 		fSuggestionPressed = -1;
 		Invalidate();
@@ -531,6 +562,8 @@ KeyboardView::MouseUp(BPoint where)
 		return;
 
 	const Key& key = fKeys[pressed];
+	if (key.special == kBackspace && fRepeated)
+		return;
 	bool typed = true;
 	switch (key.special) {
 		case kCharacter:
@@ -567,7 +600,16 @@ KeyboardView::MouseUp(BPoint where)
 			break;
 		}
 		case kShift:
-			fShift = !fShift;
+			if (fCapsLock) {
+				fCapsLock = fShift = false;
+				fLastShift = 0;
+			} else if (fLastShift != 0 && system_time() - fLastShift < 400000) {
+				fCapsLock = fShift = true;
+				fLastShift = 0;
+			} else {
+				fShift = !fShift;
+				fLastShift = system_time();
+			}
 			typed = false;
 			break;
 		case kControl:
@@ -579,6 +621,7 @@ KeyboardView::MouseUp(BPoint where)
 			typed = false;
 			break;
 		case kSymbols:
+			fCapsLock = false;
 			fSymbols = !fSymbols;
 			fShift = false;
 			_Layout();
@@ -603,8 +646,23 @@ KeyboardView::MouseUp(BPoint where)
 			break;
 	}
 
-	if (typed)
+	if (typed) {
+		BString prefix = fPrefix;
 		_EndWord();
+		if (fPredict && key.special == kCharacter && !fControl && !fAlt
+			&& !fSymbols && isalpha(key.label[0]) && prefix.Length() < 64) {
+			prefix << (char)(fShift ? toupper(key.label[0]) : key.label[0]);
+			fPrefix = prefix;
+		} else if (key.special == kBackspace && !prefix.IsEmpty()) {
+			prefix.Truncate(prefix.Length() - 1);
+			fPrefix = prefix;
+		}
+		if (!fPrefix.IsEmpty()) {
+			for (const char* word : SwipeDecoder::Complete(fPrefix.String(), 3))
+				fSuggestions.push_back(word);
+			Invalidate();
+		}
+	}
 
 	// Shift, Control and Alt hold for one key.
 	if (typed && (fShift || fControl || fAlt)) {
@@ -634,6 +692,7 @@ KeyboardView::MouseUp(BPoint where)
 		}
 		if (key.special == kCharacter || key.special == kNamed)
 			fLastTyped = key.special == kCharacter ? key.label[0] : key.byte;
+		shift |= fCapsLock;
 		if (shift != fShift) {
 			fShift = shift;
 			Invalidate();
@@ -653,6 +712,12 @@ KeyboardView::SetTraits(const BMessage* traits, BMessenger target)
 	int32 capitalize = traits != NULL
 		? traits->GetInt32("capitalize", B_CAPITALIZE_NONE) : B_CAPITALIZE_NONE;
 
+	_EndWord();
+	fCapsLock = false;
+	fLastShift = 0;
+	fSecure = traits != NULL && traits->GetBool("secure", false);
+	fPredict = !fSecure && type == B_KEYBOARD_DEFAULT
+		&& (traits == NULL || traits->GetBool("autocorrect", true));
 	fTraitsTarget = target;
 	fPad = type == B_KEYBOARD_NUMBER_PAD || type == B_KEYBOARD_DECIMAL_PAD
 		|| type == B_KEYBOARD_PHONE_PAD ? type : 0;
@@ -775,7 +840,13 @@ KeyboardView::_DrawAccessories(BView* view)
 void
 KeyboardView::Reset()
 {
+	delete fDeleteRunner;
+	fDeleteRunner = NULL;
+	fPressed = -1;
+	fSwiping = false;
+	fSuggestionPressed = -1;
 	CloseMenu();
+	fCapsLock = false;
 	fShift = fControl = fAlt = false;
 	_EndWord();
 	// back to the letters: emoji are asked for, a field at a time
@@ -958,6 +1029,15 @@ KeyboardView::_Send(const char* bytes, int32 code, char raw)
 void
 KeyboardView::MessageReceived(BMessage* message)
 {
+	if (message->what == 'kDel') {
+		if (fDeleteRunner != NULL && message->GetInt64("start", 0) == fDeleteStart
+			&& system_time() - fDeleteStart >= 400000) {
+			_Backspace(!fRepeated && !fSwiped.IsEmpty() ? fSwiped.Length() : 1);
+			_EndWord();
+			fRepeated = true;
+		}
+		return;
+	}
 	if (message->what != kMsgAnimate) {
 		BView::MessageReceived(message);
 		return;
@@ -998,7 +1078,7 @@ KeyboardView::_Backspace(int32 count)
 bool
 KeyboardView::_CanSwipe(int32 key) const
 {
-	return !fSymbols && !fEmoji && !_Corners()
+	return !fSecure && !fSymbols && !fEmoji && !_Corners()
 		&& fKeys[key].special == kCharacter && isalpha(fKeys[key].label[0]);
 }
 
@@ -1022,13 +1102,17 @@ KeyboardView::_CommitSwipe(const BString& swiped)
 {
 	// Shift, and nothing else, holds for a swiped word as for a key.
 	BString word = swiped;
-	if (fShift)
+	if (fCapsLock)
+		word.ToUpper();
+	else if (fShift)
 		word.SetByteAt(0, toupper(word[0]));
-	fShift = fControl = fAlt = false;
+	fControl = fAlt = false;
+	fShift = fCapsLock;
 
 	if (fSpaceBefore)
 		_SendText(" ");
 	_SendText(word);
+	fPrefix = "";
 	fSwiped = word;
 	fSpaceBefore = true;
 }
@@ -1040,6 +1124,7 @@ KeyboardView::_CommitSwipe(const BString& swiped)
 void
 KeyboardView::_EndWord()
 {
+	fPrefix = "";
 	fSwiped = "";
 	fSpaceBefore = false;
 	if (!fSuggestions.empty()) {

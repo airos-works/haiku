@@ -73,6 +73,8 @@ const rgb_color kWarning = {227, 162, 91, 255};
 
 // Messages between the shell's windows and the application.
 enum {
+	kMsgFolderEditor = 'fEdt',
+	kMsgSwitchApp = 'swAp',
 	kMsgGoHome = 'goHm',
 	kMsgShowTasks = 'tskS',
 	kMsgCloseActive = 'clsA',

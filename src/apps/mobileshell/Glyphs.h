@@ -22,6 +22,7 @@ enum Glyph {
 	kGlyphWifiOff,
 	kGlyphWired,
 	kGlyphBattery,		// level from 0 to 1 in "level"
+	kGlyphCharging,
 	kGlyphPlug,
 	kGlyphTasks,
 	kGlyphHome,

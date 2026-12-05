@@ -9,6 +9,7 @@ Application MobileShell :
 	EditMenu.cpp
 	EmojiPanel.cpp
 	Glyphs.cpp
+	HomeLayout.cpp
 	HomeScreen.cpp
 	Keyboard.cpp
 	Overlay.cpp

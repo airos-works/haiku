@@ -29,6 +29,7 @@
 #include <Rect.h>
 #include <String.h>
 
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -72,7 +73,9 @@ public:
 
 			void				Activate(int32 token);
 			void				Close(int32 token);
+			void				Minimize(int32 token);
 			void				MinimizeAll();
+			std::function<void(const TrackedWindow&)> beforeMinimize;
 
 			// The Deskbar and Tracker's desktop make way for the shell...
 			void				HideDesktop();

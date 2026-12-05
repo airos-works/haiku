@@ -2720,7 +2720,7 @@ Desktop::WindowAction(int32 windowToken, int32 action, team_id requester)
 */
 status_t
 Desktop::ReadWindowBitmap(int32 windowToken, ServerBitmap* bitmap,
-	bigtime_t timeout, bool& drawn)
+	bigtime_t timeout, bool& drawn, bool thumbnail)
 {
 	drawn = false;
 	if (bitmap == NULL)
@@ -2736,20 +2736,26 @@ Desktop::ReadWindowBitmap(int32 windowToken, ServerBitmap* bitmap,
 		UnlockAllWindows();
 		return B_BAD_VALUE;
 	}
-	if (!window->IsVisible()) {
+	bool minimized = thumbnail && window->CanCaptureMinimized();
+	if (!window->IsVisible() && !minimized) {
 		UnlockAllWindows();
 		return B_BUSY;
 	}
 	BRegion covered;
 	window->GetContentRegion(&covered);
 	covered.Exclude(&window->VisibleContentRegion());
-	if (covered.CountRects() == 0 || serverWindow->HasDirectFrameBufferAccess()) {
+	if ((!minimized && covered.CountRects() == 0)
+		|| serverWindow->HasDirectFrameBufferAccess()) {
+		// Direct clients cannot redraw offscreen. A crop of the display
+		// would put a different window's pixels on the card.
+		bool unavailable = thumbnail && serverWindow->HasDirectFrameBufferAccess()
+			&& (minimized || covered.CountRects() != 0);
 		UnlockAllWindows();
-		return B_OK;
+		return unavailable ? B_BUSY : B_OK;
 	}
 
 	BReference<WindowCaptureRequest> request(
-		new(std::nothrow) WindowCaptureRequest(bitmap), true);
+		new(std::nothrow) WindowCaptureRequest(bitmap, minimized), true);
 	if (!request.IsSet() || request->done < B_OK) {
 		UnlockAllWindows();
 		return B_NO_MEMORY;

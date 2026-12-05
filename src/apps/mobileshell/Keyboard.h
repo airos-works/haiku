@@ -81,6 +81,7 @@ public:
 			void				CloseMenu();
 			// ...and what it knew of the word it typed last.
 			void				Reset();
+			void				EndComposition() { _EndWord(); }
 
 private:
 	enum Special { kCharacter, kShift, kBackspace, kReturn, kSymbols,
@@ -157,6 +158,14 @@ private:
 			bigtime_t			fLastDecode;
 			std::vector<BString> fSuggestions;	// best first
 			int32				fSuggestionPressed;	// a slot, or -1
+			BMessageRunner*		fDeleteRunner = NULL;
+			bool				fRepeated = false;
+			bigtime_t			fDeleteStart = 0;
+			bool				fPredict = true;
+			bool				fSecure = false;
+			bool				fCapsLock = false;
+			bigtime_t			fLastShift = 0;
+			BString				fPrefix;
 			BString				fSwiped;	// the word just swiped, while it
 											// can still be swapped
 			bool				fSpaceBefore;	// before the next word

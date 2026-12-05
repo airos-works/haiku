@@ -1222,7 +1222,10 @@ Window::SetHidden(bool hidden)
 	if (fHidden != hidden) {
 		fHidden = hidden;
 
-		fTopView->SetHidden(hidden);
+		if (!hidden && !fTopView->IsHidden())
+			fTopView->UpdateOverlay();
+		else
+			fTopView->SetHidden(hidden);
 
 		// TODO: anything else?
 	}
@@ -2037,6 +2040,10 @@ Window::BeginUpdate(BPrivate::PortLink& link)
 		// This update draws the whole content, into fCaptureBitmap.
 		fCaptureSessionPending = false;
 		fCaptureSession = true;
+		// A minimized window keeps its place off screen. Its views must
+		// still participate in this update into the capture bitmap.
+		if (IsHidden())
+			fTopView->SetHidden(false);
 		ServerWindow()->ResyncDrawState();
 	}
 	// all drawing command from the client
@@ -2117,6 +2124,8 @@ Window::EndUpdate()
 			// screen.
 			captured = fCurrentUpdateSession->DirtyRegion();
 			fCaptureSession = false;
+			if (IsHidden())
+				fTopView->SetHidden(true);
 			finishCapture = true;
 			ServerWindow()->ResyncDrawState();
 		} else {
@@ -2235,9 +2244,10 @@ Window::SetContentDim(uint32 dim)
 // #pragma mark - whole-content captures
 
 
-WindowCaptureRequest::WindowCaptureRequest(ServerBitmap* target)
+WindowCaptureRequest::WindowCaptureRequest(ServerBitmap* target, bool minimized)
 	:
 	target(target),
+	minimized(minimized),
 	done(create_sem(0, "window capture")),
 	result(B_TIMED_OUT)
 {
@@ -2293,6 +2303,14 @@ Window::CancelCapture(WindowCaptureRequest* request)
 }
 
 
+bool
+Window::CanCaptureMinimized() const
+{
+	return IsMinimized() && ShowLevel() <= 0
+		&& (Workspaces() & (1U << fDesktop->CurrentWorkspace())) != 0;
+}
+
+
 void
 Window::StartCapture()
 {
@@ -2300,7 +2318,8 @@ Window::StartCapture()
 	if (!fCaptureRequest.IsSet() || fCaptureSessionPending || fCaptureSession)
 		return;
 
-	if (!IsVisible() || !fUpdatesEnabled) {
+	if ((!IsVisible() && !(fCaptureRequest->minimized && CanCaptureMinimized()))
+		|| !fUpdatesEnabled) {
 		fCaptureRequest->result = B_BUSY;
 		release_sem(fCaptureRequest->done);
 		fCaptureRequest.Unset();
@@ -2329,6 +2348,8 @@ Window::StartCapture()
 		UtilityBitmap* bitmap = new(std::nothrow) UtilityBitmap(screen,
 			B_RGB32, 0);
 		if (bitmap != NULL && bitmap->Bits() != NULL) {
+			// Transparent or clipped views may leave parts of the bitmap untouched.
+			memset(bitmap->Bits(), 0, bitmap->BitsLength());
 			fCaptureBitmap.SetTo(bitmap, true);
 			fCaptureHWInterface.SetTo(
 				new(std::nothrow) BitmapHWInterface(bitmap));

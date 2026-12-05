@@ -63,11 +63,17 @@ draw_glyph(BView* view, Glyph glyph, BRect frame, rgb_color color, float level)
 		case kGlyphWifi:
 		case kGlyphWifiOff:
 		{
-			BPoint base = pen.P(0.5f, 0.82f);
+			BPoint base = pen.P(0.5f, 0.76f);
+			view->SetDrawingMode(B_OP_ALPHA);
+			int32 bars = lroundf(level * 4);
+			rgb_color dim = color;
+			dim.alpha = 70;
 			for (int i = 1; i <= 3; i++) {
-				float r = pen.L(0.14f * i + 0.04f);
+				view->SetHighColor(glyph == kGlyphWifi && i >= bars ? dim : color);
+				float r = pen.L(0.17f * i);
 				view->StrokeArc(base, r, r, 45, 90);
 			}
+			view->SetHighColor(color);
 			view->FillEllipse(base, pen.size * 0.9f, pen.size * 0.9f);
 			if (glyph == kGlyphWifiOff)
 				pen.Line(0.15f, 0.15f, 0.85f, 0.85f);
@@ -84,6 +90,7 @@ draw_glyph(BView* view, Glyph glyph, BRect frame, rgb_color color, float level)
 			break;
 
 		case kGlyphBattery:
+		case kGlyphCharging:
 		{
 			BRect body = pen.R(0.12f, 0.3f, 0.8f, 0.7f);
 			view->StrokeRoundRect(body, pen.L(0.06f), pen.L(0.06f));
@@ -93,6 +100,15 @@ draw_glyph(BView* view, Glyph glyph, BRect frame, rgb_color color, float level)
 			if (level < 0.15f)
 				view->SetHighColor(237, 21, 21);
 			view->FillRect(fill);
+			if (glyph == kGlyphCharging) {
+				BPoint bolt[] = { pen.P(0.56f, 0.08f), pen.P(0.30f, 0.54f),
+					pen.P(0.48f, 0.54f), pen.P(0.40f, 0.92f),
+					pen.P(0.68f, 0.43f), pen.P(0.50f, 0.43f) };
+				view->SetHighColor(32, 54, 42);
+				view->StrokePolygon(bolt, 6);
+				view->SetHighColor(150, 245, 164);
+				view->FillPolygon(bolt, 6);
+			}
 			break;
 		}
 

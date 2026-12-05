@@ -110,6 +110,7 @@ public:
 private:
 			enum State {
 				kIdle,
+				kEdgeSwipe,
 				kPending,		// a press held back
 				kScrolling,		// the finger scrolls
 				kGliding,		// it has lifted, the page glides on
@@ -314,12 +315,24 @@ MobileTouchFilter::Filter(BMessage* message, BList* outList)
 
 		case B_MOUSE_MOVED:
 			switch (fState) {
+				case kEdgeSwipe:
 				case kMenuPressed:
 					return B_SKIP_MESSAGE;
 
 				case kPending:
+				{
 					if (fabsf(where.x - fOrigin.x) < kTapSlop
 						&& fabsf(where.y - fOrigin.y) < kTapSlop) {
+						return B_SKIP_MESSAGE;
+					}
+					bool left = fOrigin.x <= fArea.left + 18;
+					bool right = fOrigin.x >= fArea.right - 18;
+					float inward = left ? where.x - fOrigin.x : fOrigin.x - where.x;
+					if ((fFlags & kTouchEdgeBack) != 0 && (left || right)
+						&& inward > 1.5f * fabsf(where.y - fOrigin.y)) {
+						delete fHeld;
+						fHeld = NULL;
+						fState = kEdgeSwipe;
 						return B_SKIP_MESSAGE;
 					}
 					if ((fFlags & kTouchScroll) != 0) {
@@ -334,6 +347,8 @@ MobileTouchFilter::Filter(BMessage* message, BList* outList)
 					fState = kIdle;
 					return B_DISPATCH_MESSAGE;
 
+				}
+
 				case kScrolling:
 					_Scroll(where, outList);
 					return B_DISPATCH_MESSAGE;
@@ -344,6 +359,17 @@ MobileTouchFilter::Filter(BMessage* message, BList* outList)
 
 		case B_MOUSE_UP:
 			switch (fState) {
+				case kEdgeSwipe:
+				{
+					float inward = fOrigin.x <= fArea.left + 18
+						? where.x - fOrigin.x : fOrigin.x - where.x;
+					if (inward >= 48 && inward > fabsf(where.y - fOrigin.y)) {
+						BMessage back(kMsgEdgeBack);
+						_Tell(back);
+					}
+					fState = kIdle;
+					return B_SKIP_MESSAGE;
+				}
 				case kMenuPressed:
 					fState = kIdle;
 					return B_SKIP_MESSAGE;

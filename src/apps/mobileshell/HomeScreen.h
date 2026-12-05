@@ -20,6 +20,8 @@
 	the same folder (ShowSettings()).
 */
 
+#include "HomeLayout.h"
+
 #include <View.h>
 #include <Window.h>
 
@@ -38,6 +40,7 @@ public:
 	virtual						~HomeView();
 
 	virtual	void				AttachedToWindow();
+	virtual	void				DetachedFromWindow();
 	virtual	void				FrameResized(float width, float height);
 	virtual	void				Draw(BRect updateRect);
 	virtual	void				MouseDown(BPoint where);
@@ -55,17 +58,22 @@ private:
 		BRect		frame;
 		AppEntry*	app;
 		bool		label;
+		BString		id;
 	};
 
+			void				_Organize(const BMessage& command);
+			void				_EditMenu(const Cell& cell, BPoint where);
+			void				_ApplyLayout(const HomeLayout& previous);
+			void				_Drop(const Cell& source, BPoint where);
+			std::vector<AppEntry*> _FolderApps(const BString& id) const;
 			void				_MakeWallpaper();
 			BBitmap*			_DesktopPicture() const;
 			float				_DrawerTop() const;
 			void				_Layout();
-			void				_Render();
 			void				_RenderCell(BView* view, const Cell& cell,
 									float offset);
 			void				_RenderClock(BView* view);
-			void				_RenderFolderIcon(BView* view, BRect icon);
+			void				_RenderFolderIcon(BView* view, BRect icon, const BString& id);
 			void				_RenderFolder(BView* view);
 			void				_LayoutFolder();
 			void				_SetDrawer(bool open);
@@ -77,9 +85,15 @@ private:
 			void				_Fling();
 
 			AppList*			fApps;
+			HomeLayout			fLayout;
+			BString				fFolderName;
+			int32				fPage = 0;
+			int32				fPages = 1;
+			BMessageRunner*		fLongPress = NULL;
+			bool				fEditing = false;
+			bigtime_t			fDownTime = 0;
+			bool				fGestures = false;
 			BBitmap*			fWallpaper;
-			BBitmap*			fBuffer;
-			BView*				fBufferView;
 
 			std::vector<Cell>	fHomeCells;
 			std::vector<Cell>	fDrawerCells;
@@ -123,6 +137,7 @@ public:
 								HomeWindow(BRect frame, AppList* apps);
 
 	virtual	void				ScreenChanged(BRect frame, color_space mode);
+	virtual	void				WorkspaceActivated(int32 workspace, bool active);
 
 			HomeView*			View() const { return fView; }
 

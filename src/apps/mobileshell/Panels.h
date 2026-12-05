@@ -56,7 +56,9 @@ private:
 
 class NavBarView : public BView {
 public:
-								NavBarView(BRect frame);
+								NavBarView(BRect frame, bool gestures);
+	virtual void				MessageReceived(BMessage* message);
+			void				SetGestures(bool enabled);
 
 	virtual	void				Draw(BRect updateRect);
 	virtual	void				MouseDown(BPoint where);
@@ -71,6 +73,9 @@ private:
 			BRect				_ButtonFrame(int32 button) const;
 			int32				_ButtonAt(BPoint where) const;
 
+			bool				fGestures;
+			bool				fTracking = false;
+			bigtime_t			fRaisedAt = 0;
 			int32				fPressed;
 			BPoint				fDownPoint;
 };

@@ -2335,7 +2335,7 @@ fDesktop->LockSingleWindow();
 
 			// if this view is hidden, it has no visible region
 			fLink.StartMessage(B_OK);
-			if (!fWindow->IsVisible() || !fCurrentView->IsVisible()) {
+			if (!fWindow->CanDraw() || !fCurrentView->IsVisible()) {
 				BRegion empty;
 				fLink.AttachRegion(empty);
 			} else {
@@ -2694,7 +2694,7 @@ void
 ServerWindow::_DispatchViewDrawingMessage(int32 code,
 	BPrivate::LinkReceiver &link)
 {
-	if (!fCurrentView->IsVisible() || !fWindow->IsVisible()) {
+	if (!fCurrentView->IsVisible() || !fWindow->CanDraw()) {
 		if (link.NeedsReply()) {
 			debug_printf("ServerWindow::DispatchViewDrawingMessage() got "
 				"message %" B_PRId32 " that needs a reply!\n", code);

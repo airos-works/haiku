@@ -13,15 +13,24 @@
 #include "Theme.h"
 
 #include <Application.h>
+#include <Button.h>
+#include <LayoutBuilder.h>
+#include <TextControl.h>
+#include <Alert.h>
+#include <MenuItem.h>
+#include <PopUpMenu.h>
 #include <Bitmap.h>
 #include <FindDirectory.h>
 #include <GradientLinear.h>
 #include <GradientRadial.h>
 #include <MessageRunner.h>
 #include <Node.h>
+#include <NodeMonitor.h>
+#include <MobileLauncherSettings.h>
 #include <Path.h>
 #include <Region.h>
 #include <Shape.h>
+#include <Screen.h>
 #include <TranslationUtils.h>
 
 #include <be_apps/Tracker/Background.h>
@@ -50,6 +59,10 @@ static const bigtime_t kFlingInterval = 16000;
 
 // The folder that holds the preferences panels.
 static const char* kFolderName = "Preferences";
+
+enum HomeAction {
+	kAddHome, kAddDock, kNewFolder, kRenameFolder, kMoveInto, kRemove, kEarlier, kLater
+};
 // The folder's panel: at most this many columns of tiles, its padding, the
 // strip with its name and the close button, and how far it keeps from the
 // edges of the screen.
@@ -67,13 +80,60 @@ with_alpha(rgb_color color, uint8 alpha)
 }
 
 
+class FolderNameWindow : public BWindow {
+public:
+	FolderNameWindow(BView* home, const BString& name)
+		:
+		BWindow(BRect(0, 0, 340, 120), "Rename folder", B_TITLED_WINDOW,
+			B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_AUTO_UPDATE_SIZE_LIMITS
+				| B_ASYNCHRONOUS_CONTROLS | B_CLOSE_ON_ESCAPE),
+		fHome(home),
+		fOldName(name)
+	{
+		fName = new BTextControl("name", "Folder name", name.String(), NULL);
+		fName->TextView()->SetMaxBytes(80);
+		BButton* save = new BButton("save", "Rename", new BMessage('fSav'));
+		BLayoutBuilder::Group<>(this, B_VERTICAL)
+			.SetInsets(B_USE_WINDOW_INSETS)
+			.Add(fName)
+			.AddGroup(B_HORIZONTAL)
+				.AddGlue()
+				.Add(new BButton("cancel", "Cancel", new BMessage(B_QUIT_REQUESTED)))
+				.Add(save)
+			.End();
+		SetDefaultButton(save);
+		BRect screen = BScreen(this).Frame();
+		MoveTo(screen.left + (screen.Width() - Frame().Width()) / 2,
+			screen.top + Theme::StatusBarHeight() + S(40));
+		fName->MakeFocus(true);
+		fName->TextView()->SelectAll();
+	}
+
+	void MessageReceived(BMessage* message)
+	{
+		if (message->what == 'fSav') {
+			BMessage rename('fNam');
+			rename.AddString("old", fOldName);
+			rename.AddString("name", fName->Text());
+			fHome.SendMessage(&rename);
+			PostMessage(B_QUIT_REQUESTED);
+		} else
+			BWindow::MessageReceived(message);
+	}
+
+private:
+	BMessenger fHome;
+	BString fOldName;
+	BTextControl* fName;
+};
+
+
 HomeView::HomeView(BRect frame, AppList* apps)
 	:
 	BView(frame, "home", B_FOLLOW_ALL, B_WILL_DRAW | B_FRAME_EVENTS),
 	fApps(apps),
+	fFolderName(kFolderName),
 	fWallpaper(NULL),
-	fBuffer(NULL),
-	fBufferView(NULL),
 	fClockTop(0),
 	fCompactClock(false),
 	fDrawerOpen(false),
@@ -91,47 +151,51 @@ HomeView::HomeView(BRect frame, AppList* apps)
 	fFlingTime(0)
 {
 	SetViewColor(B_TRANSPARENT_COLOR);
+	fLayout.Load(*apps);
 }
 
 
 HomeView::~HomeView()
 {
+	delete fLongPress;
 	delete fFling;
 	delete fWallpaper;
-	delete fBuffer;
 }
 
 
 void
 HomeView::AttachedToWindow()
 {
+	BPath path;
+	node_ref ref;
+	if (find_directory(B_DESKTOP_DIRECTORY, &path) == B_OK
+		&& BEntry(path.Path()).GetNodeRef(&ref) == B_OK)
+		watch_node(&ref, B_WATCH_ATTR, BMessenger(this));
 	FrameResized(Bounds().Width(), Bounds().Height());
+}
+
+
+void
+HomeView::DetachedFromWindow()
+{
+	stop_watching(BMessenger(this));
 }
 
 
 void
 HomeView::FrameResized(float width, float height)
 {
+	delete fLongPress;
+	fLongPress = NULL;
+	fEditing = false;
 	fPressedCell = NULL;
 	fTracking = false;
 	_StopFling();
 
-	delete fBuffer;
-	fBuffer = new BBitmap(Bounds(), B_BITMAP_ACCEPTS_VIEWS, B_RGB32);
-	fBufferView = new BView(Bounds(), "buffer", B_FOLLOW_NONE, 0);
-	fBuffer->AddChild(fBufferView);
-
+	fApps->UpdateIconSize(BScreen(Window()).DeviceScale());
 	_MakeWallpaper();
 	_Layout();
-	_Render();
-}
-
-
-void
-HomeView::Draw(BRect updateRect)
-{
-	if (fBuffer != NULL)
-		DrawBitmap(fBuffer, updateRect, updateRect);
+	Invalidate();
 }
 
 
@@ -151,9 +215,18 @@ HomeView::MouseDown(BPoint where)
 	fLastPoint = where;
 	fLastTime = system_time();
 	fPressedCell = flinging ? NULL : _CellAt(where);
+	fEditing = false;
+	delete fLongPress;
+	fLongPress = NULL;
+	if (fPressedCell != NULL) {
+		BMessage hold('hHld');
+		fDownTime = fLastTime;
+		hold.AddInt64("down", fDownTime);
+		fLongPress = new BMessageRunner(BMessenger(this), &hold, 450000, 1);
+	}
 	SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
 	if (fPressedCell != NULL)
-		_Render();
+		Invalidate();
 }
 
 
@@ -176,6 +249,11 @@ HomeView::MouseMoved(BPoint where, uint32 transit, const BMessage* dragMessage)
 	if (!fMoved && fabsf(dy) < kTapSlop && fabsf(where.x - fDownPoint.x) < kTapSlop)
 		return;
 
+	if (fEditing) {
+		fMoved = true;
+		Invalidate();
+		return;
+	}
 	if (!fMoved) {
 		fMoved = true;
 		fPressedCell = NULL;
@@ -189,13 +267,13 @@ HomeView::MouseMoved(BPoint where, uint32 transit, const BMessage* dragMessage)
 		float scroll = std::clamp(fScrollAtDown - dy, 0.0f, _MaxScroll());
 		if (scroll != fFolderScroll) {
 			fFolderScroll = scroll;
-			_Render();
+			Invalidate();
 		}
 		return;
 	}
 
 	if (!fDrawerOpen) {
-		if (dy < -kDrawerSwipe) {
+		if (dy < -kDrawerSwipe && -dy > fabsf(where.x - fDownPoint.x)) {
 			fTracking = false;
 			_SetDrawer(true);
 		}
@@ -211,7 +289,7 @@ HomeView::MouseMoved(BPoint where, uint32 transit, const BMessage* dragMessage)
 	float scroll = std::clamp(fScrollAtDown - dy, 0.0f, _MaxScroll());
 	if (scroll != fScroll) {
 		fScroll = scroll;
-		_Render();
+		Invalidate();
 	}
 }
 
@@ -224,6 +302,39 @@ HomeView::MouseUp(BPoint where)
 	fTracking = false;
 	fPressedCell = NULL;
 
+	delete fLongPress;
+	fLongPress = NULL;
+	if (fEditing && pressed != NULL) {
+		fEditing = false;
+		Cell source = *pressed;
+		if (fMoved)
+			_Drop(source, where);
+		else
+			_EditMenu(source, where);
+		Invalidate();
+		return;
+	}
+
+	float dx = where.x - fDownPoint.x;
+	if (!tap && fabsf(dx) > kDrawerSwipe
+		&& fabsf(dx) > 1.5f * fabsf(where.y - fDownPoint.y)) {
+		if (fGestures && (fFolderOpen || fDrawerOpen)
+			&& ((dx > 0 && fDownPoint.x <= S(24))
+				|| (dx < 0 && fDownPoint.x >= Bounds().right - S(24)))) {
+			if (fFolderOpen)
+				_SetFolder(false);
+			else
+				_SetDrawer(false);
+			return;
+		}
+		if (!fFolderOpen && !fDrawerOpen && fPages > 1) {
+			fPage = std::clamp(fPage + (dx < 0 ? 1 : -1), 0, fPages - 1);
+			_Layout();
+			Invalidate();
+			return;
+		}
+	}
+
 	if (!tap) {
 		// A finger that rested before lifting doesn't flick.
 		bool scrolling = fFolderOpen ? fDownInFolder : fDrawerOpen;
@@ -234,12 +345,14 @@ HomeView::MouseUp(BPoint where)
 			fFling = new BMessageRunner(BMessenger(this), &tick,
 				kFlingInterval);
 		}
-		_Render();
+		Invalidate();
 		return;
 	}
 
 	if (pressed != NULL && pressed == _CellAt(where)) {
 		if (pressed->app == NULL) {
+			fFolderName = pressed->id;
+			_LayoutFolder();
 			_SetFolder(true);
 			return;
 		}
@@ -251,7 +364,7 @@ HomeView::MouseUp(BPoint where)
 		if (fDrawerOpen)
 			_SetDrawer(false);
 		else
-			_Render();
+			Invalidate();
 		return;
 	}
 
@@ -261,20 +374,60 @@ HomeView::MouseUp(BPoint where)
 			|| fFolderClose.InsetByCopy(-S(8), -S(8)).Contains(where)) {
 			_SetFolder(false);
 		} else
-			_Render();
+			Invalidate();
 		return;
 	}
 
 	if (!fDrawerOpen && fHandle.Contains(where))
 		_SetDrawer(true);
 	else
-		_Render();
+		Invalidate();
 }
 
 
 void
 HomeView::MessageReceived(BMessage* message)
 {
+	if (message->what == 'fNam') {
+		BString old = message->GetString("old", "");
+		BString name = message->GetString("name", "");
+		name.Trim();
+		if (!fLayout.folders.count(old) || name == old)
+			return;
+		if (name.IsEmpty() || name == kFolderName || name.FindFirst('/') >= 0
+			|| fLayout.folders.count(name)) {
+			(new BAlert("name", "Choose a unique folder name without a slash.",
+				"OK"))->Go(NULL);
+			return;
+		}
+		HomeLayout previous = fLayout;
+		fLayout.folders[name].swap(fLayout.folders.at(old));
+		fLayout.folders.erase(old);
+		std::replace(fLayout.grid.begin(), fLayout.grid.end(), old, name);
+		if (fFolderName == old)
+			fFolderName = name;
+		_ApplyLayout(previous);
+		return;
+	}
+	if (message->what == 'hAct') {
+		_Organize(*message);
+		return;
+	}
+	if (message->what == 'hHld') {
+		if (fTracking && !fMoved && fPressedCell != NULL
+			&& message->GetInt64("down", -1) == fDownTime) {
+			fEditing = true;
+			Invalidate();
+		}
+		return;
+	}
+	if (message->what == MobileLauncher::kChanged
+		|| (message->what == B_NODE_MONITOR
+			&& strcmp(message->GetString("attr", ""), B_BACKGROUND_INFO) == 0)) {
+		_MakeWallpaper();
+		Invalidate();
+		return;
+	}
 	if (message->what == kMsgAnimate) {
 		_Fling();
 		return;
@@ -288,7 +441,7 @@ HomeView::MessageReceived(BMessage* message)
 		if (local.tm_min != lastMinute) {
 			lastMinute = local.tm_min;
 			if (!fDrawerOpen)
-				_Render();
+				Invalidate();
 		}
 		return;
 	}
@@ -311,6 +464,8 @@ HomeView::ShowHome()
 void
 HomeView::ShowSettings()
 {
+	fFolderName = kFolderName;
+	_LayoutFolder();
 	fDrawerOpen = false;
 	fScroll = 0;
 	_SetFolder(true);
@@ -342,22 +497,21 @@ HomeView::_DesktopPicture() const
 	if (!read)
 		return NULL;
 
-	// the picture of this workspace; else the first one there is
-	uint32 workspace = 1 << current_workspace();
+	// Prefer the picture for this workspace over a shared default.
+	uint32 workspace = 1U << current_workspace();
 	const char* picture = NULL;
 	const char* candidate;
 	for (int32 i = 0; settings.FindString(B_BACKGROUND_IMAGE, i, &candidate)
 			== B_OK; i++) {
-		if (candidate[0] == '\0')
-			continue;
-		uint32 workspaces = 0;
+		uint32 workspaces = B_ALL_WORKSPACES;
 		settings.FindInt32(B_BACKGROUND_WORKSPACES, i, (int32*)&workspaces);
-		if (picture == NULL || (workspaces & workspace) != 0)
+		if ((workspaces & workspace) != 0) {
 			picture = candidate;
-		if ((workspaces & workspace) != 0)
-			break;
+			if (workspaces == workspace)
+				break;
+		}
 	}
-	if (picture == NULL)
+	if (picture == NULL || picture[0] == '\0')
 		return NULL;
 	return BTranslationUtils::GetBitmap(picture);
 }
@@ -375,7 +529,14 @@ HomeView::_MakeWallpaper()
 	fWallpaper->AddChild(view);
 	fWallpaper->Lock();
 
-	if (BBitmap* picture = _DesktopPicture()) {
+	BMessage settings;
+	MobileLauncher::Read(MobileLauncher::kPreferences, settings);
+	fGestures = settings.GetBool("gestures", false);
+	const char* path = settings.GetString("picture", NULL);
+	BBitmap* picture = path != NULL ? BTranslationUtils::GetBitmap(path) : NULL;
+	if (picture == NULL)
+		picture = _DesktopPicture();
+	if (picture != NULL) {
 		// scaled to fill the screen, the middle kept
 		BRect source = picture->Bounds();
 		float scale = std::max((bounds.Width() + 1) / (source.Width() + 1),
@@ -397,44 +558,8 @@ HomeView::_MakeWallpaper()
 		shade.AddColor(make_color(0, 0, 0, 90), 255);
 		view->FillRect(bounds, shade);
 	} else {
-		// The air/OS mark's own scene: sky above waves, a low sun.
-		BGradientLinear sky(BPoint(0, 0), BPoint(0, bounds.bottom));
-		sky.AddColor(make_color(26, 38, 46), 0);
-		sky.AddColor(make_color(47, 82, 92), 130);
-		sky.AddColor(make_color(120, 172, 190), 255);
-		view->FillRect(bounds, sky);
-
-		view->SetDrawingMode(B_OP_ALPHA);
-		view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
-
-		BGradientRadial glow(BPoint(bounds.Width() * 0.7f,
-			bounds.Height() * 0.5f), std::max(bounds.Width(), bounds.Height())
-				* 0.5f);
-		glow.AddColor(make_color(227, 162, 91, 120), 0);
-		glow.AddColor(make_color(227, 162, 91, 0), 255);
-		view->FillRect(bounds, glow);
-
-		struct Ridge { float base, amplitude, phase; rgb_color color; };
-		const Ridge ridges[] = {
-			{0.62f, 0.07f, 0.4f, make_color(78, 141, 138, 90)},
-			{0.72f, 0.06f, 2.1f, make_color(58, 108, 110, 140)},
-			{0.82f, 0.05f, 4.0f, make_color(30, 50, 58, 190)}
-		};
-		for (const Ridge& ridge : ridges) {
-			BShape shape;
-			shape.MoveTo(BPoint(0, bounds.bottom));
-			for (int x = 0; x <= 24; x++) {
-				float fx = x / 24.0f;
-				float y = ridge.base + ridge.amplitude
-					* sinf(fx * 5.2f + ridge.phase)
-					* (0.6f + 0.4f * sinf(fx * 11 + ridge.phase * 2));
-				shape.LineTo(BPoint(fx * bounds.Width(), y * bounds.Height()));
-			}
-			shape.LineTo(BPoint(bounds.right, bounds.bottom));
-			shape.Close();
-			view->SetHighColor(ridge.color);
-			view->FillShape(&shape);
-		}
+		view->SetHighColor(BScreen(Window()).DesktopColor());
+		view->FillRect(bounds);
 	}
 
 	view->Sync();
@@ -460,7 +585,11 @@ HomeView::_Layout()
 
 	// The dock: as wide as its applications need on a wide screen, the
 	// screen's width on a narrow one.
-	const std::vector<AppEntry*>& dock = fApps->Dock();
+	std::vector<AppEntry*> dock;
+	for (const BString& id : fLayout.dock) {
+		if (AppEntry* app = fApps->FindBySignature(id.String()))
+			dock.push_back(app);
+	}
 	size_t dockCells = std::max<size_t>(4, dock.size());
 	float dockWidth = std::min(bounds.Width() - 2 * S(24),
 		dockCells * S(170));
@@ -481,21 +610,20 @@ HomeView::_Layout()
 		gridTop = fClockTop + S(120);
 	}
 
-	// The favourites, then the Preferences folder, which always gets a
-	// place: the last favourites give it theirs on a small screen.
 	bool folder = !fApps->Preferences().empty();
-	std::vector<AppEntry*> grid = fApps->Favorites();
-	int32 rows = std::max((int32)1, (int32)((fHandle.top - gridTop)
-		/ cellHeight));
-	if (folder) {
-		if ((int32)grid.size() >= rows * columns)
-			grid.resize(rows * columns - 1);
-		grid.push_back(NULL);
+	HomeLayout::Items grid;
+	for (const BString& id : fLayout.grid) {
+		if ((folder && id == kFolderName) || fLayout.folders.count(id) != 0
+			|| fApps->FindBySignature(id.String()) != NULL)
+			grid.push_back(id);
 	}
-
+	int32 rows = std::max(1, (int)((fHandle.top - gridTop) / cellHeight));
+	int32 perPage = rows * columns;
+	fPages = std::max(1, ((int32)grid.size() + perPage - 1) / perPage);
+	fPage = std::clamp(fPage, 0, fPages - 1);
+	int32 start = fPage * perPage;
+	int32 shown = std::min((int32)grid.size() - start, perPage);
 	fHomeCells.clear();
-	// a last row that isn't full stands in the middle
-	int32 shown = std::min((int32)grid.size(), rows * columns);
 	for (int32 i = 0; i < shown; i++) {
 		int32 column = i % columns;
 		int32 row = i / columns;
@@ -503,7 +631,8 @@ HomeView::_Layout()
 		float left = floorf((bounds.Width() - inRow * cellWidth) / 2);
 		BRect frame(0, 0, cellWidth - 1, cellHeight - 1);
 		frame.OffsetTo(left + column * cellWidth, gridTop + row * cellHeight);
-		fHomeCells.push_back({frame, grid[i], true});
+		const BString& id = grid[start + i];
+		fHomeCells.push_back({frame, fApps->FindBySignature(id.String()), true, id});
 	}
 
 	float dockCell = fDock.Width() / dockCells;
@@ -511,7 +640,7 @@ HomeView::_Layout()
 	for (size_t i = 0; i < dock.size(); i++) {
 		BRect frame(fDock.left + dockOffset + i * dockCell, fDock.top,
 			fDock.left + dockOffset + (i + 1) * dockCell - 1, fDock.bottom);
-		fHomeCells.push_back({frame, dock[i], false});
+		fHomeCells.push_back({frame, dock[i], false, dock[i]->signature});
 	}
 
 	// The drawer: the applications by name, with the Preferences folder
@@ -536,7 +665,8 @@ HomeView::_Layout()
 		int32 row = i / columns;
 		BRect frame(0, 0, cellWidth - 1, cellHeight - 1);
 		frame.OffsetTo(column * cellWidth, _DrawerTop() + row * cellHeight);
-		fDrawerCells.push_back({frame, app, true});
+		fDrawerCells.push_back({frame, app, true,
+			app != NULL ? app->signature : BString(kFolderName)});
 	}
 
 	_LayoutFolder();
@@ -552,7 +682,7 @@ void
 HomeView::_LayoutFolder()
 {
 	BRect bounds = Bounds();
-	const std::vector<AppEntry*>& panels = fApps->Preferences();
+	std::vector<AppEntry*> panels = _FolderApps(fFolderName);
 	float cellWidth = floorf(bounds.Width() / Theme::GridColumns(
 		bounds.Width()));
 	float cellHeight = Theme::CellHeight();
@@ -587,19 +717,19 @@ HomeView::_LayoutFolder()
 		BRect frame(0, 0, cellWidth - 1, cellHeight - 1);
 		frame.OffsetTo(left + kFolderPadding + column * cellWidth,
 			row * cellHeight);
-		fFolderCells.push_back({frame, panels[i], true});
+		fFolderCells.push_back({frame, panels[i], true, panels[i]->signature});
 	}
 	fFolderScroll = std::min(fFolderScroll, _MaxScroll());
 }
 
 
 void
-HomeView::_Render()
+HomeView::Draw(BRect updateRect)
 {
-	if (fBuffer == NULL || !fBuffer->Lock())
+	if (fWallpaper == NULL)
 		return;
 
-	BView* view = fBufferView;
+	BView* view = this;
 	BRect bounds = view->Bounds();
 	view->SetDrawingMode(B_OP_COPY);
 	view->DrawBitmap(fWallpaper, bounds);
@@ -617,6 +747,15 @@ HomeView::_Render()
 
 		for (const Cell& cell : fHomeCells)
 			_RenderCell(view, cell, 0);
+		if (fPages > 1) {
+			BString page;
+			page << fPage + 1 << " / " << fPages;
+			view->SetFont(be_plain_font);
+			view->SetFontSize(F(16));
+			view->SetHighColor(Theme::kText);
+			view->DrawString(page.String(), BPoint(fHandle.right + S(6),
+				fHandle.top + fHandle.Height() * 0.65f));
+		}
 	} else {
 		view->SetHighColor(with_alpha(Theme::kPanel, 232));
 		view->FillRect(bounds);
@@ -649,10 +788,17 @@ HomeView::_Render()
 
 	if (fFolderOpen)
 		_RenderFolder(view);
+	if (fEditing && fPressedCell != NULL) {
+		BRect hint = fPressedCell->frame;
+		hint.OffsetTo(fLastPoint.x - hint.Width() / 2,
+			fLastPoint.y - hint.Height() / 2);
+		view->SetHighColor(with_alpha(Theme::kPanel, 224));
+		view->FillRoundRect(hint, Theme::Corner(), Theme::Corner());
+		Cell dragged = *fPressedCell;
+		dragged.frame = hint;
+		_RenderCell(view, dragged, 0);
+	}
 
-	view->Sync();
-	fBuffer->Unlock();
-	Invalidate();
 }
 
 
@@ -660,7 +806,8 @@ void
 HomeView::_RenderCell(BView* view, const Cell& cell, float offset)
 {
 	BRect frame = cell.frame.OffsetByCopy(0, offset);
-	float iconSize = Theme::IconSize();
+	float iconSize = std::min(Theme::IconSize(), std::max(1.0f,
+		floorf(frame.Width() + 1 - S(8))));
 	BRect icon(0, 0, iconSize - 1, iconSize - 1);
 	float iconTop = cell.label ? frame.top + S(18)
 		: frame.top + floorf((frame.Height() - iconSize) / 2);
@@ -673,9 +820,10 @@ HomeView::_RenderCell(BView* view, const Cell& cell, float offset)
 	}
 
 	if (cell.app == NULL)
-		_RenderFolderIcon(view, icon);
+		_RenderFolderIcon(view, icon, cell.id);
 	else if (cell.app->icon != NULL)
-		view->DrawBitmap(cell.app->icon, icon);
+		view->DrawBitmap(cell.app->icon, cell.app->icon->Bounds(), icon,
+			B_FILTER_BITMAP_BILINEAR);
 	else {
 		view->SetHighColor(Theme::kSurfaceRaised);
 		view->FillRoundRect(icon, Theme::Corner(), Theme::Corner());
@@ -717,7 +865,7 @@ HomeView::_RenderCell(BView* view, const Cell& cell, float offset)
 	font.SetSize(F(16));
 	font.SetFlags(B_FORCE_ANTIALIASING);
 	view->SetFont(&font);
-	BString label = cell.app != NULL ? cell.app->name : BString(kFolderName);
+	BString label = cell.app != NULL ? cell.app->name : cell.id;
 	font.TruncateString(&label, B_TRUNCATE_END, frame.Width() - S(12));
 	float width = font.StringWidth(label.String());
 	BPoint where(frame.left + floorf((frame.Width() - width) / 2),
@@ -781,7 +929,7 @@ HomeView::_RenderClock(BView* view)
 	in a little grid, as a folder on a phone shows what is inside it.
 */
 void
-HomeView::_RenderFolderIcon(BView* view, BRect icon)
+HomeView::_RenderFolderIcon(BView* view, BRect icon, const BString& id)
 {
 	float corner = Theme::Corner();
 	view->SetHighColor(255, 255, 255, 70);
@@ -793,7 +941,7 @@ HomeView::_RenderFolderIcon(BView* view, BRect icon)
 	float gap = std::max(2.0f, roundf(icon.Width() * 0.06f));
 	float mini = floorf((icon.Width() + 1 - 2 * padding - 2 * gap) / 3);
 	float inset = floorf((icon.Width() + 1 - 3 * mini - 2 * gap) / 2);
-	const std::vector<AppEntry*>& panels = fApps->Preferences();
+	std::vector<AppEntry*> panels = _FolderApps(id);
 	for (size_t i = 0; i < std::min<size_t>(9, panels.size()); i++) {
 		BRect frame(0, 0, mini - 1, mini - 1);
 		frame.OffsetTo(icon.left + inset + (i % 3) * (mini + gap),
@@ -832,7 +980,7 @@ HomeView::_RenderFolder(BView* view)
 	font_height height;
 	font.GetHeight(&height);
 	view->SetHighColor(Theme::kText);
-	view->DrawString(kFolderName, BPoint(fFolderFrame.left + kFolderPadding
+	view->DrawString(fFolderName.String(), BPoint(fFolderFrame.left + kFolderPadding
 			+ S(12), fFolderFrame.top + floorf((kFolderTitleHeight
 				+ height.ascent - height.descent) / 2)));
 
@@ -879,7 +1027,7 @@ HomeView::_SetDrawer(bool open)
 	fDrawerOpen = open;
 	fScroll = 0;
 	fPressedCell = NULL;
-	_Render();
+	Invalidate();
 }
 
 
@@ -890,7 +1038,7 @@ HomeView::_SetFolder(bool open)
 	fFolderOpen = open;
 	fFolderScroll = 0;
 	fPressedCell = NULL;
-	_Render();
+	Invalidate();
 }
 
 
@@ -977,7 +1125,7 @@ HomeView::_Fling()
 		_MaxScroll());
 	bool stopped = scroll == value || fabsf(fVelocity) < S(20);
 	value = scroll;
-	_Render();
+	Invalidate();
 	if (stopped)
 		_StopFling();
 }
@@ -999,7 +1147,210 @@ HomeWindow::HomeWindow(BRect frame, AppList* apps)
 
 
 void
+HomeWindow::WorkspaceActivated(int32 workspace, bool active)
+{
+	if (active)
+		PostMessage(MobileLauncher::kChanged, fView);
+}
+
+
+void
 HomeWindow::ScreenChanged(BRect frame, color_space mode)
 {
 	be_app->PostMessage(kMsgScreenChanged);
+}
+
+
+std::vector<AppEntry*>
+HomeView::_FolderApps(const BString& id) const
+{
+	if (id == kFolderName)
+		return fApps->Preferences();
+	std::vector<AppEntry*> apps;
+	auto folder = fLayout.folders.find(id);
+	if (folder != fLayout.folders.end()) {
+		for (const BString& member : folder->second) {
+			if (AppEntry* app = fApps->FindBySignature(member.String()))
+				apps.push_back(app);
+		}
+	}
+	return apps;
+}
+
+
+void
+HomeView::_ApplyLayout(const HomeLayout& previous)
+{
+	status_t status = fLayout.Save();
+	if (status != B_OK) {
+		fLayout = previous;
+		BString error("Could not save the home screen.\n");
+		error << strerror(status);
+		(new BAlert("layout", error.String(), "OK"))->Go(NULL);
+	}
+	if (fFolderOpen && fFolderName != kFolderName
+		&& !fLayout.folders.count(fFolderName))
+		fFolderOpen = false;
+	fPressedCell = NULL;
+	_Layout();
+	Invalidate();
+}
+
+
+void
+HomeView::_Drop(const Cell& source, BPoint where)
+{
+	const Cell* target = _CellAt(where);
+	if (target != NULL && target->id == source.id)
+		return;
+	HomeLayout previous = fLayout;
+	BString before = target != NULL ? target->id : "";
+	if (fFolderOpen && fFolderName != kFolderName && fFolderFrame.Contains(where))
+		fLayout.Move(source.id, fLayout.folders.at(fFolderName), before);
+	else if (fDrawerOpen || (fFolderOpen && fFolderFrame.Contains(where)))
+		return;
+	else if (!fFolderOpen && fDock.Contains(where)) {
+		bool inDock = std::find(fLayout.dock.begin(), fLayout.dock.end(),
+			source.id) != fLayout.dock.end();
+		if (source.app == NULL || (fLayout.dock.size() >= 6 && !inDock))
+			return;
+		fLayout.Move(source.id, fLayout.dock, before);
+	} else if (!fFolderOpen && target != NULL && source.app != NULL
+		&& target->id != kFolderName
+		&& target->frame.InsetByCopy(target->frame.Width() * 0.27f,
+			target->frame.Height() * 0.20f).Contains(where)) {
+		BString folder = target->app != NULL
+			? fLayout.CreateFolder(target->id) : target->id;
+		fLayout.Move(source.id, fLayout.folders.at(folder), "");
+	} else {
+		if (target != NULL && where.x > (target->frame.left + target->frame.right) / 2) {
+			auto it = std::find(fLayout.grid.begin(), fLayout.grid.end(), before);
+			if (it != fLayout.grid.end())
+				before = ++it != fLayout.grid.end() ? *it : BString();
+		}
+		fLayout.Move(source.id, fLayout.grid, before);
+	}
+	_ApplyLayout(previous);
+}
+
+
+void
+HomeView::_EditMenu(const Cell& cell, BPoint where)
+{
+	BPopUpMenu* menu = new BPopUpMenu("Organize", false, false);
+	BFont font(be_plain_font);
+	font.SetSize(std::max(F(20), font.Size()));
+	menu->SetFont(&font);
+	auto add = [&](const char* title, HomeAction action, const char* folder = NULL) {
+		BMessage* command = new BMessage('hAct');
+		command->AddInt32("action", action);
+		command->AddString("id", cell.id);
+		if (folder != NULL)
+			command->AddString("folder", folder);
+		BMenuItem* item = new BMenuItem(title, command);
+		item->SetTarget(this);
+		menu->AddItem(item);
+	};
+
+	auto grid = std::find(fLayout.grid.begin(), fLayout.grid.end(), cell.id);
+	auto dock = std::find(fLayout.dock.begin(), fLayout.dock.end(), cell.id);
+	bool onGrid = grid != fLayout.grid.end();
+	bool inDock = dock != fLayout.dock.end();
+	HomeLayout::Items* list = onGrid ? &fLayout.grid : inDock ? &fLayout.dock : NULL;
+	if (list == NULL && fFolderOpen && fFolderName != kFolderName)
+		list = &fLayout.folders.at(fFolderName);
+	if (list != NULL && list->size() > 1) {
+		auto pos = std::find(list->begin(), list->end(), cell.id);
+		if (pos != list->begin() && pos != list->end())
+			add("Move earlier", kEarlier);
+		if (pos != list->end() && pos + 1 != list->end())
+			add("Move later", kLater);
+	}
+	if (fLayout.folders.count(cell.id))
+		add("Rename folder…", kRenameFolder);
+	if (!onGrid)
+		add("Add to home screen", kAddHome);
+	if (cell.app != NULL) {
+		if (!inDock && fLayout.dock.size() < 6)
+			add("Move to dock", kAddDock);
+		add("Create folder", kNewFolder);
+		for (const auto& folder : fLayout.folders) {
+			if (fFolderOpen && folder.first == fFolderName)
+				continue;
+			BString title("Move to ");
+			title << folder.first;
+			add(title.String(), kMoveInto, folder.first.String());
+		}
+	}
+	if ((onGrid || inDock || list != NULL) && cell.app != NULL)
+		add("Remove shortcut", kRemove);
+	if (menu->CountItems() == 0) {
+		delete menu;
+		return;
+	}
+	menu->SetAsyncAutoDestruct(true);
+	menu->Go(ConvertToScreen(where), true, true, true);
+}
+
+
+void
+HomeView::_Organize(const BMessage& command)
+{
+	BString id = command.GetString("id", "");
+	auto folder = fLayout.folders.find(command.GetString("folder", ""));
+	if (fApps->FindBySignature(id.String()) == NULL && id != kFolderName
+		&& fLayout.folders.count(id) == 0)
+		return;
+	HomeLayout previous = fLayout;
+	HomeAction action = (HomeAction)command.GetInt32("action", -1);
+	switch (action) {
+		case kAddHome:
+			fLayout.Move(id, fLayout.grid, "");
+			break;
+		case kAddDock:
+			fLayout.Move(id, fLayout.dock, "");
+			break;
+		case kRenameFolder:
+		{
+			if (!fLayout.folders.count(id))
+				return;
+			FolderNameWindow* editor = new FolderNameWindow(this, id);
+			BMessage editing(kMsgFolderEditor);
+			editing.AddMessenger("editor", BMessenger(editor));
+			be_app->PostMessage(&editing);
+			editor->Show();
+			return;
+		}
+		case kNewFolder:
+			fFolderName = fLayout.CreateFolder(id);
+			fDrawerOpen = false;
+			fFolderOpen = true;
+			fFolderScroll = 0;
+			break;
+		case kMoveInto:
+			if (folder == fLayout.folders.end())
+				return;
+			fLayout.Move(id, folder->second, "");
+			break;
+		case kRemove:
+			fLayout.Remove(id);
+			break;
+		case kEarlier:
+		case kLater:
+		{
+			auto reorder = [&](HomeLayout::Items& list) {
+				auto pos = std::find(list.begin(), list.end(), id);
+				if (pos == list.end() || (action == kEarlier && pos == list.begin())
+					|| (action == kLater && pos + 1 == list.end()))
+					return;
+				std::iter_swap(pos, pos + (action == kEarlier ? -1 : 1));
+			};
+			reorder(fLayout.grid);
+			reorder(fLayout.dock);
+			for (auto& entry : fLayout.folders)
+				reorder(entry.second);
+			break;
+		}
+	}
+	_ApplyLayout(previous);
 }

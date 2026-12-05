@@ -58,7 +58,7 @@ public:
 									BRect* bounds);
 			status_t			ReadWindowBitmap(int32 windowToken,
 									BBitmap* bitmap, bigtime_t timeout,
-									bool* _drawn);
+									bool* _drawn, bool thumbnail = false);
 			status_t			ReadBitmap(BBitmap* bitmap, bool drawCursor,
 									BRect* bounds);
 

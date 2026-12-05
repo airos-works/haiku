@@ -1,0 +1,9 @@
+SubDir HAIKU_TOP src preferences mobile ;
+
+UsePrivateHeaders shared ;
+
+Application Mobile : Mobile.cpp
+	: be tracker translation [ TargetLibstdc++ ] [ TargetLibsupc++ ] localestub
+	: Mobile.rdef ;
+
+DoCatalogs Mobile : x-vnd.airOS-Mobile : Mobile.cpp ;

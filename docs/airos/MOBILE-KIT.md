@@ -146,7 +146,9 @@ Without a shell, and with a shell or touch filter from before version 4, nothing
 | Accessibility | Switches, sliders, steppers, progress views, spinners, page controls, `MetalButton`s and table rows describe themselves (role, value, actions) to the accessibility server, so the screen reader and the agent UI tools can read and press them. `BAccessible::Announce` speaks a line. |
 | Localization | The kit's own words (Cancel, Back, Delete, ON and OFF, Copy...) are in libbe's catalog (`src/kits/interface/MobileKitStrings.cpp`). |
 
-`tools/mobile-kit/check-vendored.sh` lists the copies of `MobileKit.h` that applications carry and their versions, and checks that every word of the kit is in the catalog list. Not done yet: a multi-touch screen driver that sends two-finger points, turning the screen by 90°, the notification list in the shell's drawer, selection handles and the loupe, keyboard languages, accents, suggestions and dictation, and moving the preferences panels to `FormView` (the open sub-issues of #297 say what each needs).
+`tools/mobile-kit/check-vendored.sh` lists the copies of `MobileKit.h` that applications carry and their versions, and checks that every word of the kit is in the catalog list. Not done yet: a multi-touch screen driver that sends two-finger points, turning the screen by 90°, the notification list in the shell's drawer, selection handles and the loupe, keyboard languages, accents and dictation, and moving the preferences panels to `FormView` (the open sub-issues of #297 say what each needs).
+
+In gesture navigation, the shell sends B_MOBILE_NAVIGATE_BACK to the front window. A window prepared with PrepareWindow() invokes its visible Back button and returns whether it handled Back. At the root the shell minimizes the window and keeps its task card. Applications built with an older kit receive Escape.
 
 ## Preferences panels
 
