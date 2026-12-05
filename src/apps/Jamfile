@@ -5,6 +5,7 @@ HaikuSubInclude activitymonitor ;
 HaikuSubInclude autoraise ;
 HaikuSubInclude bluetoothstatus ;
 HaikuSubInclude bootmanager ;
+HaikuSubInclude camerapicker ;
 HaikuSubInclude charactermap ;
 HaikuSubInclude clock ;
 HaikuSubInclude codycam ;

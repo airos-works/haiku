@@ -36,6 +36,7 @@ SYSTEM_BIN += [ FFilterByBuildFeatures
 SYSTEM_APPS += [ FFilterByBuildFeatures
 	ActivityMonitor
 	AutoRaise
+	CameraPicker
 	CodyCam
 	GLInfo@mesa
 	HaikuDepot
@@ -91,6 +92,7 @@ if $(AIROS_CI_RELEASE_VERSION) {
 }
 
 DESKBAR_UTILITIES +=
+	CameraPicker
 	CodyCam
 	Magnify
 	PoorMan

@@ -17582,6 +17582,8 @@ public:
 	ImagePicker(BMessenger target, BMessage* message = NULL,
 		bool multiple = false)
 		:
+		fTarget(target),
+		fResult(message != NULL ? *message : BMessage(B_REFS_RECEIVED)),
 		fPanel(NULL),
 		fFilter(new Detail::ImageRefFilter)
 	{
@@ -17607,11 +17609,23 @@ public:
 		delete fFilter;
 	}
 
+	// Opens a live camera preview. On capture the target gets the same
+	// result message as a file selection, with a PNG in Pictures.
+	status_t ShowCamera()
+	{
+		BMessage request('mCam');
+		request.AddMessenger("target", fTarget);
+		request.AddMessage("result", &fResult);
+		return be_roster->Launch("application/x-vnd.airOS-CameraPicker", &request);
+	}
+
 	void Show() { fPanel->Show(); }
 	void Hide() { fPanel->Hide(); }
 	BFilePanel* Panel() const { return fPanel; }
 
 private:
+	BMessenger fTarget;
+	BMessage fResult;
 	BFilePanel* fPanel;
 	Detail::ImageRefFilter* fFilter;
 };

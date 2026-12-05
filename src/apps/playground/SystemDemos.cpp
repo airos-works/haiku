@@ -266,6 +266,8 @@ public:
 			"folder, showing only pictures.");
 		AddRow("ImagePicker", new MetalButton("pick", "Choose…",
 			new BMessage('pcPk')));
+		AddRow("Camera", new MetalButton("camera", "Take picture…",
+			new BMessage('pcCa')));
 		fChosen = new BStringView("chosen", "Nothing chosen yet");
 		AddView(fChosen);
 	}
@@ -279,10 +281,16 @@ public:
 	{
 		switch (message->what) {
 			case 'pcPk':
+			case 'pcCa':
 				if (fPicker == NULL)
 					fPicker = new ImagePicker(BMessenger(this),
 						new BMessage('pcCh'), true);
-				fPicker->Show();
+				if (message->what == 'pcCa') {
+					status_t error = fPicker->ShowCamera();
+					if (error != B_OK)
+						Status("Camera: %s", strerror(error));
+				} else
+					fPicker->Show();
 				return true;
 			case 'pcCh':
 			{

@@ -1,0 +1,9 @@
+SubDir HAIKU_TOP src apps camerapicker ;
+
+Application CameraPicker :
+	CameraPicker.cpp
+	: be media translation tracker localestub [ TargetLibstdc++ ]
+	: CameraPicker.rdef
+;
+
+DoCatalogs CameraPicker : x-vnd.airOS-CameraPicker : CameraPicker.cpp ;
