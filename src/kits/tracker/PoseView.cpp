@@ -76,6 +76,7 @@ All rights reserved.
 #include <VolumeRoster.h>
 #include <Window.h>
 
+#include <BitmapPrivate.h>
 #include <InterfacePrivate.h>
 #include <PathMonitor.h>
 
@@ -8831,20 +8832,21 @@ BPoseView::MakeDragBitmap(BRect dragRect, BPoint where, int32 poseIndex, BPoint&
 	// set the offset for the dragged bitmap (for the BView::DragMessage() call)
 	offset = where - BPoint(2, 1) - inner.LeftTop();
 
-	BRect rect(inner);
-	rect.OffsetTo(B_ORIGIN);
-
-	BBitmap* bitmap = new BBitmap(rect, B_RGBA32, true);
-	bitmap->Lock();
-	BView* view = new BView(bitmap->Bounds(), "", B_FOLLOW_NONE, B_WILL_DRAW);
+	const float scale = BScreen(Window()).DeviceScale();
+	BRect rect(0, 0, ceilf((inner.Width() + 1) * scale) - 1,
+		ceilf((inner.Height() + 1) * scale) - 1);
+	BBitmap* bitmap = new(std::nothrow) BBitmap(rect,
+		B_BITMAP_ACCEPTS_VIEWS | B_BITMAP_DEVICE_PIXEL_DRAG, B_RGBA32);
+	if (bitmap == NULL || bitmap->InitCheck() != B_OK || !bitmap->Lock()) {
+		delete bitmap;
+		return NULL;
+	}
+	BView* view = new BView(rect, "", B_FOLLOW_NONE, B_WILL_DRAW);
 	bitmap->AddChild(view);
-
-	view->SetOrigin(B_ORIGIN);
-
-	BRect clipRect(view->Bounds());
-	BRegion newClip;
-	newClip.Set(clipRect);
-	view->ConstrainClippingRegion(&newClip);
+	view->SetScale(scale);
+	BFont font;
+	GetFont(&font);
+	view->SetFont(&font);
 
 	memset(bitmap->Bits(), 0, bitmap->BitsLength());
 
@@ -8891,25 +8893,19 @@ BPoseView::MakeDragBitmap(BRect dragRect, BPoint where, int32 poseIndex, BPoint&
 		uint32* bits = (uint32*)bitmap->Bits();
 		int32 width = bitmap->BytesPerRow() / 4;
 
-		if (fadeLeft) {
-			FadeRGBA32Horizontal(bits, width, int32(rect.bottom), 0,
-				int32(fadeWidth));
-		}
+		const int32 right = rect.IntegerWidth();
+		const int32 bottom = rect.IntegerHeight();
+		const int32 fadeX = std::min(right, (int32)ceilf(fadeWidth * scale));
+		const int32 fadeY = std::min(bottom, (int32)ceilf(fadeWidth * scale));
 
-		if (fadeRight) {
-			FadeRGBA32Horizontal(bits, width, int32(rect.bottom), int32(rect.right),
-				int32(rect.right - fadeWidth));
-		}
-
-		if (fadeTop) {
-			FadeRGBA32Vertical(bits, width, int32(rect.bottom), 0,
-				int32(fadeWidth));
-		}
-
-		if (fadeBottom) {
-			FadeRGBA32Vertical(bits, width, int32(rect.bottom), int32(rect.bottom),
-				int32(rect.bottom - fadeWidth));
-		}
+		if (fadeLeft && fadeX > 0)
+			FadeRGBA32Horizontal(bits, width, bottom + 1, 0, fadeX);
+		if (fadeRight && fadeX > 0)
+			FadeRGBA32Horizontal(bits, width, bottom + 1, right, right - fadeX);
+		if (fadeTop && fadeY > 0)
+			FadeRGBA32Vertical(bits, width, bottom, 0, fadeY);
+		if (fadeBottom && fadeY > 0)
+			FadeRGBA32Vertical(bits, width, bottom, bottom, bottom - fadeY);
 	}
 
 	bitmap->Unlock();

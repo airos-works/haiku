@@ -10,6 +10,7 @@
 #include "HWInterface.h"
 
 #include <Autolock.h>
+#include <BitmapPrivate.h>
 #include <Entry.h>
 #include <FindDirectory.h>
 #include <Path.h>
@@ -64,6 +65,7 @@ HWInterface::HWInterface()
 	fCursor(NULL),
 	fDragBitmap(NULL),
 	fDragBitmapOffset(0, 0),
+	fDragBitmapScale(1),
 	fCursorAndDragBitmap(NULL),
 	fCursorVisible(false),
 	fSoftwareScale(100),
@@ -351,6 +353,8 @@ HWInterface::SetDragBitmap(const ServerBitmap* bitmap,
 	if (fFloatingOverlaysLock.Lock()) {
 		fDragBitmap.SetTo((ServerBitmap*)bitmap, false);
 		fDragBitmapOffset = offsetFromCursor;
+		fDragBitmapScale = bitmap != NULL && (bitmap->Flags() & B_BITMAP_DEVICE_PIXEL_DRAG) != 0
+			? RenderScaleFactor() : 1;
 		_AdoptDragBitmap();
 		fFloatingOverlaysLock.Unlock();
 	}
@@ -2969,12 +2973,11 @@ HWInterface::_AdoptDragBitmap()
 	BRect oldCursorFrame = _CursorFrame();
 
 	if (fDragBitmap != NULL && fDragBitmap->Bounds().Width() > 0 && fDragBitmap->Bounds().Height() > 0) {
-		// the drag bitmap and its offset are logical; everything here is in
-		// buffer pixels
+		// The hotspot is logical even when the drag image is in device pixels.
 		float factor = RenderScaleFactor();
-		BRect bitmapFrame = fDragBitmap->Bounds();
-		bitmapFrame.right = roundf((bitmapFrame.right + 1) * factor) - 1;
-		bitmapFrame.bottom = roundf((bitmapFrame.bottom + 1) * factor) - 1;
+		float bitmapScale = factor / fDragBitmapScale;
+		BRect bitmapFrame(0, 0, roundf(fDragBitmap->Width() * bitmapScale) - 1,
+			roundf(fDragBitmap->Height() * bitmapScale) - 1);
 		BPoint dragOffset(floorf(fDragBitmapOffset.x * factor),
 			floorf(fDragBitmapOffset.y * factor));
 		if (fCursor) {
@@ -3011,8 +3014,7 @@ HWInterface::_AdoptDragBitmap()
 
 				memset(dst, 0, fCursorAndDragBitmap->BitsLength());
 
-				// put drag bitmap into combined buffer, enlarged to the
-				// buffer's density
+				// Copy the drag bitmap at the buffer density.
 				uint8* src = (uint8*)fDragBitmap->Bits();
 				uint32 srcBPR = fDragBitmap->BytesPerRow();
 
@@ -3025,11 +3027,15 @@ HWInterface::_AdoptDragBitmap()
 				uint32 srcWidth = fDragBitmap->Width();
 				uint32 srcHeight = fDragBitmap->Height();
 				for (uint32 y = 0; y < height; y++) {
-					uint32 sy = min_c((uint32)(y / factor), srcHeight - 1);
+					uint32 sy = min_c((uint32)(y / bitmapScale), srcHeight - 1);
 					const uint32* s = (const uint32*)(src + sy * srcBPR);
-					uint32* d = (uint32*)dst;
-					for (uint32 x = 0; x < width; x++)
-						d[x] = s[min_c((uint32)(x / factor), srcWidth - 1)];
+					if (bitmapScale == 1 && width == srcWidth) {
+						memcpy(dst, s, width * 4);
+					} else {
+						uint32* d = (uint32*)dst;
+						for (uint32 x = 0; x < width; x++)
+							d[x] = s[min_c((uint32)(x / bitmapScale), srcWidth - 1)];
+					}
 					dst += dstBPR;
 				}
 
@@ -3105,14 +3111,15 @@ HWInterface::_AdoptDragBitmap()
 			ServerCursor* dragCursor = new(std::nothrow) ServerCursor(
 				fDragBitmap->Bits(), fDragBitmap->Width(),
 				fDragBitmap->Height(), fDragBitmap->ColorSpace());
-			if (dragCursor != NULL && fRenderScale != 100) {
+			if (dragCursor != NULL && bitmapScale != 1) {
+				dragCursor->SetPixelScale(fDragBitmapScale);
 				ServerCursor* scaled = _CursorAtRenderScale(dragCursor);
 				delete dragCursor;
 				dragCursor = scaled;
 			}
 			fCursorAndDragBitmap.SetTo(dragCursor, true);
 			if (fCursorAndDragBitmap)
-				fCursorAndDragBitmap->SetHotSpot(BPoint(-dragOffset.x, -dragOffset.y));
+				fCursorAndDragBitmap->SetHotSpot(dragOffset);
 		}
 	} else {
 		fCursorAndDragBitmap = fCursor;
