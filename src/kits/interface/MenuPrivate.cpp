@@ -170,15 +170,16 @@ MenuPrivate::LayoutShortcutModifiers(uint32 modifiers, BFont font,
 		{ B_SHIFT_KEY, "Shift" }
 	};
 
+	const float menuFontSize = font.Size();
 	const float fontScale = 0.75f;
-	font.SetSize(font.Size() * fontScale);
+	font.SetSize(menuFontSize * fontScale);
 	const float padding = ceilf(font.Size() / 4);
 	const float ascent = fMenu->fAscent * fontScale;
 	const float height = ceilf(ascent + fMenu->fDescent * fontScale) + 2;
 	float width = 0;
 	if (rightCenter != NULL) {
 		fMenu->PushState();
-		fMenu->SetFont(&font);
+		fMenu->SetFont(&font, B_FONT_SIZE);
 		fMenu->SetDrawingMode(B_OP_OVER);
 		fMenu->SetPenSize(1);
 	}
@@ -200,8 +201,13 @@ MenuPrivate::LayoutShortcutModifiers(uint32 modifiers, BFont font,
 		width += 1;
 	}
 
-	if (rightCenter != NULL)
+	if (rightCenter != NULL) {
 		fMenu->PopState();
+		// The next item's GetFontHeight() reads the view's cached font.
+		// PopState() restores the server state but invalidates that cache.
+		font.SetSize(menuFontSize);
+		fMenu->SetFont(&font, B_FONT_SIZE);
+	}
 	return width;
 }
 
