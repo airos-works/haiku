@@ -22,7 +22,6 @@ enum menu_states {
 };
 
 
-class BBitmap;
 class BMenu;
 class BWindow;
 
@@ -58,24 +57,11 @@ public:
 			void				QuitTracking(bool thisMenuOnly = true);
 			bool				HasSubmenus() { return fMenu->fHasSubmenus; }
 
-	static	status_t			CreateBitmaps();
-	static	void				DeleteBitmaps();
-
-	static	const BBitmap*		MenuItemShift();
-	static	const BBitmap*		MenuItemControl();
-	static	const BBitmap*		MenuItemOption();
-	static	const BBitmap*		MenuItemCommand();
-	static	const BBitmap*		MenuItemMenu();
+			float				LayoutShortcutModifiers(uint32 modifiers,
+									BFont font, const BPoint* rightCenter = NULL);
 
 private:
 			BMenu*				fMenu;
-
-	static	BBitmap*			sMenuItemShift;
-	static	BBitmap*			sMenuItemControl;
-	static	BBitmap*			sMenuItemOption;
-	static	BBitmap*			sMenuItemAlt;
-	static	BBitmap*			sMenuItemMenu;
-
 };
 
 };	// namespace BPrivate

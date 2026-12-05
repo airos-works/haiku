@@ -22,7 +22,6 @@
 #include <string.h>
 
 #include <Application.h>
-#include <Bitmap.h>
 #include <ControlLook.h>
 #include <Debug.h>
 #include <File.h>
@@ -2636,10 +2635,7 @@ void
 BMenu::_ComputeColumnLayout(int32 index, bool bestFit, bool moveItems,
 	BRect* overrideFrame, BRect& frame)
 {
-	bool command = false;
-	bool control = false;
-	bool shift = false;
-	bool option = false;
+	uint32 modifiers = 0;
 	bool submenu = false;
 
 	if (index > 0)
@@ -2663,17 +2659,7 @@ BMenu::_ComputeColumnLayout(int32 index, bool bestFit, bool moveItems,
 
 		if (item->fModifiers && item->fShortcutChar) {
 			width += font.Size();
-			if ((item->fModifiers & B_COMMAND_KEY) != 0)
-				command = true;
-
-			if ((item->fModifiers & B_CONTROL_KEY) != 0)
-				control = true;
-
-			if ((item->fModifiers & B_SHIFT_KEY) != 0)
-				shift = true;
-
-			if ((item->fModifiers & B_OPTION_KEY) != 0)
-				option = true;
+			modifiers |= item->fModifiers;
 		}
 
 		item->fBounds.left = 0.0f;
@@ -2689,22 +2675,7 @@ BMenu::_ComputeColumnLayout(int32 index, bool bestFit, bool moveItems,
 	}
 
 	// Compute the extra space needed for shortcuts and submenus
-	if (command) {
-		frame.right
-			+= BPrivate::MenuPrivate::MenuItemCommand()->Bounds().Width() + 1;
-	}
-	if (control) {
-		frame.right
-			+= BPrivate::MenuPrivate::MenuItemControl()->Bounds().Width() + 1;
-	}
-	if (option) {
-		frame.right
-			+= BPrivate::MenuPrivate::MenuItemOption()->Bounds().Width() + 1;
-	}
-	if (shift) {
-		frame.right
-			+= BPrivate::MenuPrivate::MenuItemShift()->Bounds().Width() + 1;
-	}
+	frame.right += BPrivate::MenuPrivate(this).LayoutShortcutModifiers(modifiers, font);
 	if (submenu) {
 		frame.right += ItemAt(0)->Frame().Height() / 2;
 		fHasSubmenus = true;
