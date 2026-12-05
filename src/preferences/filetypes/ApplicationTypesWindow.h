@@ -43,6 +43,7 @@ class ApplicationTypesWindow : public BWindow {
 		// Touch presentation (ApplicationTypesWindowMobile.cpp)
 		void _SetMobileView(bool mobile);
 		void _RebuildMobile();
+		void _SelectMobileApp();
 		BView* _BuildMobileList(bool phone);
 		BView* _BuildMobileApp(bool phone);
 		void _UpdateMobile();

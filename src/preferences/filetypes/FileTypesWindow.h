@@ -71,6 +71,7 @@ private:
 
 			void				_SetMobileView(bool mobile);
 			void				_RebuildMobile();
+			void				_SelectMobileType();
 			BView*				_BuildMobileSupertypes(bool phone);
 			BView*				_BuildMobileTypes(bool phone);
 			BView*				_BuildMobileType(bool phone);

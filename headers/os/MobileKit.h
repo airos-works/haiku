@@ -6,6 +6,7 @@
 #define _MOBILE_KIT_H
 
 #include <AppDefs.h>
+#include <AppFileInfo.h>
 #include <Application.h>
 #include <Bitmap.h>
 #include <Button.h>
@@ -18,6 +19,7 @@
 #include <DateFormat.h>
 #include <DateTime.h>
 #include <Entry.h>
+#include <File.h>
 #include <FilePanel.h>
 #include <FindDirectory.h>
 #include <FormattingConventions.h>
@@ -12797,6 +12799,67 @@ private:
 
 // #pragma mark - SplitView (version 5)
 
+/*!	What a tablet's detail column shows while nothing is chosen: the
+	application's icon, faint, in the middle.
+*/
+class EmptyDetailView : public BView {
+public:
+	EmptyDetailView()
+		:
+		BView("empty detail", B_WILL_DRAW | B_FRAME_EVENTS),
+		fIcon(NULL)
+	{
+		SetViewUIColor(B_LIST_BACKGROUND_COLOR);
+		SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
+		app_info info;
+		if (be_app != NULL && be_app->GetAppInfo(&info) == B_OK) {
+			float size = ceilf(BMobileKit::TargetSize() * 2.4f);
+			BBitmap* icon = new BBitmap(BRect(0, 0, size - 1, size - 1),
+				B_RGBA32);
+			// From the executable's resources as well: a copied binary
+			// may have no icon attribute
+			BFile file(&info.ref, B_READ_ONLY);
+			BAppFileInfo appInfo(&file);
+			appInfo.SetInfoLocation(B_USE_BOTH_LOCATIONS);
+			if (appInfo.GetIcon(icon, (icon_size)(int32)size) == B_OK) {
+				// faint: a quarter of its opacity
+				uint8* bits = (uint8*)icon->Bits();
+				for (int32 i = 3; i < (int32)icon->BitsLength(); i += 4)
+					bits[i] = bits[i] / 4;
+				fIcon = icon;
+			} else
+				delete icon;
+		}
+	}
+
+	virtual ~EmptyDetailView()
+	{
+		delete fIcon;
+	}
+
+	virtual void Draw(BRect updateRect)
+	{
+		if (fIcon == NULL)
+			return;
+		BRect bounds = Bounds();
+		BRect icon = fIcon->Bounds();
+		icon.OffsetTo(floorf((bounds.Width() - icon.Width()) / 2),
+			floorf((bounds.Height() - icon.Height()) / 2));
+		SetDrawingMode(B_OP_ALPHA);
+		SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+		DrawBitmap(fIcon, icon);
+	}
+
+	virtual void FrameResized(float width, float height)
+	{
+		Invalidate();
+	}
+
+private:
+	BBitmap*	fIcon;
+};
+
+
 // A list beside its detail on a tablet, one at a time on a phone
 // (UISplitViewController). Wide enough (IsCompactWidth() false), the master
 // takes a third of the width (at least seven touch targets) and the detail
@@ -12804,11 +12867,11 @@ private:
 // brings it back. CollapsedChanged() tells when it switches.
 class SplitView : public BView {
 public:
-	SplitView(const char* name, BView* master, BView* detail)
+	SplitView(const char* name, BView* master, BView* detail = NULL)
 		:
 		BView(name, B_WILL_DRAW | B_FRAME_EVENTS),
 		fMaster(master),
-		fDetail(detail),
+		fDetail(detail != NULL ? detail : new EmptyDetailView),
 		fFraction(0.36f),
 		fShowingDetail(false),
 		fCollapsed(-1)
@@ -12828,7 +12891,7 @@ public:
 			return;
 		RemoveChild(fDetail);
 		delete fDetail;
-		fDetail = detail;
+		fDetail = detail != NULL ? detail : new EmptyDetailView;
 		AddChild(fDetail);
 		_Place();
 	}

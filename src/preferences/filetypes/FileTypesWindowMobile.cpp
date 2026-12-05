@@ -113,9 +113,20 @@ FileTypesWindow::FrameResized(float width, float height)
 }
 
 
-// Builds the touch view for the window's size and the page on show. It is
-// built again for each page: pages put into a card view beside an attached
-// list are not laid out by the layout system.
+void
+FileTypesWindow::_SelectMobileType()
+{
+	if (!fMobileTypeName.IsEmpty()
+		&& (fCurrentType.Type() == NULL
+			|| fMobileTypeName.ICompare(fCurrentType.Type()) != 0)) {
+		// show the type in the desktop list and controls
+		fTypeListView->SelectType(fMobileTypeName);
+		BMimeType type(fMobileTypeName);
+		_SetType(&type);
+	}
+}
+
+
 void
 FileTypesWindow::_RebuildMobile()
 {
@@ -128,14 +139,7 @@ FileTypesWindow::_RebuildMobile()
 	fMobileType = NULL;
 	fMobileEditControl = NULL;
 
-	if (!fMobileTypeName.IsEmpty()
-		&& (fCurrentType.Type() == NULL
-			|| fMobileTypeName.ICompare(fCurrentType.Type()) != 0)) {
-		// show the type in the desktop list and controls
-		fTypeListView->SelectType(fMobileTypeName);
-		BMimeType type(fMobileTypeName);
-		_SetType(&type);
-	}
+	_SelectMobileType();
 
 	bool phone = IsPhone(this);
 	BView* root;
@@ -154,10 +158,8 @@ FileTypesWindow::_RebuildMobile()
 		master->Push(_BuildMobileSupertypes(false));
 		if (!fMobileSupertype.IsEmpty())
 			master->Push(_BuildMobileTypes(false));
-		NavigationView* detail = new NavigationView("detail");
-		detail->Push(fMobileEdit != kMobileEditNone
+		root = new SplitView("split", master, fMobileEdit != kMobileEditNone
 			? _BuildMobileEdit(false) : _BuildMobileType(false));
-		root = MakeSplit(master, detail, Bounds().Width());
 	}
 
 	fPresentation.Enter(this, root);
@@ -265,10 +267,32 @@ void
 FileTypesWindow::_ShowMobile(const char* supertype, const char* type,
 	MobileEdit edit)
 {
+	bool groupChanged = fMobileSupertype != supertype;
 	fMobileSupertype = supertype;
 	fMobileTypeName = type;
 	fMobileEdit = fMobileTypeName.IsEmpty() ? kMobileEditNone : edit;
-	_RebuildMobile();
+	SplitView* split = fPresentation.TabletSplit();
+	if (split == NULL) {
+		if (fPresentation.IsMobile())
+			_RebuildMobile();
+		return;
+	}
+
+	_SelectMobileType();
+	if (groupChanged) {
+		NavigationView* master = static_cast<NavigationView*>(split->MasterView());
+		fMobileTypes = NULL;
+		master->Back();
+		if (!fMobileSupertype.IsEmpty())
+			master->Push(_BuildMobileTypes(false));
+	}
+	fMobileType = NULL;
+	fMobileEditControl = NULL;
+	split->SetDetail(fMobileEdit != kMobileEditNone
+		? _BuildMobileEdit(false) : _BuildMobileType(false));
+	_UpdateMobile();
+	if (fMobileEditControl != NULL)
+		fMobileEditControl->MakeFocus(true);
 }
 
 

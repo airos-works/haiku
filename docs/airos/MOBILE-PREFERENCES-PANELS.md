@@ -22,7 +22,7 @@ Kit's `MetalBar`, `TableView` and `ActionSheet`, so the panels look alike.
   everything back (`Leave`). `NeedsRebuild()` tells a window, from
   `FrameResized()`, that it crossed the phone/tablet width.
 - A window narrower than 18 touch targets (810 pixels at 12 pt) is a phone:
-  one column with drill-down and Back. Wider is a tablet: `MakeSplit()` puts
+  one column with drill-down and Back. Wider is a tablet: `BMobileKit::SplitView` puts
   the list (36 % of the width, at least seven targets) beside the page
   chosen in it.
 - `SettingsPage` is a metal bar (Back named after the page it returns to,
@@ -40,11 +40,9 @@ Kit's `MetalBar`, `TableView` and `ActionSheet`, so the panels look alike.
 The panels' rows work the desktop controls, or the same settings code, so
 saving, Defaults and Revert stay where they were.
 
-A known layout problem decides how tablets are built: a page put into a
-card view beside an attached list is sometimes never laid out (its frame
-stays empty). So a tablet builds its whole touch view again whenever the
-page beside the list changes (the list's scroll position is kept), and
-`Enter()` lays the window out at once.
+On a tablet, choosing a row replaces the detail page in the split view.
+The master list stays attached and keeps its scroll position. Crossing
+the phone/tablet threshold rebuilds the navigation for the new width.
 
 ## What each panel shows
 

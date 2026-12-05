@@ -128,7 +128,7 @@ PrintersWindow::_BuildMobileView()
 		return fMobileNavigation;
 	}
 
-	return MakeSplit(listPage, _BuildMobilePrinter(false), Bounds().Width());
+	return new SplitView("split", listPage, _BuildMobilePrinter(false));
 }
 
 
@@ -182,10 +182,19 @@ PrintersWindow::_ShowMobilePrinter(const char* name)
 		return;
 	}
 
-	// A tablet is built again for each printer: pages put into a card view
-	// beside an attached list are not laid out by the layout system.
+	SplitView* split = fPresentation.TabletSplit();
+	if (split == NULL)
+		return;
 	fMobilePrinter = name;
-	_RebuildMobile();
+	if (fMobilePrinter.IsEmpty()) {
+		PrinterItem* first = dynamic_cast<PrinterItem*>(fPrinterListView->ItemAt(0));
+		if (first != NULL)
+			fMobilePrinter = first->Name();
+	}
+	_SelectPrinter(fMobilePrinter);
+	fMobileListState = "";
+	split->SetDetail(_BuildMobilePrinter(false));
+	_UpdateMobile();
 }
 
 

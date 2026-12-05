@@ -152,8 +152,7 @@ ScreenSaverWindow::_BuildMobileView()
 		return fMobileNavigation;
 	}
 
-	return MakeSplit(root, _BuildMobilePage(fMobilePage, false),
-		Bounds().Width());
+	return new SplitView("split", root, _BuildMobilePage(fMobilePage, false));
 }
 
 
@@ -289,10 +288,15 @@ ScreenSaverWindow::_ShowMobilePage(MobilePage page)
 		return;
 	}
 
-	// A tablet is built again for each page: pages put into a card view
-	// beside an attached list are not laid out by the layout system.
-	fMobilePage = page;
-	_RebuildMobile();
+	SplitView* split = fPresentation.TabletSplit();
+	if (split == NULL)
+		return;
+	_RestoreSettingsBox();
+	fMobilePageTable = NULL;
+	fMobilePassword = fMobileConfirm = NULL;
+	fMobilePage = page == kMobileNoPage ? kMobileModules : page;
+	split->SetDetail(_BuildMobilePage(fMobilePage, false));
+	_UpdateMobile();
 }
 
 

@@ -67,7 +67,6 @@ private:
 			BPrivate::MobilePrefs::WindowPresentation fPresentation;
 			BMobileKit::NavigationView* fMobileNavigation;
 			BMobileKit::TableView* fMobileList;
-			BMobileKit::NavigationView* fMobileDetailHolder;
 			int32			fMobileTranslator;
 			BTranslatorReleaseDelegate* fMobileRelease;
 };

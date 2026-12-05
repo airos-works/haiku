@@ -61,22 +61,10 @@ RowTitle(const char* label)
 }
 
 
-// A window narrower than this is laid out as a phone (one column, drill-down
-// with Back); a wider one as a tablet (list and page side by side). The
-// settings lists need more room than a browser before a split pays off:
-// 18 touch targets keep a 720 pixel wide phone (12 point font) a phone and
-// make a 1024 pixel wide portrait tablet a tablet.
-inline bool
-IsPhoneWidth(float width)
-{
-	return width < 18 * TargetSize();
-}
-
-
 inline bool
 IsPhone(BWindow* window)
 {
-	return IsPhoneWidth(window->Bounds().Width());
+	return IsCompactWidth(window->Bounds().Width() + 1);
 }
 
 
@@ -95,6 +83,7 @@ public:
 
 	bool IsMobile() const { return fMobile; }
 	BView* Root() const { return fRoot; }
+	SplitView* TabletSplit() const { return dynamic_cast<SplitView*>(fRoot); }
 
 	// Whether the last root was built for a phone-sized window.
 	bool IsPhoneLayout() const { return fPhone; }
@@ -504,48 +493,6 @@ private:
 	TableView* fTable;
 	float fTop;
 };
-
-
-// Shows `page` alone in `navigation` (the detail side of a tablet split):
-// the pages that were there are deleted.
-inline void
-ReplacePages(NavigationView* navigation, BView* page)
-{
-	BCardLayout* layout = navigation->CardLayout();
-	navigation->Push(page);
-	while (layout->CountItems() > 1) {
-		BView* old = layout->ItemAt(0)->View();
-		layout->RemoveView(old);
-		delete old;
-	}
-	if (navigation->Window() != NULL)
-		navigation->Window()->Layout(true);
-}
-
-
-// The master column of a tablet split: a fixed share of the window width.
-inline void
-SetMasterWidth(BView* master, float windowWidth)
-{
-	float width = fmaxf(TargetSize() * 7, floorf(windowWidth * 0.36f));
-	master->SetExplicitMinSize(BSize(width, B_SIZE_UNSET));
-	master->SetExplicitMaxSize(BSize(width, B_SIZE_UNLIMITED));
-}
-
-
-// A tablet split: master page, a thin line, detail.
-inline BGroupView*
-MakeSplit(BView* master, BView* detail, float windowWidth)
-{
-	SetMasterWidth(master, windowWidth);
-	BGroupView* split = new BGroupView("split", B_HORIZONTAL, 0);
-	split->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
-	split->GroupLayout()->AddView(master, 0);
-	split->GroupLayout()->AddView(new BSeparatorView(B_VERTICAL,
-		B_PLAIN_BORDER), 0);
-	split->GroupLayout()->AddView(detail, 1);
-	return split;
-}
 
 
 // Sends a menu item's message as a click on it would (BMenuItem::Invoke()

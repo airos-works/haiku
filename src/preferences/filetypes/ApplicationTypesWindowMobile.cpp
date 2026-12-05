@@ -65,9 +65,19 @@ ApplicationTypesWindow::FrameResized(float width, float height)
 }
 
 
-// Builds the touch view for the window's size and the application on show;
-// a tablet is built again for each application (pages put into a card view
-// beside an attached list are not laid out by the layout system).
+void
+ApplicationTypesWindow::_SelectMobileApp()
+{
+	if (!fMobileSignature.IsEmpty()
+		&& (fCurrentType.Type() == NULL
+			|| fMobileSignature.ICompare(fCurrentType.Type()) != 0)) {
+		fTypeListView->SelectType(fMobileSignature);
+		BMimeType type(fMobileSignature);
+		_SetType(&type);
+	}
+}
+
+
 void
 ApplicationTypesWindow::_RebuildMobile()
 {
@@ -76,13 +86,7 @@ ApplicationTypesWindow::_RebuildMobile()
 	fMobileList = NULL;
 	fMobileApp = NULL;
 
-	if (!fMobileSignature.IsEmpty()
-		&& (fCurrentType.Type() == NULL
-			|| fMobileSignature.ICompare(fCurrentType.Type()) != 0)) {
-		fTypeListView->SelectType(fMobileSignature);
-		BMimeType type(fMobileSignature);
-		_SetType(&type);
-	}
+	_SelectMobileApp();
 
 	bool phone = IsPhone(this);
 	BView* root;
@@ -93,8 +97,7 @@ ApplicationTypesWindow::_RebuildMobile()
 			fMobileNavigation->Push(_BuildMobileApp(true));
 		root = fMobileNavigation;
 	} else {
-		root = MakeSplit(_BuildMobileList(false), _BuildMobileApp(false),
-			Bounds().Width());
+		root = new SplitView("split", _BuildMobileList(false), _BuildMobileApp(false));
 	}
 
 	fPresentation.Enter(this, root);
@@ -211,13 +214,24 @@ ApplicationTypesWindow::_HandleMobileMessage(BMessage* message)
 			return true;
 
 		case kMsgMobileBack:
-			fMobileSignature = "";
-			_RebuildMobile();
+			if (fMobileNavigation != NULL && fMobileNavigation->Back()) {
+				fMobileSignature = "";
+				fMobileApp = NULL;
+			}
 			return true;
 
 		case kMsgMobileApp:
+			if (!fPresentation.IsMobile())
+				return true;
 			fMobileSignature = message->GetString("signature", "");
-			_RebuildMobile();
+			_SelectMobileApp();
+			if (SplitView* split = fPresentation.TabletSplit())
+				split->SetDetail(_BuildMobileApp(false));
+			else {
+				fMobileNavigation->Back();
+				fMobileNavigation->Push(_BuildMobileApp(true));
+			}
+			_UpdateMobile();
 			return true;
 
 		case kMsgMobileButton:

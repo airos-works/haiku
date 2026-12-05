@@ -56,7 +56,6 @@ DataTranslationsWindow::_SetMobileView(bool mobile)
 		int32 shown = fMobileTranslator;
 		fMobileNavigation = NULL;
 		fMobileList = NULL;
-		fMobileDetailHolder = NULL;
 		fPresentation.Leave(this);
 		_ReleaseMobileTranslator();
 		// and back with the one chosen in the touch view
@@ -94,14 +93,11 @@ DataTranslationsWindow::_BuildMobileView()
 	if (phone) {
 		fMobileNavigation = new NavigationView("mobile");
 		fMobileNavigation->Push(listPage);
-		fMobileDetailHolder = NULL;
 		root = fMobileNavigation;
 	} else {
 		fMobileNavigation = NULL;
-		fMobileDetailHolder = new NavigationView("detail");
-		fMobileDetailHolder->Push(_BuildMobileDetail(fMobileTranslator,
-			false));
-		root = MakeSplit(listPage, fMobileDetailHolder, Bounds().Width());
+		root = new SplitView("split", listPage,
+			_BuildMobileDetail(fMobileTranslator, false));
 	}
 	_UpdateMobileList();
 	return root;
@@ -247,13 +243,20 @@ DataTranslationsWindow::_ShowMobileTranslator(int32 id)
 		return;
 	}
 
-	_RebuildMobile(id);
+	SplitView* split = fPresentation.TabletSplit();
+	if (split == NULL)
+		return;
+	BTranslatorReleaseDelegate* previous = fMobileRelease;
+	fMobileRelease = NULL;
+	fMobileTranslator = id;
+	split->SetDetail(_BuildMobileDetail(id, false));
+	// The old configuration view must be destroyed before its add-on unloads.
+	if (previous != NULL)
+		previous->Release();
+	_UpdateMobileList();
 }
 
 
-// Builds the touch view again for the window's size, showing translator
-// `shown`. A tablet is rebuilt for each translator chosen: pages put into a
-// card view beside an attached list are not laid out by the layout system.
 void
 DataTranslationsWindow::_RebuildMobile(int32 shown)
 {
@@ -264,7 +267,6 @@ DataTranslationsWindow::_RebuildMobile(int32 shown)
 	fMobileTranslator = phone ? -1 : shown;
 	fMobileNavigation = NULL;
 	fMobileList = NULL;
-	fMobileDetailHolder = NULL;
 	fPresentation.Enter(this, _BuildMobileView());
 	if (previous != NULL)
 		previous->Release();

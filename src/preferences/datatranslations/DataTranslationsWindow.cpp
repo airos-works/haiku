@@ -62,7 +62,6 @@ DataTranslationsWindow::DataTranslationsWindow()
 	fRelease(NULL),
 	fMobileNavigation(NULL),
 	fMobileList(NULL),
-	fMobileDetailHolder(NULL),
 	fMobileTranslator(-1),
 	fMobileRelease(NULL)
 {

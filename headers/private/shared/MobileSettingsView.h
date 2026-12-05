@@ -11,8 +11,7 @@
 	chevrons) in a navigation stack, each under a brushed metal bar with its
 	title and a Back button named after the page below it.
 
-	On a phone the pages are one stack. On a tablet (a window wider than
-	kTabletWidth touch targets) the first page stays on the left as the
+	On a phone the pages are one stack. On a tablet the first page stays on the left as the
 	master list and the pages opened from it are stacked on the right.
 
 	Pages are made by the panel's factory from a key (a BMessage naming the
@@ -61,13 +60,6 @@ namespace BPrivate {
 
 
 static const uint32 kMsgMobilePageBack = 'mpBk';
-
-// A window this many touch targets wide or wider gets the tablet layout.
-// (15 targets is about 675 pixels at the default font size, which would make
-// a 720 pixel wide phone a tablet; settings lists want more room for a split.
-// The same as the other panels' MobilePreferences.h.)
-static const float kMobileTabletWidth = 18.0f;
-
 
 class MobileSettingsView;
 
@@ -768,67 +760,6 @@ private:
 // #pragma mark - MobileSettingsView
 
 
-/*!	What a tablet's detail column shows while nothing is chosen: the
-	application's icon, faint, in the middle.
-*/
-class MobileEmptyDetailView : public BView {
-public:
-	MobileEmptyDetailView()
-		:
-		BView("empty detail", B_WILL_DRAW | B_FRAME_EVENTS),
-		fIcon(NULL)
-	{
-		SetViewUIColor(B_LIST_BACKGROUND_COLOR);
-		SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
-		app_info info;
-		if (be_app != NULL && be_app->GetAppInfo(&info) == B_OK) {
-			float size = ceilf(BMobileKit::TargetSize() * 2.4f);
-			BBitmap* icon = new BBitmap(BRect(0, 0, size - 1, size - 1),
-				B_RGBA32);
-			// From the executable's resources as well: a copied binary
-			// may have no icon attribute
-			BFile file(&info.ref, B_READ_ONLY);
-			BAppFileInfo appInfo(&file);
-			appInfo.SetInfoLocation(B_USE_BOTH_LOCATIONS);
-			if (appInfo.GetIcon(icon, (icon_size)(int32)size) == B_OK) {
-				// faint: a quarter of its opacity
-				uint8* bits = (uint8*)icon->Bits();
-				for (int32 i = 3; i < (int32)icon->BitsLength(); i += 4)
-					bits[i] = bits[i] / 4;
-				fIcon = icon;
-			} else
-				delete icon;
-		}
-	}
-
-	virtual ~MobileEmptyDetailView()
-	{
-		delete fIcon;
-	}
-
-	virtual void Draw(BRect updateRect)
-	{
-		if (fIcon == NULL)
-			return;
-		BRect bounds = Bounds();
-		BRect icon = fIcon->Bounds();
-		icon.OffsetTo(floorf((bounds.Width() - icon.Width()) / 2),
-			floorf((bounds.Height() - icon.Height()) / 2));
-		SetDrawingMode(B_OP_ALPHA);
-		SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
-		DrawBitmap(fIcon, icon);
-	}
-
-	virtual void FrameResized(float width, float height)
-	{
-		Invalidate();
-	}
-
-private:
-	BBitmap*	fIcon;
-};
-
-
 class MobileSettingsView : public BGroupView {
 public:
 	typedef std::function<MobilePage*(const BMessage& key)> Factory;
@@ -1008,7 +939,7 @@ public:
 	// Tablet split when the window is wide enough
 	static bool WantsTablet(float width)
 	{
-		return width >= kMobileTabletWidth * BMobileKit::TargetSize();
+		return !BMobileKit::IsCompactWidth(width + 1);
 	}
 
 private:
@@ -1121,7 +1052,7 @@ private:
 			// nothing to show on the right: the panel's icon
 			MobilePage* empty = new MobilePage("", BMessage());
 			empty->fSettings = this;
-			empty->ContentLayout()->AddView(new MobileEmptyDetailView, 1);
+			empty->ContentLayout()->AddView(new BMobileKit::EmptyDetailView, 1);
 			fNavigation->Push(empty);
 			return;
 		}

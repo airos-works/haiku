@@ -548,8 +548,7 @@ private:
 	{
 		if (Window() == NULL)
 			return;
-		// two columns want more room than a tablet's minimum width
-		bool compact = width < TargetSize() * 18;
+		bool compact = BMobileKit::IsCompactWidth(width + 1);
 		if (compact == fCompact && fMain->CardLayout()->CountItems() > 0
 			&& (compact || !fSplit || fDetail->CardLayout()->CountItems() > 0))
 			return;

@@ -101,8 +101,7 @@ TrackerSettingsWindow::_BuildMobileView()
 	}
 
 	fMobileNavigation = NULL;
-	return MakeSplit(listPage, _BuildMobilePage(fMobilePage, false),
-		Bounds().Width());
+	return new SplitView("split", listPage, _BuildMobilePage(fMobilePage, false));
 }
 
 
@@ -143,15 +142,13 @@ TrackerSettingsWindow::_ShowMobilePage(int32 index)
 		return;
 	}
 
-	// A tablet is built again for each page: pages put into a card view
-	// beside an attached list are not laid out by the layout system.
-	float top = fMobileList != NULL ? fMobileList->Bounds().top : 0;
+	SplitView* split = fPresentation->TabletSplit();
+	if (split == NULL)
+		return;
+	fMirror->Clear();
 	fMobilePage = index;
-	_RebuildMobile();
-	if (fMobileList != NULL && top > 0) {
-		UpdateIfNeeded();
-		fMobileList->ScrollTo(0, top);
-	}
+	split->SetDetail(_BuildMobilePage(index, false));
+	_UpdateMobile();
 }
 
 

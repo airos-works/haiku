@@ -78,9 +78,7 @@ typedef std::function<void()> Action;
 inline bool
 IsPhoneWidth(float width)
 {
-	// "about 15 touch targets": a 720 pixel wide phone at the default font
-	// size (45 pixel targets) is still a phone; 18 as MobilePreferences.h
-	return width < TargetSize() * 18;
+	return BMobileKit::IsCompactWidth(width + 1);
 }
 
 

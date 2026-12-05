@@ -141,7 +141,7 @@ RepositoriesWindow::_BuildMobileView()
 		return fMobileNavigation;
 	}
 
-	return MakeSplit(listPage, _BuildMobileDetail(false), Bounds().Width());
+	return new SplitView("split", listPage, _BuildMobileDetail(false));
 }
 
 
@@ -203,11 +203,20 @@ RepositoriesWindow::_ShowMobileRepo(const char* url, bool add)
 		return;
 	}
 
-	// A tablet is built again for each repository: pages put into a card
-	// view beside an attached list are not laid out by the layout system.
+	SplitView* split = fPresentation.TabletSplit();
+	if (split == NULL)
+		return;
 	fMobileRepo = url;
 	fMobileAdding = add;
-	_RebuildMobile();
+	if (!add && fMobileRepo.IsEmpty()) {
+		RepoRow* first = dynamic_cast<RepoRow*>(fView->fListView->RowAt(0));
+		if (first != NULL)
+			fMobileRepo = first->Url();
+	}
+	fMobileUrl = NULL;
+	fMobileDetail = NULL;
+	split->SetDetail(_BuildMobileDetail(false));
+	_UpdateMobile();
 	if (fMobileUrl != NULL)
 		fMobileUrl->MakeFocus(true);
 }
