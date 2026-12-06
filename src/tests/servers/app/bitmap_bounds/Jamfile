@@ -13,3 +13,7 @@ if ( $(TARGET_PLATFORM) = libbe_test ) {
 	HaikuInstall install-test-apps : $(HAIKU_APP_TEST_DIR) : BitmapBounds
 		: tests!apps ;
 }
+
+if $(TARGET_PLATFORM) = haiku {
+	SimpleTest bitmap_reclaim_test : BitmapReclaim.cpp : be ;
+}
