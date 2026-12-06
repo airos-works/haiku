@@ -256,6 +256,15 @@ private:
 };
 
 
+static timespec
+current_time()
+{
+	bigtime_t now = real_time_clock_usecs();
+	timespec result = { now / 1000000, (long)(now % 1000000) * 1000 };
+	return result;
+}
+
+
 //	#pragma mark OverlayVolume
 
 
@@ -312,8 +321,8 @@ OverlayInode::OverlayInode(OverlayVolume *volume, fs_vnode *superVnode,
 		fStat.st_size = 0;
 		fStat.st_rdev = 0;
 		fStat.st_blksize = 1024;
-		fStat.st_atime = fStat.st_mtime = fStat.st_ctime = fStat.st_crtime
-			= time(NULL);
+		fStat.st_atim = fStat.st_mtim = fStat.st_ctim = fStat.st_crtim
+			= current_time();
 		fStat.st_type = attributeType;
 		fHasStat = true;
 	}
@@ -583,13 +592,13 @@ OverlayInode::WriteStat(const struct stat *stat, uint32 statMask)
 		fStat.st_gid = stat->st_gid;
 
 	if (statMask & B_STAT_MODIFICATION_TIME)
-		fStat.st_mtime = stat->st_mtime;
+		fStat.st_mtim = stat->st_mtim;
 	if (statMask & B_STAT_CREATION_TIME)
-		fStat.st_crtime = stat->st_crtime;
+		fStat.st_crtim = stat->st_crtim;
 
-	if ((statMask & (B_STAT_MODE | B_STAT_UID | B_STAT_GID)) != 0
+	if ((sizeChanged || (statMask & (B_STAT_MODE | B_STAT_UID | B_STAT_GID)) != 0)
 		&& (statMask & B_STAT_MODIFICATION_TIME) == 0) {
-		fStat.st_mtime = time(NULL);
+		fStat.st_mtim = current_time();
 		statMask |= B_STAT_MODIFICATION_TIME;
 	}
 
@@ -650,7 +659,9 @@ OverlayInode::_Open(int openMode, void **_cookie)
 			fStat.st_size = 0;
 			_TrimBuffers();
 
-			notify_stat_changed(SuperVolume()->id, -1, fInodeNumber, B_STAT_SIZE);
+			fStat.st_mtim = current_time();
+			notify_stat_changed(SuperVolume()->id, -1, fInodeNumber,
+				B_STAT_SIZE | B_STAT_MODIFICATION_TIME);
 		}
 
 		return B_OK;
@@ -667,7 +678,9 @@ OverlayInode::_Open(int openMode, void **_cookie)
 			if (!fIsDataModified)
 				SetDataModified();
 
-			notify_stat_changed(SuperVolume()->id, -1, fInodeNumber, B_STAT_SIZE);
+			fStat.st_mtim = current_time();
+			notify_stat_changed(SuperVolume()->id, -1, fInodeNumber,
+				B_STAT_SIZE | B_STAT_MODIFICATION_TIME);
 		}
 		fOriginalNodeLength = 0;
 	}
@@ -984,7 +997,7 @@ OverlayInode::Write(void *_cookie, off_t position, const void *buffer,
 	bool sizeChanged = end > fStat.st_size;
 	if (sizeChanged)
 		fStat.st_size = end;
-	fStat.st_mtime = time(NULL);
+	fStat.st_mtim = current_time();
 
 	if (fIsAttribute) {
 		notify_attribute_changed(SuperVolume()->id, -1, fInodeNumber, fName,
