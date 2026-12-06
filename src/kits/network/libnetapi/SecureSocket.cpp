@@ -135,7 +135,7 @@ BSecureSocket::Disconnect()
 {
 	if (IsConnected()) {
 		if (fPrivate != NULL)
-			fPrivate->Shutdown();
+			fPrivate->Shutdown(true);
 
 		BSocket::Disconnect();
 	}
@@ -201,8 +201,10 @@ BSecureSocket::_SetupCommon(const char* host)
 	if (fPrivate == NULL)
 		return InitCheck();
 	status_t status = fPrivate->Setup(this, fSocket, host);
-	if (status != B_OK)
+	if (status != B_OK) {
+		fPrivate->Shutdown(false);
 		BSocket::Disconnect();
+	}
 	return status;
 }
 
@@ -213,8 +215,10 @@ BSecureSocket::_SetupConnect(const char* host)
 	status_t status = _SetupCommon(host);
 	if (status == B_OK) {
 		status = fPrivate->Handshake(false);
-		if (status != B_OK)
+		if (status != B_OK) {
+			fPrivate->Shutdown(false);
 			BSocket::Disconnect();
+		}
 	}
 	return status;
 }
@@ -226,8 +230,10 @@ BSecureSocket::_SetupAccept()
 	status_t status = _SetupCommon();
 	if (status == B_OK) {
 		status = fPrivate->Handshake(true);
-		if (status != B_OK)
+		if (status != B_OK) {
+			fPrivate->Shutdown(false);
 			BSocket::Disconnect();
+		}
 	}
 	return status;
 }

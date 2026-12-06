@@ -15,6 +15,7 @@
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -101,7 +102,7 @@ public:
 		virtual Socket* Clone(BSecureSocket* owner) const;
 		virtual status_t Setup(BSecureSocket* owner, int socket, const char* host);
 		virtual status_t Handshake(bool accept);
-		virtual void Shutdown();
+		virtual void Shutdown(bool notifyPeer);
 		virtual bool HasPendingData() const;
 		virtual ssize_t Read(void* buffer, size_t size);
 		virtual ssize_t Write(const void* buffer, size_t size);
@@ -477,7 +478,7 @@ OpenSSLBackend::Socket::Setup(BSecureSocket* owner, int socket, const char* host
 		return B_NO_MEMORY;
 	// A copied BSecureSocket shares the TLS stream. Keep its transport
 	// alive until the last reference to the SSL session goes away.
-	int fd = dup(socket);
+	int fd = fcntl(socket, F_DUPFD_CLOEXEC, 0);
 	if (fd < 0)
 		return errno;
 	BIO* bio = BIO_new_socket(fd, BIO_CLOSE);
@@ -517,10 +518,12 @@ OpenSSLBackend::Socket::Handshake(bool accept)
 
 
 void
-OpenSSLBackend::Socket::Shutdown()
+OpenSSLBackend::Socket::Shutdown(bool notifyPeer)
 {
-	if (fSSL != NULL && SSL_set_ex_data(fSSL, sDataIndex, fOwner) == 1)
+	if (notifyPeer && fSSL != NULL && SSL_set_ex_data(fSSL, sDataIndex, fOwner) == 1)
 		SSL_shutdown(fSSL);
+	SSL_free(fSSL);
+	fSSL = NULL;
 }
 
 

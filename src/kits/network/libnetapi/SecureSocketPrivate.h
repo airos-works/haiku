@@ -16,7 +16,7 @@ public:
 	virtual Private* Clone(BSecureSocket* owner) const = 0;
 	virtual status_t Setup(BSecureSocket* owner, int socket, const char* host) = 0;
 	virtual status_t Handshake(bool accept) = 0;
-	virtual void Shutdown() = 0;
+	virtual void Shutdown(bool notifyPeer) = 0;
 	virtual bool HasPendingData() const = 0;
 	virtual ssize_t Read(void* buffer, size_t size) = 0;
 	virtual ssize_t Write(const void* buffer, size_t size) = 0;
