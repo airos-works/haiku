@@ -27,6 +27,7 @@
 #include <package/solver/SolverResult.h>
 
 #include <CopyEngine.h>
+#include <RemoveEngine.h>
 #include <package/ActivationTransaction.h>
 #include <package/DaemonClient.h>
 #include <package/manager/RepositoryBuilder.h>
@@ -680,8 +681,15 @@ BPackageManager::_CommitPackageChanges(Transaction& transaction)
 		transactionResult);
 	if (error != B_OK)
 		DIE(error, "Failed to commit transaction");
-	if (transactionResult.Error() != B_TRANSACTION_OK)
+	if (transactionResult.Error() != B_TRANSACTION_OK) {
+		// The daemon has finished rolling back. Remove packages it returned
+		// to this transaction's staging directory before reporting its error.
+		error = BRemoveEngine().RemoveEntry(transaction.TransactionDirectory());
+		if (error != B_OK)
+			fUserInteractionHandler->Warn(error,
+				B_TRANSLATE("Failed to remove transaction directory"));
 		DIE(transactionResult);
+	}
 
 	fUserInteractionHandler->ProgressTransactionCommitted(
 		installationRepository, transactionResult);
