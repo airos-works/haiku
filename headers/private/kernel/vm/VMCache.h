@@ -211,6 +211,9 @@ public:
 			VMCache*			source;
 			off_t				virtual_base;
 			off_t				virtual_end;
+			off_t				source_end;
+				// Exclusive upper bound on offsets inherited from source.
+				// Shrinking an area hides the old tail even after regrowth.
 			uint32				page_count;
 			uint32				temporary : 1;
 			uint32				type : 6;

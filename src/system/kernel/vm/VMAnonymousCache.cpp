@@ -1127,7 +1127,7 @@ VMAnonymousCache::Merge(VMCache* _source)
 	// Move all not shadowed pages from the source to the consumer cache.
 	if (source->page_count > page_count
 			&& source->virtual_base == virtual_base
-			&& source->virtual_end == virtual_end) {
+			&& source->virtual_end == virtual_end && source_end >= virtual_end) {
 		_MergePagesSmallerConsumer(source);
 	} else {
 		VMCache::Merge(source);
@@ -1346,9 +1346,10 @@ VMAnonymousCache::_MergeSwapPages(VMAnonymousCache* source)
 			if (sourceSlotIndex == SWAP_SLOT_NONE)
 				continue;
 
-			if ((swapBlock != NULL
-					&& swapBlock->swap_slots[i] != SWAP_SLOT_NONE)
-				|| LookupPage((off_t)pageIndex << PAGE_SHIFT) != NULL) {
+			off_t pageOffset = pageIndex << PAGE_SHIFT;
+			if (pageOffset < virtual_base || pageOffset >= virtual_end
+				|| pageOffset >= source_end || LookupPage(pageOffset) != NULL
+				|| (swapBlock != NULL && swapBlock->swap_slots[i] != SWAP_SLOT_NONE)) {
 				// The consumer already has a page or a swapped out page
 				// at this index. So we can free the source swap space.
 				swap_slot_dealloc(sourceSlotIndex, 1);

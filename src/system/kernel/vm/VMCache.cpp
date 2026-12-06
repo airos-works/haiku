@@ -636,6 +636,7 @@ VMCache::Init(const char* name, uint32 cacheType, uint32 allocationFlags)
 
 	fRefCount = 1;
 	source = NULL;
+	source_end = INT64_MAX;
 	virtual_base = 0;
 	virtual_end = 0;
 	temporary = 0;
@@ -1230,6 +1231,8 @@ VMCache::Resize(off_t newSize, int priority)
 			return status;
 	}
 
+	if (source != NULL && newSize < virtual_end && newSize < source_end)
+		source_end = newSize;
 	virtual_end = newSize;
 	return B_OK;
 }
@@ -1460,8 +1463,9 @@ VMCache::Fault(struct VMAddressSpace *aspace, off_t offset)
 void
 VMCache::Merge(VMCache* source)
 {
+	const off_t end = min_c(virtual_end, source_end);
 	const page_num_t firstOffset = ROUNDDOWN(virtual_base, B_PAGE_SIZE) >> PAGE_SHIFT,
-		endOffset = (page_num_t)((virtual_end + B_PAGE_SIZE - 1) >> PAGE_SHIFT);
+		endOffset = (page_num_t)((end + B_PAGE_SIZE - 1) >> PAGE_SHIFT);
 
 	VMCachePagesTree::Iterator it = source->pages.GetIterator();
 	while (vm_page* page = it.Next()) {
@@ -1615,6 +1619,7 @@ VMCache::_MergeWithOnlyConsumer()
 		newSource->consumers.Remove(this);
 		newSource->consumers.Add(consumer);
 		consumer->source = newSource;
+		consumer->source_end = min_c(consumer->source_end, source_end);
 		source = NULL;
 
 		newSource->Unlock();

@@ -1047,6 +1047,7 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 		secondCache->Lock();
 		secondCacheLocker.SetTo(secondCache, true);
 		secondCache->temporary = cache->temporary;
+		secondCache->source_end = cache->source_end;
 		secondCache->virtual_base = secondCacheOffset;
 
 		size_t commitmentStolen = 0;
@@ -4413,7 +4414,7 @@ fault_around(PageFaultContext& context, VMArea* area, addr_t faultAddress)
 					cache = cache->source) {
 				page = cache->LookupPage(offset);
 				if (page != NULL || cache == pageCache
-					|| cache->StoreHasPage(offset)) {
+					|| offset >= cache->source_end || cache->StoreHasPage(offset)) {
 					break;
 				}
 			}
@@ -4644,6 +4645,8 @@ fault_get_page(PageFaultContext& context)
 			return B_OK;
 		}
 
+		if (context.cacheOffset >= cache->source_end)
+			break;
 		cache = context.cacheChainLocker.LockSourceCache();
 	}
 
@@ -6012,6 +6015,8 @@ lookup_wired_cache_page(VMArea* area, addr_t address)
 		vm_page* page = cache->LookupPage(offset);
 		if (page != NULL)
 			return page->WiredCount() > 0 ? page : NULL;
+		if (offset >= cache->source_end)
+			break;
 	}
 	return NULL;
 }
@@ -7251,6 +7256,8 @@ dont_need_address_range(addr_t address, addr_t size)
 						present = true;
 						break;
 					}
+					if (cacheOffset >= chainCache->source_end)
+						break;
 				}
 			}
 
