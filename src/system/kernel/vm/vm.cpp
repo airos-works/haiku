@@ -7289,7 +7289,7 @@ remove_shared_pages(addr_t address, size_t size)
 	if (area->address_space->ID() != team_get_current_team_id()
 		|| (area->protection & (B_KERNEL_AREA | B_WRITE_AREA)) != B_WRITE_AREA
 		|| area->page_protections != NULL || cache->type != CACHE_TYPE_RAM
-		|| cache->source != NULL || !cache->consumers.IsEmpty()) {
+		|| !cache->temporary || cache->source != NULL || !cache->consumers.IsEmpty()) {
 		return B_NOT_ALLOWED;
 	}
 	if (address < area->Base() || size > area->Size()
@@ -7342,7 +7342,7 @@ _user_memory_advice(void* _address, size_t size, uint32 advice)
 			return dont_need_address_range(address, size);
 
 		case MADV_REMOVE:
-			return remove_shared_pages(address, size);
+			return size == 0 ? B_OK : remove_shared_pages(address, size);
 
 		case MADV_FREE:
 		{
