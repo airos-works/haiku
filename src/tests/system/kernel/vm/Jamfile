@@ -17,6 +17,7 @@ SimpleTest madvise_shared_cache_test : madvise_shared_cache_test.cpp ;
 SimpleTest reserved_areas_test : reserved_areas_test.cpp ;
 SimpleTest unreserve_area_tests : unreserve_area_tests.cpp ;
 SimpleTest resize_area_tests : resize_area_tests.cpp ;
+SimpleTest resize_area_fork_test : resize_area_fork_test.cpp ;
 
 SimpleTest transfer_area_test : transfer_area_test.cpp ;
 
