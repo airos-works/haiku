@@ -42,6 +42,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <fs_attr.h>
@@ -343,6 +344,77 @@ test_rename_kinds(const char* base)
 	check_error(rename(from, to), 0, "rename file over a file");
 	check(!is_type(from, S_IFREG) && is_type(to, S_IFREG),
 		"  ... and it took its place");
+}
+
+
+static void
+test_rename_ancestry(const char* base)
+{
+	char from[PATH_MAX], child[PATH_MAX], to[PATH_MAX];
+	snprintf(from, sizeof(from), "%s/new/moving", base);
+	snprintf(child, sizeof(child), "%s/new/moving/child", base);
+	mkdir(from, 0755);
+	mkdir(child, 0755);
+
+	snprintf(to, sizeof(to), "%s/new/moving/child/moving", base);
+	check_error(rename(from, to), EINVAL, "move into a descendant");
+	check(is_type(child, S_IFDIR), "the original subtree is accessible");
+
+	snprintf(to, sizeof(to), "%s/lower/moved", base);
+	check_error(rename(from, to), 0, "move directory to a different parent");
+	snprintf(child, sizeof(child), "%s/lower/moved/child/nested", base);
+	check_error(rename(to, child), EINVAL, "move beneath a renamed directory");
+}
+
+
+static void
+test_unlinked_file(const char* base)
+{
+	char path[PATH_MAX];
+	snprintf(path, sizeof(path), "%s/new/unlinked", base);
+	int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
+	check(fd >= 0, "create file for open-unlink test");
+	if (fd < 0)
+		return;
+
+	check(write(fd, "a", 1) == 1 && unlink(path) == 0,
+		"unlink modified open file");
+	char data[2];
+	struct stat st;
+	check(write(fd, "b", 1) == 1 && pread(fd, data, 2, 0) == 2
+		&& memcmp(data, "ab", 2) == 0 && fstat(fd, &st) == 0
+		&& st.st_nlink == 0, "unlinked descriptor retains writable contents");
+	close(fd);
+}
+
+
+static void
+test_mtime(const char* base)
+{
+	char path[PATH_MAX];
+	snprintf(path, sizeof(path), "%s/new/mtime", base);
+	int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
+	check(fd >= 0, "create file for timestamp test");
+	if (fd < 0)
+		return;
+
+	struct timespec old[2] = { { 100, 999999999 }, { 100, 999999999 } };
+	struct timespec now;
+	struct stat st;
+	check(futimens(fd, old) == 0 && write(fd, "abc", 3) == 3
+		&& fstat(fd, &st) == 0 && clock_gettime(CLOCK_REALTIME, &now) == 0
+		&& st.st_mtim.tv_sec > old[1].tv_sec
+		&& (st.st_mtim.tv_sec < now.tv_sec || (st.st_mtim.tv_sec == now.tv_sec
+			&& st.st_mtim.tv_nsec <= now.tv_nsec)), "write sets a current mtime");
+	check(futimens(fd, old) == 0 && ftruncate(fd, 1) == 0 && fstat(fd, &st) == 0
+		&& st.st_mtim.tv_sec > old[1].tv_sec, "ftruncate updates mtime");
+	check(futimens(fd, old) == 0, "restore old timestamp");
+	close(fd);
+	fd = open(path, O_WRONLY | O_TRUNC);
+	check(fd >= 0 && fstat(fd, &st) == 0 && st.st_mtim.tv_sec > old[1].tv_sec,
+		"O_TRUNC updates mtime");
+	if (fd >= 0)
+		close(fd);
 }
 
 
@@ -715,6 +787,9 @@ main(int argc, char** argv)
 
 	test_unlink_directory(base);
 	test_rename_kinds(base);
+	test_rename_ancestry(base);
+	test_unlinked_file(base);
+	test_mtime(base);
 	test_special_nodes(base);
 	test_directory_reading(base);
 	test_holes(base, "new");
