@@ -176,6 +176,7 @@ rule HaikuImageGetPrivateSystemLibs
 	return [ MultiArchDefaultGristFiles [ FFilterByBuildFeatures
 		libalm.so
 		libpackage-add-on-libsolv.so
+		libbnetapi-openssl.so@openssl
 		libroot-addon-icu.so
 	] ] ;
 }

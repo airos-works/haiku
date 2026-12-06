@@ -9,6 +9,8 @@
 #include <Socket.h>
 
 
+namespace BPrivate { class OpenSSLBackend; }
+
 class BCertificate;
 
 
@@ -47,6 +49,7 @@ protected:
 			status_t			_SetupAccept();
 
 private:
+	friend class BPrivate::OpenSSLBackend;
 	friend class BCertificate;
 			class Private;
 			Private*			fPrivate;

@@ -10,6 +10,8 @@
 #include <String.h>
 
 
+namespace BPrivate { class OpenSSLBackend; }
+
 class BCertificate {
 public:
 				BCertificate(const BCertificate& other);
@@ -32,6 +34,7 @@ public:
 	bool		operator==(const BCertificate& other) const;
 
 private:
+	friend class BPrivate::OpenSSLBackend;
 	friend class BSecureSocket::Private;
 	class Private;
 				BCertificate(Private* data);
