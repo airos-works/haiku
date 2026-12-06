@@ -115,6 +115,8 @@ public:
 
 		ino_t				BuildInodeNumber() { return fCurrentInodeNumber++; }
 
+		recursive_lock			entryLock;
+
 private:
 		fs_volume *			fVolume;
 		ino_t				fCurrentInodeNumber;
@@ -155,7 +157,7 @@ public:
 		void				CreateCache();
 
 		void				SetParentDir(OverlayInode *parentDir);
-		OverlayInode *		ParentDir() { return fParentDir; }
+		status_t			CheckMoveTo(OverlayInode *directory);
 
 		bool				IsDirectory();
 		bool				IsNonEmptyDirectory();
@@ -233,7 +235,7 @@ private:
 
 		recursive_lock		fLock;
 		OverlayVolume *		fVolume;
-		OverlayInode *		fParentDir;
+		ino_t				fParentID;
 		const char *		fName;
 		fs_vnode			fSuperVnode;
 		ino_t				fInodeNumber;
@@ -272,11 +274,13 @@ OverlayVolume::OverlayVolume(fs_volume *volume)
 	:	fVolume(volume),
 		fCurrentInodeNumber((ino_t)1 << 60)
 {
+	recursive_lock_init(&entryLock, "overlay directory changes");
 }
 
 
 OverlayVolume::~OverlayVolume()
 {
+	recursive_lock_destroy(&entryLock);
 }
 
 
@@ -287,7 +291,7 @@ OverlayInode::OverlayInode(OverlayVolume *volume, fs_vnode *superVnode,
 	ino_t inodeNumber, OverlayInode *parentDir, const char *name, mode_t mode,
 	bool attribute, type_code attributeType)
 	:	fVolume(volume),
-		fParentDir(parentDir),
+		fParentID(parentDir != NULL ? parentDir->InodeNumber() : -1),
 		fName(name),
 		fInodeNumber(inodeNumber),
 		fWriteBuffers(NULL),
@@ -423,9 +427,36 @@ void
 OverlayInode::SetParentDir(OverlayInode *parentDir)
 {
 	RecursiveLocker locker(fLock);
-	fParentDir = parentDir;
+	fParentID = parentDir->InodeNumber();
 	if (fHasDirents && fDirentCount >= 2)
 		fDirents[1]->inode_number = parentDir->InodeNumber();
+}
+
+
+// The volume entry lock keeps the parent chain stable during a rename.
+status_t
+OverlayInode::CheckMoveTo(OverlayInode *directory)
+{
+	ino_t id = directory->InodeNumber();
+	while (id != fInodeNumber) {
+		OverlayInode *ancestor;
+		status_t status = get_vnode(Volume(), id, (void **)&ancestor);
+		if (status != B_OK)
+			return status;
+
+		ancestor->Lock();
+		if (ancestor->fParentID == -1)
+			status = ancestor->_PopulateDirents();
+		ino_t parent = ancestor->fParentID;
+		ancestor->Unlock();
+		put_vnode(Volume(), id);
+		if (status != B_OK || parent < 0)
+			return status != B_OK ? status : B_ENTRY_NOT_FOUND;
+		if (id == parent)
+			return B_OK;
+		id = parent;
+	}
+	return B_BAD_VALUE;
 }
 
 
@@ -470,11 +501,7 @@ OverlayInode::Lookup(const char *name, ino_t *inodeNumber)
 			locker.Unlock();
 
 			OverlayInode *node = NULL;
-			status_t result = get_vnode(Volume(), *inodeNumber,
-				(void **)&node);
-			if (result == B_OK && node != NULL && i >= 2)
-				node->SetParentDir(this);
-			return result;
+			return get_vnode(Volume(), *inodeNumber, (void **)&node);
 		}
 	}
 
@@ -1262,6 +1289,7 @@ status_t
 OverlayInode::RemoveEntry(const char *name, overlay_dirent **_entry,
 	bool attribute, int kind)
 {
+	RecursiveLocker entryLocker(fVolume->entryLock);
 	if (!attribute && (strcmp(name, ".") == 0 || strcmp(name, "..") == 0))
 		return B_NOT_ALLOWED;
 
@@ -1507,7 +1535,7 @@ OverlayInode::_PopulateDirents()
 
 	const char *names[] = { ".", ".." };
 	ino_t inodes[] = { fInodeNumber,
-		fParentDir != NULL ? fParentDir->InodeNumber() : 0 };
+		fParentID };
 	for (uint32 i = 0; i < 2; i++) {
 		fDirents[i] = (overlay_dirent *)malloc(sizeof(overlay_dirent));
 		if (fDirents[i] == NULL)
@@ -1557,8 +1585,11 @@ OverlayInode::_PopulateDirents()
 		fDirents = newDirents;
 		struct dirent *dirent = buffer;
 		for (uint32 i = 0; i < num; i++) {
-			if (strcmp(dirent->d_name, ".") != 0
-					&& strcmp(dirent->d_name, "..") != 0) {
+			if (strcmp(dirent->d_name, "..") == 0 && fParentID == -1) {
+				fParentID = dirent->d_ino;
+				fDirents[1]->inode_number = fParentID;
+			} else if (strcmp(dirent->d_name, ".") != 0
+				&& strcmp(dirent->d_name, "..") != 0) {
 				overlay_dirent *entry = (overlay_dirent *)malloc(
 					sizeof(overlay_dirent));
 				if (entry == NULL) {
@@ -1680,6 +1711,7 @@ OverlayInode::_CreateCommon(const char *name, int type, int perms,
 	ino_t *newInodeNumber, OverlayInode **_node, bool attribute,
 	type_code attributeType, bool exclusive)
 {
+	RecursiveLocker entryLocker(fVolume->entryLock);
 	RecursiveLocker locker(fLock);
 	status_t result;
 
@@ -2072,19 +2104,30 @@ overlay_rename(fs_volume *volume, fs_vnode *vnode,
 	TRACE("rename: \"%s\" -> \"%s\"\n", fromName, toName);
 	OverlayInode *fromNode = (OverlayInode *)vnode->private_node;
 	OverlayInode *toNode = (OverlayInode *)toVnode->private_node;
-	overlay_dirent *entry = NULL;
-
-	status_t result = fromNode->RemoveEntry(fromName, &entry);
+	RecursiveLocker entryLocker(((OverlayVolume *)volume->private_volume)->entryLock);
+	ino_t id;
+	status_t result = fromNode->Lookup(fromName, &id);
 	if (result != B_OK)
 		return result;
 
-	// an entry it replaces has to be of its kind, as on BFS
-	int kind = ANY_ENTRY;
-	OverlayInode *node = NULL;
-	if (get_vnode(volume, entry->inode_number, (void **)&node) == B_OK) {
-		kind = node->IsDirectory() ? DIRECTORY_ENTRY : NON_DIRECTORY_ENTRY;
-		put_vnode(volume, entry->inode_number);
-	}
+	OverlayInode *node;
+	result = get_vnode(volume, id, (void **)&node);
+	put_vnode(volume, id);
+	if (result != B_OK)
+		return result;
+
+	bool isDirectory = node->IsDirectory();
+	if (isDirectory && fromNode != toNode)
+		result = node->CheckMoveTo(toNode);
+	put_vnode(volume, id);
+	if (result != B_OK)
+		return result;
+
+	overlay_dirent *entry = NULL;
+	result = fromNode->RemoveEntry(fromName, &entry);
+	if (result != B_OK)
+		return result;
+	int kind = isDirectory ? DIRECTORY_ENTRY : NON_DIRECTORY_ENTRY;
 
 	char *oldName = entry->name;
 	entry->name = strdup(toName);
