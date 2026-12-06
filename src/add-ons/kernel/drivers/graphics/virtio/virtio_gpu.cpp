@@ -39,17 +39,16 @@ typedef struct {
 
 	::virtio_queue			cursorQueue;
 
-	int						displayResourceId;
-	uint32					framebufferWidth;
-	uint32					framebufferHeight;
+	uint32					displayResourceId;
+	uint32					nextResourceId;
+	mutex					openLock;
+	int32					openCount;
 	area_id					framebufferArea;
-	addr_t					framebuffer;
-	size_t					framebufferSize;
 	uint32					displayWidth;
 	uint32					displayHeight;
 
 	thread_id				updateThread;
-	bool					updateThreadRunning;
+	int32					updateThreadRunning;
 
 	area_id					sharedArea;
 	virtio_gpu_shared_info* sharedInfo;
@@ -120,7 +119,7 @@ virtio_gpu_drain_queues(virtio_gpu_driver_info* info)
 
 status_t
 virtio_gpu_send_cmd(virtio_gpu_driver_info* info, void *cmd, size_t cmdSize, void *response,
-    size_t responseSize)
+    size_t responseSize, const void* payload = NULL, size_t payloadSize = 0)
 {
 	struct virtio_gpu_ctrl_hdr *hdr = (struct virtio_gpu_ctrl_hdr *)info->commandBuffer;
 	struct virtio_gpu_ctrl_hdr *responseHdr = (struct virtio_gpu_ctrl_hdr *)response;
@@ -130,18 +129,36 @@ virtio_gpu_send_cmd(virtio_gpu_driver_info* info, void *cmd, size_t cmdSize, voi
 	hdr->flags |= VIRTIO_GPU_FLAG_FENCE;
 	hdr->fence_id = ++info->fenceId;
 
-	physical_entry entries[] {
-		{ info->commandPhysAddr, cmdSize },
-		{ info->commandPhysAddr + cmdSize, responseSize },
-	};
-	if (!info->virtio->queue_is_empty(info->controlQueue))
-		return B_ERROR;
-
-	status_t status = info->virtio->queue_request_v(info->controlQueue, entries, 1, 1, NULL);
+	physical_entry localEntries[2];
+	physical_entry* entries = localEntries;
+	uint32 payloadCount = 0;
+	if (payloadSize != 0) {
+		// The backing list can span several discontiguous pages itself.
+		payloadCount = (payloadSize + ((addr_t)payload % B_PAGE_SIZE)
+			+ B_PAGE_SIZE - 1) / B_PAGE_SIZE;
+		entries = (physical_entry*)malloc((payloadCount + 2) * sizeof(physical_entry));
+		if (entries == NULL)
+			return B_NO_MEMORY;
+		status_t status = get_memory_map_etc(B_SYSTEM_TEAM, payload, payloadSize,
+			entries + 1, &payloadCount);
+		if (status != B_OK) {
+			free(entries);
+			return status;
+		}
+	}
+	entries[0].address = info->commandPhysAddr;
+	entries[0].size = cmdSize;
+	entries[payloadCount + 1].address = info->commandPhysAddr + cmdSize;
+	entries[payloadCount + 1].size = responseSize;
+	status_t status = info->virtio->queue_request_v(info->controlQueue, entries,
+		payloadCount + 1, 1, NULL);
+	if (entries != localEntries)
+		free(entries);
 	if (status != B_OK)
 		return status;
 
-	acquire_sem(info->commandDone);
+	while (acquire_sem(info->commandDone) == B_INTERRUPTED)
+		;
 
 	while (!info->virtio->queue_dequeue(info->controlQueue, NULL, NULL))
 		spin(10);
@@ -259,42 +276,41 @@ virtio_gpu_unref(virtio_gpu_driver_info* info, int resourceId)
 
 
 status_t
-virtio_gpu_attach_backing(virtio_gpu_driver_info* info, int resourceId)
+virtio_gpu_attach_backing(virtio_gpu_driver_info* info, uint32 resourceId,
+	void* address, size_t size)
 {
-	CALLED();
-	struct virtio_gpu_resource_attach_backing_entries {
-		struct virtio_gpu_resource_attach_backing backing;
-		struct virtio_gpu_mem_entry entries[16];
-	} _PACKED backing = {};
-	struct virtio_gpu_ctrl_hdr response = {};
-
-	physical_entry entries[16] = {};
-	status_t status = get_memory_map((void*)info->framebuffer, info->framebufferSize, entries, 16);
+	uint32 count = size / B_PAGE_SIZE;
+	physical_entry* map = (physical_entry*)malloc(count * sizeof(physical_entry));
+	if (map == NULL)
+		return B_NO_MEMORY;
+	status_t status = get_memory_map_etc(B_SYSTEM_TEAM, address, size, map, &count);
 	if (status != B_OK) {
-		ERROR("virtio_gpu_attach_backing get_memory_map failed: %s\n", strerror(status));
+		free(map);
 		return status;
 	}
 
-	backing.backing.hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
-	backing.backing.resource_id = resourceId;
-	for (int i = 0; i < 16; i++) {
-		if (entries[i].size == 0)
-			break;
-		TRACE("virtio_gpu_attach_backing %d %" B_PRIxPHYSADDR " %" B_PRIxPHYSADDR "\n", i,
-			entries[i].address, entries[i].size);
-		backing.entries[i].addr = entries[i].address;
-		backing.entries[i].length = entries[i].size;
-		backing.backing.nr_entries++;
+	virtio_gpu_mem_entry* entries = (virtio_gpu_mem_entry*)calloc(count, sizeof(*entries));
+	if (entries == NULL) {
+		free(map);
+		return B_NO_MEMORY;
 	}
-
-	virtio_gpu_send_cmd(info, &backing, sizeof(backing), &response, sizeof(response));
-
-	if (response.type != VIRTIO_GPU_RESP_OK_NODATA) {
-		ERROR("virtio_gpu_attach_backing failed: %d\n", response.type);
-		return B_ERROR;
+	for (uint32 i = 0; i < count; i++) {
+		entries[i].addr = map[i].address;
+		entries[i].length = map[i].size;
 	}
+	free(map);
 
-	return B_OK;
+	virtio_gpu_resource_attach_backing backing = {};
+	backing.hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
+	backing.resource_id = resourceId;
+	backing.nr_entries = count;
+	virtio_gpu_ctrl_hdr response = {};
+	status = virtio_gpu_send_cmd(info, &backing, sizeof(backing), &response,
+		sizeof(response), entries, count * sizeof(*entries));
+	free(entries);
+	if (status != B_OK)
+		return status;
+	return response.type == VIRTIO_GPU_RESP_OK_NODATA ? B_OK : B_ERROR;
 }
 
 
@@ -316,6 +332,18 @@ virtio_gpu_detach_backing(virtio_gpu_driver_info* info, int resourceId)
 	}
 
 	return B_OK;
+}
+
+
+static void
+release_framebuffer(virtio_gpu_driver_info* info, uint32 resource, area_id area)
+{
+	if (virtio_gpu_unref(info, resource) == B_OK
+		|| virtio_gpu_detach_backing(info, resource) == B_OK) {
+		delete_area(area);
+	} else {
+		ERROR("could not release framebuffer backing for resource %" B_PRIu32 "\n", resource);
+	}
 }
 
 
@@ -396,12 +424,13 @@ virtio_update_thread(void *arg)
 {
 	virtio_gpu_driver_info* info = (virtio_gpu_driver_info*)arg;
 
-	while (info->updateThreadRunning) {
+	while (atomic_get(&info->updateThreadRunning) != 0) {
 		bigtime_t start = system_time();
 		MutexLocker commandLocker(&info->commandLock);
 		virtio_gpu_transfer_to_host_2d(info, info->displayResourceId, info->displayWidth,
 			info->displayHeight);
 		virtio_gpu_flush_resource(info, info->displayResourceId, info->displayWidth, info->displayHeight);
+		commandLocker.Unlock();
 		bigtime_t delay = system_time() - start;
 		if (delay < 20000)
 			snooze(20000 - delay);
@@ -415,54 +444,54 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 {
 	CALLED();
 
-	int newResourceId = info->displayResourceId + 1;
+	uint32 width = mode->virtual_width;
+	uint32 height = mode->virtual_height;
+	uint64 bytes = (uint64)width * height * 4;
+	if (width == 0 || height == 0 || bytes > 128 * 1024 * 1024
+		|| mode->space != B_RGB32)
+		return B_BAD_VALUE;
 
-	// create framebuffer area
-	TRACE("virtio_gpu_set_display_mode %" B_PRIu16 " %" B_PRIu16 "\n", mode->virtual_width,
-		mode->virtual_height);
+	size_t size = ROUND_TO_PAGE_SIZE((size_t)bytes);
+	void* framebuffer;
+	area_id area = create_area("virtio_gpu framebuffer", &framebuffer, B_ANY_KERNEL_ADDRESS,
+		size, B_FULL_LOCK, B_READ_AREA | B_WRITE_AREA);
+	if (area < 0)
+		return area;
 
-	status_t status = virtio_gpu_create_2d(info, newResourceId, mode->virtual_width, mode->virtual_height);
-	if (status != B_OK)
+	uint32 resource = ++info->nextResourceId;
+	if (resource == 0)
+		resource = ++info->nextResourceId;
+	status_t status = virtio_gpu_create_2d(info, resource, width, height);
+	if (status != B_OK) {
+		delete_area(area);
 		return status;
-
-	status = virtio_gpu_attach_backing(info, newResourceId);
-	if (status != B_OK)
-		return status;
-
-	status = virtio_gpu_unref(info, info->displayResourceId);
-	if (status != B_OK)
-		return status;
-
-	info->displayResourceId = newResourceId;
-	info->displayWidth = mode->virtual_width;
-	info->displayHeight = mode->virtual_height;
-
-	status = virtio_gpu_set_scanout(info, 0, 0, 0, 0);
-	if (status != B_OK)
-		return status;
-
-	status = virtio_gpu_set_scanout(info, 0, info->displayResourceId, info->displayWidth, info->displayHeight);
-	if (status != B_OK)
-		return status;
-
-	status = virtio_gpu_transfer_to_host_2d(info, info->displayResourceId, info->displayWidth, info->displayHeight);
-	if (status != B_OK)
-		return status;
-
-	status = virtio_gpu_flush_resource(info, info->displayResourceId, info->displayWidth, info->displayHeight);
-	if (status != B_OK)
-		return status;
-
-	{
-		virtio_gpu_shared_info& sharedInfo = *info->sharedInfo;
-		sharedInfo.frame_buffer_area = info->framebufferArea;
-		sharedInfo.frame_buffer = (uint8*)info->framebuffer;
-		sharedInfo.bytes_per_row = info->displayWidth * 4;
-		sharedInfo.current_mode.virtual_width = info->displayWidth;
-		sharedInfo.current_mode.virtual_height = info->displayHeight;
-		sharedInfo.current_mode.space = B_RGB32;
-		sharedInfo.current_mode.timing = mode->timing;
 	}
+	status = virtio_gpu_attach_backing(info, resource, framebuffer, size);
+	if (status == B_OK)
+		status = virtio_gpu_transfer_to_host_2d(info, resource, width, height);
+	if (status == B_OK)
+		status = virtio_gpu_set_scanout(info, 0, resource, width, height);
+	if (status != B_OK) {
+		release_framebuffer(info, resource, area);
+		return status;
+	}
+
+	// SET_SCANOUT succeeded. The new resource is now live and the old
+	// backing can be released once the host acknowledges RESOURCE_UNREF.
+	uint32 oldResource = info->displayResourceId;
+	area_id oldArea = info->framebufferArea;
+	info->displayResourceId = resource;
+	info->framebufferArea = area;
+	info->displayWidth = width;
+	info->displayHeight = height;
+	virtio_gpu_shared_info& shared = *info->sharedInfo;
+	shared.frame_buffer_area = area;
+	shared.frame_buffer = (uint8*)framebuffer;
+	shared.bytes_per_row = width * 4;
+	shared.current_mode = *mode;
+	if (oldArea >= 0)
+		release_framebuffer(info, oldResource, oldArea);
+	virtio_gpu_flush_resource(info, resource, width, height);
 
 	return B_OK;
 }
@@ -515,6 +544,7 @@ virtio_gpu_init_device(void* _info, void** _cookie)
 
 	info->commandPhysAddr = entry.address;
 	mutex_init(&info->commandLock, "virtiogpu command lock");
+	mutex_init(&info->openLock, "virtiogpu open lock");
 
 	// Setup interrupt
 	status = info->virtio->setup_interrupt(info->virtio_device, NULL, info);
@@ -534,6 +564,7 @@ virtio_gpu_init_device(void* _info, void** _cookie)
 	return B_OK;
 
 err3:
+	mutex_destroy(&info->openLock);
 	mutex_destroy(&info->commandLock);
 err2:
 	delete_area(info->commandArea);
@@ -550,6 +581,7 @@ virtio_gpu_uninit_device(void* _cookie)
 
 	info->virtio->free_interrupts(info->virtio_device);
 
+	mutex_destroy(&info->openLock);
 	mutex_destroy(&info->commandLock);
 
 	delete_area(info->commandArea);
@@ -572,19 +604,31 @@ virtio_gpu_open(void* _info, const char* path, int openMode, void** _cookie)
 	if (handle == NULL)
 		return B_NO_MEMORY;
 
+	MutexLocker openLocker(&info->openLock);
+	handle->info = info;
+	if (info->openCount > 0) {
+		info->openCount++;
+		*_cookie = handle;
+		return B_OK;
+	}
+	display_mode mode = {};
 	info->sharedArea = -1;
 	info->framebufferArea = -1;
 
-	info->commandDone = create_sem(1, "virtio_gpu_command");
-	if (info->commandDone < B_OK)
+	info->commandDone = create_sem(0, "virtio_gpu_command");
+	if (info->commandDone < B_OK) {
+		status = info->commandDone;
 		goto error;
+	}
 
 	info->sharedArea = create_area("virtio_gpu shared info",
 		(void**)&info->sharedInfo, B_ANY_KERNEL_ADDRESS,
 		ROUND_TO_PAGE_SIZE(sharedSize), B_FULL_LOCK,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
-	if (info->sharedArea < 0)
+	if (info->sharedArea < 0) {
+		status = info->sharedArea;
 		goto error;
+	}
 	memset(info->sharedInfo, 0, sizeof(virtio_gpu_shared_info));
 
 	commandLocker.SetTo(&info->commandLock, false, true);
@@ -596,79 +640,47 @@ virtio_gpu_open(void* _info, const char* path, int openMode, void** _cookie)
 	if ((info->features & VIRTIO_GPU_F_EDID) != 0)
 		virtio_gpu_get_edids(info, 0);
 
-	// so we can fit every mode
-	info->framebufferWidth = 3840;
-	info->framebufferHeight = 2160;
-
-	// create framebuffer area
-	info->framebufferSize = 4 * info->framebufferWidth * info->framebufferHeight;
-	info->framebufferArea = create_area("virtio_gpu framebuffer", (void**)&info->framebuffer,
-		B_ANY_KERNEL_ADDRESS, info->framebufferSize,
-		B_FULL_LOCK | B_CONTIGUOUS, B_READ_AREA | B_WRITE_AREA);
-	if (info->framebufferArea < B_OK) {
-		status = info->framebufferArea;
+	if (info->displayWidth > UINT16_MAX || info->displayHeight > UINT16_MAX) {
+		status = B_BAD_VALUE;
 		goto error;
 	}
-
-	info->displayResourceId = 1;
-	status = virtio_gpu_create_2d(info, info->displayResourceId, info->displayWidth,
-		info->displayHeight);
+	mode.virtual_width = info->displayWidth;
+	mode.virtual_height = info->displayHeight;
+	mode.space = B_RGB32;
+	status = virtio_gpu_set_display_mode(info, &mode);
 	if (status != B_OK)
 		goto error;
 
-	status = virtio_gpu_attach_backing(info, info->displayResourceId);
-	if (status != B_OK)
-		goto error;
-
-	status = virtio_gpu_set_scanout(info, 0, info->displayResourceId, info->displayWidth,
-		info->displayHeight);
-	if (status != B_OK)
-		goto error;
-
-	{
-		virtio_gpu_shared_info& sharedInfo = *info->sharedInfo;
-		sharedInfo.frame_buffer_area = info->framebufferArea;
-		sharedInfo.frame_buffer = (uint8*)info->framebuffer;
-		sharedInfo.bytes_per_row = info->displayWidth * 4;
-		sharedInfo.current_mode.virtual_width = info->displayWidth;
-		sharedInfo.current_mode.virtual_height = info->displayHeight;
-		sharedInfo.current_mode.space = B_RGB32;
-	}
-	info->updateThreadRunning = true;
+	atomic_set(&info->updateThreadRunning, 1);
 	info->updateThread = spawn_kernel_thread(virtio_update_thread, "virtio_gpu update",
 		B_DISPLAY_PRIORITY, info);
-	if (info->updateThread < B_OK)
+	if (info->updateThread < B_OK) {
+		status = info->updateThread;
 		goto error;
+	}
 	resume_thread(info->updateThread);
 
-	handle->info = info;
+	info->openCount = 1;
 
 	*_cookie = handle;
 	return B_OK;
 
 error:
-	delete_area(info->framebufferArea);
+	if (info->framebufferArea >= 0)
+		release_framebuffer(info, info->displayResourceId, info->framebufferArea);
 	info->framebufferArea = -1;
 	delete_area(info->sharedArea);
 	info->sharedArea = -1;
 	delete_sem(info->commandDone);
 	info->commandDone = -1;
 	free(handle);
-	return B_ERROR;
+	return status;
 }
 
 
 static status_t
 virtio_gpu_close(void* cookie)
 {
-	virtio_gpu_handle* handle = (virtio_gpu_handle*)cookie;
-	CALLED();
-
-	virtio_gpu_driver_info* info = handle->info;
-	info->updateThreadRunning = false;
-	delete_sem(info->commandDone);
-	info->commandDone  = -1;
-
 	return B_OK;
 }
 
@@ -680,11 +692,22 @@ virtio_gpu_free(void* cookie)
 	virtio_gpu_handle* handle = (virtio_gpu_handle*)cookie;
 
 	virtio_gpu_driver_info* info = handle->info;
-	int32 result;
+	MutexLocker openLocker(&info->openLock);
+	if (--info->openCount != 0) {
+		free(handle);
+		return B_OK;
+	}
+
+	atomic_set(&info->updateThreadRunning, 0);
+	status_t result;
 	wait_for_thread(info->updateThread, &result);
 	info->updateThread = -1;
+	MutexLocker commandLocker(&info->commandLock);
+	virtio_gpu_set_scanout(info, 0, 0, 0, 0);
+	release_framebuffer(info, info->displayResourceId, info->framebufferArea);
 	virtio_gpu_drain_queues(info);
-	delete_area(info->framebufferArea);
+	delete_sem(info->commandDone);
+	info->commandDone = -1;
 	info->framebufferArea = -1;
 	delete_area(info->sharedArea);
 	info->sharedArea = -1;
