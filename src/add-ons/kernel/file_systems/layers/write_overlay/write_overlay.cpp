@@ -77,11 +77,10 @@ struct overlay_dirent {
 	char *			name;
 	OverlayInode *	node; // only for attributes
 
-	void			remove_and_dispose(fs_volume *volume, ino_t directoryInode)
+	void			dispose(fs_volume *volume, ino_t directoryInode)
 					{
 						notify_entry_removed(volume->id, directoryInode,
 							name, inode_number);
-						remove_vnode(volume, inode_number);
 						free(name);
 						free(this);
 					}
@@ -153,6 +152,7 @@ public:
 		ino_t				InodeNumber() { return fInodeNumber; }
 
 		void				SetModified();
+		status_t			Unlink();
 		void				SetDataModified();
 		void				CreateCache();
 
@@ -209,6 +209,7 @@ public:
 		status_t			AddEntry(overlay_dirent *entry,
 								bool attribute = false,
 								int replaceKind = ANY_ENTRY);
+		void				RestoreEntry(overlay_dirent *entry);
 		status_t			RemoveEntry(const char *name,
 								overlay_dirent **entry, bool attribute = false,
 								int kind = ANY_ENTRY);
@@ -388,18 +389,38 @@ OverlayInode::SetInodeNumber(ino_t inodeNumber)
 void
 OverlayInode::SetModified()
 {
-	if (fIsAttribute) {
+	if (fIsAttribute || (fHasStat && fStat.st_nlink == 0)) {
 		fIsModified = true;
 		return;
 	}
 
-	// we must ensure that a modified node never get's put, as we cannot get it
-	// from the underlying filesystem, so we get an additional reference here
-	// and deliberately leak it
-	// TODO: what about non-force unmounting then?
+	// Keep modified data resident while the node has a directory entry.
 	void *unused = NULL;
 	get_vnode(Volume(), fInodeNumber, &unused);
 	fIsModified = true;
+}
+
+
+status_t
+OverlayInode::Unlink()
+{
+	RecursiveLocker locker(fLock);
+	if (!IsDirectory() && fStat.st_nlink > 1) {
+		if (!fIsModified)
+			SetModified();
+		fStat.st_nlink--;
+		fName = NULL;
+		return B_OK;
+	}
+
+	status_t status = remove_vnode(Volume(), fInodeNumber);
+	if (status == B_OK) {
+		fStat.st_nlink = 0;
+		fName = NULL;
+		if (fIsModified)
+			put_vnode(Volume(), fInodeNumber);
+	}
+	return status;
 }
 
 
@@ -1089,7 +1110,11 @@ OverlayInode::SetFlags(void *_cookie, int flags)
 status_t
 OverlayInode::CreateDir(const char *name, int perms)
 {
-	return _CreateCommon(name, S_IFDIR, perms, NULL, NULL, false, 0);
+	ino_t id;
+	status_t status = _CreateCommon(name, S_IFDIR, perms, &id, NULL, false, 0);
+	if (status == B_OK)
+		put_vnode(Volume(), id);
+	return status;
 }
 
 
@@ -1204,7 +1229,9 @@ OverlayInode::CreateSymlink(const char *name, const char *path, int mode)
 	if (result != B_OK)
 		return result;
 
-	return newNode->Write(NULL, 0, path, strlen(path), NULL);
+	result = newNode->Write(NULL, 0, path, strlen(path), NULL);
+	put_vnode(Volume(), newNode->InodeNumber());
+	return result;
 }
 
 
@@ -1248,6 +1275,7 @@ OverlayInode::CreateSpecialNode(const char *name, mode_t mode,
 status_t
 OverlayInode::AddEntry(overlay_dirent *entry, bool attribute, int replaceKind)
 {
+	RecursiveLocker entryLocker(fVolume->entryLock);
 	RecursiveLocker locker(fLock);
 	if (!attribute && !fHasDirents)
 		_PopulateDirents();
@@ -1277,6 +1305,16 @@ OverlayInode::AddEntry(overlay_dirent *entry, bool attribute, int replaceKind)
 		SetModified();
 
 	return B_OK;
+}
+
+
+// RemoveEntry() kept the slot and the volume entry lock excludes other
+// mutations while a rename is in progress.
+void
+OverlayInode::RestoreEntry(overlay_dirent *entry)
+{
+	RecursiveLocker locker(fLock);
+	fDirents[fDirentCount++] = entry;
 }
 
 
@@ -1321,6 +1359,8 @@ OverlayInode::RemoveEntry(const char *name, overlay_dirent **_entry,
 				else if (node->IsNonEmptyDirectory())
 					result = B_DIRECTORY_NOT_EMPTY;
 
+				if (result == B_OK)
+					result = node->Unlink();
 				put_vnode(Volume(), entry->inode_number);
 				if (result != B_OK)
 					return result;
@@ -1347,7 +1387,7 @@ OverlayInode::RemoveEntry(const char *name, overlay_dirent **_entry,
 			else if (attribute)
 				entry->dispose_attribute(Volume(), fInodeNumber);
 			else
-				entry->remove_and_dispose(Volume(), fInodeNumber);
+				entry->dispose(Volume(), fInodeNumber);
 
 			if (!fIsModified)
 				SetModified();
@@ -2131,21 +2171,11 @@ overlay_rename(fs_volume *volume, fs_vnode *vnode,
 
 	char *oldName = entry->name;
 	entry->name = strdup(toName);
-	if (entry->name == NULL) {
-		entry->name = oldName;
-		if (fromNode->AddEntry(entry) != B_OK)
-			entry->remove_and_dispose(volume, fromNode->InodeNumber());
-
-		return B_NO_MEMORY;
-	}
-
-	result = toNode->AddEntry(entry, false, kind);
+	result = entry->name != NULL ? toNode->AddEntry(entry, false, kind) : B_NO_MEMORY;
 	if (result != B_OK) {
 		free(entry->name);
 		entry->name = oldName;
-		if (fromNode->AddEntry(entry) != B_OK)
-			entry->remove_and_dispose(volume, fromNode->InodeNumber());
-
+		fromNode->RestoreEntry(entry);
 		return result;
 	}
 
