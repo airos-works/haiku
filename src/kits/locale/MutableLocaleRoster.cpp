@@ -59,8 +59,7 @@ MutableLocaleRoster::~MutableLocaleRoster()
 /*static*/ MutableLocaleRoster*
 MutableLocaleRoster::Default()
 {
-	if (sLocaleRoster == NULL)
-		pthread_once(&sLocaleRosterInitOnce, &InitializeLocaleRoster);
+	pthread_once(&sLocaleRosterInitOnce, &InitializeLocaleRoster);
 
 	return sLocaleRoster;
 }

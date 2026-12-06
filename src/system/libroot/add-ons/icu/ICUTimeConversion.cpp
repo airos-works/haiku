@@ -5,6 +5,7 @@
 
 
 #include "ICUTimeConversion.h"
+#include "GregorianTime.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -14,6 +15,9 @@
 #include <locks.h>
 
 #include <unicode/gregocal.h>
+
+
+extern "C" struct tm* __gmtime_r_fallback(const time_t* time, struct tm* result);
 
 
 U_NAMESPACE_USE
@@ -49,9 +53,11 @@ struct Locker {
 };
 
 
-ICUTimeConversion::ICUTimeConversion(const ICUTimeData& timeData)
+ICUTimeConversion::ICUTimeConversion(const U_NAMESPACE_QUALIFIER Locale& timeLocale,
+	const U_NAMESPACE_QUALIFIER Locale& messagesLocale)
 	:
-	fTimeData(timeData),
+	fTimeLocale(timeLocale),
+	fMessagesLocale(messagesLocale),
 	fDataBridge(NULL),
 	fTimeZone(NULL),
 	fCalendar(NULL),
@@ -206,7 +212,7 @@ done:
 		} else {
 			UnicodeString icuString;
 			fTimeZone->getDisplayName(i == 1, TimeZone::SHORT,
-				fTimeData.ICULocaleForStrings(), icuString);
+				time_locale_for_strings(fTimeLocale, fMessagesLocale), icuString);
 			CheckedArrayByteSink byteSink(fDataBridge->addrOfTZName[i],
 				fDataBridge->kTZNameLength);
 			icuString.toUTF8(byteSink);
@@ -237,6 +243,28 @@ ICUTimeConversion::Localtime(const time_t* inTime, struct tm* tmOut)
 {
 	Locker locker;
 
+	// The UTC arithmetic in libroot already knows the Gregorian civil
+	// calendar. For ordinary dates only the zone's offset and DST rules
+	// are needed. ICU's full calendar is still used across the historical
+	// cutover and outside the exact millisecond range.
+	if (fTimeZone != NULL && *inTime >= kFirstGregorianTime && *inTime <= kLastExactTime) {
+		int32_t raw, dst;
+		UErrorCode error = U_ZERO_ERROR;
+		fTimeZone->getOffset((UDate)*inTime * 1000, false, raw, dst, error);
+		if (U_SUCCESS(error)) {
+			long offset = (raw + dst) / 1000;
+			int64 local = (int64)*inTime + offset;
+			time_t adjusted = (time_t)local;
+			if (adjusted == local && local >= kFirstGregorianTime && local <= kLastExactTime
+				&& __gmtime_r_fallback(&adjusted, tmOut) != NULL) {
+				tmOut->tm_gmtoff = offset;
+				tmOut->tm_isdst = dst != 0;
+				tmOut->tm_zone = fDataBridge->addrOfTZName[tmOut->tm_isdst];
+				return B_OK;
+			}
+		}
+	}
+
 	GregorianCalendar* calendar;
 	status_t status = _LocalCalendar(calendar);
 	if (status != B_OK)
@@ -253,7 +281,7 @@ ICUTimeConversion::Gmtime(const time_t* inTime, struct tm* tmOut)
 	// (libroot does the arithmetic itself: this is only asked for times
 	// before the Gregorian calendar, or far in the future)
 	UErrorCode icuStatus = U_ZERO_ERROR;
-	GregorianCalendar calendar(*TimeZone::getGMT(), fTimeData.ICULocale(),
+	GregorianCalendar calendar(*TimeZone::getGMT(), fTimeLocale,
 		icuStatus);
 	if (!U_SUCCESS(icuStatus))
 		return B_ERROR;
@@ -286,7 +314,7 @@ status_t
 ICUTimeConversion::Timegm(struct tm* inOutTm, time_t& timeOut)
 {
 	UErrorCode icuStatus = U_ZERO_ERROR;
-	GregorianCalendar calendar(*TimeZone::getGMT(), fTimeData.ICULocale(),
+	GregorianCalendar calendar(*TimeZone::getGMT(), fTimeLocale,
 		icuStatus);
 	if (!U_SUCCESS(icuStatus))
 		return B_ERROR;
@@ -309,7 +337,7 @@ ICUTimeConversion::_LocalCalendar(GregorianCalendar*& _calendar)
 		// fields asked for depends on)
 		UErrorCode icuStatus = U_ZERO_ERROR;
 		fCalendar = new GregorianCalendar(*fTimeZone,
-			fTimeData.ICULocale(), icuStatus);
+			fTimeLocale, icuStatus);
 		if (fCalendar == NULL)
 			return B_NO_MEMORY;
 		if (!U_SUCCESS(icuStatus)) {

@@ -28,6 +28,7 @@ public:
 										locale,
 									const char* posixLocaleName);
 	virtual	status_t			SetToPosix();
+	virtual const char*			GetLanginfo(int index) { return ""; }
 
 			const char*			PosixLocaleName()
 									{ return fPosixLocaleName; }

@@ -22,7 +22,8 @@ namespace Libroot {
 
 class ICUTimeConversion {
 public:
-								ICUTimeConversion(const ICUTimeData& timeData);
+								ICUTimeConversion(const U_NAMESPACE_QUALIFIER Locale& timeLocale,
+	const U_NAMESPACE_QUALIFIER Locale& messagesLocale);
 	virtual						~ICUTimeConversion();
 
 	virtual void				Initialize(
@@ -53,7 +54,8 @@ private:
 									U_NAMESPACE_QUALIFIER Calendar& calendar,
 									struct tm* inOutTm, time_t& timeOut);
 
-			const ICUTimeData&	fTimeData;
+			const U_NAMESPACE_QUALIFIER Locale& fTimeLocale;
+			const U_NAMESPACE_QUALIFIER Locale& fMessagesLocale;
 
 			TimeConversionDataBridge*	fDataBridge;
 

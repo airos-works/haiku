@@ -14,6 +14,7 @@
 #include <strings.h>
 
 #include <ErrnoMaintainer.h>
+#include <locks.h>
 
 
 U_NAMESPACE_USE
@@ -37,22 +38,48 @@ DestroyInstance(LocaleBackend* instance)
 }
 
 
+static mutex sCategoryLock = MUTEX_INITIALIZER("ICU locale categories");
+static pthread_once_t sForkOnce = PTHREAD_ONCE_INIT;
+
+
+static void
+reset_category_lock()
+{
+	mutex_init(&sCategoryLock, "ICU locale categories");
+}
+
+
+static void
+register_fork_hook()
+{
+	pthread_atfork(NULL, NULL, reset_category_lock);
+}
+
+
 ICULocaleBackend::ICULocaleBackend()
 	:
 	fThreadLocalStorageKey(_CreateThreadLocalStorageKey()),
-	fCollateData(fThreadLocalStorageKey),
-	fCtypeData(fThreadLocalStorageKey),
-	fMessagesData(fThreadLocalStorageKey),
-	fMonetaryData(fThreadLocalStorageKey, fLocaleConv),
-	fNumericData(fThreadLocalStorageKey, fLocaleConv),
-	fTimeData(fThreadLocalStorageKey, fLCTimeInfo, fMessagesData),
-	fTimeConversion(fTimeData)
+	fDataBridge(NULL),
+	fTimeConversion(fCategories[LC_TIME].locale, fCategories[LC_MESSAGES].locale)
 {
+	pthread_once(&sForkOnce, register_fork_hook);
+	Locale posix = Locale::createFromName("en_US_POSIX");
+	fTimeStringsLocale = posix;
+	for (int i = 1; i <= LC_LAST; i++) {
+		fCategories[i].locale = posix;
+		strcpy(fCategories[i].name, "POSIX");
+		fCategories[i].data = NULL;
+		fCategories[i].pending = NULL;
+	}
 }
 
 
 ICULocaleBackend::~ICULocaleBackend()
 {
+	for (int i = 1; i <= LC_LAST; i++) {
+		delete fCategories[i].data;
+		delete fCategories[i].pending;
+	}
 	pthread_key_delete(fThreadLocalStorageKey);
 }
 
@@ -60,18 +87,18 @@ ICULocaleBackend::~ICULocaleBackend()
 void
 ICULocaleBackend::Initialize(LocaleDataBridge* dataBridge)
 {
-	ErrnoMaintainer errnoMaintainer;
-
-	fCtypeData.Initialize(&dataBridge->ctypeDataBridge);
-	fMessagesData.Initialize(&dataBridge->messagesDataBridge);
-	fMonetaryData.Initialize(&dataBridge->monetaryDataBridge);
-	fNumericData.Initialize(&dataBridge->numericDataBridge);
-	fTimeData.Initialize(&dataBridge->timeDataBridge);
+	fDataBridge = dataBridge;
 	fTimeConversion.Initialize(&dataBridge->timeConversionDataBridge);
-
-	fPosixLanginfo = dataBridge->posixLanginfo;
-
-	_SetPosixLocale(LC_ALL);
+	fLocaleConv = *dataBridge->numericDataBridge.posixLocaleConv;
+	fLCTimeInfo = *dataBridge->timeDataBridge.posixLCTimeInfo;
+	// A per-thread locale starts in POSIX even if the global locale differs.
+	LocaleCtypeDataBridge& ctype = dataBridge->ctypeDataBridge;
+	if (!ctype.isGlobal) {
+		*ctype.addrOfClassInfoTable = ctype.posixClassInfo + 128;
+		*ctype.addrOfToLowerTable = ctype.posixToLowerMap + 128;
+		*ctype.addrOfToUpperTable = ctype.posixToUpperMap + 128;
+		*ctype.addrOfMbCurMax = 1;
+	}
 }
 
 
@@ -83,64 +110,177 @@ ICULocaleBackend::SetLocale(int category, const char* posixLocaleName)
 	if (posixLocaleName == NULL)
 		return _QueryLocale(category);
 
-	if (strcasecmp(posixLocaleName, "POSIX") == 0
-		|| strcasecmp(posixLocaleName, "C") == 0)
-		return _SetPosixLocale(category);
-
-	Locale locale = Locale::createCanonical(posixLocaleName);
-
-	// Locale::create doesn't check validity, so make sure the locale
-	// has a real ISO-3166 language code to validate that it actually exists.
-	const char* iso3166 = locale.getISO3Language();
-	if (iso3166 == NULL || iso3166[0] == '\0')
+	if (category < LC_ALL || category > LC_LAST)
 		return NULL;
-
-	switch (category) {
-		case LC_ALL:
-			if (fCollateData.SetTo(locale, posixLocaleName) != B_OK
-				|| fCtypeData.SetTo(locale, posixLocaleName) != B_OK
-				|| fMessagesData.SetTo(locale, posixLocaleName) != B_OK
-				|| fMonetaryData.SetTo(locale, posixLocaleName) != B_OK
-				|| fNumericData.SetTo(locale, posixLocaleName) != B_OK
-				|| fTimeData.SetTo(locale, posixLocaleName) != B_OK)
-				return NULL;
-			break;
-		case LC_COLLATE:
-			if (fCollateData.SetTo(locale, posixLocaleName) != B_OK)
-				return NULL;
-			break;
-		case LC_CTYPE:
-			if (fCtypeData.SetTo(locale, posixLocaleName) != B_OK)
-				return NULL;
-			break;
-		case LC_MESSAGES:
-			if (fMessagesData.SetTo(locale, posixLocaleName) != B_OK)
-				return NULL;
-			break;
-		case LC_MONETARY:
-			if (fMonetaryData.SetTo(locale, posixLocaleName) != B_OK)
-				return NULL;
-			break;
-		case LC_NUMERIC:
-			if (fNumericData.SetTo(locale, posixLocaleName) != B_OK)
-				return NULL;
-			break;
-		case LC_TIME:
-			if (fTimeData.SetTo(locale, posixLocaleName) != B_OK)
-				return NULL;
-			break;
-		default:
-			// unsupported category
+	bool posix = strcasecmp(posixLocaleName, "POSIX") == 0
+		|| strcasecmp(posixLocaleName, "C") == 0;
+	bool validateEncoding = false;
+	const char* name = posix ? "POSIX" : posixLocaleName;
+	Locale locale = Locale::createCanonical(posix ? "en_US_POSIX" : name);
+	if (!posix) {
+		const char* language = locale.getISO3Language();
+		if (language == NULL || language[0] == '\0'
+			|| strlen(name) >= sizeof(fCategories[0].name))
 			return NULL;
+		// Keep setlocale's validation even for a category that hasn't
+		// needed its formatter or collator yet.
+		const char* dot = strchr(name, '.');
+		if (dot != NULL) {
+			char charset[UCNV_MAX_CONVERTER_NAME_LENGTH];
+			size_t length = strcspn(dot + 1, "@");
+			if (length >= sizeof(charset))
+				return NULL;
+			if (length != 0) {
+				memcpy(charset, dot + 1, length);
+				charset[length] = '\0';
+				UErrorCode error = U_ZERO_ERROR;
+				UConverter* converter = ucnv_open(charset, &error);
+				if (U_FAILURE(error))
+					return NULL;
+				// A legacy encoding may not represent a localized
+				// string. Report this during setlocale(), as before.
+				validateEncoding = ucnv_getType(converter) != UCNV_UTF8;
+				ucnv_close(converter);
+			}
+		}
 	}
 
-	return posixLocaleName;
+	if (category != LC_ALL) {
+		return _SetCategory(category, locale, name, validateEncoding) == B_OK
+			? fCategories[category].name : NULL;
+	}
+
+	// LC_TIME can use the selected LC_MESSAGES language for its strings.
+	static const int order[] = { LC_COLLATE, LC_CTYPE, LC_MESSAGES,
+		LC_MONETARY, LC_NUMERIC, LC_TIME };
+	for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+		if (_SetCategory(order[i], locale, name, validateEncoding) != B_OK)
+			return NULL;
+	}
+	return fCategories[LC_COLLATE].name;
+}
+
+
+status_t
+ICULocaleBackend::_SetCategory(int index, const Locale& locale, const char* name,
+	bool validateEncoding)
+{
+	Category& category = fCategories[index];
+	bool updateStrings = index == LC_TIME
+		&& fTimeStringsLocale != fCategories[LC_MESSAGES].locale;
+	if (strcmp(category.name, name) == 0 && !updateStrings)
+		return B_OK;
+	if (updateStrings)
+		fTimeStringsLocale = fCategories[LC_MESSAGES].locale;
+
+	// Ctype's tables and MB_CUR_MAX are read directly from libroot,
+	// without a backend call on which to initialize them.
+	bool initialize = index == LC_CTYPE || validateEncoding;
+	ICUCategoryData* data = initialize ? _LoadCategory(index) : category.data;
+	if (data != NULL) {
+		status_t status = strcmp(name, "POSIX") == 0
+			? data->SetToPosix() : data->SetTo(locale, name);
+		if (status != B_OK)
+			return status;
+	} else if (initialize)
+		return B_NO_MEMORY;
+
+	category.locale = locale;
+	strlcpy(category.name, name, sizeof(category.name));
+	return B_OK;
+}
+
+
+ICUCategoryData*
+ICULocaleBackend::_LoadCategory(int index)
+{
+	Category& category = fCategories[index];
+	ICUCategoryData* data = __atomic_load_n(&category.data, __ATOMIC_ACQUIRE);
+	if (data != NULL)
+		return data;
+
+	mutex_lock(&sCategoryLock);
+	data = category.data;
+	if (data == NULL && category.pending == NULL) {
+		switch (index) {
+			case LC_COLLATE:
+				data = new(std::nothrow) ICUCollateData(fThreadLocalStorageKey);
+				break;
+			case LC_CTYPE:
+			{
+				ICUCtypeData* value = new(std::nothrow) ICUCtypeData(
+					fThreadLocalStorageKey);
+				if (value != NULL)
+					value->Initialize(&fDataBridge->ctypeDataBridge);
+				data = value;
+				break;
+			}
+			case LC_MESSAGES:
+			{
+				ICUMessagesData* value = new(std::nothrow) ICUMessagesData(
+					fThreadLocalStorageKey);
+				if (value != NULL)
+					value->Initialize(&fDataBridge->messagesDataBridge);
+				data = value;
+				break;
+			}
+			case LC_MONETARY:
+			{
+				ICUMonetaryData* value = new(std::nothrow) ICUMonetaryData(
+					fThreadLocalStorageKey, fLocaleConv);
+				if (value != NULL)
+					value->Initialize(&fDataBridge->monetaryDataBridge);
+				data = value;
+				break;
+			}
+			case LC_NUMERIC:
+			{
+				ICUNumericData* value = new(std::nothrow) ICUNumericData(
+					fThreadLocalStorageKey, fLocaleConv);
+				if (value != NULL)
+					value->Initialize(&fDataBridge->numericDataBridge);
+				data = value;
+				break;
+			}
+			case LC_TIME:
+			{
+				ICUTimeData* value = new(std::nothrow) ICUTimeData(
+					fThreadLocalStorageKey, fLCTimeInfo, fTimeStringsLocale);
+				if (value != NULL)
+					value->Initialize(&fDataBridge->timeDataBridge);
+				data = value;
+				break;
+			}
+		}
+		category.pending = data;
+	}
+	if (category.pending != NULL) {
+		// Keep ownership even on failure: the bridge can point into this
+		// object. Retry initialization on the next request.
+		data = category.pending;
+		status_t status = data->SetToPosix();
+		if (status == B_OK && strcmp(category.name, "POSIX") != 0)
+			status = data->SetTo(category.locale, category.name);
+		if (status == B_OK) {
+			category.pending = NULL;
+			__atomic_store_n(&category.data, data, __ATOMIC_RELEASE);
+		} else {
+			data->SetToPosix();
+			data = NULL;
+		}
+	}
+	mutex_unlock(&sCategoryLock);
+	return data;
 }
 
 
 const struct lconv*
 ICULocaleBackend::LocaleConv()
 {
+	if (strcmp(fCategories[LC_MONETARY].name, "POSIX") != 0)
+		_LoadCategory(LC_MONETARY);
+	if (strcmp(fCategories[LC_NUMERIC].name, "POSIX") != 0)
+		_LoadCategory(LC_NUMERIC);
 	return &fLocaleConv;
 }
 
@@ -148,6 +288,8 @@ ICULocaleBackend::LocaleConv()
 const struct lc_time_t*
 ICULocaleBackend::LCTimeInfo()
 {
+	if (strcmp(fCategories[LC_TIME].name, "POSIX") != 0)
+		_LoadCategory(LC_TIME);
 	return &fLCTimeInfo;
 }
 
@@ -157,7 +299,10 @@ ICULocaleBackend::IsWCType(wint_t wc, wctype_t charClass)
 {
 	ErrnoMaintainer errnoMaintainer;
 
-	return fCtypeData.IsWCType(wc, charClass);
+	ICUCtypeData* data = (ICUCtypeData*)_LoadCategory(LC_CTYPE);
+	if (data == NULL)
+		return 0;
+	return data->IsWCType(wc, charClass);
 }
 
 
@@ -166,7 +311,10 @@ ICULocaleBackend::ToWCTrans(wint_t wc, wctrans_t transition, wint_t& result)
 {
 	ErrnoMaintainer errnoMaintainer;
 
-	return fCtypeData.ToWCTrans(wc, transition, result);
+	ICUCtypeData* data = (ICUCtypeData*)_LoadCategory(LC_CTYPE);
+	if (data == NULL)
+		return B_NO_MEMORY;
+	return data->ToWCTrans(wc, transition, result);
 }
 
 
@@ -176,7 +324,10 @@ ICULocaleBackend::MultibyteToWchar(wchar_t* wcOut, const char* mb,
 {
 	ErrnoMaintainer errnoMaintainer;
 
-	return fCtypeData.MultibyteToWchar(wcOut, mb, mbLength, mbState, lengthOut);
+	ICUCtypeData* data = (ICUCtypeData*)_LoadCategory(LC_CTYPE);
+	if (data == NULL)
+		return B_NO_MEMORY;
+	return data->MultibyteToWchar(wcOut, mb, mbLength, mbState, lengthOut);
 }
 
 
@@ -187,7 +338,10 @@ ICULocaleBackend::MultibyteStringToWchar(wchar_t* wcDest, size_t wcDestLength,
 {
 	ErrnoMaintainer errnoMaintainer;
 
-	return fCtypeData.MultibyteStringToWchar(wcDest, wcDestLength, mbSource,
+	ICUCtypeData* data = (ICUCtypeData*)_LoadCategory(LC_CTYPE);
+	if (data == NULL)
+		return B_NO_MEMORY;
+	return data->MultibyteStringToWchar(wcDest, wcDestLength, mbSource,
 		mbSourceLength, mbState, lengthOut);
 }
 
@@ -198,7 +352,10 @@ ICULocaleBackend::WcharToMultibyte(char* mbOut, wchar_t wc, mbstate_t* mbState,
 {
 	ErrnoMaintainer errnoMaintainer;
 
-	return fCtypeData.WcharToMultibyte(mbOut, wc, mbState, lengthOut);
+	ICUCtypeData* data = (ICUCtypeData*)_LoadCategory(LC_CTYPE);
+	if (data == NULL)
+		return B_NO_MEMORY;
+	return data->WcharToMultibyte(mbOut, wc, mbState, lengthOut);
 }
 
 
@@ -209,7 +366,10 @@ ICULocaleBackend::WcharStringToMultibyte(char* mbDest, size_t mbDestLength,
 {
 	ErrnoMaintainer errnoMaintainer;
 
-	return fCtypeData.WcharStringToMultibyte(mbDest, mbDestLength, wcSource,
+	ICUCtypeData* data = (ICUCtypeData*)_LoadCategory(LC_CTYPE);
+	if (data == NULL)
+		return B_NO_MEMORY;
+	return data->WcharStringToMultibyte(mbDest, mbDestLength, wcSource,
 		wcSourceLength, mbState, lengthOut);
 }
 
@@ -219,9 +379,11 @@ ICULocaleBackend::GetLanginfo(int index)
 {
 	ErrnoMaintainer errnoMaintainer;
 
+	int category;
 	switch(index) {
 		case CODESET:
-			return fCtypeData.GetLanginfo(index);
+			category = LC_CTYPE;
+			break;
 
 		case D_T_FMT:
 		case D_FMT:
@@ -267,29 +429,37 @@ ICULocaleBackend::GetLanginfo(int index)
 		case ABMON_10:
 		case ABMON_11:
 		case ABMON_12:
-			return fTimeData.GetLanginfo(index);
+			category = LC_TIME;
+			break;
 
 		case ERA:
 		case ERA_D_FMT:
 		case ERA_D_T_FMT:
 		case ERA_T_FMT:
 		case ALT_DIGITS:
-			return fPosixLanginfo[index];
+			return fDataBridge->posixLanginfo[index];
 
 		case RADIXCHAR:
 		case THOUSEP:
-			return fNumericData.GetLanginfo(index);
+			category = LC_NUMERIC;
+			break;
 
 		case YESEXPR:
 		case NOEXPR:
-			return fMessagesData.GetLanginfo(index);
+			category = LC_MESSAGES;
+			break;
 
 		case CRNCYSTR:
-			return fMonetaryData.GetLanginfo(index);
+			category = LC_MONETARY;
+			break;
 
 		default:
 			return "";
 	}
+	if (strcmp(fCategories[category].name, "POSIX") == 0)
+		return fDataBridge->posixLanginfo[index];
+	ICUCategoryData* data = _LoadCategory(category);
+	return data != NULL ? data->GetLanginfo(index) : fDataBridge->posixLanginfo[index];
 }
 
 
@@ -298,7 +468,10 @@ ICULocaleBackend::Strcoll(const char* a, const char* b, int& result)
 {
 	ErrnoMaintainer errnoMaintainer;
 
-	return fCollateData.Strcoll(a, b, result);
+	ICUCollateData* data = (ICUCollateData*)_LoadCategory(LC_COLLATE);
+	if (data == NULL)
+		return B_NO_MEMORY;
+	return data->Strcoll(a, b, result);
 }
 
 
@@ -308,7 +481,10 @@ ICULocaleBackend::Strxfrm(char* out, const char* in,
 {
 	ErrnoMaintainer errnoMaintainer;
 
-	return fCollateData.Strxfrm(out, in, outSize, requiredSize);
+	ICUCollateData* data = (ICUCollateData*)_LoadCategory(LC_COLLATE);
+	if (data == NULL)
+		return B_NO_MEMORY;
+	return data->Strxfrm(out, in, outSize, requiredSize);
 }
 
 
@@ -317,7 +493,10 @@ ICULocaleBackend::Wcscoll(const wchar_t* a, const wchar_t* b, int& result)
 {
 	ErrnoMaintainer errnoMaintainer;
 
-	return fCollateData.Wcscoll(a, b, result);
+	ICUCollateData* data = (ICUCollateData*)_LoadCategory(LC_COLLATE);
+	if (data == NULL)
+		return B_NO_MEMORY;
+	return data->Wcscoll(a, b, result);
 }
 
 
@@ -327,7 +506,10 @@ ICULocaleBackend::Wcsxfrm(wchar_t* out, const wchar_t* in, size_t outSize,
 {
 	ErrnoMaintainer errnoMaintainer;
 
-	return fCollateData.Wcsxfrm(out, in, outSize, requiredSize);
+	ICUCollateData* data = (ICUCollateData*)_LoadCategory(LC_COLLATE);
+	if (data == NULL)
+		return B_NO_MEMORY;
+	return data->Wcsxfrm(out, in, outSize, requiredSize);
 }
 
 
@@ -379,90 +561,24 @@ ICULocaleBackend::Timegm(struct tm* inOutTm, time_t& timeOut)
 const char*
 ICULocaleBackend::_QueryLocale(int category)
 {
-	switch (category) {
-		case LC_ALL:
-		{
-			// if all categories have the same locale, return that
-			const char* locale = fCollateData.PosixLocaleName();
-			if (strcmp(locale, fCtypeData.PosixLocaleName()) == 0
-				&& strcmp(locale, fMessagesData.PosixLocaleName()) == 0
-				&& strcmp(locale, fMonetaryData.PosixLocaleName()) == 0
-				&& strcmp(locale, fNumericData.PosixLocaleName()) == 0
-				&& strcmp(locale, fTimeData.PosixLocaleName()) == 0)
-				return locale;
+	if (category > LC_ALL && category <= LC_LAST)
+		return fCategories[category].name;
+	if (category != LC_ALL)
+		return NULL;
 
-			// build a string with all info (at least glibc does it, too)
+	const char* first = fCategories[1].name;
+	for (int i = 2; i <= LC_LAST; i++) {
+		if (strcmp(first, fCategories[i].name) != 0) {
 			snprintf(fLocaleDescription, sizeof(fLocaleDescription),
 				"LC_COLLATE=%s;LC_CTYPE=%s;LC_MESSAGES=%s;LC_MONETARY=%s;"
-				"LC_NUMERIC=%s;LC_TIME=%s",
-				fCollateData.PosixLocaleName(), fCtypeData.PosixLocaleName(),
-				fMessagesData.PosixLocaleName(),
-				fMonetaryData.PosixLocaleName(), fNumericData.PosixLocaleName(),
-				fTimeData.PosixLocaleName());
+				"LC_NUMERIC=%s;LC_TIME=%s", fCategories[LC_COLLATE].name,
+				fCategories[LC_CTYPE].name, fCategories[LC_MESSAGES].name,
+				fCategories[LC_MONETARY].name, fCategories[LC_NUMERIC].name,
+				fCategories[LC_TIME].name);
 			return fLocaleDescription;
 		}
-		case LC_COLLATE:
-			return fCollateData.PosixLocaleName();
-		case LC_CTYPE:
-			return fCtypeData.PosixLocaleName();
-		case LC_MESSAGES:
-			return fMessagesData.PosixLocaleName();
-		case LC_MONETARY:
-			return fMonetaryData.PosixLocaleName();
-		case LC_NUMERIC:
-			return fNumericData.PosixLocaleName();
-		case LC_TIME:
-			return fTimeData.PosixLocaleName();
-		default:
-			// unsupported category
-			return NULL;
 	}
-}
-
-
-const char*
-ICULocaleBackend::_SetPosixLocale(int category)
-{
-	switch (category) {
-		case LC_ALL:
-			if (fCollateData.SetToPosix() != B_OK
-				|| fCtypeData.SetToPosix() != B_OK
-				|| fMessagesData.SetToPosix() != B_OK
-				|| fMonetaryData.SetToPosix() != B_OK
-				|| fNumericData.SetToPosix() != B_OK
-				|| fTimeData.SetToPosix() != B_OK)
-				return NULL;
-			break;
-		case LC_COLLATE:
-			if (fCollateData.SetToPosix() != B_OK)
-				return NULL;
-			break;
-		case LC_CTYPE:
-			if (fCtypeData.SetToPosix() != B_OK)
-				return NULL;
-			break;
-		case LC_MESSAGES:
-			if (fMessagesData.SetToPosix() != B_OK)
-				return NULL;
-			break;
-		case LC_MONETARY:
-			if (fMonetaryData.SetToPosix() != B_OK)
-				return NULL;
-			break;
-		case LC_NUMERIC:
-			if (fNumericData.SetToPosix() != B_OK)
-				return NULL;
-			break;
-		case LC_TIME:
-			if (fTimeData.SetToPosix() != B_OK)
-				return NULL;
-			break;
-		default:
-			// unsupported category
-			return NULL;
-	}
-
-	return "POSIX";
+	return first;
 }
 
 

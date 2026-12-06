@@ -16,7 +16,7 @@
 
 #include <AutoDeleter.h>
 
-#include "ICUMessagesData.h"
+
 
 
 U_NAMESPACE_USE
@@ -27,12 +27,12 @@ namespace Libroot {
 
 
 ICUTimeData::ICUTimeData(pthread_key_t tlsKey, struct lc_time_t& lcTimeInfo,
-	const ICUMessagesData& messagesData)
+	const Locale& messagesLocale)
 	:
 	inherited(tlsKey),
 	fLCTimeInfo(lcTimeInfo),
 	fDataBridge(NULL),
-	fMessagesData(messagesData)
+	fMessagesLocale(messagesLocale)
 {
 	for (int i = 0; i < 12; ++i) {
 		fLCTimeInfo.mon[i] = fMon[i];
@@ -266,16 +266,23 @@ ICUTimeData::GetLanginfo(int index)
 const Locale&
 ICUTimeData::ICULocaleForStrings() const
 {
+	return time_locale_for_strings(fLocale, fMessagesLocale);
+}
+
+
+const Locale&
+time_locale_for_strings(const Locale& timeLocale, const Locale& messagesLocale)
+{
 	// check if the date strings should be taken from the messages-locale
 	// or from the time-locale (default)
 	UErrorCode icuStatus = U_ZERO_ERROR;
 	char stringsValue[16];
-	fLocale.getKeywordValue("strings", stringsValue, sizeof(stringsValue),
+	timeLocale.getKeywordValue("strings", stringsValue, sizeof(stringsValue),
 		icuStatus);
 	if (U_SUCCESS(icuStatus) && strcasecmp(stringsValue, "messages") == 0)
-		return fMessagesData.ICULocale();
+		return messagesLocale;
 	else
-		return fLocale;
+		return timeLocale;
 }
 
 

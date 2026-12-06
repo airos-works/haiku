@@ -9,7 +9,6 @@
 #include <VolumeRoster.h>
 
 #include <DefaultCatalog.h>
-#include <MutableLocaleRoster.h>
 #include <SystemCatalog.h>
 
 
@@ -21,8 +20,6 @@ BCatalog gSystemCatalog;
 
 
 using BPrivate::DefaultCatalog;
-using BPrivate::MutableLocaleRoster;
-using BPrivate::gSystemCatalog;
 
 
 // helper function that makes sure an attribute-index exists:
@@ -116,6 +113,4 @@ void
 __initialize_locale_kit()
 {
 	SetupCatalogBasics();
-
-	MutableLocaleRoster::Default()->LoadSystemCatalog(&gSystemCatalog);
 }

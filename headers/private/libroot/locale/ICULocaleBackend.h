@@ -77,7 +77,9 @@ public:
 
 private:
 			const char*			_QueryLocale(int category);
-			const char*			_SetPosixLocale(int category);
+			status_t			_SetCategory(int category, const U_NAMESPACE_QUALIFIER Locale& locale,
+									const char* name, bool validateEncoding);
+			ICUCategoryData*	_LoadCategory(int category);
 
 	static	pthread_key_t		_CreateThreadLocalStorageKey();
 	static	void 				_DestroyThreadLocalStorageValue(void* value);
@@ -92,17 +94,16 @@ private:
 			//
 			pthread_key_t		fThreadLocalStorageKey;
 
-			// these work on the data containers above
-			ICUCollateData		fCollateData;
-			ICUCtypeData		fCtypeData;
-			ICUMessagesData		fMessagesData;
-			ICUMonetaryData		fMonetaryData;
-			ICUNumericData		fNumericData;
-			ICUTimeData			fTimeData;
+			struct Category {
+				U_NAMESPACE_QUALIFIER Locale locale;
+				char name[128];
+				ICUCategoryData* data;
+				ICUCategoryData* pending;
+			};
+			Category			fCategories[LC_LAST + 1];
+			LocaleDataBridge*	fDataBridge;
+			U_NAMESPACE_QUALIFIER Locale fTimeStringsLocale;
 			ICUTimeConversion	fTimeConversion;
-
-			// static posix langinfo data
-			const char**		fPosixLanginfo;
 };
 
 

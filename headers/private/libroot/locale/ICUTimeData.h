@@ -18,7 +18,9 @@ namespace BPrivate {
 namespace Libroot {
 
 
-class ICUMessagesData;
+const U_NAMESPACE_QUALIFIER Locale& time_locale_for_strings(
+	const U_NAMESPACE_QUALIFIER Locale& timeLocale,
+	const U_NAMESPACE_QUALIFIER Locale& messagesLocale);
 
 
 class ICUTimeData : public ICUCategoryData {
@@ -26,7 +28,7 @@ class ICUTimeData : public ICUCategoryData {
 public:
 								ICUTimeData(pthread_key_t tlsKey,
 									struct lc_time_t& lcTimeInfo,
-									const ICUMessagesData& messagesData);
+									const U_NAMESPACE_QUALIFIER Locale& messagesLocale);
 								~ICUTimeData();
 
 			void				Initialize(LocaleTimeDataBridge* dataBridge);
@@ -67,7 +69,7 @@ private:
 
 			LocaleTimeDataBridge*	fDataBridge;
 
-			const ICUMessagesData&	fMessagesData;
+			const U_NAMESPACE_QUALIFIER Locale& fMessagesLocale;
 };
 
 
