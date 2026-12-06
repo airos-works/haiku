@@ -30,9 +30,6 @@
 #include "ServerMemoryAllocator.h"
 
 
-static const size_t kDedicatedSize = 1024 * 1024;
-
-
 typedef block_list::Iterator block_iterator;
 typedef chunk_list::Iterator chunk_iterator;
 
@@ -85,7 +82,7 @@ ClientMemoryAllocator::Allocate(size_t size, block** _address)
 	struct block* block;
 	struct block* best = NULL;
 
-	while (size < kDedicatedSize && (block = iterator.Next()) != NULL) {
+	while (size < BPrivate::kDedicatedBitmapAreaSize && (block = iterator.Next()) != NULL) {
 		if (block->size >= size && (best == NULL || block->size < best->size))
 			best = block;
 	}
@@ -253,7 +250,7 @@ ClientMemoryAllocator::Dump()
 struct block*
 ClientMemoryAllocator::_AllocateChunk(size_t size)
 {
-	bool dedicated = size >= kDedicatedSize;
+	bool dedicated = size >= BPrivate::kDedicatedBitmapAreaSize;
 	// round up to multiple of page size
 	size = (size + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
 

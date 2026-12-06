@@ -27,7 +27,6 @@
 
 
 static const size_t kReservedSize = 128 * 1024 * 1024;
-static const size_t kReserveMaxSize = 32 * 1024 * 1024;
 
 
 namespace BPrivate {
@@ -101,10 +100,8 @@ ServerMemoryAllocator::AddArea(area_id serverArea, area_id& _area,
 	uint32 addressSpec = B_ANY_ADDRESS;
 	void* base = NULL;
 #ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
-	if (!readOnly && size < kReserveMaxSize) {
-		// Reserve 128 MB of space for the area, but only if the area
-		// is smaller than 32 MB (else the address space waste would
-		// likely to be too large)
+	if (!readOnly && size < kDedicatedBitmapAreaSize) {
+		// Reserve room for pooled bitmaps to grow in place.
 		base = (void*)0x60000000;
 		status = _kern_reserve_address_range((addr_t*)&base, B_BASE_ADDRESS,
 			kReservedSize);

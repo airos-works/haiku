@@ -18,6 +18,10 @@
 namespace BPrivate {
 
 
+// Bitmap allocations of this size have a dedicated area that never grows.
+static const size_t kDedicatedBitmapAreaSize = 1024 * 1024;
+
+
 struct area_mapping {
 	int32	reference_count;
 	area_id	server_area;
