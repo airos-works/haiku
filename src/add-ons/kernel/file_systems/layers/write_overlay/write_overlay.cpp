@@ -162,7 +162,8 @@ public:
 		bool				IsDirectory();
 		bool				IsNonEmptyDirectory();
 
-		status_t			Lookup(const char *name, ino_t *inodeNumber);
+		status_t			Lookup(const char *name, ino_t *inodeNumber,
+									OverlayInode **_node = NULL);
 		status_t			LookupAttribute(const char *name,
 								OverlayInode **node);
 
@@ -510,7 +511,7 @@ OverlayInode::IsNonEmptyDirectory()
 
 
 status_t
-OverlayInode::Lookup(const char *name, ino_t *inodeNumber)
+OverlayInode::Lookup(const char *name, ino_t *inodeNumber, OverlayInode **_node)
 {
 	RecursiveLocker locker(fLock);
 	if (!fHasDirents)
@@ -521,8 +522,7 @@ OverlayInode::Lookup(const char *name, ino_t *inodeNumber)
 			*inodeNumber = fDirents[i]->inode_number;
 			locker.Unlock();
 
-			OverlayInode *node = NULL;
-			return get_vnode(Volume(), *inodeNumber, (void **)&node);
+			return get_vnode(Volume(), *inodeNumber, (void **)_node);
 		}
 	}
 
@@ -1282,24 +1282,20 @@ OverlayInode::AddEntry(overlay_dirent *entry, bool attribute, int replaceKind)
 	else if (attribute && !fHasAttributeDirents)
 		_PopulateAttributeDirents();
 
+	// Reserve the slot before removing a destination that would be replaced.
+	overlay_dirent **&entries = attribute ? fAttributeDirents : fDirents;
+	uint32 &count = attribute ? fAttributeDirentCount : fDirentCount;
+	overlay_dirent **newEntries = (overlay_dirent **)realloc(entries,
+		sizeof(overlay_dirent *) * (count + 1));
+	if (newEntries == NULL)
+		return B_NO_MEMORY;
+	entries = newEntries;
+
 	status_t result = RemoveEntry(entry->name, NULL, attribute, replaceKind);
 	if (result != B_OK && result != B_ENTRY_NOT_FOUND)
 		return replaceKind == ANY_ENTRY ? B_FILE_EXISTS : result;
 
-	overlay_dirent **newDirents = (overlay_dirent **)realloc(
-		attribute ? fAttributeDirents : fDirents,
-		sizeof(overlay_dirent *)
-			* ((attribute ? fAttributeDirentCount : fDirentCount) + 1));
-	if (newDirents == NULL)
-		return B_NO_MEMORY;
-
-	if (attribute) {
-		fAttributeDirents = newDirents;
-		fAttributeDirents[fAttributeDirentCount++] = entry;
-	} else {
-		fDirents = newDirents;
-		fDirents[fDirentCount++] = entry;
-	}
+	entries[count++] = entry;
 
 	if (!fIsModified)
 		SetModified();
@@ -1767,10 +1763,12 @@ OverlayInode::_CreateCommon(const char *name, int type, int perms,
 		ino_t lookupInodeNumber;
 		result = Lookup(name, &lookupInodeNumber);
 
-		if (result != B_ENTRY_NOT_FOUND) {
+		if (result == B_OK) {
 			put_vnode(Volume(), lookupInodeNumber);
 			return B_FILE_EXISTS;
 		}
+		if (result != B_ENTRY_NOT_FOUND)
+			return result;
 	}
 
 	overlay_dirent *entry = (overlay_dirent *)malloc(sizeof(overlay_dirent));
@@ -2146,13 +2144,8 @@ overlay_rename(fs_volume *volume, fs_vnode *vnode,
 	OverlayInode *toNode = (OverlayInode *)toVnode->private_node;
 	RecursiveLocker entryLocker(((OverlayVolume *)volume->private_volume)->entryLock);
 	ino_t id;
-	status_t result = fromNode->Lookup(fromName, &id);
-	if (result != B_OK)
-		return result;
-
 	OverlayInode *node;
-	result = get_vnode(volume, id, (void **)&node);
-	put_vnode(volume, id);
+	status_t result = fromNode->Lookup(fromName, &id, &node);
 	if (result != B_OK)
 		return result;
 
