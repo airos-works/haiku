@@ -4748,13 +4748,17 @@ two-instructions-a-cycle loop and in a pointer chase through 64 MiB):
 | `profile -k -e cycles ./pmc_loop syscalls` (the case that hung the first version) | finished: 72.6 % `do_sync_handler` (the system call's exception entry), 25.2 % `_get_thread_info` |
 | `profile -e cycles` of GLTeapot (a GUI program drawing on the GPU, `-S`) | 21,544 ticks: `__tls_get_addr` 30.3 %, `GLObject::Draw` 30.0 %, `_glapi_get_current` 7.7 % (libglvnd's dispatch looks its thread-local state up through `__tls_get_addr` at every GL call: airos-works/haiku#336) |
 
-Not done: the system-wide mode (`profile -a -e`, the system profiler's
-per-CPU timers), events of PMC2-9 (cache misses, branch mispredictions:
-the event numbers are facts of the Linux driver's table, 2-3 days with a
-test each), another backend (x86's architectural counters, about a week),
-and the arm64 timer path's flush from the kernel (it can stop a thread in
-a system call the same way: the same "user code" test would do there, but
-it changes every arm64 machine: airos-works/haiku#335, with the lost last samples of a main thread that spins).
+The arm64 timer profiler now reads the interrupted PC from the innermost
+exception frame. It defers a full buffer when the interrupted thread is in
+kernel code (#335). On four Cortex-A72 CPUs in QEMU, timer profiling of
+`pmc_loop loop 200000000` recorded 1,409 ticks in the main thread's spin
+loop out of 1,436. Profiling 100,000 system calls with `-k -S -i 100`
+finished with 13,647 ticks. Both runs reported zero dropped ticks.
+The test program parses its iteration count with `strtoul`, so `1e10`
+runs one iteration. Use `10000000000` for ten billion iterations.
+
+System-wide counter sampling (`profile -a -e`), PMC2–9 events and
+additional hardware backends remain open.
 
 ## The NVRAM, read only (2026-12-05)
 

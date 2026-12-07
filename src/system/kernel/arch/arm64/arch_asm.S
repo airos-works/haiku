@@ -19,7 +19,7 @@ sub	\xt, sp, \xt
 sub	sp, sp, \xt
 .endm
 
-.macro EXCEPTION_ENTRY el
+.macro EXCEPTION_ENTRY el has_syndrome
 	// interrupts are automatically disabled by hardware
 
 	// avoid using sp in case it is misaligned
@@ -60,7 +60,12 @@ sub	sp, sp, \xt
 
 	mrs x1, ELR_EL1
 	mrs x2, SPSR_EL1
+.if \has_syndrome
 	mrs x3, ESR_EL1
+.else
+	// IRQ and FIQ do not set ESR_EL1.
+	mov x3, xzr
+.endif
 	mrs x4, FAR_EL1
 	mrs x5, TPIDR_EL0
 
@@ -126,9 +131,9 @@ sub	sp, sp, \xt
 	eret
 .endm
 
-.macro EXCEPTION_HANDLER el name func
+.macro EXCEPTION_HANDLER el name func has_syndrome=1
 	STATIC_FUNCTION(handle_\name):
-		EXCEPTION_ENTRY \el
+		EXCEPTION_ENTRY \el \has_syndrome
 
 		// prepare aligned sp for C function
 		and sp, x19, #0xfffffffffffffff0
@@ -178,13 +183,13 @@ _exception_vectors:
 	vempty             /* Error 32-bit EL0 */
 
 EXCEPTION_HANDLER 1 el1h_sync do_sync_handler
-EXCEPTION_HANDLER 1 el1h_irq do_irq_handler
-EXCEPTION_HANDLER 1 el1h_fiq do_fiq_handler
+EXCEPTION_HANDLER 1 el1h_irq do_irq_handler 0
+EXCEPTION_HANDLER 1 el1h_fiq do_fiq_handler 0
 EXCEPTION_HANDLER 1 el1h_error do_error_handler
 
 EXCEPTION_HANDLER 0 el0_sync do_sync_handler
-EXCEPTION_HANDLER 0 el0_irq do_irq_handler
-EXCEPTION_HANDLER 0 el0_fiq do_fiq_handler
+EXCEPTION_HANDLER 0 el0_irq do_irq_handler 0
+EXCEPTION_HANDLER 0 el0_fiq do_fiq_handler 0
 EXCEPTION_HANDLER 0 el0_error do_error_handler
 
 FUNCTION(_eret_with_iframe):

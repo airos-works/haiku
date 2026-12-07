@@ -589,7 +589,24 @@ arch_get_stack_trace(addr_t* returnAddresses, int32 maxCount,
 void*
 arch_debug_get_interrupt_pc(bool* _isSyscall)
 {
-	return NULL;
+	InterruptsLocker locker;
+	Thread* thread = debug_get_debugged_thread();
+	if (thread == NULL)
+		return NULL;
+
+	const iframe_stack& stack = thread->arch_info.iframes;
+	if (stack.index <= 0 || stack.index > IFRAME_TRACE_DEPTH)
+		return NULL;
+
+	const uint8* frame = (const uint8*)stack.frames[stack.index - 1];
+	addr_t pc;
+	memcpy(&pc, frame + offsetof(iframe, elr), sizeof(pc));
+	if (_isSyscall != NULL) {
+		uint64 esr;
+		memcpy(&esr, frame + offsetof(iframe, esr), sizeof(esr));
+		*_isSyscall = ESR_ELx_EXCEPTION(esr) == EXCP_SVC64;
+	}
+	return (void*)pc;
 }
 
 
