@@ -184,7 +184,7 @@ static int32 sInDebugger = 0;
 static bool sPreviousDprintfState;
 static volatile bool sHandOverKDL = false;
 static int32 sHandOverKDLToCPU = -1;
-static bool sCPUTrapped[SMP_MAX_CPUS];
+static int32 sCPUTrapped[SMP_MAX_CPUS];
 static int32 sCPUsTrapped = 0;
 
 
@@ -2254,12 +2254,12 @@ debug_trap_cpu_in_kdl(int32 cpu, bool returnIfHandedOver)
 
 	// return, if we've been called recursively (we call
 	// smp_intercpu_interrupt_handler() below)
-	if (sCPUTrapped[cpu])
+	if (atomic_get(&sCPUTrapped[cpu]))
 		return;
 
 	arch_debug_save_registers(&sDebugRegisters[cpu]);
 
-	sCPUTrapped[cpu] = true;
+	atomic_set(&sCPUTrapped[cpu], 1);
 	atomic_add(&sCPUsTrapped, 1);
 
 	while (sInDebugger != 0) {
@@ -2275,7 +2275,7 @@ debug_trap_cpu_in_kdl(int32 cpu, bool returnIfHandedOver)
 			smp_intercpu_interrupt_handler(cpu);
 	}
 
-	sCPUTrapped[cpu] = false;
+	atomic_set(&sCPUTrapped[cpu], 0);
 	atomic_add(&sCPUsTrapped, -1);
 }
 
@@ -2672,10 +2672,17 @@ debug_get_next_demangled_argument(uint32* _cookie, const char* symbol,
 }
 
 
+bool
+debug_is_cpu_trapped(int32 cpu)
+{
+	return cpu >= 0 && cpu < smp_get_num_cpus() && atomic_get(&sCPUTrapped[cpu]) != 0;
+}
+
+
 struct arch_debug_registers*
 debug_get_debug_registers(int32 cpu)
 {
-	if (cpu < 0 || cpu > smp_get_num_cpus())
+	if (cpu < 0 || cpu >= smp_get_num_cpus())
 		return NULL;
 
 	return &sDebugRegisters[cpu];

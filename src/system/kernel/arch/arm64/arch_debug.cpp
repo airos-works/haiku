@@ -207,6 +207,34 @@ print_stack_frame(Thread* thread, addr_t ip, addr_t calleeFp, addr_t fp,
 	}
 }
 
+// A CPU which did not enter KDL has no saved registers. Its stack may still
+// change. Only read aligned frame records within the kernel stack through
+// the debugger's fault handler. Old calls can also leave such records.
+static void
+show_possible_frames(addr_t top)
+{
+	kprintf("CPU did not enter KDL. Possible kernel frames (may include old calls):\n");
+	addr_t base = top - KERNEL_STACK_SIZE;
+	for (addr_t fp = base; fp <= top - 2 * sizeof(addr_t); fp += 16) {
+		addr_t next, ip;
+		if (get_next_frame(fp, &next, &ip) != B_OK)
+			break;
+		if (next <= fp || next >= top || (next & 15) != 0 || !IS_KERNEL_ADDRESS(ip))
+			continue;
+
+		addr_t address;
+		const char* symbol;
+		const char* image;
+		bool exact;
+		if (elf_debug_lookup_symbol_address(ip, &address, &symbol, &image, &exact) == B_OK
+			&& symbol != NULL && exact) {
+			kprintf("  fp %p  return %p  <%s> %s + %#lx\n",
+				(void*)fp, (void*)ip, image, symbol, ip - address);
+		}
+	}
+}
+
+
 static int
 stack_trace(int argc, char **argv)
 {
@@ -243,16 +271,22 @@ stack_trace(int argc, char **argv)
 			return 0;
 		}
 		if (target != thread) {
-			if (target->state == B_THREAD_RUNNING) {
-				// TODO
-				kprintf("Thread %" B_PRId32 " is running on another CPU. "
-						"Tracing running threads isn't supported on arm64 yet\n",
-					id);
-				return 0;
-			}
 			thread = target;
-			// x29 (frame pointer) is stored at regs[10]
-			fp = thread->arch_info.regs[10];
+			if (thread->state == B_THREAD_RUNNING) {
+				cpu_ent* cpu = thread->cpu;
+				if (cpu == NULL || !debug_is_cpu_trapped(cpu->cpu_num)) {
+					show_possible_frames(thread->kernel_stack_top);
+					return 0;
+				}
+				fp = debug_get_debug_registers(cpu->cpu_num)->fp;
+				if (fp < thread->kernel_stack_base || fp >= thread->kernel_stack_top) {
+					kprintf("Saved CPU frame is outside thread %" B_PRId32 "'s stack\n", id);
+					return 0;
+				}
+			} else {
+				// The context switch saved x29 after x19 through x28.
+				fp = thread->arch_info.regs[10];
+			}
 
 			// If switched to user-space, save current TTBR0 and switch to the thread's one
 			if (thread->team != NULL && thread->team->address_space != NULL) {
@@ -367,6 +401,8 @@ stack_trace(int argc, char **argv)
 void
 arch_debug_save_registers(struct arch_debug_registers* registers)
 {
+	// Keep the caller's frame. This helper returns before the CPU stops.
+	registers->fp = *(addr_t*)arm64_get_fp();
 }
 
 
