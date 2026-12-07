@@ -693,7 +693,7 @@ public:
 				status_t result = get_ref_for_path(info.name, &ref);
 				if (result == B_OK)
 					result = deskbar.AddItem(&ref);
-				if (result != B_OK) {
+				if (result != B_OK && result != B_DEV_NOT_READY) {
 					fprintf(stderr, "WiFiStatus: Deskbar install failed: "
 						"%s\n", strerror(result));
 				}

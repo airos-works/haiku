@@ -750,12 +750,19 @@ TReplicantTray::LoadAddOn(BEntry* entry, int32* id, bool addToSettings)
 		if (addToSettings) {
 			BString stored;
 			int32 i = 0;
-			while (fAddOnSettings.FindString(kReplicantPathField, i++, &stored) == B_OK) {
+			while (fAddOnSettings.FindString(kReplicantPathField, i, &stored) == B_OK) {
 				if (stored == path.Path())
 					return B_DEV_NOT_READY;
+				i++;
 			}
-			fAddOnSettings.AddString(kReplicantPathField, path.Path());
-			_SaveSettings();
+			status = fAddOnSettings.AddString(kReplicantPathField, path.Path());
+			if (status != B_OK)
+				return status;
+			status = _SaveSettings();
+			if (status != B_OK) {
+				fAddOnSettings.RemoveData(kReplicantPathField, i);
+				return status;
+			}
 		}
 		return B_DEV_NOT_READY;
 	}
