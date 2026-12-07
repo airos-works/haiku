@@ -61,6 +61,9 @@ public:
 			const BStringList&	Arguments() const;
 			BStringList&		Arguments();
 			void				AddArgument(const char* argument);
+			bool				UsesEventPaths() const;
+			void				QueueEventPath(const char* path);
+			bool				HasEventPaths();
 
 			::Target*			Target() const;
 			void				SetTarget(::Target* target);
@@ -126,6 +129,7 @@ private:
 
 private:
 			BStringList			fArguments;
+			BStringList			fEventPaths;
 			BStringList			fRequirements;
 			bool				fEnabled;
 			bool				fService;

@@ -35,7 +35,7 @@ public:
 									EventRegistrator& registrator) = 0;
 
 			bool				Triggered() const;
-	virtual	void				Trigger(Event* origin);
+	virtual	void				Trigger(Event* origin, const char* path = NULL);
 	virtual	void				ResetTrigger();
 
 	virtual	BaseJob*			Owner() const;

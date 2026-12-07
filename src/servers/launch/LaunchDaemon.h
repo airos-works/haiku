@@ -10,6 +10,7 @@
 
 
 static const uint32 kMsgEventTriggered = 'ldet';
+static const uint32 kMsgEventJobReady = 'ldjr';
 
 
 #endif // LAUNCH_DAEMON_H

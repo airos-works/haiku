@@ -572,6 +572,7 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			TeamMap::iterator found = fTeams.find(team);
 			if (found != fTeams.end()) {
 				Job* job = found->second;
+				fTeams.erase(found);
 				TRACE("Job %s ended!\n", job->Name());
 
 				// Get the exit status, and pass it on to the log
@@ -580,7 +581,7 @@ LaunchDaemon::MessageReceived(BMessage* message)
 				fLog.JobTerminated(job, exitStatus);
 				job->TeamDeleted();
 
-				if (job->IsService()) {
+				if (job->IsService() || job->HasEventPaths()) {
 					bool inProgress = false;
 					BRoster roster;
 					BRoster::Private rosterPrivate(roster);
@@ -687,8 +688,22 @@ LaunchDaemon::MessageReceived(BMessage* message)
 			_HandleGetLaunchLog(message);
 			break;
 
+		case kMsgEventJobReady:
+		{
+			if (message->IsSourceRemote())
+				break;
+			Job* job = FindJob(message->GetString("owner", ""));
+			if (job != NULL && job->UsesEventPaths()) {
+				job->SetLaunching(false);
+				if (job->HasEventPaths())
+					_LaunchJob(job);
+			}
+			break;
+		}
 		case kMsgEventTriggered:
 		{
+			if (message->IsSourceRemote())
+				break;
 			// An internal event has been triggered.
 			// Check if its job(s) can be launched now.
 			const char* name = message->GetString("owner");
@@ -699,6 +714,12 @@ LaunchDaemon::MessageReceived(BMessage* message)
 
 			Job* job = FindJob(name);
 			if (job != NULL) {
+				if (job->UsesEventPaths()) {
+					const char* path = message->GetString("path", NULL);
+					if (path == NULL)
+						break;
+					job->QueueEventPath(path);
+				}
 				fLog.EventTriggered(job, event);
 				_LaunchJob(job);
 				break;
@@ -1740,6 +1761,9 @@ LaunchDaemon::_CanLaunchJob(Job* job, uint32 options, bool testOnly)
 {
 	if (job == NULL || !job->CanBeLaunched())
 		return false;
+
+	if (job->UsesEventPaths())
+		return job->HasEventPaths();
 
 	if ((options & FORCE_NOW) != 0 || job->EventHasTriggered())
 		return true;

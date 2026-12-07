@@ -8,6 +8,7 @@
 
 #include <stdlib.h>
 
+#include <Application.h>
 #include <Entry.h>
 #include <Looper.h>
 #include <Message.h>
@@ -17,6 +18,7 @@
 #include <RosterPrivate.h>
 #include <user_group.h>
 
+#include "LaunchDaemon.h"
 #include "Target.h"
 #include "Utility.h"
 
@@ -171,6 +173,32 @@ Job::AddArgument(const char* argument)
 {
 	fArguments.Add(argument);
 }
+
+// In a launch command @event expands to the paths delivered by device or
+// volume arrivals. An initial device scan supplies no arrival path.
+bool
+Job::UsesEventPaths() const
+{
+	return fArguments.HasString("@event");
+}
+
+
+void
+Job::QueueEventPath(const char* path)
+{
+	MutexLocker locker(fLaunchStatusLock);
+	if (!fEventPaths.HasString(path))
+		fEventPaths.Add(path);
+}
+
+
+bool
+Job::HasEventPaths()
+{
+	MutexLocker locker(fLaunchStatusLock);
+	return !fEventPaths.IsEmpty();
+}
+
 
 
 ::Target*
@@ -380,6 +408,20 @@ Job::Launch()
 
 	// Build argument vector
 
+	BStringList strings;
+	for (int32 i = 1; i < fArguments.CountStrings(); i++) {
+		BString argument = fArguments.StringAt(i);
+		if (argument != "@event") {
+			strings.Add(Utility::TranslatePath(argument));
+			continue;
+		}
+
+		// Leave room in the process argument buffer for the environment.
+		MutexLocker locker(fLaunchStatusLock);
+		for (int32 n = 0; n < 16 && !fEventPaths.IsEmpty(); n++)
+			strings.Add(fEventPaths.Remove(0));
+	}
+
 	entry_ref ref;
 	status_t status = get_ref_for_path(
 		Utility::TranslatePath(fArguments.StringAt(0).String()), &ref);
@@ -388,20 +430,10 @@ Job::Launch()
 		return status;
 	}
 
-	std::vector<BString> strings;
 	std::vector<const char*> args;
-
-	size_t count = fArguments.CountStrings() - 1;
-	if (count > 0) {
-		for (int32 i = 1; i < fArguments.CountStrings(); i++) {
-			strings.push_back(Utility::TranslatePath(fArguments.StringAt(i)));
-			args.push_back(strings.back());
-		}
-		args.push_back(NULL);
-	}
-
-	// Launch via entry_ref
-	return _Launch(NULL, &ref, count, &args[0], &environment[0]);
+	_AddStringList(args, strings);
+	args.push_back(NULL);
+	return _Launch(NULL, &ref, strings.CountStrings(), &args[0], &environment[0]);
 }
 
 
@@ -510,6 +542,11 @@ Job::Run()
 	if (!IsService())
 		SetState(B_JOB_STATE_WAITING_TO_RUN);
 
+	if (UsesEventPaths()) {
+		BMessage ready(kMsgEventJobReady);
+		ready.AddString("owner", Name());
+		be_app->PostMessage(&ready);
+	}
 	return status;
 }
 
@@ -526,7 +563,8 @@ Job::Execute()
 	} else
 		debug_printf("Ignore launching %s\n", Name());
 
-	fLaunching = false;
+	if (!UsesEventPaths())
+		fLaunching = false;
 
 	// A job that could not be launched keeps that in its launch status. The
 	// job queue must not see it fail: it would abort and delete the jobs that
@@ -724,10 +762,9 @@ Job::_Launch(const char* signature, entry_ref* ref, int argCount,
 		result = _CreateAndTransferPorts();
 
 		if (result == B_OK) {
-			resume_thread(mainThread);
-
 			if (fTeamListener != NULL)
 				fTeamListener->TeamLaunched(this, result);
+			resume_thread(mainThread);
 		} else
 			kill_thread(mainThread);
 	}

@@ -18,6 +18,7 @@
 #include <Path.h>
 #include <PathMonitor.h>
 #include <StringList.h>
+#include <Volume.h>
 
 #include "BaseJob.h"
 #include "FileWatcher.h"
@@ -44,7 +45,7 @@ public:
 	virtual	status_t			Register(EventRegistrator& registrator);
 	virtual	void				Unregister(EventRegistrator& registrator);
 
-	virtual	void				Trigger(Event* origin);
+	virtual	void				Trigger(Event* origin, const char* path = NULL);
 
 	virtual	BaseJob*			Owner() const;
 	virtual	void				SetOwner(BaseJob* owner);
@@ -234,11 +235,11 @@ Event::Triggered() const
 
 
 void
-Event::Trigger(Event* origin)
+Event::Trigger(Event* origin, const char* path)
 {
 	fTriggered = true;
 	if (fParent != NULL)
-		fParent->Trigger(origin);
+		fParent->Trigger(origin, path);
 }
 
 
@@ -365,13 +366,15 @@ EventContainer::Unregister(EventRegistrator& registrator)
 
 
 void
-EventContainer::Trigger(Event* origin)
+EventContainer::Trigger(Event* origin, const char* path)
 {
-	Event::Trigger(origin);
+	Event::Trigger(origin, path);
 
 	if (Parent() == NULL && Owner() != NULL) {
 		BMessage message(kMsgEventTriggered);
 		message.AddPointer("event", origin);
+		if (path != NULL)
+			message.AddString("path", path);
 		message.AddString("owner", Owner()->Name());
 		fTarget.SendMessage(&message);
 	}
@@ -690,7 +693,7 @@ DeviceAddedEvent::MessageReceived(BMessage* message)
 	int32 opcode = message->GetInt32("opcode", -1);
 	if (opcode == B_ENTRY_CREATED
 		|| (opcode == B_ENTRY_MOVED && message->GetBool("added", false))) {
-		Trigger(this);
+		Trigger(this, message->GetString("path", NULL));
 	}
 }
 
@@ -738,7 +741,11 @@ VolumeMountedEvent::ToString() const
 void
 VolumeMountedEvent::VolumeMounted(dev_t device)
 {
-	Trigger(this);
+	BDirectory root;
+	BPath path;
+	if (BVolume(device).GetRootDirectory(&root) == B_OK)
+		path.SetTo(&root, NULL);
+	Trigger(this, path.Path());
 }
 
 
