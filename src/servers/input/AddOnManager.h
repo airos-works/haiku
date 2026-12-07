@@ -51,6 +51,7 @@ private:
 
 			status_t			_RegisterAddOn(BEntry& entry);
 			bool				_WantsAddOn(const char* name) const;
+			void				_DeferUnusedDevice(const char* name);
 			void				_LoadDeferredAddOns();
 			status_t			_UnregisterAddOn(BEntry& entry);
 

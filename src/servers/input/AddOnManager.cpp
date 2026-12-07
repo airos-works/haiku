@@ -38,6 +38,9 @@
 #include "MethodReplicant.h"
 
 
+static const char* const kWacomDevicePath = "/dev/input/wacom/usb";
+
+
 #undef TRACE
 //#define TRACE_ADD_ON_MONITOR
 #ifdef TRACE_ADD_ON_MONITOR
@@ -207,12 +210,20 @@ AddOnManager::MessageReceived(BMessage* message)
 			_LoadDeferredAddOns();
 			return;
 		case B_PATH_MONITOR:
-			if (message->GetInt32("opcode", -1) == B_ENTRY_CREATED
-				|| message->GetInt32("opcode", -1) == B_ENTRY_MOVED) {
-				_LoadDeferredAddOns();
-			}
+		{
 			_HandleDeviceMonitor(message);
+			int32 opcode = message->GetInt32("opcode", -1);
+			if (opcode == B_ENTRY_REMOVED || opcode == B_ENTRY_MOVED) {
+				const char* watchedPath = message->GetString("watched_path", "");
+				if (fWatchWacom && strcmp(watchedPath, kWacomDevicePath) == 0)
+					_DeferUnusedDevice("wacom");
+				else if (fWatchBonds && strcmp(watchedPath, fBondDirectory.Path()) == 0)
+					_DeferUnusedDevice("bluetooth_le_mouse");
+			}
+			if (opcode == B_ENTRY_CREATED || opcode == B_ENTRY_MOVED)
+				_LoadDeferredAddOns();
 			return;
+		}
 
 		default:
 			AddOnMonitor::MessageReceived(message);
@@ -297,7 +308,13 @@ AddOnManager::_RegisterAddOns()
 	BAutolock locker(this);
 
 	const uint32 flags = B_WATCH_RECURSIVELY | B_WATCH_FILES_ONLY;
-	fWatchWacom = BPathMonitor::StartWatching("/dev/input/wacom/usb", flags, this) == B_OK;
+	// The manager and the Wacom add-on share this watch. Keep our reference
+	// across add-on unloads so a subsequent attachment wakes it again.
+	if (fDevicePaths.AddPath(kWacomDevicePath) == B_OK) {
+		fWatchWacom = BPathMonitor::StartWatching(kWacomDevicePath, flags, this) == B_OK;
+		if (!fWatchWacom)
+			fDevicePaths.RemovePath(kWacomDevicePath);
+	}
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &fBondDirectory) == B_OK
 		&& fBondDirectory.Append("Bluetooth_LE_Bonds") == B_OK) {
 		fWatchBonds = BPathMonitor::StartWatching(fBondDirectory.Path(), flags, this) == B_OK;
@@ -334,6 +351,8 @@ AddOnManager::_UnregisterAddOns()
 	}
 
 	BPathMonitor::StopWatching(this);
+	if (fWatchWacom)
+		fDevicePaths.RemovePath(kWacomDevicePath);
 	if (fWatchShell)
 		be_roster->StopWatching(this);
 }
@@ -352,7 +371,7 @@ AddOnManager::_WantsAddOn(const char* name) const
 		return fHasTouchpad;
 
 	if (strcmp(name, "wacom") == 0)
-		return !fWatchWacom || BDirectory("/dev/input/wacom/usb").CountEntries() > 0;
+		return !fWatchWacom || BDirectory(kWacomDevicePath).CountEntries() > 0;
 
 	if (strcmp(name, "bluetooth_le_mouse") == 0 && fWatchBonds) {
 		BDirectory directory(fBondDirectory.Path());
@@ -364,6 +383,25 @@ AddOnManager::_WantsAddOn(const char* name) const
 		return false;
 	}
 	return true;
+}
+
+
+void
+AddOnManager::_DeferUnusedDevice(const char* name)
+{
+	if (_WantsAddOn(name))
+		return;
+
+	for (int32 i = 0; i < fDeviceList.CountItems(); i++) {
+		device_info* info = fDeviceList.ItemAt(i);
+		if (strcmp(info->ref.name, name) == 0) {
+			entry_ref ref = info->ref;
+			BEntry entry(&ref);
+			if (_UnregisterAddOn(entry) == B_OK)
+				fDeferredAddOns.push_back(ref);
+			return;
+		}
+	}
 }
 
 
