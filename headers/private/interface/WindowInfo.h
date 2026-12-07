@@ -72,6 +72,10 @@ status_t get_application_order(int32 workspace, team_id** _apps, int32* _count);
 // it is hidden or minimized or already being captured.
 status_t read_window_bitmap(int32 serverToken, BBitmap* bitmap,
 	bigtime_t timeout, bool* _drawn);
+// Draw only the selected visible window into the bitmap, even when it is
+// unobscured. B_NOT_SUPPORTED if the window cannot draw offscreen.
+status_t read_window_content_bitmap(int32 serverToken, BBitmap* bitmap,
+	bigtime_t timeout);
 // The switcher can request an offscreen redraw of a minimized window.
 status_t read_window_thumbnail(int32 serverToken, BBitmap* bitmap,
 	bigtime_t timeout, bool* _drawn);

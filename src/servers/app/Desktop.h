@@ -283,7 +283,7 @@ public:
 			void				ClearWindowCaptures(team_id team);
 			status_t			ReadWindowBitmap(int32 windowToken,
 									ServerBitmap* bitmap, bigtime_t timeout,
-									bool& drawn, bool thumbnail);
+									bool& drawn, bool thumbnail, bool offscreenOnly);
 
 			void				WriteWindowList(team_id team,
 									BPrivate::LinkSender& sender);

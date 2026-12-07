@@ -1,0 +1,11 @@
+SubDir HAIKU_TOP src tests servers app window_content_capture ;
+
+AddSubDirSupportedPlatforms libbe_test ;
+UsePrivateHeaders interface ;
+
+SimpleTest window_content_capture_test : WindowContentCapture.cpp : be ;
+
+if $(TARGET_PLATFORM) = libbe_test {
+	HaikuInstall install-test-apps : $(HAIKU_APP_TEST_DIR)
+		: window_content_capture_test : tests!apps ;
+}

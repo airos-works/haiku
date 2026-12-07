@@ -1822,6 +1822,21 @@ read_window_bitmap(int32 serverToken, BBitmap* bitmap, bigtime_t timeout,
 
 
 status_t
+read_window_content_bitmap(int32 serverToken, BBitmap* bitmap, bigtime_t timeout)
+{
+	BPrivateScreen* screen = BPrivateScreen::Get(B_MAIN_SCREEN_ID.id);
+	if (screen == NULL)
+		return B_ERROR;
+	bool drawn = false;
+	status_t status = screen->ReadWindowBitmap(serverToken, bitmap, timeout,
+		&drawn, false, true);
+	BPrivateScreen::Put(screen);
+	// Older servers can reply B_OK without populating the bitmap.
+	return status == B_OK && !drawn ? B_NOT_SUPPORTED : status;
+}
+
+
+status_t
 read_window_thumbnail(int32 serverToken, BBitmap* bitmap, bigtime_t timeout,
 	bool* _drawn)
 {

@@ -2720,7 +2720,7 @@ Desktop::WindowAction(int32 windowToken, int32 action, team_id requester)
 */
 status_t
 Desktop::ReadWindowBitmap(int32 windowToken, ServerBitmap* bitmap,
-	bigtime_t timeout, bool& drawn, bool thumbnail)
+	bigtime_t timeout, bool& drawn, bool thumbnail, bool offscreenOnly)
 {
 	drawn = false;
 	if (bitmap == NULL)
@@ -2736,15 +2736,19 @@ Desktop::ReadWindowBitmap(int32 windowToken, ServerBitmap* bitmap,
 		UnlockAllWindows();
 		return B_BAD_VALUE;
 	}
-	bool minimized = thumbnail && window->CanCaptureMinimized();
+	bool minimized = !offscreenOnly && thumbnail && window->CanCaptureMinimized();
 	if (!window->IsVisible() && !minimized) {
 		UnlockAllWindows();
 		return B_BUSY;
 	}
+	if (offscreenOnly && serverWindow->HasDirectFrameBufferAccess()) {
+		UnlockAllWindows();
+		return B_NOT_SUPPORTED;
+	}
 	BRegion covered;
 	window->GetContentRegion(&covered);
 	covered.Exclude(&window->VisibleContentRegion());
-	if ((!minimized && covered.CountRects() == 0)
+	if ((!offscreenOnly && !minimized && covered.CountRects() == 0)
 		|| serverWindow->HasDirectFrameBufferAccess()) {
 		// Direct clients cannot redraw offscreen. A crop of the display
 		// would put a different window's pixels on the card.
