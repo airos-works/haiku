@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src servers tablet ;
 
-UsePrivateHeaders app drivers interface shared ;
+UsePrivateHeaders app drivers input interface shared ;
 SubDirHdrs $(HAIKU_TOP) src apps mobileshell ;
 
 Application tablet_server :

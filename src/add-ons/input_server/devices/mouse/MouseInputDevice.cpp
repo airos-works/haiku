@@ -21,6 +21,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <Application.h>
 #include <Autolock.h>
 #include <Debug.h>
 #include <Directory.h>
@@ -32,6 +33,7 @@
 #include <String.h>
 #include <View.h>
 
+#include <InputServerTypes.h>
 #include <kb_mouse_settings.h>
 #include <keyboard_mouse_driver.h>
 #include <touchpad_settings.h>
@@ -341,6 +343,7 @@ MouseDevice::_ControlThread()
 	if (ioctl(fDevice, MS_IS_TOUCHPAD, &touchpadSpecs, sizeof(touchpadSpecs)) == B_OK) {
 		TRACE("is touchpad %s\n", fPath.String());
 		fIsTouchpad = true;
+		be_app->PostMessage(IS_TOUCHPAD_DETECTED);
 
 		touchpad_settings settings;
 		settings = kDefaultTouchpadSettings;

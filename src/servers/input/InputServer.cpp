@@ -590,6 +590,8 @@ InputServer::MessageReceived(BMessage* message)
 		}
 
 		// device looper related
+		case IS_ENABLE_TABLET_TOUCH:
+		case IS_TOUCHPAD_DETECTED:
 		case IS_FIND_DEVICES:
 		case IS_WATCH_DEVICES:
 		case IS_IS_DEVICE_RUNNING:

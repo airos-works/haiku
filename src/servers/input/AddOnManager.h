@@ -22,6 +22,8 @@
 #include <AddOnMonitorHandler.h>
 
 #include <set>
+#include <vector>
+#include <Path.h>
 
 #include "PathList.h"
 
@@ -48,6 +50,8 @@ private:
 			void				_UnregisterAddOns();
 
 			status_t			_RegisterAddOn(BEntry& entry);
+			bool				_WantsAddOn(const char* name) const;
+			void				_LoadDeferredAddOns();
 			status_t			_UnregisterAddOn(BEntry& entry);
 
 			bool				_IsDevice(const char* path) const;
@@ -127,6 +131,13 @@ private:
 			PathList			fDevicePaths;
 
 			MonitorHandler*		fHandler;
+			std::vector<entry_ref> fDeferredAddOns;
+			BPath				fBondDirectory;
+			bool				fWatchBonds;
+			bool				fWatchWacom;
+			bool				fWatchShell;
+			bool				fHasTouchpad;
+			bool				fTabletTouch;
 			std::set<BMessenger> fWatcherMessengerList;
 
 			bool				fSafeMode;

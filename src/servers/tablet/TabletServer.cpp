@@ -52,6 +52,8 @@
 #include <accelerometer.h>
 #include <InterfacePrivate.h>
 #include <TabletModeSettings.h>
+#include <InputServerTypes.h>
+#include <input_globals.h>
 
 #include "Protocol.h"
 
@@ -544,6 +546,12 @@ TabletServer::_SetDesktopTouch(bool on)
 		return;
 
 	port_id port = find_port(MOBILE_TOUCH_PORT);
+	if (on && port < 0) {
+		BMessage enable(IS_ENABLE_TABLET_TOUCH);
+		BMessage reply;
+		if (_control_input_server_(&enable, &reply) == B_OK)
+			port = find_port(MOBILE_TOUCH_PORT);
+	}
 	if (port < 0)
 		return;
 

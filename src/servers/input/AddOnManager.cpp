@@ -15,6 +15,7 @@
 
 #include "AddOnManager.h"
 
+#include <algorithm>
 #include <stdio.h>
 #include <string.h>
 #include <syslog.h>
@@ -23,12 +24,14 @@
 #include <Deskbar.h>
 #include <Directory.h>
 #include <Entry.h>
+#include <FindDirectory.h>
 #include <image.h>
 #include <Path.h>
 #include <Roster.h>
 #include <String.h>
 
 #include <PathMonitor.h>
+#include <TabletModeSettings.h>
 
 #include "InputServer.h"
 #include "InputServerTypes.h"
@@ -63,7 +66,10 @@ public:
 			entryInfo->name, &ref);
 		BEntry entry(&ref, false);
 
-		fManager->_RegisterAddOn(entry);
+		if (fManager->_WantsAddOn(ref.name))
+			fManager->_RegisterAddOn(entry);
+		else
+			fManager->fDeferredAddOns.push_back(ref);
 	}
 
 	virtual void AddOnDisabled(const add_on_entry_info* entryInfo)
@@ -74,7 +80,12 @@ public:
 			entryInfo->name, &ref);
 		BEntry entry(&ref, false);
 
-		fManager->_UnregisterAddOn(entry);
+		auto& deferred = fManager->fDeferredAddOns;
+		auto found = std::find(deferred.begin(), deferred.end(), ref);
+		if (found != deferred.end())
+			deferred.erase(found);
+		else
+			fManager->_UnregisterAddOn(entry);
 	}
 
 private:
@@ -125,7 +136,12 @@ instantiate_add_on(image_id image, const char* path, const char* type)
 AddOnManager::AddOnManager()
 	:
 	AddOnMonitor(),
-	fHandler(new(std::nothrow) MonitorHandler(this))
+	fHandler(new(std::nothrow) MonitorHandler(this)),
+	fWatchBonds(false),
+	fWatchWacom(false),
+	fWatchShell(false),
+	fHasTouchpad(false),
+	fTabletTouch(false)
 {
 	openlog("input_server", LOG_PERROR, LOG_USER);
 	SetHandler(fHandler);
@@ -177,7 +193,24 @@ AddOnManager::MessageReceived(BMessage* message)
 			status = _HandleMethodReplicant(message, &reply);
 			break;
 
+		case B_SOME_APP_LAUNCHED:
+			if (strcmp(message->GetString("be:signature", ""), MOBILE_SHELL_SIGNATURE) == 0)
+				_LoadDeferredAddOns();
+			return;
+		case IS_ENABLE_TABLET_TOUCH:
+			fTabletTouch = true;
+			_LoadDeferredAddOns();
+			status = B_OK;
+			break;
+		case IS_TOUCHPAD_DETECTED:
+			fHasTouchpad = true;
+			_LoadDeferredAddOns();
+			return;
 		case B_PATH_MONITOR:
+			if (message->GetInt32("opcode", -1) == B_ENTRY_CREATED
+				|| message->GetInt32("opcode", -1) == B_ENTRY_MOVED) {
+				_LoadDeferredAddOns();
+			}
 			_HandleDeviceMonitor(message);
 			return;
 
@@ -263,6 +296,14 @@ AddOnManager::_RegisterAddOns()
 	CALLED();
 	BAutolock locker(this);
 
+	const uint32 flags = B_WATCH_RECURSIVELY | B_WATCH_FILES_ONLY;
+	fWatchWacom = BPathMonitor::StartWatching("/dev/input/wacom/usb", flags, this) == B_OK;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &fBondDirectory) == B_OK
+		&& fBondDirectory.Append("Bluetooth_LE_Bonds") == B_OK) {
+		fWatchBonds = BPathMonitor::StartWatching(fBondDirectory.Path(), flags, this) == B_OK;
+	}
+	fWatchShell = be_roster->StartWatching(this, B_REQUEST_LAUNCHED) == B_OK;
+
 	fHandler->AddAddOnDirectories("input_server/devices");
 	fHandler->AddAddOnDirectories("input_server/filters");
 	fHandler->AddAddOnDirectories("input_server/methods");
@@ -290,6 +331,54 @@ AddOnManager::_UnregisterAddOns()
 
 	while (method_info* info = fMethodList.RemoveItemAt(0)) {
 		delete info;
+	}
+
+	BPathMonitor::StopWatching(this);
+	if (fWatchShell)
+		be_roster->StopWatching(this);
+}
+
+
+bool
+AddOnManager::_WantsAddOn(const char* name) const
+{
+	if (fTabletTouch && strcmp(name, "mobile_touch") == 0)
+		return true;
+
+	if (strcmp(name, "mobile_keyboard") == 0 || strcmp(name, "mobile_touch") == 0)
+		return !fWatchShell || be_roster->IsRunning(MOBILE_SHELL_SIGNATURE);
+
+	if (strcmp(name, "padblocker") == 0)
+		return fHasTouchpad;
+
+	if (strcmp(name, "wacom") == 0)
+		return !fWatchWacom || BDirectory("/dev/input/wacom/usb").CountEntries() > 0;
+
+	if (strcmp(name, "bluetooth_le_mouse") == 0 && fWatchBonds) {
+		BDirectory directory(fBondDirectory.Path());
+		entry_ref ref;
+		while (directory.GetNextRef(&ref) == B_OK) {
+			if (BString(ref.name).EndsWith(".mouse"))
+				return true;
+		}
+		return false;
+	}
+	return true;
+}
+
+
+void
+AddOnManager::_LoadDeferredAddOns()
+{
+	for (auto it = fDeferredAddOns.begin(); it != fDeferredAddOns.end();) {
+		if (_WantsAddOn(it->name)) {
+			BEntry entry(&*it);
+			if (_RegisterAddOn(entry) == B_OK) {
+				it = fDeferredAddOns.erase(it);
+				continue;
+			}
+		}
+		++it;
 	}
 }
 

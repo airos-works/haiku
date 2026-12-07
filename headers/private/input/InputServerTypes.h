@@ -33,6 +33,8 @@
 #define IS_FOCUS_IM_AWARE_VIEW 			'Ifim'
 #define IS_UNFOCUS_IM_AWARE_VIEW 		'Iuim'
 
+#define IS_ENABLE_TABLET_TOUCH			'Iett'
+#define IS_TOUCHPAD_DETECTED			'Itpd'
 #define IS_FIND_DEVICES					'Ifdv'
 #define IS_WATCH_DEVICES				'Iwdv'
 #define IS_NOTIFY_DEVICE				'Intf'
