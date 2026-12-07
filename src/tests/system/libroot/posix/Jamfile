@@ -15,6 +15,7 @@ TARGET_WARNING_C++FLAGS_$(TARGET_PACKAGING_ARCH)
 
 # POSIX/libc tests
 SimpleTest abort_test : abort_test.cpp ;
+SimpleTest abort_signal_test : abort_signal_test.cpp ;
 SimpleTest SyslogTest : SyslogTest.cpp ;
 SimpleTest syslog_long_message_test : syslog_long_message_test.cpp ;
 SimpleTest time_conversion_test : time_conversion_test.cpp ;
