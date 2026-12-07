@@ -104,7 +104,7 @@ public:
 										const entry_ref* = NULL);
 
 				void				RemoveIcon(int32 target,
-										bool byIndex = false);
+										bool byIndex = false, bool removeFromSettings = true);
 				void				RemoveIcon(const char* name);
 
 				BRect				IconFrame(int32 target,
@@ -133,6 +133,7 @@ private:
 
 #ifdef DB_ADDONS
 				void				InitAddOnSupport();
+				void				_UpdateHardwareAddOns();
 				void				DeleteAddOnSupport();
 
 				DeskbarItemInfo*	DeskbarItemFor(node_ref &nodeRef);
@@ -145,7 +146,7 @@ private:
 
 				void				UnloadAddOn(node_ref*, dev_t*, bool which,
 										bool removeAll);
-				void				RemoveItem(int32 id);
+				void				RemoveItem(int32 id, bool removeFromSettings = true);
 
 				void				MoveItem(entry_ref*, ino_t toDirectory);
 #endif

@@ -37,6 +37,11 @@ All rights reserved.
 #include "StatusView.h"
 
 #include <errno.h>
+#include <net/if.h>
+#include <net/if_media.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/sockio.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -56,9 +61,11 @@ All rights reserved.
 #include <FindDirectory.h>
 #include <Locale.h>
 #include <MenuItem.h>
+#include <NetworkNotifications.h>
 #include <NodeInfo.h>
 #include <NodeMonitor.h>
 #include <Path.h>
+#include <PathMonitor.h>
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <Screen.h>
@@ -364,6 +371,10 @@ TReplicantTray::MessageReceived(BMessage* message)
 		}
 
 #ifdef DB_ADDONS
+		case B_NETWORK_MONITOR:
+		case B_PATH_MONITOR:
+			_UpdateHardwareAddOns();
+			break;
 		case B_NODE_MONITOR:
 			HandleEntryUpdate(message);
 			break;
@@ -475,11 +486,92 @@ TReplicantTray::ShowHideTime()
 #ifdef DB_ADDONS
 
 
+static bool
+has_bluetooth_device(BDirectory& directory)
+{
+	BEntry entry;
+	while (directory.GetNextEntry(&entry) == B_OK) {
+		if (!entry.IsDirectory())
+			return true;
+		BDirectory child(&entry);
+		if (has_bluetooth_device(child))
+			return true;
+	}
+	return false;
+}
+
+
+static bool
+hardware_addon(const BPath& path)
+{
+	return strcmp(path.Path(), "/boot/system/apps/WiFiStatus") == 0
+		|| strcmp(path.Path(), "/boot/system/apps/BluetoothStatus") == 0;
+}
+
+
+static bool
+hardware_present(const BPath& path)
+{
+	if (strcmp(path.Leaf(), "BluetoothStatus") == 0) {
+		BDirectory directory("/dev/bluetooth");
+		return has_bluetooth_device(directory);
+	}
+
+	int fd = socket(AF_LINK, SOCK_DGRAM, 0);
+	if (fd < 0)
+		return false;
+	bool found = false;
+	struct if_nameindex* interfaces = if_nameindex();
+	if (interfaces != NULL) {
+		for (struct if_nameindex* it = interfaces; it->if_name != NULL; it++) {
+			ifreq request = {};
+			strlcpy(request.ifr_name, it->if_name, sizeof(request.ifr_name));
+			if (ioctl(fd, SIOCGIFMEDIA, &request, sizeof(request)) == 0
+				&& IFM_TYPE(request.ifr_media) == IFM_IEEE80211) {
+				found = true;
+				break;
+			}
+		}
+		if_freenameindex(interfaces);
+	}
+	close(fd);
+	return found;
+}
+
+
+void
+TReplicantTray::_UpdateHardwareAddOns()
+{
+	BString stored;
+	for (int32 i = 0; fAddOnSettings.FindString(kReplicantPathField, i, &stored) == B_OK; i++) {
+		BEntry entry(stored.String(), true);
+		BPath path(&entry);
+		node_ref node;
+		if (path.InitCheck() != B_OK || !hardware_addon(path)
+			|| entry.GetNodeRef(&node) != B_OK)
+			continue;
+
+		DeskbarItemInfo* item = DeskbarItemFor(node);
+		if (item != NULL) {
+			if (!hardware_present(path))
+				RemoveIcon(item->id, false, false);
+		} else {
+			int32 id;
+			LoadAddOn(&entry, &id, false);
+		}
+	}
+}
+
+
 void
 TReplicantTray::InitAddOnSupport()
 {
 	// list to maintain refs to each rep added/deleted
 	fItemList = new BList();
+	BPathMonitor::StartWatching("/dev/bluetooth", B_WATCH_RECURSIVELY | B_WATCH_FILES_ONLY,
+		BMessenger(this));
+	start_watching_network(B_WATCH_NETWORK_INTERFACE_CHANGES | B_WATCH_NETWORK_LINK_CHANGES,
+		this, Window());
 	BPath path;
 
 	if (GetDeskbarSettingsDirectory(path, true) == B_OK) {
@@ -499,7 +591,7 @@ TReplicantTray::InitAddOnSupport()
 					} else
 						result = B_ENTRY_NOT_FOUND;
 
-					if (result != B_OK) {
+					if (result != B_OK && result != B_DEV_NOT_READY) {
 						fAddOnSettings.RemoveData(kReplicantPathField, i);
 						--i;
 					}
@@ -513,6 +605,8 @@ TReplicantTray::InitAddOnSupport()
 void
 TReplicantTray::DeleteAddOnSupport()
 {
+	BPathMonitor::StopWatching(BMessenger(this));
+	stop_watching_network(this, Window());
 	_SaveSettings();
 
 	for (int32 i = fItemList->CountItems() - 1; i >= 0; i--) {
@@ -651,6 +745,21 @@ TReplicantTray::LoadAddOn(BEntry* entry, int32* id, bool addToSettings)
 	if (status != B_OK)
 		return status;
 
+	if (hardware_addon(path) && !hardware_present(path)) {
+		// Keep the user's choice so a later device arrival can load the item.
+		if (addToSettings) {
+			BString stored;
+			int32 i = 0;
+			while (fAddOnSettings.FindString(kReplicantPathField, i++, &stored) == B_OK) {
+				if (stored == path.Path())
+					return B_DEV_NOT_READY;
+			}
+			fAddOnSettings.AddString(kReplicantPathField, path.Path());
+			_SaveSettings();
+		}
+		return B_DEV_NOT_READY;
+	}
+
 	// load the add-on
 	image_id image = load_add_on(path.Path());
 	if (image < B_OK)
@@ -757,14 +866,14 @@ TReplicantTray::UnloadAddOn(node_ref* nodeRef, dev_t* device, bool which,
 
 
 void
-TReplicantTray::RemoveItem(int32 id)
+TReplicantTray::RemoveItem(int32 id, bool removeFromSettings)
 {
 	DeskbarItemInfo* item = DeskbarItemFor(id);
 	if (item == NULL)
 		return;
 
 	// attribute was added via Deskbar API (AddItem(entry_ref*, int32*)
-	if (item->isAddOn) {
+	if (item->isAddOn && removeFromSettings) {
 		BPath path(&item->entryRef);
 		BString storedPath;
 		for (int32 i = 0;
@@ -776,10 +885,9 @@ TReplicantTray::RemoveItem(int32 id)
 			}
 		}
 		_SaveSettings();
-
-		BNode node(&item->entryRef);
-		watch_node(&item->nodeRef, B_STOP_WATCHING, this, Window());
 	}
+	if (item->isAddOn)
+		watch_node(&item->nodeRef, B_STOP_WATCHING, this, Window());
 
 	fItemList->RemoveItem(item);
 	delete item;
@@ -1007,7 +1115,7 @@ TReplicantTray::AddIcon(BMessage* archive, int32* id, const entry_ref* addOn)
 
 
 void
-TReplicantTray::RemoveIcon(int32 target, bool byIndex)
+TReplicantTray::RemoveIcon(int32 target, bool byIndex, bool removeFromSettings)
 {
 	if (target < 0)
 		return;
@@ -1017,7 +1125,7 @@ TReplicantTray::RemoveIcon(int32 target, bool byIndex)
 	BView* view = ViewAt(&index, &id, target, byIndex);
 	if (view != NULL && index >= 0) {
 		// remove the reference from the item list & the shelf
-		RemoveItem(id);
+		RemoveItem(id, removeFromSettings);
 		fShelf->DeleteReplicant(index);
 
 		// force a placement update,  !! need to fix BShelf

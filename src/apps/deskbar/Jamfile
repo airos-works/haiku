@@ -1,7 +1,9 @@
 SubDir HAIKU_TOP src apps deskbar ;
 
-UsePrivateHeaders app interface locale shared tracker ;
-UsePrivateHeaders private shared ;
+UsePrivateHeaders app interface locale shared storage tracker ;
+UsePrivateHeaders private net shared ;
+UsePrivateSystemHeaders ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src kits network libnetapi ] ;
 SubDirHdrs $(HAIKU_TOP) src kits tracker ;
 
 AddResources Deskbar : Deskbar.rdef icons.rdef ;
@@ -43,8 +45,9 @@ Application Deskbar :
 	WindowMenuItem.cpp
 	ResourceSet.cpp
 	Switcher.cpp
+	notifications.cpp
 	$(targetSource)
-	: be localestub tracker $(targetLib) [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	: be $(TARGET_NETWORK_LIBS) localestub tracker $(targetLib) [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
 
 DoCatalogs Deskbar :
