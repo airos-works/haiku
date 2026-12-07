@@ -4436,9 +4436,14 @@ XHCI::ConfigureEndpoint(xhci_endpoint* ep, uint8 slot, uint8 number, uint8 type,
 		// for isochronous endpoints that specifies the maximum ESIT payload.
 		// We don't fetch this yet, so just fall back to the USB2 computation
 		// method if bytesPerInterval is 0.
-		if (speed >= USB_SPEED_SUPERSPEED && bytesPerInterval != 0)
-			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD(bytesPerInterval);
-		else {
+		//
+		// The Mult of a SuperSpeed isochronous endpoint is not programmed
+		// yet, so one burst per service interval is all it gets: more bytes
+		// per interval would not match the context.
+		if (speed >= USB_SPEED_SUPERSPEED && bytesPerInterval != 0) {
+			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD(
+				min_c(bytesPerInterval, ep->max_burst_payload));
+		} else {
 			// Low and full speed endpoints too: a controller that takes
 			// the field at its word (the VL805 does) refuses every transfer
 			// of an endpoint that may move nothing per interval.
