@@ -459,8 +459,11 @@ usb_disk_operation_bulk(device_lun* lun, uint8* operation, size_t operationLengt
 
 	status_t result = usb_disk_transfer_data(device, false, &command,
 		sizeof(usb_massbulk_command_block_wrapper));
-	if (result != B_OK)
+	if (result != B_OK) {
+		// The device may have accepted the CBW even when the host timed out.
+		usb_disk_reset_recovery(device, _action);
 		return result;
+	}
 
 	if (device->status != B_OK ||
 		device->actual_length != sizeof(usb_massbulk_command_block_wrapper)) {
@@ -475,8 +478,11 @@ usb_disk_operation_bulk(device_lun* lun, uint8* operation, size_t operationLengt
 	if (data.vec_count != 0) {
 		// we have data to transfer in a data stage
 		result = usb_disk_transfer_data(device, directionIn, data);
-		if (result != B_OK)
+		if (result != B_OK) {
+			// A partially completed data phase must end before another CBW.
+			usb_disk_reset_recovery(device, _action);
 			return result;
+		}
 
 		transferedData = device->actual_length;
 		if (device->status != B_OK || transferedData != *dataLength) {
