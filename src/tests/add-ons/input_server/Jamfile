@@ -19,6 +19,18 @@ SimpleTest touchpad_scroll_test :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest pointer_precision_test :
+	pointer_precision_test.cpp
+	movement_maker.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest touchpad_buttons_test :
+	touchpad_buttons_test.cpp
+	movement_maker.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
 SimpleTest wheel_log :
 	wheel_log.cpp
 	: be

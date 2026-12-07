@@ -87,6 +87,7 @@ private:
 			HIDReportItem*		fContactCount;
 			HIDReportItem*		fButtons[kMaxButtons];
 			uint32				fButtonCount;
+			bool				fHasPadType;
 
 			uint32				fMinX;
 			uint32				fMaxX;

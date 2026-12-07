@@ -253,6 +253,10 @@ static void test_amd()
 	FakeDevice controller = {};
 	controller.hid = "AMDI0030";
 	controller.memory.push_back({base, 0x400});
+#ifdef TEST_NEW
+	// HP Pavilion 14-ec0xxx _CRS lists the IOMUX after the GPIO bank.
+	controller.memory.push_back({0xfed81200, 0x100});
+#endif
 	controller.irq = 7;
 	controller.level = true;
 	controller.low = true;

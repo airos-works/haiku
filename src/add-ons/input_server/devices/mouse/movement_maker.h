@@ -1,6 +1,7 @@
 /*
  * Copyright 2008-2011, Clemens Zeidler <haiku@clemens-zeidler.de>
  * Copyright 2022-2025, Haiku, Inc. All rights reserved.
+ * Copyright 2025, haikuos_fixes contributors.
  * Distributed under the terms of the MIT License.
  */
 #ifndef MOVEMENT_MAKER_H
@@ -36,15 +37,10 @@ protected:
 			touchpad_specs		fSpecs;
 			touchpad_settings	fSettings;
 
-			int8				fSpeed;
-			int16				fAreaWidth;
-			int16				fAreaHeight;
+			int32				fAreaWidth;
+			int32				fAreaHeight;
 
 private:
-			void				_GetRawMovement(uint32 posX, uint32 posY);
-			void				_ComputeAcceleration(int8 accel_factor);
-
-			
 			bool				fMovementMakerStarted;
 
 			// where the scroll gesture's fingers are taken to be, in the
@@ -56,12 +52,6 @@ private:
 protected:
 			uint32				fPreviousX;
 			uint32				fPreviousY;
-
-private:
-			float				fDeltaSumX;
-			float				fDeltaSumY;
-
-			int8				fSmallMovement;
 };
 
 
@@ -82,6 +72,13 @@ struct scroll_movement {
 };
 
 
+// Pointer deltas before speed/acceleration and final pixel quantization.
+struct pointer_movement {
+	float x;
+	float y;
+};
+
+
 class TouchpadMovement : public MovementMaker {
 public:
 								TouchpadMovement();
@@ -89,19 +86,20 @@ public:
 
 			status_t			EventToMovement(const touchpad_movement *event,
 									mouse_movement *movement, bigtime_t &repeatTimeout,
-									scroll_movement *scroll);
+									scroll_movement *scroll, pointer_movement *pointer);
 
 			bigtime_t			click_speed;
 private:
 			void				_UpdateButtons(mouse_movement *movement);
 			bool				_EdgeMotion(const touchpad_movement *event,
-									mouse_movement *movement, bool validStart);
+									mouse_movement *movement, bool validStart,
+									pointer_movement *pointer);
 	inline	bool				_ClickFingerButtonEmulator(touchpad_movement *event);
 	inline	void				_SoftwareButtonAreas(touchpad_movement *event);
 	inline	void				_NoTouchToMovement(const touchpad_movement *event,
 									mouse_movement *movement);
 	inline	void				_MoveToMovement(const touchpad_movement *event,
-									mouse_movement *movement);
+									mouse_movement *movement, pointer_movement *pointer);
 	inline	bool				_CheckScrollingToMovement(const touchpad_movement *event,
 									mouse_movement *movement);
 	inline	void				_CheckTapStarted(const touchpad_movement *event);
@@ -112,8 +110,8 @@ private:
 			bool				fScrollPhaseActive;
 			bool				fTapStarted;
 			bigtime_t			fTapTime;
-			int32				fTapDeltaX;
-			int32				fTapDeltaY;
+			float				fTapDeltaX;
+			float				fTapDeltaY;
 			int32				fTapClicks;
 			int32				fTapFingers;
 			bool				fTapdragStarted;
@@ -130,6 +128,8 @@ private:
 			bigtime_t			fClickLastTime;
 			int32				fClickCount;
 			uint32				fButtonsState;
+			uint32				fPhysicalButtons;
+			uint32				fMappedPhysicalButtons;
 };
 
 

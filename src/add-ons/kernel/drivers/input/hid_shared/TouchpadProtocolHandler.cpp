@@ -53,6 +53,7 @@ TouchpadProtocolHandler::TouchpadProtocolHandler(HIDReport& report,
 	fContactSlots(0),
 	fContactCount(NULL),
 	fButtonCount(0),
+	fHasPadType(false),
 	fMinX(0),
 	fMaxX(0),
 	fMinY(0),
@@ -77,7 +78,14 @@ TouchpadProtocolHandler::TouchpadProtocolHandler(HIDReport& report,
 
 	for (uint32 i = 0; i < collection.CountItems(); i++) {
 		HIDReportItem* item = collection.ItemAt(i);
-		if (item == NULL || !item->HasData() || item->Report() != &report)
+		if (item == NULL || !item->HasData())
+			continue;
+		if (item->Report()->Type() == HID_REPORT_TYPE_FEATURE
+			&& item->UsagePage() == B_HID_USAGE_PAGE_DIGITIZER
+			&& item->UsageID() == B_HID_UID_DIG_PAD_TYPE) {
+			fHasPadType = true;
+		}
+		if (item->Report() != &report)
 			continue;
 
 		if (item->UsagePage() == B_HID_USAGE_PAGE_DIGITIZER
@@ -388,7 +396,11 @@ TouchpadProtocolHandler::_ReadReport(touchpad_movement* movement,
 	if (continuation) {
 		for (uint32 i = 0; i < touching && fFrameContacts < kMaxContacts; i++)
 			fFrame[fFrameContacts++] = contacts[i];
-		fFrameButtons |= buttons;
+		// Precision touchpads advertise their button type in the capabilities
+		// report. Their frame-level buttons travel with the contact count in
+		// the first packet. Keep the legacy aggregation for other touchpads.
+		if (!fHasPadType)
+			fFrameButtons |= buttons;
 		if (fFrameExpected > fContactSlots) {
 			fFrameExpected -= fContactSlots;
 			return B_BUSY;

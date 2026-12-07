@@ -75,6 +75,12 @@ build_resume() {	# build_resume <revision or ""> <output> [-DTEST_NEW]
 			cp "$top/$hid/$file" "$src/"
 		fi
 	done
+	# Older revisions kept finger discovery in the touchpad handler itself.
+	if [ -z "$1" ]; then
+		cp "$top/$hid/hid_shared/HIDFinger.h" "$src/"
+	elif git -C "$top" cat-file -e "$1:$hid/hid_shared/HIDFinger.h" 2>/dev/null; then
+		git -C "$top" show "$1:$hid/hid_shared/HIDFinger.h" > "$src/HIDFinger.h"
+	fi
 	# the few system headers that are used as they are
 	cp "$top/headers/private/kernel/util/Vector.h" "$src/util/"
 	cp "$top"/headers/os/drivers/usb/USB_hid*.h "$src/usb/"

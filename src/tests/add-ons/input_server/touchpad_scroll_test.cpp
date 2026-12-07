@@ -60,8 +60,9 @@ run_gesture(TouchpadMovement& maker, int32 stepX, int32 stepY, int events)
 
 		mouse_movement movement;
 		scroll_movement scroll;
+		pointer_movement pointer;
 		bigtime_t timeout;
-		if (maker.EventToMovement(&event, &movement, timeout, &scroll)
+		if (maker.EventToMovement(&event, &movement, timeout, &scroll, &pointer)
 				!= B_OK) {
 			printf("EventToMovement failed\n");
 			return 1;
@@ -148,8 +149,9 @@ run_pattern(TouchpadMovement& maker, const int32* pattern, int patternLength,
 
 		mouse_movement movement;
 		scroll_movement scroll;
+		pointer_movement pointer;
 		bigtime_t timeout;
-		maker.EventToMovement(&event, &movement, timeout, &scroll);
+		maker.EventToMovement(&event, &movement, timeout, &scroll, &pointer);
 		if (scroll.phase == B_WHEEL_PHASE_CHANGED)
 			changedMessages++;
 		precise += scroll.y;

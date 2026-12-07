@@ -1,5 +1,6 @@
 /*
  * Copyright 2004-2025, Haiku.
+ * Copyright 2025, haikuos_fixes contributors.
  * Distributed under the terms of the MIT License.
  *
  * Authors:
@@ -39,6 +40,7 @@
 #include <touchpad_settings.h>
 
 #include "movement_maker.h"
+#include "pointer_math.h"
 
 
 #undef TRACE
@@ -374,6 +376,8 @@ MouseDevice::_ControlThread()
 	uint32 lastButtons = 0;
 	float historyDeltaX = 0.0;
 	float historyDeltaY = 0.0;
+	float touchpadRemainderX = 0.0;
+	float touchpadRemainderY = 0.0;
 
 	static const bigtime_t kTransferDelay = 1000000 / 125;
 		// 125 transfers per second should be more than enough
@@ -395,11 +399,17 @@ MouseDevice::_ControlThread()
 
 	while (fActive) {
 		mouse_movement movements;
+		pointer_movement pointer;
+		bool touchpadReport = false;
 		scroll_movement scroll = { 0, 0, B_WHEEL_PHASE_NONE };
 
 #if USE_REGULAR_INTERVAL
-		snooze_until(nextTransferTime, B_SYSTEM_TIMEBASE);
-		nextTransferTime += kTransferDelay;
+		// Touchpad reads already wait for a report or a gesture timeout.
+		// An extra wait can let the HID report queue fill and lose a click.
+		if (!fIsTouchpad) {
+			snooze_until(nextTransferTime, B_SYSTEM_TIMEBASE);
+			nextTransferTime += kTransferDelay;
+		}
 #endif
 
 		if (!fIsTouchpad) {
@@ -419,10 +429,16 @@ MouseDevice::_ControlThread()
 			status_t status = ioctl(fDevice, MS_READ_TOUCHPAD, &read, sizeof(read));
 			if (status < 0)
 				status = errno;
-			if (status == B_TIMED_OUT || status == B_WOULD_BLOCK || status == B_BAD_DATA) {
+			if (status == B_INTERRUPTED || status == B_BAD_DATA)
+				continue;
+			if (status == B_TIMED_OUT || status == B_WOULD_BLOCK) {
+				// Repeat only when requested by the gesture engine. Invalid
+				// or interrupted reads must never replay stale button presses.
+				if (touchpadEventTimeout == B_INFINITE_TIMEOUT)
+					continue;
 				read.event = MS_READ_TOUCHPAD;
 				read.u.touchpad = lastTouchpadMovement;
-			} else if (status != B_OK && status != B_INTERRUPTED) {
+			} else if (status != B_OK) {
 				LOG_ERROR("Mouse (touchpad) device exiting, %s\n", strerror(errno));
 				_ControlThreadCleanup();
 				// TOAST!
@@ -430,6 +446,7 @@ MouseDevice::_ControlThread()
 			}
 
 			if (read.event == MS_READ_TOUCHPAD) {
+				touchpadReport = true;
 				const touchpad_movement& event = read.u.touchpad;
 				bool touches = event.zPressure >= touchpadSpecs.minPressure
 					&& event.zPressure > 0
@@ -440,13 +457,14 @@ MouseDevice::_ControlThread()
 				touchpadButtonDown = event.buttons != 0;
 
 				status = fTouchpadMovementMaker.EventToMovement(&read.u.touchpad,
-					&movements, touchpadEventTimeout, &scroll);
+					&movements, touchpadEventTimeout, &scroll, &pointer);
 				if (status == B_OK)
 					lastTouchpadMovement = read.u.touchpad;
 			} else if (read.event == MS_READ) {
 				movements = read.u.mouse;
-				touchpadEventTimeout = -1;
-			}
+				touchpadEventTimeout = B_INFINITE_TIMEOUT;
+			} else
+				continue;
 
 			if (status != B_OK)
 				continue;
@@ -470,8 +488,15 @@ MouseDevice::_ControlThread()
 
 		uint32 remappedButtons = _RemapButtons(movements.buttons);
 		int32 deltaX, deltaY;
-		_ComputeAcceleration(movements, deltaX, deltaY, historyDeltaX,
-			historyDeltaY);
+		if (touchpadReport) {
+			ComputeTouchpadPointer(pointer.x, pointer.y, fSettings.accel.speed,
+				fSettings.accel.accel_factor, deltaX, deltaY, touchpadRemainderX,
+				touchpadRemainderY);
+		} else {
+			// Includes a pointing stick sharing the PS/2 touchpad device.
+			_ComputeAcceleration(movements, deltaX, deltaY, historyDeltaX,
+				historyDeltaY);
+		}
 
 		LOG_EVENT("%s: buttons: 0x%" B_PRIx32 ", x: %" B_PRId32 ", y: %" B_PRId32
 			", clicks:%" B_PRId32 ", wheel_x:%" B_PRId32 ", wheel_y:%" B_PRId32 "\n",
@@ -487,7 +512,8 @@ MouseDevice::_ControlThread()
 		// or a release then happens where the pointer has got to, which is
 		// also where app_server puts it (it takes that from the last move).
 
-		if (movements.xdelta != 0 || movements.ydelta != 0) {
+		if (touchpadReport ? (deltaX != 0 || deltaY != 0)
+			: (movements.xdelta != 0 || movements.ydelta != 0)) {
 			BMessage* message = _BuildMouseMessage(B_MOUSE_MOVED,
 				movements.timestamp,
 				buttons != 0 ? _RemapButtons(lastButtons) : remappedButtons,
@@ -554,7 +580,8 @@ MouseDevice::_ControlThread()
 		}
 
 #if !USE_REGULAR_INTERVAL
-		snooze(kTransferDelay);
+		if (!fIsTouchpad)
+			snooze(kTransferDelay);
 #endif
 	}
 }

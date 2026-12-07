@@ -588,6 +588,49 @@ test_sleep(bool losesPower)
 }
 
 
+// The sample descriptor has two five-byte finger slots, a two-byte scan
+// time, contact count and button. A third finger takes a second packet.
+static void
+test_hybrid_buttons(bool hasPadType)
+{
+	uint8 descriptor[sizeof(kReportDescriptor)];
+	memcpy(descriptor, kReportDescriptor, sizeof(descriptor));
+	if (!hasPadType) {
+		// Replace the capabilities report's Pad Type usage with padding.
+		for (size_t i = 0; i + 1 < sizeof(descriptor); i++) {
+			if (descriptor[i] == 0x09 && descriptor[i + 1] == 0x59)
+				descriptor[i + 1] = 0;
+		}
+	}
+	FakeTouchpad touchpad = {};
+	touchpad.descriptor = descriptor;
+	touchpad.descriptorLength = sizeof(descriptor);
+	touchpad.PowerOn();
+	HIDDevice device(kDescriptorRegister, &sI2C, &touchpad, NULL);
+	ProtocolHandler* handler = device.ProtocolHandlerAt(0);
+	if (handler == NULL) {
+		check(false, "hybrid touchpad handler");
+		return;
+	}
+	uint32 cookie = 0;
+	handler->Open(0, &cookie);
+	for (uint8 buttons = 0; buttons <= 1; buttons++) {
+		uint8 first[] = {3, 3, 0, 4, 0, 4, 7, 0, 5, 0, 5, 0, 0, 3, buttons};
+		uint8 next[] = {3, 11, 0, 6, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0,
+			(uint8)(buttons ^ 1)};
+		device._InputReport(first, sizeof(first));
+		device._InputReport(next, sizeof(next));
+		touchpad_read read = {};
+		read.timeout = 1000;
+		check(handler->Control(&cookie, MS_READ_TOUCHPAD, &read, sizeof(read))
+				== B_OK && read.u.touchpad.buttons == (hasPadType ? buttons : 1)
+				&& __builtin_popcount(read.u.touchpad.fingers) == 3,
+			"three contacts, pad type %d, first packet button %u", hasPadType, buttons);
+	}
+	handler->Close(&cookie);
+}
+
+
 /*!	Nobody has the touchpad open: a resume must not switch it. */
 static void
 test_closed()
@@ -852,6 +895,8 @@ main(int argc, char** argv)
 	test_sleep(true);
 	test_sleep(false);
 	test_closed();
+	test_hybrid_buttons(true);
+	test_hybrid_buttons(false);
 	test_palms();
 
 	printf("%d failed\n", sFailures);
