@@ -48,7 +48,7 @@ static BWindow*
 open_window(const char* title, rgb_color colour)
 {
 	BWindow* window = new BWindow(BRect(96, 96, 223, 223), title,
-		B_BORDERLESS_WINDOW, B_NOT_RESIZABLE | B_NOT_ZOOMABLE);
+		B_NO_BORDER_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL, B_NOT_RESIZABLE | B_NOT_ZOOMABLE);
 	ColourView* view = new ColourView(window->Bounds(), colour);
 	window->AddChild(view);
 	window->Show();
