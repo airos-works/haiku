@@ -13,7 +13,7 @@
 
 #include <stdio.h>
 
-#include <Beep.h>
+#include <Application.h>
 #include <Entry.h>
 #include <File.h>
 #include <FindDirectory.h>
@@ -24,7 +24,7 @@
 #include <PathFinder.h>
 #include <PathMonitor.h>
 #include <StringList.h>
-#include <WindowScreen.h>
+#include <InputServerTypes.h>
 
 #include "BitFieldTesters.h"
 #include "CommandActuators.h"
@@ -215,8 +215,11 @@ KeyCommandMap::MessageReceived(BMessage* message)
 					// us so we can process the injected event.
 					BPoint where;
 					status_t err = fLastMouseMessage.FindPoint("where", &where);
-					if (err == B_OK)
-						set_mouse_position((int32)where.x, (int32)where.y);
+					if (err == B_OK) {
+						BMessage move(IS_SET_MOUSE_POSITION);
+						move.AddPoint("where", where);
+						be_app->PostMessage(&move);
+					}
 				}
 			}
 			break;

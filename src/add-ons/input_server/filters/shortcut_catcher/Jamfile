@@ -2,7 +2,7 @@ SubDir HAIKU_TOP src add-ons input_server filters shortcut_catcher ;
 
 AddSubDirSupportedPlatforms libbe_test ;
 
-UsePrivateHeaders storage ;
+UsePrivateHeaders input storage ;
 
 local architectureObject ;
 for architectureObject in [ MultiArchSubDirSetup ] {
@@ -23,4 +23,4 @@ Addon shortcut_catcher :
 	CommandExecutor.cpp
 	KeyCommandMap.cpp
 	ShortcutsServerFilter.cpp
-	: be game input_server libshortcuts_shared.a [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
+	: be input_server libshortcuts_shared.a [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
