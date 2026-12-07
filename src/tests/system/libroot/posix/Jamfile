@@ -20,6 +20,7 @@ SimpleTest SyslogTest : SyslogTest.cpp ;
 SimpleTest syslog_long_message_test : syslog_long_message_test.cpp ;
 SimpleTest time_conversion_test : time_conversion_test.cpp ;
 SimpleTest brk_test : brk_test.c ;
+SimpleTest brk_foreign_area_test : brk_foreign_area_test.c ;
 SimpleTest calloc_test : calloc_test.c ;
 SimpleTest <test>chmod : chmod.cpp ;
 SimpleTest clearenv : clearenv.cpp ;
