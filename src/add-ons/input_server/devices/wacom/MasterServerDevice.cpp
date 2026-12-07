@@ -207,6 +207,15 @@ void
 MasterServerDevice::_AddDevice(const char* path)
 {
 	if (_LockDevices()) {
+		// A queued arrival can also have been seen by the initial scan.
+		for (int32 i = 0; i < fDevices.CountItems(); i++) {
+			PointingDevice* device = (PointingDevice*)fDevices.ItemAt(i);
+			if (strcmp(device->DevicePath(), path) == 0) {
+				_UnlockDevices();
+				return;
+			}
+		}
+
 		// get the device from the factory
 		PointingDevice* device = PointingDeviceFactory::DeviceFor(this, path);
 		// add it to our list

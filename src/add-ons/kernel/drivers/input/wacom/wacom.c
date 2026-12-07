@@ -408,33 +408,28 @@ device_open(const char *dname, uint32 flags, void** cookie)
 
 	acquire_sem(sDeviceListLock);
 	for (device = sDeviceList; device; device = device->next) {
-		if (device->number == n) {
-//			if (device->open <= 1) {
-				device->open++;
-				*cookie = device;
-				DPRINTF_ERR((ID "device_open() open: %d\n", device->open));
+		if (device->number != n)
+			continue;
 
-				if (device->notify_lock < 0) {
-					device->notify_lock = create_sem(0, "notify_lock");
-					if (device->notify_lock < 0) {
-						ret = device->notify_lock;
-						device->open--;
-						*cookie = NULL;
-						dprintf(ID "device_open() -> "
-							"create_sem() returns %" B_PRId32 "\n", ret);
-					} else {
-						ret = B_OK;
-					}
-				}
-				release_sem(sDeviceListLock);
-				return ret;
-//			} else {
-//				dprintf(ID "device_open() -> device is already open %ld\n",
-//					ret);
-//				release_sem(sDeviceListLock);
-//				return B_ERROR;
-//			}
+		// The list owns one reference. A reader uses the device's shared
+		// transfer buffer and completion semaphore exclusively.
+		if (device->open > 1) {
+			ret = B_BUSY;
+			break;
 		}
+
+		if (device->notify_lock < 0) {
+			device->notify_lock = create_sem(0, "wacom transfer");
+			if (device->notify_lock < 0) {
+				ret = device->notify_lock;
+				break;
+			}
+		}
+
+		device->open++;
+		*cookie = device;
+		ret = B_OK;
+		break;
 	}
 	release_sem(sDeviceListLock);
 	return ret;
