@@ -12,6 +12,7 @@
 #define XHCI_H
 
 
+#include <condition_variable.h>
 #include <util/DoublyLinkedList.h>
 
 #include "usb_private.h"
@@ -488,6 +489,8 @@ private:
 			// Transfers
 			mutex				fFinishedLock;
 			DoublyLinkedList<xhci_td> fFinishedList;
+			Pipe*				fProcessingPipe;
+			ConditionVariable	fCallbackDone;
 			sem_id				fFinishTransfersSem;
 			thread_id			fFinishThread;
 

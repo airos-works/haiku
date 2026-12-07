@@ -451,6 +451,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fSlotCount(0),
 		fScratchpadCount(0),
 		fContextSizeShift(0),
+		fProcessingPipe(NULL),
 		fFinishTransfersSem(-1),
 		fFinishThread(-1),
 		fEventSem(-1),
@@ -468,6 +469,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 	B_INITIALIZE_SPINLOCK(&fSpinlock);
 	mutex_init(&fIdleLock, "XHCI suspend to idle");
 	mutex_init(&fFinishedLock, "XHCI finished transfers");
+	fCallbackDone.Init(this, "XHCI callback");
 	mutex_init(&fEventLock, "XHCI event handler");
 	mutex_init(&fChunkLock, "XHCI descriptor chunks");
 
@@ -2619,6 +2621,21 @@ XHCI::CancelQueuedTransfers(Pipe* pipe, bool force)
 		td->transfer = NULL;
 	}
 
+	// Completions move from the endpoint ring to the finish queue under
+	// both locks. Claim those which have yet to be delivered to the driver.
+	DoublyLinkedList<xhci_td> completed;
+	{
+		MutexLocker locker(fFinishedLock);
+		xhci_td* next;
+		for (xhci_td* td = fFinishedList.Head(); td != NULL; td = next) {
+			next = fFinishedList.GetNext(td);
+			if (td->transfer != NULL && td->transfer->TransferPipe() == pipe) {
+				fFinishedList.Remove(td);
+				completed.Add(td);
+			}
+		}
+	}
+
 	DoublyLinkedList<xhci_td> tdList;
 	const bool deferred = fIdleSuspended;
 	if (deferred) {
@@ -2677,6 +2694,26 @@ XHCI::CancelQueuedTransfers(Pipe* pipe, bool force)
 	}
 
 	xhci_td* td;
+	while ((td = completed.RemoveHead()) != NULL) {
+		if (!force)
+			td->transfer->Finished(B_CANCELED, 0);
+		delete td->transfer;
+		FreeDescriptor(td);
+	}
+
+	// If delivery already started, its callback can still be using the
+	// driver's cookie and buffers. A callback may itself cancel this pipe.
+	if (find_thread(NULL) != fFinishThread) {
+		MutexLocker locker(fFinishedLock);
+		while (fProcessingPipe == pipe) {
+			ConditionVariableEntry entry;
+			fCallbackDone.Add(&entry);
+			locker.Unlock();
+			entry.Wait();
+			locker.Lock();
+		}
+	}
+
 	while ((td = tdList.RemoveHead()) != NULL)
 		FreeDescriptor(td);
 
@@ -4948,7 +4985,6 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 		// likely failed midway; so just accept it anyway.
 		if (offset == (td->trb_used - 1) || completionCode != COMP_SUCCESS) {
 			_UnlinkDescriptorForPipe(td, endpoint);
-			endpointLocker.Unlock();
 
 			td->trb_completion_code = completionCode;
 			td->td_transferred = transferred;
@@ -4959,6 +4995,7 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 				mutex_lock(&fFinishedLock);
 			fFinishedList.Add(td);
 			mutex_unlock(&fFinishedLock);
+			endpointLocker.Unlock();
 
 			release_sem_etc(fFinishTransfersSem, 1, B_DO_NOT_RESCHEDULE);
 			TRACE("HandleTransferComplete td %p done\n", td);
@@ -5330,6 +5367,7 @@ XHCI::FinishTransfers()
 		TRACE("finishing transfers\n");
 		while (!fFinishedList.IsEmpty()) {
 			xhci_td* td = fFinishedList.RemoveHead();
+			fProcessingPipe = td->transfer != NULL ? td->transfer->TransferPipe() : NULL;
 			mutex_unlock(&fFinishedLock);
 
 			TRACE("finishing transfer td %p\n", td);
@@ -5420,6 +5458,8 @@ XHCI::FinishTransfers()
 			}
 
 			mutex_lock(&fFinishedLock);
+			fProcessingPipe = NULL;
+			fCallbackDone.NotifyAll();
 		}
 		mutex_unlock(&fFinishedLock);
 	}
