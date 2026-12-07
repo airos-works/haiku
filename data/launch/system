@@ -49,8 +49,8 @@ service x-vnd.Haiku-midi_server {
 service x-vnd.Haiku-bluetooth_server {
 	launch /system/servers/bluetooth_server
 	no_safemode
-	legacy
-	on initial_volumes_mounted
+	on_demand
+	on device_added /dev/bluetooth
 }
 
 service x-vnd.Haiku-net_server {
@@ -129,10 +129,15 @@ service x-vnd.Haiku-fingerprint_server {
 	on_demand
 }
 
-service x-vnd.Haiku-power_daemon {
+service x-vnd.Haiku-powermanagement {
 	launch /system/servers/power_daemon
 	no_safemode
-	legacy
+	on_demand
+	on {
+		device_added /dev/power
+		device_added /dev/sensor/apple_als
+		device_added /dev/sensor/acpi_als
+	}
 }
 
 job x-vnd.Haiku-cddb_lookup {

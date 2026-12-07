@@ -7,7 +7,7 @@
 
 #include <stdlib.h>
 
-#include <Application.h>
+#include <Server.h>
 #include <ObjectList.h>
 #include <OS.h>
 
@@ -50,7 +50,7 @@ typedef PortListener<struct hci_event_header,
 						// result); the kernel waits for no one
 	> BluetoothPortListener;
 
-class BluetoothServer : public BApplication
+class BluetoothServer : public BServer
 {
 public:
 

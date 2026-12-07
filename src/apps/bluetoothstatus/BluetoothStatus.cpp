@@ -571,9 +571,10 @@ private:
 
 	void _Refresh()
 	{
-		bool running = be_roster->IsRunning(BLUETOOTH_SIGNATURE);
+		team_id team = be_roster->TeamFor(BLUETOOTH_SIGNATURE);
+		bool running = team >= 0;
 		std::vector<StatusDevice> devices;
-		_LoadDevices(devices);
+		_LoadDevices(devices, team);
 		int32 connected = 0;
 		for (size_t i = 0; i < devices.size(); i++) {
 			if (devices[i].connected)
@@ -614,7 +615,7 @@ private:
 		}
 	}
 
-	void _LoadDevices(std::vector<StatusDevice>& devices)
+	void _LoadDevices(std::vector<StatusDevice>& devices, team_id team)
 	{
 		std::map<BString, std::pair<BString, int32> > names;
 		_LoadNames(names);
@@ -662,7 +663,9 @@ private:
 		BString audioSinkName;
 		bool hasAudioSink = Bluetooth::GetAudioSink(audioSink, audioSinkName)
 			== B_OK;
-		BMessenger server(BLUETOOTH_SIGNATURE);
+		BMessenger server;
+		if (team >= 0)
+			server.SetTo(BLUETOOTH_SIGNATURE, team);
 		hci_id hid = -1;
 		{
 			BMessage request(BT_MSG_ACQUIRE_LOCAL_DEVICE);

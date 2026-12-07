@@ -8,11 +8,15 @@
 
 #include <stdio.h>
 
+#include <Application.h>
+#include <Autolock.h>
+#include <Directory.h>
 #include <Entry.h>
 #include <LaunchRoster.h>
 #include <Message.h>
 #include <ObjectList.h>
 #include <Path.h>
+#include <PathMonitor.h>
 #include <StringList.h>
 
 #include "BaseJob.h"
@@ -131,6 +135,26 @@ private:
 };
 
 
+class DeviceAddedEvent : public Event, public BHandler {
+public:
+	DeviceAddedEvent(Event* parent, const BMessage& args)
+		:
+		Event(parent),
+		BHandler("device watcher"),
+		fPath(args.GetString("args", NULL))
+	{
+	}
+
+	virtual status_t Register(EventRegistrator& registrator);
+	virtual void Unregister(EventRegistrator& registrator);
+	virtual void MessageReceived(BMessage* message);
+	virtual BString ToString() const;
+
+private:
+	BPath fPath;
+};
+
+
 class VolumeMountedEvent : public Event, public VolumeListener {
 public:
 								VolumeMountedEvent(Event* parent,
@@ -175,6 +199,8 @@ create_event(Event* parent, const char* name, const BMessenger* target,
 		return new DemandEvent(parent);
 	if (strcmp(name, "file_created") == 0)
 		return new FileCreatedEvent(parent, args);
+	if (strcmp(name, "device_added") == 0)
+		return new DeviceAddedEvent(parent, args);
 	if (strcmp(name, "volume_mounted") == 0)
 		return new VolumeMountedEvent(parent, args);
 	if (strcmp(name, "network_available") == 0)
@@ -594,6 +620,86 @@ FileCreatedEvent::FileCreated(const char* path)
 {
 	if (strcmp(fPath.Path(), path) == 0)
 		Trigger(this);
+}
+
+
+// #pragma mark -
+
+
+static bool
+contains_device(BEntry& entry)
+{
+	if (!entry.IsDirectory())
+		return entry.Exists();
+
+	BDirectory directory(&entry);
+	BEntry child;
+	while (directory.GetNextEntry(&child) == B_OK) {
+		if (contains_device(child))
+			return true;
+	}
+	return false;
+}
+
+
+status_t
+DeviceAddedEvent::Register(EventRegistrator& registrator)
+{
+	if (fPath.InitCheck() != B_OK)
+		return fPath.InitCheck();
+
+	BAutolock lock(be_app);
+	if (!lock.IsLocked())
+		return B_ERROR;
+	be_app->AddHandler(this);
+
+	status_t status = BPathMonitor::StartWatching(fPath.Path(),
+		B_WATCH_RECURSIVELY | B_WATCH_FILES_ONLY, BMessenger(this));
+	if (status != B_OK) {
+		be_app->RemoveHandler(this);
+		return status;
+	}
+
+	// Subscribe first so a device appearing during the scan is seen as well.
+	BEntry entry(fPath.Path());
+	if (contains_device(entry))
+		Trigger(this);
+	return B_OK;
+}
+
+
+void
+DeviceAddedEvent::Unregister(EventRegistrator& registrator)
+{
+	BAutolock lock(be_app);
+	if (lock.IsLocked() && Looper() == be_app) {
+		BPathMonitor::StopWatching(fPath.Path(), BMessenger(this));
+		be_app->RemoveHandler(this);
+	}
+}
+
+
+void
+DeviceAddedEvent::MessageReceived(BMessage* message)
+{
+	if (message->what != B_PATH_MONITOR) {
+		BHandler::MessageReceived(message);
+		return;
+	}
+
+	int32 opcode = message->GetInt32("opcode", -1);
+	if (opcode == B_ENTRY_CREATED
+		|| (opcode == B_ENTRY_MOVED && message->GetBool("added", false))) {
+		Trigger(this);
+	}
+}
+
+
+BString
+DeviceAddedEvent::ToString() const
+{
+	BString string("device_added ");
+	return string << fPath.Path();
 }
 
 

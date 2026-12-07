@@ -78,7 +78,7 @@ LogStartup(const char* format, ...)
 
 BluetoothServer::BluetoothServer()
 	:
-	BApplication(BLUETOOTH_SIGNATURE)
+	BServer(BLUETOOTH_SIGNATURE, true, NULL)
 {
 	LogStartup("application started");
 	fDeviceManager = new DeviceManager();
