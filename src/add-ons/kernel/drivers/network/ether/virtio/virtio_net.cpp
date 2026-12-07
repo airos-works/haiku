@@ -701,11 +701,18 @@ virtio_net_receive(void* cookie, net_buffer** _buffer)
 				break;
 			}
 
-			if (usedLength > buf->hdrEntry.size
-					&& usedLength - buf->hdrEntry.size <= buf->entry.size) {
-				buf->rxUsedLength = usedLength - buf->hdrEntry.size;
-			} else
-				buf->rxUsedLength = 0;
+			// The header has the size negotiated for the queue; a length
+			// outside the buffer is the device's mistake: give the buffer
+			// back instead of passing on an empty or overlong frame.
+			if (usedLength <= buf->hdrEntry.size
+					|| usedLength - buf->hdrEntry.size > buf->entry.size) {
+				ERROR("rx length %" B_PRIu32 " outside valid range\n",
+					usedLength);
+				virtio_net_rx_enqueue_buf(info, buf);
+				continue;
+			}
+
+			buf->rxUsedLength = usedLength - buf->hdrEntry.size;
 			info->rxFullList.Add(buf);
 		}
 		TRACE("virtio_net_read: finished waiting\n");
