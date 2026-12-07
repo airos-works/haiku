@@ -207,7 +207,7 @@ virtio_net_rx_enqueue_buf(virtio_net_driver_info* info, BufInfo* buf)
 	entries[0] = buf->hdrEntry;
 	entries[1] = buf->entry;
 
-	memset(buf->hdr, 0, sizeof(struct virtio_net_hdr));
+	memset(buf->hdr, 0, buf->hdrEntry.size);
 
 	// queue the rx buffer
 	status_t status = info->virtio->queue_request_v(info->rxQueues[0],
@@ -294,11 +294,17 @@ virtio_net_init_device(void* _info, void** _cookie)
 		(void**)&info->virtio_device);
 	sDeviceManager->put_node(parent);
 
-	info->virtio->negotiate_features(info->virtio_device,
+	status_t status = info->virtio->negotiate_features(info->virtio_device,
 		VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MAC | VIRTIO_NET_F_MTU
 			| VIRTIO_NET_F_CTRL_VQ | VIRTIO_NET_F_CTRL_RX | VIRTIO_NET_F_GUEST_CSUM
 			/* | VIRTIO_NET_F_MQ */,
 		&info->features, &get_feature_name);
+	if (status != B_OK)
+		return status;
+
+	// The v1 header includes num_buffers even without mergeable buffers.
+	size_t headerSize = (info->features & VIRTIO_FEATURE_VERSION_1) != 0
+		? sizeof(virtio_net_hdr_v1) : sizeof(virtio_net_hdr);
 
 	if ((info->features & VIRTIO_NET_F_MQ) != 0
 			&& (info->features & VIRTIO_NET_F_CTRL_VQ) != 0
@@ -320,7 +326,7 @@ virtio_net_init_device(void* _info, void** _cookie)
 	if ((info->features & VIRTIO_NET_F_CTRL_VQ) != 0)
 		queueCount++;
 	::virtio_queue virtioQueues[queueCount];
-	status_t status = info->virtio->alloc_queues(info->virtio_device, queueCount,
+	status = info->virtio->alloc_queues(info->virtio_device, queueCount,
 		virtioQueues, NULL);
 	if (status != B_OK) {
 		ERROR("queue allocation failed (%s)\n", strerror(status));
@@ -385,7 +391,7 @@ virtio_net_init_device(void* _info, void** _cookie)
 		if (status != B_OK)
 			goto err4;
 
-		status = get_memory_map(buf->hdr, sizeof(struct virtio_net_hdr),
+		status = get_memory_map(buf->hdr, headerSize,
 			&buf->hdrEntry, 1);
 		if (status != B_OK)
 			goto err4;
@@ -419,7 +425,7 @@ virtio_net_init_device(void* _info, void** _cookie)
 		if (status != B_OK)
 			goto err6;
 
-		status = get_memory_map(buf->hdr, sizeof(struct virtio_net_hdr),
+		status = get_memory_map(buf->hdr, headerSize,
 			&buf->hdrEntry, 1);
 		if (status != B_OK)
 			goto err6;
@@ -650,9 +656,10 @@ virtio_net_receive(void* cookie, net_buffer** _buffer)
 				break;
 			}
 
-			if (usedLength > sizeof(virtio_net_hdr))
-				buf->rxUsedLength = usedLength - sizeof(virtio_net_hdr);
-			else
+			if (usedLength > buf->hdrEntry.size
+					&& usedLength - buf->hdrEntry.size <= buf->entry.size) {
+				buf->rxUsedLength = usedLength - buf->hdrEntry.size;
+			} else
 				buf->rxUsedLength = 0;
 			info->rxFullList.Add(buf);
 		}
@@ -765,11 +772,10 @@ virtio_net_send(void* cookie, net_buffer* buffer)
 		mutex_unlock(&info->txLock);
 		return B_BAD_DATA;
 	}
-	memset(buf->hdr, 0, sizeof(virtio_net_hdr));
+	memset(buf->hdr, 0, buf->hdrEntry.size);
 
 	physical_entry entries[2];
 	entries[0] = buf->hdrEntry;
-	entries[0].size = sizeof(virtio_net_hdr);
 	entries[1] = buf->entry;
 	entries[1].size = size;
 
