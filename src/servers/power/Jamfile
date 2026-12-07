@@ -1,5 +1,6 @@
 SubDir HAIKU_TOP src servers power ;
 
+UsePrivateSystemHeaders ;
 UsePrivateHeaders app interface kernel shared storage ;
 
 AddResources power_daemon : power_daemon.rdef ;

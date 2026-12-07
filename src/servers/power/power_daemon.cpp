@@ -30,6 +30,14 @@
 static const uint32 kMsgPerformanceRequest = 'pwPR';
 
 
+// Each notification rebuilds just the affected monitor. In particular an
+// unrelated device must not cause a closed lid to be handled a second time.
+enum { kPowerButton, kLid, kAC, kThermalTrip, kMonitorCount };
+static const char* const kMonitorPaths[kMonitorCount] = {
+	"/dev/power/button", "/dev/power/acpi_lid/0", "/dev/power/acpi_ac/0", "/dev/power/trip"
+};
+
+
 class PowerManagementDaemon : public BServer {
 public:
 								PowerManagementDaemon();
@@ -39,6 +47,7 @@ public:
 
 private:
 			void				_EventLoop();
+			void				_WaitForEvents();
 	static	status_t			_EventLooper(void *arg);
 
 			void				_HandleSleepRequests();
@@ -52,10 +61,10 @@ private:
 				// event thread after the sleep (as the lid's sleep, so that
 				// the press of the power button that woke the machine is
 				// seen after it)
-			PowerMonitor*		fPowerMonitors[4];
-			uint32				fMonitorCount;
+			PowerMonitor*		fPowerMonitors[kMonitorCount];
+			int32				fChangedMonitors;
 
-			bool				fQuitRequested;
+			int32				fQuitRequested;
 };
 
 
@@ -76,32 +85,14 @@ PowerManagementDaemon::PowerManagementDaemon()
 	fSleepRequestSem(create_sem(0, "power daemon sleep requests")),
 	fSleepRequestLock("power daemon sleep requests"),
 	fSleepRequests(4),
-	fMonitorCount(0),
+	fPowerMonitors(),
+	fChangedMonitors((1 << kMonitorCount) - 1),
 	fQuitRequested(false)
 {
-	PowerMonitor* powerButtonMonitor = new PowerButtonMonitor(&fPolicy);
-	if (powerButtonMonitor->FDs().size() > 0)
-		fPowerMonitors[fMonitorCount++] = powerButtonMonitor;
-	else
-		delete powerButtonMonitor;
-
-	PowerMonitor* lidMonitor = new LidMonitor(&fPolicy);
-	if (lidMonitor->FDs().size() > 0)
-		fPowerMonitors[fMonitorCount++] = lidMonitor;
-	else
-		delete lidMonitor;
-
-	PowerMonitor* acMonitor = new ACMonitor(&fPolicy);
-	if (acMonitor->FDs().size() > 0)
-		fPowerMonitors[fMonitorCount++] = acMonitor;
-	else
-		delete acMonitor;
-
-	PowerMonitor* thermalMonitor = new ThermalTripMonitor;
-	if (thermalMonitor->FDs().size() > 0)
-		fPowerMonitors[fMonitorCount++] = thermalMonitor;
-	else
-		delete thermalMonitor;
+	for (uint32 i = 0; i < kMonitorCount; i++) {
+		BPrivate::BPathMonitor::StartWatching(kMonitorPaths[i],
+			B_WATCH_RECURSIVELY | B_WATCH_FILES_ONLY, BMessenger(this));
+	}
 
 	// to forget the performance requests of teams that quit
 	be_roster->StartWatching(BMessenger(this), B_REQUEST_QUIT);
@@ -127,12 +118,14 @@ PowerManagementDaemon::PowerManagementDaemon()
 
 PowerManagementDaemon::~PowerManagementDaemon()
 {
-	fQuitRequested = true;
-	delete_sem(fSleepRequestSem);
-	for (uint32 i = 0; i < fMonitorCount; i++)
-		delete fPowerMonitors[i];
+	BPrivate::BPathMonitor::StopWatching(BMessenger(this));
+	atomic_set(&fQuitRequested, 1);
+	release_sem(fSleepRequestSem);
 	status_t status;
 	wait_for_thread(fEventThread, &status);
+	delete_sem(fSleepRequestSem);
+	for (uint32 i = 0; i < kMonitorCount; i++)
+		delete fPowerMonitors[i];
 }
 
 
@@ -140,6 +133,14 @@ void
 PowerManagementDaemon::MessageReceived(BMessage* message)
 {
 	if (message->what == B_PATH_MONITOR) {
+		const char* path = message->GetString("watched_path", "");
+		for (uint32 i = 0; i < kMonitorCount; i++) {
+			if (strcmp(path, kMonitorPaths[i]) == 0) {
+				atomic_or(&fChangedMonitors, 1 << i);
+				release_sem(fSleepRequestSem);
+				return;
+			}
+		}
 		fPolicy.LoadSettings();
 		return;
 	}
@@ -207,16 +208,45 @@ PowerManagementDaemon::_HandleSleepRequests()
 void
 PowerManagementDaemon::_EventLoop()
 {
+	while (!atomic_get(&fQuitRequested)) {
+		int32 changed = atomic_get_and_set(&fChangedMonitors, 0);
+		for (uint32 i = 0; i < kMonitorCount; i++) {
+			if ((changed & (1 << i)) == 0)
+				continue;
+			delete fPowerMonitors[i];
+			switch (i) {
+				case kPowerButton:
+					fPowerMonitors[i] = new PowerButtonMonitor(&fPolicy);
+					break;
+				case kLid:
+					fPowerMonitors[i] = new LidMonitor(&fPolicy);
+					break;
+				case kAC:
+					fPowerMonitors[i] = new ACMonitor(&fPolicy);
+					break;
+				case kThermalTrip:
+					fPowerMonitors[i] = new ThermalTripMonitor;
+					break;
+			}
+		}
+		_WaitForEvents();
+	}
+}
+
+
+void
+PowerManagementDaemon::_WaitForEvents()
+{
 	std::map<int, PowerMonitor*> descriptorMap;
 
 	size_t fdCount = 0;
-	for (uint32 i = 0; i < fMonitorCount; i++)
+	for (uint32 i = 0; i < kMonitorCount; i++)
 		fdCount += fPowerMonitors[i]->FDs().size();
 
 	// (and the sleep requests' semaphore, the last one)
 	object_wait_info info[fdCount + 1];
 	uint32 index = 0;
-	for (uint32 i = 0; i < fMonitorCount; i++) {
+	for (uint32 i = 0; i < kMonitorCount; i++) {
 		const std::set<int>& fds = fPowerMonitors[i]->FDs();
 		for (std::set<int>::iterator it = fds.begin(); it != fds.end(); ++it) {
 			info[index].object = *it;
@@ -229,7 +259,7 @@ PowerManagementDaemon::_EventLoop()
 	info[fdCount].object = fSleepRequestSem;
 	info[fdCount].type = B_OBJECT_TYPE_SEMAPHORE;
 	info[fdCount].events = B_EVENT_ACQUIRE_SEMAPHORE;
-	while (!fQuitRequested) {
+	while (!atomic_get(&fQuitRequested) && atomic_get(&fChangedMonitors) == 0) {
 		bigtime_t timeout = fPolicy.PollInterval();
 		ssize_t count = timeout == B_INFINITE_TIMEOUT
 			? wait_for_objects(info, fdCount + 1)
@@ -251,7 +281,7 @@ PowerManagementDaemon::_EventLoop()
 				info[i].events = B_EVENT_READ;
 			info[fdCount].events = B_EVENT_ACQUIRE_SEMAPHORE;
 		}
-		if (fQuitRequested)
+		if (atomic_get(&fQuitRequested))
 			break;
 		fPolicy.Poll();
 	}

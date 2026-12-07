@@ -25,6 +25,7 @@
 #include <NetworkInterface.h>
 #include <NetworkRoster.h>
 #include <Path.h>
+#include <PowerCapabilities.h>
 #include <scheduler.h>
 #include <Screen.h>
 #include <Server.h>
@@ -480,16 +481,7 @@ PowerPolicy::CanSleepOnRequest()
 		if (!fSleepOnRequest)
 			return false;
 	}
-#if defined(__aarch64__)
-	arm64_suspend_info info = {};
-	if (_kern_generic_syscall(ARM64_SUSPEND_SYSCALLS, ARM64_SUSPEND_GET_INFO,
-			&info, sizeof(info)) != B_OK) {
-		return false;
-	}
-	return info.can_sleep != 0;
-#else
-	return false;
-#endif
+	return BPrivate::SystemSupportsSleepOnRequest();
 }
 
 

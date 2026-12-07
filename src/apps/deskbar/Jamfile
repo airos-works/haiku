@@ -1,7 +1,7 @@
 SubDir HAIKU_TOP src apps deskbar ;
 
 UsePrivateHeaders app interface locale shared storage tracker ;
-UsePrivateHeaders private net shared ;
+UsePrivateHeaders private kernel net shared ;
 UsePrivateSystemHeaders ;
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src kits network libnetapi ] ;
 SubDirHdrs $(HAIKU_TOP) src kits tracker ;

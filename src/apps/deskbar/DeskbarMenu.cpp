@@ -46,6 +46,7 @@ All rights reserved.
 #include <Messenger.h>
 #include <Roster.h>
 
+#include <PowerCapabilities.h>
 #include <PowerDaemon.h>
 
 #include "BarApp.h"
@@ -358,7 +359,9 @@ B_TRANSLATE_MARK_VOID("About this system")
 
 	// Where the power daemon can put the machine to sleep on request (and
 	// something can wake it up again): an Apple Silicon Mac.
-	BMessenger powerDaemon(POWER_DAEMON_SIGNATURE);
+	BMessenger powerDaemon;
+	if (BPrivate::SystemSupportsSleepOnRequest())
+		powerDaemon = BMessenger(POWER_DAEMON_SIGNATURE);
 	BMessage canSleep(BPrivate::POWER_DAEMON_CAN_SLEEP);
 	BMessage canSleepReply;
 	if (powerDaemon.IsValid()
