@@ -26,7 +26,7 @@ void
 arch_vm_install_empty_table_ttbr0(void)
 {
 	WRITE_SPECIALREG(TTBR0_EL1, sEmptyTable);
-	asm("isb");
+	arm64_isb();
 }
 
 

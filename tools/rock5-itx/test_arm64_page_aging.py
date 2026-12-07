@@ -21,7 +21,9 @@ class ARM64PageAgingTests(unittest.TestCase):
             'static bool\nis_pte_accessed(', 'bool\nflush_va_if_accessed(',
             'bool\nVMSAv8TranslationMap::FlushVAIfAccessed(',
             'bool\nVMSAv8TranslationMap::ClearAccessedAndModified(',
-            'status_t\nVMSAv8TranslationMap::UnmapPage(']
+            'status_t\nVMSAv8TranslationMap::UnmapPage(',
+            'VMSAv8TLBBatch::VMSAv8TLBBatch(', 'void\nVMSAv8TLBBatch::Add(',
+            'void\nVMSAv8TLBBatch::Complete(', 'void\nVMSAv8TLBBatch::_FlushPages(']
         bodies = '\n'.join(function(translation, signature) for signature in signatures)
         for instruction, replacement in [
             ('asm("tlbi vaae1is, %0" ::"r"(((va >> 12) & kTLBIMask)));',
@@ -30,6 +32,17 @@ class ARM64PageAgingTests(unittest.TestCase):
                 'Invalidate(false, ((va >> 12) & kTLBIMask) | (uint64_t(asid) << 48));')]:
             if bodies.count(instruction) != 1:
                 raise AssertionError('Expected production VA invalidation instruction')
+            bodies = bodies.replace(instruction, replacement)
+        for instruction, replacement in [
+            ('asm volatile("tlbi vmalle1is" ::: "memory");', 'InvalidateAll();'),
+            ('asm volatile("tlbi aside1is, %0" :: "r"(uint64_t(asid) << 48) : "memory");',
+             'InvalidateAll();'),
+            ('asm volatile("tlbi vaae1is, %0" :: "r"(page) : "memory");',
+             'Invalidate(true, page);'),
+            ('asm volatile("tlbi vae1is, %0"\n\t\t\t\t:: "r"(page | (uint64_t(asid) << 48)) : "memory");',
+             'Invalidate(false, page | (uint64_t(asid) << 48));')]:
+            if bodies.count(instruction) != 1:
+                raise AssertionError('Expected production batch invalidation instruction')
             bodies = bodies.replace(instruction, replacement)
         temporary = tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'))
         cls.addClassCleanup(temporary.cleanup)
@@ -49,6 +62,9 @@ class ARM64PageAgingTests(unittest.TestCase):
         result = subprocess.run([str(self.binary), name], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('ARM64 production page aging case passed', result.stdout)
+
+    def test_asid_assigned_during_batch(self):
+        self.run_case('batch')
 
     def test_accessed_page_survives_asid_eviction(self):
         self.run_case('evicted')

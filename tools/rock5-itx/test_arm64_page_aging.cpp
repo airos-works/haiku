@@ -8,6 +8,7 @@
 #include <string>
 
 using uint64 = uint64_t;
+using int32 = int32_t;
 using int64 = int64_t;
 using uint32 = uint32_t;
 using addr_t = uint64_t;
@@ -20,7 +21,7 @@ static constexpr uint32 PAGE_PRESENT = 1, PAGE_ACCESSED = 2, PAGE_MODIFIED = 4;
 #define ASSERT(value) assert(value)
 #include "aging_constants.inc"
 
-static int sMapLock, sAsidLock, sPinDepth;
+static int sMapLock, sInterruptDepth, sPinDepth;
 static bool sStoreBarrier, sPendingFlush;
 static bool sAccessOnExchange;
 static unsigned sInvalidations;
@@ -35,10 +36,9 @@ struct RecursiveLocker {
 	~RecursiveLocker() { if (held) assert(--depth == 0); }
 	void Detach() { held = false; }
 };
-struct InterruptsSpinLocker {
-	int& depth;
-	explicit InterruptsSpinLocker(int& value) : depth(value) { assert(++depth == 1); }
-	~InterruptsSpinLocker() { assert(--depth == 0); }
+struct InterruptsLocker {
+	InterruptsLocker() { assert(++sInterruptDepth == 1); }
+	~InterruptsLocker() { assert(--sInterruptDepth == 0); }
 };
 struct ThreadCPUPinner {
 	bool held = true;
@@ -57,10 +57,15 @@ static void DSB(const char* kind)
 		sStoreBarrier = false;
 	}
 }
+using cpu_status = int;
+static cpu_status disable_interrupts() { return sInterruptDepth++; }
+static void restore_interrupts(cpu_status state) { sInterruptDepth = state; }
+static int32 atomic_get(int32* value) { return *value; }
+static void InvalidateAll() { assert(sInterruptDepth == 1 && sStoreBarrier); sPendingFlush = true; }
 static void ISB() { assert(!sPendingFlush); }
 static void Invalidate(bool global, uint64_t operand)
 {
-	assert(sAsidLock == 1 && sStoreBarrier);
+	assert(sInterruptDepth == 1 && sStoreBarrier);
 	assert((operand & ((uint64_t(1) << 48) - 1)) == (kAddress >> 12));
 	assert((operand >> 48) == (global ? 0 : 7));
 	sPendingFlush = true;
@@ -82,6 +87,8 @@ static int64 atomic_test_and_set64(int64* p, int64 value, int64 expected)
 	__atomic_compare_exchange_n(p, &expected, value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 	return expected;
 }
+static int recursive_lock_get_recursion(const int* lock) { return *lock; }
+
 struct VMArea {};
 struct VMSAv8TranslationMap {
 	int& fLock = sMapLock;
@@ -97,6 +104,10 @@ struct VMSAv8TranslationMap {
 		assert(sMapLock == 1 && sPinDepth == 1 && size == B_PAGE_SIZE);
 		if (tablePresent) callback(&pte, address);
 	}
+	int CurrentASID() const { return fASID; }
+	void SplitLargePages(addr_t, addr_t) {} // this fixture has only base pages
+	VMSAv8TLBBatch fPendingInvalidations{fASID};
+	void Flush() { fPendingInvalidations.Complete(); }
 	bool FlushVAIfAccessed(uint64_t, addr_t);
 	bool ClearAccessedAndModified(VMArea*, addr_t, bool, bool&);
 	status_t UnmapPage(VMArea*, addr_t, bool, bool, uint32*);
@@ -184,13 +195,20 @@ int main(int argc, char** argv)
 				AccessedCase(7, false, unmap);
 				AccessedCase(0, true, unmap);
 			}
+		} else if (name == "batch") {
+			int32 asid = -1;
+			VMSAv8TLBBatch batch(asid);
+			batch.Add(kPteTypeL3Page | kAttrNG | kAttrAF, kAddress);
+			asid = 7;
+			batch.Complete();
+			assert(sInvalidations == 1 && batch.IsEmpty());
 		} else if (name == "concurrent-access") {
 			AccessedCase(7, false, true, true);
 		} else {
 			assert(name == "unaccessed");
 			UnaccessedCases();
 		}
-		assert(sMapLock == 0 && sAsidLock == 0 && sPinDepth == 0);
+		assert(sMapLock == 0 && sInterruptDepth == 0 && sPinDepth == 0);
 		puts("ARM64 production page aging case passed");
 		return 0;
 	} catch (const std::exception& error) {

@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+using int32 = int32_t;
 using uint64 = uint64_t;
 using phys_addr_t = uint64_t;
 using spinlock = int;
@@ -28,6 +29,8 @@ static std::array<std::map<std::pair<unsigned, uint64_t>, uint64_t>, kCPUs> sTLB
 static std::map<uint64_t, uint64_t> sTables;
 static std::vector<unsigned> sPendingInvalidations, sCompletedInvalidations;
 static bool sStoreBarrier;
+static const int32* sOutgoingUsers;
+static const int32* sIncomingASID;
 
 struct InterruptsSpinLocker {
 	explicit InterruptsSpinLocker(spinlock&) { assert(sLockDepth++ == 0); }
@@ -38,13 +41,28 @@ struct ThreadCPUPinner {
 	~ThreadCPUPinner() { assert(--sPinDepth == 0); }
 };
 static void* thread_get_current_thread() { return nullptr; }
-struct vm_page_reservation {};
+struct vm_page_reservation { int count; };
+static int32 atomic_get(int32* value) { return *value; }
+static void atomic_set(int32* value, int32 next) { *value = next; }
+static int32 atomic_add(int32* value, int32 change)
+{
+	int32 old = *value;
+	*value += change;
+	return old;
+}
+static int32 atomic_test_and_set(int32* value, int32 next, int32 expected)
+{
+	int32 old = *value;
+	if (old == expected)
+		*value = next;
+	return old;
+}
+struct PendingInvalidations { explicit PendingInvalidations(int32&) {} };
 static void vm_page_unreserve_pages(vm_page_reservation*) {}
 [[noreturn]] static void panic(const char* reason) { throw std::runtime_error(reason); }
 
 static void WriteTTBR(uint64_t value)
 {
-	assert(sLockDepth == 1);
 	sPendingTTBR[sCPU] = value;
 	sWritePending[sCPU] = true;
 }
@@ -52,6 +70,7 @@ static void ISB()
 {
 	assert(sPendingInvalidations.empty());
 	if (sWritePending[sCPU]) {
+		assert(sOutgoingUsers == nullptr || *sOutgoingUsers > 0);
 		sTTBR[sCPU] = sPendingTTBR[sCPU];
 		sWritePending[sCPU] = false;
 	}
@@ -64,6 +83,7 @@ static void DSB(const char* domain)
 	}
 	assert(strcmp(domain, "ish") == 0 && sStoreBarrier);
 	for (unsigned asid : sPendingInvalidations) {
+		assert(*sIncomingASID == -1);
 		for (auto& cpu : sTLB) {
 			for (auto i = cpu.begin(); i != cpu.end();) {
 				if (i->first.first == asid) i = cpu.erase(i);
@@ -99,6 +119,11 @@ struct VMSAv8TranslationMap {
 	bool fIsKernel;
 	phys_addr_t fPageTable;
 	int fPageBits, fVaBits, fMinBlockLevel, fInitialLevel, fASID, fRefcount;
+	int32 fLargePageCount;
+	vm_page_reservation fSplitReservation;
+	PendingInvalidations fPendingInvalidations;
+	int AcquireASID();
+	int CurrentASID() const;
 	static uint32_t fHwFeature;
 	static constexpr unsigned HW_COMMON_NOT_PRIVATE = 4;
 	VMSAv8TranslationMap(bool, phys_addr_t, int, int, int);
@@ -127,6 +152,8 @@ static std::array<uint64_t, 4> sInitialBits;
 static void Switch(unsigned cpu, Map* to)
 {
 	sCPU = cpu;
+	sOutgoingUsers = sCurrent[cpu] == sKernel ? nullptr : &sCurrent[cpu]->fRefcount;
+	sIncomingASID = &to->fASID;
 	Map::SwitchUserMap(sCurrent[cpu], to);
 	sCurrent[cpu] = to;
 	assert(sLockDepth == 0 && !sWritePending[cpu]);

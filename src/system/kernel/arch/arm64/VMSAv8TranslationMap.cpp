@@ -135,7 +135,8 @@ VMSAv8TranslationMap::VMSAv8TranslationMap(
 	fMinBlockLevel(minBlockLevel),
 	fASID(kernel ? 0 : -1),
 	fRefcount(0),
-	fLargePageCount(0)
+	fLargePageCount(0),
+	fPendingInvalidations(fASID)
 {
 	fSplitReservation.count = 0;
 	TRACE("+VMSAv8TranslationMap(%p, %d, 0x%" B_PRIxADDR ", %d, %d, %d)\n", this,
@@ -182,86 +183,74 @@ static const int32 kAsidStealing = INT32_MIN / 2;
 void
 VMSAv8TranslationMap::SwitchUserMap(VMSAv8TranslationMap *from, VMSAv8TranslationMap *to)
 {
-	// The common case takes no lock (#104): a map that is in use on some
-	// CPU (fRefcount > 0) keeps its ASID, since only a map with no users
-	// gives it up, and it is taken only from a count of 0 by a
-	// compare-and-swap. The global lock is left for assigning ASIDs.
-	if (!from->fIsKernel)
-		atomic_add(&from->fRefcount, -1);
-
 	if (to->fIsKernel) {
 		arch_vm_install_empty_table_ttbr0();
-		return;
+	} else {
+		ASSERT(to->fPageTable != 0);
+		uint64_t asid = to->AcquireASID();
+		uint64_t ttbr = (asid << 48) | to->fPageTable;
+		if ((fHwFeature & HW_COMMON_NOT_PRIVATE) != 0)
+			ttbr |= 1;
+		WRITE_SPECIALREG(TTBR0_EL1, ttbr);
+		arm64_isb();
 	}
 
-	ASSERT(to->fPageTable != 0);
-	uint64_t ttbr = to->fPageTable | ((fHwFeature & HW_COMMON_NOT_PRIVATE) != 0 ? 1 : 0);
+	// Only now can another CPU reuse the ASID of the outgoing table.
+	if (!from->fIsKernel)
+		atomic_add(&from->fRefcount, -1);
+}
 
-	int32 count = atomic_get(&to->fRefcount);
+
+int
+VMSAv8TranslationMap::AcquireASID()
+{
+	int32 count = atomic_get(&fRefcount);
 	while (count >= 0) {
-		int32 previous = atomic_test_and_set(&to->fRefcount, count + 1, count);
+		int32 previous = atomic_test_and_set(&fRefcount, count + 1, count);
 		if (previous == count)
 			break;
 		count = previous;
 	}
 	if (count >= 0) {
-		int asid = *(volatile int*)&to->fASID;
-		if (asid != -1) {
-			WRITE_SPECIALREG(TTBR0_EL1, ((uint64_t)asid << 48) | ttbr);
-			arm64_isb();
-			return;
-		}
+		int asid = CurrentASID();
+		if (asid >= 0)
+			return asid;
 	}
 
 	InterruptsSpinLocker locker(sAsidLock);
+	if (count < 0)
+		atomic_add(&fRefcount, 1);
 
-	if (count < 0) {
-		// its ASID was being taken away, which is done now
-		atomic_add(&to->fRefcount, 1);
-	}
+	if (fASID >= 0)
+		return fASID;
 
-	if (to->fASID != -1) {
-		WRITE_SPECIALREG(TTBR0_EL1, ((uint64_t)to->fASID << 48) | ttbr);
-		arm64_isb();
-		return;
-	}
+	size_t asid = alloc_first_free_asid();
+	if (asid == kNumAsids) {
+		for (asid = 1; asid < kNumAsids; asid++) {
+			VMSAv8TranslationMap* victim = sAsidMapping[asid];
+			if (atomic_test_and_set(&victim->fRefcount, kAsidStealing, 0) != 0)
+				continue;
 
-	size_t allocatedAsid = alloc_first_free_asid();
-	if (allocatedAsid != kNumAsids) {
-		to->fASID = allocatedAsid;
-		sAsidMapping[allocatedAsid] = to;
-
-		WRITE_SPECIALREG(TTBR0_EL1, (allocatedAsid << 48) | ttbr);
-		flush_tlb_whole_asid(allocatedAsid);
-		return;
-	}
-
-	// The reserved entry has no user translation map.
-	for (size_t i = 1; i < kNumAsids; ++i) {
-		VMSAv8TranslationMap* victim = sAsidMapping[i];
-		if (victim == to
-			|| atomic_test_and_set(&victim->fRefcount, kAsidStealing, 0) != 0) {
-			continue;
+			atomic_set(&victim->fASID, -1);
+			atomic_set(&victim->fRefcount, 0);
+			break;
 		}
-
-		victim->fASID = -1;
-		to->fASID = i;
-		sAsidMapping[i] = to;
-		atomic_set(&victim->fRefcount, 0);
-
-		WRITE_SPECIALREG(TTBR0_EL1, (i << 48) | ttbr);
-		flush_tlb_whole_asid(i);
-		return;
+		if (asid == kNumAsids)
+			panic("cannot assign ASID");
 	}
 
-	panic("cannot assign ASID");
+	// The lock-free path may install the table as soon as it sees this ASID.
+	flush_tlb_whole_asid(asid);
+	sAsidMapping[asid] = this;
+	atomic_set(&fASID, asid);
+	return asid;
 }
 
 
 uint64
 VMSAv8TranslationMap::UserTTBR0() const
 {
-	return static_cast<uint64>(fASID) << 48 | fPageTable
+	return static_cast<uint64>(CurrentASID()) << 48 | fPageTable
 		| (fHwFeature & HW_COMMON_NOT_PRIVATE ? 1 : 0);
 }
 
@@ -489,8 +478,9 @@ VMSAv8TranslationMap::FlushVAIfAccessed(uint64_t pte, addr_t va)
 //	#pragma mark - VMSAv8TLBBatch
 
 
-VMSAv8TLBBatch::VMSAv8TLBBatch()
+VMSAv8TLBBatch::VMSAv8TLBBatch(int32& asid)
 	:
+	fASID(asid),
 	fCount(0),
 	fTotal(0),
 	fAllUser(false),
@@ -503,7 +493,7 @@ VMSAv8TLBBatch::VMSAv8TLBBatch()
 	in a TLB. The new entry must have been written already.
 */
 void
-VMSAv8TLBBatch::Add(uint64_t pte, addr_t va, int asid)
+VMSAv8TLBBatch::Add(uint64_t pte, addr_t va)
 {
 	if (!is_pte_accessed(pte)
 		&& ((pte & kPteValidMask) == 0 || (pte & kAttrSWMAYBECACHED) == 0)) {
@@ -511,8 +501,6 @@ VMSAv8TLBBatch::Add(uint64_t pte, addr_t va, int asid)
 	}
 
 	bool global = (pte & kAttrNG) == 0;
-	if (!global && asid == -1)
-		return;
 
 	if (++fTotal > kMaxPages) {
 		if (global)
@@ -524,22 +512,24 @@ VMSAv8TLBBatch::Add(uint64_t pte, addr_t va, int asid)
 
 	fPages[fCount++] = (va & ~(addr_t)(B_PAGE_SIZE - 1)) | (global ? 1 : 0);
 	if (fCount == kBatchSize)
-		_FlushPages(asid);
+		_FlushPages();
 }
 
 
 /*!	Invalidates what was recorded, and waits until every CPU has done it. */
 void
-VMSAv8TLBBatch::Complete(int asid)
+VMSAv8TLBBatch::Complete()
 {
-	_FlushPages(asid);
+	_FlushPages();
 
 	if (!fAllUser && !fAllGlobal) {
 		fTotal = 0;
 		return;
 	}
 
+	InterruptsLocker locker;
 	arm64_dsb(ishst);
+	int asid = atomic_get(&fASID);
 	if (fAllGlobal)
 		asm volatile("tlbi vmalle1is" ::: "memory");
 	else if (asid != -1)
@@ -554,7 +544,7 @@ VMSAv8TLBBatch::Complete(int asid)
 
 
 void
-VMSAv8TLBBatch::_FlushPages(int asid)
+VMSAv8TLBBatch::_FlushPages()
 {
 	if (fCount == 0)
 		return;
@@ -562,7 +552,9 @@ VMSAv8TLBBatch::_FlushPages(int asid)
 	// A DSB only waits for the invalidations its own CPU issued.
 	cpu_status state = disable_interrupts();
 
-	arm64_dsb(ishst); // the entries' writes are complete
+	// A CPU could have assigned the map an ASID during the page-table walk.
+	arm64_dsb(ishst);
+	int asid = atomic_get(&fASID);
 	for (int32 i = 0; i < fCount; i++) {
 		uint64_t page = (fPages[i] >> 12) & kTLBIMask;
 		if ((fPages[i] & 1) != 0)
@@ -877,15 +869,14 @@ VMSAv8TranslationMap::Unmap(addr_t start, addr_t end)
 	if (fPageTable == 0)
 		return B_OK;
 
-	const int asid = CurrentASID();
-	VMSAv8TLBBatch batch;
+	VMSAv8TLBBatch batch(fASID);
 	ProcessRange(fPageTable, fInitialLevel, start, size, nullptr,
 		[=, &batch](uint64_t* ptePtr, uint64_t effectiveVa) {
 			ASSERT(effectiveVa <= end);
 			uint64_t oldPte = atomic_get_and_set64((int64_t*)ptePtr, 0);
-			batch.Add(oldPte, effectiveVa, asid);
+			batch.Add(oldPte, effectiveVa);
 		});
-	batch.Complete(asid);
+	batch.Complete();
 
 	return B_OK;
 }
@@ -915,7 +906,7 @@ VMSAv8TranslationMap::UnmapPage(VMArea* area, addr_t address,
 				return;
 			if (_flags != NULL) {
 				// UnmapArea(): its Unlock() invalidates them all (#236)
-				fPendingInvalidations.Add(oldPte, effectiveVa, CurrentASID());
+				fPendingInvalidations.Add(oldPte, effectiveVa);
 			} else
 				FlushVAIfAccessed(oldPte, effectiveVa);
 		});
@@ -965,13 +956,12 @@ VMSAv8TranslationMap::UnmapPages(VMArea* area, addr_t address, size_t size,
 	// unmap_pages()). While the address space is being deleted, there is
 	// nothing to invalidate, as in UnmapPage(): no CPU runs it any more, and
 	// its ASID is flushed when it is handed out again.
-	const int asid = CurrentASID();
-	VMSAv8TLBBatch batch;
+	VMSAv8TLBBatch batch(fASID);
 	ProcessRange(fPageTable, fInitialLevel, address, size, nullptr,
 		[=, &queue, &batch](uint64_t* ptePtr, uint64_t effectiveVa) {
 			uint64_t oldPte = atomic_get_and_set64((int64_t*)ptePtr, 0);
 			if (!deletingAddressSpace)
-				batch.Add(oldPte, effectiveVa, asid);
+				batch.Add(oldPte, effectiveVa);
 			if ((oldPte & kPteValidMask) == 0)
 				return;
 
@@ -984,7 +974,7 @@ VMSAv8TranslationMap::UnmapPages(VMArea* area, addr_t address, size_t size,
 				updatePageQueue, &queue);
 		});
 
-	batch.Complete(asid);
+	batch.Complete();
 
 	// TODO: As in UnmapPage() we can lose page dirty flags here. ATM it's not
 	// really critical here, as in all cases this method is used, the unmapped
@@ -1096,8 +1086,7 @@ VMSAv8TranslationMap::Protect(addr_t start, addr_t end, uint32 attributes, uint3
 
 	ThreadCPUPinner pinner(thread_get_current_thread());
 
-	const int asid = CurrentASID();
-	VMSAv8TLBBatch batch;
+	VMSAv8TLBBatch batch(fASID);
 	ProcessRange(fPageTable, fInitialLevel, start, size, nullptr,
 		[=, &batch](uint64_t* ptePtr, uint64_t effectiveVa) {
 			ASSERT(effectiveVa <= end);
@@ -1151,13 +1140,13 @@ VMSAv8TranslationMap::Protect(addr_t start, addr_t end, uint32 attributes, uint3
 					break;
 				} else {
 					if ((uint64_t)atomic_test_and_set64((int64_t*)ptePtr, newPte, oldPte) == oldPte) {
-						batch.Add(oldPte, effectiveVa, asid);
+						batch.Add(oldPte, effectiveVa);
 						break;
 					}
 				}
 			}
 		});
-	batch.Complete(asid);
+	batch.Complete();
 
 	return B_OK;
 }
@@ -1515,5 +1504,5 @@ VMSAv8TranslationMap::Flush()
 	// Everything but the UnmapPage() calls of UnmapArea() invalidates before
 	// it returns.
 	if (!fPendingInvalidations.IsEmpty())
-		fPendingInvalidations.Complete(CurrentASID());
+		fPendingInvalidations.Complete();
 }

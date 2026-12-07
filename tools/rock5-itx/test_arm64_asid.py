@@ -26,14 +26,15 @@ class ARM64ASIDTests(unittest.TestCase):
             raise AssertionError('Expected the production ASID invalidation instruction')
         management = management.replace(instruction, 'Invalidate(asid << 48);')
         empty = function(architecture, 'void\narch_vm_install_empty_table_ttbr0(')
-        if empty.count('asm("isb");') != 1:
-            raise AssertionError('Expected the empty-table publication barrier')
-        empty = empty.replace('asm("isb");', 'ISB();')
         names = ['VMSAv8TranslationMap::VMSAv8TranslationMap(',
                  'VMSAv8TranslationMap::~VMSAv8TranslationMap(',
                  'void\nVMSAv8TranslationMap::SwitchUserMap(',
                  'int\nVMSAv8TranslationMap::CalcStartLevel(']
-        bodies = '\n'.join(function(translation, name) for name in names)
+        names.extend(['int\nVMSAv8TranslationMap::AcquireASID(',
+                      'int\nVMSAv8TranslationMap::CurrentASID('])
+        stealing = next(line for line in translation.splitlines()
+                        if line.startswith('static const int32 kAsidStealing'))
+        bodies = stealing + '\n' + '\n'.join(function(translation, name) for name in names)
         temporary = tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'))
         cls.addClassCleanup(temporary.cleanup)
         root = Path(temporary.name)

@@ -50,21 +50,22 @@ static constexpr uint64_t kASIDMask = 0xFF00000000000000UL;
 */
 class VMSAv8TLBBatch {
 public:
-								VMSAv8TLBBatch();
+								explicit VMSAv8TLBBatch(int32& asid);
 
 			bool				IsEmpty() const
 									{ return fCount == 0 && !fAllUser
 										&& !fAllGlobal; }
 
-			void				Add(uint64_t pte, addr_t va, int asid);
-			void				Complete(int asid);
+			void				Add(uint64_t pte, addr_t va);
+			void				Complete();
 
 private:
-			void				_FlushPages(int asid);
+			void				_FlushPages();
 
 	static	const int32			kBatchSize = 32;
 	static	const int32			kMaxPages = 512;
 
+			int32&				fASID;
 			addr_t				fPages[kBatchSize];
 									// page address, bit 0 set for a global
 									// entry
@@ -178,6 +179,7 @@ private:
 		vm_page_reservation* reservation, UpdatePte &&updatePte);
 	bool AttemptPteBreakBeforeMake(uint64_t* ptePtr, uint64_t oldPte, addr_t va);
 	bool FlushVAIfAccessed(uint64_t pte, addr_t va);
+	int AcquireASID();
 	int CurrentASID() const;
 	uint64_t* LargePageEntry(addr_t va, vm_page_reservation* reservation);
 	uint64_t* BlockEntry(addr_t va);
