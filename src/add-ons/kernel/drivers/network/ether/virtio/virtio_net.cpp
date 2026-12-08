@@ -356,6 +356,7 @@ virtio_net_init_device(void* _info, void** _cookie)
 		return status;
 	}
 
+	bool interruptsSetup = false;
 	char* rxBuffer;
 	char* txBuffer;
 
@@ -467,6 +468,7 @@ virtio_net_init_device(void* _info, void** _cookie)
 		ERROR("interrupt setup failed (%s)\n", strerror(status));
 		goto err7;
 	}
+	interruptsSetup = true;
 
 	status = info->virtio->queue_setup_interrupt(info->rxQueues[0],
 		virtio_net_rxDone, info);
@@ -495,8 +497,11 @@ virtio_net_init_device(void* _info, void** _cookie)
 	return B_OK;
 
 err7:
+	if (interruptsSetup)
+		info->virtio->free_interrupts(info->virtio_device);
 	mutex_destroy(&info->rxLock);
 	mutex_destroy(&info->txLock);
+	mutex_destroy(&info->ctrlLock);
 err6:
 	for (int i = 0; i < info->txSizes[0]; i++)
 		delete info->txBufInfos[i];
@@ -515,6 +520,7 @@ err1:
 	delete[] info->txQueues;
 	delete[] info->rxSizes;
 	delete[] info->txSizes;
+	info->virtio->free_queues(info->virtio_device);
 	return status;
 }
 
