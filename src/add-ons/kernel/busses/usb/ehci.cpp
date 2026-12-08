@@ -1494,9 +1494,11 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 		return B_NO_MEMORY;
 	}
 
-	if (directionIn)
-		memset(bufferLog, 0, dataLength);
-	else {
+	// An IN buffer is not cleared: ReadIsochronousDescriptorChain() copies
+	// only the bytes the controller reports it stored. On ARM the pool is
+	// mapped uncached, where clearing cost about 5 ms per MB (a webcam
+	// queues 92 KB transfers for 10 KB of data).
+	if (!directionIn) {
 		// The iTDs point only at this buffer: copy the caller's payload in
 		// before any of them goes live. (The vectors may be user memory,
 		// with usb_raw.)
@@ -1509,6 +1511,8 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 			TRACE_ERROR("failed to copy isochronous out data: %s\n",
 				strerror(result));
 			FreeChunk(bufferLog, bufferPhy, dataLength);
+			for (size_t i = 0; i < itdCount; i++)
+				FreeDescriptor(isoRequest[i]);
 			delete[] isoRequest;
 			return result;
 		}
