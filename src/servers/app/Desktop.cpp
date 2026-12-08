@@ -4826,8 +4826,10 @@ Desktop::_DimSheetParent(Window* sheet)
 	if (parent == NULL)
 		return;
 
-	parent->SetContentDim(256 - (uint32)roundf((256 - kSheetDim)
-		* sheet->SheetPosition()));
+	// Never quite 256 while there is a sheet: that is for
+	// _UndimSheetParent(), which has the parent draw once more.
+	parent->SetContentDim(std::min((uint32)255, 256
+		- (uint32)roundf((256 - kSheetDim) * sheet->SheetPosition())));
 }
 
 

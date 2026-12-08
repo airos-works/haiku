@@ -4749,10 +4749,13 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		&& graphicsCard->SoftwareScale() == 100;
 	// Neither is a front buffer that is only part of the picture (several
 	// GPUs): a window drawing into it would show on one of them only.
+	// Nor does a window dimmed behind its sheet draw into the frame buffer,
+	// where it would show undimmed (Window::SetContentDim()).
 	if ((((graphicsCard->SoftwareScale() != 100
 				|| graphicsCard->RenderScale() != 100)
 			&& !devicePixels)
-			|| graphicsCard->SoftwareRotation() != 0 || graphicsCard->FrontBufferIsPartial())
+			|| graphicsCard->SoftwareRotation() != 0 || graphicsCard->FrontBufferIsPartial()
+			|| fWindow->ContentDim() < 256)
 		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
 		if (!fIsDirectlyAccessing)
 			return;

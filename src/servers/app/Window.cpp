@@ -2222,21 +2222,34 @@ Window::SetContentDim(uint32 dim)
 	if (!IsVisible())
 		return;
 
+	// What a direct window draws into the frame buffer itself is never
+	// dimmed, and it would draw that over what is dimmed here. It is
+	// disconnected before its first dimming and connected again when it is
+	// as bright as ever; meanwhile it draws like any other window (see
+	// ServerWindow::HandleDirectConnection()).
+	::ServerWindow* serverWindow = ServerWindow();
+	if (dim < 256 && serverWindow->IsDirectlyAccessing())
+		serverWindow->HandleDirectConnection(B_DIRECT_STOP);
+
 	// What is on screen now was dimmed by the previous factor (or is about
 	// to be drawn anew in the update that is under way, and dimmed when it
 	// ends): it changes by the ratio.
 	BRegion region(VisibleContentRegion());
 	if (fInUpdate)
 		region.Exclude(&fCurrentUpdateSession->DirtyRegion());
-	if (region.CountRects() == 0)
-		return;
-
-	if (fDrawingEngine->LockParallelAccess()) {
+	if (region.CountRects() > 0 && fDrawingEngine->LockParallelAccess()) {
 		bool copyToFrontEnabled = fDrawingEngine->CopyToFrontEnabled();
 		fDrawingEngine->SetCopyToFrontEnabled(true);
 		fDrawingEngine->ScaleRegionColors(region, dim, previous);
 		fDrawingEngine->SetCopyToFrontEnabled(copyToFrontEnabled);
 		fDrawingEngine->UnlockParallelAccess();
+	}
+
+	if (dim == 256 && serverWindow->HasDirectFrameBufferAccess()
+		&& !serverWindow->IsDirectlyAccessing()
+		&& !serverWindow->IsQuitting()) {
+		serverWindow->HandleDirectConnection(
+			B_DIRECT_START | B_BUFFER_RESET);
 	}
 }
 

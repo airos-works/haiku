@@ -131,8 +131,11 @@ comes out from under the sheet meanwhile, as the parent's thread is busy.
     slide. The steps round, so once the sheet is out (and once it is gone)
     the parent draws once more, exactly dimmed (or not).
   - Moving and scrolling copy pixels, dimmed already.
-  - A `BDirectWindow` or a `BGLView` that presents directly into the frame
-    buffer behind a sheet is not dimmed.
+  - A `BDirectWindow` would draw undimmed into the frame buffer, over what is
+    dimmed: it is disconnected (`B_DIRECT_STOP`) from the first step of the
+    slide until its sheet is gone (`B_DIRECT_START`), and shows what it draws
+    in updates meanwhile, dimmed like the rest. One that draws nothing that
+    way keeps what app_server last had of it.
 - The title bar and border of the parent are not dimmed: the window can still
   be dragged by its tab, and its close button still sends `B_QUIT_REQUESTED`.
 
