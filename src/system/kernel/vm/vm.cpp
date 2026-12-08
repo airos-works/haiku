@@ -5972,6 +5972,11 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 			continue;
 		}
 
+		// We may unlock everything below to fault pages in. Until all pages
+		// are wired, an unlock_memory_etc() of the same range from another
+		// thread must not take this range for its own and free it.
+		range->wiringInProgress = true;
+
 		// Lock the area's cache chain and the translation map. Needed to look
 		// up pages and play with their wired count.
 		cacheChainLocker.LockAllSourceCaches();
@@ -6017,6 +6022,7 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 		map->Unlock();
 
 		if (error == B_OK) {
+			range->wiringInProgress = false;
 			cacheChainLocker.Unlock();
 		} else {
 			// An error occurred, so abort right here. If the current address
@@ -6034,6 +6040,7 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 				// (a page that could not be faulted in -- no memory left to
 				// commit for it -- used to panic with "no such range" here).
 				range->size = nextAddress - areaStart;
+				range->wiringInProgress = false;
 				cacheChainLocker.Unlock();
 			}
 
