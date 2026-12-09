@@ -442,7 +442,7 @@ get_scan_results(const char* device, wireless_network*& networks, uint32& count)
 	if (status != B_OK)
 		return status;
 
-	BObjectList<wireless_network> networksList(true);
+	BObjectList<wireless_network, true> networksList;
 
 	int32 bytesLeft = length;
 	uint8* entry = buffer;
@@ -457,7 +457,10 @@ get_scan_results(const char* device, wireless_network*& networks, uint32& count)
 
 		wireless_network* network = new wireless_network;
 		fill_wireless_network(*network, networkName, *result);
-		networksList.AddItem(network);
+		if (!networksList.AddItem(network)) {
+			delete network;
+			return B_NO_MEMORY;
+		}
 
 		entry += result->isr_len;
 		bytesLeft -= result->isr_len;
