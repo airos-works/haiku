@@ -403,15 +403,12 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 	ASSERT(ioVector->type != INTERRUPT_TYPE_EXCEPTION
 		&& ioVector->type != INTERRUPT_TYPE_SYSCALL);
 
-	if (!ioVector->no_lock_vector)
-		acquire_spinlock(&ioVector->vector_lock);
+	SpinLocker vectorLocker(ioVector->vector_lock, false, !ioVector->no_lock_vector);
 
 #if !DEBUG_INTERRUPTS
 	// The list can be empty at this place
 	if (ioVector->handler_list == NULL) {
 		dprintf("unhandled io interrupt %d\n", vector);
-		if (!ioVector->no_lock_vector)
-			release_spinlock(&ioVector->vector_lock);
 		return B_UNHANDLED_INTERRUPT;
 	}
 #endif
@@ -428,8 +425,12 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 		status = io->func(io->data);
 
 #if DEBUG_INTERRUPTS
-		if (status != B_UNHANDLED_INTERRUPT)
-			io->handled_count++;
+		if (status != B_UNHANDLED_INTERRUPT) {
+			if (vectorLocker.IsLocked())
+				io->handled_count++;
+			else
+				atomic_add64(&io->handled_count, 1);
+		}
 #endif
 		if (triggerMode == B_LEVEL_TRIGGERED && status != B_UNHANDLED_INTERRUPT)
 			break;
@@ -442,6 +443,9 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 		"interrupts enabled after calling handlers for vector %d", vector);
 
 #if DEBUG_INTERRUPTS
+	// Handlers on a no-lock vector can run concurrently. Serialize the
+	// accounting window and its reset after the handlers have returned.
+	vectorLocker.Lock();
 	ioVector->trigger_count++;
 	if (status != B_UNHANDLED_INTERRUPT || handled) {
 		ioVector->handled_count++;
@@ -481,13 +485,12 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 	}
 #endif
 
-	if (!ioVector->no_lock_vector)
-		release_spinlock(&ioVector->vector_lock);
+	vectorLocker.Unlock();
 
-	SpinLocker vectorLocker(ioVector->load_lock);
+	SpinLocker loadLocker(ioVector->load_lock);
 	bigtime_t deltaTime = system_time() - start;
 	ioVector->last_measure_active += deltaTime;
-	vectorLocker.Unlock();
+	loadLocker.Unlock();
 
 	cpu_ent* cpu = get_cpu_struct();
 	if (ioVector->type == INTERRUPT_TYPE_IRQ
