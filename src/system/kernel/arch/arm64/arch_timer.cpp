@@ -117,7 +117,8 @@ arch_init_timer(kernel_args *args)
 		sUsePhysicalTimer ? "EL2 physical" : "EL1 virtual", sTimerIRQ);
 
 	set_timer_control(TIMER_DISABLED);
-	install_io_interrupt_handler(sTimerIRQ, &arch_timer_interrupt, NULL, 0);
+	install_io_interrupt_handler(sTimerIRQ, &arch_timer_interrupt, NULL,
+		B_NO_LOCK_VECTOR);
 
 	return B_OK;
 }
