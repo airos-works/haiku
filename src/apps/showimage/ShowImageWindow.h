@@ -95,6 +95,7 @@ private:
 									// Handle save file panel message
 			bool				_ClosePrompt();
 			status_t			_LoadImage(bool forward = true);
+			void				_PreloadNeighbours();
 			bool				_PreloadImage(bool forward, entry_ref& ref);
 			void				_ToggleFullScreen();
 			void				_ApplySettings();
@@ -135,6 +136,7 @@ private:
 			BScrollBar			*fVScrollBar, *fHScrollBar;
 			ShowImageView*		fImageView;
 			ShowImageStatusView* fStatusView;
+			bool				fPreloadForward;
 			bool				fModified;
 			bool				fFullScreen;
 			bool				fShowCaption;

@@ -132,6 +132,7 @@ ShowImageWindow::ShowImageWindow(BRect frame, const entry_ref& ref,
 	fToolBar(NULL),
 	fImageView(NULL),
 	fStatusView(NULL),
+	fPreloadForward(true),
 	fModified(false),
 	fFullScreen(false),
 	fShowCaption(true),
@@ -700,6 +701,8 @@ ShowImageWindow::MessageReceived(BMessage* message)
 			// Set width and height attributes of the currently showed file.
 			// This should only be a temporary solution.
 			_SaveWidthAndHeight();
+
+			_PreloadNeighbours();
 			break;
 		}
 
@@ -1373,17 +1376,26 @@ ShowImageWindow::_LoadImage(bool forward)
 	fQuietLoadRunner
 		= new BMessageRunner(this, new BMessage(kMsgShowLoadingProgress), kQuietLoadingDelay, 1);
 
+	// The neighbours are preloaded once this image is shown, so that they
+	// do not compete with it for the disk.
+	fPreloadForward = forward;
+
+	return B_OK;
+}
+
+
+void
+ShowImageWindow::_PreloadNeighbours()
+{
 	// Preload previous/next images - two in the navigation direction, one
 	// in the opposite direction.
 
 	entry_ref nextRef = fNavigator.CurrentRef();
-	if (_PreloadImage(forward, nextRef))
-		_PreloadImage(forward, nextRef);
+	if (_PreloadImage(fPreloadForward, nextRef))
+		_PreloadImage(fPreloadForward, nextRef);
 
 	entry_ref previousRef = fNavigator.CurrentRef();
-	_PreloadImage(!forward, previousRef);
-
-	return B_OK;
+	_PreloadImage(!fPreloadForward, previousRef);
 }
 
 
