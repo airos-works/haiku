@@ -55,13 +55,6 @@ struct {
 	{0x4b7a, PCH_NONE},
 	{0x4b7b, PCH_NONE},
 
-	{0x4dc5, PCH_NONE},
-	{0x4dc6, PCH_NONE},
-	{0x4de8, PCH_NONE},
-	{0x4de9, PCH_NONE},
-	{0x4dea, PCH_NONE},
-	{0x4deb, PCH_NONE},
-
 	{0x7a4c, PCH_NONE},
 	{0x7a4d, PCH_NONE},
 	{0x7a4e, PCH_NONE},
@@ -188,6 +181,14 @@ struct {
 	{0x31b6, PCH_GEMINILAKE},
 	{0x31b8, PCH_GEMINILAKE},
 	{0x31ba, PCH_GEMINILAKE},
+
+	/* Jasper Lake uses the Broxton LPSS I2C controller. */
+	{0x4dc5, PCH_APL},
+	{0x4dc6, PCH_APL},
+	{0x4de8, PCH_APL},
+	{0x4de9, PCH_APL},
+	{0x4dea, PCH_APL},
+	{0x4deb, PCH_APL},
 
 	/* Alder Lake */
 	{0x51e8, PCH_TIGERLAKE},
