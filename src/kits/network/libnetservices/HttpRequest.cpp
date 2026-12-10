@@ -624,7 +624,10 @@ BHttpRequest::_MakeRequest()
 			bytesRead = fSocket->Read(chunk, kHttpBufferSize);
 
 			if (bytesRead < 0) {
-				readError = bytesRead;
+				// The socket blocks, so B_WOULD_BLOCK means that nothing
+				// arrived within the timeout (SetTimeout()).
+				readError = bytesRead == B_WOULD_BLOCK
+					? B_TIMED_OUT : bytesRead;
 				break;
 			} else if (bytesRead == 0) {
 				// Check if we got the expected number of bytes.
