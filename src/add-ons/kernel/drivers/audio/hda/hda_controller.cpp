@@ -264,14 +264,17 @@ static bool
 stream_handle_interrupt(hda_controller* controller, hda_stream* stream,
 	uint32 index)
 {
-	if (!stream->running)
-		return false;
-
 	uint8 status = stream->Read8(HDAC_STREAM_STATUS);
 	if (status == 0)
 		return false;
 
 	stream->Write8(HDAC_STREAM_STATUS, status);
+
+	// A status left from before the stream was stopped interrupts as soon as it
+	// is started again: it must be cleared all the same, or a level-triggered
+	// interrupt never ends.
+	if (!stream->running)
+		return false;
 
 	if ((status & STATUS_BUFFER_COMPLETED) == 0) {
 		dprintf("hda: stream buffer not completed (id: %" B_PRIu32 ", "
