@@ -406,9 +406,11 @@ IOSchedulerSimple::_Finisher()
 
 		// If the request is done, we need to perform its notifications.
 		if (request->IsFinished()) {
-			if (request->Status() == B_OK && request->RemainingBytes() > 0) {
+			if (request->Status() == B_OK && request->RemainingBytes() > 0
+				&& !request->IsPartialTransfer()) {
 				// The request has been processed OK so far, but it isn't really
-				// finished yet.
+				// finished yet. After a partial transfer it is: the rest
+				// cannot follow the gap.
 				request->SetUnfinished();
 			} else {
 				// Remove the request from the request owner.
@@ -460,7 +462,8 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 	usedBandwidth = 0;
 
 	if (fDMAResource != NULL) {
-		while (quantum >= (off_t)fBlockSize && request->RemainingBytes() > 0) {
+		while (quantum >= (off_t)fBlockSize && request->RemainingBytes() > 0
+				&& !request->IsPartialTransfer()) {
 			IOOperation* operation = fUnusedOperations.RemoveHead();
 			if (operation == NULL)
 				return false;
@@ -981,7 +984,8 @@ IOSchedulerSimple::_Scheduler()
 					operations, operationCount, quantum, bandwidth);
 				quantum -= bandwidth;
 				iterationBandwidth -= bandwidth;
-				if (request->RemainingBytes() == 0 || request->Status() <= 0) {
+				if (request->RemainingBytes() == 0 || request->Status() <= 0
+					|| request->IsPartialTransfer()) {
 					// If the request has been completed, move it to the
 					// completed list, so we don't pick it up again.
 					owner->requests.Remove(request);
