@@ -29,8 +29,10 @@ enum {
 	RFLAG_REMAPPED				= 0x8000,
 
 	RFLAG_VISITED				= 0x10000,
-	RFLAG_USE_FOR_RESOLVING		= 0x20000
+	RFLAG_USE_FOR_RESOLVING		= 0x20000,
 		// temporarily set in the symbol resolution code
+	RFLAG_RELRO_PROTECTED		= 0x40000
+		// PT_GNU_RELRO made read-only (or nothing to protect)
 };
 
 
@@ -54,6 +56,7 @@ void		put_image(image_t* image);
 status_t	map_image(int fd, char const* path, image_t* image, bool fixed);
 void		unmap_image(image_t* image);
 void		remap_images();
+bool		image_relro_contains(image_t* image, addr_t address);
 
 void		register_image(image_t* image, int fd, const char* path);
 status_t	update_image_ids();

@@ -158,6 +158,18 @@ lazy_binding_plt_got(image_t* rootImage, image_t* image)
 		return NULL;
 	}
 
+	// A jump slot the RELRO range covers is read-only by the time it would
+	// be bound (linkers put .got.plt behind the range unless the image binds
+	// now, but don't rely on it): bind such an image now.
+	const Elf64_Rela* relocations = (const Elf64_Rela*)image->pltrel;
+	size_t count = image->pltrel_len / sizeof(Elf64_Rela);
+	for (size_t i = 0; i < count; i++) {
+		if (image_relro_contains(image,
+				relocations[i].r_offset + image->regions[0].delta)) {
+			return NULL;
+		}
+	}
+
 	elf_dyn* dynamic = (elf_dyn*)image->dynamic_ptr;
 	for (int i = 0; dynamic[i].d_tag != DT_NULL; i++) {
 		if (dynamic[i].d_tag == DT_PLTGOT) {

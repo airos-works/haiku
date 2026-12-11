@@ -76,11 +76,13 @@ count_regions(const char* imagePath, char const* buff, int phnum, int phentsize)
 				// we don't use it
 				break;
 			case PT_EH_FRAME:
-			case PT_RELRO:
 				// not implemented yet, but can be ignored
 				break;
+			case PT_RELRO:
+				// handled in parse_program_headers()
+				break;
 			case PT_STACK:
-				// we don't use it
+				// we don't use it: stacks are never executable
 				break;
 			case PT_TLS:
 				// will be handled at some other place
@@ -189,11 +191,16 @@ parse_program_headers(image_t* image, char* buff, int phnum, int phentsize)
 				// we don't use it
 				break;
 			case PT_EH_FRAME:
-			case PT_RELRO:
 				// not implemented yet, but can be ignored
 				break;
+			case PT_RELRO:
+				// read-only after relocation (remap_images())
+				image->relro_start = pheader->p_vaddr;
+				image->relro_size = pheader->p_memsz;
+				break;
 			case PT_STACK:
-				// we don't use it
+				// We don't use it: thread stacks are never executable,
+				// whether or not the image asks for PF_X.
 				break;
 			case PT_TLS:
 				image->dso_tls_id

@@ -2406,7 +2406,8 @@ load_kernel_add_on(const char *path)
 				continue;
 			case PT_PHDR:
 			case PT_STACK:
-				// we don't use it
+			case PT_RELRO:
+				// we don't use it (kernel add-ons are linked without RELRO)
 				continue;
 			case PT_EH_FRAME:
 				// not implemented yet, but can be ignored
