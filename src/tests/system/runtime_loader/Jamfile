@@ -1,0 +1,13 @@
+SubDir HAIKU_TOP src tests system runtime_loader ;
+
+UsePrivateHeaders libroot system ;
+SubDirSysHdrs $(HAIKU_TOP) headers compatibility bsd ;
+
+# hardening_test: RELRO, non-executable stacks, _FORTIFY_SOURCE
+# (airos-works/summit#458). Linked with RELRO but without BIND_NOW, so that
+# it can also run bound lazily.
+ObjectC++Flags hardening_test_fortify.cpp : -O2 -D_FORTIFY_SOURCE=3 ;
+SimpleTest hardening_test : hardening_test.cpp hardening_test_fortify.cpp
+	: libbsd.so [ TargetLibstdc++ ] ;
+LINKFLAGS on hardening_test = [ on hardening_test return $(LINKFLAGS) ]
+	-Xlinker -z -Xlinker lazy ;
