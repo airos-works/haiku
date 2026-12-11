@@ -24,7 +24,14 @@ __init_stack_protector()
 		return;
 
 	int status = getentropy(&__stack_chk_guard, sizeof(__stack_chk_guard));
-	if (status != 0) {
+	if (status == 0) {
+		// As glibc does: the first byte in memory is zero, so that a string
+		// function that overflows into the canary cannot read it out or
+		// write it back.
+		((unsigned char*)&__stack_chk_guard)[0] = 0;
+		if (__stack_chk_guard == 0)
+			__stack_chk_guard = 0xff00;
+	} else {
 		unsigned char* p = (unsigned char *)&__stack_chk_guard;
 		p[0] = 0;
 		p[1] = 0;
