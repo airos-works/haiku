@@ -508,6 +508,8 @@ int				getentropy(void *buf, size_t buflen);
 extern char *optarg;
 extern int optind, opterr, optopt;
 
+#include <fortify/unistd.h>
+
 #ifdef __cplusplus
 }
 #endif

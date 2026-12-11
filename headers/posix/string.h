@@ -84,6 +84,8 @@ extern size_t	strxfrm_l(char *string1, const char *string2, size_t length, local
 /* for compatibility, pull in functions declared in strings.h */
 #include <strings.h>
 
+#include <fortify/string.h>
+
 
 #ifdef __cplusplus
 }

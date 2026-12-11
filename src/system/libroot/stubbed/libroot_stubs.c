@@ -597,6 +597,7 @@ void __ccoshl() {}
 void __cexp() {}
 void __cexpf() {}
 void __cexpl() {}
+void __chk_fail() {}
 void __clock() {}
 void __clock_beos() {}
 void __clog() {}
@@ -652,6 +653,7 @@ void __fcloseall() {}
 void __fe_dfl_env() {}
 void __fedisableexcept() {}
 void __feenableexcept() {}
+void __fgets_chk() {}
 void __find_directory() {}
 void __find_directory_alpha4() {}
 void __find_path() {}
@@ -704,6 +706,7 @@ void __get_system_info() {}
 void __get_system_time_offset() {}
 void __get_time_zone_generation() {}
 void __getc_unlocked() {}
+void __getcwd_chk() {}
 void __getdelim() {}
 void __getenv_reentrant() {}
 void __getline() {}
@@ -755,7 +758,11 @@ void __mbsnrtowcs() {}
 void __mbsrtowcs() {}
 void __mbstowcs() {}
 void __mbtowc() {}
+void __memcpy_chk() {}
+void __memmove_chk() {}
+void __mempcpy_chk() {}
 void __memrchr() {}
+void __memset_chk() {}
 void __mktime_fallback() {}
 void __mpn_add() {}
 void __mpn_add_1() {}
@@ -802,6 +809,7 @@ void __parse_one_specmb() {}
 void __parse_one_specwc() {}
 void __posix_locale_t() {}
 void __ppoll() {}
+void __pread_chk() {}
 void __printf_fp() {}
 void __printf_fphex() {}
 void __printf_size() {}
@@ -818,6 +826,9 @@ void __pthread_set_default_priority() {}
 void __pthread_sigmask() {}
 void __pthread_sigmask_beos() {}
 void __random_r() {}
+void __read_chk() {}
+void __readlink_chk() {}
+void __realpath_chk() {}
 void __recursive_lock_destroy() {}
 void __recursive_lock_get_recursion() {}
 void __recursive_lock_init() {}
@@ -881,12 +892,20 @@ void __sigsuspend_beos() {}
 void __sigwait() {}
 void __sigwait_beos() {}
 void __snprintf() {}
+void __snprintf_chk() {}
+void __sprintf_chk() {}
 void __srand48_r() {}
 void __srandom_r() {}
 void __stack_chk_fail() {}
 void __stack_chk_fail_local() {}
 void __start_watching_system() {}
 void __stop_watching_system() {}
+void __stpcpy_chk() {}
+void __stpncpy_chk() {}
+void __strcat_chk() {}
+void __strcpy_chk() {}
+void __strncat_chk() {}
+void __strncpy_chk() {}
 void __strtod_internal() {}
 void __strtof_internal() {}
 void __strtol_internal() {}
@@ -917,6 +936,8 @@ void __vfwprintf() {}
 void __vfwscanf() {}
 void __vprintf() {}
 void __vsnprintf() {}
+void __vsnprintf_chk() {}
+void __vsprintf_chk() {}
 void __vsscanf() {}
 void __vswprintf() {}
 void __vswscanf() {}
