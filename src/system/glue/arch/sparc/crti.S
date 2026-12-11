@@ -27,3 +27,6 @@
 .global _fini
 .type _fini, #function
 	// crtend.o stuff comes here
+
+/* The stack of a program linked with this object is not executable. */
+.section .note.GNU-stack, "", %progbits

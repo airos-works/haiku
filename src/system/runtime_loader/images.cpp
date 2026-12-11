@@ -430,6 +430,8 @@ map_image(int fd, char const* path, image_t* image, bool fixed)
 
 	if (image->dynamic_ptr != 0)
 		image->dynamic_ptr += image->regions[0].delta;
+	if (image->relro_size != 0)
+		image->relro_start += image->regions[0].delta;
 
 	return B_OK;
 }
@@ -443,6 +445,27 @@ unmap_image(image_t* image)
 
 		image->regions[i].id = -1;
 	}
+}
+
+
+/*!	The page aligned part of the PT_GNU_RELRO range of \a image, as glibc
+	protects it: whole pages from the page the range starts in up to the page
+	it ends in, that one excluded. The linker pads the range to end at a page
+	boundary; data that shares the range's last page stays writable.
+*/
+static bool
+get_relro_range(image_t* image, addr_t& _start, addr_t& _end)
+{
+	if (image->relro_size == 0)
+		return false;
+#ifdef __HAIKU_BEOS_COMPATIBLE
+	if (image->abi < B_HAIKU_ABI_GCC_2_HAIKU)
+		return false;
+#endif
+
+	_start = PAGE_BASE(image->relro_start);
+	_end = PAGE_BASE(image->relro_start + image->relro_size);
+	return _end > _start;
 }
 
 
@@ -478,10 +501,47 @@ remap_images()
 			}
 
 			status_t result = _kern_set_area_protection(region.id, protection);
-			if (result == B_OK)
+			if (result == B_OK) {
 				region.flags |= RFLAG_REMAPPED;
+				// (again, should this region have failed before)
+				image->flags &= ~RFLAG_RELRO_PROTECTED;
+			}
 		}
 	}
+
+	// Make the PT_GNU_RELRO range of every relocated image read-only. This
+	// comes after the area protections above: changing an area's protection
+	// drops the protections of its single pages.
+	for (image_t* image = sLoadedImages.head; image != NULL;
+			image = image->next) {
+		if ((image->flags & RFLAG_RELRO_PROTECTED) != 0)
+			continue;
+		image->flags |= RFLAG_RELRO_PROTECTED;
+
+		addr_t start, end;
+		if (!get_relro_range(image, start, end))
+			continue;
+
+		status_t result = _kern_set_memory_protection((void*)start,
+			end - start, B_READ_AREA);
+		if (result != B_OK) {
+			FATAL("%s: could not make the RELRO range %#" B_PRIxADDR
+				" - %#" B_PRIxADDR " read-only: %s\n", image->path, start,
+				end, strerror(result));
+		}
+	}
+}
+
+
+/*!	Whether \a address (a run time address) of \a image is in the part of its
+	PT_GNU_RELRO range that remap_images() makes read-only.
+*/
+bool
+image_relro_contains(image_t* image, addr_t address)
+{
+	addr_t start, end;
+	return get_relro_range(image, start, end) && address >= start
+		&& address < end;
 }
 
 

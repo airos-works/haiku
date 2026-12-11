@@ -200,6 +200,8 @@ extern char 	*tmpnam_r(char *nameBuffer);
 
 #include <stdio_post.h>
 
+#include <fortify/stdio.h>
+
 #ifdef __cplusplus
 }
 #endif

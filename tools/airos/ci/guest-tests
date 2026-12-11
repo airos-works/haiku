@@ -49,3 +49,8 @@ signal_stack_bounds_test
 # fast enough (not on an emulated processor), the server drives it and an
 # account syncs both ways (docs/airos/CLOUD-STORAGE.md)
 cloud_storage_test
+# build hardening (airos-works/summit#458): the runtime loader makes the
+# PT_GNU_RELRO pages of the program and of libroot read-only (also when the
+# program binds lazily), thread stacks are not executable and binaries are
+# marked so, and _FORTIFY_SOURCE calls that overflow a buffer abort
+hardening_test

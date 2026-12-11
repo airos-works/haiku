@@ -18,3 +18,6 @@
 	ld   ra, 8(sp)
 	addi sp, sp, 16
 	ret
+
+/* The stack of a program linked with this object is not executable. */
+.section .note.GNU-stack, "", %progbits

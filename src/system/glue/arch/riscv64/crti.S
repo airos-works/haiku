@@ -30,3 +30,6 @@ FUNCTION(_fini):
 	addi sp, sp, -16
 	sd   ra, 8(sp)
 	// crtend.o stuff comes here
+
+/* The stack of a program linked with this object is not executable. */
+.section .note.GNU-stack, "", %progbits

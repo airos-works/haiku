@@ -27,3 +27,6 @@
 	movq	%rbp, %rsp
 	pop		%rbp
 	ret
+
+/* The stack of a program linked with this object is not executable. */
+.section .note.GNU-stack, "", %progbits

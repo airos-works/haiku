@@ -26,3 +26,6 @@ FUNCTION(_init):
 .section .fini
 FUNCTION(_fini):
 	// crtbegin.o stuff comes here
+
+/* The stack of a program linked with this object is not executable. */
+.section .note.GNU-stack, "", %progbits

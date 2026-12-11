@@ -34,6 +34,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			dirent.cpp
 			errno.c
 			fcntl.cpp
+			fortify.c
 			glob.c
 			inttypes.c
 			math.c
