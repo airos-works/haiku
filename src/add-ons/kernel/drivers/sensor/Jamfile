@@ -5,3 +5,4 @@ SubInclude HAIKU_TOP src add-ons kernel drivers sensor apple_aop_als ;
 
 SubInclude HAIKU_TOP src add-ons kernel drivers sensor bosch_accel ;
 SubInclude HAIKU_TOP src add-ons kernel drivers sensor intel_ish ;
+SubInclude HAIKU_TOP src add-ons kernel drivers sensor kionix_accel ;
