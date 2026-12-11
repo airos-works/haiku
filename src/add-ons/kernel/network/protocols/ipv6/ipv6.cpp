@@ -204,10 +204,7 @@ struct ipv6_protocol : net_protocol {
 	{
 	}
 
-	~ipv6_protocol()
-	{
-		delete raw;
-	}
+	~ipv6_protocol();
 
 	RawSocket	*raw;
 	uint8		service_type;
@@ -952,7 +949,7 @@ fill_sockaddr_in6(sockaddr_in6* target, const in6_addr &address)
 status_t
 IPv6Multicast::JoinGroup(IPv6GroupInterface* state)
 {
-	MutexLocker _(sMulticastGroupsLock);
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
 
 	sockaddr_in6 groupAddr;
 	status_t status = sDatalinkModule->join_multicast(state->Interface(),
@@ -968,13 +965,35 @@ IPv6Multicast::JoinGroup(IPv6GroupInterface* state)
 status_t
 IPv6Multicast::LeaveGroup(IPv6GroupInterface* state)
 {
-	MutexLocker _(sMulticastGroupsLock);
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
 
 	sMulticastState->Remove(state);
 
 	sockaddr_in6 groupAddr;
 	return sDatalinkModule->leave_multicast(state->Interface(), sDomain,
 		fill_sockaddr_in6(&groupAddr, state->Address()));
+}
+
+
+net_interface*
+IPv6Multicast::AcquireInterface(net_interface* interface)
+{
+	net_interface* acquired = sDatalinkModule->get_interface(sDomain,
+		interface->index);
+	if (acquired != interface) {
+		// the interface is going away, or the index has been reused
+		sDatalinkModule->put_interface(acquired);
+		return NULL;
+	}
+
+	return acquired;
+}
+
+
+void
+IPv6Multicast::ReleaseInterface(net_interface* interface)
+{
+	sDatalinkModule->put_interface(interface);
 }
 
 
@@ -1019,6 +1038,8 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 	net_interface* interface, const in6_addr* groupAddr,
 	const in6_addr* sourceAddr)
 {
+	MutexLocker _(sMulticastGroupsLock);
+
 	IPv6MulticastFilter &filter = protocol->multicast_filter;
 	IPv6GroupInterface* state = NULL;
 	status_t status = B_OK;
@@ -1148,6 +1169,16 @@ ipv6_open(net_protocol* _protocol)
 	MutexLocker locker(sRawSocketsLock);
 	sRawSockets.Add(raw);
 	return B_OK;
+}
+
+
+ipv6_protocol::~ipv6_protocol()
+{
+	delete raw;
+	delete multicast_address;
+
+	MutexLocker _(sMulticastGroupsLock);
+	multicast_filter.ClearStates();
 }
 
 
