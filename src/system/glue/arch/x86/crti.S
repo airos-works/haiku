@@ -34,3 +34,6 @@ FUNCTION(_fini):
 	sub     $4,%esp		// Keep stack aligned
 	pushl	8(%ebp)
 	// crtend.o stuff comes here
+
+/* The stack of a program linked with this object is not executable. */
+.section .note.GNU-stack, "", %progbits

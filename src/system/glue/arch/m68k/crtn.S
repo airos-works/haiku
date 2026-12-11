@@ -15,3 +15,6 @@
 .section .fini
 	// the image ID and program args are still on the stack
 	rts
+
+/* The stack of a program linked with this object is not executable. */
+.section .note.GNU-stack, "", %progbits

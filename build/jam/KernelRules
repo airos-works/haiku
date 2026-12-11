@@ -48,6 +48,11 @@ rule KernelLd
 	LINK on $(1) = $(TARGET_LD_$(HAIKU_KERNEL_ARCH)) ;
 
 	LINKFLAGS on $(1) = $(4) ;
+	if $(HAIKU_CC_IS_LEGACY_GCC_$(TARGET_KERNEL_ARCH)) != 1 {
+		# The objects say their stack is not executable (-Wa,--noexecstack),
+		# libgcc's do not: without this the kernel would be marked RWE.
+		LINKFLAGS on $(1) += -z noexecstack ;
+	}
 	if $(3) {
 		LINKFLAGS on $(1) += --script=$(3) ;
 		Depends $(1) : $(3) ;

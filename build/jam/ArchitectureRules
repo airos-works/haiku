@@ -150,6 +150,23 @@ rule ArchitectureSetup architecture
 	# TODO: Temporary work-around. Should be defined in the compiler specs
 	HAIKU_LINKFLAGS_$(architecture) += -Xlinker --no-undefined ;
 
+	if $(HAIKU_CC_IS_LEGACY_GCC_$(architecture)) != 1 {
+		# Hardening. Every object says its stack is not executable (GCC for
+		# Haiku does not emit .note.GNU-stack by itself; the kernel never
+		# makes a stack executable anyway), and binaries are marked so even
+		# when an object from the tool chain (libgcc, crtbegin) lacks the
+		# note. Relocated data the program does not write (GOT, vtables,
+		# init arrays) is mapped read-only after relocation (PT_GNU_RELRO,
+		# runtime_loader), all of it since the GOT is bound at load time.
+		# Kernel add-ons undo RELRO (HAIKU_KERNEL_ADDON_LINKFLAGS).
+		HAIKU_CCFLAGS_$(architecture) += -Wa,--noexecstack ;
+		HAIKU_C++FLAGS_$(architecture) += -Wa,--noexecstack ;
+		HAIKU_ASFLAGS_$(architecture) += -Wa,--noexecstack ;
+		# (-z, not -Xlinker: the compiler driver passes all -z options to the
+		# linker ahead of the -Xlinker ones, and a later -z norelro must win)
+		HAIKU_LINKFLAGS_$(architecture) += -z noexecstack -z relro -z now ;
+	}
+
 	# private shared kernel/libroot headers
 	HAIKU_PRIVATE_SYSTEM_HEADERS_$(architecture)
 		= [ PrivateHeaders $(DOT) system system/arch/$(cpu) ] ;
@@ -420,6 +437,10 @@ rule KernelArchitectureSetup architecture
 	if $(HAIKU_CC_IS_CLANG_$(architecture)) = 1 {
 		HAIKU_KERNEL_PIC_LINKFLAGS += -z noseparate-code -z norelro --no-rosegment ;
 		HAIKU_KERNEL_ADDON_LINKFLAGS += -z noseparate-code -z norelro -Wl,--no-rosegment ;
+	} else {
+		# HAIKU_LINKFLAGS asks for RELRO, which the kernel's ELF loader
+		# does not apply
+		HAIKU_KERNEL_ADDON_LINKFLAGS += -z norelro ;
 	}
 
 	# Common boot-related flags which apply to all loaders.
