@@ -6,6 +6,7 @@
 
 #include <SocketMessenger.h>
 
+#include <Locker.h>
 #include <Message.h>
 #include <MessageQueue.h>
 #include <Messenger.h>
@@ -36,6 +37,7 @@ struct BSocketMessenger::Private {
 			thread_id			fReplyReader;
 			ReplyMessageMap		fReceivedReplies;
 			BMessageQueue		fReceivedMessages;
+			BLocker				fSendLock;
 			int64				fReplyIDCounter;
 };
 
@@ -46,6 +48,7 @@ BSocketMessenger::Private::Private()
 	fReplyReader(-1),
 	fReceivedReplies(),
 	fReceivedMessages(),
+	fSendLock("socket messenger send"),
 	fReplyIDCounter(0)
 {
 }
@@ -316,7 +319,9 @@ BSocketMessenger::_SendMessage(const BMessage& message)
 		return error;
 
 	// A stream socket may accept less than asked for; a partly sent message
-	// would leave the peer out of step.
+	// would leave the peer out of step. Several threads may send at once, so
+	// keep each message's bytes together on the stream.
+	AutoLocker<BLocker> sendLocker(fPrivateData->fSendLock);
 	return fSocket.WriteExactly(buffer, totalSize);
 }
 
