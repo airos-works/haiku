@@ -35,6 +35,9 @@ struct vnode : fs_vnode, DoublyLinkedListLinkImpl<vnode> {
 			ino_t				id;
 			dev_t				device;
 			int32				ref_count;
+			uint32				unused_since;
+				// seconds of system time when the vnode was put into the
+				// unused list (fills what would be padding)
 
 public:
 	inline	bool				IsBusy() const;

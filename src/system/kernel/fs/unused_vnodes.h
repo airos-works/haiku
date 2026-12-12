@@ -17,11 +17,26 @@
 
 
 const static uint32 kMaxUnusedVnodes = 8192;
-	// This is the maximum number of unused vnodes that the system
-	// will keep around (weak limit, if there is enough memory left,
-	// they won't get flushed even when hitting that limit).
-	// It may be chosen with respect to the available memory or enhanced
-	// by some timestamp/frequency heurism.
+	// This is the number of unused vnodes that the system keeps around
+	// however long they have not been used. Above it, unused vnodes are
+	// freed when memory runs low, and those that have not been used for
+	// kUnusedVnodeIdleTime are freed anyway (see free_idle_unused_vnodes()).
+
+const static uint32 kUnusedVnodeIdleTime = 120;
+	// seconds: a walk over a large tree (find, a backup, Tracker working out
+	// folder sizes) leaves a vnode, a file system node and a file cache for
+	// every entry it looked at. Those that nobody comes back to give their
+	// memory back after this long, instead of only when memory runs low,
+	// which on a machine with lots of memory may never happen. The blocks
+	// they were read from stay in the block cache, so getting one again is
+	// cheap.
+
+
+static inline uint32
+unused_vnode_clock()
+{
+	return (uint32)(system_time() / 1000000);
+}
 
 
 /*!	\brief Guards sUnusedVnodeList and sUnusedVnodes.
@@ -54,6 +69,7 @@ flush_hot_vnodes_locked()
 	InterruptsSpinLocker unusedLocker(sUnusedVnodesLock);
 
 	int32 count = std::min(sNextHotVnodeIndex, kMaxHotVnodes);
+	const uint32 now = unused_vnode_clock();
 	for (int32 i = 0; i < count; i++) {
 		Vnode* vnode = sHotVnodes[i];
 		if (vnode == NULL)
@@ -61,6 +77,7 @@ flush_hot_vnodes_locked()
 
 		if (vnode->IsHot()) {
 			if (vnode->IsUnused()) {
+				vnode->unused_since = now;
 				sUnusedVnodeList.Add(vnode);
 				sUnusedVnodes++;
 			}
