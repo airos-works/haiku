@@ -1098,6 +1098,81 @@ object_cache_low_memory(void* dummy, uint32 resources, int32 level)
 }
 
 
+/*!	Kernel daemon: gives the empty slabs that a burst of allocations left
+	behind back to the memory manager, a little at a time, also when memory
+	is not running low (#284).
+	A cache's pressure counts the slabs it had to allocate, and it keeps that
+	many empty slabs around; only the low resource handler lowered it. After
+	a walk over a large tree had the VFS allocate (and later free) a vnode and
+	a file system node for each of hundreds of thousands of entries, the
+	caches those came from kept all their slabs as empty ones, and the
+	memory stayed in use on a machine where memory never runs low. Here the
+	pressure decays as it does for B_LOW_RESOURCE_NOTE, without calling the
+	reclaimers or emptying the depots, so a cache that is still busy keeps
+	what it uses.
+*/
+static void
+object_cache_return_idle_slabs(void* /*data*/, int /*iteration*/)
+{
+	MutexLocker cacheListLocker(sObjectCacheListLock);
+	ObjectCache* firstCache = sObjectCaches.RemoveHead();
+	if (firstCache == NULL)
+		return;
+	sObjectCaches.Add(firstCache);
+	cacheListLocker.Unlock();
+
+	ObjectCache* cache;
+	do {
+		cacheListLocker.Lock();
+
+		cache = sObjectCaches.RemoveHead();
+		sObjectCaches.Add(cache);
+
+		MutexLocker maintenanceLocker(sMaintenanceLock);
+		if (cache->maintenance_pending || cache->maintenance_in_progress)
+			continue;
+
+		cache->maintenance_pending = true;
+		cache->maintenance_in_progress = true;
+
+		maintenanceLocker.Unlock();
+		cacheListLocker.Unlock();
+
+		MutexLocker cacheLocker(cache->lock);
+
+		cache->pressure -= cache->pressure / 8;
+		size_t minimumAllowed = cache->pressure / 2 + 1;
+
+		while (cache->empty_count > minimumAllowed) {
+			// make sure we respect the cache's minimum object reserve
+			size_t objectsPerSlab = cache->empty.Head()->size;
+			size_t freeObjects = cache->total_objects - cache->used_count;
+			if (freeObjects < cache->min_object_reserve + objectsPerSlab)
+				break;
+
+			cache->ReturnSlab(cache->empty.RemoveHead(), 0);
+			cache->empty_count--;
+		}
+
+		cacheLocker.Unlock();
+
+		maintenanceLocker.Lock();
+
+		if (cache->maintenance_delete) {
+			delete_object_cache_internal(cache);
+			continue;
+		}
+
+		cache->maintenance_in_progress = false;
+
+		if (cache->maintenance_resize)
+			sMaintenanceQueue.Add(cache);
+		else
+			cache->maintenance_pending = false;
+	} while (cache != firstCache);
+}
+
+
 static status_t
 object_cache_maintainer(void*)
 {
@@ -1515,6 +1590,9 @@ slab_init_post_thread()
 	}
 
 	resume_thread(objectCacheResizer);
+
+	register_kernel_daemon(object_cache_return_idle_slabs, NULL, 100);
+		// every 10 seconds
 }
 
 
