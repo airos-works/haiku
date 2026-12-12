@@ -85,7 +85,8 @@ loopback_frame_init(struct net_interface*interface, net_domain* domain,
 err3:
 	if (interface->device->type == IFT_TUNNEL) {
 		stack->unregister_device_handler(interface->device,
-			B_NET_FRAME_TYPE_IPV4);
+			domain->family == AF_INET6
+				? B_NET_FRAME_TYPE_IPV6 : B_NET_FRAME_TYPE_IPV4);
 	}
 err2:
 	stack->unregister_device_deframer(interface->device);
