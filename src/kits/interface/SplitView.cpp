@@ -41,9 +41,9 @@ BSplitView::BSplitView(BMessage* from)
 	BView(BUnarchiver::PrepareArchive(from)),
 	fSplitLayout(NULL)
 {
-	// AllUnarchived() is called only for managed archives
-	if (!BUnarchiver::IsArchiveManaged(from))
-		fSplitLayout = add_split_layout(this);
+	// AllUnarchived() replaces this with the archived layout, but it is
+	// called only for managed archives, and not when unarchiving failed.
+	fSplitLayout = add_split_layout(this);
 
 	BUnarchiver(from).Finish();
 }
@@ -358,6 +358,13 @@ BSplitView::AllArchived(BMessage* archive) const
 status_t
 BSplitView::AllUnarchived(const BMessage* from)
 {
+	if (from->HasInt32("BView:layout")) {
+		// BView takes the archived layout, and the children: remove the
+		// one the constructor made first
+		fSplitLayout = NULL;
+		BView::SetLayout(NULL);
+	}
+
 	status_t err = BView::AllUnarchived(from);
 	fSplitLayout = dynamic_cast<BSplitLayout*>(GetLayout());
 	if (fSplitLayout == NULL) {
