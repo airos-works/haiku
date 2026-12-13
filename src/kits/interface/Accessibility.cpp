@@ -309,9 +309,22 @@ window_id(BWindow* window)
 // #pragma mark - default nodes of Interface Kit views
 
 
-/*!	Maps the parts of composite controls (the text view of a BTextControl,
-	the outline view of a BColumnListView...) to the control. A view with
-	an attached accessible tree covers all of its child views.
+// Applications may add their own views alongside a control's internal parts.
+static bool
+is_control_part(BView* parent, BView* child)
+{
+	if (BTextControl* field = dynamic_cast<BTextControl*>(parent))
+		return child == field->TextView();
+	if (BAbstractSpinner* spinner = dynamic_cast<BAbstractSpinner*>(parent))
+		return spinner->IsInternalView(child);
+	if (BMenuField* field = dynamic_cast<BMenuField*>(parent))
+		return child == field->MenuBar();
+	return false;
+}
+
+
+/*!	Map a control's parts to the control. A view with an attached
+	accessible tree covers all of its child views.
 */
 static BView*
 effective_view(BView* view)
@@ -328,25 +341,7 @@ effective_view(BView* view)
 	}
 
 	BView* parent = view->Parent();
-	if (parent == NULL)
-		return view;
-	if (dynamic_cast<BTextControl*>(parent) != NULL
-		|| dynamic_cast<BAbstractSpinner*>(parent) != NULL
-		|| dynamic_cast<BMenuField*>(parent) != NULL) {
-		return parent;
-	}
-	return view;
-}
-
-
-static bool
-is_composite(BView* view)
-{
-	return dynamic_cast<BTextControl*>(view) != NULL
-		|| dynamic_cast<BAbstractSpinner*>(view) != NULL
-		|| dynamic_cast<BMenuField*>(view) != NULL
-		|| dynamic_cast<BListView*>(view) != NULL
-		|| dynamic_cast<BMenu*>(view) != NULL;
+	return is_control_part(parent, view) ? parent : view;
 }
 
 
@@ -1095,7 +1090,7 @@ describe_view(BView* view, int32 sub, BMessage& node, int32 depth)
 			node.AddString(B_ACCESSIBLE_FIELD_DESCRIPTION, toolTip);
 	}
 
-	// children: virtual items, then child views (except for composites)
+	// children: virtual items, then application child views
 	int32 registryID = register_object(ENTRY_VIEW, view, owner_window(view));
 	int32 itemCount = count_items(view);
 	int32 count = 0;
@@ -1108,10 +1103,11 @@ describe_view(BView* view, int32 sub, BMessage& node, int32 depth)
 				node.AddMessage(B_ACCESSIBLE_FIELD_CHILD, &childNode);
 		}
 	}
-	if (!is_composite(view)) {
+	if (dynamic_cast<BListView*>(view) == NULL
+		&& dynamic_cast<BMenu*>(view) == NULL) {
 		for (int32 i = 0; i < view->CountChildren(); i++) {
 			BView* child = view->ChildAt(i);
-			if (child->IsHidden(child))
+			if (child->IsHidden(child) || is_control_part(view, child))
 				continue;
 			node.AddInt64(B_ACCESSIBLE_FIELD_CHILD_IDS, view_id(child));
 			count++;
@@ -2616,7 +2612,7 @@ accessibility_menu_item_selected(BMenu* menu, BMenuItem* item)
 {
 	if (menu == NULL || item == NULL || menu->Window() == NULL)
 		return;
-	if (dynamic_cast<BMenuField*>(menu->Parent()) != NULL) {
+	if (is_control_part(menu->Parent(), menu)) {
 		// the menu bar inside a BMenuField: the field already is the focus
 		return;
 	}

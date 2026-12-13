@@ -138,6 +138,48 @@ DocumentView::Draw(BRect updateRect)
 }
 
 
+// An application button alongside the field's own text view, as in Summit.
+class NameField : public BTextControl {
+public:
+	NameField()
+		:
+		BTextControl("name", "Name:", "Ada", NULL)
+	{
+		fClear = new BButton("clear", "Clear", new BMessage('clrt'));
+		AddChild(fClear);
+	}
+
+	virtual void AttachedToWindow()
+	{
+		BTextControl::AttachedToWindow();
+		fClear->SetTarget(this);
+	}
+
+	virtual void DoLayout()
+	{
+		BTextControl::DoLayout();
+		float width = fClear->PreferredSize().width;
+		fClear->ResizeTo(width, Bounds().Height());
+		fClear->MoveTo(Bounds().right - width, 0);
+		BTextView* text = TextView();
+		text->ResizeTo(fClear->Frame().left - text->Frame().left - 1,
+			text->Bounds().Height());
+		text->SetTextRect(text->Bounds());
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what == 'clrt')
+			SetText("");
+		else
+			BTextControl::MessageReceived(message);
+	}
+
+private:
+	BButton* fClear;
+};
+
+
 class TestWindow : public BWindow {
 public:
 	TestWindow()
@@ -149,7 +191,6 @@ public:
 			new BMessage('push'));
 		BCheckBox* checkBox = new BCheckBox("feature", "Enable feature",
 			new BMessage('chck'));
-		BTextControl* text = new BTextControl("name", "Name:", "Ada", NULL);
 		BSlider* slider = new BSlider("volume", "Volume", NULL, 0, 100,
 			B_HORIZONTAL);
 		slider->SetValue(40);
@@ -172,7 +213,7 @@ public:
 			.SetInsets(B_USE_WINDOW_SPACING)
 			.Add(button)
 			.Add(checkBox)
-			.Add(text)
+			.Add(new NameField())
 			.Add(slider)
 			.Add(scrollView)
 			.Add(settings)

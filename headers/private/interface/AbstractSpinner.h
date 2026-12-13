@@ -98,6 +98,7 @@ public:
 			BLayoutItem*		CreateTextViewLayoutItem();
 
 			BTextView*			TextView() const;
+			bool				IsInternalView(const BView* view) const;
 
 private:
 	// FBC padding

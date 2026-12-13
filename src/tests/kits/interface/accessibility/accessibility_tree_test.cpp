@@ -414,7 +414,7 @@ main(int argc, char** argv)
 	BMessage textField;
 	CHECK(find_node(root, "Name", B_ACCESSIBLE_ROLE_TEXT_FIELD, textField)
 		&& strcmp(textField.GetString("value", ""), "Ada") == 0
-		&& textField.GetInt32("child_count", -1) == 0,
+		&& textField.GetInt32("child_count", -1) == 1,
 		"text field \"Name\" = \"Ada\", its text view hidden");
 
 	BMessage slider;
@@ -539,6 +539,14 @@ main(int argc, char** argv)
 			"GET_FOCUS: \"Volume\"");
 	} else
 		printf("SKIP: GET_FOCUS (the test window is not active)\n");
+
+	BMessage clear;
+	CHECK(find_node(textField, "Clear", B_ACCESSIBLE_ROLE_BUTTON, clear)
+		&& perform(bridge, clear.GetInt64("id", 0),
+			B_ACCESSIBLE_ACTION_PRESS) == B_OK
+		&& get_node(bridge, textField.GetInt64("id", 0), 0, single) == B_OK
+		&& strcmp(single.GetString("value", "missing"), "") == 0,
+		"PRESS the button inside the text field");
 
 	// unsubscribing turns the bridge off again
 	BMessage unsubscribe(B_ACCESSIBILITY_UNSUBSCRIBE);

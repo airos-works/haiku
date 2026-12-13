@@ -1325,6 +1325,13 @@ BAbstractSpinner::TextView() const
 }
 
 
+bool
+BAbstractSpinner::IsInternalView(const BView* view) const
+{
+	return view == fTextView || view == fIncrement || view == fDecrement;
+}
+
+
 //	#pragma mark - BAbstractSpinner protected methods
 
 
