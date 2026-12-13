@@ -155,6 +155,8 @@ class RawSocket
 	: public DoublyLinkedListLinkImpl<RawSocket>, public DatagramSocket<> {
 public:
 								RawSocket(net_socket* socket);
+
+			void				Close();
 };
 
 typedef DoublyLinkedList<RawSocket> RawSocketList;
@@ -312,6 +314,19 @@ next_packet_id(in_addr_t source, in_addr_t destination, uint8 protocol)
 
 	return (uint16)(atomic_add(&sPacketIDs[hash % kPacketIDBuckets], 1)
 		+ (uint32)(hash >> 32));
+}
+
+
+/*!	Wakes the readers still blocked in the socket, which is going away: they
+	see EBADF. The socket itself is deleted with the protocol, once nobody
+	can be using it anymore.
+*/
+void
+RawSocket::Close()
+{
+	AutoLocker _(fLock);
+	fSocket->error = EBADF;
+	WakeAll();
 }
 
 
@@ -1418,8 +1433,11 @@ ipv4_close(net_protocol* _protocol)
 	MutexLocker locker(sRawSocketsLock);
 	sRawSockets.Remove(raw);
 	atomic_add(&sRawSocketCount, -1);
-	delete raw;
-	protocol->raw = NULL;
+	locker.Unlock();
+
+	// A reader may still be blocked in the socket: wake it, and leave the
+	// socket to the protocol's destructor.
+	raw->Close();
 
 	return B_OK;
 }
