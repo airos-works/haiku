@@ -376,7 +376,7 @@ arch_int_init(kernel_args* args)
 	// TODO: read riscv,ndev from FDT.
 	// Beacon: reserve the PLIC architectural maximum (1024 sources) instead
 	// of 128; the JH7110 has 136 and its PCIe/USB/MMC IRQs sit above 128.
-	reserve_io_interrupt_vectors(1024, 0, INTERRUPT_TYPE_IRQ);
+	reserve_io_interrupt_vectors(RISCV64_PLIC_VECTORS, 0, INTERRUPT_TYPE_IRQ);
 
 	for (uint32 i = 0; i < args->num_cpus; i++)
 		gPlicRegs->contexts[sPlicContexts[i]].priorityThreshold = 0;
@@ -409,6 +409,9 @@ arch_int_init_io(kernel_args* args)
 void
 arch_int_enable_io_interrupt(int32 irq)
 {
+	if (irq >= RISCV64_PLIC_VECTORS)
+		return;
+
 	dprintf("arch_int_enable_io_interrupt(%" B_PRId32 ")\n", irq);
 	gPlicRegs->priority[irq] = 1;
 	gPlicRegs->enable[sPlicContexts[0]][irq / 32] |= 1 << (irq % 32);
@@ -418,6 +421,9 @@ arch_int_enable_io_interrupt(int32 irq)
 void
 arch_int_disable_io_interrupt(int32 irq)
 {
+	if (irq >= RISCV64_PLIC_VECTORS)
+		return;
+
 	dprintf("arch_int_disable_io_interrupt(%" B_PRId32 ")\n", irq);
 	gPlicRegs->priority[irq] = 0;
 	gPlicRegs->enable[sPlicContexts[0]][irq / 32] &= ~(1 << (irq % 32));

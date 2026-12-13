@@ -12,7 +12,10 @@
 #include <SupportDefs.h>
 #include <arch_cpu_defs.h>
 
-#define NUM_IO_VECTORS	4096
+// Keep room beyond the PLIC for PCIe controllers that dispatch their own
+// interrupts (StarFive shares 32 MSIs and has four INTx lines per port).
+#define RISCV64_PLIC_VECTORS	1024
+#define NUM_IO_VECTORS			(RISCV64_PLIC_VECTORS + 64)
 
 
 #ifdef __cplusplus
