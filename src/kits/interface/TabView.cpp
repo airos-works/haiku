@@ -596,6 +596,9 @@ BTabView::AllUnarchived(const BMessage* archive)
 
 			tab->SetView(view);
 			fTabList->AddItem(tab);
+			// The tab deletes its view: when unarchiving fails, the
+			// unarchiver must not delete it too.
+			unarchiver.AssumeOwnership(view);
 		}
 	}
 
