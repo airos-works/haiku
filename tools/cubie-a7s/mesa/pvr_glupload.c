@@ -21,7 +21,7 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
-#include <OS.h>
+#include "pvr_time.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,25 +136,25 @@ main(int argc, char **argv)
          continue;
       }
       for (int c = 0; c < 3; c++) {
-         bigtime_t uploadTotal = 0, frameTotal = 0, uploadWorst = 0;
+         int64_t uploadTotal = 0, frameTotal = 0, uploadWorst = 0;
          for (int i = 0; i < frames; i++) {
-            bigtime_t start = system_time();
+            int64_t start = pvr_time_us();
             glClearColor(0, 0, 0, 1);
             glClear(GL_COLOR_BUFFER_BIT);
             if (c != 2)
                draws(a, 5);
             GLuint target = c == 0 ? a : b;
             glBindTexture(GL_TEXTURE_2D, target);
-            bigtime_t before = system_time();
+            int64_t before = pvr_time_us();
             glTexSubImage2D(GL_TEXTURE_2D, 0, (i * 64) % kUpload,
                (i * 32) % kUpload, kUpload, kUpload, formats[f],
                GL_UNSIGNED_BYTE, pixels);
-            bigtime_t upload = system_time() - before;
+            int64_t upload = pvr_time_us() - before;
             draws(target, 1);
             if (c == 2)
                draws(a, 5);
             glFinish();
-            frameTotal += system_time() - start;
+            frameTotal += pvr_time_us() - start;
             uploadTotal += upload;
             if (upload > uploadWorst)
                uploadWorst = upload;

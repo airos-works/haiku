@@ -19,7 +19,8 @@
 
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
-#include <OS.h>
+#include "pvr_time.h"
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,13 +143,13 @@ main(int argc, char **argv)
    glClearColor(0.75f, 0.0f, 0.75f, 1);
    glClear(GL_COLOR_BUFFER_BIT);
    glFinish();
-   bigtime_t start = system_time();
+   int64_t start = pvr_time_us();
    for (int frame = 0; frame < frames; frame++) {
       draw_frame(frame, width, height, program);
       /* a frame is presented and waited for */
       glFinish();
    }
-   bigtime_t partial = system_time() - start;
+   int64_t partial = pvr_time_us() - start;
 
    /* check: what the last pass left */
    uint8_t *pixels = malloc((size_t)width * height * 4);
@@ -185,14 +186,14 @@ main(int argc, char **argv)
    }
    /* frames that draw all of the object */
    glDisable(GL_SCISSOR_TEST);
-   start = system_time();
+   start = pvr_time_us();
    for (int frame = 0; frame < frames; frame++) {
       glClearColor(shade(frame) / 255.0f, 0.5f, 0.25f, 1);
       glClear(GL_COLOR_BUFFER_BIT);
       glDrawArrays(GL_TRIANGLES, 0, 3);
       glFinish();
    }
-   bigtime_t whole = system_time() - start;
+   int64_t whole = pvr_time_us() - start;
 
    printf("a 256x256 part of the object: %.2f ms a frame\n",
       partial / 1000.0 / frames);
