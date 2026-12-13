@@ -243,12 +243,12 @@ VirtioQueue::Interrupt()
 {
 	CALLED();
 
-	DisableInterrupt();
-
+	// Interrupts stay enabled: the callback may wake a thread that queues its
+	// next request at once, and were they disabled, the host could complete it
+	// without one.
 	if (fCallback != NULL)
 		fCallback(Device()->DriverCookie(), fCookie);
 
-	EnableInterrupt();
 	return B_OK;
 }
 
