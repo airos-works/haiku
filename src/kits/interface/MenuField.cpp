@@ -554,6 +554,9 @@ BMenuField::MouseUp(BPoint where)
 void
 BMenuField::DetachedFromWindow()
 {
+	// The field can leave the window while the menu is tracking, before
+	// MouseUp() takes our filter back from the window.
+	Window()->RemoveCommonFilter(fMouseDownFilter);
 	BView::DetachedFromWindow();
 }
 
