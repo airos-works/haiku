@@ -21,7 +21,7 @@ using namespace BMobileKit;
 
 enum {
 	kDesktop = 'desk', kMobile = 'mobi', kButtons = 'btns', kGestures = 'gest',
-	kPicture = 'pict', kUseDesktop = 'dPic'
+	kMotion = 'motn', kPicture = 'pict', kUseDesktop = 'dPic'
 };
 
 
@@ -36,7 +36,7 @@ public:
 	{
 		fTable->SetGrouped(true);
 		BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
-			.Add(new BScrollView("scroll", fTable, 0, false, true, B_NO_BORDER));
+			.Add(Scroll("scroll", fTable));
 		Refresh();
 		CenterOnScreen();
 		PrepareWindow(this, [](bool) {});
@@ -69,6 +69,7 @@ public:
 			case B_REFS_RECEIVED:
 			case kUseDesktop:
 			case kButtons:
+			case kMotion:
 			case kGestures:
 			{
 				BMessage settings;
@@ -91,6 +92,8 @@ public:
 					settings.SetString("picture", path.Path());
 				} else if (message->what == kUseDesktop)
 					settings.RemoveName("picture");
+				else if (message->what == kMotion)
+					settings.SetBool("reduce motion", !settings.GetBool("reduce motion", false));
 				else
 					settings.SetBool("gestures", message->what == kGestures);
 				status = MobileLauncher::Write(MobileLauncher::kPreferences,
@@ -143,8 +146,10 @@ private:
 			tablet.view == BPrivate::TABLET_VIEW_MOBILE);
 		Header(B_TRANSLATE("Navigation"));
 		Choice(B_TRANSLATE("Buttons"), NULL, kButtons, !gestures);
-		Choice(B_TRANSLATE("Gestures"), B_TRANSLATE("Swipe up for Home or hold for open apps. "
-			"Swipe along the bar to switch apps, or in from an edge to go back."), kGestures, gestures);
+		Choice(B_TRANSLATE("Gestures"), B_TRANSLATE("Swipe up for Home, hold for apps or swipe in from an edge for Back."), kGestures, gestures);
+		Header(B_TRANSLATE("Accessibility"));
+		Choice(B_TRANSLATE("Reduce motion"), B_TRANSLATE("Skip animated transitions and "
+			"limit bounce when scrolling."), kMotion, settings.GetBool("reduce motion", false));
 		Header(B_TRANSLATE("Launcher background"));
 		Choice(B_TRANSLATE("Use desktop background"), NULL, kUseDesktop, !*picture);
 		Choice(B_TRANSLATE("Choose a picture…"), *picture ? picture : NULL,

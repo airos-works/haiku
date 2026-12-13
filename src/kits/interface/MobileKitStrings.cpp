@@ -26,6 +26,8 @@
 __attribute__((unused)) static const char* const kMobileKitStrings[] = {
 	// buttons
 	B_TRANSLATE_MARK("Back"),
+	B_TRANSLATE_MARK("Lower limit"),
+	B_TRANSLATE_MARK("Upper limit"),
 	B_TRANSLATE_MARK("Cancel"),
 	B_TRANSLATE_MARK("Delete"),
 	B_TRANSLATE_MARK("More"),

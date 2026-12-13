@@ -77,6 +77,8 @@ void TargetAll(BView* root, BHandler* handler);
 BBitmap* MakeSampleIcon(float size, bool colour);
 
 void AddControlDemos(std::vector<Demo>& demos);
+void AddInteractionDemos(std::vector<Demo>& demos);
+int RunVisualMatrix(const char* directory);
 void AddListDemos(std::vector<Demo>& demos);
 void AddNavigationDemos(std::vector<Demo>& demos);
 void AddInputDemos(std::vector<Demo>& demos);

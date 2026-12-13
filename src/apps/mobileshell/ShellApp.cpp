@@ -841,10 +841,11 @@ ShellApp::MessageReceived(BMessage* message)
 			// the notification server's desktop window.
 			if (message->SendReply(kMobileNotification) != B_OK)
 				break;
+			fNotices.CommitDismissal();
 			const MobileNotice& notice = fNotices.Add(*message);
 			_RefreshNotices();
 			if (!_OverlayShown() && fBannerWindow->Lock()) {
-				fBanner->SetNotice(notice.row);
+				fBanner->SetNotice(notice);
 				fBannerSerial = notice.row.serial;
 				fBannerEnds = system_time() + std::clamp<bigtime_t>(
 					message->GetInt64("timeout", 10000000), 1000000, 60000000);
@@ -852,6 +853,48 @@ ShellApp::MessageReceived(BMessage* message)
 					fBannerWindow->Show();
 				fBannerWindow->Unlock();
 			}
+			break;
+		}
+
+		case kDismissNotice:
+		case kRestoreNotice:
+		case kResizeNotice:
+		{
+			if (message->IsSourceRemote())
+				break;
+			int64 serial = message->GetInt64("serial", -1);
+			const MobileNotice* notice = fNotices.Find(serial);
+			if (notice == NULL)
+				break;
+			if (message->what == kResizeNotice) {
+				if (serial == fBannerSerial)
+					fBannerEnds = system_time() + 20000000;
+				break;
+			}
+			if (message->what == kRestoreNotice) {
+				if (fNotices.Pending() != serial || fBannerSerial != serial)
+					break;
+				fNotices.Defer(-1);
+				_HideBanner();
+			} else {
+				if (fNotices.Pending() >= 0)
+					break;
+				if (fDrawerWindow->Lock()) {
+					if (!fDrawerWindow->IsHidden())
+						fDrawer->Dismiss();
+					fDrawerWindow->Unlock();
+				}
+				if (!fBannerWindow->Lock())
+					break;
+				fNotices.Defer(serial);
+				fBanner->SetNotice(*notice, true);
+				fBannerSerial = serial;
+				fBannerEnds = system_time() + 6000000;
+				if (fBannerWindow->IsHidden())
+					fBannerWindow->Show();
+				fBannerWindow->Unlock();
+			}
+			_RefreshNotices();
 			break;
 		}
 
@@ -993,6 +1036,7 @@ ShellApp::_RefreshNotices()
 void
 ShellApp::_HideBanner()
 {
+	fNotices.CommitDismissal();
 	if (fBannerWindow->Lock()) {
 		if (!fBannerWindow->IsHidden())
 			fBannerWindow->Hide();
@@ -1044,7 +1088,9 @@ ShellApp::_LayoutWindows()
 		if (!place.window->Lock())
 			continue;
 		place.window->MoveTo(place.frame.LeftTop());
-		place.window->ResizeTo(place.frame.Width(), place.frame.Height());
+		place.window->ResizeTo(place.frame.Width(),
+			place.window == fBannerWindow ? fBanner->Height(place.frame.Width())
+				: place.frame.Height());
 		place.window->Unlock();
 	}
 

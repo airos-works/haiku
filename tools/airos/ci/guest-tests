@@ -54,3 +54,5 @@ cloud_storage_test
 # program binds lazily), thread stacks are not executable and binaries are
 # marked so, and _FORTIFY_SOURCE calls that overflow a buffer abort
 hardening_test
+# Native control behavior and the x86_64 MobilePlayground pixel references.
+mobile_kit_visual_test

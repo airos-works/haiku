@@ -12,6 +12,7 @@
 
 #include <Application.h>
 #include <Bitmap.h>
+#include <MobileKit.h>
 #include <NodeInfo.h>
 #include <Roster.h>
 #include <Screen.h>
@@ -81,6 +82,7 @@ TaskSwitcherView::Open(const std::vector<TrackedWindow>& windows)
 
 		Card card;
 		card.token = window.token;
+		card.window = window.messenger;
 		card.title = window.title;
 		card.mobile = window.mobile;
 		card.icon = NULL;
@@ -184,6 +186,7 @@ void
 TaskSwitcherView::MouseDown(BPoint where)
 {
 	fTracking = true;
+	fLift = 0;
 	fPressed = -1;
 	fDown = where;
 	for (int32 i = fPage * fPageSize; i < (int32)fCards.size()
@@ -199,6 +202,36 @@ TaskSwitcherView::MouseDown(BPoint where)
 
 
 void
+TaskSwitcherView::MessageReceived(BMessage* message)
+{
+	if (message->what != 'tEnd' || message->IsSourceRemote())
+		return OverlayView::MessageReceived(message);
+	auto pending = fPending.find(message->GetInt32("token", -1));
+	if (pending == fPending.end()
+		|| pending->second.serial != message->GetInt64("serial", -1))
+		return;
+	// Use the original messenger even if the system has reused a token.
+	// The application still handles its own unsaved-work prompt.
+	BMessage quit(B_QUIT_REQUESTED);
+	pending->second.window.SendMessage(&quit, (BHandler*)NULL, 100000);
+	fPending.erase(pending);
+	if (!Window()->IsHidden())
+		Close();
+}
+
+
+void
+TaskSwitcherView::MouseMoved(BPoint where, uint32 transit, const BMessage*)
+{
+	if (!fTracking || fPressed < 0 || fPressedClose)
+		return;
+	float dy = where.y - fDown.y;
+	fLift = -dy > fabsf(where.x - fDown.x) ? dy : 0;
+	Render();
+}
+
+
+void
 TaskSwitcherView::MouseUp(BPoint where)
 {
 	// A swipe-and-hold can open the switcher before the finger lifts.
@@ -207,6 +240,28 @@ TaskSwitcherView::MouseUp(BPoint where)
 	fTracking = false;
 	int32 pressed = fPressed;
 	fPressed = -1;
+	fLift = 0;
+	if (pressed >= 0 && pressed < (int32)fCards.size()) {
+		const Card& card = fCards[pressed];
+		auto pending = fPending.find(card.token);
+		if (pending != fPending.end() && pending->second.window == card.window) {
+			if (card.frame.Contains(where))
+				fPending.erase(pending);
+			Render();
+			return;
+		}
+		float lift = fDown.y - where.y;
+		if (!fPressedClose && lift > std::max(S(48), card.frame.Height() * 0.25f)
+			&& lift > fabsf(where.x - fDown.x)) {
+			BMessage finish('tEnd');
+			finish.SetInt32("token", card.token);
+			finish.SetInt64("serial", ++fSerial);
+			if (BMessageRunner::StartSending(BMessenger(this), &finish, 6000000, 1) == B_OK)
+				fPending[card.token] = { card.window, fSerial };
+			Render();
+			return;
+		}
+	}
 	int32 lastPage = fCards.empty() ? 0 : (fCards.size() - 1) / fPageSize;
 	float dx = where.x - fDown.x;
 	if (lastPage > 0 && (fabsf(dx) > S(48)
@@ -274,13 +329,33 @@ TaskSwitcherView::RenderContent(BView* view)
 	for (int32 i = fPage * fPageSize; i < (int32)fCards.size()
 		&& i < (fPage + 1) * fPageSize; i++) {
 		const Card& card = fCards[i];
-		BRect frame = card.frame.OffsetByCopy(0, offset);
+		float slide = offset + (i == fPressed ? fLift : 0);
+		BRect frame = card.frame.OffsetByCopy(0, slide);
+		auto pending = fPending.find(card.token);
+		if (pending != fPending.end() && pending->second.window == card.window) {
+			view->SetHighColor(Theme::kSurface);
+			view->FillRoundRect(frame, Theme::Corner(), Theme::Corner());
+			BFont label(be_bold_font);
+			label.SetSize(F(18));
+			view->SetFont(&label);
+			BRect button = frame.InsetByCopy(S(16), 0);
+			button.top += floorf(frame.Height() / 2);
+			button.bottom = button.top + BMobileKit::TargetSize();
+			view->SetHighColor(Theme::kPanel);
+			view->FillRoundRect(button, Theme::Corner(), Theme::Corner());
+			BMobileKit::DrawCentered(view, BMobileKit::Detail::KitString("Undo"), button,
+				Theme::kText, B_TRANSPARENT_COLOR);
+			button.OffsetBy(0, -BMobileKit::TargetSize());
+			BMobileKit::DrawCentered(view, card.title.String(), button, Theme::kText,
+				B_TRANSPARENT_COLOR);
+			continue;
+		}
 		view->SetHighColor((int32)i == fPressed && !fPressedClose
 			? Theme::kSurfaceRaised : Theme::kSurface);
 		view->FillRoundRect(frame, Theme::Corner(), Theme::Corner());
 
 		// the window as it looked, or the application's icon
-		BRect previewFrame = card.previewFrame.OffsetByCopy(0, offset);
+		BRect previewFrame = card.previewFrame.OffsetByCopy(0, slide);
 		auto preview = fPreviews.find(card.token);
 		if (preview != fPreviews.end() && preview->second != NULL) {
 			// Screen and capture buffers are opaque RGB32. Their spare byte
@@ -327,7 +402,7 @@ TaskSwitcherView::RenderContent(BView* view)
 			frame.bottom - S(20)));
 
 		// over the preview, on a dark disc
-		BRect close = _CloseFrame(card).OffsetByCopy(0, offset);
+		BRect close = _CloseFrame(card).OffsetByCopy(0, slide);
 		view->SetHighColor((int32)i == fPressed && fPressedClose
 			? Theme::kSurfaceRaised : Theme::kPanel);
 		view->FillEllipse(close);

@@ -5,10 +5,18 @@ UsePrivateHeaders interface ;
 Application MobilePlayground :
 	Playground.cpp
 	ControlDemos.cpp
+	InteractionDemos.cpp
+	VisualMatrix.cpp
 	ListDemos.cpp
 	NavigationDemos.cpp
 	InputDemos.cpp
 	SystemDemos.cpp
 	: be tracker translation [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	: MobilePlayground.rdef
+;
+
+SimpleTest mobile_kit_visual_test :
+	VisualTestMain.cpp
+	VisualMatrix.cpp
+	: be tracker translation [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;

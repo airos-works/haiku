@@ -545,6 +545,7 @@ static NavigationPage* MakeGlyphs() { return new GlyphPage; }
 void
 AddControlDemos(std::vector<Demo>& demos)
 {
+	AddInteractionDemos(demos);
 	demos.push_back({ "Switches and steppers", "Switch, Stepper",
 		B_GLYPH_SETTINGS, MakeSwitches });
 	demos.push_back({ "Sliders", "TouchSlider, MetalSlider, BSlider",

@@ -80,6 +80,7 @@ ActionDrawerView::MouseDown(BPoint where)
 	fPressedNotice = _NoticeAt(where);
 	fClearPressed = !fRows.empty() && _ClearFrame().Contains(where);
 	fListDrag = false;
+	fSwipe = 0;
 	SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
 	Render();
 }
@@ -90,6 +91,13 @@ ActionDrawerView::MouseMoved(BPoint where, uint32 transit,
 	const BMessage* dragMessage)
 {
 	if (fTracking && _NoticeArea().Contains(fDownPoint)) {
+		float dx = where.x - fDownPoint.x;
+		if (!fListDrag && fPressedNotice >= 0
+			&& (fSwipe != 0 || fabsf(dx) > std::max(S(8), fabsf(where.y - fDownPoint.y)))) {
+			fSwipe = dx;
+			Render();
+			return;
+		}
 		if (fabsf(where.y - fDownPoint.y) > S(6))
 			fListDrag = true;
 		if (fListDrag)
@@ -111,6 +119,16 @@ ActionDrawerView::MouseUp(BPoint where)
 	bool tap = fTracking;
 	fTracking = false;
 	fPressed = -1;
+	if (tap && fSwipe != 0) {
+		if (fabsf(fSwipe) > _NoticeArea().Width() * 0.35f) {
+			BMessage dismiss(kDismissNotice);
+			dismiss.SetInt64("serial", fPressedNotice);
+			be_app->PostMessage(&dismiss);
+		}
+		fSwipe = 0;
+		Render();
+		return;
+	}
 	if (!tap || fListDrag)
 		return;
 	if (fClearPressed && _ClearFrame().Contains(where)) {
@@ -274,9 +292,11 @@ ActionDrawerView::RenderContent(BView* view)
 			area.top - fScroll + kNoticeHeight - 1);
 		for (const NoticeRow& notice : fRows) {
 			if (area.Intersects(row)) {
-				view->SetHighColor(Theme::kSurface);
-				view->FillRoundRect(row.InsetByCopy(0, 1), S(8), S(8));
-				notice.Draw(view, row);
+				bool pressed = fTracking && !fListDrag && notice.serial == fPressedNotice;
+				BRect face = row.OffsetByCopy(pressed ? fSwipe : 0, 0);
+				view->SetHighColor(pressed ? Theme::kSurfaceRaised : Theme::kSurface);
+				view->FillRoundRect(face.InsetByCopy(0, 1), S(8), S(8));
+				notice.Draw(view, face);
 			}
 			row.OffsetBy(0, kNoticeHeight);
 		}

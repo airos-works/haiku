@@ -54,6 +54,7 @@ private:
 			std::vector<NoticeRow> fRows;
 			float				fScroll = 0;
 			float				fStartScroll = 0;
+			float				fSwipe = 0;
 			int64				fPressedNotice = -1;
 			bool				fListDrag = false;
 			bool				fClearPressed = false;

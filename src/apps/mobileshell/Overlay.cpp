@@ -13,12 +13,10 @@
 #include <Bitmap.h>
 #include <InterfaceDefs.h>
 #include <MessageRunner.h>
+#include <MobileKit.h>
 #include <Screen.h>
 
 #include <algorithm>
-
-
-static const bigtime_t kAnimationDuration = 250000;
 
 
 OverlayView::OverlayView(BRect frame, const char* name)
@@ -85,8 +83,8 @@ OverlayView::MessageReceived(BMessage* message)
 	// By the clock rather than a step a frame, so it takes as long however
 	// often the frames come; easing out (cubic), it slows as it arrives.
 	float t = std::min(1.0f,
-		(float)(system_time() - fStart) / kAnimationDuration);
-	float eased = 1 - (1 - t) * (1 - t) * (1 - t);
+		(float)(system_time() - fStart) / BMobileKit::Motion::Transition);
+	float eased = BMobileKit::Detail::EaseOut(t);
 	float target = fOpening ? 1 : 0;
 	fProgress = fFrom + (target - fFrom) * eased;
 	Render();
@@ -146,6 +144,13 @@ OverlayView::StartAnimation(bool opening)
 	fFrom = fProgress;
 	fStart = system_time();
 	delete fAnimation;
+	if (BMobileKit::ReduceMotion()) {
+		fAnimation = NULL;
+		fProgress = opening ? 1 : 0;
+		Render();
+		AnimationDone(opening);
+		return;
+	}
 	BMessage tick(kMsgAnimate);
 	fAnimation = new BMessageRunner(BMessenger(this), &tick, 16000);
 	Render();

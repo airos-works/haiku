@@ -393,9 +393,11 @@ public:
 
 
 int
-main()
+main(int argc, char** argv)
 {
 	PlaygroundApp app;
+	if (argc >= 2 && strcmp(argv[1], "--visual-test") == 0)
+		return RunVisualMatrix(argc >= 3 ? argv[2] : NULL);
 	app.Run();
 	return 0;
 }

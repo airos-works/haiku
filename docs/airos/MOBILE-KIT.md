@@ -197,3 +197,16 @@ zoom hook scales the content view's drawing. A subclass that lays out its
 own document can override `Zoomed(scale, center)` and update its preferred
 size. The scroll view keeps the content point under the moving midpoint.
 MobilePlayground's Both ways page demonstrates this on its labeled grid.
+
+## Shared controls and feedback (version 6)
+
+Use the [mobile design guide](MOBILE-DESIGN.md) for metrics, semantic colors, animation timing, accessibility and the visual test procedure. The [interaction demos](../../src/apps/playground/InteractionDemos.cpp) show message handling and ownership.
+
+- Checkbox and RadioGroup send their value through BControl. Add options to a group before setting its zero-based selection. A removable Chip sends `remove` and leaves mutation to the owner. Delete and Backspace request removal.
+- RangeSlider sends `lower` and `upper`. SetRange clamps the endpoints and prevents crossing. Space or Return switches handles. Home and End move the active handle to its limit.
+- ExpansionPanel owns its body and changes visibility on activation. InlineBanner and EmptyState accept an optional action control. SkeletonView reserves rows without an animation timer.
+- Pass a Tone when setting a badge. Use AddArchiveAction and AddFavouriteAction to label secondary row actions. SetDeleteMessage defines the trailing button. Only SetSwipeToDismiss(true) opts a reversible row into full-swipe dismissal. ClearSwipe closes the actions.
+- ShowToast(owner, text, target, undo) displays a six-second Snackbar. Construct Snackbar directly for another label or duration. Include the affected record's stable identifier in the message. The app owns the operation and its expiry.
+- Give BottomSheet an owner, title and content view, then call Open() or Open(true) to start expanded. The sheet owns and scrolls its content. A tap on the grip toggles heights. Drag down to dismiss, or use Back, Escape or Close.
+- Add a ContextMenu as a view filter and give it actions before attachment. A hold, secondary click or Shift+F10 opens an ActionSheet. Actions carry the original item index where applicable. Resolve that index against the original data snapshot.
+- Scroll retains the BScrollView return type and its range and proportion APIs. In a mobile presentation it uses the available width and shows temporary scroll indicators. The desktop keeps native scrollbars.

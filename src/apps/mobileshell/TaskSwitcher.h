@@ -29,7 +29,9 @@ public:
 								TaskSwitcherView(BRect frame);
 	virtual						~TaskSwitcherView();
 
+	virtual	void				MessageReceived(BMessage* message);
 	virtual	void				MouseDown(BPoint where);
+	virtual	void				MouseMoved(BPoint where, uint32 transit, const BMessage* drag);
 	virtual	void				MouseUp(BPoint where);
 
 			void				Open(const std::vector<TrackedWindow>& windows);
@@ -43,6 +45,7 @@ protected:
 private:
 	struct Card {
 		int32		token;
+		BMessenger	window;
 		BString		title;
 		BString		signature;
 		bool		mobile;
@@ -66,6 +69,13 @@ private:
 			BPoint			fDown;
 			int32				fPressed;
 			bool				fPressedClose;
+			float				fLift = 0;
+			int64				fSerial = 0;
+			struct PendingClose {
+				BMessenger window;
+				int64 serial;
+			};
+			std::map<int32, PendingClose> fPending;
 };
 
 

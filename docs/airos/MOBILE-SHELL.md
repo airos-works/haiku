@@ -233,3 +233,9 @@ Deskbar, to give it back, and to fit a tablet's screen.
   a key towards its corners; none of its code or layouts is used.
 - Emoji: Unicode's emoji-test.txt (Unicode License;
   `tools/make-emoji-data.py` makes `EmojiData.h` from it).
+
+## Notification and task gestures
+
+Use the plus button on a banner to read more and show up to three quick actions. A response delivers the existing one-based button number to the sender. Tapping the body still offers the full menu. Swipe horizontally across a banner or a notification in the drawer to dismiss it. Undo restores it to the drawer before the shell reports closure. Replacement notices have independent serial numbers.
+
+In Open applications, swipe a card upward to start a six-second close request. Tap the pending card to undo. The shell uses the original window messenger for the normal quit request, so the application's save prompts still apply. Horizontal swipes continue to page between cards. The explicit close button retains its immediate behavior.

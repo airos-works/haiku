@@ -34,29 +34,50 @@ public:
 	const MobileNotice& Add(const BMessage& archive);
 	void Remove(int64 serial, int32 button, bool byUser);
 	void Clear(bool byUser);
+	void Defer(int64 serial) { fPending = serial; }
+	int64 Pending() const { return fPending; }
+	void CommitDismissal();
 	std::vector<NoticeRow> Rows() const;
 	std::map<BString, int32> Counts() const;
 
 private:
 	std::vector<MobileNotice> fNotices;
 	int64 fSerial = 0;
+	int64 fPending = -1;
 };
 
 class NotificationBanner : public BView {
 public:
 	NotificationBanner(BRect frame);
-	void SetNotice(const NoticeRow& row);
+	void SetNotice(const MobileNotice& notice, bool undo = false);
+	float Height(float width) const;
+	virtual void MessageReceived(BMessage* message);
+	virtual void MouseMoved(BPoint where, uint32 transit, const BMessage* drag);
 	virtual void Draw(BRect update);
 	virtual void MouseDown(BPoint where);
 	virtual void MouseUp(BPoint where);
 
 private:
-	NoticeRow fRow;
+	int32 _DetailLines(float width, BView* view) const;
+	BRect _ActionFrame(int32 index) const;
+	int32 _Hit(BPoint where) const;
+	void _Swipe();
+
+	NoticeRow fRow = {};
+	std::vector<BString> fActions;
+	bool fExpanded = false;
+	bool fUndo = false;
+	BPoint fDown;
+	float fOffset = 0;
+	int32 fHit = -1;
 	int64 fPressed = -1;
 };
 
 enum {
 	kOpenNotice = 'nOpn',
+	kDismissNotice = 'nDis',
+	kRestoreNotice = 'nRes',
+	kResizeNotice = 'nSiz',
 	kChooseNotice = 'nAct',
 	kClearNotices = 'nClr'
 };
