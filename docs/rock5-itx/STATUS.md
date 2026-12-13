@@ -3517,3 +3517,17 @@ The remote fixture does not measure the analog waveform outside the jack.
 Capture, mixer controls, additional rates and formats, DMA, HDMI/DisplayPort
 audio and S/PDIF remain open. [AUDIO.md](AUDIO.md) records the implementation,
 Linux oracle, failed first attempts, final evidence and exact scope.
+
+## RK3588 codec completion interrupts and job locks (2026-12-13)
+
+The [ROCK 5 ITX tests on 26 and 27 November](https://github.com/airos-works/haiku/issues/182)
+record about 85,000 VPU jobs with correct decoded output, no missed or
+stray interrupts and no block falling back to polling. Those runs used
+both per-domain job locks and completion interrupts. The qualified
+decode and encode profiles now select those same settings by default.
+The arm64 driver build and the host completion test with ASan and UBSan
+passed on 13 December. There was no new board run that day.
+
+To restore polling, set `completion_interrupts false` in the
+`rk3588_vpu` driver settings. Use `parallel_blocks false` to serialize
+encode and decode jobs. The Mali GPU settings are independent.

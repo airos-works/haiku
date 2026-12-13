@@ -139,10 +139,10 @@ static DmaBuffer* FindTeamBuffer(team_id owner, uint32_t handle);
 // #pragma mark - per-domain job locks and completion interrupts (#182)
 
 
-/*!	Both are off unless the driver settings switch them on
-	("parallel_blocks true", "completion_interrupts true"); off, every job
-	runs start to finish under sHardwareLock and polls its status word, as
-	it always did.
+/*!	On the qualified ROCK 5 profiles, separate job locks and completion
+	interrupts are enabled by default. Set "parallel_blocks false" to hold
+	sHardwareLock for the entire job, or "completion_interrupts false"
+	to poll the status word.
 
 	parallel_blocks: a job holds the lock of its power domain and lets go
 	of sHardwareLock while the block works. RKVDEC0 and AV1 are children of
@@ -2509,6 +2509,8 @@ InitDriver(device_node* node, void** cookie)
 	size_t poolMegabytes = 0;
 	device_node* parent = sDeviceManager->get_parent_node(node);
 	bool valid = ReadResources(parent, controller->resources);
+	sParallelBlocks = false;
+	sCompletionInterrupts = false;
 	void* settings = load_driver_settings("rk3588_vpu");
 	if (valid && settings != NULL) {
 		const char* profile = get_driver_parameter(settings, "power_profile", "", "");
@@ -2540,13 +2542,12 @@ InitDriver(device_node* node, void** cookie)
 		controller->encodeEnabled = strcmp(profile,
 			"rock5-itx-edk2-v1.1-rkvenc0-h264-h265") == 0
 			|| (profile[0] == '\0' && controller->decodeEnabled);
-		// #182, both off by default; see the job locks above.
-		sParallelBlocks = get_driver_boolean_parameter(settings,
-			"parallel_blocks", false, false);
-		sCompletionInterrupts = get_driver_boolean_parameter(settings,
-			"completion_interrupts", false, false);
 		if (controller->decodeEnabled || controller->av1DecodeEnabled
 			|| controller->encodeEnabled) {
+			sParallelBlocks = get_driver_boolean_parameter(settings,
+				"parallel_blocks", true, true);
+			sCompletionInterrupts = get_driver_boolean_parameter(settings,
+				"completion_interrupts", true, true);
 			const char* pool = get_driver_parameter(settings, "dma_pool_mb",
 				NULL, NULL);
 			poolMegabytes = pool != NULL ? strtoul(pool, NULL, 10)

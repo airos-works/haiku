@@ -10,9 +10,9 @@
 namespace RK3588Vpu {
 
 /*!	Waiting for a codec block's completion interrupt instead of polling its
-	status word every 50 us (#182). Off unless "completion_interrupts true"
-	is in the rk3588_vpu driver settings; then the polled loops in driver.cpp
-	are not used for a block whose handler is installed.
+	status word every 50 us (#182). A block without an installed handler
+	still polls, as do all blocks with "completion_interrupts false" in
+	the rk3588_vpu driver settings.
 
 	The interrupt never decides more than the poll did: the handler only
 	acts on the bits the poll takes as the end of a job (doneMask), records
