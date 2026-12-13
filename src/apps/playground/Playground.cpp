@@ -137,12 +137,7 @@ DemoPage::MessageReceived(BMessage* message)
 void
 DemoPage::AddSection(const char* title)
 {
-	BStringView* header = new BStringView("section", title);
-	BFont font(be_bold_font);
-	font.SetSize(ceilf(be_plain_font->Size() * 1.1f));
-	header->SetFont(&font);
-	header->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
-	fContent->GroupLayout()->AddView(header);
+	fContent->GroupLayout()->AddView(new BMobileKit::Detail::SectionHeading(title));
 }
 
 
