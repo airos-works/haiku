@@ -65,6 +65,7 @@ public:
 	static	int32				NotifyAll(const void* object, status_t result);
 
 			void				Add(ConditionVariableEntry* entry);
+			void				WaitForNotifications();
 			int32				EntriesCount()		{ return atomic_get(&fEntriesCount); }
 
 	// Convenience methods, no ConditionVariableEntry required.

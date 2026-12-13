@@ -292,6 +292,19 @@ ConditionVariable::Add(ConditionVariableEntry* entry)
 }
 
 
+/*! After the last waiter wakes, wait for the notifier to finish accessing
+    this anonymous condition variable before reinitializing or freeing it.
+    The caller must ensure that no new notifications can start.
+*/
+void
+ConditionVariable::WaitForNotifications()
+{
+	// _NotifyLocked() holds this lock with interrupts disabled across
+	// unblocking the waiter and the last access to the entry list.
+	InterruptsSpinLocker locker(fLock);
+}
+
+
 status_t
 ConditionVariable::Wait(uint32 flags, bigtime_t timeout)
 {
