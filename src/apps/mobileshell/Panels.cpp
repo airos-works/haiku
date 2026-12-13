@@ -387,17 +387,18 @@ BRect
 NavBarView::_ButtonFrame(int32 button) const
 {
 	BRect bounds = Bounds();
-	if (button == kKeyboard) {
-		return BRect(bounds.right - S(64), bounds.top, bounds.right,
-			bounds.bottom);
-	}
+	// Reserve the keyboard corner before placing the other buttons. On a
+	// phone the wide tablet hit area for Close would cover the keyboard.
+	float keyboard = bounds.right - S(64) + 1;
+	if (button == kKeyboard)
+		return BRect(keyboard, bounds.top, bounds.right, bounds.bottom);
 
-	// Three equal buttons in the middle of the panel, leaving the keyboard
-	// toggle its corner.
-	float width = S(160);
-	float center = floorf(bounds.Width() / 2) + (button - kHome) * S(200);
-	return BRect(center - width / 2, bounds.top, center + width / 2,
-		bounds.bottom);
+	float middle = floorf((bounds.left + bounds.right + 1) / 2);
+	float spacing = std::min(S(200), floorf((keyboard - middle) * 2 / 3));
+	float width = std::min(S(160), spacing);
+	float center = middle + (button - kHome) * spacing;
+	float left = center - floorf(width / 2);
+	return BRect(left, bounds.top, left + width - 1, bounds.bottom);
 }
 
 

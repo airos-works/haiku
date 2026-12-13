@@ -20,6 +20,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 
 
 static const char* kSignature = "application/x-vnd.airOS-MobilePlayground";
@@ -69,20 +70,30 @@ MakeSampleIcon(float size, bool colour)
 	BView* view = new BView(bounds, "icon", B_FOLLOW_NONE, 0);
 	bitmap->AddChild(view);
 	if (bitmap->Lock()) {
-		view->SetDrawingMode(B_OP_COPY);
-		view->SetHighColor(0, 0, 0, 0);
-		view->FillRect(bounds);
+		memset(bitmap->Bits(), 0, bitmap->BitsLength());
+		// A framed landscape. Leave the sky transparent for template tinting.
+		float unit = size / 24;
+		rgb_color ink = make_color(0, 0, 0);
 		view->SetDrawingMode(B_OP_ALPHA);
-		view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
-		// a sun over a hill
-		view->SetHighColor(colour ? make_color(250, 190, 40)
-			: make_color(0, 0, 0));
-		view->FillEllipse(BPoint(size * 0.68f, size * 0.32f), size * 0.18f,
-			size * 0.18f);
-		view->SetHighColor(colour ? make_color(60, 160, 80)
-			: make_color(0, 0, 0));
-		view->FillEllipse(BPoint(size * 0.4f, size * 1.05f), size * 0.62f,
-			size * 0.5f);
+		view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_COMPOSITE);
+		BRect frame = bounds.InsetByCopy(2 * unit, 4 * unit);
+		if (colour) {
+			view->SetHighColor(227, 245, 248);
+			view->FillRoundRect(frame, 2 * unit, 2 * unit);
+		}
+		view->SetHighColor(colour ? make_color(37, 92, 107) : ink);
+		view->SetPenSize(roundf(2 * unit));
+		view->StrokeRoundRect(frame, 2 * unit, 2 * unit);
+		view->SetPenSize(1);
+		view->SetHighColor(colour ? make_color(245, 166, 20) : ink);
+		view->FillEllipse(BPoint(16 * unit, 9 * unit), 2 * unit, 2 * unit);
+		view->SetHighColor(colour ? make_color(44, 145, 102) : ink);
+		BPoint peaks[] = {
+			BPoint(4 * unit, 17 * unit), BPoint(9 * unit, 10 * unit),
+			BPoint(14 * unit, 15 * unit), BPoint(16 * unit, 13 * unit),
+			BPoint(20 * unit, 17 * unit)
+		};
+		view->FillPolygon(peaks, 5);
 		view->Sync();
 		bitmap->Unlock();
 	}

@@ -380,11 +380,15 @@ KeyboardView::_Render(BView* view, BRect updateRect)
 		bool large = key.special == kCharacter || key.special == kCategory
 			|| (key.special == kNamed && (uint8)label[0] >= 0x80);
 		font.SetSize(F(large ? 26 : 18));
+		// Leave room for the layout name on narrow phone space bars.
+		float available = key.frame.Width() - S(4);
+		if (key.special == kSpace && font.StringWidth(label.String()) > available)
+			font.SetSize(F(15));
 		view->SetFont(&font);
 		font.GetHeight(&height);
 		view->SetHighColor(key.special == kSpace ? Theme::kTextDim : Theme::kText);
 		view->SetLowColor(fill);
-		view->TruncateString(&label, B_TRUNCATE_END, key.frame.Width() - S(4));
+		view->TruncateString(&label, B_TRUNCATE_END, available);
 		view->DrawString(label.String(), BPoint(key.frame.left
 				+ floorf((key.frame.Width() - font.StringWidth(label.String())) / 2),
 			key.frame.top + floorf((key.frame.Height() + height.ascent

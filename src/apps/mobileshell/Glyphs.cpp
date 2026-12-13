@@ -140,18 +140,8 @@ draw_glyph(BView* view, Glyph glyph, BRect frame, rgb_color color, float level)
 			break;
 
 		case kGlyphKeyboard:
-		{
-			view->StrokeRoundRect(pen.R(0.08f, 0.26f, 0.92f, 0.74f), pen.L(0.06f),
-				pen.L(0.06f));
-			for (int row = 0; row < 2; row++) {
-				for (int col = 0; col < 5; col++) {
-					BPoint p = pen.P(0.22f + col * 0.14f, 0.4f + row * 0.13f);
-					view->FillEllipse(p, pen.size * 0.55f, pen.size * 0.55f);
-				}
-			}
-			pen.Line(0.32f, 0.63f, 0.68f, 0.63f);
+			BMobileKit::DrawGlyph(view, BMobileKit::B_GLYPH_KEYBOARD, box, color);
 			break;
-		}
 
 		case kGlyphCamera:
 			BMobileKit::DrawGlyph(view, BMobileKit::B_GLYPH_CAMERA, box, color);
