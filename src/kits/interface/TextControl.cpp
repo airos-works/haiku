@@ -1325,13 +1325,17 @@ BTextControl::LabelLayoutItem::LabelLayoutItem(BMessage* from)
 	fFrame()
 {
 	from->FindRect(kFrameField, &fFrame);
+
+	// The control sets fParent in its AllUnarchived(). The archive can
+	// come from another team and name this item without its control:
+	// the items then stay hidden and take no space.
 }
 
 
 bool
 BTextControl::LabelLayoutItem::IsVisible()
 {
-	return !fParent->IsHidden(fParent);
+	return fParent != NULL && !fParent->IsHidden(fParent);
 }
 
 
@@ -1353,7 +1357,8 @@ void
 BTextControl::LabelLayoutItem::SetFrame(BRect frame)
 {
 	fFrame = frame;
-	fParent->_UpdateFrame();
+	if (fParent != NULL)
+		fParent->_UpdateFrame();
 }
 
 
@@ -1374,6 +1379,9 @@ BTextControl::LabelLayoutItem::View()
 BSize
 BTextControl::LabelLayoutItem::BaseMinSize()
 {
+	if (fParent == NULL)
+		return BSize(-1, -1);
+
 	fParent->_ValidateLayoutData();
 
 	if (!fParent->Label())
@@ -1409,6 +1417,9 @@ BTextControl::LabelLayoutItem::BaseAlignment()
 BRect
 BTextControl::LabelLayoutItem::FrameInParent() const
 {
+	if (fParent == NULL)
+		return fFrame;
+
 	return fFrame.OffsetByCopy(-fParent->Frame().left, -fParent->Frame().top);
 }
 
@@ -1461,7 +1472,7 @@ BTextControl::TextViewLayoutItem::TextViewLayoutItem(BMessage* from)
 bool
 BTextControl::TextViewLayoutItem::IsVisible()
 {
-	return !fParent->IsHidden(fParent);
+	return fParent != NULL && !fParent->IsHidden(fParent);
 }
 
 
@@ -1483,7 +1494,8 @@ void
 BTextControl::TextViewLayoutItem::SetFrame(BRect frame)
 {
 	fFrame = frame;
-	fParent->_UpdateFrame();
+	if (fParent != NULL)
+		fParent->_UpdateFrame();
 }
 
 
@@ -1504,6 +1516,9 @@ BTextControl::TextViewLayoutItem::View()
 BSize
 BTextControl::TextViewLayoutItem::BaseMinSize()
 {
+	if (fParent == NULL)
+		return BSize(-1, -1);
+
 	fParent->_ValidateLayoutData();
 
 	BSize size = fParent->fLayoutData->text_view_min;
@@ -1545,6 +1560,9 @@ BTextControl::TextViewLayoutItem::BaseAlignment()
 BRect
 BTextControl::TextViewLayoutItem::FrameInParent() const
 {
+	if (fParent == NULL)
+		return fFrame;
+
 	return fFrame.OffsetByCopy(-fParent->Frame().left, -fParent->Frame().top);
 }
 
