@@ -36,7 +36,7 @@ static void setScan(void*, sem_id id)
     else { assert(id == 5 && workers == 1); registered = 1; }
 }
 static mmc_bus_interface controller = {{}, nullptr, nullptr, nullptr, setScan,
-    nullptr, nullptr, nullptr, nullptr};
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 struct device_manager_info {
     device_node node;
     device_node* get_parent_node(device_node*) { references++; return &node; }
@@ -48,9 +48,16 @@ struct device_manager_info {
 };
 static device_manager_info manager;
 device_manager_info* gDeviceManager = &manager;
+#include "sdio.h"
+#include "sdio_card.h"
+struct ConditionVariable { void Init(void*, const char*) {} };
+struct mutex { bool initialized = false; };
+static void mutex_init(mutex* m, const char*) { m->initialized = true; }
+static void mutex_destroy(mutex* m) { assert(m->initialized); m->initialized = false; }
 #define MMC_BUS_H
 #include "bus.h"
 status_t MMCBus::_WorkerThread(void*) { return B_OK; }
+void MMCBus::_StopSdioInterrupts() { assert(fSdioInterruptThread == -1); }
 #include "bus.inc"
 
 int main()

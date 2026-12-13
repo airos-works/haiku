@@ -60,6 +60,7 @@ class MMCTests(unittest.TestCase):
     def test_disk_geometry_and_flush(self):
         def prepare(root, source):
             directory = source / 'src/add-ons/kernel/drivers/disk/mmc'
+            (root / 'sd_erase_range.h').write_bytes((directory / 'sd_erase_range.h').read_bytes())
             header = (directory / 'mmc_disk.h').read_text()
             (root / 'mmc_disk.h').write_text('\n'.join(
                 line for line in header.splitlines() if not line.startswith('#include')))
@@ -76,6 +77,10 @@ class MMCTests(unittest.TestCase):
         def prepare(root, source):
             directory = source / 'src/add-ons/kernel/bus_managers/mmc'
             header = (directory / 'mmc_bus.h').read_text()
+            for header_path in (source / 'headers/private/drivers/sdio.h', directory / 'sdio_card.h'):
+                (root / header_path.name).write_text('\n'.join(
+                    line for line in header_path.read_text().splitlines()
+                    if not line.startswith('#include')))
             (root / 'bus.h').write_text('#ifndef MMC_TEST_BUS_H\n#define MMC_TEST_BUS_H\n'
                                        + header[header.index('extern device_manager_info'):])
             code = (directory / 'mmc_bus.cpp').read_text()
@@ -94,7 +99,8 @@ class MMCTests(unittest.TestCase):
             code = (source / 'src/add-ons/kernel/busses/mmc/sdhci_dma.cpp').read_text()
             # The allocator is unchanged; only the ARM cache instructions and
             # kernel VM primitives are replaced by observed host fixtures.
-            (root / 'dma.inc').write_text(code[code.index('status_t\nsdhci_allocate_dma'):])
+            (root / 'dma.inc').write_text(code[
+                code.index('status_t\nsdhci_allocate_dma'):code.index('sdhci_dma_mode\nsdhci_read_dma_mode')])
         self.compile_run('test_mmc_dma', prepare, 'SDHCI DMA allocation and cleanup passed')
 
     def test_dma_resource_low_address_bounds(self):
@@ -124,6 +130,8 @@ class MMCTests(unittest.TestCase):
             code = (source / 'src/add-ons/kernel/bus_managers/mmc/mmc_bus.cpp').read_text()
             (root / 'width.inc').write_text(code[
                 code.index('static status_t\nverify_mmc_extended_csd'):
+                code.index('static status_t\nconfigure_sd_high_speed')] + code[
+                code.index('static status_t\nconfigure_mmc_width'):
                 code.index('static status_t\ninitialize_mmc')])
         self.compile_run('test_mmc_width', prepare, 'MMC width sequencing and data corruption rejection passed')
 
@@ -134,7 +142,7 @@ class MMCTests(unittest.TestCase):
             module = (directory / 'mmc_module.cpp').read_text()
             (root / 'cache_busy.inc').write_text(
                 code[code.index('status_t\nMMCBus::ExecuteCommand'):
-                     code.index('status_t\nMMCBus::DoIO')]
+                     code.index('status_t\nMMCBus::Erase')]
                 + module[module.index('static status_t\nmmc_bus_execute_command'):
                          module.index('static status_t\nmmc_bus_do_io')])
         self.compile_run('test_mmc_cache_busy', prepare,
@@ -145,6 +153,8 @@ class MMCTests(unittest.TestCase):
             code = (source / 'src/add-ons/kernel/bus_managers/mmc/mmc_bus.cpp').read_text()
             (root / 'cache_config.inc').write_text(code[
                 code.index('static status_t\nverify_mmc_extended_csd'):
+                code.index('static status_t\nconfigure_sd_high_speed')] + code[
+                code.index('static status_t\nconfigure_mmc_width'):
                 code.index('static status_t\ninitialize_mmc')])
         self.compile_run('test_mmc_cache_config', prepare,
                          'MMC cache capability and state verification passed')

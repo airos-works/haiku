@@ -58,7 +58,7 @@ int main()
         if (fault == "alignment") mapping.address += 512;
         if (fault == "too-high") mapping.address = UINT64_C(0x100000000);
         area_id area = -1; void* memory = nullptr; phys_addr_t address = 0;
-        status_t status = sdhci_allocate_dma(&area, &memory, &address);
+        status_t status = sdhci_allocate_dma(&area, &memory, &address, 0);
         bool success = fault.empty() || fault == "last-page";
         assert((status == B_OK) == success);
         if (success) {

@@ -30,6 +30,7 @@ struct MutexLocker { explicit MutexLocker(mutex&) {} };
 template<class T> struct DoublyLinkedListLinkImpl {};
 template<class T> struct DoublyLinkedList {
     std::vector<T*> entries;
+    int32 Count() const { return entries.size(); }
     T* Head() { return entries.empty() ? nullptr : entries.front(); }
     T* RemoveHead() {
         T* item = Head();

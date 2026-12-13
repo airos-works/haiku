@@ -62,6 +62,7 @@ struct device_manager_info {
 static device_manager_info manager;
 static device_manager_info* sDeviceManager = &manager;
 #include "mmc_disk.h"
+#include "sd_erase_range.h"
 #include "disk.inc"
 
 struct CommandRecord { uint16 rca; uint8 command; uint32 argument; };
@@ -91,7 +92,7 @@ static status_t execute(device_node*, void*, uint16 rca, uint8 command, uint32 a
     return B_OK;
 }
 static void setWidth(device_node*, void*, int width) { assert(width == 4); busWidth = width; }
-static mmc_device_interface interface = {{}, execute, nullptr, setWidth};
+static mmc_device_interface interface = {{}, execute, nullptr, setWidth, nullptr};
 
 struct Fixture {
     mmc_disk_driver_info info{};
@@ -143,7 +144,11 @@ int main()
       assert(f.info.DeviceSize() == (int64_t(8) << 30));
       assert(commands[1].command == 55 && commands[2].command == 6 && commands[2].argument == 2);
       size_t before = commands.size();
-      assert(mmc_flush_cache(&f.info) == B_NOT_SUPPORTED && commands.size() == before);
+      fault = "delayed";
+      assert(mmc_flush_cache(&f.info) == B_OK && statusPolls == 3);
+      assert(commands.size() == before + 3);
+      for (size_t i = before; i < commands.size(); i++)
+          assert(commands[i].command == SEND_STATUS);
       mmc_block_free(handle);
     }
     for (bool enabled : {false, true}) {
