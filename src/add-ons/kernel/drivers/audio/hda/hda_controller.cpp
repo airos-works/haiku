@@ -885,6 +885,12 @@ hda_stream_start(hda_controller* controller, hda_stream* stream)
 	stream->frames_count = 0;
 	stream->last_link_frame_position = 0;
 
+	// A completion from the previous run can still be pending. If the
+	// interrupt arrives after running is set, it would wake buffer_exchange()
+	// before the new stream has completed a buffer.
+	stream->Write8(HDAC_STREAM_STATUS, STATUS_BUFFER_COMPLETED
+		| STATUS_FIFO_ERROR | STATUS_DESCRIPTOR_ERROR);
+
 	controller->Write32(HDAC_INTR_CONTROL, controller->Read32(HDAC_INTR_CONTROL)
 		| (1 << (stream->offset / HDAC_STREAM_SIZE)));
 	stream->Write8(HDAC_STREAM_CONTROL0, stream->Read8(HDAC_STREAM_CONTROL0)
