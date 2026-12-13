@@ -29,6 +29,9 @@ struct drm_haiku_map {
 
 #define DRM_HAIKU_MAP_WRITE	0x1
 #define DRM_HAIKU_MAP_CLONEABLE	0x2	/* other teams may clone the area */
+/* amdgpu: allow a renderer with a writable clone of this whole mapping
+ * to import the underlying buffer object through GEM_USERPTR. */
+#define DRM_HAIKU_MAP_SHARE_BO	0x4
 
 struct drm_haiku_unmap {
 	__u64 address;		/* in: address DRM_HAIKU_IOCTL_MAP returned */

@@ -268,7 +268,8 @@ create_host_buffer(uint64 size, GpuBuffer& buffer)
 /*!	System memory (GTT) the GPU reads and writes and the CPU caches, mapped
 	for both; or video memory, mapped for the GPU only. */
 static status_t
-create_gpu_buffer(uint64 size, uint32 domain, GpuBuffer& buffer)
+create_gpu_buffer(uint64 size, uint32 domain, GpuBuffer& buffer,
+	bool share = false)
 {
 	memset(&buffer, 0, sizeof(buffer));
 	size = (size + B_PAGE_SIZE - 1) & ~(uint64)(B_PAGE_SIZE - 1);
@@ -296,6 +297,8 @@ create_gpu_buffer(uint64 size, uint32 domain, GpuBuffer& buffer)
 			map.offset = mmap.out.addr_ptr;
 			map.size = size;
 			map.flags = DRM_HAIKU_MAP_WRITE;
+			if (share)
+				map.flags |= DRM_HAIKU_MAP_SHARE_BO;
 			status = ioctl_amdgpu(DRM_HAIKU_IOCTL_MAP, &map);
 			if (status == B_OK)
 				buffer.address = (void*)(addr_t)map.address;
@@ -690,8 +693,11 @@ create_source(uint16 width, uint16 height, color_space space, bool shadow,
 		if (status != B_OK) {
 			TRACE("a %ux%u source in host memory failed (%s), it is a "
 				"buffer object\n", width, height, strerror(status));
+			// A direct renderer gets a writable clone of this source.
+			// Let it import the GTT object directly without wiring pages.
+			// Shadows and command buffers stay private.
 			status = create_gpu_buffer(size, AMDGPU_GEM_DOMAIN_GTT,
-				entry->buffer);
+				entry->buffer, true);
 		}
 	}
 	if (status != B_OK)
