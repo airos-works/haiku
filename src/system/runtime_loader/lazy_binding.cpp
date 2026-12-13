@@ -18,10 +18,6 @@
 #include "runtime_loader_private.h"
 
 
-// Whether programs bind their jump slots lazily when the environment does not
-// say (LD_BIND_LAZY, LD_BIND_NOW). Off until it has run on real machines.
-static const bool kLazyBindingDefault = false;
-
 #ifndef DT_FLAGS_1
 #	define DT_FLAGS_1	0x6ffffffb
 #endif
@@ -49,10 +45,7 @@ lazy_binding_requested()
 		return false;
 
 	const char* lazy = getenv("LD_BIND_LAZY");
-	if (lazy != NULL && lazy[0] != '\0')
-		return strcmp(lazy, "0") != 0;
-
-	return kLazyBindingDefault;
+	return lazy == NULL || strcmp(lazy, "0") != 0;
 }
 #endif
 

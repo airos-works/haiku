@@ -25,8 +25,10 @@ gcc $flags -DLAZY_MISSING "$source_dir/lazy_binding_test.c" \
 
 export LIBRARY_PATH=.:${LIBRARY_PATH:-/boot/system/lib}
 
-LD_BIND_LAZY=1 ./lazy_binding_test
+unset LD_BIND_LAZY LD_BIND_NOW
 ./lazy_binding_test
+LD_BIND_LAZY=1 ./lazy_binding_test
+LD_BIND_NOW=1 ./lazy_binding_test
 
 missing="LIBRARY_PATH=libmissing:$LIBRARY_PATH"
 failures=0
@@ -47,16 +49,16 @@ expect()
 	fi
 }
 
-expect 0 "lazily bound program with an unresolvable slot starts" \
-	"$missing" LD_BIND_LAZY=1 ./lazy_binding_missing_test
+expect 0 "default binding lets a program with an unresolvable slot start" \
+	"$missing" ./lazy_binding_missing_test
 expect 127 "and ends when the slot is first called" \
-	"$missing" LD_BIND_LAZY=1 ./lazy_binding_missing_test call
+	"$missing" ./lazy_binding_missing_test call
 grep -q "lazy_missing_function" output.txt \
 	|| { echo "FAILED: no message naming the symbol"; failures=$((failures + 1)); }
-if env "$missing" ./lazy_binding_missing_test > /dev/null 2>&1; then
+if env "$missing" LD_BIND_LAZY=0 ./lazy_binding_missing_test > /dev/null 2>&1; then
 	echo "FAILED: eagerly bound, it started"; failures=$((failures + 1))
 else
-	echo "ok: eagerly bound (default), it does not start"
+	echo "ok: LD_BIND_LAZY=0 binds at load"
 fi
 if env "$missing" LD_BIND_LAZY=1 LD_BIND_NOW=1 ./lazy_binding_missing_test \
 		> /dev/null 2>&1; then

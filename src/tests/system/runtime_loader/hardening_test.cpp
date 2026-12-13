@@ -9,9 +9,9 @@
 
 	- RELRO: the PT_GNU_RELRO pages of the program and of libroot are
 	  read-only once they are relocated, a write there kills the team with
-	  SIGSEGV, and that also holds in a program bound lazily (the test is
-	  linked with -z relro but without -z now, and runs itself again with
-	  LD_BIND_LAZY=1).
+	  SIGSEGV, for both lazy and eager binding. The program is linked
+	  with -z relro and -z lazy and runs itself again with LD_BIND_LAZY=1
+	  and LD_BIND_NOW=1.
 	- Stacks: the main thread's stack and those of a pthread and of a
 	  spawn_thread() thread are not executable, and the program and libroot
 	  are marked so (PT_GNU_STACK without PF_X).
@@ -398,9 +398,9 @@ check_fortify()
 
 
 static int
-run_lazily(const char* self)
+run_with_binding(const char* self, bool lazy)
 {
-	const char* arguments[] = { self, "lazy", NULL };
+	const char* arguments[] = { self, lazy ? "lazy" : "now", NULL };
 
 	int count = 0;
 	while (environ[count] != NULL)
@@ -414,7 +414,7 @@ run_lazily(const char* self)
 		if (strncmp(environ[i], "LD_BIND_", 8) != 0)
 			environment[index++] = environ[i];
 	}
-	environment[index++] = "LD_BIND_LAZY=1";
+	environment[index++] = lazy ? "LD_BIND_LAZY=1" : "LD_BIND_NOW=1";
 	environment[index] = NULL;
 
 	pid_t child;
@@ -454,7 +454,14 @@ main(int argc, char** argv)
 		return sFailures == 0 ? 0 : 1;
 	}
 
-	check_relro("now");
+	if (argc > 1 && strcmp(argv[1], "now") == 0) {
+		check_relro("now");
+		run_child("now: a write to the program's RELRO range faults",
+			&child_write_relro, SIGSEGV);
+		return sFailures == 0 ? 0 : 1;
+	}
+
+	check_relro("default");
 	run_child("a write to the program's RELRO range faults",
 		&child_write_relro, SIGSEGV);
 	run_child("a write to libroot's RELRO range faults",
@@ -474,7 +481,9 @@ main(int argc, char** argv)
 	check_stacks();
 	check_fortify();
 
-	int lazy = run_lazily(argv[0]);
+	int eager = run_with_binding(argv[0], false);
+	check(eager == 0, "the program bound eagerly (LD_BIND_NOW=1) passed");
+	int lazy = run_with_binding(argv[0], true);
 	check(lazy == 0, "the program bound lazily (LD_BIND_LAZY=1) passed");
 
 	printf("hardening_test: %s (%d failed)\n",
