@@ -14,7 +14,11 @@ struct W1C32 {
     void operator=(uint32 value) { bits &= ~value; }
     void operator|=(uint32 value) { *this = bits | value; }
 };
-struct Fifo32 { uint32 unused; operator uint32() const { return readFifo(); } };
+struct Fifo32 {
+    uint32 bits;
+    operator uint32() const { return readFifo(); }
+    void operator=(uint32 value) { bits = value; }
+};
 static bigtime_t now;
 static std::function<void()> onAdd, onWait, onPublish;
 struct ConditionVariableEntry {
@@ -26,6 +30,8 @@ struct ConditionVariableEntry {
     }
 };
 struct ConditionVariable {
+    unsigned wakes = 0;
+    void NotifyOne() { ++wakes; }
     void Init(void*, const char*) {}
     void Add(ConditionVariableEntry*) {
         if (onAdd) { auto callback = onAdd; onAdd = {}; callback(); }
@@ -64,9 +70,29 @@ struct IOOperation {
     const generic_io_vec* Vecs() const { return vecs.data(); }
     size_t VecCount() const { return vecs.size(); }
 };
+constexpr int B_PAGE_SIZE = 4096, B_RELATIVE_TIMEOUT = 2;
+using cpu_status = int;
+struct spinlock { bool held; };
+#define B_INITIALIZE_SPINLOCK(lock) ((lock)->held = false)
+static cpu_status disable_interrupts() { return 0; }
+static void restore_interrupts(cpu_status) {}
+static void acquire_spinlock(spinlock* lock) { assert(!lock->held); lock->held = true; }
+static void release_spinlock(spinlock* lock) { assert(lock->held); lock->held = false; }
+struct InterruptsSpinLocker {
+    spinlock* lock;
+    explicit InterruptsSpinLocker(spinlock& l) : lock(&l) { acquire_spinlock(lock); }
+    void Unlock() { release_spinlock(lock); lock = nullptr; }
+    ~InterruptsSpinLocker() { if (lock) Unlock(); }
+};
+static void spin(bigtime_t delay) { snooze(delay); }
+#define B_HOST_TO_LENDIAN_INT32(x) (x)
+#define B_LENDIAN_TO_HOST_INT32(x) (x)
 #define private public
 #include "sdhci.h"
 #undef private
+sdhci_dma_mode sdhci_read_dma_mode() { return {}; }
+status_t sdhci_allocate_dma(area_id*, void**, phys_addr_t*, size_t) { return B_NO_MEMORY; }
+void sdhci_clean_dma_alias(phys_addr_t, size_t) { assert(false); }
 #include "sdhci.inc"
 
 struct Submitted { uint16 command; uint32 argument, address; uint16 mode, blocks; };
@@ -256,7 +282,44 @@ int main()
         Fixture f(failure, true);
         assert(f.controller->InitCheck() != B_OK && now <= 200000);
     }
-    { Fixture f("", true); assert(f.controller->InitCheck() == B_OK); }
+    { Fixture f("", true);
+      assert(f.controller->InitCheck() == B_OK);
+      assert(bus->_PollInterval() == 100000);
+      onWait = [] {
+          assert(bus->fPollWake.wakes == 1 && bus->_PollInterval() == 100);
+          regs->interrupt_status.bits = SDHCI_INT_CMD_CMP;
+          bus->HandleInterrupt(); // fallback poll, not evidence of a working IRQ
+      };
+      assert(bus->WaitForCompletion(SDHCI_INT_CMD_CMP, 1000) == B_OK);
+      assert(bus->_PollInterval() == 100000 && !bus->fInterruptArrived);
+      assert(bus->WaitForCompletion(SDHCI_INT_TRANS_CMP, 1000) == B_TIMED_OUT);
+      assert(bus->_PollInterval() == 100000 && bus->fPollWake.wakes == 2);
+      int callbacks = 0;
+      bus->SetSdioInterruptHandler([](void* data) {
+          assert(!bus->fInterruptLock.held && !bus->fSdioInterruptEnabled);
+          ++*static_cast<int*>(data);
+          regs->interrupt_status.bits &= ~SDHCI_INT_CARD_INT;
+          bus->EnableSdioInterrupt(true);
+      }, &callbacks);
+      bus->EnableSdioInterrupt(true);
+      assert(bus->_PollInterval() == 100 && bus->fPollWake.wakes == 3);
+      regs->interrupt_status.bits = SDHCI_INT_CARD_INT;
+      assert(bus->HandleInterrupt() == B_HANDLED_INTERRUPT);
+      assert(callbacks == 1 && bus->fSdioInterruptEnabled && bus->fPollWake.wakes == 4);
+      bus->EnableSdioInterrupt(false);
+      bus->SetSdioInterruptHandler(nullptr, nullptr);
+      assert(bus->_PollInterval() == 100000);
+      regs->interrupt_status.bits = SDHCI_INT_TRANS_CMP;
+      assert(sdhci_generic_interrupt(bus) == B_HANDLED_INTERRUPT);
+      assert(bus->fInterruptArrived);
+      atomic_set(&bus->fCommandResult, 0);
+      onWait = [] {
+          assert(bus->_PollInterval() == 100000 && bus->fPollWake.wakes == 4);
+          regs->interrupt_status.bits = SDHCI_INT_CMD_CMP;
+          sdhci_generic_interrupt(bus);
+      };
+      assert(bus->WaitForCompletion(SDHCI_INT_CMD_CMP, 1000) == B_OK);
+    }
     for (card_type type : {CARD_TYPE_MMC, CARD_TYPE_MMC_EXTENDED_CAPACITY}) {
         Fixture f;
         bus->SetCardType(type);
@@ -380,7 +443,7 @@ int main()
       assert((((raw >> 8) & 255) | ((raw & 0xc0) << 2)) == 250);
     }
     for (const char* failure : {"", "platform-clock"}) {
-        sdhci_platform_info platform = {platformClock, nullptr, true, true, 375, 0};
+        sdhci_platform_info platform = {platformClock, nullptr, true, true, 375, 0, false, nullptr, false};
         Fixture f(failure, false, &platform);
         if (fault == "platform-clock") {
             assert(bus->InitCheck() == B_IO_ERROR && !(regs->clock_control.Bits() & 4));

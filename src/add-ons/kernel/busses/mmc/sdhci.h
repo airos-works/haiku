@@ -107,6 +107,7 @@ class SdhciBus {
 									size_t count, size_t index,
 									generic_size_t vecOffset,
 									generic_size_t length);
+			bigtime_t			_PollInterval();
 	static	status_t			_WorkerThread(void*);
 
 	private:
@@ -120,6 +121,8 @@ class SdhciBus {
 				// a command 6 now is SD_SWITCH_FUNCTION, not ACMD6
 			status_t			fStatus;
 			thread_id			fWorkerThread;
+			ConditionVariable	fPollWake;
+			int32				fWaitingForCompletion;
 			int32				fInterruptArrived;
 				// the installed handler has had work: the polling thread
 				// can rest

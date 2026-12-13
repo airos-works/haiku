@@ -22,6 +22,7 @@
 #include <ByteOrder.h>
 #include <KernelExport.h>
 #include <arch/atomic.h>
+#include <util/AutoLock.h>
 #include <vm/vm.h>
 
 #include "IOSchedulerSimple.h"
@@ -69,6 +70,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint32_t irq, bool poll,
 	fReadingDataBlock(false),
 	fStatus(B_OK),
 	fWorkerThread(-1),
+	fWaitingForCompletion(0),
 	fInterruptArrived(0),
 	fCardType(CARD_TYPE_UNKNOWN),
 	fPlatform(platform != NULL ? *platform : sdhci_platform_info{}),
@@ -98,6 +100,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint32_t irq, bool poll,
 	}
 
 	fInterruptNotifier.Init(this, "SDHCI interrupts");
+	fPollWake.Init(this, "SDHCI poll");
 
 	DisableInterrupts();
 
@@ -230,7 +233,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint32_t irq, bool poll,
 
 	if (poll) {
 		// Spawn a polling thread, as the interrupts may not arrive on ACPI
-		// machines. It slows down once one has (_WorkerThread()).
+		// machines. Only poll quickly on demand (_WorkerThread()).
 		fWorkerThread = spawn_kernel_thread(_WorkerThread, "SD bus poller",
 			B_NORMAL_PRIORITY, this);
 		if (fWorkerThread < B_OK)
@@ -249,9 +252,11 @@ SdhciBus::SdhciBus(struct registers* registers, uint32_t irq, bool poll,
 SdhciBus::~SdhciBus()
 {
 	fStatus = B_SHUTTING_DOWN;
-	status_t result;
-	if (fWorkerThread >= B_OK)
+	if (fWorkerThread >= B_OK) {
+		fPollWake.NotifyOne();
+		status_t result;
 		wait_for_thread(fWorkerThread, &result);
+	}
 
 	TerminateBus();
 
@@ -306,7 +311,16 @@ SdhciBus::WaitForCompletion(uint32_t mask, bigtime_t timeout)
 				!= 0 ? B_TIMED_OUT : B_IO_ERROR;
 		if ((result & mask) != 0)
 			return B_OK;
+		// The bus serializes commands. Wake the fallback poller only if
+		// the hardware interrupt hasn't proved itself yet.
+		bool poll = fWorkerThread >= B_OK && atomic_get(&fInterruptArrived) == 0;
+		if (poll) {
+			atomic_set(&fWaitingForCompletion, 1);
+			fPollWake.NotifyOne();
+		}
 		status_t status = waiter.Wait(B_ABSOLUTE_TIMEOUT, deadline);
+		if (poll)
+			atomic_set(&fWaitingForCompletion, 0);
 		if (status != B_OK && status != B_INTERRUPTED)
 			return status;
 	}
@@ -1017,6 +1031,8 @@ SdhciBus::EnableSdioInterrupt(bool enable)
 	memory_full_barrier();
 	release_spinlock(&fInterruptLock);
 	restore_interrupts(state);
+	if (enable && fWorkerThread >= B_OK && atomic_get(&fInterruptArrived) == 0)
+		fPollWake.NotifyOne();
 }
 
 
@@ -1233,6 +1249,10 @@ SdhciBus::HandleInterrupt()
 	}
 #endif
 	
+	// Serialize the real interrupt and ACPI poller through the register
+	// acknowledgements. A second reader of the same completion could
+	// otherwise clear the next command's interrupt.
+	InterruptsSpinLocker locker(fInterruptLock);
 	uint32_t intmask = fRegisters->interrupt_status;
 
 	// Shortcut: exit early if there is no interrupt or if the register is
@@ -1276,26 +1296,16 @@ SdhciBus::HandleInterrupt()
 		TRACE("Card presence interrupt handled\n");
 	}
 
-	if ((intmask & SDHCI_INT_CARD_INT) != 0) {
-		// The SDIO card's interrupt follows its DAT1 line: it is cleared
-		// only by disabling it, until the card's functions have been
-		// served. The handler (the MMC bus) has them served and enables it
-		// again. (The polling thread may get here as well as the interrupt.)
-		cpu_status state = disable_interrupts();
-		acquire_spinlock(&fInterruptLock);
-		bool enabled = fSdioInterruptEnabled;
-		if (enabled) {
-			fSdioInterruptEnabled = false;
-			fRegisters->interrupt_signal_enable &= ~SDHCI_INT_CARD_INT;
-			fRegisters->interrupt_status_enable &= ~SDHCI_INT_CARD_INT;
-			memory_full_barrier();
-		}
-		void (*handler)(void*) = fSdioHandler;
-		void* handlerData = fSdioHandlerData;
-		release_spinlock(&fInterruptLock);
-		restore_interrupts(state);
-		if (enabled && handler != NULL)
-			handler(handlerData);
+	void (*handler)(void*) = NULL;
+	void* handlerData = NULL;
+	if ((intmask & SDHCI_INT_CARD_INT) != 0 && fSdioInterruptEnabled) {
+		// DAT1 stays asserted until the function driver services it.
+		fSdioInterruptEnabled = false;
+		fRegisters->interrupt_signal_enable &= ~SDHCI_INT_CARD_INT;
+		fRegisters->interrupt_status_enable &= ~SDHCI_INT_CARD_INT;
+		memory_full_barrier();
+		handler = fSdioHandler;
+		handlerData = fSdioHandlerData;
 	}
 
 	uint32_t completion = intmask & (SDHCI_INT_CMD_CMP | SDHCI_INT_TRANS_CMP
@@ -1306,18 +1316,42 @@ SdhciBus::HandleInterrupt()
 		// command, otherwise this W1C could erase that command's completion.
 		fRegisters->interrupt_status = completion;
 		memory_full_barrier();
-		atomic_or(&fCommandResult, completion);
-		fInterruptNotifier.NotifyAll();
 	}
 
-	// Check that all interrupts have been cleared (we check all the ones we
-	// enabled, so that should always be the case)
-	intmask = fRegisters->interrupt_status & fRegisters->interrupt_signal_enable;
-	if (intmask != 0) {
-		ERROR("Remaining interrupts at end of handler: %x\n", intmask);
-	}
+	// Check only the signals we serviced, before publishing the result.
+	// A new command can complete as soon as the waiter sees it.
+	uint32_t remaining = intmask & fRegisters->interrupt_status
+		& fRegisters->interrupt_signal_enable;
+	if (completion != 0)
+		atomic_or(&fCommandResult, completion);
+	locker.Unlock();
+
+	if (completion != 0)
+		fInterruptNotifier.NotifyAll();
+	if (handler != NULL)
+		handler(handlerData);
+
+	if (remaining != 0)
+		ERROR("Remaining interrupts at end of handler: %x\n", remaining);
 
 	return B_HANDLED_INTERRUPT;
+}
+
+
+bigtime_t
+SdhciBus::_PollInterval()
+{
+	// A slot with no card might never get its first interrupt. Even then,
+	// only card detection needs polling while idle. SDIO functions can
+	// interrupt between commands, so keep serving them while armed.
+	if (atomic_get(&fInterruptArrived) == 0) {
+		if (atomic_get(&fWaitingForCompletion) != 0)
+			return 100;
+		InterruptsSpinLocker locker(fInterruptLock);
+		if (fSdioInterruptEnabled)
+			return 100;
+	}
+	return 100000;
 }
 
 
@@ -1327,11 +1361,14 @@ SdhciBus::_WorkerThread(void* cookie)
 	SdhciBus* bus = (SdhciBus*)cookie;
 	while (bus->fStatus != B_SHUTTING_DOWN) {
 		bus->HandleInterrupt();
-		// A look every 100 us is 10,000 wake-ups a second for each slot,
-		// card or no card, and keeps a processor out of its deep idle
-		// states (#182). Once the interrupt has been seen to arrive, it
-		// does the work, and this is only a safety net.
-		snooze(atomic_get(&bus->fInterruptArrived) != 0 ? 100000 : 100);
+
+		// Register before checking demand so a command starting as the
+		// poller goes idle cannot sleep through the card detection interval.
+		ConditionVariableEntry waiter;
+		bus->fPollWake.Add(&waiter);
+		if (bus->fStatus == B_SHUTTING_DOWN)
+			break;
+		waiter.Wait(B_RELATIVE_TIMEOUT, bus->_PollInterval());
 	}
 	return B_OK;
 }
