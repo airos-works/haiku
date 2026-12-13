@@ -48,6 +48,12 @@ const Reference kReferences[] = {
 };
 
 
+const Reference kScaledReferences[] = {
+#include "VisualScaledReferences.h"
+	{ NULL, 0 }
+};
+
+
 bool
 Save(BBitmap& image, const char* directory, const char* name)
 {
@@ -90,6 +96,10 @@ Paint(BView* canvas, BView* view, BRect frame, State state)
 	view->MoveTo(frame.LeftTop());
 	view->ResizeTo(frame.Width(), frame.Height());
 	canvas->AddChild(view);
+	// Choice labels inherit the window's system font on attachment. Use the
+	// fixture's font even if the guest booted on a high-DPI screen.
+	if (dynamic_cast<Detail::ChoiceList*>(view) != NULL)
+		view->SetFont(be_plain_font);
 	BControl* control = dynamic_cast<BControl*>(view);
 	if (control != NULL) {
 		control->SetEnabled(state != kDisabled);
@@ -224,6 +234,8 @@ RunVisualMatrix(const char* directory)
 	BFont body(plain), strong(bold);
 	be_plain_font = &body;
 	be_bold_font = &strong;
+	const Reference* references = Detail::ScreenDensity<BScreen>(0) > 1
+		? kScaledReferences : kReferences;
 	int failures = 0;
 	for (const Profile& profile : kProfiles) {
 		body.SetSize(profile.size);
@@ -252,7 +264,7 @@ RunVisualMatrix(const char* directory)
 						failures++;
 					printf("\t{ \"%s\", 0x%016" B_PRIx64 "ULL },\n", name.String(), hash);
 				} else {
-					const Reference* ref = kReferences;
+					const Reference* ref = references;
 					while (ref->name != NULL && name != ref->name)
 						ref++;
 					if (ref->name == NULL || ref->hash != hash) {

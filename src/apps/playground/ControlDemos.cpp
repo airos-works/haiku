@@ -172,6 +172,11 @@ public:
 		BBitmap* picture = MakeSampleIcon(64, false);
 		icon->SetIconBitmap(picture, true);
 		delete picture;
+		// Six full touch targets fit a 320-unit phone. The glue already
+		// distributes any spare width between them.
+		tools->GroupLayout()->SetSpacing(0);
+		for (MetalButton* button : { compose, reply, mail, pages, icon, trash })
+			button->SetExplicitMinSize(BSize(TargetSize(), TargetSize()));
 		BLayoutBuilder::Group<>(tools->GroupLayout())
 			.Add(compose)
 			.AddGlue()
@@ -232,6 +237,12 @@ public:
 		sample.SetBitmap(picture, true);
 		delete picture;
 		both->SetSegmentIcon(2, sample);
+		// Let the labelled segments contract into the available width
+		// without forcing the other examples beyond the viewport.
+		BSize natural = both->MinSize();
+		both->SetExplicitMaxSize(natural);
+		both->SetExplicitPreferredSize(natural);
+		both->SetExplicitMinSize(BSize(3 * TargetSize(), natural.height));
 		AddView(both);
 		SegmentedControl* momentary = new SegmentedControl("transport",
 			NULL, true);

@@ -67,6 +67,50 @@ private:
 };
 
 
+// Keep the resting edge aligned with the page when the display scale
+// changes. The two windows have separate loopers, so request scrolling
+// asynchronously and measure the actual empty state on the page thread.
+class FolderSheet : public BottomSheet {
+public:
+	FolderSheet(BView* page, BView* body, float anchor)
+		:
+		BottomSheet(page->Window(), "Folders", body),
+		fPage(page),
+		fAnchor(anchor),
+		fHeight(page->Window()->Frame().Height())
+	{
+		_UpdateHeight();
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		BRect frame;
+		if (message->what == B_REPLY && message->FindRect("result", &frame) == B_OK
+			&& frame.IsValid() && frame.Height() != fHeight) {
+			fHeight = frame.Height();
+			_UpdateHeight();
+			BottomSheet::MessageReceived(message);
+			BMessage align('bFit');
+			align.SetFloat("height", CollapsedHeight());
+			fPage.SendMessage(&align);
+			return;
+		}
+		BottomSheet::MessageReceived(message);
+	}
+
+private:
+	void _UpdateHeight()
+	{
+		// Leave room for the header, instructions and several folder rows.
+		SetCollapsedHeight(fmaxf(6 * TargetSize(), fHeight - fAnchor));
+	}
+
+	BMessenger fPage;
+	float fAnchor;
+	float fHeight;
+};
+
+
 class FeedbackPage : public DemoPage {
 public:
 	FeedbackPage()
@@ -78,10 +122,11 @@ public:
 		AddView(new InlineBanner("Storage is almost full.", B_TONE_WARNING));
 		AddView(new InlineBanner("Couldn’t refresh messages.", B_TONE_ERROR,
 			new MetalButton("retry", "Retry", Log("Retry"))));
-		AddView(new EmptyState(B_GLYPH_MAIL, "No messages",
+		fEmpty = new EmptyState(B_GLYPH_MAIL, "No messages",
 			"New messages will appear here.",
 			new MetalButton("compose", "Compose", Log("Compose"),
-				B_PILL_BUTTON, B_GLYPH_COMPOSE)));
+				B_PILL_BUTTON, B_GLYPH_COMPOSE));
+		AddView(fEmpty);
 		AddSection("Loading");
 		AddView(new SkeletonView(2));
 		AddView(new MetalButton("sheet", "Show drawer", new BMessage('bShw')));
@@ -113,9 +158,16 @@ public:
 					"Personal", "Travel", "Work", "Receipts", "Family" };
 				for (const char* label : labels)
 					body->GroupLayout()->AddView(new Checkbox(label, label, NULL));
-				(new BottomSheet(Window(), "Folders", body))->Open();
+				float anchor = Window()->Frame().Height() - _Room()
+					+ Scroller()->ScrollOffset().y;
+				FolderSheet* sheet = new FolderSheet(this, body, anchor);
+				_Align(sheet->CollapsedHeight());
+				sheet->Open();
 				return true;
 			}
+			case 'bFit':
+				_Align(message->GetFloat("height", 0));
+				return true;
 			case 'repl':
 			case 'fwdM':
 				Status("%s", message->what == 'repl' ? "Reply" : "Forward");
@@ -125,6 +177,19 @@ public:
 	}
 
 private:
+	float _Room() const
+	{
+		return Window()->Frame().bottom - fEmpty->ConvertToScreen(fEmpty->Bounds()).bottom - 1;
+	}
+
+	void _Align(float height)
+	{
+		BPoint offset = Scroller()->ScrollOffset();
+		offset.y += height - _Room();
+		Scroller()->ScrollTo(offset);
+	}
+
+	EmptyState* fEmpty;
 	MetalButton* fHold;
 	ContextMenu* fMenu = NULL;
 };

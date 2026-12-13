@@ -12,6 +12,24 @@ main()
 {
 	BApplication app("application/x-vnd.airOS-mobile-kit-test");
 
+	// A sheet can rest at a content boundary while leaving space for
+	// both the drawer and its owner, even on a short phone.
+	BWindow* owner = new BWindow(BRect(0, 0, 319, 500), "Sheet test",
+		B_NO_BORDER_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL, 0);
+	BottomSheet* sheet = new BottomSheet(owner, "Folders", new Checkbox("inbox", "Inbox", NULL));
+	float height = owner->Frame().Height();
+	bool fits = sheet->CollapsedHeight() == roundf(height * 0.4f);
+	sheet->SetCollapsedHeight(height * 0.36f);
+	fits &= sheet->CollapsedHeight() == roundf(height * 0.36f);
+	sheet->SetCollapsedHeight(height);
+	fits &= sheet->CollapsedHeight() == roundf(height * 0.5f);
+	sheet->SetCollapsedHeight(1);
+	fits &= sheet->CollapsedHeight() >= roundf(height * 0.3f);
+	sheet->Quit();
+	owner->Quit();
+	if (!fits)
+		return 1;
+
 	// A disabled control cannot change from a keystroke or a virtual press.
 	Checkbox check("check", "Flag", NULL);
 	check.SetEnabled(false);
