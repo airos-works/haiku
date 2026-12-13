@@ -72,11 +72,11 @@ private:
 // asynchronously and measure the actual empty state on the page thread.
 class FolderSheet : public BottomSheet {
 public:
-	FolderSheet(BView* page, BView* body, float anchor)
+	FolderSheet(BView* page, BView* body, const std::vector<float>& anchors)
 		:
 		BottomSheet(page->Window(), "Folders", body),
 		fPage(page),
-		fAnchor(anchor),
+		fAnchors(anchors),
 		fHeight(page->Window()->Frame().Height())
 	{
 		_UpdateHeight();
@@ -101,12 +101,19 @@ public:
 private:
 	void _UpdateHeight()
 	{
-		// Leave room for the header, instructions and several folder rows.
-		SetCollapsedHeight(fmaxf(6 * TargetSize(), fHeight - fAnchor));
+		// Scroll past whole banners until the drawer can fit the header,
+		// instructions and a couple of rows. Keep Compose on screen.
+		float height = 0;
+		for (float anchor : fAnchors) {
+			height = fHeight - anchor;
+			if (height >= 5 * TargetSize())
+				break;
+		}
+		SetCollapsedHeight(fmaxf(1, height));
 	}
 
 	BMessenger fPage;
-	float fAnchor;
+	std::vector<float> fAnchors;
 	float fHeight;
 };
 
@@ -160,7 +167,16 @@ public:
 					body->GroupLayout()->AddView(new Checkbox(label, label, NULL));
 				float anchor = Window()->Frame().Height() - _Room()
 					+ Scroller()->ScrollOffset().y;
-				FolderSheet* sheet = new FolderSheet(this, body, anchor);
+				BGroupLayout* layout = Content()->GroupLayout();
+				float first = layout->ItemAt(0)->Frame().top;
+				std::vector<float> anchors;
+				for (int32 i = 0; i < layout->CountItems(); i++) {
+					BLayoutItem* item = layout->ItemAt(i);
+					anchors.push_back(anchor - (item->Frame().top - first));
+					if (item->View() == fEmpty)
+						break;
+				}
+				FolderSheet* sheet = new FolderSheet(this, body, anchors);
 				_Align(sheet->CollapsedHeight());
 				sheet->Open();
 				return true;
