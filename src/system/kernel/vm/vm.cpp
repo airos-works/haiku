@@ -5116,7 +5116,6 @@ vm_get_info(system_info* info)
 
 	InterruptsWriteSpinLocker locker(sAvailableMemoryLock);
 	info->needed_memory = sNeededMemory;
-	info->free_memory = vm_available_memory_locked();
 }
 
 

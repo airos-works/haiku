@@ -442,7 +442,7 @@ typedef struct {
 	uint64			ignored_pages;		/* # of ignored/inaccessible pages */
 
 	uint64			needed_memory;
-	uint64			free_memory;
+	uint64			free_memory;		/* available RAM in bytes, including cache */
 
 	uint64			max_swap_pages;
 	uint64			free_swap_pages;

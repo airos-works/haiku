@@ -3781,6 +3781,10 @@ vm_page_get_stats(system_info *info)
 		info->cached_pages = info->max_pages - info->used_pages;
 	}
 
+	// Report physical memory available to applications, including reclaimable
+	// caches. The VM's commitment limit can include swap and need not change
+	// at all when an anonymous page becomes resident.
+	info->free_memory = (info->max_pages - info->used_pages) * B_PAGE_SIZE;
 	info->page_faults = vm_num_page_faults();
 	info->ignored_pages = sIgnoredPages;
 
