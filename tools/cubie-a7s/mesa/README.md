@@ -351,7 +351,10 @@ Because the board's app_server reports scan timing, Summit times each version 1 
 - **The helper thread**:
   1. waits for that semaphore;
   2. calls `before_copy(cookie, 0)`, which is where Summit waits for the scan;
-  3. takes zink's queue lock, waits for the queue to go idle, and calls `before_copy(cookie, 1)`;
+  3. reads the last submitted batch under Zink's queue lock and waits for its
+     timeline point with the lock released. It checks again under the lock
+     and repeats if another submission got ahead. Once caught up, it calls
+     `before_copy(cookie, 1)` with the queue locked.
   4. submits the copy from our image into the frame buffer at once, then lets go of the queue;
   5. while the GPU copies, copies the staging buffer on into the window system's copy;
   6. waits for the GPU copy, then calls `completed()`.
@@ -409,8 +412,8 @@ The shim executes nothing. So in the expected results:
   - `pvr_glpresent-deferred-drop-scanout` leaves every byte at 0xee, and every callback still comes.
   - `lost-pvr_glpresent-deferred` (EIO from submit 6) brings every callback and exits 0.
 - The shim's waits succeed before the batch they wait for is even submitted. So the helper can let a deferred present go before zink's flush thread has submitted it, and the in-flight limit does not hold the caller back. Two things follow:
-  - A release used to destroy the present semaphore while a batch that signals it still sat in the flush queue: an assertion in `vkQueueSubmit` in about 1 in 10 parallel runs. Release now drains the flush queue and waits for the queue to go idle first.
-  - With `--scene`, zink's batch states pile up behind the flush thread, which waits for the queue lock while the helper holds it. That is 527 buffer objects after 540 frames, all closed at teardown. On the board, a wait for a point not yet submitted waits for the submission (`WAIT_FOR_SUBMIT`), so three presents in flight bound this.
+  - A release used to destroy the present semaphore while a batch that signals it still sat in the flush queue: an assertion in `vkQueueSubmit` in about 1 in 10 parallel runs. Release now drains the flush queue and waits for the last submitted batch with the queue lock released.
+  - The original `--scene` run accumulated 527 buffer objects in 540 frames, all closed at teardown. The helper held the queue lock while waiting for the GPU in that run. On the board, a wait for a point not yet submitted waits for the submission (`WAIT_FOR_SUBMIT`), so three presents in flight bound this.
 - `pvr_vkbench` (fence; then `--timeline --rerecord`) and `pvr_glbench` each run for 3 s with 1 s lines and fail their pixel or word checks. On the host their rates measure the driver and zink CPU paths only, because the shim executes nothing.
 - `pvr_copybench-scanout` (`SCANOUT=1920x1080 pvr_copybench --runs 2`) runs every case, frame buffer included, and passes. Its times measure nothing.
 - `pvr_glcomposite --frames 2 --shim --expect zink` runs every case and passes, without its pixel checks.

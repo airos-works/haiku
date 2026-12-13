@@ -91,8 +91,9 @@ shared V3D bitmaps, plus the zink pieces of the air/OS x86_64 fork
       buffer, signals a timeline semaphore with the present's sequence
       number and is flushed without waiting for the submission. The helper
       thread waits for that semaphore, calls before_copy (attempt 0, where
-      Summit waits for the scan to leave the page's rows), takes zink's
-      queue, waits for it to go idle, calls before_copy again (attempt 1)
+      Summit waits for the scan to leave the page's rows), waits for submitted
+      batches without holding the queue, rechecks it under the lock,
+      calls before_copy again (attempt 1)
       and submits the copy from our image into the frame buffer at once;
       while the GPU copies, it copies the staging buffer on into the window
       system's copy, then waits for the GPU copy and calls completed(). A
@@ -101,7 +102,7 @@ shared V3D bitmaps, plus the zink pieces of the air/OS x86_64 fork
       are unchanged, and a deferred present on a lost device is completed
       without copying, as a version 1 one is. At most three deferred
       presents are in flight. Release drains zink's flush queue and waits
-      for the queue to go idle before the semaphores, images and command
+      for its last submitted batch before the semaphores, images and command
       buffers go: a present can be over before the flush thread has
       returned from submitting the batch that signals it.
   src/gallium/drivers/zink/zink_batch.c, zink_context.c
@@ -1223,7 +1224,12 @@ diff -ruN a/src/gallium/drivers/zink/zink_batch.c b/src/gallium/drivers/zink/zin
  static void
  submit_queue(void *data, void *gdata, int thread_index)
  {
-@@ -842,22 +864,49 @@
+@@ -823,2 +845,4 @@
+    );
++   if (result == VK_SUCCESS)
++      screen->last_submitted_batch = batch_id;
+    simple_mtx_unlock(screen->queue_lock);
+@@ -842,22 +866,49 @@
  
     bs->usage.submit_count++;
  end:
@@ -1283,7 +1289,7 @@ diff -ruN a/src/gallium/drivers/zink/zink_batch.c b/src/gallium/drivers/zink/zin
  }
  
  /* called during flush */
-@@ -888,8 +937,10 @@
+@@ -888,8 +939,10 @@
        ctx->swapchain = NULL;
     }
  
@@ -1295,7 +1301,7 @@ diff -ruN a/src/gallium/drivers/zink/zink_batch.c b/src/gallium/drivers/zink/zin
  
     if (ctx->tc) {
        set_foreach(&bs->active_queries, entry)
-@@ -1210,9 +1261,15 @@
+@@ -1210,9 +1263,15 @@
           mtx_lock(&u->mtx);
           if (trywait) {
              struct timespec ts = {0, 10000};
@@ -1408,7 +1414,7 @@ diff -ruN a/src/gallium/drivers/zink/zink_descriptors.c b/src/gallium/drivers/zi
 diff -ruN a/src/gallium/drivers/zink/zink_haiku_present.c b/src/gallium/drivers/zink/zink_haiku_present.c
 --- a/src/gallium/drivers/zink/zink_haiku_present.c
 +++ b/src/gallium/drivers/zink/zink_haiku_present.c
-@@ -0,0 +1,1177 @@
+@@ -0,0 +1,1189 @@
 +/*
 + * Presenting a finished frame straight into the screen on Haiku; see
 + * zink_haiku_present.h.
@@ -1724,11 +1730,21 @@ diff -ruN a/src/gallium/drivers/zink/zink_haiku_present.c b/src/gallium/drivers/
 +         .signalSemaphoreCount = 1,
 +         .pSignalSemaphores = &state.copy_sem,
 +      };
-+      /* The copy has to start when before_copy returns, so nothing may be
-+       * ahead of it on the queue: hold it (zink's submissions wait), let
-+       * what other threads submitted meanwhile finish, and ask again. */
++      /* Wait only for points actually submitted. curr_batch is assigned
++       * before submission, and waiting with queue_lock held can stall the
++       * flush thread. If another batch got ahead of us, catch up before
++       * checking the scan a second time. The helper is the only other
++       * submitter here and waits for each of its own copies below. */
++      uint64_t finished = 0;
 +      simple_mtx_lock(screen->queue_lock);
-+      VKSCR(QueueWaitIdle)(screen->queue);
++      while (finished != screen->last_submitted_batch) {
++         uint64_t target = screen->last_submitted_batch;
++         simple_mtx_unlock(screen->queue_lock);
++         if (!wait_timeline(screen, screen->sem, target))
++            return;
++         finished = target;
++         simple_mtx_lock(screen->queue_lock);
++      }
 +      bool skip = entry->before_copy != NULL
 +         && entry->before_copy(entry->cookie, 1) != 0;
 +      VkResult result = skip ? VK_NOT_READY
@@ -2139,8 +2155,10 @@ diff -ruN a/src/gallium/drivers/zink/zink_haiku_present.c b/src/gallium/drivers/
 +   if (util_queue_is_initialized(&screen->flush_queue))
 +      util_queue_finish(&screen->flush_queue);
 +   simple_mtx_lock(screen->queue_lock);
-+   VKSCR(QueueWaitIdle)(screen->queue);
++   uint64_t target = screen->last_submitted_batch;
 +   simple_mtx_unlock(screen->queue_lock);
++   if (target)
++      wait_timeline(screen, screen->sem, target);
 +   for (unsigned i = 0; i < BACK_SLOTS; i++) {
 +      drop_deferred_image(screen, &state.deferred[i]);
 +      state.deferred[i].cmdbuf = VK_NULL_HANDLE;
@@ -3046,7 +3064,15 @@ diff -ruN a/src/gallium/drivers/zink/zink_state.c b/src/gallium/drivers/zink/zin
 diff -ruN a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
 --- a/src/gallium/drivers/zink/zink_types.h
 +++ b/src/gallium/drivers/zink/zink_types.h
-@@ -1446,6 +1446,10 @@
+@@ -1382,6 +1382,7 @@
+    bool frame_marker_emitted;
+    bool driver_name_is_inferred;
+    uint64_t curr_batch; //the current batch id
++   uint64_t last_submitted_batch; // protected by queue_lock
+    uint32_t last_finished;
+    VkSemaphore sem;
+    VkFence fence;
+@@ -1446,6 +1447,10 @@
     } pb;
     uint8_t heap_map[ZINK_HEAP_MAX][VK_MAX_MEMORY_TYPES];  // mapping from zink heaps to memory type indices
     uint8_t heap_count[ZINK_HEAP_MAX];  // number of memory types per zink heap
