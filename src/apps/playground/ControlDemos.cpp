@@ -140,7 +140,7 @@ public:
 		DemoPage("Buttons")
 	{
 		AddNote("Bar buttons in each shape, with glyphs, icons, badges and "
-			"the blue Done style. Segments with labels, glyphs, icons and "
+			"the prominent Done style. Segments with labels, glyphs, icons and "
 			"badges.");
 		AddSection("MetalButton");
 		MetalBar* bar = new MetalBar("bar");

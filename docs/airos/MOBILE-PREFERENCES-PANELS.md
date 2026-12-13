@@ -1,6 +1,6 @@
 # Touch layouts of FileTypes, Tracker, VirtualMemory, Repositories, ScreenSaver, DataTranslations and Printers
 
-These seven panels show an iPhone Settings-style layout under air/OS Mobile
+These seven panels show the Mobile Kit settings layout under air/OS Mobile
 (MobileShell, or a convertible folded for air/OS Mobile) and their usual
 desktop window everywhere else. Each one declares `MOBV` in its rdef, calls
 `BMobileKit::PrepareWindow()` and keeps its touch code in a `*Mobile.cpp`
@@ -22,7 +22,7 @@ helpers and window presentation.
   one column with drill-down and Back. Wider is a tablet: `BMobileKit::SplitView` puts
   the list (36 % of the width, at least seven targets) beside the page
   chosen in it.
-- `SettingsPage` is a metal bar (Back named after the page it returns to,
+- `SettingsPage` has a toolbar (Back named after the page it returns to,
   title, buttons) over a `TableView` or other content. `AddHeader`,
   `AddRow`, `AddSwitch` fill a table; `TableRefill` refills one and keeps
   its scroll position; `HighlightRow` marks the row on show on a tablet

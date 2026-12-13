@@ -1,6 +1,6 @@
 #!/bin/bash
 # Mobile Kit: checks the copies of headers/os/MobileKit.h that applications
-# vendor (vendor/mobile-kit/, third_party/mobile-kit/), and that the kit's
+# vendor (including native/mobile-kit/ and compat/), and that the kit's
 # own strings are marked for libbe's catalog.
 #
 #   check-vendored.sh [--strings] [directory...]
@@ -57,7 +57,7 @@ while IFS= read -r copy; do
 		state="same version, changed: diff it against the tree"
 	fi
 	echo "version ${version:-?}  $copy  $state"
-done < <(find "$@" -name MobileKit.h -path '*mobile-kit*' 2>/dev/null | sort)
+done < <(find "$@" -name MobileKit.h 2>/dev/null | sort)
 
 check_strings || status=1
 exit $status

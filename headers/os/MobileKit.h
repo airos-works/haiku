@@ -94,13 +94,13 @@
 
 
 // 1: presentation switching and native touch controls.
-// 2: the skeuomorphic materials and controls (MetalBar, SegmentedControl, ...).
+// 2: skinned touch surfaces and controls (MetalBar, SegmentedControl, ...).
 // 3: per-window skins, browser and list glyphs, plain bar buttons with a count,
 //    bar progress, TableView, CardGrid, TabBar, TitleView, Toast and a
 //    share-sheet look for ActionSheet (activities, destructive actions).
 // 4: direct touch (SetDirectTouch): a finger draws on a canvas instead of
 //    scrolling it.
-// 5: parity with the classic iOS controls: Switch, TouchSlider, Stepper,
+// 5: expanded touch controls: Switch, TouchSlider, Stepper,
 //    PickerView and DatePicker, ActivityIndicator, ProgressView and HUDs,
 //    PagedView and PageControl, pull to refresh, TextInput and TextArea,
 //    keyboard traits, NavigationView with a bar, TabBarView, scopes and
@@ -738,15 +738,11 @@ Scroll(const char* name, BView* content)
 }
 
 
-// #pragma mark - Skeuomorphic materials (version 2)
+// #pragma mark - Touch surfaces (version 2)
 
-// An optional look for touch layouts that imitates objects: brushed metal bars,
-// an inset LCD display, glossy segmented buttons, a pill search field, wooden
-// rails along the sides of the content and a paper page under grids. The
-// materials follow the panel colour: aluminium on a light panel, graphite on a
-// dark one. Every control below draws the metal of the MetalBar it sits in,
-// so a bar and its controls read as one piece.
-
+// The original material names are part of the public API. The built-in
+// skins now use neutral surfaces and rounded webOS-style command groups.
+// Keep the Skin layout stable for applications supplying a custom palette.
 struct Skin {
 	rgb_color barTop, barBottom, barHighlight, barEdge;
 	rgb_color controlTop, controlBottom, controlBorder, controlText;
@@ -785,101 +781,56 @@ MakeColor(uint8 red, uint8 green, uint8 blue, uint8 alpha = 255)
 
 
 inline Skin
-AluminiumSkin()
+SurfaceSkin(bool dark)
 {
 	Skin skin;
-	skin.barTop = MakeColor(230, 231, 233);
-	skin.barBottom = MakeColor(168, 170, 175);
-	skin.barHighlight = MakeColor(255, 255, 255, 210);
-	skin.barEdge = MakeColor(82, 83, 87);
-	skin.controlTop = MakeColor(251, 251, 252);
-	skin.controlBottom = MakeColor(207, 208, 212);
-	skin.controlBorder = MakeColor(112, 113, 118);
-	skin.controlText = MakeColor(62, 64, 69);
-	skin.controlEmboss = MakeColor(255, 255, 255, 190);
-	skin.pressedTop = MakeColor(160, 162, 168);
-	skin.pressedBottom = MakeColor(198, 200, 205);
-	skin.selectedTop = MakeColor(82, 86, 94);
-	skin.selectedBottom = MakeColor(107, 111, 120);
+	skin.barTop = dark ? MakeColor(60, 71, 76) : MakeColor(241, 242, 240);
+	skin.barBottom = dark ? MakeColor(43, 52, 57) : MakeColor(220, 223, 221);
+	skin.barHighlight = MakeColor(255, 255, 255, dark ? 30 : 160);
+	skin.barEdge = dark ? MakeColor(22, 28, 31) : MakeColor(172, 180, 179);
+	skin.controlTop = dark ? MakeColor(83, 96, 101) : MakeColor(249, 250, 248);
+	skin.controlBottom = dark ? MakeColor(63, 75, 81) : MakeColor(218, 222, 221);
+	skin.controlBorder = dark ? MakeColor(23, 29, 32) : MakeColor(147, 156, 155);
+	skin.controlText = dark ? MakeColor(246, 243, 234) : MakeColor(40, 50, 55);
+	skin.controlEmboss = MakeColor(0, 0, 0, 0);
+	skin.pressedTop = dark ? MakeColor(28, 40, 45) : MakeColor(178, 196, 197);
+	skin.pressedBottom = dark ? MakeColor(40, 53, 59) : MakeColor(201, 215, 214);
+	skin.selectedTop = MakeColor(27, 98, 108);
+	skin.selectedBottom = MakeColor(45, 124, 129);
 	skin.selectedText = MakeColor(255, 255, 255);
-	skin.selectedEmboss = MakeColor(0, 0, 0, 120);
-	skin.displayTop = MakeColor(251, 252, 249);
-	skin.displayBottom = MakeColor(220, 223, 217);
-	skin.displayBorder = MakeColor(118, 119, 123);
-	skin.displayText = MakeColor(24, 24, 26);
-	skin.displaySecondary = MakeColor(92, 94, 98);
-	skin.displayActive = MakeColor(36, 112, 226);
-	skin.trackTop = MakeColor(142, 143, 147);
-	skin.trackBottom = MakeColor(204, 205, 208);
-	skin.trackFill = MakeColor(88, 90, 95);
-	skin.playhead = MakeColor(244, 132, 24);
-	skin.fillTop = MakeColor(70, 136, 232);
-	skin.fillBottom = MakeColor(30, 92, 204);
-	skin.knobTop = MakeColor(255, 255, 255);
-	skin.knobBottom = MakeColor(196, 198, 203);
-	skin.knobBorder = MakeColor(104, 105, 110);
-	skin.fieldBackground = MakeColor(255, 255, 255);
-	skin.fieldBorder = MakeColor(118, 119, 124);
-	skin.fieldText = MakeColor(20, 20, 22);
-	skin.fieldPlaceholder = MakeColor(110, 112, 116);
-	skin.pageTop = MakeColor(248, 248, 249);
-	skin.pageBottom = MakeColor(224, 225, 228);
-	skin.pageText = MakeColor(22, 22, 24);
-	skin.pageSecondary = MakeColor(108, 110, 115);
-	skin.woodLight = MakeColor(170, 88, 50);
-	skin.woodDark = MakeColor(104, 42, 20);
-	skin.stage = MakeColor(0, 0, 0);
+	skin.selectedEmboss = skin.controlEmboss;
+	skin.displayTop = dark ? MakeColor(29, 37, 40) : MakeColor(227, 231, 229);
+	skin.displayBottom = dark ? MakeColor(36, 45, 49) : MakeColor(243, 245, 242);
+	skin.displayBorder = skin.controlBorder;
+	skin.displayText = skin.controlText;
+	skin.displaySecondary = dark ? MakeColor(180, 196, 198) : MakeColor(79, 95, 100);
+	skin.displayActive = dark ? MakeColor(133, 215, 212) : MakeColor(18, 103, 113);
+	skin.trackTop = dark ? MakeColor(25, 31, 34) : MakeColor(178, 187, 186);
+	skin.trackBottom = dark ? MakeColor(40, 50, 54) : MakeColor(204, 211, 210);
+	skin.trackFill = skin.displayActive;
+	skin.playhead = MakeColor(227, 162, 91);
+	skin.fillTop = MakeColor(48, 126, 132);
+	skin.fillBottom = MakeColor(30, 105, 115);
+	skin.knobTop = MakeColor(255, 255, 253);
+	skin.knobBottom = MakeColor(223, 227, 224);
+	skin.knobBorder = dark ? skin.controlBorder : MakeColor(123, 135, 138);
+	skin.fieldBackground = dark ? MakeColor(30, 38, 42) : MakeColor(255, 255, 255);
+	skin.fieldBorder = skin.controlBorder;
+	skin.fieldText = skin.controlText;
+	skin.fieldPlaceholder = dark ? MakeColor(171, 185, 188) : MakeColor(99, 111, 114);
+	skin.pageTop = dark ? MakeColor(39, 48, 52) : MakeColor(238, 239, 237);
+	skin.pageBottom = dark ? MakeColor(36, 44, 48) : MakeColor(232, 234, 232);
+	skin.pageText = skin.controlText;
+	skin.pageSecondary = skin.displaySecondary;
+	skin.woodLight = skin.barBottom;
+	skin.woodDark = skin.barEdge;
+	skin.stage = MakeColor(22, 28, 31);
 	return skin;
 }
 
 
-inline Skin
-GraphiteSkin()
-{
-	Skin skin;
-	skin.barTop = MakeColor(82, 84, 89);
-	skin.barBottom = MakeColor(38, 39, 42);
-	skin.barHighlight = MakeColor(255, 255, 255, 56);
-	skin.barEdge = MakeColor(8, 8, 10);
-	skin.controlTop = MakeColor(100, 102, 108);
-	skin.controlBottom = MakeColor(58, 60, 64);
-	skin.controlBorder = MakeColor(16, 16, 18);
-	skin.controlText = MakeColor(228, 229, 232);
-	skin.controlEmboss = MakeColor(0, 0, 0, 170);
-	skin.pressedTop = MakeColor(38, 39, 42);
-	skin.pressedBottom = MakeColor(60, 62, 66);
-	skin.selectedTop = MakeColor(26, 27, 30);
-	skin.selectedBottom = MakeColor(48, 50, 54);
-	skin.selectedText = MakeColor(255, 255, 255);
-	skin.selectedEmboss = MakeColor(0, 0, 0, 190);
-	skin.displayTop = MakeColor(60, 64, 68);
-	skin.displayBottom = MakeColor(34, 36, 40);
-	skin.displayBorder = MakeColor(6, 6, 8);
-	skin.displayText = MakeColor(238, 239, 240);
-	skin.displaySecondary = MakeColor(162, 165, 170);
-	skin.displayActive = MakeColor(96, 164, 255);
-	skin.trackTop = MakeColor(20, 20, 23);
-	skin.trackBottom = MakeColor(52, 53, 57);
-	skin.trackFill = MakeColor(150, 153, 160);
-	skin.playhead = MakeColor(250, 146, 40);
-	skin.fillTop = MakeColor(84, 148, 240);
-	skin.fillBottom = MakeColor(40, 100, 210);
-	skin.knobTop = MakeColor(170, 172, 178);
-	skin.knobBottom = MakeColor(98, 100, 105);
-	skin.knobBorder = MakeColor(12, 12, 14);
-	skin.fieldBackground = MakeColor(36, 37, 40);
-	skin.fieldBorder = MakeColor(8, 8, 10);
-	skin.fieldText = MakeColor(232, 232, 234);
-	skin.fieldPlaceholder = MakeColor(160, 162, 166);
-	skin.pageTop = MakeColor(46, 47, 50);
-	skin.pageBottom = MakeColor(28, 29, 31);
-	skin.pageText = MakeColor(236, 236, 238);
-	skin.pageSecondary = MakeColor(158, 160, 165);
-	skin.woodLight = MakeColor(104, 64, 40);
-	skin.woodDark = MakeColor(50, 28, 16);
-	skin.stage = MakeColor(0, 0, 0);
-	return skin;
-}
+inline Skin AluminiumSkin() { return SurfaceSkin(false); }
+inline Skin GraphiteSkin() { return SurfaceSkin(true); }
 
 } // namespace Detail
 
@@ -1065,8 +1016,8 @@ SetWindowSkin(BWindow* window, const Skin& skin)
 
 
 // Colours what is on, selected or filled in the window's kit views (switches,
-// sliders, progress, selected segments and tabs) with the app's colour, as
-// iOS's tintColor did. B_TRANSPARENT_COLOR goes back to the skin's blue.
+// sliders, progress, selected segments and tabs). B_TRANSPARENT_COLOR
+// restores the skin's accent.
 inline void
 SetTint(BWindow* window, rgb_color tint)
 {
@@ -1129,12 +1080,11 @@ TintColors(rgb_color& top, rgb_color& bottom)
 	rgb_color tint;
 	if (!CurrentTint(&tint))
 		return;
-	// keep the gloss: the same lighter top and darker bottom around the tint
-	top = make_color((uint8)std::min(255, tint.red + 30),
-		(uint8)std::min(255, tint.green + 30),
-		(uint8)std::min(255, tint.blue + 30));
-	bottom = make_color((uint8)(tint.red * 0.82f), (uint8)(tint.green * 0.82f),
-		(uint8)(tint.blue * 0.82f));
+	top = make_color((uint8)std::min(255, tint.red + 8),
+		(uint8)std::min(255, tint.green + 8),
+		(uint8)std::min(255, tint.blue + 8));
+	bottom = make_color((uint8)(tint.red * 0.92f), (uint8)(tint.green * 0.92f),
+		(uint8)(tint.blue * 0.92f));
 }
 
 } // namespace Detail
@@ -1156,10 +1106,21 @@ MixColors(rgb_color from, rgb_color to, float amount)
 namespace Detail {
 
 inline rgb_color
+ActiveText()
+{
+	rgb_color tint;
+	if (CurrentTint(&tint)
+		&& tint.red * 299 + tint.green * 587 + tint.blue * 114 >= 145000)
+		return make_color(18, 27, 30);
+	return CurrentSkin().selectedText;
+}
+
+
+inline rgb_color
 FormGround()
 {
 	return MixColors(ui_color(B_LIST_BACKGROUND_COLOR),
-		make_color(110, 130, 160), 0.22f);
+		ui_color(B_LIST_ITEM_TEXT_COLOR), 0.09f);
 }
 
 
@@ -1173,8 +1134,8 @@ SectionCaptionColor()
 inline rgb_color
 RowValueColor()
 {
-	return MixColors(ui_color(B_LIST_ITEM_TEXT_COLOR), make_color(88, 128, 200),
-		0.5f);
+	return MixColors(ui_color(B_LIST_ITEM_TEXT_COLOR), make_color(44, 148, 154),
+		0.62f);
 }
 
 
@@ -1212,8 +1173,10 @@ DrawEngraved(BView* view, const char* text, BPoint where, rgb_color color,
 	view->PushState();
 	view->SetDrawingMode(B_OP_ALPHA);
 	view->SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_OVERLAY);
-	view->SetHighColor(emboss);
-	view->DrawString(text, where + BPoint(0, 1));
+	if (emboss.alpha != 0) {
+		view->SetHighColor(emboss);
+		view->DrawString(text, where + BPoint(0, 1));
+	}
 	view->SetHighColor(color);
 	view->DrawString(text, where);
 	view->PopState();
@@ -1896,7 +1859,8 @@ PaintGlyph(BView* view, Glyph glyph, BRect rect, rgb_color color,
 inline void
 DrawGlyph(BView* view, Glyph glyph, BRect rect, rgb_color color)
 {
-	Detail::PaintGlyph(view, glyph, rect, color);
+	if (color.alpha != 0)
+		Detail::PaintGlyph(view, glyph, rect, color);
 }
 
 
@@ -2183,7 +2147,7 @@ private:
 };
 
 
-// A red oval with a count or a word, at the top right of a picture.
+// A badge with a count or a word, at the top right of a picture.
 inline void
 DrawBadge(BView* view, const char* text, BPoint topRight)
 {
@@ -2200,12 +2164,10 @@ DrawBadge(BView* view, const char* text, BPoint topRight)
 		topRight.x + height * 0.3f, topRight.y + height * 0.65f);
 	view->PushState();
 	view->SetDrawingMode(B_OP_ALPHA);
-	view->SetHighColor(0, 0, 0, 90);
-	view->FillRoundRect(badge.OffsetByCopy(0, 1), height / 2, height / 2);
-	view->SetHighColor(255, 255, 255);
+	view->SetHighColor(CurrentSkin().selectedText);
 	view->FillRoundRect(badge, height / 2, height / 2);
-	FillGradient(view, badge.InsetByCopy(1.5f, 1.5f), Detail::MakeColor(244, 90, 84),
-		Detail::MakeColor(200, 20, 18), height / 2 - 1.5f);
+	view->SetHighColor(Detail::MakeColor(73, 92, 98));
+	view->FillRoundRect(badge.InsetByCopy(1, 1), height / 2 - 1, height / 2 - 1);
 	view->SetFont(&font);
 	DrawCentered(view, text, badge, Detail::MakeColor(255, 255, 255),
 		Detail::MakeColor(0, 0, 0, 90));
@@ -2281,8 +2243,7 @@ enum BarPosition {
 };
 
 
-// A Bar in brushed aluminium (graphite on a dark panel). The skinned controls
-// below paint its metal behind them, so it looks like one plate.
+// Controls repaint their portion of the bar with the same gradient origin.
 class MetalBar : public Bar {
 public:
 	explicit MetalBar(const char* name, BarPosition position = B_MOBILE_TOP_BAR)
@@ -2376,7 +2337,7 @@ private:
 };
 
 
-// Fills `update` with the metal of the MetalBar that contains `view`, lined
+// Fills `update` with the background of the MetalBar that contains `view`, lined
 // up with the bar's own gradient. Outside a bar it fills with the panel colour.
 inline void
 FillBarBehind(BView* view, BRect update)
@@ -2410,18 +2371,13 @@ FillBarBehind(BView* view, BRect update)
 }
 
 
-// A plate shape pressed into the metal: a highlight below it, then a dark
-// border, then the face. Returns the face rectangle.
+// A thin outline around a softly shaded face. Return the inside for fills.
 inline BRect
 DrawPlate(BView* view, BRect rect, float radius, rgb_color top,
 	rgb_color bottom)
 {
 	const Skin& skin = CurrentSkin();
 	view->PushState();
-	view->SetDrawingMode(B_OP_ALPHA);
-	view->SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_OVERLAY);
-	view->SetHighColor(skin.controlEmboss);
-	view->FillRoundRect(rect.OffsetByCopy(0, 1), radius, radius);
 	view->SetHighColor(skin.controlBorder);
 	view->FillRoundRect(rect, radius, radius);
 	view->PopState();
@@ -2593,7 +2549,7 @@ public:
 		if (fSegments.empty())
 			return;
 		BRect plate = VisibleRect(Bounds());
-		float radius = ceilf(plate.Height() / 6);
+		float radius = ceilf(plate.Height() * 0.32f);
 		BRect face = DrawPlate(this, plate, radius, skin.controlTop,
 			skin.controlBottom);
 		BFont font(be_bold_font);
@@ -2612,9 +2568,6 @@ public:
 				if (selected)
 					Detail::TintColors(top, bottom);
 				FillGradient(this, face, top, bottom, fmaxf(0.0f, radius - 1));
-				SetDrawingMode(B_OP_ALPHA);
-				SetHighColor(0, 0, 0, 60);
-				StrokeLine(segment.LeftTop(), segment.RightTop());
 				PopState();
 			}
 			if (i > 0) {
@@ -2623,7 +2576,7 @@ public:
 				StrokeLine(BPoint(x, plate.top), BPoint(x, plate.bottom));
 			}
 			Segment& item = fSegments[i];
-			rgb_color text = selected ? skin.selectedText : skin.controlText;
+			rgb_color text = selected ? Detail::ActiveText() : skin.controlText;
 			rgb_color emboss = selected ? skin.selectedEmboss
 				: skin.controlEmboss;
 			if (!item.enabled || !IsEnabled())
@@ -2867,8 +2820,8 @@ private:
 enum ButtonShape {
 	B_ROUNDED_BUTTON,	// a plain bar button
 	B_PILL_BUTTON,		// fully round ends
-	B_BACK_BUTTON,		// pointed on the left, for drill-down navigation
-	B_PLAIN_BUTTON		// no plate: a glyph cut into the bar (toolbars)
+	B_BACK_BUTTON,		// directional chevron and the previous page name
+	B_PLAIN_BUTTON		// toolbar glyph with press feedback
 };
 
 
@@ -2923,7 +2876,7 @@ public:
 		Invalidate();
 	}
 
-	// A red badge with a count or a word at the top right (version 5);
+	// A badge with a count or a word at the top right (version 5);
 	// NULL or "" removes it.
 	void SetBadge(const char* badge)
 	{
@@ -2933,7 +2886,7 @@ public:
 
 	const char* Badge() const { return fBadge.String(); }
 
-	// The blue button of a bar's main action, Done or Save (version 5).
+	// The primary button of a bar's main action, Done or Save (version 5).
 	void SetProminent(bool prominent)
 	{
 		fProminent = prominent;
@@ -2950,7 +2903,7 @@ public:
 		Invalidate();
 	}
 
-	// A highlighted button (a plain one glows, others look pressed in), for
+	// A persistent highlight for
 	// a mode that is on.
 	void SetHighlighted(bool highlighted)
 	{
@@ -3002,8 +2955,8 @@ public:
 		rgb_color top = down ? skin.pressedTop : skin.controlTop;
 		rgb_color bottom = down ? skin.pressedBottom : skin.controlBottom;
 		if (fProminent) {
-			top = Detail::MakeColor(86, 148, 236);
-			bottom = Detail::MakeColor(30, 98, 210);
+			top = skin.fillTop;
+			bottom = skin.fillBottom;
 			Detail::TintColors(top, bottom);
 			if (down) {
 				top = MixColors(top, make_color(0, 0, 0), 0.2f);
@@ -3011,58 +2964,26 @@ public:
 			}
 		}
 		BRect content = plate;
-		if (fShape == B_PLAIN_BUTTON) {
-			if (down) {
-				// the glow of a pressed toolbar button
-				PushState();
-				SetDrawingMode(B_OP_ALPHA);
-				SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_OVERLAY);
-				BPoint middle((plate.left + plate.right) / 2,
-					(plate.top + plate.bottom) / 2);
-				float radius = plate.Height() * 0.62f;
-				for (int i = 4; i >= 1; i--) {
-					SetHighColor(255, 255, 255, IsDarkSkin() ? 22 : 40);
-					FillEllipse(middle, radius * i / 4, radius * i / 4);
-				}
-				PopState();
-			}
-		} else if (fShape == B_BACK_BUTTON) {
-			float point = floorf(plate.Height() * 0.3f);
-			PushState();
-			SetDrawingMode(B_OP_ALPHA);
-			SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_OVERLAY);
-			BShape outline;
-			_BackShape(&outline, plate.OffsetByCopy(0, 1), point);
-			// shapes are drawn relative to the pen
-			MovePenTo(B_ORIGIN);
-			SetHighColor(skin.controlEmboss);
-			FillShape(&outline);
-			outline.Clear();
-			_BackShape(&outline, plate, point);
-			SetHighColor(skin.controlBorder);
-			FillShape(&outline);
-			PopState();
-			BRect face = plate.InsetByCopy(1, 1);
-			BShape inner;
-			_BackShape(&inner, face, point - 0.5f);
-			BGradientLinear gradient(face.LeftTop(), face.LeftBottom());
-			gradient.AddColor(top, 0);
-			gradient.AddColor(bottom, 255);
-			MovePenTo(B_ORIGIN);
-			FillShape(&inner, gradient);
-			if (Detail::IsRightToLeft())
-				content.right -= point;
-			else
-				content.left += point;
-		} else {
-			float radius = fShape == B_PILL_BUTTON ? plate.Height() / 2
-				: ceilf(plate.Height() / 6);
-			DrawPlate(this, plate, radius, top, bottom);
-		}
-		rgb_color text = fProminent ? make_color(255, 255, 255)
-			: skin.controlText;
+		rgb_color text = fProminent ? Detail::ActiveText() : skin.controlText;
 		if (!IsEnabled())
 			text.alpha = 90;
+		if (fShape == B_PLAIN_BUTTON || fShape == B_BACK_BUTTON) {
+			if (down || fProminent)
+				DrawPlate(this, plate, plate.Height() / 2, top, bottom);
+			if (fShape == B_BACK_BUTTON) {
+				float side = floorf(plate.Height() * 0.62f);
+				BRect box(0, 0, side, side);
+				box.OffsetTo(plate.left + 2, floorf((plate.top + plate.bottom - side) / 2));
+				DrawGlyph(this, B_GLYPH_BACK, Detail::LayoutRect(plate, box), text);
+				content.left = box.right;
+				content.right -= 4;
+				content = Detail::LayoutRect(plate, content);
+			}
+		} else {
+			float radius = fShape == B_PILL_BUTTON ? plate.Height() / 2
+				: ceilf(plate.Height() * 0.32f);
+			DrawPlate(this, plate, radius, top, bottom);
+		}
 		BFont font(be_bold_font);
 		font.SetSize(be_plain_font->Size());
 		SetFont(&font);
@@ -3103,7 +3024,7 @@ public:
 		}
 		if (hasLabel)
 			DrawCentered(this, Label(), content, text,
-				fProminent ? Detail::MakeColor(0, 0, 0, 70) : skin.controlEmboss);
+				fProminent ? skin.selectedEmboss : skin.controlEmboss);
 		if (!fBadge.IsEmpty()) {
 			DrawBadge(this, fBadge.String(), BPoint(plate.right
 				- be_plain_font->Size() * 0.6f, plate.top));
@@ -3167,44 +3088,6 @@ public:
 	}
 
 private:
-	static void _BackShape(BShape* shape, BRect rect, float point)
-	{
-		if (Detail::IsRightToLeft()) {
-			// pointed on the right: draw it mirrored
-			_BackShapeLeft(shape, rect, point, true);
-			return;
-		}
-		_BackShapeLeft(shape, rect, point);
-	}
-
-	static void _BackShapeLeft(BShape* shape, BRect rect, float point,
-		bool mirror = false)
-	{
-		float radius = ceilf(rect.Height() / 6);
-		float middle = (rect.top + rect.bottom) / 2;
-		float axis = rect.left + rect.right;
-		struct Flip {
-			float axis; bool on;
-			BPoint operator()(BPoint p) const
-				{ return on ? BPoint(axis - p.x, p.y) : p; }
-		} f = { axis, mirror };
-		shape->MoveTo(f(BPoint(rect.left, middle)));
-		shape->LineTo(f(BPoint(rect.left + point, rect.top)));
-		shape->LineTo(f(BPoint(rect.right - radius, rect.top)));
-		BPoint topRight[3] = { f(BPoint(rect.right - radius * 0.45f, rect.top)),
-			f(BPoint(rect.right, rect.top + radius * 0.45f)),
-			f(BPoint(rect.right, rect.top + radius)) };
-		shape->BezierTo(topRight);
-		shape->LineTo(f(BPoint(rect.right, rect.bottom - radius)));
-		BPoint bottomRight[3] = { f(BPoint(rect.right,
-				rect.bottom - radius * 0.45f)),
-			f(BPoint(rect.right - radius * 0.45f, rect.bottom)),
-			f(BPoint(rect.right - radius, rect.bottom)) };
-		shape->BezierTo(bottomRight);
-		shape->LineTo(f(BPoint(rect.left + point, rect.bottom)));
-		shape->Close();
-	}
-
 	ButtonShape fShape;
 	Glyph fGlyph;
 	bool fPressed;
@@ -3236,7 +3119,7 @@ Detail::InvokeBack(BView* view)
 
 // #pragma mark - NowPlayingDisplay
 
-// The LCD of a media player: the cover on the left, the title between artist
+// The media player status panel: the cover on the left, the title between artist
 // and album on the first line, then repeat, the elapsed time, a scrubber with
 // a playhead, the remaining time and shuffle. Taps are reported with the
 // messages set for each part (to the target, or else the window):
@@ -3353,21 +3236,8 @@ public:
 		const Skin& skin = CurrentSkin();
 		FillBarBehind(this, update);
 		_Layout();
-		float radius = 5;
-		BRect face = DrawPlate(this, fPanel, radius, skin.displayTop,
+		DrawPlate(this, fPanel, ceilf(ControlHeight() * 0.25f), skin.displayTop,
 			skin.displayBottom);
-		// a gloss over the upper half
-		PushState();
-		SetDrawingMode(B_OP_ALPHA);
-		BRect gloss(face.left, face.top, face.right,
-			floorf((face.top + face.bottom) / 2));
-		BGradientLinear shine(gloss.LeftTop(), gloss.LeftBottom());
-		rgb_color white = { 255, 255, 255, 70 };
-		rgb_color clear = { 255, 255, 255, 0 };
-		shine.AddColor(white, 0);
-		shine.AddColor(clear, 255);
-		FillRoundRect(gloss, radius - 1, radius - 1, shine);
-		PopState();
 
 		// the cover
 		if (fArtwork != NULL) {
@@ -3733,7 +3603,66 @@ private:
 
 // #pragma mark - MetalSlider
 
-// A level slider with a glossy knob, for volume. Value() runs from 0 to 1000.
+namespace Detail {
+
+// The groove, its filled part and the thumb of the kit's sliders.
+inline void
+DrawLevel(BView* view, BRect track, float fraction, bool enabled,
+	bool focused)
+{
+	const Skin& skin = CurrentSkin();
+	float middle = floorf((track.top + track.bottom) / 2);
+	float thickness = fmaxf(5.0f, roundf(be_plain_font->Size() * 0.5f));
+	BRect groove(track.left, middle - thickness / 2, track.right,
+		middle + thickness / 2);
+	fraction = fmaxf(0.0f, fminf(1.0f, fraction));
+	float x = roundf(track.left + fraction * track.Width());
+	BRect face = DrawPlate(view, groove, thickness / 2, skin.trackTop,
+		skin.trackBottom);
+	if (x > face.left) {
+		view->PushState();
+		BRegion clip(BRect(face.left, face.top, x, face.bottom));
+		view->ConstrainClippingRegion(&clip);
+		rgb_color top = skin.fillTop, bottom = skin.fillBottom;
+		TintColors(top, bottom);
+		FillGradient(view, face, top, bottom, face.Height() / 2);
+		view->PopState();
+	}
+	float knob = floorf(ControlHeight() * 0.36f);
+	BRect circle(x - knob, middle - knob, x + knob, middle + knob);
+	view->PushState();
+	view->SetDrawingMode(B_OP_ALPHA);
+	view->SetHighColor(0, 0, 0, 70);
+	view->FillEllipse(circle.OffsetByCopy(0, 1.5f));
+	view->PopState();
+	view->SetHighColor(skin.knobBorder);
+	view->FillEllipse(circle);
+	BGradientLinear gradient(circle.LeftTop(), circle.LeftBottom());
+	gradient.AddColor(skin.knobTop, 0);
+	gradient.AddColor(skin.knobBottom, 255);
+	view->FillEllipse(circle.InsetByCopy(1, 1), gradient);
+	view->SetHighColor(MixColors(skin.knobBottom, skin.knobBorder, 0.6f));
+	view->StrokeEllipse(circle.InsetByCopy(knob * 0.5f, knob * 0.5f));
+	if (!enabled) {
+		view->PushState();
+		view->SetDrawingMode(B_OP_ALPHA);
+		rgb_color panel = ui_color(B_PANEL_BACKGROUND_COLOR);
+		panel.alpha = 120;
+		view->SetHighColor(panel);
+		view->FillRect(BRect(track.left - knob - 1, circle.top - 1,
+			track.right + knob + 1, circle.bottom + 2));
+		view->PopState();
+	}
+	if (focused) {
+		view->SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
+		view->StrokeEllipse(circle.InsetByCopy(-1, -1));
+	}
+}
+
+} // namespace Detail
+
+
+// A level slider for volume. Value() runs from 0 to 1000.
 // The modification message is sent while the knob moves, the control's own
 // message when it is let go.
 class MetalSlider : public BControl {
@@ -3807,37 +3736,8 @@ public:
 				skin.controlEmboss);
 			DrawGlyph(this, B_GLYPH_SPEAKER_LOUD, high, skin.controlText);
 		}
-		float thickness = fmaxf(5.0f, roundf(be_plain_font->Size() * 0.5f));
-		BRect groove(track.left, middle - thickness / 2, track.right,
-			middle + thickness / 2);
-		float x = roundf(track.left + Value() / 1000.0f * track.Width());
-		BRect face = DrawPlate(this, groove, thickness / 2, skin.trackTop,
-			skin.trackBottom);
-		if (x > face.left) {
-			PushState();
-			BRegion clip(BRect(face.left, face.top, x, face.bottom));
-			ConstrainClippingRegion(&clip);
-			FillGradient(this, face, skin.fillTop, skin.fillBottom,
-				face.Height() / 2);
-			PopState();
-		}
-		float knob = floorf(ControlHeight() * 0.36f);
-		BRect circle(x - knob, middle - knob, x + knob, middle + knob);
-		PushState();
-		SetDrawingMode(B_OP_ALPHA);
-		SetHighColor(0, 0, 0, 70);
-		FillEllipse(circle.OffsetByCopy(0, 1.5f));
-		PopState();
-		SetHighColor(skin.knobBorder);
-		FillEllipse(circle);
-		BGradientLinear gradient(circle.LeftTop(), circle.LeftBottom());
-		gradient.AddColor(skin.knobTop, 0);
-		gradient.AddColor(skin.knobBottom, 255);
-		FillEllipse(circle.InsetByCopy(1, 1), gradient);
-		if (IsFocus() && Window() != NULL && Window()->IsActive()) {
-			SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
-			StrokeEllipse(circle.InsetByCopy(-1, -1));
-		}
+		Detail::DrawLevel(this, track, Value() / 1000.0f, IsEnabled(),
+			IsFocus() && Window() != NULL && Window()->IsActive());
 	}
 
 	virtual void MouseDown(BPoint where)
@@ -4319,19 +4219,11 @@ public:
 		_ApplyColors();
 		FillBarBehind(this, update);
 		BRect plate = _Plate();
-		float radius = plate.Height() / 2;
-		BRect face = DrawPlate(this, plate, radius, skin.fieldBackground,
-			skin.fieldBackground);
-		// the field is sunk into the metal: a shadow along its top
-		PushState();
-		BRegion clip(BRect(face.left, face.top, face.right,
-			face.top + radius));
-		ConstrainClippingRegion(&clip);
-		SetDrawingMode(B_OP_ALPHA);
-		SetPenSize(1.5f);
-		SetHighColor(0, 0, 0, 50);
-		StrokeRoundRect(face.OffsetByCopy(0, 0.5f), radius - 1, radius - 1);
-		PopState();
+		float radius = ceilf(plate.Height() * 0.3f);
+		SetHighColor(fEditor->IsFocus() ? skin.displayActive : skin.fieldBorder);
+		FillRoundRect(plate, radius, radius);
+		SetHighColor(skin.fieldBackground);
+		FillRoundRect(plate.InsetByCopy(1, 1), radius - 1, radius - 1);
 		DrawGlyph(this, B_GLYPH_SEARCH, _Magnifier(), skin.fieldPlaceholder);
 		if (fEditor->TextLength() > 0) {
 			BRect clear = _Clear();
@@ -4414,8 +4306,10 @@ private:
 			bool changed = focus != IsFocus();
 			BTextView::MakeFocus(focus);
 			Invalidate();
-			if (changed)
+			if (changed) {
+				fOwner->Invalidate();
 				fOwner->FocusChanged(focus);
+			}
 		}
 
 		virtual void KeyDown(const char* bytes, int32 numBytes)
@@ -4558,14 +4452,13 @@ CreateWoodGrain(int32 width, int32 height, uint32 seed = 0)
 }
 
 
-// Holds one content view between two wooden rails. With the rails hidden it
-// is a plain container, so a window can keep it in its desktop layout.
+// Keep the existing frame API. The default rails are narrow page gutters.
+// CreateWoodGrain remains available to callers explicitly drawing a texture.
 class WoodFrame : public BGroupView {
 public:
 	WoodFrame(const char* name, BView* content)
 		:
 		BGroupView(name, B_VERTICAL, 0),
-		fGrain(NULL),
 		fRails(false)
 	{
 		SetFlags(Flags() | B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE);
@@ -4573,12 +4466,7 @@ public:
 		GroupLayout()->AddView(content);
 	}
 
-	virtual ~WoodFrame()
-	{
-		delete fGrain;
-	}
-
-	static float RailWidth() { return ceilf(TargetSize() * 0.36f); }
+	static float RailWidth() { return ceilf(be_plain_font->Size() * 0.6f); }
 
 	void SetRails(bool shown)
 	{
@@ -4592,52 +4480,19 @@ public:
 
 	bool HasRails() const { return fRails; }
 
-	// Builds the grain again in the current skin's wood.
-	void ColorsChanged()
-	{
-		delete fGrain;
-		fGrain = NULL;
-		Invalidate();
-	}
+	void ColorsChanged() { Invalidate(); }
 
 	virtual void Draw(BRect update)
 	{
-		BRect bounds = Bounds();
-		if (!fRails) {
-			SetHighColor(ui_color(B_PANEL_BACKGROUND_COLOR));
-			FillRect(update);
+		const Skin& skin = CurrentSkin();
+		SetHighColor(fRails ? skin.pageBottom : ui_color(B_PANEL_BACKGROUND_COLOR));
+		FillRect(update);
+		if (!fRails)
 			return;
-		}
-		float width = RailWidth();
-		int32 height = (int32)bounds.Height() + 1;
-		if (fGrain == NULL || fGrain->Bounds().Height() + 1 < height) {
-			delete fGrain;
-			fGrain = CreateWoodGrain((int32)width * 2, height + 64, 7);
-		}
-		BRect left(bounds.left, bounds.top, bounds.left + width - 1,
-			bounds.bottom);
-		BRect right(bounds.right - width + 1, bounds.top, bounds.right,
-			bounds.bottom);
-		if (fGrain != NULL) {
-			BRect source(0, 0, width - 1, bounds.Height());
-			DrawBitmap(fGrain, source, left);
-			DrawBitmap(fGrain, source.OffsetByCopy(width, 0), right);
-		}
-		// lit from above: a soft highlight on the outer edges, the content's
-		// shadow on the inner ones
-		PushState();
-		SetDrawingMode(B_OP_ALPHA);
-		SetHighColor(255, 255, 255, 40);
-		StrokeLine(left.LeftTop(), left.LeftBottom());
-		StrokeLine(right.RightTop(), right.RightBottom());
-		for (int32 i = 0; i < 3; i++) {
-			SetHighColor(0, 0, 0, 90 - i * 28);
-			StrokeLine(BPoint(left.right - i, left.top),
-				BPoint(left.right - i, left.bottom));
-			StrokeLine(BPoint(right.left + i, right.top),
-				BPoint(right.left + i, right.bottom));
-		}
-		PopState();
+		BRect bounds = Bounds().InsetByCopy(RailWidth() - 1, 0);
+		SetHighColor(skin.barEdge);
+		StrokeLine(bounds.LeftTop(), bounds.LeftBottom());
+		StrokeLine(bounds.RightTop(), bounds.RightBottom());
 	}
 
 	virtual void MessageReceived(BMessage* message)
@@ -4648,12 +4503,11 @@ public:
 	}
 
 private:
-	BBitmap* fGrain;
 	bool fRails;
 };
 
 
-// The paper behind grids of covers: a light sheet, lit from above. Pass the
+// A quiet page behind grids of covers. Pass the
 // view's Bounds() so the light stays put while the content scrolls.
 inline void
 DrawPage(BView* view, BRect visible, BRect update)
@@ -4715,8 +4569,7 @@ DrawReflection(BView* view, const BBitmap* bitmap, BRect rect, float depth,
 
 // #pragma mark - TitleView (version 3)
 
-// The title of a page in a MetalBar, engraved into the metal and centred.
-// It takes the space between the bar's buttons; the text is truncated.
+// A rounded title strip with a leading label, between the bar's actions.
 class TitleView : public BView {
 public:
 	explicit TitleView(const char* name, const char* title = NULL)
@@ -4753,11 +4606,25 @@ public:
 	{
 		const Skin& skin = CurrentSkin();
 		FillBarBehind(this, update);
+		BRect strip = VisibleRect(Bounds(), ControlHeight() + 2);
+		if (strip.Width() <= 0 || fTitle.IsEmpty())
+			return;
+		float radius = strip.Height() / 2;
+		FillGradient(this, strip, MixColors(skin.barTop, skin.stage, 0.67f),
+			MixColors(skin.barBottom, skin.stage, 0.88f), radius);
 		BFont font(be_bold_font);
-		font.SetSize(ceilf(be_plain_font->Size() * 1.25f));
+		font.SetSize(ceilf(be_plain_font->Size() * 1.2f));
 		SetFont(&font);
-		DrawCentered(this, fTitle.String(), Bounds().InsetByCopy(4, 0),
-			skin.controlText, skin.controlEmboss);
+		float inset = fminf(radius, strip.Width() / 5);
+		BString title(fTitle);
+		font.TruncateString(&title, B_TRUNCATE_END, strip.Width() - 2 * inset);
+		font_height height;
+		font.GetHeight(&height);
+		float x = Detail::LayoutX(strip, strip.left + inset,
+			font.StringWidth(title.String()));
+		DrawEngraved(this, title.String(), BPoint(x, floorf((strip.top
+			+ strip.bottom + height.ascent - height.descent) / 2)),
+			make_color(255, 255, 255), skin.selectedEmboss);
 	}
 
 private:
@@ -4767,11 +4634,64 @@ private:
 
 // #pragma mark - TableView (version 3)
 
-// The switch drawing, shared by Switch and TableRow (version 5).
 namespace Detail {
 
-// The switch of iOS 5: a blue ON or a grey OFF on a rounded track and a
-// round knob; position runs from 0 (off) to 1 (on).
+inline void
+DrawDivider(BView* view, BRect frame, const char* title, rgb_color ground)
+{
+	float size = be_plain_font->Size();
+	float gap = ceilf(size * 0.45f);
+	BFont font(be_bold_font);
+	font.SetSize(ceilf(size));
+	BString label(title);
+	font.TruncateString(&label, B_TRUNCATE_END, fmaxf(0, frame.Width() - size * 2));
+	float width = ceilf(font.StringWidth(label.String()));
+	float y = floorf((frame.top + frame.bottom) / 2);
+	rgb_color ink = RowValueColor();
+	view->PushState();
+	view->SetDrawingMode(B_OP_ALPHA);
+	view->SetHighColor(MixColors(ground, ink, 0.48f));
+	float line = fmaxf(2, roundf(size * 0.22f));
+	BRect rule(frame.left, y, frame.right, y + line - 1);
+	view->FillRoundRect(rule, line / 2, line / 2);
+	BRect text(frame.left + size, frame.top, frame.left + size + width,
+		frame.bottom);
+	text = LayoutRect(frame, text);
+	view->SetHighColor(ground);
+	view->FillRect(text.InsetByCopy(-gap, 0));
+	view->SetFont(&font);
+	view->SetHighColor(ink);
+	font_height height;
+	font.GetHeight(&height);
+	view->DrawString(label.String(), BPoint(text.left,
+		roundf(y + (height.ascent - height.descent) / 2)));
+	view->PopState();
+}
+
+
+class SectionHeading : public BStringView {
+public:
+	explicit SectionHeading(const char* title)
+		:
+		BStringView("section", title)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+		SetExplicitMinSize(BSize(0, ceilf(be_plain_font->Size() * 2.6f)));
+		SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
+	}
+
+	virtual void Draw(BRect update)
+	{
+		rgb_color ground = Parent() != NULL ? Parent()->ViewColor() : FormGround();
+		SetHighColor(ground);
+		FillRect(update);
+		DrawDivider(this, Bounds(), Text(), ground);
+	}
+};
+
+
+// The switch drawing, shared by Switch and TableRow (version 5).
+// Position runs from 0 to 1. The inset thumb travels with the labels.
 inline void
 DrawSwitch(BView* view, BRect track, float position, bool enabled,
 	const char* onLabel, const char* offLabel, rgb_color onTop,
@@ -4782,22 +4702,20 @@ DrawSwitch(BView* view, BRect track, float position, bool enabled,
 	position = fmaxf(0.0f, fminf(1.0f, position));
 	view->PushState();
 	view->SetDrawingMode(B_OP_ALPHA);
-	view->SetHighColor(MakeColor(0, 0, 0, 70));
-	view->FillRoundRect(track.OffsetByCopy(0, 1), radius, radius);
-	view->SetHighColor(MakeColor(120, 122, 128));
+	const Skin& skin = CurrentSkin();
+	view->SetHighColor(skin.controlBorder);
 	view->FillRoundRect(track, radius, radius);
 	BRect inside = track.InsetByCopy(1, 1);
 	float knobLeft = track.left + position * (track.Width() + 1 - height);
 	BRect knob(knobLeft, track.top, knobLeft + height - 1, track.bottom);
 	float middle = (knob.left + knob.right) / 2;
-	// the blue part left of the knob, the grey part right of it
+	// the active and inactive parts meet under the thumb
 	BRegion onPart(BRect(inside.left, inside.top, middle, inside.bottom));
 	view->ConstrainClippingRegion(&onPart);
 	FillGradient(view, inside, onTop, onBottom, radius - 1);
 	BRegion offPart(BRect(middle, inside.top, inside.right, inside.bottom));
 	view->ConstrainClippingRegion(&offPart);
-	FillGradient(view, inside, MakeColor(214, 215, 218),
-		MakeColor(250, 250, 251), radius - 1);
+	FillGradient(view, inside, skin.pressedTop, skin.pressedBottom, radius - 1);
 	BRegion all(track);
 	view->ConstrainClippingRegion(&all);
 	BFont bold(be_bold_font);
@@ -4806,20 +4724,22 @@ DrawSwitch(BView* view, BRect track, float position, bool enabled,
 	float labelWidth = track.Width() + 1 - height;
 	if (onLabel != NULL && onLabel[0] != '\0') {
 		BRect label(knob.left - labelWidth, track.top, knob.left, track.bottom);
-		DrawCentered(view, onLabel, label, MakeColor(255, 255, 255),
-			MakeColor(0, 0, 0, 80));
+		DrawCentered(view, onLabel, label, ActiveText(), skin.selectedEmboss);
 	}
 	if (offLabel != NULL && offLabel[0] != '\0') {
 		BRect label(knob.right, track.top, knob.right + labelWidth,
 			track.bottom);
-		DrawCentered(view, offLabel, label, MakeColor(110, 112, 118),
-			MakeColor(255, 255, 255, 160));
+		DrawCentered(view, offLabel, label, skin.controlText, skin.controlEmboss);
 	}
 	view->ConstrainClippingRegion(NULL);
-	view->SetHighColor(MakeColor(110, 112, 118));
+	knob.InsetBy(1, 1);
+	view->SetHighColor(skin.knobBorder);
 	view->FillEllipse(knob);
-	FillGradient(view, knob.InsetByCopy(1, 1), MakeColor(255, 255, 255),
-		MakeColor(206, 207, 212), radius - 1);
+	FillGradient(view, knob.InsetByCopy(1, 1), skin.knobTop, skin.knobBottom,
+		radius - 2);
+	BRect grip = knob.InsetByCopy(height * 0.23f, height * 0.23f);
+	view->SetHighColor(MixColors(skin.knobBottom, skin.knobBorder, 0.6f));
+	view->StrokeEllipse(grip);
 	if (!enabled) {
 		view->SetHighColor(ui_color(B_PANEL_BACKGROUND_COLOR));
 		view->SetHighColor(view->HighColor().red, view->HighColor().green,
@@ -4844,10 +4764,6 @@ SwitchWidth()
 }
 
 
-// The colour of a switch that is on, of a selection and of progress: the
-// window's tint (SetTint()), or the skin's blue.
-inline void TintColors(rgb_color& top, rgb_color& bottom);
-
 } // namespace Detail
 
 
@@ -4857,7 +4773,7 @@ enum RowAccessory {
 	B_ROW_CHECK,		// the row is the chosen one
 	B_ROW_SWITCH,		// an ON/OFF switch (SetSwitch); a tap on the row
 						// sends its message, the owner flips the setting
-	B_ROW_DETAIL_BUTTON	// a blue round button (version 5): it sends the
+	B_ROW_DETAIL_BUTTON	// a round detail button (version 5): it sends the
 						// detail message, the rest of the row its message
 };
 
@@ -4866,7 +4782,7 @@ enum RowAccessory {
 enum RowStyle {
 	B_ROW_SUBTITLE,		// the detail under the title (the default)
 	B_ROW_VALUE,		// the detail on the right, grey (Settings)
-	B_ROW_LABEL_VALUE	// a small blue label on the left, then the detail
+	B_ROW_LABEL_VALUE	// a small accent label on the left, then the detail
 						// (Contacts); the title is the label
 };
 
@@ -4955,7 +4871,7 @@ public:
 	}
 	BMessage* InsertMessage() const { return fInsertMessage; }
 
-	// The message of the blue detail button (B_ROW_DETAIL_BUTTON).
+	// The message of the detail button (B_ROW_DETAIL_BUTTON).
 	void SetDetailMessage(BMessage* message)
 	{
 		delete fDetailMessage;
@@ -5095,8 +5011,8 @@ private:
 };
 
 
-// A touch list after the tables of early iPhones: tall rows with pictures,
-// a blue highlight under the finger, disclosure chevrons and an editing mode
+// A touch list with tall rows, pictures,
+// a highlight under the finger, disclosure chevrons and an editing mode
 // in which a red button before a row offers to delete it. Put it in Scroll()
 // for flick scrolling. Rows are TableRows; the table owns them.
 //
@@ -5312,15 +5228,8 @@ public:
 	virtual void Draw(BRect update)
 	{
 		if (fGrouped) {
-			// the pinstripes of grouped tables
-			rgb_color ground = Detail::FormGround();
-			SetHighColor(ground);
+			SetHighColor(Detail::FormGround());
 			FillRect(update);
-			SetHighColor(MixColors(ground, make_color(255, 255, 255), 0.12f));
-			float pitch = 6;
-			for (float x = floorf(update.left / pitch) * pitch;
-					x <= update.right; x += pitch)
-				StrokeLine(BPoint(x, update.top), BPoint(x, update.bottom));
 		}
 		BListView::Draw(update);
 		if (fDragging && fDragRow >= 0) {
@@ -5802,7 +5711,7 @@ TableRow::Update(BView* owner, const BFont* font)
 	TableView* table = dynamic_cast<TableView*>(owner);
 	bool grouped = table != NULL && table->IsGrouped();
 	if (fHeader) {
-		SetHeight(ceilf(size * (grouped ? 2.8f : 2.0f)));
+		SetHeight(ceilf(size * (grouped ? 2.8f : 2.4f)));
 		return;
 	}
 	float minimum = fDetail.IsEmpty() || fStyle != B_ROW_SUBTITLE
@@ -5859,30 +5768,14 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 	int32 index = table != NULL ? table->IndexOf(this) : -1;
 	owner->PushState();
 	if (fHeader) {
-		if (grouped) {
-			// a plain caption over the card
-			BFont font(be_bold_font);
-			font.SetSize(ceilf(size * 1.05f));
-			owner->SetFont(&font);
-			owner->SetDrawingMode(B_OP_ALPHA);
-			owner->SetHighColor(Detail::SectionCaptionColor());
-			owner->DrawString(fTitle.String(), BPoint(textX(frame.left
-				+ table->GroupInset() + size, font, fTitle), frame.bottom - size * 0.6f));
-			owner->PopState();
-			return;
+		rgb_color ground = grouped ? Detail::FormGround() : background;
+		owner->SetHighColor(ground);
+		owner->FillRect(frame);
+		if (table != NULL) {
+			frame.left += table->GroupInset();
+			frame.right -= table->GroupInset() + table->IndexWidth();
 		}
-		// a strip of brushed metal with the section's name
-		FillGradient(owner, frame, MixColors(skin.barTop, background, 0.3f),
-			MixColors(skin.barBottom, background, 0.45f));
-		owner->SetHighColor(MixColors(skin.barEdge, background, 0.6f));
-		owner->StrokeLine(frame.LeftBottom(), frame.RightBottom());
-		BFont font(be_bold_font);
-		owner->SetFont(&font);
-		font_height height;
-		font.GetHeight(&height);
-		DrawEngraved(owner, fTitle.String(), BPoint(textX(frame.left + size, font, fTitle),
-			floorf((frame.top + frame.bottom + height.ascent
-				- height.descent) / 2)), skin.controlText, skin.controlEmboss);
+		Detail::DrawDivider(owner, layout(frame), fTitle.String(), ground);
 		owner->PopState();
 		return;
 	}
@@ -5953,16 +5846,20 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		}
 	} else {
 		if (selected) {
-			FillGradient(owner, frame, skin.fillTop, skin.fillBottom);
+			owner->SetHighColor(skin.fillBottom);
+			owner->FillRect(frame);
 			text = make_color(255, 255, 255);
 		} else {
 			owner->SetHighColor(background);
 			owner->FillRect(frame);
 		}
-		// the separator under the row
-		owner->SetHighColor(MixColors(background, text, 0.16f));
-		owner->StrokeLine(BPoint(frame.left, frame.bottom),
-			BPoint(frame.right, frame.bottom));
+		TableRow* next = table != NULL && index >= 0
+			? dynamic_cast<TableRow*>(table->ItemAt(index + 1)) : NULL;
+		if (next != NULL && !next->IsHeader()) {
+			owner->SetHighColor(MixColors(background, text, 0.16f));
+			owner->StrokeLine(BPoint(frame.left + size, frame.bottom),
+				BPoint(frame.right - size, frame.bottom));
+		}
 	}
 	frame = card;
 	float left = frame.left + size;
@@ -6085,8 +5982,8 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		BRect track(right - width, floorf((frame.top + frame.bottom - height)
 			/ 2), right, floorf((frame.top + frame.bottom - height) / 2)
 				+ height);
-		rgb_color top = BMobileKit::Detail::MakeColor(40, 104, 214);
-		rgb_color bottom = BMobileKit::Detail::MakeColor(92, 156, 246);
+		rgb_color top = CurrentSkin().selectedTop;
+		rgb_color bottom = CurrentSkin().selectedBottom;
 		BMobileKit::Detail::TintColors(top, bottom);
 		BMobileKit::Detail::DrawSwitch(owner, layout(track), fSwitch ? 1 : 0, true,
 			BMobileKit::Detail::KitString("ON"), BMobileKit::Detail::KitString("OFF"), top, bottom);
@@ -6098,8 +5995,8 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		owner->SetDrawingMode(B_OP_ALPHA);
 		owner->SetHighColor(255, 255, 255);
 		owner->FillEllipse(button);
-		rgb_color top = BMobileKit::Detail::MakeColor(90, 150, 236);
-		rgb_color bottom = BMobileKit::Detail::MakeColor(30, 96, 206);
+		rgb_color top = CurrentSkin().fillTop;
+		rgb_color bottom = CurrentSkin().fillBottom;
 		BMobileKit::Detail::TintColors(top, bottom);
 		FillGradient(owner, button.InsetByCopy(2, 2), top, bottom,
 			button.Width() / 2 - 2);
@@ -6135,7 +6032,7 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 				+ height);
 		owner->SetDrawingMode(B_OP_ALPHA);
 		owner->SetHighColor(selected ? make_color(255, 255, 255)
-			: BMobileKit::Detail::MakeColor(140, 152, 176));
+			: BMobileKit::Detail::MakeColor(87, 107, 113));
 		owner->FillRoundRect(layout(pill), height / 2, height / 2);
 		owner->SetFont(&bold);
 		DrawCentered(owner, fBadge.String(), layout(pill), selected ? skin.fillBottom
@@ -6186,7 +6083,7 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		return;
 	}
 	if (fStyle == B_ROW_LABEL_VALUE && !fWraps) {
-		// a small blue label in a fixed column, then the value
+		// a small accent label in a fixed column, then the value
 		BFont label(be_bold_font);
 		label.SetSize(ceilf(size * 0.9f));
 		float column = fminf(size * 6.5f, width * 0.35f);
@@ -6224,7 +6121,7 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 		* detailLine + (detailLines.empty() ? 0 : size * 0.2f);
 	float baseline = floorf((frame.top + frame.bottom - block) / 2
 		+ titleHeight.ascent);
-	owner->SetLowColor(selected ? skin.fillTop : background);
+	owner->SetLowColor(selected ? skin.fillBottom : background);
 	owner->SetFont(&title);
 	owner->SetHighColor(text);
 	for (size_t i = 0; i < titleLines.size(); i++) {
@@ -6399,8 +6296,8 @@ public:
 		BRect bounds = Bounds();
 		// a cloth-coloured table under the cards
 		BRect table = bounds;
-		FillGradient(this, table, MixColors(skin.barBottom, skin.stage, 0.25f),
-			MixColors(skin.barBottom, skin.stage, 0.5f));
+		FillGradient(this, table, MixColors(skin.stage, skin.fillBottom, 0.44f),
+			skin.stage);
 		PushState();
 		SetDrawingMode(B_OP_ALPHA);
 		SetHighColor(255, 255, 255, 10);
@@ -6686,7 +6583,7 @@ private:
 	{
 		const Skin& skin = CurrentSkin();
 		const Card& item = fCards[index];
-		float radius = ceilf(be_plain_font->Size() * 0.5f);
+		float radius = ceilf(be_plain_font->Size());
 		bool fading = index == fSwiping;
 		float fade = fading ? fmaxf(0.25f, 1 - fabsf(fSwipe)
 			/ fmaxf(1.0f, card.Width())) : 1;
@@ -6822,8 +6719,7 @@ private:
 
 // #pragma mark - TabBar (version 3)
 
-// A row of tabs under a MetalBar, as the iPad's Safari had: the tab on show
-// is lit and joins the page, the others sit back in the metal. A tab has an
+// A row of tabs with the current page in a rounded button. A tab has an
 // icon (copied) and a title; the tab on show has ✕. Tabs share the width down
 // to a touch-sized minimum, then the row scrolls sideways. The messages go
 // with "id" (int64): select when a tab is tapped, close for its ✕.
@@ -6918,15 +6814,8 @@ public:
 	{
 		const Skin& skin = CurrentSkin();
 		BRect bounds = Bounds();
-		// the slot the tabs sit in: darker metal with a shadow at the top
-		rgb_color slotTop = MixColors(skin.barBottom, skin.barEdge, 0.35f);
-		rgb_color slotBottom = MixColors(skin.barBottom, skin.barEdge, 0.2f);
-		FillGradient(this, bounds, slotTop, slotBottom);
-		PushState();
-		SetDrawingMode(B_OP_ALPHA);
-		SetHighColor(0, 0, 0, 60);
-		StrokeLine(bounds.LeftTop(), bounds.RightTop());
-		PopState();
+		SetHighColor(skin.barBottom);
+		FillRect(bounds);
 		int32 selected = -1;
 		for (size_t i = 0; i < fTabs.size(); i++) {
 			if (fTabs[i].id == fSelected) {
@@ -7091,31 +6980,10 @@ private:
 		const Skin& skin = CurrentSkin();
 		const Tab& item = fTabs[index];
 		float slope = floorf(tab.Height() * 0.3f);
-		BPoint outline[4] = {
-			BPoint(tab.left, tab.bottom),
-			BPoint(tab.left + slope, tab.top),
-			BPoint(tab.right - slope, tab.top),
-			BPoint(tab.right, tab.bottom) };
-		PushState();
-		SetDrawingMode(B_OP_ALPHA);
-		SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_OVERLAY);
-		BGradientLinear gradient(tab.LeftTop(), tab.LeftBottom());
-		if (lit) {
-			gradient.AddColor(skin.barTop, 0);
-			gradient.AddColor(MixColors(skin.barTop, skin.barBottom, 0.45f), 255);
-		} else {
-			gradient.AddColor(MixColors(skin.barBottom, skin.barEdge, 0.12f), 0);
-			gradient.AddColor(MixColors(skin.barBottom, skin.barEdge, 0.28f), 255);
-		}
-		FillPolygon(outline, 4, gradient);
-		SetHighColor(lit ? skin.barHighlight : MixColors(skin.barTop,
-			skin.barBottom, 0.6f));
-		StrokeLine(outline[1] + BPoint(1, 1), outline[2] + BPoint(-1, 1));
-		SetHighColor(skin.barEdge);
-		StrokeLine(outline[0], outline[1]);
-		StrokeLine(outline[1], outline[2]);
-		StrokeLine(outline[2], outline[3]);
-		PopState();
+		BRect face = tab.InsetByCopy(2, 2);
+		float radius = face.Height() / 2;
+		if (lit)
+			DrawPlate(this, face, radius, skin.controlTop, skin.controlBottom);
 		float size = be_plain_font->Size();
 		BRect content(tab.left + slope, tab.top, tab.right - slope, tab.bottom);
 		if (lit) {
@@ -7156,12 +7024,8 @@ private:
 			DrawGlyph(this, B_GLYPH_GLOBE, iconRect, skin.controlText);
 		font_height height;
 		font.GetHeight(&height);
-		// The tabs behind sit in darker metal: their titles are darker still
-		// on aluminium (and stay light on graphite) so they read as well as
-		// the lit tab's.
-		rgb_color text = skin.controlText;
-		if (!lit && !IsDarkSkin())
-			text = MixColors(text, make_color(0, 0, 0), 0.5f);
+		rgb_color text = lit ? skin.controlText
+			: MixColors(skin.controlText, skin.barBottom, 0.16f);
 		DrawEngraved(this, title.String(), BPoint(textLeft,
 			floorf((tab.top + tab.bottom + height.ascent
 				- height.descent) / 2)), text, skin.controlEmboss);
@@ -7199,9 +7063,49 @@ enum ActionStyle {
 };
 
 
-// A transient sheet of commands that rises from the bottom of its window,
-// after the share sheets of early iPhones: an optional row of activities
-// (large glyph buttons with a caption), then a column of glossy buttons, then
+namespace Detail {
+
+inline rgb_color
+DrawDialogButton(BView* view, BRect rect, ActionStyle style, bool preferred,
+	bool pressed, bool focused)
+{
+	const Skin& skin = CurrentSkin();
+	rgb_color top = skin.controlTop;
+	rgb_color bottom = skin.controlBottom;
+	rgb_color ink = skin.controlText;
+	if (style == B_ACTION_DESTRUCTIVE) {
+		top = MakeColor(192, 65, 53);
+		bottom = MakeColor(164, 47, 40);
+		ink = make_color(255, 255, 255);
+	} else if (style == B_ACTION_CANCEL) {
+		top = MakeColor(80, 95, 100);
+		bottom = MakeColor(60, 73, 78);
+		ink = make_color(255, 255, 255);
+	} else if (preferred) {
+		top = skin.fillTop;
+		bottom = skin.fillBottom;
+		ink = skin.selectedText;
+	}
+	if (pressed) {
+		top = MixColors(bottom, skin.stage, 0.22f);
+		bottom = MixColors(bottom, skin.stage, 0.08f);
+	}
+	float radius = ceilf(be_plain_font->Size() * 0.9f);
+	DrawPlate(view, rect, radius, top, bottom);
+	if (focused) {
+		view->PushState();
+		view->SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
+		view->SetPenSize(2);
+		view->StrokeRoundRect(rect.InsetByCopy(-2, -2), radius + 2, radius + 2);
+		view->PopState();
+	}
+	return ink;
+}
+
+} // namespace Detail
+
+
+// A sheet with an optional row of activities, a column of actions and
 // Cancel. Each choice carries its original BMessage (including IDs or refs),
 // sent to the owner. Escape or Cancel dismisses it (the sheet is modal: the
 // owner takes no taps while it is up); a panel from OpenFrom(), which has
@@ -7258,7 +7162,7 @@ public:
 	}
 
 	// Opens from a view (version 5): on a wide screen (a tablet) the sheet
-	// is a small panel beside the view, without Cancel, as on the iPad; on
+	// is a small panel beside the view, without Cancel. On
 	// a phone the same as Open().
 	void OpenFrom(BView* anchor)
 	{
@@ -7446,21 +7350,18 @@ private:
 		{
 			BRect bounds = Bounds();
 			float size = be_plain_font->Size();
-			// a slab of dark glass
-			FillGradient(this, bounds, Detail::MakeColor(64, 68, 78),
-				Detail::MakeColor(22, 24, 30));
-			SetHighColor(Detail::MakeColor(120, 126, 140));
+			const Skin& skin = CurrentSkin();
+			SetHighColor(skin.pageBottom);
+			FillRect(bounds);
+			SetHighColor(skin.barEdge);
 			StrokeLine(bounds.LeftTop(), bounds.RightTop());
-			SetHighColor(Detail::MakeColor(0, 0, 0));
-			StrokeLine(BPoint(bounds.left, bounds.top + 1),
-				BPoint(bounds.right, bounds.top + 1));
 			PushState();
 			SetOrigin(0, -fScroll);
 			if (!fTitle.IsEmpty()) {
 				BFont font(be_plain_font);
 				SetFont(&font);
 				DrawCentered(this, fTitle.String(), fTitleRect,
-					Detail::MakeColor(210, 214, 222), Detail::MakeColor(0, 0, 0, 160));
+					skin.pageText, skin.controlEmboss);
 			}
 			for (size_t i = 0; i <= fChoices.size(); i++)
 				_DrawChoice(i);
@@ -7681,56 +7582,10 @@ private:
 			bool pressed = (int32)index == fPressed;
 			bool focused = (int32)index == fFocus && IsFocus();
 			float size = be_plain_font->Size();
-			rgb_color top, bottom, text, emboss;
 			const Choice* choice = cancel ? NULL : &fChoices[index];
-			if (pressed) {
-				top = Detail::MakeColor(92, 150, 240);
-				bottom = Detail::MakeColor(30, 92, 210);
-				text = Detail::MakeColor(255, 255, 255);
-				emboss = Detail::MakeColor(0, 0, 0, 120);
-			} else if (cancel) {
-				top = Detail::MakeColor(86, 90, 100);
-				bottom = Detail::MakeColor(34, 36, 42);
-				text = Detail::MakeColor(255, 255, 255);
-				emboss = Detail::MakeColor(0, 0, 0, 160);
-			} else if (choice->style == B_ACTION_CANCEL) {
-				top = Detail::MakeColor(86, 90, 100);
-				bottom = Detail::MakeColor(34, 36, 42);
-				text = Detail::MakeColor(255, 255, 255);
-				emboss = Detail::MakeColor(0, 0, 0, 160);
-			} else if (choice->style == B_ACTION_DESTRUCTIVE) {
-				top = Detail::MakeColor(236, 96, 90);
-				bottom = Detail::MakeColor(186, 22, 20);
-				text = Detail::MakeColor(255, 255, 255);
-				emboss = Detail::MakeColor(0, 0, 0, 120);
-			} else {
-				top = Detail::MakeColor(255, 255, 255);
-				bottom = Detail::MakeColor(206, 208, 214);
-				text = Detail::MakeColor(30, 32, 36);
-				emboss = Detail::MakeColor(255, 255, 255, 200);
-			}
-			float radius = ceilf(size * 0.7f);
-			PushState();
-			SetDrawingMode(B_OP_ALPHA);
-			SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_OVERLAY);
-			SetHighColor(0, 0, 0, 200);
-			FillRoundRect(rect.InsetByCopy(-1, -1), radius + 1, radius + 1);
-			PopState();
-			FillGradient(this, rect, top, bottom, radius);
-			// the gloss over the upper half
-			PushState();
-			SetDrawingMode(B_OP_ALPHA);
-			SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_OVERLAY);
-			BRect gloss = rect.InsetByCopy(1, 1);
-			gloss.bottom = floorf((rect.top + rect.bottom) / 2);
-			SetHighColor(255, 255, 255, cancel || pressed ? 30 : 70);
-			FillRoundRect(gloss, radius - 1, radius - 1);
-			if (focused) {
-				SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
-				SetPenSize(2);
-				StrokeRoundRect(rect.InsetByCopy(-2, -2), radius + 2, radius + 2);
-			}
-			PopState();
+			const Skin& skin = CurrentSkin();
+			rgb_color text = Detail::DrawDialogButton(this, rect,
+				cancel ? B_ACTION_CANCEL : choice->style, false, pressed, focused);
 			BFont font(be_bold_font);
 			font.SetSize(ceilf(size * 1.15f));
 			if (choice != NULL && choice->activity) {
@@ -7738,7 +7593,6 @@ private:
 				BRect box(0, 0, glyph, glyph);
 				box.OffsetTo(floorf((rect.left + rect.right - glyph) / 2),
 					floorf((rect.top + rect.bottom - glyph) / 2));
-				DrawGlyph(this, choice->glyph, box.OffsetByCopy(0, 1), emboss);
 				DrawGlyph(this, choice->glyph, box, text);
 				BFont small(be_plain_font);
 				small.SetSize(ceilf(size * 0.92f));
@@ -7746,7 +7600,7 @@ private:
 				BRect label(rect.left - size, rect.bottom + 2, rect.right + size,
 					rect.bottom + ceilf(size * 2.2f));
 				DrawCentered(this, choice->label.String(), label,
-					Detail::MakeColor(236, 238, 242), Detail::MakeColor(0, 0, 0, 170));
+					skin.pageText, skin.controlEmboss);
 				return;
 			}
 			SetFont(&font);
@@ -7755,8 +7609,8 @@ private:
 				BRect box(rect.left + size, floorf((rect.top + rect.bottom
 					- glyph) / 2), rect.left + size + glyph,
 					floorf((rect.top + rect.bottom + glyph) / 2));
-				DrawGlyph(this, B_GLYPH_CHECK, Detail::LayoutRect(rect, box), pressed ? text
-					: Detail::MakeColor(30, 92, 210));
+				DrawGlyph(this, B_GLYPH_CHECK, Detail::LayoutRect(rect, box),
+					text);
 			}
 			float inset = choice != NULL && choice->checked >= 0
 				? size * 2.6f : size;
@@ -7764,7 +7618,7 @@ private:
 			if (cancel && fCancelLabel.IsEmpty())
 				label = Detail::KitString("Cancel");
 			DrawCentered(this, label, rect.InsetByCopy(inset, 0), text,
-				emboss);
+				skin.controlEmboss);
 		}
 
 		BString fTitle;
@@ -7932,8 +7786,7 @@ public:
 		SetValueNoUpdate(on ? B_CONTROL_ON : B_CONTROL_OFF);
 	}
 
-	// The words on the track; NULL or "" for none (iOS later showed I and
-	// O). By default the system's "ON" and "OFF".
+	// Default to the system's ON and OFF. Pass NULL or "" for no label.
 	void SetLabels(const char* on, const char* off)
 	{
 		fOnLabel = on != NULL ? on : "";
@@ -7976,8 +7829,8 @@ public:
 	{
 		FillBarBehind(this, update);
 		BRect track = _Track();
-		rgb_color top = Detail::MakeColor(40, 104, 214);
-		rgb_color bottom = Detail::MakeColor(92, 156, 246);
+		rgb_color top = CurrentSkin().selectedTop;
+		rgb_color bottom = CurrentSkin().selectedBottom;
 		Detail::TintColors(top, bottom);
 		Detail::DrawSwitch(this, track, fPosition, IsEnabled(),
 			fCustomLabels ? fOnLabel.String() : Detail::KitString("ON"),
@@ -8145,63 +7998,6 @@ private:
 
 
 // #pragma mark - TouchSlider (version 5)
-
-namespace Detail {
-
-// The groove, its filled part and the glossy knob of the kit's sliders.
-inline void
-DrawLevel(BView* view, BRect track, float fraction, bool enabled,
-	bool focused)
-{
-	const Skin& skin = CurrentSkin();
-	float middle = floorf((track.top + track.bottom) / 2);
-	float thickness = fmaxf(5.0f, roundf(be_plain_font->Size() * 0.5f));
-	BRect groove(track.left, middle - thickness / 2, track.right,
-		middle + thickness / 2);
-	fraction = fmaxf(0.0f, fminf(1.0f, fraction));
-	float x = roundf(track.left + fraction * track.Width());
-	BRect face = DrawPlate(view, groove, thickness / 2, skin.trackTop,
-		skin.trackBottom);
-	if (x > face.left) {
-		view->PushState();
-		BRegion clip(BRect(face.left, face.top, x, face.bottom));
-		view->ConstrainClippingRegion(&clip);
-		rgb_color top = skin.fillTop, bottom = skin.fillBottom;
-		TintColors(top, bottom);
-		FillGradient(view, face, top, bottom, face.Height() / 2);
-		view->PopState();
-	}
-	float knob = floorf(ControlHeight() * 0.36f);
-	BRect circle(x - knob, middle - knob, x + knob, middle + knob);
-	view->PushState();
-	view->SetDrawingMode(B_OP_ALPHA);
-	view->SetHighColor(0, 0, 0, 70);
-	view->FillEllipse(circle.OffsetByCopy(0, 1.5f));
-	view->PopState();
-	view->SetHighColor(skin.knobBorder);
-	view->FillEllipse(circle);
-	BGradientLinear gradient(circle.LeftTop(), circle.LeftBottom());
-	gradient.AddColor(skin.knobTop, 0);
-	gradient.AddColor(skin.knobBottom, 255);
-	view->FillEllipse(circle.InsetByCopy(1, 1), gradient);
-	if (!enabled) {
-		view->PushState();
-		view->SetDrawingMode(B_OP_ALPHA);
-		rgb_color panel = ui_color(B_PANEL_BACKGROUND_COLOR);
-		panel.alpha = 120;
-		view->SetHighColor(panel);
-		view->FillRect(BRect(track.left - knob - 1, circle.top - 1,
-			track.right + knob + 1, circle.bottom + 2));
-		view->PopState();
-	}
-	if (focused) {
-		view->SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
-		view->StrokeEllipse(circle.InsetByCopy(-1, -1));
-	}
-}
-
-} // namespace Detail
-
 
 // A slider for any range (UISlider): the knob follows a finger (touch
 // scrolling) or the mouse, the modification message goes while it moves and
@@ -8573,7 +8369,7 @@ public:
 		const Skin& skin = CurrentSkin();
 		FillBarBehind(this, update);
 		BRect plate = VisibleRect(Bounds());
-		float radius = ceilf(plate.Height() / 6);
+		float radius = ceilf(plate.Height() * 0.32f);
 		BRect face = DrawPlate(this, plate, radius, skin.controlTop,
 			skin.controlBottom);
 		float middle = floorf((face.left + face.right) / 2);
@@ -8904,7 +8700,7 @@ private:
 
 
 enum ProgressStyle {
-	B_PROGRESS_DEFAULT,		// a blue bar in a grey groove
+	B_PROGRESS_DEFAULT,		// an accent bar in a neutral track
 	B_PROGRESS_BAR			// thinner, for a toolbar
 };
 
@@ -9539,8 +9335,8 @@ private:
 
 // #pragma mark - PickerView (version 5)
 
-// Spinning wheels of rows (UIPickerView): one wheel per component, the row
-// in the glass band across the middle is the chosen one. A finger spins the
+// One scrolling column per component. The centre row shows the current
+// selection. A finger spins the
 // wheel under it and it settles on a row; a tap above or below the band
 // turns that row in; the mouse wheel and the arrow keys step it. The
 // message goes with "component" and "row" each time a wheel settles on
@@ -9711,46 +9507,24 @@ public:
 	{
 		BRect bounds = Bounds();
 		float frame = _Frame();
-		// the dark case the wheels sit in
-		FillGradient(this, bounds, Detail::MakeColor(80, 82, 92),
-			Detail::MakeColor(28, 29, 36), frame);
+		const Skin& skin = CurrentSkin();
+		SetHighColor(skin.pageBottom);
+		FillRoundRect(bounds, frame, frame);
 		float rowHeight = _RowHeight();
 		float middle = floorf((bounds.top + bounds.bottom) / 2);
 		for (int32 i = 0; i < (int32)fComponents.size(); i++) {
 			BRect wheel = _WheelFrame(i);
 			_DrawWheel(i, wheel, middle, rowHeight);
 		}
-		// the glass band
-		BRect band(bounds.left + frame * 0.4f, middle - rowHeight / 2,
-			bounds.right - frame * 0.4f, middle + rowHeight / 2);
-		PushState();
-		SetDrawingMode(B_OP_ALPHA);
-		SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
-		rgb_color top = Detail::MakeColor(196, 204, 236, 120);
-		rgb_color bottom = Detail::MakeColor(110, 124, 190, 130);
-		rgb_color tint;
-		if (CurrentTint(&tint)) {
-			top = MixColors(top, tint, 0.3f);
-			bottom = MixColors(bottom, tint, 0.4f);
-			top.alpha = 120;
-			bottom.alpha = 130;
-		}
-		BGradientLinear glass(band.LeftTop(), band.LeftBottom());
-		glass.AddColor(top, 0);
-		glass.AddColor(bottom, 255);
-		FillRect(band, glass);
-		SetHighColor(Detail::MakeColor(70, 80, 120, 180));
-		StrokeLine(band.LeftTop(), band.RightTop());
-		StrokeLine(band.LeftBottom(), band.RightBottom());
-		SetHighColor(Detail::MakeColor(255, 255, 255, 110));
-		StrokeLine(band.LeftTop() + BPoint(0, 1), band.RightTop() + BPoint(0, 1));
-		PopState();
+		BRect band(bounds.left + frame, middle - rowHeight / 2,
+			bounds.right - frame, middle + rowHeight / 2);
 		if (IsFocus() && Window() != NULL && Window()->IsActive()
 			&& _Valid(fFocusComponent)) {
 			SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
 			BRect wheel = _WheelFrame(fFocusComponent);
-			StrokeRect(BRect(wheel.left + 1, band.top + 1, wheel.right - 1,
-				band.bottom - 1));
+			float corner = ceilf(rowHeight * 0.22f) - 1;
+			StrokeRoundRect(BRect(wheel.left + 1, band.top + 1, wheel.right - 1,
+				band.bottom - 1), corner, corner);
 		}
 	}
 
@@ -9983,16 +9757,16 @@ private:
 	void _DrawWheel(int32 index, BRect wheel, float middle, float rowHeight)
 	{
 		const Component& component = fComponents[index];
-		// the drum: white in the middle, darker toward the edges
-		BGradientLinear drum(wheel.LeftTop(), wheel.LeftBottom());
-		drum.AddColor(Detail::MakeColor(88, 88, 96), 0);
-		drum.AddColor(Detail::MakeColor(236, 236, 240), 70);
-		drum.AddColor(Detail::MakeColor(255, 255, 255), 128);
-		drum.AddColor(Detail::MakeColor(236, 236, 240), 185);
-		drum.AddColor(Detail::MakeColor(88, 88, 96), 255);
-		FillRect(wheel, drum);
-		SetHighColor(Detail::MakeColor(20, 20, 26));
-		StrokeRect(wheel.InsetByCopy(-1, -1));
+		const Skin& skin = CurrentSkin();
+		BRect selection(wheel.left, middle - rowHeight / 2,
+			wheel.right, middle + rowHeight / 2);
+		float corner = ceilf(rowHeight * 0.22f);
+		rgb_color accent = skin.displayActive;
+		CurrentTint(&accent);
+		SetHighColor(accent);
+		FillRoundRect(selection, corner, corner);
+		SetHighColor(MixColors(skin.fieldBackground, accent, 0.08f));
+		FillRoundRect(selection.InsetByCopy(1, 1), corner - 1, corner - 1);
 
 		PushState();
 		BRegion clip(wheel);
@@ -10006,18 +9780,11 @@ private:
 		float last = ceilf((component.offset + radius) / rowHeight) + 1;
 		for (int32 row = std::max((int32)0, (int32)first);
 				row <= last && row < (int32)component.rows.size(); row++) {
-			// along the drum: rows bunch up and fade toward its edges
 			float distance = row * rowHeight - component.offset;
-			// a little more than a quarter turn shows on each side
-			float angle = distance / (radius * 1.25f);
-			if (fabsf(angle) >= 1.3f)
-				continue;
-			float y = middle + sinf(angle) * radius * 1.1f;
-			float fade = cosf(angle) * cosf(angle);
-			rgb_color color = IsRowEnabled(index, row)
-				? Detail::MakeColor(24, 24, 28) : Detail::MakeColor(160, 160,
-					166);
-			color.alpha = (uint8)(255 * fmaxf(0.15f, fade));
+			float y = middle + distance;
+			rgb_color color = skin.fieldText;
+			float fade = fmaxf(0.55f, 1 - fabsf(distance) / radius);
+			color.alpha = IsRowEnabled(index, row) ? (uint8)(255 * fade) : 80;
 			SetHighColor(color);
 			const char* text = component.rows[row].String();
 			float width = StringWidth(text);
@@ -10030,7 +9797,7 @@ private:
 			else
 				x = floorf((wheel.left + wheel.right - width) / 2);
 			DrawString(text, BPoint(x, roundf(y + (metrics.ascent
-				- metrics.descent) / 2 * fade)));
+				- metrics.descent) / 2)));
 		}
 		PopState();
 	}
@@ -10526,7 +10293,7 @@ private:
 
 // #pragma mark - MonthView (version 5)
 
-// A month of days in a grid (the calendar of iOS's Calendar): the month's
+// A month of days in a grid: the month's
 // name with arrows to the months before and after, the days of the week, and
 // six weeks of days. Today is marked; a tap selects a day and sends the
 // message with "year", "month" (1-12) and "day"; a swipe across turns the
@@ -10671,8 +10438,8 @@ public:
 			BPoint center((cell.left + cell.right) / 2,
 				(cell.top + cell.bottom) / 2);
 			if (selected) {
-				rgb_color top = Detail::MakeColor(64, 132, 230);
-				rgb_color bottom = Detail::MakeColor(24, 88, 196);
+				rgb_color top = CurrentSkin().fillTop;
+				rgb_color bottom = CurrentSkin().fillBottom;
 				Detail::TintColors(top, bottom);
 				SetHighColor(bottom);
 				FillEllipse(center, radius, radius);
@@ -11796,18 +11563,10 @@ public:
 		rgb_color text = ui_color(B_PANEL_TEXT_COLOR);
 		SetHighColor(panel);
 		FillRect(update);
-		float size = be_plain_font->Size();
-		BFont bold(be_bold_font);
 		for (size_t s = 0; s < fHeaders.size(); s++) {
 			BRect header = fHeaders[s];
-			if (!header.Intersects(update) || fSections[s].IsEmpty())
-				continue;
-			SetFont(&bold);
-			SetHighColor(MixColors(panel, text, 0.65f));
-			font_height metrics;
-			bold.GetHeight(&metrics);
-			DrawString(fSections[s].String(), BPoint(header.left + fSpacing,
-				header.bottom - metrics.descent - size * 0.3f));
+			if (header.Intersects(update) && !fSections[s].IsEmpty())
+				Detail::DrawDivider(this, header, fSections[s].String(), panel);
 		}
 		for (size_t i = 0; i < fItems.size(); i++) {
 			BRect frame = fFrames[i];
@@ -11956,8 +11715,8 @@ protected:
 			SetHighColor(255, 255, 255);
 			FillEllipse(center, radius, radius);
 			if (item->selected) {
-				rgb_color top = Detail::MakeColor(64, 132, 230);
-				rgb_color bottom = Detail::MakeColor(24, 88, 196);
+				rgb_color top = CurrentSkin().fillTop;
+				rgb_color bottom = CurrentSkin().fillBottom;
 				Detail::TintColors(top, bottom);
 				SetHighColor(bottom);
 				FillEllipse(center, radius - 1.5f, radius - 1.5f);
@@ -12269,8 +12028,7 @@ public:
 	void SetTitle(const char* title);
 	const char* Title() const { return fTitle.String(); }
 
-	// What the next page's Back button says (the title by default; iOS
-	// shortened long titles to "Back").
+	// The next page's Back button uses the title by default.
 	void SetBackTitle(const char* title) { fBackTitle = title; }
 	const char* BackTitle() const
 	{
@@ -12615,14 +12373,8 @@ public:
 		fBack = new MetalButton("back", "", new BMessage('mVbk'),
 			B_BACK_BUTTON);
 		fTitle = new TitleView("title");
-		BarSlotLayout* leftLayout = new BarSlotLayout;
-		BarSlotLayout* rightLayout = new BarSlotLayout;
-		leftLayout->SetSibling(rightLayout);
-		rightLayout->SetSibling(leftLayout);
 		fLeftSlot = new BGroupView(B_HORIZONTAL, 0);
-		fLeftSlot->SetLayout(leftLayout);
 		fRightSlot = new BGroupView(B_HORIZONTAL, 0);
-		fRightSlot->SetLayout(rightLayout);
 		fLeftSlot->SetViewColor(B_TRANSPARENT_COLOR);
 		fRightSlot->SetViewColor(B_TRANSPARENT_COLOR);
 		fLeftSlot->GroupLayout()->AddView(fBack);
@@ -12701,15 +12453,10 @@ public:
 		BView* right = page != NULL ? page->RightItem() : NULL;
 		if (Detail::IsRightToLeft())
 			std::swap(left, right);
-		if (left != NULL) {
+		if (left != NULL)
 			fLeftSlot->GroupLayout()->AddView(left);
-			fLeftSlot->GroupLayout()->AddItem(BSpaceLayoutItem::CreateGlue());
-		}
-		if (right != NULL) {
-			fRightSlot->GroupLayout()->AddItem(BSpaceLayoutItem::CreateGlue());
+		if (right != NULL)
 			fRightSlot->GroupLayout()->AddView(right);
-		}
-		// (the slots keep the title centred themselves)
 		fBar->InvalidateLayout(true);
 	}
 
@@ -12742,62 +12489,13 @@ public:
 	}
 
 private:
-	// The layout of one end of the bar: as wide as the wider end's items,
-	// so that the title stays in the middle. Worked out at each layout (a
-	// layouter gives an item that does not grow only its minimum width): an
-	// item that changes its size (Edit to Done) gets its room. (A view with
-	// a layout is in its parent's layout as that layout: the sizes are the
-	// layout's to give, not the view's.)
-	class BarSlotLayout : public BGroupLayout {
-	public:
-		BarSlotLayout()
-			:
-			BGroupLayout(B_HORIZONTAL, 0),
-			fSibling(NULL)
-		{
-		}
-
-		void SetSibling(BarSlotLayout* sibling) { fSibling = sibling; }
-
-		float ItemsWidth()
-		{
-			return CountItems() > 0
-				? BGroupLayout::BasePreferredSize().width : 0;
-		}
-
-		virtual BSize BaseMinSize()
-		{
-			return _Sized(BGroupLayout::BaseMinSize());
-		}
-
-		virtual BSize BasePreferredSize()
-		{
-			return _Sized(BGroupLayout::BasePreferredSize());
-		}
-
-		virtual BSize BaseMaxSize()
-		{
-			return _Sized(BGroupLayout::BaseMaxSize());
-		}
-
-	private:
-		BSize _Sized(BSize size)
-		{
-			size.width = fmaxf(ItemsWidth(),
-				fSibling != NULL ? fSibling->ItemsWidth() : 0);
-			return size;
-		}
-
-		BarSlotLayout* fSibling;
-	};
-
 	void _EmptySlots()
 	{
 		_EmptySlot(fLeftSlot);
 		_EmptySlot(fRightSlot);
 	}
 
-	// The items go (they stay their pages'), the glue is deleted.
+	// Items stay owned by their pages.
 	static void _EmptySlot(BGroupView* slot)
 	{
 		BGroupLayout* layout = slot->GroupLayout();
@@ -12914,8 +12612,7 @@ NavigationPage::SetHidesBackButton(bool hides)
 
 // #pragma mark - TabBarView and TabbedView (version 5)
 
-// The black bar of tabs along the bottom (UITabBar): a glyph or an icon over
-// a short label for each tab, a red badge, and the lit tab in the tint.
+// A command group along the bottom, with an icon above each label.
 // A tap selects a tab and sends the message with "index".
 class TabBarView : public BControl {
 public:
@@ -13028,65 +12725,53 @@ public:
 	virtual void Draw(BRect update)
 	{
 		BRect bounds = Bounds();
-		// glossy black, the top half lighter
-		FillGradient(this, bounds, Detail::MakeColor(38, 38, 40),
-			Detail::MakeColor(4, 4, 6));
-		PushState();
-		SetDrawingMode(B_OP_ALPHA);
-		SetHighColor(255, 255, 255, 16);
-		FillRect(BRect(bounds.left, bounds.top, bounds.right,
-			floorf((bounds.top + bounds.bottom) / 2)));
-		SetHighColor(255, 255, 255, 40);
-		StrokeLine(bounds.LeftTop(), bounds.RightTop());
-		PopState();
+		const Skin& skin = CurrentSkin();
+		SetHighColor(skin.pageBottom);
+		FillRect(bounds);
+		if (fItems.empty())
+			return;
+		// The painted group and hit regions use the same slots, including
+		// when the group is narrower than the window or the order reverses.
+		BRect group = _ItemRect(0) | _ItemRect((int32)fItems.size() - 1);
+		group.InsetBy(2, 2);
+		float radius = group.Height() / 2;
+		FillGradient(this, group, MixColors(skin.stage, skin.barTop, 0.22f),
+			skin.stage, radius);
 		float size = be_plain_font->Size();
-		rgb_color top = Detail::MakeColor(120, 200, 255);
-		rgb_color bottom = Detail::MakeColor(20, 120, 230);
+		rgb_color top = skin.fillTop, bottom = skin.fillBottom;
 		Detail::TintColors(top, bottom);
 		for (int32 i = 0; i < (int32)fItems.size(); i++) {
 			BRect cell = _ItemRect(i);
 			Item& item = fItems[i];
 			bool selected = i == Value();
-			if (selected) {
-				PushState();
-				SetDrawingMode(B_OP_ALPHA);
-				SetHighColor(255, 255, 255, 30);
-				FillRoundRect(cell.InsetByCopy(2, 2), size * 0.4f, size * 0.4f);
-				PopState();
-			}
-			if (i == fPressed) {
-				PushState();
-				SetDrawingMode(B_OP_ALPHA);
-				SetHighColor(255, 255, 255, 18);
-				FillRoundRect(cell.InsetByCopy(2, 2), size * 0.4f, size * 0.4f);
-				PopState();
+			BRect face = cell.InsetByCopy(4, 4);
+			if (selected || i == fPressed) {
+				float r = face.Height() / 2;
+				rgb_color color = selected ? bottom : skin.stage;
+				if (i == fPressed)
+					color = MixColors(color, skin.stage, 0.3f);
+				FillGradient(this, face, selected ? top : color, color, r);
 			}
 			float glyph = floorf(cell.Height() * 0.46f);
 			BRect box(0, 0, glyph, glyph);
 			box.OffsetTo(floorf((cell.left + cell.right - glyph) / 2),
 				cell.top + floorf(cell.Height() * 0.1f));
-			rgb_color dim = Detail::MakeColor(150, 150, 154);
 			bool enabled = IsEnabled() && item.enabled;
+			rgb_color ink = selected ? Detail::ActiveText()
+				: make_color(213, 224, 225);
 			if (!enabled)
-				dim.alpha = 100;
-			if (item.icon.IsSet()) {
-				item.icon.Draw(this, box, selected && enabled ? top : dim);
-			} else if (selected && enabled) {
-				BGradientLinear light(box.LeftTop(), box.LeftBottom());
-				light.AddColor(top, 0);
-				light.AddColor(MixColors(top, bottom, 0.3f), 128);
-				light.AddColor(bottom, 255);
-				Detail::PaintGlyph(this, item.glyph, box, top, &light);
-			} else
-				DrawGlyph(this, item.glyph, box, dim);
+				ink.alpha = 120;
+			if (item.icon.IsSet())
+				item.icon.Draw(this, box, ink);
+			else
+				DrawGlyph(this, item.glyph, box, ink);
 			BFont font(be_bold_font);
 			font.SetSize(ceilf(size * 0.78f));
 			SetFont(&font);
 			BString label(item.label);
 			font.TruncateString(&label, B_TRUNCATE_END, cell.Width() - 4);
 			DrawCentered(this, label.String(), BRect(cell.left, box.bottom
-				+ 1, cell.right, cell.bottom - 2), selected && enabled
-					? Detail::MakeColor(255, 255, 255) : dim,
+				+ 1, cell.right, cell.bottom - 3), ink,
 				Detail::MakeColor(0, 0, 0, 0));
 			if (!item.badge.IsEmpty())
 				DrawBadge(this, item.badge.String(), BPoint(box.right + glyph
@@ -13973,20 +13658,13 @@ public:
 		rgb_color text = ui_color(B_DOCUMENT_TEXT_COLOR);
 		if (fBorder != B_TEXT_BORDER_NONE) {
 			float radius = fBorder == B_TEXT_BORDER_ROUNDED
-				? ceilf(field.Height() / 5) : 0;
-			SetHighColor(MixColors(fieldColor, text, fEditor->IsFocus()
-				? 0.45f : 0.25f));
+				? ceilf(field.Height() * 0.3f) : 0;
+			SetHighColor(fEditor->IsFocus() ? Detail::RowValueColor()
+				: MixColors(fieldColor, text, 0.34f));
 			FillRoundRect(field, radius, radius);
 			SetHighColor(fieldColor);
 			FillRoundRect(field.InsetByCopy(1, 1), fmaxf(0.0f, radius - 1),
 				fmaxf(0.0f, radius - 1));
-			// sunk in: a shade along the top
-			PushState();
-			SetDrawingMode(B_OP_ALPHA);
-			SetHighColor(0, 0, 0, 24);
-			StrokeLine(BPoint(field.left + radius, field.top + 1),
-				BPoint(field.right - radius, field.top + 1));
-			PopState();
 		}
 		rgb_color secondary = MixColors(fieldColor, text, 0.5f);
 		if (!IsEnabled())
@@ -14389,7 +14067,7 @@ private:
 // #pragma mark - SearchBar (version 5)
 
 // A search bar as at the top of Contacts and Mail (UISearchBar): a
-// SearchField on a metal bar; while the field has the focus a Cancel
+// SearchField on a toolbar; while the field has the focus a Cancel
 // button beside it, and under it a row of scopes (All, Unread, Flagged).
 // The modification message goes as the text changes, with "text" and
 // "scope"; the search message on the keyboard's Search key; the cancel
@@ -14622,9 +14300,8 @@ enum {
 };
 
 
-// A touch alert after those of early iPhones (UIAlertView): a box of blue
-// glass in the middle of its owner with a title, a message, optional text
-// fields and big glossy buttons, two side by side, more in a column. A
+// A touch alert with a title, message, optional text fields and actions.
+// Two actions sit side by side, more in a column. Each
 // button sends its message (or B_MOBILE_ALERT_DONE) to the target (or the
 // owner) with "which" (the button's index) and "text" (each field's
 // text, in order). Escape is the cancel button, Enter the preferred one.
@@ -14824,31 +14501,19 @@ private:
 		{
 			BRect bounds = Bounds();
 			float size = be_plain_font->Size();
-			float radius = ceilf(size * 0.8f);
-			// a white rim, then the blue glass
-			SetHighColor(Detail::MakeColor(16, 22, 40));
+			const Skin& skin = CurrentSkin();
+			SetHighColor(skin.barEdge);
 			FillRect(bounds);
-			SetHighColor(Detail::MakeColor(220, 226, 240));
-			FillRoundRect(bounds, radius, radius);
-			rgb_color top = Detail::MakeColor(64, 84, 132);
-			rgb_color bottom = Detail::MakeColor(20, 32, 72);
-			FillGradient(this, bounds.InsetByCopy(2, 2), top, bottom,
-				radius - 2);
-			// the gloss over the top
-			PushState();
-			SetDrawingMode(B_OP_ALPHA);
-			SetHighColor(255, 255, 255, 40);
-			BRect gloss = bounds.InsetByCopy(2, 2);
-			gloss.bottom = gloss.top + ceilf(size * 3);
-			FillRoundRect(gloss, radius - 2, radius - 2);
-			PopState();
+			SetHighColor(skin.pageBottom);
+			FillRect(bounds.InsetByCopy(1, 1));
 			BFont bold(be_bold_font);
 			bold.SetSize(ceilf(size * 1.2f));
 			_DrawLines(fTitleLines, bold, fTitleTop);
 			_DrawLines(fMessageLines, *be_plain_font, fMessageTop);
 			std::vector<Button>& buttons = fOwner->fButtons;
 			for (size_t i = 0; i < buttons.size(); i++)
-				_DrawButton(buttons[i], (int32)i == fPressed,
+				_DrawButton(buttons[i], (int32)i == fOwner->_DefaultButton(),
+					(int32)i == fPressed,
 					(int32)i == fFocus && IsFocus());
 			(void)update;
 		}
@@ -14919,59 +14584,24 @@ private:
 				BPoint where(floorf((bounds.left + bounds.right - width) / 2),
 					top + i * line + ceilf(height.ascent));
 				SetDrawingMode(B_OP_ALPHA);
-				SetHighColor(0, 0, 0, 140);
-				DrawString(lines[i].String(), where - BPoint(0, 1));
-				SetHighColor(255, 255, 255);
+				SetHighColor(CurrentSkin().pageText);
 				DrawString(lines[i].String(), where);
 			}
 		}
 
-		void _DrawButton(const Button& button, bool pressed, bool focused)
+		void _DrawButton(const Button& button, bool preferred, bool pressed,
+			bool focused)
 		{
 			float size = be_plain_font->Size();
 			BRect rect = button.frame;
-			float radius = ceilf(size * 0.6f);
-			rgb_color top, bottom;
-			if (pressed) {
-				top = Detail::MakeColor(120, 170, 250);
-				bottom = Detail::MakeColor(40, 100, 220);
-			} else if (button.style == B_ACTION_DESTRUCTIVE) {
-				top = Detail::MakeColor(236, 96, 90);
-				bottom = Detail::MakeColor(170, 22, 20);
-			} else if (button.style == B_ACTION_CANCEL) {
-				top = Detail::MakeColor(90, 104, 140);
-				bottom = Detail::MakeColor(40, 52, 88);
-			} else {
-				top = Detail::MakeColor(126, 142, 182);
-				bottom = Detail::MakeColor(60, 78, 124);
-			}
-			PushState();
-			SetDrawingMode(B_OP_ALPHA);
-			SetHighColor(0, 0, 0, 120);
-			FillRoundRect(rect.InsetByCopy(-1, -1), radius + 1, radius + 1);
-			PopState();
-			FillGradient(this, rect, top, bottom, radius);
-			PushState();
-			SetDrawingMode(B_OP_ALPHA);
-			BRect gloss = rect.InsetByCopy(1, 1);
-			gloss.bottom = floorf((rect.top + rect.bottom) / 2);
-			SetHighColor(255, 255, 255, 50);
-			FillRoundRect(gloss, radius - 1, radius - 1);
-			if (focused) {
-				SetHighColor(ui_color(B_KEYBOARD_NAVIGATION_COLOR));
-				SetPenSize(2);
-				StrokeRoundRect(rect.InsetByCopy(-2, -2), radius + 2,
-					radius + 2);
-			}
-			PopState();
+			rgb_color ink = Detail::DrawDialogButton(this, rect, button.style,
+				preferred, pressed, focused);
 			BFont font(be_bold_font);
 			font.SetSize(ceilf(size * 1.1f));
 			SetFont(&font);
 			BString label(button.label);
 			font.TruncateString(&label, B_TRUNCATE_END, rect.Width() - size);
-			DrawCentered(this, label.String(), rect,
-				Detail::MakeColor(255, 255, 255),
-				Detail::MakeColor(0, 0, 0, 140));
+			DrawCentered(this, label.String(), rect, ink, CurrentSkin().controlEmboss);
 		}
 
 		int32 _ButtonAt(BPoint where) const
@@ -15221,15 +14851,15 @@ private:
 			float arrow = ceilf(size * 0.9f);
 			float radius = ceilf(size * 0.8f);
 			// the corners and the arrow's sides show the owner's dark edge
-			SetHighColor(Detail::MakeColor(16, 22, 40));
+			SetHighColor(CurrentSkin().barEdge);
 			FillRect(bounds);
 			BRect body = bounds;
 			if (fOwner->fArrow == kArrowUp)
 				body.top += arrow;
 			else if (fOwner->fArrow == kArrowDown)
 				body.bottom -= arrow;
-			rgb_color top = Detail::MakeColor(70, 80, 104);
-			rgb_color bottom = Detail::MakeColor(24, 30, 46);
+			rgb_color top = CurrentSkin().barTop;
+			rgb_color bottom = CurrentSkin().barBottom;
 			FillGradient(this, body, top, bottom, radius);
 			if (fOwner->fArrow != kNoArrow) {
 				float x = fOwner->fArrowX;
@@ -15250,7 +14880,7 @@ private:
 			// the content's well
 			BRect well = body.InsetByCopy(ceilf(size * 0.5f) - 1,
 				ceilf(size * 0.5f) - 1);
-			SetHighColor(Detail::MakeColor(8, 10, 16));
+			SetHighColor(CurrentSkin().barEdge);
 			StrokeRect(well);
 			(void)update;
 		}
@@ -16959,9 +16589,9 @@ public:
 			- height.descent) / 2);
 		if (fMessage != NULL && fControl == NULL && fValue.IsEmpty()
 			&& !fChevron) {
-			// a button row: the label centred, blue or red
+			// a button row: the label centred, accent or red
 			rgb_color color = fStyle == B_ACTION_DESTRUCTIVE
-				? make_color(204, 34, 30) : Detail::MakeColor(40, 92, 190);
+				? make_color(204, 34, 30) : Detail::RowValueColor();
 			rgb_color tint;
 			if (fStyle != B_ACTION_DESTRUCTIVE && CurrentTint(&tint))
 				color = tint;
@@ -17060,8 +16690,8 @@ private:
 };
 
 
-// A settings form after iOS Settings: sections of rounded cards on a
-// grey-blue ground, each with an optional title above and a note below,
+// A settings form with grouped rows on a neutral ground,
+// each section with an optional title above and a note below,
 // holding switches, text fields, sliders, choices, values that open pages,
 // and buttons. It scrolls (a kit ScrollView). Controls that have no target
 // send to the form's target, or the window.
@@ -17139,6 +16769,17 @@ public:
 		fContent->GroupLayout()->AddItem(BSpaceLayoutItem::CreateGlue());
 	}
 
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what == B_COLORS_UPDATED) {
+			SetViewColor(Detail::FormGround());
+			fContent->SetViewColor(Detail::FormGround());
+			Invalidate();
+			Detail::InvalidateTree(fContent);
+		}
+		BView::MessageReceived(message);
+	}
+
 	BGroupView* Content() const { return fContent; }
 	ScrollView* Scroller() const { return fScroll; }
 	void SetTarget(const BMessenger& target) { fTarget = target; }
@@ -17150,18 +16791,9 @@ public:
 		_EndSection();
 		float size = be_plain_font->Size();
 		if (title != NULL && title[0] != '\0') {
-			BStringView* header = new BStringView("section", title);
-			BFont font(be_bold_font);
-			font.SetSize(ceilf(size * 1.05f));
-			header->SetFont(&font);
-			header->SetHighColor(Detail::SectionCaptionColor());
-			header->SetExplicitMinSize(BSize(B_SIZE_UNSET, ceilf(size * 2.6f)));
-			header->SetAlignment(B_ALIGN_LEFT);
-			BGroupView* box = new BGroupView(B_HORIZONTAL, 0);
-			box->SetViewColor(Detail::FormGround());
-			box->GroupLayout()->SetInsets(size, size * 0.6f, size, 0);
-			box->GroupLayout()->AddView(header);
-			fContent->GroupLayout()->AddView(box);
+			fContent->GroupLayout()->AddItem(
+				BSpaceLayoutItem::CreateVerticalStrut(size * 0.6f));
+			fContent->GroupLayout()->AddView(new Detail::SectionHeading(title));
 		} else
 			fContent->GroupLayout()->AddItem(
 				BSpaceLayoutItem::CreateVerticalStrut(size * 1.4f));
@@ -17232,7 +16864,7 @@ public:
 		return row;
 	}
 
-	// A whole-row button: blue, or red when destructive.
+	// A whole-row button: accent, or red when destructive.
 	FormField* AddButton(const char* label, BMessage* message,
 		ActionStyle style = B_ACTION_DEFAULT)
 	{
@@ -17262,10 +16894,31 @@ public:
 	}
 
 private:
+	class FormNote : public BTextView {
+	public:
+		FormNote()
+			:
+			BTextView("note")
+		{
+		}
+
+		virtual void MessageReceived(BMessage* message)
+		{
+			BTextView::MessageReceived(message);
+			if (message->what == B_COLORS_UPDATED) {
+				SetViewColor(Detail::FormGround());
+				SetLowColor(Detail::FormGround());
+				rgb_color color = Detail::SectionCaptionColor();
+				SetFontAndColor(NULL, 0, &color);
+				Invalidate();
+			}
+		}
+	};
+
 	BTextView* _Note(const char* text)
 	{
 		float size = be_plain_font->Size();
-		BTextView* note = new BTextView("note");
+		BTextView* note = new FormNote;
 		note->SetText(text);
 		note->MakeEditable(false);
 		note->MakeSelectable(false);
@@ -18018,7 +17671,7 @@ Scrolled(const char* name, BView* content, bool horizontal = true)
 // #pragma mark - Pages and tables
 
 
-// A page: a metal bar with an optional Back button and buttons on the right,
+// A page: a toolbar with an optional Back button and buttons on the right,
 // the page's title in the middle, and its content below.
 
 class SettingsPage : public BGroupView {
@@ -18125,13 +17778,11 @@ public:
 	}
 
 protected:
-	// Keeps the title centred: both ends get the width of the wider one.
+	// Recompute both ends independently so a lone action leaves the
+	// full remaining width for the leading title.
 	void _BalanceTitle()
 	{
-		float width = fmaxf(fLeading->MinSize().width,
-			fTrailing->MinSize().width);
-		fLeading->SetExplicitMinSize(BSize(width, B_SIZE_UNSET));
-		fTrailing->SetExplicitMinSize(BSize(width, B_SIZE_UNSET));
+		fBar->InvalidateLayout(true);
 	}
 
 	MetalBar* fBar;
@@ -18176,7 +17827,7 @@ AddSwitch(TableView* table, const char* title, bool on, BMessage* message,
 }
 
 
-// Lights a row as the one on show (the iPad's master list) without sending
+// Lights a row as the one on show (the tablet's master list) without sending
 // its message: TableView::Select() would send it, as a tap does.
 inline void
 HighlightRow(TableView* table, int32 index)
@@ -18677,7 +18328,7 @@ private:
 };
 
 
-// A page: a metal bar with a Back button (named after the page it returns
+// A page: a toolbar with a Back button (named after the page it returns
 // to) and the title, over a table, or over other content.
 
 class ListPage : public SettingsPage {
@@ -18907,7 +18558,7 @@ enum {
 typedef std::function<void()> Action;
 
 
-//! A metal bar as tall as its controls.
+//! A toolbar as tall as its controls.
 inline MetalBar*
 MakeBar(const char* name, BarPosition position = B_MOBILE_TOP_BAR)
 {
@@ -19768,7 +19419,7 @@ private:
 // #pragma mark - FormNavigator
 
 
-/*!	The pages of a panel's touch layout. Phone: one column, a metal bar with
+/*!	The pages of a panel's touch layout. Phone: one column, a toolbar with
 	Back, the page's title and its action. Tablet: the root page as a column
 	of sections; its links open their pages beside it, deeper links push.
 	Open pages retain their controls and scroll positions when the layout changes.
@@ -20325,7 +19976,7 @@ private:
 };
 
 
-/*!	A page: a metal bar with Back, the title and an optional control on the
+/*!	A page: a toolbar with Back, the title and an optional control on the
 	right, over the page's content.
 */
 

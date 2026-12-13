@@ -353,19 +353,19 @@ public:
 		:
 		DemoPage("Skins and tint")
 	{
-		AddNote("The materials follow the panel colour, or a window chooses "
-			"aluminium or graphite. A tint colours what is on and selected: "
-			"switches, sliders, progress, picker bands and the lit tab.");
+		AddNote("The skin follows the panel colour, or a window chooses "
+			"light or dark controls. A tint highlights active controls, "
+			"progress, picker rows and the selected tab.");
 		SegmentedControl* skins = new SegmentedControl("skin",
 			new BMessage('skSk'));
 		skins->AddSegment("Panel");
-		skins->AddSegment("Aluminium");
-		skins->AddSegment("Graphite");
+		skins->AddSegment("Light");
+		skins->AddSegment("Dark");
 		skins->AddSegment("Custom");
 		AddView(skins);
 		SegmentedControl* tints = new SegmentedControl("tint",
 			new BMessage('skTn'));
-		tints->AddSegment("Blue");
+		tints->AddSegment("Teal");
 		tints->AddSegment("Red");
 		tints->AddSegment("Green");
 		tints->AddSegment("Purple");

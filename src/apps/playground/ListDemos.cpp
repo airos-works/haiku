@@ -160,7 +160,7 @@ private:
 		TableRow* toggle = _Row("Switch");
 		toggle->SetAccessory(B_ROW_SWITCH);
 		toggle->SetMessage(new BMessage('tbSw'));
-		TableRow* detail = _Row("Detail button", "Tap the blue button");
+		TableRow* detail = _Row("Detail button", "Tap the round button");
 		detail->SetAccessory(B_ROW_DETAIL_BUTTON);
 		detail->SetDetailMessage(Log("Show details"));
 		_Row("Sign out")->SetDestructive(true);
