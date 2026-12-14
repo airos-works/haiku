@@ -8,12 +8,11 @@ extern "C" {
 }
 
 #include "Driver.h"
+#include "SupportedGPU.h"
 #include "nv-haiku-kernel.h"
 
 
 #define CHECK_RET(err) {status_t _err = (err); if (_err < B_OK) return _err;}
-
-#define PCI_VENDOR_ID_NVIDIA 0x10DE
 
 
 const device_hooks gNvHaikuDeviceClass = GetDevfsNodeClass<NvHaikuDriver, NvHaikuDevice, NvHaikuDeviceHandle>();
@@ -21,24 +20,8 @@ const device_hooks gNvHaikuDeviceClass = GetDevfsNodeClass<NvHaikuDriver, NvHaik
 
 status_t NvHaikuDevice::Probe(ObjectDeleter<NvHaikuDevice> &outDevice, const pci_info &pciInfo)
 {
-	if (!(
-		pciInfo.vendor_id == PCI_VENDOR_ID_NVIDIA &&
-		pciInfo.class_base == PCI_display && (
-			pciInfo.class_sub == PCI_vga ||
-			pciInfo.class_sub == PCI_3d
-		)
-	))
+	if (!IsSupportedGPU(pciInfo))
 		return ENODEV;
-
-	// The 570 resource manager drives Maxwell and newer. Older GPUs (Kepler,
-	// Fermi, Tesla: device IDs below GM108's 0x1340) are nouveau_drm's;
-	// probing them here would touch a GPU another driver runs.
-	if (pciInfo.device_id < 0x1340) {
-		dprintf("  %02x.%02x.%02x: %04x.%04x is older than Maxwell, left to "
-			"nouveau_drm\n", pciInfo.bus, pciInfo.device, pciInfo.function,
-			pciInfo.vendor_id, pciInfo.device_id);
-		return ENODEV;
-	}
 
 	dprintf("  %02x.%02x.%02x: %04x.%04x\n",
 		pciInfo.bus,

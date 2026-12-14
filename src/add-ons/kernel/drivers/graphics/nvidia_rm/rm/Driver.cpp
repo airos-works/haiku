@@ -367,19 +367,6 @@ status_t NvHaikuDriver::WaitForResume(uint32 &generation, bigtime_t timeout)
 }
 
 
-status_t NvHaikuDriver::InitDriver()
-{
-	dprintf("nvidia_rm: InitDriver\n");
-	module_info *moduleInfo;
-	return get_module(NV_HAIKU_MODULE_NAME, &moduleInfo);
-}
-
-void NvHaikuDriver::UninitDriver()
-{
-	dprintf("nvidia_rm: UninitDriver\n");
-	put_module(NV_HAIKU_MODULE_NAME);
-}
-
 const char **NvHaikuDriver::PublishDevices()
 {
 	return Instance().fDeviceNamesArray.Names();
@@ -399,6 +386,3 @@ DevfsNodeInstance NvHaikuDriver::FindDevice(const char *name)
 	}
 	return DevfsNodeInstance();
 }
-
-
-DRIVER_ENTRY_POINTS(NvHaikuDriver)

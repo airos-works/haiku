@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Drivers.h>
 #include <module.h>
 
 extern "C" {
@@ -8,7 +9,7 @@ extern "C" {
 }
 
 
-#define NV_HAIKU_MODULE_NAME "drivers/dev/graphics/nvidia_rm/v570.86.16"
+#define NV_HAIKU_MODULE_NAME "drivers/bin/nvidia_rm_core/v570.86.16"
 
 
 /*
@@ -29,6 +30,9 @@ typedef struct nvidia_modeset_callbacks_s {
 
 struct nvidia_module_info {
 	module_info base;
+
+	const char **(*publish_devices)();
+	device_hooks *(*find_device)(const char *name);
 
     struct {
         /* Availability of write combining support for video memory */

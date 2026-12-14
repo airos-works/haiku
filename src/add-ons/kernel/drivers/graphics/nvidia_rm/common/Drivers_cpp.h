@@ -220,11 +220,6 @@ inline status_t DevfsNodeHandle::Deselect::operator()(uint8 event, selectsync *s
 \
 _EXPORT int32 api_version = B_CUR_DRIVER_API_VERSION; \
 \
-_EXPORT status_t init_hardware() \
-{ \
-	return B_OK; \
-} \
-\
 _EXPORT status_t init_driver() \
 { \
 	return DriverImpl::InitDriver(); \

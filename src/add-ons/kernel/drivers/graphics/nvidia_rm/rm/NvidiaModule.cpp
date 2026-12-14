@@ -125,6 +125,10 @@ nvidia_module_info gNvidiaModule = {
 		.name = NV_HAIKU_MODULE_NAME,
 		.std_ops = NvidiaModuleOps,
 	},
+	.publish_devices = NvHaikuDriver::PublishDevices,
+	.find_device = [](const char* name) {
+		return const_cast<device_hooks*>(NvHaikuDriver::FindDevice(name).fCls);
+	},
 	.system_info = {
 		.allow_write_combining = true,
 	},

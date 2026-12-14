@@ -74,7 +74,8 @@ jobs:
         if: steps.selected.outputs.build
         run: '"$RUNNER_TEMP/airos-ci/images/build-image.sh" "${{ matrix.target }}" "$GITHUB_SHA"'
 
-      - name: Smoke test
+      - name: Smoke test (including BIOS and UEFI Installer on x86_64)
+        id: smoke
         if: steps.selected.outputs.build
         run: '"$RUNNER_TEMP/airos-ci/images/smoke-test.sh" "${{ matrix.target }}" "${{ steps.build.outputs.IMAGE_DIR }}"'
 
@@ -112,7 +113,12 @@ jobs:
           url="http://airos-build.local/images/${{ matrix.target }}/$(basename "$dir")/"
           {
             echo "## ${{ matrix.target }}"
-            echo "Image: [$url]($url)"
+            if [[ "${{ steps.smoke.outcome }}" == success ]]; then
+              echo "Image: [$url]($url)"
+            else
+              echo "Smoke test did not pass. Publication skipped."
+              dir="${{ steps.build.outputs.SMOKE_DIR || steps.build.outputs.IMAGE_DIR }}"
+            fi
             echo '```'
             cat "$dir/smoke.log" 2>/dev/null || true
             echo '```'

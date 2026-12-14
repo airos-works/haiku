@@ -5,6 +5,7 @@ SSH="ssh -F /mnt/HaikuWork/x399/ssh/config -o ConnectTimeout=10 ws-haiku"
 OUT=/mnt/HaikuWork/x399/build/nvidia_rm/out
 tar -C $OUT -cf - add-ons | $SSH 'rm -rf /boot/home/x399-stage && mkdir -p /boot/home/x399-stage && cd /boot/home/x399-stage && tar -xf -'
 $SSH 'np=/boot/system/non-packaged/add-ons; s=/boot/home/x399-stage/add-ons
+	cp $s/kernel/drivers/bin/nvidia_rm_core $np/kernel/drivers/bin/nvidia_rm_core.new
 	cp $s/kernel/drivers/bin/nvidia_rm $np/kernel/drivers/bin/nvidia_rm.new
 	cp $s/kernel/drivers/bin/nvidia_rm_modeset $np/kernel/drivers/bin/nvidia_rm_modeset.new
 	cp $s/accelerants/nvidia_rm.accelerant $np/accelerants/nvidia_rm.accelerant.new 2>/dev/null || true

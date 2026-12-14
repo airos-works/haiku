@@ -6,7 +6,7 @@
 #        (OGKM_SRC=<open-gpu-kernel-modules checkout at OGKM_COMMIT>)
 #
 # The RM core of NVIDIA's proprietary driver is non-PIC code for GCC's kernel
-# code model, so nvidia_rm is linked as an ET_EXEC image at a fixed address in
+# code model, so nvidia_rm_core is linked as an ET_EXEC image at a fixed address in
 # the top 2 GiB (see KERNEL_FIXED_ADD_ON_BASE). nvidia_rm_modeset is an
 # ordinary position-independent add-on built from NVIDIA's open sources.
 set -euo pipefail
@@ -120,6 +120,8 @@ mkdir -p "$WORK/obj/common" "$WORK/obj/rm" "$WORK/obj/modeset"
 for f in CppUtils DeviceNamesArray; do
 	compile "$WORK/obj/common/$f.o" "$SRC/common/$f.cpp"
 done
+compile "$WORK/obj/Probe.o" "$SRC/common/Probe.cpp" &
+compile "$WORK/obj/EntryPoints.o" "$SRC/rm/EntryPoints.cpp" &
 for f in BaseDevice ControlDevice Device Driver IntrSafePool NvidiaModule \
 		os-haiku os-haiku-rm proprietary_rm; do
 	compile "$WORK/obj/rm/$f.o" "$SRC/rm/$f.cpp" &
@@ -141,6 +143,10 @@ KERNEL_LIBS=("$OBJ/system/kernel/kernel.so" "$OBJ/system/glue/haiku_version_glue
 
 mkdir -p "$OUT/add-ons/kernel/drivers/bin" "$OUT/add-ons/kernel/drivers/dev/graphics"
 $TOOLS-ld -o "$OUT/add-ons/kernel/drivers/bin/nvidia_rm" "${LINK_COMMON[@]}" \
+	-shared --no-undefined \
+	"$GCCLIB/crtbeginS.o" "$WORK/obj/Probe.o" "$WORK/obj/EntryPoints.o" \
+	"${KERNEL_LIBS[@]}" "$GCCLIB/crtendS.o"
+$TOOLS-ld -o "$OUT/add-ons/kernel/drivers/bin/nvidia_rm_core" "${LINK_COMMON[@]}" \
 	-z noseparate-code -E --entry=0 --no-dynamic-linker \
 	-Ttext-segment=$LOAD_ADDRESS \
 	"$GCCLIB/crtbegin.o" "$WORK"/obj/common/*.o "$WORK"/obj/rm/*.o \
@@ -148,7 +154,7 @@ $TOOLS-ld -o "$OUT/add-ons/kernel/drivers/bin/nvidia_rm" "${LINK_COMMON[@]}" \
 $TOOLS-ld -o "$OUT/add-ons/kernel/drivers/bin/nvidia_rm_modeset" "${LINK_COMMON[@]}" \
 	-shared --no-undefined \
 	"$GCCLIB/crtbeginS.o" "$WORK"/obj/common/*.o "$WORK"/obj/modeset/*.o \
-	"$NVKMS_KERNEL" "${KERNEL_LIBS[@]}" "$GCCLIB/crtendS.o"
+	"$WORK/obj/Probe.o" "$NVKMS_KERNEL" "${KERNEL_LIBS[@]}" "$GCCLIB/crtendS.o"
 
 ln -sf ../../bin/nvidia_rm "$OUT/add-ons/kernel/drivers/dev/graphics/nvidia_rm"
 ln -sf ../bin/nvidia_rm_modeset "$OUT/add-ons/kernel/drivers/dev/nvidia_rm_modeset"

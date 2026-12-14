@@ -99,8 +99,6 @@ public:
 	uint32 DeviceCount() {return fDevices.Count();}
 	NvHaikuDevice *DeviceAt(uint32 index) {return fDevices[index];}
 
-	static status_t InitDriver();
-	static void UninitDriver();
 	static const char **PublishDevices();
 	static DevfsNodeInstance FindDevice(const char *name);
 };
