@@ -16,6 +16,9 @@ class HomeLayout {
 public:
 	typedef std::vector<BString> Items;
 
+	static constexpr size_t kDockLimit = 6;
+
+	void SwapIntoDock(const BString& item, const BString& pinned);
 	void Load(const AppList& apps);
 	status_t Save() const;
 	void Move(const BString& item, Items& destination, const BString& before);

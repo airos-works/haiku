@@ -125,3 +125,29 @@ HomeLayout::CreateFolder(const BString& item)
 	Move(item, folders[name], "");
 	return name;
 }
+
+
+void
+HomeLayout::SwapIntoDock(const BString& item, const BString& pinned)
+{
+	auto slot = std::find(dock.begin(), dock.end(), pinned);
+	if (slot == dock.end() || std::find(dock.begin(), dock.end(), item) != dock.end())
+		return;
+
+	*slot = item;
+	auto replace = [&](Items& items) {
+		auto it = std::find(items.begin(), items.end(), item);
+		if (it == items.end())
+			return false;
+		*it = pinned;
+		return true;
+	};
+	if (replace(grid))
+		return;
+	for (auto& folder : folders) {
+		if (replace(folder.second))
+			return;
+	}
+	// Dragged from All Apps without an existing shortcut.
+	grid.push_back(pinned);
+}

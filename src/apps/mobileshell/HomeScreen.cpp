@@ -183,19 +183,53 @@ HomeView::DetachedFromWindow()
 
 
 void
-HomeView::FrameResized(float width, float height)
+HomeView::_CancelPress()
 {
+	fEdge = 0;
 	delete fLongPress;
 	fLongPress = NULL;
 	fEditing = false;
 	fPressedCell = NULL;
 	fTracking = false;
 	_StopFling();
+}
+
+
+void
+HomeView::FrameResized(float width, float height)
+{
+	_CancelPress();
 
 	fApps->UpdateIconSize(BScreen(Window()).DeviceScale());
 	_MakeWallpaper();
 	_Layout();
 	Invalidate();
+}
+
+
+void
+HomeView::KeyDown(const char* bytes, int32 count)
+{
+	if (count == 1) {
+		if (bytes[0] == B_ESCAPE) {
+			if (fEditing) {
+				_CancelPress();
+				Invalidate();
+			} else if (fFolderOpen)
+				_SetFolder(false);
+			else if (fDrawerOpen)
+				_SetDrawer(false);
+			else
+				be_app->PostMessage(kMsgDismissTasks);
+			return;
+		}
+		BMessage key(kMsgCardKey);
+		key.SetInt32("key", bytes[0]);
+		key.SetInt32("modifiers", modifiers());
+		be_app->PostMessage(&key);
+		return;
+	}
+	BView::KeyDown(bytes, count);
 }
 
 
@@ -216,6 +250,7 @@ HomeView::MouseDown(BPoint where)
 	fLastTime = system_time();
 	fPressedCell = flinging ? NULL : _CellAt(where);
 	fEditing = false;
+	fEdge = 0;
 	delete fLongPress;
 	fLongPress = NULL;
 	if (fPressedCell != NULL) {
@@ -251,6 +286,14 @@ HomeView::MouseMoved(BPoint where, uint32 transit, const BMessage* dragMessage)
 
 	if (fEditing) {
 		fMoved = true;
+		// Keep a copy of the tile. Closing a folder or turning the page
+		// can rebuild all three lists before the finger lifts.
+		if (fFolderOpen && (fFolderName == kFolderName
+			|| !fFolderFrame.Contains(where)))
+			_SetFolder(false);
+		if (!fFolderOpen && fDrawerOpen)
+			_SetDrawer(false);
+		_DragEdge();
 		Invalidate();
 		return;
 	}
@@ -297,6 +340,9 @@ HomeView::MouseMoved(BPoint where, uint32 transit, const BMessage* dragMessage)
 void
 HomeView::MouseUp(BPoint where)
 {
+	if (!fTracking)
+		return;
+	fEdge = 0;
 	const Cell* pressed = fPressedCell;
 	bool tap = fTracking && !fMoved;
 	fTracking = false;
@@ -304,13 +350,12 @@ HomeView::MouseUp(BPoint where)
 
 	delete fLongPress;
 	fLongPress = NULL;
-	if (fEditing && pressed != NULL) {
+	if (fEditing) {
 		fEditing = false;
-		Cell source = *pressed;
 		if (fMoved)
-			_Drop(source, where);
+			_Drop(where);
 		else
-			_EditMenu(source, where);
+			_EditMenu(fDragged, where);
 		Invalidate();
 		return;
 	}
@@ -416,9 +461,28 @@ HomeView::MessageReceived(BMessage* message)
 	if (message->what == 'hHld') {
 		if (fTracking && !fMoved && fPressedCell != NULL
 			&& message->GetInt64("down", -1) == fDownTime) {
+			fDragged = *fPressedCell;
 			fEditing = true;
+			be_app->PostMessage(kMsgDismissTasks);
 			Invalidate();
 		}
+		return;
+	}
+	if (message->what == 'hEdg') {
+		if (!fEditing || fEdge == 0 || message->GetInt64("down", -1) != fDownTime
+			|| message->GetInt32("edge", 0) != fEdge)
+			return;
+		if (fFolderOpen) {
+			fFolderScroll = std::clamp(fFolderScroll + fEdge * Theme::CellHeight(),
+				0.0f, _MaxScroll());
+		} else {
+			fPage += fEdge;
+			fPressedCell = NULL;
+			_Layout();
+		}
+		fEdge = 0;
+		_DragEdge();
+		Invalidate();
 		return;
 	}
 	if (message->what == MobileLauncher::kChanged
@@ -450,10 +514,23 @@ HomeView::MessageReceived(BMessage* message)
 
 
 void
+HomeView::ShowLauncher()
+{
+	ShowHome();
+	_SetDrawer(true);
+}
+
+
+void
 HomeView::ShowHome()
 {
-	if (!fDrawerOpen && !fFolderOpen)
-		return;
+	// A modal file panel cannot minimize. On an explicit Home request put
+	// the launcher above it, leaving the panel intact for its application.
+	if (Window()->Feel() == kDesktopWindowFeel)
+		Window()->SetFeel(B_NORMAL_WINDOW_FEEL);
+	Window()->Activate();
+	MakeFocus();
+	_CancelPress();
 	fFolderOpen = false;
 	fFolderScroll = 0;
 	_SetDrawer(false);
@@ -464,6 +541,7 @@ HomeView::ShowHome()
 void
 HomeView::ShowSettings()
 {
+	_CancelPress();
 	fFolderName = kFolderName;
 	_LayoutFolder();
 	fDrawerOpen = false;
@@ -607,8 +685,12 @@ HomeView::_Layout()
 	fCompactClock = fHandle.top - gridTop < 2 * cellHeight;
 	if (fCompactClock) {
 		fClockTop = Theme::StatusBarHeight() + S(28);
-		gridTop = fClockTop + S(120);
+		gridTop = fClockTop + S(112);
 	}
+
+	fHideClock = fHandle.top - gridTop < cellHeight;
+	if (fHideClock)
+		gridTop = Theme::StatusBarHeight() + S(8);
 
 	bool folder = !fApps->Preferences().empty();
 	HomeLayout::Items grid;
@@ -623,6 +705,7 @@ HomeView::_Layout()
 	fPage = std::clamp(fPage, 0, fPages - 1);
 	int32 start = fPage * perPage;
 	int32 shown = std::min((int32)grid.size() - start, perPage);
+	fNextPage = start + shown < (int32)grid.size() ? grid[start + shown] : BString();
 	fHomeCells.clear();
 	for (int32 i = 0; i < shown; i++) {
 		int32 column = i % columns;
@@ -738,7 +821,8 @@ HomeView::Draw(BRect updateRect)
 	view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
 
 	if (!fDrawerOpen) {
-		_RenderClock(view);
+		if (!fHideClock)
+			_RenderClock(view);
 
 		view->SetHighColor(with_alpha(Theme::kPanel, 110));
 		view->FillRoundRect(fDock, S(28), S(28));
@@ -788,22 +872,31 @@ HomeView::Draw(BRect updateRect)
 
 	if (fFolderOpen)
 		_RenderFolder(view);
-	if (fEditing && fPressedCell != NULL) {
-		BRect hint = fPressedCell->frame;
+	if (fEditing) {
+		Drop drop = _Destination(fLastPoint);
+		if (fMoved && drop.hint.IsValid()) {
+			view->SetHighColor(with_alpha(Theme::kAccent, 120));
+			view->FillRoundRect(drop.hint, S(14), S(14));
+			view->SetPenSize(S(3));
+			view->SetHighColor(Theme::kText);
+			view->StrokeRoundRect(drop.hint, S(14), S(14));
+			view->SetPenSize(1);
+		}
+		BRect hint = fDragged.frame;
 		hint.OffsetTo(fLastPoint.x - hint.Width() / 2,
-			fLastPoint.y - hint.Height() / 2);
-		view->SetHighColor(with_alpha(Theme::kPanel, 224));
+			fLastPoint.y - hint.Height() / 2 - S(36));
+		view->SetHighColor(with_alpha(Theme::kPanel, 148));
 		view->FillRoundRect(hint, Theme::Corner(), Theme::Corner());
-		Cell dragged = *fPressedCell;
+		Cell dragged = fDragged;
 		dragged.frame = hint;
-		_RenderCell(view, dragged, 0);
+		_RenderCell(view, dragged, 0, true);
 	}
 
 }
 
 
 void
-HomeView::_RenderCell(BView* view, const Cell& cell, float offset)
+HomeView::_RenderCell(BView* view, const Cell& cell, float offset, bool ghost)
 {
 	BRect frame = cell.frame.OffsetByCopy(0, offset);
 	float iconSize = std::min(Theme::IconSize(), std::max(1.0f,
@@ -813,6 +906,8 @@ HomeView::_RenderCell(BView* view, const Cell& cell, float offset)
 		: frame.top + floorf((frame.Height() - iconSize) / 2);
 	icon.OffsetTo(frame.left + floorf((frame.Width() - iconSize) / 2), iconTop);
 
+	if (fEditing && fMoved && !ghost && cell.id == fDragged.id)
+		return;
 	if (&cell == fPressedCell) {
 		view->SetHighColor(with_alpha(Theme::kText, 50));
 		view->FillRoundRect(icon.InsetByCopy(-S(12), -S(12)), Theme::Corner(),
@@ -867,13 +962,21 @@ HomeView::_RenderClock(BView* view)
 	small.SetSize(F(22));
 	small.SetFace(B_REGULAR_FACE);
 
+	float available = Bounds().Width() - S(24);
+	bool sideBySide = fCompactClock && font.StringWidth(time.String())
+		+ S(28) + small.StringWidth(date.String()) <= available;
+	if (fCompactClock && !sideBySide)
+		font.SetSize(F(56));
+	if (font.StringWidth(time.String()) > available)
+		font.SetSize(font.Size() * available / font.StringWidth(time.String()));
+	small.TruncateString(&date, B_TRUNCATE_END, available);
 	float timeWidth = font.StringWidth(time.String());
 	float dateWidth = small.StringWidth(date.String());
 	font_height height;
 	font.GetHeight(&height);
 
 	BPoint timeWhere, dateWhere;
-	if (fCompactClock) {
+	if (sideBySide) {
 		// side by side, the pair centred
 		float total = timeWidth + S(28) + dateWidth;
 		timeWhere = BPoint(floorf((Bounds().Width() - total) / 2),
@@ -883,7 +986,7 @@ HomeView::_RenderClock(BView* view)
 		timeWhere = BPoint(floorf((Bounds().Width() - timeWidth) / 2),
 			fClockTop + height.ascent);
 		dateWhere = BPoint(floorf((Bounds().Width() - dateWidth) / 2),
-			timeWhere.y + height.descent + S(38));
+			timeWhere.y + height.descent + (fCompactClock ? S(26) : S(38)));
 	}
 
 	view->SetFont(&font);
@@ -914,13 +1017,15 @@ HomeView::_RenderFolderIcon(BView* view, BRect icon, const BString& id)
 
 	float padding = roundf(icon.Width() * 0.15f);
 	float gap = std::max(2.0f, roundf(icon.Width() * 0.06f));
-	float mini = floorf((icon.Width() + 1 - 2 * padding - 2 * gap) / 3);
-	float inset = floorf((icon.Width() + 1 - 3 * mini - 2 * gap) / 2);
 	std::vector<AppEntry*> panels = _FolderApps(id);
+	int columns = panels.size() > 4 ? 3 : panels.size() > 1 ? 2 : 1;
+	float mini = floorf((icon.Width() + 1 - 2 * padding - (columns - 1) * gap) / columns);
+	float inset = floorf((icon.Width() + 1 - columns * mini - (columns - 1) * gap) / 2);
+	float top = panels.size() == 2 ? floorf((icon.Height() + 1 - mini) / 2) : inset;
 	for (size_t i = 0; i < std::min<size_t>(9, panels.size()); i++) {
 		BRect frame(0, 0, mini - 1, mini - 1);
-		frame.OffsetTo(icon.left + inset + (i % 3) * (mini + gap),
-			icon.top + inset + (i / 3) * (mini + gap));
+		frame.OffsetTo(icon.left + inset + (i % columns) * (mini + gap),
+			icon.top + top + (i / columns) * (mini + gap));
 		if (panels[i]->icon != NULL) {
 			view->DrawBitmap(panels[i]->icon, panels[i]->icon->Bounds(),
 				frame, B_FILTER_BITMAP_BILINEAR);
@@ -955,7 +1060,10 @@ HomeView::_RenderFolder(BView* view)
 	font_height height;
 	font.GetHeight(&height);
 	view->SetHighColor(Theme::kText);
-	view->DrawString(fFolderName.String(), BPoint(fFolderFrame.left + kFolderPadding
+	BString label = fFolderName;
+	font.TruncateString(&label, B_TRUNCATE_END,
+		fFolderClose.left - fFolderFrame.left - kFolderPadding - S(24));
+	view->DrawString(label.String(), BPoint(fFolderFrame.left + kFolderPadding
 			+ S(12), fFolderFrame.top + floorf((kFolderTitleHeight
 				+ height.ascent - height.descent) / 2)));
 
@@ -999,6 +1107,8 @@ void
 HomeView::_SetDrawer(bool open)
 {
 	_StopFling();
+	if (open)
+		be_app->PostMessage(kMsgDismissTasks);
 	fDrawerOpen = open;
 	fScroll = 0;
 	fPressedCell = NULL;
@@ -1166,45 +1276,135 @@ HomeView::_ApplyLayout(const HomeLayout& previous)
 	if (fFolderOpen && fFolderName != kFolderName
 		&& !fLayout.folders.count(fFolderName))
 		fFolderOpen = false;
-	fPressedCell = NULL;
+	_CancelPress();
 	_Layout();
 	Invalidate();
 }
 
 
 void
-HomeView::_Drop(const Cell& source, BPoint where)
+HomeView::_DragEdge()
 {
-	const Cell* target = _CellAt(where);
-	if (target != NULL && target->id == source.id)
-		return;
-	HomeLayout previous = fLayout;
-	BString before = target != NULL ? target->id : "";
-	if (fFolderOpen && fFolderName != kFolderName && fFolderFrame.Contains(where))
-		fLayout.Move(source.id, fLayout.folders.at(fFolderName), before);
-	else if (fDrawerOpen || (fFolderOpen && fFolderFrame.Contains(where)))
-		return;
-	else if (!fFolderOpen && fDock.Contains(where)) {
-		bool inDock = std::find(fLayout.dock.begin(), fLayout.dock.end(),
-			source.id) != fLayout.dock.end();
-		if (source.app == NULL || (fLayout.dock.size() >= 6 && !inDock))
-			return;
-		fLayout.Move(source.id, fLayout.dock, before);
-	} else if (!fFolderOpen && target != NULL && source.app != NULL
-		&& target->id != kFolderName
-		&& target->frame.InsetByCopy(target->frame.Width() * 0.27f,
-			target->frame.Height() * 0.20f).Contains(where)) {
-		BString folder = target->app != NULL
-			? fLayout.CreateFolder(target->id) : target->id;
-		fLayout.Move(source.id, fLayout.folders.at(folder), "");
-	} else {
-		if (target != NULL && where.x > (target->frame.left + target->frame.right) / 2) {
-			auto it = std::find(fLayout.grid.begin(), fLayout.grid.end(), before);
-			if (it != fLayout.grid.end())
-				before = ++it != fLayout.grid.end() ? *it : BString();
-		}
-		fLayout.Move(source.id, fLayout.grid, before);
+	int32 edge = 0;
+	if (fFolderOpen) {
+		if (fLastPoint.y < fFolderContent.top + S(24) && fFolderScroll > 0)
+			edge = -1;
+		if (fLastPoint.y > fFolderContent.bottom - S(24) && fFolderScroll < _MaxScroll())
+			edge = 1;
+	} else if (fLastPoint.y < fDock.top) {
+		if (fLastPoint.x < S(36) && fPage > 0)
+			edge = -1;
+		if (fLastPoint.x > Bounds().right - S(36) && fPage + 1 < fPages)
+			edge = 1;
 	}
+	if (edge != 0 && edge != fEdge) {
+		BMessage turn('hEdg');
+		turn.AddInt64("down", fDownTime);
+		turn.AddInt32("edge", edge);
+		BMessageRunner::StartSending(BMessenger(this), &turn, 550000, 1);
+	}
+	fEdge = edge;
+}
+
+
+// Both the highlight and the drop use this hit test. Coordinates of folder
+// tiles include the scrolling offset, those of Home and the dock do not.
+HomeView::Drop
+HomeView::_Destination(BPoint where)
+{
+	if (!Bounds().Contains(where) || where.y < Theme::StatusBarHeight()
+		|| where.y > Bounds().bottom - Theme::NavBarHeight() || fDrawerOpen)
+		return {};
+
+	const Cell* target = _CellAt(where);
+	if (target != NULL && target->id == fDragged.id)
+		return {};
+
+	HomeLayout::Items* list = &fLayout.grid;
+	BString before = fNextPage;
+	BRect hint;
+	if (fFolderOpen) {
+		if (fFolderName == kFolderName || !fFolderContent.Contains(where))
+			return {};
+		list = &fLayout.folders.at(fFolderName);
+		before = "";
+	} else if (fDock.Contains(where)) {
+		if (fDragged.app == NULL)
+			return {};
+		list = &fLayout.dock;
+		bool pinned = std::find(list->begin(), list->end(), fDragged.id) != list->end();
+		if (!pinned && list->size() >= HomeLayout::kDockLimit) {
+			if (target == NULL)
+				return {};
+			return {Drop::Swap, list, target->id, target->frame};
+		}
+		before = "";
+		// A short dock has space on either side of its centered icons.
+		for (const Cell& cell : fHomeCells) {
+			if (target == NULL && !cell.label && where.x < cell.frame.left) {
+				target = &cell;
+				break;
+			}
+		}
+		hint = fDock;
+	} else if (target != NULL && fDragged.app != NULL && target->id != kFolderName
+		&& target->frame.InsetByCopy(target->frame.Width() * 0.27f,
+			target->frame.Height() * 0.15f).Contains(where)) {
+		return {Drop::Group, list, target->id, target->frame.InsetByCopy(S(6), S(6))};
+	}
+
+	// A removal earlier in the grid pulls the next page's first icon
+	// back one slot. Keep the insertion on the page under the finger.
+	if (list == &fLayout.grid && !fNextPage.IsEmpty() && target == NULL) {
+		for (const Cell& cell : fHomeCells) {
+			if (cell.label)
+				target = &cell;
+		}
+	}
+	if (target != NULL) {
+		BRect frame = target->frame;
+		if (fFolderOpen)
+			frame.OffsetBy(0, fFolderContent.top - fFolderScroll);
+		bool after = where.y > frame.bottom || where.x > (frame.left + frame.right) / 2;
+		auto it = std::find(list->begin(), list->end(), target->id);
+		if (it == list->end())
+			return {};
+		if (list == &fLayout.grid) {
+			auto source = std::find(list->begin(), list->end(), fDragged.id);
+			if (target == &fHomeCells.front() && source < it)
+				after = true;
+			if (!fNextPage.IsEmpty() && source > it
+				&& std::next(it) != list->end() && *std::next(it) == fNextPage)
+				after = false;
+		}
+		if (after)
+			++it;
+		before = it != list->end() ? *it : BString();
+		float x = after ? frame.right : frame.left;
+		hint = BRect(x - S(3), frame.top + S(10), x + S(3), frame.bottom - S(10));
+		if (fFolderOpen)
+			hint = hint & fFolderContent;
+	}
+	return {Drop::Insert, list, before, hint};
+}
+
+
+void
+HomeView::_Drop(BPoint where)
+{
+	Drop drop = _Destination(where);
+	if (drop.kind == Drop::Cancel)
+		return;
+
+	HomeLayout previous = fLayout;
+	if (drop.kind == Drop::Group) {
+		BString folder = fLayout.folders.count(drop.before)
+			? drop.before : fLayout.CreateFolder(drop.before);
+		fLayout.Move(fDragged.id, fLayout.folders.at(folder), "");
+	} else if (drop.kind == Drop::Swap)
+		fLayout.SwapIntoDock(fDragged.id, drop.before);
+	else
+		fLayout.Move(fDragged.id, *drop.list, drop.before);
 	_ApplyLayout(previous);
 }
 
@@ -1246,7 +1446,7 @@ HomeView::_EditMenu(const Cell& cell, BPoint where)
 	if (!onGrid)
 		add("Add to home screen", kAddHome);
 	if (cell.app != NULL) {
-		if (!inDock && fLayout.dock.size() < 6)
+		if (!inDock && fLayout.dock.size() < HomeLayout::kDockLimit)
 			add("Move to dock", kAddDock);
 		add("Create folder", kNewFolder);
 		for (const auto& folder : fLayout.folders) {
@@ -1283,6 +1483,8 @@ HomeView::_Organize(const BMessage& command)
 			fLayout.Move(id, fLayout.grid, "");
 			break;
 		case kAddDock:
+			if (fLayout.dock.size() >= HomeLayout::kDockLimit)
+				return;
 			fLayout.Move(id, fLayout.dock, "");
 			break;
 		case kRenameFolder:

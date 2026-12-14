@@ -93,6 +93,7 @@ public:
 
 private:
 			void				_LayoutWindows();
+			void				_UpdateWindows();
 			void				_RefreshNotices();
 			void				_HideBanner();
 			void				_SetBadge(const BString& signature, const BString& badge);
@@ -302,7 +303,7 @@ ShellApp::ReadyToRun()
 
 	fTracker.HideDesktop();
 	_UpdateWorkArea();
-	fTracker.Update();
+	_UpdateWindows();
 	_HelloKeyboard();
 	_UpdateHoldArea();
 
@@ -396,6 +397,7 @@ ShellApp::MessageReceived(BMessage* message)
 				_HideBanner();
 			fStatusBar->PostMessage(kMsgPulse, fStatusView);
 			fHome->PostMessage(kMsgPulse, fHome->View());
+			fTasksWindow->PostMessage(kMsgPulse, fTasks);
 			break;
 
 		case kMsgTrackWindows:
@@ -410,7 +412,7 @@ ShellApp::MessageReceived(BMessage* message)
 				_PruneMobileRequests();
 				_ApplyOrientation();
 			}
-			fTracker.Update();
+			_UpdateWindows();
 			{
 				// another window in front: the selection was the last one's
 				const TrackedWindow* front = fTracker.Front();
@@ -474,7 +476,7 @@ ShellApp::MessageReceived(BMessage* message)
 				if (front->messenger.SendMessage(&back, &reply, 50000, 150000) == B_OK
 					&& reply.HasBool("handled")) {
 					if (!reply.GetBool("handled", false))
-						fTracker.Minimize(front->token);
+						PostMessage(kMsgShowTasks);
 					break;
 				}
 				// Older Mobile Kit navigation controllers and native Haiku apps
@@ -618,6 +620,7 @@ ShellApp::MessageReceived(BMessage* message)
 
 		case kMsgLaunch:
 		{
+			_HideOverlays(true);
 			entry_ref ref;
 			if (message->FindRef("ref", &ref) == B_OK)
 				_Launch(ref);
@@ -641,6 +644,7 @@ ShellApp::MessageReceived(BMessage* message)
 			_HideOverlays();
 			fTracker.MinimizeAll();
 			if (fHome->Lock()) {
+				fHome->View()->ShowHome();
 				fHome->View()->ShowSettings();
 				fHome->Unlock();
 			}
@@ -648,35 +652,73 @@ ShellApp::MessageReceived(BMessage* message)
 
 		case kMsgSwitchApp:
 		{
-			_HideOverlays();
+			_HideOverlays(true);
 			_SetKeyboard(false);
-			fTracker.Update();
-			const TrackedWindow* front = fTracker.Front();
-			for (const TrackedWindow& window : fTracker.Windows()) {
-				if (window.mobile && &window != front) {
-					fTracker.Activate(window.token);
-					break;
-				}
+			_UpdateWindows();
+			if (fTasksWindow->Lock()) {
+				int direction = message->GetInt32("direction", 1) < 0 ? -1 : 1;
+				int32 token = fTasks->Adjacent(direction);
+				fTasksWindow->Unlock();
+				if (token >= 0)
+					fTracker.Activate(token);
 			}
 			break;
 		}
 
-		case kMsgShowTasks:
-			_HideBanner();
-			if (fDrawerWindow->Lock()) {
-				if (!fDrawerWindow->IsHidden())
-					fDrawer->Close();
-				fDrawerWindow->Unlock();
-			}
-			fTracker.Update();
+		case kMsgCardKey:
+			if (!message->IsSourceRemote())
+				fTasksWindow->PostMessage(message, fTasks);
+			break;
+
+		case kMsgDismissTasks:
 			if (fTasksWindow->Lock()) {
-				if (fTasksWindow->IsHidden())
-					fTasks->Open(fTracker.Windows());
-				else
-					fTasks->Close();
+				if (!fTasksWindow->IsHidden())
+					fTasks->Dismiss();
 				fTasksWindow->Unlock();
 			}
 			break;
+
+		case kMsgSwipeUp:
+		case kMsgShowTasks:
+		{
+			_HideBanner();
+			if (fDrawerWindow->Lock()) {
+				if (!fDrawerWindow->IsHidden())
+					fDrawer->Dismiss();
+				fDrawerWindow->Unlock();
+			}
+			_SetKeyboard(false);
+			_UpdateWindows();
+			if (!fTasksWindow->Lock())
+				break;
+			if (!fTasksWindow->IsHidden()) {
+				if (message->what == kMsgSwipeUp) {
+					fTasks->Dismiss();
+					fTasksWindow->Unlock();
+					if (fHome->Lock()) {
+						fHome->View()->ShowLauncher();
+						fHome->Unlock();
+					}
+				} else {
+					fTasks->ActivateCenter();
+					fTasksWindow->Unlock();
+				}
+				break;
+			}
+			fTasksWindow->Unlock();
+			// Capture before minimizing. The real Home dock stays exposed
+			// below Card view, including its normal drag and launch targets.
+			fTracker.MinimizeAll();
+			if (fHome->Lock()) {
+				fHome->View()->ShowHome();
+				if (fTasksWindow->Lock()) {
+					fTasks->Open(fHome->View()->Wallpaper());
+					fTasksWindow->Unlock();
+				}
+				fHome->Unlock();
+			}
+			break;
+		}
 
 		case kMsgShowDrawer:
 			_HideBanner();
@@ -691,9 +733,20 @@ ShellApp::MessageReceived(BMessage* message)
 
 		case kMsgCloseActive:
 		{
+			if (fTasksWindow->Lock()) {
+				bool shown = !fTasksWindow->IsHidden();
+				if (shown) {
+					BMessage close(kMsgCardKey);
+					close.SetInt32("key", B_DELETE);
+					fTasksWindow->PostMessage(&close, fTasks);
+				}
+				fTasksWindow->Unlock();
+				if (shown)
+					break;
+			}
 			_DismissEditMenu();
 			_HideOverlays();
-			fTracker.Update();
+			_UpdateWindows();
 			if (const TrackedWindow* front = fTracker.Front())
 				fTracker.Close(front->token);
 			break;
@@ -704,6 +757,15 @@ ShellApp::MessageReceived(BMessage* message)
 		{
 			int32 token;
 			if (message->FindInt32("token", &token) != B_OK)
+				break;
+			BMessenger original;
+			if (message->FindMessenger("window", &original) != B_OK)
+				break;
+			_UpdateWindows();
+			const auto& windows = fTracker.Windows();
+			if (std::none_of(windows.begin(), windows.end(), [&](const TrackedWindow& window) {
+				return window.token == token && window.messenger == original;
+			}))
 				break;
 			if (message->what == kMsgActivateWindow)
 				fTracker.Activate(token);
@@ -1052,6 +1114,17 @@ ShellApp::_HideBanner()
 
 
 void
+ShellApp::_UpdateWindows()
+{
+	if (fTracker.Update(BMessenger(fHome)) && fTasksWindow->Lock()) {
+		const TrackedWindow* front = fTracker.Front();
+		fTasks->Update(fTracker.Windows(), front != NULL ? front->token : -1);
+		fTasksWindow->Unlock();
+	}
+}
+
+
+void
 ShellApp::_LayoutWindows()
 {
 	fScreen = BScreen().Frame();
@@ -1082,7 +1155,9 @@ ShellApp::_LayoutWindows()
 	frame.top += Theme::StatusBarHeight();
 	frame.bottom -= Theme::NavBarHeight();
 	placed[3] = { fDrawerWindow, frame };
-	placed[4] = { fTasksWindow, frame };
+	BRect cards = frame;
+	cards.bottom -= Theme::LauncherHeight();
+	placed[4] = { fTasksWindow, cards };
 	float width = std::min(frame.Width(), Theme::S(672));
 	frame.left += floorf((frame.Width() - width) / 2);
 	frame.right = frame.left + width;
@@ -1461,7 +1536,7 @@ ShellApp::_Launch(entry_ref ref)
 		if (team < 0)
 			return;
 	}
-	fTracker.Update();
+	_UpdateWindows();
 	for (const TrackedWindow& window : fTracker.Windows()) {
 		if (window.team == team) {
 			fTracker.Activate(window.token);

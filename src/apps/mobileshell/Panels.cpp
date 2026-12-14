@@ -365,7 +365,7 @@ NavBarView::MessageReceived(BMessage* message)
 		if (fGestures && fTracking && fRaisedAt != 0
 			&& message->GetInt64("raised", 0) == fRaisedAt) {
 			fTracking = false;
-			be_app->PostMessage(kMsgShowTasks);
+			be_app->PostMessage(kMsgSwipeUp);
 		}
 		return;
 	}
@@ -384,17 +384,21 @@ NavBarView::MouseUp(BPoint where)
 	fTracking = false;
 	if (fGestures && fDownPoint.y - where.y >= swipe_distance()
 		&& fDownPoint.y - where.y > fabsf(where.x - fDownPoint.x)) {
-		be_app->PostMessage(fRaisedAt != 0 && system_time() - fRaisedAt >= 260000
-			? kMsgShowTasks : kMsgGoHome);
+		be_app->PostMessage(kMsgSwipeUp);
 		return;
 	}
 	if (fGestures && fabsf(where.x - fDownPoint.x) > S(72)
 		&& fabsf(where.y - fDownPoint.y) < swipe_distance()) {
-		be_app->PostMessage(kMsgSwitchApp);
+		BMessage switchApp(kMsgSwitchApp);
+		switchApp.SetInt32("direction", where.x < fDownPoint.x ? 1 : -1);
+		be_app->PostMessage(&switchApp);
 		return;
 	}
-	if (fGestures && pressed != kKeyboard)
+	if (fGestures && pressed != kKeyboard) {
+		if (pressed == kHome && _ButtonAt(where) == kHome)
+			be_app->PostMessage(kMsgShowTasks);
 		return;
+	}
 	if (pressed == kNone || _ButtonAt(where) != pressed)
 		return;
 

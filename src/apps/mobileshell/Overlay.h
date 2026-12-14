@@ -35,7 +35,7 @@ public:
 	virtual	void				MessageReceived(BMessage* message);
 
 			// Captures the screen; call before the window shows.
-			void				Prepare();
+			void				Prepare(const BBitmap* wallpaper = NULL);
 			void				Render();
 			// Closes it at once, without the animation.
 			void				Dismiss();
@@ -55,6 +55,7 @@ protected:
 private:
 			void				_MakeBuffer();
 
+			bool				fDim = true;
 			BBitmap*			fBackdrop;
 			BBitmap*			fBuffer;
 			BView*				fBufferView;

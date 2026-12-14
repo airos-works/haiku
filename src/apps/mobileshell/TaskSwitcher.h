@@ -6,22 +6,12 @@
 #ifndef TASK_SWITCHER_H
 #define TASK_SWITCHER_H
 
-/*	TaskSwitcher: a card for every open window. Tap a card to switch to it,
-	tap its close button to close it, tap anywhere else to go back.
-
-	Visible windows supply a screen crop or an offscreen redraw. Keep a
-	thumbnail when minimizing a window and request a redraw if the shell
-	started after it was minimized. The icon is a fallback when capture fails.
-*/
-
+#include "CardStacks.h"
 #include "Overlay.h"
 #include "WindowTracker.h"
 
 #include <map>
-#include <vector>
-
-
-class BBitmap;
+#include <memory>
 
 
 class TaskSwitcherView : public OverlayView {
@@ -34,49 +24,83 @@ public:
 	virtual	void				MouseMoved(BPoint where, uint32 transit, const BMessage* drag);
 	virtual	void				MouseUp(BPoint where);
 
-			void				Open(const std::vector<TrackedWindow>& windows);
+			void				Update(const std::vector<TrackedWindow>& windows,
+									int front);
+			void				Open(const BBitmap* wallpaper);
 			void				Close();
-			void SetBadge(const char* signature, const char* badge);
+			void				ActivateCenter();
+			int32				Adjacent(int direction) const;
+			void				SetBadge(const char* signature, const char* badge);
 			void				Capture(const TrackedWindow& window);
 
 protected:
 	virtual	void				RenderContent(BView* view);
+	virtual	void				AnimationDone(bool opened);
 
 private:
 	struct Card {
-		int32		token;
-		BMessenger	window;
-		BString		title;
-		BString		signature;
-		bool		mobile;
-		BBitmap*	icon;
-		BRect		frame;
-		BRect		previewFrame;
+		BMessenger window;
+		BString title;
+		BString signature;
+		bool mobile;
+		std::unique_ptr<BBitmap> icon;
+		std::unique_ptr<BBitmap> preview;
+		int64 pending = 0;
+		BRect frame;
+		BRect windowFrame;
+		float angle = 0;
 	};
 
+	struct Drop {
+		int target = -1;
+		bool join = false;
+		bool after = false;
+	};
+	enum Gesture { Idle, Press, Scroll, Lift, Drag };
+
+			void				_Cancel();
+			bool				_Capture(int token, BRect frame, bool minimized);
+			void				_RefreshPreview();
+			void				_Layout();
+			void				_DrawCard(BView* view, int token, bool ghost);
+			void				_Activate(int token);
+			void				_Throw(int token);
+			void				_Settle(float offset);
+			void				_Edge();
+			int					_Hit(BPoint where) const;
+			bool				_Moving(int token) const;
+			Drop				_DropAt(BPoint where) const;
+			std::vector<int>	_Order() const;
 			BRect				_CloseFrame(const Card& card) const;
-			void				_Clear();
 
-
-			std::vector<Card>	fCards;
+			CardStacks			fStacks;
+			std::map<int, Card>	fCards;
 			std::map<BString, BString> fBadges;
-			// kept between openings, by window token
-			std::map<int32, BBitmap*> fPreviews;
-
-			int32				fPage;
-			int32				fPageSize;
-			bool			fTracking = false;
-			BPoint			fDown;
-			int32				fPressed;
-			bool				fPressedClose;
-			float				fLift = 0;
+			std::vector<int>	fOrder;
+			std::vector<int>	fPaint;
+			int					fFocus = -1;
+			int					fFront = -1;
+			int					fPressed = -1;
+			bool				fPressedClose = false;
+			bool				fWhole = false;
+			int					fUndo = -1;
+			int					fPressedUndo = -1;
+			BRect				fUndoFrame;
+			BRect				fHandle;
+			Gesture				fGesture = Idle;
+			BPoint				fDown;
+			BPoint				fPoint;
+			bigtime_t			fDownTime = 0;
 			int64				fSerial = 0;
-			struct PendingClose {
-				BMessenger window;
-				int64 serial;
-			};
-			std::map<int32, PendingClose> fPending;
+			int					fEdge = 0;
+			float				fOffset = 0;
+			float				fLift = 0;
+			int					fFlying = -1;
+			float				fFrom = 0;
+			size_t				fRefresh = 0;
+			bigtime_t			fStart = 0;
+			std::unique_ptr<BMessageRunner> fTimer;
 };
 
 
-#endif	// TASK_SWITCHER_H
+#endif // TASK_SWITCHER_H

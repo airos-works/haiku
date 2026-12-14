@@ -60,7 +60,7 @@ public:
 								WindowTracker(team_id self);
 
 			// Polls app_server. Returns true when the list changed.
-			bool				Update();
+			bool				Update(BMessenger home);
 			bool				PrepareWindow(BMessenger target, BRect frame,
 									int32 look, bool filePanel);
 
@@ -73,7 +73,6 @@ public:
 
 			void				Activate(int32 token);
 			void				Close(int32 token);
-			void				Minimize(int32 token);
 			void				MinimizeAll();
 			std::function<void(const TrackedWindow&)> beforeMinimize;
 
@@ -95,6 +94,7 @@ private:
 									bool desktopOnly);
 
 			team_id				fSelf;
+			bool				fHomeInFront = false;
 			BRect				fWorkArea;
 			std::vector<TrackedWindow> fWindows;	// front to back
 			SavedState			fState;

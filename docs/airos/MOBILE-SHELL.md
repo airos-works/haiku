@@ -38,7 +38,7 @@ does not list itself among the running applications.
 | Home screen | `HomeScreen.cpp` | Clock, favourite applications and a dock over the chosen picture or the workspace background, with a **Preferences** folder in the grid. An application's badge (a count or a word) is a red oval on its icon's corner. Swipe up (or tap the chevron) for the drawer with the applications declaring Mobile Kit support and the same folder among them by name; flick to scroll it, pull down to close it. |
 | Preferences folder | `HomeScreen.cpp` | The preferences panels declaring Mobile Kit support, in one place. Mobile preferences also has a shortcut in the default dock. Its tile shows the first nine panels' icons in small. Tapping it opens the folder over the dimmed screen, after iOS: a rounded panel with the name and a grid of the panels (up to six columns, fewer on a phone), scrolled with a finger when they do not fit. A tap outside it, its ✕ or the Home button closes it. |
 | Action drawer | `ActionDrawer.cpp`, `QuickSettings.cpp` | Date and time, Network, Keyboard, Screenshot, Settings (opens the Preferences folder), rotation lock, screen brightness, volume and audio output. Recent notifications stay below the controls after their banners expire. Tap a row to open it or choose one of its actions. Clear dismisses the list. |
-| Task switcher | `TaskSwitcher.cpp` | A card for every open window, with a picture of it: tap to switch, ✕ to close. Desktop-only windows have a labeled card and can be closed. Swipe horizontally for more cards. |
+| Task switcher | `TaskSwitcher.cpp` | A horizontal row of window previews over the wallpaper and dock. Hold and drag to arrange cards and make stacks. Desktop-only windows have a labeled card and can be closed. |
 | Windows | `WindowTracker.cpp` | Each supported application window loses its border and fills the screen between the panels (above the keyboard while it is up). Windows that cannot be that size keep theirs, centred, with a line around them. |
 | Edit menu | `EditMenu.cpp` | Cut, Copy, Paste, Select all, the application's own items for the field and … over a selection a long press made (see below). The buttons type the shortcuts (Alt-X, -C, -V, -A) through the keyboard add-on, so they work in any application; … clicks the secondary button where the finger was held, for the application's own menu. A finger coming down elsewhere puts it away. |
 | Keyboard | `Keyboard.cpp`, `EmojiPanel.cpp`, `SwipeDecoder.cpp` | Comes up when a text field gets the focus and goes when it loses it. The globe key opens a menu of layouts: the system keymap; Terminal, with a row of Esc, Tab, Ctrl, Alt, Home, End and arrows; Corners, with symbols in the corners of the letter keys, typed by flicking a key towards one. Emoji in place of the letters. Swiping across the letters types a word. The field in front chooses the keys (see below). |
@@ -56,9 +56,24 @@ adjust it, for example on a display without backlight control.
 
 ### Using the launcher
 
-Open **Mobile** in the dock to choose what happens when tablet mode starts, change the wallpaper or switch from buttons to gestures. In gesture mode, swipe up from the bottom bar to go Home. Hold after swiping up for open applications, or swipe sideways along the bar to switch applications. Swipe inward from a side edge to go back. The keyboard toggle stays at the end of the bar.
+Open **Mobile** in the dock to choose what happens when tablet mode starts, change the wallpaper or switch from buttons to gestures. In gesture mode, tap the center of the bar or swipe up to see cards. Tap the center again to resume the selected app, or swipe up again to see all applications. Swipe sideways along the bar to switch in card order. Swipe inward from a side edge to go back. At the root of a supporting app, Back returns to Card view. The keyboard toggle stays at the end of the bar.
 
-Hold an icon and release to organize it. Drag a held shortcut to the side of another tile to reorder it, or onto its center to group the two apps. Drop it onto a folder to add it. The menu also moves shortcuts between Home, folders and the dock, removes shortcuts, and renames folders. Swipe horizontally between home pages when the grid fills up. The shell stores the arrangement in the user's Mobile_layout settings file.
+### Arrange Home
+
+- Hold an icon until it lifts. Release without moving for the shortcut menu, including Rename on a folder. Drag from Applications to place a shortcut on Home. The alphabetical list remains available.
+- Drop on the center of another app to create a folder, or on a folder to add an app. A line beside an icon shows where a shortcut will go. Drag inside a folder to rearrange it or outside to move an app out. Empty user folders disappear. Preferences always lists the installed settings panels.
+- Drag to either side of a dock icon to insert a shortcut. A full dock holds six apps. Drop a new app on a full slot to exchange their places. Drag an icon out to put it back on Home.
+- Swipe sideways between pages. While dragging, pause at the left or right edge to turn the page. The shell stores shortcuts, folders and dock order in the user's Mobile_layout settings file.
+
+### Card view
+
+The gestures follow [Work with applications in the Palm Pre 2 User Guide](https://www.rogers.com/cms/support/pdfs/Wireless/English/Palm_Pre2_EN.pdf#page=30).
+
+- Swipe left or right to browse the row. Tap a card, including the exposed part of a fanned card, to resume it. Flick down to open the center card. Tap the wallpaper to return to Home. The dock and the Applications chevron remain available.
+- Hold a card until it turns translucent. Drop it onto another card to stack them, across the fan to change order, or in open space to separate it. Pause at an edge to reach a farther card. Use the grip below a stack to drag the entire group beside or onto another group.
+- Newly opened windows from the foreground app and windows from processes it starts join its stack. The shell tracks individual windows, so returning to an app preserves the arrangement while the shell runs. A new shell starts a new card order.
+- Flick up to dismiss one card. Tap Undo within six seconds to restore it. The normal quit request goes to the original window and the app handles any save prompt. The ✕ on the card sends the close request immediately.
+- With a keyboard, use Left and Right to browse, Shift with an arrow to stack, and Option with an arrow to separate. Enter resumes, Delete dismisses, Z undoes and Escape returns to Home.
 
 ### Typing and editing
 
@@ -191,10 +206,10 @@ where the previous touch had ended.
   long press and the edit menu so far in a virtual machine, with QEMU's
   absolute pointer standing in for the finger.
 - Windows are opaque on this desktop, which costs the shell what a compositor
-  would give it: the drawer and the task switcher dim a still picture of the
-  screen rather than the live applications, the task switcher's cards are
-  pictures taken when it opens, windows that cannot fill the screen are not
-  scaled to fit.
+  would give it: the drawer dims a screen capture. Card view keeps previews
+  taken before minimization and requests a fresh redraw of one visible card
+  each second while idle. A window unable to redraw offscreen keeps its
+  previous preview or shows its application icon.
 - Windows that cannot fill the screen (fixed-size ones, and ones whose
   application limits their size, such as some preferences panels) stay
   their size in the middle of it, over whatever was open before; one larger
@@ -231,6 +246,12 @@ where the previous touch had ended.
 - `src/apps/mobileshell/test/run.sh` checks swipe typing on the build host:
   3,000 words swiped with made-up fingers over the keys of a phone and over
   the wide keys of a laptop panel.
+- The same script checks ordering, grouping, splitting, merging and removing
+  windows in the card model. On a phone and tablet also try the gestures
+  above, including a full dock, moving between pages, restarting the shell
+  with open apps and closing a single member of a stack. Open the picture
+  picker from Mobile preferences to check automatic stacking and returning
+  to a modal window.
 - In a virtual machine the pointer is QEMU's USB tablet, which the system
   takes for a pen: a press sent together with a jump of the pointer is what a
   finger looks like, a press held still is a long press.
@@ -264,8 +285,6 @@ Deskbar, to give it back, and to fit a tablet's screen.
 - Emoji: Unicode's emoji-test.txt (Unicode License;
   `tools/make-emoji-data.py` makes `EmojiData.h` from it).
 
-## Notification and task gestures
+## Notification gestures
 
 Use the plus button on a banner to read more and show up to three quick actions. A response delivers the existing one-based button number to the sender. Tapping the body still offers the full menu. Swipe horizontally across a banner or a notification in the drawer to dismiss it. Undo restores it to the drawer before the shell reports closure. Replacement notices have independent serial numbers.
-
-In Open applications, swipe a card upward to start a six-second close request. Tap the pending card to undo. The shell uses the original window messenger for the normal quit request, so the application's save prompts still apply. Horizontal swipes continue to page between cards. The explicit close button retains its immediate behavior.

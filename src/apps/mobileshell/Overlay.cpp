@@ -97,11 +97,13 @@ OverlayView::MessageReceived(BMessage* message)
 
 
 void
-OverlayView::Prepare()
+OverlayView::Prepare(const BBitmap* wallpaper)
 {
 	delete fBackdrop;
-	fBackdrop = NULL;
-	BScreen(Window()).GetBitmap(&fBackdrop, false);
+	fDim = wallpaper == NULL;
+	fBackdrop = wallpaper != NULL ? new BBitmap(*wallpaper, 0) : NULL;
+	if (wallpaper == NULL)
+		BScreen(Window()).GetBitmap(&fBackdrop, false);
 }
 
 
@@ -126,8 +128,10 @@ OverlayView::Render()
 	scrim.alpha = (uint8)(scrim.alpha * fProgress);
 	view->SetDrawingMode(B_OP_ALPHA);
 	view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
-	view->SetHighColor(scrim);
-	view->FillRect(bounds);
+	if (fDim) {
+		view->SetHighColor(scrim);
+		view->FillRect(bounds);
+	}
 
 	RenderContent(view);
 

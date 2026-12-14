@@ -82,7 +82,7 @@ WindowTracker::PrepareWindow(BMessenger target, BRect frame, int32 look, bool fi
 
 
 bool
-WindowTracker::Update()
+WindowTracker::Update(BMessenger home)
 {
 	int32* tokens = NULL;
 	int32 count = 0;
@@ -95,11 +95,18 @@ WindowTracker::Update()
 		window.seen = false;
 
 	bool changed = false;
+	bool homeInFront = false;
 	std::vector<TrackedWindow> ordered;
 	for (int32 i = 0; i < count; i++) {
 		client_window_info* info = get_window_info(tokens[i]);
 		if (info == NULL)
 			continue;
+
+		if (info->team == fSelf && info->client_port == BMessenger::Private(home).Port()
+			&& info->feel == B_NORMAL_WINDOW_FEEL && info->show_hide_level <= 0) {
+			homeInFront = std::none_of(ordered.begin(), ordered.end(),
+				[](const TrackedWindow& w) { return !w.minimized; });
+		}
 
 		// Same test as the Deskbar's window menu, less our own windows and
 		// those of programs that run in the background (the Deskbar's own).
@@ -123,7 +130,10 @@ WindowTracker::Update()
 			info->window_bottom);
 		TrackedWindow* known = _Find(info->server_token);
 		TrackedWindow window;
-		if (known != NULL) {
+		BMessenger messenger;
+		BMessenger::Private(messenger).SetTo(info->team, info->client_port,
+			info->client_token);
+		if (known != NULL && known->messenger == messenger) {
 			window = *known;
 			known->seen = true;
 			if (window.title != info->name || window.minimized != info->is_mini)
@@ -143,8 +153,7 @@ WindowTracker::Update()
 			window.capWidth = window.capHeight = INFINITY;
 			window.adopted = false;
 			window.lookTries = 0;
-			BMessenger::Private(window.messenger).SetTo(info->team,
-				info->client_port, info->client_token);
+			window.messenger = messenger;
 			changed = true;
 		}
 		window.title = info->name;
@@ -199,6 +208,8 @@ WindowTracker::Update()
 		}
 	}
 
+	changed |= homeInFront != fHomeInFront;
+	fHomeInFront = homeInFront;
 	fWindows = ordered;
 	return changed;
 }
@@ -225,6 +236,8 @@ WindowTracker::SetWorkArea(BRect area)
 const TrackedWindow*
 WindowTracker::Front() const
 {
+	if (fHomeInFront)
+		return NULL;
 	for (const TrackedWindow& window : fWindows) {
 		if (!window.minimized)
 			return &window;
@@ -252,22 +265,20 @@ WindowTracker::Close(int32 token)
 
 
 void
-WindowTracker::Minimize(int32 token)
-{
-	const TrackedWindow* window = _Find(token);
-	if (window != NULL && !window->minimized) {
-		if (beforeMinimize)
-			beforeMinimize(*window);
-		do_window_action(token, B_MINIMIZE_WINDOW, BRect(), false);
-	}
-}
-
-
-void
 WindowTracker::MinimizeAll()
 {
-	for (const TrackedWindow& window : fWindows)
-		Minimize(window.token);
+	// Capture the entire set before changing the window order. Otherwise
+	// a just-uncovered window may still show the previous one's pixels.
+	if (beforeMinimize) {
+		for (const TrackedWindow& window : fWindows) {
+			if (!window.minimized)
+				beforeMinimize(window);
+		}
+	}
+	for (const TrackedWindow& window : fWindows) {
+		if (!window.minimized)
+			do_window_action(window.token, B_MINIMIZE_WINDOW, BRect(), false);
+	}
 }
 
 

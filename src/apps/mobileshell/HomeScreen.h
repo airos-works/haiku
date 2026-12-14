@@ -43,6 +43,7 @@ public:
 	virtual	void				DetachedFromWindow();
 	virtual	void				FrameResized(float width, float height);
 	virtual	void				Draw(BRect updateRect);
+	virtual	void				KeyDown(const char* bytes, int32 count);
 	virtual	void				MouseDown(BPoint where);
 	virtual	void				MouseMoved(BPoint where, uint32 transit,
 									const BMessage* dragMessage);
@@ -50,6 +51,8 @@ public:
 	virtual	void				MessageReceived(BMessage* message);
 
 			void				ShowHome();
+			void				ShowLauncher();
+			const BBitmap*		Wallpaper() const { return fWallpaper; }
 			void				ShowSettings();
 
 private:
@@ -64,14 +67,23 @@ private:
 			void				_Organize(const BMessage& command);
 			void				_EditMenu(const Cell& cell, BPoint where);
 			void				_ApplyLayout(const HomeLayout& previous);
-			void				_Drop(const Cell& source, BPoint where);
+			struct Drop {
+		enum Kind { Cancel, Insert, Group, Swap } kind = Cancel;
+		HomeLayout::Items* list = NULL;
+		BString before;
+		BRect hint;
+	};
+			Drop				_Destination(BPoint where);
+			void				_Drop(BPoint where);
+			void				_DragEdge();
+			void				_CancelPress();
 			std::vector<AppEntry*> _FolderApps(const BString& id) const;
 			void				_MakeWallpaper();
 			BBitmap*			_DesktopPicture() const;
 			float				_DrawerTop() const;
 			void				_Layout();
 			void				_RenderCell(BView* view, const Cell& cell,
-									float offset);
+									float offset, bool ghost = false);
 			void				_RenderClock(BView* view);
 			void				_RenderFolderIcon(BView* view, BRect icon, const BString& id);
 			void				_RenderFolder(BView* view);
@@ -91,6 +103,10 @@ private:
 			int32				fPages = 1;
 			BMessageRunner*		fLongPress = NULL;
 			bool				fEditing = false;
+			Cell				fDragged;
+			int32				fEdge = 0;
+			BString				fNextPage;
+			bool				fHideClock = false;
 			bigtime_t			fDownTime = 0;
 			bool				fGestures = false;
 			BBitmap*			fWallpaper;

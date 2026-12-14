@@ -146,7 +146,7 @@ private:
 			tablet.view == BPrivate::TABLET_VIEW_MOBILE);
 		Header(B_TRANSLATE("Navigation"));
 		Choice(B_TRANSLATE("Buttons"), NULL, kButtons, !gestures);
-		Choice(B_TRANSLATE("Gestures"), B_TRANSLATE("Swipe up for Home, hold for apps or swipe in from an edge for Back."), kGestures, gestures);
+		Choice(B_TRANSLATE("Gestures"), B_TRANSLATE("Swipe up for cards, again for apps. Tap the bar to switch. Swipe in from an edge for Back."), kGestures, gestures);
 		Header(B_TRANSLATE("Accessibility"));
 		Choice(B_TRANSLATE("Reduce motion"), B_TRANSLATE("Skip animated transitions and "
 			"limit bounce when scrolling."), kMotion, settings.GetBool("reduce motion", false));

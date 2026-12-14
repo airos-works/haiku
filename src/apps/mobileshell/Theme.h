@@ -53,6 +53,7 @@ inline float KeyboardHeight()
 
 // Home grid
 inline float IconSize() { return S(88); }
+inline float LauncherHeight() { return S(148) + S(64); }
 inline float CellHeight() { return S(168); }
 // how many columns of applications fit a screen this wide
 int32 GridColumns(float width);
@@ -80,11 +81,14 @@ const rgb_color kWarning = {227, 162, 91, 255};
 enum {
 	kMsgFolderEditor = 'fEdt',
 	kMsgSwitchApp = 'swAp',
+	kMsgSwipeUp = 'swUp',
 	kMsgGoHome = 'goHm',
 	kMsgShowTasks = 'tskS',
 	kMsgCloseActive = 'clsA',
 	kMsgToggleKeyboard = 'kbdT',
 	kMsgShowDrawer = 'drwS',
+	kMsgCardKey = 'tskk',
+	kMsgDismissTasks = 'tskd',
 	kMsgLaunch = 'lnch',			// "ref": entry_ref
 	kMsgActivateWindow = 'actW',	// "token": int32 server token
 	kMsgCloseWindow = 'clsW',		// "token": int32 server token
