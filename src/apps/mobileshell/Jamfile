@@ -2,10 +2,12 @@ SubDir HAIKU_TOP src apps mobileshell ;
 
 UsePrivateHeaders app interface notification shared ;
 UsePrivateSystemHeaders ;
+UseHeaders [ FDirName $(HAIKU_TOP) src bin desklink ] ;
 
 Application MobileShell :
 	ActionDrawer.cpp
 	AppList.cpp
+	AudioDevices.cpp
 	Dictation.cpp
 	EditMenu.cpp
 	EmojiPanel.cpp
@@ -16,6 +18,7 @@ Application MobileShell :
 	NotificationCenter.cpp
 	Overlay.cpp
 	Panels.cpp
+	QuickSettings.cpp
 	SavedState.cpp
 	ShellApp.cpp
 	SwipeDecoder.cpp
@@ -26,3 +29,6 @@ Application MobileShell :
 	: be neural media bnetapi network translation [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	: MobileShell.rdef
 ;
+
+SEARCH on [ FGristFiles AudioDevices.cpp ]
+	+= [ FDirName $(HAIKU_TOP) src bin desklink ] ;

@@ -60,6 +60,16 @@ draw_glyph(BView* view, Glyph glyph, BRect frame, rgb_color color, float level)
 	view->SetDrawingMode(B_OP_OVER);
 
 	switch (glyph) {
+		case kGlyphBrightness:
+			view->StrokeEllipse(pen.R(0.28f, 0.28f, 0.72f, 0.72f));
+			for (int i = 0; i < 8; i++) {
+				float x = cosf(i * M_PI / 4);
+				float y = sinf(i * M_PI / 4);
+				pen.Line(0.5f + x * 0.36f, 0.5f + y * 0.36f,
+					0.5f + x * 0.46f, 0.5f + y * 0.46f);
+			}
+			break;
+
 		case kGlyphRotationLock:
 			view->StrokeArc(pen.R(0.06f, 0.06f, 0.92f, 0.92f), 30, 285);
 			pen.Line(0.9f, 0.17f, 0.9f, 0.35f);

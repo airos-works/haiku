@@ -35,6 +35,7 @@ enum Glyph {
 	kGlyphBackspace,
 	kGlyphReturn,
 	kGlyphRotationLock,
+	kGlyphBrightness,
 	kGlyphGlobe
 };
 

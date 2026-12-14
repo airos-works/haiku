@@ -37,11 +37,22 @@ does not list itself among the running applications.
 | Navigation panel | `Panels.cpp` | Task switcher, home and close buttons; the keyboard's button on the right. Swiping up from the button panel opens the task switcher. Gesture navigation is available in Mobile preferences. |
 | Home screen | `HomeScreen.cpp` | Clock, favourite applications and a dock over the chosen picture or the workspace background, with a **Preferences** folder in the grid. An application's badge (a count or a word) is a red oval on its icon's corner. Swipe up (or tap the chevron) for the drawer with the applications declaring Mobile Kit support and the same folder among them by name; flick to scroll it, pull down to close it. |
 | Preferences folder | `HomeScreen.cpp` | The preferences panels declaring Mobile Kit support, in one place. Mobile preferences also has a shortcut in the default dock. Its tile shows the first nine panels' icons in small. Tapping it opens the folder over the dimmed screen, after iOS: a rounded panel with the name and a grid of the panels (up to six columns, fewer on a phone), scrolled with a finger when they do not fit. A tap outside it, its ✕ or the Home button closes it. |
-| Action drawer | `ActionDrawer.cpp` | Date and time, and quick settings: Network, Keyboard, Screenshot, Settings (opens the Preferences folder). Recent notifications stay below the tiles after their banners expire. Tap a row to open it or choose one of its actions. Clear dismisses the list. |
+| Action drawer | `ActionDrawer.cpp`, `QuickSettings.cpp` | Date and time, Network, Keyboard, Screenshot, Settings (opens the Preferences folder), rotation lock, screen brightness, volume and audio output. Recent notifications stay below the controls after their banners expire. Tap a row to open it or choose one of its actions. Clear dismisses the list. |
 | Task switcher | `TaskSwitcher.cpp` | A card for every open window, with a picture of it: tap to switch, ✕ to close. Desktop-only windows have a labeled card and can be closed. Swipe horizontally for more cards. |
 | Windows | `WindowTracker.cpp` | Each supported application window loses its border and fills the screen between the panels (above the keyboard while it is up). Windows that cannot be that size keep theirs, centred, with a line around them. |
 | Edit menu | `EditMenu.cpp` | Cut, Copy, Paste, Select all, the application's own items for the field and … over a selection a long press made (see below). The buttons type the shortcuts (Alt-X, -C, -V, -A) through the keyboard add-on, so they work in any application; … clicks the secondary button where the finger was held, for the application's own menu. A finger coming down elsewhere puts it away. |
 | Keyboard | `Keyboard.cpp`, `EmojiPanel.cpp`, `SwipeDecoder.cpp` | Comes up when a text field gets the focus and goes when it loses it. The globe key opens a menu of layouts: the system keymap; Terminal, with a row of Esc, Tab, Ctrl, Alt, Home, End and arrows; Corners, with symbols in the corners of the letter keys, typed by flicking a key towards one. Emoji in place of the letters. Swiping across the letters types a word. The field in front chooses the keys (see below). |
+
+### Adjusting brightness and sound
+
+Pull down the status bar. Tap a slider or drag its thumb to adjust screen
+brightness or system volume. Sliding volume to zero mutes the mixer. Raising
+it unmutes it. Tap **Audio output** to choose a device. The check mark shows
+the current output. The choices are the same as in the Deskbar sound menu.
+
+The drawer follows changes from the hardware keys and updates when devices
+connect or disconnect. A control reads **Unavailable** when the system cannot
+adjust it, for example on a display without backlight control.
 
 ### Using the launcher
 
@@ -212,6 +223,14 @@ where the previous touch had ended.
 - In a virtual machine the pointer is QEMU's USB tablet, which the system
   takes for a pen: a press sent together with a jump of the pointer is what a
   finger looks like, a press held still is a long press.
+- In a guest with two audio devices, select each output in turn. Reopen the
+  list to check the mark, then cancel. Drag Volume to zero and back up,
+  checking the gain with `setvolume`. Change it from the command line while
+  the drawer is open. The slider should follow within a few seconds.
+- Compare Brightness with `screenmode -B` before and after a drag on a
+  supported display. Check the disabled row on a virtual display. Send a
+  notification while the drawer is open and check that a slider drag
+  crossing the notification list adjusts only the slider.
 
 ## Credits
 
