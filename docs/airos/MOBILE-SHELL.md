@@ -60,9 +60,18 @@ Open **Mobile** in the dock to choose what happens when tablet mode starts, chan
 
 Hold an icon and release to organize it. Drag a held shortcut to the side of another tile to reorder it, or onto its center to group the two apps. Drop it onto a folder to add it. The menu also moves shortcuts between Home, folders and the dock, removes shortcuts, and renames folders. Swipe horizontally between home pages when the grid fills up. The shell stores the arrangement in the user's Mobile_layout settings file.
 
-The keyboard follows the current system keymap. The English, French, German, Italian and Spanish dictionaries supply swipe matches and tapped suggestions. Space accepts a spelling correction. Backspace immediately after a correction restores the original word. Hold a letter and slide to an accented variant. The emoji panel includes skin tones, flags and families.
+### Typing and editing
 
-Tap Mic to dictate through the default audio input, then Stop to finish. Recognition runs locally with an installed Neural Kit speech model for the keyboard language. Changing fields cancels that recording. Secure fields hide Mic. Tap a suggestion to finish the word, double-tap Shift for caps lock, hold Backspace to repeat, or slide a finger along Space to move the cursor. Secure Mobile Kit fields suppress predictions.
+The System layout follows the current keymap. Tap **Typing** in the strip above the keys to choose a dictionary independently of the keymap. Auto follows the keymap or preferred language. English, French, German, Italian and Spanish support swipe typing, suggestions and spelling corrections. The same panel controls suggestions, autocorrect, swipe typing, double-space punctuation, key previews and an optional number row. MobileShell saves these choices in the user's `Mobile_keyboard` settings file.
+
+- Tap **?123** for numbers and punctuation, then **#+=** for more symbols. Slide from **?123** or Shift to type one symbol or capital and return to letters. Double-tap Shift for caps lock.
+- Hold a top-row letter for its small digit. Hold and slide for accented letters, currency, fractions and punctuation. Email and URL fields have a **.com** key. Hold the period for more endings.
+- Tap a suggestion to finish a word. When the middle suggestion is a correction, tap the original spelling on the left to keep it. Space accepts an automatic correction. Press Backspace immediately to undo it. Double-tap Space after a word to end the sentence.
+- Slide on Space to move the cursor horizontally or vertically. Hold Backspace to repeat. In ordinary text, drag left from Backspace until the strip offers to delete a word. Release to delete or slide back to cancel.
+- Tap **Edit** for arrows, Home, End and the application's clipboard and undo shortcuts. Turn on **Select** to extend a selection with the arrows. Tap **ABC** to resume typing. Applications can supply their own strip buttons in place of the keyboard tools.
+- Tap **Emoji** or use the globe menu for emoji, including skin tones, flags and families. Tap **Mic** to dictate through the default audio input, then **Stop** to finish. Recognition runs locally with an installed Neural Kit speech model for the keyboard language. Changing fields cancels the recording.
+
+Secure Mobile Kit fields suppress predictions, dictation, key previews and automatic punctuation. Emoji entered there stay out of Recents. ASCII fields use US letters and omit non-ASCII alternatives, emoji and dictation. The phone pad includes a comma for a pause. The decimal pad uses the locale's separator.
 
 Sizes follow the system's font size, so the shell scales with the rest of
 the system (`Theme.h`), and the layout follows the screen: more columns and
@@ -217,6 +226,8 @@ where the previous touch had ended.
 
 ## Testing
 
+- Build `jam MobileShell mobile_keyboard_test` and run `mobile_keyboard_test` in the guest. It drives the keyboard view at three widths and checks its output without sending keys to other applications.
+- In a live field, try holding a letter and sliding to an accent, repeating Backspace, and changing fields during a press. Toggle the number row and restart the shell to check persistence and the application's work area. Check typed text and the selection in the application as well as the key labels.
 - `src/apps/mobileshell/test/run.sh` checks swipe typing on the build host:
   3,000 words swiped with made-up fingers over the keys of a phone and over
   the wide keys of a laptop panel.

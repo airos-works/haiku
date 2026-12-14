@@ -32,3 +32,14 @@ Application MobileShell :
 
 SEARCH on [ FGristFiles AudioDevices.cpp ]
 	+= [ FDirName $(HAIKU_TOP) src bin desklink ] ;
+
+SimpleTest mobile_keyboard_test :
+	KeyboardTest.cpp
+	Keyboard.cpp
+	Dictation.cpp
+	EmojiPanel.cpp
+	Glyphs.cpp
+	SwipeDecoder.cpp
+	Theme.cpp
+	: be neural media [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;

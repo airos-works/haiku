@@ -802,6 +802,23 @@ void
 BWindow::MessageReceived(BMessage* message)
 {
 	if (!message->HasSpecifiers()) {
+		if (message->what == 'mEtU') {
+			// MobileShell's edit panel. Keep application shortcuts in charge
+			// when present. A plain BTextView uses one undo/redo toggle.
+			bool redo = message->GetBool("redo", false);
+			BTextView* text = dynamic_cast<BTextView*>(CurrentFocus());
+			bool handled = text != NULL && !HasShortcut('Z',
+				B_COMMAND_KEY | (redo ? B_SHIFT_KEY : 0));
+			if (handled && IsActive() && text->IsEditable() && !text->IsTypingHidden()) {
+				bool isRedo = false;
+				if (text->UndoState(&isRedo) != B_UNDO_UNAVAILABLE && isRedo == redo)
+					text->Undo(be_clipboard);
+			}
+			BMessage reply(B_REPLY);
+			reply.AddBool("handled", handled);
+			message->SendReply(&reply);
+			return;
+		}
 		if (message->what == 'mEtQ') {
 			BMessage reply(B_REPLY);
 			BTextView* text = dynamic_cast<BTextView*>(CurrentFocus());

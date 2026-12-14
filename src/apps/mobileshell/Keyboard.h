@@ -61,6 +61,7 @@ class BMessageRunner;
 class KeyboardView : public BView {
 public:
 								KeyboardView(BRect frame);
+								KeyboardView(BRect frame, const BMessage& settings);
 	virtual						~KeyboardView();
 
 	virtual	void				Draw(BRect updateRect);
@@ -82,12 +83,18 @@ public:
 			// ...and what it knew of the word it typed last.
 			void				Reset();
 			void				ReloadKeymap();
-			void				EndComposition() { _EndWord(); }
+			void				EndComposition();
 
 private:
+	friend class TestKeyboard;
+
 	enum Special { kCharacter, kShift, kBackspace, kReturn, kSymbols,
 		kSpace, kLayout, kControl, kAlt, kNamed, kLetters, kCategory,
-		kArrows, kDictate };
+		kArrows, kDictate, kMore, kEdit, kOption, kLanguage };
+
+	enum Panel { kTypingPanel, kEditPanel, kOptionsPanel };
+	enum Option { kSuggestions, kAutoCorrect, kSwipe, kPeriod, kPreview, kNumberRow,
+		kOptionCount };
 
 	struct Key {
 		const char*	label;
@@ -97,9 +104,12 @@ private:
 		char		byte;		// kNamed: what it types
 		int32		code;		// kNamed: its key code; kCategory: its section
 		const char* const* corners;	// eight, nw to se, or NULL
+		const char*		shortcut;	// digit on a top-row letter
 	};
 
 			BString				_Character(const Key& key) const;
+			void				_Alternates(const Key& key);
+			void				_DrawPreview(BView* view);
 			BRect				_AccentFrame(int32 index) const;
 			void				_ClearAccents();
 			void				_CancelDictation();
@@ -107,6 +117,14 @@ private:
 			void				_Suggest();
 			void				_ReplaceWord(const BString& before, BString after);
 			void				_Layout();
+			void				_LayoutPanel(float top);
+			void				_ResizeKeyboard();
+			bool				_ToolsVisible() const;
+			void				_Edit(const Key& key);
+			void				_SaveOptions();
+			void				_UpdateLanguage();
+			void				_CancelPress();
+			bool				_DeleteAt(BPoint where) const;
 			void				_SetLayout(int32 layout);
 			BRect				_MenuFrame() const;
 			BRect				_MenuRowFrame(int32 row) const;
@@ -114,6 +132,8 @@ private:
 			void				_Render(BView* view, BRect updateRect);
 			void				_DrawMenu(BView* view);
 			void				_Send(const char* bytes, int32 key, char raw);
+	virtual	void				_Send(const char* bytes, int32 key, char raw,
+									uint32 modifiers);
 			void				_SendText(const char* text);
 			void				_Backspace(int32 count);
 			bool				_CanSwipe(int32 key) const;
@@ -135,6 +155,20 @@ private:
 			int32				_AccessoryAt(BPoint where) const;
 			void				_DrawAccessories(BView* view);
 
+			Panel				fPanel = kTypingPanel;
+			bool				fSelecting = false;
+			bool				fMore = false;
+			bool				fASCII = false;
+			bool				fProse = true;
+			bool				fCanPredict = true;
+			BString				fDecimal;
+			bool				fQuickSymbol = false;
+			bool				fQuickShift = false;
+			bool				fSavedShift = false;
+			bigtime_t			fLastSpace = 0;
+			bool				fAfterWord = false;
+			int32				fDictionary = 0;
+			bool				fOptions[kOptionCount];
 			BMessenger			fDictation;
 			int64				fVoiceSession = 0;
 			bool				fFinishing = false;
@@ -180,6 +214,8 @@ private:
 			int32				fSuggestionPressed;	// a slot, or -1
 			BMessageRunner*		fDeleteRunner = NULL;
 			bool				fRepeated = false;
+			bool				fDeleteSwipe = false;
+			bool				fDeleteWord = false;
 			bigtime_t			fDeleteStart = 0;
 			bool				fPredict = true;
 			bool				fSecure = false;
@@ -191,6 +227,7 @@ private:
 			bool				fSpaceBefore;	// before the next word
 
 			int32				fCorner;	// flicked to on the pressed key
+			float				fSlideY = 0;
 			float				fSlideX;	// where the space bar slide is
 			bool				fSlid;
 

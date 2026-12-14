@@ -97,6 +97,7 @@ private:
 			void				_HideBanner();
 			void				_SetBadge(const BString& signature, const BString& badge);
 			void				_SetKeyboard(bool show);
+			void				_NotifyKeyboard();
 			void				_UpdateWorkArea();
 			void				_UpdateHoldArea();
 			void				_SendHoldArea(const mobile_hold_area& area);
@@ -719,6 +720,8 @@ ShellApp::MessageReceived(BMessage* message)
 				fKeyboard->Unlock();
 			}
 			_SetKeyboard(hidden);
+			if (hidden && fTracker.Front() != NULL)
+				_QueryKeyboard(fTracker.Front()->team);
 			break;
 		}
 
@@ -970,6 +973,8 @@ ShellApp::MessageReceived(BMessage* message)
 		}
 
 		case kMsgKeyboardResized:
+			if (fKeyboardShown)
+				_NotifyKeyboard();
 			_UpdateWorkArea();
 			_UpdateHoldArea();
 			break;
@@ -1252,9 +1257,17 @@ ShellApp::_SetKeyboard(bool show)
 	_UpdateWorkArea();
 	_UpdateHoldArea();
 
-	// Mobile Kit's B_MOBILE_KEYBOARD_CHANGED to the window in front
+	if (changed)
+		_NotifyKeyboard();
+}
+
+
+void
+ShellApp::_NotifyKeyboard()
+{
+	bool show = fKeyboardShown;
 	const TrackedWindow* front = fTracker.Front();
-	if (changed && front != NULL) {
+	if (front != NULL) {
 		BMessage notice(BMobileKit::B_MOBILE_KEYBOARD_CHANGED);
 		BRect frame;
 		if (show && fKeyboard->Lock()) {
