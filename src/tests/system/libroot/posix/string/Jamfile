@@ -14,3 +14,7 @@ ObjectCcFlags string_guard_test.c : -fno-builtin -DTEST_LIBROOT
 SimpleTest string_guard_test
 	: string_guard_test.c
 ;
+
+SimpleTest string_test
+	: string_test.c
+;
