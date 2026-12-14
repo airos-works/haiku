@@ -43,10 +43,13 @@ public:
 			void				SetNetworkActivity(bool active);
 
 private:
+			void				_DrawClock(float baseline, float right);
+
 			SystemStatus		fStatus;
 			int32				fStyle = 0;
 			bool				fNetwork = false;
 			int32				fSpin = 0;
+			BRect				fSpinnerFrame;
 			BMessageRunner*		fSpinner = NULL;
 			bool				fTracking;
 			BPoint				fDownPoint;

@@ -10,6 +10,8 @@
 #include "Glyphs.h"
 #include "Theme.h"
 
+#include "../../preferences/wifi/WiFiGlyphs.h"
+
 #include <Application.h>
 #include <Font.h>
 #include <MessageRunner.h>
@@ -81,15 +83,12 @@ StatusBarView::Draw(BRect updateRect)
 	SetHighColor(panel);
 	FillRect(bounds);
 
-	BString text = clock_text();
-
 	font_height height;
 	GetFontHeight(&height);
 	float baseline = floorf((bounds.Height() + height.ascent - height.descent)
 		/ 2) + 1;
 	SetHighColor(textColor);
 	SetLowColor(panel);
-	DrawString(text.String(), BPoint(S(20), baseline));
 
 	// Indicators, right to left.
 	float size = S(26);
@@ -111,18 +110,26 @@ StatusBarView::Draw(BRect updateRect)
 		draw_glyph(this, kGlyphPlug, icon, textColor);
 	icon.OffsetBy(-size - S(12), 0);
 
-	Glyph network = kGlyphWifiOff;
-	if (fStatus.network == kNetworkWireless)
-		network = kGlyphWifi;
-	else if (fStatus.network == kNetworkWired)
-		network = kGlyphWired;
-	draw_glyph(this, network, icon,
-		fStatus.network == kNetworkOffline ? Theme::kTextDim : textColor,
-		fStatus.wirelessBars / 4.0f);
+	if (updateRect.Intersects(icon)) {
+		if (fStatus.network == kNetworkWired)
+			draw_glyph(this, kGlyphWired, icon, textColor);
+		else {
+			// Deskbar's icon uses shapes relative to the pen position.
+			MovePenTo(0, 0);
+			DrawWiFiTrayIcon(this, icon, fStatus.wirelessBars,
+				fStatus.network == kNetworkWireless
+					? TRAY_GLYPH_CONNECTED : TRAY_GLYPH_DISCONNECTED, panel);
+		}
+	}
+
+	// Reserve the activity wheel even when idle so the date stays put.
+	icon.OffsetBy(-size - S(12), 0);
+	if (updateRect.left < icon.left)
+		_DrawClock(baseline, icon.left - S(12));
 
 	if (fNetwork) {
 		// the network activity wheel: twelve spokes, one bright
-		icon.OffsetBy(-size - S(12), 0);
+		fSpinnerFrame = icon;
 		BPoint center((icon.left + icon.right) / 2,
 			(icon.top + icon.bottom) / 2);
 		float outer = icon.Width() * 0.45f;
@@ -143,6 +150,31 @@ StatusBarView::Draw(BRect updateRect)
 		}
 		PopState();
 	}
+}
+
+
+void
+StatusBarView::_DrawClock(float baseline, float right)
+{
+	time_t now = time(NULL);
+	BString clock = clock_text(now);
+	float left = S(20);
+	DrawString(clock.String(), BPoint(left, baseline));
+	left += ceilf(StringWidth(clock.String())) + S(16);
+
+	// Omit the date if even the short form would crowd the indicators.
+	PushState();
+	SetFont(be_plain_font);
+	SetFontSize(F(17));
+	for (BDateFormatStyle style : { B_FULL_DATE_FORMAT, B_MEDIUM_DATE_FORMAT,
+			B_SHORT_DATE_FORMAT }) {
+		BString date = date_text(now, style);
+		if (StringWidth(date.String()) <= right - left) {
+			DrawString(date.String(), BPoint(left, baseline));
+			break;
+		}
+	}
+	PopState();
 }
 
 
@@ -215,7 +247,7 @@ StatusBarView::MessageReceived(BMessage* message)
 {
 	if (message->what == kMsgAnimate) {
 		fSpin = (fSpin + 1) % 12;
-		Invalidate();
+		Invalidate(fSpinnerFrame);
 		return;
 	}
 	if (message->what == kMsgPulse) {

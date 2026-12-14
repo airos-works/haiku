@@ -99,8 +99,11 @@ read_network(SystemStatus& status)
 			if (device.GetNextAssociatedNetwork(networkCookie, network) == B_OK) {
 				status.networkName = network.name;
 				status.wirelessBars = WirelessSignalBars(network);
-			} else
+			} else {
+				// Match Deskbar when connected without a signal reading.
 				status.networkName = "Wi-Fi";
+				status.wirelessBars = kWirelessSignalMaxBars;
+			}
 			return;
 		}
 		status.network = kNetworkWired;
@@ -118,9 +121,8 @@ SystemStatus::Refresh()
 
 
 BString
-clock_text()
+clock_text(time_t now)
 {
-	time_t now = time(NULL);
 	BString text;
 	if (BTimeFormat().Format(text, now, B_SHORT_TIME_FORMAT) != B_OK) {
 		char buffer[16];
@@ -134,15 +136,15 @@ clock_text()
 
 
 BString
-date_text()
+date_text(time_t now, BDateFormatStyle style)
 {
-	time_t now = time(NULL);
 	BString text;
-	if (BDateFormat().Format(text, now, B_FULL_DATE_FORMAT) != B_OK) {
+	if (BDateFormat().Format(text, now, style) != B_OK) {
 		char buffer[64];
 		struct tm local;
 		localtime_r(&now, &local);
-		strftime(buffer, sizeof(buffer), "%A, %e %B", &local);
+		strftime(buffer, sizeof(buffer),
+			style == B_FULL_DATE_FORMAT ? "%A, %e %B" : "%x", &local);
 		text = buffer;
 	}
 	return text;

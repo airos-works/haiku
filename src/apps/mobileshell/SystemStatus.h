@@ -10,7 +10,10 @@
 	device.
 */
 
+#include <FormattingConventions.h>
 #include <String.h>
+
+#include <time.h>
 
 
 enum NetworkState {
@@ -33,8 +36,9 @@ struct SystemStatus {
 
 
 // the time and the day as the user's locale writes them
-BString clock_text();
-BString date_text();
+BString clock_text(time_t now = time(NULL));
+BString date_text(time_t now = time(NULL),
+	BDateFormatStyle style = B_FULL_DATE_FORMAT);
 
 
 #endif	// SYSTEM_STATUS_H
