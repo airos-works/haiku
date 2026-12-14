@@ -11,6 +11,7 @@
 #include <USB3.h>
 
 
+class AppleTouchpadProtocolHandler;
 class ProtocolHandler;
 
 
@@ -74,6 +75,8 @@ public:
 
 			HIDParser &			Parser() { return fParser; }
 			ProtocolHandler *	ProtocolHandlerAt(uint32 index) const;
+			bool				HasAppleTouchpad() const
+									{ return fAppleTouchpadHandler != NULL; }
 
 			// only to be used for the kernel debugger information
 			usb_pipe			InterruptPipe() const { return fInterruptPipe; }
@@ -122,6 +125,8 @@ private:
 
 			uint32				fProtocolHandlerCount;
 			ProtocolHandler *	fProtocolHandlerList;
+			AppleTouchpadProtocolHandler *
+								fAppleTouchpadHandler;
 };
 
 
