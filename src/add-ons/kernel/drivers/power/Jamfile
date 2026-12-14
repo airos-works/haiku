@@ -14,6 +14,12 @@ SubInclude HAIKU_TOP src add-ons kernel drivers power pch_thermal ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power sony_snc ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power thinkpad_hkey ;
 
+if $(TARGET_ARCH) in x86 x86_64 {
+	# Intel Macs' SMC (not the Apple Silicon one in generic/apple_smc, whose
+	# add-on has the same name)
+	SubInclude HAIKU_TOP src add-ons kernel drivers power apple_smc ;
+}
+
 if $(TARGET_ARCH) = arm64 {
 	SubInclude HAIKU_TOP src add-ons kernel drivers power apple_cd321x ;
 	SubInclude HAIKU_TOP src add-ons kernel drivers power apple_smc_button ;

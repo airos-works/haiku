@@ -231,6 +231,8 @@ ShortcutsWindow::ShortcutsWindow()
 		_AddNewSpec("/bin/mediakey stop", (B_HID_USAGE_PAGE_CONSUMER << 16) | B_HID_UID_CON_STOP);
 		_AddNewSpec("/bin/mediakey next", (B_HID_USAGE_PAGE_CONSUMER << 16) | B_HID_UID_CON_SCAN_NEXT_TRACK);
 		_AddNewSpec("/bin/mediakey previous", (B_HID_USAGE_PAGE_CONSUMER << 16) | B_HID_UID_CON_SCAN_PREVIOUS_TRACK);
+		_AddNewSpec("/bin/kbdbacklight +25", (B_HID_USAGE_PAGE_CONSUMER << 16) | B_HID_UID_CON_KEYBOARD_BRIGHTNESS_INCREMENT);
+		_AddNewSpec("/bin/kbdbacklight -25", (B_HID_USAGE_PAGE_CONSUMER << 16) | B_HID_UID_CON_KEYBOARD_BRIGHTNESS_DECREMENT);
 		fLastSaved = BEntry(&keySetRef);
 		PostMessage(SAVE_KEYSET);
 	}

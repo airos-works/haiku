@@ -18,6 +18,7 @@ SYSTEM_BIN += [ FFilterByBuildFeatures
 	audio_output@riscv64	# StarFive JH7110 audio: jack or HDMI
 	hmulti_tone@riscv64		# and a test tone (both from Beacon-OS)
 	installsound
+	kbdbacklight@x86,x86_64
 	mail
 	mail2mbox
 	mbox2mail
@@ -417,6 +418,7 @@ SYSTEM_ADD_ONS_DRIVERS_POWER += [ FFilterByBuildFeatures
 		acpi_ac
 		acpi_battery
 		acpi_lid
+		apple_smc
 		sony_snc
 		thinkpad_hkey
 	}@ # x86,x86_64
