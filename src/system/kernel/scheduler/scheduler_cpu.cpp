@@ -548,9 +548,11 @@ CoreEntry::AddCPU(CPUEntry* cpu)
 
 	fIdleCPUCount++;
 	if (fCPUCount++ == 0) {
-		// core has been reenabled
-		fLoad = 0;
-		fCurrentLoad = 0;
+		// Threads pinned to the CPU can still be ready when it comes
+		// back. Their load will be subtracted when they run and block.
+		// Start a new measurement with the load of those left here.
+		fLoad = fCurrentLoad;
+		fLoadMeasurementEpoch++;
 		fHighLoad = false;
 		gCoreLoadHeap.Insert(this, 0);
 

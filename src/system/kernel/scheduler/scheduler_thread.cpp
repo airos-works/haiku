@@ -226,8 +226,12 @@ ThreadData::UnassignCore(bool running)
 	SCHEDULER_ENTER_FUNCTION();
 
 	ASSERT(fCore != NULL);
-	if (running || fThread->state == B_THREAD_READY)
+	if (fReady && (running || fThread->state == B_THREAD_READY)) {
+		// A ready thread is charged to its next core when enqueued there.
+		if (gTrackCoreLoad)
+			fCore->RemoveLoad(fNeededLoad, true);
 		fReady = false;
+	}
 	if (!fReady)
 		fCore = NULL;
 }
