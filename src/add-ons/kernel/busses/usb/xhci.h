@@ -242,6 +242,7 @@ private:
 			void				_CheckIdleWake(uint32 status);
 			status_t			_PowerDown();
 			status_t			_PowerUp();
+			void				_ResetCommandRing();
 			status_t			_StartOver();
 			status_t			_DetachDevices();
 			void				_SetInterruptModeration();

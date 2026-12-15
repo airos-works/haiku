@@ -1206,19 +1206,13 @@ XHCI::Resume()
 		fEventCcs = 1;
 	}
 
-	memset(fCmdRing, 0, XHCI_MAX_COMMANDS * sizeof(xhci_trb));
-	fCmdRing[XHCI_MAX_COMMANDS - 1].address = fCmdRingPhysical;
-	fCmdIdx = 0;
-	fCmdCcs = 1;
-
 	WriteRunReg32(XHCI_ERSTSZ(0), XHCI_ERSTS_SET(1));
 	WriteRunReg32(XHCI_ERDP_LO(0), (uint32)fErst->rs_addr);
 	WriteRunReg32(XHCI_ERDP_HI(0), (uint32)(fErst->rs_addr >> 32));
 	WriteRunReg32(XHCI_ERSTBA_LO(0), (uint32)fErstPhysical);
 	WriteRunReg32(XHCI_ERSTBA_HI(0), (uint32)(fErstPhysical >> 32));
 
-	WriteOpReg(XHCI_CRCR_LO, (uint32)fCmdRingPhysical | CRCR_RCS);
-	WriteOpReg(XHCI_CRCR_HI, (uint32)(fCmdRingPhysical >> 32));
+	_ResetCommandRing();
 
 	_SetInterruptModeration();
 	WriteRunReg32(XHCI_IMAN(0), ReadRunReg32(XHCI_IMAN(0)) | IMAN_INTR_ENA);
@@ -1678,6 +1672,7 @@ XHCI::_SuspendToIdle()
 	// A controller that does not answer one command does not answer the
 	// next either: no more are sent then (each costs 800 ms).
 	int32 stoppedEndpoints = 0;
+	bool endpointsIdle = true;
 	status_t commandStatus = B_OK;
 	for (int32 slot = 1; slot < XHCI_MAX_DEVICES
 			&& commandStatus != B_TIMED_OUT; slot++) {
@@ -1692,9 +1687,12 @@ XHCI::_SuspendToIdle()
 				continue;
 			}
 			commandStatus = StopEndpoint(true, endpoint);
-			if (commandStatus == B_OK)
+			if (commandStatus == B_OK) {
 				stoppedEndpoints++;
-			else if (commandStatus == B_TIMED_OUT) {
+				continue;
+			}
+			endpointsIdle = false;
+			if (commandStatus == B_TIMED_OUT) {
 				TRACE_ERROR("stopping endpoint %" B_PRId32 " of slot %"
 					B_PRId32 " timed out (usbsts %#" B_PRIx32 "): no more "
 					"endpoints stopped\n", i + 1, slot,
@@ -1777,6 +1775,7 @@ XHCI::_SuspendToIdle()
 		if ((portStatus & PS_PLS_MASK) != PS_XDEV_U3) {
 			TRACE_ERROR("port %" B_PRIu8 " did not suspend: %#" B_PRIx32 "\n",
 				i, portStatus);
+			portsKeptUp = true;
 		}
 	}
 
@@ -1800,7 +1799,12 @@ XHCI::_SuspendToIdle()
 		wakePorts++;
 	}
 
+	// Finish any in-flight command before halting the controller. A
+	// submitter waiting on the lock will see fIdleHalted in DoCommand().
+	if (!Lock())
+		return B_ERROR;
 	fIdleHalted = true;
+	Unlock();
 	status_t status = B_OK;
 	if (wakePorts > 0) {
 		// The events of the suspend itself (link changes) are taken now:
@@ -1842,8 +1846,8 @@ XHCI::_SuspendToIdle()
 
 	// With nothing left running behind it, the controller itself can sleep,
 	// which the SoC may need before it enters its deepest state.
-	bool poweredDown = status == B_OK && !portsKeptUp && !fIdleWakeArmed
-		&& _PowerDown() == B_OK;
+	bool poweredDown = status == B_OK && endpointsIdle && !portsKeptUp
+		&& !fIdleWakeArmed && _PowerDown() == B_OK;
 
 	TRACE_ALWAYS("suspended to idle: %" B_PRId32 " endpoints stopped, %"
 		B_PRId32 " ports suspended%s%s\n", stoppedEndpoints, suspendedPorts,
@@ -1899,6 +1903,26 @@ XHCI::_CheckIdleWake(uint32 status)
 }
 
 
+/*!	After a reset or D3hot, restart the empty command ring from its base.
+	The command ring pointer is not saved by CSS. CRCR holds only address
+	bits 63:6 (xHCI 1.2, 5.4.5), so writing the address of an arbitrary
+	16-byte TRB can replay earlier commands. The controller is halted and
+	there are no outstanding commands here.
+*/
+void
+XHCI::_ResetCommandRing()
+{
+	memset(fCmdRing, 0, XHCI_MAX_COMMANDS * sizeof(xhci_trb));
+	fCmdRing[XHCI_MAX_COMMANDS - 1].address = fCmdRingPhysical;
+	fCmdIdx = 0;
+	fCmdCcs = 1;
+	fCmdAddr = 0;
+	_DeviceMemoryBarrier();
+	WriteOpReg(XHCI_CRCR_LO, (uint32)fCmdRingPhysical | CRCR_RCS);
+	WriteOpReg(XHCI_CRCR_HI, (uint32)(fCmdRingPhysical >> 32));
+}
+
+
 /*!	Saves the halted controller's state and puts it into D3hot, as Linux'
 	xhci_suspend() does (XHCI 1.2 § 4.23.2). The function resets itself on
 	the way back to D0 (no "No_Soft_Reset" on AMD's), so its configuration
@@ -1912,8 +1936,16 @@ XHCI::_PowerDown()
 	if (!fIdleD3Allowed)
 		return B_NOT_ALLOWED;
 
-	for (uint8 i = 0; i < fPortCount; i++)
-		fIdlePortStatus[i] = ReadOpReg(XHCI_PORTSC(i));
+	if ((ReadOpReg(XHCI_CRCR_LO) & CRCR_CRR) != 0)
+		return B_BUSY;
+	for (uint8 i = 0; i < fPortCount; i++) {
+		uint32 portStatus = ReadOpReg(XHCI_PORTSC(i));
+		if ((portStatus & PS_PR) != 0 || ((portStatus & PS_PED) != 0
+				&& (portStatus & PS_PLS_MASK) != PS_XDEV_U3)) {
+			return B_BUSY;
+		}
+		fIdlePortStatus[i] = portStatus;
+	}
 
 	fSavedRegisters.command = ReadOpReg(XHCI_CMD);
 	fSavedRegisters.dnctrl = ReadOpReg(XHCI_DNCTRL);
@@ -1993,11 +2025,7 @@ XHCI::_PowerUp()
 	WriteRunReg32(XHCI_IMAN(0), fSavedRegisters.iman);
 	WriteRunReg32(XHCI_IMOD(0), fSavedRegisters.imod);
 
-	// The command ring pointer is not part of the saved state: it continues
-	// where the ring stands.
-	phys_addr_t dequeue = fCmdRingPhysical + fCmdIdx * sizeof(xhci_trb);
-	WriteOpReg(XHCI_CRCR_LO, (uint32)dequeue | (fCmdCcs ? CRCR_RCS : 0));
-	WriteOpReg(XHCI_CRCR_HI, (uint32)(dequeue >> 32));
+	_ResetCommandRing();
 
 	// Restoring may take more than 55 ms (Linux waits for 100 ms).
 	WriteOpReg(XHCI_CMD, ReadOpReg(XHCI_CMD) | CMD_CRS);
@@ -5031,12 +5059,13 @@ XHCI::DumpRing(xhci_trb* trbs, uint32 size)
 status_t
 XHCI::DoCommand(xhci_trb* trb)
 {
-	if (fIdleHalted)
-		return B_DEV_NOT_READY;
-
 	if (!Lock()) {
 		TRACE("Unable to get lock!\n");
 		return B_ERROR;
+	}
+	if (fIdleHalted) {
+		Unlock();
+		return B_DEV_NOT_READY;
 	}
 
 	QueueCommand(trb);
