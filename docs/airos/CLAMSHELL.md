@@ -36,6 +36,39 @@ external displays connected, too. In `~/config/settings/system/power` it is
 closed: Do nothing*, the panel is still turned off while an external display
 is connected.
 
+## Checking sleep with the lid closed
+
+With the lid action set to sleep, start on battery with the dock and
+external displays disconnected. Leave the lid closed past the delay in
+Power preferences (`deep_sleep_minutes`, 30 by default). A setting of zero
+disables the second stage. On a machine with Low Power S0 Idle, both stages
+can use suspend to idle. The second stage also suspends devices that take
+longer to resume.
+
+After reopening the lid, check the timestamps in the system log.
+
+```sh
+grep -E 'power_daemon:|s2idle:|device_manager:.*(suspend|resume)' /var/log/syslog
+```
+
+On x86, look for a light sleep with flag `0x100` and the requested timeout
+in milliseconds. If the lid stays closed, expect the timeout around the
+configured delay, followed by the deeper sleep without the light flag.
+The real-time clock can interrupt sleep to check the lid. Repeated events
+from one alarm must count only the time actually elapsed.
+
+On Intel machines with a supported ACPI Low Power Idle Table, compare
+`SLP_S0 residency` with the time asleep in each stage. Zero ticks means
+the counter did not advance. An absent measurement leaves residency
+unknown. On Tiger Lake-U the kernel also logs idle time for the boot core
+and the processor package. A core can spend almost the entire interval in
+C7 while the package stays in C2 or C3.
+
+To measure drain, subtract the remaining energy at wake from the energy
+at entry and divide by the elapsed hours. Use watt-hours for energy to get
+watts. Record how much time the machine spent awake between the samples.
+Check that the panel, keyboard, touch, network and audio work after wake.
+
 ## How it works
 
 - `power_daemon` (`src/servers/power/power_policy.cpp`) tells app_server
