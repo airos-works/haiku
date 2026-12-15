@@ -344,9 +344,11 @@ MediaAddonServer::QuitRequested()
 		fSystemTimeSource = NULL;
 	}
 
-	for (iterator = fInfoMap.begin(); iterator != fInfoMap.end(); iterator++)
-		_PutAddonIfPossible(iterator->second);
-
+	// ReleaseNodeAll() only requests the final release. The media roster
+	// may still be executing a node's destructor in its add-on (e.g. the
+	// mixer). Keep the remaining images loaded until BApplication stops
+	// the roster looper. The roster destroys the dormant node manager,
+	// which unloads them after the last message has finished.
 	return true;
 }
 
