@@ -475,6 +475,35 @@ BIOSDrive::InitCheck() const
 }
 
 
+static bool
+read_lba(uint8 drive, off_t block, uint32 count)
+{
+	// USB firmware reads can fail transiently. The BIOS may return a
+	// partial block count in the packet, so rebuild it on every attempt.
+	for (int32 attempt = 0; attempt < 3; attempt++) {
+		if (attempt != 0)
+			spin(50000);
+
+		disk_address_packet* packet = (disk_address_packet*)kDataSegmentScratch;
+		memset(packet, 0, sizeof(disk_address_packet));
+		packet->size = sizeof(disk_address_packet);
+		packet->number_of_blocks = count;
+		packet->buffer = kExtraSegmentScratch;
+		packet->lba = block;
+
+		bios_regs regs;
+		regs.eax = BIOS_EXT_READ;
+		regs.edx = drive;
+		regs.esi = (addr_t)packet - kDataSegmentBase;
+		call_bios(0x13, &regs);
+		if ((regs.flags & CARRY_FLAG) == 0)
+			return true;
+	}
+
+	return false;
+}
+
+
 ssize_t
 BIOSDrive::ReadAt(void *cookie, off_t pos, void *buffer, size_t bufferSize)
 {
@@ -495,33 +524,17 @@ BIOSDrive::ReadAt(void *cookie, off_t pos, void *buffer, size_t bufferSize)
 		if (blocksRead > scratchSize)
 			blocksRead = scratchSize;
 
-		if (fLBA) {
-			struct disk_address_packet *packet = (disk_address_packet *)kDataSegmentScratch;
-			memset(packet, 0, sizeof(disk_address_packet));
-
-			packet->size = sizeof(disk_address_packet);
-			packet->number_of_blocks = blocksRead;
-			packet->buffer = kExtraSegmentScratch;
-			packet->lba = pos;
-
-			struct bios_regs regs;
-			regs.eax = BIOS_EXT_READ;
-			regs.edx = fDriveID;
-			regs.esi = (addr_t)packet - kDataSegmentBase;
-			call_bios(0x13, &regs);
-
-			if (regs.flags & CARRY_FLAG)
-				goto chs_read;
-		} else {
-	chs_read:
-			// Old style CHS read routine
+		if (!fLBA || !read_lba(fDriveID, pos, blocksRead)) {
+			// Extended drive parameters need not include CHS geometry.
+			if (fParameters.sectors_per_track == 0 || fParameters.heads == 0)
+				return B_IO_ERROR;
 
 			// We can only read up to 64 kB this way, but since scratchSize
 			// is actually lower than this value, we don't have to take care
 			// of this here.
 
 			uint32 sector = pos % fParameters.sectors_per_track + 1;
-				// sectors start countint at 1 (unlike head and cylinder)
+				// sectors start counting at 1 (unlike head and cylinder)
 			uint32 head = pos / fParameters.sectors_per_track;
 			uint32 cylinder = head / fParameters.heads;
 			head %= fParameters.heads;

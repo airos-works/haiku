@@ -372,24 +372,27 @@ readBlocks:
 	cmp	byte	[sHasDiskExtensions], 0
 	jz			.no_extension_support
 
-	; set packet size, block count, and buffer in the address packet
-	mov	word	[address_packet + AddressPacket.packet_size], \
-				sizeof(AddressPacket)
-	mov			[address_packet + AddressPacket.block_count], di
-	mov			[address_packet + AddressPacket.buffer], ebp
+	; set packet size and buffer in the address packet
+	mov			si, address_packet
+	mov	word	[si + AddressPacket.packet_size], sizeof(AddressPacket)
+	mov			[si + AddressPacket.buffer], ebp
 
 	; write the block offset to the address packet
-	mov	dword	[address_packet + AddressPacket.offset + quadword.lower], eax
+	mov	dword	[si + AddressPacket.offset + quadword.lower], eax
 	xor			eax, eax
-	mov	dword	[address_packet + AddressPacket.offset + quadword.upper], eax
+	mov	dword	[si + AddressPacket.offset + quadword.upper], eax
 
-	; do the "extended read" call
-	; address packet address in si
-	mov			si, address_packet
+	; Retry transient read errors. The BIOS can change the block count.
+	mov			cx, 3
+.retry:
+	mov			[si + AddressPacket.block_count], di
+	pusha
 	mov			ah, EXTENDED_READ
 	int			BIOS_DISK_SERVICES
+	popa
 
-	jnc			.no_error	; error?
+	jnc			.no_error
+	loop		.retry
 
 .read_error:
 	error		kReadErrorString
