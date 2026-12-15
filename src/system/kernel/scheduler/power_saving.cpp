@@ -137,15 +137,15 @@ choose_core(const ThreadData* threadData)
 			core = gCoreLoadHeap.PeekMinimum(index++);
 		} while (useMask && core != NULL && !core->CPUMask().Matches(mask));
 		if (core == NULL) {
-			coreLocker.Unlock();
-
+			// Keep the read lock across both heaps. The only core the
+			// thread can use might otherwise move from the high load heap
+			// to the one we have just searched.
 			// (NULL when no core has all of its CPUs idle)
 			core = choose_idle_core();
 			if (core != NULL && useMask && !core->CPUMask().Matches(mask))
 				core = NULL;
 
 			if (core == NULL) {
-				coreLocker.Lock();
 				index = 0;
 				do {
 					core = gCoreHighLoadHeap.PeekMinimum(index++);
