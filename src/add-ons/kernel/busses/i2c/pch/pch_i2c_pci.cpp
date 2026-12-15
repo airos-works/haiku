@@ -373,6 +373,19 @@ sda_hold_time_from_acpi(uint16 device, uint16 function)
 
 
 static status_t
+idle_power(i2c_bus_cookie cookie, bool resume)
+{
+	pch_i2c_pci_sim_info* bus = (pch_i2c_pci_sim_info*)cookie;
+	status_t status = resume ? bus->pci->resume_device(bus->device)
+		: bus->pci->suspend_device(bus->device, PCI_pm_state_d3);
+	TRACE_ALWAYS("%02x:%02x.%x: %s: %s\n", bus->pciinfo.bus,
+		bus->pciinfo.device, bus->pciinfo.function, resume ? "D0" : "D3",
+		strerror(status));
+	return status;
+}
+
+
+static status_t
 init_device(device_node* node, void** device_cookie)
 {
 	CALLED();
@@ -399,6 +412,13 @@ init_device(device_node* node, void** device_cookie)
 
 	pci_info *pciInfo = &bus->pciinfo;
 	pci->get_pci_info(device, pciInfo);
+	// The Tiger Lake-LP LPSS island needs its controllers in D3. Only
+	// suspend a PCI controller whose driver can also bring it back.
+	if (pciInfo->vendor_id == 0x8086 && pciInfo->device_id >= 0xa0e8
+		&& pciInfo->device_id <= 0xa0eb && pci->suspend_device != NULL
+		&& pci->resume_device != NULL) {
+		bus->info.idle_power = idle_power;
+	}
 
 	size_t dev = 0;
 	while (pch_pci_devices[dev].id != 0) {

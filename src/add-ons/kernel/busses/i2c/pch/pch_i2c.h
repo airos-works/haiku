@@ -117,6 +117,8 @@ typedef struct {
 	// ...), saved at a suspend: a suspend to RAM loses them
 	uint32 privateContext[9];
 	bool privateContextSaved;
+	status_t (*idle_power)(i2c_bus_cookie cookie, bool resume);
+	int32 poweredDown;
 
 	// transfer
 	int32	busy;

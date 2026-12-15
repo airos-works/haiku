@@ -11,6 +11,7 @@
 #include <ACPI.h>
 #include <ByteOrder.h>
 #include <bus/PCI.h>
+#include <kdevice_manager.h>
 
 #include <AutoDeleter.h>
 
@@ -46,8 +47,10 @@ pch_i2c_interrupt_handler(pch_i2c_sim_info* bus)
 	int32 handled = B_HANDLED_INTERRUPT;
 
 	// Check if this interrupt is ours
+	if (atomic_get(&bus->poweredDown) != 0)
+		return B_UNHANDLED_INTERRUPT;
 	uint32 enable = read32(bus->registers + PCH_IC_ENABLE);
-	if (enable == 0)
+	if (enable == 0 || enable == 0xffffffff)
 		return B_UNHANDLED_INTERRUPT;
 
 	uint32 status = read32(bus->registers + PCH_IC_INTR_STAT);
@@ -111,6 +114,8 @@ exec_command(i2c_bus_cookie cookie, i2c_op op, i2c_addr slaveAddress,
 	CALLED();
 	pch_i2c_sim_info* bus = (pch_i2c_sim_info*)cookie;
 
+	if (atomic_get(&bus->poweredDown) != 0)
+		return B_DEV_NOT_READY;
 	if (atomic_test_and_set(&bus->busy, 1, 0) != 0)
 		return B_BUSY;
 
@@ -572,6 +577,18 @@ suspend_bus(void* bus_cookie, int32 state)
 			= read32(bus->registers + kPrivateContextBase + i * 4);
 	}
 	bus->privateContextSaved = true;
+	if (state == ACPI_POWER_STATE_ON && !device_manager_light_sleep()
+		&& bus->idle_power != NULL && atomic_get(&bus->busy) == 0
+		&& (read32(bus->registers + PCH_IC_STATUS) & PCH_IC_STATUS_ACTIVITY) == 0) {
+		enable_device(bus, false);
+		if ((read32(bus->registers + PCH_IC_ENABLE_STATUS) & 1) != 0)
+			return B_BUSY;
+		atomic_set(&bus->poweredDown, 1);
+		status_t status = bus->idle_power(bus, false);
+		if (status != B_OK)
+			atomic_set(&bus->poweredDown, 0);
+		return status;
+	}
 	return B_OK;
 }
 
@@ -581,6 +598,12 @@ resume_bus(void* bus_cookie)
 {
 	pch_i2c_sim_info* bus = (pch_i2c_sim_info*)bus_cookie;
 	MutexLocker locker(bus->lock);
+	if (atomic_get(&bus->poweredDown) != 0) {
+		status_t status = bus->idle_power(bus, true);
+		if (status != B_OK)
+			return status;
+		atomic_set(&bus->poweredDown, 0);
+	}
 	// (a controller the firmware left off reads all ones: nothing to do)
 	if (read32(bus->registers + PCH_IC_COMP_VERSION) == 0xffffffff)
 		return B_OK;
