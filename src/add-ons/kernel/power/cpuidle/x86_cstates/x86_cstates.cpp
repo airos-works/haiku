@@ -80,6 +80,20 @@ cstates_idle(void)
 	ASSERT(thread_get_current_thread()->pinned_to_cpu > 0);
 	int32 cpu = smp_get_current_cpu();
 
+	// During suspend to idle the other CPUs are disabled and the boot
+	// CPU calls cpu_idle() from the suspend thread. They may get no
+	// further interrupt until wake. Don't wait for the normal idle-time
+	// estimate to catch up, or train it on the duration of a sleep.
+	if (gCPU[cpu].disabled || !thread_is_idle_thread(thread_get_current_thread())) {
+		const CState& deepest = sCStates[sCStateCount - 1];
+		InterruptsLocker locker;
+		int dummy;
+		x86_monitor(&dummy, 0, 0);
+		x86_mwait(deepest.fCode | (deepest.fSubStatesCount - 1),
+			MWAIT_INTERRUPTS_BREAK);
+		return;
+	}
+
 	bigtime_t timeStep = sTimeStep;
 	bigtime_t idleTime = sIdleTime[cpu];
 	int state = min_c(idleTime / timeStep, sCStateCount - 1);
@@ -185,7 +199,9 @@ init_cstates()
 					", C%" B_PRId32, i);
 		}
 
-		sCStates[sCStateCount].fCode = sCStateCount * 0x10;
+		// CPUID.05H:EDX nibble i describes MWAIT hint i - 1. Missing
+		// states leave holes in the encoding, even in our compact list.
+		sCStates[sCStateCount].fCode = (i - 1) << 4;
 		sCStates[sCStateCount].fSubStatesCount = subStates;
 		sCStateCount++;
 	}
@@ -202,7 +218,9 @@ init_cstates()
 
 	cstates_set_scheduler_mode(SCHEDULER_MODE_LOW_LATENCY);
 
-	dprintf("using x86 C-States: C0%s\n", cStates);
+	dprintf("using x86 C-States: C0%s, deepest MWAIT %#" B_PRIx32 "\n",
+		cStates, sCStates[sCStateCount - 1].fCode
+			| (sCStates[sCStateCount - 1].fSubStatesCount - 1));
 	return B_OK;
 }
 
