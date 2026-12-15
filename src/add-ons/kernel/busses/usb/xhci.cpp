@@ -428,7 +428,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fCmdRingPhysical(0),
 		fPortsDisconnected(false),
 		fIdleSuspended(false),
-		fS3Suspended(false),
+		fNeedsResetResume(false),
 		fResettingDevices(false),
 		fIdleKeptRunning(false),
 		fIdleSuspendDisks(false),
@@ -464,7 +464,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fSuppressedTransferErrors(0),
 		fLastTransferErrorCode(COMP_INVALID)
 {
-	memset(fPortLost, 0, sizeof(fPortLost));
+	memset(fPortChange, 0, sizeof(fPortChange));
 	memset(fPortWakeArmed, 0, sizeof(fPortWakeArmed));
 	B_INITIALIZE_SPINLOCK(&fSpinlock);
 	mutex_init(&fIdleLock, "XHCI suspend to idle");
@@ -1120,12 +1120,9 @@ XHCI::_SetInterruptModeration()
 }
 
 
-/*!	The controller loses its state while the system sleeps. Instead of saving
-	and restoring it, all devices are detached before suspending, and
-	enumerated again once the controller was reinitialized on resume.
-
-	Suspend to idle (\a state ACPI_POWER_STATE_ON) keeps the controller
-	powered, so the devices stay attached instead, see _SuspendToIdle().
+/*!	A suspend to RAM resets the controller and its devices on resume.
+	Suspend to idle (\a state ACPI_POWER_STATE_ON) normally preserves
+	their state, even across D3hot. See _SuspendToIdle().
 */
 status_t
 XHCI::Suspend(int32 state)
@@ -1163,8 +1160,8 @@ XHCI::Suspend(int32 state)
 	TRACE_ALWAYS("suspending, %" B_PRId32 " endpoints stopped\n", stopped);
 
 	for (uint8 i = 0; i < fPortCount; i++)
-		fPortLost[i] = false;
-	fS3Suspended = true;
+		fPortChange[i] = kPortUnchanged;
+	fNeedsResetResume = true;
 	return ControllerHalt();
 }
 
@@ -1182,7 +1179,7 @@ XHCI::Resume()
 	TRACE_ALWAYS("resuming\n");
 
 	// (the hub must not see the devices' ports change meanwhile)
-	fResettingDevices = fS3Suspended;
+	fResettingDevices = fNeedsResetResume;
 
 	ControllerHalt();
 	if (ControllerReset() != B_OK) {
@@ -1221,8 +1218,9 @@ XHCI::Resume()
 	if (WaitOpBits(XHCI_STS, STS_HCH, 0) != B_OK)
 		TRACE_ERROR("HCH start up timeout after resume\n");
 
-	if (fS3Suspended) {
-		fS3Suspended = false;
+	if (fNeedsResetResume) {
+		fNeedsResetResume = false;
+		fIdleHalted = false;
 		_ResetResumeDevices();
 	}
 	fResettingDevices = false;
@@ -1276,7 +1274,8 @@ XHCI::_DetachDevices()
 status_t
 XHCI::PlatformDisconnected()
 {
-	if (fIdleSuspended || fS3Suspended || fIdlePoweredDown || fIdleKeptRunning)
+	if (fIdleSuspended || fNeedsResetResume || fIdlePoweredDown
+		|| fIdleKeptRunning)
 		return B_BUSY;
 
 	status_t status = _DetachDevices();
@@ -1296,7 +1295,8 @@ XHCI::PlatformDisconnected()
 status_t
 XHCI::PlatformConnected(status_t (*setUp)(void* cookie), void* cookie)
 {
-	if (fIdleSuspended || fS3Suspended || fIdlePoweredDown || fIdleKeptRunning)
+	if (fIdleSuspended || fNeedsResetResume || fIdlePoweredDown
+		|| fIdleKeptRunning)
 		return B_BUSY;
 
 	TRACE_ALWAYS("new connection: the controller starts over\n");
@@ -1325,7 +1325,7 @@ XHCI::PlatformConnected(status_t (*setUp)(void* cookie), void* cookie)
 	// reports the connection as a change.
 	for (uint8 i = 0; i < fPortCount; i++) {
 		if (!_IsDisabledSuperSpeedPort(i))
-			fPortLost[i] = true;
+			fPortChange[i] = kPortRescan;
 	}
 
 	// Also after a failed set up: this leaves a controller that runs, as
@@ -1378,7 +1378,7 @@ XHCI::_StopEndpoints(int32& stopped)
 }
 
 
-/*!	After S3 the controller was reset: every device that was attached to a
+/*!	After the controller is reset, every device that was attached to a
 	root port gets its old slot back and is reset, addressed and configured
 	again, its queued transfers continuing. Hubs and the devices behind
 	them, and devices that do not come back the same, are enumerated anew:
@@ -1403,7 +1403,7 @@ XHCI::_ResetResumeDevices()
 			|| device->usb_device == NULL) {
 			rootPort[slot] = 0;
 			if (port >= 1 && port <= fPortCount)
-				fPortLost[port - 1] = true;
+				fPortChange[port - 1] = kPortLost;
 		}
 	}
 
@@ -1437,7 +1437,7 @@ XHCI::_ResetResumeDevices()
 					uint32 port = SLOT_1_RH_PORT_GET(_ReadContext(
 						&fDevices[other].input_ctx->slot.dwslot1));
 					if (port >= 1 && port <= fPortCount)
-						fPortLost[port - 1] = true;
+						fPortChange[port - 1] = kPortLost;
 				}
 			}
 			break;
@@ -1454,7 +1454,7 @@ XHCI::_ResetResumeDevices()
 			uint32 rhPort = SLOT_1_RH_PORT_GET(
 				_ReadContext(&device->input_ctx->slot.dwslot1));
 			if (rhPort >= 1 && rhPort <= fPortCount)
-				fPortLost[rhPort - 1] = true;
+				fPortChange[rhPort - 1] = kPortLost;
 			TRACE_ALWAYS("slot %" B_PRId32 " (root port %" B_PRIu32 "): %s, "
 				"enumerating again\n", slot, rhPort, strerror(status));
 		}
@@ -1463,7 +1463,7 @@ XHCI::_ResetResumeDevices()
 	for (int32 i = 0; i < fillerCount; i++)
 		DisableSlot(fillers[i]);
 
-	TRACE_ALWAYS("after S3: %" B_PRId32 " devices set up again, %" B_PRId32
+	TRACE_ALWAYS("after reset: %" B_PRId32 " devices set up again, %" B_PRId32
 		" enumerated anew\n", resumed, lost);
 }
 
@@ -1473,8 +1473,6 @@ XHCI::_ResetResumeDevices()
 status_t
 XHCI::_ResetResumeDevice(xhci_device* device, uint8 port)
 {
-	Device* usbDevice = device->usb_device;
-
 	// A device that was powered off in the sleep takes a moment to connect
 	// again (Linux waits for the ports to settle, too).
 	uint32 portStatus = ReadOpReg(XHCI_PORTSC(port));
@@ -1515,6 +1513,12 @@ XHCI::_ResetResumeDevice(xhci_device* device, uint8 port)
 		MutexLocker locker(endpoint->lock);
 		queued[i].TakeFrom(&endpoint->td_list);
 		memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
+		// A reset discarded the old ring, satisfying any cancellation
+		// deferred during suspend to idle. Drop cancelled TDs below.
+		if (endpoint->cancel_deferred) {
+			endpoint->cancel_deferred = false;
+			endpoint->cancel_count--;
+		}
 		endpoint->used = 0;
 		endpoint->next = 0;
 		endpoint->recovering = false;
@@ -1522,6 +1526,47 @@ XHCI::_ResetResumeDevice(xhci_device* device, uint8 port)
 			endpointFlags |= 1 << (i + 1);
 	}
 
+	// Never lose the queued transfers on an error path. In particular,
+	// the device on this port might have changed while we were asleep.
+	status_t status = _ConfigureResetDevice(device, endpointFlags);
+	int32 requeued = 0;
+	for (int32 i = 0; i < XHCI_MAX_ENDPOINTS - 1; i++) {
+		while (xhci_td* td = queued[i].RemoveHead()) {
+			if (td->transfer == NULL) {
+				// cancelled meanwhile
+				FreeDescriptor(td);
+				continue;
+			}
+			if (status == B_OK
+				&& _LinkDescriptorForPipe(td, &device->endpoints[i]) == B_OK) {
+				requeued++;
+				continue;
+			}
+			// could not be queued again: finished with an error
+			Transfer* transfer = td->transfer;
+			td->transfer = NULL;
+			FreeDescriptor(td);
+			if (transfer != NULL) {
+				transfer->Finished(B_DEV_NOT_READY, 0);
+				delete transfer;
+			}
+		}
+	}
+
+	if (status != B_OK)
+		return status;
+
+	TRACE_ALWAYS("slot %u (root port %u): set up again after reset, address %u, "
+		"%" B_PRId32 " transfers queued again\n", device->slot, port + 1,
+		device->address, requeued);
+	return B_OK;
+}
+
+
+status_t
+XHCI::_ConfigureResetDevice(xhci_device* device, uint32 endpointFlags)
+{
+	Device* usbDevice = device->usb_device;
 	fDcba->baseAddress[device->slot] = device->device_ctx_addr;
 	memset(device->device_ctx, 0,
 		sizeof(*device->device_ctx) << fContextSizeShift);
@@ -1544,7 +1589,7 @@ XHCI::_ResetResumeDevice(xhci_device* device, uint8 port)
 		// The completion code, then try it in two steps (BSR first), as Linux
 		// does for devices that want it.
 		uint8 code = TRB_2_COMP_CODE_GET(trb.status);
-		TRACE_ERROR("slot %u: address device after S3: %s (%u)\n",
+		TRACE_ERROR("slot %u: address device after reset: %s (%u)\n",
 			device->slot, xhci_error_string(code), code);
 		memset(device->device_ctx, 0,
 			sizeof(*device->device_ctx) << fContextSizeShift);
@@ -1582,7 +1627,8 @@ XHCI::_ResetResumeDevice(xhci_device* device, uint8 port)
 	}
 
 
-	// The same device?
+	// A different device can share the vendor and product IDs. Check
+	// the entire descriptor before restoring the old configuration.
 	usb_device_descriptor descriptor;
 	size_t actualLength = 0;
 	status = usbDevice->DefaultPipe()->SendRequest(
@@ -1591,8 +1637,7 @@ XHCI::_ResetResumeDevice(xhci_device* device, uint8 port)
 		sizeof(descriptor), &descriptor, sizeof(descriptor), &actualLength);
 	const usb_device_descriptor* known = usbDevice->DeviceDescriptor();
 	if (status != B_OK || actualLength != sizeof(descriptor)
-		|| descriptor.vendor_id != known->vendor_id
-		|| descriptor.product_id != known->product_id) {
+		|| memcmp(&descriptor, known, sizeof(descriptor)) != 0) {
 		return status != B_OK ? status : B_DEV_NOT_READY;
 	}
 
@@ -1616,35 +1661,6 @@ XHCI::_ResetResumeDevice(xhci_device* device, uint8 port)
 				active->descr->interface_number, 0, NULL, 0, NULL);
 		}
 	}
-
-
-	// the transfers that were queued go on
-	int32 requeued = 0;
-	for (int32 i = 0; i < XHCI_MAX_ENDPOINTS - 1; i++) {
-		while (xhci_td* td = queued[i].RemoveHead()) {
-			if (td->transfer == NULL) {
-				// cancelled meanwhile
-				FreeDescriptor(td);
-				continue;
-			}
-			if (_LinkDescriptorForPipe(td, &device->endpoints[i]) == B_OK) {
-				requeued++;
-				continue;
-			}
-			// could not be queued again: finished with an error
-			Transfer* transfer = td->transfer;
-			td->transfer = NULL;
-			FreeDescriptor(td);
-			if (transfer != NULL) {
-				transfer->Finished(B_DEV_NOT_READY, 0);
-				delete transfer;
-			}
-		}
-	}
-
-	TRACE_ALWAYS("slot %u (root port %u): set up again after S3, address %u, "
-		"%" B_PRId32 " transfers queued again\n", device->slot, port + 1,
-		device->address, requeued);
 	return B_OK;
 }
 
@@ -2044,28 +2060,6 @@ XHCI::_PowerUp()
 }
 
 
-/*!	The controller lost what it knew about the devices: they are detached
-	(their commands refused while the controller stays halted), and
-	enumerated again once it was reinitialized, as after an S3 resume.
-*/
-status_t
-XHCI::_StartOver()
-{
-	TRACE_ERROR("the controller lost its state, enumerating the devices "
-		"again\n");
-
-	fIdleSuspended = false;
-	for (uint8 i = 0; i < fPortCount; i++)
-		fPortIdleSuspended[i] = false;
-
-	fPortsDisconnected = true;
-	fStack->Explore();
-	fIdleHalted = false;
-
-	return Resume();
-}
-
-
 status_t
 XHCI::_ResumeFromIdle()
 {
@@ -2086,8 +2080,19 @@ XHCI::_ResumeFromIdle()
 	}
 
 	if (_PowerUp() != B_OK) {
+		// Explore() defers work while the device manager lock is held.
+		// An artificial disconnect followed by a reset here would leave
+		// stale devices referring to slots the controller no longer has.
+		// Recover their slots and queued transfers as after S3.
+		TRACE_ERROR("lost controller state in D3, resetting devices\n");
+		fNeedsResetResume = true;
+		for (uint8 i = 0; i < fPortCount; i++) {
+			fPortIdleSuspended[i] = false;
+			fPortChange[i] = kPortUnchanged;
+		}
+		fIdleSuspended = false;
 		idleLocker.Unlock();
-		return _StartOver();
+		return Resume();
 	}
 
 	WriteOpReg(XHCI_CMD, ReadOpReg(XHCI_CMD) | CMD_RUN);
@@ -2570,6 +2575,12 @@ XHCI::SubmitNormalRequest(Transfer* transfer)
 status_t
 XHCI::_ClearEndpointRing(xhci_endpoint* endpoint)
 {
+	// A reset cleared the device context array. A device that disappeared
+	// during sleep has no hardware dequeue pointer to move. Its pipes
+	// still have to be cancelled as the hub removes it.
+	if (fDcba->baseAddress[endpoint->device->slot] == 0)
+		return B_OK;
+
 	status_t status = StopEndpoint(false, endpoint);
 	if (status != B_OK && status != B_DEV_STALLED) {
 		// It is possible that the endpoint was stopped by the controller at the
@@ -3887,6 +3898,9 @@ XHCI::_FreeDescriptorChunks(xhci_device* device)
 uint8
 XHCI::_GetEndpointState(xhci_endpoint* endpoint)
 {
+	if (fDcba->baseAddress[endpoint->device->slot] == 0)
+		return ENDPOINT_STATE_DISABLED;
+
 	struct xhci_device_ctx* device_ctx = endpoint->device->device_ctx;
 	return ENDPOINT_0_STATE_GET(
 		_ReadContext(&device_ctx->endpoints[endpoint->id].dwendpoint0));
@@ -4008,7 +4022,9 @@ XHCI::_RemoveEndpointForPipe(Pipe* pipe)
 	if (endpoint->id > 0) {
 		xhci_device* device = endpoint->device;
 		uint8 epNumber = endpoint->id + 1;
-		StopEndpoint(true, endpoint);
+		bool hasContext = fDcba->baseAddress[device->slot] != 0;
+		if (hasContext)
+			StopEndpoint(true, endpoint);
 
 		mutex_lock(&endpoint->lock);
 
@@ -4018,6 +4034,9 @@ XHCI::_RemoveEndpointForPipe(Pipe* pipe)
 
 		mutex_destroy(&endpoint->lock);
 		memset((void*)endpoint, 0, sizeof(xhci_endpoint));
+
+		if (!hasContext)
+			return B_OK;
 
 		_WriteContext(&device->input_ctx->input.dropFlags, (1 << epNumber));
 		_WriteContext(&device->input_ctx->input.addFlags, (1 << 0));
@@ -4039,6 +4058,11 @@ XHCI::_LinkDescriptorForPipe(xhci_td* descriptor, xhci_endpoint* endpoint)
 
 	// Use mutex_trylock first, in case we are in KDL.
 	MutexLocker endpointLocker(&endpoint->lock, mutex_trylock(&endpoint->lock) == B_OK);
+
+	if (endpoint->device == NULL
+		|| fDcba->baseAddress[endpoint->device->slot] == 0) {
+		return B_DEV_NOT_READY;
+	}
 
 	// CancelQueuedTransfers() must unlock while waiting for controller
 	// commands. Linking in that interval would put a live Transfer on the
@@ -4474,13 +4498,22 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 		return B_OK;
 	}
 	if (fResettingDevices) {
-		// the devices are set up again after S3: nothing the hub should
+		// the devices are set up again after a reset: nothing the hub should
 		// act on yet (no change, and so no new device)
 		return B_OK;
 	}
 
 	if (_IsDisabledSuperSpeedPort(index))
 		return B_OK;
+
+	// Let the hub retire the old slot before addressing a replacement
+	// on this port. FreeDevice() runs at the end of the exploration.
+	// Once the hub clears the change it sees the actual connection on
+	// its next pass, even if the controller did not signal one.
+	if (fPortChange[index] == kPortLost && !fIdleSuspended) {
+		status->change = PORT_STATUS_CONNECTION;
+		return B_OK;
+	}
 
 	// a function in D3 answers all ones
 	uint32 portStatus = fIdlePoweredDown
@@ -4517,7 +4550,7 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 		status->status |= portStatus & PS_PLS_MASK;
 
 	// build the change
-	if ((portStatus & PS_CSC) != 0 || fPortLost[index])
+	if ((portStatus & PS_CSC) != 0 || fPortChange[index] == kPortRescan)
 		status->change |= PORT_STATUS_CONNECTION;
 	if (portStatus & PS_PEC)
 		status->change |= PORT_STATUS_ENABLE;
@@ -4643,7 +4676,7 @@ XHCI::ClearPortFeature(uint8 index, uint16 feature)
 			WriteOpReg(portRegister, portStatus & ~PS_PP);
 			break;
 		case C_PORT_CONNECTION:
-			fPortLost[index] = false;
+			fPortChange[index] = kPortUnchanged;
 			WriteOpReg(portRegister, portStatus | PS_CSC);
 			break;
 		case C_PORT_ENABLE:

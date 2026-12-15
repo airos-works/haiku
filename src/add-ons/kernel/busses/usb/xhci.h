@@ -162,7 +162,7 @@ struct xhci_device {
 		// a command to reset one of its halted endpoints got no answer
 
 	Device* usb_device;
-		// the stack's object, to set the device up again after S3
+		// the stack's object, to set the device up again after a reset
 };
 
 
@@ -235,6 +235,8 @@ private:
 			void				_ResetResumeDevices();
 			status_t			_ResetResumeDevice(xhci_device* device,
 									uint8 port);
+			status_t			_ConfigureResetDevice(xhci_device* device,
+									uint32 endpointFlags);
 			status_t			_SuspendToIdle();
 			status_t			_ResumeFromIdle();
 			status_t			_ClearEndpointRing(xhci_endpoint* endpoint);
@@ -243,7 +245,6 @@ private:
 			status_t			_PowerDown();
 			status_t			_PowerUp();
 			void				_ResetCommandRing();
-			status_t			_StartOver();
 			status_t			_DetachDevices();
 			void				_SetInterruptModeration();
 
@@ -403,9 +404,14 @@ private:
 			phys_addr_t			fCmdRingPhysical;
 			bool				fPortsDisconnected;
 			bool				fIdleSuspended;
-			bool				fS3Suspended;
+			bool				fNeedsResetResume;
 			bool				fResettingDevices;
-			bool				fPortLost[XHCI_MAX_PORTS];
+			enum port_change : uint8 {
+				kPortUnchanged,
+				kPortRescan,
+				kPortLost
+			};
+			port_change			fPortChange[XHCI_MAX_PORTS];
 			bool				fIdleKeptRunning;
 				// transfers are refused and doorbells held back
 			bool				fIdleSuspendDisks;
