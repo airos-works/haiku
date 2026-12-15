@@ -79,6 +79,23 @@ with a driver or active resources is left alone. To disable this for
 comparison, set `intel_mei_d3 false` in
 `/boot/home/config/settings/kernel/drivers/suspend` before closing the lid.
 
+Repeated lid checks can give user processes time to run even when the
+network driver has put the radio to sleep. Check the wireless interface
+between each pair of suspend and resume messages.
+
+```sh
+grep -E 's2idle:|iaxwifi200|restarting the interface' /var/log/syslog
+```
+
+With the Intel wireless driver, a link loss when the interface goes down
+and reconnection after resume are expected. A forced interface restart
+or a new association between the suspend hook and the driver's resume
+means the radio woke early. The periodic checks in `net_server` use the
+device manager's suspend generation to leave the interface down through
+both sleep stages. The generation advances before the suspend hooks and
+again after the resume hooks. A changed generation starts a fresh wait
+for the link or DHCP lease, even if no check ran during the entire sleep.
+
 To measure drain, subtract the remaining energy at wake from the energy
 at entry and divide by the elapsed hours. Use watt-hours for energy to get
 watts. Record how much time the machine spent awake between the samples.
