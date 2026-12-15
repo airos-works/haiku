@@ -87,6 +87,9 @@ struct hda_controller {
 	uint32			num_codecs;
 
 	hda_stream*		streams[HDA_MAX_STREAMS];
+	mutex			stream_lock;
+	bool			idle_suspended;
+	uint32			paused_streams;
 	sem_id			buffer_ready_sem;
 	spinlock		interrupt_lock;
 	int32			lost_interrupts;
@@ -399,6 +402,7 @@ void get_settings_from_file();
 
 /* hda_controller.c: Basic controller support */
 status_t hda_hw_init(hda_controller* controller);
+status_t hda_power_hook(void* cookie, bool resume, int32 state);
 void hda_hw_stop(hda_controller* controller);
 void hda_hw_uninit(hda_controller* controller);
 status_t hda_send_verbs(hda_codec* codec, corb_t* verbs, uint32* responses,

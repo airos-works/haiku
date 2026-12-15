@@ -883,6 +883,7 @@ hda_stream_new(hda_audio_group* audioGroup, int type)
 status_t
 hda_stream_start(hda_controller* controller, hda_stream* stream)
 {
+	MutexLocker locker(controller->stream_lock);
 	dprintf("hda_stream_start() offset %" B_PRIx32 "\n", stream->offset);
 
 	stream->frames_count = 0;
@@ -894,17 +895,26 @@ hda_stream_start(hda_controller* controller, hda_stream* stream)
 	stream->Write8(HDAC_STREAM_STATUS, STATUS_BUFFER_COMPLETED
 		| STATUS_FIFO_ERROR | STATUS_DESCRIPTOR_ERROR);
 
-	controller->Write32(HDAC_INTR_CONTROL, controller->Read32(HDAC_INTR_CONTROL)
-		| (1 << (stream->offset / HDAC_STREAM_SIZE)));
-	stream->Write8(HDAC_STREAM_CONTROL0, stream->Read8(HDAC_STREAM_CONTROL0)
+	uint32 mask = 1U << (stream->offset / HDAC_STREAM_SIZE);
+	controller->Write32(HDAC_INTR_CONTROL,
+		controller->Read32(HDAC_INTR_CONTROL) | mask);
+	uint8 control = stream->Read8(HDAC_STREAM_CONTROL0)
 		| CONTROL0_BUFFER_COMPLETED_INTR | CONTROL0_FIFO_ERROR_INTR
-		| CONTROL0_DESCRIPTOR_ERROR_INTR | CONTROL0_RUN);
+		| CONTROL0_DESCRIPTOR_ERROR_INTR;
+	bool run = !controller->idle_suspended;
+	if (run)
+		control |= CONTROL0_RUN;
+	else
+		control &= ~CONTROL0_RUN;
+	stream->Write8(HDAC_STREAM_CONTROL0, control);
 
-	if (!wait_for_bits<8>(stream, HDAC_STREAM_CONTROL0, CONTROL0_RUN, true)) {
+	if (!wait_for_bits<8>(stream, HDAC_STREAM_CONTROL0, CONTROL0_RUN, run)) {
 		dprintf("hda: unable to start stream\n");
 		return B_BUSY;
 	}
 
+	if (!run)
+		controller->paused_streams |= mask;
 	stream->running = true;
 	return B_OK;
 }
@@ -916,12 +926,15 @@ hda_stream_start(hda_controller* controller, hda_stream* stream)
 status_t
 hda_stream_stop(hda_controller* controller, hda_stream* stream)
 {
+	MutexLocker locker(controller->stream_lock);
 	dprintf("hda_stream_stop()\n");
 	stream->Write8(HDAC_STREAM_CONTROL0, stream->Read8(HDAC_STREAM_CONTROL0)
 		& ~(CONTROL0_BUFFER_COMPLETED_INTR | CONTROL0_FIFO_ERROR_INTR
 			| CONTROL0_DESCRIPTOR_ERROR_INTR | CONTROL0_RUN));
-	controller->Write32(HDAC_INTR_CONTROL, controller->Read32(HDAC_INTR_CONTROL)
-		& ~(1 << (stream->offset / HDAC_STREAM_SIZE)));
+	uint32 mask = 1U << (stream->offset / HDAC_STREAM_SIZE);
+	controller->paused_streams &= ~mask;
+	controller->Write32(HDAC_INTR_CONTROL,
+		controller->Read32(HDAC_INTR_CONTROL) & ~mask);
 
 	if (!wait_for_bits<8>(stream, HDAC_STREAM_CONTROL0, CONTROL0_RUN, false)) {
 		dprintf("hda: unable to stop stream\n");
@@ -1559,8 +1572,12 @@ hda_hw_init(hda_controller* controller)
 		goto corb_rirb_failed;
 	}
 
-	if (controller->active_codec != NULL)
+	if (controller->active_codec != NULL) {
+		mutex_init(&controller->stream_lock, "hda streams");
+		controller->idle_suspended = false;
+		controller->paused_streams = 0;
 		return B_OK;
+	}
 
 	dprintf("hda: no active codec\n");
 	status = ENODEV;
@@ -1590,6 +1607,56 @@ error:
 	dprintf("hda: ERROR: %s(%" B_PRIx32 ")\n", strerror(status), status);
 
 	return status;
+}
+
+
+/*!	Even a silent stream fetches buffers, preventing deep package idle.
+	Pausing just the DMA engines preserves the link position, the media
+	server's frame counts and any outstanding buffer_exchange() request.
+	A close can unregister the hook before resume. Hold the stream lock
+	only while updating the engines. Intervening starts and stops update
+	the mask of engines to start on resume.
+*/
+status_t
+hda_power_hook(void* cookie, bool resume, int32 state)
+{
+	hda_controller* controller = (hda_controller*)cookie;
+	MutexLocker locker(controller->stream_lock);
+	if (!resume) {
+		if (state != 0 || controller->idle_suspended)
+			return B_OK;
+		controller->idle_suspended = true;
+		controller->paused_streams = 0;
+	} else if (!controller->idle_suspended)
+		return B_OK;
+
+	status_t result = B_OK;
+	for (uint32 i = 0; i < HDA_MAX_STREAMS; i++) {
+		hda_stream* stream = controller->streams[i];
+		if (stream == NULL || !stream->running)
+			continue;
+		uint8 control = stream->Read8(HDAC_STREAM_CONTROL0);
+		if (!resume) {
+			if ((control & CONTROL0_RUN) == 0)
+				continue;
+			controller->paused_streams |= 1U << i;
+			control &= ~CONTROL0_RUN;
+		} else {
+			if ((controller->paused_streams & (1U << i)) == 0)
+				continue;
+			control |= CONTROL0_RUN;
+		}
+		stream->Write8(HDAC_STREAM_CONTROL0, control);
+		if (!wait_for_bits<8>(stream, HDAC_STREAM_CONTROL0, CONTROL0_RUN, resume))
+			result = B_BUSY;
+	}
+	if (resume) {
+		controller->idle_suspended = false;
+		controller->paused_streams = 0;
+	} else
+		dprintf("hda: paused DMA streams %#" B_PRIx32 "\n",
+			controller->paused_streams);
+	return result;
 }
 
 
@@ -1668,4 +1735,5 @@ hda_hw_uninit(hda_controller* controller)
 	controller->active_codec = NULL;
 
 	mutex_destroy(&controller->verb_lock);
+	mutex_destroy(&controller->stream_lock);
 }

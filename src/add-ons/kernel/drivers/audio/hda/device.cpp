@@ -10,6 +10,7 @@
 #include "driver.h"
 
 #include <kernel.h>
+#include <kdevice_manager.h>
 
 
 /*!	A second opener while the device is in use (by the media add-on), that
@@ -57,6 +58,16 @@ hda_open(const char* name, uint32 flags, void** cookie)
 	status_t status = hda_hw_init(controller);
 	if (status != B_OK)
 		return status;
+
+	if (controller->pci_info.vendor_id == 0x8086
+		&& controller->pci_info.device_id == 0xa0c8) {
+		status = device_manager_add_power_hook_etc(hda_power_hook, controller,
+			"hda", DEVICE_MANAGER_POWER_HOOK_DEEP_SLEEP);
+		if (status != B_OK) {
+			hda_hw_uninit(controller);
+			return status;
+		}
+	}
 
 	atomic_add(&controller->opened, 1);
 
@@ -126,6 +137,7 @@ hda_close(void* cookie)
 		return B_OK;
 
 	hda_controller* controller = (hda_controller*)cookie;
+	device_manager_remove_power_hook(hda_power_hook, controller);
 	hda_hw_stop(controller);
 	atomic_add(&controller->opened, -1);
 
