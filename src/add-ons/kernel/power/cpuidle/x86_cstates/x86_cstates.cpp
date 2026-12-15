@@ -188,6 +188,7 @@ init_cstates()
 
 	char cStates[64];
 	unsigned int offset = 0;
+	sCStateCount = 0;
 	for (int32 i = 1; i < CPUIDLE_CSTATE_MAX; i++) {
 		int32 subStates = (mwaitSubStates >> (i * 4)) & 0xf;
 		// no sub-states means the state is not available

@@ -307,10 +307,9 @@ PowerPolicy::_LidClosed(lid_action action, bool clamshell)
 	}
 
 	BScreen screen;
-	if (action != kLidSleep) {
-		screen.SetDPMS(B_DPMS_OFF);
+	screen.SetDPMS(B_DPMS_OFF);
+	if (action != kLidSleep)
 		return;
-	}
 
 	// Wired network interfaces sleep down: their drivers can power the
 	// PHY off then (no link, no wake-on-LAN, no link lights), and the
@@ -330,12 +329,11 @@ PowerPolicy::_LidClosed(lid_action action, bool clamshell)
 	}
 
 	// A power button press wakes the machine, too: sleep again until the
-	// lid is opened, or until it is on an external display.
+	// lid is opened, or until it is on an external display. Before going
+	// back to sleep (also at the change of stage), turn the display off
+	// again in case a device or the screen blanker woke it.
 	bool deep = false;
-	while (true) {
-		// A device or the screen blanker can bring the display back during
-		// a wake with the lid still closed, including the change of stage.
-		screen.SetDPMS(B_DPMS_OFF);
+	for (;; screen.SetDPMS(B_DPMS_OFF)) {
 		bigtime_t timeout = 0;
 		if (!deep && deepAt != 0)
 			timeout = std::max(deepAt - real_time_clock_usecs(),
