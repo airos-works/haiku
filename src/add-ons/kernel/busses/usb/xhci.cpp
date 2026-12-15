@@ -443,6 +443,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fIdleWakeStatus(0),
 		fIdleWakePort(0),
 		fIdleD3Allowed(false),
+		fDeepIdleD3(false),
 		fIdlePoweredDown(false),
 		fCmdCompSem(-1),
 		fStopThreads(false),
@@ -732,11 +733,17 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 	if (fPCIInfo != NULL) {
 		snprintf(location, sizeof(location), "%02x:%02x.%x", fPCIInfo->bus,
 			fPCIInfo->device, fPCIInfo->function);
+		// Tiger Lake-LP requires the xHC in D3 for platform idle. Leave
+		// the usual port and wake-source checks in _SuspendToIdle() in
+		// charge of whether the controller is actually safe to suspend.
+		fDeepIdleD3 = fPCIInfo->vendor_id == 0x8086
+			&& (fPCIInfo->device_id == 0xa0ed || fPCIInfo->device_id == 0x9a13);
 	}
 	for (int32 i = 0; parsed != NULL && i < parsed->parameter_count; i++) {
 		const driver_parameter& parameter = parsed->parameters[i];
 		if (strcmp(parameter.name, "idle_d3") != 0)
 			continue;
+		fDeepIdleD3 = false;
 		for (int32 j = 0; j < parameter.value_count; j++) {
 			if (strcmp(parameter.values[j], "true") == 0
 				|| strcmp(parameter.values[j], location) == 0) {
@@ -1949,7 +1956,7 @@ XHCI::_PowerDown()
 {
 	if (fPci == NULL || fPci->suspend_device == NULL)
 		return B_NOT_SUPPORTED;
-	if (!fIdleD3Allowed)
+	if (!fIdleD3Allowed && (!fDeepIdleD3 || device_manager_light_sleep()))
 		return B_NOT_ALLOWED;
 
 	if ((ReadOpReg(XHCI_CRCR_LO) & CRCR_CRR) != 0)

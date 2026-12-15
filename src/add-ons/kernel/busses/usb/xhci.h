@@ -446,8 +446,9 @@ private:
 			uint8				fIdleWakePort;
 			bool				fPortIdleSuspended[XHCI_MAX_PORTS];
 			bool				fIdleD3Allowed;
-				// not yet by default: "idle_d3 true" in the xhci driver
-				// settings
+				// explicitly selected by "idle_d3" in the xhci settings
+			bool				fDeepIdleD3;
+				// platform default, only for deep suspend to idle
 			bool				fIdlePoweredDown;
 				// in D3hot, with its state saved (XHCI 1.2 § 4.23.2)
 			uint32				fIdlePortStatus[XHCI_MAX_PORTS];
