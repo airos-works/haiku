@@ -719,9 +719,14 @@ CommitTransactionHandler::_PrepareFirstBootPackages()
 	int32 failedCount = 0;
 	for (int32 i = 0; i < count; i++) {
 		Package* package = fPackagesToActivate.ItemAt(i);
+		// Post-install scripts must run even for packages that need no
+		// preparation. Avoid logging and preparing every library on first boot.
 		fAddedPackages.insert(package);
-		INFORM("Doing first boot processing #%d for package %s.\n",
-			(int) i, package->FileName().String());
+		const BPackageInfo& info = package->Info();
+		if (info.Groups().IsEmpty() && info.Users().IsEmpty()
+			&& info.GlobalWritableFileInfos().IsEmpty())
+			continue;
+
 		// Beacon: one broken package must not stop first boot processing of
 		// all packages after it (their users, groups, settings and writable
 		// files, and their post-install scripts). Log it and go on.
