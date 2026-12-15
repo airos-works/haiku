@@ -5,6 +5,9 @@ make it shorter. Measured on the X399 workstation (Threadripper 1950X, NVMe,
 UEFI, three AHCI controllers without a single SATA drive, a 16550 UART on
 the board's COM header with nothing attached), October 2026.
 
+See [Measuring desktop readiness](BOOT-MEASUREMENTS.md) for the cross-platform
+probe, the QEMU comparison procedure and results for x86_64, ARM64 and Pi 4.
+
 ## Where the time went
 
 From the power button to a usable desktop, before the changes:
