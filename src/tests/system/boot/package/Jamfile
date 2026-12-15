@@ -1,0 +1,15 @@
+SubDir HAIKU_TOP src tests system boot package ;
+
+UsePrivateHeaders shared support ;
+SubDirC++Flags -D_BOOT_MODE ;
+
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src kits package hpkg ] ;
+
+SimpleTest boot_package_reader_test :
+	boot_package_reader_test.cpp
+	DataReader.cpp
+	ErrorOutput.cpp
+	PackageFileHeapAccessorBase.cpp
+	PackageFileHeapReader.cpp
+	: be
+;

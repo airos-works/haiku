@@ -89,8 +89,7 @@ public:
 			// normally used after cloning a PackageFileHeapReader only
 			void				SetErrorOutput(BErrorOutput* errorOutput)
 									{ fErrorOutput = errorOutput; }
-			void				SetFile(BPositionIO* file)
-									{ fFile = file; }
+			void				SetFile(BPositionIO* file);
 
 	// BAbstractBufferedDataReader
 	virtual	status_t			ReadDataToOutput(off_t offset,
@@ -127,6 +126,10 @@ protected:
 			uint64				fCompressedHeapSize;
 			uint64				fUncompressedHeapSize;
 			DecompressionAlgorithmOwner* fDecompressionAlgorithm;
+#ifdef _BOOT_MODE
+			uint16*				fCachedChunk;
+			uint64				fCachedChunkIndex;
+#endif
 };
 
 
