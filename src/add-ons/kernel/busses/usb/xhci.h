@@ -304,7 +304,7 @@ private:
 			void				QueueCommand(xhci_trb *trb);
 			void				HandleCmdComplete(xhci_trb *trb);
 			void				HandleTransferComplete(xhci_trb *trb);
-			status_t			DoCommand(xhci_trb *trb);
+			status_t			DoCommand(xhci_trb* trb, bool poll = false);
 
 			// Doorbell
 			void				Ring(uint8 slot, uint8 endpoint);
@@ -326,7 +326,7 @@ private:
 			bool				_IsDisabledSuperSpeedPort(uint8 index) const;
 
 			// Commands
-			status_t			Noop();
+			status_t			Noop(bool poll = false);
 			status_t			EnableSlot(uint8 *slot);
 			status_t			DisableSlot(uint8 slot);
 			status_t			SetAddress(uint64 inputContext, bool bsr,

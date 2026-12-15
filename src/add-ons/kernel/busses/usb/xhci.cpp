@@ -2035,7 +2035,7 @@ XHCI::_PowerUp()
 	if (WaitOpBits(XHCI_STS, STS_CNR, 0) != B_OK)
 		return B_ERROR;
 
-	WriteOpReg(XHCI_CMD, fSavedRegisters.command & ~CMD_RUN);
+	WriteOpReg(XHCI_CMD, fSavedRegisters.command & ~(CMD_RUN | CMD_INTE));
 	WriteOpReg(XHCI_DNCTRL, fSavedRegisters.dnctrl);
 	WriteOpReg(XHCI_DCBAAP_LO, fSavedRegisters.dcbaap_lo);
 	WriteOpReg(XHCI_DCBAAP_HI, fSavedRegisters.dcbaap_hi);
@@ -2063,6 +2063,17 @@ XHCI::_PowerUp()
 			"\n", controllerStatus);
 		return B_ERROR;
 	}
+
+	// A controller can claim success yet lose the event ring producer
+	// position. In that case acknowledging the interrupt repeatedly
+	// retriggers it without a single event at the consumer. Prove that
+	// a command completes before enabling interrupts or restarting USB.
+	WriteOpReg(XHCI_CMD, (fSavedRegisters.command & ~CMD_INTE) | CMD_RUN);
+	if (WaitOpBits(XHCI_STS, STS_HCH, 0) != B_OK || Noop(true) != B_OK) {
+		TRACE_ERROR("no command completion after restoring the rings\n");
+		return B_ERROR;
+	}
+	WriteOpReg(XHCI_CMD, fSavedRegisters.command | CMD_RUN);
 	return B_OK;
 }
 
@@ -5097,13 +5108,13 @@ XHCI::DumpRing(xhci_trb* trbs, uint32 size)
 
 
 status_t
-XHCI::DoCommand(xhci_trb* trb)
+XHCI::DoCommand(xhci_trb* trb, bool poll)
 {
 	if (!Lock()) {
 		TRACE("Unable to get lock!\n");
 		return B_ERROR;
 	}
-	if (fIdleHalted) {
+	if (fIdleHalted && !poll) {
 		Unlock();
 		return B_DEV_NOT_READY;
 	}
@@ -5111,8 +5122,24 @@ XHCI::DoCommand(xhci_trb* trb)
 	QueueCommand(trb);
 	Ring(0, 0);
 
-	// Begin with a 50ms timeout.
-	if (acquire_sem_etc(fCmdCompSem, 1, B_RELATIVE_TIMEOUT, 50 * 1000) != B_OK) {
+	if (poll) {
+		// The post-restore No-Op is the only command allowed before
+		// interrupts and normal command submission resume.
+		bigtime_t end = system_time() + 100000;
+		for (;;) {
+			ProcessEvents();
+			if (acquire_sem_etc(fCmdCompSem, 1, B_RELATIVE_TIMEOUT, 1000)
+					== B_OK) {
+				break;
+			}
+			if (system_time() >= end) {
+				fCmdAddr = 0;
+				Unlock();
+				return B_TIMED_OUT;
+			}
+		}
+	} else if (acquire_sem_etc(fCmdCompSem, 1, B_RELATIVE_TIMEOUT,
+			50 * 1000) != B_OK) {
 		// We've hit the timeout. In some error cases, interrupts are not
 		// generated; so here we force the event ring to be polled once.
 		release_sem(fEventSem);
@@ -5152,7 +5179,7 @@ XHCI::DoCommand(xhci_trb* trb)
 
 
 status_t
-XHCI::Noop()
+XHCI::Noop(bool poll)
 {
 	TRACE("Issue No-Op\n");
 	xhci_trb trb;
@@ -5160,7 +5187,7 @@ XHCI::Noop()
 	trb.status = 0;
 	trb.flags = TRB_3_TYPE(TRB_TYPE_CMD_NOOP);
 
-	return DoCommand(&trb);
+	return DoCommand(&trb, poll);
 }
 
 
