@@ -118,11 +118,11 @@ private:
 */
 struct Package::LoaderContentHandler : BPackageContentHandler {
 	LoaderContentHandler(Package* package, const PackageSettings& settings,
-		bool leaveOutDirectories)
+		bool leaveOutDirectories, bool rebuilding)
 		:
 		fPackage(package),
 		fSettings(settings),
-		fSettingsItem(NULL),
+		fSettingsItem(rebuilding ? settings.PackageItemFor(package->Name()) : NULL),
 		fLastSettingsEntry(NULL),
 		fLastSettingsEntryEntry(NULL),
 		fFillDirectories(NULL),
@@ -133,6 +133,9 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 		fFrameCount(0),
 		fFrameCapacity(0),
 		fLeaveOutDirectories(leaveOutDirectories),
+		fRebuilding(rebuilding),
+		fDeferredDepth(-1),
+		fNeedRebuild(false),
 		fLeftOut(NULL),
 		fLeftOutCount(0),
 		fLeftOutCapacity(0),
@@ -156,6 +159,9 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 		fFrameCount(0),
 		fFrameCapacity(0),
 		fLeaveOutDirectories(false),
+		fRebuilding(false),
+		fDeferredDepth(-1),
+		fNeedRebuild(false),
 		fLeftOut(NULL),
 		fLeftOutCount(0),
 		fLeftOutCapacity(0),
@@ -173,6 +179,11 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 	status_t Init()
 	{
 		return B_OK;
+	}
+
+	bool NeedsRebuild() const
+	{
+		return fNeedRebuild;
 	}
 
 	int32 CountFilledDirectories() const
@@ -208,8 +219,20 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 		// followed on the way to them.
 		bool following = fFillDirectories != NULL && fFillEntry == NULL;
 
+		// Once a directory is big enough for a stub, we still need the
+		// names of its immediate children. For deeper entries just count
+		// the nodes, checking settings, types and indexed attributes as usual.
+		int32 depth = fFrameCount - 1;
+		if (fLeaveOutDirectories && !fRebuilding && fDeferredDepth < 0
+			&& depth >= kMinStubDepth + 2 && _CanLeaveOut(fFrames[depth - 2])) {
+			fDeferredDepth = depth - 2;
+		}
+		bool counting = _CountOnly();
 		PackageDirectory* parentDir = NULL;
-		if (entry->Parent() != NULL && !following) {
+		if (counting) {
+			if (!fFrames[depth - 1].isDirectory)
+				RETURN_ERROR(B_BAD_DATA);
+		} else if (entry->Parent() != NULL && !following) {
 			parentDir = dynamic_cast<PackageDirectory*>(
 				(PackageNode*)entry->Parent()->UserToken());
 			if (parentDir == NULL)
@@ -234,6 +257,14 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 
 		// get the file mode -- filter out write permissions
 		mode_t mode = entry->Mode() & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH);
+
+		if (counting) {
+			if (!S_ISREG(mode) && !S_ISLNK(mode) && !S_ISDIR(mode))
+				RETURN_ERROR(B_BAD_DATA);
+			fFrames[depth].included = true;
+			fFrames[depth].isDirectory = S_ISDIR(mode);
+			return B_OK;
+		}
 
 		// create the package node
 		PackageNode* node;
@@ -283,8 +314,9 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 
 		if (fFillDirectories == NULL) {
 			Frame& frame = fFrames[fFrameCount - 1];
-			frame.created = true;
+			frame.included = true;
 			frame.directory = dynamic_cast<PackageDirectory*>(node);
+			frame.isDirectory = frame.directory != NULL;
 		}
 
 		return B_OK;
@@ -302,6 +334,13 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 		// A directory to fill has its own attributes already.
 		if (fFillDirectories != NULL
 			&& (fFillEntry == NULL || entry == fFillEntry)) {
+			return B_OK;
+		}
+
+		if (_CountOnly()) {
+			StringKey name(attribute->Name());
+			if (fPackage->Volume()->FindIndex(name) != NULL)
+				fFrames[fFrameCount - 1].hasIndexedAttribute = true;
 			return B_OK;
 		}
 
@@ -350,8 +389,8 @@ struct Package::LoaderContentHandler : BPackageContentHandler {
 	virtual status_t HandlePackageAttribute(
 		const BPackageInfoAttributeValue& value)
 	{
-		// The package attributes are there already when filling directories.
-		if (fFillDirectories != NULL)
+		// The package attributes are there already when rereading the tree.
+		if (fFillDirectories != NULL || fRebuilding)
 			return B_OK;
 
 		switch (value.attributeID) {
@@ -498,9 +537,11 @@ private:
 		PackageDirectory*	directory;
 			// the entry's node, if it is a directory
 		uint32				nodeCount;
-			// the nodes created below the entry so far
-		bool				created;
-			// a node was created for the entry
+			// the nodes below the entry so far, including deferred nodes
+		bool				included;
+			// the entry wasn't blocked by package settings
+		bool				isDirectory;
+			// also known for entries for which we didn't make a node
 		bool				hasIndexedAttribute;
 			// the entry or one below it has an attribute the volume indexes
 		int32				firstLeftOut;
@@ -523,10 +564,24 @@ private:
 		Frame& frame = fFrames[fFrameCount++];
 		frame.directory = NULL;
 		frame.nodeCount = 0;
-		frame.created = false;
+		frame.included = false;
+		frame.isDirectory = false;
 		frame.hasIndexedAttribute = false;
 		frame.firstLeftOut = fLeftOutCount;
 		return B_OK;
+	}
+
+	bool _CountOnly() const
+	{
+		return fDeferredDepth >= 0 && fFrameCount - 1 >= fDeferredDepth + 2;
+	}
+
+	bool _CanLeaveOut(const Frame& frame) const
+	{
+		return frame.directory != NULL && !frame.hasIndexedAttribute
+			&& frame.nodeCount >= kMinStubNodeCount
+			&& (fPackage->Flags() & BPackageKit::B_PACKAGE_FLAG_SYSTEM_PACKAGE)
+				== 0;
 	}
 
 	void _PopFrame()
@@ -535,20 +590,20 @@ private:
 			return;
 
 		Frame frame = fFrames[--fFrameCount];
-		if (!frame.created || fFrameCount == 0) {
+		if (!frame.included || fFrameCount == 0) {
 			// nothing to count, or nobody to count it for
 			return;
 		}
 
-		// (fFrameCount is the depth of the entry now.) The system package is
-		// in use from the first moment on.
-		if (fLeaveOutDirectories && fFrameCount >= kMinStubDepth
-			&& frame.directory != NULL
-			&& !frame.hasIndexedAttribute
-			&& frame.nodeCount >= kMinStubNodeCount
-			&& (fPackage->Flags() & BPackageKit::B_PACKAGE_FLAG_SYSTEM_PACKAGE)
-				== 0) {
-			_LeaveOut(frame);
+		// fFrameCount is the depth of the entry now. A deferred directory
+		// will be read back as a whole, so don't make stubs within it.
+		bool leftOut = fLeaveOutDirectories && fFrameCount >= kMinStubDepth
+			&& (fDeferredDepth < 0 || fDeferredDepth == fFrameCount)
+			&& _CanLeaveOut(frame) && _LeaveOut(frame);
+		if (fDeferredDepth == fFrameCount) {
+			if (!leftOut)
+				fNeedRebuild = true;
+			fDeferredDepth = -1;
 		}
 
 		Frame& parent = fFrames[fFrameCount - 1];
@@ -565,7 +620,7 @@ private:
 		Running out of memory is not a reason to fail: the directory just
 		stays loaded then.
 	*/
-	void _LeaveOut(const Frame& frame)
+	bool _LeaveOut(const Frame& frame)
 	{
 		size_t namesSize = 0;
 		uint32 childCount = 0;
@@ -577,7 +632,7 @@ private:
 
 		char* names = (char*)malloc(namesSize > 0 ? namesSize : 1);
 		if (names == NULL)
-			return;
+			return false;
 
 		char* name = names;
 		for (PackageNode* child = frame.directory->FirstChild();
@@ -595,7 +650,7 @@ private:
 				capacity * sizeof(DirectoryInfo));
 			if (directories == NULL) {
 				free(names);
-				return;
+				return false;
 			}
 			fLeftOut = directories;
 			fLeftOutCapacity = capacity;
@@ -609,6 +664,7 @@ private:
 		info.childNames = names;
 		info.childCount = childCount;
 		frame.directory->RemoveAllChildren();
+		return true;
 	}
 
 	/*!	Sets the user token of an entry that is on the way to one of the
@@ -656,6 +712,9 @@ private:
 	int32						fFrameCount;
 	int32						fFrameCapacity;
 	bool						fLeaveOutDirectories;
+	bool						fRebuilding;
+	int32						fDeferredDepth;
+	bool						fNeedRebuild;
 	DirectoryInfo*				fLeftOut;
 	int32						fLeftOutCount;
 	int32						fLeftOutCapacity;
@@ -1201,14 +1260,15 @@ Package::_Load(const PackageSettings& settings, bool leaveOutDirectories)
 	// initialize package reader
 	LoaderErrorOutput errorOutput(this);
 
-	// try current package file format version
-	{
+	// Only the first pass can defer node creation.
+	for (int32 pass = 0; pass < 2; pass++) {
 		CachingPackageReader packageReader(&errorOutput);
 		status_t error = packageReader.Init(fd, false,
 			BHPKG::B_HPKG_READER_DONT_PRINT_VERSION_MISMATCH_MESSAGE);
 		if (error == B_OK) {
 			// parse content
-			LoaderContentHandler handler(this, settings, leaveOutDirectories);
+			LoaderContentHandler handler(this, settings, leaveOutDirectories,
+				pass != 0);
 			error = handler.Init();
 			if (error != B_OK)
 				RETURN_ERROR(error);
@@ -1216,6 +1276,14 @@ Package::_Load(const PackageSettings& settings, bool leaveOutDirectories)
 			error = packageReader.ParseContent(&handler);
 			if (error != B_OK)
 				RETURN_ERROR(error);
+
+			if (handler.NeedsRebuild()) {
+				// A late indexed attribute or a failed stub allocation
+				// means we need all the nodes. Nothing is published yet.
+				while (PackageNode* node = fNodes.RemoveHead())
+					node->ReleaseReference();
+				continue;
+			}
 
 			handler.DetachLeftOutDirectories(fUnloadedDirectories,
 				fUnloadedDirectoryCount);
@@ -1227,6 +1295,7 @@ Package::_Load(const PackageSettings& settings, bool leaveOutDirectories)
 
 		if (error != B_MISMATCHED_VALUES)
 			RETURN_ERROR(error);
+		break;
 	}
 
 	// we don't support this package file format
