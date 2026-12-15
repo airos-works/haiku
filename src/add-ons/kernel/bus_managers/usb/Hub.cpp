@@ -15,6 +15,8 @@
 
 #include <algorithm>
 
+#include <StackOrHeapArray.h>
+
 
 // Resets of a port in a row: a device that still fails after that is broken.
 static const uint8 kMaxPlatformResets = 3;
@@ -33,6 +35,8 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 		fInterruptPipe(NULL),
 		fPortCount(0),
 		fPowerOnToPowerGood(0),
+		fDebounceInitialPorts(depth == 0 && speed >= USB_SPEED_SUPERSPEED),
+		fPowerOnTime(0),
 		fUnansweredExplores(0),
 		fEnumeratingPort(0)
 {
@@ -154,10 +158,28 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 	if (object != NULL)
 		object->ReleaseReference();
 
-	// Wait some time before powering up the ports
-	if (depth > 0)
-		snooze(USB_DELAY_HUB_POWER_UP);
+	// The parent enumerates the other devices before exploring this hub.
+	// Let that work run during the power-up delay. Root hubs still power
+	// their ports immediately.
+	if (depth == 0)
+		_PowerOnPorts();
+	else
+		fPowerOnTime = system_time() + USB_DELAY_HUB_POWER_UP;
 
+	fInitOK = true;
+	TRACE("initialised ok\n");
+}
+
+
+Hub::~Hub()
+{
+	delete fInterruptPipe;
+}
+
+
+void
+Hub::_PowerOnPorts()
+{
 	// Enable port power on all ports
 	for (int32 i = 0; i < fPortCount; i++) {
 		status_t status = DefaultPipe()->SendRequest(USB_REQTYPE_CLASS | USB_REQTYPE_OTHER_OUT,
@@ -169,15 +191,6 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 
 	// Wait for power to stabilize
 	snooze(fPowerOnToPowerGood * 2000);
-
-	fInitOK = true;
-	TRACE("initialised ok\n");
-}
-
-
-Hub::~Hub()
-{
-	delete fInterruptPipe;
 }
 
 
@@ -359,6 +372,12 @@ Hub::DisablePort(uint8 index)
 void
 Hub::Explore(change_item **changeList)
 {
+	if (fPowerOnTime != 0) {
+		snooze_until(fPowerOnTime, B_SYSTEM_TIMEBASE);
+		_PowerOnPorts();
+		fPowerOnTime = 0;
+	}
+
 	// A hub that answers no port status request (its link lost, say a
 	// SuperSpeed hub whose lanes went to DisplayPort) is asked only every
 	// 16th round after 8 rounds without an answer, not flooding its bus.
@@ -367,6 +386,12 @@ Hub::Explore(change_item **changeList)
 		&& (++fUnansweredExplores - kQuietAfter) % 16 != 0) {
 		return;
 	}
+	BStackOrHeapArray<bool, 32> stable(fDebounceInitialPorts ? fPortCount : 0);
+	bool initial = fDebounceInitialPorts && stable.IsValid();
+	fDebounceInitialPorts = false;
+	if (initial)
+		_DebounceInitialPorts(stable);
+
 	bool answered = false;
 	for (int32 i = 0; i < fPortCount; i++) {
 		status_t result = UpdatePortStatus(i);
@@ -403,10 +428,15 @@ Hub::Explore(change_item **changeList)
 		if ((fPortStatus[i].change & PORT_STATUS_CONNECTION)
 				|| ((fPortStatus[i].status & PORT_STATUS_CONNECTION)
 					&& fChildren[i] == NULL)) {
-			// clear status change
-			DefaultPipe()->SendRequest(USB_REQTYPE_CLASS | USB_REQTYPE_OTHER_OUT,
-				USB_REQUEST_CLEAR_FEATURE, C_PORT_CONNECTION, i + 1,
-				0, NULL, 0, NULL);
+			// Check the port again immediately before using its samples.
+			// Leave any change after this read latched for the next scan.
+			bool debounced = initial && stable[i]
+				&& (fPortStatus[i].change & PORT_STATUS_CONNECTION) == 0;
+			if (!debounced) {
+				DefaultPipe()->SendRequest(USB_REQTYPE_CLASS | USB_REQTYPE_OTHER_OUT,
+					USB_REQUEST_CLEAR_FEATURE, C_PORT_CONNECTION, i + 1,
+					0, NULL, 0, NULL);
+			}
 
 			if ((fPortStatus[i].status & PORT_STATUS_CONNECTION) != 0
 				&& fChildren[i] == NULL && fEnumerationFailures[i] > 0
@@ -426,7 +456,8 @@ Hub::Explore(change_item **changeList)
 				int32 retry = 2;
 				while (retry--) {
 					// wait for stable device power
-					result = _DebouncePort(i);
+					result = debounced ? B_OK : _DebouncePort(i);
+					debounced = false;
 					if (result != B_OK) {
 						TRACE_ERROR("debouncing port %" B_PRId32
 							" failed: %s\n", i, strerror(result));
@@ -536,8 +567,8 @@ Hub::Explore(change_item **changeList)
 				}
 			} else {
 				// Device removed...
-				TRACE_ALWAYS("port %" B_PRId32 ": device removed\n", i);
 				if (fChildren[i] != NULL) {
+					TRACE_ALWAYS("port %" B_PRId32 ": device removed\n", i);
 					TRACE("removing device %p\n", fChildren[i]);
 					fChildren[i]->Changed(changeList, false);
 					fChildren[i] = NULL;
@@ -821,6 +852,47 @@ Hub::_TraceEnumeration(uint8 index, const char* format, ...)
 	vsnprintf(buffer, sizeof(buffer), format, args);
 	va_end(args);
 	TRACE_ALWAYS("%s", buffer);
+}
+
+
+// At the first xHCI root hub scan several ports may already be occupied.
+// Sample them over the same interval. Only the wait for stable power is
+// shared: port resets and device addressing must still be serialized.
+void
+Hub::_DebounceInitialPorts(bool *stable)
+{
+	int32 pending = 0;
+	for (int32 i = 0; i < fPortCount; i++) {
+		stable[i] = false;
+		if (UpdatePortStatus(i) != B_OK
+			|| (fPortStatus[i].status & PORT_STATUS_CONNECTION) == 0) {
+			continue;
+		}
+		if ((fPortStatus[i].change & PORT_STATUS_CONNECTION) != 0
+			&& DefaultPipe()->SendRequest(USB_REQTYPE_CLASS | USB_REQTYPE_OTHER_OUT,
+				USB_REQUEST_CLEAR_FEATURE, C_PORT_CONNECTION, i + 1, 0, NULL,
+				0, NULL) != B_OK) {
+			continue;
+		}
+		stable[i] = true;
+		pending++;
+	}
+
+	for (uint32 time = 0; time < USB_DEBOUNCE_STABLE_TIME && pending > 0;
+			time += USB_DEBOUNCE_CHECK_INTERVAL) {
+		snooze(USB_DEBOUNCE_CHECK_INTERVAL);
+		for (int32 i = 0; i < fPortCount; i++) {
+			if (!stable[i])
+				continue;
+			// Any uncertainty falls back to the regular per-port debounce.
+			if (UpdatePortStatus(i) != B_OK
+				|| (fPortStatus[i].status & PORT_STATUS_CONNECTION) == 0
+				|| (fPortStatus[i].change & PORT_STATUS_CONNECTION) != 0) {
+				stable[i] = false;
+				pending--;
+			}
+		}
+	}
 }
 
 

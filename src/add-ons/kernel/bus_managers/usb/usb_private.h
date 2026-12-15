@@ -701,6 +701,8 @@ virtual	status_t						BuildDeviceName(char *string,
 											Device *device);
 
 private:
+		void							_PowerOnPorts();
+		void							_DebounceInitialPorts(bool *stable);
 		status_t						_DebouncePort(uint8 index);
 		void							_EnumerationFailed(uint8 index);
 		void							_TraceEnumeration(uint8 index,
@@ -711,6 +713,8 @@ private:
 		InterruptPipe *					fInterruptPipe;
 		uint8							fPortCount;
 		uint8							fPowerOnToPowerGood;
+		bool							fDebounceInitialPorts;
+		bigtime_t						fPowerOnTime;
 
 		usb_port_status					fInterruptStatus[USB_MAX_PORT_COUNT];
 		usb_port_status					fPortStatus[USB_MAX_PORT_COUNT];
