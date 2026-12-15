@@ -309,7 +309,7 @@ Stream::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 
 	size_t length = *_length;
 
-	if (pos + (off_t)length > data.Size())
+	if (length > (uint64)(data.Size() - pos))
 		length = data.Size() - pos;
 
 	block_run run;
@@ -323,6 +323,23 @@ Stream::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 	uint32 blockSize = fVolume.BlockSize();
 	uint32 blockShift = fVolume.BlockShift();
 	uint8* block;
+
+#ifdef BFS_BOOT_UNALIGNED_READS
+	// Compressed package chunks rarely start or end on a BFS block boundary.
+	// BIOS and EFI already handle both partial sectors in their read buffer.
+	// Send a contiguous chunk in one request instead of making two extra
+	// firmware calls. Keep small lookups in the block cache.
+	off_t inRun = pos - offset;
+	off_t available = ((off_t)run.Length() << blockShift) - inRun;
+	if (length >= blockSize && available >= (off_t)length
+		&& (pos % blockSize != 0 || length % blockSize != 0)
+		&& read_pos(fVolume.Device(), fVolume.ToOffset(run) + inRun, buffer,
+			length) == (ssize_t)length) {
+		*_length = length;
+		return B_OK;
+	}
+	// Fall back to aligned reads if the device declined the request.
+#endif
 
 	// the first block_run we read could not be aligned to the block_size boundary
 	// (read partial block at the beginning)
@@ -387,13 +404,13 @@ Stream::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 			partial = true;
 		}
 
+		int32 bytes = run.Length() << blockShift;
 		if (read_pos(fVolume.Device(), fVolume.ToOffset(run), buffer + bytesRead,
-				run.Length() << fVolume.BlockShift()) < B_OK) {
+				bytes) != bytes) {
 			*_length = bytesRead;
 			return B_BAD_VALUE;
 		}
 
-		int32 bytes = run.Length() << blockShift;
 		length -= bytes;
 		bytesRead += bytes;
 		if (length == 0)

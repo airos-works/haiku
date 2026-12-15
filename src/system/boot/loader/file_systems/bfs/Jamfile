@@ -7,9 +7,15 @@ SubDirHdrs $(HAIKU_TOP) src add-ons kernel file_systems bfs ;
 
 SubDirC++Flags -fno-rtti ;
 
+local defines = $(DEFINES) ;
 local platform ;
 for platform in [ MultiBootSubDirSetup ] {
 	on $(platform) {
+		DEFINES = $(defines) ;
+		if $(TARGET_BOOT_PLATFORM) in bios_ia32 efi {
+			DEFINES += BFS_BOOT_UNALIGNED_READS ;
+		}
+
 		BootStaticLibrary [ MultiBootGristFiles boot_bfs ] :
 			bfs.cpp
 			Directory.cpp
