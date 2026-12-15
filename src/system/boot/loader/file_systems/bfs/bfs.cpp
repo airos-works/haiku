@@ -5,6 +5,7 @@
 
 
 #include <fcntl.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
 #include <stdio.h>
@@ -32,7 +33,8 @@ using std::nothrow;
 
 Volume::Volume(boot::Partition *partition)
 	:
-	fRootNode(NULL)
+	fRootNode(NULL),
+	fBlocks()
 {
 	fDevice = open_node(partition, O_RDONLY);
 	if (fDevice < B_OK) {
@@ -83,6 +85,8 @@ Volume::Volume(boot::Partition *partition)
 
 Volume::~Volume()
 {
+	for (size_t i = 0; i < B_COUNT_OF(fBlocks); i++)
+		free(fBlocks[i].data);
 	close(fDevice);
 }
 
@@ -94,6 +98,37 @@ Volume::InitCheck()
 		return B_ERROR;
 
 	return fRootNode != NULL ? B_OK : B_ERROR;
+}
+
+
+// Directory lookups and partial file reads often revisit the same few blocks.
+// The loader mounts BFS read-only. Keep a small cache local to this volume
+// and leave bulk file reads going directly to the caller's buffer.
+status_t
+Volume::ReadBlock(off_t block, uint8* buffer)
+{
+	if (block < 0 || block >= NumBlocks())
+		return B_BAD_VALUE;
+
+	const size_t size = BlockSize();
+	CachedBlock& entry = fBlocks[block % B_COUNT_OF(fBlocks)];
+	if (entry.data != NULL && entry.number == block) {
+		memcpy(buffer, entry.data, size);
+		return B_OK;
+	}
+
+	if (read_pos(fDevice, ToOffset(block), buffer, size) != (ssize_t)size)
+		return B_IO_ERROR;
+
+	// The boot heap is limited. Cache only normal BFS block sizes and
+	// allow reads to succeed even if there is no room for a copy.
+	if (entry.data == NULL && size <= 8192)
+		entry.data = (uint8*)malloc(size);
+	if (entry.data != NULL) {
+		memcpy(entry.data, buffer, size);
+		entry.number = block;
+	}
+	return B_OK;
 }
 
 

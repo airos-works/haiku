@@ -476,9 +476,12 @@ CachedNode::InternalSetTo(Transaction* transaction, off_t offset)
 				RETURN_ERROR(B_NO_MEMORY);
 		}
 
-		if (read_pos(volume->Device(), newBlockNumber << volume->BlockShift(),
-				fBlock, volume->BlockSize()) == (ssize_t)volume->BlockSize()) {
+		if (volume->ReadBlock(newBlockNumber, fBlock) == B_OK)
 			block = fBlock;
+		else {
+			// A failed read must not become a cache hit on the next try.
+			free(fBlock);
+			fBlock = NULL;
 		}
 
 		fWritable = false;

@@ -80,6 +80,8 @@ CachedBlock::Unset()
 inline uint8*
 CachedBlock::SetTo(off_t block)
 {
+	if (block < 0)
+		return NULL;
 	if (block == fBlockNumber)
 		return fBlock;
 	if (fBlock == NULL) {
@@ -88,11 +90,12 @@ CachedBlock::SetTo(off_t block)
 			return NULL;
 	}
 
-	fBlockNumber = block;
-	if (read_pos(fVolume.Device(), block << BlockShift(), fBlock, BlockSize())
-			< (ssize_t)BlockSize())
+	if (fVolume.ReadBlock(block, fBlock) != B_OK) {
+		Unset();
 		return NULL;
+	}
 
+	fBlockNumber = block;
 	return fBlock;
 }
 

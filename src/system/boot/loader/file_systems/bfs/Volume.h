@@ -33,6 +33,7 @@ class Volume {
 		const char			*Name() const { return fSuperBlock.name; }
 
 		int					Device() const { return fDevice; }
+		status_t			ReadBlock(off_t block, uint8* buffer);
 
 		off_t				NumBlocks() const { return fSuperBlock.NumBlocks(); }
 		off_t				UsedBlocks() const { return fSuperBlock.UsedBlocks(); }
@@ -59,6 +60,14 @@ class Volume {
 		disk_super_block	fSuperBlock;
 
 		BFS::Directory		*fRootNode;
+
+	private:
+		struct CachedBlock {
+			off_t	number;
+			uint8*	data;
+		};
+
+		CachedBlock			fBlocks[4];
 };
 
 }	// namespace BFS
