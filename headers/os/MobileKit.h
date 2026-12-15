@@ -6696,6 +6696,27 @@ TableRow::DrawItem(BView* owner, BRect frame, bool /*complete*/)
 
 // #pragma mark - CardGrid (version 3)
 
+namespace Detail {
+
+// The same small, shaded close button on a page card and its tab. Keep
+// the artwork inside the larger target used by touch and accessibility.
+inline void
+DrawTabClose(BView* view, BRect target, bool pressed)
+{
+	const Skin& skin = CurrentSkin();
+	float size = Metrics::GlyphSize();
+	BRect box(0, 0, size, size);
+	box.OffsetTo(floorf((target.left + target.right - size) / 2),
+		floorf((target.top + target.bottom - size) / 2));
+	BGradientLinear face(box.LeftTop(), box.LeftBottom());
+	face.AddColor(pressed ? skin.displayActive : skin.displaySecondary, 0);
+	face.AddColor(pressed ? skin.displayActive : skin.controlText, 255);
+	PaintGlyph(view, B_GLYPH_CLOSE, box, skin.controlText, &face);
+}
+
+} // namespace Detail
+
+
 // A grid of cards, each a picture of a page under a strip with its icon, its
 // title and a close button, as a browser shows its open tabs. Tap a card to
 // open it; tap ✕ or swipe the card sideways off the grid to close it. The
@@ -6875,9 +6896,9 @@ public:
 		}
 	}
 
-	virtual void MouseMoved(BPoint where, uint32 transit, const BMessage* drag)
+	virtual void MouseMoved(BPoint where, uint32, const BMessage*)
 	{
-		if (fDown >= 0 && IndexAt(where) != fDown) {
+		if (fDown >= 0 && !_StillPressed(where)) {
 			Invalidate(CardRect(fDown).InsetByCopy(-8, -8));
 			fDown = -1;
 		}
@@ -6885,16 +6906,14 @@ public:
 
 	virtual void MouseUp(BPoint where)
 	{
+		if (fDown < 0)
+			return;
+		bool pressed = _StillPressed(where);
 		int32 index = fDown;
 		fDown = -1;
-		if (index < 0)
-			return;
 		Invalidate(CardRect(index).InsetByCopy(-8, -8));
-		if (IndexAt(where) != index)
-			return;
-		bool onClose = _CloseRect(CardRect(index)).InsetByCopy(-6, -6)
-			.Contains(where);
-		_Send(onClose && fDownOnClose ? fClose : fOpen, index);
+		if (pressed)
+			_Send(fDownOnClose ? fClose : fOpen, index);
 	}
 
 	// A finger moved sideways along a card (touch scrolling) slides it; let
@@ -7074,6 +7093,12 @@ private:
 			card.right, card.top + strip - 1));
 	}
 
+	bool _StillPressed(BPoint where) const
+	{
+		return IndexAt(where) == fDown && (!fDownOnClose
+			|| _CloseRect(CardRect(fDown)).InsetByCopy(-6, -6).Contains(where));
+	}
+
 	void _DrawEmpty(BRect bounds)
 	{
 		const Skin& skin = CurrentSkin();
@@ -7190,13 +7215,7 @@ private:
 			DrawGlyph(this, B_GLYPH_GLOBE, icon, skin.controlText);
 		}
 		BRect close = _CloseRect(card);
-		float cross = floorf(strip * 0.55f);
-		BRect crossRect(0, 0, cross, cross);
-		crossRect.OffsetTo(floorf((close.left + close.right - cross) / 2),
-			floorf((close.top + close.bottom - cross) / 2));
-		DrawGlyph(this, B_GLYPH_STOP, crossRect,
-			index == fDown && fDownOnClose ? skin.displayActive
-				: skin.controlText);
+		Detail::DrawTabClose(this, close, index == fDown && fDownOnClose);
 		BFont font(be_bold_font);
 		font.SetSize(be_plain_font->Size());
 		SetFont(&font);
@@ -7405,20 +7424,37 @@ public:
 	{
 		fDown = IndexAt(where);
 		fDownOnClose = fDown >= 0 && fTabs[fDown].id == fSelected
-			&& _CloseRect(TabRect(fDown)).InsetByCopy(-6, -6).Contains(where);
+			&& _CloseRect(TabRect(fDown)).Contains(where);
+		if (fDownOnClose)
+			Invalidate(_CloseRect(TabRect(fDown)));
 		if (fDown >= 0)
 			SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+	}
+
+	virtual void MouseMoved(BPoint where, uint32, const BMessage*)
+	{
+		if (fDown < 0 || !fDownOnClose)
+			return;
+		BRect close = _CloseRect(TabRect(fDown));
+		if (!close.Contains(where)) {
+			Invalidate(close);
+			fDown = -1;
+		}
 	}
 
 	virtual void MouseUp(BPoint where)
 	{
 		int32 index = fDown;
 		fDown = -1;
-		if (index < 0 || IndexAt(where) != index)
+		if (index < 0)
 			return;
-		bool onClose = fDownOnClose && _CloseRect(TabRect(index))
-			.InsetByCopy(-6, -6).Contains(where);
-		_Send(onClose ? fClose : fSelect, index);
+		if (fDownOnClose) {
+			BRect close = _CloseRect(TabRect(index));
+			Invalidate(close);
+			if (fTabs[index].id == fSelected && close.Contains(where))
+				_Send(fClose, index);
+		} else if (IndexAt(where) == index)
+			_Send(fSelect, index);
 	}
 
 	virtual void MessageReceived(BMessage* message)
@@ -7491,9 +7527,8 @@ private:
 
 	BRect _CloseRect(BRect tab) const
 	{
-		float size = tab.Height();
-		return Detail::LayoutRect(tab, BRect(tab.left + 2, tab.top,
-			tab.left + 2 + size, tab.bottom));
+		return Detail::LayoutRect(tab, BRect(tab.left, tab.top,
+			tab.left + TargetSize() - 1, tab.bottom));
 	}
 
 	void _ScrollTo(float scroll)
@@ -7537,30 +7572,26 @@ private:
 		float size = be_plain_font->Size();
 		BRect content(tab.left + slope, tab.top, tab.right - slope, tab.bottom);
 		if (lit) {
-			BRect close = _CloseRect(tab).OffsetByCopy(
-				Detail::IsRightToLeft() ? -slope * 0.6f : slope * 0.6f, 0);
-			float cross = floorf(close.Height() * 0.55f);
-			BRect box(0, 0, cross, cross);
-			box.OffsetTo(floorf((close.left + close.right - cross) / 2),
-				floorf((close.top + close.bottom - cross) / 2));
-			DrawGlyph(this, B_GLYPH_STOP, box, skin.controlText);
+			BRect close = _CloseRect(tab);
+			Detail::DrawTabClose(this, close, index == fDown && fDownOnClose);
+			// Even a long title must leave the favicon outside Close.
+			content.left = tab.left + close.Width() + 1;
 		}
 		BFont font(lit ? be_bold_font : be_plain_font);
 		font.SetSize(size);
 		SetFont(&font);
 		float icon = floorf(tab.Height() * 0.46f);
 		BString title(item.title);
-		float textWidth = fminf(font.StringWidth(title.String()),
-			content.Width() - icon * 2.6f);
-		font.TruncateString(&title, B_TRUNCATE_END, textWidth);
-		textWidth = font.StringWidth(title.String());
-		float total = icon + size * 0.4f + textWidth;
-		float left = floorf((content.left + content.right - total) / 2);
-		if (lit)
-			left = fmaxf(left, content.left + icon * 1.4f);
+		float gap = roundf(size * 0.4f);
+		font.TruncateString(&title, B_TRUNCATE_END,
+			content.Width() + 1 - icon - gap);
+		float textWidth = font.StringWidth(title.String());
+		float total = icon + gap + textWidth;
+		float left = fmaxf(content.left,
+			floorf((tab.left + tab.right + 1 - total) / 2));
 		BRect iconRect(left, floorf((tab.top + tab.bottom - icon) / 2),
 			left + icon - 1, floorf((tab.top + tab.bottom - icon) / 2) + icon - 1);
-		float textLeft = Detail::LayoutX(tab, iconRect.right + 1 + size * 0.4f,
+		float textLeft = Detail::LayoutX(tab, iconRect.right + 1 + gap,
 			textWidth);
 		iconRect = Detail::LayoutRect(tab, iconRect);
 		if (item.icon != NULL) {
