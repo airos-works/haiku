@@ -196,8 +196,9 @@ PackageFileHeapAccessorBase::PackageFileHeapAccessorBase(
 	fDecompressionAlgorithm(decompressionAlgorithm)
 {
 #ifdef _BOOT_MODE
-	fCachedChunk = NULL;
-	fCachedChunkIndex = UINT64_MAX;
+	fCachedChunks = NULL;
+	fChunkSlotMask = 0;
+	fCachedChunkIndex[0] = fCachedChunkIndex[1] = UINT64_MAX;
 #endif
 	if (fDecompressionAlgorithm != NULL)
 		fDecompressionAlgorithm->AcquireReference();
@@ -207,7 +208,7 @@ PackageFileHeapAccessorBase::PackageFileHeapAccessorBase(
 PackageFileHeapAccessorBase::~PackageFileHeapAccessorBase()
 {
 #ifdef _BOOT_MODE
-	free(fCachedChunk);
+	free(fCachedChunks);
 #endif
 	if (fDecompressionAlgorithm != NULL)
 		fDecompressionAlgorithm->ReleaseReference();
@@ -219,7 +220,7 @@ PackageFileHeapAccessorBase::SetFile(BPositionIO* file)
 {
 	fFile = file;
 #ifdef _BOOT_MODE
-	fCachedChunkIndex = UINT64_MAX;
+	fCachedChunkIndex[0] = fCachedChunkIndex[1] = UINT64_MAX;
 #endif
 }
 
@@ -277,15 +278,24 @@ PackageFileHeapAccessorBase::ReadDataToOutput(off_t offset, size_t size,
 	localScratch.iov_len = kChunkSize * 2;
 	scratch = &localScratch;
 #elif defined(_BOOT_MODE)
-	compressedDataBuffer = (uint16*)malloc(kChunkSize);
-	MemoryDeleter compressedMemoryDeleter(compressedDataBuffer);
+	MemoryDeleter compressedMemoryDeleter;
+	compressedDataBuffer = NULL;
 
-	// The single-threaded boot loader reads ELF headers, sections and
-	// symbols separately, often from the same chunk of the system package.
-	// Keep the last decompressed chunk in the reader's own output buffer.
-	if (fCachedChunk == NULL)
-		fCachedChunk = (uint16*)malloc(kChunkSize);
-	uncompressedDataBuffer = fCachedChunk;
+	// ELF headers, sections and relocations often alternate between two
+	// adjacent chunks. The loader is single-threaded and mounts read-only
+	// packages. Keep both chunks when possible, falling back to one buffer.
+	if (fCachedChunks == NULL) {
+		if (fUncompressedHeapSize > kChunkSize) {
+			fCachedChunks = (uint16*)malloc(2 * kChunkSize);
+			if (fCachedChunks != NULL)
+				fChunkSlotMask = 1;
+		}
+		if (fCachedChunks == NULL) {
+			fCachedChunks = (uint16*)malloc(kChunkSize);
+			if (fCachedChunks == NULL)
+				return B_NO_MEMORY;
+		}
+	}
 #else
 	MemoryDeleter compressedMemoryDeleter, uncompressedMemoryDeleter;
 	compressedDataBuffer = (uint16*)malloc(kChunkSize);
@@ -294,8 +304,10 @@ PackageFileHeapAccessorBase::ReadDataToOutput(off_t offset, size_t size,
 	uncompressedMemoryDeleter.SetTo(uncompressedDataBuffer);
 #endif
 
+#ifndef _BOOT_MODE
 	if (compressedDataBuffer == NULL || uncompressedDataBuffer == NULL)
 		return B_NO_MEMORY;
+#endif
 
 	// read the data
 	size_t chunkIndex = size_t(offset / kChunkSize);
@@ -304,14 +316,24 @@ PackageFileHeapAccessorBase::ReadDataToOutput(off_t offset, size_t size,
 
 	while (remainingBytes > 0) {
 		status_t error;
+		bool readChunk = true;
 #ifdef _BOOT_MODE
-		if (chunkIndex != fCachedChunkIndex)
+		size_t slot = chunkIndex & fChunkSlotMask;
+		uncompressedDataBuffer = fCachedChunks
+			+ slot * (kChunkSize / sizeof(uint16));
+		readChunk = chunkIndex != fCachedChunkIndex[slot];
+		if (readChunk && compressedDataBuffer == NULL) {
+			compressedDataBuffer = (uint16*)malloc(kChunkSize);
+			if (compressedDataBuffer == NULL)
+				return B_NO_MEMORY;
+			compressedMemoryDeleter.SetTo(compressedDataBuffer);
+		}
 #endif
-		{
+		if (readChunk) {
 			error = ReadAndDecompressChunk(chunkIndex,
 				compressedDataBuffer, uncompressedDataBuffer, scratch);
 #ifdef _BOOT_MODE
-			fCachedChunkIndex = error == B_OK ? chunkIndex : UINT64_MAX;
+			fCachedChunkIndex[slot] = error == B_OK ? chunkIndex : UINT64_MAX;
 #endif
 			if (error != B_OK)
 				return error;

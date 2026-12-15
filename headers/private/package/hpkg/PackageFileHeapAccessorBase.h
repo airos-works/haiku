@@ -127,8 +127,9 @@ protected:
 			uint64				fUncompressedHeapSize;
 			DecompressionAlgorithmOwner* fDecompressionAlgorithm;
 #ifdef _BOOT_MODE
-			uint16*				fCachedChunk;
-			uint64				fCachedChunkIndex;
+			uint16*				fCachedChunks;
+			uint64				fCachedChunkIndex[2];
+			uint8				fChunkSlotMask;
 #endif
 };
 
