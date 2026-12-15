@@ -61,8 +61,10 @@ hda_open(const char* name, uint32 flags, void** cookie)
 
 	if (controller->pci_info.vendor_id == 0x8086
 		&& controller->pci_info.device_id == 0xa0c8) {
-		status = device_manager_add_power_hook_etc(hda_power_hook, controller,
-			"hda", DEVICE_MANAGER_POWER_HOOK_DEEP_SLEEP);
+		// Even in light sleep a running engine interrupts on every buffer.
+		// Pausing its DMA does not reset the controller or the codec.
+		status = device_manager_add_power_hook(hda_power_hook, controller,
+			"hda");
 		if (status != B_OK) {
 			hda_hw_uninit(controller);
 			return status;
