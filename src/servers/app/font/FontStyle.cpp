@@ -129,6 +129,50 @@ FontStyle::FontStyle(node_ref& nodeRef, const char* path, FT_Face face,
 }
 
 
+FontStyle::FontStyle(node_ref& nodeRef, const char* path,
+	const FontStyleInfo& info, FontManager* fontManager)
+	:
+	fFreeTypeFace(NULL),
+	fFaceIndex(0),
+	fOpenOnDemand(true),
+	fIsFixedWidth(info.fixedWidth),
+	fIsScalable(info.scalable),
+	fHasKerning(info.hasKerning),
+	fTunedCount(info.tunedCount),
+	fGlyphCount(info.glyphCount),
+	fCharMapCount(info.charMapCount),
+	fName(info.style),
+	fPath(path),
+	fNodeRef(nodeRef),
+	fFamily(NULL),
+	fID(0),
+	fBounds(0, 0, 0, 0),
+	fHeight(info.height),
+	fFace(_TranslateStyleToFace(info.style)),
+	fFullAndHalfFixed(info.fullAndHalfFixed),
+	fFontData(NULL),
+	fFontDataSize(0),
+	fFontManager(fontManager)
+{
+}
+
+
+void
+FontStyle::GetInfo(FontStyleInfo& info) const
+{
+	strlcpy(info.family, Family()->Name(), sizeof(info.family));
+	strlcpy(info.style, Name(), sizeof(info.style));
+	info.height = fHeight;
+	info.tunedCount = fTunedCount;
+	info.glyphCount = fGlyphCount;
+	info.charMapCount = fCharMapCount;
+	info.fixedWidth = fIsFixedWidth;
+	info.scalable = fIsScalable;
+	info.hasKerning = fHasKerning;
+	info.fullAndHalfFixed = fFullAndHalfFixed;
+}
+
+
 FontStyle::~FontStyle()
 {
 	// make sure the font server is ours

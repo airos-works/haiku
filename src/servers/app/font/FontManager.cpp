@@ -15,6 +15,7 @@
 
 #include <new>
 
+#include <AutoDeleter.h>
 #include <Debug.h>
 
 #include "FontFamily.h"
@@ -305,34 +306,40 @@ FontManager::Revision()
 
 status_t
 FontManager::_AddFont(FT_Face face, node_ref nodeRef, const char* path,
-	uint16& familyID, uint16& styleID, bool openOnDemand)
+	uint16& familyID, uint16& styleID, bool openOnDemand,
+	const FontStyleInfo* info)
 {
 	ASSERT(IsLocked());
+	ASSERT((face != NULL) != (info != NULL));
 
-	BReference<FontFamily> family(_FindFamily(face->family_name));
+	CObjectDeleter<FT_FaceRec, FT_Error, FT_Done_Face> faceDeleter(face);
+	const char* familyName = info != NULL ? info->family : face->family_name;
+	const char* styleName = info != NULL ? info->style : face->style_name;
+	BReference<FontFamily> family(_FindFamily(familyName));
 	bool isNewFontFamily = !family.IsSet();
 
-	if (family.IsSet() && family->HasStyle(face->style_name)) {
-		// prevent adding the same style twice
-		// (this indicates a problem with the installed fonts maybe?)
-		FT_Done_Face(face);
+	if (family.IsSet() && family->HasStyle(styleName))
 		return B_NAME_IN_USE;
-	}
 
 	if (!family.IsSet()) {
-		family.SetTo(new (std::nothrow) FontFamily(face->family_name, _NextID()), true);
+		family.SetTo(new (std::nothrow) FontFamily(familyName, _NextID()), true);
 
-		if (!family.IsSet() || !fFamilies.BinaryInsert(family, compare_font_families)) {
-			FT_Done_Face(face);
+		if (!family.IsSet() || !fFamilies.BinaryInsert(family, compare_font_families))
 			return B_NO_MEMORY;
-		}
 	}
 
-	FTRACE(("\tadd style: %s, %s\n", face->family_name, face->style_name));
+	FTRACE(("\tadd style: %s, %s\n", familyName, styleName));
 
-	// the FontStyle takes over ownership of the FT_Face object
-	FontStyle* style = new (std::nothrow) FontStyle(nodeRef, path, face, this,
-		openOnDemand);
+	FontStyle* style;
+	if (info != NULL)
+		style = new (std::nothrow) FontStyle(nodeRef, path, *info, this);
+	else {
+		style = new (std::nothrow) FontStyle(nodeRef, path, face, this,
+			openOnDemand);
+		if (style != NULL)
+			faceDeleter.Detach();
+				// FontStyle took ownership of the face.
+	}
 
 	if (style == NULL || !family->AddStyle(style)) {
 		delete style;

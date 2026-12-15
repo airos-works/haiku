@@ -1,0 +1,15 @@
+SubDir HAIKU_TOP src tests servers app font_metadata_cache ;
+
+local fontDir = [ FDirName $(HAIKU_TOP) src servers app font ] ;
+UseHeaders $(fontDir) ;
+UseBuildFeatureHeaders freetype ;
+SEARCH_SOURCE += $(fontDir) ;
+
+SimpleTest font_metadata_cache_test :
+	font_metadata_cache_test.cpp
+	FontMetadataCache.cpp
+	: be [ BuildFeatureAttribute freetype : library ]
+;
+
+Includes [ FGristFiles font_metadata_cache_test.cpp FontMetadataCache.cpp ]
+	: [ BuildFeatureAttribute freetype : headers ] ;

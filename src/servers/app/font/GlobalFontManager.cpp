@@ -30,6 +30,7 @@
 #include FT_FREETYPE_H
 
 #include "FontFamily.h"
+#include "FontMetadataCache.h"
 #include "ServerConfig.h"
 #include "ServerFont.h"
 
@@ -108,7 +109,8 @@ GlobalFontManager::GlobalFontManager()
 	fDefaultBoldFont(NULL),
 	fDefaultFixedFont(NULL),
 
-	fScanned(false)
+	fScanned(false),
+	fInitialScan(true)
 {
 	fInitStatus = FT_Init_FreeType(&gFreeTypeLibrary) == 0 ? B_OK : B_ERROR;
 	if (fInitStatus == B_OK) {
@@ -688,15 +690,27 @@ GlobalFontManager::_ScanFonts()
 	if (fScanned)
 		return;
 
+	BPath cachePath;
+#if !TEST_MODE
+	// Adding a directory can trigger a partial scan later. It must not
+	// replace the cache of all the other directories.
+	if (fInitialScan
+		&& find_directory(B_SYSTEM_CACHE_DIRECTORY, &cachePath, true) == B_OK
+		&& cachePath.Append("app_server_font_metadata") != B_OK)
+		cachePath.Unset();
+#endif
+	fInitialScan = false;
+	FontMetadataCache cache(gFreeTypeLibrary, cachePath);
 	for (int32 i = fDirectories.CountItems(); i-- > 0;) {
 		font_directory* directory = fDirectories.ItemAt(i);
 
 		if (directory->scanned)
 			continue;
 
-		_ScanFontDirectory(*directory);
+		_ScanFontDirectory(*directory, cache);
 	}
 
+	cache.Save();
 	fScanned = true;
 }
 
@@ -704,17 +718,37 @@ GlobalFontManager::_ScanFonts()
 /*!	\brief Adds the FontFamily/FontStyle that is represented by this path.
 */
 status_t
-GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry)
+GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry,
+	FontMetadataCache* cache)
 {
-	node_ref nodeRef;
-	status_t status = entry.GetNodeRef(&nodeRef);
+	struct stat font;
+	status_t status = entry.GetStat(&font);
 	if (status < B_OK)
 		return status;
+	node_ref nodeRef(font.st_dev, font.st_ino);
 
 	BPath path;
 	status = entry.GetPath(&path);
 	if (status < B_OK)
 		return status;
+
+	FontMetadataCache::Key key;
+	bool cacheable = cache != NULL
+		&& cache->GetKey(entry, path.Path(), font, key);
+	if (cacheable) {
+		// Registration still uses the current path and node, even on a hit.
+		const FontStyleInfo* info = cache->Find(key);
+		if (info != NULL) {
+			uint16 familyID, styleID;
+			status = FontManager::_AddFont(NULL, nodeRef, path.Path(), familyID,
+				styleID, true, info);
+			if (status == B_OK) {
+				directory.styles.AddItem(GetStyle(familyID, styleID));
+				cache->Add(key, *info);
+			}
+			return status == B_NAME_IN_USE ? B_OK : status;
+		}
+	}
 
 	// Opening face 0 tells us how many faces the file contains. An ordinary
 	// font can be registered directly, without opening it twice more just
@@ -742,9 +776,13 @@ GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry)
 				}
 			}
 
-			// The style only keeps what it needs from the face: an open
-			// face per installed style would map and keep part of every
-			// font file.
+			// Collections, bitmap fonts and variable fonts need the full
+			// FreeType scan. Cache only a single, unambiguous face 0.
+			cacheable = cacheable && faceCount == 1 && instanceCount == 0
+				&& FT_IS_SCALABLE(face) && !FT_HAS_MULTIPLE_MASTERS(face)
+				&& face->family_name != NULL && face->style_name != NULL
+				&& strlen(face->family_name) <= B_FONT_FAMILY_LENGTH
+				&& strlen(face->style_name) <= B_FONT_STYLE_LENGTH;
 			uint16 familyID, styleID;
 			status = FontManager::_AddFont(face, nodeRef, path.Path(),
 				familyID, styleID, true);
@@ -752,7 +790,13 @@ GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry)
 				continue;
 			if (status < B_OK)
 				return status;
-			directory.styles.AddItem(GetStyle(familyID, styleID));
+			FontStyle* style = GetStyle(familyID, styleID);
+			directory.styles.AddItem(style);
+			if (cacheable && style != NULL) {
+				FontStyleInfo info = {};
+				style->GetInfo(info);
+				cache->Add(key, info);
+			}
 		}
 	}
 
@@ -914,7 +958,8 @@ GlobalFontManager::_CreateDirectories(const char* path)
 	\param directoryPath Path of the folder to scan.
 */
 status_t
-GlobalFontManager::_ScanFontDirectory(font_directory& fontDirectory)
+GlobalFontManager::_ScanFontDirectory(font_directory& fontDirectory,
+	FontMetadataCache& cache)
 {
 	// This bad boy does all the real work. It loads each entry in the
 	// directory. If a valid font file, it adds both the family and the style.
@@ -934,7 +979,7 @@ GlobalFontManager::_ScanFontDirectory(font_directory& fontDirectory)
 			font_directory* newDirectory;
 			if (_AddPath(entry, &newDirectory) == B_OK && newDirectory != NULL
 				&& !newDirectory->scanned) {
-				_ScanFontDirectory(*newDirectory);
+				_ScanFontDirectory(*newDirectory, cache);
 			}
 
 			continue;
@@ -956,7 +1001,7 @@ GlobalFontManager::_ScanFontDirectory(font_directory& fontDirectory)
 		face->charmap = charmap;
 #endif
 
-		_AddFont(fontDirectory, entry);
+		_AddFont(fontDirectory, entry, &cache);
 			// takes over ownership of the FT_Face object
 	}
 

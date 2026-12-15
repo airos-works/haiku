@@ -23,6 +23,7 @@ struct node_ref;
 
 
 class FontFamily;
+class FontMetadataCache;
 class FontStyle;
 class ServerFont;
 
@@ -88,9 +89,10 @@ private:
 
 			void				_ScanFontsIfNecessary();
 			void				_ScanFonts();
-			status_t			_ScanFontDirectory(font_directory& directory);
+			status_t			_ScanFontDirectory(font_directory& directory,
+									FontMetadataCache& cache);
 			status_t			_AddFont(font_directory& directory,
-									BEntry& entry);
+									BEntry& entry, FontMetadataCache* cache = NULL);
 			void 				_RemoveStyle(font_directory& directory,
 									FontStyle* style);
 			void 				_RemoveStyle(dev_t device, uint64 directory,
@@ -119,6 +121,7 @@ private:
 								fDefaultFixedFont;
 
 			bool				fScanned;
+			bool				fInitialScan;
 
 };
 

@@ -31,6 +31,22 @@ class FontManager;
 class ServerFont;
 
 
+// What the initial scan needs from a single-face system font. The face itself
+// is still opened from the file the first time a client needs it.
+struct FontStyleInfo {
+	font_family		family;
+	font_style		style;
+	font_height		height;
+	int32			tunedCount;
+	uint16			glyphCount;
+	uint16			charMapCount;
+	uint8			fixedWidth;
+	uint8			scalable;
+	uint8			hasKerning;
+	uint8			fullAndHalfFixed;
+};
+
+
 /*!
 	\class FontStyle FontStyle.h
 	\brief Object used to represent a font style
@@ -43,8 +59,11 @@ class FontStyle : public BReferenceable {
 						FontStyle(node_ref& nodeRef, const char* path,
 							FT_Face face, FontManager* fontManager,
 							bool openOnDemand = false);
+						FontStyle(node_ref& nodeRef, const char* path,
+							const FontStyleInfo& info, FontManager* fontManager);
 		virtual			~FontStyle();
 
+		void			GetInfo(FontStyleInfo& info) const;
 		const node_ref& NodeRef() const { return fNodeRef; }
 
 		bool			Lock();

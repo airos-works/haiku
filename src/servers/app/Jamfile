@@ -34,6 +34,7 @@ local font_src =
 	FontEngine.cpp
 	FontFamily.cpp
 	FontManager.cpp
+	FontMetadataCache.cpp
 	FontStyle.cpp
 	GlobalFontManager.cpp
 	AppFontManager.cpp

@@ -21,6 +21,8 @@ usb_hub_child_test
 driver_list_test
 # Build the package heap reader in boot mode and exercise its chunk cache.
 boot_package_reader_test
+# Cached font metrics follow package replacements and ignore damaged files.
+font_metadata_cache_test
 # pipe() with a full FD table waited forever for a reader instead of failing
 # with EMFILE; a failed FIFO open left its writer count behind (haiku#59)
 pipe_fd_table_full_test
