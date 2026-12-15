@@ -52,6 +52,8 @@ struct usb4_device {
 	int32					index;
 	uint32					denied;
 		// tunnel kinds turned off with "deny"
+	bool					firmwareManaged;
+		// information only, Nhi::Init() was skipped
 	bool					suspended;
 		// the domain was suspended for the sleep the system is in
 };
@@ -271,6 +273,9 @@ read_settings()
 static status_t
 start_domain(usb4_device* device)
 {
+	if (device->firmwareManaged)
+		return B_NOT_SUPPORTED;
+
 	if (device->domain != NULL)
 		return device->domain->IsRunning() ? B_OK : device->domain->Start();
 
@@ -383,6 +388,25 @@ usb4_init_driver(device_node* node, void** _cookie)
 		return B_NO_MEMORY;
 	}
 
+	usb4_settings settings = read_settings();
+
+	// On Tiger Lake-U, Init() asserts FORCE_POWER and takes over the
+	// interrupts. If firmware owns the connection manager, start_domain()
+	// cannot start the rings and nothing will ever release that request.
+	// Leave the host interface to firmware. When auto_start is off, keep
+	// deferring the _OSC request until an explicit start.
+	if (settings.autoStart && info.vendor_id == 0x8086
+		&& (info.device_id == 0x9a1b || info.device_id == 0x9a1d)) {
+		negotiate_usb4_control();
+		if (!sOSCNative) {
+			device->firmwareManaged = true;
+			TRACE_ALWAYS("domain %" B_PRId32 ": firmware-managed, leaving "
+				"host power to firmware\n", device->index);
+			*_cookie = device;
+			return B_OK;
+		}
+	}
+
 	status_t status = device->nhi->Init();
 	if (status != B_OK) {
 		TRACE_ERROR("host interface %04x:%04x: %s\n", info.vendor_id,
@@ -392,7 +416,6 @@ usb4_init_driver(device_node* node, void** _cookie)
 		return status;
 	}
 
-	usb4_settings settings = read_settings();
 	if (settings.autoStart)
 		start_domain(device);
 	else {
