@@ -203,6 +203,10 @@ AppServer::_CreateDesktop(uid_t userID, const char* targetScreen)
 		return NULL;
 	}
 
+	// A second user may have no available screen. Publish only after the
+	// desktop is running and retained, so a failed attempt cannot leave
+	// the font manager writing to a deleted shared area.
+	desktop->PublishFontGeneration();
 	return desktop.Detach();
 }
 

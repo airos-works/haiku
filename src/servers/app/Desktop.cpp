@@ -555,7 +555,6 @@ Desktop::Init()
 
 	fSettings.SetTo(new DesktopSettingsPrivate(fServerReadOnlyMemory));
 		// (reads the font settings)
-	set_shared_font_generation(&fServerReadOnlyMemory->font_generation);
 
 	for (int32 i = 0; i < kMaxWorkspaces; i++) {
 		_Windows(i).SetIndex(i);
@@ -721,6 +720,13 @@ Desktop::Init()
 	gScreenManager->SetOwnerReady(this, true);
 
 	return B_OK;
+}
+
+
+void
+Desktop::PublishFontGeneration()
+{
+	set_shared_font_generation(&fServerReadOnlyMemory->font_generation);
 }
 
 
