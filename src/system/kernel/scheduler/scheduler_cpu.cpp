@@ -433,6 +433,10 @@ CPUEntry::_RescheduleEvent(timer* /* unused */)
 /* static */ int32
 CPUEntry::_UpdateLoadEvent(timer* /* unused */)
 {
+	// The idle timer can move a core between load heaps too. Like
+	// reschedule(), exclude the addition or removal of a CPU while doing
+	// so. A CPU can still take timer interrupts as it is being disabled.
+	SchedulerModeLocker locker;
 	CoreEntry::GetCore(smp_get_current_cpu())->ChangeLoad(0);
 	CPUEntry::GetCPU(smp_get_current_cpu())->fUpdateLoadEvent = false;
 	return B_HANDLED_INTERRUPT;
