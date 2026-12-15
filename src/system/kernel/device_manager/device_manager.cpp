@@ -2791,6 +2791,8 @@ device_manager_remove_power_hook(device_manager_power_hook hook, void* cookie)
 */
 static bool sLightSleep;
 	// while the devices are suspended for a light sleep
+static void* sSuspendSettings;
+	// Only available to the callbacks in device_manager_suspend().
 
 
 /*!	Tells a driver suspending its device whether the system sleeps lightly
@@ -2800,6 +2802,19 @@ bool
 device_manager_light_sleep()
 {
 	return sLightSleep;
+}
+
+
+/*!	Read a flag from the suspend settings in a driver's suspend hook.
+	The disks may already be asleep, so use the snapshot we took before
+	calling any drivers.
+*/
+bool
+device_manager_suspend_option(const char* name, bool defaultValue)
+{
+	RecursiveLocker locker(sLock);
+	return get_driver_boolean_parameter(sSuspendSettings, name, defaultValue,
+		true);
 }
 
 
@@ -2861,8 +2876,11 @@ device_manager_suspend(int32 state, uint32 flags)
 
 	// A driver that does not come back from a suspend can be left out:
 	// "skip_power_hooks <name> ..." in the "suspend" kernel settings.
-	void* settings = (flags & DEVICE_MANAGER_SKIP_POWER_HOOKS) == 0
+	const uint32 skipAll = DEVICE_MANAGER_SKIP_POWER_HOOKS
+		| DEVICE_MANAGER_SKIP_DEVICE_TREE;
+	void* settings = (flags & skipAll) != skipAll
 		? load_driver_settings("suspend") : NULL;
+	sSuspendSettings = settings;
 	const driver_settings* skipSettings = get_driver_settings(settings);
 
 	PowerHookList::ReverseIterator iterator = sPowerHooks.GetReverseIterator();
@@ -2899,10 +2917,11 @@ device_manager_suspend(int32 state, uint32 flags)
 			strerror(status));
 	}
 
-	unload_driver_settings(settings);
-
 	if ((flags & DEVICE_MANAGER_SKIP_DEVICE_TREE) == 0)
 		suspend_nodes(state);
+
+	sSuspendSettings = NULL;
+	unload_driver_settings(settings);
 
 	InterruptsSpinLocker locker(sSuspendTimeLock);
 	sSuspendStart = system_time();
