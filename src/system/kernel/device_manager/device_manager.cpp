@@ -37,6 +37,7 @@
 
 #include "AbstractModuleDevice.h"
 #include "devfs_private.h"
+#include "DriverList.h"
 #include "id_generator.h"
 #include "io_resources.h"
 #include "IOSchedulerRoster.h"
@@ -145,7 +146,7 @@ struct device_node : DoublyLinkedListLinkImpl<device_node> {
 
 			status_t		Register(device_node* parent);
 			status_t		Probe(const char* devicePath, uint32 updateCycle);
-			status_t		Reprobe();
+			status_t		Reprobe(DriverListCache& cache);
 			status_t		Rescan();
 
 			bool			IsRegistered() const { return fRegistered; }
@@ -176,17 +177,16 @@ private:
 			status_t		_AddPath(Stack<KPath*>& stack, const char* path,
 								const char* subPath = NULL);
 			status_t		_GetNextDriverPath(void*& cookie, KPath& _path);
-			status_t		_GetNextDriver(void* list,
-								driver_module_info*& driver);
-			status_t		_FindBestDriver(const char* path,
+			status_t		_FindBestDriver(DriverIterator& drivers,
 								driver_module_info*& bestDriver,
 								float& bestSupport,
 								device_node* previous = NULL);
-			status_t		_RegisterPath(const char* path);
-			status_t		_RegisterDynamic(device_node* previous = NULL);
+			status_t		_RegisterPath(DriverIterator& drivers);
+			status_t		_RegisterDynamic(device_node* previous = NULL,
+								DriverListCache* cache = NULL);
 			status_t		_RemoveChildren();
 			device_node*	_FindCurrentChild();
-			status_t		_Probe();
+			status_t		_Probe(DriverListCache* cache = NULL);
 			void			_ReleaseWaiting();
 
 	device_node*			fParent;
@@ -1838,43 +1838,14 @@ device_node::_GetNextDriverPath(void*& cookie, KPath& _path)
 
 
 status_t
-device_node::_GetNextDriver(void* list, driver_module_info*& driver)
-{
-	while (true) {
-		char name[B_FILE_NAME_LENGTH];
-		size_t nameLength = sizeof(name);
-
-		status_t status = read_next_module_name(list, name, &nameLength);
-		if (status != B_OK)
-			return status;
-
-		if (!strcmp(fModuleName, name))
-			continue;
-
-		if (get_module(name, (module_info**)&driver) != B_OK)
-			continue;
-
-		if (driver->supports_device == NULL
-			|| driver->register_device == NULL) {
-			put_module(name);
-			continue;
-		}
-
-		return B_OK;
-	}
-}
-
-
-status_t
-device_node::_FindBestDriver(const char* path, driver_module_info*& bestDriver,
-	float& bestSupport, device_node* previous)
+device_node::_FindBestDriver(DriverIterator& drivers,
+	driver_module_info*& bestDriver, float& bestSupport, device_node* previous)
 {
 	if (bestDriver == NULL)
 		bestSupport = previous != NULL ? previous->fSupportsParent : 0.0f;
 
-	void* list = open_module_list_etc(path, "driver_v1");
 	driver_module_info* driver;
-	while (_GetNextDriver(list, driver) == B_OK) {
+	while (drivers.GetNext(fModuleName, driver) == B_OK) {
 		if (previous != NULL && driver == previous->DriverModule()) {
 			put_module(driver->info.name);
 			continue;
@@ -1893,20 +1864,18 @@ device_node::_FindBestDriver(const char* path, driver_module_info*& bestDriver,
 
 		put_module(driver->info.name);
 	}
-	close_module_list(list);
 
 	return bestDriver != NULL ? B_OK : B_ENTRY_NOT_FOUND;
 }
 
 
 status_t
-device_node::_RegisterPath(const char* path)
+device_node::_RegisterPath(DriverIterator& drivers)
 {
-	void* list = open_module_list_etc(path, "driver_v1");
 	driver_module_info* driver;
 	uint32 count = 0;
 
-	while (_GetNextDriver(list, driver) == B_OK) {
+	while (drivers.GetNext(fModuleName, driver) == B_OK) {
 		float support = driver->supports_device(this);
 		if (support > 0.0) {
 			TRACE(("  register module \"%s\", support %f\n", driver->info.name,
@@ -1917,7 +1886,6 @@ device_node::_RegisterPath(const char* path)
 
 		put_module(driver->info.name);
 	}
-	close_module_list(list);
 
 	return count > 0 ? B_OK : B_ENTRY_NOT_FOUND;
 }
@@ -1944,7 +1912,7 @@ device_node::_AlwaysRegisterDynamic()
 
 
 status_t
-device_node::_RegisterDynamic(device_node* previous)
+device_node::_RegisterDynamic(device_node* previous, DriverListCache* cache)
 {
 	// If this is not a bus, we don't have to scan it
 	if (find_attr(this, B_DEVICE_BUS, false, B_STRING_TYPE) == NULL)
@@ -1965,7 +1933,8 @@ device_node::_RegisterDynamic(device_node* previous)
 		void* cookie = NULL;
 
 		while (_GetNextDriverPath(cookie, path) == B_OK) {
-			_FindBestDriver(path.Path(), bestDriver, bestSupport, previous);
+			DriverIterator drivers(path.Path(), cache);
+			_FindBestDriver(drivers, bestDriver, bestSupport, previous);
 		}
 
 		if (bestDriver != NULL) {
@@ -1993,7 +1962,8 @@ device_node::_RegisterDynamic(device_node* previous)
 		// register all drivers that match
 		void* cookie = NULL;
 		while (_GetNextDriverPath(cookie, path) == B_OK) {
-			_RegisterPath(path.Path());
+			DriverIterator drivers(path.Path(), cache);
+			_RegisterPath(drivers);
 		}
 	}
 
@@ -2042,7 +2012,7 @@ device_node::_FindCurrentChild()
 
 
 status_t
-device_node::_Probe()
+device_node::_Probe(DriverListCache* cache)
 {
 	device_node* previous = NULL;
 
@@ -2062,7 +2032,7 @@ device_node::_Probe()
 		}
 	}
 
-	return _RegisterDynamic(previous);
+	return _RegisterDynamic(previous, cache);
 }
 
 
@@ -2150,7 +2120,7 @@ device_node::Probe(const char* devicePath, uint32 updateCycle)
 
 
 status_t
-device_node::Reprobe()
+device_node::Reprobe(DriverListCache& cache)
 {
 	status_t status = InitDriver();
 	if (status < B_OK)
@@ -2159,7 +2129,7 @@ device_node::Reprobe()
 	MethodDeleter<device_node, bool, &device_node::UninitDriver> uninit(this);
 
 	// If this child has been probed already, probe it again
-	status = _Probe();
+	status = _Probe(&cache);
 	if (status != B_OK)
 		return status;
 
@@ -2167,7 +2137,7 @@ device_node::Reprobe()
 	while (iterator.HasNext()) {
 		device_node* child = iterator.Next();
 
-		status = child->Reprobe();
+		status = child->Reprobe(cache);
 		if (status != B_OK)
 			return status;
 	}
@@ -2549,7 +2519,12 @@ status_t
 device_manager_init_post_modules(struct kernel_args* args)
 {
 	RecursiveLocker _(sLock);
-	return sRootNode->Reprobe();
+
+	// Many nodes share the same driver paths. Reuse the candidates only
+	// during this post-mount walk. Each node still selects its own drivers,
+	// and subsequent devfs probes see a fresh view of the add-ons.
+	DriverListCache cache;
+	return sRootNode->Reprobe(cache);
 }
 
 
