@@ -41,11 +41,13 @@
 
 
 #include <accelerometer.h>
+#include <ACPI.h>
 #include <PCI.h>
 #include <bus/PCI.h>
 
 #include <AutoDeleter.h>
 #include <condition_variable.h>
+#include <kdevice_manager.h>
 #include <kernel.h>
 #include <lock.h>
 #include <shutdown_hooks.h>
@@ -513,7 +515,10 @@ struct ish_device {
 	thread_id				worker;
 	bool					quit;
 
-	// the link; only the worker sends
+	// The worker owns the link, except during the system sleep notifications.
+	mutex					link_lock;
+	bool					supports_standby;
+	bool					in_standby;
 	bool					reset_acked;
 	int32					resets_sent;	// since the link was last up
 	bool					link_up;
@@ -691,15 +696,21 @@ static void handle_client_message(ish_device* device);
 
 /*!	Takes one message from the interrupt handler, waiting at most timeout.
 	A management message is dealt with here, an HBM message is copied to
-	hbm, a client message is put together.
+	hbm, a client message is put together. Only the idle wait between
+	transactions may drop the link lock. A reply is part of its request.
 */
 static int
-receive(ish_device* device, bigtime_t timeout, uint8* hbm, size_t& hbmLength)
+receive(ish_device* device, bigtime_t timeout, uint8* hbm, size_t& hbmLength,
+	MutexLocker* idleLocker = NULL)
 {
-	if (acquire_sem_etc(device->rx_sem, 1, B_RELATIVE_TIMEOUT, timeout)
-			!= B_OK) {
+	if (idleLocker != NULL)
+		idleLocker->Unlock();
+	status_t status = acquire_sem_etc(device->rx_sem, 1, B_RELATIVE_TIMEOUT,
+		timeout);
+	if (idleLocker != NULL)
+		idleLocker->Lock();
+	if (status != B_OK)
 		return GOT_NOTHING;
-	}
 
 	ipc_message message;
 	{
@@ -1235,20 +1246,25 @@ ish_worker(void* data)
 
 	int attempts = 0;
 	while (!device->quit) {
+		MutexLocker linkLocker(device->link_lock);
 		if (!device->link_up) {
 			if (attempts >= 3) {
 				// given up; wait for the end
+				linkLocker.Unlock();
 				snooze(1000000);
 				continue;
 			}
 			attempts++;
 			if (start_firmware(device) != B_OK || start_link(device) != B_OK) {
+				linkLocker.Unlock();
 				snooze(1000000);
 				continue;
 			}
 			attempts = 0;
 			device->resets_sent = 0;
 			device->sensor_on = false;
+			// The device manager can be calling our suspend hook.
+			linkLocker.Unlock();
 
 			if (device->accelerometer.found && !device->published) {
 				int id = sDeviceManager->create_id(ACCELEROMETER_GENERATOR);
@@ -1280,7 +1296,7 @@ ish_worker(void* data)
 
 		uint8 hbm[IPC_PAYLOAD_SIZE];
 		size_t length;
-		receive(device, wanted ? 50000 : 1000000, hbm, length);
+		receive(device, wanted ? 50000 : 1000000, hbm, length, &linkLocker);
 	}
 	return B_OK;
 }
@@ -1500,6 +1516,81 @@ ish_shutdown(bool reboot, void* cookie)
 }
 
 
+// ISHTP system state client, as in Linux' ishtp_send_suspend(). For S0
+// idle the firmware stays in D0i3 and keeps its HID connections.
+static status_t
+notify_standby(ish_device* device, bool sleeping)
+{
+	const uint8 kSystemStateClient = 13;
+	const uint32 kSystemStateStatus = 2;
+	const uint32 kStates = (1 << 0) | (1 << 1);
+		// connected standby and suspend
+	uint32 message[] = { kSystemStateStatus, 0, kStates, sleeping ? kStates : 0 };
+	status_t status = send_ishtp(device, kSystemStateClient, 0, message,
+		sizeof(message));
+	if (status != B_OK)
+		return status;
+
+	// Bound the wait for the firmware to consume the message. The worker
+	// will drain the queued completion interrupt after resume.
+	bigtime_t until = system_time() + 25000;
+	while ((read_reg(device, ISH_H2I_DOORBELL) & DOORBELL_BUSY) != 0) {
+		if (system_time() >= until) {
+			INFO("firmware did not take the %s notification\n",
+				sleeping ? "suspend" : "resume");
+			return B_TIMED_OUT;
+		}
+		snooze(100);
+	}
+	return B_OK;
+}
+
+
+static status_t
+ish_suspend(void* cookie, int32 state)
+{
+	ish_device* device = (ish_device*)cookie;
+	if (!device->supports_standby || state != ACPI_POWER_STATE_ON
+		|| device_manager_light_sleep()) {
+		return B_OK;
+	}
+
+	// Wait for an active transaction to finish. The worker can be
+	// waiting for an unsolicited report for a second, but no longer
+	// holds the link during that wait.
+	status_t status = mutex_lock_with_timeout(&device->link_lock,
+		B_RELATIVE_TIMEOUT, 250000);
+	if (status != B_OK) {
+		INFO("link still busy at suspend: %s\n", strerror(status));
+		return status;
+	}
+	if (!device->link_up) {
+		mutex_unlock(&device->link_lock);
+		return B_OK;
+	}
+	device->in_standby = true;
+	return notify_standby(device, true);
+}
+
+
+static status_t
+ish_resume(void* cookie)
+{
+	ish_device* device = (ish_device*)cookie;
+	if (!device->in_standby)
+		return B_OK;
+
+	status_t status = B_OK;
+	if ((read_reg(device, ISH_FWSTS) & FWSTS_ILUP) == 0)
+		device->link_up = false;
+	else
+		status = notify_standby(device, false);
+	device->in_standby = false;
+	mutex_unlock(&device->link_lock);
+	return status;
+}
+
+
 static void
 free_device(ish_device* device)
 {
@@ -1513,6 +1604,7 @@ free_device(ish_device* device)
 		delete_area(device->registers_area);
 	free(device->client_message);
 	free(device->response);
+	mutex_destroy(&device->link_lock);
 	mutex_destroy(&device->lock);
 	delete device;
 }
@@ -1529,6 +1621,7 @@ ish_init_driver(device_node* node, void** _driverCookie)
 	new(&device->sample_condition) ConditionVariable;
 	device->sample_condition.Init(device, "intel_ish sample");
 	mutex_init(&device->lock, "intel_ish");
+	mutex_init(&device->link_lock, "intel_ish link");
 	B_INITIALIZE_SPINLOCK(&device->rx_lock);
 	device->node = node;
 	device->registers_area = -1;
@@ -1551,6 +1644,7 @@ ish_init_driver(device_node* node, void** _driverCookie)
 
 	pci_info info;
 	device->pci->get_pci_info(device->pci_cookie, &info);
+	device->supports_standby = info.device_id == 0xa0fc;
 	phys_addr_t physical = info.u.h0.base_registers[0];
 	if ((info.u.h0.base_register_flags[0] & PCI_address_type)
 			== PCI_address_type_64) {
@@ -1660,6 +1754,8 @@ static driver_module_info sIshDriverModule = {
 	ish_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
+	ish_suspend,
+	ish_resume,
 };
 
 
