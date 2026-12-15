@@ -57,6 +57,12 @@ configured delay, followed by the deeper sleep without the light flag.
 The real-time clock can interrupt sleep to check the lid. Repeated events
 from one alarm must count only the time actually elapsed.
 
+If firmware misses the lid-open notification, the next alarm can still
+wake the machine. The lid driver refreshes its cached state from `_LID` on
+the first read after resume. To test this in a VM, change the switch to
+open without signaling its ACPI event. In both stages, expect one wake at
+the next check and no further sleep until the lid closes again.
+
 On Intel machines with a supported ACPI Low Power Idle Table, compare
 `SLP_S0 residency` with the time asleep in each stage. Zero ticks means
 the counter did not advance. An absent measurement leaves residency

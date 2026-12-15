@@ -9,6 +9,8 @@
 
 #include <fs/select_sync_pool.h>
 #include <kdevice_manager.h>
+#include <lock.h>
+#include <util/AutoLock.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,15 +45,20 @@ typedef struct acpi_ns_device_info {
 	device_node *node;
 	acpi_device_module_info *acpi;
 	acpi_device acpi_cookie;
+	mutex lock;
+	uint32 resumes;
+	uint32 sequence;
 	uint8 last_status;
 	bool updated;
 	select_sync_pool* select_pool;
 } acpi_lid_device_info;
 
 
-static void
+// Called with the status lock held. Only cache a successful sample.
+static bool
 acpi_lid_read_status(acpi_lid_device_info *device)
 {
+	uint32 resumes = device_manager_resumes_finished();
 	acpi_data buf;
 	buf.pointer = NULL;
 	buf.length = ACPI_ALLOCATE_BUFFER;
@@ -59,13 +66,18 @@ acpi_lid_read_status(acpi_lid_device_info *device)
 		|| buf.pointer == NULL
 		|| ((acpi_object_type*)buf.pointer)->object_type != ACPI_TYPE_INTEGER) {
 		ERROR("couldn't get status\n");
-	} else {
-		acpi_object_type* object = (acpi_object_type*)buf.pointer;
-		device->last_status = object->integer.integer;
-		device->updated = true;
-		TRACE("status %d\n", device->last_status);
+		free(buf.pointer);
+		return false;
 	}
+
+	acpi_object_type* object = (acpi_object_type*)buf.pointer;
+	device->last_status = object->integer.integer != 0;
+	device->resumes = resumes;
+	device->sequence++;
+	device->updated = true;
+	TRACE("status %d\n", device->last_status);
 	free(buf.pointer);
+	return true;
 }
 
 
@@ -75,8 +87,12 @@ acpi_lid_notify_handler(acpi_handle _device, uint32 value, void *context)
 	acpi_lid_device_info *device = (acpi_lid_device_info *)context;
 	if (value == ACPI_NOTIFY_STATUS_CHANGED) {
 		TRACE("status changed\n");
-		acpi_lid_read_status(device);
-		if (device->updated && device->last_status != 0)
+		MutexLocker locker(device->lock);
+		if (!acpi_lid_read_status(device))
+			return;
+		bool open = device->last_status != 0;
+		locker.Unlock();
+		if (open)
 			device_manager_wakeup_event("lid opened");
 		if (device->select_pool != NULL)
 			notify_select_event_pool(device->select_pool, B_SELECT_READ);
@@ -121,11 +137,25 @@ acpi_lid_read(void* _cookie, off_t position, void *buf, size_t* num_bytes)
 	if (*num_bytes < 1)
 		return B_IO_ERROR;
 
-	if (user_memcpy(buf, &device->last_status, sizeof(uint8)) < B_OK)
+	MutexLocker locker(device->lock);
+	// The periodic _LID check can wake the system even if firmware missed
+	// the change notification. A stale closed value would send it straight
+	// back to sleep. Refresh once on the first read after each resume.
+	if (device->sequence == 0
+		|| device->resumes != device_manager_resumes_finished()) {
+		acpi_lid_read_status(device);
+	}
+	uint8 status = device->last_status;
+	uint32 sequence = device->sequence;
+	locker.Unlock();
+
+	if (user_memcpy(buf, &status, sizeof(uint8)) < B_OK)
 		return B_BAD_ADDRESS;
 
 	*num_bytes = 1;
-	device->updated = false;
+	locker.Lock();
+	if (sequence == device->sequence)
+		device->updated = false;
 	return B_OK;
 }
 
@@ -160,7 +190,10 @@ acpi_lid_select(void *_cookie, uint8 event, selectsync *sync)
 		return error;
 	}
 
-	if (device->updated)
+	MutexLocker locker(device->lock);
+	bool updated = device->updated;
+	locker.Unlock();
+	if (updated)
 		notify_select_event(sync, event);
 
 	return B_OK;
@@ -260,6 +293,7 @@ acpi_lid_init_driver(device_node *node, void **_driverCookie)
 		(void **)&device->acpi_cookie);
 	sDeviceManager->put_node(parent);
 
+	mutex_init(&device->lock, "ACPI lid status");
 	device->last_status = 0;
 	device->updated = false;
 	device->select_pool = NULL;
@@ -272,6 +306,7 @@ acpi_lid_init_driver(device_node *node, void **_driverCookie)
 
 	// The firmware only notifies changes: what it is now (a reader that
 	// took 0 for a closed lid would put the machine to sleep at boot)
+	MutexLocker locker(device->lock);
 	acpi_lid_read_status(device);
 
 	*_driverCookie = device;
@@ -287,6 +322,7 @@ acpi_lid_uninit_driver(void *driverCookie)
 	device->acpi->remove_notify_handler(device->acpi_cookie, ACPI_DEVICE_NOTIFY,
 		acpi_lid_notify_handler);
 
+	mutex_destroy(&device->lock);
 	free(device);
 }
 
