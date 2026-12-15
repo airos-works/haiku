@@ -38,6 +38,7 @@
 #include <ByteOrder.h>
 #include <PCI.h>
 
+#include <acpi.h>
 #include <cpu.h>
 #include <debug.h>
 #include <elf.h>
@@ -69,6 +70,11 @@ static const uint8 kLPS0AMD[16] = {
 	0x52, 0x24, 0xf3, 0xe3, 0xbc, 0xfe, 0xce, 0x43,
 	0x90, 0x39, 0x93, 0x21, 0x22, 0xd3, 0x77, 0x21
 };
+static const uint8 kLPS0Intel[16] = {
+	// c4eb40a0-6cd2-11e2-bcfd-0800200c9a66
+	0xa0, 0x40, 0xeb, 0xc4, 0xd2, 0x6c, 0xe2, 0x11,
+	0xbc, 0xfd, 0x08, 0x00, 0x20, 0x0c, 0x9a, 0x66
+};
 static const uint8 kLPS0Microsoft[16] = {
 	// 11e00d56-ce64-47ce-837b-1f898f9aa461
 	0x56, 0x0d, 0xe0, 0x11, 0x64, 0xce, 0xce, 0x47,
@@ -81,10 +87,11 @@ enum {
 	LPS0_AMD_SCREEN_OFF		= 4,
 	LPS0_AMD_SCREEN_ON		= 5,
 
-	LPS0_MS_SCREEN_OFF		= 3,
-	LPS0_MS_SCREEN_ON		= 4,
-	LPS0_MS_ENTRY			= 5,
-	LPS0_MS_EXIT			= 6,
+	// Common to the Intel and Microsoft interfaces
+	LPS0_SCREEN_OFF			= 3,
+	LPS0_SCREEN_ON			= 4,
+	LPS0_ENTRY				= 5,
+	LPS0_EXIT				= 6,
 	LPS0_MS_STANDBY_ENTRY	= 7,
 	LPS0_MS_STANDBY_EXIT	= 8,
 	LPS0_MS_TURN_ON_DISPLAY	= 9,
@@ -202,6 +209,7 @@ static mutex sLock = MUTEX_INITIALIZER("s2idle");
 static acpi_module_info* sACPI;
 static char sLPS0Path[128];
 static uint32 sLPS0MaskAMD;
+static uint32 sLPS0MaskIntel;
 static uint32 sLPS0MaskMicrosoft;
 static bool sLPS0Probed;
 
@@ -241,8 +249,7 @@ lps0_call(const uint8* uuid, uint32 function, uint32* _mask)
 	arguments[0].buffer.length = 16;
 	arguments[0].buffer.buffer = (void*)uuid;
 	arguments[1].integer.object_type = ACPI_TYPE_INTEGER;
-	arguments[1].integer.integer = 0;
-		// (revision 0 for both, as Linux uses on AMD)
+	arguments[1].integer.integer = uuid == kLPS0Intel ? 1 : 0;
 	arguments[2].integer.object_type = ACPI_TYPE_INTEGER;
 	arguments[2].integer.integer = function;
 	arguments[3].package.object_type = ACPI_TYPE_PACKAGE;
@@ -285,12 +292,23 @@ lps0_probe()
 
 	if (lps0_call(kLPS0AMD, 0, &sLPS0MaskAMD) != B_OK || (sLPS0MaskAMD & 1) == 0)
 		sLPS0MaskAMD = 0;
+	if (gCPU[0].arch.vendor == VENDOR_INTEL) {
+		void* settings = load_driver_settings("suspend");
+		bool wanted = get_driver_boolean_parameter(settings, "intel_lps0",
+			true, true);
+		unload_driver_settings(settings);
+		if (wanted && (lps0_call(kLPS0Intel, 0, &sLPS0MaskIntel) != B_OK
+				|| (sLPS0MaskIntel & 1) == 0)) {
+			sLPS0MaskIntel = 0;
+		}
+	}
 	if (lps0_call(kLPS0Microsoft, 0, &sLPS0MaskMicrosoft) != B_OK
 		|| (sLPS0MaskMicrosoft & 1) == 0) {
 		sLPS0MaskMicrosoft = 0;
 	}
-	INFO("LPS0 device %s, AMD functions %#" B_PRIx32 ", Microsoft %#"
-		B_PRIx32 "\n", sLPS0Path, sLPS0MaskAMD, sLPS0MaskMicrosoft);
+	INFO("LPS0 device %s, AMD functions %#" B_PRIx32 ", Intel %#" B_PRIx32
+		", Microsoft %#" B_PRIx32 "\n", sLPS0Path, sLPS0MaskAMD,
+		sLPS0MaskIntel, sLPS0MaskMicrosoft);
 }
 
 
@@ -303,10 +321,152 @@ lps0_amd(uint32 function)
 
 
 static void
+lps0_intel(uint32 function)
+{
+	if ((sLPS0MaskIntel & (1u << function)) == 0)
+		return;
+
+	status_t status = lps0_call(kLPS0Intel, function, NULL);
+	if (status != B_OK)
+		INFO("Intel LPS0 function %" B_PRIu32 ": %s\n", function, strerror(status));
+}
+
+
+static void
 lps0_microsoft(uint32 function)
 {
 	if ((sLPS0MaskMicrosoft & (1u << function)) != 0)
 		lps0_call(kLPS0Microsoft, function, NULL);
+}
+
+
+//	#pragma mark - Intel low power idle residency
+
+
+// ACPI Low Power Idle Table, native C-state descriptor (type 0).
+struct lpit_native {
+	uint32		type;
+	uint32		length;
+	uint16		id;
+	uint16		reserved;
+	uint32		flags;
+	acpi_gas	trigger;
+	uint32		minimum_residency;
+	uint32		latency;
+	acpi_gas	counter;
+	uint64		frequency;
+} _PACKED;
+
+static volatile const uint32* sSLPS0;
+static uint64 sSLPS0Frequency;
+static bool sLPITProbed;
+
+
+static void
+lpit_probe()
+{
+	if (sLPITProbed || gCPU[0].arch.vendor != VENDOR_INTEL)
+		return;
+	sLPITProbed = true;
+
+	void* table;
+	if (sACPI->get_table("LPIT", 0, &table) != B_OK)
+		return;
+	const acpi_descriptor_header* header = (const acpi_descriptor_header*)table;
+	if (header->length < sizeof(*header))
+		return;
+	const uint8* bytes = (const uint8*)table;
+	uint8 checksum = 0;
+	for (uint32 i = 0; i < header->length; i++)
+		checksum += bytes[i];
+	if (checksum != 0)
+		return;
+
+	// The system memory counter measures platform sleep. A fixed hardware
+	// counter in the same table can measure just the CPU package instead.
+	uint32 offset = sizeof(*header);
+	while (header->length - offset >= sizeof(lpit_native)) {
+		const lpit_native* state = (const lpit_native*)(bytes + offset);
+		if (state->length < sizeof(lpit_native)
+			|| state->length > header->length - offset) {
+			break;
+		}
+		offset += state->length;
+		if (state->type != 0 || state->flags != 0 || state->frequency == 0)
+			continue;
+		const acpi_gas& counter = state->counter;
+		if (counter.address_space_id != ACPI_ADR_SPACE_SYSTEM_MEMORY
+			|| counter.bit_width != 32 || counter.bit_offset != 0
+			|| (counter.access_size != 0 && counter.access_size != 3)
+			|| counter.address == 0 || (counter.address & 3) != 0) {
+			continue;
+		}
+
+		phys_addr_t page = counter.address & ~(phys_addr_t)(B_PAGE_SIZE - 1);
+		void* address;
+		if (map_physical_memory("LPIT SLP_S0", page, B_PAGE_SIZE,
+				B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA, &address) < 0) {
+			return;
+		}
+		sSLPS0 = (volatile const uint32*)((uint8*)address
+			+ (counter.address - page));
+		sSLPS0Frequency = state->frequency;
+		INFO("LPIT SLP_S0 counter at %" B_PRIu64 " Hz, trigger %#" B_PRIx64
+			"\n", sSLPS0Frequency, state->trigger.address);
+		return;
+	}
+}
+
+
+// The core can reach C7 while a device keeps the whole package in C2.
+// Only sample these model-specific counters on native Tiger Lake-U.
+struct intel_idle_sample {
+	uint64	tsc;
+	uint64	core_c7;
+	uint64	package[7];
+};
+
+
+static bool
+intel_idle_sample_supported()
+{
+	const arch_cpu_info& cpu = gCPU[0].arch;
+	return sSLPS0 != NULL && cpu.vendor == VENDOR_INTEL && cpu.family == 6
+		&& (cpu.model | (cpu.extended_model << 4)) == 0x8c
+		&& !x86_check_feature(IA32_FEATURE_EXT_HYPERVISOR, FEATURE_EXT);
+}
+
+
+static void
+intel_read_idle(intel_idle_sample& sample)
+{
+	// Intel SDM vol. 4, MSR_CORE_C7_RESIDENCY, MSR_PKG_Cn_RESIDENCY.
+	static const uint32 kPackageMSRs[] = {
+		0x60d, 0x3f8, 0x3f9, 0x3fa, 0x630, 0x631, 0x632
+	};
+	sample.tsc = x86_read_msr(IA32_MSR_TSC);
+	sample.core_c7 = x86_read_msr(0x3fe);
+	for (uint32 i = 0; i < B_COUNT_OF(kPackageMSRs); i++)
+		sample.package[i] = x86_read_msr(kPackageMSRs[i]);
+}
+
+
+static void
+intel_report_idle(const intel_idle_sample& before, const intel_idle_sample& after)
+{
+	if (after.tsc <= before.tsc + 100)
+		return;
+	uint64 percent = (after.tsc - before.tsc) / 100;
+	char states[96] = {};
+	static const int kStates[] = { 2, 3, 6, 7, 8, 9, 10 };
+	for (uint32 i = 0; i < B_COUNT_OF(kStates); i++) {
+		char state[32];
+		snprintf(state, sizeof(state), " PC%d %" B_PRIu64 "%%", kStates[i],
+			(after.package[i] - before.package[i]) / percent);
+		strlcat(states, state, sizeof(states));
+	}
+	INFO("boot core C7 %" B_PRIu64 "%%, package residency:%s\n",
+		(after.core_c7 - before.core_c7) / percent, states);
 }
 
 
@@ -601,10 +761,39 @@ rtc_alarm_event(void* /*data*/)
 }
 
 
+static uint32
+rtc_decode(uint8 value, uint8 statusB)
+{
+	return (statusB & 0x04) != 0 ? value : (value >> 4) * 10 + (value & 0x0f);
+}
+
+
+static uint32
+rtc_seconds_of_day(uint8 statusB)
+{
+	// Don't mix the seconds before a rollover with the new minutes.
+	uint8 hourValue, minute, second;
+	for (int32 attempt = 0; attempt < 3; attempt++) {
+		for (int32 i = 0; i < 10000 && (rtc_read(0x0a) & 0x80) != 0; i++)
+			spin(1);
+		second = rtc_read(0x00);
+		minute = rtc_read(0x02);
+		hourValue = rtc_read(0x04);
+		if (rtc_read(0x00) == second && (rtc_read(0x0a) & 0x80) == 0)
+			break;
+	}
+	uint32 hour = rtc_decode(hourValue & 0x7f, statusB);
+	if ((statusB & 0x02) == 0)
+		hour = hour % 12 + ((hourValue & 0x80) != 0 ? 12 : 0);
+	return (hour * 60 + rtc_decode(minute, statusB)) * 60
+		+ rtc_decode(second, statusB);
+}
+
+
 /*!	Sets the alarm \a seconds (less than a day) from now; the SCI handler
 	must be installed. */
 static bool
-rtc_arm_alarm(uint32 seconds)
+rtc_arm_alarm(uint32 seconds, uint32* _now = NULL)
 {
 	if (seconds >= 24 * 60 * 60)
 		return false;
@@ -615,29 +804,20 @@ rtc_arm_alarm(uint32 seconds)
 	if (sACPI->get_table("FACP", 0, &table) == B_OK)
 		dayAlarm = *((uint8*)table + 106);
 
-	// wait out an update in progress
-	for (int32 i = 0; i < 10000 && (rtc_read(0x0a) & 0x80) != 0; i++)
-		spin(1);
-
 	uint8 statusB = rtc_read(0x0b);
 	bool binary = (statusB & 0x04) != 0;
 	bool twelveHour = (statusB & 0x02) == 0;
-	auto fromRTC = [binary](uint8 value) {
-		return binary ? value : (value >> 4) * 10 + (value & 0x0f);
-	};
 	auto toRTC = [binary](uint32 value) {
 		return (uint8)(binary ? value : ((value / 10) << 4) | (value % 10));
 	};
 
-	uint8 hourValue = rtc_read(0x04);
-	uint32 hour = fromRTC(hourValue & 0x7f);
-	if (twelveHour)
-		hour = hour % 12 + ((hourValue & 0x80) != 0 ? 12 : 0);
-	uint32 time = (hour * 60 + fromRTC(rtc_read(0x02))) * 60
-		+ fromRTC(rtc_read(0x00)) + seconds;
-	uint32 day = fromRTC(rtc_read(0x07));
-	uint32 month = fromRTC(rtc_read(0x08));
-	uint32 year = fromRTC(rtc_read(0x09));
+	uint32 now = rtc_seconds_of_day(statusB);
+	if (_now != NULL)
+		*_now = now;
+	uint32 time = now + seconds;
+	uint32 day = rtc_decode(rtc_read(0x07), statusB);
+	uint32 month = rtc_decode(rtc_read(0x08), statusB);
+	uint32 year = rtc_decode(rtc_read(0x09), statusB);
 
 	if (time >= 24 * 60 * 60) {
 		time -= 24 * 60 * 60;
@@ -1699,6 +1879,7 @@ x86_suspend_enter_s2idle(x86_suspend_s2idle_args* args)
 		acpiPutter(B_ACPI_MODULE_NAME);
 
 	lps0_probe();
+	lpit_probe();
 	pmc_probe();
 	lid_probe();
 	if (sSCI < 0)
@@ -1776,15 +1957,18 @@ x86_suspend_enter_s2idle(x86_suspend_s2idle_args* args)
 	// as Linux's acpi_s2idle_prepare_late() and amd_pmc_s2idle_prepare()
 	if (sLPS0Path[0] != '\0') {
 		lps0_amd(LPS0_AMD_SCREEN_OFF);
-		lps0_microsoft(LPS0_MS_SCREEN_OFF);
+		lps0_intel(LPS0_SCREEN_OFF);
+		lps0_microsoft(LPS0_SCREEN_OFF);
 		lps0_amd(LPS0_AMD_ENTRY);
 		lps0_microsoft(LPS0_MS_STANDBY_ENTRY);
-		lps0_microsoft(LPS0_MS_ENTRY);
+		lps0_microsoft(LPS0_ENTRY);
+		lps0_intel(LPS0_ENTRY);
 	}
 	device_manager_suspend_trace("LPS0 entry calls done");
 	pmc_start_log();
 	status_t hintStatus = pmc_send(AMD_PMC_MSG_OS_HINT, 1);
-	device_manager_suspend_trace("OS hint: %s", strerror(hintStatus));
+	if (sPMC != NULL)
+		device_manager_suspend_trace("OS hint: %s", strerror(hintStatus));
 	uint64 entryBefore = fch_time(AMD_FCH_S0I3_ENTRY);
 
 	install_io_interrupt_handler(sSCI, &sci_wake, NULL, 0);
@@ -1796,16 +1980,17 @@ x86_suspend_enter_s2idle(x86_suspend_s2idle_args* args)
 	bool ignoreLid = (flags & X86_SUSPEND_IGNORE_LID) != 0;
 	bool pollLid = !ignoreLid && sLidPath[0] != '\0';
 	uint32 alarmSeconds = args->timeout_ms != 0
-		? (args->timeout_ms + 1999) / 1000 : 0;
+		? ((uint64)args->timeout_ms + 1999) / 1000 : 0;
 		// what is left of the timeout, 0 none
 	uint32 armedSeconds = 0;
+	uint32 armedAt = 0;
 	atomic_set(&sAlarmFired, 0);
 	bool rtcAlarm = false;
 	if ((alarmSeconds != 0 || pollLid)
 		&& sACPI->install_fixed_event_handler(ACPI_EVENT_RTC,
 			&rtc_alarm_event, NULL) == B_OK) {
 		armedSeconds = alarm_period(alarmSeconds, pollLid);
-		rtcAlarm = rtc_arm_alarm(armedSeconds);
+		rtcAlarm = rtc_arm_alarm(armedSeconds, &armedAt);
 		if (!rtcAlarm)
 			sACPI->remove_fixed_event_handler(ACPI_EVENT_RTC, &rtc_alarm_event);
 	}
@@ -1855,6 +2040,11 @@ x86_suspend_enter_s2idle(x86_suspend_s2idle_args* args)
 	uint32 rounds = 0;
 	uint32 ignoredWakeups = 0;
 	uint64 lastEntry = entryBefore;
+	uint32 slpS0Before = sSLPS0 != NULL ? *sSLPS0 : 0;
+	intel_idle_sample idleBefore, idleAfter;
+	bool sampleIdle = intel_idle_sample_supported();
+	if (sampleIdle)
+		intel_read_idle(idleBefore);
 	while (true) {
 		while (atomic_get(&sWakeReason) == 0
 			&& atomic_get(&sAlarmFired) == 0) {
@@ -1895,13 +2085,21 @@ x86_suspend_enter_s2idle(x86_suspend_s2idle_args* args)
 		}
 		// (the alarm's SCI may have been taken for another one)
 		if (atomic_get(&sAlarmFired) != 0) {
+			// Mask and acknowledge the old alarm before clearing our flags.
+			// A single alarm can raise the fixed event more than once. Charge
+			// the timeout for actual RTC time, even if the TSC stood still.
+			rtc_disarm_alarm();
 			if (alarmSeconds != 0) {
-				alarmSeconds -= std::min(alarmSeconds, armedSeconds);
+				uint32 now = rtc_seconds_of_day(rtc_read(0x0b));
+				uint32 elapsed = (now + 86400 - armedAt) % 86400;
+				alarmSeconds -= std::min(alarmSeconds, elapsed);
 				if (alarmSeconds == 0) {
 					atomic_set(&sWakeReason, X86_S2IDLE_WAKE_TIMEOUT);
 					break;
 				}
 			}
+			atomic_set(&sAlarmFired, 0);
+			atomic_set(&sWakeReason, 0);
 			lidPolls++;
 			mostLookRounds = std::max(mostLookRounds, lookRounds);
 			if (lookRounds > 10 && busyLooks++ == 0)
@@ -1913,9 +2111,7 @@ x86_suspend_enter_s2idle(x86_suspend_s2idle_args* args)
 				break;
 			}
 			armedSeconds = alarm_period(alarmSeconds, pollLid);
-			atomic_set(&sAlarmFired, 0);
-			atomic_set(&sWakeReason, 0);
-			rtc_arm_alarm(armedSeconds);
+			rtc_arm_alarm(armedSeconds, &armedAt);
 			continue;
 		}
 		if (atomic_get(&sWakeReason) != X86_S2IDLE_WAKE_SCI
@@ -1931,6 +2127,9 @@ x86_suspend_enter_s2idle(x86_suspend_s2idle_args* args)
 	}
 	atomic_set(&sActive, 0);
 	bigtime_t slept = system_time() - start;
+	uint32 slpS0After = sSLPS0 != NULL ? *sSLPS0 : 0;
+	if (sampleIdle)
+		intel_read_idle(idleAfter);
 
 	{
 		// the timers that came due get handled now
@@ -1973,10 +2172,12 @@ x86_suspend_enter_s2idle(x86_suspend_s2idle_args* args)
 	// as Linux's amd_pmc_s2idle_restore() and acpi_s2idle_restore_early()
 	if (sLPS0Path[0] != '\0') {
 		lps0_amd(LPS0_AMD_EXIT);
-		lps0_microsoft(LPS0_MS_EXIT);
+		lps0_intel(LPS0_EXIT);
+		lps0_microsoft(LPS0_EXIT);
 		lps0_microsoft(LPS0_MS_TURN_ON_DISPLAY);
 		lps0_microsoft(LPS0_MS_STANDBY_EXIT);
-		lps0_microsoft(LPS0_MS_SCREEN_ON);
+		lps0_microsoft(LPS0_SCREEN_ON);
+		lps0_intel(LPS0_SCREEN_ON);
 		lps0_amd(LPS0_AMD_SCREEN_ON);
 	}
 
@@ -2020,15 +2221,25 @@ x86_suspend_enter_s2idle(x86_suspend_s2idle_args* args)
 	args->s0i3_blockers = blockers;
 
 	INFO("woke up (%s%s) after %" B_PRIdBIGTIME " ms, %" B_PRIu32 " rounds, %"
-		B_PRIu32 " SCIs slept through; OS hint %s/%s; S0i3 %s (%" B_PRIu64
-		" ms of the last); PMC idle mask %#" B_PRIx32 "\n",
+		B_PRIu32 " SCIs slept through\n",
 		args->wake_reason == X86_S2IDLE_WAKE_SCI ? "SCI" : "timeout",
 		atomic_get(&sAlarmFired) != 0 ? ", RTC alarm"
 			: rtcAlarm ? "" : ", no RTC alarm",
-		slept / 1000, rounds, ignoredWakeups, strerror(hintStatus),
-		strerror(exitHintStatus),
-		args->s0i3_entered ? "entered" : "not entered", args->s0i3_us / 1000,
-		idleMask);
+		slept / 1000, rounds, ignoredWakeups);
+	if (sPMC != NULL) {
+		INFO("OS hint %s/%s; S0i3 %s (%" B_PRIu64 " ms of the last); "
+			"PMC idle mask %#" B_PRIx32 "\n", strerror(hintStatus),
+			strerror(exitHintStatus), args->s0i3_entered ? "entered" : "not entered",
+			args->s0i3_us / 1000, idleMask);
+	}
+	if (sSLPS0 != NULL && slpS0Before != UINT32_MAX && slpS0After != UINT32_MAX) {
+		// Unsigned subtraction also handles a wrap during the sleep.
+		uint32 ticks = slpS0After - slpS0Before;
+		INFO("SLP_S0 residency %" B_PRIu64 " ms (%" B_PRIu32 " ticks)\n",
+			(uint64)ticks * 1000 / sSLPS0Frequency, ticks);
+	}
+	if (sampleIdle)
+		intel_report_idle(idleBefore, idleAfter);
 	if (lidPolls != 0)
 		INFO("looked at the lid %" B_PRIu32 " times\n", lidPolls);
 	if (fanFirst >= 0) {

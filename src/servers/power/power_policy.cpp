@@ -307,9 +307,10 @@ PowerPolicy::_LidClosed(lid_action action, bool clamshell)
 	}
 
 	BScreen screen;
-	screen.SetDPMS(B_DPMS_OFF);
-	if (action != kLidSleep)
+	if (action != kLidSleep) {
+		screen.SetDPMS(B_DPMS_OFF);
 		return;
+	}
 
 	// Wired network interfaces sleep down: their drivers can power the
 	// PHY off then (no link, no wake-on-LAN, no link lights), and the
@@ -332,6 +333,9 @@ PowerPolicy::_LidClosed(lid_action action, bool clamshell)
 	// lid is opened, or until it is on an external display.
 	bool deep = false;
 	while (true) {
+		// A device or the screen blanker can bring the display back during
+		// a wake with the lid still closed, including the change of stage.
+		screen.SetDPMS(B_DPMS_OFF);
 		bigtime_t timeout = 0;
 		if (!deep && deepAt != 0)
 			timeout = std::max(deepAt - real_time_clock_usecs(),
@@ -719,10 +723,12 @@ PowerPolicy::_Sleep(bool deep, bigtime_t timeout)
 
 	BAutolock _(fLock);
 	fWokeUp = system_time();
-	printf("power_daemon: woke up from a%s sleep after %" B_PRIu64 " s, S0i3 "
-		"%s (kept out by %#" B_PRIx32 ")\n", deep ? " deep" : "",
-		args.slept_us / 1000000, args.s0i3_entered ? "entered" : "not entered",
-		args.s0i3_blockers);
+	printf("power_daemon: woke up from a%s sleep after %" B_PRIu64 " s\n",
+		deep ? " deep" : "", args.slept_us / 1000000);
+	if (args.s0i3_entered || args.s0i3_blockers != 0 || args.pmc_idle_mask != 0) {
+		printf("power_daemon: S0i3 %s (kept out by %#" B_PRIx32 ")\n",
+			args.s0i3_entered ? "entered" : "not entered", args.s0i3_blockers);
+	}
 	// (the RTC alarm or the deadline, which do not come early)
 	if (args.wake_reason == X86_S2IDLE_WAKE_TIMEOUT && forTimeout)
 		return kSleepTimedOut;
