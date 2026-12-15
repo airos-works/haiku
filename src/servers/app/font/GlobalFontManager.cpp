@@ -716,26 +716,31 @@ GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry)
 	if (status < B_OK)
 		return status;
 
-	FT_Face face;
-	FT_Error error = FT_New_Face(gFreeTypeLibrary, path.Path(), -1, &face);
-	if (error != 0)
-		return B_ERROR;
-	FT_Long count = face->num_faces;
-	FT_Done_Face(face);
-
-	for (FT_Long i = 0; i < count; i++) {
-		FT_Error error = FT_New_Face(gFreeTypeLibrary, path.Path(), -(i + 1), &face);
-		if (error != 0)
-			return B_ERROR;
-		uint32 variableCount = (face->style_flags & 0x7fff0000) >> 16;
-		FT_Done_Face(face);
-
-		uint32 j = variableCount == 0 ? 0 : 1;
-		do {
+	// Opening face 0 tells us how many faces the file contains. An ordinary
+	// font can be registered directly, without opening it twice more just
+	// to count faces and named instances.
+	FT_Long faceCount = 1;
+	for (FT_Long i = 0; i < faceCount; i++) {
+		uint32 instanceCount = 0;
+		for (uint32 j = 0; j <= instanceCount; j++) {
+			FT_Face face;
 			FT_Long faceIndex = i | (j << 16);
-			error = FT_New_Face(gFreeTypeLibrary, path.Path(), faceIndex, &face);
-			if (error != 0)
+			if (FT_New_Face(gFreeTypeLibrary, path.Path(), faceIndex,
+					&face) != 0) {
 				return B_ERROR;
+			}
+
+			if (j == 0) {
+				if (i == 0)
+					faceCount = face->num_faces;
+				instanceCount = (face->style_flags & 0x7fff0000) >> 16;
+				if (instanceCount > 0) {
+					// For variable fonts register only the named instances,
+					// including the default instance, as before.
+					FT_Done_Face(face);
+					continue;
+				}
+			}
 
 			// The style only keeps what it needs from the face: an open
 			// face per installed style would map and keep part of every
@@ -743,16 +748,12 @@ GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry)
 			uint16 familyID, styleID;
 			status = FontManager::_AddFont(face, nodeRef, path.Path(),
 				familyID, styleID, true);
-			if (status == B_NAME_IN_USE) {
-				status = B_OK;
-				j++;
+			if (status == B_NAME_IN_USE)
 				continue;
-			}
 			if (status < B_OK)
 				return status;
 			directory.styles.AddItem(GetStyle(familyID, styleID));
-			j++;
-		} while (j <= variableCount);
+		}
 	}
 
 	return B_OK;
