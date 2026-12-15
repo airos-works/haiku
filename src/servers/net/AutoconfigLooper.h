@@ -37,6 +37,7 @@ private:
 			void				_ConfigureIPv4Failed();
 			void				_ReadyToRun();
 			void				_NetworkMonitorNotification(BMessage* message);
+			bool				_DevicesSuspended();
 			void				_CheckConfiguration();
 			void				_CheckWirelessLink();
 			void				_RestartWireless(const char* reason,
@@ -52,6 +53,7 @@ private:
 				// when the link last came or went
 			bool				fHadLink;
 			bigtime_t			fLastLinkCheck;
+			uint32				fSuspendGeneration;
 			int32				fRestarts;
 				// restarts of a wireless interface since it last had a
 				// lease

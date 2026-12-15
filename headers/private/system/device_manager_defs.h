@@ -17,6 +17,9 @@
 #define DM_GET_NEXT_CHILD		3
 #define DM_GET_NEXT_ATTRIBUTE	4
 #define DM_GET_DRIVER_PATH		5
+#define DM_GET_SUSPEND_GENERATION	6
+	// uint32, incremented before suspending devices and again after
+	// resuming them. An odd value means the devices are unavailable.
 
 typedef addr_t device_node_cookie;
 

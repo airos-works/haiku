@@ -222,6 +222,7 @@ enum node_flags {
 
 static device_node *sRootNode;
 static recursive_lock sLock;
+static int32 sSuspendGeneration;
 static int32 sNextNodeID = 1;
 static bool sNodeTreeBuilt = false;
 	// set once device_manager_init() has registered every node
@@ -376,6 +377,18 @@ static status_t
 control_device_manager(const char* subsystem, uint32 function, void* buffer,
 	size_t bufferSize)
 {
+	// A service checking whether to touch a device should not have to
+	// wait for the suspend or resume hooks to finish under sLock.
+	if (function == DM_GET_SUSPEND_GENERATION) {
+		if (!IS_USER_ADDRESS(buffer))
+			return B_BAD_ADDRESS;
+		if (bufferSize != sizeof(uint32))
+			return B_BAD_VALUE;
+
+		uint32 generation = (uint32)atomic_get(&sSuspendGeneration);
+		return user_memcpy(buffer, &generation, sizeof(generation));
+	}
+
 	RecursiveLocker _(sLock);
 
 	switch (function) {
@@ -2872,6 +2885,7 @@ status_t
 device_manager_suspend(int32 state, uint32 flags)
 {
 	RecursiveLocker _(sLock);
+	atomic_add(&sSuspendGeneration, 1);
 	sLightSleep = (flags & DEVICE_MANAGER_LIGHT_SLEEP) != 0;
 
 	// A driver that does not come back from a suspend can be left out:
@@ -2981,5 +2995,6 @@ device_manager_resume(uint32 flags)
 	}
 
 	atomic_add(&sResumesFinished, 1);
+	atomic_add(&sSuspendGeneration, 1);
 	return B_OK;
 }

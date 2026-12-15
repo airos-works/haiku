@@ -26,6 +26,9 @@
 #include <NetworkInterface.h>
 #include <NetworkNotifications.h>
 
+#include <device_manager_defs.h>
+#include <syscalls.h>
+
 #include "DHCPClient.h"
 #include "NetServer.h"
 
@@ -59,6 +62,7 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device)
 	fLinkChanged(system_time()),
 	fHadLink(false),
 	fLastLinkCheck(0),
+	fSuspendGeneration(0),
 	fRestarts(0)
 {
 	BMessage ready(kMsgReadyToRun);
@@ -291,6 +295,28 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 }
 
 
+/*!	The driver takes its interface down for sleep. A lid check can run
+	this looper every 30 seconds, often enough to restart the interface
+	while the devices are still suspended. Give it the full time to come
+	back after resume even if no check ran during the sleep.
+*/
+bool
+AutoconfigLooper::_DevicesSuspended()
+{
+	uint32 generation;
+	if (_kern_generic_syscall(DEVICE_MANAGER_SYSCALLS, DM_GET_SUSPEND_GENERATION,
+			&generation, sizeof(generation)) != B_OK) {
+		return false;
+	}
+
+	if (generation != fSuspendGeneration) {
+		fSuspendGeneration = generation;
+		fLinkChanged = system_time();
+	}
+	return (generation & 1) != 0;
+}
+
+
 void
 AutoconfigLooper::_CheckConfiguration()
 {
@@ -306,8 +332,7 @@ AutoconfigLooper::_CheckConfiguration()
 void
 AutoconfigLooper::_CheckWirelessLink()
 {
-	// The system time goes on in a sleep, where the interface is down on
-	// purpose: after a gap in these checks the wait starts again.
+	// Keep the gap check for an older kernel or a delayed looper.
 	bigtime_t now = system_time();
 	if (fLastLinkCheck != 0
 		&& now - fLastLinkCheck > 3 * kCheckConfigurationInterval) {
@@ -360,6 +385,11 @@ AutoconfigLooper::_CheckWirelessLink()
 void
 AutoconfigLooper::_RestartWireless(const char* reason, bigtime_t since)
 {
+	// The interface queries may have spanned a sleep.
+	uint32 generation = fSuspendGeneration;
+	if (_DevicesSuspended() || generation != fSuspendGeneration)
+		return;
+
 	syslog(LOG_NOTICE, "%s: %s %" B_PRIdBIGTIME " s after the link %s: "
 		"restarting the interface (restart %" B_PRId32 ")\n", fDevice.String(),
 		reason, since / 1000000,
@@ -404,6 +434,8 @@ AutoconfigLooper::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgCheckConfiguration:
+			if (_DevicesSuspended())
+				break;
 			_CheckConfiguration();
 			_CheckWirelessLink();
 			break;
