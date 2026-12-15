@@ -60,8 +60,9 @@ extern "C" {
 #define INFO(x...)	dprintf("apple_pcie: " x)
 #define ERROR(x...)	dprintf("apple_pcie: " x)
 
-#define APPLE_PCIE_DRIVER_MODULE_NAME "busses/pci/apple/driver_v1"
-#define APPLE_PCIE_DMA_MODULE_NAME "busses/pci/apple/dma_v1"
+// The module loader resolves the prefix to the installed add-on after mount.
+#define APPLE_PCIE_DRIVER_MODULE_NAME "busses/pci/apple_pcie/driver_v1"
+#define APPLE_PCIE_DMA_MODULE_NAME "busses/pci/apple_pcie/dma_v1"
 
 
 extern void* gFDT;
