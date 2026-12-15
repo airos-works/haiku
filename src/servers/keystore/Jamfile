@@ -2,6 +2,7 @@ SubDir HAIKU_TOP src servers keystore ;
 
 UsePrivateHeaders app ;
 UsePrivateHeaders shared ;
+UsePrivateHeaders storage ;
 
 Application keystore_server :
 	AppAccessRequestWindow.cpp

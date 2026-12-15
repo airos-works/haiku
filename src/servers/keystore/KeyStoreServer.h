@@ -7,7 +7,7 @@
 
 
 #include <Application.h>
-#include <File.h>
+#include <FdIO.h>
 #include <Key.h>
 #include <ObjectList.h>
 
@@ -22,6 +22,8 @@ class KeyStoreServer : public BApplication {
 public:
 									KeyStoreServer();
 virtual								~KeyStoreServer();
+
+		bool						IsReady() const { return fMasterKeyring != NULL; }
 
 virtual	void						MessageReceived(BMessage* message);
 
@@ -57,7 +59,7 @@ private:
 
 		Keyring*					fMasterKeyring;
 		KeyringList					fKeyrings;
-		BFile						fKeyStoreFile;
+		BFdIO						fKeyStoreFile;
 };
 
 

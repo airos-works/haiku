@@ -9,10 +9,10 @@
 #include "AppAccessRequestWindow.h"
 #include "KeyRequestWindow.h"
 #include "Keyring.h"
+#include "KeyStoreDatabase.h"
 
 #include <KeyStoreDefs.h>
 
-#include <Directory.h>
 #include <Entry.h>
 #include <FindDirectory.h>
 #include <Path.h>
@@ -67,27 +67,26 @@ KeyStoreServer::KeyStoreServer()
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK)
 		return;
 
-	BDirectory settingsDir(path.Path());
-	path.Append("system");
-	if (!settingsDir.Contains(path.Path()))
-		settingsDir.CreateDirectory(path.Path(), NULL);
+	int fd = KeyStoreDatabase::Open(path.Path());
+	if (fd < 0) {
+		perror("keystore_server: cannot open private key store");
+		return;
+	}
+	fKeyStoreFile.SetTo(fd, true);
 
-	settingsDir.SetTo(path.Path());
-	path.Append("keystore");
-	if (!settingsDir.Contains(path.Path()))
-		settingsDir.CreateDirectory(path.Path(), NULL);
-
-	settingsDir.SetTo(path.Path());
-	path.Append("keystore_database");
-
-	fKeyStoreFile.SetTo(path.Path(), B_READ_WRITE
-		| (settingsDir.Contains(path.Path()) ? 0 : B_CREATE_FILE));
-
-	_ReadKeyStoreDatabase();
+	off_t size;
+	if (fKeyStoreFile.GetSize(&size) != B_OK)
+		return;
+	if (size == 0) {
+		if (_WriteKeyStoreDatabase() != B_OK)
+			return;
+	} else if (_ReadKeyStoreDatabase() != B_OK)
+		return;
 
 	if (fMasterKeyring == NULL) {
 		fMasterKeyring = new(std::nothrow) Keyring(kMasterKeyringName);
-		fKeyrings.BinaryInsert(fMasterKeyring, &Keyring::Compare);
+		if (fMasterKeyring != NULL)
+			fKeyrings.BinaryInsert(fMasterKeyring, &Keyring::Compare);
 	}
 }
 
@@ -478,8 +477,7 @@ KeyStoreServer::_ReadKeyStoreDatabase()
 	status_t result = keystore.Unflatten(&fKeyStoreFile);
 	if (result != B_OK) {
 		printf("failed to read keystore database\n");
-		_WriteKeyStoreDatabase();
-			// Reinitializes the database.
+		// Preserve an unreadable database for recovery.
 		return result;
 	}
 
@@ -793,6 +791,11 @@ main(int argc, char* argv[])
 	KeyStoreServer* app = new(std::nothrow) KeyStoreServer();
 	if (app == NULL)
 		return 1;
+
+	if (!app->IsReady()) {
+		delete app;
+		return 1;
+	}
 
 	app->Run();
 	delete app;
