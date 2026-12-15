@@ -11,6 +11,9 @@
 #include <string.h>
 
 #include <dirent.h>
+#include <unistd.h>
+
+#include <file_systems/fs_ops_support.h>
 
 #include <util/kernel_cpp.h>
 #include <util/AutoLock.h>
@@ -170,6 +173,7 @@ public:
 		void				SetName(const char *name);
 		status_t			GetName(char *buffer, size_t bufferSize);
 
+		status_t			CheckAccess(int mode);
 		status_t			ReadStat(struct stat *stat);
 		status_t			WriteStat(const struct stat *stat, uint32 statMask);
 
@@ -322,8 +326,8 @@ OverlayInode::OverlayInode(OverlayVolume *volume, fs_vnode *superVnode,
 		fStat.st_ino = fInodeNumber;
 		fStat.st_mode = mode;
 		fStat.st_nlink = 1;
-		fStat.st_uid = 0;
-		fStat.st_gid = 0;
+		fStat.st_uid = geteuid();
+		fStat.st_gid = getegid();
 		fStat.st_size = 0;
 		fStat.st_rdev = 0;
 		fStat.st_blksize = 1024;
@@ -594,6 +598,20 @@ OverlayInode::GetName(char *buffer, size_t bufferSize)
 }
 
 
+// The lower volume knows neither the virtual nodes nor chmod/chown changes
+// made since boot. Always use the overlay's current ownership and mode.
+status_t
+OverlayInode::CheckAccess(int mode)
+{
+	RecursiveLocker locker(fLock);
+	status_t status = _PopulateStat();
+	if (status != B_OK)
+		return status;
+	return check_access_permissions(mode, fStat.st_mode, fStat.st_gid,
+		fStat.st_uid);
+}
+
+
 status_t
 OverlayInode::ReadStat(struct stat *stat)
 {
@@ -614,8 +632,13 @@ OverlayInode::WriteStat(const struct stat *stat, uint32 statMask)
 		return B_UNSUPPORTED;
 
 	RecursiveLocker locker(fLock);
-	if (!fHasStat)
-		_PopulateStat();
+	status_t status = _PopulateStat();
+	if (status != B_OK)
+		return status;
+	status = check_write_stat_permissions(fStat.st_gid, fStat.st_uid,
+		fStat.st_mode, statMask, stat);
+	if (status != B_OK)
+		return status;
 
 	bool sizeChanged = false;
 	if (statMask & B_STAT_SIZE) {
@@ -1129,13 +1152,11 @@ status_t
 OverlayInode::OpenDir(void **cookie, bool attribute)
 {
 	RecursiveLocker locker(fLock);
-	if (!attribute) {
-		if (!fHasStat)
-			_PopulateStat();
-
-		if (!S_ISDIR(fStat.st_mode))
-			return B_NOT_A_DIRECTORY;
-	}
+	status_t status = CheckAccess(R_OK);
+	if (status != B_OK)
+		return status;
+	if (!attribute && !S_ISDIR(fStat.st_mode))
+		return B_NOT_A_DIRECTORY;
 
 	if (!attribute && !fHasDirents)
 		_PopulateDirents();
@@ -1328,6 +1349,9 @@ OverlayInode::RemoveEntry(const char *name, overlay_dirent **_entry,
 		return B_NOT_ALLOWED;
 
 	RecursiveLocker locker(fLock);
+	status_t status = CheckAccess(attribute ? W_OK : W_OK | X_OK);
+	if (status != B_OK)
+		return status;
 	if (!attribute && !fHasDirents)
 		_PopulateDirents();
 	else if (attribute && !fHasAttributeDirents)
@@ -1519,7 +1543,6 @@ OverlayInode::_PopulateStat()
 	if (fHasStat)
 		return B_OK;
 
- 	fHasStat = true;
 	if (fIsAttribute) {
 		if (fName == NULL || fSuperVnode.ops->open_attr == NULL
 			|| fSuperVnode.ops->read_attr_stat == NULL)
@@ -1544,7 +1567,8 @@ OverlayInode::_PopulateStat()
 				cookie);
 		}
 
-		return B_OK;
+		fHasStat = result == B_OK;
+		return result;
 	}
 
 	if (fSuperVnode.ops->read_stat == NULL)
@@ -1552,6 +1576,7 @@ OverlayInode::_PopulateStat()
 
 	status_t result = fSuperVnode.ops->read_stat(SuperVolume(), &fSuperVnode,
 		&fStat);
+	fHasStat = result == B_OK;
 	if (result == B_OK)
 		fOriginalNodeLength = fStat.st_size;
 
@@ -1749,10 +1774,9 @@ OverlayInode::_CreateCommon(const char *name, int type, int perms,
 {
 	RecursiveLocker entryLocker(fVolume->entryLock);
 	RecursiveLocker locker(fLock);
-	status_t result;
-
-	if (!fHasStat)
-		_PopulateStat();
+	status_t result = CheckAccess(attribute ? W_OK : W_OK | X_OK);
+	if (result != B_OK)
+		return result;
 
 	if (!attribute && !S_ISDIR(fStat.st_mode))
 		return B_NOT_A_DIRECTORY;
@@ -2145,7 +2169,10 @@ overlay_rename(fs_volume *volume, fs_vnode *vnode,
 	RecursiveLocker entryLocker(((OverlayVolume *)volume->private_volume)->entryLock);
 	ino_t id;
 	OverlayInode *node;
-	status_t result = fromNode->Lookup(fromName, &id, &node);
+	status_t result = toNode->CheckAccess(W_OK | X_OK);
+	if (result != B_OK)
+		return result;
+	result = fromNode->Lookup(fromName, &id, &node);
 	if (result != B_OK)
 		return result;
 
@@ -2190,8 +2217,7 @@ overlay_rename(fs_volume *volume, fs_vnode *vnode,
 static status_t
 overlay_access(fs_volume *volume, fs_vnode *vnode, int mode)
 {
-	// TODO: implement
-	return B_OK;
+	return ((OverlayInode *)vnode->private_node)->CheckAccess(mode);
 }
 
 
@@ -2226,7 +2252,11 @@ static status_t
 overlay_open(fs_volume *volume, fs_vnode *vnode, int openMode, void **cookie)
 {
 	TRACE("open\n");
-	return ((OverlayInode *)vnode->private_node)->Open(openMode, cookie);
+	OverlayInode *node = (OverlayInode *)vnode->private_node;
+	status_t status = node->CheckAccess(open_mode_to_access(openMode));
+	if (status != B_OK)
+		return status;
+	return node->Open(openMode, cookie);
 }
 
 
@@ -2384,7 +2414,10 @@ overlay_open_attr(fs_volume *volume, fs_vnode *vnode, const char *name,
 	TRACE("open_attr\n");
 	OverlayInode *node = NULL;
 	OverlayInode *parentNode = (OverlayInode *)vnode->private_node;
-	status_t result = parentNode->LookupAttribute(name, &node);
+	status_t result = parentNode->CheckAccess(open_mode_to_access(openMode));
+	if (result != B_OK)
+		return result;
+	result = parentNode->LookupAttribute(name, &node);
 	if (result != B_OK)
 		return result;
 	if (node == NULL)
@@ -2461,7 +2494,10 @@ overlay_rename_attr(fs_volume *volume, fs_vnode *vnode,
 	OverlayInode *toNode = (OverlayInode *)toVnode->private_node;
 	overlay_dirent *entry = NULL;
 
-	status_t result = fromNode->RemoveEntry(fromName, &entry, true);
+	status_t result = toNode->CheckAccess(W_OK);
+	if (result != B_OK)
+		return result;
+	result = fromNode->RemoveEntry(fromName, &entry, true);
 	if (result != B_OK)
 		return result;
 

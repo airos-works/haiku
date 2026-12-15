@@ -56,3 +56,5 @@ cloud_storage_test
 hardening_test
 # Native control behavior and the x86_64 MobilePlayground pixel references.
 mobile_kit_visual_test
+# A private directory and file on the live session's writable volume.
+write_overlay_permissions_test
