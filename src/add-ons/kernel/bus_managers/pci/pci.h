@@ -76,6 +76,8 @@ struct PCIDev {
 	bool				config_saved;
 	bool				suspended = false;
 		// by its driver, see PCI::SuspendDevice()
+	bool				idle_unclaimed = false;
+		// temporarily suspended by the bus while it has no driver
 	uint32				saved_config[64];
 	uint32				saved_msix_table[32 * 4];
 };
@@ -258,6 +260,7 @@ private:
 			void			_SaveDeviceConfiguration(PCIDev *device);
 			void			_RestoreConfiguration(PCIBus *bus);
 			void			_SaveConfigurationForIdle(PCIBus *bus);
+			bool			_SuspendUnclaimedMEFunction(PCIDev *device);
 			void			_RestoreLostConfiguration(PCIBus *bus);
 			bool			_ConfigurationLost(PCIDev *device);
 			void			_RestoreDeviceConfiguration(PCIDev *device);

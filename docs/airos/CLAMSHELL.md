@@ -70,6 +70,15 @@ unknown. On Tiger Lake-U the kernel also logs idle time for the boot core
 and the processor package. A core can spend almost the entire interval in
 C7 while the package stays in C2 or C3.
 
+On the ThinkPad X12 Detachable Gen 1, the package can reach PC10 while
+the platform still records zero `SLP_S0` ticks. During deep sleep the PCI
+bus puts the two unused Intel management functions at `00:16.0` and
+`00:16.3` (Lenovo subsystem `17aa:508b`) in D3hot. Look for matching
+`pci: unclaimed` D3 and D0 messages across sleep and wake. A function
+with a driver or active resources is left alone. To disable this for
+comparison, set `intel_mei_d3 false` in
+`/boot/home/config/settings/kernel/drivers/suspend` before closing the lid.
+
 To measure drain, subtract the remaining energy at wake from the energy
 at entry and divide by the elapsed hours. Use watt-hours for energy to get
 watts. Record how much time the machine spent awake between the samples.

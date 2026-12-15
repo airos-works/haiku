@@ -3324,10 +3324,86 @@ PCI::_RestoreConfiguration(PCIBus *bus)
 }
 
 
+/*!	On the ThinkPad X12 Detachable Gen 1 the processor can reach PC10
+	while the two management engine functions in D0 keep the platform
+	out of low power idle. Use PCI D3hot only when the function is unused
+	and can return to D0 without resetting. Leave the device registers alone.
+*/
+bool
+PCI::_SuspendUnclaimedMEFunction(PCIDev *device)
+{
+	const pci_info& info = device->info;
+	if (device->domain != 0 || device->bus != 0 || device->device != 0x16
+		|| info.vendor_id != 0x8086
+		|| (info.header_type & PCI_header_type_mask) != PCI_header_type_generic
+		|| info.u.h0.subsystem_vendor_id != 0x17aa
+		|| info.u.h0.subsystem_id != 0x508b) {
+		return false;
+	}
+
+	const bool heci = device->function == 0 && info.device_id == 0xa0e0;
+	const bool kt = device->function == 3 && info.device_id == 0xa0e3;
+	if (!heci && !kt)
+		return false;
+
+	if (device->child != NULL || device->msi.configured_count != 0
+		|| device->msix.configured_count != 0 || device_manager_light_sleep()
+		|| !device_manager_suspend_option("intel_mei_d3", true)) {
+		return false;
+	}
+
+	uint8 capability;
+	if (ReadConfig(device, PCI_command, 2) != 0
+		|| FindCapability(device, PCI_cap_id_pm, &capability) != B_OK) {
+		return false;
+	}
+	uint16 control = ReadConfig(device, capability + PCI_pm_status, 2);
+	const uint16 kNoSoftReset = 1 << 3;
+	if ((control & (PCI_pm_mask | PCI_pm_status_pme_enable
+			| PCI_pm_status_pme_status)) != PCI_pm_state_d0
+		|| (control & kNoSoftReset) == 0) {
+		return false;
+	}
+
+	// The device manager holds its lock during the bus callbacks. A child
+	// node can be a driver binding or a reservation by a legacy driver.
+	device_node* root = fDomainData[device->domain].root_node;
+	device_attr match[] = {
+		{B_DEVICE_BUS, B_STRING_TYPE, {.string = "pci"}},
+		{B_PCI_DEVICE_DOMAIN, B_UINT8_TYPE, {.ui8 = device->domain}},
+		{B_PCI_DEVICE_BUS, B_UINT8_TYPE, {.ui8 = device->bus}},
+		{B_PCI_DEVICE_DEVICE, B_UINT8_TYPE, {.ui8 = device->device}},
+		{B_PCI_DEVICE_FUNCTION, B_UINT8_TYPE, {.ui8 = device->function}},
+		{}
+	};
+	device_node* node = NULL;
+	if (root == NULL
+		|| gDeviceManager->get_next_child_node(root, match, &node) != B_OK) {
+		return false;
+	}
+
+	device_attr any[] = { {} };
+	device_node* child = NULL;
+	status_t status = gDeviceManager->get_next_child_node(node, any, &child);
+	if (child != NULL)
+		gDeviceManager->put_node(child);
+	gDeviceManager->put_node(node);
+	if (status != B_ENTRY_NOT_FOUND)
+		return false;
+
+	status = SuspendDevice(device, PCI_pm_state_d3);
+	dprintf("pci: unclaimed %02x:%02x.%x D3: %s\n", device->bus,
+		device->device, device->function, strerror(status));
+	return status == B_OK;
+}
+
+
 void
 PCI::_SaveConfigurationForIdle(PCIBus *bus)
 {
 	for (PCIDev *device = bus->child; device != NULL; device = device->next) {
+		if (!device->suspended)
+			device->idle_unclaimed = _SuspendUnclaimedMEFunction(device);
 		if (!device->suspended)
 			_SaveDeviceConfiguration(device);
 
@@ -3362,7 +3438,12 @@ void
 PCI::_RestoreLostConfiguration(PCIBus *bus)
 {
 	for (PCIDev *device = bus->child; device != NULL; device = device->next) {
-		if (device->config_saved && !device->suspended
+		if (device->idle_unclaimed) {
+			device->idle_unclaimed = false;
+			status_t status = ResumeDevice(device);
+			dprintf("pci: unclaimed %02x:%02x.%x D0: %s\n", device->bus,
+				device->device, device->function, strerror(status));
+		} else if (device->config_saved && !device->suspended
 			&& _ConfigurationLost(device)) {
 			// (only displays and network controllers are written back
 			// yet: to learn what else loses it without touching the disks)
