@@ -68,6 +68,7 @@ public:
 
 private:
 			void		_ResetTempPacket();
+			bool		_SetExtraData(const void* data, size_t size);
 
 			status_t	_NegotiateAudioOutputFormat(media_format* inOutFormat);
 
