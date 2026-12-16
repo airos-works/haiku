@@ -78,3 +78,7 @@ Use live QEMU checks for window placement, scrolling, text input, timing, long p
 ## Codex
 
 Install [airos-mobile-ui](../../tools/mobile-kit/skills/airos-mobile-ui/SKILL.md) by copying that skill directory into the user's Codex skills directory. It includes a dual-presentation window and a source audit script. Invoke it with `$airos-mobile-ui`.
+
+## Claude Code
+
+Run `tools/claude-skills/install.sh` to install [airos-mobile-ui](../../tools/claude-skills/airos-mobile-ui/SKILL.md) and its desktop companion [airos-native-ui](../../tools/claude-skills/airos-native-ui/SKILL.md) into `~/.claude/skills/`. Claude loads them when a task matches, or you can call them with `/airos-mobile-ui` and `/airos-native-ui`. See [tools/claude-skills](../../tools/claude-skills/README.md).
