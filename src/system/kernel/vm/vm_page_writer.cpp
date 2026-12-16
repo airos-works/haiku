@@ -408,9 +408,16 @@ void
 PageWriteTransfer::SetStatus(status_t status, size_t transferred)
 {
 	// only succeed if all pages up to the last one have been written fully
-	// and the last page has at least been written partially
-	if (status == B_OK && transferred <= (fPageCount - 1) * B_PAGE_SIZE)
+	// and the last page has at least been written partially -- or all up to
+	// the end of the cache: a truncate while the pages were written makes
+	// the file system stop at the new end, and the pages after it are no
+	// longer in the cache (Resize() takes them away from the writer). (Read
+	// without the cache lock: a stale, larger end only fails as before.)
+	if (status == B_OK && transferred <= (fPageCount - 1) * B_PAGE_SIZE
+		&& ((off_t)fOffset << PAGE_SHIFT) + (off_t)transferred
+			< fCache->virtual_end) {
 		status = B_ERROR;
+	}
 
 	fStatus = status;
 }
@@ -962,9 +969,12 @@ write_modified_page_range_synchronously(struct VMCache* cache,
 
 	VMCachePagesTree::Iterator it
 		= cache->pages.GetIterator(firstPage, true, true);
+	page_num_t resumeOffset = firstPage;
 
 	while (true) {
 		vm_page* page = it.Next();
+		if (page != NULL)
+			resumeOffset = page->cache_offset + 1;
 		if (page == NULL || page->cache_offset >= endPage) {
 			if (transferEmpty)
 				break;
@@ -1033,13 +1043,36 @@ write_modified_page_range_synchronously(struct VMCache* cache,
 			status_t status = transfer.Schedule(0);
 			cache->Lock();
 
-			for (int32 i = 0; i < usedWrappers; i++)
-				wrappers[i]->Done(status);
+			// The iterator holds the page after the last one it returned,
+			// and nothing kept that page in this cache while it was
+			// unlocked: the page daemon may have freed it and another cache
+			// taken it. Following it wrote that cache's pages: an anonymous
+			// cache's write goes to swap, a panic in swap_slot_alloc() when
+			// there is no swap file. Look the next page up again.
+			it = cache->pages.GetIterator(resumeOffset, true, true);
 
-			if (status != B_OK && result == B_OK)
+			// A page a truncate removed while it was written is not an error
+			// (Done() says so): writing it can fail for being beyond the end
+			// of the file now, and its data is meant to be gone.
+			bool failed = false;
+			for (int32 i = 0; i < usedWrappers; i++) {
+				if (!wrappers[i]->Done(status))
+					failed = true;
+			}
+
+			if (failed && result == B_OK)
 				result = status;
 
 			usedWrappers = 0;
+
+			if (page != NULL && page->Cache() != cache) {
+				// The page that did not fit is busy for the next transfer,
+				// but a truncate removed it while the cache was unlocked:
+				// let the wrapper free it, and start no transfer with a page
+				// that has no cache.
+				wrapper->Done(B_OK);
+				page = NULL;
+			}
 
 			if (page != NULL) {
 				transfer.SetTo(NULL, page, maxPages);

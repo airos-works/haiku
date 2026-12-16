@@ -84,6 +84,11 @@ SimpleTest idle_writeback_test : idle_writeback_test.cpp ;
 # device of the volume it writes to, so not in tools/airos/ci/guest-tests.
 SimpleTest fsync_busy_pages_test : fsync_busy_pages_test.cpp ;
 
+# fsync() of a file truncated while it is written: the page walk went on in
+# another cache after the file's cache was unlocked (panic in
+# swap_slot_alloc() without a swap file).
+SimpleTest fsync_truncate_race_test : fsync_truncate_race_test.cpp ;
+
 # a new semaphore reported the latest holder of the one that had its slot
 # before (airos-works/haiku#153)
 SimpleTest sem_slot_reuse_test : sem_slot_reuse_test.cpp ;
