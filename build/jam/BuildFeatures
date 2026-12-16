@@ -537,10 +537,20 @@ if $(HAIKU_SUMMIT_PACKAGES_DIR) && $(TARGET_PACKAGING_ARCH) = x86_64 {
 
 # libpng
 if $(HAIKU_ARM64_LIBPNG_PACKAGES_DIR) && $(TARGET_PACKAGING_ARCH) = arm64 {
-	# air/OS CI's libpng16 (airos-ci deps/recipes/libpng.sh), the same build
-	# as the lab's image library.
-	ExtractArm64ImageLibraryBuildFeature libpng : libpng16 : 1.6.44-1
-		: libpng16.so.16.44.0 : : $(HAIKU_ARM64_LIBPNG_PACKAGES_DIR) ;
+	# air/OS CI's libpng16 (airos-ci deps/recipes/libpng.sh), at whatever
+	# version CI pins there: the image takes the same package
+	# (tools/airos/ci/UserBuildConfig), so a version bump in CI must not need
+	# a change here. Link against the soname link, which every 1.6 release
+	# has.
+	local libpng = [ Glob $(HAIKU_ARM64_LIBPNG_PACKAGES_DIR)
+		: libpng16-*-arm64.hpkg ] ;
+	local version = [ Match "^libpng16-(.*)-arm64\\.hpkg$" : $(libpng[1]:BS) ] ;
+	if ! $(version) {
+		Exit "Missing arm64 libpng16 packages in"
+			"$(HAIKU_ARM64_LIBPNG_PACKAGES_DIR) (air/OS CI: deps/recipes)" ;
+	}
+	ExtractArm64ImageLibraryBuildFeature libpng : libpng16 : $(version)
+		: libpng16.so.16 : : $(HAIKU_ARM64_LIBPNG_PACKAGES_DIR) ;
 } else if $(HAIKU_ARM64_IMAGE_LIBS_PACKAGES_DIR) && $(TARGET_PACKAGING_ARCH) = arm64 {
 	ExtractArm64ImageLibraryBuildFeature libpng : libpng16 : 1.6.44-1
 		: libpng16.so.16.44.0 ;
