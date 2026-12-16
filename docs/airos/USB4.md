@@ -8,6 +8,18 @@ Phoenix, Strix, Krackan), Intel Meteor Lake and later, and Intel Ice Lake to
 Raptor Lake whenever the firmware hands the operating system native USB4
 control through ACPI `_OSC`.
 
+With the default `auto_start` setting on Tiger Lake-U, the driver checks
+who owns the connection manager before it powers up the host interface.
+If firmware keeps control, the driver leaves host power and interrupts
+alone. The domain file still identifies the host. The software connection
+manager stays stopped.
+
+On the ThinkPad X12 Detachable Gen 1 with firmware control, connect a
+Thunderbolt dock before booting to use its PCIe Ethernet adapter. When a
+dock is connected later, its USB devices can appear even if the PCI bus
+never discovers the Ethernet adapter. Check both the USB and PCI device
+lists when testing a dock.
+
 ## What it does
 
 - **Host interface**: maps the host interface, runs the control channel on

@@ -79,6 +79,13 @@ with a driver or active resources is left alone. To disable this for
 comparison, set `intel_mei_d3 false` in
 `/boot/home/config/settings/kernel/drivers/suspend` before closing the lid.
 
+If the log shows both D3 transitions and zero `SLP_S0` ticks, check the
+package counters too. On the X12 the package can stay in PC8 for almost
+the entire interval. Compare an undocked boot with a test after removing
+the dock. Keep the power source, cover delay and sleep duration the same.
+Check for AC adapter and USB connection changes around lid closure.
+Those events can overlap the start of sleep.
+
 Repeated lid checks can give user processes time to run even when the
 network driver has put the radio to sleep. Check the wireless interface
 between each pair of suspend and resume messages.
@@ -98,7 +105,11 @@ for the link or DHCP lease, even if no check ran during the entire sleep.
 
 To measure drain, subtract the remaining energy at wake from the energy
 at entry and divide by the elapsed hours. Use watt-hours for energy to get
-watts. Record how much time the machine spent awake between the samples.
+watts. Use readings taken on battery throughout the interval. If the
+charger was just removed, wait for the gauge to report discharging before
+taking the first reading. Record how much time the machine spent awake
+between the samples. For a two-stage sleep, a reading at the transition
+lets you compare each stage separately.
 Check that the panel, keyboard, touch, network and audio work after wake.
 
 ## How it works
