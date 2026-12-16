@@ -595,11 +595,12 @@ void
 suspend_resume_devices(bool resume)
 {
 	if (!resume) {
-		for (int32 i = 0; i < gDeviceCount; i++) {
+		// hot plug can leave holes in the list
+		for (int32 i = 0; i < MAX_DEVICES; i++) {
 			struct ifnet *ifp = gDevices[i];
 			sDownForSleep[i] = false;
 			if (ifp == NULL || ifp->if_ioctl == NULL
-				|| (ifp->flags & DEVICE_CLOSED) != 0
+				|| (ifp->flags & (DEVICE_CLOSED | DEVICE_GONE)) != 0
 				|| (ifp->if_flags & IFF_UP) == 0) {
 				continue;
 			}
@@ -619,6 +620,11 @@ suspend_resume_devices(bool resume)
 
 	device_t root = NULL;
 	while ((root = list_get_next_item(&sRootDevices, root)) != NULL) {
+		struct root_device_softc* rootSoftc
+			= (struct root_device_softc*)root->softc;
+		if (rootSoftc != NULL && rootSoftc->gone)
+			continue;
+
 		device_t child = NULL;
 		while ((child = list_get_next_item(&root->children, child)) != NULL) {
 			int error = 0;
@@ -640,10 +646,10 @@ suspend_resume_devices(bool resume)
 
 	// Start the interfaces again the same way they are started when opened:
 	// resuming alone does not always get the hardware going again.
-	for (int32 i = 0; i < gDeviceCount; i++) {
+	for (int32 i = 0; i < MAX_DEVICES; i++) {
 		struct ifnet *ifp = gDevices[i];
 		if (!sDownForSleep[i] || ifp == NULL || ifp->if_ioctl == NULL
-			|| (ifp->flags & DEVICE_CLOSED) != 0) {
+			|| (ifp->flags & (DEVICE_CLOSED | DEVICE_GONE)) != 0) {
 			continue;
 		}
 		sDownForSleep[i] = false;
@@ -671,17 +677,32 @@ suspend_resume_devices(bool resume)
 //	#pragma mark - Misc, Malloc
 
 
+/*!	The root device the device of \a unit was attached below: the units
+	are given out in order, a root's devices come right after it.
+*/
 device_t
 find_root_device(int unit)
 {
 	device_t device = NULL;
+	device_t found = NULL;
 
 	while ((device = list_get_next_item(&sRootDevices, device)) != NULL) {
-		if (device->unit <= unit)
-			return device;
+		if (device->unit <= unit
+			&& (found == NULL || device->unit > found->unit)) {
+			found = device;
+		}
 	}
 
-	return NULL;
+	return found;
+}
+
+
+device_t
+next_root_device(device_t previous)
+{
+	if (sRootDevices.link.next == NULL)
+		return NULL;
+	return list_get_next_item(&sRootDevices, previous);
 }
 
 

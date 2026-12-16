@@ -45,7 +45,8 @@ compat_open(const char *name, uint32 flags, void **cookie)
 	status_t status;
 
 	for (i = 0; i < MAX_DEVICES; i++) {
-		if (gDevices[i] != NULL && !strcmp(gDevices[i]->device_name, name))
+		if (gDevices[i] != NULL && (gDevices[i]->flags & DEVICE_GONE) == 0
+			&& !strcmp(gDevices[i]->device_name, name))
 			break;
 	}
 
@@ -116,6 +117,12 @@ compat_free(void *cookie)
 	// TODO: empty out the send queue
 
 	atomic_and(&ifp->open_count, 0);
+
+	if ((ifp->flags & DEVICE_GONE) != 0) {
+		// the hardware went away: let the device go now that the stack is
+		// done with it (that frees the interface)
+		_fbsd_detach_gone_devices();
+	}
 	return B_OK;
 }
 
@@ -152,6 +159,8 @@ compat_receive(void *cookie, net_buffer **_buffer)
 
 	//if_printf(ifp, "compat_receive(%p)\n", _buffer);
 
+	if ((ifp->flags & DEVICE_GONE) != 0)
+		return B_DEVICE_NOT_FOUND;
 	if ((ifp->flags & DEVICE_CLOSED) != 0)
 		return B_INTERRUPTED;
 
@@ -160,6 +169,8 @@ compat_receive(void *cookie, net_buffer **_buffer)
 
 	do {
 		status = acquire_sem_etc(ifp->receive_sem, 1, semFlags, 0);
+		if ((ifp->flags & DEVICE_GONE) != 0)
+			return B_DEVICE_NOT_FOUND;
 		if ((ifp->flags & DEVICE_CLOSED) != 0)
 			return B_INTERRUPTED;
 
@@ -198,6 +209,8 @@ compat_receive_batch(void *cookie, ether_receive_batch *batch)
 	if (room > B_COUNT_OF(chain))
 		room = B_COUNT_OF(chain);
 
+	if ((ifp->flags & DEVICE_GONE) != 0)
+		return B_DEVICE_NOT_FOUND;
 	if ((ifp->flags & DEVICE_CLOSED) != 0)
 		return B_INTERRUPTED;
 	if (ifp->flags & DEVICE_NON_BLOCK)
@@ -205,6 +218,8 @@ compat_receive_batch(void *cookie, ether_receive_batch *batch)
 
 	do {
 		status_t status = acquire_sem_etc(ifp->receive_sem, 1, semFlags, 0);
+		if ((ifp->flags & DEVICE_GONE) != 0)
+			return B_DEVICE_NOT_FOUND;
 		if ((ifp->flags & DEVICE_CLOSED) != 0)
 			return B_INTERRUPTED;
 		if (status != B_OK)
@@ -256,6 +271,8 @@ compat_send(void *cookie, net_buffer *buffer)
 
 	//if_printf(ifp, "compat_send(%p, [%lu])\n", buffer, length);
 
+	if ((ifp->flags & DEVICE_GONE) != 0)
+		return B_DEVICE_NOT_FOUND;
 	if ((ifp->flags & DEVICE_CLOSED) != 0)
 		return B_INTERRUPTED;
 
@@ -456,6 +473,14 @@ compat_control(void *cookie, uint32 op, void *arg, size_t length)
 
 			if (length < sizeof(ether_link_state_t))
 				return EINVAL;
+
+			if ((ifp->flags & DEVICE_GONE) != 0) {
+				// the hardware went away; what it reads tells nothing
+				state.media = IFM_ETHER;
+				state.speed = 0;
+				state.quality = 1000;
+				return user_memcpy(arg, &state, sizeof(ether_link_state_t));
+			}
 
 			memset(&mediareq, 0, sizeof(mediareq));
 			IFF_LOCKGIANT(ifp);
