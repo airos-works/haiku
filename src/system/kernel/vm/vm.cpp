@@ -5144,6 +5144,21 @@ vm_available_memory_debug(void)
 }
 
 
+/*!	The commitment pool that overcommitting areas (stacks, MAP_NORESERVE
+	mappings) and, with swap, anonymous caches reserve from. Only for use in
+	the kernel debugger.
+*/
+off_t
+vm_available_memory_and_swap_debug(void)
+{
+#if ENABLE_SWAP_SUPPORT
+	return sAvailableMemoryAndSwap;
+#else
+	return sAvailableMemory;
+#endif
+}
+
+
 off_t
 vm_available_not_needed_memory(void)
 {
@@ -5971,8 +5986,15 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 				cacheChainLocker.Unlock();
 				range->~VMAreaWiredRange();
 				free_etc(range, mallocFlags);
-			} else
+			} else {
+				// Only the pages before the current address are wired. The
+				// revert below unlocks just those, and VMArea::Unwire() finds
+				// the range by its exact base and size, so shrink it to them
+				// (a page that could not be faulted in -- no memory left to
+				// commit for it -- used to panic with "no such range" here).
+				range->size = nextAddress - areaStart;
 				cacheChainLocker.Unlock();
+			}
 
 			break;
 		}

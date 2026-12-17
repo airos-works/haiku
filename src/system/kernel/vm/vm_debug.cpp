@@ -603,6 +603,12 @@ dump_available_memory(int argc, char** argv)
 {
 	kprintf("Available memory: %" B_PRIdOFF "/%" B_PRIuPHYSADDR " bytes\n",
 		vm_available_memory_debug(), (phys_addr_t)vm_page_num_pages() * B_PAGE_SIZE);
+	// With swap, faults in overcommitting areas (stacks, MAP_NORESERVE) and
+	// anonymous caches commit from this pool: it can run out while the one
+	// above still looks plentiful.
+	kprintf("Available memory and swap: %" B_PRIdOFF " bytes, not needed: %"
+		B_PRIdOFF " bytes\n", vm_available_memory_and_swap_debug(),
+		vm_available_not_needed_memory_debug());
 	return 0;
 }
 
