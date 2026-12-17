@@ -99,6 +99,24 @@ public:
 									const BRect* clips, int32 count,
 									uint32 options);
 
+			// Sends a view bitmap by its server token, and keeps it in the
+			// view's state on success (-1 clears it); defined in View.cpp
+			status_t			SendViewBitmap(int32 token, BRect source,
+									BRect destination, uint32 followFlags,
+									uint32 options);
+			status_t			SendViewBitmapPlacements(int32 token,
+									BRect source, const BRect* destinations,
+									const BRect* clips, int32 count,
+									uint32 options);
+
+			// After the window was created anew in a restarted app_server:
+			// sets the view bitmaps of this view and its children again,
+			// with their bitmaps' new tokens. Defined in View.cpp
+			void				ReconnectViewBitmaps();
+			// The app_server deleted this view and its children, and their
+			// view bitmaps with them. Defined in View.cpp
+			void				ForgetViewBitmaps();
+
 private:
 			BView* fView;
 };
@@ -113,6 +131,7 @@ class PortLink;
 class ViewState {
 	public:
 		ViewState();
+		~ViewState();
 
 		inline bool IsValid(uint32 bit) const;
 		inline bool IsAllValid() const;
@@ -121,6 +140,12 @@ class ViewState {
 		void UpdateServerState(BPrivate::PortLink &link);
 
 		void UpdateFrom(BPrivate::PortLink &link);
+
+		void SetViewBitmap(int32 token, BRect source, BRect destination,
+			uint32 followFlags, uint32 options);
+		bool SetViewBitmapPlacements(int32 token, BRect source,
+			const BRect* destinations, const BRect* clips, int32 count,
+			uint32 options);
 
 	public:
 		BPoint				pen_location;
@@ -144,8 +169,13 @@ class ViewState {
 		::pattern			pattern;
 
 		::drawing_mode		drawing_mode;
+		// The user clipping of the base state (outside of PushState()), as
+		// ConstrainClippingRegion() set it or the app_server told it, sent
+		// along when the view is created in the app_server.
 		BRegion				clipping_region;
 		bool				clipping_region_used;
+		// PushState() calls not popped yet
+		int32				push_depth;
 
 		// transformation
 		BPoint				origin;
@@ -182,6 +212,23 @@ class ViewState {
 
 		// maintain our own rect as seen from the app while printing
 		BRect				print_rect;
+
+		// The view bitmap as last set (token -1: none), so that a window
+		// created anew in a restarted app_server can show it again.
+		int32				view_bitmap_token;
+		BRect				view_bitmap_source;
+		BRect				view_bitmap_destination;
+		uint32				view_bitmap_follow_flags;
+		uint32				view_bitmap_options;
+		// SetViewBitmapPlacements(): destination and clipping rectangle of
+		// each placement, in turn (NULL for a plain view bitmap)
+		BRect*				view_bitmap_placements;
+		int32				view_bitmap_placement_count;
+
+	private:
+		// owns view_bitmap_placements
+		ViewState(const ViewState&);
+		ViewState& operator=(const ViewState&);
 };
 
 

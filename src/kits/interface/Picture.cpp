@@ -39,6 +39,9 @@ static recursive_lock sPictureListLock = RECURSIVE_LOCK_INITIALIZER("BPicture li
 void
 reconnect_pictures_to_app_server()
 {
+	// The server link's lock before the list's, as _Download() takes them;
+	// the list's lock is never held for a call to the server otherwise.
+	BPrivate::AppServerLink link;
 	RecursiveLocker _(sPictureListLock);
 	for (int32 i = 0; i < sPictureList.CountItems(); i++) {
 		BPicture::Private picture(sPictureList.ItemAt(i));
@@ -222,8 +225,10 @@ BPicture::_InitData()
 
 BPicture::~BPicture()
 {
-	RecursiveLocker _(sPictureListLock);
-	sPictureList.RemoveItem(this, false);
+	{
+		RecursiveLocker _(sPictureListLock);
+		sPictureList.RemoveItem(this, false);
+	}
 	_DisposeData();
 }
 

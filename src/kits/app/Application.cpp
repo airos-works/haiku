@@ -1480,12 +1480,25 @@ BApplication::_ReconnectToServer()
 		return;
 	}
 
-	// the sender port belongs to the app_server
-	delete_port(fServerLink->ReceiverPort());
+	{
+		// No other thread may use the link while it is set up anew. The
+		// bitmaps and pictures are reconnected under the same lock: creating
+		// and deleting them takes it before their list locks.
+		BPrivate::AppServerLink lock;
 
-	if (_ConnectToServer() != B_OK)
-		debugger("Can't reconnect to app server!");
+		// the sender port belongs to the app_server
+		delete_port(fServerLink->ReceiverPort());
 
+		if (_ConnectToServer() != B_OK)
+			debugger("Can't reconnect to app server!");
+
+		reconnect_bitmaps_to_app_server();
+		reconnect_pictures_to_app_server();
+	}
+
+	// The windows come last: they redraw as soon as they are reconnected,
+	// and need the new tokens of the bitmaps and pictures for that (they
+	// used to be told first, and drew with tokens of the dead server).
 	AutoLocker<BLooperList> listLock(gLooperList);
 	if (!listLock.IsLocked())
 		return;
@@ -1493,14 +1506,14 @@ BApplication::_ReconnectToServer()
 	uint32 count = gLooperList.CountLoopers();
 	for (uint32 i = 0; i < count ; i++) {
 		BWindow* window = dynamic_cast<BWindow*>(gLooperList.LooperAt(i));
-		if (window == NULL)
+		if (window == NULL || window->fOffscreen) {
+			// A bitmap's offscreen window runs no message loop: the bitmap
+			// creates it again when it is locked next.
 			continue;
+		}
 		BMessenger windowMessenger(window);
 		windowMessenger.SendMessage(kMsgAppServerStarted);
 	}
-
-	reconnect_bitmaps_to_app_server();
-	reconnect_pictures_to_app_server();
 }
 
 

@@ -18,6 +18,7 @@
 #include <Bitmap.h>
 
 #include <algorithm>
+#include <map>
 #include <limits.h>
 #include <new>
 #include <stdio.h>
@@ -26,19 +27,23 @@
 
 #include <Application.h>
 #include <GraphicsDefs.h>
+#include <List.h>
 #include <Locker.h>
 #include <View.h>
 #include <Window.h>
 
 #include <ApplicationPrivate.h>
+#include <AppMisc.h>
 #include <AppServerLink.h>
 #include <ObjectList.h>
+#include <PortLink.h>
 #include <ServerMemoryAllocator.h>
 #include <ServerProtocol.h>
 #include <locks.h>
 
 #include "ColorConversion.h"
 #include "BitmapPrivate.h"
+#include "ViewPrivate.h"
 
 
 using namespace BPrivate;
@@ -76,14 +81,41 @@ find_bitmap_icon(const BBitmap* bitmap)
 }
 
 
+// The bitmaps' server tokens before and after the latest reconnection to a
+// restarted app_server, for the views that show one as their view bitmap.
+static std::map<int32, int32> sReconnectedTokens;
+// Bitmaps whose offscreen window has not been created in the restarted
+// app_server yet: that happens the next time the bitmap is locked, with the
+// window's lock held, so that no one draws into it meanwhile.
+static BList sStaleOffscreenBitmaps;
+static int32 sStaleOffscreenCount = 0;
+	// both under sBitmapListLock
+
+
 void
 reconnect_bitmaps_to_app_server()
 {
+	// The server link's lock before the list's, in the order creating and
+	// deleting a bitmap take them: the other way round, this deadlocked with
+	// a window thread that created a bitmap as it redrew after the app_server
+	// had been restarted, and froze the application.
+	BPrivate::AppServerLink link;
 	MutexLocker _(sBitmapListLock);
+	sReconnectedTokens.clear();
 	for (int32 i = 0; i < sBitmapList.CountItems(); i++) {
 		BBitmap::Private bitmap(sBitmapList.ItemAt(i));
 		bitmap.ReconnectToAppServer();
 	}
+}
+
+
+/*static*/ int32
+BBitmap::Private::ReconnectedToken(int32 previousToken)
+{
+	MutexLocker _(sBitmapListLock);
+	std::map<int32, int32>::const_iterator found
+		= sReconnectedTokens.find(previousToken);
+	return found != sReconnectedTokens.end() ? found->second : -1;
 }
 
 
@@ -97,7 +129,19 @@ BBitmap::Private::Private(BBitmap* bitmap)
 void
 BBitmap::Private::ReconnectToAppServer()
 {
-	fBitmap->_ReconnectToAppServer();
+	// sBitmapListLock is held
+	int32 previousToken = fBitmap->fServerToken;
+	if (fBitmap->_ReconnectToAppServer() != B_OK)
+		return;
+
+	sReconnectedTokens[previousToken] = fBitmap->fServerToken;
+
+	if (fBitmap->fWindow != NULL
+		&& !sStaleOffscreenBitmaps.HasItem(fBitmap)
+		&& sStaleOffscreenBitmaps.AddItem(fBitmap)) {
+		atomic_add(&sStaleOffscreenCount, 1);
+	}
+
 	BMessage icon;
 	if (GetVectorIcon(icon) == B_OK)
 		SetVectorIcon(icon);
@@ -1126,7 +1170,13 @@ BBitmap::FindView(BPoint point) const
 bool
 BBitmap::Lock()
 {
-	return fWindow != NULL ? fWindow->Lock() : false;
+	if (fWindow == NULL || !fWindow->Lock())
+		return false;
+
+	if (atomic_get(&sStaleOffscreenCount) > 0)
+		_ReconnectOffscreenWindow();
+
+	return true;
 }
 
 
@@ -1425,6 +1475,12 @@ BBitmap::_CleanUp()
 	}
 
 	if (fWindow != NULL) {
+		{
+			MutexLocker _(sBitmapListLock);
+			if (sStaleOffscreenBitmaps.RemoveItem(this))
+				atomic_add(&sStaleOffscreenCount, -1);
+		}
+
 		if (fWindow->Lock())
 			delete fWindow;
 		fWindow = NULL;
@@ -1476,7 +1532,7 @@ BBitmap::_AssertPointer()
 }
 
 
-void
+status_t
 BBitmap::_ReconnectToAppServer()
 {
 	BPrivate::AppServerLink link;
@@ -1491,11 +1547,67 @@ BBitmap::_ReconnectToAppServer()
 	link.Attach<ssize_t>(fAreaOffset);
 
 	status_t error;
-	if (link.FlushWithReply(error) == B_OK && error == B_OK) {
-		// server side success
-		// Get token
-		link.Read<int32>(&fServerToken);
+	status_t status = link.FlushWithReply(error);
+	if (status != B_OK)
+		return status;
+	if (error != B_OK)
+		return error;
 
-		link.Read<area_id>(&fServerArea);
+	// server side success
+	// Get token
+	link.Read<int32>(&fServerToken);
+
+	return link.Read<area_id>(&fServerArea);
+}
+
+
+/*!	Creates the offscreen window of a B_BITMAP_ACCEPTS_VIEWS bitmap in a
+	restarted app_server, with all of its views, if that has not happened yet.
+	The window is locked.
+*/
+void
+BBitmap::_ReconnectOffscreenWindow()
+{
+	{
+		MutexLocker _(sBitmapListLock);
+		if (!sStaleOffscreenBitmaps.RemoveItem(this))
+			return;
+		atomic_add(&sStaleOffscreenCount, -1);
 	}
+
+	// as BWindow::_InitData() creates it
+	BPrivate::AppServerLink lockLink;
+	BPrivate::PortLink* link = fWindow->fLink;
+	link->SetSenderPort(BApplication::Private::ServerLink()->SenderPort());
+
+	link->StartMessage(AS_CREATE_OFFSCREEN_WINDOW);
+	link->Attach<int32>(fServerToken);
+	link->Attach<BRect>(fWindow->fFrame);
+	link->Attach<uint32>((uint32)fWindow->fLook);
+	link->Attach<uint32>((uint32)fWindow->fFeel);
+	link->Attach<uint32>(fWindow->fFlags);
+	link->Attach<uint32>(0);
+	link->Attach<int32>(_get_object_token_(fWindow));
+	link->Attach<port_id>(link->ReceiverPort());
+	link->Attach<port_id>(_get_looper_port_(fWindow));
+	link->AttachString(fWindow->Title());
+
+	port_id sendPort;
+	int32 code;
+	if (link->FlushWithReply(code) == B_OK && code == B_OK
+		&& link->Read<port_id>(&sendPort) == B_OK) {
+		link->Read<BRect>(&fWindow->fFrame);
+		link->Read<float>(&fWindow->fMinWidth);
+		link->Read<float>(&fWindow->fMaxWidth);
+		link->Read<float>(&fWindow->fMinHeight);
+		link->Read<float>(&fWindow->fMaxHeight);
+	} else
+		sendPort = -1;
+
+	link->SetSenderPort(sendPort);
+	if (sendPort < 0)
+		return;
+
+	fWindow->fTopView->_CreateSelf();
+	BView::Private(fWindow->fTopView).ReconnectViewBitmaps();
 }

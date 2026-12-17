@@ -403,7 +403,8 @@ private:
 			BButton*			fDefaultButton;
 			void*				fShortcuts;
 			sheet_state*		fSheetState;
-			int32				_unused3[5];
+			uint32				fWorkspaces;
+			int32				_unused3[4];
 			int32				fTopViewToken;
 			bool				fUpdateRequested;
 			bool				fOffscreen;

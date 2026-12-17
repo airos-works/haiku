@@ -52,6 +52,7 @@
 #include <ToolTipManager.h>
 #include <ToolTipWindow.h>
 #include <UnicodeChar.h>
+#include <ViewPrivate.h>
 #include <WindowPrivate.h>
 #include <AccessibilityPrivate.h>
 
@@ -855,7 +856,9 @@ BWindow::MessageReceived(BMessage* message)
 			fLink->Attach<uint32>((uint32)fLook);
 			fLink->Attach<uint32>((uint32)fFeel);
 			fLink->Attach<uint32>(fFlags);
-			fLink->Attach<uint32>(0);
+			fLink->Attach<uint32>(fWorkspaces);
+				// on the workspaces it was on (Tracker's desktop and the
+				// Deskbar on all of them), not just on the current one
 			fLink->Attach<int32>(_get_object_token_(this));
 			fLink->Attach<port_id>(fLink->ReceiverPort());
 			fLink->Attach<port_id>(fMsgPort);
@@ -885,6 +888,7 @@ BWindow::MessageReceived(BMessage* message)
 
 			// connect all views to the server again
 			fTopView->_CreateSelf();
+			BView::Private(fTopView).ReconnectViewBitmaps();
 
 			EnableUpdates();
 			_SendShowOrHideMessage();
@@ -1326,6 +1330,7 @@ FrameMoved(origin);
 				uint32 newWorkspace;
 				if (message->FindInt32("old", (int32*)&oldWorkspace) == B_OK
 					&& message->FindInt32("new", (int32*)&newWorkspace) == B_OK) {
+					fWorkspaces = newWorkspace;
 					_PropagateMessageToChildViews(message);
 					// call hook method
 					WorkspacesChanged(oldWorkspace, newWorkspace);
@@ -2519,8 +2524,10 @@ BWindow::Workspaces() const
 	fLink->StartMessage(AS_GET_WORKSPACES);
 
 	status_t status;
-	if (fLink->FlushWithReply(status) == B_OK && status == B_OK)
+	if (fLink->FlushWithReply(status) == B_OK && status == B_OK) {
 		fLink->Read<uint32>(&workspaces);
+		const_cast<BWindow*>(this)->fWorkspaces = workspaces;
+	}
 
 	const_cast<BWindow*>(this)->Unlock();
 	return workspaces;
@@ -2928,6 +2935,9 @@ BWindow::_InitData(BRect frame, const char* title, window_look look,
 	window_feel feel, uint32 flags,	uint32 workspace, int32 bitmapToken)
 {
 	STRACE(("BWindow::InitData()\n"));
+
+	fWorkspaces = workspace;
+		// as far as we know (B_CURRENT_WORKSPACE: the one current now)
 
 	if (be_app == NULL) {
 		debugger("You need a valid BApplication object before interacting with "
