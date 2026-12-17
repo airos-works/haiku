@@ -56,6 +56,8 @@ public:
 private:
 			void				_ScanDirectory(const char* path,
 									bool preference);
+			void				_AddEntry(const BEntry& entry,
+									bool preference);
 			void				_LoadFavorites();
 			void				_Clear();
 

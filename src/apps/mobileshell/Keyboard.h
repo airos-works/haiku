@@ -185,6 +185,10 @@ private:
 			bool				fShift;
 			bool				fSymbols;
 			int32				fLayout;
+			// The layout the globe menu chose, while a field that asked
+			// for its own (a terminal) is in front.
+			int32				fChosenLayout = 0;
+			bool				fFieldLayout = false;
 			bool				fControl;
 			bool				fAlt;
 			int32				fPressed;

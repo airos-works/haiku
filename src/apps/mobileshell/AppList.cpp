@@ -36,6 +36,7 @@ static const char* kDefaultDock[] = {
 };
 
 static const char* kDefaultGrid[] = {
+	"application/x-vnd.Be-TRAK",
 	"application/x-vnd.storytold-WordCraft",
 	"application/x-vnd.storytold-GridCraft",
 	"application/x-vnd.storytold-PhotoCraft",
@@ -57,7 +58,6 @@ static const char* kDefaultGrid[] = {
 // What makes no sense in the shell: what it stands in for, what lives in the
 // Deskbar's tray, and what fights it for the screen.
 static const char* kHidden[] = {
-	"application/x-vnd.Be-TRAK",
 	"application/x-vnd.Be-TSKB",
 	"application/x-vnd.Haiku-Installer",
 	"application/x-vnd.Haiku-LaunchBox",
@@ -109,6 +109,9 @@ AppList::Scan()
 	_ScanDirectory("/boot/home/config/apps", false);
 	_ScanDirectory("/boot/home/config/non-packaged/apps", false);
 	_ScanDirectory("/boot/home/config/non-packaged/preferences", true);
+	// Tracker, for its folder windows (the shell stands in for its desktop)
+	BEntry tracker("/boot/system/Tracker", true);
+	_AddEntry(tracker, false);
 
 	std::sort(fApps.begin(), fApps.end(), [](AppEntry* a, AppEntry* b) {
 		return a->name.ICompare(b->name) < 0;
@@ -143,46 +146,52 @@ AppList::_ScanDirectory(const char* path, bool preference)
 		return;
 
 	BEntry entry;
-	while (directory.GetNextEntry(&entry, true) == B_OK) {
-		if (entry.IsDirectory())
-			continue;
+	while (directory.GetNextEntry(&entry, true) == B_OK)
+		_AddEntry(entry, preference);
+}
 
-		BFile file(&entry, B_READ_ONLY);
-		BAppFileInfo info(&file);
-		char signature[B_MIME_TYPE_LENGTH];
-		if (info.InitCheck() != B_OK || info.GetSignature(signature) != B_OK)
-			continue;
 
-		if (is_hidden(signature) || FindBySignature(signature) != NULL)
-			continue;
+void
+AppList::_AddEntry(const BEntry& entry, bool preference)
+{
+	if (entry.InitCheck() != B_OK || entry.IsDirectory())
+		return;
 
-		entry_ref ref;
-		if (entry.GetRef(&ref) != B_OK || !BMobileKit::SupportsMobileView(ref))
-			continue;
+	BFile file(&entry, B_READ_ONLY);
+	BAppFileInfo info(&file);
+	char signature[B_MIME_TYPE_LENGTH];
+	if (info.InitCheck() != B_OK || info.GetSignature(signature) != B_OK)
+		return;
 
-		// Background applications are left out, except launchers that
-		// declare support themselves: the Tracker preferences launcher
-		// opens a window of Tracker's, which supports the mobile view.
-		uint32 flags = 0;
-		if (!preference && info.GetAppFlags(&flags) == B_OK
-			&& (flags & B_BACKGROUND_APP) != 0) {
-			continue;
-		}
+	if (is_hidden(signature) || FindBySignature(signature) != NULL)
+		return;
 
-		AppEntry* app = new AppEntry;
-		app->ref = ref;
-		app->signature = signature;
-		app->preference = preference;
+	entry_ref ref;
+	if (entry.GetRef(&ref) != B_OK || !BMobileKit::SupportsMobileView(ref))
+		return;
 
-		if (BLocaleRoster::Default()->GetLocalizedFileName(app->name, app->ref,
-				false) != B_OK) {
-			app->name = app->ref.name;
-		}
-
-		app->icon = NULL;
-
-		fApps.push_back(app);
+	// Background applications are left out, except launchers that
+	// declare support themselves: the Tracker preferences launcher
+	// opens a window of Tracker's, which supports the mobile view.
+	uint32 flags = 0;
+	if (!preference && info.GetAppFlags(&flags) == B_OK
+		&& (flags & B_BACKGROUND_APP) != 0) {
+		return;
 	}
+
+	AppEntry* app = new AppEntry;
+	app->ref = ref;
+	app->signature = signature;
+	app->preference = preference;
+
+	if (BLocaleRoster::Default()->GetLocalizedFileName(app->name, app->ref,
+			false) != B_OK) {
+		app->name = app->ref.name;
+	}
+
+	app->icon = NULL;
+
+	fApps.push_back(app);
 }
 
 

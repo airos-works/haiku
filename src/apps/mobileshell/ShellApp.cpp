@@ -34,9 +34,11 @@
 #include <InterfacePrivate.h>
 
 #include <Application.h>
+#include <FindDirectory.h>
 #include <Input.h>
 #include <MenuItem.h>
 #include <Notifications.h>
+#include <Path.h>
 #include <PopUpMenu.h>
 #include <MessageRunner.h>
 #include <Roster.h>
@@ -145,6 +147,8 @@ private:
 			BMessageRunner*		fTrackRunner;
 			int32				fPolls;
 			bool				fKeyboardShown;
+			// the window whose text field the keyboard's layout is for
+			BMessenger			fKeyboardTarget;
 			BMessenger			fFolderEditor;
 			bigtime_t			fPendingPress = -1;
 			BMessenger			fHoldWindow;
@@ -1121,6 +1125,16 @@ ShellApp::_UpdateWindows()
 		fTasks->Update(fTracker.Windows(), front != NULL ? front->token : -1);
 		fTasksWindow->Unlock();
 	}
+
+	// A window that took the keyboard before the shell knew it, or another
+	// window in front with the keyboard up: the layout is for the field of
+	// the window in front, and it learns that the keyboard is shown.
+	const TrackedWindow* front = fTracker.Front();
+	if (fKeyboardShown && front != NULL
+		&& front->messenger != fKeyboardTarget) {
+		_QueryKeyboard(front->team);
+		_NotifyKeyboard();
+	}
 }
 
 
@@ -1203,6 +1217,7 @@ ShellApp::_QueryKeyboard(team_id team)
 		fKeyboardView->SetTraits(answered ? &reply : NULL, target);
 		fKeyboard->Unlock();
 	}
+	fKeyboardTarget = front != NULL ? front->messenger : BMessenger();
 }
 
 
@@ -1540,6 +1555,22 @@ ShellApp::_Launch(entry_ref ref)
 	for (const TrackedWindow& window : fTracker.Windows()) {
 		if (window.team == team) {
 			fTracker.Activate(window.token);
+			return;
+		}
+	}
+
+	app_info info;
+	if (be_roster->GetRunningAppInfo(team, &info) == B_OK
+		&& strcmp(info.signature, kTrackerSignature) == 0) {
+		// Tracker runs for the desktop, which the shell hides: Home, in a
+		// folder window
+		BPath home;
+		entry_ref homeRef;
+		if (find_directory(B_USER_DIRECTORY, &home) == B_OK
+			&& get_ref_for_path(home.Path(), &homeRef) == B_OK) {
+			BMessage open(B_REFS_RECEIVED);
+			open.AddRef("refs", &homeRef);
+			BMessenger(kTrackerSignature, team).SendMessage(&open);
 			return;
 		}
 	}

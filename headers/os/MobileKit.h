@@ -111,7 +111,9 @@
 //    badges, ShareSheet and ImagePicker, accessibility, localized strings
 //    and tints (docs/airos/MOBILE-KIT.md).
 // 6: shared appearance metrics, choices, ranges, feedback and drawers.
-#define B_MOBILE_KIT_VERSION 6
+// 7: B_KEYBOARD_TERMINAL, and keyboard traits for a view that is not a
+//    BTextView (a terminal).
+#define B_MOBILE_KIT_VERSION 7
 
 
 namespace BMobileKit {
@@ -4388,7 +4390,9 @@ enum KeyboardType {
 	B_KEYBOARD_PHONE_PAD,	// 0-9, + * # and a pause
 	B_KEYBOARD_EMAIL,		// @ and . beside the space bar
 	B_KEYBOARD_URL,			// / . and .com beside the space bar
-	B_KEYBOARD_ASCII		// letters without accents or emoji
+	B_KEYBOARD_ASCII,		// letters without accents or emoji
+	B_KEYBOARD_TERMINAL		// a shell: US letters with a row of Esc, Tab,
+							// Ctrl, Alt and arrows, no corrections
 };
 
 enum ReturnKeyType {
@@ -4589,6 +4593,19 @@ SetKeyboardTraits(BTextView* view, const KeyboardTraits& traits)
 	Detail::KeyboardFilterOf(view, true)->fTraits = traits;
 	if (traits.secure != view->IsTypingHidden())
 		view->HideTyping(traits.secure);
+}
+
+
+// The same for a view that takes typing without being a BTextView, such as
+// a terminal: the shell asks it while it has the focus.
+inline void
+SetKeyboardTraits(BView* view, const KeyboardTraits& traits)
+{
+	if (BTextView* textView = dynamic_cast<BTextView*>(view)) {
+		SetKeyboardTraits(textView, traits);
+		return;
+	}
+	Detail::KeyboardFilterOf(view, true)->fTraits = traits;
 }
 
 
