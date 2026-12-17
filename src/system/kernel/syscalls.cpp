@@ -40,6 +40,7 @@
 #include <posix/xsi_message_queue.h>
 #include <posix/xsi_semaphore.h>
 #include <real_time_clock.h>
+#include <restrictions.h>
 #include <safemode.h>
 #include <sem.h>
 #include <sys/resource.h>

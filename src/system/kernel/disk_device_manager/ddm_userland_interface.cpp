@@ -23,6 +23,7 @@
 #include <KDiskDeviceUtils.h>
 #include <KDiskSystem.h>
 #include <KFileDiskDevice.h>
+#include <restrictions.h>
 #include <syscall_args.h>
 
 #include "UserDataWriter.h"
@@ -1397,6 +1398,9 @@ _user_delete_child_partition(partition_id partitionID, int32* _changeCounter,
 status_t
 _user_start_watching_disks(uint32 eventMask, port_id port, int32 token)
 {
+	if (port_check_restricted(port, true) != B_OK)
+		return B_NOT_ALLOWED;
+
 	KDiskDeviceManager* manager = KDiskDeviceManager::Default();
 	return manager->Notifications().UpdateUserListener(eventMask, port, token);
 }

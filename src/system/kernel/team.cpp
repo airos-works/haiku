@@ -44,6 +44,7 @@
 #include <port.h>
 #include <posix/realtime_sem.h>
 #include <posix/xsi_semaphore.h>
+#include <restrictions.h>
 #include <safemode.h>
 #include <sem.h>
 #include <syscall_process_info.h>
@@ -488,6 +489,10 @@ Team::Team(team_id id, bool kernel)
 	saved_set_uid = real_uid = effective_uid = -1;
 	saved_set_gid = real_gid = effective_gid = -1;
 
+	restrictions = NULL;
+	restriction_flags = 0;
+	restriction_parent = -1;
+
 	// exit status -- setting initialized to false suffices
 	exit.initialized = false;
 
@@ -545,6 +550,8 @@ Team::~Team()
 
 	delete job_control_entry;
 		// usually already NULL and transferred to the parent
+
+	team_put_restrictions(this);
 
 	mutex_destroy(&fLock);
 }
@@ -1790,6 +1797,9 @@ load_image_internal(char**& _flatArgs, size_t flatArgsSize, int32 argCount,
 	// inherit the parent's user/group
 	inherit_parent_user_and_group(team, parent);
 
+	// and what it gave up (air/OS)
+	team_inherit_restrictions(team, parent);
+
 	// get a reference to the parent's I/O context -- we need it to create ours
 	parentIOContext = (parent->id == B_SYSTEM_TEAM) ? NULL : parent->io_context;
 	if (parentIOContext != NULL)
@@ -2185,6 +2195,9 @@ fork_team(void)
 
 	// Inherit the parent's user/group.
 	inherit_parent_user_and_group(team, parentTeam);
+
+	// and what it gave up (air/OS)
+	team_inherit_restrictions(team, parentTeam);
 
 	// inherit signal handlers
 	team->InheritSignalActions(parentTeam);
@@ -4099,6 +4112,9 @@ _user_exec(const char* userPath, const char* const* userFlatArgs,
 	// variables that need destruction in the function scope.
 	char path[B_PATH_NAME_LENGTH];
 
+	if (team_restriction_denies(B_TEAM_RESTRICT_EXEC, "exec()"))
+		return B_NOT_ALLOWED;
+
 	if (!IS_USER_ADDRESS(userPath) || !IS_USER_ADDRESS(userFlatArgs)
 		|| user_strlcpy(path, userPath, sizeof(path)) < B_OK)
 		return B_BAD_ADDRESS;
@@ -4122,6 +4138,9 @@ _user_exec(const char* userPath, const char* const* userFlatArgs,
 thread_id
 _user_fork(void)
 {
+	if (team_restriction_denies(B_TEAM_RESTRICT_FORK, "fork()"))
+		return B_NOT_ALLOWED;
+
 	return fork_team();
 }
 
@@ -4420,6 +4439,11 @@ _user_load_image(const char* const* userFlatArgs, size_t flatArgsSize,
 	if (argCount < 1)
 		return B_BAD_VALUE;
 
+	if (team_restriction_denies(B_TEAM_RESTRICT_LOAD_IMAGE, "load_image()"))
+		return B_NOT_ALLOWED;
+	if (errorPort >= 0 && port_check_restricted(errorPort, true) != B_OK)
+		return B_NOT_ALLOWED;
+
 	// copy and relocate the flat arguments
 	char** flatArgs;
 	status_t error = copy_user_process_args(userFlatArgs, flatArgsSize,
@@ -4482,6 +4506,10 @@ _user_exit_team(status_t returnValue)
 status_t
 _user_kill_team(team_id team)
 {
+	status_t status = team_restriction_check_signal_team(team);
+	if (status != B_OK)
+		return status;
+
 	return kill_team(team);
 }
 

@@ -67,3 +67,9 @@ mobile_kit_visual_test
 keystore_permissions_test
 # A private directory and file on the live session's writable volume.
 write_overlay_permissions_test
+# restrict_team() (docs/airos/TEAM-RESTRICTIONS.md, airos-works/summit#523):
+# restricted children cannot open unlisted files (also through .. and
+# symlinks), fork, load images, make sockets, write, read or delete other
+# teams' ports, clone their areas, debug or signal them; restrictions only
+# narrow and are inherited
+team_restrictions_test

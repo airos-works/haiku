@@ -40,6 +40,7 @@
 #include <ksignal.h>
 #include <Notifications.h>
 #include <real_time_clock.h>
+#include <restrictions.h>
 #include <slab/Slab.h>
 #include <smp.h>
 #include <syscalls.h>
@@ -3681,6 +3682,10 @@ _user_exit_thread(status_t returnValue)
 status_t
 _user_kill_thread(thread_id thread)
 {
+	status_t status = team_restriction_check_thread(thread, B_TEAM_RESTRICT_SIGNALS);
+	if (status != B_OK)
+		return status;
+
 	return thread_kill_thread(thread, false);
 }
 
@@ -3716,6 +3721,10 @@ _user_cancel_thread(thread_id threadID, void (*cancelFunction)(int))
 status_t
 _user_resume_thread(thread_id thread)
 {
+	status_t status = team_restriction_check_thread(thread, B_TEAM_RESTRICT_SIGNALS);
+	if (status != B_OK)
+		return status;
+
 	return thread_resume_thread(thread, false);
 }
 
@@ -3723,6 +3732,10 @@ _user_resume_thread(thread_id thread)
 status_t
 _user_suspend_thread(thread_id thread)
 {
+	status_t status = team_restriction_check_thread(thread, B_TEAM_RESTRICT_SIGNALS);
+	if (status != B_OK)
+		return status;
+
 	return thread_suspend_thread(thread, false);
 }
 
@@ -3746,6 +3759,12 @@ _user_rename_thread(thread_id thread, const char *userName)
 int32
 _user_set_thread_priority(thread_id thread, int32 newPriority)
 {
+	if (thread > 0) {
+		status_t status = team_restriction_check_thread(thread, B_TEAM_RESTRICT_SIGNALS);
+		if (status != B_OK)
+			return status;
+	}
+
 	return thread_set_thread_priority(thread, newPriority, false);
 }
 
@@ -3954,6 +3973,11 @@ _user_send_data(thread_id thread, int32 code, const void *buffer,
 {
 	if (buffer != NULL && !IS_USER_ADDRESS(buffer))
 		return B_BAD_ADDRESS;
+
+	status_t status = team_restriction_check_thread(thread,
+		B_TEAM_RESTRICT_PORTS);
+	if (status != B_OK)
+		return status;
 
 	return send_data_etc(thread, code, buffer, bufferSize,
 		B_KILL_CAN_INTERRUPT);
@@ -4185,6 +4209,11 @@ _user_set_thread_affinity(thread_id id, const void* userMask, size_t size)
 {
 	if (userMask == NULL || id < B_OK || size < sizeof(CPUSet))
 		return B_BAD_VALUE;
+	if (id > 0) {
+		status_t status = team_restriction_check_thread(id, B_TEAM_RESTRICT_SIGNALS);
+		if (status != B_OK)
+			return status;
+	}
 	if (!IS_USER_ADDRESS(userMask))
 		return B_BAD_ADDRESS;
 

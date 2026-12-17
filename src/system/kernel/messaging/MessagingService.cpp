@@ -15,6 +15,7 @@
 #include <KMessage.h>
 #include <messaging.h>
 #include <MessagingServiceDefs.h>
+#include <restrictions.h>
 
 #include "MessagingService.h"
 
@@ -566,6 +567,9 @@ _user_register_messaging_service(sem_id lockSem, sem_id counterSem)
 	// check, if init_messaging_service() has been called yet
 	if (!sMessagingService)
 		return B_NO_INIT;
+
+	if (team_restriction_denies(B_TEAM_RESTRICT_PORTS, "the messaging service"))
+		return B_NOT_ALLOWED;
 
 	if (!sMessagingService->Lock())
 		return B_BAD_VALUE;

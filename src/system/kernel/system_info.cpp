@@ -33,6 +33,7 @@
 #include <messaging.h>
 #include <port.h>
 #include <real_time_clock.h>
+#include <restrictions.h>
 #include <sem.h>
 #include <smp.h>
 #include <team.h>
@@ -651,6 +652,9 @@ status_t
 _user_start_watching_system(int32 object, uint32 flags, port_id port,
 	int32 token)
 {
+	if (port_check_restricted(port, true) != B_OK)
+		return B_NOT_ALLOWED;
+
 	return sSystemNotificationService.StartListening(object, flags, port,
 		token);
 }

@@ -26,6 +26,7 @@
 #include <debug.h>
 #include <kernel.h>
 #include <kscheduler.h>
+#include <restrictions.h>
 #include <sem.h>
 #include <syscall_restart.h>
 #include <syscall_utils.h>
@@ -2375,6 +2376,21 @@ _user_send_signal(int32 id, uint32 signalNumber,
 		}
 	} else
 		userValue.sival_ptr = NULL;
+
+	// air/OS team restrictions: only the team itself and the teams it made
+	if (team_current_restrictions(B_TEAM_RESTRICT_SIGNALS) != NULL) {
+		status_t status;
+		if ((flags & SIGNAL_FLAG_SEND_TO_THREAD) != 0)
+			status = team_restriction_check_thread(id, B_TEAM_RESTRICT_SIGNALS);
+		else if (id < 0) {
+			team_restriction_log("a signal to process group %" B_PRId32, -id);
+			status = B_NOT_ALLOWED;
+		}
+		else
+			status = team_restriction_check_signal_team(id);
+		if (status != B_OK)
+			return status;
+	}
 
 	// If to be sent to a thread, delegate to send_signal_internal(). Also do
 	// that when id < 0, since in this case the semantics is the same as well.

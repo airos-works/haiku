@@ -20,6 +20,7 @@
 #include <fd.h>
 #include <kernel.h>
 #include <lock.h>
+#include <restrictions.h>
 #include <syscall_restart.h>
 #include <util/AutoLock.h>
 #include <util/iovec_support.h>
@@ -947,6 +948,9 @@ socketpair(int family, int type, int protocol, int socketVector[2])
 int
 _user_socket(int family, int type, int protocol)
 {
+	if (team_restriction_denies(B_TEAM_RESTRICT_SOCKETS, "socket()"))
+		return B_NOT_ALLOWED;
+
 	SyscallRestartWrapper<int> result;
 	return result = common_socket(family, type, protocol, false);
 }

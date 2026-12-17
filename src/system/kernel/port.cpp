@@ -28,6 +28,7 @@
 #include <heap.h>
 #include <kernel.h>
 #include <Notifications.h>
+#include <restrictions.h>
 #include <sem.h>
 #include <syscall_restart.h>
 #include <team.h>
@@ -120,6 +121,8 @@ struct Port : public KernelReferenceable {
 	Port*				hash_link;
 	port_id				id;
 	team_id				owner;
+	team_id				creator;
+		// the team that created the port; set_port_owner() leaves it
 	Port*				name_hash_link;
 	size_t				name_hash;
 	int32				capacity;
@@ -137,6 +140,7 @@ struct Port : public KernelReferenceable {
 	Port(team_id owner, int32 queueLength, const char* name)
 		:
 		owner(owner),
+		creator(owner),
 		name_hash(0),
 		capacity(queueLength),
 		state(kUnused),
@@ -1807,9 +1811,50 @@ _user_create_port(int32 queueLength, const char *userName)
 }
 
 
+// #pragma mark - team restrictions (air/OS)
+
+
+/*!	With B_TEAM_RESTRICT_PORTS a team writes only ports of itself, its parent
+	and the teams it listed ( write), and reads, closes, deletes and gives
+	away only its own.
+*/
+status_t
+port_check_restricted(port_id id, bool write)
+{
+	if (team_current_restrictions(B_TEAM_RESTRICT_PORTS) == NULL)
+		return B_OK;
+
+	BReference<Port> port = get_port(id);
+	if (port == NULL)
+		return B_BAD_PORT_ID;
+
+	team_id owner = port->owner;
+	if (!write) {
+		// A port the team made stays its own while another team owns it:
+		// BMessenger::SendMessage() lends its reply port to the receiver
+		// until the reply is read, then takes it back.
+		team_id current = team_get_current_team_id();
+		if (owner == current || port->creator == current)
+			return B_OK;
+		team_restriction_log("using port %" B_PRId32 " (\"%s\") of team %"
+			B_PRId32, id, port->lock.name, owner);
+		return B_NOT_ALLOWED;
+	}
+
+	return team_restriction_check_peer(owner, B_TEAM_RESTRICT_PORTS);
+}
+
+
+// #pragma mark - syscalls
+
+
 status_t
 _user_close_port(port_id id)
 {
+	status_t status = port_check_restricted(id, false);
+	if (status != B_OK)
+		return status;
+
 	return close_port(id);
 }
 
@@ -1817,6 +1862,10 @@ _user_close_port(port_id id)
 status_t
 _user_delete_port(port_id id)
 {
+	status_t status = port_check_restricted(id, false);
+	if (status != B_OK)
+		return status;
+
 	return delete_port(id);
 }
 
@@ -1887,6 +1936,10 @@ _user_get_next_port_info(team_id team, int32 *userCookie,
 ssize_t
 _user_port_buffer_size_etc(port_id port, uint32 flags, bigtime_t timeout)
 {
+	status_t restricted = port_check_restricted(port, false);
+	if (restricted != B_OK)
+		return restricted;
+
 	syscall_restart_handle_timeout_pre(flags, timeout);
 
 	status_t status = port_buffer_size_etc(port, flags | B_CAN_INTERRUPT,
@@ -1906,6 +1959,12 @@ _user_port_count(port_id port)
 status_t
 _user_set_port_owner(port_id port, team_id team)
 {
+	status_t status = port_check_restricted(port, false);
+	if (status == B_OK)
+		status = team_restriction_check_peer(team, B_TEAM_RESTRICT_PORTS);
+	if (status != B_OK)
+		return status;
+
 	return set_port_owner(port, team);
 }
 
@@ -1916,6 +1975,10 @@ _user_read_port_etc(port_id port, int32 *userCode, void *userBuffer,
 {
 	int32 messageCode;
 	ssize_t	bytesRead;
+
+	status_t restricted = port_check_restricted(port, false);
+	if (restricted != B_OK)
+		return restricted;
 
 	syscall_restart_handle_timeout_pre(flags, timeout);
 
@@ -1942,6 +2005,10 @@ _user_write_port_etc(port_id port, int32 messageCode, const void *userBuffer,
 {
 	iovec vec = { (void *)userBuffer, bufferSize };
 
+	status_t restricted = port_check_restricted(port, true);
+	if (restricted != B_OK)
+		return restricted;
+
 	syscall_restart_handle_timeout_pre(flags, timeout);
 
 	if (userBuffer == NULL && bufferSize != 0)
@@ -1960,6 +2027,10 @@ status_t
 _user_writev_port_etc(port_id port, int32 messageCode, const iovec *userVecs,
 	size_t vecCount, size_t bufferSize, uint32 flags, bigtime_t timeout)
 {
+	status_t restricted = port_check_restricted(port, true);
+	if (restricted != B_OK)
+		return restricted;
+
 	syscall_restart_handle_timeout_pre(flags, timeout);
 
 	if (userVecs == NULL && bufferSize != 0)
@@ -1991,6 +2062,10 @@ _user_get_port_message_info_etc(port_id port, port_message_info *userInfo,
 {
 	if (userInfo == NULL || infoSize != sizeof(port_message_info))
 		return B_BAD_VALUE;
+
+	status_t restricted = port_check_restricted(port, false);
+	if (restricted != B_OK)
+		return restricted;
 
 	syscall_restart_handle_timeout_pre(flags, timeout);
 

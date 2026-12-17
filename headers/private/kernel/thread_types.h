@@ -78,6 +78,7 @@ namespace Scheduler {
 
 namespace BKernel {
 	struct Team;
+	struct TeamRestrictions;
 	struct Thread;
 	struct ProcessGroup;
 }
@@ -563,6 +564,15 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 	gid_t			real_gid;
 	gid_t			effective_gid;
 	BReference<GroupsArray> supplementary_groups;
+
+	// air/OS: what the team gave up (team_restrictions.h, restrictions.h).
+	// Replaced only by a stricter set, under fLock; the team holds a
+	// reference to it. restriction_flags is restrictions->flags (or 0) for
+	// checks that need no lock; restriction_parent the team counted as the
+	// parent by B_TEAM_RESTRICT_PORTS and _AREAS.
+	TeamRestrictions* restrictions;
+	int32			restriction_flags;
+	team_id			restriction_parent;
 
 	// Exit status information. Set when the first terminal event occurs,
 	// immutable afterwards. Protected by fLock.

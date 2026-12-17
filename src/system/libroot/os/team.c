@@ -5,6 +5,7 @@
 
 
 #include <OS.h>
+#include <team_restrictions.h>
 #include "syscalls.h"
 
 
@@ -45,3 +46,19 @@ _get_next_team_info(int32 *cookie, team_info *info, size_t size)
 	return _kern_get_next_team_info(cookie, info, size);
 }
 
+
+/* air/OS: team_restrictions.h */
+
+
+status_t
+restrict_team(const team_restrictions* restrictions)
+{
+	return _kern_restrict_team(restrictions, sizeof(team_restrictions));
+}
+
+
+status_t
+get_team_restrictions(team_id team, uint32* _flags)
+{
+	return _kern_get_team_restrictions(team, _flags);
+}

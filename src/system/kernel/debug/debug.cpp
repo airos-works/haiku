@@ -37,6 +37,7 @@
 #include <safemode.h>
 #include <smp.h>
 #include <thread.h>
+#include <restrictions.h>
 #include <tracing.h>
 #include <vm/vm.h>
 #include <vm/VMTranslationMap.h>
@@ -2787,6 +2788,8 @@ void
 _user_register_syslog_daemon(port_id port)
 {
 	if (geteuid() != 0 || !sSyslogOutputEnabled || sSyslogNotify < 0)
+		return;
+	if (team_restriction_denies(B_TEAM_RESTRICT_PORTS, "the syslog port"))
 		return;
 
 	sSyslogPort = port;

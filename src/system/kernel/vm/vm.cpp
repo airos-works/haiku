@@ -37,6 +37,7 @@
 #include <fs/fd.h>
 #include <heap.h>
 #include <kernel.h>
+#include <restrictions.h>
 #include <interrupts.h>
 #include <lock.h>
 #include <low_resource_manager.h>
@@ -6629,6 +6630,12 @@ _user_transfer_area(area_id area, void** userAddress, uint32 addressSpec,
 		|| user_memcpy(&address, userAddress, sizeof(address)) < B_OK)
 		return B_BAD_ADDRESS;
 
+	// air/OS team restrictions: only to teams it may share memory with
+	status_t restricted = team_restriction_check_peer(target,
+		B_TEAM_RESTRICT_AREAS);
+	if (restricted != B_OK)
+		return restricted;
+
 	area_id newArea = transfer_area(area, &address, addressSpec, target, false);
 	if (newArea < B_OK)
 		return newArea;
@@ -6661,6 +6668,17 @@ _user_clone_area(const char* userName, void** userAddress, uint32 addressSpec,
 		|| user_strlcpy(name, userName, sizeof(name)) < B_OK
 		|| user_memcpy(&address, userAddress, sizeof(address)) < B_OK)
 		return B_BAD_ADDRESS;
+
+	// air/OS team restrictions: only areas of teams it may share memory with
+	if (team_current_restrictions(B_TEAM_RESTRICT_AREAS) != NULL) {
+		area_info info;
+		status_t status = get_area_info(sourceArea, &info);
+		if (status == B_OK)
+			status = team_restriction_check_peer(info.team,
+				B_TEAM_RESTRICT_AREAS);
+		if (status != B_OK)
+			return status;
+	}
 
 	area_id clonedArea = vm_clone_area(VMAddressSpace::CurrentID(), name,
 		&address, addressSpec, protection, REGION_NO_PRIVATE_MAP, sourceArea,

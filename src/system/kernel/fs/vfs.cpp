@@ -51,6 +51,7 @@
 #include <syscalls.h>
 #include <syscall_restart.h>
 #include <tracing.h>
+#include <restrictions.h>
 #include <usergroup.h>
 #include <util/atomic.h>
 #include <util/AutoLock.h>
@@ -2245,7 +2246,7 @@ get_dir_path_and_leaf(char* path, char* filename)
 
 static status_t
 entry_ref_to_vnode(dev_t mountID, ino_t directoryID, const char* name,
-	bool traverse, bool kernel, VnodePutter& _vnode)
+	bool traverse, bool kernel, VnodePutter& _vnode, ino_t* _parentID = NULL)
 {
 	char clonedName[B_FILE_NAME_LENGTH + 1];
 	if (strlcpy(clonedName, name, B_FILE_NAME_LENGTH) >= B_FILE_NAME_LENGTH)
@@ -2259,7 +2260,7 @@ entry_ref_to_vnode(dev_t mountID, ino_t directoryID, const char* name,
 		return status;
 
 	return vnode_path_to_vnode(directory, clonedName, traverse, kernel,
-		_vnode, NULL);
+		_vnode, _parentID);
 }
 
 
@@ -5543,6 +5544,313 @@ vfs_init(kernel_args* args)
 //	#pragma mark - fd_ops implementations
 
 
+// #pragma mark - team restrictions (air/OS)
+
+
+/*!	Calls \a visit for \a directory and every directory above it, up to the
+	team's root, the way ".." leads: at a mount point the covered node is
+	visited too. Stops early when \a visit returns \c true.
+	Consumes the caller's reference to \a directory.
+*/
+template<typename Visitor>
+static bool
+visit_restricted_directories(struct vnode* directory, Visitor visit)
+{
+	struct io_context* ioContext = get_current_io_context(false);
+	VnodePutter vnode(directory);
+
+	for (int32 level = 0; level < 256; level++) {
+		if (visit(vnode.Get()))
+			return true;
+		if (vnode.Get() == ioContext->root || vnode.Get() == sRoot)
+			return false;
+
+		if (Vnode* coveredVnode = get_covered_vnode(vnode.Get())) {
+			vnode.SetTo(coveredVnode);
+			if (visit(vnode.Get()))
+				return true;
+		}
+
+		struct vnode* parent;
+		if (lookup_dir_entry(vnode.Get(), "..", &parent) != B_OK)
+			return false;
+		if (parent == vnode.Get()) {
+			put_vnode(parent);
+			return false;
+		}
+		vnode.SetTo(parent);
+	}
+
+	return false;
+}
+
+
+static inline status_t
+restricted_access_granted(uint32 listed, uint32 access)
+{
+	if (access == TEAM_RESTRICT_PATH_LOOKUP)
+		return B_OK;
+	return (access & ~listed) == 0 ? B_OK : B_PERMISSION_DENIED;
+}
+
+
+/*!	Whether \a restrictions let the current team reach \a vnode with
+	\a access (B_TEAM_RESTRICT_PATH_* or TEAM_RESTRICT_PATH_LOOKUP).
+	\a parentID is the directory the node was found in, needed when it is not
+	a directory itself.
+*/
+static status_t
+restricted_vnode_access(const TeamRestrictions* restrictions,
+	struct vnode* vnode, ino_t parentID, uint32 access)
+{
+	const TeamRestrictedNode* entry
+		= restrictions->FindNode(vnode->device, vnode->id);
+	if (entry != NULL) {
+		if (entry->access != 0)
+			return restricted_access_granted(entry->access, access);
+		if (access == TEAM_RESTRICT_PATH_LOOKUP)
+			return B_OK;
+	}
+
+	struct vnode* directory;
+	if (S_ISDIR(vnode->Type())) {
+		inc_vnode_ref_count(vnode);
+		directory = vnode;
+	} else if (parentID < 0
+		|| get_vnode(vnode->device, parentID, &directory, true, false)
+			!= B_OK) {
+		return B_PERMISSION_DENIED;
+	}
+
+	status_t status = B_PERMISSION_DENIED;
+	visit_restricted_directories(directory,
+		[&](struct vnode* node) {
+			const TeamRestrictedNode* listed
+				= restrictions->FindNode(node->device, node->id);
+			if (listed == NULL || listed->access == 0 || !listed->directory)
+				return false;
+			status = restricted_access_granted(listed->access, access);
+			return true;
+		});
+
+	return status;
+}
+
+
+/*!	Writes the node a restricted team was refused to the system log. */
+static void
+log_restricted_vnode(struct vnode* vnode, ino_t parentID, uint32 access)
+{
+	KPath pathBuffer;
+	char* path = pathBuffer.InitCheck() == B_OK
+		? pathBuffer.LockBuffer() : NULL;
+	if (path == NULL)
+		return;
+	path[0] = '\0';
+
+	if (S_ISDIR(vnode->Type())) {
+		dir_vnode_to_path(vnode, path, pathBuffer.BufferSize(), true);
+	} else {
+		struct vnode* parent;
+		if (parentID >= 0
+			&& get_vnode(vnode->device, parentID, &parent, true, false)
+				== B_OK) {
+			VnodePutter parentPutter(parent);
+			char name[B_FILE_NAME_LENGTH];
+			if (dir_vnode_to_path(parent, path, pathBuffer.BufferSize(), true)
+					== B_OK
+				&& get_vnode_name(vnode, parent, name, sizeof(name), true)
+					== B_OK) {
+				if (strcmp(path, "/") != 0)
+					strlcat(path, "/", pathBuffer.BufferSize());
+				strlcat(path, name, pathBuffer.BufferSize());
+			}
+		}
+	}
+
+	team_restriction_log("%s%s%s of %s (%" B_PRIdDEV ":%" B_PRIdINO ")",
+		access == TEAM_RESTRICT_PATH_LOOKUP ? "lookup" : "",
+		(access & B_TEAM_RESTRICT_PATH_READ) != 0 ? "read " : "",
+		(access & B_TEAM_RESTRICT_PATH_WRITE) != 0 ? "write" : "",
+		path[0] != '\0' ? path : "?", vnode->device, vnode->id);
+}
+
+
+/*!	B_OK if the current team may reach \a vnode with \a access: always for
+	the kernel and for teams without B_TEAM_RESTRICT_FILES.
+*/
+static inline status_t
+check_restricted_vnode(struct vnode* vnode, ino_t parentID, uint32 access,
+	bool kernel)
+{
+	if (kernel)
+		return B_OK;
+
+	TeamRestrictions* restrictions
+		= team_current_restrictions(B_TEAM_RESTRICT_FILES);
+	if (restrictions == NULL)
+		return B_OK;
+
+	status_t status = restricted_vnode_access(restrictions, vnode, parentID,
+		access);
+	if (status != B_OK && (restrictions->flags
+			& B_TEAM_RESTRICT_LOG_DENIALS) != 0) {
+		log_restricted_vnode(vnode, parentID, access);
+	}
+	return status;
+}
+
+
+static inline bool
+is_files_restricted(const char* what)
+{
+	return team_restriction_denies(B_TEAM_RESTRICT_FILES, what);
+}
+
+
+static inline uint32
+open_mode_restricted_access(int openMode)
+{
+	uint32 access;
+	switch (openMode & O_RWMASK) {
+		case O_RDONLY:
+			access = B_TEAM_RESTRICT_PATH_READ;
+			break;
+		case O_WRONLY:
+			access = B_TEAM_RESTRICT_PATH_WRITE;
+			break;
+		default:
+			access = B_TEAM_RESTRICT_PATH_READ | B_TEAM_RESTRICT_PATH_WRITE;
+			break;
+	}
+	if ((openMode & O_TRUNC) != 0)
+		access |= B_TEAM_RESTRICT_PATH_WRITE;
+	return access;
+}
+
+
+static status_t
+add_restricted_node(TeamRestrictedNode*& nodes, int32& count,
+	int32& capacity, struct vnode* vnode, uint32 access)
+{
+	for (int32 i = 0; i < count; i++) {
+		if (nodes[i].node == vnode->id && nodes[i].device == vnode->device) {
+			nodes[i].access |= access;
+			return B_OK;
+		}
+	}
+
+	if (count == capacity) {
+		int32 newCapacity = capacity > 0 ? capacity * 2 : 32;
+		TeamRestrictedNode* newNodes = (TeamRestrictedNode*)realloc(nodes,
+			sizeof(TeamRestrictedNode) * newCapacity);
+		if (newNodes == NULL)
+			return B_NO_MEMORY;
+		nodes = newNodes;
+		capacity = newCapacity;
+	}
+
+	TeamRestrictedNode& node = nodes[count++];
+	node.device = vnode->device;
+	node.node = vnode->id;
+	node.access = access;
+	node.directory = S_ISDIR(vnode->Type());
+	return B_OK;
+}
+
+
+status_t
+vfs_resolve_restricted_paths(const team_restricted_path* paths, int32 count,
+	const TeamRestrictions* current, TeamRestrictedNode** _nodes,
+	int32* _nodeCount)
+{
+	TeamRestrictedNode* nodes = NULL;
+	int32 nodeCount = 0;
+	int32 capacity = 0;
+
+	KPath pathBuffer;
+	if (pathBuffer.InitCheck() != B_OK)
+		return B_NO_MEMORY;
+	char* path = pathBuffer.LockBuffer();
+	if (path == NULL)
+		return B_NO_MEMORY;
+
+	// the directories the listed nodes are in, for the second pass
+	BStackOrHeapArray<ino_t, 32> parents(count > 0 ? count : 1);
+	BStackOrHeapArray<struct vnode*, 32> listed(count > 0 ? count : 1);
+	if (!parents.IsValid() || !listed.IsValid())
+		return B_NO_MEMORY;
+	int32 listedCount = 0;
+
+	status_t status = B_OK;
+	for (int32 i = 0; i < count && status == B_OK; i++) {
+		if (strlcpy(path, paths[i].path, pathBuffer.BufferSize())
+				>= pathBuffer.BufferSize()) {
+			status = B_NAME_TOO_LONG;
+			break;
+		}
+
+		VnodePutter vnode;
+		ino_t parentID = -1;
+		status_t error = path_to_vnode(path, true, vnode, &parentID, false);
+		if (error == B_ENTRY_NOT_FOUND || error == B_NOT_A_DIRECTORY)
+			continue;
+		if (error != B_OK) {
+			status = error;
+			break;
+		}
+
+		// a team that is restricted already can only keep what it has
+		if (current != NULL && restricted_vnode_access(current, vnode.Get(),
+				parentID, paths[i].access) != B_OK) {
+			status = B_NOT_ALLOWED;
+			break;
+		}
+
+		status = add_restricted_node(nodes, nodeCount, capacity, vnode.Get(),
+			paths[i].access);
+		if (status == B_OK) {
+			parents[listedCount] = parentID;
+			listed[listedCount++] = vnode.Detach();
+		}
+	}
+
+	// the directories above the listed nodes: they can be looked up
+	for (int32 i = 0; i < listedCount; i++) {
+		struct vnode* vnode = listed[i];
+		struct vnode* directory = NULL;
+		if (status == B_OK) {
+			if (S_ISDIR(vnode->Type())) {
+				inc_vnode_ref_count(vnode);
+				directory = vnode;
+			} else if (parents[i] >= 0) {
+				get_vnode(vnode->device, parents[i], &directory, true, false);
+			}
+		}
+		if (directory != NULL) {
+			visit_restricted_directories(directory,
+				[&](struct vnode* node) {
+					if (status == B_OK) {
+						status = add_restricted_node(nodes, nodeCount,
+							capacity, node, 0);
+					}
+					return status != B_OK;
+				});
+		}
+		put_vnode(vnode);
+	}
+
+	if (status != B_OK) {
+		free(nodes);
+		return status;
+	}
+
+	*_nodes = nodes;
+	*_nodeCount = nodeCount;
+	return B_OK;
+}
+
+
 static status_t
 check_open_mode(struct vnode* vnode, int openMode)
 {
@@ -5617,6 +5925,7 @@ file_create_vnode(struct vnode* directory, const char* name, int openMode,
 
 	for (int i = 0; i < 3 && status != B_OK; i++) {
 		bool create = false;
+		ino_t parentID = directory->id;
 
 		// look the node up
 		{
@@ -5640,7 +5949,7 @@ file_create_vnode(struct vnode* directory, const char* name, int openMode,
 				inc_vnode_ref_count(directory);
 				dirPutter.Unset();
 				status = vnode_path_to_vnode(directory, clonedName, true,
-					kernel, vnode, NULL, clonedName);
+					kernel, vnode, &parentID, clonedName);
 				if (status != B_OK) {
 					if (status != B_ENTRY_NOT_FOUND || !vnode.IsSet())
 						return status;
@@ -5659,6 +5968,11 @@ file_create_vnode(struct vnode* directory, const char* name, int openMode,
 				if (S_ISDIR(vnode->Type()))
 					return B_IS_A_DIRECTORY;
 
+				status = check_restricted_vnode(vnode.Get(), parentID,
+					open_mode_restricted_access(openMode), kernel);
+				if (status != B_OK)
+					return status;
+
 				int fd = open_vnode(vnode.Get(), openMode & ~O_CREAT, kernel);
 				// on success keep the vnode reference for the FD
 				if (fd >= 0)
@@ -5669,6 +5983,10 @@ file_create_vnode(struct vnode* directory, const char* name, int openMode,
 		}
 
 		// it doesn't exist yet -- try to create it
+
+		status = check_restricted_vnode(directory, -1, B_TEAM_RESTRICT_PATH_WRITE, kernel);
+		if (status != B_OK)
+			return status;
 
 		if (!HAS_FS_CALL(directory, create))
 			return B_READ_ONLY_DEVICE;
@@ -5819,8 +6137,14 @@ file_open_entry_ref(dev_t mountID, ino_t directoryID, const char* name,
 
 	// get the vnode matching the entry_ref
 	VnodePutter vnode;
+	ino_t parentID = -1;
 	status_t status = entry_ref_to_vnode(mountID, directoryID, name, traverse,
-		kernel, vnode);
+		kernel, vnode, &parentID);
+	if (status != B_OK)
+		return status;
+
+	status = check_restricted_vnode(vnode.Get(), parentID,
+		open_mode_restricted_access(openMode), kernel);
 	if (status != B_OK)
 		return status;
 
@@ -5852,6 +6176,13 @@ file_open(int fd, char* path, int openMode, bool kernel)
 		&parentID, kernel);
 	if (status != B_OK)
 		return status;
+
+	if (path != NULL) {
+		status = check_restricted_vnode(vnode.Get(), parentID,
+			open_mode_restricted_access(openMode), kernel);
+		if (status != B_OK)
+			return status;
+	}
 
 	// open the vnode
 	int newFD = open_vnode(vnode.Get(), openMode, kernel);
@@ -6215,7 +6546,9 @@ dir_create_entry_ref(dev_t mountID, ino_t parentID, const char* name, int perms,
 	if (status != B_OK)
 		return status;
 
-	status = dir_create_vnode(vnode, name, perms);
+	status = check_restricted_vnode(vnode, -1, B_TEAM_RESTRICT_PATH_WRITE, kernel);
+	if (status == B_OK)
+		status = dir_create_vnode(vnode, name, perms);
 
 	put_vnode(vnode);
 	return status;
@@ -6247,6 +6580,10 @@ dir_create(int fd, char* path, int perms, bool kernel)
 	if (status < 0)
 		return status;
 
+	status = check_restricted_vnode(vnode.Get(), -1, B_TEAM_RESTRICT_PATH_WRITE, kernel);
+	if (status != B_OK)
+		return status;
+
 	return dir_create_vnode(vnode.Get(), filename, perms);
 }
 
@@ -6270,6 +6607,10 @@ dir_open_entry_ref(dev_t mountID, ino_t parentID, const char* name, bool kernel)
 		status = get_vnode(mountID, parentID, &temp, true, false);
 		vnode.SetTo(temp);
 	}
+	if (status != B_OK)
+		return status;
+
+	status = check_restricted_vnode(vnode.Get(), -1, B_TEAM_RESTRICT_PATH_READ, kernel);
 	if (status != B_OK)
 		return status;
 
@@ -6299,6 +6640,12 @@ dir_open(int fd, char* path, bool kernel)
 		kernel);
 	if (status != B_OK)
 		return status;
+
+	if (path != NULL) {
+		status = check_restricted_vnode(vnode.Get(), parentID, B_TEAM_RESTRICT_PATH_READ, kernel);
+		if (status != B_OK)
+			return status;
+	}
 
 	// open the dir
 	int newFD = open_dir_vnode(vnode.Get(), kernel);
@@ -6455,6 +6802,10 @@ dir_remove(int fd, char* path, bool kernel)
 
 	VnodePutter directory;
 	status = fd_and_path_to_dir_vnode(fd, path, directory, name, kernel);
+	if (status != B_OK)
+		return status;
+
+	status = check_restricted_vnode(directory.Get(), -1, B_TEAM_RESTRICT_PATH_WRITE, kernel);
 	if (status != B_OK)
 		return status;
 
@@ -6789,9 +7140,16 @@ common_read_link(int fd, char* path, char* buffer, size_t* _bufferSize,
 	VnodePutter vnode;
 	status_t status;
 
-	status = fd_and_path_to_vnode(fd, path, false, vnode, NULL, kernel);
+	ino_t parentID = -1;
+	status = fd_and_path_to_vnode(fd, path, false, vnode, &parentID, kernel);
 	if (status != B_OK)
 		return status;
+
+	if (path != NULL) {
+		status = check_restricted_vnode(vnode.Get(), parentID, B_TEAM_RESTRICT_PATH_READ, kernel);
+		if (status != B_OK)
+			return status;
+	}
 
 	if (HAS_FS_CALL(vnode, read_symlink)) {
 		status = FS_CALL(vnode.Get(), read_symlink, buffer, _bufferSize);
@@ -6815,6 +7173,10 @@ common_create_symlink(int fd, char* path, const char* toPath, int mode,
 
 	VnodePutter vnode;
 	status = fd_and_path_to_dir_vnode(fd, path, vnode, name, kernel);
+	if (status != B_OK)
+		return status;
+
+	status = check_restricted_vnode(vnode.Get(), -1, B_TEAM_RESTRICT_PATH_WRITE, kernel);
 	if (status != B_OK)
 		return status;
 
@@ -6846,13 +7208,23 @@ common_create_link(int pathFD, char* path, int toFD, char* toPath,
 		return status;
 
 	VnodePutter vnode;
-	status = fd_and_path_to_vnode(toFD, toPath, traverseLeafLink, vnode, NULL,
-		kernel);
+	ino_t parentID = -1;
+	status = fd_and_path_to_vnode(toFD, toPath, traverseLeafLink, vnode,
+		&parentID, kernel);
 	if (status != B_OK)
 		return status;
 
 	if (directory->mount != vnode->mount)
 		return B_CROSS_DEVICE_LINK;
+
+	// a new name in a writable directory for a node the team may change
+	status = check_restricted_vnode(directory.Get(), -1, B_TEAM_RESTRICT_PATH_WRITE, kernel);
+	if (status == B_OK && toPath != NULL) {
+		status = check_restricted_vnode(vnode.Get(), parentID,
+			B_TEAM_RESTRICT_PATH_READ | B_TEAM_RESTRICT_PATH_WRITE, kernel);
+	}
+	if (status != B_OK)
+		return status;
 
 	if (HAS_FS_CALL(directory, link))
 		status = FS_CALL(directory.Get(), link, name, vnode.Get());
@@ -6875,6 +7247,10 @@ common_unlink(int fd, char* path, bool kernel)
 	VnodePutter vnode;
 	status = fd_and_path_to_dir_vnode(fd, path, vnode, filename, kernel);
 	if (status < 0)
+		return status;
+
+	status = check_restricted_vnode(vnode.Get(), -1, B_TEAM_RESTRICT_PATH_WRITE, kernel);
+	if (status != B_OK)
 		return status;
 
 	if (HAS_FS_CALL(vnode, unlink))
@@ -6902,9 +7278,16 @@ common_access(int fd, char* path, int mode, bool effectiveUserGroup, bool kernel
 	// TODO: honor effectiveUserGroup argument
 
 	VnodePutter vnode;
-	status = fd_and_path_to_vnode(fd, path, true, vnode, NULL, kernel);
+	ino_t parentID = -1;
+	status = fd_and_path_to_vnode(fd, path, true, vnode, &parentID, kernel);
 	if (status != B_OK)
 		return status;
+
+	if (path != NULL) {
+		status = check_restricted_vnode(vnode.Get(), parentID, TEAM_RESTRICT_PATH_LOOKUP, kernel);
+		if (status != B_OK)
+			return status;
+	}
 
 	if (HAS_FS_CALL(vnode, access))
 		status = FS_CALL(vnode.Get(), access, mode);
@@ -6937,6 +7320,12 @@ common_rename(int fd, char* path, int newFD, char* newPath, bool kernel)
 
 	if (fromVnode->device != toVnode->device)
 		return B_CROSS_DEVICE_LINK;
+
+	status = check_restricted_vnode(fromVnode.Get(), -1, B_TEAM_RESTRICT_PATH_WRITE, kernel);
+	if (status == B_OK)
+		status = check_restricted_vnode(toVnode.Get(), -1, B_TEAM_RESTRICT_PATH_WRITE, kernel);
+	if (status != B_OK)
+		return status;
 
 	if (fromVnode.Get() == toVnode.Get() && !strcmp(fromName, toName))
 		return B_OK;
@@ -7002,10 +7391,17 @@ common_path_read_stat(int fd, char* path, bool traverseLeafLink,
 		stat));
 
 	VnodePutter vnode;
+	ino_t parentID = -1;
 	status_t status = fd_and_path_to_vnode(fd, path, traverseLeafLink, vnode,
-		NULL, kernel);
+		&parentID, kernel);
 	if (status != B_OK)
 		return status;
+
+	if (path != NULL) {
+		status = check_restricted_vnode(vnode.Get(), parentID, TEAM_RESTRICT_PATH_LOOKUP, kernel);
+		if (status != B_OK)
+			return status;
+	}
 
 	status = vfs_stat_vnode(vnode.Get(), stat);
 
@@ -7021,10 +7417,17 @@ common_path_write_stat(int fd, char* path, bool traverseLeafLink,
 		"kernel %d\n", fd, path, stat, statMask, kernel));
 
 	VnodePutter vnode;
+	ino_t parentID = -1;
 	status_t status = fd_and_path_to_vnode(fd, path, traverseLeafLink, vnode,
-		NULL, kernel);
+		&parentID, kernel);
 	if (status != B_OK)
 		return status;
+
+	if (path != NULL) {
+		status = check_restricted_vnode(vnode.Get(), parentID, B_TEAM_RESTRICT_PATH_WRITE, kernel);
+		if (status != B_OK)
+			return status;
+	}
 
 	if (HAS_FS_CALL(vnode, write_stat))
 		status = FS_CALL(vnode.Get(), write_stat, stat, statMask);
@@ -7042,10 +7445,17 @@ attr_dir_open(int fd, char* path, bool traverseLeafLink, bool kernel)
 		kernel));
 
 	VnodePutter vnode;
+	ino_t parentID = -1;
 	status_t status = fd_and_path_to_vnode(fd, path, traverseLeafLink, vnode,
-		NULL, kernel);
+		&parentID, kernel);
 	if (status != B_OK)
 		return status;
+
+	if (path != NULL) {
+		status = check_restricted_vnode(vnode.Get(), parentID, B_TEAM_RESTRICT_PATH_READ, kernel);
+		if (status != B_OK)
+			return status;
+	}
 
 	status = open_attr_dir_vnode(vnode.Get(), kernel);
 	if (status >= 0)
@@ -7120,10 +7530,18 @@ attr_create(int fd, char* path, const char* name, uint32 type,
 
 	bool traverse = (openMode & (O_NOTRAVERSE | O_NOFOLLOW)) == 0;
 	VnodePutter vnode;
-	status_t status = fd_and_path_to_vnode(fd, path, traverse, vnode, NULL,
-		kernel);
+	ino_t parentID = -1;
+	status_t status = fd_and_path_to_vnode(fd, path, traverse, vnode,
+		&parentID, kernel);
 	if (status != B_OK)
 		return status;
+
+	if (path != NULL) {
+		status = check_restricted_vnode(vnode.Get(), parentID,
+			open_mode_restricted_access(openMode), kernel);
+		if (status != B_OK)
+			return status;
+	}
 
 	status = check_open_mode(vnode.Get(), openMode);
 	if (status != B_OK)
@@ -7162,10 +7580,18 @@ attr_open(int fd, char* path, const char* name, int openMode, bool kernel)
 
 	bool traverse = (openMode & (O_NOTRAVERSE | O_NOFOLLOW)) == 0;
 	VnodePutter vnode;
-	status_t status = fd_and_path_to_vnode(fd, path, traverse, vnode, NULL,
-		kernel);
+	ino_t parentID = -1;
+	status_t status = fd_and_path_to_vnode(fd, path, traverse, vnode,
+		&parentID, kernel);
 	if (status != B_OK)
 		return status;
+
+	if (path != NULL) {
+		status = check_restricted_vnode(vnode.Get(), parentID,
+			open_mode_restricted_access(openMode), kernel);
+		if (status != B_OK)
+			return status;
+	}
 
 	status = check_open_mode(vnode.Get(), openMode);
 	if (status != B_OK)
@@ -8507,6 +8933,13 @@ set_cwd(int fd, char* path, bool kernel)
 		return B_NOT_A_DIRECTORY;
 	}
 
+	if (path != NULL) {
+		status = check_restricted_vnode(vnode.Get(), -1,
+			TEAM_RESTRICT_PATH_LOOKUP, kernel);
+		if (status != B_OK)
+			return status;
+	}
+
 	// We need to have the permission to enter the directory, too
 	if (HAS_FS_CALL(vnode, access)) {
 		status = FS_CALL(vnode.Get(), access, X_OK);
@@ -9182,6 +9615,9 @@ _user_mount(const char* userPath, const char* userDevice,
 	const char* userFileSystem, uint32 flags, const char* userArgs,
 	size_t argsLength)
 {
+	if (is_files_restricted("mount()"))
+		return B_NOT_ALLOWED;
+
 	if (geteuid() != 0)
 		return B_NOT_ALLOWED;
 
@@ -9253,6 +9689,9 @@ _user_mount(const char* userPath, const char* userDevice,
 status_t
 _user_unmount(const char* userPath, uint32 flags)
 {
+	if (is_files_restricted("unmount()"))
+		return B_NOT_ALLOWED;
+
 	if (geteuid() != 0)
 		return B_NOT_ALLOWED;
 
@@ -9300,6 +9739,9 @@ status_t
 _user_write_fs_info(dev_t device, const struct fs_info* userInfo, int mask)
 {
 	struct fs_info info;
+
+	if (is_files_restricted("changing a volume's info"))
+		return B_NOT_ALLOWED;
 
 	if (userInfo == NULL)
 		return B_BAD_VALUE;
@@ -9351,6 +9793,11 @@ _user_get_next_fd_info(team_id team, uint32* userCookie, fd_info* userInfo,
 	// only root can do this
 	if (geteuid() != 0)
 		return B_NOT_ALLOWED;
+
+	if (team != team_get_current_team_id()
+		&& is_files_restricted("another team's FDs")) {
+		return B_NOT_ALLOWED;
+	}
 
 	if (infoSize != sizeof(fd_info))
 		return B_BAD_VALUE;
@@ -9909,6 +10356,11 @@ _user_create_fifo(int fd, const char* userPath, mode_t perms)
 	if (status != B_OK)
 		return status;
 
+	status = check_restricted_vnode(dir.Get(), -1, B_TEAM_RESTRICT_PATH_WRITE,
+		false);
+	if (status != B_OK)
+		return status;
+
 	// the underlying FS needs to support creating FIFOs
 	if (!HAS_FS_CALL(dir, create_special_node))
 		return B_UNSUPPORTED;
@@ -10327,6 +10779,9 @@ _user_rename_attr(int fromFile, const char* userFromName, int toFile,
 int
 _user_open_index_dir(dev_t device)
 {
+	if (is_files_restricted("indices"))
+		return B_NOT_ALLOWED;
+
 	return index_dir_open(device, false);
 }
 
@@ -10336,6 +10791,9 @@ _user_create_index(dev_t device, const char* userName, uint32 type,
 	uint32 flags)
 {
 	char name[B_FILE_NAME_LENGTH];
+
+	if (is_files_restricted("indices"))
+		return B_NOT_ALLOWED;
 
 	if (!IS_USER_ADDRESS(userName))
 		return B_BAD_ADDRESS;
@@ -10353,6 +10811,9 @@ _user_read_index_stat(dev_t device, const char* userName, struct stat* userStat)
 	char name[B_FILE_NAME_LENGTH];
 	struct stat stat = {0};
 	status_t status;
+
+	if (is_files_restricted("indices"))
+		return B_NOT_ALLOWED;
 
 	if (!IS_USER_ADDRESS(userName) || !IS_USER_ADDRESS(userStat))
 		return B_BAD_ADDRESS;
@@ -10374,6 +10835,9 @@ status_t
 _user_remove_index(dev_t device, const char* userName)
 {
 	char name[B_FILE_NAME_LENGTH];
+
+	if (is_files_restricted("indices"))
+		return B_NOT_ALLOWED;
 
 	if (!IS_USER_ADDRESS(userName))
 		return B_BAD_ADDRESS;
@@ -10442,6 +10906,9 @@ _user_setcwd(int fd, const char* userPath)
 status_t
 _user_change_root(const char* userPath)
 {
+	if (is_files_restricted("chroot()"))
+		return B_NOT_ALLOWED;
+
 	// only root is allowed to chroot()
 	if (geteuid() != 0)
 		return B_NOT_ALLOWED;
@@ -10486,6 +10953,12 @@ _user_open_query(dev_t device, const char* userQuery, size_t queryLength,
 {
 	if (device < 0 || userQuery == NULL || queryLength == 0)
 		return B_BAD_VALUE;
+
+	// a query lists entries from all over a volume
+	if (is_files_restricted("a query"))
+		return B_NOT_ALLOWED;
+	if (port >= 0 && port_check_restricted(port, true) != B_OK)
+		return B_NOT_ALLOWED;
 
 	if (!IS_USER_ADDRESS(userQuery))
 		return B_BAD_ADDRESS;

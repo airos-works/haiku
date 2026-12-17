@@ -51,6 +51,7 @@ KernelMergeObject kernel_core.o :
 	smp.cpp
 	syscalls.cpp
 	team.cpp
+	team_restrictions.cpp
 	thread.cpp
 	timer.cpp
 	UserEvent.cpp

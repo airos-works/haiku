@@ -19,6 +19,7 @@
 #include <lock.h>
 #include <messaging.h>
 #include <Notifications.h>
+#include <restrictions.h>
 #include <vfs.h>
 #include <util/AutoLock.h>
 #include <util/DoublyLinkedList.h>
@@ -1387,6 +1388,9 @@ status_t
 _user_start_watching(dev_t device, ino_t node, uint32 flags, port_id port,
 	uint32 token)
 {
+	if (port_check_restricted(port, true) != B_OK)
+		return B_NOT_ALLOWED;
+
 	io_context *context = get_current_io_context(false);
 
 	UserNodeListener listener(port, token);

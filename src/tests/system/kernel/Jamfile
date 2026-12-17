@@ -35,6 +35,12 @@ SimpleTest suspend_resume_thread_test : suspend_resume_thread_test.cpp ;
 
 SimpleTest process_group_race_test : process_group_race_test.cpp ;
 
+# restrict_team(): what a restricted team can no longer reach, one way only,
+# inherited (docs/airos/TEAM-RESTRICTIONS.md, airos-works/summit#523); in
+# tools/airos/ci/guest-tests too
+SimpleTest team_restrictions_test : team_restrictions_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
+
 # user_thread.h, syscalls.h: the userland wait (_kern_block_thread()) and
 # signals; airos-ci runs it in every image it boots (tools/airos/ci/guest-tests)
 UsePrivateHeaders libroot system ;

@@ -21,6 +21,7 @@
 #include <cpu_counters.h>
 #include <debugger.h>
 #include <kernel.h>
+#include <restrictions.h>
 #include <KernelExport.h>
 #include <kscheduler.h>
 #include <ksignal.h>
@@ -3152,6 +3153,8 @@ _user_install_default_debugger(port_id debuggerPort)
 	// Do not allow non-root processes to install a default debugger.
 	if (geteuid() != 0)
 		return B_PERMISSION_DENIED;
+	if (team_restriction_denies(B_TEAM_RESTRICT_DEBUG, "the default debugger"))
+		return B_NOT_ALLOWED;
 
 	// if supplied, check whether the port is a valid port
 	if (debuggerPort >= 0) {
@@ -3176,6 +3179,11 @@ _user_install_team_debugger(team_id teamID, port_id debuggerPort)
 {
 	if (geteuid() != 0 && team_geteuid(teamID) != geteuid())
 		return B_PERMISSION_DENIED;
+	if (teamID != team_get_current_team_id()
+		&& team_restriction_denies(B_TEAM_RESTRICT_DEBUG,
+			"debugging another team")) {
+		return B_NOT_ALLOWED;
+	}
 
 	return install_team_debugger(teamID, debuggerPort, -1, false, false);
 }
@@ -3184,6 +3192,12 @@ _user_install_team_debugger(team_id teamID, port_id debuggerPort)
 status_t
 _user_remove_team_debugger(team_id teamID)
 {
+	if (teamID != team_get_current_team_id()
+		&& team_restriction_denies(B_TEAM_RESTRICT_DEBUG,
+			"debugging another team")) {
+		return B_NOT_ALLOWED;
+	}
+
 	Team* team;
 	ConditionVariable debugChangeCondition;
 	debugChangeCondition.Init(NULL, "debug change condition");

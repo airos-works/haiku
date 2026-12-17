@@ -41,6 +41,7 @@ struct sigaction;
 struct signal_frame_data;
 struct stat;
 struct system_profiler_parameters;
+struct team_restrictions;
 struct user_timer_info;
 
 struct disk_device_job_progress_info;
@@ -654,6 +655,13 @@ extern status_t		_kern_delete_child_partition(partition_id partitionID,
 extern status_t		_kern_start_watching_disks(uint32 eventMask, port_id port,
 						int32 token);
 extern status_t		_kern_stop_watching_disks(port_id port, int32 token);
+
+/* air/OS team restrictions (team_restrictions.h) */
+extern status_t		_kern_restrict_team(
+						const struct team_restrictions* restrictions,
+						size_t size);
+extern status_t		_kern_get_team_restrictions(team_id team,
+						uint32* _flags);
 
 
 // The end mark for gensyscallinfos.
