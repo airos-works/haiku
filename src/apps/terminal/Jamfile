@@ -78,6 +78,7 @@ Application Terminal :
 	TermView.cpp
 	TermViewStates.cpp
 	TermWindow.cpp
+	TermWindowMobile.cpp
 	ThemeView.cpp
 	ThemeWindow.cpp
 	TitlePlaceholderMapper.cpp
@@ -110,6 +111,7 @@ DoCatalogs Terminal :
 	TermView.cpp
 	TermViewStates.cpp
 	TermWindow.cpp
+	TermWindowMobile.cpp
 	ThemeView.cpp
 	ThemeWindow.cpp
 	: en.catalog

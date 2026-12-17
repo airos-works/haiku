@@ -36,6 +36,8 @@
 
 #include <InterfaceDefs.h>
 #include <MessageRunner.h>
+#include <Messenger.h>
+#include <Size.h>
 #include <String.h>
 #include <Window.h>
 
@@ -44,6 +46,12 @@
 #include "TerminalRoster.h"
 #include "TermView.h"
 
+
+namespace BMobileKit {
+	class MetalButton;
+	class TabBar;
+	class TitleView;
+}
 
 class Arguments;
 class BFile;
@@ -234,6 +242,20 @@ private:
 									BString& _error);
 			void				_RemoteList(TermView* sender, BString& json);
 
+			// the touch layout (TermWindowMobile.cpp)
+			void				_PrepareMobile();
+			bool				_HandleMobileMessage(BMessage* message);
+			void				_SetMobileView(bool mobile);
+			void				_LayoutMobile();
+			void				_UpdateMobileTabs();
+			void				_UpdateMobileTitle();
+			void				_UpdateMobileSizeLimits();
+			void				_ShowMobileTabs();
+			void				_ShowMobileActions();
+			void				_DismissMobileSheet();
+			void				_SetKeyboardTraits(TermView* view);
+			void				_FocusActiveTermView();
+
 private:
 			TerminalRoster		fTerminalRoster;
 
@@ -272,6 +294,19 @@ private:
 
 			key_map*			fKeymap;
 			char*				fKeymapChars;
+
+			// the touch layout under air/OS Mobile
+			bool				fMobile;
+			BView*				fMobileChrome;
+			BMobileKit::TitleView* fMobileTitle;
+			BMobileKit::MetalButton* fMobileTabsButton;
+			BMobileKit::MetalButton* fMobileKeyboardButton;
+			BMobileKit::TabBar*	fMobileTabBar;
+			BMessenger			fMobileSheet;
+			BRect				fDesktopFrame;
+			BSize				fDesktopMinSize;
+			BSize				fDesktopMaxSize;
+			bool				fKeyboardShown;
 };
 
 

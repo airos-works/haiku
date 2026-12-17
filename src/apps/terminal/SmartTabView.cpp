@@ -43,7 +43,8 @@ SmartTabView::SmartTabView(BRect frame, const char* name, button_width width,
 	BTabView(frame, name, width, resizingMode, flags),
 	fInsets(0, 0, 0, 0),
 	fScrollView(NULL),
-	fListener(NULL)
+	fListener(NULL),
+	fTabsHidden(false)
 {
 	// Resize the container view to fill the complete tab view for single-tab
 	// mode. Later, when more than one tab is added, we shrink the container
@@ -86,7 +87,7 @@ SmartTabView::MouseDown(BPoint point)
 {
 	bool handled = false;
 
-	if (CountTabs() > 1) {
+	if (CountTabs() > 1 && !fTabsHidden) {
 		int32 tabIndex = _ClickedTabIndex(point);
 		int32 buttons = 0;
 		int32 clickCount = 0;
@@ -156,6 +157,13 @@ SmartTabView::AddTab(BView* target, BTab* tab)
 		// we're resizing the contained view
 		// inside that function
 		Select(0);
+	} else if (CountTabs() == 2 && fTabsHidden) {
+		// No strip to make room for: the border tabs have, but the
+		// container where it is (SetBorder() places it below the strip).
+		BRect frame = ContainerView()->Frame();
+		SetBorder(B_NO_BORDER);
+		ContainerView()->MoveTo(frame.LeftTop());
+		ContainerView()->ResizeTo(frame.Width(), frame.Height());
 	} else if (CountTabs() == 2) {
 		// Need to resize the view, since we're switching from "normal"
 		// to tabbed mode
@@ -195,7 +203,7 @@ SmartTabView::AddTab(BView* target, BTab* tab)
 BTab*
 SmartTabView::RemoveTab(int32 index)
 {
-	if (CountTabs() == 2) {
+	if (CountTabs() == 2 && !fTabsHidden) {
 		// Hide the tab bar again by resizing the container view
 
 		// Make sure the content size stays the same, but take special care
@@ -254,10 +262,48 @@ SmartTabView::MoveTab(int32 index, int32 newIndex)
 BRect
 SmartTabView::DrawTabs()
 {
-	if (CountTabs() > 1)
+	if (CountTabs() > 1 && !fTabsHidden)
 		return BTabView::DrawTabs();
 
 	return BRect();
+}
+
+
+void
+SmartTabView::SetTabsHidden(bool hidden)
+{
+	if (hidden == fTabsHidden)
+		return;
+
+	fTabsHidden = hidden;
+	if (CountTabs() < 2)
+		return;
+
+	// The strip comes or goes; the window keeps its size (whoever hides
+	// the strip decides that).
+	float height = hidden ? TabHeight() : -TabHeight();
+	ContainerView()->MoveBy(0, -height);
+	ContainerView()->ResizeBy(0, height);
+	if (fScrollView != NULL) {
+		BScrollBar* bar = fScrollView->ScrollBar(B_VERTICAL);
+		if (bar != NULL) {
+			bar->ResizeBy(0, hidden ? 1 : -1);
+			bar->MoveBy(0, hidden ? -1 : 1);
+		}
+	}
+	if (hidden)
+		fFullScreenButton->Hide();
+	else
+		fFullScreenButton->Show();
+
+	BView* view = ViewForTab(Selection());
+	if (view != NULL) {
+		view->MoveTo(fInsets.LeftTop());
+		view->ResizeTo(ContainerView()->Bounds().Width()
+				- fInsets.left - fInsets.right,
+			ContainerView()->Bounds().Height() - fInsets.top - fInsets.bottom);
+	}
+	Invalidate();
 }
 
 
