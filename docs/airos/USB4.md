@@ -14,11 +14,19 @@ If firmware keeps control, the driver leaves host power and interrupts
 alone. The domain file still identifies the host. The software connection
 manager stays stopped.
 
-On the ThinkPad X12 Detachable Gen 1 with firmware control, connect a
-Thunderbolt dock before booting to use its PCIe Ethernet adapter. When a
-dock is connected later, its USB devices can appear even if the PCI bus
-never discovers the Ethernet adapter. Check both the USB and PCI device
-lists when testing a dock.
+With firmware control (the ThinkPad X12 Detachable Gen 1), firmware sets up
+and tears down a dock's PCIe tunnel. The PCI bus manager watches the link of
+the hot plug ports itself, so a dock's PCIe devices still come and go: a
+"pci hotplug watch" thread looks every 100 ms while something is behind a
+port (every 500 ms otherwise) and rescans when the link and the devices
+behind it disagree twice in a row. The network drivers then let an adapter
+that went away go, which removes its interface and default route at once,
+and attach one that came, which net_server configures like any new
+interface. The drivers that took a network device before are asked first,
+so a dock's adapter is back while the dock's USB devices still come up. On
+the X12 the default route moves to Wi-Fi 0.2-0.3 s after undocking, and back
+to the dock's Ethernet about 4 s after docking, 3 of them for the I225 to
+negotiate its link. The syslog lines start with `PCI: hot plug:`.
 
 ## What it does
 

@@ -263,6 +263,11 @@ pci_reserve_device(uchar virtualBus, uchar device, uchar function,
 
 	gDeviceManager->put_node(node);
 
+	{
+		PCIDev* dev = gPCI->FindDevice(domain, bus, device, function);
+		if (dev != NULL && dev->info.class_base == PCI_network)
+			pci_note_reserving_driver(driverName);
+	}
 	return B_OK;
 
 err3:
@@ -1319,8 +1324,12 @@ PCI::_ReserveBARs(PCIBus *bus)
 			// Same for memory and prefetchable memory below.
 			if (ioLimit > ioBase) {
 				pci_resource_range range = {};
-				if (dev->parent->io_window.ReserveResource(ioBase, ioSize, range) == B_OK)
+				if (dev->parent->io_window.ReserveResource(ioBase, ioSize, range)
+						== B_OK) {
 					dev->child->io_window.FreeResource(range);
+					dev->window[2] = range;
+						// given back when a hot plug port loses the bridge
+				}
 			}
 
 			uint32 memBase = (((uint32)(dev->info.u.h1.memory_base & 0xfff0)) << 16);
@@ -1330,8 +1339,10 @@ PCI::_ReserveBARs(PCIBus *bus)
 			if (memLimit > memBase) {
 				pci_resource_range range = {};
 				if (dev->parent->memory_window.ReserveResource(
-						memBase, memSize, range) == B_OK)
+						memBase, memSize, range) == B_OK) {
 					dev->child->memory_window.FreeResource(range);
+					dev->window[0] = range;
+				}
 			}
 
 			uint64 prefetchBase = (((uint64)dev->info.u.h1.prefetchable_memory_base & 0xfff0) << 16)
@@ -1344,8 +1355,10 @@ PCI::_ReserveBARs(PCIBus *bus)
 			if (prefetchLimit > prefetchBase) {
 				pci_resource_range range = {};
 				if (dev->parent->memory_window.ReserveResource(
-						prefetchBase, prefetchSize, range) == B_OK)
+						prefetchBase, prefetchSize, range) == B_OK) {
 					dev->child->memory_window.FreeResource(range);
+					dev->window[1] = range;
+				}
 			}
 
 			_ReserveBARs(dev->child);
