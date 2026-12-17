@@ -22,9 +22,16 @@
     size silently stays at the old mode. Check with `screenmode` before
     trusting a phone run. If you can't get a portrait mode, test at
     1280 × 800 and say the phone width wasn't covered.
-  - Inside the shell, desktop-only apps such as Terminal can't be brought
-    forward. Run every command you need (copying, `hey` queries) *before*
-    starting the shell, or plan to quit it with `hey`.
+  - Inside the shell, desktop-only apps can't be brought forward. Terminal
+    and Tracker have touch layouts since Kit 7 (2026-12-17), but the copies
+    on an older image or a packagefs build without them are still
+    desktop-only: run what you need over SSH, or before starting the shell,
+    or quit it with `hey`.
+  - A test build of an app that ships in `haiku.hpkg` (Terminal, Tracker)
+    goes in `~/config/non-packaged/apps` (the launcher scans it) with its
+    libraries in `%A/lib` beside it: `~/config/non-packaged/lib` is not
+    searched before `/boot/system/lib`. Run `mimeset -f` after `scp`, which
+    drops the file's attributes (its icon among them).
   - Start the shell with `/system/apps/MobileShell`. Give it back with
     `hey application/x-vnd.airOS-MobileShell quit`.
   - After a crashed shell, run `MobileShell --restore`.

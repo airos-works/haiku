@@ -12,7 +12,7 @@ Run `python3 scripts/audit_mobile.py APP --kit HAIKU/headers/os/MobileKit.h` fro
 ## Connect the window
 
 1. Include `<MobileKit.h>` or the app's pinned copy. To refresh a pin, copy the whole canonical file, update its revision and licenses, check package revisions and any attribution hash, then run `tools/mobile-kit/check-vendored.sh APP` in the kit tree. Keep app extensions outside the copy.
-2. Declare `resource(1, "Mobile Kit") #'MOBV' $"01";` in the app's compiled resource definition. The byte is the launcher protocol version. Keep it at 01 for Kit 6.
+2. Declare `resource(1, "Mobile Kit") #'MOBV' $"01";` in the app's compiled resource definition. The byte is the launcher protocol version. Keep it at 01 for Kit 6 and 7.
 3. Build the desktop layout first. Call `BMobileKit::PrepareWindow` once in each primary window, before Show. Reapply the presentation in response to `B_MOBILE_VIEW_CHANGED` on the window looper. Use the boolean field `mobile`. Handle repeated values, desktop restoration, detached roots and size limits. See `assets/ReaderWindow.cpp` for a compilable pattern.
 4. Call `WatchIdiom`, respond to `B_MOBILE_IDIOM_CHANGED`, and use `WindowIdiom` or `IsCompactWidth`. Let the focused field scroll into view when the available height changes. Preserve the selected record, scroll position, draft and navigation stack through keyboard, rotation and mode changes.
 5. Bind controls after attachment when they need a custom target. Send commands via BMessenger to the model owner. Keep blocking I/O off the looper. Discard stale replies by stable record ID and generation.
