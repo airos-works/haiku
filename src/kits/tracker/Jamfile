@@ -33,6 +33,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			Bitmaps.cpp
 			CopyConflicts.cpp
 			ContainerWindow.cpp
+			ContainerWindowMobile.cpp
 			CountView.cpp
 			DetailsPane.cpp
 			DeskWindow.cpp
@@ -132,6 +133,7 @@ DoCatalogs libtracker.so :
 	BatchRenameWindow.cpp
 	BreadcrumbView.cpp
 	ContainerWindow.cpp
+	ContainerWindowMobile.cpp
 	CopyConflicts.cpp
 	CountView.cpp
 	DeskWindow.cpp

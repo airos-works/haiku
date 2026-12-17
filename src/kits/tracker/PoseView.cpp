@@ -297,7 +297,15 @@ BPoseView::BPoseView(Model* model, uint32 viewMode)
 	fShowSelectionWhenInactive(TrackerSettings().ShowSelectionWhenInactive()),
 	fIsDrawingSelectionRect(false),
 	fTransparentSelection(TrackerSettings().TransparentSelection()),
-	fWaitingForRefs(false)
+	fWaitingForRefs(false),
+	fTouchMode(false),
+	fTouchSelecting(false),
+	fTouchTap(false),
+	fTouchIconSize(48),
+	fDesktopViewMode(viewMode),
+	fDesktopIconSize(B_LARGE_ICON),
+	fDesktopKeepArranged(false),
+	fDesktopGroupBy(0)
 {
 	fViewState->SetViewMode(viewMode);
 	fFilterStrings.AddItem(new BString());
@@ -1119,6 +1127,10 @@ BPoseView::GetLayoutInfo(uint32 mode, BPoint* grid, BPoint* offset) const
 			const float gridOffset = ceilf(IconSizeInt() * 0.875f),
 				offsetValue = ceilf(IconSizeInt() * 0.625f);
 			grid->Set(IconSizeInt() + gridOffset, IconSizeInt() + gridOffset);
+			if (fTouchMode) {
+				// cells as wide as the names in them (TouchLabelWidth())
+				grid->x = ceilf(IconSizeInt() * 2.25f);
+			}
 			offset->Set(offsetValue, offsetValue);
 			break;
 		}
@@ -2497,6 +2509,12 @@ BPoseView::MessageReceived(BMessage* message)
 				HideQuickLook();
 				break;
 			}
+			if (fTouchMode && !FSClipboardHasRefs() && !IsTypeAheadFiltering()) {
+				// Escape is Back in the touch layout, as the shell's gesture
+				if (Window() != NULL)
+					Window()->PostMessage(kTouchBack);
+				break;
+			}
 			if (FSClipboardHasRefs())
 				FSClipboardClear();
 			if (IsTypeAheadFiltering())
@@ -2877,7 +2895,9 @@ BPoseView::MessageReceived(BMessage* message)
 
 		case kArrangePoses:
 			fArrangePending = false;
-			if (KeepArranged())
+			// Not while a name is being edited: sorting would end it (a new
+			// folder's name, in a folder kept arranged). When it ends.
+			if (KeepArranged() && fActiveTextWidget == NULL)
 				ArrangePoses();
 			break;
 
@@ -8231,7 +8251,10 @@ BPoseView::ShowContextMenu(BPoint where)
 	int32 index;
 	BPose* clickedPose = FindPose(where, &index);
 	if (clickedPose != NULL) {
-		if (!clickedPose->IsSelected()) {
+		if (!clickedPose->IsSelected() && fTouchSelecting) {
+			// the menu is for what is selected, this one too
+			AddRemovePoseFromSelection(clickedPose, index, true);
+		} else if (!clickedPose->IsSelected()) {
 			ClearSelection();
 			clickedPose->Select(true);
 			fSelectionList->AddItem(clickedPose);
@@ -8392,6 +8415,15 @@ BPoseView::_EndSelectionRect()
 void
 BPoseView::MouseMoved(BPoint where, uint32 transit, const BMessage* dragMessage)
 {
+	if (fTouchTap) {
+		// a press that moves is no tap
+		float slop = be_control_look->ComposeSpacing(B_USE_SMALL_SPACING);
+		if (fabsf(where.x - fTouchTapStart.x) > slop
+			|| fabsf(where.y - fTouchTapStart.y) > slop) {
+			fTouchTap = false;
+		}
+	}
+
 	if (fSelectionRectInfo.isDragging)
 		_UpdateSelectionRect(where);
 
@@ -8461,6 +8493,8 @@ BPoseView::MouseDragged(const BMessage* message)
 void
 BPoseView::MouseLongDown(const BMessage* message)
 {
+	// a finger held on an icon: its menu, not the tap
+	fTouchTap = false;
 	fTrackRightMouseUp = false;
 	fTrackMouseUp = false;
 
@@ -8498,6 +8532,9 @@ BPoseView::MouseDown(BPoint where)
 {
 	// handle disposing of drag data lazily
 	DragStop();
+
+	if (fTouchMode && _TouchMouseDown(where))
+		return;
 
 	BContainerWindow* window = ContainerWindow();
 	if (window == NULL)
@@ -8566,6 +8603,176 @@ BPoseView::MouseDown(BPoint where)
 
 
 void
+BPoseView::SetTouchMode(bool touch, uint32 iconSize)
+{
+	if (touch == fTouchMode) {
+		if (touch && iconSize != fTouchIconSize) {
+			// a tablet turned into a phone, or the other way
+			fTouchIconSize = iconSize;
+			fViewState->SetIconSize(iconSize);
+			SetViewMode(kIconMode);
+		}
+		return;
+	}
+
+	fTouchMode = touch;
+	fTouchIconSize = iconSize;
+	fTouchTap = false;
+	fTouchSelecting = false;
+
+	if (touch) {
+		_ApplyTouchViewState(false);
+		SetViewMode(kIconMode);
+		// the touch grid and rows, also when the mode and size were
+		// already these (SetViewMode() did nothing then)
+		SetIconPoseHeight();
+		GetLayoutInfo(kIconMode, &fGrid, &fOffset);
+		ScheduleArrange();
+		Invalidate();
+		return;
+	}
+
+	// what the folder shows on the desktop
+	fViewState->SetIconSize(fDesktopIconSize);
+	fViewState->SetGroupBy(fDesktopGroupBy);
+	fViewState->SetKeepArranged(fDesktopKeepArranged);
+	SetViewMode(fDesktopViewMode);
+	if (ViewMode() != kListMode) {
+		SetIconPoseHeight();
+		GetLayoutInfo(ViewMode(), &fGrid, &fOffset);
+		if (KeepArranged())
+			ScheduleArrange();
+		else {
+			// the icons where they were left, not where touch arranged them
+			Refresh();
+		}
+	}
+	Invalidate();
+}
+
+
+void
+BPoseView::SetTouchSelecting(bool selecting)
+{
+	if (selecting == fTouchSelecting)
+		return;
+
+	fTouchSelecting = selecting;
+	fTouchTap = false;
+	ClearSelection();
+}
+
+
+/*!	Notes what the folder shows on the desktop, then shows it as the touch
+	layout does: large icons in rows, by name, without groups.
+*/
+void
+BPoseView::_ApplyTouchViewState(bool setViewMode)
+{
+	fDesktopViewMode = fViewState->ViewMode();
+	fDesktopIconSize = fViewState->IconSize();
+	fDesktopKeepArranged = fViewState->KeepArranged();
+	fDesktopGroupBy = fViewState->GroupBy();
+
+	fViewState->SetIconSize(fTouchIconSize);
+	fViewState->SetGroupBy(0);
+	fViewState->SetKeepArranged(true);
+	if (setViewMode) {
+		fViewState->SetViewMode(kIconMode);
+		fViewState->SetLastIconMode(kIconMode);
+		fViewState->SetLastIconSize(fTouchIconSize);
+	}
+}
+
+
+/*!	A finger (or the primary button) down on an icon in the touch layout:
+	the icon lights up at once, and the release decides. False for what
+	the desktop way handles: the background, other buttons, modifiers.
+*/
+bool
+BPoseView::_TouchMouseDown(BPoint where)
+{
+	fTouchTap = false;
+	BMessage* message = Window()->CurrentMessage();
+	if (message == NULL
+		|| message->GetInt32("buttons", 0) != B_PRIMARY_MOUSE_BUTTON
+		|| (modifiers() & (B_SHIFT_KEY | B_COMMAND_KEY | B_CONTROL_KEY
+			| B_OPTION_KEY)) != 0) {
+		return false;
+	}
+
+	int32 index;
+	BPose* pose = FindPose(where, &index);
+	if (pose == NULL) {
+		// while selecting, the background keeps what is selected
+		return fTouchSelecting;
+	}
+
+	MakeFocus();
+	CommitActivePose();
+	if (fTextWidgetToCheck != NULL)
+		fTextWidgetToCheck->CancelWait();
+	if (!fTouchSelecting)
+		SelectPose(pose, index, false);
+
+	fTouchTap = true;
+	fTouchTapStart = where;
+	fTouchTapNode = *pose->TargetModel()->NodeRef();
+	SetMouseEventMask(B_POINTER_EVENTS);
+	return true;
+}
+
+
+/*!	The end of a tap in the touch layout: a folder opens in this window,
+	anything else as a double click opens it; while selecting, the icon
+	is selected or let go.
+*/
+bool
+BPoseView::_TouchMouseUp(BPoint where)
+{
+	if (!fTouchTap)
+		return false;
+
+	fTouchTap = false;
+	int32 index;
+	BPose* pose = FindPose(where, &index);
+	if (pose == NULL || *pose->TargetModel()->NodeRef() != fTouchTapNode)
+		return true;
+
+	if (fTouchSelecting) {
+		AddRemovePoseFromSelection(pose, index, !pose->IsSelected());
+		QuickLookSelectionChanged();
+		if (fSelectionChangedHook && ContainerWindow() != NULL)
+			ContainerWindow()->SelectionChanged();
+		return true;
+	}
+
+	Model* model = pose->TargetModel();
+	Model* resolved = model->ResolveIfLink();
+	if (resolved != NULL && resolved->IsDirectory() && !resolved->IsQuery()
+		&& !resolved->IsVirtualDirectory() && ContainerWindow() != NULL) {
+		BMessage open(kSwitchDirectory);
+		open.AddRef("refs", resolved->EntryRef());
+		Window()->PostMessage(&open);
+		return true;
+	}
+
+	OpenSelection(pose, &index);
+	return true;
+}
+
+
+void
+BPoseView::SetActiveTextWidget(BTextWidget* widget)
+{
+	bool ended = widget == NULL && fActiveTextWidget != NULL;
+	fActiveTextWidget = widget;
+	if (ended && KeepArranged())
+		ScheduleArrange();
+}
+
+
+void
 BPoseView::SetTextWidgetToCheck(BTextWidget* widget, BTextWidget* old)
 {
 	if (old == NULL || fTextWidgetToCheck == old)
@@ -8578,6 +8785,9 @@ BPoseView::MouseUp(BPoint where)
 {
 	ASSERT(Window() != NULL);
 	ASSERT(Window()->CurrentMessage() != NULL);
+
+	if (_TouchMouseUp(where))
+		return;
 
 	bool wasDragging = fDragMessage != NULL;
 	bool wasRectSelecting = fSelectionRectInfo.isDragging;
@@ -9700,6 +9910,8 @@ BPoseView::SwitchDir(const entry_ref* newDirRef, AttributeStreamNode* node)
 		RestoreState(node);
 		viewStateRestored = (fViewState != previousState);
 	}
+	if (fTouchMode && viewStateRestored)
+		_ApplyTouchViewState(true);
 
 	if (viewStateRestored) {
 		if (ViewMode() == kListMode && oldMode != kListMode) {

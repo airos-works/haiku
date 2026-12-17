@@ -18,8 +18,37 @@ namespace BPrivate {
 PaneSplitView::PaneSplitView()
 	:
 	BSplitView(B_HORIZONTAL, 0),
-	fPaneCount(0)
+	fPaneCount(0),
+	fLocked(false),
+	fUnlockedSplitterSize(-1)
 {
+}
+
+
+void
+PaneSplitView::SetLocked(bool locked)
+{
+	if (locked == fLocked)
+		return;
+
+	fLocked = locked;
+	if (locked) {
+		fUnlockedSplitterSize = SplitterSize();
+		SetSplitterSize(0);
+	} else
+		SetSplitterSize(fUnlockedSplitterSize);
+}
+
+
+void
+PaneSplitView::MouseDown(BPoint where)
+{
+	if (fLocked) {
+		BView::MouseDown(where);
+		return;
+	}
+
+	BSplitView::MouseDown(where);
 }
 
 
@@ -56,6 +85,11 @@ PaneSplitView::PaneWidth(BView* pane) const
 void
 PaneSplitView::MouseUp(BPoint where)
 {
+	if (fLocked) {
+		BView::MouseUp(where);
+		return;
+	}
+
 	// A pane whose width is not the one the last layout gave it was resized
 	// by dragging a splitter: that is its width from now on. This has to be
 	// noted before BSplitView lays the items out again at the end of the

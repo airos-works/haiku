@@ -29,6 +29,12 @@ public:
 			void				SetPaneWidth(BView* pane, float width);
 			float				PaneWidth(BView* pane) const;
 
+			// locked, the splitters are gone and nothing can be dragged:
+			// a touch window's hidden panes stay hidden, even under a
+			// swipe from the edge
+			void				SetLocked(bool locked);
+
+	virtual	void				MouseDown(BPoint where);
 	virtual	void				MouseUp(BPoint where);
 
 protected:
@@ -49,6 +55,8 @@ private:
 
 			PaneInfo			fPanes[kMaxPanes];
 			int32				fPaneCount;
+			bool				fLocked;
+			float				fUnlockedSplitterSize;
 };
 
 

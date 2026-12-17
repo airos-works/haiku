@@ -130,6 +130,8 @@ protected:
 	float fTruncatedWidth;
 	bool fDirty;
 		// if true, need to recalculate text next time we try to use it
+	bool fFitForTouch;
+		// fit to a cell of the touch layout's grid
 	bool fValueIsDefined;
 	BString fText;
 		// holds the truncated text, fit to the parameters passed in

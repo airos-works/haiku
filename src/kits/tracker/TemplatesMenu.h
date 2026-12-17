@@ -54,11 +54,12 @@ public:
 	virtual status_t SetTargetForItems(BMessenger);
 
 	void UpdateMenuState();
+	// the items, as when the menu opens (touch sheets take them from here)
+	bool BuildMenu(bool addItems = true);
 
 	int32 CountTemplates() { return fTemplateCount; };
 
 private:
-	bool BuildMenu(bool addItems = true);
 	BMenuItem* NewSubmenuItem(BPath subdirPath);
 	int IterateTemplateDirectory(bool addItems, BPath* path, BMenu* menu);
 	status_t SetTargetForSubmenuItems(BMenu* menu, BMessenger messenger);

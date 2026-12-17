@@ -439,7 +439,15 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 	fSidebar(NULL),
 	fTabs(4),
 	fCurrentTab(0),
-	fTabBar(NULL)
+	fTabBar(NULL),
+	fTouchMode(false),
+	fTouchSaveStateWasEnabled(true),
+	fTouchBar(NULL),
+	fTouchSelectBar(NULL),
+	fTouchBackButton(NULL),
+	fTouchTitle(NULL),
+	fTouchSelectButton(NULL),
+	fTouchMoreButton(NULL)
 {
 	InitIconPreloader();
 
@@ -582,6 +590,8 @@ BContainerWindow::QuitRequested()
 void
 BContainerWindow::Quit()
 {
+	_DismissTouchSheet();
+
 	// delete detached menus in reverse chronological order
 	// we're quitting, don't bother setting NULL
 
@@ -884,6 +894,9 @@ BContainerWindow::Init(const BMessage* message)
 		ShowSidebar(true);
 	if (_CanHavePanes() && TrackerSettings().ShowDetailsPane())
 		ShowDetailsPane(true);
+
+	// under air/OS Mobile, the touch layout from the start
+	_PrepareTouch();
 
 	Show();
 
@@ -1640,6 +1653,9 @@ BContainerWindow::UpdateTitle()
 
 	if (Navigator() != NULL)
 		Navigator()->UpdateLocation(TargetModel(), kActionUpdatePath);
+
+	if (fTouchMode)
+		_UpdateTouchBar();
 }
 
 
@@ -1983,6 +1999,8 @@ BContainerWindow::TargetModel() const
 void
 BContainerWindow::SelectionChanged()
 {
+	if (fTouchMode)
+		_UpdateTouchBar();
 }
 
 
@@ -2059,6 +2077,9 @@ BContainerWindow::ResizeToFit()
 void
 BContainerWindow::MessageReceived(BMessage* message)
 {
+	if (_HandleTouchMessage(message))
+		return;
+
 	switch (message->what) {
 		case B_CUT:
 		case B_COPY:
@@ -2295,7 +2316,8 @@ BContainerWindow::MessageReceived(BMessage* message)
 			if (message->FindRef("refs", &ref) != B_OK)
 				break;
 
-			if (!PoseView()->IsFilePanel() && !TrackerSettings().SingleWindowBrowse()) {
+			if (!PoseView()->IsFilePanel() && !TrackerSettings().SingleWindowBrowse()
+				&& !fTouchMode) {
 				message->what = B_REFS_RECEIVED;
 				const node_ref* nodeRef = TargetModel()->NodeRef();
 
@@ -3478,6 +3500,19 @@ BContainerWindow::ShowContextMenu(BPoint where, const entry_ref* ref)
 
 		// update the rest
 		UpdateMenu(fContextMenu, kWindowPopUpContext);
+	}
+
+	if (fTouchMode) {
+		// a sheet of the same choices
+		BString title;
+		if (ref != NULL && PoseView()->CountSelected() > 1) {
+			title.SetToFormat(B_TRANSLATE("%" B_PRId32 " items"),
+				PoseView()->CountSelected());
+		} else if (ref != NULL)
+			title = ref->name;
+		_ShowTouchMenu(fContextMenu, title.String());
+		fContextMenu = NULL;
+		return;
 	}
 
 	// synchronous Go()
