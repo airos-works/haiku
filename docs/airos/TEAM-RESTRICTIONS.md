@@ -76,9 +76,12 @@ get_team_restrictions(someTeam, &flags);	// what a team gave up
 
 `B_TEAM_RESTRICT_ALL` is all of them. `B_TEAM_RESTRICT_LOG_DENIALS` is not a
 restriction: with it the kernel writes every refusal to the system log, with
-the path for files (`team_restrictions: team 812 (WebProcess), thread 812:
-refused read of /boot/home/config/settings/x (3:1234)`). It is how a program
-finds out what it still needs.
+the path for files and the name of the port for ports (`team_restrictions:
+team 812 (WebProcess), thread 812: refused read of
+/boot/home/config/settings/x (3:1234)`). A synchronous `BMessenger` message to
+a team out of reach shows as `giving port N to team T`: the reply port is
+lent to the receiver before the message is sent. It is how a program finds
+out what it still needs.
 
 ### Paths
 

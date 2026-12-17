@@ -133,16 +133,21 @@ team_restriction_denies(uint32 flag, const char* what)
 }
 
 
+bool
+team_restriction_allows_peer(TeamRestrictions* restrictions, team_id peer)
+{
+	Team* team = thread_get_current_thread()->team;
+	return peer == team->id || peer == team->restriction_parent
+		|| restrictions->HasTeam(peer);
+}
+
+
 status_t
 team_restriction_check_peer(team_id peer, uint32 flag)
 {
 	TeamRestrictions* restrictions = team_current_restrictions(flag);
-	if (restrictions == NULL)
-		return B_OK;
-
-	Team* team = thread_get_current_thread()->team;
-	if (peer == team->id || peer == team->restriction_parent
-		|| restrictions->HasTeam(peer)) {
+	if (restrictions == NULL
+		|| team_restriction_allows_peer(restrictions, peer)) {
 		return B_OK;
 	}
 

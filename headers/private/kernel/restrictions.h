@@ -73,6 +73,10 @@ void team_restriction_log(const char* format, ...)
 // B_OK, or B_NOT_ALLOWED if the current team may not use ports or areas of
 // \a team (B_TEAM_RESTRICT_PORTS or _AREAS, given in \a flag)
 status_t team_restriction_check_peer(team_id team, uint32 flag);
+// whether the current team, which gave up \a flag, may still reach \a team:
+// itself, its parent or a listed team; logs nothing
+bool team_restriction_allows_peer(TeamRestrictions* restrictions,
+	team_id team);
 // signals and thread control (B_TEAM_RESTRICT_SIGNALS); thread_id or team_id
 status_t team_restriction_check_signal_team(team_id team);
 status_t team_restriction_check_thread(thread_id thread, uint32 flag);

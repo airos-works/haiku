@@ -5668,10 +5668,11 @@ log_restricted_vnode(struct vnode* vnode, ino_t parentID, uint32 access)
 		}
 	}
 
-	team_restriction_log("%s%s%s of %s (%" B_PRIdDEV ":%" B_PRIdINO ")",
-		access == TEAM_RESTRICT_PATH_LOOKUP ? "lookup" : "",
-		(access & B_TEAM_RESTRICT_PATH_READ) != 0 ? "read " : "",
-		(access & B_TEAM_RESTRICT_PATH_WRITE) != 0 ? "write" : "",
+	const bool read = (access & B_TEAM_RESTRICT_PATH_READ) != 0;
+	const bool write = (access & B_TEAM_RESTRICT_PATH_WRITE) != 0;
+	team_restriction_log("%s of %s (%" B_PRIdDEV ":%" B_PRIdINO ")",
+		read && write ? "read and write" : read ? "read"
+			: write ? "write" : "lookup",
 		path[0] != '\0' ? path : "?", vnode->device, vnode->id);
 }
 

@@ -1815,13 +1815,15 @@ _user_create_port(int32 queueLength, const char *userName)
 
 
 /*!	With B_TEAM_RESTRICT_PORTS a team writes only ports of itself, its parent
-	and the teams it listed ( write), and reads, closes, deletes and gives
-	away only its own.
+	and the teams it listed (\a write), and reads, closes, deletes and gives
+	away only the ports it owns or made.
 */
 status_t
 port_check_restricted(port_id id, bool write)
 {
-	if (team_current_restrictions(B_TEAM_RESTRICT_PORTS) == NULL)
+	TeamRestrictions* restrictions
+		= team_current_restrictions(B_TEAM_RESTRICT_PORTS);
+	if (restrictions == NULL)
 		return B_OK;
 
 	BReference<Port> port = get_port(id);
@@ -1829,19 +1831,21 @@ port_check_restricted(port_id id, bool write)
 		return B_BAD_PORT_ID;
 
 	team_id owner = port->owner;
-	if (!write) {
+	if (write) {
+		if (team_restriction_allows_peer(restrictions, owner))
+			return B_OK;
+	} else {
 		// A port the team made stays its own while another team owns it:
 		// BMessenger::SendMessage() lends its reply port to the receiver
 		// until the reply is read, then takes it back.
 		team_id current = team_get_current_team_id();
 		if (owner == current || port->creator == current)
 			return B_OK;
-		team_restriction_log("using port %" B_PRId32 " (\"%s\") of team %"
-			B_PRId32, id, port->lock.name, owner);
-		return B_NOT_ALLOWED;
 	}
 
-	return team_restriction_check_peer(owner, B_TEAM_RESTRICT_PORTS);
+	team_restriction_log("%s port %" B_PRId32 " (\"%s\") of team %" B_PRId32,
+		write ? "writing" : "using", id, port->lock.name, owner);
+	return B_NOT_ALLOWED;
 }
 
 
@@ -1960,10 +1964,20 @@ status_t
 _user_set_port_owner(port_id port, team_id team)
 {
 	status_t status = port_check_restricted(port, false);
-	if (status == B_OK)
-		status = team_restriction_check_peer(team, B_TEAM_RESTRICT_PORTS);
 	if (status != B_OK)
 		return status;
+
+	TeamRestrictions* restrictions
+		= team_current_restrictions(B_TEAM_RESTRICT_PORTS);
+	if (restrictions != NULL
+		&& !team_restriction_allows_peer(restrictions, team)) {
+		// BMessenger::SendMessage() lends its reply port to the receiver
+		// first: this is where a synchronous message to a team out of reach
+		// fails
+		team_restriction_log("giving port %" B_PRId32 " to team %" B_PRId32,
+			port, team);
+		return B_NOT_ALLOWED;
+	}
 
 	return set_port_owner(port, team);
 }
