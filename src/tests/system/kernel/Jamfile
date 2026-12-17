@@ -41,6 +41,11 @@ SimpleTest process_group_race_test : process_group_race_test.cpp ;
 SimpleTest team_restrictions_test : team_restrictions_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
+# devfs node permissions: disks, memory and other raw hardware for root only,
+# checked on open, access, chmod and chown (docs/airos/DEVICE-PERMISSIONS.md);
+# in tools/airos/ci/guest-tests too
+SimpleTest device_permissions_test : device_permissions_test.cpp ;
+
 # user_thread.h, syscalls.h: the userland wait (_kern_block_thread()) and
 # signals; airos-ci runs it in every image it boots (tools/airos/ci/guest-tests)
 UsePrivateHeaders libroot system ;

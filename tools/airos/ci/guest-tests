@@ -73,3 +73,7 @@ write_overlay_permissions_test
 # teams' ports, clone their areas, debug or signal them; restrictions only
 # narrow and are inherited
 team_restrictions_test
+# devfs node permissions (docs/airos/DEVICE-PERMISSIONS.md): an unprivileged
+# user cannot open, chmod or chown disks, memory, audio or input devices,
+# can use null, random and a pseudo terminal; device nodes belong to root
+device_permissions_test

@@ -123,6 +123,10 @@ parent dies and the team is handed to the kernel team.
   information calls (`get_team_info()` of other teams, `get_next_area_info()`,
   `get_port_info()`), `find_port()`, semaphores of other teams.
 - Memory or CPU limits (`setrlimit()` exists for some).
+- Users: a restricted team keeps its user and group. Device nodes that are
+  not on its list stay closed to it whatever their mode; for programs that
+  run under their own accounts, devfs also checks node modes
+  (`docs/airos/DEVICE-PERMISSIONS.md`).
 - The checks sit in the `_user_*` functions and the VFS, not in a table in
   the system call dispatcher: x86_64 enters most calls from assembly through
   `kSyscallInfos[]` directly.

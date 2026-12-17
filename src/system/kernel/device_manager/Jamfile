@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src system kernel device_manager ;
 
-UsePrivateHeaders [ FDirName kernel util ] shared ;
+UsePrivateHeaders [ FDirName kernel util ] file_systems shared ;
 
 KernelMergeObject kernel_device_manager.o :
 	AbstractModuleDevice.cpp

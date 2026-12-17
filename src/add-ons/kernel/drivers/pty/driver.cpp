@@ -11,6 +11,7 @@
 #include <string.h>
 #include <errno.h>
 
+#include <fs/devfs.h>
 #include <util/AutoLock.h>
 #include <Drivers.h>
 
@@ -418,13 +419,10 @@ pty_ioctl(void *_cookie, uint32 op, void *buffer, size_t length)
 			snprintf(path, sizeof(path), "/dev/%s",
 				gDeviceNames[kNumTTYs + ptyIndex]);
 
-			// set owner and permissions respectively
-			if (chown(path, getuid(), getgid()) != 0
-				|| chmod(path, S_IRUSR | S_IWUSR | S_IWGRP) != 0) {
-				return errno;
-			}
-
-			return B_OK;
+			// set owner and permissions respectively (devfs checks chown()
+			// and chmod() against the calling team, which owns neither)
+			return devfs_set_node_owner(path, getuid(), getgid(),
+				S_IRUSR | S_IWUSR | S_IWGRP);
 		}
 
 		case 'pgid':				// BeOS

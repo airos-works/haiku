@@ -26,6 +26,7 @@
 #include <debug.h>
 #include <elf.h>
 #include <FindDirectory.h>
+#include <fs_ops_support.h>
 #include <fs/devfs.h>
 #include <fs/KPath.h>
 #include <fs/node_monitor.h>
@@ -285,9 +286,10 @@ devfs_create_vnode(struct devfs* fs, devfs_vnode* parent, const char* name)
 	}
 
 	vnode->creation_time = vnode->modification_time = current_timespec();
-	vnode->uid = geteuid();
-	vnode->gid = parent ? parent->gid : getegid();
-		// inherit group from parent if possible
+	vnode->uid = 0;
+	vnode->gid = parent != NULL ? parent->gid : 0;
+		// Nodes belong to root, not to whoever caused them to be published:
+		// a lookup by any team can make a driver publish its devices.
 
 	return vnode;
 }
@@ -599,6 +601,51 @@ publish_node(devfs* fs, devfs_vnode* dirNode, struct devfs_vnode* node)
 }
 
 
+/*!	Returns the permissions a device published at \a path (relative to
+	/dev) starts with. Devices that hand out raw hardware or other users'
+	data (disks, memory, input, audio and other capture devices, buses,
+	network interfaces, serial ports, firmware) are for root only; the rest
+	(terminals, null and random, graphics, video decoders, ...) may be opened
+	by every user. Root may change either with chmod() and chown().
+	See docs/airos/DEVICE-PERMISSIONS.md.
+*/
+static mode_t
+default_device_permissions(const char* path)
+{
+	static const char* const kRootOnly[] = {
+		"acpi",
+		"audio",
+		"bluetooth",
+		"bus",
+		"console",
+		"disk",
+		"dvb",
+		"input",
+		"mem",
+		"midi",
+		"misc/mem",
+		"misc/nvmm",
+		"misc/poke",
+		"net",
+		"ports",
+		"power",
+	};
+
+	while (path[0] == '/')
+		path++;
+
+	for (size_t i = 0; i < B_COUNT_OF(kRootOnly); i++) {
+		size_t length = strlen(kRootOnly[i]);
+		if (strncmp(path, kRootOnly[i], length) == 0
+			&& (path[length] == '\0' || path[length] == '/')) {
+			return S_IRUSR | S_IWUSR;
+		}
+	}
+
+	return S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH;
+}
+
+
 static status_t
 publish_directory(struct devfs* fs, const char* path)
 {
@@ -784,7 +831,7 @@ publish_device(struct devfs* fs, const char* path, BaseDevice* device)
 		return status;
 
 	// all went fine, let's initialize the node
-	node->stream.type = S_IFCHR | 0644;
+	node->stream.type = S_IFCHR | default_device_permissions(path);
 	node->stream.u.dev.device = device;
 	device->SetID(node->id);
 
@@ -1134,6 +1181,11 @@ devfs_open(fs_volume* _volume, fs_vnode* _vnode, int openMode,
 	if (S_ISDIR(vnode->stream.type) && (openMode & O_RWMASK) != O_RDONLY)
 		return B_IS_A_DIRECTORY;
 
+	status = check_access_permissions(open_mode_to_access(openMode),
+		vnode->stream.type, vnode->gid, vnode->uid);
+	if (status != B_OK)
+		return status;
+
 	cookie = (struct devfs_cookie*)malloc(sizeof(struct devfs_cookie));
 	if (cookie == NULL)
 		return B_NO_MEMORY;
@@ -1301,6 +1353,13 @@ devfs_create_dir(fs_volume* _volume, fs_vnode* _dir, const char* name,
 	struct devfs* fs = (struct devfs*)_volume->private_volume;
 	struct devfs_vnode* dir = (struct devfs_vnode*)_dir->private_node;
 
+	status_t status = check_access_permissions(W_OK | X_OK,
+		dir->stream.type, dir->gid, dir->uid);
+	if (status != B_OK)
+		return status;
+
+	RecursiveLocker locker(&fs->lock);
+
 	struct devfs_vnode* vnode = devfs_find_in_dir(dir, name);
 	if (vnode != NULL) {
 		return EEXIST;
@@ -1330,6 +1389,11 @@ devfs_open_dir(fs_volume* _volume, fs_vnode* _vnode, void** _cookie)
 
 	if (!S_ISDIR(vnode->stream.type))
 		return B_BAD_VALUE;
+
+	status_t status = check_access_permissions(R_OK, vnode->stream.type,
+		vnode->gid, vnode->uid);
+	if (status != B_OK)
+		return status;
 
 	cookie = (devfs_dir_cookie*)malloc(sizeof(devfs_dir_cookie));
 	if (cookie == NULL)
@@ -1798,6 +1862,16 @@ devfs_write_pages(fs_volume* _volume, fs_vnode* _vnode, void* _cookie,
 
 
 static status_t
+devfs_access(fs_volume* _volume, fs_vnode* _vnode, int accessMode)
+{
+	struct devfs_vnode* vnode = (struct devfs_vnode*)_vnode->private_node;
+
+	return check_access_permissions(accessMode, vnode->stream.type,
+		vnode->gid, vnode->uid);
+}
+
+
+static status_t
 devfs_read_stat(fs_volume* _volume, fs_vnode* _vnode, struct stat* stat)
 {
 	struct devfs_vnode* vnode = (struct devfs_vnode*)_vnode->private_node;
@@ -1863,6 +1937,11 @@ devfs_write_stat(fs_volume* _volume, fs_vnode* _vnode, const struct stat* stat,
 		return B_BAD_VALUE;
 
 	RecursiveLocker locker(&fs->lock);
+
+	status_t status = check_write_stat_permissions(vnode->gid, vnode->uid,
+		vnode->stream.type, statMask, stat);
+	if (status != B_OK)
+		return status;
 
 	if (statMask & B_STAT_MODE) {
 		vnode->stream.type = (vnode->stream.type & ~S_IUMSK)
@@ -1955,7 +2034,7 @@ fs_vnode_ops kVnodeOps = {
 	NULL,	// unlink
 	NULL,	// rename
 
-	NULL,	// access
+	&devfs_access,
 	&devfs_read_stat,
 	&devfs_write_stat,
 	NULL,
@@ -2091,6 +2170,40 @@ devfs_publish_partition(const char* name, const partition_info* info)
 
 	put_vnode(sDeviceFileSystem->volume, device->id);
 	return status;
+}
+
+
+/*!	Gives the device node at \a path (a full path, "/dev/...") to \a uid and
+	\a gid with the permissions \a permissions, whoever the calling team is.
+	For drivers that hand a node to the team that asked for it, such as the
+	pseudo terminal driver's grantpt(); chown() and chmod() would check the
+	caller's own rights on the node.
+*/
+extern "C" status_t
+devfs_set_node_owner(const char* path, uid_t uid, gid_t gid,
+	mode_t permissions)
+{
+	if (path == NULL)
+		return B_BAD_VALUE;
+
+	devfs_vnode* node;
+	status_t status = get_node_for_path(sDeviceFileSystem, path, &node);
+	if (status != B_OK)
+		return status;
+
+	{
+		RecursiveLocker locker(&sDeviceFileSystem->lock);
+		node->uid = uid;
+		node->gid = gid;
+		node->stream.type = (node->stream.type & ~S_IUMSK)
+			| (permissions & S_IUMSK);
+	}
+
+	notify_stat_changed(sDeviceFileSystem->id, get_parent_id(node), node->id,
+		B_STAT_UID | B_STAT_GID | B_STAT_MODE);
+
+	put_vnode(sDeviceFileSystem->volume, node->id);
+	return B_OK;
 }
 
 

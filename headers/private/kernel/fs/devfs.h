@@ -27,6 +27,8 @@ status_t devfs_rename_partition(const char* devicePath, const char* oldName,
 status_t devfs_unpublish_device(const char* path, bool disconnect);
 status_t devfs_publish_device(const char* path, device_hooks* calls);
 status_t devfs_publish_directory(const char* path);
+status_t devfs_set_node_owner(const char* path, uid_t uid, gid_t gid,
+	mode_t permissions);
 status_t devfs_rescan_driver(const char* driverName);
 status_t devfs_probe_new_hardware(const char* subPath);
 
