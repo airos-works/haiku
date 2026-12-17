@@ -6887,6 +6887,15 @@ BView::_UpdateStateForRemove()
 		return;
 
 	fState->UpdateFrom(*fOwner->fLink);
+
+	// The removed view answers from this state alone. When the app_server
+	// did not tell it (it is gone or restarting), what the view has is kept:
+	// left invalid, a getter of the removed view asked a window it no longer
+	// has, a debugger call (Tracker's context menu, closed while the server
+	// was restarting, crashed it as it was opened again).
+	fState->valid_flags = ~(B_VIEW_CLIP_REGION_BIT
+			| B_VIEW_PARENT_COMPOSITE_BIT)
+		| (fState->valid_flags & B_VIEW_PARENT_COMPOSITE_BIT);
 //	if (!fState->IsValid(B_VIEW_FRAME_BIT)) {
 //		fOwner->fLink->StartMessage(AS_VIEW_GET_COORD);
 //
