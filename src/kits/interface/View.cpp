@@ -1615,8 +1615,15 @@ BView::DragMessage(BMessage* message, BBitmap* image,
 void
 BView::GetMouse(BPoint* _location, uint32* _buttons, bool checkMessageQueue)
 {
+	_GetMouse(_location, _buttons, checkMessageQueue);
+}
+
+
+status_t
+BView::_GetMouse(BPoint* _location, uint32* _buttons, bool checkMessageQueue)
+{
 	if (_location == NULL && _buttons == NULL)
-		return;
+		return B_BAD_VALUE;
 
 	_CheckOwnerLockAndSwitchCurrent();
 
@@ -1679,7 +1686,7 @@ BView::GetMouse(BPoint* _location, uint32* _buttons, bool checkMessageQueue)
 					if (deleteMessage)
 						delete message;
 
-					return;
+					return B_OK;
 			}
 		}
 		queue->Unlock();
@@ -1691,8 +1698,10 @@ BView::GetMouse(BPoint* _location, uint32* _buttons, bool checkMessageQueue)
 	fOwner->fLink->StartMessage(AS_GET_MOUSE);
 
 	int32 code;
-	if (fOwner->fLink->FlushWithReply(code) == B_OK
-		&& code == B_OK) {
+	status_t status = fOwner->fLink->FlushWithReply(code);
+	if (status == B_OK && code != B_OK)
+		status = code < B_OK ? code : B_ERROR;
+	if (status == B_OK) {
 		BPoint location;
 		uint32 buttons;
 		fOwner->fLink->Read<BPoint>(&location);
@@ -1720,6 +1729,8 @@ BView::GetMouse(BPoint* _location, uint32* _buttons, bool checkMessageQueue)
 		if (_buttons != NULL)
 			*_buttons = 0;
 	}
+
+	return status;
 }
 
 

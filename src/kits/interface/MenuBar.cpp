@@ -24,6 +24,7 @@
 #include <binary_compatibility/Interface.h>
 #include <FrameLines.h>
 #include <MenuPrivate.h>
+#include <ViewPrivate.h>
 #include <TokenSpace.h>
 #include <InterfaceDefs.h>
 
@@ -564,11 +565,19 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 
 	BPoint where;
 	uint32 buttons;
+	bool serverGone = false;
+		// The app_server did not answer for the mouse (it is gone or
+		// restarting): the 0 location and buttons GetMouse() gives then are
+		// no mouse state, and would have been taken for a release that
+		// chooses the selected item. The menus are closed, choosing nothing.
 	if (LockLooper()) {
 		if (startIndex != -1)
 			_SelectItem(ItemAt(startIndex), true, false);
 
-		GetMouse(&where, &buttons);
+		if (BView::Private(this).GetMouse(&where, &buttons) != B_OK) {
+			serverGone = true;
+			fState = MENU_STATE_CLOSED;
+		}
 		UnlockLooper();
 	}
 
@@ -598,15 +607,23 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 			// TODO: Maybe have a shared struct between all menus
 			// where to store the current mouse position ?
 			// (Or just use the BView mouse hooks)
-			BPoint newWhere;
+			BPoint newWhere = where;
 			if (LockLooper()) {
-				GetMouse(&newWhere, &buttons);
+				uint32 newButtons;
+				if (BView::Private(this).GetMouse(&newWhere, &newButtons)
+						== B_OK) {
+					buttons = newButtons;
+				} else {
+					newWhere = where;
+					serverGone = true;
+					fState = MENU_STATE_CLOSED;
+				}
 				UnlockLooper();
 			}
 
 			// Needed to make BMenuField child menus "sticky"
 			// (see ticket #953)
-			if (localAction == MENU_STATE_CLOSED) {
+			if (localAction == MENU_STATE_CLOSED && !serverGone) {
 				if (fExtraRect != NULL && fExtraRect->Contains(where)
 					&& point_distance(newWhere, where) < 9) {
 					// 9 = 3 pixels ^ 2 (since point_distance() returns the
@@ -653,12 +670,20 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 				if (!LockLooper())
 					break;
 
-				GetMouse(&newWhere, &newButtons);
+				if (BView::Private(this).GetMouse(&newWhere, &newButtons)
+						!= B_OK) {
+					newWhere = where;
+					newButtons = buttons;
+					serverGone = true;
+					fState = MENU_STATE_CLOSED;
+				}
 				UnlockLooper();
 			} while (newWhere == where && newButtons == buttons
 				&& fState == MENU_STATE_TRACKING);
 
-			if (newButtons != 0 && _IsStickyMode()) {
+			if (serverGone) {
+				// nothing to choose
+			} else if (newButtons != 0 && _IsStickyMode()) {
 				if (item == NULL || (item->Submenu() != NULL
 						&& item->Submenu()->Window() != NULL)) {
 					// clicked outside the menu bar or on item with already
@@ -680,6 +705,9 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 			buttons = newButtons;
 		}
 	}
+
+	if (serverGone)
+		fChosenItem = NULL;
 
 	if (LockLooper()) {
 		if (fSelected != NULL)

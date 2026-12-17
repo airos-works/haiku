@@ -82,6 +82,14 @@ public:
 			bool				RemoveSelf()
 									{ return fView->_RemoveSelf(); }
 
+			// GetMouse() that says whether the app_server answered: when it
+			// did not (it is gone or restarting), location and buttons are
+			// 0, which is no mouse state to act on
+			status_t			GetMouse(BPoint* location, uint32* buttons,
+									bool checkMessageQueue = true)
+									{ return fView->_GetMouse(location, buttons,
+										checkMessageQueue); }
+
 			// The lines of a frame's rings, nested from frame inwards, see
 			// ViewFrameLineArrayInfo; defined in View.cpp
 			void				StrokeFrameLineArray(BRect frame,

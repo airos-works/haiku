@@ -790,6 +790,8 @@ private:
 
 			bool				_AddChild(BView *child, BView *before);
 			bool				_RemoveSelf();
+			status_t			_GetMouse(BPoint* location, uint32* buttons,
+									bool checkMessageQueue);
 			void				_RemoveLayoutItemsFromLayout(bool deleteItems);
 
 	// Debugging methods
