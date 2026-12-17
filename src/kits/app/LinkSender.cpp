@@ -75,6 +75,18 @@ LinkSender::~LinkSender()
 void
 LinkSender::SetPort(port_id port)
 {
+	if (port != fPort) {
+		// What is still buffered was for the previous port's reader, and
+		// stays when that port is gone (Flush() keeps what it could not
+		// write): requests to a window of an app_server that was killed.
+		// Sent on to a restarted server ahead of the request to create the
+		// window anew, they were answered first; the window took a wrong
+		// answer for its own, kept no server port, and a menu tracking in it
+		// waited for the mouse forever.
+		fCurrentStart = 0;
+		fCurrentEnd = 0;
+		fCurrentStatus = B_OK;
+	}
 	fPort = port;
 }
 
