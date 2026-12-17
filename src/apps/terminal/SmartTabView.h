@@ -53,6 +53,11 @@ public:
 
 	virtual BRect				DrawTabs();
 
+			// Without the strip of tabs (the touch layout has its own):
+			// the terminals fill the view even with several tabs.
+			void				SetTabsHidden(bool hidden);
+			bool				TabsHidden() const	{ return fTabsHidden; }
+
 			void				SetScrollView(BScrollView* scrollView);
 			BScrollView*		ScrollView() const	{ return fScrollView; }
 
@@ -67,6 +72,7 @@ private:
 			BScrollView*		fScrollView;
 			Listener*			fListener;
 			BButton*			fFullScreenButton;
+			bool				fTabsHidden;
 };
 
 

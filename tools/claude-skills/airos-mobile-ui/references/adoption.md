@@ -164,3 +164,16 @@ phone/tablet width rebuilds the navigation (`NeedsRebuild()` from
   then reports that it "keeps quitting". When testing a modified shell,
   point the signature's app hint at it, and put it back afterwards.
 - Attaching the X12's keyboard folio quits the shell (laptop mode).
+- `BControl` keeps an empty label as `NULL`, so `Label()` on a `MetalButton`
+  made with `""` is `NULL`: never `strcmp` it unchecked (Tracker crashed in
+  `PrepareWindow` that way).
+- `view->IsHidden()` with no argument is also true while the *window* is
+  hidden, and a window being prepared often is. To save and restore which
+  desktop views you hid, ask `view->IsHidden(view)`.
+- `PrepareWindow` calls `change(true)` synchronously, so the touch layout is
+  built inside the constructor or `Init()`: everything it touches must
+  exist by then.
+- When a large desktop window adopts touch (Tracker, Terminal), hide its bars
+  and panes rather than removing them, and lock what a finger could still
+  drag. A collapsed `BSplitView` pane keeps a splitter at the window's edge,
+  and an edge swipe pulls it open (`PaneSplitView::SetLocked`).

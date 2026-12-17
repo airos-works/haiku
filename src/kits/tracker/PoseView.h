@@ -116,6 +116,17 @@ public:
 	virtual bool IsOpenWithView() const;
 	virtual bool IsQueryView() const;
 
+	// The touch layout under air/OS Mobile: large icons kept arranged, a
+	// tap opens what it lands on, and while selecting a tap selects. What
+	// the folder shows on the desktop comes back when it ends.
+	void SetTouchMode(bool touch, uint32 iconSize = 48);
+	bool IsTouchMode() const { return fTouchMode; }
+	void SetTouchSelecting(bool selecting);
+	bool IsTouchSelecting() const { return fTouchSelecting; }
+	// how wide a name may be under its icon: one cell of the touch grid
+	float TouchLabelWidth() const
+		{ return ceilf(IconSizeInt() * 2.25f) - ceilf(IconSizeInt() / 6.0f); }
+
 	// state saving/restoring
 	virtual void SaveState(AttributeStreamNode* node);
 	virtual void RestoreState(AttributeStreamNode*);
@@ -482,7 +493,7 @@ public:
 	void SetTextWidgetToCheck(BTextWidget*, BTextWidget* = NULL);
 
 	BTextWidget* ActiveTextWidget() { return fActiveTextWidget; };
-	void SetActiveTextWidget(BTextWidget* w) { fActiveTextWidget = w; };
+	void SetActiveTextWidget(BTextWidget* widget);
 
 protected:
 	// view setup
@@ -927,6 +938,23 @@ private:
 	bool fIsDrawingSelectionRect : 1;
 	bool fTransparentSelection : 1;
 	bool fWaitingForRefs : 1;
+
+	// the touch layout
+	bool _TouchMouseDown(BPoint where);
+	bool _TouchMouseUp(BPoint where);
+	void _ApplyTouchViewState(bool setViewMode);
+
+	bool fTouchMode;
+	bool fTouchSelecting;
+	bool fTouchTap;
+	BPoint fTouchTapStart;
+	node_ref fTouchTapNode;
+	uint32 fTouchIconSize;
+	// the folder's view on the desktop, while touch shows another
+	uint32 fDesktopViewMode;
+	uint32 fDesktopIconSize;
+	bool fDesktopKeepArranged;
+	uint32 fDesktopGroupBy;
 };
 
 

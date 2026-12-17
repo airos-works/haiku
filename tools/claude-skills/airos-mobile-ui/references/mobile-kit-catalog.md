@@ -95,6 +95,7 @@ against a model that has since changed.
 | `WatchIdiom(window)`, `WindowIdiom`, `IsPhone`, `IsCompactWidth(width)` | 5 | Idiom; `B_MOBILE_IDIOM_CHANGED` |
 | `CurrentOrientation`, `IsPortrait`, `SetSupportedOrientations` | 5 | `B_MOBILE_ORIENTATION_CHANGED` |
 | `SetKeyboardTraits`, `AddKeyboardAccessory`, `ShowKeyboard`, `HideKeyboard` | 5 | `B_MOBILE_KEYBOARD_CHANGED` (keyboard frame) |
+| `SetKeyboardTraits(BView*, traits)` for a typing view that is not a `BTextView`; `B_KEYBOARD_TERMINAL` (Esc, Tab, Ctrl, Alt and arrow row) | 7 | Terminal's `TermView` |
 | `SetDirectTouch(view, true)` / `(view, rect)` / `(view, true, true)` | 4 | A finger is a mouse on this view. With multiple contacts, `B_MOBILE_TOUCHES` |
 | `GestureFilter(flags, target)`, `AddGesture(view, flags, msg, target)` | 5 | `B_MOBILE_GESTURE` with `"gesture"`, `"state"`, `"where"` |
 | `SetStatusBarStyle`, `SetFullScreen`, `SetApplicationBadge` | 5 | Shell chrome |

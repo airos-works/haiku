@@ -87,31 +87,7 @@ const static int32 kTermViewOffset = 3;
 const static int32 kMinimumFontSize = 8;
 const static int32 kMaximumFontSize = 36;
 
-// messages constants
-static const uint32 kNewTab = 'NTab';
-static const uint32 kCloseView = 'ClVw';
-static const uint32 kCloseOtherViews = 'CloV';
-static const uint32 kIncreaseFontSize = 'InFs';
-static const uint32 kDecreaseFontSize = 'DcFs';
-static const uint32 kSetActiveTab = 'STab';
-static const uint32 kUpdateTitles = 'UPti';
-static const uint32 kEditTabTitle = 'ETti';
-static const uint32 kEditWindowTitle = 'EWti';
-static const uint32 kTabTitleChanged = 'TTch';
-static const uint32 kWindowTitleChanged = 'WTch';
-static const uint32 kUpdateSwitchTerminalsMenuItem = 'Ustm';
-static const uint32 kSplitSideBySide = 'SPsb';
-static const uint32 kSplitTopAndBottom = 'SPtb';
-static const uint32 kClosePane = 'CPan';
-static const uint32 kNextPane = 'NPan';
-static const uint32 kPreviousPane = 'PPan';
-static const uint32 kSelectPane = 'SPan';
-static const uint32 kMaximizePane = 'MPan';
-static const uint32 kEqualizePanes = 'EPan';
-static const uint32 kFindNext = 'FNxt';
-static const uint32 kFindPrevious = 'FPrv';
-static const uint32 kFindSelection = 'FSel';
-static const uint32 kAlertOnNextMark = 'AoNm';
+#include "TermWindowCommands.h"
 
 using namespace BPrivate ; // BCharacterSet stuff
 
@@ -232,7 +208,15 @@ TermWindow::TermWindow(const Arguments& args)
 	fPanesMenu(NULL),
 	fMaximizePaneMenuItem(NULL),
 	fAlertOnNextMarkMenuItem(NULL),
-	fFullScreen(false)
+	fFullScreen(false),
+	fMobile(false),
+	fMobileChrome(NULL),
+	fMobileTitle(NULL),
+	fMobileTabsButton(NULL),
+	fMobileKeyboardButton(NULL),
+	fMobileTabBar(NULL),
+	fDesktopFrame(0, 0, -1, -1),
+	fKeyboardShown(false)
 {
 	// register this terminal
 	fTerminalRoster.Register(Team(), this);
@@ -291,6 +275,9 @@ TermWindow::TermWindow(const Arguments& args)
 	// Announce our window as no longer minimized. That's not true, since it's
 	// still hidden at this point, but it will be shown very soon.
 	fTerminalRoster.SetWindowInfo(false, Workspaces());
+
+	// under air/OS Mobile: the touch layout, before the window shows
+	_PrepareMobile();
 }
 
 
@@ -441,6 +428,7 @@ TermWindow::QuitRequested()
 	if (!_CanClose(-1))
 		return false;
 
+	_DismissMobileSheet();
 	_SaveWindowPosition();
 
 	return BWindow::QuitRequested();
@@ -726,7 +714,8 @@ TermWindow::_SaveWindowPosition()
 
 	// Replace the settings
 	int32 id = fTerminalRoster.ID();
-	BRect rect(Frame());
+	// the desktop frame, not the touch layout's
+	BRect rect(fMobile && fDesktopFrame.IsValid() ? fDesktopFrame : Frame());
 	if (originalSettings.ReplaceRect("rect", id, rect) != B_OK)
 		originalSettings.AddRect("rect", rect);
 
@@ -776,6 +765,9 @@ void
 TermWindow::MessageReceived(BMessage *message)
 {
 	int32 encodingId;
+
+	if (_HandleMobileMessage(message))
+		return;
 
 	if (message->WasDropped())
 		_SetTermColors();
@@ -1521,7 +1513,7 @@ TermWindow::_AddTab(const Arguments* args, const BString& currentDirectory)
 		Session* session = new Session(_NewSessionID(), _NewSessionIndex(),
 			containerView);
 		session->paneView = new PaneView(scrollView);
-		session->paneView->SetCornerInset(fFullScreen ? 0
+		session->paneView->SetCornerInset(fFullScreen || fMobile ? 0
 			: be_control_look->GetScrollBarWidth(B_VERTICAL) - 1);
 		fSessions.AddItem(session);
 
@@ -1564,6 +1556,10 @@ TermWindow::_AddTab(const Arguments* args, const BString& currentDirectory)
 		fTabView->Select(tabIndex);
 
 		_UpdateSessionTitle(tabIndex);
+		_SetKeyboardTraits(view);
+		if (fMobile)
+			_UpdateMobileSizeLimits();
+		_UpdateMobileTabs();
 	} catch (...) {
 		// most probably out of memory. That's bad.
 		// TODO: Should cleanup, I guess
@@ -1604,6 +1600,7 @@ TermWindow::_RemoveTab(int32 index, bool ask)
 
 			delete session;
 			delete fTabView->RemoveTab(index);
+			_UpdateMobileTabs();
 		}
 	} else
 		PostMessage(B_QUIT_REQUESTED);
@@ -1781,6 +1778,12 @@ TermWindow::FrameResized(float newWidth, float newHeight)
 {
 	BWindow::FrameResized(newWidth, newHeight);
 
+	if (fMobile) {
+		// the shell's work area: not a size for new desktop terminals
+		_LayoutMobile();
+		return;
+	}
+
 	// the size of new terminals: not that of a pane
 	Session* session = _SessionAt(fTabView->Selection());
 	if (session == NULL || session->paneView->CountPanes() > 1)
@@ -1830,6 +1833,8 @@ TermWindow::TabSelected(SmartTabView* tabView, int32 index)
 		_UpdateDimming(session);
 	}
 	SessionChanged();
+	_UpdateMobileTabs();
+	_UpdateMobileTitle();
 }
 
 
@@ -1985,6 +1990,8 @@ TermWindow::NextTermView(TermView* view)
 void
 TermWindow::TermViewFocused(TermView* view)
 {
+	_SetKeyboardTraits(view);
+
 	Session* session = _SessionForTermView(view);
 	if (session == NULL)
 		return;
@@ -2281,9 +2288,10 @@ TermWindow::_ResizeView(TermView *view)
 	float fontWidth, fontHeight;
 	view->GetFontSize(&fontWidth, &fontHeight);
 
-	// a pane of a split tab keeps its size; the window does too
+	// a pane of a split tab keeps its size; the window does too, and so
+	// does the touch layout's, which the shell decides
 	Session* session = _SessionForTermView(view);
-	if (session != NULL && session->paneView->CountPanes() > 1) {
+	if (fMobile || (session != NULL && session->paneView->CountPanes() > 1)) {
 		view->SetTermSize(view->Bounds(), true);
 		view->Invalidate();
 		return;
@@ -2449,6 +2457,7 @@ TermWindow::_UpdateSessionTitle(int32 index)
 		fTabView->Invalidate();
 			// Invalidate the complete tab view, since other tabs might change
 			// their positions.
+		_UpdateMobileTabs();
 	}
 
 	// If this is the active tab, also recompute the window title.
@@ -2466,6 +2475,7 @@ TermWindow::_UpdateSessionTitle(int32 index)
 	if (windowTitle != fTitle.title) {
 		fTitle.title = windowTitle;
 		SetTitle(fTitle.title);
+		_UpdateMobileTitle();
 	}
 }
 

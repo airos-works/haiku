@@ -126,7 +126,8 @@ and changes windows through their scripting properties (`Look`, `Frame`,
 When it starts it
 
 - hides the Deskbar's windows and Tracker's desktop window, and shows its own
-  home screen in the desktop's place;
+  home screen in the desktop's place (Tracker stays on Home for its folder
+  windows: tapping it opens the Home folder);
 - switches supporting applications to their touch layouts and fits their windows to the work area, including dialogs that were prepared for it (`PrepareWindow`) before the shell started;
 - minimizes desktop-only applications and keeps their cards in the switcher.
 
@@ -230,8 +231,9 @@ where the previous touch had ended.
   registers a Mobile Kit long-press recognizer. In a prepared window the
   shell asks the view under the finger and its parents whether they handle
   the hold. The closest recognizer receives the hold through release.
-- The keyboard follows text fields of native applications. Terminal does not
-  announce its text view and is known by name; web pages in a browser do not
+- The keyboard follows text fields of native applications. Terminal asks for
+  its own layout (`B_KEYBOARD_TERMINAL`); an older Terminal, which does not
+  announce its text view, is known by name. Web pages in a browser do not
   announce theirs at all: use the keyboard button.
 - Shell labels and the Terminal and Corners key layouts use English.
 - Only applications from the applications and preferences directories are

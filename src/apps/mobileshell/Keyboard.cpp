@@ -132,6 +132,7 @@ static const char* const kArrowCorners[8] = { 0, "\xe2\x86\x91", 0,
 #define kMenuPadding S(6)
 #define kMenuSeparator S(9)
 static const int32 kLayoutCount = sizeof(kLayouts) / sizeof(kLayouts[0]);
+static const int32 kTerminalLayout = 1;
 // after the layouts
 static const int32 kMenuEmojiRow = kLayoutCount;
 static const int32 kMenuSettingsRow = kLayoutCount + 1;
@@ -861,8 +862,11 @@ KeyboardView::MouseUp(BPoint where)
 		int32 pressed = fMenuPressed;
 		fMenuPressed = -1;
 		if (row >= 0 && row == pressed) {
-			if (row < kLayoutCount)
+			if (row < kLayoutCount) {
+				// the choice stays, also for the next terminal
+				fFieldLayout = false;
 				_SetLayout(row);
+			}
 			else if (row == kMenuEmojiRow) {
 				_EndWord();
 				fControl = fAlt = false;
@@ -1255,6 +1259,16 @@ KeyboardView::SetTraits(const BMessage* traits, BMessenger target)
 	fLastShift = 0;
 	fSecure = traits != NULL && traits->GetBool("secure", false);
 	fASCII = type == B_KEYBOARD_ASCII;
+	// A terminal asks for the keys a shell wants; the next field gets the
+	// layout that was chosen before.
+	if (type == B_KEYBOARD_TERMINAL && !fFieldLayout) {
+		fChosenLayout = fLayout;
+		fFieldLayout = true;
+		fLayout = kTerminalLayout;
+	} else if (type != B_KEYBOARD_TERMINAL && fFieldLayout) {
+		fFieldLayout = false;
+		fLayout = fChosenLayout;
+	}
 	fProse = !fSecure && type == B_KEYBOARD_DEFAULT;
 	fCanPredict = fProse
 		&& (traits == NULL || traits->GetBool("autocorrect", true));

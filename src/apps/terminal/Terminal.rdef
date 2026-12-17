@@ -17,6 +17,9 @@ resource app_version {
 
 resource app_flags B_MULTIPLE_LAUNCH;
 
+// air/OS Mobile: the window has a touch layout (TermWindowMobile.cpp)
+resource(1, "Mobile Kit") #'MOBV' $"01";
+
 resource file_types message {
 	"types" = "application/x-vnd.Be-pref"
 };

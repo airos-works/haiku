@@ -13,7 +13,7 @@ shows a touch root built from Mobile Kit. The model, the selection, the
 drafts, the playback and the document stay in the same objects throughout.
 
 Mobile Kit is header-only (`headers/os/MobileKit.h`, `B_MOBILE_KIT_VERSION`
-6 on current master). Its controls are native `BView`s and `BControl`s that
+7 on current master). Its controls are native `BView`s and `BControl`s that
 send ordinary `BMessage`s. They draw in air/OS Mobile's own webOS-like
 style: slate bars, an accent tint, the graphite or aluminium skin. Take
 Apple's iOS and iPadOS guidance on **behavior** (navigation, modality,

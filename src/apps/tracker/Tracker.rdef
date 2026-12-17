@@ -16,6 +16,10 @@ resource app_version {
 
 resource app_flags B_EXCLUSIVE_LAUNCH;
 
+// Folder windows have a touch layout under air/OS Mobile (Mobile Kit's
+// SupportsMobileView()); the desktop window stays hidden there.
+resource(1, "Mobile Kit") #'MOBV' $"01";
+
 resource file_types message {
 	"types" = "application/x-vnd.Be-symlink",
 	"types" = "application/x-vnd.Be-directory",

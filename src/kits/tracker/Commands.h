@@ -134,6 +134,8 @@ const uint32 kMIMETypeItem = 'Tmim';
 const uint32 kAddCurrentDir = 'Tadd';
 const uint32 kEditFavorites = 'Tedf';
 const uint32 kSwitchDirectory = 'Tswd';
+// the touch layout's Back: to the folder above (ContainerWindowMobile.cpp)
+const uint32 kTouchBack = 'Ttbk';
 const uint32 kQuitTracker = 'Tqit';
 
 const uint32 kSwitchToDesktop = 'TswD';

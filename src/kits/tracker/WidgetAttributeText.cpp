@@ -283,6 +283,7 @@ WidgetAttributeText::WidgetAttributeText(const Model* model,
 	fOldWidth(-1.0f),
 	fTruncatedWidth(-1.0f),
 	fDirty(true),
+	fFitForTouch(false),
 	fValueIsDefined(false)
 {
 	ASSERT(fColumn != NULL);
@@ -302,9 +303,18 @@ WidgetAttributeText::~WidgetAttributeText()
 const char*
 WidgetAttributeText::FittingText(const BPoseView* view)
 {
-	bool widthChanged = view->ViewMode() == kListMode ? fColumn->Width() != fOldWidth : false;
-	if (fDirty || widthChanged || CheckSettingsChanged())
+	bool widthChanged = false;
+	bool touch = view->IsTouchMode() && view->ViewMode() != kListMode;
+	if (view->ViewMode() == kListMode)
+		widthChanged = fColumn->Width() != fOldWidth;
+	else if (touch)
+		widthChanged = !fFitForTouch || fOldWidth != view->TouchLabelWidth();
+	else
+		widthChanged = fFitForTouch;
+	if (fDirty || widthChanged || CheckSettingsChanged()) {
 		CheckViewChanged(view);
+		fFitForTouch = touch;
+	}
 
 	ASSERT(!fDirty);
 	return fText.String();
@@ -764,7 +774,9 @@ NameAttributeText::FitValue(BString* outString, const BPoseView* view)
 	if (fValueDirty)
 		ReadValue(&fFullValueText);
 
-	if (view->ViewMode() != kListMode)
+	if (view->IsTouchMode() && view->ViewMode() != kListMode)
+		fOldWidth = view->TouchLabelWidth();
+	else if (view->ViewMode() != kListMode)
 		fOldWidth = view->StringWidth("M") * 30;
 	else
 		fOldWidth = fColumn->Width();

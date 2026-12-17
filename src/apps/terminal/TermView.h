@@ -160,6 +160,8 @@ public:
 
 	virtual	void				MakeFocus(bool focusState = true);
 			bool				IsDimmed() const	{ return fDimmed; }
+			bool				HasSelection() const
+									{ return _HasSelection(); }
 
 			// the search bar (iTerm2's find bar): shows it with \a text
 			// (or what was searched last), and goes to the match above or

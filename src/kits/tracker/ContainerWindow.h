@@ -36,6 +36,8 @@ All rights reserved.
 
 
 #include <GroupView.h>
+#include <List.h>
+#include <Messenger.h>
 #include <MimeType.h>
 #include <StringList.h>
 #include <Path.h>
@@ -47,6 +49,10 @@ All rights reserved.
 
 
 class BGridView;
+namespace BMobileKit {
+	class MetalButton;
+	class TitleView;
+}
 class BGroupLayout;
 class BGroupView;
 class BPopUpMenu;
@@ -223,6 +229,9 @@ public:
 
 	void SetPathWatchingEnabled(bool);
 	bool IsPathWatchingEnabled(void) const;
+
+	// the touch layout under air/OS Mobile (ContainerWindowMobile.cpp)
+	bool IsTouchMode() const { return fTouchMode; }
 
 protected:
 	enum MenuContext {
@@ -412,6 +421,34 @@ private:
 	void _PassMessageToAddOn(BMessage*);
 	void _NewTemplateSubmenu(entry_ref);
 	void _MoveOntoMainDisplay();
+
+	// the touch layout (ContainerWindowMobile.cpp)
+	bool _CanBeTouch() const;
+	void _PrepareTouch();
+	bool _HandleTouchMessage(BMessage* message);
+	void _SetTouchMode(bool touch);
+	void _UpdateTouchBar();
+	void _UpdateTouchIconSize();
+	void _SetTouchSelecting(bool selecting);
+	void _ShowTouchMenu(BMenu* menu, const char* title);
+	void _ShowTouchMore();
+	void _ShowTouchPlaces();
+	void _ShowTouchSubmenu(const BMessage* message);
+	void _TouchMenuAction(const BMessage* message);
+	void _TouchBack();
+	bool _OpenSheet(BWindow* sheet, BView* anchor);
+	void _DismissTouchSheet();
+
+	bool fTouchMode;
+	bool fTouchSaveStateWasEnabled;
+	BView* fTouchBar;
+	BView* fTouchSelectBar;
+	BMobileKit::MetalButton* fTouchBackButton;
+	BMobileKit::TitleView* fTouchTitle;
+	BMobileKit::MetalButton* fTouchSelectButton;
+	BMobileKit::MetalButton* fTouchMoreButton;
+	BList fTouchHiddenViews;
+	BMessenger fTouchSheet;
 };
 
 
