@@ -947,8 +947,10 @@ BFont::GetTunedInfo(int32 index, tuned_font_info* info) const
 	link.Attach<uint32>(index);
 
 	int32 code;
-	if (link.FlushWithReply(code) != B_OK || code != B_OK)
+	if (link.FlushWithReply(code) != B_OK || code != B_OK) {
+		memset(info, 0, sizeof(tuned_font_info));
 		return;
+	}
 
 	link.Read<tuned_font_info>(info);
 }
@@ -1019,7 +1021,7 @@ BFont::StringWidth(const char* string) const
 		return 0.0;
 
 	int32 length = strlen(string);
-	float width;
+	float width = 0.0f;
 	GetStringWidths(&string, &length, 1, &width);
 
 	return width;
@@ -1370,13 +1372,16 @@ get_string_widths_from_server(uint16 familyID, uint16 styleID, float size,
 	for (int32 i = 0; i < numStrings; i++)
 		link.AttachString(stringArray[i], lengthArray[i]);
 
+	// No widths when the server cannot tell (as while it restarts): none
+	// left as they were, to be taken for ones.
 	status_t status;
 	if (link.FlushWithReply(status) != B_OK)
-		return B_ERROR;
-	if (status != B_OK)
-		return status;
-
-	return link.Read(widthArray, sizeof(float) * numStrings);
+		status = B_ERROR;
+	if (status == B_OK)
+		status = link.Read(widthArray, sizeof(float) * numStrings);
+	if (status < B_OK)
+		memset(widthArray, 0, sizeof(float) * numStrings);
+	return status;
 }
 
 
@@ -1539,6 +1544,10 @@ BFont::GetStringWidths(const char* stringArray[], const int32 lengthArray[],
 		}
 		if (get_string_widths_from_server(fFamilyID, fStyleID, fSize,
 				fSpacing, strings, lengths, count, widths) != B_OK) {
+			for (int32 i = 0; i < numStrings; i++) {
+				if (states[i] == kWidthNeedsServer)
+					widthArray[i] = 0.0f;
+			}
 			return;
 		}
 		count = 0;
@@ -1614,8 +1623,10 @@ BFont::GetEscapements(const char charArray[], int32 numChars,
 	link.Attach(charArray, bytesInBuffer);
 
 	int32 code;
-	if (link.FlushWithReply(code) != B_OK || code != B_OK)
+	if (link.FlushWithReply(code) != B_OK || code != B_OK) {
+		memset(escapementArray, 0, numChars * sizeof(float));
 		return;
+	}
 
 	link.Read(escapementArray, numChars * sizeof(float));
 }
@@ -1657,8 +1668,14 @@ BFont::GetEscapements(const char charArray[], int32 numChars,
 	link.Attach(charArray, bytesInBuffer);
 
 	int32 code;
-	if (link.FlushWithReply(code) != B_OK || code != B_OK)
+	if (link.FlushWithReply(code) != B_OK || code != B_OK) {
+		for (int32 i = 0; i < numChars; i++) {
+			escapementArray[i] = B_ORIGIN;
+			if (offsetArray != NULL)
+				offsetArray[i] = B_ORIGIN;
+		}
 		return;
+	}
 
 	link.Read(escapementArray, sizeof(BPoint) * numChars);
 	if (offsetArray)
@@ -1685,8 +1702,10 @@ BFont::GetEdges(const char charArray[], int32 numChars,
 	link.Attach<int32>(bytesInBuffer);
 	link.Attach(charArray, bytesInBuffer);
 
-	if (link.FlushWithReply(code) != B_OK || code != B_OK)
+	if (link.FlushWithReply(code) != B_OK || code != B_OK) {
+		memset(edgeArray, 0, sizeof(edge_info) * numChars);
 		return;
+	}
 
 	link.Read(edgeArray, sizeof(edge_info) * numChars);
 }
@@ -1708,8 +1727,11 @@ BFont::GetHeight(font_height* _height) const
 		link.Attach<float>(fSize);
 
 		int32 code;
-		if (link.FlushWithReply(code) != B_OK || code != B_OK)
+		if (link.FlushWithReply(code) != B_OK || code != B_OK) {
+			// not remembered: asked for again
+			memset(_height, 0, sizeof(font_height));
 			return;
+		}
 
 		// Who put that "const" to this method? :-)
 		// We made fHeight mutable for this, but we should drop the "const"
@@ -1777,8 +1799,11 @@ BFont::_GetBoundingBoxes(const char charArray[], int32 numChars,
 	link.Attach<int32>(bytesInBuffer);
 	link.Attach(charArray, bytesInBuffer);
 
-	if (link.FlushWithReply(code) != B_OK || code != B_OK)
+	if (link.FlushWithReply(code) != B_OK || code != B_OK) {
+		for (int32 i = 0; i < numChars; i++)
+			boundingBoxArray[i] = BRect();
 		return;
+	}
 
 	link.Read(boundingBoxArray, sizeof(BRect) * numChars);
 }
@@ -1819,8 +1844,11 @@ BFont::GetBoundingBoxesForStrings(const char* stringArray[], int32 numStrings,
 			link.Attach<escapement_delta>(emptyDelta);
 	}
 
-	if (link.FlushWithReply(code) != B_OK || code != B_OK)
+	if (link.FlushWithReply(code) != B_OK || code != B_OK) {
+		for (int32 i = 0; i < numStrings; i++)
+			boundingBoxArray[i] = BRect();
 		return;
+	}
 
 	link.Read(boundingBoxArray, sizeof(BRect) * numStrings);
 }

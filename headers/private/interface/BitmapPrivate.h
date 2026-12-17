@@ -52,6 +52,10 @@ public:
 			void				CopyVectorIcon(const BBitmap* source,
 									uint32 effect = B_VECTOR_ICON_UNCHANGED,
 									const BRect* crop = NULL);
+
+	// The token a restarted app_server gave the bitmap that the old one
+	// knew as \a previousToken, -1 if there is no such bitmap anymore.
+	static	int32				ReconnectedToken(int32 previousToken);
 private:
 			BBitmap*			fBitmap;
 };

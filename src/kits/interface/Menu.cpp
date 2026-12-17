@@ -47,6 +47,7 @@
 #include <MenuPrivate.h>
 #include <MenuWindow.h>
 #include <ServerProtocol.h>
+#include <ViewPrivate.h>
 #include <AccessibilityPrivate.h>
 
 #include "utf8_functions.h"
@@ -2062,8 +2063,18 @@ BMenu::_Track(int* action, long start)
 
 	BPoint location;
 	uint32 buttons = 0;
+	bool serverGone = false;
+		// The app_server did not answer for the mouse: it is gone or
+		// restarting. The 0 location and buttons GetMouse() gives then are
+		// over the first item, released: tracking on, the menu opened the
+		// submenus under it one after the other while the server was away,
+		// was never closed again when it was back, and could have invoked
+		// the first item. Such a menu is closed instead, choosing nothing.
 	if (LockLooper()) {
-		GetMouse(&location, &buttons);
+		if (BView::Private(this).GetMouse(&location, &buttons) != B_OK) {
+			serverGone = true;
+			fState = MENU_STATE_CLOSED;
+		}
 		UnlockLooper();
 	}
 
@@ -2187,7 +2198,13 @@ BMenu::_Track(int* action, long start)
 				snooze(snoozeAmount);
 				if (!LockLooper())
 					break;
-				GetMouse(&newLocation, &newButtons, true);
+				if (BView::Private(this).GetMouse(&newLocation, &newButtons,
+						true) != B_OK) {
+					newLocation = location;
+					newButtons = buttons;
+					serverGone = true;
+					fState = MENU_STATE_CLOSED;
+				}
 				UnlockLooper();
 			} while (newLocation == location && newButtons == buttons
 				&& !(item != NULL && item->Submenu() != NULL
@@ -2216,6 +2233,8 @@ BMenu::_Track(int* action, long start)
 		// needed to cover (rare) mouse/ESC combination
 		item = NULL;
 	}
+	if (serverGone)
+		item = NULL;
 
 	if (fSelected != NULL && LockLooper()) {
 		_SelectItem(NULL);

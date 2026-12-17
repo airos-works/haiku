@@ -51,6 +51,7 @@
 
 #include <AppMisc.h>
 #include <AppServerLink.h>
+#include <BitmapPrivate.h>
 #include <binary_compatibility/Interface.h>
 #include <binary_compatibility/Support.h>
 #include <MessagePrivate.h>
@@ -139,6 +140,7 @@ ViewState::ViewState()
 	// we avoid having to keep track of it via
 	// this flag
 	clipping_region_used = false;
+	push_depth = 0;
 
 	high_color = (rgb_color){ 0, 0, 0, 255 };
 	low_color = (rgb_color){ 255, 255, 255, 255 };
@@ -183,6 +185,57 @@ ViewState::ViewState()
 	valid_flags = ~B_VIEW_CLIP_REGION_BIT;
 
 	archiving_flags = B_VIEW_FRAME_BIT | B_VIEW_RESIZE_BIT;
+
+	view_bitmap_token = -1;
+	view_bitmap_follow_flags = 0;
+	view_bitmap_options = 0;
+	view_bitmap_placements = NULL;
+	view_bitmap_placement_count = 0;
+}
+
+
+ViewState::~ViewState()
+{
+	delete[] view_bitmap_placements;
+}
+
+
+void
+ViewState::SetViewBitmap(int32 token, BRect source, BRect destination,
+	uint32 followFlags, uint32 options)
+{
+	delete[] view_bitmap_placements;
+	view_bitmap_placements = NULL;
+	view_bitmap_placement_count = 0;
+
+	view_bitmap_token = token;
+	view_bitmap_source = source;
+	view_bitmap_destination = destination;
+	view_bitmap_follow_flags = followFlags;
+	view_bitmap_options = options;
+}
+
+
+bool
+ViewState::SetViewBitmapPlacements(int32 token, BRect source,
+	const BRect* destinations, const BRect* clips, int32 count,
+	uint32 options)
+{
+	BRect* placements = new(std::nothrow) BRect[count * 2];
+	if (placements == NULL) {
+		// it cannot be set again then
+		SetViewBitmap(-1, BRect(), BRect(), 0, 0);
+		return false;
+	}
+	for (int32 i = 0; i < count; i++) {
+		placements[i * 2] = destinations[i];
+		placements[i * 2 + 1] = clips[i];
+	}
+
+	SetViewBitmap(token, source, BRect(), 0, options);
+	view_bitmap_placements = placements;
+	view_bitmap_placement_count = count;
+	return true;
 }
 
 
@@ -267,6 +320,9 @@ ViewState::UpdateServerState(BPrivate::PortLink &link)
 	// is kept on server, so we must invalidate B_VIEW_CLIP_REGION_BIT flag
 
 	valid_flags = ~B_VIEW_CLIP_REGION_BIT;
+
+	// the view is new to the app_server: it has no pushed states
+	push_depth = 0;
 }
 
 
@@ -323,11 +379,20 @@ ViewState::UpdateFrom(BPrivate::PortLink &link)
 	// read the user clipping
 	// (that's NOT the current View visible clipping but the additional
 	// user specified clipping!)
-	link.Read<bool>(&clipping_region_used);
-	if (clipping_region_used)
-		link.ReadRegion(&clipping_region);
-	else
-		clipping_region.MakeEmpty();
+	bool clippingUsed;
+	BRegion clipping;
+	link.Read<bool>(&clippingUsed);
+	if (clippingUsed)
+		link.ReadRegion(&clipping);
+
+	// Only the base state's is kept: in a pushed state, it is the clipping
+	// of what is being drawn there, and would restrict all drawing of the
+	// view once it is sent as its state (to an app_server that was
+	// restarted, a desktop restored this way showed just one icon label).
+	if (push_depth == 0) {
+		clipping_region_used = clippingUsed;
+		clipping_region = clipping;
+	}
 
 	valid_flags = ~(B_VIEW_CLIP_REGION_BIT | B_VIEW_PARENT_COMPOSITE_BIT)
 		| (valid_flags & B_VIEW_PARENT_COMPOSITE_BIT);
@@ -1550,8 +1615,15 @@ BView::DragMessage(BMessage* message, BBitmap* image,
 void
 BView::GetMouse(BPoint* _location, uint32* _buttons, bool checkMessageQueue)
 {
+	_GetMouse(_location, _buttons, checkMessageQueue);
+}
+
+
+status_t
+BView::_GetMouse(BPoint* _location, uint32* _buttons, bool checkMessageQueue)
+{
 	if (_location == NULL && _buttons == NULL)
-		return;
+		return B_BAD_VALUE;
 
 	_CheckOwnerLockAndSwitchCurrent();
 
@@ -1614,7 +1686,7 @@ BView::GetMouse(BPoint* _location, uint32* _buttons, bool checkMessageQueue)
 					if (deleteMessage)
 						delete message;
 
-					return;
+					return B_OK;
 			}
 		}
 		queue->Unlock();
@@ -1626,8 +1698,10 @@ BView::GetMouse(BPoint* _location, uint32* _buttons, bool checkMessageQueue)
 	fOwner->fLink->StartMessage(AS_GET_MOUSE);
 
 	int32 code;
-	if (fOwner->fLink->FlushWithReply(code) == B_OK
-		&& code == B_OK) {
+	status_t status = fOwner->fLink->FlushWithReply(code);
+	if (status == B_OK && code != B_OK)
+		status = code < B_OK ? code : B_ERROR;
+	if (status == B_OK) {
 		BPoint location;
 		uint32 buttons;
 		fOwner->fLink->Read<BPoint>(&location);
@@ -1655,6 +1729,8 @@ BView::GetMouse(BPoint* _location, uint32* _buttons, bool checkMessageQueue)
 		if (_buttons != NULL)
 			*_buttons = 0;
 	}
+
+	return status;
 }
 
 
@@ -1829,6 +1905,7 @@ BView::PushState()
 	_CheckOwnerLockAndSwitchCurrent();
 
 	fOwner->fLink->StartMessage(AS_VIEW_PUSH_STATE);
+	fState->push_depth++;
 
 	fState->valid_flags &= ~B_VIEW_PARENT_COMPOSITE_BIT;
 
@@ -1848,6 +1925,8 @@ BView::PopState()
 
 	fOwner->fLink->StartMessage(AS_VIEW_POP_STATE);
 	_FlushIfNotInTransaction();
+	if (fState->push_depth > 0)
+		fState->push_depth--;
 
 	// invalidate all flags (except those that are not part of pop/push)
 	fState->valid_flags = B_VIEW_VIEW_COLOR_BIT;
@@ -3021,6 +3100,13 @@ BView::ConstrainClippingRegion(BRegion* region)
 
 		_FlushIfNotInTransaction();
 
+		if (fState->push_depth == 0) {
+			fState->clipping_region_used = region != NULL;
+			if (region != NULL)
+				fState->clipping_region = *region;
+			else
+				fState->clipping_region.MakeEmpty();
+		}
 		fState->valid_flags &= ~B_VIEW_CLIP_REGION_BIT;
 		fState->archiving_flags |= B_VIEW_CLIP_REGION_BIT;
 	}
@@ -5074,6 +5160,7 @@ BView::_RemoveSelf()
 		// the top level view is deleted by the app_server automatically
 		owner->fLink->StartMessage(AS_VIEW_DELETE);
 		owner->fLink->Attach<int32>(_get_object_token_(this));
+		Private(this).ForgetViewBitmaps();
 	}
 
 	parent->InvalidateLayout();
@@ -6800,6 +6887,15 @@ BView::_UpdateStateForRemove()
 		return;
 
 	fState->UpdateFrom(*fOwner->fLink);
+
+	// The removed view answers from this state alone. When the app_server
+	// did not tell it (it is gone or restarting), what the view has is kept:
+	// left invalid, a getter of the removed view asked a window it no longer
+	// has, a debugger call (Tracker's context menu, closed while the server
+	// was restarting, crashed it as it was opened again).
+	fState->valid_flags = ~(B_VIEW_CLIP_REGION_BIT
+			| B_VIEW_PARENT_COMPOSITE_BIT)
+		| (fState->valid_flags & B_VIEW_PARENT_COMPOSITE_BIT);
 //	if (!fState->IsValid(B_VIEW_FRAME_BIT)) {
 //		fOwner->fLink->StartMessage(AS_VIEW_GET_COORD);
 //
@@ -6874,22 +6970,8 @@ status_t
 BView::_SetViewBitmap(const BBitmap* bitmap, BRect srcRect, BRect dstRect,
 	uint32 followFlags, uint32 options)
 {
-	if (!_CheckOwnerLockAndSwitchCurrent())
-		return B_ERROR;
-
-	int32 serverToken = bitmap ? bitmap->_ServerToken() : -1;
-
-	fOwner->fLink->StartMessage(AS_VIEW_SET_VIEW_BITMAP);
-	fOwner->fLink->Attach<int32>(serverToken);
-	fOwner->fLink->Attach<BRect>(srcRect);
-	fOwner->fLink->Attach<BRect>(dstRect);
-	fOwner->fLink->Attach<int32>(followFlags);
-	fOwner->fLink->Attach<int32>(options);
-
-	status_t status = B_ERROR;
-	fOwner->fLink->FlushWithReply(status);
-
-	return status;
+	return Private(this).SendViewBitmap(bitmap ? bitmap->_ServerToken() : -1,
+		srcRect, dstRect, followFlags, options);
 }
 
 
@@ -7328,13 +7410,52 @@ BView::Private::SetViewBitmapPlacements(const BBitmap* bitmap, BRect source,
 	const BRect* destinations, const BRect* clips, int32 count,
 	uint32 options)
 {
-	if (bitmap == NULL || count < 1 || count > 64)
+	if (bitmap == NULL)
+		return B_BAD_VALUE;
+
+	return SendViewBitmapPlacements(bitmap->_ServerToken(), source,
+		destinations, clips, count, options);
+}
+
+
+status_t
+BView::Private::SendViewBitmap(int32 token, BRect source, BRect destination,
+	uint32 followFlags, uint32 options)
+{
+	if (!fView->_CheckOwnerLockAndSwitchCurrent())
+		return B_ERROR;
+
+	fView->fOwner->fLink->StartMessage(AS_VIEW_SET_VIEW_BITMAP);
+	fView->fOwner->fLink->Attach<int32>(token);
+	fView->fOwner->fLink->Attach<BRect>(source);
+	fView->fOwner->fLink->Attach<BRect>(destination);
+	fView->fOwner->fLink->Attach<int32>(followFlags);
+	fView->fOwner->fLink->Attach<int32>(options);
+
+	status_t status = B_ERROR;
+	fView->fOwner->fLink->FlushWithReply(status);
+
+	if (status == B_OK) {
+		fView->fState->SetViewBitmap(token, source, destination, followFlags,
+			options);
+	}
+
+	return status;
+}
+
+
+status_t
+BView::Private::SendViewBitmapPlacements(int32 token, BRect source,
+	const BRect* destinations, const BRect* clips, int32 count,
+	uint32 options)
+{
+	if (count < 1 || count > 64)
 		return B_BAD_VALUE;
 	if (!fView->_CheckOwnerLockAndSwitchCurrent())
 		return B_ERROR;
 
 	fView->fOwner->fLink->StartMessage(AS_VIEW_SET_VIEW_BITMAP_PLACEMENTS);
-	fView->fOwner->fLink->Attach<int32>(bitmap->_ServerToken());
+	fView->fOwner->fLink->Attach<int32>(token);
 	fView->fOwner->fLink->Attach<BRect>(source);
 	fView->fOwner->fLink->Attach<int32>(options);
 	fView->fOwner->fLink->Attach<int32>(count);
@@ -7346,7 +7467,64 @@ BView::Private::SetViewBitmapPlacements(const BBitmap* bitmap, BRect source,
 	status_t status = B_ERROR;
 	fView->fOwner->fLink->FlushWithReply(status);
 
+	if (status == B_OK) {
+		fView->fState->SetViewBitmapPlacements(token, source, destinations,
+			clips, count, options);
+	}
+
 	return status;
+}
+
+
+void
+BView::Private::ReconnectViewBitmaps()
+{
+	BPrivate::ViewState* state = fView->fState;
+	if (state->view_bitmap_token >= 0) {
+		// The restarted app_server knows the bitmap by its new token. If
+		// there is none, the bitmap was deleted, and its pixels died with
+		// the old server.
+		int32 token = BBitmap::Private::ReconnectedToken(
+			state->view_bitmap_token);
+		if (token < 0)
+			state->SetViewBitmap(-1, BRect(), BRect(), 0, 0);
+		else if (state->view_bitmap_placements != NULL) {
+			int32 count = state->view_bitmap_placement_count;
+			BRect* destinations = new(std::nothrow) BRect[count];
+			BRect* clips = new(std::nothrow) BRect[count];
+			if (destinations != NULL && clips != NULL) {
+				for (int32 i = 0; i < count; i++) {
+					destinations[i] = state->view_bitmap_placements[i * 2];
+					clips[i] = state->view_bitmap_placements[i * 2 + 1];
+				}
+				SendViewBitmapPlacements(token, state->view_bitmap_source,
+					destinations, clips, count, state->view_bitmap_options);
+			}
+			delete[] destinations;
+			delete[] clips;
+		} else {
+			SendViewBitmap(token, state->view_bitmap_source,
+				state->view_bitmap_destination,
+				state->view_bitmap_follow_flags, state->view_bitmap_options);
+		}
+	}
+
+	for (BView* child = fView->fFirstChild; child != NULL;
+			child = child->fNextSibling) {
+		BView::Private(child).ReconnectViewBitmaps();
+	}
+}
+
+
+void
+BView::Private::ForgetViewBitmaps()
+{
+	fView->fState->SetViewBitmap(-1, BRect(), BRect(), 0, 0);
+
+	for (BView* child = fView->fFirstChild; child != NULL;
+			child = child->fNextSibling) {
+		BView::Private(child).ForgetViewBitmaps();
+	}
 }
 
 

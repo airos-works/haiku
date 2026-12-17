@@ -1114,6 +1114,12 @@ TBarApp::_CacheTeamIcon(BarTeamInfo* barInfo, int32 size)
 	int32 composed = be_control_look->ComposeIconSize(size).IntegerWidth() + 1;
 	BRect iconRect = BRect(0, 0, composed - 1, composed - 1);
 	BBitmap* icon = new BBitmap(iconRect, B_RGBA32);
+	if (icon->InitCheck() != B_OK) {
+		// (as while the app_server restarts) no icon, asked for again later
+		status_t status = icon->InitCheck();
+		delete icon;
+		return status;
+	}
 
 	// icon wasn't in cache, get it from be_roster and cache it
 	app_info appInfo;
