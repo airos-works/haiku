@@ -1340,7 +1340,11 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 					link.Attach<int32>(area);
 					link.Attach<size_t>(areaOffset);
 
-					if (link.FlushWithReply(error) == B_OK && error == B_OK) {
+					// (the reply's code is not set when there is no reply)
+					status_t linkError = link.FlushWithReply(error);
+					if (linkError != B_OK)
+						error = linkError;
+					if (error == B_OK) {
 						link.Read<int32>(&fServerToken);
 						link.Read<area_id>(&fServerArea);
 
@@ -1374,7 +1378,13 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 				link.Attach<int32>(bytesPerRow);
 				link.Attach<int32>(screenID.id);
 
-				if (link.FlushWithReply(error) == B_OK && error == B_OK) {
+				// The reply's code is not set when there is no reply, as
+				// while the app_server restarts: the bitmap took itself
+				// for valid then, without any memory.
+				status_t linkError = link.FlushWithReply(error);
+				if (linkError != B_OK)
+					error = linkError;
+				if (error == B_OK) {
 					// server side success
 					// Get token
 					link.Read<int32>(&fServerToken);
@@ -1414,6 +1424,9 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 
 			if (error < B_OK) {
 				fBasePointer = NULL;
+				fSize = 0;
+					// no length without memory: callers fill BitsLength()
+					// bytes of Bits() (Deskbar's team icons did)
 				fServerToken = -1;
 				fArea = -1;
 				fServerArea = -1;
