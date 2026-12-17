@@ -841,14 +841,16 @@ BWindow::MessageReceived(BMessage* message)
 			_KeyboardNavigation();
 
 		if (message->what == kMsgAppServerStarted) {
-			fLink->SetSenderPort(
-				BApplication::Private::ServerLink()->SenderPort());
-
 			BPrivate::AppServerLink lockLink;
 				// we're talking to the server application using our own
 				// communication channel (fLink) - we better make sure no one
 				// interferes by locking that channel (which AppServerLink does
 				// implicitly)
+
+			fLink->SetSenderPort(
+				BApplication::Private::ServerLink()->SenderPort());
+			fLink->SetTargetTeam(
+				BApplication::Private::ServerLink()->TargetTeam());
 
 			fLink->StartMessage(AS_CREATE_WINDOW);
 
@@ -3061,6 +3063,15 @@ BWindow::_InitData(BRect frame, const char* title, window_look look,
 			// communication channel (fLink) - we better make sure no one
 			// interferes by locking that channel (which AppServerLink does
 			// implicetly)
+
+		// Under that lock, too: it is switched over to a restarted server
+		// under it. The server's team is for the areas passed with large
+		// messages, and tells that the server is gone (the owner of the
+		// port the window is asked for at does not: that port is ours).
+		fLink->SetSenderPort(
+			BApplication::Private::ServerLink()->SenderPort());
+		fLink->SetTargetTeam(
+			BApplication::Private::ServerLink()->TargetTeam());
 
 		if (bitmapToken < 0) {
 			fLink->StartMessage(AS_CREATE_WINDOW);

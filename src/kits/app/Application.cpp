@@ -1407,10 +1407,18 @@ BApplication::_InitGUIContext()
 status_t
 BApplication::_ConnectToServer()
 {
+	// The server's team is not known until it answers; on reconnecting it
+	// is the dead server's, which would not let the answer be waited for.
+	// It stays when connecting fails, for the next start to be tried.
+	const team_id previousServer = fServerLink->TargetTeam();
+	fServerLink->SetTargetTeam(-1);
+
 	status_t status
 		= create_desktop_connection(fServerLink, "a<app_server", 100);
-	if (status != B_OK)
+	if (status != B_OK) {
+		fServerLink->SetTargetTeam(previousServer);
 		return status;
+	}
 
 	// AS_CREATE_APP:
 	//
@@ -1442,6 +1450,7 @@ BApplication::_ConnectToServer()
 		fServerLink->Read<team_id>(&serverTeam);
 	} else {
 		fServerLink->SetSenderPort(-1);
+		fServerLink->SetTargetTeam(previousServer);
 		debugger("BApplication: couldn't obtain new app_server comm port");
 		return B_ERROR;
 	}
@@ -1486,8 +1495,14 @@ BApplication::_ReconnectToServer()
 		// and deleting them takes it before their list locks.
 		BPrivate::AppServerLink lock;
 
-		// the sender port belongs to the app_server
+		// The receiver port is ours. The dead server handed us the sender
+		// port, the one it read our requests from, to go away with us.
 		delete_port(fServerLink->ReceiverPort());
+		port_info info;
+		if (get_port_info(fServerLink->SenderPort(), &info) == B_OK
+			&& info.team == Team()) {
+			delete_port(fServerLink->SenderPort());
+		}
 
 		if (_ConnectToServer() != B_OK)
 			debugger("Can't reconnect to app server!");

@@ -1579,6 +1579,7 @@ BBitmap::_ReconnectOffscreenWindow()
 	BPrivate::AppServerLink lockLink;
 	BPrivate::PortLink* link = fWindow->fLink;
 	link->SetSenderPort(BApplication::Private::ServerLink()->SenderPort());
+	link->SetTargetTeam(BApplication::Private::ServerLink()->TargetTeam());
 
 	link->StartMessage(AS_CREATE_OFFSCREEN_WINDOW);
 	link->Attach<int32>(fServerToken);
