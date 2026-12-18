@@ -127,8 +127,12 @@ public:
 
 	~MediaRosterUndertaker()
 	{
-		MutexLocker _(sInitLocker);
-		if (BMediaRoster::CurrentRoster() != NULL) {
+		BMediaRoster* roster;
+		{
+			MutexLocker _(sInitLocker);
+			roster = BMediaRoster::CurrentRoster();
+			if (roster == NULL)
+				return;
 
 			// Detect any forgotten node
 			if (sRegisteredNodes.CountItems() > 0) {
@@ -141,22 +145,25 @@ public:
 					}
 				}
 			}
-
-			if (be_app != NULL)
-				be_app->UnregisterLooper(BMediaRoster::CurrentRoster());
-
-			status_t err = B_ERROR;
-			thread_id roster = BMediaRoster::CurrentRoster()->Thread();
-
-			BMediaRoster::CurrentRoster()->PostMessage(B_QUIT_REQUESTED);
-
-			wait_for_thread(roster, &err);
-			if (err != B_OK)
-				ERROR("BMediaRoster: wait_for_thread returned error");
-
-			// Only now delete the port pool
-			delete gPortPool;
 		}
+
+		// Do not hold sInitLocker while the roster quits: its destructor
+		// releases the time sources still loaded, and that asks for the
+		// roster (BMediaRoster::Roster()), which needs the lock.
+		if (be_app != NULL)
+			be_app->UnregisterLooper(roster);
+
+		status_t err = B_ERROR;
+		thread_id rosterThread = roster->Thread();
+
+		roster->PostMessage(B_QUIT_REQUESTED);
+
+		wait_for_thread(rosterThread, &err);
+		if (err != B_OK)
+			ERROR("BMediaRoster: wait_for_thread returned error");
+
+		// Only now delete the port pool
+		delete gPortPool;
 	}
 };
 
@@ -235,7 +242,11 @@ BMediaRosterEx::~BMediaRosterEx()
 	QueryServer(SERVER_UNREGISTER_APP, &request, sizeof(request), &reply,
 		sizeof(reply));
 
-	BPrivate::SharedBufferList::Invalidate();
+	// The shared buffer list is not unmapped here: a node of this team
+	// that is still connected (a program that quits while it records, for
+	// one) may still receive and recycle buffers until the team ends. It is
+	// unmapped when the last buffer and buffer group that use it are gone
+	// (SharedBufferList::Put()), or with the team.
 }
 
 

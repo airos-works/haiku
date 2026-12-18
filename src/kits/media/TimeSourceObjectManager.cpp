@@ -41,18 +41,32 @@ TimeSourceObjectManager::~TimeSourceObjectManager()
 {
 	CALLED();
 
-	// force unloading all currently loaded time sources
-	NodeMap::iterator iterator = fMap.begin();
-	for (; iterator != fMap.end(); iterator++) {
-		BTimeSource* timeSource = iterator->second;
+	// Force unloading all currently loaded time sources. Releasing the last
+	// reference deletes the object, and its delete hook takes it out of
+	// fMap (ObjectDeleted()): an iterator of fMap would then point to freed
+	// memory, so look at the first entry again after each one.
+	while (true) {
+		BTimeSource* timeSource;
+		media_node_id id;
+		{
+			BAutolock _(this);
+			if (fMap.empty())
+				break;
+			id = fMap.begin()->first;
+			timeSource = fMap.begin()->second;
+		}
 
-		PRINT(1, "Forcing release of TimeSource id %ld...\n", timeSource->ID());
+		PRINT(1, "Forcing release of TimeSource id %ld...\n", id);
 		int32 debugCount = 0;
 		while (timeSource->Release() != NULL)
 			debugCount++;
 
 		PRINT(1, "Forcing release of TimeSource done, released %d times\n",
 			debugCount);
+
+		// It is gone from the map now; make sure of it, so that this ends.
+		BAutolock _(this);
+		fMap.erase(id);
 	}
 }
 

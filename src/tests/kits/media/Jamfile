@@ -21,6 +21,11 @@ SimpleTest media_dead_team_test :
 	media_dead_team_test.cpp
 	: media be ;
 
+# a program that records and quits ends cleanly, whatever it still holds
+SimpleTest media_quit_test :
+	media_quit_test.cpp
+	: media be ;
+
 SimpleTest VideoDecoder :
 	VideoDecoder.cpp
 	: media be ;
