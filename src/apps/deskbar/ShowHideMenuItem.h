@@ -52,6 +52,10 @@ public:
 							const BList* teamList,
 							BRect zoomRect = BRect(0, 0, 0, 0),
 							bool doZoom = false);
+							// The team of teamList that opens a window on
+							// B_NEW_WINDOW_REQUESTED (B_SUPPORTS_NEW_WINDOW),
+							// or -1.
+	static team_id		NewWindowTeam(const BList* teamList);
 protected:
 	virtual void		GetContentSize(float* width, float* height);
 	virtual void		DrawContent();

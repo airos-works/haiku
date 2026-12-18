@@ -96,6 +96,21 @@
 
 
 /*!
+	\def B_SUPPORTS_NEW_WINDOW
+	\brief The application opens a new window when it receives a
+	       \c B_NEW_WINDOW_REQUESTED message.
+
+	Deskbar then offers "New window" in the application's menu, with or
+	without windows open, and sends \c B_NEW_WINDOW_REQUESTED to the
+	application (to its first team, for a multiple launch application). Use
+	it for an application that keeps running after its last window has
+	closed, so that it can still be given a window from Deskbar.
+
+	\since air/OS
+*/
+
+
+/*!
 	\def _B_APP_INFO_RESERVED1_
 	\brief Reserved for future use, do not use.
 */

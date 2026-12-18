@@ -53,6 +53,8 @@ struct app_info {
 #define B_LAUNCH_MASK			(0x3)
 #define B_BACKGROUND_APP		(0x4)
 #define B_ARGV_ONLY				(0x8)
+	// Opens a window on B_NEW_WINDOW_REQUESTED; Deskbar offers "New window"
+#define B_SUPPORTS_NEW_WINDOW	(0x10)
 #define _B_APP_INFO_RESERVED1_	(0x10000000)
 
 // watching request flags

@@ -197,6 +197,13 @@ TermApp::MessageReceived(BMessage* message)
 			fTermWindow->Activate();
 			break;
 
+		case B_NEW_WINDOW_REQUESTED:
+			// Deskbar's "New window": as File > New window (a new Terminal
+			// in the active tab's folder).
+			if (fTermWindow != NULL)
+				fTermWindow->PostMessage(MENU_NEW_TERM);
+			break;
+
 		case MSG_NOTIFICATION_ACTIVATED:
 			if (fTermWindow != NULL)
 				fTermWindow->PostMessage(message);

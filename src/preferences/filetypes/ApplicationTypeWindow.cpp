@@ -854,6 +854,10 @@ ApplicationTypeWindow::_Flags(uint32& flags) const
 {
 	flags = 0;
 	if (fFlagsCheckBox->Value() != B_CONTROL_OFF) {
+		// Flags this window has no control for (B_SUPPORTS_NEW_WINDOW) stay.
+		flags = fOriginalInfo.flags
+			& ~(B_LAUNCH_MASK | B_ARGV_ONLY | B_BACKGROUND_APP);
+
 		if (fSingleLaunchButton->Value() != B_CONTROL_OFF)
 			flags |= B_SINGLE_LAUNCH;
 		else if (fMultipleLaunchButton->Value() != B_CONTROL_OFF)

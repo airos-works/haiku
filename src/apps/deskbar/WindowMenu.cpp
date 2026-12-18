@@ -176,6 +176,10 @@ TWindowMenu::AttachedToWindow()
 
 	int32 itemCount = CountItems() + parentMenuItems;
 	bool isTracker = fApplicationSignature.ICompare(kTrackerSignature) == 0;
+	// An application that stays running without windows (Summit) can still
+	// open one from here, if it says it can (B_SUPPORTS_NEW_WINDOW).
+	bool newWindow = !dragging
+		&& TShowHideMenuItem::NewWindowTeam(fTeam) >= 0;
 	if (itemCount < 1) {
 		TWindowMenuItem* noWindowsItem
 			= new TWindowMenuItem(B_TRANSLATE("No windows"), -1, false, false);
@@ -187,6 +191,12 @@ TWindowMenu::AttachedToWindow()
 			// the places the desktop shows, to open a window for
 			AddSeparatorItem();
 			TLocationMenuItem::AddLocations(this);
+		}
+
+		if (newWindow) {
+			AddSeparatorItem();
+			AddItem(new TShowHideMenuItem(B_TRANSLATE("New window"), fTeam,
+				B_NEW_WINDOW_REQUESTED));
 		}
 
 		// Add a 'Quit application' item if no windows are open
@@ -220,6 +230,12 @@ TWindowMenu::AttachedToWindow()
 			if (isTracker) {
 				// the places the desktop shows, to open a window for
 				TLocationMenuItem::AddLocations(this);
+				AddSeparatorItem();
+			}
+
+			if (newWindow) {
+				AddItem(new TShowHideMenuItem(B_TRANSLATE("New window"), fTeam,
+					B_NEW_WINDOW_REQUESTED));
 				AddSeparatorItem();
 			}
 

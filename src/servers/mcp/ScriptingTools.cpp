@@ -855,6 +855,7 @@ AppList(const JsonValue& args)
 		JsonValue flags = JsonValue::Array();
 		if ((info.flags & B_BACKGROUND_APP) != 0) flags.Push("background");
 		if ((info.flags & B_ARGV_ONLY) != 0) flags.Push("argv only");
+		if ((info.flags & B_SUPPORTS_NEW_WINDOW) != 0) flags.Push("new window");
 		switch (info.flags & B_LAUNCH_MASK) {
 			case B_SINGLE_LAUNCH: flags.Push("single launch"); break;
 			case B_MULTIPLE_LAUNCH: flags.Push("multiple launch"); break;

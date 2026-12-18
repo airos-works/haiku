@@ -115,6 +115,16 @@ TShowHideMenuItem::TeamShowHideCommon(int32 action, const BList* teamList,
 	if (teamList == NULL)
 		return B_BAD_VALUE;
 
+	if (action == B_NEW_WINDOW_REQUESTED) {
+		// One window, from one of the teams (a multiple launch application
+		// is one item in Deskbar).
+		team_id team = NewWindowTeam(teamList);
+		if (team < 0)
+			return B_BAD_TEAM_ID;
+		return BMessenger((char*)NULL, team).SendMessage(
+			B_NEW_WINDOW_REQUESTED);
+	}
+
 	for (int32 i = teamList->CountItems() - 1; i >= 0; i--) {
 		team_id team = (addr_t)teamList->ItemAt(i);
 
@@ -144,4 +154,23 @@ TShowHideMenuItem::TeamShowHideCommon(int32 action, const BList* teamList,
 	}
 
 	return B_OK;
+}
+
+
+/*static*/ team_id
+TShowHideMenuItem::NewWindowTeam(const BList* teamList)
+{
+	if (teamList == NULL)
+		return -1;
+
+	for (int32 i = 0; i < teamList->CountItems(); i++) {
+		team_id team = (addr_t)teamList->ItemAt(i);
+		app_info info;
+		if (be_roster->GetRunningAppInfo(team, &info) == B_OK
+			&& (info.flags & B_SUPPORTS_NEW_WINDOW) != 0) {
+			return team;
+		}
+	}
+
+	return -1;
 }

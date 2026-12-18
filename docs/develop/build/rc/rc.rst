@@ -397,6 +397,7 @@ The application flags determine how your application is launched. You must 'OR' 
 - ``B_EXCLUSIVE_LAUNCH``
 - ``B_BACKGROUND_APP``
 - ``B_ARGV_ONLY``
+- ``B_SUPPORTS_NEW_WINDOW`` (air/OS: Deskbar offers "New window")
 
 For example:
 

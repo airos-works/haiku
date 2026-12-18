@@ -160,6 +160,7 @@ StyledEditApp::MessageReceived(BMessage* message)
 			fOpenPanel->Show();
 			break;
 		case B_SILENT_RELAUNCH:
+		case B_NEW_WINDOW_REQUESTED:
 			OpenDocument();
 			break;
 		case OPEN_AS_ENCODING:
