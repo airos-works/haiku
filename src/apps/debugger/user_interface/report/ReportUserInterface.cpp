@@ -35,11 +35,7 @@ ReportUserInterface::ReportUserInterface(thread_id targetThread,
 
 ReportUserInterface::~ReportUserInterface()
 {
-	if (fShowSemaphore >= 0)
-		delete_sem(fShowSemaphore);
-
-	if (fTeam != NULL)
-		fTeam->RemoveListener(this);
+	_StopListening();
 }
 
 
@@ -82,6 +78,33 @@ void
 ReportUserInterface::Terminate()
 {
 	fTerminating = true;
+
+	// The team debugger deletes the team right after this, while the last
+	// reference to this interface may only go later (the main thread holds
+	// one until it returns from ReportDebugger::Run()): stop listening to
+	// the team now. Deleting the semaphores also wakes Run() if it still
+	// waits, so that it returns without touching the team.
+	_StopListening();
+}
+
+
+void
+ReportUserInterface::_StopListening()
+{
+	if (fShowSemaphore >= 0) {
+		delete_sem(fShowSemaphore);
+		fShowSemaphore = -1;
+	}
+
+	if (fReportSemaphore >= 0) {
+		delete_sem(fReportSemaphore);
+		fReportSemaphore = -1;
+	}
+
+	if (fTeam != NULL) {
+		fTeam->RemoveListener(this);
+		fTeam = NULL;
+	}
 }
 
 
@@ -153,7 +176,7 @@ ReportUserInterface::Run()
 		error = acquire_sem(fShowSemaphore);
 	} while (error == B_INTERRUPTED);
 
-	if (error != B_OK)
+	if (error != B_OK || fTerminating)
 		return;
 
 	bool waitNeeded = false;
@@ -173,7 +196,7 @@ ReportUserInterface::Run()
 			error = acquire_sem(fShowSemaphore);
 		} while (error == B_INTERRUPTED);
 
-		if (error != B_OK)
+		if (error != B_OK || fTerminating)
 			return;
 	}
 
@@ -203,6 +226,9 @@ ReportUserInterface::Run()
 		do {
 			error = acquire_sem(fReportSemaphore);
 		} while (error == B_INTERRUPTED);
+
+		if (fTerminating)
+			return;
 	}
 
 	fListener->UserInterfaceQuitRequested(

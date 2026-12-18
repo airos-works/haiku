@@ -54,6 +54,9 @@ public:
 									const Team::DebugReportEvent& event);
 
 private:
+			void				_StopListening();
+
+private:
 			::Team*				fTeam;
 			UserInterfaceListener* fListener;
 			thread_id			fTargetThread;
