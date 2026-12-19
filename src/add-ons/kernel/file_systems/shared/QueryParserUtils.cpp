@@ -59,9 +59,17 @@ int
 compareKeys(uint32 type, const void* key1, size_t length1, const void* key2,
 	size_t length2)
 {
+	// For the fixed-size types, keys longer than the type are compared by
+	// their leading value, as they always have been: BFS index trees may
+	// legitimately hold such keys (see BPlusTree::_IsValidKeyLength()), and
+	// trees written with that ordering must stay searchable. Only a key
+	// shorter than the type falls back to the byte comparison below, as it
+	// cannot be read as a whole value of the type.
 	switch (type) {
 		case B_INT32_TYPE:
 		{
+			if (length1 < sizeof(int32) || length2 < sizeof(int32))
+				break;
 			int32 key1_val, key2_val;
 			memcpy(&key1_val, key1, sizeof(key1_val));
 			memcpy(&key2_val, key2, sizeof(key2_val));
@@ -69,6 +77,8 @@ compareKeys(uint32 type, const void* key1, size_t length1, const void* key2,
 		}
 		case B_UINT32_TYPE:
 		{
+			if (length1 < sizeof(uint32) || length2 < sizeof(uint32))
+				break;
 			uint32 key1_val, key2_val;
 			memcpy(&key1_val, key1, sizeof(key1_val));
 			memcpy(&key2_val, key2, sizeof(key2_val));
@@ -76,6 +86,8 @@ compareKeys(uint32 type, const void* key1, size_t length1, const void* key2,
 		}
 		case B_INT64_TYPE:
 		{
+			if (length1 < sizeof(int64) || length2 < sizeof(int64))
+				break;
 			int64 key1_val, key2_val;
 			memcpy(&key1_val, key1, sizeof(key1_val));
 			memcpy(&key2_val, key2, sizeof(key2_val));
@@ -83,6 +95,8 @@ compareKeys(uint32 type, const void* key1, size_t length1, const void* key2,
 		}
 		case B_UINT64_TYPE:
 		{
+			if (length1 < sizeof(uint64) || length2 < sizeof(uint64))
+				break;
 			uint64 key1_val, key2_val;
 			memcpy(&key1_val, key1, sizeof(key1_val));
 			memcpy(&key2_val, key2, sizeof(key2_val));
@@ -90,6 +104,8 @@ compareKeys(uint32 type, const void* key1, size_t length1, const void* key2,
 		}
 		case B_FLOAT_TYPE:
 		{
+			if (length1 < sizeof(float) || length2 < sizeof(float))
+				break;
 			float key1_val, key2_val;
 			memcpy(&key1_val, key1, sizeof(key1_val));
 			memcpy(&key2_val, key2, sizeof(key2_val));
@@ -97,6 +113,8 @@ compareKeys(uint32 type, const void* key1, size_t length1, const void* key2,
 		}
 		case B_DOUBLE_TYPE:
 		{
+			if (length1 < sizeof(double) || length2 < sizeof(double))
+				break;
 			double key1_val, key2_val;
 			memcpy(&key1_val, key1, sizeof(key1_val));
 			memcpy(&key2_val, key2, sizeof(key2_val));
@@ -114,7 +132,16 @@ compareKeys(uint32 type, const void* key1, size_t length1, const void* key2,
 			return result;
 		}
 	}
-	return -1;
+
+	// A key shorter than its fixed-size type can't be read as a value of
+	// it: compare the bytes instead.
+	int result = memcmp(key1, key2, std::min(length1, length2));
+	if (result != 0)
+		return result;
+
+	if (length1 == length2)
+		return 0;
+	return length1 < length2 ? -1 : 1;
 }
 
 
