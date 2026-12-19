@@ -1077,12 +1077,22 @@ arp_init_protocol(net_interface* interface, net_domain* domain,
 
 	status = sStackModule->register_domain_device_handler(
 		interface->device, B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_IP), domain);
-	if (status != B_OK)
+	if (status != B_OK) {
+		// register_device_handler() refuses a type that is registered
+		// already: a handler left behind would fail every later attempt
+		sStackModule->unregister_device_handler(interface->device,
+			B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_ARP));
 		return status;
+	}
 
 	arp_protocol* protocol = new(std::nothrow) arp_protocol;
-	if (protocol == NULL)
+	if (protocol == NULL) {
+		sStackModule->unregister_device_handler(interface->device,
+			B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_IP));
+		sStackModule->unregister_device_handler(interface->device,
+			B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_ARP));
 		return B_NO_MEMORY;
+	}
 
 	memset(&protocol->hardware_address, 0, sizeof(sockaddr_dl));
 	protocol->local_address = 0;
