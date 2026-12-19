@@ -140,7 +140,10 @@ Stream::_ChooseAlternate()
 		TypeIFormatDescriptor* format
 			= static_cast<TypeIFormatDescriptor*>(fAlternates[i]->Format());
 
-		if (format->fNumChannels > 2) {
+		// (streams of more than two channels too: interfaces with 4, 8 or
+		// 20 of them, and surround DACs)
+		if (format->fNumChannels == 0
+			|| format->fNumChannels > AudioControlInterface::kMaxStreamChannels) {
 			TRACE(ERR, "Ignore alternate %d - channel count %d "
 				"is not supported.\n", i, format->fNumChannels);
 			continue;
