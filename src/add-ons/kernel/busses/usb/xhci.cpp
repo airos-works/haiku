@@ -447,6 +447,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fIdlePoweredDown(false),
 		fCmdCompSem(-1),
 		fStopThreads(false),
+		fGone(0),
 		fRootHub(NULL),
 		fPortCount(0),
 		fSlotCount(0),
@@ -723,6 +724,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 
 	memset(fPortSpeeds, 0, sizeof(fPortSpeeds));
 	memset(fStuckWarmResetChange, 0, sizeof(fStuckWarmResetChange));
+	memset(fPortGoneChange, 0, sizeof(fPortGoneChange));
 	memset((void*)fDevices, 0, sizeof(fDevices));
 
 	// "idle_d3 true" for every controller, or "idle_d3 c1:00.4 ..." for
@@ -2234,6 +2236,9 @@ XHCI::SubmitTransfer(Transfer* transfer)
 	if (transfer->TransferPipe()->DeviceAddress() == 1)
 		return fRootHub->ProcessTransfer(this, transfer);
 
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
+
 	TRACE("SubmitTransfer(%p)\n", transfer);
 	Pipe* pipe = transfer->TransferPipe();
 	if ((pipe->Type() & USB_OBJECT_CONTROL_PIPE) != 0)
@@ -2720,8 +2725,9 @@ XHCI::CancelQueuedTransfers(Pipe* pipe, bool force)
 		status_t status = _ClearEndpointRing(endpoint);
 		endpointLocker.Lock();
 
-		if (status == B_OK) {
-			// Remove all TDs from the endpoint.
+		if (status == B_OK || atomic_get(&fGone) != 0) {
+			// Remove all TDs from the endpoint. (A controller that has left
+			// the bus will not touch the ring again.)
 			tdList.TakeFrom(&endpoint->td_list);
 		} else {
 			// We couldn't stop the endpoint. Most likely the device has been
@@ -4538,6 +4544,16 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 		return B_BAD_INDEX;
 
 	status->status = status->change = 0;
+	if (atomic_get(&fGone) != 0) {
+		// The controller has left the bus (see _ControllerGone()): report
+		// the port as empty, with one connection change, so that the hub
+		// removes the device on it.
+		if (fPortGoneChange[index]) {
+			fPortGoneChange[index] = false;
+			status->change = PORT_STATUS_CONNECTION;
+		}
+		return B_OK;
+	}
 	if (fPortsDisconnected) {
 		// report all devices as removed while suspending
 		status->change = PORT_STATUS_CONNECTION;
@@ -4565,6 +4581,13 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 	uint32 portStatus = fIdlePoweredDown
 		? fIdlePortStatus[index] : ReadOpReg(XHCI_PORTSC(index));
 	TRACE("port %" B_PRId8 " status=0x%08" B_PRIx32 "\n", index, portStatus);
+	if (portStatus == 0xffffffff && !fIdlePoweredDown && _ControllerGone()) {
+		// All ones would read as connected, enabled and over current, with
+		// every change bit set.
+		fPortGoneChange[index] = false;
+		status->change = PORT_STATUS_CONNECTION;
+		return B_OK;
+	}
 
 	// build the status
 	switch (PS_SPEED_GET(portStatus)) {
@@ -4628,6 +4651,8 @@ XHCI::SetPortFeature(uint8 index, uint16 feature)
 	TRACE("set port feature index %u feature %u\n", index, feature);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
 	if (_IsDisabledSuperSpeedPort(index))
 		return B_OK;
 
@@ -4686,6 +4711,8 @@ XHCI::ClearPortFeature(uint8 index, uint16 feature)
 	TRACE("clear port feature index %u feature %u\n", index, feature);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
 	if (_IsDisabledSuperSpeedPort(index)) {
 		// Only acknowledge changes, so that they do not come back.
 		uint32 portStatus = ReadOpReg(XHCI_PORTSC(index));
@@ -4797,6 +4824,35 @@ XHCI::ControllerReset()
 }
 
 
+/*!	Returns whether the controller has left the bus. A controller behind a
+	Thunderbolt bridge is powered off by the firmware when the last device is
+	unplugged from its port, and its registers then read as all ones, which
+	no real status register holds. Without this, the root hub reports all its
+	ports as connected and over current over and over, and every command and
+	transfer waits for its timeout. Once the controller is gone, the root hub
+	reports each port as disconnected once, so that the devices behind it are
+	removed, and commands and transfers fail at once.
+	Not to be asked while the controller is in D3 (fIdlePoweredDown): it
+	reads all ones then too.
+*/
+bool
+XHCI::_ControllerGone()
+{
+	if (atomic_get(&fGone) != 0)
+		return true;
+	if (ReadOpReg(XHCI_STS) != 0xffffffff)
+		return false;
+
+	for (uint8 i = 0; i < fPortCount; i++)
+		fPortGoneChange[i] = true;
+	if (atomic_get_and_set(&fGone, 1) == 0) {
+		TRACE_ALWAYS("controller is gone (registers read all ones), removing "
+			"its devices\n");
+	}
+	return true;
+}
+
+
 int32
 XHCI::InterruptHandler(void* data)
 {
@@ -4809,10 +4865,15 @@ XHCI::Interrupt()
 {
 	SpinLocker _(&fSpinlock);
 
-	if (fIdlePoweredDown)
+	if (fIdlePoweredDown || atomic_get(&fGone) != 0)
 		return B_UNHANDLED_INTERRUPT;
 
 	uint32 status = ReadOpReg(XHCI_STS);
+	if (status == 0xffffffff) {
+		// The controller has left the bus: the interrupt is not ours.
+		_ControllerGone();
+		return B_UNHANDLED_INTERRUPT;
+	}
 	uint32 temp = ReadRunReg32(XHCI_IMAN(0));
 	WriteOpReg(XHCI_STS, status);
 	WriteRunReg32(XHCI_IMAN(0), temp);
@@ -4861,6 +4922,8 @@ XHCI::Ring(uint8 slot, uint8 endpoint)
 		// rung again on resume
 		return;
 	}
+	if (atomic_get(&fGone) != 0)
+		return;
 
 	_DeviceMemoryBarrier();
 	WriteDoorReg32(XHCI_DOORBELL(slot), XHCI_DOORBELL_TARGET(endpoint)
@@ -5144,6 +5207,9 @@ XHCI::DumpRing(xhci_trb* trbs, uint32 size)
 status_t
 XHCI::DoCommand(xhci_trb* trb, bool poll)
 {
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
+
 	if (!Lock()) {
 		TRACE("Unable to get lock!\n");
 		return B_ERROR;
@@ -5174,6 +5240,13 @@ XHCI::DoCommand(xhci_trb* trb, bool poll)
 		}
 	} else if (acquire_sem_etc(fCmdCompSem, 1, B_RELATIVE_TIMEOUT,
 			50 * 1000) != B_OK) {
+		if (!fIdlePoweredDown && _ControllerGone()) {
+			// no answer will ever come
+			fCmdAddr = 0;
+			Unlock();
+			return B_DEV_NOT_READY;
+		}
+
 		// We've hit the timeout. In some error cases, interrupts are not
 		// generated; so here we force the event ring to be polled once.
 		release_sem(fEventSem);

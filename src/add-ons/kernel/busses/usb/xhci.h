@@ -229,6 +229,7 @@ private:
 			// Controller resets
 			status_t			ControllerReset();
 			status_t			ControllerHalt();
+			bool				_ControllerGone();
 
 			// Suspend to idle
 			void				_StopEndpoints(int32& stopped);
@@ -474,6 +475,8 @@ private:
 
 			sem_id				fCmdCompSem;
 			bool				fStopThreads;
+			int32				fGone;
+				// the controller has disappeared from the bus
 
 			// Root Hub
 			XHCIRootHub *		fRootHub;
@@ -485,6 +488,8 @@ private:
 			// a warm reset change that does not clear (a USB-C port whose
 			// lanes all carry DisplayPort: no clock for its USB 3 side)
 			bool				fStuckWarmResetChange[XHCI_MAX_PORTS];
+			bool				fPortGoneChange[XHCI_MAX_PORTS];
+				// a disconnect still to be reported after the controller left
 
 			// Scratchpad
 			uint32				fScratchpadCount;
