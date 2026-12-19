@@ -77,6 +77,7 @@ HWInterface::HWInterface()
 	fCursorLocation(0, 0),
 	fVGADevice(-1),
 	fListeners(20),
+	fListenerLock("hw interface listener lock"),
 	fRetraceTimeouts(0),
 	fRetraceIgnoredUntil(0),
 	fFlushLock("vertical blank flush"),
@@ -2316,6 +2317,7 @@ HWInterface::ShowFloatingOverlays()
 bool
 HWInterface::AddListener(HWInterfaceListener* listener)
 {
+	BAutolock _(fListenerLock);
 	if (listener && !fListeners.HasItem(listener))
 		return fListeners.AddItem(listener);
 	return false;
@@ -2325,6 +2327,7 @@ HWInterface::AddListener(HWInterfaceListener* listener)
 void
 HWInterface::RemoveListener(HWInterfaceListener* listener)
 {
+	BAutolock _(fListenerLock);
 	fListeners.RemoveItem(listener);
 }
 
@@ -3214,7 +3217,11 @@ HWInterface::_AdoptDragBitmap()
 void
 HWInterface::_NotifyFrameBufferChanged()
 {
-	BList listeners(fListeners);
+	BList listeners;
+	{
+		BAutolock _(fListenerLock);
+		listeners = fListeners;
+	}
 	int32 count = listeners.CountItems();
 	for (int32 i = 0; i < count; i++) {
 		HWInterfaceListener* listener
@@ -3227,7 +3234,11 @@ HWInterface::_NotifyFrameBufferChanged()
 void
 HWInterface::_NotifyScreenChanged()
 {
-	BList listeners(fListeners);
+	BList listeners;
+	{
+		BAutolock _(fListenerLock);
+		listeners = fListeners;
+	}
 	int32 count = listeners.CountItems();
 	for (int32 i = 0; i < count; i++) {
 		HWInterfaceListener* listener

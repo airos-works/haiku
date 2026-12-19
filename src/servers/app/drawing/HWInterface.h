@@ -419,6 +419,9 @@ protected:
 
 private:
 			BList				fListeners;
+			BLocker				fListenerLock;
+				// ServerWindows add and remove listeners from their own
+				// threads
 
 			int32				fRetraceTimeouts;
 			bigtime_t			fRetraceIgnoredUntil;
