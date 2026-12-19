@@ -67,9 +67,11 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 	// the vendor descriptor's report ID.
 	usb_pipe applePipe = 0;
 	uint8 appleEndpoint = 0;
-	usb_interface_info *activeInterface = config->interface[interfaceIndex].active;
+	usb_interface_info *activeInterface
+		= config->interface[interfaceIndex].active;
 	for (size_t i = 0; i < activeInterface->endpoint_count; i++) {
-		usb_endpoint_descriptor *descriptor = activeInterface->endpoint[i].descr;
+		usb_endpoint_descriptor *descriptor
+			= activeInterface->endpoint[i].descr;
 		if ((descriptor->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN)
 			&& (descriptor->attributes & USB_ENDPOINT_ATTR_MASK)
 				== USB_ENDPOINT_ATTR_INTERRUPT) {
@@ -93,15 +95,22 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 			fTransferBuffer = (uint8 *)malloc(fTransferBufferSize);
 			if (fTransferBuffer == NULL) {
 				TRACE_ALWAYS("failed to allocate wellspring transfer buffer\n");
+				AppleTouchpadProtocolHandler::SetMultitouchMode(device,
+					*wellspringConfig, false);
 				fStatus = B_NO_MEMORY;
 				return;
 			}
 
 			fAppleTouchpadHandler = new(std::nothrow)
-				AppleTouchpadProtocolHandler(this, *wellspringConfig);
+				AppleTouchpadProtocolHandler(this, device, *wellspringConfig);
 			if (fAppleTouchpadHandler == NULL
 				|| fAppleTouchpadHandler->InitCheck() != B_OK) {
-				delete fAppleTouchpadHandler;
+				if (fAppleTouchpadHandler != NULL)
+					delete fAppleTouchpadHandler;
+				else {
+					AppleTouchpadProtocolHandler::SetMultitouchMode(device,
+						*wellspringConfig, false);
+				}
 				fAppleTouchpadHandler = NULL;
 				fStatus = B_NO_MEMORY;
 				return;

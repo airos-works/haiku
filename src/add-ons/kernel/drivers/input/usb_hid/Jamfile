@@ -11,6 +11,7 @@ SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel drivers input hid_sh
 
 KernelAddon usb_hid :
 	AppleTouchpadProtocolHandler.cpp
+	TouchpadContactTracker.cpp
 	DeviceList.cpp
 	Driver.cpp
 	HIDDevice.cpp

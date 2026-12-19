@@ -7,6 +7,7 @@
 //!	Driver for USB Human Interface Devices.
 
 
+#include "AppleTouchpadProtocolHandler.h"
 #include "DeviceList.h"
 #include "Driver.h"
 #include "HIDDevice.h"
@@ -103,91 +104,102 @@ usb_hid_device_added(usb_device device, void **cookie)
 
 	bool devicesFound = false;
 	bool hasAppleTouchpad = false;
+	// An Apple Wellspring trackpad also has a boot mouse interface, which
+	// is only used when the multitouch interface could not be switched to
+	// its raw mode: attach the other interfaces first, whatever their order.
+	bool isAppleWellspring = AppleTouchpadProtocolHandler::MatchesDevice(
+		deviceDescriptor->vendor_id, deviceDescriptor->product_id);
+	int passCount = isAppleWellspring ? 2 : 1;
 	int32 parentCookie = atomic_add(&sParentCookie, 1);
-	for (size_t i = 0; i < config->interface_count; i++) {
-		const usb_interface_info *interface = config->interface[i].active;
-		if (interface == NULL || interface->descr == NULL)
-			continue;
-
-		uint8 interfaceClass = interface->descr->interface_class;
-		TRACE("interface %" B_PRIuSIZE ": class: %u; subclass: %u; protocol: "
-			"%u\n",	i, interfaceClass, interface->descr->interface_subclass,
-			interface->descr->interface_protocol);
-
-		// check for quirky devices first
-		int32 quirkyIndex = -1;
-		for (int32 j = 0; j < gQuirkyDeviceCount; j++) {
-			usb_hid_quirky_device &quirky = gQuirkyDevices[j];
-			if ((quirky.vendor_id != 0
-					&& deviceDescriptor->vendor_id != quirky.vendor_id)
-				|| (quirky.product_id != 0
-					&& deviceDescriptor->product_id != quirky.product_id)
-				|| (quirky.device_class != 0
-					&& interfaceClass != quirky.device_class)
-				|| (quirky.device_subclass != 0
-					&& interface->descr->interface_subclass
-						!= quirky.device_subclass)
-				|| (quirky.device_protocol != 0
-					&& interface->descr->interface_protocol
-						!= quirky.device_protocol)
-				|| ((quirky.flags & QUIRK_FIRST_INTERFACE_ONLY) != 0
-					&& interface->descr->interface_number != 0)) {
+	for (int pass = 0; pass < passCount; pass++) {
+		for (size_t i = 0; i < config->interface_count; i++) {
+			const usb_interface_info *interface = config->interface[i].active;
+			if (interface == NULL || interface->descr == NULL)
 				continue;
+
+			if (isAppleWellspring) {
+				bool isBootMouse = interface->descr->interface_class
+						== USB_INTERFACE_CLASS_HID
+					&& interface->descr->interface_subclass
+						== USB_INTERFACE_SUBCLASS_HID_BOOT
+					&& interface->descr->interface_protocol == 2;
+				if (pass == 0 && isBootMouse)
+					continue;
+				if (pass == 1 && (!isBootMouse || hasAppleTouchpad))
+					continue;
 			}
 
-			quirkyIndex = j;
-			break;
-		}
+			uint8 interfaceClass = interface->descr->interface_class;
+			TRACE("interface %" B_PRIuSIZE ": class: %u; subclass: %u; protocol: "
+				"%u\n",	i, interfaceClass, interface->descr->interface_subclass,
+				interface->descr->interface_protocol);
 
-		if (hasAppleTouchpad && interfaceClass == USB_INTERFACE_CLASS_HID
-			&& interface->descr->interface_subclass
-				== USB_INTERFACE_SUBCLASS_HID_BOOT
-			&& interface->descr->interface_protocol == 2) {
-			// Skip the redundant boot-mouse interface when the Apple
-			// Wellspring multitouch interface is active on this device.
-			continue;
-		}
-
-		if (quirkyIndex >= 0 || interfaceClass == USB_INTERFACE_CLASS_HID) {
-			mutex_lock(&sDriverLock);
-			HIDDevice *hidDevice
-				= new(std::nothrow) HIDDevice(device, config, i, quirkyIndex);
-
-			if (hidDevice != NULL && hidDevice->InitCheck() == B_OK) {
-				if (hidDevice->HasAppleTouchpad())
-					hasAppleTouchpad = true;
-				hidDevice->SetParentCookie(parentCookie);
-
-				for (uint32 i = 0;; i++) {
-					ProtocolHandler *handler = hidDevice->ProtocolHandlerAt(i);
-					if (handler == NULL)
-						break;
-
-					// As devices can be un- and replugged at will, we cannot
-					// simply rely on a device count. If there is just one
-					// keyboard, this does not mean that it uses the 0 name.
-					// There might have been two keyboards and the one using 0
-					// might have been unplugged. So we just generate names
-					// until we find one that is not currently in use.
-					int32 index = 0;
-					char pathBuffer[B_DEV_NAME_LENGTH];
-					const char *basePath = handler->BasePath();
-					while (true) {
-						sprintf(pathBuffer, "%s%" B_PRId32, basePath, index++);
-						if (gDeviceList->FindDevice(pathBuffer) == NULL) {
-							// this name is still free, use it
-							handler->SetPublishPath(strdup(pathBuffer));
-							break;
-						}
-					}
-
-					gDeviceList->AddDevice(handler->PublishPath(), handler);
-					devicesFound = true;
+			// check for quirky devices first
+			int32 quirkyIndex = -1;
+			for (int32 j = 0; j < gQuirkyDeviceCount; j++) {
+				usb_hid_quirky_device &quirky = gQuirkyDevices[j];
+				if ((quirky.vendor_id != 0
+						&& deviceDescriptor->vendor_id != quirky.vendor_id)
+					|| (quirky.product_id != 0
+						&& deviceDescriptor->product_id != quirky.product_id)
+					|| (quirky.device_class != 0
+						&& interfaceClass != quirky.device_class)
+					|| (quirky.device_subclass != 0
+						&& interface->descr->interface_subclass
+							!= quirky.device_subclass)
+					|| (quirky.device_protocol != 0
+						&& interface->descr->interface_protocol
+							!= quirky.device_protocol)
+					|| ((quirky.flags & QUIRK_FIRST_INTERFACE_ONLY) != 0
+						&& interface->descr->interface_number != 0)) {
+					continue;
 				}
-			} else
-				delete hidDevice;
 
-			mutex_unlock(&sDriverLock);
+				quirkyIndex = j;
+				break;
+			}
+
+			if (quirkyIndex >= 0 || interfaceClass == USB_INTERFACE_CLASS_HID) {
+				mutex_lock(&sDriverLock);
+				HIDDevice *hidDevice
+					= new(std::nothrow) HIDDevice(device, config, i, quirkyIndex);
+
+				if (hidDevice != NULL && hidDevice->InitCheck() == B_OK) {
+					if (hidDevice->HasAppleTouchpad())
+						hasAppleTouchpad = true;
+					hidDevice->SetParentCookie(parentCookie);
+
+					for (uint32 i = 0;; i++) {
+						ProtocolHandler *handler = hidDevice->ProtocolHandlerAt(i);
+						if (handler == NULL)
+							break;
+
+						// As devices can be un- and replugged at will, we cannot
+						// simply rely on a device count. If there is just one
+						// keyboard, this does not mean that it uses the 0 name.
+						// There might have been two keyboards and the one using 0
+						// might have been unplugged. So we just generate names
+						// until we find one that is not currently in use.
+						int32 index = 0;
+						char pathBuffer[B_DEV_NAME_LENGTH];
+						const char *basePath = handler->BasePath();
+						while (true) {
+							sprintf(pathBuffer, "%s%" B_PRId32, basePath, index++);
+							if (gDeviceList->FindDevice(pathBuffer) == NULL) {
+								// this name is still free, use it
+								handler->SetPublishPath(strdup(pathBuffer));
+								break;
+							}
+						}
+
+						gDeviceList->AddDevice(handler->PublishPath(), handler);
+						devicesFound = true;
+					}
+				} else
+					delete hidDevice;
+
+				mutex_unlock(&sDriverLock);
+			}
 		}
 	}
 
