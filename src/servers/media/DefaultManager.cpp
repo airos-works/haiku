@@ -656,9 +656,16 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 					ERROR("Doesn't match name\n");
 					continue;
 				}
+				// The add-on's path is where it was installed, not what it
+				// is: when an update moves hmulti_audio.media_addon from
+				// non-packaged into its package, the device saved as the
+				// default must still be found. The same file name in another
+				// directory will do.
 				BPath path;
 				if (gDormantNodeManager->FindAddOnPath(&path, dninfo.addon)
-						!= B_OK || path != msgPath) {
+						!= B_OK || (path != msgPath
+							&& (path.Leaf() == NULL || msgPath.Leaf() == NULL
+								|| strcmp(path.Leaf(), msgPath.Leaf()) != 0))) {
 					ERROR("Doesn't match : path\n");
 					continue;
 				}
