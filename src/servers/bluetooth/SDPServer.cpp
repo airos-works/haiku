@@ -209,7 +209,9 @@ read_element(const uint8* data, size_t length, Element& element)
 			size = (size << 8) | data[1 + i];
 		header += lengthBytes;
 	}
-	if (header + size > length)
+	// compared with what is left after the header: on a 32-bit build a
+	// 32-bit size wraps header + size
+	if (size > length - header)
 		return false;
 	element.value = data + header;
 	element.size = size;
