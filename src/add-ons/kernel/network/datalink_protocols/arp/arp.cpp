@@ -378,8 +378,13 @@ arp_update_entry(in_addr_t protocolAddress, sockaddr_dl *hardwareAddress,
 		// held on to the gateway for 30 minutes, and a replaced router could
 		// not be reached for as long (airos-works/haiku#129). Our own and
 		// permanent entries never change that way, and no entry changes
-		// twice within ARP_LOCK_TIME.
-		if (protocolAddress != INADDR_ANY
+		// twice within ARP_LOCK_TIME. Setting our own (local) address always
+		// overrides a learned entry: with two interfaces on one subnet, the
+		// other one may have learned it (from our announcements, or a stale
+		// entry of the host that held a DHCP address before us).
+		const bool makeLocal = (flags & ARP_FLAG_LOCAL) != 0
+			&& (entry->flags & ARP_FLAG_LOCAL) == 0;
+		if (protocolAddress != INADDR_ANY && !makeLocal
 			&& entry->hardware_address.sdl_alen != 0
 			&& memcmp(LLADDR(&entry->hardware_address),
 				LLADDR(hardwareAddress), ETHER_ADDRESS_LENGTH)) {
@@ -394,6 +399,13 @@ arp_update_entry(in_addr_t protocolAddress, sockaddr_dl *hardwareAddress,
 			}
 			dprintf("ARP host " FMT_IPv4 " moved to hardware address " FMT_MAC ".\n",
 				PRINTF_IPv4(ntohl(protocolAddress)), PRINTF_MAC(data));
+		}
+
+		if (makeLocal) {
+			// stop the learned entry's stale timer, it is permanent now
+			sStackModule->cancel_timer(&entry->timer);
+			entry->timer_state = ARP_NO_STATE;
+			entry->flags = (entry->flags & ~ARP_FLAG_REJECT) | flags;
 		}
 
 		entry->hardware_address = *hardwareAddress;
