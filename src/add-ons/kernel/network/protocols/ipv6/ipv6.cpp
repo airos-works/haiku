@@ -111,6 +111,7 @@ public:
 			bigtime_t			Expires() const { return fExpires; }
 			size_t				Memory() const { return fMemory; }
 			net_buffer*			FirstFragment() { return fFragments.First(); }
+			bool				HasOverlap() const { return fOverlap; }
 
 			DoublyLinkedListLink<FragmentPacket> fAgeLink;
 
@@ -124,6 +125,7 @@ private:
 			bigtime_t			fExpires;
 			uint32				fFragmentCount;
 			size_t				fMemory;
+			bool				fOverlap;
 };
 
 typedef DoublyLinkedList<FragmentPacket,
@@ -376,7 +378,8 @@ FragmentPacket::FragmentPacket(const ipv6_packet_key &key)
 	fReceivedLastFragment(false),
 	fExpires(system_time() + FRAGMENT_TIMEOUT),
 	fFragmentCount(0),
-	fMemory(0)
+	fMemory(0),
+	fOverlap(false)
 {
 }
 
@@ -402,7 +405,8 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 	if (fFragmentCount >= kMaxFragmentsPerPacket)
 		return B_NO_MEMORY;
 	fFragmentCount++;
-	fMemory += datagram_charge(buffer);
+	const size_t charge = datagram_charge(buffer);
+	fMemory += charge;
 
 	// Search for a position in the list to insert the fragment
 
@@ -420,9 +424,24 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 
 	// See if we already have the fragment's data
 
-	if (previous != NULL && previous->fragment.start <= start
-		&& previous->fragment.end >= end) {
-		// we do, so we can just drop this fragment
+	if (previous != NULL && previous->fragment.start == start
+		&& previous->fragment.end == end) {
+		// an exact retransmission: drop it
+		fFragmentCount--;
+		fMemory -= charge;
+		gBufferModule->free(buffer);
+		return B_OK;
+	}
+
+	// RFC 5722: overlapping fragments are not reassembled; unlike IPv4,
+	// where trimming the overlap is allowed, the whole datagram is dropped
+	// (the caller deletes the packet once HasOverlap() is set).
+	if ((previous != NULL && previous->fragment.end > start)
+		|| (next != NULL && end > next->fragment.start)) {
+		TRACE("    overlapping fragment, dropping datagram");
+		fOverlap = true;
+		fFragmentCount--;
+		fMemory -= charge;
 		gBufferModule->free(buffer);
 		return B_OK;
 	}
@@ -431,19 +450,6 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 		// adopt the buffer's device index
 
 	TRACE("    previous: %p, next: %p", previous, next);
-
-	// If we have parts of the data already, truncate as needed
-
-	if (previous != NULL && previous->fragment.end > start) {
-		TRACE("    remove header %d bytes", previous->fragment.end - start);
-		gBufferModule->remove_header(buffer, previous->fragment.end - start);
-		start = previous->fragment.end;
-	}
-	if (next != NULL && end > next->fragment.start) {
-		TRACE("    remove trailer %d bytes", end - next->fragment.start);
-		gBufferModule->remove_trailer(buffer, end - next->fragment.start);
-		end = next->fragment.start;
-	}
 
 	// Now try if we can already merge the fragments together
 
@@ -662,6 +668,30 @@ reassemble_fragments(const IPv6Header &header, net_buffer** _buffer,
 	if (status != B_OK)
 		return status;
 
+	// The fragment data is the payload that follows the fragment header;
+	// the payload length covers the extension headers in front of it as
+	// well, so those have to be subtracted to get the data length.
+	uint32 payloadLength = header.PayloadLength();
+	uint32 headersBeforeData = (uint32)offset - sizeof(ip6_hdr)
+		+ sizeof(ip6_frag);
+	if (offset < sizeof(ip6_hdr) || payloadLength < headersBeforeData)
+		return B_BAD_DATA;
+
+	// Computed in 32 bits: in 16 bits, start + length wraps for an offset
+	// near the end of the 64 KiB range. Checked before a packet is created.
+	uint32 start = ntohs(fragmentHeader.ip6f_offlg & IP6F_OFF_MASK);
+	uint32 dataLength = payloadLength - headersBeforeData;
+	uint32 end = start + dataLength;
+	bool lastFragment = (fragmentHeader.ip6f_offlg & IP6F_MORE_FRAG) == 0;
+
+	if (start >= end || end > IPV6_MAXPACKET)
+		return B_BAD_DATA;
+
+	// RFC 8200 section 4.5: the data of every non-final fragment must be
+	// a multiple of 8 bytes long.
+	if (!lastFragment && (dataLength & 7) != 0)
+		return B_BAD_DATA;
+
 	struct ipv6_packet_key key;
 	memcpy(&key.source, &header.Src(), sizeof(in6_addr));
 	memcpy(&key.destination, &header.Dst(), sizeof(in6_addr));
@@ -697,19 +727,18 @@ reassemble_fragments(const IPv6Header &header, net_buffer** _buffer,
 			gStackModule->set_timer(&sFragmentTimer, FRAGMENT_TIMEOUT);
 	}
 
-	uint16 start = ntohs(fragmentHeader.ip6f_offlg & IP6F_OFF_MASK);
-	uint16 end = start + header.PayloadLength();
-	bool lastFragment = (fragmentHeader.ip6f_offlg & IP6F_MORE_FRAG) == 0;
-
 	TRACE("   Received IPv6 %sfragment of size %d, offset %d.",
-		lastFragment ? "last ": "", end - start, start);
+		lastFragment ? "last ": "", (int)(end - start), (int)start);
 
-	// Remove header unless this is the first fragment
+	// Remove the IPv6, extension and fragment headers unless this is the
+	// first fragment: only the fragment data is reassembled. (The fragment
+	// header used to stay, and ended up in the middle of the data.)
 	if (start != 0)
-		gBufferModule->remove_header(buffer, offset);
+		gBufferModule->remove_header(buffer, offset + sizeof(ip6_frag));
 
 	size_t memoryBefore = packet->Memory();
-	status = packet->AddFragment(start, end, buffer, lastFragment);
+	status = packet->AddFragment((uint16)start, (uint16)end, buffer,
+		lastFragment);
 	sFragmentMemory += packet->Memory() - memoryBefore;
 	if (status != B_OK) {
 		if (status == B_NO_MEMORY) {
@@ -718,6 +747,14 @@ reassemble_fragments(const IPv6Header &header, net_buffer** _buffer,
 			delete packet;
 		}
 		return status;
+	}
+
+	if (packet->HasOverlap()) {
+		// RFC 5722: the whole datagram is discarded
+		forget_fragment_packet(packet);
+		delete packet;
+		*_buffer = NULL;
+		return B_OK;
 	}
 
 	// keep the memory of all incomplete packets bounded
