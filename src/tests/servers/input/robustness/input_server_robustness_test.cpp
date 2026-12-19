@@ -6,7 +6,8 @@
 /*!	Checks input_server against input it must survive:
 
 	- touchpad areas that are empty or wider than the Synaptics pad the
-	  speed is calibrated on: MovementMaker::SetSpecs() divided by zero.
+	  speed is calibrated on: MovementMaker::SetSpecs() divided by zero
+	  (on air/OS the area was already kept at least 1 wide).
 	  These run in a child process with this test's own copy of
 	  movement_maker.cpp, so a crash is reported instead of ending the test.
 	- IS_SET_MOUSE_MAP with a "mousemap" shorter than a mouse_map: the
@@ -66,10 +67,13 @@ move_on_area(uint16 start, uint16 end)
 	event.fingerWidth = 4;
 	mouse_movement result;
 	bigtime_t repeatTimeout;
+	scroll_movement scroll;
+	pointer_movement pointer;
 	for (uint32 i = 0; i < 4; i++) {
 		event.xPosition = start + i * 10;
 		event.yPosition = start + i * 10;
-		movement.EventToMovement(&event, &result, repeatTimeout);
+		movement.EventToMovement(&event, &result, repeatTimeout, &scroll,
+			&pointer);
 	}
 }
 
