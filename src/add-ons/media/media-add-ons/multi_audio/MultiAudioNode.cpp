@@ -1445,7 +1445,11 @@ MultiAudioNode::GetParameterValue(int32 id, bigtime_t* lastChange, void* value,
 	if (info.item_count > 0) {
 		status_t status = fDevice->GetMix(&info);
 		if (status != B_OK) {
+			// Nothing was written to value, so B_OK would hand the caller
+			// whatever its buffer held, and *size would still claim all of
+			// it (a saved configuration then kept that as the value).
 			fprintf(stderr, "Failed on DRIVER_GET_MIX\n");
+			return status;
 		} else {
 			if (parameter->Type() == BParameter::B_CONTINUOUS_PARAMETER) {
 				((float*)value)[0] = values[0].gain;
@@ -1609,6 +1613,19 @@ MultiAudioNode::SetParameterValue(int32 id, bigtime_t performanceTime,
 	info.item_count = 0;
 	multi_mix_control* controls = fDevice->MixControlInfo().controls;
 	int32 control_id = controls[id - 100].id;
+
+	// Take only a value of the parameter's size: one read from the value
+	// past its end, and a saved configuration can hold values of the wrong
+	// size (GetParameterValue() used to report a failed read as the
+	// caller's whole buffer).
+	size_t expectedSize = 0;
+	if (parameter->Type() == BParameter::B_CONTINUOUS_PARAMETER) {
+		expectedSize = parameter->CountChannels() == 2
+			? 2 * sizeof(float) : sizeof(float);
+	} else if (parameter->Type() == BParameter::B_DISCRETE_PARAMETER)
+		expectedSize = sizeof(int32);
+	if (expectedSize == 0 || size != expectedSize)
+		return;
 
 	if (parameter->Type() == BParameter::B_CONTINUOUS_PARAMETER) {
 		for (uint32 i = 0; i < size / sizeof(float); i++) {

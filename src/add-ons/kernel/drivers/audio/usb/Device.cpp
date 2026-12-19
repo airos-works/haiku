@@ -826,6 +826,8 @@ Device::_MultiBufferForceStop()
 status_t
 Device::_MultiGetMix(multi_mix_value_info* Info)
 {
+	if (fRemoved)
+		return B_DEV_NOT_READY;
 	return fAudioControl.GetMix(Info);
 }
 
@@ -833,6 +835,8 @@ Device::_MultiGetMix(multi_mix_value_info* Info)
 status_t
 Device::_MultiSetMix(multi_mix_value_info* Info)
 {
+	if (fRemoved)
+		return B_DEV_NOT_READY;
 	return fAudioControl.SetMix(Info);
 }
 

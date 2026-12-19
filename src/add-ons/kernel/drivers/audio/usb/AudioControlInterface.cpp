@@ -2206,9 +2206,22 @@ AudioControlInterface::ListMixControls(multi_mix_control_info* Info)
 }
 
 
+/*!	Whether a failed control request means the device is going away: the
+	media node keeps polling its controls, and between the unplug and
+	Device::Removed() its requests come back cancelled.
+*/
+static bool
+device_is_leaving(status_t status)
+{
+	return status == B_CANCELED || status == B_DEV_NOT_READY;
+}
+
+
 status_t
 AudioControlInterface::GetMix(multi_mix_value_info* Info)
 {
+	status_t result = B_OK;
+
 	for (int32 i = 0; i < Info->item_count; i++) {
 		uint16 length = 0;
 		int16 data = 0;
@@ -2255,6 +2268,16 @@ AudioControlInterface::GetMix(multi_mix_value_info* Info)
 			REQ_VALUE(Info->values[i].id), REQ_INDEX(Info->values[i].id),
 			length, &data, &actualLength);
 
+		if (status == B_DEV_CRC_ERROR) {
+			// A transaction error, which also happens on a live device: this
+			// value stays unread, so say so instead of B_OK.
+			result = B_DEV_NOT_READY;
+			continue;
+		}
+		if (device_is_leaving(status)) {
+			// the values left in Info would be stale
+			return B_DEV_NOT_READY;
+		}
 		if (status != B_OK || actualLength != length) {
 			TRACE(ERR, "Request (%04x:%04x) failed:%#08x; received %d of %d\n",
 				REQ_VALUE(Info->values[i].id), REQ_INDEX(Info->values[i].id),
@@ -2308,13 +2331,15 @@ AudioControlInterface::GetMix(multi_mix_value_info* Info)
 		}
 	}
 
-	return B_OK;
+	return result;
 }
 
 
 status_t
 AudioControlInterface::SetMix(multi_mix_value_info* Info)
 {
+	status_t result = B_OK;
+
 	for (int32 i = 0; i < Info->item_count; i++) {
 		uint16 length = 0;
 		int16 data = 0;
@@ -2393,6 +2418,14 @@ AudioControlInterface::SetMix(multi_mix_value_info* Info)
 			REQ_VALUE(Info->values[i].id), REQ_INDEX(Info->values[i].id),
 			length, &data, &actualLength);
 
+		if (status == B_DEV_CRC_ERROR) {
+			// also happens on a live device: set the other items, and say
+			// that this one was not
+			result = B_DEV_NOT_READY;
+			continue;
+		}
+		if (device_is_leaving(status))
+			return B_DEV_NOT_READY;
 		if (status != B_OK || actualLength != length) {
 			TRACE(ERR, "Request (%04x:%04x) failed:%#08x; send %d of %d\n",
 				REQ_VALUE(Info->values[i].id), REQ_INDEX(Info->values[i].id),
@@ -2403,7 +2436,7 @@ AudioControlInterface::SetMix(multi_mix_value_info* Info)
 		TRACE(MIX, "Value set OK\n");
 	}
 
-	return B_OK;
+	return result;
 }
 
 
