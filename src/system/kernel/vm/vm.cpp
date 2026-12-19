@@ -5601,10 +5601,17 @@ vm_resize_area(area_id areaID, size_t newSize, bool kernel)
 				area->page_protections = newProtections;
 
 				if (oldSize < newSize) {
-					// init the additional page protections to that of the area
+					// Init the additional page protections to that of the
+					// area's last page. The area's own protection can't be
+					// used: allocate_area_page_protections() cleared it, so
+					// the new pages would not even be readable (sbrk() into
+					// a data segment whose RELRO page is read-only).
 					uint32 offset = area_page_protections_size(oldSize);
-					uint32 areaProtection = area->protection
-						& (B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA);
+					const size_t lastPage = oldSize / B_PAGE_SIZE - 1;
+					uint32 areaProtection = area->page_protections[lastPage / 2];
+					if (lastPage % 2 != 0)
+						areaProtection >>= 4;
+					areaProtection &= B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA;
 					memset(area->page_protections + offset,
 						areaProtection | (areaProtection << 4), bytes - offset);
 					if ((oldSize / B_PAGE_SIZE) % 2 != 0) {
