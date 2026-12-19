@@ -1361,7 +1361,7 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 				maxLength = length;
 		}
 		usePacketLengths = lengthSum == transfer->DataLength()
-			&& lengthSum > 0 && maxLength <= pipe->MaxPacketSize();
+			&& lengthSum > 0 && maxLength <= maxTransactionSize;
 	}
 
 	status_t result = transfer->InitKernelAccess();
