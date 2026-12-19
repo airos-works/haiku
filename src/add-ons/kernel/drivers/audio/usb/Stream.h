@@ -65,6 +65,10 @@ protected:
 
 			bool			fIsRunning;
 			area_id			fArea, fKernelArea;
+			area_id			fWireArea;
+				// packed 3-byte samples as they go over the wire (only for
+				// such a format); fArea has them in 4 bytes each
+			uint8*			fWireBuffers;
 			size_t			fAreaSize;
 			usb_iso_packet_descriptor* fDescriptors;
 			size_t			fDescriptorsCount;
@@ -84,6 +88,9 @@ protected:
 			uint32			fMaxPacketsPerBuffer;
 			uint32			fSamplesPerBuffer;
 			uint32			fFrameSize;
+				// bytes per frame on the wire
+			uint32			fMediaFrameSize;
+				// and in the media buffers
 			uint32			fMaxPacketFrames;
 
 			// explicit feedback of an asynchronous output: the device says
@@ -132,6 +139,8 @@ private:
 								size_t alternate);
 			uint8			_ClockID();
 			void			_InitClockRates();
+			void			_PackBuffer(size_t buffer);
+			void			_UnpackBuffer(size_t buffer);
 			status_t		_QueueNextTransfer(size_t buffer, bool start);
 			size_t			_FeedbackPackets(
 								usb_iso_packet_descriptor* descriptors,

@@ -46,6 +46,8 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fIsRunning(false),
 	fArea(-1),
 	fKernelArea(-1),
+	fWireArea(-1),
+	fWireBuffers(NULL),
 	fAreaSize(0),
 	fDescriptors(NULL),
 	fDescriptorsCount(0),
@@ -58,6 +60,7 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fMaxPacketsPerBuffer(0),
 	fSamplesPerBuffer(0),
 	fFrameSize(0),
+	fMediaFrameSize(0),
 	fMaxPacketFrames(0),
 	fUseFeedback(false),
 	fFeedbackEndpoint(0),
@@ -86,6 +89,7 @@ Stream::~Stream()
 {
 	delete_area(fArea);
 	delete_area(fKernelArea);
+	delete_area(fWireArea);
 	delete[] fDescriptors;
 }
 
@@ -100,6 +104,7 @@ Stream::_ChooseAlternate()
 	// them.)
 	uint16 maxChxRes = 0;
 	uint32 maxRate = 0;
+	bool maxPacked = false;
 	for (int i = 0; i < fAlternates.Count(); i++) {
 		if (fAlternates[i]->Interface() == 0) {
 			TRACE(INF, "Ignore alternate %d - zero interface description.\n", i);
@@ -161,11 +166,17 @@ Stream::_ChooseAlternate()
 
 			switch(format->fSubframeSize) {
 				case 1: case 2: case 4:
-					// The USB-Audio 1.0 specification also allows 3 bytes per subframe, but the
-					// multi-audio resampler will write 4 bytes in that case, overwriting things
-					// in the neighboring bytes.
-					// It can be allowed after https://dev.haiku-os.org/ticket/20267 is resolved.
 					break;
+				case 3:
+					// Packed samples of 17 to 24 bits: the media node has them
+					// in 4 bytes (multi_audio has no 3-byte format), and they
+					// are packed for the device and unpacked from it in a
+					// buffer of their own (_SetupBuffers()).
+					if (format->fBitResolution > 16
+						&& format->fBitResolution <= 24) {
+						break;
+					}
+					// fall through
 				default:
 					TRACE(ERR, "Ignore alternate %d - subframe size %d is not supported.\n", i,
 						format->fSubframeSize);
@@ -173,11 +184,16 @@ Stream::_ChooseAlternate()
 			}
 		}
 
+		// (and of the same width and rate, samples the media node can take as
+		// they are over packed ones)
 		uint16 chxRes = format->fNumChannels * 100 + format->fBitResolution;
 		uint32 rate = fAlternates[i]->HighestSamplingRate();
-		if (chxRes > maxChxRes || (chxRes == maxChxRes && rate > maxRate)) {
+		bool packed = format->fSubframeSize == 3;
+		if (chxRes > maxChxRes || (chxRes == maxChxRes && (rate > maxRate
+				|| (rate == maxRate && maxPacked && !packed)))) {
 			maxChxRes = chxRes;
 			maxRate = rate;
+			maxPacked = packed;
 			fActiveAlternate = i;
 		}
 	}
@@ -267,6 +283,9 @@ Stream::_SetupBuffers()
 
 	uint32 samplingRate = fAlternates[fActiveAlternate]->GetSamplingRate();
 	uint32 sampleSize = format->fNumChannels * format->fSubframeSize;
+	// what the media node gets: packed 3-byte samples in 4 bytes each
+	bool packed = format->fSubframeSize == 3;
+	uint32 mediaSampleSize = packed ? format->fNumChannels * 4 : sampleSize;
 	if (samplingRate == 0 || sampleSize == 0) {
 		TRACE(ERR, "no sampling rate (%" B_PRIu32 ") or sample size (%"
 			B_PRIu32 ")!\n", samplingRate, sampleSize);
@@ -318,8 +337,10 @@ Stream::_SetupBuffers()
 		Stop();
 		delete_area(fArea);
 		delete_area(fKernelArea);
+		delete_area(fWireArea);
 		delete[] fDescriptors;
-		fArea = fKernelArea = -1;
+		fArea = fKernelArea = fWireArea = -1;
+		fWireBuffers = NULL;
 		fDescriptors = NULL;
 		fAreaSize = 0;
 	}
@@ -337,6 +358,7 @@ Stream::_SetupBuffers()
 	fPhase = 0;
 
 	fFrameSize = sampleSize;
+	fMediaFrameSize = mediaSampleSize;
 	fMaxPacketFrames = endpointPacketSize / sampleSize;
 	fPacketsPerBuffer = packetsPerBuffer;
 	fSamplesPerBuffer = samplesPerBuffer;
@@ -344,7 +366,7 @@ Stream::_SetupBuffers()
 	if (fUseFeedback)
 		fMaxPacketsPerBuffer += packetsPerBuffer / 6 + 2;
 
-	fAreaSize = sampleSize * samplesPerBuffer * kSamplesBufferCount;
+	fAreaSize = mediaSampleSize * samplesPerBuffer * kSamplesBufferCount;
 	TRACE(INF, "estimate fAreaSize:%d\n", fAreaSize);
 
 	// round up to B_PAGE_SIZE and create area
@@ -377,6 +399,23 @@ Stream::_SetupBuffers()
 	// touched from the kernel, SMAP makes that a panic)
 	memset(fKernelBuffers, 0, fAreaSize);
 
+	if (packed) {
+		// What goes over the wire, packed: the controller is given these
+		// buffers, and they are converted from or to the media buffers when
+		// a transfer is queued or done.
+		size_t wireSize = sampleSize * samplesPerBuffer * kSamplesBufferCount;
+		wireSize = (wireSize + (B_PAGE_SIZE - 1)) & ~(B_PAGE_SIZE - 1);
+		fWireArea = create_area(DRIVER_NAME "_wire_area",
+			(void**)&fWireBuffers, B_ANY_KERNEL_ADDRESS, wireSize,
+			B_FULL_LOCK, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+		if (fWireArea < 0) {
+			fStatus = fWireArea;
+			fWireBuffers = NULL;
+			return fStatus;
+		}
+		memset(fWireBuffers, 0, wireSize);
+	}
+
 	TRACE(INF, "Created area id:%d at addr:%#010x size:%#010lx\n",
 		fArea, fBuffers, fAreaSize);
 
@@ -402,10 +441,10 @@ Stream::_SetupBuffers()
 		fDescriptors[i].status = B_OK;
 	}
 
-	TRACE(ERR, "%s %" B_PRIu32 " Hz, %" B_PRIu32 " bytes per frame, %"
+	TRACE(ERR, "%s %" B_PRIu32 " Hz, %" B_PRIu32 " bytes per frame%s, %"
 		B_PRIu32 " packets per second, %" B_PRIu32 " frames per buffer%s\n",
 		fIsInput ? "recording" : "playback", samplingRate, sampleSize,
-		fPacketsPerSecond, samplesPerBuffer,
+		packed ? " (packed)" : "", fPacketsPerSecond, samplesPerBuffer,
 		fUseFeedback ? ", clocked by the device's feedback" : "");
 
 	return fStatus;
@@ -645,6 +684,42 @@ Stream::_FeedbackPackets(usb_iso_packet_descriptor* descriptors,
 }
 
 
+/*!	Packed samples: the media buffer's 4-byte samples of a buffer into
+	the wire buffer's 3-byte ones. A sample of up to 24 bits is in the upper
+	bytes of its 4 (as for a 4-byte subframe, USB Audio 1.0 2.2), and
+	little endian on both sides.
+*/
+void
+Stream::_PackBuffer(size_t buffer)
+{
+	size_t samples = fSamplesPerBuffer * (fMediaFrameSize / 4);
+	const uint8* from = fKernelBuffers + buffer * fSamplesPerBuffer
+		* fMediaFrameSize;
+	uint8* to = fWireBuffers + buffer * fSamplesPerBuffer * fFrameSize;
+	for (size_t i = 0; i < samples; i++, from += 4, to += 3) {
+		to[0] = from[1];
+		to[1] = from[2];
+		to[2] = from[3];
+	}
+}
+
+
+//!	The other way round, for a recorded buffer.
+void
+Stream::_UnpackBuffer(size_t buffer)
+{
+	size_t samples = fSamplesPerBuffer * (fMediaFrameSize / 4);
+	const uint8* from = fWireBuffers + buffer * fSamplesPerBuffer * fFrameSize;
+	uint8* to = fKernelBuffers + buffer * fSamplesPerBuffer * fMediaFrameSize;
+	for (size_t i = 0; i < samples; i++, from += 3, to += 4) {
+		to[0] = 0;
+		to[1] = from[0];
+		to[2] = from[1];
+		to[3] = from[2];
+	}
+}
+
+
 status_t
 Stream::_QueueNextTransfer(size_t queuedBuffer, bool start)
 {
@@ -656,14 +731,21 @@ Stream::_QueueNextTransfer(size_t queuedBuffer, bool start)
 	if (fUseFeedback)
 		packetsCount = _FeedbackPackets(descriptors, dataLength);
 
+	// (the controller takes the data of an outgoing transfer when it is
+	// queued, so a packed one is converted now)
+	uint8* data = fKernelBuffers + bufferSize * queuedBuffer;
+	if (fWireBuffers != NULL) {
+		data = fWireBuffers + bufferSize * queuedBuffer;
+		if (!fIsInput)
+			_PackBuffer(queuedBuffer);
+	}
+
 	TRACE(DTA, "buffers:%#010x[%#x]\ndescrs:%#010x[%#x]\n",
-		fKernelBuffers + bufferSize * queuedBuffer, dataLength,
-		descriptors, packetsCount);
+		data, dataLength, descriptors, packetsCount);
 
 	status_t status = gUSBModule->queue_isochronous(fStreamEndpoint,
-		fKernelBuffers + bufferSize * queuedBuffer, dataLength,
-		descriptors, packetsCount, &fStartingFrame, USB_ISO_ASAP,
-		Stream::_TransferCallback, this);
+		data, dataLength, descriptors, packetsCount, &fStartingFrame,
+		USB_ISO_ASAP, Stream::_TransferCallback, this);
 
 	TRACE(DTA, "frame:%#010x\n", fStartingFrame);
 	return status;
@@ -697,6 +779,8 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 	// not one that is not filled in yet or a newer completion's.
 	size_t completed = (stream->fCurrentBuffer + 1) % kSamplesBufferCount;
 	stream->fCurrentBuffer = completed;
+	if (stream->fIsInput && stream->fWireBuffers != NULL)
+		stream->_UnpackBuffer(completed);
 	int32 sequence = atomic_get(&stream->fCompletionSeq);
 	completion& entry = stream->fCompletions[sequence & (kCompletionRing - 1)];
 	entry.realTime = system_time();
@@ -1008,6 +1092,8 @@ Stream::GetBuffers(multi_buffer_list* List)
 	TypeIFormatDescriptor* format = static_cast<TypeIFormatDescriptor*>(
 		fAlternates[fActiveAlternate]->Format());
 	size_t channelCount = format->fNumChannels;
+	// (what the media node gets: 4 bytes for a packed 3-byte sample)
+	uint32 subframeSize = fMediaFrameSize / channelCount;
 
 	// Fill only what the caller has room for: Buffers holds
 	// request_*_buffers rows of request_*_channels entries, and this stream's
@@ -1035,13 +1121,13 @@ Stream::GetBuffers(multi_buffer_list* List)
 		struct buffer_desc descs[channelCount];
 		for (size_t channel = 0; channel < copyCount; channel++) {
 			// init stride to the same for all buffers
-			uint32 stride = format->fSubframeSize * channelCount;
+			uint32 stride = subframeSize * channelCount;
 			descs[channel].stride = stride;
 
 			size_t bufferSize = (fSamplesCount / kSamplesBufferCount) * stride;
 			descs[channel].base = (char*)fBuffers;
 			descs[channel].base += buffer * bufferSize;
-			descs[channel].base += channel * format->fSubframeSize;
+			descs[channel].base += channel * subframeSize;
 
 			TRACE(DTA, "%d:%d: base:%#010x; stride:%#010x\n", buffer,
 				startChannel + channel, descs[channel].base,
