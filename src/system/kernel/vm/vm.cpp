@@ -1771,7 +1771,9 @@ vm_create_anonymous_area(team_id team, const char *name, addr_t size,
 			doReserveMemory = true;
 			break;
 		case B_ALREADY_WIRED:
-			ASSERT(gKernelStartup);
+			// Only for the kernel, while it starts.
+			if (!kernel || !gKernelStartup)
+				return B_BAD_VALUE;
 			// The used memory will already be accounted for.
 			reservedMemory = size;
 			break;
@@ -6412,12 +6414,18 @@ transfer_area(area_id id, void** _address, uint32 addressSpec, team_id target,
 
 	area_id clonedArea = vm_clone_area(target, info.name, _address,
 		addressSpec, info.protection, REGION_NO_PRIVATE_MAP, id, kernel);
-	if (clonedArea < 0)
+	if (clonedArea < 0) {
+		// Don't leave the area cloneable by everyone.
+		if (!kernel)
+			vm_set_area_protection(id, info.protection, kernel);
 		return clonedArea;
+	}
 
 	status = vm_delete_area(info.team, id, kernel);
 	if (status != B_OK) {
 		vm_delete_area(target, clonedArea, kernel);
+		if (!kernel)
+			vm_set_area_protection(id, info.protection, kernel);
 		return status;
 	}
 
@@ -6658,6 +6666,9 @@ _user_transfer_area(area_id area, void** userAddress, uint32 addressSpec,
 	if (restricted != B_OK)
 		return restricted;
 
+	if (addressSpec == B_EXACT_ADDRESS && IS_KERNEL_ADDRESS(address))
+		return B_BAD_VALUE;
+
 	area_id newArea = transfer_area(area, &address, addressSpec, target, false);
 	if (newArea < B_OK)
 		return newArea;
@@ -6701,6 +6712,9 @@ _user_clone_area(const char* userName, void** userAddress, uint32 addressSpec,
 		if (status != B_OK)
 			return status;
 	}
+
+	if (addressSpec == B_EXACT_ADDRESS && IS_KERNEL_ADDRESS(address))
+		return B_BAD_VALUE;
 
 	area_id clonedArea = vm_clone_area(VMAddressSpace::CurrentID(), name,
 		&address, addressSpec, protection, REGION_NO_PRIVATE_MAP, sourceArea,
@@ -6783,6 +6797,8 @@ _user_map_file(const char* userName, void** userAddress, uint32 addressSpec,
 	area_id area;
 
 	if ((protection & ~B_USER_AREA_FLAGS) != 0)
+		return B_BAD_VALUE;
+	if (mapping != REGION_PRIVATE_MAP && mapping != REGION_NO_PRIVATE_MAP)
 		return B_BAD_VALUE;
 
 	if (!IS_USER_ADDRESS(userName) || !IS_USER_ADDRESS(userAddress)
