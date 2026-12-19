@@ -19,6 +19,11 @@
 #include "PhysicalMemoryAllocator.h"
 
 
+// How long the cleanup thread gathers unlinked queue heads before it asks the
+// controller whether it is done with them.
+static const bigtime_t kCleanupDelay = 2000;
+
+
 #define CALLED(x...)	TRACE_MODULE("CALLED %s\n", __PRETTY_FUNCTION__)
 
 #define USB_MODULE_NAME	"ehci"
@@ -2850,7 +2855,10 @@ EHCI::FinishTransfers()
 			delete transfer->transfer;
 			delete transfer;
 			transfer = next;
-			release_sem(fCleanupSem);
+			// The cleanup thread waits for the next doorbell anyway: let it
+			// run when we are done rather than switching to it for every
+			// transfer.
+			release_sem_etc(fCleanupSem, 1, B_DO_NOT_RESCHEDULE);
 		}
 	}
 }
@@ -2870,6 +2878,15 @@ EHCI::Cleanup()
 	while (!fStopThreads) {
 		if (acquire_sem(fCleanupSem) != B_OK)
 			continue;
+
+		// Every doorbell costs an interrupt and a round through this thread,
+		// and a stream of small transfers used to ring it once each. Wait a
+		// little so that the queue heads unlinked meanwhile go with this one;
+		// they are only memory waiting to be freed.
+		snooze(kCleanupDelay);
+		int32 pending = 0;
+		if (get_sem_count(fCleanupSem, &pending) == B_OK && pending > 0)
+			acquire_sem_etc(fCleanupSem, pending, B_RELATIVE_TIMEOUT, 0);
 
 		if (!Lock())
 			continue;
