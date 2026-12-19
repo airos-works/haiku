@@ -108,6 +108,8 @@ class SdhciBus {
 									generic_size_t vecOffset,
 									generic_size_t length);
 			bigtime_t			_PollInterval();
+			bool				_SdioDmaReady();
+			void				_RecoverSdioTransfer(const char* reason);
 	static	status_t			_WorkerThread(void*);
 
 	private:
@@ -150,6 +152,14 @@ class SdhciBus {
 			bool				fSdioTransfer;
 				// a command 53 now has this transfer mode:
 			uint16				fSdioTransferMode;
+			// x86: multi-block CMD53 by ADMA2 through a buffer of its own
+			area_id				fSdioDmaArea;
+			uint32*				fSdioDmaTable;
+			phys_addr_t			fSdioDmaTableAddress;
+			uint8*				fSdioDmaBuffer;
+			phys_addr_t			fSdioDmaAddress;
+			bool				fSdioAdmaFailed;
+				// an ADMA error: PIO for the rest of the session
 };
 
 
@@ -186,6 +196,11 @@ const uint32 kSdhciAdmaMaxLength = 32 * 1024;
 const uint32 kSdhciAdmaTableEntries = 4096 / 8;
 const uint32 kSdhciAdmaMaxSegments = 256;
 const uint32 kSdhciAdmaMaxTransfer = 1024 * 1024;
+
+// x86: a multi-block SDIO CMD53 of up to this much goes by ADMA2 through a
+// buffer of the bus' own (an RTL8723BS reads its receive FIFO, up to 16 KiB,
+// in one command); a larger one by PIO.
+const uint32 kSdhciSdioDmaSize = 64 * 1024;
 
 
 class SdhciDevice {

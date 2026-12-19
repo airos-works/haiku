@@ -89,7 +89,13 @@ SdhciBus::SdhciBus(struct registers* registers, uint32_t irq, bool poll,
 	fSdioHandler(NULL),
 	fSdioHandlerData(NULL),
 	fSdioTransfer(false),
-	fSdioTransferMode(0)
+	fSdioTransferMode(0),
+	fSdioDmaArea(-1),
+	fSdioDmaTable(NULL),
+	fSdioDmaTableAddress(0),
+	fSdioDmaBuffer(NULL),
+	fSdioDmaAddress(0),
+	fSdioAdmaFailed(false)
 {
 	B_INITIALIZE_SPINLOCK(&fInterruptLock);
 
@@ -264,6 +270,12 @@ SdhciBus::~SdhciBus()
 		remove_io_interrupt_handler(fIrq, sdhci_generic_interrupt, this);
 	if (fAdmaArea >= B_OK)
 		delete_area(fAdmaArea);
+	if (fSdioDmaArea >= B_OK) {
+		if (!fDMAQuarantined || fRegisters->software_reset.ResetAll())
+			delete_area(fSdioDmaArea);
+		else
+			ERROR("SDIO DMA area retained after failed controller reset\n");
+	}
 	if (fDMAArea >= B_OK) {
 		if (!fDMAQuarantined || fRegisters->software_reset.ResetAll())
 			delete_area(fDMAArea);
@@ -348,6 +360,17 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 	// Note that this should normally never happen: the command line is busy
 	// only during command execution, and we don't leave this function with a
 	// command running.
+	// After a command timed out, the controller can keep the inhibit bit
+	// for a moment after the reset of the command line: give it 50 ms. The
+	// SDIO probe's CMD5 came right after a CMD8 that timed out and was lost
+	// that way (RenkuOS, on a Teclast X98 Air III).
+	if (fRegisters->present_state.CommandInhibit()) {
+		bigtime_t deadline = system_time() + 50000;
+		while (fRegisters->present_state.CommandInhibit()
+			&& system_time() < deadline) {
+			snooze(1000);
+		}
+	}
 	if (fRegisters->present_state.CommandInhibit()) {
 		TRACE_ALWAYS("Command execution impossible, command inhibit\n");
 		return B_BUSY;
@@ -479,6 +502,35 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 	memory_full_barrier();
 
 	status_t status = WaitForCompletion(SDHCI_INT_CMD_CMP, 1000000);
+	for (int stale = 0; status != B_OK && stale < 3
+			&& fCardType == CARD_TYPE_SDIO
+			&& (replyType & Command::kDataPresent) == 0
+			&& replyType != Command::kR1bType; stale++) {
+		// A data error that comes while a command without a data phase runs
+		// belongs to a CMD53 that was given up on (the card goes on for a
+		// moment). It says nothing about this command: Linux ignores it too
+		// ("got data interrupt even though no data operation was in
+		// progress"), and failing the CMD52 lost its good answer (RenkuOS,
+		// RTL8723BS).
+		const uint32 kCommandErrors = SDHCI_INT_COMMAND_TIMEOUT
+			| SDHCI_INT_COMMAND_CRC | SDHCI_INT_COMMAND_END_BIT
+			| SDHCI_INT_COMMAND_INDEX;
+		const uint32 kDataErrors = SDHCI_INT_DATA_TIMEOUT
+			| SDHCI_INT_DATA_CRC | SDHCI_INT_DATA_END | SDHCI_INT_ADMA_ERROR;
+		uint32 result = atomic_get(&fCommandResult);
+		if ((result & kCommandErrors) != 0 || (result & kDataErrors) == 0
+			|| (result & SDHCI_INT_ERROR_MASK & ~kDataErrors) != 0)
+			break;
+		static int32 sStaleLogCount = 0;
+		if (atomic_add(&sStaleLogCount, 1) < 20) {
+			ERROR("command %u: ignoring a stale data error (%#" B_PRIx32
+				")\n", command, result);
+		}
+		fRegisters->software_reset.ResetDataLine();
+		atomic_and(&fCommandResult, ~(int32)(SDHCI_INT_ERROR | kDataErrors
+			| SDHCI_INT_TRANS_CMP));
+		status = WaitForCompletion(SDHCI_INT_CMD_CMP, 1000000);
+	}
 	if (status != B_OK) {
 		if ((atomic_get(&fCommandResult) & SDHCI_INT_ADMA_ERROR) != 0) {
 			ERROR("DMA error: host control %#x, 2 %#x, SDMA address %#"
@@ -917,9 +969,110 @@ SdhciBus::SwitchSdFunction(uint32_t argument, uint8_t data[64])
 }
 
 
-/*!	SDIO CMD53 and its data phase, by PIO through the buffer data port: a
-	byte mode transfer (\a blockCount 0) of \a blockSize bytes, or
-	\a blockCount blocks. The caller has built the argument.
+/*!	x86: sets up the buffer and the ADMA2 table of multi-block CMD53, on the
+	first use. False if the controller has no ADMA2, had an ADMA error, or the
+	memory could not be had: PIO then.
+*/
+bool
+SdhciBus::_SdioDmaReady()
+{
+#if defined(__i386__) || defined(__x86_64__)
+	if (fSdioAdmaFailed)
+		return false;
+	if (fSdioDmaBuffer != NULL)
+		return true;
+	if (fRegisters->host_controller_version.specVersion < 1
+		|| !fRegisters->capabilities.AdvancedDMA()) {
+		fSdioAdmaFailed = true;
+		return false;
+	}
+
+	// the table's page, then the buffer: contiguous, below 4 GiB for 32-bit
+	// ADMA2 (x86 DMA snoops the caches)
+	const size_t size = B_PAGE_SIZE + kSdhciSdioDmaSize;
+	virtual_address_restrictions virtualRestrictions = {};
+	physical_address_restrictions physicalRestrictions = {};
+	physicalRestrictions.high_address = UINT64_C(0x100000000);
+	void* memory;
+	area_id area = create_area_etc(B_SYSTEM_TEAM, "SDHCI SDIO DMA", size,
+		B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0,
+		&virtualRestrictions, &physicalRestrictions, &memory);
+	physical_entry entry;
+	if (area < B_OK || get_memory_map(memory, size, &entry, 1) != B_OK
+		|| entry.size < size
+		|| entry.address > UINT64_C(0x100000000) - size) {
+		if (area >= B_OK)
+			delete_area(area);
+		ERROR("SDIO: no memory for ADMA2, using PIO\n");
+		fSdioAdmaFailed = true;
+		return false;
+	}
+	fSdioDmaArea = area;
+	fSdioDmaTable = (uint32*)memory;
+	fSdioDmaTableAddress = entry.address;
+	fSdioDmaBuffer = (uint8*)memory + B_PAGE_SIZE;
+	fSdioDmaAddress = entry.address + B_PAGE_SIZE;
+	return true;
+#else
+	// arm64 and the others keep PIO: their DMA needs the platform's cache
+	// and address handling, which the SDIO path does not have
+	return false;
+#endif
+}
+
+
+/*!	Brings the controller back after a CMD53 that failed. The card does not
+	know about an error the host saw (a data CRC error, say) and finishes its
+	transfer: wait until it let go of DAT0 (DAT1 is also the card interrupt
+	line in four bit mode), then reset the host's lines, as Linux does. No
+	command goes to the card: an I/O abort through the CCCR left an RTL8723BS
+	in the middle of a receive request, receiving nothing after it (RenkuOS).
+*/
+void
+SdhciBus::_RecoverSdioTransfer(const char* reason)
+{
+	static int32 sLogCount = 0;
+	if (atomic_add(&sLogCount, 1) < 100) {
+		ERROR("SDIO transfer aborted (%s): present %#" B_PRIx32 ", result %#"
+			B_PRIx32 ", ADMA error %#x\n", reason,
+			fRegisters->present_state.Bits(),
+			(uint32)atomic_get(&fCommandResult),
+			fRegisters->adma_error_status);
+	}
+
+	// Intel erratum VLT7: 128 us between an error interrupt and a software
+	// reset
+	spin(150);
+	const uint32 kData0Level = 1 << 20;
+	bigtime_t deadline = system_time() + 5000;
+	while ((fRegisters->present_state.Bits() & kData0Level) == 0
+		&& system_time() < deadline) {
+		spin(10);
+	}
+	RecoverError();
+
+	// The controller must have left the transfer (data inhibit, data line
+	// active, write and read transfer active): a CMD52 right after an abort
+	// was seen to fail with those still set.
+	const uint32 kTransferBits = (1 << 1) | (1 << 2) | (1 << 8) | (1 << 9);
+	for (int attempt = 0; attempt < 3 && fStatus == B_OK
+			&& (fRegisters->present_state.Bits() & kTransferBits) != 0;
+			attempt++) {
+		spin(150);
+		RecoverError();
+	}
+}
+
+
+/*!	SDIO CMD53 and its data phase: a byte mode transfer (\a blockCount 0) of
+	\a blockSize bytes, or \a blockCount blocks. The caller has built the
+	argument.
+	Several blocks go by ADMA2 where the controller has it (x86), as on Linux:
+	by PIO the controller stops the card's clock between blocks for a reader
+	that comes late, and the RTL8723BS answered such pauses with data CRC and
+	end bit errors (RenkuOS, on a Bay Trail tablet). After an ADMA error, PIO
+	is used for the rest of the session. The rest goes by PIO through the
+	buffer data port.
 */
 status_t
 SdhciBus::SdioTransfer(uint32_t argument, bool write, void* _buffer,
@@ -932,23 +1085,71 @@ SdhciBus::SdioTransfer(uint32_t argument, bool write, void* _buffer,
 		return B_BAD_VALUE;
 
 	uint16_t blocks = blockCount == 0 ? 1 : blockCount;
+	size_t length = (size_t)blocks * blockSize;
+	bool adma = blocks > 1 && length <= kSdhciSdioDmaSize
+		&& (blockSize % 4) == 0 && _SdioDmaReady();
+	if (adma) {
+		if (write)
+			memcpy(fSdioDmaBuffer, _buffer, length);
+		// 32-bit ADMA2: valid, transfer data; the length; the address
+		uint32 descriptor = 0;
+		for (size_t done = 0; done < length;
+				done += kSdhciAdmaMaxLength, descriptor++) {
+			uint32 piece = std::min((size_t)kSdhciAdmaMaxLength,
+				length - done);
+			fSdioDmaTable[2 * descriptor] = 0x21 | piece << 16
+				| (done + piece >= length ? 0x02 : 0);
+			fSdioDmaTable[2 * descriptor + 1] = fSdioDmaAddress + done;
+		}
+		memory_full_barrier();
+		fRegisters->host_control.SetDMAMode(HostControl::kAdma32);
+		// as two 32-bit writes: not every controller takes a 64-bit one
+		volatile uint32* admaAddress = (volatile uint32*)
+			((volatile uint8*)fRegisters
+				+ offsetof(struct registers, adma_system_address));
+		admaAddress[0] = (uint32)fSdioDmaTableAddress;
+		admaAddress[1] = 0;
+	}
+
 	fRegisters->block_size.ConfigureTransfer(blockSize,
 		BlockSize::kDmaBoundary512K);
 	fRegisters->block_count = blocks;
 	fSdioTransferMode = (write ? TransferMode::kWrite : TransferMode::kRead)
 		| (blocks > 1 ? TransferMode::kMulti | TransferMode::kBlockCountEnable
-			: 0);
+			: 0)
+		| (adma ? TransferMode::kDmaEnable : 0);
 		// no auto CMD12: CMD53 ends by its count
 
 	fSdioTransfer = true;
 	status_t status = ExecuteCommand(SD_IO_RW_EXTENDED, argument, response);
 	fSdioTransfer = false;
-	if (status != B_OK)
+	if (status != B_OK) {
+		_RecoverSdioTransfer("command failed");
 		return status;
+	}
 	if ((*response & 0xcb00) != 0) {
 		// R5 error flags: there may be no data phase
-		RecoverError();
+		_RecoverSdioTransfer("R5 error");
 		return B_IO_ERROR;
+	}
+
+	if (adma) {
+		status = WaitForCompletion(SDHCI_INT_TRANS_CMP, 1000000);
+		if (status == B_OK) {
+			memory_full_barrier();
+			if (!write)
+				memcpy(_buffer, fSdioDmaBuffer, length);
+			return B_OK;
+		}
+		if ((atomic_get(&fCommandResult) & SDHCI_INT_ADMA_ERROR) != 0) {
+			ERROR("SDIO: ADMA error %#x, using PIO from now on\n",
+				fRegisters->adma_error_status);
+			fSdioAdmaFailed = true;
+		}
+		ERROR("SDIO %s of %u x %u bytes by ADMA2 did not complete: %s\n",
+			write ? "write" : "read", blocks, blockSize, strerror(status));
+		_RecoverSdioTransfer("ADMA2 transfer");
+		return status;
 	}
 
 	uint8* buffer = (uint8*)_buffer;
@@ -958,14 +1159,14 @@ SdhciBus::SdioTransfer(uint32_t argument, bool write, void* _buffer,
 	for (uint16_t block = 0; block < blocks; block++) {
 		while ((fRegisters->present_state.Bits() & ready) == 0) {
 			if ((atomic_get(&fCommandResult) & SDHCI_INT_ERROR_MASK) != 0) {
-				RecoverError();
+				_RecoverSdioTransfer("PIO transfer");
 				return B_IO_ERROR;
 			}
 			if (system_time() >= deadline) {
 				ERROR("SDIO %s: buffer not ready (block %u of %u, present "
 					"%#" B_PRIx32 ")\n", write ? "write" : "read", block,
 					blocks, fRegisters->present_state.Bits());
-				RecoverError();
+				_RecoverSdioTransfer("PIO timeout");
 				return B_TIMED_OUT;
 			}
 			spin(5);
@@ -990,7 +1191,7 @@ SdhciBus::SdioTransfer(uint32_t argument, bool write, void* _buffer,
 	if (status != B_OK) {
 		ERROR("SDIO %s of %u x %u bytes did not complete: %s\n",
 			write ? "write" : "read", blocks, blockSize, strerror(status));
-		RecoverError();
+		_RecoverSdioTransfer("PIO completion");
 	}
 	return status;
 }

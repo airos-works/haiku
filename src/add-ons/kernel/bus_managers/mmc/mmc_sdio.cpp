@@ -174,7 +174,10 @@ MMCBus::_ProbeSdio()
 		status = _SdioDirect(false, 0, SDIO_CCCR_BUS_INTERFACE, 0, &value,
 			false);
 		if (status == B_OK) {
-			value = (value & ~SDIO_BUS_WIDTH_MASK) | SDIO_BUS_WIDTH_4BIT;
+			// with the card detection pull-up on DAT3 off, which the data
+			// transfer needs (SDIO 3.00, 6.9; RenkuOS on an RTL8723BS)
+			value = (value & ~SDIO_BUS_WIDTH_MASK) | SDIO_BUS_WIDTH_4BIT
+				| SDIO_BUS_CD_DISABLE;
 			status = _SdioDirect(true, 0, SDIO_CCCR_BUS_INTERFACE, value,
 				NULL, false);
 		}
