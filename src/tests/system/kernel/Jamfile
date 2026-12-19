@@ -3,15 +3,24 @@ SubDir HAIKU_TOP src tests system kernel ;
 UsePrivateKernelHeaders ;
 UsePrivateHeaders shared ;
 
+SimpleTest scheduler_latency_test : scheduler_latency_test.cpp
+	: [ TargetLibstdc++ ] ;
 SimpleTest thread_affinity_other : thread_affinity_other.cpp ;
 
 SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
+
+if $(TARGET_ARCH) = arm64 {
+	SimpleTest arm64_debugger_test : arm64_debugger_test.cpp ;
+}
 
 SimpleTest fibo_load_image : fibo_load_image.cpp ;
 SimpleTest fibo_fork : fibo_fork.cpp ;
 SimpleTest fibo_exec : fibo_exec.cpp ;
 
+SimpleTest exec_from_thread_test : exec_from_thread_test.cpp ;
+
 SimpleTest fifo_poll_test : fifo_poll_test.cpp ;
+SimpleTest fifo_nonblocking_eof_test : fifo_nonblocking_eof_test.cpp ;
 
 # kevent() adding a directory freed an event that was queued
 # (airos-works/haiku#183)
@@ -27,6 +36,9 @@ SimpleTest msync_large_offset_test : msync_large_offset_test.cpp ;
 SimpleTest durable_write : durable_write.cpp ;
 
 SimpleTest illegal_instruction_test : illegal_instruction_test.cpp ;
+SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
+
+SimpleTest cpu_timer_disarmed_test : cpu_timer_disarmed_test.c ;
 
 SimpleTest signal_fpu_test : signal_fpu_test.cpp ;
 SimpleTest signal_suspend_resume_test : signal_suspend_resume_test.cpp ;
@@ -163,6 +175,11 @@ SimpleTest node_monitor_test :
 	: be
 ;
 
+SimpleTest mlock_split_race_test : mlock_split_race_test.c ;
+
+SimpleTest mlock_truncate_race_test : mlock_truncate_race_test.c ;
+SimpleTest mlock_race_test : mlock_race_test.c ;
+
 SimpleTest path_resolution_test : path_resolution_test.cpp ;
 
 SimpleTest port_close_test_1 : port_close_test_1.cpp ;
@@ -184,6 +201,8 @@ SimpleTest port_wakeup_test_9 : port_wakeup_test_9.cpp ;
 
 SimpleTest null_poll_test : null_poll_test.cpp ;
 
+SimpleTest runtime_loader_stderr_test : runtime_loader_stderr_test.cpp ;
+
 SimpleTest select_check : select_check.cpp ;
 SimpleTest select_close_test : select_close_test.cpp ;
 
@@ -202,6 +221,8 @@ SimpleTest poll_timeout_test : poll_timeout_test.cpp ;
 SimpleTest poll_events_test : poll_events_test.cpp : network ;
 
 SimpleTest sem_acquire_test1 : sem_acquire_test1.cpp : be ;
+
+SimpleTest setrlimit_core_test : setrlimit_core_test.cpp ;
 
 SimpleTest spinlock_contention : spinlock_contention.cpp ;
 

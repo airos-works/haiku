@@ -154,6 +154,8 @@ fork(void)
 
 	// call preparation hooks
 	call_fork_hooks(sPrepareHooks);
+	// the child must not see environ halfway through a setenv()
+	__env_before_fork();
 	__heap_before_fork();
 
 	thread = _kern_fork();
@@ -167,6 +169,7 @@ fork(void)
 		mutex_init(&sForkLock, FORK_LOCK_NAME);
 		__gRuntimeLoader->reinit_after_fork();
 		__heap_after_fork_child();
+		__env_after_fork_child();
 		__reinit_pwd_backend_after_fork();
 		__libio_reinit_locks_after_fork(lockOwnerID);
 
@@ -174,6 +177,7 @@ fork(void)
 	} else {
 		// we are the parent
 		__heap_after_fork_parent();
+		__env_after_fork_parent();
 		call_fork_hooks(sParentHooks);
 		mutex_unlock(&sForkLock);
 	}
@@ -195,17 +199,31 @@ vfork(void)
 {
 	// Unlike fork(), no pre- and post-fork hooks are called: the child may
 	// only exec or _exit. But exec allocates memory (it flattens the
-	// arguments and environment), so the heap's locks are taken around the
-	// fork and set up again in the child, as fork() does: a child forked
-	// while another thread held one of them waited for it forever. That hung
-	// net_server's posix_spawn() of its services at boot on the ROCK 5 ITX,
-	// and with it the network configuration.
+	// arguments and environment) and posix_spawnp() calls getenv(), so the
+	// env and heap locks are taken around the fork, in setenv()'s order, and
+	// set up again in the child, as fork() does: a child forked while another
+	// thread held one of them waited for it forever. That hung net_server's
+	// posix_spawn() of its services at boot on the ROCK 5 ITX, and with it
+	// the network configuration.
+	thread_id thread;
+
+	defer_signals();
+	__env_before_fork();
 	__heap_before_fork();
-	thread_id thread = _kern_fork();
-	if (thread == 0)
+
+	thread = _kern_fork();
+	if (thread == 0) {
+		// we are the child
 		__heap_after_fork_child();
-	else
+		__env_after_fork_child();
+	} else {
+		// we are the parent
 		__heap_after_fork_parent();
+		__env_after_fork_parent();
+	}
+
+	undefer_signals();
+
 	if (thread < 0) {
 		// something went wrong
 		__set_errno(thread);

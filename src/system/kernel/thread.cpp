@@ -776,13 +776,26 @@ enter_userspace(Thread* thread, UserThreadEntryArguments* args)
 	} else {
 		// This is a fork()ed thread.
 
-		// Update select TLS values, do not clear the whole array.
-		arch_cpu_enable_user_access();
+		// Update select TLS values, do not clear the whole array. The TLS
+		// page is still shared copy-on-write with the parent, and the fault
+		// that copies it fails when memory is short. Go through
+		// user_memcpy(), so that this fails the thread instead of being an
+		// unhandled page fault in kernel space.
 		addr_t* userTls = (addr_t*)thread->user_local_storage;
-		ASSERT(userTls[TLS_BASE_ADDRESS_SLOT] == thread->user_local_storage);
-		userTls[TLS_THREAD_ID_SLOT] = tls[TLS_THREAD_ID_SLOT];
-		userTls[TLS_USER_THREAD_SLOT] = tls[TLS_USER_THREAD_SLOT];
-		arch_cpu_disable_user_access();
+#if KDEBUG
+		addr_t base;
+		if (user_memcpy(&base, &userTls[TLS_BASE_ADDRESS_SLOT], sizeof(base))
+				== B_OK) {
+			ASSERT(base == thread->user_local_storage);
+		}
+#endif
+		if (user_memcpy(&userTls[TLS_THREAD_ID_SLOT], &tls[TLS_THREAD_ID_SLOT],
+				sizeof(addr_t)) != B_OK
+			|| user_memcpy(&userTls[TLS_USER_THREAD_SLOT],
+				&tls[TLS_USER_THREAD_SLOT], sizeof(addr_t)) != B_OK) {
+			free(args->forkArgs);
+			return B_BAD_ADDRESS;
+		}
 
 		// Copy the fork args onto the stack and free them.
 		arch_fork_arg archArgs = *args->forkArgs;
@@ -912,6 +925,13 @@ create_thread_user_stack(Team* team, Thread* thread, void* _stackBase,
 		if (stackSize < MIN_USER_STACK_SIZE)
 			return B_BAD_VALUE;
 
+		// The whole stack must be in userland.
+		if ((addr_t)stackBase + stackSize < (addr_t)stackBase
+			|| !IS_USER_ADDRESS((addr_t)stackBase + stackSize - 1)) {
+			return B_BAD_ADDRESS;
+		}
+
+		guardSize = 0;
 		stackSize -= TLS_SIZE;
 	} else {
 		// No user-defined stack -- allocate one. For non-main threads the stack
@@ -1362,10 +1382,14 @@ send_data_etc(thread_id id, int32 code, const void *buffer, size_t bufferSize,
 	void* data;
 	if (bufferSize > 0) {
 		data = malloc(bufferSize);
-		if (data == NULL)
+		if (data == NULL) {
+			// give the write slot back, so later senders do not block
+			release_sem(cachedSem);
 			return B_NO_MEMORY;
+		}
 		if (user_memcpy(data, buffer, bufferSize) != B_OK) {
 			free(data);
+			release_sem(cachedSem);
 			return B_BAD_DATA;
 		}
 	} else
@@ -2614,6 +2638,11 @@ thread_reset_for_exec(void)
 	// reset signals
 	thread->ResetSignalsOnExec();
 
+	// An exec handed over to the main thread can interrupt a syscall, which
+	// must not be restarted in the new image.
+	atomic_and(&thread->flags,
+		~(THREAD_FLAGS_RESTART_SYSCALL | THREAD_FLAGS_SYSCALL_RESTARTED));
+
 	// reset thread CPU time clock
 	InterruptsSpinLocker timeLocker(thread->time_lock);
 	thread->cpu_clock_offset = -thread->CPUTime(false);
@@ -3219,8 +3248,12 @@ user_unblock_thread(thread_id threadID, status_t status)
 	BReference<Thread> threadReference(thread, true);
 	ThreadLocker threadLocker(thread, true);
 
-	if (thread->user_thread == NULL)
+	// The thread's user_thread is only accessible in its own team's address
+	// space, so only threads of the caller's team can be unblocked.
+	if (thread->user_thread == NULL
+		|| thread->team != thread_get_current_thread()->team) {
 		return B_NOT_ALLOWED;
+	}
 
 	InterruptsSpinLocker locker(thread->scheduler_lock);
 

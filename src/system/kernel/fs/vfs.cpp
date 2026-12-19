@@ -2193,8 +2193,8 @@ get_root_vnode(bool kernel)
 	Neither the returned path nor the leaf name can be expected to be
 	canonical.
 
-	\param path The path to be analyzed. Must be able to store at least one
-		   additional character.
+	\param path The path to be analyzed. Must be a buffer of
+		   B_PATH_NAME_LENGTH bytes.
 	\param filename The buffer into which the leaf name will be written.
 		   Must be of size B_FILE_NAME_LENGTH at least.
 	\return \c B_OK, if everything went fine, \c B_NAME_TOO_LONG, if the leaf
@@ -2234,6 +2234,11 @@ get_dir_path_and_leaf(char* path, char* filename)
 
 		// normal leaf: replace the leaf portion of the path with a '.'
 		if (strlcpy(filename, last, B_FILE_NAME_LENGTH) >= B_FILE_NAME_LENGTH)
+			return B_NAME_TOO_LONG;
+
+		// "./" is one character longer than a one character leaf: it must
+		// still fit the B_PATH_NAME_LENGTH buffer of every caller.
+		if ((size_t)(last - path) + 3 > B_PATH_NAME_LENGTH)
 			return B_NAME_TOO_LONG;
 
 		last[0] = '.';
@@ -3945,13 +3950,14 @@ restart:
 	if (volume->sub_volume != NULL || publishSpecialSubNode) {
 		locker.Unlock();
 
-		fs_volume* subVolume = volume;
-		if (volume->sub_volume != NULL) {
-			while (status == B_OK && subVolume->sub_volume != NULL) {
-				subVolume = subVolume->sub_volume;
-				status = subVolume->ops->create_sub_vnode(subVolume, vnodeID,
-					vnode);
-			}
+		// the deepest layer whose sub vnode has been created
+		fs_volume* lastCreated = volume;
+		while (status == B_OK && lastCreated->sub_volume != NULL) {
+			fs_volume* subVolume = lastCreated->sub_volume;
+			status = subVolume->ops->create_sub_vnode(subVolume, vnodeID,
+				vnode);
+			if (status == B_OK)
+				lastCreated = subVolume;
 		}
 
 		if (status == B_OK && publishSpecialSubNode)
@@ -3959,9 +3965,9 @@ restart:
 
 		if (status != B_OK) {
 			// error -- clean up the created sub vnodes
-			while (subVolume->super_volume != volume) {
-				subVolume = subVolume->super_volume;
-				subVolume->ops->delete_sub_vnode(subVolume, vnode);
+			while (lastCreated != volume) {
+				lastCreated->ops->delete_sub_vnode(lastCreated, vnode);
+				lastCreated = lastCreated->super_volume;
 			}
 		}
 
@@ -6921,7 +6927,7 @@ common_fcntl(int fd, int op, size_t argument, bool kernel)
 		case F_DUPFD_CLOEXEC:
 		case F_DUPFD_CLOFORK:
 		{
-			status = new_fd_etc(context, descriptor.Get(), (int)argument);
+			status = dup_fd_etc(context, descriptor.Get(), (int)argument);
 			if (status >= 0) {
 				rw_lock_write_lock(&context->lock);
 				if (op == F_DUPFD_CLOEXEC)
@@ -10934,6 +10940,10 @@ _user_change_root(const char* userPath)
 	status_t status = path_to_vnode(path, true, vnode, NULL, false);
 	if (status != B_OK)
 		return status;
+
+	// the new root must be a directory
+	if (!S_ISDIR(vnode->Type()))
+		return B_NOT_A_DIRECTORY;
 
 	// set the new root
 	struct io_context* context = get_current_io_context(false);

@@ -288,6 +288,11 @@ struct PageReservationWaiter
 	uint32	dontTouch;		// reserve not to touch
 	uint32	requested;		// total pages requested
 	uint32	reserved;		// pages reserved so far
+	ConditionVariable condition;
+		// Notified once the waiter has all its pages. Not thread_unblock():
+		// the waiting thread may be in another wait when it is served (the
+		// page daemon semaphore's mutex in WakeUp(), say), which a
+		// thread_unblock() would end instead of ours.
 
 	bool operator<(const PageReservationWaiter& other) const
 	{
@@ -1573,7 +1578,7 @@ wake_up_page_reservation_waiters()
 			return;
 
 		sPageReservationWaiters.Remove(waiter);
-		thread_unblock(waiter->thread, B_OK);
+		waiter->condition.NotifyAll(B_OK);
 	}
 }
 
@@ -2733,7 +2738,13 @@ reserve_pages(uint32 missing, int priority, bool dontWait)
 			return 0;
 
 		if (sUnsatisfiedPageReservations == 0) {
-			missing -= free_cached_pages(missing, dontWait);
+			// Never wait for a page's cache lock here: every thread that
+			// reserves walks the cached queue from its head, so they queue on
+			// one cache's lock after another and mostly find the page gone
+			// once they get it. Pages of a locked cache are skipped, as the
+			// page daemon's full scan does; if too few are left, we wait for
+			// the daemon below.
+			missing -= free_cached_pages(missing, true);
 			if (missing == 0)
 				return 0;
 		}
@@ -2790,8 +2801,9 @@ reserve_pages(uint32 missing, int priority, bool dontWait)
 
 		sPageReservationWaiters.InsertBefore(otherWaiter, &waiter);
 
-		thread_prepare_to_block(waiter.thread, 0, THREAD_BLOCK_TYPE_OTHER,
-			"waiting for pages");
+		waiter.condition.Init(&waiter, "waiting for pages");
+		ConditionVariableEntry entry;
+		waiter.condition.Add(&entry);
 
 		if (notifyDaemon)
 			sPageDaemonCondition.WakeUp();
@@ -2799,7 +2811,11 @@ reserve_pages(uint32 missing, int priority, bool dontWait)
 		pageDeficitLocker.Unlock();
 
 		low_resource(B_KERNEL_RESOURCE_PAGES, missing, B_RELATIVE_TIMEOUT, 0);
-		thread_block();
+		entry.Wait();
+
+		// Whoever served us holds the lock until it's done with the waiter,
+		// which lives on our stack.
+		pageDeficitLocker.Lock();
 
 		ASSERT(waiter.requested == waiter.reserved);
 		return 0;

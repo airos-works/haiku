@@ -15,6 +15,7 @@
 #include <fs_cache.h>
 
 #include <condition_variable.h>
+#include <driver_settings.h>
 #include <file_cache.h>
 #include <generic_syscall.h>
 #include <low_resource_manager.h>
@@ -860,6 +861,11 @@ do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 		if (lastOffset > startOffset) {
 			// don't return the error, but treat this as a partial read/write
 			*_size = lastOffset - startOffset;
+
+			// unless cache_io() can retry the rest: a fault on the buffer
+			// may have failed only because it could not wait for a page
+			if (error == B_BUSY || error == B_BAD_ADDRESS)
+				return error;
 			return B_OK;
 		}
 
@@ -893,6 +899,18 @@ do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 					if (page == NULL || page->State() != PAGE_STATE_MODIFIED)
 						toModified++;
 				}
+
+				// The wait unlocks the cache. Write the pages we found missing
+				// so far first: a page fault through a mapping of the file
+				// could insert a page among them meanwhile, and
+				// write_to_cache() would then insert a second page at that
+				// offset.
+				status = satisfy_cache_io(ref, function, offset,
+					buffer, useBuffer, pageOffset, bytesLeft, reservePages,
+					lastOffset, lastBuffer, lastPageOffset, lastLeft,
+					lastReservedPages, &reservation);
+				if (status != B_OK)
+					return partial(status);
 
 				// Not for ever, though: our caller usually holds locks of
 				// its file system (BFS its journal, for a write that grows
@@ -1170,25 +1188,51 @@ cache_io(void* ref, off_t offset, addr_t buffer,
 			*_size = 0;
 		}
 
+		// Lock and retry one chunk at a time, the same size do_cache_io()
+		// works in: wired pages can't be paged out, so wiring all of a large
+		// request at once could take every free page and leave us waiting
+		// for one that never comes.
 		const uint32 lockFlags = doWrite ? 0 : B_READ_DEVICE;
-		const size_t lockSize = retrySize;
-		status = lock_memory((void*)retryBuffer, lockSize, lockFlags);
+		const size_t kMaxRetryChunk = MAX_IO_VECS * B_PAGE_SIZE;
 
-		if (status == B_OK) {
+		status = B_OK;
+		while (retrySize > 0) {
+			const size_t lockSize = min_c(retrySize, kMaxRetryChunk);
+			status = lock_memory((void*)retryBuffer, lockSize, lockFlags);
+			if (status != B_OK) {
+				if (status != B_NO_MEMORY) {
+					// The buffer cannot be used (e.g. it is read-only, and we
+					// are reading). Report that like any other bad buffer.
+					status = B_BAD_ADDRESS;
+				}
+				break;
+			}
+
+			size_t chunkDone = lockSize;
 			thread_get_current_thread()->page_fault_waits_allowed--;
-			status = do_cache_io(ref, retryOffset, retryBuffer, &retrySize, doWrite);
+			status = do_cache_io(ref, retryOffset, retryBuffer, &chunkDone,
+				doWrite);
 			thread_get_current_thread()->page_fault_waits_allowed++;
 
 			unlock_memory((void*)retryBuffer, lockSize, lockFlags);
+
+			if (status != B_OK && chunkDone == lockSize) {
+				// do_cache_io() leaves the size alone when it made no progress
+				chunkDone = 0;
+			}
+
+			*_size += chunkDone;
+			retryOffset += chunkDone;
+			retryBuffer += chunkDone;
+			retrySize -= chunkDone;
+
+			// stop on an error or a short transfer (end of file)
+			if (status != B_OK || chunkDone < lockSize)
+				break;
 		}
 
-		if (status != B_OK) {
-			if (*_size != 0)
-				return B_OK;
-			return status;
-		}
-
-		*_size += retrySize;
+		if (status != B_OK && *_size != 0)
+			return B_OK;
 	}
 
 	return status;
@@ -1541,12 +1585,25 @@ cache_node_launched(size_t argCount, char*  const* args)
 extern "C" status_t
 file_cache_init_post_boot_device(void)
 {
-	// ToDo: get cache module out of driver settings
+	// A cache module (as file_cache/launch_speedup/v1, which no image
+	// includes) is only looked for when the kernel settings name one, with
+	// "file_cache_module <name>"
+	void* handle = load_driver_settings("kernel");
+	if (handle == NULL)
+		return B_OK;
 
-	if (get_module("file_cache/launch_speedup/v1",
-			(module_info**)&sCacheModule) == B_OK) {
-		dprintf("** opened launch speedup: %" B_PRId64 "\n", system_time());
+	// Like CACHE_SET_MODULE, only accept a cache module: any other module
+	// would be called through the cache hooks
+	const char* name = get_driver_parameter(handle, "file_cache_module", NULL,
+		NULL);
+	if (name != NULL) {
+		if (strncmp(name, CACHE_MODULES_NAME, strlen(CACHE_MODULES_NAME)) != 0)
+			dprintf("file_cache: %s is not a cache module\n", name);
+		else if (get_module(name, (module_info**)&sCacheModule) == B_OK)
+			dprintf("file_cache: using cache module %s\n", name);
 	}
+
+	unload_driver_settings(handle);
 	return B_OK;
 }
 

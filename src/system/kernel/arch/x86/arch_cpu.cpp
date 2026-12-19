@@ -118,6 +118,8 @@ static addr_t sDoubleFaultStacks = 0;
 uint64 gKernelEntryTSC = 0;
 	// time stamp counter when the kernel was entered, see x86_init_tsc()
 static const size_t kDoubleFaultStackSize = 4096;	// size per CPU
+	// The same area also holds one debug exception stack per CPU, after the
+	// double fault stacks (see x86_get_debug_exception_stack()).
 
 static x86_cpu_module_info* sCpuModule;
 
@@ -1473,6 +1475,18 @@ x86_get_double_fault_stack(int32 cpu, size_t* _size)
 }
 
 
+/*!	Returns the stack the debug exception (vector 1) starts on. Its handler
+	leaves it at once (see debug_exception_entry in interrupts.S).
+*/
+void*
+x86_get_debug_exception_stack(int32 cpu, size_t* _size)
+{
+	*_size = kDoubleFaultStackSize;
+	return (void*)(sDoubleFaultStacks
+		+ kDoubleFaultStackSize * (smp_get_num_cpus() + cpu));
+}
+
+
 /*!	If on a double fault stack, returns the index of the current CPU.
 	Otherwise, returns -1.
 */
@@ -1505,7 +1519,7 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 
 		// We can't allocate pages at this stage in the boot process, only virtual addresses.
 		sDoubleFaultStacks = vm_allocate_early(args,
-			kDoubleFaultStackSize * smp_get_num_cpus(), 0, 0, 0);
+			kDoubleFaultStackSize * 2 * smp_get_num_cpus(), 0, 0, 0);
 	}
 
 	// On SMP system we want to synchronize the CPUs' TSCs, so system_time()
@@ -1737,7 +1751,7 @@ arch_cpu_init_post_vm(kernel_args* args)
 	// allocate the area for the double fault stacks
 	area_id stacks = create_area("double fault stacks",
 		(void**)&sDoubleFaultStacks, B_EXACT_ADDRESS,
-		kDoubleFaultStackSize * smp_get_num_cpus(),
+		kDoubleFaultStackSize * 2 * smp_get_num_cpus(),
 		B_FULL_LOCK, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
 	if (stacks < B_OK)
 		panic("failed to create double fault stacks area: %" B_PRId32, stacks);

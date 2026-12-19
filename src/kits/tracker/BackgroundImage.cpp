@@ -53,6 +53,7 @@ All rights reserved.
 #include <ViewPrivate.h>
 
 #include <algorithm>
+#include <new>
 #include <vector>
 
 #include "BackgroundImage.h"
@@ -454,12 +455,17 @@ BackgroundImage::GetBackgroundImage(const BNode* node, bool isDesktop)
 		return NULL;
 
 	BMessage container;
-	char* buffer = new char[info.size];
+	char* buffer = new(std::nothrow) char[info.size];
+	if (buffer == NULL)
+		return NULL;
 
 	status_t error = node->ReadAttr(kBackgroundImageInfo, info.type, 0,
 		buffer, (size_t)info.size);
-	if (error == info.size)
-		error = container.Unflatten(buffer);
+	if (error == info.size) {
+		// bounded by the attribute's size, not by the size the data claims
+		BMemoryIO stream(buffer, (size_t)info.size);
+		error = container.Unflatten(&stream);
+	}
 
 	delete[] buffer;
 

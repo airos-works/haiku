@@ -374,7 +374,10 @@ update_int_load(io_vector& vector)
 	compute_load(vector.last_measure_time, vector.last_measure_active,
 		vector.load, system_time());
 
-	if (oldLoad != vector.load)
+	// The vector can have been freed since its handlers ran: the vector lock
+	// isn't held here. free_io_interrupt_vectors() clears assigned_cpu with
+	// the load lock held, so it can't change under us.
+	if (oldLoad != vector.load && vector.assigned_cpu != NULL)
 		atomic_add(&vector.assigned_cpu->load, vector.load - oldLoad);
 
 	release_spinlock(&vector.load_lock);
@@ -906,7 +909,11 @@ free_io_interrupt_vectors(int32 count, int32 startVector)
 			continue;
 		}
 
+		// An interrupt that came in just before its handler was removed can
+		// still be updating the load of this vector, without the vector lock.
+		SpinLocker loadLocker(vector.load_lock);
 		vector.assigned_cpu = NULL;
+		loadLocker.Unlock();
 		vector.allocated = false;
 	}
 }

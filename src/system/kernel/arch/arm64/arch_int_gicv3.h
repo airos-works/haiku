@@ -50,6 +50,8 @@ private:
 	GICv3LpiProvider* fIts = nullptr;
 	spinlock fRoutingLock = B_SPINLOCK_INITIALIZER;
 
+	int32 fGicrIndex[SMP_MAX_CPUS]; // redistributor of each CPU
+
 	bool _InitGenericIts(phys_addr_t redistributor);
 
 	// Register accessors.

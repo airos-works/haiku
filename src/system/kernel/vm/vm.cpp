@@ -842,7 +842,9 @@ intersect_area(VMArea* area, addr_t& address, addr_t& size, addr_t& offset)
 	area, it is deleted. If it covers the beginning or the end, the area is
 	resized accordingly. If the range covers some part in the middle of the
 	area, it is split in two; in this case the second area is returned via
-	\a _secondArea (the variable is left untouched in the other cases).
+	\a _secondArea (the variable is left untouched in the other cases). The
+	pages behind the cut stay mapped, and their mappings and wired ranges move
+	to the second area.
 	The address space must be write locked.
 	The caller must ensure that no part of the given range is wired.
 */
@@ -998,8 +1000,10 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 	const addr_t secondSize = area->Size() - offset - size;
 	const off_t secondCacheOffset = area->cache_offset + (secondBase - area->Base());
 
-	// unmap pages
-	unmap_pages(area, address, area->Size() - firstNewSize);
+	// Unmap the cut range only. The pages behind it stay mapped and move to
+	// the second area below: an I/O may have them wired (lock_memory_etc())
+	// and find them through the page tables while it runs.
+	unmap_pages(area, address, size);
 
 	// resize the area
 	status_t error = addressSpace->ResizeArea(area, firstNewSize,
@@ -1146,6 +1150,31 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 		cache->AcquireRefLocked();
 	}
 
+	// Hand the second area its mappings and wired ranges (the cut range has
+	// none). They are unwired by address, which leads there now. A driver may
+	// keep user memory wired while the program frees other memory of the same
+	// area, as malloc's page areas do (a GPU driver's user pointer objects),
+	// and an I/O in flight translates its pages through the page tables.
+	if (onlyCacheUser) {
+		// Pages of the source caches may be mapped too.
+		cacheChainLocker.LockAllSourceCaches();
+	}
+	if (area->wiring == B_NO_LOCK) {
+		VMTranslationMap* map = addressSpace->TranslationMap();
+		map->Lock();
+		for (VMAreaMappings::Iterator it = area->mappings.GetIterator();
+				vm_page_mapping* mapping = it.Next();) {
+			if (virtual_page_address(area, mapping->page) < secondBase)
+				continue;
+
+			it.Remove();
+			mapping->area = secondArea;
+			secondArea->mappings.Add(mapping);
+		}
+		map->Unlock();
+	}
+	area->TransferWiredRanges(secondArea, secondBase);
+
 	if (area->page_protections != NULL) {
 		// Copy the protection bits of the first area.
 		const size_t areaBytes = area_page_protections_size(area->Size());
@@ -1168,15 +1197,6 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 		// We don't need this anymore.
 		free_etc(areaOldProtections, allocationFlags);
 	}
-
-	// Wired ranges of the end section (the cut range has none) belong to the
-	// second area now: they are unwired by address, which leads there. A
-	// driver may keep user memory wired while the program frees other memory
-	// of the same area, as malloc's page areas do (a GPU driver's user
-	// pointer objects: libroot's allocator cutting a freed chunk out of the
-	// middle of the area that also holds the object's pages). The wired
-	// pages themselves stay wired, if no longer mapped until touched again.
-	area->TransferWiredRanges(secondArea, secondBase);
 
 	if (_secondArea != NULL)
 		*_secondArea = secondArea;
@@ -1227,11 +1247,24 @@ vm_unmap_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size
 
 
 static status_t
-discard_area_range(VMArea* area, addr_t address, addr_t size)
+discard_area_range(VMArea* area, addr_t address, addr_t size, bool kernel)
 {
 	addr_t offset;
 	if (!intersect_area(area, address, size, offset))
 		return B_OK;
+
+	// Userland can't touch kernel areas (the user area, the commpage). A
+	// protection_max of 0 means no restriction, as in vm_set_area_protection().
+	if (!kernel && ((area->protection & B_KERNEL_AREA) != 0
+		|| (area->protection_max != 0
+			&& (area->protection_max & B_WRITE_AREA) == 0))) {
+		return B_NOT_ALLOWED;
+	}
+
+	// Locked areas keep their pages, which a driver may be using, and shared
+	// memory keeps its data (MADV_REMOVE is for dropping that).
+	if (area->wiring != B_NO_LOCK || (area->protection & B_SHARED_AREA) != 0)
+		return B_NOT_ALLOWED;
 
 	// If someone else uses the area's cache or it's not an anonymous cache, we
 	// can't discard.
@@ -1255,13 +1288,17 @@ discard_area_range(VMArea* area, addr_t address, addr_t size)
 		// See if the commitment can be shrunken after the pages are discarded.
 		const off_t areaCacheBase = area->Base() - area->cache_offset;
 		const off_t endAddress = address + size;
+		// like compute_area_page_commitment()
+		const uint32 commitProtection
+			= B_WRITE_AREA | (cache->source == NULL ? B_READ_AREA : 0);
 		for (off_t pageAddress = address; pageAddress < endAddress; pageAddress += B_PAGE_SIZE) {
 			if (cache->LookupPage(pageAddress - areaCacheBase) == NULL)
 				continue;
 
-			const bool isWritable
-				= (get_area_page_protection(area, pageAddress) & B_WRITE_AREA) != 0;
-			if (!isWritable)
+			const bool isCommitted
+				= (get_area_page_protection(area, pageAddress)
+					& commitProtection) != 0;
+			if (!isCommitted)
 				commitmentChange -= B_PAGE_SIZE;
 		}
 	}
@@ -1286,7 +1323,7 @@ discard_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size,
 	for (VMAddressSpace::AreaRangeIterator it
 		= addressSpace->GetAreaRangeIterator(address, size);
 			VMArea* area = it.Next();) {
-		status_t error = discard_area_range(area, address, size);
+		status_t error = discard_area_range(area, address, size, kernel);
 		if (error != B_OK)
 			return error;
 	}
@@ -1771,7 +1808,9 @@ vm_create_anonymous_area(team_id team, const char *name, addr_t size,
 			doReserveMemory = true;
 			break;
 		case B_ALREADY_WIRED:
-			ASSERT(gKernelStartup);
+			// Only for the kernel, while it starts.
+			if (!kernel || !gKernelStartup)
+				return B_BAD_VALUE;
 			// The used memory will already be accounted for.
 			reservedMemory = size;
 			break;
@@ -2967,9 +3006,20 @@ delete_area(VMAddressSpace* addressSpace, VMArea* area,
 	}
 
 	if (!area->cache->temporary) {
+		// UnmapArea() has moved the area's modified flags to its pages, so
+		// write back only the area's range, and only the pages marked
+		// modified. Pages still mapped elsewhere are written when those
+		// mappings go, or by the page writer. Asking every mapping of every
+		// page of the whole cache made each unmap cost O(pages * mappings).
 		// (the pages someone has busy go to the page writer: we may hold
 		// the lock of the address space they are being copied to)
-		area->cache->WriteModified(false);
+		VMCache* cache = area->cache;
+		cache->Lock();
+		vm_page_write_modified_page_range(cache,
+			area->cache_offset >> PAGE_SHIFT,
+			(area->cache_offset + area->Size() + B_PAGE_SIZE - 1) >> PAGE_SHIFT,
+			false, true);
+		cache->Unlock();
 	}
 
 	uint32 allocationFlags = addressSpace == VMAddressSpace::Kernel()
@@ -5478,8 +5528,18 @@ vm_resize_area(area_id areaID, size_t newSize, bool kernel)
 					|= current->address_space == VMAddressSpace::Kernel();
 			}
 		} else {
-			// We're shrinking the areas, so we must make sure the affected
-			// ranges are not wired.
+			// Shrinking unmaps the end of every area of this cache. Only the
+			// kernel may do that to an area of another team: that team may
+			// be using the memory, and would fault on the pages that go.
+			if (!kernel) {
+				for (VMArea* current = cache->areas.First(); current != NULL;
+						current = cache->areas.GetNext(current)) {
+					if (current->address_space->ID() != team)
+						return B_NOT_ALLOWED;
+				}
+			}
+
+			// We must also make sure the affected ranges are not wired.
 			for (VMArea* current = cache->areas.First(); current != NULL;
 					current = cache->areas.GetNext(current)) {
 				anyKernelArea
@@ -5541,10 +5601,17 @@ vm_resize_area(area_id areaID, size_t newSize, bool kernel)
 				area->page_protections = newProtections;
 
 				if (oldSize < newSize) {
-					// init the additional page protections to that of the area
+					// Init the additional page protections to that of the
+					// area's last page. The area's own protection can't be
+					// used: allocate_area_page_protections() cleared it, so
+					// the new pages would not even be readable (sbrk() into
+					// a data segment whose RELRO page is read-only).
 					uint32 offset = area_page_protections_size(oldSize);
-					uint32 areaProtection = area->protection
-						& (B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA);
+					const size_t lastPage = oldSize / B_PAGE_SIZE - 1;
+					uint32 areaProtection = area->page_protections[lastPage / 2];
+					if (lastPage % 2 != 0)
+						areaProtection >>= 4;
+					areaProtection &= B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA;
 					memset(area->page_protections + offset,
 						areaProtection | (areaProtection << 4), bytes - offset);
 					if ((oldSize / B_PAGE_SIZE) % 2 != 0) {
@@ -5734,6 +5801,7 @@ vm_wire_page(team_id team, addr_t address, bool writable,
 		addressSpace = VMAddressSpace::GetKernel();
 	if (addressSpace == NULL)
 		return B_ERROR;
+	info->addressSpace = addressSpace;
 
 	AddressSpaceReadLocker addressSpaceLocker(addressSpace, true);
 
@@ -5786,9 +5854,13 @@ vm_wire_page(team_id team, addr_t address, bool writable,
 
 		if (error != B_OK) {
 			// The page could not be mapped -- clean up.
+			addressSpaceLocker.Lock();
+			area = info->range.area;
+				// cut_area() may have moved the range to a new area
 			VMCache* cache = vm_area_get_locked_cache(area);
 			area->Unwire(&info->range);
 			cache->ReleaseRefAndUnlock();
+			addressSpaceLocker.Unlock();
 			addressSpace->Put();
 			return error;
 		}
@@ -5811,9 +5883,10 @@ void
 vm_unwire_page(VMPageWiringInfo* info)
 {
 	// lock the address space
-	VMArea* area = info->range.area;
-	AddressSpaceReadLocker addressSpaceLocker(area->address_space, false);
+	AddressSpaceReadLocker addressSpaceLocker(info->addressSpace, false);
 		// takes over our reference
+	VMArea* area = info->range.area;
+		// read under the lock: cut_area() may move the range to a new area
 
 	// lock the top cache
 	VMCache* cache = vm_area_get_locked_cache(area);
@@ -5934,6 +6007,11 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 			continue;
 		}
 
+		// We may unlock everything below to fault pages in. Until all pages
+		// are wired, an unlock_memory_etc() of the same range from another
+		// thread must not take this range for its own and free it.
+		range->wiringInProgress = true;
+
 		// Lock the area's cache chain and the translation map. Needed to look
 		// up pages and play with their wired count.
 		cacheChainLocker.LockAllSourceCaches();
@@ -5965,6 +6043,8 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 					false, isUser, &page);
 
 				addressSpaceLocker.Lock();
+				area = range->area;
+					// cut_area() may have moved the range to a new area
 				cacheChainLocker.SetTo(vm_area_get_locked_cache(area));
 				cacheChainLocker.LockAllSourceCaches();
 				map->Lock();
@@ -5972,11 +6052,20 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 
 			if (error != B_OK)
 				break;
+
+			if (writable) {
+				// The device writes to the page behind the page tables' back,
+				// so their modified flag won't tell. Without this, a clean
+				// page whose data is also in swap could be dropped after the
+				// I/O, and the old data read back from swap.
+				page->modified = true;
+			}
 		}
 
 		map->Unlock();
 
 		if (error == B_OK) {
+			range->wiringInProgress = false;
 			cacheChainLocker.Unlock();
 		} else {
 			// An error occurred, so abort right here. If the current address
@@ -5994,6 +6083,7 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 				// (a page that could not be faulted in -- no memory left to
 				// commit for it -- used to panic with "no such range" here).
 				range->size = nextAddress - areaStart;
+				range->wiringInProgress = false;
 				cacheChainLocker.Unlock();
 			}
 
@@ -6412,12 +6502,18 @@ transfer_area(area_id id, void** _address, uint32 addressSpec, team_id target,
 
 	area_id clonedArea = vm_clone_area(target, info.name, _address,
 		addressSpec, info.protection, REGION_NO_PRIVATE_MAP, id, kernel);
-	if (clonedArea < 0)
+	if (clonedArea < 0) {
+		// Don't leave the area cloneable by everyone.
+		if (!kernel)
+			vm_set_area_protection(id, info.protection, kernel);
 		return clonedArea;
+	}
 
 	status = vm_delete_area(info.team, id, kernel);
 	if (status != B_OK) {
 		vm_delete_area(target, clonedArea, kernel);
+		if (!kernel)
+			vm_set_area_protection(id, info.protection, kernel);
 		return status;
 	}
 
@@ -6658,6 +6754,9 @@ _user_transfer_area(area_id area, void** userAddress, uint32 addressSpec,
 	if (restricted != B_OK)
 		return restricted;
 
+	if (addressSpec == B_EXACT_ADDRESS && IS_KERNEL_ADDRESS(address))
+		return B_BAD_VALUE;
+
 	area_id newArea = transfer_area(area, &address, addressSpec, target, false);
 	if (newArea < B_OK)
 		return newArea;
@@ -6701,6 +6800,9 @@ _user_clone_area(const char* userName, void** userAddress, uint32 addressSpec,
 		if (status != B_OK)
 			return status;
 	}
+
+	if (addressSpec == B_EXACT_ADDRESS && IS_KERNEL_ADDRESS(address))
+		return B_BAD_VALUE;
 
 	area_id clonedArea = vm_clone_area(VMAddressSpace::CurrentID(), name,
 		&address, addressSpec, protection, REGION_NO_PRIVATE_MAP, sourceArea,
@@ -6783,6 +6885,8 @@ _user_map_file(const char* userName, void** userAddress, uint32 addressSpec,
 	area_id area;
 
 	if ((protection & ~B_USER_AREA_FLAGS) != 0)
+		return B_BAD_VALUE;
+	if (mapping != REGION_PRIVATE_MAP && mapping != REGION_NO_PRIVATE_MAP)
 		return B_BAD_VALUE;
 
 	if (!IS_USER_ADDRESS(userName) || !IS_USER_ADDRESS(userAddress)
@@ -7249,7 +7353,8 @@ dont_need_address_range(addr_t address, addr_t size)
 			}
 
 			if (action == DONT_NEED_DISCARD) {
-				status_t error = discard_area_range(area, address, size);
+				status_t error = discard_area_range(area, address, size,
+					false);
 				if (error != B_OK)
 					return error;
 			} else if (action == DONT_NEED_ZERO) {
@@ -7462,52 +7567,128 @@ user_set_memory_swappable(const void* _address, size_t size, bool swappable)
 
 	const addr_t endAddress = address + size;
 
-	status_t error = lock_memory_etc(B_CURRENT_TEAM,
-		(void*)address, endAddress - address, 0);
-	if (error != B_OK)
-		return error;
-
-	AddressSpaceReadLocker addressSpaceLocker;
-	error = addressSpaceLocker.SetTo(team_get_current_team_id());
-	if (error != B_OK)
-		return error;
-	VMAddressSpace* addressSpace = addressSpaceLocker.AddressSpace();
-
-	// iterate through all concerned areas
-	addr_t nextAddress = address;
-	while (nextAddress != endAddress) {
-		// get the next area
-		VMArea* area = addressSpace->LookupArea(nextAddress);
-		if (area == NULL) {
-			error = B_BAD_ADDRESS;
-			break;
-		}
-
-		const addr_t areaStart = nextAddress;
-		const addr_t areaEnd = std::min(endAddress, area->Base() + area->Size());
-		nextAddress = areaEnd;
-
-		VMCacheChainLocker cacheChainLocker(vm_area_get_locked_cache(area));
-		VMAnonymousCache* anonCache = NULL;
-		if (dynamic_cast<VMAnonymousNoSwapCache*>(area->cache) != NULL) {
-			// This memory will aready never be swapped. Nothing to do.
-		} else if ((anonCache = dynamic_cast<VMAnonymousCache*>(area->cache)) != NULL) {
-			error = anonCache->SetCanSwapPages(areaStart - area->Base(),
-				areaEnd - areaStart, swappable);
-		} else {
-			// Some other cache type? We cannot affect anything here.
-			error = EINVAL;
-		}
-
-		cacheChainLocker.Unlock();
+	// Only anonymous caches can be affected (see below). Check that before
+	// wiring the range: otherwise lock_memory_etc() wires pages of a file
+	// cache only for this to fail with EINVAL, and a truncate of the file
+	// meanwhile would free a page that is still wired
+	// (VMCache::_FreePageRange()). A private file mapping passes this
+	// check, as its top cache is anonymous; see below for how it is wired.
+	{
+		AddressSpaceReadLocker addressSpaceLocker;
+		status_t error = addressSpaceLocker.SetTo(team_get_current_team_id());
 		if (error != B_OK)
-			break;
+			return error;
+		VMAddressSpace* addressSpace = addressSpaceLocker.AddressSpace();
+
+		for (addr_t nextAddress = address; nextAddress != endAddress;) {
+			VMArea* area = addressSpace->LookupArea(nextAddress);
+			if (area == NULL)
+				return B_BAD_ADDRESS;
+			nextAddress = std::min(endAddress, area->Base() + area->Size());
+
+			VMCache* cache = vm_area_get_locked_cache(area);
+			const bool anonymous
+				= dynamic_cast<VMAnonymousNoSwapCache*>(cache) != NULL
+					|| dynamic_cast<VMAnonymousCache*>(cache) != NULL;
+			vm_area_put_locked_cache(cache);
+			if (!anonymous)
+				return EINVAL;
+		}
 	}
 
-	addressSpaceLocker.Unlock();
+	// One area at a time: mlock() wires the area's part of the range only to
+	// fault its pages in, then marks them in the area's own (top) cache.
+	// An area with a source cache is a private mapping (copy-on-write):
+	// wiring it for reading would wire pages of the caches below, such as a
+	// file's, and a truncate of the file would then free a page that is still
+	// wired. So such an area is wired for writing, which copies the pages into
+	// its own cache first (Linux's mlock() does the same), or not at all if
+	// it can't be written; munlock() needs no wiring.
+	status_t error = B_OK;
+	addr_t nextAddress = address;
+	while (nextAddress != endAddress) {
+		const addr_t areaStart = nextAddress;
+		addr_t areaEnd;
+		bool wire = !swappable;
+		uint32 wireFlags = 0;
 
-	unlock_memory_etc(B_CURRENT_TEAM,
-		(void*)address, endAddress - address, 0);
+		{
+			AddressSpaceReadLocker addressSpaceLocker;
+			error = addressSpaceLocker.SetTo(team_get_current_team_id());
+			if (error != B_OK)
+				break;
+			VMArea* area
+				= addressSpaceLocker.AddressSpace()->LookupArea(areaStart);
+			if (area == NULL) {
+				error = B_BAD_ADDRESS;
+				break;
+			}
+			areaEnd = std::min(endAddress, area->Base() + area->Size());
+
+			VMCache* cache = vm_area_get_locked_cache(area);
+			if (cache->source != NULL) {
+				if ((area->protection & B_WRITE_AREA) != 0
+					&& area->page_protections == NULL) {
+					wireFlags = B_READ_DEVICE;
+				} else
+					wire = false;
+			}
+			vm_area_put_locked_cache(cache);
+		}
+
+		if (wire) {
+			error = lock_memory_etc(B_CURRENT_TEAM, (void*)areaStart,
+				areaEnd - areaStart, wireFlags);
+			if (error != B_OK)
+				break;
+		}
+
+		{
+			// The areas may have changed while we didn't hold the lock: the
+			// one at areaStart may have been split, shrunk or replaced. So
+			// visit every area that now lies in [areaStart, areaEnd).
+			AddressSpaceReadLocker addressSpaceLocker;
+			error = addressSpaceLocker.SetTo(team_get_current_team_id());
+			addr_t position = areaStart;
+			while (error == B_OK && position != areaEnd) {
+				VMArea* area
+					= addressSpaceLocker.AddressSpace()->LookupArea(position);
+				if (area == NULL) {
+					error = B_BAD_ADDRESS;
+					break;
+				}
+				const addr_t end = std::min(areaEnd,
+					area->Base() + area->Size());
+
+				VMCacheChainLocker cacheChainLocker(
+					vm_area_get_locked_cache(area));
+				VMAnonymousCache* anonCache = NULL;
+				if (dynamic_cast<VMAnonymousNoSwapCache*>(area->cache)
+						!= NULL) {
+					// This memory will aready never be swapped. Nothing to do.
+				} else if ((anonCache
+						= dynamic_cast<VMAnonymousCache*>(area->cache))
+							!= NULL) {
+					error = anonCache->SetCanSwapPages(
+						position - area->Base(), end - position, swappable);
+				} else {
+					// Some other cache type? We cannot affect anything here.
+					error = EINVAL;
+				}
+
+				position = end;
+			}
+		}
+
+		if (wire) {
+			unlock_memory_etc(B_CURRENT_TEAM, (void*)areaStart,
+				areaEnd - areaStart, wireFlags);
+		}
+		if (error != B_OK)
+			break;
+
+		nextAddress = areaEnd;
+	}
 
 	return error;
 #else
