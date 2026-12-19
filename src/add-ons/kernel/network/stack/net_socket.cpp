@@ -68,6 +68,8 @@ struct net_socket_private : net_socket,
 	~net_socket_private();
 
 	void RemoveFromParent();
+	BReference<net_socket_private> GetParent();
+	bool IsChildOf(net_socket_private* parent);
 
 	BWeakReference<net_socket_private> parent;
 	team_id						owner;
@@ -89,9 +91,17 @@ int socket_bind(net_socket* socket, const struct sockaddr* address,
 int socket_setsockopt(net_socket* socket, int level, int option,
 	const void* value, int length);
 ssize_t socket_read_avail(net_socket* socket);
+bool socket_acquire(net_socket* socket);
 
 static SocketList sSocketList;
 static mutex sSocketLock;
+static mutex sParentLock;
+	// guards net_socket_private::parent for readers that do not hold the
+	// parent's lock; nothing else is locked while it is held
+
+// The smallest SO_SNDBUF and SO_RCVBUF an application can set: a size of
+// zero would mean no limit at all (kMaxSocketBufferSize is the largest).
+static const int32 kMinSocketBufferSize = 1024;
 
 
 net_socket_private::net_socket_private()
@@ -160,7 +170,9 @@ net_socket_private::RemoveFromParent()
 {
 	ASSERT(!is_in_socket_list && parent != NULL);
 
+	mutex_lock(&sParentLock);
 	parent = NULL;
+	mutex_unlock(&sParentLock);
 
 	mutex_lock(&sSocketLock);
 	sSocketList.Add(this);
@@ -172,7 +184,45 @@ net_socket_private::RemoveFromParent()
 }
 
 
+/*!	The parent link is set and cleared with the parent's lock and sParentLock
+	held. Without the parent's lock, this is the way to read it.
+	sParentLock is a leaf lock: the protocols call this with their endpoint
+	locks held, so it must never be held while another lock is taken.
+*/
+BReference<net_socket_private>
+net_socket_private::GetParent()
+{
+	MutexLocker _(sParentLock);
+	return parent.GetReference();
+}
+
+
+/*!	Whether this socket is still a child of \a parent, whose lock the caller
+	holds: while the caller was waiting for that lock, the socket may have been
+	accepted or dropped from the backlog. Its links are on another list then,
+	and the parent's reference to it is gone.
+*/
+bool
+net_socket_private::IsChildOf(net_socket_private* parent)
+{
+	// the link only changes with the parent's lock held, which the caller
+	// holds, so it can be read without sParentLock
+	return this->parent.GetReference().Get() == parent;
+}
+
+
 //	#pragma mark -
+
+
+static int32
+clamp_socket_buffer_size(int32 size)
+{
+	if (size < kMinSocketBufferSize)
+		return kMinSocketBufferSize;
+	if ((uint32)size > kMaxSocketBufferSize)
+		return kMaxSocketBufferSize;
+	return size;
+}
 
 
 static status_t
@@ -224,7 +274,8 @@ add_ancillary_data(net_socket* socket, ancillary_data_container* container,
 		return B_NOT_SUPPORTED;
 
 	while (true) {
-		if (header->cmsg_len < CMSG_LEN(0) || header->cmsg_len > dataLen)
+		if (dataLen < sizeof(cmsghdr) || header->cmsg_len < CMSG_LEN(0)
+			|| header->cmsg_len > dataLen)
 			return B_BAD_VALUE;
 
 		status_t status = socket->first_info->add_ancillary_data(
@@ -488,6 +539,17 @@ socket_free(net_socket* _socket)
 {
 	net_socket_private* socket = (net_socket_private*)_socket;
 	socket->first_info->free(socket->first_protocol);
+
+	// Let the lower protocols drop what they keep for the socket as well
+	// (like the IPv4 multicast memberships, that refer to the protocols
+	// above them), before any protocol of the socket is deleted.
+	net_protocol* protocol = socket->first_protocol->next;
+	while (protocol != NULL) {
+		if (protocol->module->free != NULL)
+			protocol->module->free(protocol);
+		protocol = protocol->next;
+	}
+
 	socket->ReleaseReference();
 }
 
@@ -626,8 +688,13 @@ socket_get_next_stat(uint32* _cookie, int family, struct net_stat* stat)
 			return B_ENTRY_NOT_FOUND;
 
 		// TODO: also traverse the pending connections
-		if (count == cookie)
-			break;
+		if (count == cookie) {
+			// A socket whose last reference is gone is waiting for
+			// sSocketLock to leave the list; the next one takes its place.
+			if (socket_acquire(socket))
+				break;
+			continue;
+		}
 
 		if (family == -1 || family == socket->family)
 			count++;
@@ -645,11 +712,20 @@ socket_get_next_stat(uint32* _cookie, int family, struct net_stat* stat)
 	stat->receive_queue_size = 0;
 	stat->send_queue_size = 0;
 
+	// The protocol takes its own locks to fill in its data, and it holds
+	// them while it calls back into here (a listening TCP endpoint spawns a
+	// child with its lock held, and that takes the parent socket's lock,
+	// which is held while a child leaves for the socket list). So
+	// sSocketLock must not be held across the call; the reference keeps the
+	// socket and its protocols alive instead.
+	locker.Unlock();
+
 	// fill in protocol specific data (if supported by the protocol)
 	size_t length = sizeof(net_stat);
 	socket->first_info->control(socket->first_protocol, socket->protocol,
 		NET_STAT_SOCKET, stat, &length);
 
+	socket->ReleaseReference();
 	return B_OK;
 }
 
@@ -719,7 +795,9 @@ spawn_child(net_socket* _parent, net_socket** _socket, bool completed)
 
 	// add to the parent's list of pending connections
 	parent->pending_children.Add(socket);
+	mutex_lock(&sParentLock);
 	socket->parent = parent;
+	mutex_unlock(&sParentLock);
 	parent->child_count++;
 
 	*_socket = socket;
@@ -815,6 +893,7 @@ bool
 socket_has_parent(net_socket* _socket)
 {
 	net_socket_private* socket = (net_socket_private*)_socket;
+	MutexLocker _(sParentLock);
 	return socket->parent != NULL;
 }
 
@@ -829,16 +908,21 @@ socket_connected(net_socket* _socket)
 
 	TRACE("socket_connected(%p)\n", socket);
 
-	if (socket->parent == NULL) {
+	if (!socket_has_parent(socket)) {
 		socket->is_connected = true;
 		return B_OK;
 	}
 
-	BReference<net_socket_private> parent = socket->parent.GetReference();
+	BReference<net_socket_private> parent = socket->GetParent();
 	if (!parent.IsSet())
 		return B_BAD_VALUE;
 
 	MutexLocker _(parent->lock);
+
+	if (!socket->IsChildOf(parent.Get())) {
+		socket->is_connected = true;
+		return B_OK;
+	}
 
 	parent->pending_children.Remove(socket);
 	parent->connected_children.Add(socket);
@@ -862,7 +946,7 @@ socket_aborted(net_socket* _socket)
 
 	TRACE("socket_aborted(%p)\n", socket);
 
-	BReference<net_socket_private> parent = socket->parent.GetReference();
+	BReference<net_socket_private> parent = socket->GetParent();
 	if (!parent.IsSet())
 		return B_BAD_VALUE;
 
@@ -874,7 +958,7 @@ socket_aborted(net_socket* _socket)
 	// or by socket_dequeue_connected() handing it to accept() -- and it must
 	// then not be taken out of the child lists, nor the parent's reference to
 	// it released, a second time.
-	if (socket->parent.GetReference() != parent)
+	if (!socket->IsChildOf(parent.Get()))
 		return B_BAD_VALUE;
 
 	if (socket->is_connected)
@@ -1156,7 +1240,7 @@ socket_getpeername(net_socket* _socket, struct sockaddr* address,
 	socklen_t* _addressLength)
 {
 	net_socket_private* socket = (net_socket_private*)_socket;
-	BReference<net_socket_private> parent = socket->parent.GetReference();
+	BReference<net_socket_private> parent = socket->GetParent();
 
 	if ((!parent.IsSet() && !socket->is_connected) || socket->peer.ss_len == 0
 		|| socket->peer.ss_family == AF_UNSPEC) {
@@ -1641,16 +1725,16 @@ socket_set_option(net_socket* socket, int level, int option, const void* value,
 			if (length != sizeof(uint32))
 				return B_BAD_VALUE;
 
-			socket->send.buffer_size = min_c(*(const uint32*)value,
-				kMaxSocketBufferSize);
+			socket->send.buffer_size
+				= clamp_socket_buffer_size(*(const int32*)value);
 			return B_OK;
 
 		case SO_RCVBUF:
 			if (length != sizeof(uint32))
 				return B_BAD_VALUE;
 
-			socket->receive.buffer_size = min_c(*(const uint32*)value,
-				kMaxSocketBufferSize);
+			socket->receive.buffer_size
+				= clamp_socket_buffer_size(*(const int32*)value);
 			return B_OK;
 
 		case SO_SNDLOWAT:
@@ -1739,6 +1823,15 @@ int
 socket_setsockopt(net_socket* socket, int level, int option, const void* value,
 	int length)
 {
+	// Clamp the buffer sizes before any protocol sees them, so that no
+	// protocol sizes its queues from an unchecked value.
+	int clampedSize;
+	if (level == SOL_SOCKET && (option == SO_SNDBUF || option == SO_RCVBUF)
+		&& length == (int)sizeof(int)) {
+		clampedSize = clamp_socket_buffer_size(*(const int*)value);
+		value = &clampedSize;
+	}
+
 	return socket->first_protocol->module->setsockopt(socket->first_protocol,
 		level, option, value, length);
 }
@@ -1822,6 +1915,7 @@ socket_std_ops(int32 op, ...)
 		{
 			new (&sSocketList) SocketList;
 			mutex_init(&sSocketLock, "socket list");
+			mutex_init(&sParentLock, "socket parent");
 
 #if ENABLE_DEBUGGER_COMMANDS
 			add_debugger_command("sockets", dump_sockets, "lists all sockets");
@@ -1832,6 +1926,7 @@ socket_std_ops(int32 op, ...)
 		case B_MODULE_UNINIT:
 			ASSERT(sSocketList.IsEmpty());
 			mutex_destroy(&sSocketLock);
+			mutex_destroy(&sParentLock);
 
 #if ENABLE_DEBUGGER_COMMANDS
 			remove_debugger_command("socket", dump_socket);

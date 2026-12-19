@@ -112,8 +112,8 @@ RemoveConnection(const bdaddr_t& destination, hci_id hid)
 }
 
 
-/*!	Forgets every link of a controller: it was reset, so none of them
-	exists any more and no Disconnection Complete will say so.
+/*!	Forgets every link of a controller: it was reset or went away, so none
+	of them exists any more and no Disconnection Complete will say so.
 */
 void
 RemoveConnections(hci_id hid)
@@ -133,8 +133,8 @@ RemoveConnections(hci_id hid)
 				return;
 			handle = conn->handle;
 		}
-		dprintf("btCoreData: controller %" B_PRId32 " reset: dropping link "
-			"handle %#x\n", hid, handle);
+		dprintf("btCoreData: controller %" B_PRId32 " reset or gone: "
+			"dropping link handle %#x\n", hid, handle);
 		if (RemoveConnection(handle, hid) != B_OK)
 			return;
 	}

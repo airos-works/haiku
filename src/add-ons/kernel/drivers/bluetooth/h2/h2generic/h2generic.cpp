@@ -364,19 +364,13 @@ device_added(usb_device dev, void** cookie)
 		goto bail;
 	}
 
-	// TODO: Do this only when sco is needed
-	if ((size_t)hciInterface + 1 < config->interface_count
-		&& config->interface[hciInterface + 1].alt_count > 5) {
-		interface = &config->interface[hciInterface + 1].alt[5];
-		err = usb->set_alt_interface(new_bt_dev->dev, interface);
-
-		if (err != B_OK) {
-			ERROR("%s: set_alt_interface() error on interface 1, alt 2.\n", __func__);
-			new_bt_dev->driver_info |= BT_SCO_NOT_WORKING;
-		}
-	} else {
-		new_bt_dev->driver_info |= BT_SCO_NOT_WORKING;
-	}
+	// SCO needs an alternate setting of the next interface with bandwidth,
+	// and a never ending stream of isochronous transfers. Nothing in the
+	// stack sets up SCO links, and the setting reserves periodic bandwidth
+	// on the bus the whole time (on an EHCI port shared with Wi-Fi or a USB
+	// audio device), so that interface stays at its zero bandwidth setting,
+	// as Linux keeps it while no SCO link exists.
+	new_bt_dev->driver_info |= BT_SCO_NOT_WORKING;
 
 	// call set_configuration() only after calling set_alt_interface()
 	err = usb->set_configuration(dev, config);
@@ -642,6 +636,8 @@ device_open(const char* name, uint32 flags, void **cookie)
 		return B_ERROR;
 	}
 
+	atomic_set(&bdev->closing, 0);
+
 	// Set RUNNING
 	if (TEST_AND_SET(&bdev->state, RUNNING)) {
 		ERROR("%s: dev already running! - reOpened device!\n", __func__);
@@ -725,6 +721,14 @@ device_close(void* cookie)
 		panic("bad cookie");
 	// Completion callbacks must stop submitting receives before cancellation.
 	const bool wasRunning = TEST_AND_CLEAR(&bdev->state, RUNNING);
+
+	// the resend threads use the device: no new one, and the running ones
+	// end before the transfers are cancelled and the device may be freed
+	atomic_set(&bdev->closing, 1);
+	for (int32 wait = 0; wait < 500
+			&& atomic_get(&bdev->resendThreads) > 0; wait++) {
+		snooze(10000);
+	}
 
 	// Clean queues
 

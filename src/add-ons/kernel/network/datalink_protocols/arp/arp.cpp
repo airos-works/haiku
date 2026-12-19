@@ -331,7 +331,10 @@ arp_entry::MarkValid()
 
 		memcpy(buffer->destination, &hardware_address,
 			hardware_address.sdl_len);
-		protocol->next->module->send_data(protocol->next, buffer);
+		status_t status = protocol->next->module->send_data(protocol->next,
+			buffer);
+		if (status < B_OK)
+			gBufferModule->free(buffer);
 	}
 }
 
@@ -378,8 +381,13 @@ arp_update_entry(in_addr_t protocolAddress, sockaddr_dl *hardwareAddress,
 		// held on to the gateway for 30 minutes, and a replaced router could
 		// not be reached for as long (airos-works/haiku#129). Our own and
 		// permanent entries never change that way, and no entry changes
-		// twice within ARP_LOCK_TIME.
-		if (protocolAddress != INADDR_ANY
+		// twice within ARP_LOCK_TIME. Setting our own (local) address always
+		// overrides a learned entry: with two interfaces on one subnet, the
+		// other one may have learned it (from our announcements, or a stale
+		// entry of the host that held a DHCP address before us).
+		const bool makeLocal = (flags & ARP_FLAG_LOCAL) != 0
+			&& (entry->flags & ARP_FLAG_LOCAL) == 0;
+		if (protocolAddress != INADDR_ANY && !makeLocal
 			&& entry->hardware_address.sdl_alen != 0
 			&& memcmp(LLADDR(&entry->hardware_address),
 				LLADDR(hardwareAddress), ETHER_ADDRESS_LENGTH)) {
@@ -394,6 +402,32 @@ arp_update_entry(in_addr_t protocolAddress, sockaddr_dl *hardwareAddress,
 			}
 			dprintf("ARP host " FMT_IPv4 " moved to hardware address " FMT_MAC ".\n",
 				PRINTF_IPv4(ntohl(protocolAddress)), PRINTF_MAC(data));
+		}
+
+		if (makeLocal) {
+			// stop the learned entry's stale timer, it is permanent now
+			sStackModule->cancel_timer(&entry->timer);
+			entry->timer_state = ARP_NO_STATE;
+			entry->flags = (entry->flags & ~ARP_FLAG_REJECT) | flags;
+		} else {
+			// A mapping for the address lifts a reject that was not set
+			// permanently, be it learned from a packet (flags == 0) or set
+			// by the user without ARP_FLAG_REJECT (#18816).
+			if ((entry->flags & ARP_FLAG_PERMANENT) == 0
+				&& (flags & ARP_FLAG_REJECT) == 0) {
+				entry->flags &= ~ARP_FLAG_REJECT;
+			}
+
+			if ((flags & ARP_FLAG_PERMANENT) != 0
+				&& (entry->flags & ARP_FLAG_PERMANENT) == 0) {
+				// Like a local entry, a permanent one must not be removed
+				// by a pending reject or stale timer.
+				sStackModule->cancel_timer(&entry->timer);
+				entry->timer_state = ARP_NO_STATE;
+			}
+
+			entry->flags |= flags & (ARP_FLAG_PUBLISH | ARP_FLAG_PERMANENT
+				| ARP_FLAG_REJECT);
 		}
 
 		entry->hardware_address = *hardwareAddress;
@@ -512,8 +546,12 @@ arp_set_local_entry(arp_protocol* protocol, const sockaddr* local)
 		// Gratuitous ARP Announcement
 		net_buffer* buffer = arp_prepare_request(protocol->interface->device,
 			inetAddress, inetAddress);
-		if (buffer != NULL)
-			protocol->next->module->send_data(protocol->next, buffer);
+		if (buffer != NULL) {
+			status_t status = protocol->next->module->send_data(protocol->next,
+				buffer);
+			if (status < B_OK)
+				gBufferModule->free(buffer);
+		}
 	}
 
 	arp_entry* entry;
@@ -623,8 +661,11 @@ arp_update_local(arp_protocol* protocol)
 
 
 static status_t
-handle_arp_request(net_buffer *buffer, arp_header &header)
+handle_arp_request(net_buffer *buffer,
+	NetBufferHeaderReader<arp_header> &bufferHeader)
 {
+	arp_header &header = bufferHeader.Data();
+
 	MutexLocker locker(sCacheLock);
 
 	// check if this request is for us
@@ -670,6 +711,9 @@ handle_arp_request(net_buffer *buffer, arp_header &header)
 
 	buffer->msg_flags = 0;
 		// make sure this won't be a broadcast message
+
+	// The header may be a copy if it was not contiguous in the buffer.
+	bufferHeader.Sync();
 
 	gBufferModule->trim(buffer, sizeof(arp_header));
 	return entry->protocol->next->module->send_data(entry->protocol->next,
@@ -729,7 +773,7 @@ arp_receive(void *cookie, net_device *device, net_buffer *buffer)
 	switch (opcode) {
 		case ARP_OPCODE_REQUEST:
 			TRACE(("  got ARP request\n"));
-			if (handle_arp_request(buffer, header) == B_OK) {
+			if (handle_arp_request(buffer, bufferHeader) == B_OK) {
 				// the function will take care of the buffer if everything
 				// went well
 				return B_OK;
@@ -781,6 +825,18 @@ arp_timer(struct net_timer *timer, void *data)
 			if ((entry->flags & ARP_FLAG_REMOVED) != 0) {
 				// The entry has already been removed, and is about to be
 				// deleted
+				break;
+			}
+
+			// The state was read before the lock was taken. If the entry was
+			// updated in the meantime it is no longer due for removal: making
+			// it permanent or local resets the state, and restarting its timer
+			// schedules it again (the timer thread sets due to -1 before it
+			// calls us). cancel_timer() does not stop a timer that is already
+			// running, so this is the only place to notice.
+			if ((entry->timer_state != ARP_STATE_REMOVE_FAILED
+					&& entry->timer_state != ARP_STATE_STALE)
+				|| entry->timer.due > 0) {
 				break;
 			}
 
@@ -1021,12 +1077,22 @@ arp_init_protocol(net_interface* interface, net_domain* domain,
 
 	status = sStackModule->register_domain_device_handler(
 		interface->device, B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_IP), domain);
-	if (status != B_OK)
+	if (status != B_OK) {
+		// register_device_handler() refuses a type that is registered
+		// already: a handler left behind would fail every later attempt
+		sStackModule->unregister_device_handler(interface->device,
+			B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_ARP));
 		return status;
+	}
 
 	arp_protocol* protocol = new(std::nothrow) arp_protocol;
-	if (protocol == NULL)
+	if (protocol == NULL) {
+		sStackModule->unregister_device_handler(interface->device,
+			B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_IP));
+		sStackModule->unregister_device_handler(interface->device,
+			B_NET_FRAME_TYPE(IFT_ETHER, ETHER_TYPE_ARP));
 		return B_NO_MEMORY;
+	}
 
 	memset(&protocol->hardware_address, 0, sizeof(sockaddr_dl));
 	protocol->local_address = 0;

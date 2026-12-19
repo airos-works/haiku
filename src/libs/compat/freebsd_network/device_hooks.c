@@ -98,6 +98,16 @@ compat_close(void *cookie)
 
 	atomic_or(&ifp->flags, DEVICE_CLOSED);
 
+	if (!HAIKU_DRIVER_REQUIRES(FBSD_WLAN_FEATURE)) {
+		// Stop the NIC (wlan_close does this for WLAN) and drop unread frames.
+		// Not one that was unplugged: there is nothing left to stop.
+		if ((ifp->flags & DEVICE_GONE) == 0) {
+			ifp->if_flags &= ~IFF_UP;
+			ifp->if_ioctl(ifp, SIOCSIFFLAGS, NULL);
+		}
+		IF_DRAIN(&ifp->receive_queue);
+	}
+
 	wlan_close(cookie);
 
 	release_sem_etc(ifp->receive_sem, 1, B_RELEASE_ALL);

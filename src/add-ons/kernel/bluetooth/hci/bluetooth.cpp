@@ -694,6 +694,12 @@ UnregisterDriver(hci_id id)
 		sDeviceList.Remove(device);
 	}
 
+	// The links of the controller go with it: no Disconnection Complete
+	// comes for them when it is unplugged. Their connections point to the
+	// device, and the channels on them would wait for data forever.
+	if (btCoreData != NULL)
+		btCoreData->RemoveConnections(id);
+
 	// No one finds it any more. The receive thread may still be working on
 	// it (it may wait a moment for the bluetooth_server), as may a thread
 	// sending through it.

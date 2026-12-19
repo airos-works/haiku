@@ -30,20 +30,29 @@ operator==(const in_addr& a, const in_addr& b)
 
 template<typename Addressing>
 MulticastGroupInterface<Addressing>::MulticastGroupInterface(Filter *parent,
-	const AddressType &address, net_interface *interface)
+	const AddressType &address, net_interface *interface,
+	typename Addressing::InterfaceRelease *interfaceRelease)
 	:
 	fParent(parent),
 	fMulticastAddress(address),
 	fInterface(interface),
-	fFilterMode(kInclude)
+	fInterfaceRelease(interfaceRelease),
+	fFilterMode(kInclude),
+	fJoined(false),
+	fLink(NULL),
+	fMulticastGroupsLink(NULL)
 {
 }
 
 
+/*!	The group owns the reference to its interface it was constructed with,
+	and the InterfaceRelease that gives it up.
+*/
 template<typename Addressing>
 MulticastGroupInterface<Addressing>::~MulticastGroupInterface()
 {
 	Clear();
+	Addressing::ReleaseInterface(fInterface, fInterfaceRelease);
 }
 
 
@@ -61,9 +70,7 @@ MulticastGroupInterface<Addressing>::Add()
 template<typename Addressing> status_t
 MulticastGroupInterface<Addressing>::Drop()
 {
-	fAddresses.Clear();
-	Addressing::LeaveGroup(this);
-	fFilterMode = kInclude;
+	Clear();
 	return B_OK;
 }
 
@@ -75,8 +82,12 @@ MulticastGroupInterface<Addressing>::BlockSource(
 	if (fFilterMode != kExclude)
 		return EINVAL;
 
-	fAddresses.Add(sourceAddress);
-	return B_OK;
+	if (!fAddresses.Has(sourceAddress)
+		&& fAddresses.Count() >= kMaxMulticastSourcesPerGroup) {
+		return ENOBUFS;
+	}
+
+	return fAddresses.Add(sourceAddress);
 }
 
 
@@ -101,8 +112,12 @@ MulticastGroupInterface<Addressing>::AddSSM(const AddressType &sourceAddress)
 	if (fFilterMode == kExclude)
 		return EINVAL;
 
-	fAddresses.Add(sourceAddress);
-	return B_OK;
+	if (!fAddresses.Has(sourceAddress)
+		&& fAddresses.Count() >= kMaxMulticastSourcesPerGroup) {
+		return ENOBUFS;
+	}
+
+	return fAddresses.Add(sourceAddress);
 }
 
 
@@ -116,8 +131,8 @@ MulticastGroupInterface<Addressing>::DropSSM(const AddressType &sourceAddress)
 		return EADDRNOTAVAIL;
 
 	fAddresses.Remove(sourceAddress);
-	if (fAddresses.IsEmpty())
-		Addressing::LeaveGroup(this);
+		// if this was the last source, the group is now empty, and will be
+		// left when the caller returns the state
 	return B_OK;
 }
 
@@ -132,12 +147,15 @@ MulticastGroupInterface<Addressing>::IsEmpty() const
 template<typename Addressing> void
 MulticastGroupInterface<Addressing>::Clear()
 {
-	if (IsEmpty())
-		return;
-
 	fFilterMode = kInclude;
 	fAddresses.Clear();
-	Addressing::LeaveGroup(this);
+
+	// Leave the group whenever it was joined, even if it is empty already,
+	// so that the global multicast state never keeps a pointer to us.
+	if (fJoined) {
+		fJoined = false;
+		Addressing::LeaveGroup(this);
+	}
 }
 
 
@@ -173,9 +191,27 @@ MulticastFilter<Addressing>::GetState(const AddressType &groupAddress,
 	state = fStates.Lookup(std::make_pair(&groupAddress, interface->index));
 
 	if (state == NULL && create) {
-		state = new (nothrow) GroupInterface(this, groupAddress, interface);
-		if (state == NULL)
+		if ((int32)fStates.CountElements() >= kMaxMulticastGroupsPerSocket)
+			return ENOBUFS;
+
+		// the group keeps its own reference to the interface; what gives
+		// it up is allocated first, so that releasing it cannot fail
+		typename Addressing::InterfaceRelease *release
+			= new (nothrow) typename Addressing::InterfaceRelease;
+		if (release == NULL)
 			return B_NO_MEMORY;
+
+		net_interface *groupInterface
+			= Addressing::AcquireInterface(interface, release);
+		if (groupInterface == NULL)
+			return B_DEVICE_NOT_FOUND;
+
+		state = new (nothrow) GroupInterface(this, groupAddress,
+			groupInterface, release);
+		if (state == NULL) {
+			Addressing::ReleaseInterface(groupInterface, release);
+			return B_NO_MEMORY;
+		}
 
 		status_t status = fStates.Insert(state);
 		if (status < B_OK) {
@@ -189,6 +225,7 @@ MulticastFilter<Addressing>::GetState(const AddressType &groupAddress,
 			delete state;
 			return status;
 		}
+		state->SetJoined();
 
 	} else if (create)
 		return EADDRINUSE;

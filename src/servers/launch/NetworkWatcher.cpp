@@ -9,6 +9,8 @@
 
 #include "NetworkWatcher.h"
 
+#include <arpa/inet.h>
+
 #include <Application.h>
 #include <Autolock.h>
 #include <MessageRunner.h>
@@ -36,6 +38,37 @@ static NetworkWatcher* sWatcher;
 
 static bool sLastNetworkAvailable;
 static bigtime_t sLastNetworkUpdate;
+
+
+/*!	Whether the interface has an address it can be reached at. net_server
+	brings an interface up before DHCP has set its IFF_CONFIGURING flag, so
+	the flags alone report the network as available before it has one.
+	Link-local addresses (fe80::/10, which an interface gets as soon as it
+	is up, and the 169.254/16 fallback of a failed DHCP) do not count: the
+	jobs waiting for the network (time, updates) need a route.
+*/
+static bool
+has_address(BNetworkInterface& interface)
+{
+	int32 count = interface.CountAddresses();
+	for (int32 i = 0; i < count; i++) {
+		BNetworkInterfaceAddress address;
+		if (interface.GetAddressAt(i, address) != B_OK)
+			continue;
+
+		const BNetworkAddress& local = address.Address();
+		if (local.IsEmpty() || local.IsWildcard() || local.IsLinkLocal())
+			continue;
+		if (local.Family() == AF_INET) {
+			const sockaddr_in& in = (const sockaddr_in&)local.SockAddr();
+			if ((ntohl(in.sin_addr.s_addr) & 0xffff0000) == 0xa9fe0000)
+				continue;
+		}
+		return true;
+	}
+
+	return false;
+}
 
 
 NetworkListener::~NetworkListener()
@@ -156,7 +189,8 @@ NetworkWatcher::NetworkAvailable(bool immediate)
 	while (roster.GetNextInterface(&cookie, interface) == B_OK) {
 		uint32 flags = interface.Flags();
 		if ((flags & (IFF_LOOPBACK | IFF_CONFIGURING | IFF_UP | IFF_LINK))
-				== (IFF_UP | IFF_LINK)) {
+				== (IFF_UP | IFF_LINK)
+			&& has_address(interface)) {
 			isAvailable = true;
 			break;
 		}

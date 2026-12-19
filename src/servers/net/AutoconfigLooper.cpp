@@ -30,7 +30,9 @@
 #include <syscalls.h>
 
 #include "DHCPClient.h"
+#include "DHCPv6Client.h"
 #include "NetServer.h"
+#include "SLAACClient.h"
 
 
 static const uint32 kMsgReadyToRun = 'rdyr';
@@ -50,20 +52,39 @@ static const bigtime_t kLeaseWait = 30000000LL;
 static const bigtime_t kLinkWait = 60000000LL;
 static const int32 kMaxWaitShift = 4;
 
+// An auto-join attempt that has not produced a link after this long lets
+// the next scan start another one. Each attempt that fails doubles the wait,
+// so a network that cannot be joined (a wrong password, a supplicant asking
+// for one) is not joined again every few seconds.
+static const bigtime_t kMinAutoJoinTimeout = 60000000LL;
+static const bigtime_t kMaxAutoJoinTimeout = 300000000LL;
+// No auto-join while the user joins a network, for instance while they type
+// its password.
+static const bigtime_t kUserJoinTimeout = 120000000LL;
 
-AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device)
+
+AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
+	bool autoIPv4, bool autoIPv6)
 	: BLooper(device),
 	fTarget(target),
 	fDevice(device),
 	fCurrentClient(NULL),
 	fCheckRunner(NULL),
+	fSLAACClient(NULL),
+	fDHCPv6Client(NULL),
 	fLastMediaStatus(0),
 	fJoiningNetwork(false),
+	fJoinStarted(0),
+	fJoinTimeout(kMinAutoJoinTimeout),
+	fConfigured(false),
+	fLeftNetwork(false),
 	fLinkChanged(system_time()),
 	fHadLink(false),
 	fLastLinkCheck(0),
 	fSuspendGeneration(0),
-	fRestarts(0)
+	fRestarts(0),
+	fAutoIPv4(autoIPv4),
+	fAutoIPv6(autoIPv6)
 {
 	BMessage ready(kMsgReadyToRun);
 	PostMessage(&ready);
@@ -74,6 +95,8 @@ AutoconfigLooper::~AutoconfigLooper()
 {
 	delete fCheckRunner;
 	_RemoveClient();
+	_RemoveSLAAC();
+	_RemoveDHCPv6();
 }
 
 
@@ -89,8 +112,52 @@ AutoconfigLooper::_RemoveClient()
 
 
 void
+AutoconfigLooper::_RemoveSLAAC()
+{
+	if (fSLAACClient == NULL)
+		return;
+
+	delete fSLAACClient;
+	fSLAACClient = NULL;
+}
+
+
+void
+AutoconfigLooper::_RemoveDHCPv6()
+{
+	if (fDHCPv6Client == NULL)
+		return;
+
+	delete fDHCPv6Client;
+	fDHCPv6Client = NULL;
+}
+
+
+void
+AutoconfigLooper::_ConfigureIPv6()
+{
+	if (fSLAACClient == NULL) {
+		fSLAACClient = new SLAACClient(fTarget, fDevice.String());
+		AddHandler(fSLAACClient);
+	}
+	fSLAACClient->Start();
+
+	if (fDHCPv6Client == NULL) {
+		fDHCPv6Client = new DHCPv6Client(fTarget, fDevice.String());
+		AddHandler(fDHCPv6Client);
+	}
+	fDHCPv6Client->Start();
+}
+
+
+void
 AutoconfigLooper::_ConfigureIPv4()
 {
+	if (!fAutoIPv4) {
+		// a looper that only configures IPv6 (static IPv4 address)
+		return;
+	}
+
 	// start with DHCP
 
 	if (fCurrentClient == NULL) {
@@ -156,7 +223,9 @@ AutoconfigLooper::_ConfigureIPv4Failed()
 	address.AddString("address", string);
 	message.AddMessage("address", &address);
 
-	fTarget.SendMessage(&message);
+	// Name ourselves as the reply target: the net_server only takes an
+	// auto-configuration from the looper in charge of the device.
+	fTarget.SendMessage(&message, this);
 }
 
 
@@ -172,8 +241,10 @@ AutoconfigLooper::_ReadyToRun()
 
 	BNetworkInterface interface(fDevice.String());
 	if (interface.HasLink()) {
-		_ConfigureIPv4();
-		//_ConfigureIPv6();	// TODO: router advertisement and dhcpv6
+		if (fAutoIPv4)
+			_ConfigureIPv4();
+		if (fAutoIPv6)
+			_ConfigureIPv6();
 
 		// Also make sure we don't spuriously try to configure again from
 		// a link changed notification that might race us.
@@ -251,13 +322,20 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 				_CheckConfiguration();
 			} else if ((fLastMediaStatus & IFM_ACTIVE) == 0
 				&& (media & IFM_ACTIVE) != 0) {
+				// Someone joined a network: auto-join may follow it again
+				fLeftNetwork = false;
+
 				// Reconfigure the interface when we have a link again
-				_ConfigureIPv4();
-				//_ConfigureIPv6();	// TODO: router advertisement and dhcpv6
+				if (fAutoIPv4)
+					_ConfigureIPv4();
+				if (fAutoIPv6)
+					_ConfigureIPv6();
 			} else if ((media & IFM_ACTIVE) == 0) {
 				if (fCurrentClient != NULL)
 					fCurrentClient->KeepLease();
 				_RemoveClient();
+				_RemoveSLAAC();
+				_RemoveDHCPv6();
 
 				// The lease's name servers can't be reached any more: let
 				// the net_server write resolv.conf without them. The next
@@ -265,6 +343,18 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 				BMessage resolver(kMsgConfigureResolver);
 				resolver.AddString("device", fDevice.String());
 				fTarget.SendMessage(&resolver, this);
+
+				if (fConfigured && (fLastMediaStatus & IFM_ACTIVE) != 0) {
+					// A link that worked went: the supplicant looks for its
+					// network again by itself. Give it the time of an
+					// attempt before auto-join meddles. A link that never got
+					// an address (the WPA handshake failed) keeps waiting for
+					// the timeout of its attempt.
+					fJoiningNetwork = true;
+					fJoinStarted = system_time();
+					fJoinTimeout = kMinAutoJoinTimeout;
+				}
+				fConfigured = false;
 			}
 
 			fLastMediaStatus = media;
@@ -273,18 +363,23 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 
 		case B_NETWORK_WLAN_SCANNED:
 		{
-			if (fJoiningNetwork || (fLastMediaStatus & IFM_ACTIVE) != 0) {
-				// We already have a link or are already joining.
+			if ((fLastMediaStatus & IFM_ACTIVE) != 0 || fLeftNetwork
+				|| (fJoiningNetwork
+					&& system_time() - fJoinStarted < fJoinTimeout)) {
+				// We already have a link, were told to stay off the
+				// network, or are already joining.
 				break;
 			}
 
+			// One attempt in flight. If it has not produced a link within
+			// fJoinTimeout (the wrong network, the supplicant gave up, ...),
+			// a later scan notification retries, after a longer wait.
+			if (fJoiningNetwork) {
+				fJoinTimeout = std::min(fJoinTimeout * 2,
+					kMaxAutoJoinTimeout);
+			}
 			fJoiningNetwork = true;
-				// TODO: For now we never reset this flag. We can only do that
-				// after infrastructure has been added to discern a scan reason.
-				// If we would always auto join we would possibly interfere
-				// with active scans in the process of connecting to an AP
-				// either for the initial connection, or after connection loss
-				// to re-establish the link.
+			fJoinStarted = system_time();
 
 			BMessage message(kMsgAutoJoinNetwork);
 			message.AddString("device", fDevice);
@@ -443,6 +538,20 @@ AutoconfigLooper::MessageReceived(BMessage* message)
 		case kMsgLeftNetwork:
 			fHadLink = false;
 			fRestarts = 0;
+			fJoiningNetwork = false;
+			fLeftNetwork = true;
+			break;
+
+		case kMsgUserJoiningNetwork:
+			fLeftNetwork = false;
+			fJoiningNetwork = true;
+			fJoinStarted = system_time();
+			fJoinTimeout = std::max(fJoinTimeout, kUserJoinTimeout);
+			break;
+
+		case kMsgInterfaceConfigured:
+			fConfigured = true;
+			fJoinTimeout = kMinAutoJoinTimeout;
 			break;
 
 		case B_NETWORK_MONITOR:

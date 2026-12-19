@@ -63,7 +63,6 @@
 #define SC_DEV_FOR_PCI	(sc->sc_sc.sc_dev)
 
 #define paddr_t bus_addr_t
-#define delay(us) DELAY(us)
 #define mallocarray(nmemb, size, type, flags) \
 	malloc((size) * (nmemb), (type), (flags))
 #define ifq_restart(ifq) do {					\

@@ -26,28 +26,30 @@
 
 struct ServerRemoteDevice
 {
-	bdaddr_t			bdaddr;
+	bdaddr_t			bdaddr = {};
 	BString     		friendly_name;
-	uint16				clock_offset;
-	uint8				pscan_rep_mode;
-	uint8				classOfDevice[3];
-	linkkey_t			link_key;
-	uint8				key_type;
+	uint16				clock_offset = 0;
+	uint8				pscan_rep_mode = 0x02;
+		// R2, as Linux pages a device no inquiry told about
+	uint8				classOfDevice[3] = {};
+	linkkey_t			link_key = {};
+	uint8				key_type = 0;
 		// of link_key, from Link Key Notification (Core Vol 4 Part E
 		// 7.7.24)
-	uint8				link_type;
-	uint8				encryption_enabled;
-	uint8				remote_io_capability;
+	uint8				link_type = 0;
+	uint8				encryption_enabled = 0;
+	uint8				remote_io_capability = 0;
 		// from the IO Capability Response of the current pairing
-	bool				outgoing;
+	bool				outgoing = false;
 		// the current link was asked for here
-	uint8				auth_retries;
+	uint8				auth_retries = 0;
 		// of the current link, after collisions
 	bool				key_used = false;
 		// the stored link key authenticated the current link
 
-	uint16				handle;
-	RemoteDevice::ConnectionState			conn_state;
+	uint16				handle = 0;
+	RemoteDevice::ConnectionState			conn_state
+							= RemoteDevice::DISCONNECTED;
 	BMessage			services;
 };
 
@@ -261,9 +263,12 @@ private:
 	void NumberOfCompletedPackets(struct hci_ev_num_comp_pkts* event);
 
 	// Inquiry
-	void InquiryResult(uint8* numberOfResponses, BMessage* request);
-	void InquiryResultWithRSSI(uint8* numberOfResponses, BMessage* request);
-	void ExtendedInquiryResult(uint8* numberOfResponses, BMessage* request);
+	void InquiryResult(uint8* numberOfResponses, size_t length,
+		BMessage* request);
+	void InquiryResultWithRSSI(uint8* numberOfResponses, size_t length,
+		BMessage* request);
+	void ExtendedInquiryResult(uint8* numberOfResponses, size_t length,
+		BMessage* request);
 	void ParseEIR(const uint8* eir, BMessage& reply);
 	void InquiryComplete(uint8* status, BMessage* request);
 	void RemoteNameRequestComplete(struct hci_ev_remote_name_request_complete_reply*

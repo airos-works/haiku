@@ -25,6 +25,7 @@
 #include <StackOrHeapArray.h>
 #include <util/AutoLock.h>
 #include <util/list.h>
+#include <util/Vector.h>
 #include <util/DoublyLinkedList.h>
 #include <util/MultiHashTable.h>
 
@@ -110,6 +111,7 @@ public:
 			bigtime_t			Expires() const { return fExpires; }
 			size_t				Memory() const { return fMemory; }
 			net_buffer*			FirstFragment() { return fFragments.First(); }
+			bool				HasOverlap() const { return fOverlap; }
 
 			DoublyLinkedListLink<FragmentPacket> fAgeLink;
 
@@ -123,6 +125,7 @@ private:
 			bigtime_t			fExpires;
 			uint32				fFragmentCount;
 			size_t				fMemory;
+			bool				fOverlap;
 };
 
 typedef DoublyLinkedList<FragmentPacket,
@@ -169,6 +172,8 @@ class RawSocket
 	: public DoublyLinkedListLinkImpl<RawSocket>, public DatagramSocket<> {
 public:
 							RawSocket(net_socket* socket);
+
+			void			Close();
 };
 
 
@@ -203,10 +208,7 @@ struct ipv6_protocol : net_protocol {
 	{
 	}
 
-	~ipv6_protocol()
-	{
-		delete raw;
-	}
+	~ipv6_protocol();
 
 	RawSocket	*raw;
 	uint8		service_type;
@@ -247,6 +249,38 @@ static mutex sMulticastGroupsLock;
 
 typedef MultiHashTable<MulticastStateHash> MulticastState;
 static MulticastState* sMulticastState;
+
+static IPv6Multicast::InterfaceRelease* sPendingInterfaceReleases;
+
+
+/*!	Locks sMulticastGroupsLock, and releases the interface references that
+	multicast groups gave up while it was held once it is unlocked again.
+	Releasing the last reference destroys the interface, which unregisters
+	its device handlers and so takes the device's receive lock, while
+	deliver_multicast() takes sMulticastGroupsLock with that lock held.
+	Use it wherever a group can be deleted.
+*/
+class MulticastGroupsLocker {
+public:
+	MulticastGroupsLocker()
+	{
+		mutex_lock(&sMulticastGroupsLock);
+	}
+
+	~MulticastGroupsLocker()
+	{
+		IPv6Multicast::InterfaceRelease* release = sPendingInterfaceReleases;
+		sPendingInterfaceReleases = NULL;
+		mutex_unlock(&sMulticastGroupsLock);
+
+		while (release != NULL) {
+			IPv6Multicast::InterfaceRelease* next = release->next;
+			sDatalinkModule->put_interface(release->interface);
+			delete release;
+			release = next;
+		}
+	}
+};
 
 static net_protocol_module_info* sReceivingProtocol[256];
 static mutex sReceivingProtocolLock;
@@ -321,6 +355,19 @@ RawSocket::RawSocket(net_socket* socket)
 }
 
 
+/*!	Wakes the readers still blocked in the socket, which is going away: they
+	see EBADF. The socket itself is deleted with the protocol, once nobody
+	can be using it anymore.
+*/
+void
+RawSocket::Close()
+{
+	AutoLocker _(fLock);
+	fSocket->error = EBADF;
+	WakeAll();
+}
+
+
 //	#pragma mark -
 
 
@@ -331,7 +378,8 @@ FragmentPacket::FragmentPacket(const ipv6_packet_key &key)
 	fReceivedLastFragment(false),
 	fExpires(system_time() + FRAGMENT_TIMEOUT),
 	fFragmentCount(0),
-	fMemory(0)
+	fMemory(0),
+	fOverlap(false)
 {
 }
 
@@ -357,7 +405,8 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 	if (fFragmentCount >= kMaxFragmentsPerPacket)
 		return B_NO_MEMORY;
 	fFragmentCount++;
-	fMemory += datagram_charge(buffer);
+	const size_t charge = datagram_charge(buffer);
+	fMemory += charge;
 
 	// Search for a position in the list to insert the fragment
 
@@ -375,9 +424,24 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 
 	// See if we already have the fragment's data
 
-	if (previous != NULL && previous->fragment.start <= start
-		&& previous->fragment.end >= end) {
-		// we do, so we can just drop this fragment
+	if (previous != NULL && previous->fragment.start == start
+		&& previous->fragment.end == end) {
+		// an exact retransmission: drop it
+		fFragmentCount--;
+		fMemory -= charge;
+		gBufferModule->free(buffer);
+		return B_OK;
+	}
+
+	// RFC 5722: overlapping fragments are not reassembled; unlike IPv4,
+	// where trimming the overlap is allowed, the whole datagram is dropped
+	// (the caller deletes the packet once HasOverlap() is set).
+	if ((previous != NULL && previous->fragment.end > start)
+		|| (next != NULL && end > next->fragment.start)) {
+		TRACE("    overlapping fragment, dropping datagram");
+		fOverlap = true;
+		fFragmentCount--;
+		fMemory -= charge;
 		gBufferModule->free(buffer);
 		return B_OK;
 	}
@@ -386,19 +450,6 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 		// adopt the buffer's device index
 
 	TRACE("    previous: %p, next: %p", previous, next);
-
-	// If we have parts of the data already, truncate as needed
-
-	if (previous != NULL && previous->fragment.end > start) {
-		TRACE("    remove header %d bytes", previous->fragment.end - start);
-		gBufferModule->remove_header(buffer, previous->fragment.end - start);
-		start = previous->fragment.end;
-	}
-	if (next != NULL && end > next->fragment.start) {
-		TRACE("    remove trailer %d bytes", end - next->fragment.start);
-		gBufferModule->remove_trailer(buffer, end - next->fragment.start);
-		end = next->fragment.start;
-	}
 
 	// Now try if we can already merge the fragments together
 
@@ -617,6 +668,30 @@ reassemble_fragments(const IPv6Header &header, net_buffer** _buffer,
 	if (status != B_OK)
 		return status;
 
+	// The fragment data is the payload that follows the fragment header;
+	// the payload length covers the extension headers in front of it as
+	// well, so those have to be subtracted to get the data length.
+	uint32 payloadLength = header.PayloadLength();
+	uint32 headersBeforeData = (uint32)offset - sizeof(ip6_hdr)
+		+ sizeof(ip6_frag);
+	if (offset < sizeof(ip6_hdr) || payloadLength < headersBeforeData)
+		return B_BAD_DATA;
+
+	// Computed in 32 bits: in 16 bits, start + length wraps for an offset
+	// near the end of the 64 KiB range. Checked before a packet is created.
+	uint32 start = ntohs(fragmentHeader.ip6f_offlg & IP6F_OFF_MASK);
+	uint32 dataLength = payloadLength - headersBeforeData;
+	uint32 end = start + dataLength;
+	bool lastFragment = (fragmentHeader.ip6f_offlg & IP6F_MORE_FRAG) == 0;
+
+	if (start >= end || end > IPV6_MAXPACKET)
+		return B_BAD_DATA;
+
+	// RFC 8200 section 4.5: the data of every non-final fragment must be
+	// a multiple of 8 bytes long.
+	if (!lastFragment && (dataLength & 7) != 0)
+		return B_BAD_DATA;
+
 	struct ipv6_packet_key key;
 	memcpy(&key.source, &header.Src(), sizeof(in6_addr));
 	memcpy(&key.destination, &header.Dst(), sizeof(in6_addr));
@@ -652,19 +727,18 @@ reassemble_fragments(const IPv6Header &header, net_buffer** _buffer,
 			gStackModule->set_timer(&sFragmentTimer, FRAGMENT_TIMEOUT);
 	}
 
-	uint16 start = ntohs(fragmentHeader.ip6f_offlg & IP6F_OFF_MASK);
-	uint16 end = start + header.PayloadLength();
-	bool lastFragment = (fragmentHeader.ip6f_offlg & IP6F_MORE_FRAG) == 0;
-
 	TRACE("   Received IPv6 %sfragment of size %d, offset %d.",
-		lastFragment ? "last ": "", end - start, start);
+		lastFragment ? "last ": "", (int)(end - start), (int)start);
 
-	// Remove header unless this is the first fragment
+	// Remove the IPv6, extension and fragment headers unless this is the
+	// first fragment: only the fragment data is reassembled. (The fragment
+	// header used to stay, and ended up in the middle of the data.)
 	if (start != 0)
-		gBufferModule->remove_header(buffer, offset);
+		gBufferModule->remove_header(buffer, offset + sizeof(ip6_frag));
 
 	size_t memoryBefore = packet->Memory();
-	status = packet->AddFragment(start, end, buffer, lastFragment);
+	status = packet->AddFragment((uint16)start, (uint16)end, buffer,
+		lastFragment);
 	sFragmentMemory += packet->Memory() - memoryBefore;
 	if (status != B_OK) {
 		if (status == B_NO_MEMORY) {
@@ -673,6 +747,14 @@ reassemble_fragments(const IPv6Header &header, net_buffer** _buffer,
 			delete packet;
 		}
 		return status;
+	}
+
+	if (packet->HasOverlap()) {
+		// RFC 5722: the whole datagram is discarded
+		forget_fragment_packet(packet);
+		delete packet;
+		*_buffer = NULL;
+		return B_OK;
 	}
 
 	// keep the memory of all incomplete packets bounded
@@ -726,6 +808,11 @@ send_fragments(ipv6_protocol* protocol, struct net_route* route,
 	uint32 bytesLeft = buffer->size - headersLength;
 	uint32 fragmentOffset = 0;
 	status_t status = B_OK;
+
+	// Reject before allocating anything: the fragment offset granularity
+	// requires the MTU to fit at least one 8-byte fragment besides the header.
+	if (mtu < (uint32)headersLength + sizeof(ip6_frag) + 8)
+		return EMSGSIZE;
 
 	// TODO: this is rather inefficient
 	net_buffer* headerBuffer = gBufferModule->clone(buffer, false);
@@ -828,13 +915,16 @@ deliver_multicast(net_protocol_module_info* module, net_buffer* buffer,
 	if (module->deliver_data == NULL)
 		return false;
 
-	MutexLocker _(sMulticastGroupsLock);
-
 	sockaddr_in6* multicastAddr = (sockaddr_in6*)buffer->destination;
 
 	uint32 index = buffer->index;
 	if (buffer->interface_address != NULL)
 		index = buffer->interface_address->interface->index;
+
+	net_socket* socketToRelease = NULL;
+	Vector<net_socket*> socketsToRelease;
+
+	MutexLocker locker(sMulticastGroupsLock);
 
 	MulticastState::ValueIterator it = sMulticastState->Lookup(std::make_pair(
 		&multicastAddr->sin6_addr, index));
@@ -854,11 +944,26 @@ deliver_multicast(net_protocol_module_info* module, net_buffer* buffer,
 
 		if (state->FilterAccepts(buffer)) {
 			net_protocol* protocol = ipProtocol;
-			if (protocol->module != module) {
+			net_socket* socket = ipProtocol->socket;
+			int32 releaseIndex = -1;
+
+			if (socketToRelease != NULL) {
+				releaseIndex = socketsToRelease.Count();
+				if (socketsToRelease.Add((net_socket*)NULL) != B_OK)
+					continue;
+			}
+
+			// make sure the socket isn't being destroyed
+			if (!sSocketModule->acquire_socket(socket)) {
+				protocol = NULL;
+				socket = NULL;
+			}
+
+			if (protocol != NULL && protocol->module != module) {
 				// as multicast filters are installed with an IPv6 protocol
 				// reference, we need to go and find the appropriate instance
 				// related to the 'receiving protocol' with module 'module'.
-				protocol = ipProtocol->socket->first_protocol;
+				protocol = socket->first_protocol;
 
 				while (protocol != NULL && protocol->module != module)
 					protocol = protocol->next;
@@ -868,7 +973,24 @@ deliver_multicast(net_protocol_module_info* module, net_buffer* buffer,
 				module->deliver_data(protocol, buffer);
 				count++;
 			}
+
+			if (socket != NULL) {
+				if (socketToRelease == NULL)
+					socketToRelease = socket;
+				else
+					socketsToRelease[releaseIndex] = socket;
+			}
 		}
+	}
+
+	// We must release sockets without the multicast lock held.
+	locker.Unlock();
+
+	if (socketToRelease != NULL)
+		sSocketModule->release_socket(socketToRelease);
+	for (int32 i = 0; i < socketsToRelease.Count(); i++) {
+		if (socketsToRelease[i] != NULL)
+			sSocketModule->release_socket(socketsToRelease[i]);
 	}
 
 	return count > 0;
@@ -916,7 +1038,7 @@ fill_sockaddr_in6(sockaddr_in6* target, const in6_addr &address)
 status_t
 IPv6Multicast::JoinGroup(IPv6GroupInterface* state)
 {
-	MutexLocker _(sMulticastGroupsLock);
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
 
 	sockaddr_in6 groupAddr;
 	status_t status = sDatalinkModule->join_multicast(state->Interface(),
@@ -932,13 +1054,49 @@ IPv6Multicast::JoinGroup(IPv6GroupInterface* state)
 status_t
 IPv6Multicast::LeaveGroup(IPv6GroupInterface* state)
 {
-	MutexLocker _(sMulticastGroupsLock);
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
 
 	sMulticastState->Remove(state);
 
 	sockaddr_in6 groupAddr;
 	return sDatalinkModule->leave_multicast(state->Interface(), sDomain,
 		fill_sockaddr_in6(&groupAddr, state->Address()));
+}
+
+
+net_interface*
+IPv6Multicast::AcquireInterface(net_interface* interface,
+	InterfaceRelease* release)
+{
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
+
+	net_interface* acquired = sDatalinkModule->get_interface(sDomain,
+		interface->index);
+	if (acquired != interface) {
+		// the interface is going away, or the index has been reused
+		if (acquired != NULL)
+			ReleaseInterface(acquired, release);
+		else
+			delete release;
+		return NULL;
+	}
+
+	return acquired;
+}
+
+
+/*!	Gives up an interface reference. It is released, and \a release freed,
+	when the MulticastGroupsLocker that holds sMulticastGroupsLock unlocks.
+*/
+void
+IPv6Multicast::ReleaseInterface(net_interface* interface,
+	InterfaceRelease* release)
+{
+	ASSERT_LOCKED_MUTEX(&sMulticastGroupsLock);
+
+	release->interface = interface;
+	release->next = sPendingInterfaceReleases;
+	sPendingInterfaceReleases = release;
 }
 
 
@@ -983,6 +1141,8 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 	net_interface* interface, const in6_addr* groupAddr,
 	const in6_addr* sourceAddr)
 {
+	MulticastGroupsLocker _;
+
 	IPv6MulticastFilter &filter = protocol->multicast_filter;
 	IPv6GroupInterface* state = NULL;
 	status_t status = B_OK;
@@ -1009,20 +1169,104 @@ ipv6_delta_membership(ipv6_protocol* protocol, int option,
 }
 
 
+/*!	Leaves the group \a protocol joined on the interface with the given
+	index, using the interface the group holds. It works when that index no
+	longer gives an interface: while it goes down (ndp_remove_local() leaves
+	the solicited-node groups then) or after it was removed.
+*/
+static status_t
+ipv6_leave_group(ipv6_protocol* protocol, uint32 interfaceIndex,
+	const in6_addr* groupAddr)
+{
+	MulticastGroupsLocker _;
+
+	IPv6MulticastFilter &filter = protocol->multicast_filter;
+	IPv6GroupInterface* state = filter.FindState(*groupAddr, interfaceIndex);
+	if (state == NULL)
+		return B_DEVICE_NOT_FOUND;
+
+	status_t status = ipv6_delta_group(state, IPV6_LEAVE_GROUP,
+		state->Interface(), NULL);
+	filter.ReturnState(state);
+	return status;
+}
+
+
+static net_interface*
+get_multicast_interface(const in6_addr* groupAddr)
+{
+	// an interface index of 0 means the default multicast interface, which
+	// is the interface of the route to the group address
+	sockaddr_in6 group;
+	net_route* route = sDatalinkModule->get_route(sDomain,
+		fill_sockaddr_in6(&group, *groupAddr));
+	if (route == NULL)
+		return NULL;
+
+	net_interface* interface = NULL;
+	if (route->interface_address != NULL
+		&& route->interface_address->interface != NULL) {
+		interface = sDatalinkModule->get_interface(sDomain,
+			route->interface_address->interface->index);
+	}
+
+	sDatalinkModule->put_route(sDomain, route);
+	return interface;
+}
+
+
 static status_t
 ipv6_delta_membership(ipv6_protocol* protocol, int option,
 	uint32 interfaceIndex, in6_addr* groupAddr, in6_addr* sourceAddr)
 {
 	net_interface* interface;
 
-	// TODO: can the interface be unspecified?
-	interface = sDatalinkModule->get_interface(sDomain, interfaceIndex);
+	if (interfaceIndex == 0)
+		interface = get_multicast_interface(groupAddr);
+	else
+		interface = sDatalinkModule->get_interface(sDomain, interfaceIndex);
 
-	if (interface == NULL)
+	if (interface == NULL) {
+		// get_interface() refuses an interface that is going down, so a
+		// group joined on it could never be left, and its reference would
+		// keep the interface from being freed
+		if (option == IPV6_LEAVE_GROUP && interfaceIndex != 0)
+			return ipv6_leave_group(protocol, interfaceIndex, groupAddr);
 		return B_DEVICE_NOT_FOUND;
+	}
 
 	return ipv6_delta_membership(protocol, option, interface,
 		groupAddr, sourceAddr);
+}
+
+
+static int
+generic_to_ipv6(int option)
+{
+	switch (option) {
+		case MCAST_JOIN_GROUP:
+			return IPV6_JOIN_GROUP;
+		case MCAST_LEAVE_GROUP:
+			return IPV6_LEAVE_GROUP;
+	}
+
+	return -1;
+}
+
+
+static status_t
+ipv6_generic_delta_membership(ipv6_protocol* protocol, int option,
+	uint32 index, const sockaddr_storage* groupAddr)
+{
+	if (groupAddr->ss_family != AF_INET6)
+		return B_BAD_VALUE;
+
+	int mapped = generic_to_ipv6(option);
+	if (mapped < 0)
+		return B_NOT_SUPPORTED;
+
+	in6_addr group = ((const sockaddr_in6*)groupAddr)->sin6_addr;
+	return ipv6_delta_membership(protocol, mapped, index, &group, NULL);
 }
 
 
@@ -1115,6 +1359,16 @@ ipv6_open(net_protocol* _protocol)
 }
 
 
+ipv6_protocol::~ipv6_protocol()
+{
+	delete raw;
+	delete multicast_address;
+
+	MulticastGroupsLocker _;
+	multicast_filter.ClearStates();
+}
+
+
 status_t
 ipv6_close(net_protocol* _protocol)
 {
@@ -1127,16 +1381,27 @@ ipv6_close(net_protocol* _protocol)
 
 	MutexLocker locker(sRawSocketsLock);
 	sRawSockets.Remove(raw);
-	delete raw;
-	protocol->raw = NULL;
+	locker.Unlock();
+
+	// A reader may still be blocked in the socket: wake it, and leave the
+	// socket to the protocol's destructor.
+	raw->Close();
 
 	return B_OK;
 }
 
 
 status_t
-ipv6_free(net_protocol* protocol)
+ipv6_free(net_protocol* _protocol)
 {
+	ipv6_protocol* protocol = (ipv6_protocol*)_protocol;
+
+	// Leave the socket's multicast groups now. The protocols above this one
+	// are uninitialized first, and deliver_multicast() would reach them
+	// through a group that is still registered.
+	MulticastGroupsLocker _;
+	protocol->multicast_filter.ClearStates();
+
 	return B_OK;
 }
 
@@ -1204,7 +1469,15 @@ ipv6_getsockopt(net_protocol* _protocol, int level, int option, void* value,
 		if (option == IPV6_RECVHOPLIMIT)
 			return get_int_option(value, *_length, protocol->receive_hoplimit);
 		if (option == IPV6_JOIN_GROUP
-			|| option == IPV6_LEAVE_GROUP)
+			|| option == IPV6_LEAVE_GROUP
+			|| option == MCAST_JOIN_GROUP
+			|| option == MCAST_LEAVE_GROUP
+			|| option == MCAST_BLOCK_SOURCE
+			|| option == MCAST_UNBLOCK_SOURCE
+			|| option == MCAST_JOIN_SOURCE_GROUP
+			|| option == MCAST_LEAVE_SOURCE_GROUP)
+			// RFC 3678, Section 4.1: these options are invalid with
+			// getsockopt()
 			return EOPNOTSUPP;
 
 		dprintf("IPv6::getsockopt(): get unknown option: %d\n", option);
@@ -1289,6 +1562,27 @@ ipv6_setsockopt(net_protocol* _protocol, int level, int option,
 
 			return ipv6_delta_membership(protocol, option,
 				mreq.ipv6mr_interface, &mreq.ipv6mr_multiaddr, NULL);
+		}
+		if (option == MCAST_JOIN_GROUP || option == MCAST_LEAVE_GROUP) {
+			bool isDgramOrRaw = protocol->socket->type == SOCK_DGRAM
+				|| protocol->socket->type == SOCK_RAW;
+			if (!isDgramOrRaw)
+				return B_NOT_SUPPORTED;
+			group_req greq;
+			if (length != sizeof(group_req))
+				return B_BAD_VALUE;
+			if (user_memcpy(&greq, value, sizeof(group_req)) != B_OK)
+				return B_BAD_ADDRESS;
+
+			return ipv6_generic_delta_membership(protocol, option,
+				greq.gr_interface, &greq.gr_group);
+		}
+		if (option == MCAST_BLOCK_SOURCE || option == MCAST_UNBLOCK_SOURCE
+			|| option == MCAST_JOIN_SOURCE_GROUP
+			|| option == MCAST_LEAVE_SOURCE_GROUP) {
+			// the IPv6 multicast filter does not implement source-specific
+			// operations yet
+			return B_NOT_SUPPORTED;
 		}
 
 		dprintf("IPv6::setsockopt(): set unknown option: %d\n", option);
@@ -1395,6 +1689,11 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 	if (IN6_IS_ADDR_MULTICAST(&destination.sin6_addr))
 		buffer->msg_flags |= MSG_MCAST;
 
+	// The payload length field does not count the IPv6 header itself
+	// (RFC 8200, section 3), so a packet may be 40 bytes larger than this.
+	if (buffer->size > IPV6_MAXPACKET)
+		return EMSGSIZE;
+
 	uint16 dataLength = buffer->size;
 
 	// Add IPv6 header
@@ -1402,9 +1701,6 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 	NetBufferPrepend<ip6_hdr> header(buffer);
 	if (header.Status() != B_OK)
 		return header.Status();
-
-	if (buffer->size > 0xffff)
-		return EMSGSIZE;
 
 	uint32 flowinfo = 0;
 		// TODO: fill in the flow id from somewhere
@@ -1468,7 +1764,7 @@ ipv6_send_data(net_protocol* _protocol, net_buffer* buffer)
 
 	// handle IPV6_MULTICAST_IF
 	if (IN6_IS_ADDR_MULTICAST(&destination->sin6_addr)
-		&& protocol->multicast_address != NULL) {
+		&& protocol != NULL && protocol->multicast_address != NULL) {
 		net_interface_address* address = sDatalinkModule->get_interface_address(
 			protocol->multicast_address);
 		if (address == NULL || (address->interface->flags & IFF_UP) == 0) {
@@ -1568,9 +1864,19 @@ ipv6_receive_data(net_buffer* buffer)
 	if (header.ProtocolVersion() != IPV6_VERSION)
 		return B_BAD_TYPE;
 
-	uint16 packetLength = header.PayloadLength() + sizeof(ip6_hdr);
+	uint32 packetLength = header.PayloadLength() + sizeof(ip6_hdr);
 	if (packetLength > buffer->size)
 		return B_BAD_DATA;
+
+	// A multicast source is never valid (RFC 4291 2.7), and any reply or
+	// ICMPv6 error would go to a multicast address. The unspecified address
+	// is a source only while a node bootstraps (RFC 4291 2.5.2), and all
+	// such traffic, like duplicate address detection, goes to multicast.
+	if (IN6_IS_ADDR_MULTICAST(&header.Src())
+		|| (IN6_IS_ADDR_UNSPECIFIED(&header.Src())
+			&& !IN6_IS_ADDR_MULTICAST(&header.Dst()))) {
+		return B_BAD_DATA;
+	}
 
 	// lower layers notion of Broadcast or Multicast have no relevance to us
 	buffer->msg_flags &= ~(MSG_BCAST | MSG_MCAST);
@@ -1767,7 +2073,7 @@ ipv6_process_ancillary_data_no_container(net_protocol* _protocol,
 			IPv6Header header;
 			if (gBufferModule->restore_header(buffer, 0,
 					&header, sizeof(ip6_hdr)) == B_OK
-				&& header.ProtocolVersion() != IPV6_VERSION) {
+				&& header.ProtocolVersion() == IPV6_VERSION) {
 				// header is OK, take hoplimit from it
 				hopLimit = header.header.ip6_hlim;
 			}

@@ -396,6 +396,18 @@ SYSTEM_ADD_ONS_DRIVERS_NET += [ FFilterByBuildFeatures
 	x86_64 @{
 		mt7922wifi
 	}@ # x86_64
+	# OpenBSD's mwx(4) from RenkuOS: here it claims only the MT7920
+	# (14c3:7920), the MT7921/MT7922 stay with mt7922wifi. Firmware:
+	# mediatek_wifi_firmwares (data/firmware/mediatekwifi).
+	x86_64,arm64 @{
+		mediatekwifi
+	}@ # x86_64,arm64
+	# Qualcomm Atheros ath10k (FreeBSD athp(4) from RenkuOS): QCA988x,
+	# QCA6174 and QCA9980/9990. It needs 64-bit pointers and was tested
+	# only on x86_64 (QCA6174). Firmware: atheros10k_wifi_firmwares.
+	x86_64 @{
+		atheros10kwifi
+	}@ # x86_64
 	# Broadcom/Cypress FullMAC: on PCIe (the BCM43602 of Apple's 2015-2017
 	# Macs; firmware: the air/OS images' broadcom_wifi_firmwares) and, on
 	# arm64, on SDIO (the Raspberry Pi 4's and 5's CYW43455, whose firmware

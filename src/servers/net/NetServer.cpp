@@ -10,6 +10,7 @@
 
 
 #include "NetServer.h"
+#include "IPv6Dad.h"
 
 #include <algorithm>
 #include <errno.h>
@@ -64,7 +65,9 @@ using namespace BNetworkKit;
 
 
 typedef std::map<std::string, AutoconfigLooper*> LooperMap;
-typedef std::map<std::string, BMessage> ResolverMap;
+typedef std::pair<std::string, std::string> ResolverKey;
+	// device, source (kResolverSourceDHCPv4 and so on)
+typedef std::map<ResolverKey, BMessage> ResolverMap;
 
 
 class NetServer : public BServer {
@@ -89,6 +92,8 @@ private:
 			status_t			_WriteResolverConfiguration();
 			bool				_QuitLooperForDevice(const char* device);
 			AutoconfigLooper*	_LooperForDevice(const char* device);
+			bool				_IsFromLooperForDevice(const BMessage& message,
+									const char* device);
 			status_t			_ConfigureDevice(const char* path);
 			void				_ConfigureDevices(const char* path,
 									BStringList& devicesAlreadyConfigured,
@@ -103,11 +108,14 @@ private:
 			status_t			_SetServiceOrder(const BMessage& message);
 			void				_StartServices();
 			status_t			_HandleDeviceMonitor(BMessage* message);
+			status_t			_RestoreStaticRoutes(const char* name);
 
 			status_t			_AutoJoinNetwork(const BMessage& message);
 			status_t			_JoinNetwork(const BMessage& message,
 									const BNetworkAddress* address = NULL,
 									const char* name = NULL);
+			void				_RememberNetwork(const BMessage& message);
+			void				_InterfaceConfigured(const char* device);
 			status_t			_LeaveNetwork(const BMessage& message);
 
 			status_t			_ConvertNetworkToSettings(BMessage& message);
@@ -120,6 +128,8 @@ private:
 				// the resolver settings of each device's lease
 			bool				fResolverConfigured;
 			BMessenger			fServices;
+			std::map<std::string, BMessage> fPendingJoins;
+				// the join requests of the user, remembered once they work
 };
 
 
@@ -163,6 +173,7 @@ NetServer::NetServer(status_t& error)
 NetServer::~NetServer()
 {
 	BPrivate::BPathMonitor::StopWatching("/dev/net", this);
+	BNetworkRoster::Default().StopWatching(this);
 }
 
 
@@ -175,6 +186,8 @@ NetServer::ReadyToRun()
 
 	BPrivate::BPathMonitor::StartWatching("/dev/net",
 		B_WATCH_FILES_ONLY | B_WATCH_RECURSIVELY, this);
+	BNetworkRoster::Default().StartWatching(this,
+		B_WATCH_NETWORK_INTERFACE_CHANGES);
 }
 
 
@@ -208,6 +221,8 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgConfigureInterface:
 		{
 			status_t status = _ConfigureInterface(*message);
+			if (status == B_OK && message->GetBool("auto_configured", false))
+				_InterfaceConfigured(message->GetString("device", ""));
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -217,7 +232,13 @@ NetServer::MessageReceived(BMessage* message)
 
 		case kMsgConfigureResolver:
 		{
-			status_t status = _ConfigureResolver(*message);
+			// The auto-configuration client does not wait for the reply.
+			// Ignore its message if the interface has been configured anew
+			// since.
+			status_t status = B_INTERRUPTED;
+			if (_IsFromLooperForDevice(*message,
+					message->GetString("device", "")))
+				status = _ConfigureResolver(*message);
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -228,6 +249,17 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgJoinNetwork:
 		{
 			status_t status = _JoinNetwork(*message);
+			if (status == B_OK) {
+				const char* device = message->GetString("device", "");
+
+				// remembered once the interface got an address
+				fPendingJoins[device] = *message;
+
+				// no auto-join in the meantime
+				AutoconfigLooper* looper = _LooperForDevice(device);
+				if (looper != NULL)
+					looper->PostMessage(kMsgUserJoiningNetwork);
+			}
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -317,6 +349,27 @@ NetServer::MessageReceived(BMessage* message)
 			BHandler* handler = fServices.Target(NULL);
 			if (handler != NULL)
 				handler->MessageReceived(message);
+			break;
+		}
+
+		case B_NETWORK_MONITOR:
+		{
+			int32 opcode;
+			if (message->FindInt32("opcode", &opcode) != B_OK
+				|| opcode != B_NETWORK_INTERFACE_CHANGED)
+				break;
+
+			const char* name = NULL;
+			if (message->FindString("interface", &name) != B_OK
+				|| name == NULL)
+				break;
+
+			int32 oldFlags = 0;
+			int32 newFlags = 0;
+			message->FindInt32("old flags", &oldFlags);
+			message->FindInt32("new flags", &newFlags);
+			if ((oldFlags & IFF_UP) == 0 && (newFlags & IFF_UP) != 0)
+				_RestoreStaticRoutes(name);
 			break;
 		}
 
@@ -446,6 +499,9 @@ NetServer::_ConfigureInterface(BMessage& message)
 		return B_BAD_VALUE;
 
 	bool startAutoConfig = false;
+	bool autoIPv4 = false;
+	bool autoIPv6 = false;
+	bool sawIPv6 = false;
 
 	int32 flags;
 	if (message.FindInt32("flags", &flags) != B_OK)
@@ -454,6 +510,11 @@ NetServer::_ConfigureInterface(BMessage& message)
 	bool autoConfigured = false;
 	if (message.FindBool("auto_configured", &autoConfigured) == B_OK
 			&& autoConfigured) {
+		// The auto-configuration client does not wait for the reply. Ignore
+		// its message if the interface has been configured anew since.
+		if (!_IsFromLooperForDevice(message, name))
+			return B_INTERRUPTED;
+
 		flags |= IFF_AUTO_CONFIGURED;
 	} else {
 		_QuitLooperForDevice(name);
@@ -492,8 +553,15 @@ NetServer::_ConfigureInterface(BMessage& message)
 			&addressMessage) == B_OK; index++) {
 		BNetworkInterfaceAddressSettings addressSettings(addressMessage);
 
-		if (addressSettings.IsAutoConfigure())
+		if (addressSettings.Family() == AF_INET6)
+			sawIPv6 = true;
+		if (addressSettings.IsAutoConfigure()) {
 			startAutoConfig = true;
+			if (addressSettings.Family() == AF_INET6)
+				autoIPv6 = true;
+			else
+				autoIPv4 = true;
+		}
 
 		// set address/mask/broadcast/peer
 
@@ -589,12 +657,24 @@ NetServer::_ConfigureInterface(BMessage& message)
 		}
 	}
 
-	if (startAutoConfig) {
-		// start auto configuration
-		AutoconfigLooper* looper = new AutoconfigLooper(this, name);
-		looper->Run();
+	if (!sawIPv6)
+		autoIPv6 = true;
 
-		fDeviceMap[name] = looper;
+	// When automatic IPv6 configuration runs, SLAACClient creates the
+	// link-local address itself after duplicate-address detection. Static
+	// interfaces and interfaces without IPv6 configuration retain the legacy
+	// immediate link-local address.
+	if (!autoIPv6)
+		_ConfigureIPv6LinkLocal(name);
+
+	if (startAutoConfig || autoIPv6) {
+		// start auto configuration
+		if (_LooperForDevice(name) == NULL) {
+			AutoconfigLooper* looper = new AutoconfigLooper(this, name,
+				autoIPv4, autoIPv6);
+			looper->Run();
+			fDeviceMap[name] = looper;
+		}
 	}
 
 	_ApplyServiceOrder();
@@ -609,13 +689,19 @@ NetServer::_ConfigureInterface(BMessage& message)
 status_t
 NetServer::_ConfigureResolver(BMessage& resolverConfiguration)
 {
-	const char* device = resolverConfiguration.GetString("device", "");
-	if (!resolverConfiguration.HasString("nameserver")
-		&& !resolverConfiguration.HasString("domain")) {
-		if (fResolverMap.erase(device) == 0)
+	// Each client of a device (DHCPv4, SLAAC, DHCPv6) owns its own entry,
+	// so that they don't overwrite each other's name servers. A message
+	// without a source comes from DHCPv4.
+	ResolverKey key(resolverConfiguration.GetString("device", ""),
+		resolverConfiguration.GetString(kResolverFieldSource,
+			kResolverSourceDHCPv4));
+	if (!resolverConfiguration.GetBool(kResolverFieldActive, true)
+		|| (!resolverConfiguration.HasString("nameserver")
+			&& !resolverConfiguration.HasString("domain"))) {
+		if (fResolverMap.erase(key) == 0)
 			return B_OK;
 	} else
-		fResolverMap[device] = resolverConfiguration;
+		fResolverMap[key] = resolverConfiguration;
 
 	fResolverConfigured = true;
 	return _WriteResolverConfiguration();
@@ -625,21 +711,45 @@ NetServer::_ConfigureResolver(BMessage& resolverConfiguration)
 void
 NetServer::_ForgetResolver(const char* device)
 {
-	if (fResolverMap.erase(device) != 0)
+	bool changed = false;
+	ResolverMap::iterator iterator
+		= fResolverMap.lower_bound(ResolverKey(device, ""));
+	while (iterator != fResolverMap.end() && iterator->first.first == device) {
+		fResolverMap.erase(iterator++);
+		changed = true;
+	}
+	if (changed)
 		_WriteResolverConfiguration();
+}
+
+
+/*!	The order of the sources of one device in resolv.conf. */
+static int32
+resolver_source_rank(const std::string& source)
+{
+	if (source == kResolverSourceDHCPv4)
+		return 0;
+	if (source == kResolverSourceDHCPv6)
+		return 1;
+	if (source == kResolverSourceSLAAC)
+		return 2;
+	return 3;
 }
 
 
 struct ResolverSource {
 	int32		metric;
 	std::string	device;
+	int32		rank;
 	ResolvConf::Source source;
 
 	bool operator<(const ResolverSource& other) const
 	{
 		if (metric != other.metric)
 			return metric < other.metric;
-		return device < other.device;
+		if (device != other.device)
+			return device < other.device;
+		return rank < other.rank;
 	}
 };
 
@@ -667,7 +777,8 @@ NetServer::_WriteResolverConfiguration()
 	for (ResolverMap::const_iterator iterator = fResolverMap.begin();
 			iterator != fResolverMap.end(); iterator++) {
 		ResolverSource source;
-		source.device = iterator->first;
+		source.device = iterator->first.first;
+		source.rank = resolver_source_rank(iterator->first.second);
 		source.metric = INT32_MAX;
 		if (!source.device.empty()) {
 			BNetworkInterface interface(source.device.c_str());
@@ -771,6 +882,28 @@ NetServer::_LooperForDevice(const char* device)
 }
 
 
+/*!	Returns whether \a message may configure \a device. The DHCPv4 client
+	does not wait for the reply to its configuration, and names its looper as
+	the reply target instead: such a message is only accepted from the
+	auto-configuration looper currently in charge of \a device (not from one
+	that has been quit, nor from a client that has been deleted since).
+	Messages sent without a reply target reply to net_server itself, and those
+	of other teams are not from a looper of ours: both are always accepted.
+*/
+bool
+NetServer::_IsFromLooperForDevice(const BMessage& message, const char* device)
+{
+	BMessenger returnAddress = message.ReturnAddress();
+	if (!returnAddress.IsTargetLocal())
+		return true;
+
+	BLooper* looper = NULL;
+	returnAddress.Target(&looper);
+	return looper == this || (looper != NULL
+		&& looper == _LooperForDevice(device));
+}
+
+
 status_t
 NetServer::_ConfigureDevice(const char* device)
 {
@@ -781,6 +914,13 @@ NetServer::_ConfigureDevice(const char* device)
 	address.AddString("family", "inet");
 	address.AddBool("auto_config", true);
 	interface.AddMessage("address", &address);
+
+	if (_IsValidFamily(AF_INET6)) {
+		BMessage address6;
+		address6.AddString("family", "inet6");
+		address6.AddBool("auto_config", true);
+		interface.AddMessage("address", &address6);
+	}
 
 	return _ConfigureInterface(interface);
 }
@@ -1054,7 +1194,7 @@ NetServer::_ConfigureIPv6LinkLocal(const char* name)
 		(uint16)0,
 		B_UNCONFIGURED_ADDRESS_FAMILIES);
 
-	if (interface.FindAddress(localLinkAddress) >= 0) {
+	if (ipv6_has_address(name, addressRaw)) {
 		// uhoh... already has a local link address
 
 		/*	TODO: Check for any local link scope addresses assigned to card
@@ -1092,6 +1232,46 @@ NetServer::_StartServices()
 
 
 status_t
+NetServer::_RestoreStaticRoutes(const char* name)
+{
+	BMessage interface;
+	if (fSettings.GetInterface(name, interface) != B_OK)
+		return B_NAME_NOT_FOUND;
+
+	bool disabled = false;
+	if (interface.FindBool("disabled", &disabled) == B_OK && disabled)
+		return B_OK;
+
+	BNetworkInterface nic(name);
+	if (!nic.Exists() || (nic.Flags() & IFF_UP) == 0)
+		return B_OK;
+
+	BMessage addressMessage;
+	for (int32 index = 0; interface.FindMessage("address", index,
+			&addressMessage) == B_OK; index++) {
+		BNetworkInterfaceAddressSettings addressSettings(addressMessage);
+		if (addressSettings.IsAutoConfigure()
+			|| addressSettings.Gateway().IsEmpty())
+			continue;
+
+		BNetworkAddress current;
+		if (nic.GetDefaultGateway(addressSettings.Family(), current) == B_OK
+			&& current == addressSettings.Gateway())
+			continue;
+
+		nic.RemoveDefaultRoute(addressSettings.Family());
+		status_t status = nic.AddDefaultRoute(addressSettings.Gateway());
+		if (status != B_OK) {
+			fprintf(stderr, "%s: Could not restore route for %s: %s\n",
+				Name(), name, strerror(status));
+		}
+	}
+
+	return B_OK;
+}
+
+
+status_t
 NetServer::_HandleDeviceMonitor(BMessage* message)
 {
 	int32 opcode;
@@ -1124,6 +1304,10 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 
 	BNetworkDevice device(name);
 
+	// A join of the user that has not worked by now is not to be remembered
+	// when this one works.
+	fPendingJoins.erase(name);
+
 	// Choose among configured networks
 
 	uint32 cookie = 0;
@@ -1140,6 +1324,23 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 			status = device.GetNetwork(link, network);
 		} else if (networkMessage.FindString("name", &networkName) == B_OK)
 			status = device.GetNetwork(networkName, network);
+
+		if (status == B_OK
+			&& network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE
+			&& !networkMessage.HasUInt32("authentication_mode")
+			&& !networkMessage.HasString("password")) {
+			// A name-only entry (see _RememberNetwork()) of a network that
+			// is protected now. Whoever saves a protected network (the
+			// wpa_supplicant, the WiFi preferences) saves it with its
+			// authentication mode (BNetworkSettings keeps the "authentication"
+			// string of the file as "authentication_mode"), so the supplicant
+			// could only ask the user for a password. Its dialog keeps it from
+			// handling any event while it is open, which stalls a join in
+			// progress, and every auto-join retry would open another.
+			printf("auto join network \"%s\": skipped, no password\n",
+				network.name);
+			continue;
+		}
 
 		if (status == B_OK) {
 			status = _JoinNetwork(message, mac != NULL ? &link : NULL,
@@ -1300,6 +1501,76 @@ NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 }
 
 
+/*!	Adds a name-only persistent network entry for a network the user joined
+	that worked, so it is auto-joined later. Only for open networks (and
+	those the scan does not know): a protected one is saved with its
+	authentication mode by the wpa_supplicant or the WiFi preferences when
+	the user asks for it, and its password is kept there. A request that
+	says whether to remember the network ("remember", the WiFi preferences)
+	was taken care of by its sender.
+*/
+void
+NetServer::_RememberNetwork(const BMessage& message)
+{
+	if (message.HasBool("remember"))
+		return;
+
+	const char* name = message.GetString("name", NULL);
+
+	BNetworkDevice device(message.GetString("device", ""));
+	wireless_network network;
+	BNetworkAddress address;
+	bool found = false;
+	if (name == NULL && message.FindFlat("address", &address) == B_OK
+		&& device.GetNetwork(address, network) == B_OK) {
+		name = network.name;
+		found = true;
+	}
+	if (name == NULL || name[0] == '\0')
+		return;
+
+	if (!found && device.GetNetwork(name, network) == B_OK)
+		found = true;
+	if (found && network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE)
+		return;
+
+	uint32 cookie = 0;
+	BMessage existing;
+	while (fSettings.GetNextNetwork(cookie, existing) == B_OK) {
+		if (strcmp(existing.GetString("name", ""), name) == 0)
+			return;
+	}
+
+	BMessage persistent;
+	status_t status = persistent.AddString("name", name);
+	if (status == B_OK)
+		status = fSettings.AddNetwork(persistent);
+	if (status != B_OK) {
+		fprintf(stderr, "%s: could not remember network \"%s\": %s\n",
+			Name(), name, strerror(status));
+	}
+}
+
+
+/*!	The auto-configuration client configured \a device: whatever network it
+	is on works.
+*/
+void
+NetServer::_InterfaceConfigured(const char* device)
+{
+	std::map<std::string, BMessage>::iterator pending
+		= fPendingJoins.find(device);
+	if (pending != fPendingJoins.end()) {
+		_RememberNetwork(pending->second);
+		fPendingJoins.erase(pending);
+	}
+
+	AutoconfigLooper* looper = _LooperForDevice(device);
+	if (looper != NULL)
+		looper->PostMessage(kMsgInterfaceConfigured);
+}
+
+
 status_t
 NetServer::_LeaveNetwork(const BMessage& message)
 {
@@ -1308,6 +1579,7 @@ NetServer::_LeaveNetwork(const BMessage& message)
 		return B_BAD_VALUE;
 
 	// Left on purpose: the link is not to come back by itself.
+	fPendingJoins.erase(deviceName);
 	AutoconfigLooper* looper = _LooperForDevice(deviceName);
 	if (looper != NULL)
 		looper->PostMessage(kMsgLeftNetwork);

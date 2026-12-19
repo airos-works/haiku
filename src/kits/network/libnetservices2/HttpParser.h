@@ -47,6 +47,9 @@ public:
 	// Explicitly mark request as having no content
 			void				SetNoContent() noexcept;
 
+	// Whether decompressed bodies must stay within the in-memory body limit
+			void				SetLimitDecompressedBody(bool limit) noexcept;
+
 	// Parse data from response
 			bool				ParseStatus(HttpBuffer& buffer, BHttpStatus& status);
 			bool				ParseFields(HttpBuffer& buffer, BHttpFields& fields);
@@ -66,6 +69,7 @@ private:
 			HttpInputStreamState fStreamState = HttpInputStreamState::StatusLine;
 
 	// Body
+			bool				fLimitDecompressedBody = true;
 			HttpBodyType		fBodyType = HttpBodyType::VariableSize;
 			std::unique_ptr<HttpBodyParser> fBodyParser = nullptr;
 };
@@ -118,15 +122,19 @@ private:
 class HttpBodyDecompression : public HttpBodyParser
 {
 public:
-								HttpBodyDecompression(std::unique_ptr<HttpBodyParser> bodyParser);
+								HttpBodyDecompression(std::unique_ptr<HttpBodyParser> bodyParser,
+									bool limitDecompressedBody);
+	virtual						~HttpBodyDecompression() override;
 	virtual	BodyParseResult		ParseBody(HttpBuffer& buffer, HttpTransferFunction writeToBody,
 									bool readEnd) override;
 
 	virtual	std::optional<off_t> TotalBodySize() const noexcept;
 
 private:
+			class OutputStream;
+
 			std::unique_ptr<HttpBodyParser> fBodyParser;
-			std::unique_ptr<BMallocIO> fDecompressorStorage;
+			std::unique_ptr<OutputStream> fOutputStream;
 			std::unique_ptr<BDataIO> fDecompressingStream;
 };
 

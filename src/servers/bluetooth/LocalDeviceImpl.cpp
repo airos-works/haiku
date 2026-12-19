@@ -24,9 +24,13 @@
 #include <ByteOrder.h>
 #include <Invoker.h>
 
+#include <Entry.h>
+#include <File.h>
 #include <FindDirectory.h>
 #include <stdio.h>
 #include <string.h>
+#include <syslog.h>
+#include <unistd.h>
 #include <new>
 
 
@@ -50,6 +54,10 @@ static const uint16 kPageScanWindow = 0x0012;
 #if 0
 #pragma mark - Class methods -
 #endif
+
+
+// the size of one response in an inquiry result event, with or without RSSI
+static const size_t kInquiryResponseSize = 14;
 
 
 // Factory methods
@@ -334,12 +342,31 @@ LocalDeviceImpl::SaveRemoteDevices()
 		devices.AddMessage("remote", &device);
 	}
 
+	// Through a temporary file: the link keys are written when they arrive,
+	// and a crash or power cut in the middle of writing the file in place
+	// lost every pairing.
 	BPath path;
-	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK) {
-		path.Append("Bluetooth_paired_devices");
-		BFile file(path.Path(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
-		if (file.InitCheck()==B_OK)
-			devices.Flatten(&file);
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+		|| path.Append("Bluetooth_paired_devices") != B_OK)
+		return;
+	BString temporary(path.Path());
+	temporary << ".new";
+	BFile file(temporary.String(), B_WRITE_ONLY | B_CREATE_FILE
+		| B_ERASE_FILE);
+	status_t status = file.InitCheck();
+	if (status == B_OK)
+		status = devices.Flatten(&file);
+	if (status == B_OK)
+		status = file.Sync();
+	file.Unset();
+	if (status == B_OK) {
+		BEntry entry(temporary.String());
+		status = entry.Rename(path.Leaf(), true);
+	}
+	if (status != B_OK) {
+		CLASSIC_LOG(LE_LOG_ERROR, "could not save the paired devices: %s",
+			strerror(status));
+		unlink(temporary.String());
 	}
 }
 
@@ -592,7 +619,7 @@ LocalDeviceImpl::HandleExpectedRequest(struct hci_event_header* event,
 			break;
 
 		case HCI_EVENT_INQUIRY_RESULT:
-			InquiryResult(JumpEventHeader<uint8>(event), request);
+			InquiryResult(JumpEventHeader<uint8>(event), event->elen, request);
 			break;
 
 		case HCI_EVENT_AUTH_COMPLETE:
@@ -678,10 +705,12 @@ LocalDeviceImpl::HandleExpectedRequest(struct hci_event_header* event,
 			break;
 
 		case HCI_EVENT_INQUIRY_RESULT_WITH_RSSI:
-			InquiryResultWithRSSI(JumpEventHeader<uint8>(event), request);
+			InquiryResultWithRSSI(JumpEventHeader<uint8>(event), event->elen,
+				request);
 			break;
 		case HCI_EVENT_EXTENDED_INQUIRY_RESULT:
-			ExtendedInquiryResult(JumpEventHeader<uint8>(event), request);
+			ExtendedInquiryResult(JumpEventHeader<uint8>(event), event->elen,
+				request);
 			break;
 
 		case HCI_EVENT_REMOTE_EXTENDED_FEATURES:
@@ -1416,12 +1445,23 @@ LocalDeviceImpl::CommandStatus(struct hci_ev_cmd_status* event,
 
 
 void
-LocalDeviceImpl::InquiryResult(uint8* numberOfResponses, BMessage* request)
+LocalDeviceImpl::InquiryResult(uint8* numberOfResponses, size_t length,
+	BMessage* request)
 {
+	if (length < 1)
+		return;
+
 	uint8 count = *numberOfResponses;
 	TRACE_BT("LocalDeviceImpl: %s #responses=%d\n", __FUNCTION__, count);
 	if (count == 0 || request == NULL)
 		return;
+
+	// the count comes from the air: the responses must fit in the event
+	if (count > (length - 1) / kInquiryResponseSize) {
+		syslog(LOG_WARNING, "bluetooth_server: inquiry result with %d "
+			"responses in %d bytes\n", count, (int)length);
+		return;
+	}
 
 	uint8* base_ptr = numberOfResponses + 1;
 
@@ -1457,12 +1497,22 @@ LocalDeviceImpl::InquiryResult(uint8* numberOfResponses, BMessage* request)
 
 
 void
-LocalDeviceImpl::InquiryResultWithRSSI(uint8* numberOfResponses, BMessage* request)
+LocalDeviceImpl::InquiryResultWithRSSI(uint8* numberOfResponses,
+	size_t length, BMessage* request)
 {
+	if (length < 1)
+		return;
+
 	uint8 count = *numberOfResponses;
 	TRACE_BT("LocalDeviceImpl: %s #responses=%d\n", __FUNCTION__, count);
 	if (count == 0 || request == NULL)
 		return;
+
+	if (count > (length - 1) / kInquiryResponseSize) {
+		syslog(LOG_WARNING, "bluetooth_server: inquiry result with %d "
+			"responses in %d bytes\n", count, (int)length);
+		return;
+	}
 
 	uint8* base_ptr = numberOfResponses + 1;
 
@@ -1498,13 +1548,18 @@ LocalDeviceImpl::InquiryResultWithRSSI(uint8* numberOfResponses, BMessage* reque
 
 
 void
-LocalDeviceImpl::ExtendedInquiryResult(uint8* numberOfResponses, BMessage* request)
+LocalDeviceImpl::ExtendedInquiryResult(uint8* numberOfResponses,
+	size_t length, BMessage* request)
 {
+	if (length < 1)
+		return;
+
 	uint8 count = *numberOfResponses;
 	TRACE_BT("LocalDeviceImpl: %s #responses=%d\n", __FUNCTION__, count);
 
 	// the spec says count always equals 1
-	if (count != 1 || request == NULL)
+	if (count != 1 || request == NULL
+		|| length < 1 + sizeof(hci_ev_extended_inquiry_info))
 		return;
 
 	hci_ev_extended_inquiry_info* info = (hci_ev_extended_inquiry_info*)(numberOfResponses + 1);
@@ -1704,9 +1759,13 @@ LocalDeviceImpl::ConnectionRequest(struct hci_ev_conn_request* event,
 			serverRd->link_key = LinkKeyUtils::NullKey();
 		}
 
-		serverRd->link_type = event->link_type;
-		serverRd->conn_state = RemoteDevice::CONNECTING;
-		serverRd->outgoing = false;
+		// A SCO or eSCO link rides on the ACL link of the device, which
+		// stays as it is.
+		if (event->link_type == HCI_ACL_CONN) {
+			serverRd->link_type = event->link_type;
+			serverRd->conn_state = RemoteDevice::CONNECTING;
+			serverRd->outgoing = false;
+		}
 		memcpy(serverRd->classOfDevice, event->dev_class, 3 * sizeof(uint8));
 
 		BMessage notice(BT_MSG_NEW_REMOTE_DEVICE);
@@ -1786,9 +1845,14 @@ LocalDeviceImpl::CreateConnection(BMessage* message)
 	rdConn->classOfDevice[1] = (record & 0x0000FF00) >> 8;
 	rdConn->classOfDevice[2] = (record & 0x00FF0000) >> 16;
 
-	rdConn->conn_state = RemoteDevice::CONNECTING;
-	rdConn->link_type = HCI_ACL_CONN;
-	rdConn->outgoing = true;
+	// Asked to connect a device that is connected already (it connected by
+	// itself): the controller answers that the link exists, and the link
+	// must stay up with its handle.
+	if (rdConn->conn_state != RemoteDevice::CONNECTED) {
+		rdConn->conn_state = RemoteDevice::CONNECTING;
+		rdConn->link_type = HCI_ACL_CONN;
+		rdConn->outgoing = true;
+	}
 
 	if (!known)
 		AddRemoteDevice(rdConn);
@@ -1960,6 +2024,15 @@ LocalDeviceImpl::ConnectionComplete(struct hci_ev_conn_complete* event)
 {
 	BMessage reply;
 
+	// SCO and eSCO links ride on the ACL link of the device: its state and
+	// handle are those of the ACL link.
+	if (event->link_type != HCI_ACL_CONN) {
+		CLASSIC_LOG(LE_LOG_INFO, "link type %u to %s: status %#x",
+			event->link_type, bdaddrUtils::ToString(event->bdaddr).String(),
+			event->status);
+		return;
+	}
+
 	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
 	if (rd == NULL && event->status == BT_OK) {
 		rd = new ServerRemoteDevice();
@@ -2023,7 +2096,10 @@ LocalDeviceImpl::ConnectionComplete(struct hci_ev_conn_complete* event)
 
 		reply.what = BT_MSG_CONN_COMPLETED;
 	} else {
-		if (rd != NULL) {
+		if (rd != NULL && event->status == BT_ACL_CONNECTION_EXISTS
+			&& rd->conn_state == RemoteDevice::CONNECTED) {
+			// the link we asked for is there already, and stays
+		} else if (rd != NULL) {
 			linkkey_t nullLinkKey = LinkKeyUtils::NullKey();
 			if (LinkKeyUtils::Compare(&rd->link_key, &nullLinkKey))
 				RemoveRemoteDevice(rd);

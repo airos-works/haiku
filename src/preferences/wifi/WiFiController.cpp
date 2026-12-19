@@ -1340,6 +1340,8 @@ WiFiController::_Join(BMessage* message)
 		join.AddString("authentication", keyword);
 	if (fJoinHasPassword && secured)
 		join.AddString("password", fJoinPassword);
+	// We remember the network ourselves, or not: the net_server is not to
+	join.AddBool("remember", fJoinRemember);
 
 	WiFiDebugLog(fComponent, "joining \"%s\" on %s: authentication %s, %s, "
 		"%s", name, fDevice.String(), keyword != NULL ? keyword : "(default)",

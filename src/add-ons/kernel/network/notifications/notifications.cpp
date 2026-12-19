@@ -29,8 +29,6 @@ public:
 
 protected:
 	virtual	void				LastReferenceReleased();
-	virtual	void				FirstAdded();
-	virtual	void				LastRemoved();
 };
 
 
@@ -69,24 +67,6 @@ void
 NetNotificationService::LastReferenceReleased()
 {
 	// don't delete us here
-}
-
-
-void
-NetNotificationService::FirstAdded()
-{
-	// The reference counting doesn't work for us, as we'll have to
-	// ensure our module stays loaded.
-	module_info* dummy;
-	get_module(NET_NOTIFICATIONS_MODULE_NAME, &dummy);
-}
-
-
-void
-NetNotificationService::LastRemoved()
-{
-	// Give up the reference _AddListener()
-	put_module(NET_NOTIFICATIONS_MODULE_NAME);
 }
 
 
@@ -167,10 +147,12 @@ notifications_std_ops(int32 op, ...)
 // waits for the callers inside the syscall, under the kernel's module lock
 // (put_module() of the stack module, when its last socket is closed). A
 // caller inside net_notifications_control() adding the first listener needs
-// that lock too (FirstAdded() calls get_module()): a deadlock early in the
-// boot, when net_server closes the socket it probes the address families
-// with while mount_server starts watching the network. Nothing past that
-// point started (no app_server), about one start in ten.
+// that lock too (FirstAdded() used to call get_module()): a deadlock early
+// in the boot, when net_server closes the socket it probes the address
+// families with while mount_server starts watching the network. Nothing past
+// that point started (no app_server), about one start in ten. Being kept
+// loaded, the module no longer takes a reference on itself for its
+// listeners, so the syscall never waits for the module lock.
 net_notifications_module_info sNotificationsModule = {
 	{
 		NET_NOTIFICATIONS_MODULE_NAME,
