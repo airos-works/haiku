@@ -67,6 +67,7 @@ AddFilesToPackage add-ons kernel busses pci :
 	;
 AddFilesToPackage add-ons kernel busses random :
 	ccp_rng@x86,x86_64
+	jh7110_trng@riscv64
 	virtio_rng
 	;
 AddFilesToPackage add-ons kernel busses scsi :
@@ -107,6 +108,7 @@ AddFilesToPackage add-ons kernel generic :
 	ata_adapter
 	bios@x86,x86_64
 	dpc
+	jh7110_clock_reset@riscv64
 	mpu401
 	rpi_firmware@arm64
 	vchiq@arm64
@@ -137,6 +139,7 @@ AddFilesToPackage add-ons kernel power cpufreq :
 	apple_cluster@arm64
 	amd_pstates@x86,x86_64
 	intel_pstates@x86,x86_64
+	jh7110_cpufreq@riscv64
 	;
 AddFilesToPackage add-ons kernel power cpuidle :
 	x86_acpi_cstates@x86,x86_64
@@ -168,6 +171,9 @@ AddNewDriversToPackage disk scsi :
 AddNewDriversToPackage disk virtual :
 	ram_disk
 	virtio_block@arm,arm64,riscv64
+	;
+AddNewDriversToPackage gpio :
+	mars_status_led@riscv64
 	;
 # apple_agx: the M1's GPU (on; "enable false" in its settings switches it
 # off, docs/apple-silicon/LAB.md)
@@ -495,6 +501,7 @@ AddBootModuleSymlinksToPackage
 	isa@x86,x86_64
 	intel
 	it8211
+	jh7110_clock_reset@riscv64
 	legacy_sata
 	mmc
 	mmc_disk
