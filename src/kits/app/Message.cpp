@@ -1322,9 +1322,15 @@ BMessage::_ValidateMessage()
 	const uint32 fieldCount = fHeader->field_count;
 	const uint64 dataSize = fHeader->data_size;
 
+	// BMessage keeps the fields' names and data back to back, in the order
+	// of the fields, and _ResizeData() and _UpdateOffsets() rely on it:
+	// with overlapping fields, removing or growing one moves the offsets of
+	// the others out of the data.
+	uint64 expectedOffset = 0;
 	for (uint32 i = 0; valid && i < fieldCount; i++) {
 		field_header* field = &fFields[i];
 		if (field->next_field < -1
+			|| field->offset != expectedOffset
 			|| (field->next_field >= 0
 				&& (uint32)field->next_field >= fieldCount)
 			|| (uint64)field->offset + field->name_length + field->data_size
@@ -1352,7 +1358,12 @@ BMessage::_ValidateMessage()
 			if (position > field->data_size)
 				valid = false;
 		}
+
+		expectedOffset = (uint64)field->offset + field->name_length
+			+ field->data_size;
 	}
+	if (valid && expectedOffset != dataSize)
+		valid = false;
 
 	// every chain ends: together they hold each field once at most
 	uint32 chained = 0;
