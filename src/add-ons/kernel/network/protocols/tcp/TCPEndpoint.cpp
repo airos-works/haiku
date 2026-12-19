@@ -1256,7 +1256,7 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 		socket->receive.low_water_mark = 0;
 
 	// if we opened the window, check if we should send a window update
-	if (!clone) {
+	if (!clone && fState != CLOSED) {
 		// Only send if there's less than half the window size remaining.
 		// TODO: This should use fReceiveWindow but that stays constant at present
 		// due to another TODO.
