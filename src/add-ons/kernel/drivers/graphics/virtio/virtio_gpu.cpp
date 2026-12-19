@@ -52,6 +52,8 @@ typedef struct {
 
 	area_id					sharedArea;
 	virtio_gpu_shared_info* sharedInfo;
+
+	char					deviceName[64];	// as published, for clones
 } virtio_gpu_driver_info;
 
 
@@ -765,6 +767,14 @@ virtio_gpu_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		case VIRTIO_GPU_GET_PRIVATE_DATA:
 			return user_memcpy(buffer, &info->sharedArea, sizeof(area_id));
 
+		// the accelerant's clone info: the device path below /dev, which
+		// a clone opens to share this display
+		case VIRTIO_GPU_GET_DEVICE_NAME:
+			if (user_strlcpy((char*)buffer, info->deviceName,
+					B_PATH_NAME_LENGTH) < B_OK)
+				return B_BAD_ADDRESS;
+			return B_OK;
+
 		case VIRTIO_GPU_SET_DISPLAY_MODE:
 		{
 			if (length != sizeof(display_mode))
@@ -873,14 +883,15 @@ virtio_gpu_register_child_devices(void* _cookie)
 	if (id < 0)
 		return id;
 
-	char name[64];
-	snprintf(name, sizeof(name), "graphics/virtio/%" B_PRId32,
-		id);
+	snprintf(info->deviceName, sizeof(info->deviceName),
+		"graphics/virtio/%" B_PRId32, id);
 
-	status = sDeviceManager->publish_device(info->node, name,
+	status = sDeviceManager->publish_device(info->node, info->deviceName,
 		VIRTIO_GPU_DEVICE_MODULE_NAME);
-	if (status != B_OK)
+	if (status != B_OK) {
 		sDeviceManager->free_id(VIRTIO_GPU_DEVICE_ID_GENERATOR, id);
+		info->deviceName[0] = '\0';
+	}
 	return status;
 }
 
