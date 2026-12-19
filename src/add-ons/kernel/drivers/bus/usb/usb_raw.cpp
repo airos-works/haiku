@@ -115,6 +115,8 @@ usb_raw_device_added(usb_device newDevice, void **cookie)
 
 
 static void usb_raw_stream_stop(raw_device *device);
+struct raw_stream;
+static void usb_raw_stream_stop_taken(raw_stream *stream);
 static void usb_raw_stream_callback(void *cookie, status_t status, void *data,
 	size_t actualLength);
 
@@ -328,9 +330,15 @@ usb_raw_free(void *cookie)
 
 	raw_device *device = (raw_device *)cookie;
 	device->reference_count--;
+	raw_stream *stream = NULL;
 	if (device->device != 0 && device->reference_count == 0) {
-		// nobody is left to read from it
-		usb_raw_stream_stop(device);
+		// Nobody is left to read from it. Stopping a stream waits for its
+		// transfers, so it is done below, without the device list lock that
+		// every open and every device arrival or removal needs.
+		mutex_lock(&device->stream_lock);
+		stream = device->stream;
+		device->stream = NULL;
+		mutex_unlock(&device->stream_lock);
 	}
 	if (device->device == 0 && device->reference_count == 0) {
 		// the device is gone and this was its last user
@@ -338,6 +346,9 @@ usb_raw_free(void *cookie)
 	}
 
 	mutex_unlock(&gDeviceListLock);
+
+	if (stream != NULL)
+		usb_raw_stream_stop_taken(stream);
 	return B_OK;
 }
 
@@ -546,7 +557,9 @@ usb_raw_stream_callback(void *cookie, status_t status, void *data,
 		for (uint32 i = 0; i < stream->packets_per_transfer; i++) {
 			const usb_iso_packet_descriptor &descriptor
 				= transfer->descriptors[i];
-			size_t length = descriptor.actual_length;
+			// (a negative length is no data, not a whole packet)
+			size_t length = descriptor.actual_length > 0
+				? descriptor.actual_length : 0;
 			if (length > stream->packet_size)
 				length = stream->packet_size;
 
@@ -615,17 +628,11 @@ usb_raw_stream_free(raw_stream *stream)
 }
 
 
+/*!	Stops and frees a stream that is no longer the device's.
+*/
 static void
-usb_raw_stream_stop(raw_device *device)
+usb_raw_stream_stop_taken(raw_stream *stream)
 {
-	mutex_lock(&device->stream_lock);
-	raw_stream *stream = device->stream;
-	device->stream = NULL;
-	mutex_unlock(&device->stream_lock);
-
-	if (stream == NULL)
-		return;
-
 	mutex_lock(&stream->lock);
 	stream->running = false;
 	bool pending = stream->pending > 0;
@@ -659,6 +666,19 @@ usb_raw_stream_stop(raw_device *device)
 	}
 
 	usb_raw_stream_free(stream);
+}
+
+
+static void
+usb_raw_stream_stop(raw_device *device)
+{
+	mutex_lock(&device->stream_lock);
+	raw_stream *stream = device->stream;
+	device->stream = NULL;
+	mutex_unlock(&device->stream_lock);
+
+	if (stream != NULL)
+		usb_raw_stream_stop_taken(stream);
 }
 
 
@@ -701,7 +721,7 @@ usb_raw_stream_start(raw_device *device, usb_pipe pipe, uint32 packetSize,
 	for (uint32 i = 0; allocated && i < transferCount; i++) {
 		raw_stream_transfer &transfer = stream->transfers[i];
 		transfer.stream = stream;
-		transfer.data = (uint8 *)malloc(packetSize * packetsPerTransfer);
+		transfer.data = (uint8 *)calloc(packetsPerTransfer, packetSize);
 		transfer.descriptors = (usb_iso_packet_descriptor *)malloc(
 			sizeof(usb_iso_packet_descriptor) * packetsPerTransfer);
 		if (transfer.data == NULL || transfer.descriptors == NULL)
@@ -713,7 +733,19 @@ usb_raw_stream_start(raw_device *device, usb_pipe pipe, uint32 packetSize,
 		return B_NO_MEMORY;
 	}
 
+	// Put the stream in only if no other start got there meanwhile, and
+	// mark it running while the stream lock is held, so that a stop that
+	// finds it waits for its transfers instead of freeing it under them.
+	mutex_lock(&device->stream_lock);
+	if (device->stream != NULL) {
+		mutex_unlock(&device->stream_lock);
+		usb_raw_stream_free(stream);
+		return B_BUSY;
+	}
+	device->stream = stream;
 	mutex_lock(&stream->lock);
+	mutex_unlock(&device->stream_lock);
+
 	stream->running = true;
 	status_t status = B_OK;
 	for (uint32 i = 0; i < transferCount; i++) {
@@ -725,10 +757,6 @@ usb_raw_stream_start(raw_device *device, usb_pipe pipe, uint32 packetSize,
 	if (stream->pending == 0)
 		stream->running = false;
 	mutex_unlock(&stream->lock);
-
-	mutex_lock(&device->stream_lock);
-	device->stream = stream;
-	mutex_unlock(&device->stream_lock);
 
 	if (status != B_OK) {
 		dprintf(DRIVER_NAME ": queueing a stream transfer failed: %s\n",
@@ -769,7 +797,10 @@ usb_raw_stream_read(raw_device *device, void *userData, size_t *_length,
 
 	status_t status = B_OK;
 	size_t total = 0;
-	bigtime_t end = system_time() + timeout;
+	// B_INFINITE_TIMEOUT, or one that would overflow, waits for ever
+	const bigtime_t now = system_time();
+	bigtime_t end = timeout < 0 || timeout >= B_INFINITE_TIMEOUT - now
+		? B_INFINITE_TIMEOUT : now + timeout;
 
 	while (true) {
 		stream->last_read = system_time();
@@ -1593,8 +1624,16 @@ usb_raw_do_command(raw_device *device, uint32 op, void *buffer, size_t length)
 		{
 			if (length < sizeof(command.stream_read))
 				return B_BUFFER_OVERFLOW;
-			if (!IS_USER_ADDRESS(command.stream_read.data))
+			// The whole buffer, not only its start: the data is copied out
+			// in pieces, and user_memcpy() does not check where they go.
+			addr_t readStart = (addr_t)command.stream_read.data;
+			if (!IS_USER_ADDRESS(command.stream_read.data)
+				|| (command.stream_read.length > 0
+					&& (readStart + command.stream_read.length - 1 < readStart
+						|| !IS_USER_ADDRESS(readStart
+							+ command.stream_read.length - 1)))) {
 				return B_BAD_ADDRESS;
+			}
 
 			status_t result = usb_raw_stream_read(device,
 				command.stream_read.data, &command.stream_read.length,
