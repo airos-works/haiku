@@ -344,7 +344,8 @@ usb_disk_send_command_and_receive(disk_device *device,
 	bool dataCanceled = false;
 	result = B_OK;
 	while (pending > 0) {
-		result = acquire_sem_etc(device->notify, 1, B_RELATIVE_TIMEOUT,
+		// (not counting a sleep, as in usb_disk_transfer_data())
+		result = device_manager_acquire_sem_awake(device->notify,
 			device->command_timeout);
 		if (result == B_INTERRUPTED)
 			continue;
