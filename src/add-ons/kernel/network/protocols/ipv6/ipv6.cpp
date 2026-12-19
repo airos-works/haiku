@@ -1470,7 +1470,7 @@ ipv6_send_data(net_protocol* _protocol, net_buffer* buffer)
 
 	// handle IPV6_MULTICAST_IF
 	if (IN6_IS_ADDR_MULTICAST(&destination->sin6_addr)
-		&& protocol->multicast_address != NULL) {
+		&& protocol != NULL && protocol->multicast_address != NULL) {
 		net_interface_address* address = sDatalinkModule->get_interface_address(
 			protocol->multicast_address);
 		if (address == NULL || (address->interface->flags & IFF_UP) == 0) {
@@ -1570,9 +1570,19 @@ ipv6_receive_data(net_buffer* buffer)
 	if (header.ProtocolVersion() != IPV6_VERSION)
 		return B_BAD_TYPE;
 
-	uint16 packetLength = header.PayloadLength() + sizeof(ip6_hdr);
+	uint32 packetLength = header.PayloadLength() + sizeof(ip6_hdr);
 	if (packetLength > buffer->size)
 		return B_BAD_DATA;
+
+	// A multicast source is never valid (RFC 4291 2.7), and any reply or
+	// ICMPv6 error would go to a multicast address. The unspecified address
+	// is a source only while a node bootstraps (RFC 4291 2.5.2), and all
+	// such traffic, like duplicate address detection, goes to multicast.
+	if (IN6_IS_ADDR_MULTICAST(&header.Src())
+		|| (IN6_IS_ADDR_UNSPECIFIED(&header.Src())
+			&& !IN6_IS_ADDR_MULTICAST(&header.Dst()))) {
+		return B_BAD_DATA;
+	}
 
 	// lower layers notion of Broadcast or Multicast have no relevance to us
 	buffer->msg_flags &= ~(MSG_BCAST | MSG_MCAST);
