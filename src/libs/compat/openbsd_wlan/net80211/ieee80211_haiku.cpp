@@ -272,8 +272,16 @@ wlan_control(void* cookie, uint32 op, void* arg, size_t length)
 				const bool associated = ic->ic_opmode == IEEE80211_M_STA
 					&& ic->ic_state == IEEE80211_S_RUN;
 				if (status == B_OK && nodereq_all.na_nodes != 0 && associated
-						&& IEEE80211_ADDR_EQ(nodereq.nr_bssid, ic->ic_bss->ni_bssid))
+						&& IEEE80211_ADDR_EQ(nodereq.nr_bssid, ic->ic_bss->ni_bssid)) {
+					// A beacon received outside of a scan creates the node
+					// again, but without its security settings. Take those
+					// from ic_bss, and the signal of the beacon, as for the
+					// other APs.
+					const int8_t rssi = nodereq.nr_rssi;
+					ieee80211_node2req(ic, ic->ic_bss, &nodereq);
+					nodereq.nr_rssi = rssi;
 					sawBss = true;
+				}
 				if (status == B_OK && nodereq_all.na_nodes == 0 && associated
 						&& !sawBss) {
 					// ic_bss is not in the node table, and a background scan
