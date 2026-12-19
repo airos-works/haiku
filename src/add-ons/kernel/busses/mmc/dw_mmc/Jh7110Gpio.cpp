@@ -177,6 +177,30 @@ Jh7110SysGpio::LogSd0Pads()
 }
 
 
+uint32
+Jh7110SysGpio::GetSignalSource(int signal)
+{
+	if (fBase == NULL || signal < 0)
+		return kJh7110GpiLow;
+	return (_Read(kJh7110GpioGpi + 4 * (signal / 4)) >> (8 * (signal % 4)))
+		& kJh7110GpiMask;
+}
+
+
+status_t
+Jh7110SysGpio::SetSignalSource(int signal, uint32 source)
+{
+	if (fBase == NULL)
+		return B_NO_INIT;
+	if (signal < 0)
+		return B_BAD_VALUE;
+	uint32 shift = 8 * (signal % 4);
+	_Update(kJh7110GpioGpi + 4 * (signal / 4), kJh7110GpiMask << shift,
+		(source & kJh7110GpiMask) << shift);
+	return B_OK;
+}
+
+
 status_t
 Jh7110SysGpio::SetMux(int pin, uint32 dout, uint32 doen, int din,
 	uint32 padcfg)

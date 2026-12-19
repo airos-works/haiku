@@ -64,6 +64,7 @@ enum {
 	kSysCrgPhys			= 0x13020000,
 	kSysSysconPhys		= 0x13030000,
 	kHostIrq			= 100,			// cdns3 "host" interrupt
+	kGpiSysUsbOvercurrent = 2,			// SYS GPI signal GPI_SYS_USB_OVERCURRENT
 
 	// CRG: one register per clock, bit 31 = gate, [23:0] = divider
 	kCrgEnable			= 1u << 31,
@@ -543,6 +544,21 @@ cdns3_power_up(Cdns3Jh7110& usb)
 			gpio.LogPin(62, "usb0 switch (before)");
 			gpio.SetOutput(26, true);
 			gpio.SetOutput(62, false);
+		}
+	}
+
+	// The over-current input of the controller (SYS GPI signal 2,
+	// GPI_SYS_USB_OVERCURRENT) resets to "tied low", which reads as
+	// over-current on every port: the xHCI reset then never completes
+	// (seen by RenkuOS on the Milk-V Mars). Unless the firmware routed it
+	// to a pin, tie it high (no over-current), as RenkuOS' xhci_jh7110
+	// does.
+	{
+		Jh7110SysGpio gpio;
+		if (gpio.Init(kJh7110SysGpioPhys) == B_OK
+			&& gpio.GetSignalSource(kGpiSysUsbOvercurrent) == kJh7110GpiLow) {
+			INFO("usb over-current input tied low, tying it high\n");
+			gpio.SetSignalSource(kGpiSysUsbOvercurrent, kJh7110GpiHigh);
 		}
 	}
 

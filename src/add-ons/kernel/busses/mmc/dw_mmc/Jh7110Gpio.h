@@ -41,6 +41,9 @@ enum {
 	kJh7110GpoutHigh		= 1,
 	kJh7110GpoenEnable		= 0,
 	kJh7110GpoenDisable		= 1,
+	kJh7110GpiLow			= 0,
+	kJh7110GpiHigh			= 1,
+	kJh7110GpiMask			= 0x7f,
 
 	// PADCFG bits
 	kJh7110PadIe			= 1 << 0,
@@ -78,6 +81,10 @@ public:
 			status_t		SetMux(int pin, uint32 dout, uint32 doen, int din,
 								uint32 padcfg);
 			bool			GetInput(int pin);
+			// Peripheral input signal (GPI byte): 0 = tied low, 1 = tied
+			// high, 2 + n = GPIO n.
+			uint32			GetSignalSource(int signal);
+			status_t		SetSignalSource(int signal, uint32 source);
 
 private:
 			uint32			_Read(uint32 offset);
