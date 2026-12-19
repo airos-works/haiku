@@ -587,6 +587,12 @@ InterfaceView::_UpdateWirelessMenu(bool isWireless)
 
 	BNetworkDevice device(fInterface.Name());
 	BMenu* menu = fNetworkMenuField->Menu();
+	if (menu->Window() != NULL) {
+		// The menu is open: rebuilding it would delete the items under the
+		// mouse and make them jump while the user chooses.
+		return;
+	}
+
 	while (menu->CountItems() > 0)
 		delete menu->RemoveItem((int32)0);
 
