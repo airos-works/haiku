@@ -895,6 +895,18 @@ do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 						toModified++;
 				}
 
+				// The wait unlocks the cache. Write the pages we found missing
+				// so far first: a page fault through a mapping of the file
+				// could insert a page among them meanwhile, and
+				// write_to_cache() would then insert a second page at that
+				// offset.
+				status = satisfy_cache_io(ref, function, offset,
+					buffer, useBuffer, pageOffset, bytesLeft, reservePages,
+					lastOffset, lastBuffer, lastPageOffset, lastLeft,
+					lastReservedPages, &reservation);
+				if (status != B_OK)
+					return partial(status);
+
 				// Not for ever, though: our caller usually holds locks of
 				// its file system (BFS its journal, for a write that grows
 				// the file), and the pages over the quota may need one of
