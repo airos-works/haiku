@@ -46,7 +46,15 @@ protected:
 	enum {
 		kFeedbackTransfers = 2,
 		kMaxFeedbackPackets = 8,
-		kMaxFeedbackPacketSize = 4
+		kMaxFeedbackPacketSize = 4,
+		// completions the exchange has not taken yet that are remembered;
+		// a power of two
+		kCompletionRing = 64
+	};
+
+	struct completion {
+		bigtime_t	realTime;
+		size_t		cycle;
 	};
 
 			Device*			fDevice;
@@ -100,10 +108,20 @@ protected:
 			uint8			fFeedbackData[kFeedbackTransfers]
 								[kMaxFeedbackPackets * kMaxFeedbackPacketSize];
 
-			bigtime_t		fRealTime;
 			uint32			fStartingFrame;
 			int32			fProcessedBuffers;
 			int32			fInsideNotify;
+
+			// each completion's time and buffer, stamped before it is
+			// published, so that an exchange reports the pair of the
+			// completion it takes
+			completion		fCompletions[kCompletionRing];
+			int32			fCompletionSeq;
+				// published by the transfer callback
+			int32			fConsumedSeq;
+				// taken by the buffer exchange
+			int32			fBackloggedCompletions;
+			int32			fDeepestBacklog;
 
 private:
 			status_t		_ChooseAlternate();

@@ -71,10 +71,13 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fFeedbackFrames(0),
 	fFeedbackLogged(false),
 	fPhase(0),
-	fRealTime(0),
 	fStartingFrame(0),
 	fProcessedBuffers(0),
-	fInsideNotify(0)
+	fInsideNotify(0),
+	fCompletionSeq(0),
+	fConsumedSeq(0),
+	fBackloggedCompletions(0),
+	fDeepestBacklog(0)
 {
 }
 
@@ -512,6 +515,12 @@ Stream::Start()
 		// each buffer goes again when it is done, the first one first
 		fCurrentBuffer = (size_t)-1;
 		fPhase = 0;
+		// what a previous run completed is not this run's to report
+		atomic_set(&fProcessedBuffers, 0);
+		atomic_set(&fCompletionSeq, 0);
+		fConsumedSeq = 0;
+		atomic_set(&fBackloggedCompletions, 0);
+		atomic_set(&fDeepestBacklog, 0);
 		fIsRunning = true;
 		for (size_t i = 0; i < kSamplesBufferCount; i++) {
 			result = _QueueNextTransfer(i, i == 0);
@@ -559,6 +568,14 @@ Stream::Stop()
 		while (atomic_get(&fInsideNotify) != 0)
 			snooze(100);
 		fIsRunning = false;
+
+		int32 backlogged = atomic_get(&fBackloggedCompletions);
+		if (backlogged > 0) {
+			TRACE(ERR, "%s: %" B_PRId32 " completions found the client "
+				"behind, %" B_PRId32 " buffers at most\n",
+				fIsInput ? "recording" : "playback", backlogged,
+				atomic_get(&fDeepestBacklog));
+		}
 	}
 	gUSBModule->cancel_queued_transfers(fStreamEndpoint);
 	if (fFeedbackEndpoint != 0)
@@ -665,15 +682,33 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 	stream->_DumpDescriptors();
 #endif
 
-	if (atomic_add(&stream->fProcessedBuffers, 1) > (int32)kSamplesBufferCount)
-		TRACE(ERR, "Processed buffers overflow:%d\n", stream->fProcessedBuffers);
-	stream->fRealTime = system_time();
+	// The buffer that is done, and when: stamped before the completion is
+	// published, so that the exchange that takes it reports this pair, and
+	// not one that is not filled in yet or a newer completion's.
+	size_t completed = (stream->fCurrentBuffer + 1) % kSamplesBufferCount;
+	stream->fCurrentBuffer = completed;
+	int32 sequence = atomic_get(&stream->fCompletionSeq);
+	completion& entry = stream->fCompletions[sequence & (kCompletionRing - 1)];
+	entry.realTime = system_time();
+	entry.cycle = completed;
+	atomic_set(&stream->fCompletionSeq, sequence + 1);
 
-	release_sem_etc(stream->fDevice->fBuffersReadySem, 1, B_DO_NOT_RESCHEDULE);
+	// A client that is behind is counted (Stop() reports it) rather than
+	// logged here: a line per completion on the serial debug output takes
+	// longer than a buffer period, which only puts it further behind.
+	int32 pending = atomic_add(&stream->fProcessedBuffers, 1) + 1;
+	if (pending > (int32)kSamplesBufferCount) {
+		atomic_add(&stream->fBackloggedCompletions, 1);
+		if (pending > atomic_get(&stream->fDeepestBacklog))
+			atomic_set(&stream->fDeepestBacklog, pending);
+	}
+
+	// Let the client run now: transfers complete in bursts, and it has to
+	// refill its buffer before the next completion of the burst.
+	release_sem_etc(stream->fDevice->fBuffersReadySem, 1, 0);
 
 	// the buffer that is done goes again
-	stream->fCurrentBuffer = (stream->fCurrentBuffer + 1) % kSamplesBufferCount;
-	status = stream->_QueueNextTransfer(stream->fCurrentBuffer, false);
+	status = stream->_QueueNextTransfer(completed, false);
 
 	atomic_add(&stream->fInsideNotify, -1);
 }
@@ -1015,14 +1050,27 @@ Stream::ExchangeBuffer(multi_buffer_info* Info)
 	if (atomic_get(&fProcessedBuffers) <= 0)
 		return false;
 
+	// the oldest completion not taken yet (if the client fell further behind
+	// than the ring holds, the oldest one that is still there)
+	int32 published = atomic_get(&fCompletionSeq);
+	if (published - fConsumedSeq > (int32)kCompletionRing)
+		fConsumedSeq = published - kCompletionRing;
+	if (published == fConsumedSeq)
+		return false;
+	const completion& entry
+		= fCompletions[fConsumedSeq & (kCompletionRing - 1)];
+	bigtime_t realTime = entry.realTime;
+	size_t cycle = entry.cycle;
+	fConsumedSeq++;
+
 	if (fIsInput) {
-		Info->recorded_real_time = fRealTime;
+		Info->recorded_real_time = realTime;
 		Info->recorded_frames_count += fSamplesCount / kSamplesBufferCount;
-		Info->record_buffer_cycle = fCurrentBuffer;
+		Info->record_buffer_cycle = cycle;
 	} else {
-		Info->played_real_time = fRealTime;
+		Info->played_real_time = realTime;
 		Info->played_frames_count += fSamplesCount / kSamplesBufferCount;
-		Info->playback_buffer_cycle = fCurrentBuffer;
+		Info->playback_buffer_cycle = cycle;
 	}
 
 	atomic_add(&fProcessedBuffers, -1);
