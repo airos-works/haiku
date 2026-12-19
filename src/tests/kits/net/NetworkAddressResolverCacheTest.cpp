@@ -67,7 +67,7 @@ main()
 			BNetworkAddressResolver::CacheEntry* entry
 				= BNetworkAddressResolver::sCacheMap.ItemAt(i);
 			if (entry->Matches(AF_INET, kNumericAddress, kService, 0)) {
-				entry->fExpiresAfter = system_time() - 1;
+				entry->fCreated = system_time() - kCacheLifetime - 1;
 				found = true;
 				break;
 			}
