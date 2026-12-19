@@ -4014,7 +4014,18 @@ XHCI::_InsertEndpointForPipe(Pipe* pipe)
 		_WriteContext(&device->input_ctx->input.addFlags,
 			(1 << endpointNum) | (1 << 0));
 
-		ConfigureEndpoint(device->input_ctx_addr, false, device->slot);
+		// The controller may refuse the endpoint, for example for lack of
+		// bandwidth. Without a controller cookie, transfers on this pipe fail
+		// right away instead of waiting for an endpoint that never runs.
+		status = ConfigureEndpoint(device->input_ctx_addr, false, device->slot);
+		if (status != B_OK) {
+			TRACE_ERROR("unable to enable endpoint %d: %s\n", id,
+				strerror(status));
+			endpointLocker.Unlock();
+			mutex_destroy(&endpoint->lock);
+			memset((void*)endpoint, 0, sizeof(xhci_endpoint));
+			return status;
+		}
 
 		TRACE("device: address 0x%x state 0x%08" B_PRIx32 "\n",
 			device->address, SLOT_3_SLOT_STATE_GET(_ReadContext(
