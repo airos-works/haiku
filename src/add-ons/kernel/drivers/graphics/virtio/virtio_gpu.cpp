@@ -449,7 +449,7 @@ virtio_gpu_set_display_mode(virtio_gpu_driver_info* info, display_mode *mode)
 	uint32 width = mode->virtual_width;
 	uint32 height = mode->virtual_height;
 	uint64 bytes = (uint64)width * height * 4;
-	if (width == 0 || height == 0 || bytes > 128 * 1024 * 1024
+	if (width == 0 || height == 0 || bytes > VIRTIO_GPU_MAX_FRAME_BUFFER_SIZE
 		|| mode->space != B_RGB32)
 		return B_BAD_VALUE;
 
