@@ -1247,11 +1247,24 @@ vm_unmap_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size
 
 
 static status_t
-discard_area_range(VMArea* area, addr_t address, addr_t size)
+discard_area_range(VMArea* area, addr_t address, addr_t size, bool kernel)
 {
 	addr_t offset;
 	if (!intersect_area(area, address, size, offset))
 		return B_OK;
+
+	// Userland can't touch kernel areas (the user area, the commpage). A
+	// protection_max of 0 means no restriction, as in vm_set_area_protection().
+	if (!kernel && ((area->protection & B_KERNEL_AREA) != 0
+		|| (area->protection_max != 0
+			&& (area->protection_max & B_WRITE_AREA) == 0))) {
+		return B_NOT_ALLOWED;
+	}
+
+	// Locked areas keep their pages, which a driver may be using, and shared
+	// memory keeps its data (MADV_REMOVE is for dropping that).
+	if (area->wiring != B_NO_LOCK || (area->protection & B_SHARED_AREA) != 0)
+		return B_NOT_ALLOWED;
 
 	// If someone else uses the area's cache or it's not an anonymous cache, we
 	// can't discard.
@@ -1275,13 +1288,17 @@ discard_area_range(VMArea* area, addr_t address, addr_t size)
 		// See if the commitment can be shrunken after the pages are discarded.
 		const off_t areaCacheBase = area->Base() - area->cache_offset;
 		const off_t endAddress = address + size;
+		// like compute_area_page_commitment()
+		const uint32 commitProtection
+			= B_WRITE_AREA | (cache->source == NULL ? B_READ_AREA : 0);
 		for (off_t pageAddress = address; pageAddress < endAddress; pageAddress += B_PAGE_SIZE) {
 			if (cache->LookupPage(pageAddress - areaCacheBase) == NULL)
 				continue;
 
-			const bool isWritable
-				= (get_area_page_protection(area, pageAddress) & B_WRITE_AREA) != 0;
-			if (!isWritable)
+			const bool isCommitted
+				= (get_area_page_protection(area, pageAddress)
+					& commitProtection) != 0;
+			if (!isCommitted)
 				commitmentChange -= B_PAGE_SIZE;
 		}
 	}
@@ -1306,7 +1323,7 @@ discard_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size,
 	for (VMAddressSpace::AreaRangeIterator it
 		= addressSpace->GetAreaRangeIterator(address, size);
 			VMArea* area = it.Next();) {
-		status_t error = discard_area_range(area, address, size);
+		status_t error = discard_area_range(area, address, size, kernel);
 		if (error != B_OK)
 			return error;
 	}
@@ -7318,7 +7335,8 @@ dont_need_address_range(addr_t address, addr_t size)
 			}
 
 			if (action == DONT_NEED_DISCARD) {
-				status_t error = discard_area_range(area, address, size);
+				status_t error = discard_area_range(area, address, size,
+					false);
 				if (error != B_OK)
 					return error;
 			} else if (action == DONT_NEED_ZERO) {
