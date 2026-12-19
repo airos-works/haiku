@@ -301,6 +301,9 @@ AVCodecDecoder::NegotiateOutputFormat(media_format* inOutFormat)
 	}
 
 	fCodecContext = avcodec_alloc_context3(fCodec);
+	if (fCodecContext == NULL)
+		return B_NO_MEMORY;
+
 	fCodecInitDone = false;
 
 	system_info info;
@@ -441,8 +444,9 @@ AVCodecDecoder::_NegotiateAudioOutputFormat(media_format* inOutFormat)
 	if (fRawDecodedAudio->opaque == NULL)
 		return B_NO_MEMORY;
 
+	// sets the passed pointer to NULL
+	swr_free(&fResampleContext);
 	if (av_sample_fmt_is_planar(fCodecContext->sample_fmt)) {
-		fResampleContext = NULL;
 		swr_alloc_set_opts2(&fResampleContext,
 			&fCodecContext->ch_layout,
 			fCodecContext->request_sample_fmt,
@@ -1104,6 +1108,8 @@ AVCodecDecoder::_DecodeNextAudioFrameChunk()
 	while (fDecodedDataBufferSize == 0) {
 		status_t loadingChunkStatus
 			= _LoadNextChunkIfNeededAndAssignStartTime();
+		if (loadingChunkStatus == B_LAST_BUFFER_ERROR)
+			return _FlushAudioFramesFromDecoderBuffer();
 		if (loadingChunkStatus != B_OK)
 			return loadingChunkStatus;
 
@@ -1130,6 +1136,38 @@ AVCodecDecoder::_DecodeNextAudioFrameChunk()
 		fAudioDecodeError = false;
 	}
 
+	return B_OK;
+}
+
+
+/*!	\brief Gets the audio frames the decoder still holds once there are no
+		more chunks, and stores the next of them in the fDecodedDataBuffer.
+
+	Some decoders hold decoded frames back, frame-threaded ones (FLAC, for
+	example) at least one per thread. Without this, the end of the stream
+	would be lost.
+
+	\returns B_OK One more chunk of audio frames is in fDecodedDataBuffer.
+	\returns B_LAST_BUFFER_ERROR The decoder holds no more audio frames.
+*/
+status_t
+AVCodecDecoder::_FlushAudioFramesFromDecoderBuffer()
+{
+	assert(fDecodedDataBufferSize == 0);
+
+	// Tell the decoder that no more data follows. After the first time,
+	// this fails with AVERROR_EOF, which changes nothing.
+	avcodec_send_packet(fCodecContext, NULL);
+
+	av_frame_unref(fDecodedDataBuffer);
+	fDecodedDataBufferOffset = 0;
+
+	if (avcodec_receive_frame(fCodecContext, fDecodedDataBuffer) != 0
+		|| fDecodedDataBuffer->nb_samples <= 0) {
+		return B_LAST_BUFFER_ERROR;
+	}
+
+	fDecodedDataBufferSize = fDecodedDataBuffer->nb_samples;
 	return B_OK;
 }
 
@@ -1733,8 +1771,11 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 		posix_memalign(reinterpret_cast<void**>(&fDecodedData),
 			kOptimalAlignmentForColorConversion, fDecodedDataSizeInBytes + 63);
 	}
-	if (fDecodedData == NULL)
+	if (fDecodedData == NULL) {
+		if (useDeinterlacedPicture)
+			av_freep(&deinterlacedPicture.data[0]);
 		return B_NO_MEMORY;
+	}
 
 	fPostProcessedDecodedPicture->data[0] = fDecodedData;
 	fPostProcessedDecodedPicture->linesize[0]

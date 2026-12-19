@@ -22,6 +22,10 @@ void _init_global_fonts_();
 extern "C" status_t _fini_interface_kit_();
 
 
+class BFont;
+class BString;
+
+
 namespace BPrivate {
 
 bool		get_mode_parameter(uint32 mode, int32& width, int32& height,
@@ -45,6 +49,9 @@ status_t	get_display_frame(BRect frame, bool forZoom, BRect& _displayFrame);
 				// is turned off
 bool		get_zoom_to_display();
 void		set_zoom_to_display(bool zoomToDisplay);
+
+const BFont*	menu_font();
+bool		update_system_fonts();
 
 }	// namespace BPrivate
 

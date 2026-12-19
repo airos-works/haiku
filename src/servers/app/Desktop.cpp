@@ -30,6 +30,8 @@
 #include <syslog.h>
 #include <unistd.h>
 
+#include <vector>
+
 #include <Debug.h>
 #include <debugger.h>
 #include <DirectWindow.h>
@@ -746,16 +748,38 @@ Desktop::BroadcastToAllApps(int32 code)
 }
 
 
+/*!	\brief Send a message to the client side of all applications.
+*/
+void
+Desktop::SendMessageToAllClients(BMessage* message)
+{
+	BAutolock locker(fApplicationsLock);
+
+	for (int32 i = fApplications.CountItems(); i-- > 0;)
+		fApplications.ItemAt(i)->SendMessageToClient(message);
+}
+
+
 /*!	\brief Send a quick (no attachments) message to all windows.
 */
 void
 Desktop::BroadcastToAllWindows(int32 code)
 {
-	AutoReadLocker _(fWindowLock);
+	// Post without holding the lock: a window thread waiting for it cannot
+	// drain its port, and a full port would block us forever.
+	std::vector<port_id> ports;
+	{
+		AutoReadLocker _(fWindowLock);
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			ports.push_back(window->ServerWindow()->MessagePort());
+		}
+	}
 
-	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
-			window = window->NextWindow(kAllWindowList)) {
-		window->ServerWindow()->PostMessage(code);
+	for (size_t i = 0; i < ports.size(); i++) {
+		BPrivate::LinkSender link(ports[i]);
+		link.StartMessage(code);
+		link.Flush();
 	}
 }
 
@@ -1172,9 +1196,11 @@ Desktop::SetWorkspace(int32 index, bool moveFocusWindow)
 status_t
 Desktop::SetWorkspacesLayout(int32 newColumns, int32 newRows)
 {
-	int32 newCount = newColumns * newRows;
-	if (newCount < 1 || newCount > kMaxWorkspaces)
+	// Check each factor, so the product can't wrap around.
+	if (newColumns < 1 || newRows < 1 || newColumns > kMaxWorkspaces
+		|| newRows > kMaxWorkspaces || newColumns * newRows > kMaxWorkspaces)
 		return B_BAD_VALUE;
+	int32 newCount = newColumns * newRows;
 
 	if (!LockAllWindows())
 		return B_ERROR;
@@ -2043,6 +2069,11 @@ Desktop::AddWindow(Window *window)
 {
 	LockAllWindows();
 
+	// The decorator changed while it was being made: after it was given
+	// one, but before it was among the windows ReloadDecor() goes through.
+	if (window->DecoratorGeneration() != gDecorManager.Generation())
+		window->ReloadDecor();
+
 	fAllWindows.AddWindow(window);
 	if (!window->IsNormal())
 		fSubsetWindows.AddWindow(window);
@@ -2133,7 +2164,10 @@ Desktop::ColorUpdated(Window* window, color_which which, rgb_color color)
 {
 	AutoWriteLocker _(fWindowLock);
 
-	window->TopView()->ColorUpdated(which, color);
+	// A window just created has no views until its client sends them; they
+	// take the colors as they are by then.
+	if (window->TopView() != NULL)
+		window->TopView()->ColorUpdated(which, color);
 
 	switch (which) {
 		case B_WINDOW_TAB_COLOR:

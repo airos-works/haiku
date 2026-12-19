@@ -41,6 +41,9 @@
 #include "NotificationWindow.h"
 
 
+// How long to wait for room in the port of a reply's target
+static const bigtime_t kReplySendTimeout = 500000;
+
 const int kIconStripeWidth			= 32;
 
 property_info message_prop_list[] = {
@@ -564,7 +567,10 @@ NotificationView::_Reply(const BMessage& message, int32 button)
 	BMessage reply(message);
 	if (button >= 0)
 		reply.SetInt32("button", button);
-	return fReplyTarget.SendMessage(&reply) == B_OK;
+	// Don't wait long on a target that does not read its port: this thread
+	// draws every notification.
+	return fReplyTarget.SendMessage(&reply, (BHandler*)NULL,
+		kReplySendTimeout) == B_OK;
 }
 
 

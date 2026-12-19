@@ -31,6 +31,9 @@
 #include <AccessibilityPrivate.h>
 
 
+static const int32 kMaxHashMarkCount = 65536;
+
+
 #define USE_OFF_SCREEN_VIEW 0
 
 
@@ -219,9 +222,20 @@ BSlider::~BSlider()
 void
 BSlider::_InitBarColor()
 {
-	SetBarColor(be_control_look->SliderBarColor(
-		ui_color(B_PANEL_BACKGROUND_COLOR)));
+	_UpdateLookBarColor();
 	UseFillColor(false, NULL);
+}
+
+
+/*!	Sets the bar to the current control look's colour, which it follows from
+	then on, until someone calls SetBarColor().
+*/
+void
+BSlider::_UpdateLookBarColor()
+{
+	fBarColor = be_control_look->SliderBarColor(
+		ui_color(B_PANEL_BACKGROUND_COLOR));
+	fUsesLookBarColor = true;
 }
 
 
@@ -455,6 +469,16 @@ BSlider::MessageReceived(BMessage* message)
 {
 	if (message->what == B_MOUSE_WHEEL_CHANGED && _TouchDrag(message))
 		return;
+
+	switch (message->what) {
+		case B_COLORS_UPDATED:
+			if (fUsesLookBarColor) {
+				_UpdateLookBarColor();
+				Invalidate(BarFrame());
+			}
+			break;
+	}
+
 	BControl::MessageReceived(message);
 }
 
@@ -975,8 +999,18 @@ BSlider::DrawHashMarks()
 	rgb_color base = view->LowColor();
 	uint32 flags = be_control_look->Flags(this);
 
+	// More hash marks than pixels cannot be told apart, and no screen is
+	// kMaxHashMarkCount pixels wide. The count and the frame may come from
+	// another team's archive: a huge count overflowed or exhausted the line
+	// array of the control look.
+	float length = fOrientation == B_HORIZONTAL
+		? frame.Width() : frame.Height();
+	int32 count = std::min(fHashMarkCount, kMaxHashMarkCount);
+	if (!(count <= length + 1))
+		count = length >= 0 ? (int32)length + 1 : 0;
+
 	be_control_look->DrawSliderHashMarks(view, frame, frame, base,
-		fHashMarkCount, fHashMarks, flags, fOrientation);
+		count, fHashMarks, flags, fOrientation);
 }
 
 
@@ -1439,6 +1473,7 @@ void
 BSlider::SetBarColor(rgb_color barColor)
 {
 	fBarColor = barColor;
+	fUsesLookBarColor = false;
 	Invalidate(BarFrame());
 }
 

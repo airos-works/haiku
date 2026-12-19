@@ -68,6 +68,7 @@ write_settings(const BPath& path, const BMessage& settings)
 
 DesktopSettingsPrivate::DesktopSettingsPrivate(server_read_only_memory* shared)
 	:
+	fFontSettingsLoadStatus(B_NO_INIT),
 	fShared(*shared)
 {
 	// if the on-disk settings are not complete, the defaults will be kept
@@ -231,6 +232,7 @@ DesktopSettingsPrivate::_Load()
 				gDefaultHintingMode = hinting;
 
 			gFontManager->Unlock();
+			fFontSettingsLoadStatus = B_OK;
 		} else
 			fFontSettingsLoadStatus = EWOULDBLOCK;
 	} else
@@ -979,7 +981,8 @@ DesktopSettingsPrivate::_ValidateWorkspacesLayout(int32& columns,
 	if (rows < 1)
 		rows = 1;
 
-	if (columns * rows > kMaxWorkspaces) {
+	if (columns > kMaxWorkspaces || rows > kMaxWorkspaces
+		|| columns * rows > kMaxWorkspaces) {
 		// Revert to defaults in case of invalid settings
 		columns = 2;
 		rows = 2;
@@ -1158,7 +1161,8 @@ DesktopSettings::ControlLook() const
 LockedDesktopSettings::LockedDesktopSettings(Desktop* desktop)
 	:
 	DesktopSettings(desktop),
-	fDesktop(desktop)
+	fDesktop(desktop),
+	fFontsChanged(false)
 {
 #if DEBUG
 	if (desktop->fWindowLock.IsReadLocked())
@@ -1172,6 +1176,11 @@ LockedDesktopSettings::LockedDesktopSettings(Desktop* desktop)
 LockedDesktopSettings::~LockedDesktopSettings()
 {
 	fDesktop->UnlockAllWindows();
+
+	// Not while holding the lock: a window whose port is full can only drain
+	// it once it gets the lock itself.
+	if (fFontsChanged)
+		fDesktop->BroadcastToAllWindows(AS_SYSTEM_FONT_CHANGED);
 }
 
 
@@ -1186,7 +1195,7 @@ void
 LockedDesktopSettings::SetDefaultBoldFont(const ServerFont &font)
 {
 	fSettings->SetDefaultBoldFont(font);
-	fDesktop->BroadcastToAllWindows(AS_SYSTEM_FONT_CHANGED);
+	fFontsChanged = true;
 }
 
 

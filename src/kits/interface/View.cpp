@@ -54,6 +54,7 @@
 #include <BitmapPrivate.h>
 #include <binary_compatibility/Interface.h>
 #include <binary_compatibility/Support.h>
+#include <InterfacePrivate.h>
 #include <MessagePrivate.h>
 #include <AccessibilityPrivate.h>
 #include <MessageUtils.h>
@@ -64,6 +65,7 @@
 #include <ToolTip.h>
 #include <ToolTipManager.h>
 #include <TokenSpace.h>
+#include <UnarchivingPrivate.h>
 #include <ViewPrivate.h>
 
 using std::nothrow;
@@ -106,6 +108,39 @@ static property_info sViewPropInfo[] = {
 
 
 //	#pragma mark -
+
+
+static uint8
+system_font_source_of(const BFont* font)
+{
+	if (font == be_plain_font)
+		return BPrivate::kPlainSystemFont;
+	if (font == be_bold_font)
+		return BPrivate::kBoldSystemFont;
+	if (font == be_fixed_font)
+		return BPrivate::kFixedSystemFont;
+	if (font == BPrivate::menu_font())
+		return BPrivate::kMenuSystemFont;
+	return BPrivate::kNoSystemFont;
+}
+
+
+static const BFont*
+system_font_from(uint8 source)
+{
+	switch (source) {
+		case BPrivate::kPlainSystemFont:
+			return be_plain_font;
+		case BPrivate::kBoldSystemFont:
+			return be_bold_font;
+		case BPrivate::kFixedSystemFont:
+			return be_fixed_font;
+		case BPrivate::kMenuSystemFont:
+			return BPrivate::menu_font();
+		default:
+			return NULL;
+	}
+}
 
 
 static inline uint32
@@ -171,6 +206,9 @@ ViewState::ViewState()
 
 	font = *be_plain_font;
 	font_flags = font.Flags();
+	font_family_source = kPlainSystemFont;
+	font_size_source = kPlainSystemFont;
+	font_own_face = false;
 	font_aliasing = false;
 
 	parent_composite_transform.Reset();
@@ -788,12 +826,37 @@ BView::AllUnarchived(const BMessage* from)
 
 	for (int32 i = 0; err == B_OK && i < count; i++) {
 		BView* child;
-		err = unarchiver.FindObject<BView>("_views", i, child);
+		err = unarchiver.FindObject<BView>("_views", i,
+			BUnarchiver::B_DONT_ASSUME_OWNERSHIP, child);
+		if (err != B_OK)
+			break;
+
+		// BTabView::AllUnarchived() adds the views of its tabs to its
+		// container view before the container's AllUnarchived() runs.
+		if (child != NULL && child->fParent == this)
+			continue;
+
+		// The archive may come from another team: it may name no view, a
+		// view that has a parent, a view that another object owns (the view
+		// of a tab), or this view or one above it. _AddChild() cannot take
+		// some of them, and the others would be deleted twice.
+		if (child == NULL || child->fParent != NULL
+			|| BPrivate::Archiving::IsOwned(from, child)) {
+			err = B_BAD_DATA;
+			break;
+		}
+		for (BView* view = this; view != NULL; view = view->fParent) {
+			if (view == child)
+				err = B_BAD_DATA;
+		}
 		if (err == B_OK)
 			err = _AddChild(child, NULL) ? B_OK : B_ERROR;
+		if (err == B_OK)
+			unarchiver.AssumeOwnership(child);
 	}
 
-	if (err == B_OK) {
+	// Archive() adds the layout only to deep archives.
+	if (err == B_OK && from->HasInt32(kLayoutField)) {
 		BLayout*& layout = fLayoutData->fLayout;
 		err = unarchiver.FindObject(kLayoutField, layout);
 		if (err == B_OK && layout) {
@@ -2934,6 +2997,16 @@ BView::SetFont(const BFont* font, uint32 mask)
 {
 	if (!font || mask == 0)
 		return;
+
+	// Only a system font passed as such is followed from now on. A copy of one
+	// could be a font the application chose, and only an application can know.
+	const uint8 source = system_font_source_of(font);
+	if ((mask & B_FONT_FAMILY_AND_STYLE) != 0)
+		fState->font_family_source = source;
+	if ((mask & B_FONT_SIZE) != 0)
+		fState->font_size_source = source;
+	if ((mask & B_FONT_FACE) != 0)
+		fState->font_own_face = source == BPrivate::kNoSystemFont;
 
 	if (mask == B_FONT_ALL) {
 		fState->font = *font;
@@ -5174,8 +5247,13 @@ BView::_RemoveSelf()
 void
 BView::_RemoveLayoutItemsFromLayout(bool deleteItems)
 {
-	if (fParent == NULL || fParent->fLayoutData->fLayout == NULL)
+	// A view that is deleted takes its layout items with it, wherever it
+	// is: they point to it. A layout without a target view, or a layout
+	// from an archive, can have items for views without a parent.
+	if (!deleteItems
+		&& (fParent == NULL || fParent->fLayoutData->fLayout == NULL)) {
 		return;
+	}
 
 	int32 index = fLayoutData->fLayoutItems.CountItems();
 	while (index-- > 0) {
@@ -6096,8 +6174,12 @@ BView::SetToolTip(const char* text)
 
 	if (BTextToolTip* tip = dynamic_cast<BTextToolTip*>(fToolTip))
 		tip->SetText(text);
-	else
-		SetToolTip(new BTextToolTip(text));
+	else {
+		BTextToolTip* textTip = new BTextToolTip(text);
+		SetToolTip(textTip);
+		textTip->ReleaseReference();
+			// SetToolTip() acquired the view's own reference
+	}
 }
 
 
@@ -6686,6 +6768,9 @@ BView::_Attach()
 		if (fState->which_low_color != B_NO_COLOR)
 			SetLowUIColor(fState->which_low_color,
 				fState->which_low_color_tint);
+
+		// The system fonts may have changed since this view was last attached.
+		_UpdateSystemFont();
 	}
 
 	AttachedToWindow();
@@ -6857,12 +6942,59 @@ BView::_DrawAfterChildren(BRect updateRect)
 void
 BView::_FontsUpdated(BMessage* message)
 {
+	_UpdateSystemFont();
+
+	// Every view invalidates for itself, and does
+	// so before it's told.
+	InvalidateLayout(true);
+
 	MessageReceived(message);
 
 	for (BView* child = fFirstChild; child != NULL;
 			child = child->fNextSibling) {
 		child->_FontsUpdated(message);
 	}
+
+	Invalidate();
+}
+
+
+/*!	Brings the parts of the view's font that follow a system font up to date.
+	Goes through SetFont(), so that subclasses overriding it notice.
+*/
+void
+BView::_UpdateSystemFont()
+{
+	const BFont* familySource = system_font_from(fState->font_family_source);
+	const BFont* sizeSource = system_font_from(fState->font_size_source);
+	if (familySource == NULL && sizeSource == NULL)
+		return;
+
+	BFont current;
+	GetFont(&current);
+
+	if (familySource != NULL) {
+		// With a face of its own, the view's style isn't the system font's.
+		uint32 family = current.FamilyAndStyle();
+		uint32 systemFamily = familySource->FamilyAndStyle();
+		if (fState->font_own_face) {
+			family >>= 16;
+			systemFamily >>= 16;
+		}
+		if (family != systemFamily) {
+			const uint16 face = current.Face();
+			const bool ownFace = fState->font_own_face;
+			SetFont(familySource, B_FONT_FAMILY_AND_STYLE);
+			if (ownFace) {
+				BFont faceFont;
+				faceFont.SetFace(face);
+				SetFont(&faceFont, B_FONT_FACE);
+			}
+		}
+	}
+
+	if (sizeSource != NULL && current.Size() != sizeSource->Size())
+		SetFont(sizeSource, B_FONT_SIZE);
 }
 
 

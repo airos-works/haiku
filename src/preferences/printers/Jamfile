@@ -30,6 +30,7 @@ DoCatalogs Printers :
 	:
 	AddPrinterDialog.cpp
 	AddPrinterDialogMobile.cpp
+	Globals.cpp
 	JobListView.cpp
 	PrinterListView.cpp
 	PrintersWindow.cpp

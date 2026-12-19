@@ -298,7 +298,7 @@ Painter::BitmapPainter::_DrawAreaSampled(const BRect& sourceRect,
 	const int32 top = (int32)drawn.top;
 	const int32 width = (int32)drawn.right - left + 1;
 	const int32 height = (int32)drawn.bottom - top + 1;
-	if (lastColumn * 4 > 65535 || lastRow > 65535)
+	if (lastColumn > 65535 || lastRow > 65535)
 		return false;
 
 	BStackOrHeapArray<FilterInfo, 1024> columns(width);
@@ -331,7 +331,7 @@ Painter::BitmapPainter::_DrawAreaSampled(const BRect& sourceRect,
 		}
 	};
 	Axis::Weights(columns, width, left, fAreaOrigin.x, scale, firstColumn,
-		lastColumn, 4);
+		lastColumn, 1);
 	Axis::Weights(rows, height, top, fAreaOrigin.y, scale, firstRow, lastRow,
 		1);
 

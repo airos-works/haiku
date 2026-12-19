@@ -310,6 +310,7 @@ StyledEditApp::RefsReceived(BMessage* message)
 		}
 
 		OpenDocument(&ref, selection);
+		delete selection;
 		index++;
 	}
 }

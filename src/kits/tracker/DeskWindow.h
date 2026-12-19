@@ -69,6 +69,8 @@ public:
 	BRect DesktopFrame() const { return fOldFrame; }
 		// the screen frame the icon locations are kept for
 
+	bool HasBackgroundImage() const;
+
 	virtual bool ShouldHaveDraggableFolderIcon() { return false; };
 
 protected:

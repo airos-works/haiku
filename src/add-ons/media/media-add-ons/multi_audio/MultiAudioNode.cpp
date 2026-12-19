@@ -51,6 +51,17 @@ record_buffer_bytes(uint32 frames, const media_format& format)
 }
 
 
+// The left channel of every stereo pair. A channel of a stereo bus with one of
+// these starts a bus port of its own (a stereo pair); any other joins the bus
+// before it. Only B_CHANNEL_LEFT used to count, so a quad device labelled
+// front L/R + rear L/R, both stereo buses (the Hercules DJ Console RMX, USB
+// channel config 0x33), became one 4-channel bus: the system mixer played its
+// stereo into both pairs, and the rear pair could not be chosen as an output.
+static const uint32 kStereoPairLeft = B_CHANNEL_LEFT | B_CHANNEL_REARLEFT
+	| B_CHANNEL_FRONT_LEFT_CENTER | B_CHANNEL_SIDE_LEFT
+	| B_CHANNEL_TOP_FRONT_LEFT | B_CHANNEL_TOP_BACK_LEFT;
+
+
 // This represents a hardware output.
 class node_input {
 public:
@@ -398,7 +409,7 @@ MultiAudioNode::NodeRegistered()
 			|| ((fDevice->Description().channels[currentId].designations
 					& B_CHANNEL_STEREO_BUS) != 0
 				&& ((fDevice->Description().channels[i].designations
-						& B_CHANNEL_LEFT) != 0
+						& kStereoPairLeft) != 0
 					|| (fDevice->Description().channels[i].designations
 						& B_CHANNEL_STEREO_BUS) == 0))
 			|| ((fDevice->Description().channels[currentId].designations
@@ -460,7 +471,7 @@ MultiAudioNode::NodeRegistered()
 			|| ((fDevice->Description().channels[currentId].designations
 					& B_CHANNEL_STEREO_BUS) != 0
 				&& ((fDevice->Description().channels[i].designations
-						& B_CHANNEL_LEFT) != 0
+						& kStereoPairLeft) != 0
 					|| (fDevice->Description().channels[i].designations
 						& B_CHANNEL_STEREO_BUS) == 0))
 			|| ((fDevice->Description().channels[currentId].designations
@@ -1666,6 +1677,12 @@ MultiAudioNode::SetParameterValue(int32 id, bigtime_t performanceTime,
 		status_t status = fDevice->SetMix(&info);
 		if (status != B_OK)
 			fprintf(stderr, "Failed on DRIVER_SET_MIX\n");
+		else {
+			// let open views, such as the Media preferences, show the change
+			// made by another program (setvolume)
+			BroadcastNewParameterValue(performanceTime, id,
+				const_cast<void*>(value), size);
+		}
 	}
 }
 

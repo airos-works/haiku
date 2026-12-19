@@ -1560,10 +1560,7 @@ BMenu::_InitData(BMessage* archive)
 	BPrivate::kEmptyMenuLabel = B_TRANSLATE("<empty>");
 
 	// TODO: Get _color, _fname, _fflt from the message, if present
-	BFont font;
-	font.SetFamilyAndStyle(sMenuInfo.f_family, sMenuInfo.f_style);
-	font.SetSize(sMenuInfo.font_size);
-	SetFont(&font, B_FONT_FAMILY_AND_STYLE | B_FONT_SIZE);
+	SetFont(BPrivate::menu_font(), B_FONT_FAMILY_AND_STYLE | B_FONT_SIZE);
 
 	fExtraMenuData = new (nothrow) BPrivate::ExtraMenuData();
 
@@ -1580,7 +1577,13 @@ BMenu::_InitData(BMessage* archive)
 	fTriggerEnabled = sMenuInfo.triggers_always_shown;
 
 	if (archive != NULL) {
-		archive->FindInt32("_layout", (int32*)&fLayout);
+		// The archive may come from another team.
+		int32 layout;
+		if (archive->FindInt32("_layout", &layout) == B_OK
+			&& (layout == B_ITEMS_IN_ROW || layout == B_ITEMS_IN_COLUMN
+				|| layout == B_ITEMS_IN_MATRIX)) {
+			fLayout = (menu_layout)layout;
+		}
 		archive->FindBool("_rsize_to_fit", &fResizeToFit);
 		bool disabled;
 		if (archive->FindBool("_disable", &disabled) == B_OK)
@@ -1597,14 +1600,22 @@ BMenu::_InitData(BMessage* archive)
 		BMessage msg;
 		for (int32 i = 0; archive->FindMessage("_items", i, &msg) == B_OK; i++) {
 			BArchivable* object = instantiate_object(&msg);
-			if (BMenuItem* item = dynamic_cast<BMenuItem*>(object)) {
-				BRect bounds;
-				if (fLayout == B_ITEMS_IN_MATRIX
-					&& archive->FindRect("_i_frames", i, &bounds) == B_OK)
-					AddItem(item, bounds);
-				else
-					AddItem(item);
+			BMenuItem* item = dynamic_cast<BMenuItem*>(object);
+			if (item == NULL)
+				continue;
+
+			// AddItem(BMenuItem*) calls debugger() for a matrix: an item
+			// without a frame cannot be added to one.
+			bool added;
+			BRect bounds;
+			if (fLayout != B_ITEMS_IN_MATRIX)
+				added = AddItem(item);
+			else {
+				added = archive->FindRect("_i_frames", i, &bounds) == B_OK
+					&& AddItem(item, bounds);
 			}
+			if (!added)
+				delete item;
 		}
 	}
 }
@@ -2086,9 +2097,9 @@ BMenu::_Track(int* action, long start)
 		if (!LockLooper())
 			break;
 
-		BMenuWindow* window = static_cast<BMenuWindow*>(Window());
+		BMenuWindow* window = dynamic_cast<BMenuWindow*>(Window());
 		BPoint screenLocation = ConvertToScreen(location);
-		if (window->CheckForScrolling(screenLocation)) {
+		if (window != NULL && window->CheckForScrolling(screenLocation)) {
 			UnlockLooper();
 			continue;
 		}
@@ -2993,11 +3004,18 @@ BMenu::_MenuWindow()
 void
 BMenu::_DeleteMenuWindow()
 {
-	if (fCachedMenuWindow != NULL) {
-		fCachedMenuWindow->Lock();
-		fCachedMenuWindow->Quit();
-		fCachedMenuWindow = NULL;
-	}
+	// Esc closes a menu from its window's thread, through _QuitTracking(), and
+	// the tracking thread gets here too when it sees the menu closed: the window
+	// must be quit by only one of them.
+#ifdef B_HAIKU_64_BIT
+	BMenuWindow* window = (BMenuWindow*)atomic_get_and_set64(
+		(int64*)&fCachedMenuWindow, 0);
+#else
+	BMenuWindow* window = (BMenuWindow*)atomic_get_and_set(
+		(int32*)&fCachedMenuWindow, 0);
+#endif
+	if (window != NULL && window->Lock())
+		window->Quit();
 }
 
 
@@ -3326,7 +3344,9 @@ BMenu::_ChooseTrigger(const char* title, int32& index, uint32& trigger,
 void
 BMenu::_UpdateWindowViewSize(const bool &move)
 {
-	BMenuWindow* window = static_cast<BMenuWindow*>(Window());
+	// A menu that is not in a menu window (a replicant on a shelf) is not
+	// sized here.
+	BMenuWindow* window = dynamic_cast<BMenuWindow*>(Window());
 	if (window == NULL)
 		return;
 

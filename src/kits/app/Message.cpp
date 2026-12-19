@@ -1322,9 +1322,15 @@ BMessage::_ValidateMessage()
 	const uint32 fieldCount = fHeader->field_count;
 	const uint64 dataSize = fHeader->data_size;
 
+	// BMessage keeps the fields' names and data back to back, in the order
+	// of the fields, and _ResizeData() and _UpdateOffsets() rely on it:
+	// with overlapping fields, removing or growing one moves the offsets of
+	// the others out of the data.
+	uint64 expectedOffset = 0;
 	for (uint32 i = 0; valid && i < fieldCount; i++) {
 		field_header* field = &fFields[i];
 		if (field->next_field < -1
+			|| field->offset != expectedOffset
 			|| (field->next_field >= 0
 				&& (uint32)field->next_field >= fieldCount)
 			|| (uint64)field->offset + field->name_length + field->data_size
@@ -1352,7 +1358,12 @@ BMessage::_ValidateMessage()
 			if (position > field->data_size)
 				valid = false;
 		}
+
+		expectedOffset = (uint64)field->offset + field->name_length
+			+ field->data_size;
 	}
+	if (valid && expectedOffset != dataSize)
+		valid = false;
 
 	// every chain ends: together they hold each field once at most
 	uint32 chained = 0;
@@ -1389,8 +1400,11 @@ BMessage::Unflatten(const char* flatBuffer)
 		return B_BAD_VALUE;
 
 	uint32 format = *(uint32*)flatBuffer;
-	if (format != MESSAGE_FORMAT_HAIKU)
-		return BPrivate::MessageAdapter::Unflatten(format, this, flatBuffer);
+	if (format != MESSAGE_FORMAT_HAIKU) {
+		status_t status = BPrivate::MessageAdapter::Unflatten(format, this,
+			flatBuffer);
+		return status == B_OK ? _ValidateMessage() : status;
+	}
 
 	// This is how a message read from a port is unflattened: it may have its
 	// fields and data in an area (see _SendMessage()).
@@ -1419,8 +1433,13 @@ BMessage::_Unflatten(BDataIO* stream, bool mayReferenceArea)
 
 	uint32 format = 0;
 	stream->Read(&format, sizeof(uint32));
-	if (format != MESSAGE_FORMAT_HAIKU)
-		return BPrivate::MessageAdapter::Unflatten(format, this, stream);
+	if (format != MESSAGE_FORMAT_HAIKU) {
+		// The other formats are converted with AddData(), which takes any
+		// data: check the result as a native message would be checked.
+		status_t status = BPrivate::MessageAdapter::Unflatten(format, this,
+			stream);
+		return status == B_OK ? _ValidateMessage() : status;
+	}
 
 	// native message unflattening
 
@@ -2498,11 +2517,14 @@ BMessage::_SendMessage(port_id port, team_id portOwner, int32 token,
 error:
 	if (cachedReplyPort >= 0) {
 		// Reclaim ownership of cached port, if possible
-		if (!recreateCachedPort && set_port_owner(replyPort, team) == B_OK) {
-			// Flag as available
-			atomic_add(&sReplyPortInUse[cachedReplyPort], -1);
-		} else
+		if (recreateCachedPort
+			|| set_port_owner(replyPort, team) != B_OK) {
 			sReplyPorts[cachedReplyPort] = create_port(1, "tmp_rport");
+		}
+
+		// Flag as available again, whether or not the port was recreated;
+		// otherwise the slot would stay in use for good.
+		atomic_add(&sReplyPortInUse[cachedReplyPort], -1);
 
 		return result;
 	}
@@ -2530,7 +2552,7 @@ BMessage::_SendFlattenedMessage(void* data, int32 size, port_id port,
 	} else if (magic == MESSAGE_FORMAT_R5) {
 		uint8* header = (uint8*)data;
 		header += sizeof(uint32) /* magic */ + sizeof(uint32) /* checksum */
-			+ sizeof(ssize_t) /* flattenedSize */ + sizeof(int32) /* what */
+			+ sizeof(int32) /* flattenedSize */ + sizeof(int32) /* what */
 			+ sizeof(uint8) /* flags */;
 		*(int32*)header = token;
 	} else if (((KMessage::Header*)data)->magic

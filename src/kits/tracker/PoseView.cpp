@@ -242,6 +242,7 @@ BPoseView::BPoseView(Model* model, uint32 viewMode)
 	fCountView(NULL),
 	fListElemHeight(ceilf(be_plain_font->Size() * 1.65f)),
 	fListOffset(ceilf(be_control_look->DefaultLabelSpacing() * 3.3f)),
+	fPlainFontSize(be_plain_font->Size()),
 	fIconPoseHeight(0.0f),
 	fDropTarget(NULL),
 	fAlreadySelectedDropTarget(NULL),
@@ -1087,6 +1088,47 @@ BPoseView::IconSize() const
 		fCachedIconSize = be_control_look->ComposeIconSize(fCachedIconSizeFrom);
 	}
 	return fCachedIconSize;
+}
+
+
+/*!	Lays the poses out again for the system's plain font, which their sizes and
+	truncated text come from.
+*/
+void
+BPoseView::FontsChanged()
+{
+	// All windows share these, and each comes to the same values.
+	be_plain_font->GetHeight(&sFontInfo);
+	sFontHeight = ceilf(sFontInfo.ascent + sFontInfo.descent) + 1;
+
+	fListElemHeight = ceilf(be_plain_font->Size() * 1.65f);
+	fListOffset = ceilf(be_control_look->DefaultLabelSpacing() * 3.3f);
+	fCachedIconSizeFrom = 0;
+	SetIconPoseHeight();
+	GetLayoutInfo(ViewMode(), &fGrid, &fOffset);
+	ResetPosePlacementHint();
+
+	// Columns are saved at the scale of the font in use: as they were, they would
+	// come back smaller or larger. Rounded either way, so that they don't creep
+	// wider with each change.
+	const float scale = be_plain_font->Size() / fPlainFontSize;
+	fPlainFontSize = be_plain_font->Size();
+	for (int32 c = 0; BColumn* column = ColumnAt(c); c++) {
+		column->SetOffset(roundf(column->Offset() * scale));
+		column->SetWidth(roundf(column->Width() * scale));
+	}
+
+	for (int32 i = 0; i < fPoseList->CountItems(); i++) {
+		BPose* pose = fPoseList->ItemAt(i);
+		for (int32 c = 0; BColumn* column = ColumnAt(c); c++) {
+			BTextWidget* widget = pose->WidgetFor(column->AttrHash());
+			if (widget != NULL)
+				widget->Refit();
+		}
+	}
+
+	UpdateScrollRange();
+	Invalidate();
 }
 
 
@@ -2373,6 +2415,10 @@ BPoseView::MessageReceived(BMessage* message)
 					(thread_id)message->GetInt32("thread", -1));
 			}
 			AddPosesCompleted();
+			break;
+
+		case B_FONTS_UPDATED:
+			FontsChanged();
 			break;
 
 		case B_META_MIME_CHANGED:
@@ -5410,7 +5456,7 @@ BPoseView::CreateClippingFile(BPoseView* poseView, BFile &result,
 	// try picking it up from the message
 	const char* suggestedName;
 	if (message && message->FindString("be:clip_name", &suggestedName) == B_OK)
-		strncpy(resultingName, suggestedName, B_FILE_NAME_LENGTH - 1);
+		strlcpy(resultingName, suggestedName, B_FILE_NAME_LENGTH);
 	else
 		strcpy(resultingName, fallbackName);
 
@@ -6354,11 +6400,17 @@ OneMetaMimeChanged(BPose* pose, Model* model, int32 index, BPoseView* poseView, 
 {
 	ASSERT(model != NULL);
 
+	// A type with no icon of its own shows its supertype's, or the generic one.
+	const size_t length = strlen(type);
+	const bool isSupertypeOfModel = strchr(type, '/') == NULL
+		&& strncasecmp(model->MimeType(), type, length) == 0
+		&& model->MimeType()[length] == '/';
+
 	if (model->IconFrom() != kNode
 		&& model->IconFrom() != kUnknownSource
 		&& model->IconFrom() != kUnknownNotFromNode
-		// TODO: add supertype compare
-		&& strcasecmp(model->MimeType(), type) == 0) {
+		&& (strcasecmp(model->MimeType(), type) == 0 || isSupertypeOfModel
+			|| strcasecmp(type, B_FILE_MIMETYPE) == 0)) {
 		// metamime change very likely affected the documents icon
 		BPoint poseLoc(0, index * poseView->ListElemHeight());
 		pose->UpdateIcon(poseLoc, poseView);

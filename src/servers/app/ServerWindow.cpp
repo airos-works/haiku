@@ -81,6 +81,17 @@
 using std::nothrow;
 
 
+/*!	Returns whether a count of elements read from a client is not negative,
+	and small enough that its size in bytes fits in an int32 (and doesn't
+	wrap around in 32 bit).
+*/
+static inline bool
+valid_count(int32 count, size_t elementSize)
+{
+	return count >= 0 && (size_t)count <= (size_t)INT32_MAX / elementSize;
+}
+
+
 //#define TRACE_SERVER_WINDOW
 #ifdef TRACE_SERVER_WINDOW
 #	include <stdio.h>
@@ -232,8 +243,13 @@ ServerWindow::~ServerWindow()
 	if (!fWindow->IsOffscreenWindow()) {
 		fWindowAddedToDesktop = false;
 		fDesktop->RemoveWindow(fWindow.Get());
-		fDesktop = NULL;
+	} else {
+		// Offscreen windows are not in the Desktop, but their views can still
+		// register event listeners (BScrollBar does); do not leave a dangling
+		// EventTarget in the EventDispatcher.
+		fDesktop->EventDispatcher().RemoveTarget(EventTarget());
 	}
+	fDesktop = NULL;
 
 	if (App() != NULL) {
 		App()->RemoveWindow(this);
@@ -451,12 +467,14 @@ ServerWindow::_FinishSheetAnimation()
 void
 ServerWindow::RequestRedraw()
 {
+	// The flag first: the message may be received right away, and the window
+	// thread only redraws when it finds the flag set.
+	atomic_add(&fRedrawRequested, 1);
+
 	PostMessage(AS_REDRAW, 0);
 		// we don't care if this fails - it's only a notification, and if
 		// it fails, there are obviously enough messages in the queue
 		// already
-
-	atomic_add(&fRedrawRequested, 1);
 }
 
 
@@ -571,6 +589,19 @@ ServerWindow::ResyncDrawState()
 }
 
 
+/*!	Returns whether \a view, found by a token of the application, is a view
+	of this window. The view tokens are shared by all windows of the
+	application, so the view might belong to another window, which may be
+	deleting it: only compare the pointer with the views of this window.
+*/
+bool
+ServerWindow::_HasOwnView(View* view)
+{
+	View* topView = fWindow.IsSet() ? fWindow->TopView() : NULL;
+	return view != NULL && topView != NULL && topView->HasView(view);
+}
+
+
 View*
 ServerWindow::_CreateView(BPrivate::LinkReceiver& link, View** _parent)
 {
@@ -653,7 +684,7 @@ fDesktop->LockAllWindows();
 		View *parent;
 		if (App()->ViewTokens().GetToken(parentToken, B_HANDLER_TOKEN,
 				(void**)&parent) != B_OK
-			|| parent->Window()->ServerWindow() != this) {
+			|| !_HasOwnView(parent)) {
 			debug_printf("View token not found!\n");
 			parent = NULL;
 		}
@@ -1284,7 +1315,7 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			View *current;
 			if (App()->ViewTokens().GetToken(token, B_HANDLER_TOKEN,
 					(void**)&current) != B_OK
-				|| current->Window()->ServerWindow() != this) {
+				|| !_HasOwnView(current)) {
 				// TODO: if this happens, we probably want to kill the app and
 				// clean up
 				debug_printf("ServerWindow %s: Message "
@@ -1421,7 +1452,7 @@ ServerWindow::_DispatchViewMessage(int32 code,
 			View *view;
 			if (App()->ViewTokens().GetToken(token, B_HANDLER_TOKEN,
 					(void**)&view) == B_OK
-				&& view->Window()->ServerWindow() == this) {
+				&& _HasOwnView(view)) {
 				View* parent = view->Parent();
 
 				DTRACE(("ServerWindow %s: AS_VIEW_DELETE view: %p, "
@@ -2426,7 +2457,8 @@ fDesktop->LockSingleWindow();
 			shape.ptSize = shape.ptCount * sizeof(BPoint);
 			shape.opList = new(nothrow) uint32[shape.opCount];
 			shape.ptList = new(nothrow) BPoint[shape.ptCount];
-			if (link.Read(shape.opList, shape.opSize) >= B_OK
+			if (shape.opList != NULL && shape.ptList != NULL
+				&& link.Read(shape.opList, shape.opSize) >= B_OK
 				&& link.Read(shape.ptList, shape.ptSize) >= B_OK) {
 				fCurrentView->ClipToShape(&shape, inverse);
 				_UpdateDrawState(fCurrentView);
@@ -3158,7 +3190,8 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			const SimpleTransform transform =
 				fCurrentView->PenToScreenTransform();
 			BPoint* pointList = new(nothrow) BPoint[pointCount];
-			if (link.Read(pointList, pointCount * sizeof(BPoint)) >= B_OK) {
+			if (pointList != NULL
+				&& link.Read(pointList, pointCount * sizeof(BPoint)) >= B_OK) {
 				for (int32 i = 0; i < pointCount; i++)
 					transform.Apply(&pointList[i]);
 				transform.Apply(&polyFrame);
@@ -3189,7 +3222,8 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 				fCurrentView->PenToScreenTransform();
 			BPoint* pointList = new(nothrow) BPoint[pointCount];
 			BGradient* gradient;
-			if (link.Read(pointList, pointCount * sizeof(BPoint)) == B_OK
+			if (pointList != NULL
+				&& link.Read(pointList, pointCount * sizeof(BPoint)) == B_OK
 				&& link.ReadGradient(&gradient) == B_OK) {
 				for (int32 i = 0; i < pointCount; i++)
 					transform.Apply(&pointList[i]);
@@ -3222,7 +3256,7 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 
 			uint32* opList = new(nothrow) uint32[opCount];
 			BPoint* ptList = new(nothrow) BPoint[ptCount];
-			if (link.Read(opList, opCount * sizeof(uint32)) >= B_OK &&
+			if (opList != NULL && ptList != NULL && link.Read(opList, opCount * sizeof(uint32)) >= B_OK &&
 				link.Read(ptList, ptCount * sizeof(BPoint)) >= B_OK) {
 
 				// this might seem a bit weird, but under R5, the shapes
@@ -3264,7 +3298,7 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			uint32* opList = new(nothrow) uint32[opCount];
 			BPoint* ptList = new(nothrow) BPoint[ptCount];
 			BGradient* gradient;
-			if (link.Read(opList, opCount * sizeof(uint32)) == B_OK
+			if (opList != NULL && ptList != NULL && link.Read(opList, opCount * sizeof(uint32)) == B_OK
 				&& link.Read(ptList, ptCount * sizeof(BPoint)) == B_OK
 				&& link.ReadGradient(&gradient) == B_OK) {
 
@@ -3357,8 +3391,10 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			// 2) LineArrayData
 
 			int32 lineCount;
-			if (link.Read<int32>(&lineCount) != B_OK || lineCount <= 0)
+			if (link.Read<int32>(&lineCount) != B_OK || lineCount <= 0
+				|| !valid_count(lineCount, sizeof(ViewLineArrayInfo))) {
 				break;
+			}
 
 			// To speed things up, try to use a stack allocation and only
 			// fall back to the heap if there are enough lines...
@@ -3443,8 +3479,10 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			}
 
 			int32 glyphCount;
-			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0)
+			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0
+				|| !valid_count(glyphCount, sizeof(BPoint))) {
 				break;
+			}
 
 			// NOTE: Careful, the + 1 is for termination!
 			BStackOrHeapArray<char, 512> string(
@@ -3825,7 +3863,8 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 
 			BPoint* pointList = new(nothrow) BPoint[pointCount];
-			if (link.Read(pointList, pointCount * sizeof(BPoint)) >= B_OK) {
+			if (pointList != NULL
+				&& link.Read(pointList, pointCount * sizeof(BPoint)) >= B_OK) {
 				picture->WriteDrawPolygon(pointCount, pointList,
 					isClosed && pointCount > 2, fill);
 			}
@@ -3966,8 +4005,11 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 
 			ArrayDeleter<BPoint> pointList(new(nothrow) BPoint[pointCount]);
-			if (link.Read(pointList.Get(), pointCount * sizeof(BPoint)) != B_OK)
+			if (!pointList.IsSet()
+				|| link.Read(pointList.Get(), pointCount * sizeof(BPoint))
+					!= B_OK) {
 				break;
+			}
 
 			BGradient* gradient;
 			if (link.ReadGradient(&gradient) != B_OK)
@@ -4099,8 +4141,10 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 		case AS_STROKE_LINEARRAY:
 		{
 			int32 lineCount;
-			if (link.Read<int32>(&lineCount) != B_OK || lineCount <= 0)
+			if (link.Read<int32>(&lineCount) != B_OK || lineCount <= 0
+				|| !valid_count(lineCount, sizeof(ViewLineArrayInfo))) {
 				break;
+			}
 
 			// To speed things up, try to use a stack allocation and only
 			// fall back to the heap if there are enough lines...
@@ -4209,8 +4253,10 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			}
 
 			int32 glyphCount;
-			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0)
+			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0
+				|| !valid_count(glyphCount, sizeof(BPoint))) {
 				break;
+			}
 
 			// NOTE: Careful, the + 1 is for termination!
 			BStackOrHeapArray<char, 512> string(
@@ -4398,7 +4444,8 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			shape.ptSize = shape.ptCount * sizeof(BPoint);
 			shape.opList = new(nothrow) uint32[shape.opCount];
 			shape.ptList = new(nothrow) BPoint[shape.ptCount];
-			if (link.Read(shape.opList, shape.opSize) >= B_OK
+			if (shape.opList != NULL && shape.ptList != NULL
+				&& link.Read(shape.opList, shape.opSize) >= B_OK
 				&& link.Read(shape.ptList, shape.ptSize) >= B_OK) {
 				picture->WriteClipToShape(shape.opCount, shape.opList,
 					shape.ptCount, shape.ptList, inverse);
@@ -4426,7 +4473,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<int32>(&token);
 
 			BReference<ServerPicture> appendPicture(App()->GetPicture(token), true);
-			if (appendPicture != NULL) {
+			if (appendPicture != NULL && appendPicture.Get() != picture) {
 				//picture->SyncState(fCurrentView);
 				appendPicture->AppendPicture(picture);
 			}

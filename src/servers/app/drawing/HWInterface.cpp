@@ -77,6 +77,10 @@ HWInterface::HWInterface()
 	fCursorLocation(0, 0),
 	fVGADevice(-1),
 	fListeners(20),
+	fListenerLock("hw interface listener lock"),
+	fScreenObserverLock("screen observer lock"),
+	fScreenObserverCount(0),
+	fCursorGeneration(0),
 	fRetraceTimeouts(0),
 	fRetraceIgnoredUntil(0),
 	fFlushLock("vertical blank flush"),
@@ -656,6 +660,9 @@ HWInterface::InvalidateRegion(const BRegion& region)
 status_t
 HWInterface::Invalidate(const BRect& frame)
 {
+	if (atomic_get(&fScreenObserverCount) > 0)
+		_ScreenChanged(frame);
+
 	if (atomic_get(&fHasStale) != 0) {
 		// drawn into: the drawing buffer is the current one there
 		BAutolock _(fStaleLock);
@@ -2316,6 +2323,7 @@ HWInterface::ShowFloatingOverlays()
 bool
 HWInterface::AddListener(HWInterfaceListener* listener)
 {
+	BAutolock _(fListenerLock);
 	if (listener && !fListeners.HasItem(listener))
 		return fListeners.AddItem(listener);
 	return false;
@@ -2325,6 +2333,7 @@ HWInterface::AddListener(HWInterfaceListener* listener)
 void
 HWInterface::RemoveListener(HWInterfaceListener* listener)
 {
+	BAutolock _(fListenerLock);
 	fListeners.RemoveItem(listener);
 }
 
@@ -3029,6 +3038,8 @@ HWInterface::_RestoreCursorArea() const
 void
 HWInterface::_AdoptDragBitmap()
 {
+	atomic_add(&fCursorGeneration, 1);
+
 	// TODO: support other colorspaces/convert bitmap
 	if (fDragBitmap && !(fDragBitmap->ColorSpace() == B_RGB32
 		|| fDragBitmap->ColorSpace() == B_RGBA32)) {
@@ -3214,7 +3225,13 @@ HWInterface::_AdoptDragBitmap()
 void
 HWInterface::_NotifyFrameBufferChanged()
 {
-	BList listeners(fListeners);
+	_WholeScreenChanged();
+
+	BList listeners;
+	{
+		BAutolock _(fListenerLock);
+		listeners = fListeners;
+	}
 	int32 count = listeners.CountItems();
 	for (int32 i = 0; i < count; i++) {
 		HWInterfaceListener* listener
@@ -3227,7 +3244,11 @@ HWInterface::_NotifyFrameBufferChanged()
 void
 HWInterface::_NotifyScreenChanged()
 {
-	BList listeners(fListeners);
+	BList listeners;
+	{
+		BAutolock _(fListenerLock);
+		listeners = fListeners;
+	}
 	int32 count = listeners.CountItems();
 	for (int32 i = 0; i < count; i++) {
 		HWInterfaceListener* listener
@@ -3248,3 +3269,72 @@ HWInterface::_IsValidMode(const display_mode& mode)
 	return true;
 }
 
+
+// #pragma mark - screen observers
+
+
+bool
+HWInterface::AddScreenObserver(ScreenObserver* observer)
+{
+	BAutolock _(fScreenObserverLock);
+	observer->IncludeAll();
+	if (!fScreenObservers.AddItem(observer))
+		return false;
+	atomic_add(&fScreenObserverCount, 1);
+	return true;
+}
+
+
+void
+HWInterface::RemoveScreenObserver(ScreenObserver* observer)
+{
+	BAutolock _(fScreenObserverLock);
+	if (fScreenObservers.RemoveItem(observer))
+		atomic_add(&fScreenObserverCount, -1);
+}
+
+
+void
+HWInterface::TakeScreenChanges(ScreenObserver* observer, BRegion& region,
+	bool& all)
+{
+	BAutolock _(fScreenObserverLock);
+	all = observer->fAll;
+	if (all)
+		region.MakeEmpty();
+	else
+		region = observer->fDirty;
+	observer->fAll = false;
+	observer->fDirty.MakeEmpty();
+}
+
+
+void
+HWInterface::IncludeAllScreenChanges(ScreenObserver* observer)
+{
+	BAutolock _(fScreenObserverLock);
+	observer->IncludeAll();
+}
+
+
+/*!	Called from Invalidate(), which runs with the interface locked, often
+	only for parallel access by several threads at once.
+*/
+void
+HWInterface::_ScreenChanged(const BRect& frame)
+{
+	BAutolock _(fScreenObserverLock);
+	int32 count = fScreenObservers.CountItems();
+	for (int32 i = 0; i < count; i++)
+		((ScreenObserver*)fScreenObservers.ItemAtFast(i))->Include(frame);
+}
+
+
+void
+HWInterface::_WholeScreenChanged()
+{
+	BAutolock _(fScreenObserverLock);
+	int32 count = fScreenObservers.CountItems();
+	for (int32 i = 0; i < count; i++)
+		((ScreenObserver*)fScreenObservers.ItemAtFast(i))->IncludeAll();
+}

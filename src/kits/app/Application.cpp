@@ -41,6 +41,7 @@
 #include <BitmapPrivate.h>
 #include <DraggerPrivate.h>
 #include <LaunchDaemonDefs.h>
+#include <InterfacePrivate.h>
 #include <LaunchRoster.h>
 #include <LooperList.h>
 #include <MenuWindow.h>
@@ -513,6 +514,7 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 	PostMessage(B_READY_TO_RUN, this);
 #endif	// ifndef RUN_WITHOUT_REGISTRAR
 
+	bool guiFailed = false;
 	if (fInitError == B_OK) {
 		// TODO: Not completely sure about the order, but this should be close.
 
@@ -530,8 +532,10 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 
 #ifndef RUN_WITHOUT_APP_SERVER
 		// app server connection and IK initialization
-		if (initGUI)
+		if (initGUI) {
 			fInitError = _InitGUIContext();
+			guiFailed = fInitError != B_OK;
+		}
 #endif	// RUN_WITHOUT_APP_SERVER
 	}
 
@@ -539,9 +543,18 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 	// has been supplied.
 	if (_error != NULL) {
 		*_error = fInitError;
+	} else if (fInitError == B_ALREADY_RUNNING) {
+		// A second instance of a single launch application: its arguments
+		// went to the running one, so this is not a failure.
+		exit(0);
 	} else if (fInitError != B_OK) {
 		DBG(OUT("BApplication::InitData() failed: %s\n", strerror(fInitError)));
-		exit(0);
+		fprintf(stderr, "%s: %s: %s\n",
+			__libc_argc > 0 ? __libc_argv[0] : "BApplication",
+			guiFailed ? "could not connect to the app_server"
+				: "could not initialize the application",
+			strerror(fInitError));
+		exit(1);
 	}
 DBG(OUT("BApplication::InitData() done\n"));
 }
@@ -1099,6 +1112,10 @@ BApplication::DispatchMessage(BMessage* message, BHandler* handler)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+			if (!BPrivate::update_system_fonts())
+				break;
+			// fall through
 		case B_COLORS_UPDATED:
 		{
 			AutoLocker<BLooperList> listLock(gLooperList);

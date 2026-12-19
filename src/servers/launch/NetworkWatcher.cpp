@@ -13,10 +13,12 @@
 
 #include <Application.h>
 #include <Autolock.h>
-#include <MessageRunner.h>
+#include <Messenger.h>
 #include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkRoster.h>
+
+#include <new>
 
 #include "Utility.h"
 
@@ -35,6 +37,39 @@ static const bigtime_t kRecheckInterval = 5000000;
 
 static BLocker sLocker("network watcher");
 static NetworkWatcher* sWatcher;
+
+// The recheck runs on a thread of its own rather than a BMessageRunner: the
+// system launch_daemon has no registrar (BRoster::Private()
+// .SetWithoutRegistrar()), and a BMessageRunner, which the registrar runs,
+// never fired there. A thread whose generation is no longer the current one
+// ends after its next wait.
+static int32 sRecheckGeneration;
+
+
+struct recheck_data {
+	BMessenger	target;
+	int32		generation;
+};
+
+
+static status_t
+recheck_network_thread(void* _data)
+{
+	recheck_data* data = (recheck_data*)_data;
+	while (true) {
+		snooze(kRecheckInterval);
+		if (atomic_get(&sRecheckGeneration) != data->generation)
+			break;
+		BMessage recheck(kMsgRecheckNetwork);
+		if (data->target.SendMessage(&recheck, (BHandler*)NULL, 0) != B_OK
+			&& !data->target.IsValid()) {
+			break;
+		}
+	}
+
+	delete data;
+	return B_OK;
+}
 
 static bool sLastNetworkAvailable;
 static bigtime_t sLastNetworkUpdate;
@@ -83,7 +118,7 @@ NetworkWatcher::NetworkWatcher()
 	:
 	BHandler("network watcher"),
 	fAvailable(false),
-	fRecheckRunner(NULL)
+	fRecheckThread(-1)
 {
 	if (be_app->Lock()) {
 		be_app->AddHandler(this);
@@ -97,7 +132,7 @@ NetworkWatcher::NetworkWatcher()
 
 NetworkWatcher::~NetworkWatcher()
 {
-	delete fRecheckRunner;
+	atomic_add(&sRecheckGeneration, 1);
 	if (be_app->Lock()) {
 		stop_watching_network(this);
 
@@ -212,12 +247,22 @@ NetworkWatcher::UpdateAvailability()
 
 	// the periodic check, only while there is no network
 	if (isAvailable) {
-		delete fRecheckRunner;
-		fRecheckRunner = NULL;
-	} else if (fRecheckRunner == NULL) {
-		BMessage recheck(kMsgRecheckNetwork);
-		fRecheckRunner = new BMessageRunner(BMessenger(this), &recheck,
-			kRecheckInterval);
+		if (fRecheckThread >= 0) {
+			atomic_add(&sRecheckGeneration, 1);
+			fRecheckThread = -1;
+		}
+	} else if (fRecheckThread < 0) {
+		recheck_data* data = new(std::nothrow) recheck_data;
+		if (data != NULL) {
+			data->target = BMessenger(this);
+			data->generation = atomic_get(&sRecheckGeneration);
+			fRecheckThread = spawn_thread(&recheck_network_thread,
+				"network recheck", B_LOW_PRIORITY, data);
+			if (fRecheckThread >= 0)
+				resume_thread(fRecheckThread);
+			else
+				delete data;
+		}
 	}
 
 	if (isAvailable != fAvailable) {

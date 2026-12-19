@@ -979,6 +979,15 @@ BackgroundImage::ImageInfoForWorkspace(int32 workspace) const
 }
 
 
+bool
+BackgroundImage::HasBitmapForWorkspace(int32 workspace) const
+{
+	BackgroundImageInfo* info = ImageInfoForWorkspace(workspace);
+	return info != NULL && info->fPicture != NULL
+		&& info->fPicture->bitmap != NULL;
+}
+
+
 void
 BackgroundImage::WorkspaceActivated(BView* view, int32 workspace, bool state)
 {

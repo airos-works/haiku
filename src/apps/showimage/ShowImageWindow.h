@@ -11,6 +11,7 @@
 #define SHOW_IMAGE_WINDOW_H
 
 
+#include <MimeType.h>
 #include <NumberFormat.h>
 #include <ToolBar.h>
 #include <Window.h>
@@ -24,7 +25,6 @@ class BMenu;
 class BMenuBar;
 class BMenuItem;
 class BMessageRunner;
-class BMimeType;
 class BScrollBar;
 
 class ShowImageView;
@@ -95,6 +95,7 @@ private:
 									// Handle save file panel message
 			bool				_ClosePrompt();
 			status_t			_LoadImage(bool forward = true);
+			void				_PreloadNeighbours();
 			bool				_PreloadImage(bool forward, entry_ref& ref);
 			void				_ToggleFullScreen();
 			void				_ApplySettings();
@@ -135,6 +136,7 @@ private:
 			BScrollBar			*fVScrollBar, *fHScrollBar;
 			ShowImageView*		fImageView;
 			ShowImageStatusView* fStatusView;
+			bool				fPreloadForward;
 			bool				fModified;
 			bool				fFullScreen;
 			bool				fShowCaption;
@@ -145,7 +147,7 @@ private:
 			PrintOptions		fPrintOptions;
 
 			BString				fImageType;
-			BMimeType*			fMimeType;
+			BMimeType			fMimeType;
 
 			BMessageRunner*		fSlideShowRunner;
 			bigtime_t			fSlideShowDelay;

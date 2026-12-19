@@ -954,7 +954,9 @@ ScreenWindow::_BuildFallbackMenus()
 
 	if (min == max) {
 		// This is a special case for drivers that only support a single
-		// frequency, like the VESA driver
+		// frequency, like the VESA driver. Round it as the refresh rate of
+		// the selected mode is, or that one would not be found in the menu.
+		min = rint(10 * min) / 10;
 		BString name;
 		refresh_rate_to_string(min, name);
 		BMessage* message = new BMessage(POP_REFRESH_MSG);
@@ -2057,8 +2059,8 @@ ScreenWindow::_CheckApplyEnabled()
 				screen_mode screenMode;
 				const int32 workspaceCount = count_workspaces();
 				for (int32 i = 0; i < workspaceCount; i++) {
-					fScreenMode.Get(screenMode, i);
-					if (screenMode != fSelected) {
+					if (fScreenMode.Get(screenMode, i) == B_OK
+						&& screenMode != fSelected) {
 						applyEnabled = true;
 						break;
 					}

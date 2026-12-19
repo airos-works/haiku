@@ -539,8 +539,10 @@ FontCacheEntry::GenerateSignature(char* signature, size_t signatureSize,
 
 	// Manager addresses and family/style IDs can be reused after an app
 	// exits. This retained style stays unique for the cache entry's lifetime.
+	// The whole size: sizes that round alike can still differ in the
+	// pixel size and the advances the engine takes from them.
 	snprintf(signature, signatureSize,
-		"%" B_PRId32 ",%p,%p,%u,%d,%d,%.2f,%d,%d,%d",
+		"%" B_PRId32 ",%p,%p,%u,%d,%d,%.9g,%d,%d,%d",
 		font.GetFamilyAndStyle(), font.Manager(), font.GetStyle(), charMap,
 		font.Face(), int(renderingType), font.Size(), hinting, averageWeight,
 		font.IsDeviceScaled());

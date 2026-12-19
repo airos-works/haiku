@@ -14,6 +14,7 @@
 
 #include <new>
 #include <stdio.h>
+#include <syslog.h>
 #include <stack>
 
 #include "AlphaMask.h"
@@ -1262,8 +1263,11 @@ ServerPicture::Play(Canvas* target)
 void
 ServerPicture::PushPicture(ServerPicture* picture)
 {
-	if (fPushed != NULL)
-		debugger("already pushed a picture");
+	if (fPushed != NULL) {
+		// can only happen with a broken client: do not stop the app_server
+		syslog(LOG_ERR, "ServerPicture: already pushed a picture\n");
+		return;
+	}
 
 	fPushed.SetTo(picture, false);
 }

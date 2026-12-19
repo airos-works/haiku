@@ -191,8 +191,9 @@ BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 
 
 ServerBitmap*
-BitmapManager::CloneFromClient(area_id clientArea, size_t areaOffset,
-	BRect bounds, color_space space, uint32 flags, int32 bytesPerRow)
+BitmapManager::CloneFromClient(team_id clientTeam, area_id clientArea,
+	size_t areaOffset, BRect bounds, color_space space, uint32 flags,
+	int32 bytesPerRow)
 {
 	BAutolock locker(fLock);
 	if (!locker.IsLocked())
@@ -200,6 +201,12 @@ BitmapManager::CloneFromClient(area_id clientArea, size_t areaOffset,
 	BReference<ServerBitmap> bitmap(new(std::nothrow) ServerBitmap(bounds, space, flags,
 		bytesPerRow), true);
 	if (bitmap == NULL || bitmap->BitsLength() == 0)
+		return NULL;
+
+	// The area must be the client's own: an area of another team, or of
+	// the app_server itself, is not the client's to hand over.
+	area_info info;
+	if (get_area_info(clientArea, &info) != B_OK || info.team != clientTeam)
 		return NULL;
 
 	ClonedAreaMemory* memory = new(std::nothrow) ClonedAreaMemory;

@@ -149,6 +149,9 @@ public:
 									{ return fWindow->EventTarget(); }
 
 			bool				ReloadDecor();
+			// gDecorManager's generation when its decorator was made
+			uint32				DecoratorGeneration() const
+									{ return fDecoratorGeneration; }
 
 			void				SetScreen(const ::Screen* screen);
 			const ::Screen*		Screen() const;
@@ -608,6 +611,9 @@ private:
 			BRegion				fCaptureContentRegion;
 			ObjectDeleter<BitmapHWInterface> fCaptureHWInterface;
 			ObjectDeleter<DrawingEngine> fCaptureEngine;
+
+			// gDecorManager's generation when the decorator was made
+			uint32				fDecoratorGeneration;
 };
 
 

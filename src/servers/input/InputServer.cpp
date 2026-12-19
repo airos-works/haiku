@@ -29,6 +29,7 @@
 #include <Message.h>
 #include <OS.h>
 #include <Path.h>
+#include <Resources.h>
 #include <Roster.h>
 #include <String.h>
 
@@ -56,7 +57,8 @@ BLocker InputServer::gInputMethodListLocker("is_method_queue_sem");
 KeymapMethod InputServer::gKeymapMethod;
 
 
-extern "C" _EXPORT BView* instantiate_deskbar_item();
+extern "C" _EXPORT BView* instantiate_deskbar_item(float maxWidth,
+	float maxHeight);
 
 
 // #pragma mark - InputDeviceListItem
@@ -233,6 +235,15 @@ InputServer::_InitKeyboardMouseStates()
 	HandleSetMousePosition(&msg, &msg);
 
 	fActiveMethod = &gKeymapMethod;
+
+	BResources* resources = AppResources();
+	if (resources != NULL) {
+		size_t size;
+		const void* icon = resources->LoadResource(B_VECTOR_ICON_TYPE, "Roman",
+			&size);
+		if (icon != NULL)
+			gKeymapMethod.fOwner->SetVectorIcon((const uint8*)icon, size);
+	}
 }
 
 
@@ -383,6 +394,14 @@ InputServer::ReadyToRun()
 status_t
 InputServer::_AcquireInput(BMessage& message, BMessage& reply)
 {
+	// Only one app_server gets the input: a new one only once the old one
+	// is gone (it was restarted).
+	team_info teamInfo;
+	if (fAppServerPort >= 0 && fAppServerTeam >= 0
+		&& get_team_info(fAppServerTeam, &teamInfo) == B_OK) {
+		return B_NOT_ALLOWED;
+	}
+
 	// TODO: it currently just gets everything we have
 	area_id area;
 	if (message.FindInt32("cursor area", &area) == B_OK) {
@@ -419,8 +438,18 @@ InputServer::_AcquireInput(BMessage& message, BMessage& reply)
 
 
 void
-InputServer::_ReleaseInput(BMessage* /*message*/)
+InputServer::_ReleaseInput(BMessage* message)
 {
+	// Only the app_server that has the input may release it. (The team in
+	// the message can't prove who sent it; a complete check would need the
+	// sender team from the kernel.)
+	team_info teamInfo;
+	if (message != NULL && fAppServerTeam >= 0
+		&& message->ReturnAddress().Team() != fAppServerTeam
+		&& get_team_info(fAppServerTeam, &teamInfo) == B_OK) {
+		return;
+	}
+
 	if (fCursorBuffer != NULL) {
 		fCursorBuffer = NULL;
 		delete_sem(fCursorSem);
@@ -431,6 +460,8 @@ InputServer::_ReleaseInput(BMessage* /*message*/)
 	}
 
 	delete_port(fAppServerPort);
+	fAppServerPort = -1;
+	fAppServerTeam = -1;
 }
 
 
@@ -738,6 +769,10 @@ InputServer::HandleSetModifierKey(BMessage* message, BMessage* reply)
 	int32 modifier, key;
 	if (message->FindInt32("modifier", &modifier) == B_OK
 		&& message->FindInt32("key", &key) == B_OK) {
+		// Key codes index the 128 bit key states.
+		if (key < 0 || key > 0x7f)
+			return B_BAD_VALUE;
+
 		switch (modifier) {
 			case B_CAPS_LOCK:
 				fKeys.caps_key = key;
@@ -1282,6 +1317,10 @@ void
 InputServer::SetActiveMethod(BInputServerMethod* method)
 {
 	CALLED();
+	// fActiveMethod is guarded by gInputMethodListLocker, which the event
+	// loop holds while it filters through the active method.
+	BAutolock lock(gInputMethodListLocker);
+
 	if (fActiveMethod)
 		fActiveMethod->fOwner->MethodActivated(false);
 
@@ -1289,6 +1328,20 @@ InputServer::SetActiveMethod(BInputServerMethod* method)
 
 	if (fActiveMethod)
 		fActiveMethod->fOwner->MethodActivated(true);
+}
+
+
+/*!	Called by the add-on manager with gInputMethodListLocker held, before
+	\a method is deleted: falls back to the keymap method if \a method is
+	the active one.
+*/
+void
+InputServer::MethodRemoved(BInputServerMethod* method)
+{
+	BAutolock lock(gInputMethodListLocker);
+
+	if (fActiveMethod == method)
+		SetActiveMethod(&gKeymapMethod);
 }
 
 
@@ -1885,12 +1938,20 @@ InputServer::_MethodizeEvents(EventList& events)
 {
 	CALLED();
 
-	if (fActiveMethod == NULL)
-		return true;
+	{
+		// Hold the method list lock while the active method is used, so
+		// that it cannot be removed and unloaded under us. The add-on
+		// manager takes its own lock before this one, never the other way
+		// round, and this thread holds no other lock here.
+		BAutolock methodLock(gInputMethodListLocker);
 
-	int32 count = events.CountItems();
-	for (int32 i = 0; i < count;) {
-		_FilterEvent(fActiveMethod, events, i, count);
+		if (fActiveMethod == NULL)
+			return true;
+
+		int32 count = events.CountItems();
+		for (int32 i = 0; i < count;) {
+			_FilterEvent(fActiveMethod, events, i, count);
+		}
 	}
 
 	{
@@ -2131,9 +2192,9 @@ RegisterDevices(input_device_ref** devices)
 
 
 BView *
-instantiate_deskbar_item()
+instantiate_deskbar_item(float maxWidth, float maxHeight)
 {
-	return new MethodReplicant(INPUTSERVER_SIGNATURE);
+	return new MethodReplicant(INPUTSERVER_SIGNATURE, maxHeight);
 }
 
 
