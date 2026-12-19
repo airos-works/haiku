@@ -67,11 +67,12 @@ AddFilesToPackage add-ons kernel busses pci :
 	;
 AddFilesToPackage add-ons kernel busses random :
 	ccp_rng@x86,x86_64
+	jh7110_trng@riscv64
 	virtio_rng
 	;
 AddFilesToPackage add-ons kernel busses scsi :
 	ahci
-	hyperv_scsi@x86,x86_64
+	hyperv_scsi@x86,x86_64,arm64
 	ufshci
 	virtio_scsi
 	;
@@ -107,6 +108,7 @@ AddFilesToPackage add-ons kernel generic :
 	ata_adapter
 	bios@x86,x86_64
 	dpc
+	jh7110_clock_reset@riscv64
 	mpu401
 	rpi_firmware@arm64
 	vchiq@arm64
@@ -137,6 +139,7 @@ AddFilesToPackage add-ons kernel power cpufreq :
 	apple_cluster@arm64
 	amd_pstates@x86,x86_64
 	intel_pstates@x86,x86_64
+	jh7110_cpufreq@riscv64
 	;
 AddFilesToPackage add-ons kernel power cpuidle :
 	x86_acpi_cstates@x86,x86_64
@@ -169,6 +172,9 @@ AddNewDriversToPackage disk virtual :
 	ram_disk
 	virtio_block@arm,arm64,riscv64
 	;
+AddNewDriversToPackage gpio :
+	mars_status_led@riscv64
+	;
 # apple_agx: the M1's GPU (on; "enable false" in its settings switches it
 # off, docs/apple-silicon/LAB.md)
 AddNewDriversToPackage graphics :
@@ -179,6 +185,7 @@ AddNewDriversToPackage graphics :
 	qcom_display@arm64
 	sunxi_display@arm64
 	v3d@arm64
+	hyperv_video@x86,x86_64,arm64
 	virtio_gpu
 	;
 # Neural processors. The drivers are loaded when something looks into
@@ -196,13 +203,14 @@ AddNewDriversToPackage network :
 	rp1_gem@arm64
 	dwc_eqos@arm64
 	dwmac@riscv64
+	hyperv_netvsc@x86,x86_64,arm64
 	usb_ecm
 	usb_ncm
 	virtio_net
 	;
 AddNewDriversToPackage input :
-	hyperv_hid@x86,x86_64
-	hyperv_keyboard@x86,x86_64
+	hyperv_hid@x86,x86_64,arm64
+	hyperv_keyboard@x86,x86_64,arm64
 	i2c_elan
 	i2c_hid@x86,x86_64
 	virtio_input
@@ -219,7 +227,7 @@ AddNewDriversToPackage audio hmulti :
 #	virtio_sound
 	;
 AddNewDriversToPackage hyperv :
-	hyperv_ic@x86,x86_64
+	hyperv_ic@x86,x86_64,arm64
 	;
 # the ports of a VirtIO serial device: SPICE's and QEMU's agent channels for
 # vm_agent (clipboard and file sharing with the virtual machine's host)
@@ -487,12 +495,13 @@ AddBootModuleSymlinksToPackage
 	efi_gpt
 	generic_ide_pci
 	highpoint_ide_pci
-	hyperv@x86,x86_64
-	hyperv_scsi@x86,x86_64
+	hyperv@x86,x86_64,arm64
+	hyperv_scsi@x86,x86_64,arm64
 	ide_isa@x86
 	isa@x86,x86_64
 	intel
 	it8211
+	jh7110_clock_reset@riscv64
 	legacy_sata
 	mmc
 	mmc_disk
@@ -536,6 +545,8 @@ AddBootModuleSymlinksToPackage
 # add-ons
 AddFilesToPackage add-ons accelerants :
 	framebuffer.accelerant
+	vesa.accelerant@arm64
+		# hyperv_video uses it; x86 gets it from SYSTEM_ADD_ONS_ACCELERANTS
 	virtio_gpu.accelerant
 	$(SYSTEM_ADD_ONS_ACCELERANTS) ;
 if $(TARGET_ARCH) = arm64 {

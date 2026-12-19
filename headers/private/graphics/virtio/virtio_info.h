@@ -12,6 +12,10 @@
 #include <edid.h>
 
 
+// The largest frame buffer the driver allocates for a mode (32 bits a pixel)
+#define VIRTIO_GPU_MAX_FRAME_BUFFER_SIZE	(128 * 1024 * 1024)
+
+
 struct virtio_gpu_shared_info {
 	area_id			mode_list_area;		// area containing display mode list
 	uint32			mode_count;

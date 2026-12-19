@@ -406,6 +406,8 @@ SYSTEM_ADD_ONS_DRIVERS_POWER = [ FFilterByBuildFeatures
 	qcom_adsp@arm64
 	sunxi_regulator@arm64
 	sunxi_thermal@arm64
+	axp15060@riscv64
+	jh7110_thermal@riscv64
 ] ;
 
 SYSTEM_ADD_ONS_DRIVERS_SENSOR = [ FFilterByBuildFeatures
@@ -419,7 +421,7 @@ SYSTEM_ADD_ONS_BUS_MANAGERS = [ FFilterByBuildFeatures
 	acpi@x86,x86_64,arm64
 	agp_gart@x86,x86_64
 	ata
-	hyperv@x86,x86_64
+	hyperv@x86,x86_64,arm64
 	i2c@x86,x86_64,arm64
 	isa@x86,x86_64
 	mmc
