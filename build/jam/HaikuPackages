@@ -9,6 +9,7 @@ local packages = [ FFilterByBuildFeatures
 	MakefileEngine
 	NetFS
 	NVM
+	RealtekRtw88WifiFirmwares
 	SMBFS
 	UserlandFS
 	]

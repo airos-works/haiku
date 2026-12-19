@@ -52,6 +52,8 @@ if $(HAIKU_BUILD_TYPE) = regular && $(TARGET_ARCH) = x86_64 {
 if $(HAIKU_BUILD_TYPE) = regular {
 	AddPackageFilesToHaikuImage system packages : userland_fs.hpkg smbfs.hpkg
 		: nameFromMetaInfo ;
+	AddPackageFilesToHaikuImage system packages
+		: realtek_rtw88_wifi_firmwares.hpkg : nameFromMetaInfo ;
 }
 
 # import what is shared by all images

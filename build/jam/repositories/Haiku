@@ -26,6 +26,7 @@ if $(HAIKU_IS_BOOTSTRAP) != 1
 		makefile_engine
 		netfs
 		nvm
+		realtek_rtw88_wifi_firmwares
 		userland_fs
 		] ;
 	if $(HAIKU_INCLUDE_SOURCES) = 1 {
