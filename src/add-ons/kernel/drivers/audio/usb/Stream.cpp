@@ -93,8 +93,13 @@ Stream::~Stream()
 status_t
 Stream::_ChooseAlternate()
 {
-	// lookup alternate with maximal (ch * 100 + resolution)
+	// Look up the alternate with maximal (ch * 100 + resolution). On a tie
+	// take the one with the higher rate: the Logitech C920 offers 16, 24 and
+	// 32 kHz as three alternates of the same width, and the first one sounds
+	// dull. (A USB Audio 2.0 alternate lists no rates yet: its clock has
+	// them.)
 	uint16 maxChxRes = 0;
+	uint32 maxRate = 0;
 	for (int i = 0; i < fAlternates.Count(); i++) {
 		if (fAlternates[i]->Interface() == 0) {
 			TRACE(INF, "Ignore alternate %d - zero interface description.\n", i);
@@ -166,8 +171,10 @@ Stream::_ChooseAlternate()
 		}
 
 		uint16 chxRes = format->fNumChannels * 100 + format->fBitResolution;
-		if (chxRes > maxChxRes) {
+		uint32 rate = fAlternates[i]->HighestSamplingRate();
+		if (chxRes > maxChxRes || (chxRes == maxChxRes && rate > maxRate)) {
 			maxChxRes = chxRes;
+			maxRate = rate;
 			fActiveAlternate = i;
 		}
 	}
@@ -837,14 +844,30 @@ Stream::_DumpDescriptors()
 }
 
 
+/*!	The channels B_MULTI_GET_DESCRIPTION gives this stream: those of its
+	format, or of its terminal's cluster where the format does not say;
+	0 without a terminal.
+*/
+uint32
+Stream::DescribedChannels()
+{
+	AudioChannelCluster* cluster = ChannelCluster();
+	if (cluster == NULL || cluster->ChannelsCount() <= 0)
+		return 0;
+
+	uint32 channels = ChannelCount();
+	return channels != 0 ? channels : cluster->ChannelsCount();
+}
+
+
 status_t
 Stream::GetEnabledChannels(uint32& offset, multi_channel_enable* Enable)
 {
-	AudioChannelCluster* cluster = ChannelCluster();
-	if (cluster == 0)
+	if (ChannelCluster() == NULL)
 		return B_ERROR;
 
-	for (size_t i = 0; i < cluster->ChannelsCount(); i++) {
+	uint32 channels = DescribedChannels();
+	for (size_t i = 0; i < channels; i++) {
 		B_SET_CHANNEL(Enable->enable_bits, offset++, true);
 		TRACE(INF, "Report channel %d as enabled.\n", offset);
 	}
@@ -856,11 +879,11 @@ Stream::GetEnabledChannels(uint32& offset, multi_channel_enable* Enable)
 status_t
 Stream::SetEnabledChannels(uint32& offset, multi_channel_enable* Enable)
 {
-	AudioChannelCluster* cluster = ChannelCluster();
-	if (cluster == 0)
+	if (ChannelCluster() == NULL)
 		return B_ERROR;
 
-	for (size_t i = 0; i < cluster->ChannelsCount(); i++, offset++) {
+	uint32 channels = DescribedChannels();
+	for (size_t i = 0; i < channels; i++, offset++) {
 		TRACE(INF, "%s channel %d.\n",
 			(B_TEST_CHANNEL(Enable->enable_bits, offset)
 			? "Enable" : "Disable"), offset + 1);

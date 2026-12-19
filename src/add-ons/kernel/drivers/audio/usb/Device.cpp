@@ -557,7 +557,7 @@ Device::_MultiGetDescription(multi_description* multiDescription)
 		USBTerminal.PushBack(fAudioControl.Find(fStreams[i]->TerminalLink()));
 
 		fAudioControl.GetChannelsDescription(Channels, &Description, USBTerminal,
-			fStreams[i]->IsInput());
+			fStreams[i]->IsInput(), fStreams[i]->ChannelCount());
 		fStreams[i]->GetFormatsAndRates(&Description);
 	}
 
@@ -632,11 +632,8 @@ size_t
 Device::_EnableBitsSize()
 {
 	size_t channels = 0;
-	for (int i = 0; i < fStreams.Count(); i++) {
-		AudioChannelCluster* cluster = fStreams[i]->ChannelCluster();
-		if (cluster != NULL)
-			channels += cluster->ChannelsCount();
-	}
+	for (int i = 0; i < fStreams.Count(); i++)
+		channels += fStreams[i]->DescribedChannels();
 
 	return (channels + 7) / 8;
 }

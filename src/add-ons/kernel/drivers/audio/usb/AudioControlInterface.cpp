@@ -1233,7 +1233,7 @@ AudioControlInterface::InitACHeader(size_t interface,
 uint32
 AudioControlInterface::GetChannelsDescription(
 	Vector<multi_channel_info>& Channels, multi_description* Description,
-	Vector<_AudioControl*>& Terminals, bool isForInput)
+	Vector<_AudioControl*>& Terminals, bool isForInput, uint32 streamChannels)
 {
 	uint32 addedChannels = 0;
 
@@ -1245,8 +1245,22 @@ AudioControlInterface::GetChannelsDescription(
 			continue;
 		}
 
+		// The buffers carry as many channels as the stream format says
+		// (Stream::GetBuffers()), so describe that many. The Logitech C920
+		// has a microphone terminal with one channel that streams two: going
+		// by the terminal, the media node took only the left one.
+		uint32 channelCount = cluster->ChannelsCount();
+		if (streamChannels != 0 && streamChannels != channelCount) {
+			TRACE(ERR, "Terminal #%d declares %u channels, its stream carries "
+				"%u; describing %u.\n", Terminals[i]->ID(),
+				(unsigned)channelCount, (unsigned)streamChannels,
+				(unsigned)streamChannels);
+			channelCount = streamChannels;
+		}
+
 		uint32 channels = GetTerminalChannels(Channels, cluster,
-			isForInput ? B_MULTI_INPUT_CHANNEL : B_MULTI_OUTPUT_CHANNEL);
+			isForInput ? B_MULTI_INPUT_CHANNEL : B_MULTI_OUTPUT_CHANNEL, 0,
+			channelCount);
 
 		if (isForInput)
 			Description->input_channel_count += channels;
@@ -1262,9 +1276,13 @@ AudioControlInterface::GetChannelsDescription(
 
 uint32
 AudioControlInterface::GetTerminalChannels(Vector<multi_channel_info>& Channels,
-		AudioChannelCluster* cluster, channel_kind kind, uint32 connectors)
+		AudioChannelCluster* cluster, channel_kind kind, uint32 connectors,
+		uint32 channelCount)
 {
-	if (cluster->ChannelsCount() < 2) { // mono channel
+	if (channelCount == 0)
+		channelCount = cluster->ChannelsCount();
+
+	if (channelCount < 2) { // mono channel
 		multi_channel_info info;
 		info.channel_id	= Channels.Count();
 		info.kind		= kind;
@@ -1288,15 +1306,17 @@ AudioControlInterface::GetTerminalChannels(Vector<multi_channel_info>& Channels,
 	// A cluster may give its channels no spatial locations (a stereo DAC with
 	// a channel config of 0), or fewer than it has: the others take the
 	// first free locations, so every channel of the stream is there.
-	for (size_t i = 0; i < kChannels && named < cluster->ChannelsCount();
-			i++) {
+	for (size_t i = 0; i < kChannels && named < channelCount; i++) {
 		if ((config & (1 << i)) == 0) {
 			config |= 1 << i;
 			named++;
 		}
 	}
 
-	for (size_t i = 0; i < kChannels; i++) {
+	// (and no more of them than the stream carries, should the cluster name
+	// more locations than that)
+	for (size_t i = 0; i < kChannels
+			&& (uint32)Channels.Count() - startCount < channelCount; i++) {
 		uint32 designation = 1 << i;
 		if ((config & designation) == designation) {
 			multi_channel_info info;

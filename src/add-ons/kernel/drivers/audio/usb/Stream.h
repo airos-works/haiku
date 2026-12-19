@@ -35,6 +35,7 @@ public:
 							const usb_configuration_info* config);
 
 			bool			ExchangeBuffer(multi_buffer_info* Info);
+			uint32			DescribedChannels();
 			status_t		GetEnabledChannels(uint32& offset,
 								multi_channel_enable* Enable);
 			status_t		SetEnabledChannels(uint32& offset,
