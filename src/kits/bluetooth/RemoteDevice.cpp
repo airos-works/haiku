@@ -132,7 +132,10 @@ RemoteDevice::GetFriendlyName(bool alwaysAsk)
 	request.AddInt16("eventExpected",  HCI_EVENT_REMOTE_NAME_REQUEST_COMPLETE);
 
 
-	if (fMessenger->SendMessage(&request, &reply) == B_OK) {
+	// The answer waits for the controller, which may not give it when the
+	// link drops in the middle; a name request takes seconds at most.
+	if (fMessenger->SendMessage(&request, &reply, B_INFINITE_TIMEOUT,
+			20000000) == B_OK) {
 		BString name;
 		uint8 status;
 
@@ -209,6 +212,12 @@ status_t
 RemoteDevice::Connect()
 {
 	CALLED();
+	// devices loaded from the paired list have no owner yet
+	if (fDiscovererLocalDevice == NULL)
+		fDiscovererLocalDevice = LocalDevice::GetLocalDevice();
+	if (fDiscovererLocalDevice == NULL || fMessenger == NULL)
+		return B_ERROR;
+
 	BMessage request(BT_REQ_CREATE_CONN);
 
 	request.AddInt32("hci_id", fDiscovererLocalDevice->ID());
@@ -248,6 +257,12 @@ status_t
 RemoteDevice::CancelConnection()
 {
 	CALLED();
+	// devices loaded from the paired list have no owner yet
+	if (fDiscovererLocalDevice == NULL)
+		fDiscovererLocalDevice = LocalDevice::GetLocalDevice();
+	if (fDiscovererLocalDevice == NULL || fMessenger == NULL)
+		return B_ERROR;
+
 	BMessage request(BT_REQ_CANCEL_CONN);
 
 	request.AddInt32("hci_id", fDiscovererLocalDevice->ID());
@@ -265,6 +280,12 @@ status_t
 RemoteDevice::Disconnect(bool removeDevice)
 {
 	CALLED();
+	// devices loaded from the paired list have no owner yet
+	if (fDiscovererLocalDevice == NULL)
+		fDiscovererLocalDevice = LocalDevice::GetLocalDevice();
+	if (fDiscovererLocalDevice == NULL || fMessenger == NULL)
+		return B_ERROR;
+
 	BMessage request(BT_REQ_DISCONNECT);
 	if (removeDevice)
 		request.what = BT_REQ_REMOVE_DEVICE;
@@ -351,7 +372,11 @@ RemoteDevice::RemoteDevice(const bdaddr_t address, uint8 record[3])
 	:
 	BluetoothDevice(),
 	fDiscovererLocalDevice(NULL),
-	fScanMode(0)
+	fPageRepetitionMode(0x02),
+		// R2, as Linux pages a device no inquiry told about
+	fScanPeriodMode(0),
+	fScanMode(0),
+	fClockOffset(0)
 {
 	CALLED();
 	fBdaddr = address;
@@ -364,7 +389,11 @@ RemoteDevice::RemoteDevice(const BString& address)
 	:
 	BluetoothDevice(),
 	fDiscovererLocalDevice(NULL),
-	fScanMode(0)
+	fPageRepetitionMode(0x02),
+		// R2, as Linux pages a device no inquiry told about
+	fScanPeriodMode(0),
+	fScanMode(0),
+	fClockOffset(0)
 {
 	CALLED();
 	fBdaddr = bdaddrUtils::FromString((const char*)address.String());
