@@ -761,26 +761,39 @@ FontEngine::Init(const char* fontFilePath, unsigned faceIndex, double size,
 		if (ppem > 0)
 			fBitmapScale = size * 64.0 / ppem;
 	} else if (FT_IS_SCALABLE(fFace)) {
+		// The size comes from a client. Converting a size that is not above
+		// 0 (or NaN) or too big to an integer is undefined: keep it within
+		// what FreeType takes (1 to 65535 pixels).
+		double scalableSize = 1.0;
+		if (size >= 65535.0)
+			scalableSize = 65535.0;
+		else if (size > 1.0)
+			scalableSize = size;
 		// The exact size, fractions included. Whole pixel sizes cut 13.8
 		// down to 13: a program measured a 13.8 point string at 13 points
 		// on a scaled desktop, where the Painter draws it at 13.8 times the
 		// scale (a logical size times the scale is rarely a whole number of
 		// pixels anyway), and the string did not fit what it measured.
-		FT_Set_Char_Size(fFace, 0, (FT_F26Dot6)(size * 64.0 + 0.5), 72, 72);
+		FT_Set_Char_Size(fFace, 0, (FT_F26Dot6)(scalableSize * 64.0 + 0.5),
+			72, 72);
 		// The size is set in 1/64 pixels, and fonts that ask for it get
 		// whole pixels per em: unhinted advances are corrected to the size
 		// asked for, so that the logical size and that times the scale
 		// give the same string widths.
 		if (fFace->size != NULL && fFace->size->metrics.x_scale > 0
 			&& fFace->units_per_EM > 0) {
-			fLinearScale = size * 64.0 * 65536.0
+			fLinearScale = scalableSize * 64.0 * 65536.0
 				/ ((double)fFace->units_per_EM
 					* fFace->size->metrics.x_scale);
 		}
 	} else {
-		FT_Set_Pixel_Sizes(fFace,
-			unsigned(size * 64.0) >> 6,		// pixel_width
-			unsigned(size * 64.0) >> 6);	// pixel_height
+		// As above: 0 gives FreeType's smallest pixel size.
+		FT_UInt pixelSize = 0;
+		if (size >= 65535.0)
+			pixelSize = 65535;
+		else if (size > 0.0)
+			pixelSize = FT_UInt(size * 64.0) >> 6;
+		FT_Set_Pixel_Sizes(fFace, pixelSize, pixelSize);
 	}
 
 	if (charMap != FT_ENCODING_NONE) {
