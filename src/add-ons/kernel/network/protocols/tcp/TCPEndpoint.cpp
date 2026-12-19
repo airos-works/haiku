@@ -336,8 +336,10 @@ enum {
 		// application sets SO_SNDBUF
 	FLAG_PROBE_ARMED			= 0x2000,
 		// the retransmit timer runs as a tail loss probe timeout
-	FLAG_PROBE_SENT				= 0x4000
+	FLAG_PROBE_SENT				= 0x4000,
 		// a tail loss probe went out; none again until data is acknowledged
+	FLAG_DELETING				= 0x8000
+		// the destructor runs: timer hooks return without doing anything
 };
 
 // what the send queue may grow to by itself (Linux's tcp_wmem maximum)
@@ -664,7 +666,17 @@ TCPEndpoint::~TCPEndpoint()
 		put_endpoint_manager(fManager);
 	}
 
-	// we need to wait for all timers to return
+	// A hook the timer thread has already taken off its list is not stopped
+	// by cancel_timer(), and it is about to lock fLock: waiting for it with
+	// the lock held never ends, and destroying the lock first has it lock a
+	// destroyed mutex (a KDEBUG kernel panics with "using uninitialized
+	// lock"). Mark the endpoint (the hooks return without re-arming
+	// anything), let any such hook run, and destroy the lock last. Nothing
+	// else can reach the endpoint any more: it is unbound and its socket is
+	// gone.
+	fFlags |= FLAG_DELETING;
+	mutex_unlock(&fLock);
+
 	gStackModule->wait_for_timer(&fRetransmitTimer);
 	gStackModule->wait_for_timer(&fPersistTimer);
 	gStackModule->wait_for_timer(&fPacingTimer);
@@ -4735,7 +4747,8 @@ TCPEndpoint::_RetransmitTimer(net_timer* timer, void* _endpoint)
 		return;
 
 	MutexLocker locker(endpoint->fLock);
-	if (locker.IsLocked() && !gStackModule->is_timer_active(timer))
+	if (locker.IsLocked() && !gStackModule->is_timer_active(timer)
+		&& (endpoint->fFlags & FLAG_DELETING) == 0)
 		endpoint->_Retransmit();
 
 	locker.Unlock();
@@ -4749,7 +4762,8 @@ TCPEndpoint::_PacingTimer(net_timer* timer, void* _endpoint)
 	TCPEndpoint* endpoint = (TCPEndpoint*)_endpoint;
 
 	MutexLocker locker(endpoint->fLock);
-	if (!locker.IsLocked() || endpoint->State() == CLOSED)
+	if (!locker.IsLocked() || endpoint->State() == CLOSED
+		|| (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
 
 	if ((endpoint->fFlags & (FLAG_RECOVERY | FLAG_OPTION_SACK_PERMITTED))
@@ -4778,7 +4792,8 @@ TCPEndpoint::_PersistTimer(net_timer* timer, void* _endpoint)
 		return;
 
 	// the timer might not have been canceled early enough
-	if (endpoint->State() == CLOSED)
+	if (endpoint->State() == CLOSED
+		|| (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
 
 	if (endpoint->fSendWindow == 0) {
@@ -4823,7 +4838,8 @@ TCPEndpoint::_DelayedAcknowledgeTimer(net_timer* timer, void* _endpoint)
 		return;
 
 	// the timer might not have been canceled early enough
-	if (endpoint->State() == CLOSED)
+	if (endpoint->State() == CLOSED
+		|| (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
 
 	endpoint->_SendAcknowledge();
@@ -4841,7 +4857,8 @@ TCPEndpoint::_KeepAliveTimer(net_timer* timer, void* _endpoint)
 		return;
 
 	MutexLocker locker(endpoint->fLock);
-	if (locker.IsLocked() && !gStackModule->is_timer_active(timer))
+	if (locker.IsLocked() && !gStackModule->is_timer_active(timer)
+		&& (endpoint->fFlags & FLAG_DELETING) == 0)
 		endpoint->_KeepAlive();
 
 	locker.Unlock();
@@ -4903,7 +4920,7 @@ TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 	T(TimerTriggered(endpoint, "time-wait"));
 
 	MutexLocker locker(endpoint->fLock);
-	if (!locker.IsLocked())
+	if (!locker.IsLocked() || (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
 
 	if ((endpoint->fFlags & FLAG_CLOSED) == 0) {
