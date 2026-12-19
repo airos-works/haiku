@@ -20,6 +20,7 @@
 
 
 #include <ACPI.h>
+#include <driver_settings.h>
 #include <usb/USB_hid.h>
 #include <usb/USB_hid_page_consumer.h>
 #include <usb/USB_hid_page_generic_desktop.h>
@@ -47,6 +48,12 @@
 // MHKA bits of the volume keys: the embedded controller of current models
 // also sends these as keyboard scan codes, so they are left off.
 #define HKEY_VOLUME_KEYS					(7 << 20)
+// MHKA bits of the brightness keys (events 0x1010 and 0x1011). The firmware
+// also notifies the ACPI video device for them (0x86/0x87), which acpi_video
+// turns into the same keys: with both, every press would take two steps.
+// Linux thinkpad_acpi reserves them as well when ACPI video drives the
+// backlight. "brightness_keys true" in the driver settings turns them on.
+#define HKEY_BRIGHTNESS_KEYS				(3 << 15)
 
 #define KEY_QUEUE_SIZE						32
 
@@ -166,6 +173,19 @@ hkey_call(thinkpad_hkey_device* device, const char* method, int count,
 }
 
 
+static bool
+brightness_keys_wanted()
+{
+	void* settings = load_driver_settings("thinkpad_hkey");
+	if (settings == NULL)
+		return false;
+	bool wanted = get_driver_boolean_parameter(settings, "brightness_keys",
+		false, true);
+	unload_driver_settings(settings);
+	return wanted;
+}
+
+
 static void
 hkey_enable(thinkpad_hkey_device* device)
 {
@@ -180,6 +200,8 @@ hkey_enable(thinkpad_hkey_device* device)
 		return;
 	}
 	mask &= ~(uint32)HKEY_VOLUME_KEYS;
+	if (!brightness_keys_wanted())
+		mask &= ~(uint32)HKEY_BRIGHTNESS_KEYS;
 
 	for (uint32 bit = 0; bit < 32; bit++) {
 		if ((mask & (1u << bit)) != 0)
