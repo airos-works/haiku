@@ -153,6 +153,11 @@ AutoconfigLooper::_ConfigureIPv6()
 void
 AutoconfigLooper::_ConfigureIPv4()
 {
+	if (!fAutoIPv4) {
+		// a looper that only configures IPv6 (static IPv4 address)
+		return;
+	}
+
 	// start with DHCP
 
 	if (fCurrentClient == NULL) {
