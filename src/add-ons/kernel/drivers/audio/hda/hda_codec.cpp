@@ -1627,6 +1627,7 @@ hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID)
 	}
 
 err:
+	free(audioGroup->multi);
 	free(audioGroup->widgets);
 	free(audioGroup);
 	return status;
