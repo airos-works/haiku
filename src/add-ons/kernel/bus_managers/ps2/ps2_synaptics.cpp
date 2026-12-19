@@ -160,17 +160,8 @@ ext_buttons_use_guest()
 
 // interrupt context
 static void
-synaptics_ext_buttons_changed(const uint8 packet[])
+synaptics_set_ext_buttons(uint8 state)
 {
-	uint8 state = 0;
-	for (int button = 0; button < sTouchpadInfo.nExtendedButtons; button++) {
-		// Even buttons are in the X byte, odd buttons in the Y byte. For the
-		// ThinkPad buttons this yields PS/2 button order: left, right,
-		// middle.
-		if ((packet[4 + button % 2] >> (button / 2) & 0x1) != 0)
-			state |= 1 << button;
-	}
-
 	if (state == sTouchpadInfo.extendedButtonsState)
 		return;
 	sTouchpadInfo.extendedButtonsState = state;
@@ -191,6 +182,22 @@ synaptics_ext_buttons_changed(const uint8 packet[])
 		guest->history[0].data = i == 0 ? 0x08 : 0;
 		handleInt(guest);
 	}
+}
+
+
+// interrupt context
+static void
+synaptics_ext_buttons_changed(const uint8 packet[])
+{
+	uint8 state = 0;
+	for (int button = 0; button < sTouchpadInfo.nExtendedButtons; button++) {
+		// Even buttons are in the X byte, odd buttons in the Y byte. For the
+		// ThinkPad buttons this yields PS/2 button order: left, right,
+		// middle.
+		if ((packet[4 + button % 2] >> (button / 2) & 0x1) != 0)
+			state |= 1 << button;
+	}
+	synaptics_set_ext_buttons(state);
 }
 
 
@@ -1575,12 +1582,23 @@ synaptics_handle_int(ps2_dev *dev)
 			return B_HANDLED_INTERRUPT;
 		}
 
-		if (sTouchpadInfo.nExtendedButtons > 0
-			&& ((cookie->buffer[0] ^ cookie->buffer[3]) & 0x02) != 0) {
-			// This packet carries the extended buttons state. The pad only
-			// sends it when the state changes (packets without this flag
-			// mean "unchanged", not "released"), so track it here.
-			synaptics_ext_buttons_changed(cookie->buffer);
+		if (sTouchpadInfo.nExtendedButtons > 0) {
+			uint8 wValue = ((cookie->buffer[0] & 0x30) >> 2)
+				| ((cookie->buffer[0] & 0x04) >> 1)
+				| ((cookie->buffer[3] & 0x04) >> 2);
+			if (((cookie->buffer[0] ^ cookie->buffer[3]) & 0x02) != 0) {
+				// This packet carries the extended buttons state.
+				synaptics_ext_buttons_changed(cookie->buffer);
+			} else if (wValue != 2 && !(sTouchpadInfo.majorVersion == 8
+					&& (sTouchpadInfo.minorVersion == 1
+						|| sTouchpadInfo.minorVersion == 2))) {
+				// A packet without the flag means the buttons are up, as in
+				// Linux synaptics_report_ext_buttons() and upstream's
+				// e68925879c. Only firmware 8.1 and 8.2 report the buttons
+				// solely in packets with the flag, so there it means
+				// "unchanged". Extended W packets carry no buttons at all.
+				synaptics_set_ext_buttons(0);
+			}
 		}
 
 		if (packet_buffer_write(cookie->synaptics_ring_buffer,
