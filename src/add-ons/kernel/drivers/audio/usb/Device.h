@@ -12,6 +12,8 @@
 #include "Stream.h"
 
 
+struct mutex;
+
 class Device {
 	friend	class			Stream;
 
@@ -44,6 +46,8 @@ public:
 
 private:
 			status_t		_SetupEndpoints();
+			status_t		_Control(uint32 op, void* buffer,
+								size_t length);
 
 // protected:
 	virtual	status_t		StartDevice() { return B_OK; }
@@ -83,6 +87,9 @@ private:
 			status_t		_MultiBufferForceStop();
 
 			sem_id			fBuffersReadySem;
+			struct mutex*	fStreamLock;
+				// held by what starts, stops or rebuilds the streams, and
+				// by the buffer exchange except while it waits
 };
 
 

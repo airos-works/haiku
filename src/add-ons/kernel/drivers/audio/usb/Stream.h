@@ -26,6 +26,13 @@ public:
 			status_t		Start();
 			status_t		Stop();
 			bool			IsRunning() { return fIsRunning; }
+
+			// a stream whose transfers keep failing, or that cannot start,
+			// is parked and started again later
+			bool			IsParked() { return atomic_get(&fParked) != 0; }
+			bigtime_t		ParkedUntil() { return fParkedUntil; }
+			void			Unpark();
+			void			ParkAfterFailedStart();
 			void			OnRemove();
 			void			OrphanBuffers();
 
@@ -131,6 +138,14 @@ protected:
 			int32			fBackloggedCompletions;
 			int32			fDeepestBacklog;
 
+			int32			fParked;
+			bigtime_t		fParkedUntil;
+			bigtime_t		fParkDelay;
+				// how long the next park lasts: doubles each time, and is
+				// reset by a run of good completions
+			int32			fConsecutiveErrors;
+			int32			fGoodCompletions;
+
 private:
 			status_t		_ChooseAlternate();
 			status_t		_SetupBuffers();
@@ -151,6 +166,7 @@ private:
 								void* data, size_t actualLength);
 	static	void			_FeedbackCallback(void* cookie, status_t status,
 								void* data, size_t actualLength);
+			void			_Park(const char* reason);
 			void			_DumpDescriptors();
 };
 

@@ -6,6 +6,11 @@
  */
 
 
+// (the kernel's lock.h before Device.h: Debug.h, which it brings in, has its
+// own ASSERT)
+#include <AutoLock.h>
+#include <lock.h>
+
 #include "Device.h"
 
 #include <kernel.h>
@@ -88,9 +93,15 @@ Device::Device(usb_device device)
 	fDevice(device),
 	fNonBlocking(false),
 	fAudioControl(this),
-	fBuffersReadySem(-1)
+	fBuffersReadySem(-1),
+	fStreamLock(NULL)
 {
 	strlcpy(fName, "USB Audio", sizeof(fName));
+
+	fStreamLock = new(std::nothrow) mutex;
+	if (fStreamLock == NULL)
+		return;
+	mutex_init(fStreamLock, DRIVER_NAME " streams");
 
 	const usb_device_descriptor* deviceDescriptor
 		= gUSBModule->get_device_descriptor(device);
@@ -134,6 +145,10 @@ Device::~Device()
 
 	if (fBuffersReadySem > B_OK)
 		delete_sem(fBuffersReadySem);
+	if (fStreamLock != NULL) {
+		mutex_destroy(fStreamLock);
+		delete fStreamLock;
+	}
 }
 
 
@@ -164,8 +179,11 @@ Device::Close()
 		return B_OK;
 	}
 
-	for (int i = 0; i < fStreams.Count(); i++)
-		fStreams[i]->Stop();
+	{
+		MutexLocker streamLocker(*fStreamLock);
+		for (int i = 0; i < fStreams.Count(); i++)
+			fStreams[i]->Stop();
+	}
 
 	fOpen = false;
 
@@ -198,6 +216,31 @@ Device::Write(const uint8* buffer, size_t* numBytes)
 
 status_t
 Device::Control(uint32 op, void* buffer, size_t length)
+{
+	// What starts, stops or rebuilds the streams' buffers must not run while
+	// another thread does the same, or while the buffer exchange starts them
+	// or reads them: a format change would free buffers that are being
+	// queued. (B_MULTI_BUFFER_EXCHANGE locks for itself, but not while it
+	// waits.)
+	switch (op) {
+		case B_MULTI_SET_GLOBAL_FORMAT:
+		case B_MULTI_GET_GLOBAL_FORMAT:
+		case B_MULTI_GET_ENABLED_CHANNELS:
+		case B_MULTI_SET_ENABLED_CHANNELS:
+		case B_MULTI_GET_BUFFERS:
+		case B_MULTI_BUFFER_FORCE_STOP:
+		{
+			MutexLocker streamLocker(*fStreamLock);
+			return _Control(op, buffer, length);
+		}
+		default:
+			return _Control(op, buffer, length);
+	}
+}
+
+
+status_t
+Device::_Control(uint32 op, void* buffer, size_t length)
 {
 	switch (op) {
 		case B_MULTI_GET_DESCRIPTION:
@@ -805,32 +848,75 @@ Device::_MultiBufferExchange(multi_buffer_info* multiInfo)
 	if (fRemoved)
 		return B_DEV_NOT_READY;
 
-	for (int i = 0; i < fStreams.Count(); i++) {
-		if (!fStreams[i]->IsRunning())
-			fStreams[i]->Start();
-	}
+	MutexLocker streamLocker(*fStreamLock);
 
-	status_t status = acquire_sem_etc(fBuffersReadySem, 1,
-		B_CAN_INTERRUPT | B_RELATIVE_TIMEOUT, kBufferExchangeTimeout);
-	if (fRemoved)
-		return B_DEV_NOT_READY;
-	if (status == B_TIMED_OUT) {
-		// the transfers stopped: start them again with the next exchange
-		TRACE(ERR, "Timeout during buffers exchange: restarting the "
-			"streams.\n");
-		for (int i = 0; i < fStreams.Count(); i++)
-			fStreams[i]->Stop();
-		return status;
-	}
-	if (status != B_OK)
-		return status;
-
-	status = B_ERROR;
+	// Start what is not running, and what was parked once its time has come
+	// (a stream whose transfers kept failing, or that could not start).
+	bigtime_t now = system_time();
+	bigtime_t parkedFor = B_INFINITE_TIMEOUT;
+	bool running = false;
 	for (int i = 0; i < fStreams.Count(); i++) {
-		if (fStreams[i]->ExchangeBuffer(&Info)) {
-			status = B_OK;
-			break;
+		Stream* stream = fStreams[i];
+		if (stream->IsParked()) {
+			bigtime_t left = stream->ParkedUntil() - now;
+			if (left > 0) {
+				parkedFor = min_c(parkedFor, left);
+				continue;
+			}
+			stream->Unpark();
 		}
+		if (!stream->IsRunning() && stream->Start() != B_OK) {
+			stream->ParkAfterFailedStart();
+			parkedFor = min_c(parkedFor, stream->ParkedUntil() - now);
+			continue;
+		}
+		running = true;
+	}
+
+	streamLocker.Unlock();
+
+	if (!running && parkedFor != B_INFINITE_TIMEOUT) {
+		// nothing will complete before then
+		snooze(min_c(max_c(parkedFor, 1000), kBufferExchangeTimeout));
+		return B_TIMED_OUT;
+	}
+
+	// (the semaphore can count completions that a stopped run left behind:
+	// those have nothing to take, and the wait goes on)
+	bigtime_t timeout = system_time() + kBufferExchangeTimeout;
+	status_t status;
+	while (true) {
+		status = acquire_sem_etc(fBuffersReadySem, 1,
+			B_CAN_INTERRUPT | B_ABSOLUTE_TIMEOUT, timeout);
+		if (fRemoved)
+			return B_DEV_NOT_READY;
+
+		streamLocker.Lock();
+
+		if (status == B_TIMED_OUT) {
+			// the transfers stopped: start them again with the next exchange
+			TRACE(ERR, "Timeout during buffers exchange: restarting the "
+				"streams.\n");
+			for (int i = 0; i < fStreams.Count(); i++) {
+				if (!fStreams[i]->IsParked())
+					fStreams[i]->Stop();
+			}
+			return status;
+		}
+		if (status != B_OK)
+			return status;
+
+		bool exchanged = false;
+		for (int i = 0; i < fStreams.Count(); i++) {
+			if (fStreams[i]->ExchangeBuffer(&Info)) {
+				exchanged = true;
+				break;
+			}
+		}
+
+		streamLocker.Unlock();
+		if (exchanged)
+			break;
 	}
 
 	if (status != B_OK) {

@@ -36,6 +36,15 @@ static const uint32 kMaxUAC2Rate = 192000;
 // Feedback transfers cover this much time each.
 static const bigtime_t kFeedbackTransferTime = 8000;
 
+// A stream whose transfers fail this many times in a row is parked, and so
+// is one that cannot start: the buffer exchange starts it again after the
+// park delay, which doubles from the first to the last value each time, and
+// goes back to the first after a run of good completions.
+static const int32 kMaxConsecutiveErrors = 10;
+static const int32 kGoodCompletionsToResetPark = 100;
+static const bigtime_t kFirstParkDelay = 1000000;
+static const bigtime_t kLastParkDelay = 16000000;
+
 
 Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	:
@@ -80,7 +89,12 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fCompletionSeq(0),
 	fConsumedSeq(0),
 	fBackloggedCompletions(0),
-	fDeepestBacklog(0)
+	fDeepestBacklog(0),
+	fParked(0),
+	fParkedUntil(0),
+	fParkDelay(kFirstParkDelay),
+	fConsecutiveErrors(0),
+	fGoodCompletions(0)
 {
 }
 
@@ -333,6 +347,10 @@ Stream::_SetupBuffers()
 		return B_BAD_VALUE;
 	}
 
+	// a new format is a fresh start, parked or not
+	atomic_set(&fParked, 0);
+	fParkDelay = kFirstParkDelay;
+
 	if (fArea != -1) {
 		Stop();
 		delete_area(fArea);
@@ -570,6 +588,8 @@ Stream::Start()
 		fConsumedSeq = 0;
 		atomic_set(&fBackloggedCompletions, 0);
 		atomic_set(&fDeepestBacklog, 0);
+		atomic_set(&fConsecutiveErrors, 0);
+		atomic_set(&fGoodCompletions, 0);
 		fIsRunning = true;
 		for (size_t i = 0; i < kSamplesBufferCount; i++) {
 			result = _QueueNextTransfer(i, i == 0);
@@ -606,6 +626,37 @@ Stream::Start()
 		}
 	}
 	return result;
+}
+
+
+/*!	Stops the stream: no transfer is queued until the buffer exchange
+	starts it again, once ParkedUntil() has passed. Called from the transfer
+	callback; ParkAfterFailedStart() from the exchange.
+*/
+void
+Stream::_Park(const char* reason)
+{
+	fParkedUntil = system_time() + fParkDelay;
+	TRACE(ERR, "%s stream %s: starting it again in %" B_PRIdBIGTIME
+		" ms\n", fIsInput ? "recording" : "playback", reason,
+		fParkDelay / 1000);
+	fParkDelay = min_c(fParkDelay * 2, kLastParkDelay);
+	atomic_set(&fParked, 1);
+}
+
+
+void
+Stream::ParkAfterFailedStart()
+{
+	_Park("cannot start");
+}
+
+
+void
+Stream::Unpark()
+{
+	Stop();
+	atomic_set(&fParked, 0);
 }
 
 
@@ -758,16 +809,44 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 {
 	Stream* stream = (Stream*)cookie;
 
-	TRACE(status == B_OK ? DTA : ERR,
-		"stream:%010x: status:%#010x, data:%#010x, len:%d\n",
+	TRACE(DTA, "stream:%010x: status:%#010x, data:%#010x, len:%d\n",
 		stream->fStreamEndpoint, status, data, actualLength);
 
 	atomic_add(&stream->fInsideNotify, 1);
 	if (status == B_CANCELED || stream->fDevice->fRemoved || !stream->fIsRunning) {
-		TRACE(ERR, "Cancelled: c:%p st:%#010x, data:%#010x, len:%d\n",
+		TRACE(INF, "Cancelled: c:%p st:%#010x, data:%#010x, len:%d\n",
 			cookie, status, data, actualLength);
 		atomic_add(&stream->fInsideNotify, -1);
 		return;
+	}
+
+	if (stream->IsParked()) {
+		// the transfers still queued when it was parked
+		atomic_add(&stream->fInsideNotify, -1);
+		return;
+	}
+
+	if (status != B_OK) {
+		// Logged once per run of errors, not for each: a device that fails
+		// every transfer would fill the log. After a few in a row, it is
+		// parked rather than given the next one.
+		int32 errors = atomic_add(&stream->fConsecutiveErrors, 1) + 1;
+		atomic_set(&stream->fGoodCompletions, 0);
+		if (errors == 1) {
+			TRACE(ERR, "%s transfer failed: %s\n",
+				stream->fIsInput ? "Recording" : "Playback", strerror(status));
+		}
+		if (errors >= kMaxConsecutiveErrors) {
+			stream->_Park("failed its transfers");
+			atomic_add(&stream->fInsideNotify, -1);
+			return;
+		}
+	} else {
+		atomic_set(&stream->fConsecutiveErrors, 0);
+		if (atomic_add(&stream->fGoodCompletions, 1) + 1
+				== kGoodCompletionsToResetPark) {
+			stream->fParkDelay = kFirstParkDelay;
+		}
 	}
 
 #if 0
