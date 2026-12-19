@@ -1912,6 +1912,28 @@ ipv4_get_mtu(net_protocol* protocol, const struct sockaddr* address)
 }
 
 
+/*!	A multicast or broadcast source is never valid (RFC 1122 3.2.1.3): any
+	reply or ICMP error would go to many hosts.
+*/
+static bool
+is_invalid_source_address(in_addr_t source, net_buffer* buffer)
+{
+	if (IN_MULTICAST(ntohl(source)) || source == INADDR_BROADCAST)
+		return true;
+
+	net_interface_address* interfaceAddress = buffer->interface_address;
+	if (interfaceAddress != NULL && interfaceAddress->destination != NULL
+		&& (interfaceAddress->interface->device->flags & IFF_BROADCAST) != 0) {
+		const sockaddr_in* broadcastAddress
+			= (const sockaddr_in*)interfaceAddress->destination;
+		if (broadcastAddress->sin_addr.s_addr == source)
+			return true;
+	}
+
+	return false;
+}
+
+
 status_t
 ipv4_receive_data(net_buffer* buffer)
 {
@@ -1984,6 +2006,13 @@ ipv4_receive_data(net_buffer* buffer)
 			// copy over special address types (MSG_BCAST or MSG_MCAST):
 			buffer->msg_flags |= matchedAddressType;
 		}
+	}
+
+	if (is_invalid_source_address(header.source, buffer)) {
+		TRACE("  ipv4_receive_data(): invalid source address %x",
+			ntohl(header.source));
+		NET_STAT_INC(gStackModule, ip_header_errors);
+		return B_BAD_DATA;
 	}
 
 	// set net_buffer's source/destination address
