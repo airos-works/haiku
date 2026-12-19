@@ -24,10 +24,13 @@
 #include <ByteOrder.h>
 #include <Invoker.h>
 
+#include <Entry.h>
+#include <File.h>
 #include <FindDirectory.h>
 #include <stdio.h>
 #include <string.h>
 #include <syslog.h>
+#include <unistd.h>
 #include <new>
 
 
@@ -339,12 +342,31 @@ LocalDeviceImpl::SaveRemoteDevices()
 		devices.AddMessage("remote", &device);
 	}
 
+	// Through a temporary file: the link keys are written when they arrive,
+	// and a crash or power cut in the middle of writing the file in place
+	// lost every pairing.
 	BPath path;
-	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK) {
-		path.Append("Bluetooth_paired_devices");
-		BFile file(path.Path(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
-		if (file.InitCheck()==B_OK)
-			devices.Flatten(&file);
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+		|| path.Append("Bluetooth_paired_devices") != B_OK)
+		return;
+	BString temporary(path.Path());
+	temporary << ".new";
+	BFile file(temporary.String(), B_WRITE_ONLY | B_CREATE_FILE
+		| B_ERASE_FILE);
+	status_t status = file.InitCheck();
+	if (status == B_OK)
+		status = devices.Flatten(&file);
+	if (status == B_OK)
+		status = file.Sync();
+	file.Unset();
+	if (status == B_OK) {
+		BEntry entry(temporary.String());
+		status = entry.Rename(path.Leaf(), true);
+	}
+	if (status != B_OK) {
+		CLASSIC_LOG(LE_LOG_ERROR, "could not save the paired devices: %s",
+			strerror(status));
+		unlink(temporary.String());
 	}
 }
 
