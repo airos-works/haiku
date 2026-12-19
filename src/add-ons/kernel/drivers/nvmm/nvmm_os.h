@@ -60,6 +60,7 @@
 #include <sys/cdefs.h>
 #include <Drivers.h>
 #include <interrupts.h>
+#include <kernel.h>
 #include <kernel/lock.h>
 #include <SupportDefs.h>
 #include <stdlib.h>
@@ -384,8 +385,26 @@ bool os_preempt_disabled();
 #define PROT_READ	B_READ_AREA
 #define PROT_WRITE	B_WRITE_AREA
 #define PROT_EXEC	B_EXECUTE_AREA
-#define copyin(from, to, size)	user_memcpy(to, from, size)
-#define copyout(from, to, size)	user_memcpy(to, from, size)
+/*
+ * NetBSD's copyin() and copyout() reject an address that is not a user
+ * address; user_memcpy() accepts kernel addresses too, and NVMM passes the
+ * addresses from the ioctl arguments (args->conf, args->data) straight here.
+ */
+static inline int
+copyin(const void *uaddr, void *kaddr, size_t len)
+{
+	if (!IS_USER_ADDRESS(uaddr))
+		return B_BAD_ADDRESS;
+	return user_memcpy(kaddr, uaddr, len);
+}
+
+static inline int
+copyout(const void *kaddr, void *uaddr, size_t len)
+{
+	if (!IS_USER_ADDRESS(uaddr))
+		return B_BAD_ADDRESS;
+	return user_memcpy(uaddr, kaddr, len);
+}
 #endif
 
 /* -------------------------------------------------------------------------- */
