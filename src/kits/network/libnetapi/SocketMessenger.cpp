@@ -9,6 +9,7 @@
 #include <Message.h>
 #include <MessageQueue.h>
 #include <Messenger.h>
+#include <DataIO.h>
 
 #include <AutoDeleter.h>
 #include <AutoLocker.h>
@@ -346,7 +347,10 @@ BSocketMessenger::_ReadMessage(BMessage& _message)
 	if (error != B_OK)
 		return error;
 
-	return _message.Unflatten(buffer, size);
+	// Unflatten from a stream bounded to what was read: the flattened
+	// header's own size field cannot make it read past the buffer.
+	BMemoryIO stream(buffer, size);
+	return _message.Unflatten(&stream);
 }
 
 
