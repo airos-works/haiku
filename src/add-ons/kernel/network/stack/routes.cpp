@@ -562,8 +562,20 @@ add_route(struct net_domain* _domain, const struct net_route* newRoute)
 	while ((before = iterator.Next()) != NULL) {
 		// if the before mask is less specific than the one of the route,
 		// we can insert it before that route.
-		if (domain->address_module->first_mask_bit(before->mask)
-				> domain->address_module->first_mask_bit(route->mask))
+		int32 beforeBit = domain->address_module->first_mask_bit(before->mask);
+		int32 routeBit = domain->address_module->first_mask_bit(route->mask);
+		if (beforeBit > routeBit)
+			break;
+
+		// The local host route of an address whose mask has all bits set
+		// (::1/128, an IPv4 address with a /32 netmask) matches exactly what
+		// the address's network route does. find_route() takes the first
+		// match, and that has to be the local one: the network route sends
+		// the packet out of the device, and a loopback device has no receive
+		// handler for it, so it was dropped (ping6 ::1 got no answer, TCP
+		// over ::1 did not connect).
+		if (beforeBit == routeBit && (route->flags & RTF_LOCAL) != 0
+			&& (before->flags & RTF_LOCAL) == 0)
 			break;
 
 		if ((route->flags & RTF_DEFAULT) != 0
