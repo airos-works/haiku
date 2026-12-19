@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+#
+# Sound Open Firmware (SOF) for the audio DSP of Intel Bay Trail, which the
+# intel_lpe driver loads. Bay Trail was last supported in the SOF branch
+# stable-v2.4; sof-bin publishes Bay Trail images up to SOF 2.2, and
+# linux-firmware has none. This packages SOF 2.2 from sof-bin, pinned by
+# commit (the SHA-256 sums beside the files, for checking by hand: this tree's
+# DownloadFile does not take one). SOF 2.4 is better (it resets a pipeline
+# after an xrun and fixes the buffer cache handling) and speaks the same IPC3
+# messages: build/scripts/build_sof_baytrail_firmware builds it from source,
+# for when air/OS has a place to serve it from.
+local sofFirmwarePackage = intel_sof_baytrail_firmware.hpkg ;
+HaikuPackage $(sofFirmwarePackage) ;
+
+local sofBin = https://raw.githubusercontent.com/thesofproject/sof-bin ;
+local sofBinCommit = 22ead1c7a400e80695d2cbddacb3874c73714acf ;
+
+# SOF 2.2
+local sofFirmware = [ DownloadFile sof-byt.ri
+	: $(sofBin)/$(sofBinCommit)/v2.2.x/sof-v2.2/sof-byt.ri ] ;
+	# SHA-256 48b632b245ddb52f121b78b3fea4fcd232bb6185f869e7d17deb91aee71bcb12
+local licenseFile = [ DownloadFile LICENCE.Intel
+	: $(sofBin)/$(sofBinCommit)/LICENCE.Intel ] ;
+	# SHA-256 80169325f69cf8288ff225b590ca4bf2e8e2a15759076616fae0bfe2610427c9
+
+AddFilesToPackage data firmware intel sof : $(sofFirmware) ;
+AddFilesToPackage data licenses : $(licenseFile) : "Sound Open Firmware" ;
+
+BuildHaikuPackage $(sofFirmwarePackage) : intel_sof_baytrail_firmware ;

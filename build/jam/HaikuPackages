@@ -6,9 +6,11 @@ local packages = [ FFilterByBuildFeatures
 	HaikuExtras
 	HaikuLoader
 	HaikuSource
+	IntelSofBaytrailFirmware
 	MakefileEngine
 	NetFS
 	NVM
+	RealtekRtw88WifiFirmwares
 	SMBFS
 	UserlandFS
 	]

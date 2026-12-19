@@ -14,7 +14,7 @@ SYSTEM_BIN += [ FFilterByBuildFeatures
 	CortexAddOnHost
 	dpms
 	FirstBootPrompt
-	<bin>i2c@x86,x86_64,arm64
+	<bin>i2c@x86,x86_64,arm64,riscv64
 	audio_output@riscv64	# StarFive JH7110 audio: jack or HDMI
 	hmulti_tone@riscv64		# and a test tone (both from Beacon-OS)
 	installsound
@@ -341,6 +341,7 @@ SYSTEM_ADD_ONS_DRIVERS_AUDIO +=
 	es1370
 	hda
 	ice1712
+	intel_hdmi_lpe@x86,x86_64
 	usb_audio
 	sis7018
 ;
@@ -416,6 +417,7 @@ SYSTEM_ADD_ONS_DRIVERS_POWER += [ FFilterByBuildFeatures
 		acpi_ac
 		acpi_battery
 		acpi_lid
+		axp288
 	}@ # x86,x86_64
 ] ;
 

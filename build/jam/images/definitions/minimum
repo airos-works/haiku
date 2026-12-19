@@ -414,6 +414,7 @@ SYSTEM_ADD_ONS_DRIVERS_SENSOR = [ FFilterByBuildFeatures
 	acpi_als@x86,x86_64
 	bosch_accel@x86,x86_64
 	intel_ish@x86,x86_64
+	kionix_accel@x86,x86_64
 ] ;
 
 
@@ -422,7 +423,7 @@ SYSTEM_ADD_ONS_BUS_MANAGERS = [ FFilterByBuildFeatures
 	agp_gart@x86,x86_64
 	ata
 	hyperv@x86,x86_64,arm64
-	i2c@x86,x86_64,arm64
+	i2c@x86,x86_64,arm64,riscv64
 	isa@x86,x86_64
 	mmc
 	scsi
