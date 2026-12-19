@@ -179,6 +179,7 @@ ACPI_MODULE_NAME("Haiku ACPI Module")
 extern pci_module_info *gPCIManager;
 extern dpc_module_info *gDPC;
 extern void *gDPCHandle;
+extern void *gNotifyDPCHandle;
 #endif
 
 extern FILE *AcpiGbl_DebugFile;
@@ -837,28 +838,37 @@ AcpiOsExecute(ACPI_EXECUTE_TYPE type, ACPI_OSD_EXEC_CALLBACK  function,
 		void *context)
 {
 	DEBUG_FUNCTION();
-/* TODO: Prioritize urgent?
-	switch (type) {
-		case OSL_GLOBAL_LOCK_HANDLER:
-		case OSL_NOTIFY_HANDLER:
-		case OSL_GPE_HANDLER:
-		case OSL_DEBUGGER_THREAD:
-		case OSL_EC_POLL_HANDLER:
-		case OSL_EC_BURST_HANDLER:
-			break;
-	}
-*/
 
-	status_t status = gDPC->queue_dpc(gDPCHandle, function, context);
+	// Notify handlers run on their own queue: they are mostly queued by
+	// methods that themselves run on acpi_task (GPE methods and EC _Qxx
+	// methods), which would otherwise hold back their own notifications.
+	// ACPICA also queues the re-enabling of a GPE as OSL_NOTIFY_HANDLER,
+	// so that it runs after the notifications of the GPE method.
+	void* queue = type == OSL_NOTIFY_HANDLER ? gNotifyDPCHandle : gDPCHandle;
+
+	// Report a full queue once until a request gets through it again, as
+	// this may be called for every event of a busy GPE, in interrupt context.
+	static int32 sQueueFull[2] = { 0, 0 };
+	int32* queueFull = &sQueueFull[queue == gNotifyDPCHandle ? 1 : 0];
+
+	status_t status = gDPC->queue_dpc(queue, function, context);
 	if (status != B_OK) {
 		DEBUG_FUNCTION_F("Serious failure in AcpiOsExecute! function: %p, "
 			"status: %" B_PRId32, function, status);
-		if (status == B_NO_MEMORY)
+		if (status == B_NO_MEMORY) {
+			if (atomic_get_and_set(queueFull, 1) == 0) {
+				dprintf("acpi: %s queue full, dropping deferred calls\n",
+					queue == gNotifyDPCHandle ? "notify" : "task");
+			}
 			return AE_NO_MEMORY;
+		}
 		if (status == B_BAD_VALUE)
 			return AE_BAD_PARAMETER;
 		return AE_ERROR;
 	}
+
+	if (atomic_get(queueFull) != 0)
+		atomic_set(queueFull, 0);
 	return AE_OK;
 }
 

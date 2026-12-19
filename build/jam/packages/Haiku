@@ -47,6 +47,7 @@ AddFilesToPackage add-ons kernel busses i2c :
 	# Apple Silicon Macs' I2C controllers. Not yet run on hardware: attaches
 	# only with "enable true" in its settings file (docs/apple-silicon/LAB.md)
 	apple_i2c@arm64
+	i801_smbus@x86,x86_64
 	pch_i2c@x86,x86_64,riscv64
 	;
 AddFilesToPackage add-ons kernel busses mmc :
@@ -215,6 +216,7 @@ AddNewDriversToPackage input :
 	i2c_elan@x86,x86_64,arm64
 	i2c_goodix@x86,x86_64
 	i2c_hid@x86,x86_64
+	rmi4_smbus@x86,x86_64
 	soc_buttons@x86,x86_64
 	virtio_input
 	;
@@ -346,6 +348,10 @@ AddDriversToPackage input :
 	ps2_hid
 	usb_hid
 	wacom
+	;
+AddDriversToPackage power :
+	intel_cpu_thermal@x86,x86_64
+	intel_energy@x86,x86_64
 	;
 AddDriversToPackage misc :
 	<driver>poke

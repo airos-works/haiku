@@ -83,6 +83,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	ping
 	pmcstat@arm64
 	pkgman
+	power
 	prio
 	profile
 	ps
