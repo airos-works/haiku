@@ -102,15 +102,24 @@
 
 static const struct pci_matchid mwx_devices[] = {
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7920 },
-	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7921 },
-#ifndef __HAIKU__
+#if !defined(__HAIKU__) || defined(MWX_CLAIM_MT7921_MT7922)
 	/*
-	 * RenkuOS claims only the IDs that have attached on real hardware.
-	 * Move an ID above this block once it has.
+	 * air/OS: mt7922wifi drives the MT7921, MT7922 and RZ616 by default.
+	 * Both drivers reserve the PCI device they probe, so whichever loads
+	 * first would take the card; claim these only in a build made to
+	 * compare the two (MEDIATEKWIFI_CLAIM_MT7922 = 1 ; in UserBuildConfig,
+	 * and leave mt7922wifi out of that image). RenkuOS has tested mwx on
+	 * all three.
 	 */
-	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7921K },
+	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7921 },
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7922 },
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_RZ616 },
+#endif
+#ifndef __HAIKU__
+	/*
+	 * Claimed only once they have attached on real hardware.
+	 */
+	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7921K },
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_MT7925 },
 	{ PCI_VENDOR_MEDIATEK, PCI_PRODUCT_MEDIATEK_RZ717 },
 #endif

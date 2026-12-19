@@ -11,6 +11,13 @@ SubDirCcFlags [ FDefines _KERNEL=1 _XOPEN_SOURCE ]
 
 UseHeaders [ FDirName $(SUBDIR) ] : true ;
 
+# air/OS: the MT7921, MT7922 and RZ616 belong to mt7922wifi. Set
+# MEDIATEKWIFI_CLAIM_MT7922 = 1 ; in UserBuildConfig to let this driver
+# claim them instead (see mwx_devices in dev/pci/if_mwx.c).
+if $(MEDIATEKWIFI_CLAIM_MT7922) = 1 {
+	SubDirCcFlags [ FDefines MWX_CLAIM_MT7921_MT7922 ] ;
+}
+
 SEARCH_SOURCE += [ FDirName $(SUBDIR) dev pci ] ;
 
 KernelAddon mediatekwifi :
