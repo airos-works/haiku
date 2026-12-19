@@ -21,12 +21,7 @@ class SLAACClient;
 
 static const uint32 kMsgLeftNetwork = 'lfnw';
 	// to the looper of a wireless device that was told to leave its network:
-	// it is not restarted for having lost its link, nor joined to a saved
-	// network again until it is told to join one
-static const uint32 kMsgUserJoiningNetwork = 'ujnw';
-	// from the net_server: the user asked to join a network on this device
-static const uint32 kMsgInterfaceConfigured = 'ifcf';
-	// from the net_server: the interface was auto-configured (got a lease)
+	// it is not restarted for having lost its link
 
 class AutoconfigLooper : public BLooper {
 public:
@@ -63,14 +58,6 @@ private:
 			DHCPv6Client*		fDHCPv6Client;
 			int32				fLastMediaStatus;
 			bool				fJoiningNetwork;
-			bigtime_t			fJoinStarted;
-			bigtime_t			fJoinTimeout;
-				// how long an auto-join attempt may take before the next
-				// scan starts another one
-			bool				fConfigured;
-				// the link got an address (passed the WPA handshake)
-			bool				fLeftNetwork;
-				// told to leave its network: no auto-join
 			bigtime_t			fLinkChanged;
 				// when the link last came or went
 			bool				fHadLink;
