@@ -342,40 +342,64 @@ usb_raw_free(void *cookie)
 }
 
 
+/*!	The state of one interrupt, bulk or isochronous transfer: each has its
+	own, so that several transfers of one device can be in flight at once (a
+	thread waiting on an interrupt endpoint does not hold up the bulk
+	endpoints of the same device). Allocated, as it is leaked together with
+	the transfer's buffers when a transfer never comes back.
+*/
+typedef struct {
+	sem_id				notify;
+	int32				status;
+	size_t				actual_length;
+} raw_transfer;
+
+
+static int32
+raw_status_for(status_t status)
+{
+	switch (status) {
+		case B_OK:
+			return B_USB_RAW_STATUS_SUCCESS;
+		case B_TIMED_OUT:
+			return B_USB_RAW_STATUS_TIMEOUT;
+		case B_CANCELED:
+			return B_USB_RAW_STATUS_ABORTED;
+		case B_DEV_CRC_ERROR:
+			return B_USB_RAW_STATUS_CRC_ERROR;
+		case B_DEV_STALLED:
+			return B_USB_RAW_STATUS_STALLED;
+		default:
+			return B_USB_RAW_STATUS_FAILED;
+	}
+}
+
+
 static void
 usb_raw_callback(void *cookie, status_t status, void *data, size_t actualLength)
 {
 	TRACE((DRIVER_NAME": callback()\n"));
 	raw_device *device = (raw_device *)cookie;
-
-	switch (status) {
-		case B_OK:
-			device->status = B_USB_RAW_STATUS_SUCCESS;
-			break;
-		case B_TIMED_OUT:
-			device->status = B_USB_RAW_STATUS_TIMEOUT;
-			break;
-		case B_CANCELED:
-			device->status = B_USB_RAW_STATUS_ABORTED;
-			break;
-		case B_DEV_CRC_ERROR:
-			device->status = B_USB_RAW_STATUS_CRC_ERROR;
-			break;
-		case B_DEV_STALLED:
-			device->status = B_USB_RAW_STATUS_STALLED;
-			break;
-		default:
-			device->status = B_USB_RAW_STATUS_FAILED;
-			break;
-	}
-
+	device->status = raw_status_for(status);
 	device->actual_length = actualLength;
 	release_sem(device->notify);
 }
 
 
-/*!	Waits for the callback of the transfer the caller has just queued, with
-	the device lock held. \a pipe is 0 for a request on the default pipe.
+static void
+usb_raw_transfer_callback(void *cookie, status_t status, void *data,
+	size_t actualLength)
+{
+	raw_transfer *transfer = (raw_transfer *)cookie;
+	transfer->status = raw_status_for(status);
+	transfer->actual_length = actualLength;
+	release_sem(transfer->notify);
+}
+
+
+/*!	Waits for the callback of the transfer the caller has just queued, which
+	releases \a notify. \a pipe is 0 for a request on the default pipe (the
+	caller holds the device lock then).
 
 	A thread that is killed cancels its transfer and then waits on: the
 	transfer's buffers are in use until the callback has been called. The
@@ -392,13 +416,13 @@ usb_raw_callback(void *cookie, status_t status, void *data, size_t actualLength)
 	if it finished while it was being cancelled.
 */
 static bool
-usb_raw_wait_for_transfer(raw_device *device, usb_pipe pipe,
+usb_raw_wait_for_transfer(raw_device *device, sem_id notify, usb_pipe pipe,
 	bigtime_t timeout = B_INFINITE_TIMEOUT, bool *_timedOut = NULL)
 {
 	uint32 flags = B_KILL_CAN_INTERRUPT;
 	if (timeout != B_INFINITE_TIMEOUT)
 		flags |= B_RELATIVE_TIMEOUT;
-	status_t status = acquire_sem_etc(device->notify, 1, flags, timeout);
+	status_t status = acquire_sem_etc(notify, 1, flags, timeout);
 	if (status == B_OK)
 		return true;
 	if (_timedOut != NULL && (status == B_TIMED_OUT || status == B_WOULD_BLOCK))
@@ -411,10 +435,8 @@ usb_raw_wait_for_transfer(raw_device *device, usb_pipe pipe,
 		else
 			gUSBModule->cancel_queued_requests(device->device);
 
-		if (acquire_sem_etc(device->notify, 1, B_RELATIVE_TIMEOUT, 50000)
-				== B_OK) {
+		if (acquire_sem_etc(notify, 1, B_RELATIVE_TIMEOUT, 50000) == B_OK)
 			return true;
-		}
 	} while (system_time() - start < TRANSFER_ABANDON_TIMEOUT);
 
 	dprintf(DRIVER_NAME ": a cancelled transfer of %s did not come back, "
@@ -1298,7 +1320,7 @@ usb_raw_do_command(raw_device *device, uint32 op, void *buffer, size_t length)
 				break;
 			}
 
-			if (!usb_raw_wait_for_transfer(device, 0)) {
+			if (!usb_raw_wait_for_transfer(device, device->notify, 0)) {
 				dataDeleter.Detach();
 				return B_DEV_NOT_READY;
 			}
@@ -1415,46 +1437,72 @@ usb_raw_do_command(raw_device *device, uint32 op, void *buffer, size_t length)
 				}
 			}
 
+			// Every transfer has its own state, and the device lock is only
+			// held while queueing: several transfers of one device can be in
+			// flight (two threads reading an interrupt and a bulk endpoint of
+			// one device no longer wait for each other).
+			raw_transfer *transfer
+				= (raw_transfer *)malloc(sizeof(raw_transfer));
+			if (transfer == NULL) {
+				command.transfer.status = B_USB_RAW_STATUS_NO_MEMORY;
+				command.transfer.length = 0;
+				break;
+			}
+			MemoryDeleter transferDeleter(transfer);
+			transfer->notify = create_sem(0, "usb_raw transfer notify");
+			if (transfer->notify < B_OK) {
+				command.transfer.status = B_USB_RAW_STATUS_NO_MEMORY;
+				command.transfer.length = 0;
+				break;
+			}
+
 			MutexLocker deviceLocker(device->lock);
-			if (atomic_get(&device->removed) != 0)
+			if (atomic_get(&device->removed) != 0) {
+				delete_sem(transfer->notify);
 				return B_DEV_NOT_READY;
+			}
 
 			if (op == B_USB_RAW_COMMAND_INTERRUPT_TRANSFER) {
 				status = gUSBModule->queue_interrupt(endpointInfo->handle,
 					transferData, command.transfer.length,
-					usb_raw_callback, device);
+					usb_raw_transfer_callback, transfer);
 			} else if (op == B_USB_RAW_COMMAND_BULK_TRANSFER) {
 				status = gUSBModule->queue_bulk(endpointInfo->handle,
 					transferData, command.transfer.length,
-					usb_raw_callback, device);
+					usb_raw_transfer_callback, transfer);
 			} else {
 				status = gUSBModule->queue_isochronous(endpointInfo->handle,
 					command.isochronous.data, command.isochronous.length,
 					packetDescriptors, command.isochronous.packet_count, NULL,
-					0, usb_raw_callback, device);
+					0, usb_raw_transfer_callback, transfer);
 			}
+			deviceLocker.Unlock();
 
 			if (status < B_OK) {
+				delete_sem(transfer->notify);
 				command.transfer.status = B_USB_RAW_STATUS_FAILED;
 				command.transfer.length = 0;
 				status = B_OK;
 				break;
 			}
 
+			// A cancel of the endpoint ends the transfers of other threads
+			// on it too; they report B_USB_RAW_STATUS_ABORTED.
 			bool timedOut = false;
-			if (!usb_raw_wait_for_transfer(device, endpointInfo->handle,
-					timeout, &timedOut)) {
+			if (!usb_raw_wait_for_transfer(device, transfer->notify,
+					endpointInfo->handle, timeout, &timedOut)) {
+				transferDeleter.Detach();
 				descriptorsDeleter.Detach();
 				dataDeleter.Detach();
 				return B_DEV_NOT_READY;
 			}
+			delete_sem(transfer->notify);
 
 			status = B_OK;
-			command.transfer.status = device->status;
-			command.transfer.length = device->actual_length;
-			if (timedOut && device->status == B_USB_RAW_STATUS_ABORTED)
+			command.transfer.status = transfer->status;
+			command.transfer.length = transfer->actual_length;
+			if (timedOut && transfer->status == B_USB_RAW_STATUS_ABORTED)
 				command.transfer.status = B_USB_RAW_STATUS_TIMEOUT;
-			deviceLocker.Unlock();
 
 			if (command.transfer.status == B_OK)
 				status = B_OK;
