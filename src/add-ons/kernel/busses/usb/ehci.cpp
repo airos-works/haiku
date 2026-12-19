@@ -1297,9 +1297,14 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 	packetSize /= isochronousData->packet_count;
 	uint16 currentFrame;
 
-	if (packetSize > pipe->MaxPacketSize()) {
-		TRACE_ERROR(
-			"isochronous packetSize is bigger than pipe MaxPacketSize\n");
+	// A high bandwidth endpoint moves up to three packets in a microframe:
+	// that is what one of its iTD transactions may carry.
+	const size_t maxTransactionSize
+		= pipe->MaxPacketSize() * (pipe->MaxBurst() + 1);
+	if (packetSize > maxTransactionSize) {
+		TRACE_ERROR("isochronous packetSize %" B_PRIuSIZE " is bigger than "
+			"the %" B_PRIuSIZE " bytes the pipe moves in a microframe\n",
+			packetSize, maxTransactionSize);
 		return B_BAD_VALUE;
 	}
 
