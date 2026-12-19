@@ -574,11 +574,10 @@ omalloc_init(void)
 	/*
 	 * Default options
 	 */
-#ifdef __HAIKU__
-	/* 8 pools left many-threaded apps (WebKit's JIT) contending on them. */
-	mopts.malloc_mutexes = 16;
-#else
+	/* On Haiku, MALLOC_OPTIONS="+" doubles the pools for a process with many
+	 * threads, such as WebKit's WebProcess (JIT threads). */
 	mopts.malloc_mutexes = 8;
+#ifndef __HAIKU__
 	mopts.def_malloc_junk = 1;
 #endif
 	mopts.def_maxcache = MALLOC_DEFAULT_CACHE;
