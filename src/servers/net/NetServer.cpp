@@ -114,6 +114,8 @@ private:
 			status_t			_JoinNetwork(const BMessage& message,
 									const BNetworkAddress* address = NULL,
 									const char* name = NULL);
+			void				_RememberNetwork(const BMessage& message);
+			void				_InterfaceConfigured(const char* device);
 			status_t			_LeaveNetwork(const BMessage& message);
 
 			status_t			_ConvertNetworkToSettings(BMessage& message);
@@ -126,6 +128,8 @@ private:
 				// the resolver settings of each device's lease
 			bool				fResolverConfigured;
 			BMessenger			fServices;
+			std::map<std::string, BMessage> fPendingJoins;
+				// the join requests of the user, remembered once they work
 };
 
 
@@ -217,6 +221,8 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgConfigureInterface:
 		{
 			status_t status = _ConfigureInterface(*message);
+			if (status == B_OK && message->GetBool("auto_configured", false))
+				_InterfaceConfigured(message->GetString("device", ""));
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -243,6 +249,17 @@ NetServer::MessageReceived(BMessage* message)
 		case kMsgJoinNetwork:
 		{
 			status_t status = _JoinNetwork(*message);
+			if (status == B_OK) {
+				const char* device = message->GetString("device", "");
+
+				// remembered once the interface got an address
+				fPendingJoins[device] = *message;
+
+				// no auto-join in the meantime
+				AutoconfigLooper* looper = _LooperForDevice(device);
+				if (looper != NULL)
+					looper->PostMessage(kMsgUserJoiningNetwork);
+			}
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -1287,6 +1304,10 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 
 	BNetworkDevice device(name);
 
+	// A join of the user that has not worked by now is not to be remembered
+	// when this one works.
+	fPendingJoins.erase(name);
+
 	// Choose among configured networks
 
 	uint32 cookie = 0;
@@ -1303,6 +1324,23 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 			status = device.GetNetwork(link, network);
 		} else if (networkMessage.FindString("name", &networkName) == B_OK)
 			status = device.GetNetwork(networkName, network);
+
+		if (status == B_OK
+			&& network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE
+			&& !networkMessage.HasUInt32("authentication_mode")
+			&& !networkMessage.HasString("password")) {
+			// A name-only entry (see _RememberNetwork()) of a network that
+			// is protected now. Whoever saves a protected network (the
+			// wpa_supplicant, the WiFi preferences) saves it with its
+			// authentication mode (BNetworkSettings keeps the "authentication"
+			// string of the file as "authentication_mode"), so the supplicant
+			// could only ask the user for a password. Its dialog keeps it from
+			// handling any event while it is open, which stalls a join in
+			// progress, and every auto-join retry would open another.
+			printf("auto join network \"%s\": skipped, no password\n",
+				network.name);
+			continue;
+		}
 
 		if (status == B_OK) {
 			status = _JoinNetwork(message, mac != NULL ? &link : NULL,
@@ -1463,6 +1501,76 @@ NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 }
 
 
+/*!	Adds a name-only persistent network entry for a network the user joined
+	that worked, so it is auto-joined later. Only for open networks (and
+	those the scan does not know): a protected one is saved with its
+	authentication mode by the wpa_supplicant or the WiFi preferences when
+	the user asks for it, and its password is kept there. A request that
+	says whether to remember the network ("remember", the WiFi preferences)
+	was taken care of by its sender.
+*/
+void
+NetServer::_RememberNetwork(const BMessage& message)
+{
+	if (message.HasBool("remember"))
+		return;
+
+	const char* name = message.GetString("name", NULL);
+
+	BNetworkDevice device(message.GetString("device", ""));
+	wireless_network network;
+	BNetworkAddress address;
+	bool found = false;
+	if (name == NULL && message.FindFlat("address", &address) == B_OK
+		&& device.GetNetwork(address, network) == B_OK) {
+		name = network.name;
+		found = true;
+	}
+	if (name == NULL || name[0] == '\0')
+		return;
+
+	if (!found && device.GetNetwork(name, network) == B_OK)
+		found = true;
+	if (found && network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE)
+		return;
+
+	uint32 cookie = 0;
+	BMessage existing;
+	while (fSettings.GetNextNetwork(cookie, existing) == B_OK) {
+		if (strcmp(existing.GetString("name", ""), name) == 0)
+			return;
+	}
+
+	BMessage persistent;
+	status_t status = persistent.AddString("name", name);
+	if (status == B_OK)
+		status = fSettings.AddNetwork(persistent);
+	if (status != B_OK) {
+		fprintf(stderr, "%s: could not remember network \"%s\": %s\n",
+			Name(), name, strerror(status));
+	}
+}
+
+
+/*!	The auto-configuration client configured \a device: whatever network it
+	is on works.
+*/
+void
+NetServer::_InterfaceConfigured(const char* device)
+{
+	std::map<std::string, BMessage>::iterator pending
+		= fPendingJoins.find(device);
+	if (pending != fPendingJoins.end()) {
+		_RememberNetwork(pending->second);
+		fPendingJoins.erase(pending);
+	}
+
+	AutoconfigLooper* looper = _LooperForDevice(device);
+	if (looper != NULL)
+		looper->PostMessage(kMsgInterfaceConfigured);
+}
+
+
 status_t
 NetServer::_LeaveNetwork(const BMessage& message)
 {
@@ -1471,6 +1579,7 @@ NetServer::_LeaveNetwork(const BMessage& message)
 		return B_BAD_VALUE;
 
 	// Left on purpose: the link is not to come back by itself.
+	fPendingJoins.erase(deviceName);
 	AutoconfigLooper* looper = _LooperForDevice(deviceName);
 	if (looper != NULL)
 		looper->PostMessage(kMsgLeftNetwork);
