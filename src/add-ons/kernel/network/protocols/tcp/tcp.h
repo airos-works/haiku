@@ -186,6 +186,7 @@ operator==(tcp_sequence a, tcp_sequence b)
 // Python's http.server does) held the body back 100 ms for this ACK: two small
 // scripts of a page each came 100 ms late, and its first paint with them.
 #define TCP_DELAYED_ACKNOWLEDGE_TIMEOUT	40000		// 40 msecs
+#define TCP_LOCAL_DELAYED_ACKNOWLEDGE_TIMEOUT	500	// 500 usecs, local routes
 #define TCP_DEFAULT_MAX_SEGMENT_SIZE	536
 #define TCP_MAX_WINDOW					65535
 #define TCP_MAX_SEGMENT_LIFETIME		60000000	// 60 secs
