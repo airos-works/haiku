@@ -335,7 +335,18 @@ receive_csw_interrupt(disk_device* device, interrupt_status_wrapper* status)
 	gUSBModule->queue_interrupt(device->interrupt,
 		device->interruptBuffer, 2, usb_disk_callback_interrupt, device);
 
-	acquire_sem(device->interruptLock);
+	// Don't wait forever for a device that never answers.
+	status_t result = acquire_sem_etc(device->interruptLock, 1,
+		B_RELATIVE_TIMEOUT, device->command_timeout);
+	if (result != B_OK) {
+		TRACE_ALWAYS("waiting for the status interrupt failed: %s\n",
+			strerror(result));
+		// Cancel the transfer and collect the release that the callback
+		// does on cancel, so the semaphore count stays in sync.
+		gUSBModule->cancel_queued_transfers(device->interrupt);
+		acquire_sem_etc(device->interruptLock, 1, B_RELATIVE_TIMEOUT, 0);
+		return result;
+	}
 
 	status->status = device->interruptBuffer[0];
 	status->misc = device->interruptBuffer[1];
