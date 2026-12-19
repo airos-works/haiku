@@ -561,6 +561,37 @@ Device::_MultiGetDescription(multi_description* multiDescription)
 		fStreams[i]->GetFormatsAndRates(&Description);
 	}
 
+	// Streams that cannot run at different rates get one "Input & Output"
+	// rate in the media node (B_SR_SAME_AS_INPUT, as ice1712 does): with two,
+	// the last one set would win. That is streams on one USB Audio 2.0 clock,
+	// and those that can only run at one rate, the same in both directions
+	// (a USB Audio 1.0 device has no clock descriptors to tell).
+	uint8 inputClock = 0;
+	uint8 outputClock = 0;
+	for (int i = 0; i < fStreams.Count(); i++) {
+		if (!fStreams[i]->IsUAC2())
+			continue;
+		if (fStreams[i]->IsInput())
+			inputClock = fStreams[i]->_ClockID();
+		else
+			outputClock = fStreams[i]->_ClockID();
+	}
+	if (inputClock != 0 && inputClock == outputClock) {
+		uint32 common = Description.input_rates & Description.output_rates;
+		if (common != 0) {
+			Description.input_rates = common;
+			Description.output_rates = common | B_SR_SAME_AS_INPUT;
+		} else {
+			TRACE(ERR, "Input and output on clock %d have no rate in common "
+				"(%#" B_PRIx32 ", %#" B_PRIx32 ")\n", inputClock,
+				Description.input_rates, Description.output_rates);
+		}
+	} else if (Description.input_rates != 0
+		&& Description.input_rates == Description.output_rates
+		&& (Description.input_rates & (Description.input_rates - 1)) == 0) {
+		Description.output_rates |= B_SR_SAME_AS_INPUT;
+	}
+
 	fAudioControl.GetBusChannelsDescription(Channels, &Description);
 
 	// Description.request_channel_count = channels + bus_channels;
