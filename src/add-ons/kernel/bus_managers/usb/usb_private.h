@@ -683,6 +683,9 @@ virtual	status_t						GetDescriptor(uint8 descriptorType,
 		status_t						ResetPort(uint8 index);
 		status_t						_ResetPortOnce(uint8 index);
 		status_t						DisablePort(uint8 index);
+		void							RequestReenumerate(uint8 index);
+		void							RequestHubReset(Hub* child);
+		void							HubAnswering(Hub* child);
 
 		void							Explore(change_item **changeList);
 static	void							InterruptCallback(void *cookie,
@@ -705,6 +708,7 @@ private:
 		void							_DebounceInitialPorts(bool *stable);
 		status_t						_DebouncePort(uint8 index);
 		void							_EnumerationFailed(uint8 index);
+		bool							_PortPowered(int32 index) const;
 		void							_TraceEnumeration(uint8 index,
 											const char* format, ...)
 											__attribute__((format(printf, 3,
@@ -727,8 +731,18 @@ private:
 		bigtime_t						fNextEnumeration[USB_MAX_PORT_COUNT];
 		bigtime_t						fNextWarmReset[USB_MAX_PORT_COUNT];
 		uint8							fWarmResets[USB_MAX_PORT_COUNT];
+		// over-current repowers since the port was last empty and powered
+		uint8							fOverCurrentRepowers[
+											USB_MAX_PORT_COUNT];
 		// the port (1-based) whose device AllocateDevice() is setting up
 		uint8							fEnumeratingPort;
+		// the device on the port is to be set up again (reset_port(), or a
+		// hub that stopped answering)
+		bool							fReenumerate[USB_MAX_PORT_COUNT];
+		// resets of the hub on the port that stopped answering
+		uint8							fHubResets[USB_MAX_PORT_COUNT];
+		// explore rounds in a row in which this hub answered
+		uint8							fAnswerPasses;
 };
 
 

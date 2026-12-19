@@ -129,6 +129,7 @@ public:
 			uint32					GetSamplingRate() { return fSamplingRate; }
 			uint32					GetSamplingRateId(uint32 rate);
 			uint32					GetSamplingRateIds();
+			uint32					HighestSamplingRate();
 			uint32					GetFormatId();
 			status_t				SetFormatId(uint32 newFormatId);
 			uint32					SamplingRateFromId(uint32 id);
@@ -156,6 +157,9 @@ public:
 			bool				IsUAC2() { return fIsUAC2; }
 
 			AudioChannelCluster* ChannelCluster();
+			// Channels per frame in the active alternate's format, 0 if
+			// unknown: what the stream actually carries.
+			uint8				ChannelCount();
 
 			void				GetFormatsAndRates(
 									multi_description* Description);

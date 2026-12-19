@@ -294,7 +294,14 @@ public:
 			enum {
 				kLeftChannel = 0,
 				kRightChannel = 1,
-				kChannels = 18
+				// Spatial locations Haiku has a designation for (the
+				// gDesignations table); also the size of the mixer unit
+				// control matrix.
+				kChannels = 18,
+				// Channels one stream may carry, as in FreeBSD's uaudio(4)
+				// (UAUDIO_CHANNELS_MAX). Channels past kChannels have no
+				// spatial location; GetTerminalChannels() pairs them up.
+				kMaxStreamChannels = 64
 			};
 
 							AudioControlInterface(Device* device);
@@ -314,7 +321,7 @@ public:
 								Vector<multi_channel_info>& Channels,
 								multi_description* Description,
 								Vector<_AudioControl*>& USBTerminals,
-								bool isForInput);
+								bool isForInput, uint32 streamChannels = 0);
 			uint32			GetBusChannelsDescription(
 								Vector<multi_channel_info>& Channels,
 								multi_description* Description);
@@ -337,7 +344,8 @@ protected:
 			uint32			GetTerminalChannels(
 								Vector<multi_channel_info>& Channels,
 								AudioChannelCluster* cluster,
-								channel_kind kind, uint32 connectors = 0);
+								channel_kind kind, uint32 connectors = 0,
+								uint32 channelCount = 0);
 
 			void			_HarvestRecordFeatureUnits(_AudioControl* rootControl,
 								AudioControlsMap& Map, uint32 depth = 0);
@@ -369,6 +377,10 @@ protected:
 								const char* inputName, const char* name,
 								Vector<multi_mix_control>& Controls);
 			bool			_InitGainLimits(multi_mix_control& Control);
+			void			_CheckRawVolume(multi_mix_control& Control,
+								int16 current, int16 min, int16 max,
+								int16 resolution, float& currentGain);
+			float			_VolumeScale(int32 controlID) const;
 			uint8			_GetCurRequest()
 								{ return fADCSpecification < 0x200
 									? (uint8)USB_AUDIO_GET_CUR
@@ -392,6 +404,8 @@ protected:
 			AudioControlsMap	fOutputTerminals;
 			// map to store output terminal and lookup them by control ID
 			AudioControlsMap	fInputTerminals;
+			// volume controls that report plain steps rather than 1/256 dB
+			Vector<int32>	fRawVolumeControls;
 };
 
 

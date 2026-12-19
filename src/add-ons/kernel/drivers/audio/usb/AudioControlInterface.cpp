@@ -1233,7 +1233,7 @@ AudioControlInterface::InitACHeader(size_t interface,
 uint32
 AudioControlInterface::GetChannelsDescription(
 	Vector<multi_channel_info>& Channels, multi_description* Description,
-	Vector<_AudioControl*>& Terminals, bool isForInput)
+	Vector<_AudioControl*>& Terminals, bool isForInput, uint32 streamChannels)
 {
 	uint32 addedChannels = 0;
 
@@ -1245,8 +1245,22 @@ AudioControlInterface::GetChannelsDescription(
 			continue;
 		}
 
+		// The buffers carry as many channels as the stream format says
+		// (Stream::GetBuffers()), so describe that many. The Logitech C920
+		// has a microphone terminal with one channel that streams two: going
+		// by the terminal, the media node took only the left one.
+		uint32 channelCount = cluster->ChannelsCount();
+		if (streamChannels != 0 && streamChannels != channelCount) {
+			TRACE(ERR, "Terminal #%d declares %u channels, its stream carries "
+				"%u; describing %u.\n", Terminals[i]->ID(),
+				(unsigned)channelCount, (unsigned)streamChannels,
+				(unsigned)streamChannels);
+			channelCount = streamChannels;
+		}
+
 		uint32 channels = GetTerminalChannels(Channels, cluster,
-			isForInput ? B_MULTI_INPUT_CHANNEL : B_MULTI_OUTPUT_CHANNEL);
+			isForInput ? B_MULTI_INPUT_CHANNEL : B_MULTI_OUTPUT_CHANNEL, 0,
+			channelCount);
 
 		if (isForInput)
 			Description->input_channel_count += channels;
@@ -1262,9 +1276,13 @@ AudioControlInterface::GetChannelsDescription(
 
 uint32
 AudioControlInterface::GetTerminalChannels(Vector<multi_channel_info>& Channels,
-		AudioChannelCluster* cluster, channel_kind kind, uint32 connectors)
+		AudioChannelCluster* cluster, channel_kind kind, uint32 connectors,
+		uint32 channelCount)
 {
-	if (cluster->ChannelsCount() < 2) { // mono channel
+	if (channelCount == 0)
+		channelCount = cluster->ChannelsCount();
+
+	if (channelCount < 2) { // mono channel
 		multi_channel_info info;
 		info.channel_id	= Channels.Count();
 		info.kind		= kind;
@@ -1288,15 +1306,17 @@ AudioControlInterface::GetTerminalChannels(Vector<multi_channel_info>& Channels,
 	// A cluster may give its channels no spatial locations (a stereo DAC with
 	// a channel config of 0), or fewer than it has: the others take the
 	// first free locations, so every channel of the stream is there.
-	for (size_t i = 0; i < kChannels && named < cluster->ChannelsCount();
-			i++) {
+	for (size_t i = 0; i < kChannels && named < channelCount; i++) {
 		if ((config & (1 << i)) == 0) {
 			config |= 1 << i;
 			named++;
 		}
 	}
 
-	for (size_t i = 0; i < kChannels; i++) {
+	// (and no more of them than the stream carries, should the cluster name
+	// more locations than that)
+	for (size_t i = 0; i < kChannels
+			&& (uint32)Channels.Count() - startCount < channelCount; i++) {
 		uint32 designation = 1 << i;
 		if ((config & designation) == designation) {
 			multi_channel_info info;
@@ -1306,6 +1326,20 @@ AudioControlInterface::GetTerminalChannels(Vector<multi_channel_info>& Channels,
 			info.connectors	= connectors;
 			Channels.PushBack(info);
 		}
+	}
+
+	// Past the last known location, carry on in left/right stereo pairs, as
+	// ice1712 labels all of its outputs: a channel with no designation joins
+	// whatever group precedes it, so they would all end up in one.
+	while ((uint32)Channels.Count() - startCount < channelCount) {
+		uint32 index = Channels.Count() - startCount;
+		multi_channel_info info;
+		info.channel_id	= Channels.Count();
+		info.kind		= kind;
+		info.designations = B_CHANNEL_STEREO_BUS
+			| ((index - kChannels) % 2 == 0 ? B_CHANNEL_LEFT : B_CHANNEL_RIGHT);
+		info.connectors	= connectors;
+		Channels.PushBack(info);
 	}
 
 	return Channels.Count() - startCount;
@@ -1418,6 +1452,71 @@ AudioControlInterface::_HarvestOutputFeatureUnits(_AudioControl* rootControl,
 }
 
 
+/*!	Whether a volume control's range is in plain steps rather than in
+	1/256 dB: no volume control spans less than a decibel.
+*/
+static inline bool
+is_plain_step_range(int16 min, int16 max)
+{
+	return max > min && (int32)max - (int32)min < 256;
+}
+
+
+/*!	A volume in device units, rounded: with a scale of one unit per step, a
+	step that arrives as 31.9999 is 32, not 31.
+*/
+static inline int16
+round_volume(float value)
+{
+	return static_cast<int16>(value < 0 ? value - 0.5f : value + 0.5f);
+}
+
+
+/*!	A volume is given in 1/256 dB (USB Audio 1.0, 5.2.2.4.3.2; the same in
+	2.0), but some devices report plain steps instead: the microphone of an
+	AUKEY PC-LM1E webcam answers GET_MIN 0, GET_MAX 63 and GET_RES 1, which
+	read as 1/256 dB is a range of a quarter of a decibel, and the mixer
+	shows a slider that does nothing. No volume control spans less than a
+	decibel, so a range that small is taken for steps: the control then
+	offers the device's own values, one per step, as Linux does when the
+	range it reads makes no sense in dB.
+*/
+void
+AudioControlInterface::_CheckRawVolume(multi_mix_control& Control,
+	int16 current, int16 min, int16 max, int16 resolution, float& currentGain)
+{
+	if (CS_FROM_CTLID(Control.id) != USB_AUDIO_VOLUME_CONTROL
+		|| !is_plain_step_range(min, max)) {
+		return;
+	}
+
+	Control.gain.min_gain = min;
+	Control.gain.max_gain = max;
+	Control.gain.granularity = resolution > 0 ? resolution : 1;
+	currentGain = current;
+
+	for (int32 i = 0; i < (int32)fRawVolumeControls.Count(); i++) {
+		if (fRawVolumeControls[i] == Control.id)
+			return;
+	}
+	fRawVolumeControls.PushBack(Control.id);
+	TRACE(ERR, "Control %s: range %d to %d is under 1 dB, using it as plain "
+		"steps\n", Control.name, min, max);
+}
+
+
+//!	The value of one unit of a volume control, in the mixer's units.
+float
+AudioControlInterface::_VolumeScale(int32 controlID) const
+{
+	for (int32 i = 0; i < (int32)fRawVolumeControls.Count(); i++) {
+		if (fRawVolumeControls[i] == controlID)
+			return 1.;
+	}
+	return 256.;
+}
+
+
 bool
 AudioControlInterface::_InitGainLimits(multi_mix_control& Control)
 {
@@ -1454,6 +1553,7 @@ AudioControlInterface::_InitGainLimits(multi_mix_control& Control)
 			return false;
 		}
 		current = static_cast<float>(data) / 256.;
+		int16 rawCurrent = data;
 
 		struct {
 			uint16	count;
@@ -1471,6 +1571,8 @@ AudioControlInterface::_InitGainLimits(multi_mix_control& Control)
 			Control.gain.max_gain = static_cast<float>(range.max) / 256.;
 			Control.gain.granularity
 				= static_cast<float>(range.resolution) / 256.;
+			_CheckRawVolume(Control, rawCurrent, range.min, range.max,
+				range.resolution, current);
 		}
 
 		TRACE(ERR, "Control %s: %f dB, from %f to %f dB, step %f dB.\n",
@@ -1479,6 +1581,7 @@ AudioControlInterface::_InitGainLimits(multi_mix_control& Control)
 		return true;
 	}
 
+	bool answered[B_COUNT_OF(gainInfos)] = {};
 	size_t actualLength = 0;
 	for (size_t i = 0; i < B_COUNT_OF(gainInfos); i++) {
 		status_t status = gUSBModule->send_request(fDevice->USBDevice(),
@@ -1496,8 +1599,14 @@ AudioControlInterface::_InitGainLimits(multi_mix_control& Control)
 
 		if (i == 0)
 			canControl = true;
+		answered[i] = true;
 
 		gainInfos[i].value = static_cast<float>(gainInfos[i].data) / 256.;
+	}
+
+	if (answered[0] && answered[1] && answered[2]) {
+		_CheckRawVolume(Control, gainInfos[0].data, gainInfos[1].data,
+			gainInfos[2].data, answered[3] ? gainInfos[3].data : 1, current);
 	}
 
 	TRACE(ERR, "Control %s: %f dB, from %f to %f dB, step %f dB.\n",
@@ -2111,9 +2220,22 @@ AudioControlInterface::ListMixControls(multi_mix_control_info* Info)
 }
 
 
+/*!	Whether a failed control request means the device is going away: the
+	media node keeps polling its controls, and between the unplug and
+	Device::Removed() its requests come back cancelled.
+*/
+static bool
+device_is_leaving(status_t status)
+{
+	return status == B_CANCELED || status == B_DEV_NOT_READY;
+}
+
+
 status_t
 AudioControlInterface::GetMix(multi_mix_value_info* Info)
 {
+	status_t result = B_OK;
+
 	for (int32 i = 0; i < Info->item_count; i++) {
 		uint16 length = 0;
 		int16 data = 0;
@@ -2160,6 +2282,16 @@ AudioControlInterface::GetMix(multi_mix_value_info* Info)
 			REQ_VALUE(Info->values[i].id), REQ_INDEX(Info->values[i].id),
 			length, &data, &actualLength);
 
+		if (status == B_DEV_CRC_ERROR) {
+			// A transaction error, which also happens on a live device: this
+			// value stays unread, so say so instead of B_OK.
+			result = B_DEV_NOT_READY;
+			continue;
+		}
+		if (device_is_leaving(status)) {
+			// the values left in Info would be stale
+			return B_DEV_NOT_READY;
+		}
 		if (status != B_OK || actualLength != length) {
 			TRACE(ERR, "Request (%04x:%04x) failed:%#08x; received %d of %d\n",
 				REQ_VALUE(Info->values[i].id), REQ_INDEX(Info->values[i].id),
@@ -2171,7 +2303,8 @@ AudioControlInterface::GetMix(multi_mix_value_info* Info)
 			case USB_AUDIO_AC_FEATURE_UNIT:
 				switch(CS_FROM_CTLID(Info->values[i].id)) {
 					case USB_AUDIO_VOLUME_CONTROL:
-						Info->values[i].gain = static_cast<float>(data) / 256.;
+						Info->values[i].gain = static_cast<float>(data)
+							/ _VolumeScale(Info->values[i].id);
 						TRACE(MIX, "Gain control %d; channel: %d; is %f dB.\n",
 							ID_FROM_CTLID(Info->values[i].id),
 							CN_FROM_CTLID(Info->values[i].id),
@@ -2212,13 +2345,15 @@ AudioControlInterface::GetMix(multi_mix_value_info* Info)
 		}
 	}
 
-	return B_OK;
+	return result;
 }
 
 
 status_t
 AudioControlInterface::SetMix(multi_mix_value_info* Info)
 {
+	status_t result = B_OK;
+
 	for (int32 i = 0; i < Info->item_count; i++) {
 		uint16 length = 0;
 		int16 data = 0;
@@ -2234,7 +2369,8 @@ AudioControlInterface::SetMix(multi_mix_value_info* Info)
 			case USB_AUDIO_AC_FEATURE_UNIT:
 				switch(CS_FROM_CTLID(Info->values[i].id)) {
 					case USB_AUDIO_VOLUME_CONTROL:
-						data = static_cast<int16>(Info->values[i].gain * 256.);
+						data = round_volume(Info->values[i].gain
+							* _VolumeScale(Info->values[i].id));
 						length = 2;
 						TRACE(MIX, "Gain control %d; channel: %d; "
 							"about to set to %f dB.\n",
@@ -2296,6 +2432,14 @@ AudioControlInterface::SetMix(multi_mix_value_info* Info)
 			REQ_VALUE(Info->values[i].id), REQ_INDEX(Info->values[i].id),
 			length, &data, &actualLength);
 
+		if (status == B_DEV_CRC_ERROR) {
+			// also happens on a live device: set the other items, and say
+			// that this one was not
+			result = B_DEV_NOT_READY;
+			continue;
+		}
+		if (device_is_leaving(status))
+			return B_DEV_NOT_READY;
 		if (status != B_OK || actualLength != length) {
 			TRACE(ERR, "Request (%04x:%04x) failed:%#08x; send %d of %d\n",
 				REQ_VALUE(Info->values[i].id), REQ_INDEX(Info->values[i].id),
@@ -2306,7 +2450,7 @@ AudioControlInterface::SetMix(multi_mix_value_info* Info)
 		TRACE(MIX, "Value set OK\n");
 	}
 
-	return B_OK;
+	return result;
 }
 
 

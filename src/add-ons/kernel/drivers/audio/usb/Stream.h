@@ -26,6 +26,13 @@ public:
 			status_t		Start();
 			status_t		Stop();
 			bool			IsRunning() { return fIsRunning; }
+
+			// a stream whose transfers keep failing, or that cannot start,
+			// is parked and started again later
+			bool			IsParked() { return atomic_get(&fParked) != 0; }
+			bigtime_t		ParkedUntil() { return fParkedUntil; }
+			void			Unpark();
+			void			ParkAfterFailedStart();
 			void			OnRemove();
 			void			OrphanBuffers();
 
@@ -35,6 +42,7 @@ public:
 							const usb_configuration_info* config);
 
 			bool			ExchangeBuffer(multi_buffer_info* Info);
+			uint32			DescribedChannels();
 			status_t		GetEnabledChannels(uint32& offset,
 								multi_channel_enable* Enable);
 			status_t		SetEnabledChannels(uint32& offset,
@@ -46,7 +54,15 @@ protected:
 	enum {
 		kFeedbackTransfers = 2,
 		kMaxFeedbackPackets = 8,
-		kMaxFeedbackPacketSize = 4
+		kMaxFeedbackPacketSize = 4,
+		// completions the exchange has not taken yet that are remembered;
+		// a power of two
+		kCompletionRing = 64
+	};
+
+	struct completion {
+		bigtime_t	realTime;
+		size_t		cycle;
 	};
 
 			Device*			fDevice;
@@ -56,6 +72,10 @@ protected:
 
 			bool			fIsRunning;
 			area_id			fArea, fKernelArea;
+			area_id			fWireArea;
+				// packed 3-byte samples as they go over the wire (only for
+				// such a format); fArea has them in 4 bytes each
+			uint8*			fWireBuffers;
 			size_t			fAreaSize;
 			usb_iso_packet_descriptor* fDescriptors;
 			size_t			fDescriptorsCount;
@@ -75,6 +95,9 @@ protected:
 			uint32			fMaxPacketsPerBuffer;
 			uint32			fSamplesPerBuffer;
 			uint32			fFrameSize;
+				// bytes per frame on the wire
+			uint32			fMediaFrameSize;
+				// and in the media buffers
 			uint32			fMaxPacketFrames;
 
 			// explicit feedback of an asynchronous output: the device says
@@ -100,10 +123,28 @@ protected:
 			uint8			fFeedbackData[kFeedbackTransfers]
 								[kMaxFeedbackPackets * kMaxFeedbackPacketSize];
 
-			bigtime_t		fRealTime;
 			uint32			fStartingFrame;
 			int32			fProcessedBuffers;
 			int32			fInsideNotify;
+
+			// each completion's time and buffer, stamped before it is
+			// published, so that an exchange reports the pair of the
+			// completion it takes
+			completion		fCompletions[kCompletionRing];
+			int32			fCompletionSeq;
+				// published by the transfer callback
+			int32			fConsumedSeq;
+				// taken by the buffer exchange
+			int32			fBackloggedCompletions;
+			int32			fDeepestBacklog;
+
+			int32			fParked;
+			bigtime_t		fParkedUntil;
+			bigtime_t		fParkDelay;
+				// how long the next park lasts: doubles each time, and is
+				// reset by a run of good completions
+			int32			fConsecutiveErrors;
+			int32			fGoodCompletions;
 
 private:
 			status_t		_ChooseAlternate();
@@ -113,6 +154,8 @@ private:
 								size_t alternate);
 			uint8			_ClockID();
 			void			_InitClockRates();
+			void			_PackBuffer(size_t buffer);
+			void			_UnpackBuffer(size_t buffer);
 			status_t		_QueueNextTransfer(size_t buffer, bool start);
 			size_t			_FeedbackPackets(
 								usb_iso_packet_descriptor* descriptors,
@@ -123,6 +166,7 @@ private:
 								void* data, size_t actualLength);
 	static	void			_FeedbackCallback(void* cookie, status_t status,
 								void* data, size_t actualLength);
+			void			_Park(const char* reason);
 			void			_DumpDescriptors();
 };
 

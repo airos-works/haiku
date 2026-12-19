@@ -386,9 +386,15 @@ nvme_disk_configure_features(nvme_disk_driver_info* info)
 				TRACE_ALWAYS("\t%" B_PRIx64 " %" B_PRIx64" %" B_PRIx64" %" B_PRIx64 "\n",
 					table[i * 4], table[i * 4 + 1], table[i * 4 + 2], table[i * 4 + 3]);
 			}
+			bool enableAPST = firstStateSet || secondStateSet;
+			if ((info->ctrlr->quirks & NVME_QUIRK_NO_APST) != 0) {
+				// the controller hangs with APST; make sure it is off
+				TRACE_ALWAYS("\t=> apst disabled for this controller (quirk)\n");
+				enableAPST = false;
+			}
 			int err = nvme_ctrlr_set_feature(info->ctrlr, false,
 				NVME_FEAT_AUTONOMOUS_POWER_STATE_TRANSITION,
-				(firstStateSet || secondStateSet) ? 1 : 0, 0, 0, 0, 0, table, tableSize, NULL);
+				enableAPST ? 1 : 0, 0, 0, 0, 0, table, tableSize, NULL);
 			if (err != 0)
 				TRACE_ERROR("failed to set apst table!\n");
 			else
@@ -1509,12 +1515,17 @@ nvme_disk_bounced_io(nvme_disk_handle* handle, io_request* request,
 			strerror(status), request->RemainingBytes());
 		if (status != B_OK)
 			break;
+
+		// OperationFinished() has set the status: reset it, or a failure of the
+		// next operation would not be reported.
+		if (request->RemainingBytes() > 0)
+			request->SetUnfinished();
 	}
 
 	release_sem(handle->info->dma_buffers_sem);
 
 	// Notify() also takes care of UnlockMemory().
-	if (status != B_OK && request->Status() == B_OK)
+	if (!request->IsFinished())
 		request->SetStatusAndNotify(status);
 	else
 		request->NotifyFinished();

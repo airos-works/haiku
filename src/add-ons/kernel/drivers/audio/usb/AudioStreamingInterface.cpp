@@ -352,6 +352,34 @@ AudioStreamAlternate::GetSamplingRateId(uint32 rate)
 }
 
 
+/*!	The highest of the rates this alternate lists that the media kit knows,
+	0 if there is none (a USB Audio 2.0 alternate lists none until its
+	clock has been asked).
+*/
+uint32
+AudioStreamAlternate::HighestSamplingRate()
+{
+	TypeIFormatDescriptor* format
+		= static_cast<TypeIFormatDescriptor*>(Format());
+	if (format == NULL)
+		return 0;
+
+	uint32 highest = 0;
+	Vector<uint32>& frequencies = format->fSampleFrequencies;
+	for (int i = 0; i < frequencies.Count(); i++) {
+		if (frequencies[i] <= highest)
+			continue;
+		for (size_t j = 0; j < B_COUNT_OF(ratesMap); j++) {
+			if (ratesMap[j].rate == frequencies[i]) {
+				highest = frequencies[i];
+				break;
+			}
+		}
+	}
+	return highest;
+}
+
+
 uint32
 AudioStreamAlternate::GetSamplingRateIds()
 {
@@ -618,6 +646,18 @@ AudioStreamingInterface::ChannelCluster()
 	}
 
 	return control->OutCluster();
+}
+
+
+uint8
+AudioStreamingInterface::ChannelCount()
+{
+	if (fActiveAlternate >= (size_t)fAlternates.Count())
+		return 0;
+	_ASFormatDescriptor* format = fAlternates[fActiveAlternate]->Format();
+	if (format == NULL || format->fFormatType != USB_AUDIO_FORMAT_TYPE_I)
+		return 0;
+	return static_cast<TypeIFormatDescriptor*>(format)->fNumChannels;
 }
 
 

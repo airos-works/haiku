@@ -19,6 +19,11 @@
 #include "PhysicalMemoryAllocator.h"
 
 
+// How long the cleanup thread gathers unlinked queue heads before it asks the
+// controller whether it is done with them.
+static const bigtime_t kCleanupDelay = 2000;
+
+
 #define CALLED(x...)	TRACE_MODULE("CALLED %s\n", __PRETTY_FUNCTION__)
 
 #define USB_MODULE_NAME	"ehci"
@@ -568,8 +573,13 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 	}
 
 	// create finisher service thread
+	// At xHCI's priority: the threads waiting for transfers are woken from
+	// here. Below the real-time priorities the scheduler lowers the
+	// effective priority of a thread that blocks before its quantum ends,
+	// as this one does after each batch, until busy threads of a lower
+	// priority keep it from running for a whole quantum.
 	fFinishThread = spawn_kernel_thread(FinishThread, "ehci finish thread",
-		B_NORMAL_PRIORITY, (void *)this);
+		B_URGENT_PRIORITY, (void *)this);
 	resume_thread(fFinishThread);
 
 	// Create semaphore the isochronous finisher thread will wait for
@@ -1287,9 +1297,14 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 	packetSize /= isochronousData->packet_count;
 	uint16 currentFrame;
 
-	if (packetSize > pipe->MaxPacketSize()) {
-		TRACE_ERROR(
-			"isochronous packetSize is bigger than pipe MaxPacketSize\n");
+	// A high bandwidth endpoint moves up to three packets in a microframe:
+	// that is what one of its iTD transactions may carry.
+	const size_t maxTransactionSize
+		= pipe->MaxPacketSize() * (pipe->MaxBurst() + 1);
+	if (packetSize > maxTransactionSize) {
+		TRACE_ERROR("isochronous packetSize %" B_PRIuSIZE " is bigger than "
+			"the %" B_PRIuSIZE " bytes the pipe moves in a microframe\n",
+			packetSize, maxTransactionSize);
 		return B_BAD_VALUE;
 	}
 
@@ -2782,6 +2797,22 @@ EHCI::FinishTransfers()
 
 					transfer->transfer->TransferPipe()->SetDataToggle(
 						nextDataToggle);
+				} else if (transfer->data_descriptor != NULL) {
+					// The packets that went through before the error moved the
+					// toggle on the device too: the next transfer, with a queue
+					// head of its own, starts from the pipe's. Left behind, the
+					// device took its first packet for a repeated one and threw
+					// it away. A stall is different: clearing it resets both.
+					bool nextDataToggle = false;
+					size_t length = ReadActualLength(transfer->data_descriptor,
+						&nextDataToggle);
+					// what was sent; what came in was not copied out
+					if (!transfer->incoming)
+						actualLength = length;
+					if (callbackStatus != B_DEV_STALLED) {
+						transfer->transfer->TransferPipe()->SetDataToggle(
+							nextDataToggle);
+					}
 				}
 
 				if (callbackStatus == B_OK && transfer->transfer->IsFragmented()) {
@@ -2789,6 +2820,12 @@ EHCI::FinishTransfers()
 					transfer->transfer->AdvanceByFragment(actualLength);
 					if (transfer->transfer->FragmentLength() > 0) {
 						FreeDescriptorChain(transfer->data_descriptor);
+						// Should filling in the next fragment fail, the queue
+						// head must not point to the chain just freed: it is
+						// freed with the queue head.
+						transfer->queue_head->element_log
+							= transfer->queue_head->stray_log;
+						transfer->data_descriptor = NULL;
 						status_t result = FillQueueWithData(
 							transfer->transfer,
 							transfer->queue_head,
@@ -2823,7 +2860,10 @@ EHCI::FinishTransfers()
 			delete transfer->transfer;
 			delete transfer;
 			transfer = next;
-			release_sem(fCleanupSem);
+			// The cleanup thread waits for the next doorbell anyway: let it
+			// run when we are done rather than switching to it for every
+			// transfer.
+			release_sem_etc(fCleanupSem, 1, B_DO_NOT_RESCHEDULE);
 		}
 	}
 }
@@ -2843,6 +2883,15 @@ EHCI::Cleanup()
 	while (!fStopThreads) {
 		if (acquire_sem(fCleanupSem) != B_OK)
 			continue;
+
+		// Every doorbell costs an interrupt and a round through this thread,
+		// and a stream of small transfers used to ring it once each. Wait a
+		// little so that the queue heads unlinked meanwhile go with this one;
+		// they are only memory waiting to be freed.
+		snooze(kCleanupDelay);
+		int32 pending = 0;
+		if (get_sem_count(fCleanupSem, &pending) == B_OK && pending > 0)
+			acquire_sem_etc(fCleanupSem, pending, B_RELATIVE_TIMEOUT, 0);
 
 		if (!Lock())
 			continue;
@@ -3126,7 +3175,11 @@ EHCI::FreeQueueHead(ehci_qh *queueHead)
 	if (!queueHead)
 		return;
 
-	FreeDescriptorChain(queueHead->element_log);
+	// Until a transfer is filled in, and when filling it in failed, the
+	// element is the stray descriptor itself: freeing it as a chain too would
+	// free it twice.
+	if (queueHead->element_log != queueHead->stray_log)
+		FreeDescriptorChain(queueHead->element_log);
 	FreeDescriptor(queueHead->stray_log);
 	FreeChunk(queueHead, (phys_addr_t)queueHead->this_phy,
 		sizeof(ehci_qh));
@@ -3295,6 +3348,7 @@ EHCI::FillQueueWithRequest(Transfer *transfer, ehci_qh *queueHead,
 			if (prepareKernelAccess) {
 				result = transfer->PrepareKernelAccess();
 				if (result != B_OK) {
+					FreeDescriptorChain(dataDescriptor);
 					FreeDescriptor(setupDescriptor);
 					FreeDescriptor(statusDescriptor);
 					return result;
@@ -3348,6 +3402,10 @@ EHCI::FillQueueWithData(Transfer *transfer, ehci_qh *queueHead,
 
 	if (result != B_OK)
 		return result;
+	if (firstDescriptor == NULL) {
+		// no data, so no descriptor: there is nothing to queue
+		return B_BAD_VALUE;
+	}
 
 	if (!directionIn) {
 		if (prepareKernelAccess) {

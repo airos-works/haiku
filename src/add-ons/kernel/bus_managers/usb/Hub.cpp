@@ -26,6 +26,21 @@ static const uint8 kMaxPlatformResets = 3;
 static const bigtime_t kEnumerationRetryDelay = 4000000;
 static const uint8 kMaxEnumerationRetryShift = 4;
 
+// After an over-current a port is powered again at most this many times,
+// until a device is disconnected from it while it has its power.
+static const uint8 kMaxOverCurrentRepowers = 3;
+
+// A hub that answers no port status request on this many explore rounds in a
+// row has stopped answering (the hub inside a VIA VL805 does after a device
+// on one of its ports is power cycled: every control transfer to it ends in
+// a transaction error). It is set up again through its parent's port, at
+// most kMaxHubResets times until it is disconnected or has answered again
+// on kHubAnswerPasses explore rounds in a row (a hub soldered to the board
+// is never disconnected); Linux resets such a hub as well.
+static const uint32 kHubStatusFailures = 5;
+static const uint8 kMaxHubResets = 3;
+static const uint8 kHubAnswerPasses = 60;
+
 
 Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 	usb_device_descriptor &desc, int8 deviceAddress, usb_speed speed,
@@ -38,7 +53,8 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 		fDebounceInitialPorts(depth == 0 && speed >= USB_SPEED_SUPERSPEED),
 		fPowerOnTime(0),
 		fUnansweredExplores(0),
-		fEnumeratingPort(0)
+		fEnumeratingPort(0),
+		fAnswerPasses(0)
 {
 	TRACE("creating hub\n");
 
@@ -47,6 +63,9 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 	memset(fNextEnumeration, 0, sizeof(fNextEnumeration));
 	memset(fNextWarmReset, 0, sizeof(fNextWarmReset));
 	memset(fWarmResets, 0, sizeof(fWarmResets));
+	memset(fOverCurrentRepowers, 0, sizeof(fOverCurrentRepowers));
+	memset(fReenumerate, 0, sizeof(fReenumerate));
+	memset(fHubResets, 0, sizeof(fHubResets));
 	for (int32 i = 0; i < USB_MAX_PORT_COUNT; i++)
 		fChildren[i] = NULL;
 
@@ -359,6 +378,59 @@ Hub::_ResetPortOnce(uint8 index)
 }
 
 
+/*!	The device on port \a index goes away on the next explore round, as if
+	it was unplugged, and is set up again as a new one.
+*/
+void
+Hub::RequestReenumerate(uint8 index)
+{
+	if (index < fPortCount)
+		fReenumerate[index] = true;
+}
+
+
+/*!	Called by a child hub that no longer answers: sets it up again through
+	its port, unless that did not help kMaxHubResets times already.
+*/
+void
+Hub::RequestHubReset(Hub* child)
+{
+	for (int32 i = 0; i < fPortCount; i++) {
+		if (fChildren[i] != child)
+			continue;
+
+		if (fHubResets[i] >= kMaxHubResets) {
+			TRACE_ERROR("port %" B_PRId32 ": the hub still does not answer "
+				"after %u resets, leaving it\n", i, kMaxHubResets);
+			return;
+		}
+
+		fHubResets[i]++;
+		TRACE_ALWAYS("port %" B_PRId32 ": the hub does not answer any more, "
+			"setting it up again (%u of %u)\n", i, fHubResets[i],
+			kMaxHubResets);
+		fReenumerate[i] = true;
+		return;
+	}
+}
+
+
+/*!	Called by a child hub that answered on kHubAnswerPasses explore rounds
+	in a row: the resets it took before helped, so it gets all of them again
+	should it stop answering later.
+*/
+void
+Hub::HubAnswering(Hub* child)
+{
+	for (int32 i = 0; i < fPortCount; i++) {
+		if (fChildren[i] == child) {
+			fHubResets[i] = 0;
+			return;
+		}
+	}
+}
+
+
 status_t
 Hub::DisablePort(uint8 index)
 {
@@ -399,6 +471,19 @@ Hub::Explore(change_item **changeList)
 			continue;
 		answered = true;
 
+		if (fReenumerate[i]) {
+			// Asked for through reset_port(), or the hub on the port stopped
+			// answering: drop the device as if it was unplugged; it is set
+			// up again below, as a new one.
+			fReenumerate[i] = false;
+			if (fChildren[i] != NULL) {
+				TRACE_ALWAYS("port %" B_PRId32 ": setting the device up "
+					"again\n", i);
+				fChildren[i]->Changed(changeList, false);
+				fChildren[i] = NULL;
+			}
+		}
+
 #ifdef TRACE_USB
 		if (fPortStatus[i].change) {
 			TRACE("port %" B_PRId32 ": status: 0x%04x; change: 0x%04x\n", i,
@@ -410,8 +495,21 @@ Hub::Explore(change_item **changeList)
 #endif
 
 		// An empty port forgets the failures of the device it had.
-		if ((fPortStatus[i].status & PORT_STATUS_CONNECTION) == 0)
+		if ((fPortStatus[i].status & PORT_STATUS_CONNECTION) == 0) {
 			fEnumerationFailures[i] = 0;
+			fHubResets[i] = 0;
+
+			// The hub cutting the power after an over-current disconnects
+			// the device too, and may report that before the over-current
+			// is handled below: only a port that still has its power and
+			// no over-current clears the limit of the repowers, or a device
+			// that trips every time would never reach it.
+			if (_PortPowered(i)
+				&& (fPortStatus[i].status & PORT_STATUS_OVER_CURRENT) == 0
+				&& (fPortStatus[i].change & PORT_STATUS_OVER_CURRENT) == 0) {
+				fOverCurrentRepowers[i] = 0;
+			}
+		}
 
 		// A warm reset leaves the device on the port in its default state,
 		// without its address: it is enumerated again (as after Linux'
@@ -619,24 +717,34 @@ Hub::Explore(change_item **changeList)
 			// dead until software powers it again, and what was on it lost
 			// its address. Once the over-current is gone, power the port
 			// again after a pause, like Linux' port_event() does; what comes
-			// back is enumerated as a new device.
+			// back is enumerated as a new device. A port that keeps tripping
+			// stays off after kMaxOverCurrentRepowers attempts, until a
+			// device is disconnected from it.
 			if ((fPortStatus[i].status & PORT_STATUS_OVER_CURRENT) == 0
-				&& (fPortStatus[i].status
-					& (PORT_STATUS_POWER | PORT_STATUS_SS_POWER)) == 0) {
+				&& !_PortPowered(i)) {
 				if (fChildren[i] != NULL) {
 					TRACE_ALWAYS("port %" B_PRId32 ": the device lost its "
 						"power\n", i);
 					fChildren[i]->Changed(changeList, false);
 					fChildren[i] = NULL;
 				}
-				snooze(100000);
-				status_t status = DefaultPipe()->SendRequest(
-					USB_REQTYPE_CLASS | USB_REQTYPE_OTHER_OUT,
-					USB_REQUEST_SET_FEATURE, PORT_POWER, i + 1, 0, NULL, 0,
-					NULL);
-				snooze(fPowerOnToPowerGood * 2000);
-				TRACE_ALWAYS("port %" B_PRId32 ": powered again after the "
-					"over-current: %s\n", i, strerror(status));
+				if (fOverCurrentRepowers[i] < kMaxOverCurrentRepowers) {
+					fOverCurrentRepowers[i]++;
+					snooze(100000);
+					status_t status = DefaultPipe()->SendRequest(
+						USB_REQTYPE_CLASS | USB_REQTYPE_OTHER_OUT,
+						USB_REQUEST_SET_FEATURE, PORT_POWER, i + 1, 0, NULL, 0,
+						NULL);
+					snooze(fPowerOnToPowerGood * 2000);
+					TRACE_ALWAYS("port %" B_PRId32 ": powered again after the "
+						"over-current (%u of %u): %s\n", i,
+						fOverCurrentRepowers[i], kMaxOverCurrentRepowers,
+						strerror(status));
+				} else if (fOverCurrentRepowers[i] == kMaxOverCurrentRepowers) {
+					fOverCurrentRepowers[i]++;
+					TRACE_ALWAYS("port %" B_PRId32 ": keeps tripping the "
+						"over-current, leaving it without power\n", i);
+				}
 			}
 		}
 
@@ -693,13 +801,28 @@ Hub::Explore(change_item **changeList)
 		((Hub *)fChildren[i])->Explore(changeList);
 	}
 
+	Object* parent = Parent();
+	Hub* parentHub = parent != NULL && (parent->Type() & USB_OBJECT_HUB) != 0
+		? (Hub*)parent : NULL;
 	if (answered) {
 		if (fUnansweredExplores >= kQuietAfter)
 			TRACE_ALWAYS("the hub answers again\n");
 		fUnansweredExplores = 0;
-	} else if (fUnansweredExplores < kQuietAfter
-		&& ++fUnansweredExplores == kQuietAfter) {
-		TRACE_ALWAYS("the hub does not answer: asking it less often\n");
+		if (fAnswerPasses < kHubAnswerPasses
+			&& ++fAnswerPasses == kHubAnswerPasses && parentHub != NULL) {
+			parentHub->HubAnswering(this);
+		}
+	} else {
+		fAnswerPasses = 0;
+		if (fUnansweredExplores < kQuietAfter) {
+			++fUnansweredExplores;
+			if (fUnansweredExplores == kHubStatusFailures && parentHub != NULL)
+				parentHub->RequestHubReset(this);
+			if (fUnansweredExplores == kQuietAfter) {
+				TRACE_ALWAYS("the hub does not answer: asking it less "
+					"often\n");
+			}
+		}
 	}
 }
 
@@ -928,4 +1051,19 @@ Hub::_DebouncePort(uint8 index)
 	}
 
 	return B_TIMED_OUT;
+}
+
+
+/*!	Whether port \a index has its power on. A USB 2 hub reports a low speed
+	device in the bit a SuperSpeed port uses for its power, so that bit only
+	counts on a SuperSpeed hub; the xHCI root hub reports each port with the
+	bit of its own speed.
+*/
+bool
+Hub::_PortPowered(int32 index) const
+{
+	uint16 bits = PORT_STATUS_POWER;
+	if (Speed() >= USB_SPEED_SUPERSPEED)
+		bits |= PORT_STATUS_SS_POWER;
+	return (fPortStatus[index].status & bits) != 0;
 }

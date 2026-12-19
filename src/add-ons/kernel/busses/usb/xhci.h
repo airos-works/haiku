@@ -229,6 +229,7 @@ private:
 			// Controller resets
 			status_t			ControllerReset();
 			status_t			ControllerHalt();
+			bool				_ControllerGone();
 
 			// Suspend to idle
 			void				_StopEndpoints(int32& stopped);
@@ -344,7 +345,8 @@ private:
 			// Operational register functions
 	inline	void				WriteOpReg(uint32 reg, uint32 value);
 	inline	uint32				ReadOpReg(uint32 reg);
-	inline	status_t			WaitOpBits(uint32 reg, uint32 mask, uint32 expected);
+	inline	status_t			WaitOpBits(uint32 reg, uint32 mask, uint32 expected,
+									bigtime_t timeout = 250000);
 
 			// Capability register functions
 	inline	uint32				ReadCapReg32(uint32 reg);
@@ -473,6 +475,8 @@ private:
 
 			sem_id				fCmdCompSem;
 			bool				fStopThreads;
+			int32				fGone;
+				// the controller has disappeared from the bus
 
 			// Root Hub
 			XHCIRootHub *		fRootHub;
@@ -484,6 +488,8 @@ private:
 			// a warm reset change that does not clear (a USB-C port whose
 			// lanes all carry DisplayPort: no clock for its USB 3 side)
 			bool				fStuckWarmResetChange[XHCI_MAX_PORTS];
+			bool				fPortGoneChange[XHCI_MAX_PORTS];
+				// a disconnect still to be reported after the controller left
 
 			// Scratchpad
 			uint32				fScratchpadCount;

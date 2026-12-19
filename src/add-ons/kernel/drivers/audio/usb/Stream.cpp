@@ -36,6 +36,15 @@ static const uint32 kMaxUAC2Rate = 192000;
 // Feedback transfers cover this much time each.
 static const bigtime_t kFeedbackTransferTime = 8000;
 
+// A stream whose transfers fail this many times in a row is parked, and so
+// is one that cannot start: the buffer exchange starts it again after the
+// park delay, which doubles from the first to the last value each time, and
+// goes back to the first after a run of good completions.
+static const int32 kMaxConsecutiveErrors = 10;
+static const int32 kGoodCompletionsToResetPark = 100;
+static const bigtime_t kFirstParkDelay = 1000000;
+static const bigtime_t kLastParkDelay = 16000000;
+
 
 Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	:
@@ -46,6 +55,8 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fIsRunning(false),
 	fArea(-1),
 	fKernelArea(-1),
+	fWireArea(-1),
+	fWireBuffers(NULL),
 	fAreaSize(0),
 	fDescriptors(NULL),
 	fDescriptorsCount(0),
@@ -58,6 +69,7 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fMaxPacketsPerBuffer(0),
 	fSamplesPerBuffer(0),
 	fFrameSize(0),
+	fMediaFrameSize(0),
 	fMaxPacketFrames(0),
 	fUseFeedback(false),
 	fFeedbackEndpoint(0),
@@ -71,10 +83,18 @@ Stream::Stream(Device* device, size_t interface, usb_interface_list* List)
 	fFeedbackFrames(0),
 	fFeedbackLogged(false),
 	fPhase(0),
-	fRealTime(0),
 	fStartingFrame(0),
 	fProcessedBuffers(0),
-	fInsideNotify(0)
+	fInsideNotify(0),
+	fCompletionSeq(0),
+	fConsumedSeq(0),
+	fBackloggedCompletions(0),
+	fDeepestBacklog(0),
+	fParked(0),
+	fParkedUntil(0),
+	fParkDelay(kFirstParkDelay),
+	fConsecutiveErrors(0),
+	fGoodCompletions(0)
 {
 }
 
@@ -83,6 +103,7 @@ Stream::~Stream()
 {
 	delete_area(fArea);
 	delete_area(fKernelArea);
+	delete_area(fWireArea);
 	delete[] fDescriptors;
 }
 
@@ -90,8 +111,14 @@ Stream::~Stream()
 status_t
 Stream::_ChooseAlternate()
 {
-	// lookup alternate with maximal (ch * 100 + resolution)
+	// Look up the alternate with maximal (ch * 100 + resolution). On a tie
+	// take the one with the higher rate: the Logitech C920 offers 16, 24 and
+	// 32 kHz as three alternates of the same width, and the first one sounds
+	// dull. (A USB Audio 2.0 alternate lists no rates yet: its clock has
+	// them.)
 	uint16 maxChxRes = 0;
+	uint32 maxRate = 0;
+	bool maxPacked = false;
 	for (int i = 0; i < fAlternates.Count(); i++) {
 		if (fAlternates[i]->Interface() == 0) {
 			TRACE(INF, "Ignore alternate %d - zero interface description.\n", i);
@@ -132,7 +159,10 @@ Stream::_ChooseAlternate()
 		TypeIFormatDescriptor* format
 			= static_cast<TypeIFormatDescriptor*>(fAlternates[i]->Format());
 
-		if (format->fNumChannels > 2) {
+		// (streams of more than two channels too: interfaces with 4, 8 or
+		// 20 of them, and surround DACs)
+		if (format->fNumChannels == 0
+			|| format->fNumChannels > AudioControlInterface::kMaxStreamChannels) {
 			TRACE(ERR, "Ignore alternate %d - channel count %d "
 				"is not supported.\n", i, format->fNumChannels);
 			continue;
@@ -150,11 +180,17 @@ Stream::_ChooseAlternate()
 
 			switch(format->fSubframeSize) {
 				case 1: case 2: case 4:
-					// The USB-Audio 1.0 specification also allows 3 bytes per subframe, but the
-					// multi-audio resampler will write 4 bytes in that case, overwriting things
-					// in the neighboring bytes.
-					// It can be allowed after https://dev.haiku-os.org/ticket/20267 is resolved.
 					break;
+				case 3:
+					// Packed samples of 17 to 24 bits: the media node has them
+					// in 4 bytes (multi_audio has no 3-byte format), and they
+					// are packed for the device and unpacked from it in a
+					// buffer of their own (_SetupBuffers()).
+					if (format->fBitResolution > 16
+						&& format->fBitResolution <= 24) {
+						break;
+					}
+					// fall through
 				default:
 					TRACE(ERR, "Ignore alternate %d - subframe size %d is not supported.\n", i,
 						format->fSubframeSize);
@@ -162,9 +198,16 @@ Stream::_ChooseAlternate()
 			}
 		}
 
+		// (and of the same width and rate, samples the media node can take as
+		// they are over packed ones)
 		uint16 chxRes = format->fNumChannels * 100 + format->fBitResolution;
-		if (chxRes > maxChxRes) {
+		uint32 rate = fAlternates[i]->HighestSamplingRate();
+		bool packed = format->fSubframeSize == 3;
+		if (chxRes > maxChxRes || (chxRes == maxChxRes && (rate > maxRate
+				|| (rate == maxRate && maxPacked && !packed)))) {
 			maxChxRes = chxRes;
+			maxRate = rate;
+			maxPacked = packed;
 			fActiveAlternate = i;
 		}
 	}
@@ -254,6 +297,9 @@ Stream::_SetupBuffers()
 
 	uint32 samplingRate = fAlternates[fActiveAlternate]->GetSamplingRate();
 	uint32 sampleSize = format->fNumChannels * format->fSubframeSize;
+	// what the media node gets: packed 3-byte samples in 4 bytes each
+	bool packed = format->fSubframeSize == 3;
+	uint32 mediaSampleSize = packed ? format->fNumChannels * 4 : sampleSize;
 	if (samplingRate == 0 || sampleSize == 0) {
 		TRACE(ERR, "no sampling rate (%" B_PRIu32 ") or sample size (%"
 			B_PRIu32 ")!\n", samplingRate, sampleSize);
@@ -301,12 +347,18 @@ Stream::_SetupBuffers()
 		return B_BAD_VALUE;
 	}
 
+	// a new format is a fresh start, parked or not
+	atomic_set(&fParked, 0);
+	fParkDelay = kFirstParkDelay;
+
 	if (fArea != -1) {
 		Stop();
 		delete_area(fArea);
 		delete_area(fKernelArea);
+		delete_area(fWireArea);
 		delete[] fDescriptors;
-		fArea = fKernelArea = -1;
+		fArea = fKernelArea = fWireArea = -1;
+		fWireBuffers = NULL;
 		fDescriptors = NULL;
 		fAreaSize = 0;
 	}
@@ -324,6 +376,7 @@ Stream::_SetupBuffers()
 	fPhase = 0;
 
 	fFrameSize = sampleSize;
+	fMediaFrameSize = mediaSampleSize;
 	fMaxPacketFrames = endpointPacketSize / sampleSize;
 	fPacketsPerBuffer = packetsPerBuffer;
 	fSamplesPerBuffer = samplesPerBuffer;
@@ -331,7 +384,7 @@ Stream::_SetupBuffers()
 	if (fUseFeedback)
 		fMaxPacketsPerBuffer += packetsPerBuffer / 6 + 2;
 
-	fAreaSize = sampleSize * samplesPerBuffer * kSamplesBufferCount;
+	fAreaSize = mediaSampleSize * samplesPerBuffer * kSamplesBufferCount;
 	TRACE(INF, "estimate fAreaSize:%d\n", fAreaSize);
 
 	// round up to B_PAGE_SIZE and create area
@@ -364,6 +417,23 @@ Stream::_SetupBuffers()
 	// touched from the kernel, SMAP makes that a panic)
 	memset(fKernelBuffers, 0, fAreaSize);
 
+	if (packed) {
+		// What goes over the wire, packed: the controller is given these
+		// buffers, and they are converted from or to the media buffers when
+		// a transfer is queued or done.
+		size_t wireSize = sampleSize * samplesPerBuffer * kSamplesBufferCount;
+		wireSize = (wireSize + (B_PAGE_SIZE - 1)) & ~(B_PAGE_SIZE - 1);
+		fWireArea = create_area(DRIVER_NAME "_wire_area",
+			(void**)&fWireBuffers, B_ANY_KERNEL_ADDRESS, wireSize,
+			B_FULL_LOCK, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+		if (fWireArea < 0) {
+			fStatus = fWireArea;
+			fWireBuffers = NULL;
+			return fStatus;
+		}
+		memset(fWireBuffers, 0, wireSize);
+	}
+
 	TRACE(INF, "Created area id:%d at addr:%#010x size:%#010lx\n",
 		fArea, fBuffers, fAreaSize);
 
@@ -389,10 +459,10 @@ Stream::_SetupBuffers()
 		fDescriptors[i].status = B_OK;
 	}
 
-	TRACE(ERR, "%s %" B_PRIu32 " Hz, %" B_PRIu32 " bytes per frame, %"
+	TRACE(ERR, "%s %" B_PRIu32 " Hz, %" B_PRIu32 " bytes per frame%s, %"
 		B_PRIu32 " packets per second, %" B_PRIu32 " frames per buffer%s\n",
 		fIsInput ? "recording" : "playback", samplingRate, sampleSize,
-		fPacketsPerSecond, samplesPerBuffer,
+		packed ? " (packed)" : "", fPacketsPerSecond, samplesPerBuffer,
 		fUseFeedback ? ", clocked by the device's feedback" : "");
 
 	return fStatus;
@@ -512,6 +582,14 @@ Stream::Start()
 		// each buffer goes again when it is done, the first one first
 		fCurrentBuffer = (size_t)-1;
 		fPhase = 0;
+		// what a previous run completed is not this run's to report
+		atomic_set(&fProcessedBuffers, 0);
+		atomic_set(&fCompletionSeq, 0);
+		fConsumedSeq = 0;
+		atomic_set(&fBackloggedCompletions, 0);
+		atomic_set(&fDeepestBacklog, 0);
+		atomic_set(&fConsecutiveErrors, 0);
+		atomic_set(&fGoodCompletions, 0);
 		fIsRunning = true;
 		for (size_t i = 0; i < kSamplesBufferCount; i++) {
 			result = _QueueNextTransfer(i, i == 0);
@@ -551,6 +629,37 @@ Stream::Start()
 }
 
 
+/*!	Stops the stream: no transfer is queued until the buffer exchange
+	starts it again, once ParkedUntil() has passed. Called from the transfer
+	callback; ParkAfterFailedStart() from the exchange.
+*/
+void
+Stream::_Park(const char* reason)
+{
+	fParkedUntil = system_time() + fParkDelay;
+	TRACE(ERR, "%s stream %s: starting it again in %" B_PRIdBIGTIME
+		" ms\n", fIsInput ? "recording" : "playback", reason,
+		fParkDelay / 1000);
+	fParkDelay = min_c(fParkDelay * 2, kLastParkDelay);
+	atomic_set(&fParked, 1);
+}
+
+
+void
+Stream::ParkAfterFailedStart()
+{
+	_Park("cannot start");
+}
+
+
+void
+Stream::Unpark()
+{
+	Stop();
+	atomic_set(&fParked, 0);
+}
+
+
 status_t
 Stream::Stop()
 {
@@ -559,6 +668,14 @@ Stream::Stop()
 		while (atomic_get(&fInsideNotify) != 0)
 			snooze(100);
 		fIsRunning = false;
+
+		int32 backlogged = atomic_get(&fBackloggedCompletions);
+		if (backlogged > 0) {
+			TRACE(ERR, "%s: %" B_PRId32 " completions found the client "
+				"behind, %" B_PRId32 " buffers at most\n",
+				fIsInput ? "recording" : "playback", backlogged,
+				atomic_get(&fDeepestBacklog));
+		}
 	}
 	gUSBModule->cancel_queued_transfers(fStreamEndpoint);
 	if (fFeedbackEndpoint != 0)
@@ -618,6 +735,42 @@ Stream::_FeedbackPackets(usb_iso_packet_descriptor* descriptors,
 }
 
 
+/*!	Packed samples: the media buffer's 4-byte samples of a buffer into
+	the wire buffer's 3-byte ones. A sample of up to 24 bits is in the upper
+	bytes of its 4 (as for a 4-byte subframe, USB Audio 1.0 2.2), and
+	little endian on both sides.
+*/
+void
+Stream::_PackBuffer(size_t buffer)
+{
+	size_t samples = fSamplesPerBuffer * (fMediaFrameSize / 4);
+	const uint8* from = fKernelBuffers + buffer * fSamplesPerBuffer
+		* fMediaFrameSize;
+	uint8* to = fWireBuffers + buffer * fSamplesPerBuffer * fFrameSize;
+	for (size_t i = 0; i < samples; i++, from += 4, to += 3) {
+		to[0] = from[1];
+		to[1] = from[2];
+		to[2] = from[3];
+	}
+}
+
+
+//!	The other way round, for a recorded buffer.
+void
+Stream::_UnpackBuffer(size_t buffer)
+{
+	size_t samples = fSamplesPerBuffer * (fMediaFrameSize / 4);
+	const uint8* from = fWireBuffers + buffer * fSamplesPerBuffer * fFrameSize;
+	uint8* to = fKernelBuffers + buffer * fSamplesPerBuffer * fMediaFrameSize;
+	for (size_t i = 0; i < samples; i++, from += 3, to += 4) {
+		to[0] = 0;
+		to[1] = from[0];
+		to[2] = from[1];
+		to[3] = from[2];
+	}
+}
+
+
 status_t
 Stream::_QueueNextTransfer(size_t queuedBuffer, bool start)
 {
@@ -629,14 +782,21 @@ Stream::_QueueNextTransfer(size_t queuedBuffer, bool start)
 	if (fUseFeedback)
 		packetsCount = _FeedbackPackets(descriptors, dataLength);
 
+	// (the controller takes the data of an outgoing transfer when it is
+	// queued, so a packed one is converted now)
+	uint8* data = fKernelBuffers + bufferSize * queuedBuffer;
+	if (fWireBuffers != NULL) {
+		data = fWireBuffers + bufferSize * queuedBuffer;
+		if (!fIsInput)
+			_PackBuffer(queuedBuffer);
+	}
+
 	TRACE(DTA, "buffers:%#010x[%#x]\ndescrs:%#010x[%#x]\n",
-		fKernelBuffers + bufferSize * queuedBuffer, dataLength,
-		descriptors, packetsCount);
+		data, dataLength, descriptors, packetsCount);
 
 	status_t status = gUSBModule->queue_isochronous(fStreamEndpoint,
-		fKernelBuffers + bufferSize * queuedBuffer, dataLength,
-		descriptors, packetsCount, &fStartingFrame, USB_ISO_ASAP,
-		Stream::_TransferCallback, this);
+		data, dataLength, descriptors, packetsCount, &fStartingFrame,
+		USB_ISO_ASAP, Stream::_TransferCallback, this);
 
 	TRACE(DTA, "frame:%#010x\n", fStartingFrame);
 	return status;
@@ -649,31 +809,79 @@ Stream::_TransferCallback(void* cookie, status_t status, void* data,
 {
 	Stream* stream = (Stream*)cookie;
 
-	TRACE(status == B_OK ? DTA : ERR,
-		"stream:%010x: status:%#010x, data:%#010x, len:%d\n",
+	TRACE(DTA, "stream:%010x: status:%#010x, data:%#010x, len:%d\n",
 		stream->fStreamEndpoint, status, data, actualLength);
 
 	atomic_add(&stream->fInsideNotify, 1);
 	if (status == B_CANCELED || stream->fDevice->fRemoved || !stream->fIsRunning) {
-		TRACE(ERR, "Cancelled: c:%p st:%#010x, data:%#010x, len:%d\n",
+		TRACE(INF, "Cancelled: c:%p st:%#010x, data:%#010x, len:%d\n",
 			cookie, status, data, actualLength);
 		atomic_add(&stream->fInsideNotify, -1);
 		return;
+	}
+
+	if (stream->IsParked()) {
+		// the transfers still queued when it was parked
+		atomic_add(&stream->fInsideNotify, -1);
+		return;
+	}
+
+	if (status != B_OK) {
+		// Logged once per run of errors, not for each: a device that fails
+		// every transfer would fill the log. After a few in a row, it is
+		// parked rather than given the next one.
+		int32 errors = atomic_add(&stream->fConsecutiveErrors, 1) + 1;
+		atomic_set(&stream->fGoodCompletions, 0);
+		if (errors == 1) {
+			TRACE(ERR, "%s transfer failed: %s\n",
+				stream->fIsInput ? "Recording" : "Playback", strerror(status));
+		}
+		if (errors >= kMaxConsecutiveErrors) {
+			stream->_Park("failed its transfers");
+			atomic_add(&stream->fInsideNotify, -1);
+			return;
+		}
+	} else {
+		atomic_set(&stream->fConsecutiveErrors, 0);
+		if (atomic_add(&stream->fGoodCompletions, 1) + 1
+				== kGoodCompletionsToResetPark) {
+			stream->fParkDelay = kFirstParkDelay;
+		}
 	}
 
 #if 0
 	stream->_DumpDescriptors();
 #endif
 
-	if (atomic_add(&stream->fProcessedBuffers, 1) > (int32)kSamplesBufferCount)
-		TRACE(ERR, "Processed buffers overflow:%d\n", stream->fProcessedBuffers);
-	stream->fRealTime = system_time();
+	// The buffer that is done, and when: stamped before the completion is
+	// published, so that the exchange that takes it reports this pair, and
+	// not one that is not filled in yet or a newer completion's.
+	size_t completed = (stream->fCurrentBuffer + 1) % kSamplesBufferCount;
+	stream->fCurrentBuffer = completed;
+	if (stream->fIsInput && stream->fWireBuffers != NULL)
+		stream->_UnpackBuffer(completed);
+	int32 sequence = atomic_get(&stream->fCompletionSeq);
+	completion& entry = stream->fCompletions[sequence & (kCompletionRing - 1)];
+	entry.realTime = system_time();
+	entry.cycle = completed;
+	atomic_set(&stream->fCompletionSeq, sequence + 1);
 
-	release_sem_etc(stream->fDevice->fBuffersReadySem, 1, B_DO_NOT_RESCHEDULE);
+	// A client that is behind is counted (Stop() reports it) rather than
+	// logged here: a line per completion on the serial debug output takes
+	// longer than a buffer period, which only puts it further behind.
+	int32 pending = atomic_add(&stream->fProcessedBuffers, 1) + 1;
+	if (pending > (int32)kSamplesBufferCount) {
+		atomic_add(&stream->fBackloggedCompletions, 1);
+		if (pending > atomic_get(&stream->fDeepestBacklog))
+			atomic_set(&stream->fDeepestBacklog, pending);
+	}
+
+	// Let the client run now: transfers complete in bursts, and it has to
+	// refill its buffer before the next completion of the burst.
+	release_sem_etc(stream->fDevice->fBuffersReadySem, 1, 0);
 
 	// the buffer that is done goes again
-	stream->fCurrentBuffer = (stream->fCurrentBuffer + 1) % kSamplesBufferCount;
-	status = stream->_QueueNextTransfer(stream->fCurrentBuffer, false);
+	status = stream->_QueueNextTransfer(completed, false);
 
 	atomic_add(&stream->fInsideNotify, -1);
 }
@@ -802,14 +1010,30 @@ Stream::_DumpDescriptors()
 }
 
 
+/*!	The channels B_MULTI_GET_DESCRIPTION gives this stream: those of its
+	format, or of its terminal's cluster where the format does not say;
+	0 without a terminal.
+*/
+uint32
+Stream::DescribedChannels()
+{
+	AudioChannelCluster* cluster = ChannelCluster();
+	if (cluster == NULL || cluster->ChannelsCount() <= 0)
+		return 0;
+
+	uint32 channels = ChannelCount();
+	return channels != 0 ? channels : cluster->ChannelsCount();
+}
+
+
 status_t
 Stream::GetEnabledChannels(uint32& offset, multi_channel_enable* Enable)
 {
-	AudioChannelCluster* cluster = ChannelCluster();
-	if (cluster == 0)
+	if (ChannelCluster() == NULL)
 		return B_ERROR;
 
-	for (size_t i = 0; i < cluster->ChannelsCount(); i++) {
+	uint32 channels = DescribedChannels();
+	for (size_t i = 0; i < channels; i++) {
 		B_SET_CHANNEL(Enable->enable_bits, offset++, true);
 		TRACE(INF, "Report channel %d as enabled.\n", offset);
 	}
@@ -821,11 +1045,11 @@ Stream::GetEnabledChannels(uint32& offset, multi_channel_enable* Enable)
 status_t
 Stream::SetEnabledChannels(uint32& offset, multi_channel_enable* Enable)
 {
-	AudioChannelCluster* cluster = ChannelCluster();
-	if (cluster == 0)
+	if (ChannelCluster() == NULL)
 		return B_ERROR;
 
-	for (size_t i = 0; i < cluster->ChannelsCount(); i++, offset++) {
+	uint32 channels = DescribedChannels();
+	for (size_t i = 0; i < channels; i++, offset++) {
 		TRACE(INF, "%s channel %d.\n",
 			(B_TEST_CHANNEL(Enable->enable_bits, offset)
 			? "Enable" : "Disable"), offset + 1);
@@ -947,6 +1171,8 @@ Stream::GetBuffers(multi_buffer_list* List)
 	TypeIFormatDescriptor* format = static_cast<TypeIFormatDescriptor*>(
 		fAlternates[fActiveAlternate]->Format());
 	size_t channelCount = format->fNumChannels;
+	// (what the media node gets: 4 bytes for a packed 3-byte sample)
+	uint32 subframeSize = fMediaFrameSize / channelCount;
 
 	// Fill only what the caller has room for: Buffers holds
 	// request_*_buffers rows of request_*_channels entries, and this stream's
@@ -974,13 +1200,13 @@ Stream::GetBuffers(multi_buffer_list* List)
 		struct buffer_desc descs[channelCount];
 		for (size_t channel = 0; channel < copyCount; channel++) {
 			// init stride to the same for all buffers
-			uint32 stride = format->fSubframeSize * channelCount;
+			uint32 stride = subframeSize * channelCount;
 			descs[channel].stride = stride;
 
 			size_t bufferSize = (fSamplesCount / kSamplesBufferCount) * stride;
 			descs[channel].base = (char*)fBuffers;
 			descs[channel].base += buffer * bufferSize;
-			descs[channel].base += channel * format->fSubframeSize;
+			descs[channel].base += channel * subframeSize;
 
 			TRACE(DTA, "%d:%d: base:%#010x; stride:%#010x\n", buffer,
 				startChannel + channel, descs[channel].base,
@@ -1015,14 +1241,27 @@ Stream::ExchangeBuffer(multi_buffer_info* Info)
 	if (atomic_get(&fProcessedBuffers) <= 0)
 		return false;
 
+	// the oldest completion not taken yet (if the client fell further behind
+	// than the ring holds, the oldest one that is still there)
+	int32 published = atomic_get(&fCompletionSeq);
+	if (published - fConsumedSeq > (int32)kCompletionRing)
+		fConsumedSeq = published - kCompletionRing;
+	if (published == fConsumedSeq)
+		return false;
+	const completion& entry
+		= fCompletions[fConsumedSeq & (kCompletionRing - 1)];
+	bigtime_t realTime = entry.realTime;
+	size_t cycle = entry.cycle;
+	fConsumedSeq++;
+
 	if (fIsInput) {
-		Info->recorded_real_time = fRealTime;
+		Info->recorded_real_time = realTime;
 		Info->recorded_frames_count += fSamplesCount / kSamplesBufferCount;
-		Info->record_buffer_cycle = fCurrentBuffer;
+		Info->record_buffer_cycle = cycle;
 	} else {
-		Info->played_real_time = fRealTime;
+		Info->played_real_time = realTime;
 		Info->played_frames_count += fSamplesCount / kSamplesBufferCount;
-		Info->playback_buffer_cycle = fCurrentBuffer;
+		Info->playback_buffer_cycle = cycle;
 	}
 
 	atomic_add(&fProcessedBuffers, -1);

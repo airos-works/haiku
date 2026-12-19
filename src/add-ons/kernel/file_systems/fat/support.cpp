@@ -295,6 +295,8 @@ read_label(const msdosfsmount* volume, int fd, const uint8* buffer, char* label)
 		rootDirBytes = (volume->pm_rootdirsize / volume->pm_BlkPerSec) * volume->pm_BytesPerSec;
 
 	uint8* rootDirBuffer = static_cast<uint8*>(calloc(rootDirBytes, sizeof(char)));
+	if (rootDirBuffer == NULL)
+		return B_NO_MEMORY;
 	daddr_t rootDirBlock = volume->pm_rootdirblk;
 	if (fat32 == true)
 		rootDirBlock = cntobn(volume, rootDirBlock);
@@ -369,8 +371,11 @@ check_bootsector(const uint8* bootsector, FatType& _type, bool& _dos33)
 		totalSectors = read32(bootsector, 0x20);
 	uint32 reservedSectors = read16(bootsector, 0xe);
 	uint32 fatCount = bootsector[0x10];
-	uint32 dataSectors
-		= totalSectors - (reservedSectors + (fatCount * sectorsPerFat) + rootDirSectors);
+	uint64 metadataSectors = reservedSectors
+		+ (uint64)fatCount * sectorsPerFat + rootDirSectors;
+	if (metadataSectors >= totalSectors)
+		return B_BAD_VALUE;
+	uint32 dataSectors = totalSectors - (uint32)metadataSectors;
 	uint32 clusterCount = dataSectors / sectorsPerCluster;
 	if (clusterCount < 4085)
 		_type = fat12;
@@ -474,10 +479,13 @@ parse_bpb(msdosfsmount* volume, const bootsector* bootsector, bool dos33)
 		volume->pm_HugeSectors = getulong(b710->bpbHugeSectors);
 		volume->pm_FATsecs = getulong(b710->bpbBigFATsecs);
 			// overwrite the contents of the 16-bit FATsecs BPB field, which would be 0 for FAT32
-		if ((getushort(b710->bpbExtFlags) & FATMIRROR) != 0)
+		if ((getushort(b710->bpbExtFlags) & FATMIRROR) != 0) {
 			volume->pm_curfat = getushort(b710->bpbExtFlags) & FATNUM;
-		else
+		} else {
+			// mirrored FATs: the first one is the active one
+			volume->pm_curfat = 0;
 			volume->pm_flags |= MSDOSFS_FATMIRROR;
+		}
 		volume->pm_rootdirblk = getulong(b710->bpbRootClust);
 		volume->pm_fsinfo = getushort(b710->bpbFSInfo);
 	} else {
@@ -502,16 +510,27 @@ parse_bpb(msdosfsmount* volume, const bootsector* bootsector, bool dos33)
 			status = B_BAD_VALUE;
 		}
 	}
+	if (volume->pm_FATsecs == 0) {
+		INFORM("FAT size of 0\n");
+		status = B_BAD_VALUE;
+	}
+	if (FAT32(volume) && volume->pm_curfat >= volume->pm_FATs) {
+		INFORM("active FAT %u out of range\n", volume->pm_curfat);
+		status = B_BAD_VALUE;
+	}
 	if ((off_t) volume->pm_HugeSectors * volume->pm_BytesPerSec < volume->pm_HugeSectors) {
 		INFORM("sectors overflow\n");
 		status = B_BAD_VALUE;
 	}
+	// A volume that claims more sectors than its partition holds is
+	// mounted read-only by fat_volume_init(), not refused. Some devices size the
+	// partition as the whole disk although it starts at sector 63 (a Denon
+	// DN-HD2500 runs 63 sectors past the end).
 	if (volume->pm_mountp != NULL) {
 		if (static_cast<off_t>(volume->pm_HugeSectors) * volume->pm_BytesPerSec
 			> volume->pm_dev->si_mediasize) {
 			INFORM("sectors past end of vol:  %u sectors on a %" B_PRIdOFF "-byte volume\n",
 				volume->pm_HugeSectors, volume->pm_dev->si_mediasize);
-			status = B_BAD_VALUE;
 		}
 	}
 

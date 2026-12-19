@@ -229,6 +229,7 @@ xfs_lookup(fs_volume *_volume, fs_vnode *_directory, const char *name,
 		delete iterator;
 		return status;
 	}
+	delete iterator;
 
 	TRACE("XFS_LOOKUP: ID: (%ld)\n", *_vnodeID);
 	status = get_vnode(volume->FSVolume(), *_vnodeID, NULL);

@@ -447,6 +447,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fIdlePoweredDown(false),
 		fCmdCompSem(-1),
 		fStopThreads(false),
+		fGone(0),
 		fRootHub(NULL),
 		fPortCount(0),
 		fSlotCount(0),
@@ -723,6 +724,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 
 	memset(fPortSpeeds, 0, sizeof(fPortSpeeds));
 	memset(fStuckWarmResetChange, 0, sizeof(fStuckWarmResetChange));
+	memset(fPortGoneChange, 0, sizeof(fPortGoneChange));
 	memset((void*)fDevices, 0, sizeof(fDevices));
 
 	// "idle_d3 true" for every controller, or "idle_d3 c1:00.4 ..." for
@@ -2234,6 +2236,9 @@ XHCI::SubmitTransfer(Transfer* transfer)
 	if (transfer->TransferPipe()->DeviceAddress() == 1)
 		return fRootHub->ProcessTransfer(this, transfer);
 
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
+
 	TRACE("SubmitTransfer(%p)\n", transfer);
 	Pipe* pipe = transfer->TransferPipe();
 	if ((pipe->Type() & USB_OBJECT_CONTROL_PIPE) != 0)
@@ -2720,8 +2725,9 @@ XHCI::CancelQueuedTransfers(Pipe* pipe, bool force)
 		status_t status = _ClearEndpointRing(endpoint);
 		endpointLocker.Lock();
 
-		if (status == B_OK) {
-			// Remove all TDs from the endpoint.
+		if (status == B_OK || atomic_get(&fGone) != 0) {
+			// Remove all TDs from the endpoint. (A controller that has left
+			// the bus will not touch the ring again.)
 			tdList.TakeFrom(&endpoint->td_list);
 		} else {
 			// We couldn't stop the endpoint. Most likely the device has been
@@ -3954,6 +3960,18 @@ XHCI::_InsertEndpointForPipe(Pipe* pipe)
 		return B_BAD_VALUE;
 
 	if (id > 0) {
+		// The default alternate setting of an interface with isochronous
+		// endpoints reserves no bandwidth, so they have a wMaxPacketSize
+		// of 0 (USB 2.0 § 5.6.3). They cannot move data, so they get no
+		// endpoint context and no controller cookie: transfers queued on
+		// them fail at once, and an alternate setting with bandwidth on
+		// the same endpoint is configured normally when selected.
+		if ((pipe->Type() & USB_OBJECT_ISO_PIPE) != 0
+			&& (pipe->MaxPacketSize() & 0x7ff) == 0) {
+			TRACE("endpoint %d has no bandwidth, not configuring it\n", id);
+			return B_OK;
+		}
+
 		uint32 devicedwslot0 = _ReadContext(&device->device_ctx->slot.dwslot0);
 		if (SLOT_0_NUM_ENTRIES_GET(devicedwslot0) == 1) {
 			uint32 inputdwslot0 = _ReadContext(&device->input_ctx->slot.dwslot0);
@@ -4002,7 +4020,18 @@ XHCI::_InsertEndpointForPipe(Pipe* pipe)
 		_WriteContext(&device->input_ctx->input.addFlags,
 			(1 << endpointNum) | (1 << 0));
 
-		ConfigureEndpoint(device->input_ctx_addr, false, device->slot);
+		// The controller may refuse the endpoint, for example for lack of
+		// bandwidth. Without a controller cookie, transfers on this pipe fail
+		// right away instead of waiting for an endpoint that never runs.
+		status = ConfigureEndpoint(device->input_ctx_addr, false, device->slot);
+		if (status != B_OK) {
+			TRACE_ERROR("unable to enable endpoint %d: %s\n", id,
+				strerror(status));
+			endpointLocker.Unlock();
+			mutex_destroy(&endpoint->lock);
+			memset((void*)endpoint, 0, sizeof(xhci_endpoint));
+			return status;
+		}
 
 		TRACE("device: address 0x%x state 0x%08" B_PRIx32 "\n",
 			device->address, SLOT_3_SLOT_STATE_GET(_ReadContext(
@@ -4436,9 +4465,14 @@ XHCI::ConfigureEndpoint(xhci_endpoint* ep, uint8 slot, uint8 number, uint8 type,
 		// for isochronous endpoints that specifies the maximum ESIT payload.
 		// We don't fetch this yet, so just fall back to the USB2 computation
 		// method if bytesPerInterval is 0.
-		if (speed >= USB_SPEED_SUPERSPEED && bytesPerInterval != 0)
-			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD(bytesPerInterval);
-		else {
+		//
+		// The Mult of a SuperSpeed isochronous endpoint is not programmed
+		// yet, so one burst per service interval is all it gets: more bytes
+		// per interval would not match the context.
+		if (speed >= USB_SPEED_SUPERSPEED && bytesPerInterval != 0) {
+			dwendpoint4 |= ENDPOINT_4_MAXESITPAYLOAD(
+				min_c(bytesPerInterval, ep->max_burst_payload));
+		} else {
 			// Low and full speed endpoints too: a controller that takes
 			// the field at its word (the VL805 does) refuses every transfer
 			// of an endpoint that may move nothing per interval.
@@ -4510,6 +4544,16 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 		return B_BAD_INDEX;
 
 	status->status = status->change = 0;
+	if (atomic_get(&fGone) != 0) {
+		// The controller has left the bus (see _ControllerGone()): report
+		// the port as empty, with one connection change, so that the hub
+		// removes the device on it.
+		if (fPortGoneChange[index]) {
+			fPortGoneChange[index] = false;
+			status->change = PORT_STATUS_CONNECTION;
+		}
+		return B_OK;
+	}
 	if (fPortsDisconnected) {
 		// report all devices as removed while suspending
 		status->change = PORT_STATUS_CONNECTION;
@@ -4537,6 +4581,13 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 	uint32 portStatus = fIdlePoweredDown
 		? fIdlePortStatus[index] : ReadOpReg(XHCI_PORTSC(index));
 	TRACE("port %" B_PRId8 " status=0x%08" B_PRIx32 "\n", index, portStatus);
+	if (portStatus == 0xffffffff && !fIdlePoweredDown && _ControllerGone()) {
+		// All ones would read as connected, enabled and over current, with
+		// every change bit set.
+		fPortGoneChange[index] = false;
+		status->change = PORT_STATUS_CONNECTION;
+		return B_OK;
+	}
 
 	// build the status
 	switch (PS_SPEED_GET(portStatus)) {
@@ -4600,6 +4651,8 @@ XHCI::SetPortFeature(uint8 index, uint16 feature)
 	TRACE("set port feature index %u feature %u\n", index, feature);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
 	if (_IsDisabledSuperSpeedPort(index))
 		return B_OK;
 
@@ -4658,6 +4711,8 @@ XHCI::ClearPortFeature(uint8 index, uint16 feature)
 	TRACE("clear port feature index %u feature %u\n", index, feature);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
 	if (_IsDisabledSuperSpeedPort(index)) {
 		// Only acknowledge changes, so that they do not come back.
 		uint32 portStatus = ReadOpReg(XHCI_PORTSC(index));
@@ -4742,6 +4797,9 @@ XHCI::ControllerHalt()
 }
 
 
+static const bigtime_t kResetTimeout = 10000000;
+
+
 status_t
 XHCI::ControllerReset()
 {
@@ -4749,17 +4807,49 @@ XHCI::ControllerReset()
 		ReadOpReg(XHCI_CMD), ReadOpReg(XHCI_STS));
 	WriteOpReg(XHCI_CMD, ReadOpReg(XHCI_CMD) | CMD_HCRST);
 
-	if (WaitOpBits(XHCI_CMD, CMD_HCRST, 0) != B_OK) {
-		TRACE_ERROR("ControllerReset() failed CMD_HCRST\n");
+	// The specification sets no limit for the reset; Linux waits up to
+	// 10 seconds for HCRST and for CNR.
+	if (WaitOpBits(XHCI_CMD, CMD_HCRST, 0, kResetTimeout) != B_OK) {
+		TRACE_ERROR("ControllerReset() failed CMD_HCRST, sts: 0x%" B_PRIx32
+			"\n", ReadOpReg(XHCI_STS));
 		return B_ERROR;
 	}
 
-	if (WaitOpBits(XHCI_STS, STS_CNR, 0) != B_OK) {
+	if (WaitOpBits(XHCI_STS, STS_CNR, 0, kResetTimeout) != B_OK) {
 		TRACE_ERROR("ControllerReset() failed STS_CNR\n");
 		return B_ERROR;
 	}
 
 	return B_OK;
+}
+
+
+/*!	Returns whether the controller has left the bus. A controller behind a
+	Thunderbolt bridge is powered off by the firmware when the last device is
+	unplugged from its port, and its registers then read as all ones, which
+	no real status register holds. Without this, the root hub reports all its
+	ports as connected and over current over and over, and every command and
+	transfer waits for its timeout. Once the controller is gone, the root hub
+	reports each port as disconnected once, so that the devices behind it are
+	removed, and commands and transfers fail at once.
+	Not to be asked while the controller is in D3 (fIdlePoweredDown): it
+	reads all ones then too.
+*/
+bool
+XHCI::_ControllerGone()
+{
+	if (atomic_get(&fGone) != 0)
+		return true;
+	if (ReadOpReg(XHCI_STS) != 0xffffffff)
+		return false;
+
+	for (uint8 i = 0; i < fPortCount; i++)
+		fPortGoneChange[i] = true;
+	if (atomic_get_and_set(&fGone, 1) == 0) {
+		TRACE_ALWAYS("controller is gone (registers read all ones), removing "
+			"its devices\n");
+	}
+	return true;
 }
 
 
@@ -4775,10 +4865,15 @@ XHCI::Interrupt()
 {
 	SpinLocker _(&fSpinlock);
 
-	if (fIdlePoweredDown)
+	if (fIdlePoweredDown || atomic_get(&fGone) != 0)
 		return B_UNHANDLED_INTERRUPT;
 
 	uint32 status = ReadOpReg(XHCI_STS);
+	if (status == 0xffffffff) {
+		// The controller has left the bus: the interrupt is not ours.
+		_ControllerGone();
+		return B_UNHANDLED_INTERRUPT;
+	}
 	uint32 temp = ReadRunReg32(XHCI_IMAN(0));
 	WriteOpReg(XHCI_STS, status);
 	WriteRunReg32(XHCI_IMAN(0), temp);
@@ -4827,6 +4922,8 @@ XHCI::Ring(uint8 slot, uint8 endpoint)
 		// rung again on resume
 		return;
 	}
+	if (atomic_get(&fGone) != 0)
+		return;
 
 	_DeviceMemoryBarrier();
 	WriteDoorReg32(XHCI_DOORBELL(slot), XHCI_DOORBELL_TARGET(endpoint)
@@ -5110,6 +5207,9 @@ XHCI::DumpRing(xhci_trb* trbs, uint32 size)
 status_t
 XHCI::DoCommand(xhci_trb* trb, bool poll)
 {
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
+
 	if (!Lock()) {
 		TRACE("Unable to get lock!\n");
 		return B_ERROR;
@@ -5140,6 +5240,13 @@ XHCI::DoCommand(xhci_trb* trb, bool poll)
 		}
 	} else if (acquire_sem_etc(fCmdCompSem, 1, B_RELATIVE_TIMEOUT,
 			50 * 1000) != B_OK) {
+		if (!fIdlePoweredDown && _ControllerGone()) {
+			// no answer will ever come
+			fCmdAddr = 0;
+			Unlock();
+			return B_DEV_NOT_READY;
+		}
+
 		// We've hit the timeout. In some error cases, interrupts are not
 		// generated; so here we force the event ring to be polled once.
 		release_sem(fEventSem);
@@ -5577,23 +5684,26 @@ XHCI::ReadOpReg(uint32 reg)
 
 
 inline status_t
-XHCI::WaitOpBits(uint32 reg, uint32 mask, uint32 expected)
+XHCI::WaitOpBits(uint32 reg, uint32 mask, uint32 expected, bigtime_t timeout)
 {
-	int loops = 0;
+	bigtime_t start = system_time();
+	bool reported = false;
 	uint32 value = ReadOpReg(reg);
 	while ((value & mask) != expected) {
 		snooze(1000);
 		value = ReadOpReg(reg);
-		if (loops == 100) {
+		bigtime_t waited = system_time() - start;
+		if (!reported && waited > 100000) {
 			TRACE("delay waiting on reg 0x%" B_PRIX32 " match 0x%" B_PRIX32
 				" (0x%" B_PRIX32 ")\n",	reg, expected, mask);
-		} else if (loops > 250) {
+			reported = true;
+		}
+		if (waited > timeout) {
 			TRACE_ERROR("timeout waiting on reg 0x%" B_PRIX32
-				" match 0x%" B_PRIX32 " (0x%" B_PRIX32 ")\n", reg, expected,
-				mask);
+				" match 0x%" B_PRIX32 " (0x%" B_PRIX32 "), value 0x%" B_PRIX32
+				"\n", reg, expected, mask, value);
 			return B_ERROR;
 		}
-		loops++;
 	}
 	return B_OK;
 }
