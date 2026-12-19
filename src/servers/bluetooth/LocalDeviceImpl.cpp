@@ -1737,9 +1737,13 @@ LocalDeviceImpl::ConnectionRequest(struct hci_ev_conn_request* event,
 			serverRd->link_key = LinkKeyUtils::NullKey();
 		}
 
-		serverRd->link_type = event->link_type;
-		serverRd->conn_state = RemoteDevice::CONNECTING;
-		serverRd->outgoing = false;
+		// A SCO or eSCO link rides on the ACL link of the device, which
+		// stays as it is.
+		if (event->link_type == HCI_ACL_CONN) {
+			serverRd->link_type = event->link_type;
+			serverRd->conn_state = RemoteDevice::CONNECTING;
+			serverRd->outgoing = false;
+		}
 		memcpy(serverRd->classOfDevice, event->dev_class, 3 * sizeof(uint8));
 
 		BMessage notice(BT_MSG_NEW_REMOTE_DEVICE);
@@ -1819,9 +1823,14 @@ LocalDeviceImpl::CreateConnection(BMessage* message)
 	rdConn->classOfDevice[1] = (record & 0x0000FF00) >> 8;
 	rdConn->classOfDevice[2] = (record & 0x00FF0000) >> 16;
 
-	rdConn->conn_state = RemoteDevice::CONNECTING;
-	rdConn->link_type = HCI_ACL_CONN;
-	rdConn->outgoing = true;
+	// Asked to connect a device that is connected already (it connected by
+	// itself): the controller answers that the link exists, and the link
+	// must stay up with its handle.
+	if (rdConn->conn_state != RemoteDevice::CONNECTED) {
+		rdConn->conn_state = RemoteDevice::CONNECTING;
+		rdConn->link_type = HCI_ACL_CONN;
+		rdConn->outgoing = true;
+	}
 
 	if (!known)
 		AddRemoteDevice(rdConn);
@@ -1993,6 +2002,15 @@ LocalDeviceImpl::ConnectionComplete(struct hci_ev_conn_complete* event)
 {
 	BMessage reply;
 
+	// SCO and eSCO links ride on the ACL link of the device: its state and
+	// handle are those of the ACL link.
+	if (event->link_type != HCI_ACL_CONN) {
+		CLASSIC_LOG(LE_LOG_INFO, "link type %u to %s: status %#x",
+			event->link_type, bdaddrUtils::ToString(event->bdaddr).String(),
+			event->status);
+		return;
+	}
+
 	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
 	if (rd == NULL && event->status == BT_OK) {
 		rd = new ServerRemoteDevice();
@@ -2056,7 +2074,10 @@ LocalDeviceImpl::ConnectionComplete(struct hci_ev_conn_complete* event)
 
 		reply.what = BT_MSG_CONN_COMPLETED;
 	} else {
-		if (rd != NULL) {
+		if (rd != NULL && event->status == BT_ACL_CONNECTION_EXISTS
+			&& rd->conn_state == RemoteDevice::CONNECTED) {
+			// the link we asked for is there already, and stays
+		} else if (rd != NULL) {
 			linkkey_t nullLinkKey = LinkKeyUtils::NullKey();
 			if (LinkKeyUtils::Compare(&rd->link_key, &nullLinkKey))
 				RemoveRemoteDevice(rd);
