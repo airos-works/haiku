@@ -57,7 +57,6 @@
 	if (!IFQ_IS_EMPTY(ifq))					\
 		(*ifp->if_start)(ifp);				\
 } while (0)
-#define delay(us) DELAY(us)
 #define mallocarray(nmemb, size, type, flags) \
 	malloc((size) * (nmemb), (type), (flags))
 #define dma_alloc(size, flags) malloc((size), M_DEVBUF, M_WAITOK)

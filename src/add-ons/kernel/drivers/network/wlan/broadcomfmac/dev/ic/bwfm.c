@@ -48,7 +48,6 @@
 
 #define NBPFILTER 0
 #define IPL_SOFTNET IPL_NET
-#define delay(us) DELAY(us)
 #define htolem32(p, v) (*(uint32_t *)(p) = htole32(v))
 #define ifq_empty(ifq) IFQ_IS_EMPTY(ifq)
 /* the compatibility layer's task queue is shared; task_del() is enough */
