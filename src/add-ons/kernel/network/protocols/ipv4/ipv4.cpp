@@ -1050,6 +1050,28 @@ IPv4Multicast::LeaveGroup(IPv4GroupInterface* state)
 }
 
 
+net_interface*
+IPv4Multicast::AcquireInterface(net_interface* interface)
+{
+	net_interface* acquired = sDatalinkModule->get_interface(sDomain,
+		interface->index);
+	if (acquired != interface) {
+		// the interface is going away, or the index has been reused
+		sDatalinkModule->put_interface(acquired);
+		return NULL;
+	}
+
+	return acquired;
+}
+
+
+void
+IPv4Multicast::ReleaseInterface(net_interface* interface)
+{
+	sDatalinkModule->put_interface(interface);
+}
+
+
 static status_t
 ipv4_delta_group(IPv4GroupInterface* group, int option,
 	net_interface* interface, const in_addr* sourceAddr)
@@ -1134,6 +1156,10 @@ generic_to_ipv4(int option)
 }
 
 
+/*!	Returns the interface the route to the given multicast group uses.
+	The caller gets a reference to the interface, and must release it with
+	put_interface().
+*/
 static net_interface*
 get_multicast_interface(ipv4_protocol* protocol, const in_addr* address)
 {
@@ -1143,8 +1169,12 @@ get_multicast_interface(ipv4_protocol* protocol, const in_addr* address)
 	if (route == NULL)
 		return NULL;
 
-	net_interface* interface = sDatalinkModule->get_interface(sDomain,
-		route->interface_address->interface->index);
+	net_interface* interface = NULL;
+	if (route->interface_address != NULL
+		&& route->interface_address->interface != NULL) {
+		interface = sDatalinkModule->get_interface(sDomain,
+			route->interface_address->interface->index);
+	}
 
 	sDatalinkModule->put_route(sDomain, route);
 	return interface;
@@ -1168,8 +1198,10 @@ ipv4_delta_membership(ipv4_protocol* protocol, int option,
 	if (interface == NULL)
 		return B_DEVICE_NOT_FOUND;
 
-	return ipv4_delta_membership(protocol, option, interface,
+	status_t status = ipv4_delta_membership(protocol, option, interface,
 		groupAddr, sourceAddr);
+	sDatalinkModule->put_interface(interface);
+	return status;
 }
 
 
@@ -1184,7 +1216,6 @@ ipv4_generic_delta_membership(ipv4_protocol* protocol, int option,
 
 	const in_addr* groupAddr = &((const sockaddr_in*)_groupAddr)->sin_addr;
 
-	// TODO: this is broken and leaks references
 	net_interface* interface;
 	if (index == 0)
 		interface = get_multicast_interface(protocol, groupAddr);
@@ -1198,8 +1229,10 @@ ipv4_generic_delta_membership(ipv4_protocol* protocol, int option,
 	if (_sourceAddr != NULL)
 		sourceAddr = &((const sockaddr_in*)_sourceAddr)->sin_addr;
 
-	return ipv4_delta_membership(protocol, generic_to_ipv4(option), interface,
-		groupAddr, sourceAddr);
+	status_t status = ipv4_delta_membership(protocol,
+		generic_to_ipv4(option), interface, groupAddr, sourceAddr);
+	sDatalinkModule->put_interface(interface);
+	return status;
 }
 
 
@@ -1842,7 +1875,9 @@ ipv4_send_data(net_protocol* _protocol, net_buffer* buffer)
 		if (route == NULL)
 			return ENETUNREACH;
 
-		return sDatalinkModule->send_routed_data(route, buffer);
+		status_t status = sDatalinkModule->send_routed_data(route, buffer);
+		sDatalinkModule->put_route(sDomain, route);
+		return status;
 	}
 
 	return sDatalinkModule->send_data(protocol, sDomain, buffer);
@@ -1958,7 +1993,8 @@ ipv4_receive_data(net_buffer* buffer)
 	uint16 packetLength = header.TotalLength();
 	headerLength = header.HeaderLength();
 	if (packetLength > buffer->size
-		|| headerLength < sizeof(ipv4_header)) {
+		|| headerLength < sizeof(ipv4_header)
+		|| packetLength < headerLength) {
 		NET_STAT_INC(gStackModule, ip_header_errors);
 		return B_BAD_DATA;
 	}

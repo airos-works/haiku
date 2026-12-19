@@ -99,6 +99,10 @@ static mutex sParentLock;
 	// guards net_socket_private::parent for readers that do not hold the
 	// parent's lock; nothing else is locked while it is held
 
+// The smallest SO_SNDBUF and SO_RCVBUF an application can set: a size of
+// zero would mean no limit at all (kMaxSocketBufferSize is the largest).
+static const int32 kMinSocketBufferSize = 1024;
+
 
 net_socket_private::net_socket_private()
 	:
@@ -208,6 +212,17 @@ net_socket_private::IsChildOf(net_socket_private* parent)
 
 
 //	#pragma mark -
+
+
+static int32
+clamp_socket_buffer_size(int32 size)
+{
+	if (size < kMinSocketBufferSize)
+		return kMinSocketBufferSize;
+	if ((uint32)size > kMaxSocketBufferSize)
+		return kMaxSocketBufferSize;
+	return size;
+}
 
 
 static status_t
@@ -1699,16 +1714,16 @@ socket_set_option(net_socket* socket, int level, int option, const void* value,
 			if (length != sizeof(uint32))
 				return B_BAD_VALUE;
 
-			socket->send.buffer_size = min_c(*(const uint32*)value,
-				kMaxSocketBufferSize);
+			socket->send.buffer_size
+				= clamp_socket_buffer_size(*(const int32*)value);
 			return B_OK;
 
 		case SO_RCVBUF:
 			if (length != sizeof(uint32))
 				return B_BAD_VALUE;
 
-			socket->receive.buffer_size = min_c(*(const uint32*)value,
-				kMaxSocketBufferSize);
+			socket->receive.buffer_size
+				= clamp_socket_buffer_size(*(const int32*)value);
 			return B_OK;
 
 		case SO_SNDLOWAT:
@@ -1797,6 +1812,15 @@ int
 socket_setsockopt(net_socket* socket, int level, int option, const void* value,
 	int length)
 {
+	// Clamp the buffer sizes before any protocol sees them, so that no
+	// protocol sizes its queues from an unchecked value.
+	int clampedSize;
+	if (level == SOL_SOCKET && (option == SO_SNDBUF || option == SO_RCVBUF)
+		&& length == (int)sizeof(int)) {
+		clampedSize = clamp_socket_buffer_size(*(const int*)value);
+		value = &clampedSize;
+	}
+
 	return socket->first_protocol->module->setsockopt(socket->first_protocol,
 		level, option, value, length);
 }
