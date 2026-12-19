@@ -698,29 +698,35 @@ DHCPClient::_Negotiate()
 		return status;
 	}
 
+	// If we were asked to quit, the interface is being configured anew.
+	if (fNegotiateThread == -1)
+		return status;
+
 	return _SendConfiguration();
 }
 
 
 /*!	Hands the lease to the net_server: interface address, mask, broadcast
 	and default route, then the resolver configuration.
+
+	The replies are not waited for: the net_server may be waiting to lock our
+	looper to quit it (the interface is being configured anew), while the
+	negotiator thread holds that lock, so a synchronous send hung both, and
+	with them everything else that talks to the net_server. The net_server
+	ignores the configuration of a looper that is no longer in charge of the
+	device (see NetServer::_IsFromLooperForDevice()).
 */
 status_t
 DHCPClient::_SendConfiguration()
 {
 	// configure interface
-	BMessage reply;
-	status_t status = Target().SendMessage(&fConfiguration, &reply);
-	if (status == B_OK)
-		status = reply.FindInt32("status", &fStatus);
+	status_t status = Target().SendMessage(&fConfiguration, this);
 
 	// configure resolver
-	reply.MakeEmpty();
 	fResolverConfiguration.RemoveName("device");
 	fResolverConfiguration.AddString("device", Device());
-	status = Target().SendMessage(&fResolverConfiguration, &reply);
 	if (status == B_OK)
-		status = reply.FindInt32("status", &fStatus);
+		status = Target().SendMessage(&fResolverConfiguration, this);
 	return status;
 }
 
@@ -1273,6 +1279,10 @@ DHCPClient::MessageReceived(BMessage* message)
 			Start();
 			break;
 		}
+
+		case B_REPLY:
+			// the net_server's replies to the configuration messages
+			break;
 
 		default:
 			BHandler::MessageReceived(message);

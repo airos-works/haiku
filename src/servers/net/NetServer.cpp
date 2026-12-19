@@ -89,6 +89,8 @@ private:
 			status_t			_WriteResolverConfiguration();
 			bool				_QuitLooperForDevice(const char* device);
 			AutoconfigLooper*	_LooperForDevice(const char* device);
+			bool				_IsFromLooperForDevice(const BMessage& message,
+									const char* device);
 			status_t			_ConfigureDevice(const char* path);
 			void				_ConfigureDevices(const char* path,
 									BStringList& devicesAlreadyConfigured,
@@ -217,7 +219,13 @@ NetServer::MessageReceived(BMessage* message)
 
 		case kMsgConfigureResolver:
 		{
-			status_t status = _ConfigureResolver(*message);
+			// The auto-configuration client does not wait for the reply.
+			// Ignore its message if the interface has been configured anew
+			// since.
+			status_t status = B_INTERRUPTED;
+			if (_IsFromLooperForDevice(*message,
+					message->GetString("device", "")))
+				status = _ConfigureResolver(*message);
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -454,6 +462,11 @@ NetServer::_ConfigureInterface(BMessage& message)
 	bool autoConfigured = false;
 	if (message.FindBool("auto_configured", &autoConfigured) == B_OK
 			&& autoConfigured) {
+		// The auto-configuration client does not wait for the reply. Ignore
+		// its message if the interface has been configured anew since.
+		if (!_IsFromLooperForDevice(message, name))
+			return B_INTERRUPTED;
+
 		flags |= IFF_AUTO_CONFIGURED;
 	} else {
 		_QuitLooperForDevice(name);
@@ -768,6 +781,28 @@ NetServer::_LooperForDevice(const char* device)
 		return NULL;
 
 	return iterator->second;
+}
+
+
+/*!	Returns whether \a message may configure \a device. The DHCPv4 client
+	does not wait for the reply to its configuration, and names its looper as
+	the reply target instead: such a message is only accepted from the
+	auto-configuration looper currently in charge of \a device (not from one
+	that has been quit, nor from a client that has been deleted since).
+	Messages sent without a reply target reply to net_server itself, and those
+	of other teams are not from a looper of ours: both are always accepted.
+*/
+bool
+NetServer::_IsFromLooperForDevice(const BMessage& message, const char* device)
+{
+	BMessenger returnAddress = message.ReturnAddress();
+	if (!returnAddress.IsTargetLocal())
+		return true;
+
+	BLooper* looper = NULL;
+	returnAddress.Target(&looper);
+	return looper == this || (looper != NULL
+		&& looper == _LooperForDevice(device));
 }
 
 

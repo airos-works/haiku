@@ -156,7 +156,9 @@ AutoconfigLooper::_ConfigureIPv4Failed()
 	address.AddString("address", string);
 	message.AddMessage("address", &address);
 
-	fTarget.SendMessage(&message);
+	// Name ourselves as the reply target: the net_server only takes an
+	// auto-configuration from the looper in charge of the device.
+	fTarget.SendMessage(&message, this);
 }
 
 
