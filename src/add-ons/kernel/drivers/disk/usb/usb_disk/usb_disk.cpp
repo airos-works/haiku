@@ -1014,10 +1014,11 @@ usb_disk_request_sense(device_lun* lun, err_act* _action)
 	}
 
 	if (parameter.additional_sense_code == SCSI_ASC_MEDIUM_NOT_PRESENT
+		&& lun->device_type != B_CD && lun->device_type != B_OPTICAL
 		&& !lun->card_slot && !lun->ejected) {
 		// USB sticks always have their medium unless we ejected it, so a unit
 		// that can be empty is a memory card slot, even when it calls itself
-		// a "USB DISK".
+		// a "USB DISK". (An optical drive without a disc is just that.)
 		lun->card_slot = true;
 		TRACE_ALWAYS("lun %" B_PRIu8 " reports no medium, it is a card slot\n",
 			lun->logical_unit_number);
