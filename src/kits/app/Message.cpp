@@ -1400,8 +1400,11 @@ BMessage::Unflatten(const char* flatBuffer)
 		return B_BAD_VALUE;
 
 	uint32 format = *(uint32*)flatBuffer;
-	if (format != MESSAGE_FORMAT_HAIKU)
-		return BPrivate::MessageAdapter::Unflatten(format, this, flatBuffer);
+	if (format != MESSAGE_FORMAT_HAIKU) {
+		status_t status = BPrivate::MessageAdapter::Unflatten(format, this,
+			flatBuffer);
+		return status == B_OK ? _ValidateMessage() : status;
+	}
 
 	// This is how a message read from a port is unflattened: it may have its
 	// fields and data in an area (see _SendMessage()).
@@ -1430,8 +1433,13 @@ BMessage::_Unflatten(BDataIO* stream, bool mayReferenceArea)
 
 	uint32 format = 0;
 	stream->Read(&format, sizeof(uint32));
-	if (format != MESSAGE_FORMAT_HAIKU)
-		return BPrivate::MessageAdapter::Unflatten(format, this, stream);
+	if (format != MESSAGE_FORMAT_HAIKU) {
+		// The other formats are converted with AddData(), which takes any
+		// data: check the result as a native message would be checked.
+		status_t status = BPrivate::MessageAdapter::Unflatten(format, this,
+			stream);
+		return status == B_OK ? _ValidateMessage() : status;
+	}
 
 	// native message unflattening
 
