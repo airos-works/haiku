@@ -319,7 +319,8 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 	if (fFragmentCount >= kMaxFragmentsPerPacket)
 		return B_NO_MEMORY;
 	fFragmentCount++;
-	fMemory += datagram_charge(buffer);
+	const size_t charge = datagram_charge(buffer);
+	fMemory += charge;
 
 	// Search for a position in the list to insert the fragment
 
@@ -340,6 +341,8 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 	if (previous != NULL && previous->fragment.start <= start
 		&& previous->fragment.end >= end) {
 		// we do, so we can just drop this fragment
+		fFragmentCount--;
+		fMemory -= charge;
 		gBufferModule->free(buffer);
 		return B_OK;
 	}
@@ -360,6 +363,14 @@ FragmentPacket::AddFragment(uint16 start, uint16 end, net_buffer* buffer,
 		TRACE("    remove trailer %d bytes", end - next->fragment.start);
 		gBufferModule->remove_trailer(buffer, end - next->fragment.start);
 		end = next->fragment.start;
+	}
+
+	if (start >= end) {
+		// the fragments before and after it already hold all of its data
+		fFragmentCount--;
+		fMemory -= charge;
+		gBufferModule->free(buffer);
+		return B_OK;
 	}
 
 	// Now try if we can already merge the fragments together
