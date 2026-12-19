@@ -65,7 +65,9 @@ using namespace BNetworkKit;
 
 
 typedef std::map<std::string, AutoconfigLooper*> LooperMap;
-typedef std::map<std::string, BMessage> ResolverMap;
+typedef std::pair<std::string, std::string> ResolverKey;
+	// device, source (kResolverSourceDHCPv4 and so on)
+typedef std::map<ResolverKey, BMessage> ResolverMap;
 
 
 class NetServer : public BServer {
@@ -687,13 +689,19 @@ NetServer::_ConfigureInterface(BMessage& message)
 status_t
 NetServer::_ConfigureResolver(BMessage& resolverConfiguration)
 {
-	const char* device = resolverConfiguration.GetString("device", "");
-	if (!resolverConfiguration.HasString("nameserver")
-		&& !resolverConfiguration.HasString("domain")) {
-		if (fResolverMap.erase(device) == 0)
+	// Each client of a device (DHCPv4, SLAAC, DHCPv6) owns its own entry,
+	// so that they don't overwrite each other's name servers. A message
+	// without a source comes from DHCPv4.
+	ResolverKey key(resolverConfiguration.GetString("device", ""),
+		resolverConfiguration.GetString(kResolverFieldSource,
+			kResolverSourceDHCPv4));
+	if (!resolverConfiguration.GetBool(kResolverFieldActive, true)
+		|| (!resolverConfiguration.HasString("nameserver")
+			&& !resolverConfiguration.HasString("domain"))) {
+		if (fResolverMap.erase(key) == 0)
 			return B_OK;
 	} else
-		fResolverMap[device] = resolverConfiguration;
+		fResolverMap[key] = resolverConfiguration;
 
 	fResolverConfigured = true;
 	return _WriteResolverConfiguration();
@@ -703,21 +711,45 @@ NetServer::_ConfigureResolver(BMessage& resolverConfiguration)
 void
 NetServer::_ForgetResolver(const char* device)
 {
-	if (fResolverMap.erase(device) != 0)
+	bool changed = false;
+	ResolverMap::iterator iterator
+		= fResolverMap.lower_bound(ResolverKey(device, ""));
+	while (iterator != fResolverMap.end() && iterator->first.first == device) {
+		fResolverMap.erase(iterator++);
+		changed = true;
+	}
+	if (changed)
 		_WriteResolverConfiguration();
+}
+
+
+/*!	The order of the sources of one device in resolv.conf. */
+static int32
+resolver_source_rank(const std::string& source)
+{
+	if (source == kResolverSourceDHCPv4)
+		return 0;
+	if (source == kResolverSourceDHCPv6)
+		return 1;
+	if (source == kResolverSourceSLAAC)
+		return 2;
+	return 3;
 }
 
 
 struct ResolverSource {
 	int32		metric;
 	std::string	device;
+	int32		rank;
 	ResolvConf::Source source;
 
 	bool operator<(const ResolverSource& other) const
 	{
 		if (metric != other.metric)
 			return metric < other.metric;
-		return device < other.device;
+		if (device != other.device)
+			return device < other.device;
+		return rank < other.rank;
 	}
 };
 
@@ -745,7 +777,8 @@ NetServer::_WriteResolverConfiguration()
 	for (ResolverMap::const_iterator iterator = fResolverMap.begin();
 			iterator != fResolverMap.end(); iterator++) {
 		ResolverSource source;
-		source.device = iterator->first;
+		source.device = iterator->first.first;
+		source.rank = resolver_source_rank(iterator->first.second);
 		source.metric = INT32_MAX;
 		if (!source.device.empty()) {
 			BNetworkInterface interface(source.device.c_str());
