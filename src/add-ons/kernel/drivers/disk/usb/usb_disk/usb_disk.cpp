@@ -393,6 +393,7 @@ usb_disk_operation_interrupt(device_lun* lun, uint8* operation,
 		result = usb_disk_transfer_data(device, directionIn, data);
 		if (result != B_OK) {
 			TRACE("Error %s in data phase\n", strerror(result));
+			usb_disk_reset_recovery(device, _action);
 			return result;
 		}
 
@@ -1437,6 +1438,37 @@ usb_disk_device_removed(void* cookie)
 }
 
 
+// A block read or write that failed with the device reset (err_act_retry)
+// is tried again: the failure is usually transient -- under a virtual
+// machine, a host that stopped the emulated device for longer than the data
+// timeout -- and a single I/O error is fatal when it hits a journal. A device
+// that is gone is not retried (usb_disk_reset_recovery() does not ask for a
+// retry then).
+static status_t
+usb_disk_bulk_rw_with_retries(device_lun* lun, uint8* commandBlock,
+	size_t commandLength, const transfer_data& data, size_t* dataLength,
+	bool directionIn)
+{
+	const size_t requested = *dataLength;
+	status_t result = B_ERROR;
+	for (int tries = 0; tries < 4; tries++) {
+		err_act action = err_act_ok;
+		*dataLength = requested;
+		result = usb_disk_operation(lun, commandBlock, commandLength, data,
+			dataLength, directionIn, &action);
+		if (result == B_OK || lun->device->removed
+			|| (action != err_act_retry && action != err_act_many_retries)) {
+			break;
+		}
+		dprintf("usb_disk: %s of %" B_PRIuSIZE " bytes failed (%s), retrying"
+			" after a reset (%d)\n", directionIn ? "read" : "write", requested,
+			strerror(result), tries + 1);
+		snooze(100000 * (tries + 1));
+	}
+	return result;
+}
+
+
 static status_t
 usb_disk_block_read(device_lun* lun, uint64 blockPosition, size_t blockCount,
 	struct transfer_data data, size_t* dataLength)
@@ -1477,7 +1509,8 @@ usb_disk_block_read(device_lun* lun, uint64 blockPosition, size_t blockCount,
 		commandBlock[5] = blockPosition;
 		commandBlock[7] = blockCount >> 8;
 		commandBlock[8] = blockCount;
-		status_t result = usb_disk_operation(lun, commandBlock, 10, data, dataLength, true);
+		status_t result = usb_disk_bulk_rw_with_retries(lun, commandBlock, 10,
+			data, dataLength, true);
 
 		return result;
 	} else {
@@ -1495,7 +1528,8 @@ usb_disk_block_read(device_lun* lun, uint64 blockPosition, size_t blockCount,
 		commandBlock[11] = blockCount >> 16;
 		commandBlock[12] = blockCount >> 8;
 		commandBlock[13] = blockCount;
-		status_t result = usb_disk_operation(lun, commandBlock, 16, data, dataLength, true);
+		status_t result = usb_disk_bulk_rw_with_retries(lun, commandBlock, 16,
+			data, dataLength, true);
 
 		return result;
 	}
@@ -1549,7 +1583,8 @@ usb_disk_block_write(device_lun* lun, uint64 blockPosition, size_t blockCount,
 		commandBlock[5] = blockPosition;
 		commandBlock[7] = blockCount >> 8;
 		commandBlock[8] = blockCount;
-		status_t result = usb_disk_operation(lun, commandBlock, 10, data, dataLength, false);
+		status_t result = usb_disk_bulk_rw_with_retries(lun, commandBlock, 10,
+			data, dataLength, false);
 		if (result == B_OK)
 			lun->should_sync = true;
 
@@ -1569,7 +1604,8 @@ usb_disk_block_write(device_lun* lun, uint64 blockPosition, size_t blockCount,
 		commandBlock[11] = blockCount >> 16;
 		commandBlock[12] = blockCount >> 8;
 		commandBlock[13] = blockCount;
-		status_t result = usb_disk_operation(lun, commandBlock, 16, data, dataLength, false);
+		status_t result = usb_disk_bulk_rw_with_retries(lun, commandBlock, 16,
+			data, dataLength, false);
 		if (result == B_OK)
 			lun->should_sync = true;
 
