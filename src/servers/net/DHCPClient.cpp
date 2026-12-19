@@ -186,6 +186,42 @@ static const uint8 kRequestParameters[] = {
 };
 
 
+/*!	Reads a 32 bit value in network byte order from an option, which need
+	not be aligned.
+*/
+static uint32
+read_uint32(const uint8* data)
+{
+	uint32 value;
+	memcpy(&value, data, sizeof(value));
+	return ntohl(value);
+}
+
+
+/*!	Whether \a data holds an address that can be a host, a router or a name
+	server: not "this network" (0.0.0.0/8), loopback, multicast, the reserved
+	class E or the limited broadcast address.
+*/
+static bool
+is_valid_unicast_ipv4_address(const uint8* data)
+{
+	uint32 host = read_uint32(data);
+	return (host & 0xff000000) != 0
+		&& (host & 0xff000000) != 0x7f000000
+		&& (host & 0xf0000000) != 0xe0000000
+		&& (host & 0xf0000000) != 0xf0000000;
+}
+
+
+/*!	Whether \a data holds a netmask: its ones are contiguous. */
+static bool
+is_valid_ipv4_netmask(const uint8* data)
+{
+	uint32 inverse = ~read_uint32(data);
+	return (inverse & (inverse + 1)) == 0;
+}
+
+
 dhcp_message::dhcp_message(message_type type)
 {
 	// ASSERT(this == offsetof(this, opcode));
@@ -385,6 +421,11 @@ dhcp_message::PrepareMessage(uint8 type)
 uint8*
 dhcp_message::PutOption(uint8* options, message_option option)
 {
+	if (options == NULL || options < this->options
+		|| options >= this->options + sizeof(this->options)) {
+		return NULL;
+	}
+
 	options[0] = option;
 	return options + 1;
 }
@@ -415,7 +456,13 @@ uint8*
 dhcp_message::PutOption(uint8* options, message_option option,
 	const uint8* data, uint32 size)
 {
-	// TODO: check enough space is available
+	// The option, its length byte and data, and room for OPTION_END
+	if (options == NULL || size > 255 || options < this->options
+		|| options > this->options + sizeof(this->options)
+		|| (size_t)(this->options + sizeof(this->options) - options)
+			< 3 + size) {
+		return NULL;
+	}
 
 	options[0] = option;
 	options[1] = size;
@@ -428,6 +475,8 @@ dhcp_message::PutOption(uint8* options, message_option option,
 uint8*
 dhcp_message::FinishOptions(uint8* options)
 {
+	if (options == NULL)
+		return NULL;
 	return PutOption(options, OPTION_END);
 }
 
@@ -514,7 +563,10 @@ DHCPClient::DHCPClient(BMessenger target, const char* device)
 	fKeepLease(false),
 	fLeased(false)
 {
-	fTransactionID = (uint32)system_time() ^ rand();
+	// The transaction ID is all that keeps another host on the network from
+	// answering for the server: don't make it guessable.
+	if (getentropy(&fTransactionID, sizeof(fTransactionID)) != 0)
+		fTransactionID = (uint32)system_time() ^ ((uint32)getpid() << 16);
 
 	BNetworkAddress link;
 	BNetworkInterface interface(device);
@@ -805,6 +857,14 @@ DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message)
 	switch (state) {
 		case SELECTING:
 			if (message->Type() == DHCP_OFFER) {
+				if (!is_valid_unicast_ipv4_address(
+						(const uint8*)&message->your_address)) {
+					syslog(LOG_INFO, "%s: ignoring an offer of %s\n",
+						Device(),
+						_AddressToString(message->your_address).String());
+					return B_BAD_VALUE;
+				}
+
 				state = REQUESTING;
 
 				fAssignedAddress = message->your_address;
@@ -945,7 +1005,11 @@ DHCPClient::_StateTransition(int socket, dhcp_state& state)
 		}
 
 		dhcp_message* message = (dhcp_message*)buffer;
-		if (message->transaction_id != htonl(fTransactionID)
+		if (message->opcode != BOOT_REPLY
+			|| message->hardware_type != ARP_HARDWARE_TYPE_ETHER
+			|| message->hardware_address_length
+				!= discover.hardware_address_length
+			|| message->transaction_id != htonl(fTransactionID)
 			|| !message->HasOptions()
 			|| memcmp(message->mac_address, discover.mac_address,
 				discover.hardware_address_length)) {
@@ -1015,11 +1079,21 @@ DHCPClient::_ParseOptions(dhcp_message& message, BMessage& address,
 
 		switch (option) {
 			case OPTION_ROUTER_ADDRESS:
+				if (!is_valid_unicast_ipv4_address(data)) {
+					syslog(LOG_INFO, "  invalid gateway %s ignored\n",
+						_AddressToString(data).String());
+					break;
+				}
 				syslog(LOG_DEBUG, "  gateway: %s\n",
 					_AddressToString(data).String());
 				address.AddString("gateway", _AddressToString(data));
 				break;
 			case OPTION_SUBNET_MASK:
+				if (!is_valid_ipv4_netmask(data)) {
+					syslog(LOG_INFO, "  invalid netmask %s ignored\n",
+						_AddressToString(data).String());
+					break;
+				}
 				syslog(LOG_DEBUG, "  subnet: %s\n",
 					_AddressToString(data).String());
 				address.AddString("mask", _AddressToString(data));
@@ -1031,21 +1105,30 @@ DHCPClient::_ParseOptions(dhcp_message& message, BMessage& address,
 				break;
 			case OPTION_DOMAIN_NAME_SERVER:
 			{
+				int32 nameserverCount = 0;
 				for (uint32 i = 0; i < size / 4; i++) {
+					if (!is_valid_unicast_ipv4_address(&data[i * 4])) {
+						syslog(LOG_INFO, "  invalid nameserver %s ignored\n",
+							_AddressToString(&data[i * 4]).String());
+						continue;
+					}
 					syslog(LOG_DEBUG, "  nameserver[%d]: %s\n", i,
 						_AddressToString(&data[i * 4]).String());
 					resolverConfiguration.AddString("nameserver",
 						_AddressToString(&data[i * 4]).String());
+					nameserverCount++;
 				}
 				resolverConfiguration.AddInt32("nameserver_count",
-					size / 4);
+					nameserverCount);
 				break;
 			}
 			case OPTION_SERVER_ADDRESS:
 			{
 				syslog(LOG_DEBUG, "  server: %s\n",
 					_AddressToString(data).String());
-				status_t status = fServer.SetAddress(*(in_addr_t*)data);
+				in_addr_t serverAddress;
+				memcpy(&serverAddress, data, sizeof(serverAddress));
+				status_t status = fServer.SetAddress(serverAddress);
 				if (status != B_OK) {
 					syslog(LOG_ERR, "   BNetworkAddress::SetAddress failed with %s!\n",
 						strerror(status));
@@ -1055,19 +1138,19 @@ DHCPClient::_ParseOptions(dhcp_message& message, BMessage& address,
 			}
 
 			case OPTION_ADDRESS_LEASE_TIME:
-				syslog(LOG_DEBUG, "  lease time: %lu seconds\n",
-					ntohl(*(uint32*)data));
-				fLeaseDuration = ntohl(*(uint32*)data) * 1000000LL;
+				syslog(LOG_DEBUG, "  lease time: %" B_PRIu32 " seconds\n",
+					read_uint32(data));
+				fLeaseDuration = read_uint32(data) * 1000000LL;
 				break;
 			case OPTION_RENEWAL_TIME:
-				syslog(LOG_DEBUG, "  renewal time: %lu seconds\n",
-					ntohl(*(uint32*)data));
-				fRenewalDuration = ntohl(*(uint32*)data) * 1000000LL;
+				syslog(LOG_DEBUG, "  renewal time: %" B_PRIu32 " seconds\n",
+					read_uint32(data));
+				fRenewalDuration = read_uint32(data) * 1000000LL;
 				break;
 			case OPTION_REBINDING_TIME:
-				syslog(LOG_DEBUG, "  rebinding time: %lu seconds\n",
-					ntohl(*(uint32*)data));
-				fRebindingDuration = ntohl(*(uint32*)data) * 1000000LL;
+				syslog(LOG_DEBUG, "  rebinding time: %" B_PRIu32 " seconds\n",
+					read_uint32(data));
+				fRebindingDuration = read_uint32(data) * 1000000LL;
 				break;
 
 			case OPTION_HOST_NAME:
@@ -1126,10 +1209,13 @@ DHCPClient::_PrepareMessage(dhcp_message& message, dhcp_state state)
 			next = message.PutOption(next, OPTION_REQUEST_PARAMETERS,
 				kRequestParameters, sizeof(kRequestParameters));
 
-			if (fHostName.Length() > 0) {
-				next = message.PutOption(next, OPTION_HOST_NAME,
+			if (fHostName.Length() > 0 && fHostName.Length() <= 255) {
+				// left out if it doesn't fit
+				uint8* withName = message.PutOption(next, OPTION_HOST_NAME,
 					reinterpret_cast<const uint8*>(fHostName.String()),
 					fHostName.Length());
+				if (withName != NULL)
+					next = withName;
 			}
 			break;
 
@@ -1137,10 +1223,13 @@ DHCPClient::_PrepareMessage(dhcp_message& message, dhcp_state state)
 			next = message.PutOption(next, OPTION_REQUEST_PARAMETERS,
 				kRequestParameters, sizeof(kRequestParameters));
 
-			if (fHostName.Length() > 0) {
-				next = message.PutOption(next, OPTION_HOST_NAME,
+			if (fHostName.Length() > 0 && fHostName.Length() <= 255) {
+				// left out if it doesn't fit
+				uint8* withName = message.PutOption(next, OPTION_HOST_NAME,
 					reinterpret_cast<const uint8*>(fHostName.String()),
 					fHostName.Length());
+				if (withName != NULL)
+					next = withName;
 			}
 
 			if (state == REQUESTING) {
