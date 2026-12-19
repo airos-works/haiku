@@ -715,7 +715,8 @@ MessageAdapter::_UnflattenDanoMessage(uint32 format, BMessage *into,
 	if (format == MESSAGE_FORMAT_DANO_SWAPPED)
 		reader.SetSwap(true);
 
-	ssize_t size;
+	// The sizes in the format are 32 bit, also on 64 bit systems.
+	int32 size;
 	reader(size);
 
 	dano_message_header header;
@@ -836,8 +837,8 @@ MessageAdapter::_UnflattenDanoMessage(uint32 format, BMessage *into,
 				dataOffset = pad_to_8(dataOffset);
 				int32 count = *(int32 *)(fieldBuffer + dataOffset);
 				dataOffset += sizeof(int32);
-				ssize_t totalSize = *(ssize_t *)(fieldBuffer + dataOffset);
-				dataOffset += sizeof(ssize_t);
+				int32 totalSize = *(int32 *)(fieldBuffer + dataOffset);
+				dataOffset += sizeof(int32);
 
 				int32 *endPoints = (int32 *)(fieldBuffer + dataOffset
 					+ totalSize);
