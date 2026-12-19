@@ -937,7 +937,7 @@ busy_page_may_be_modified(vm_page* page)
 */
 static status_t
 write_modified_page_range_synchronously(struct VMCache* cache,
-	uint32 firstPage, uint32 endPage, bool waitForBusyPages)
+	uint32 firstPage, uint32 endPage, bool waitForBusyPages, bool markedOnly)
 {
 	static const int32 kMaxPages = 256;
 	int32 maxPages = cache->MaxPagesPerWrite();
@@ -1015,7 +1015,8 @@ write_modified_page_range_synchronously(struct VMCache* cache,
 				}
 				page = NULL;
 			} else if (page->State() != PAGE_STATE_MODIFIED
-				&& !vm_test_map_modification(page)) {
+				&& (markedOnly ? !page->modified
+					: !vm_test_map_modification(page))) {
 				page = NULL;
 			}
 		}
@@ -1125,11 +1126,13 @@ write_modified_page_range_synchronously(struct VMCache* cache,
 		waited for (for a while), rather than left behind: for those who need
 		the pages to be on disk. Not when the caller has pages of the cache
 		busy itself.
+	\param markedOnly Write only pages already known to be modified, without
+		asking the translation maps of all their mappings.
 	\return The first write error, \c B_OK when all pages could be written.
 */
 status_t
 vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
-	uint32 endPage, bool waitForBusyPages)
+	uint32 endPage, bool waitForBusyPages, bool markedOnly)
 {
 	// Off for now: on a 16-core Xeon with an NVMe disk the asynchronous runs
 	// below still panicked under concurrent fsync() and sync() (a transfer of
@@ -1141,7 +1144,7 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 	static const bool kAsynchronousRuns = false;
 	if (!kAsynchronousRuns || waitForBusyPages) {
 		return write_modified_page_range_synchronously(cache, firstPage,
-			endPage, waitForBusyPages);
+			endPage, waitForBusyPages, markedOnly);
 	}
 
 	// Asynchronous writes, in runs: one is written while the next is
@@ -1160,7 +1163,7 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 			!= B_OK) {
 		delete[] runs;
 		return write_modified_page_range_synchronously(cache, firstPage,
-			endPage, false);
+			endPage, false, markedOnly);
 	}
 
 	PageWriterRun* pendingRun = NULL;
@@ -1179,7 +1182,8 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 				break;
 
 			if (!page->busy && (page->State() == PAGE_STATE_MODIFIED
-					|| vm_test_map_modification(page))) {
+					|| (markedOnly ? page->modified
+						: vm_test_map_modification(page)))) {
 				DEBUG_PAGE_ACCESS_START(page);
 				const bool added = run.AddPage(page);
 				DEBUG_PAGE_ACCESS_END(page);

@@ -64,7 +64,8 @@ phys_addr_t vm_page_max_address();
 phys_addr_t vm_page_min_address();
 
 status_t vm_page_write_modified_page_range(struct VMCache *cache,
-	uint32 firstPage, uint32 endPage, bool waitForBusyPages);
+	uint32 firstPage, uint32 endPage, bool waitForBusyPages,
+	bool markedOnly = false);
 status_t vm_page_write_modified_pages(struct VMCache *cache,
 	bool waitForBusyPages);
 void vm_page_schedule_write_page(struct vm_page *page);
