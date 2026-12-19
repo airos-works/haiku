@@ -341,10 +341,13 @@ receive_csw_interrupt(disk_device* device, interrupt_status_wrapper* status)
 	if (result != B_OK) {
 		TRACE_ALWAYS("waiting for the status interrupt failed: %s\n",
 			strerror(result));
-		// Cancel the transfer and collect the release that the callback
-		// does on cancel, so the semaphore count stays in sync.
+		// Cancel the transfers and collect the releases that the callback
+		// does for each of them, so the semaphore count stays in sync.
+		// Several interrupt transfers are usually queued.
 		gUSBModule->cancel_queued_transfers(device->interrupt);
-		acquire_sem_etc(device->interruptLock, 1, B_RELATIVE_TIMEOUT, 0);
+		while (acquire_sem_etc(device->interruptLock, 1, B_RELATIVE_TIMEOUT, 0)
+				== B_OK) {
+		}
 		return result;
 	}
 
@@ -776,10 +779,18 @@ usb_disk_send_diagnostic(device_lun* lun)
 	Everything after it divides by the block size and sizes buffers with it,
 	and it is whatever the device (a card reader's firmware, a damaged stick)
 	put there.
+	Some optical drives report 0, 2340 or 2352 for an audio or mixed mode
+	CD; like Linux (sr), a CD unit takes these as 2048, so that the disc
+	stays usable.
 */
 static uint32
-usb_disk_block_size(uint32 reported)
+usb_disk_block_size(device_lun* lun, uint32 reported)
 {
+	if (lun->device_type == B_CD
+		&& (reported == 0 || reported == 2340 || reported == 2352)) {
+		return 2048;
+	}
+
 	if (reported == 0) {
 		// Such devices exist, and their blocks are 512 bytes (Linux takes
 		// them so, too: "Sector size 0 reported, assuming 512").
@@ -815,7 +826,7 @@ usb_disk_same_capacity(device_lun* lun)
 	if (result != B_OK || dataLength != sizeof(parameter))
 		return false;
 
-	uint32 blockSize = usb_disk_block_size(
+	uint32 blockSize = usb_disk_block_size(lun,
 		B_BENDIAN_TO_HOST_INT32(parameter.logical_block_length));
 	uint32 lastBlock
 		= B_BENDIAN_TO_HOST_INT32(parameter.last_logical_block_address);
@@ -1118,7 +1129,7 @@ usb_disk_update_capacity_16(device_lun* lun)
 		if (dataLength < offsetof(scsi_read_capacity_16_parameter, reserved))
 			result = B_BAD_DATA;
 		else {
-			blockSize = usb_disk_block_size(
+			blockSize = usb_disk_block_size(lun,
 				B_BENDIAN_TO_HOST_INT32(parameter.logical_block_length));
 			if (blockSize == 0)
 				result = B_BAD_DATA;
@@ -1191,7 +1202,7 @@ usb_disk_update_capacity(device_lun* lun)
 				dataLength);
 			result = B_BAD_DATA;
 		} else {
-			blockSize = usb_disk_block_size(
+			blockSize = usb_disk_block_size(lun,
 				B_BENDIAN_TO_HOST_INT32(parameter.logical_block_length));
 			if (blockSize == 0) {
 				TRACE_ALWAYS("unusable block size %" B_PRIu32 "\n",
