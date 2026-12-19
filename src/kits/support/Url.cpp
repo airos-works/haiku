@@ -1184,7 +1184,10 @@ BUrl::SetAuthority(const BString& authority)
 	fHasUserName = false;
 	fHasPassword = false;
 
-	bool hasUsernamePassword = B_ERROR != fAuthority.FindFirst('@');
+	// The user information ends at the last '@', as in the WHATWG URL
+	// parser: "http://a@b.com@c.com/" is for host c.com, not b.com.
+	int32 lastAt = authority.FindLast('@');
+	bool hasUsernamePassword = lastAt >= 0;
 	authority_parse_state state = AUTHORITY_USERNAME;
 	int32 offset = 0;
 	int32 length = authority.Length();
@@ -1197,8 +1200,10 @@ BUrl::SetAuthority(const BString& authority)
 			case AUTHORITY_USERNAME:
 			{
 				if (hasUsernamePassword) {
-					int32 end_username = char_offset_until_fn_false(
-						authority_c, length, offset, _IsUsernameChar);
+					int32 end_username = offset;
+					while (end_username < lastAt
+						&& authority_c[end_username] != ':')
+						end_username++;
 
 					SetUserName(BString(&authority_c[offset],
 						end_username - offset));
@@ -1215,8 +1220,7 @@ BUrl::SetAuthority(const BString& authority)
 			{
 				if (hasUsernamePassword && ':' == authority[offset]) {
 					offset++; // move past the delimiter
-					int32 end_password = char_offset_until_fn_false(
-						authority_c, length, offset, _IsPasswordChar);
+					int32 end_password = lastAt;
 
 					SetPassword(BString(&authority_c[offset],
 						end_password - offset));
