@@ -2773,8 +2773,15 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 
 	if ((segment.flags & TCP_FLAG_ACKNOWLEDGE) != 0
 		&& (fInitialSendSequence >= segment.acknowledge
-			|| fSendMax < segment.acknowledge))
+			|| fSendMax < segment.acknowledge)) {
+		// RFC 9293 section 3.10.7.3: an unacceptable ACK is answered with
+		// <SEQ=SEG.ACK><CTL=RST>, unless it is itself a RST, which is just
+		// dropped. Either way the SYN is retransmitted: such a RST typically
+		// comes from a peer's TIME_WAIT endpoint of an earlier connection.
+		if ((segment.flags & TCP_FLAG_RESET) != 0)
+			return DROP;
 		return DROP | RESET;
+	}
 
 	if (segment.flags & TCP_FLAG_RESET) {
 		_HandleReset(ECONNREFUSED);
