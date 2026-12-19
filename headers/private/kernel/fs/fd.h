@@ -95,6 +95,8 @@ extern struct file_descriptor *alloc_fd(void);
 extern int new_fd_etc(struct io_context *, struct file_descriptor *,
 	int firstIndex);
 extern int new_fd(struct io_context *, struct file_descriptor *);
+extern int dup_fd_etc(struct io_context *, struct file_descriptor *,
+	int firstIndex);
 extern int new_fd_flags(struct io_context *, struct file_descriptor *, int flags);
 // Copy out the number while holding the table lock, before publication. A
 // failed copy publishes nothing and leaves descriptor ownership with caller.

@@ -6926,7 +6926,7 @@ common_fcntl(int fd, int op, size_t argument, bool kernel)
 		case F_DUPFD_CLOEXEC:
 		case F_DUPFD_CLOFORK:
 		{
-			status = new_fd_etc(context, descriptor.Get(), (int)argument);
+			status = dup_fd_etc(context, descriptor.Get(), (int)argument);
 			if (status >= 0) {
 				rw_lock_write_lock(&context->lock);
 				if (op == F_DUPFD_CLOEXEC)
