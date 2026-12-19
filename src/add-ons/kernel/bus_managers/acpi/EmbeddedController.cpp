@@ -658,8 +658,11 @@ EcGpeQueryHandler(void* context)
 		// An EC that raises events without pause would keep us here and
 		// starve the GPE methods queued behind us. Continue from a fresh
 		// queue entry instead; the pending count stays above zero, so
-		// EcGpeHandler() does not queue another one meanwhile.
+		// EcGpeHandler() does not queue another one meanwhile. Not when
+		// EcSpaceHandler() calls us directly during startup, shutdown or
+		// suspend: the rest of the burst must not be left for later there.
 		if (++queries > kMaxQueriesPerRun
+			&& !(gKernelStartup || gKernelShutdown || sc->ec_suspending)
 			&& AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler, context)
 				== AE_OK) {
 			return;
