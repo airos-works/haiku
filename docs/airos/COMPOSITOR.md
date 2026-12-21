@@ -389,8 +389,31 @@ path for spanning updates. RADV matched all 10,087,704 reference pixels.
 Its 1×20 edit also dropped from 1,280 to 80 bytes. Tracked comparison and
 staging ran below the timer resolution in the median sample. After the
 source budget change, all four placements passed again with combined
-medians of 0.818–0.847 ms. The full desktop still needs separate testing
-for per-output timing, switching and capture.
+medians of 0.818–0.847 ms.
+
+**Live desktop, 22 December 2026.** After restarting with `faa94b2429`,
+app_server logged direct Vulkan presentation on RADV. All three panels
+retained 175% scaling. A temporary test repainted a 420×300 logical window
+five times at each of four positions. After each repaint it queried the
+last Vulkan presentation and sampled 180 interior points in a device-size
+screen capture. On a separate workspace, both runs returned 20 correct
+captures each. Both sampled direct presentation 4/5 times on the left
+panel, 4/5 in the center and 5/5 on the right. All five updates spanning
+the left and center panels used buffered presentation in each run.
+
+On the original workspace four of the first five left-panel captures
+missed the expected color during startup. All 40 captures on two later
+runs matched. With Summit open, those later runs reported buffered Vulkan
+at every sample, even for a window inside one panel. The backend query
+is desktop-wide. Check whether including all visible direct clients in
+the damage spans outputs before attributing this to a particular app.
+
+The direct clipping test saw 122 connections, 115 matching captures and
+the direct write. A panel-sized variant of the transition test observed
+intermediate minimize and restore frames and two windows expanding together
+on Show All. The full-desktop workspace slide exceeds the snapshot limit.
+An eight-second sample with Summit open reported 0.8% total CPU. Check
+sustained frame pacing separately from these functional tests.
 
 ### X399 workstation
 
