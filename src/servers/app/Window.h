@@ -138,6 +138,14 @@ public:
 			status_t			InitCheck() const;
 
 			BRect				Frame() const { return fFrame; }
+			void				RememberSnap(BRect previous, BRect snapped)
+								{ fBeforeSnap = previous; fSnapped = snapped; }
+			BRect				TakeSnapFrame()
+								{
+									BRect result = fFrame == fSnapped ? fBeforeSnap : BRect();
+									fSnapped = BRect();
+									return result;
+								}
 			const char*			Title() const { return fTitle.String(); }
 
 			window_anchor&		Anchor(int32 index);
@@ -666,6 +674,8 @@ private:
 			uint8				fCompositeAlpha;
 			BRegion				fTransparentRegion;
 			BRegion				fDirectRegion;
+			BRect				fBeforeSnap;
+			BRect				fSnapped;
 };
 
 

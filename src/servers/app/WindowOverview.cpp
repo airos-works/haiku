@@ -328,6 +328,8 @@ WindowOverview::Prepare(Desktop* desktop, RenderingBuffer* target,
 		return false;
 
 	float t = std::min(1.0f, float(system_time() - fStart) / kTransitionTime);
+	if (!(DesktopSettings(desktop).CompositorEffects() & kAnimatePreviews))
+		t = 1;
 	float remaining = (1 - t) * (1 - t) * (1 - t);
 	float scale = desktop->HWInterface()->RenderScaleFactor();
 	if (fClosing) {

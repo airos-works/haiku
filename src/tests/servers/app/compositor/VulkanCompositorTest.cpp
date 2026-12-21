@@ -294,6 +294,81 @@ check_partial(GPU& gpu)
 }
 
 
+// A padded framebuffer with an incomplete last cache line. Cover changes
+// that span a boundary, and enough disjoint updates to exercise batching.
+static void
+check_sparse(GPU& gpu)
+{
+	const uint32_t width = 131, height = 65, pitch = 144;
+	std::vector<uint32_t> pixels(pitch * height, 0xff112233);
+	for (uint32_t pass = 0; pass < 5; pass++) {
+		if (pass == 1)
+			pixels[width - 1]++;
+		if (pass == 2) {
+			pixels[pitch + 15]++;
+			pixels[pitch + 16]++;
+		}
+		if (pass == 3) {
+			for (uint32_t y = 0; y < height; y += 2)
+				pixels[y * pitch + (y * 11) % width]++;
+		}
+		if (pass == 4)
+			pixels[width]++;
+		CHECK(gpu.Begin(width, height, width * height));
+		GPU::Draw image = {};
+		image.op = GPU::WINDOW;
+		image.alpha = 255;
+		image.width = image.pitch = width;
+		image.height = height;
+		CHECK(gpu.Surface(6000, pass + 1, pixels.data(), width, height, pitch * 4,
+			image.offset));
+		if (PresentationTest::Cached(gpu)) {
+			if (pass == 1)
+				CHECK(gpu.Uploaded() == 12);
+			if (pass == 2)
+				CHECK(gpu.Uploaded() == 128);
+			if (pass == 4)
+				CHECK(gpu.Uploaded() == 0);
+		}
+		CHECK(gpu.Dispatch(image));
+		CHECK(gpu.Finish());
+		for (uint32_t y = 0; y < height; y++) {
+			CHECK(!memcmp(gpu.Pixels() + y * width, pixels.data() + y * pitch, width * 4));
+		}
+	}
+	printf("PASS: sparse uploads, cache line boundaries, disjoint rows and padding\n");
+}
+
+
+static void
+measure_damage(GPU& gpu)
+{
+	const uint32_t width = 1920, height = 1280;
+	std::vector<uint32_t> pixels(width * height, 0xffaabbcc);
+	std::vector<double> comparison;
+	uint64_t uploaded = 0;
+	for (uint32_t pass = 0; pass < 25; pass++) {
+		uint32_t x = (pass * 53) % width;
+		for (uint32_t y = 500; y < 520; y++)
+			pixels[width * y + x]++;
+		// The previous benchmark left another full image in the cache.
+		CHECK(gpu.Begin(width, height, 2 * width * height));
+		uint32_t offset;
+		auto start = Clock::now();
+		CHECK(gpu.Surface(7000, pass + 1, pixels.data(), width, height, width * 4, offset));
+		if (pass > 3) {
+			comparison.push_back(milliseconds(start));
+			uploaded += gpu.Uploaded();
+		}
+		CHECK(gpu.Finish(false));
+	}
+	std::sort(comparison.begin(), comparison.end());
+	printf("1920x1280, 1x20 edit: median host comparison and staging %.3f ms, "
+		"average %llu bytes uploaded\n", comparison[comparison.size() / 2],
+		(unsigned long long)(uploaded / comparison.size()));
+}
+
+
 static void
 check_scale(GPU& gpu)
 {
@@ -469,7 +544,12 @@ check_blur(GPU& gpu)
 		CHECK(gpu.Surface(2000 + width, 1, src.data(), width, height, pitch * 4,
 			image.offset));
 		CHECK(gpu.Dispatch(image));
-		CHECK(gpu.Blur());
+		CHECK(!gpu.Blur({1, 0, (uint32_t)width, 1}));
+		CHECK(!gpu.Blur({0, UINT32_MAX, 1, 1}));
+		CHECK(!gpu.Blur({0, 0, 0, 1}));
+		int inset = width == 813 ? 13 : 0;
+		CHECK(gpu.Blur({(uint32_t)inset, (uint32_t)inset,
+			(uint32_t)(width - 2 * inset), (uint32_t)(height - 2 * inset)}));
 		// A foreground drawn after the blur should remain sharp.
 		GPU::Draw panel = {};
 		panel.op = GPU::FILL;
@@ -479,13 +559,34 @@ check_blur(GPU& gpu)
 		panel.width = panel.height = 1;
 		CHECK(gpu.Dispatch(panel));
 		CHECK(gpu.Finish());
-		CHECK(BackdropBlur::Apply(src.data(), width, height, pitch * 4));
+		std::vector<uint32_t> original;
+		if (inset != 0)
+			original = src;
+		CHECK(BackdropBlur::Apply(src.data() + inset * (pitch + 1), width - 2 * inset,
+			height - 2 * inset, pitch * 4));
 		src[panel.y * pitch + panel.x] = panel.color;
 		for (int y = 0; y < height; y++) {
 			CHECK(memcmp(src.data() + y * pitch, gpu.Pixels() + y * width,
 				width * 4) == 0);
 			for (int x = width; x < pitch; x++)
 				CHECK(src[y * pitch + x] == 0xdeadbeef);
+		}
+
+		if (inset != 0) {
+			// A cropped render with a three-tile margin must give the
+			// same interior pixels as filtering the entire glass surface.
+			CHECK(gpu.Begin(width, height, src.size(), true));
+			CHECK(gpu.Surface(2000 + width, 1, original.data(), width, height,
+				pitch * 4, image.offset));
+			CHECK(gpu.Dispatch(image));
+			const uint32_t left = inset + 16;
+			const uint32_t top = inset + 24;
+			CHECK(gpu.Blur({left, top, 144, 128}));
+			CHECK(gpu.Finish());
+			for (uint32_t y = top + 24; y < top + 128 - 24; y++) {
+				CHECK(memcmp(src.data() + y * pitch + left + 24,
+					gpu.Pixels() + y * width + left + 24, (144 - 48) * 4) == 0);
+			}
 		}
 	}
 	printf("PASS: backdrop blur matches CPU, partial tiles, padding and sharp overlay\n");
@@ -504,6 +605,7 @@ main(int argc, char** argv)
 	printf("Vulkan device: %s\n", gpu.Name());
 	if (argc == 2 && strcmp(argv[1], "--blur-bench") == 0) {
 		measure_blur(gpu);
+		measure_damage(gpu);
 		return 0;
 	}
 	if (argc == 2 && strcmp(argv[1], "--bench") == 0) {
@@ -518,6 +620,7 @@ main(int argc, char** argv)
 	}
 	PresentationTest::Run(gpu);
 	check_partial(gpu);
+	check_sparse(gpu);
 	check_scale(gpu);
 	check_transitions(gpu);
 	check_blur(gpu);
@@ -548,7 +651,7 @@ main(int argc, char** argv)
 		gpu.Barrier();
 		CHECK(gpu.Surface(1, frame < 8 ? 1 : 2, pixels.data(), width, height,
 			pitch * 4, op.offset));
-		uint64_t changed = PresentationTest::Cached(gpu) ? width * 4 : width * height * 4;
+		uint64_t changed = PresentationTest::Cached(gpu) ? 64 : width * height * 4;
 		CHECK(gpu.Uploaded() == (frame == 0 ? width * height * 4 : frame == 8 ? changed : 0));
 		uploaded += gpu.Uploaded();
 		op.op = GPU::WINDOW;

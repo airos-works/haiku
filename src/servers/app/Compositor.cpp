@@ -13,12 +13,16 @@
 
 #include <Autolock.h>
 #include <ByteOrder.h>
+#include <DeskbarPrivate.h>
 #include <String.h>
+#include <WindowPrivate.h>
 
 #include "CompositorScale.h"
 #include "Desktop.h"
+#include "DesktopSettings.h"
 #include "HWInterface.h"
 #include "RenderingBuffer.h"
+#include "ServerApp.h"
 #include "ServerWindow.h"
 #include "Window.h"
 #include "WindowBuffer.h"
@@ -214,10 +218,16 @@ Compositor::_Run()
 			break;
 
 		bool pending = false;
+		bool drew = false;
 		if (fDesktop->LockSingleWindow()) {
-			pending = _CompositeDamage(&pollInterval);
+			pending = _CompositeDamage(&pollInterval, &drew);
 			fDesktop->UnlockSingleWindow();
 		}
+		// An idle direct-window check did not queue a frame. Let real
+		// damage wake us immediately instead of sleeping through retrace.
+		// Keep the retrace throttle during the busy polling interval.
+		if (!pending && !drew && pollInterval > 0)
+			continue;
 		// CPU frames are already queued for the display flush. A direct
 		// frame waits in VRAM. Hold no desktop locks across the blank.
 		if (pending)
@@ -247,7 +257,7 @@ Compositor::_WaitForFrame()
 
 
 bool
-Compositor::_CompositeDamage(bigtime_t* pollInterval)
+Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew)
 {
 	// A synchronous capture must also wait for damage already being drawn.
 	BAutolock locker(fLock);
@@ -276,6 +286,8 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval)
 		// during overview instead of polling clients outside the grid.
 		if (fOverview.Active())
 			break;
+		if (fDesktopShown && !Revealed(window))
+			continue;
 		if (window->IsHidden() || !window->ServerWindow()->IsDirectlyAccessing()
 			|| !window->IsBufferReady() || window->TopLayerStackWindow() != window)
 			continue;
@@ -311,10 +323,12 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval)
 	if (pollInterval != NULL) {
 		// Active clients run at retrace. After a quiet quarter second,
 		// sample less often. Real damage always wakes the semaphore.
-		*pollInterval = polling ? (system_time() - fLastDirectChange > 250000 ? 33333 : 0)
-			: (skippedDirect ? 33333 : B_INFINITE_TIMEOUT);
+		*pollInterval = polling ? (system_time() - fLastDirectChange > 250000 ? 50000 : 0)
+			: (skippedDirect ? 50000 : B_INFINITE_TIMEOUT);
 	}
 	if (damage.CountRects()) {
+		if (drew)
+			*drew = true;
 		fCheckDirect = false;
 		_Composite(damage);
 	}
@@ -352,6 +366,8 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	remaining.IntersectWith(&bounds);
 
 	BRegion screenDamage(remaining);
+	if (fSnapPreview.IsValid())
+		screenDamage.Include(fSnapPreview & bounds.Frame());
 
 	if (fOverview.Active()) {
 		fBlurredPanel = BRect();
@@ -387,6 +403,23 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 
 	DesktopTransition::ScaledLayers scaled;
 	fTransition.Prepare(fDesktop, target, screenDamage, scaled);
+	_PrepareDesktop(screenDamage, (BRect)target->Bounds(), scaled);
+	Window* focus = fDesktop->FocusWindow();
+	fFocusAlpha = 255;
+	if (fFocusToken >= 0 && focus && focus->ServerWindow()->ServerToken() == fFocusToken) {
+		BRect area = focus->Shape().Bounds() & bounds.Frame();
+		if (area.IsValid()) {
+			screenDamage.Include(area);
+			float t = (system_time() - fFocusStart) / 100000.0f;
+			if (t < 1 && !fTransition.Active() && !fDesktopStart && !fDesktopShown) {
+				fFocusAlpha = uint8(255 - 24 * (1 - t) * (1 - t));
+				Composite(BRegion(area));
+			}
+		}
+	}
+	if (fFocusAlpha == 255)
+		fFocusToken = -1;
+
 	Window* panel = _PrepareSwitcher(target, screenDamage, scaled, !useGPU);
 
 	// Freeze the backdrop in the presented image. Subsequent frames only
@@ -404,6 +437,42 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		interface->UnlockParallelAccess();
 		return;
 	}
+	std::vector<Glass> glass;
+	BRect original = screenDamage.Frame();
+	if (blur)
+		glass.push_back({panel, bounds.Frame(), true});
+	else if (!panel && !fTransition.Active() && !fDesktopStart)
+		_PrepareGlass(screenDamage, bounds.Frame(), glass);
+
+	// For a small edit in one frosted surface, present only affected
+	// pixels. The five-tap filter plus bilinear reconstruction can reach
+	// three 8-pixel tiles on each side. Render another three for sampling
+	// and align them to the original grid, so the result never shimmers.
+	BRegion publish;
+	Glass* cropped = NULL;
+	BRect full;
+	if (useGPU && fGPU && !panel && original.IsValid() && !fSnapPreview.IsValid()) {
+		for (Glass& entry : glass) {
+			if (!entry.active)
+				continue;
+			if (cropped || !entry.frame.Contains(original)) {
+				cropped = NULL;
+				break;
+			}
+			cropped = &entry;
+		}
+		if (cropped) {
+			full = cropped->frame;
+			auto snap = [](float value, float origin) {
+				return origin + 8 * floorf((value - origin) / 8);
+			};
+			BRect aligned(snap(original.left, full.left), snap(original.top, full.top),
+				snap(original.right, full.left) + 7, snap(original.bottom, full.top) + 7);
+			publish.Set(aligned.InsetByCopy(-24, -24) & full);
+			cropped->frame = aligned.InsetByCopy(-48, -48) & full;
+			screenDamage.Set(cropped->frame);
+		}
+	}
 	remaining = screenDamage;
 	BPoint offset = fTransition.Offset();
 	if (offset.x != 0 || offset.y != 0) {
@@ -411,25 +480,27 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		visible.OffsetBy(-offset.x, -offset.y);
 		remaining.IntersectWith(&visible);
 	}
-	_BuildLayers(target, remaining, blur ? panel : NULL);
-	if (!useGPU || fGPU == NULL || !_DrawVulkan(screenDamage, scaled)) {
+	_BuildLayers(target, remaining, glass.empty() ? NULL : &glass);
+	if (useGPU && fGPU && _DrawVulkan(cropped ? publish : screenDamage, scaled)) {
+		if (cropped)
+			screenDamage = publish;
+	} else {
+		// The CPU path draws into the live mirror. Never leave temporary
+		// filter margins there if the GPU was unable to submit the frame.
+		if (cropped) {
+			cropped->frame = full;
+			remaining = screenDamage = full;
+			_BuildLayers(target, remaining, &glass);
+		}
 		if (fGPU != NULL && fGPU->Failed()) {
 			debug_printf("app_server: Vulkan compositor failed, using CPU\n");
 			delete fGPU;
 			fGPU = NULL;
 		}
-		_DrawBands(screenDamage);
-		if (fBandFirstLayer != 0) {
-			BackdropBlur::Apply(target->Bits(), target->Width(), target->Height(),
-				target->BytesPerRow());
-			// Draw the panel, including its shadow, over the filtered pixels.
-			remaining.MakeEmpty();
-			fBandLayerCount = fBandFirstLayer;
-			fBandFirstLayer = 0;
-			_DrawBands(BRegion(panel->Shape().Bounds() & bounds.Frame()));
-		}
+		_DrawGlassBands(screenDamage, remaining);
 		uint32 commands = 0;
 		fTransition.Draw(target, scaled, NULL, commands);
+		_DrawSnapPreview(target, NULL);
 	}
 	if (!fPendingPresent.CountRects())
 		interface->InvalidateRegion(screenDamage);
@@ -437,6 +508,214 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	interface->UnlockParallelAccess();
 	if (fTransition.Active())
 		Composite(BRegion(fTransition.Frame()));
+}
+
+
+void
+Compositor::SetSnapPreview(BRect frame)
+{
+	if (frame == fSnapPreview)
+		return;
+	BRegion dirty;
+	if (fSnapPreview.IsValid())
+		dirty.Include(fSnapPreview);
+	if (frame.IsValid())
+		dirty.Include(frame);
+	fSnapPreview = frame;
+	Composite(dirty);
+}
+
+
+bool
+Compositor::_DrawSnapPreview(RenderingBuffer* target, VulkanCompositor* gpu)
+{
+	BRect frame = fSnapPreview & (BRect)target->Bounds();
+	if (!frame.IsValid())
+		return true;
+	const uint32 color = 0xffffce43;
+	const uint32 alpha = 56;
+	int32 edge = (int32)ceilf(2 * fDesktop->HWInterface()->RenderScaleFactor());
+	if (gpu) {
+		VulkanCompositor::Draw draw = {};
+		draw.op = VulkanCompositor::SCALE;
+		draw.alpha = alpha;
+		draw.pitch = draw.table = draw.count = 1;
+		if (!gpu->Surface(UINT64_MAX - 3, 1, &color, 1, 1, 4, draw.offset))
+			return false;
+		auto rect = [&](BRect r) {
+			if (!r.IsValid())
+				return true;
+			draw.x = (int32)r.left;
+			draw.y = (int32)r.top;
+			draw.width = r.IntegerWidth() + 1;
+			draw.height = r.IntegerHeight() + 1;
+			return gpu->Dispatch(draw);
+		};
+		gpu->Barrier();
+		if (!rect(frame))
+			return false;
+		gpu->Barrier();
+		draw.op = VulkanCompositor::FILL;
+		draw.color = color;
+		BRegion border(frame);
+		border.Exclude(frame.InsetByCopy(edge, edge));
+		for (int32 i = 0; i < border.CountRects(); i++) {
+			if (!rect(border.RectAt(i)))
+				return false;
+		}
+		return true;
+	}
+	BRect inside = frame.InsetByCopy(edge, edge);
+	for (int32 y = frame.top; y <= frame.bottom; y++) {
+		uint32* row = (uint32*)((uint8*)target->Bits() + y * target->BytesPerRow());
+		for (int32 x = frame.left; x <= frame.right; x++) {
+			uint32 pixel = color;
+			if (inside.Contains(BPoint(x, y))) {
+				for (int shift = 0; shift < 24; shift += 8) {
+					uint32 a = (color >> shift) & 255;
+					uint32 b = (row[x] >> shift) & 255;
+					uint32 channel = (a * alpha + b * (255 - alpha) + 127) / 255;
+					pixel = (pixel & ~(255u << shift)) | (channel << shift);
+				}
+			}
+			row[x] = pixel;
+		}
+	}
+	return true;
+}
+
+
+void
+Compositor::_RedrawScreen()
+{
+	RenderingBuffer* target = fDesktop->HWInterface()->DrawingBuffer();
+	if (target)
+		Composite(BRegion((BRect)target->Bounds()));
+}
+
+
+void
+Compositor::EffectsChanged()
+{
+	uint32 effects = DesktopSettings(fDesktop).CompositorEffects();
+	if (!(effects & kShowDesktop))
+		EndDesktop();
+	if (!(effects & kSnapWindows))
+		SetSnapPreview(BRect());
+	_RedrawScreen();
+}
+
+
+// Keep Deskbar and the real Tracker desktop interactive. No client is
+// minimized, moved, resized or detached from its other workspaces.
+bool
+Compositor::Revealed(Window* window)
+{
+	return window->Feel() == kDesktopWindowFeel || window->Feel() == kMenuWindowFeel
+		|| window->Feel() == kPasswordWindowFeel || window->Feel() == kWindowScreenFeel
+		|| window->IsModal() || !strcmp(window->ServerWindow()->App()->Signature(), kDeskbarSignature);
+}
+
+
+bool
+Compositor::ToggleDesktop()
+{
+	if (fOverview.Active() || fDesktop->IsDirectScreenLocked() || fDesktop->MouseEventWindow()
+		|| !(DesktopSettings(fDesktop).CompositorEffects() & kShowDesktop))
+		return false;
+
+	int32 space = fDesktop->CurrentWorkspace();
+	Window* desktop = NULL;
+	Window* previous = NULL;
+	for (Window* w = fDesktop->CurrentWindows().FirstWindow(); w; w = w->NextWindow(space)) {
+		if (w->IsHidden())
+			continue;
+		if (w->IsModal() || w->Feel() == kPasswordWindowFeel || w->Feel() == kWindowScreenFeel
+			|| w->Feel() == kMenuWindowFeel)
+			return false;
+		if (w->Feel() == kDesktopWindowFeel)
+			desktop = w;
+		if (w->ServerWindow()->ServerToken() == fDesktopFocus)
+			previous = w;
+	}
+	bool showing = !fDesktopShown;
+	if (!desktop && showing)
+		return false;
+	float from = fDesktopProgress;
+	if (showing) {
+		Window* focus = fDesktop->FocusWindow();
+		fDesktopFocus = focus ? focus->ServerWindow()->ServerToken() : -1;
+		fDesktop->SetFocusWindow(desktop);
+		if (fDesktop->FocusWindow() != desktop)
+			return false;
+	} else {
+		fDesktopShown = false;
+		fDesktop->SetFocusWindow(previous);
+		fDesktopFocus = -1;
+	}
+	fTransition.Cancel();
+	fDesktopShown = showing;
+	fDesktopFrom = from;
+	fDesktopStart = system_time();
+	fPendingPresent.MakeEmpty();
+	_RedrawScreen();
+	return true;
+}
+
+
+void
+Compositor::EndDesktop()
+{
+	if (!fDesktopShown && !fDesktopStart)
+		return;
+	fDesktopShown = false;
+	fDesktopStart = 0;
+	fDesktopProgress = 0;
+	fDesktopFocus = -1;
+	_RedrawScreen();
+}
+
+
+void
+Compositor::_PrepareDesktop(BRegion& damage, BRect bounds,
+	DesktopTransition::ScaledLayers& layers)
+{
+	if (!fDesktopStart)
+		return;
+	float t = std::min(1.0f, (system_time() - fDesktopStart) / 200000.0f);
+	if (!(DesktopSettings(fDesktop).CompositorEffects() & kAnimatePreviews))
+		t = 1;
+	damage.Set(bounds);
+	float goal = fDesktopShown ? 1 : 0;
+	fDesktopProgress = fDesktopFrom + (goal - fDesktopFrom) * t * t * (3 - 2 * t);
+	if (t >= 1) {
+		fDesktopStart = 0;
+		fDesktopProgress = goal;
+		return;
+	}
+	// Translate each window toward its nearest edge. Clip both source
+	// and destination so partial windows cannot reach beyond the target.
+	int32 space = fDesktop->CurrentWorkspace();
+	for (Window* w = fDesktop->CurrentWindows().FirstWindow(); w; w = w->NextWindow(space)) {
+		if (w->IsHidden() || Revealed(w) || !w->IsBufferReady() || w->TopLayerStackWindow() != w)
+			continue;
+		const WindowBuffer& buffer = w->BufferInterface()->Buffer();
+		BRect src = w->CompositeRegion().Frame() & buffer.Frame() & bounds;
+		if (buffer.InitCheck() != B_OK || !src.IsValid())
+			continue;
+		float dx = src.right - bounds.left + 1;
+		float dy = src.bottom - bounds.top + 1;
+		if (bounds.right - src.left + 1 < dx)
+			dx = src.left - bounds.right - 1;
+		if (bounds.bottom - src.top + 1 < dy)
+			dy = src.top - bounds.bottom - 1;
+		BPoint delta = fabsf(dx) < fabsf(dy) ? BPoint(-roundf(dx * fDesktopProgress), 0)
+			: BPoint(0, -roundf(dy * fDesktopProgress));
+		BRect dst = src.OffsetByCopy(delta) & bounds;
+		if (dst.IsValid())
+			layers.push_back({w, dst.OffsetByCopy(-delta.x, -delta.y), dst, 255});
+	}
+	Composite(damage);
 }
 
 
@@ -502,7 +781,9 @@ Compositor::_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
 	}
 
 	BRect frame = compositor_pixels(panel->Frame(), scale);
-	bool blur = topmost && panel->CompositeAlpha() == 255 && !panel->IsTransparent();
+	uint32 effects = DesktopSettings(fDesktop).CompositorEffects();
+	bool blur = (effects & kBlurSwitcher) && topmost && panel->CompositeAlpha() == 255
+		&& !panel->IsTransparent();
 	// Reissue even unchanged previews when the entire desktop is rebuilt,
 	// including when a notification appears or goes away outside the panel.
 	if (frame != fSwitcherFrame || blur != fBlurredPanel.IsValid()
@@ -535,6 +816,8 @@ Compositor::_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
 		if (!slot.start)
 			slot.start = now;
 		float t = std::min(1.0f, (now - slot.start) / 140000.0f);
+		if (!(effects & kAnimatePreviews))
+			t = 1;
 		animating |= t < 1;
 		float ease = 1 - (1 - t) * (1 - t) * (1 - t);
 		uint64 revision = window->BufferInterface()->Revision();
@@ -564,8 +847,84 @@ Compositor::_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
 }
 
 
+// Rebuild the background from window buffers. Never filter a previous
+// frame: repeated composition would progressively soften the same pixels.
 void
-Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining, Window* blurBehind)
+Compositor::_PrepareGlass(BRegion& damage, BRect bounds, std::vector<Glass>& glass)
+{
+	uint32 effects = DesktopSettings(fDesktop).CompositorEffects();
+	if (!(effects & (kBlurTransparent | kBlurMenus | kBlurDeskbar)))
+		return;
+
+	int32 space = fDesktop->CurrentWorkspace();
+	float scale = fDesktop->HWInterface()->RenderScaleFactor();
+	for (Window* w = fDesktop->CurrentWindows().LastWindow(); w; w = w->PreviousWindow(space)) {
+		if (w->IsHidden() || !w->IsBufferReady() || w->IsModal()
+			|| w->TopLayerStackWindow() != w || (fDesktopShown && !Revealed(w)))
+			continue;
+		BRect area;
+		if (w->IsTransparent()) {
+			// The resize grip can split the content region into several
+			// rectangles. Its opaque pixels will be drawn over the filter.
+			if (!(effects & kBlurTransparent) || w->TransparentRegion().CountRects() == 0
+				|| w->Feel() != B_NORMAL_WINDOW_FEEL)
+				continue;
+			area = w->TransparentRegion().Frame();
+		} else {
+			if (w->Feel() == kMenuWindowFeel) {
+				if (!(effects & kBlurMenus))
+					continue;
+			} else if (!(effects & kBlurDeskbar)
+				|| strcmp(w->ServerWindow()->App()->Signature(), kDeskbarSignature))
+				continue;
+			area = compositor_pixels(w->Frame(), scale);
+		}
+		area = area & bounds & w->BufferInterface()->Buffer().Frame();
+		if (area.IsValid())
+			glass.push_back({w, area, false});
+	}
+
+	// Overlapping glass must be composed in stacking order. Expand only
+	// connected regions so unrelated damage never triggers a blur pass.
+	bool changed;
+	do {
+		changed = false;
+		for (Glass& layer : glass) {
+			if (!layer.active && damage.Intersects(layer.frame)) {
+				damage.Include(layer.frame);
+				changed = layer.active = true;
+			}
+		}
+	} while (changed);
+}
+
+
+// Join all workers before filtering, then continue with the next span of
+// layers. Each filter sees the fully assembled image below its own window.
+void
+Compositor::_DrawGlassBands(const BRegion& damage, BRegion& background)
+{
+	for (size_t i = fBandLayerCount; i-- > 0;) {
+		BRect area = fLayers[i]->blur;
+		if (!area.IsValid())
+			continue;
+		fBandFirstLayer = i + 1;
+		_DrawBands(damage);
+		background.MakeEmpty();
+		fBandLayerCount = i + 1;
+		int32 pitch = fBandTarget->BytesPerRow();
+		uint8* bits = (uint8*)fBandTarget->Bits() + (int32)area.top * pitch
+			+ (int32)area.left * 4;
+		BackdropBlur::Apply(bits, area.IntegerWidth() + 1, area.IntegerHeight() + 1, pitch);
+	}
+	fBandFirstLayer = 0;
+	_DrawBands(damage);
+}
+
+
+void
+Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining,
+	const std::vector<Glass>* glass)
 {
 	fBandFirstLayer = 0;
 	// Going from the front to the back, find out which part of which window
@@ -577,6 +936,7 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining, Window* bl
 			window != NULL && remaining.CountRects() > 0;
 			window = window->PreviousWindow(workspace)) {
 		if (window->IsHidden() || !window->IsBufferReady()
+			|| ((fDesktopShown || fDesktopStart) && !Revealed(window))
 			|| fTransition.IsRestoring(window))
 			continue;
 
@@ -615,13 +975,20 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining, Window* bl
 
 		layer->window = window;
 		layer->alpha = window->CompositeAlpha();
+		if (window->ServerWindow()->ServerToken() == fFocusToken)
+			layer->alpha = std::min(layer->alpha, fFocusAlpha);
 		layerCount++;
 
-		// The blur samples across the panel edges. Include the entire
-		// desktop behind it and keep the foreground for the second pass.
-		if (window == blurBehind) {
-			fBandFirstLayer = layerCount;
-			continue;
+		layer->blur = BRect();
+		if (glass) {
+			for (const Glass& entry : *glass) {
+				if (entry.window != window || !entry.active || !remaining.Intersects(entry.frame))
+					continue;
+				layer->blur = entry.frame;
+				if (!window->IsModal() && (window->Feel() == kMenuWindowFeel || Revealed(window)))
+					layer->alpha = std::min<uint8>(layer->alpha, 214);
+				break;
+			}
 		}
 
 		// Only what hides everything behind it ends the search here.
@@ -633,6 +1000,8 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining, Window* bl
 			} else
 				remaining.Exclude(&shape.OpaqueRegion());
 		}
+		if (layer->blur.IsValid())
+			remaining.Include(layer->blur);
 	}
 
 	// What each window is drawn with
@@ -846,7 +1215,8 @@ void
 Compositor::SwitchWorkspace(int32 destination)
 {
 	BAutolock locker(fLock);
-	if (fOverview.Active())
+	if (fOverview.Active()
+		|| !(DesktopSettings(fDesktop).CompositorEffects() & kAnimateWorkspaces))
 		return;
 	// The old workspace releases its buffers during the switch. Assemble
 	// it once from the backing stores, never from a stale display mirror.
@@ -863,13 +1233,29 @@ Compositor::SwitchWorkspace(int32 destination)
 
 
 void
-Compositor::AnimateWindow(Window* window, bool restoring)
+Compositor::FocusChanged(Window* window)
+{
+	fFocusToken = -1;
+	if (!window || fDesktopShown || fOverview.Active()
+		|| window->Feel() != B_NORMAL_WINDOW_FEEL || window->IsTransparent()
+		|| !(DesktopSettings(fDesktop).CompositorEffects() & kAnimateNewWindows))
+		return;
+	fFocusStart = system_time();
+	fFocusToken = window->ServerWindow()->ServerToken();
+	Composite(BRegion(window->Shape().Bounds()));
+}
+
+
+void
+Compositor::AnimateWindow(Window* window, bool restoring, bool lifecycle)
 {
 	BAutolock locker(fLock);
-	if (fOverview.Active())
+	uint32 effect = lifecycle ? kAnimateNewWindows : kAnimateWindows;
+	if (fOverview.Active() || fDesktopShown
+		|| !(DesktopSettings(fDesktop).CompositorEffects() & effect))
 		return;
 	bool previous = fTransition.Active();
-	fTransition.StartWindow(fDesktop, window, restoring);
+	fTransition.StartWindow(fDesktop, window, restoring, lifecycle);
 	RenderingBuffer* target = fDesktop->HWInterface()->DrawingBuffer();
 	if (target != NULL && (previous || fTransition.Active())) {
 		fPendingPresent.MakeEmpty();
@@ -1248,12 +1634,14 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		pixels += uint64(r.right - r.left + 1) * (r.bottom - r.top + 1);
 	}
 	// A trip to the queue isn't worthwhile for a typing caret or a menu.
-	if (pixels < 256 * 256 || damage.CountRects() > 256)
+	if (damage.CountRects() > 256)
 		return false;
 
-	uint64 sources = fTransition.SourcePixels(scaled);
+	uint64 sources = fTransition.SourcePixels(scaled) + (fSnapPreview.IsValid() ? 1 : 0);
 	BPoint offset = fTransition.Offset();
+	bool needsBlur = false;
 	for (size_t i = 0; i < fBandLayerCount; i++) {
+		needsBlur |= fLayers[i]->blur.IsValid();
 		const WindowBuffer& buffer = fLayers[i]->window->BufferInterface()->Buffer();
 		BRect frame = buffer.Frame();
 		if (buffer.InitCheck() != B_OK || !frame.IsValid())
@@ -1261,7 +1649,9 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		sources += uint64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1);
 	}
 
-	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, fBandFirstLayer != 0))
+	if (pixels < 256 * 256 && !needsBlur)
+		return false;
+	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, needsBlur))
 		return false;
 
 	auto pixel = [](rgb_color color) -> uint32 {
@@ -1307,9 +1697,11 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		return false;
 
 	for (size_t i = fBandLayerCount; i-- > 0;) {
-		if (i + 1 == fBandFirstLayer && !gpu.Blur())
-			return false;
 		const Layer& layer = *fLayers[i];
+		BRect r = layer.blur;
+		if (r.IsValid() && !gpu.Blur({uint32_t(r.left), uint32_t(r.top),
+				uint32_t(r.IntegerWidth() + 1), uint32_t(r.IntegerHeight() + 1)}))
+			return false;
 		Window* window = layer.window;
 		const WindowShape& shape = window->Shape();
 		if (layer.shadow.CountRects() > 0) {
@@ -1370,7 +1762,8 @@ Compositor::_DrawVulkan(const BRegion& damage,
 			return false;
 	}
 
-	if (!fTransition.Draw(fBandTarget, scaled, &gpu, commands))
+	if (!fTransition.Draw(fBandTarget, scaled, &gpu, commands)
+		|| !_DrawSnapPreview(fBandTarget, &gpu))
 		return false;
 	return _FinishVulkan(damage, commands);
 }

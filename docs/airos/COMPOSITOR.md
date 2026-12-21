@@ -37,6 +37,48 @@ against the matching headers before using them.
    return to the original desktop, clear window compositing and restart.
    If startup fails, boot in safe mode and clear the settings in Appearance.
 
+## Show Desktop and snapping
+
+Press **Ctrl+F11** to slide windows toward the nearest screen edge. The
+Tracker desktop and Deskbar remain interactive. Select an icon and use
+**Ctrl+F11** again or **Esc** to restore the previous view and focus.
+Opening a folder or activating an application brings the windows back.
+The 200 ms slide uses translated window buffers. It leaves window frames,
+workspace membership and minimized state alone. Modal dialogs, menus,
+exclusive screens and an active drag take priority over the shortcut.
+
+Drag a window by its tab to any edge to preview a half screen, or to
+a corner for a quarter. Release on the gold preview to tile. Pull the
+tab away to restore the original size. To suppress snapping, press
+**Shift after starting the drag**. Holding Shift before grabbing a tab
+still slides the tab. The target accounts for the tab, borders and
+Deskbar. Stacks, fixed windows and windows that cannot fit their size
+limits into the tile skip the preview.
+
+In **Appearance → Compositor**, **Show Desktop** and **Snap to screen
+edges** can be toggled independently. **Animate previews** controls the
+motion in Show Desktop, Overview and the live switcher. Separate controls
+cover workspace slides, minimize and restore, opening, closing and focus,
+and the switcher backdrop. These preferences apply without restarting
+the compositor and participate in Defaults and Revert.
+
+## Frosted surfaces
+
+**Frosted menus**, **Frosted Deskbar** and **Blur behind translucent
+windows** are independent and off by default. For the last option, place
+Terminal over text and lower its background opacity. The foreground stays
+sharp and the existing per-pixel alpha determines how much background
+shows through. Normal windows using `B_TRANSPARENT_WINDOW` with a
+transparent region can use the same effect.
+
+The renderer assembles the layers below each surface before filtering
+its backdrop. Overlapping surfaces are processed from back to front.
+For a small update inside a single frosted surface, Vulkan aligns the
+affected area to the original 8-pixel grid and publishes a three-tile
+margin on each side. Another three tiles supply filter samples. The CPU
+fallback rebuilds the entire affected surface. Ordinary glass effects
+pause during window and workspace transitions.
+
 ## Application switcher
 
 Tap **Ctrl+Tab** for the usual quick switch. Hold both keys for about
@@ -62,7 +104,7 @@ live window buffers within the focused panel using the existing Vulkan or
 CPU path. No screenshots cross the process boundary. New and newly
 selected previews fade and grow over 140 ms, then update with damage.
 
-While the live switcher is on top, the desktop behind it is blurred.
+By default the live switcher blurs the desktop behind it.
 The compositor draws the complete desktop behind the panel, averages
 8×8 pixel blocks, applies a separable five-tap binomial filter, then
 expands the result with bilinear interpolation. The switcher shadow,
@@ -150,6 +192,11 @@ when its buffer is ready. The compositor draws them in stacking order until
 the last window finishes. Changing focus within the group keeps it moving.
 A switch or minimize replaces the active transition.
 
+Opening and closing eligible normal windows uses a 130 ms fade and a
+scale change between 94% and full size. Closing uses a snapshot and
+opening uses the live window. A separate 100 ms opacity change marks
+focus on opaque windows.
+
 Snapshot allocations are capped at 32 MiB. If allocation fails the switch
 or minimize still takes effect. Switching while carrying a window skips the slide.
 Menus, modal windows, screen locks and exclusive screen clients take priority.
@@ -175,8 +222,10 @@ The air/OS base was `1e61734c7a`.
   under a shared lock can race with drawing and reallocate the same region
   twice. An idle Vulkan compositor compares their pixels against its last
   upload before drawing.
-  After 250 ms without changes it waits up to 33 ms between checks in
-  addition to retrace. Ordinary damage wakes the worker immediately. A sheet keeps its full backing store while sliding.
+  After 250 ms without changes the worker waits up to 50 ms between
+  checks. An empty idle check skips the extra retrace wait. Ordinary
+  damage wakes the worker immediately. A sheet keeps its full backing
+  store while sliding.
 * The air/OS adaptation converts logical damage and window bounds to drawing
   pixels. Buffered frames use the existing output flush, cursor, scaling
   and capture paths. `B_TRANSPARENT_WINDOW` uses straight alpha. Terminal can produce
@@ -198,14 +247,17 @@ The air/OS base was `1e61734c7a`.
   in device-local memory. Other devices use coherent mapped buffers directly.
 * The cache tracks backing area, size and draw revision. With host-cached
   memory, changed or direct windows compare rows against the last upload.
-  Only changed runs are copied, with a maximum of 16 transfers per window.
-  New surfaces and uncached staging memory use full copies. In buffered mode, discrete
+  Changed rows omit matching 16-pixel blocks at either end. Discrete GPUs
+  merge runs to stay within 16 transfers per window. New surfaces and
+  uncached staging memory use full copies. In buffered mode, discrete
   GPUs copy the span of touched scanlines to host memory. After a fence
   completes, only dirty rectangles go into the air/OS drawing buffer. The
   normal per-output flush follows. Application drawing in Painter is unchanged.
-* Outside Overview, updates below 65,536 pixels, excessive fragmentation, or scenes above
-  the buffer limits use the CPU. The source and output buffers each have
-  a 128 MiB ceiling, with additional staging copies on discrete GPUs.
+* Outside Overview, updates below 65,536 pixels normally use the CPU.
+  Frames that need blur can still run on Vulkan. Excessively fragmented
+  damage and oversized scenes fall back to the CPU. The source and output
+  buffers each have a 128 MiB ceiling, with additional staging copies on
+  discrete GPUs.
   The CPU can use up to eight threads. A failed submission or fence wait
   disables Vulkan and redraws the same damage on the CPU. The initial
   warmup allows two seconds outside desktop locks. A regular fence timeout
@@ -274,6 +326,21 @@ were 2.9% and 2.3%. These are different workloads. GEM busy on the display
 buffer covers pending display copies, not total GPU use. Repeat with a
 static direct window on the revised build to measure the idle change.
 
+On the desktop effects build, Iris Xe took a median 0.86 ms for a cached
+1920×1280 offscreen draw and 2.10 ms with full-screen blur over 11 warmed
+samples. A 1×20 pixel edit staged 1,280 bytes on average, down from the
+153,600 bytes needed for 20 full rows. Median host comparison and staging
+time was 0.997 ms. These figures exclude presentation and retrace.
+
+The X12 was on AC with a full battery during the idle sample on the
+preceding switcher build. Eight samples averaged 92.1% CPU idle at 48 °C.
+Zero reported discharge cannot establish power consumption. For a battery
+comparison, hold brightness and the set of applications constant, wait
+for background activity to settle and run `power -c -i 1 -n 60` with
+output redirected to a file. Compare the discharge rate, CPU idle time
+and temperature. Repeat with the same scrolling workload and the glass
+options both enabled and disabled.
+
 ### X399 workstation
 
 The X399 workstation ran NVK GP104-A on a GeForce GTX 1070, with a single
@@ -331,9 +398,11 @@ invalidation. Repeat at 100% and 150% scaling.
 
 The Vulkan correctness test compares the blur to the CPU fallback, including
 partial tiles, row padding, a sharp foreground and a 1920×1280 frame.
+It also checks a cropped blur against the full filter inside the sample
+margin and exercises sparse edits at cache-line boundaries.
 `vulkan_compositor_test --blur-bench` alternates a cached draw with and
 without blur. It reports median offscreen times after warmup and excludes
-display presentation.
+display presentation. It also measures staging a narrow edit.
 
 Run `compositor_transition_test` on an unobscured composited desktop with
 two or more workspaces of the same resolution and scale. It creates test
@@ -411,11 +480,23 @@ mode switch.
   the CPU blur pixel for pixel. On the X12, 11 warmed 1920×1280 offscreen
   draws had a median of 0.84 ms for a cached image and 2.48 ms with blur.
   Verify live Intel presentation and input latency on the device.
+* QEMU tested Show Desktop, snapping to halves and quarters, pulling
+  tiles free and restoring focus. At 150% Shift hid the preview during
+  a drag and releasing Shift brought it back. A quick corner drag placed
+  Terminal alongside Deskbar. With all three glass options enabled, menus,
+  Overview and the live switcher returned to the expected desktop.
+  Turning off switcher blur kept live previews sharp over a sharp desktop.
+  Reopening Appearance preserved this choice and the glass options.
+  With compositing off, the new controls were disabled, Ctrl+F11 left
+  the windows in place, edge drags moved without tiling and Ctrl+Tab
+  opened the classic switcher.
+* With sparse uploads both llvmpipe and Iris Xe passed the 24 reference
+  frames with 1,681,348 bytes uploaded. Check a blinking caret, scrolling
+  and overlapping translucent windows on live Intel scanout for seams.
 * Before integration, run the complete desktop on hardware with the Vulkan
   driver, including Terminal GL, fractional scaling, multiple outputs,
   direct windows, screen capture, memory pressure and device loss. Check
   update synchronization during rapid resize and drawing. A window that
   cannot allocate its surface can disappear until a later retry.
-* Measure the cost of comparing source rows and test finer damage tracking. Compare actual
-  input-to-display latency and CPU use during drag, typing and scrolling
+* Compare input-to-display latency and CPU use during drag, typing and scrolling
   before choosing a default.

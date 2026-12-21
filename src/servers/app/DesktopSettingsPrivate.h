@@ -105,8 +105,10 @@ public:
 			bool				CompositedShadows() const;
 			void				SetCompositedRoundedCorners(bool rounded);
 			void				SetSwitcherPreviews(bool enabled);
+			void				SetCompositorEffects(uint32 effects);
 			bool				CompositedRoundedCorners() const;
 			bool				SwitcherPreviews() const;
+			uint32				CompositorEffects() const;
 			void				SetCompositedDragTransparency(
 									bool transparent);
 			bool				CompositedDragTransparency() const;
@@ -157,6 +159,7 @@ private:
 									// B_TRANSPARENT_COLOR for its default
 
 			server_read_only_memory& fShared;
+			uint32				fCompositorEffects;
 };
 
 #endif	/* DESKTOP_SETTINGS_PRIVATE_H */

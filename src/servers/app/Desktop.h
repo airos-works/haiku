@@ -209,6 +209,8 @@ public:
 			void				MoveWindowBy(Window* window, float x, float y,
 									int32 workspace = -1);
 			void				BeginWindowDrag();
+			BRect				SnapFrame(Window* window, BPoint where, bool apply);
+			void				SetSnapPreview(BRect frame);
 			void				EndWindowDrag(bool redraw = true);
 			void				ResizeWindowBy(Window* window, float x,
 									float y);
@@ -335,6 +337,7 @@ private:
 			void				_WindowChanged(Window* window);
 			void				_WindowRemoved(Window* window);
 
+			void				_ShowOrRestoreWindow(Window* window, bool restoring);
 			void				_ShowWindow(Window* window,
 									bool affectsOtherWindows = true);
 			void				_HideWindow(Window* window);

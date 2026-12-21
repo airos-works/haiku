@@ -36,7 +36,17 @@ private:
 									bool* direct = NULL);
 	static	void				_Set(int32 code, bool value);
 
+			void				_SetEffects(uint32 effects);
+			void				_UpdateEffects();
+
 private:
+			struct Option {
+				BCheckBox*		box;
+				uint32			mask;
+			};
+			Option				fOptions[10];
+			uint32				fSavedEffects;
+			uint32				fEffects;
 			BCheckBox*			fCompositedCheckBox;
 			BCheckBox*			fShadowsCheckBox;
 			BCheckBox*			fVulkanCheckBox;

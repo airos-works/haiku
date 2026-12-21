@@ -15,6 +15,7 @@
 #include <Menu.h>
 #include <Message.h>
 
+#include <ServerProtocol.h>
 #include <ServerProtocolStructs.h>
 
 
@@ -81,6 +82,7 @@ public:
 			bool				CompositedShadows() const;
 			bool				CompositedRoundedCorners() const;
 			bool				SwitcherPreviews() const;
+			uint32				CompositorEffects() const;
 			bool				CompositedDragTransparency() const;
 			uint8				Hinting() const;
 			uint8				SubpixelAverageWeight() const;
@@ -124,6 +126,7 @@ public:
 			void				SetCompositedShadows(bool shadows);
 			void				SetCompositedRoundedCorners(bool rounded);
 			void				SetSwitcherPreviews(bool enabled);
+			void				SetCompositorEffects(uint32 effects);
 			void				SetCompositedDragTransparency(
 									bool transparent);
 			void				SetHinting(uint8 hinting);

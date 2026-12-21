@@ -69,11 +69,12 @@ void blur(ivec2 xy, uint index)
 	uint area = p.pitch * p.count;
 	if (p.op == 7) {
 		uvec3 sum = uvec3(0);
-		ivec2 last = ivec2(p.stride, p.table) - 1;
+		ivec2 last = ivec2(p.profile, p.table) - 1;
+		uint base = uint(p.corner.y) * p.stride + uint(p.corner.x);
 		for (int y = 0; y < 8; y++) {
 			uint row = uint(min(8 * xy.y + y, last.y)) * p.stride;
 			for (int x = 0; x < 8; x++)
-				sum += channels(dst[row + uint(min(8 * xy.x + x, last.x))]);
+				sum += channels(dst[base + row + uint(min(8 * xy.x + x, last.x))]);
 		}
 		dst[tile] = opaque((sum + 32u) / 64u);
 	} else if (p.op == 8 || p.op == 9) {
@@ -93,7 +94,8 @@ void blur(ivec2 xy, uint index)
 			+ channels(backdrop(uv + ivec2(1, 0), p.offset)) * f.x;
 		uvec3 b = channels(backdrop(uv + ivec2(0, 1), p.offset)) * (16u - f.x)
 			+ channels(backdrop(uv + ivec2(1, 1), p.offset)) * f.x;
-		dst[index] = opaque((a * (16u - f.y) + b * f.y + 128u) / 256u);
+		dst[index + uint(p.corner.y) * p.stride + uint(p.corner.x)]
+			= opaque((a * (16u - f.y) + b * f.y + 128u) / 256u);
 	}
 }
 

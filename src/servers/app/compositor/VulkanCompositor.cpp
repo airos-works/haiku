@@ -477,33 +477,44 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 	// desktop damage alone is insufficient. Bound transfer command count
 	// even for alternating lines. Never read a write-combined allocation.
 	uint32_t runs = 0;
-	uint32_t start = 0;
-	bool copying = false;
-	for (uint32_t y = 0; y <= height; y++) {
-		bool changed = false;
-		if (y < height) {
-			const uint8_t* row = (const uint8_t*)pixels + size_t(y) * bytesPerRow;
-			uint32_t* target = fSource.data + offset + y * width;
-			changed = !existing || !fSource.cached || runs >= 15
-				|| memcmp(target, row, width * 4) != 0;
-			if (changed) {
-				if (!copying)
-					start = y;
-				copying = true;
-				memcpy(target, row, width * 4);
+	uint32_t first = 0, end = 0;
+	auto flush = [&]() {
+		if (end <= first)
+			return;
+		if (fDiscrete) {
+			_Upload(offset + first, end - first);
+			fUncommitted = true;
+		}
+		fUploaded += uint64_t(end - first) * 4;
+		runs++;
+	};
+	for (uint32_t y = 0; y < height; y++) {
+		const uint8_t* row = (const uint8_t*)pixels + size_t(y) * bytesPerRow;
+		uint32_t* target = fSource.data + offset + y * width;
+		uint32_t left = 0, right = width;
+		if (existing && fSource.cached) {
+			if (memcmp(target, row, width * 4) == 0)
+				continue;
+			// Narrow edits such as a caret need only the changed cache lines.
+			// Leave dense updates as a single contiguous transfer.
+			while (right - left > 16 && !memcmp(target + left, row + left * 4, 64))
+				left += 16;
+			while (right - left > 16) {
+				uint32_t block = (right - 1) & ~15u;
+				if (memcmp(target + block, row + block * 4, (right - block) * 4))
+					break;
+				right = block;
 			}
 		}
-		if (!changed && copying) {
-			uint32_t words = (y - start) * width;
-			if (fDiscrete) {
-				_Upload(offset + start * width, words);
-				fUncommitted = true;
-			}
-			fUploaded += uint64_t(words) * 4;
-			copying = false;
-			runs++;
+		uint32_t begin = y * width + left;
+		if (begin != end && (!fDiscrete || runs < 15)) {
+			flush();
+			first = begin;
 		}
+		memcpy(target + left, row + left * 4, (right - left) * 4);
+		end = y * width + right;
 	}
+	flush();
 	slot->revision = revision;
 	return true;
 }
@@ -615,26 +626,38 @@ VulkanCompositor::_Dispatch(const Draw& draw)
 bool
 VulkanCompositor::Blur()
 {
-	if (!fBlurReserved || fWidth > 65535 * 8 || fHeight > 65535 * 8)
+	return Blur({0, 0, fWidth, fHeight});
+}
+
+
+bool
+VulkanCompositor::Blur(PresentRect rect)
+{
+	if (!fBlurReserved || !rect.width || !rect.height
+		|| uint64_t(rect.x) + rect.width > fWidth || uint64_t(rect.y) + rect.height > fHeight
+		|| rect.width > 65535 * 8 || rect.height > 65535 * 8)
 		return false;
 	Draw draw = {};
 	draw.stride = fWidth;
-	draw.pitch = draw.width = (fWidth + 7) / 8;
-	draw.count = draw.height = (fHeight + 7) / 8;
-	draw.table = fHeight;
+	draw.cornerX = rect.x;
+	draw.cornerY = rect.y;
+	draw.pitch = draw.width = (rect.width + 7) / 8;
+	draw.count = draw.height = (rect.height + 7) / 8;
+	draw.profile = rect.width;
+	draw.table = rect.height;
 	draw.offset = fWidth * fHeight;
 	enum { REDUCE = SCALE + 1, HORIZONTAL, VERTICAL, EXPAND };
 	for (draw.op = REDUCE; draw.op <= EXPAND; draw.op++) {
 		if (draw.op == EXPAND) {
-			draw.width = fWidth;
-			draw.height = fHeight;
+			draw.width = rect.width;
+			draw.height = rect.height;
 		}
 		Barrier();
 		_Dispatch(draw);
 	}
 	Barrier();
-	fFirstRow = 0;
-	fEndRow = fHeight;
+	fFirstRow = std::min(fFirstRow, rect.y);
+	fEndRow = std::max(fEndRow, rect.y + rect.height);
 	return true;
 }
 

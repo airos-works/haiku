@@ -33,7 +33,7 @@ public:
 			void				Cancel();
 			RenderingBuffer*	StartWorkspace(Desktop* desktop, int32 destination);
 			void				StartWindow(Desktop* desktop, Window* window,
-									bool restoring);
+									bool restoring, bool lifecycle);
 			void				Prepare(Desktop* desktop, RenderingBuffer* target,
 									BRegion& damage, ScaledLayers& scaled);
 			bool				IsRestoring(Window* window) const;
@@ -48,7 +48,7 @@ public:
 									VulkanCompositor* gpu, uint32& commands);
 
 private:
-			enum Kind { kNone, kWorkspace, kMinimize, kRestore };
+			enum Kind { kNone, kWorkspace, kMinimize, kRestore, kOpen, kClose };
 			struct Restore {
 				int32			token;
 				bigtime_t		requested;

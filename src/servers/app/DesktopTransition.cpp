@@ -27,6 +27,7 @@ typedef VulkanCompositor GPU;
 static const uint64 kSnapshotKey = UINT64_MAX - 1;
 static const bigtime_t kSlideTime = 210000;
 static const bigtime_t kZoomTime = 180000;
+static const bigtime_t kLifecycleTime = 130000;
 
 
 static bool
@@ -113,8 +114,12 @@ DesktopTransition::StartWorkspace(Desktop* desktop, int32 destination)
 
 
 void
-DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring)
+DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring,
+	bool lifecycle)
 {
+	if (lifecycle && (desktop->FocusWindow() != window || fKind == kWorkspace
+		|| fKind == kRestore || window->IsTransparent()))
+		return;
 	if (!window->IsVisible() || window->Feel() != B_NORMAL_WINDOW_FEEL
 		|| (window->Flags() & (B_AVOID_FOCUS | B_AVOID_FRONT))
 		|| window->TopLayerStackWindow() != window || window->Sheet() != NULL
@@ -156,7 +161,7 @@ DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring)
 
 	if (restoring) {
 		fRestores.push_back({window->ServerWindow()->ServerToken(), system_time(), 0});
-		fKind = kRestore;
+		fKind = lifecycle ? kOpen : kRestore;
 		return;
 	}
 
@@ -173,14 +178,14 @@ DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring)
 		memcpy((uint8*)fSnapshot->Bits() + y * fSnapshot->BytesPerRow(),
 			buffer.PixelAt(fSource.left, fSource.top + y), fSnapshot->Width() * 4);
 	}
-	fKind = kMinimize;
+	fKind = lifecycle ? kClose : kMinimize;
 }
 
 
 bool
 DesktopTransition::IsRestoring(Window* window) const
 {
-	if (fKind != kRestore || !window)
+	if ((fKind != kRestore && fKind != kOpen) || !window)
 		return false;
 	int32 token = window->ServerWindow()->ServerToken();
 	for (const Restore& restore : fRestores) {
@@ -207,6 +212,18 @@ zoom_frame(BRect source, BPoint anchor, float progress, uint8& alpha)
 	alpha = uint8(255 * std::min(1.0f, (1 - progress) * 3));
 	return BRect(toward(source.left, anchor.x), toward(source.top, anchor.y),
 		toward(source.right, anchor.x), toward(source.bottom, anchor.y));
+}
+
+
+static BRect
+lifecycle_frame(BRect source, float hidden, uint8& alpha)
+{
+	// Move each edge only 3% toward the center. The backing window keeps
+	// its real position, size and input region throughout.
+	int32 dx = (int32)roundf(source.Width() * 0.03f * hidden);
+	int32 dy = (int32)roundf(source.Height() * 0.03f * hidden);
+	alpha = uint8(255 - 190 * hidden);
+	return source.InsetByCopy(dx, dy);
 }
 
 
@@ -244,10 +261,12 @@ DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
 			continue;
 		if (!it->start)
 			it->start = now;
-		float t = std::min(1.0f, float(now - it->start) / kZoomTime);
+		bigtime_t duration = fKind == kOpen ? kLifecycleTime : kZoomTime;
+		float t = std::min(1.0f, float(now - it->start) / duration);
 		moving |= t < 1;
 		uint8 alpha;
-		BRect frame = zoom_frame(source, fAnchor, 1 - ease(t), alpha);
+		BRect frame = fKind == kOpen ? lifecycle_frame(source, 1 - ease(t), alpha)
+			: zoom_frame(source, fAnchor, 1 - ease(t), alpha);
 		fFrame = fFrame.IsValid() ? fFrame | frame : frame;
 		scaled.push_back({w, source, frame, alpha});
 	}
@@ -267,9 +286,11 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 	if (fStart == 0)
 		fStart = now;
 	bigtime_t elapsed = now - fStart;
-	bigtime_t duration = fKind == kWorkspace ? kSlideTime : kZoomTime;
+	bigtime_t duration = fKind == kWorkspace ? kSlideTime
+		: (fKind == kClose ? kLifecycleTime : kZoomTime);
+	bool live = fKind == kRestore || fKind == kOpen;
 	if (fBounds != (BRect)target->Bounds() || fWorkspace != desktop->CurrentWorkspace()
-		|| !can_animate(desktop) || (fKind != kRestore && elapsed >= duration)) {
+		|| !can_animate(desktop) || (!live && elapsed >= duration)) {
 		Cancel();
 		damage.Set((BRect)target->Bounds());
 		return;
@@ -277,7 +298,7 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 
 	if (fFrame.IsValid())
 		damage.Include(fFrame);
-	if (fKind == kRestore) {
+	if (live) {
 		if (!_PrepareRestores(desktop, now, scaled)) {
 			scaled.clear();
 			Cancel();
@@ -289,7 +310,9 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 		if (fKind == kWorkspace) {
 			fOffset.Set(roundf(fTravel.x * (1 - progress)),
 				roundf(fTravel.y * (1 - progress)));
-		} else
+		} else if (fKind == kClose)
+			fFrame = lifecycle_frame(fSource, progress, fAlpha);
+		else
 			fFrame = zoom_frame(fSource, fAnchor, progress, fAlpha);
 	}
 	damage.Include(fFrame);
@@ -457,7 +480,7 @@ DesktopTransition::Draw(RenderingBuffer* target, const ScaledLayers& scaled,
 				gpu, commands))
 			return false;
 	}
-	if (fKind == kMinimize) {
+	if (fKind == kMinimize || fKind == kClose) {
 		return draw_scaled(target, fSnapshot->Bits(), fSnapshot->BytesPerRow(), fSource,
 			kSnapshotKey, fRevision, fRegion, fSource, fFrame, fAlpha, gpu, commands);
 	}

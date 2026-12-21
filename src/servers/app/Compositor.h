@@ -74,17 +74,31 @@ public:
 				bool			selected = false;
 				bigtime_t		start = 0;
 			};
+			void				EffectsChanged();
+			bool				DesktopShown() const { return fDesktopShown; }
+			bool				ToggleDesktop();
+			void				EndDesktop();
+	static	bool				Revealed(Window* window);
+			void				SetSnapPreview(BRect frame);
 			void				SetSwitcher(Window* panel, const SwitcherSlot* slots,
 									int32 count);
 			void				SwitchWorkspace(int32 destination);
-			void				AnimateWindow(Window* window, bool restoring);
+			void				AnimateWindow(Window* window, bool restoring,
+									bool lifecycle = false);
+			void				FocusChanged(Window* window);
 
 private:
 			struct SceneEntry {
 				const Window*	window;
 				BRect			frame;
 			};
+			struct Glass {
+				Window*			window;
+				BRect			frame;
+				bool			active;
+			};
 			struct Layer {
+				BRect			blur;
 				Window*			window;
 				BRegion			region;
 				BRegion			shadow;
@@ -98,17 +112,26 @@ private:
 	static	status_t			_ThreadEntry(void* data);
 			void				_Run();
 			void				_WaitForFrame();
-			bool				_CompositeDamage(bigtime_t* pollInterval = NULL);
+			bool				_CompositeDamage(bigtime_t* pollInterval = NULL,
+									bool* drew = NULL);
 			void				_PresentPending();
 			void				_Composite(const BRegion& damage, bool useGPU = true);
 
 
 	static	status_t			_HelperEntry(void* data);
 			void				_Help();
+			void				_PrepareDesktop(BRegion& damage, BRect bounds,
+									DesktopTransition::ScaledLayers& layers);
+			void				_RedrawScreen();
+			bool				_DrawSnapPreview(RenderingBuffer* target,
+									VulkanCompositor* gpu);
 			Window*				_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
 									DesktopTransition::ScaledLayers& layers, bool force);
+			void				_PrepareGlass(BRegion& damage, BRect bounds,
+									std::vector<Glass>& glass);
+			void				_DrawGlassBands(const BRegion& damage, BRegion& background);
 			void				_BuildLayers(RenderingBuffer* target, BRegion& remaining,
-									Window* blurBehind = NULL);
+									const std::vector<Glass>* glass = NULL);
 			bool				_DrawVulkan(const BRegion& damage,
 									const DesktopTransition::ScaledLayers& scaled);
 			bool				_FinishVulkan(const BRegion& damage, uint32 commands);
@@ -138,6 +161,15 @@ private:
 			Desktop*			fDesktop;
 			WindowOverview		fOverview;
 			int32				fSwitcherToken = -1;
+			bool				fDesktopShown = false;
+			int32				fDesktopFocus = -1;
+			bigtime_t			fFocusStart = 0;
+			int32				fFocusToken = -1;
+			uint8				fFocusAlpha = 255;
+			bigtime_t			fDesktopStart = 0;
+			float				fDesktopFrom = 0;
+			float				fDesktopProgress = 0;
+			BRect				fSnapPreview;
 			BRect				fSwitcherFrame;
 			BRect				fBlurredPanel;
 			BRect				fBlurredBounds;

@@ -4137,6 +4137,23 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			fLink.Flush();
 			break;
 		}
+		case AS_GET_COMPOSITOR_EFFECTS:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<uint32>(settings.CompositorEffects());
+			fLink.Flush();
+			break;
+		}
+		case AS_SET_COMPOSITOR_EFFECTS:
+		{
+			uint32 effects;
+			if (link.Read<uint32>(&effects) == B_OK) {
+				LockedDesktopSettings settings(fDesktop);
+				settings.SetCompositorEffects(effects);
+			}
+			break;
+		}
 		case AS_SET_SWITCHER_PREVIEWS:
 		{
 			bool enabled;

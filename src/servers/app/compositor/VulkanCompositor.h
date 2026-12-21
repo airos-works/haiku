@@ -47,6 +47,7 @@ public:
 	void Barrier();
 	bool Dispatch(Draw draw);
 	bool Blur();
+	bool Blur(PresentRect rect);
 	// The benchmark can leave the frame on the device to isolate readback.
 	bool Finish(bool readBack = true);
 	// Import the display owned by the accelerant. Identity changes on a mode set,

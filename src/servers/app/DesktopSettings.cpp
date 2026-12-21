@@ -27,6 +27,7 @@
 #include <InterfaceDefs.h>
 #include <ServerReadOnlyMemory.h>
 
+#include "Compositor.h"
 #include "Desktop.h"
 #include "FontCache.h"
 #include "FontCacheEntry.h"
@@ -132,6 +133,7 @@ DesktopSettingsPrivate::_SetDefaults()
 	fCompositedRoundedCorners = COMPOSITED_ROUNDED_CORNERS_DEFAULT;
 	fCompositedDragTransparency = COMPOSITED_DRAG_TRANSPARENCY_DEFAULT;
 	fSwitcherPreviews = true;
+	fCompositorEffects = kDefaultCompositorEffects;
 	gDefaultHintingMode = HINTING_MODE_ON;
 	gSubpixelAverageWeight = 120;
 	gSubpixelOrderingRGB = true;
@@ -355,6 +357,8 @@ DesktopSettingsPrivate::_Load()
 			}
 
 			fSwitcherPreviews = settings.GetBool("switcher previews", true);
+			fCompositorEffects = settings.GetUInt32("compositor effects",
+				kDefaultCompositorEffects);
 
 			bool dragTransparency;
 			if (settings.FindBool("composited drag transparency",
@@ -570,6 +574,7 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddBool("composited rounded corners",
 				fCompositedRoundedCorners);
 			settings.AddBool("switcher previews", fSwitcherPreviews);
+			settings.AddUInt32("compositor effects", fCompositorEffects);
 			settings.AddBool("composited drag transparency",
 				fCompositedDragTransparency);
 			settings.AddInt8("subpixel average weight", gSubpixelAverageWeight);
@@ -995,6 +1000,14 @@ DesktopSettingsPrivate::CompositedRoundedCorners() const
 
 
 void
+DesktopSettingsPrivate::SetCompositorEffects(uint32 effects)
+{
+	fCompositorEffects = effects;
+	Save(kAppearanceSettings);
+}
+
+
+void
 DesktopSettingsPrivate::SetSwitcherPreviews(bool enabled)
 {
 	fSwitcherPreviews = enabled;
@@ -1007,6 +1020,13 @@ DesktopSettingsPrivate::SetCompositedDragTransparency(bool transparent)
 {
 	fCompositedDragTransparency = transparent;
 	Save(kAppearanceSettings);
+}
+
+
+uint32
+DesktopSettingsPrivate::CompositorEffects() const
+{
+	return fCompositorEffects;
 }
 
 
@@ -1278,6 +1298,13 @@ DesktopSettings::CompositedRoundedCorners() const
 }
 
 
+uint32
+DesktopSettings::CompositorEffects() const
+{
+	return fSettings->CompositorEffects();
+}
+
+
 bool
 DesktopSettings::SwitcherPreviews() const
 {
@@ -1473,6 +1500,15 @@ void
 LockedDesktopSettings::SetCompositedRoundedCorners(bool rounded)
 {
 	fSettings->SetCompositedRoundedCorners(rounded);
+}
+
+
+void
+LockedDesktopSettings::SetCompositorEffects(uint32 effects)
+{
+	fSettings->SetCompositorEffects(effects);
+	if (fDesktop->GetCompositor())
+		fDesktop->GetCompositor()->EffectsChanged();
 }
 
 

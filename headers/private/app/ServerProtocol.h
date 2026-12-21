@@ -436,6 +436,8 @@ enum {
 	AS_SET_SWITCHER_PREVIEWS,
 	AS_GET_SWITCHER_PREVIEWS,
 	AS_UPDATE_SWITCHER,
+	AS_GET_COMPOSITOR_EFFECTS,
+	AS_SET_COMPOSITOR_EFFECTS,
 	AS_LAST_CODE
 };
 
@@ -446,6 +448,22 @@ enum {
 	AS_SCREEN_OBSERVER_START	= 'RSos',
 	AS_SCREEN_OBSERVER_STOP		= 'RSoe',
 	AS_SCREEN_OBSERVER_READ		= 'RSor',
+};
+
+// Live compositor options, shared by app_server and Appearance.
+enum {
+	kShowDesktop = 1 << 0,
+	kSnapWindows = 1 << 1,
+	kBlurSwitcher = 1 << 2,
+	kAnimateWindows = 1 << 3,
+	kAnimateWorkspaces = 1 << 4,
+	kAnimatePreviews = 1 << 5,
+	kBlurMenus = 1 << 6,
+	kBlurDeskbar = 1 << 7,
+	kBlurTransparent = 1 << 8,
+	kAnimateNewWindows = 1 << 9,
+	kDefaultCompositorEffects = kShowDesktop | kSnapWindows | kBlurSwitcher
+		| kAnimateWindows | kAnimateWorkspaces | kAnimatePreviews | kAnimateNewWindows
 };
 
 // bitmap allocation flags

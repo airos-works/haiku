@@ -17,6 +17,7 @@
 
 #include "DefaultWindowBehaviour.h"
 
+#include <algorithm>
 #include <math.h>
 
 #include <PortLink.h>
@@ -228,8 +229,10 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 	virtual ~DragState()
 	{
 		// the window went away during the drag
-		if (fDragging)
+		if (fDragging) {
+			fDesktop->SetSnapPreview(BRect());
 			fDesktop->EndWindowDrag(false);
+		}
 	}
 
 	virtual void EnterState(State* previousState)
@@ -245,6 +248,7 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 		if (fSeeThrough)
 			fWindow->SetCompositeAlpha(255);
 		fDragging = false;
+		fDesktop->SetSnapPreview(BRect());
 		fDesktop->EndWindowDrag();
 	}
 
@@ -263,13 +267,40 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 		return MouseTrackingState::MouseDown(message, where, _unhandled);
 	}
 
+	virtual void MouseUp(BMessage* message, BPoint where)
+	{
+		if (fPreview.IsValid() && message->what == B_MOUSE_UP
+			&& !(message->GetInt32("buttons", 0) & B_PRIMARY_MOUSE_BUTTON)
+			&& !(message->GetInt32("modifiers", 0) & B_SHIFT_KEY)
+			&& fDesktop->SnapFrame(fWindow, where, false) == fPreview)
+			fDesktop->SnapFrame(fWindow, where, true);
+		MouseTrackingState::MouseUp(message, where);
+	}
+
 	virtual void MouseMovedAction(BPoint& delta, bigtime_t now)
 	{
 		if ((fWindow->Flags() & B_NOT_MOVABLE) == 0) {
 			BPoint oldLeftTop = fWindow->Frame().LeftTop();
 
+			BPoint pointer = fLastMousePosition + delta;
+			if (!fMoved && delta != B_ORIGIN && fDesktop->GetCompositor()) {
+				fMoved = true;
+				BRect before = fWindow->TakeSnapFrame();
+				if (before.IsValid()) {
+					BRect frame = fWindow->Frame();
+					fDesktop->ResizeWindowBy(fWindow, before.Width() - frame.Width(),
+						before.Height() - frame.Height());
+					// Keep the title tab under the pointer when pulling a tile free.
+					fLastMousePosition.x = std::min(fLastMousePosition.x,
+						frame.left + before.Width() / 2);
+					delta = pointer - fLastMousePosition;
+				}
+			}
 			fBehavior.AlterDeltaForSnap(fWindow, delta, now);
 			fDesktop->MoveWindowBy(fWindow, delta.x, delta.y);
+
+			if (fMoved)
+				UpdatePreview(pointer);
 
 			// constrain delta to true change in position
 			delta = fWindow->Frame().LeftTop() - oldLeftTop;
@@ -286,9 +317,25 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 			delta = BPoint(0, 0);
 	}
 
+	virtual void ModifiersChanged(BPoint where, int32 modifiers)
+	{
+		fSuppress = (modifiers & B_SHIFT_KEY) != 0;
+		if (fMoved)
+			UpdatePreview(where);
+	}
+
 private:
+	void UpdatePreview(BPoint where)
+	{
+		fPreview = fSuppress ? BRect() : fDesktop->SnapFrame(fWindow, where, false);
+		fDesktop->SetSnapPreview(fPreview);
+	}
+
 	bool	fDragging;
 	bool	fSeeThrough;
+	bool	fMoved = false;
+	bool	fSuppress = (fBehavior.fLastModifiers & B_SHIFT_KEY) != 0;
+	BRect	fPreview;
 };
 
 

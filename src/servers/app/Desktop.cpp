@@ -45,6 +45,7 @@
 #include <Roster.h>
 #include <usb/USB_hid.h>
 
+#include <DeskbarPrivate.h>
 #include <PrivateScreen.h>
 #include <ServerProtocol.h>
 #include <ServerReadOnlyMemory.h>
@@ -146,6 +147,7 @@ class KeyboardFilter : public EventFilter {
 		EventTarget*	fLastFocus;
 		bigtime_t		fTimestamp;
 		bool			fOverviewKeyDown = false;
+		bool			fDesktopKeyDown = false;
 };
 
 
@@ -255,10 +257,26 @@ KeyboardFilter::Filter(BMessage* message, EventTarget** _target,
 		return B_SKIP_MESSAGE;
 	}
 	int32 shortcut = modifiers & (B_COMMAND_KEY | B_CONTROL_KEY | B_OPTION_KEY);
+	if (compositor && key == B_F11_KEY && fDesktopKeyDown) {
+		if (message->what == B_KEY_UP || message->what == B_UNMAPPED_KEY_UP)
+			fDesktopKeyDown = false;
+		return B_SKIP_MESSAGE;
+	}
+	bool reveal = key == B_F11_KEY && shortcut == B_CONTROL_KEY && !(modifiers & B_SHIFT_KEY);
+	if (compositor && down && (reveal || key == 0x01) && fDesktop->LockAllWindows()) {
+		bool consumed = (reveal || compositor->DesktopShown()) && compositor->ToggleDesktop();
+		fDesktop->UnlockAllWindows();
+		if (consumed) {
+			fDesktopKeyDown = reveal;
+			return B_SKIP_MESSAGE;
+		}
+	}
 	bool toggle = down && ((key == B_F9_KEY && shortcut == B_CONTROL_KEY)
 		|| (mediaKey && shortcut == 0));
 	if (compositor && (toggle || compositor->Overview().Active())
 		&& fDesktop->LockAllWindows()) {
+		if (toggle)
+			compositor->EndDesktop();
 		bool consumed = compositor->Overview().Key(fDesktop, message, key, modifiers, toggle);
 		fDesktop->UnlockAllWindows();
 		if (consumed) {
@@ -1249,6 +1267,8 @@ Desktop::SetWorkspace(int32 index, bool moveFocusWindow)
 		return;
 	}
 
+	if (fCompositor.IsSet())
+		fCompositor->EndDesktop();
 	if (fCompositor.IsSet() && !moveFocusWindow)
 		fCompositor->SwitchWorkspace(index);
 	_SetWorkspace(index, moveFocusWindow);
@@ -1394,6 +1414,8 @@ Desktop::ActivateWindow(Window* window)
 
 	AutoWriteLocker allWindowLocker(fWindowLock);
 
+	if (fCompositor.IsSet() && !Compositor::Revealed(window))
+		fCompositor->EndDesktop();
 	NotifyWindowActivated(window);
 
 	bool windowOnOtherWorkspace = !window->InWorkspace(fCurrentWorkspace);
@@ -1442,7 +1464,7 @@ Desktop::ActivateWindow(Window* window)
 		// Unlike WindowAction(), this is called from the application itself,
 		// so we will just unminimize the window here.
 		window->SetMinimized(false);
-		ShowWindow(window);
+		_ShowOrRestoreWindow(window, true);
 		if (fCompositor.IsSet())
 			fCompositor->AnimateWindow(window, true);
 	}
@@ -1582,11 +1604,21 @@ Desktop::SendWindowBehind(Window* window, Window* behindOf, bool sendStack)
 void
 Desktop::ShowWindow(Window* window)
 {
+	_ShowOrRestoreWindow(window, false);
+}
+
+
+void
+Desktop::_ShowOrRestoreWindow(Window* window, bool restoring)
+{
 	if (!window->IsHidden())
 		return;
 
 	AutoWriteLocker locker(fWindowLock);
 
+	if (fCompositor.IsSet() && (window->IsModal() || window->Feel() == kPasswordWindowFeel
+		|| window->Feel() == kWindowScreenFeel))
+		fCompositor->EndDesktop();
 	Window* sheetParent = window->SheetParent();
 	bool slideSheet = false;
 	if (sheetParent != NULL) {
@@ -1628,6 +1660,8 @@ Desktop::ShowWindow(Window* window)
 		_UpdateSubsetWorkspaces(window);
 		ActivateWindow(window);
 
+		if (fCompositor.IsSet() && !restoring && sheetParent == NULL)
+			fCompositor->AnimateWindow(window, true, true);
 		if (slideSheet)
 			StartSheetAnimation(window, 1);
 		else if (sheetParent != NULL)
@@ -1671,6 +1705,8 @@ Desktop::HideWindow(Window* window, bool fromMinimize)
 		HideWindow(sheet);
 	}
 
+	if (fCompositor.IsSet() && !fromMinimize && window->SheetParent() == NULL)
+		fCompositor->AnimateWindow(window, false, true);
 	window->SetHidden(true);
 	fFocusList.RemoveWindow(window);
 
@@ -1965,6 +2001,92 @@ void
 Desktop::_PublishDeviceScale()
 {
 	fServerReadOnlyMemory->device_scale = HWInterface()->RenderScaleFactor();
+}
+
+
+void
+Desktop::SetSnapPreview(BRect frame)
+{
+	if (fCompositor.IsSet())
+		fCompositor->SetSnapPreview(compositor_pixels(frame, HWInterface()->RenderScaleFactor()));
+}
+
+
+// The pointer chooses a monitor in logical coordinates. Measure the actual
+// decorator so the outer frame, including the tab, fits inside the tile.
+BRect
+Desktop::SnapFrame(Window* window, BPoint where, bool apply)
+{
+	if (!fCompositor.IsSet() || !(fSettings->CompositorEffects() & kSnapWindows)
+		|| !window->IsVisible() || window->Feel() != B_NORMAL_WINDOW_FEEL
+		|| window->Sheet() || !window->Decorator() || window->Decorator()->CountTabs() > 1
+		|| (window->Flags() & (B_NOT_MOVABLE | B_NOT_RESIZABLE | B_NOT_H_RESIZABLE
+			| B_NOT_V_RESIZABLE | B_AVOID_FOCUS | B_AVOID_FRONT)))
+		return BRect();
+
+	BRect area = DisplayFrameFor(BRect(where, where), false);
+	if (!area.Contains(where))
+		return BRect();
+	bool left = where.x <= area.left + 7;
+	bool right = where.x >= area.right - 7;
+	bool top = where.y <= area.top + 7;
+	bool bottom = where.y >= area.bottom - 7;
+	if (!left && !right && !top && !bottom)
+		return BRect();
+	if (left || right) {
+		top = where.y <= area.top + 48;
+		bottom = where.y >= area.bottom - 48;
+	} else {
+		left = where.x <= area.left + 48;
+		right = where.x >= area.right - 48;
+	}
+
+	// Reserve Deskbar on the edge where it is docked.
+	for (Window* w = CurrentWindows().LastWindow(); w; w = w->PreviousWindow(fCurrentWorkspace)) {
+		if (w->IsHidden() || w->Feel() == kMenuWindowFeel
+			|| strcmp(w->ServerWindow()->App()->Signature(), kDeskbarSignature))
+			continue;
+		BRect bar = w->Frame() & area;
+		if (!bar.IsValid())
+			continue;
+		if (bar.Width() > area.Width() / 2) {
+			if (bar.top == area.top)
+				area.top = bar.bottom + 1;
+			else if (bar.bottom == area.bottom)
+				area.bottom = bar.top - 1;
+		} else if (bar.left == area.left)
+			area.left = bar.right + 1;
+		else if (bar.right == area.right)
+			area.right = bar.left - 1;
+		break;
+	}
+	int32 halfWidth = (area.IntegerWidth() + 1) / 2;
+	int32 halfHeight = (area.IntegerHeight() + 1) / 2;
+	if (right)
+		area.left += halfWidth;
+	else if (left)
+		area.right = area.left + halfWidth - 1;
+	if (top)
+		area.bottom = area.top + halfHeight - 1;
+	else if (bottom)
+		area.top += halfHeight;
+
+	BRect frame = window->Frame();
+	BRect outer = _DecoratedFrame(window);
+	BRect target(area.left + frame.left - outer.left, area.top + frame.top - outer.top,
+		area.right + frame.right - outer.right, area.bottom + frame.bottom - outer.bottom);
+	int32 minW, maxW, minH, maxH;
+	window->GetSizeLimits(&minW, &maxW, &minH, &maxH);
+	if (!target.IsValid() || target.Width() < minW || target.Width() > maxW
+		|| target.Height() < minH || target.Height() > maxH)
+		return BRect();
+
+	if (apply) {
+		MoveWindowBy(window, target.left - frame.left, target.top - frame.top);
+		ResizeWindowBy(window, target.Width() - frame.Width(), target.Height() - frame.Height());
+		window->RememberSnap(frame, window->Frame());
+	}
+	return area;
 }
 
 
@@ -2447,6 +2569,13 @@ Desktop::WindowAt(BPoint where)
 {
 	for (Window* window = CurrentWindows().LastWindow(); window;
 			window = window->PreviousWindow(fCurrentWorkspace)) {
+		if (fCompositor.IsSet() && fCompositor->DesktopShown()) {
+			if (!Compositor::Revealed(window))
+				continue;
+			if (window->Feel() == kDesktopWindowFeel && window->IsVisible()
+				&& window->Frame().Contains(where))
+				return window;
+		}
 		if (window->IsVisible() && window->VisibleRegion().Contains(where)
 			&& window->ShapeContains(where)) {
 			return window->StackedWindowAt(where);
@@ -2578,6 +2707,8 @@ Desktop::SetFocusWindow(Window* nextFocus)
 		nextFocus = nextFocus->PreviousWindow(listIndex);
 	}
 
+	if (fCompositor.IsSet() && nextFocus && !Compositor::Revealed(nextFocus))
+		fCompositor->EndDesktop();
 	if (fFocus == nextFocus) {
 		// turns out the window that is supposed to get focus now already has it
 		UnlockAllWindows();
@@ -2593,6 +2724,8 @@ Desktop::SetFocusWindow(Window* nextFocus)
 	}
 
 	fFocus = nextFocus;
+	if (fCompositor.IsSet())
+		fCompositor->FocusChanged(fFocus);
 
 	if (fFocus != NULL) {
 		fFocus->SetFocus(true);
