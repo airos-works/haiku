@@ -156,13 +156,14 @@ TBarWindow::MenusEnded()
 	fMenusShown--;
 	BWindow::MenusEnded();
 
-	// lower Deskbar back down again on menu close in auto-raise mode
-	// unless another menu is open or always-on-top.
+	// Keep the application rows accessible if the menu closed over Deskbar.
 	desk_settings* settings = fBarApp->Settings();
-	bool alwaysOnTop = settings->alwaysOnTop;
-	bool autoRaise = settings->autoRaise;
-	if (!alwaysOnTop && autoRaise && fMenusShown <= 0)
-		fBarView->RaiseDeskbar(false);
+	if (!settings->alwaysOnTop && settings->autoRaise && fMenusShown <= 0) {
+		BPoint where;
+		fBarView->GetMouse(&where, NULL, false);
+		if (!fBarView->Bounds().Contains(where))
+			fBarView->RaiseDeskbar(false);
+	}
 
 	if (sDeskbarMenu->LockLooper()) {
 		sDeskbarMenu->ForceRebuild();

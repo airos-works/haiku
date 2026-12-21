@@ -413,11 +413,6 @@ TBarView::MouseMoved(BPoint where, uint32 transit, const BMessage* dragMessage)
 
 	BPoint whereScreen = currentMessage->GetPoint("screen_where",
 		ConvertToScreen(where));
-	BRect screenFrame = DeskbarScreenFrame(Window());
-	bool onScreenEdge = whereScreen.x == screenFrame.left
-		|| whereScreen.x == screenFrame.right
-		|| whereScreen.y == screenFrame.top
-		|| whereScreen.y == screenFrame.bottom;
 
 	// Auto-Raise and Auto-Hide
 	if (!Window()->Frame().Contains(whereScreen)) {
@@ -433,15 +428,26 @@ TBarView::MouseMoved(BPoint where, uint32 transit, const BMessage* dragMessage)
 			// hide Deskbar
 			HideDeskbar(true);
 		}
-	} else if (onScreenEdge) {
-		// cursor is on a screen edge within the window frame
+	} else {
+		// Pointer tracking also reports moves over windows covering Deskbar.
+		// Only raise over an exposed child view or at the screen edge.
+		bool overDeskbar = transit == B_ENTERED_VIEW || transit == B_INSIDE_VIEW;
+		bool canRaise = !alwaysOnTop && autoRaise && !fIsRaised
+			&& !fMouseDownOutside;
+		bool canShow = autoHide && IsHidden();
+		bool onScreenEdge = false;
+		if (canShow || (canRaise && !overDeskbar)) {
+			BRect screenFrame = DeskbarScreenFrame(Window());
+			onScreenEdge = whereScreen.x == screenFrame.left
+				|| whereScreen.x == screenFrame.right
+				|| whereScreen.y == screenFrame.top
+				|| whereScreen.y == screenFrame.bottom;
+		}
 
-		// raise Deskbar
-		if (!alwaysOnTop && autoRaise && !fIsRaised && !fMouseDownOutside)
+		if (canRaise && (overDeskbar || onScreenEdge))
 			RaiseDeskbar(true);
 
-		// show Deskbar
-		if (autoHide && IsHidden())
+		if (canShow && onScreenEdge)
 			HideDeskbar(false);
 	}
 

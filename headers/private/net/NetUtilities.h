@@ -13,6 +13,19 @@
 #include <net_datalink.h>
 
 
+inline sockaddr*
+RouteSource(const net_route* route, const sockaddr* destination,
+	sockaddr_storage& storage)
+{
+	net_address_module_info* module
+		= route->interface_address->domain->address_module;
+	if (module->select_source != NULL)
+		return module->select_source(route, destination, &storage);
+
+	return route->interface_address->local;
+}
+
+
 class Checksum {
 public:
 	struct BufferHelper {

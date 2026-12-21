@@ -82,6 +82,7 @@ class UdpDomainSupport;
 enum {
 	FLAG_NO_RECEIVE				= 0x01,
 	FLAG_NO_SEND				= 0x02,
+	FLAG_BOUND_ADDRESS			= 0x04,
 };
 
 
@@ -109,6 +110,11 @@ public:
 
 			status_t			StoreData(net_buffer* buffer);
 			status_t			DeliverData(net_buffer* buffer);
+
+			// A reconnect may change an implicitly selected address,
+			// but must keep one explicitly chosen by bind().
+			bool				HasBoundAddress() const
+									{ return (fFlags & FLAG_BOUND_ADDRESS) != 0; }
 
 			// only the domain support will change/check the Active flag so
 			// we don't really need to protect it with the socket lock.
@@ -383,13 +389,14 @@ UdpDomainSupport::ConnectEndpoint(UdpEndpoint *endpoint,
 		status_t status = endpoint->PeerAddress().SetTo(address);
 		if (status < B_OK)
 			return status;
-		struct net_route *routeToDestination
-			= gDatalinkModule->get_route(fDomain, address);
+		net_route* routeToDestination = endpoint->HasBoundAddress()
+			? NULL : gDatalinkModule->get_route(fDomain, address);
 		if (routeToDestination) {
 			// stay bound to current local port, if any.
 			uint16 port = endpoint->LocalAddress().Port();
+			sockaddr_storage storage;
 			status = endpoint->LocalAddress().SetTo(
-				routeToDestination->interface_address->local);
+				RouteSource(routeToDestination, address, storage));
 			endpoint->LocalAddress().SetPort(port);
 			gDatalinkModule->put_route(fDomain, routeToDestination);
 			if (status < B_OK)
@@ -1009,7 +1016,10 @@ status_t
 UdpEndpoint::Bind(const sockaddr *address)
 {
 	TRACE_EP("Bind(%s)", AddressString(Domain(), address, true).Data());
-	return fManager->BindEndpoint(this, address);
+	status_t status = fManager->BindEndpoint(this, address);
+	if (status == B_OK && !AddressModule()->is_empty_address(address, false))
+		fFlags |= FLAG_BOUND_ADDRESS;
+	return status;
 }
 
 
@@ -1017,6 +1027,7 @@ status_t
 UdpEndpoint::Unbind(sockaddr *address)
 {
 	TRACE_EP("Unbind()");
+	fFlags &= ~FLAG_BOUND_ADDRESS;
 	return fManager->UnbindEndpoint(this);
 }
 

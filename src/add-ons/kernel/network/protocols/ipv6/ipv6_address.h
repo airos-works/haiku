@@ -8,9 +8,13 @@
 
 #include <netinet6/in6.h>
 #include <string.h>
+#include <sys/socket.h>
 
 
 extern struct net_address_module_info gIPv6AddressModule;
+
+sockaddr* ipv6_select_source(const struct net_route* route,
+			const sockaddr* destination, sockaddr_storage* storage);
 
 
 #define NET_IPV6_MODULE_NAME "network/protocols/ipv6/v1"

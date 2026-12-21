@@ -4038,8 +4038,9 @@ TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 	}
 
 	// make sure connection does not already exist
+	sockaddr_storage storage;
 	status_t status = fManager->SetConnection(this, *LocalAddress(), peer,
-		fRoute->interface_address->local);
+		RouteSource(fRoute, peer, storage));
 	if (status < B_OK)
 		return status;
 
