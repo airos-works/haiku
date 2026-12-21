@@ -19,8 +19,9 @@ against the matching headers before using them.
    and little-endian 32-bit drawing buffers. Safe mode bypasses it.
 2. Reopen the tab to see which backend started. With Vulkan selected,
    app_server tries a Vulkan compute queue on a hardware or virtual GPU.
-   A missing loader, software-only driver or failed initialization selects
-   CPU compositing. Move a large window and reopen Appearance. **Vulkan
+   On Raspberry Pi, app_server can open the Broadcom driver directly.
+   A missing hardware driver or failed initialization selects CPU
+   compositing. Move a large window and reopen Appearance. **Vulkan
    (direct display)** means the last Vulkan frame reached scanout directly.
    **Vulkan (buffered display)** means the direct path has not run yet or
    the last GPU frame used the drawing buffer. The status is sampled when
@@ -221,8 +222,13 @@ The air/OS base was `1e61734c7a`.
   publishes a device-pixel snapshot of their clip while holding its write
   lock. Polling reads that snapshot because calling `VisibleContentRegion()`
   under a shared lock can race with drawing and reallocate the same region
-  twice. An idle Vulkan compositor compares their pixels against its last
-  upload before drawing.
+  twice. During normal polling, the compositor subtracts opaque windows in
+  front of each direct client. Transparent windows keep their live backdrops.
+  Vulkan compares the remaining rectangles with the last upload, then
+  limits each direct upload and redraw to the bounds of the edits. This
+  keeps a write outside the sampled area visible to the next poll. A cache
+  miss requires a full refresh. Workspace slides and switcher previews
+  can sample transformed coordinates and refresh whole sources.
   After 250 ms without changes the worker waits up to 50 ms between
   checks. An empty idle check skips the extra retrace wait. Ordinary
   damage wakes the worker immediately. A sheet keeps its full backing
@@ -268,6 +274,35 @@ The air/OS base was `1e61734c7a`.
   disables Vulkan and redraws the same damage on the CPU. The initial
   warmup allows two seconds outside desktop locks. A regular fence timeout
   is 100 ms. An unconfirmed in-flight context stays allocated until exit.
+
+## Raspberry Pi
+
+On arm64 with `/dev/graphics/v3d/0`, the compositor tries Mesa's
+`libvulkan_broadcom.so` and `vk_icdGetInstanceProcAddr`. This is the
+same entry point as the [v3dv probe](../../tools/rpi4/mesa/vk_probe.c).
+The ICD is included on the full Pi image. The minimum image can exercise
+the CPU fallback. If the ICD or its entry point is absent, the compositor
+still tries the standard Vulkan loader.
+
+The compute pipeline writes a mapped output buffer. After the fence,
+the server copies damaged rows into the display's drawing buffer. The
+expected GPU status is **Vulkan (buffered display)**. Direct scanout
+would require a separate driver integration. On a physical board, run
+`vulkan_compositor_test` first and check the reported device and pixel
+comparisons. After enabling the compositor and restarting, check the
+backend again, then exercise the clipping and transition tests below.
+
+On 22 December 2026 the ARM64 minimum image booted under QEMU
+`raspi4b` with the firmware framebuffer. QEMU lacks a V3D device, so
+the desktop used the CPU compositor. A clipping test started during
+boot saw the final direct write but missed the expected resize colors.
+With a 24-second startup delay, four tests across two boots each matched
+117 or 118 of 120 captures and saw the direct write. Minimize, restore,
+workspace changes and interruption passed. Show All restored both windows
+to their final sizes on all three runs. Only the first run captured a
+frame showing both windows expanding together. Verify animation timing
+and V3D on hardware. A separate Linux test loaded Mesa's llvmpipe ICD
+through its driver entry point and passed the pixel comparisons.
 
 ## Direct display
 
@@ -366,6 +401,26 @@ In a paired 1920×1280 offscreen test on Iris Xe, a 1×20 edit took a median
 tracked changes. Mean uploaded bytes fell from 1,280 to 80. These timings
 exclude drawing, acquiring the window damage and presenting the frame.
 A repeat after the source budget change measured 0.870 and 0.001 ms.
+
+### X12 follow-up on 22 December 2026
+
+With two Summit windows and an 80% opaque Terminal in front, the running
+prototype logged approximately 60 direct frames per second. Eight
+four-second samples averaged 9.2% system CPU, 5.6% in WebProcess teams
+and 1.8% in app_server including 1.6% in the compositor. The Intel core
+thermal device read 72–73 °C at the endpoints. The scanout buffer was
+busy in 497 of 3,446 samples over eight seconds. This measures pending
+display operations. Total GPU utilization and fan RPM were unavailable.
+The X12 was plugged in with a full battery.
+
+The standalone Iris Xe regression test passed all 10,087,704 reference
+pixels. In `vulkan_compositor_test --direct-bench`, an offscreen 24×16 edit
+under a blurred 1600×1000 window took 2.905 ms median for the full draw
+and 0.872 ms with the cropped update, including the new comparison. The
+95th percentiles were 4.655 ms and 1.136 ms over 38 samples per path.
+The benchmark excludes presentation and checks the edited pixels against
+the full draw. Repeat the desktop measurements after installing the new
+server before making any claims about the fan or battery life.
 
 ### Framework Desktop
 
