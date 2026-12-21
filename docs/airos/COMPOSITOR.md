@@ -45,9 +45,18 @@ Use Tab, Shift+Tab or the arrows to select a window, then press Enter or
 Space. Clicking a preview also activates it. Esc, Ctrl+F9 or clicking the
 background dismisses the grid without changing focus.
 
+The **Show All Windows** media key also toggles Overview. On the ThinkPad
+X12 Detachable Gen 1 folio, tap the notification key on **F9** with Fn Lock
+off. With Fn Lock on, use **Fn+F9** for that key. Plain F9 still reaches
+applications. The folio (17ef:60fe) sends Left GUI and A together. The HID
+driver recognizes them only when both appear in the same keyboard report
+from idle. Holding Option before typing A still produces the mapped character.
+
 The strip across the top shows each workspace's color and window positions.
-Click a workspace to switch to it. Drag a preview onto a workspace to move
-the window there, preserving its membership in any other workspaces.
+Click a workspace or press its number to switch to it (1–9, 0 for 10).
+Drag a preview onto a workspace or press **Shift+number** to move the
+selected window there and stay in Overview. Both methods preserve the
+window's membership in other workspaces.
 Minimized windows, floating palettes and Deskbar are excluded. Menus, modal
 dialogs, screen locks and exclusive screen clients take priority.
 
@@ -303,6 +312,17 @@ mode switch.
   keyboard activation, Escape, focused-app filtering, workspace switching
   and moving a window by dragging its preview. A running Terminal updated
   its preview while the other preview stayed unchanged.
+* The physical X12 delivered Left Option and A with identical timestamps.
+  QEMU at 100% and 150% toggled Overview using the X12 USB ID and the
+  folio keyboard descriptor. The same report with another product ID left
+  Overview closed. Check the updated USB driver on the physical folio.
+* To exercise the X12 shortcut, use the folio keyboard descriptor on USB
+  interface 0. Send an eight-byte report beginning with `08 00 04` (pad
+  with zeroes), repeat it, then release with eight zeroes. Overview should
+  open once. Repeat to close. Test both split releases by sending either
+  `08 00 00` or `00 00 04` before the zero report. Check that typing
+  Option then A in Terminal still enters á with the US keymap. In Overview
+  move the selected window with Shift+2, then press 2 to visit it.
 * The direct clipping stress test passed in QEMU at both scales, including
   the direct update after resizing. Click, keyboard activation and Escape
   returned windows from their preview positions. One 100% QEMU capture

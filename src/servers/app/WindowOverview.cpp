@@ -127,6 +127,33 @@ WindowOverview::_Activate(Desktop* desktop, int32 token)
 }
 
 
+void
+WindowOverview::_SwitchWorkspace(Desktop* desktop, int32 space)
+{
+	if (space < 0 || space >= DesktopSettings(desktop).WorkspacesCount())
+		return;
+
+	Close();
+	_Redraw(desktop);
+	desktop->SetWorkspaceAsync(space);
+}
+
+
+void
+WindowOverview::_MoveToWorkspace(Desktop* desktop, int32 token, int32 space)
+{
+	if (space < 0 || space == fWorkspace
+		|| space >= DesktopSettings(desktop).WorkspacesCount())
+		return;
+
+	Window* window = find_window(desktop, token);
+	if (window != NULL) {
+		uint32 mask = window->Workspaces() & ~(1u << fWorkspace);
+		desktop->SetWindowWorkspaces(window, mask | (1u << space));
+	}
+}
+
+
 bool
 WindowOverview::Key(Desktop* desktop, BMessage* message, int32 key,
 	int32 modifiers, bool toggle)
@@ -178,6 +205,19 @@ WindowOverview::Key(Desktop* desktop, BMessage* message, int32 key,
 		_Activate(desktop, -1);
 	} else if (character == B_ENTER || character == B_SPACE) {
 		_Activate(desktop, fSelection);
+	} else if (character >= '0' && character <= '9' && !fDragging
+		&& !(modifiers & (B_COMMAND_KEY | B_CONTROL_KEY | B_OPTION_KEY))) {
+		// Use the unshifted digit so Shift+number moves just one window.
+		if (message->GetInt32("be:key_repeat", 0) == 0) {
+			int32 space = character == '0' ? 9 : character - '1';
+			if ((modifiers & B_SHIFT_KEY) != 0) {
+				if (index < count) {
+					_MoveToWorkspace(desktop, fSelection, space);
+					_Redraw(desktop);
+				}
+			} else
+				_SwitchWorkspace(desktop, space);
+		}
 	} else if (count > 0 && !fDragging) {
 		switch (character) {
 			case B_TAB:
@@ -227,21 +267,14 @@ WindowOverview::Mouse(Desktop* desktop, BMessage* message, BPoint where)
 		fDragging = false;
 	} else if (message->what == B_MOUSE_UP) {
 		if (fDragging) {
-			Window* window = find_window(desktop, fPressed);
-			if (window && space >= 0 && space != fWorkspace
-				&& space < DesktopSettings(desktop).WorkspacesCount()) {
-				uint32 mask = window->Workspaces() & ~(1u << fWorkspace);
-				desktop->SetWindowWorkspaces(window, mask | (1u << space));
-			}
+			_MoveToWorkspace(desktop, fPressed, space);
 			fDragging = false;
 			fPressed = fPressedSpace = -1;
 			_Redraw(desktop);
 		} else if (token == fPressed && space == fPressedSpace) {
-			if (space >= 0 && space < DesktopSettings(desktop).WorkspacesCount()) {
-				Close();
-				_Redraw(desktop);
-				desktop->SetWorkspaceAsync(space);
-			} else
+			if (space >= 0)
+				_SwitchWorkspace(desktop, space);
+			else
 				_Activate(desktop, token);
 		} else
 			fPressed = fPressedSpace = -1;
@@ -468,7 +501,7 @@ WindowOverview::_Layout(Desktop* desktop)
 	int32 n = fItems.size();
 	if (n == 0) {
 		label("No windows here", box(0, top, fWidth, room), text, background);
-		label("Choose a workspace     •     Esc to cancel",
+		label("Click a workspace or press its number     •     Esc to cancel",
 			box(unit, fHeight - 3 * unit, fWidth - 2 * unit, 3 * unit), muted, background);
 		return true;
 	}
@@ -546,7 +579,7 @@ WindowOverview::_Layout(Desktop* desktop)
 	}
 
 	const char* hint = fDragging ? "Release over a workspace to move the window"
-		: "Drag to a workspace     •     Enter to activate     •     Esc to cancel";
+		: "Number to switch     •     Shift+number to move     •     Enter to activate     •     Esc to cancel";
 	label(hint, box(unit, fHeight - 3 * unit, fWidth - 2 * unit, 3 * unit),
 		fDragging ? accent : muted, background);
 	return true;

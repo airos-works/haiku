@@ -55,6 +55,9 @@ private:
 			bool				_Layout(Desktop* desktop);
 			void				_Redraw(Desktop* desktop);
 			void				_Activate(Desktop* desktop, int32 token);
+			void				_SwitchWorkspace(Desktop* desktop, int32 space);
+			void				_MoveToWorkspace(Desktop* desktop, int32 token,
+									int32 space);
 
 	mutable	int32				fActive = 0;
 			int32				fCancelled = 0;
