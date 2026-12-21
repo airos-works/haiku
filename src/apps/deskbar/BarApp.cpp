@@ -309,7 +309,7 @@ TBarApp::InitSettings()
 	settings.recentAppsCount = fDefaultSettings.recentAppsCount = 10;
 	// window
 	settings.alwaysOnTop = fDefaultSettings.alwaysOnTop = false;
-	settings.autoRaise = fDefaultSettings.autoRaise = false;
+	settings.autoRaise = fDefaultSettings.autoRaise = true;
 	settings.autoHide = fDefaultSettings.autoHide = false;
 
 	clock_settings clock;
