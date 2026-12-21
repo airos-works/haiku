@@ -1233,6 +1233,8 @@ Desktop::SetWorkspace(int32 index, bool moveFocusWindow)
 		return;
 	}
 
+	if (fCompositor.IsSet() && !moveFocusWindow)
+		fCompositor->SwitchWorkspace(index);
 	_SetWorkspace(index, moveFocusWindow);
 	UnlockAllWindows();
 
@@ -1425,6 +1427,8 @@ Desktop::ActivateWindow(Window* window)
 		// so we will just unminimize the window here.
 		window->SetMinimized(false);
 		ShowWindow(window);
+		if (fCompositor.IsSet())
+			fCompositor->AnimateWindow(window, true);
 	}
 
 	if (window == FrontWindow()) {
@@ -1717,6 +1721,8 @@ Desktop::MinimizeWindow(Window* window, bool minimize)
 		return;
 
 	if (minimize && !window->IsHidden()) {
+		if (fCompositor.IsSet())
+			fCompositor->AnimateWindow(window, false);
 		HideWindow(window, true);
 		window->SetMinimized(minimize);
 		NotifyWindowMinimized(window, minimize);

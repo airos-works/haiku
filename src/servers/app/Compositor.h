@@ -14,6 +14,7 @@
 #include <Rect.h>
 #include <Region.h>
 
+#include "DesktopTransition.h"
 #include "WindowOverview.h"
 
 
@@ -63,6 +64,10 @@ public:
 			// changed since the last time, and composites these parts.
 			void				SceneChanged();
 
+			// These requests hold the desktop write lock.
+			void				SwitchWorkspace(int32 destination);
+			void				AnimateWindow(Window* window, bool restoring);
+
 private:
 			struct SceneEntry {
 				const Window*	window;
@@ -89,7 +94,9 @@ private:
 
 	static	status_t			_HelperEntry(void* data);
 			void				_Help();
-			bool				_DrawVulkan(const BRegion& damage);
+			void				_BuildLayers(RenderingBuffer* target, BRegion& remaining,
+									Window* skip);
+			bool				_DrawVulkan(const BRegion& damage, Window* restored);
 			bool				_FinishVulkan(const BRegion& damage, uint32 commands);
 			void				_DrawBands(const BRegion& damage);
 			void				_DrawNextBands(
@@ -116,6 +123,7 @@ private:
 private:
 			Desktop*			fDesktop;
 			WindowOverview		fOverview;
+			DesktopTransition	fTransition;
 			BLocker				fLock;
 
 			BLocker				fDamageLock;

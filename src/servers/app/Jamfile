@@ -48,7 +48,8 @@ if [ FIsBuildFeatureEnabled fontconfig ] {
 	SubDirC++Flags -DFONTCONFIG_ENABLED ;
 	UseBuildFeatureHeaders fontconfig ;
 	Includes [ FGristFiles AppServer.cpp BitmapManager.cpp Canvas.cpp
-	ClientMemoryAllocator.cpp Compositor.cpp WindowOverview.cpp Desktop.cpp DesktopSettings.cpp
+	ClientMemoryAllocator.cpp Compositor.cpp WindowOverview.cpp DesktopTransition.cpp
+	Desktop.cpp DesktopSettings.cpp
 	DrawState.cpp DrawingEngine.cpp Layer.cpp PictureBoundingBoxPlayer.cpp
 	ServerApp.cpp ServerBitmap.cpp ServerCursor.cpp ServerFont.cpp
 	ServerPicture.cpp ServerWindow.cpp View.cpp Window.cpp WindowShape.cpp WorkspacesView.cpp
@@ -57,7 +58,8 @@ if [ FIsBuildFeatureEnabled fontconfig ] {
 	  [ BuildFeatureAttribute fontconfig : headers ] ;
 } else {
 	Includes [ FGristFiles AppServer.cpp BitmapManager.cpp Canvas.cpp
-	ClientMemoryAllocator.cpp Compositor.cpp WindowOverview.cpp Desktop.cpp DesktopSettings.cpp
+	ClientMemoryAllocator.cpp Compositor.cpp WindowOverview.cpp DesktopTransition.cpp
+	Desktop.cpp DesktopSettings.cpp
 	DrawState.cpp DrawingEngine.cpp Layer.cpp PictureBoundingBoxPlayer.cpp
 	ServerApp.cpp ServerBitmap.cpp ServerCursor.cpp ServerFont.cpp
 	ServerPicture.cpp ServerWindow.cpp View.cpp Window.cpp WindowShape.cpp WorkspacesView.cpp
@@ -75,6 +77,7 @@ Application app_server :
 	ClientMessageQueue.cpp
 	Compositor.cpp
 	WindowOverview.cpp
+	DesktopTransition.cpp
 	VulkanCompositor.cpp IntelScanout.cpp
 	CursorManager.cpp
 	CursorSet.cpp

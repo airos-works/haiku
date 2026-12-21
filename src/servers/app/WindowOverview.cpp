@@ -16,6 +16,7 @@
 #include "CompositorScale.h"
 #include "Desktop.h"
 #include "DesktopSettings.h"
+#include "DesktopTransition.h"
 #include "HWInterface.h"
 #include "RenderingBuffer.h"
 #include "ServerBitmap.h"
@@ -552,26 +553,6 @@ WindowOverview::_Layout(Desktop* desktop)
 }
 
 
-// Sample pixel centers in the CPU fallback. Both paths map the endpoints
-// of adjacent clip rectangles identically to keep the tab and body joined.
-static void
-scale_rect(RenderingBuffer* target, BRect to, const WindowBuffer& buffer, BRect from)
-{
-	int32 width = to.IntegerWidth() + 1;
-	int32 height = to.IntegerHeight() + 1;
-	int32 sw = from.IntegerWidth() + 1;
-	int32 sh = from.IntegerHeight() + 1;
-	for (int32 y = 0; y < height; y++) {
-		int32 sy = int64(2 * y + 1) * sh / (2 * height);
-		const uint32* src = (const uint32*)buffer.PixelAt(from.left, from.top + sy);
-		uint8* row = (uint8*)target->Bits() + (int32(to.top) + y) * target->BytesPerRow();
-		uint32* dst = (uint32*)row + int32(to.left);
-		for (int32 x = 0; x < width; x++)
-			dst[x] = src[int64(2 * x + 1) * sw / (2 * width)];
-	}
-}
-
-
 bool
 WindowOverview::Draw(RenderingBuffer* target, const std::vector<Window*>& windows,
 	const BRegion& damage, VulkanCompositor* gpu, uint32& commands)
@@ -643,65 +624,18 @@ WindowOverview::Draw(RenderingBuffer* target, const std::vector<Window*>& window
 		const Item& item = fItems[i];
 		if (!item.changed)
 			continue;
-		const WindowBufferHWInterface* interface = windows[i]->BufferInterface();
-		const WindowBuffer& buffer = interface->Buffer();
-		BRect frame = buffer.Frame();
-		uint32_t offset = 0;
-		uint32 pitch = frame.IntegerWidth() + 1;
-		if (gpu && !gpu->Surface(buffer.Area(),
-				buffer.HasScreenLayout() ? 0 : interface->Revision(),
-				buffer.PixelAt(frame.left, frame.top), pitch, frame.IntegerHeight() + 1,
-				buffer.BytesPerRow(), offset))
-			return false;
-
 		const BRect& src = item.source;
 		const BRect& dst = item.preview;
 		BRect start = src & box(0, 0, fWidth, fHeight);
 		if (!start.IsValid())
 			start = dst;
-		auto transform = [&](float value, float origin, float length,
-				float first, float initialSize, float last, float finalSize) {
-			float t = (value - origin) / length;
-			return roundf((first + t * initialSize) * (1 - fProgress)
-				+ (last + t * finalSize) * fProgress);
+		auto mix = [&](float a, float b) {
+			return roundf(a + (b - a) * fProgress);
 		};
-		auto x = [&](float value) {
-			return transform(value, src.left, src.Width() + 1, start.left,
-				start.Width() + 1, dst.left, dst.Width() + 1);
-		};
-		auto y = [&](float value) {
-			return transform(value, src.top, src.Height() + 1, start.top,
-				start.Height() + 1, dst.top, dst.Height() + 1);
-		};
-		const BRegion& region = windows[i]->CompositeRegion();
-		for (int32 j = 0; j < region.CountRects(); j++) {
-			BRect r = region.RectAt(j) & src;
-			if (!r.IsValid())
-				continue;
-			BRect to(x(r.left), y(r.top), x(r.right + 1) - 1, y(r.bottom + 1) - 1);
-			if (!to.IsValid())
-				continue;
-			if (!gpu) {
-				scale_rect(target, to, buffer, r);
-				continue;
-			}
-			GPU::Draw draw = {};
-			draw.op = GPU::SCALE;
-			draw.x = to.left;
-			draw.y = to.top;
-			draw.width = to.IntegerWidth() + 1;
-			draw.height = to.IntegerHeight() + 1;
-			draw.alpha = 255;
-			draw.pitch = pitch;
-			draw.offset = offset + uint32(r.top - frame.top) * pitch
-				+ uint32(r.left - frame.left);
-			draw.table = r.IntegerWidth() + 1;
-			draw.count = r.IntegerHeight() + 1;
-			if (++commands > 2048 || !gpu->Dispatch(draw))
-				return false;
-		}
-		if (gpu)
-			gpu->Barrier();
+		BRect to(mix(start.left, dst.left), mix(start.top, dst.top),
+			mix(start.right, dst.right), mix(start.bottom, dst.bottom));
+		if (!DesktopTransition::DrawWindow(target, windows[i], src, to, 255, gpu, commands))
+			return false;
 	}
 	return true;
 }

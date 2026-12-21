@@ -343,6 +343,60 @@ check_scale(GPU& gpu)
 }
 
 
+static void
+check_transitions(GPU& gpu)
+{
+	// The two workspace strips meet at x=5. Shrink a uniform window
+	// across that seam with partial opacity, as on the way into Deskbar.
+	const uint32_t incoming = 0xff124473;
+	const uint32_t window = 0xffe4a732;
+	uint32_t outgoing[9 * 5];
+	uint32_t pixels[6 * 4];
+	for (int i = 0; i < 45; i++)
+		outgoing[i] = 0xff123000 + i;
+	std::fill(pixels, pixels + 24, window);
+	CHECK(gpu.Begin(9, 5, 45 + 24));
+	GPU::Draw strip = {};
+	strip.op = GPU::FILL;
+	strip.x = 5;
+	strip.width = 4;
+	strip.height = 5;
+	strip.color = incoming;
+	CHECK(gpu.Dispatch(strip));
+	strip.op = GPU::WINDOW;
+	strip.alpha = 255;
+	strip.pitch = 9;
+	strip.x = 0;
+	strip.width = 5;
+	CHECK(gpu.Surface(UINT64_MAX - 1, 1, outgoing, 9, 5, 36, strip.offset));
+	strip.offset += 4;
+	CHECK(gpu.Dispatch(strip));
+	gpu.Barrier();
+
+	GPU::Draw zoom = {};
+	zoom.op = GPU::SCALE;
+	zoom.x = 3;
+	zoom.y = 1;
+	zoom.width = 4;
+	zoom.height = 3;
+	zoom.table = zoom.pitch = 6;
+	zoom.count = 4;
+	zoom.alpha = 128;
+	CHECK(gpu.Surface(72, 1, pixels, 6, 4, 24, zoom.offset));
+	CHECK(gpu.Dispatch(zoom));
+	CHECK(gpu.Finish());
+	for (int y = 0; y < 5; y++) {
+		for (int x = 0; x < 9; x++) {
+			uint32_t expected = x < 5 ? outgoing[y * 9 + 4 + x] : incoming;
+			if (x >= 3 && x < 7 && y >= 1 && y < 4)
+				expected = blend(window, expected, 128);
+			CHECK(gpu.Pixels()[y * 9 + x] == expected);
+		}
+	}
+	printf("PASS: translated workspace strips and translucent scaling\n");
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -366,6 +420,7 @@ main(int argc, char** argv)
 	PresentationTest::Run(gpu);
 	check_partial(gpu);
 	check_scale(gpu);
+	check_transitions(gpu);
 	const int width = 813, height = 517, pitch = width + 11;
 	std::vector<uint32_t> pixels(pitch * height);
 	for (size_t i = 0; i < pixels.size(); i++)

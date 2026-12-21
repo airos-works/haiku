@@ -65,6 +65,29 @@ transition and on interaction, with no periodic polling for Overview.
 The compositor keeps only server tokens between frames and resolves the
 windows again under the desktop lock.
 
+## Workspace and window transitions
+
+With compositing enabled, switch workspaces with Command+F1 through
+Command+F12 or by clicking a workspace in Overview. The desktop slides
+for 210 ms along the dominant axis of the workspace grid. A normal window
+minimized by double-clicking its tab shrinks toward Deskbar over 180 ms.
+Restoring it from Deskbar reverses that motion. Deskbar's frame supplies
+the destination, so moving Deskbar moves the target too.
+
+The switch changes the active workspace immediately. Before the old
+buffers are released, the compositor makes one outgoing snapshot using
+the CPU layer renderer. Vulkan draws the incoming layers at their translated
+positions and copies the exposed strip of the snapshot. On CPU, the same
+strip is combined with an in-place move of the incoming scene. Minimizing
+copies only the on-screen window crop. Restore uses the live window buffer
+as soon as it is ready. Both use the scaling path shared with Overview.
+
+There is one active transition at a time. A newer one replaces it. Snapshot
+allocations are capped at 32 MiB. If allocation fails the switch or minimize
+still takes effect. Switching while carrying a window skips the slide.
+Menus, modal windows, screen locks and exclusive screen clients take priority.
+Transitions stop requesting frames and release temporary pixels at completion.
+
 ## Implementation
 
 The window buffers, shapes, CPU compositor and preferences are adapted from
@@ -225,7 +248,8 @@ They cannot establish desktop frame rate or input latency.
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
-Terminal vulkan_compositor_test vulkan_scanout_test compositor_direct_clip_test`.
+Terminal vulkan_compositor_test vulkan_scanout_test compositor_direct_clip_test
+compositor_transition_test`.
 On x86_64 with Mesa also build `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.
 Use `--software` to permit a software ICD for correctness testing. The shader
@@ -237,6 +261,12 @@ unobscured. It resizes a direct window while issuing normal view drawing
 commands and capturing the screen on another thread. It then writes a
 sample directly into the buffer and checks that it appears without a view
 invalidation. Repeat at 100% and 150% scaling.
+
+Run `compositor_transition_test` on an unobscured composited desktop with
+two or more workspaces of the same resolution and scale. It creates test
+windows on two workspaces, samples the screen while minimizing, restoring
+and switching, then interrupts a switch and checks the original workspace.
+It temporarily changes workspace and focus.
 
 Run `vulkan_scanout_test` only on an uncomposited NVK or i915 display.
 It needs a visible 800×600 logical direct window at (100, 100) with a mapped drawing
@@ -271,6 +301,11 @@ mode switch.
   returned windows from their preview positions. One 100% QEMU capture
   showed a split frame during the transition. Check pacing on direct
   Intel presentation and repeat with a busy direct window.
+* QEMU at 100% and 150% passed the transition and direct clip tests.
+  Intermediate screenshots sometimes showed a split frame on the emulated
+  display. The final frames matched the expected workspace and window
+  contents. Iris Xe and llvmpipe passed the offscreen test for translated
+  strips and scaling with partial opacity. Verify live frame pacing on Intel.
 * Before integration, run the complete desktop on hardware with the Vulkan
   driver, including Terminal GL, fractional scaling, multiple outputs,
   direct windows, screen capture, memory pressure and device loss. Check

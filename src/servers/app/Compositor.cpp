@@ -157,6 +157,7 @@ Compositor::ScreenTaken()
 	BAutolock _(fLock);
 	fPendingPresent.MakeEmpty();
 	fOverview.Cancel();
+	fTransition.Cancel();
 }
 
 
@@ -338,6 +339,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	BRegion screenDamage(remaining);
 
 	if (fOverview.Active()) {
+		fTransition.Cancel();
 		std::vector<Window*> windows;
 		BRegion update;
 		if (fOverview.Prepare(fDesktop, target, windows, update, !useGPU)) {
@@ -367,6 +369,37 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		remaining = screenDamage = bounds;
 	}
 
+	Window* restored = fTransition.Prepare(fDesktop, target, screenDamage);
+	remaining = screenDamage;
+	BPoint offset = fTransition.Offset();
+	if (offset.x != 0 || offset.y != 0) {
+		BRegion visible(bounds);
+		visible.OffsetBy(-offset.x, -offset.y);
+		remaining.IntersectWith(&visible);
+	}
+	_BuildLayers(target, remaining, restored);
+	if (!useGPU || fGPU == NULL || !_DrawVulkan(screenDamage, restored)) {
+		if (fGPU != NULL && fGPU->Failed()) {
+			debug_printf("app_server: Vulkan compositor failed, using CPU\n");
+			delete fGPU;
+			fGPU = NULL;
+		}
+		_DrawBands(screenDamage);
+		uint32 commands = 0;
+		fTransition.Draw(target, restored, NULL, commands);
+	}
+	if (!fPendingPresent.CountRects())
+		interface->InvalidateRegion(screenDamage);
+
+	interface->UnlockParallelAccess();
+	if (fTransition.Active())
+		Composite(BRegion(fTransition.Frame()));
+}
+
+
+void
+Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining, Window* skip)
+{
 	// Going from the front to the back, find out which part of which window
 	// can be seen.
 	WindowList& windows = fDesktop->CurrentWindows();
@@ -375,7 +408,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	for (Window* window = windows.LastWindow();
 			window != NULL && remaining.CountRects() > 0;
 			window = window->PreviousWindow(workspace)) {
-		if (window->IsHidden() || !window->IsBufferReady())
+		if (window == skip || window->IsHidden() || !window->IsBufferReady())
 			continue;
 
 		// The others in a stack are behind it, with the same outline. They
@@ -457,18 +490,6 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	fBandBackground = &remaining;
 	fBandColor = fDesktop->CurrentBackgroundColor();
 	fBandLayerCount = layerCount;
-	if (!useGPU || fGPU == NULL || !_DrawVulkan(screenDamage)) {
-		if (fGPU != NULL && fGPU->Failed()) {
-			debug_printf("app_server: Vulkan compositor failed, using CPU\n");
-			delete fGPU;
-			fGPU = NULL;
-		}
-		_DrawBands(screenDamage);
-	}
-	if (!fPendingPresent.CountRects())
-		interface->InvalidateRegion(screenDamage);
-
-	interface->UnlockParallelAccess();
 }
 
 
@@ -641,6 +662,42 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 			_Copy(target, window, part);
 		else
 			_Blend(target, window, part, layer->alpha);
+	}
+}
+
+
+void
+Compositor::SwitchWorkspace(int32 destination)
+{
+	BAutolock locker(fLock);
+	if (fOverview.Active())
+		return;
+	// The old workspace releases its buffers during the switch. Assemble
+	// it once from the backing stores, never from a stale display mirror.
+	RenderingBuffer* snapshot = fTransition.StartWorkspace(fDesktop, destination);
+	if (snapshot == NULL)
+		return;
+	BRegion bounds((BRect)snapshot->Bounds());
+	BRegion remaining(bounds);
+	_BuildLayers(snapshot, remaining, NULL);
+	_DrawBands(bounds);
+	fPendingPresent.MakeEmpty();
+	Composite(bounds);
+}
+
+
+void
+Compositor::AnimateWindow(Window* window, bool restoring)
+{
+	BAutolock locker(fLock);
+	if (fOverview.Active())
+		return;
+	bool previous = fTransition.Active();
+	fTransition.StartWindow(fDesktop, window, restoring);
+	RenderingBuffer* target = fDesktop->HWInterface()->DrawingBuffer();
+	if (target != NULL && (previous || fTransition.Active())) {
+		fPendingPresent.MakeEmpty();
+		Composite(BRegion((BRect)target->Bounds()));
 	}
 }
 
@@ -1003,7 +1060,7 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 // dispatch coordinates. Draw non-overlapping rectangles together, placing a
 // compute barrier between groups that can read each other's results.
 bool
-Compositor::_DrawVulkan(const BRegion& damage)
+Compositor::_DrawVulkan(const BRegion& damage, Window* restored)
 {
 	typedef VulkanCompositor GPU;
 	GPU& gpu = *fGPU;
@@ -1016,7 +1073,8 @@ Compositor::_DrawVulkan(const BRegion& damage)
 	if (pixels < 256 * 256 || damage.CountRects() > 256)
 		return false;
 
-	uint64 sources = 0;
+	uint64 sources = fTransition.SourcePixels(restored);
+	BPoint offset = fTransition.Offset();
 	for (size_t i = 0; i < fBandLayerCount; i++) {
 		const WindowBuffer& buffer = fLayers[i]->window->BufferInterface()->Buffer();
 		BRect frame = buffer.Frame();
@@ -1048,8 +1106,12 @@ Compositor::_DrawVulkan(const BRegion& damage)
 				rect.offset += uint32(r.top - frame.top) * op.pitch
 					+ uint32(r.left - frame.left);
 			}
-			rect.x = (int32)r.left;
-			rect.y = (int32)r.top;
+			rect.x = int32(r.left + offset.x);
+			rect.y = int32(r.top + offset.y);
+			if (rect.op == GPU::CORNER) {
+				rect.cornerX += int32(offset.x);
+				rect.cornerY += int32(offset.y);
+			}
 			rect.width = r.IntegerWidth() + 1;
 			rect.height = r.IntegerHeight() + 1;
 			if (++commands > 2048 || !gpu.Dispatch(rect))
@@ -1078,11 +1140,12 @@ Compositor::_DrawVulkan(const BRegion& damage)
 			shadow.color = shape.IsGlow() ? pixel(shape.GlowColor()) : 0;
 			shadow.profile = profile;
 			for (const BRect& r : shape.ShadowRects()) {
-				uint32_t offset;
-				if (!gpu.Rect(r.left, r.top, r.right, r.bottom, offset))
+				uint32_t entry;
+				if (!gpu.Rect(r.left + offset.x, r.top + offset.y, r.right + offset.x,
+						r.bottom + offset.y, entry))
 					return false;
 				if (shadow.count++ == 0)
-					shadow.table = offset;
+					shadow.table = entry;
 			}
 			if (!draw(layer.shadow, shadow, BRect()))
 				return false;
@@ -1127,6 +1190,8 @@ Compositor::_DrawVulkan(const BRegion& damage)
 			return false;
 	}
 
+	if (!fTransition.Draw(fBandTarget, restored, &gpu, commands))
+		return false;
 	return _FinishVulkan(damage, commands);
 }
 
