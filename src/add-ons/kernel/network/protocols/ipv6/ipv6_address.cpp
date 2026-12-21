@@ -573,5 +573,6 @@ net_address_module_info gIPv6AddressModule = {
 	ipv6_hash_address,
 	ipv6_hash_address_pair,
 	ipv6_checksum_address,
-	ipv6_get_loopback_address
+	ipv6_get_loopback_address,
+	ipv6_select_source
 };

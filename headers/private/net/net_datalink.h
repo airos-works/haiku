@@ -174,6 +174,10 @@ struct net_address_module_info {
 						const struct sockaddr* address);
 
 	void			(*get_loopback_address)(struct sockaddr* result);
+
+	// Optional. Return the route's address or a copy in caller-owned storage.
+	sockaddr*		(*select_source)(const net_route* route,
+						const sockaddr* destination, sockaddr_storage* storage);
 };
 
 

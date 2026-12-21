@@ -331,7 +331,7 @@ copy_address(UserBuffer& buffer, sockaddr* address)
 
 static status_t
 fill_route_entry(route_entry* target, void* _buffer, size_t bufferSize,
-	net_route* route)
+	net_route* route, const sockaddr* destination)
 {
 	UserBuffer buffer(((uint8*)_buffer) + sizeof(route_entry),
 		bufferSize - sizeof(route_entry));
@@ -339,7 +339,9 @@ fill_route_entry(route_entry* target, void* _buffer, size_t bufferSize,
 	target->destination = copy_address(buffer, route->destination);
 	target->mask = copy_address(buffer, route->mask);
 	target->gateway = copy_address(buffer, route->gateway);
-	target->source = copy_address(buffer, route->interface_address->local);
+	sockaddr_storage storage;
+	target->source = copy_address(buffer,
+		RouteSource(route, destination, storage));
 	target->flags = route->flags;
 	target->mtu = route->mtu;
 
@@ -646,13 +648,13 @@ get_route_information(struct net_domain* _domain, void* value, size_t length)
 	if (status != B_OK)
 		return status;
 
-	RecursiveLocker locker(domain->lock);
-
-	net_route_private* route = find_route(domain, (sockaddr*)&destination);
+	net_route* route = get_route(domain, (sockaddr*)&destination);
 	if (route == NULL)
 		return B_ENTRY_NOT_FOUND;
 
-	status = fill_route_entry(&entry, value, length, route);
+	status = fill_route_entry(&entry, value, length, route,
+		(sockaddr*)&destination);
+	put_route(domain, route);
 	if (status != B_OK)
 		return status;
 
@@ -731,9 +733,9 @@ get_buffer_route(net_domain* _domain, net_buffer* buffer, net_route** _route)
 {
 	net_domain_private* domain = (net_domain_private*)_domain;
 
-	RecursiveLocker _(domain->lock);
-
-	net_route* route = get_route_internal(domain, buffer->destination);
+	// Source selection may lock the interface. Hold a route reference,
+	// not the domain lock: adding addresses takes the locks in reverse.
+	net_route* route = get_route(domain, buffer->destination);
 	if (route == NULL)
 		return ENETUNREACH;
 
@@ -743,14 +745,17 @@ get_buffer_route(net_domain* _domain, net_buffer* buffer, net_route** _route)
 	// TODO: we are quite relaxed in the address checking here
 	// as we might proceed with source = INADDR_ANY.
 
-	if (route->interface_address != NULL
-		&& route->interface_address->local != NULL) {
-		status = domain->address_module->update_to(source,
-			route->interface_address->local);
+	if (route->interface_address != NULL) {
+		sockaddr_storage storage;
+		sockaddr* local = route->interface_address->local;
+		if (domain->address_module->is_empty_address(source, false))
+			local = RouteSource(route, buffer->destination, storage);
+		if (local != NULL)
+			status = domain->address_module->update_to(source, local);
 	}
 
 	if (status != B_OK)
-		put_route_internal(domain, route);
+		put_route(domain, route);
 	else
 		*_route = route;
 

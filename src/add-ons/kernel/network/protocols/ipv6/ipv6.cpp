@@ -1660,6 +1660,71 @@ ip6_select_hoplimit(net_protocol* _protocol, net_buffer* buffer)
 }
 
 
+static int
+address_scope(const in6_addr& address)
+{
+	if (IN6_IS_ADDR_MULTICAST(&address))
+		return __IPV6_ADDR_MC_SCOPE(&address);
+	if (IN6_IS_ADDR_LINKLOCAL(&address) || IN6_IS_ADDR_LOOPBACK(&address))
+		return __IPV6_ADDR_SCOPE_LINKLOCAL;
+	if (IN6_IS_ADDR_SITELOCAL(&address))
+		return __IPV6_ADDR_SCOPE_SITELOCAL;
+	return __IPV6_ADDR_SCOPE_GLOBAL;
+}
+
+
+// A route installed by net_server refers to the first address on the
+// interface, often the link-local address, even after SLAAC adds another.
+// RFC 6724 section 5, rules 1 and 2: prefer the destination itself, then
+// the smallest sufficient scope, or the largest scope if none suffices.
+// Keep the route's address on ties, e.g. for a directly connected prefix.
+sockaddr*
+ipv6_select_source(const net_route* route, const sockaddr* destination,
+	sockaddr_storage* storage)
+{
+	net_interface_address* primary = route->interface_address;
+	sockaddr* best = primary->local;
+	if (destination->sa_family != AF_INET6
+		|| destination->sa_len < sizeof(sockaddr_in6))
+		return best;
+
+	const in6_addr& target = ((const sockaddr_in6*)destination)->sin6_addr;
+	int scope = address_scope(target);
+	int bestScope = 0;
+	if (best != NULL && !gIPv6AddressModule.is_empty_address(best, false)) {
+		const in6_addr& local = ((sockaddr_in6*)best)->sin6_addr;
+		bestScope = address_scope(local);
+		if (local == target || bestScope == scope)
+			return best;
+	}
+
+	net_interface_address* candidate = NULL;
+	while (sDatalinkModule->get_next_interface_address(primary->interface,
+			&candidate)) {
+		if (candidate->domain != primary->domain || candidate == primary
+			|| gIPv6AddressModule.is_empty_address(candidate->local, false))
+			continue;
+
+		const sockaddr_in6* local = (const sockaddr_in6*)candidate->local;
+		if (IN6_IS_ADDR_MULTICAST(&local->sin6_addr))
+			continue;
+
+		int candidateScope = address_scope(local->sin6_addr);
+		if (bestScope < scope) {
+			if (candidateScope <= bestScope)
+				continue;
+		} else if (candidateScope < scope || candidateScope >= bestScope)
+			continue;
+
+		// The iterator drops the reference on the next iteration.
+		memcpy(storage, local, sizeof(*local));
+		best = (sockaddr*)storage;
+		bestScope = candidateScope;
+	}
+	return best;
+}
+
+
 status_t
 ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 	net_buffer* buffer)
