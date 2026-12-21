@@ -75,12 +75,27 @@ VulkanCompositor::_Check(VkResult result)
 bool
 VulkanCompositor::_OpenDevice(bool allowSoftware)
 {
-	fLibrary = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-	if (!fLibrary)
-		fLibrary = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-	if (!fLibrary)
-		return false;
-	auto get = (PFN_vkGetInstanceProcAddr)dlsym(fLibrary, "vkGetInstanceProcAddr");
+	PFN_vkGetInstanceProcAddr get = NULL;
+#if defined(__HAIKU__) && defined(__aarch64__)
+	// Pi images ship Mesa's v3dv ICD without a loader or WSI. The same
+	// compute pipeline can use its coherent buffers and the display flush.
+	if (access("/dev/graphics/v3d/0", F_OK) == 0) {
+		fLibrary = dlopen("libvulkan_broadcom.so", RTLD_NOW | RTLD_LOCAL);
+		if (fLibrary) {
+			get = (PFN_vkGetInstanceProcAddr)dlsym(fLibrary, "vk_icdGetInstanceProcAddr");
+			if (!get)
+				dlclose(fLibrary);
+		}
+	}
+#endif
+	if (!get) {
+		fLibrary = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+		if (!fLibrary)
+			fLibrary = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+		if (!fLibrary)
+			return false;
+		get = (PFN_vkGetInstanceProcAddr)dlsym(fLibrary, "vkGetInstanceProcAddr");
+	}
 	if (!get)
 		return false;
 	auto create = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance");
