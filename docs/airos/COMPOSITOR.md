@@ -1,10 +1,10 @@
 # Experimental window compositor
 
-Both compositing and Vulkan are **off by default**. On a supported NVIDIA
-display, enabling Vulkan also enables direct presentation. The compositor
-keeps the blended image in VRAM and writes only the damaged rectangles to
-the active display buffer. The X399 test confirmed that this saves the
-readback cost. The parallel CPU model was still faster on that workstation.
+Compositing and Vulkan are **off by default**. On supported Intel and
+NVIDIA displays, enabling Vulkan also enables direct presentation. The GPU
+copies the damaged rectangles from the blended image to the active display
+buffer without a CPU readback. The tests below measure rendering and
+presentation separately. Desktop responsiveness still needs validation.
 
 ## Trying it
 
@@ -79,25 +79,38 @@ The air/OS base was `1e61734c7a`.
 
 ## Direct display
 
-The first backend uses the private Haiku NVK scanout import ABI also used
-by [Zink and vkbench](../x399-workstation/tests/vk_haiku_scanout.h). It
-requires the `nvidia_rm.accelerant`, NVK with scanout import, a single enabled
-output with retrace support, a hardware cursor and a complete linear
-`B_RGB32` front buffer matching the drawing buffer. Software scaling or
-rotation, extra outputs, other drivers, and active screen observers keep
-using buffered presentation. Hardware render scaling uses device pixels.
+Both backends require a single enabled output with retrace support,
+a hardware cursor and a complete linear `B_RGB32` front buffer matching
+the drawing buffer. Software scaling or rotation, extra outputs and active
+screen observers keep using buffered presentation. Hardware render scaling
+uses device pixels.
 
-1. Import the published framebuffer as a Vulkan storage buffer. Check the
-   actual dimensions, row pitch and allocation size. Cache the mapping by
+* **Intel i915** uses the Intel Vulkan driver (ANV) and the same blitter
+  commands as the KMS accelerant. On an integrated GPU, Vulkan imports
+  private page-aligned system memory via `VK_EXT_external_memory_host`.
+  The memory type must be device-local, host-visible and coherent. The
+  blitter imports those same pages with `GEM_USERPTR`. The two engines
+  share the completed frame. The CPU never copies it to the display.
+  The destination is a separate GEM handle to the framebuffer published
+  by the accelerant via `DRM_HAIKU_IOCTL_SCANOUT`. This path expects a
+  single render node, an exact device ID match and 64-byte aligned
+  source and destination pitches below 32 KiB. Unsupported layouts and
+  failed imports fall back to buffered presentation.
+* **NVIDIA** uses `nvidia_rm.accelerant` and the private Haiku NVK scanout
+  import ABI also used by [Zink and vkbench](../x399-workstation/tests/vk_haiku_scanout.h).
+  The framebuffer becomes a Vulkan storage buffer and the private working
+  image stays in VRAM.
+
+1. Check dimensions, pitch and allocation size. Cache the target by
    framebuffer address, dimensions, pitch and display generation.
-2. Finish blending to private VRAM and fence it. Release desktop locks while
+2. Finish blending to private GPU memory and fence it. Release desktop locks while
    waiting for older CPU updates and the next retrace. A synchronous capture
    can finish this step early. Exclusive screen ownership drops a pending
    frame and queues a full redraw when ownership returns.
 3. Under exclusive display access, recheck the mapping and outstanding
-   flushes. Bind the blended buffer as source and the imported buffer as
-   destination. Dispatch one opaque copy per disjoint dirty rectangle and
-   wait for its fence. This is a GPU copy into the active scanout surface.
+   flushes. Issue one copy per disjoint dirty rectangle with the Intel
+   blitter or NVIDIA compute shader. Wait for completion before reusing
+   the source. This is a GPU copy into the active scanout surface.
    There is no page flip, so a late copy can still tear.
 4. Mark the corresponding drawing-buffer pixels stale. Capture and a switch
    to a software cursor recover them on demand. If the display changes before
@@ -105,6 +118,21 @@ using buffered presentation. Hardware render scaling uses device pixels.
    CPU. A timed-out driver can still have work in flight.
 
 ## Measurements on 21 December 2026
+
+### ThinkPad X12 Detachable
+
+The Iris Xe (Tiger Lake GT2, i915) drove a 1920×1280 panel at 150% scale.
+The original desktop stayed running. `vulkan_scanout_test` rendered into
+an 800×600 logical window covering 1200×900 device pixels. All 1,050,000
+sampled display pixels matched over 35 frames. A separate split update
+changed 65 isolated pixels across two blitter batches and preserved the 65
+intervening pixels. After five warmups, the median times were 1.169 ms for
+rendering, 1.295 ms for presentation and 2.474 ms combined (p95 2.714 ms).
+These timings exclude retrace and the verification reads. They do not
+measure whole-desktop latency. The reference test also passed with
+`I915_KMS_NO_BLITTER=1` to exercise buffered Vulkan.
+
+### X399 workstation
 
 The X399 workstation ran NVK GP104-A on a GeForce GTX 1070, with a single
 1920×1080 NanoKVM display at 60 Hz. Its installed app_server stayed in place.
@@ -144,7 +172,7 @@ They cannot establish desktop frame rate or input latency.
 
 ## Verification and next steps
 
-From a configured build directory, run `jam app_server Appearance FlatDecorator
+From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
 Terminal vulkan_compositor_test vulkan_scanout_test`. On x86_64 with Mesa also build
 `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.
@@ -152,8 +180,8 @@ Use `--software` to permit a software ICD for correctness testing. The shader
 is checked in as SPIR-V in `Blend.inc`. Regenerate it with
 `src/servers/app/compositor/compile.sh` after editing `Blend.comp`.
 
-Run `vulkan_scanout_test` only on an uncomposited NVK display at 100% scale.
-It needs a visible 800×600 direct window at (100, 100) with a mapped drawing
+Run `vulkan_scanout_test` only on an uncomposited NVK or i915 display.
+It needs a visible 800×600 logical direct window at (100, 100) with a mapped drawing
 buffer. The system test for the complete compositor is to boot the prototype
 with Vulkan selected, move a large window and confirm direct display in
 Appearance. Check screen capture and cursor changes, then retest after a
@@ -162,7 +190,7 @@ mode switch.
 * x86_64 and arm64 built the server, preferences, decorator, Terminal and
   test. The Terminal GL add-on built on x86_64 and its fragment shader
   compiled with glslang. The arm64 build lacked Mesa.
-* The GTX 1070 and Linux llvmpipe each matched all 10,087,704 reference
+* The Iris Xe, GTX 1070 and Linux llvmpipe each matched all 10,087,704 reference
   pixels across 24 frames. The test also checks a discarded upload, direct
   refresh, clipping, nonzero readback offsets, invalid sizes, padded output
   pitch, guard pixels, repeated presentation and stale mapping identities.

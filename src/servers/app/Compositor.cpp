@@ -186,8 +186,12 @@ Compositor::_Run()
 		if (gpu != NULL && gpu->Init()) {
 			BString path;
 			fDesktop->HWInterface()->GetAccelerantPath(path);
+			accelerant_device_info device = {};
+			bool intel = gpu->SupportsIntelScanout() && path.EndsWith("/amdgpu_kms.accelerant")
+				&& fDesktop->HWInterface()->GetDeviceInfo(&device) == B_OK
+				&& !strcmp(device.chipset, "i915");
 			BAutolock locker(fLock);
-			fTryScanout = path.EndsWith("/nvidia_rm.accelerant");
+			fTryScanout = intel || path.EndsWith("/nvidia_rm.accelerant");
 			fGPU = gpu;
 			debug_printf("app_server: Vulkan compositor on %s\n", gpu->Name());
 		} else

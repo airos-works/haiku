@@ -1,5 +1,6 @@
 SubDir HAIKU_TOP src servers app ;
 
+UsePrivateHeaders [ FDirName graphics amdgpu_drm ] ;
 UseLibraryHeaders agg ;
 UsePrivateHeaders app graphics input interface shared storage support ;
 UsePrivateHeaders [ FDirName graphics common ] ;
@@ -73,7 +74,7 @@ Application app_server :
 	ClientMemoryAllocator.cpp
 	ClientMessageQueue.cpp
 	Compositor.cpp
-	VulkanCompositor.cpp
+	VulkanCompositor.cpp IntelScanout.cpp
 	CursorManager.cpp
 	CursorSet.cpp
 	DelayedMessage.cpp
@@ -135,7 +136,7 @@ Application app_server :
 
 SEARCH on [ FGristFiles $(decorator_src) ] = [ FDirName $(HAIKU_TOP) src servers app decorator ] ;
 SEARCH on [ FGristFiles $(font_src) ] = [ FDirName $(HAIKU_TOP) src servers app font ] ;
-SEARCH on [ FGristFiles VulkanCompositor.cpp ]
+SEARCH on [ FGristFiles VulkanCompositor.cpp IntelScanout.cpp ]
 	= [ FDirName $(HAIKU_TOP) src servers app compositor ] ;
 SEARCH on [ FGristFiles EmojiTables.cpp ]
 	= [ FDirName $(HAIKU_TOP) src kits shared ] ;

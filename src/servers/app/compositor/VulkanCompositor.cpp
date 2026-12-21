@@ -7,6 +7,10 @@
 #include <dlfcn.h>
 #include <string.h>
 
+#ifdef __HAIKU__
+#	include "IntelScanout.h"
+#endif
+
 #include "Blend.inc"
 
 
@@ -78,6 +82,14 @@ VulkanCompositor::_OpenDevice(bool allowSoftware)
 	auto create = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance");
 	VkInstanceCreateInfo instance = {};
 	instance.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+	VkApplicationInfo app = {};
+	app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+	auto version = (PFN_vkEnumerateInstanceVersion)get(NULL, "vkEnumerateInstanceVersion");
+	uint32_t api = 0;
+	if (version && version(&api) == VK_SUCCESS && api >= VK_API_VERSION_1_1) {
+		app.apiVersion = VK_API_VERSION_1_1;
+		instance.pApplicationInfo = &app;
+	}
 	if (!create || !_Check(create(&instance, NULL, &fInstance)))
 		return false;
 
@@ -129,7 +141,20 @@ VulkanCompositor::_OpenDevice(bool allowSoftware)
 	info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	info.queueCreateInfoCount = 1;
 	info.pQueueCreateInfos = &q;
-	if (!_Check(fInstanceAPI.CreateDevice(fPhysical, &info, NULL, &fDevice)))
+#ifdef __HAIKU__
+	const char* extension = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+	if (instance.pApplicationInfo && _SupportsIntelOutput(
+			(PFN_vkGetPhysicalDeviceProperties2)get(fInstance, "vkGetPhysicalDeviceProperties2"))) {
+		info.enabledExtensionCount = 1;
+		info.ppEnabledExtensionNames = &extension;
+		// Failure to enable an optional import must not cost us buffered Vulkan.
+		if (fInstanceAPI.CreateDevice(fPhysical, &info, NULL, &fDevice) == VK_SUCCESS)
+			fUseIntel = true;
+		info.enabledExtensionCount = 0;
+		info.ppEnabledExtensionNames = NULL;
+	}
+#endif
+	if (!fUseIntel && !_Check(fInstanceAPI.CreateDevice(fPhysical, &info, NULL, &fDevice)))
 		return false;
 
 #define LOAD(name) \
@@ -238,12 +263,20 @@ VulkanCompositor::Init(bool allowSoftware)
 void
 VulkanCompositor::_Free(Buffer& buffer)
 {
-	if (buffer.data)
+	if (buffer.data && (&buffer != &fOutput || !fIntel))
 		fAPI.UnmapMemory(fDevice, buffer.memory);
 	if (buffer.handle)
 		fAPI.DestroyBuffer(fDevice, buffer.handle, NULL);
 	if (buffer.memory)
 		fAPI.FreeMemory(fDevice, buffer.memory, NULL);
+#ifdef __HAIKU__
+	if (&buffer == &fOutput && fIntel) {
+		delete fIntel;
+		fIntel = nullptr;
+		fIntelTarget = false;
+		fScanoutBits = nullptr;
+	}
+#endif
 	buffer = {};
 }
 
@@ -259,6 +292,14 @@ VulkanCompositor::_Resize(Buffer& buffer, uint32_t words, bool local)
 	if (words > limit)
 		return false;
 	words = std::min(limit, (words + 0xfffff) & ~0xfffffu);
+#ifdef __HAIKU__
+	if (&buffer == &fOutput && fUseIntel) {
+		if (_CreateIntelOutput(words))
+			return true;
+		_Free(buffer);
+		fUseIntel = false;
+	}
+#endif
 	VkBufferCreateInfo info = {};
 	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	info.size = words * 4;
@@ -515,7 +556,8 @@ VulkanCompositor::Finish(bool readBack)
 		stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
 		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	}
-	if (readBack) {
+	// The blitter reads a second import of the same coherent pages.
+	if (readBack || fIntel) {
 		barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
 		fAPI.CmdPipelineBarrier(fCommands, stage,
 			VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
@@ -552,7 +594,7 @@ bool
 VulkanCompositor::MatchesScanout(const void* bits, uint32_t width, uint32_t height,
 	uint32_t pitch, uint32_t generation) const
 {
-	return fScanout.handle && fScanoutBits == bits && fGeneration == generation
+	return (fScanout.handle || fIntelTarget) && fScanoutBits == bits && fGeneration == generation
 		&& fScanoutWidth == width && fScanoutHeight == height && fScanoutPitch == pitch;
 }
 
@@ -560,12 +602,12 @@ VulkanCompositor::MatchesScanout(const void* bits, uint32_t width, uint32_t heig
 bool
 VulkanCompositor::ImportScanout(const void* bits, uint32_t pitch, uint32_t generation)
 {
-	if (fFailed || !fDiscrete || !bits || pitch % 4 || pitch / 4 < fWidth
+	if (fFailed || (!fDiscrete && !fIntel) || !bits || pitch % 4 || pitch / 4 < fWidth
 		|| !fHeight || uint64_t(pitch) * fHeight > fProperties.limits.maxStorageBufferRange)
 		return false;
 	if (fScanoutBits == bits && fGeneration == generation && fScanoutWidth == fWidth
 		&& fScanoutHeight == fHeight && fScanoutPitch == pitch)
-		return fScanout.handle != VK_NULL_HANDLE;
+		return fScanout.handle != VK_NULL_HANDLE || fIntelTarget;
 
 	// A driver without the import facility should only be probed once per mode.
 	_Free(fScanout);
@@ -574,6 +616,12 @@ VulkanCompositor::ImportScanout(const void* bits, uint32_t pitch, uint32_t gener
 	fScanoutWidth = fWidth;
 	fScanoutHeight = fHeight;
 	fGeneration = generation;
+#ifdef __HAIKU__
+	if (fIntel) {
+		fIntelTarget = fIntel->Bind(fProperties.deviceID, fWidth, fHeight, pitch);
+		return fIntelTarget;
+	}
+#endif
 	if (_ImportScanout(pitch))
 		return true;
 	_Free(fScanout);
@@ -634,7 +682,8 @@ VulkanCompositor::_ImportScanout(uint32_t pitch)
 bool
 VulkanCompositor::Present(const PresentRect* rects, uint32_t count)
 {
-	if (!fReadyToPresent || fFailed || !fScanout.handle || !rects || !count || count > 256
+	if (!fReadyToPresent || fFailed || (!fScanout.handle && !fIntelTarget)
+		|| !rects || !count || count > 256
 		|| fWidth != fScanoutWidth || fHeight != fScanoutHeight)
 		return false;
 	for (uint32_t i = 0; i < count; i++) {
@@ -645,10 +694,19 @@ VulkanCompositor::Present(const PresentRect* rects, uint32_t count)
 			return false;
 	}
 
+	fReadyToPresent = false;
+#ifdef __HAIKU__
+	if (fIntelTarget) {
+		if (fIntel->Present(rects, count, fPending, fTimeout))
+			return true;
+		fIntelTarget = false;
+		fFailed = fPending;
+		return false;
+	}
+#endif
 	// Reuse the opaque copy operation with a different destination stride.
 	// One dispatch per disjoint damaged rectangle, even on padded screens.
 	// The blend fence has retired the descriptor set's previous use.
-	fReadyToPresent = false;
 	if (!_Bind(fDiscrete ? fLocalOutput : fOutput, fScanout))
 		return false;
 	Barrier();

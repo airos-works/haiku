@@ -45,12 +45,13 @@ public:
 	bool Dispatch(Draw draw);
 	// The benchmark can leave the frame on the device to isolate readback.
 	bool Finish(bool readBack = true);
-	// Import the display owned by nvidia_rm. Identity changes on a mode set,
+	// Import the display owned by the accelerant. Identity changes on a mode set,
 	// even when the dimensions stay the same. Call after Begin().
 	bool ImportScanout(const void* bits, uint32_t pitch, uint32_t generation);
 	bool MatchesScanout(const void* bits, uint32_t width, uint32_t height,
 		uint32_t pitch, uint32_t generation) const;
 	bool Present(const PresentRect* rects, uint32_t count);
+	bool SupportsIntelScanout() const { return fUseIntel; }
 	bool IsDiscrete() const { return fDiscrete; }
 	const uint32_t* Pixels() const { return fOutput.data; }
 	uint64_t Uploaded() const { return fUploaded; }
@@ -76,6 +77,10 @@ private:
 	bool _Submit();
 	bool _Bind(const Buffer& source, const Buffer& destination);
 	bool _ImportScanout(uint32_t pitch);
+	bool _SupportsIntelOutput(PFN_vkGetPhysicalDeviceProperties2 properties);
+	bool _CreateIntelOutput(uint32_t words);
+	class IntelScanout* fIntel = nullptr;
+	bool fUseIntel = false, fIntelTarget = false;
 
 	VulkanCompositor(const VulkanCompositor&) = delete;
 	VulkanCompositor& operator=(const VulkanCompositor&) = delete;

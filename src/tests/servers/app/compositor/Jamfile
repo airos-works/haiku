@@ -1,15 +1,16 @@
 SubDir HAIKU_TOP src tests servers app compositor ;
 
+UsePrivateHeaders [ FDirName graphics amdgpu_drm ] ;
 local source = [ FDirName $(HAIKU_TOP) src servers app compositor ] ;
 UseHeaders $(source) ;
 SEARCH_SOURCE += $(source) ;
 
 SimpleTest vulkan_compositor_test :
-	VulkanCompositorTest.cpp VulkanCompositor.cpp
+	VulkanCompositorTest.cpp VulkanCompositor.cpp IntelScanout.cpp
 	: [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
 
 SimpleTest vulkan_scanout_test :
-	ScanoutTest.cpp VulkanCompositor.cpp
+	ScanoutTest.cpp VulkanCompositor.cpp IntelScanout.cpp
 	: be game [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
