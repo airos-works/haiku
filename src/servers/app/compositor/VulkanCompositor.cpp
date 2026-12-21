@@ -341,14 +341,22 @@ VulkanCompositor::_Resize(Buffer& buffer, uint32_t words, bool local)
 
 
 bool
-VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels)
+VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels, bool reserveBlur)
 {
 	fReadyToPresent = false;
+	fBlurReserved = false;
 	uint64_t area = uint64_t(width) * height;
 	uint32_t limit = std::min(kMaxWords, fProperties.limits.maxStorageBufferRange / 4);
 	if (fFailed || !fFence || !area || area > limit || limit < kTableWords
 		|| sourcePixels > limit - kTableWords)
 		return false;
+	// Two 1/8-scale scratch images follow the display pixels. They never
+	// participate in scanout, source uploads or readback.
+	if (reserveBlur) {
+		area += 2 * uint64_t((width + 7) / 8) * ((height + 7) / 8);
+		if (area > limit)
+			return false;
+	}
 	if (width != fWidth || height != fHeight)
 		fUsed = 0;
 	fWidth = width;
@@ -372,7 +380,10 @@ VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels)
 	if (fDiscrete && (!_Resize(fLocalSource, needed, true)
 			|| !_Resize(fLocalOutput, uint32_t(area), true)))
 		return false;
-	return _Bind(fDiscrete ? fLocalSource : fSource, fDiscrete ? fLocalOutput : fOutput);
+	if (!_Bind(fDiscrete ? fLocalSource : fSource, fDiscrete ? fLocalOutput : fOutput))
+		return false;
+	fBlurReserved = reserveBlur;
+	return true;
 }
 
 
@@ -585,9 +596,45 @@ VulkanCompositor::Dispatch(Draw draw)
 	fFirstRow = std::min(fFirstRow, uint32_t(draw.y));
 	fEndRow = std::max(fEndRow, draw.y + draw.height);
 	draw.stride = fWidth;
+	_Dispatch(draw);
+	return true;
+}
+
+
+void
+VulkanCompositor::_Dispatch(const Draw& draw)
+{
 	fAPI.CmdPushConstants(fCommands, fPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
 		0, sizeof(draw), &draw);
 	fAPI.CmdDispatch(fCommands, (draw.width + 7) / 8, (draw.height + 7) / 8, 1);
+}
+
+
+// Only run after drawing the whole desktop behind the panel. The private
+// passes derive all offsets here, never from caller-provided draw commands.
+bool
+VulkanCompositor::Blur()
+{
+	if (!fBlurReserved || fWidth > 65535 * 8 || fHeight > 65535 * 8)
+		return false;
+	Draw draw = {};
+	draw.stride = fWidth;
+	draw.pitch = draw.width = (fWidth + 7) / 8;
+	draw.count = draw.height = (fHeight + 7) / 8;
+	draw.table = fHeight;
+	draw.offset = fWidth * fHeight;
+	enum { REDUCE = SCALE + 1, HORIZONTAL, VERTICAL, EXPAND };
+	for (draw.op = REDUCE; draw.op <= EXPAND; draw.op++) {
+		if (draw.op == EXPAND) {
+			draw.width = fWidth;
+			draw.height = fHeight;
+		}
+		Barrier();
+		_Dispatch(draw);
+	}
+	Barrier();
+	fFirstRow = 0;
+	fEndRow = fHeight;
 	return true;
 }
 

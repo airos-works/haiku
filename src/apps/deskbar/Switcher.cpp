@@ -511,22 +511,17 @@ void
 TPreviewView::Publish(bool clear)
 {
 	BMessenger panel(Window());
-	int32 count = 0;
-	for (const Card& card : fCards) {
-		if (card.state.IsEmpty())
-			count++;
-	}
 	BPrivate::AppServerLink link;
 	link.StartMessage(AS_UPDATE_SWITCHER);
 	link.Attach<port_id>(BMessenger::Private(panel).Port());
-	link.Attach<int32>(clear ? 0 : count);
+	link.Attach<int32>(clear ? 0 : fCards.size());
 	if (!clear) {
+		// A panel containing only minimized windows still needs a backdrop.
+		// Reserve an empty slot for each card with no live surface.
 		for (const Card& card : fCards) {
-			if (card.state.IsEmpty()) {
-				link.Attach<int32>(card.token);
-				link.Attach<BRect>(card.preview);
-				link.Attach<bool>(card.group == fManager->CurrentIndex());
-			}
+			link.Attach<int32>(card.state.IsEmpty() ? card.token : -1);
+			link.Attach<BRect>(card.preview);
+			link.Attach<bool>(card.group == fManager->CurrentIndex());
 		}
 	}
 	link.Flush();

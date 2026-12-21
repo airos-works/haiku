@@ -23,6 +23,7 @@
 #include "Window.h"
 #include "WindowBuffer.h"
 #include "WindowShape.h"
+#include "compositor/BackdropBlur.h"
 #include "compositor/VulkanCompositor.h"
 
 
@@ -158,6 +159,7 @@ Compositor::ScreenTaken()
 	// Discard a frame awaiting retrace. ScreenReleased redraws everything.
 	BAutolock _(fLock);
 	fPendingPresent.MakeEmpty();
+	fBlurredPanel = BRect();
 	fOverview.Cancel();
 	fTransition.Cancel();
 }
@@ -265,6 +267,7 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval)
 	bool check = fCheckDirect && fGPU != NULL && damage.CountRects() == 0;
 	bool changed = !check;
 	BRegion direct;
+	bool skippedDirect = false;
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
 	for (Window* window = windows.FirstWindow(); window != NULL;
@@ -279,6 +282,16 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval)
 		const BRegion& pixels = window->DirectRegion();
 		if (!pixels.CountRects())
 			continue;
+		// A direct client outside the live cards cannot change the frozen
+		// backdrop. Avoid comparing or uploading its full buffer each frame.
+		if (fBlurredPanel.IsValid() && fSwitcherToken >= 0
+			&& std::none_of(fSwitcherSlots.begin(), fSwitcherSlots.end(),
+				[window](const SwitcherSlot& slot) {
+					return slot.token == window->ServerWindow()->ServerToken();
+				})) {
+			skippedDirect = true;
+			continue;
+		}
 		direct.Include(&pixels);
 		if (!changed) {
 			const WindowBuffer& buffer = window->BufferInterface()->Buffer();
@@ -298,8 +311,8 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval)
 	if (pollInterval != NULL) {
 		// Active clients run at retrace. After a quiet quarter second,
 		// sample less often. Real damage always wakes the semaphore.
-		*pollInterval = !polling ? B_INFINITE_TIMEOUT
-			: (system_time() - fLastDirectChange > 250000 ? 33333 : 0);
+		*pollInterval = polling ? (system_time() - fLastDirectChange > 250000 ? 33333 : 0)
+			: (skippedDirect ? 33333 : B_INFINITE_TIMEOUT);
 	}
 	if (damage.CountRects()) {
 		fCheckDirect = false;
@@ -341,6 +354,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	BRegion screenDamage(remaining);
 
 	if (fOverview.Active()) {
+		fBlurredPanel = BRect();
 		fTransition.Cancel();
 		std::vector<Window*> windows;
 		BRegion update;
@@ -373,7 +387,23 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 
 	DesktopTransition::ScaledLayers scaled;
 	fTransition.Prepare(fDesktop, target, screenDamage, scaled);
-	_PrepareSwitcher(target, screenDamage, scaled, !useGPU);
+	Window* panel = _PrepareSwitcher(target, screenDamage, scaled, !useGPU);
+
+	// Freeze the backdrop in the presented image. Subsequent frames only
+	// need the opaque panel and its live slots. Rebuild the whole desktop
+	// on dismissal, geometry changes or a failed direct presentation.
+	bool blur = panel && (!useGPU || fBlurredPanel != fSwitcherFrame
+		|| fBlurredBounds != bounds.Frame());
+	if (blur || (!panel && fBlurredPanel.IsValid()))
+		screenDamage = bounds;
+	else if (panel)
+		screenDamage.IntersectWith(&panel->Shape().OpaqueRegion());
+	fBlurredPanel = panel ? fSwitcherFrame : BRect();
+	fBlurredBounds = bounds.Frame();
+	if (!screenDamage.CountRects()) {
+		interface->UnlockParallelAccess();
+		return;
+	}
 	remaining = screenDamage;
 	BPoint offset = fTransition.Offset();
 	if (offset.x != 0 || offset.y != 0) {
@@ -381,7 +411,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		visible.OffsetBy(-offset.x, -offset.y);
 		remaining.IntersectWith(&visible);
 	}
-	_BuildLayers(target, remaining);
+	_BuildLayers(target, remaining, blur ? panel : NULL);
 	if (!useGPU || fGPU == NULL || !_DrawVulkan(screenDamage, scaled)) {
 		if (fGPU != NULL && fGPU->Failed()) {
 			debug_printf("app_server: Vulkan compositor failed, using CPU\n");
@@ -389,6 +419,15 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 			fGPU = NULL;
 		}
 		_DrawBands(screenDamage);
+		if (fBandFirstLayer != 0) {
+			BackdropBlur::Apply(target->Bits(), target->Width(), target->Height(),
+				target->BytesPerRow());
+			// Draw the panel, including its shadow, over the filtered pixels.
+			remaining.MakeEmpty();
+			fBandLayerCount = fBandFirstLayer;
+			fBandFirstLayer = 0;
+			_DrawBands(BRegion(panel->Shape().Bounds() & bounds.Frame()));
+		}
 		uint32 commands = 0;
 		fTransition.Draw(target, scaled, NULL, commands);
 	}
@@ -425,12 +464,12 @@ Compositor::SetSwitcher(Window* panel, const SwitcherSlot* slots, int32 count)
 }
 
 
-void
+Window*
 Compositor::_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
 	DesktopTransition::ScaledLayers& layers, bool force)
 {
 	if (fSwitcherToken < 0)
-		return;
+		return NULL;
 
 	Window* panel = fDesktop->FocusWindow();
 	int32 workspace = fDesktop->CurrentWorkspace();
@@ -439,12 +478,16 @@ Compositor::_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
 
 	// These layers are drawn last. Never draw over another window, in
 	// particular a menu, a dialog or the lock screen.
+	bool topmost = true;
 	BRect bounds = (BRect)target->Bounds();
 	float scale = fDesktop->HWInterface()->RenderScaleFactor();
 	if (visible) {
 		BRect frame = compositor_pixels(panel->Frame(), scale);
 		for (Window* w = panel->NextWindow(workspace); w; w = w->NextWindow(workspace)) {
-			if (!w->IsHidden() && w->Shape().Bounds().Intersects(frame)) {
+			if (w->IsHidden())
+				continue;
+			topmost = false;
+			if (w->Shape().Bounds().Intersects(frame)) {
 				visible = false;
 				break;
 			}
@@ -455,17 +498,22 @@ Compositor::_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
 			damage.Include(fSwitcherFrame & bounds);
 			fSwitcherFrame = BRect();
 		}
-		return;
+		return NULL;
 	}
 
 	BRect frame = compositor_pixels(panel->Frame(), scale);
-	if (frame != fSwitcherFrame) {
-		fSwitcherFrame = frame;
+	bool blur = topmost && panel->CompositeAlpha() == 255 && !panel->IsTransparent();
+	// Reissue even unchanged previews when the entire desktop is rebuilt,
+	// including when a notification appears or goes away outside the panel.
+	if (frame != fSwitcherFrame || blur != fBlurredPanel.IsValid()
+		|| bounds != fBlurredBounds)
 		force = true;
-	}
+	fSwitcherFrame = frame;
 	bigtime_t now = system_time();
 	bool animating = false;
 	for (SwitcherSlot& slot : fSwitcherSlots) {
+		if (slot.token < 0)
+			continue;
 		BRect box = compositor_pixels(slot.box.OffsetByCopy(panel->Frame().LeftTop()), scale);
 		if (!frame.Contains(box) || !bounds.Contains(box) || !box.IsValid())
 			continue;
@@ -510,12 +558,16 @@ Compositor::_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
 	}
 	if (animating)
 		Composite(BRegion(frame & bounds));
+
+	// A notification or other window above the panel must remain live.
+	return blur ? panel : NULL;
 }
 
 
 void
-Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining)
+Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining, Window* blurBehind)
 {
+	fBandFirstLayer = 0;
 	// Going from the front to the back, find out which part of which window
 	// can be seen.
 	WindowList& windows = fDesktop->CurrentWindows();
@@ -564,6 +616,13 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining)
 		layer->window = window;
 		layer->alpha = window->CompositeAlpha();
 		layerCount++;
+
+		// The blur samples across the panel edges. Include the entire
+		// desktop behind it and keep the foreground for the second pass.
+		if (window == blurBehind) {
+			fBandFirstLayer = layerCount;
+			continue;
+		}
 
 		// Only what hides everything behind it ends the search here.
 		if (layer->alpha == 255) {
@@ -752,7 +811,7 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 	part.IntersectWith(fBandBackground);
 	_Fill(target, part, fBandColor);
 
-	for (size_t i = fBandLayerCount; i-- > 0;) {
+	for (size_t i = fBandLayerCount; i-- > fBandFirstLayer;) {
 		const Layer* layer = fLayers[i];
 		Window* window = layer->window;
 
@@ -843,6 +902,7 @@ Compositor::SceneChanged()
 		return;
 	if (target->Bits() != fSceneBits || target->Width() != fSceneWidth
 		|| target->Height() != fSceneHeight) {
+		fBlurredPanel = BRect();
 		fSceneBits = target->Bits();
 		fSceneWidth = target->Width();
 		fSceneHeight = target->Height();
@@ -1201,7 +1261,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		sources += uint64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1);
 	}
 
-	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources))
+	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, fBandFirstLayer != 0))
 		return false;
 
 	auto pixel = [](rgb_color color) -> uint32 {
@@ -1247,6 +1307,8 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		return false;
 
 	for (size_t i = fBandLayerCount; i-- > 0;) {
+		if (i + 1 == fBandFirstLayer && !gpu.Blur())
+			return false;
 		const Layer& layer = *fLayers[i];
 		Window* window = layer.window;
 		const WindowShape& shape = window->Shape();

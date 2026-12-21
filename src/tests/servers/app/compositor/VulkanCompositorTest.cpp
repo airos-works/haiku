@@ -1,6 +1,7 @@
 /*
  * Copyright 2026, air/OS contributors. Distributed under the MIT License.
  */
+#include "BackdropBlur.h"
 #include "VulkanCompositor.h"
 
 #include <pthread.h>
@@ -413,6 +414,84 @@ check_transitions(GPU& gpu)
 }
 
 
+// Time the extra passes separately from display presentation. Alternate
+// cached image draws with and without the backdrop to limit clock bias.
+static void
+measure_blur(GPU& gpu)
+{
+	const int width = 1920, height = 1280;
+	std::vector<uint32_t> src(width * height);
+	for (size_t i = 0; i < src.size(); i++)
+		src[i] = 0xff000000u | (0x369dea0fu * i);
+	std::vector<double> times[2];
+	for (int i = 0; i < 26; i++) {
+		auto start = Clock::now();
+		CHECK(gpu.Begin(width, height, src.size(), true));
+		GPU::Draw image = {};
+		image.op = GPU::WINDOW;
+		image.alpha = 255;
+		image.width = image.pitch = width;
+		image.height = height;
+		CHECK(gpu.Surface(5000, 1, src.data(), width, height, width * 4, image.offset));
+		CHECK(gpu.Dispatch(image));
+		if (i % 2)
+			CHECK(gpu.Blur());
+		CHECK(gpu.Finish(false));
+		if (i >= 4)
+			times[i % 2].push_back(milliseconds(start));
+	}
+	for (auto& series : times)
+		std::sort(series.begin(), series.end());
+	printf("1920x1280 cached draw, median of 11: %.2f ms, with blur %.2f ms\n",
+		times[0][5], times[1][5]);
+}
+
+
+static void
+check_blur(GPU& gpu)
+{
+	for (int width : {1, 7, 29, 813, 1920}) {
+		int height = width == 1920 ? 1280 : width / 2 + 1;
+		int pitch = width + 11;
+		std::vector<uint32_t> src(height * pitch, 0xdeadbeef);
+		for (int y = 0; y < height; y++) {
+			for (int x = 0; x < width; x++)
+				src[y * pitch + x] = 0xff000000u | (0x369dea0fu * (y * width + x));
+		}
+		CHECK(gpu.Begin(width, height, src.size()));
+		CHECK(!gpu.Blur());
+		CHECK(gpu.Begin(width, height, src.size(), true));
+		GPU::Draw image = {};
+		image.op = GPU::WINDOW;
+		image.alpha = 255;
+		image.width = image.pitch = width;
+		image.height = height;
+		CHECK(gpu.Surface(2000 + width, 1, src.data(), width, height, pitch * 4,
+			image.offset));
+		CHECK(gpu.Dispatch(image));
+		CHECK(gpu.Blur());
+		// A foreground drawn after the blur should remain sharp.
+		GPU::Draw panel = {};
+		panel.op = GPU::FILL;
+		panel.color = 0xffffce43;
+		panel.x = width / 2;
+		panel.y = height / 2;
+		panel.width = panel.height = 1;
+		CHECK(gpu.Dispatch(panel));
+		CHECK(gpu.Finish());
+		CHECK(BackdropBlur::Apply(src.data(), width, height, pitch * 4));
+		src[panel.y * pitch + panel.x] = panel.color;
+		for (int y = 0; y < height; y++) {
+			CHECK(memcmp(src.data() + y * pitch, gpu.Pixels() + y * width,
+				width * 4) == 0);
+			for (int x = width; x < pitch; x++)
+				CHECK(src[y * pitch + x] == 0xdeadbeef);
+		}
+	}
+	printf("PASS: backdrop blur matches CPU, partial tiles, padding and sharp overlay\n");
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -423,6 +502,10 @@ main(int argc, char** argv)
 		return 77;
 	}
 	printf("Vulkan device: %s\n", gpu.Name());
+	if (argc == 2 && strcmp(argv[1], "--blur-bench") == 0) {
+		measure_blur(gpu);
+		return 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "--bench") == 0) {
 		// Repeat cached layers after the upload workload. Device clock
 		// changes can otherwise hide much of the benefit of caching.
@@ -437,6 +520,7 @@ main(int argc, char** argv)
 	check_partial(gpu);
 	check_scale(gpu);
 	check_transitions(gpu);
+	check_blur(gpu);
 	const int width = 813, height = 517, pitch = width + 11;
 	std::vector<uint32_t> pixels(pitch * height);
 	for (size_t i = 0; i < pixels.size(); i++)

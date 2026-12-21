@@ -105,9 +105,10 @@ private:
 
 	static	status_t			_HelperEntry(void* data);
 			void				_Help();
-			void				_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
+			Window*				_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
 									DesktopTransition::ScaledLayers& layers, bool force);
-			void				_BuildLayers(RenderingBuffer* target, BRegion& remaining);
+			void				_BuildLayers(RenderingBuffer* target, BRegion& remaining,
+									Window* blurBehind = NULL);
 			bool				_DrawVulkan(const BRegion& damage,
 									const DesktopTransition::ScaledLayers& scaled);
 			bool				_FinishVulkan(const BRegion& damage, uint32 commands);
@@ -138,6 +139,8 @@ private:
 			WindowOverview		fOverview;
 			int32				fSwitcherToken = -1;
 			BRect				fSwitcherFrame;
+			BRect				fBlurredPanel;
+			BRect				fBlurredBounds;
 			std::vector<SwitcherSlot> fSwitcherSlots;
 			DesktopTransition	fTransition;
 			BLocker				fLock;
@@ -174,6 +177,7 @@ private:
 			const BRegion*		fBandBackground;
 			rgb_color			fBandColor;
 			size_t				fBandLayerCount;
+			size_t				fBandFirstLayer = 0;
 			BRect				fBandBounds;
 			int32				fBandCount;
 			int32				fNextBand;

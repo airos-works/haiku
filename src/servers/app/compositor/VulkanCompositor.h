@@ -35,7 +35,8 @@ public:
 	bool Init(bool allowSoftware = false);
 	const char* Name() const { return fProperties.deviceName; }
 	bool Failed() const { return fFailed; }
-	bool Begin(uint32_t width, uint32_t height, uint64_t sourcePixels);
+	bool Begin(uint32_t width, uint32_t height, uint64_t sourcePixels,
+		bool reserveBlur = false);
 	bool MatchesDirectSurface(uint64_t key, const void* pixels, uint32_t width,
 		uint32_t height, uint32_t bytesPerRow) const;
 	bool Surface(uint64_t key, uint64_t revision, const void* pixels,
@@ -45,6 +46,7 @@ public:
 		uint32_t& offset);
 	void Barrier();
 	bool Dispatch(Draw draw);
+	bool Blur();
 	// The benchmark can leave the frame on the device to isolate readback.
 	bool Finish(bool readBack = true);
 	// Import the display owned by the accelerant. Identity changes on a mode set,
@@ -78,6 +80,7 @@ private:
 	bool _CreatePipeline();
 	bool _Check(VkResult result);
 	bool _Submit();
+	void _Dispatch(const Draw& draw);
 	bool _Bind(const Buffer& source, const Buffer& destination);
 	bool _ImportScanout(uint32_t pitch);
 	bool _SupportsIntelOutput(PFN_vkGetPhysicalDeviceProperties2 properties);
@@ -110,7 +113,7 @@ private:
 	const void* fScanoutBits = nullptr;
 	uint32_t fScanoutPitch = 0, fGeneration = 0;
 	uint32_t fScanoutWidth = 0, fScanoutHeight = 0;
-	bool fReadyToPresent = false;
+	bool fReadyToPresent = false, fBlurReserved = false;
 	bool fDiscrete = false, fUncommitted = false, fTablesCopied = false;
 	uint32_t fFirstRow = 0, fEndRow = 0;
 	std::vector<Entry> fCache;

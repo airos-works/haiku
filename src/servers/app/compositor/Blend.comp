@@ -50,6 +50,53 @@ uint sampleWindow(uvec2 pos)
 	return packUnorm4x8(mix(a, b, f.y));
 }
 
+// The two small images following the output hold the backdrop between
+// passes. Clamp taps to the desktop, even on a partial last tile.
+uint backdrop(ivec2 xy, uint base)
+{
+	xy = clamp(xy, ivec2(0), ivec2(p.pitch, p.count) - 1);
+	return dst[base + uint(xy.y) * p.pitch + uint(xy.x)];
+}
+
+uint opaque(uvec3 c)
+{
+	return 0xff000000u | c.x | (c.y << 8) | (c.z << 16);
+}
+
+void blur(ivec2 xy, uint index)
+{
+	uint tile = p.offset + uint(xy.y) * p.pitch + uint(xy.x);
+	uint area = p.pitch * p.count;
+	if (p.op == 7) {
+		uvec3 sum = uvec3(0);
+		ivec2 last = ivec2(p.stride, p.table) - 1;
+		for (int y = 0; y < 8; y++) {
+			uint row = uint(min(8 * xy.y + y, last.y)) * p.stride;
+			for (int x = 0; x < 8; x++)
+				sum += channels(dst[row + uint(min(8 * xy.x + x, last.x))]);
+		}
+		dst[tile] = opaque((sum + 32u) / 64u);
+	} else if (p.op == 8 || p.op == 9) {
+		ivec2 stepUV = p.op == 8 ? ivec2(1, 0) : ivec2(0, 1);
+		uint base = p.offset + (p.op == 8 ? 0 : area);
+		uvec3 sum = channels(backdrop(xy, base)) * 6u;
+		for (int i = 1; i <= 2; i++) {
+			sum += (channels(backdrop(xy - i * stepUV, base))
+				+ channels(backdrop(xy + i * stepUV, base))) * (i == 1 ? 4u : 1u);
+		}
+		dst[tile + (p.op == 8 ? area : 0)] = opaque((sum + 8u) / 16u);
+	} else {
+		// Reconstruct at pixel centers with four bilinear taps.
+		ivec2 uv = (xy + 4) / 8 - 1;
+		uvec2 f = uvec2((xy + 4) % 8) * 2u + 1u;
+		uvec3 a = channels(backdrop(uv, p.offset)) * (16u - f.x)
+			+ channels(backdrop(uv + ivec2(1, 0), p.offset)) * f.x;
+		uvec3 b = channels(backdrop(uv + ivec2(0, 1), p.offset)) * (16u - f.x)
+			+ channels(backdrop(uv + ivec2(1, 1), p.offset)) * f.x;
+		dst[index] = opaque((a * (16u - f.y) + b * f.y + 128u) / 256u);
+	}
+}
+
 void main()
 {
 	uvec2 pos = gl_GlobalInvocationID.xy;
@@ -57,6 +104,10 @@ void main()
 		return;
 	ivec2 xy = p.origin + ivec2(pos);
 	uint index = uint(xy.y) * p.stride + uint(xy.x);
+	if (p.op >= 7) {
+		blur(xy, index);
+		return;
+	}
 	uint pixel = p.color;
 	uint a = p.alpha;
 	if (p.op == 0) {

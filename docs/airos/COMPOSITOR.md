@@ -62,10 +62,26 @@ live window buffers within the focused panel using the existing Vulkan or
 CPU path. No screenshots cross the process boundary. New and newly
 selected previews fade and grow over 140 ms, then update with damage.
 
+While the live switcher is on top, the desktop behind it is blurred.
+The compositor draws the complete desktop behind the panel, averages
+8×8 pixel blocks, applies a separable five-tap binomial filter, then
+expands the result with bilinear interpolation. The switcher shadow,
+panel, labels and live previews are drawn last. Vulkan uses two small
+scratch images after the output pixels and keeps the result on the GPU
+for direct presentation. The CPU fallback uses the same integer filters.
+
+The blurred desktop stays still while the previews update. Cycling cards
+redraws only the panel. Resizing the panel or changing the display
+rebuilds the backdrop. Dismissing the switcher or opening a window above
+it restores the current desktop from the window buffers. The classic
+switcher and quick taps skip the effect.
+
 To test, open Appearance and two Terminal windows. Run a command that
 prints a line every second in one Terminal. Hold Ctrl+Tab and check that
 its preview updates. Cycle between both Terminal windows and confirm the
-chosen title matches the window activated on release. Repeat with one
+chosen title matches the window activated on release. Check that the
+background stays blurred during cycling and that new output is visible
+on the sharp desktop immediately after dismissal. Repeat with one
 minimized, then try Esc, a quick tap, and switching with previews disabled.
 
 ## Window Overview
@@ -313,6 +329,12 @@ commands and capturing the screen on another thread. It then writes a
 sample directly into the buffer and checks that it appears without a view
 invalidation. Repeat at 100% and 150% scaling.
 
+The Vulkan correctness test compares the blur to the CPU fallback, including
+partial tiles, row padding, a sharp foreground and a 1920×1280 frame.
+`vulkan_compositor_test --blur-bench` alternates a cached draw with and
+without blur. It reports median offscreen times after warmup and excludes
+display presentation.
+
 Run `compositor_transition_test` on an unobscured composited desktop with
 two or more workspaces of the same resolution and scale. It creates test
 windows on two workspaces, samples the screen while minimizing, restoring
@@ -382,8 +404,13 @@ mode switch.
   output changed its card while the adjacent Appearance preview stayed
   pixel-identical. At 100% clicking a minimized card restored its window.
   Disabling previews, reverting the setting, and booting with compositing
-  off selected the expected switcher. Live Intel presentation still needs
-  a hardware check.
+  off selected the expected switcher.
+* The switcher backdrop blurred in QEMU at both scales. Cycling changed
+  only the cards. At 150%, two captures 2.4 seconds apart during Terminal
+  output differed only inside its preview. Iris Xe and llvmpipe matched
+  the CPU blur pixel for pixel. On the X12, 11 warmed 1920×1280 offscreen
+  draws had a median of 0.84 ms for a cached image and 2.48 ms with blur.
+  Verify live Intel presentation and input latency on the device.
 * Before integration, run the complete desktop on hardware with the Vulkan
   driver, including Terminal GL, fractional scaling, multiple outputs,
   direct windows, screen capture, memory pressure and device loss. Check
