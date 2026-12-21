@@ -40,11 +40,15 @@ public:
 
 	virtual void MessageReceived(BMessage *message);
 	virtual void RefsReceived(BMessage *message);
+
+private:
+	bool fAnswered;
 };
 
 
 FilePanelApp::FilePanelApp()
-	:BApplication(APP_SIG)
+	:BApplication(APP_SIG),
+	fAnswered(false)
 {
 }
 
@@ -60,6 +64,7 @@ FilePanelApp::MessageReceived(BMessage *message)
 	//message->PrintToStream();
 	switch (message->what) {
 	case B_SAVE_REQUESTED:
+		fAnswered = true;
 		message->FindRef("directory", &e);
 		message->FindString("name", &name);
 		entry.SetTo(&e);
@@ -68,6 +73,10 @@ FilePanelApp::MessageReceived(BMessage *message)
 		be_app_messenger.SendMessage(B_QUIT_REQUESTED);
 		break;
 	case B_CANCEL:
+		// The panel sends this whenever it closes, also right after the
+		// user's selection.
+		if (fAnswered)
+			break;
 		return_code = 1;
 		be_app_messenger.SendMessage(B_QUIT_REQUESTED);
 		break;
@@ -85,6 +94,7 @@ FilePanelApp::RefsReceived(BMessage *message)
 	int i;
 	BPath p;
 //	message->PrintToStream();
+	fAnswered = true;
 	for (i = 0; message->FindRef("refs", i, &e) == B_OK; i++) {
 		entry.SetTo(&e);
 		entry.GetPath(&p);
