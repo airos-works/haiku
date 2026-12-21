@@ -15,7 +15,7 @@
 	before.
 
 	The OpenGL renderer is an add-on (Terminal works where there is no
-	OpenGL); it exports create_terminal_renderer().
+	OpenGL); it exports the versioned factory named below.
 */
 class TermRenderer {
 public:
@@ -40,7 +40,11 @@ extern "C" {
 	typedef TermRenderer* (*create_terminal_renderer_func)(const char** error);
 }
 
-#define TERMINAL_RENDERER_ENTRY "create_terminal_renderer"
+// Bump the factory name in both the loader and the add-on for incompatible
+// changes to the shared structs or renderer interface. An older Terminal
+// can load a newer system add-on (and vice versa). Missing factories fall
+// back to software. Version 2 adds backgroundAlpha before defaultBackground.
+#define TERMINAL_RENDERER_ENTRY "create_terminal_renderer_v2"
 
 
 #endif	// TERM_RENDERER_H

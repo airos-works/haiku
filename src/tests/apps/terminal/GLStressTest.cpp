@@ -45,6 +45,14 @@ main(int argc, char** argv)
 		fprintf(stderr, "cannot load %s\n", argv[1]);
 		return 1;
 	}
+	// An older Terminal would read this as a compatible renderer and
+	// pass the blue channel of defaultBackground as backgroundAlpha.
+	void* legacy;
+	if (get_image_symbol(addOn, "create_terminal_renderer", B_SYMBOL_TYPE_TEXT,
+			&legacy) == B_OK) {
+		fprintf(stderr, "renderer still exports the incompatible legacy factory\n");
+		return 1;
+	}
 	const char* error = NULL;
 	TermRenderer* renderer = create(&error);
 	if (renderer == NULL) {
@@ -72,7 +80,7 @@ main(int argc, char** argv)
 	atlas.pages = pages;
 	atlas.dirty = dirty;
 
-	RenderFrame frame;
+	RenderFrame frame = {};
 	frame.metrics.cellWidth = 14;
 	frame.metrics.cellHeight = 34;
 	frame.metrics.baseline = 26;
@@ -93,6 +101,34 @@ main(int argc, char** argv)
 	frame.cursorWidth = 1;
 	frame.cursorColor = 0x000000;
 	frame.imagesChanged = false;
+
+	// A one-level edge on #080808 should be #090909, not #242424
+	// (the result when the blue channel is mistaken for opacity).
+	RenderFrame edge = {};
+	edge.metrics = frame.metrics;
+	edge.width = atlas.cellWidth;
+	edge.height = atlas.cellHeight;
+	edge.columns = edge.rows = 1;
+	edge.defaultBackground = 0x080808;
+	edge.allDirty = true;
+	edge.cursorY = -1;
+	edge.cells.resize(1);
+	RenderCell& cell = edge.cells.front();
+	cell.glyph = 1;
+	cell.foreground = 0xffffff;
+	cell.foregroundAlpha = 255;
+	cell.background = edge.defaultBackground;
+	cell.flags = RENDER_DEFAULT_BACKGROUND;
+	page[atlas.cellWidth] = 1;
+	std::vector<uint8> sample(edge.width * edge.height * 4);
+	int32 firstRow, lastRow;
+	if (!renderer->Render(edge, atlas, sample.data(), edge.width * 4,
+			firstRow, lastRow) || sample[0] != 9 || sample[1] != 9
+		|| sample[2] != 9 || sample[3] != 255) {
+		fprintf(stderr, "incorrect opaque glyph edge: %u %u %u %u\n",
+			sample[0], sample[1], sample[2], sample[3]);
+		return 2;
+	}
 
 	uint8* bits = (uint8*)malloc((size_t)width * height * 4);
 	uint32 seed = 1;

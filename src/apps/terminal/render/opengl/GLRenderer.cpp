@@ -997,7 +997,7 @@ GLRenderer::Render(const RenderFrame& frame, const GlyphAtlasInfo& atlas,
 
 
 extern "C" __attribute__((visibility("default"))) TermRenderer*
-create_terminal_renderer(const char** error)
+create_terminal_renderer_v2(const char** error)
 {
 	GLRenderer* renderer = new(std::nothrow) GLRenderer;
 	if (renderer == NULL) {

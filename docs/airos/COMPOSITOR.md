@@ -458,6 +458,30 @@ most one level per channel. A windowed software redraw also stayed stable
 for 145 samples. These checks exercise scrolling and repeated redraws.
 They did not reproduce an intermittent change in stroke weight.
 
+### Terminal renderer compatibility
+
+Install Terminal and Terminal-OpenGL together. Check the executable and
+add-on paths with `listimage` when a user has an extra Terminal installed.
+The GPU and software renderers can alternate as the workload changes.
+
+On the Framework Desktop, a pre-compositor Terminal launched by the
+Deskbar loaded the trial system add-on. The new frame layout placed
+`backgroundAlpha` at the old offset of `defaultBackground`. With a
+#080808 background, the shader received 8/255 opacity and the opaque
+window displayed the resulting RGB values directly. This made faint
+glyph edges bright. A coverage ramp on the Radeon reproduced the 77
+white-text levels and 62 gray-text levels in the affected sample.
+Explicit cell backgrounds bypass this opacity setting.
+
+The add-on now exports `create_terminal_renderer_v2`. A mismatched pair
+cannot resolve the required entry point and Terminal falls back to its
+software renderer. With a matching pair, run
+`GLStressTest /path/to/Terminal-OpenGL 1024 768 80`. It checks for the
+obsolete symbol and verifies that a white glyph with coverage 1/255 on
+opaque #080808 produces #090909. The check and 80 frames passed on the
+Radeon 8060S and Intel Iris Xe. The new Terminal also rejected the
+unversioned add-on in an isolated probe on the Framework.
+
 ### Framework Desktop
 
 The Radeon 8060S (RADV GFX1151) drove three 3840×2160 displays at 60 Hz
