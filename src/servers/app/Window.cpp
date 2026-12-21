@@ -354,6 +354,19 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 				fBufferInterface->InvalidateRegion(BRegion(previousBounds));
 		}
 
+		// Publish the direct client's clip under the desktop write lock.
+		// The compositor and the window thread can both hold read locks.
+		// VisibleContentRegion() rebuilds a mutable BRegion on the window
+		// thread, so polling must never call it or retain a reference to it.
+		fDirectRegion.MakeEmpty();
+		if (hasBuffer && buffer.HasScreenLayout()) {
+			BRegion content;
+			GetContentRegion(&content);
+			content.IntersectWith(&fVisibleRegion);
+			fDirectRegion = compositor_pixels(content, scale);
+			fDirectRegion.IntersectWith(&fCompositeRegion);
+		}
+
 		fVisibleContentRegionValid = false;
 		fEffectiveDrawingRegionValid = false;
 
@@ -432,6 +445,7 @@ Window::ReleaseBuffer()
 
 	fBufferReady = false;
 	fVisibleRegion.MakeEmpty();
+	fDirectRegion.MakeEmpty();
 	fVisibleContentRegionValid = false;
 	fEffectiveDrawingRegionValid = false;
 }

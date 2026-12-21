@@ -14,3 +14,5 @@ SimpleTest vulkan_scanout_test :
 	ScanoutTest.cpp VulkanCompositor.cpp IntelScanout.cpp
 	: be game [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+SimpleTest compositor_direct_clip_test : DirectClipTest.cpp : be game ;

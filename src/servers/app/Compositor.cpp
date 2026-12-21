@@ -5,7 +5,6 @@
 
 
 #include "Compositor.h"
-#include "CompositorScale.h"
 
 #include <new>
 #include <stdio.h>
@@ -274,9 +273,7 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval)
 		if (window->IsHidden() || !window->ServerWindow()->IsDirectlyAccessing()
 			|| !window->IsBufferReady() || window->TopLayerStackWindow() != window)
 			continue;
-		BRegion pixels = compositor_pixels(window->VisibleContentRegion(),
-			fDesktop->HWInterface()->RenderScaleFactor());
-		pixels.IntersectWith(&window->CompositeRegion());
+		const BRegion& pixels = window->DirectRegion();
 		if (!pixels.CountRects())
 			continue;
 		direct.Include(&pixels);

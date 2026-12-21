@@ -177,6 +177,8 @@ public:
 			// What the compositor shows of this window, on or off screen.
 			const BRegion&		CompositeRegion() const
 									{ return fCompositeRegion; }
+			// Device pixels the direct client can change without an invalidation.
+			const BRegion&		DirectRegion() const { return fDirectRegion; }
 			const WindowShape&	Shape() const { return fShape; }
 			// When compositing, clicks go through what is cut off at a corner,
 			// and through the clear pixels of a transparent window.
@@ -663,6 +665,7 @@ private:
 			bool				fHasRoundedCorners;
 			uint8				fCompositeAlpha;
 			BRegion				fTransparentRegion;
+			BRegion				fDirectRegion;
 };
 
 
