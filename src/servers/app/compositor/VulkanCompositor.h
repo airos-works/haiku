@@ -39,6 +39,8 @@ public:
 	bool Init(bool allowSoftware = false);
 	const char* Name() const { return fProperties.deviceName; }
 	bool Failed() const { return fFailed; }
+	bool DeviceLost() const { return fDeviceLost; }
+	bool Pending() const { return fPending; }
 	bool Begin(uint32_t width, uint32_t height, uint64_t sourcePixels,
 		bool reserveBlur = false);
 	bool DirectChanges(uint64_t key, const void* pixels, uint32_t width,
@@ -86,6 +88,7 @@ private:
 	bool _OpenDevice(bool allowSoftware);
 	bool _CreatePipeline();
 	bool _Check(VkResult result);
+	bool _CheckImport(VkResult result);
 	bool _Submit();
 	void _Dispatch(const Draw& draw);
 	bool _Bind(const Buffer& source, const Buffer& destination);
@@ -129,7 +132,7 @@ private:
 	uint32_t fWidth = 0, fHeight = 0, fUsed = 0, fTable = 0;
 	uint64_t fUploaded = 0;
 	uint64_t fTimeout = 0;
-	bool fFailed = false, fPending = false;
+	bool fFailed = false, fPending = false, fDeviceLost = false;
 };
 
 #endif

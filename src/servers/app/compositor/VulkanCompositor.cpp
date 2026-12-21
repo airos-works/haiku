@@ -66,9 +66,20 @@ VulkanCompositor::~VulkanCompositor()
 bool
 VulkanCompositor::_Check(VkResult result)
 {
+	if (result == VK_ERROR_DEVICE_LOST)
+		fDeviceLost = true;
 	if (result != VK_SUCCESS)
 		fFailed = true;
 	return !fFailed;
+}
+
+
+// Unsupported external memory only disables direct presentation. Device
+// loss during import also invalidates the commands being recorded.
+bool
+VulkanCompositor::_CheckImport(VkResult result)
+{
+	return result == VK_ERROR_DEVICE_LOST ? _Check(result) : result == VK_SUCCESS;
 }
 
 
@@ -322,6 +333,8 @@ VulkanCompositor::_Resize(Buffer& buffer, uint32_t words, bool local)
 		if (_CreateIntelOutput(words))
 			return true;
 		_Free(buffer);
+		if (fFailed)
+			return false;
 		fUseIntel = false;
 	}
 #endif
@@ -736,6 +749,8 @@ VulkanCompositor::Blur(PresentRect rect)
 bool
 VulkanCompositor::Finish(bool readBack)
 {
+	if (fFailed)
+		return false;
 	VkMemoryBarrier barrier = {};
 	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -776,12 +791,17 @@ VulkanCompositor::_Submit()
 	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers = &fCommands;
-	if (!_Check(fAPI.QueueSubmit(fQueue, 1, &submit, fFence)))
+	// For object lifetimes Vulkan treats device loss like success on the
+	// operation reporting it. A lost submit can still be pending. A lost
+	// wait retires the submission. A timeout must keep it quarantined.
+	VkResult submitted = fAPI.QueueSubmit(fQueue, 1, &submit, fFence);
+	if (!_Check(submitted) && submitted != VK_ERROR_DEVICE_LOST)
 		return false;
 	fPending = true;
-	if (!_Check(fAPI.WaitForFences(fDevice, 1, &fFence, VK_TRUE, fTimeout)))
+	VkResult waited = fAPI.WaitForFences(fDevice, 1, &fFence, VK_TRUE, fTimeout);
+	fPending = waited != VK_SUCCESS && waited != VK_ERROR_DEVICE_LOST;
+	if (!_Check(waited))
 		return false;
-	fPending = false;
 	fUncommitted = false;
 	return true;
 }
@@ -863,7 +883,7 @@ VulkanCompositor::_ImportScanout(uint32_t pitch)
 	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	info.size = VkDeviceSize(pitch) * fHeight;
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-	if (fAPI.CreateBuffer(fDevice, &info, NULL, &fScanout.handle) != VK_SUCCESS)
+	if (!_CheckImport(fAPI.CreateBuffer(fDevice, &info, NULL, &fScanout.handle)))
 		return false;
 	VkMemoryRequirements req;
 	fAPI.GetBufferMemoryRequirements(fDevice, fScanout.handle, &req);
@@ -877,14 +897,14 @@ VulkanCompositor::_ImportScanout(uint32_t pitch)
 		alloc.memoryTypeIndex = i;
 		// As in vkbench, the allocation size is supplied by the import.
 		VkDeviceMemory memory = VK_NULL_HANDLE;
-		if (fAPI.AllocateMemory(fDevice, &alloc, NULL, &memory) != VK_SUCCESS || !memory)
+		if (!_CheckImport(fAPI.AllocateMemory(fDevice, &alloc, NULL, &memory)) || !memory)
 			return false;
 		fScanout.memory = memory;
 		if (screen.rowPitch != pitch || screen.size < req.size
 			|| !_FitsScanout(screen.width, screen.height, screen.rowPitch, screen.size))
 			return false;
 		fScanout.capacity = uint32_t(info.size / 4);
-		return fAPI.BindBufferMemory(fDevice, fScanout.handle, memory, 0) == VK_SUCCESS;
+		return _CheckImport(fAPI.BindBufferMemory(fDevice, fScanout.handle, memory, 0));
 	}
 #else
 	(void)pitch;

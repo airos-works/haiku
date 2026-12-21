@@ -159,7 +159,7 @@ VulkanCompositor::_CreateIntelOutput(uint32_t words)
 	info.pNext = &external;
 	info.size = words * 4;
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-	if (fAPI.CreateBuffer(fDevice, &info, NULL, &fOutput.handle) != VK_SUCCESS)
+	if (!_CheckImport(fAPI.CreateBuffer(fDevice, &info, NULL, &fOutput.handle)))
 		return false;
 	VkMemoryRequirements req;
 	fAPI.GetBufferMemoryRequirements(fDevice, fOutput.handle, &req);
@@ -186,8 +186,8 @@ VulkanCompositor::_CreateIntelOutput(uint32_t words)
 			|| (fMemory.memoryTypes[i].propertyFlags & required) != required)
 			continue;
 		alloc.memoryTypeIndex = i;
-		if (fAPI.AllocateMemory(fDevice, &alloc, NULL, &fOutput.memory) != VK_SUCCESS
-			|| fAPI.BindBufferMemory(fDevice, fOutput.handle, fOutput.memory, 0) != VK_SUCCESS)
+		if (!_CheckImport(fAPI.AllocateMemory(fDevice, &alloc, NULL, &fOutput.memory))
+			|| !_CheckImport(fAPI.BindBufferMemory(fDevice, fOutput.handle, fOutput.memory, 0)))
 			return false;
 		fOutput.data = (uint32_t*)host.pHostPointer;
 		fOutput.capacity = words;

@@ -280,10 +280,36 @@ The air/OS base was `1e61734c7a`.
   grows on demand up to 256 MiB and the output up to 128 MiB. The device
   descriptor range can lower both limits. Discrete GPUs also use staging
   copies.
-  The CPU can use up to eight threads. A failed submission or fence wait
-  disables Vulkan and redraws the same damage on the CPU. The initial
-  warmup allows two seconds outside desktop locks. A regular fence timeout
-  is 100 ms. An unconfirmed in-flight context stays allocated until exit.
+  The CPU can use up to eight threads.
+
+## Vulkan recovery
+
+A runtime Vulkan failure discards pending presentation, invalidates direct
+display and blur state, and redraws the full desktop from window buffers
+on the CPU. A worker disposes of the failed context outside the display
+and desktop locks. For a confirmed lost device with no pending submission,
+it tries to create and warm up a new context. The desktop continues drawing
+on the CPU until a replacement passes its pixel check. A fresh context
+starts with empty caches and queues a full redraw. The three retry delays
+are 250 ms, 1 s and 4 s. The budget covers the desktop session so a driver
+that fails immediately after each successful warm-up cannot loop forever.
+
+Under the [Vulkan device loss rules](https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#devsandqueues-lost-device),
+a lost submit still requires a fence check. A lost wait retires the work
+for resource lifetime purposes. A timeout leaves completion uncertain.
+The warm-up fence has a two-second limit and runtime fences have a 100 ms
+limit. Unconfirmed work leaves one context quarantined until process exit
+and disables recovery. An unsupported scanout import alone still permits
+buffered Vulkan.
+
+The offscreen test substitutes error results at submit, wait and import,
+then checks that the failed context rejects new frames. It also tests the
+timeout state without stalling a driver. On llvmpipe, Iris Xe and Radeon
+8060S the checks passed alongside the 10,087,704 reference pixels. In a
+separate QEMU build, every installed device reported loss on its first
+frame. After the original device and three replacements, the desktop
+stayed on CPU and passed the direct clip and transition tests. This
+simulation did not reset a physical GPU.
 
 ## Raspberry Pi
 
@@ -575,11 +601,39 @@ The first and repeated cached passes differed substantially. Clocks were
 uncontrolled. These measurements isolate composition and presentation cost.
 They cannot establish desktop frame rate or input latency.
 
+## Event-to-display-buffer measurements on 22 December 2026
+
+Run `compositor_latency_test` with the display awake and the test window
+unobscured. It posts synthetic messages only to its own window. Each
+message updates a cell-sized marker, redraws a 256×106 view with four
+lines of text, or moves the window by 16 logical pixels. The test reads
+one pixel from a read-only mapping of the published i915 or AMD display
+buffer every 200 microseconds plus scheduling delay. It checks the display
+generation after each group. Arrival intervals vary relative to retrace.
+Four warm-ups precede 64 measured events per group, one event at a time.
+
+The table reports milliseconds from posting the event to observing the
+marker. It includes the application queue, drawing and presentation. It
+excludes physical input, input_server, scan position and panel response.
+The installed compositor stayed in place. These figures characterize the
+running desktop and do not measure the effect of the recovery patch.
+
+| System and workload | Median | p95 | Maximum |
+| --- | ---: | ---: | ---: |
+| Framework, cell update | 26.10 | 32.71 | 34.25 |
+| Framework, scroll redraw | 25.58 | 32.81 | 37.38 |
+| Framework, window move | 24.15 | 31.90 | 33.63 |
+
+The Framework ran three displays at 175% scale. The X12 display was
+asleep during the first attempt. In QEMU, `compositor_latency_test --capture`
+verified all three workloads at 100% and 150%. Capture forces a flush, so
+that mode intentionally reports no latency.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
 Terminal vulkan_compositor_test vulkan_scanout_test compositor_direct_clip_test
-compositor_transition_test compositor_resize_test`.
+compositor_transition_test compositor_resize_test compositor_latency_test`.
 On x86_64 with Mesa also build `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.
 Use `--software` to permit a software ICD for correctness testing. The shader

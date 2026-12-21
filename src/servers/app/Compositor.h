@@ -6,6 +6,7 @@
 #define COMPOSITOR_H
 
 
+#include <atomic>
 #include <vector>
 
 #include <GraphicsDefs.h>
@@ -111,6 +112,10 @@ private:
 
 	static	status_t			_ThreadEntry(void* data);
 			void				_Run();
+			void				_InstallGPU(VulkanCompositor* gpu);
+			void				_FallbackToCPU();
+	static	status_t			_RecoveryEntry(void* data);
+			void				_RecoverGPU();
 			void				_WaitForFrame(sem_id retrace);
 			bool				_CompositeDamage(bigtime_t* pollInterval = NULL,
 									bool* drew = NULL, sem_id* retrace = NULL);
@@ -182,10 +187,13 @@ private:
 			bool				fWakePending;
 			sem_id				fWakeSem;
 			thread_id			fThread;
-			volatile bool		fQuit;
+			std::atomic<bool>	fQuit;
 			bigtime_t			fNextFrame;
 			const bool			fUseGPU;
 			VulkanCompositor*	fGPU;
+			VulkanCompositor*	fRetiredGPU = NULL;
+			thread_id			fRecoveryThread = -1;
+			sem_id				fRecoverySem = -1;
 			uint32				fGPUFrames;
 			bool				fTryScanout = false;
 			bool				fLastDirect = false;

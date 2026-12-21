@@ -94,6 +94,47 @@ public:
 		gpu.fScanoutPitch = width * 4;
 	}
 
+	// Inject at API boundaries only. The real queue never sees a lost
+	// device, and the fence is complete before we simulate a failed wait.
+	static void CheckLoss(bool software)
+	{
+		for (int phase = 0; phase < 3; phase++) {
+			GPU gpu;
+			CHECK(gpu.Init(software));
+			CHECK(gpu.Begin(8, 8, 0));
+			GPU::Draw draw = {};
+			draw.width = draw.height = 8;
+			draw.color = 0xff345678;
+			CHECK(gpu.Dispatch(draw));
+			if (phase == 0) {
+				gpu.fAPI.QueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*,
+					VkFence) { return VK_ERROR_DEVICE_LOST; };
+				gpu.fAPI.WaitForFences = [](VkDevice, uint32_t, const VkFence*,
+					VkBool32, uint64_t) { return VK_ERROR_DEVICE_LOST; };
+			} else if (phase == 1) {
+				static PFN_vkWaitForFences wait;
+				wait = gpu.fAPI.WaitForFences;
+				gpu.fAPI.WaitForFences = [](VkDevice device, uint32_t count,
+					const VkFence* fences, VkBool32 all, uint64_t timeout) {
+					CHECK(wait(device, count, fences, all, timeout) == VK_SUCCESS);
+					return VK_ERROR_DEVICE_LOST;
+				};
+			} else {
+				CHECK(!gpu._CheckImport(VK_ERROR_FEATURE_NOT_PRESENT));
+				CHECK(!gpu.Failed());
+				CHECK(!gpu._CheckImport(VK_ERROR_DEVICE_LOST));
+			}
+			CHECK(!gpu.Finish());
+			CHECK(gpu.Failed() && gpu.DeviceLost() && !gpu.Pending());
+			CHECK(!gpu.Begin(8, 8, 0));
+		}
+		GPU timeout;
+		timeout.fPending = true;
+		CHECK(!timeout._Check(VK_TIMEOUT));
+		CHECK(timeout.Failed() && !timeout.DeviceLost() && timeout.Pending());
+		printf("PASS device loss at submit, wait and import, timeout quarantine\n");
+	}
+
 	static void Run(GPU& gpu)
 	{
 		const unsigned width = 127, height = 89, stride = 138;
@@ -824,6 +865,7 @@ main(int argc, char** argv)
 		}
 		return 0;
 	}
+	PresentationTest::CheckLoss(argc == 2 && strcmp(argv[1], "--software") == 0);
 	PresentationTest::Run(gpu);
 	check_partial(gpu);
 	check_direct_damage(gpu);

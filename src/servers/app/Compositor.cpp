@@ -98,6 +98,14 @@ Compositor::~Compositor()
 		wait_for_thread(fThread, &result);
 	}
 
+	if (fRecoveryThread >= 0) {
+		release_sem(fRecoverySem);
+		status_t result;
+		wait_for_thread(fRecoveryThread, &result);
+	}
+	if (fRecoverySem >= 0)
+		delete_sem(fRecoverySem);
+	delete fRetiredGPU;
 	delete fGPU;
 
 	// Without their semaphore, the helpers quit.
@@ -192,19 +200,9 @@ Compositor::_Run()
 	// any desktop locks, and never in the thread that accepts applications.
 	if (fUseGPU) {
 		VulkanCompositor* gpu = new(std::nothrow) VulkanCompositor;
-		if (gpu != NULL && gpu->Init()) {
-			BString path;
-			fDesktop->HWInterface()->GetAccelerantPath(path);
-			accelerant_device_info device = {};
-			bool kms = path.EndsWith("/amdgpu_kms.accelerant")
-				&& fDesktop->HWInterface()->GetDeviceInfo(&device) == B_OK;
-			bool intel = kms && gpu->SupportsIntelScanout() && !strcmp(device.chipset, "i915");
-			bool amd = kms && gpu->SupportsAMDScanout() && !strcmp(device.chipset, "amdgpu");
-			BAutolock locker(fLock);
-			fTryScanout = intel || amd || path.EndsWith("/nvidia_rm.accelerant");
-			fGPU = gpu;
-			debug_printf("app_server: Vulkan compositor on %s\n", gpu->Name());
-		} else
+		if (gpu != NULL && gpu->Init())
+			_InstallGPU(gpu);
+		else
 			delete gpu;
 	}
 	if (!HasGPU())
@@ -241,6 +239,121 @@ Compositor::_Run()
 				_PresentPending();
 			}
 			fDesktop->UnlockSingleWindow();
+		}
+	}
+}
+
+
+// The driver and pipeline are initialized without desktop locks.
+void
+Compositor::_InstallGPU(VulkanCompositor* gpu)
+{
+	BString path;
+	fDesktop->HWInterface()->GetAccelerantPath(path);
+	accelerant_device_info device = {};
+	bool kms = path.EndsWith("/amdgpu_kms.accelerant")
+		&& fDesktop->HWInterface()->GetDeviceInfo(&device) == B_OK;
+	bool intel = kms && gpu->SupportsIntelScanout() && !strcmp(device.chipset, "i915");
+	bool amd = kms && gpu->SupportsAMDScanout() && !strcmp(device.chipset, "amdgpu");
+	BAutolock locker(fLock);
+	fTryScanout = intel || amd || path.EndsWith("/nvidia_rm.accelerant");
+	fGPUFrames = fDirectFrames = 0;
+	fGPU = gpu;
+	debug_printf("app_server: Vulkan compositor on %s\n", gpu->Name());
+}
+
+
+// Called under the desktop read lock and fLock, with the display unlocked.
+// A failed submission can invalidate the entire imported display, including
+// pixels outside the damage. Rebuild it from window buffers immediately.
+void
+Compositor::_FallbackToCPU()
+{
+	fRetiredGPU = fGPU;
+	fGPU = NULL;
+	fPendingPresent.MakeEmpty();
+	fPendingRetrace = -1;
+	fCheckDirect = fLastDirect = fTryScanout = false;
+	fBlurredPanel = BRect();
+	debug_printf("app_server: Vulkan %s, using CPU\n",
+		fRetiredGPU->DeviceLost() ? "device lost" : "compositor failed");
+
+	// Even destroying a failed device can take time. Hand it off without
+	// holding up drawing or screen capture. At most one device is retired
+	// at once, since only this worker can install its replacement.
+	if (fRecoveryThread < 0) {
+		fRecoverySem = create_sem(0, "compositor recovery");
+		if (fRecoverySem >= 0) {
+			fRecoveryThread = spawn_thread(&_RecoveryEntry, "compositor recovery",
+				B_NORMAL_PRIORITY, this);
+			if (fRecoveryThread >= 0)
+				resume_thread(fRecoveryThread);
+		}
+	}
+	if (fRecoveryThread >= 0)
+		release_sem(fRecoverySem);
+
+	RenderingBuffer* target = fDesktop->HWInterface()->DrawingBuffer();
+	if (target)
+		_Composite(BRegion((BRect)target->Bounds()), false);
+}
+
+
+/*static*/ status_t
+Compositor::_RecoveryEntry(void* data)
+{
+	((Compositor*)data)->_RecoverGPU();
+	return B_OK;
+}
+
+
+void
+Compositor::_RecoverGPU()
+{
+	// Limit retries across the lifetime of this desktop. A driver can
+	// pass the warm-up and then lose the device on every real frame.
+	const bigtime_t delays[] = { 250000, 1000000, 4000000 };
+	size_t attempt = 0;
+	while (!fQuit) {
+		status_t status = acquire_sem(fRecoverySem);
+		if (status == B_INTERRUPTED)
+			continue;
+		if (status != B_OK || fQuit)
+			return;
+
+		VulkanCompositor* retired;
+		{
+			BAutolock locker(fLock);
+			retired = fRetiredGPU;
+			fRetiredGPU = NULL;
+		}
+		bool lost = retired->DeviceLost() && !retired->Pending();
+		delete retired;
+		if (!lost)
+			return;
+
+		while (attempt < B_COUNT_OF(delays) && !fQuit) {
+			bigtime_t deadline = system_time() + delays[attempt++];
+			do {
+				status = acquire_sem_etc(fRecoverySem, 1, B_ABSOLUTE_TIMEOUT,
+					deadline);
+			} while (status == B_INTERRUPTED);
+			if (status != B_TIMED_OUT || fQuit)
+				return;
+
+			VulkanCompositor* gpu = new(std::nothrow) VulkanCompositor;
+			if (gpu != NULL && gpu->Init()) {
+				_InstallGPU(gpu);
+				if (fDesktop->LockSingleWindow()) {
+					_RedrawScreen();
+					fDesktop->UnlockSingleWindow();
+				}
+				break;
+			}
+			bool pending = gpu != NULL && gpu->Pending();
+			delete gpu;
+			if (pending)
+				return;
 		}
 	}
 }
@@ -431,8 +544,9 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 			if (!useGPU || !fGPU || !fOverview.Draw(target, windows, update, fGPU, commands)
 				|| !_FinishVulkan(update, commands)) {
 				if (fGPU && fGPU->Failed()) {
-					delete fGPU;
-					fGPU = NULL;
+					interface->UnlockParallelAccess();
+					_FallbackToCPU();
+					return;
 				}
 				fOverview.Draw(target, windows, update, NULL, commands);
 			}
@@ -532,17 +646,17 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		if (cropped)
 			screenDamage = publish;
 	} else {
+		if (fGPU && fGPU->Failed()) {
+			interface->UnlockParallelAccess();
+			_FallbackToCPU();
+			return;
+		}
 		// The CPU path draws into the live mirror. Never leave temporary
 		// filter margins there if the GPU was unable to submit the frame.
 		if (cropped) {
 			cropped->frame = full;
 			remaining = screenDamage = full;
 			_BuildLayers(target, remaining, &glass);
-		}
-		if (fGPU != NULL && fGPU->Failed()) {
-			debug_printf("app_server: Vulkan compositor failed, using CPU\n");
-			delete fGPU;
-			fGPU = NULL;
 		}
 		_DrawGlassBands(screenDamage, remaining);
 		uint32 commands = 0;
@@ -1127,6 +1241,10 @@ Compositor::_PresentPending()
 	// Rebuild the affected area from the windows, never from a stale mirror.
 	fLastDirect = presented;
 	if (!presented) {
+		if (fGPU && fGPU->Failed()) {
+			_FallbackToCPU();
+			return;
+		}
 		fCheckDirect = false;
 		_Composite(damage, false);
 	}
