@@ -237,8 +237,8 @@ public:
 
 	// Called under the interface lock. The display generation also changes
 	// when the driver replaces the framebuffer with one of the same size.
-			bool				CanPresentDirect(uint32& generation,
-									bool requireIdle);
+			bool				CanPresentDirect(uint32& generation, bool requireIdle,
+									const BRegion& damage, sem_id* outputRetrace);
 			void				PresentedDirect(const BRegion& damage);
 
 	// Invalidate is used for scheduling an area for updating

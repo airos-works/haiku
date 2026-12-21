@@ -6,6 +6,7 @@
 #define WINDOW_BUFFER_H
 
 
+#include <Locker.h>
 #include <OS.h>
 
 #include "HWInterface.h"
@@ -104,6 +105,7 @@ public:
 
 			uint64				Revision() const
 									{ return atomic_get64(&fRevision); }
+			uint64				TakeChanges(uint64& base, BRect& changed) const;
 			void				SetBufferScale(uint16 scale) { fRenderScale = scale; }
 			void				SetWindow(Window* window) { fWindow = window; }
 
@@ -155,6 +157,9 @@ private:
 			Window*				fWindow;
 	mutable	WindowBuffer		fBuffer;
 	mutable int64				fRevision;
+	mutable BLocker				fChangeLock;
+	mutable uint64				fChangeBase = 0;
+	mutable BRect				fChanges;
 };
 
 

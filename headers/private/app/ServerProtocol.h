@@ -459,7 +459,7 @@ enum {
 	kAnimateWorkspaces = 1 << 4,
 	kAnimatePreviews = 1 << 5,
 	kBlurMenus = 1 << 6,
-	kBlurDeskbar = 1 << 7,
+	// Bit 7 was the experimental Deskbar effect. Leave it unused.
 	kBlurTransparent = 1 << 8,
 	kAnimateNewWindows = 1 << 9,
 	kDefaultCompositorEffects = kShowDesktop | kSnapWindows | kBlurSwitcher

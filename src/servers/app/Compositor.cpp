@@ -196,11 +196,12 @@ Compositor::_Run()
 			BString path;
 			fDesktop->HWInterface()->GetAccelerantPath(path);
 			accelerant_device_info device = {};
-			bool intel = gpu->SupportsIntelScanout() && path.EndsWith("/amdgpu_kms.accelerant")
-				&& fDesktop->HWInterface()->GetDeviceInfo(&device) == B_OK
-				&& !strcmp(device.chipset, "i915");
+			bool kms = path.EndsWith("/amdgpu_kms.accelerant")
+				&& fDesktop->HWInterface()->GetDeviceInfo(&device) == B_OK;
+			bool intel = kms && gpu->SupportsIntelScanout() && !strcmp(device.chipset, "i915");
+			bool amd = kms && gpu->SupportsAMDScanout() && !strcmp(device.chipset, "amdgpu");
 			BAutolock locker(fLock);
-			fTryScanout = intel || path.EndsWith("/nvidia_rm.accelerant");
+			fTryScanout = intel || amd || path.EndsWith("/nvidia_rm.accelerant");
 			fGPU = gpu;
 			debug_printf("app_server: Vulkan compositor on %s\n", gpu->Name());
 		} else
@@ -217,10 +218,11 @@ Compositor::_Run()
 		if (status != B_OK && status != B_TIMED_OUT && status != B_WOULD_BLOCK)
 			break;
 
+		sem_id retrace = -1;
 		bool pending = false;
 		bool drew = false;
 		if (fDesktop->LockSingleWindow()) {
-			pending = _CompositeDamage(&pollInterval, &drew);
+			pending = _CompositeDamage(&pollInterval, &drew, &retrace);
 			fDesktop->UnlockSingleWindow();
 		}
 		// An idle direct-window check did not queue a frame. Let real
@@ -232,7 +234,7 @@ Compositor::_Run()
 		// frame waits in VRAM. Hold no desktop locks across the blank.
 		if (pending)
 			fDesktop->HWInterface()->WaitForPendingFlush(kFrameInterval);
-		_WaitForFrame();
+		_WaitForFrame(retrace);
 		if (pending && fDesktop->LockSingleWindow()) {
 			{
 				BAutolock locker(fLock);
@@ -245,9 +247,11 @@ Compositor::_Run()
 
 
 void
-Compositor::_WaitForFrame()
+Compositor::_WaitForFrame(sem_id retrace)
 {
-	status_t status = fDesktop->HWInterface()->WaitForRetrace(kFrameInterval);
+	status_t status = retrace >= 0
+		? acquire_sem_etc(retrace, 1, B_RELATIVE_TIMEOUT, kFrameInterval)
+		: fDesktop->HWInterface()->WaitForRetrace(kFrameInterval);
 	if (status == B_OK || status == B_TIMED_OUT)
 		return;
 	if (system_time() < fNextFrame)
@@ -257,7 +261,7 @@ Compositor::_WaitForFrame()
 
 
 bool
-Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew)
+Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrace)
 {
 	// A synchronous capture must also wait for damage already being drawn.
 	BAutolock locker(fLock);
@@ -334,6 +338,8 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew)
 	}
 	if (pollInterval == NULL)
 		_PresentPending();
+	if (retrace && fPendingPresent.CountRects())
+		*retrace = fPendingRetrace;
 
 	return fPendingPresent.CountRects() != 0;
 }
@@ -853,7 +859,7 @@ void
 Compositor::_PrepareGlass(BRegion& damage, BRect bounds, std::vector<Glass>& glass)
 {
 	uint32 effects = DesktopSettings(fDesktop).CompositorEffects();
-	if (!(effects & (kBlurTransparent | kBlurMenus | kBlurDeskbar)))
+	if (!(effects & (kBlurTransparent | kBlurMenus)))
 		return;
 
 	int32 space = fDesktop->CurrentWorkspace();
@@ -871,11 +877,7 @@ Compositor::_PrepareGlass(BRegion& damage, BRect bounds, std::vector<Glass>& gla
 				continue;
 			area = w->TransparentRegion().Frame();
 		} else {
-			if (w->Feel() == kMenuWindowFeel) {
-				if (!(effects & kBlurMenus))
-					continue;
-			} else if (!(effects & kBlurDeskbar)
-				|| strcmp(w->ServerWindow()->App()->Signature(), kDeskbarSignature))
+			if (w->Feel() != kMenuWindowFeel || !(effects & kBlurMenus))
 				continue;
 			area = compositor_pixels(w->Frame(), scale);
 		}
@@ -985,7 +987,7 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 				if (entry.window != window || !entry.active || !remaining.Intersects(entry.frame))
 					continue;
 				layer->blur = entry.frame;
-				if (!window->IsModal() && (window->Feel() == kMenuWindowFeel || Revealed(window)))
+				if (window->Feel() == kMenuWindowFeel)
 					layer->alpha = std::min<uint8>(layer->alpha, 214);
 				break;
 			}
@@ -1057,8 +1059,11 @@ Compositor::_PresentPending()
 	if (interface->LockExclusiveAccess()) {
 		RenderingBuffer* front = interface->FrontBuffer();
 		uint32 generation;
+		sem_id retrace = -1;
 		if (fGPU != NULL && front && damage.CountRects() <= 256
-			&& interface->CanPresentDirect(generation, true)
+			&& interface->CanPresentDirect(generation, true, damage,
+				fGPU->SupportsAMDScanout() ? &retrace : NULL)
+			&& retrace == fPendingRetrace
 			&& fGPU->MatchesScanout(front->Bits(), front->Width(), front->Height(),
 				front->BytesPerRow(), generation)) {
 			VulkanCompositor::PresentRect rects[256];
@@ -1731,9 +1736,21 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		GPU::Draw surface = {};
 		surface.alpha = layer.alpha;
 		surface.pitch = frame.IntegerWidth() + 1;
-		if (!gpu.Surface(buffer.Area(), buffer.HasScreenLayout() ? 0 : interface->Revision(),
-				buffer.PixelAt(frame.left, frame.top), surface.pitch,
-				frame.IntegerHeight() + 1, buffer.BytesPerRow(), surface.offset))
+		GPU::Changes changes = {};
+		uint64 revision = 0;
+		if (!buffer.HasScreenLayout()) {
+			uint64 base;
+			BRect dirty;
+			revision = interface->TakeChanges(base, dirty);
+			if (dirty.IsValid()) {
+				changes.base = base;
+				changes.area = {uint32_t(dirty.left), uint32_t(dirty.top),
+					uint32_t(dirty.IntegerWidth() + 1), uint32_t(dirty.IntegerHeight() + 1)};
+			}
+		}
+		if (!gpu.Surface(buffer.Area(), revision, buffer.PixelAt(frame.left, frame.top),
+				surface.pitch, frame.IntegerHeight() + 1, buffer.BytesPerRow(),
+				surface.offset, &changes))
 			return false;
 
 		surface.op = GPU::PIXELS;
@@ -1774,10 +1791,12 @@ Compositor::_FinishVulkan(const BRegion& damage, uint32 commands)
 {
 	VulkanCompositor& gpu = *fGPU;
 	bool direct = false;
+	fPendingRetrace = -1;
 	if (fTryScanout) {
 		HWInterface* interface = fDesktop->HWInterface();
 		uint32 generation;
-		if (interface->CanPresentDirect(generation, false)) {
+		if (interface->CanPresentDirect(generation, false, damage,
+				gpu.SupportsAMDScanout() ? &fPendingRetrace : NULL)) {
 			RenderingBuffer* front = interface->FrontBuffer();
 			direct = gpu.ImportScanout(front->Bits(), front->BytesPerRow(), generation);
 		}

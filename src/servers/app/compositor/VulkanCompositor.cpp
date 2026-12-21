@@ -8,6 +8,7 @@
 #include <string.h>
 
 #ifdef __HAIKU__
+#	include <unistd.h>
 #	include "IntelScanout.h"
 #endif
 
@@ -18,6 +19,9 @@
 // tables and shadow rectangles. The remaining space caches window contents.
 static const uint32_t kTableWords = 65536;
 static const uint32_t kMaxWords = 32 * 1024 * 1024;
+// A workspace slide can sample both desktops. On three 4K displays a
+// single desktop is already 95 MiB. Grow only on demand, up to 256 MiB.
+static const uint32_t kMaxSourceWords = 2 * kMaxWords;
 static_assert(sizeof(VulkanCompositor::Draw) == 64, "Blend.comp push constants");
 
 
@@ -142,6 +146,10 @@ VulkanCompositor::_OpenDevice(bool allowSoftware)
 	info.queueCreateInfoCount = 1;
 	info.pQueueCreateInfos = &q;
 #ifdef __HAIKU__
+	// The Haiku RADV build imports the linear KMS scanout on its own
+	// render node. A second card would make the display match ambiguous.
+	fUseAMD = fProperties.vendorID == 0x1002 && strstr(Name(), "RADV")
+		&& access("/dev/dri/renderD129", F_OK) != 0;
 	const char* extension = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
 	if (instance.pApplicationInfo && _SupportsIntelOutput(
 			(PFN_vkGetPhysicalDeviceProperties2)get(fInstance, "vkGetPhysicalDeviceProperties2"))) {
@@ -288,7 +296,9 @@ VulkanCompositor::_Resize(Buffer& buffer, uint32_t words, bool local)
 		return true;
 	_Free(buffer);
 	// Grow in 4 MiB units. Never allocate more than one descriptor can span.
-	uint32_t limit = std::min(kMaxWords, fProperties.limits.maxStorageBufferRange / 4);
+	uint32_t budget = (&buffer == &fSource || &buffer == &fLocalSource)
+		? kMaxSourceWords : kMaxWords;
+	uint32_t limit = std::min(budget, fProperties.limits.maxStorageBufferRange / 4);
 	if (words > limit)
 		return false;
 	words = std::min(limit, (words + 0xfffff) & ~0xfffffu);
@@ -347,8 +357,9 @@ VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels, 
 	fBlurReserved = false;
 	uint64_t area = uint64_t(width) * height;
 	uint32_t limit = std::min(kMaxWords, fProperties.limits.maxStorageBufferRange / 4);
-	if (fFailed || !fFence || !area || area > limit || limit < kTableWords
-		|| sourcePixels > limit - kTableWords)
+	uint32_t sourceLimit = std::min(kMaxSourceWords, fProperties.limits.maxStorageBufferRange / 4);
+	if (fFailed || !fFence || !area || area > limit || sourceLimit < kTableWords
+		|| sourcePixels > sourceLimit - kTableWords)
 		return false;
 	// Two 1/8-scale scratch images follow the display pixels. They never
 	// participate in scanout, source uploads or readback.
@@ -444,7 +455,8 @@ VulkanCompositor::MatchesDirectSurface(uint64_t key, const void* pixels,
 
 bool
 VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
-	uint32_t width, uint32_t height, uint32_t bytesPerRow, uint32_t& offset)
+	uint32_t width, uint32_t height, uint32_t bytesPerRow, uint32_t& offset,
+	const Changes* changes)
 {
 	uint64_t area = uint64_t(width) * height;
 	if (!pixels || !area || width > bytesPerRow / 4 || area > fSource.capacity)
@@ -472,10 +484,17 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 	// Revision zero is for direct windows. They can change without notifying us.
 	if (revision && slot->revision == revision)
 		return true;
-	// Compare whole rows on cached host memory only. Revisions can span
-	// multiple draws, hidden periods and CPU fallback frames, so the last
-	// desktop damage alone is insufficient. Bound transfer command count
-	// even for alternating lines. Never read a write-combined allocation.
+	// Only a complete sequence of invalidations since this exact cached
+	// revision can limit the comparison. Direct clients bypass invalidation.
+	PresentRect scan = {0, 0, width, height};
+	if (existing && revision && changes && changes->base && changes->base == slot->revision) {
+		const PresentRect& r = changes->area;
+		if (r.width && r.height && uint64_t(r.x) + r.width <= width
+			&& uint64_t(r.y) + r.height <= height)
+			scan = r;
+	}
+	// Bound transfer count even for alternating lines. Never read a
+	// write-combined allocation.
 	uint32_t runs = 0;
 	uint32_t first = 0, end = 0;
 	auto flush = [&]() {
@@ -488,19 +507,19 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 		fUploaded += uint64_t(end - first) * 4;
 		runs++;
 	};
-	for (uint32_t y = 0; y < height; y++) {
+	for (uint32_t y = scan.y; y < scan.y + scan.height; y++) {
 		const uint8_t* row = (const uint8_t*)pixels + size_t(y) * bytesPerRow;
 		uint32_t* target = fSource.data + offset + y * width;
-		uint32_t left = 0, right = width;
+		uint32_t left = scan.x, right = left + scan.width;
 		if (existing && fSource.cached) {
-			if (memcmp(target, row, width * 4) == 0)
+			if (memcmp(target + left, row + left * 4, scan.width * 4) == 0)
 				continue;
 			// Narrow edits such as a caret need only the changed cache lines.
 			// Leave dense updates as a single contiguous transfer.
 			while (right - left > 16 && !memcmp(target + left, row + left * 4, 64))
 				left += 16;
 			while (right - left > 16) {
-				uint32_t block = (right - 1) & ~15u;
+				uint32_t block = left + ((right - left - 1) & ~15u);
 				if (memcmp(target + block, row + block * 4, (right - block) * 4))
 					break;
 				right = block;
@@ -728,7 +747,7 @@ VulkanCompositor::MatchesScanout(const void* bits, uint32_t width, uint32_t heig
 bool
 VulkanCompositor::ImportScanout(const void* bits, uint32_t pitch, uint32_t generation)
 {
-	if (fFailed || (!fDiscrete && !fIntel) || !bits || pitch % 4 || pitch / 4 < fWidth
+	if (fFailed || (!fDiscrete && !fIntel && !fUseAMD) || !bits || pitch % 4 || pitch / 4 < fWidth
 		|| !fHeight || uint64_t(pitch) * fHeight > fProperties.limits.maxStorageBufferRange)
 		return false;
 	if (fScanoutBits == bits && fGeneration == generation && fScanoutWidth == fWidth
@@ -756,13 +775,30 @@ VulkanCompositor::ImportScanout(const void* bits, uint32_t pitch, uint32_t gener
 
 
 bool
+VulkanCompositor::_FitsScanout(uint32_t width, uint32_t height, uint32_t pitch, uint64_t size) const
+{
+	if (width < fWidth || height < fHeight || width > pitch / 4
+		|| size < uint64_t(pitch) * height)
+		return false;
+	if (!fUseAMD)
+		return width == fWidth && height == fHeight;
+
+	// amdgpu_kms rounds the allocation to 64x16 pixels and can retain a
+	// slightly larger buffer after a mode change (mode.cpp: buffer_fits).
+	// Only bind the visible rows. Present() always clips to the mode.
+	uint64_t aligned = uint64_t((fWidth + 63) & ~63u) * ((fHeight + 15) & ~15u);
+	return uint64_t(width) * height <= aligned * 5 / 4;
+}
+
+
+bool
 VulkanCompositor::_ImportScanout(uint32_t pitch)
 {
 #ifdef __HAIKU__
-	// Private NVK/nvidia_rm ABI, also used by Zink and the workstation's
+	// Private RADV and NVK ABI, also used by Zink and the workstation's
 	// vkbench (docs/x399-workstation/tests/vk_haiku_scanout.h). The driver
 	// duplicates the display's memory handle and returns its actual layout.
-	if (fProperties.vendorID != 0x10de || !strstr(fProperties.deviceName, "NVK"))
+	if (!fUseAMD && (fProperties.vendorID != 0x10de || !strstr(Name(), "NVK")))
 		return false;
 	struct ImportScanout {
 		VkStructureType sType;
@@ -789,11 +825,11 @@ VulkanCompositor::_ImportScanout(uint32_t pitch)
 		alloc.memoryTypeIndex = i;
 		// As in vkbench, the allocation size is supplied by the import.
 		VkDeviceMemory memory = VK_NULL_HANDLE;
-		if (fAPI.AllocateMemory(fDevice, &alloc, NULL, &memory) != VK_SUCCESS)
+		if (fAPI.AllocateMemory(fDevice, &alloc, NULL, &memory) != VK_SUCCESS || !memory)
 			return false;
 		fScanout.memory = memory;
-		if (screen.width != fWidth || screen.height != fHeight || screen.rowPitch != pitch
-			|| screen.size < req.size || screen.size < info.size)
+		if (screen.rowPitch != pitch || screen.size < req.size
+			|| !_FitsScanout(screen.width, screen.height, screen.rowPitch, screen.size))
 			return false;
 		fScanout.capacity = uint32_t(info.size / 4);
 		return fAPI.BindBufferMemory(fDevice, fScanout.handle, memory, 0) == VK_SUCCESS;

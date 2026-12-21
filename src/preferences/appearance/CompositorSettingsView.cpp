@@ -99,14 +99,13 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 	option(5, kAnimatePreviews, B_TRANSLATE("Animate previews"));
 	option(6, kBlurSwitcher, B_TRANSLATE("Blur behind the switcher"));
 	option(7, kBlurMenus, B_TRANSLATE("Frosted menus"));
-	option(8, kBlurDeskbar, B_TRANSLATE("Frosted Deskbar"));
-	option(9, kBlurTransparent, B_TRANSLATE("Blur behind translucent windows"));
+	option(8, kBlurTransparent, B_TRANSLATE("Blur behind translucent windows"));
 	fOptions[0].box->SetToolTip(B_TRANSLATE("Press Ctrl+F11 again or Esc to return."));
 	fOptions[1].box->SetToolTip(B_TRANSLATE("Drag to an edge for half the display, "
 		"or a corner for a quarter. Hold Shift to skip snapping."));
 	fOptions[5].box->SetToolTip(B_TRANSLATE("Animate Overview, Show Desktop and "
 		"the application switcher."));
-	fOptions[9].box->SetToolTip(B_TRANSLATE("In Terminal, set Background opacity "
+	fOptions[8].box->SetToolTip(B_TRANSLATE("In Terminal, set Background opacity "
 		"below 100% to see the effect."));
 	fEffects = fSavedEffects;
 	_SetComposited(fSavedComposited);
@@ -138,8 +137,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 				.Add(fOptions[6].box, 1, 4)
 				.Add(fOptions[5].box, 0, 5)
 				.Add(fOptions[7].box, 1, 5)
-				.Add(fOptions[9].box, 0, 6)
-				.Add(fOptions[8].box, 1, 6)
+				.Add(fOptions[8].box, 0, 6)
 				.End()
 			.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
 			.End()

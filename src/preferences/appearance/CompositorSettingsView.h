@@ -44,7 +44,7 @@ private:
 				BCheckBox*		box;
 				uint32			mask;
 			};
-			Option				fOptions[10];
+			Option				fOptions[9];
 			uint32				fSavedEffects;
 			uint32				fEffects;
 			BCheckBox*			fCompositedCheckBox;

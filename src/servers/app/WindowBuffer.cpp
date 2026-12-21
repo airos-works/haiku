@@ -10,6 +10,7 @@
 #include <syslog.h>
 
 #include <Accelerant.h>
+#include <Autolock.h>
 #include <OS.h>
 #include <Region.h>
 #include <vm_defs.h>
@@ -356,8 +357,11 @@ WindowBufferHWInterface::SetFrame(const BRect& frame)
 {
 	BRect old = fBuffer.Frame();
 	if (fBuffer.SetFrame(frame)) {
-		if (old.Size() != frame.Size())
+		if (old.Size() != frame.Size()) {
+			fChangeBase = 0;
+			fChanges = BRect();
 			atomic_add64(&fRevision, 1);
+		}
 		_NotifyFrameBufferChanged();
 	}
 
@@ -529,6 +533,31 @@ WindowBufferHWInterface::Invalidate(const BRect& frame)
 void
 WindowBufferHWInterface::_Damaged(const BRegion& region)
 {
-	atomic_add64(&fRevision, 1);
+	// Use buffer coordinates so moving the window between two changes
+	// cannot move the first change within the cached image.
+	{
+		BAutolock locker(fChangeLock);
+		BRect frame = fBuffer.Frame();
+		BRect dirty = region.Frame() & frame;
+		if (dirty.IsValid()) {
+			dirty.OffsetBy(-frame.left, -frame.top);
+			fChanges = fChanges.IsValid() ? fChanges | dirty : dirty;
+		}
+		atomic_add64(&fRevision, 1);
+	}
 	fCompositor->Composite(region);
+}
+
+
+// The cache checks the base before using this hint. A failed submission,
+// intervening preview or eviction simply causes a full comparison next time.
+uint64
+WindowBufferHWInterface::TakeChanges(uint64& base, BRect& changed) const
+{
+	BAutolock locker(fChangeLock);
+	base = fChangeBase;
+	changed = fChanges;
+	fChanges = BRect();
+	fChangeBase = Revision();
+	return fChangeBase;
 }

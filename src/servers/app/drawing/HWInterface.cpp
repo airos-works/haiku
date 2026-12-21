@@ -2187,7 +2187,8 @@ HWInterface::_FlushPending(FlushTarget& target, bigtime_t blank, int32 which)
 	again with exclusive display access immediately before submission.
 */
 bool
-HWInterface::CanPresentDirect(uint32& generation, bool requireIdle)
+HWInterface::CanPresentDirect(uint32& generation, bool requireIdle,
+	const BRegion& damage, sem_id* outputRetrace)
 {
 	RenderingBuffer* front = FrontBuffer();
 	RenderingBuffer* back = BackBuffer();
@@ -2198,8 +2199,31 @@ HWInterface::CanPresentDirect(uint32& generation, bool requireIdle)
 		return false;
 
 	BAutolock locker(fFlushLock);
-	if (!locker.IsLocked() || !fSingleOutput || !fFlushHasBlanks)
+	if (!locker.IsLocked() || !fFlushHasBlanks)
 		return false;
+	// One KMS framebuffer may cover several independently clocked outputs.
+	// Only bypass the per-output flush when this entire update belongs to
+	// one output. Spanning updates still need the normal shadow queues.
+	if (outputRetrace)
+		*outputRetrace = -1;
+	if (!fSingleOutput) {
+		if (!outputRetrace || !fFlushPerOutput || !damage.CountRects())
+			return false;
+		clipping_rect r = damage.FrameInt();
+		for (int32 i = 1; i < fFlushTargetCount; i++) {
+			const FlushTarget& target = fFlushTargets[i];
+			const IntRect& frame = target.frame;
+			if (!frame.IsValid() || frame.right < r.left || frame.bottom < r.top
+				|| frame.left > r.right || frame.top > r.bottom)
+				continue;
+			if (*outputRetrace >= 0 || target.retraceSemaphore < 0 || frame.left > r.left
+				|| frame.top > r.top || frame.right < r.right || frame.bottom < r.bottom)
+				return false;
+			*outputRetrace = target.retraceSemaphore;
+		}
+		if (*outputRetrace < 0)
+			return false;
+	}
 	generation = fFlushGeneration;
 	if (!requireIdle)
 		return true;

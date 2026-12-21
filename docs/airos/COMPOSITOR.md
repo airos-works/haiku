@@ -1,6 +1,6 @@
 # Experimental window compositor
 
-Compositing and Vulkan are **off by default**. On supported Intel and
+Compositing and Vulkan are **off by default**. On supported Intel, AMD and
 NVIDIA displays, enabling Vulkan also enables direct presentation. The GPU
 copies the damaged rectangles from the blended image to the active display
 buffer without a CPU readback. The tests below measure rendering and
@@ -64,8 +64,9 @@ the compositor and participate in Defaults and Revert.
 
 ## Frosted surfaces
 
-**Frosted menus**, **Frosted Deskbar** and **Blur behind translucent
-windows** are independent and off by default. For the last option, place
+**Frosted menus** and **Blur behind translucent windows** are independent
+and off by default. Deskbar itself stays solid, including on systems with
+the former Deskbar effect saved. For translucent window blur, place
 Terminal over text and lower its background opacity. The foreground stays
 sharp and the existing per-pixel alpha determines how much background
 shows through. Normal windows using `B_TRANSPARENT_WINDOW` with a
@@ -245,8 +246,12 @@ The air/OS base was `1e61734c7a`.
   The blend uses one queue submission with barriers between dependent draws.
   On discrete devices, cached window pixels and the working frame live
   in device-local memory. Other devices use coherent mapped buffers directly.
-* The cache tracks backing area, size and draw revision. With host-cached
-  memory, changed or direct windows compare rows against the last upload.
+* The cache tracks backing area, size and draw revision. Each window
+  accumulates invalidations in buffer coordinates, even while another
+  window covers it. Only a matching cached base revision allows the
+  uploader to limit its work to that rectangle. A resize, invalid bounds,
+  a different revision or a direct client requires the full comparison.
+  With host-cached memory the uploader skips unchanged rows.
   Changed rows omit matching 16-pixel blocks at either end. Discrete GPUs
   merge runs to stay within 16 transfers per window. New surfaces and
   uncached staging memory use full copies. In buffered mode, discrete
@@ -255,9 +260,10 @@ The air/OS base was `1e61734c7a`.
   normal per-output flush follows. Application drawing in Painter is unchanged.
 * Outside Overview, updates below 65,536 pixels normally use the CPU.
   Frames that need blur can still run on Vulkan. Excessively fragmented
-  damage and oversized scenes fall back to the CPU. The source and output
-  buffers each have a 128 MiB ceiling, with additional staging copies on
-  discrete GPUs.
+  damage and oversized scenes fall back to the CPU. The source cache
+  grows on demand up to 256 MiB and the output up to 128 MiB. The device
+  descriptor range can lower both limits. Discrete GPUs also use staging
+  copies.
   The CPU can use up to eight threads. A failed submission or fence wait
   disables Vulkan and redraws the same damage on the CPU. The initial
   warmup allows two seconds outside desktop locks. A regular fence timeout
@@ -265,11 +271,11 @@ The air/OS base was `1e61734c7a`.
 
 ## Direct display
 
-Both backends require a single enabled output with retrace support,
-a hardware cursor and a complete linear `B_RGB32` front buffer matching
-the drawing buffer. Software scaling or rotation, extra outputs and active
-screen observers keep using buffered presentation. Hardware render scaling
-uses device pixels.
+Direct display requires retrace support, a hardware cursor and a complete
+linear `B_RGB32` front buffer matching the drawing buffer. Software scaling
+or rotation and active screen observers keep using buffered presentation.
+Hardware render scaling uses device pixels. Intel and NVIDIA require one
+enabled output.
 
 * **Intel i915** uses the Intel Vulkan driver (ANV) and the same blitter
   commands as the KMS accelerant. On an integrated GPU, Vulkan imports
@@ -282,6 +288,14 @@ uses device pixels.
   single render node, an exact device ID match and 64-byte aligned
   source and destination pitches below 32 KiB. Unsupported layouts and
   failed imports fall back to buffered presentation.
+* **AMD** uses the Haiku RADV scanout import with `amdgpu_kms.accelerant`
+  and a single render node. KMS rounds framebuffer allocations up to
+  64×16 pixels and can reuse a larger allocation after a mode change.
+  Validate the actual pitch, storage and visible extent before binding.
+  Direct updates on multiple displays must fit entirely inside one
+  output. Wait for that output's retrace, then recheck the semaphore,
+  generation and pending copies. Spanning updates keep the per-output
+  shadow queues. No host pointer import or driver setting is required.
 * **NVIDIA** uses `nvidia_rm.accelerant` and the private Haiku NVK scanout
   import ABI also used by [Zink and vkbench](../x399-workstation/tests/vk_haiku_scanout.h).
   The framebuffer becomes a Vulkan storage buffer and the private working
@@ -295,7 +309,7 @@ uses device pixels.
    frame and queues a full redraw when ownership returns.
 3. Under exclusive display access, recheck the mapping and outstanding
    flushes. Issue one copy per disjoint dirty rectangle with the Intel
-   blitter or NVIDIA compute shader. Wait for completion before reusing
+   blitter or the compute shader on AMD and NVIDIA. Wait for completion before reusing
    the source. This is a GPU copy into the active scanout surface.
    There is no page flip, so a late copy can still tear.
 4. Mark the corresponding drawing-buffer pixels stale. Capture and a switch
@@ -340,6 +354,43 @@ for background activity to settle and run `power -c -i 1 -n 60` with
 output redirected to a file. Compare the discharge rate, CPU idle time
 and temperature. Repeat with the same scrolling workload and the glass
 options both enabled and disabled.
+
+On the rebooted desktop effects build (`c06424a5fb`), the system log
+confirmed direct Iris Xe presentation. An eight-second sample reported
+1.7% total CPU, including 0.8% for app_server and 0.3% for its compositor
+thread. The scanout object was busy in 34 of 3,350 samples (1%). The X12
+was on AC at 42–43 °C. This sample preceded the change tracking update.
+
+In a paired 1920×1280 offscreen test on Iris Xe, a 1×20 edit took a median
+0.924 ms to compare and stage with a full comparison, and 0.001 ms with
+tracked changes. Mean uploaded bytes fell from 1,280 to 80. These timings
+exclude drawing, acquiring the window damage and presenting the frame.
+A repeat after the source budget change measured 0.870 and 0.001 ms.
+
+### Framework Desktop
+
+The Radeon 8060S (RADV GFX1151) drove three 3840×2160 displays at 60 Hz
+and 175% scale. The virtual mode was 11519×2160. The KMS allocation was
+11520×2160 with a 46,080-byte pitch. With the original desktop running,
+`vulkan_scanout_test` drew a 1400×1050 device-pixel direct window. Each
+run checked 1,421,000 samples over 35 frames, plus 65 isolated pixels and
+65 untouched gaps. The times below exclude retrace and verification.
+
+| Logical origin | Placement | Median render | Median present | Median combined | Combined p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100, 100 | Left | 0.490 ms | 0.319 ms | 0.812 ms | 0.846 ms |
+| 2294, 100 | Center | 0.470 ms | 0.304 ms | 0.772 ms | 0.800 ms |
+| 4488, 100 | Right | 0.486 ms | 0.308 ms | 0.792 ms | 0.821 ms |
+| 1794, 100 | Across left and center | 0.481 ms | 0.307 ms | 0.794 ms | 0.825 ms |
+
+The test writes clipped rectangles into the shared framebuffer. It can
+exercise both sides of a seam even though app_server uses the buffered
+path for spanning updates. RADV matched all 10,087,704 reference pixels.
+Its 1×20 edit also dropped from 1,280 to 80 bytes. Tracked comparison and
+staging ran below the timer resolution in the median sample. After the
+source budget change, all four placements passed again with combined
+medians of 0.818–0.847 ms. The full desktop still needs separate testing
+for per-output timing, switching and capture.
 
 ### X399 workstation
 
@@ -412,9 +463,16 @@ It then sends Deskbar's Hide All and Show All requests to two windows and
 checks that both are hidden, expand together and regain their original size.
 The test temporarily changes workspace and focus.
 
-Run `vulkan_scanout_test` only on an uncomposited NVK or i915 display.
-It needs a visible 800×600 logical direct window at (100, 100) with a mapped drawing
-buffer. The system test for the complete compositor is to boot the prototype
+Use `vulkan_compositor_test --wide` on devices with room for two
+11519×2160 sources and a full-size output. It checks both sides of
+a vertical seam in an offscreen frame. The Framework passed this test
+at its full virtual resolution. This checks cache capacity independently
+of the 32 MiB snapshot limit on workspace slides.
+
+Run `vulkan_scanout_test` only on an uncomposited NVK, RADV or i915 display.
+It needs a visible 800×600 logical direct window with a mapped drawing
+buffer. The optional arguments are logical left and top, defaulting to
+100 and 100. The system test for the complete compositor is to boot the prototype
 with Vulkan selected, move a large window and confirm direct display in
 Appearance. Check screen capture and cursor changes, then retest after a
 mode switch.
@@ -483,7 +541,7 @@ mode switch.
 * QEMU tested Show Desktop, snapping to halves and quarters, pulling
   tiles free and restoring focus. At 150% Shift hid the preview during
   a drag and releasing Shift brought it back. A quick corner drag placed
-  Terminal alongside Deskbar. With all three glass options enabled, menus,
+  Terminal alongside Deskbar. With both glass options enabled, menus,
   Overview and the live switcher returned to the expected desktop.
   Turning off switcher blur kept live previews sharp over a sharp desktop.
   Reopening Appearance preserved this choice and the glass options.

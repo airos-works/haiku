@@ -111,9 +111,9 @@ private:
 
 	static	status_t			_ThreadEntry(void* data);
 			void				_Run();
-			void				_WaitForFrame();
+			void				_WaitForFrame(sem_id retrace);
 			bool				_CompositeDamage(bigtime_t* pollInterval = NULL,
-									bool* drew = NULL);
+									bool* drew = NULL, sem_id* retrace = NULL);
 			void				_PresentPending();
 			void				_Composite(const BRegion& damage, bool useGPU = true);
 
@@ -193,6 +193,7 @@ private:
 			bigtime_t			fLastDirectChange = 0;
 			uint32				fDirectFrames = 0;
 			BRegion				fPendingPresent;
+			sem_id				fPendingRetrace = -1;
 
 			std::vector<Layer*>	fLayers;
 			std::vector<SceneEntry>

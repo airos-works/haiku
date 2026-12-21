@@ -103,6 +103,16 @@ public:
 			image[i] = 0xff000000 | i;
 
 		CHECK(gpu.Begin(width, height, image.size()));
+		bool amd = gpu.fUseAMD;
+		gpu.fUseAMD = true;
+		CHECK(gpu._FitsScanout(width + 1, height, stride * 4, stride * height * 4));
+		CHECK(!gpu._FitsScanout(width - 1, height, stride * 4, stride * height * 4));
+		CHECK(!gpu._FitsScanout(width, height + 1, stride * 4, stride * height * 4));
+		CHECK(!gpu._FitsScanout(stride + 1, height, stride * 4, stride * height * 4));
+		CHECK(!gpu._FitsScanout(width, height, stride * 4, stride * height * 4 - 1));
+		gpu.fUseAMD = false;
+		CHECK(!gpu._FitsScanout(width + 1, height, stride * 4, stride * height * 4));
+		gpu.fUseAMD = amd;
 		CHECK(!gpu.ImportScanout(image.data(), width * 4 - 4, 1));
 		CHECK(!gpu.ImportScanout(image.data(), width * 4 + 1, 1));
 		CHECK(gpu._Resize(gpu.fScanout, stride * height, false));
@@ -341,7 +351,45 @@ check_sparse(GPU& gpu)
 
 
 static void
-measure_damage(GPU& gpu)
+check_changes(GPU& gpu)
+{
+	const uint32_t width = 113, height = 41, pitch = 128;
+	std::vector<uint32_t> pixels(pitch * height, 0xff776655);
+	for (uint32_t pass = 0; pass < 6; pass++) {
+		GPU::Changes changes = {pass, {17, 2, 1, 20}};
+		// A miss, stale base, invalid bounds and direct writes must each
+		// fall back to checking the entire image, including the last row.
+		if (pass == 2)
+			changes.base = 1;
+		if (pass == 3)
+			changes.area.x = UINT32_MAX;
+		if (pass == 4)
+			changes.area = {17, 2, 37, 20};
+		if (pass != 1 && pass != 4)
+			pixels[pitch * (height - 1) + width - 1]++;
+		for (uint32_t y = 2; y < 22; y++)
+			pixels[y * pitch + (pass == 4 ? 49 : 17)]++;
+		CHECK(gpu.Begin(width, height, width * height));
+		GPU::Draw d = {};
+		d.op = GPU::WINDOW;
+		d.width = d.pitch = width;
+		d.height = height;
+		d.alpha = 255;
+		CHECK(gpu.Surface(6555, pass == 5 ? 0 : pass + 1, pixels.data(),
+			width, height, pitch * 4, d.offset, &changes));
+		if (pass == 1 && !gpu.IsDiscrete())
+			CHECK(gpu.Uploaded() == 80);
+		CHECK(gpu.Dispatch(d));
+		CHECK(gpu.Finish());
+		for (uint32_t y = 0; y < height; y++)
+			CHECK(!memcmp(gpu.Pixels() + y * width, pixels.data() + y * pitch, width * 4));
+	}
+	printf("PASS: window changes, stale revisions, direct writes and bounds\n");
+}
+
+
+static void
+measure_damage(GPU& gpu, bool tracked)
 {
 	const uint32_t width = 1920, height = 1280;
 	std::vector<uint32_t> pixels(width * height, 0xffaabbcc);
@@ -355,7 +403,9 @@ measure_damage(GPU& gpu)
 		CHECK(gpu.Begin(width, height, 2 * width * height));
 		uint32_t offset;
 		auto start = Clock::now();
-		CHECK(gpu.Surface(7000, pass + 1, pixels.data(), width, height, width * 4, offset));
+		GPU::Changes changes = {pass, {x, 500, 1, 20}};
+		CHECK(gpu.Surface(tracked ? 7001 : 7000, pass + 1, pixels.data(), width,
+			height, width * 4, offset, tracked ? &changes : nullptr));
 		if (pass > 3) {
 			comparison.push_back(milliseconds(start));
 			uploaded += gpu.Uploaded();
@@ -363,8 +413,9 @@ measure_damage(GPU& gpu)
 		CHECK(gpu.Finish(false));
 	}
 	std::sort(comparison.begin(), comparison.end());
-	printf("1920x1280, 1x20 edit: median host comparison and staging %.3f ms, "
-		"average %llu bytes uploaded\n", comparison[comparison.size() / 2],
+	printf("1920x1280, 1x20 edit (%s): median comparison and staging %.6f ms, "
+		"average %llu bytes uploaded\n", tracked ? "tracked" : "full",
+		comparison[comparison.size() / 2],
 		(unsigned long long)(uploaded / comparison.size()));
 }
 
@@ -593,6 +644,40 @@ check_blur(GPU& gpu)
 }
 
 
+// Exercise the source budget for a three-panel workspace transition.
+// Draw distinct left and right strips so an offset or stride error shows.
+static void
+check_wide(GPU& gpu)
+{
+	const uint32_t width = 11519, height = 2160, seam = 3840;
+	const uint32_t area = width * height;
+	CHECK(gpu.Begin(width, height, 2 * area, true));
+	std::vector<uint32_t> pixels(area);
+	GPU::Draw draw = {};
+	draw.op = GPU::WINDOW;
+	draw.pitch = width;
+	draw.height = height;
+	draw.alpha = 255;
+	for (uint32_t side = 0; side < 2; side++) {
+		for (uint32_t i = 0; i < area; i++)
+			pixels[i] = 0xff000000 | ((i ^ (side << 22)) & 0xffffff);
+		CHECK(gpu.Surface(8000 + side, 1, pixels.data(), width, height, width * 4,
+			draw.offset));
+		draw.x = side ? seam : 0;
+		draw.width = side ? width - seam : seam;
+		draw.offset += draw.x;
+		CHECK(gpu.Dispatch(draw));
+	}
+	CHECK(gpu.Finish());
+	for (uint32_t i = 0; i < area; i++) {
+		uint32_t side = i % width >= seam;
+		CHECK(gpu.Pixels()[i] == (0xff000000 | ((i ^ (side << 22)) & 0xffffff)));
+	}
+	CHECK(!gpu.Begin(width, height, 3 * uint64_t(area)));
+	printf("PASS: two 11519x2160 workspace surfaces and the source limit\n");
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -603,9 +688,14 @@ main(int argc, char** argv)
 		return 77;
 	}
 	printf("Vulkan device: %s\n", gpu.Name());
+	if (argc == 2 && strcmp(argv[1], "--wide") == 0) {
+		check_wide(gpu);
+		return 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "--blur-bench") == 0) {
 		measure_blur(gpu);
-		measure_damage(gpu);
+		measure_damage(gpu, false);
+		measure_damage(gpu, true);
 		return 0;
 	}
 	if (argc == 2 && strcmp(argv[1], "--bench") == 0) {
@@ -621,6 +711,7 @@ main(int argc, char** argv)
 	PresentationTest::Run(gpu);
 	check_partial(gpu);
 	check_sparse(gpu);
+	check_changes(gpu);
 	check_scale(gpu);
 	check_transitions(gpu);
 	check_blur(gpu);

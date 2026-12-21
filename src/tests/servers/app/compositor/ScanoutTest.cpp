@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <Application.h>
@@ -16,12 +17,12 @@
 
 
 // Exercise the real display memory without replacing app_server or writing
-// outside our direct window. Only run on an uncomposited NVK or i915 display.
+// outside our direct window. Only run on an uncomposited NVK, RADV or i915 display.
 class TestWindow : public BDirectWindow {
 public:
-	TestWindow()
+	TestWindow(BRect frame)
 		:
-		BDirectWindow(BRect(100, 100, 899, 699), "Vulkan compositor test",
+		BDirectWindow(frame, "Vulkan compositor test",
 			B_TITLED_WINDOW, B_DIRECT_DEVICE_PIXELS | B_NOT_RESIZABLE
 				| B_NOT_CLOSABLE | B_NOT_ZOOMABLE | B_AVOID_FOCUS)
 	{
@@ -184,8 +185,22 @@ private:
 
 
 int
-main()
+main(int argc, char** argv)
 {
+	BRect frame(100, 100, 899, 699);
+	if (argc == 3) {
+		char* end;
+		long x = strtol(argv[1], &end, 10);
+		if (!*argv[1] || *end || x < 0 || x > 65535)
+			return 2;
+		long y = strtol(argv[2], &end, 10);
+		if (!*argv[2] || *end || y < 0 || y > 65535)
+			return 2;
+		frame.OffsetTo(x, y);
+	} else if (argc != 1) {
+		fprintf(stderr, "Usage: %s [left top]\n", argv[0]);
+		return 2;
+	}
 	BApplication app("application/x-vnd.air-vulkan-compositor-scanout-test");
 	VulkanCompositor gpu;
 	BScreen screen;
@@ -197,17 +212,22 @@ main()
 	printf("Testing %s (%s) at %ux%u\n", gpu.Name(), device.chipset,
 		mode.virtual_width, mode.virtual_height);
 	if (!(gpu.IsDiscrete() && strstr(gpu.Name(), "NVK"))
+		&& !(gpu.SupportsAMDScanout() && !strcmp(device.chipset, "amdgpu"))
 		&& !(gpu.SupportsIntelScanout() && !strcmp(device.chipset, "i915"))) {
 		fprintf(stderr, "No supported direct display backend\n");
 		return 77;
 	}
-	TestWindow* window = new TestWindow;
+	if (!screen.Frame().Contains(frame)) {
+		fprintf(stderr, "Test window must fit on the desktop\n");
+		return 2;
+	}
+	TestWindow* window = new TestWindow(frame);
 	window->Show();
 	snooze(350000);
 	std::vector<double> renders, presents, totals;
 	bool ok = true;
 	for (int i = 0; i < 35; i++) {
-		screen.WaitForRetrace(35000);
+		screen.WaitForOutputRetrace(frame, 35000);
 		double render, present;
 		if (!window->Frame(gpu, mode.virtual_width, mode.virtual_height,
 				i, render, present)) {
