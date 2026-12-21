@@ -3815,6 +3815,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_READ_DEVICE_BITMAP:
 		case AS_READ_BITMAP:
 		{
 			STRACE(("ServerApp %s: AS_READ_BITMAP\n", Signature()));
@@ -3838,8 +3839,11 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				// what was drawn before the request should be in the picture
 				fDesktop->GetDrawingEngine()->WaitForPendingFlush();
 				if (fDesktop->GetDrawingEngine()->LockExclusiveAccess()) {
-					success = fDesktop->GetDrawingEngine()->ReadBitmap(bitmap,
-						drawCursor, bounds) == B_OK;
+					DrawingEngine* engine = fDesktop->GetDrawingEngine();
+					if (code == AS_READ_DEVICE_BITMAP)
+						success = engine->ReadDeviceBitmap(bitmap) == B_OK;
+					else
+						success = engine->ReadBitmap(bitmap, drawCursor, bounds) == B_OK;
 					fDesktop->GetDrawingEngine()->UnlockExclusiveAccess();
 				}
 			}

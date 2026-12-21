@@ -371,6 +371,14 @@ BPrivateScreen::GetBitmap(BBitmap**_bitmap, bool drawCursor, BRect* bounds)
 status_t
 BPrivateScreen::ReadBitmap(BBitmap* bitmap, bool drawCursor, BRect* bounds)
 {
+	return ReadBitmap(bitmap, drawCursor, bounds, false);
+}
+
+
+status_t
+BPrivateScreen::ReadBitmap(BBitmap* bitmap, bool drawCursor, BRect* bounds,
+	bool device)
+{
 	if (bitmap == NULL)
 		return B_BAD_VALUE;
 
@@ -381,7 +389,7 @@ BPrivateScreen::ReadBitmap(BBitmap* bitmap, bool drawCursor, BRect* bounds)
 		rect = Frame();
 
 	BPrivate::AppServerLink link;
-	link.StartMessage(AS_READ_BITMAP);
+	link.StartMessage(device ? AS_READ_DEVICE_BITMAP : AS_READ_BITMAP);
 	link.Attach<int32>(ID());
 	link.Attach<int32>(bitmap->_ServerToken());
 	link.Attach<bool>(drawCursor);

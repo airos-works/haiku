@@ -1782,6 +1782,29 @@ DrawingEngine::WaitForPendingFlush()
 }
 
 
+// Direct windows have private backing stores when composited. Capture the
+// desktop under the same lock as ReadBitmap(), before downsampling. Check
+// the exact size in case the mode changed while the client allocated it.
+status_t
+DrawingEngine::ReadDeviceBitmap(ServerBitmap* bitmap)
+{
+	ASSERT_EXCLUSIVE_LOCKED();
+	RenderingBuffer* buffer = fGraphicsCard->DrawingBuffer();
+	if (buffer == NULL || buffer->Bits() == NULL
+		|| (uint32)bitmap->Width() != buffer->Width()
+		|| (uint32)bitmap->Height() != buffer->Height()
+		|| bitmap->ColorSpace() != B_RGB32)
+		return B_BAD_VALUE;
+
+	BRect bounds(0, 0, buffer->Width() - 1, buffer->Height() - 1);
+	AutoFloatingOverlaysHider _(fGraphicsCard, bounds);
+	fGraphicsCard->RefreshStale(BRegion(bounds));
+	return bitmap->ImportBits(buffer->Bits(), buffer->BitsLength(),
+		buffer->BytesPerRow(), buffer->ColorSpace(), BPoint(0, 0), BPoint(0, 0),
+		buffer->Width(), buffer->Height());
+}
+
+
 status_t
 DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds)
 {

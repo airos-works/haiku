@@ -65,6 +65,8 @@ public:
 									bool offscreenOnly);
 			status_t			ReadBitmap(BBitmap* bitmap, bool drawCursor,
 									BRect* bounds);
+			status_t			ReadBitmap(BBitmap* bitmap, bool drawCursor,
+									BRect* bounds, bool device);
 
 			rgb_color			DesktopColor(uint32 index);
 			void				SetDesktopColor(rgb_color, uint32, bool);
