@@ -369,7 +369,8 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		remaining = screenDamage = bounds;
 	}
 
-	Window* restored = fTransition.Prepare(fDesktop, target, screenDamage);
+	DesktopTransition::RestoreLayers restored;
+	fTransition.Prepare(fDesktop, target, screenDamage, restored);
 	remaining = screenDamage;
 	BPoint offset = fTransition.Offset();
 	if (offset.x != 0 || offset.y != 0) {
@@ -377,7 +378,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		visible.OffsetBy(-offset.x, -offset.y);
 		remaining.IntersectWith(&visible);
 	}
-	_BuildLayers(target, remaining, restored);
+	_BuildLayers(target, remaining);
 	if (!useGPU || fGPU == NULL || !_DrawVulkan(screenDamage, restored)) {
 		if (fGPU != NULL && fGPU->Failed()) {
 			debug_printf("app_server: Vulkan compositor failed, using CPU\n");
@@ -398,7 +399,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 
 
 void
-Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining, Window* skip)
+Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining)
 {
 	// Going from the front to the back, find out which part of which window
 	// can be seen.
@@ -408,7 +409,8 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining, Window* sk
 	for (Window* window = windows.LastWindow();
 			window != NULL && remaining.CountRects() > 0;
 			window = window->PreviousWindow(workspace)) {
-		if (window == skip || window->IsHidden() || !window->IsBufferReady())
+		if (window->IsHidden() || !window->IsBufferReady()
+			|| fTransition.IsRestoring(window))
 			continue;
 
 		// The others in a stack are behind it, with the same outline. They
@@ -679,7 +681,7 @@ Compositor::SwitchWorkspace(int32 destination)
 		return;
 	BRegion bounds((BRect)snapshot->Bounds());
 	BRegion remaining(bounds);
-	_BuildLayers(snapshot, remaining, NULL);
+	_BuildLayers(snapshot, remaining);
 	_DrawBands(bounds);
 	fPendingPresent.MakeEmpty();
 	Composite(bounds);
@@ -1060,7 +1062,8 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 // dispatch coordinates. Draw non-overlapping rectangles together, placing a
 // compute barrier between groups that can read each other's results.
 bool
-Compositor::_DrawVulkan(const BRegion& damage, Window* restored)
+Compositor::_DrawVulkan(const BRegion& damage,
+	const DesktopTransition::RestoreLayers& restored)
 {
 	typedef VulkanCompositor GPU;
 	GPU& gpu = *fGPU;

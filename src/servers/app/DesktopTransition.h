@@ -4,6 +4,8 @@
 #ifndef DESKTOP_TRANSITION_H
 #define DESKTOP_TRANSITION_H
 
+#include <vector>
+
 #include <OS.h>
 #include <Region.h>
 
@@ -14,22 +16,31 @@ class VulkanCompositor;
 class Window;
 
 
-// One short-lived transition per desktop. The compositor lock serializes
-// frames. Only a server token and owned pixels can survive a window unlock.
+// The compositor lock serializes frames. Only tokens, timing and owned
+// pixels survive a window unlock. Live restore layers belong to one frame.
 class DesktopTransition {
 public:
+			struct RestoreLayer {
+				Window*			window;
+				BRect			source;
+				BRect			frame;
+				uint8			alpha;
+			};
+			typedef std::vector<RestoreLayer> RestoreLayers;
+
 								~DesktopTransition();
 			bool				Active() const { return fKind != kNone; }
 			void				Cancel();
 			RenderingBuffer*	StartWorkspace(Desktop* desktop, int32 destination);
 			void				StartWindow(Desktop* desktop, Window* window,
 									bool restoring);
-			Window*				Prepare(Desktop* desktop, RenderingBuffer* target,
-									BRegion& damage);
+			void				Prepare(Desktop* desktop, RenderingBuffer* target,
+									BRegion& damage, RestoreLayers& restored);
+			bool				IsRestoring(Window* window) const;
 			BPoint				Offset() const { return fOffset; }
 			BRect				Frame() const { return fFrame; }
-			uint64				SourcePixels(Window* restored) const;
-			bool				Draw(RenderingBuffer* target, Window* restored,
+			uint64				SourcePixels(const RestoreLayers& restored) const;
+			bool				Draw(RenderingBuffer* target, const RestoreLayers& restored,
 									VulkanCompositor* gpu, uint32& commands) const;
 
 	static	bool				DrawWindow(RenderingBuffer* target, Window* window,
@@ -38,13 +49,20 @@ public:
 
 private:
 			enum Kind { kNone, kWorkspace, kMinimize, kRestore };
+			struct Restore {
+				int32			token;
+				bigtime_t		requested;
+				bigtime_t		start;
+			};
+			bool				_PrepareRestores(Desktop* desktop, bigtime_t now,
+									RestoreLayers& restored);
 			bool				_Allocate(BRect frame);
 			bool				_Slide(RenderingBuffer* target, VulkanCompositor* gpu,
 									uint32& commands) const;
 
 			Kind				fKind = kNone;
 			int32				fWorkspace = -1;
-			int32				fToken = -1;
+			std::vector<Restore> fRestores;
 			BRect				fBounds;
 			bigtime_t			fStart = 0;
 			uint64				fRevision = 0;

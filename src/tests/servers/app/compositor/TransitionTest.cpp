@@ -4,6 +4,7 @@
 
 // Run on an unobscured composited desktop with at least two workspaces.
 // Sample the finished desktop, including the animation between the endpoints.
+#include <math.h>
 #include <stdio.h>
 
 #include <Application.h>
@@ -11,6 +12,7 @@
 #include <Screen.h>
 #include <View.h>
 #include <Window.h>
+#include <WindowInfo.h>
 
 
 static BWindow*
@@ -79,6 +81,49 @@ observe(BScreen& screen, const char* name, int32 full, bool red, bool slide)
 }
 
 
+// Use Deskbar's actual team requests. The two windows are disjoint, so
+// both colors must occupy less than their final area in the same frame.
+static bool
+check_show_all(BScreen& screen, BRect frame, int32 workspace)
+{
+	BRect left = frame;
+	BRect right = frame;
+	left.right = floorf((frame.left + frame.right) / 2) - 10;
+	right.left = left.right + 20;
+	BWindow* red = make_window(left, workspace, {227, 31, 42, 255});
+	BWindow* blue = make_window(right, workspace, {42, 31, 227, 255});
+	snooze(350000);
+	Sample full = sample(screen);
+
+	do_minimize_team(BRect(), be_app->Team(), true);
+	snooze(350000);
+	Sample hidden = sample(screen);
+	do_bring_to_front_team(BRect(), be_app->Team(), true);
+	int32 together = 0;
+	bigtime_t until = system_time() + 350000;
+	do {
+		Sample s = sample(screen);
+		if (s.red > 0 && s.red < full.red * 9 / 10
+			&& s.blue > 0 && s.blue < full.blue * 9 / 10)
+			together++;
+		snooze(5000);
+	} while (system_time() < until);
+
+	Sample end = sample(screen);
+	bool success = full.red > 0 && full.blue > 0 && hidden.red == 0
+		&& hidden.blue == 0 && together > 0 && end.red == full.red
+		&& end.blue == full.blue;
+	printf("%s Show All, %" B_PRId32 " frames moving together, red %" B_PRId32
+		"/%" B_PRId32 ", blue %" B_PRId32 "/%" B_PRId32 "\n",
+		success ? "PASS" : "FAIL", together, end.red, full.red, end.blue, full.blue);
+	if (red->Lock())
+		red->Quit();
+	if (blue->Lock())
+		blue->Quit();
+	return success;
+}
+
+
 int
 main()
 {
@@ -115,5 +160,6 @@ main()
 	if (blue->Lock())
 		blue->Quit();
 	printf("%s transitions including interruption\n", success ? "PASS" : "FAIL");
+	success &= check_show_all(screen, frame, first);
 	return success ? 0 : 1;
 }

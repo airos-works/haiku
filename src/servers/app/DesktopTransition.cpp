@@ -60,6 +60,7 @@ DesktopTransition::Cancel()
 	fFrame = BRect();
 	fOffset = BPoint(0, 0);
 	fRegion.MakeEmpty();
+	fRestores.clear();
 }
 
 
@@ -120,13 +121,22 @@ DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring)
 		|| !can_animate(desktop))
 		return;
 
-	Cancel();
 	RenderingBuffer* target = desktop->HWInterface()->DrawingBuffer();
 	if (!target)
 		return;
+
+	// Deskbar sends Show All to the team, then its window loopers reply
+	// independently. Joining the group must not restart earlier windows.
+	if (restoring && fKind == kRestore && fWorkspace == desktop->CurrentWorkspace()
+		&& fBounds == (BRect)target->Bounds()) {
+		if (!IsRestoring(window))
+			fRestores.push_back({window->ServerWindow()->ServerToken(), system_time(), 0});
+		return;
+	}
+
+	Cancel();
 	fBounds = target->Bounds();
 	fWorkspace = desktop->CurrentWorkspace();
-	fToken = window->ServerWindow()->ServerToken();
 
 	// Deskbar can dock on any edge. Aim at its visible frame, using the
 	// standard top-right corner only if Deskbar isn't running.
@@ -145,6 +155,7 @@ DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring)
 	}
 
 	if (restoring) {
+		fRestores.push_back({window->ServerWindow()->ServerToken(), system_time(), 0});
 		fKind = kRestore;
 		return;
 	}
@@ -166,77 +177,134 @@ DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring)
 }
 
 
-// Return the live window to omit from the ordinary layers during restore.
-Window*
-DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& damage)
+bool
+DesktopTransition::IsRestoring(Window* window) const
+{
+	if (fKind != kRestore || !window)
+		return false;
+	int32 token = window->ServerWindow()->ServerToken();
+	for (const Restore& restore : fRestores) {
+		if (restore.token == token)
+			return true;
+	}
+	return false;
+}
+
+
+static float
+ease(float t)
+{
+	return t * t * (3 - 2 * t);
+}
+
+
+static BRect
+zoom_frame(BRect source, BPoint anchor, float progress, uint8& alpha)
+{
+	auto toward = [progress](float pixel, float anchor) {
+		return roundf(pixel + (anchor - pixel) * progress);
+	};
+	alpha = uint8(255 * std::min(1.0f, (1 - progress) * 3));
+	return BRect(toward(source.left, anchor.x), toward(source.top, anchor.y),
+		toward(source.right, anchor.x), toward(source.bottom, anchor.y));
+}
+
+
+bool
+DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
+	RestoreLayers& restored)
+{
+	if (!IsRestoring(desktop->FocusWindow()))
+		return false;
+
+	// Resolve tokens in stacking order, not in the order requests arrived.
+	// Keep finished members in this pass until the last one lands, so they
+	// never slip behind a sibling that is still growing.
+	bool moving = false;
+	fFrame = BRect();
+	for (Window* w = desktop->CurrentWindows().FirstWindow(); w != NULL;
+			w = w->NextWindow(fWorkspace)) {
+		if (w->IsHidden() || w->TopLayerStackWindow() != w)
+			continue;
+		int32 token = w->ServerWindow()->ServerToken();
+		auto it = std::find_if(fRestores.begin(), fRestores.end(),
+			[token](const Restore& r) { return r.token == token; });
+		if (it == fRestores.end())
+			continue;
+
+		// Hidden windows release their buffers. Start each clock when
+		// its pixels arrive, but don't poll an unresponsive app forever.
+		if (!w->IsBufferReady()) {
+			moving |= now - it->requested < kZoomTime;
+			continue;
+		}
+		BRect source = w->CompositeRegion().Frame()
+			& w->BufferInterface()->Buffer().Frame() & fBounds;
+		if (!source.IsValid())
+			continue;
+		if (!it->start)
+			it->start = now;
+		float t = std::min(1.0f, float(now - it->start) / kZoomTime);
+		moving |= t < 1;
+		uint8 alpha;
+		BRect frame = zoom_frame(source, fAnchor, 1 - ease(t), alpha);
+		fFrame = fFrame.IsValid() ? fFrame | frame : frame;
+		restored.push_back({w, source, frame, alpha});
+	}
+	if (!fFrame.IsValid())
+		fFrame = fBounds;
+	return moving;
+}
+
+
+void
+DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& damage,
+	RestoreLayers& restored)
 {
 	if (!Active())
-		return NULL;
+		return;
+	bigtime_t now = system_time();
 	if (fStart == 0)
-		fStart = system_time();
-	bigtime_t elapsed = system_time() - fStart;
+		fStart = now;
+	bigtime_t elapsed = now - fStart;
 	bigtime_t duration = fKind == kWorkspace ? kSlideTime : kZoomTime;
-	if (elapsed >= duration || fBounds != (BRect)target->Bounds()
-		|| fWorkspace != desktop->CurrentWorkspace() || !can_animate(desktop)) {
+	if (fBounds != (BRect)target->Bounds() || fWorkspace != desktop->CurrentWorkspace()
+		|| !can_animate(desktop) || (fKind != kRestore && elapsed >= duration)) {
 		Cancel();
 		damage.Set((BRect)target->Bounds());
-		return NULL;
-	}
-
-	float t = float(elapsed) / duration;
-	float progress = t * t * (3 - 2 * t);
-	if (fKind == kWorkspace) {
-		fOffset.Set(roundf(fTravel.x * (1 - progress)), roundf(fTravel.y * (1 - progress)));
-		damage.Set(fBounds);
-		return NULL;
-	}
-
-	Window* restored = NULL;
-	if (fKind == kRestore) {
-		restored = desktop->CurrentWindows().LastWindow();
-		while (restored && restored->ServerWindow()->ServerToken() != fToken)
-			restored = restored->PreviousWindow(fWorkspace);
-		if (!restored || restored->IsHidden() || restored->TopLayerStackWindow() != restored
-			|| desktop->FocusWindow() != restored) {
-			Cancel();
-			damage.Set(fBounds);
-			return NULL;
-		}
-		if (!restored->IsBufferReady()) {
-			fFrame = fBounds;
-			return NULL;
-		}
-		fSource = restored->CompositeRegion().Frame()
-			& restored->BufferInterface()->Buffer().Frame() & fBounds;
-		if (!fSource.IsValid()) {
-			Cancel();
-			damage.Set(fBounds);
-			return NULL;
-		}
-		progress = 1 - progress;
+		return;
 	}
 
 	if (fFrame.IsValid())
 		damage.Include(fFrame);
-	auto toward = [progress](float pixel, float anchor) {
-		return roundf(pixel + (anchor - pixel) * progress);
-	};
-	fFrame.Set(toward(fSource.left, fAnchor.x), toward(fSource.top, fAnchor.y),
-		toward(fSource.right, fAnchor.x), toward(fSource.bottom, fAnchor.y));
-	fAlpha = uint8(255 * std::min(1.0f, (1 - progress) * 3));
+	if (fKind == kRestore) {
+		if (!_PrepareRestores(desktop, now, restored)) {
+			restored.clear();
+			Cancel();
+			damage.Set(fBounds);
+			return;
+		}
+	} else {
+		float progress = ease(float(elapsed) / duration);
+		if (fKind == kWorkspace) {
+			fOffset.Set(roundf(fTravel.x * (1 - progress)),
+				roundf(fTravel.y * (1 - progress)));
+		} else
+			fFrame = zoom_frame(fSource, fAnchor, progress, fAlpha);
+	}
 	damage.Include(fFrame);
-	return restored;
 }
 
 
 uint64
-DesktopTransition::SourcePixels(Window* restored) const
+DesktopTransition::SourcePixels(const RestoreLayers& restored) const
 {
-	if (restored) {
-		BRect frame = restored->BufferInterface()->Buffer().Frame();
-		return uint64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1);
+	uint64 pixels = fSnapshot ? uint64(fSnapshot->Width()) * fSnapshot->Height() : 0;
+	for (const RestoreLayer& layer : restored) {
+		BRect frame = layer.window->BufferInterface()->Buffer().Frame();
+		pixels += uint64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1);
 	}
-	return fSnapshot ? uint64(fSnapshot->Width()) * fSnapshot->Height() : 0;
+	return pixels;
 }
 
 
@@ -379,13 +447,16 @@ DesktopTransition::DrawWindow(RenderingBuffer* target, Window* window, BRect sou
 
 
 bool
-DesktopTransition::Draw(RenderingBuffer* target, Window* restored, GPU* gpu,
-	uint32& commands) const
+DesktopTransition::Draw(RenderingBuffer* target, const RestoreLayers& restored,
+	GPU* gpu, uint32& commands) const
 {
 	if (fKind == kWorkspace)
 		return _Slide(target, gpu, commands);
-	if (restored)
-		return DrawWindow(target, restored, fSource, fFrame, fAlpha, gpu, commands);
+	for (const RestoreLayer& layer : restored) {
+		if (!DrawWindow(target, layer.window, layer.source, layer.frame, layer.alpha,
+				gpu, commands))
+			return false;
+	}
 	if (fKind == kMinimize) {
 		return draw_scaled(target, fSnapshot->Bits(), fSnapshot->BytesPerRow(), fSource,
 			kSnapshotKey, fRevision, fRegion, fSource, fFrame, fAlpha, gpu, commands);

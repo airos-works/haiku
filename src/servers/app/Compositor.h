@@ -94,9 +94,9 @@ private:
 
 	static	status_t			_HelperEntry(void* data);
 			void				_Help();
-			void				_BuildLayers(RenderingBuffer* target, BRegion& remaining,
-									Window* skip);
-			bool				_DrawVulkan(const BRegion& damage, Window* restored);
+			void				_BuildLayers(RenderingBuffer* target, BRegion& remaining);
+			bool				_DrawVulkan(const BRegion& damage,
+									const DesktopTransition::RestoreLayers& restored);
 			bool				_FinishVulkan(const BRegion& damage, uint32 commands);
 			void				_DrawBands(const BRegion& damage);
 			void				_DrawNextBands(

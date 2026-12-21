@@ -82,9 +82,14 @@ strip is combined with an in-place move of the incoming scene. Minimizing
 copies only the on-screen window crop. Restore uses the live window buffer
 as soon as it is ready. Both use the scaling path shared with Overview.
 
-There is one active transition at a time. A newer one replaces it. Snapshot
-allocations are capped at 32 MiB. If allocation fails the switch or minimize
-still takes effect. Switching while carrying a window skips the slide.
+Overlapping restores on the same workspace share one transition. Deskbar's
+Show All can bring back several windows in any order. Each starts expanding
+when its buffer is ready. The compositor draws them in stacking order until
+the last window finishes. Changing focus within the group keeps it moving.
+A switch or minimize replaces the active transition.
+
+Snapshot allocations are capped at 32 MiB. If allocation fails the switch
+or minimize still takes effect. Switching while carrying a window skips the slide.
 Menus, modal windows, screen locks and exclusive screen clients take priority.
 Transitions stop requesting frames and release temporary pixels at completion.
 
@@ -266,7 +271,9 @@ Run `compositor_transition_test` on an unobscured composited desktop with
 two or more workspaces of the same resolution and scale. It creates test
 windows on two workspaces, samples the screen while minimizing, restoring
 and switching, then interrupts a switch and checks the original workspace.
-It temporarily changes workspace and focus.
+It then sends Deskbar's Hide All and Show All requests to two windows and
+checks that both are hidden, expand together and regain their original size.
+The test temporarily changes workspace and focus.
 
 Run `vulkan_scanout_test` only on an uncomposited NVK or i915 display.
 It needs a visible 800×600 logical direct window at (100, 100) with a mapped drawing
@@ -302,6 +309,8 @@ mode switch.
   showed a split frame during the transition. Check pacing on direct
   Intel presentation and repeat with a busy direct window.
 * QEMU at 100% and 150% passed the transition and direct clip tests.
+  Both scales showed the two test windows expanding together on Show All.
+  The Deskbar menu also restored two Terminal windows together at 100%.
   Intermediate screenshots sometimes showed a split frame on the emulated
   display. The final frames matched the expected workspace and window
   contents. Iris Xe and llvmpipe passed the offscreen test for translated
