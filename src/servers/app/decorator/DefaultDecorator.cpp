@@ -392,8 +392,12 @@ DefaultDecorator::_DrawFrame(BRect rect)
 					// gets beyond that at a fractional scale
 					const int overdraw = (int)ceilf(fBorderWidth / 5.0f);
 					for (int i = 0; i <= overdraw; i++) {
+						// Cover the whole top ring inside the shared outline.
+						// Otherwise a dark pixel can remain below the bevel.
+						float left = fTitleBarRect.left;
+						left += (i == 0 && left == border.left) ? 1 : 2;
 						lines.Add(
-							BPoint(fTitleBarRect.left + 2, fTitleBarRect.bottom + i),
+							BPoint(left, fTitleBarRect.bottom + i),
 							BPoint(fTitleBarRect.right - 2, fTitleBarRect.bottom + i),
 							colors[2]);
 					}
@@ -471,8 +475,12 @@ DefaultDecorator::_DrawFrame(BRect rect)
 					// gets beyond that at a fractional scale
 					const int overdraw = (int)ceilf(fBorderWidth / 5.0f);
 					for (int i = 0; i <= overdraw; i++) {
+						// Cover the whole top ring inside the shared outline.
+						// Otherwise a dark pixel can remain below the bevel.
+						float left = fTitleBarRect.left;
+						left += (i == 0 && left == border.left) ? 1 : 2;
 						lines.Add(
-							BPoint(fTitleBarRect.left + 2, fTitleBarRect.bottom + i),
+							BPoint(left, fTitleBarRect.bottom + i),
 							BPoint(fTitleBarRect.right - 2, fTitleBarRect.bottom + i),
 							colors[2]);
 					}
@@ -684,8 +692,16 @@ DefaultDecorator::_DrawTab(Decorator::Tab* tab, BRect invalid)
 	_GetComponentColors(COMPONENT_TAB, colors, tab);
 
 	// outer frame
-	fDrawingEngine->StrokeLine(tabRect.LeftTop(), tabRect.LeftBottom(),
-		colors[COLOR_TAB_FRAME_LIGHT]);
+	// A tab flush with the frame continues its outer ring. At a fractional
+	// scale a normal one-pixel stroke can be a device pixel narrower or
+	// wider than the ring. Paint the bevel underneath, then use exactly
+	// the frame's ring distribution for the shared edge.
+	bool flushLeft = tab->look != kLeftTitledWindowLook
+		&& tabRect.left == fBorderRect.left && fBorderWidth > 0;
+	if (!flushLeft) {
+		fDrawingEngine->StrokeLine(tabRect.LeftTop(), tabRect.LeftBottom(),
+			colors[COLOR_TAB_FRAME_LIGHT]);
+	}
 	fDrawingEngine->StrokeLine(tabRect.LeftTop(), tabRect.RightTop(),
 		colors[COLOR_TAB_FRAME_LIGHT]);
 	if (tab->look != kLeftTitledWindowLook) {
@@ -719,6 +735,15 @@ DefaultDecorator::_DrawTab(Decorator::Tab* tab, BRect invalid)
 			BPoint(tabRect.left + 2, tabRect.bottom - 1),
 			BPoint(tabRect.right, tabRect.bottom - 1),
 			colors[COLOR_TAB_SHADOW]);
+	}
+
+	if (flushLeft) {
+		fDrawingEngine->StrokeLine(BPoint(tabRect.left, tabRect.top + 1),
+			BPoint(tabRect.left, tabBotton), colors[COLOR_TAB_BEVEL]);
+		BorderLines lines(fDrawingEngine, fBorderRect, fBorderWidth);
+		lines.Add(tabRect.LeftTop(), tabRect.LeftBottom(),
+			colors[COLOR_TAB_FRAME_LIGHT]);
+		lines.Draw();
 	}
 
 	// fill
