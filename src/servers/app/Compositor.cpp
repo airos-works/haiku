@@ -145,7 +145,7 @@ void
 Compositor::Flush()
 {
 	if (fDesktop->LockSingleWindow()) {
-		_CompositeDamage(true);
+		_CompositeDamage();
 		fDesktop->UnlockSingleWindow();
 	}
 }
@@ -200,16 +200,17 @@ Compositor::_Run()
 	if (!HasGPU())
 		debug_printf("app_server: CPU compositor\n");
 
+	bigtime_t pollInterval = B_INFINITE_TIMEOUT;
 	while (!fQuit) {
-		status_t status = acquire_sem(fWakeSem);
+		status_t status = acquire_sem_etc(fWakeSem, 1, B_RELATIVE_TIMEOUT, pollInterval);
 		if (status == B_INTERRUPTED)
 			continue;
-		if (status != B_OK)
+		if (status != B_OK && status != B_TIMED_OUT && status != B_WOULD_BLOCK)
 			break;
 
 		bool pending = false;
 		if (fDesktop->LockSingleWindow()) {
-			pending = _CompositeDamage();
+			pending = _CompositeDamage(&pollInterval);
 			fDesktop->UnlockSingleWindow();
 		}
 		// CPU frames are already queued for the display flush. A direct
@@ -241,7 +242,7 @@ Compositor::_WaitForFrame()
 
 
 bool
-Compositor::_CompositeDamage(bool synchronous)
+Compositor::_CompositeDamage(bigtime_t* pollInterval)
 {
 	// A synchronous capture must also wait for damage already being drawn.
 	BAutolock locker(fLock);
@@ -253,33 +254,55 @@ Compositor::_CompositeDamage(bool synchronous)
 		fWakePending = false;
 	}
 
-	// A window with direct access draws to its buffer on its own, and doesn't
-	// say when: while it may, its contents are put on the screen every frame.
+	// An application can update a direct buffer without notifying us. Poll
+	// while it is visible, but do not turn polling into permanent damage.
+	// If another draw is due, include all direct surfaces: it may update
+	// their cached pixels, which must match what we actually presented.
+	_PresentPending();
+	bool check = fCheckDirect && fGPU != NULL && damage.CountRects() == 0;
+	bool changed = !check;
 	BRegion direct;
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
 	for (Window* window = windows.FirstWindow(); window != NULL;
 			window = window->NextWindow(workspace)) {
-		if (!window->IsHidden()
-			&& window->ServerWindow()->IsDirectlyAccessing()) {
-			BRegion content;
-			window->GetContentRegion(&content);
-			BRegion pixels = compositor_pixels(content,
-				fDesktop->HWInterface()->RenderScaleFactor());
-			direct.Include(&pixels);
+		if (window->IsHidden() || !window->ServerWindow()->IsDirectlyAccessing()
+			|| !window->IsBufferReady() || window->TopLayerStackWindow() != window)
+			continue;
+		BRegion pixels = compositor_pixels(window->VisibleContentRegion(),
+			fDesktop->HWInterface()->RenderScaleFactor());
+		pixels.IntersectWith(&window->CompositeRegion());
+		if (!pixels.CountRects())
+			continue;
+		direct.Include(&pixels);
+		if (!changed) {
+			const WindowBuffer& buffer = window->BufferInterface()->Buffer();
+			BRect frame = buffer.Frame();
+			changed = !buffer.HasScreenLayout() || !frame.IsValid()
+				|| !fGPU->MatchesDirectSurface(buffer.Area(),
+					buffer.PixelAt(frame.left, frame.top), frame.IntegerWidth() + 1,
+					frame.IntegerHeight() + 1, buffer.BytesPerRow());
 		}
 	}
-	damage.Include(&direct);
 
-	// A synchronous capture may overtake the worker at retrace. Retire
-	// the pending image before using its GPU storage for another frame.
-	_PresentPending();
-	_Composite(damage);
-	if (synchronous)
+	bool polling = direct.CountRects() != 0;
+	if (polling && changed) {
+		damage.Include(&direct);
+		fLastDirectChange = system_time();
+	}
+	if (pollInterval != NULL) {
+		// Active clients run at retrace. After a quiet quarter second,
+		// sample less often. Real damage always wakes the semaphore.
+		*pollInterval = !polling ? B_INFINITE_TIMEOUT
+			: (system_time() - fLastDirectChange > 250000 ? 33333 : 0);
+	}
+	if (damage.CountRects()) {
+		fCheckDirect = false;
+		_Composite(damage);
+	}
+	if (pollInterval == NULL)
 		_PresentPending();
 
-	// and again in the next one
-	Composite(direct);
 	return fPendingPresent.CountRects() != 0;
 }
 
@@ -459,8 +482,10 @@ Compositor::_PresentPending()
 	// The mode, cursor, or output ownership changed, or the device failed.
 	// Rebuild the affected area from the windows, never from a stale mirror.
 	fLastDirect = presented;
-	if (!presented)
+	if (!presented) {
+		fCheckDirect = false;
 		_Composite(damage, false);
+	}
 }
 
 
@@ -1081,6 +1106,7 @@ Compositor::_DrawVulkan(const BRegion& damage)
 	}
 	if (!gpu.Finish(!direct))
 		return false;
+	fCheckDirect = true;
 	if (direct) {
 		fPendingPresent = damage;
 		return true;

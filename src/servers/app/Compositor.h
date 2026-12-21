@@ -79,7 +79,7 @@ private:
 	static	status_t			_ThreadEntry(void* data);
 			void				_Run();
 			void				_WaitForFrame();
-			bool				_CompositeDamage(bool synchronous = false);
+			bool				_CompositeDamage(bigtime_t* pollInterval = NULL);
 			void				_PresentPending();
 			void				_Composite(const BRegion& damage, bool useGPU = true);
 
@@ -125,6 +125,8 @@ private:
 			uint32				fGPUFrames;
 			bool				fTryScanout = false;
 			bool				fLastDirect = false;
+			bool				fCheckDirect = false;
+			bigtime_t			fLastDirectChange = 0;
 			uint32				fDirectFrames = 0;
 			BRegion				fPendingPresent;
 

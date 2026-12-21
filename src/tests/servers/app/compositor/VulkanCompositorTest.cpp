@@ -263,7 +263,21 @@ check_partial(GPU& gpu)
 			continue;
 		CHECK(gpu.Finish());
 		CHECK(memcmp(gpu.Pixels() + 16, row, sizeof(row)) == 0);
+		CHECK(gpu.MatchesDirectSurface(1, row, 3, 1, 12) == (i == 3));
 	}
+	CHECK(!gpu.MatchesDirectSurface(2, row, 3, 1, 12));
+	CHECK(!gpu.MatchesDirectSurface(1, row, 3, 1, 8));
+	row[2]++;
+	CHECK(!gpu.MatchesDirectSurface(1, row, 3, 1, 12));
+	uint32_t padded[] = {1, 2, 0, 3, 4, 0};
+	CHECK(gpu.Begin(5, 7, 4));
+	CHECK(gpu.Surface(2, 0, padded, 2, 2, 12, draw.offset));
+	CHECK(gpu.Finish());
+	padded[2]++;
+	CHECK(gpu.MatchesDirectSurface(2, padded, 2, 2, 12));
+	padded[4]++;
+	CHECK(!gpu.MatchesDirectSurface(2, padded, 2, 2, 12));
+	printf("PASS: direct window changes and row padding\n");
 }
 
 

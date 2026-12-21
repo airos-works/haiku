@@ -51,13 +51,22 @@ The air/OS base was `1e61734c7a`.
 * Each visible window draws into its own backing store. Moving a window
   usually reuses those pixels. The server clips changes against opaque
   coverage, then draws remaining layers back to front. It releases hidden
-  buffers. Direct windows use a private screen-layout area and need a
-  refresh every frame. A sheet keeps its full backing store while sliding.
+  buffers. Direct windows use a private screen-layout area. An idle Vulkan
+  compositor compares their pixels against its last upload before drawing.
+  After 250 ms without changes it waits up to 33 ms between checks in
+  addition to retrace. Ordinary damage wakes the worker immediately. A sheet keeps its full backing store while sliding.
 * The air/OS adaptation converts logical damage and window bounds to drawing
   pixels. Buffered frames use the existing output flush, cursor, scaling
   and capture paths. `B_TRANSPARENT_WINDOW` uses straight alpha. Terminal can produce
   it in software or through its separate GL renderer. Translucent panes with
   inline images use software rendering.
+* On scaled displays, `BScreen::ReadDeviceBitmap()` reads the finished
+  desktop into an exact-size `B_RGB32` bitmap without the cursor. The server
+  finishes pending frames and refreshes stale pixels before copying. This
+  lets airShot capture a composited desktop without opening a direct window.
+  A size mismatch during a mode change fails the request.
+* At fractional scales a flush-left title tab uses the same outer stroke
+  width as the frame, including where the tab covers the top border.
 * The Vulkan backend loads the system loader dynamically. Its compute shader
   implements fills, opaque copies, uniform opacity, per-pixel alpha,
   corner coverage, shadows and glow. It uses integer BGRA channel arithmetic.
@@ -132,6 +141,14 @@ These timings exclude retrace and the verification reads. They do not
 measure whole-desktop latency. The reference test also passed with
 `I915_KMS_NO_BLITTER=1` to exercise buffered Vulkan.
 
+On the first deployed Intel build (`607d645261`), the desktop logged
+direct Vulkan frames on the X12. With Summit and AirTop open, an eight-second
+sample showed 7.7% total CPU and 13.8% of i915 scanout buffer samples busy.
+With Summit closed and AirTop still graphing, the corresponding figures
+were 2.9% and 2.3%. These are different workloads. GEM busy on the display
+buffer covers pending display copies, not total GPU use. Repeat with a
+static direct window on the revised build to measure the idle change.
+
 ### X399 workstation
 
 The X399 workstation ran NVK GP104-A on a GeForce GTX 1070, with a single
@@ -196,7 +213,11 @@ mode switch.
   pitch, guard pixels, repeated presentation and stale mapping identities.
 * QEMU x86_64 exercised the original desktop and CPU fallback with Vulkan
   requested. The test covered drag and release, repeated offscreen moves,
-  shadows, Terminal's 75% background, Defaults and Revert.
+  shadows, Terminal's 75% background, Defaults and Revert. At 100% and
+  150%, airShot captured 1280×800 device pixels with and without the
+  pointer. Region selection opened the expected crop in the editor.
+  At 150% the tab and frame both had a two-pixel outer edge at each
+  horizontal rounding position.
 * Before integration, run the complete desktop on hardware with the Vulkan
   driver, including Terminal GL, fractional scaling, multiple outputs,
   direct windows, screen capture, memory pressure and device loss. Check

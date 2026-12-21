@@ -403,6 +403,32 @@ VulkanCompositor::_Bind(const Buffer& source, const Buffer& destination)
 }
 
 
+// Direct windows write asynchronously, without a revision number. Compare
+// their visible allocation with the last upload before submitting a frame.
+// Ignore stride padding and never inspect an abandoned or in-flight upload.
+bool
+VulkanCompositor::MatchesDirectSurface(uint64_t key, const void* pixels,
+	uint32_t width, uint32_t height, uint32_t bytesPerRow) const
+{
+	if (fPending || fFailed || fUncommitted || !fUsed || !pixels
+		|| !width || width > bytesPerRow / 4 || !height)
+		return false;
+	for (const Entry& entry : fCache) {
+		if (entry.key != key || entry.width != width || entry.height != height
+			|| entry.revision != 0)
+			continue;
+		const uint32_t* previous = fSource.data + entry.offset;
+		for (uint32_t y = 0; y < height; y++) {
+			if (memcmp(previous + y * width,
+					(const uint8_t*)pixels + size_t(y) * bytesPerRow, width * 4))
+				return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+
 bool
 VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 	uint32_t width, uint32_t height, uint32_t bytesPerRow, uint32_t& offset)
