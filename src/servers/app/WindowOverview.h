@@ -69,6 +69,8 @@ private:
 			int32				fHoverSpace = -1;
 			int32				fColumns = 1;
 			BPoint				fDown;
+			BPoint				fDragPoint;
+			BRect				fDragFrame;
 			bool				fDragging = false;
 			bool				fDirty = true;
 			float				fScale = 1;

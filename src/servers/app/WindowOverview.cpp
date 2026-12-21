@@ -86,6 +86,7 @@ WindowOverview::Close()
 	fSpaces.clear();
 	fPressed = fPressedSpace = fHoverSpace = -1;
 	fDragging = false;
+	fDragFrame = BRect();
 	fClosing = false;
 	fProgress = 0;
 	fDirty = true;
@@ -117,6 +118,8 @@ WindowOverview::_Activate(Desktop* desktop, int32 token)
 		}
 		desktop->ActivateWindow(window);
 	}
+	fDragging = false;
+	fDragFrame = BRect();
 	if (!fItems.empty() && fProgress > 0) {
 		fClosing = true;
 		fReturnFrom = fProgress;
@@ -283,6 +286,8 @@ WindowOverview::Mouse(Desktop* desktop, BMessage* message, BPoint where)
 
 	bool drag = fPressed >= 0 && (fDragging
 		|| fabsf(where.x - fDown.x) + fabsf(where.y - fDown.y) > 8 * fScale);
+	bool moved = drag && where != fDragPoint;
+	fDragPoint = where;
 	if (drag != fDragging || space != fHoverSpace
 		|| (!drag && token >= 0 && token != fSelection)) {
 		if (!drag && token >= 0)
@@ -290,7 +295,27 @@ WindowOverview::Mouse(Desktop* desktop, BMessage* message, BPoint where)
 		fDragging = drag;
 		fHoverSpace = space;
 		_Redraw(desktop);
+	} else if (moved && fDragFrame.IsValid()) {
+		// Wake the compositor without rebuilding the cached grid.
+		desktop->GetCompositor()->Composite(BRegion(fDragFrame));
 	}
+}
+
+
+static BRect
+drag_frame(BRect source, BPoint point, float scale, int32 width, int32 height)
+{
+	// Stay below the pointer, leaving the drop target visible. The CPU
+	// scaler writes directly to the destination, so keep every edge inside.
+	int32 w = source.IntegerWidth() + 1;
+	int32 h = source.IntegerHeight() + 1;
+	float zoom = std::min(1.0f, std::min(std::min(180 * scale, width / 4.0f) / w,
+		std::min(120 * scale, height / 4.0f) / h));
+	w = std::max(1, int32(w * zoom));
+	h = std::max(1, int32(h * zoom));
+	int32 x = std::max(0, std::min(width - w, int32(point.x) - w / 2));
+	int32 y = std::max(0, std::min(height - h, int32(point.y + 16 * scale)));
+	return BRect(x, y, x + w - 1, y + h - 1);
 }
 
 
@@ -337,6 +362,7 @@ WindowOverview::Prepare(Desktop* desktop, RenderingBuffer* target,
 	}
 
 	bool selected = false;
+	BRect dragSource;
 	for (Window* w = desktop->CurrentWindows().LastWindow(); w != NULL;
 			w = w->PreviousWindow(fWorkspace)) {
 		if (!eligible(w) || !w->IsBufferReady()
@@ -349,6 +375,8 @@ WindowOverview::Prepare(Desktop* desktop, RenderingBuffer* target,
 
 		int32 token = w->ServerWindow()->ServerToken();
 		selected |= token == fSelection;
+		if (fDragging && token == fPressed)
+			dragSource = source;
 		size_t index = windows.size();
 		windows.push_back(w);
 		if (index == fItems.size())
@@ -371,6 +399,12 @@ WindowOverview::Prepare(Desktop* desktop, RenderingBuffer* target,
 		fDirty = true;
 	}
 
+	if (fDragging && !dragSource.IsValid()) {
+		// The window disappeared during the drag.
+		fDragging = false;
+		fPressed = -1;
+		fDirty = true;
+	}
 	if (fDirty || (int32)fSpaces.size() != DesktopSettings(desktop).WorkspacesCount()) {
 		if (!_Layout(desktop))
 			return false;
@@ -388,6 +422,29 @@ WindowOverview::Prepare(Desktop* desktop, RenderingBuffer* target,
 		if (item.changed && !force)
 			damage.Include(item.preview);
 	}
+	BRect dragFrame;
+	if (fDragging) {
+		// Keep the workspace numbers visible even at the very top edge.
+		BPoint point = fDragPoint;
+		if (!fSpaces.empty())
+			point.y = std::max(point.y, fSpaces.back().bottom);
+		dragFrame = drag_frame(dragSource, point, scale, fWidth, fHeight);
+	}
+
+	// Restore the previews under the old and new positions. The thumbnail
+	// is translucent, so repaint its background before blending it again.
+	if (fDragging && !force && (dragFrame != fDragFrame || damage.CountRects() > 0)) {
+		if (fDragFrame.IsValid())
+			damage.Include(fDragFrame);
+		damage.Include(dragFrame);
+		for (Item& item : fItems) {
+			if (damage.Intersects(item.preview)) {
+				item.changed = true;
+				damage.Include(item.preview);
+			}
+		}
+	}
+	fDragFrame = dragFrame;
 	fProgress = windows.empty() ? 1.0f : 1 - remaining;
 	return true;
 }
@@ -578,8 +635,14 @@ WindowOverview::_Layout(Desktop* desktop)
 			selected ? accent : card);
 	}
 
-	const char* hint = fDragging ? "Release over a workspace to move the window"
-		: "Number to switch     •     Shift+number to move     •     Enter to activate     •     Esc to cancel";
+	BString hint("Number to switch     •     Shift+number to move     •     Enter to activate"
+		"     •     Esc to cancel");
+	if (fDragging) {
+		if (fHoverSpace >= 0 && fHoverSpace != fWorkspace)
+			hint.SetTo("Release to move to workspace ") << fHoverSpace + 1;
+		else
+			hint = "Drag to another workspace     •     Release here to cancel";
+	}
 	label(hint, box(unit, fHeight - 3 * unit, fWidth - 2 * unit, 3 * unit),
 		fDragging ? accent : muted, background);
 	return true;
@@ -653,8 +716,11 @@ WindowOverview::Draw(RenderingBuffer* target, const std::vector<Window*>& window
 		}
 	}
 
+	int32 dragged = -1;
 	for (int32 i = int32(windows.size()) - 1; i >= 0; i--) {
 		const Item& item = fItems[i];
+		if (fDragging && item.token == fPressed)
+			dragged = i;
 		if (!item.changed)
 			continue;
 		const BRect& src = item.source;
@@ -667,8 +733,13 @@ WindowOverview::Draw(RenderingBuffer* target, const std::vector<Window*>& window
 		};
 		BRect to(mix(start.left, dst.left), mix(start.top, dst.top),
 			mix(start.right, dst.right), mix(start.bottom, dst.bottom));
-		if (!DesktopTransition::DrawWindow(target, windows[i], src, to, 255, gpu, commands))
+		uint8 opacity = dragged == i ? 128 : 255;
+		if (!DesktopTransition::DrawWindow(target, windows[i], src, to, opacity, gpu, commands))
 			return false;
+	}
+	if (dragged >= 0) {
+		return DesktopTransition::DrawWindow(target, windows[dragged], fItems[dragged].source,
+			fDragFrame, 232, gpu, commands);
 	}
 	return true;
 }

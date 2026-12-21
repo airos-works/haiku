@@ -384,16 +384,32 @@ check_transitions(GPU& gpu)
 	zoom.alpha = 128;
 	CHECK(gpu.Surface(72, 1, pixels, 6, 4, 24, zoom.offset));
 	CHECK(gpu.Dispatch(zoom));
+	gpu.Barrier();
+
+	// Overview draws the same surface again over the dimmed source.
+	// Its smaller copy overlaps the original and reaches the output edge.
+	GPU::Draw thumbnail = zoom;
+	thumbnail.x = 6;
+	thumbnail.y = 3;
+	thumbnail.width = 3;
+	thumbnail.height = 2;
+	thumbnail.alpha = 232;
+	uint64_t uploaded = gpu.Uploaded();
+	CHECK(gpu.Surface(72, 1, pixels, 6, 4, 24, thumbnail.offset));
+	CHECK(thumbnail.offset == zoom.offset && gpu.Uploaded() == uploaded);
+	CHECK(gpu.Dispatch(thumbnail));
 	CHECK(gpu.Finish());
 	for (int y = 0; y < 5; y++) {
 		for (int x = 0; x < 9; x++) {
 			uint32_t expected = x < 5 ? outgoing[y * 9 + 4 + x] : incoming;
 			if (x >= 3 && x < 7 && y >= 1 && y < 4)
 				expected = blend(window, expected, 128);
+			if (x >= 6 && y >= 3)
+				expected = blend(window, expected, 232);
 			CHECK(gpu.Pixels()[y * 9 + x] == expected);
 		}
 	}
-	printf("PASS: translated workspace strips and translucent scaling\n");
+	printf("PASS: translated workspace strips, translucent scaling and drag preview\n");
 }
 
 
@@ -452,7 +468,7 @@ main(int argc, char** argv)
 		CHECK(gpu.Uploaded() == (frame == 0 ? width * height * 4 : frame == 8 ? changed : 0));
 		uploaded += gpu.Uploaded();
 		op.op = GPU::WINDOW;
-		op.alpha = frame % 2 ? 255 : 192;
+		op.alpha = frame % 2 ? 255 : (frame % 4 ? 217 : 192);
 		op.pitch = width;
 		op.x = frame;
 		CHECK(frame == 0 || !gpu.Dispatch(op));

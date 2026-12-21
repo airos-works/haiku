@@ -26,7 +26,7 @@ against the matching headers before using them.
    the last GPU frame used the drawing buffer. The status is sampled when
    opening Appearance. Debug output logs the first direct Vulkan frame and
    every 600th one after it.
-3. Drag a window over text. The whole window should become about 75% opaque
+3. Drag a window over text. The whole window should become about 85% opaque
    only while moving. Toggle shadows and rounded corners while running.
    Dark backgrounds use a glow. Corner support depends on the decorator.
 4. In **Terminal settings**, choose **Background opacity** from 50% to 100%.
@@ -56,7 +56,10 @@ The strip across the top shows each workspace's color and window positions.
 Click a workspace or press its number to switch to it (1–9, 0 for 10).
 Drag a preview onto a workspace or press **Shift+number** to move the
 selected window there and stay in Overview. Both methods preserve the
-window's membership in other workspaces.
+window's membership in other workspaces. While dragging, the original
+preview dims and a smaller copy follows the pointer. The hint names the
+destination workspace. Release outside the workspace strip to cancel.
+
 Minimized windows, floating palettes and Deskbar are excluded. Menus, modal
 dialogs, screen locks and exclusive screen clients take priority.
 
@@ -72,7 +75,10 @@ without the underlying desktop. At rest, ordinary window updates
 redraw the affected previews. Direct clients are sampled during the
 transition and on interaction, with no periodic polling for Overview.
 The compositor keeps only server tokens between frames and resolves the
-windows again under the desktop lock.
+windows again under the desktop lock. Moving the drag preview reuses the
+grid backdrop until the drop target changes. The compositor repaints the
+previous and current preview positions and the cards underneath. Vulkan
+uses the same source surface for the card and the smaller copy.
 
 ## Workspace and window transitions
 
@@ -312,6 +318,11 @@ mode switch.
   keyboard activation, Escape, focused-app filtering, workspace switching
   and moving a window by dragging its preview. A running Terminal updated
   its preview while the other preview stayed unchanged.
+* In QEMU at both scales the median measured window opacity during
+  a drag was 84.8%. Dragging across another card and back to the same
+  point reproduced the same frame. Canceling restored the original grid
+  pixel for pixel. The overlapping thumbnail test passed on llvmpipe and
+  Iris Xe, including reuse of the window surface without another upload.
 * The physical X12 delivered Left Option and A with identical timestamps.
   QEMU at 100% and 150% toggled Overview using the X12 USB ID and the
   folio keyboard descriptor. The same report with another product ID left

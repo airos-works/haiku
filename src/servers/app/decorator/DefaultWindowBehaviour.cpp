@@ -43,7 +43,7 @@ static const bigtime_t kWindowActivationTimeout = 500000LL;
 
 // How much of a window that is being dragged covers what is behind it, when
 // the compositor makes it see-through
-static const uint8 kDraggedWindowAlpha = 192;
+static const uint8 kDraggedWindowAlpha = 217; // 85% opaque
 
 
 // #pragma mark - State
