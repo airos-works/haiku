@@ -39,7 +39,7 @@ public:
 								~Compositor();
 
 			status_t			InitCheck() const;
-			bool				HasGPU();
+			bool				HasGPU(bool* direct = NULL);
 
 			// Notes what has to be drawn again. This can be called from
 			// anywhere, and doesn't wait for anything.
@@ -79,8 +79,9 @@ private:
 	static	status_t			_ThreadEntry(void* data);
 			void				_Run();
 			void				_WaitForFrame();
-			void				_CompositeDamage();
-			void				_Composite(const BRegion& damage);
+			bool				_CompositeDamage(bool synchronous = false);
+			void				_PresentPending();
+			void				_Composite(const BRegion& damage, bool useGPU = true);
 
 
 	static	status_t			_HelperEntry(void* data);
@@ -122,6 +123,10 @@ private:
 			const bool			fUseGPU;
 			VulkanCompositor*	fGPU;
 			uint32				fGPUFrames;
+			bool				fTryScanout = false;
+			bool				fLastDirect = false;
+			uint32				fDirectFrames = 0;
+			BRegion				fPendingPresent;
 
 			std::vector<Layer*>	fLayers;
 			std::vector<SceneEntry>

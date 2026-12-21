@@ -1550,6 +1550,12 @@ HWInterface::_UpdateFlushTargets()
 				? "each output at its own blanks" : "the screen at one's");
 		}
 		fFlushPerOutput = perOutput;
+		uint32 enabled = 0;
+		for (uint32 i = 0; i < outputCount; i++) {
+			if (outputs[i].flags & B_DISPLAY_OUTPUT_ENABLED)
+				enabled++;
+		}
+		fSingleOutput = enabled == 1;
 		fFlushGeneration++;
 		fFlushLock.Unlock();
 	}
@@ -2173,6 +2179,54 @@ HWInterface::_FlushPending(FlushTarget& target, bigtime_t blank, int32 which)
 		target.lateReports = 0;
 		target.worstLate = 0;
 		target.longest = 0;
+	}
+}
+
+
+/*!	Do not let an older CPU shadow land after a direct frame. Called
+	again with exclusive display access immediately before submission.
+*/
+bool
+HWInterface::CanPresentDirect(uint32& generation, bool requireIdle)
+{
+	RenderingBuffer* front = FrontBuffer();
+	RenderingBuffer* back = BackBuffer();
+	if (!fHardwareCursorEnabled || FrontBufferIsPartial() || SoftwareScale() != 100
+		|| SoftwareRotation() != 0 || !front || !back || !front->Bits()
+		|| front->Width() != back->Width() || front->Height() != back->Height()
+		|| front->ColorSpace() != B_RGB32 || atomic_get(&fScreenObserverCount) > 0)
+		return false;
+
+	BAutolock locker(fFlushLock);
+	if (!locker.IsLocked() || !fSingleOutput || !fFlushHasBlanks)
+		return false;
+	generation = fFlushGeneration;
+	if (!requireIdle)
+		return true;
+	if (fShadowReaders)
+		return false;
+	for (int32 i = 0; i < fFlushTargetCount; i++) {
+		if (fFlushTargets[i].pending[0].CountRects()
+			|| fFlushTargets[i].pending[1].CountRects())
+			return false;
+	}
+	for (const ShadowWrite& writer : fShadowWrites) {
+		if (writer.used)
+			return false;
+	}
+	return true;
+}
+
+
+void
+HWInterface::PresentedDirect(const BRegion& damage)
+{
+	// InvalidateRegion() would push the old pixels straight back out.
+	MarkStale(damage);
+	// An observer may have attached during the submission.
+	if (atomic_get(&fScreenObserverCount) > 0) {
+		for (int32 i = 0; i < damage.CountRects(); i++)
+			_ScreenChanged(damage.RectAt(i));
 	}
 }
 

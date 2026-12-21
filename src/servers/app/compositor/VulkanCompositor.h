@@ -11,11 +11,15 @@
 
 
 // Portable so the same dispatch and shader can be tested on a host Vulkan ICD.
-// The caller serializes frames. No application or framebuffer memory is ever
-// referenced by an in-flight command.
+// The caller serializes frames. Window pixels are copied before
+// submission. Only Present() writes the imported display, and returns success
+// only after the GPU has finished with it.
 class VulkanCompositor {
 public:
 	enum Operation { FILL, WINDOW, PIXELS, CORNER, SHADOW, GLOW };
+	struct PresentRect {
+		uint32_t x, y, width, height;
+	};
 	struct Draw {
 		int32_t x, y;
 		uint32_t width, height, stride;
@@ -41,11 +45,18 @@ public:
 	bool Dispatch(Draw draw);
 	// The benchmark can leave the frame on the device to isolate readback.
 	bool Finish(bool readBack = true);
+	// Import the display owned by nvidia_rm. Identity changes on a mode set,
+	// even when the dimensions stay the same. Call after Begin().
+	bool ImportScanout(const void* bits, uint32_t pitch, uint32_t generation);
+	bool MatchesScanout(const void* bits, uint32_t width, uint32_t height,
+		uint32_t pitch, uint32_t generation) const;
+	bool Present(const PresentRect* rects, uint32_t count);
 	bool IsDiscrete() const { return fDiscrete; }
 	const uint32_t* Pixels() const { return fOutput.data; }
 	uint64_t Uploaded() const { return fUploaded; }
 
 private:
+	friend class PresentationTest;
 	struct Buffer {
 		VkBuffer handle;
 		VkDeviceMemory memory;
@@ -62,6 +73,9 @@ private:
 	bool _OpenDevice(bool allowSoftware);
 	bool _CreatePipeline();
 	bool _Check(VkResult result);
+	bool _Submit();
+	bool _Bind(const Buffer& source, const Buffer& destination);
+	bool _ImportScanout(uint32_t pitch);
 
 	VulkanCompositor(const VulkanCompositor&) = delete;
 	VulkanCompositor& operator=(const VulkanCompositor&) = delete;
@@ -84,6 +98,11 @@ private:
 	VkCommandBuffer fCommands = {};
 	VkFence fFence = {};
 	Buffer fSource = {}, fOutput = {}, fLocalSource = {}, fLocalOutput = {};
+	Buffer fScanout = {};
+	const void* fScanoutBits = nullptr;
+	uint32_t fScanoutPitch = 0, fGeneration = 0;
+	uint32_t fScanoutWidth = 0, fScanoutHeight = 0;
+	bool fReadyToPresent = false;
 	bool fDiscrete = false, fUncommitted = false, fTablesCopied = false;
 	uint32_t fFirstRow = 0, fEndRow = 0;
 	std::vector<Entry> fCache;

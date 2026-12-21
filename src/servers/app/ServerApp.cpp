@@ -3867,6 +3867,20 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 					delete fScreenObserver;
 					fScreenObserver = NULL;
 					status = B_NO_MEMORY;
+				} else if (fDesktop->GetCompositor() != NULL) {
+					// Once registered, the observer prevents new direct frames.
+					// Wait for any current writer to finish before restoring
+					// the drawing buffer for the first capture.
+					::HWInterface* interface = fDesktop->HWInterface();
+					if (interface->LockExclusiveAccess()) {
+						RenderingBuffer* buffer = interface->DrawingBuffer();
+						if (buffer != NULL)
+							interface->RefreshStale(BRegion((BRect)buffer->Bounds()));
+						interface->UnlockExclusiveAccess();
+					} else {
+						_StopScreenObserver();
+						status = B_ERROR;
+					}
 				}
 			}
 			fLink.StartMessage(status);
@@ -4105,7 +4119,9 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 		{
 			Compositor* compositor = fDesktop->GetCompositor();
 			fLink.StartMessage(B_OK);
-			fLink.Attach<bool>(compositor != NULL && compositor->HasGPU());
+			bool direct = false;
+			fLink.Attach<bool>(compositor != NULL && compositor->HasGPU(&direct));
+			fLink.Attach<bool>(direct);
 			fLink.Flush();
 			break;
 		}

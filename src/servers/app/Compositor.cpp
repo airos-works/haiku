@@ -13,6 +13,7 @@
 
 #include <Autolock.h>
 #include <ByteOrder.h>
+#include <String.h>
 
 #include "Desktop.h"
 #include "HWInterface.h"
@@ -116,9 +117,11 @@ Compositor::InitCheck() const
 
 
 bool
-Compositor::HasGPU()
+Compositor::HasGPU(bool* direct)
 {
 	BAutolock locker(fLock);
+	if (direct != NULL)
+		*direct = fLastDirect;
 	return fGPU != NULL;
 }
 
@@ -142,7 +145,7 @@ void
 Compositor::Flush()
 {
 	if (fDesktop->LockSingleWindow()) {
-		_CompositeDamage();
+		_CompositeDamage(true);
 		fDesktop->UnlockSingleWindow();
 	}
 }
@@ -151,8 +154,9 @@ Compositor::Flush()
 void
 Compositor::ScreenTaken()
 {
-	// _Composite() looks at the owner of the screen with this held.
+	// Discard a frame awaiting retrace. ScreenReleased redraws everything.
 	BAutolock _(fLock);
+	fPendingPresent.MakeEmpty();
 }
 
 
@@ -180,7 +184,10 @@ Compositor::_Run()
 	if (fUseGPU) {
 		VulkanCompositor* gpu = new(std::nothrow) VulkanCompositor;
 		if (gpu != NULL && gpu->Init()) {
+			BString path;
+			fDesktop->HWInterface()->GetAccelerantPath(path);
 			BAutolock locker(fLock);
+			fTryScanout = path.EndsWith("/nvidia_rm.accelerant");
 			fGPU = gpu;
 			debug_printf("app_server: Vulkan compositor on %s\n", gpu->Name());
 		} else
@@ -196,13 +203,23 @@ Compositor::_Run()
 		if (status != B_OK)
 			break;
 
+		bool pending = false;
 		if (fDesktop->LockSingleWindow()) {
-			_CompositeDamage();
+			pending = _CompositeDamage();
 			fDesktop->UnlockSingleWindow();
 		}
-		// InvalidateRegion has already queued the completed frame. Pace the
-		// next batch, never wait for a blank before queuing this one.
+		// CPU frames are already queued for the display flush. A direct
+		// frame waits in VRAM. Hold no desktop locks across the blank.
+		if (pending)
+			fDesktop->HWInterface()->WaitForPendingFlush(kFrameInterval);
 		_WaitForFrame();
+		if (pending && fDesktop->LockSingleWindow()) {
+			{
+				BAutolock locker(fLock);
+				_PresentPending();
+			}
+			fDesktop->UnlockSingleWindow();
+		}
 	}
 }
 
@@ -219,8 +236,8 @@ Compositor::_WaitForFrame()
 }
 
 
-void
-Compositor::_CompositeDamage()
+bool
+Compositor::_CompositeDamage(bool synchronous)
 {
 	// A synchronous capture must also wait for damage already being drawn.
 	BAutolock locker(fLock);
@@ -250,16 +267,22 @@ Compositor::_CompositeDamage()
 	}
 	damage.Include(&direct);
 
+	// A synchronous capture may overtake the worker at retrace. Retire
+	// the pending image before using its GPU storage for another frame.
+	_PresentPending();
 	_Composite(damage);
+	if (synchronous)
+		_PresentPending();
 
 	// and again in the next one
 	Composite(direct);
+	return fPendingPresent.CountRects() != 0;
 }
 
 
 /*!	The window lock must be held at least for reading. */
 void
-Compositor::_Composite(const BRegion& damage)
+Compositor::_Composite(const BRegion& damage, bool useGPU)
 {
 	if (damage.CountRects() == 0)
 		return;
@@ -375,7 +398,7 @@ Compositor::_Composite(const BRegion& damage)
 	fBandBackground = &remaining;
 	fBandColor = fDesktop->CurrentBackgroundColor();
 	fBandLayerCount = layerCount;
-	if (fGPU == NULL || !_DrawVulkan(screenDamage)) {
+	if (!useGPU || fGPU == NULL || !_DrawVulkan(screenDamage)) {
 		if (fGPU != NULL && fGPU->Failed()) {
 			debug_printf("app_server: Vulkan compositor failed, using CPU\n");
 			delete fGPU;
@@ -383,9 +406,57 @@ Compositor::_Composite(const BRegion& damage)
 		}
 		_DrawBands(screenDamage);
 	}
-	interface->InvalidateRegion(screenDamage);
+	if (!fPendingPresent.CountRects())
+		interface->InvalidateRegion(screenDamage);
 
 	interface->UnlockParallelAccess();
+}
+
+
+/*!	The window lock and fLock are held. The scene can change while we
+	wait for retrace. New damage is queued separately for the next frame.
+	Only publish to the very same framebuffer we imported before the wait.
+*/
+void
+Compositor::_PresentPending()
+{
+	if (fPendingPresent.CountRects() == 0)
+		return;
+	BRegion damage(fPendingPresent);
+	fPendingPresent.MakeEmpty();
+	if (fDesktop->IsDirectScreenLocked())
+		return;
+
+	HWInterface* interface = fDesktop->HWInterface();
+	bool presented = false;
+	if (interface->LockExclusiveAccess()) {
+		RenderingBuffer* front = interface->FrontBuffer();
+		uint32 generation;
+		if (fGPU != NULL && front && damage.CountRects() <= 256
+			&& interface->CanPresentDirect(generation, true)
+			&& fGPU->MatchesScanout(front->Bits(), front->Width(), front->Height(),
+				front->BytesPerRow(), generation)) {
+			VulkanCompositor::PresentRect rects[256];
+			for (int32 i = 0; i < damage.CountRects(); i++) {
+				clipping_rect r = damage.RectAtInt(i);
+				rects[i] = {uint32_t(r.left), uint32_t(r.top),
+					uint32_t(r.right - r.left + 1), uint32_t(r.bottom - r.top + 1)};
+			}
+			presented = fGPU->Present(rects, damage.CountRects());
+			if (presented) {
+				interface->PresentedDirect(damage);
+				if (++fDirectFrames == 1 || fDirectFrames % 600 == 0)
+					debug_printf("app_server: direct Vulkan frame %u\n", (unsigned)fDirectFrames);
+			}
+		}
+		interface->UnlockExclusiveAccess();
+	}
+
+	// The mode, cursor, or output ownership changed, or the device failed.
+	// Rebuild the affected area from the windows, never from a stale mirror.
+	fLastDirect = presented;
+	if (!presented)
+		_Composite(damage, false);
 }
 
 
@@ -995,9 +1066,23 @@ Compositor::_DrawVulkan(const BRegion& damage)
 			return false;
 	}
 
-	if (!gpu.Finish())
+	bool direct = false;
+	if (fTryScanout) {
+		HWInterface* interface = fDesktop->HWInterface();
+		uint32 generation;
+		if (interface->CanPresentDirect(generation, false)) {
+			RenderingBuffer* front = interface->FrontBuffer();
+			direct = gpu.ImportScanout(front->Bits(), front->BytesPerRow(), generation);
+		}
+	}
+	if (!gpu.Finish(!direct))
 		return false;
+	if (direct) {
+		fPendingPresent = damage;
+		return true;
+	}
 
+	fLastDirect = false;
 	// Only publish after the fence. The existing per-output flush, capture
 	// and software cursor paths all consume this same drawing buffer.
 	for (int32 i = 0; i < damage.CountRects(); i++) {

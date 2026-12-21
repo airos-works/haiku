@@ -77,6 +77,69 @@ draw_band(void* data)
 }
 
 
+// Substitute a mapped buffer for the monitor. The presentation commands
+// and barriers are identical, including the second descriptor binding.
+class PresentationTest {
+public:
+	// Time the same copy into a private VRAM buffer of the requested
+	// size. The benchmark does not need, or draw on, a live monitor.
+	static void Offscreen(GPU& gpu, uint32_t width, uint32_t height)
+	{
+		CHECK(gpu._Resize(gpu.fScanout, width * height, true));
+		gpu.fScanoutWidth = width;
+		gpu.fScanoutHeight = height;
+		gpu.fScanoutPitch = width * 4;
+	}
+
+	static void Run(GPU& gpu)
+	{
+		const unsigned width = 127, height = 89, stride = 138;
+		const uint32_t guard = 0x31415926;
+		std::vector<uint32_t> image(width * height);
+		for (unsigned i = 0; i < width * height; i++)
+			image[i] = 0xff000000 | i;
+
+		CHECK(gpu.Begin(width, height, image.size()));
+		CHECK(!gpu.ImportScanout(image.data(), width * 4 - 4, 1));
+		CHECK(!gpu.ImportScanout(image.data(), width * 4 + 1, 1));
+		CHECK(gpu._Resize(gpu.fScanout, stride * height, false));
+		gpu.fScanoutBits = image.data();
+		gpu.fScanoutPitch = stride * 4;
+		gpu.fScanoutWidth = width;
+		gpu.fScanoutHeight = height;
+		gpu.fGeneration = 1;
+		uint32_t* output = gpu.fScanout.data;
+		std::fill(output, output + stride * height, guard);
+		CHECK(gpu.MatchesScanout(image.data(), width, height, stride * 4, 1));
+		CHECK(!gpu.MatchesScanout(image.data(), width, height, stride * 4, 2));
+		CHECK(!gpu.MatchesScanout(output, width, height, stride * 4, 1));
+		CHECK(!gpu.MatchesScanout(image.data(), width, height, width * 4, 1));
+		GPU::Draw d = {};
+		d.width = d.pitch = width;
+		d.height = height;
+		d.op = GPU::WINDOW;
+		d.alpha = 255;
+		CHECK(gpu.Surface(11, 1, image.data(), width, height, width * 4, d.offset));
+		CHECK(gpu.Dispatch(d));
+		CHECK(gpu.Finish(false));
+		GPU::PresentRect invalid = {UINT32_MAX, 1, 2, 1};
+		CHECK(!gpu.Present(&invalid, 1));
+		GPU::PresentRect rects[] = {{2, 3, 64, 17}, {79, 12, 48, 77}};
+		CHECK(gpu.Present(rects, 2));
+		CHECK(!gpu.Present(rects, 2));
+		for (unsigned y = 0; y < height; y++) {
+			for (unsigned x = 0; x < stride; x++) {
+				bool inside = (x >= 2 && x < 66 && y >= 3 && y < 20)
+					|| (x >= 79 && x < width && y >= 12);
+				CHECK(output[y * stride + x] == (inside ? image[y * width + x] : guard));
+			}
+		}
+		gpu._Free(gpu.fScanout);
+		printf("PASS: clipped presentation, padded stride, mode change and guards\n");
+	}
+};
+
+
 // The output must be usable by the existing screen observer and display
 // flush. Include the copy out of mapped memory. Neither path includes scanout.
 static void
@@ -88,7 +151,9 @@ measure(GPU& gpu, int width, int height, bool update)
 		back[i] = 0xff000000u | (i * 0x67131u);
 		window[i] = i * 0x31251975u;
 	}
-	std::vector<double> cpu, compute, output, total, parallel, resident;
+	std::vector<double> cpu, compute, output, total, parallel, resident, displayed;
+	if (gpu.IsDiscrete())
+		PresentationTest::Offscreen(gpu, width, height);
 	const int workers = 8;
 	pthread_barrier_t barrier;
 	pthread_t threads[workers];
@@ -134,8 +199,14 @@ measure(GPU& gpu, int width, int height, bool update)
 		};
 		if (gpu.IsDiscrete()) {
 			render(false, 20 + 2 * i);
-			if (i >= 0)
-				resident.push_back(milliseconds(start));
+			double ready = milliseconds(start);
+			GPU::PresentRect rect = {0, 0, uint32_t(width), uint32_t(height)};
+			CHECK(gpu.Present(&rect, 1));
+			double total = milliseconds(start);
+			if (i >= 0) {
+				resident.push_back(ready);
+				displayed.push_back(total);
+			}
 		}
 		render(true, 21 + 2 * i);
 		double submitTime = milliseconds(start);
@@ -157,15 +228,15 @@ measure(GPU& gpu, int width, int height, bool update)
 	for (pthread_t thread : threads)
 		CHECK(pthread_join(thread, NULL) == 0);
 	CHECK(pthread_barrier_destroy(&barrier) == 0);
-	for (auto* times : {&cpu, &parallel, &compute, &output, &total, &resident})
+	for (auto* times : {&cpu, &parallel, &compute, &output, &total, &resident, &displayed})
 		std::sort(times->begin(), times->end());
 	printf("%dx%d %s, 30 samples (ms): scalar reference %.3f, 8 bands %.3f, "
 		"dispatch + fence %.3f, copy out %.3f, GPU total median %.3f p95 %.3f\n",
 		width, height, update ? "one layer updated" : "cached", cpu[15],
 		parallel[15], compute[15], output[15], total[15], total[28]);
 	if (!resident.empty())
-		printf("  separate submission leaving output in VRAM (no presentation): %.3f ms\n",
-			resident[15]);
+		printf("  VRAM render median %.3f ms, with offscreen presentation copy "
+			"median %.3f ms p95 %.3f ms\n", resident[15], displayed[15], displayed[28]);
 }
 
 
@@ -216,6 +287,7 @@ main(int argc, char** argv)
 		}
 		return 0;
 	}
+	PresentationTest::Run(gpu);
 	check_partial(gpu);
 	const int width = 813, height = 517, pitch = width + 11;
 	std::vector<uint32_t> pixels(pitch * height);

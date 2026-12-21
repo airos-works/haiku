@@ -45,6 +45,7 @@ VulkanCompositor::~VulkanCompositor()
 		_Free(fOutput);
 		_Free(fLocalSource);
 		_Free(fLocalOutput);
+		_Free(fScanout);
 		fAPI.DestroyDevice(fDevice, NULL);
 	}
 	if (fInstance && fInstanceAPI.DestroyInstance)
@@ -299,6 +300,7 @@ VulkanCompositor::_Resize(Buffer& buffer, uint32_t words, bool local)
 bool
 VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels)
 {
+	fReadyToPresent = false;
 	uint64_t area = uint64_t(width) * height;
 	uint32_t limit = std::min(kMaxWords, fProperties.limits.maxStorageBufferRange / 4);
 	if (fFailed || !fFence || !area || area > limit || limit < kTableWords
@@ -320,16 +322,23 @@ VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels)
 	}
 	fUncommitted = false;
 	uint32_t needed = uint32_t(sourcePixels) + kTableWords;
-	if (!_Resize(fSource, needed) || !_Resize(fOutput, uint32_t(area)))
+	if (!_Resize(fSource, needed) || (!fDiscrete && !_Resize(fOutput, uint32_t(area))))
 		return false;
 	// On discrete devices each blend would otherwise make several trips
 	// across PCIe per pixel. Keep the scene and the working target in VRAM.
 	if (fDiscrete && (!_Resize(fLocalSource, needed, true)
 			|| !_Resize(fLocalOutput, uint32_t(area), true)))
 		return false;
+	return _Bind(fDiscrete ? fLocalSource : fSource, fDiscrete ? fLocalOutput : fOutput);
+}
+
+
+bool
+VulkanCompositor::_Bind(const Buffer& source, const Buffer& destination)
+{
 	VkDescriptorBufferInfo buffers[2] = {
-		{fDiscrete ? fLocalSource.handle : fSource.handle, 0, fSource.capacity * 4},
-		{fDiscrete ? fLocalOutput.handle : fOutput.handle, 0, fOutput.capacity * 4}
+		{source.handle, 0, source.capacity * 4},
+		{destination.handle, 0, destination.capacity * 4}
 	};
 	VkWriteDescriptorSet writes[2] = {};
 	for (int i = 0; i < 2; i++) {
@@ -494,6 +503,9 @@ VulkanCompositor::Finish(bool readBack)
 	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 	VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 	if (readBack && fDiscrete && fFirstRow < fEndRow) {
+		// Keep the host mirror small until a frame actually needs it.
+		if (!_Resize(fOutput, fWidth * fHeight))
+			return false;
 		barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 		fAPI.CmdPipelineBarrier(fCommands, stage, VK_PIPELINE_STAGE_TRANSFER_BIT,
 			0, 1, &barrier, 0, NULL, 0, NULL);
@@ -503,9 +515,21 @@ VulkanCompositor::Finish(bool readBack)
 		stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
 		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	}
-	barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-	fAPI.CmdPipelineBarrier(fCommands, stage,
-		VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+	if (readBack) {
+		barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+		fAPI.CmdPipelineBarrier(fCommands, stage,
+			VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+	}
+	if (!_Submit())
+		return false;
+	fReadyToPresent = !readBack;
+	return true;
+}
+
+
+bool
+VulkanCompositor::_Submit()
+{
 	if (!_Check(fAPI.EndCommandBuffer(fCommands))
 		|| !_Check(fAPI.ResetFences(fDevice, 1, &fFence)))
 		return false;
@@ -521,4 +545,134 @@ VulkanCompositor::Finish(bool readBack)
 	fPending = false;
 	fUncommitted = false;
 	return true;
+}
+
+
+bool
+VulkanCompositor::MatchesScanout(const void* bits, uint32_t width, uint32_t height,
+	uint32_t pitch, uint32_t generation) const
+{
+	return fScanout.handle && fScanoutBits == bits && fGeneration == generation
+		&& fScanoutWidth == width && fScanoutHeight == height && fScanoutPitch == pitch;
+}
+
+
+bool
+VulkanCompositor::ImportScanout(const void* bits, uint32_t pitch, uint32_t generation)
+{
+	if (fFailed || !fDiscrete || !bits || pitch % 4 || pitch / 4 < fWidth
+		|| !fHeight || uint64_t(pitch) * fHeight > fProperties.limits.maxStorageBufferRange)
+		return false;
+	if (fScanoutBits == bits && fGeneration == generation && fScanoutWidth == fWidth
+		&& fScanoutHeight == fHeight && fScanoutPitch == pitch)
+		return fScanout.handle != VK_NULL_HANDLE;
+
+	// A driver without the import facility should only be probed once per mode.
+	_Free(fScanout);
+	fScanoutBits = bits;
+	fScanoutPitch = pitch;
+	fScanoutWidth = fWidth;
+	fScanoutHeight = fHeight;
+	fGeneration = generation;
+	if (_ImportScanout(pitch))
+		return true;
+	_Free(fScanout);
+	return false;
+}
+
+
+bool
+VulkanCompositor::_ImportScanout(uint32_t pitch)
+{
+#ifdef __HAIKU__
+	// Private NVK/nvidia_rm ABI, also used by Zink and the workstation's
+	// vkbench (docs/x399-workstation/tests/vk_haiku_scanout.h). The driver
+	// duplicates the display's memory handle and returns its actual layout.
+	if (fProperties.vendorID != 0x10de || !strstr(fProperties.deviceName, "NVK"))
+		return false;
+	struct ImportScanout {
+		VkStructureType sType;
+		void* pNext;
+		uint32_t width, height, rowPitch;
+		VkDeviceSize size;
+	} screen = {};
+	screen.sType = (VkStructureType)1000399000;
+	VkBufferCreateInfo info = {};
+	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	info.size = VkDeviceSize(pitch) * fHeight;
+	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+	if (fAPI.CreateBuffer(fDevice, &info, NULL, &fScanout.handle) != VK_SUCCESS)
+		return false;
+	VkMemoryRequirements req;
+	fAPI.GetBufferMemoryRequirements(fDevice, fScanout.handle, &req);
+	for (uint32_t i = 0; i < fMemory.memoryTypeCount; i++) {
+		if (!(req.memoryTypeBits & (1u << i))
+			|| !(fMemory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+			continue;
+		VkMemoryAllocateInfo alloc = {};
+		alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		alloc.pNext = &screen;
+		alloc.memoryTypeIndex = i;
+		// As in vkbench, the allocation size is supplied by the import.
+		VkDeviceMemory memory = VK_NULL_HANDLE;
+		if (fAPI.AllocateMemory(fDevice, &alloc, NULL, &memory) != VK_SUCCESS)
+			return false;
+		fScanout.memory = memory;
+		if (screen.width != fWidth || screen.height != fHeight || screen.rowPitch != pitch
+			|| screen.size < req.size || screen.size < info.size)
+			return false;
+		fScanout.capacity = uint32_t(info.size / 4);
+		return fAPI.BindBufferMemory(fDevice, fScanout.handle, memory, 0) == VK_SUCCESS;
+	}
+#else
+	(void)pitch;
+#endif
+	return false;
+}
+
+
+bool
+VulkanCompositor::Present(const PresentRect* rects, uint32_t count)
+{
+	if (!fReadyToPresent || fFailed || !fScanout.handle || !rects || !count || count > 256
+		|| fWidth != fScanoutWidth || fHeight != fScanoutHeight)
+		return false;
+	for (uint32_t i = 0; i < count; i++) {
+		const PresentRect& r = rects[i];
+		if (!r.width || !r.height || uint64_t(r.x) + r.width > fWidth
+			|| uint64_t(r.y) + r.height > fHeight
+			|| r.width > 65535 * 8 || r.height > 65535 * 8)
+			return false;
+	}
+
+	// Reuse the opaque copy operation with a different destination stride.
+	// One dispatch per disjoint damaged rectangle, even on padded screens.
+	// The blend fence has retired the descriptor set's previous use.
+	fReadyToPresent = false;
+	if (!_Bind(fDiscrete ? fLocalOutput : fOutput, fScanout))
+		return false;
+	Barrier();
+	for (uint32_t i = 0; i < count; i++) {
+		const PresentRect& r = rects[i];
+		Draw d = {};
+		d.op = WINDOW;
+		d.alpha = 255;
+		d.x = r.x;
+		d.y = r.y;
+		d.width = r.width;
+		d.height = r.height;
+		d.pitch = fWidth;
+		d.offset = r.y * fWidth + r.x;
+		d.stride = fScanoutPitch / 4;
+		fAPI.CmdPushConstants(fCommands, fPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+			0, sizeof(d), &d);
+		fAPI.CmdDispatch(fCommands, (r.width + 7) / 8, (r.height + 7) / 8, 1);
+	}
+	VkMemoryBarrier barrier = {};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+	fAPI.CmdPipelineBarrier(fCommands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+	return _Submit();
 }

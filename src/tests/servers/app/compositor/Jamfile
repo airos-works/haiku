@@ -8,3 +8,8 @@ SimpleTest vulkan_compositor_test :
 	VulkanCompositorTest.cpp VulkanCompositor.cpp
 	: [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+SimpleTest vulkan_scanout_test :
+	ScanoutTest.cpp VulkanCompositor.cpp
+	: be game [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;

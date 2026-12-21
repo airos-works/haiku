@@ -73,9 +73,13 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 
 	const char* current = B_TRANSLATE("Compositing is off");
 	if (_Get(AS_IS_DESKTOP_COMPOSITED, false)) {
-		current = _Get(AS_IS_VULKAN_COMPOSITOR_ACTIVE, false)
-			? B_TRANSLATE("Active compositor: Vulkan with CPU fallback")
-			: B_TRANSLATE("Active compositor: CPU");
+		bool direct = false;
+		if (!_Get(AS_IS_VULKAN_COMPOSITOR_ACTIVE, false, &direct))
+			current = B_TRANSLATE("Active compositor: CPU");
+		else if (direct)
+			current = B_TRANSLATE("Active compositor: Vulkan (direct display)");
+		else
+			current = B_TRANSLATE("Active compositor: Vulkan (buffered display)");
 	}
 	BLayoutBuilder::Group<>(this, B_VERTICAL, B_USE_DEFAULT_SPACING)
 		.Add(fCompositedCheckBox)
@@ -249,15 +253,18 @@ CompositorSettingsView::_SetOption(BCheckBox* checkBox, int32 code,
 
 
 /*static*/ bool
-CompositorSettingsView::_Get(int32 code, bool defaultValue)
+CompositorSettingsView::_Get(int32 code, bool defaultValue, bool* direct)
 {
 	BPrivate::AppServerLink link;
 	link.StartMessage(code);
 
 	int32 status;
 	bool value = defaultValue;
-	if (link.FlushWithReply(status) == B_OK && status == B_OK)
+	if (link.FlushWithReply(status) == B_OK && status == B_OK) {
 		link.Read<bool>(&value);
+		if (direct != NULL)
+			link.Read<bool>(direct);
+	}
 	return value;
 }
 

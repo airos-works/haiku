@@ -32,7 +32,8 @@ private:
 			void				_SetOption(BCheckBox* checkBox, int32 code,
 									bool value);
 
-	static	bool				_Get(int32 code, bool defaultValue);
+	static	bool				_Get(int32 code, bool defaultValue,
+									bool* direct = NULL);
 	static	void				_Set(int32 code, bool value);
 
 private:

@@ -235,6 +235,12 @@ public:
 			void				RefreshStale(const BRegion& region);
 			void				ForgetStale();
 
+	// Called under the interface lock. The display generation also changes
+	// when the driver replaces the framebuffer with one of the same size.
+			bool				CanPresentDirect(uint32& generation,
+									bool requireIdle);
+			void				PresentedDirect(const BRegion& damage);
+
 	// Invalidate is used for scheduling an area for updating
 	virtual	status_t			InvalidateRegion(const BRegion& region);
 	virtual	status_t			Invalidate(const BRect& frame);
@@ -486,6 +492,7 @@ private:
 			int32				fFlushTargetCount;
 			bool				fFlushPerOutput;
 			uint32				fFlushGeneration;
+			bool				fSingleOutput = false;
 									// the outputs' targets are in use
 			sem_id				fFlushDoneSem;
 			volatile bool		fQuitFlush;
