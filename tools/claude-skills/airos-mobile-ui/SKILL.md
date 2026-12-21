@@ -1,6 +1,6 @@
 ---
 name: airos-mobile-ui
-description: Design, build, adapt, review and test the phone and tablet (touch) presentation of native air/OS apps with Mobile Kit (headers/os/MobileKit.h), MobileShell and the Be API, applying Apple's iOS/iPadOS HIG (navigation, modality, touch targets, gestures, keyboards, feedback) in the air/OS Mobile style. Use when adding or changing a mobile layout, choosing Mobile Kit controls, wiring PrepareWindow, B_MOBILE_VIEW_CHANGED or idiom changes, building a touch preferences panel, refreshing a vendored MobileKit.h, or checking a mobile UI in MobileShell, QEMU or MobilePlayground visual tests. Use airos-native-ui for the desktop window.
+description: Design, build, adapt, review and test the phone and tablet (touch) presentation of native air/OS apps with Mobile Kit (headers/os/MobileKit.h), MobileShell and the Be API, applying Apple's iOS/iPadOS HIG (navigation, modality, touch targets, gestures, keyboards, feedback) in the air/OS Mobile style. Use when adding or changing a mobile layout, choosing Mobile Kit controls, wiring PrepareWindow, B_MOBILE_VIEW_CHANGED or idiom changes, building a touch preferences panel, refreshing a vendored MobileKit.h, or checking a mobile UI in MobileShell, QEMU or MobilePlayground visual tests. Use airos-native-ui for the desktop window, and airos-icons for glyphs, badges and app icons the kit does not have.
 ---
 
 # air/OS mobile and tablet UI
@@ -38,6 +38,9 @@ iOS visuals.
    pick controls. See `references/touch-design.md` (Apple's iOS/iPadOS HIG
    adapted, with the Mobile Kit metrics) and `references/mobile-kit-catalog.md`
    (need → class → desktop and Apple equivalents).
+   For icons, take the kit's `B_GLYPH_*` first. Where it has none, make a symbol
+   with the **airos-icons** skill and pass it as `BMobileKit::Icon`. Use the same
+   symbol as the desktop layout.
 4. **Connect the window.** Declare `MOBV`, call `PrepareWindow`, and handle
    `B_MOBILE_VIEW_CHANGED` and the idiom changes. Preserve state across every
    transition. See `references/adoption.md`. `assets/ReaderWindow.cpp` is a
@@ -86,6 +89,8 @@ iOS visuals.
 - **Motion** uses `Motion::Toggle`/`Settle`/`Transition` and checks
   `ReduceMotion()` at the start of each transition. Direct manipulation
   follows the finger.
+- **Icons are vectors.** `Icon::SetVector()` renders at the display's density and
+  takes the skin's color. A bitmap or a glyph drawn by hand does neither.
 - **Accessibility and locale:** name icon-only buttons
   (`MetalButton::SetAccessibleName`). Test large fonts, high contrast,
   right-to-left (the kit mirrors rows and navigation) and keyboard-only
@@ -102,7 +107,8 @@ Check, in order:
    button, or a modal stacks on a modal.
 5. Feedback for slow, empty or failed states is missing.
 6. Text is clipped with large fonts or long translations.
-7. Colors or skin are wrong in graphite or aluminium.
+7. Colors or skin are wrong in graphite or aluminium, or icons are blurred,
+   unclear, or differ from the desktop layout's.
 8. The desktop layout doesn't come back exactly.
 
 Cite the file and line and the Mobile Kit fix. Confirm on a running shell

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" data-kind="app">
+	<!-- A document icon: the sheet all documents share, with the program's
+	     object on it. -->
+	<defs>
+		<linearGradient id="shadow" gradientUnits="userSpaceOnUse" x1="46" y1="52" x2="62" y2="58">
+			<stop offset="0" stop-color="#000" stop-opacity=".4"/>
+			<stop offset="1" stop-color="#000" stop-opacity="0"/>
+		</linearGradient>
+		<linearGradient id="paper" gradientUnits="userSpaceOnUse" x1="12" y1="6" x2="48" y2="58">
+			<stop offset="0" stop-color="#ffffff"/>
+			<stop offset="1" stop-color="#cfd6d8"/>
+		</linearGradient>
+		<linearGradient id="ribbon" gradientUnits="userSpaceOnUse" x1="17" y1="6" x2="27" y2="38">
+			<stop offset="0" stop-color="#ffc56e"/>
+			<stop offset="1" stop-color="#d9822b"/>
+		</linearGradient>
+	</defs>
+	<path fill="url(#shadow)" d="M40 61 L52 50 L62 56 L52 62 Z"/>
+	<g fill="#16211f" stroke="#16211f" stroke-linejoin="round">
+		<path stroke-width="4" data-sizes="22-" d="M10 5 L38 9 L51 23 L51 59 L10 52 Z"/>
+		<path stroke-width="6" data-sizes="0-21" d="M10 5 L38 9 L51 23 L51 59 L10 52 Z"/>
+	</g>
+	<path fill="url(#paper)" d="M10 5 L38 9 L51 23 L51 59 L10 52 Z"/>
+	<path fill="#9fb0b3" d="M38 9 L51 23 L38 21 Z"/>
+	<path fill="url(#ribbon)" d="M17 6 L27 7.4 L27 37 L22 31.5 L17 35 Z"/>
+	<g fill="none" stroke="#5f7f80" stroke-width="3" data-sizes="24-">
+		<path d="M32 30 L45 32.2 M32 38 L45 40.2 M17 43.5 L45 48.2"/>
+	</g>
+	<path fill="none" stroke="#5f7f80" stroke-width="5" data-sizes="0-23" d="M32 34 L46 36.4 M16 44 L46 49"/>
+</svg>

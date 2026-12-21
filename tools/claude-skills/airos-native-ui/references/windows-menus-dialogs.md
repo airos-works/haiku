@@ -145,6 +145,9 @@ Menu rules:
 - Group the buttons as leading navigation, then actions, then trailing
   search or status, using no more than three groups.
 - Reflect the enabled and pressed state from the same source as the menu.
+- Take each symbol from the airos-icons catalog, at 24 units (16 in a compact
+  bar), in the text color, made anew on `B_COLORS_UPDATED`. A command without
+  an obvious symbol gets a text label instead.
 - Don't scroll a toolbar or stack several of them. When narrow, drop the
   least important group or move it into an overflow menu.
 

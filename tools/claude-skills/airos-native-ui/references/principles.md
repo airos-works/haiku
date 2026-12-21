@@ -69,7 +69,7 @@ quoted.
 | Settings storage | A flattened `BMessage` in `B_USER_SETTINGS_DIRECTORY` (`find_directory`), named after the app | Never hard-code `/boot/home`. |
 | Full screen | Zoom (the tab button) fits the content. A real full-screen mode, if offered, is a View menu item with its own shortcut | |
 | Toolbars | Optional. Use one for the most frequent commands only, each also in a menu | Not customisable by default. |
-| Icons | HVIF vector icons (Icon-O-Matic). Isometric for program icons, flat and simple for toolbar glyphs | Apple's SF Symbols are not available. Draw or bundle vector icons. |
+| Icons | HVIF vector icons. Objects with volume for programs, flat one-color symbols for commands, both made with the airos-icons skill | Apple's SF Symbols are not available: the symbol catalog in airos-icons takes their place. |
 | Touch | Desktop windows keep desktop density. Touch layouts come from Mobile Kit under MobileShell | Apple: don't change density for touch. See the airos-mobile-ui skill. |
 
 ## Tone of the words

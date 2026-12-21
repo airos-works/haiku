@@ -139,9 +139,12 @@ experiences, and the fix.
   `B_USE_DEFAULT_SPACING`; labels and values don't share baselines; the
   buttons are not trailing.
 - [ ] Icon-only controls without a tooltip and an accessible name.
+- [ ] Two different things with the same icon; a symbol a stranger could not
+  name; mixed icon families, sizes or weights.
 
 **Polish**
 - [ ] The empty state is a blank area; loading and stale states can't be told
   apart; units are missing.
-- [ ] Bitmaps blurry at 150 %; frames uneven; custom drawing not snapped.
+- [ ] Icons drawn by a view, tinted after rendering or stored as PNG;
+  bitmaps blurry at 150 % (look at a device-pixel capture); frames uneven; custom drawing not snapped.
 - [ ] Tooltips repeat the label; error text is technical or blames the user.

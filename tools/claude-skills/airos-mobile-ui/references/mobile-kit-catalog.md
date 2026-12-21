@@ -103,7 +103,7 @@ against a model that has since changed.
 | `B_MOBILE_WINDOW_QUERY` reply `"primary"` | 1 | Full-screen floating windows identifying as primary |
 | `SetTint`, `SetWindowSkin(B_GRAPHITE_SKIN / B_ALUMINIUM_SKIN / B_PANEL_SKIN)`, `CurrentSkin`, `IsDarkSkin` | 2–3 | Look |
 | `TargetSize`, `ControlHeight`, `Metrics::*`, `Motion::*`, `ReduceMotion`, `ToneColor` | 1–6 | Measurements |
-| `DrawGlyph(view, glyph, rect, color)`, `Icon`, glyph names `B_GLYPH_*` | 2–5 | Material Design Icons 7.4.47 outlines. Browse them in MobilePlayground's Controls → Glyphs |
+| `DrawGlyph(view, glyph, rect, color)`, `Icon`, glyph names `B_GLYPH_*` | 2–5 | Material Design Icons 7.4.47 outlines. Browse them in MobilePlayground's Controls → Glyphs. More from the same family, as HVIF for `Icon::SetVector()`: the airos-icons skill |
 | `DeclareSupport(resources)`, `SupportsMobileView(ref)` | 1 | `MOBV` resource |
 
 ## Preferences panels (`BMobileKit::Settings`)

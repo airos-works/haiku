@@ -161,15 +161,21 @@ BLayoutBuilder::Group<>(this, B_VERTICAL, 0)        // window root: no gaps
 
 ## Icons
 
-- **Program and document icons** are HVIF vectors made in Icon-O-Matic and
-  stored in the rdef as `resource vector_icon`. Program icons use the
-  isometric BeOS style, in a light palette, flat or gently shaded. Supply
-  document icons for the app's own file types.
-- **Interface glyphs** (toolbar, row icons): simple and flat, at one size and
-  stroke weight. Read HVIF with `BIconUtils::GetVectorIcon(data, size,
-  bitmap)` into a bitmap sized by `BControlLook::ComposeIconSize(16 or 24)`,
-  which scales with the font. Never use fixed 16×16 PNGs on a scaled
-  display.
+Make and check them with the **airos-icons** skill (`airicon.py`): it has the
+catalog of symbols, the previews at every scale and the code to show them.
+
+- **Program and document icons** are HVIF vectors, stored in the rdef as
+  `resource vector_icon`. They show one object with volume, seen from slightly
+  above, with a dark outline. Supply document icons for the app's own file types.
+- **Interface symbols** (menus, buttons, tool bars, rows): simple and flat, one
+  color, one family, size and weight per window. Sizes are multiples of 4 units
+  (16, 24, 28 …), which are whole pixels at 125, 150 and 175 %.
+  `BControlLook::ComposeIconSize()` can return others with a larger font: round
+  them, as `VectorIcons::Size()` does.
+- **Keep the vector.** A bitmap filled by `BIconUtils::GetVectorIcon()` is drawn
+  again as a vector at the display's scale. Tinting its pixels, or drawing the
+  glyph with `BView` calls into a `B_BITMAP_ACCEPTS_VIEWS` bitmap, ends that and
+  blurs it. Recolor the icon's data with `VectorIcons::CreateSymbol()`.
 - Use system icons where they exist (`BMimeType::GetIcon`, `BNodeInfo` for
   file icons). Icons need a text equivalent: a tooltip and an accessible
   name.

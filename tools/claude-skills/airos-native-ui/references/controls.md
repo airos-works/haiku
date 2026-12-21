@@ -10,7 +10,7 @@ noted below.
 
 | Need | Be API | Apple equivalent | Notes |
 | --- | --- | --- | --- |
-| Run a command now | `BButton` | Push button | A verb label. Make the default with `MakeDefault(true)` / `SetDefaultButton`, one per window. Icon buttons get `SetIcon()` plus a tooltip. |
+| Run a command now | `BButton` | Push button | A verb label. Make the default with `MakeDefault(true)` / `SetDefaultButton`, one per window. Icon buttons get `SetIcon()` plus a tooltip (symbols: airos-icons skill). |
 | Turn one setting on or off | `BCheckBox` | Checkbox (switch for emphasis) | The label states the "on" meaning. Use `B_CONTROL_PARTIAL` for a mixed parent. Never use it as an action button. |
 | Choose one of 2–5 visible options | `BRadioButton` group | Radio group | Set a default. More than about 5–6 options → `BMenuField`. |
 | Choose one of many, or save space | `BMenuField` + `BPopUpMenu` (radio mode), or `BOptionPopUp` | Pop-up button | The label is on the left and the choice shows in the field. Add a "Custom…" item for rare extras. |

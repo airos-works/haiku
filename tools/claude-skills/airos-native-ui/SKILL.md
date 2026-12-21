@@ -1,6 +1,6 @@
 ---
 name: airos-native-ui
-description: Design, build, adapt or review native air/OS (Haiku fork) desktop application windows with the Be API (Interface Kit, Layout API, BMessage commands), following the Haiku and BeOS HIG plus Apple's macOS HIG where air/OS has adopted it. Use for any C++ BWindow/BView UI work in an air/OS app or system component, including window and menu structure, controls, layout and spacing, keyboard and focus, alerts and sheets, colors and dark mode, HiDPI scaling, localization, accessibility, and UI review or screenshot checks. Use airos-mobile-ui for the phone and tablet presentation.
+description: Design, build, adapt or review native air/OS (Haiku fork) desktop application windows with the Be API (Interface Kit, Layout API, BMessage commands), following the Haiku and BeOS HIG plus Apple's macOS HIG where air/OS has adopted it. Use for any C++ BWindow/BView UI work in an air/OS app or system component, including window and menu structure, controls, layout and spacing, keyboard and focus, alerts and sheets, colors and dark mode, HiDPI scaling, localization, accessibility, and UI review or screenshot checks. Use airos-mobile-ui for the phone and tablet presentation, and airos-icons for every icon, symbol, badge or app icon the window shows.
 ---
 
 # air/OS native desktop UI
@@ -34,6 +34,9 @@ shell. Where Haiku's guidance is silent or dated, follow Apple's macOS HIG.
 3. **Compose the window.** Choose the window type and the menus, then map each
    task to a control and lay it out. Use `references/windows-menus-dialogs.md`,
    `references/controls.md` and `references/layout-text-color.md`.
+   List the icons the window needs and make them with the **airos-icons**
+   skill: it picks the symbol for each action and produces vectors that stay
+   sharp at every scale. Don't draw glyphs in a `BView`, and don't use PNGs.
 4. **Wire the behavior.** Give each operation one `BMessage` command. Menu
    items, buttons and shortcuts all send it to one handler. Keep slow work off
    the window thread, and make the focus, Return, Escape and Tab order
@@ -79,6 +82,10 @@ placeholder names.
 - **Appearance changes live.** Pair background and text roles, refresh cached
   colors and bitmaps on `B_COLORS_UPDATED`, and never use color alone to carry
   meaning. Test dark mode (`ui_dark_mode()`) and fractional scales.
+- **Icons are vectors that say one thing.** Each symbol comes from the shared
+  catalog in airos-icons, takes the color of the text beside it, and is
+  re-rendered by the system at every scale. Two different things never share a
+  picture. No icon is better than a vague one.
 - **The window remembers itself.** Restore frame, column widths, splitter
   positions and the selection, and clamp the frame onto the current screen.
   Set sensible size limits, and check that the window shrinks again after

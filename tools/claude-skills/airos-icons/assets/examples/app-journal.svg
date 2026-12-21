@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" data-kind="app">
+	<!-- A program icon: one object, seen slightly from the right and above.
+	     Order: shadow, outline, faces, then details that only larger sizes show. -->
+	<defs>
+		<linearGradient id="shadow" gradientUnits="userSpaceOnUse" x1="46" y1="50" x2="63" y2="56">
+			<stop offset="0" stop-color="#000" stop-opacity=".45"/>
+			<stop offset="1" stop-color="#000" stop-opacity="0"/>
+		</linearGradient>
+		<linearGradient id="cover" gradientUnits="userSpaceOnUse" x1="12" y1="10" x2="42" y2="56">
+			<stop offset="0" stop-color="#7cc4bd"/>
+			<stop offset="1" stop-color="#2c6f6c"/>
+		</linearGradient>
+		<linearGradient id="spine" gradientUnits="userSpaceOnUse" x1="8" y1="0" x2="17" y2="0">
+			<stop offset="0" stop-color="#3f8a85"/>
+			<stop offset="1" stop-color="#235a58"/>
+		</linearGradient>
+		<linearGradient id="pages" gradientUnits="userSpaceOnUse" x1="44" y1="14" x2="54" y2="54">
+			<stop offset="0" stop-color="#ffffff"/>
+			<stop offset="1" stop-color="#c3c8c4"/>
+		</linearGradient>
+		<linearGradient id="ribbon" gradientUnits="userSpaceOnUse" x1="30" y1="12" x2="38" y2="40">
+			<stop offset="0" stop-color="#ffc56e"/>
+			<stop offset="1" stop-color="#d9822b"/>
+		</linearGradient>
+	</defs>
+	<path fill="url(#shadow)" d="M40 60 L53 52 L63 55 L51 62 Z"/>
+
+	<!-- the outline: the whole silhouette, stroked behind the faces; heavier
+	     when small, so that it stays a whole pixel -->
+	<g fill="#16211f" stroke="#16211f" stroke-linejoin="round">
+		<path stroke-width="4" data-sizes="22-" d="M8 9 L16 4 L53 9 L53 52 L43 58 L8 51 Z"/>
+		<path stroke-width="6" data-sizes="0-21" d="M8 9 L16 4 L53 9 L53 52 L43 58 L8 51 Z"/>
+	</g>
+
+	<path fill="#f7f5ee" d="M8 9 L16 4 L53 9 L43 15 Z"/>
+	<path fill="url(#pages)" d="M43 15 L53 9 L53 52 L43 58 Z"/>
+	<path fill="url(#cover)" d="M8 9 L43 15 L43 58 L8 51 Z"/>
+	<path fill="url(#spine)" d="M8 9 L15 10.2 L15 52.4 L8 51 Z"/>
+
+	<!-- the accent: one warm spot that carries the icon at 16 pixels -->
+	<path fill="url(#ribbon)" d="M27 12.3 L36 13.8 L36 40 L31.5 35 L27 38.4 Z"/>
+
+	<g data-sizes="24-">
+		<path fill="none" stroke="#8f9691" stroke-width="1" d="M46.5 14 L46.5 54.5 M50 12 L50 52.5"/>
+		<path fill="none" stroke="#bfe6e1" stroke-width="1" d="M9 10 L42 15.6"/>
+	</g>
+</svg>

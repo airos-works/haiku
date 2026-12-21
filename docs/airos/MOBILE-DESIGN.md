@@ -81,4 +81,4 @@ Install [airos-mobile-ui](../../tools/mobile-kit/skills/airos-mobile-ui/SKILL.md
 
 ## Claude Code
 
-Run `tools/claude-skills/install.sh` to install [airos-mobile-ui](../../tools/claude-skills/airos-mobile-ui/SKILL.md) and its desktop companion [airos-native-ui](../../tools/claude-skills/airos-native-ui/SKILL.md) into `~/.claude/skills/`. Claude loads them when a task matches, or you can call them with `/airos-mobile-ui` and `/airos-native-ui`. See [tools/claude-skills](../../tools/claude-skills/README.md).
+Run `tools/claude-skills/install.sh` to install [airos-mobile-ui](../../tools/claude-skills/airos-mobile-ui/SKILL.md) and its desktop companion [airos-native-ui](../../tools/claude-skills/airos-native-ui/SKILL.md) into `~/.claude/skills/`. It also installs [airos-icons](../../tools/claude-skills/airos-icons/SKILL.md), which makes the symbols and app icons both use. Claude loads them when a task matches, or you can call them with `/airos-mobile-ui` and `/airos-native-ui`. See [tools/claude-skills](../../tools/claude-skills/README.md).

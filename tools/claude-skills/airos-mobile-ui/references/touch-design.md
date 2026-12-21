@@ -92,6 +92,10 @@ Use the least interrupting surface that works:
   (`MetalButton::SetProminent`), labelled with a verb. Icon-only buttons need
   an accessible name. While waiting, show progress in place and change the
   label ("Sending…").
+- **Icons:** `B_GLYPH_*` from the kit, else a symbol from the airos-icons catalog
+  (the same family). One symbol means one thing on the desktop and on touch. Tab
+  bar items and activities always have a label below the symbol. In a bar use a
+  symbol alone only for actions everybody knows: Back, Search, Add, Share, More.
 - **Choice controls:**
   - `Switch` for a setting that applies immediately;
   - `Checkbox` for independent options in a list or form;
