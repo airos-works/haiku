@@ -33,6 +33,23 @@ uvec3 channels(uint c)
 	return (uvec3(c) >> uvec3(0, 8, 16)) & 255u;
 }
 
+// Bilinear sampling within a subrectangle of a packed window. Clamp both
+// taps to the rectangle so adjacent tabs and stride padding cannot bleed in.
+uint sampleWindow(uvec2 pos)
+{
+	uvec2 size = uvec2(p.table, p.count);
+	vec2 uv = clamp((vec2(pos) + 0.5) * vec2(size) / vec2(p.extent) - 0.5,
+		vec2(0.0), vec2(size - 1u));
+	uvec2 lo = uvec2(uv);
+	uvec2 hi = min(lo + 1u, size - 1u);
+	uint top = p.offset + lo.y * p.pitch;
+	uint bottom = p.offset + hi.y * p.pitch;
+	vec2 f = fract(uv);
+	vec4 a = mix(unpackUnorm4x8(src[top + lo.x]), unpackUnorm4x8(src[top + hi.x]), f.x);
+	vec4 b = mix(unpackUnorm4x8(src[bottom + lo.x]), unpackUnorm4x8(src[bottom + hi.x]), f.x);
+	return packUnorm4x8(mix(a, b, f.y));
+}
+
 void main()
 {
 	uvec2 pos = gl_GlobalInvocationID.xy;
@@ -46,7 +63,13 @@ void main()
 		dst[index] = pixel;
 		return;
 	}
-	if (p.op == 4 || p.op == 5) {
+	if (p.op == 6) {
+		pixel = sampleWindow(pos);
+		if (a == 255) {
+			dst[index] = pixel;
+			return;
+		}
+	} else if (p.op == 4 || p.op == 5) {
 		uint coverage = 0;
 		for (uint i = 0; i < p.count; i++) {
 			uint j = p.table + 4 * i;

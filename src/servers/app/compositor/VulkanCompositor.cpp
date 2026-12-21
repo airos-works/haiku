@@ -334,6 +334,8 @@ VulkanCompositor::_Resize(Buffer& buffer, uint32_t words, bool local)
 		return false;
 	buffer.data = (uint32_t*)data;
 	buffer.capacity = words;
+	buffer.cached = (fMemory.memoryTypes[best].propertyFlags
+		& VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
 	return true;
 }
 
@@ -443,7 +445,8 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 			break;
 		}
 	}
-	if (slot == NULL) {
+	bool existing = slot != NULL;
+	if (!existing) {
 		if (area > fSource.capacity - fUsed || fCache.size() >= 512) {
 			// Abandon this frame before submitting it. The CPU draws it
 			// and the next frame starts with an empty cache.
@@ -458,16 +461,39 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 	// Revision zero is for direct windows. They can change without notifying us.
 	if (revision && slot->revision == revision)
 		return true;
-	for (uint32_t y = 0; y < height; y++) {
-		memcpy(fSource.data + offset + y * width,
-			(const uint8_t*)pixels + size_t(y) * bytesPerRow, width * 4);
-	}
-	if (fDiscrete) {
-		_Upload(offset, uint32_t(area));
-		fUncommitted = true;
+	// Compare whole rows on cached host memory only. Revisions can span
+	// multiple draws, hidden periods and CPU fallback frames, so the last
+	// desktop damage alone is insufficient. Bound transfer command count
+	// even for alternating lines. Never read a write-combined allocation.
+	uint32_t runs = 0;
+	uint32_t start = 0;
+	bool copying = false;
+	for (uint32_t y = 0; y <= height; y++) {
+		bool changed = false;
+		if (y < height) {
+			const uint8_t* row = (const uint8_t*)pixels + size_t(y) * bytesPerRow;
+			uint32_t* target = fSource.data + offset + y * width;
+			changed = !existing || !fSource.cached || runs >= 15
+				|| memcmp(target, row, width * 4) != 0;
+			if (changed) {
+				if (!copying)
+					start = y;
+				copying = true;
+				memcpy(target, row, width * 4);
+			}
+		}
+		if (!changed && copying) {
+			uint32_t words = (y - start) * width;
+			if (fDiscrete) {
+				_Upload(offset + start * width, words);
+				fUncommitted = true;
+			}
+			fUploaded += uint64_t(words) * 4;
+			copying = false;
+			runs++;
+		}
 	}
 	slot->revision = revision;
-	fUploaded += area * 4;
 	return true;
 }
 
@@ -530,12 +556,16 @@ VulkanCompositor::Dispatch(Draw draw)
 {
 	if (draw.x < 0 || draw.y < 0 || !draw.width || !draw.height
 		|| uint64_t(draw.x) + draw.width > fWidth
-		|| uint64_t(draw.y) + draw.height > fHeight || draw.op > GLOW
+		|| uint64_t(draw.y) + draw.height > fHeight || draw.op > SCALE
 		|| draw.alpha > 255 || draw.width > 65535 * 8 || draw.height > 65535 * 8)
 		return false;
 	if (draw.op >= WINDOW && draw.op <= CORNER
 		&& (draw.pitch < draw.width || draw.offset < kTableWords
 			|| draw.offset + uint64_t(draw.height - 1) * draw.pitch + draw.width > fUsed))
+		return false;
+	if (draw.op == SCALE && (!draw.table || !draw.count
+		|| draw.table > draw.pitch || draw.offset < kTableWords
+		|| draw.offset + uint64_t(draw.count - 1) * draw.pitch + draw.table > fUsed))
 		return false;
 	if (draw.op == CORNER && (draw.count > 16
 		|| uint64_t(draw.table) + draw.count * draw.count > fTable
@@ -543,11 +573,11 @@ VulkanCompositor::Dispatch(Draw draw)
 		|| int64_t(draw.x) + draw.width > int64_t(draw.cornerX) + draw.count
 		|| int64_t(draw.y) + draw.height > int64_t(draw.cornerY) + draw.count))
 		return false;
-	if (draw.op >= SHADOW && (draw.count > 256
+	if ((draw.op == SHADOW || draw.op == GLOW) && (draw.count > 256
 		|| uint64_t(draw.table) + 4 * draw.count > fTable
 		|| uint64_t(draw.profile) + 31 > fTable))
 		return false;
-	if (fDiscrete && draw.op >= CORNER && !fTablesCopied) {
+	if (fDiscrete && draw.op >= CORNER && draw.op <= GLOW && !fTablesCopied) {
 		// All tables will have been written by the time we submit the batch.
 		_Upload(0, kTableWords);
 		fTablesCopied = true;

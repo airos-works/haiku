@@ -16,7 +16,7 @@
 // only after the GPU has finished with it.
 class VulkanCompositor {
 public:
-	enum Operation { FILL, WINDOW, PIXELS, CORNER, SHADOW, GLOW };
+	enum Operation { FILL, WINDOW, PIXELS, CORNER, SHADOW, GLOW, SCALE };
 	struct PresentRect {
 		uint32_t x, y, width, height;
 	};
@@ -25,7 +25,7 @@ public:
 		uint32_t width, height, stride;
 		uint32_t op, color, alpha;
 		uint32_t offset, pitch;
-		uint32_t table, count;
+		uint32_t table, count; // SCALE uses these for source width and height
 		int32_t cornerX, cornerY;
 		uint32_t flip, profile;
 	};
@@ -65,6 +65,7 @@ private:
 		VkDeviceMemory memory;
 		uint32_t* data;
 		uint32_t capacity;
+		bool cached;
 	};
 	struct Entry {
 		uint64_t key, revision;

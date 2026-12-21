@@ -83,6 +83,8 @@ class PresentationTest {
 public:
 	// Time the same copy into a private VRAM buffer of the requested
 	// size. The benchmark does not need, or draw on, a live monitor.
+	static bool Cached(const GPU& gpu) { return gpu.fSource.cached; }
+
 	static void Offscreen(GPU& gpu, uint32_t width, uint32_t height)
 	{
 		CHECK(gpu._Resize(gpu.fScanout, width * height, true));
@@ -166,8 +168,10 @@ measure(GPU& gpu, int width, int height, bool update)
 	}
 	for (int i = -5; i < 30; i++) {
 		unsigned alpha = 192 + (i & 1);
-		if (update)
-			window[(i + 5) * width] ^= 0x00ffffff;
+		if (update) {
+			for (int y = 0; y < height; y++)
+				window[y * width] ^= 0x00ffffff;
+		}
 		auto start = Clock::now();
 		memcpy(reference.data(), back.data(), count * 4);
 		for (int j = 0; j < count; j++)
@@ -198,7 +202,15 @@ measure(GPU& gpu, int width, int height, bool update)
 			CHECK(gpu.Finish(readBack));
 		};
 		if (gpu.IsDiscrete()) {
+			if (update) {
+				for (int y = 0; y < height; y++)
+					window[y * width] ^= 0x0000ff00;
+			}
 			render(false, 20 + 2 * i);
+			if (update) {
+				for (int y = 0; y < height; y++)
+					window[y * width] ^= 0x0000ff00;
+			}
 			double ready = milliseconds(start);
 			GPU::PresentRect rect = {0, 0, uint32_t(width), uint32_t(height)};
 			CHECK(gpu.Present(&rect, 1));
@@ -281,6 +293,56 @@ check_partial(GPU& gpu)
 }
 
 
+static void
+check_scale(GPU& gpu)
+{
+	// Magnify a subrectangle surrounded by bright green guard pixels.
+	uint32_t src[] = {0xff00ff00, 0xff000000, 0xff0000ff, 0xff00ff00,
+		0xff00ff00, 0xffff0000, 0xffff00ff, 0xff00ff00};
+	for (int pass = 0; pass < 3; pass++) {
+		CHECK(gpu.Begin(9, 7, 8));
+		GPU::Draw d = {};
+		d.width = 9;
+		d.height = 7;
+		d.color = 0xffabcdef;
+		CHECK(gpu.Dispatch(d));
+		gpu.Barrier();
+		d.op = GPU::SCALE;
+		d.x = 1;
+		d.y = 2;
+		d.width = pass == 1 ? 1 : 5;
+		d.height = pass == 1 ? 1 : 3;
+		d.pitch = 4;
+		d.table = d.count = 2;
+		d.alpha = 255;
+		CHECK(gpu.Surface(50, pass + 1, src, 4, 2, 16, d.offset));
+		if (pass && PresentationTest::Cached(gpu))
+			CHECK(gpu.Uploaded() == (pass == 1 ? 0 : 16));
+		d.offset++;
+		GPU::Draw invalid = d;
+		invalid.count = 3;
+		CHECK(!gpu.Dispatch(invalid));
+		invalid.count = 0;
+		CHECK(!gpu.Dispatch(invalid));
+		CHECK(gpu.Dispatch(d));
+		CHECK(gpu.Finish());
+		CHECK(gpu.Pixels()[18] == d.color && gpu.Pixels()[24] == d.color);
+		for (unsigned y = 0; y < d.height; y++) {
+			for (unsigned x = 0; x < d.width; x++) {
+				uint32_t pixel = gpu.Pixels()[(y + 2) * 9 + x + 1];
+				int blue = pass == 1 ? 128 : std::min(255, std::max(0, int(x) * 102 - 76));
+				int red = pass == 1 ? 128 : std::min(255, int(y) * 128);
+				CHECK(abs(int(pixel & 255) - blue) <= 1 && (pixel & 0xff00) == 0);
+				CHECK(abs(int((pixel >> 16) & 255) - red) <= 1);
+			}
+		}
+		if (pass == 1)
+			src[7] = 0xffffffff;
+	}
+	printf("PASS: scaled crops, bilinear filtering, bounds and row uploads\n");
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -303,6 +365,7 @@ main(int argc, char** argv)
 	}
 	PresentationTest::Run(gpu);
 	check_partial(gpu);
+	check_scale(gpu);
 	const int width = 813, height = 517, pitch = width + 11;
 	std::vector<uint32_t> pixels(pitch * height);
 	for (size_t i = 0; i < pixels.size(); i++)
@@ -330,7 +393,8 @@ main(int argc, char** argv)
 		gpu.Barrier();
 		CHECK(gpu.Surface(1, frame < 8 ? 1 : 2, pixels.data(), width, height,
 			pitch * 4, op.offset));
-		CHECK(gpu.Uploaded() == (frame == 0 || frame == 8 ? width * height * 4 : 0));
+		uint64_t changed = PresentationTest::Cached(gpu) ? width * 4 : width * height * 4;
+		CHECK(gpu.Uploaded() == (frame == 0 ? width * height * 4 : frame == 8 ? changed : 0));
 		uploaded += gpu.Uploaded();
 		op.op = GPU::WINDOW;
 		op.alpha = frame % 2 ? 255 : 192;
