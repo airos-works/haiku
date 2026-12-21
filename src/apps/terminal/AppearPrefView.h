@@ -22,6 +22,7 @@ static const uint32 MSG_COLOR_CHANGED					= 'mcbc';
 
 static const uint32 MSG_TAB_TITLE_SETTING_CHANGED		= 'mtts';
 static const uint32 MSG_WINDOW_TITLE_SETTING_CHANGED	= 'mwts';
+static const uint32 MSG_OPACITY_CHANGED				= 'opac';
 static const uint32 MSG_BLINK_CURSOR_CHANGED			= 'mbcc';
 static const uint32 MSG_ALLOW_BOLD_CHANGED				= 'mabc';
 static const uint32 MSG_USE_OPTION_AS_META_CHANGED		= 'momc';
@@ -68,6 +69,7 @@ private:
 			void				_MarkSelectedFont(const char* family,
 									const char* style, const char* size);
 
+			BMenuField*			fOpacity;
 			BCheckBox*			fBlinkCursor;
 			BCheckBox*			fAllowBold;
 			BCheckBox*			fUseOptionAsMetaKey;

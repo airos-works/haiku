@@ -97,6 +97,17 @@ public:
 
 			void				SetSubpixelAntialiasing(bool subpix);
 			bool				SubpixelAntialiasing() const;
+			void				SetCompositedDesktop(bool composited);
+			void				SetVulkanCompositorEnabled(bool enabled);
+			bool				CompositedDesktop() const;
+			bool				VulkanCompositorEnabled() const;
+			void				SetCompositedShadows(bool shadows);
+			bool				CompositedShadows() const;
+			void				SetCompositedRoundedCorners(bool rounded);
+			bool				CompositedRoundedCorners() const;
+			void				SetCompositedDragTransparency(
+									bool transparent);
+			bool				CompositedDragTransparency() const;
 			void				SetHinting(uint8 hinting);
 			uint8				Hinting() const;
 			void				SetSubpixelAverageWeight(uint8 averageWeight);
@@ -132,6 +143,11 @@ private:
 			int32				fWorkspacesColumns;
 			int32				fWorkspacesRows;
 			BMessage			fWorkspaceMessages[kMaxWorkspaces];
+			bool				fCompositedDesktop;
+			bool				fVulkanCompositorEnabled;
+			bool				fCompositedShadows;
+			bool				fCompositedRoundedCorners;
+			bool				fCompositedDragTransparency;
 			BString				fControlLook;
 			rgb_color			fInactiveColors[kColorWhichCount];
 									// the palette of the other appearance;

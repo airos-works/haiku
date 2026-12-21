@@ -42,6 +42,7 @@ SubDirCcFlags $(defines) ; #-finstrument-functions ; #-fcheck-memory-usage -D_NO
 SubDirC++Flags $(defines) ; #-finstrument-functions ; #-fcheck-memory-usage -D_NO_INLINE_ASM ;
 
 SEARCH_SOURCE += $(appServerDir) ;
+SEARCH_SOURCE += [ FDirName $(appServerDir) compositor ] ;
 SEARCH_SOURCE += [ FDirName $(appServerDir) decorator ] ;
 SEARCH_SOURCE += [ FDirName $(appServerDir) drawing ] ;
 SEARCH_SOURCE += [ FDirName $(appServerDir) drawing Painter ] ;
@@ -100,6 +101,7 @@ local decorator_src =
 	DecorManager.cpp
 	Decorator.cpp
 	DefaultDecorator.cpp
+	RoundedDecorator.cpp
 	DefaultWindowBehaviour.cpp
 	MagneticBorder.cpp
 	TabDecorator.cpp
@@ -124,6 +126,10 @@ SharedLibrary libtestappserver.so :
 	Angle.cpp
 	ClientMemoryAllocator.cpp
 	ClientMessageQueue.cpp
+	Compositor.cpp
+	VulkanCompositor.cpp
+	WindowBuffer.cpp
+	WindowShape.cpp
 	CursorManager.cpp
 	CursorSet.cpp
 	DelayedMessage.cpp
@@ -204,10 +210,10 @@ SharedLibrary libtestappserver.so :
 ;
 
 Includes [ FGristFiles AppServer.cpp BitmapManager.cpp Canvas.cpp
-	ClientMemoryAllocator.cpp Desktop.cpp DesktopSettings.cpp
+	ClientMemoryAllocator.cpp Compositor.cpp Desktop.cpp DesktopSettings.cpp
 	DrawState.cpp DrawingEngine.cpp ServerApp.cpp
 	ServerBitmap.cpp ServerCursor.cpp ServerFont.cpp ServerPicture.cpp
-	ServerWindow.cpp View.cpp Window.cpp WorkspacesView.cpp
+	ServerWindow.cpp View.cpp Window.cpp WindowShape.cpp WorkspacesView.cpp
 	$(decorator_src) $(font_src) ]
 	: [ BuildFeatureAttribute freetype : headers ] ;
 
@@ -255,6 +261,7 @@ SubInclude HAIKU_TOP src tests servers app constrain_clipping_region ;
 SubInclude HAIKU_TOP src tests servers app copy_bits ;
 SubInclude HAIKU_TOP src tests servers app cursor_test ;
 SubInclude HAIKU_TOP src tests servers app desktop_window ;
+SubInclude HAIKU_TOP src tests servers app compositor ;
 SubInclude HAIKU_TOP src tests servers app device_copy_retry ;
 SubInclude HAIKU_TOP src tests servers app direct_window_stale ;
 SubInclude HAIKU_TOP src tests servers app draw_after_children ;

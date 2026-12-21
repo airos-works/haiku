@@ -41,6 +41,10 @@
 // The span between mouse down
 static const bigtime_t kWindowActivationTimeout = 500000LL;
 
+// How much of a window that is being dragged covers what is behind it, when
+// the compositor makes it see-through
+static const uint8 kDraggedWindowAlpha = 192;
+
 
 // #pragma mark - State
 
@@ -216,7 +220,8 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 		:
 		MouseTrackingState(behavior, where, activateOnMouseUp,
 			minimizeCheckOnMouseUp),
-		fDragging(false)
+		fDragging(false),
+		fSeeThrough(false)
 	{
 	}
 
@@ -237,6 +242,8 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 	virtual void ExitState(State* nextState)
 	{
 		MouseTrackingState::ExitState(nextState);
+		if (fSeeThrough)
+			fWindow->SetCompositeAlpha(255);
 		fDragging = false;
 		fDesktop->EndWindowDrag();
 	}
@@ -266,12 +273,22 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 
 			// constrain delta to true change in position
 			delta = fWindow->Frame().LeftTop() - oldLeftTop;
+
+			// Only once the window really moves, as a click on the tab also
+			// starts a drag.
+			if (!fSeeThrough && delta != BPoint(0, 0)
+				&& fDesktop->GetCompositor() != NULL
+				&& DesktopSettings(fDesktop).CompositedDragTransparency()) {
+				fSeeThrough = true;
+				fWindow->SetCompositeAlpha(kDraggedWindowAlpha);
+			}
 		} else
 			delta = BPoint(0, 0);
 	}
 
 private:
 	bool	fDragging;
+	bool	fSeeThrough;
 };
 
 

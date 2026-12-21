@@ -1504,6 +1504,16 @@ TermView::GetFrameSize(float *width, float *height) const
 
 
 void
+TermView::SetBackgroundAlpha(uint8 alpha)
+{
+	if (fFrame.backgroundAlpha == alpha)
+		return;
+	fFrame.backgroundAlpha = alpha;
+	_InvalidateAll();
+}
+
+
+void
 TermView::SetTextColor(rgb_color fore, rgb_color back)
 {
 	fTextBackColor = back;
@@ -3031,9 +3041,11 @@ TermView::_RenderFrame(bool evenIfHidden)
 	// thread, and both at once would take twice the memory in app_server.
 	BRect bitmapBounds(0, 0, width - 1, height - 1);
 	bool newBitmap = false;
-	if (fBitmap == NULL || fBitmap->Bounds() != bitmapBounds) {
+	color_space format = fFrame.backgroundAlpha < 255 ? B_RGBA32 : B_RGB32;
+	if (fBitmap == NULL || fBitmap->Bounds() != bitmapBounds
+		|| fBitmap->ColorSpace() != format) {
 		delete fBitmap;
-		fBitmap = new(std::nothrow) BBitmap(bitmapBounds, B_RGB32);
+		fBitmap = new(std::nothrow) BBitmap(bitmapBounds, format);
 		if (fBitmap == NULL || fBitmap->InitCheck() != B_OK) {
 			delete fBitmap;
 			fBitmap = NULL;
@@ -3105,6 +3117,14 @@ TermView::_Render(BBitmap& target, int32& _firstRow, int32& _lastRow)
 	GlyphAtlasInfo atlas = fGlyphs->Atlas(fGlyphConsumer);
 	uint8* bits = (uint8*)target.Bits();
 	int32 bytesPerRow = target.BytesPerRow();
+
+	// The GL image path uses premultiplied blending. The window surface
+	// needs straight alpha, so use the software image path in this case.
+	if (fFrame.backgroundAlpha < 255 && !fFrame.images.empty()) {
+		fGPUStale = true;
+		return fSoftwareRenderer->Render(fFrame, atlas, bits, bytesPerRow,
+			_firstRow, _lastRow);
+	}
 
 	if (fGPURenderer == NULL || fGPURenderer->IsBroken()) {
 		// no GPU, or it is gone: the processor draws from now on
@@ -3190,7 +3210,9 @@ TermView::Draw(BRect updateRect)
 			BRegion exposed(updateRect);
 			exposed.Exclude(BRect(0, 0, floorf(destination.right),
 				floorf(destination.bottom)));
-			SetHighColor(color_from_value(fFrame.defaultBackground));
+			rgb_color background = color_from_value(fFrame.defaultBackground);
+			background.alpha = fFrame.backgroundAlpha;
+			SetHighColor(background);
 			FillRegion(&exposed);
 		}
 		DrawBitmap(fBitmap, source, destination,

@@ -1,0 +1,77 @@
+#version 450
+// Copyright 2026, air/OS contributors. Distributed under the MIT License.
+// BGRA8, straight alpha. Integer arithmetic matches Compositor's CPU path.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, std430) readonly buffer Sources { uint src[]; };
+layout(binding = 1, std430) buffer Destination { uint dst[]; };
+
+layout(push_constant) uniform Draw {
+	ivec2 origin;
+	uvec2 extent;
+	uint stride;
+	uint op;
+	uint color;
+	uint alpha;
+	uint offset;
+	uint pitch;
+	uint table;
+	uint count;
+	ivec2 corner;
+	uint flip;
+	uint profile;
+} p;
+
+uint edge(int d)
+{
+	if (d < -15) return 0;
+	if (d > 15) return 255;
+	return src[p.profile + uint(d + 15)];
+}
+
+uvec3 channels(uint c)
+{
+	return (uvec3(c) >> uvec3(0, 8, 16)) & 255u;
+}
+
+void main()
+{
+	uvec2 pos = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(pos, p.extent)))
+		return;
+	ivec2 xy = p.origin + ivec2(pos);
+	uint index = uint(xy.y) * p.stride + uint(xy.x);
+	uint pixel = p.color;
+	uint a = p.alpha;
+	if (p.op == 0) {
+		dst[index] = pixel;
+		return;
+	}
+	if (p.op == 4 || p.op == 5) {
+		uint coverage = 0;
+		for (uint i = 0; i < p.count; i++) {
+			uint j = p.table + 4 * i;
+			uint col = edge(xy.x - int(src[j])) * edge(int(src[j+2]) - xy.x) / 255;
+			uint row = edge(xy.y - int(src[j+1])) * edge(int(src[j+3]) - xy.y) / 255;
+			coverage = max(coverage, row * col);
+		}
+		a = (coverage / 255) * a / 255;
+	} else {
+		pixel = src[p.offset + pos.y * p.pitch + pos.x];
+		if (p.op == 1 && a == 255) {
+			dst[index] = pixel;
+			return;
+		}
+		if (p.op == 2)
+			a = a * (pixel >> 24) / 255;
+		if (p.op == 3) {
+			uvec2 uv = uvec2(xy - p.corner);
+			if ((p.flip & 1) != 0) uv.x = p.count - 1 - uv.x;
+			if ((p.flip & 2) != 0) uv.y = p.count - 1 - uv.y;
+			a = a * src[p.table + uv.y * p.count + uv.x] / 255;
+		}
+	}
+	uint old = dst[index];
+	uvec3 rgb = (channels(pixel) * a + channels(old) * (255 - a)
+		+ (p.op == 4 ? 0u : 127u)) / 255;
+	dst[index] = (old & 0xff000000u) | rgb.x | (rgb.y << 8) | (rgb.z << 16);
+}

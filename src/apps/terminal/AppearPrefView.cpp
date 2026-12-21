@@ -44,6 +44,19 @@ AppearancePrefView::AppearancePrefView(const char* name,
 	BGroupView(name, B_VERTICAL, 5),
 	fTerminalMessenger(messenger)
 {
+	BPopUpMenu* opacity = new BPopUpMenu("opacity");
+	for (int32 percent = 100; percent >= 50; percent -= 5) {
+		BMessage* message = new BMessage(MSG_OPACITY_CHANGED);
+		message->AddInt32("percent", percent);
+		BString label;
+		label << percent << "%";
+		opacity->AddItem(new BMenuItem(label, message));
+	}
+	fOpacity = new BMenuField(B_TRANSLATE("Background opacity:"), opacity);
+	fOpacity->SetAlignment(B_ALIGN_RIGHT);
+	fOpacity->SetEnabled(is_composited_desktop());
+	fOpacity->SetToolTip(B_TRANSLATE("Requires window compositing in Appearance."));
+
 	fBlinkCursor = new BCheckBox(
 		B_TRANSLATE("Blinking cursor"),
 			new BMessage(MSG_BLINK_CURSOR_CHANGED));
@@ -117,6 +130,8 @@ AppearancePrefView::AppearancePrefView(const char* name,
 			.Add(fFontField->CreateMenuBarLayoutItem(), 1, 3)
 			.Add(fEncodingField->CreateLabelLayoutItem(), 0, 4)
 			.Add(fEncodingField->CreateMenuBarLayoutItem(), 1, 4)
+			.Add(fOpacity->CreateLabelLayoutItem(), 0, 5)
+			.Add(fOpacity->CreateMenuBarLayoutItem(), 1, 5)
 			.End()
 		.AddGlue()
 		.Add(fBlinkCursor)
@@ -143,6 +158,10 @@ AppearancePrefView::Revert()
 	fTabTitle->SetText(pref->getString(PREF_TAB_TITLE));
 	fWindowTitle->SetText(pref->getString(PREF_WINDOW_TITLE));
 
+	int32 percent = pref->getInt32(PREF_BACKGROUND_OPACITY);
+	if (percent < 50 || percent > 100)
+		percent = 100;
+	fOpacity->Menu()->ItemAt((100 - percent) / 5)->SetMarked(true);
 	fBlinkCursor->SetValue(pref->getBool(PREF_BLINK_CURSOR));
 	fAllowBold->SetValue(pref->getBool(PREF_ALLOW_BOLD));
 	fUseOptionAsMetaKey->SetValue(pref->getBool(PREF_USE_OPTION_AS_META));
@@ -165,6 +184,7 @@ AppearancePrefView::AttachedToWindow()
 {
 	fTabTitle->SetTarget(this);
 	fWindowTitle->SetTarget(this);
+	fOpacity->Menu()->SetTargetForItems(this);
 	fBlinkCursor->SetTarget(this);
 	fAllowBold->SetTarget(this);
 	fUseOptionAsMetaKey->SetTarget(this);
@@ -238,6 +258,18 @@ AppearancePrefView::MessageReceived(BMessage* msg)
 				modified = true;
 			}
 
+			break;
+		}
+
+		case MSG_OPACITY_CHANGED:
+		{
+			int32 percent = msg->GetInt32("percent", 100);
+			PrefHandler* pref = PrefHandler::Default();
+			if (percent >= 50 && percent <= 100
+				&& pref->getInt32(PREF_BACKGROUND_OPACITY) != percent) {
+				pref->setInt32(PREF_BACKGROUND_OPACITY, percent);
+				modified = true;
+			}
 			break;
 		}
 

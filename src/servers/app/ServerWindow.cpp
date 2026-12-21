@@ -61,6 +61,7 @@
 #include "BBitmapBuffer.h"
 #include "BitmapManager.h"
 #include "ClientMessageQueue.h"
+#include "Compositor.h"
 #include "Desktop.h"
 #include "DirectWindowInfo.h"
 #include "DrawingEngine.h"
@@ -75,6 +76,7 @@
 #include "ServerPicture.h"
 #include "ServerProtocol.h"
 #include "Window.h"
+#include "WindowBuffer.h"
 #include "WorkspacesView.h"
 
 
@@ -1278,7 +1280,7 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				stale.Include(rect);
 			}
 			// only where the window may draw into the frame buffer now
-			if (fDirectWindowInfo.IsSet()) {
+			if (fDirectWindowInfo.IsSet() && fWindow->BufferInterface() == NULL) {
 				BRegion clipping;
 				fDirectWindowInfo->GetClipping(clipping);
 				stale.IntersectWith(&clipping);
@@ -4770,10 +4772,26 @@ Window*
 ServerWindow::MakeWindow(BRect frame, const char* name,
 	window_look look, window_feel feel, uint32 flags, uint32 workspace)
 {
-	// The non-offscreen ServerWindow uses the DrawingEngine instance from
-	// the desktop.
-	return new(std::nothrow) ::Window(frame, name, look, feel, flags,
-		workspace, this, fDesktop->HWInterface()->CreateDrawingEngine());
+	Compositor* compositor = fDesktop->GetCompositor();
+	if (compositor == NULL) {
+		// The non-offscreen ServerWindow uses the DrawingEngine instance from
+		// the desktop.
+		return new(std::nothrow) ::Window(frame, name, look, feel, flags,
+			workspace, this, fDesktop->HWInterface()->CreateDrawingEngine());
+	}
+
+	// When compositing, it draws to a buffer of its own.
+	ObjectDeleter<WindowBufferHWInterface> interface(
+		new(std::nothrow) WindowBufferHWInterface(compositor));
+	if (!interface.IsSet() || interface->Initialize() != B_OK)
+		return NULL;
+
+	::Window* window = new(std::nothrow) ::Window(frame, name, look, feel, flags,
+		workspace, this, interface->CreateDrawingEngine());
+	if (window != NULL)
+		window->SetBufferInterface(interface.Detach());
+
+	return window;
 }
 
 
@@ -4812,13 +4830,37 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 	STRACE(("HandleDirectConnection(bufferState = %" B_PRId32 ", driverState = "
 		"%" B_PRId32 ")\n", bufferState, driverState));
 
-	status_t status = fDirectWindowInfo->SetState(
-		(direct_buffer_state)bufferState, (direct_driver_state)driverState,
-		graphicsCard->FrontBuffer(), fWindow->Frame(),
-		fWindow->VisibleContentRegion(),
-		devicePixels ? graphicsCard->RenderScale() : 0,
-		devicePixels && graphicsCard->IsDoubleBuffered()
-			? graphicsCard->BackBuffer() : NULL);
+	status_t status;
+	WindowBuffer* buffer = NULL;
+	if (fWindow->BufferInterface() != NULL) {
+		buffer = const_cast<WindowBuffer*>(
+			&fWindow->BufferInterface()->Buffer());
+	}
+	if (buffer != NULL && buffer->HasScreenLayout() && buffer->Area() >= 0) {
+		// When compositing, the application draws to the window's buffer,
+		// which is laid out like the screen, and the compositor puts that on
+		// the screen like everything else. Everything else is as without
+		// compositing, screen coordinates included.
+		// SetState converts logical clipping to device pixels once.
+		status = fDirectWindowInfo->SetState(
+			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
+			buffer, fWindow->Frame(), fWindow->VisibleContentRegion(),
+			devicePixels ? graphicsCard->RenderScale() : 0,
+			NULL, buffer->Area());
+	} else if (buffer != NULL
+		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
+		// There is nothing to draw to yet: the buffer gets its layout when
+		// the clipping is rebuilt, which comes first.
+		return;
+	} else {
+		status = fDirectWindowInfo->SetState(
+			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
+			graphicsCard->FrontBuffer(), fWindow->Frame(),
+			fWindow->VisibleContentRegion(),
+			devicePixels ? graphicsCard->RenderScale() : 0,
+			devicePixels && graphicsCard->IsDoubleBuffered()
+				? graphicsCard->BackBuffer() : NULL);
+	}
 
 	if (status != B_OK) {
 		char errorString[256];

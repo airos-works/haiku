@@ -19,6 +19,7 @@ local decorator_src =
 	DecorManager.cpp
 	Decorator.cpp
 	DefaultDecorator.cpp
+	RoundedDecorator.cpp
 	DefaultWindowBehaviour.cpp
 	MagneticBorder.cpp
 	TabDecorator.cpp
@@ -46,19 +47,19 @@ if [ FIsBuildFeatureEnabled fontconfig ] {
 	SubDirC++Flags -DFONTCONFIG_ENABLED ;
 	UseBuildFeatureHeaders fontconfig ;
 	Includes [ FGristFiles AppServer.cpp BitmapManager.cpp Canvas.cpp
-	ClientMemoryAllocator.cpp Desktop.cpp DesktopSettings.cpp
+	ClientMemoryAllocator.cpp Compositor.cpp Desktop.cpp DesktopSettings.cpp
 	DrawState.cpp DrawingEngine.cpp Layer.cpp PictureBoundingBoxPlayer.cpp
 	ServerApp.cpp ServerBitmap.cpp ServerCursor.cpp ServerFont.cpp
-	ServerPicture.cpp ServerWindow.cpp View.cpp Window.cpp WorkspacesView.cpp
+	ServerPicture.cpp ServerWindow.cpp View.cpp Window.cpp WindowShape.cpp WorkspacesView.cpp
 	$(decorator_src) $(font_src) ]
 	: [ BuildFeatureAttribute freetype : headers ]
 	  [ BuildFeatureAttribute fontconfig : headers ] ;
 } else {
 	Includes [ FGristFiles AppServer.cpp BitmapManager.cpp Canvas.cpp
-	ClientMemoryAllocator.cpp Desktop.cpp DesktopSettings.cpp
+	ClientMemoryAllocator.cpp Compositor.cpp Desktop.cpp DesktopSettings.cpp
 	DrawState.cpp DrawingEngine.cpp Layer.cpp PictureBoundingBoxPlayer.cpp
 	ServerApp.cpp ServerBitmap.cpp ServerCursor.cpp ServerFont.cpp
-	ServerPicture.cpp ServerWindow.cpp View.cpp Window.cpp WorkspacesView.cpp
+	ServerPicture.cpp ServerWindow.cpp View.cpp Window.cpp WindowShape.cpp WorkspacesView.cpp
 	$(decorator_src) $(font_src) ]
 	: [ BuildFeatureAttribute freetype : headers ] ;
 }
@@ -71,6 +72,8 @@ Application app_server :
 	Canvas.cpp
 	ClientMemoryAllocator.cpp
 	ClientMessageQueue.cpp
+	Compositor.cpp
+	VulkanCompositor.cpp
 	CursorManager.cpp
 	CursorSet.cpp
 	DelayedMessage.cpp
@@ -107,7 +110,9 @@ Application app_server :
 	View.cpp
 	VirtualScreen.cpp
 	Window.cpp
+	WindowBuffer.cpp
 	WindowList.cpp
+	WindowShape.cpp
 	Workspace.cpp
 	WorkspacesView.cpp
 
@@ -130,6 +135,8 @@ Application app_server :
 
 SEARCH on [ FGristFiles $(decorator_src) ] = [ FDirName $(HAIKU_TOP) src servers app decorator ] ;
 SEARCH on [ FGristFiles $(font_src) ] = [ FDirName $(HAIKU_TOP) src servers app font ] ;
+SEARCH on [ FGristFiles VulkanCompositor.cpp ]
+	= [ FDirName $(HAIKU_TOP) src servers app compositor ] ;
 SEARCH on [ FGristFiles EmojiTables.cpp ]
 	= [ FDirName $(HAIKU_TOP) src kits shared ] ;
 

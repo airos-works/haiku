@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src tests servers app compositor ;
+
+local source = [ FDirName $(HAIKU_TOP) src servers app compositor ] ;
+UseHeaders $(source) ;
+SEARCH_SOURCE += $(source) ;
+
+SimpleTest vulkan_compositor_test :
+	VulkanCompositorTest.cpp VulkanCompositor.cpp
+	: [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;

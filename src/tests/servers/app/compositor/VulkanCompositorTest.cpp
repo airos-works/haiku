@@ -1,0 +1,318 @@
+/*
+ * Copyright 2026, air/OS contributors. Distributed under the MIT License.
+ */
+#include "VulkanCompositor.h"
+
+#include <pthread.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <algorithm>
+#include <chrono>
+#include <vector>
+
+typedef VulkanCompositor GPU;
+
+
+// Fail without opening a debugger on an unattended test machine.
+#define CHECK(condition) do { if (!(condition)) { \
+	fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #condition); \
+	exit(1); \
+} } while (0)
+
+
+static uint32_t
+blend(uint32_t pixel, uint32_t under, unsigned alpha, bool round = true)
+{
+	uint32_t result = under & 0xff000000;
+	for (int shift = 0; shift < 24; shift += 8) {
+		unsigned a = (pixel >> shift) & 255;
+		unsigned b = (under >> shift) & 255;
+		result |= ((a * alpha + b * (255 - alpha) + (round ? 127 : 0)) / 255) << shift;
+	}
+	return result;
+}
+
+
+typedef std::chrono::steady_clock Clock;
+
+
+static double
+milliseconds(Clock::time_point start)
+{
+	return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+
+// Approximate the CPU compositor's opaque copy and uniform-alpha blend
+// with eight persistent workers. Both tests omit clipping and presentation.
+struct Band {
+	pthread_barrier_t* barrier;
+	const uint32_t* back;
+	const uint32_t* window;
+	uint32_t* pixels;
+	int start, end;
+	unsigned alpha;
+};
+
+
+static void*
+draw_band(void* data)
+{
+	Band& band = *(Band*)data;
+	for (;;) {
+		pthread_barrier_wait(band.barrier);
+		if (!band.alpha)
+			return NULL;
+		memcpy(band.pixels + band.start, band.back + band.start,
+			(band.end - band.start) * 4);
+		for (int i = band.start; i < band.end; i++) {
+			uint8_t* dst = (uint8_t*)&band.pixels[i];
+			const uint8_t* src = (const uint8_t*)&band.window[i];
+			for (int j = 0; j < 3; j++)
+				dst[j] = (src[j] * band.alpha + dst[j] * (255 - band.alpha) + 127) / 255;
+		}
+		pthread_barrier_wait(band.barrier);
+	}
+}
+
+
+// The output must be usable by the existing screen observer and display
+// flush. Include the copy out of mapped memory. Neither path includes scanout.
+static void
+measure(GPU& gpu, int width, int height, bool update)
+{
+	const int count = width * height;
+	std::vector<uint32_t> back(count), window(count), result(count), reference(count);
+	for (int i = 0; i < count; i++) {
+		back[i] = 0xff000000u | (i * 0x67131u);
+		window[i] = i * 0x31251975u;
+	}
+	std::vector<double> cpu, compute, output, total, parallel, resident;
+	const int workers = 8;
+	pthread_barrier_t barrier;
+	pthread_t threads[workers];
+	Band bands[workers];
+	CHECK(pthread_barrier_init(&barrier, NULL, workers + 1) == 0);
+	for (int n = 0; n < workers; n++) {
+		bands[n] = {&barrier, back.data(), window.data(), result.data(),
+			count * n / workers, count * (n + 1) / workers, 0};
+		CHECK(pthread_create(&threads[n], NULL, draw_band, bands + n) == 0);
+	}
+	for (int i = -5; i < 30; i++) {
+		unsigned alpha = 192 + (i & 1);
+		if (update)
+			window[(i + 5) * width] ^= 0x00ffffff;
+		auto start = Clock::now();
+		memcpy(reference.data(), back.data(), count * 4);
+		for (int j = 0; j < count; j++)
+			reference[j] = blend(window[j], reference[j], alpha);
+		double cpuTime = milliseconds(start);
+		start = Clock::now();
+		for (Band& band : bands)
+			band.alpha = alpha;
+		pthread_barrier_wait(&barrier);
+		pthread_barrier_wait(&barrier);
+		double parallelTime = milliseconds(start);
+		CHECK(result == reference);
+		auto render = [&](bool readBack, int revision) {
+			start = Clock::now();
+			CHECK(gpu.Begin(width, height, count * 2));
+			GPU::Draw d = {};
+			d.width = d.pitch = width;
+			d.height = height;
+			d.alpha = 255;
+			d.op = GPU::WINDOW;
+			CHECK(gpu.Surface(2, 1, back.data(), width, height, width * 4, d.offset));
+			CHECK(gpu.Dispatch(d));
+			gpu.Barrier();
+			d.alpha = alpha;
+			CHECK(gpu.Surface(3, update ? revision : 1, window.data(),
+				width, height, width * 4, d.offset));
+			CHECK(gpu.Dispatch(d));
+			CHECK(gpu.Finish(readBack));
+		};
+		if (gpu.IsDiscrete()) {
+			render(false, 20 + 2 * i);
+			if (i >= 0)
+				resident.push_back(milliseconds(start));
+		}
+		render(true, 21 + 2 * i);
+		double submitTime = milliseconds(start);
+		memcpy(result.data(), gpu.Pixels(), count * 4);
+		double duration = milliseconds(start);
+		CHECK(result == reference);
+		if (i >= 0) {
+			CHECK(gpu.Uploaded() == (update ? uint64_t(count) * 4 : 0));
+			parallel.push_back(parallelTime);
+			cpu.push_back(cpuTime);
+			compute.push_back(submitTime);
+			output.push_back(duration - submitTime);
+			total.push_back(duration);
+		}
+	}
+	for (Band& band : bands)
+		band.alpha = 0;
+	pthread_barrier_wait(&barrier);
+	for (pthread_t thread : threads)
+		CHECK(pthread_join(thread, NULL) == 0);
+	CHECK(pthread_barrier_destroy(&barrier) == 0);
+	for (auto* times : {&cpu, &parallel, &compute, &output, &total, &resident})
+		std::sort(times->begin(), times->end());
+	printf("%dx%d %s, 30 samples (ms): scalar reference %.3f, 8 bands %.3f, "
+		"dispatch + fence %.3f, copy out %.3f, GPU total median %.3f p95 %.3f\n",
+		width, height, update ? "one layer updated" : "cached", cpu[15],
+		parallel[15], compute[15], output[15], total[15], total[28]);
+	if (!resident.empty())
+		printf("  separate submission leaving output in VRAM (no presentation): %.3f ms\n",
+			resident[15]);
+}
+
+
+// Abandoning a partially recorded frame must never leave stale VRAM
+// tagged with a new revision. Check a partial readback at nonzero y too.
+static void
+check_partial(GPU& gpu)
+{
+	GPU::Draw draw = {};
+	draw.op = GPU::WINDOW;
+	draw.alpha = 255;
+	draw.width = draw.pitch = 3;
+	draw.height = 1;
+	draw.x = 1;
+	draw.y = 3;
+	uint32_t row[] = {0xff312053, 0xff066242, 0xff031273};
+	for (int i = 0; i < 4; i++) {
+		CHECK(gpu.Begin(5, 7, 3));
+		if (i == 1 || i == 3)
+			row[0]++;
+		CHECK(gpu.Surface(1, i == 0 ? 1 : (i == 3 ? 0 : 2), row, 3, 1, 12, draw.offset));
+		CHECK(gpu.Dispatch(draw));
+		if (i == 1)
+			continue;
+		CHECK(gpu.Finish());
+		CHECK(memcmp(gpu.Pixels() + 16, row, sizeof(row)) == 0);
+	}
+}
+
+
+int
+main(int argc, char** argv)
+{
+	setvbuf(stdout, NULL, _IONBF, 0);
+	GPU gpu;
+	if (!gpu.Init(argc == 2 && strcmp(argv[1], "--software") == 0)) {
+		fprintf(stderr, "No eligible Vulkan device\n");
+		return 77;
+	}
+	printf("Vulkan device: %s\n", gpu.Name());
+	if (argc == 2 && strcmp(argv[1], "--bench") == 0) {
+		// Repeat cached layers after the upload workload. Device clock
+		// changes can otherwise hide much of the benefit of caching.
+		for (bool update : {false, true, false}) {
+			measure(gpu, 800, 600, update);
+			measure(gpu, 1920, 1080, update);
+			measure(gpu, 3840, 2160, update);
+		}
+		return 0;
+	}
+	check_partial(gpu);
+	const int width = 813, height = 517, pitch = width + 11;
+	std::vector<uint32_t> pixels(pitch * height);
+	for (size_t i = 0; i < pixels.size(); i++)
+		pixels[i] = 0x369dea0fU * (i + 1);
+
+	CHECK(!gpu.Begin(65536, 65536, 0));
+	CHECK(!gpu.Begin(width, height, UINT64_MAX));
+	uint8_t mask[] = {0, 32, 89, 255};
+	uint8_t profile[31];
+	for (int i = 0; i < 31; i++)
+		profile[i] = i * 8;
+
+	const int frames = 24;
+	uint64_t uploaded = 0;
+	auto start = std::chrono::steady_clock::now();
+	for (int frame = 0; frame < frames; frame++) {
+		if (frame == 8)
+			pixels[31] ^= 0xdeadbeef;
+		CHECK(gpu.Begin(width, height, width * height));
+		GPU::Draw op = {};
+		op.width = width;
+		op.height = height;
+		op.color = 0xff21a436;
+		CHECK(gpu.Dispatch(op));
+		gpu.Barrier();
+		CHECK(gpu.Surface(1, frame < 8 ? 1 : 2, pixels.data(), width, height,
+			pitch * 4, op.offset));
+		CHECK(gpu.Uploaded() == (frame == 0 || frame == 8 ? width * height * 4 : 0));
+		uploaded += gpu.Uploaded();
+		op.op = GPU::WINDOW;
+		op.alpha = frame % 2 ? 255 : 192;
+		op.pitch = width;
+		op.x = frame;
+		CHECK(frame == 0 || !gpu.Dispatch(op));
+		op.width -= frame;
+		CHECK(gpu.Dispatch(op));
+		gpu.Barrier();
+		GPU::Draw clear = op;
+		clear.op = GPU::PIXELS;
+		clear.height = 64;
+		clear.alpha = 217;
+		CHECK(gpu.Dispatch(clear));
+		gpu.Barrier();
+
+		GPU::Draw edge = op;
+		edge.op = GPU::CORNER;
+		edge.width = edge.height = edge.count = 2;
+		edge.cornerX = frame;
+		edge.flip = frame % 4;
+		CHECK(gpu.Table(mask, 4, edge.table));
+		CHECK(gpu.Dispatch(edge));
+		gpu.Barrier();
+
+		GPU::Draw shadow = {};
+		shadow.op = frame % 2 ? GPU::GLOW : GPU::SHADOW;
+		shadow.color = frame % 2 ? 0xffcadacf : 0;
+		shadow.x = 50;
+		shadow.y = 20;
+		shadow.width = shadow.height = 5;
+		shadow.count = 1;
+		shadow.alpha = 96;
+		CHECK(gpu.Table(profile, 31, shadow.profile));
+		CHECK(gpu.Rect(51, 21, 80, 65, shadow.table));
+		CHECK(gpu.Dispatch(shadow));
+		CHECK(gpu.Finish());
+
+		for (int y = 0; y < height; y++) {
+			for (int x = 0; x < width; x++) {
+				uint32_t expected = op.color;
+				if (x >= frame) {
+					int column = x - frame;
+					uint32_t pixel = pixels[y * pitch + column];
+					expected = op.alpha == 255 ? pixel : blend(pixel, expected, op.alpha);
+					if (y < 64)
+						expected = blend(pixel, expected, (pixel >> 24) * clear.alpha / 255);
+					if (column < 2 && y < 2) {
+						unsigned index = (y * 2 + column) ^ edge.flip;
+						expected = blend(pixel, expected, mask[index] * edge.alpha / 255);
+					}
+					if (x >= 50 && x < 55 && y >= 20 && y < 25) {
+						unsigned a = profile[x - 51 + 15] * profile[y - 21 + 15] / 255;
+						expected = blend(shadow.color, expected, a * shadow.alpha / 255,
+							shadow.op == GPU::GLOW);
+					}
+				}
+				if (gpu.Pixels()[y * width + x] != expected) {
+					fprintf(stderr, "frame %d (%d, %d): %08x expected %08x\n",
+						frame, x, y, gpu.Pixels()[y * width + x], expected);
+					return 1;
+				}
+			}
+		}
+	}
+	double elapsed = std::chrono::duration<double, std::milli>(
+		std::chrono::steady_clock::now() - start).count();
+	printf("PASS: %d frames, %d pixels checked, %llu bytes uploaded, %.1f ms including reference\n",
+		frames, frames * width * height, (unsigned long long)uploaded, elapsed);
+	return 0;
+}

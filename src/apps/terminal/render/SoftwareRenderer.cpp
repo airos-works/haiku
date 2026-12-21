@@ -26,7 +26,21 @@ blend(uint32 destination, uint32 color, uint32 alpha)
 {
 	if (alpha >= 255)
 		return opaque(color);
+	if (alpha == 0)
+		return destination;
 	uint32 inverse = 255 - alpha;
+	if ((destination >> 24) != 255) {
+		// Straight-alpha source over a translucent background.
+		uint32 below = (destination >> 24) * inverse;
+		uint32 weight = alpha * 255 + below;
+		uint32 result = ((weight + 127) / 255) << 24;
+		for (int shift = 0; shift < 24; shift += 8) {
+			uint32 sum = ((color >> shift) & 255) * alpha * 255
+				+ ((destination >> shift) & 255) * below;
+			result |= ((sum + weight / 2) / weight) << shift;
+		}
+		return result;
+	}
 	uint32 red = (((color >> 16) & 0xff) * alpha
 		+ ((destination >> 16) & 0xff) * inverse + 127) / 255;
 	uint32 green = (((color >> 8) & 0xff) * alpha
@@ -54,6 +68,15 @@ render_color_glyph(const uint32* source, int32 sourcePixelsPerRow,
 			// faint text makes the glyph translucent
 			if (alpha < 255)
 				a = a * alpha / 255;
+			if ((to[x] >> 24) != 255) {
+				uint32 straight = 0;
+				for (int shift = 0; shift < 24; shift += 8) {
+					uint32 c = (pixel >> shift) & 255;
+					straight |= std::min(255u, c * 255 / (pixel >> 24)) << shift;
+				}
+				to[x] = blend(to[x], straight, a);
+				continue;
+			}
 			uint32 channels[3];
 			for (int32 c = 0; c < 3; c++) {
 				uint32 value = (pixel >> (8 * c)) & 0xff;
@@ -72,9 +95,9 @@ render_color_glyph(const uint32* source, int32 sourcePixelsPerRow,
 
 static void
 fill_rect(uint32* bits, int32 pixelsPerRow, int32 left, int32 top,
-	int32 right, int32 bottom, uint32 color)
+	int32 right, int32 bottom, uint32 color, uint8 alpha = 255)
 {
-	uint32 value = opaque(color);
+	uint32 value = (uint32(alpha) << 24) | (color & 0xffffff);
 	for (int32 y = top; y < bottom; y++) {
 		uint32* row = bits + (size_t)y * pixelsPerRow;
 		for (int32 x = left; x < right; x++)
@@ -361,7 +384,7 @@ render_row(const RenderFrame& frame, const GlyphAtlasInfo& atlas,
 	// backgrounds
 	if (rowImages) {
 		fill_rect(bits, pixelsPerRow, 0, top, gridWidth, bottom,
-			frame.defaultBackground);
+			frame.defaultBackground, frame.backgroundAlpha);
 		render_images(frame, bits, pixelsPerRow, top, bottom, INT32_MIN,
 			kBelowBackgroundsZ - 1);
 	}
@@ -372,7 +395,8 @@ render_row(const RenderFrame& frame, const GlyphAtlasInfo& atlas,
 		int32 left = column * cellWidth;
 		fill_rect(bits, pixelsPerRow, left, top,
 			std::min(left + cellWidth, frame.width), bottom,
-			cell.background);
+			cell.background, (cell.flags & RENDER_DEFAULT_BACKGROUND) != 0
+				? frame.backgroundAlpha : 255);
 	}
 	if (rowImages) {
 		render_images(frame, bits, pixelsPerRow, top, bottom,
@@ -538,10 +562,10 @@ SoftwareRenderer::Render(const RenderFrame& frame,
 	if (frame.allDirty) {
 		// the margins right of and below the cells
 		fill_rect(bits, pixelsPerRow, gridWidth, 0, frame.width, frame.height,
-			frame.defaultBackground);
+			frame.defaultBackground, frame.backgroundAlpha);
 		int32 gridBottom = std::min(frame.height, frame.rows * cellHeight);
 		fill_rect(bits, pixelsPerRow, 0, gridBottom, gridWidth, frame.height,
-			frame.defaultBackground);
+			frame.defaultBackground, frame.backgroundAlpha);
 	}
 
 	fRows.clear();

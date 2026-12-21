@@ -1,0 +1,524 @@
+/*
+ * Copyright 2026, air/OS contributors. Distributed under the MIT License.
+ */
+#include "VulkanCompositor.h"
+
+#include <algorithm>
+#include <dlfcn.h>
+#include <string.h>
+
+#include "Blend.inc"
+
+
+// The beginning of the source buffer holds this frame's small coverage
+// tables and shadow rectangles. The remaining space caches window contents.
+static const uint32_t kTableWords = 65536;
+static const uint32_t kMaxWords = 32 * 1024 * 1024;
+static_assert(sizeof(VulkanCompositor::Draw) == 64, "Blend.comp push constants");
+
+
+VulkanCompositor::VulkanCompositor()
+{
+}
+
+
+VulkanCompositor::~VulkanCompositor()
+{
+	// A stalled driver must never hold up the desktop or see freed memory.
+	// Quarantine this single context until process exit on a fence timeout.
+	if (fPending)
+		return;
+	if (fDevice != VK_NULL_HANDLE && fAPI.DestroyDevice != NULL) {
+		if (fFence)
+			fAPI.DestroyFence(fDevice, fFence, NULL);
+		if (fCommandPool)
+			fAPI.DestroyCommandPool(fDevice, fCommandPool, NULL);
+		if (fPipeline)
+			fAPI.DestroyPipeline(fDevice, fPipeline, NULL);
+		if (fPipelineLayout)
+			fAPI.DestroyPipelineLayout(fDevice, fPipelineLayout, NULL);
+		if (fPool)
+			fAPI.DestroyDescriptorPool(fDevice, fPool, NULL);
+		if (fLayout)
+			fAPI.DestroyDescriptorSetLayout(fDevice, fLayout, NULL);
+		_Free(fSource);
+		_Free(fOutput);
+		_Free(fLocalSource);
+		_Free(fLocalOutput);
+		fAPI.DestroyDevice(fDevice, NULL);
+	}
+	if (fInstance && fInstanceAPI.DestroyInstance)
+		fInstanceAPI.DestroyInstance(fInstance, NULL);
+	if (fLibrary)
+		dlclose(fLibrary);
+}
+
+
+bool
+VulkanCompositor::_Check(VkResult result)
+{
+	if (result != VK_SUCCESS)
+		fFailed = true;
+	return !fFailed;
+}
+
+
+bool
+VulkanCompositor::_OpenDevice(bool allowSoftware)
+{
+	fLibrary = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+	if (!fLibrary)
+		fLibrary = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+	if (!fLibrary)
+		return false;
+	auto get = (PFN_vkGetInstanceProcAddr)dlsym(fLibrary, "vkGetInstanceProcAddr");
+	if (!get)
+		return false;
+	auto create = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance");
+	VkInstanceCreateInfo instance = {};
+	instance.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+	if (!create || !_Check(create(&instance, NULL, &fInstance)))
+		return false;
+
+#define LOAD(name) \
+	fInstanceAPI.name = (PFN_vk##name)get(fInstance, "vk" #name); \
+	if (!fInstanceAPI.name) return false;
+	VULKAN_INSTANCE_FUNCTIONS(LOAD)
+#undef LOAD
+
+	uint32_t count = 0;
+	if (!_Check(fInstanceAPI.EnumeratePhysicalDevices(fInstance, &count, NULL))
+		|| count == 0)
+		return false;
+	std::vector<VkPhysicalDevice> devices(count);
+	if (!_Check(fInstanceAPI.EnumeratePhysicalDevices(fInstance, &count, devices.data())))
+		return false;
+	for (VkPhysicalDevice device : devices) {
+		fInstanceAPI.GetPhysicalDeviceProperties(device, &fProperties);
+		if (!allowSoftware && fProperties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+			&& fProperties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+			&& fProperties.deviceType != VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU)
+			continue;
+		uint32_t families = 0;
+		fInstanceAPI.GetPhysicalDeviceQueueFamilyProperties(device, &families, NULL);
+		std::vector<VkQueueFamilyProperties> queues(families);
+		fInstanceAPI.GetPhysicalDeviceQueueFamilyProperties(device, &families, queues.data());
+		for (uint32_t i = 0; i < families; i++) {
+			if ((queues[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
+				fPhysical = device;
+				fFamily = i;
+				break;
+			}
+		}
+		if (fPhysical)
+			break;
+	}
+	if (!fPhysical)
+		return false;
+	fInstanceAPI.GetPhysicalDeviceMemoryProperties(fPhysical, &fMemory);
+	fDiscrete = fProperties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+
+	float priority = 1;
+	VkDeviceQueueCreateInfo q = {};
+	q.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+	q.queueFamilyIndex = fFamily;
+	q.queueCount = 1;
+	q.pQueuePriorities = &priority;
+	VkDeviceCreateInfo info = {};
+	info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+	info.queueCreateInfoCount = 1;
+	info.pQueueCreateInfos = &q;
+	if (!_Check(fInstanceAPI.CreateDevice(fPhysical, &info, NULL, &fDevice)))
+		return false;
+
+#define LOAD(name) \
+	fAPI.name = (PFN_vk##name)fInstanceAPI.GetDeviceProcAddr(fDevice, "vk" #name); \
+	if (!fAPI.name) return false;
+	VULKAN_DEVICE_FUNCTIONS(LOAD)
+#undef LOAD
+	fAPI.GetDeviceQueue(fDevice, fFamily, 0, &fQueue);
+	return true;
+}
+
+
+bool
+VulkanCompositor::_CreatePipeline()
+{
+	VkDescriptorSetLayoutBinding bindings[2] = {};
+	for (int i = 0; i < 2; i++) {
+		bindings[i].binding = i;
+		bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[i].descriptorCount = 1;
+		bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	VkDescriptorSetLayoutCreateInfo layout = {};
+	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	layout.bindingCount = 2;
+	layout.pBindings = bindings;
+	if (!_Check(fAPI.CreateDescriptorSetLayout(fDevice, &layout, NULL, &fLayout)))
+		return false;
+	VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
+	VkDescriptorPoolCreateInfo pool = {};
+	pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	pool.maxSets = pool.poolSizeCount = 1;
+	pool.pPoolSizes = &size;
+	if (!_Check(fAPI.CreateDescriptorPool(fDevice, &pool, NULL, &fPool)))
+		return false;
+	VkDescriptorSetAllocateInfo set = {};
+	set.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	set.descriptorPool = fPool;
+	set.descriptorSetCount = 1;
+	set.pSetLayouts = &fLayout;
+	if (!_Check(fAPI.AllocateDescriptorSets(fDevice, &set, &fSet)))
+		return false;
+
+	VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Draw)};
+	VkPipelineLayoutCreateInfo pl = {};
+	pl.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	pl.setLayoutCount = pl.pushConstantRangeCount = 1;
+	pl.pSetLayouts = &fLayout;
+	pl.pPushConstantRanges = &range;
+	if (!_Check(fAPI.CreatePipelineLayout(fDevice, &pl, NULL, &fPipelineLayout)))
+		return false;
+
+	VkShaderModuleCreateInfo module = {};
+	module.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	module.codeSize = sizeof(kBlendShader);
+	module.pCode = kBlendShader;
+	VkComputePipelineCreateInfo pipeline = {};
+	pipeline.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	pipeline.layout = fPipelineLayout;
+	pipeline.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pipeline.stage.pName = "main";
+	if (!_Check(fAPI.CreateShaderModule(fDevice, &module, NULL, &pipeline.stage.module)))
+		return false;
+	VkResult result = fAPI.CreateComputePipelines(fDevice, VK_NULL_HANDLE, 1,
+		&pipeline, NULL, &fPipeline);
+	fAPI.DestroyShaderModule(fDevice, pipeline.stage.module, NULL);
+	return _Check(result);
+}
+
+
+bool
+VulkanCompositor::Init(bool allowSoftware)
+{
+	if (!_OpenDevice(allowSoftware) || !_CreatePipeline())
+		return false;
+	VkCommandPoolCreateInfo pool = {};
+	pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	pool.queueFamilyIndex = fFamily;
+	pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+	if (!_Check(fAPI.CreateCommandPool(fDevice, &pool, NULL, &fCommandPool)))
+		return false;
+	VkCommandBufferAllocateInfo commands = {};
+	commands.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	commands.commandPool = fCommandPool;
+	commands.commandBufferCount = 1;
+	commands.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	VkFenceCreateInfo fence = {};
+	fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	if (!_Check(fAPI.AllocateCommandBuffers(fDevice, &commands, &fCommands))
+		|| !_Check(fAPI.CreateFence(fDevice, &fence, NULL, &fFence)))
+		return false;
+
+	// Some ICDs compile on first dispatch. Warm up before taking the
+	// desktop lock. Also check that the host mapping is coherent.
+	Draw fill = {};
+	fill.width = fill.height = 1;
+	fill.color = 0xff123456;
+	fTimeout = 2000000000;
+	bool ok = Begin(1, 1, 0) && Dispatch(fill) && Finish() && Pixels()[0] == fill.color;
+	fTimeout = 100000000;
+	return ok;
+}
+
+
+void
+VulkanCompositor::_Free(Buffer& buffer)
+{
+	if (buffer.data)
+		fAPI.UnmapMemory(fDevice, buffer.memory);
+	if (buffer.handle)
+		fAPI.DestroyBuffer(fDevice, buffer.handle, NULL);
+	if (buffer.memory)
+		fAPI.FreeMemory(fDevice, buffer.memory, NULL);
+	buffer = {};
+}
+
+
+bool
+VulkanCompositor::_Resize(Buffer& buffer, uint32_t words, bool local)
+{
+	if (buffer.capacity >= words)
+		return true;
+	_Free(buffer);
+	// Grow in 4 MiB units. Never allocate more than one descriptor can span.
+	uint32_t limit = std::min(kMaxWords, fProperties.limits.maxStorageBufferRange / 4);
+	if (words > limit)
+		return false;
+	words = std::min(limit, (words + 0xfffff) & ~0xfffffu);
+	VkBufferCreateInfo info = {};
+	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	info.size = words * 4;
+	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+	if (fDiscrete)
+		info.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	if (!_Check(fAPI.CreateBuffer(fDevice, &info, NULL, &buffer.handle)))
+		return false;
+	VkMemoryRequirements req;
+	fAPI.GetBufferMemoryRequirements(fDevice, buffer.handle, &req);
+	VkMemoryAllocateInfo alloc = {};
+	alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	alloc.allocationSize = req.size;
+	const uint32_t required = local ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+		: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	uint32_t best = UINT32_MAX;
+	for (uint32_t i = 0; i < fMemory.memoryTypeCount; i++) {
+		uint32_t flags = fMemory.memoryTypes[i].propertyFlags;
+		if ((req.memoryTypeBits & (1u << i)) && (flags & required) == required) {
+			best = i;
+			if (local || (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0)
+				break;
+		}
+	}
+	if (best == UINT32_MAX)
+		return _Check(VK_ERROR_FEATURE_NOT_PRESENT);
+	alloc.memoryTypeIndex = best;
+	void* data = NULL;
+	if (!_Check(fAPI.AllocateMemory(fDevice, &alloc, NULL, &buffer.memory))
+		|| !_Check(fAPI.BindBufferMemory(fDevice, buffer.handle, buffer.memory, 0))
+		|| (!local && !_Check(fAPI.MapMemory(fDevice, buffer.memory, 0, info.size, 0, &data))))
+		return false;
+	buffer.data = (uint32_t*)data;
+	buffer.capacity = words;
+	return true;
+}
+
+
+bool
+VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels)
+{
+	uint64_t area = uint64_t(width) * height;
+	uint32_t limit = std::min(kMaxWords, fProperties.limits.maxStorageBufferRange / 4);
+	if (fFailed || !fFence || !area || area > limit || limit < kTableWords
+		|| sourcePixels > limit - kTableWords)
+		return false;
+	if (width != fWidth || height != fHeight)
+		fUsed = 0;
+	fWidth = width;
+	fHeight = height;
+	fTable = 0;
+	fUploaded = 0;
+	fFirstRow = height;
+	fEndRow = 0;
+	fTablesCopied = false;
+	// A cancelled frame may contain uploads that never reached the GPU.
+	if (fUncommitted || fUsed == 0 || sourcePixels + kTableWords > fSource.capacity) {
+		fCache.clear();
+		fUsed = kTableWords;
+	}
+	fUncommitted = false;
+	uint32_t needed = uint32_t(sourcePixels) + kTableWords;
+	if (!_Resize(fSource, needed) || !_Resize(fOutput, uint32_t(area)))
+		return false;
+	// On discrete devices each blend would otherwise make several trips
+	// across PCIe per pixel. Keep the scene and the working target in VRAM.
+	if (fDiscrete && (!_Resize(fLocalSource, needed, true)
+			|| !_Resize(fLocalOutput, uint32_t(area), true)))
+		return false;
+	VkDescriptorBufferInfo buffers[2] = {
+		{fDiscrete ? fLocalSource.handle : fSource.handle, 0, fSource.capacity * 4},
+		{fDiscrete ? fLocalOutput.handle : fOutput.handle, 0, fOutput.capacity * 4}
+	};
+	VkWriteDescriptorSet writes[2] = {};
+	for (int i = 0; i < 2; i++) {
+		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[i].dstSet = fSet;
+		writes[i].dstBinding = i;
+		writes[i].descriptorCount = 1;
+		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[i].pBufferInfo = &buffers[i];
+	}
+	fAPI.UpdateDescriptorSets(fDevice, 2, writes, 0, NULL);
+	VkCommandBufferBeginInfo begin = {};
+	begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if (!_Check(fAPI.BeginCommandBuffer(fCommands, &begin)))
+		return false;
+	fAPI.CmdBindPipeline(fCommands, VK_PIPELINE_BIND_POINT_COMPUTE, fPipeline);
+	fAPI.CmdBindDescriptorSets(fCommands, VK_PIPELINE_BIND_POINT_COMPUTE,
+		fPipelineLayout, 0, 1, &fSet, 0, NULL);
+	return true;
+}
+
+
+bool
+VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
+	uint32_t width, uint32_t height, uint32_t bytesPerRow, uint32_t& offset)
+{
+	uint64_t area = uint64_t(width) * height;
+	if (!pixels || !area || width > bytesPerRow / 4 || area > fSource.capacity)
+		return false;
+	Entry* slot = NULL;
+	for (Entry& e : fCache) {
+		if (e.key == key && e.width == width && e.height == height) {
+			slot = &e;
+			break;
+		}
+	}
+	if (slot == NULL) {
+		if (area > fSource.capacity - fUsed || fCache.size() >= 512) {
+			// Abandon this frame before submitting it. The CPU draws it
+			// and the next frame starts with an empty cache.
+			fUsed = 0;
+			return false;
+		}
+		fCache.push_back({key, 0, width, height, fUsed});
+		slot = &fCache.back();
+		fUsed += uint32_t(area);
+	}
+	offset = slot->offset;
+	// Revision zero is for direct windows. They can change without notifying us.
+	if (revision && slot->revision == revision)
+		return true;
+	for (uint32_t y = 0; y < height; y++) {
+		memcpy(fSource.data + offset + y * width,
+			(const uint8_t*)pixels + size_t(y) * bytesPerRow, width * 4);
+	}
+	if (fDiscrete) {
+		_Upload(offset, uint32_t(area));
+		fUncommitted = true;
+	}
+	slot->revision = revision;
+	fUploaded += area * 4;
+	return true;
+}
+
+
+void
+VulkanCompositor::_Upload(uint32_t offset, uint32_t words)
+{
+	VkBufferCopy copy = {offset * 4, offset * 4, words * 4};
+	fAPI.CmdCopyBuffer(fCommands, fSource.handle, fLocalSource.handle, 1, &copy);
+	VkMemoryBarrier barrier = {};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	fAPI.CmdPipelineBarrier(fCommands, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+}
+
+
+bool
+VulkanCompositor::Table(const uint8_t* bytes, uint32_t count, uint32_t& offset)
+{
+	if (bytes == NULL || count > kTableWords - fTable)
+		return false;
+	offset = fTable;
+	for (uint32_t i = 0; i < count; i++)
+		fSource.data[fTable++] = bytes[i];
+	return true;
+}
+
+
+bool
+VulkanCompositor::Rect(int32_t left, int32_t top, int32_t right,
+	int32_t bottom, uint32_t& offset)
+{
+	if (fTable > kTableWords - 4)
+		return false;
+	offset = fTable;
+	fSource.data[fTable++] = left;
+	fSource.data[fTable++] = top;
+	fSource.data[fTable++] = right;
+	fSource.data[fTable++] = bottom;
+	return true;
+}
+
+
+void
+VulkanCompositor::Barrier()
+{
+	VkMemoryBarrier barrier = {};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	fAPI.CmdPipelineBarrier(fCommands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+}
+
+
+bool
+VulkanCompositor::Dispatch(Draw draw)
+{
+	if (draw.x < 0 || draw.y < 0 || !draw.width || !draw.height
+		|| uint64_t(draw.x) + draw.width > fWidth
+		|| uint64_t(draw.y) + draw.height > fHeight || draw.op > GLOW
+		|| draw.alpha > 255 || draw.width > 65535 * 8 || draw.height > 65535 * 8)
+		return false;
+	if (draw.op >= WINDOW && draw.op <= CORNER
+		&& (draw.pitch < draw.width || draw.offset < kTableWords
+			|| draw.offset + uint64_t(draw.height - 1) * draw.pitch + draw.width > fUsed))
+		return false;
+	if (draw.op == CORNER && (draw.count > 16
+		|| uint64_t(draw.table) + draw.count * draw.count > fTable
+		|| draw.x < draw.cornerX || draw.y < draw.cornerY
+		|| int64_t(draw.x) + draw.width > int64_t(draw.cornerX) + draw.count
+		|| int64_t(draw.y) + draw.height > int64_t(draw.cornerY) + draw.count))
+		return false;
+	if (draw.op >= SHADOW && (draw.count > 256
+		|| uint64_t(draw.table) + 4 * draw.count > fTable
+		|| uint64_t(draw.profile) + 31 > fTable))
+		return false;
+	if (fDiscrete && draw.op >= CORNER && !fTablesCopied) {
+		// All tables will have been written by the time we submit the batch.
+		_Upload(0, kTableWords);
+		fTablesCopied = true;
+	}
+	fFirstRow = std::min(fFirstRow, uint32_t(draw.y));
+	fEndRow = std::max(fEndRow, draw.y + draw.height);
+	draw.stride = fWidth;
+	fAPI.CmdPushConstants(fCommands, fPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+		0, sizeof(draw), &draw);
+	fAPI.CmdDispatch(fCommands, (draw.width + 7) / 8, (draw.height + 7) / 8, 1);
+	return true;
+}
+
+
+bool
+VulkanCompositor::Finish(bool readBack)
+{
+	VkMemoryBarrier barrier = {};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	if (readBack && fDiscrete && fFirstRow < fEndRow) {
+		barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		fAPI.CmdPipelineBarrier(fCommands, stage, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			0, 1, &barrier, 0, NULL, 0, NULL);
+		uint32_t offset = fFirstRow * fWidth * 4;
+		VkBufferCopy copy = {offset, offset, (fEndRow - fFirstRow) * fWidth * 4};
+		fAPI.CmdCopyBuffer(fCommands, fLocalOutput.handle, fOutput.handle, 1, &copy);
+		stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	}
+	barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	fAPI.CmdPipelineBarrier(fCommands, stage,
+		VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+	if (!_Check(fAPI.EndCommandBuffer(fCommands))
+		|| !_Check(fAPI.ResetFences(fDevice, 1, &fFence)))
+		return false;
+	VkSubmitInfo submit = {};
+	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submit.commandBufferCount = 1;
+	submit.pCommandBuffers = &fCommands;
+	if (!_Check(fAPI.QueueSubmit(fQueue, 1, &submit, fFence)))
+		return false;
+	fPending = true;
+	if (!_Check(fAPI.WaitForFences(fDevice, 1, &fFence, VK_TRUE, fTimeout)))
+		return false;
+	fPending = false;
+	fUncommitted = false;
+	return true;
+}

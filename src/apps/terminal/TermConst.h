@@ -160,6 +160,7 @@ static const char* const PREF_ROWS = "Rows";
 
 static const char* const PREF_TEXT_ENCODING = "Text encoding";
 
+static const char* const PREF_BACKGROUND_OPACITY = "Background opacity";
 static const char* const PREF_BLINK_CURSOR = "Blinking cursor";
 static const char* const PREF_ALLOW_BOLD = "Allow bold text";
 static const char* const PREF_USE_OPTION_AS_META =

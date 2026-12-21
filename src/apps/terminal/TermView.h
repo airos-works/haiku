@@ -116,6 +116,7 @@ public:
 			void				MakeDebugSnapshots();
 			void				StartStopDebugCapture();
 
+			void				SetBackgroundAlpha(uint8 alpha);
 			void				SwitchCursorBlinking();
 			void				SwitchCursorBlinking(bool blinkingOn);
 

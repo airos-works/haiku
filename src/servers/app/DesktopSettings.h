@@ -76,6 +76,11 @@ public:
 			bool				DarkMode() const;
 
 			bool				SubpixelAntialiasing() const;
+			bool				CompositedDesktop() const;
+			bool				VulkanCompositorEnabled() const;
+			bool				CompositedShadows() const;
+			bool				CompositedRoundedCorners() const;
+			bool				CompositedDragTransparency() const;
 			uint8				Hinting() const;
 			uint8				SubpixelAverageWeight() const;
 			bool				IsSubpixelOrderingRegular() const;
@@ -113,6 +118,12 @@ public:
 			bool				SetDarkMode(bool dark, BMessage& colors);
 
 			void				SetSubpixelAntialiasing(bool subpix);
+			void				SetCompositedDesktop(bool composited);
+			void				SetVulkanCompositorEnabled(bool enabled);
+			void				SetCompositedShadows(bool shadows);
+			void				SetCompositedRoundedCorners(bool rounded);
+			void				SetCompositedDragTransparency(
+									bool transparent);
 			void				SetHinting(uint8 hinting);
 			void				SetSubpixelAverageWeight(uint8 averageWeight);
 			void				SetSubpixelOrderingRegular(

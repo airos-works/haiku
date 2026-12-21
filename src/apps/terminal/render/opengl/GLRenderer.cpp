@@ -108,6 +108,7 @@ static const char* const kCellShader =
 	"uniform sampler2D uColor2;\n"
 	"uniform sampler2D uColor3;\n"
 	"uniform int uMode;\n"
+	"uniform float uOpacity;\n"
 	"uniform int uSkipDefault;\n"
 	"uniform ivec2 uCellSize;\n"
 	"uniform ivec2 uGrid;\n"
@@ -212,8 +213,10 @@ static const char* const kCellShader =
 	"		+ glyphColor * (1.0 - line);\n"
 	"	float total = line + glyphAlpha * (1.0 - line);\n"
 	"	if (uMode == 2) {\n"
-	"		premultiplied += color(data.z) * (1.0 - total);\n"
-	"		total = 1.0;\n"
+	"		float bg = (flags & 128u) != 0u ? uOpacity : 1.0;\n"
+	"		premultiplied += color(data.z) * (1.0 - total) * bg;\n"
+	"		total += (1.0 - total) * bg;\n"
+	"		premultiplied /= total;\n"
 	"	}\n"
 	"	fragColor = vec4(premultiplied.bgr, total);\n"
 	"}\n";
@@ -278,7 +281,7 @@ private:
 			void				_UploadCells(const RenderFrame& frame,
 									int32 firstRow, int32 lastRow);
 			void				_FillRect(float x, float y, float width,
-									float height, uint32 color);
+									float height, uint32 color, uint8 alpha = 255);
 			void				_DrawCells(const RenderFrame& frame,
 									const GlyphAtlasInfo& atlas, int32 mode,
 									bool skipDefault, int32 top,
@@ -298,6 +301,7 @@ private:
 			Program				fSolidProgram;
 			Program				fImageProgram;
 			GLint				fCellMode;
+			GLint				fOpacity;
 			GLint				fCellSkipDefault;
 			GLint				fCellCellSize;
 			GLint				fCellGrid;
@@ -438,6 +442,7 @@ GLRenderer::Init(const char** error)
 		snprintf(name, sizeof(name), "uColor%d", (int)i);
 		p_glUniform1i(p_glGetUniformLocation(program, name), 6 + i);
 	}
+	fOpacity = p_glGetUniformLocation(program, "uOpacity");
 	fCellMode = p_glGetUniformLocation(program, "uMode");
 	fCellSkipDefault = p_glGetUniformLocation(program, "uSkipDefault");
 	fCellCellSize = p_glGetUniformLocation(program, "uCellSize");
@@ -686,11 +691,11 @@ GLRenderer::_UploadCells(const RenderFrame& frame, int32 firstRow,
 
 void
 GLRenderer::_FillRect(float x, float y, float width, float height,
-	uint32 color)
+	uint32 color, uint8 alpha)
 {
 	_UseProgram(fSolidProgram);
 	p_glUniform4f(fSolidColor, ((color >> 16) & 0xff) / 255.0f,
-		((color >> 8) & 0xff) / 255.0f, (color & 0xff) / 255.0f, 1.0f);
+		((color >> 8) & 0xff) / 255.0f, (color & 0xff) / 255.0f, alpha / 255.0f);
 	_SetRect(fSolidProgram, x, y, width, height);
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
@@ -703,6 +708,7 @@ GLRenderer::_DrawCells(const RenderFrame& frame, const GlyphAtlasInfo& atlas,
 	_UseProgram(fCellProgram);
 	const RenderMetrics& metrics = frame.metrics;
 	p_glUniform1i(fCellMode, mode);
+	p_glUniform1f(fOpacity, frame.backgroundAlpha / 255.0f);
 	p_glUniform1i(fCellSkipDefault, skipDefault ? 1 : 0);
 	p_glUniform2i(fCellCellSize, metrics.cellWidth, metrics.cellHeight);
 	p_glUniform2i(fCellGrid, frame.columns, frame.rows);
@@ -876,9 +882,9 @@ GLRenderer::Render(const RenderFrame& frame, const GlyphAtlasInfo& atlas,
 		// the margins right of and below the cells
 		glScissor(0, 0, fWidth, fHeight);
 		_FillRect(gridWidth, 0, frame.width - gridWidth, frame.height,
-			frame.defaultBackground);
+			frame.defaultBackground, frame.backgroundAlpha);
 		_FillRect(0, gridBottom, gridWidth, frame.height - gridBottom,
-			frame.defaultBackground);
+			frame.defaultBackground, frame.backgroundAlpha);
 	}
 
 	for (size_t i = 0; i < bands.size(); i++) {
@@ -901,7 +907,7 @@ GLRenderer::Render(const RenderFrame& frame, const GlyphAtlasInfo& atlas,
 		glDisable(GL_BLEND);
 		if (images) {
 			_FillRect(0, top, gridWidth, bottom - top,
-				frame.defaultBackground);
+				frame.defaultBackground, frame.backgroundAlpha);
 			glEnable(GL_BLEND);
 			glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 			_DrawImages(frame, top, bottom, INT32_MIN, kBelowBackgroundsZ - 1);
