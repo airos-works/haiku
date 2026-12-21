@@ -237,7 +237,10 @@ The air/OS base was `1e61734c7a`.
   pixels. Buffered frames use the existing output flush, cursor, scaling
   and capture paths. `B_TRANSPARENT_WINDOW` uses straight alpha. Terminal can produce
   it in software or through its separate GL renderer. Translucent panes with
-  inline images use software rendering.
+  inline images use software rendering. For output in a translucent pane,
+  Terminal copies the completed bitmap directly, clipping partial updates to
+  the changed rows. This avoids clearing the live view between frames.
+  Exposed areas still use the normal window update mechanism.
 * On scaled displays, `BScreen::ReadDeviceBitmap()` reads the finished
   desktop into an exact-size `B_RGB32` bitmap without the cursor. The server
   finishes pending frames and refreshes stale pixels before copying. This
@@ -419,8 +422,41 @@ under a blurred 1600×1000 window took 2.905 ms median for the full draw
 and 0.872 ms with the cropped update, including the new comparison. The
 95th percentiles were 4.655 ms and 1.136 ms over 38 samples per path.
 The benchmark excludes presentation and checks the edited pixels against
-the full draw. Repeat the desktop measurements after installing the new
-server before making any claims about the fan or battery life.
+the full draw.
+
+After rebooting with `d2cec79f50`, the X12 logged direct Iris Xe frames.
+With Summit closed, eight four-second samples averaged 0.4% system CPU and
+0.1% in app_server. The scanout buffer was busy in one of 3,304 samples.
+The core thermal device read 58–59 °C. Repeat the original workload with
+Summit running to assess the effect on heat and fan activity.
+
+### Translucent Terminal on the X12
+
+At 150% scale and 80% background opacity, scroll a full-screen Terminal
+with identical lines and a counter at the right. Hide the cursor and let
+the screen fill before sampling. Capture a fixed area of the repeated
+text excluding the counter using `BScreen::ReadDeviceBitmap()`. Keep the
+desktop behind the text static. Save the following as a script and run it
+in a test shell.
+
+```sh
+printf '\033[?25l\033[2J'
+trap "printf '\033[?25h'" EXIT
+i=0
+while [ "$i" -lt 1500 ]; do
+    printf 'Regular: abcdefg 123456789  Mmm   4 \033[1mBold: abcdefg Mmm\033[0m  %d\n' "$i"
+    i=$((i + 1))
+    sleep 0.012
+done
+```
+
+Before the direct bitmap change, one of 185 samples exposed the blurred
+desktop across the text area. After the change, the green channel of a
+570×165 crop stayed identical across 185 samples in automatic mode and
+another 185 with OpenGL forced. The two reference images differed by at
+most one level per channel. A windowed software redraw also stayed stable
+for 145 samples. These checks exercise scrolling and repeated redraws.
+They did not reproduce an intermittent change in stroke weight.
 
 ### Framework Desktop
 

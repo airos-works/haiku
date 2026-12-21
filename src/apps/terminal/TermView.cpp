@@ -3090,13 +3090,29 @@ TermView::_RenderFrame(bool evenIfHidden)
 	}
 
 	if (rendered) {
-		if (fFrame.allDirty)
-			Invalidate();
-		else {
-			BRect bounds = Bounds();
-			Invalidate(BRect(bounds.left, firstRow * fFontHeight,
-				bounds.right, (lastRow + 1) * fFontHeight));
+		BRect dirty = bounds;
+		if (!fFrame.allDirty) {
+			// Round outwards so a fractional cell boundary at e.g. 150%
+			// never leaves part of the previous row on screen.
+			dirty.top = floorf(firstRow * fFontHeight);
+			dirty.bottom = std::min(bounds.bottom,
+				ceilf((lastRow + 1) * fFontHeight) - 1);
 		}
+
+		if (fFrame.backgroundAlpha < 255 && !fWindowHidden && !IsHidden()) {
+			// BeginUpdate clears transparent views before Draw(). Another
+			// composite can pick up that empty surface while the client is
+			// still waiting for the update. Copy the finished frame in one
+			// draw instead. Exposures still use the normal Draw() path.
+			if (!fFrame.allDirty) {
+				PushState();
+				ClipToRect(dirty);
+			}
+			Draw(dirty);
+			if (!fFrame.allDirty)
+				PopState();
+		} else
+			Invalidate(dirty);
 	}
 	fLastFrameTime = system_time();
 }
