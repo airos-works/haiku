@@ -77,7 +77,10 @@ main()
 	resume_thread(server);
 
 	char url[64];
-	snprintf(url, sizeof(url), "http://127.0.0.1:%d/file",
+	// localhost has both ::1 and 127.0.0.1. With IPv6 configured, the
+	// request must fall back from the refused ::1 connection to the IPv4
+	// listener and still apply the full read timeout.
+	snprintf(url, sizeof(url), "http://localhost:%d/file",
 		ntohs(address.sin_port));
 
 	BMallocIO output;
@@ -112,6 +115,10 @@ main()
 	if (result != B_TIMED_OUT) {
 		printf("FAIL: request ended with %s, expected %s\n",
 			strerror(result), strerror(B_TIMED_OUT));
+		return 1;
+	}
+	if (output.BufferLength() == 0) {
+		printf("FAIL: timed out before receiving the IPv4 response\n");
 		return 1;
 	}
 	if (elapsed < kTimeout) {

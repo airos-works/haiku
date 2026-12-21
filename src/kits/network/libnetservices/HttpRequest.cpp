@@ -17,9 +17,10 @@
 #include <limits.h>
 #include <stdio.h>
 
+#include <algorithm>
 #include <cstdlib>
-#include <deque>
 #include <new>
+#include <vector>
 
 #include <AutoDeleter.h>
 #include <Certificate.h>
@@ -37,6 +38,8 @@ using namespace BPrivate::Network;
 
 
 static const int32 kHttpBufferSize = 4096;
+static const bigtime_t kAddressAttemptTimeout = 1500000;
+	// Allow one SYN retransmission before trying the next address.
 
 // The most a response may send before the end of its header section: its
 // status line and fields are kept in memory.
@@ -64,6 +67,9 @@ namespace BPrivate {
 	{
 		public:
 			CheckedSecureSocket(BHttpRequest* request);
+
+			status_t		StartTLS(const char* host)
+								{ return _SetupConnect(host); }
 
 			bool			CertificateVerificationFailed(BCertificate& certificate,
 					const char* message);
@@ -646,25 +652,97 @@ get_codings(const BHttpHeaders& headers, const char* name,
 
 
 status_t
-BHttpRequest::_MakeRequest()
+BHttpRequest::_Connect()
 {
 	delete fSocket;
+	fSocket = NULL;
 
+	if (fSSL && fContext->UseProxy()) {
+		// The proxy resolves the origin. Never try a direct connection.
+		BNetworkAddress proxy(fContext->GetProxyHost(), fContext->GetProxyPort());
+		fSocket = new(std::nothrow) BPrivate::CheckedProxySecureSocket(proxy, this);
+		if (fSocket == NULL)
+			return B_NO_MEMORY;
+		return fSocket->Connect(fRemoteAddr, fTimeout);
+	}
+
+	// _ResolveHostName picked the preferred address. Use the rest of the
+	// same cached answer as alternatives. getaddrinfo can return a separate
+	// entry for each socket type at the same address.
+	const BString host = fRemoteAddr.HostName();
+	BReference<const BNetworkAddressResolver> resolver
+		= BNetworkAddressResolver::Resolve(host.String(), fRemoteAddr.Port());
+	std::vector<BNetworkAddress> addresses;
+	addresses.push_back(fRemoteAddr);
+	uint32 cookie = 0;
+	BNetworkAddress address;
+	while (resolver.IsSet()
+		&& resolver->GetNextAddress(&cookie, address) == B_OK) {
+		if (std::find(addresses.begin(), addresses.end(), address) != addresses.end())
+			continue;
+
+		// Give IPv4 a turn before trying a second IPv6 address.
+		if (address.Family() == AF_INET && addresses.size() > 1
+			&& addresses[0].Family() == AF_INET6 && addresses[1].Family() != AF_INET)
+			addresses.insert(addresses.begin() + 1, address);
+		else
+			addresses.push_back(address);
+	}
+
+	BPrivate::CheckedSecureSocket* secure = NULL;
 	if (fSSL) {
-		if (fContext->UseProxy()) {
-			BNetworkAddress proxy(fContext->GetProxyHost(), fContext->GetProxyPort());
-			fSocket = new(std::nothrow) BPrivate::CheckedProxySecureSocket(proxy, this);
-		} else
-			fSocket = new(std::nothrow) BPrivate::CheckedSecureSocket(this);
+		secure = new(std::nothrow) BPrivate::CheckedSecureSocket(this);
+		fSocket = secure;
+		if (secure != NULL && secure->InitCheck() != B_OK)
+			return secure->InitCheck();
 	} else
 		fSocket = new(std::nothrow) BSocket();
-
 	if (fSocket == NULL)
 		return B_NO_MEMORY;
 
-	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connection to %s on port %d.",
-		fUrl.Authority().String(), fRemoteAddr.Port());
-	status_t connectError = fSocket->Connect(fRemoteAddr, fTimeout);
+	// Share the connect timeout across attempts. A silent IPv6 path must
+	// leave time for IPv4 even when the caller set a short timeout.
+	BSocket* socket = static_cast<BSocket*>(fSocket);
+	bigtime_t start = system_time();
+	status_t status = B_ERROR;
+	for (size_t i = 0; i < addresses.size(); i++) {
+		if (fQuit)
+			return B_INTERRUPTED;
+		bigtime_t timeout = fTimeout > 0 ? fTimeout : B_INFINITE_TIMEOUT;
+		if (timeout != B_INFINITE_TIMEOUT) {
+			timeout -= system_time() - start;
+			if (timeout <= 0)
+				return B_TIMED_OUT;
+		}
+		if (i + 1 < addresses.size())
+			timeout = max_c(1, min_c(timeout / 2, kAddressAttemptTimeout));
+
+		_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connecting to %s",
+			addresses[i].ToString().String());
+		status = socket->BSocket::Connect(addresses[i], timeout);
+		if (status == B_OK) {
+			fRemoteAddr = addresses[i];
+			status = socket->SetTimeout(fTimeout);
+			// Only retry TCP. TLS verification always uses the original
+			// name, and no request bytes have been sent to a failed peer.
+			if (status == B_OK && secure != NULL)
+				status = secure->StartTLS(host.String());
+			return status;
+		}
+
+		// BSecureSocket::Disconnect only closes a connected socket.
+		socket->BSocket::Disconnect();
+		if (status == B_INTERRUPTED)
+			break;
+	}
+	return status;
+}
+
+
+status_t
+BHttpRequest::_MakeRequest()
+{
+	status_t connectError = _Connect();
 
 	if (connectError != B_OK) {
 		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
