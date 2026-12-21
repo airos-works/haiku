@@ -14,6 +14,8 @@
 #include <Rect.h>
 #include <Region.h>
 
+#include "WindowOverview.h"
+
 
 class VulkanCompositor;
 class Desktop;
@@ -40,6 +42,7 @@ public:
 
 			status_t			InitCheck() const;
 			bool				HasGPU(bool* direct = NULL);
+			WindowOverview&		Overview() { return fOverview; }
 
 			// Notes what has to be drawn again. This can be called from
 			// anywhere, and doesn't wait for anything.
@@ -87,6 +90,7 @@ private:
 	static	status_t			_HelperEntry(void* data);
 			void				_Help();
 			bool				_DrawVulkan(const BRegion& damage);
+			bool				_FinishVulkan(const BRegion& damage, uint32 commands);
 			void				_DrawBands(const BRegion& damage);
 			void				_DrawNextBands(
 									std::vector<uint8>& shadowColumns);
@@ -111,6 +115,7 @@ private:
 
 private:
 			Desktop*			fDesktop;
+			WindowOverview		fOverview;
 			BLocker				fLock;
 
 			BLocker				fDamageLock;

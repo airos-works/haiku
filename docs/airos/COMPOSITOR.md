@@ -37,6 +37,30 @@ against the matching headers before using them.
    return to the original desktop, clear window compositing and restart.
    If startup fails, boot in safe mode and clear the settings in Appearance.
 
+## Window Overview
+
+With compositing enabled, press **Ctrl+F9** to see normal windows on the
+current workspace. **Ctrl+Shift+F9** limits the grid to the focused app.
+Use Tab, Shift+Tab or the arrows to select a window, then press Enter or
+Space. Clicking a preview also activates it. Esc, Ctrl+F9 or clicking the
+background dismisses the grid without changing focus.
+
+The strip across the top shows each workspace's color and window positions.
+Click a workspace to switch to it. Drag a preview onto a workspace to move
+the window there, preserving its membership in any other workspaces.
+Minimized windows, floating palettes and Deskbar are excluded. Menus, modal
+dialogs, screen locks and exclusive screen clients take priority.
+
+The compositor animates the windows into the grid over 190 ms without
+moving the applications' actual frames. The shader samples each rectangle
+of the window's shape separately with bilinear filtering. The CPU fallback
+uses nearest-neighbor sampling. Previews show the window's own pixels
+without the underlying desktop or shadows. At rest, ordinary window updates
+redraw the affected previews. Direct clients are sampled during the
+transition and on interaction, with no periodic polling for Overview.
+The compositor keeps only server tokens between frames and resolves the
+windows again under the desktop lock.
+
 ## Implementation
 
 The window buffers, shapes, CPU compositor and preferences are adapted from
@@ -69,16 +93,19 @@ The air/OS base was `1e61734c7a`.
   width as the frame, including where the tab covers the top border.
 * The Vulkan backend loads the system loader dynamically. Its compute shader
   implements fills, opaque copies, uniform opacity, per-pixel alpha,
-  corner coverage, shadows and glow. It uses integer BGRA channel arithmetic.
+  corner coverage, shadows, glow and scaled crops. Blending uses integer
+  BGRA channel arithmetic.
   The blend uses one queue submission with barriers between dependent draws.
   On discrete devices, cached window pixels and the working frame live
   in device-local memory. Other devices use coherent mapped buffers directly.
-* The cache tracks backing area, size and draw revision. A changed or direct
-  window currently uploads its entire surface. In buffered mode, discrete
+* The cache tracks backing area, size and draw revision. With host-cached
+  memory, changed or direct windows compare rows against the last upload.
+  Only changed runs are copied, with a maximum of 16 transfers per window.
+  New surfaces and uncached staging memory use full copies. In buffered mode, discrete
   GPUs copy the span of touched scanlines to host memory. After a fence
   completes, only dirty rectangles go into the air/OS drawing buffer. The
   normal per-output flush follows. Application drawing in Painter is unchanged.
-* Updates below 65,536 pixels, excessive fragmentation, or scenes above
+* Outside Overview, updates below 65,536 pixels, excessive fragmentation, or scenes above
   the buffer limits use the CPU. The source and output buffers each have
   a 128 MiB ceiling, with additional staging copies on discrete GPUs.
   The CPU can use up to eight threads. A failed submission or fence wait
@@ -211,18 +238,25 @@ mode switch.
   pixels across 24 frames. The test also checks a discarded upload, direct
   refresh, clipping, nonzero readback offsets, invalid sizes, padded output
   pitch, guard pixels, repeated presentation and stale mapping identities.
+* The extended scaling and upload tests passed on llvmpipe and Iris Xe.
+  They cover enlargement, reduction, guard pixels, bounds and changing
+  one row. The 24-frame reference run uploaded 1,684,536 bytes on both,
+  down from 3,362,568 bytes with whole-surface uploads.
 * QEMU x86_64 exercised the original desktop and CPU fallback with Vulkan
   requested. The test covered drag and release, repeated offscreen moves,
   shadows, Terminal's 75% background, Defaults and Revert. At 100% and
   150%, airShot captured 1280×800 device pixels with and without the
   pointer. Region selection opened the expected crop in the editor.
   At 150% the tab and frame both had a two-pixel outer edge at each
-  horizontal rounding position.
+  horizontal rounding position. Overview tests at 100% and 150% included
+  keyboard activation, Escape, focused-app filtering, workspace switching
+  and moving a window by dragging its preview. A running Terminal updated
+  its preview while the other preview stayed unchanged.
 * Before integration, run the complete desktop on hardware with the Vulkan
   driver, including Terminal GL, fractional scaling, multiple outputs,
   direct windows, screen capture, memory pressure and device loss. Check
   update synchronization during rapid resize and drawing. A window that
   cannot allocate its surface can disappear until a later retry.
-* Track dirty source rectangles to reduce uploads. Compare actual
+* Measure the cost of comparing source rows and test finer damage tracking. Compare actual
   input-to-display latency and CPU use during drag, typing and scrolling
   before choosing a default.

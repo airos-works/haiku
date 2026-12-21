@@ -1,0 +1,598 @@
+/*
+ * Copyright 2026, air/OS contributors. Distributed under the MIT License.
+ */
+
+#include "WindowOverview.h"
+
+#include <algorithm>
+#include <math.h>
+#include <new>
+
+#include <Message.h>
+#include <WindowPrivate.h>
+
+#include "BitmapDrawingEngine.h"
+#include "Compositor.h"
+#include "CompositorScale.h"
+#include "Desktop.h"
+#include "DesktopSettings.h"
+#include "HWInterface.h"
+#include "RenderingBuffer.h"
+#include "ServerBitmap.h"
+#include "ServerFont.h"
+#include "ServerWindow.h"
+#include "Window.h"
+#include "WindowBuffer.h"
+#include "Workspace.h"
+#include "compositor/VulkanCompositor.h"
+
+
+static bool
+eligible(Window* window)
+{
+	return !window->IsHidden() && window->Feel() == B_NORMAL_WINDOW_FEEL
+		&& !(window->Flags() & (B_AVOID_FOCUS | B_AVOID_FRONT))
+		&& window->TopLayerStackWindow() == window;
+}
+
+
+static bool
+available(Desktop* desktop)
+{
+	if (desktop->IsDirectScreenLocked() || desktop->MouseEventWindow() != NULL)
+		return false;
+
+	for (Window* w = desktop->CurrentWindows().LastWindow(); w != NULL;
+			w = w->PreviousWindow(desktop->CurrentWorkspace())) {
+		if (w->IsHidden())
+			continue;
+		if (w->IsModal() || w->Feel() == kPasswordWindowFeel
+			|| w->Feel() == kWindowScreenFeel || w->Feel() == kMenuWindowFeel)
+			return false;
+	}
+	return true;
+}
+
+
+static Window*
+find_window(Desktop* desktop, int32 token)
+{
+	for (Window* w = desktop->CurrentWindows().LastWindow(); w != NULL;
+			w = w->PreviousWindow(desktop->CurrentWorkspace())) {
+		if (eligible(w) && w->ServerWindow()->ServerToken() == token)
+			return w;
+	}
+	return NULL;
+}
+
+
+WindowOverview::~WindowOverview()
+{
+	Close();
+}
+
+
+void
+WindowOverview::Close()
+{
+	atomic_set(&fActive, 0);
+	delete fBackdrop;
+	fBackdrop = NULL;
+	fItems.clear();
+	fSpaces.clear();
+	fPressed = fPressedSpace = fHoverSpace = -1;
+	fDragging = false;
+	fDirty = true;
+}
+
+
+void
+WindowOverview::_Redraw(Desktop* desktop)
+{
+	fDirty = true;
+	RenderingBuffer* buffer = desktop->HWInterface()->DrawingBuffer();
+	if (buffer != NULL)
+		desktop->GetCompositor()->Composite(BRegion((BRect)buffer->Bounds()));
+}
+
+
+void
+WindowOverview::_Activate(Desktop* desktop, int32 token)
+{
+	Window* window = find_window(desktop, token);
+	Close();
+	if (window != NULL)
+		desktop->ActivateWindow(window);
+	_Redraw(desktop);
+}
+
+
+bool
+WindowOverview::Key(Desktop* desktop, BMessage* message, int32 key,
+	int32 modifiers, bool toggle)
+{
+	if (!Active() && !toggle)
+		return false;
+
+	if (toggle && message->GetInt32("be:key_repeat", 0) > 0)
+		return true;
+
+	if (Active() && (atomic_get(&fCancelled) || desktop->CurrentWorkspace() != fWorkspace
+			|| !available(desktop))) {
+		Close();
+		_Redraw(desktop);
+		return false;
+	}
+
+	if (!Active()) {
+		atomic_set(&fCancelled, 0);
+		if (!available(desktop))
+			return false;
+		Window* focus = desktop->FocusWindow();
+		fTeam = focus && (modifiers & B_SHIFT_KEY)
+			? focus->ServerWindow()->ClientTeam() : -1;
+		fSelection = focus ? focus->ServerWindow()->ServerToken() : -1;
+		fWorkspace = desktop->CurrentWorkspace();
+		fStart = system_time();
+		atomic_set(&fActive, 1);
+		_Redraw(desktop);
+		return true;
+	}
+
+	if (message->what != B_KEY_DOWN && message->what != B_UNMAPPED_KEY_DOWN)
+		return message->what != B_MODIFIERS_CHANGED;
+
+	int32 count = fItems.size();
+	int32 index = 0;
+	while (index < count && fItems[index].token != fSelection)
+		index++;
+
+	int32 character = message->GetInt32("raw_char", 0);
+	if (toggle || character == B_ESCAPE || key == 0x01) {
+		Close();
+		_Redraw(desktop);
+	} else if (character == B_ENTER || character == B_SPACE) {
+		_Activate(desktop, fSelection);
+	} else if (count > 0 && !fDragging) {
+		switch (character) {
+			case B_TAB:
+				index += (modifiers & B_SHIFT_KEY) ? -1 : 1;
+				break;
+			case B_LEFT_ARROW:	index--; break;
+			case B_RIGHT_ARROW:	index++; break;
+			case B_UP_ARROW:	index -= fColumns; break;
+			case B_DOWN_ARROW:	index += fColumns; break;
+			default: return true;
+		}
+		fSelection = fItems[(index + count) % count].token;
+		_Redraw(desktop);
+	}
+	return true;
+}
+
+
+void
+WindowOverview::Mouse(Desktop* desktop, BMessage* message, BPoint where)
+{
+	if (atomic_get(&fCancelled) || desktop->CurrentWorkspace() != fWorkspace
+		|| !available(desktop)) {
+		Close();
+		_Redraw(desktop);
+		return;
+	}
+	where.x *= fScale;
+	where.y *= fScale;
+	int32 token = -1;
+	for (const Item& item : fItems) {
+		if (item.card.Contains(where))
+			token = item.token;
+	}
+	int32 space = -1;
+	for (size_t i = 0; i < fSpaces.size(); i++) {
+		if (fSpaces[i].Contains(where))
+			space = i;
+	}
+
+	if (message->what == B_MOUSE_DOWN) {
+		fPressed = token;
+		fPressedSpace = space;
+		fDown = where;
+		fDragging = false;
+	} else if (message->what == B_MOUSE_UP) {
+		if (fDragging) {
+			Window* window = find_window(desktop, fPressed);
+			if (window && space >= 0 && space != fWorkspace
+				&& space < DesktopSettings(desktop).WorkspacesCount()) {
+				uint32 mask = window->Workspaces() & ~(1u << fWorkspace);
+				desktop->SetWindowWorkspaces(window, mask | (1u << space));
+			}
+			fDragging = false;
+			fPressed = fPressedSpace = -1;
+			_Redraw(desktop);
+		} else if (token == fPressed && space == fPressedSpace) {
+			_Activate(desktop, token);
+			if (space >= 0 && space < DesktopSettings(desktop).WorkspacesCount())
+				desktop->SetWorkspaceAsync(space);
+		} else
+			fPressed = fPressedSpace = -1;
+		return;
+	}
+
+	bool drag = fPressed >= 0 && (fDragging
+		|| fabsf(where.x - fDown.x) + fabsf(where.y - fDown.y) > 8 * fScale);
+	if (drag != fDragging || space != fHoverSpace
+		|| (!drag && token >= 0 && token != fSelection)) {
+		if (!drag && token >= 0)
+			fSelection = token;
+		fDragging = drag;
+		fHoverSpace = space;
+		_Redraw(desktop);
+	}
+}
+
+
+bool
+WindowOverview::Prepare(Desktop* desktop, RenderingBuffer* target,
+	std::vector<Window*>& windows, BRegion& damage, bool force)
+{
+	if (atomic_get(&fCancelled) || desktop->CurrentWorkspace() != fWorkspace
+		|| !available(desktop))
+		return false;
+
+	float scale = desktop->HWInterface()->RenderScaleFactor();
+	if (fWidth != (int32)target->Width() || fHeight != (int32)target->Height()
+		|| fScale != scale) {
+		fWidth = target->Width();
+		fHeight = target->Height();
+		fScale = scale;
+		fDirty = true;
+	}
+
+	bool selected = false;
+	for (Window* w = desktop->CurrentWindows().LastWindow(); w != NULL;
+			w = w->PreviousWindow(fWorkspace)) {
+		if (!eligible(w) || !w->IsBufferReady()
+			|| (fTeam >= 0 && fTeam != w->ServerWindow()->ClientTeam()))
+			continue;
+		const WindowBuffer& buffer = w->BufferInterface()->Buffer();
+		BRect source = w->CompositeRegion().Frame() & buffer.Frame();
+		if (!source.IsValid() || buffer.InitCheck() != B_OK)
+			continue;
+
+		int32 token = w->ServerWindow()->ServerToken();
+		selected |= token == fSelection;
+		size_t index = windows.size();
+		windows.push_back(w);
+		if (index == fItems.size())
+			fItems.push_back(Item());
+		Item& item = fItems[index];
+		uint64 revision = w->BufferInterface()->Revision();
+		item.changed = revision != item.revision;
+		item.revision = revision;
+		if (item.token != token || item.source != source || item.title != w->Title()) {
+			item.token = token;
+			item.source = source;
+			item.title = w->Title();
+			fDirty = true;
+		}
+	}
+	if (!selected && !windows.empty())
+		fSelection = fItems.front().token;
+	if (windows.size() != fItems.size()) {
+		fItems.resize(windows.size());
+		fDirty = true;
+	}
+
+	if (fDirty || (int32)fSpaces.size() != DesktopSettings(desktop).WorkspacesCount()) {
+		if (!_Layout(desktop))
+			return false;
+		fDirty = false;
+		fRevision++;
+		force = true;
+	}
+	// After the transition, only redraw previews with new content. A
+	// failed direct present must force a redraw even at the same revision.
+	force |= Animating();
+	if (force)
+		damage.Set((BRect)target->Bounds());
+	for (Item& item : fItems) {
+		item.changed |= force;
+		if (item.changed && !force)
+			damage.Include(item.preview);
+	}
+	float t = windows.empty() ? 1.0f
+		: std::min(1.0f, (system_time() - fStart) / 190000.0f);
+	fProgress = 1 - (1 - t) * (1 - t) * (1 - t);
+	return true;
+}
+
+
+static BRect
+box(int32 x, int32 y, int32 width, int32 height)
+{
+	return BRect(x, y, x + width - 1, y + height - 1);
+}
+
+
+bool
+WindowOverview::_Layout(Desktop* desktop)
+{
+	if (fBackdrop == NULL)
+		fBackdrop = new(std::nothrow) BitmapDrawingEngine();
+	if (!fBackdrop || fBackdrop->SetSize(fWidth, fHeight) != B_OK)
+		return false;
+
+	BitmapDrawingEngine& engine = *fBackdrop;
+	DesktopSettings settings(desktop);
+	ServerFont font;
+	settings.GetDefaultPlainFont(font);
+	font.SetSize(font.Size() * fScale);
+	font_height metrics;
+	font.GetHeight(metrics);
+	int32 unit = ceilf(metrics.ascent + metrics.descent);
+	int32 gap = std::max(4, unit / 2);
+	int32 border = std::max(2, unit / 7);
+
+	const rgb_color background = {24, 33, 46, 255};
+	const rgb_color card = {41, 54, 71, 255};
+	const rgb_color accent = {255, 206, 67, 255};
+	const rgb_color text = {235, 241, 249, 255};
+	const rgb_color muted = {178, 196, 216, 255};
+
+	engine.SetDrawingMode(B_OP_COPY);
+	engine.SetFont(font);
+	engine.FillRect(box(0, 0, fWidth, fHeight), background);
+
+	auto label = [&](BString title, BRect rect, rgb_color ink, rgb_color paper) {
+		if (rect.Width() < unit || rect.Height() < unit - 1)
+			return;
+		font.TruncateString(&title, B_TRUNCATE_END, rect.Width());
+		float width = font.StringWidth(title.String(), title.Length());
+		engine.SetHighColor(ink);
+		engine.SetLowColor(paper);
+		engine.DrawString(title.String(), title.Length(),
+			BPoint(roundf((rect.left + rect.right - width) / 2),
+				roundf((rect.top + rect.bottom + metrics.ascent - metrics.descent) / 2)));
+	};
+
+	// A workspace is represented by its desktop color and window positions.
+	// Wrap on smaller displays so each number stays readable.
+	int32 count = settings.WorkspacesCount();
+	if (count < 1 || unit <= 0)
+		return false;
+	int32 across = std::min(count, std::max(1, (fWidth - 2 * gap) / (5 * unit)));
+	int32 rows = (count + across - 1) / across;
+	int32 step = std::min(9 * unit, (fWidth - gap) / across);
+	int32 height = std::min(step * 5 / 8, fHeight / (4 * rows));
+	if (height < unit + gap)
+		return false;
+	fSpaces.resize(count);
+	for (int32 i = 0; i < count; i++) {
+		int32 row = i / across;
+		int32 start = (fWidth - std::min(across, count - row * across) * step) / 2;
+		BRect rect = box(start + (i % across) * step + gap / 2,
+			unit + row * (height + gap), step - gap, height);
+		fSpaces[i] = rect;
+		bool active = i == fWorkspace;
+		if (active || fHoverSpace == i) {
+			engine.FillRect(rect.InsetByCopy(-border, -border),
+				fHoverSpace == i ? text : accent);
+		}
+
+		Workspace workspace(*desktop, i, true);
+		engine.FillRect(rect, workspace.Color());
+		Window* window;
+		BPoint point;
+		while (workspace.GetNextWindow(window, point) == B_OK) {
+			if (!eligible(window))
+				continue;
+			if (point == kInvalidWindowPosition)
+				point = window->Frame().LeftTop();
+			BRect frame = compositor_pixels(window->Frame().OffsetToCopy(point), fScale);
+			BRect mini(rect.left + floorf(frame.left * rect.Width() / fWidth),
+				rect.top + floorf(frame.top * rect.Height() / fHeight),
+				rect.left + floorf(frame.right * rect.Width() / fWidth),
+				rect.top + floorf(frame.bottom * rect.Height() / fHeight));
+			mini = mini & rect;
+			if (!mini.IsValid())
+				continue;
+			engine.FillRect(mini, muted);
+			engine.StrokeRect(mini, card);
+		}
+		BRect badge = box(rect.left, rect.bottom - unit - gap + 1,
+			2 * unit, unit + gap);
+		engine.FillRect(badge, active ? accent : card);
+		BString number;
+		number << i + 1;
+		label(number, badge, active ? background : text, active ? accent : card);
+	}
+
+	int32 top = unit + rows * (height + gap) + gap;
+	int32 room = fHeight - top - 3 * unit;
+	int32 n = fItems.size();
+	if (n == 0) {
+		label("No windows here", box(0, top, fWidth, room), text, background);
+		label("Choose a workspace     •     Esc to cancel",
+			box(unit, fHeight - 3 * unit, fWidth - 2 * unit, 3 * unit), muted, background);
+		return true;
+	}
+	float best = 0;
+	for (int32 columns = 1; columns <= n; columns++) {
+		int32 lines = (n + columns - 1) / columns;
+		float score = std::min(fWidth / (1.5f * columns),
+			float(room / lines - 2 * unit));
+		if (score > best) {
+			fColumns = columns;
+			best = score;
+		}
+	}
+	int32 cellWidth = (fWidth - 2 * gap) / fColumns;
+	int32 cellHeight = room / ((n + fColumns - 1) / fColumns);
+	if (best <= 0 || cellWidth < 4 * unit || cellHeight < 4 * unit)
+		return false;
+	for (int32 i = 0; i < n; i++) {
+		Item& item = fItems[i];
+		int32 row = i / fColumns;
+		int32 items = std::min(fColumns, n - row * fColumns);
+		int32 x = (fWidth - items * cellWidth) / 2 + (i % fColumns) * cellWidth;
+		BRect cell = box(x, top + row * cellHeight, cellWidth, cellHeight);
+		int32 w = item.source.IntegerWidth() + 1;
+		int32 h = item.source.IntegerHeight() + 1;
+		float zoom = std::min(1.0f, std::min((cellWidth - 4.0f * gap) / w,
+			(cellHeight - 4.0f * gap - 2 * unit) / h));
+		int32 pw = std::max(1, int32(w * zoom));
+		int32 ph = std::max(1, int32(h * zoom));
+		item.preview = box(x + (cellWidth - pw) / 2,
+			cell.top + (cellHeight - ph - 2 * unit) / 2, pw, ph);
+		int32 width = std::max(pw + 2 * gap, std::min(16 * unit, cellWidth - 2 * gap));
+		item.card = box(x + (cellWidth - width) / 2, item.preview.top - gap,
+			width, ph + 2 * gap + 2 * unit);
+		bool selected = item.token == fSelection;
+		if (selected)
+			engine.FillRect(item.card.InsetByCopy(-border, -border), accent);
+		engine.FillRect(item.card, card);
+		BRect caption = item.card;
+		caption.top = caption.bottom - 2 * unit + 1;
+		if (selected)
+			engine.FillRect(caption, accent);
+		label(item.title, caption.InsetByCopy(gap, 0), selected ? background : text,
+			selected ? accent : card);
+	}
+
+	const char* hint = fDragging ? "Release over a workspace to move the window"
+		: "Drag to a workspace     •     Enter to activate     •     Esc to cancel";
+	label(hint, box(unit, fHeight - 3 * unit, fWidth - 2 * unit, 3 * unit),
+		fDragging ? accent : muted, background);
+	return true;
+}
+
+
+// Sample pixel centers in the CPU fallback. Both paths map the endpoints
+// of adjacent clip rectangles identically to keep the tab and body joined.
+static void
+scale_rect(RenderingBuffer* target, BRect to, const WindowBuffer& buffer, BRect from)
+{
+	int32 width = to.IntegerWidth() + 1;
+	int32 height = to.IntegerHeight() + 1;
+	int32 sw = from.IntegerWidth() + 1;
+	int32 sh = from.IntegerHeight() + 1;
+	for (int32 y = 0; y < height; y++) {
+		int32 sy = int64(2 * y + 1) * sh / (2 * height);
+		const uint32* src = (const uint32*)buffer.PixelAt(from.left, from.top + sy);
+		uint8* row = (uint8*)target->Bits() + (int32(to.top) + y) * target->BytesPerRow();
+		uint32* dst = (uint32*)row + int32(to.left);
+		for (int32 x = 0; x < width; x++)
+			dst[x] = src[int64(2 * x + 1) * sw / (2 * width)];
+	}
+}
+
+
+bool
+WindowOverview::Draw(RenderingBuffer* target, const std::vector<Window*>& windows,
+	const BRegion& damage, VulkanCompositor* gpu, uint32& commands)
+{
+	typedef VulkanCompositor GPU;
+	UtilityBitmap* bitmap = fBackdrop->Bitmap();
+	if (gpu != NULL) {
+		uint64 pixels = uint64(fWidth) * fHeight;
+		for (Window* window : windows) {
+			BRect frame = window->BufferInterface()->Buffer().Frame();
+			pixels += uint64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1);
+		}
+		GPU::Draw base = {};
+		base.op = GPU::WINDOW;
+		base.pitch = fWidth;
+		base.alpha = 255;
+		if (!gpu->Begin(fWidth, fHeight, pixels)
+			|| !gpu->Surface(UINT64_MAX, fRevision, bitmap->Bits(), fWidth, fHeight,
+				bitmap->BytesPerRow(), base.offset))
+			return false;
+		for (int32 i = 0; i < damage.CountRects(); i++) {
+			BRect r = damage.RectAt(i);
+			GPU::Draw rect = base;
+			rect.x = r.left;
+			rect.y = r.top;
+			rect.width = r.IntegerWidth() + 1;
+			rect.height = r.IntegerHeight() + 1;
+			rect.offset += rect.y * rect.pitch + rect.x;
+			if (++commands > 2048 || !gpu->Dispatch(rect))
+				return false;
+		}
+		gpu->Barrier();
+	} else {
+		for (int32 i = 0; i < damage.CountRects(); i++) {
+			clipping_rect r = damage.RectAtInt(i);
+			for (int32 y = r.top; y <= r.bottom; y++) {
+				memcpy((uint8*)target->Bits() + y * target->BytesPerRow() + r.left * 4,
+					bitmap->Bits() + y * bitmap->BytesPerRow() + r.left * 4,
+					(r.right - r.left + 1) * 4);
+			}
+		}
+	}
+
+	for (int32 i = int32(windows.size()) - 1; i >= 0; i--) {
+		const Item& item = fItems[i];
+		if (!item.changed)
+			continue;
+		const WindowBufferHWInterface* interface = windows[i]->BufferInterface();
+		const WindowBuffer& buffer = interface->Buffer();
+		BRect frame = buffer.Frame();
+		uint32_t offset = 0;
+		uint32 pitch = frame.IntegerWidth() + 1;
+		if (gpu && !gpu->Surface(buffer.Area(),
+				buffer.HasScreenLayout() ? 0 : interface->Revision(),
+				buffer.PixelAt(frame.left, frame.top), pitch, frame.IntegerHeight() + 1,
+				buffer.BytesPerRow(), offset))
+			return false;
+
+		const BRect& src = item.source;
+		const BRect& dst = item.preview;
+		BRect start = src & box(0, 0, fWidth, fHeight);
+		if (!start.IsValid())
+			start = dst;
+		auto transform = [&](float value, float origin, float length,
+				float first, float initialSize, float last, float finalSize) {
+			float t = (value - origin) / length;
+			return roundf((first + t * initialSize) * (1 - fProgress)
+				+ (last + t * finalSize) * fProgress);
+		};
+		auto x = [&](float value) {
+			return transform(value, src.left, src.Width() + 1, start.left,
+				start.Width() + 1, dst.left, dst.Width() + 1);
+		};
+		auto y = [&](float value) {
+			return transform(value, src.top, src.Height() + 1, start.top,
+				start.Height() + 1, dst.top, dst.Height() + 1);
+		};
+		const BRegion& region = windows[i]->CompositeRegion();
+		for (int32 j = 0; j < region.CountRects(); j++) {
+			BRect r = region.RectAt(j) & src;
+			if (!r.IsValid())
+				continue;
+			BRect to(x(r.left), y(r.top), x(r.right + 1) - 1, y(r.bottom + 1) - 1);
+			if (!to.IsValid())
+				continue;
+			if (!gpu) {
+				scale_rect(target, to, buffer, r);
+				continue;
+			}
+			GPU::Draw draw = {};
+			draw.op = GPU::SCALE;
+			draw.x = to.left;
+			draw.y = to.top;
+			draw.width = to.IntegerWidth() + 1;
+			draw.height = to.IntegerHeight() + 1;
+			draw.alpha = 255;
+			draw.pitch = pitch;
+			draw.offset = offset + uint32(r.top - frame.top) * pitch
+				+ uint32(r.left - frame.left);
+			draw.table = r.IntegerWidth() + 1;
+			draw.count = r.IntegerHeight() + 1;
+			if (++commands > 2048 || !gpu->Dispatch(draw))
+				return false;
+		}
+		if (gpu)
+			gpu->Barrier();
+	}
+	return true;
+}

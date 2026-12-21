@@ -238,7 +238,21 @@ KeyboardFilter::Filter(BMessage* message, EventTarget** _target,
 			system("screenmode --fall-back &");
 			return B_SKIP_MESSAGE;
 		}
+	}
 
+	Compositor* compositor = fDesktop->GetCompositor();
+	bool toggle = key == B_F9_KEY
+		&& (message->what == B_KEY_DOWN || message->what == B_UNMAPPED_KEY_DOWN)
+		&& (modifiers & (B_COMMAND_KEY | B_CONTROL_KEY | B_OPTION_KEY)) == B_CONTROL_KEY;
+	if (compositor && (toggle || compositor->Overview().Active())
+		&& fDesktop->LockAllWindows()) {
+		bool consumed = compositor->Overview().Key(fDesktop, message, key, modifiers, toggle);
+		fDesktop->UnlockAllWindows();
+		if (consumed)
+			return B_SKIP_MESSAGE;
+	}
+
+	if (message->what == B_KEY_DOWN || message->what == B_UNMAPPED_KEY_DOWN) {
 		bool takeWindow = (modifiers & B_SHIFT_KEY) != 0
 			|| fDesktop->MouseEventWindow() != NULL;
 		if (key >= B_F1_KEY && key <= B_F12_KEY) {
@@ -312,6 +326,14 @@ MouseFilter::Filter(BMessage* message, EventTarget** _target, int32* _viewToken,
 
 	if (!fDesktop->LockAllWindows())
 		return B_DISPATCH_MESSAGE;
+
+	Compositor* compositor = fDesktop->GetCompositor();
+	if (compositor && compositor->Overview().Active()) {
+		compositor->Overview().Mouse(fDesktop, message, where);
+		fDesktop->UnlockAllWindows();
+		*_target = NULL;
+		return B_SKIP_MESSAGE;
+	}
 
 	int32 viewToken = B_NULL_TOKEN;
 

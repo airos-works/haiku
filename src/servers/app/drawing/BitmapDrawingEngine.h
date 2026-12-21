@@ -22,6 +22,7 @@ virtual							~BitmapDrawingEngine();
 	virtual	bool				IsExclusiveAccessLocked() const;
 
 			status_t			SetSize(int32 newWidth, int32 newHeight);
+			UtilityBitmap*		Bitmap() const { return fBitmap.Get(); }
 			UtilityBitmap*		ExportToBitmap(int32 width, int32 height,
 									color_space space);
 

@@ -157,6 +157,7 @@ Compositor::ScreenTaken()
 	// Discard a frame awaiting retrace. ScreenReleased redraws everything.
 	BAutolock _(fLock);
 	fPendingPresent.MakeEmpty();
+	fOverview.Cancel();
 }
 
 
@@ -266,6 +267,10 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval)
 	int32 workspace = fDesktop->CurrentWorkspace();
 	for (Window* window = windows.FirstWindow(); window != NULL;
 			window = window->NextWindow(workspace)) {
+		// Direct clients have no damage notifications. Keep a snapshot
+		// during overview instead of polling clients outside the grid.
+		if (fOverview.Active())
+			break;
 		if (window->IsHidden() || !window->ServerWindow()->IsDirectlyAccessing()
 			|| !window->IsBufferReady() || window->TopLayerStackWindow() != window)
 			continue;
@@ -334,6 +339,36 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	remaining.IntersectWith(&bounds);
 
 	BRegion screenDamage(remaining);
+
+	if (fOverview.Active()) {
+		std::vector<Window*> windows;
+		BRegion update;
+		if (fOverview.Prepare(fDesktop, target, windows, update, !useGPU)) {
+			if (!update.CountRects()) {
+				interface->UnlockParallelAccess();
+				return;
+			}
+			fBandTarget = target;
+			uint32 commands = 0;
+			if (!useGPU || !fGPU || !fOverview.Draw(target, windows, update, fGPU, commands)
+				|| !_FinishVulkan(update, commands)) {
+				if (fGPU && fGPU->Failed()) {
+					delete fGPU;
+					fGPU = NULL;
+				}
+				fOverview.Draw(target, windows, update, NULL, commands);
+			}
+			if (!fPendingPresent.CountRects())
+				interface->InvalidateRegion(update);
+			interface->UnlockParallelAccess();
+			if (fOverview.Animating())
+				Composite(bounds);
+			return;
+		}
+		fOverview.Close();
+		Composite(bounds); // Resume direct-client polling on the next frame.
+		remaining = screenDamage = bounds;
+	}
 
 	// Going from the front to the back, find out which part of which window
 	// can be seen.
@@ -1095,6 +1130,14 @@ Compositor::_DrawVulkan(const BRegion& damage)
 			return false;
 	}
 
+	return _FinishVulkan(damage, commands);
+}
+
+
+bool
+Compositor::_FinishVulkan(const BRegion& damage, uint32 commands)
+{
+	VulkanCompositor& gpu = *fGPU;
 	bool direct = false;
 	if (fTryScanout) {
 		HWInterface* interface = fDesktop->HWInterface();
