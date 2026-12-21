@@ -198,6 +198,7 @@ private:
 			std::vector<Layer*>	fLayers;
 			std::vector<SceneEntry>
 								fScene;
+			std::vector<SceneEntry>	fPolled;
 			std::vector<uint8>	fShadowColumns;
 
 			// Threads that draw bands of the screen together with the

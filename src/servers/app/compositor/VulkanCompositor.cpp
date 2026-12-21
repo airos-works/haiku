@@ -442,26 +442,55 @@ VulkanCompositor::_Bind(const Buffer& source, const Buffer& destination)
 }
 
 
-// Direct windows write asynchronously, without a revision number. Compare
-// their visible allocation with the last upload before submitting a frame.
-// Ignore stride padding and never inspect an abandoned or in-flight upload.
+// Compare only visible content, never padding or an in-flight upload.
+// A missing baseline asks the caller to rebuild the normal direct regions.
+// A valid baseline with no differences returns an empty rectangle.
 bool
-VulkanCompositor::MatchesDirectSurface(uint64_t key, const void* pixels,
-	uint32_t width, uint32_t height, uint32_t bytesPerRow) const
+VulkanCompositor::DirectChanges(uint64_t key, const void* pixels, uint32_t width,
+	uint32_t height, uint32_t bytesPerRow, PresentRect clip, PresentRect& changed) const
 {
+	changed = {};
 	if (fPending || fFailed || fUncommitted || !fUsed || !pixels
-		|| !width || width > bytesPerRow / 4 || !height)
+		|| !clip.width || !clip.height || width > bytesPerRow / 4
+		|| uint64_t(clip.x) + clip.width > width || uint64_t(clip.y) + clip.height > height)
 		return false;
 	for (const Entry& entry : fCache) {
 		if (entry.key != key || entry.width != width || entry.height != height
 			|| entry.revision != 0)
 			continue;
 		const uint32_t* previous = fSource.data + entry.offset;
-		for (uint32_t y = 0; y < height; y++) {
-			if (memcmp(previous + y * width,
-					(const uint8_t*)pixels + size_t(y) * bytesPerRow, width * 4))
-				return false;
+		uint32_t left = clip.x + clip.width, top = clip.y + clip.height;
+		uint32_t right = 0, bottom = 0;
+		for (uint32_t y = clip.y; y < clip.y + clip.height; y++) {
+			const uint8_t* row = (const uint8_t*)pixels + size_t(y) * bytesPerRow;
+			const uint32_t* old = previous + y * width;
+			if (!memcmp(old + clip.x, row + clip.x * 4, clip.width * 4))
+				continue;
+			uint32_t start = clip.x, end = clip.x + clip.width;
+			// Stop trimming as soon as we reach the bounds of earlier
+			// rows. Dense animation needs no per-pixel search.
+			while (start < left && end - start > 16
+				&& !memcmp(old + start, row + start * 4, 64))
+				start += 16;
+			while (end > right && end - start > 16) {
+				uint32_t block = start + ((end - start - 1) & ~15u);
+				if (memcmp(old + block, row + block * 4, (end - block) * 4))
+					break;
+				end = block;
+			}
+			left = std::min(left, start);
+			right = std::max(right, end);
+			top = std::min(top, y);
+			bottom = y + 1;
+			if (left == clip.x && right == clip.x + clip.width
+				&& bottom - top >= 128) {
+				// A large moving image is cheaper to upload once.
+				bottom = clip.y + clip.height;
+				break;
+			}
 		}
+		if (bottom)
+			changed = {left, top, right - left, bottom - top};
 		return true;
 	}
 	return false;
@@ -471,7 +500,7 @@ VulkanCompositor::MatchesDirectSurface(uint64_t key, const void* pixels,
 bool
 VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 	uint32_t width, uint32_t height, uint32_t bytesPerRow, uint32_t& offset,
-	const Changes* changes)
+	const Changes* changes, const PresentRect* polled)
 {
 	uint64_t area = uint64_t(width) * height;
 	if (!pixels || !area || width > bytesPerRow / 4 || area > fSource.capacity)
@@ -484,6 +513,12 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 		}
 	}
 	bool existing = slot != NULL;
+	// Never acknowledge a concurrent write outside this frame's damage.
+	// If Begin() evicted the baseline, force a full refresh next time.
+	if (polled && (!existing || revision || slot->revision
+			|| uint64_t(polled->x) + polled->width > width
+			|| uint64_t(polled->y) + polled->height > height))
+		return false;
 	if (!existing) {
 		if (area > fSource.capacity - fUsed || fCache.size() >= 512) {
 			// Abandon this frame before submitting it. The CPU draws it
@@ -502,6 +537,8 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 	// Only a complete sequence of invalidations since this exact cached
 	// revision can limit the comparison. Direct clients bypass invalidation.
 	PresentRect scan = {0, 0, width, height};
+	if (polled)
+		scan = *polled;
 	if (existing && revision && changes && changes->base && changes->base == slot->revision) {
 		const PresentRect& r = changes->area;
 		if (r.width && r.height && uint64_t(r.x) + r.width <= width

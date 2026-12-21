@@ -107,6 +107,9 @@ capture(void*)
 			const uint8* pixel = (const uint8*)bitmap->Bits();
 			if (pixel[2] == 42 && pixel[1] == 87 && pixel[0] >= 112 && pixel[0] <= 123)
 				matches++;
+			else if (i % 30 == 0)
+				printf("capture %" B_PRId32 " got RGB %u %u %u\n",
+					i, pixel[2], pixel[1], pixel[0]);
 		}
 		delete bitmap;
 		snooze(5000);

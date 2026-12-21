@@ -41,11 +41,11 @@ public:
 	bool Failed() const { return fFailed; }
 	bool Begin(uint32_t width, uint32_t height, uint64_t sourcePixels,
 		bool reserveBlur = false);
-	bool MatchesDirectSurface(uint64_t key, const void* pixels, uint32_t width,
-		uint32_t height, uint32_t bytesPerRow) const;
+	bool DirectChanges(uint64_t key, const void* pixels, uint32_t width,
+		uint32_t height, uint32_t bytesPerRow, PresentRect clip, PresentRect& changed) const;
 	bool Surface(uint64_t key, uint64_t revision, const void* pixels,
 		uint32_t width, uint32_t height, uint32_t bytesPerRow, uint32_t& offset,
-		const Changes* changes = nullptr);
+		const Changes* changes = nullptr, const PresentRect* polled = nullptr);
 	bool Table(const uint8_t* bytes, uint32_t count, uint32_t& offset);
 	bool Rect(int32_t left, int32_t top, int32_t right, int32_t bottom,
 		uint32_t& offset);

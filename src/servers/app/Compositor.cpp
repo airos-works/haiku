@@ -278,24 +278,36 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 	// If another draw is due, include all direct surfaces: it may update
 	// their cached pixels, which must match what we actually presented.
 	_PresentPending();
-	bool check = fCheckDirect && fGPU != NULL && damage.CountRects() == 0;
-	bool changed = !check;
+	fPolled.clear();
+	bool simple = !fTransition.Active() && !fDesktopStart && fSwitcherToken < 0
+		&& fFocusToken < 0;
+	bool check = fCheckDirect && fGPU && !damage.CountRects();
 	BRegion direct;
+	BRegion covered;
 	bool skippedDirect = false;
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
-	for (Window* window = windows.FirstWindow(); window != NULL;
-			window = window->NextWindow(workspace)) {
-		// Direct clients have no damage notifications. Keep a snapshot
-		// during overview instead of polling clients outside the grid.
+	for (Window* window = windows.LastWindow(); window != NULL;
+			window = window->PreviousWindow(workspace)) {
 		if (fOverview.Active())
 			break;
 		if (fDesktopShown && !Revealed(window))
 			continue;
-		if (window->IsHidden() || !window->ServerWindow()->IsDirectlyAccessing()
-			|| !window->IsBufferReady() || window->TopLayerStackWindow() != window)
+		if (window->IsHidden() || !window->IsBufferReady()
+			|| window->TopLayerStackWindow() != window)
 			continue;
-		const BRegion& pixels = window->DirectRegion();
+
+		// A direct window owns its whole buffer even behind other windows.
+		// Only opaque pixels can hide changes. Keep the backdrop live under
+		// transparent windows, menus, rounded edges and animated layers.
+		BRegion pixels;
+		if (window->ServerWindow()->IsDirectlyAccessing()) {
+			pixels = window->DirectRegion();
+			pixels.Exclude(&covered);
+		}
+		if (simple && window->CompositeAlpha() == 255 && !window->IsTransparent()
+			&& window->Feel() != kMenuWindowFeel)
+			covered.Include(&window->Shape().OpaqueRegion());
 		if (!pixels.CountRects())
 			continue;
 		// A direct client outside the live cards cannot change the frozen
@@ -309,21 +321,49 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 			continue;
 		}
 		direct.Include(&pixels);
-		if (!changed) {
-			const WindowBuffer& buffer = window->BufferInterface()->Buffer();
-			BRect frame = buffer.Frame();
-			changed = !buffer.HasScreenLayout() || !frame.IsValid()
-				|| !fGPU->MatchesDirectSurface(buffer.Area(),
-					buffer.PixelAt(frame.left, frame.top), frame.IntegerWidth() + 1,
-					frame.IntegerHeight() + 1, buffer.BytesPerRow());
+		if (!check)
+			continue;
+		const WindowBuffer& buffer = window->BufferInterface()->Buffer();
+		BRect frame = buffer.Frame();
+		BRect dirty;
+		if (!buffer.HasScreenLayout() || !frame.IsValid()) {
+			check = false;
+			continue;
 		}
+		for (int32 i = 0; i < pixels.CountRects(); i++) {
+			BRect r = pixels.RectAt(i) & frame;
+			if (!r.IsValid())
+				continue;
+			VulkanCompositor::PresentRect clip = {uint32(r.left - frame.left),
+				uint32(r.top - frame.top), uint32(r.IntegerWidth() + 1),
+				uint32(r.IntegerHeight() + 1)};
+			VulkanCompositor::PresentRect diff;
+			if (!fGPU->DirectChanges(buffer.Area(), buffer.PixelAt(frame.left, frame.top),
+					frame.IntegerWidth() + 1, frame.IntegerHeight() + 1,
+					buffer.BytesPerRow(), clip, diff)) {
+				check = false;
+				break;
+			}
+			if (diff.width) {
+				BRect part(diff.x, diff.y, diff.x + diff.width - 1,
+					diff.y + diff.height - 1);
+				dirty = dirty.IsValid() ? dirty | part : part;
+			}
+		}
+		fPolled.push_back({window, dirty});
+		if (dirty.IsValid())
+			damage.Include(dirty.OffsetByCopy(frame.LeftTop()));
 	}
 
 	bool polling = direct.CountRects() != 0;
-	if (polling && changed) {
+	// Transitions and live previews sample transformed coordinates.
+	// Detect idle frames as usual, then refresh the complete source.
+	if (!check || (!simple && damage.CountRects())) {
+		fPolled.clear();
 		damage.Include(&direct);
-		fLastDirectChange = system_time();
 	}
+	if (polling && damage.CountRects())
+		fLastDirectChange = system_time();
 	if (pollInterval != NULL) {
 		// Active clients run at retrace. After a quiet quarter second,
 		// sample less often. Real damage always wakes the semaphore.
@@ -335,6 +375,7 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 			*drew = true;
 		fCheckDirect = false;
 		_Composite(damage);
+		fPolled.clear();
 	}
 	if (pollInterval == NULL)
 		_PresentPending();
@@ -1654,7 +1695,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		sources += uint64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1);
 	}
 
-	if (pixels < 256 * 256 && !needsBlur)
+	if (pixels < 256 * 256 && !needsBlur && fPolled.empty())
 		return false;
 	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, needsBlur))
 		return false;
@@ -1737,6 +1778,19 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		surface.alpha = layer.alpha;
 		surface.pitch = frame.IntegerWidth() + 1;
 		GPU::Changes changes = {};
+		GPU::PresentRect clip = {};
+		const GPU::PresentRect* polled = NULL;
+		for (const SceneEntry& entry : fPolled) {
+			if (entry.window != window)
+				continue;
+			const BRect& r = entry.frame;
+			if (r.IsValid()) {
+				clip = {uint32(r.left), uint32(r.top), uint32(r.IntegerWidth() + 1),
+					uint32(r.IntegerHeight() + 1)};
+			}
+			polled = &clip;
+			break;
+		}
 		uint64 revision = 0;
 		if (!buffer.HasScreenLayout()) {
 			uint64 base;
@@ -1750,7 +1804,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		}
 		if (!gpu.Surface(buffer.Area(), revision, buffer.PixelAt(frame.left, frame.top),
 				surface.pitch, frame.IntegerHeight() + 1, buffer.BytesPerRow(),
-				surface.offset, &changes))
+				surface.offset, &changes, polled))
 			return false;
 
 		surface.op = GPU::PIXELS;

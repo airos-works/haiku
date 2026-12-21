@@ -275,6 +275,12 @@ check_partial(GPU& gpu)
 	draw.height = 1;
 	draw.x = 1;
 	draw.y = 3;
+	auto matches = [&](uint64_t key, const void* pixels, uint32_t w, uint32_t h,
+		uint32_t pitch) {
+		GPU::PresentRect diff;
+		return gpu.DirectChanges(key, pixels, w, h, pitch, {0, 0, w, h}, diff)
+			&& diff.width == 0;
+	};
 	uint32_t row[] = {0xff312053, 0xff066242, 0xff031273};
 	for (int i = 0; i < 4; i++) {
 		CHECK(gpu.Begin(5, 7, 3));
@@ -286,21 +292,127 @@ check_partial(GPU& gpu)
 			continue;
 		CHECK(gpu.Finish());
 		CHECK(memcmp(gpu.Pixels() + 16, row, sizeof(row)) == 0);
-		CHECK(gpu.MatchesDirectSurface(1, row, 3, 1, 12) == (i == 3));
+		CHECK(matches(1, row, 3, 1, 12) == (i == 3));
 	}
-	CHECK(!gpu.MatchesDirectSurface(2, row, 3, 1, 12));
-	CHECK(!gpu.MatchesDirectSurface(1, row, 3, 1, 8));
+	CHECK(!matches(2, row, 3, 1, 12));
+	CHECK(!matches(1, row, 3, 1, 8));
 	row[2]++;
-	CHECK(!gpu.MatchesDirectSurface(1, row, 3, 1, 12));
+	CHECK(!matches(1, row, 3, 1, 12));
 	uint32_t padded[] = {1, 2, 0, 3, 4, 0};
 	CHECK(gpu.Begin(5, 7, 4));
 	CHECK(gpu.Surface(2, 0, padded, 2, 2, 12, draw.offset));
 	CHECK(gpu.Finish());
 	padded[2]++;
-	CHECK(gpu.MatchesDirectSurface(2, padded, 2, 2, 12));
+	CHECK(matches(2, padded, 2, 2, 12));
 	padded[4]++;
-	CHECK(!gpu.MatchesDirectSurface(2, padded, 2, 2, 12));
+	CHECK(!matches(2, padded, 2, 2, 12));
 	printf("PASS: direct window changes and row padding\n");
+}
+
+
+// A second client write after the poll must survive the first upload.
+// Check clipped polling, padded rows and a frame with an empty upload.
+static void
+check_direct_damage(GPU& gpu)
+{
+	const uint32_t width = 129, height = 157, pitch = 144;
+	std::vector<uint32_t> rows(pitch * height, 0xff334455);
+	GPU::PresentRect full = {0, 0, width, height}, dirty, empty = {};
+	uint32_t offset;
+	auto poll = [&](GPU::PresentRect clip) {
+		CHECK(gpu.DirectChanges(9, rows.data(), width, height, pitch * 4, clip, dirty));
+	};
+	auto record = [&](const GPU::PresentRect* clip) {
+		CHECK(gpu.Begin(width, height, width * height));
+		CHECK(gpu.Surface(9, 0, rows.data(), width, height, pitch * 4, offset, NULL, clip));
+		CHECK(gpu.Finish());
+	};
+	record(NULL);
+	rows[24 * pitch + 12]++;
+	poll({30, 0, width - 30, height});
+	CHECK(!dirty.width);
+	poll(full);
+	CHECK(dirty.y == 24 && dirty.height == 1 && dirty.x <= 12
+		&& dirty.x + dirty.width > 12 && dirty.width <= 16);
+	rows[25 * pitch + 128]++;
+	record(&dirty);
+	poll(full);
+	CHECK(dirty.y == 25 && dirty.x + dirty.width == width);
+	record(&empty);
+	poll(full);
+	CHECK(dirty.y == 25 && dirty.x + dirty.width == width);
+	record(&dirty);
+	poll(full);
+	CHECK(!dirty.width);
+	CHECK(!gpu.DirectChanges(9, rows.data(), width, height, pitch * 4,
+		{UINT32_MAX, 0, 2, 1}, dirty));
+	std::fill(rows.begin(), rows.end(), 0xffee4422);
+	poll(full);
+	CHECK(!dirty.x && !dirty.y && dirty.width == width && dirty.height == height);
+	printf("PASS: clipped direct damage, concurrent edits and dense frames\n");
+}
+
+
+// Alternate which path runs first. Compare the same edit seen through an
+// 80% opaque window. Include comparison, staging, blur and fence wait.
+static void
+measure_direct_damage(GPU& gpu)
+{
+	const uint32_t w = 1600, h = 1000;
+	const GPU::PresentRect full = {0, 0, w, h};
+	std::vector<uint32_t> back(w * h, 0xff336699), front(w * h, 0xcc111111);
+	std::vector<double> elapsed[2];
+	uint32_t reference[2][16][24];
+	for (int round = 0; round < 42; round++) {
+		for (int pass = 0; pass < 2; pass++) {
+			bool crop = round > 0 && (pass + round) % 2;
+			for (int y = 512; y < 528; y++) {
+				for (int x = 800; x < 824; x++)
+					back[y * w + x] ^= 0xffffff;
+			}
+			auto start = Clock::now();
+			GPU::PresentRect clip = full, area = full;
+			if (crop) {
+				CHECK(gpu.DirectChanges(1, back.data(), w, h, w * 4, full, clip));
+				CHECK(clip.x == 800 && clip.y == 512 && clip.width == 32 && clip.height == 16);
+				area = {clip.x - 48, clip.y - 48, clip.width + 96, clip.height + 96};
+			}
+			CHECK(gpu.Begin(w, h, w * h * 2, true));
+			GPU::Draw d = {};
+			d.x = area.x;
+			d.y = area.y;
+			d.width = area.width;
+			d.height = area.height;
+			d.pitch = w;
+			d.alpha = 255;
+			d.op = GPU::WINDOW;
+			CHECK(gpu.Surface(1, 0, back.data(), w, h, w * 4, d.offset, NULL,
+				crop ? &clip : NULL));
+			d.offset += area.y * w + area.x;
+			CHECK(gpu.Dispatch(d));
+			CHECK(gpu.Blur(area));
+			d.op = GPU::PIXELS;
+			CHECK(gpu.Surface(2, 1, front.data(), w, h, w * 4, d.offset));
+			d.offset += area.y * w + area.x;
+			CHECK(gpu.Dispatch(d));
+			CHECK(gpu.Finish());
+			if (round >= 4)
+				elapsed[crop].push_back(milliseconds(start));
+			for (int y = 0; y < 16; y++) {
+				const uint32_t* row = gpu.Pixels() + (512 + y) * w + 800;
+				if (!crop)
+					memcpy(reference[pass][y], row, 24 * 4);
+				else
+					CHECK(!memcmp(reference[pass][y], row, 24 * 4));
+			}
+		}
+	}
+	for (int i = 0; i < 2; i++) {
+		std::sort(elapsed[i].begin(), elapsed[i].end());
+		printf("%s 24x16 edit under 1600x1000 blur, 38 frames: median %.3f ms, "
+			"p95 %.3f ms\n", i ? "Cropped" : "Full", (elapsed[i][18] + elapsed[i][19]) / 2,
+			elapsed[i][36]);
+	}
 }
 
 
@@ -688,6 +800,10 @@ main(int argc, char** argv)
 		return 77;
 	}
 	printf("Vulkan device: %s\n", gpu.Name());
+	if (argc == 2 && strcmp(argv[1], "--direct-bench") == 0) {
+		measure_direct_damage(gpu);
+		return 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "--wide") == 0) {
 		check_wide(gpu);
 		return 0;
@@ -710,6 +826,7 @@ main(int argc, char** argv)
 	}
 	PresentationTest::Run(gpu);
 	check_partial(gpu);
+	check_direct_damage(gpu);
 	check_sparse(gpu);
 	check_changes(gpu);
 	check_scale(gpu);
