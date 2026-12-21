@@ -51,11 +51,15 @@ the window there, preserving its membership in any other workspaces.
 Minimized windows, floating palettes and Deskbar are excluded. Menus, modal
 dialogs, screen locks and exclusive screen clients take priority.
 
-The compositor animates the windows into the grid over 190 ms without
-moving the applications' actual frames. The shader samples each rectangle
-of the window's shape separately with bilinear filtering. The CPU fallback
+The compositor animates windows into and out of the grid over 190 ms
+in each direction. Choosing a window brings it forward from its original
+preview position. Canceling keeps the original stacking order. The backdrop
+caches the rounded cards, drop shadows and selection border. The animation
+changes the displayed geometry without resizing the applications.
+The shader samples each rectangle of the window's shape separately
+with bilinear filtering. The CPU fallback
 uses nearest-neighbor sampling. Previews show the window's own pixels
-without the underlying desktop or shadows. At rest, ordinary window updates
+without the underlying desktop. At rest, ordinary window updates
 redraw the affected previews. Direct clients are sampled during the
 transition and on interaction, with no periodic polling for Overview.
 The compositor keeps only server tokens between frames and resolves the
@@ -75,8 +79,12 @@ The air/OS base was `1e61734c7a`.
 * Each visible window draws into its own backing store. Moving a window
   usually reuses those pixels. The server clips changes against opaque
   coverage, then draws remaining layers back to front. It releases hidden
-  buffers. Direct windows use a private screen-layout area. An idle Vulkan
-  compositor compares their pixels against its last upload before drawing.
+  buffers. Direct windows use a private screen-layout area. The desktop
+  publishes a device-pixel snapshot of their clip while holding its write
+  lock. Polling reads that snapshot because calling `VisibleContentRegion()`
+  under a shared lock can race with drawing and reallocate the same region
+  twice. An idle Vulkan compositor compares their pixels against its last
+  upload before drawing.
   After 250 ms without changes it waits up to 33 ms between checks in
   addition to retrace. Ordinary damage wakes the worker immediately. A sheet keeps its full backing store while sliding.
 * The air/OS adaptation converts logical damage and window bounds to drawing
@@ -217,12 +225,18 @@ They cannot establish desktop frame rate or input latency.
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
-Terminal vulkan_compositor_test vulkan_scanout_test`. On x86_64 with Mesa also build
-`Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
+Terminal vulkan_compositor_test vulkan_scanout_test compositor_direct_clip_test`.
+On x86_64 with Mesa also build `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.
 Use `--software` to permit a software ICD for correctness testing. The shader
 is checked in as SPIR-V in `Blend.inc`. Regenerate it with
 `src/servers/app/compositor/compile.sh` after editing `Blend.comp`.
+
+On a composited desktop run `compositor_direct_clip_test` with its window
+unobscured. It resizes a direct window while issuing normal view drawing
+commands and capturing the screen on another thread. It then writes a
+sample directly into the buffer and checks that it appears without a view
+invalidation. Repeat at 100% and 150% scaling.
 
 Run `vulkan_scanout_test` only on an uncomposited NVK or i915 display.
 It needs a visible 800×600 logical direct window at (100, 100) with a mapped drawing
@@ -252,6 +266,11 @@ mode switch.
   keyboard activation, Escape, focused-app filtering, workspace switching
   and moving a window by dragging its preview. A running Terminal updated
   its preview while the other preview stayed unchanged.
+* The direct clipping stress test passed in QEMU at both scales, including
+  the direct update after resizing. Click, keyboard activation and Escape
+  returned windows from their preview positions. One 100% QEMU capture
+  showed a split frame during the transition. Check pacing on direct
+  Intel presentation and repeat with a busy direct window.
 * Before integration, run the complete desktop on hardware with the Vulkan
   driver, including Terminal GL, fractional scaling, multiple outputs,
   direct windows, screen capture, memory pressure and device loss. Check

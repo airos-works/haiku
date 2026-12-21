@@ -39,7 +39,7 @@ public:
 									const std::vector<Window*>& windows,
 									const BRegion& damage, VulkanCompositor* gpu,
 									uint32& commands);
-			bool				Animating() const { return fProgress < 1; }
+			bool				Animating() const { return fClosing || fProgress < 1; }
 
 private:
 			struct Item {
@@ -73,6 +73,9 @@ private:
 			int32				fHeight = 0;
 			bigtime_t			fStart = 0;
 			float				fProgress = 0;
+			bool				fClosing = false;
+			float				fReturnFrom = 0;
+			uint32				fDesktopColor = 0;
 			uint64				fRevision = 0;
 			BitmapDrawingEngine* fBackdrop = NULL;
 			std::vector<Item>	fItems;
