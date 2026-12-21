@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" data-kind="badge" data-fit="16 20 25 28 30 35 36 40 42 45 49 54 56 63">
+	<defs>
+		<linearGradient id="face" x1="0" y1="0" x2="0" y2="1">
+			<stop offset="0" stop-color="#d18200"/>
+			<stop offset="1" stop-color="#c86a00"/>
+		</linearGradient>
+	</defs>
+	<rect width="64" height="64" rx="15" fill="url(#face)"/>
+	<!-- alert: Material Design Icons 7.4.47 (Pictogrammers), Apache License 2.0 -->
+	<g transform="translate(8 8) scale(2)" fill="#ffffff">
+		<path d="M13 14H11V9H13M13 18H11V16H13M1 21H23L12 2L1 21Z"/>
+	</g>
+</svg>

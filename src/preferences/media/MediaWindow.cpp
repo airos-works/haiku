@@ -557,23 +557,19 @@ MediaWindow::_RebuildSidebar()
 	fSidebar->AddItem(new SidebarItem(B_TRANSLATE("Sound")));
 	name = fModel.DefaultName(ROLE_AUDIO_OUTPUT);
 	fSidebar->AddItem(new SidebarItem("output", B_TRANSLATE("Output"),
-		name.IsEmpty() ? none : name, GLYPH_SPEAKER,
-		glyph_color(GLYPH_SPEAKER)));
+		name.IsEmpty() ? none : name, GLYPH_OUTPUT));
 	name = fModel.DefaultName(ROLE_AUDIO_INPUT);
 	fSidebar->AddItem(new SidebarItem("input", B_TRANSLATE("Input"),
-		name.IsEmpty() ? none : name, GLYPH_MICROPHONE,
-		glyph_color(GLYPH_MICROPHONE)));
+		name.IsEmpty() ? none : name, GLYPH_INPUT));
 	fSidebar->AddItem(new SidebarItem("mixer", B_TRANSLATE("Mixer"),
-		B_TRANSLATE("Volume of each application"), GLYPH_MIXER,
-		glyph_color(GLYPH_MIXER)));
+		B_TRANSLATE("Volume of each application"), GLYPH_MIXER));
 	fSidebar->AddItem(new SidebarItem("midi", B_TRANSLATE("MIDI"),
-		soundfont_name(), GLYPH_MIDI, glyph_color(GLYPH_MIDI)));
+		soundfont_name(), GLYPH_MIDI));
 
 	fSidebar->AddItem(new SidebarItem(B_TRANSLATE("Video")));
 	name = fModel.DefaultName(ROLE_VIDEO_INPUT);
 	fSidebar->AddItem(new SidebarItem("camera", B_TRANSLATE("Camera"),
-		name.IsEmpty() ? none : name, GLYPH_CAMERA,
-		glyph_color(GLYPH_CAMERA)));
+		name.IsEmpty() ? none : name, GLYPH_CAMERA));
 
 	if (fModel.CountDevices() > 0)
 		fSidebar->AddItem(new SidebarItem(B_TRANSLATE("Devices")));
@@ -602,7 +598,7 @@ MediaWindow::_RebuildSidebar()
 		}
 
 		fSidebar->AddItem(new SidebarItem(device->Key(), device->name,
-			subtitle, device->Glyph(), device_glyph_color()));
+			subtitle, device->Glyph()));
 	}
 
 	fSidebar->SelectKey(fPageKey);

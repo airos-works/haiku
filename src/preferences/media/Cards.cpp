@@ -469,11 +469,10 @@ LinkButton::LinkButton(const char* label, BMessage* message)
 // #pragma mark - BadgeView
 
 
-BadgeView::BadgeView(glyph_kind kind, rgb_color color, float size)
+BadgeView::BadgeView(glyph_kind kind, float size)
 	:
 	BView("badge", B_WILL_DRAW),
-	fKind(kind),
-	fColor(color)
+	fKind(kind)
 {
 	SetExplicitSize(BSize(size, size));
 	SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
@@ -482,18 +481,9 @@ BadgeView::BadgeView(glyph_kind kind, rgb_color color, float size)
 
 
 void
-BadgeView::SetGlyph(glyph_kind kind, rgb_color color)
-{
-	fKind = kind;
-	fColor = color;
-	Invalidate();
-}
-
-
-void
 BadgeView::Draw(BRect updateRect)
 {
-	draw_glyph_badge(this, Bounds(), fKind, fColor);
+	draw_glyph_badge(this, Bounds(), fKind);
 }
 
 

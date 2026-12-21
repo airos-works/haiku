@@ -80,22 +80,20 @@ SidebarItem::SidebarItem(const char* heading)
 	:
 	BListItem(),
 	fTitle(heading),
-	fGlyph(GLYPH_SPEAKER),
-	fColor(make_color(0, 0, 0))
+	fGlyph(GLYPH_OUTPUT)
 {
 	SetEnabled(false);
 }
 
 
 SidebarItem::SidebarItem(const char* key, const char* title,
-	const char* subtitle, glyph_kind glyph, rgb_color color)
+	const char* subtitle, glyph_kind glyph)
 	:
 	BListItem(),
 	fKey(key),
 	fTitle(title),
 	fSubtitle(subtitle),
-	fGlyph(glyph),
-	fColor(color)
+	fGlyph(glyph)
 {
 	fTitle.Trim();
 }
@@ -115,7 +113,7 @@ SidebarItem::Update(BView* owner, const BFont* font)
 	float text = font_line_height(*be_plain_font);
 	if (!fSubtitle.IsEmpty())
 		text += font_line_height(subtitle_font());
-	float icon = ceilf(28 * scale);
+	float icon = glyph_size(28);
 	SetHeight(std::max(icon, text) + ceilf(10 * scale));
 }
 
@@ -161,11 +159,11 @@ SidebarItem::DrawItem(BView* owner, BRect frame, bool complete)
 		subtitleColor = mix_color(textColor, selection_color(), 60);
 	}
 
-	float iconSize = ceilf(28 * scale);
+	float iconSize = glyph_size(28);
 	BRect icon(frame.left + inset, 0, frame.left + inset + iconSize - 1, 0);
 	icon.top = floorf(frame.top + (frame.Height() - iconSize) / 2);
 	icon.bottom = icon.top + iconSize - 1;
-	draw_glyph_badge(owner, icon, fGlyph, fColor);
+	draw_glyph_badge(owner, icon, fGlyph);
 
 	float left = icon.right + ceilf(8 * scale);
 	float width = frame.right - inset - left;

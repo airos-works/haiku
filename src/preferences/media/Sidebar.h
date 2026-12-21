@@ -19,7 +19,7 @@ public:
 								SidebarItem(const char* heading);
 								SidebarItem(const char* key,
 									const char* title, const char* subtitle,
-									glyph_kind glyph, rgb_color color);
+									glyph_kind glyph);
 
 			bool				IsHeading() const { return fKey.IsEmpty(); }
 			const BString&		Key() const { return fKey; }
@@ -35,7 +35,6 @@ private:
 			BString				fTitle;
 			BString				fSubtitle;
 			glyph_kind			fGlyph;
-			rgb_color			fColor;
 };
 
 

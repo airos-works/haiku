@@ -128,16 +128,12 @@ public:
 //! A view that draws one of the glyph badges.
 class BadgeView : public BView {
 public:
-								BadgeView(glyph_kind kind, rgb_color color,
-									float size);
-
-			void				SetGlyph(glyph_kind kind, rgb_color color);
+								BadgeView(glyph_kind kind, float size);
 
 	virtual	void				Draw(BRect updateRect);
 
 private:
 			glyph_kind			fKind;
-			rgb_color			fColor;
 };
 
 

@@ -46,14 +46,18 @@ glyph_kind
 DeviceEntry::Glyph() const
 {
 	if ((roles & ROLE_VIDEO_INPUT) != 0)
-		return GLYPH_CAMERA;
+		return GLYPH_DEVICE_WEBCAM;
 	if ((roles & ROLE_VIDEO_OUTPUT) != 0 || name.IFindFirst("HDMI") >= 0
 		|| name.IFindFirst("DisplayPort") >= 0) {
-		return GLYPH_DISPLAY;
+		return GLYPH_DEVICE_DISPLAY;
+	}
+	if ((roles & (ROLE_AUDIO_OUTPUT | ROLE_AUDIO_INPUT))
+			== (ROLE_AUDIO_OUTPUT | ROLE_AUDIO_INPUT)) {
+		return GLYPH_DEVICE_SOUND_CARD;
 	}
 	if ((roles & ROLE_AUDIO_OUTPUT) != 0)
-		return GLYPH_SPEAKER;
-	return GLYPH_MICROPHONE;
+		return GLYPH_DEVICE_SPEAKER;
+	return GLYPH_DEVICE_MICROPHONE;
 }
 
 

@@ -20,7 +20,7 @@ Application Media :
 	ParameterForm.cpp
 	Sidebar.cpp
 	: media midi be localestub [ TargetLibsupc++ ] [ TargetLibstdc++ ]
-	: media.rdef
+	: media.rdef Icons.rdef
 	;
 
 DoCatalogs Media

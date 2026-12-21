@@ -38,8 +38,7 @@ class TitleView;
 class Page : public BView {
 public:
 								Page(const char* key, glyph_kind glyph,
-									rgb_color color, const char* title,
-									const char* subtitle,
+									const char* title, const char* subtitle,
 									const MediaModel* model);
 
 			const BString&		Key() const { return fKey; }

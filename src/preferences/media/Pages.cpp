@@ -63,13 +63,6 @@ static const uint32 kMsgOpenSoundFonts = 'pgOF';
 static const uint32 kMsgTogglePreview = 'pgTP';
 
 
-static float
-ui_scale()
-{
-	return std::max(1.0f, be_plain_font->Size() / 12.0f);
-}
-
-
 static BMessage*
 set_default_message(uint32 role, const dormant_node_info& info)
 {
@@ -192,8 +185,8 @@ int64 TestSound::sFrame = 0;
 // #pragma mark - Page
 
 
-Page::Page(const char* key, glyph_kind glyph, rgb_color color,
-	const char* title, const char* subtitle, const MediaModel* model)
+Page::Page(const char* key, glyph_kind glyph, const char* title,
+	const char* subtitle, const MediaModel* model)
 	:
 	BView(key, 0),
 	fKey(key),
@@ -202,8 +195,7 @@ Page::Page(const char* key, glyph_kind glyph, rgb_color color,
 {
 	SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 
-	float scale = ui_scale();
-	fBadge = new BadgeView(glyph, color, ceilf(36 * scale));
+	fBadge = new BadgeView(glyph, glyph_size(36));
 
 	BFont titleFont(be_bold_font);
 	titleFont.SetSize(ceilf(titleFont.Size() * 1.4f));
@@ -371,7 +363,7 @@ Page::AddDeviceChoices(Card* card, uint32 role)
 
 OutputPage::OutputPage(const MediaModel* model)
 	:
-	Page("output", GLYPH_SPEAKER, glyph_color(GLYPH_SPEAKER),
+	Page("output", GLYPH_OUTPUT,
 		B_TRANSLATE("Sound output"),
 		B_TRANSLATE("Choose where sound is played, and how loud."), model),
 	fDeskbarCheck(NULL)
@@ -519,7 +511,7 @@ OutputPage::MessageReceived(BMessage* message)
 
 InputPage::InputPage(const MediaModel* model)
 	:
-	Page("input", GLYPH_MICROPHONE, glyph_color(GLYPH_MICROPHONE),
+	Page("input", GLYPH_INPUT,
 		B_TRANSLATE("Sound input"),
 		B_TRANSLATE("Choose the microphone or input applications record "
 			"from."), model)
@@ -557,7 +549,7 @@ InputPage::Build()
 
 CameraPage::CameraPage(const MediaModel* model)
 	:
-	Page("camera", GLYPH_CAMERA, glyph_color(GLYPH_CAMERA),
+	Page("camera", GLYPH_CAMERA,
 		B_TRANSLATE("Camera"),
 		B_TRANSLATE("Choose the camera applications use for video."), model),
 	fHasCamera(false),
@@ -658,7 +650,7 @@ CameraPage::MessageReceived(BMessage* message)
 
 MixerPage::MixerPage(const MediaModel* model)
 	:
-	Page("mixer", GLYPH_MIXER, glyph_color(GLYPH_MIXER),
+	Page("mixer", GLYPH_MIXER,
 		B_TRANSLATE("Audio mixer"),
 		B_TRANSLATE("The volume of each application, and how the mixer "
 			"works."), model),
@@ -695,7 +687,7 @@ MixerPage::Build()
 	// of a mixer input's producer belongs to the application's team.
 	std::map<BString, BBitmap*> icons;
 	ParameterForm::IconMap iconMap;
-	float iconSize = ceilf(18 * ui_scale());
+	float iconSize = glyph_size(20);
 	media_input inputs[64];
 	int32 count = 0;
 	if (roster->GetConnectedInputsFor(fMixer, inputs, 64, &count) == B_OK) {
@@ -723,10 +715,8 @@ MixerPage::Build()
 	}
 
 	// the master output, and streams of no application, get a badge
-	BBitmap* master = make_glyph_bitmap(GLYPH_SPEAKER,
-		glyph_color(GLYPH_SPEAKER), iconSize);
-	BBitmap* stream = make_glyph_bitmap(GLYPH_SPEAKER, device_glyph_color(),
-		iconSize);
+	BBitmap* master = make_glyph_bitmap(GLYPH_OUTPUT, iconSize);
+	BBitmap* stream = make_glyph_bitmap(GLYPH_DEVICE_SPEAKER, iconSize);
 	for (int32 i = 0; i < count; i++) {
 		BString name(inputs[i].name);
 		name.Trim();
@@ -808,7 +798,7 @@ MixerPage::MessageReceived(BMessage* message)
 
 MidiPage::MidiPage(const MediaModel* model)
 	:
-	Page("midi", GLYPH_MIDI, glyph_color(GLYPH_MIDI), B_TRANSLATE("MIDI"),
+	Page("midi", GLYPH_MIDI, B_TRANSLATE("MIDI"),
 		B_TRANSLATE("Choose the SoundFont that plays MIDI music."), model)
 {
 }
@@ -1002,7 +992,7 @@ MidiPage::MessageReceived(BMessage* message)
 
 DevicePage::DevicePage(const DeviceEntry& device, const MediaModel* model)
 	:
-	Page(device.Key(), device.Glyph(), glyph_color(device.Glyph()),
+	Page(device.Key(), device.Glyph(),
 		device.name, device.Description(), model),
 	fName(device.name),
 	fUseCard(NULL),
@@ -1325,7 +1315,7 @@ MessagePage::MessagePage(const char* key, glyph_kind glyph, const char* title,
 	const char* text, const char* buttonLabel, BMessage* buttonMessage,
 	const MediaModel* model)
 	:
-	Page(key, glyph, glyph_color(glyph), title, "", model),
+	Page(key, glyph, title, "", model),
 	fText(text),
 	fButtonLabel(buttonLabel != NULL ? buttonLabel : ""),
 	fButtonMessage(buttonMessage),

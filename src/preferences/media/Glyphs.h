@@ -6,7 +6,6 @@
 #define GLYPHS_H
 
 
-#include <GraphicsDefs.h>
 #include <Rect.h>
 
 
@@ -15,31 +14,35 @@ class BView;
 
 
 enum glyph_kind {
-	GLYPH_SPEAKER,
-	GLYPH_MICROPHONE,
+	// what the system does with sound and video, each in a color of its own
+	GLYPH_OUTPUT,
+	GLYPH_INPUT,
 	GLYPH_MIXER,
 	GLYPH_MIDI,
 	GLYPH_CAMERA,
-	GLYPH_DISPLAY,
-	GLYPH_WARNING
+	GLYPH_WARNING,
+
+	// single devices, all in gray
+	GLYPH_DEVICE_SPEAKER,
+	GLYPH_DEVICE_SOUND_CARD,
+	GLYPH_DEVICE_MICROPHONE,
+	GLYPH_DEVICE_WEBCAM,
+	GLYPH_DEVICE_DISPLAY,
+
+	GLYPH_COUNT
 };
 
 
-//! The standard badge color of a category page.
-rgb_color glyph_color(glyph_kind kind);
-
-//! The color the badges of single devices use.
-rgb_color device_glyph_color();
-
-/*!	Draws a rounded, softly shaded badge of \a color into \a frame with the
-	white symbol \a kind on it.
+/*!	The width of a badge that is \a size wide with the default font. It is a
+	multiple of 4, so that it covers whole pixels at every display scale.
 */
-void draw_glyph_badge(BView* view, BRect frame, glyph_kind kind,
-	rgb_color color);
+float glyph_size(float size);
 
+//! Draws the badge \a kind into the left top of \a frame.
+void draw_glyph_badge(BView* view, BRect frame, glyph_kind kind);
 
 //! The badge as a bitmap of \a size pixels, for icon places.
-BBitmap* make_glyph_bitmap(glyph_kind kind, rgb_color color, float size);
+BBitmap* make_glyph_bitmap(glyph_kind kind, float size);
 
 
 #endif	// GLYPHS_H
