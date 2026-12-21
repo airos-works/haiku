@@ -162,16 +162,15 @@ WindowBuffer::SetFrame(const BRect& frame)
 
 	if (width > fCapacityWidth || height > fCapacityHeight) {
 		// The old buffer is too small for the window: drawing to it would go
-		// past its end. Without a buffer, the window isn't drawn, until it
-		// gets one at its next frame change.
-		if (!_Reallocate(width, height, false))
+		// past its end. Release it on failure to make room for a retry.
+		if (!_Reallocate(width, height))
 			_Free();
 	} else if (fPixels != NULL
 		&& (int64)round_up_capacity(width) * round_up_capacity(height) * 2
 			<= (int64)fCapacityWidth * fCapacityHeight) {
 		// A window that has become much smaller gives back what it no longer
 		// needs. If that fails, the larger buffer still does.
-		_Reallocate(width, height, true);
+		_Reallocate(width, height);
 	}
 
 	fLeft = left;
@@ -274,17 +273,25 @@ WindowBuffer::_MovePixels(const BRect& from, int32 x, int32 y)
 }
 
 
-/*!	Makes room for \a width by \a height pixels, keeping what fits of the
-	window. With \a shrink, the buffer can become smaller, otherwise it only
-	grows.
-*/
 bool
-WindowBuffer::_Reallocate(int32 width, int32 height, bool shrink)
+WindowBuffer::CanRetryAllocation() const
 {
-	int32 capacityWidth = round_up_capacity(
-		shrink ? width : max_c(width, fCapacityWidth));
-	int32 capacityHeight = round_up_capacity(
-		shrink ? height : max_c(height, fCapacityHeight));
+	// Retrying cannot help a surface larger than the per-window limit.
+	int32 width = HasScreenLayout() ? fScreenWidth : round_up_capacity(fWidth);
+	int32 height = HasScreenLayout() ? fScreenHeight : round_up_capacity(fHeight);
+	return fPixels == NULL && width > 0 && height > 0
+		&& (uint64)width * height * 4 <= kMaxBufferSize;
+}
+
+
+bool
+WindowBuffer::_Reallocate(int32 width, int32 height)
+{
+	// Keep slack for small resizes, but size both axes for the new frame.
+	// Keeping the previous width when a wide window becomes tall could
+	// exceed the buffer limit even though either frame fits easily.
+	int32 capacityWidth = round_up_capacity(width);
+	int32 capacityHeight = round_up_capacity(height);
 
 	// Windows come and go, and can be large. An area of its own gives the
 	// memory back to the system when it is no longer needed; the heap would

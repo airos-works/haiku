@@ -50,7 +50,7 @@ public:
 
 			// Returns true if Bits(), Width() or Height() have changed. If
 			// there isn't memory for the new frame, the buffer has none
-			// afterwards: InitCheck() fails, and Width() and Height() are 0.
+			// afterwards. InitCheck() fails, and Width() and Height() are 0.
 			bool				SetFrame(const BRect& frame);
 			// Lays the buffer out like a screen of \a width by \a height
 			// pixels, or as usual with 0 for both. Returns true if Bits(),
@@ -67,13 +67,14 @@ public:
 			// Frame(), or of the screen in the screen layout.
 			area_id				Area() const { return fArea; }
 
+			bool				CanRetryAllocation() const;
+
 			// Memory address of a pixel inside of Frame(), in screen
 			// coordinates.
 			const uint8*		PixelAt(int32 x, int32 y) const;
 
 private:
-			bool				_Reallocate(int32 width, int32 height,
-									bool shrink);
+			bool				_Reallocate(int32 width, int32 height);
 			void				_Free();
 			bool				_AllocateScreen();
 			void				_MovePixels(const BRect& from, int32 x,

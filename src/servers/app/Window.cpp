@@ -348,6 +348,8 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 			fVisibleRegion.MakeEmpty();
 			fBufferReady = false;
 			fBufferLost = true;
+			if (frame.IsValid() && buffer.CanRetryAllocation())
+				fDesktop->ScheduleBufferRetry();
 
 			// What is behind the window is shown where it was.
 			if (wasReady)
@@ -426,6 +428,14 @@ Window::ShapeContains(const BPoint& where) const
 		}
 	}
 	return true;
+}
+
+
+bool
+Window::NeedsBufferRetry() const
+{
+	return fBufferLost && fBufferInterface.IsSet()
+		&& fBufferInterface->Buffer().CanRetryAllocation();
 }
 
 

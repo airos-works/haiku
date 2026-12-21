@@ -17,3 +17,4 @@ SimpleTest vulkan_scanout_test :
 
 SimpleTest compositor_direct_clip_test : DirectClipTest.cpp : be game ;
 SimpleTest compositor_transition_test : TransitionTest.cpp : be ;
+SimpleTest compositor_resize_test : ResizeTest.cpp : be ;

@@ -182,6 +182,7 @@ public:
 									{ return fBufferInterface.Get(); }
 			// Nothing of the window can be shown until it has first been drawn.
 			bool				IsBufferReady() const { return fBufferReady; }
+			bool				NeedsBufferRetry() const;
 			// What the compositor shows of this window, on or off screen.
 			const BRegion&		CompositeRegion() const
 									{ return fCompositeRegion; }

@@ -215,6 +215,13 @@ The corresponding pull request heads were
 `1b8f0c27d2f65d7fd5d3c6dec86e38bf2f9576dd`.
 The air/OS base was `1e61734c7a`.
 
+* Ordinary windows reserve space for the current dimensions in 128-pixel
+  steps. After an allocation failure the desktop retries visible windows
+  together after successive delays of 100 ms, 500 ms and 1.5 s. It skips
+  windows that have recovered, closed or gone out of view, and requests
+  above the 512 MiB limit. A successful retry triggers a full redraw.
+  Persistent failures wait for a later clipping change after the third
+  attempt.
 * Each visible window draws into its own backing store. Moving a window
   usually reuses those pixels. The server clips changes against opaque
   coverage, then draws remaining layers back to front. It releases hidden
@@ -572,7 +579,7 @@ They cannot establish desktop frame rate or input latency.
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
 Terminal vulkan_compositor_test vulkan_scanout_test compositor_direct_clip_test
-compositor_transition_test`.
+compositor_transition_test compositor_resize_test`.
 On x86_64 with Mesa also build `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.
 Use `--software` to permit a software ICD for correctness testing. The shader
@@ -584,6 +591,22 @@ unobscured. It resizes a direct window while issuing normal view drawing
 commands and capturing the screen on another thread. It then writes a
 sample directly into the buffer and checks that it appears without a view
 invalidation. Repeat at 100% and 150% scaling.
+
+Run `compositor_resize_test` on an otherwise idle composited desktop. It
+compares app_server window buffer area sizes before and after swapping
+the axes of a wide window, then checks the color after larger resizes.
+Keep the upper left of the test window unobscured. The byte counts are
+changes in reserved area size across the server, excluding the initial
+256×256 window. They do not measure resident RAM.
+
+In x86_64 QEMU at 100% scale, changing 3072×256 to 256×3072 increased the
+original buffer from 3 to 36 MiB. The revised server kept both at 3 MiB.
+The old server also missed the 256×12288 frame for three seconds in one
+run. A separate QEMU build forced the latter allocation to fail for
+950 ms. The timer retried at 105, 605 and 2105 ms. The third pass restored
+the window without further input. The fault injection was local to that
+test build. In the final build the resize, direct clip and transition tests
+passed at both 100% and 150% scale with the CPU compositor.
 
 The Vulkan correctness test compares the blur to the CPU fallback, including
 partial tiles, row padding, a sharp foreground and a 1920×1280 frame.
@@ -692,7 +715,7 @@ mode switch.
 * Before integration, run the complete desktop on hardware with the Vulkan
   driver, including Terminal GL, fractional scaling, multiple outputs,
   direct windows, screen capture, memory pressure and device loss. Check
-  update synchronization during rapid resize and drawing. A window that
-  cannot allocate its surface can disappear until a later retry.
+  update synchronization during rapid resize and drawing, including recovery
+  after sustained memory pressure and direct buffer allocation failures.
 * Compare input-to-display latency and CPU use during drag, typing and scrolling
   before choosing a default.

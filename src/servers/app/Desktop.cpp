@@ -110,6 +110,10 @@ static const bigtime_t kSheetClientWait = 60000;
 static const bigtime_t kSheetClientPoll = 3000;
 
 
+static const int32 kRetryWindowBuffers = 'rWbf';
+static const bigtime_t kBufferRetryDelays[] = { 100000, 500000, 1500000 };
+
+
 //#define DEBUG_DESKTOP
 #ifdef DEBUG_DESKTOP
 #	define STRACE(a) printf a
@@ -3364,6 +3368,42 @@ void
 Desktop::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 {
 	switch (code) {
+		case kRetryWindowBuffers:
+		{
+			AutoWriteLocker locker(fWindowLock);
+			if (!fCompositor.IsSet() || fBufferRetryPass == 0)
+				break;
+
+			// Use the current list. A window can close, move or recover
+			// before the timer fires. Leave healthy direct clients alone.
+			bool retry = false;
+			for (Window* window = CurrentWindows().LastWindow(); window != NULL;
+					window = window->PreviousWindow(fCurrentWorkspace)) {
+				if (window->IsHidden() || !window->NeedsBufferRetry())
+					continue;
+
+				// Composited windows draw their full region. SetClipping
+				// queues a complete redraw when the buffer comes back.
+				window->SetClipping(&fBackgroundRegion);
+				if (window->NeedsBufferRetry()) {
+					retry = true;
+					continue;
+				}
+				fBackgroundRegion.Exclude(&window->VisibleRegion());
+				ServerWindow* server = window->ServerWindow();
+				if (server->HasDirectFrameBufferAccess()) {
+					server->HandleDirectConnection(
+						B_DIRECT_START | B_BUFFER_RESET);
+				}
+			}
+
+			int32 pass = fBufferRetryPass;
+			fBufferRetryPass = 0;
+			if (retry)
+				ScheduleBufferRetry(pass + 1);
+			break;
+		}
+
 		case AS_CREATE_APP:
 		{
 			// Create the ServerApp to node monitor a new BApplication
@@ -4252,6 +4292,22 @@ Desktop::_DetermineScreenFor(BRect frame)
 
 	// TODO: choose the screen depending on where most of the area is
 	return fVirtualScreen.ScreenAt(0);
+}
+
+
+// Called with the window write lock held. Coalesce allocation failures
+// across windows, and stop waking the desktop under sustained pressure.
+void
+Desktop::ScheduleBufferRetry(int32 pass)
+{
+	ASSERT_MULTI_WRITE_LOCKED(fWindowLock);
+	if (fBufferRetryPass != 0 || pass < 1
+		|| pass > (int32)B_COUNT_OF(kBufferRetryDelays))
+		return;
+
+	DelayedMessage retry(kRetryWindowBuffers, kBufferRetryDelays[pass - 1]);
+	if (retry.AddTarget(MessagePort()) && retry.Flush() == B_OK)
+		fBufferRetryPass = pass;
 }
 
 
