@@ -131,6 +131,7 @@ DesktopSettingsPrivate::_SetDefaults()
 	fCompositedShadows = COMPOSITED_SHADOWS_DEFAULT;
 	fCompositedRoundedCorners = COMPOSITED_ROUNDED_CORNERS_DEFAULT;
 	fCompositedDragTransparency = COMPOSITED_DRAG_TRANSPARENCY_DEFAULT;
+	fSwitcherPreviews = true;
 	gDefaultHintingMode = HINTING_MODE_ON;
 	gSubpixelAverageWeight = 120;
 	gSubpixelOrderingRGB = true;
@@ -353,6 +354,8 @@ DesktopSettingsPrivate::_Load()
 				fCompositedRoundedCorners = rounded;
 			}
 
+			fSwitcherPreviews = settings.GetBool("switcher previews", true);
+
 			bool dragTransparency;
 			if (settings.FindBool("composited drag transparency",
 					&dragTransparency) == B_OK) {
@@ -566,6 +569,7 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddBool("composited shadows", fCompositedShadows);
 			settings.AddBool("composited rounded corners",
 				fCompositedRoundedCorners);
+			settings.AddBool("switcher previews", fSwitcherPreviews);
 			settings.AddBool("composited drag transparency",
 				fCompositedDragTransparency);
 			settings.AddInt8("subpixel average weight", gSubpixelAverageWeight);
@@ -991,10 +995,25 @@ DesktopSettingsPrivate::CompositedRoundedCorners() const
 
 
 void
+DesktopSettingsPrivate::SetSwitcherPreviews(bool enabled)
+{
+	fSwitcherPreviews = enabled;
+	Save(kAppearanceSettings);
+}
+
+
+void
 DesktopSettingsPrivate::SetCompositedDragTransparency(bool transparent)
 {
 	fCompositedDragTransparency = transparent;
 	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::SwitcherPreviews() const
+{
+	return fSwitcherPreviews;
 }
 
 
@@ -1260,6 +1279,13 @@ DesktopSettings::CompositedRoundedCorners() const
 
 
 bool
+DesktopSettings::SwitcherPreviews() const
+{
+	return fSettings->SwitcherPreviews();
+}
+
+
+bool
 DesktopSettings::CompositedDragTransparency() const
 {
 	return fSettings->CompositedDragTransparency();
@@ -1447,6 +1473,13 @@ void
 LockedDesktopSettings::SetCompositedRoundedCorners(bool rounded)
 {
 	fSettings->SetCompositedRoundedCorners(rounded);
+}
+
+
+void
+LockedDesktopSettings::SetSwitcherPreviews(bool enabled)
+{
+	fSettings->SetSwitcherPreviews(enabled);
 }
 
 

@@ -80,6 +80,7 @@ public:
 			bool				VulkanCompositorEnabled() const;
 			bool				CompositedShadows() const;
 			bool				CompositedRoundedCorners() const;
+			bool				SwitcherPreviews() const;
 			bool				CompositedDragTransparency() const;
 			uint8				Hinting() const;
 			uint8				SubpixelAverageWeight() const;
@@ -122,6 +123,7 @@ public:
 			void				SetVulkanCompositorEnabled(bool enabled);
 			void				SetCompositedShadows(bool shadows);
 			void				SetCompositedRoundedCorners(bool rounded);
+			void				SetSwitcherPreviews(bool enabled);
 			void				SetCompositedDragTransparency(
 									bool transparent);
 			void				SetHinting(uint8 hinting);

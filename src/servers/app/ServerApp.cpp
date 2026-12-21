@@ -38,6 +38,7 @@
 #include <String.h>
 #include <StackOrHeapArray.h>
 
+#include <DeskbarPrivate.h>
 #include <FontPrivate.h>
 #include <MessengerPrivate.h>
 #include <PrivateScreen.h>
@@ -4134,6 +4135,53 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			fLink.StartMessage(B_OK);
 			fLink.Attach<bool>(fDesktop->GetCompositor() != NULL);
 			fLink.Flush();
+			break;
+		}
+		case AS_SET_SWITCHER_PREVIEWS:
+		{
+			bool enabled;
+			if (link.Read<bool>(&enabled) == B_OK) {
+				LockedDesktopSettings settings(fDesktop);
+				settings.SetSwitcherPreviews(enabled);
+			}
+			break;
+		}
+		case AS_GET_SWITCHER_PREVIEWS:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(settings.SwitcherPreviews());
+			fLink.Attach<bool>(fDesktop->GetCompositor() != NULL);
+			fLink.Flush();
+			break;
+		}
+		case AS_UPDATE_SWITCHER:
+		{
+			Compositor* compositor = fDesktop->GetCompositor();
+			port_id port;
+			int32 count;
+			Compositor::SwitcherSlot slots[7];
+			if (!compositor || strcmp(Signature(), kDeskbarSignature) != 0
+				|| link.Read<port_id>(&port) != B_OK || link.Read<int32>(&count) != B_OK
+				|| count < 0 || count > (int32)B_COUNT_OF(slots))
+				break;
+
+			int32 i = 0;
+			for (; i < count; i++) {
+				BRect& box = slots[i].box;
+				if (link.Read<int32>(&slots[i].token) != B_OK
+					|| link.Read<BRect>(&box) != B_OK || !box.IsValid()
+					|| link.Read<bool>(&slots[i].selected) != B_OK
+					|| !BRect(0, 0, 32767, 32767).Contains(box))
+					break;
+			}
+			if (i == count && fDesktop->LockAllWindows()) {
+				Window* panel = fDesktop->WindowForClientLooperPort(port);
+				if (panel && panel->ServerWindow()->App() == this
+					&& panel->Feel() == B_MODAL_ALL_WINDOW_FEEL)
+					compositor->SetSwitcher(panel, slots, count);
+				fDesktop->UnlockAllWindows();
+			}
 			break;
 		}
 		case AS_SET_COMPOSITED_SHADOWS:

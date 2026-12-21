@@ -42,12 +42,14 @@ private:
 			BCheckBox*			fVulkanCheckBox;
 			BCheckBox*			fRoundedCornersCheckBox;
 			BCheckBox*			fDragTransparencyCheckBox;
+			BCheckBox*			fSwitcherPreviewsCheckBox;
 
 			bool				fSavedComposited;
 			bool				fSavedShadows;
 			bool				fSavedVulkan;
 			bool				fSavedRoundedCorners;
 			bool				fSavedDragTransparency;
+			bool				fSavedSwitcherPreviews;
 };
 
 

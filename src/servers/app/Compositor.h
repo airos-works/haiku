@@ -65,6 +65,17 @@ public:
 			void				SceneChanged();
 
 			// These requests hold the desktop write lock.
+			struct SwitcherSlot {
+				int32			token = -1;
+				BRect			box;
+				BRect			source;
+				uint64			revision = 0;
+				bool			visible = false;
+				bool			selected = false;
+				bigtime_t		start = 0;
+			};
+			void				SetSwitcher(Window* panel, const SwitcherSlot* slots,
+									int32 count);
 			void				SwitchWorkspace(int32 destination);
 			void				AnimateWindow(Window* window, bool restoring);
 
@@ -94,9 +105,11 @@ private:
 
 	static	status_t			_HelperEntry(void* data);
 			void				_Help();
+			void				_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
+									DesktopTransition::ScaledLayers& layers, bool force);
 			void				_BuildLayers(RenderingBuffer* target, BRegion& remaining);
 			bool				_DrawVulkan(const BRegion& damage,
-									const DesktopTransition::RestoreLayers& restored);
+									const DesktopTransition::ScaledLayers& scaled);
 			bool				_FinishVulkan(const BRegion& damage, uint32 commands);
 			void				_DrawBands(const BRegion& damage);
 			void				_DrawNextBands(
@@ -123,6 +136,9 @@ private:
 private:
 			Desktop*			fDesktop;
 			WindowOverview		fOverview;
+			int32				fSwitcherToken = -1;
+			BRect				fSwitcherFrame;
+			std::vector<SwitcherSlot> fSwitcherSlots;
 			DesktopTransition	fTransition;
 			BLocker				fLock;
 

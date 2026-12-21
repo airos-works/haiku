@@ -6,6 +6,7 @@
 
 #include "Compositor.h"
 
+#include <algorithm>
 #include <new>
 #include <stdio.h>
 #include <string.h>
@@ -14,6 +15,7 @@
 #include <ByteOrder.h>
 #include <String.h>
 
+#include "CompositorScale.h"
 #include "Desktop.h"
 #include "HWInterface.h"
 #include "RenderingBuffer.h"
@@ -369,8 +371,9 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		remaining = screenDamage = bounds;
 	}
 
-	DesktopTransition::RestoreLayers restored;
-	fTransition.Prepare(fDesktop, target, screenDamage, restored);
+	DesktopTransition::ScaledLayers scaled;
+	fTransition.Prepare(fDesktop, target, screenDamage, scaled);
+	_PrepareSwitcher(target, screenDamage, scaled, !useGPU);
 	remaining = screenDamage;
 	BPoint offset = fTransition.Offset();
 	if (offset.x != 0 || offset.y != 0) {
@@ -379,7 +382,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		remaining.IntersectWith(&visible);
 	}
 	_BuildLayers(target, remaining);
-	if (!useGPU || fGPU == NULL || !_DrawVulkan(screenDamage, restored)) {
+	if (!useGPU || fGPU == NULL || !_DrawVulkan(screenDamage, scaled)) {
 		if (fGPU != NULL && fGPU->Failed()) {
 			debug_printf("app_server: Vulkan compositor failed, using CPU\n");
 			delete fGPU;
@@ -387,7 +390,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		}
 		_DrawBands(screenDamage);
 		uint32 commands = 0;
-		fTransition.Draw(target, restored, NULL, commands);
+		fTransition.Draw(target, scaled, NULL, commands);
 	}
 	if (!fPendingPresent.CountRects())
 		interface->InvalidateRegion(screenDamage);
@@ -395,6 +398,118 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	interface->UnlockParallelAccess();
 	if (fTransition.Active())
 		Composite(BRegion(fTransition.Frame()));
+}
+
+
+// Deskbar owns the controls and their layout. Only the compositor reads
+// the live surfaces. Requests and frames are serialized by the desktop lock.
+void
+Compositor::SetSwitcher(Window* panel, const SwitcherSlot* slots, int32 count)
+{
+	// Only animate newly displayed or newly selected previews. A title
+	// change or a key press should not make every other card bounce.
+	std::vector<SwitcherSlot> next(slots, slots + count);
+	for (SwitcherSlot& slot : next) {
+		for (const SwitcherSlot& old : fSwitcherSlots) {
+			if (slot.token == old.token && (!slot.selected || old.selected)) {
+				slot.start = old.start;
+				break;
+			}
+		}
+	}
+	fSwitcherSlots.swap(next);
+	fSwitcherToken = count ? panel->ServerWindow()->ServerToken() : -1;
+	fSwitcherFrame = BRect();
+	if (!panel->IsHidden())
+		Composite(panel->CompositeRegion());
+}
+
+
+void
+Compositor::_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
+	DesktopTransition::ScaledLayers& layers, bool force)
+{
+	if (fSwitcherToken < 0)
+		return;
+
+	Window* panel = fDesktop->FocusWindow();
+	int32 workspace = fDesktop->CurrentWorkspace();
+	bool visible = panel && panel->ServerWindow()->ServerToken() == fSwitcherToken
+		&& panel->IsBufferReady() && !panel->IsHidden() && !fTransition.Active();
+
+	// These layers are drawn last. Never draw over another window, in
+	// particular a menu, a dialog or the lock screen.
+	BRect bounds = (BRect)target->Bounds();
+	float scale = fDesktop->HWInterface()->RenderScaleFactor();
+	if (visible) {
+		BRect frame = compositor_pixels(panel->Frame(), scale);
+		for (Window* w = panel->NextWindow(workspace); w; w = w->NextWindow(workspace)) {
+			if (!w->IsHidden() && w->Shape().Bounds().Intersects(frame)) {
+				visible = false;
+				break;
+			}
+		}
+	}
+	if (!visible) {
+		if (fSwitcherFrame.IsValid()) {
+			damage.Include(fSwitcherFrame & bounds);
+			fSwitcherFrame = BRect();
+		}
+		return;
+	}
+
+	BRect frame = compositor_pixels(panel->Frame(), scale);
+	if (frame != fSwitcherFrame) {
+		fSwitcherFrame = frame;
+		force = true;
+	}
+	bigtime_t now = system_time();
+	bool animating = false;
+	for (SwitcherSlot& slot : fSwitcherSlots) {
+		BRect box = compositor_pixels(slot.box.OffsetByCopy(panel->Frame().LeftTop()), scale);
+		if (!frame.Contains(box) || !bounds.Contains(box) || !box.IsValid())
+			continue;
+
+		Window* window = panel->PreviousWindow(workspace);
+		while (window && window->ServerWindow()->ServerToken() != slot.token)
+			window = window->PreviousWindow(workspace);
+		if (!window || window->IsHidden() || !window->IsBufferReady()
+			|| window->Feel() != B_NORMAL_WINDOW_FEEL || window->TopLayerStackWindow() != window) {
+			if (slot.visible)
+				damage.Include(box);
+			slot.visible = false;
+			continue;
+		}
+		const WindowBuffer& buffer = window->BufferInterface()->Buffer();
+		BRect source = window->CompositeRegion().Frame() & buffer.Frame();
+		if (!source.IsValid() || buffer.InitCheck() != B_OK)
+			continue;
+		if (!slot.start)
+			slot.start = now;
+		float t = std::min(1.0f, (now - slot.start) / 140000.0f);
+		animating |= t < 1;
+		float ease = 1 - (1 - t) * (1 - t) * (1 - t);
+		uint64 revision = window->BufferInterface()->Revision();
+		if (!force && slot.visible && slot.revision == revision && slot.source == source
+			&& !buffer.HasScreenLayout() && t >= 1 && !damage.Intersects(box))
+			continue;
+		slot.visible = true;
+		slot.revision = revision;
+		slot.source = source;
+		damage.Include(box);
+		int32 w = source.IntegerWidth() + 1;
+		int32 h = source.IntegerHeight() + 1;
+		float zoom = std::min(1.0f, std::min((box.Width() + 1) / w, (box.Height() + 1) / h))
+			* (0.86f + 0.14f * ease);
+		w = std::max(1, int32(w * zoom));
+		h = std::max(1, int32(h * zoom));
+		int32 x = int32(box.left) + (box.IntegerWidth() + 1 - w) / 2;
+		int32 y = int32(box.top) + (box.IntegerHeight() + 1 - h) / 2;
+		layers.push_back({window, source, BRect(x, y, x + w - 1, y + h - 1),
+			uint8(128 + 127 * ease)});
+	}
+	if (animating)
+		Composite(BRegion(frame & bounds));
 }
 
 
@@ -1063,7 +1178,7 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 // compute barrier between groups that can read each other's results.
 bool
 Compositor::_DrawVulkan(const BRegion& damage,
-	const DesktopTransition::RestoreLayers& restored)
+	const DesktopTransition::ScaledLayers& scaled)
 {
 	typedef VulkanCompositor GPU;
 	GPU& gpu = *fGPU;
@@ -1076,7 +1191,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 	if (pixels < 256 * 256 || damage.CountRects() > 256)
 		return false;
 
-	uint64 sources = fTransition.SourcePixels(restored);
+	uint64 sources = fTransition.SourcePixels(scaled);
 	BPoint offset = fTransition.Offset();
 	for (size_t i = 0; i < fBandLayerCount; i++) {
 		const WindowBuffer& buffer = fLayers[i]->window->BufferInterface()->Buffer();
@@ -1193,7 +1308,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 			return false;
 	}
 
-	if (!fTransition.Draw(fBandTarget, restored, &gpu, commands))
+	if (!fTransition.Draw(fBandTarget, scaled, &gpu, commands))
 		return false;
 	return _FinishVulkan(damage, commands);
 }

@@ -9,7 +9,7 @@ presentation separately. Desktop responsiveness still needs validation.
 ## Trying it
 
 Build the system together. The prototype changes app_server, libbe, the
-decorator interface, Appearance and Terminal. Rebuild external decorators
+decorator interface, Deskbar, Appearance and Terminal. Rebuild external decorators
 against the matching headers before using them.
 
 1. In **Appearance → Compositor**, enable **Window compositing**. Choose
@@ -36,6 +36,37 @@ against the matching headers before using them.
 5. To return to CPU compositing, clear the Vulkan option and restart. To
    return to the original desktop, clear window compositing and restart.
    If startup fails, boot in safe mode and clear the settings in Appearance.
+
+## Application switcher
+
+Tap **Ctrl+Tab** for the usual quick switch. Hold both keys for about
+180 ms to see previews. Keep holding Ctrl while choosing a window.
+
+- **Tab** and **Shift+Tab** cycle applications. Left and Right work too.
+- **Up** and **Down** cycle the selected application's windows. The caption
+  shows the window title and its position in the group. To start with
+  another window of the active app, hold **Ctrl+grave accent**.
+- Release **Ctrl**, press **Enter** or **Space**, or click a card to
+  activate the displayed window. Press **Esc** to cancel.
+
+With compositing active, **Appearance → Compositor → Live previews in the
+application switcher** defaults to on. Changes apply the next time you
+open the switcher. Turning previews off or starting without a compositor
+uses the classic Deskbar switcher.
+
+Deskbar shows up to five applications at a time and skips apps without
+selectable windows. Minimized windows and windows on other workspaces
+show an icon, title and status. Browsing does not restore them. Deskbar
+sends app_server window IDs and preview rectangles. The compositor scales
+live window buffers within the focused panel using the existing Vulkan or
+CPU path. No screenshots cross the process boundary. New and newly
+selected previews fade and grow over 140 ms, then update with damage.
+
+To test, open Appearance and two Terminal windows. Run a command that
+prints a line every second in one Terminal. Hold Ctrl+Tab and check that
+its preview updates. Cycle between both Terminal windows and confirm the
+chosen title matches the window activated on release. Repeat with one
+minimized, then try Esc, a quick tap, and switching with previews disabled.
 
 ## Window Overview
 
@@ -346,6 +377,13 @@ mode switch.
   display. The final frames matched the expected workspace and window
   contents. Iris Xe and llvmpipe passed the offscreen test for translated
   strips and scaling with partial opacity. Verify live frame pacing on Intel.
+* At 100% and 150% in QEMU the live switcher cycled applications in both
+  directions and selected individual Terminal windows. At 150% Terminal
+  output changed its card while the adjacent Appearance preview stayed
+  pixel-identical. At 100% clicking a minimized card restored its window.
+  Disabling previews, reverting the setting, and booting with compositing
+  off selected the expected switcher. Live Intel presentation still needs
+  a hardware check.
 * Before integration, run the complete desktop on hardware with the Vulkan
   driver, including Terminal GL, fractional scaling, multiple outputs,
   direct windows, screen capture, memory pressure and device loss. Check

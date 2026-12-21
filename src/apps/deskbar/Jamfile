@@ -59,6 +59,7 @@ DoCatalogs Deskbar :
 	LocationMenuItem.cpp
 	PreferencesWindow.cpp
 	StatusView.cpp
+	Switcher.cpp
 	TimeView.cpp
 	WindowMenu.cpp
 ;

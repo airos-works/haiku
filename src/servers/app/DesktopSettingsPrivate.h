@@ -104,7 +104,9 @@ public:
 			void				SetCompositedShadows(bool shadows);
 			bool				CompositedShadows() const;
 			void				SetCompositedRoundedCorners(bool rounded);
+			void				SetSwitcherPreviews(bool enabled);
 			bool				CompositedRoundedCorners() const;
+			bool				SwitcherPreviews() const;
 			void				SetCompositedDragTransparency(
 									bool transparent);
 			bool				CompositedDragTransparency() const;
@@ -147,6 +149,7 @@ private:
 			bool				fVulkanCompositorEnabled;
 			bool				fCompositedShadows;
 			bool				fCompositedRoundedCorners;
+			bool				fSwitcherPreviews;
 			bool				fCompositedDragTransparency;
 			BString				fControlLook;
 			rgb_color			fInactiveColors[kColorWhichCount];

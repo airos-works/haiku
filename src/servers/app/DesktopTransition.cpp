@@ -212,7 +212,7 @@ zoom_frame(BRect source, BPoint anchor, float progress, uint8& alpha)
 
 bool
 DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
-	RestoreLayers& restored)
+	ScaledLayers& scaled)
 {
 	if (!IsRestoring(desktop->FocusWindow()))
 		return false;
@@ -249,7 +249,7 @@ DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
 		uint8 alpha;
 		BRect frame = zoom_frame(source, fAnchor, 1 - ease(t), alpha);
 		fFrame = fFrame.IsValid() ? fFrame | frame : frame;
-		restored.push_back({w, source, frame, alpha});
+		scaled.push_back({w, source, frame, alpha});
 	}
 	if (!fFrame.IsValid())
 		fFrame = fBounds;
@@ -259,7 +259,7 @@ DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
 
 void
 DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& damage,
-	RestoreLayers& restored)
+	ScaledLayers& scaled)
 {
 	if (!Active())
 		return;
@@ -278,8 +278,8 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 	if (fFrame.IsValid())
 		damage.Include(fFrame);
 	if (fKind == kRestore) {
-		if (!_PrepareRestores(desktop, now, restored)) {
-			restored.clear();
+		if (!_PrepareRestores(desktop, now, scaled)) {
+			scaled.clear();
 			Cancel();
 			damage.Set(fBounds);
 			return;
@@ -297,10 +297,10 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 
 
 uint64
-DesktopTransition::SourcePixels(const RestoreLayers& restored) const
+DesktopTransition::SourcePixels(const ScaledLayers& scaled) const
 {
 	uint64 pixels = fSnapshot ? uint64(fSnapshot->Width()) * fSnapshot->Height() : 0;
-	for (const RestoreLayer& layer : restored) {
+	for (const ScaledLayer& layer : scaled) {
 		BRect frame = layer.window->BufferInterface()->Buffer().Frame();
 		pixels += uint64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1);
 	}
@@ -447,12 +447,12 @@ DesktopTransition::DrawWindow(RenderingBuffer* target, Window* window, BRect sou
 
 
 bool
-DesktopTransition::Draw(RenderingBuffer* target, const RestoreLayers& restored,
+DesktopTransition::Draw(RenderingBuffer* target, const ScaledLayers& scaled,
 	GPU* gpu, uint32& commands) const
 {
 	if (fKind == kWorkspace)
 		return _Slide(target, gpu, commands);
-	for (const RestoreLayer& layer : restored) {
+	for (const ScaledLayer& layer : scaled) {
 		if (!DrawWindow(target, layer.window, layer.source, layer.frame, layer.alpha,
 				gpu, commands))
 			return false;

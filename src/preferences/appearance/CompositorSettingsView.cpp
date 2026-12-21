@@ -30,12 +30,14 @@ static const int32 kMsgVulkan = 'cmpv';
 static const int32 kMsgShadows = 'cmpw';
 static const int32 kMsgRoundedCorners = 'cmpr';
 static const int32 kMsgDragTransparency = 'cmpt';
+static const int32 kMsgSwitcherPreviews = 'cmpl';
 
 // What app_server uses until it is told otherwise
 static const bool kDefaultComposited = false;
 static const bool kDefaultShadows = true;
 static const bool kDefaultRoundedCorners = true;
 static const bool kDefaultDragTransparency = false;
+static const bool kDefaultSwitcherPreviews = true;
 
 
 CompositorSettingsView::CompositorSettingsView(const char* name)
@@ -49,6 +51,8 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 		kDefaultRoundedCorners);
 	fSavedDragTransparency = _Get(AS_GET_COMPOSITED_DRAG_TRANSPARENCY,
 		kDefaultDragTransparency);
+	fSavedSwitcherPreviews = _Get(AS_GET_SWITCHER_PREVIEWS,
+		kDefaultSwitcherPreviews);
 
 	fCompositedCheckBox = new BCheckBox("composited",
 		B_TRANSLATE("Window compositing (requires restart)"),
@@ -64,11 +68,15 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 	fDragTransparencyCheckBox = new BCheckBox("drag transparency",
 		B_TRANSLATE("Translucent windows while dragging"),
 		new BMessage(kMsgDragTransparency));
+	fSwitcherPreviewsCheckBox = new BCheckBox("switcher previews",
+		B_TRANSLATE("Live previews in the application switcher"),
+		new BMessage(kMsgSwitcherPreviews));
 
 	fShadowsCheckBox->SetValue(fSavedShadows);
 	fVulkanCheckBox->SetValue(fSavedVulkan);
 	fRoundedCornersCheckBox->SetValue(fSavedRoundedCorners);
 	fDragTransparencyCheckBox->SetValue(fSavedDragTransparency);
+	fSwitcherPreviewsCheckBox->SetValue(fSavedSwitcherPreviews);
 	_SetComposited(fSavedComposited);
 
 	const char* current = B_TRANSLATE("Compositing is off");
@@ -88,6 +96,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 			.Add(fVulkanCheckBox)
 			.Add(fRoundedCornersCheckBox)
 			.Add(fDragTransparencyCheckBox)
+			.Add(fSwitcherPreviewsCheckBox)
 			.SetInsets(B_USE_WINDOW_SPACING, 0, 0, 0)
 			.End()
 		.AddGlue()
@@ -111,6 +120,7 @@ CompositorSettingsView::AttachedToWindow()
 	fVulkanCheckBox->SetTarget(this);
 	fRoundedCornersCheckBox->SetTarget(this);
 	fDragTransparencyCheckBox->SetTarget(this);
+	fSwitcherPreviewsCheckBox->SetTarget(this);
 }
 
 
@@ -150,6 +160,12 @@ CompositorSettingsView::MessageReceived(BMessage* message)
 			Window()->PostMessage(kMsgUpdate);
 			break;
 
+		case kMsgSwitcherPreviews:
+			_Set(AS_SET_SWITCHER_PREVIEWS,
+				fSwitcherPreviewsCheckBox->Value() == B_CONTROL_ON);
+			Window()->PostMessage(kMsgUpdate);
+			break;
+
 		default:
 			BView::MessageReceived(message);
 			break;
@@ -167,7 +183,9 @@ CompositorSettingsView::IsDefaultable()
 		|| (fRoundedCornersCheckBox->Value() == B_CONTROL_ON)
 			!= kDefaultRoundedCorners
 		|| (fDragTransparencyCheckBox->Value() == B_CONTROL_ON)
-			!= kDefaultDragTransparency;
+			!= kDefaultDragTransparency
+		|| (fSwitcherPreviewsCheckBox->Value() == B_CONTROL_ON)
+			!= kDefaultSwitcherPreviews;
 }
 
 
@@ -182,6 +200,8 @@ CompositorSettingsView::SetDefaults()
 		kDefaultRoundedCorners);
 	_SetOption(fDragTransparencyCheckBox,
 		AS_SET_COMPOSITED_DRAG_TRANSPARENCY, kDefaultDragTransparency);
+	_SetOption(fSwitcherPreviewsCheckBox,
+		AS_SET_SWITCHER_PREVIEWS, kDefaultSwitcherPreviews);
 }
 
 
@@ -194,7 +214,9 @@ CompositorSettingsView::IsRevertable()
 		|| (fRoundedCornersCheckBox->Value() == B_CONTROL_ON)
 			!= fSavedRoundedCorners
 		|| (fDragTransparencyCheckBox->Value() == B_CONTROL_ON)
-			!= fSavedDragTransparency;
+			!= fSavedDragTransparency
+		|| (fSwitcherPreviewsCheckBox->Value() == B_CONTROL_ON)
+			!= fSavedSwitcherPreviews;
 }
 
 
@@ -212,6 +234,8 @@ CompositorSettingsView::Revert()
 		fSavedRoundedCorners);
 	_SetOption(fDragTransparencyCheckBox,
 		AS_SET_COMPOSITED_DRAG_TRANSPARENCY, fSavedDragTransparency);
+	_SetOption(fSwitcherPreviewsCheckBox,
+		AS_SET_SWITCHER_PREVIEWS, fSavedSwitcherPreviews);
 }
 
 
@@ -240,6 +264,7 @@ CompositorSettingsView::_SetComposited(bool composited)
 	fVulkanCheckBox->SetEnabled(composited);
 	fRoundedCornersCheckBox->SetEnabled(composited);
 	fDragTransparencyCheckBox->SetEnabled(composited);
+	fSwitcherPreviewsCheckBox->SetEnabled(composited);
 }
 
 

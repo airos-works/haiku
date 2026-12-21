@@ -20,13 +20,13 @@ class Window;
 // pixels survive a window unlock. Live restore layers belong to one frame.
 class DesktopTransition {
 public:
-			struct RestoreLayer {
+			struct ScaledLayer {
 				Window*			window;
 				BRect			source;
 				BRect			frame;
 				uint8			alpha;
 			};
-			typedef std::vector<RestoreLayer> RestoreLayers;
+			typedef std::vector<ScaledLayer> ScaledLayers;
 
 								~DesktopTransition();
 			bool				Active() const { return fKind != kNone; }
@@ -35,12 +35,12 @@ public:
 			void				StartWindow(Desktop* desktop, Window* window,
 									bool restoring);
 			void				Prepare(Desktop* desktop, RenderingBuffer* target,
-									BRegion& damage, RestoreLayers& restored);
+									BRegion& damage, ScaledLayers& scaled);
 			bool				IsRestoring(Window* window) const;
 			BPoint				Offset() const { return fOffset; }
 			BRect				Frame() const { return fFrame; }
-			uint64				SourcePixels(const RestoreLayers& restored) const;
-			bool				Draw(RenderingBuffer* target, const RestoreLayers& restored,
+			uint64				SourcePixels(const ScaledLayers& scaled) const;
+			bool				Draw(RenderingBuffer* target, const ScaledLayers& scaled,
 									VulkanCompositor* gpu, uint32& commands) const;
 
 	static	bool				DrawWindow(RenderingBuffer* target, Window* window,
@@ -55,7 +55,7 @@ private:
 				bigtime_t		start;
 			};
 			bool				_PrepareRestores(Desktop* desktop, bigtime_t now,
-									RestoreLayers& restored);
+									ScaledLayers& scaled);
 			bool				_Allocate(BRect frame);
 			bool				_Slide(RenderingBuffer* target, VulkanCompositor* gpu,
 									uint32& commands) const;
