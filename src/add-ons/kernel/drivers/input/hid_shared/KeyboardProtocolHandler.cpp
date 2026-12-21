@@ -94,6 +94,10 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 	fKeyCount(0),
 	fModifierCount(0),
 	fLastModifiers(0),
+	fX12Folio(inputReport.Device()->VendorID() == 0x17ef
+		&& inputReport.Device()->ProductID() == 0x60fe && inputReport.ID() == 0),
+	fFolioGuiDown(false),
+	fFolioADown(false),
 	fFnKey(NULL),
 	fCurrentKeys(NULL),
 	fLastKeys(NULL),
@@ -550,6 +554,47 @@ KeyboardProtocolHandler::_SetLEDs(uint8 *data)
 }
 
 
+// The X12 folio sends its F9 media key as Left GUI and A in one report.
+// A separately held modifier is ordinary typing (Option+A produces á).
+// Consume each half until its own release, even if they lift separately.
+void
+KeyboardProtocolHandler::_TranslateFolioKey(uint8& modifiers)
+{
+	const uint8 leftGui = 1 << (B_HID_UID_KB_LEFT_GUI - B_HID_UID_KB_LEFT_CONTROL);
+	const uint32 showWindows = (B_HID_USAGE_PAGE_CONSUMER << 16)
+		| B_HID_UID_CON_AC_DESKTOP_SHOW_ALL_WINDOWS;
+	bool gui = (modifiers & leftGui) != 0;
+	bool chord = !fFolioGuiDown && !fFolioADown && fLastModifiers == 0
+		&& modifiers == leftGui;
+	uint16* a = NULL;
+	for (uint32 i = 0; i < fKeyCount; i++) {
+		if (fLastKeys[i] != 0)
+			chord = false;
+		if (fCurrentKeys[i] == B_HID_UID_KB_a_AND_A)
+			a = &fCurrentKeys[i];
+		else if (fCurrentKeys[i] != 0)
+			chord = false;
+	}
+
+	if (chord && a != NULL) {
+		fFolioGuiDown = fFolioADown = true;
+		_WriteKey(showWindows, true);
+	}
+	if (fFolioGuiDown) {
+		fFolioGuiDown = gui;
+		modifiers &= ~leftGui;
+	}
+	if (fFolioADown) {
+		if (a != NULL)
+			*a = 0;
+		else {
+			fFolioADown = false;
+			_WriteKey(showWindows, false);
+		}
+	}
+}
+
+
 status_t
 KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 {
@@ -623,6 +668,10 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 	}
 
 	fInputReport.DoneProcessing();
+
+	if (fX12Folio && fKeyCount == 6 && fModifierCount == 8
+		&& fKeys[0]->UsagePage() == B_HID_USAGE_PAGE_KEYBOARD && fKeys[0]->Array())
+		_TranslateFolioKey(modifiers);
 
 	static const uint32 kModifierTable[] = {
 		KEY_ControlL,

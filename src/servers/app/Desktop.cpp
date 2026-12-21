@@ -43,6 +43,7 @@
 #include <PthreadMutexLocker.h>
 #include <Region.h>
 #include <Roster.h>
+#include <usb/USB_hid.h>
 
 #include <PrivateScreen.h>
 #include <ServerProtocol.h>
@@ -144,6 +145,7 @@ class KeyboardFilter : public EventFilter {
 		Desktop*		fDesktop;
 		EventTarget*	fLastFocus;
 		bigtime_t		fTimestamp;
+		bool			fOverviewKeyDown = false;
 };
 
 
@@ -241,15 +243,29 @@ KeyboardFilter::Filter(BMessage* message, EventTarget** _target,
 	}
 
 	Compositor* compositor = fDesktop->GetCompositor();
-	bool toggle = key == B_F9_KEY
-		&& (message->what == B_KEY_DOWN || message->what == B_UNMAPPED_KEY_DOWN)
-		&& (modifiers & (B_COMMAND_KEY | B_CONTROL_KEY | B_OPTION_KEY)) == B_CONTROL_KEY;
+	const int32 showWindows = (B_HID_USAGE_PAGE_CONSUMER << 16)
+		| B_HID_UID_CON_AC_DESKTOP_SHOW_ALL_WINDOWS;
+	bool mediaKey = key == showWindows;
+	bool down = message->what == B_KEY_DOWN || message->what == B_UNMAPPED_KEY_DOWN;
+	// Unmapped HID keys have no be:key_repeat field. Consume the release
+	// and any repeats of a press that actually toggled Overview.
+	if (mediaKey && fOverviewKeyDown) {
+		if (message->what == B_KEY_UP || message->what == B_UNMAPPED_KEY_UP)
+			fOverviewKeyDown = false;
+		return B_SKIP_MESSAGE;
+	}
+	int32 shortcut = modifiers & (B_COMMAND_KEY | B_CONTROL_KEY | B_OPTION_KEY);
+	bool toggle = down && ((key == B_F9_KEY && shortcut == B_CONTROL_KEY)
+		|| (mediaKey && shortcut == 0));
 	if (compositor && (toggle || compositor->Overview().Active())
 		&& fDesktop->LockAllWindows()) {
 		bool consumed = compositor->Overview().Key(fDesktop, message, key, modifiers, toggle);
 		fDesktop->UnlockAllWindows();
-		if (consumed)
+		if (consumed) {
+			if (toggle && mediaKey)
+				fOverviewKeyDown = true;
 			return B_SKIP_MESSAGE;
+		}
 	}
 
 	if (message->what == B_KEY_DOWN || message->what == B_UNMAPPED_KEY_DOWN) {
