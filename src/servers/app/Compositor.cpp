@@ -1261,7 +1261,9 @@ Compositor::_PresentPending()
 			if (presented) {
 				interface->PresentedDirect(damage);
 				if (++fDirectFrames == 1 || fDirectFrames % 600 == 0)
-					debug_printf("app_server: direct Vulkan frame %u\n", (unsigned)fDirectFrames);
+					debug_printf("app_server: direct Vulkan frame %u, %u shared, %llu bytes uploaded\n",
+						(unsigned)fDirectFrames, (unsigned)fGPU->SharedCount(),
+						(unsigned long long)fGPU->Uploaded());
 			}
 		}
 		interface->UnlockExclusiveAccess();
@@ -1853,20 +1855,53 @@ Compositor::_DrawVulkan(const BRegion& damage,
 	if (damage.CountRects() > 256)
 		return false;
 
+	bool needsBlur = false;
+	for (size_t i = 0; i < fBandLayerCount; i++)
+		needsBlur |= fLayers[i]->blur.IsValid();
+	if (pixels < 256 * 256 && !needsBlur && fPolled.empty())
+		return false;
+
+	// DrawingEngine takes parallel access when painting. Keep the window
+	// stable until the queue fence, including early returns on a failed draw.
+	struct SampledWindows {
+		WindowBufferHWInterface* windows[GPU::kMaxShared];
+		uint32 count = 0;
+
+		~SampledWindows()
+		{
+			while (count > 0)
+				windows[--count]->UnlockExclusiveAccess();
+		}
+	} sampled;
+
 	uint64 sources = fTransition.SourcePixels(scaled) + (fSnapPreview.IsValid() ? 1 : 0);
 	BPoint offset = fTransition.Offset();
-	bool needsBlur = false;
 	for (size_t i = 0; i < fBandLayerCount; i++) {
-		needsBlur |= fLayers[i]->blur.IsValid();
-		const WindowBuffer& buffer = fLayers[i]->window->BufferInterface()->Buffer();
+		Layer& layer = *fLayers[i];
+		layer.sharedSlot = 0;
+		if (layer.region.CountRects() == 0)
+			continue;
+		WindowBufferHWInterface* interface = layer.window->BufferInterface();
+		const WindowBuffer& buffer = interface->Buffer();
 		BRect frame = buffer.Frame();
 		if (buffer.InitCheck() != B_OK || !frame.IsValid())
 			return false;
-		sources += uint64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1);
+		uint32 height = frame.IntegerHeight() + 1;
+		uint64 size = uint64(frame.IntegerWidth() + 1) * height;
+		if (gpu.SupportsShared() && !buffer.HasScreenLayout() && size >= 256 * 256
+			&& !layer.window->ServerWindow()->IsDirectlyAccessing()
+			&& sampled.count < GPU::kMaxShared && interface->TryLockForSampling()) {
+			layer.sharedSlot = gpu.Share(buffer.Area(), buffer.PixelAt(frame.left, frame.top),
+				buffer.BytesPerRow() / 4, height);
+			if (layer.sharedSlot != 0) {
+				sampled.windows[sampled.count++] = interface;
+				continue;
+			}
+			interface->UnlockExclusiveAccess();
+		}
+		sources += size;
 	}
 
-	if (pixels < 256 * 256 && !needsBlur && fPolled.empty())
-		return false;
 	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, needsBlur))
 		return false;
 
@@ -1879,6 +1914,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		return false;
 
 	uint32 commands = 0;
+	uint32 slot = 0;
 	auto draw = [&](const BRegion& region, GPU::Draw op, BRect frame) {
 		for (int32 i = 0; i < region.CountRects(); i++) {
 			BRect r = region.RectAt(i);
@@ -1898,7 +1934,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 			}
 			rect.width = r.IntegerWidth() + 1;
 			rect.height = r.IntegerHeight() + 1;
-			if (++commands > 2048 || !gpu.Dispatch(rect))
+			if (++commands > 2048 || !gpu.Dispatch(rect, slot))
 				return false;
 		}
 		if (region.CountRects() > 0)
@@ -1913,6 +1949,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		return false;
 
 	for (size_t i = fBandLayerCount; i-- > 0;) {
+		slot = 0;
 		const Layer& layer = *fLayers[i];
 		BRect r = layer.blur;
 		if (r.IsValid() && !gpu.Blur({uint32_t(r.left), uint32_t(r.top),
@@ -1941,7 +1978,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		if (layer.region.CountRects() == 0)
 			continue;
 
-		const WindowBufferHWInterface* interface = window->BufferInterface();
+		WindowBufferHWInterface* interface = window->BufferInterface();
 		const WindowBuffer& buffer = interface->Buffer();
 		BRect frame = buffer.Frame();
 		GPU::Draw surface = {};
@@ -1972,7 +2009,10 @@ Compositor::_DrawVulkan(const BRegion& damage,
 					uint32_t(dirty.IntegerWidth() + 1), uint32_t(dirty.IntegerHeight() + 1)};
 			}
 		}
-		if (!gpu.Surface(buffer.Area(), revision, buffer.PixelAt(frame.left, frame.top),
+		slot = layer.sharedSlot;
+		if (slot)
+			surface.pitch = buffer.BytesPerRow() / 4;
+		else if (!gpu.Surface(buffer.Area(), revision, buffer.PixelAt(frame.left, frame.top),
 				surface.pitch, frame.IntegerHeight() + 1, buffer.BytesPerRow(),
 				surface.offset, &changes, polled))
 			return false;

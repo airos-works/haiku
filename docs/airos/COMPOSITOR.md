@@ -919,6 +919,47 @@ The compositor used about 0.2% and the vertical blank flush thread about
 0.8%. This workload differs from the separate workspace used above.
 Check the frequency and size of buffered display updates independently.
 
+## Shared window memory on Intel and AMD, 22 December 2026
+
+On integrated Intel and single-node RADV devices with coherent host imports,
+the Vulkan compositor can sample a normal window's backing pages directly.
+The window must cover at least 65,536 pixels. The compositor tries the
+window drawing lock without waiting for painters and holds it through
+the fence. A busy window, a direct client, a failed import or a full
+cache takes the existing staging path. Small desktop updates still use
+the existing CPU path. Scaling and Overview retain their existing sources.
+
+Each import uses a private clone of an app_server area. Resizing or closing
+the window cannot invalidate the GPU address. The cache limits these
+mappings to 16 areas and 128 MiB total and releases unused mappings after
+60 intervening Vulkan frames. A fence timeout quarantines the mappings
+along with the queue. The direct frame log reports shared windows and
+bytes staged, including any staged windows in a mixed frame.
+
+Run `vulkan_compositor_test --shared` on a supported device. A second
+Vulkan device writes a changing 1920×1080 window with a 2048-pixel pitch.
+The benchmark times the consumer from Begin through fence completion,
+including the source reservation on the shared path. Both paths exclude
+producer time, display presentation and readback. Each range covers two
+30-frame run means after warm-up. CPU time covers the calling thread.
+
+| Machine | Staged CPU (ms) | Shared CPU (ms) | Staged elapsed (ms) | Shared elapsed (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| X12 Iris Xe | 0.660–0.664 | 0.030–0.033 | 1.647–1.715 | 0.752–0.790 |
+| Framework Radeon 8060S | 0.223–0.281 | 0.013–0.016 | 0.432–0.522 | 0.067–0.076 |
+
+Staging transferred 8,294,400 bytes per changing frame and sharing
+transferred zero through the upload cache. The shader still reads the
+source and writes the composite. A separate pixel check covers alpha,
+rounded corners, padded rows, mixed descriptors, stale slots, all 16
+imports plus a staged window, and closing source areas before submission.
+Both GPUs passed this check and the regular Vulkan suite.
+
+The Summit experiment writes into a shared bitmap. Drawing that bitmap
+into the window still goes through app_server's painter. Repeat the
+desktop test with the rebuilt browser and app_server together before
+drawing conclusions about scroll latency, power or fan activity.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator

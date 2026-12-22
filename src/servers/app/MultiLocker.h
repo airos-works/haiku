@@ -52,6 +52,7 @@ public:
 			// locking for reading or writing
 			bool				ReadLock();
 			bool				WriteLock();
+			bool				TryWriteLock();
 
 			// unlocking after reading or writing
 			bool				ReadUnlock();

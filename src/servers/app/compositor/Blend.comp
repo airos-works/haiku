@@ -4,6 +4,7 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0, std430) readonly buffer Sources { uint src[]; };
 layout(binding = 1, std430) buffer Destination { uint dst[]; };
+layout(binding = 2, std430) readonly buffer WindowPixels { uint pixels[]; };
 
 layout(push_constant) uniform Draw {
 	ivec2 origin;
@@ -132,7 +133,7 @@ void main()
 		}
 		a = (coverage / 255) * a / 255;
 	} else {
-		pixel = src[p.offset + pos.y * p.pitch + pos.x];
+		pixel = pixels[p.offset + pos.y * p.pitch + pos.x];
 		if (p.op == 1 && a == 255) {
 			dst[index] = pixel;
 			return;

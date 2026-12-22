@@ -11,9 +11,8 @@
 
 
 // Portable so the same dispatch and shader can be tested on a host Vulkan ICD.
-// The caller serializes frames. Window pixels are copied before
-// submission. Only Present() writes the imported display, and returns success
-// only after the GPU has finished with it.
+// The caller serializes frames and keeps shared sources stable until Finish().
+// Only Present() writes the imported display, and waits for completion.
 class VulkanCompositor {
 public:
 	enum Operation { FILL, WINDOW, PIXELS, CORNER, SHADOW, GLOW, SCALE };
@@ -52,7 +51,13 @@ public:
 	bool Rect(int32_t left, int32_t top, int32_t right, int32_t bottom,
 		uint32_t& offset);
 	void Barrier();
-	bool Dispatch(Draw draw);
+	// Reserve a shared area before Begin(). Exclude successful imports from
+	// sourcePixels. Slot zero means stage normally. Slots last one frame.
+	static constexpr uint32_t kMaxShared = 16;
+	bool SupportsShared() const { return fHostMemory; }
+	uint32_t SharedCount() const { return fSharedCount; }
+	uint32_t Share(int32_t area, const void* base, uint32_t pitch, uint32_t height);
+	bool Dispatch(Draw draw, uint32_t slot = 0);
 	bool Blur();
 	bool Blur(PresentRect rect);
 	// The benchmark can leave the frame on the device to isolate readback.
@@ -91,10 +96,20 @@ private:
 	bool _CheckImport(VkResult result);
 	bool _Submit();
 	void _Dispatch(const Draw& draw);
+	struct Shared {
+		int32_t area = -1, clone = -1;
+		const void* base = nullptr;
+		Buffer buffer = {};
+		uint64_t frame = 0;
+	};
+	void _Release(Shared& shared);
+	bool _ImportHost(Buffer& buffer, uint32_t words, void* address, size_t size);
+	void _WriteSet(VkDescriptorSet set, const Buffer& source, const Buffer& destination,
+		const Buffer& pixels);
 	bool _Bind(const Buffer& source, const Buffer& destination);
 	bool _ImportScanout(uint32_t pitch);
 	bool _FitsScanout(uint32_t width, uint32_t height, uint32_t pitch, uint64_t size) const;
-	bool _SupportsIntelOutput(PFN_vkGetPhysicalDeviceProperties2 properties);
+	bool _SupportsHostMemory(PFN_vkGetPhysicalDeviceProperties2 properties);
 	bool _CreateIntelOutput(uint32_t words);
 	class IntelScanout* fIntel = nullptr;
 	bool fUseAMD = false;
@@ -114,7 +129,11 @@ private:
 	VkQueue fQueue = {};
 	VkDescriptorSetLayout fLayout = {};
 	VkDescriptorPool fPool = {};
-	VkDescriptorSet fSet = {};
+	VkDescriptorSet fSets[1 + kMaxShared] = {};
+	Shared fShared[kMaxShared];
+	uint64_t fFrame = 0;
+	uint32_t fSharedCount = 0;
+	bool fHostMemory = false;
 	VkPipelineLayout fPipelineLayout = {};
 	VkPipeline fPipeline = {};
 	VkCommandPool fCommandPool = {};

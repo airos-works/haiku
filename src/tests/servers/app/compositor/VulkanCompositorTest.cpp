@@ -5,6 +5,9 @@
 #include "DirectScan.h"
 #include "VulkanCompositor.h"
 
+#ifdef __HAIKU__
+#	include <OS.h>
+#endif
 #include <pthread.h>
 #include <time.h>
 #include <stdlib.h>
@@ -84,6 +87,177 @@ draw_band(void* data)
 // and barriers are identical, including the second descriptor binding.
 class PresentationTest {
 public:
+#ifdef __HAIKU__
+	// A second Vulkan device writes the window. Only inspect the compositor's
+	// final output on the CPU, after both queues have completed.
+	static void Shared(GPU& gpu)
+	{
+		const uint32_t w = 1920, h = 1080, pitch = 2048;
+		const size_t size = pitch * h * 4;
+		CHECK(gpu.SupportsShared());
+		void* base;
+		area_id area = create_area("test window", &base, B_ANY_ADDRESS, size,
+			B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+		CHECK(area >= 0);
+		GPU writer;
+		CHECK(writer.Init() && writer.SupportsShared());
+		CHECK(writer.Begin(pitch, h, 0));
+		GPU::Buffer target = {};
+		CHECK(writer._ImportHost(target, size / 4, base, size));
+		printf("Producer imported %zu bytes\n", size);
+		uint32_t slot = 0;
+		for (unsigned frame = 0; frame < 4; frame++) {
+			GPU::Draw fill = {};
+			fill.width = pitch;
+			fill.height = h;
+			fill.color = 0xffa02040 + frame;
+			CHECK(writer._Bind(writer.fSource, target));
+			CHECK(writer.Dispatch(fill));
+			writer.Barrier();
+			GPU::Draw mark = fill;
+			mark.x = 60;
+			mark.y = 40;
+			mark.width = mark.height = 32;
+			mark.color = 0x80302010 + frame;
+			CHECK(writer.Dispatch(mark) && writer.Finish());
+
+			GPU::Draw draw = {};
+			draw.width = w;
+			draw.height = h;
+			draw.alpha = 255;
+			draw.pitch = pitch;
+			draw.op = GPU::WINDOW;
+			CHECK(!gpu.Share(area, (uint8_t*)base + 4, pitch, h));
+			CHECK(!gpu.Share(area, base, pitch, h + 1));
+			slot = gpu.Share(area, base, pitch, h);
+			CHECK(slot);
+			CHECK(gpu.Share(area, base, pitch, h) == slot);
+			CHECK(gpu.Begin(w, h, 1) && gpu.SharedCount() == 1);
+			draw.offset = 1 + pitch - w;
+			CHECK(!gpu.Dispatch(draw, slot));
+			draw.offset = 0;
+			CHECK(gpu.Dispatch(draw, slot));
+			gpu.Barrier();
+			draw.width = draw.height = 1;
+			draw.op = GPU::CORNER;
+			draw.count = 1;
+			uint8_t coverage = 128;
+			CHECK(gpu.Table(&coverage, 1, draw.table));
+			draw.offset = 40 * pitch + 60;
+			CHECK(gpu.Dispatch(draw, slot));
+			draw.op = GPU::PIXELS;
+			draw.x = 1;
+			CHECK(gpu.Dispatch(draw, slot));
+			CHECK(!gpu.Uploaded());
+			draw.x = 2;
+			draw.pitch = 1;
+			draw.op = GPU::WINDOW;
+			uint32_t staged = 0xff9f3b02;
+			CHECK(gpu.Surface(7, 1, &staged, 1, 1, 4, draw.offset));
+			CHECK(gpu.Dispatch(draw));
+			CHECK(gpu.Finish());
+			for (uint32_t y = 0; y < h; y++) {
+				for (uint32_t x = 0; x < w; x++) {
+					uint32_t expected = fill.color;
+					if (x >= 60 && x < 92 && y >= 40 && y < 72)
+						expected = mark.color;
+					if (y == 0 && x < 2)
+						expected = blend(mark.color, fill.color, 128);
+					if (y == 0 && x == 2)
+						expected = staged;
+					CHECK(gpu.Pixels()[y * w + x] == expected);
+				}
+			}
+		}
+		printf("PASS GPU producer, padded rows, mixed uploads, alpha, corners and bounds\n");
+
+		GPU::Draw draw = {};
+		draw.op = GPU::WINDOW;
+		draw.width = w;
+		draw.height = h;
+		draw.alpha = 255;
+		for (bool shared : {false, true, false, true}) {
+			uint64_t uploaded = 0;
+			double elapsed = 0, cpu = 0;
+			const unsigned count = 30;
+			for (unsigned i = 0; i <= count; i++) {
+				GPU::Draw fill = {};
+				fill.width = pitch;
+				fill.height = h;
+				fill.color = 0xff000000 + i;
+				CHECK(writer._Bind(writer.fSource, target));
+				CHECK(writer.Dispatch(fill) && writer.Finish());
+				Clock::time_point start = Clock::now();
+				timespec before, after;
+				clock_gettime(CLOCK_THREAD_CPUTIME_ID, &before);
+				slot = shared ? gpu.Share(area, base, pitch, h) : 0;
+				CHECK(!shared || slot);
+				CHECK(gpu.Begin(w, h, shared ? 0 : w * h));
+				if (shared) {
+					draw.offset = 0;
+					draw.pitch = pitch;
+				} else {
+					CHECK(!gpu.Dispatch(draw, 1));
+					draw.pitch = w;
+					CHECK(gpu.Surface(8, 0, base, w, h, pitch * 4, draw.offset));
+				}
+				CHECK(gpu.Dispatch(draw, slot) && gpu.Finish(false));
+				clock_gettime(CLOCK_THREAD_CPUTIME_ID, &after);
+				if (i) {
+					elapsed += milliseconds(start);
+					cpu += (after.tv_sec - before.tv_sec) * 1000.
+						+ (after.tv_nsec - before.tv_nsec) / 1e6;
+					uploaded += gpu.Uploaded();
+				}
+			}
+			CHECK(uploaded == (shared ? 0 : uint64_t(count) * w * h * 4));
+			printf("1080p %s %.3f ms elapsed, %.3f ms thread CPU, %llu bytes/frame\n",
+				shared ? "shared" : "staged", elapsed / count, cpu / count,
+				(unsigned long long)(uploaded / count));
+		}
+		writer._Free(target);
+		CHECK(delete_area(area) == B_OK);
+		for (int i = 0; i < 61; i++)
+			CHECK(gpu.Begin(8, 8, 0) && gpu.Finish());
+		CHECK(gpu.fShared[slot - 1].clone < 0);
+		printf("PASS retired shared area released\n");
+
+		// A different colour in every slot catches descriptor updates
+		// affecting earlier draws. Close each original before submission.
+		const unsigned n = GPU::kMaxShared;
+		uint32_t slots[n];
+		uint32_t extra = 0xff002233;
+		for (unsigned i = 0; i <= n; i++) {
+			area = create_area("short-lived window", &base, B_ANY_ADDRESS,
+				B_PAGE_SIZE, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+			CHECK(area >= 0);
+			*(uint32_t*)base = 0xff990000 + i;
+			slot = gpu.Share(area, base, 1, 1);
+			if (i == n)
+				CHECK(!slot);
+			else {
+				CHECK(slot);
+				slots[i] = slot;
+			}
+			CHECK(delete_area(area) == B_OK);
+		}
+		CHECK(gpu.Begin(n + 1, 1, 1) && gpu.SharedCount() == n);
+		draw.width = draw.height = draw.pitch = 1;
+		draw.offset = 0;
+		for (unsigned i = 0; i < n; i++) {
+			draw.x = i;
+			CHECK(gpu.Dispatch(draw, slots[i]));
+		}
+		draw.x = n;
+		CHECK(gpu.Surface(12, 1, &extra, 1, 1, 4, draw.offset));
+		CHECK(gpu.Dispatch(draw) && gpu.Finish());
+		for (unsigned i = 0; i < n; i++)
+			CHECK(gpu.Pixels()[i] == 0xff990000 + i);
+		CHECK(gpu.Pixels()[n] == extra);
+		printf("PASS shared slot limit, close before submit, resized output and fallback\n");
+	}
+#endif
+
 	// Time the same copy into a private VRAM buffer of the requested
 	// size. The benchmark does not need, or draw on, a live monitor.
 	static bool Cached(const GPU& gpu) { return gpu.fSource.cached; }
@@ -998,6 +1172,12 @@ main(int argc, char** argv)
 		return 77;
 	}
 	printf("Vulkan device: %s\n", gpu.Name());
+#ifdef __HAIKU__
+	if (argc == 2 && strcmp(argv[1], "--shared") == 0) {
+		PresentationTest::Shared(gpu);
+		return 0;
+	}
+#endif
 	if (argc == 2 && strcmp(argv[1], "--scan-bench") == 0) {
 		measure_scan(gpu);
 		return 0;

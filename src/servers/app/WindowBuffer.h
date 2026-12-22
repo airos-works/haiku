@@ -104,6 +104,7 @@ public:
 								WindowBufferHWInterface(Compositor* compositor);
 	virtual						~WindowBufferHWInterface();
 
+			bool				TryLockForSampling() { return TryWriteLock(); }
 			uint64				Revision() const
 									{ return atomic_get64(&fRevision); }
 			uint64				TakeChanges(uint64& base, BRect& changed) const;

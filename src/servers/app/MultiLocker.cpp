@@ -402,3 +402,29 @@ MultiLocker::_UnregisterThread()
 }
 
 #endif	// DEBUG
+
+
+
+// The compositor may already hold several window locks. Never queue behind
+// a painter or upgrade a read lock here.
+bool
+MultiLocker::TryWriteLock()
+{
+	if (fInit != B_OK)
+		return false;
+#if MULTI_LOCKER_DEBUG
+	if (acquire_sem_etc(fLock, LARGE_NUMBER, B_RELATIVE_TIMEOUT, 0) != B_OK)
+		return false;
+	fWriterThread = find_thread(NULL);
+	return true;
+#else
+	// Same uncontended transition as libroot's __rw_lock_write_lock().
+	MutexLocker locker(fLock.lock);
+	if (fLock.reader_count != 0 || fLock.writer_count != 0)
+		return false;
+	fLock.writer_count = 1;
+	fLock.holder = find_thread(NULL);
+	fLock.owner_count = 1;
+	return true;
+#endif
+}

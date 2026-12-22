@@ -53,6 +53,8 @@ VulkanCompositor::~VulkanCompositor()
 			fAPI.DestroyDescriptorPool(fDevice, fPool, NULL);
 		if (fLayout)
 			fAPI.DestroyDescriptorSetLayout(fDevice, fLayout, NULL);
+		for (Shared& shared : fShared)
+			_Release(shared);
 		_Free(fSource);
 		_Free(fOutput);
 		_Free(fLocalSource);
@@ -78,7 +80,7 @@ VulkanCompositor::_Check(VkResult result)
 }
 
 
-// Unsupported external memory only disables direct presentation. Device
+// Unsupported external memory only disables the optional import. Device
 // loss during import also invalidates the commands being recorded.
 bool
 VulkanCompositor::_CheckImport(VkResult result)
@@ -181,18 +183,20 @@ VulkanCompositor::_OpenDevice(bool allowSoftware)
 	fUseAMD = fProperties.vendorID == 0x1002 && strstr(Name(), "RADV")
 		&& access("/dev/dri/renderD129", F_OK) != 0;
 	const char* extension = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
-	if (instance.pApplicationInfo && _SupportsIntelOutput(
+	if (instance.pApplicationInfo && _SupportsHostMemory(
 			(PFN_vkGetPhysicalDeviceProperties2)get(fInstance, "vkGetPhysicalDeviceProperties2"))) {
 		info.enabledExtensionCount = 1;
 		info.ppEnabledExtensionNames = &extension;
 		// Failure to enable an optional import must not cost us buffered Vulkan.
-		if (fInstanceAPI.CreateDevice(fPhysical, &info, NULL, &fDevice) == VK_SUCCESS)
-			fUseIntel = true;
+		if (fInstanceAPI.CreateDevice(fPhysical, &info, NULL, &fDevice) == VK_SUCCESS) {
+			fHostMemory = true;
+			fUseIntel = !fUseAMD;
+		}
 		info.enabledExtensionCount = 0;
 		info.ppEnabledExtensionNames = NULL;
 	}
 #endif
-	if (!fUseIntel && !_Check(fInstanceAPI.CreateDevice(fPhysical, &info, NULL, &fDevice)))
+	if (!fHostMemory && !_Check(fInstanceAPI.CreateDevice(fPhysical, &info, NULL, &fDevice)))
 		return false;
 
 #define LOAD(name) \
@@ -208,8 +212,8 @@ VulkanCompositor::_OpenDevice(bool allowSoftware)
 bool
 VulkanCompositor::_CreatePipeline()
 {
-	VkDescriptorSetLayoutBinding bindings[2] = {};
-	for (int i = 0; i < 2; i++) {
+	VkDescriptorSetLayoutBinding bindings[3] = {};
+	for (int i = 0; i < 3; i++) {
 		bindings[i].binding = i;
 		bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 		bindings[i].descriptorCount = 1;
@@ -217,23 +221,27 @@ VulkanCompositor::_CreatePipeline()
 	}
 	VkDescriptorSetLayoutCreateInfo layout = {};
 	layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	layout.bindingCount = 2;
+	layout.bindingCount = 3;
 	layout.pBindings = bindings;
 	if (!_Check(fAPI.CreateDescriptorSetLayout(fDevice, &layout, NULL, &fLayout)))
 		return false;
-	VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
+	uint32_t sets = fHostMemory ? 1 + kMaxShared : 1;
+	VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * sets};
 	VkDescriptorPoolCreateInfo pool = {};
 	pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-	pool.maxSets = pool.poolSizeCount = 1;
+	pool.maxSets = sets;
+	pool.poolSizeCount = 1;
 	pool.pPoolSizes = &size;
 	if (!_Check(fAPI.CreateDescriptorPool(fDevice, &pool, NULL, &fPool)))
 		return false;
 	VkDescriptorSetAllocateInfo set = {};
 	set.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 	set.descriptorPool = fPool;
-	set.descriptorSetCount = 1;
-	set.pSetLayouts = &fLayout;
-	if (!_Check(fAPI.AllocateDescriptorSets(fDevice, &set, &fSet)))
+	VkDescriptorSetLayout layouts[1 + kMaxShared];
+	std::fill_n(layouts, sets, fLayout);
+	set.descriptorSetCount = sets;
+	set.pSetLayouts = layouts;
+	if (!_Check(fAPI.AllocateDescriptorSets(fDevice, &set, fSets)))
 		return false;
 
 	VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Draw)};
@@ -387,6 +395,8 @@ VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels, 
 {
 	fReadyToPresent = false;
 	fBlurReserved = false;
+	fFrame++;
+	fSharedCount = 0;
 	uint64_t area = uint64_t(width) * height;
 	uint32_t limit = std::min(kMaxWords, fProperties.limits.maxStorageBufferRange / 4);
 	uint32_t sourceLimit = std::min(kMaxSourceWords, fProperties.limits.maxStorageBufferRange / 4);
@@ -399,6 +409,11 @@ VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels, 
 		area += 2 * uint64_t((width + 7) / 8) * ((height + 7) / 8);
 		if (area > limit)
 			return false;
+	}
+	// No prior submission can still reference these descriptors or mappings.
+	for (Shared& shared : fShared) {
+		if (shared.area >= 0 && fFrame - shared.frame > 60)
+			_Release(shared);
 	}
 	if (width != fWidth || height != fHeight)
 		fUsed = 0;
@@ -425,28 +440,44 @@ VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels, 
 		return false;
 	if (!_Bind(fDiscrete ? fLocalSource : fSource, fDiscrete ? fLocalOutput : fOutput))
 		return false;
+	for (uint32_t i = 0; i < kMaxShared; i++) {
+		const Shared& item = fShared[i];
+		if (item.frame == fFrame && item.buffer.handle) {
+			_WriteSet(fSets[i + 1], fSource, fOutput, item.buffer);
+			fSharedCount++;
+		}
+	}
 	fBlurReserved = reserveBlur;
 	return true;
+}
+
+
+void
+VulkanCompositor::_WriteSet(VkDescriptorSet set, const Buffer& source,
+	const Buffer& destination, const Buffer& pixels)
+{
+	VkDescriptorBufferInfo buffers[3] = {
+		{source.handle, 0, source.capacity * 4},
+		{destination.handle, 0, destination.capacity * 4},
+		{pixels.handle, 0, pixels.capacity * 4}
+	};
+	VkWriteDescriptorSet writes[3] = {};
+	for (int i = 0; i < 3; i++) {
+		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[i].dstSet = set;
+		writes[i].dstBinding = i;
+		writes[i].descriptorCount = 1;
+		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[i].pBufferInfo = &buffers[i];
+	}
+	fAPI.UpdateDescriptorSets(fDevice, 3, writes, 0, NULL);
 }
 
 
 bool
 VulkanCompositor::_Bind(const Buffer& source, const Buffer& destination)
 {
-	VkDescriptorBufferInfo buffers[2] = {
-		{source.handle, 0, source.capacity * 4},
-		{destination.handle, 0, destination.capacity * 4}
-	};
-	VkWriteDescriptorSet writes[2] = {};
-	for (int i = 0; i < 2; i++) {
-		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		writes[i].dstSet = fSet;
-		writes[i].dstBinding = i;
-		writes[i].descriptorCount = 1;
-		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-		writes[i].pBufferInfo = &buffers[i];
-	}
-	fAPI.UpdateDescriptorSets(fDevice, 2, writes, 0, NULL);
+	_WriteSet(fSets[0], source, destination, source);
 	VkCommandBufferBeginInfo begin = {};
 	begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -454,7 +485,7 @@ VulkanCompositor::_Bind(const Buffer& source, const Buffer& destination)
 		return false;
 	fAPI.CmdBindPipeline(fCommands, VK_PIPELINE_BIND_POINT_COMPUTE, fPipeline);
 	fAPI.CmdBindDescriptorSets(fCommands, VK_PIPELINE_BIND_POINT_COMPUTE,
-		fPipelineLayout, 0, 1, &fSet, 0, NULL);
+		fPipelineLayout, 0, 1, &fSets[0], 0, NULL);
 	return true;
 }
 
@@ -547,6 +578,91 @@ VulkanCompositor::DirectChanges(uint64_t key, const void* pixels, uint32_t width
 		return true;
 	}
 	return false;
+}
+
+
+void
+VulkanCompositor::_Release(Shared& shared)
+{
+	_Free(shared.buffer);
+#ifdef __HAIKU__
+	if (shared.clone >= 0)
+		delete_area(shared.clone);
+#endif
+	shared = {};
+}
+
+
+// Import only app_server's own dedicated window areas. A private alias keeps
+// the pages and their virtual address alive across resize, close and even a
+// fence timeout. It grants no other team access to the window.
+uint32_t
+VulkanCompositor::Share(int32_t area, const void* base, uint32_t pitch, uint32_t height)
+{
+#ifdef __HAIKU__
+	if (!fHostMemory || fFailed || !fFrame || area < 0 || !base || !pitch || !height)
+		return 0;
+	uint64_t next = fFrame + 1;
+	uint64_t words = uint64_t(pitch) * height;
+	uint32_t index = kMaxShared;
+	uint32_t used = 0;
+	for (uint32_t i = 0; i < kMaxShared; i++) {
+		Shared& item = fShared[i];
+		if (item.area == area && item.base == base) {
+			if (words > item.buffer.capacity)
+				return 0;
+			item.frame = next;
+			return i + 1;
+		}
+		used += item.buffer.capacity;
+		if (item.frame != next && (index == kMaxShared || item.frame < fShared[index].frame))
+			index = i;
+	}
+	area_info info;
+	if (index == kMaxShared || get_area_info(area, &info) != B_OK
+		|| info.team != getpid() || info.address != base || words > info.size / 4
+		|| info.size > fProperties.limits.maxStorageBufferRange
+		|| info.size / 4 > kMaxWords)
+		return 0;
+
+	// Cap pinned pages at 128 MiB. Only evict mappings from retired frames.
+	Shared& item = fShared[index];
+	while (used - item.buffer.capacity + info.size / 4 > kMaxWords) {
+		Shared* oldest = nullptr;
+		for (Shared& other : fShared) {
+			if (&other != &item && other.frame != next && other.buffer.handle
+				&& (!oldest || other.frame < oldest->frame))
+				oldest = &other;
+		}
+		if (!oldest)
+			return 0;
+		used -= oldest->buffer.capacity;
+		_Release(*oldest);
+	}
+	_Release(item);
+	void* address;
+	item.clone = clone_area("compositor source", &address, B_ANY_ADDRESS,
+		B_READ_AREA | B_WRITE_AREA, area);
+	if (item.clone < 0)
+		return 0;
+	item.area = area;
+	item.base = base;
+	item.frame = next;
+	if (!_ImportHost(item.buffer, info.size / 4, address, info.size)) {
+		// Cache a rejected import too. Repeated attempts can swamp a frame.
+		_Free(item.buffer);
+		delete_area(item.clone);
+		item.clone = -1;
+		return 0;
+	}
+	return index + 1;
+#else
+	(void)area;
+	(void)base;
+	(void)pitch;
+	(void)height;
+	return 0;
+#endif
 }
 
 
@@ -698,16 +814,23 @@ VulkanCompositor::Barrier()
 
 
 bool
-VulkanCompositor::Dispatch(Draw draw)
+VulkanCompositor::Dispatch(Draw draw, uint32_t slot)
 {
 	if (draw.x < 0 || draw.y < 0 || !draw.width || !draw.height
 		|| uint64_t(draw.x) + draw.width > fWidth
 		|| uint64_t(draw.y) + draw.height > fHeight || draw.op > SCALE
 		|| draw.alpha > 255 || draw.width > 65535 * 8 || draw.height > 65535 * 8)
 		return false;
+	uint32_t limit = fUsed;
+	if (slot) {
+		if (slot > kMaxShared || draw.op < WINDOW || draw.op > CORNER
+			|| fShared[slot - 1].frame != fFrame)
+			return false;
+		limit = fShared[slot - 1].buffer.capacity;
+	}
 	if (draw.op >= WINDOW && draw.op <= CORNER
-		&& (draw.pitch < draw.width || draw.offset < kTableWords
-			|| draw.offset + uint64_t(draw.height - 1) * draw.pitch + draw.width > fUsed))
+		&& (draw.pitch < draw.width || (!slot && draw.offset < kTableWords)
+			|| draw.offset + uint64_t(draw.height - 1) * draw.pitch + draw.width > limit))
 		return false;
 	if (draw.op == SCALE && (!draw.table || !draw.count
 		|| draw.table > draw.pitch || draw.offset < kTableWords
@@ -731,7 +854,13 @@ VulkanCompositor::Dispatch(Draw draw)
 	fFirstRow = std::min(fFirstRow, uint32_t(draw.y));
 	fEndRow = std::max(fEndRow, draw.y + draw.height);
 	draw.stride = fWidth;
+	if (slot)
+		fAPI.CmdBindDescriptorSets(fCommands, VK_PIPELINE_BIND_POINT_COMPUTE,
+			fPipelineLayout, 0, 1, &fSets[slot], 0, NULL);
 	_Dispatch(draw);
+	if (slot)
+		fAPI.CmdBindDescriptorSets(fCommands, VK_PIPELINE_BIND_POINT_COMPUTE,
+			fPipelineLayout, 0, 1, &fSets[0], 0, NULL);
 	return true;
 }
 

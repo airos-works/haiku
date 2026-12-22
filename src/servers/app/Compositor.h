@@ -100,6 +100,7 @@ private:
 				bool			active;
 			};
 			struct Layer {
+				uint32			sharedSlot;
 				BRect			blur;
 				Window*			window;
 				BRegion			region;

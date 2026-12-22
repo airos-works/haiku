@@ -114,12 +114,12 @@ IntelScanout::Present(const VulkanCompositor::PresentRect* rects, uint32 count,
 
 
 bool
-VulkanCompositor::_SupportsIntelOutput(PFN_vkGetPhysicalDeviceProperties2 properties)
+VulkanCompositor::_SupportsHostMemory(PFN_vkGetPhysicalDeviceProperties2 properties)
 {
-	if (!properties || fProperties.vendorID != 0x8086
+	if (!properties || (fProperties.vendorID != 0x8086 && !fUseAMD)
 		|| fProperties.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
 		|| fProperties.apiVersion < VK_API_VERSION_1_1
-		|| getenv("I915_KMS_NO_BLITTER") != NULL)
+		|| (!fUseAMD && getenv("I915_KMS_NO_BLITTER") != NULL))
 		return false;
 	uint32_t count = 0;
 	auto enumerate = fInstanceAPI.EnumerateDeviceExtensionProperties;
@@ -147,6 +147,14 @@ VulkanCompositor::_SupportsIntelOutput(PFN_vkGetPhysicalDeviceProperties2 proper
 bool
 VulkanCompositor::_CreateIntelOutput(uint32_t words)
 {
+	fIntel = new(std::nothrow) IntelScanout;
+	return fIntel && _ImportHost(fOutput, words, nullptr, 0);
+}
+
+
+bool
+VulkanCompositor::_ImportHost(Buffer& buffer, uint32_t words, void* address, size_t size)
+{
 	auto properties = (PFN_vkGetMemoryHostPointerPropertiesEXT)
 		fInstanceAPI.GetDeviceProcAddr(fDevice, "vkGetMemoryHostPointerPropertiesEXT");
 	if (!properties)
@@ -159,38 +167,41 @@ VulkanCompositor::_CreateIntelOutput(uint32_t words)
 	info.pNext = &external;
 	info.size = words * 4;
 	info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-	if (!_CheckImport(fAPI.CreateBuffer(fDevice, &info, NULL, &fOutput.handle)))
+	if (!_CheckImport(fAPI.CreateBuffer(fDevice, &info, NULL, &buffer.handle)))
 		return false;
 	VkMemoryRequirements req;
-	fAPI.GetBufferMemoryRequirements(fDevice, fOutput.handle, &req);
+	fAPI.GetBufferMemoryRequirements(fDevice, buffer.handle, &req);
 	VkMemoryAllocateInfo alloc = {};
 	alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	alloc.allocationSize = (req.size + B_PAGE_SIZE - 1) & ~(VkDeviceSize)(B_PAGE_SIZE - 1);
-	fIntel = new(std::nothrow) IntelScanout;
-	if (!fIntel)
+	if (address && alloc.allocationSize > size)
 		return false;
 	VkImportMemoryHostPointerInfoEXT host = {};
 	host.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT;
 	host.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-	host.pHostPointer = fIntel->Allocate(alloc.allocationSize);
+	host.pHostPointer = address ? address : fIntel->Allocate(alloc.allocationSize);
 	VkMemoryHostPointerPropertiesEXT types = {};
 	types.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
 	if (!host.pHostPointer || properties(fDevice, host.handleType,
 			host.pHostPointer, &types) != VK_SUCCESS)
 		return false;
 	alloc.pNext = &host;
-	const uint32 required = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-		| VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	// RADV exposes imported system pages as coherent GTT memory. Intel
+	// also uses the output with the blitter and needs a local allocation.
+	uint32 required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	if (!fUseAMD)
+		required |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	for (uint32 i = 0; i < fMemory.memoryTypeCount; i++) {
 		if (!(types.memoryTypeBits & req.memoryTypeBits & (1u << i))
 			|| (fMemory.memoryTypes[i].propertyFlags & required) != required)
 			continue;
 		alloc.memoryTypeIndex = i;
-		if (!_CheckImport(fAPI.AllocateMemory(fDevice, &alloc, NULL, &fOutput.memory))
-			|| !_CheckImport(fAPI.BindBufferMemory(fDevice, fOutput.handle, fOutput.memory, 0)))
+		if (!_CheckImport(fAPI.AllocateMemory(fDevice, &alloc, NULL, &buffer.memory))
+			|| !_CheckImport(fAPI.BindBufferMemory(fDevice, buffer.handle, buffer.memory, 0)))
 			return false;
-		fOutput.data = (uint32_t*)host.pHostPointer;
-		fOutput.capacity = words;
+		if (!address)
+			buffer.data = (uint32_t*)host.pHostPointer;
+		buffer.capacity = words;
 		return true;
 	}
 	return false;
