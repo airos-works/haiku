@@ -57,6 +57,17 @@ public:
 	bool SupportsShared() const { return fHostMemory; }
 	uint32_t SharedCount() const { return fSharedCount; }
 	uint32_t Share(int32_t area, const void* base, uint32_t pitch, uint32_t height);
+	// Synchronous one-to-one copy between app_server mappings, between frames.
+	// Coordinates and strides are in pixels. A pending failure requires
+	// retiring the destination before CPU fallback.
+	struct Bitmap {
+		int32_t area;
+		const void* base;
+		uint32_t pitch, height;
+	};
+	bool SupportsBitmapCopy() const { return fBitmapPipeline != VK_NULL_HANDLE; }
+	bool CopyBitmap(Bitmap source, PresentRect rect, Bitmap destination,
+		uint32_t x, uint32_t y);
 	bool Dispatch(Draw draw, uint32_t slot = 0);
 	bool Blur();
 	bool Blur(PresentRect rect);
@@ -106,7 +117,7 @@ private:
 	bool _ImportHost(Buffer& buffer, uint32_t words, void* address, size_t size);
 	void _WriteSet(VkDescriptorSet set, const Buffer& source, const Buffer& destination,
 		const Buffer& pixels);
-	bool _Bind(const Buffer& source, const Buffer& destination);
+	bool _Bind(const Buffer& source, const Buffer& destination, bool bitmap = false);
 	bool _ImportScanout(uint32_t pitch);
 	bool _FitsScanout(uint32_t width, uint32_t height, uint32_t pitch, uint64_t size) const;
 	bool _SupportsHostMemory(PFN_vkGetPhysicalDeviceProperties2 properties);
@@ -135,7 +146,7 @@ private:
 	uint32_t fSharedCount = 0;
 	bool fHostMemory = false;
 	VkPipelineLayout fPipelineLayout = {};
-	VkPipeline fPipeline = {};
+	VkPipeline fPipeline = {}, fBitmapPipeline = {};
 	VkCommandPool fCommandPool = {};
 	VkCommandBuffer fCommands = {};
 	VkFence fFence = {};

@@ -326,6 +326,30 @@ WindowBuffer::_Reallocate(int32 width, int32 height)
 }
 
 
+// The GPU may still write the damaged rectangle through its private
+// clone. Preserve everything else and let Painter redo the copy on the
+// replacement pages. The caller holds the compositor and window locks.
+void
+WindowBuffer::Retire(area_id spare, uint8* pixels, BRect dirty)
+{
+	const size_t stride = BytesPerRow();
+	const size_t left = (int32(dirty.left) - fLeft) * 4;
+	const size_t end = (int32(dirty.right) - fLeft + 1) * 4;
+	for (int32 row = 0; row < fHeight; row++) {
+		size_t offset = row * stride;
+		if (row + fTop < dirty.top || row + fTop > dirty.bottom)
+			memcpy(pixels + offset, fPixels + offset, stride);
+		else {
+			memcpy(pixels + offset, fPixels + offset, left);
+			memcpy(pixels + offset + end, fPixels + offset + end, stride - end);
+		}
+	}
+	delete_area(fArea);
+	fArea = spare;
+	fPixels = pixels;
+}
+
+
 void
 WindowBuffer::_Free()
 {
@@ -387,6 +411,21 @@ WindowBufferHWInterface::SetScreenLayout(int32 width, int32 height)
 {
 	if (fBuffer.SetScreenLayout(width, height))
 		_NotifyFrameBufferChanged();
+}
+
+
+bool
+WindowBufferHWInterface::CopyBitmap(const ServerBitmap& bitmap, BPoint source,
+	BRect destination)
+{
+	if (!IsExclusiveAccessLocked() || fBuffer.HasScreenLayout()
+		|| fBuffer.InitCheck() != B_OK || !fBuffer.Frame().Contains(destination))
+		return false;
+	area_id area = fBuffer.Area();
+	bool copied = fCompositor->CopyBitmap(fBuffer, bitmap, source, destination);
+	if (fBuffer.Area() != area)
+		_NotifyFrameBufferChanged();
+	return copied;
 }
 
 

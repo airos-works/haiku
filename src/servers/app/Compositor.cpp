@@ -23,6 +23,7 @@
 #include "HWInterface.h"
 #include "RenderingBuffer.h"
 #include "ServerApp.h"
+#include "ServerBitmap.h"
 #include "ServerWindow.h"
 #include "Window.h"
 #include "WindowBuffer.h"
@@ -109,6 +110,8 @@ Compositor::~Compositor()
 		delete_sem(fRecoverySem);
 	delete fRetiredGPU;
 	delete fGPU;
+	if (fSpareArea >= 0)
+		delete_area(fSpareArea);
 
 	// Without their semaphore, the helpers quit.
 	delete_sem(fHelpSem);
@@ -139,6 +142,57 @@ Compositor::HasGPU(bool* direct)
 	if (direct != NULL)
 		*direct = fLastDirect;
 	return fGPU != NULL;
+}
+
+
+bool
+Compositor::CopyBitmap(WindowBuffer& window, const ServerBitmap& bitmap,
+	BPoint source, BRect destination)
+{
+	const size_t spareSize = 32 * 1024 * 1024;
+	const uint32 width = destination.IntegerWidth() + 1;
+	const uint32 height = destination.IntegerHeight() + 1;
+	if (!fUseGPU || uint64(width) * height < 1024 * 768 || window.Capacity() > spareSize
+		|| bitmap.AreaOffset() || bitmap.Area() < 0 || bitmap.BytesPerRow() <= 0
+		|| bitmap.BytesPerRow() % 4 || bitmap.Width() > bitmap.BytesPerRow() / 4
+		|| !(source.x >= 0 && source.x + width <= bitmap.Width()
+			&& source.y >= 0 && source.y + height <= bitmap.Height())
+		|| fLock.LockWithTimeout(0) != B_OK)
+		return false;
+
+	struct Unlocker {
+		BLocker& lock;
+		~Unlocker() { lock.Unlock(); }
+	} unlocker = {fLock};
+	if (!fGPU || !fGPU->SupportsBitmapCopy() || fGPU->Failed() || fGPU->Pending())
+		return false;
+
+	// Reserve once per desktop, before the first submission. The pages
+	// remain untouched unless a fence times out. Never wait for a stalled
+	// GPU before letting the window draw again.
+	if (fSpareArea < 0) {
+		fSpareArea = create_area("bitmap copy recovery", (void**)&fSparePixels,
+			B_ANY_ADDRESS, spareSize, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+		if (fSpareArea < 0)
+			return false;
+	}
+	BRect frame = window.Frame();
+	bool copied = fGPU->CopyBitmap(
+		{bitmap.Area(), bitmap.Bits(), uint32(bitmap.BytesPerRow() / 4), uint32(bitmap.Height())},
+		{uint32(source.x), uint32(source.y), width, height},
+		{window.Area(), window.PixelAt(frame.left, frame.top),
+			window.BytesPerRow() / 4, uint32(frame.IntegerHeight() + 1)},
+		uint32(destination.left - frame.left), uint32(destination.top - frame.top));
+	if (copied) {
+		if (++fBitmapCopies == 1 || fBitmapCopies % 600 == 0)
+			debug_printf("app_server: Vulkan bitmap copy %u, %ux%u\n",
+				(unsigned)fBitmapCopies, (unsigned)width, (unsigned)height);
+	} else if (fGPU->Pending()) {
+		window.Retire(fSpareArea, fSparePixels, destination);
+		fSpareArea = -1;
+		fSparePixels = NULL;
+	}
+	return copied;
 }
 
 
@@ -1890,7 +1944,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		uint64 size = uint64(frame.IntegerWidth() + 1) * height;
 		if (gpu.SupportsShared() && !buffer.HasScreenLayout() && size >= 256 * 256
 			&& !layer.window->ServerWindow()->IsDirectlyAccessing()
-			&& sampled.count < GPU::kMaxShared && interface->TryLockForSampling()) {
+			&& sampled.count < GPU::kMaxShared && interface->TryLockExclusiveAccess()) {
 			layer.sharedSlot = gpu.Share(buffer.Area(), buffer.PixelAt(frame.left, frame.top),
 				buffer.BytesPerRow() / 4, height);
 			if (layer.sharedSlot != 0) {

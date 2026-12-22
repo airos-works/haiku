@@ -23,6 +23,8 @@ class Desktop;
 class DirectScan;
 class RenderingBuffer;
 class VulkanCompositor;
+class WindowBuffer;
+class ServerBitmap;
 class Window;
 
 
@@ -45,6 +47,8 @@ public:
 
 			status_t			InitCheck() const;
 			bool				HasGPU(bool* direct = NULL);
+			bool				CopyBitmap(WindowBuffer& window, const ServerBitmap& bitmap,
+									BPoint source, BRect destination);
 			WindowOverview&		Overview() { return fOverview; }
 
 			// Notes what has to be drawn again. This can be called from
@@ -198,6 +202,9 @@ private:
 			thread_id			fRecoveryThread = -1;
 			sem_id				fRecoverySem = -1;
 			uint32				fGPUFrames;
+			area_id				fSpareArea = -1;
+			uint8*				fSparePixels = NULL;
+			uint32				fBitmapCopies = 0;
 			bool				fTryScanout = false;
 			bool				fLastDirect = false;
 			bool				fCheckDirect = false;

@@ -88,6 +88,91 @@ draw_band(void* data)
 class PresentationTest {
 public:
 #ifdef __HAIKU__
+	static void BitmapCopy(GPU& gpu)
+	{
+		const uint32_t pitch = 1936, stride = 2048, rows = 1152;
+		void* bits;
+		area_id area = create_area("bitmap source", &bits, B_ANY_ADDRESS,
+			pitch * rows * 4, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
+		CHECK(area >= 0);
+		void* view;
+		area_id clone = clone_area("server bitmap", &view, B_ANY_ADDRESS,
+			B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA, area);
+		CHECK(clone >= 0);
+		void* buffer;
+		area_id window = create_area("bitmap destination", &buffer, B_ANY_ADDRESS,
+			stride * rows * 4, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+		CHECK(window >= 0);
+		GPU::Bitmap src = {clone, view, pitch, rows};
+		GPU::Bitmap dst = {window, buffer, stride, rows};
+		uint32_t* in = (uint32_t*)bits;
+		uint32_t* out = (uint32_t*)buffer;
+		for (uint32_t i = 0; i < pitch * rows; i++)
+			in[i] = i * 0x5731247u;
+		const uint32_t x = 53, y = 60;
+		CHECK(!gpu.CopyBitmap(src, {0, 0, 0, 1}, dst, 0, 0));
+		CHECK(!gpu.CopyBitmap(src, {UINT32_MAX, 0, 1, 1}, dst, 0, 0));
+		CHECK(!gpu.CopyBitmap(src, {0, 0, 1, 1}, dst, 0, UINT32_MAX));
+		CHECK(!gpu.CopyBitmap(src, {0, 0, 1, 1}, src, 0, 0));
+		CHECK(!gpu.CopyBitmap(src, {0, 0, 2, 2}, dst, stride - 1, 0));
+		CHECK(!gpu.CopyBitmap(src, {0, 0, 2, 2}, dst, 0, rows - 1));
+		CHECK(!gpu.CopyBitmap(src, {0, rows - 1, 2, 2}, dst, 0, 0));
+		CHECK(!gpu.CopyBitmap(src, {0, 0, 2, 2}, {window, buffer, stride, rows + 1}, 0, 0));
+		for (uint32_t width : {256, 768, 1280, 1681, 1920}) {
+			uint32_t height = width * 9 / 16;
+			GPU::PresentRect rect = {7, 11, width, height};
+			for (bool copy : {false, true}) {
+				std::fill(out, out + stride * rows, 0x13245768u);
+				double elapsed = 0, cpu = 0;
+				const int count = 45;
+				for (int i = -2; i < count; i++) {
+					in[11 * pitch + 7] = i;
+					timespec before, after;
+					Clock::time_point start = Clock::now();
+					clock_gettime(CLOCK_THREAD_CPUTIME_ID, &before);
+					if (copy)
+						CHECK(gpu.CopyBitmap(src, rect, dst, x, y));
+					else {
+						for (uint32_t j = 0; j < height; j++)
+							memcpy(out + (y + j) * stride + x, in + (11 + j) * pitch + 7, width * 4);
+					}
+					clock_gettime(CLOCK_THREAD_CPUTIME_ID, &after);
+					if (i >= 0) {
+						elapsed += milliseconds(start);
+						cpu += (after.tv_sec - before.tv_sec) * 1000.
+							+ (after.tv_nsec - before.tv_nsec) / 1e6;
+					}
+					CHECK(out[y * stride + x] == uint32_t(i));
+				}
+				printf("%ux%u %s %.3f ms elapsed, %.3f ms thread CPU\n", width,
+					height, copy ? "Vulkan" : "memcpy", elapsed / count, cpu / count);
+				for (uint32_t j = 0; j < rows; j++) {
+					for (uint32_t k = 0; k < stride; k++) {
+						bool hit = k >= x && k < x + width && j >= y && j < y + height;
+						CHECK(out[j * stride + k] == (hit
+							? in[(11 + j - y) * pitch + 7 + k - x] : 0x13245768u));
+					}
+				}
+			}
+		}
+
+		uint32_t slot = gpu.Share(window, buffer, stride, rows);
+		CHECK(slot && gpu.Begin(1920, 1080, 0) && gpu.SharedCount() == 1);
+		GPU::Draw draw = {};
+		draw.op = GPU::WINDOW;
+		draw.alpha = 255;
+		draw.pitch = stride;
+		draw.offset = y * stride + x;
+		draw.width = 1920;
+		draw.height = 1080;
+		CHECK(gpu.Dispatch(draw, slot) && gpu.Finish() && !gpu.Uploaded());
+		for (int j = 0; j < 1080; j++)
+			CHECK(!memcmp(gpu.Pixels() + j * 1920, in + (11 + j) * pitch + 7, 1920 * 4));
+		CHECK(delete_area(window) == B_OK && delete_area(clone) == B_OK
+			&& delete_area(area) == B_OK);
+		puts("PASS bitmap copy, clip, padding, bounds and shared composition");
+	}
+
 	// A second Vulkan device writes the window. Only inspect the compositor's
 	// final output on the CPU, after both queues have completed.
 	static void Shared(GPU& gpu)
@@ -1173,6 +1258,12 @@ main(int argc, char** argv)
 	}
 	printf("Vulkan device: %s\n", gpu.Name());
 #ifdef __HAIKU__
+	if (argc == 2 && strcmp(argv[1], "--bitmap") == 0) {
+		if (!gpu.SupportsShared())
+			return 77;
+		PresentationTest::BitmapCopy(gpu);
+		return 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "--shared") == 0) {
 		PresentationTest::Shared(gpu);
 		return 0;

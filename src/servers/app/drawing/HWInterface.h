@@ -91,6 +91,7 @@ public:
 #endif
 			void				UnlockParallelAccess() { ReadUnlock(); }
 
+			bool				TryLockExclusiveAccess() { return TryWriteLock(); }
 			bool				LockExclusiveAccess() { return WriteLock(); }
 			bool				IsExclusiveAccessLocked()
 									{ return IsWriteLocked(); }
@@ -242,6 +243,9 @@ public:
 			void				PresentedDirect(const BRegion& damage);
 
 	// Invalidate is used for scheduling an area for updating
+	// Optional synchronous, clipped, one-to-one 32-bit bitmap copy.
+	virtual	bool				CopyBitmap(const ServerBitmap&, BPoint, BRect)
+									{ return false; }
 	virtual	status_t			InvalidateRegion(const BRegion& region);
 	virtual	status_t			Invalidate(const BRect& frame);
 	// while CopyBackToFront() actually performs the operation

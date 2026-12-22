@@ -17,6 +17,7 @@
 #endif
 
 #include "Blend.inc"
+#include "BitmapCopy.inc"
 
 
 // The beginning of the source buffer holds this frame's small coverage
@@ -45,6 +46,8 @@ VulkanCompositor::~VulkanCompositor()
 			fAPI.DestroyFence(fDevice, fFence, NULL);
 		if (fCommandPool)
 			fAPI.DestroyCommandPool(fDevice, fCommandPool, NULL);
+		if (fBitmapPipeline)
+			fAPI.DestroyPipeline(fDevice, fBitmapPipeline, NULL);
 		if (fPipeline)
 			fAPI.DestroyPipeline(fDevice, fPipeline, NULL);
 		if (fPipelineLayout)
@@ -268,7 +271,18 @@ VulkanCompositor::_CreatePipeline()
 	VkResult result = fAPI.CreateComputePipelines(fDevice, VK_NULL_HANDLE, 1,
 		&pipeline, NULL, &fPipeline);
 	fAPI.DestroyShaderModule(fDevice, pipeline.stage.module, NULL);
-	return _Check(result);
+	if (!_Check(result))
+		return false;
+	if (fHostMemory) {
+		module.codeSize = sizeof(kBitmapCopyShader);
+		module.pCode = kBitmapCopyShader;
+		if (_CheckImport(fAPI.CreateShaderModule(fDevice, &module, NULL, &pipeline.stage.module))) {
+			_CheckImport(fAPI.CreateComputePipelines(fDevice, VK_NULL_HANDLE, 1,
+				&pipeline, NULL, &fBitmapPipeline));
+			fAPI.DestroyShaderModule(fDevice, pipeline.stage.module, NULL);
+		}
+	}
+	return !fFailed;
 }
 
 
@@ -300,7 +314,8 @@ VulkanCompositor::Init(bool allowSoftware)
 	fill.width = fill.height = 1;
 	fill.color = 0xff123456;
 	fTimeout = 2000000000;
-	bool ok = Begin(1, 1, 0) && Dispatch(fill) && Finish() && Pixels()[0] == fill.color;
+	bool ok = Begin(1, 1, 0) && Dispatch(fill) && Finish()
+		&& Pixels() && Pixels()[0] == fill.color;
 	fTimeout = 100000000;
 	return ok;
 }
@@ -475,7 +490,7 @@ VulkanCompositor::_WriteSet(VkDescriptorSet set, const Buffer& source,
 
 
 bool
-VulkanCompositor::_Bind(const Buffer& source, const Buffer& destination)
+VulkanCompositor::_Bind(const Buffer& source, const Buffer& destination, bool bitmap)
 {
 	_WriteSet(fSets[0], source, destination, source);
 	VkCommandBufferBeginInfo begin = {};
@@ -483,7 +498,8 @@ VulkanCompositor::_Bind(const Buffer& source, const Buffer& destination)
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	if (!_Check(fAPI.BeginCommandBuffer(fCommands, &begin)))
 		return false;
-	fAPI.CmdBindPipeline(fCommands, VK_PIPELINE_BIND_POINT_COMPUTE, fPipeline);
+	fAPI.CmdBindPipeline(fCommands, VK_PIPELINE_BIND_POINT_COMPUTE,
+		bitmap ? fBitmapPipeline : fPipeline);
 	fAPI.CmdBindDescriptorSets(fCommands, VK_PIPELINE_BIND_POINT_COMPUTE,
 		fPipelineLayout, 0, 1, &fSets[0], 0, NULL);
 	return true;
@@ -593,7 +609,7 @@ VulkanCompositor::_Release(Shared& shared)
 }
 
 
-// Import only app_server's own dedicated window areas. A private alias keeps
+// Import only app_server mappings of dedicated areas. A private alias keeps
 // the pages and their virtual address alive across resize, close and even a
 // fence timeout. It grants no other team access to the window.
 uint32_t
@@ -663,6 +679,53 @@ VulkanCompositor::Share(int32_t area, const void* base, uint32_t pitch, uint32_t
 	(void)height;
 	return 0;
 #endif
+}
+
+
+bool
+VulkanCompositor::CopyBitmap(Bitmap source, PresentRect rect, Bitmap destination,
+	uint32_t x, uint32_t y)
+{
+	if (!fBitmapPipeline || fFailed || fPending || fUncommitted
+		|| source.area == destination.area || source.base == destination.base
+		|| !rect.width || !rect.height || rect.width > 65535 * 128 || rect.height > 65535
+		|| uint64_t(rect.x) + rect.width > source.pitch
+		|| uint64_t(rect.y) + rect.height > source.height
+		|| uint64_t(x) + rect.width > destination.pitch
+		|| uint64_t(y) + rect.height > destination.height)
+		return false;
+
+	// Reserve both slots together, then return them to the normal LRU.
+	// Neither is a layer in the next frame. Leave the staged scene,
+	// pending presentation and its output buffer intact.
+	uint32_t src = Share(source.area, source.base, source.pitch, source.height);
+	if (!src)
+		return false;
+	uint32_t dst = Share(destination.area, destination.base,
+		destination.pitch, destination.height);
+	Shared& input = fShared[src - 1];
+	input.frame = fFrame;
+	if (!dst)
+		return false;
+	Shared& output = fShared[dst - 1];
+	output.frame = fFrame;
+	if (!_Bind(input.buffer, output.buffer, true))
+		return false;
+
+	const uint32_t copy[] = {rect.y * source.pitch + rect.x, y * destination.pitch + x,
+		source.pitch, destination.pitch, rect.width};
+	fAPI.CmdPushConstants(fCommands, fPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+		0, sizeof(copy), copy);
+	fAPI.CmdDispatch(fCommands, (rect.width + 127) / 128, rect.height, 1);
+
+	VkMemoryBarrier barrier = {};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+	fAPI.CmdPipelineBarrier(fCommands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		0, 1, &barrier, 0, NULL, 0, NULL);
+	return _Submit();
 }
 
 

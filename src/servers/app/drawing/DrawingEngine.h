@@ -53,6 +53,7 @@ public:
 	virtual	void			CopyToFront(/*const*/ BRegion& region);
 
 	// locking
+			bool			TryLockBitmapAccess(HWInterface* target);
 			bool			LockParallelAccess();
 #if DEBUG
 	virtual	bool			IsParallelAccessLocked() const;

@@ -15,6 +15,7 @@ SimpleTest vulkan_scanout_test :
 	: be game [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
 
+SimpleTest compositor_bitmap_copy_test : BitmapCopyTest.cpp : be ;
 SimpleTest compositor_direct_clip_test : DirectClipTest.cpp : be game ;
 SimpleTest compositor_transition_test : TransitionTest.cpp : be ;
 SimpleTest compositor_resize_test : ResizeTest.cpp : be ;

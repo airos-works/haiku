@@ -2769,7 +2769,14 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 		return;
 	}
 
-	drawingEngine->LockParallelAccess();
+	// A GPU bitmap copy may have to retire its window backing on timeout.
+	// Never upgrade a held read lock or wait for the compositor here.
+	WindowBufferHWInterface* writer = code == AS_VIEW_DRAW_BITMAP
+		? fWindow->BufferInterface() : NULL;
+	if (!drawingEngine->TryLockBitmapAccess(writer)) {
+		writer = NULL;
+		drawingEngine->LockParallelAccess();
+	}
 	// NOTE: the region is not copied, Painter keeps a pointer,
 	// that's why you need to use the clipping only for as long
 	// as you have it locked
@@ -2779,10 +2786,17 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 	// allocation with an exception, which _DispatchMessage() catches. A lock
 	// left behind then made the next window's drawing engine wait for it,
 	// and the desktop with it.
-	struct ParallelAccessUnlocker {
+	struct AccessUnlocker {
 		DrawingEngine* engine;
-		~ParallelAccessUnlocker() { engine->UnlockParallelAccess(); }
-	} parallelAccessUnlocker = { drawingEngine };
+		WindowBufferHWInterface* writer;
+		~AccessUnlocker()
+		{
+			if (writer)
+				writer->UnlockExclusiveAccess();
+			else
+				engine->UnlockParallelAccess();
+		}
+	} accessUnlocker = { drawingEngine, writer };
 
 	switch (code) {
 		case AS_STROKE_LINE:

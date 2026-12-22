@@ -955,8 +955,8 @@ rounded corners, padded rows, mixed descriptors, stale slots, all 16
 imports plus a staged window, and closing source areas before submission.
 Both GPUs passed this check and the regular Vulkan suite.
 
-The Summit experiment writes into a shared bitmap. Drawing that bitmap
-into the window still goes through app_server's painter. Repeat the
+In the initial Summit experiment, drawing the shared bitmap into the
+window still went through app_server's painter. Repeat the
 desktop test with the rebuilt browser and app_server together before
 drawing conclusions about scroll latency, power or fan activity.
 
@@ -1033,16 +1033,114 @@ Show All animation, plus correct workspace endpoints and interruption.
 The full desktop exceeds the 32 MiB snapshot budget, so workspace slides
 are disabled. QEMU also checked intermediate workspace frames.
 
+## GPU bitmap copies on the X12, 23 December 2026
+
+The last copy from a shared browser bitmap into an ordinary window can
+run on the GPU. This still moves pixels. A row-oriented compute shader
+uses private app_server mappings of the two areas, with independent
+pitches and origins. The caller waits for the fence so the producer can
+reuse its bitmap after Sync. The normal compositor can sample the resulting
+window directly, including when the window is translucent.
+
+This path requires B_OP_COPY, only B_DEVICE_PIXEL_BITMAP, a one-to-one
+RGB32 or RGBA32 source at area offset zero, an identity view transform,
+no mask, and one clipped rectangle of at least 786,432 device pixels.
+Painter handles smaller draws, holes, direct screen layouts, unavailable
+imports and contention. The server tries the window write lock and the
+compositor lock without waiting for either. Existing import limits apply.
+Window allocations above 32 MiB use Painter. Before the first copy the
+desktop reserves one unpopulated 32 MiB recovery area. If a submitted
+copy times out, the window switches to that area, preserving pixels outside
+the destination and letting Painter redo the draw. The old mapping stays
+with the failed queue. A real hardware timeout remains untested.
+
+### Copy cost and presentation
+
+The X12 ran build 4624 at 1920 × 1280, 60 Hz and 150% scale with Intel
+Iris Xe and direct Vulkan presentation. In `vulkan_compositor_test --bitmap`,
+a 1681 × 945 copy took 0.314 ms of calling-thread CPU with memcpy and
+0.021 ms with Vulkan. Elapsed time increased from 0.315 to 0.558 ms.
+At 256 × 144 the GPU took 0.190 ms against 0.005 ms for memcpy.
+
+On the live desktop, `compositor_bitmap_copy_test` alternated the colors
+of a padded, cropped 1680 × 975 bitmap. Each run used two CPU controls
+bracketing two GPU-eligible batches, each with three warmups and 60
+timed draws. The control adds the bilinear filtering flag, which Painter
+ignores for device pixels. Across five runs, mean app_server CPU fell
+from 0.346 to 0.116 ms per draw, including other server work. Mean time
+through Sync increased from 0.355 to 0.499 ms. The test waits separately
+for presentation and checks a clip with a hole. It also passed in QEMU
+on the CPU path at 100% and 150%.
+
+### Summit on the same boot
+
+The private Summit build used a fresh profile on workspace 2 and the same
+WebKit with pinned targets enabled for every run. Both modes loaded a
+private copy of libbe. A test switch added the same filtering flag to
+device-pixel draws for the CPU control. The UI logged the override and
+WebKit verified both 1682 × 807 targets. On the accelerated path the
+server logged copies of that size during scrolling. The experiment used
+a local page, three seconds of warm-up, eight seconds of measurement
+and three runs per mode. The private browser, engine and test library
+were confined to the test directory.
+
+| Scripted scroll, mean per eight seconds | Painter | GPU eligible |
+| --- | ---: | ---: |
+| Total app_server CPU including compositor | 349 ms | 214 ms |
+| Compositor thread and seven helpers | 109 ms | 89 ms |
+| Browser UI CPU | 752 ms | 758 ms |
+| WebProcess CPU | 766 ms | 751 ms |
+| Whole-system CPU including probe | 3.88% | 3.72% |
+| Samples with a busy display buffer | 8.41% | 8.36% |
+
+All six runs reported 480–482 browser presents and 120 marker changes
+in the published display buffer. No samples had incorrect colors at
+either probe. The longest sampled interval between marker changes ranged
+from 71 to 85 ms for Painter and 81 to 86 ms with GPU copies eligible.
+These markers change every four scroll steps. The busy measurement polls
+the scanout buffer and does not measure total GPU utilization. This test
+establishes a reduction in server CPU, with no conclusion about power,
+fan noise, or single-frame latency.
+
+One paired 720p VP8 playback run gave 207 → 132 ms of server CPU per
+eight seconds. Both runs logged 241 presents, with 239 and 240 marker
+changes and no incorrect samples. The desktop also passed resize, direct
+clipping after the opening transition, interrupted workspace transitions
+and simultaneous Show All. Median event-to-buffer times over 64 samples
+were 9.44 ms for cell updates, 9.84 ms for scrolling and 9.72 ms for
+window moves. After closing the test applications an eight-second idle
+sample showed 0.5% total CPU. The display buffer was busy in zero of
+3,298 samples. Repeat on AMD before considering integration.
+
+### Incremental build check
+
+The first build reused an old IntelScanout object in app_server after
+VulkanCompositor changed layout. That object wrote the output mapping
+eight bytes before the expected field and the compositor thread faulted
+during warm-up. The standalone test had rebuilt both objects. The server
+Jamfile now includes the compositor header directory, and warm-up checks
+the mapped pointer before reading it. A dry run after touching
+`VulkanCompositor.h` scheduled IntelScanout, VulkanCompositor, Compositor,
+DesktopTransition and WindowOverview. The clean server objects passed the
+standalone GPU tests when linked directly into the test executable. The
+corrected server started successfully on the X12 and produced the results
+above.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
-Terminal vulkan_compositor_test vulkan_scanout_test compositor_direct_clip_test
+Terminal vulkan_compositor_test vulkan_scanout_test compositor_bitmap_copy_test
+compositor_direct_clip_test
 compositor_transition_test compositor_resize_test compositor_latency_test`.
 On x86_64 with Mesa also build `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.
-Use `--software` to permit a software ICD for correctness testing. The shader
-is checked in as SPIR-V in `Blend.inc`. Regenerate it with
-`src/servers/app/compositor/compile.sh` after editing `Blend.comp`.
+Use `--software` to permit a software ICD for correctness testing. Both shaders
+are checked in as SPIR-V in `Blend.inc` and `BitmapCopy.inc`. Regenerate them
+with `src/servers/app/compositor/compile.sh` after editing either .comp file.
+On hardware with shared imports run `vulkan_compositor_test --bitmap`, then
+`compositor_bitmap_copy_test` on an unobscured workspace. Verify the
+`Vulkan bitmap copy` log on a sufficiently large display. A passing color
+check alone also covers CPU fallback.
 
 On a composited desktop run `compositor_direct_clip_test` with its window
 unobscured. It first checks both constructors with `B_NO_DIRECT_CONNECTION`,

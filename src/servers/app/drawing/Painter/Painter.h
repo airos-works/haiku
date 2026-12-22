@@ -106,6 +106,10 @@ public:
 	inline	pattern				Pattern() const
 									{ return *fPatternHandler.GetR5Pattern(); }
 			void				SetDrawingMode(drawing_mode mode);
+			bool				CanCopyBitmap() const
+									{ return fValidClipping && fIdentityViewTransform
+										&& !fInternal.fMaskedUnpackedScanline
+										&& fDrawingMode == B_OP_COPY; }
 	inline	drawing_mode		DrawingMode() const
 									{ return fDrawingMode; }
 			void				SetBlendingMode(source_alpha srcAlpha,

@@ -68,6 +68,8 @@ public:
 			area_id				Area() const { return fArea; }
 
 			bool				CanRetryAllocation() const;
+			size_t				Capacity() const { return BytesPerRow() * fCapacityHeight; }
+			void				Retire(area_id spare, uint8* pixels, BRect dirty);
 
 			// Memory address of a pixel inside of Frame(), in screen
 			// coordinates.
@@ -104,7 +106,6 @@ public:
 								WindowBufferHWInterface(Compositor* compositor);
 	virtual						~WindowBufferHWInterface();
 
-			bool				TryLockForSampling() { return TryWriteLock(); }
 			uint64				Revision() const
 									{ return atomic_get64(&fRevision); }
 			uint64				TakeChanges(uint64& base, BRect& changed) const;
@@ -149,6 +150,8 @@ public:
 	virtual	RenderingBuffer*	BackBuffer() const;
 	virtual	bool				IsDoubleBuffered() const;
 
+	virtual	bool				CopyBitmap(const ServerBitmap& bitmap, BPoint source,
+									BRect destination);
 	virtual	status_t			InvalidateRegion(const BRegion& region);
 	virtual	status_t			Invalidate(const BRect& frame);
 
