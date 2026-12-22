@@ -780,13 +780,45 @@ if [ IsPackageAvailable libdvdnav_devel ] {
 
 
 # libraw
-if [ IsPackageAvailable libraw_devel ] {
+if $(HAIKU_LIBRAW_PACKAGES_DIR) {
+	# The build's pinned HaikuPorts snapshot has LibRaw 0.20.2 of 2020 (arm64's
+	# has none): a newer one comes from a directory holding the libraw25 and
+	# libraw25_devel packages for the architecture (air/OS CI:
+	# deps/recipes/libraw.sh). The image gets libraw25 the same way.
+	local packageDirectory = $(HAIKU_LIBRAW_PACKAGES_DIR) ;
+	local base = [ Glob $(packageDirectory)
+		: libraw25-*-$(architecture).hpkg ] ;
+	local devel = [ Glob $(packageDirectory)
+		: libraw25_devel-*-$(architecture).hpkg ] ;
+	if ! $(base) || $(base[2]) || ! $(devel) || $(devel[2]) {
+		Exit "Need one $(architecture) libraw25 and one libraw25_devel package"
+			"in HAIKU_LIBRAW_PACKAGES_DIR ($(packageDirectory))" ;
+	}
+	local directory = [ FDirName $(HAIKU_OPTIONAL_BUILD_PACKAGES_DIR)
+		$(base:B) ] ;
+	# Extraction shares the prefix (including .PackageInfo), so serialize it.
+	Depends $(directory:G=libraw-devel) : $(directory:G=libraw-base) ;
+	SetBuildFeatureAttribute libraw : runtime
+		: [ ExtractArchive $(directory:G=libraw-base) : lib
+			: $(base) : extracted-$(architecture)-libraw-base ] : base ;
+	SetBuildFeatureAttribute libraw : libraries
+		: [ ExtractArchive $(directory:G=libraw-base) : lib/libraw_r.so.25
+			: $(base) : extracted-$(architecture)-libraw-base ] : base ;
+	SetBuildFeatureAttribute libraw : headers
+		: [ ExtractArchive $(directory:G=libraw-devel) : develop/headers
+			: $(devel) : extracted-$(architecture)-libraw-devel ] : devel ;
+	SetBuildFeatureAttribute libraw : base:directory : $(directory) ;
+	SetBuildFeatureAttribute libraw : devel:directory : $(directory) ;
+	# libraw25: for haiku_datatranslators' requirement, whose version would
+	# otherwise be the repository's
+	EnableBuildFeatures libraw libraw25 ;
+} else if [ IsPackageAvailable libraw_devel ] {
 	ExtractBuildFeatureArchives libraw :
 		file: base libraw
 			runtime: lib
 		file: devel libraw_devel
 			depends: base
-			libraries: $(developLibDir)/libraw.so
+			libraries: $(developLibDir)/libraw_r.so
 			headers: $(developHeadersDir)
 		;
 

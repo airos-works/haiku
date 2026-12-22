@@ -36,6 +36,11 @@ static const uint32 kDecodeBufferCount = 2048;
 #define T fRaw->imgdata.thumbnail
 #define P2 fRaw->imgdata.other
 #define OUT fRaw->imgdata.params
+#if LIBRAW_COMPILE_CHECK_VERSION_NOTLESS(0, 21)
+#	define IN fRaw->imgdata.rawparams
+#else
+#	define IN fRaw->imgdata.params
+#endif
 
 
 //	#pragma mark -
@@ -318,7 +323,7 @@ LibRAW::ReadImageAt(uint32 index, uint8*& outputBuffer, size_t& bufferSize)
 	CALLED();
 	if (index >= P1.raw_count)
 		return B_BAD_VALUE;
-	OUT.shot_select = index;
+	IN.shot_select = index;
 	OUT.output_bps = 8;
 	OUT.output_tiff = 1;
 	// The colors that the camera chose, or automatic ones if it does not tell.
@@ -333,7 +338,10 @@ LibRAW::ReadImageAt(uint32 index, uint8*& outputBuffer, size_t& bufferSize)
 	// LibRaw is content when it can't make sense of the data, as with formats
 	// that are newer than it is, and delivers noise.
 	bool damaged = false;
-	fRaw->set_dataerror_handler(&DataErrorCallback, &damaged);
+	// the offset's type depends on the version of LibRaw
+	fRaw->set_dataerror_handler([](void* data, const char*, auto) {
+		*(bool*)data = true;
+	}, &damaged);
 	int result = fRaw->unpack();
 	fRaw->set_dataerror_handler(NULL, NULL);
 	if (result != LIBRAW_SUCCESS || damaged)
@@ -411,13 +419,6 @@ void
 LibRAW::SetHalfSize(bool half)
 {
 	OUT.half_size = half;
-}
-
-
-void
-LibRAW::DataErrorCallback(void* data, const char* file, int offset)
-{
-	*(bool*)data = true;
 }
 
 

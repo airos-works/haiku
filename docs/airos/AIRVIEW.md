@@ -73,7 +73,8 @@ These changes came with airView and help every program:
 - **PSD:** 32 bit float images, spot and other extra channels, transparency only
   when the file has it, no white fringe around transparent images.
 - **Raw:** decoded from memory, with the camera's white balance and automatic
-  brightness.
+  brightness, by a current LibRaw (0.22.3) that knows cameras up to 2026, in its
+  thread safe variant.
 - **WebP:** pictures are written at once instead of line by line; tiny files are
   recognized.
 - **GIF:** saving one freed the translator's settings, and the program crashed at
@@ -81,10 +82,13 @@ These changes came with airView and help every program:
 
 ## Known limits
 
-- LibRaw in the system is 0.20.2. It doesn't know newer cameras, such as the
-  Canon R6 or Nikon's "high efficiency" files. airView then shows the preview
-  that the camera stored, and says so in the status bar ("Preview of a raw
-  image").
+- LibRaw cannot decode Nikon's "high efficiency" files (Z 8, Z50 II). airView
+  then shows the preview that the camera stored, and says so in the status bar
+  ("Preview of a raw image").
+- Images from air/OS CI have LibRaw 0.22.3 (`HAIKU_LIBRAW_PACKAGES_DIR` in
+  `build/jam/BuildFeatures`). A build without it falls back to HaikuPorts'
+  0.20.2 on x86_64, which knows no camera newer than 2020, and to Haiku's old
+  dcraw code on arm64.
 - A PSD is shown and saved as one flat image. One saved by Photoshop without
   "Maximize compatibility" has no such image in it, and shows up empty or white.
 - Many texts are new and not translated yet; the ones known from ShowImage and

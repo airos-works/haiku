@@ -84,8 +84,6 @@ public:
 			void				SetHalfSize(bool half);
 
 private:
-	static	void				DataErrorCallback(void* data, const char* file,
-									int offset);
 	static	int					ProgressCallback(void *data,
 									enum LibRaw_progress p,
 									int iteration, int expected);

@@ -69,6 +69,12 @@
 #                           packages, which CI also puts in
 #                           AIROS_CI_PACKAGES, go in the image as packages
 #                           dependency resolution sees
+#   HAIKU_LIBRAW_PACKAGES_DIR
+#                           air/OS's libraw25 and libraw25_devel for the
+#                           architecture: the libraw build feature (the RAW
+#                           translator) with a current LibRaw; libraw25, which
+#                           CI also puts in AIROS_CI_PACKAGES, goes in the
+#                           image as a package dependency resolution sees
 #   HAIKU_MUPDF_PACKAGES_DIR
 #                           HaikuPorts' mupdf and mupdf_devel for the
 #                           architecture: the mupdf build feature (Quick
@@ -249,6 +255,12 @@ if $(AIROS_ROCK5) || $(AIROS_RPI4) || $(AIROS_CUBIE) || $(AIROS_APPLE) {
 			AIROS_CI_BASE_PACKAGES += $(package:BS) ;
 		}
 	}
+}
+
+# haiku_datatranslators requires the LibRaw it is built with.
+if $(HAIKU_LIBRAW_PACKAGES_DIR) {
+	local libraw = [ Glob $(AIROS_CI_PACKAGES) : libraw25-*.hpkg ] ;
+	AIROS_CI_BASE_PACKAGES += $(libraw:BS) ;
 }
 
 # The ROCK 5 ITX's drivers and Bluetooth tools (bt_le, the AX210 loader).
