@@ -751,6 +751,8 @@ PrintServerMessenger::RejectUserInput()
 	fHiddenApplicationModalWindow->DefaultButton()->SetEnabled(false);
 	fHiddenApplicationModalWindow->SetDefaultButton(NULL);
 	fHiddenApplicationModalWindow->SetFlags(fHiddenApplicationModalWindow->Flags() | B_CLOSE_ON_ESCAPE);
+	fHiddenApplicationModalWindow->SetSheetEnabled(false);
+		// a sheet would come out from under the window's tab, in plain sight
 	fHiddenApplicationModalWindow->MoveTo(-65000, -65000);
 	fHiddenApplicationModalWindow->Go(NULL);
 }
