@@ -623,11 +623,23 @@ running desktop and do not measure the effect of the recovery patch.
 | Framework, cell update | 26.10 | 32.71 | 34.25 |
 | Framework, scroll redraw | 25.58 | 32.81 | 37.38 |
 | Framework, window move | 24.15 | 31.90 | 33.63 |
+| X12, cell update | 10.09 | 19.80 | 34.68 |
+| X12, scroll redraw | 9.77 | 17.33 | 23.10 |
+| X12, window move | 10.36 | 23.64 | 28.55 |
+| X12 repeat, cell update | 9.56 | 17.14 | 21.54 |
+| X12 repeat, scroll redraw | 9.95 | 17.50 | 27.95 |
+| X12 repeat, window move | 10.16 | 20.20 | 25.21 |
 
-The Framework ran three displays at 175% scale. The X12 display was
-asleep during the first attempt. In QEMU, `compositor_latency_test --capture`
-verified all three workloads at 100% and 150%. Capture forces a flush, so
-that mode intentionally reports no latency.
+The Framework ran three displays at 175% scale. The X12 ran its internal
+1920×1280 display at 60 Hz and 150% scale. Both X12 runs had medians below
+one refresh interval for all three workloads. The 95th percentiles exceeded
+one interval in both runs. The different display configurations and
+installed builds prevent attributing the gap between machines to the GPU
+alone.
+
+In QEMU, `compositor_latency_test --capture` verified all three workloads
+at 100% and 150%. Capture forces a flush, so that mode intentionally
+reports no latency.
 
 ## Verification and next steps
 
