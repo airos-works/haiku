@@ -168,8 +168,21 @@ public:
 		CHECK(gpu.Dispatch(draw, slot) && gpu.Finish() && !gpu.Uploaded());
 		for (int j = 0; j < 1080; j++)
 			CHECK(!memcmp(gpu.Pixels() + j * 1920, in + (11 + j) * pitch + 7, 1920 * 4));
-		CHECK(delete_area(window) == B_OK && delete_area(clone) == B_OK
-			&& delete_area(area) == B_OK);
+		// The app may outlive the server bitmap. Drop only the dead
+		// mapping, leaving the window and producer's original area intact.
+		area_id windowClone = gpu.fShared[slot - 1].clone;
+		CHECK(windowClone >= 0);
+		CHECK(delete_area(clone) == B_OK);
+		gpu.TrimIdle(false);
+		area_info info;
+		CHECK(get_area_info(area, &info) == B_OK);
+		CHECK(gpu.fShared[slot - 1].clone == windowClone);
+		CHECK(get_area_info(windowClone, &info) == B_OK);
+		for (auto& item : gpu.fShared)
+			CHECK(item.area != clone);
+		CHECK(delete_area(window) == B_OK && delete_area(area) == B_OK);
+		gpu.TrimIdle(false);
+		CHECK(get_area_info(windowClone, &info) != B_OK);
 		puts("PASS bitmap copy, clip, padding, bounds and shared composition");
 	}
 
@@ -340,8 +353,66 @@ public:
 			CHECK(gpu.Pixels()[i] == 0xff990000 + i);
 		CHECK(gpu.Pixels()[n] == extra);
 		printf("PASS shared slot limit, close before submit, resized output and fallback\n");
+
+		area_id clones[n];
+		for (unsigned i = 0; i < n; i++)
+			clones[i] = gpu.fShared[slots[i] - 1].clone;
+		// Simulate a pending fence only after the real fence has retired.
+		gpu.fPending = true;
+		gpu.TrimIdle(false);
+		gpu.fPending = false;
+		area_info info;
+		for (area_id clone : clones)
+			CHECK(get_area_info(clone, &info) == B_OK);
+		gpu.TrimIdle(true);
+		for (area_id clone : clones)
+			CHECK(get_area_info(clone, &info) != B_OK);
+		printf("PASS idle trim retired %u closed areas without another frame\n", n);
 	}
 #endif
+
+	static void Trim(GPU& gpu)
+	{
+		const uint32_t width = 64, height = 32, count = width * height;
+		std::vector<uint32_t> pixels(count, 0xffda5201);
+		GPU::Draw draw = {};
+		draw.op = GPU::WINDOW;
+		draw.alpha = 255;
+		draw.width = draw.pitch = width;
+		draw.height = height;
+		auto render = [&](uint32_t reserve) {
+			CHECK(gpu.Begin(width, height, reserve));
+			CHECK(gpu.Surface(91, 0, pixels.data(), width, height, width * 4, draw.offset));
+			CHECK(gpu.Dispatch(draw) && gpu.Finish());
+			CHECK(!memcmp(gpu.Pixels(), pixels.data(), count * 4));
+		};
+
+		// Simulate the peak allocation for a large temporary scene.
+		render(3840 * 2160);
+		uint32_t bytes = gpu.fSource.capacity * 4;
+		CHECK(bytes > 16 * 1024 * 1024);
+		auto output = gpu.Pixels();
+		gpu.TrimIdle(true);
+		GPU::PresentRect clip = {0, 0, width, height}, diff;
+		CHECK(gpu.DirectChanges(91, pixels.data(), width, height, width * 4, clip, diff));
+		CHECK(!diff.width);
+		gpu.fPending = true;
+		gpu.TrimIdle(false);
+		gpu.fPending = false;
+		CHECK(gpu.fSource.capacity * 4 == bytes);
+		gpu.TrimIdle(false);
+		CHECK(!gpu.fSource.handle && !gpu.fLocalSource.handle && !gpu.fUsed);
+		CHECK(gpu.Pixels() == output && !memcmp(output, pixels.data(), count * 4));
+		CHECK(!gpu.DirectChanges(91, pixels.data(), width, height, width * 4, clip, diff));
+		pixels[23] ^= 0x1ff;
+		render(count);
+		CHECK(gpu.Uploaded() == count * 4);
+		auto small = gpu.fSource.handle;
+		gpu.TrimIdle(false);
+		CHECK(small && gpu.fSource.handle == small);
+		printf("PASS idle trim %u -> 0 -> %u source bytes, direct baseline and redraw\n",
+			bytes, gpu.fSource.capacity * 4);
+	}
 
 	// Time the same copy into a private VRAM buffer of the requested
 	// size. The benchmark does not need, or draw on, a live monitor.
@@ -1299,6 +1370,7 @@ main(int argc, char** argv)
 	}
 	PresentationTest::CheckLoss(argc == 2 && strcmp(argv[1], "--software") == 0);
 	PresentationTest::Run(gpu);
+	PresentationTest::Trim(gpu);
 	check_partial(gpu);
 	check_direct_damage(gpu);
 	check_sparse(gpu);

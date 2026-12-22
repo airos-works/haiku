@@ -40,6 +40,8 @@ public:
 	bool Failed() const { return fFailed; }
 	bool DeviceLost() const { return fDeviceLost; }
 	bool Pending() const { return fPending; }
+	// Between frames only. A polled direct client still needs its previous pixels.
+	void TrimIdle(bool keepDirect);
 	bool Begin(uint32_t width, uint32_t height, uint64_t sourcePixels,
 		bool reserveBlur = false);
 	bool DirectChanges(uint64_t key, const void* pixels, uint32_t width,

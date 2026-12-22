@@ -36,6 +36,7 @@
 // 60 Hz, for screens where the driver can't tell
 static const bigtime_t kFrameInterval = 16667;
 static const bigtime_t kActivePollDuration = 250000;
+static const bigtime_t kIdleTrimDelay = 5000000;
 
 // Drawing is shared out between at most this many threads, in about twice as
 // many bands, so that one that takes longer doesn't hold the others up. Waking
@@ -184,6 +185,7 @@ Compositor::CopyBitmap(WindowBuffer& window, const ServerBitmap& bitmap,
 			window.BytesPerRow() / 4, uint32(frame.IntegerHeight() + 1)},
 		uint32(destination.left - frame.left), uint32(destination.top - frame.top));
 	if (copied) {
+		fTrimAt = system_time() + kIdleTrimDelay;
 		if (++fBitmapCopies == 1 || fBitmapCopies % 600 == 0)
 			debug_printf("app_server: Vulkan bitmap copy %u, %ux%u\n",
 				(unsigned)fBitmapCopies, (unsigned)width, (unsigned)height);
@@ -266,11 +268,32 @@ Compositor::_Run()
 
 	bigtime_t pollInterval = B_INFINITE_TIMEOUT;
 	while (!fQuit) {
-		status_t status = acquire_sem_etc(fWakeSem, 1, B_RELATIVE_TIMEOUT, pollInterval);
+		// Reuse the damage semaphore for one idle wake. A visible direct
+		// client already wakes us more frequently and keeps its own cadence.
+		bigtime_t trimAt = fTrimAt.load();
+		bigtime_t wait = pollInterval;
+		if (wait == B_INFINITE_TIMEOUT && trimAt != B_INFINITE_TIMEOUT)
+			wait = std::max<bigtime_t>(0, trimAt - system_time());
+		status_t status = acquire_sem_etc(fWakeSem, 1, B_RELATIVE_TIMEOUT, wait);
 		if (status == B_INTERRUPTED)
 			continue;
 		if (status != B_OK && status != B_TIMED_OUT && status != B_WOULD_BLOCK)
 			break;
+
+		// Only GPU activity postpones cleanup. Small CPU draws such as a
+		// blinking cursor must not keep an old workspace snapshot alive.
+		if (trimAt != B_INFINITE_TIMEOUT && system_time() >= trimAt) {
+			BAutolock locker(fLock);
+			// A synchronous capture or bitmap copy may have reset the
+			// deadline while we slept. Both update it under this lock.
+			if (fTrimAt == trimAt) {
+				fTrimAt = B_INFINITE_TIMEOUT;
+				if (fGPU && !fPendingPresent.CountRects())
+					fGPU->TrimIdle(pollInterval != B_INFINITE_TIMEOUT);
+			}
+			if (status != B_OK && pollInterval == B_INFINITE_TIMEOUT)
+				continue;
+		}
 
 		sem_id retrace = -1;
 		bool pending = false;
@@ -2121,6 +2144,7 @@ Compositor::_FinishVulkan(const BRegion& damage, uint32 commands)
 	}
 	if (!gpu.Finish(!direct))
 		return false;
+	fTrimAt = system_time() + kIdleTrimDelay;
 	fCheckDirect = true;
 	if (direct) {
 		fPendingPresent = damage;

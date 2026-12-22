@@ -931,8 +931,8 @@ the existing CPU path. Scaling and Overview retain their existing sources.
 
 Each import uses a private clone of an app_server area. Resizing or closing
 the window cannot invalidate the GPU address. The cache limits these
-mappings to 16 areas and 128 MiB total and releases unused mappings after
-60 intervening Vulkan frames. A fence timeout quarantines the mappings
+mappings to 16 areas and 128 MiB total. It releases unused mappings after
+60 intervening Vulkan frames and checks for closed areas when idle. A fence timeout quarantines the mappings
 along with the queue. The direct frame log reports shared windows and
 bytes staged, including any staged windows in a mixed frame.
 
@@ -1125,6 +1125,40 @@ DesktopTransition and WindowOverview. The clean server objects passed the
 standalone GPU tests when linked directly into the test executable. The
 corrected server started successfully on the X12 and produced the results
 above.
+
+## Idle GPU memory reclamation, 23 December 2026
+
+A desktop that stops drawing might never reach the next frame-based
+eviction. Five seconds after a successful Vulkan frame or bitmap copy,
+the compositor checks the cached mappings once. It releases imports
+whose app_server areas have disappeared and keeps live ones. The existing
+damage semaphore supplies the timeout. A polling direct window keeps its
+normal cadence. CPU updates such as a blinking caret leave the deadline
+alone. A failed or pending GPU submission prevents reclamation.
+
+Overview and workspace transitions can temporarily need a large upload
+buffer. When no direct client needs its previous pixels for comparison,
+the idle check releases source allocations larger than 16 MiB, including
+their discrete GPU mirrors. It discards cached offsets at the same time.
+The next frame allocates for its own scene in 4 MiB increments and uploads
+fresh pixels. This trades a possible first-frame allocation for lower
+retained memory. The displayed image and scanout stay in place.
+
+The regular Vulkan test on llvmpipe and the X12's Iris Xe reserved 32 MiB
+of source capacity, released it, then used 4 MiB for a smaller frame.
+These are allocation sizes, not a measurement of resident memory. The
+test checked the previous output, a direct comparison, a simulated pending
+fence and the redraw. On the X12, `--shared` released all 16 closed areas
+without submitting another frame. The `--bitmap` test closed the server
+mapping while keeping the producer area and destination window alive.
+
+An isolated X12 timing harness used the compositor wait loop, real Haiku
+semaphores and Vulkan buffers with simulated damage. Over seven seconds,
+both a quiet desktop and half-second CPU updates triggered one cleanup
+about 5.00 seconds after the GPU frame. With simulated direct polling
+the check ran at 5.01 seconds and retained the comparison buffer.
+The installed desktop stayed on the previous build. Test the full desktop
+and AMD hardware before integration.
 
 ## Verification and next steps
 

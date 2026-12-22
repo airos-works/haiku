@@ -609,6 +609,39 @@ VulkanCompositor::_Release(Shared& shared)
 }
 
 
+// An idle desktop may never draw the 60 frames that normally evict a
+// closed window. Keep live mappings warm, including those for bitmaps
+// whose producer still owns the original area in another team.
+void
+VulkanCompositor::TrimIdle(bool keepDirect)
+{
+	if (fFailed || fPending)
+		return;
+
+#ifdef __HAIKU__
+	for (Shared& shared : fShared) {
+		if (shared.area < 0 || shared.frame > fFrame)
+			continue;
+		area_info info;
+		if (get_area_info(shared.area, &info) != B_OK || info.team != getpid()
+			|| info.address != shared.base)
+			_Release(shared);
+	}
+#endif
+
+	// Overview and workspace transitions can leave a very large upload
+	// buffer behind. Retain up to 16 MiB for ordinary drawing. The source
+	// offsets and direct comparison baseline expire with the allocation.
+	const uint32_t keepWords = 16 * 1024 * 1024 / sizeof(uint32_t);
+	if (!keepDirect && fSource.capacity > keepWords) {
+		fCache.clear();
+		fUsed = 0;
+		_Free(fLocalSource);
+		_Free(fSource);
+	}
+}
+
+
 // Import only app_server mappings of dedicated areas. A private alias keeps
 // the pages and their virtual address alive across resize, close and even a
 // fence timeout. It grants no other team access to the window.
