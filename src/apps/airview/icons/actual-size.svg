@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" data-kind="symbol">
+	<!-- "1:1", as cameras and scales say it; drawn for airView -->
+	<path fill-rule="evenodd" d="M4,4H20A2,2 0 0,1 22,6V18A2,2 0 0,1 20,20H4A2,2 0 0,1 2,18V6A2,2 0 0,1 4,4ZM4,6V18H20V6Z"/>
+	<path d="M6,8H9V16H7V10H6Z"/>
+	<path d="M11,9H13V11H11Z"/>
+	<path d="M11,13H13V15H11Z"/>
+	<path d="M15,8H18V16H16V10H15Z"/>
+</svg>

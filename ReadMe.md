@@ -134,6 +134,9 @@ What air/OS adds
  * **Terminal** rebuilt on a new engine with kitty's protocols: graphics,
    ligatures, color emoji, shell integration, clickable links, file
    transfer and drag and drop ([TERMINAL](docs/airos/TERMINAL.md)).
+ * **airView** in place of ShowImage: fast viewing of images, including PSD, WebP
+   and raw photos, with annotations, effects, crop and auto enhance
+   ([AIRVIEW](docs/airos/AIRVIEW.md)).
  * **Quick Look:** the space bar in Tracker previews files
    ([QUICK-LOOK](docs/airos/QUICK-LOOK.md)).
  * An on-screen volume and brightness panel (`osd_server`), Deskbar window

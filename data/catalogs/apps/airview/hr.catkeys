@@ -1,0 +1,74 @@
+1	croatian	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Prikaži alatnu traku
+Large	AirViewWindow		Veliko
+Name:	Inspector		Ime:
+Zoom out	AirViewWindow		Smanji
+Size:	Inspector		Veličina:
+Redo	AirViewWindow		Uradi ponovno
+Don't save	AirViewWindow		Nemoj spremiti
+White	AirViewWindow		Bijelo
+Yellow	AirViewWindow		Žuta
+Save	AirViewWindow		Spremi
+Full screen	AirViewWindow		Cijeli zaslon
+Zoom in	AirViewWindow		Povećaj
+Rating	AirViewWindow		Ocjenjivanje
+Green	AirViewWindow		Zelena
+Page setup…	AirViewWindow		Postavljanje stranice...
+Medium	AirViewWindow		Srednje
+Open with	AirViewWindow		Otvori pomoću
+Slide show	AirViewWindow		Klizni prikaz
+Select all	AirViewWindow		Odaberi sve
+Undo	AirViewWindow		Poništi
+Resize to (in 1/72 inches):	PrintOptionsWindow		Promjeni veličinu (u 1/72 inča):
+Rotate right	AirViewWindow		Rotiraj u smjeru kazaljke na satu
+Leave full screen	AirViewWindow		Napusti cijeli zaslon
+OK	AirViewWindow		U redu
+Last page	AirViewWindow		Zadanja stranica
+Text	AirViewWindow		Tekst
+Job setup	PrintOptionsWindow		Postavljanje posla
+Previous page	AirViewWindow		Prethodna stranica
+Size	Inspector		Veličina
+First page	AirViewWindow		Prva stranica
+Flip left to right	AirViewWindow		Preokreni sa lijeva u desno
+Blue	AirViewWindow		Plavo
+Edit	AirViewWindow		Uredi
+Copy	AirViewWindow		Kopiraj
+Image	AirViewWindow		Slika
+Use as background…	AirViewWindow		Koristi kao pozadinu...
+Small	AirViewWindow		Malen
+Red	AirViewWindow		Crveno
+Actual size	AirViewWindow		Izvorna veličina
+Zoom factor in %:	PrintOptionsWindow		Zoom u %:
+Flip top to bottom	AirViewWindow		Okreni od vrha prema dnu
+Move to Trash	AirViewWindow		Premjesti u smeće
+Quit	AirViewWindow		Isključi
+Ellipse	AirViewWindow		Elipsa
+Fit image to page	PrintOptionsWindow		Postavi sliku u stranicu
+View	AirViewWindow		Pogled
+File	AirViewWindow		Datoteka
+Information	AirViewWindow		Informacija
+Cancel	AirViewWindow		Otkaži
+Apply	Inspector		Primjeni
+Print…	AirViewWindow		Ispis...
+Open…	AirViewWindow		Otvori...
+Height: 	PrintOptionsWindow		Visina: 
+Modified:	Inspector		Izmjenjeno:
+None	Inspector		Nijedan
+Width:	PrintOptionsWindow		Širina:
+Color	AirViewWindow		Boja
+Orange	AirViewWindow		Narančasto
+Cancel	ResizeWindow		Otkaži
+Rotate left	AirViewWindow		Rotiraj obrnuto smjeru kazaljke na satu
+Next page	AirViewWindow		Slijedeća stranica
+Kind:	Inspector		Vrsta:
+Width:	ResizeWindow		Širina:
+Information	Inspector		Informacija
+Close	AirViewWindow		Zatvori
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Ružičasto
+Gray	AirViewWindow		Sivo
+Black	AirViewWindow		Crna
+None	AirViewWindow		Nijedan
+Clear selection	AirViewWindow		Očisti odabir
+Cancel	Inspector		Otkaži
+Print options	PrintOptionsWindow		Opcije ispisa

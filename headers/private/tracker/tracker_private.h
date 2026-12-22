@@ -74,9 +74,9 @@ const uint32 kFSClipboardChanges = 'TCch';
 	// (look into FSClipboard files)
 
 const uint32 kMoveToTrash = 'Ttrs';
-	// Used by ShowImage to delete images
+	// Used by airView to delete images
 const uint32 kRestoreFromTrash = 'Tres';
-	// In case ShowImage ever wants to undo
+	// In case airView ever wants to undo
 
 const uint32 kSelect = 'Tsel';
 	// Used by Open Target Folder tracker add-on to select files

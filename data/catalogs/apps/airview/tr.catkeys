@@ -1,0 +1,77 @@
+1	turkish	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Araç çubuğunu göster
+Get info	AirViewWindow		Bilgi al
+Large	AirViewWindow		Büyük
+Name:	Inspector		Ad:
+Zoom out	AirViewWindow		Uzaklaştır
+Size:	Inspector		Boyut:
+Redo	AirViewWindow		Yinele
+Don't save	AirViewWindow		Kaydetme
+White	AirViewWindow		Beyaz
+Yellow	AirViewWindow		Sarı
+Save	AirViewWindow		Kaydet
+Full screen	AirViewWindow		Tam ekran
+Zoom in	AirViewWindow		Yakınlaştır
+Rating	AirViewWindow		Derecelendirme
+Green	AirViewWindow		Yeşil
+Page setup…	AirViewWindow		Sayfa yapısı…
+Medium	AirViewWindow		Orta
+Open with	AirViewWindow		Birlikte aç
+Slide show	AirViewWindow		Slayt gösterisi
+Select all	AirViewWindow		Tümünü seç
+Undo	AirViewWindow		Geri al
+Rectangle	AirViewWindow		Dikdörtgen
+Resize to (in 1/72 inches):	PrintOptionsWindow		Yeniden boyutlandır (1/72 inç):
+Rotate right	AirViewWindow		Saat yönünde döndür
+Leave full screen	AirViewWindow		Tam ekrandan çık
+OK	AirViewWindow		Tamam
+Last page	AirViewWindow		Son sayfa
+Text	AirViewWindow		Metin
+Job setup	PrintOptionsWindow		İş yapısı
+Previous page	AirViewWindow		Önceki sayfa
+Size	Inspector		Boyut
+First page	AirViewWindow		İlk sayfa
+Flip left to right	AirViewWindow		Soldan sağa doğru ters çevir
+Blue	AirViewWindow		Mavi
+Edit	AirViewWindow		Düzen
+Copy	AirViewWindow		Kopyala
+Image	AirViewWindow		Görsel
+Use as background…	AirViewWindow		Arka plan olarak kullan…
+Small	AirViewWindow		Küçük
+Red	AirViewWindow		Kırmızı
+Actual size	AirViewWindow		Özgün boyut
+Zoom factor in %:	PrintOptionsWindow		% olarak yakınlaştırma derecesi:
+Flip top to bottom	AirViewWindow		Üstten alta doğru ters çevir
+Move to Trash	AirViewWindow		Çöpe at
+Quit	AirViewWindow		Çık
+Ellipse	AirViewWindow		Elips
+Fit image to page	PrintOptionsWindow		Görseli sayfaya sığdır
+View	AirViewWindow		Görüntü
+File	AirViewWindow		Dosya
+Information	AirViewWindow		Bilgi
+Cancel	AirViewWindow		Vazgeç
+Apply	Inspector		Uygula
+Print…	AirViewWindow		Yazdır…
+Open…	AirViewWindow		Aç…
+Height: 	PrintOptionsWindow		Yükseklik: 
+Modified:	Inspector		Değiştirilme:
+None	Inspector		Yok
+Width:	PrintOptionsWindow		Genişlik:
+Color	AirViewWindow		Renk
+Orange	AirViewWindow		Turuncu
+Cancel	ResizeWindow		Vazgeç
+Rotate left	AirViewWindow		Saat yönünün tersine döndür
+Next page	AirViewWindow		Sonraki sayfa
+Kind:	Inspector		Tür:
+Width:	ResizeWindow		Genişlik:
+Information	Inspector		Bilgi
+Close	AirViewWindow		Kapat
+Purple	AirViewWindow		Mor
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Pembe
+Gray	AirViewWindow		Gri
+Black	AirViewWindow		Siyah
+None	AirViewWindow		Yok
+Clear selection	AirViewWindow		Seçimi temizle
+Cancel	Inspector		Vazgeç
+Print options	PrintOptionsWindow		Yazdırma seçenekleri

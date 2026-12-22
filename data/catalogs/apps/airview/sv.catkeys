@@ -1,0 +1,77 @@
+1	swedish	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Visa verktygsfält
+Get info	AirViewWindow		Hämta information
+Large	AirViewWindow		Stor
+Name:	Inspector		Namn:
+Zoom out	AirViewWindow		Zooma ut
+Size:	Inspector		Storlek:
+Redo	AirViewWindow		Gör om
+Don't save	AirViewWindow		Spara inte
+White	AirViewWindow		Vit
+Yellow	AirViewWindow		Gul
+Save	AirViewWindow		Spara
+Full screen	AirViewWindow		Fullskärm
+Zoom in	AirViewWindow		Zooma in
+Rating	AirViewWindow		Betyg
+Green	AirViewWindow		Grön
+Page setup…	AirViewWindow		Sidinställningar...
+Medium	AirViewWindow		Mellan
+Open with	AirViewWindow		Öppna med
+Slide show	AirViewWindow		Bildspel
+Select all	AirViewWindow		Markera allt
+Undo	AirViewWindow		Ångra
+Rectangle	AirViewWindow		Rektangel
+Resize to (in 1/72 inches):	PrintOptionsWindow		Ändra storlek till (i måttenheten 1/72 tum):
+Rotate right	AirViewWindow		Rotera medurs
+Leave full screen	AirViewWindow		Lämna fullskärmsläge
+OK	AirViewWindow		OK
+Last page	AirViewWindow		Sista sidan
+Text	AirViewWindow		Text
+Job setup	PrintOptionsWindow		Utskriftsinställningar
+Previous page	AirViewWindow		Tidigare sida
+Size	Inspector		Storlek
+First page	AirViewWindow		Första sidan
+Flip left to right	AirViewWindow		Vänd åt sidan
+Blue	AirViewWindow		Blå
+Edit	AirViewWindow		Redigera
+Copy	AirViewWindow		Kopiera
+Image	AirViewWindow		Bild
+Use as background…	AirViewWindow		Använd som bakgrund…
+Small	AirViewWindow		Liten
+Red	AirViewWindow		Röd
+Actual size	AirViewWindow		Originalstorlek
+Zoom factor in %:	PrintOptionsWindow		Zoomläge i %:
+Flip top to bottom	AirViewWindow		Vänd upp och ner
+Move to Trash	AirViewWindow		Flytta till papperskorgen
+Quit	AirViewWindow		Avsluta
+Ellipse	AirViewWindow		Ellips
+Fit image to page	PrintOptionsWindow		Anpassa bild till sida
+View	AirViewWindow		Visa
+File	AirViewWindow		Arkiv
+Information	AirViewWindow		Information
+Cancel	AirViewWindow		Avbryt
+Apply	Inspector		Använd
+Print…	AirViewWindow		Skriv ut...
+Open…	AirViewWindow		Öppna...
+Height: 	PrintOptionsWindow		Höjd: 
+Modified:	Inspector		Modifierad:
+None	Inspector		Ingen
+Width:	PrintOptionsWindow		Bredd:
+Color	AirViewWindow		Färg
+Orange	AirViewWindow		Orange
+Cancel	ResizeWindow		Avbryt
+Rotate left	AirViewWindow		Rotera moturs
+Next page	AirViewWindow		Nästa sida
+Kind:	Inspector		Typ:
+Width:	ResizeWindow		Bredd:
+Information	Inspector		Information
+Close	AirViewWindow		Stäng
+Purple	AirViewWindow		Lila
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Rosa
+Gray	AirViewWindow		Grå
+Black	AirViewWindow		Svart
+None	AirViewWindow		Ingen
+Clear selection	AirViewWindow		Rensa markering
+Cancel	Inspector		Avbryt
+Print options	PrintOptionsWindow		Utskriftsalternativ

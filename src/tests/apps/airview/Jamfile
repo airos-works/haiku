@@ -1,0 +1,25 @@
+SubDir HAIKU_TOP src tests apps airview ;
+
+# The image engine of airView uses nothing of the Be API, so the test runs on
+# the build host as well (see the comment in EngineTest.cpp).
+
+local engineDirectory = [ FDirName $(HAIKU_TOP) src apps airview engine ] ;
+SEARCH_SOURCE += $(engineDirectory) ;
+UseHeaders $(engineDirectory) : false ;
+
+SimpleTest AirViewEngineTest :
+	EngineTest.cpp
+
+	Annotation.cpp
+	Distortion.cpp
+	Document.cpp
+	Effect.cpp
+	Filters.cpp
+	Parallel.cpp
+	PathFiller.cpp
+	PhotoInfo.cpp
+	Raster.cpp
+	Render.cpp
+
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;

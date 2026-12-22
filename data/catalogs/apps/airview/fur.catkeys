@@ -1,0 +1,77 @@
+1	friulian	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Mostre sbare dai struments
+Get info	AirViewWindow		Oten informazions
+Large	AirViewWindow		Grant
+Name:	Inspector		Non:
+Zoom out	AirViewWindow		Impiçulìs
+Size:	Inspector		Dimension:
+Redo	AirViewWindow		Torne fâs
+Don't save	AirViewWindow		No sta salvâ
+White	AirViewWindow		Blanc
+Yellow	AirViewWindow		Zâl
+Save	AirViewWindow		Salve
+Full screen	AirViewWindow		Plen visôr
+Zoom in	AirViewWindow		Ingrandìs
+Rating	AirViewWindow		Valutazion
+Green	AirViewWindow		Vert
+Page setup…	AirViewWindow		Impostazions pagjine…
+Medium	AirViewWindow		Medi
+Open with	AirViewWindow		Vierç cun
+Slide show	AirViewWindow		Proiezion diapositivis
+Select all	AirViewWindow		Selezione dut
+Undo	AirViewWindow		Disfe
+Rectangle	AirViewWindow		Retangul
+Resize to (in 1/72 inches):	PrintOptionsWindow		Ridimensione a (in 1/72 oncis):
+Rotate right	AirViewWindow		Volte in sens orari
+Leave full screen	AirViewWindow		Lasse mût plen visôr
+OK	AirViewWindow		Va ben
+Last page	AirViewWindow		Ultime pagjine
+Text	AirViewWindow		Test
+Job setup	PrintOptionsWindow		Configure lavôr
+Previous page	AirViewWindow		Pagjine precedente
+Size	Inspector		Dimension
+First page	AirViewWindow		Prime pagjine
+Flip left to right	AirViewWindow		Ribalte in orizontâl
+Blue	AirViewWindow		Blu
+Edit	AirViewWindow		Modifiche
+Copy	AirViewWindow		Copie
+Image	AirViewWindow		Imagjin
+Use as background…	AirViewWindow		Dopre come fonts…
+Small	AirViewWindow		Piçul
+Red	AirViewWindow		Ros
+Actual size	AirViewWindow		Dimensions origjinâls
+Zoom factor in %:	PrintOptionsWindow		Fatôr di ingrandiment in %:
+Flip top to bottom	AirViewWindow		Ribalte in verticâl
+Move to Trash	AirViewWindow		Sposte te Scovacere
+Quit	AirViewWindow		Jes
+Ellipse	AirViewWindow		Elìs
+Fit image to page	PrintOptionsWindow		Adate imagjin ae pagjine
+View	AirViewWindow		Visualize
+File	AirViewWindow		File
+Information	AirViewWindow		Informazions
+Cancel	AirViewWindow		Anule
+Apply	Inspector		Apliche
+Print…	AirViewWindow		Stampe…
+Open…	AirViewWindow		Vierç…
+Height: 	PrintOptionsWindow		Altece: 
+Modified:	Inspector		Modificât ai:
+None	Inspector		Nissun
+Width:	PrintOptionsWindow		Largjece:
+Color	AirViewWindow		Colôr
+Orange	AirViewWindow		Naranç
+Cancel	ResizeWindow		Anule
+Rotate left	AirViewWindow		Volte in sens antiorari
+Next page	AirViewWindow		Prossime pagjine
+Kind:	Inspector		Gjenar:
+Width:	ResizeWindow		Largjece:
+Information	Inspector		Informazions
+Close	AirViewWindow		Siere
+Purple	AirViewWindow		Viole
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Rose
+Gray	AirViewWindow		Grîs
+Black	AirViewWindow		Neri
+None	AirViewWindow		Nissun
+Clear selection	AirViewWindow		Nete selezion
+Cancel	Inspector		Anule
+Print options	PrintOptionsWindow		Opzions di stampe

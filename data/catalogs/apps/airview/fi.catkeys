@@ -1,0 +1,77 @@
+1	finnish	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Näytä työkalupalkki
+Get info	AirViewWindow		Hae tietoja
+Large	AirViewWindow		Suuri
+Name:	Inspector		Nimi:
+Zoom out	AirViewWindow		Loitonna
+Size:	Inspector		Koko:
+Redo	AirViewWindow		Tee uudelleen
+Don't save	AirViewWindow		Älä tallenna
+White	AirViewWindow		Valkoinen
+Yellow	AirViewWindow		Keltainen
+Save	AirViewWindow		Tallenna
+Full screen	AirViewWindow		Kokoruutu
+Zoom in	AirViewWindow		Lähennä
+Rating	AirViewWindow		Arvosana
+Green	AirViewWindow		Vihreä
+Page setup…	AirViewWindow		Sivuasetus...
+Medium	AirViewWindow		Keskikokoinen
+Open with	AirViewWindow		Avaa sovelluksella
+Slide show	AirViewWindow		Diaesitys
+Select all	AirViewWindow		Valitse kaikki
+Undo	AirViewWindow		Peru
+Rectangle	AirViewWindow		Suorakaide
+Resize to (in 1/72 inches):	PrintOptionsWindow		Skaalaa kokoon (1/72 tuumissa):
+Rotate right	AirViewWindow		Pyöritä myötäpäivään
+Leave full screen	AirViewWindow		Jätä kokoruututila
+OK	AirViewWindow		Valmis
+Last page	AirViewWindow		Viimeinen sivu
+Text	AirViewWindow		Teksti
+Job setup	PrintOptionsWindow		Työasetukset
+Previous page	AirViewWindow		Edellinen sivu
+Size	Inspector		Koko
+First page	AirViewWindow		Ensimmäinen sivu
+Flip left to right	AirViewWindow		Käännä ympäri vasemmalta oikealle
+Blue	AirViewWindow		Sininen
+Edit	AirViewWindow		Muokkaa
+Copy	AirViewWindow		Kopioi
+Image	AirViewWindow		Kuva
+Use as background…	AirViewWindow		Käytä taustana…
+Small	AirViewWindow		Pieni
+Red	AirViewWindow		Punainen
+Actual size	AirViewWindow		Alkuperäiskoko
+Zoom factor in %:	PrintOptionsWindow		Rajaustekijä kohteessa %:
+Flip top to bottom	AirViewWindow		Käännä ympäri ylhäältä alas
+Move to Trash	AirViewWindow		Siirrä roskakoriin
+Quit	AirViewWindow		Lopeta
+Ellipse	AirViewWindow		Ellipsi
+Fit image to page	PrintOptionsWindow		Sovita kuva sivulle
+View	AirViewWindow		Näkymä
+File	AirViewWindow		Tiedosto
+Information	AirViewWindow		Tiedot
+Cancel	AirViewWindow		Peru
+Apply	Inspector		Käytä
+Print…	AirViewWindow		Tulosta...
+Open…	AirViewWindow		Avaa...
+Height: 	PrintOptionsWindow		Korkeus: 
+Modified:	Inspector		Muokattu:
+None	Inspector		Ei mitään
+Width:	PrintOptionsWindow		Leveys:
+Color	AirViewWindow		Väri
+Orange	AirViewWindow		Oranssi
+Cancel	ResizeWindow		Peru
+Rotate left	AirViewWindow		Pyöritä vastapäivään
+Next page	AirViewWindow		Seuraava sivu
+Kind:	Inspector		Tyyppi:
+Width:	ResizeWindow		Leveys:
+Information	Inspector		Tiedot
+Close	AirViewWindow		Sulje
+Purple	AirViewWindow		Violetti
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Vaaleanpunainen
+Gray	AirViewWindow		Harmaa
+Black	AirViewWindow		Musta
+None	AirViewWindow		Ei mitään
+Clear selection	AirViewWindow		Tyhjennä valinta
+Cancel	Inspector		Peru
+Print options	PrintOptionsWindow		Tulostusvalitsimet

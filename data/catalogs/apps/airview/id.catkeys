@@ -1,0 +1,77 @@
+1	indonesian	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Tampilkan bilah alat
+Get info	AirViewWindow		Dapatkan info
+Large	AirViewWindow		Besar
+Name:	Inspector		Nama:
+Zoom out	AirViewWindow		Perkecil
+Size:	Inspector		Ukuran:
+Redo	AirViewWindow		Ulangi
+Don't save	AirViewWindow		Jangan simpan
+White	AirViewWindow		Putih
+Yellow	AirViewWindow		Kuning
+Save	AirViewWindow		Simpan
+Full screen	AirViewWindow		Layar penuh
+Zoom in	AirViewWindow		Perbesar
+Rating	AirViewWindow		Penilaian
+Green	AirViewWindow		Hijau
+Page setup…	AirViewWindow		Atur Halaman…
+Medium	AirViewWindow		Medium
+Open with	AirViewWindow		Buka dengan
+Slide show	AirViewWindow		Pertunjukan Slide
+Select all	AirViewWindow		Pilih semua
+Undo	AirViewWindow		Batalkan
+Rectangle	AirViewWindow		Persegi
+Resize to (in 1/72 inches):	PrintOptionsWindow		Ubah ukuran menjadi(dalam 1/72 inci):
+Rotate right	AirViewWindow		Putar searah jarum jam
+Leave full screen	AirViewWindow		Tinggalkan layar penuh
+OK	AirViewWindow		Oke
+Last page	AirViewWindow		Halaman terakhir
+Text	AirViewWindow		Teks
+Job setup	PrintOptionsWindow		Pengaturan pekerjaan
+Previous page	AirViewWindow		Halaman sebelumnya
+Size	Inspector		Ukuran
+First page	AirViewWindow		Halaman pertama
+Flip left to right	AirViewWindow		Balikan kiri ke kanan
+Blue	AirViewWindow		Biru
+Edit	AirViewWindow		Sunting
+Copy	AirViewWindow		Salin
+Image	AirViewWindow		Citra
+Use as background…	AirViewWindow		Gunakan sebagai latar belakang…
+Small	AirViewWindow		Kecil
+Red	AirViewWindow		Merah
+Actual size	AirViewWindow		Ukuran asli
+Zoom factor in %:	PrintOptionsWindow		Faktor zoom dalam %:
+Flip top to bottom	AirViewWindow		Balik atas ke bawah
+Move to Trash	AirViewWindow		Buang ke Tong Sampah
+Quit	AirViewWindow		Keluar
+Ellipse	AirViewWindow		Elips
+Fit image to page	PrintOptionsWindow		Fit gambar ke halaman
+View	AirViewWindow		Tampilan
+File	AirViewWindow		Berkas
+Information	AirViewWindow		Informasi
+Cancel	AirViewWindow		Batalkan
+Apply	Inspector		Terapkan
+Print…	AirViewWindow		Cetak…
+Open…	AirViewWindow		Buka…
+Height: 	PrintOptionsWindow		Tinggi: 
+Modified:	Inspector		Diubah:
+None	Inspector		Tak satupun
+Width:	PrintOptionsWindow		Lebar:
+Color	AirViewWindow		Warna
+Orange	AirViewWindow		Oranye
+Cancel	ResizeWindow		Batalkan
+Rotate left	AirViewWindow		Putar berlawanan jarum jam
+Next page	AirViewWindow		Halaman berikutnya
+Kind:	Inspector		Jenis:
+Width:	ResizeWindow		Lebar:
+Information	Inspector		Informasi
+Close	AirViewWindow		Tutup
+Purple	AirViewWindow		Ungu
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Merah muda
+Gray	AirViewWindow		Abu-abu
+Black	AirViewWindow		Hitam
+None	AirViewWindow		Tak satupun
+Clear selection	AirViewWindow		Bersihkan pilihan
+Cancel	Inspector		Batalkan
+Print options	PrintOptionsWindow		Opsi cetak

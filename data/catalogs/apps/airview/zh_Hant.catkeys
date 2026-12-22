@@ -1,0 +1,77 @@
+1	english	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		顯示工具列
+Get info	AirViewWindow		獲取資訊
+Large	AirViewWindow		大
+Name:	Inspector		名稱：
+Zoom out	AirViewWindow		縮小
+Size:	Inspector		大小：
+Redo	AirViewWindow		重做
+Don't save	AirViewWindow		不要存儲
+White	AirViewWindow		白色
+Yellow	AirViewWindow		黃色
+Save	AirViewWindow		存儲
+Full screen	AirViewWindow		全螢幕
+Zoom in	AirViewWindow		放大
+Rating	AirViewWindow		評分
+Green	AirViewWindow		綠色
+Page setup…	AirViewWindow		頁面設定…
+Medium	AirViewWindow		中等
+Open with	AirViewWindow		開啓以
+Slide show	AirViewWindow		幻燈片放映
+Select all	AirViewWindow		選擇全部
+Undo	AirViewWindow		撤銷
+Rectangle	AirViewWindow		長方形
+Resize to (in 1/72 inches):	PrintOptionsWindow		調整大小（以 1/72 英吋為單位）：
+Rotate right	AirViewWindow		順時針旋轉
+Leave full screen	AirViewWindow		保留全螢幕
+OK	AirViewWindow		確認
+Last page	AirViewWindow		最後一頁
+Text	AirViewWindow		文字
+Job setup	PrintOptionsWindow		工作設定
+Previous page	AirViewWindow		上一頁
+Size	Inspector		大小
+First page	AirViewWindow		第一頁
+Flip left to right	AirViewWindow		從左到右翻
+Blue	AirViewWindow		藍色
+Edit	AirViewWindow		編輯
+Copy	AirViewWindow		複製
+Image	AirViewWindow		影像
+Use as background…	AirViewWindow		用作背景…
+Small	AirViewWindow		小
+Red	AirViewWindow		紅色
+Actual size	AirViewWindow		原始尺寸
+Zoom factor in %:	PrintOptionsWindow		縮放係數（%）：
+Flip top to bottom	AirViewWindow		從上往下翻
+Move to Trash	AirViewWindow		移入資源回收筒
+Quit	AirViewWindow		退出
+Ellipse	AirViewWindow		橢圓
+Fit image to page	PrintOptionsWindow		使圖像適合頁面
+View	AirViewWindow		查看
+File	AirViewWindow		檔案
+Information	AirViewWindow		資訊
+Cancel	AirViewWindow		取消
+Apply	Inspector		套用
+Print…	AirViewWindow		列印…
+Open…	AirViewWindow		開啓…
+Height: 	PrintOptionsWindow		高度：
+Modified:	Inspector		修改：
+None	Inspector		無
+Width:	PrintOptionsWindow		寬度：
+Color	AirViewWindow		顏色
+Orange	AirViewWindow		橙色
+Cancel	ResizeWindow		取消
+Rotate left	AirViewWindow		逆時針旋轉
+Next page	AirViewWindow		下一頁
+Kind:	Inspector		種類：
+Width:	ResizeWindow		寬度：
+Information	Inspector		資訊
+Close	AirViewWindow		關閉
+Purple	AirViewWindow		紫色
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		粉色
+Gray	AirViewWindow		灰色
+Black	AirViewWindow		黑
+None	AirViewWindow		無
+Clear selection	AirViewWindow		清除選擇
+Cancel	Inspector		取消
+Print options	PrintOptionsWindow		列印選項

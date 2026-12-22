@@ -1,0 +1,76 @@
+1	dutch; flemish	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Werkbalk tonen
+Large	AirViewWindow		Groot
+Name:	Inspector		Naam:
+Zoom out	AirViewWindow		Uitzoomen
+Size:	Inspector		Grootte:
+Redo	AirViewWindow		Opnieuw uitvoeren
+Don't save	AirViewWindow		Niet opslaan
+White	AirViewWindow		Wit
+Yellow	AirViewWindow		Geel
+Save	AirViewWindow		Opslaan
+Full screen	AirViewWindow		Volledig scherm
+Zoom in	AirViewWindow		Inzoomen
+Rating	AirViewWindow		Waardering
+Green	AirViewWindow		Groen
+Page setup…	AirViewWindow		Paginaconfiguratie...
+Medium	AirViewWindow		Medium
+Open with	AirViewWindow		Openen met
+Slide show	AirViewWindow		Diashow
+Select all	AirViewWindow		Alles selecteren
+Undo	AirViewWindow		Ongedaan maken
+Rectangle	AirViewWindow		Rechthoek
+Resize to (in 1/72 inches):	PrintOptionsWindow		Omvormen naar (in eenheden van 1/72 inch):
+Rotate right	AirViewWindow		Roteer rechtsom
+Leave full screen	AirViewWindow		Volledig scherm verlaten
+OK	AirViewWindow		Oké
+Last page	AirViewWindow		Laatste pagina
+Text	AirViewWindow		Tekst
+Job setup	PrintOptionsWindow		Taakconfiguratie
+Previous page	AirViewWindow		Vorige pagina
+Size	Inspector		Grootte
+First page	AirViewWindow		Eerste pagina
+Flip left to right	AirViewWindow		Omklappen van links naar rechts
+Blue	AirViewWindow		Blauw
+Edit	AirViewWindow		Aanpassen
+Copy	AirViewWindow		Kopiëren
+Image	AirViewWindow		Afbeelding
+Use as background…	AirViewWindow		Gebruik als achtergrond…
+Small	AirViewWindow		Klein
+Red	AirViewWindow		Rood
+Actual size	AirViewWindow		Oorspronkelijke maat
+Zoom factor in %:	PrintOptionsWindow		Zoomfactor in %:
+Flip top to bottom	AirViewWindow		Omklappen van boven naar beneden
+Move to Trash	AirViewWindow		Naar Prullenbak verplaatsen
+Quit	AirViewWindow		Afsluiten
+Ellipse	AirViewWindow		Ellips
+Fit image to page	PrintOptionsWindow		Afbeelding inpassen tot pagina
+View	AirViewWindow		Beeld
+File	AirViewWindow		Bestand
+Information	AirViewWindow		Informatie
+Cancel	AirViewWindow		Annuleren
+Apply	Inspector		Toepassen
+Print…	AirViewWindow		Afdrukken...
+Open…	AirViewWindow		Openen...
+Height: 	PrintOptionsWindow		Hoogte:
+Modified:	Inspector		Gewijzigd:
+None	Inspector		Geen
+Width:	PrintOptionsWindow		Breedte:
+Color	AirViewWindow		Kleur
+Orange	AirViewWindow		Oranje
+Cancel	ResizeWindow		Annuleren
+Rotate left	AirViewWindow		Roteer linksom
+Next page	AirViewWindow		Volgende pagina
+Kind:	Inspector		Soort:
+Width:	ResizeWindow		Breedte:
+Information	Inspector		Informatie
+Close	AirViewWindow		Sluit
+Purple	AirViewWindow		Paars
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Roze
+Gray	AirViewWindow		Grijs
+Black	AirViewWindow		Zwart
+None	AirViewWindow		Geen
+Clear selection	AirViewWindow		Selectie wissen
+Cancel	Inspector		Annuleren
+Print options	PrintOptionsWindow		Afdrukopties

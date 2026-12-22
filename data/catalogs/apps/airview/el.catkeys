@@ -1,0 +1,77 @@
+1	greek, modern (1453-)	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Εμφάνιση εργαλειοθήκης
+Get info	AirViewWindow		Πληροφορίες
+Large	AirViewWindow		Μεγάλο
+Name:	Inspector		Όνομα:
+Zoom out	AirViewWindow		Σμίκρυνση
+Size:	Inspector		Μέγεθος:
+Redo	AirViewWindow		Επαναφορά
+Don't save	AirViewWindow		Χωρίς αποθήκευση
+White	AirViewWindow		Άσπρο
+Yellow	AirViewWindow		Κίτρινο
+Save	AirViewWindow		Αποθήκευση
+Full screen	AirViewWindow		Πλήρης οθόνη
+Zoom in	AirViewWindow		Μεγέθυνση
+Rating	AirViewWindow		Βαθμολογία
+Green	AirViewWindow		Πράσινο
+Page setup…	AirViewWindow		Διαμόρφωση σελίδας…
+Medium	AirViewWindow		Μέτριο
+Open with	AirViewWindow		Άνοιγμα με
+Slide show	AirViewWindow		Παρουσίαση
+Select all	AirViewWindow		Επιλογή όλων
+Undo	AirViewWindow		Αναίρεση
+Rectangle	AirViewWindow		Παραλληλόγραμμο
+Resize to (in 1/72 inches):	PrintOptionsWindow		Αλλαγή μεγέθους σε (στο 1/72 ίντσες):
+Rotate right	AirViewWindow		Περιστροφή προς τα δεξιά
+Leave full screen	AirViewWindow		Εγκατάλειψη πλήρους οθόνης
+OK	AirViewWindow		Εντάξει
+Last page	AirViewWindow		Τελευταία σελίδα
+Text	AirViewWindow		Κείμενο
+Job setup	PrintOptionsWindow		Διαμόρφωση εργασίας
+Previous page	AirViewWindow		Προηγούμενη σελίδα
+Size	Inspector		Μέγεθος
+First page	AirViewWindow		Πρώτη σελίδα
+Flip left to right	AirViewWindow		Οριζόντια αναστροφή
+Blue	AirViewWindow		Μπλε
+Edit	AirViewWindow		Επεξεργασία
+Copy	AirViewWindow		Αντιγραφή
+Image	AirViewWindow		Εικόνα
+Use as background…	AirViewWindow		Ορισμός ως φόντο επιφάνειας εργασίας…
+Small	AirViewWindow		Μικρό
+Red	AirViewWindow		Κόκκινο
+Actual size	AirViewWindow		Αρχικό μέγεθος
+Zoom factor in %:	PrintOptionsWindow		Συντελεστής κλίμακας σε %:
+Flip top to bottom	AirViewWindow		Κατακόρυφη αναστροφή
+Move to Trash	AirViewWindow		Μετακίνηση στον Κάδο
+Quit	AirViewWindow		Έξοδος
+Ellipse	AirViewWindow		Έλλειψη
+Fit image to page	PrintOptionsWindow		Προσαρμογή εικόνας στη σελίδα
+View	AirViewWindow		Προβολή
+File	AirViewWindow		Αρχείο
+Information	AirViewWindow		Πληροφορίες
+Cancel	AirViewWindow		Άκυρο
+Apply	Inspector		Εφαρμογή
+Print…	AirViewWindow		Εκτύπωση…
+Open…	AirViewWindow		Άνοιγμα…
+Height: 	PrintOptionsWindow		Ύψος: 
+Modified:	Inspector		Τροποποιήθηκε:
+None	Inspector		Κανένα
+Width:	PrintOptionsWindow		Πλάτος:
+Color	AirViewWindow		Χρώμα
+Orange	AirViewWindow		Πορτοκαλί
+Cancel	ResizeWindow		Άκυρο
+Rotate left	AirViewWindow		Περιστροφή προς τα αριστερά
+Next page	AirViewWindow		Επόμενη σελίδα
+Kind:	Inspector		Είδος:
+Width:	ResizeWindow		Πλάτος:
+Information	Inspector		Πληροφορίες
+Close	AirViewWindow		Κλείσιμο
+Purple	AirViewWindow		Μωβ
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Ρόζ
+Gray	AirViewWindow		Γκρι
+Black	AirViewWindow		Μαύρο
+None	AirViewWindow		Κανένα
+Clear selection	AirViewWindow		Εκκαθάριση επιλογής
+Cancel	Inspector		Άκυρο
+Print options	PrintOptionsWindow		Επιλογές εκτύπωσης

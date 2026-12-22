@@ -614,7 +614,7 @@ MainWindow::_AddDefaultButtons()
 	fPadView->AddButton(button);
 	button->SetTo("application/x-vnd.Haiku-StyledEdit", true);
 
-	// ShowImage
+	// airView
 	button = new LaunchButton("launch button", NULL, new BMessage(MSG_LAUNCH));
 	fPadView->AddButton(button);
 	button->SetTo("application/x-vnd.Haiku-ShowImage", true);

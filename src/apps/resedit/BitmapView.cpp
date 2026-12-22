@@ -185,11 +185,11 @@ void
 BitmapView::MessageReceived(BMessage *msg)
 {
 	if (msg->WasDropped() && AcceptsDrops()) {
-		// We'll handle two types of drops: those from Tracker and those from ShowImage
+		// We'll handle two types of drops: those from Tracker and those from airView
 		if (msg->what == B_SIMPLE_DATA) {
 			int32 actions;
 			if (msg->FindInt32("be:actions", &actions) == B_OK) {
-				// ShowImage drop. This is a negotiated drag&drop, so send a reply
+				// airView drop. This is a negotiated drag&drop, so send a reply
 				BMessage reply(B_COPY_TARGET), response;
 				reply.AddString("be:types", "image/jpeg");
 				reply.AddString("be:types", "image/png");
@@ -526,7 +526,7 @@ BitmapView::BitmapFromClipboard(void)
 	// Try ArtPaint-style storage
 	status_t status = clip->FindMessage("image/bitmap", &flattened);
 	
-	// If that didn't work, try ShowImage-style
+	// If that didn't work, try airView-style
 	if (status != B_OK) {
 		BString string;
 		status = clip->FindString("class", &string);

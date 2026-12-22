@@ -1,0 +1,77 @@
+1	russian	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Показать панель иструментов
+Get info	AirViewWindow		Информация
+Large	AirViewWindow		Большая
+Name:	Inspector		Название раздела:
+Zoom out	AirViewWindow		Уменьшить
+Size:	Inspector		Размер:
+Redo	AirViewWindow		Повторить
+Don't save	AirViewWindow		Не сохранять
+White	AirViewWindow		Белый
+Yellow	AirViewWindow		Желтый
+Save	AirViewWindow		Сохранить
+Full screen	AirViewWindow		На весь экран
+Zoom in	AirViewWindow		Увеличить
+Rating	AirViewWindow		Рейтинг
+Green	AirViewWindow		Зеленый
+Page setup…	AirViewWindow		Настройка печати…
+Medium	AirViewWindow		Средняя
+Open with	AirViewWindow		Открыть в
+Slide show	AirViewWindow		Слайд шоу
+Select all	AirViewWindow		Выделить всё
+Undo	AirViewWindow		Отмена
+Rectangle	AirViewWindow		Прямоугольник
+Resize to (in 1/72 inches):	PrintOptionsWindow		Изменить размер (1/72 дюйма):
+Rotate right	AirViewWindow		Повернуть по часовой стрелке
+Leave full screen	AirViewWindow		Выйти из полного экрана
+OK	AirViewWindow		ОК
+Last page	AirViewWindow		Последняя страница
+Text	AirViewWindow		Текст
+Job setup	PrintOptionsWindow		Печать
+Previous page	AirViewWindow		Предыдущая страница
+Size	Inspector		Размер
+First page	AirViewWindow		Первая страница
+Flip left to right	AirViewWindow		Повернуть слева направо
+Blue	AirViewWindow		Синий
+Edit	AirViewWindow		Правка
+Copy	AirViewWindow		Копировать
+Image	AirViewWindow		Изображение
+Use as background…	AirViewWindow		Сделать фоном рабочего стола…
+Small	AirViewWindow		Маленькая
+Red	AirViewWindow		Красный
+Actual size	AirViewWindow		Оригинальный размер
+Zoom factor in %:	PrintOptionsWindow		Масштаб в %:
+Flip top to bottom	AirViewWindow		Повернуть сверху вниз
+Move to Trash	AirViewWindow		Переместить в корзину
+Quit	AirViewWindow		Выход
+Ellipse	AirViewWindow		Эллипс
+Fit image to page	PrintOptionsWindow		Подогнать размер изображения под страницу
+View	AirViewWindow		Вид
+File	AirViewWindow		Файл
+Information	AirViewWindow		Информация
+Cancel	AirViewWindow		Отменить
+Apply	Inspector		Применить
+Print…	AirViewWindow		Печать…
+Open…	AirViewWindow		Открыть…
+Height: 	PrintOptionsWindow		Высота: 
+Modified:	Inspector		Изменён:
+None	Inspector		Нет
+Width:	PrintOptionsWindow		Ширина:
+Color	AirViewWindow		Цвет
+Orange	AirViewWindow		Оранжевый
+Cancel	ResizeWindow		Отменить
+Rotate left	AirViewWindow		Повернуть против часовой стрелки
+Next page	AirViewWindow		Следующая страница
+Kind:	Inspector		Тип:
+Width:	ResizeWindow		Ширина:
+Information	Inspector		Информация
+Close	AirViewWindow		Закрыть
+Purple	AirViewWindow		Пурпурный
+DPI:	PrintOptionsWindow		Разрешение (DPI):
+Pink	AirViewWindow		Розовый
+Gray	AirViewWindow		Серый
+Black	AirViewWindow		Черный
+None	AirViewWindow		Нет
+Clear selection	AirViewWindow		Очистить выделение
+Cancel	Inspector		Отменить
+Print options	PrintOptionsWindow		Настройки печати

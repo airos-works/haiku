@@ -1,0 +1,76 @@
+1	esperanto	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Montri ilbreton
+Large	AirViewWindow		Granda
+Name:	Inspector		Nomo:
+Zoom out	AirViewWindow		Malzomi
+Size:	Inspector		Grando:
+Redo	AirViewWindow		Refari
+Don't save	AirViewWindow		Ne konservi
+White	AirViewWindow		Blanka
+Yellow	AirViewWindow		Flava
+Save	AirViewWindow		Konservi
+Full screen	AirViewWindow		Plenekrane
+Zoom in	AirViewWindow		Zomi
+Rating	AirViewWindow		Takso
+Green	AirViewWindow		Verda
+Page setup…	AirViewWindow		Agordo de paĝo…
+Medium	AirViewWindow		Meznivela
+Open with	AirViewWindow		Uzi per
+Slide show	AirViewWindow		Montri foliumante
+Select all	AirViewWindow		Elekti ĉion
+Undo	AirViewWindow		Malfari
+Rectangle	AirViewWindow		Ortangulo
+Resize to (in 1/72 inches):	PrintOptionsWindow		Adapti al (per 1/72 da coloj):
+Rotate right	AirViewWindow		Turni laŭhorloĝe
+Leave full screen	AirViewWindow		Malplenekrane
+OK	AirViewWindow		Bone
+Last page	AirViewWindow		Lasta paĝo
+Text	AirViewWindow		Teksto
+Job setup	PrintOptionsWindow		Agordo de tasko
+Previous page	AirViewWindow		Antaŭa paĝo
+Size	Inspector		Grando
+First page	AirViewWindow		Unua paĝo
+Flip left to right	AirViewWindow		Inversigi horizontale
+Blue	AirViewWindow		Blua
+Edit	AirViewWindow		Redakti
+Copy	AirViewWindow		Kopii
+Image	AirViewWindow		Bildo
+Use as background…	AirViewWindow		Uzi kiel fono...
+Small	AirViewWindow		Malgranda
+Red	AirViewWindow		Ruĝa
+Actual size	AirViewWindow		Origina grando
+Zoom factor in %:	PrintOptionsWindow		Zoma koeficiento per %:
+Flip top to bottom	AirViewWindow		Inversigi vertikale
+Move to Trash	AirViewWindow		Movi en Rubujon
+Quit	AirViewWindow		Ĉesi
+Ellipse	AirViewWindow		Elipso
+Fit image to page	PrintOptionsWindow		Adapti bildon al paĝo
+View	AirViewWindow		Rigardi
+File	AirViewWindow		Dosiero
+Information	AirViewWindow		Informo
+Cancel	AirViewWindow		Nuligi
+Apply	Inspector		Apliki
+Print…	AirViewWindow		Presi…
+Open…	AirViewWindow		Uzi…
+Height: 	PrintOptionsWindow		Alto: 
+Modified:	Inspector		Redaktita:
+None	Inspector		Neniu
+Width:	PrintOptionsWindow		Larĝo:
+Color	AirViewWindow		Koloro
+Orange	AirViewWindow		Oranĝkolora
+Cancel	ResizeWindow		Nuligi
+Rotate left	AirViewWindow		Turni kontraŭhorloĝe
+Next page	AirViewWindow		Sekva paĝo
+Kind:	Inspector		Speco:
+Width:	ResizeWindow		Larĝo:
+Information	Inspector		Informo
+Close	AirViewWindow		Fermi
+Purple	AirViewWindow		Purpura
+DPI:	PrintOptionsWindow		Punktoj cole:
+Pink	AirViewWindow		Rozkolora
+Gray	AirViewWindow		Griza
+Black	AirViewWindow		Nigra
+None	AirViewWindow		Neniu
+Clear selection	AirViewWindow		Rezigni elekton
+Cancel	Inspector		Nuligi
+Print options	PrintOptionsWindow		Agordo de presado

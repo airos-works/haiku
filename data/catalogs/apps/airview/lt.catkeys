@@ -1,0 +1,75 @@
+1	lithuanian	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Rodyti mygtukų juostą
+Large	AirViewWindow		Didelės
+Name:	Inspector		Pavadinimas:
+Zoom out	AirViewWindow		Mažinti
+Size:	Inspector		Dydis:
+Redo	AirViewWindow		Grąžinti
+Don't save	AirViewWindow		Neįrašyti
+White	AirViewWindow		Balta
+Yellow	AirViewWindow		Geltona
+Save	AirViewWindow		Įrašyti
+Full screen	AirViewWindow		Visame ekrane
+Zoom in	AirViewWindow		Didinti
+Rating	AirViewWindow		Įvertinimas
+Green	AirViewWindow		Žalia
+Page setup…	AirViewWindow		Puslapio nuostatos…
+Medium	AirViewWindow		Vidutinės
+Open with	AirViewWindow		Atverti naudojant
+Slide show	AirViewWindow		Skaidrių ratas
+Select all	AirViewWindow		Pažymėti viską
+Undo	AirViewWindow		Atšaukti
+Resize to (in 1/72 inches):	PrintOptionsWindow		Keisti dydį (po 1/72 colio):
+Rotate right	AirViewWindow		Pasukti pagal laikrodžio rodyklę
+Leave full screen	AirViewWindow		Normalioji veiksena
+OK	AirViewWindow		Gerai
+Last page	AirViewWindow		Paskutinis puslapis
+Text	AirViewWindow		Tekstas
+Job setup	PrintOptionsWindow		Užduoties nuostatos
+Previous page	AirViewWindow		Ankstesnis puslapis
+Size	Inspector		Dydis
+First page	AirViewWindow		Pirmasis puslapis
+Flip left to right	AirViewWindow		Apversti horizontaliai
+Blue	AirViewWindow		Mėlyna
+Edit	AirViewWindow		Taisa
+Copy	AirViewWindow		Kopijuoti
+Image	AirViewWindow		Paveikslas
+Use as background…	AirViewWindow		Naudoti kaip darbalaukio foną…
+Small	AirViewWindow		Mažos
+Red	AirViewWindow		Raudona
+Actual size	AirViewWindow		Pirminis dydis
+Zoom factor in %:	PrintOptionsWindow		Mastelis (procentais):
+Flip top to bottom	AirViewWindow		Apversti vertikaliai
+Move to Trash	AirViewWindow		Išmesti Šiukšlinėn
+Quit	AirViewWindow		Baigti darbą
+Ellipse	AirViewWindow		Elipsė
+Fit image to page	PrintOptionsWindow		Sutalpinti puslapyje
+View	AirViewWindow		Rodymas
+File	AirViewWindow		Failas
+Information	AirViewWindow		Informacija
+Cancel	AirViewWindow		Atsisakyti
+Apply	Inspector		Taikyti
+Print…	AirViewWindow		Spausdinti…
+Open…	AirViewWindow		Atverti…
+Height: 	PrintOptionsWindow		Aukštis: 
+Modified:	Inspector		Modifikavimo data:
+None	Inspector		jokio
+Width:	PrintOptionsWindow		Plotis:
+Color	AirViewWindow		Spalva
+Orange	AirViewWindow		Oranžinė
+Cancel	ResizeWindow		Atsisakyti
+Rotate left	AirViewWindow		Pasukti prieš laikrodžio rodyklę
+Next page	AirViewWindow		Kitas puslapis
+Kind:	Inspector		Tipas:
+Width:	ResizeWindow		Plotis:
+Information	Inspector		Informacija
+Close	AirViewWindow		Užverti
+Purple	AirViewWindow		Purpurinė
+DPI:	PrintOptionsWindow		Raiška (taškais colyje):
+Pink	AirViewWindow		Rožinė
+Gray	AirViewWindow		Pilka
+Black	AirViewWindow		Juoda
+None	AirViewWindow		jokio
+Clear selection	AirViewWindow		Panaikinti žymėjimą
+Cancel	Inspector		Atsisakyti
+Print options	PrintOptionsWindow		Spausdinimo nuostatos

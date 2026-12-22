@@ -1,0 +1,77 @@
+1	spanish; castilian	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Mostrar barra de herramientas
+Get info	AirViewWindow		Mostrar información
+Large	AirViewWindow		Grande
+Name:	Inspector		Nombre:
+Zoom out	AirViewWindow		Alejar
+Size:	Inspector		Tamaño:
+Redo	AirViewWindow		Rehacer
+Don't save	AirViewWindow		No guardar
+White	AirViewWindow		Blanco
+Yellow	AirViewWindow		Amarillo
+Save	AirViewWindow		Guardar
+Full screen	AirViewWindow		Pantalla completa
+Zoom in	AirViewWindow		Acercar
+Rating	AirViewWindow		Calificar
+Green	AirViewWindow		Verde
+Page setup…	AirViewWindow		Configuración de la pagina…
+Medium	AirViewWindow		Mediana
+Open with	AirViewWindow		Abrir con
+Slide show	AirViewWindow		Exponer diapositivas
+Select all	AirViewWindow		Seleccionar todo
+Undo	AirViewWindow		Deshacer
+Rectangle	AirViewWindow		Rectángulo
+Resize to (in 1/72 inches):	PrintOptionsWindow		Redimensionar a (en 1/72 de pulgada):
+Rotate right	AirViewWindow		Rotar en sentido horario
+Leave full screen	AirViewWindow		Salir de pantalla completa
+OK	AirViewWindow		Aceptar
+Last page	AirViewWindow		Última página
+Text	AirViewWindow		Texto
+Job setup	PrintOptionsWindow		Configuración de tareas
+Previous page	AirViewWindow		Página anterior
+Size	Inspector		Tamaño
+First page	AirViewWindow		Primera página
+Flip left to right	AirViewWindow		Invertir de izquierda a derecha
+Blue	AirViewWindow		Azul
+Edit	AirViewWindow		Editar
+Copy	AirViewWindow		Copiar
+Image	AirViewWindow		Imagen
+Use as background…	AirViewWindow		Usar como fondo de pantalla…
+Small	AirViewWindow		Pequeño
+Red	AirViewWindow		Rojo
+Actual size	AirViewWindow		Tamaño original
+Zoom factor in %:	PrintOptionsWindow		Factor de zoom en %:
+Flip top to bottom	AirViewWindow		Invertir de arriba a abajo
+Move to Trash	AirViewWindow		Mover a la papelera
+Quit	AirViewWindow		Salir
+Ellipse	AirViewWindow		Elipse
+Fit image to page	PrintOptionsWindow		Ajustar imagen a la página
+View	AirViewWindow		Ver
+File	AirViewWindow		Archivo
+Information	AirViewWindow		Información
+Cancel	AirViewWindow		Cancelar
+Apply	Inspector		Aplicar
+Print…	AirViewWindow		Imprimir…
+Open…	AirViewWindow		Abrir…
+Height: 	PrintOptionsWindow		Alto: 
+Modified:	Inspector		Modificado:
+None	Inspector		Ninguno
+Width:	PrintOptionsWindow		Ancho:
+Color	AirViewWindow		Color
+Orange	AirViewWindow		Naranja
+Cancel	ResizeWindow		Cancelar
+Rotate left	AirViewWindow		Rotar en sentido antihorario
+Next page	AirViewWindow		Página siguiente
+Kind:	Inspector		Tipo:
+Width:	ResizeWindow		Ancho:
+Information	Inspector		Información
+Close	AirViewWindow		Cerrar
+Purple	AirViewWindow		Púrpura
+DPI:	PrintOptionsWindow		Puntos por pulgada (DPI):
+Pink	AirViewWindow		Rosa
+Gray	AirViewWindow		Gris
+Black	AirViewWindow		Negro
+None	AirViewWindow		Ninguno
+Clear selection	AirViewWindow		Limpiar selección
+Cancel	Inspector		Cancelar
+Print options	PrintOptionsWindow		Opciones de impresión

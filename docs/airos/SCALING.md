@@ -191,8 +191,8 @@ airos-ci builds it with the AMD GPU user land and puts it into
 **What the programs on the laptop and the X399 look like at 150 and 175
 percent** (October 2026, device pixel captures): native Interface Kit
 programs, preferences and Deskbar replicants are drawn at the device
-density (Terminal, Tracker, HaikuDepot, Mail, Pe, Vision, Debugger, ShowImage,
-Icon-O-Matic, Screen, Media, Network, Keymap, Bluetooth, Wi-Fi and the other
+density (Terminal, Tracker, HaikuDepot, Mail, Pe, Vision, Debugger, airView
+(then ShowImage), Icon-O-Matic, Screen, Media, Network, Keymap, Bluetooth, Wi-Fi and the other
 preferences); Qt programs (Telegram, Qt6Configurator) through the Qt
 plugin; WebPositive and Summit render their pages at device density; video
 (airTime, CodyCam) is filtered; GL views (GLTeapot, GLInfo) are filtered;

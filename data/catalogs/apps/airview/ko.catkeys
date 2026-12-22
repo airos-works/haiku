@@ -1,0 +1,77 @@
+1	korean	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		도구모음 보이기
+Get info	AirViewWindow		정보 보기
+Large	AirViewWindow		큰 크기
+Name:	Inspector		이름:
+Zoom out	AirViewWindow		축소
+Size:	Inspector		크기:
+Redo	AirViewWindow		다시하기
+Don't save	AirViewWindow		저장 안함
+White	AirViewWindow		흰색
+Yellow	AirViewWindow		노랑색
+Save	AirViewWindow		저장
+Full screen	AirViewWindow		전체 화면
+Zoom in	AirViewWindow		확대
+Rating	AirViewWindow		평가
+Green	AirViewWindow		녹색
+Page setup…	AirViewWindow		페이지 설정...
+Medium	AirViewWindow		중간 크기
+Open with	AirViewWindow		다음으로 열기
+Slide show	AirViewWindow		슬라이드 쇼
+Select all	AirViewWindow		모두 선택
+Undo	AirViewWindow		되돌리기
+Rectangle	AirViewWindow		사각형
+Resize to (in 1/72 inches):	PrintOptionsWindow		크기 변경(1/72 인치 단위):
+Rotate right	AirViewWindow		시계방향으로 회전
+Leave full screen	AirViewWindow		전체 화면 나가기
+OK	AirViewWindow		확인
+Last page	AirViewWindow		마지막 페이지
+Text	AirViewWindow		텍스트
+Job setup	PrintOptionsWindow		작업 설정
+Previous page	AirViewWindow		이전 페이지
+Size	Inspector		크기
+First page	AirViewWindow		첫 페이지
+Flip left to right	AirViewWindow		좌우 뒤집기
+Blue	AirViewWindow		파랑색
+Edit	AirViewWindow		편집
+Copy	AirViewWindow		복사
+Image	AirViewWindow		이미지
+Use as background…	AirViewWindow		배경으로 사용…
+Small	AirViewWindow		작은 크기
+Red	AirViewWindow		빨강색
+Actual size	AirViewWindow		원래 크기
+Zoom factor in %:	PrintOptionsWindow		%로 확대/축소:
+Flip top to bottom	AirViewWindow		상하 뒤집기
+Move to Trash	AirViewWindow		쓰레기통에 버리기
+Quit	AirViewWindow		종료
+Ellipse	AirViewWindow		타원
+Fit image to page	PrintOptionsWindow		페이지에 이미지 맞추기
+View	AirViewWindow		보기
+File	AirViewWindow		파일
+Information	AirViewWindow		정보
+Cancel	AirViewWindow		취소
+Apply	Inspector		적용
+Print…	AirViewWindow		인쇄...
+Open…	AirViewWindow		열기...
+Height: 	PrintOptionsWindow		높이: 
+Modified:	Inspector		수정일:
+None	Inspector		없음
+Width:	PrintOptionsWindow		너비:
+Color	AirViewWindow		색상
+Orange	AirViewWindow		오렌지색
+Cancel	ResizeWindow		취소
+Rotate left	AirViewWindow		반시계방향으로 회전
+Next page	AirViewWindow		다음 페이지
+Kind:	Inspector		종류:
+Width:	ResizeWindow		너비:
+Information	Inspector		정보
+Close	AirViewWindow		닫기
+Purple	AirViewWindow		보라색
+DPI:	PrintOptionsWindow		해상도:
+Pink	AirViewWindow		분홍색
+Gray	AirViewWindow		회색
+Black	AirViewWindow		검정
+None	AirViewWindow		없음
+Clear selection	AirViewWindow		선택 해제
+Cancel	Inspector		취소
+Print options	PrintOptionsWindow		인쇄 옵션

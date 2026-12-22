@@ -1,0 +1,77 @@
+1	czech	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Zobrazit panel nástrojů
+Get info	AirViewWindow		Informace
+Large	AirViewWindow		Velké
+Name:	Inspector		Název:
+Zoom out	AirViewWindow		Oddálit
+Size:	Inspector		Velikost:
+Redo	AirViewWindow		Znovu
+Don't save	AirViewWindow		Neukládat
+White	AirViewWindow		Bílá
+Yellow	AirViewWindow		Žlutá
+Save	AirViewWindow		Uložit
+Full screen	AirViewWindow		Celá obrazovka
+Zoom in	AirViewWindow		Přiblížit
+Rating	AirViewWindow		Hodnocení
+Green	AirViewWindow		Zelená
+Page setup…	AirViewWindow		Nastavení stránky…
+Medium	AirViewWindow		Střední
+Open with	AirViewWindow		Otevřít pomocí
+Slide show	AirViewWindow		Slideshow
+Select all	AirViewWindow		Vybrat vše
+Undo	AirViewWindow		Zpět
+Rectangle	AirViewWindow		Obdélník
+Resize to (in 1/72 inches):	PrintOptionsWindow		Změnit velikost na (v 1/72 palce):
+Rotate right	AirViewWindow		Otočit po směru hodinových ručiček
+Leave full screen	AirViewWindow		Opustit celou obrazovku
+OK	AirViewWindow		OK
+Last page	AirViewWindow		Poslední stránka
+Text	AirViewWindow		Text
+Job setup	PrintOptionsWindow		Nastavení úlohy
+Previous page	AirViewWindow		Předchozí stránka
+Size	Inspector		Velikost
+First page	AirViewWindow		První stránka
+Flip left to right	AirViewWindow		Převrátit zleva doprava
+Blue	AirViewWindow		Modrá
+Edit	AirViewWindow		Editovat
+Copy	AirViewWindow		Kopírovat
+Image	AirViewWindow		Obrázek
+Use as background…	AirViewWindow		Použít jako pozadí…
+Small	AirViewWindow		Malé
+Red	AirViewWindow		Červená
+Actual size	AirViewWindow		Původní velikost
+Zoom factor in %:	PrintOptionsWindow		Přiblížení v %:
+Flip top to bottom	AirViewWindow		Převrátit shora dolů
+Move to Trash	AirViewWindow		Přesunout do koše
+Quit	AirViewWindow		Ukončit
+Ellipse	AirViewWindow		Elipsa
+Fit image to page	PrintOptionsWindow		Přizpůsobit velikost obrázku stránce
+View	AirViewWindow		Zobrazit
+File	AirViewWindow		Soubor
+Information	AirViewWindow		Informace
+Cancel	AirViewWindow		Zrušit
+Apply	Inspector		Použít
+Print…	AirViewWindow		Tisk…
+Open…	AirViewWindow		Otevřít…
+Height: 	PrintOptionsWindow		Výška: 
+Modified:	Inspector		Upraveno:
+None	Inspector		Žádný
+Width:	PrintOptionsWindow		Šířka:
+Color	AirViewWindow		Barva
+Orange	AirViewWindow		Oranžová
+Cancel	ResizeWindow		Zrušit
+Rotate left	AirViewWindow		Otočit proti směru hodinových ručiček
+Next page	AirViewWindow		Další stránka
+Kind:	Inspector		Druh:
+Width:	ResizeWindow		Šířka:
+Information	Inspector		Informace
+Close	AirViewWindow		Zavřít
+Purple	AirViewWindow		Fialová
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Růžová
+Gray	AirViewWindow		Šedá
+Black	AirViewWindow		Černá
+None	AirViewWindow		Žádný
+Clear selection	AirViewWindow		Zrušit výběr
+Cancel	Inspector		Zrušit
+Print options	PrintOptionsWindow		Volby tisku

@@ -53,7 +53,7 @@ HaikuSubInclude resedit ;
 HaikuSubInclude screenreader ;
 HaikuSubInclude screenshot ;
 HaikuSubInclude serialconnect ;
-HaikuSubInclude showimage ;
+HaikuSubInclude airview ;
 HaikuSubInclude softwareupdater ;
 HaikuSubInclude systemupdater ;
 HaikuSubInclude soundrecorder ;

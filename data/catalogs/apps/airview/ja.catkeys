@@ -1,0 +1,77 @@
+1	japanese	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		ツールバーの表示
+Get info	AirViewWindow		詳細情報
+Large	AirViewWindow		大
+Name:	Inspector		名前:
+Zoom out	AirViewWindow		縮小
+Size:	Inspector		サイズ:
+Redo	AirViewWindow		やり直し
+Don't save	AirViewWindow		保存しない
+White	AirViewWindow		白
+Yellow	AirViewWindow		黄
+Save	AirViewWindow		保存
+Full screen	AirViewWindow		全画面表示
+Zoom in	AirViewWindow		拡大
+Rating	AirViewWindow		評価
+Green	AirViewWindow		緑
+Page setup…	AirViewWindow		ページ設定...
+Medium	AirViewWindow		中
+Open with	AirViewWindow		アプリケーションで開く
+Slide show	AirViewWindow		スライドショー
+Select all	AirViewWindow		すべて選択
+Undo	AirViewWindow		元に戻す
+Rectangle	AirViewWindow		四角
+Resize to (in 1/72 inches):	PrintOptionsWindow		リサイズ (1/72 インチ):
+Rotate right	AirViewWindow		右 90度回転
+Leave full screen	AirViewWindow		全画面表示から戻る
+OK	AirViewWindow		OK
+Last page	AirViewWindow		最後のページ
+Text	AirViewWindow		テキスト
+Job setup	PrintOptionsWindow		ジョブ設定
+Previous page	AirViewWindow		前のページ
+Size	Inspector		サイズ
+First page	AirViewWindow		最初のページ
+Flip left to right	AirViewWindow		左右反転
+Blue	AirViewWindow		青
+Edit	AirViewWindow		編集
+Copy	AirViewWindow		コピー
+Image	AirViewWindow		画像
+Use as background…	AirViewWindow		背景にする...
+Small	AirViewWindow		小
+Red	AirViewWindow		赤
+Actual size	AirViewWindow		元のサイズ
+Zoom factor in %:	PrintOptionsWindow		倍率 (%):
+Flip top to bottom	AirViewWindow		上下反転
+Move to Trash	AirViewWindow		ごみ箱に移動する
+Quit	AirViewWindow		終了
+Ellipse	AirViewWindow		楕円
+Fit image to page	PrintOptionsWindow		画像を用紙サイズに合わせる
+View	AirViewWindow		表示
+File	AirViewWindow		ファイル
+Information	AirViewWindow		情報
+Cancel	AirViewWindow		中止
+Apply	Inspector		適用
+Print…	AirViewWindow		印刷...
+Open…	AirViewWindow		開く...
+Height: 	PrintOptionsWindow		高さ:
+Modified:	Inspector		更新日時:
+None	Inspector		無し
+Width:	PrintOptionsWindow		幅:
+Color	AirViewWindow		色
+Orange	AirViewWindow		オレンジ
+Cancel	ResizeWindow		中止
+Rotate left	AirViewWindow		左 90度回転
+Next page	AirViewWindow		次のページ
+Kind:	Inspector		種類:
+Width:	ResizeWindow		幅:
+Information	Inspector		情報
+Close	AirViewWindow		閉じる
+Purple	AirViewWindow		紫
+DPI:	PrintOptionsWindow		解像度 (DPI):
+Pink	AirViewWindow		ピンク
+Gray	AirViewWindow		灰
+Black	AirViewWindow		黒
+None	AirViewWindow		無し
+Clear selection	AirViewWindow		選択解除
+Cancel	Inspector		中止
+Print options	PrintOptionsWindow		印刷オプション

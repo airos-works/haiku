@@ -1,0 +1,77 @@
+1	catalan; valencian	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Mostra la barra d'eines
+Get info	AirViewWindow		Obtén informació
+Large	AirViewWindow		Grossa
+Name:	Inspector		Nom:
+Zoom out	AirViewWindow		Redueix
+Size:	Inspector		Mida:
+Redo	AirViewWindow		Refés
+Don't save	AirViewWindow		No ho desis
+White	AirViewWindow		Blanc
+Yellow	AirViewWindow		Groc
+Save	AirViewWindow		Desa
+Full screen	AirViewWindow		Pantalla completa
+Zoom in	AirViewWindow		Amplia
+Rating	AirViewWindow		Puntuació
+Green	AirViewWindow		Verd
+Page setup…	AirViewWindow		Configuració de la pàgina...
+Medium	AirViewWindow		Mitjà
+Open with	AirViewWindow		Obre amb
+Slide show	AirViewWindow		Presentació
+Select all	AirViewWindow		Selecciona-ho tot
+Undo	AirViewWindow		Desfés
+Rectangle	AirViewWindow		Rectangle
+Resize to (in 1/72 inches):	PrintOptionsWindow		Canvia'n la mida a (en 1/72 polzades):
+Rotate right	AirViewWindow		Gira en el sentit del rellotge
+Leave full screen	AirViewWindow		Surt de la pantalla completa
+OK	AirViewWindow		D'acord
+Last page	AirViewWindow		Darrera pàgina
+Text	AirViewWindow		Text
+Job setup	PrintOptionsWindow		Configuració de la tasca
+Previous page	AirViewWindow		Pàgina anterior
+Size	Inspector		Mida
+First page	AirViewWindow		Primera pàgina
+Flip left to right	AirViewWindow		Volteja d’esquerra a dreta
+Blue	AirViewWindow		Blau
+Edit	AirViewWindow		Edita
+Copy	AirViewWindow		Copia
+Image	AirViewWindow		Imatge
+Use as background…	AirViewWindow		Usa com a fons...
+Small	AirViewWindow		Petita
+Red	AirViewWindow		Vermell
+Actual size	AirViewWindow		Mida original
+Zoom factor in %:	PrintOptionsWindow		Factor d'ampliació en %:
+Flip top to bottom	AirViewWindow		Capgira de dalt a baix
+Move to Trash	AirViewWindow		Mou a la paperera
+Quit	AirViewWindow		Surt
+Ellipse	AirViewWindow		El·lipse
+Fit image to page	PrintOptionsWindow		Ajusta la imatge a la pàgina
+View	AirViewWindow		Visualització
+File	AirViewWindow		Fitxer
+Information	AirViewWindow		Informació
+Cancel	AirViewWindow		Cancel·la
+Apply	Inspector		Aplica-ho
+Print…	AirViewWindow		Imprimeix...
+Open…	AirViewWindow		Obre...
+Height: 	PrintOptionsWindow		Alçada: 
+Modified:	Inspector		Modificat:
+None	Inspector		Cap
+Width:	PrintOptionsWindow		Amplada:
+Color	AirViewWindow		Color
+Orange	AirViewWindow		Taronja
+Cancel	ResizeWindow		Cancel·la
+Rotate left	AirViewWindow		Gira en sentit antihorari
+Next page	AirViewWindow		Pàgina següent
+Kind:	Inspector		Tipus:
+Width:	ResizeWindow		Amplada:
+Information	Inspector		Informació
+Close	AirViewWindow		Tanca
+Purple	AirViewWindow		Porpre
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Rosa
+Gray	AirViewWindow		Gris
+Black	AirViewWindow		Negre
+None	AirViewWindow		Cap
+Clear selection	AirViewWindow		Neteja la selecció
+Cancel	Inspector		Cancel·la
+Print options	PrintOptionsWindow		Opcions d'impressió

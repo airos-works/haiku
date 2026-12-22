@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" data-kind="app">
+	<!-- airView: a framed picture that stands on a table, and the loupe it is
+	     looked at with. -->
+	<defs>
+		<linearGradient id="shadow" gradientUnits="userSpaceOnUse" x1="46" y1="52" x2="62" y2="58">
+			<stop offset="0" stop-color="#000" stop-opacity=".45"/>
+			<stop offset="1" stop-color="#000" stop-opacity="0"/>
+		</linearGradient>
+		<linearGradient id="frame" gradientUnits="userSpaceOnUse" x1="6" y1="8" x2="50" y2="54">
+			<stop offset="0" stop-color="#fbfaf5"/>
+			<stop offset="1" stop-color="#c9ccc4"/>
+		</linearGradient>
+		<linearGradient id="side" gradientUnits="userSpaceOnUse" x1="50" y1="16" x2="56" y2="56">
+			<stop offset="0" stop-color="#a5aaa3"/>
+			<stop offset="1" stop-color="#6e756f"/>
+		</linearGradient>
+		<linearGradient id="sky" gradientUnits="userSpaceOnUse" x1="14" y1="14" x2="26" y2="44">
+			<stop offset="0" stop-color="#3f97d3"/>
+			<stop offset="1" stop-color="#b9e1ef"/>
+		</linearGradient>
+		<linearGradient id="hill" gradientUnits="userSpaceOnUse" x1="20" y1="30" x2="36" y2="50">
+			<stop offset="0" stop-color="#7dbb5c"/>
+			<stop offset="1" stop-color="#2f7a48"/>
+		</linearGradient>
+		<linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="30" y1="28" x2="54" y2="52">
+			<stop offset="0" stop-color="#ffc56e"/>
+			<stop offset="1" stop-color="#d9822b"/>
+		</linearGradient>
+	</defs>
+	<path fill="url(#shadow)" d="M40 61 L54 52 L63 57 L52 63 Z"/>
+
+	<g fill="#16211f" stroke="#16211f" stroke-linejoin="round">
+		<path stroke-width="4" data-sizes="22-" d="M5 9 L11 5 L55 12 L55 50 L49 55 L5 47 Z"/>
+		<path stroke-width="6" data-sizes="0-21" d="M5 9 L11 5 L55 12 L55 50 L49 55 L5 47 Z"/>
+	</g>
+	<path fill="#ffffff" d="M5 9 L11 5 L55 12 L49 16.5 Z"/>
+	<path fill="url(#side)" d="M49 16.5 L55 12 L55 50 L49 55 Z"/>
+	<path fill="url(#frame)" d="M5 9 L49 16.5 L49 55 L5 47 Z"/>
+
+	<g data-sizes="24-">
+		<path fill="url(#sky)" d="M10 14.8 L44 20.6 L44 49 L10 42.8 Z"/>
+		<path fill="#ffe08a" d="M17 24.5 C17 21.9 18.8 20.3 21 20.7 C23.2 21.1 25 23.3 25 25.9 C25 28.5 23.2 30.1 21 29.7 C18.8 29.3 17 27.1 17 24.5 Z"/>
+		<path fill="url(#hill)" d="M10 38 C15 33 20 33.5 25 38 C30 31 37 29 44 33 L44 49 L10 42.8 Z"/>
+	</g>
+	<g data-sizes="0-23">
+		<path fill="#5fb0e0" d="M11 16 L43 21.4 L43 48 L11 42 Z"/>
+		<path fill="#3f8f4c" d="M11 34 L22 30 L30 38 L43 34 L43 48 L11 42 Z"/>
+	</g>
+
+	<!-- the loupe -->
+	<g data-sizes="24-">
+		<path fill="none" stroke="#16211f" stroke-width="10" stroke-linecap="round" d="M49 49 L57 57"/>
+		<path fill="none" stroke="#16211f" stroke-width="8" d="M29 40 C29 33.4 34.4 28 41 28 C47.6 28 53 33.4 53 40 C53 46.6 47.6 52 41 52 C34.4 52 29 46.6 29 40 Z"/>
+		<path fill="none" stroke="#e8973c" stroke-width="6" stroke-linecap="round" d="M50 50 L57 57"/>
+		<path fill="#cfeaf2" d="M29 40 C29 33.4 34.4 28 41 28 C47.6 28 53 33.4 53 40 C53 46.6 47.6 52 41 52 C34.4 52 29 46.6 29 40 Z"/>
+		<path fill="#4c9f52" d="M29.5 43 C34 35.5 45 34 52.6 42.5 C51.4 47.9 46.7 52 41 52 C35.3 52 30.6 48.2 29.5 43 Z"/>
+		<path fill="none" stroke="url(#rim)" stroke-width="4" d="M29 40 C29 33.4 34.4 28 41 28 C47.6 28 53 33.4 53 40 C53 46.6 47.6 52 41 52 C34.4 52 29 46.6 29 40 Z"/>
+		<path fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" d="M34 37 C35 34.5 37 33 39.5 32.6"/>
+	</g>
+	<g data-sizes="0-23">
+		<path fill="none" stroke="#16211f" stroke-width="13" stroke-linecap="round" d="M50 50 L56 56"/>
+		<path fill="none" stroke="#ffab45" stroke-width="6" stroke-linecap="round" d="M52 52 L56 56"/>
+		<path fill="#16211f" d="M25 40 C25 31.2 32.2 24 41 24 C49.8 24 57 31.2 57 40 C57 48.8 49.8 56 41 56 C32.2 56 25 48.8 25 40 Z"/>
+		<path fill="#ffab45" d="M29 40 C29 33.4 34.4 28 41 28 C47.6 28 53 33.4 53 40 C53 46.6 47.6 52 41 52 C34.4 52 29 46.6 29 40 Z"/>
+		<path fill="#e4f6fb" d="M34 40 C34 36.1 37.1 33 41 33 C44.9 33 48 36.1 48 40 C48 43.9 44.9 47 41 47 C37.1 47 34 43.9 34 40 Z"/>
+	</g>
+</svg>

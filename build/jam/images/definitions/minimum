@@ -139,6 +139,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 
 SYSTEM_APPS = [ FFilterByBuildFeatures
 	AboutSystem
+	airView
 	BootManager@x86,x86_64
 	CharacterMap
 	Debugger@libedit
@@ -154,7 +155,6 @@ SYSTEM_APPS = [ FFilterByBuildFeatures
 	WiFiStatus
 	ProcessController
 	ScreenReader
-	ShowImage
 	StyledEdit
 	Terminal
 	TextSearch

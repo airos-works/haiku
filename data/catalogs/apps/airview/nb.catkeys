@@ -1,0 +1,77 @@
+1	bokmål, norwegian; norwegian bokmål	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Vis verktøylinje
+Get info	AirViewWindow		Få informasjon
+Large	AirViewWindow		Stor
+Name:	Inspector		Navn:
+Zoom out	AirViewWindow		Zoom ut
+Size:	Inspector		Størrelse:
+Redo	AirViewWindow		Gjenta
+Don't save	AirViewWindow		Ikke lagre
+White	AirViewWindow		Hvit
+Yellow	AirViewWindow		Gul
+Save	AirViewWindow		Lagre
+Full screen	AirViewWindow		Fullskjerm
+Zoom in	AirViewWindow		Zoom inn
+Rating	AirViewWindow		Vurdering
+Green	AirViewWindow		Grønn
+Page setup…	AirViewWindow		Sideoppsett…
+Medium	AirViewWindow		Middels
+Open with	AirViewWindow		Åpne med
+Slide show	AirViewWindow		Lysbildevisning
+Select all	AirViewWindow		Merk alle
+Undo	AirViewWindow		Angre
+Rectangle	AirViewWindow		Rektangel
+Resize to (in 1/72 inches):	PrintOptionsWindow		Endre størrelse til (i 1/72 tommer):
+Rotate right	AirViewWindow		Roter med klokken
+Leave full screen	AirViewWindow		Forlat fullskjerm
+OK	AirViewWindow		OK
+Last page	AirViewWindow		Siste side
+Text	AirViewWindow		Tekst
+Job setup	PrintOptionsWindow		Jobboppsett
+Previous page	AirViewWindow		Forrige side
+Size	Inspector		Størrelse
+First page	AirViewWindow		Første side
+Flip left to right	AirViewWindow		Vend fra venstre til høyre
+Blue	AirViewWindow		Blå
+Edit	AirViewWindow		Rediger
+Copy	AirViewWindow		Kopier
+Image	AirViewWindow		Bilde
+Use as background…	AirViewWindow		Bruk som bakgrunn…
+Small	AirViewWindow		Liten
+Red	AirViewWindow		Rød
+Actual size	AirViewWindow		Originalstørrelse
+Zoom factor in %:	PrintOptionsWindow		zoomfaktor i %:
+Flip top to bottom	AirViewWindow		Vend opp/ned
+Move to Trash	AirViewWindow		Flytt til Søppelkurven
+Quit	AirViewWindow		Avslutt
+Ellipse	AirViewWindow		Ellipse
+Fit image to page	PrintOptionsWindow		Tilpass bilde til siden
+View	AirViewWindow		Vis
+File	AirViewWindow		Fil
+Information	AirViewWindow		Informasjon
+Cancel	AirViewWindow		Avbryt
+Apply	Inspector		Bruk
+Print…	AirViewWindow		Skriv ut…
+Open…	AirViewWindow		Åpne…
+Height: 	PrintOptionsWindow		Høyde: 
+Modified:	Inspector		Endret:
+None	Inspector		Ingen
+Width:	PrintOptionsWindow		Bredde:
+Color	AirViewWindow		Farge
+Orange	AirViewWindow		Oransje
+Cancel	ResizeWindow		Avbryt
+Rotate left	AirViewWindow		Roter mot klokken
+Next page	AirViewWindow		Neste side
+Kind:	Inspector		Type:
+Width:	ResizeWindow		Bredde:
+Information	Inspector		Informasjon
+Close	AirViewWindow		Lukk
+Purple	AirViewWindow		Lilla
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Rosa
+Gray	AirViewWindow		Grå
+Black	AirViewWindow		Svart
+None	AirViewWindow		Ingen
+Clear selection	AirViewWindow		Fjern utvalg
+Cancel	Inspector		Avbryt
+Print options	PrintOptionsWindow		Utskriftsalternativer

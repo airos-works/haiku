@@ -1,0 +1,75 @@
+1	slovak	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Zobraziť panel nástrojov
+Large	AirViewWindow		Veľké
+Name:	Inspector		Názov:
+Zoom out	AirViewWindow		Oddialiť
+Size:	Inspector		Veľkosť:
+Redo	AirViewWindow		Opakovať
+Don't save	AirViewWindow		Neukladať
+White	AirViewWindow		Biela
+Yellow	AirViewWindow		Žltá
+Save	AirViewWindow		Uložiť
+Full screen	AirViewWindow		Celoobrazovkový režim
+Zoom in	AirViewWindow		Priblížiť
+Rating	AirViewWindow		Hodnotenie
+Green	AirViewWindow		Zelená
+Page setup…	AirViewWindow		Nastavenie stránky…
+Medium	AirViewWindow		Stredné
+Open with	AirViewWindow		Otvoriť pomocou
+Slide show	AirViewWindow		Prezentácia
+Select all	AirViewWindow		Vybrať všetky
+Undo	AirViewWindow		Vrátiť
+Resize to (in 1/72 inches):	PrintOptionsWindow		Zmeniť veľkosť na (v 1/72 palca):
+Rotate right	AirViewWindow		Otočiť v smere hodinových ručičiek
+Leave full screen	AirViewWindow		Opustiť celoobrazovkový režim
+OK	AirViewWindow		OK
+Last page	AirViewWindow		Posledná stránka
+Text	AirViewWindow		Text
+Job setup	PrintOptionsWindow		Nastavenie úlohy
+Previous page	AirViewWindow		Predošlá stránka
+Size	Inspector		Veľkosť
+First page	AirViewWindow		Prvá strana
+Flip left to right	AirViewWindow		Obrátiť zľava doprava
+Blue	AirViewWindow		Modrá
+Edit	AirViewWindow		Upraviť
+Copy	AirViewWindow		Kopírovať
+Image	AirViewWindow		Obrázok
+Use as background…	AirViewWindow		Použiť ako pozadie…
+Small	AirViewWindow		Malé
+Red	AirViewWindow		Červená
+Actual size	AirViewWindow		Pôvodná veľkosť
+Zoom factor in %:	PrintOptionsWindow		Priblíženie v %:
+Flip top to bottom	AirViewWindow		Obrátiť zhora dolu
+Move to Trash	AirViewWindow		Presunúť do Koša
+Quit	AirViewWindow		Ukončiť
+Ellipse	AirViewWindow		Elipsa
+Fit image to page	PrintOptionsWindow		Prispôsobiť obrázok stránke
+View	AirViewWindow		Zobraziť
+File	AirViewWindow		Súbor
+Information	AirViewWindow		Informácie
+Cancel	AirViewWindow		Zrušiť
+Apply	Inspector		Použiť
+Print…	AirViewWindow		Tlačiť…
+Open…	AirViewWindow		Otvoriť…
+Height: 	PrintOptionsWindow		Výška: 
+Modified:	Inspector		Zmenené:
+None	Inspector		Žiadne
+Width:	PrintOptionsWindow		Šírka:
+Color	AirViewWindow		Farba
+Orange	AirViewWindow		Oranžová
+Cancel	ResizeWindow		Zrušiť
+Rotate left	AirViewWindow		Otočiť proti smeru hodinových ručičiek
+Next page	AirViewWindow		Ďalšia stránka
+Kind:	Inspector		Druh:
+Width:	ResizeWindow		Šírka:
+Information	Inspector		Informácie
+Close	AirViewWindow		Zatvoriť
+Purple	AirViewWindow		Fialová
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Ružová
+Gray	AirViewWindow		Šedá
+Black	AirViewWindow		Čierna
+None	AirViewWindow		Žiadne
+Clear selection	AirViewWindow		Vyčistiť výber
+Cancel	Inspector		Zrušiť
+Print options	PrintOptionsWindow		Možnosti tlačenia

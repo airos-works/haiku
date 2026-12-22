@@ -1,0 +1,76 @@
+1	thai	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		แสดงแถบเครื่องมือ
+Large	AirViewWindow		ขนาดใหญ่
+Name:	Inspector		ชื่อ:
+Zoom out	AirViewWindow		ซุมออก
+Size:	Inspector		ขนาด:
+Redo	AirViewWindow		ทำซ้ำ
+Don't save	AirViewWindow		ไม่บันทึก
+White	AirViewWindow		ขาว
+Yellow	AirViewWindow		เหลือง
+Save	AirViewWindow		บันทึก
+Full screen	AirViewWindow		เต็มจอ
+Zoom in	AirViewWindow		ซูมเข้า
+Rating	AirViewWindow		อัตรา
+Green	AirViewWindow		เขียว
+Page setup…	AirViewWindow		ตั้งค่าหน้า
+Medium	AirViewWindow		สื่อ
+Open with	AirViewWindow		เปิดด้วย
+Slide show	AirViewWindow		แสดงสไลด์
+Select all	AirViewWindow		เลือกทั้งหมด
+Undo	AirViewWindow		ยกเลิก
+Rectangle	AirViewWindow		สี่เหลี่ยมผืนผ้า
+Resize to (in 1/72 inches):	PrintOptionsWindow		ลดขนาดลง (ใน 1/72 นิ้ว):
+Rotate right	AirViewWindow		หมุนตามเข็มนาฬิกา
+Leave full screen	AirViewWindow		ออกจากเต็มหน้าจอ
+OK	AirViewWindow		ตกลง
+Last page	AirViewWindow		หน้าสุดท้าย
+Text	AirViewWindow		ข้อความ
+Job setup	PrintOptionsWindow		ตั้งค่างาน
+Previous page	AirViewWindow		หน้าก่อนหน้า
+Size	Inspector		ขนาด
+First page	AirViewWindow		หน้าแรก
+Flip left to right	AirViewWindow		พลิกจากซ้ายไปขวา
+Blue	AirViewWindow		ฟ้า
+Edit	AirViewWindow		แก้ไข
+Copy	AirViewWindow		สำเนา
+Image	AirViewWindow		ภาพ
+Use as background…	AirViewWindow		ใช้เป็นพื้นหลัง
+Small	AirViewWindow		เล็ก
+Red	AirViewWindow		แดง
+Actual size	AirViewWindow		ขนาดเดิม
+Zoom factor in %:	PrintOptionsWindow		อัตราการซูมเป็น%:
+Flip top to bottom	AirViewWindow		พลิกจากบนลงล่าง
+Move to Trash	AirViewWindow		ย้ายไปถังขยะ
+Quit	AirViewWindow		ออก
+Ellipse	AirViewWindow		วงรี
+Fit image to page	PrintOptionsWindow		ปรับภาพให้พอดีกับหน้า
+View	AirViewWindow		ดู
+File	AirViewWindow		ไฟล์
+Information	AirViewWindow		ข้อมูล
+Cancel	AirViewWindow		ยกเลิก
+Apply	Inspector		ใช้
+Print…	AirViewWindow		พิมพ์
+Open…	AirViewWindow		เปิด
+Height: 	PrintOptionsWindow		ความสูง
+Modified:	Inspector		แก้ไข:
+None	Inspector		ไม่มี
+Width:	PrintOptionsWindow		ความกว้าง:
+Color	AirViewWindow		สี
+Orange	AirViewWindow		ส้ม
+Cancel	ResizeWindow		ยกเลิก
+Rotate left	AirViewWindow		หมุนทวนเข็มนาฬิกา
+Next page	AirViewWindow		หน้าถัดไป
+Kind:	Inspector		ชนิด:
+Width:	ResizeWindow		ความกว้าง:
+Information	Inspector		ข้อมูล
+Close	AirViewWindow		ปิด
+Purple	AirViewWindow		ม่วง
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		ชมพู
+Gray	AirViewWindow		เทา
+Black	AirViewWindow		สีดำ
+None	AirViewWindow		ไม่มี
+Clear selection	AirViewWindow		ลบการเลือก
+Cancel	Inspector		ยกเลิก
+Print options	PrintOptionsWindow		ตัวเลือกการพิมพ์

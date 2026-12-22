@@ -1,0 +1,77 @@
+1	romanian	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Arată bara de unelte
+Get info	AirViewWindow		Obține informații
+Large	AirViewWindow		Mare
+Name:	Inspector		Nume:
+Zoom out	AirViewWindow		Micșorează
+Size:	Inspector		Dimensiune:
+Redo	AirViewWindow		Repetă
+Don't save	AirViewWindow		Nu salva
+White	AirViewWindow		Alb
+Yellow	AirViewWindow		Galben
+Save	AirViewWindow		Salvează
+Full screen	AirViewWindow		Ecran complet
+Zoom in	AirViewWindow		Mărește
+Rating	AirViewWindow		Evaluare
+Green	AirViewWindow		Verde
+Page setup…	AirViewWindow		Configurare pagină…
+Medium	AirViewWindow		Mediu
+Open with	AirViewWindow		Deschide cu
+Slide show	AirViewWindow		Prezentare de diapozitive
+Select all	AirViewWindow		Selectează toate
+Undo	AirViewWindow		Refă
+Rectangle	AirViewWindow		Dreptunghi
+Resize to (in 1/72 inches):	PrintOptionsWindow		Redimensionare la (în 1/72 țoli):
+Rotate right	AirViewWindow		Rotește în sens orar
+Leave full screen	AirViewWindow		Părăsește ecranul complet
+OK	AirViewWindow		OK
+Last page	AirViewWindow		Ultima pagină
+Text	AirViewWindow		Text
+Job setup	PrintOptionsWindow		Configurare sarcină
+Previous page	AirViewWindow		Pagina anterioară
+Size	Inspector		Dimensiune
+First page	AirViewWindow		Prima pagină
+Flip left to right	AirViewWindow		Inversează de la stânga la dreapta
+Blue	AirViewWindow		Albastru
+Edit	AirViewWindow		Editare
+Copy	AirViewWindow		Copiază
+Image	AirViewWindow		Imagine
+Use as background…	AirViewWindow		Utilizare ca fundal…
+Small	AirViewWindow		Mic
+Red	AirViewWindow		Roșu
+Actual size	AirViewWindow		Dimensiune originală
+Zoom factor in %:	PrintOptionsWindow		Factor de focalizare în %:
+Flip top to bottom	AirViewWindow		Inversează de sus în jos
+Move to Trash	AirViewWindow		Mută la gunoi
+Quit	AirViewWindow		Ieșire
+Ellipse	AirViewWindow		Elipsă
+Fit image to page	PrintOptionsWindow		Potrivește imaginea la pagină
+View	AirViewWindow		Vizualizare
+File	AirViewWindow		Fișier
+Information	AirViewWindow		Informații
+Cancel	AirViewWindow		Anulează
+Apply	Inspector		Aplică
+Print…	AirViewWindow		Tipărire…
+Open…	AirViewWindow		Deschide…
+Height: 	PrintOptionsWindow		Înălțime: 
+Modified:	Inspector		Modificat:
+None	Inspector		Nespecificat
+Width:	PrintOptionsWindow		Lățime:
+Color	AirViewWindow		Culoare
+Orange	AirViewWindow		Portocaliu
+Cancel	ResizeWindow		Anulează
+Rotate left	AirViewWindow		Rotește în sens anti-orar
+Next page	AirViewWindow		Pagina următoare
+Kind:	Inspector		Fel:
+Width:	ResizeWindow		Lățime:
+Information	Inspector		Informații
+Close	AirViewWindow		Închide
+Purple	AirViewWindow		Violet
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Roz
+Gray	AirViewWindow		Gri
+Black	AirViewWindow		Negru
+None	AirViewWindow		Nespecificat
+Clear selection	AirViewWindow		Eliberează selecția
+Cancel	Inspector		Anulează
+Print options	PrintOptionsWindow		Opțiuni de tipărire

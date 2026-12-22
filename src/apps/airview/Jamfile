@@ -1,0 +1,56 @@
+SubDir HAIKU_TOP src apps airview ;
+
+UsePrivateSystemHeaders ;
+UsePrivateHeaders app interface tracker shared ;
+UsePublicHeaders [ FDirName be_apps Tracker ] ;
+SubDirHdrs $(HAIKU_TOP) src kits tracker ;
+UseHeaders [ FDirName $(HAIKU_TOP) src kits tracker ] : false ;
+
+# The image engine: C++ only, nothing of the Be API (its tests run anywhere).
+SEARCH_SOURCE += [ FDirName $(SUBDIR) engine ] ;
+UseHeaders [ FDirName $(SUBDIR) engine ] : false ;
+
+SubDirC++Flags -O3 ;
+
+Application airView :
+	AirViewApp.cpp
+	AirViewWindow.cpp
+	AppSettings.cpp
+	CanvasView.cpp
+	FontOutliner.cpp
+	ImageExport.cpp
+	ImageFileNavigator.cpp
+	ImageLoader.cpp
+	Inspector.cpp
+	PrintOptionsWindow.cpp
+	ResizeWindow.cpp
+	SupportingAppsMenu.cpp
+
+	# engine
+	Annotation.cpp
+	Distortion.cpp
+	Document.cpp
+	Effect.cpp
+	Filters.cpp
+	Parallel.cpp
+	PathFiller.cpp
+	PhotoInfo.cpp
+	Raster.cpp
+	Render.cpp
+
+	: shared be tracker translation localestub
+		[ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	: airView.rdef Icon.rdef
+;
+
+DoCatalogs airView :
+	x-vnd.Haiku-ShowImage
+	:
+	AirViewApp.cpp
+	AirViewWindow.cpp
+	CanvasView.cpp
+	ImageLoader.cpp
+	Inspector.cpp
+	PrintOptionsWindow.cpp
+	ResizeWindow.cpp
+;

@@ -1,0 +1,77 @@
+1	french	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Afficher la barre d’outils
+Get info	AirViewWindow		Obtenir les informations
+Large	AirViewWindow		Grande
+Name:	Inspector		Nom :
+Zoom out	AirViewWindow		Zoom arrière
+Size:	Inspector		Taille :
+Redo	AirViewWindow		Rétablir
+Don't save	AirViewWindow		Ne pas enregistrer
+White	AirViewWindow		Blanc
+Yellow	AirViewWindow		Jaune
+Save	AirViewWindow		Enregistrer
+Full screen	AirViewWindow		Plein écran
+Zoom in	AirViewWindow		Zoom avant
+Rating	AirViewWindow		Évaluation
+Green	AirViewWindow		Vert
+Page setup…	AirViewWindow		Mise en page…
+Medium	AirViewWindow		Moyenne
+Open with	AirViewWindow		Ouvrir avec
+Slide show	AirViewWindow		Diaporama
+Select all	AirViewWindow		Selectionner tout
+Undo	AirViewWindow		Annuler
+Rectangle	AirViewWindow		Rectangle
+Resize to (in 1/72 inches):	PrintOptionsWindow		Redimensionner (en 1/72 pouces) :
+Rotate right	AirViewWindow		Rotation horaire
+Leave full screen	AirViewWindow		Sortie du plein écran
+OK	AirViewWindow		OK
+Last page	AirViewWindow		Dernière page
+Text	AirViewWindow		Texte
+Job setup	PrintOptionsWindow		Définir la tâche
+Previous page	AirViewWindow		Page précédente
+Size	Inspector		Taille
+First page	AirViewWindow		Première page
+Flip left to right	AirViewWindow		Mirroir vertical
+Blue	AirViewWindow		Bleu
+Edit	AirViewWindow		Editer
+Copy	AirViewWindow		Copier
+Image	AirViewWindow		Image
+Use as background…	AirViewWindow		Utiliser comme fond d’écran…
+Small	AirViewWindow		Petite
+Red	AirViewWindow		Rouge
+Actual size	AirViewWindow		Taille originale
+Zoom factor in %:	PrintOptionsWindow		Facteur de zoom en % :
+Flip top to bottom	AirViewWindow		Mirroir horizontal
+Move to Trash	AirViewWindow		Mettre à la corbeille
+Quit	AirViewWindow		Quitter
+Ellipse	AirViewWindow		Ellipse
+Fit image to page	PrintOptionsWindow		Adapter l’image à la page
+View	AirViewWindow		Vue
+File	AirViewWindow		Fichier
+Information	AirViewWindow		Information
+Cancel	AirViewWindow		Annuler
+Apply	Inspector		Appliquer
+Print…	AirViewWindow		Imprimer…
+Open…	AirViewWindow		Ouvrir…
+Height: 	PrintOptionsWindow		Hauteur : 
+Modified:	Inspector		Modifié :
+None	Inspector		Aucun
+Width:	PrintOptionsWindow		Largeur :
+Color	AirViewWindow		Couleur
+Orange	AirViewWindow		Orange
+Cancel	ResizeWindow		Annuler
+Rotate left	AirViewWindow		Rotation antihoraire
+Next page	AirViewWindow		Page suivante
+Kind:	Inspector		Nature :
+Width:	ResizeWindow		Largeur :
+Information	Inspector		Information
+Close	AirViewWindow		Fermer
+Purple	AirViewWindow		Violet
+DPI:	PrintOptionsWindow		PPP :
+Pink	AirViewWindow		Rose
+Gray	AirViewWindow		Gris
+Black	AirViewWindow		Noir
+None	AirViewWindow		Aucun
+Clear selection	AirViewWindow		Effacer la sélection
+Cancel	Inspector		Annuler
+Print options	PrintOptionsWindow		Options d’impression

@@ -1,0 +1,76 @@
+1	danish	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Vis værktøjslinje
+Large	AirViewWindow		Stor
+Name:	Inspector		Navn:
+Zoom out	AirViewWindow		Zoom ud
+Size:	Inspector		Størrelse:
+Redo	AirViewWindow		Omgør
+Don't save	AirViewWindow		Gem ikke
+White	AirViewWindow		Hvid
+Yellow	AirViewWindow		Gul
+Save	AirViewWindow		Gem
+Full screen	AirViewWindow		Fuldskærm
+Zoom in	AirViewWindow		Zoom ind
+Rating	AirViewWindow		Vurdering
+Green	AirViewWindow		Grøn
+Page setup…	AirViewWindow		Sideopsætning…
+Medium	AirViewWindow		Mellem
+Open with	AirViewWindow		Åbn med
+Slide show	AirViewWindow		Lysbilledviser
+Select all	AirViewWindow		Vælg alt
+Undo	AirViewWindow		Fortryd
+Rectangle	AirViewWindow		Firkant
+Resize to (in 1/72 inches):	PrintOptionsWindow		Sæt størrelse til (i 1/72 tommer):
+Rotate right	AirViewWindow		Rotér med uret
+Leave full screen	AirViewWindow		Forlad fuldskærm
+OK	AirViewWindow		O.k.
+Last page	AirViewWindow		Sidste side
+Text	AirViewWindow		Tekst
+Job setup	PrintOptionsWindow		Jobopsætning
+Previous page	AirViewWindow		Forrige side
+Size	Inspector		Størrelse
+First page	AirViewWindow		Første side
+Flip left to right	AirViewWindow		Spejlvend
+Blue	AirViewWindow		Blå
+Edit	AirViewWindow		Redigér
+Copy	AirViewWindow		Kopiér
+Image	AirViewWindow		Billede
+Use as background…	AirViewWindow		Brug som baggrund…
+Small	AirViewWindow		Lille
+Red	AirViewWindow		Rød
+Actual size	AirViewWindow		Oprindelig størrelse
+Zoom factor in %:	PrintOptionsWindow		Zoom-faktor i %:
+Flip top to bottom	AirViewWindow		Vend billedet på hovedet
+Move to Trash	AirViewWindow		Flyt til papirkurven
+Quit	AirViewWindow		Afslut
+Ellipse	AirViewWindow		Ellipse
+Fit image to page	PrintOptionsWindow		Tilpas billedet til siden
+View	AirViewWindow		Vis
+File	AirViewWindow		Fil
+Information	AirViewWindow		Oplysninger
+Cancel	AirViewWindow		Afbryd
+Apply	Inspector		Anvend
+Print…	AirViewWindow		Udskriv…
+Open…	AirViewWindow		Åbn…
+Height: 	PrintOptionsWindow		Højde: 
+Modified:	Inspector		Ændret:
+None	Inspector		Ingen
+Width:	PrintOptionsWindow		Bredde:
+Color	AirViewWindow		Farve
+Orange	AirViewWindow		Orange
+Cancel	ResizeWindow		Afbryd
+Rotate left	AirViewWindow		Rotér mod uret
+Next page	AirViewWindow		Næste side
+Kind:	Inspector		Slags:
+Width:	ResizeWindow		Bredde:
+Information	Inspector		Oplysninger
+Close	AirViewWindow		Luk
+Purple	AirViewWindow		Lilla
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Lyserød
+Gray	AirViewWindow		Grå
+Black	AirViewWindow		Sort
+None	AirViewWindow		Ingen
+Clear selection	AirViewWindow		Ryd markering
+Cancel	Inspector		Afbryd
+Print options	PrintOptionsWindow		Udskriftsindstillinger

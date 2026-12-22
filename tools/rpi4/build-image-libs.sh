@@ -2,7 +2,7 @@
 # Supply the arm64 bootstrap repository's missing image libraries:
 # libjpeg-turbo, libpng and libwebp. Without them the arm64 build leaves out
 # the JPEG, PNG and WebP translators, so nothing that reads pictures through
-# the Translation Kit (ShowImage, Tracker, Amp's covers, ...) opens a JPEG or
+# the Translation Kit (airView, Tracker, Amp's covers, ...) opens a JPEG or
 # PNG, and the USB webcam add-on has no MJPEG.
 #
 # The packages carry HaikuPorts' names and provides (lib:libjpeg,

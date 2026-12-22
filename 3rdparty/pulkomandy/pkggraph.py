@@ -33,7 +33,7 @@ rendering as a PNG, for example:
 
     cd /system/packages
     pkggraph.py qt* gst_plugins_ba* | dot -Tpng -o /tmp/packages.png
-    ShowImage /tmp/packages.png
+    airView /tmp/packages.png
 """
 
 # Collect the list of packages to be analyzed

@@ -1,0 +1,23 @@
+resource app_signature "application/x-vnd.Haiku-ShowImage";
+	// airView takes the place of ShowImage, and is found where that was
+
+resource app_name_catalog_entry "x-vnd.Haiku-ShowImage:System name:airView";
+
+resource app_version {
+	major  = 1,
+	middle = 0,
+	minor  = 0,
+
+	variety = B_APPV_FINAL,
+	internal = 0,
+
+	short_info = "airView",
+	long_info = "airView ©2026 air/OS"
+};
+
+resource app_flags B_SINGLE_LAUNCH;
+
+resource file_types message {
+	"types" = "image",
+	"types" = "application/x-vnd.haiku-icon"
+};

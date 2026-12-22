@@ -1,0 +1,75 @@
+1	belarusian	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Паказаць панэль інструментаў
+Large	AirViewWindow		Вялікая
+Name:	Inspector		Імя:
+Zoom out	AirViewWindow		Паменшыць
+Size:	Inspector		Памер:
+Redo	AirViewWindow		Перарабіць
+Don't save	AirViewWindow		Не захоўваць
+White	AirViewWindow		Белы
+Yellow	AirViewWindow		Жоўты
+Save	AirViewWindow		Захаваць
+Full screen	AirViewWindow		Поўны экран
+Zoom in	AirViewWindow		Павялічыць
+Rating	AirViewWindow		Рэйтынг
+Green	AirViewWindow		Зялёны
+Page setup…	AirViewWindow		Наладкі старонкі…
+Medium	AirViewWindow		Сярэдняя
+Open with	AirViewWindow		Адкрыць з дапамогай
+Slide show	AirViewWindow		Слайд шоу
+Select all	AirViewWindow		Выбраць усё
+Undo	AirViewWindow		Адмяніць
+Resize to (in 1/72 inches):	PrintOptionsWindow		Змяніць памер (у 1/72 дзюйма):
+Rotate right	AirViewWindow		Павярнуць па гадзіннікавай стрэлцы
+Leave full screen	AirViewWindow		Пакінуць рэжым поўнага экрана
+OK	AirViewWindow		ОК
+Last page	AirViewWindow		Апошняя старонка
+Text	AirViewWindow		Тэкст
+Job setup	PrintOptionsWindow		Наладка заданняў
+Previous page	AirViewWindow		Папярэдняя старонка
+Size	Inspector		Памер
+First page	AirViewWindow		Першая старонка
+Flip left to right	AirViewWindow		Адлюстраваць злева направа
+Blue	AirViewWindow		Блакітны
+Edit	AirViewWindow		Правіць
+Copy	AirViewWindow		Капіяваць
+Image	AirViewWindow		Выява
+Use as background…	AirViewWindow		Ужыць як фон…
+Small	AirViewWindow		Малая
+Red	AirViewWindow		Чырвоны
+Actual size	AirViewWindow		Пачатковы памер
+Zoom factor in %:	PrintOptionsWindow		Мера павелічэння, %:
+Flip top to bottom	AirViewWindow		Адлюстраваць зверху наніз
+Move to Trash	AirViewWindow		Перамясціць у сметніцу
+Quit	AirViewWindow		Выйсці
+Ellipse	AirViewWindow		Эліпс
+Fit image to page	PrintOptionsWindow		Умясціць выяву на старонцы
+View	AirViewWindow		Від
+File	AirViewWindow		Файл
+Information	AirViewWindow		Інфармацыя
+Cancel	AirViewWindow		Адмена
+Apply	Inspector		Прымяніць
+Print…	AirViewWindow		Друкаваць…
+Open…	AirViewWindow		Адкрыць…
+Height: 	PrintOptionsWindow		Вышыня: 
+Modified:	Inspector		Зменены:
+None	Inspector		Няма
+Width:	PrintOptionsWindow		Шырыня:
+Color	AirViewWindow		Колер
+Orange	AirViewWindow		Аранжавы
+Cancel	ResizeWindow		Адмена
+Rotate left	AirViewWindow		Павярнуць супраць гадзіннікавай стрэлкі
+Next page	AirViewWindow		Наступная старонка
+Kind:	Inspector		Род:
+Width:	ResizeWindow		Шырыня:
+Information	Inspector		Інфармацыя
+Close	AirViewWindow		Закрыць
+Purple	AirViewWindow		Пурпуровы
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Ружовы
+Gray	AirViewWindow		Шэры
+Black	AirViewWindow		Чорны
+None	AirViewWindow		Няма
+Clear selection	AirViewWindow		Ачысціць выдзяленне
+Cancel	Inspector		Адмена
+Print options	PrintOptionsWindow		Опцыі друку

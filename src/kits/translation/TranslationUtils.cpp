@@ -846,7 +846,7 @@ BTranslationUtils::GetDefaultSettings(const char *kTranslatorName,
 // ---------------------------------------------------------------
 // AddTranslationItems
 //
-// Envious of that "Save As" menu in ShowImage? Well, you can have your own!
+// Envious of that "Save As" menu in airView? Well, you can have your own!
 // AddTranslationItems will add menu items for all translations from the
 // basic format you specify (B_TRANSLATOR_BITMAP, B_TRANSLATOR_TEXT etc).
 // The translator ID and format constant chosen will be added to the message

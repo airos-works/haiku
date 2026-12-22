@@ -1,0 +1,77 @@
+1	hungarian	x-vnd.Haiku-ShowImage	212784620
+Show tool bar	AirViewWindow		Eszköztár megjelenítése
+Get info	AirViewWindow		Információk
+Large	AirViewWindow		Nagy
+Name:	Inspector		Név:
+Zoom out	AirViewWindow		Kicsinyítés
+Size:	Inspector		Méret:
+Redo	AirViewWindow		Újra
+Don't save	AirViewWindow		Ne mentse
+White	AirViewWindow		Fehér
+Yellow	AirViewWindow		Sárga
+Save	AirViewWindow		Mentés
+Full screen	AirViewWindow		Teljes képernyő
+Zoom in	AirViewWindow		Nagyítás
+Rating	AirViewWindow		Értékelés
+Green	AirViewWindow		Zöld
+Page setup…	AirViewWindow		Oldalbeállítás…
+Medium	AirViewWindow		Közepes
+Open with	AirViewWindow		Megnyitás ezzel
+Slide show	AirViewWindow		Bemutató
+Select all	AirViewWindow		Összes kiválasztása
+Undo	AirViewWindow		Visszavonás
+Rectangle	AirViewWindow		Téglalap
+Resize to (in 1/72 inches):	PrintOptionsWindow		Átméretezés (1/72 colban):
+Rotate right	AirViewWindow		Forgatás az óramutató irányába
+Leave full screen	AirViewWindow		Kilépés a teljes képernyős módból
+OK	AirViewWindow		Rendben
+Last page	AirViewWindow		Utolsó oldal
+Text	AirViewWindow		Szöveg
+Job setup	PrintOptionsWindow		Feladatbeállítás
+Previous page	AirViewWindow		Előző oldal
+Size	Inspector		Méret
+First page	AirViewWindow		Első oldal
+Flip left to right	AirViewWindow		Balról jobbra tükrözés
+Blue	AirViewWindow		Kék
+Edit	AirViewWindow		Szerkesztés
+Copy	AirViewWindow		Másolás
+Image	AirViewWindow		Kép
+Use as background…	AirViewWindow		Beállítás háttérnek…
+Small	AirViewWindow		Kicsi
+Red	AirViewWindow		Vörös
+Actual size	AirViewWindow		Eredeti méret
+Zoom factor in %:	PrintOptionsWindow		Nagyítás mértéke százalékban:
+Flip top to bottom	AirViewWindow		Fentről lefelé tükrözés
+Move to Trash	AirViewWindow		Szemetesbe
+Quit	AirViewWindow		Kilépés
+Ellipse	AirViewWindow		Ellipszis
+Fit image to page	PrintOptionsWindow		Kép oldalhoz illesztése
+View	AirViewWindow		Nézet
+File	AirViewWindow		Fájl
+Information	AirViewWindow		Információ
+Cancel	AirViewWindow		Mégse
+Apply	Inspector		Alkalmaz
+Print…	AirViewWindow		Nyomtatás…
+Open…	AirViewWindow		Megnyitás…
+Height: 	PrintOptionsWindow		Magasság: 
+Modified:	Inspector		Módosítva:
+None	Inspector		Nincs
+Width:	PrintOptionsWindow		Szélesség:
+Color	AirViewWindow		Szín
+Orange	AirViewWindow		Narancs
+Cancel	ResizeWindow		Mégse
+Rotate left	AirViewWindow		Óramutató járásával ellentétes irányú forgatás
+Next page	AirViewWindow		Következő oldal
+Kind:	Inspector		Típus:
+Width:	ResizeWindow		Szélesség:
+Information	Inspector		Információ
+Close	AirViewWindow		Bezárás
+Purple	AirViewWindow		Lila
+DPI:	PrintOptionsWindow		DPI:
+Pink	AirViewWindow		Rózsaszín
+Gray	AirViewWindow		Szürke
+Black	AirViewWindow		Fekete
+None	AirViewWindow		Nincs
+Clear selection	AirViewWindow		Kijelölés törlése
+Cancel	Inspector		Mégse
+Print options	PrintOptionsWindow		Nyomtatási beállítások
