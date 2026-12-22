@@ -366,6 +366,9 @@ private:
 					fInfo.dateTaken = date;
 				break;
 			}
+			case 0x927c:
+				_ReadOlympusNote(entry);
+				break;
 			case 0x9204:
 				fInfo.exposureBias = _Number(entry);
 				break;
@@ -379,6 +382,49 @@ private:
 				fInfo.lens = _Text(entry);
 				break;
 		}
+	}
+
+	// Finds a directory's entry that is a single number.
+	uint32_t _FindNumber(uint64_t at, uint16_t tag)
+	{
+		uint8_t data[12];
+		if (!fSource.ReadAt(at, data, 2))
+			return 0;
+		uint32_t count = _U16(data);
+		at += 2;
+		for (uint32_t i = 0; i < count; i++, at += 12) {
+			if (!fSource.ReadAt(at, data, 12))
+				return 0;
+			if (_U16(data) == tag) {
+				uint16_t type = _U16(data + 2);
+				return (type == 4 || type == 13) && _U32(data + 4) == 1
+					? _U32(data + 8) : 0;
+			}
+		}
+		return 0;
+	}
+
+	// Olympus and OM System keep the JPEG picture of a raw file in their own
+	// notes, with offsets from where the notes start.
+	void _ReadOlympusNote(const Entry& entry)
+	{
+		uint8_t head[12];
+		if (!fSource.ReadAt(entry.position, head, sizeof(head)))
+			return;
+		uint32_t directory;
+		if (memcmp(head, "OLYMPUS\0", 8) == 0)
+			directory = 12;
+		else if (memcmp(head, "OM SYSTEM\0", 10) == 0)
+			directory = 16;
+		else
+			return;
+		uint32_t settings = _FindNumber(entry.position + directory, 0x2020);
+		if (settings == 0)
+			return;
+		uint32_t offset = _FindNumber(entry.position + settings, 0x0101);
+		uint32_t size = _FindNumber(entry.position + settings, 0x0102);
+		if (offset != 0)
+			AddPreview(entry.position + offset, size);
 	}
 
 	DataSource&	fSource;

@@ -882,6 +882,41 @@ canon_sample()
 }
 
 
+// An ORF file: the picture is in the notes of the maker, at 100.
+static Bytes
+olympus_sample(bool big, bool old)
+{
+	TiffBuilder tiff(big);
+	tiff.data.resize(2);
+	tiff.Add16(0x4f52);
+	tiff.Add32(8);
+	tiff.Add16(1);
+	tiff.Entry(0x8769, 4, 1, 40);
+	tiff.Add32(0);
+	tiff.data.resize(40);
+	tiff.Add16(1);
+	tiff.Entry(0x927c, 7, 400, 100);
+	tiff.data.resize(100);
+	const char* maker = old ? "OLYMPUS\0" : "OM SYSTEM\0\0\0";
+	tiff.data.insert(tiff.data.end(), maker, maker + (old ? 8 : 12));
+	tiff.Add16(big ? 0x4d4d : 0x4949);
+	tiff.Add16(old ? 3 : 4);
+	tiff.Add16(1);
+	tiff.Entry(0x2020, 13, 1, 50);
+	tiff.data.resize(150);
+	tiff.Add16(3);
+	tiff.Entry(0x0100, 4, 1, 1);
+	tiff.Entry(0x0101, 4, 1, 110);
+	tiff.Entry(0x0102, 4, 1, 200);
+	tiff.data.resize(210);
+	const uint8_t jpeg[] = { 0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0,
+		0, 17, 8, 0x09, 0x60, 0x0c, 0x80, 3 };
+	tiff.data.insert(tiff.data.end(), jpeg, jpeg + sizeof(jpeg));
+	tiff.data.resize(410);
+	return tiff.data;
+}
+
+
 static void
 check_sample(DataSource& source)
 {
@@ -935,6 +970,24 @@ test_photo_info()
 			read_photo_info(badSource, ignored);
 			if (read_exif_block(badSource, found))
 				reset_exif_orientation(found);
+		}
+	}
+
+	for (int kind = 0; kind < 4; kind++) {
+		Bytes olympus = olympus_sample(kind % 2 != 0, kind / 2 != 0);
+		MemorySource source(olympus.data(), olympus.size());
+		PhotoInfo info;
+		CHECK(read_photo_info(source, info));
+		CHECK(info.previewOffset == 210 && info.previewSize == 200);
+		CHECK(info.previewWidth == 3200 && info.previewHeight == 2400);
+		for (int i = 0; i < 10000; i++) {
+			Bytes bad = olympus;
+			for (int j = rand() % 8; j >= 0; j--)
+				bad[rand() % bad.size()] = rand();
+			bad.resize(rand() % bad.size() + 1);
+			MemorySource badSource(bad.data(), bad.size());
+			PhotoInfo ignored;
+			read_photo_info(badSource, ignored);
 		}
 	}
 
