@@ -1620,9 +1620,15 @@ Desktop::_ShowOrRestoreWindow(Window* window, bool restoring)
 
 	AutoWriteLocker locker(fWindowLock);
 
+	if (!window->IsHidden()) {
+		// shown by the thread of a sheet's parent while we waited
+		return;
+	}
+
 	if (fCompositor.IsSet() && (window->IsModal() || window->Feel() == kPasswordWindowFeel
 		|| window->Feel() == kWindowScreenFeel))
 		fCompositor->EndDesktop();
+
 	Window* sheetParent = window->SheetParent();
 	bool slideSheet = false;
 	if (sheetParent != NULL) {
@@ -1700,6 +1706,12 @@ Desktop::HideWindow(Window* window, bool fromMinimize)
 
 	if (!LockAllWindows())
 		return;
+
+	if (window->IsHidden()) {
+		// the thread of a sheet's parent hid it while we waited for the lock
+		UnlockAllWindows();
+		return;
+	}
 
 	Window* sheet = window->Sheet();
 	if (sheet != NULL && !sheet->IsHidden()) {
@@ -2328,8 +2340,13 @@ Desktop::RemoveWindow(Window *window)
 	if (!window->IsHidden())
 		HideWindow(window);
 
-	if (window->SheetParent() != NULL)
+	if (window->SheetParent() != NULL) {
+		// If it was hidden together with its parent, as when the application
+		// is gone, it must not come back when it stops being a sheet: it would
+		// get the focus, and be deleted with it.
+		window->SetSheetHiddenWithParent(false);
 		SetSheetParent(window, NULL);
+	}
 	if (window->Sheet() != NULL)
 		SetSheetParent(window->Sheet(), NULL);
 
