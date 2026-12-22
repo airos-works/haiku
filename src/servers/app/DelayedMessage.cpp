@@ -654,7 +654,9 @@ ScheduledMessage::operator<(const ScheduledMessage& other) const
 int
 CompareMessages(const ScheduledMessage* one, const ScheduledMessage* two)
 {
-	return *one < *two;
+	if (*one < *two)
+		return -1;
+	return *two < *one ? 1 : 0;
 }
 
 

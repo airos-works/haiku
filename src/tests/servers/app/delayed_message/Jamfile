@@ -1,0 +1,11 @@
+SubDir HAIKU_TOP src tests servers app delayed_message ;
+
+UsePrivateHeaders app interface shared ;
+local serverDir = [ FDirName $(HAIKU_TOP) src servers app ] ;
+UseHeaders $(serverDir) ;
+SEARCH_SOURCE += $(serverDir) ;
+
+SimpleTest delayed_message_test :
+	DelayedMessageTest.cpp DelayedMessage.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
