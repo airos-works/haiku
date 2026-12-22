@@ -701,8 +701,8 @@ On the new build, 172/288 still landed near the second and 6/288 near
 the third. For the 159 new samples that began with the compositor waiting
 on its wake semaphore and reached a retrace wait, the median time from
 leaving the wake wait to entering the first retrace wait was about 6 ms
-on each panel. Profile direct buffer comparison and frame preparation
-within that interval before changing synchronization further.
+on each panel. The following measurements isolate the cost of comparing
+window buffers.
 
 After reboot the server matched the staged binary and logged direct
 Vulkan frames. All 20 captures passed across the three panels and the
@@ -710,6 +710,95 @@ left/center seam. The five spanning updates all used buffered presentation.
 The clipping test saw the direct write and 117 matching captures in 120
 attempts during resize. QEMU passed the capture workload, resize, clipping
 and transitions at both scales on the CPU path.
+
+### Direct-window comparison on the Framework
+
+With Summit running, `profile -a -f -i 500 -s 10 compositor_latency_test`
+on `b403a1dcdb` found `memcmp` in 2,974 of 3,169 CPU samples of the
+compositor thread (93.85%). The profile measures scheduled CPU time.
+It excludes most time asleep waiting for retrace or GPU completion.
+
+In `c4abc4d20f`, x86-64 with AVX2 compares 256 bytes per iteration and
+uses the ordinary comparison for the remaining bytes. Other CPUs keep
+the ordinary comparison. On integrated RADV with AVX2, a large visible
+rectangle can also use up to three existing drawing helpers. Each
+participant needs at least 1,572,864 pixels and 256 rows. Two bands per
+participant let a worker take another band if it finishes early. All
+comparisons finish before the compositor merges the changed bounds and
+updates the upload cache. Missing baselines still request a full refresh.
+Polls without queued damage after 250 ms of direct inactivity stay serial.
+
+Run `vulkan_compositor_test --scan-bench` to compare two unchanged
+3600×2000 surfaces in a 11520-pixel stride against the Vulkan upload
+cache. The benchmark alternates one thread and four threads with a
+barrier between scans. It omits composition, presentation and retrace.
+The table shows the median of five runs of 40 scans per setting on the
+Radeon 8060S, in milliseconds. The reference uses the same test driver
+with the previous VulkanCompositor source. Process CPU includes all workers.
+
+| Comparison | Threads | Median elapsed | p95 elapsed | Median process CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Previous | 1 | 4.613 | 5.164 | 4.615 |
+| Previous | 4 | 1.693 | 2.047 | 6.128 |
+| AVX2 | 1 | 2.628 | 2.819 | 2.635 |
+| AVX2 | 4 | 1.219 | 1.344 | 4.428 |
+
+The parallel result varied with system load. Median process CPU ranged
+from 3.588 to 5.905 ms across runs. On the X12 the same synthetic workload
+took 4.605 ms of process CPU with one AVX2 thread and 7.327 ms with four.
+The Intel path therefore keeps one thread. Its normal internal display
+also falls below the threshold for two workers.
+
+### Live Framework validation after the scan change
+
+The running `app_server` matched `c4abc4d20f` after one restart. All three
+4K displays retained 175% scaling at 60 Hz. Summit was reopened and had
+two screen-layout buffers with the same allocated and resident sizes as
+before. Page contents and background work were uncontrolled. An additional
+profile found the AVX2 comparison on the main thread and on all seven
+members of the helper pool over time. Each scan uses at most three helpers.
+
+The timing probe described above found 47 samples starting on the wake
+semaphore and reaching a retrace wait just before the restart, and 183
+afterwards. The table gives median milliseconds from leaving the wake
+wait to entering the first retrace wait. The intervals include polling,
+frame preparation and scheduling. They vary with the scene, as seen in
+the earlier 6 ms measurements on the same previous build.
+
+| Panel | Before | After |
+| --- | ---: | ---: |
+| Left | 3.48 | 2.04 |
+| Center | 3.42 | 2.05 |
+| Right | 3.57 | 2.45 |
+
+Across all probe events, the number of markers nearest the first refresh
+boundary rose from 45/288 to 158/288. The new build still had 128 near
+the second boundary and two near the third. A separate run used the same
+unmodified latency test binary on both boots. Values are median
+milliseconds before → after, 64 events per cell on each boot.
+
+| Panel | Cell update | Scroll redraw | Window move |
+| --- | ---: | ---: | ---: |
+| Left | 23.55 → 12.38 | 24.94 → 15.09 | 25.65 → 22.96 |
+| Center | 21.10 → 21.09 | 24.25 → 22.61 | 24.28 → 13.05 |
+| Right | 24.61 → 20.26 | 25.27 → 18.67 | 25.35 → 14.02 |
+
+Latency remained variable. A repeat on the left measured 20.95, 19.00
+and 20.39 ms. On a separate workspace with one idle direct peer the
+medians were 9.49–10.78 ms. The clipping test saw the direct write and
+117 matching captures in 120 attempts during resize. All 20 placement
+captures matched, including five buffered presentations across the seam.
+
+With Summit updating, the compositor and its helpers together used 9.949
+CPU seconds over 24 seconds without the benchmark, about 1.3% of 32
+logical CPUs. An earlier eight-second sample used 4.151 CPU seconds
+(1.6%). These are thread CPU counters, excluding other app_server threads
+and GPU work. No matched pre-restart sample of all workers was collected.
+The offscreen timings do not establish desktop power savings.
+
+The new scan tests passed on Radeon, Iris Xe and llvmpipe. QEMU exercised
+the CPU compositor at 100% and 150% with the latency capture workload,
+resize, clipping and transitions. Both x86-64 and arm64 built.
 
 ## Verification and next steps
 
