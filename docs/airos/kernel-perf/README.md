@@ -20,6 +20,7 @@ page daemon (#100). Every result is one line `KP <test> <args> <value> <unit>`.
 | `mapwrite path MiB` | writes through a shared file mapping reach the file |
 | `pressure anonMiB fileMiB path rounds` | anonymous memory plus a mapped file larger than what is left: page contents under heavy eviction, and how long it takes |
 | `large MiB` | the same area with and without `B_LARGE_PAGES_AREA`: touch time, a random walk (TLB reach), fork with copy-on-write, shrinking, `mprotect()`, deletion |
+| `advise MiB` | an overcommitting mapping with and without `madvise(MADV_HUGEPAGE)`: touch time, a random walk, discarding parts and all of it with `MADV_FREE`, a hole in the middle |
 | `lsteps MiB mode` | the large-page steps one at a time (mode bits: 1 fork, 2 child writes, 4 parent writes, 8 resize, 16 mprotect) |
 
 ## Running it in QEMU

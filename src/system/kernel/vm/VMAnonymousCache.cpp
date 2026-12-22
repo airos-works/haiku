@@ -800,6 +800,33 @@ VMAnonymousCache::CanOvercommit()
 }
 
 
+/*!	Commits memory for \a count pages about to be inserted at once (a large
+	page). Fault() commits an overcommitting cache's memory page by page; the
+	other caches have theirs since they were made.
+*/
+status_t
+VMAnonymousCache::CommitPages(page_num_t count, int priority)
+{
+	AssertLocked();
+
+	if (!fCanOvercommit)
+		return B_OK;
+
+	const off_t needed = ((off_t)page_count + count + fPrecommittedPages)
+		* B_PAGE_SIZE + fAllocatedSwapSize;
+	if (needed <= fCommittedSize)
+		return B_OK;
+
+	if (vm_try_reserve_memory_or_swap(needed - fCommittedSize, priority, 0)
+			!= B_OK) {
+		return B_NO_MEMORY;
+	}
+
+	fCommittedSize = needed;
+	return B_OK;
+}
+
+
 status_t
 VMAnonymousCache::Commit(off_t size, int priority)
 {

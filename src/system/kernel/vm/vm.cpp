@@ -1742,7 +1742,7 @@ vm_create_anonymous_area(team_id team, const char *name, addr_t size,
 	// Large pages need large page aligned addresses (#99).
 	virtual_address_restrictions largePageRestrictions;
 	if ((protection & B_LARGE_PAGES_AREA) != 0) {
-		if (wiring != B_NO_LOCK || canOvercommit || guardSize != 0)
+		if (wiring != B_NO_LOCK || guardSize != 0)
 			protection &= ~B_LARGE_PAGES_AREA;
 		else if (virtualAddressRestrictions->address_specification
 				!= B_EXACT_ADDRESS) {
@@ -4547,7 +4547,7 @@ fault_map_large_page(PageFaultContext& context, VMArea* area, addr_t address)
 	VMCache* cache = context.topCache;
 	if (area->wiring != B_NO_LOCK || area->page_protections != NULL
 		|| !cache->temporary || cache->source != NULL
-		|| cache->type != CACHE_TYPE_RAM || cache->CanOvercommit()
+		|| cache->type != CACHE_TYPE_RAM
 		|| cache->GuardSize() != 0
 		|| (area->MemoryType() != 0
 			&& area->MemoryType() != B_WRITE_BACK_MEMORY)) {
@@ -4608,8 +4608,14 @@ fault_map_large_page(PageFaultContext& context, VMArea* area, addr_t address)
 		mappings.Add(mapping);
 	}
 
+	// An overcommitting cache has memory for the page that faulted only.
+	// (Should mapping fail, the next faults use what is committed here.)
+	const status_t commitStatus = cache->CommitPages(count,
+		isKernelSpace ? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER);
+
 	map->Lock();
-	status_t status = mapped < count ? B_NO_MEMORY : map->MapLarge(base,
+	status_t status = mapped < count || commitStatus != B_OK
+		? B_NO_MEMORY : map->MapLarge(base,
 		(phys_addr_t)pages[0].PhysicalPageNumber() * B_PAGE_SIZE,
 		get_area_page_protection(area, base), area->MemoryType(),
 		&context.reservation);
@@ -7468,6 +7474,41 @@ remove_shared_pages(addr_t address, size_t size)
 }
 
 
+/*!	Implements MADV_HUGEPAGE and MADV_NOHUGEPAGE: whether page faults in the
+	private anonymous areas of the range may map large pages
+	(fault_map_large_page()). An area has one setting, so the areas the range
+	touches get it whole. Other areas are left as they are, as is what is mapped
+	already.
+*/
+static status_t
+advise_large_pages(addr_t address, size_t size, bool enable)
+{
+	AddressSpaceWriteLocker locker;
+	status_t status = locker.SetTo(team_get_current_team_id());
+	if (status != B_OK)
+		return status;
+
+	for (VMAddressSpace::AreaRangeIterator it
+			= locker.AddressSpace()->GetAreaRangeIterator(address, size);
+			VMArea* area = it.Next();) {
+		if (area->cache_type != CACHE_TYPE_RAM || area->wiring != B_NO_LOCK
+			|| (area->protection & (B_KERNEL_AREA | B_SHARED_AREA)) != 0) {
+			continue;
+		}
+
+		// Page faults read the protection with the cache locked.
+		VMCache* cache = vm_area_get_locked_cache(area);
+		if (enable)
+			area->protection |= B_LARGE_PAGES_AREA;
+		else
+			area->protection &= ~B_LARGE_PAGES_AREA;
+		cache->ReleaseRefAndUnlock();
+	}
+
+	return B_OK;
+}
+
+
 status_t
 _user_memory_advice(void* _address, size_t size, uint32 advice)
 {
@@ -7494,6 +7535,11 @@ _user_memory_advice(void* _address, size_t size, uint32 advice)
 
 		case MADV_REMOVE:
 			return size == 0 ? B_OK : remove_shared_pages(address, size);
+
+		case MADV_HUGEPAGE:
+		case MADV_NOHUGEPAGE:
+			return size == 0 ? B_OK
+				: advise_large_pages(address, size, advice == MADV_HUGEPAGE);
 
 		case MADV_FREE:
 		{

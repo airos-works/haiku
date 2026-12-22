@@ -28,7 +28,8 @@
 	// itself is not deletable, resizable, etc from userland.
 #define B_LARGE_PAGES_AREA		(1 << 15)
 	// An anonymous B_NO_LOCK area whose aligned ranges are mapped with large
-	// (2 MiB) pages where the architecture can, while memory is plentiful.
+	// (2 MiB) pages where the architecture can, while memory is plentiful
+	// (also set by madvise(MADV_HUGEPAGE)).
 
 #define B_USER_AREA_FLAGS		\
 	(B_USER_PROTECTION | B_OVERCOMMITTING_AREA | B_CLONEABLE_AREA \

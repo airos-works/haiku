@@ -782,6 +782,90 @@ random_walk(volatile uint64* p, size_t size, int64 steps)
 }
 
 
+static int64
+free_pages(void)
+{
+	system_info info;
+	get_system_info(&info);
+	return info.max_pages - info.used_pages;
+}
+
+
+// MADV_HUGEPAGE on an overcommitting mapping, as an allocator uses one: a
+// large reservation of which a part is touched, discarded and used again.
+static void
+test_advise(int mib)
+{
+	size_t size = (size_t)mib << 20;
+	for (int large = 0; large < 2; large++) {
+		const char* kind = large ? "huge" : "small";
+		// four times what is touched, to need the overcommitment
+		char* p = (char*)mmap(NULL, size * 4, PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+		if (p == MAP_FAILED)
+			die("mmap advise");
+		if (large && madvise(p, size * 4, 8 /* MADV_HUGEPAGE */) != 0) {
+			printf("KP advise_unsupported\n");
+			munmap(p, size * 4);
+			return;
+		}
+		char args[64];
+		snprintf(args, sizeof(args), "%s mib=%d", kind, mib);
+
+		int64 errors = 0;
+		bigtime_t start = system_time();
+		for (size_t i = 0; i < size; i += B_PAGE_SIZE)
+			*(uint64*)(p + i) = i * 7 + 1;
+		bigtime_t touched = system_time();
+		random_walk((uint64*)p, size, 20000000);
+		report("advise_touch", args, (touched - start) / 1000.0, "ms");
+		report("advise_walk20M", args, (system_time() - touched) / 1000.0,
+			"ms");
+
+		// discard three pages of every 64: they read as zeros, the others
+		// keep their contents, and all can be written again
+		for (int round = 0; round < 3; round++) {
+			for (size_t i = 0; i < size; i += 64 * B_PAGE_SIZE) {
+				if (madvise(p + i + 5 * B_PAGE_SIZE, 3 * B_PAGE_SIZE, MADV_FREE)
+						!= 0) {
+					errors += 1000000;
+				}
+			}
+			for (size_t i = 0; i < size; i += B_PAGE_SIZE) {
+				size_t page = i / B_PAGE_SIZE % 64;
+				uint64 expected = page >= 5 && page < 8 ? 0 : i * 7 + 1;
+				if (*(uint64*)(p + i) != expected)
+					errors++;
+				*(uint64*)(p + i) = i * 7 + 1;
+			}
+		}
+
+		// all of it back: the memory is free again, and used again
+		int64 before = free_pages();
+		if (madvise(p, size, MADV_FREE) != 0)
+			errors += 2000000;
+		int64 freed = free_pages() - before;
+		for (size_t i = 0; i < size; i += B_PAGE_SIZE) {
+			if (*(uint64*)(p + i) != 0)
+				errors++;
+		}
+
+		// a hole in the middle, then the rest
+		if (munmap(p + size / 2 + B_PAGE_SIZE, 3 * B_PAGE_SIZE) != 0)
+			errors += 4000000;
+		for (size_t i = 0; i < size / 2; i += B_PAGE_SIZE)
+			*(uint64*)(p + i) = i;
+		for (size_t i = 0; i < size / 2; i += B_PAGE_SIZE) {
+			if (*(uint64*)(p + i) != i)
+				errors++;
+		}
+		munmap(p, size * 4);
+		report("advise_freed", args, freed * B_PAGE_SIZE / 1048576.0, "MiB");
+		report("advise_errors", args, errors, "");
+	}
+}
+
+
 static void
 test_large(int mib)
 {
@@ -967,6 +1051,8 @@ main(int argc, char** argv)
 		test_large_steps(a, b);
 	else if (strcmp(test, "large") == 0)
 		test_large(a);
+	else if (strcmp(test, "advise") == 0)
+		test_advise(a);
 	else if (strcmp(test, "mkfile") == 0)
 		test_mkfile(argv[2], atoi(argv[3]));
 	else if (strcmp(test, "filefaultthr") == 0

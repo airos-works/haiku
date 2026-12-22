@@ -50,6 +50,7 @@ public:
 
 	virtual	off_t				Commitment() const;
 	virtual	bool				CanOvercommit();
+	virtual	status_t			CommitPages(page_num_t count, int priority);
 	virtual	status_t			Commit(off_t size, int priority);
 	virtual	void				TakeCommitmentFrom(VMCache* from, off_t commitment);
 

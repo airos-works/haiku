@@ -1370,6 +1370,16 @@ VMCache::CanOvercommit()
 }
 
 
+/*!	Makes sure that memory is committed for \a count more pages than the cache
+	has now. The cache must be locked.
+*/
+status_t
+VMCache::CommitPages(page_num_t count, int priority)
+{
+	return B_OK;
+}
+
+
 status_t
 VMCache::Commit(off_t size, int priority)
 {

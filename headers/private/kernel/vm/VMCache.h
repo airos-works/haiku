@@ -204,6 +204,9 @@ protected:
 	virtual	void				DeleteObject() = 0;
 
 public:
+	// After the other virtuals: add-ons built before it call those.
+	virtual	status_t			CommitPages(page_num_t count, int priority);
+
 			VMArea::CacheList	areas;
 			ConsumerList		consumers;
 				// list of caches that use this cache as a source

@@ -42,6 +42,9 @@
 #define MADV_DONTNEED		5
 #define MADV_FREE			6
 #define MADV_REMOVE			7	/* discard pages of a shared anonymous area */
+#define MADV_HUGEPAGE		8	/* map private anonymous memory with large
+									pages where possible (whole areas) */
+#define MADV_NOHUGEPAGE		9	/* no longer */
 
 /* posix_madvise() values */
 #define POSIX_MADV_NORMAL		MADV_NORMAL

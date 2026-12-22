@@ -3455,6 +3455,16 @@ allocate_page_run(page_num_t start, page_num_t length, uint32 flags,
 }
 
 
+// Page faults that want a large page (fault_map_large_page()) look for an
+// aligned, free run each time. The search goes on where the last one ended,
+// instead of past all the memory in use since the first page, and after one
+// that found nothing the next faults do without for a while. Protected by
+// sPageRunSearchLock.
+static page_num_t sLargePageSearchStart = 0;
+static bigtime_t sLargePageRetryTime = 0;
+static const bigtime_t kLargePageRetryDelay = 500000;
+
+
 /*! Allocate a physically contiguous range of pages.
 
 	\param flags Page allocation flags. Encodes the state the function shall
@@ -3521,6 +3531,24 @@ vm_page_allocate_page_run(uint32 flags, page_num_t length,
 		vm_page_reserve_pages(&reservation, length, priority);
 
 	MutexLocker searchLocker(sPageRunSearchLock);
+
+	const bool largePage = dontWait && length > 1
+		&& restrictions->alignment == (phys_addr_t)length * B_PAGE_SIZE
+		&& restrictions->boundary == 0 && restrictions->low_address == 0
+		&& restrictions->high_address == 0;
+	bool wrapAround = false;
+	if (largePage) {
+		if (system_time() < sLargePageRetryTime) {
+			searchLocker.Unlock();
+			vm_page_unreserve_pages(&reservation);
+			return NULL;
+		}
+		if (sLargePageSearchStart > start && sLargePageSearchStart < end) {
+			start = sLargePageSearchStart;
+			wrapAround = true;
+		}
+	}
+
 	WriteLocker freeClearQueueLocker(sFreePageQueuesLock);
 
 	// every free page must be in the queues while we look for a run
@@ -3574,6 +3602,14 @@ vm_page_allocate_page_run(uint32 flags, page_num_t length,
 		}
 
 		if (start + length > end) {
+			if (wrapAround) {
+				// the part before the one we began with
+				wrapAround = false;
+				end = std::min(end, sLargePageSearchStart + length);
+				start = requestedStart;
+				continue;
+			}
+
 			if (!useCached && !dontWait) {
 				// The first iteration with free pages only was unsuccessful.
 				// Try again also considering cached pages.
@@ -3590,6 +3626,9 @@ vm_page_allocate_page_run(uint32 flags, page_num_t length,
 					requestedStart, end, restrictions->alignment,
 					restrictions->boundary);
 			}
+
+			if (largePage)
+				sLargePageRetryTime = system_time() + kLargePageRetryDelay;
 
 			freeClearQueueLocker.Unlock();
 			vm_page_unreserve_pages(&reservation);
@@ -3609,6 +3648,8 @@ vm_page_allocate_page_run(uint32 flags, page_num_t length,
 		}
 
 		if (foundRun) {
+			if (largePage)
+				sLargePageSearchStart = start + length;
 			searchLocker.Unlock();
 			i = allocate_page_run(start, length, flags, freeClearQueueLocker);
 			if (i == length) {
