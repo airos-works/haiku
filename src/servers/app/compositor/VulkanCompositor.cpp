@@ -7,6 +7,10 @@
 #include <dlfcn.h>
 #include <string.h>
 
+#if defined(__x86_64__)
+#	include <immintrin.h>
+#endif
+
 #ifdef __HAIKU__
 #	include <unistd.h>
 #	include "IntelScanout.h"
@@ -455,6 +459,42 @@ VulkanCompositor::_Bind(const Buffer& source, const Buffer& destination)
 }
 
 
+#if defined(__x86_64__)
+// Long unchanged rows dominate direct-window polling. Compare 256 bytes
+// per branch without reading past the clip, even at an unaligned edge.
+__attribute__((target("avx2"))) static bool
+equal_row_avx2(const uint8_t* a, const uint8_t* b, size_t bytes)
+{
+	while (bytes >= 256) {
+		__m256i diff = _mm256_setzero_si256();
+		#pragma GCC unroll 8
+		for (int i = 0; i < 256; i += 32) {
+			__m256i x = _mm256_loadu_si256((const __m256i*)(a + i));
+			__m256i y = _mm256_loadu_si256((const __m256i*)(b + i));
+			diff = _mm256_or_si256(diff, _mm256_xor_si256(x, y));
+		}
+		if (!_mm256_testz_si256(diff, diff))
+			return false;
+		a += 256;
+		b += 256;
+		bytes -= 256;
+	}
+	return !bytes || !memcmp(a, b, bytes);
+}
+#endif
+
+
+static inline bool
+equal_row(const void* a, const void* b, size_t bytes)
+{
+#if defined(__x86_64__)
+	if (bytes >= 256 && __builtin_cpu_supports("avx2"))
+		return equal_row_avx2((const uint8_t*)a, (const uint8_t*)b, bytes);
+#endif
+	return !memcmp(a, b, bytes);
+}
+
+
 // Compare only visible content, never padding or an in-flight upload.
 // A missing baseline asks the caller to rebuild the normal direct regions.
 // A valid baseline with no differences returns an empty rectangle.
@@ -477,7 +517,7 @@ VulkanCompositor::DirectChanges(uint64_t key, const void* pixels, uint32_t width
 		for (uint32_t y = clip.y; y < clip.y + clip.height; y++) {
 			const uint8_t* row = (const uint8_t*)pixels + size_t(y) * bytesPerRow;
 			const uint32_t* old = previous + y * width;
-			if (!memcmp(old + clip.x, row + clip.x * 4, clip.width * 4))
+			if (equal_row(old + clip.x, row + clip.x * 4, clip.width * 4))
 				continue;
 			uint32_t start = clip.x, end = clip.x + clip.width;
 			// Stop trimming as soon as we reach the bounds of earlier
@@ -577,7 +617,7 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 		uint32_t* target = fSource.data + offset + y * width;
 		uint32_t left = scan.x, right = left + scan.width;
 		if (existing && fSource.cached) {
-			if (memcmp(target + left, row + left * 4, scan.width * 4) == 0)
+			if (equal_row(target + left, row + left * 4, scan.width * 4))
 				continue;
 			// Narrow edits such as a caret need only the changed cache lines.
 			// Leave dense updates as a single contiguous transfer.

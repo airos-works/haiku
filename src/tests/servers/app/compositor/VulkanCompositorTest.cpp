@@ -2,9 +2,11 @@
  * Copyright 2026, air/OS contributors. Distributed under the MIT License.
  */
 #include "BackdropBlur.h"
+#include "DirectScan.h"
 #include "VulkanCompositor.h"
 
 #include <pthread.h>
+#include <time.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -391,6 +393,161 @@ check_direct_damage(GPU& gpu)
 	poll(full);
 	CHECK(!dirty.x && !dirty.y && dirty.width == width && dirty.height == height);
 	printf("PASS: clipped direct damage, concurrent edits and dense frames\n");
+}
+
+
+// Reuse the same workers for every scan, as the compositor does.
+class ScanWorkers {
+public:
+	ScanWorkers()
+	{
+		CHECK(pthread_barrier_init(&fBarrier, NULL, 4) == 0);
+		for (pthread_t& thread : fThreads)
+			CHECK(pthread_create(&thread, NULL, worker, this) == 0);
+	}
+
+	~ScanWorkers()
+	{
+		fScan = NULL;
+		pthread_barrier_wait(&fBarrier);
+		for (pthread_t& thread : fThreads)
+			CHECK(pthread_join(thread, NULL) == 0);
+		CHECK(pthread_barrier_destroy(&fBarrier) == 0);
+	}
+
+	void Run(DirectScan& scan)
+	{
+		CHECK(scan.Helpers() == 3);
+		fScan = &scan;
+		pthread_barrier_wait(&fBarrier);
+		scan.Run();
+		pthread_barrier_wait(&fBarrier);
+	}
+
+private:
+	static void* worker(void* arg)
+	{
+		ScanWorkers& pool = *(ScanWorkers*)arg;
+		for (;;) {
+			pthread_barrier_wait(&pool.fBarrier);
+			if (!pool.fScan)
+				return NULL;
+			pool.fScan->Run();
+			pthread_barrier_wait(&pool.fBarrier);
+		}
+	}
+
+	pthread_barrier_t fBarrier;
+	pthread_t fThreads[3];
+	DirectScan* fScan = NULL;
+};
+
+
+static void
+check_scan(GPU& gpu)
+{
+	const uint32_t w = 3179, h = 2019, pitch = 3200;
+	GPU::PresentRect clip = {3, 5, w - 7, h - 11};
+	std::vector<uint32_t> src(pitch * h, 0xff223344);
+	uint32_t offset;
+	CHECK(gpu.Begin(16, 16, w * h));
+	CHECK(gpu.Surface(42, 0, src.data(), w, h, pitch * 4, offset));
+	CHECK(gpu.Finish());
+	ScanWorkers pool;
+	auto compare = [&](bool changed) {
+		DirectScan scan(gpu, 42, src.data(), w, h, pitch * 4, clip, 7);
+		pool.Run(scan);
+		GPU::PresentRect r, serial;
+		CHECK(scan.Result(r));
+		CHECK(gpu.DirectChanges(42, src.data(), w, h, pitch * 4, clip, serial));
+		CHECK(r.width == serial.width && r.height == serial.height
+			&& r.x == serial.x && r.y == serial.y);
+		CHECK((r.width != 0) == changed);
+		return r;
+	};
+
+	src[5 * pitch + 2]++;
+	src[5 * pitch + w - 4]++;
+	src[100 * pitch + w]++;
+	compare(false);
+	for (uint32_t i = 1; i < 8; i++)
+		src[(clip.y + clip.height * i / 8) * pitch + 3 + 64 * i]++;
+	GPU::PresentRect dirty = compare(true);
+	CHECK(dirty.y == clip.y + clip.height / 8);
+	CHECK(dirty.y + dirty.height == clip.y + clip.height * 7 / 8 + 1);
+	src[5 * pitch + 3]++;
+	src[(h - 7) * pitch + w - 5]++;
+	dirty = compare(true);
+	CHECK(dirty.x == clip.x && dirty.y == clip.y && dirty.width == clip.width
+		&& dirty.height == clip.height);
+
+	DirectScan missing(gpu, 43, src.data(), w, h, pitch * 4, clip, 3);
+	pool.Run(missing);
+	CHECK(!missing.Result(dirty));
+	DirectScan small(gpu, 42, src.data(), w, h, pitch * 4, {3, 5, 65, 1}, 7);
+	CHECK(!small.Helpers());
+	small.Run();
+	CHECK(small.Result(dirty) && dirty.x == 3 && dirty.y == 5 && dirty.height == 1);
+	printf("PASS: parallel direct scans, unaligned clips, band boundaries and cache miss\n");
+}
+
+
+static double
+cpu_milliseconds()
+{
+	timespec t;
+	CHECK(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) == 0);
+	return t.tv_sec * 1000.0 + t.tv_nsec / 1000000.0;
+}
+
+
+// Two quiet direct windows with a three-panel row stride. Alternate the
+// order to spread clock changes over both cases. No drawing or retrace.
+static void
+measure_scan(GPU& gpu)
+{
+	const uint32_t w = 3600, h = 2000, pitch = 11520;
+	std::vector<uint32_t> src(pitch * h, 0xff223344);
+	GPU::PresentRect full = {0, 0, w, h};
+	CHECK(gpu.Begin(16, 16, 2 * w * h));
+	for (int j = 0; j < 2; j++) {
+		uint32_t offset;
+		CHECK(gpu.Surface(42 + j, 0, src.data() + j * 3840, w, h, pitch * 4, offset));
+	}
+	CHECK(gpu.Finish());
+	ScanWorkers pool;
+	std::vector<double> elapsed[2], cpu[2];
+	for (int i = 0; i < 44; i++) {
+		for (int pass = 0; pass < 2; pass++) {
+			int parallel = (i + pass) % 2;
+			double startCPU = cpu_milliseconds();
+			auto start = Clock::now();
+			for (int j = 0; j < 2; j++) {
+				DirectScan scan(gpu, 42 + j, src.data() + j * 3840, w, h, pitch * 4,
+					full, parallel ? 3 : 0);
+				if (parallel)
+					pool.Run(scan);
+				else
+					scan.Run();
+				GPU::PresentRect result;
+				CHECK(scan.Result(result) && !result.width);
+			}
+			double ms = milliseconds(start);
+			double work = cpu_milliseconds() - startCPU;
+			if (i >= 4) {
+				elapsed[parallel].push_back(ms);
+				cpu[parallel].push_back(work);
+			}
+		}
+	}
+	for (int i = 0; i < 2; i++) {
+		std::sort(elapsed[i].begin(), elapsed[i].end());
+		std::sort(cpu[i].begin(), cpu[i].end());
+		printf("threads %d, 2 x 3600x2000, 40 scans: median %.3f ms, p95 %.3f ms, "
+			"median process CPU %.3f ms\n", i ? 4 : 1,
+			(elapsed[i][19] + elapsed[i][20]) / 2, elapsed[i][37],
+			(cpu[i][19] + cpu[i][20]) / 2);
+	}
 }
 
 
@@ -841,6 +998,10 @@ main(int argc, char** argv)
 		return 77;
 	}
 	printf("Vulkan device: %s\n", gpu.Name());
+	if (argc == 2 && strcmp(argv[1], "--scan-bench") == 0) {
+		measure_scan(gpu);
+		return 0;
+	}
 	if (argc == 2 && strcmp(argv[1], "--direct-bench") == 0) {
 		measure_direct_damage(gpu);
 		return 0;
@@ -972,5 +1133,6 @@ main(int argc, char** argv)
 		std::chrono::steady_clock::now() - start).count();
 	printf("PASS: %d frames, %d pixels checked, %llu bytes uploaded, %.1f ms including reference\n",
 		frames, frames * width * height, (unsigned long long)uploaded, elapsed);
+	check_scan(gpu);
 	return 0;
 }

@@ -28,11 +28,13 @@
 #include "WindowBuffer.h"
 #include "WindowShape.h"
 #include "compositor/BackdropBlur.h"
+#include "compositor/DirectScan.h"
 #include "compositor/VulkanCompositor.h"
 
 
 // 60 Hz, for screens where the driver can't tell
 static const bigtime_t kFrameInterval = 16667;
+static const bigtime_t kActivePollDuration = 250000;
 
 // Drawing is shared out between at most this many threads, in about twice as
 // many bands, so that one that takes longer doesn't hold the others up. Waking
@@ -399,6 +401,15 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 	bool simple = !fTransition.Active() && !fDesktopStart && fSwitcherToken < 0
 		&& fFocusToken < 0;
 	bool check = fCheckDirect && fGPU && (simple || !damage.CountRects());
+	// Additional readers helped on the Framework APU, but cost more
+	// aggregate CPU on Iris Xe. Keep quiet polling on one core too.
+	unsigned scanHelpers = 0;
+#if defined(__x86_64__)
+	if (check && fGPU->SupportsAMDScanout() && !fGPU->IsDiscrete()
+		&& __builtin_cpu_supports("avx2")
+		&& (damage.CountRects() || system_time() - fLastDirectChange <= kActivePollDuration))
+		scanHelpers = fHelpers.size();
+#endif
 	BRegion edits;
 	BRegion direct;
 	BRegion covered;
@@ -464,9 +475,11 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 				uint32(r.top - frame.top), uint32(r.IntegerWidth() + 1),
 				uint32(r.IntegerHeight() + 1)};
 			VulkanCompositor::PresentRect diff;
-			if (!fGPU->DirectChanges(buffer.Area(), buffer.PixelAt(frame.left, frame.top),
-					frame.IntegerWidth() + 1, frame.IntegerHeight() + 1,
-					buffer.BytesPerRow(), clip, diff)) {
+			DirectScan scan(*fGPU, buffer.Area(), buffer.PixelAt(frame.left, frame.top),
+				frame.IntegerWidth() + 1, frame.IntegerHeight() + 1,
+				buffer.BytesPerRow(), clip, scanHelpers);
+			_RunDirectScan(scan);
+			if (!scan.Result(diff)) {
 				check = false;
 				break;
 			}
@@ -495,8 +508,10 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 	if (pollInterval != NULL) {
 		// Active clients run at retrace. After a quiet quarter second,
 		// sample less often. Real damage always wakes the semaphore.
-		*pollInterval = polling ? (system_time() - fLastDirectChange > 250000 ? 50000 : 0)
-			: (skippedDirect ? 50000 : B_INFINITE_TIMEOUT);
+		if (polling)
+			*pollInterval = system_time() - fLastDirectChange > kActivePollDuration ? 50000 : 0;
+		else
+			*pollInterval = skippedDirect ? 50000 : B_INFINITE_TIMEOUT;
 	}
 	if (damage.CountRects()) {
 		if (drew)
@@ -1266,6 +1281,25 @@ Compositor::_PresentPending()
 }
 
 
+// The display and CPU drawing paths share the helper pool under fLock.
+// Wait for every dispatched worker before releasing this stack object.
+void
+Compositor::_RunDirectScan(DirectScan& scan)
+{
+	int32 helpers = scan.Helpers();
+	if (helpers == 0) {
+		scan.Run();
+		return;
+	}
+	fDirectScan = &scan;
+	release_sem_etc(fHelpSem, helpers, 0);
+	scan.Run();
+	while (acquire_sem_etc(fHelpDoneSem, helpers, 0, 0) == B_INTERRUPTED)
+		;
+	fDirectScan = NULL;
+}
+
+
 /*static*/ status_t
 Compositor::_HelperEntry(void* data)
 {
@@ -1286,7 +1320,10 @@ Compositor::_Help()
 		if (status != B_OK)
 			break;
 
-		_DrawNextBands(shadowColumns);
+		if (fDirectScan)
+			fDirectScan->Run();
+		else
+			_DrawNextBands(shadowColumns);
 		release_sem(fHelpDoneSem);
 	}
 }

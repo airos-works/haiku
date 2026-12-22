@@ -19,9 +19,10 @@
 #include "WindowOverview.h"
 
 
-class VulkanCompositor;
 class Desktop;
+class DirectScan;
 class RenderingBuffer;
+class VulkanCompositor;
 class Window;
 
 
@@ -123,6 +124,7 @@ private:
 			void				_Composite(const BRegion& damage, bool useGPU = true);
 
 
+			void				_RunDirectScan(DirectScan& scan);
 	static	status_t			_HelperEntry(void* data);
 			void				_Help();
 			void				_PrepareDesktop(BRegion& damage, BRect bounds,
@@ -213,6 +215,7 @@ private:
 			// compositor's own, and what they draw
 			std::vector<thread_id>
 								fHelpers;
+			DirectScan*			fDirectScan = NULL;
 			sem_id				fHelpSem;
 			sem_id				fHelpDoneSem;
 			RenderingBuffer*	fBandTarget;
