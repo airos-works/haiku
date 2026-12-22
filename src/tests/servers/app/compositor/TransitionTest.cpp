@@ -14,6 +14,8 @@
 #include <Window.h>
 #include <WindowInfo.h>
 
+#include "TransitionLimits.h"
+
 
 static BWindow*
 make_window(BRect frame, int32 workspace, rgb_color color)
@@ -61,7 +63,8 @@ sample(BScreen& screen)
 
 
 static bool
-observe(BScreen& screen, const char* name, int32 full, bool red, bool slide)
+observe(BScreen& screen, const char* name, int32 full, bool red, bool slide,
+	bool expectMotion = true)
 {
 	int32 moving = 0;
 	bigtime_t until = system_time() + 300000;
@@ -74,6 +77,11 @@ observe(BScreen& screen, const char* name, int32 full, bool red, bool slide)
 	Sample end = sample(screen);
 	bool correct = red ? end.red == full && end.blue == 0
 		: end.red == 0 && end.blue == (slide ? full : 0);
+	if (!expectMotion) {
+		printf("%s %s, endpoint only (desktop exceeds snapshot limit)\n",
+			correct ? "PASS" : "FAIL", name);
+		return correct;
+	}
 	printf("%s %s, %" B_PRId32 " intermediate frames, red %" B_PRId32
 		", blue %" B_PRId32 "\n", correct && moving > 0 ? "PASS" : "FAIL",
 		name, moving, end.red, end.blue);
@@ -132,7 +140,17 @@ main()
 		return 77;
 	BScreen screen;
 	BRect frame = screen.Frame();
+	float scale = screen.DeviceScale();
+	uint64 width = (uint64)floorf((frame.Width() + 1) * scale);
+	uint64 height = (uint64)floorf((frame.Height() + 1) * scale);
+	bool slide = width * height <= kMaxTransitionPixels;
 	frame.InsetBy(70, 80);
+	if (!slide) {
+		// Leave room for the decorator and shadow in the minimize snapshot.
+		// Workspace snapshots still cover the entire display wall.
+		frame.right = fminf(frame.right, frame.left + floorf(3200 / scale) - 1);
+		frame.bottom = fminf(frame.bottom, frame.top + floorf(1800 / scale) - 1);
+	}
 	int32 first = current_workspace();
 	int32 second = first == 0 ? 1 : 0;
 	BWindow* blue = make_window(frame, second, {42, 31, 227, 255});
@@ -145,9 +163,9 @@ main()
 	red->Minimize(false);
 	success &= observe(screen, "restore", full, true, false);
 	activate_workspace(second);
-	success &= observe(screen, "forward", full, false, true);
+	success &= observe(screen, "forward", full, false, true, slide);
 	activate_workspace(first);
-	success &= observe(screen, "back", full, true, true);
+	success &= observe(screen, "back", full, true, true, slide);
 
 	activate_workspace(second);
 	snooze(70000);

@@ -999,6 +999,40 @@ both runs matched all 120 captures. After cleanup the desktop was
 99.5% idle over eight seconds. Longer tests with matching background
 applications are needed to assess power and fan behavior.
 
+### Live shared windows on the Framework Desktop
+
+On 23 December 2026 the Radeon 8060S ran build 4608 on three 3840 × 2160
+displays at 175%. The same Summit and Game Kit experiment as on the X12
+used the installed WebKit before and after replacing app_server
+`c4abc4d20f` with `3b02f51568`. Direct Vulkan frames 600 and 1200 each
+reported one shared window and zero upload bytes. Times are CPU milliseconds
+per eight seconds, including all eight compositor workers in both columns.
+
+| Page | Compositor CPU before → after (ms) | All app_server CPU before → after (ms) |
+| --- | ---: | ---: |
+| Scripted scroll, mean of two | 464 → 72 | 831 → 358 |
+| 720p VP8 video | 160 → 34 | 412 → 238 |
+| Small update every 50 ms | 12.8 → 12.7 | 307 → 211 |
+
+Each scroll run recorded 482 presents and 119–120 band changes. Both
+video runs had 240 presents and 239 changes. The marker and reference
+colors matched at all 13,218 samples of active pages. The first static
+run after boot started with a grey reference pixel and missed the expected
+color on 70 of 1,652 samples. Two subsequent static runs had zero misses
+in 3,297 samples and took 1.86 and 4.38 ms of compositor CPU, compared
+with 1.97 ms before reboot. The original workspace had more applications
+open before the restart. Treat whole-server differences with caution.
+These trials measure CPU time and sampled output, with no power readings.
+
+On each panel and across the left seam, 64 updates per operation reached
+the published buffer in 9.1–11.1 ms median and 20.2–22.9 ms p95 for cell
+updates, scrolling and moving. Resizes through 12,288 pixels passed, as
+did all 120 direct clip captures after allowing 400 ms to open. Three
+runs of the transition test observed minimize, restore and simultaneous
+Show All animation, plus correct workspace endpoints and interruption.
+The full desktop exceeds the 32 MiB snapshot budget, so workspace slides
+are disabled. QEMU also checked intermediate workspace frames.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
@@ -1048,7 +1082,10 @@ windows on two workspaces, samples the screen while minimizing, restoring
 and switching, then interrupts a switch and checks the original workspace.
 It then sends Deskbar's Hide All and Show All requests to two windows and
 checks that both are hidden, expand together and regain their original size.
-The test temporarily changes workspace and focus.
+The test temporarily changes workspace and focus. On desktops exceeding
+the compositor snapshot budget, it limits the test window to 3200 × 1800
+device pixels and reports endpoint-only checks for workspace switches.
+Window animations still require intermediate frames.
 
 Use `vulkan_compositor_test --wide` on devices with room for two
 11519×2160 sources and a full-size output. It checks both sides of

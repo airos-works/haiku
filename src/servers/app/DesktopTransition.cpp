@@ -20,6 +20,7 @@
 #include "ServerWindow.h"
 #include "Window.h"
 #include "WindowBuffer.h"
+#include "compositor/TransitionLimits.h"
 #include "compositor/VulkanCompositor.h"
 
 
@@ -72,8 +73,7 @@ DesktopTransition::_Allocate(BRect frame)
 		return false;
 	uint32 width = frame.IntegerWidth() + 1;
 	uint32 height = frame.IntegerHeight() + 1;
-	// Bound the temporary allocation to one 4K image, even on a wall of displays.
-	if (uint64(width) * height > 8 * 1024 * 1024)
+	if (uint64(width) * height > kMaxTransitionPixels)
 		return false;
 	fSnapshot = new(std::nothrow) MallocBuffer(width, height);
 	if (!fSnapshot || fSnapshot->InitCheck() != B_OK) {
