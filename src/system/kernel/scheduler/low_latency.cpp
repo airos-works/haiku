@@ -47,6 +47,12 @@ has_cache_expired(const ThreadData* threadData)
 	package's list of idle ones until it gets to run the thread it was given,
 	so the list alone sent two threads woken together to the same core, where
 	the second waited for the first while other cores sat idle.
+	Of the idle cores it is the one that has been idle longest. The one that
+	went idle last is often the core of a thread that waits for a moment only,
+	and still has its data in the caches: given away, that thread found it
+	taken when it woke up, and went to a cold one. A browser's main thread,
+	which waits 25 000 times in a run of Speedometer, changed cores 600 times
+	(about 25 now), which cost 5 % of the score.
 */
 static CoreEntry*
 find_idle_core(const ThreadData* threadData)
@@ -68,7 +74,7 @@ find_idle_core(const ThreadData* threadData)
 	const bool useMask = !mask.IsEmpty();
 
 	for (int32 index = 0; index < smp_get_num_cpus(); index++) {
-		CoreEntry* core = package->GetIdleCore(index);
+		CoreEntry* core = package->GetLongestIdleCore(index);
 		if (core == NULL)
 			break;
 		if (useMask && !core->CPUMask().Matches(mask))

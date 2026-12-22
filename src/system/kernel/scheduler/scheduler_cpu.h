@@ -241,6 +241,7 @@ public:
 	inline				void				CoreWakesUp(CoreEntry* core);
 
 	inline				CoreEntry*			GetIdleCore(int32 index = 0) const;
+	inline				CoreEntry*			GetLongestIdleCore(int32 index = 0) const;
 
 						void				AddIdleCore(CoreEntry* core);
 						void				RemoveIdleCore(CoreEntry* core);
@@ -580,6 +581,19 @@ PackageEntry::GetIdleCore(int32 index) const
 	CoreEntry* element = fIdleCores.Last();
 	for (int32 i = 0; element != NULL && i < index; i++)
 		element = fIdleCores.GetPrevious(element);
+
+	return element;
+}
+
+
+inline CoreEntry*
+PackageEntry::GetLongestIdleCore(int32 index) const
+{
+	SCHEDULER_ENTER_FUNCTION();
+	// CoreGoesIdle() adds at the end
+	CoreEntry* element = fIdleCores.First();
+	for (int32 i = 0; element != NULL && i < index; i++)
+		element = fIdleCores.GetNext(element);
 
 	return element;
 }

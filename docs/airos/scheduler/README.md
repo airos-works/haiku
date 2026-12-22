@@ -188,6 +188,28 @@ down to priority 1 on purpose (the X399 instrumented run: every late
 wake-up left was such a thread), so `wakelat pingpong` with more busy
 threads than CPUs still shows some quantum-long waits.
 
+## The core idle longest, not the one that went idle last (#356, 2026-12-22)
+
+Low latency, cores of one speed: `find_idle_core()` now gives the core that has
+been idle longest. The one that went idle last was often the core of a busy
+thread that waited for a moment; it then found its core taken and moved to a
+cold one. X399, Speedometer 3.1 in Summit, three engine builds (3 to 4 runs
+each, except for the first counts):
+
+| | before | after |
+| --- | --- | --- |
+| Speedometer 3.1, three engines | 13.55 / 13.57 / 13.83 | 14.20 / 14.27 / 14.63 |
+| the page's main thread changed cores, per run | 616 | 26 |
+| `place` 1 - 32 | | within 0.5 % |
+| 3 ms job every 16.7 ms, p95 | 3.15 ms | 2.98 ms |
+| `wake` p99, idle | 8.0 us | 8.5 us |
+| `wakelat pingpong 16`, per s (4 runs) | 78 800 - 162 700 | 67 600 - 75 700 |
+| package power: idle / 1 ms job every 16.7 ms | 32.5 / 32.6 W | 32.9 / 33.7 W |
+
+Pairs of threads that only wake each other lose, as they start further apart.
+A free core on the same L3 for a thread that finds its own taken gave 14.13,
+sparing the cores that went idle in the last 5 ms 13.93, both together 14.17.
+
 ## Open
 
 - The ROCK 5 has no DVFS at all: the A76 and A55 clusters stay at the
