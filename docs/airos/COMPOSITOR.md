@@ -960,6 +960,45 @@ into the window still goes through app_server's painter. Repeat the
 desktop test with the rebuilt browser and app_server together before
 drawing conclusions about scroll latency, power or fan activity.
 
+### Live shared windows on the X12
+
+On 22 December 2026 the X12 ran build 4605, first with app_server
+`0a52b51cb0`, then with `3b02f51568` after one restart. Only the server
+binary changed in the test package. The eDP panel stayed at 1920 × 1280,
+60 Hz and 150% scale. Direct Vulkan frames 600 and 1200 each reported
+one shared window and zero bytes uploaded.
+
+Both sets used the same private Summit `fdf68296`, Game Kit and installed
+WebKit, with fresh profiles on workspace 2. The experimental pinned
+WebKit producer was off. Each 1121 × 681 window ran for three seconds
+before sampling for eight seconds. Scrolling values average two runs
+per server. The other workloads ran once each. Compositor CPU sums
+the main thread and seven helpers and is included in app_server CPU.
+
+| Page | Compositor CPU before → after (ms) | All app_server CPU before → after (ms) |
+| --- | ---: | ---: |
+| Static | 2.16 → 2.38 | 58 → 66 |
+| Scripted scroll | 533 → 126 | 826 → 411 |
+| 720p VP8 video | 205 → 52 | 388 → 234 |
+| Small update every 50 ms | 15.1 → 14.6 | 218 → 168 |
+
+Scrolling produced 480–481 presents per sample and 120 visible band
+changes in all four runs. Video produced 241 and 240 presents with
+240 and 239 marker changes respectively. Both sampled colors were
+in range across 16,308 display samples. The fraction of samples with
+the display buffer busy went from 7.75% to 8.24% for scroll and 3.92%
+to 4.60% for video. This measures one buffer only. The installed
+Summit was also open on workspace 1 before the restart and closed
+afterward, so system load and temperature are confounded.
+
+After the restart, the marker latency, clipping, resize and transition
+tests passed, including interrupted workspace changes and Show All.
+The direct clipping test matched 102 of 120 captures twice while the
+window was opening. With an extra 400 ms after showing the window
+both runs matched all 120 captures. After cleanup the desktop was
+99.5% idle over eight seconds. Longer tests with matching background
+applications are needed to assess power and fan behavior.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
