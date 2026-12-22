@@ -8,6 +8,7 @@
 
 #include <Catalog.h>
 
+#include <math.h>
 #include <new>
 #include <stdint.h>
 
@@ -22,6 +23,9 @@ PSDLoader::PSDLoader(BPositionIO *src)
 	fLoaded = false;
 	fStream = src;
 	fTransparentIndex = 256;
+	fHasNamedChannels = false;
+	fHasTransparency = false;
+	fHasLayerTransparency = false;
 
 	fStream->Seek(0, SEEK_END);
 	fStreamSize = fStream->Position();
@@ -55,17 +59,38 @@ PSDLoader::PSDLoader(BPositionIO *src)
 	fImageResourceSectionPos = fStream->Position();
 	_SkipStreamBlock(fStream, fImageResourceSectionSize);
 
-	// Skip [layer and mask] block
+	// Skip [layer and mask] block, but have a look at the number of layers
+	uint64 layersSize;
 	if (fVersion == PSD_FILE)
-		_SkipStreamBlock(fStream, _GetInt32FromStream(fStream));
+		layersSize = (uint32)_GetInt32FromStream(fStream);
 	else if (fVersion == PSB_FILE)
-		_SkipStreamBlock(fStream, _GetInt64FromStream(fStream));
+		layersSize = _GetInt64FromStream(fStream);
 	else
 		return;
+	off_t layersPos = fStream->Position();
+	if (layersPos < 0 || layersSize > (uint64)fStreamSize
+		|| (uint64)layersPos + layersSize > fStreamSize)
+		return;
+	const uint32 lengthSize = fVersion == PSD_FILE ? 4 : 8;
+	if (layersSize >= lengthSize + 2) {
+		int64 infoSize = fVersion == PSD_FILE
+			? (int64)(uint32)_GetInt32FromStream(fStream)
+			: _GetInt64FromStream(fStream);
+		if (infoSize >= 2)
+			fHasLayerTransparency = _GetInt16FromStream(fStream) < 0;
+	}
+	fStream->Seek(layersPos + layersSize, SEEK_SET);
 
 	fCompression = _GetInt16FromStream(fStream);
 
 	fStreamPos = fStream->Position();
+
+	// The first channel after those of the colors is transparency when the
+	// number of layers is negative. Otherwise it is a selection or a spot
+	// color somebody saved, and Photoshop gives those names. Programs that
+	// don't know about all this just add a channel to mean transparency.
+	_ParseImageResources();
+	fHasTransparency = fHasLayerTransparency || !fHasNamedChannels;
 
 	fLoaded = true;
 }
@@ -95,12 +120,15 @@ PSDLoader::IsSupported(void)
 	if (fChannels < 1 || fChannels > PSD_MAX_CHANNELS)
 		return false;
 
-	if (fDepth != 1 && fDepth != 8 && fDepth != 16)
+	if (fDepth != 1 && fDepth != 8 && fDepth != 16 && fDepth != 32)
 		return false;
 
 	// reject dimensions whose B_RGBA32 data size does not fit in int32
 	if (fWidth <= 0 || fHeight <= 0
 		|| (int64)fWidth * 4 * fHeight > INT32_MAX)
+		return false;
+
+	if ((fDepth == 1) != (fColorFormat == PSD_COLOR_MODE_BITS))
 		return false;
 
 	if (_ColorFormat() == PSD_COLOR_FORMAT_UNSUPPORTED)
@@ -124,7 +152,8 @@ PSDLoader::ColorFormatName(void)
 		case PSD_COLOR_MODE_INDEXED:
 			return B_TRANSLATE("Indexed");
 		case PSD_COLOR_MODE_RGB:
-			return fChannels > 3 ? B_TRANSLATE("RGBA") : B_TRANSLATE("RGB");
+			return _ColorFormat() == PSD_COLOR_FORMAT_RGB_A
+				? B_TRANSLATE("RGBA") : B_TRANSLATE("RGB");
 		case PSD_COLOR_MODE_CMYK:
 			return B_TRANSLATE("CMYK");
 		case PSD_COLOR_MODE_MULTICHANNEL:
@@ -150,16 +179,16 @@ PSDLoader::_ColorFormat(void)
 			format = PSD_COLOR_FORMAT_BITMAP;
 			break;
 		case PSD_COLOR_MODE_RGB:
-			if (fChannels == 3)
-				format = PSD_COLOR_FORMAT_RGB;
-			else if (fChannels >= 4)
+			if (fChannels >= 4 && fHasTransparency)
 				format = PSD_COLOR_FORMAT_RGB_A;
+			else if (fChannels >= 3)
+				format = PSD_COLOR_FORMAT_RGB;
 			break;
 		case PSD_COLOR_MODE_GRAYSCALE:
-			if (fChannels == 1)
-				format = PSD_COLOR_FORMAT_GRAY;
-			else if (fChannels == 2)
+			if (fChannels >= 2 && fHasTransparency)
 				format = PSD_COLOR_FORMAT_GRAY_A;
+			else if (fChannels >= 1)
+				format = PSD_COLOR_FORMAT_GRAY;
 			break;
 		case PSD_COLOR_MODE_MULTICHANNEL:
 			if (fChannels == 3)
@@ -168,16 +197,16 @@ PSDLoader::_ColorFormat(void)
 		case PSD_COLOR_MODE_CMYK:
 			if (fChannels == 3)
 				format = PSD_COLOR_FORMAT_MULTICHANNEL;
-			else if (fChannels == 4)
-				format = PSD_COLOR_FORMAT_CMYK;
-			else if (fChannels > 4)
+			else if (fChannels > 4 && fHasTransparency)
 				format = PSD_COLOR_FORMAT_CMYK_A;
+			else if (fChannels >= 4)
+				format = PSD_COLOR_FORMAT_CMYK;
 			break;
 		case PSD_COLOR_MODE_LAB:
-			if (fChannels == 3)
-				format = PSD_COLOR_FORMAT_LAB;
-			else if (fChannels > 3)
+			if (fChannels > 3 && fHasTransparency)
 				format = PSD_COLOR_FORMAT_LAB_A;
+			else if (fChannels >= 3)
+				format = PSD_COLOR_FORMAT_LAB;
 			break;
 		case PSD_COLOR_MODE_DUOTONE:
 			if (fChannels >= 1)
@@ -211,8 +240,13 @@ PSDLoader::Decode(BPositionIO *target)
 	}
 
 	int32 depthBytes = fDepth / 8;
-	int32 rowBytes = (fWidth * fDepth) / 8;
-	int32 channelBytes = rowBytes * fHeight;
+	int32 rowBytes = ((int64)fWidth * fDepth + 7) / 8;
+	int64 channelSize = (int64)rowBytes * fHeight;
+	if (channelSize > INT32_MAX) {
+		delete[] fStreamBuffer;
+		return B_NO_MEMORY;
+	}
+	int32 channelBytes = channelSize;
 
 	status_t status = B_OK;
 	uint8 *imageData[PSD_MAX_CHANNELS];
@@ -314,15 +348,17 @@ PSDLoader::Decode(BPositionIO *target)
 
 	psd_color_format colorFormat = _ColorFormat();
 
-	if (colorFormat == PSD_COLOR_FORMAT_BITMAP) {
-		bitsHeader.rowBytes = rowBytes;
-		bitsHeader.dataSize = channelBytes;
-		bitsHeader.colors = B_GRAY1;
-	} else {
-		bitsHeader.rowBytes = sizeof(uint32) * fWidth;
-		bitsHeader.colors = B_RGBA32;
-		bitsHeader.dataSize = bitsHeader.rowBytes * fHeight;
+	if (fDepth == 32) {
+		_ConvertFloats(imageData, channelBytes / 4,
+			colorFormat == PSD_COLOR_FORMAT_RGB_A ? 3
+			: colorFormat == PSD_COLOR_FORMAT_GRAY_A ? 1 : -1);
 	}
+	if (fHasLayerTransparency)
+		_RemoveMatte(imageData, colorFormat, channelBytes, depthBytes);
+
+	bitsHeader.rowBytes = sizeof(uint32) * fWidth;
+	bitsHeader.colors = B_RGBA32;
+	bitsHeader.dataSize = bitsHeader.rowBytes * fHeight;
 
 	if (swap_data(B_UINT32_TYPE, &bitsHeader,
 		sizeof(TranslatorBitmap), B_SWAP_HOST_TO_BENDIAN) != B_OK) {
@@ -341,10 +377,17 @@ PSDLoader::Decode(BPositionIO *target)
 	switch (colorFormat) {
 		case PSD_COLOR_FORMAT_BITMAP:
 		{
-			int32 rowBytes = (fWidth / 8 ) * fHeight;
-			for (int32 i = 0; i < rowBytes; i++)
-				imageData[0][i]^=255;
-			target->Write(imageData[0], rowBytes);
+			for (int h = 0; h < fHeight; h++) {
+				const uint8 *row = imageData[0] + h * rowBytes;
+				uint8 *ptr = lineData;
+				for (int w = 0; w < fWidth; w++) {
+					bool black = (row[w / 8] & (0x80 >> (w % 8))) != 0;
+					ptr[0] = ptr[1] = ptr[2] = black ? 0 : 255;
+					ptr[3] = 255;
+					ptr += sizeof(uint32);
+				}
+				target->Write(lineData, fWidth * sizeof(uint32));
+			}
 			break;
 		}
 		case PSD_COLOR_FORMAT_INDEXED:
@@ -363,9 +406,6 @@ PSDLoader::Decode(BPositionIO *target)
 				status = B_NO_TRANSLATOR;
 				break;
 			}
-
-			if (_ParseImageResources() != B_OK)
-				fTransparentIndex = 256;
 
 			uint8 *redPalette = colorData;
 			uint8 *greenPalette = colorData + paletteSize;
@@ -579,53 +619,107 @@ PSDLoader::_SkipStreamBlock(BPositionIO *in, size_t count)
 status_t
 PSDLoader::_ParseImageResources(void)
 {
-	if (!fLoaded && fImageResourceSectionSize == 0)
-		return B_ERROR;
-
 	off_t currentPos = fStream->Position();
-	fStream->Seek(fImageResourceSectionPos, SEEK_SET);
+	off_t end = fImageResourceSectionPos + fImageResourceSectionSize;
+	status_t status = B_OK;
 
-	while (fStream->Position() < currentPos + fImageResourceSectionSize) {
+	fStream->Seek(fImageResourceSectionPos, SEEK_SET);
+	while (fStream->Position() + 12 <= end) {
 		int32 resBlockSignature = _GetInt32FromStream(fStream);
-		if (resBlockSignature != 0x3842494D) // 8BIM
-			return B_ERROR;
+		if (resBlockSignature != 0x3842494D) { // 8BIM
+			status = B_ERROR;
+			break;
+		}
 
 		uint16 resID = _GetInt16FromStream(fStream);
 
-		BString resName, name;
-		int nameLength = 0;
-		while (true) {
-			if (nameLength >= 256
-				|| fStream->Position() >= (off_t)fStreamSize)
-				return B_ERROR;
-			int charData = _GetUInt8FromStream(fStream);
-			nameLength++;
-			if (charData == 0) {
-				if (nameLength % 2 == 1) {
-					_GetUInt8FromStream(fStream);
-					nameLength++;
-				}
-				break;
-			} else
-				name += charData;
-			resName = name;
-		}
+		// a Pascal string, padded to an even size
+		uint8 nameLength = _GetUInt8FromStream(fStream);
+		_SkipStreamBlock(fStream, nameLength + (nameLength % 2 == 0 ? 1 : 0));
 
 		uint32 resSize = _GetInt32FromStream(fStream);
-
-		if (resSize % 2 == 1)
-			resSize++;
+		off_t next = fStream->Position() + (off_t)resSize + resSize % 2;
+		if (next > end) {
+			status = B_ERROR;
+			break;
+		}
 
 		switch (resID) {
 			case 0x0417:
 				fTransparentIndex = _GetInt16FromStream(fStream);
 				break;
-			default:
-				_SkipStreamBlock(fStream, resSize);
+			case 0x03ee: // names of the alpha channels
+			case 0x0415: // the same in Unicode
+			case 0x041d: // their IDs
+				if (resSize > 0)
+					fHasNamedChannels = true;
+				break;
 		}
+		fStream->Seek(next, SEEK_SET);
 	}
 
 	fStream->Seek(currentPos, SEEK_SET);
 
-	return B_OK;
+	return status;
+}
+
+
+// Leaves 8 bits of each big endian float in its first byte. Colors with that
+// depth are linear light.
+void
+PSDLoader::_ConvertFloats(uint8 **channels, int32 count, int32 alphaChannel)
+{
+	for (int channel = 0; channel < fChannels; channel++) {
+		uint8 *data = channels[channel];
+		for (int32 i = 0; i < count; i++, data += 4) {
+			uint32 bits;
+			memcpy(&bits, data, sizeof(bits));
+			bits = B_BENDIAN_TO_HOST_INT32(bits);
+			float value;
+			memcpy(&value, &bits, sizeof(value));
+			if (!(value > 0))
+				value = 0;
+			else if (value > 1)
+				value = 1;
+			if (channel != alphaChannel) {
+				value = value > 0.0031308f
+					? powf(value, 1 / 2.4f) * 1.055f - 0.055f : value * 12.92f;
+			}
+			data[0] = (uint8)(value * 255 + 0.5f);
+		}
+	}
+}
+
+
+// Photoshop stores the merged image as it looks on white paper.
+void
+PSDLoader::_RemoveMatte(uint8 **channels, psd_color_format format,
+	int32 channelBytes, int32 depthBytes)
+{
+	int32 colors;
+	switch (format) {
+		case PSD_COLOR_FORMAT_RGB_A:
+			colors = 3;
+			break;
+		case PSD_COLOR_FORMAT_GRAY_A:
+			colors = 1;
+			break;
+		case PSD_COLOR_FORMAT_CMYK_A:
+			colors = 4;
+				// inverted: 255 is white here, too
+			break;
+		default:
+			return;
+	}
+	const uint8 *alphas = channels[colors];
+	for (int32 i = 0; i < channelBytes; i += depthBytes) {
+		const int32 alpha = alphas[i];
+		if (alpha == 0 || alpha == 255)
+			continue;
+		for (int32 channel = 0; channel < colors; channel++) {
+			int32 value = 255 - ((255 - channels[channel][i]) * 255
+				+ alpha / 2) / alpha;
+			channels[channel][i] = value < 0 ? 0 : value;
+		}
+	}
 }

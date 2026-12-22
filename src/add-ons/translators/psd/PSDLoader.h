@@ -22,7 +22,8 @@
 #include <ByteOrder.h>
 #include <List.h>
 
-#define PSD_MAX_CHANNELS 16
+#define PSD_MAX_CHANNELS 56
+	// the most the format allows
 
 
 enum psd_version {
@@ -86,6 +87,10 @@ private:
 	void			_SkipStreamBlock(BPositionIO *in, size_t count);
 	
 	status_t		_ParseImageResources(void);
+	void			_ConvertFloats(uint8 **channels, int32 count,
+						int32 alphaChannel);
+	void			_RemoveMatte(uint8 **channels, psd_color_format format,
+						int32 channelBytes, int32 depthBytes);
 
 	psd_color_format _ColorFormat(void);
 
@@ -110,6 +115,9 @@ private:
 	int16			fCompression;
 
 	uint16			fTransparentIndex;
+	bool			fHasNamedChannels;
+	bool			fHasTransparency;
+	bool			fHasLayerTransparency;
 
 	bool			fLoaded;
 };
