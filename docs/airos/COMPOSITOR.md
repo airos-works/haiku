@@ -854,8 +854,70 @@ With the presentation override removed, the new browser also showed all
 58 changes in three seconds with both the new and installed Game Kits.
 Only the installed library allocated a direct connection. The clipping
 test passed on the Framework and in x86-64 QEMU at 100% and 150%. Both
-Game Kit and the test built for arm64. Native ARM and Intel browser
-performance, especially readback for scrolling and video, remain untested.
+Game Kit and the test built for arm64. Native ARM browser performance remains untested.
+
+### X12 Detachable with the Summit change
+
+On 22 December the Intel X12 was running build 4605 with its existing
+prototype app_server, 1920 × 1280 at 60 Hz and 150% scale. These tests
+used the same two Summit builds and private Game Kit as on the Framework.
+The older browser used `SUMMIT_DIRECT_PRESENT=flag` to isolate the cost
+of registering the direct window. The revised browser used its default
+settings. Both drew WebKit's shared frames. Each run used a separate
+profile on a second workspace with a 1121 × 681 logical window.
+The installed browser was closed. No packages changed.
+
+Each workload ran twice per build, reversing the order for the second
+pair. The eight-second samples started three seconds after launch with
+WebKit frame logging on. CPU time sums the compositor thread and its
+seven helpers. System CPU is the fraction of all logical processors in
+use, including Summit, background tasks and the probe. The values are
+means across the two runs.
+
+| Workload | Compositor CPU before → after (ms) | All app_server CPU before → after (ms) | System CPU before → after |
+| --- | ---: | ---: | ---: |
+| Static local page | 382 → 2 | 413 → 61 | 1.44% → 1.40% |
+| Small update every 50 ms | 461 → 15 | 508 → 232 | 2.70% → 2.06% |
+| Scripted scrolling | 671 → 586 | 958 → 876 | 5.22% → 5.07% |
+| 720p VP8 video at 30 fps | 500 → 208 | 659 → 395 | 4.23% → 3.90% |
+
+All 16 runs started with Vulkan active and the last desktop frame direct.
+WebKit reported 192 × 186 device pixels of damage for the small update
+and 1682 × 807 for the scrolling and video pages. Scrolling moved eight
+CSS pixels per animation tick over alternating 32-pixel bands. The probe
+saw 120 band changes per run, consistent with 60 frames/s. The muted local
+video alternated a black and white marker every frame. The probe saw
+240 changes in each baseline sample and 239 and 240 after the change.
+The longest observed interval between video changes rose from 54 to 66 ms.
+This small test cannot establish that frame pacing improved.
+
+The read-only display probe checked both the marker and a static patch
+roughly every 5 ms. Across 26,052 samples neither point had an unexpected
+color. The fraction of samples with a busy i915 display buffer fell from
+11.1% to 8.2% for scrolling and from 6.2% to 3.8% for video. The separate
+direct clipping and view redraw tests also passed on Intel.
+
+**Settled idle.** A longer run reopened each static profile without frame
+logging. Between roughly 8 and 21 seconds after launch, each browser
+process used about 2.13 CPU seconds. Both logged Safe Browsing list
+updates. These temporary executables carried minimal resources and both
+reported an unavailable built-in query filter. Startup costs may differ
+from packaged Summit.
+
+Over the final two eight-second intervals per build (about 21–37 seconds
+after launch), system CPU averaged 1.01% before and 0.45% after.
+Compositor CPU over those 16 seconds fell from 750 to 3.93 ms. All
+app_server threads together fell from 815 to 116 ms. The browser process
+used less than 8 ms in each case. The thermal sensor read 49 °C and 46 °C
+at the end of the respective runs. Earlier short runs reached 79 °C.
+The desktop remained on AC. Total GPU use, power and fan speed were
+unavailable. A single pair in this order cannot establish a thermal benefit.
+
+On the original workspace, with other applications open and Summit closed,
+two eight-second samples after the trials showed 2.6–2.7% system CPU.
+The compositor used about 0.2% and the vertical blank flush thread about
+0.8%. This workload differs from the separate workspace used above.
+Check the frequency and size of buffered display updates independently.
 
 ## Verification and next steps
 
