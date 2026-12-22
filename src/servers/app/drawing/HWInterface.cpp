@@ -1676,6 +1676,13 @@ HWInterface::_FlushThreadEntry(void* data)
 void
 HWInterface::_FlushThread(FlushTarget& target)
 {
+	// Per output, in microseconds. A core leaving deep idle can wake up
+	// a millisecond late. Keep that allowance until we know how it wakes.
+	const bigtime_t kMaxMargin = 1000;
+	const bigtime_t kSlowWake = 250; // half the head start on the scan
+	const int32 kRecoveryFrames = 120; // two seconds at 60 Hz
+	bigtime_t wakeMargin = kMaxMargin;
+	int32 recoveryFrames = 0;
 	while (!fQuitFlush) {
 		// something to copy?
 		status_t status;
@@ -1729,18 +1736,37 @@ HWInterface::_FlushThread(FlushTarget& target)
 		}
 		if (next != 0) {
 			bigtime_t flipAt = next - 4000;
-			if (flipAt > now + 200)
+			if (flipAt > now + 200) {
 				snooze_until(flipAt, B_SYSTEM_TIMEBASE);
+				// This first sleep also samples scheduler jitter. Keep the
+				// full allowance for a run of frames after a slow wake.
+				if (fromScan && system_time() - flipAt >= kSlowWake)
+					recoveryFrames = kRecoveryFrames;
+			}
 		}
 		int32 which = _FlipShadow();
 		if (fromScan) {
-			// A sleeping core can take a millisecond to wake from a deep
-			// idle state (the Framework 13 did): sleep until shortly
-			// before, then spin for the last stretch.
-			bigtime_t wakeAt = next - 1500;
-			if (wakeAt > system_time())
-				snooze_until(wakeAt, B_SYSTEM_TIMEBASE);
-			while (system_time() < next - 500)
+			// Aim for the same half-millisecond head start on the scan.
+			// Sleep through most of the old fixed spin, retaining recent
+			// wake latency plus a small margin. Grow immediately on a
+			// slow wake and reduce the spin time gradually after that.
+			const bigtime_t copyAt = next - 500;
+			const bigtime_t wakeAt = copyAt
+				- (recoveryFrames > 0 ? kMaxMargin : wakeMargin);
+			if (wakeAt > system_time()) {
+				status_t result;
+				do {
+					result = snooze_until(wakeAt, B_SYSTEM_TIMEBASE);
+				} while (result == B_INTERRUPTED);
+				bigtime_t latency = system_time() - wakeAt;
+				if (latency >= kSlowWake)
+					recoveryFrames = kRecoveryFrames;
+				else if (recoveryFrames > 0)
+					recoveryFrames--;
+				wakeMargin = min_c(kMaxMargin,
+					max_c(latency + 64, wakeMargin - wakeMargin / 8));
+			}
+			while (system_time() < copyAt)
 				;
 			target.wokeLate = system_time() - next;
 			blank = next;
@@ -1751,6 +1777,7 @@ HWInterface::_FlushThread(FlushTarget& target)
 			if (target.retraceSemaphore >= 0)
 				acquire_sem_etc(target.retraceSemaphore, 1, B_RELATIVE_TIMEOUT, 0);
 		} else if (system_time() >= target.ignoredUntil) {
+			wakeMargin = kMaxMargin;
 			if (target.retraceSemaphore == -1) {
 				target.retraceSemaphore = target.outputID == 0
 					? RetraceSemaphore()
@@ -1947,6 +1974,16 @@ HWInterface::_FlushPending(FlushTarget& target, bigtime_t blank, int32 which)
 		return;
 	}
 
+	// When only the last rows changed, let the previous scan pass them.
+	// The next scan starts at the top so there is time to sleep. Do this
+	// before taking the display or cursor locks, with the shadow reserved.
+	if (blank > system_time() && (!targetFrame.IsValid()
+			|| pending.FrameInt().top >= targetFrame.bottom - 120)) {
+		do {
+			snooze_until(blank, B_SYSTEM_TIMEBASE);
+		} while (system_time() < blank);
+	}
+
 	// a drawing op that picked this shadow just before the flip may still
 	// be writing it (the flip came early, so hardly ever): a memcpy
 	bigtime_t waitBegan = system_time();
@@ -2046,12 +2083,6 @@ HWInterface::_FlushPending(FlushTarget& target, bigtime_t blank, int32 which)
 		// all the rects at once, in bands of rows across them (the copy
 		// goes down the screen as the scan does)
 		bool behind = false;
-		if (blank != 0 && frame.top >= targetFrame.bottom - 120) {
-			// all in the last rows: not before the previous frame's scan
-			// has passed them (the flush begins a little early)
-			while (system_time() < blank)
-				;
-		}
 		float scanAtStart = _FlushScanRow(target, blank);
 		if (scanAtStart > frame.top) {
 			behind = true;

@@ -21,6 +21,7 @@
 	Before haiku#201 a failure was for good: nothing ever took the device
 	up again.
 
+	With --scan, exercise predicted scan timing and report CPU per flush.
 	Prints what it checked; exits 0 when all passed, 1 otherwise. Every wait
 	has a deadline.
 */
@@ -376,8 +377,118 @@ wait_until_found(FakeInterface& interface, bigtime_t timeout)
 }
 
 
+// Model an output with a scan-line hook. The first retrace establishes the
+// phase. Subsequent copies use the predicted scan start, as on the X12.
+class ScanInterface : public FakeInterface {
+public:
+	status_t GetDisplayOutputs(display_output** outputs, uint32* count) override
+	{
+		display_output* output = (display_output*)calloc(1, sizeof(display_output));
+		if (output == NULL)
+			return B_NO_MEMORY;
+		output->id = 1;
+		output->flags = B_DISPLAY_OUTPUT_ENABLED;
+		output->width = kWidth;
+		output->height = kHeight;
+		display_mode mode;
+		GetMode(&mode);
+		output->timing = mode.timing;
+		*outputs = output;
+		*count = 1;
+		return B_OK;
+	}
+
+	sem_id OutputRetraceSemaphore(uint32) override { return RetraceSemaphore(); }
+
+	status_t OutputScanLine(uint32, int32* line, int32* lines,
+		bigtime_t* start, bigtime_t* period) override
+	{
+		bigtime_t now = system_time();
+		if (fEpoch == 0)
+			fEpoch = now;
+		*period = 16667;
+		*start = now - (now - fEpoch) % *period;
+		*lines = kHeight;
+		*line = (now - *start) * kHeight / *period;
+		return B_OK;
+	}
+
+	bigtime_t FlushCPU()
+	{
+		thread_info info;
+		if (get_thread_info(atomic_get(&fThread), &info) != B_OK)
+			return -1;
+		return info.user_time + info.kernel_time;
+	}
+
+	int32 Flushes() { return atomic_get(&fFlushes); }
+	int32 Offset() { return atomic_get(&fOffset); }
+
+protected:
+	bool _CopyShadowByDevice(RenderingBuffer* shadow, const BRegion& region) override
+	{
+		// Signed microseconds from the nearest simulated scan start.
+		atomic_set(&fOffset, (system_time() - fEpoch + 8333) % 16667 - 8333);
+		atomic_set(&fThread, find_thread(NULL));
+		atomic_add(&fFlushes, 1);
+		return FakeInterface::_CopyShadowByDevice(shadow, region);
+	}
+
+private:
+	bigtime_t	fEpoch = 0;
+	int32		fThread = -1;
+	int32		fOffset = 0;
+	int32		fFlushes = 0;
+};
+
+
+static void
+test_scan()
+{
+	ScanInterface interface;
+	if (interface.Start() != B_OK) {
+		check(false, "start simulated output");
+		return;
+	}
+	interface.Draw(rect(0, 0, 15, 15), 0xff112233);
+	check(interface.ScreenIsBackBuffer(), "first retrace");
+	int32 copies = interface.Flushes();
+	snooze(100000);
+	check(interface.Flushes() == copies, "no flush without damage");
+
+	for (int32 y = 0; y <= 450; y += 450) {
+		bigtime_t cpu = interface.FlushCPU();
+		int32 early = 0, late = 0;
+		bool correct = true;
+		const int32 kFrames = 180;
+		for (int32 i = 0; i < kFrames; i++) {
+			interface.Draw(rect(0, y, 63, y + 15), 0xff001100 + i);
+			if (!interface.ScreenIsBackBuffer()) {
+				correct = false;
+				break;
+			}
+			if (interface.Offset() < 0)
+				early++;
+			else
+				late++;
+		}
+		bigtime_t end = interface.FlushCPU();
+		check(correct && cpu >= 0 && end >= cpu && interface.Flushes() == copies + kFrames,
+			y == 0 ? "top rows updated" : "bottom rows updated");
+		copies = interface.Flushes();
+		// A busy host can deschedule the entire guest. Report individual
+		// misses and check that each phase can hit its target.
+		check(y == 0 ? early > 0 : late > 0, y == 0
+			? "top copy before scan" : "bottom copy after previous scan");
+		printf("row %d: %d before scan, %d at or after, %.1f us CPU per flush\n",
+			(int)y, (int)early, (int)late, (end - cpu) / (double)kFrames);
+	}
+	interface.Shutdown();
+}
+
+
 int
-main()
+main(int argc, char** argv)
 {
 	signal(SIGSEGV, crashed);
 	signal(SIGBUS, crashed);
@@ -385,6 +496,11 @@ main()
 	// nothing here may hang for good
 	alarm(60);
 	signal(SIGALRM, crashed);
+
+	if (argc == 2 && strcmp(argv[1], "--scan") == 0) {
+		test_scan();
+		return sFailures == 0 ? 0 : 1;
+	}
 
 	FakeInterface interface;
 	interface.SetRetryDelay(300000);
