@@ -250,7 +250,9 @@ LibRAW::LibRAW(BPositionIO& stream)
 	:
 	fProgressMonitor(NULL),
 	fRaw(new LibRaw()),
-	fDatastream(new LibRaw_haiku_datastream(&stream))
+	fDatastream(new LibRaw_haiku_datastream(&stream)),
+	fData(NULL),
+	fDataSize(0)
 {
 	CALLED();
 }
@@ -260,8 +262,32 @@ LibRAW::~LibRAW()
 {
 	delete fRaw;
 	delete fDatastream;
+	free(fData);
 }
 
+
+status_t
+LibRAW::LoadAll()
+{
+	CALLED();
+	// LibRaw reads compressed images byte by byte: from memory, that takes a
+	// fraction of the time.
+	off_t size = fDatastream->size();
+	if (size <= 0 || size > INT_MAX)
+		return B_BAD_VALUE;
+	void* data = malloc(size);
+	if (data == NULL)
+		return B_NO_MEMORY;
+	ssize_t bytesRead = fDatastream->fStream->ReadAt(0, data, size);
+	if (bytesRead != size) {
+		free(data);
+		return bytesRead < 0 ? (status_t)bytesRead : B_IO_ERROR;
+	}
+	free(fData);
+	fData = data;
+	fDataSize = size;
+	return B_OK;
+}
 
 
 //	#pragma mark -
@@ -274,7 +300,8 @@ LibRAW::Identify()
 	fDatastream->fStream->Seek(0, SEEK_SET);
 
 	status_t status = B_NO_TRANSLATOR;
-	int ret = fRaw->open_datastream(fDatastream);
+	int ret = fData != NULL ? fRaw->open_buffer(fData, fDataSize)
+		: fRaw->open_datastream(fDatastream);
 	if (ret != LIBRAW_SUCCESS) {
 		TRACE("LibRAW::Identify() open_datastream returned %s\n",
 			libraw_strerror(ret));
@@ -294,11 +321,22 @@ LibRAW::ReadImageAt(uint32 index, uint8*& outputBuffer, size_t& bufferSize)
 	OUT.shot_select = index;
 	OUT.output_bps = 8;
 	OUT.output_tiff = 1;
-	OUT.no_auto_bright = 1;
-	OUT.use_auto_wb = 1;
+	// The colors that the camera chose, or automatic ones if it does not tell.
+	if (C.cam_mul[0] > 0 && C.cam_mul[2] > 0)
+		OUT.use_camera_wb = 1;
+	else
+		OUT.use_auto_wb = 1;
+	// Raw data is darker than what cameras make of it.
+	OUT.no_auto_bright = 0;
 	OUT.user_qual = 3;
 
-	if (fRaw->unpack() != LIBRAW_SUCCESS)
+	// LibRaw is content when it can't make sense of the data, as with formats
+	// that are newer than it is, and delivers noise.
+	bool damaged = false;
+	fRaw->set_dataerror_handler(&DataErrorCallback, &damaged);
+	int result = fRaw->unpack();
+	fRaw->set_dataerror_handler(NULL, NULL);
+	if (result != LIBRAW_SUCCESS || damaged)
 		return B_BAD_DATA;
 	if (fRaw->dcraw_process() != LIBRAW_SUCCESS)
 		return B_BAD_DATA;
@@ -373,6 +411,13 @@ void
 LibRAW::SetHalfSize(bool half)
 {
 	OUT.half_size = half;
+}
+
+
+void
+LibRAW::DataErrorCallback(void* data, const char* file, int offset)
+{
+	*(bool*)data = true;
 }
 
 

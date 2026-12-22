@@ -66,6 +66,7 @@ public:
 								LibRAW(BPositionIO& stream);
 								~LibRAW();
 
+			status_t			LoadAll();
 			status_t			Identify();
 			status_t			ReadImageAt(uint32 index, uint8*& outputBuffer,
 									size_t& bufferSize);
@@ -83,6 +84,8 @@ public:
 			void				SetHalfSize(bool half);
 
 private:
+	static	void				DataErrorCallback(void* data, const char* file,
+									int offset);
 	static	int					ProgressCallback(void *data,
 									enum LibRaw_progress p,
 									int iteration, int expected);
@@ -94,6 +97,8 @@ private:
 
 			LibRaw*				fRaw;
 			LibRaw_haiku_datastream* fDatastream;
+			void*				fData;
+			size_t				fDataSize;
 };
 
 

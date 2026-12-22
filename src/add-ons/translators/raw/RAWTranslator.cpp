@@ -47,7 +47,7 @@ struct progress_data {
 	BMessage	message;
 };
 
-// Extensions that ShowImage supports
+// Extensions that airView supports
 const char* kProgressMonitor = "/progressMonitor";
 const char* kProgressMessage = "/progressMessage";
 
@@ -238,6 +238,11 @@ RAWTranslator::DerivedTranslate(BPositionIO* stream,
 	status_t status;
 
 	try {
+#ifdef USES_LIBRAW
+		if (!headerOnly)
+			raw.LoadAll();
+				// it can do without that, too
+#endif
 		status = raw.Identify();
 
 		if (status == B_OK && settings) {
@@ -311,22 +316,13 @@ RAWTranslator::DerivedTranslate(BPositionIO* stream,
 		}
 	}
 
-#ifdef USES_LIBRAW
-	uint32 dataSize = data.output_width * 3 * data.output_height;
-#else
 	uint32 dataSize = data.output_width * 4 * data.output_height;
-#endif
 
 	TranslatorBitmap header;
 	header.magic = B_TRANSLATOR_BITMAP;
 	header.bounds.Set(0, 0, data.output_width - 1, data.output_height - 1);
-#ifdef USES_LIBRAW
-	header.rowBytes = data.output_width * 3;
-	header.colors = B_RGB24_BIG;
-#else
 	header.rowBytes = data.output_width * 4;
 	header.colors = B_RGB32;
-#endif
 	header.dataSize = dataSize;
 
 	// write out Be's Bitmap header
@@ -342,7 +338,27 @@ RAWTranslator::DerivedTranslate(BPositionIO* stream,
 	if (headerOnly)
 		return B_OK;
 
+#ifdef USES_LIBRAW
+	// Rows of 24 bit pixels would need padding: a BBitmap wants them to be
+	// multiples of four bytes.
+	if (bufferSize < (size_t)data.output_width * data.output_height * 3)
+		return B_ERROR;
+	uint8* pixels = (uint8*)malloc(dataSize);
+	if (pixels == NULL)
+		return B_NO_MEMORY;
+	FreeAllocation _2(pixels);
+	const uint8* from = buffer;
+	uint8* to = pixels;
+	for (uint32 i = dataSize / 4; i > 0; i--, from += 3, to += 4) {
+		to[0] = from[2];
+		to[1] = from[1];
+		to[2] = from[0];
+		to[3] = 255;
+	}
+	bytesWritten = target->Write(pixels, dataSize);
+#else
 	bytesWritten = target->Write(buffer, dataSize);
+#endif
 	if (bytesWritten < B_OK)
 		return bytesWritten;
 
