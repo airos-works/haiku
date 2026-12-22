@@ -234,7 +234,6 @@ GIFSave::GIFSave(BBitmap* bitmap, BPositionIO* output,
 GIFSave::~GIFSave()
 {
 	delete palette;
-	fSettings->Release();
 }
 
 
