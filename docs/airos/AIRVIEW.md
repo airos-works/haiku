@@ -34,11 +34,12 @@ display scale.
 
 ## Transparency
 
-Transparent parts of an image show a checkerboard. When the desktop is
-composited, what lies behind the window shines through around the image; *View ▸
-Translucent background* turns that off. airView asks libbe for `is_composited_desktop()` when it runs,
-so the same program works with an `app_server` that has no compositor; the menu
-item is disabled there.
+Transparent parts of an image show a checkerboard. The area around the image is
+a solid color. When the desktop is composited, *View ▸ Translucent background*
+lets what lies behind the window shine through there instead; it is off until
+somebody turns it on. airView asks libbe for `is_composited_desktop()` when it
+runs, so the same program works with an `app_server` that has no compositor; the
+menu item is disabled there.
 
 ## How it is built
 
