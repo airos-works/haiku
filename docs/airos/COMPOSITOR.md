@@ -231,15 +231,18 @@ The air/OS base was `1e61734c7a`.
   under a shared lock can race with drawing and reallocate the same region
   twice. During normal polling, the compositor subtracts opaque windows in
   front of each direct client. Transparent windows keep their live backdrops.
-  Vulkan compares the remaining rectangles with the last upload, then
-  limits each direct upload and redraw to the bounds of the edits. This
-  keeps a write outside the sampled area visible to the next poll. A cache
+  Vulkan compares the remaining rectangles with the last upload even
+  when another view has queued a redraw. The comparison includes requested
+  areas of the same buffer outside the direct clip, such as the title tab.
+  Only changed bounds join the queued damage. A quiet direct window on
+  a different display can therefore stay out of the frame. Limiting the
+  upload to those bounds keeps later writes visible to the next poll. A cache
   miss requires a full refresh. Workspace slides and switcher previews
   can sample transformed coordinates and refresh whole sources.
-  After 250 ms without changes the worker waits up to 50 ms between
-  checks. An empty idle check skips the extra retrace wait. Ordinary
-  damage wakes the worker immediately. A sheet keeps its full backing
-  store while sliding.
+  After an empty poll the worker waits up to 16.67 ms on the damage
+  semaphore, rising to 50 ms after 250 ms without direct changes. New
+  damage interrupts either wait. Actual frames keep retrace pacing. A sheet
+  keeps its full backing store while sliding.
 * The air/OS adaptation converts logical damage and window bounds to drawing
   pixels. Buffered frames use the existing output flush, cursor, scaling
   and capture paths. `B_TRANSPARENT_WINDOW` uses straight alpha. Terminal can produce
@@ -553,8 +556,8 @@ On the original workspace four of the first five left-panel captures
 missed the expected color during startup. All 40 captures on two later
 runs matched. With Summit open, those later runs reported buffered Vulkan
 at every sample, even for a window inside one panel. The backend query
-is desktop-wide. Check whether including all visible direct clients in
-the damage spans outputs before attributing this to a particular app.
+is desktop-wide. The controlled test below reproduces the delay with
+a single idle direct client on an otherwise quiet workspace.
 
 The direct clipping test saw 122 connections, 115 matching captures and
 the direct write. A panel-sized variant of the transition test observed
@@ -640,6 +643,73 @@ alone.
 In QEMU, `compositor_latency_test --capture` verified all three workloads
 at 100% and 150%. Capture forces a flush, so that mode intentionally
 reports no latency.
+
+### Framework Desktop with an idle direct window
+
+On the 4608 prototype (`bfd8f7da1a`), a queued window update included
+all visible direct windows in the redraw. It also kept direct polling in
+its active period. An empty poll could block on retrace while a new event
+arrived. A direct client on another panel additionally forced buffered
+presentation because the resulting damage covered multiple outputs.
+
+The test ran on a separate workspace with the same three 4K outputs and
+the same benchmark executable before and after installing app_server
+`b403a1dcdb`. Run `compositor_latency_test` with no arguments, then with
+`--peer 2330` and `--peer 550`. These place a stationary 1280×800 logical
+BDirectWindow on the center or left panel respectively. The test window
+stays on the left. Each row covers 64 samples per build in milliseconds.
+
+| Idle peer | Update | Median before | Median after | p95 before | p95 after |
+| --- | --- | ---: | ---: | ---: | ---: |
+| None | cell update | 9.10 | 8.99 | 19.12 | 21.81 |
+| None | scroll redraw | 9.70 | 10.60 | 17.56 | 20.18 |
+| None | window move | 10.01 | 10.12 | 22.01 | 24.49 |
+| Center | cell update | 25.72 | 10.67 | 32.82 | 26.67 |
+| Center | scroll redraw | 25.88 | 11.12 | 33.07 | 23.86 |
+| Center | window move | 25.30 | 10.84 | 32.48 | 20.67 |
+| Left | cell update | 25.37 | 11.18 | 32.53 | 24.10 |
+| Left | scroll redraw | 25.42 | 10.60 | 33.03 | 27.68 |
+| Left | window move | 25.34 | 11.17 | 32.26 | 19.87 |
+
+An idle peer cost about one extra refresh interval even on the same
+panel. Median latency with the peer dropped by 14–15 ms. In the control
+without the peer, medians changed by less than 1 ms and p95 increased
+by 2–3 ms in this run. A second run on the new build measured medians
+of 10.70–11.42 ms with an idle peer and 9.86–10.65 ms without it.
+The comparison includes the other app_server changes between builds,
+including visible-region polling and recovery.
+
+### Framework Desktop with Summit running
+
+On the regular workspace, `--x 48`, `--x 2242` and `--x 4436` put the
+test window on each display in turn. Values are median milliseconds
+before → after. Summit was running on both boots. Background activity
+and window contents varied.
+
+| Panel | Cell update | Scroll redraw | Window move |
+| --- | ---: | ---: | ---: |
+| Left | 26.10 → 18.78 | 25.58 → 18.12 | 24.15 → 19.41 |
+| Center | 22.07 → 20.70 | 22.61 → 17.32 | 25.20 → 16.36 |
+| Right | 24.24 → 16.16 | 25.05 → 24.58 | 25.46 → 24.34 |
+
+A separate timing probe sampled the compositor thread and queried the
+hardware scan timing after each marker appeared. It assigned each marker
+to the nearest refresh boundary, including buffered copies that begin
+just before the scan. Across 32 events per workload per panel, markers
+near the first boundary after posting increased from 20/288 to 110/288.
+On the new build, 172/288 still landed near the second and 6/288 near
+the third. For the 159 new samples that began with the compositor waiting
+on its wake semaphore and reached a retrace wait, the median time from
+leaving the wake wait to entering the first retrace wait was about 6 ms
+on each panel. Profile direct buffer comparison and frame preparation
+within that interval before changing synchronization further.
+
+After reboot the server matched the staged binary and logged direct
+Vulkan frames. All 20 captures passed across the three panels and the
+left/center seam. The five spanning updates all used buffered presentation.
+The clipping test saw the direct write and 117 matching captures in 120
+attempts during resize. QEMU passed the capture workload, resize, clipping
+and transitions at both scales on the CPU path.
 
 ## Verification and next steps
 
