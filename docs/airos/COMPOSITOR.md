@@ -243,6 +243,13 @@ The air/OS base was `1e61734c7a`.
   semaphore, rising to 50 ms after 250 ms without direct changes. New
   damage interrupts either wait. Actual frames keep retrace pacing. A sheet
   keeps its full backing store while sliding.
+* An application that can draw entirely through views can pass
+  `B_NO_DIRECT_CONNECTION` to either `BDirectWindow` constructor. The Game
+  Kit consumes this option before creating the window. For its lifetime
+  it uses ordinary window storage and view damage, with no direct daemon,
+  screen-sized buffer or polling. It cannot switch to direct drawing later.
+  Existing direct clients keep the polling path, including clients that mix
+  view drawing with writes to their buffer.
 * The air/OS adaptation converts logical damage and window bounds to drawing
   pixels. Buffered frames use the existing output flush, cursor, scaling
   and capture paths. `B_TRANSPARENT_WINDOW` uses straight alpha. Terminal can produce
@@ -800,6 +807,56 @@ The new scan tests passed on Radeon, Iris Xe and llvmpipe. QEMU exercised
 the CPU compositor at 100% and 150% with the latency capture workload,
 resize, clipping and transitions. Both x86-64 and arm64 built.
 
+### Framework Desktop with Summit reporting changed regions
+
+Summit already receives changed rectangles in WebKit's shared frames.
+It rounds them out to logical coordinates and draws through the view.
+Previously Summit also registered a direct window. The server still had
+to look for writes outside those view updates. With the Game Kit option
+above, that window adds no direct area and needs no comparison. Desktop
+composition and presentation into the AMD display buffer still use Vulkan.
+The browser's shared frames can require GPU readback.
+
+For a controlled comparison on 22 December, two builds from Summit
+`73b9fc99` differed only in BrowserWindow. Both loaded the same private
+Game Kit and installed WebKit on the Framework at 175%. Both used
+`SUMMIT_DIRECT_PRESENT=flag` to keep WebKit on shared frames while the
+older browser registered direct access. This isolates the cost of the
+connection. It does not compare against WebKit drawing straight to the
+physical display, which would bypass the window compositor.
+
+The local page alternated two colors every 50 ms, first on a 48 × 36 CSS
+pixel rectangle, then over the page with a fixed reference patch. WebKit
+reported 87 × 63 and 1962 × 942 device pixels respectively. Each pair ran
+on a separate workspace for six seconds per build after three seconds of
+warmup, then repeated in reverse order. CPU times below sum user and
+kernel time on the compositor thread and its seven helpers. They exclude
+other server threads, the browser and GPU work.
+
+| Update | Before (ms) | With Summit `fdf68296` (ms) | Mean reduction |
+| --- | ---: | ---: | ---: |
+| Small rectangle | 214.2, 212.4 | 5.7, 5.3 | 97% |
+| Whole page | 222.9, 235.6 | 62.2, 57.9 | 74% |
+
+Across all live app_server threads, mean CPU time fell from 281 to 218 ms
+for small updates and from 347 to 214 ms for whole pages. These snapshots
+also include other desktop activity and can miss short-lived threads.
+They do not measure power savings.
+
+Each run logged 116 presentations and 115 or 116 visible color changes.
+A read-only display buffer probe sampled the animated pixel and a fixed
+background pixel every 5 ms. Across 9,568 samples, both were always in the
+expected color sets. Vulkan was active throughout the eight start checks.
+Seven reported a direct last frame, one a buffered frame at the start of
+a whole-page trial. The probe did not check every frame's presentation mode.
+
+With the presentation override removed, the new browser also showed all
+58 changes in three seconds with both the new and installed Game Kits.
+Only the installed library allocated a direct connection. The clipping
+test passed on the Framework and in x86-64 QEMU at 100% and 150%. Both
+Game Kit and the test built for arm64. Native ARM and Intel browser
+performance, especially readback for scrolling and video, remain untested.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
@@ -812,7 +869,9 @@ is checked in as SPIR-V in `Blend.inc`. Regenerate it with
 `src/servers/app/compositor/compile.sh` after editing `Blend.comp`.
 
 On a composited desktop run `compositor_direct_clip_test` with its window
-unobscured. It resizes a direct window while issuing normal view drawing
+unobscured. It first checks both constructors with `B_NO_DIRECT_CONNECTION`,
+checking for callbacks, changed pixels and untouched pixels. It then
+resizes a direct window while issuing normal view drawing
 commands and capturing the screen on another thread. It then writes a
 sample directly into the buffer and checks that it appears without a view
 invalidation. Repeat at 100% and 150% scaling.

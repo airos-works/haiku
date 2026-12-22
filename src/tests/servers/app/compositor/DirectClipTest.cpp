@@ -13,6 +13,73 @@
 #include <View.h>
 
 
+// A WebKit-style window can use ordinary damaged view updates without
+// connecting to the display. Exercise both public constructors.
+class ViewWindow : public BDirectWindow {
+public:
+	using BDirectWindow::BDirectWindow;
+
+	void DirectConnected(direct_buffer_info*) override
+	{
+		atomic_add(&connections, 1);
+	}
+
+	int32 connections = 0;
+};
+
+
+static bool
+check_view_updates(bool typed)
+{
+	BRect frame(40, 60, 339, 229);
+	uint32 flags = B_NO_DIRECT_CONNECTION | B_DIRECT_DEVICE_PIXELS | B_NOT_CLOSABLE;
+	ViewWindow* window = typed
+		? new ViewWindow(frame, "View updates", B_TITLED_WINDOW, flags)
+		: new ViewWindow(frame, "View updates", B_TITLED_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
+			flags);
+	BView* view = new BView(window->Bounds(), "page", B_FOLLOW_ALL, 0);
+	view->SetViewColor(B_TRANSPARENT_COLOR);
+	window->AddChild(view);
+	bool ok = window->Flags() == (uint32)((flags & ~B_NO_DIRECT_CONNECTION)
+		| B_ASYNCHRONOUS_CONTROLS);
+	window->Show();
+	snooze(300000);
+
+	BScreen screen;
+	for (int i = 0; i < 3 && ok; i++) {
+		if (!window->Lock())
+			return false;
+		view->SetHighColor(35 + i, 70, 120);
+		view->FillRect(i == 0 ? view->Bounds() : BRect(50, 30, 80, 60));
+		view->Sync();
+		window->Unlock();
+		snooze(50000);
+
+		// One changed point and one untouched point in logical coordinates.
+		for (int x = 100; x <= 150; x += 50) {
+			BRect sample(x, 100, x + 4, 104);
+			BBitmap* bitmap = NULL;
+			if (screen.GetBitmap(&bitmap, false, &sample) != B_OK || !bitmap
+				|| bitmap->ColorSpace() != B_RGB32)
+				ok = false;
+			else {
+				const uint8* pixel = (const uint8*)bitmap->Bits();
+				if (pixel[2] != (x == 100 ? 35 + i : 35) || pixel[1] != 70
+					|| pixel[0] != 120)
+					ok = false;
+			}
+			delete bitmap;
+		}
+	}
+	ok &= atomic_get(&window->connections) == 0;
+	if (window->Lock())
+		window->Quit();
+	printf("%s view updates without direct connection (%s)\n", ok ? "PASS" : "FAIL",
+		typed ? "type" : "look and feel");
+	return ok;
+}
+
+
 // Exercise app_server's direct-window polling concurrently with ordinary
 // view drawing. A resizable window's content excludes the resize handle,
 // so its visible content region needs more than the inline rectangle.
@@ -122,6 +189,8 @@ int
 main()
 {
 	BApplication app("application/x-vnd.airOS-direct-clip-test");
+	if (!check_view_updates(true) || !check_view_updates(false))
+		return 1;
 	ClipWindow* window = new ClipWindow();
 	window->Show();
 	for (int i = 0; i < 100 && !window->Connections(); i++)
