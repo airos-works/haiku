@@ -18,7 +18,7 @@
 
 
 // The badges are vector icons in Icons.rdef, made from the drawings in icons/
-// with tools/claude-skills/airos-icons.
+// with the airos-icons skill (github.com/airos-works/airos-skills).
 static const char* const kGlyphNames[GLYPH_COUNT] = {
 	"output",
 	"input",

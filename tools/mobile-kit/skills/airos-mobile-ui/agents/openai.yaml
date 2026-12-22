@@ -1,4 +1,0 @@
-interface:
-  display_name: "air/OS Mobile UI"
-  short_description: "Build and test native phone and tablet interfaces"
-  default_prompt: "Use $airos-mobile-ui to build and verify a mobile layout for this air/OS app."

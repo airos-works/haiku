@@ -75,10 +75,6 @@ Also check live windows. Bitmap fixtures do not exercise the mapping from logica
 
 Use live QEMU checks for window placement, scrolling, text input, timing, long presses, shell notifications, rotation and restoration. Check input cancellation and replacement during a pending action. An off-screen fixture alone cannot exercise those paths.
 
-## Codex
+## Skills for coding agents
 
-Install [airos-mobile-ui](../../tools/mobile-kit/skills/airos-mobile-ui/SKILL.md) by copying that skill directory into the user's Codex skills directory. It includes a dual-presentation window and a source audit script. Invoke it with `$airos-mobile-ui`.
-
-## Claude Code
-
-Run `tools/claude-skills/install.sh` to install [airos-mobile-ui](../../tools/claude-skills/airos-mobile-ui/SKILL.md) and its desktop companion [airos-native-ui](../../tools/claude-skills/airos-native-ui/SKILL.md) into `~/.claude/skills/`. It also installs [airos-icons](../../tools/claude-skills/airos-icons/SKILL.md), which makes the symbols and app icons both use. Claude loads them when a task matches, or you can call them with `/airos-mobile-ui` and `/airos-native-ui`. See [tools/claude-skills](../../tools/claude-skills/README.md).
+[airos-works/airos-skills](https://github.com/airos-works/airos-skills) has the skills for Claude Code and Codex: airos-mobile-ui, which covers this guide and Mobile Kit, its desktop companion airos-native-ui, and airos-icons, which makes the symbols and app icons both use. Its README says how to install them. An agent loads them when a task matches. You can also call them, with `/airos-mobile-ui` in Claude Code and `$airos-mobile-ui` in Codex.

@@ -62,8 +62,8 @@ The HVIF files are also in `data/artwork/airos/icons/`, where Icon-O-Matic
 can open them.
 
 For icons of other programs, and for the symbols and badges inside windows, use
-[tools/claude-skills/airos-icons](../../tools/claude-skills/airos-icons/SKILL.md):
-its tool turns SVG drawings into HVIF, previews them at every display scale and
+the [airos-icons](https://github.com/airos-works/airos-skills/tree/main/skills/airos-icons)
+skill: its tool turns SVG drawings into HVIF, previews them at every display scale and
 checks them.
 
 ## Regenerating

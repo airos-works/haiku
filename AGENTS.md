@@ -50,3 +50,7 @@ work upstream or represent it as upstream-approved.
   A USB attachment or QEMU boot does not prove native ROCK hardware support.
 - Keep phase acceptance tests specific to the device and record the Linux
   reference configuration used for comparison. Missing fixtures stay untested.
+- The skills for coding agents (airos-native-ui, airos-mobile-ui, airos-icons)
+  are in github.com/airos-works/airos-skills, checked out in
+  `/mnt/HaikuWork/src/airos-skills`. When Mobile Kit, a public UI class or a
+  rule in `docs/airos` changes, update the skills in the same session.
