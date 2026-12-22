@@ -223,11 +223,14 @@ Compositor::_Run()
 			pending = _CompositeDamage(&pollInterval, &drew, &retrace);
 			fDesktop->UnlockSingleWindow();
 		}
-		// An idle direct-window check did not queue a frame. Let real
-		// damage wake us immediately instead of sleeping through retrace.
-		// Keep the retrace throttle during the busy polling interval.
-		if (!pending && !drew && pollInterval > 0)
+		// An empty poll has no frame to pace. During the active period
+		// throttle the next poll on the wake semaphore so ordinary damage
+		// can interrupt the wait, even just after a direct client drew.
+		if (!pending && !drew) {
+			if (pollInterval == 0)
+				pollInterval = kFrameInterval;
 			continue;
+		}
 		// CPU frames are already queued for the display flush. A direct
 		// frame waits in VRAM. Hold no desktop locks across the blank.
 		if (pending)
@@ -388,13 +391,15 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 
 	// An application can update a direct buffer without notifying us. Poll
 	// while it is visible, but do not turn polling into permanent damage.
-	// If another draw is due, include all direct surfaces: it may update
-	// their cached pixels, which must match what we actually presented.
+	// Keep queued damage separate while polling. A small view update
+	// must not pull an unchanged direct client on another output into
+	// the frame and force a buffered copy across both displays.
 	_PresentPending();
 	fPolled.clear();
 	bool simple = !fTransition.Active() && !fDesktopStart && fSwitcherToken < 0
 		&& fFocusToken < 0;
-	bool check = fCheckDirect && fGPU && !damage.CountRects();
+	bool check = fCheckDirect && fGPU && (simple || !damage.CountRects());
+	BRegion edits;
 	BRegion direct;
 	BRegion covered;
 	bool skippedDirect = false;
@@ -443,6 +448,14 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 			check = false;
 			continue;
 		}
+		// The same buffer holds decorations outside DirectRegion().
+		// Compare requested updates there too, without acknowledging
+		// any unpresented writes elsewhere in the buffer.
+		if (damage.Intersects(frame)) {
+			BRegion requested(frame);
+			requested.IntersectWith(&damage);
+			pixels.Include(&requested);
+		}
 		for (int32 i = 0; i < pixels.CountRects(); i++) {
 			BRect r = pixels.RectAt(i) & frame;
 			if (!r.IsValid())
@@ -465,18 +478,20 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 		}
 		fPolled.push_back({window, dirty});
 		if (dirty.IsValid())
-			damage.Include(dirty.OffsetByCopy(frame.LeftTop()));
+			edits.Include(dirty.OffsetByCopy(frame.LeftTop()));
 	}
 
 	bool polling = direct.CountRects() != 0;
 	// Transitions and live previews sample transformed coordinates.
 	// Detect idle frames as usual, then refresh the complete source.
-	if (!check || (!simple && damage.CountRects())) {
+	if (!check || (!simple && edits.CountRects())) {
 		fPolled.clear();
-		damage.Include(&direct);
+		edits = direct;
 	}
-	if (polling && damage.CountRects())
+	if (edits.CountRects()) {
+		damage.Include(&edits);
 		fLastDirectChange = system_time();
+	}
 	if (pollInterval != NULL) {
 		// Active clients run at retrace. After a quiet quarter second,
 		// sample less often. Real damage always wakes the semaphore.

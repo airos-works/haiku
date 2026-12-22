@@ -8,12 +8,14 @@
 // amdgpu_kms. --capture checks the workload on QEMU without timing it.
 #include <algorithm>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
 #include <vector>
 
 #include <Application.h>
 #include <Bitmap.h>
+#include <DirectWindow.h>
 #include <Screen.h>
 #include <View.h>
 #include <Window.h>
@@ -22,7 +24,7 @@
 #include "amdgpu_drm.h"
 
 
-static const BPoint kOrigin(48, 64);
+static BPoint sOrigin(48, 64);
 static const BRect kMarker(8, 8, 17, 17);
 static const int kStep = 16;
 
@@ -144,11 +146,36 @@ public:
 };
 
 
+// A quiet direct client on a different output must not expand every
+// edit on the test window to cover both displays.
+class PeerWindow : public BDirectWindow {
+public:
+	PeerWindow(BRect frame)
+		:
+		BDirectWindow(frame, "Idle direct window", B_TITLED_WINDOW,
+			B_DIRECT_DEVICE_PIXELS | B_AVOID_FOCUS | B_NO_WORKSPACE_ACTIVATION
+				| B_NOT_CLOSABLE | B_NOT_MINIMIZABLE | B_NOT_RESIZABLE)
+	{
+	}
+
+	void DirectConnected(direct_buffer_info* info) override
+	{
+		atomic_set(&fConnected, (info->buffer_state & B_DIRECT_MODE_MASK) != B_DIRECT_STOP
+			&& info->clip_list_count > 0);
+	}
+
+	bool Connected() { return atomic_get(&fConnected) != 0; }
+
+private:
+	int32 fConnected = 0;
+};
+
+
 class TestWindow : public BWindow {
 public:
 	TestWindow()
 		:
-		BWindow(BRect(kOrigin, kOrigin + BPoint(255, 105)), "Compositor latency",
+		BWindow(BRect(sOrigin, sOrigin + BPoint(255, 105)), "Compositor latency",
 			B_NO_BORDER_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
 			B_AVOID_FOCUS | B_NO_WORKSPACE_ACTIVATION)
 	{
@@ -164,7 +191,7 @@ public:
 			return;
 		}
 		if (message->what == B_MOUSE_MOVED) {
-			MoveTo(kOrigin + BPoint((sequence % 2) * kStep, 0));
+			MoveTo(sOrigin + BPoint((sequence % 2) * kStep, 0));
 			return;
 		}
 		fView->sequence = sequence;
@@ -183,7 +210,7 @@ private:
 static bool
 measure(BScreen& screen, TestWindow* window, const Scanout& output, bool capture)
 {
-	BPoint sample = kOrigin + kMarker.LeftTop() + BPoint(4, 4);
+	BPoint sample = sOrigin + kMarker.LeftTop() + BPoint(4, 4);
 	const int count = capture ? 6 : 64;
 	int sequence = 0;
 	snooze(400000);
@@ -242,16 +269,55 @@ main(int argc, char** argv)
 {
 	BApplication app("application/x-vnd.airOS-compositor-latency-test");
 	BScreen screen;
-	bool capture = argc == 2 && strcmp(argv[1], "--capture") == 0;
+	bool capture = false;
+	BRect peerFrame;
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--capture") == 0) {
+			capture = true;
+			continue;
+		}
+		bool peer = strcmp(argv[i], "--peer") == 0;
+		if ((!peer && strcmp(argv[i], "--x") != 0) || i + 1 == argc) {
+			fprintf(stderr, "Usage: %s [--capture] [--x left] [--peer left]\n", argv[0]);
+			return 1;
+		}
+		char* end;
+		long left = strtol(argv[++i], &end, 10);
+		if (end == argv[i] || *end || left < 0 || left > screen.Frame().right)
+			return 1;
+		if (peer)
+			peerFrame.Set(left, 64, left + 1279, 863);
+		else
+			sOrigin.x = left;
+	}
+	BRect test(sOrigin, sOrigin + BPoint(255 + kStep, 105));
+	if (!screen.Frame().Contains(test) || (peerFrame.IsValid()
+			&& (!screen.Frame().Contains(peerFrame) || peerFrame.Intersects(test)))) {
+		fprintf(stderr, "Place the windows fully on screen without overlap.\n");
+		return 1;
+	}
 	Scanout output;
 	if (!capture && !output.Open(screen)) {
 		fprintf(stderr, "No supported display buffer mapping\n");
 		return 77;
+	}
+	PeerWindow* peer = NULL;
+	if (peerFrame.IsValid()) {
+		peer = new PeerWindow(peerFrame);
+		peer->Show();
 	}
 	TestWindow* window = new TestWindow;
 	window->Show();
 	bool ok = measure(screen, window, output, capture);
 	if (window->Lock())
 		window->Quit();
+	if (peer) {
+		if (!peer->Connected()) {
+			fprintf(stderr, "Idle peer did not retain a direct connection.\n");
+			ok = false;
+		}
+		if (peer->Lock())
+			peer->Quit();
+	}
 	return ok ? 0 : 1;
 }
