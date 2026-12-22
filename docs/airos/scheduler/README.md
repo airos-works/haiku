@@ -56,7 +56,7 @@ three machines (November 2026):
 | Power saving: N busy threads stayed packed on one processor | all | requested load; overloaded cores spread |
 | Power saving froze arm64 (`pack_irqs()` endless loop, interrupts cannot move) | ROCK 5 (stock kernel too) | stop at an interrupt that stays put |
 | Power saving capped AMD at the guaranteed clock (2.0 of 4.8 GHz) | laptop | boost allowed, EPP balance_power |
-| Low latency kept idle Zen 1 cores in C1 (CC6 declared 400 us): no boost headroom | X399 | deep states after long idle periods (10x exit latency) |
+| Low latency kept idle Zen 1 cores in C1 (CC6 declared 400 us): no boost headroom | X399 | deep states after long idle periods (10x exit latency; 2x since 2026-12-23, below) |
 | Power saving on big.LITTLE packed busy threads onto little cores for good | ROCK 5 | slowest cores for small tasks, misfit threads move up, hysteresis down |
 | A thread pinned to a CPU being disabled found no core (assert) | laptop s2idle | clear the CPU's enabled bit before removing it |
 | Zen 1 had no P-state driver | X399 | amd_pstates drives P0-P2; measured not worth it, stays at P0 |
@@ -237,3 +237,24 @@ sparing the cores that went idle in the last 5 ms 13.93, both together 14.17.
   50 % after 1-2 ms).
 - Disabling and enabling CPUs hundreds of times a second in low latency mode
   hangs the stock kernel too (X399); a sleep-like cycle is fine.
+
+## Deep sleep sooner in low latency mode (2026-12-23, #358)
+
+Low latency mode let a CPU into CC6 only after recent idle periods of ten times
+its exit latency, 4 ms on the X399. During Speedometer half of all idle time
+then went to C1, and Precision Boost had less room. It is twice the exit latency
+now, as in power saving mode. X399, both settings on one kernel, alternating:
+
+| | 10x | 2x |
+| --- | --- | --- |
+| Speedometer 3.1 (Summit), 10 runs each | 14.19 | 14.55 |
+| idle time spent in C1 during it | 48 % | 5 % |
+| 1 / 4 / 16 / 32 busy threads | 8 760 / 34 770 / 136 810 / 182 110 | 9 090 / 35 120 / 138 940 / 182 070 |
+| 3 ms job every 16.7 ms, p50 / max | 2.97 / 3.88 ms | 2.87 / 3.12 ms |
+| idle / 1 ms job every 16.7 ms | 32.7 / 33.8 W | 29.4 / 30.1 W |
+| thread waking every 1 ms, machine idle, p50 / p99 | 6 / 7 us | 18 / 264 us |
+| same, every CPU busy, p99 | 10 us | 8 us |
+| 8 timer threads at 1 kHz, p50 / p99 | 4 / 6 us | 15 / 16-166 us |
+
+The price is the wake-up time of CPUs that sleep deeply, at most 0.47 ms here.
+Not measured on other machines with ACPI C-states.

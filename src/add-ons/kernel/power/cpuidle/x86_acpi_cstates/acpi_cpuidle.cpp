@@ -107,19 +107,16 @@ static acpi_module_info *sAcpi;
 
 // the deepest state the scheduler mode allows
 static int32 sStateIndex = -1;
-// a state is worth entering when the CPU is expected to stay idle for this
-// many times its exit latency
+// A state is worth entering when the CPU is expected to stay idle for this
+// many times its exit latency. Low latency mode asks for more, but only for
+// states that are quick to come out of: a slow one (us) is where a core powers
+// down and leaves the busy ones room to boost. Asking ten times the exit
+// latency there (4 ms for CC6 of a Threadripper 1950X, whose firmware says
+// 400 us) kept half the idle time of a browser benchmark in C1 and cost it
+// 2.5 %. Linux asks for twice the exit latency with ACPI C-states, too.
+#define SLOW_EXIT_LATENCY			100
+#define SLOW_EXIT_RESIDENCY_FACTOR	2
 static uint32 sResidencyFactor = 4;
-
-// Low latency mode enters states slower than this to come out of (us) only
-// on a processor that stayed idle for LOW_LATENCY_DEEP_FACTOR times as long
-// recently: one that wakes up often keeps answering quickly, and an idle one
-// still powers its core down. Leaving those states out altogether kept the
-// idle cores of a Threadripper 1950X in C1, which left no room for Precision
-// Boost: one busy thread ran 14 % slower than in power saving mode.
-#define LOW_LATENCY_MAX_EXIT	100
-#define LOW_LATENCY_DEEP_FACTOR	10
-static bool sLowLatency = true;
 
 // how long each CPU stayed idle recently (us), one cache line each
 struct idle_history {
@@ -258,7 +255,6 @@ acpi_cstate_set_scheduler_mode(scheduler_mode mode)
 
 	acpi_cpuidle_driver_info *pi = sAcpiProcessor[0];
 	sResidencyFactor = powerSaving ? 2 : 4;
-	sLowLatency = !powerSaving;
 	sStateIndex = pi->state_count - 1;
 }
 
@@ -286,9 +282,8 @@ acpi_cstate_idle()
 	bigtime_t expected = sIdleTime[cpu].time;
 	while (stateIndex > 0) {
 		bigtime_t latency = pi->states[stateIndex].latency;
-		bigtime_t needed = latency * sResidencyFactor;
-		if (sLowLatency && latency > LOW_LATENCY_MAX_EXIT)
-			needed = latency * LOW_LATENCY_DEEP_FACTOR;
+		bigtime_t needed = latency * (latency > SLOW_EXIT_LATENCY
+			? SLOW_EXIT_RESIDENCY_FACTOR : sResidencyFactor);
 		if (needed <= expected)
 			break;
 		stateIndex--;
