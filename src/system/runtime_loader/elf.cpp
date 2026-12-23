@@ -310,6 +310,7 @@ relocate_dependencies(image_t *image)
 		return count;
 
 	// relocate
+	SymbolScopeTable scopeTable;
 	for (ssize_t i = 0; i < count; i++) {
 		status_t status = relocate_image(image, list[i]);
 		if (status < B_OK) {

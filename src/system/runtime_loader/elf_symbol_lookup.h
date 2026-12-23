@@ -84,6 +84,90 @@ private:
 };
 
 
+/*!	Says which of the loaded images may define a symbol, for the searches that
+	go through all of them (find_undefined_symbol_global(), ..._add_on()).
+
+	Such a search passes many images that don't have the symbol, and each one
+	costs a look at its Bloom filter or, with only a SysV hash table, a walk
+	through a chain with string comparisons. The table is indexed by the
+	symbol name's GNU hash. An entry has one bit per image, so a single look
+	leaves the few images that are worth searching.
+
+	It is made when enough searches have failed to make up for the work, so not
+	for a program with a few libraries. It exists only while images are being
+	relocated, with the loader lock held: the list of images must not change
+	in its lifetime.
+*/
+struct SymbolScopeTable {
+	SymbolScopeTable();
+	~SymbolScopeTable();
+
+	static void NoteMiss()
+	{
+		if (sCurrent != NULL && ++sCurrent->fMisses == sCurrent->fNextCheck)
+			sCurrent->_Check();
+	}
+
+private:
+	friend struct SymbolScopeIterator;
+
+	static const uint32 kMaxImages = 63;
+		// with a bit of their own, all others share the last one
+	static const uint64 kRemainingImages = (uint64)1 << kMaxImages;
+	static const uint32 kMaxImageSymbols = 16 * 1024;
+		// an image with more would fill the table, it is always searched
+	static const uint32 kMaxEntries = 64 * 1024;
+
+	void		_Check();
+	void		_Create(uint32 symbolCount);
+
+	static SymbolScopeTable* sCurrent;
+
+	SymbolScopeTable*	fPrevious;
+	uint32		fMisses;
+	uint32		fNextCheck;
+	area_id		fArea;
+	uint64*		fEntries;
+	uint32		fMask;
+	uint32		fImageCount;
+	uint64		fAlwaysSearched;
+	image_t*	fImages[kMaxImages];
+	image_t*	fRemaining;
+		// the first image without a bit of its own
+};
+
+
+/*!	Returns the loaded images that may define a symbol, in load order. */
+struct SymbolScopeIterator {
+	explicit SymbolScopeIterator(const SymbolLookupInfo& lookupInfo);
+
+	image_t* Next()
+	{
+		if (fCandidates != 0) {
+#if __GNUC__ > 2
+			uint32 index = __builtin_ctzll(fCandidates);
+#else
+			uint32 index = 0;
+			while ((fCandidates & ((uint64)1 << index)) == 0)
+				index++;
+#endif
+			fCandidates &= fCandidates - 1;
+			return fTable->fImages[index];
+		}
+
+		image_t* image = fNext;
+		if (image != NULL)
+			fNext = image->next;
+		return image;
+	}
+
+private:
+	SymbolScopeTable*	fTable;
+	uint64				fCandidates;
+	image_t*			fNext;
+};
+
+
 void		patch_defined_symbol(image_t* image, const char* name,
 				void** symbol, int32* type);
 void		patch_undefined_symbol(image_t* rootImage, image_t* image,

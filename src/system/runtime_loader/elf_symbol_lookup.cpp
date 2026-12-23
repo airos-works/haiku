@@ -320,6 +320,156 @@ find_symbol(image_t* image, const SymbolLookupInfo& lookupInfo)
 }
 
 
+// #pragma mark - SymbolScopeTable
+
+
+SymbolScopeTable* SymbolScopeTable::sCurrent = NULL;
+
+
+SymbolScopeTable::SymbolScopeTable()
+	:
+	fPrevious(sCurrent),
+	fMisses(0),
+	fNextCheck(1024),
+	fArea(-1),
+	fEntries(NULL),
+	fMask(0),
+	fImageCount(0),
+	fAlwaysSearched(0),
+	fRemaining(NULL)
+{
+	sCurrent = this;
+}
+
+
+SymbolScopeTable::~SymbolScopeTable()
+{
+	sCurrent = fPrevious;
+	if (fArea >= 0)
+		_kern_delete_area(fArea);
+}
+
+
+/*!	Makes the table if the searches that failed so far took about as long as
+	making it does.
+*/
+void
+SymbolScopeTable::_Check()
+{
+	uint32 symbolCount = 0;
+	uint32 cost = 0;
+	for (image_t* image = get_loaded_images().head; image != NULL;
+			image = image->next) {
+		uint32 count = image->symhash != NULL ? image->symhash[1] : 0;
+		if (count > kMaxImageSymbols)
+			continue;
+		symbolCount += count;
+
+		// A GNU hash table contains the hashes, else they have to be computed.
+		cost += image->gnuhash.buckets != NULL ? count / 16 : count;
+	}
+
+	if (fMisses < cost / 2) {
+		fNextCheck = cost / 2;
+		return;
+	}
+
+	fNextCheck = 0;
+		// not again
+	_Create(symbolCount);
+}
+
+
+void
+SymbolScopeTable::_Create(uint32 symbolCount)
+{
+	uint32 entryCount = 1024;
+	while (entryCount < symbolCount && entryCount < kMaxEntries)
+		entryCount *= 2;
+
+	// The loader's heap would keep the memory for the life of the team.
+	void* buffer = NULL;
+	fArea = _kern_create_area("rld symbol scope", &buffer, B_ANY_ADDRESS,
+		entryCount * sizeof(uint64), B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+	if (fArea < 0)
+		return;
+
+	uint64* entries = (uint64*)buffer;
+	fMask = entryCount - 1;
+
+	for (image_t* image = get_loaded_images().head; image != NULL;
+			image = image->next) {
+		uint64 bit = kRemainingImages;
+		if (fImageCount < kMaxImages) {
+			bit = (uint64)1 << fImageCount;
+			fImages[fImageCount++] = image;
+		} else if (fRemaining == NULL)
+			fRemaining = image;
+
+		const uint32 count = image->symhash != NULL ? image->symhash[1] : 0;
+		if (count == 0 || count > kMaxImageSymbols) {
+			fAlwaysSearched |= bit;
+			continue;
+		}
+
+		if (image->gnuhash.buckets != NULL) {
+			// The hash values of a chain are next to each other. Their lowest
+			// bit is not part of the hash, it marks the end of the chain.
+			for (uint32 i = 0; i < image->gnuhash.bucket_count; i++) {
+				uint32 index = image->gnuhash.buckets[i];
+				if (index == 0)
+					continue;
+
+				uint32 hash;
+				do {
+					hash = image->gnuhash.chain0[index++];
+					entries[(hash >> 1) & fMask] |= bit;
+				} while ((hash & 1) == 0);
+			}
+			continue;
+		}
+
+		for (uint32 i = 1; i < count; i++) {
+			// only the symbols match_symbol() can accept
+			elf_sym* symbol = &image->syms[i];
+			if (symbol->st_shndx == SHN_UNDEF
+				|| (symbol->Bind() != STB_GLOBAL
+					&& symbol->Bind() != STB_WEAK)) {
+				continue;
+			}
+			entries[(elf_gnuhash(SYMNAME(image, symbol)) >> 1) & fMask] |= bit;
+		}
+	}
+
+	fEntries = entries;
+}
+
+
+SymbolScopeIterator::SymbolScopeIterator(const SymbolLookupInfo& lookupInfo)
+	:
+	fTable(SymbolScopeTable::sCurrent),
+	fCandidates(0),
+	fNext(NULL)
+{
+	if (fTable == NULL || fTable->fEntries == NULL) {
+		fNext = get_loaded_images().head;
+		return;
+	}
+
+	if (lookupInfo.gnuhash == 0)
+		const_cast<uint32&>(lookupInfo.gnuhash) = elf_gnuhash(lookupInfo.name);
+	fCandidates = fTable->fAlwaysSearched
+		| fTable->fEntries[(lookupInfo.gnuhash >> 1) & fTable->fMask];
+	if ((fCandidates & SymbolScopeTable::kRemainingImages) != 0) {
+		fCandidates &= ~SymbolScopeTable::kRemainingImages;
+		fNext = fTable->fRemaining;
+	}
+}
+
+
+// #pragma mark -
+
+
 void
 patch_defined_symbol(image_t* image, const char* name, void** symbol,
 	int32* type)
@@ -501,8 +651,8 @@ find_undefined_symbol_global(image_t* rootImage, image_t* image,
 		}
 	}
 
-	image_t* otherImage = get_loaded_images().head;
-	while (otherImage != NULL) {
+	SymbolScopeIterator iterator(lookupInfo);
+	while (image_t* otherImage = iterator.Next()) {
 		if (otherImage == rootImage
 				? !symbolic
 				: (otherImage->type != B_ADD_ON_IMAGE
@@ -512,8 +662,8 @@ find_undefined_symbol_global(image_t* rootImage, image_t* image,
 				*_foundInImage = otherImage;
 				return symbol;
 			}
+			SymbolScopeTable::NoteMiss();
 		}
-		otherImage = otherImage->next;
 	}
 
 	if (candidateSymbol != NULL)
@@ -572,8 +722,8 @@ find_undefined_symbol_add_on(image_t* rootImage, image_t* image,
 		}
 	}
 
-	image_t* otherImage = get_loaded_images().head;
-	while (otherImage != NULL) {
+	SymbolScopeIterator iterator(lookupInfo);
+	while (image_t* otherImage = iterator.Next()) {
 		if (otherImage != rootImage
 			&& otherImage->type != B_ADD_ON_IMAGE
 			&& (otherImage->flags
@@ -588,9 +738,9 @@ find_undefined_symbol_add_on(image_t* rootImage, image_t* image,
 					candidateSymbol = symbol;
 					candidateImage = otherImage;
 				}
-			}
+			} else
+				SymbolScopeTable::NoteMiss();
 		}
-		otherImage = otherImage->next;
 	}
 
 	// If the symbol has not been found and we're trying to resolve a reference
