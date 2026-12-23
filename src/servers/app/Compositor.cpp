@@ -247,6 +247,28 @@ Compositor::ScreenTaken()
 }
 
 
+// The desktop holds the window write lock. Even a rearrangement that
+// reuses the same framebuffer can change the output owning each pixel.
+void
+Compositor::DisplaysChanged()
+{
+	BAutolock locker(fLock);
+	fPendingPresent.MakeEmpty();
+	fPendingRetrace = -1;
+	fCheckDirect = fLastDirect = false;
+	if (fGPU)
+		fGPU->DiscardScanout();
+
+	fTransition.Cancel();
+	fOverview.DisplaysChanged();
+	fSnapPreview = BRect();
+	fSwitcherFrame = BRect();
+	fBlurredPanel = BRect();
+	fSceneBits = NULL;
+		// SceneChanged will repaint the entire new drawing buffer.
+}
+
+
 void
 Compositor::ScreenReleased()
 {
@@ -548,6 +570,7 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 		// A direct client outside the live cards cannot change the frozen
 		// backdrop. Avoid comparing or uploading its full buffer each frame.
 		if (fBlurredPanel.IsValid() && fSwitcherToken >= 0
+			&& fBlurredBounds.Contains(pixels.Frame())
 			&& std::none_of(fSwitcherSlots.begin(), fSwitcherSlots.end(),
 				[window](const SwitcherSlot& slot) {
 					return slot.token == window->ServerWindow()->ServerToken();
@@ -717,19 +740,26 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	if (fFocusAlpha == 255)
 		fFocusToken = -1;
 
-	Window* panel = _PrepareSwitcher(target, screenDamage, scaled, !useGPU);
+	BRect backdrop;
+	Window* panel = _PrepareSwitcher(target, screenDamage, scaled, !useGPU, backdrop);
 
-	// Freeze the backdrop in the presented image. Subsequent frames only
-	// need the opaque panel and its live slots. Rebuild the whole desktop
-	// on dismissal, geometry changes or a failed direct presentation.
+	// Freeze just the monitor behind the switcher. Edits on other
+	// displays must keep reaching the screen, including direct writes.
 	bool blur = panel && (!useGPU || fBlurredPanel != fSwitcherFrame
-		|| fBlurredBounds != bounds.Frame());
-	if (blur || (!panel && fBlurredPanel.IsValid()))
-		screenDamage = bounds;
-	else if (panel)
+		|| fBlurredBounds != backdrop);
+	if (blur || (!panel && fBlurredPanel.IsValid())) {
+		if (fBlurredPanel.IsValid())
+			screenDamage.Include(fBlurredBounds & bounds.Frame());
+		if (blur)
+			screenDamage.Include(backdrop);
+	} else if (panel) {
+		BRegion outside(screenDamage);
+		outside.Exclude(backdrop);
 		screenDamage.IntersectWith(&panel->Shape().OpaqueRegion());
+		screenDamage.Include(&outside);
+	}
 	fBlurredPanel = panel ? fSwitcherFrame : BRect();
-	fBlurredBounds = bounds.Frame();
+	fBlurredBounds = backdrop;
 	if (!screenDamage.CountRects()) {
 		interface->UnlockParallelAccess();
 		return;
@@ -737,8 +767,8 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	std::vector<Glass> glass;
 	BRect original = screenDamage.Frame();
 	if (blur)
-		glass.push_back({panel, bounds.Frame(), true});
-	else if (!panel && !fTransition.Active() && !fDesktopStart)
+		glass.push_back({panel, backdrop, true});
+	if ((!panel || backdrop != bounds.Frame()) && !fTransition.Active() && !fDesktopStart)
 		_PrepareGlass(screenDamage, bounds.Frame(), glass);
 
 	// For a small edit in one frosted surface, present only affected
@@ -1042,7 +1072,7 @@ Compositor::SetSwitcher(Window* panel, const SwitcherSlot* slots, int32 count)
 
 Window*
 Compositor::_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
-	DesktopTransition::ScaledLayers& layers, bool force)
+	DesktopTransition::ScaledLayers& layers, bool force, BRect& backdrop)
 {
 	if (fSwitcherToken < 0)
 		return NULL;
@@ -1081,10 +1111,23 @@ Compositor::_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
 	uint32 effects = DesktopSettings(fDesktop).CompositorEffects();
 	bool blur = (effects & kBlurSwitcher) && topmost && panel->CompositeAlpha() == 255
 		&& !panel->IsTransparent();
-	// Reissue even unchanged previews when the entire desktop is rebuilt,
-	// including when a notification appears or goes away outside the panel.
+	if (blur) {
+		backdrop = bounds;
+		const DisplayLayout& layout = fDesktop->Displays();
+		if (layout.SoleEnabledIndex() < 0) {
+			const DisplayInfo* display = layout.DisplayFor(panel->Frame());
+			if (display)
+				backdrop = compositor_pixels(display->frame, scale) & bounds;
+			// During a layout change Deskbar may still be centering the panel.
+			if (!display || !backdrop.Contains(frame)) {
+				blur = false;
+				backdrop = BRect();
+			}
+		}
+	}
+	// Reissue even unchanged previews when rebuilding the backdrop.
 	if (frame != fSwitcherFrame || blur != fBlurredPanel.IsValid()
-		|| bounds != fBlurredBounds)
+		|| backdrop != fBlurredBounds)
 		force = true;
 	fSwitcherFrame = frame;
 	bigtime_t now = system_time();
@@ -1173,7 +1216,7 @@ Compositor::_PrepareGlass(BRegion& damage, BRect bounds, std::vector<Glass>& gla
 			area = compositor_pixels(w->Frame(), scale);
 		}
 		area = area & bounds & w->BufferInterface()->Buffer().Frame();
-		if (area.IsValid())
+		if (area.IsValid() && !area.Intersects(fBlurredBounds))
 			glass.push_back({w, area, false});
 	}
 
@@ -1353,7 +1396,7 @@ Compositor::_PresentPending()
 		sem_id retrace = -1;
 		if (fGPU != NULL && front && damage.CountRects() <= 256
 			&& interface->CanPresentDirect(generation, true, damage,
-				fGPU->SupportsAMDScanout() ? &retrace : NULL)
+				fGPU->SupportsOutputRetrace() ? &retrace : NULL)
 			&& retrace == fPendingRetrace
 			&& fGPU->MatchesScanout(front->Bits(), front->Width(), front->Height(),
 				front->BytesPerRow(), generation)) {
@@ -2166,7 +2209,7 @@ Compositor::_FinishVulkan(const BRegion& damage, uint32 commands)
 		HWInterface* interface = fDesktop->HWInterface();
 		uint32 generation;
 		if (interface->CanPresentDirect(generation, false, damage,
-				gpu.SupportsAMDScanout() ? &fPendingRetrace : NULL)) {
+				gpu.SupportsOutputRetrace() ? &fPendingRetrace : NULL)) {
 			RenderingBuffer* front = interface->FrontBuffer();
 			direct = gpu.ImportScanout(front->Bits(), front->BytesPerRow(), generation);
 		}

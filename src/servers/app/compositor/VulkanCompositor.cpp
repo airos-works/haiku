@@ -1074,6 +1074,24 @@ VulkanCompositor::_Submit()
 }
 
 
+// A KMS mode set may reuse the address, pitch and dimensions. Drop the
+// old display reference, keeping the private composition buffers intact.
+void
+VulkanCompositor::DiscardScanout()
+{
+	if (fPending)
+		return;
+	fReadyToPresent = false;
+	fScanoutBits = nullptr;
+	_Free(fScanout);
+#ifdef __HAIKU__
+	if (fIntel)
+		fIntel->Unbind();
+	fIntelTarget = false;
+#endif
+}
+
+
 bool
 VulkanCompositor::MatchesScanout(const void* bits, uint32_t width, uint32_t height,
 	uint32_t pitch, uint32_t generation) const

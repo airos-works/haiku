@@ -28,6 +28,7 @@
 #include "compositor/VulkanCompositor.h"
 
 
+static const rgb_color kBackground = {24, 33, 46, 255};
 static const bigtime_t kTransitionTime = 190000;
 
 
@@ -93,6 +94,27 @@ WindowOverview::Close()
 }
 
 
+// Preserve the selection by token, but never hit-test a card or drop
+// target left over from a disconnected or rearranged display.
+void
+WindowOverview::DisplaysChanged()
+{
+	if (!Active())
+		return;
+	if (fClosing) {
+		Close();
+		return;
+	}
+	fDragging = false;
+	fPressed = fHoverSpace = -1;
+	fPressedSpace = -2; // Ignore a release from before the change.
+	fDragFrame = BRect();
+	fItems.clear();
+	fSpaces.clear();
+	fDirty = true;
+}
+
+
 void
 WindowOverview::_Redraw(Desktop* desktop)
 {
@@ -154,6 +176,41 @@ WindowOverview::_MoveToWorkspace(Desktop* desktop, int32 token, int32 space)
 		uint32 mask = window->Workspaces() & ~(1u << fWorkspace);
 		desktop->SetWindowWorkspaces(window, mask | (1u << space));
 	}
+}
+
+
+// Grids can have different origins and column counts. Prefer a card
+// straight ahead, then the nearest diagonal one. Tab keeps stacking order.
+int32
+WindowOverview::_Neighbor(int32 index, int32 character) const
+{
+	int32 count = fItems.size();
+	if (index >= count)
+		return 0;
+	bool horizontal = character == B_LEFT_ARROW || character == B_RIGHT_ARROW;
+	int32 sign = character == B_LEFT_ARROW || character == B_UP_ARROW ? -1 : 1;
+	if (!fMultipleDisplays)
+		return (index + count + sign * (horizontal ? 1 : fColumns)) % count;
+
+	auto center = [](BRect rect) {
+		return BPoint((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+	};
+	BPoint origin = center(fItems[index].card);
+	int32 best = index;
+	float distance = 0;
+	for (int32 i = 0; i < count; i++) {
+		BPoint offset = center(fItems[i].card) - origin;
+		float forward = sign * (horizontal ? offset.x : offset.y);
+		if (forward <= 0)
+			continue;
+		float side = horizontal ? offset.y : offset.x;
+		float score = forward * forward + 4 * side * side;
+		if (best == index || score < distance) {
+			best = i;
+			distance = score;
+		}
+	}
+	return best;
 }
 
 
@@ -226,10 +283,12 @@ WindowOverview::Key(Desktop* desktop, BMessage* message, int32 key,
 			case B_TAB:
 				index += (modifiers & B_SHIFT_KEY) ? -1 : 1;
 				break;
-			case B_LEFT_ARROW:	index--; break;
-			case B_RIGHT_ARROW:	index++; break;
-			case B_UP_ARROW:	index -= fColumns; break;
-			case B_DOWN_ARROW:	index += fColumns; break;
+			case B_LEFT_ARROW:
+			case B_RIGHT_ARROW:
+			case B_UP_ARROW:
+			case B_DOWN_ARROW:
+				index = _Neighbor(index, character);
+				break;
 			default: return true;
 		}
 		fSelection = fItems[(index + count) % count].token;
@@ -258,9 +317,9 @@ WindowOverview::Mouse(Desktop* desktop, BMessage* message, BPoint where)
 			token = item.token;
 	}
 	int32 space = -1;
-	for (size_t i = 0; i < fSpaces.size(); i++) {
-		if (fSpaces[i].Contains(where))
-			space = i;
+	for (const Space& target : fSpaces) {
+		if (target.frame.Contains(where))
+			space = target.index;
 	}
 
 	if (message->what == B_MOUSE_DOWN) {
@@ -407,8 +466,8 @@ WindowOverview::Prepare(Desktop* desktop, RenderingBuffer* target,
 		fPressed = -1;
 		fDirty = true;
 	}
-	if (fDirty || (int32)fSpaces.size() != DesktopSettings(desktop).WorkspacesCount()) {
-		if (!_Layout(desktop))
+	if (fDirty || fSpaceCount != DesktopSettings(desktop).WorkspacesCount()) {
+		if (!_Layout(desktop, windows))
 			return false;
 		fDirty = false;
 		fRevision++;
@@ -428,9 +487,20 @@ WindowOverview::Prepare(Desktop* desktop, RenderingBuffer* target,
 	if (fDragging) {
 		// Keep the workspace numbers visible even at the very top edge.
 		BPoint point = fDragPoint;
-		if (!fSpaces.empty())
-			point.y = std::max(point.y, fSpaces.back().bottom);
-		dragFrame = drag_frame(dragSource, point, scale, fWidth, fHeight);
+		BRect bounds(0, 0, fWidth - 1, fHeight - 1);
+		const DisplayInfo* display = desktop->Displays().DisplayNearest(
+			BPoint(point.x / scale, point.y / scale));
+		if (display && fMultipleDisplays)
+			bounds = bounds & compositor_pixels(display->frame, scale);
+		if (!bounds.IsValid())
+			return false;
+		for (const Space& target : fSpaces) {
+			if (bounds.Contains(target.frame))
+				point.y = std::max(point.y, target.frame.bottom);
+		}
+		dragFrame = drag_frame(dragSource, point - bounds.LeftTop(), scale,
+			bounds.IntegerWidth() + 1, bounds.IntegerHeight() + 1);
+		dragFrame.OffsetBy(bounds.LeftTop());
 	}
 
 	// Restore the previews under the old and new positions. The thumbnail
@@ -460,7 +530,7 @@ box(int32 x, int32 y, int32 width, int32 height)
 
 
 bool
-WindowOverview::_Layout(Desktop* desktop)
+WindowOverview::_Layout(Desktop* desktop, const std::vector<Window*>& windows)
 {
 	if (fBackdrop == NULL)
 		fBackdrop = new(std::nothrow) BitmapDrawingEngine();
@@ -470,6 +540,49 @@ WindowOverview::_Layout(Desktop* desktop)
 	rgb_color desktopColor = desktop->CurrentBackgroundColor();
 	fDesktopColor = 0xff000000u | (desktopColor.red << 16)
 		| (desktopColor.green << 8) | desktopColor.blue;
+	const BRect bounds = box(0, 0, fWidth, fHeight);
+	fBackdrop->SetDrawingMode(B_OP_COPY);
+	fBackdrop->FillRect(bounds, kBackground);
+	fSpaces.clear();
+	fSpaceCount = DesktopSettings(desktop).WorkspacesCount();
+
+	// Pick the display containing the largest part of each window. Keep
+	// fItems in the same order as windows for drawing and activation.
+	const DisplayLayout& layout = desktop->Displays();
+	fMultipleDisplays = layout.SoleEnabledIndex() < 0;
+	std::vector<Item*> items;
+	if (!fMultipleDisplays) {
+		for (Item& item : fItems)
+			items.push_back(&item);
+		return _LayoutDisplay(desktop, bounds, items);
+	}
+
+	std::vector<const DisplayInfo*> owners;
+	for (Window* window : windows)
+		owners.push_back(layout.DisplayFor(window->Frame()));
+	for (int32 i = 0; i < layout.CountDisplays(); i++) {
+		const DisplayInfo* display = layout.DisplayAt(i);
+		if (!display->IsEnabled() || display->IsMirror())
+			continue;
+		BRect frame = compositor_pixels(display->frame, fScale) & bounds;
+		items.clear();
+		for (size_t j = 0; j < owners.size(); j++) {
+			if (owners[j] == display)
+				items.push_back(&fItems[j]);
+		}
+		if (!frame.IsValid() || !_LayoutDisplay(desktop, frame, items))
+			return false;
+	}
+	return !fSpaces.empty();
+}
+
+
+bool
+WindowOverview::_LayoutDisplay(Desktop* desktop, BRect display,
+	const std::vector<Item*>& items)
+{
+	int32 displayWidth = display.IntegerWidth() + 1;
+	int32 displayHeight = display.IntegerHeight() + 1;
 	BitmapDrawingEngine& engine = *fBackdrop;
 	DesktopSettings settings(desktop);
 	ServerFont font;
@@ -481,7 +594,7 @@ WindowOverview::_Layout(Desktop* desktop)
 	int32 gap = std::max(4, unit / 2);
 	int32 border = std::max(2, unit / 7);
 
-	const rgb_color background = {24, 33, 46, 255};
+	const rgb_color background = kBackground;
 	const rgb_color card = {41, 54, 71, 255};
 	const rgb_color accent = {255, 206, 67, 255};
 	const rgb_color text = {235, 241, 249, 255};
@@ -489,7 +602,6 @@ WindowOverview::_Layout(Desktop* desktop)
 
 	engine.SetDrawingMode(B_OP_COPY);
 	engine.SetFont(font);
-	engine.FillRect(box(0, 0, fWidth, fHeight), background);
 
 	auto label = [&](BString title, BRect rect, rgb_color ink, rgb_color paper) {
 		if (rect.Width() < unit || rect.Height() < unit - 1)
@@ -505,22 +617,21 @@ WindowOverview::_Layout(Desktop* desktop)
 
 	// A workspace is represented by its desktop color and window positions.
 	// Wrap on smaller displays so each number stays readable.
-	int32 count = settings.WorkspacesCount();
+	int32 count = fSpaceCount;
 	if (count < 1 || unit <= 0)
 		return false;
-	int32 across = std::min(count, std::max(1, (fWidth - 2 * gap) / (5 * unit)));
+	int32 across = std::min(count, std::max(1, (displayWidth - 2 * gap) / (5 * unit)));
 	int32 rows = (count + across - 1) / across;
-	int32 step = std::min(9 * unit, (fWidth - gap) / across);
-	int32 height = std::min(step * 5 / 8, fHeight / (4 * rows));
+	int32 step = std::min(9 * unit, (displayWidth - gap) / across);
+	int32 height = std::min(step * 5 / 8, displayHeight / (4 * rows));
 	if (height < unit + gap)
 		return false;
-	fSpaces.resize(count);
 	for (int32 i = 0; i < count; i++) {
 		int32 row = i / across;
-		int32 start = (fWidth - std::min(across, count - row * across) * step) / 2;
-		BRect rect = box(start + (i % across) * step + gap / 2,
-			unit + row * (height + gap), step - gap, height);
-		fSpaces[i] = rect;
+		int32 start = (displayWidth - std::min(across, count - row * across) * step) / 2;
+		BRect rect = box(display.left + start + (i % across) * step + gap / 2,
+			display.top + unit + row * (height + gap), step - gap, height);
+		fSpaces.push_back({rect, i});
 		bool active = i == fWorkspace;
 		if (active || fHoverSpace == i) {
 			engine.FillRect(rect.InsetByCopy(-border, -border),
@@ -556,25 +667,28 @@ WindowOverview::_Layout(Desktop* desktop)
 	}
 
 	int32 top = unit + rows * (height + gap) + gap;
-	int32 room = fHeight - top - 3 * unit;
-	int32 n = fItems.size();
+	int32 room = displayHeight - top - 3 * unit;
+	BRect footer = box(display.left + unit, display.bottom + 1 - 3 * unit,
+		displayWidth - 2 * unit, 3 * unit);
+	int32 n = items.size();
 	if (n == 0) {
-		label("No windows here", box(0, top, fWidth, room), text, background);
+		label("No windows here", box(display.left, display.top + top, displayWidth, room),
+			text, background);
 		label("Click a workspace or press its number     •     Esc to cancel",
-			box(unit, fHeight - 3 * unit, fWidth - 2 * unit, 3 * unit), muted, background);
+			footer, muted, background);
 		return true;
 	}
 	float best = 0;
 	for (int32 columns = 1; columns <= n; columns++) {
 		int32 lines = (n + columns - 1) / columns;
-		float score = std::min(fWidth / (1.5f * columns),
+		float score = std::min(displayWidth / (1.5f * columns),
 			float(room / lines - 2 * unit));
 		if (score > best) {
 			fColumns = columns;
 			best = score;
 		}
 	}
-	int32 cellWidth = (fWidth - 2 * gap) / fColumns;
+	int32 cellWidth = (displayWidth - 2 * gap) / fColumns;
 	int32 cellHeight = room / ((n + fColumns - 1) / fColumns);
 	if (best <= 0 || cellWidth < 4 * unit || cellHeight < 4 * unit)
 		return false;
@@ -586,11 +700,12 @@ WindowOverview::_Layout(Desktop* desktop)
 	};
 	int32 radius = gap + border;
 	for (int32 i = 0; i < n; i++) {
-		Item& item = fItems[i];
+		Item& item = *items[i];
 		int32 row = i / fColumns;
-		int32 items = std::min(fColumns, n - row * fColumns);
-		int32 x = (fWidth - items * cellWidth) / 2 + (i % fColumns) * cellWidth;
-		BRect cell = box(x, top + row * cellHeight, cellWidth, cellHeight);
+		int32 inRow = std::min(fColumns, n - row * fColumns);
+		int32 x = display.left + (displayWidth - inRow * cellWidth) / 2
+			+ (i % fColumns) * cellWidth;
+		BRect cell = box(x, display.top + top + row * cellHeight, cellWidth, cellHeight);
 		int32 w = item.source.IntegerWidth() + 1;
 		int32 h = item.source.IntegerHeight() + 1;
 		float zoom = std::min(1.0f, std::min((cellWidth - 4.0f * gap) / w,
@@ -645,8 +760,7 @@ WindowOverview::_Layout(Desktop* desktop)
 		else
 			hint = "Drag to another workspace     •     Release here to cancel";
 	}
-	label(hint, box(unit, fHeight - 3 * unit, fWidth - 2 * unit, 3 * unit),
-		fDragging ? accent : muted, background);
+	label(hint, footer, fDragging ? accent : muted, background);
 	return true;
 }
 

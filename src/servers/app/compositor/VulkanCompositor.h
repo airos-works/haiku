@@ -77,12 +77,14 @@ public:
 	bool Blur(PresentRect rect);
 	// The benchmark can leave the frame on the device to isolate readback.
 	bool Finish(bool readBack = true);
-	// Import the display owned by the accelerant. Identity changes on a mode set,
-	// even when the dimensions stay the same. Call after Begin().
+	// Discard the old display between frames, even on same-size mode sets.
+	void DiscardScanout();
+	// Import the display owned by the accelerant after Begin().
 	bool ImportScanout(const void* bits, uint32_t pitch, uint32_t generation);
 	bool MatchesScanout(const void* bits, uint32_t width, uint32_t height,
 		uint32_t pitch, uint32_t generation) const;
 	bool Present(const PresentRect* rects, uint32_t count);
+	bool SupportsOutputRetrace() const { return fUseAMD || fUseIntel; }
 	bool SupportsAMDScanout() const { return fUseAMD; }
 	bool SupportsIntelScanout() const { return fUseIntel; }
 	bool IsDiscrete() const { return fDiscrete; }

@@ -65,6 +65,7 @@ public:
 			// when it gives the screen back with ScreenReleased().
 			void				ScreenTaken();
 			void				ScreenReleased();
+			void				DisplaysChanged();
 
 			// To be called with the window lock held for writing, when the
 			// clipping of the windows has been rebuilt: finds out what has
@@ -140,7 +141,8 @@ private:
 			bool				_DrawSnapPreview(RenderingBuffer* target,
 									VulkanCompositor* gpu);
 			Window*				_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
-									DesktopTransition::ScaledLayers& layers, bool force);
+									DesktopTransition::ScaledLayers& layers, bool force,
+									BRect& backdrop);
 			void				_PrepareGlass(BRegion& damage, BRect bounds,
 									std::vector<Glass>& glass);
 			void				_DrawGlassBands(const BRegion& damage, BRegion& background);

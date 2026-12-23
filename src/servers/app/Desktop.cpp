@@ -4573,6 +4573,9 @@ Desktop::_ScreenChanged(Screen* screen)
 		_UpdateInputBounds(screen->Frame());
 	}
 
+	if (fCompositor.IsSet())
+		fCompositor->DisplaysChanged();
+
 	// windows that would be left where no monitor is come along
 	_KeepWindowsOnDisplays(previousScreen);
 

@@ -566,7 +566,20 @@ public:
 				CHECK(output[y * stride + x] == (inside ? image[y * width + x] : guard));
 			}
 		}
-		gpu._Free(gpu.fScanout);
+		// Reconfigure after blending but before the copy to the display.
+		// A pending submission still owns the old target until its fence.
+		CHECK(gpu.Begin(width, height, 0));
+		d.op = GPU::FILL;
+		d.color = guard;
+		CHECK(gpu.Dispatch(d) && gpu.Finish(false));
+		gpu.fPending = true;
+		gpu.DiscardScanout();
+		CHECK(gpu.MatchesScanout(image.data(), width, height, stride * 4, 1));
+		gpu.fPending = false;
+		gpu.DiscardScanout();
+		CHECK(!gpu.MatchesScanout(image.data(), width, height, stride * 4, 1));
+		CHECK(!gpu.fReadyToPresent && !gpu.fScanout.handle && !gpu.fScanoutBits);
+		CHECK(!gpu.Present(rects, 2));
 		printf("PASS: clipped presentation, padded stride, mode change and guards\n");
 	}
 };

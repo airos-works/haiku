@@ -44,6 +44,7 @@ All rights reserved.
 #include <strings.h>
 
 #include <AppServerLink.h>
+#include <InterfacePrivate.h>
 #include <MessengerPrivate.h>
 #include <ServerProtocol.h>
 
@@ -397,6 +398,7 @@ private:
 
 	TSwitchManager* fManager;
 	std::vector<Card> fCards;
+	BRect fDisplay;
 	int32 fGap;
 	int32 fLine;
 	bigtime_t fNextCheck = 0;
@@ -469,7 +471,21 @@ TPreviewView::Refresh(bool resize, bool forward)
 	be_plain_font->GetHeight(&height);
 	fLine = (int32)ceilf(height.ascent + height.descent + height.leading);
 	fGap = std::max(5, fLine / 2);
-	BRect screen = BScreen(Window()).Frame();
+	// Follow BWindow's placement rule when opening. Keep the same
+	// monitor while cycling, even when the pointer travels to another.
+	if (resize || !fDisplay.IsValid()) {
+		BRect reference = Window()->Frame();
+		if (Window()->IsHidden()) {
+			BPoint where;
+			uint32 buttons;
+			if (get_mouse(&where, &buttons) == B_OK)
+				reference = BRect(where, where);
+		}
+		if (BPrivate::get_display_frame(reference, false, fDisplay) != B_OK
+			|| !fDisplay.IsValid())
+			fDisplay = BScreen(Window()).Frame();
+	}
+	BRect screen = fDisplay;
 	int32 room = screen.IntegerWidth() - 4 * fGap;
 	int32 slots = std::max(1, std::min(5, room / (11 * fLine)));
 	int32 count = std::min(int32(groups.size()), slots);
@@ -2058,7 +2074,11 @@ TSwitcherWindow::ScreenChanged(BRect screenFrame, color_space)
 void
 TSwitcherWindow::WorkspaceActivated(int32, bool active)
 {
-	if (active)
+	if (!active)
+		return;
+	if (fLive)
+		fPreview->Refresh(true);
+	else
 		CenterWindow(BScreen(B_MAIN_SCREEN_ID).Frame(), Frame().Size());
 }
 

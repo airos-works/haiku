@@ -14,13 +14,13 @@ class IntelScanout {
 public:
 	~IntelScanout();
 	void* Allocate(size_t size);
+	void Unbind();
 	bool Bind(uint32 device, uint32 width, uint32 height, uint32 pitch);
 	bool Present(const VulkanCompositor::PresentRect* rects, uint32 count,
 		bool& pending, uint64 timeout);
 
 private:
 	bool _Bind(uint32 device, uint32 width, uint32 height, uint32 pitch);
-	void _Close();
 
 	area_id fArea = -1;
 	void* fAddress = nullptr;

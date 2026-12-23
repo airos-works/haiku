@@ -22,6 +22,7 @@
 	up again.
 
 	With --scan, exercise predicted scan timing and report CPU per flush.
+	With --outputs, check direct presentation across display changes.
 	Prints what it checked; exits 0 when all passed, 1 otherwise. Every wait
 	has a deadline.
 */
@@ -487,6 +488,116 @@ test_scan()
 }
 
 
+// Two independently clocked outputs share one framebuffer. The address
+// and dimensions stay constant as the right output moves or disappears.
+class OutputInterface : public FakeInterface {
+public:
+	OutputInterface()
+	{
+		fHardwareCursorEnabled = true;
+	}
+
+	~OutputInterface()
+	{
+		delete_sem(fSecond);
+	}
+
+	RenderingBuffer* FrontBuffer() const override { return &fRGB; }
+
+	status_t GetDisplayOutputs(display_output** outputs, uint32* count) override
+	{
+		display_output* list = (display_output*)calloc(2, sizeof(display_output));
+		if (!list)
+			return B_NO_MEMORY;
+		for (int32 i = 0; i < 2; i++) {
+			list[i].id = i + 1;
+			list[i].flags = B_DISPLAY_OUTPUT_ENABLED;
+			list[i].x = i * fSplit;
+			list[i].y = i * 60;
+			list[i].width = i ? kWidth - fSplit : fSplit;
+			list[i].height = kHeight - list[i].y;
+		}
+		*outputs = list;
+		*count = fSplit == kWidth ? 1 : 2;
+		return B_OK;
+	}
+
+	sem_id OutputRetraceSemaphore(uint32 id) override
+	{
+		return id == 1 ? RetraceSemaphore() : fSecond;
+	}
+
+	bool CanPresent(uint32& generation, bool idle, const BRegion& damage, sem_id* retrace)
+	{
+		LockExclusiveAccess();
+		bool result = CanPresentDirect(generation, idle, damage, retrace);
+		UnlockExclusiveAccess();
+		return result;
+	}
+
+	void Arrange(uint32 split)
+	{
+		LockExclusiveAccess();
+		fSplit = split;
+		_UpdateFlushTargets();
+		UnlockExclusiveAccess();
+	}
+
+private:
+	struct RGBBuffer : MallocBuffer {
+		RGBBuffer() : MallocBuffer(kWidth, kHeight) {}
+		color_space ColorSpace() const override { return B_RGB32; }
+	};
+
+	mutable RGBBuffer fRGB;
+	sem_id fSecond = create_sem(0, "second output");
+	uint32 fSplit = kWidth / 2;
+};
+
+
+static void
+test_outputs()
+{
+	OutputInterface interface;
+	if (interface.Start() != B_OK) {
+		check(false, "start simulated displays");
+		return;
+	}
+	BRegion left(BRect(0, 0, 319, 479));
+	BRegion right(BRect(320, 60, 639, 479));
+	BRegion patch(BRect(330, 70, 350, 100));
+	BRegion gap(BRect(320, 30, 350, 59));
+	BRegion both(left);
+	both.Include(&right);
+	uint32 first = 0, generation = 0;
+	sem_id retrace = -1;
+	check(interface.CanPresent(first, false, left, &retrace)
+		&& retrace == interface.OutputRetraceSemaphore(1), "left output retrace");
+	check(interface.CanPresent(generation, true, right, &retrace)
+		&& retrace == interface.OutputRetraceSemaphore(2) && generation == first,
+		"right output retrace");
+	check(!interface.CanPresent(generation, false, right, NULL),
+		"require output timing on a shared framebuffer");
+	check(!interface.CanPresent(generation, false, both, &retrace)
+		&& !interface.CanPresent(generation, false, gap, &retrace),
+		"spanning and off-display damage use buffered presentation");
+	interface.Arrange(400);
+	check(interface.CanPresent(generation, true, patch, &retrace)
+		&& generation != first && retrace == interface.OutputRetraceSemaphore(1),
+		"rearrangement invalidates the generation and changes the owning output");
+	first = generation;
+	interface.Arrange(kWidth);
+	check(interface.CanPresent(generation, true, both, &retrace)
+		&& generation != first && retrace < 0, "unplug returns to screen retrace");
+	first = generation;
+	interface.Arrange(kWidth / 2);
+	check(interface.CanPresent(generation, true, patch, &retrace)
+		&& generation != first && retrace == interface.OutputRetraceSemaphore(2),
+		"reconnect restores the second output retrace");
+	interface.Shutdown();
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -496,6 +607,11 @@ main(int argc, char** argv)
 	// nothing here may hang for good
 	alarm(60);
 	signal(SIGALRM, crashed);
+
+	if (argc == 2 && strcmp(argv[1], "--outputs") == 0) {
+		test_outputs();
+		return sFailures == 0 ? 0 : 1;
+	}
 
 	if (argc == 2 && strcmp(argv[1], "--scan") == 0) {
 		test_scan();

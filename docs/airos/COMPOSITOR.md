@@ -106,16 +106,21 @@ live window buffers within the focused panel using the existing Vulkan or
 CPU path. No screenshots cross the process boundary. New and newly
 selected previews fade and grow over 140 ms, then update with damage.
 
-By default the live switcher blurs the desktop behind it.
-The compositor draws the complete desktop behind the panel, averages
+The live switcher opens on the monitor under the pointer. Moving the
+pointer or cycling applications keeps it there. A display change recenters
+the panel within its current monitor or the one it moved to.
+
+By default only the monitor with the switcher gets a blurred backdrop.
+The compositor draws that monitor's desktop behind the panel, averages
 8×8 pixel blocks, applies a separable five-tap binomial filter, then
 expands the result with bilinear interpolation. The switcher shadow,
 panel, labels and live previews are drawn last. Vulkan uses two small
 scratch images after the output pixels and keeps the result on the GPU
 for direct presentation. The CPU fallback uses the same integer filters.
 
-The blurred desktop stays still while the previews update. Cycling cards
-redraws only the panel. Resizing the panel or changing the display
+The blurred desktop stays still while the previews update. Other
+monitors keep updating, including direct windows. Cycling cards redraws
+only the panel. Resizing the panel or changing the display
 rebuilds the backdrop. Dismissing the switcher or opening a window above
 it restores the current desktop from the window buffers. The classic
 switcher and quick taps skip the effect.
@@ -135,6 +140,13 @@ current workspace. **Ctrl+Shift+F9** limits the grid to the focused app.
 Use Tab, Shift+Tab or the arrows to select a window, then press Enter or
 Space. Clicking a preview also activates it. Esc, Ctrl+F9 or clicking the
 background dismisses the grid without changing focus.
+
+Each extended display has its own grid and workspace strip. A window
+straddling displays appears once, on the display containing most of it.
+Mirrors share their source's grid. Arrow keys navigate by preview position
+across displays. Tab and Shift+Tab follow stacking order. If the layout
+changes during Overview, the grids are rebuilt and any drag is canceled.
+The selected window stays selected if it is still available.
 
 The **Show All Windows** media key also toggles Overview. On the ThinkPad
 X12 Detachable Gen 1 folio, tap the notification key on **F9** with Fn Lock
@@ -414,14 +426,16 @@ enabled output.
   and a single render node. KMS rounds framebuffer allocations up to
   64×16 pixels and can reuse a larger allocation after a mode change.
   Validate the actual pitch, storage and visible extent before binding.
-  Direct updates on multiple displays must fit entirely inside one
-  output. Wait for that output's retrace, then recheck the semaphore,
-  generation and pending copies. Spanning updates keep the per-output
-  shadow queues. No host pointer import or driver setting is required.
+  No host pointer import or driver setting is required.
 * **NVIDIA** uses `nvidia_rm.accelerant` and the private Haiku NVK scanout
   import ABI also used by [Zink and vkbench](../x399-workstation/tests/vk_haiku_scanout.h).
   The framebuffer becomes a Vulkan storage buffer and the private working
   image stays in VRAM.
+
+On Intel and AMD, direct updates on multiple displays must fit entirely
+inside one independently timed output. Wait for that output's retrace,
+then recheck the semaphore, generation and pending copies. Spanning
+updates keep the per-output shadow queues.
 
 1. Check dimensions, pitch and allocation size. Cache the target by
    framebuffer address, dimensions, pitch and display generation.
@@ -438,6 +452,40 @@ enabled output.
    to a software cursor recover them on demand. If the display changes before
    the copy or the copy fails, redraw the damage from window buffers on the
    CPU. A timed-out driver can still have work in flight.
+
+### Reconfiguring displays (23 December 2026)
+
+When the desktop changes the layout, the compositor discards any frame
+waiting for retrace and drops the old scanout binding after GPU work has
+finished. It clears cached direct comparisons, transitions, snap previews
+and blur geometry. The next scene rebuild repaints the whole drawing
+buffer even when its dimensions and address stay the same.
+
+Run `device_copy_retry_test --outputs` to check output selection and
+buffered fallback with simulated retrace semaphores. It passed in QEMU
+for independent outputs, a gap, spanning damage, a moved boundary,
+removal and reconnection. Run `compositor_display_change_test` and change
+the layout or scale within 30 seconds, keeping its sample visible. The
+test expects a stop and a buffer reset, draws a new color through the
+replacement mapping and checks it in a screen capture. QEMU passed
+both 100% to 150% and the return to 100%, along with the bitmap, direct
+clip, resize and transition checks at both scales.
+
+The offscreen Vulkan test now discards a completed frame before the
+display copy, checks that an in-flight mapping is retained and rejects
+presentation against the discarded target. It passed with llvmpipe
+and Iris Xe on the X12, including all 10,087,704 reference pixels.
+The X12 had one active display. Its installed desktop was unchanged.
+
+A temporary QEMU fixture divided a 1280×800 framebuffer into a 640×800
+display and a 640×640 display starting at (640, 160). With windows open,
+the second display moved to (730, 40) and resized to 550×760. The test
+then returned to a single display at 150%. Captures showed separate
+Overview grids, a canceled drag, and the live switcher centered and
+blurred on either display. The direct window passed its capture check
+after the rearrangement and after the second display went away. This
+exercises app_server layout handling. Physical connector changes and
+independent refresh rates still need testing on hardware.
 
 ## Measurements on 21 December 2026
 
@@ -1205,7 +1253,8 @@ and AMD hardware before integration.
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
 Terminal vulkan_compositor_test vulkan_scanout_test compositor_bitmap_copy_test
-delayed_message_test compositor_direct_clip_test
+delayed_message_test device_copy_retry_test compositor_direct_clip_test
+compositor_display_change_test
 compositor_transition_test compositor_resize_test compositor_latency_test`.
 On x86_64 with Mesa also build `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.

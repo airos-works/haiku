@@ -12,7 +12,7 @@
 
 IntelScanout::~IntelScanout()
 {
-	_Close();
+	Unbind();
 	if (fArea >= 0)
 		delete_area(fArea);
 }
@@ -29,7 +29,7 @@ IntelScanout::Allocate(size_t size)
 
 
 void
-IntelScanout::_Close()
+IntelScanout::Unbind()
 {
 	if (fFd >= 0) {
 		I915::DestroyBuffer(fFd, fBatch);
@@ -42,10 +42,10 @@ IntelScanout::_Close()
 bool
 IntelScanout::Bind(uint32 device, uint32 width, uint32 height, uint32 pitch)
 {
-	_Close();
+	Unbind();
 	if (_Bind(device, width, height, pitch))
 		return true;
-	_Close();
+	Unbind();
 	return false;
 }
 

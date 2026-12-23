@@ -27,6 +27,7 @@ public:
 								~WindowOverview();
 			bool				Active() const { return atomic_get(&fActive) != 0; }
 			void				Close();
+			void				DisplaysChanged();
 			void				Cancel() { atomic_set(&fCancelled, 1); }
 			bool				Key(Desktop* desktop, BMessage* message,
 									int32 key, int32 modifiers, bool toggle);
@@ -52,7 +53,15 @@ private:
 				BRect			preview;
 			};
 
-			bool				_Layout(Desktop* desktop);
+			struct Space {
+				BRect			frame;
+				int32			index;
+			};
+
+			bool				_Layout(Desktop* desktop, const std::vector<Window*>& windows);
+			bool				_LayoutDisplay(Desktop* desktop, BRect display,
+									const std::vector<Item*>& items);
+			int32				_Neighbor(int32 index, int32 character) const;
 			void				_Redraw(Desktop* desktop);
 			void				_Activate(Desktop* desktop, int32 token);
 			void				_SwitchWorkspace(Desktop* desktop, int32 space);
@@ -84,7 +93,9 @@ private:
 			uint64				fRevision = 0;
 			BitmapDrawingEngine* fBackdrop = NULL;
 			std::vector<Item>	fItems;
-			std::vector<BRect>	fSpaces;
+			std::vector<Space>	fSpaces;
+			int32				fSpaceCount = 0;
+			bool				fMultipleDisplays = false;
 };
 
 #endif
