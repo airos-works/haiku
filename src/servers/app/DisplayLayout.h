@@ -116,8 +116,9 @@ public:
 									const display_timing* timing = NULL);
 
 			// what to do with it
-			void				Configure(const BMessage& saved,
-									bool keepCurrent);
+			bool				Configure(const BMessage& saved,
+									bool keepCurrent,
+									HWInterface* fallback = NULL);
 			status_t			ApplyRequest(const BMessage& request);
 			void				GetConfigs(
 									std::vector<display_output_config>& configs)

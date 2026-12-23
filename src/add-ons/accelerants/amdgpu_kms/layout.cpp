@@ -408,7 +408,8 @@ hotplug_thread(void*)
 				continue;
 			}
 			// Links that are trained again (waking up, for one) raise hot
-			// plug events too: only a different set of monitors matters.
+			// plug events too. Ignore them if the monitors and mode counts
+			// stayed the same.
 			if (!connected_outputs_changed()) {
 				debug_printf("amdgpu_kms: hot plug event, the same monitors\n");
 				continue;

@@ -124,7 +124,9 @@ GetConnector(int fd, uint32 id, Connector& connector)
 
 	drm_mode_get_connector get = {};
 	get.connector_id = id;
-	get.count_modes = min_c(counts.count_modes, kMaxModes);
+	// The list can grow between calls. DRM only fills the array when
+	// there is room for the whole list, so offer its full capacity.
+	get.count_modes = kMaxModes;
 	get.count_encoders = min_c(counts.count_encoders, kMaxObjects);
 	get.count_props = propertyCount;
 	get.modes_ptr = (uintptr_t)connector.modes;

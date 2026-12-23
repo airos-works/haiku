@@ -4627,6 +4627,12 @@ Desktop::_ConfigureDisplayLayout(::HWInterface* interface, bool switchMode)
 	fDisplays.Configure(*fSettings->DisplaysMessage(), false);
 
 	status = _SetDisplayLayout(interface, fDisplays, switchMode);
+	// Give custom timings their usual chance first. A missing saved mode
+	// should not cost every other monitor its placement and scale. Retry
+	// only automatic restoration, never a client's explicit mode change.
+	if (status == B_BAD_VALUE
+		&& fDisplays.Configure(*fSettings->DisplaysMessage(), false, interface))
+		status = _SetDisplayLayout(interface, fDisplays, switchMode);
 	if (status != B_OK) {
 		debug_printf("app_server: arranging the displays failed: %s\n",
 			strerror(status));

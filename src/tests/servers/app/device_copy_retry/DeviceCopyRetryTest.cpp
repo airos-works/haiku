@@ -22,7 +22,8 @@
 	up again.
 
 	With --scan, exercise predicted scan timing and report CPU per flush.
-	With --outputs, check direct presentation across display changes.
+	With --outputs, check direct presentation and saved mode recovery
+	across display changes.
 	Prints what it checked; exits 0 when all passed, 1 otherwise. Every wait
 	has a deadline.
 */
@@ -36,6 +37,7 @@
 
 #include <OS.h>
 
+#include "DisplayLayout.h"
 #include "HWInterface.h"
 #include "MallocBuffer.h"
 #include "RenderingBuffer.h"
@@ -555,6 +557,130 @@ private:
 };
 
 
+// The X12 panel and a TV whose high bandwidth modes can be absent at boot.
+class LayoutInterface : public FakeInterface {
+public:
+	static display_timing Mode(uint16 width, uint16 height, float rate)
+	{
+		display_timing timing = {};
+		timing.h_total = timing.h_display = width;
+		timing.v_total = timing.v_display = height;
+		timing.pixel_clock = (uint32)(rate * width * height / 1000);
+		return timing;
+	}
+
+	status_t GetDisplayOutputs(display_output** outputs, uint32* count) override
+	{
+		display_output* list = (display_output*)calloc(2, sizeof(display_output));
+		if (list == NULL)
+			return B_NO_MEMORY;
+		for (int32 i = 0; i < 2; i++) {
+			list[i].id = i + 1;
+			strlcpy(list[i].name, i ? "DP-2" : "eDP-1", sizeof(list[i].name));
+			list[i].flags = B_DISPLAY_OUTPUT_CONNECTED | B_DISPLAY_OUTPUT_ENABLED;
+			list[i].scale = list[i].render_scale = 100;
+			list[i].timing = list[i].native_timing = i
+				? Mode(4096, 2160, 30) : Mode(1920, 1280, 60);
+		}
+		*outputs = list;
+		*count = 2;
+		return B_OK;
+	}
+
+	status_t GetDisplayOutputModes(uint32 id, display_mode** modes,
+		uint32* count) override
+	{
+		if (id != 2 || available == 0)
+			return B_UNSUPPORTED;
+		display_mode* list = (display_mode*)calloc(available, sizeof(display_mode));
+		if (list == NULL)
+			return B_NO_MEMORY;
+		for (uint32 i = 0; i < available; i++)
+			list[i].timing = timings[i];
+		*modes = list;
+		*count = available;
+		return B_OK;
+	}
+
+	display_timing timings[7] = { Mode(4096, 2160, 30), Mode(1920, 1080, 60),
+		Mode(1920, 1080, 119.9), Mode(1920, 1080, 120), Mode(1280, 720, 120),
+		Mode(1920, 1200, 120), Mode(2560, 1440, 120) };
+	uint32 available = 6;
+};
+
+
+static void
+test_saved_modes()
+{
+	LayoutInterface interface;
+	DisplayLayout layout;
+	BMessage saved;
+	for (int32 i = 0; i < 2; i++) {
+		BMessage entry;
+		entry.AddString("key", i ? "connector:DP-2" : "connector:eDP-1");
+		entry.AddString("connector", i ? "DP-2" : "eDP-1");
+		entry.AddInt32("x", i ? 1280 : 0);
+		entry.AddInt32("scale", i ? 100 : 150);
+		entry.AddInt32("width", i ? 2560 : 1920);
+		entry.AddInt32("height", i ? 1440 : 1280);
+		entry.AddFloat("refresh", i ? 120 : 60);
+		entry.AddBool("primary", i == 0);
+		saved.AddMessage("display", &entry);
+	}
+	if (layout.ReadOutputs(&interface) != B_OK) {
+		check(false, "read saved mode test outputs");
+		return;
+	}
+	layout.Configure(saved, false);
+	check(layout.DisplayAt(1)->timing.h_display == 2560,
+		"try the saved resolution first");
+	check(layout.Configure(saved, false, &interface),
+		"replace an unavailable saved size on retry");
+	const DisplayInfo& panel = *layout.DisplayAt(0);
+	const DisplayInfo& tv = *layout.DisplayAt(1);
+	check(panel.primary && panel.scale == 150
+		&& panel.frame == BRect(0, 0, 1279, 852)
+		&& tv.frame == BRect(1280, 0, 3199, 1079) && tv.RefreshRate() == 120,
+		"keep panel scale and choose the largest smaller 16:9 mode at 120 Hz");
+	std::vector<display_output_config> configs;
+	layout.GetConfigs(configs);
+	check(configs.size() == 2 && configs[1].x == 1280 && configs[1].y == 0
+		&& configs[1].timing.h_display == 1920 && configs[1].scale == 100
+		&& configs[0].render_scale == 150 && configs[1].render_scale == 150,
+		"send the reduced mode and original scales to the accelerant");
+	interface.available = 2;
+	check(layout.Configure(saved, false, &interface)
+		&& tv.timing.h_display == 4096 && tv.RefreshRate() == 30,
+		"use preferred mode when no smaller mode keeps the refresh rate");
+	interface.available = 0;
+	check(!layout.Configure(saved, false, &interface)
+		&& tv.timing.h_display == 2560,
+		"do not guess a timing without an output mode list");
+	interface.available = 7;
+	check(!layout.Configure(saved, false, &interface)
+		&& tv.frame == BRect(1280, 0, 3839, 1439) && tv.RefreshRate() == 120,
+		"reconnect restores the saved 1440p mode without a settings change");
+	interface.timings[6] = LayoutInterface::Mode(2560, 1440, 60);
+	check(!layout.Configure(saved, false, &interface)
+		&& tv.timing.h_display == 2560,
+		"leave refresh matching at the requested size to the accelerant");
+	interface.timings[6].flags |= B_TIMING_INTERLACED;
+	check(layout.Configure(saved, false, &interface)
+		&& tv.timing.h_display == 1920,
+		"skip interlaced timings at the saved size");
+	interface.available = 6;
+	BMessage request;
+	BMessage change;
+	change.AddInt32("id", 2);
+	change.AddInt32("mode width", 2560);
+	change.AddInt32("mode height", 1440);
+	change.AddFloat("mode refresh", 120);
+	request.AddMessage("display", &change);
+	check(layout.ApplyRequest(request) == B_OK && tv.timing.h_display == 2560,
+		"pass an explicit mode request through without substitution");
+}
+
+
 static void
 test_outputs()
 {
@@ -609,6 +735,7 @@ main(int argc, char** argv)
 	signal(SIGALRM, crashed);
 
 	if (argc == 2 && strcmp(argv[1], "--outputs") == 0) {
+		test_saved_modes();
 		test_outputs();
 		return sFailures == 0 ? 0 : 1;
 	}

@@ -1070,8 +1070,9 @@ amdgpu_get_brightness(float* brightness)
 }
 
 
-/*!	Whether a monitor came, went or was exchanged for another since the
-	outputs were last probed. */
+/*!	Whether the monitors or the number of modes on a link changed since
+	the outputs were last probed. Link training can expose additional
+	timings without changing the monitor's EDID. */
 bool
 connected_outputs_changed(void)
 {
@@ -1110,7 +1111,8 @@ connected_outputs_changed(void)
 		}
 		bool connected = connector->connected && connector->modeCount > 0;
 		changed = connected != output.connected
-			|| (connected && (connector->edidLength != output.edidLength
+			|| (connected && (connector->modeCount != output.modeCount
+				|| connector->edidLength != output.edidLength
 				|| memcmp(connector->edid, output.edid, output.edidLength)
 					!= 0));
 	}

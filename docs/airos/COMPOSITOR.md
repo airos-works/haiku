@@ -512,6 +512,35 @@ Unplugging the display cable at the X12 and reconnecting it restored all
 The missing modes at boot remain unexplained. Interactive dragging,
 Overview and switcher placement still need a visual check on both screens.
 
+### Restoring a saved layout when the mode list shrinks
+
+A second X12 boot with the LG attached again listed 38 modes. Compared
+with the 46 entries after reconnecting, the missing timings were 2560×1440
+at 120 Hz and seven 4K entries at 50–60 Hz. The list still included
+1920×1080 at 120 Hz. This does not identify which part of the link
+limited the available modes.
+
+On startup or a display change, app_server first tries the saved layout
+at the usual render scales. If the driver rejects it as invalid, app_server
+checks each enabled display for a missing resolution. It retries with the
+largest smaller mode of the same aspect ratio and nominal refresh, or the
+advertised preferred mode if none match. It recalculates frames using the
+saved display scales. Automatic recovery leaves the settings file alone,
+so a later reconnect can restore the original resolution. An explicit
+mode request from Screen or `screenmode` bypasses this retry.
+
+The KMS accelerant also compares mode counts during its existing startup
+and hot-plug checks, even when the monitor identification data stays the
+same. In x86-64 QEMU, `device_copy_retry_test --outputs` verified the
+1080p 120 Hz choice, the panel's 150% scale and restoration of 1440p.
+A separate test with simulated DRM calls verified a change from 38 to
+46 modes between the count and data reads, a drop back to 38, and no
+change notification for stable counts.
+
+A physical test still needs to confirm the fallback on a boot with
+the TV attached and the return to 1440p when the link offers it again.
+Check both outputs with `screenmode -d` before making any manual changes.
+
 ## Measurements on 21 December 2026
 
 ### ThinkPad X12 Detachable
