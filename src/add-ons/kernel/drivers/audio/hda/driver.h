@@ -57,7 +57,10 @@ struct hda_multi;
 */
 struct hda_controller {
 	struct pci_info	pci_info;
-	int32			opened;
+	mutex			open_lock;
+	uint32			open_count;
+	char			display_path[64];
+	int				display_fd;
 	const char*		devfs_path;
 
 	area_id			regs_area;
@@ -84,13 +87,13 @@ struct hda_controller {
 
 	hda_codec*		codecs[HDA_MAX_CODECS + 1];
 	hda_codec*		active_codec;
+	hda_codec*		display_codec;
 	uint32			num_codecs;
 
 	hda_stream*		streams[HDA_MAX_STREAMS];
 	mutex			stream_lock;
 	bool			idle_suspended;
 	uint32			paused_streams;
-	sem_id			buffer_ready_sem;
 	spinlock		interrupt_lock;
 	int32			lost_interrupts;
 
@@ -153,6 +156,7 @@ struct hda_controller {
 	which is can have multiple channels (for stereo or better).
 */
 struct hda_stream {
+	sem_id		buffer_ready_sem;
 	uint32		id;					/* HDA controller stream # */
 	uint32		offset;				/* HDA I/O/B descriptor offset */
 	bool		running;
@@ -290,6 +294,10 @@ struct hda_audio_group {
 
 	hda_multi*		multi;
 
+	sem_id			buffer_ready_sem;
+	mutex			run_lock;
+	uint32			display_pin;
+	bigtime_t		next_display_check;
 	int32			force_stop_count;
 		// buffer_exchange() gives up waiting once this changes
 };
@@ -311,6 +319,8 @@ struct hda_codec {
 	uint8		stepping;
 	uint8		addr;
 
+	bool		opened;
+	bool		intel_display;
 	uint32		quirks;
 
 	sem_id		response_sem;
@@ -399,6 +409,14 @@ typedef struct {
 /* hda_multi_audio.c */
 status_t multi_audio_control(void* cookie, uint32 op, void* arg, size_t length);
 void get_settings_from_file();
+
+void hda_open_display(hda_controller* controller);
+void hda_close_display(hda_controller* controller);
+void hda_enable_display_pins(hda_codec* codec);
+status_t hda_route_display(hda_audio_group* group, bool starting);
+void hda_stop_display(hda_audio_group* group);
+void hda_release_display(hda_controller* controller);
+void hda_stop_group(hda_audio_group* group);
 
 /* hda_controller.c: Basic controller support */
 status_t hda_hw_init(hda_controller* controller);

@@ -344,7 +344,7 @@ stream_handle_interrupt(hda_controller* controller, hda_stream* stream,
 
 	release_spinlock(&stream->lock);
 
-	release_sem_etc(controller->buffer_ready_sem, 1, B_DO_NOT_RESCHEDULE);
+	release_sem_etc(stream->buffer_ready_sem, 1, B_DO_NOT_RESCHEDULE);
 
 	return true;
 }
@@ -837,6 +837,7 @@ hda_stream_new(hda_audio_group* audioGroup, int type)
 
 	stream->buffer_area = B_ERROR;
 	stream->buffer_descriptors_area = B_ERROR;
+	stream->buffer_ready_sem = audioGroup->buffer_ready_sem;
 	stream->type = type;
 	stream->controller = controller;
 	stream->incorrect_position_count = 0;
@@ -1132,6 +1133,10 @@ hda_stream_setup_buffers(hda_audio_group* audioGroup, hda_stream* stream,
 	dprintf("hda: stream: %" B_PRIu32 " fifo size: %d num_io_widgets: %"
 		B_PRIu32 "\n", stream->id, stream->Read16(HDAC_STREAM_FIFO_SIZE),
 		stream->num_io_widgets);
+	// Display power can be off while the media add-on prepares buffers.
+	// Program the converter at stream start, with a live i915 clock.
+	if (audioGroup->codec->intel_display)
+		return B_OK;
 	dprintf("hda: widgets: ");
 
 	hda_codec* codec = audioGroup->codec;
@@ -1547,7 +1552,26 @@ hda_hw_init(hda_controller* controller)
 		}
 	}
 
-	// The stream interrupts go to that codec's streams.
+	// Tiger Lake shares the controller. Keep the primary stream numbers
+	// and give the display its own output descriptor and stream tag.
+	if (controller->num_output_streams >= 2
+		&& controller->num_input_streams + 1 < HDA_MAX_STREAMS) {
+		for (uint32 i = 0; i < HDA_MAX_CODECS; i++) {
+			hda_codec* codec = controller->codecs[i];
+			if (codec == NULL || codec == controller->active_codec
+				|| !codec->intel_display || codec->num_audio_groups == 0)
+				continue;
+			controller->display_codec = codec;
+			hda_stream* stream = codec->audio_groups[0]->playback_stream;
+			stream->id = 3;
+			stream->offset = HDAC_OUTPUT_STREAM_OFFSET(controller, 1);
+			dprintf("hda: display codec %u on %s, stream 3\n",
+				codec->addr, controller->display_path);
+			break;
+		}
+	}
+
+	// The stream interrupts go to the corresponding endpoint.
 	if (controller->active_codec != NULL) {
 		hda_audio_group* audioGroup = controller->active_codec->audio_groups[0];
 		cpu_status state = disable_interrupts();
@@ -1555,6 +1579,10 @@ hda_hw_init(hda_controller* controller)
 		controller->streams[0] = audioGroup->record_stream;
 		controller->streams[controller->num_input_streams]
 			= audioGroup->playback_stream;
+		if (controller->display_codec != NULL) {
+			controller->streams[controller->num_input_streams + 1]
+				= controller->display_codec->audio_groups[0]->playback_stream;
+		}
 		release_spinlock(&controller->interrupt_lock);
 		restore_interrupts(state);
 
@@ -1563,13 +1591,6 @@ hda_hw_init(hda_controller* controller)
 			(unsigned)controller->active_codec->addr,
 			controller->active_codec->vendor_id,
 			controller->active_codec->product_id);
-	}
-
-	controller->buffer_ready_sem = create_sem(0, "hda_buffer_sem");
-	if (controller->buffer_ready_sem < B_OK) {
-		dprintf("hda: failed to create semaphore\n");
-		status = ENODEV;
-		goto corb_rirb_failed;
 	}
 
 	if (controller->active_codec != NULL) {
@@ -1581,8 +1602,6 @@ hda_hw_init(hda_controller* controller)
 
 	dprintf("hda: no active codec\n");
 	status = ENODEV;
-
-	delete_sem(controller->buffer_ready_sem);
 
 corb_rirb_failed:
 	controller->Write32(HDAC_INTR_CONTROL, 0);
@@ -1670,6 +1689,9 @@ hda_hw_stop(hda_controller* controller)
 			hda_stream_stop(controller, controller->streams[index]);
 	}
 
+	if (controller->active_codec->intel_display)
+		return;
+
 	// Power off the audio functions
 	for (uint32 index = 0; index < controller->active_codec->num_audio_groups; index++) {
 		hda_audio_group* audioGroup = controller->active_codec->audio_groups[index];
@@ -1689,11 +1711,6 @@ hda_hw_uninit(hda_controller* controller)
 
 	// Stop all audio streams
 	hda_hw_stop(controller);
-
-	if (controller->buffer_ready_sem >= B_OK) {
-		delete_sem(controller->buffer_ready_sem);
-		controller->buffer_ready_sem = B_ERROR;
-	}
 
 	reset_controller(controller);
 
@@ -1731,8 +1748,10 @@ hda_hw_uninit(hda_controller* controller)
 	for (uint32 index = 0; index < HDA_MAX_CODECS; index++) {
 		if (controller->codecs[index] != NULL)
 			hda_codec_delete(controller->codecs[index]);
+		controller->codecs[index] = NULL;
 	}
 	controller->active_codec = NULL;
+	controller->display_codec = NULL;
 
 	mutex_destroy(&controller->verb_lock);
 	mutex_destroy(&controller->stream_lock);

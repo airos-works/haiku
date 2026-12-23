@@ -11,78 +11,95 @@
 
 #include <kernel.h>
 #include <kdevice_manager.h>
+#include <util/AutoLock.h>
 
 
-/*!	A second opener while the device is in use (by the media add-on), that
-	opened it read only: it may send verbs (HDA_SEND_VERB) and nothing else.
-*/
-struct hda_verb_opener {
+// A read-only diagnostic opener can send verbs while a media client owns
+// the endpoint. All openers pin the controller until their final free().
+struct hda_opener {
 	hda_controller*	controller;
+	hda_codec*		codec;
+	bool			verbs_only;
 };
 
 
-static bool
-is_controller(void* cookie)
+static void
+shutdown_controller(hda_controller* controller)
 {
-	return cookie >= (void*)&gCards[0] && cookie < (void*)&gCards[gNumCards];
+	device_manager_remove_power_hook(hda_power_hook, controller);
+	hda_hw_uninit(controller);
+	hda_close_display(controller);
+}
+
+
+static status_t
+start_controller(hda_controller* controller)
+{
+	if (controller->display_path[0] != 0)
+		hda_open_display(controller);
+
+	status_t status = hda_hw_init(controller);
+	if (status != B_OK) {
+		hda_close_display(controller);
+		return status;
+	}
+
+	if (controller->display_path[0] != 0) {
+		hda_release_display(controller);
+		status = device_manager_add_power_hook(hda_power_hook, controller,
+			"hda");
+		if (status != B_OK) {
+			hda_hw_uninit(controller);
+			hda_close_display(controller);
+			return status;
+		}
+	}
+	get_settings_from_file();
+	return B_OK;
 }
 
 
 static status_t
 hda_open(const char* name, uint32 flags, void** cookie)
 {
-	hda_controller* controller = NULL;
-
 	for (uint32 i = 0; i < gNumCards; i++) {
-		if (strcmp(gCards[i].devfs_path, name) == 0) {
-			controller = &gCards[i];
-			break;
+		hda_controller* controller = &gCards[i];
+		bool display = strcmp(controller->display_path, name) == 0;
+		if (!display && strcmp(controller->devfs_path, name) != 0)
+			continue;
+
+		MutexLocker locker(controller->open_lock);
+		if (controller->open_count == 0) {
+			status_t status = start_controller(controller);
+			if (status != B_OK)
+				return status;
 		}
-	}
 
-	if (controller == NULL)
-		return ENODEV;
-
-	// Reserve the controller before initializing it. It stays reserved
-	// until hda_free() has unmapped the registers, so a new open cannot run
-	// hda_hw_init() while a previous user is still being torn down.
-	if (atomic_test_and_set(&controller->opened, 1, 0) != 0) {
-		if ((flags & O_RWMASK) != O_RDONLY)
+		hda_codec* codec = display ? controller->display_codec
+			: controller->active_codec;
+		if (codec == NULL) {
+			if (controller->open_count == 0)
+				shutdown_controller(controller);
+			return ENODEV;
+		}
+		if (codec->opened && (flags & O_RWMASK) != O_RDONLY)
 			return B_BUSY;
-		hda_verb_opener* opener
-			= (hda_verb_opener*)malloc(sizeof(hda_verb_opener));
-		if (opener == NULL)
+
+		hda_opener* opener = (hda_opener*)malloc(sizeof(hda_opener));
+		if (opener == NULL) {
+			if (controller->open_count == 0)
+				shutdown_controller(controller);
 			return B_NO_MEMORY;
+		}
 		opener->controller = controller;
+		opener->codec = codec;
+		opener->verbs_only = codec->opened;
+		codec->opened = true;
+		controller->open_count++;
 		*cookie = opener;
 		return B_OK;
 	}
-
-	status_t status = hda_hw_init(controller);
-	if (status != B_OK) {
-		atomic_set(&controller->opened, 0);
-		return status;
-	}
-
-	if (controller->pci_info.vendor_id == 0x8086
-		&& controller->pci_info.device_id == 0xa0c8) {
-		// Even in light sleep a running engine interrupts on every buffer.
-		// Pausing its DMA does not reset the controller or the codec.
-		status = device_manager_add_power_hook(hda_power_hook, controller,
-			"hda");
-		if (status != B_OK) {
-			hda_hw_uninit(controller);
-			atomic_set(&controller->opened, 0);
-			return status;
-		}
-	}
-
-	*cookie = controller;
-
-	// optional user-settable buffer frames and count
-	get_settings_from_file();
-
-	return B_OK;
+	return ENODEV;
 }
 
 
@@ -105,9 +122,8 @@ hda_write(void* cookie, off_t position, const void* buffer, size_t* numBytes)
 static status_t
 hda_control(void* cookie, uint32 op, void* arg, size_t length)
 {
-	bool verbsOnly = !is_controller(cookie);
-	hda_controller* controller = verbsOnly
-		? ((hda_verb_opener*)cookie)->controller : (hda_controller*)cookie;
+	hda_opener* opener = (hda_opener*)cookie;
+	hda_controller* controller = opener->controller;
 	if (op == HDA_SEND_VERB) {
 		hda_verb_request request;
 		if (length < sizeof(request) || !IS_USER_ADDRESS(arg)
@@ -126,26 +142,18 @@ hda_control(void* cookie, uint32 op, void* arg, size_t length)
 			return status;
 		return user_memcpy(arg, &request, sizeof(request));
 	}
-	if (verbsOnly)
+	if (opener->verbs_only)
 		return B_NOT_ALLOWED;
-
-	if (controller->active_codec != NULL)
-		return multi_audio_control(controller->active_codec, op, arg, length);
-
-	return B_BAD_VALUE;
+	return multi_audio_control(opener->codec, op, arg, length);
 }
 
 
 static status_t
 hda_close(void* cookie)
 {
-	if (!is_controller(cookie))
-		return B_OK;
-
-	hda_controller* controller = (hda_controller*)cookie;
-	device_manager_remove_power_hook(hda_power_hook, controller);
-	hda_hw_stop(controller);
-
+	hda_opener* opener = (hda_opener*)cookie;
+	if (!opener->verbs_only)
+		hda_stop_group(opener->codec->audio_groups[0]);
 	return B_OK;
 }
 
@@ -153,15 +161,14 @@ hda_close(void* cookie)
 static status_t
 hda_free(void* cookie)
 {
-	if (!is_controller(cookie)) {
-		free(cookie);
-		return B_OK;
-	}
-
-	hda_controller* controller = (hda_controller*)cookie;
-	hda_hw_uninit(controller);
-	atomic_set(&controller->opened, 0);
-
+	hda_opener* opener = (hda_opener*)cookie;
+	hda_controller* controller = opener->controller;
+	MutexLocker locker(controller->open_lock);
+	if (!opener->verbs_only)
+		opener->codec->opened = false;
+	if (--controller->open_count == 0)
+		shutdown_controller(controller);
+	free(opener);
 	return B_OK;
 }
 

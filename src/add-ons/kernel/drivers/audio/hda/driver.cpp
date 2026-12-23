@@ -100,7 +100,13 @@ init_driver(void)
 #endif
 			memset(&gCards[gNumCards], 0, sizeof(hda_controller));
 			gCards[gNumCards].pci_info = info;
-			gCards[gNumCards].opened = 0;
+			mutex_init(&gCards[gNumCards].open_lock, "hda open");
+			gCards[gNumCards].display_fd = -1;
+			if (info.vendor_id == 0x8086 && info.device_id == 0xa0c8) {
+				snprintf(gCards[gNumCards].display_path,
+					sizeof(gCards[gNumCards].display_path),
+					DEVFS_PATH_FORMAT "-hdmi", gNumCards);
+			}
 			sprintf(path, DEVFS_PATH_FORMAT, gNumCards);
 			gCards[gNumCards++].devfs_path = strdup(path);
 
@@ -130,6 +136,7 @@ uninit_driver(void)
 			gCards[i].pci_info.device, gCards[i].pci_info.function, "hda",
 			&gCards[i]);
 #endif
+		mutex_destroy(&gCards[i].open_lock);
 		free((void*)gCards[i].devfs_path);
 		gCards[i].devfs_path = NULL;
 	}
@@ -141,13 +148,14 @@ uninit_driver(void)
 extern "C" const char**
 publish_devices(void)
 {
-	static const char* devs[MAX_CARDS + 1];
-	uint32 i;
-
-	for (i = 0; i < gNumCards; i++)
-		devs[i] = gCards[i].devfs_path;
-
-	devs[i] = NULL;
+	static const char* devs[2 * MAX_CARDS + 1];
+	uint32 count = 0;
+	for (uint32 i = 0; i < gNumCards; i++) {
+		devs[count++] = gCards[i].devfs_path;
+		if (gCards[i].display_path[0] != 0)
+			devs[count++] = gCards[i].display_path;
+	}
+	devs[count] = NULL;
 
 	return devs;
 }

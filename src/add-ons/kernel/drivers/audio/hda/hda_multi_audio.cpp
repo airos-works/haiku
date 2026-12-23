@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <driver_settings.h>
+#include <util/AutoLock.h>
 
 #include "driver.h"
 
@@ -226,7 +227,14 @@ get_description(hda_audio_group* audioGroup, multi_description* data)
 	TRACE("%s: request_channel_count: %" B_PRId32 "\n", __func__,
 		data->request_channel_count);
 
-	if (data->request_channel_count >= (int)(sizeof(sChannels)
+	if (audioGroup->codec->intel_display && data->request_channel_count >= 4) {
+		for (int i = 0; i < 2; i++) {
+			data->channels[i] = sChannels[i];
+			data->channels[i + 2] = sChannels[i];
+			data->channels[i + 2].channel_id = i + 2;
+			data->channels[i + 2].kind = B_MULTI_OUTPUT_BUS;
+		}
+	} else if (data->request_channel_count >= (int)(sizeof(sChannels)
 			/ sizeof(sChannels[0]))) {
 		memcpy(data->channels, &sChannels, sizeof(sChannels));
 	}
@@ -250,7 +258,7 @@ get_description(hda_audio_group* audioGroup, multi_description* data)
 	// force existance of 48kHz if variable rates are not supported
 	if (data->output_rates == 0)
 		data->output_rates = B_SR_48000;
-	if (data->input_rates == 0)
+	if (data->input_rates == 0 && !audioGroup->codec->intel_display)
 		data->input_rates = B_SR_48000;
 
 	data->max_cvsr_rate = 0;
@@ -281,10 +289,9 @@ get_enabled_channels(hda_audio_group* audioGroup, multi_channel_enable* data)
 	if (audioGroup->playback_stream != NULL)
 		outChannels = 2;
 
-	uint32 enable_bits = 0;
 	uint32 maxChannels = min_c(32, inChannels + outChannels);
 	for (uint32 i = 0; i < maxChannels; i++)
-		B_SET_CHANNEL(&enable_bits, i, true);
+		B_SET_CHANNEL(data->enable_bits, i, true);
 
 	return B_OK;
 }
@@ -320,6 +327,10 @@ get_global_format(hda_audio_group* audioGroup, multi_format_info* data)
 static status_t
 set_global_format(hda_audio_group* audioGroup, multi_format_info* data)
 {
+	if (audioGroup->codec->intel_display
+		&& (data->output.format != B_FMT_16BIT || data->output.rate != B_SR_48000))
+		return B_BAD_VALUE;
+
 	// TODO: it looks like we're not supposed to fail; fix this!
 #if 0
 	if ((data->output.format & audioGroup->supported_formats) == 0)
@@ -921,6 +932,11 @@ list_mix_controls(hda_audio_group* audioGroup, multi_mix_control_info* mmci)
 	if (mmci->control_count < 24)
 		return B_ERROR;
 
+	if (audioGroup->codec->intel_display) {
+		// No analog input or hardware gain controls on this endpoint.
+		mmci->control_count = 0;
+		return B_OK;
+	}
 	if (hda_create_controls_list(audioGroup->multi) < B_OK)
 		return B_ERROR;
 	if (audioGroup->multi->control_count > (uint32)mmci->control_count)
@@ -1358,6 +1374,15 @@ get_buffers(hda_audio_group* audioGroup, multi_buffer_list* data)
 
 	data->flags = B_MULTI_BUFFER_PLAYBACK | B_MULTI_BUFFER_RECORD;
 
+	if (audioGroup->codec->intel_display) {
+		if (data->return_playback_channels != 2)
+			return B_BAD_VALUE;
+		data->flags = B_MULTI_BUFFER_PLAYBACK;
+		data->return_record_buffers = 0;
+		data->return_record_channels = 0;
+		data->return_record_buffer_size = 0;
+	}
+
 	// The channel counts come from userland and size arrays on the stack
 	// below. A stream format holds 1 to 16 channels (CHAN, bits 3:0, HDA
 	// specification 1.0a, page 61).
@@ -1468,11 +1493,29 @@ buffer_exchange(hda_audio_group* audioGroup, multi_buffer_info* data)
 	if (audioGroup->playback_stream == NULL)
 		return B_ERROR;
 
+	if (audioGroup->playback_stream->buffer_area < 0
+		|| audioGroup->playback_stream->buffer_descriptors_area < 0)
+		return B_NO_INIT;
+
+	// A force-stop may arrive on another thread. Serialize the start
+	// (including the display power reference), never the wait for DMA.
+	MutexLocker locker(audioGroup->run_lock);
+	int32 forceStopCount = atomic_get(&audioGroup->force_stop_count);
+	if (audioGroup->codec->intel_display) {
+		err = hda_route_display(audioGroup, !audioGroup->playback_stream->running);
+		if (err != B_OK)
+			return err;
+	}
 	if (!audioGroup->playback_stream->running) {
 		hda_codec_stream_started(audioGroup->codec,
 			audioGroup->playback_stream);
-		hda_stream_start(audioGroup->codec->controller,
+		err = hda_stream_start(audioGroup->codec->controller,
 			audioGroup->playback_stream);
+		if (err != B_OK) {
+			if (audioGroup->codec->intel_display)
+				hda_stop_display(audioGroup);
+			return err;
+		}
 		hda_codec_stream_running(audioGroup->codec,
 			audioGroup->playback_stream);
 	}
@@ -1501,9 +1544,9 @@ buffer_exchange(hda_audio_group* audioGroup, multi_buffer_info* data)
 		timeout = std::max(timeout, 4 * (bigtime_t)playbackStream->buffer_length
 			* 1000000 / playbackStream->sample_rate);
 	}
-	int32 forceStopCount = atomic_get(&audioGroup->force_stop_count);
+	locker.Unlock();
 	while (true) {
-		err = acquire_sem_etc(audioGroup->codec->controller->buffer_ready_sem,
+		err = acquire_sem_etc(audioGroup->buffer_ready_sem,
 			1, B_CAN_INTERRUPT | B_RELATIVE_TIMEOUT, timeout);
 		if (err != B_TIMED_OUT)
 			break;
@@ -1566,6 +1609,7 @@ buffer_exchange(hda_audio_group* audioGroup, multi_buffer_info* data)
 static status_t
 buffer_force_stop(hda_audio_group* audioGroup)
 {
+	MutexLocker locker(audioGroup->run_lock);
 	atomic_add(&audioGroup->force_stop_count, 1);
 
 	if (audioGroup->playback_stream != NULL) {
@@ -1577,6 +1621,8 @@ buffer_force_stop(hda_audio_group* audioGroup)
 				audioGroup->playback_stream);
 		}
 	}
+	if (audioGroup->codec->intel_display)
+		hda_stop_display(audioGroup);
 	if (audioGroup->record_stream != NULL) {
 		bool wasRunning = audioGroup->record_stream->running;
 		hda_stream_stop(audioGroup->codec->controller,
@@ -1588,6 +1634,16 @@ buffer_force_stop(hda_audio_group* audioGroup)
 	}
 
 	return B_OK;
+}
+
+
+void
+hda_stop_group(hda_audio_group* group)
+{
+	if ((group->playback_stream != NULL && group->playback_stream->running)
+		|| (group->record_stream != NULL && group->record_stream->running)
+		|| group->display_pin != 0)
+		buffer_force_stop(group);
 }
 
 

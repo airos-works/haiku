@@ -580,7 +580,7 @@ hda_widget*
 hda_audio_group_get_widget(hda_audio_group* audioGroup, uint32 nodeID)
 {
 	if (audioGroup->widget_start > nodeID
-		|| audioGroup->widget_start + audioGroup->widget_count < nodeID)
+		|| audioGroup->widget_start + audioGroup->widget_count <= nodeID)
 		return NULL;
 
 	return &audioGroup->widgets[nodeID - audioGroup->widget_start];
@@ -853,6 +853,9 @@ hda_codec_parse_audio_group(hda_audio_group* audioGroup)
 
 	hda_codec* codec = audioGroup->codec;
 	uint32 codec_id = (codec->vendor_id << 16) | codec->product_id;
+
+	if (codec->intel_display)
+		hda_enable_display_pins(codec);
 
 	// Power up the audio function
 	verbs[0] = MAKE_VERB(audioGroup->codec->addr, audioGroup->widget.node_id,
@@ -1485,6 +1488,8 @@ hda_codec_delete_audio_group(hda_audio_group* audioGroup)
 
 	if (audioGroup->record_stream != NULL)
 		hda_stream_delete(audioGroup->record_stream);
+	mutex_destroy(&audioGroup->run_lock);
+	delete_sem(audioGroup->buffer_ready_sem);
 	free(audioGroup->multi);
 	free(audioGroup->widgets);
 	free(audioGroup);
@@ -1598,7 +1603,15 @@ hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID)
 		return B_NO_MEMORY;
 	}
 	audioGroup->multi->group = audioGroup;
+	audioGroup->buffer_ready_sem = create_sem(0, "hda buffers");
+	if (audioGroup->buffer_ready_sem < B_OK) {
+		status_t status = audioGroup->buffer_ready_sem;
+		free(audioGroup->multi);
+		free(audioGroup);
+		return status;
+	}
 
+	mutex_init(&audioGroup->run_lock, "hda group");
 	hda_codec_attach_hooks(codec, audioGroupNodeID);
 
 	// Parse all widgets in Audio Function Group
@@ -1608,6 +1621,16 @@ hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID)
 
 	// Setup for worst-case scenario; we cannot find any output Pin Widgets
 	status = ENODEV;
+
+	// The GPU supplies the active port at playback time. The analog
+	// tree walker cannot infer that route from the default pin config.
+	if (codec->intel_display) {
+		audioGroup->playback_stream = hda_stream_new(audioGroup, STREAM_PLAYBACK);
+		if (audioGroup->playback_stream == NULL)
+			goto err;
+		codec->audio_groups[codec->num_audio_groups++] = audioGroup;
+		return B_OK;
+	}
 
 	if (hda_audio_group_build_tree(audioGroup) != B_OK)
 		goto err;
@@ -1627,6 +1650,8 @@ hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID)
 	}
 
 err:
+	mutex_destroy(&audioGroup->run_lock);
+	delete_sem(audioGroup->buffer_ready_sem);
 	free(audioGroup->multi);
 	free(audioGroup->widgets);
 	free(audioGroup);
@@ -1661,6 +1686,26 @@ hda_widget_is_usable_converter(const hda_widget& widget, hda_widget_type type,
 status_t
 hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 {
+	if (audioGroup->codec->intel_display) {
+		// Stereo LPCM mode supported by basic audio sinks. Pick one
+		// converter and route only the active display pin to it.
+		for (uint32 i = 0; i < audioGroup->widget_count; i++) {
+			hda_widget& widget = audioGroup->widgets[i];
+			if (widget.type != WT_AUDIO_OUTPUT
+				|| (widget.capabilities.audio & AUDIO_CAP_DIGITAL) == 0
+				|| (widget.d.io.formats & B_FMT_16BIT) == 0
+				|| (widget.d.io.rates & B_SR_48000) == 0)
+				continue;
+			stream->sample_format = B_FMT_16BIT;
+			stream->sample_rate = B_SR_48000;
+			stream->sample_size = 2;
+			stream->io_widgets[0] = widget.node_id;
+			stream->num_io_widgets = 1;
+			return B_OK;
+		}
+		return B_ENTRY_NOT_FOUND;
+	}
+
 	hda_widget_type type;
 	uint32 flags;
 
@@ -2068,6 +2113,8 @@ hda_codec_new(hda_controller* controller, uint32 codecAddress)
 	codec->vendor_id = response.vendor;
 	codec->subsystem_id = response.subsystem;
 	codec->product_id = response.device;
+	codec->intel_display = controller->display_fd >= 0
+		&& codec->vendor_id == 0x8086 && codec->product_id == 0x2812;
 	codec->stepping = response.stepping;
 	codec->revision = response.revision;
 	codec->minor = response.minor;
