@@ -120,7 +120,7 @@ multi_audio_control_generic(cookie_type* cookie, uint32 op, void* arg, size_t le
 
 			status = set_global_format(cookie, &info);
 			if (status != B_OK)
-				return B_OK;
+				return status;
 			return user_memcpy(arg, &info, sizeof(multi_format_info));
 		}
 		case B_MULTI_LIST_MIX_CHANNELS:
