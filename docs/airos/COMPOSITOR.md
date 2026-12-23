@@ -503,8 +503,14 @@ the two DRM vertical blank counters for a second each gave 59.859 Hz
 and 120.000 Hz. These measure scanout. To check composition, a temporary
 window moved across the boundary in ten-pixel steps. Screen captures
 matched both test colors at five positions, including one with a sample
-on each display. Interactive dragging, Overview and switcher placement
-still need a visual check on the physical displays.
+on each display.
+
+Unplugging the display cable at the X12 and reconnecting it restored all
+46 modes on the same running build. The TV resumed at 1920×1080 and
+120 Hz. After selecting 2560×1440 at 120 Hz again, the panel measured
+59.859 Hz and the TV 119.998 Hz. All ten color samples matched again.
+The missing modes at boot remain unexplained. Interactive dragging,
+Overview and switcher placement still need a visual check on both screens.
 
 ## Measurements on 21 December 2026
 
