@@ -22,6 +22,7 @@
 class Desktop;
 class DirectScan;
 class RenderingBuffer;
+class PiCompositor;
 class VulkanCompositor;
 class WindowBuffer;
 class ServerBitmap;
@@ -46,7 +47,7 @@ public:
 								~Compositor();
 
 			status_t			InitCheck() const;
-			bool				HasGPU(bool* direct = NULL);
+			bool				HasGPU(bool* direct = NULL, bool* gles = NULL);
 			void				RequestCacheTrim();
 			bool				CopyBitmap(WindowBuffer& window, const ServerBitmap& bitmap,
 									BPoint source, BRect destination);
@@ -148,6 +149,7 @@ private:
 			void				_DrawGlassBands(const BRegion& damage, BRegion& background);
 			void				_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 									const std::vector<Glass>* glass = NULL);
+			bool				_DrawPi(const BRegion& damage);
 			bool				_DrawVulkan(const BRegion& damage,
 									const DesktopTransition::ScaledLayers& scaled);
 			bool				_FinishVulkan(const BRegion& damage, uint32 commands);
@@ -243,6 +245,7 @@ private:
 			const void*			fSceneBits;
 			uint32				fSceneWidth;
 			uint32				fSceneHeight;
+			PiCompositor*		fPi = NULL;
 };
 
 

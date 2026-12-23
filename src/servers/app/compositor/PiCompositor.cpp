@@ -1,0 +1,760 @@
+/*
+ * Copyright 2026, air/OS contributors. Distributed under the MIT License.
+ */
+
+#include "PiCompositor.h"
+
+#include <dlfcn.h>
+#include <new>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+
+// The minimum image has neither EGL nor GLES. Resolve the small ES 3
+// subset at runtime, without requiring a GL sysroot to build app_server.
+namespace {
+typedef unsigned int Name;
+typedef void* Handle;
+typedef unsigned int Boolean;
+enum {
+	GL_VERSION = 0x1f02, GL_RENDERER = 0x1f01, GL_EXTENSIONS = 0x1f03,
+	GL_TEXTURE_2D = 0x0de1, GL_TEXTURE0 = 0x84c0, GL_TEXTURE1 = 0x84c1,
+	GL_TEXTURE_MIN_FILTER = 0x2801, GL_TEXTURE_MAG_FILTER = 0x2800,
+	GL_NEAREST = 0x2600, GL_RGBA = 0x1908, GL_RGBA8 = 0x8058,
+	GL_R8 = 0x8229, GL_RED = 0x1903, GL_UNSIGNED_BYTE = 0x1401,
+	GL_UNPACK_ALIGNMENT = 0x0cf5, GL_UNPACK_ROW_LENGTH = 0x0cf2,
+	GL_MAX_TEXTURE_SIZE = 0x0d33, GL_SCISSOR_TEST = 0x0c11, GL_DITHER = 0x0bd0,
+	GL_COLOR_BUFFER_BIT = 0x4000, GL_FRAMEBUFFER = 0x8d40,
+	GL_COLOR_ATTACHMENT0 = 0x8ce0, GL_FRAMEBUFFER_COMPLETE = 0x8cd5,
+	GL_VERTEX_SHADER = 0x8b31, GL_FRAGMENT_SHADER = 0x8b30,
+	GL_LINK_STATUS = 0x8b82, GL_TRIANGLES = 4,
+	GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117, GL_SYNC_FLUSH_COMMANDS_BIT = 1,
+	GL_ALREADY_SIGNALED = 0x911a, GL_CONDITION_SATISFIED = 0x911c
+};
+
+// Version 1 of Mesa's summit_haiku_present, also used by
+// tools/rpi4/v3d_present_check.cpp. Rectangles have inclusive edges.
+struct PresentRequest {
+	uint32 version;
+	int32 originX, originY;
+	uint32 count;
+	const int32* rects;
+	uint32 frontPitch;
+	void* backBits;
+	uint32 backPitch, backWidth, backHeight;
+	uint32 framesInFlight;
+	void (*completed)(void*);
+	void* cookie;
+};
+
+const char* kVertex = R"(#version 300 es
+void main()
+{
+	gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0,
+		gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0);
+}
+)";
+
+// Keep the same top-to-bottom row order as the imported framebuffer.
+// Read the previous layer from the tile, with the integer rounding of
+// Blend.comp. Window pixels are BGRA, the Mesa presentation image is RGBA.
+// Keep the large interior draws free of coverage and shadow calculations.
+// Opaque copies do not need to load the previous contents of the tile.
+const char* kOpaque = R"(#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D source;
+uniform ivec4 layer;
+out vec4 color;
+void main()
+{
+	color = texelFetch(source, ivec2(gl_FragCoord.xy) - layer.xy, 0).bgra;
+}
+)";
+
+const char* kBlend = R"(#version 300 es
+#extension GL_EXT_shader_framebuffer_fetch : require
+precision highp float;
+precision highp int;
+uniform highp sampler2D source;
+uniform ivec4 layer;
+layout(location = 0) inout highp vec4 color;
+void main()
+{
+	vec4 pixel = floor(texelFetch(source, ivec2(gl_FragCoord.xy) - layer.xy, 0).bgra
+		* 255.0 + 0.5);
+	float a = float(layer.z);
+	if (layer.w == 1)
+		a = floor((a * pixel.a + 0.5) / 255.0);
+	vec3 old = floor(color.rgb * 255.0 + 0.5);
+	color.rgb = floor((pixel.rgb * a + old * (255.0 - a) + 127.0) / 255.0) / 255.0;
+}
+)";
+
+const char* kFragment = R"(#version 300 es
+#extension GL_EXT_shader_framebuffer_fetch : require
+precision highp float;
+precision highp int;
+uniform highp sampler2D source;
+uniform highp sampler2D mask;
+uniform ivec4 layer;   // source origin, opacity, operation
+uniform ivec4 corner;  // mask origin, size, reflection
+uniform ivec4 tint;
+uniform ivec4 boxes[8];
+layout(location = 0) inout highp vec4 color;
+
+int coverage(ivec2 p)
+{
+	return int(texelFetch(mask, p, 0).r * 255.0 + 0.5);
+}
+
+int edge(int d)
+{
+	return d < -15 ? 0 : d > 15 ? 255 : coverage(ivec2(d + 15, 0));
+}
+
+void main()
+{
+	ivec2 p = ivec2(gl_FragCoord.xy);
+	int op = layer.w;
+	int a = layer.z;
+	ivec3 rgb;
+	if (op >= 3) {
+		int amount = 0;
+		for (int i = 0; i < tint.w; i++) {
+			ivec4 b = boxes[i];
+			int x = edge(p.x - b.x) * edge(b.z - p.x) / 255;
+			int y = edge(p.y - b.y) * edge(b.w - p.y) / 255;
+			amount = max(amount, x * y);
+		}
+		a = (amount / 255) * a / 255;
+		rgb = tint.rgb;
+	} else {
+		vec4 texel = texelFetch(source, p - layer.xy, 0).bgra;
+		rgb = ivec3(texel.rgb * 255.0 + 0.5);
+		ivec2 uv = p - corner.xy;
+		if ((corner.w & 1) != 0) uv.x = corner.z - 1 - uv.x;
+		if ((corner.w & 2) != 0) uv.y = corner.z - 1 - uv.y;
+		a = a * coverage(uv) / 255;
+	}
+	ivec3 old = ivec3(color.rgb * 255.0 + 0.5);
+	ivec3 result = (rgb * a + old * (255 - a) + (op == 3 ? 0 : 127)) / 255;
+	color = vec4(vec3(result) / 255.0, color.a);
+}
+)";
+
+struct Texture {
+	Name name = 0;
+	area_id key = -1;
+	int32 width = 0, height = 0;
+	uint64 revision = 0, used = 0;
+
+	uint64 Pixels() const { return uint64(width) * height; }
+};
+
+const uint64 kMaxCachedPixels = 32 * 1024 * 1024;
+const uint64 kMaxFramePixels = 10 * 1024 * 1024;
+const bigtime_t kTimeout = 100000;
+} // namespace
+
+
+struct PiCompositor::Context {
+#define EGL(result, name, ...) result (*name)(__VA_ARGS__) = NULL
+	EGL(Handle, GetDisplay, Handle);
+	EGL(Boolean, Initialize, Handle, int*, int*);
+	EGL(Boolean, BindAPI, Name);
+	EGL(Boolean, ChooseConfig, Handle, const int*, Handle*, int, int*);
+	EGL(Handle, CreateContext, Handle, Handle, Handle, const int*);
+	EGL(Handle, CreatePbufferSurface, Handle, Handle, const int*);
+	EGL(Boolean, MakeCurrent, Handle, Handle, Handle, Handle);
+	EGL(Boolean, DestroySurface, Handle, Handle);
+	EGL(Boolean, DestroyContext, Handle, Handle);
+	EGL(Boolean, Terminate, Handle);
+#undef EGL
+#define GL(result, name, ...) result (*name)(__VA_ARGS__) = NULL
+	GL(const unsigned char*, GetString, Name);
+	GL(void, GetIntegerv, Name, int*);
+	GL(Name, GetError);
+	GL(Name, CreateShader, Name);
+	GL(void, ShaderSource, Name, int, const char* const*, const int*);
+	GL(void, CompileShader, Name);
+	GL(void, DeleteShader, Name);
+	GL(Name, CreateProgram);
+	GL(void, AttachShader, Name, Name);
+	GL(void, LinkProgram, Name);
+	GL(void, GetProgramiv, Name, Name, int*);
+	GL(void, GetProgramInfoLog, Name, int, int*, char*);
+	GL(void, UseProgram, Name);
+	GL(int, GetUniformLocation, Name, const char*);
+	GL(void, Uniform1i, int, int);
+	GL(void, Uniform4i, int, int, int, int, int);
+	GL(void, Uniform4iv, int, int, const int*);
+	GL(void, GenTextures, int, Name*);
+	GL(void, DeleteTextures, int, const Name*);
+	GL(void, ActiveTexture, Name);
+	GL(void, BindTexture, Name, Name);
+	GL(void, TexParameteri, Name, Name, int);
+	GL(void, PixelStorei, Name, int);
+	GL(void, TexImage2D, Name, int, int, int, int, int, Name, Name, const void*);
+	GL(void, TexSubImage2D, Name, int, int, int, int, int, Name, Name, const void*);
+	GL(void, GenFramebuffers, int, Name*);
+	GL(void, BindFramebuffer, Name, Name);
+	GL(void, FramebufferTexture2D, Name, Name, Name, Name, int);
+	GL(Name, CheckFramebufferStatus, Name);
+	GL(void, Viewport, int, int, int, int);
+	GL(void, Scissor, int, int, int, int);
+	GL(void, Enable, Name);
+	GL(void, Disable, Name);
+	GL(void, ClearColor, float, float, float, float);
+	GL(void, Clear, Name);
+	GL(void, DrawArrays, Name, int, int);
+	GL(Handle, FenceSync, Name, Name);
+	GL(Name, ClientWaitSync, Handle, Name, uint64);
+	GL(void, DeleteSync, Handle);
+#undef GL
+	int (*present)(Name, const PresentRequest*) = NULL;
+	void (*release)() = NULL;
+
+	Handle display = NULL, context = NULL, surface = NULL;
+	Name copy = 0, blend = 0, edges = 0, frame = 0, output = 0;
+	int copyLayer = -1, blendLayer = -1, edgeLayer = -1;
+	int corner = -1, tint = -1, boxes = -1;
+	Name masks[65] = {};
+	Texture cache[128];
+	uint64 pixels = 0, serial = 0;
+	int32 width = 0, height = 0, limit = 0, draws = 0;
+	BRect source;
+	uint32 generation = 0;
+	bigtime_t retryAt = 0;
+	BRegion lateDamage;
+	bool failed = false, ready = false, imported = false;
+	sem_id done = -1;
+
+	bool Load();
+	bool Setup();
+	bool Program(Name& program, int& layer, const char* fragment);
+	void Bind(Name& texture);
+	bool Mask(int32 size, const uint8* values);
+	bool Draw(const BRegion& region, int op, uint8 alpha);
+	bool Check()
+	{
+		if (GetError() != 0)
+			failed = true;
+		return !failed;
+	}
+	void Drop(Texture& texture)
+	{
+		DeleteTextures(1, &texture.name);
+		pixels -= texture.Pixels();
+		texture = {};
+	}
+};
+
+
+// GLVND and Mesa own process-wide dispatch and a completion thread.
+// Keep the libraries loaded for the lifetime of app_server.
+bool
+PiCompositor::Context::Load()
+{
+	static Handle egl = dlopen("libEGL.so.1", RTLD_NOW);
+	static Handle gl = dlopen("libGLESv2.so.2", RTLD_NOW);
+	if (!egl || !gl)
+		return false;
+#define LOAD(lib, prefix, name) \
+	name = (decltype(name))dlsym(lib, prefix #name); \
+	if (!name) return false
+	LOAD(egl, "egl", GetDisplay);
+	LOAD(egl, "egl", Initialize);
+	LOAD(egl, "egl", BindAPI);
+	LOAD(egl, "egl", ChooseConfig);
+	LOAD(egl, "egl", CreateContext);
+	LOAD(egl, "egl", CreatePbufferSurface);
+	LOAD(egl, "egl", MakeCurrent);
+	LOAD(egl, "egl", DestroySurface);
+	LOAD(egl, "egl", DestroyContext);
+	LOAD(egl, "egl", Terminate);
+	LOAD(gl, "gl", GetString);
+	LOAD(gl, "gl", GetIntegerv);
+	LOAD(gl, "gl", GetError);
+	LOAD(gl, "gl", CreateShader);
+	LOAD(gl, "gl", ShaderSource);
+	LOAD(gl, "gl", CompileShader);
+	LOAD(gl, "gl", DeleteShader);
+	LOAD(gl, "gl", CreateProgram);
+	LOAD(gl, "gl", AttachShader);
+	LOAD(gl, "gl", LinkProgram);
+	LOAD(gl, "gl", GetProgramiv);
+	LOAD(gl, "gl", GetProgramInfoLog);
+	LOAD(gl, "gl", UseProgram);
+	LOAD(gl, "gl", GetUniformLocation);
+	LOAD(gl, "gl", Uniform1i);
+	LOAD(gl, "gl", Uniform4i);
+	LOAD(gl, "gl", Uniform4iv);
+	LOAD(gl, "gl", GenTextures);
+	LOAD(gl, "gl", DeleteTextures);
+	LOAD(gl, "gl", ActiveTexture);
+	LOAD(gl, "gl", BindTexture);
+	LOAD(gl, "gl", TexParameteri);
+	LOAD(gl, "gl", PixelStorei);
+	LOAD(gl, "gl", TexImage2D);
+	LOAD(gl, "gl", TexSubImage2D);
+	LOAD(gl, "gl", GenFramebuffers);
+	LOAD(gl, "gl", BindFramebuffer);
+	LOAD(gl, "gl", FramebufferTexture2D);
+	LOAD(gl, "gl", CheckFramebufferStatus);
+	LOAD(gl, "gl", Viewport);
+	LOAD(gl, "gl", Scissor);
+	LOAD(gl, "gl", Enable);
+	LOAD(gl, "gl", Disable);
+	LOAD(gl, "gl", ClearColor);
+	LOAD(gl, "gl", Clear);
+	LOAD(gl, "gl", DrawArrays);
+	LOAD(gl, "gl", FenceSync);
+	LOAD(gl, "gl", ClientWaitSync);
+	LOAD(gl, "gl", DeleteSync);
+#undef LOAD
+	return true;
+}
+
+
+bool
+PiCompositor::Context::Setup()
+{
+	const int end = 0x3038; // EGL_NONE
+	// Pbuffer, ES 2 or later, eight red bits.
+	const int configAttrs[] = {0x3033, 1, 0x3040, 4, 0x3024, 8, end};
+	const int contextAttrs[] = {0x3098, 3, end};
+	const int surfaceAttrs[] = {0x3057, 16, 0x3056, 16, end};
+	display = GetDisplay(NULL);
+	int count = 0;
+	Handle config;
+	if (!display || !Initialize(display, NULL, NULL) || !BindAPI(0x30a0)
+		|| !ChooseConfig(display, configAttrs, &config, 1, &count) || count != 1)
+		return false;
+	context = CreateContext(display, config, NULL, contextAttrs);
+	surface = CreatePbufferSurface(display, config, surfaceAttrs);
+	if (!context || !surface || !MakeCurrent(display, surface, surface, context))
+		return false;
+	const char* renderer = (const char*)GetString(GL_RENDERER);
+	const char* extensions = (const char*)GetString(GL_EXTENSIONS);
+	if (!renderer || strncmp(renderer, "V3D 4.2", 7) != 0 || !extensions
+		|| !strstr(extensions, "GL_EXT_shader_framebuffer_fetch"))
+		return false;
+
+	Handle mesa = dlopen("libEGL_mesa.so.0", RTLD_NOLOAD | RTLD_NOW);
+	if (!mesa)
+		return false;
+	present = (decltype(present))dlsym(mesa, "summit_haiku_present_framebuffer");
+	release = (decltype(release))dlsym(mesa, "summit_haiku_present_release");
+	if (!present || !release)
+		return false;
+	done = create_sem(0, "V3D compositor completion");
+	if (done < 0)
+		return false;
+
+	GetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
+	if (!Program(copy, copyLayer, kOpaque) || !Program(blend, blendLayer, kBlend)
+		|| !Program(edges, edgeLayer, kFragment))
+		return false;
+	Uniform1i(GetUniformLocation(edges, "mask"), 1);
+	corner = GetUniformLocation(edges, "corner");
+	tint = GetUniformLocation(edges, "tint");
+	boxes = GetUniformLocation(edges, "boxes[0]");
+	GenFramebuffers(1, &frame);
+	BindFramebuffer(GL_FRAMEBUFFER, frame);
+	Enable(GL_SCISSOR_TEST);
+	Disable(GL_DITHER);
+	PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	return limit > 0 && corner >= 0 && tint >= 0 && boxes >= 0 && Check();
+}
+
+
+bool
+PiCompositor::Context::Program(Name& program, int& layer, const char* fragment)
+{
+	program = CreateProgram();
+	for (int i = 0; i < 2; i++) {
+		Name shader = CreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+		ShaderSource(shader, 1, i ? &fragment : &kVertex, NULL);
+		CompileShader(shader);
+		AttachShader(program, shader);
+		DeleteShader(shader);
+	}
+	LinkProgram(program);
+	int linked = 0;
+	GetProgramiv(program, GL_LINK_STATUS, &linked);
+	if (!linked) {
+		char log[512] = {};
+		GetProgramInfoLog(program, sizeof(log), NULL, log);
+		fprintf(stderr, "V3D compositor program: %s\n", log);
+		return false;
+	}
+	UseProgram(program);
+	Uniform1i(GetUniformLocation(program, "source"), 0);
+	layer = GetUniformLocation(program, "layer");
+	return layer >= 0 && Check();
+}
+
+
+void
+PiCompositor::Context::Bind(Name& texture)
+{
+	if (!texture) {
+		GenTextures(1, &texture);
+		BindTexture(GL_TEXTURE_2D, texture);
+		TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	} else
+		BindTexture(GL_TEXTURE_2D, texture);
+}
+
+
+PiCompositor::PiCompositor()
+	:
+	fContext(new(std::nothrow) Context)
+{
+}
+
+
+PiCompositor::~PiCompositor()
+{
+	if (!fContext)
+		return;
+	Context& c = *fContext;
+	if (c.imported && !Pending())
+		c.release();
+	if (c.done >= 0)
+		delete_sem(c.done);
+	if (c.display) {
+		c.MakeCurrent(c.display, NULL, NULL, NULL);
+		if (c.surface)
+			c.DestroySurface(c.display, c.surface);
+		if (c.context)
+			c.DestroyContext(c.display, c.context);
+		c.Terminate(c.display);
+	}
+	delete fContext;
+}
+
+
+bool
+PiCompositor::Init()
+{
+	return fContext && access("/dev/graphics/v3d/0", F_OK) == 0
+		&& fContext->Load() && fContext->Setup();
+}
+
+
+bool
+PiCompositor::Failed() const
+{
+	return !fContext || fContext->failed;
+}
+
+
+bool
+PiCompositor::Pending() const
+{
+	return fContext->lateDamage.CountRects() != 0;
+}
+
+
+bool
+PiCompositor::CompletedLate(BRegion& damage)
+{
+	Context& c = *fContext;
+	if (!Pending() || acquire_sem_etc(c.done, 1, B_RELATIVE_TIMEOUT, 0) != B_OK)
+		return false;
+	damage = c.lateDamage;
+	c.lateDamage.MakeEmpty();
+	Trim();
+	return true;
+}
+
+
+void
+PiCompositor::Trim()
+{
+	Context& c = *fContext;
+	if (Pending())
+		return;
+	c.ready = false;
+	if (c.output) {
+		c.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+		c.DeleteTextures(1, &c.output);
+		c.output = 0;
+		c.width = c.height = 0;
+	}
+	for (Texture& entry : c.cache) {
+		if (entry.name)
+			c.Drop(entry);
+	}
+	if (c.imported) {
+		c.release();
+		c.imported = false;
+	}
+}
+
+
+bool
+PiCompositor::Begin(int32 width, int32 height, uint32 generation)
+{
+	Context& c = *fContext;
+	c.ready = false;
+	if (c.failed || width <= 0 || height <= 0 || width > c.limit || height > c.limit
+		|| uint64(width) * height > kMaxFramePixels)
+		return false;
+	if (generation != c.generation) {
+		Trim();
+		c.generation = generation;
+		c.retryAt = 0;
+	}
+	if (c.retryAt > system_time())
+		return false;
+	c.serial++;
+	c.draws = 0;
+	c.source = BRect();
+	if (width != c.width || height != c.height) {
+		c.Bind(c.output);
+		c.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
+			GL_UNSIGNED_BYTE, NULL);
+		c.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+			c.output, 0);
+		c.BindTexture(GL_TEXTURE_2D, 0);
+		if (!c.Check() || c.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+			return false;
+		c.Viewport(0, 0, width, height);
+		c.width = width;
+		c.height = height;
+	}
+	return true;
+}
+
+
+bool
+PiCompositor::Surface(area_id key, BRect frame, const void* bits, uint32 stride,
+	uint64 revision, uint64 base, BRect changes)
+{
+	Context& c = *fContext;
+	int32 w = frame.IntegerWidth() + 1, h = frame.IntegerHeight() + 1;
+	uint64 size = uint64(w) * h;
+	if (key < 0 || !bits || w <= 0 || h <= 0 || w > c.limit || h > c.limit
+		|| stride % 4 || uint32(w) > stride / 4 || size > kMaxFramePixels)
+		return false;
+	Texture* slot = NULL;
+	for (Texture& entry : c.cache) {
+		if (entry.key == key) {
+			if (entry.width != w || entry.height != h)
+				c.Drop(entry);
+			slot = &entry;
+			break;
+		}
+		if (!slot || entry.used < slot->used)
+			slot = &entry;
+	}
+	if (slot->key != key) {
+		if (slot->name)
+			c.Drop(*slot);
+		while (c.pixels + size > kMaxCachedPixels) {
+			Texture* oldest = NULL;
+			for (Texture& entry : c.cache) {
+				if (entry.name && (!oldest || entry.used < oldest->used))
+					oldest = &entry;
+			}
+			if (!oldest)
+				return false;
+			c.Drop(*oldest);
+		}
+		slot->key = key;
+		slot->width = w;
+		slot->height = h;
+		c.pixels += size;
+	}
+	c.source = frame;
+	slot->used = c.serial;
+	bool fresh = !slot->name;
+	c.Bind(slot->name);
+	if (!fresh && revision && revision == slot->revision)
+		return true;
+	c.PixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
+	if (fresh) {
+		c.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, bits);
+	} else {
+		BRect r(0, 0, w - 1, h - 1);
+		if (base && slot->revision == base && changes.IsValid() && r.Contains(changes))
+			r = changes;
+		const uint8* pixels = (const uint8*)bits + int32(r.top) * stride + int32(r.left) * 4;
+		c.TexSubImage2D(GL_TEXTURE_2D, 0, int32(r.left), int32(r.top),
+			r.IntegerWidth() + 1, r.IntegerHeight() + 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	}
+	c.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+	slot->revision = revision;
+	return c.Check();
+}
+
+
+bool
+PiCompositor::Context::Draw(const BRegion& region, int op, uint8 alpha)
+{
+	if (region.CountRects() == 0)
+		return true;
+	if (op >= 0) {
+		bool opaque = op == 0 && alpha == 255;
+		if (op < 2)
+			UseProgram(opaque ? copy : blend);
+		Uniform4i(opaque ? copyLayer : op < 2 ? blendLayer : edgeLayer,
+			source.left, source.top, alpha, op);
+	}
+	for (int32 i = 0; i < region.CountRects(); i++) {
+		BRect r = region.RectAt(i);
+		if (op >= 0 && op < 3 && !source.Contains(r))
+			return false;
+		if (++draws > 2048 || r.left < 0 || r.top < 0 || r.right >= width || r.bottom >= height)
+			return false;
+		Scissor(r.left, r.top, r.IntegerWidth() + 1, r.IntegerHeight() + 1);
+		if (op < 0)
+			Clear(GL_COLOR_BUFFER_BIT);
+		else
+			DrawArrays(GL_TRIANGLES, 0, 3);
+	}
+	return true;
+}
+
+
+bool
+PiCompositor::Fill(const BRegion& region, rgb_color color)
+{
+	fContext->ClearColor(color.red / 255.f, color.green / 255.f, color.blue / 255.f, 1);
+	return fContext->Draw(region, -1, 255);
+}
+
+
+bool
+PiCompositor::Window(const BRegion& region, uint8 alpha, bool perPixel)
+{
+	return fContext->Draw(region, perPixel ? 1 : 0, alpha);
+}
+
+
+bool
+PiCompositor::Context::Mask(int32 size, const uint8* values)
+{
+	if (!values || size < 0 || size > 64)
+		return false;
+	ActiveTexture(GL_TEXTURE1);
+	bool fresh = !masks[size];
+	Bind(masks[size]);
+	if (fresh) {
+		TexImage2D(GL_TEXTURE_2D, 0, GL_R8, size ? size : 31, size ? size : 1, 0,
+			GL_RED, GL_UNSIGNED_BYTE, values);
+	}
+	ActiveTexture(GL_TEXTURE0);
+	return true;
+}
+
+
+bool
+PiCompositor::Corner(const BRegion& region, uint8 alpha, BRect frame, int32 flip,
+	const uint8* coverage)
+{
+	int32 size = frame.IntegerWidth() + 1;
+	if (size <= 0 || size != frame.IntegerHeight() + 1 || !fContext->Mask(size, coverage))
+		return false;
+	fContext->UseProgram(fContext->edges);
+	fContext->Uniform4i(fContext->corner, frame.left, frame.top, size, flip);
+	return fContext->Draw(region, 2, alpha);
+}
+
+
+bool
+PiCompositor::Shadow(const BRegion& region, const uint8* profile, const BRect* boxes,
+	size_t count, uint8 alpha, rgb_color color, bool glow)
+{
+	Context& c = *fContext;
+	if (count > 8 || !c.Mask(0, profile))
+		return false;
+	int coords[8 * 4];
+	for (size_t i = 0; i < count; i++) {
+		coords[i * 4] = boxes[i].left;
+		coords[i * 4 + 1] = boxes[i].top;
+		coords[i * 4 + 2] = boxes[i].right;
+		coords[i * 4 + 3] = boxes[i].bottom;
+	}
+	c.UseProgram(c.edges);
+	c.Uniform4iv(c.boxes, count, coords);
+	c.Uniform4i(c.tint, color.red, color.green, color.blue, count);
+	return c.Draw(region, glow ? 4 : 3, alpha);
+}
+
+
+bool
+PiCompositor::Finish()
+{
+	Context& c = *fContext;
+	Handle fence = c.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	if (!fence) {
+		c.failed = true;
+		return false;
+	}
+	Name status = c.ClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, kTimeout * 1000);
+	c.DeleteSync(fence);
+	if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED)
+		c.failed = true;
+	c.ready = c.Check();
+	return c.ready;
+}
+
+
+bool
+PiCompositor::Present(const BRegion& damage, uint32 generation, uint32 pitch, void* testBuffer)
+{
+	Context& c = *fContext;
+	if (!c.ready || c.failed || generation != c.generation || pitch < uint32(c.width) * 4
+		|| pitch % 4 || damage.CountRects() <= 0 || damage.CountRects() > 256)
+		return false;
+	c.ready = false;
+	int32 rects[256 * 4];
+	for (int32 i = 0; i < damage.CountRects(); i++) {
+		clipping_rect r = damage.RectAtInt(i);
+		if (r.left < 0 || r.top < 0 || r.right >= c.width || r.bottom >= c.height)
+			return false;
+		rects[4 * i] = r.left;
+		rects[4 * i + 1] = r.top;
+		rects[4 * i + 2] = r.right;
+		rects[4 * i + 3] = r.bottom;
+	}
+	PresentRequest request = {};
+	request.version = 1;
+	request.rects = rects;
+	request.count = damage.CountRects();
+	request.framesInFlight = 1;
+	request.completed = [](void* cookie) { release_sem((sem_id)(addr_t)cookie); };
+	request.cookie = (void*)(addr_t)c.done;
+	if (testBuffer) {
+		request.backBits = testBuffer;
+		request.backPitch = pitch;
+		request.backWidth = c.width;
+		request.backHeight = c.height;
+	} else
+		request.frontPitch = pitch;
+	int result = c.present(c.frame, &request);
+	if (result != 0) {
+		c.retryAt = system_time() + 1000000;
+		return false;
+	}
+	c.imported = true;
+	bigtime_t deadline = system_time() + kTimeout;
+	status_t status;
+	do {
+		status = acquire_sem_etc(c.done, 1, B_ABSOLUTE_TIMEOUT, deadline);
+	} while (status == B_INTERRUPTED);
+	if (status != B_OK) {
+		// The asynchronous copy can still overwrite a CPU repaint.
+		// Disable new submissions and repaint again once it retires.
+		c.lateDamage = damage;
+		c.failed = true;
+		return false;
+	}
+	return true;
+}

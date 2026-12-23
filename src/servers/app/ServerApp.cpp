@@ -4125,8 +4125,10 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			Compositor* compositor = fDesktop->GetCompositor();
 			fLink.StartMessage(B_OK);
 			bool direct = false;
-			fLink.Attach<bool>(compositor != NULL && compositor->HasGPU(&direct));
+			bool gles = false;
+			fLink.Attach<bool>(compositor != NULL && compositor->HasGPU(&direct, &gles));
 			fLink.Attach<bool>(direct);
+			fLink.Attach<bool>(gles);
 			fLink.Flush();
 			break;
 		}
