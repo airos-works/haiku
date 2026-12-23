@@ -168,18 +168,18 @@ print_direct_buffer_info(const direct_buffer_info &info)
 BDirectWindow::BDirectWindow(BRect frame, const char* title, window_type type,
 		uint32 flags, uint32 workspace)
 	:
-	BWindow(frame, title, type, flags, workspace)
+	BWindow(frame, title, type, flags & ~B_NO_DIRECT_CONNECTION, workspace)
 {
-	_InitData();
+	_InitData((flags & B_NO_DIRECT_CONNECTION) == 0);
 }
 
 
 BDirectWindow::BDirectWindow(BRect frame, const char* title, window_look look,
 		window_feel feel, uint32 flags, uint32 workspace)
 	:
-	BWindow(frame, title, look, feel, flags, workspace)
+	BWindow(frame, title, look, feel, flags & ~B_NO_DIRECT_CONNECTION, workspace)
 {
-	_InitData();
+	_InitData((flags & B_NO_DIRECT_CONNECTION) == 0);
 }
 
 
@@ -601,11 +601,20 @@ BDirectWindow::_UnlockDirect() const
 void
 BDirectWindow::_InitData()
 {
+	_InitData(true);
+}
+
+
+void
+BDirectWindow::_InitData(bool connect)
+{
 	fConnectionEnable = false;
 	fIsFullScreen = false;
 	fInDirectConnected = false;
 
 	fInitStatus = 0;
+	if (!connect)
+		return;
 
 	status_t status = B_ERROR;
 	struct direct_window_sync_data syncData;

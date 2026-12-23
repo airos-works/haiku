@@ -61,6 +61,7 @@
 #include "BBitmapBuffer.h"
 #include "BitmapManager.h"
 #include "ClientMessageQueue.h"
+#include "Compositor.h"
 #include "Desktop.h"
 #include "DirectWindowInfo.h"
 #include "DrawingEngine.h"
@@ -75,10 +76,15 @@
 #include "ServerPicture.h"
 #include "ServerProtocol.h"
 #include "Window.h"
+#include "WindowBuffer.h"
 #include "WorkspacesView.h"
 
 
 using std::nothrow;
+
+
+static const int32 kRedraw = 1;
+static const int32 kRestartDirect = 2;
 
 
 /*!	Returns whether a count of elements read from a client is not negative,
@@ -465,11 +471,20 @@ ServerWindow::_FinishSheetAnimation()
 
 
 void
+ServerWindow::RequestDirectRestart()
+{
+	// A full port already guarantees that the loop will check the flag.
+	if ((atomic_or(&fPendingRequests, kRestartDirect) & kRestartDirect) == 0)
+		PostMessage(AS_REDRAW, 0);
+}
+
+
+void
 ServerWindow::RequestRedraw()
 {
 	// The flag first: the message may be received right away, and the window
 	// thread only redraws when it finds the flag set.
-	atomic_add(&fRedrawRequested, 1);
+	atomic_or(&fPendingRequests, kRedraw);
 
 	PostMessage(AS_REDRAW, 0);
 		// we don't care if this fails - it's only a notification, and if
@@ -1157,7 +1172,7 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 		case AS_REDRAW:
 			// Nothing to do here - the redraws are actually handled by looking
-			// at the fRedrawRequested member variable in _MessageLooper().
+			// at the pending requests in _MessageLooper().
 			break;
 
 		case AS_CAPTURE_WINDOW_CONTENT:
@@ -1278,7 +1293,7 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				stale.Include(rect);
 			}
 			// only where the window may draw into the frame buffer now
-			if (fDirectWindowInfo.IsSet()) {
+			if (fDirectWindowInfo.IsSet() && fWindow->BufferInterface() == NULL) {
 				BRegion clipping;
 				fDirectWindowInfo->GetClipping(clipping);
 				stale.IntersectWith(&clipping);
@@ -2767,7 +2782,14 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 		return;
 	}
 
-	drawingEngine->LockParallelAccess();
+	// A GPU bitmap copy may have to retire its window backing on timeout.
+	// Never upgrade a held read lock or wait for the compositor here.
+	WindowBufferHWInterface* writer = code == AS_VIEW_DRAW_BITMAP
+		? fWindow->BufferInterface() : NULL;
+	if (!drawingEngine->TryLockBitmapAccess(writer)) {
+		writer = NULL;
+		drawingEngine->LockParallelAccess();
+	}
 	// NOTE: the region is not copied, Painter keeps a pointer,
 	// that's why you need to use the clipping only for as long
 	// as you have it locked
@@ -2777,10 +2799,17 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 	// allocation with an exception, which _DispatchMessage() catches. A lock
 	// left behind then made the next window's drawing engine wait for it,
 	// and the desktop with it.
-	struct ParallelAccessUnlocker {
+	struct AccessUnlocker {
 		DrawingEngine* engine;
-		~ParallelAccessUnlocker() { engine->UnlockParallelAccess(); }
-	} parallelAccessUnlocker = { drawingEngine };
+		WindowBufferHWInterface* writer;
+		~AccessUnlocker()
+		{
+			if (writer)
+				writer->UnlockExclusiveAccess();
+			else
+				engine->UnlockParallelAccess();
+		}
+	} accessUnlocker = { drawingEngine, writer };
 
 	switch (code) {
 		case AS_STROKE_LINE:
@@ -4648,8 +4677,11 @@ ServerWindow::_MessageLooper()
 				break;
 			}
 
-			// Acquire the appropriate lock
-			bool needsAllWindowsLocked = _MessageNeedsAllWindowsLocked(code);
+			// Take the requests together. A later request wakes the next
+			// iteration, including while we wait for the desktop lock.
+			int32 requests = atomic_and(&fPendingRequests, 0);
+			bool needsAllWindowsLocked = (requests & kRestartDirect) != 0
+				|| _MessageNeedsAllWindowsLocked(code);
 			if (needsAllWindowsLocked) {
 				// We may already still hold the read-lock from the previous
 				// inner-loop iteration.
@@ -4668,7 +4700,15 @@ ServerWindow::_MessageLooper()
 				}
 			}
 
-			if (atomic_and(&fRedrawRequested, 0) != 0) {
+			// The retry timer, show or mode change may already have
+			// reconnected this client while holding the write lock.
+			if ((requests & kRestartDirect) != 0
+				&& fWindow->IsVisible() && !fIsDirectlyAccessing
+				&& HasDirectFrameBufferAccess()) {
+				HandleDirectConnection(B_DIRECT_START | B_BUFFER_RESET);
+			}
+
+			if ((requests & kRedraw) != 0) {
 #ifdef PROFILE_MESSAGE_LOOP
 				bigtime_t redrawStart = system_time();
 #endif
@@ -4770,10 +4810,26 @@ Window*
 ServerWindow::MakeWindow(BRect frame, const char* name,
 	window_look look, window_feel feel, uint32 flags, uint32 workspace)
 {
-	// The non-offscreen ServerWindow uses the DrawingEngine instance from
-	// the desktop.
-	return new(std::nothrow) ::Window(frame, name, look, feel, flags,
-		workspace, this, fDesktop->HWInterface()->CreateDrawingEngine());
+	Compositor* compositor = fDesktop->GetCompositor();
+	if (compositor == NULL) {
+		// The non-offscreen ServerWindow uses the DrawingEngine instance from
+		// the desktop.
+		return new(std::nothrow) ::Window(frame, name, look, feel, flags,
+			workspace, this, fDesktop->HWInterface()->CreateDrawingEngine());
+	}
+
+	// When compositing, it draws to a buffer of its own.
+	ObjectDeleter<WindowBufferHWInterface> interface(
+		new(std::nothrow) WindowBufferHWInterface(compositor));
+	if (!interface.IsSet() || interface->Initialize() != B_OK)
+		return NULL;
+
+	::Window* window = new(std::nothrow) ::Window(frame, name, look, feel, flags,
+		workspace, this, interface->CreateDrawingEngine());
+	if (window != NULL)
+		window->SetBufferInterface(interface.Detach());
+
+	return window;
 }
 
 
@@ -4812,13 +4868,37 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 	STRACE(("HandleDirectConnection(bufferState = %" B_PRId32 ", driverState = "
 		"%" B_PRId32 ")\n", bufferState, driverState));
 
-	status_t status = fDirectWindowInfo->SetState(
-		(direct_buffer_state)bufferState, (direct_driver_state)driverState,
-		graphicsCard->FrontBuffer(), fWindow->Frame(),
-		fWindow->VisibleContentRegion(),
-		devicePixels ? graphicsCard->RenderScale() : 0,
-		devicePixels && graphicsCard->IsDoubleBuffered()
-			? graphicsCard->BackBuffer() : NULL);
+	status_t status;
+	WindowBuffer* buffer = NULL;
+	if (fWindow->BufferInterface() != NULL) {
+		buffer = const_cast<WindowBuffer*>(
+			&fWindow->BufferInterface()->Buffer());
+	}
+	if (buffer != NULL && buffer->HasScreenLayout() && buffer->Area() >= 0) {
+		// When compositing, the application draws to the window's buffer,
+		// which is laid out like the screen, and the compositor puts that on
+		// the screen like everything else. Everything else is as without
+		// compositing, screen coordinates included.
+		// SetState converts logical clipping to device pixels once.
+		status = fDirectWindowInfo->SetState(
+			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
+			buffer, fWindow->Frame(), fWindow->VisibleContentRegion(),
+			devicePixels ? graphicsCard->RenderScale() : 0,
+			NULL, buffer->Area());
+	} else if (buffer != NULL
+		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
+		// There is nothing to draw to yet: the buffer gets its layout when
+		// the clipping is rebuilt, which comes first.
+		return;
+	} else {
+		status = fDirectWindowInfo->SetState(
+			(direct_buffer_state)bufferState, (direct_driver_state)driverState,
+			graphicsCard->FrontBuffer(), fWindow->Frame(),
+			fWindow->VisibleContentRegion(),
+			devicePixels ? graphicsCard->RenderScale() : 0,
+			devicePixels && graphicsCard->IsDoubleBuffered()
+				? graphicsCard->BackBuffer() : NULL);
+	}
 
 	if (status != B_OK) {
 		char errorString[256];

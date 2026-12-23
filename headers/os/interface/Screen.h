@@ -82,6 +82,9 @@ public:
 									bool drawCursor = true,
 									BRect* frame = NULL);
 
+			// Complete drawing buffer at device resolution, without cursor.
+			status_t			ReadDeviceBitmap(BBitmap* bitmap);
+
 			rgb_color			DesktopColor();
 			rgb_color			DesktopColor(uint32 workspace);
 			void				SetDesktopColor(rgb_color color,

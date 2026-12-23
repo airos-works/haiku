@@ -97,6 +97,21 @@ public:
 
 			void				SetSubpixelAntialiasing(bool subpix);
 			bool				SubpixelAntialiasing() const;
+			void				SetCompositedDesktop(bool composited);
+			void				SetVulkanCompositorEnabled(bool enabled);
+			bool				CompositedDesktop() const;
+			bool				VulkanCompositorEnabled() const;
+			void				SetCompositedShadows(bool shadows);
+			bool				CompositedShadows() const;
+			void				SetCompositedRoundedCorners(bool rounded);
+			void				SetSwitcherPreviews(bool enabled);
+			void				SetCompositorEffects(uint32 effects);
+			bool				CompositedRoundedCorners() const;
+			bool				SwitcherPreviews() const;
+			uint32				CompositorEffects() const;
+			void				SetCompositedDragTransparency(
+									bool transparent);
+			bool				CompositedDragTransparency() const;
 			void				SetHinting(uint8 hinting);
 			uint8				Hinting() const;
 			void				SetSubpixelAverageWeight(uint8 averageWeight);
@@ -132,12 +147,19 @@ private:
 			int32				fWorkspacesColumns;
 			int32				fWorkspacesRows;
 			BMessage			fWorkspaceMessages[kMaxWorkspaces];
+			bool				fCompositedDesktop;
+			bool				fVulkanCompositorEnabled;
+			bool				fCompositedShadows;
+			bool				fCompositedRoundedCorners;
+			bool				fSwitcherPreviews;
+			bool				fCompositedDragTransparency;
 			BString				fControlLook;
 			rgb_color			fInactiveColors[kColorWhichCount];
 									// the palette of the other appearance;
 									// B_TRANSPARENT_COLOR for its default
 
 			server_read_only_memory& fShared;
+			uint32				fCompositorEffects;
 };
 
 #endif	/* DESKTOP_SETTINGS_PRIVATE_H */

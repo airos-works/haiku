@@ -1,0 +1,183 @@
+/*
+ * Copyright 2026, air/OS contributors. Distributed under the MIT License.
+ */
+
+// Run on an unobscured composited desktop with at least two workspaces.
+// Sample the finished desktop, including the animation between the endpoints.
+#include <math.h>
+#include <stdio.h>
+
+#include <Application.h>
+#include <Bitmap.h>
+#include <Screen.h>
+#include <View.h>
+#include <Window.h>
+#include <WindowInfo.h>
+
+#include "TransitionLimits.h"
+
+
+static BWindow*
+make_window(BRect frame, int32 workspace, rgb_color color)
+{
+	BWindow* window = new BWindow(frame, "Transition test", B_TITLED_WINDOW,
+		B_NOT_CLOSABLE | B_NO_WORKSPACE_ACTIVATION, 1u << workspace);
+	BView* view = new BView(window->Bounds(), "sample", B_FOLLOW_ALL, 0);
+	view->SetViewColor(color);
+	window->AddChild(view);
+	window->Show();
+	return window;
+}
+
+
+struct Sample {
+	int32 red;
+	int32 blue;
+};
+
+
+static Sample
+sample(BScreen& screen)
+{
+	Sample result = {};
+	BBitmap* bitmap = NULL;
+	if (screen.GetBitmap(&bitmap, false) != B_OK || bitmap == NULL)
+		return result;
+	if (bitmap->ColorSpace() == B_RGB32) {
+		for (int32 y = 0; y < bitmap->Bounds().Height(); y += 12) {
+			const uint8* row = (const uint8*)bitmap->Bits() + y * bitmap->BytesPerRow();
+			for (int32 x = 0; x < bitmap->Bounds().Width(); x += 12) {
+				const uint8* pixel = row + 4 * x;
+				if (pixel[1] != 31)
+					continue;
+				if (pixel[2] == 227 && pixel[0] == 42)
+					result.red++;
+				if (pixel[2] == 42 && pixel[0] == 227)
+					result.blue++;
+			}
+		}
+	}
+	delete bitmap;
+	return result;
+}
+
+
+static bool
+observe(BScreen& screen, const char* name, int32 full, bool red, bool slide,
+	bool expectMotion = true)
+{
+	int32 moving = 0;
+	bigtime_t until = system_time() + 300000;
+	do {
+		Sample s = sample(screen);
+		if (slide ? (s.red > 0 && s.blue > 0) : (s.red > 0 && s.red < full * 9 / 10))
+			moving++;
+		snooze(8000);
+	} while (system_time() < until);
+	Sample end = sample(screen);
+	bool correct = red ? end.red == full && end.blue == 0
+		: end.red == 0 && end.blue == (slide ? full : 0);
+	if (!expectMotion) {
+		printf("%s %s, endpoint only (desktop exceeds snapshot limit)\n",
+			correct ? "PASS" : "FAIL", name);
+		return correct;
+	}
+	printf("%s %s, %" B_PRId32 " intermediate frames, red %" B_PRId32
+		", blue %" B_PRId32 "\n", correct && moving > 0 ? "PASS" : "FAIL",
+		name, moving, end.red, end.blue);
+	return correct && moving > 0;
+}
+
+
+// Use Deskbar's actual team requests. The two windows are disjoint, so
+// both colors must occupy less than their final area in the same frame.
+static bool
+check_show_all(BScreen& screen, BRect frame, int32 workspace)
+{
+	BRect left = frame;
+	BRect right = frame;
+	left.right = floorf((frame.left + frame.right) / 2) - 10;
+	right.left = left.right + 20;
+	BWindow* red = make_window(left, workspace, {227, 31, 42, 255});
+	BWindow* blue = make_window(right, workspace, {42, 31, 227, 255});
+	snooze(350000);
+	Sample full = sample(screen);
+
+	do_minimize_team(BRect(), be_app->Team(), true);
+	snooze(350000);
+	Sample hidden = sample(screen);
+	do_bring_to_front_team(BRect(), be_app->Team(), true);
+	int32 together = 0;
+	bigtime_t until = system_time() + 350000;
+	do {
+		Sample s = sample(screen);
+		if (s.red > 0 && s.red < full.red * 9 / 10
+			&& s.blue > 0 && s.blue < full.blue * 9 / 10)
+			together++;
+		snooze(5000);
+	} while (system_time() < until);
+
+	Sample end = sample(screen);
+	bool success = full.red > 0 && full.blue > 0 && hidden.red == 0
+		&& hidden.blue == 0 && together > 0 && end.red == full.red
+		&& end.blue == full.blue;
+	printf("%s Show All, %" B_PRId32 " frames moving together, red %" B_PRId32
+		"/%" B_PRId32 ", blue %" B_PRId32 "/%" B_PRId32 "\n",
+		success ? "PASS" : "FAIL", together, end.red, full.red, end.blue, full.blue);
+	if (red->Lock())
+		red->Quit();
+	if (blue->Lock())
+		blue->Quit();
+	return success;
+}
+
+
+int
+main()
+{
+	BApplication app("application/x-vnd.airOS-compositor-transition-test");
+	if (count_workspaces() < 2)
+		return 77;
+	BScreen screen;
+	BRect frame = screen.Frame();
+	float scale = screen.DeviceScale();
+	uint64 width = (uint64)floorf((frame.Width() + 1) * scale);
+	uint64 height = (uint64)floorf((frame.Height() + 1) * scale);
+	bool slide = width * height <= kMaxTransitionPixels;
+	frame.InsetBy(70, 80);
+	if (!slide) {
+		// Leave room for the decorator and shadow in the minimize snapshot.
+		// Workspace snapshots still cover the entire display wall.
+		frame.right = fminf(frame.right, frame.left + floorf(3200 / scale) - 1);
+		frame.bottom = fminf(frame.bottom, frame.top + floorf(1800 / scale) - 1);
+	}
+	int32 first = current_workspace();
+	int32 second = first == 0 ? 1 : 0;
+	BWindow* blue = make_window(frame, second, {42, 31, 227, 255});
+	BWindow* red = make_window(frame, first, {227, 31, 42, 255});
+	snooze(400000);
+	int32 full = sample(screen).red;
+	bool success = full > 0;
+	red->Minimize(true);
+	success &= observe(screen, "minimize", full, false, false);
+	red->Minimize(false);
+	success &= observe(screen, "restore", full, true, false);
+	activate_workspace(second);
+	success &= observe(screen, "forward", full, false, true, slide);
+	activate_workspace(first);
+	success &= observe(screen, "back", full, true, true, slide);
+
+	activate_workspace(second);
+	snooze(70000);
+	activate_workspace(first);
+	snooze(400000);
+	Sample end = sample(screen);
+	success &= current_workspace() == first && end.red == full && end.blue == 0;
+	if (red->Lock())
+		red->Quit();
+	if (blue->Lock())
+		blue->Quit();
+	printf("%s transitions including interruption\n", success ? "PASS" : "FAIL");
+	success &= check_show_all(screen, frame, first);
+	return success ? 0 : 1;
+}

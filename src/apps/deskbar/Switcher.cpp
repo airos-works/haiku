@@ -36,11 +36,20 @@ All rights reserved.
 
 #include "Switcher.h"
 
+#include <algorithm>
+#include <math.h>
+#include <vector>
 #include <float.h>
 #include <stdlib.h>
 #include <strings.h>
 
+#include <AppServerLink.h>
+#include <InterfacePrivate.h>
+#include <MessengerPrivate.h>
+#include <ServerProtocol.h>
+
 #include <Bitmap.h>
+#include <Catalog.h>
 #include <ControlLook.h>
 #include <Debug.h>
 #include <Font.h>
@@ -59,6 +68,9 @@ All rights reserved.
 #include "icons.h"
 #include "tracker_private.h"
 
+
+#undef B_TRANSLATION_CONTEXT
+#define B_TRANSLATION_CONTEXT "Application switcher"
 
 #define _ALLOW_STICKY_ 0
 	// allows you to press 's' to keep the switcher window on screen
@@ -97,6 +109,8 @@ private:
 			BBitmap*		fLargeIcon;
 };
 
+class TPreviewView;
+
 class TSwitcherWindow : public BWindow {
 public:
 							TSwitcherWindow(BRect frame,
@@ -121,6 +135,8 @@ public:
 								bool forward);
 			int32			SlotOf(int32);
 			void			Redraw(int32 index);
+			bool			ShowingPreviews() const { return fLive; }
+			void			UpdateWindow(int32 index);
 
 protected:
 			void			CenterWindow(BRect screenFrame, BSize);
@@ -132,6 +148,10 @@ private:
 			TWindowView*	fWindowView;
 			bool			fHairTrigger;
 			bool			fSkipKeyRepeats;
+			bool			fForward = true;
+			bool			fLive = false;
+			BRect			fClassicFrame;
+			TPreviewView*	fPreview;
 };
 
 class TWindowView : public BView {
@@ -330,6 +350,316 @@ SmartStrcmp(const char* s1, const char* s2)
 }
 
 
+// The switcher is still a Deskbar window. Keep the original manager in
+// charge of app ordering, quick switching and activation on Ctrl release.
+static bool
+use_previews()
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_GET_SWITCHER_PREVIEWS);
+	int32 status;
+	bool enabled, active;
+	return link.FlushWithReply(status) == B_OK && status == B_OK
+		&& link.Read<bool>(&enabled) == B_OK && enabled
+		&& link.Read<bool>(&active) == B_OK && active;
+}
+
+
+class TPreviewView : public BView {
+public:
+	TPreviewView(TSwitchManager* manager)
+		:
+		BView(BRect(0, 0, 1, 1), "application previews", B_FOLLOW_NONE,
+			B_WILL_DRAW | B_PULSE_NEEDED),
+		fManager(manager)
+	{
+		SetViewColor(24, 33, 46);
+	}
+
+	bool Refresh(bool resize = false, bool forward = true);
+	void Publish(bool clear = false);
+	virtual void Draw(BRect update);
+	virtual void MouseDown(BPoint point);
+	virtual void Pulse();
+
+private:
+	struct Card {
+		int32 group = -1;
+		int32 token = -1;
+		bool minimized = false;
+		uint32 workspaces = 0;
+		int32 count = 0;
+		int32 index = 0;
+		BRect frame;
+		BRect preview;
+		BString title;
+		BString state;
+	};
+
+	TSwitchManager* fManager;
+	std::vector<Card> fCards;
+	BRect fDisplay;
+	int32 fGap;
+	int32 fLine;
+	bigtime_t fNextCheck = 0;
+};
+
+
+bool
+TPreviewView::Refresh(bool resize, bool forward)
+{
+	int32 total = fManager->GroupList()->CountItems();
+	int32 current = fManager->CurrentIndex();
+	std::vector<Card> apps(total);
+
+	// One pass, in the same stacking order used by ActivateApp. Don't
+	// ask clients to render or restore windows with no live surface.
+	int32 length = 0;
+	int32* tokens = get_token_list(-1, &length);
+	int32 workspace = current_workspace();
+	for (int32 i = 0; tokens && i < length; i++) {
+		client_window_info* info = get_window_info(tokens[i]);
+		if (!info)
+			continue;
+		int32 group;
+		if (IsWindowOK(info) && fManager->FindTeam(info->team, &group)) {
+			Card& card = apps[group];
+			int32 index = card.count++;
+			if (index == 0 || (group == current && index == fManager->CurrentWindow())) {
+				card.group = group;
+				card.index = index;
+				card.token = info->server_token;
+				card.minimized = info->is_mini;
+				card.workspaces = info->workspaces;
+				card.title = info->name;
+				card.state.Truncate(0);
+				if (info->is_mini)
+					card.state = B_TRANSLATE("Minimized");
+				else if (!(info->workspaces & (1u << workspace))) {
+					card.state = B_TRANSLATE("Workspace");
+					card.state << " " << LowBitIndex(info->workspaces) + 1;
+				}
+			}
+		}
+		free(info);
+	}
+	free(tokens);
+
+	// Windowless apps (often Tracker) have nothing to activate. Skip
+	// them in the direction of travel, including the first Shift+Tab.
+	std::vector<int32> groups;
+	int32 selected = -1;
+	for (int32 i = 0; i < total; i++) {
+		if (apps[i].count == 0)
+			continue;
+		if (forward ? (i >= current && selected < 0) : i <= current)
+			selected = groups.size();
+		groups.push_back(i);
+	}
+	if (groups.empty()) {
+		fCards.clear();
+		if (!Window()->IsHidden())
+			fManager->Stop(false, 0);
+		return false;
+	}
+	if (selected < 0)
+		selected = forward ? 0 : groups.size() - 1;
+	current = groups[selected];
+	fManager->SetSelection(current, apps[current].index, apps[current].token);
+
+	font_height height;
+	be_plain_font->GetHeight(&height);
+	fLine = (int32)ceilf(height.ascent + height.descent + height.leading);
+	fGap = std::max(5, fLine / 2);
+	// Follow BWindow's placement rule when opening. Keep the same
+	// monitor while cycling, even when the pointer travels to another.
+	if (resize || !fDisplay.IsValid()) {
+		BRect reference = Window()->Frame();
+		if (Window()->IsHidden()) {
+			BPoint where;
+			uint32 buttons;
+			if (get_mouse(&where, &buttons) == B_OK)
+				reference = BRect(where, where);
+		}
+		if (BPrivate::get_display_frame(reference, false, fDisplay) != B_OK
+			|| !fDisplay.IsValid())
+			fDisplay = BScreen(Window()).Frame();
+	}
+	BRect screen = fDisplay;
+	int32 room = screen.IntegerWidth() - 4 * fGap;
+	int32 slots = std::max(1, std::min(5, room / (11 * fLine)));
+	int32 count = std::min(int32(groups.size()), slots);
+	int32 stride = std::min(16 * fLine, room / count);
+	int32 previewHeight = std::min(stride * 9 / 16, screen.IntegerHeight() / 3);
+	int32 cardHeight = previewHeight + 4 * fLine + 2 * fGap;
+	int32 width = stride * count + fGap;
+	int32 panelHeight = cardHeight + 2 * fGap + 2 * fLine;
+	if (resize || Bounds().IntegerWidth() + 1 != width
+		|| Bounds().IntegerHeight() + 1 != panelHeight) {
+		Window()->ResizeTo(width - 1, panelHeight - 1);
+		ResizeTo(width - 1, panelHeight - 1);
+		Window()->MoveTo(floorf((screen.left + screen.right - width + 1) / 2),
+			floorf((screen.top + screen.bottom - panelHeight + 1) / 2));
+	}
+
+	// Keep the whole row stationary when it fits. For longer lists,
+	// scroll the visible range just enough to keep the selection in view.
+	int32 first = std::max(0, std::min(int32(groups.size()) - count, selected - count / 2));
+	fCards.clear();
+	for (int32 i = 0; i < count; i++) {
+		Card& card = apps[groups[i + first]];
+		int32 left = fGap + i * stride;
+		card.frame.Set(left, fGap, left + stride - fGap - 1, fGap + cardHeight - 1);
+		card.preview = card.frame.InsetByCopy(fGap, 0);
+		card.preview.top += 2 * fLine + fGap;
+		card.preview.bottom = card.preview.top + previewHeight - 1;
+		fCards.push_back(card);
+	}
+
+	fNextCheck = system_time() + 350000;
+	Invalidate();
+	Publish();
+	return true;
+}
+
+
+void
+TPreviewView::Publish(bool clear)
+{
+	BMessenger panel(Window());
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_UPDATE_SWITCHER);
+	link.Attach<port_id>(BMessenger::Private(panel).Port());
+	link.Attach<int32>(clear ? 0 : fCards.size());
+	if (!clear) {
+		// A panel containing only minimized windows still needs a backdrop.
+		// Reserve an empty slot for each card with no live surface.
+		for (const Card& card : fCards) {
+			link.Attach<int32>(card.state.IsEmpty() ? card.token : -1);
+			link.Attach<BRect>(card.preview);
+			link.Attach<bool>(card.group == fManager->CurrentIndex());
+		}
+	}
+	link.Flush();
+}
+
+
+void
+TPreviewView::Draw(BRect update)
+{
+	const rgb_color dark = {24, 33, 46, 255};
+	const rgb_color panel = {41, 54, 71, 255};
+	const rgb_color accent = {255, 206, 67, 255};
+	const rgb_color text = {235, 241, 249, 255};
+	const rgb_color muted = {178, 196, 216, 255};
+	auto label = [&](BString title, BRect rect, rgb_color ink, rgb_color paper,
+		bool bold = false) {
+		if (rect.Width() < 1)
+			return;
+		SetFont(bold ? be_bold_font : be_plain_font);
+		TruncateString(&title, B_TRUNCATE_MIDDLE, rect.Width());
+		font_height metrics;
+		GetFontHeight(&metrics);
+		SetLowColor(paper);
+		SetHighColor(ink);
+		DrawString(title.String(), BPoint(roundf(rect.left
+			+ (rect.Width() - StringWidth(title.String())) / 2),
+			roundf((rect.top + rect.bottom + metrics.ascent - metrics.descent) / 2)));
+	};
+	for (const Card& card : fCards) {
+		TTeamGroup* group = (TTeamGroup*)fManager->GroupList()->ItemAt(card.group);
+		if (!group)
+			continue;
+		bool selected = card.group == fManager->CurrentIndex();
+		rgb_color paper = selected ? accent : panel;
+		rgb_color ink = selected ? dark : text;
+		SetHighColor(paper);
+		FillRoundRect(card.frame, fGap, fGap);
+		BRect well = card.preview.InsetByCopy(-2, -2);
+		SetHighColor(dark);
+		FillRoundRect(well, 4, 4);
+
+		BRect header = card.frame.InsetByCopy(fGap, 0);
+		header.bottom = well.top;
+		int32 size = 2 * fLine - 2;
+		BRect icon(header.left, header.top + fGap / 2, header.left + size - 1,
+			header.top + fGap / 2 + size - 1);
+		SetDrawingMode(B_OP_OVER);
+		DrawBitmap(group->LargeIcon(), group->LargeIcon()->Bounds(), icon, B_FILTER_BITMAP_BILINEAR);
+		SetDrawingMode(B_OP_COPY);
+		header.left = icon.right + fGap;
+		label(group->Name(), header, ink, paper, true);
+		if (!card.state.IsEmpty()) {
+			BRect center = card.preview;
+			center.bottom -= fLine;
+			float side = std::min(3.0f * fLine, center.Height());
+			BRect large(0, 0, side - 1, side - 1);
+			large.OffsetTo(roundf((center.left + center.right - side) / 2),
+				roundf((center.top + center.bottom - side) / 2));
+			SetDrawingMode(B_OP_OVER);
+			DrawBitmap(group->LargeIcon(), group->LargeIcon()->Bounds(), large,
+				B_FILTER_BITMAP_BILINEAR);
+			SetDrawingMode(B_OP_COPY);
+			center.top = large.bottom;
+			center.bottom = card.preview.bottom;
+			label(card.state, center, muted, dark);
+		}
+		BRect caption = card.frame.InsetByCopy(fGap, 0);
+		caption.top = well.bottom;
+		BString title = card.title.IsEmpty() ? group->Name() : card.title.String();
+		if (card.count > 1)
+			title << "   " << card.index + 1 << "/" << card.count;
+		label(title, caption, ink, paper);
+	}
+
+	BRect hint = Bounds().InsetByCopy(fGap, 0);
+	hint.top = hint.bottom - 2 * fLine - fGap;
+	label(fCards.size() == 1 ? B_TRANSLATE("↑ ↓  Windows     •     Esc  Cancel")
+		: B_TRANSLATE("Tab  Apps     •     ↑ ↓  Windows     •     Esc  Cancel"),
+		hint, muted, dark);
+}
+
+
+void
+TPreviewView::MouseDown(BPoint point)
+{
+	for (const Card& card : fCards) {
+		if (!card.frame.Contains(point))
+			continue;
+		fManager->SetSelection(card.group, card.index, card.token);
+		fManager->Stop(true, 0);
+		return;
+	}
+}
+
+
+void
+TPreviewView::Pulse()
+{
+	if (IsHidden() || Window()->IsHidden())
+		return;
+	if (!(modifiers() & B_CONTROL_KEY)) {
+		fManager->Stop(true, 0);
+		return;
+	}
+	// Content updates come from the compositor. Only check for changes
+	// to the window metadata here.
+	if (system_time() >= fNextCheck) {
+		fNextCheck = system_time() + 350000;
+		for (const Card& card : fCards) {
+			client_window_info* info = get_window_info(card.token);
+			bool changed = !info || !IsWindowOK(info) || card.title != info->name
+				|| card.minimized != info->is_mini || card.workspaces != info->workspaces;
+			free(info);
+			if (changed) {
+				Refresh();
+				return;
+			}
+		}
+	}
+}
+
+
 //	#pragma mark - TTeamGroup
 
 
@@ -417,6 +747,7 @@ TSwitchManager::TSwitchManager()
 	fQuickSwitchWindow(-1),
 	fGroupList(10),
 	fCurrentIndex(0),
+	fCurrentWindow(0),
 	fCurrentSlot(0),
 	fWindowID(-1)
 {
@@ -498,10 +829,18 @@ TSwitchManager::MessageReceived(BMessage* message)
 				if (tinfo->TeamList()->HasItem((void*)(addr_t)teamID)) {
 					fGroupList.RemoveItem(i);
 
-					fWindow->Redraw(i);
-					if (i <= fCurrentIndex) {
-						fCurrentIndex--;
-						CycleApp(true);
+					if (fWindow->ShowingPreviews()) {
+						if (i < fCurrentIndex)
+							fCurrentIndex--;
+						else if (i == fCurrentIndex)
+							fCurrentWindow = 0;
+						fWindow->Redraw(i);
+					} else {
+						fWindow->Redraw(i);
+						if (i <= fCurrentIndex) {
+							fCurrentIndex--;
+							CycleApp(true);
+						}
 					}
 					delete tinfo;
 					break;
@@ -706,6 +1045,7 @@ TSwitchManager::Stop(bool do_action, uint32)
 	fWindow->Hide();
 	if (do_action)
 		ActivateApp(true, true);
+	fPreviewToken = -1;
 
 	release_sem(fMainMonitor);
 }
@@ -813,6 +1153,9 @@ TSwitchManager::CycleWindow(bool forward, bool wrap)
 	int32 prev = fCurrentWindow;
 	int32 next = fCurrentWindow;
 
+	if (max <= 0)
+		return;
+
 	if (forward) {
 		next++;
 		if (next >= max) {
@@ -831,7 +1174,7 @@ TSwitchManager::CycleWindow(bool forward, bool wrap)
 	fCurrentWindow = next;
 
 	if (fCurrentWindow != prev)
-		fWindow->WindowView()->ShowIndex(fCurrentWindow);
+		fWindow->UpdateWindow(fCurrentWindow);
 }
 
 
@@ -874,13 +1217,21 @@ TSwitchManager::_FindNextValidApp(bool forward)
 
 
 void
+TSwitchManager::SetSelection(int32 group, int32 window, int32 previewToken)
+{
+	fCurrentIndex = group;
+	fCurrentSlot = fWindow->SlotOf(group);
+	fCurrentWindow = window;
+	fPreviewToken = previewToken;
+}
+
+
+void
 TSwitchManager::SwitchToApp(int32 previous, int32 current, bool forward)
 {
 	int32 previousSlot = fCurrentSlot;
 
-	fCurrentIndex = current;
-	fCurrentSlot = fWindow->SlotOf(fCurrentIndex);
-	fCurrentWindow = 0;
+	SetSelection(current, 0);
 
 	fWindow->Update(previous, fCurrentIndex, previousSlot, fCurrentSlot,
 		forward);
@@ -890,23 +1241,33 @@ TSwitchManager::SwitchToApp(int32 previous, int32 current, bool forward)
 bool
 TSwitchManager::ActivateApp(bool forceShow, bool allowWorkspaceSwitch)
 {
-	// Let's get the info about the selected window. If it doesn't exist
-	// anymore then get info about first window. If that doesn't exist then
-	// do nothing.
-	client_window_info* windowInfo = WindowInfo(fCurrentIndex, fCurrentWindow);
-	if (windowInfo == NULL) {
-		windowInfo = WindowInfo(fCurrentIndex, 0);
+	TTeamGroup* teamGroup = (TTeamGroup*)fGroupList.ItemAt(fCurrentIndex);
+	if (teamGroup == NULL)
+		return false;
+
+	client_window_info* windowInfo;
+	if (fPreviewToken >= 0) {
+		// The order can change while Ctrl is held. Activate the exact
+		// window shown in the card, or cancel if it has since closed.
+		windowInfo = get_window_info(fPreviewToken);
+		if (!windowInfo || !IsWindowOK(windowInfo)
+			|| !teamGroup->TeamList()->HasItem((void*)(addr_t)windowInfo->team)) {
+			free(windowInfo);
+			return false;
+		}
+	} else {
+		windowInfo = WindowInfo(fCurrentIndex, fCurrentWindow);
+		if (windowInfo == NULL)
+			windowInfo = WindowInfo(fCurrentIndex, 0);
 		if (windowInfo == NULL)
 			return false;
 	}
 
 	int32 currentWorkspace = current_workspace();
-	TTeamGroup* teamGroup = (TTeamGroup*)fGroupList.ItemAt(fCurrentIndex);
-
 	// Let's handle the easy case first: There's only 1 team in the group
 	if (teamGroup->TeamList()->CountItems() == 1) {
 		bool result;
-		if (forceShow && (fCurrentWindow != 0 || windowInfo->is_mini)) {
+		if (forceShow && (fPreviewToken >= 0 || fCurrentWindow != 0 || windowInfo->is_mini)) {
 			do_window_action(windowInfo->server_token, B_BRING_TO_FRONT,
 				BRect(0, 0, 0, 0), false);
 		}
@@ -1658,6 +2019,9 @@ TSwitcherWindow::TSwitcherWindow(BRect frame, TSwitchManager* manager)
 	}
 
 	CenterWindow(BScreen(B_MAIN_SCREEN_ID).Frame(), frame.Size());
+	fPreview = new TPreviewView(manager);
+	fPreview->Hide();
+	AddChild(fPreview);
 }
 
 
@@ -1698,15 +2062,23 @@ TSwitcherWindow::MessageReceived(BMessage* message)
 void
 TSwitcherWindow::ScreenChanged(BRect screenFrame, color_space)
 {
-	CenterWindow(screenFrame | BScreen(B_MAIN_SCREEN_ID).Frame(),
-		Frame().Size());
+	if (fLive)
+		fPreview->Refresh(true);
+	else {
+		CenterWindow(screenFrame | BScreen(B_MAIN_SCREEN_ID).Frame(),
+			Frame().Size());
+	}
 }
 
 
 void
 TSwitcherWindow::WorkspaceActivated(int32, bool active)
 {
-	if (active)
+	if (!active)
+		return;
+	if (fLive)
+		fPreview->Refresh(true);
+	else
 		CenterWindow(BScreen(B_MAIN_SCREEN_ID).Frame(), Frame().Size());
 }
 
@@ -1726,6 +2098,10 @@ TSwitcherWindow::CenterWindow(BRect screenFrame, BSize windowSize)
 void
 TSwitcherWindow::Redraw(int32 index)
 {
+	if (fLive) {
+		fPreview->Refresh();
+		return;
+	}
 	BRect frame = fIconView->FrameOf(index);
 	frame.right = fIconView->Bounds().right;
 	fIconView->Invalidate(frame);
@@ -1748,11 +2124,11 @@ TSwitcherWindow::DoKey(uint32 key, uint32 modifiers)
 			break;
 
 		case B_UP_ARROW:
-			fManager->CycleWindow(false, false);
+			fManager->CycleWindow(false, fLive);
 			break;
 
 		case B_DOWN_ARROW:
-			fManager->CycleWindow(true, false);
+			fManager->CycleWindow(true, fLive);
 			break;
 
 		case B_TAB:
@@ -1814,6 +2190,11 @@ void
 TSwitcherWindow::Update(int32 previous, int32 current,
 	int32 previousSlot, int32 currentSlot, bool forward)
 {
+	fForward = forward;
+	if (fLive) {
+		fPreview->Refresh(false, forward);
+		return;
+	}
 	if (!IsHidden()) {
 		fIconView->Update(previous, current, previousSlot, currentSlot,
 			forward);
@@ -1825,11 +2206,29 @@ TSwitcherWindow::Update(int32 previous, int32 current,
 
 
 void
+TSwitcherWindow::UpdateWindow(int32 index)
+{
+	if (fLive)
+		fPreview->Refresh();
+	else
+		fWindowView->ShowIndex(index);
+}
+
+
+void
 TSwitcherWindow::Hide()
 {
 	fIconView->Hiding();
 	SetPulseRate(0);
 	BWindow::Hide();
+	if (fLive) {
+		fLive = false;
+		fPreview->Publish(true);
+		fPreview->Hide();
+		ResizeTo(fClassicFrame.Width(), fClassicFrame.Height());
+		MoveTo(fClassicFrame.LeftTop());
+		fTopView->Show();
+	}
 }
 
 
@@ -1838,8 +2237,14 @@ TSwitcherWindow::Show()
 {
 	fHairTrigger = true;
 	fSkipKeyRepeats = true;
-	fIconView->Showing();
-	SetPulseRate(100000);
+	fClassicFrame = Frame();
+	fLive = use_previews() && fPreview->Refresh(true, fForward);
+	if (fLive) {
+		fTopView->Hide();
+		fPreview->Show();
+	} else
+		fIconView->Showing();
+	SetPulseRate(fLive ? 40000 : 100000);
 	SetLook(B_MODAL_WINDOW_LOOK);
 	BWindow::Show();
 }
@@ -2157,6 +2562,8 @@ TIconView::MouseDown(BPoint where)
 void
 TIconView::Pulse()
 {
+	if (fSwitcher->ShowingPreviews() || fSwitcher->IsHidden())
+		return;
 	uint32 modifiersKeys = modifiers();
 	if (fSwitcher->HairTrigger() && (modifiersKeys & B_CONTROL_KEY) == 0) {
 		fManager->Stop(true, modifiersKeys);
@@ -2407,6 +2814,8 @@ TWindowView::UpdateGroup(int32, int32 windowIndex)
 void
 TWindowView::Pulse()
 {
+	if (fSwitcher->ShowingPreviews() || fSwitcher->IsHidden())
+		return;
 	// If selected window went away then reset to first window
 	window_info	*windowInfo = get_window_info(fCurrentToken);
 	if (windowInfo == NULL) {

@@ -14,7 +14,9 @@ SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src servers app ] ;
 # device and the screen in memory
 SimpleTest device_copy_retry_test :
 	DeviceCopyRetryTest.cpp
+	DisplayLayout.cpp
 	IntRect.cpp
 	MultiLocker.cpp
-	: libasdrawing.a be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	: libasdrawing.a libaccelerantscommon.a be
+		[ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;

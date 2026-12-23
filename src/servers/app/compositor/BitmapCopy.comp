@@ -1,0 +1,22 @@
+#version 450
+// Copyright 2026, air/OS contributors. Distributed under the MIT License.
+// One workgroup spans a contiguous section of a row. Both origins and
+// pitches are independent, including at fractional desktop scales.
+layout(local_size_x = 128) in;
+layout(binding = 0, std430) readonly buffer Source { uint src[]; };
+layout(binding = 1, std430) writeonly buffer Destination { uint dst[]; };
+layout(push_constant) uniform Copy {
+	uint source;
+	uint destination;
+	uint pitch;
+	uint stride;
+	uint width;
+} p;
+
+void main()
+{
+	uvec2 pos = gl_GlobalInvocationID.xy;
+	if (pos.x < p.width)
+		dst[p.destination + pos.y * p.stride + pos.x]
+			= src[p.source + pos.y * p.pitch + pos.x];
+}

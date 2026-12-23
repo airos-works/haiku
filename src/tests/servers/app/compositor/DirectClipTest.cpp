@@ -1,0 +1,277 @@
+/*
+ * Copyright 2026, air/OS contributors. Distributed under the MIT License.
+ */
+
+#include <stdio.h>
+#include <string.h>
+
+#include <Application.h>
+#include <Autolock.h>
+#include <Bitmap.h>
+#include <Locker.h>
+#include <DirectWindow.h>
+#include <Screen.h>
+#include <View.h>
+
+
+// A WebKit-style window can use ordinary damaged view updates without
+// connecting to the display. Exercise both public constructors.
+class ViewWindow : public BDirectWindow {
+public:
+	using BDirectWindow::BDirectWindow;
+
+	void DirectConnected(direct_buffer_info*) override
+	{
+		atomic_add(&connections, 1);
+	}
+
+	int32 connections = 0;
+};
+
+
+static bool
+check_view_updates(bool typed)
+{
+	BRect frame(40, 60, 339, 229);
+	uint32 flags = B_NO_DIRECT_CONNECTION | B_DIRECT_DEVICE_PIXELS | B_NOT_CLOSABLE;
+	ViewWindow* window = typed
+		? new ViewWindow(frame, "View updates", B_TITLED_WINDOW, flags)
+		: new ViewWindow(frame, "View updates", B_TITLED_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
+			flags);
+	BView* view = new BView(window->Bounds(), "page", B_FOLLOW_ALL, 0);
+	view->SetViewColor(B_TRANSPARENT_COLOR);
+	window->AddChild(view);
+	bool ok = window->Flags() == (uint32)((flags & ~B_NO_DIRECT_CONNECTION)
+		| B_ASYNCHRONOUS_CONTROLS);
+	window->Show();
+	snooze(300000);
+
+	BScreen screen;
+	for (int i = 0; i < 3 && ok; i++) {
+		if (!window->Lock())
+			return false;
+		view->SetHighColor(35 + i, 70, 120);
+		view->FillRect(i == 0 ? view->Bounds() : BRect(50, 30, 80, 60));
+		view->Sync();
+		window->Unlock();
+		snooze(50000);
+
+		// One changed point and one untouched point in logical coordinates.
+		for (int x = 100; x <= 150; x += 50) {
+			BRect sample(x, 100, x + 4, 104);
+			BBitmap* bitmap = NULL;
+			if (screen.GetBitmap(&bitmap, false, &sample) != B_OK || !bitmap
+				|| bitmap->ColorSpace() != B_RGB32)
+				ok = false;
+			else {
+				const uint8* pixel = (const uint8*)bitmap->Bits();
+				if (pixel[2] != (x == 100 ? 35 + i : 35) || pixel[1] != 70
+					|| pixel[0] != 120)
+					ok = false;
+			}
+			delete bitmap;
+		}
+	}
+	ok &= atomic_get(&window->connections) == 0;
+	if (window->Lock())
+		window->Quit();
+	printf("%s view updates without direct connection (%s)\n", ok ? "PASS" : "FAIL",
+		typed ? "type" : "look and feel");
+	return ok;
+}
+
+
+// Exercise app_server's direct-window polling concurrently with ordinary
+// view drawing. A resizable window's content excludes the resize handle,
+// so its visible content region needs more than the inline rectangle.
+class ClipWindow : public BDirectWindow {
+public:
+	ClipWindow()
+		:
+		BDirectWindow(BRect(40, 60, 339, 229), "Direct clipping test",
+			B_TITLED_WINDOW, B_DIRECT_DEVICE_PIXELS | B_NOT_CLOSABLE
+				| B_NOT_ZOOMABLE | B_NOT_MINIMIZABLE)
+	{
+		fView = new BView(Bounds(), "drawing", B_FOLLOW_ALL, 0);
+		fView->SetViewColor(B_TRANSPARENT_COLOR);
+		AddChild(fView);
+	}
+
+	void DirectConnected(direct_buffer_info* info) override
+	{
+		BAutolock locker(fDirectLock);
+		fBits = NULL;
+		if ((info->buffer_state & B_DIRECT_MODE_MASK) == B_DIRECT_STOP
+			|| info->clip_list_count == 0 || info->bits_per_pixel != 32
+			|| info->pixel_format != B_RGB32)
+			return;
+		atomic_add(&fConnections, 1);
+		// Retain only a small sample fully inside the allowed clip.
+		float scale = info->device_scale / 100.0f;
+		if (scale <= 0)
+			return;
+		fStart = int32(95 * scale);
+		fEnd = int32(125 * scale);
+		for (uint32 i = 0; i < info->clip_list_count; i++) {
+			const clipping_rect& r = info->clip_list[i];
+			if (r.left <= fStart && r.top <= fStart && r.right >= fEnd
+				&& r.bottom >= fEnd) {
+				fBits = (uint8*)info->bits;
+				fPitch = info->bytes_per_row;
+				break;
+			}
+		}
+	}
+
+	bool PaintDirect()
+	{
+		BAutolock locker(fDirectLock);
+		if (fBits == NULL)
+			return false;
+		for (int32 y = fStart; y <= fEnd; y++) {
+			uint32* row = (uint32*)(fBits + y * fPitch);
+			for (int32 x = fStart; x <= fEnd; x++)
+				row[x] = 0xff1a77cc;
+		}
+		return true;
+	}
+
+	int32 Connections() { return atomic_get(&fConnections); }
+
+	void Draw(int32 step)
+	{
+		if (!Lock())
+			return;
+		ResizeTo(280 + step % 21, 160 + step % 11);
+		for (int32 i = 0; i < 12; i++) {
+			fView->SetHighColor(42, 87, 112 + i);
+			fView->FillRect(fView->Bounds());
+			fView->Sync();
+		}
+		Unlock();
+	}
+
+private:
+	BView*	fView;
+	int32	fConnections = 0;
+	BLocker	fDirectLock;
+	uint8*	fBits = NULL;
+	int32	fPitch;
+	int32	fStart;
+	int32	fEnd;
+};
+
+
+static int32
+capture(void*)
+{
+	BScreen screen;
+	BRect sample(100, 100, 119, 119);
+	int32 matches = 0;
+	for (int32 i = 0; i < 120; i++) {
+		BBitmap* bitmap = NULL;
+		if (screen.GetBitmap(&bitmap, false, &sample) == B_OK
+			&& bitmap != NULL && bitmap->ColorSpace() == B_RGB32) {
+			const uint8* pixel = (const uint8*)bitmap->Bits();
+			if (pixel[2] == 42 && pixel[1] == 87 && pixel[0] >= 112 && pixel[0] <= 123)
+				matches++;
+			else if (i % 30 == 0)
+				printf("capture %" B_PRId32 " got RGB %u %u %u\n",
+					i, pixel[2], pixel[1], pixel[0]);
+		}
+		delete bitmap;
+		snooze(5000);
+	}
+	return matches;
+}
+
+
+// A test server can withhold screen-layout buffers for several seconds.
+// Wait for the callback before resizing or drawing. Either operation could
+// rebuild the clipping and hide a missing retry.
+static bool
+check_recovery(ClipWindow* window, bigtime_t moveAfter)
+{
+	bigtime_t start = system_time();
+	bool moved = false;
+	while (!window->Connections() && system_time() - start < 8000000) {
+		if (!moved && system_time() - start >= moveAfter) {
+			if (!window->Lock())
+				return false;
+			window->MoveBy(5, 0);
+			window->Sync();
+			window->Unlock();
+			moved = true;
+		}
+		snooze(10000);
+	}
+	bool connected = window->Connections() > 0;
+	printf("%s direct connection after %.1f ms, moved %s\n",
+		connected ? "PASS" : "FAIL", (system_time() - start) / 1000.0,
+		moved ? "yes" : "no");
+	return connected;
+}
+
+
+int
+main(int argc, char** argv)
+{
+	BApplication app("application/x-vnd.airOS-direct-clip-test");
+	if (!check_view_updates(true) || !check_view_updates(false))
+		return 1;
+	ClipWindow* window = new ClipWindow();
+	window->Show();
+	if (argc == 2) {
+		bigtime_t moveAfter = B_INFINITE_TIMEOUT;
+		if (!strcmp(argv[1], "--recover-move"))
+			moveAfter = 3500000;
+		else if (!strcmp(argv[1], "--recover-late"))
+			moveAfter = 7000000;
+		else if (strcmp(argv[1], "--recover") != 0)
+			return 1;
+		if (!check_recovery(window, moveAfter)) {
+			if (window->Lock())
+				window->Quit();
+			return 1;
+		}
+	} else {
+		for (int i = 0; i < 100 && !window->Connections(); i++)
+			snooze(10000);
+	}
+	// The opening transition samples a scaled version of the window.
+	snooze(400000);
+
+	window->Draw(0);
+	thread_id reader = spawn_thread(capture, "direct clip capture", B_NORMAL_PRIORITY, NULL);
+	if (reader < 0 || resume_thread(reader) != B_OK)
+		return 1;
+	for (int32 step = 0; step < 120; step++)
+		window->Draw(step);
+
+	status_t matches = 0;
+	status_t result = wait_for_thread(reader, &matches);
+	// No view invalidation accompanies the direct write. Polling must
+	// still pick up the pixels using the latest clip after the resizes.
+	snooze(100000);
+	bool updated = false;
+	if (window->PaintDirect()) {
+		snooze(100000);
+		BScreen screen;
+		BRect sample(100, 100, 119, 119);
+		BBitmap* bitmap = NULL;
+		if (screen.GetBitmap(&bitmap, false, &sample) == B_OK
+			&& bitmap != NULL && bitmap->ColorSpace() == B_RGB32) {
+			const uint8* pixel = (const uint8*)bitmap->Bits();
+			updated = pixel[2] == 26 && pixel[1] == 119 && pixel[0] == 204;
+		}
+		delete bitmap;
+	}
+	int32 connections = window->Connections();
+	if (window->Lock())
+		window->Quit();
+	bool passed = result == B_OK && matches >= 100 && connections > 1 && updated;
+	printf("%s direct clip: %" B_PRId32 " connections, %" B_PRId32
+		" matching captures, direct update %s\n", passed ? "PASS" : "FAIL",
+		connections, matches, updated ? "seen" : "missing");
+	return passed ? 0 : 1;
+}

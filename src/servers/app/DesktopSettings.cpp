@@ -27,6 +27,7 @@
 #include <InterfaceDefs.h>
 #include <ServerReadOnlyMemory.h>
 
+#include "Compositor.h"
 #include "Desktop.h"
 #include "FontCache.h"
 #include "FontCacheEntry.h"
@@ -126,6 +127,13 @@ DesktopSettingsPrivate::_SetDefaults()
 		fInactiveColors[i] = B_TRANSPARENT_COLOR;
 
 	gSubpixelAntialiasing = true;
+	fCompositedDesktop = COMPOSITED_DESKTOP_DEFAULT;
+	fVulkanCompositorEnabled = VULKAN_COMPOSITOR_DEFAULT;
+	fCompositedShadows = COMPOSITED_SHADOWS_DEFAULT;
+	fCompositedRoundedCorners = COMPOSITED_ROUNDED_CORNERS_DEFAULT;
+	fCompositedDragTransparency = COMPOSITED_DRAG_TRANSPARENCY_DEFAULT;
+	fSwitcherPreviews = true;
+	fCompositorEffects = kDefaultCompositorEffects;
 	gDefaultHintingMode = HINTING_MODE_ON;
 	gSubpixelAverageWeight = 120;
 	gSubpixelOrderingRGB = true;
@@ -330,6 +338,34 @@ DesktopSettingsPrivate::_Load()
 			if (settings.FindBool("subpixel antialiasing", &subpix) == B_OK)
 				gSubpixelAntialiasing = subpix;
 
+			bool composited;
+			if (settings.FindBool("composited desktop", &composited) == B_OK)
+				fCompositedDesktop = composited;
+
+			bool enabled;
+			if (settings.FindBool("Vulkan compositor", &enabled) == B_OK)
+				fVulkanCompositorEnabled = enabled;
+
+			bool shadows;
+			if (settings.FindBool("composited shadows", &shadows) == B_OK)
+				fCompositedShadows = shadows;
+
+			bool rounded;
+			if (settings.FindBool("composited rounded corners", &rounded)
+					== B_OK) {
+				fCompositedRoundedCorners = rounded;
+			}
+
+			fSwitcherPreviews = settings.GetBool("switcher previews", true);
+			fCompositorEffects = settings.GetUInt32("compositor effects",
+				kDefaultCompositorEffects);
+
+			bool dragTransparency;
+			if (settings.FindBool("composited drag transparency",
+					&dragTransparency) == B_OK) {
+				fCompositedDragTransparency = dragTransparency;
+			}
+
 			int8 averageWeight;
 			if (settings.FindInt8("subpixel average weight", &averageWeight)
 					== B_OK) {
@@ -532,6 +568,15 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddInt32("min knob size", fScrollBarInfo.min_knob_size);
 
 			settings.AddBool("subpixel antialiasing", gSubpixelAntialiasing);
+			settings.AddBool("composited desktop", fCompositedDesktop);
+			settings.AddBool("Vulkan compositor", fVulkanCompositorEnabled);
+			settings.AddBool("composited shadows", fCompositedShadows);
+			settings.AddBool("composited rounded corners",
+				fCompositedRoundedCorners);
+			settings.AddBool("switcher previews", fSwitcherPreviews);
+			settings.AddUInt32("compositor effects", fCompositorEffects);
+			settings.AddBool("composited drag transparency",
+				fCompositedDragTransparency);
 			settings.AddInt8("subpixel average weight", gSubpixelAverageWeight);
 			settings.AddBool("subpixel ordering", gSubpixelOrderingRGB);
 
@@ -895,6 +940,111 @@ DesktopSettingsPrivate::DarkMode() const
 
 
 void
+DesktopSettingsPrivate::SetCompositedDesktop(bool composited)
+{
+	fCompositedDesktop = composited;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedDesktop() const
+{
+	return fCompositedDesktop;
+}
+
+
+void
+DesktopSettingsPrivate::SetVulkanCompositorEnabled(bool enabled)
+{
+	fVulkanCompositorEnabled = enabled;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::VulkanCompositorEnabled() const
+{
+	return fVulkanCompositorEnabled;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedShadows(bool shadows)
+{
+	fCompositedShadows = shadows;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedShadows() const
+{
+	return fCompositedShadows;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedRoundedCorners(bool rounded)
+{
+	fCompositedRoundedCorners = rounded;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedRoundedCorners() const
+{
+	return fCompositedRoundedCorners;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositorEffects(uint32 effects)
+{
+	fCompositorEffects = effects;
+	Save(kAppearanceSettings);
+}
+
+
+void
+DesktopSettingsPrivate::SetSwitcherPreviews(bool enabled)
+{
+	fSwitcherPreviews = enabled;
+	Save(kAppearanceSettings);
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedDragTransparency(bool transparent)
+{
+	fCompositedDragTransparency = transparent;
+	Save(kAppearanceSettings);
+}
+
+
+uint32
+DesktopSettingsPrivate::CompositorEffects() const
+{
+	return fCompositorEffects;
+}
+
+
+bool
+DesktopSettingsPrivate::SwitcherPreviews() const
+{
+	return fSwitcherPreviews;
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedDragTransparency() const
+{
+	return fCompositedDragTransparency;
+}
+
+
+void
 DesktopSettingsPrivate::SetSubpixelAntialiasing(bool subpix)
 {
 	gSubpixelAntialiasing = subpix;
@@ -1121,6 +1271,55 @@ DesktopSettings::DarkMode() const
 
 
 bool
+DesktopSettings::CompositedDesktop() const
+{
+	return fSettings->CompositedDesktop();
+}
+
+
+bool
+DesktopSettings::VulkanCompositorEnabled() const
+{
+	return fSettings->VulkanCompositorEnabled();
+}
+
+
+bool
+DesktopSettings::CompositedShadows() const
+{
+	return fSettings->CompositedShadows();
+}
+
+
+bool
+DesktopSettings::CompositedRoundedCorners() const
+{
+	return fSettings->CompositedRoundedCorners();
+}
+
+
+uint32
+DesktopSettings::CompositorEffects() const
+{
+	return fSettings->CompositorEffects();
+}
+
+
+bool
+DesktopSettings::SwitcherPreviews() const
+{
+	return fSettings->SwitcherPreviews();
+}
+
+
+bool
+DesktopSettings::CompositedDragTransparency() const
+{
+	return fSettings->CompositedDragTransparency();
+}
+
+
+bool
 DesktopSettings::SubpixelAntialiasing() const
 {
 	return fSettings->SubpixelAntialiasing();
@@ -1273,6 +1472,57 @@ bool
 LockedDesktopSettings::SetDarkMode(bool dark, BMessage& colors)
 {
 	return fSettings->SetDarkMode(dark, colors);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedDesktop(bool composited)
+{
+	fSettings->SetCompositedDesktop(composited);
+}
+
+
+void
+LockedDesktopSettings::SetVulkanCompositorEnabled(bool enabled)
+{
+	fSettings->SetVulkanCompositorEnabled(enabled);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedShadows(bool shadows)
+{
+	fSettings->SetCompositedShadows(shadows);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedRoundedCorners(bool rounded)
+{
+	fSettings->SetCompositedRoundedCorners(rounded);
+}
+
+
+void
+LockedDesktopSettings::SetCompositorEffects(uint32 effects)
+{
+	fSettings->SetCompositorEffects(effects);
+	if (fDesktop->GetCompositor())
+		fDesktop->GetCompositor()->EffectsChanged();
+}
+
+
+void
+LockedDesktopSettings::SetSwitcherPreviews(bool enabled)
+{
+	fSettings->SetSwitcherPreviews(enabled);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedDragTransparency(bool transparent)
+{
+	fSettings->SetCompositedDragTransparency(transparent);
 }
 
 

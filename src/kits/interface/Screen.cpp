@@ -279,6 +279,16 @@ BScreen::ReadBitmap(BBitmap* bitmap, bool drawCursor, BRect* bounds)
 }
 
 
+status_t
+BScreen::ReadDeviceBitmap(BBitmap* bitmap)
+{
+	if (fScreen != NULL)
+		return fScreen->ReadBitmap(bitmap, false, NULL, true);
+
+	return B_ERROR;
+}
+
+
 rgb_color
 BScreen::DesktopColor()
 {

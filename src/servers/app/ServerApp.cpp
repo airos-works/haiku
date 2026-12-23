@@ -38,6 +38,7 @@
 #include <String.h>
 #include <StackOrHeapArray.h>
 
+#include <DeskbarPrivate.h>
 #include <FontPrivate.h>
 #include <MessengerPrivate.h>
 #include <PrivateScreen.h>
@@ -51,6 +52,7 @@
 #include "BitmapManager.h"
 #include "CursorManager.h"
 #include "CursorSet.h"
+#include "Compositor.h"
 #include "Desktop.h"
 #include "DecorManager.h"
 #include "DrawingEngine.h"
@@ -3814,6 +3816,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_READ_DEVICE_BITMAP:
 		case AS_READ_BITMAP:
 		{
 			STRACE(("ServerApp %s: AS_READ_BITMAP\n", Signature()));
@@ -3832,11 +3835,16 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			BReference<ServerBitmap> bitmap(GetBitmap(token), true);
 			if (bitmap != NULL) {
+				if (Compositor* compositor = fDesktop->GetCompositor())
+					compositor->Flush();
 				// what was drawn before the request should be in the picture
 				fDesktop->GetDrawingEngine()->WaitForPendingFlush();
 				if (fDesktop->GetDrawingEngine()->LockExclusiveAccess()) {
-					success = fDesktop->GetDrawingEngine()->ReadBitmap(bitmap,
-						drawCursor, bounds) == B_OK;
+					DrawingEngine* engine = fDesktop->GetDrawingEngine();
+					if (code == AS_READ_DEVICE_BITMAP)
+						success = engine->ReadDeviceBitmap(bitmap) == B_OK;
+					else
+						success = engine->ReadBitmap(bitmap, drawCursor, bounds) == B_OK;
 					fDesktop->GetDrawingEngine()->UnlockExclusiveAccess();
 				}
 			}
@@ -3864,6 +3872,20 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 					delete fScreenObserver;
 					fScreenObserver = NULL;
 					status = B_NO_MEMORY;
+				} else if (fDesktop->GetCompositor() != NULL) {
+					// Once registered, the observer prevents new direct frames.
+					// Wait for any current writer to finish before restoring
+					// the drawing buffer for the first capture.
+					::HWInterface* interface = fDesktop->HWInterface();
+					if (interface->LockExclusiveAccess()) {
+						RenderingBuffer* buffer = interface->DrawingBuffer();
+						if (buffer != NULL)
+							interface->RefreshStale(BRegion((BRect)buffer->Bounds()));
+						interface->UnlockExclusiveAccess();
+					} else {
+						_StopScreenObserver();
+						status = B_ERROR;
+					}
 				}
 			}
 			fLink.StartMessage(status);
@@ -4064,6 +4086,174 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_SET_COMPOSITED_DESKTOP:
+		{
+			bool composited;
+			if (link.Read<bool>(&composited) == B_OK) {
+				LockedDesktopSettings settings(fDesktop);
+				settings.SetCompositedDesktop(composited);
+			}
+			break;
+		}
+		case AS_GET_COMPOSITED_DESKTOP:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(settings.CompositedDesktop());
+			fLink.Flush();
+			break;
+		}
+		case AS_SET_VULKAN_COMPOSITOR:
+		{
+			bool enabled;
+			if (link.Read<bool>(&enabled) == B_OK) {
+				LockedDesktopSettings settings(fDesktop);
+				settings.SetVulkanCompositorEnabled(enabled);
+			}
+			break;
+		}
+		case AS_GET_VULKAN_COMPOSITOR:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(settings.VulkanCompositorEnabled());
+			fLink.Flush();
+			break;
+		}
+		case AS_IS_VULKAN_COMPOSITOR_ACTIVE:
+		{
+			Compositor* compositor = fDesktop->GetCompositor();
+			fLink.StartMessage(B_OK);
+			bool direct = false;
+			fLink.Attach<bool>(compositor != NULL && compositor->HasGPU(&direct));
+			fLink.Attach<bool>(direct);
+			fLink.Flush();
+			break;
+		}
+		case AS_IS_DESKTOP_COMPOSITED:
+		{
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(fDesktop->GetCompositor() != NULL);
+			fLink.Flush();
+			break;
+		}
+		case AS_GET_COMPOSITOR_EFFECTS:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<uint32>(settings.CompositorEffects());
+			fLink.Flush();
+			break;
+		}
+		case AS_SET_COMPOSITOR_EFFECTS:
+		{
+			uint32 effects;
+			if (link.Read<uint32>(&effects) == B_OK) {
+				LockedDesktopSettings settings(fDesktop);
+				settings.SetCompositorEffects(effects);
+			}
+			break;
+		}
+		case AS_SET_SWITCHER_PREVIEWS:
+		{
+			bool enabled;
+			if (link.Read<bool>(&enabled) == B_OK) {
+				LockedDesktopSettings settings(fDesktop);
+				settings.SetSwitcherPreviews(enabled);
+			}
+			break;
+		}
+		case AS_GET_SWITCHER_PREVIEWS:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(settings.SwitcherPreviews());
+			fLink.Attach<bool>(fDesktop->GetCompositor() != NULL);
+			fLink.Flush();
+			break;
+		}
+		case AS_UPDATE_SWITCHER:
+		{
+			Compositor* compositor = fDesktop->GetCompositor();
+			port_id port;
+			int32 count;
+			Compositor::SwitcherSlot slots[7];
+			if (!compositor || strcmp(Signature(), kDeskbarSignature) != 0
+				|| link.Read<port_id>(&port) != B_OK || link.Read<int32>(&count) != B_OK
+				|| count < 0 || count > (int32)B_COUNT_OF(slots))
+				break;
+
+			int32 i = 0;
+			for (; i < count; i++) {
+				BRect& box = slots[i].box;
+				if (link.Read<int32>(&slots[i].token) != B_OK
+					|| link.Read<BRect>(&box) != B_OK || !box.IsValid()
+					|| link.Read<bool>(&slots[i].selected) != B_OK
+					|| !BRect(0, 0, 32767, 32767).Contains(box))
+					break;
+			}
+			if (i == count && fDesktop->LockAllWindows()) {
+				Window* panel = fDesktop->WindowForClientLooperPort(port);
+				if (panel && panel->ServerWindow()->App() == this
+					&& panel->Feel() == B_MODAL_ALL_WINDOW_FEEL)
+					compositor->SetSwitcher(panel, slots, count);
+				fDesktop->UnlockAllWindows();
+			}
+			break;
+		}
+		case AS_SET_COMPOSITED_SHADOWS:
+		{
+			bool shadows;
+			if (link.Read<bool>(&shadows) == B_OK) {
+				LockedDesktopSettings settings(fDesktop);
+				settings.SetCompositedShadows(shadows);
+			}
+			fDesktop->WindowShapesChanged();
+			break;
+		}
+		case AS_GET_COMPOSITED_SHADOWS:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(settings.CompositedShadows());
+			fLink.Flush();
+			break;
+		}
+		case AS_SET_COMPOSITED_ROUNDED_CORNERS:
+		{
+			bool rounded;
+			if (link.Read<bool>(&rounded) == B_OK) {
+				LockedDesktopSettings settings(fDesktop);
+				settings.SetCompositedRoundedCorners(rounded);
+			}
+			fDesktop->WindowShapesChanged();
+			break;
+		}
+		case AS_GET_COMPOSITED_ROUNDED_CORNERS:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(settings.CompositedRoundedCorners());
+			fLink.Flush();
+			break;
+		}
+		case AS_SET_COMPOSITED_DRAG_TRANSPARENCY:
+		{
+			bool transparent;
+			if (link.Read<bool>(&transparent) == B_OK) {
+				LockedDesktopSettings settings(fDesktop);
+				settings.SetCompositedDragTransparency(transparent);
+			}
+			break;
+		}
+		case AS_GET_COMPOSITED_DRAG_TRANSPARENCY:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(settings.CompositedDragTransparency());
+			fLink.Flush();
+			break;
+		}
 		case AS_GET_SUBPIXEL_ANTIALIASING:
 		{
 			DesktopSettings settings(fDesktop);

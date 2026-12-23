@@ -91,6 +91,7 @@ public:
 #endif
 			void				UnlockParallelAccess() { ReadUnlock(); }
 
+			bool				TryLockExclusiveAccess() { return TryWriteLock(); }
 			bool				LockExclusiveAccess() { return WriteLock(); }
 			bool				IsExclusiveAccessLocked()
 									{ return IsWriteLocked(); }
@@ -235,7 +236,16 @@ public:
 			void				RefreshStale(const BRegion& region);
 			void				ForgetStale();
 
+	// Called under the interface lock. The display generation also changes
+	// when the driver replaces the framebuffer with one of the same size.
+			bool				CanPresentDirect(uint32& generation, bool requireIdle,
+									const BRegion& damage, sem_id* outputRetrace);
+			void				PresentedDirect(const BRegion& damage);
+
 	// Invalidate is used for scheduling an area for updating
+	// Optional synchronous, clipped, one-to-one 32-bit bitmap copy.
+	virtual	bool				CopyBitmap(const ServerBitmap&, BPoint, BRect)
+									{ return false; }
 	virtual	status_t			InvalidateRegion(const BRegion& region);
 	virtual	status_t			Invalidate(const BRect& frame);
 	// while CopyBackToFront() actually performs the operation
@@ -486,6 +496,7 @@ private:
 			int32				fFlushTargetCount;
 			bool				fFlushPerOutput;
 			uint32				fFlushGeneration;
+			bool				fSingleOutput = false;
 									// the outputs' targets are in use
 			sem_id				fFlushDoneSem;
 			volatile bool		fQuitFlush;

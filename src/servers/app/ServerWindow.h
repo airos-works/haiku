@@ -99,6 +99,7 @@ public:
 	inline	int32				ServerToken() const { return fServerToken; }
 
 			void				RequestRedraw();
+			void				RequestDirectRestart();
 
 			void				GetInfo(window_info& info);
 
@@ -166,7 +167,7 @@ private:
 			BMessenger			fHandlerMessenger;
 			::EventTarget		fEventTarget;
 
-			int32				fRedrawRequested;
+			int32				fPendingRequests = 0;
 
 			int32				fServerToken;
 			int32				fClientToken;

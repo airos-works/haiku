@@ -33,36 +33,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "i915_drm.h"
+#include "I915Blitter.h"
+
+using namespace I915;
 
 
 #define TRACE(x...) debug_printf("amdgpu_kms: i915: " x)
 
 
-// XY_SRC_COPY_BLT for Gen 8 and later (64-bit addresses: 10 dwords)
-static const uint32 kXySrcCopyBlt = (2u << 29) | (0x53u << 22) | (3u << 20)
-	| (10 - 2);
-static const uint32 kRopCopy = 0xccu << 16;
-static const uint32 kDepth32 = 3u << 24;
-static const uint32 kMiBatchBufferEnd = 0x0au << 23;
-static const uint32 kBlitDwords = 10;
-
 static const uint32 kMaxSources = 8;
-static const uint32 kBatchSize = B_PAGE_SIZE * 4;
-static const uint32 kCopiesPerBatch = 64;
-	// two relocations each
-static const uint32 kMaxExtent = 1 << 15;
-	// the blitter's coordinates and pitch are 16 bits, signed
 static const uint64 kCpuCopyPixels = 64 * 1024;
-static const int64 kCopyTimeout = 1000000000LL;
 
-
-struct GemBuffer {
-	uint32	handle;
-	uint64	size;
-	void*	address;
-	area_id	area;
-};
 
 struct Source {
 	uint32		id;			// 0 when the slot is free
@@ -87,75 +68,6 @@ struct Locker {
 };
 
 
-static status_t
-ioctl_i915(unsigned long request, void* argument)
-{
-	return Kms::Ioctl(gInfo->device, request, argument);
-}
-
-
-static void
-destroy_buffer(GemBuffer& buffer)
-{
-	if (buffer.address != NULL) {
-		drm_haiku_unmap unmap = {};
-		unmap.address = (addr_t)buffer.address;
-		ioctl_i915(DRM_HAIKU_IOCTL_UNMAP, &unmap);
-	}
-	if (buffer.handle != 0) {
-		drm_gem_close close = {};
-		close.handle = buffer.handle;
-		ioctl_i915(DRM_IOCTL_GEM_CLOSE, &close);
-	}
-	memset(&buffer, 0, sizeof(buffer));
-}
-
-
-/*!	A buffer object of system memory, mapped cached for this team (and
-	cloneable, as renderers import app_server's back buffer). */
-static status_t
-create_buffer(uint64 size, GemBuffer& buffer)
-{
-	memset(&buffer, 0, sizeof(buffer));
-	size = (size + B_PAGE_SIZE - 1) & ~(uint64)(B_PAGE_SIZE - 1);
-
-	drm_i915_gem_create create = {};
-	create.size = size;
-	status_t status = ioctl_i915(DRM_IOCTL_I915_GEM_CREATE, &create);
-	if (status != B_OK)
-		return status;
-	buffer.handle = create.handle;
-	buffer.size = create.size;
-
-	// snooped by the GPU (on GPUs with an LLC it already is)
-	drm_i915_gem_caching caching = {};
-	caching.handle = buffer.handle;
-	caching.caching = I915_CACHING_CACHED;
-	ioctl_i915(DRM_IOCTL_I915_GEM_SET_CACHING, &caching);
-
-	drm_i915_gem_mmap_offset offset = {};
-	offset.handle = buffer.handle;
-	offset.flags = I915_MMAP_OFFSET_WB;
-	status = ioctl_i915(DRM_IOCTL_I915_GEM_MMAP_OFFSET, &offset);
-	if (status != B_OK) {
-		destroy_buffer(buffer);
-		return status;
-	}
-	drm_haiku_map map = {};
-	map.offset = offset.offset;
-	map.size = buffer.size;
-	map.flags = DRM_HAIKU_MAP_WRITE | DRM_HAIKU_MAP_CLONEABLE;
-	status = ioctl_i915(DRM_HAIKU_IOCTL_MAP, &map);
-	if (status != B_OK) {
-		destroy_buffer(buffer);
-		return status;
-	}
-	buffer.address = (void*)(addr_t)map.address;
-	buffer.area = map.area;
-	return B_OK;
-}
-
-
 //! sets up on the first use; the lock must be held
 static bool
 init_copies(void)
@@ -172,16 +84,16 @@ init_copies(void)
 	drm_i915_getparam param = {};
 	param.param = I915_PARAM_HAS_BLT;
 	param.value = &value;
-	if (ioctl_i915(DRM_IOCTL_I915_GETPARAM, &param) != B_OK || value == 0) {
+	if (Ioctl(gInfo->device, DRM_IOCTL_I915_GETPARAM, &param) != B_OK || value == 0) {
 		TRACE("no blitter, the CPU copies\n");
 		return false;
 	}
 	value = 0;
 	param.param = I915_PARAM_CHIPSET_ID;
-	ioctl_i915(DRM_IOCTL_I915_GETPARAM, &param);
+	Ioctl(gInfo->device, DRM_IOCTL_I915_GETPARAM, &param);
 	int deviceId = value;
 
-	if (create_buffer(kBatchSize, sBatch) != B_OK) {
+	if (CreateBuffer(gInfo->device, kBatchSize, sBatch) != B_OK) {
 		TRACE("no batch buffer, the CPU copies\n");
 		return false;
 	}
@@ -202,31 +114,6 @@ find_source(uint32 id)
 }
 
 
-static bool
-clip(const fill_rect_params& rect, uint32 width, uint32 height,
-	uint32& left, uint32& top, uint32& right, uint32& bottom)
-{
-	left = rect.left;
-	top = rect.top;
-	right = min_c((uint32)rect.right + 1, width);
-	bottom = min_c((uint32)rect.bottom + 1, height);
-	return left < right && top < bottom;
-}
-
-
-static status_t
-wait_for_batch(void)
-{
-	drm_i915_gem_wait wait = {};
-	wait.bo_handle = sBatch.handle;
-	wait.timeout_ns = kCopyTimeout;
-	status_t status = ioctl_i915(DRM_IOCTL_I915_GEM_WAIT, &wait);
-	if (status != B_OK)
-		TRACE("waiting for a copy failed: %s\n", strerror(status));
-	return status;
-}
-
-
 /*!	Copies the rectangles from the source to the same place in the frame
 	buffer; the lock is held. */
 static status_t
@@ -241,14 +128,14 @@ copy_rects(const Source& source, const fill_rect_params* list, uint32 count)
 
 	uint64 pixels = 0;
 	for (uint32 i = 0; i < count; i++) {
-		if (clip(list[i], width, height, left, top, right, bottom))
+		if (Clip(list[i], width, height, left, top, right, bottom))
 			pixels += (uint64)(right - left) * (bottom - top);
 	}
 	if (pixels == 0)
 		return B_OK;
 	if (pixels < kCpuCopyPixels && target.address != NULL) {
 		for (; count > 0; list++, count--) {
-			if (!clip(*list, width, height, left, top, right, bottom))
+			if (!Clip(*list, width, height, left, top, right, bottom))
 				continue;
 			size_t rowBytes = (right - left) * 4;
 			for (uint32 y = top; y < bottom; y++) {
@@ -260,68 +147,10 @@ copy_rects(const Source& source, const fill_rect_params* list, uint32 count)
 		return B_OK;
 	}
 
-	status_t status = B_OK;
-	while (count > 0 && status == B_OK) {
-		uint32* batch = (uint32*)sBatch.address;
-		drm_i915_gem_relocation_entry relocations[kCopiesPerBatch * 2];
-		uint32 dwords = 0;
-		uint32 copies = 0;
-		for (; count > 0 && copies < kCopiesPerBatch; list++, count--) {
-			if (!clip(*list, width, height, left, top, right, bottom))
-				continue;
-			batch[dwords++] = kXySrcCopyBlt;
-			batch[dwords++] = kRopCopy | kDepth32 | target.pitch;
-			batch[dwords++] = top << 16 | left;
-			batch[dwords++] = bottom << 16 | right;
-			// destination address, relocated: buffer 1 (the frame buffer)
-			drm_i915_gem_relocation_entry& to = relocations[copies * 2];
-			memset(&to, 0, sizeof(to));
-			to.target_handle = 1;
-			to.offset = dwords * 4;
-			to.read_domains = I915_GEM_DOMAIN_RENDER;
-			to.write_domain = I915_GEM_DOMAIN_RENDER;
-			batch[dwords++] = 0;
-			batch[dwords++] = 0;
-			batch[dwords++] = top << 16 | left;
-			batch[dwords++] = source.bytesPerRow;
-			// source address, relocated: buffer 0 (the source)
-			drm_i915_gem_relocation_entry& from = relocations[copies * 2 + 1];
-			memset(&from, 0, sizeof(from));
-			from.target_handle = 0;
-			from.offset = dwords * 4;
-			from.read_domains = I915_GEM_DOMAIN_RENDER;
-			batch[dwords++] = 0;
-			batch[dwords++] = 0;
-			copies++;
-		}
-		if (copies == 0)
-			break;
-		batch[dwords++] = kMiBatchBufferEnd;
-		if (dwords % 2 != 0)
-			batch[dwords++] = 0;
-
-		drm_i915_gem_exec_object2 objects[3] = {};
-		objects[0].handle = source.buffer.handle;
-		objects[1].handle = target.handle;
-		objects[1].flags = EXEC_OBJECT_WRITE;
-		objects[2].handle = sBatch.handle;
-		objects[2].relocation_count = copies * 2;
-		objects[2].relocs_ptr = (uint64)(addr_t)relocations;
-
-		drm_i915_gem_execbuffer2 execbuffer = {};
-		execbuffer.buffers_ptr = (uint64)(addr_t)objects;
-		execbuffer.buffer_count = 3;
-		execbuffer.batch_len = dwords * 4;
-		execbuffer.flags = I915_EXEC_BLT | I915_EXEC_HANDLE_LUT;
-		status = ioctl_i915(DRM_IOCTL_I915_GEM_EXECBUFFER2, &execbuffer);
-		if (status != B_OK) {
-			TRACE("submitting a copy failed: %s\n", strerror(status));
-			break;
-		}
-		// the batch is written again next: wait for this one
-		status = wait_for_batch();
-	}
-	return status;
+	bool pending = false;
+	return Copy(gInfo->device, sBatch, source.buffer.handle,
+		source.bytesPerRow, target.handle, target.pitch, width, height, list,
+		count, pending);
 }
 
 
@@ -350,7 +179,7 @@ i915_create_frame_buffer_source(uint16 width, uint16 height,
 	uint32 bytesPerRow = ((uint32)width * 4 + 63) & ~63u;
 	if (bytesPerRow >= kMaxExtent)
 		return B_BAD_VALUE;
-	status_t status = create_buffer((uint64)bytesPerRow * height,
+	status_t status = CreateBuffer(gInfo->device, (uint64)bytesPerRow * height,
 		entry->buffer);
 	if (status != B_OK)
 		return status;
@@ -379,7 +208,7 @@ i915_delete_frame_buffer_source(uint32 id)
 	if (source == NULL)
 		return;
 	// closing the handle keeps the object until the GPU is done with it
-	destroy_buffer(source->buffer);
+	DestroyBuffer(gInfo->device, source->buffer);
 	source->id = 0;
 }
 
@@ -405,13 +234,13 @@ uninit_i915_copies(void)
 {
 	Locker _;
 	if (sAvailable)
-		wait_for_batch();
+		Wait(gInfo->device, sBatch);
 	for (uint32 i = 0; i < kMaxSources; i++) {
 		if (sSources[i].id != 0)
-			destroy_buffer(sSources[i].buffer);
+			DestroyBuffer(gInfo->device, sSources[i].buffer);
 		sSources[i].id = 0;
 	}
-	destroy_buffer(sBatch);
+	DestroyBuffer(gInfo->device, sBatch);
 	sAvailable = false;
 	sInitialized = false;
 }

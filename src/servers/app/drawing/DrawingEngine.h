@@ -53,6 +53,7 @@ public:
 	virtual	void			CopyToFront(/*const*/ BRegion& region);
 
 	// locking
+			bool			TryLockBitmapAccess(HWInterface* target);
 			bool			LockParallelAccess();
 #if DEBUG
 	virtual	bool			IsParallelAccessLocked() const;
@@ -65,6 +66,7 @@ public:
 
 	// for screen shots
 			ServerBitmap*	DumpToBitmap();
+			status_t		ReadDeviceBitmap(ServerBitmap* bitmap);
 			void			WaitForPendingFlush();
 								// what was drawn is on the screen (or a
 								// few frames passed); not locked

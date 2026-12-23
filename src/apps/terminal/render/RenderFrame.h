@@ -114,6 +114,7 @@ struct RenderFrame {
 	std::vector<RenderCell> cells;		// rows * columns
 	std::vector<bool>	dirtyRows;
 
+	uint8		backgroundAlpha = 255;
 	uint32		defaultBackground;	// 0x00RRGGBB
 	bool		allDirty;
 

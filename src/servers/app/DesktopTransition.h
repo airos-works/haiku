@@ -1,0 +1,79 @@
+/*
+ * Copyright 2026, air/OS contributors. Distributed under the MIT License.
+ */
+#ifndef DESKTOP_TRANSITION_H
+#define DESKTOP_TRANSITION_H
+
+#include <vector>
+
+#include <OS.h>
+#include <Region.h>
+
+class Desktop;
+class MallocBuffer;
+class RenderingBuffer;
+class VulkanCompositor;
+class Window;
+
+
+// The compositor lock serializes frames. Only tokens, timing and owned
+// pixels survive a window unlock. Live restore layers belong to one frame.
+class DesktopTransition {
+public:
+			struct ScaledLayer {
+				Window*			window;
+				BRect			source;
+				BRect			frame;
+				uint8			alpha;
+			};
+			typedef std::vector<ScaledLayer> ScaledLayers;
+
+								~DesktopTransition();
+			bool				Active() const { return fKind != kNone; }
+			void				Cancel();
+			RenderingBuffer*	StartWorkspace(Desktop* desktop, int32 destination);
+			void				StartWindow(Desktop* desktop, Window* window,
+									bool restoring, bool lifecycle);
+			void				Prepare(Desktop* desktop, RenderingBuffer* target,
+									BRegion& damage, ScaledLayers& scaled);
+			bool				IsRestoring(Window* window) const;
+			BPoint				Offset() const { return fOffset; }
+			BRect				Frame() const { return fFrame; }
+			uint64				SourcePixels(const ScaledLayers& scaled) const;
+			bool				Draw(RenderingBuffer* target, const ScaledLayers& scaled,
+									VulkanCompositor* gpu, uint32& commands) const;
+
+	static	bool				DrawWindow(RenderingBuffer* target, Window* window,
+									BRect source, BRect destination, uint8 alpha,
+									VulkanCompositor* gpu, uint32& commands);
+
+private:
+			enum Kind { kNone, kWorkspace, kMinimize, kRestore, kOpen, kClose };
+			struct Restore {
+				int32			token;
+				bigtime_t		requested;
+				bigtime_t		start;
+			};
+			bool				_PrepareRestores(Desktop* desktop, bigtime_t now,
+									ScaledLayers& scaled);
+			bool				_Allocate(BRect frame);
+			bool				_Slide(RenderingBuffer* target, VulkanCompositor* gpu,
+									uint32& commands) const;
+
+			Kind				fKind = kNone;
+			int32				fWorkspace = -1;
+			std::vector<Restore> fRestores;
+			BRect				fBounds;
+			bigtime_t			fStart = 0;
+			uint64				fRevision = 0;
+			MallocBuffer*		fSnapshot = NULL;
+			BRegion				fRegion;
+			BRect				fSource;
+			BRect				fFrame;
+			BPoint				fAnchor;
+			BPoint				fOffset;
+			BPoint				fTravel;
+			uint8				fAlpha = 255;
+};
+
+#endif

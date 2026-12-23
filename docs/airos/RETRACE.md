@@ -340,6 +340,85 @@ arm64 app_server repacked into the board's package
 The program redrew 147 times a second and moved the window 111 times a
 second; the display showed 60 whole frames of each.
 
+### Waiting for a predicted scan on the X12, 22 December 2026
+
+The flush thread sleeps on its semaphore until an update is queued.
+When scan timing is available, it aims to begin copying 500 µs before
+the next scan. Previously it woke 1,500 µs before the scan and repeatedly
+read the clock for up to 1,000 µs. An update confined to the bottom
+120 rows could spin another 500 µs while holding the display and cursor
+locks. The X12 logged about 245 flushes per minute during one quiet period
+and 2,700 per minute during an active one. At 45 flushes per second, a
+1,430 µs wait per flush alone could consume 6.4% of one core.
+
+The prototype keeps the same copy deadline and 4 ms shadow flip. Each
+output starts with the old 1,000 µs wake margin. It tracks how late the
+last sleep returned, allowing an extra 64 µs and reducing the margin by
+at most one eighth per sleep. A delay of 250 µs or more at either the
+flip or the final wake restores the full margin for 120 timely wakes.
+This protects outputs with variable wake latency. For bottom-row updates
+the thread reserves the shadow, releases the queue lock and sleeps until
+the predicted scan start before acquiring the display and cursor locks.
+The next scan has to cross most of the display before reaching those rows.
+
+Build `device_copy_retry_test` and run it with `--scan`. This uses
+app_server's flush code with a simulated 60 Hz output, a scan-line hook
+and two in-memory shadows. It checks the first retrace, idle behavior,
+180 top-row and 180 bottom-row updates, comparing the complete output
+with the back buffer after each draw. It reports flush-thread CPU time
+and when the fake device started each copy relative to the nearest
+simulated scan. The ordinary test still exercises recovery after failed
+device copies.
+
+On the X12, two runs per build in opposite orders gave the following
+mean CPU times. All 720 revised updates produced the expected pixels and
+started on the intended side of the simulated scan. One baseline top-row
+copy began late.
+
+| 64 × 16 update | Previous | Revised |
+| --- | ---: | ---: |
+| At row 0 | 930 µs | 208 µs |
+| At row 450 | 1,432 µs | 150 µs |
+
+An initial version let the margin shrink even with inconsistent wake
+times. Under x86-64 QEMU that version started 14 of 360 top-row copies
+late, compared with four in its baseline. With the recovery interval
+above, all 360 top-row copies in a second pair of runs began before the
+simulated scan, and one baseline copy began late. QEMU used more of
+the initial margin than the X12. These measurements reflect scheduler
+behavior on one host. Check the real output's late-copy reports as well.
+
+**Live X12.** The updated prototype app_server ran on build 4605 with
+Iris Xe, 1920 × 1280 at 60 Hz and 150% scale. A monitoring client
+registered for screen changes to force buffered presentation, without
+requesting a screen capture. It drew a 940 × 40 logical strip at y=14
+and y=809, then stopped observing and repeated the top strip. The
+84,600 device pixels exceed the compositor's small-update threshold.
+Each pass changed a marker 150 times and checked the marker in the
+published display buffer. All 1,350 updates in three runs arrived.
+The last Vulkan frame was buffered in both observed passes and direct
+again in the third pass each time.
+
+Across the three runs the output threads used 203–214 µs per top update
+and 150–176 µs per bottom update, including other display activity.
+An earlier test with a 100 × 36 window exercised small CPU draws. Its
+last-Vulkan-frame flag stayed direct, so that flag alone cannot identify
+how a small update was presented.
+
+The X12 logged three scan-position warnings during testing, one during
+the small test and two during the larger tests. All three reported the
+initial wake 500 µs before the predicted scan start. One bottom copy
+began with the scan already past the changed rows, another with the scan
+inside them. The top copy ended with the reported scan at row 1152. The
+marker check verifies arrival in display memory and cannot exclude tearing.
+The following minute reported 538 flushes with none behind the scan.
+Three quiet eight-second intervals after the restart showed 0.3–0.4%
+total CPU and 26–27 ms of output-thread CPU per interval. The mix of
+open applications changed during the restart. There was no matched live
+baseline with the previous server. Check this
+on other displays, especially after deep idle and with multiple outputs,
+before integration.
+
 ## Checking it
 
 `retrace_test` (in `src/tests/servers/app/retrace`, in the Cubie lab image):

@@ -13,6 +13,14 @@
 #include <Window.h>
 
 
+// Constructor only. Use ordinary view drawing for the lifetime of this
+// window, without a direct buffer, daemon thread or DirectConnected calls.
+// This lets applications choose a presentation path at run time.
+enum {
+	B_NO_DIRECT_CONNECTION = 0x00000800
+};
+
+
 enum direct_buffer_state {
 	B_DIRECT_MODE_MASK = 15,
 	B_DIRECT_START = 0,
@@ -153,6 +161,7 @@ private:
 			bool				_LockDirect() const;
 			void				_UnlockDirect() const;
 			void				_InitData();
+			void				_InitData(bool connect);
 			void				_DisposeData();
 private:
 			bool				fDaemonKiller;

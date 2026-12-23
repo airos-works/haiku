@@ -89,6 +89,7 @@ static const pref_defaults kTermDefaults[] = {
 
 	{ PREF_TAB_TITLE,			"%1d: %p%e" },
 	{ PREF_WINDOW_TITLE,		"%T% i: %t" },
+	{ PREF_BACKGROUND_OPACITY,	"100" },
 	{ PREF_BLINK_CURSOR,		PREF_TRUE },
 	{ PREF_USE_OPTION_AS_META,	PREF_FALSE },
 	{ PREF_WARN_ON_EXIT,		PREF_TRUE },

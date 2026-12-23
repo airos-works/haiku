@@ -413,7 +413,31 @@ enum {
 	// app_server internal: to a sheet's ServerWindow, the next frame of its
 	// slide is due
 	AS_SHEET_ANIMATION_STEP,
+	// Composited desktop, applies from the next start of app_server
+	AS_SET_COMPOSITED_DESKTOP,
+	AS_GET_COMPOSITED_DESKTOP,
 
+	// What the compositor adds to windows, applies right away
+	AS_SET_COMPOSITED_SHADOWS,
+	AS_GET_COMPOSITED_SHADOWS,
+	AS_SET_COMPOSITED_ROUNDED_CORNERS,
+	AS_GET_COMPOSITED_ROUNDED_CORNERS,
+	AS_SET_COMPOSITED_DRAG_TRANSPARENCY,
+	AS_GET_COMPOSITED_DRAG_TRANSPARENCY,
+
+	// Whether the desktop is composited right now
+	AS_IS_DESKTOP_COMPOSITED,
+
+	AS_SET_VULKAN_COMPOSITOR,
+	AS_GET_VULKAN_COMPOSITOR,
+	AS_IS_VULKAN_COMPOSITOR_ACTIVE,
+
+	AS_READ_DEVICE_BITMAP,
+	AS_SET_SWITCHER_PREVIEWS,
+	AS_GET_SWITCHER_PREVIEWS,
+	AS_UPDATE_SWITCHER,
+	AS_GET_COMPOSITOR_EFFECTS,
+	AS_SET_COMPOSITOR_EFFECTS,
 	AS_LAST_CODE
 };
 
@@ -424,6 +448,22 @@ enum {
 	AS_SCREEN_OBSERVER_START	= 'RSos',
 	AS_SCREEN_OBSERVER_STOP		= 'RSoe',
 	AS_SCREEN_OBSERVER_READ		= 'RSor',
+};
+
+// Live compositor options, shared by app_server and Appearance.
+enum {
+	kShowDesktop = 1 << 0,
+	kSnapWindows = 1 << 1,
+	kBlurSwitcher = 1 << 2,
+	kAnimateWindows = 1 << 3,
+	kAnimateWorkspaces = 1 << 4,
+	kAnimatePreviews = 1 << 5,
+	kBlurMenus = 1 << 6,
+	// Bit 7 was the experimental Deskbar effect. Leave it unused.
+	kBlurTransparent = 1 << 8,
+	kAnimateNewWindows = 1 << 9,
+	kDefaultCompositorEffects = kShowDesktop | kSnapWindows | kBlurSwitcher
+		| kAnimateWindows | kAnimateWorkspaces | kAnimatePreviews | kAnimateNewWindows
 };
 
 // bitmap allocation flags

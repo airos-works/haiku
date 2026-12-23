@@ -337,17 +337,79 @@ DisplayLayout::SetSingle(BRect frame, uint16 scale, const monitor_info* info,
 }
 
 
+// A link can offer fewer modes at boot than after a reconnect. If the
+// requested size exists, leave refresh matching to the accelerant. Otherwise
+// keep the aspect ratio and nominal refresh at the largest smaller size, or
+// use the monitor's preferred mode if there is no such size.
+static bool
+recover_timing(HWInterface* interface, const DisplayInfo& display,
+	display_timing& timing)
+{
+	display_mode* modes = NULL;
+	uint32 count = 0;
+	if (interface->GetDisplayOutputModes(display.id, &modes, &count) != B_OK)
+		return false;
+
+	const float rate = refresh_rate(timing);
+	float bestDifference = 0;
+	const display_timing* best = NULL;
+	const display_timing* preferred = NULL;
+	for (uint32 i = 0; i < count; i++) {
+		const display_timing& mode = modes[i].timing;
+		const float candidateRate = refresh_rate(mode);
+		if ((mode.flags & B_TIMING_INTERLACED) != 0 || mode.h_display == 0
+			|| mode.v_display == 0 || candidateRate <= 0)
+			continue;
+		if (mode.h_display == timing.h_display
+			&& mode.v_display == timing.v_display) {
+			free(modes);
+			return false;
+		}
+		if (mode.h_display == display.native.h_display
+			&& mode.v_display == display.native.v_display
+			&& candidateRate == display.NativeRefreshRate())
+			preferred = &mode;
+		if (mode.h_display >= timing.h_display
+			|| (uint32)mode.h_display * timing.v_display
+				!= (uint32)mode.v_display * timing.h_display
+			|| roundf(candidateRate) != roundf(rate))
+			continue;
+		float difference = fabsf(candidateRate - rate);
+		if (best == NULL || mode.h_display > best->h_display
+			|| (mode.h_display == best->h_display && difference < bestDifference)) {
+			best = &mode;
+			bestDifference = difference;
+		}
+	}
+	if (best == NULL)
+		best = preferred;
+	bool changed = best != NULL;
+	if (changed) {
+		debug_printf("app_server: %s: saved %ux%u unavailable, trying "
+			"%ux%u at %.1f Hz\n", display.name.String(), timing.h_display,
+			timing.v_display, best->h_display, best->v_display,
+			refresh_rate(*best));
+		timing = *best;
+	}
+	free(modes);
+	return changed;
+}
+
+
 /*!	Decides where every connected display goes, from what the settings
 	remember about it, or from defaults for one never seen before. With
 	\a keepCurrent, displays that are already enabled keep their present
 	place and scale and only newcomers are placed, which is what a monitor
 	being plugged in wants: nothing that is on screen moves.
 	A display remembered as the mirror of another mirrors it again when that
-	monitor is connected too.
+	monitor is connected too. On a retry, pass the interface to replace
+	unavailable sizes before computing frames. Returns whether any changed.
 */
-void
-DisplayLayout::Configure(const BMessage& saved, bool keepCurrent)
+bool
+DisplayLayout::Configure(const BMessage& saved, bool keepCurrent,
+	HWInterface* fallback)
 {
+	bool changed = false;
 	std::vector<BString> mirrorKeys(fDisplays.size());
 	std::vector<BString> mirrorConnectors(fDisplays.size());
 	std::vector<bool> wasPrimary(fDisplays.size());
@@ -398,6 +460,8 @@ DisplayLayout::Configure(const BMessage& saved, bool keepCurrent)
 				timing.h_total = width;
 				timing.v_total = height;
 				timing.pixel_clock = (uint32)(refresh * width * height / 1000);
+				if (enabled && fallback != NULL)
+					changed |= recover_timing(fallback, display, timing);
 			}
 			bool primary;
 			if (found.FindBool("primary", &primary) != B_OK)
@@ -512,6 +576,7 @@ DisplayLayout::Configure(const BMessage& saved, bool keepCurrent)
 	_CloseGaps();
 	_PlaceMirrors();
 	_Normalize();
+	return changed;
 }
 
 

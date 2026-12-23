@@ -767,7 +767,6 @@ AccelerantHWInterface::_SetFallbackMode(display_mode& newMode) const
 status_t
 AccelerantHWInterface::SetMode(const display_mode& mode)
 {
-	ForgetStale();
 	status_t status = _SetMode(mode, false);
 	// A mode set may leave the display engine without the cursor.
 	_UpdateHardwareCursor(true);
@@ -850,6 +849,9 @@ AccelerantHWInterface::_SetMode(const display_mode& mode, bool force)
 		}
 	}
 
+	// A rejected or redundant mode request keeps the same front buffer
+	// and can still have newer pixels there than in the drawing buffer.
+	ForgetStale();
 	fDisplayMode = newMode;
 	fInitialModeSwitch = false;
 
@@ -1915,6 +1917,10 @@ AccelerantHWInterface::_UpdateHardwareCursor(bool force)
 	fHardwareCursor.SetTo(cursorSet ? cursor.Get() : NULL);
 
 	if (wasEnabled && !cursorSet) {
+		// The software cursor reads from the back buffer wherever it
+		// moves. Recover any direct frames before drawing it there.
+		if (BackBuffer() != NULL)
+			RefreshStale(BRegion((BRect)BackBuffer()->Bounds()));
 		// and from HW to SW: the software cursor is drawn again
 		if (fFloatingOverlaysLock.Lock()) {
 			Invalidate(_CursorFrame());

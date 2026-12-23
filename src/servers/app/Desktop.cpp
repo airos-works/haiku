@@ -43,15 +43,21 @@
 #include <PthreadMutexLocker.h>
 #include <Region.h>
 #include <Roster.h>
+#include <usb/USB_hid.h>
 
+#include <DeskbarPrivate.h>
 #include <PrivateScreen.h>
 #include <ServerProtocol.h>
 #include <ServerReadOnlyMemory.h>
 #include <ViewPrivate.h>
 #include <WindowInfo.h>
+#include <driver_settings.h>
+#include <syscalls.h>
 
 #include "AppServer.h"
 #include "ClickTarget.h"
+#include "Compositor.h"
+#include "CompositorScale.h"
 #include "DecorManager.h"
 #include "DelayedMessage.h"
 #include "DesktopSettingsPrivate.h"
@@ -104,6 +110,9 @@ static const bigtime_t kSheetClientWait = 60000;
 static const bigtime_t kSheetClientPoll = 3000;
 
 
+static const int32 kRetryWindowBuffers = 'rWbf';
+
+
 //#define DEBUG_DESKTOP
 #ifdef DEBUG_DESKTOP
 #	define STRACE(a) printf a
@@ -140,6 +149,8 @@ class KeyboardFilter : public EventFilter {
 		Desktop*		fDesktop;
 		EventTarget*	fLastFocus;
 		bigtime_t		fTimestamp;
+		bool			fOverviewKeyDown = false;
+		bool			fDesktopKeyDown = false;
 };
 
 
@@ -234,7 +245,51 @@ KeyboardFilter::Filter(BMessage* message, EventTarget** _target,
 			system("screenmode --fall-back &");
 			return B_SKIP_MESSAGE;
 		}
+	}
 
+	Compositor* compositor = fDesktop->GetCompositor();
+	const int32 showWindows = (B_HID_USAGE_PAGE_CONSUMER << 16)
+		| B_HID_UID_CON_AC_DESKTOP_SHOW_ALL_WINDOWS;
+	bool mediaKey = key == showWindows;
+	bool down = message->what == B_KEY_DOWN || message->what == B_UNMAPPED_KEY_DOWN;
+	// Unmapped HID keys have no be:key_repeat field. Consume the release
+	// and any repeats of a press that actually toggled Overview.
+	if (mediaKey && fOverviewKeyDown) {
+		if (message->what == B_KEY_UP || message->what == B_UNMAPPED_KEY_UP)
+			fOverviewKeyDown = false;
+		return B_SKIP_MESSAGE;
+	}
+	int32 shortcut = modifiers & (B_COMMAND_KEY | B_CONTROL_KEY | B_OPTION_KEY);
+	if (compositor && key == B_F11_KEY && fDesktopKeyDown) {
+		if (message->what == B_KEY_UP || message->what == B_UNMAPPED_KEY_UP)
+			fDesktopKeyDown = false;
+		return B_SKIP_MESSAGE;
+	}
+	bool reveal = key == B_F11_KEY && shortcut == B_CONTROL_KEY && !(modifiers & B_SHIFT_KEY);
+	if (compositor && down && (reveal || key == 0x01) && fDesktop->LockAllWindows()) {
+		bool consumed = (reveal || compositor->DesktopShown()) && compositor->ToggleDesktop();
+		fDesktop->UnlockAllWindows();
+		if (consumed) {
+			fDesktopKeyDown = reveal;
+			return B_SKIP_MESSAGE;
+		}
+	}
+	bool toggle = down && ((key == B_F9_KEY && shortcut == B_CONTROL_KEY)
+		|| (mediaKey && shortcut == 0));
+	if (compositor && (toggle || compositor->Overview().Active())
+		&& fDesktop->LockAllWindows()) {
+		if (toggle)
+			compositor->EndDesktop();
+		bool consumed = compositor->Overview().Key(fDesktop, message, key, modifiers, toggle);
+		fDesktop->UnlockAllWindows();
+		if (consumed) {
+			if (toggle && mediaKey)
+				fOverviewKeyDown = true;
+			return B_SKIP_MESSAGE;
+		}
+	}
+
+	if (message->what == B_KEY_DOWN || message->what == B_UNMAPPED_KEY_DOWN) {
 		bool takeWindow = (modifiers & B_SHIFT_KEY) != 0
 			|| fDesktop->MouseEventWindow() != NULL;
 		if (key >= B_F1_KEY && key <= B_F12_KEY) {
@@ -308,6 +363,14 @@ MouseFilter::Filter(BMessage* message, EventTarget** _target, int32* _viewToken,
 
 	if (!fDesktop->LockAllWindows())
 		return B_DISPATCH_MESSAGE;
+
+	Compositor* compositor = fDesktop->GetCompositor();
+	if (compositor && compositor->Overview().Active()) {
+		compositor->Overview().Mouse(fDesktop, message, where);
+		fDesktop->UnlockAllWindows();
+		*_target = NULL;
+		return B_SKIP_MESSAGE;
+	}
 
 	int32 viewToken = B_NULL_TOKEN;
 
@@ -521,6 +584,9 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 Desktop::~Desktop()
 {
 	gScreenManager->SetOwnerReady(this, false);
+	// its thread uses the desktop
+	fCompositor.Unset();
+
 	delete_area(fSharedReadOnlyArea);
 	delete_port(fMessagePort);
 
@@ -610,6 +676,19 @@ Desktop::Init()
 	}
 
 	_PublishDeviceScale();
+	// The compositor builds the screen in the back buffer, which not every kind
+	// of screen has. Safe mode is the way back if it doesn't work on a machine.
+	// The compositor currently expects little-endian BGRA pixels.
+	if (B_HOST_IS_LENDIAN && fSettings->CompositedDesktop()
+		&& HWInterface()->IsDoubleBuffered()
+		&& !_IsSafeMode()) {
+		fCompositor.SetTo(new(std::nothrow) Compositor(this,
+			fSettings->VulkanCompositorEnabled()));
+		if (fCompositor.IsSet() && fCompositor->InitCheck() != B_OK)
+			fCompositor.Unset();
+	}
+	debug_printf("app_server: desktop is %scomposited\n",
+		fCompositor.IsSet() ? "" : "not ");
 
 	// Restore brightness
 	{
@@ -1135,8 +1214,11 @@ Desktop::LockDirectScreen(team_id team)
 	// which would make this method superfluous.
 
 	status_t status = fDirectScreenLock.LockWithTimeout(1000000L);
-	if (status == B_OK)
+	if (status == B_OK) {
 		fDirectScreenTeam = team;
+		if (fCompositor.IsSet())
+			fCompositor->ScreenTaken();
+	}
 
 	return status;
 }
@@ -1148,6 +1230,8 @@ Desktop::UnlockDirectScreen(team_id team)
 	if (fDirectScreenTeam == team) {
 		fDirectScreenLock.Unlock();
 		fDirectScreenTeam = -1;
+		if (fCompositor.IsSet())
+			fCompositor->ScreenReleased();
 		return B_OK;
 	}
 
@@ -1186,6 +1270,10 @@ Desktop::SetWorkspace(int32 index, bool moveFocusWindow)
 		return;
 	}
 
+	if (fCompositor.IsSet())
+		fCompositor->EndDesktop();
+	if (fCompositor.IsSet() && !moveFocusWindow)
+		fCompositor->SwitchWorkspace(index);
 	_SetWorkspace(index, moveFocusWindow);
 	UnlockAllWindows();
 
@@ -1329,6 +1417,8 @@ Desktop::ActivateWindow(Window* window)
 
 	AutoWriteLocker allWindowLocker(fWindowLock);
 
+	if (fCompositor.IsSet() && !Compositor::Revealed(window))
+		fCompositor->EndDesktop();
 	NotifyWindowActivated(window);
 
 	bool windowOnOtherWorkspace = !window->InWorkspace(fCurrentWorkspace);
@@ -1377,7 +1467,9 @@ Desktop::ActivateWindow(Window* window)
 		// Unlike WindowAction(), this is called from the application itself,
 		// so we will just unminimize the window here.
 		window->SetMinimized(false);
-		ShowWindow(window);
+		_ShowOrRestoreWindow(window, true);
+		if (fCompositor.IsSet())
+			fCompositor->AnimateWindow(window, true);
 	}
 
 	if (window == FrontWindow()) {
@@ -1478,7 +1570,7 @@ Desktop::SendWindowBehind(Window* window, Window* behindOf, bool sendStack)
 	_RebuildClippingForAllWindows(dummy);
 
 	// only redraw the top layer window to avoid flicker
-	if (sendStack) {
+	if (sendStack && !fCompositor.IsSet()) {
 		// mark everything dirty that is no longer visible
 		BRegion clean(window->VisibleRegion());
 		dirty.Exclude(&clean);
@@ -1515,6 +1607,13 @@ Desktop::SendWindowBehind(Window* window, Window* behindOf, bool sendStack)
 void
 Desktop::ShowWindow(Window* window)
 {
+	_ShowOrRestoreWindow(window, false);
+}
+
+
+void
+Desktop::_ShowOrRestoreWindow(Window* window, bool restoring)
+{
 	if (!window->IsHidden())
 		return;
 
@@ -1524,6 +1623,10 @@ Desktop::ShowWindow(Window* window)
 		// shown by the thread of a sheet's parent while we waited
 		return;
 	}
+
+	if (fCompositor.IsSet() && (window->IsModal() || window->Feel() == kPasswordWindowFeel
+		|| window->Feel() == kWindowScreenFeel))
+		fCompositor->EndDesktop();
 
 	Window* sheetParent = window->SheetParent();
 	bool slideSheet = false;
@@ -1566,6 +1669,8 @@ Desktop::ShowWindow(Window* window)
 		_UpdateSubsetWorkspaces(window);
 		ActivateWindow(window);
 
+		if (fCompositor.IsSet() && !restoring && sheetParent == NULL)
+			fCompositor->AnimateWindow(window, true, true);
 		if (slideSheet)
 			StartSheetAnimation(window, 1);
 		else if (sheetParent != NULL)
@@ -1615,6 +1720,8 @@ Desktop::HideWindow(Window* window, bool fromMinimize)
 		HideWindow(sheet);
 	}
 
+	if (fCompositor.IsSet() && !fromMinimize && window->SheetParent() == NULL)
+		fCompositor->AnimateWindow(window, false, true);
 	window->SetHidden(true);
 	fFocusList.RemoveWindow(window);
 
@@ -1656,6 +1763,8 @@ Desktop::HideWindow(Window* window, bool fromMinimize)
 		}
 	}
 
+	window->ReleaseBuffer();
+
 	NotifyWindowHidden(window, fromMinimize);
 
 	Window* sheetParent = window->SheetParent();
@@ -1679,6 +1788,8 @@ Desktop::MinimizeWindow(Window* window, bool minimize)
 		return;
 
 	if (minimize && !window->IsHidden()) {
+		if (fCompositor.IsSet())
+			fCompositor->AnimateWindow(window, false);
 		HideWindow(window, true);
 		window->SetMinimized(minimize);
 		NotifyWindowMinimized(window, minimize);
@@ -1764,43 +1875,65 @@ Desktop::MoveWindowBy(Window* window, float x, float y, int32 workspace)
 	BRegion background;
 	_RebuildClippingForAllWindows(background);
 
-	// construct the region that is possible to be blitted
-	// to move the contents of the window
-	BRegion copyRegion(window->VisibleRegion());
-	if (sheet != NULL)
-		copyRegion.Include(&sheet->VisibleRegion());
-	copyRegion.OffsetBy((int32)-x, (int32)-y);
-	copyRegion.IntersectWith(&newDirtyRegion);
-		// newDirtyRegion == the windows old visible region
-
-	// include the the new visible region of the window being
-	// moved into the dirty region (for now)
-	newDirtyRegion.Include(&window->VisibleRegion());
-	if (sheet != NULL)
-		newDirtyRegion.Include(&sheet->VisibleRegion());
-
-	// NOTE: Having all windows locked should prevent any
-	// problems with locking the drawing engine here.
-	if (GetDrawingEngine()->LockParallelAccess()) {
-		bool copied = GetDrawingEngine()->CopyRegion(&copyRegion, (int32)x,
-			(int32)y);
-		if (!copied && fWindowDrags > 0) {
-			copied = _CopyWindowApproximately(window, copyRegion, x, y);
-			if (copied && sheet != NULL)
-				sheet->SetContentApproximate(true);
+	if (fCompositor.IsSet()) {
+		// The contents moved along with the window's buffer. Only what could
+		// not be drawn at the old position needs a redraw, which is what was
+		// left or above the screen.
+		newDirtyRegion.OffsetBy((int32)x, (int32)y);
+		BRegion revealed(window->VisibleRegion());
+		revealed.Exclude(&newDirtyRegion);
+		float scale = HWInterface()->RenderScaleFactor();
+		if (floorf(x * scale) != x * scale || floorf(y * scale) != y * scale) {
+			// The phase of the fractional grid changed. Repaint when the
+			// drag ends, or immediately for a programmatic move.
+			if (fWindowDrags > 0)
+				window->SetContentApproximate(true);
+			else
+				revealed = window->VisibleRegion();
 		}
-		GetDrawingEngine()->UnlockParallelAccess();
-		if (!copied)
+		if (revealed.CountRects() > 0)
+			window->ProcessDirtyRegion(revealed);
+		if (sheet != NULL)
+			sheet->ProcessDirtyRegion(sheet->VisibleRegion(), sheet->VisibleRegion());
+	} else {
+		// construct the region that is possible to be blitted
+		// to move the contents of the window
+		BRegion copyRegion(window->VisibleRegion());
+		if (sheet != NULL)
+			copyRegion.Include(&sheet->VisibleRegion());
+		copyRegion.OffsetBy((int32)-x, (int32)-y);
+		copyRegion.IntersectWith(&newDirtyRegion);
+			// newDirtyRegion == the windows old visible region
+
+		// include the the new visible region of the window being
+		// moved into the dirty region (for now)
+		newDirtyRegion.Include(&window->VisibleRegion());
+		if (sheet != NULL)
+			newDirtyRegion.Include(&sheet->VisibleRegion());
+
+		// NOTE: Having all windows locked should prevent any
+		// problems with locking the drawing engine here.
+		if (GetDrawingEngine()->LockParallelAccess()) {
+			bool copied = GetDrawingEngine()->CopyRegion(&copyRegion, (int32)x,
+				(int32)y);
+			if (!copied && fWindowDrags > 0) {
+				copied = _CopyWindowApproximately(window, copyRegion, x, y);
+				if (copied && sheet != NULL)
+					sheet->SetContentApproximate(true);
+			}
+			GetDrawingEngine()->UnlockParallelAccess();
+			if (!copied)
+				copyRegion.MakeEmpty();
+		} else
 			copyRegion.MakeEmpty();
-	} else
-		copyRegion.MakeEmpty();
 
-	// in the dirty region, exclude the parts that we
-	// could move by blitting
-	copyRegion.OffsetBy((int32)x, (int32)y);
-	newDirtyRegion.Exclude(&copyRegion);
+		// in the dirty region, exclude the parts that we
+		// could move by blitting
+		copyRegion.OffsetBy((int32)x, (int32)y);
+		newDirtyRegion.Exclude(&copyRegion);
 
-	MarkDirty(newDirtyRegion);
+		MarkDirty(newDirtyRegion);
+	}
 	_SetBackground(background);
 	_WindowChanged(window);
 	if (sheet != NULL)
@@ -1883,6 +2016,92 @@ void
 Desktop::_PublishDeviceScale()
 {
 	fServerReadOnlyMemory->device_scale = HWInterface()->RenderScaleFactor();
+}
+
+
+void
+Desktop::SetSnapPreview(BRect frame)
+{
+	if (fCompositor.IsSet())
+		fCompositor->SetSnapPreview(compositor_pixels(frame, HWInterface()->RenderScaleFactor()));
+}
+
+
+// The pointer chooses a monitor in logical coordinates. Measure the actual
+// decorator so the outer frame, including the tab, fits inside the tile.
+BRect
+Desktop::SnapFrame(Window* window, BPoint where, bool apply)
+{
+	if (!fCompositor.IsSet() || !(fSettings->CompositorEffects() & kSnapWindows)
+		|| !window->IsVisible() || window->Feel() != B_NORMAL_WINDOW_FEEL
+		|| window->Sheet() || !window->Decorator() || window->Decorator()->CountTabs() > 1
+		|| (window->Flags() & (B_NOT_MOVABLE | B_NOT_RESIZABLE | B_NOT_H_RESIZABLE
+			| B_NOT_V_RESIZABLE | B_AVOID_FOCUS | B_AVOID_FRONT)))
+		return BRect();
+
+	BRect area = DisplayFrameFor(BRect(where, where), false);
+	if (!area.Contains(where))
+		return BRect();
+	bool left = where.x <= area.left + 7;
+	bool right = where.x >= area.right - 7;
+	bool top = where.y <= area.top + 7;
+	bool bottom = where.y >= area.bottom - 7;
+	if (!left && !right && !top && !bottom)
+		return BRect();
+	if (left || right) {
+		top = where.y <= area.top + 48;
+		bottom = where.y >= area.bottom - 48;
+	} else {
+		left = where.x <= area.left + 48;
+		right = where.x >= area.right - 48;
+	}
+
+	// Reserve Deskbar on the edge where it is docked.
+	for (Window* w = CurrentWindows().LastWindow(); w; w = w->PreviousWindow(fCurrentWorkspace)) {
+		if (w->IsHidden() || w->Feel() == kMenuWindowFeel
+			|| strcmp(w->ServerWindow()->App()->Signature(), kDeskbarSignature))
+			continue;
+		BRect bar = w->Frame() & area;
+		if (!bar.IsValid())
+			continue;
+		if (bar.Width() > area.Width() / 2) {
+			if (bar.top == area.top)
+				area.top = bar.bottom + 1;
+			else if (bar.bottom == area.bottom)
+				area.bottom = bar.top - 1;
+		} else if (bar.left == area.left)
+			area.left = bar.right + 1;
+		else if (bar.right == area.right)
+			area.right = bar.left - 1;
+		break;
+	}
+	int32 halfWidth = (area.IntegerWidth() + 1) / 2;
+	int32 halfHeight = (area.IntegerHeight() + 1) / 2;
+	if (right)
+		area.left += halfWidth;
+	else if (left)
+		area.right = area.left + halfWidth - 1;
+	if (top)
+		area.bottom = area.top + halfHeight - 1;
+	else if (bottom)
+		area.top += halfHeight;
+
+	BRect frame = window->Frame();
+	BRect outer = _DecoratedFrame(window);
+	BRect target(area.left + frame.left - outer.left, area.top + frame.top - outer.top,
+		area.right + frame.right - outer.right, area.bottom + frame.bottom - outer.bottom);
+	int32 minW, maxW, minH, maxH;
+	window->GetSizeLimits(&minW, &maxW, &minH, &maxH);
+	if (!target.IsValid() || target.Width() < minW || target.Width() > maxW
+		|| target.Height() < minH || target.Height() > maxH)
+		return BRect();
+
+	if (apply) {
+		MoveWindowBy(window, target.left - frame.left, target.top - frame.top);
+		ResizeWindowBy(window, target.Width() - frame.Width(), target.Height() - frame.Height());
+		window->RememberSnap(frame, window->Frame());
+	}
+	return area;
 }
 
 
@@ -1979,7 +2198,14 @@ Desktop::ResizeWindowBy(Window* window, float x, float y)
 	tmp.Exclude(&previousVisibleContentRegion);
 	exposeRegion.Include(&tmp);
 
-	MarkDirty(newDirtyRegion, exposeRegion);
+	if (fCompositor.IsSet()) {
+		// other windows didn't lose anything
+		newDirtyRegion.IntersectWith(&window->VisibleRegion());
+		exposeRegion.IntersectWith(&window->VisibleRegion());
+		window->TopLayerStackWindow()->ProcessDirtyRegion(newDirtyRegion,
+			exposeRegion);
+	} else
+		MarkDirty(newDirtyRegion, exposeRegion);
 	_SetBackground(background);
 	_WindowChanged(window);
 
@@ -2310,7 +2536,8 @@ Desktop::SetWindowFeel(Window* window, window_feel newFeel)
 			visibleBefore.Exclude(&visibleAfter);
 			dirty.Include(&visibleBefore);
 
-			MarkDirty(dirty);
+			if (!fCompositor.IsSet())
+				MarkDirty(dirty);
 		}
 	}
 
@@ -2362,8 +2589,17 @@ Desktop::WindowAt(BPoint where)
 {
 	for (Window* window = CurrentWindows().LastWindow(); window;
 			window = window->PreviousWindow(fCurrentWorkspace)) {
-		if (window->IsVisible() && window->VisibleRegion().Contains(where))
+		if (fCompositor.IsSet() && fCompositor->DesktopShown()) {
+			if (!Compositor::Revealed(window))
+				continue;
+			if (window->Feel() == kDesktopWindowFeel && window->IsVisible()
+				&& window->Frame().Contains(where))
+				return window;
+		}
+		if (window->IsVisible() && window->VisibleRegion().Contains(where)
+			&& window->ShapeContains(where)) {
 			return window->StackedWindowAt(where);
+		}
 	}
 
 	return NULL;
@@ -2491,6 +2727,8 @@ Desktop::SetFocusWindow(Window* nextFocus)
 		nextFocus = nextFocus->PreviousWindow(listIndex);
 	}
 
+	if (fCompositor.IsSet() && nextFocus && !Compositor::Revealed(nextFocus))
+		fCompositor->EndDesktop();
 	if (fFocus == nextFocus) {
 		// turns out the window that is supposed to get focus now already has it
 		UnlockAllWindows();
@@ -2506,6 +2744,8 @@ Desktop::SetFocusWindow(Window* nextFocus)
 	}
 
 	fFocus = nextFocus;
+	if (fCompositor.IsSet())
+		fCompositor->FocusChanged(fFocus);
 
 	if (fFocus != NULL) {
 		fFocus->SetFocus(true);
@@ -2605,6 +2845,29 @@ Desktop::Redraw()
 {
 	BRegion dirty(fVirtualScreen.Frame());
 	MarkDirty(dirty);
+}
+
+
+/*!	The windows' shadows or rounded corners have been switched on or off. The
+	windows on other workspaces follow when their clipping is rebuilt.
+*/
+void
+Desktop::WindowShapesChanged()
+{
+	AutoWriteLocker _(fWindowLock);
+
+	if (!fCompositor.IsSet())
+		return;
+
+	BRegion background;
+	_RebuildClippingForAllWindows(background);
+	_SetBackground(background);
+
+	// Rounding a corner doesn't change the bounds of a window, so the compositor
+	// can't see that anything has changed.
+	BRegion dirty(fVirtualScreen.Frame());
+	fCompositor->Composite(compositor_pixels(dirty,
+			HWInterface()->RenderScaleFactor()));
 }
 
 
@@ -3121,6 +3384,33 @@ void
 Desktop::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 {
 	switch (code) {
+		case kRetryWindowBuffers:
+		{
+			AutoWriteLocker locker(fWindowLock);
+			// The delayed sender may deliver up to half its minimum
+			// delay early. Ignore obsolete wakes from an older schedule.
+			bigtime_t due = system_time() + DM_MINIMUM_DELAY;
+			if (!fCompositor.IsSet() || fBufferRetryAt > due)
+				break;
+			fBufferRetryAt = B_INFINITE_TIMEOUT;
+
+			for (Window* window = CurrentWindows().LastWindow(); window != NULL;
+					window = window->PreviousWindow(fCurrentWorkspace)) {
+				if (window->IsHidden() || window->BufferRetryAt() == B_INFINITE_TIMEOUT)
+					continue;
+				if (window->BufferRetryAt() > due) {
+					ScheduleBufferRetry(window->BufferRetryAt());
+					continue;
+				}
+
+				// Recovery requests a full redraw and any missing direct
+				// connection, just as on a normal clipping rebuild.
+				window->SetClipping(&fBackgroundRegion, true);
+				fBackgroundRegion.Exclude(&window->VisibleRegion());
+			}
+			break;
+		}
+
 		case AS_CREATE_APP:
 		{
 			// Create the ServerApp to node monitor a new BApplication
@@ -3524,6 +3814,9 @@ Desktop::_FlushPendingColors()
 	}
 
 	fPendingColors.MakeEmpty();
+
+	// A window's shadow goes with how dark the colors are.
+	WindowShapesChanged();
 }
 
 
@@ -3573,6 +3866,7 @@ Desktop::_UpdateFloating(int32 previousWorkspace, int32 nextWorkspace,
 			_Windows(previousWorkspace).RemoveWindow(floating);
 			floating->SetCurrentWorkspace(-1);
 			_HideWindow(floating);
+			floating->ReleaseBuffer();
 
 			if (FocusWindow() == floating)
 				SetFocusWindow();
@@ -3718,8 +4012,11 @@ Desktop::_ShowWindow(Window* window, bool affectsOtherWindows)
 		// window needs a redraw, but other windows
 		// are not affected, we can call ProcessDirtyRegion()
 		// of the window, and don't have to use MarkDirty()
+		// When compositing, that is always the case.
 		window->ProcessDirtyRegion(dirty);
-	} else
+	} else if (fCompositor.IsSet())
+		window->ProcessDirtyRegion(dirty);
+	else
 		MarkDirty(dirty);
 
 	if (window->ServerWindow()->HasDirectFrameBufferAccess()) {
@@ -3752,7 +4049,8 @@ Desktop::_HideWindow(Window* window)
 	_SetBackground(background);
 	_WindowChanged(window);
 
-	MarkDirty(dirty);
+	if (!fCompositor.IsSet())
+		MarkDirty(dirty);
 }
 
 
@@ -3824,6 +4122,7 @@ Desktop::_ChangeWindowWorkspaces(Window* window, uint32 oldWorkspaces,
 				if (i == CurrentWorkspace()) {
 					// remove its appearance from the current workspace
 					window->SetCurrentWorkspace(-1);
+					window->ReleaseBuffer();
 
 					if (!window->IsHidden())
 						_HideWindow(window);
@@ -3906,7 +4205,9 @@ Desktop::_BringWindowsToFront(WindowList& windows, int32 list, bool wereVisible)
 	}
 
 	dirty.Exclude(&clean);
-	MarkDirty(dirty);
+	// Windows that could be seen before have nothing new to draw.
+	if (!fCompositor.IsSet() || !wereVisible)
+		MarkDirty(dirty);
 
 	_UpdateFront();
 
@@ -4001,6 +4302,24 @@ Desktop::_DetermineScreenFor(BRect frame)
 }
 
 
+// Each window gets its own retry budget. Share the earliest wake and
+// keep no pointers to windows that might disappear before delivery.
+void
+Desktop::ScheduleBufferRetry(bigtime_t when, bool first)
+{
+	ASSERT_MULTI_WRITE_LOCKED(fWindowLock);
+	if (when >= fBufferRetryAt)
+		return;
+
+	if (first && fCompositor.IsSet())
+		fCompositor->RequestCacheTrim();
+
+	DelayedMessage retry(kRetryWindowBuffers, when, true);
+	if (retry.AddTarget(MessagePort()) && retry.Flush() == B_OK)
+		fBufferRetryAt = when;
+}
+
+
 void
 Desktop::_RebuildClippingForAllWindows(BRegion& stillAvailableOnScreen)
 {
@@ -4026,6 +4345,9 @@ Desktop::_RebuildClippingForAllWindows(BRegion& stillAvailableOnScreen)
 			stillAvailableOnScreen.Exclude(&window->VisibleRegion());
 		}
 	}
+
+	if (fCompositor.IsSet())
+		fCompositor->SceneChanged();
 }
 
 
@@ -4057,7 +4379,10 @@ Desktop::_SetBackground(BRegion& background)
 	dirtyBackground.IntersectWith(&background);
 	fBackgroundRegion = background;
 	if (dirtyBackground.Frame().IsValid()) {
-		if (GetDrawingEngine()->LockParallelAccess()) {
+		if (fCompositor.IsSet())
+			fCompositor->Composite(compositor_pixels(dirtyBackground,
+			HWInterface()->RenderScaleFactor()));
+		else if (GetDrawingEngine()->LockParallelAccess()) {
 			GetDrawingEngine()->FillRegion(dirtyBackground,
 				fWorkspaces[fCurrentWorkspace].Color());
 
@@ -4087,7 +4412,7 @@ Desktop::RebuildAndRedrawAfterWindowChange(Window* changedWindow,
 	for (Window* window = CurrentWindows().LastWindow(); window != NULL;
 			window = window->PreviousWindow(fCurrentWorkspace)) {
 		if (!window->IsHidden()) {
-			if (window == changedWindow)
+			if (window == changedWindow && !fCompositor.IsSet())
 				dirty.IntersectWith(&stillAvailableOnScreen);
 
 			window->SetClipping(&stillAvailableOnScreen);
@@ -4103,10 +4428,45 @@ Desktop::RebuildAndRedrawAfterWindowChange(Window* changedWindow,
 		}
 	}
 
+	if (fCompositor.IsSet()) {
+		fCompositor->SceneChanged();
+		_SetBackground(stillAvailableOnScreen);
+		_WindowChanged(changedWindow);
+
+		// Only this window has something new to draw. What it left behind
+		// comes from the other windows' buffers.
+		// In a stack, only the top window draws.
+		changedWindow->TopLayerStackWindow()->ProcessDirtyRegion(dirty, dirty);
+		fCompositor->Composite(compositor_pixels(dirty,
+			HWInterface()->RenderScaleFactor()));
+		return;
+	}
+
 	_SetBackground(stillAvailableOnScreen);
 	_WindowChanged(changedWindow);
 
 	_TriggerWindowRedrawing(dirty, dirty);
+}
+
+
+bool
+Desktop::_IsSafeMode() const
+{
+	char buffer[32];
+	size_t size = sizeof(buffer);
+	if (_kern_get_safemode_option(B_SAFEMODE_SAFE_MODE, buffer, &size) != B_OK)
+		return false;
+
+	return !strncasecmp(buffer, "true", size) || !strncasecmp(buffer, "yes", size)
+		|| !strncasecmp(buffer, "on", size)
+		|| !strncasecmp(buffer, "enabled", size);
+}
+
+
+rgb_color
+Desktop::CurrentBackgroundColor()
+{
+	return fWorkspaces[fCurrentWorkspace].Color();
 }
 
 
@@ -4213,6 +4573,9 @@ Desktop::_ScreenChanged(Screen* screen)
 		_UpdateInputBounds(screen->Frame());
 	}
 
+	if (fCompositor.IsSet())
+		fCompositor->DisplaysChanged();
+
 	// windows that would be left where no monitor is come along
 	_KeepWindowsOnDisplays(previousScreen);
 
@@ -4264,6 +4627,12 @@ Desktop::_ConfigureDisplayLayout(::HWInterface* interface, bool switchMode)
 	fDisplays.Configure(*fSettings->DisplaysMessage(), false);
 
 	status = _SetDisplayLayout(interface, fDisplays, switchMode);
+	// Give custom timings their usual chance first. A missing saved mode
+	// should not cost every other monitor its placement and scale. Retry
+	// only automatic restoration, never a client's explicit mode change.
+	if (status == B_BAD_VALUE
+		&& fDisplays.Configure(*fSettings->DisplaysMessage(), false, interface))
+		status = _SetDisplayLayout(interface, fDisplays, switchMode);
 	if (status != B_OK) {
 		debug_printf("app_server: arranging the displays failed: %s\n",
 			strerror(status));
@@ -5330,6 +5699,8 @@ Desktop::_SetWorkspace(int32 index, bool moveFocusWindow)
 		}
 
 		window->SetCurrentWorkspace(-1);
+		// Like a hidden window, it redraws when it can be seen again.
+		window->ReleaseBuffer();
 	}
 
 	fPreviousWorkspace = fCurrentWorkspace;

@@ -1,0 +1,23 @@
+SubDir HAIKU_TOP src tests servers app compositor ;
+
+UsePrivateHeaders [ FDirName graphics amdgpu_drm ] interface ;
+local source = [ FDirName $(HAIKU_TOP) src servers app compositor ] ;
+UseHeaders $(source) ;
+SEARCH_SOURCE += $(source) ;
+
+SimpleTest vulkan_compositor_test :
+	VulkanCompositorTest.cpp VulkanCompositor.cpp IntelScanout.cpp
+	: [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
+
+SimpleTest vulkan_scanout_test :
+	ScanoutTest.cpp VulkanCompositor.cpp IntelScanout.cpp
+	: be game [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
+
+SimpleTest compositor_bitmap_copy_test : BitmapCopyTest.cpp : be ;
+SimpleTest compositor_direct_clip_test : DirectClipTest.cpp : be game ;
+SimpleTest compositor_display_change_test : DisplayChangeTest.cpp : be game ;
+SimpleTest compositor_transition_test : TransitionTest.cpp : be ;
+SimpleTest compositor_resize_test : ResizeTest.cpp : be ;
+SimpleTest compositor_latency_test : LatencyTest.cpp : be game [ TargetLibstdc++ ] ;

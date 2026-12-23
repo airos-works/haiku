@@ -21,6 +21,9 @@
 	Before haiku#201 a failure was for good: nothing ever took the device
 	up again.
 
+	With --scan, exercise predicted scan timing and report CPU per flush.
+	With --outputs, check direct presentation and saved mode recovery
+	across display changes.
 	Prints what it checked; exits 0 when all passed, 1 otherwise. Every wait
 	has a deadline.
 */
@@ -34,6 +37,7 @@
 
 #include <OS.h>
 
+#include "DisplayLayout.h"
 #include "HWInterface.h"
 #include "MallocBuffer.h"
 #include "RenderingBuffer.h"
@@ -376,8 +380,352 @@ wait_until_found(FakeInterface& interface, bigtime_t timeout)
 }
 
 
+// Model an output with a scan-line hook. The first retrace establishes the
+// phase. Subsequent copies use the predicted scan start, as on the X12.
+class ScanInterface : public FakeInterface {
+public:
+	status_t GetDisplayOutputs(display_output** outputs, uint32* count) override
+	{
+		display_output* output = (display_output*)calloc(1, sizeof(display_output));
+		if (output == NULL)
+			return B_NO_MEMORY;
+		output->id = 1;
+		output->flags = B_DISPLAY_OUTPUT_ENABLED;
+		output->width = kWidth;
+		output->height = kHeight;
+		display_mode mode;
+		GetMode(&mode);
+		output->timing = mode.timing;
+		*outputs = output;
+		*count = 1;
+		return B_OK;
+	}
+
+	sem_id OutputRetraceSemaphore(uint32) override { return RetraceSemaphore(); }
+
+	status_t OutputScanLine(uint32, int32* line, int32* lines,
+		bigtime_t* start, bigtime_t* period) override
+	{
+		bigtime_t now = system_time();
+		if (fEpoch == 0)
+			fEpoch = now;
+		*period = 16667;
+		*start = now - (now - fEpoch) % *period;
+		*lines = kHeight;
+		*line = (now - *start) * kHeight / *period;
+		return B_OK;
+	}
+
+	bigtime_t FlushCPU()
+	{
+		thread_info info;
+		if (get_thread_info(atomic_get(&fThread), &info) != B_OK)
+			return -1;
+		return info.user_time + info.kernel_time;
+	}
+
+	int32 Flushes() { return atomic_get(&fFlushes); }
+	int32 Offset() { return atomic_get(&fOffset); }
+
+protected:
+	bool _CopyShadowByDevice(RenderingBuffer* shadow, const BRegion& region) override
+	{
+		// Signed microseconds from the nearest simulated scan start.
+		atomic_set(&fOffset, (system_time() - fEpoch + 8333) % 16667 - 8333);
+		atomic_set(&fThread, find_thread(NULL));
+		atomic_add(&fFlushes, 1);
+		return FakeInterface::_CopyShadowByDevice(shadow, region);
+	}
+
+private:
+	bigtime_t	fEpoch = 0;
+	int32		fThread = -1;
+	int32		fOffset = 0;
+	int32		fFlushes = 0;
+};
+
+
+static void
+test_scan()
+{
+	ScanInterface interface;
+	if (interface.Start() != B_OK) {
+		check(false, "start simulated output");
+		return;
+	}
+	interface.Draw(rect(0, 0, 15, 15), 0xff112233);
+	check(interface.ScreenIsBackBuffer(), "first retrace");
+	int32 copies = interface.Flushes();
+	snooze(100000);
+	check(interface.Flushes() == copies, "no flush without damage");
+
+	for (int32 y = 0; y <= 450; y += 450) {
+		bigtime_t cpu = interface.FlushCPU();
+		int32 early = 0, late = 0;
+		bool correct = true;
+		const int32 kFrames = 180;
+		for (int32 i = 0; i < kFrames; i++) {
+			interface.Draw(rect(0, y, 63, y + 15), 0xff001100 + i);
+			if (!interface.ScreenIsBackBuffer()) {
+				correct = false;
+				break;
+			}
+			if (interface.Offset() < 0)
+				early++;
+			else
+				late++;
+		}
+		bigtime_t end = interface.FlushCPU();
+		check(correct && cpu >= 0 && end >= cpu && interface.Flushes() == copies + kFrames,
+			y == 0 ? "top rows updated" : "bottom rows updated");
+		copies = interface.Flushes();
+		// A busy host can deschedule the entire guest. Report individual
+		// misses and check that each phase can hit its target.
+		check(y == 0 ? early > 0 : late > 0, y == 0
+			? "top copy before scan" : "bottom copy after previous scan");
+		printf("row %d: %d before scan, %d at or after, %.1f us CPU per flush\n",
+			(int)y, (int)early, (int)late, (end - cpu) / (double)kFrames);
+	}
+	interface.Shutdown();
+}
+
+
+// Two independently clocked outputs share one framebuffer. The address
+// and dimensions stay constant as the right output moves or disappears.
+class OutputInterface : public FakeInterface {
+public:
+	OutputInterface()
+	{
+		fHardwareCursorEnabled = true;
+	}
+
+	~OutputInterface()
+	{
+		delete_sem(fSecond);
+	}
+
+	RenderingBuffer* FrontBuffer() const override { return &fRGB; }
+
+	status_t GetDisplayOutputs(display_output** outputs, uint32* count) override
+	{
+		display_output* list = (display_output*)calloc(2, sizeof(display_output));
+		if (!list)
+			return B_NO_MEMORY;
+		for (int32 i = 0; i < 2; i++) {
+			list[i].id = i + 1;
+			list[i].flags = B_DISPLAY_OUTPUT_ENABLED;
+			list[i].x = i * fSplit;
+			list[i].y = i * 60;
+			list[i].width = i ? kWidth - fSplit : fSplit;
+			list[i].height = kHeight - list[i].y;
+		}
+		*outputs = list;
+		*count = fSplit == kWidth ? 1 : 2;
+		return B_OK;
+	}
+
+	sem_id OutputRetraceSemaphore(uint32 id) override
+	{
+		return id == 1 ? RetraceSemaphore() : fSecond;
+	}
+
+	bool CanPresent(uint32& generation, bool idle, const BRegion& damage, sem_id* retrace)
+	{
+		LockExclusiveAccess();
+		bool result = CanPresentDirect(generation, idle, damage, retrace);
+		UnlockExclusiveAccess();
+		return result;
+	}
+
+	void Arrange(uint32 split)
+	{
+		LockExclusiveAccess();
+		fSplit = split;
+		_UpdateFlushTargets();
+		UnlockExclusiveAccess();
+	}
+
+private:
+	struct RGBBuffer : MallocBuffer {
+		RGBBuffer() : MallocBuffer(kWidth, kHeight) {}
+		color_space ColorSpace() const override { return B_RGB32; }
+	};
+
+	mutable RGBBuffer fRGB;
+	sem_id fSecond = create_sem(0, "second output");
+	uint32 fSplit = kWidth / 2;
+};
+
+
+// The X12 panel and a TV whose high bandwidth modes can be absent at boot.
+class LayoutInterface : public FakeInterface {
+public:
+	static display_timing Mode(uint16 width, uint16 height, float rate)
+	{
+		display_timing timing = {};
+		timing.h_total = timing.h_display = width;
+		timing.v_total = timing.v_display = height;
+		timing.pixel_clock = (uint32)(rate * width * height / 1000);
+		return timing;
+	}
+
+	status_t GetDisplayOutputs(display_output** outputs, uint32* count) override
+	{
+		display_output* list = (display_output*)calloc(2, sizeof(display_output));
+		if (list == NULL)
+			return B_NO_MEMORY;
+		for (int32 i = 0; i < 2; i++) {
+			list[i].id = i + 1;
+			strlcpy(list[i].name, i ? "DP-2" : "eDP-1", sizeof(list[i].name));
+			list[i].flags = B_DISPLAY_OUTPUT_CONNECTED | B_DISPLAY_OUTPUT_ENABLED;
+			list[i].scale = list[i].render_scale = 100;
+			list[i].timing = list[i].native_timing = i
+				? Mode(4096, 2160, 30) : Mode(1920, 1280, 60);
+		}
+		*outputs = list;
+		*count = 2;
+		return B_OK;
+	}
+
+	status_t GetDisplayOutputModes(uint32 id, display_mode** modes,
+		uint32* count) override
+	{
+		if (id != 2 || available == 0)
+			return B_UNSUPPORTED;
+		display_mode* list = (display_mode*)calloc(available, sizeof(display_mode));
+		if (list == NULL)
+			return B_NO_MEMORY;
+		for (uint32 i = 0; i < available; i++)
+			list[i].timing = timings[i];
+		*modes = list;
+		*count = available;
+		return B_OK;
+	}
+
+	display_timing timings[7] = { Mode(4096, 2160, 30), Mode(1920, 1080, 60),
+		Mode(1920, 1080, 119.9), Mode(1920, 1080, 120), Mode(1280, 720, 120),
+		Mode(1920, 1200, 120), Mode(2560, 1440, 120) };
+	uint32 available = 6;
+};
+
+
+static void
+test_saved_modes()
+{
+	LayoutInterface interface;
+	DisplayLayout layout;
+	BMessage saved;
+	for (int32 i = 0; i < 2; i++) {
+		BMessage entry;
+		entry.AddString("key", i ? "connector:DP-2" : "connector:eDP-1");
+		entry.AddString("connector", i ? "DP-2" : "eDP-1");
+		entry.AddInt32("x", i ? 1280 : 0);
+		entry.AddInt32("scale", i ? 100 : 150);
+		entry.AddInt32("width", i ? 2560 : 1920);
+		entry.AddInt32("height", i ? 1440 : 1280);
+		entry.AddFloat("refresh", i ? 120 : 60);
+		entry.AddBool("primary", i == 0);
+		saved.AddMessage("display", &entry);
+	}
+	if (layout.ReadOutputs(&interface) != B_OK) {
+		check(false, "read saved mode test outputs");
+		return;
+	}
+	layout.Configure(saved, false);
+	check(layout.DisplayAt(1)->timing.h_display == 2560,
+		"try the saved resolution first");
+	check(layout.Configure(saved, false, &interface),
+		"replace an unavailable saved size on retry");
+	const DisplayInfo& panel = *layout.DisplayAt(0);
+	const DisplayInfo& tv = *layout.DisplayAt(1);
+	check(panel.primary && panel.scale == 150
+		&& panel.frame == BRect(0, 0, 1279, 852)
+		&& tv.frame == BRect(1280, 0, 3199, 1079) && tv.RefreshRate() == 120,
+		"keep panel scale and choose the largest smaller 16:9 mode at 120 Hz");
+	std::vector<display_output_config> configs;
+	layout.GetConfigs(configs);
+	check(configs.size() == 2 && configs[1].x == 1280 && configs[1].y == 0
+		&& configs[1].timing.h_display == 1920 && configs[1].scale == 100
+		&& configs[0].render_scale == 150 && configs[1].render_scale == 150,
+		"send the reduced mode and original scales to the accelerant");
+	interface.available = 2;
+	check(layout.Configure(saved, false, &interface)
+		&& tv.timing.h_display == 4096 && tv.RefreshRate() == 30,
+		"use preferred mode when no smaller mode keeps the refresh rate");
+	interface.available = 0;
+	check(!layout.Configure(saved, false, &interface)
+		&& tv.timing.h_display == 2560,
+		"do not guess a timing without an output mode list");
+	interface.available = 7;
+	check(!layout.Configure(saved, false, &interface)
+		&& tv.frame == BRect(1280, 0, 3839, 1439) && tv.RefreshRate() == 120,
+		"reconnect restores the saved 1440p mode without a settings change");
+	interface.timings[6] = LayoutInterface::Mode(2560, 1440, 60);
+	check(!layout.Configure(saved, false, &interface)
+		&& tv.timing.h_display == 2560,
+		"leave refresh matching at the requested size to the accelerant");
+	interface.timings[6].flags |= B_TIMING_INTERLACED;
+	check(layout.Configure(saved, false, &interface)
+		&& tv.timing.h_display == 1920,
+		"skip interlaced timings at the saved size");
+	interface.available = 6;
+	BMessage request;
+	BMessage change;
+	change.AddInt32("id", 2);
+	change.AddInt32("mode width", 2560);
+	change.AddInt32("mode height", 1440);
+	change.AddFloat("mode refresh", 120);
+	request.AddMessage("display", &change);
+	check(layout.ApplyRequest(request) == B_OK && tv.timing.h_display == 2560,
+		"pass an explicit mode request through without substitution");
+}
+
+
+static void
+test_outputs()
+{
+	OutputInterface interface;
+	if (interface.Start() != B_OK) {
+		check(false, "start simulated displays");
+		return;
+	}
+	BRegion left(BRect(0, 0, 319, 479));
+	BRegion right(BRect(320, 60, 639, 479));
+	BRegion patch(BRect(330, 70, 350, 100));
+	BRegion gap(BRect(320, 30, 350, 59));
+	BRegion both(left);
+	both.Include(&right);
+	uint32 first = 0, generation = 0;
+	sem_id retrace = -1;
+	check(interface.CanPresent(first, false, left, &retrace)
+		&& retrace == interface.OutputRetraceSemaphore(1), "left output retrace");
+	check(interface.CanPresent(generation, true, right, &retrace)
+		&& retrace == interface.OutputRetraceSemaphore(2) && generation == first,
+		"right output retrace");
+	check(!interface.CanPresent(generation, false, right, NULL),
+		"require output timing on a shared framebuffer");
+	check(!interface.CanPresent(generation, false, both, &retrace)
+		&& !interface.CanPresent(generation, false, gap, &retrace),
+		"spanning and off-display damage use buffered presentation");
+	interface.Arrange(400);
+	check(interface.CanPresent(generation, true, patch, &retrace)
+		&& generation != first && retrace == interface.OutputRetraceSemaphore(1),
+		"rearrangement invalidates the generation and changes the owning output");
+	first = generation;
+	interface.Arrange(kWidth);
+	check(interface.CanPresent(generation, true, both, &retrace)
+		&& generation != first && retrace < 0, "unplug returns to screen retrace");
+	first = generation;
+	interface.Arrange(kWidth / 2);
+	check(interface.CanPresent(generation, true, patch, &retrace)
+		&& generation != first && retrace == interface.OutputRetraceSemaphore(2),
+		"reconnect restores the second output retrace");
+	interface.Shutdown();
+}
+
+
 int
-main()
+main(int argc, char** argv)
 {
 	signal(SIGSEGV, crashed);
 	signal(SIGBUS, crashed);
@@ -385,6 +733,17 @@ main()
 	// nothing here may hang for good
 	alarm(60);
 	signal(SIGALRM, crashed);
+
+	if (argc == 2 && strcmp(argv[1], "--outputs") == 0) {
+		test_saved_modes();
+		test_outputs();
+		return sFailures == 0 ? 0 : 1;
+	}
+
+	if (argc == 2 && strcmp(argv[1], "--scan") == 0) {
+		test_scan();
+		return sFailures == 0 ? 0 : 1;
+	}
 
 	FakeInterface interface;
 	interface.SetRetryDelay(300000);

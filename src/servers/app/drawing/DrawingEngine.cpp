@@ -215,6 +215,15 @@ DrawingEngine::~DrawingEngine()
 
 
 bool
+DrawingEngine::TryLockBitmapAccess(HWInterface* target)
+{
+	// During a whole-window capture this engine draws into a different
+	// interface. Keep the normal access protocol in that case.
+	return target && fGraphicsCard == target && target->TryLockExclusiveAccess();
+}
+
+
+bool
 DrawingEngine::LockParallelAccess()
 {
 	return fGraphicsCard->LockParallelAccess();
@@ -225,7 +234,7 @@ DrawingEngine::LockParallelAccess()
 bool
 DrawingEngine::IsParallelAccessLocked() const
 {
-	return fGraphicsCard->IsParallelAccessLocked();
+	return fGraphicsCard->IsParallelAccessLocked() || fGraphicsCard->IsExclusiveAccessLocked();
 }
 #endif
 
@@ -755,6 +764,22 @@ DrawingEngine::DrawBitmap(ServerBitmap* bitmap, const BRect& bitmapRect,
 	DrawTransaction transaction(this, clipped);
 	if (!transaction.IsDirty())
 		return;
+
+	// Only the device-pixel route has a guaranteed one-to-one mapping
+	// regardless of desktop scale. Use the exact device clipping region
+	// already computed for the draw, never its bounding box across holes.
+	if (options == B_DEVICE_PIXEL_BITMAP && fPainter->CanCopyBitmap()
+		&& transaction.DirtyRegion().CountRects() == 1
+		&& (bitmap->ColorSpace() == B_RGB32 || bitmap->ColorSpace() == B_RGBA32)
+		&& bitmapRect.IsValid() && bitmap->Bounds().Contains(bitmapRect)
+		&& bitmapRect == BRect(floorf(bitmapRect.left), floorf(bitmapRect.top),
+			floorf(bitmapRect.right), floorf(bitmapRect.bottom))) {
+		BRect dirty = transaction.DirtyRegion().Frame();
+		BRect dest = fPainter->DeviceBitmapRect(bitmapRect, viewRect);
+		BPoint source = bitmapRect.LeftTop() + (dirty.LeftTop() - dest.LeftTop());
+		if (dest.Contains(dirty) && fGraphicsCard->CopyBitmap(*bitmap, source, dirty))
+			return;
+	}
 
 	fPainter->DrawBitmap(bitmap, bitmapRect, viewRect, options);
 	if (waitForRetrace)
@@ -1779,6 +1804,29 @@ void
 DrawingEngine::WaitForPendingFlush()
 {
 	fGraphicsCard->WaitForPendingFlush(100000);
+}
+
+
+// Direct windows have private backing stores when composited. Capture the
+// desktop under the same lock as ReadBitmap(), before downsampling. Check
+// the exact size in case the mode changed while the client allocated it.
+status_t
+DrawingEngine::ReadDeviceBitmap(ServerBitmap* bitmap)
+{
+	ASSERT_EXCLUSIVE_LOCKED();
+	RenderingBuffer* buffer = fGraphicsCard->DrawingBuffer();
+	if (buffer == NULL || buffer->Bits() == NULL
+		|| (uint32)bitmap->Width() != buffer->Width()
+		|| (uint32)bitmap->Height() != buffer->Height()
+		|| bitmap->ColorSpace() != B_RGB32)
+		return B_BAD_VALUE;
+
+	BRect bounds(0, 0, buffer->Width() - 1, buffer->Height() - 1);
+	AutoFloatingOverlaysHider _(fGraphicsCard, bounds);
+	fGraphicsCard->RefreshStale(BRegion(bounds));
+	return bitmap->ImportBits(buffer->Bits(), buffer->BitsLength(),
+		buffer->BytesPerRow(), buffer->ColorSpace(), BPoint(0, 0), BPoint(0, 0),
+		buffer->Width(), buffer->Height());
 }
 
 

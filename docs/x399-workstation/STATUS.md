@@ -3,6 +3,16 @@
 Status values are backed by observation on the workstation. Anything not
 listed as verified is untested.
 
+**2026-12-21 Vulkan compositor experiment**
+
+On the GTX 1070 with NVK and one 1920×1080 NanoKVM display, the prototype's
+`vulkan_scanout_test` rendered into private video memory and copied the visible
+parts of an 800×600 direct window into the active framebuffer. All 466,970
+sampled pixels matched over 35 frames. Median time for the final GPU copy
+and fence was 0.315 ms. The workstation kept its installed app_server.
+The [compositor notes](../airos/COMPOSITOR.md) distinguish this test from
+the offscreen 1080p and 4K benchmarks. Full desktop validation is pending.
+
 **2026-10-21 NVIDIA / Summit performance recovery:** the workstation is back on
 its GTX 1070, running hrev60207+1733 (`3e7f3a491b`). Summit initially selected
 an AMD-only Mesa installation and fell back to llvmpipe. Selecting the existing

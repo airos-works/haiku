@@ -51,6 +51,7 @@ class BMessage;
 
 class DecorAddOn;
 class DrawingEngine;
+class Compositor;
 class HWInterface;
 class ServerApp;
 class Window;
@@ -148,6 +149,8 @@ public:
 
 			status_t			LockDirectScreen(team_id team);
 			status_t			UnlockDirectScreen(team_id team);
+			bool				IsDirectScreenLocked() const
+									{ return fDirectScreenTeam != -1; }
 
 			const ::VirtualScreen& VirtualScreen() const
 									{ return fVirtualScreen; }
@@ -155,6 +158,12 @@ public:
 									{ return fVirtualScreen.DrawingEngine(); }
 			::HWInterface*		HWInterface() const
 									{ return fVirtualScreen.HWInterface(); }
+
+			// NULL if windows draw directly to the screen.
+			Compositor*			GetCompositor() const
+									{ return fCompositor.Get(); }
+			rgb_color			CurrentBackgroundColor();
+			void				ScheduleBufferRetry(bigtime_t when, bool first = false);
 
 			void				RebuildAndRedrawAfterWindowChange(
 									Window* window, BRegion& dirty);
@@ -201,6 +210,8 @@ public:
 			void				MoveWindowBy(Window* window, float x, float y,
 									int32 workspace = -1);
 			void				BeginWindowDrag();
+			BRect				SnapFrame(Window* window, BPoint where, bool apply);
+			void				SetSnapPreview(BRect frame);
 			void				EndWindowDrag(bool redraw = true);
 			void				ResizeWindowBy(Window* window, float x,
 									float y);
@@ -272,6 +283,7 @@ public:
 									{ return MarkDirty(region, region); }
 			void				Redraw();
 			void				RedrawBackground();
+			void				WindowShapesChanged();
 
 			bool				ReloadDecor(DecorAddOn* oldDecor);
 
@@ -326,6 +338,7 @@ private:
 			void				_WindowChanged(Window* window);
 			void				_WindowRemoved(Window* window);
 
+			void				_ShowOrRestoreWindow(Window* window, bool restoring);
 			void				_ShowWindow(Window* window,
 									bool affectsOtherWindows = true);
 			void				_HideWindow(Window* window);
@@ -348,6 +361,7 @@ private:
 			void				_TriggerWindowRedrawing(
 									BRegion& dirtyRegion, BRegion& exposeRegion);
 			void				_SetBackground(BRegion& background);
+			bool				_IsSafeMode() const;
 
 			status_t			_ActivateApp(team_id team);
 
@@ -455,6 +469,10 @@ private:
 			StackAndTile		fStackAndTile;
 
 			BMessage			fPendingColors;
+
+			ObjectDeleter<Compositor>
+								fCompositor;
+			bigtime_t			fBufferRetryAt = B_INFINITE_TIMEOUT;
 };
 
 #endif	// DESKTOP_H

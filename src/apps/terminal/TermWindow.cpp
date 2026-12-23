@@ -186,10 +186,21 @@ struct TermWindow::Session {
 // #pragma mark - TermWindow
 
 
+static uint8
+background_alpha()
+{
+	int32 percent = PrefHandler::Default()->getInt32(PREF_BACKGROUND_OPACITY);
+	if (percent >= 50 && percent < 100 && is_composited_desktop())
+		return (percent * 255 + 50) / 100;
+	return 255;
+}
+
+
 TermWindow::TermWindow(const Arguments& args)
 	:
 	BWindow(BRect(0, 0, 0, 0), args.Title(), B_DOCUMENT_WINDOW,
-		B_CURRENT_WORKSPACE | B_QUIT_ON_WINDOW_CLOSE),
+		B_CURRENT_WORKSPACE | B_QUIT_ON_WINDOW_CLOSE
+			| (background_alpha() < 255 ? B_TRANSPARENT_WINDOW : 0)),
 	fTitleUpdateRunner(this, BMessage(kUpdateTitles), 1000000),
 	fNextSessionID(0),
 	fTabView(NULL),
@@ -968,6 +979,18 @@ TermWindow::MessageReceived(BMessage *message)
 			break;
 		}
 
+		case MSG_OPACITY_CHANGED:
+		{
+			uint8 alpha = background_alpha();
+			SetFlags(alpha == 255 ? Flags() & ~B_TRANSPARENT_WINDOW
+				: Flags() | B_TRANSPARENT_WINDOW);
+			std::vector<TermView*> views;
+			_AllTermViews(views);
+			for (TermView* view : views)
+				view->SetBackgroundAlpha(alpha);
+			break;
+		}
+
 		case MSG_BLINK_CURSOR_CHANGED:
 		{
 			bool blinkingCursor
@@ -1479,6 +1502,7 @@ TermWindow::_CreatePane(const Arguments* args, const BString& currentDirectory,
 	_GetPreferredFont(font);
 	view->SetTermFont(&font);
 
+	view->SetBackgroundAlpha(background_alpha());
 	view->SetMouseClipboard(gMouseClipboard);
 
 	const BCharacterSet* charset

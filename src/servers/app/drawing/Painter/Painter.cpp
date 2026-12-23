@@ -269,6 +269,9 @@ Painter::AttachToBuffer(RenderingBuffer* buffer)
 		// will be used for stroking paths
 
 		_SetRendererColor(fPatternHandler.HighColor());
+	} else {
+		// Drawing to the previous buffer could reach memory that is gone.
+		DetachFromBuffer();
 	}
 }
 

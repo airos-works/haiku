@@ -68,6 +68,8 @@ public:
 			void			HideApp();
 			void			CycleApp(bool forward, bool activate = false);
 			void			CycleWindow(bool forward, bool wrap = true);
+			void			SetSelection(int32 group, int32 window,
+								int32 previewToken = -1);
 			void			SwitchToApp(int32 prevIndex, int32 newIndex,
 								bool forward);
 
@@ -107,6 +109,7 @@ private:
 			BList			fGroupList;
 			int32			fCurrentIndex;
 			int32			fCurrentWindow;
+			int32			fPreviewToken = -1;
 			int32			fCurrentSlot;
 			int32			fWindowID;
 

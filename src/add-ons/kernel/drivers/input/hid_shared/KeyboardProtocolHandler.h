@@ -38,6 +38,7 @@ public:
 
 private:
 			void				_WriteKey(uint32 key, bool down);
+			void				_TranslateFolioKey(uint8& modifiers);
 			status_t			_SetLEDs(uint8 *data);
 			status_t			_ReadReport(bigtime_t timeout, uint32 *cookie);
 
@@ -60,6 +61,9 @@ private:
 			uint32				fModifierCount;
 
 			uint8				fLastModifiers;
+			bool				fX12Folio;
+			bool				fFolioGuiDown;
+			bool				fFolioADown;
 			HIDReportItem*		fFnKey;
 			uint32				fFunctionKeyCodes[12];
 			uint16 *			fCurrentKeys;
