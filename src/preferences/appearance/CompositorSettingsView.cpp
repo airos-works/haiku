@@ -59,7 +59,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 		B_TRANSLATE("Window compositing (requires restart)"),
 		new BMessage(kMsgComposited));
 	fVulkanCheckBox = new BCheckBox("vulkan",
-		B_TRANSLATE("Use Vulkan when available (experimental, requires restart)"),
+		B_TRANSLATE("Use GPU acceleration (experimental, requires restart)"),
 		new BMessage(kMsgVulkan));
 	fShadowsCheckBox = new BCheckBox("shadows",
 		B_TRANSLATE("Window shadows"), new BMessage(kMsgShadows));
@@ -113,8 +113,12 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 	const char* current = B_TRANSLATE("Compositing is off");
 	if (_Get(AS_IS_DESKTOP_COMPOSITED, false)) {
 		bool direct = false;
-		if (!_Get(AS_IS_VULKAN_COMPOSITOR_ACTIVE, false, &direct))
+		bool gles = false;
+		if (!_Get(AS_IS_VULKAN_COMPOSITOR_ACTIVE, false, &direct, &gles))
 			current = B_TRANSLATE("Active compositor: CPU");
+		else if (gles)
+			current = direct ? B_TRANSLATE("Active compositor: V3D GLES (direct display)")
+				: B_TRANSLATE("Active compositor: V3D GLES (buffered display)");
 		else if (direct)
 			current = B_TRANSLATE("Active compositor: Vulkan (direct display)");
 		else
@@ -364,7 +368,7 @@ CompositorSettingsView::_SetOption(BCheckBox* checkBox, int32 code,
 
 
 /*static*/ bool
-CompositorSettingsView::_Get(int32 code, bool defaultValue, bool* direct)
+CompositorSettingsView::_Get(int32 code, bool defaultValue, bool* direct, bool* gles)
 {
 	BPrivate::AppServerLink link;
 	link.StartMessage(code);
@@ -375,6 +379,8 @@ CompositorSettingsView::_Get(int32 code, bool defaultValue, bool* direct)
 		link.Read<bool>(&value);
 		if (direct != NULL)
 			link.Read<bool>(direct);
+		if (gles != NULL)
+			link.Read<bool>(gles);
 	}
 	return value;
 }

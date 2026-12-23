@@ -1,7 +1,7 @@
 # Experimental window compositor
 
-Compositing and Vulkan are **off by default**. On supported Intel, AMD and
-NVIDIA displays, enabling Vulkan also enables direct presentation. The GPU
+Compositing and GPU acceleration are **off by default**. Supported Intel,
+AMD, NVIDIA and Raspberry Pi 4 displays can present directly. The GPU
 copies the damaged rectangles from the blended image to the active display
 buffer without a CPU readback. The tests below measure rendering and
 presentation separately. Desktop responsiveness still needs validation.
@@ -14,19 +14,17 @@ against the matching headers before using them.
 
 1. In **Appearance → Compositor**, enable **Window compositing**. Choose
    **Later** at the restart prompt to set other options first. Select
-   **Translucent windows while dragging** and, for a GPU trial, **Use Vulkan
-   when available**. Restart. Compositing needs a double-buffered display
+   **Translucent windows while dragging** and, for a GPU trial, **Use GPU
+   acceleration**. Restart. Compositing needs a double-buffered display
    and little-endian 32-bit drawing buffers. Safe mode bypasses it.
-2. Reopen the tab to see which backend started. With Vulkan selected,
-   app_server tries a Vulkan compute queue on a hardware or virtual GPU.
-   On Raspberry Pi, app_server can open the Broadcom driver directly.
-   A missing hardware driver or failed initialization selects CPU
-   compositing. Move a large window and reopen Appearance. **Vulkan
-   (direct display)** means the last Vulkan frame reached scanout directly.
-   **Vulkan (buffered display)** means the direct path has not run yet or
-   the last GPU frame used the drawing buffer. The status is sampled when
-   opening Appearance. Debug output logs the first direct Vulkan frame and
-   every 600th one after it.
+2. Move a large window and reopen the tab to check the backend. With GPU
+   acceleration selected, app_server tries V3D GLES on a Pi 4 and Vulkan on
+   other GPUs. If initialization fails, it uses CPU compositing. **Direct
+   display** means the last attempted direct presentation succeeded.
+   **Buffered display** means direct presentation has yet to run or the
+   compositor used the drawing buffer. The status is sampled when opening
+   Appearance. Debug output logs the first direct frame and every 600th
+   one after it.
 3. Drag a window over text. The whole window should become about 85% opaque
    only while moving. Toggle shadows and rounded corners while running.
    Dark backgrounds use a glow. Corner support depends on the decorator.
@@ -34,7 +32,7 @@ against the matching headers before using them.
    This applies to the default background, leaving text and explicit cell
    colors readable. Defaults restores 100%. Without an active compositor,
    Terminal ignores a saved translucent setting and disables the control.
-5. To return to CPU compositing, clear the Vulkan option and restart. To
+5. To return to CPU compositing, clear the GPU option and restart. To
    return to the original desktop, clear window compositing and restart.
    If startup fails, boot in safe mode and clear the settings in Appearance.
 
@@ -378,20 +376,86 @@ the X12. Both delivered the messages in deadline order with the fix.
 
 ## Raspberry Pi
 
-On arm64 with `/dev/graphics/v3d/0`, the compositor tries Mesa's
-`libvulkan_broadcom.so` and `vk_icdGetInstanceProcAddr`. This is the
-same entry point as the [v3dv probe](../../tools/rpi4/mesa/vk_probe.c).
-The ICD is included on the full Pi image. The minimum image can exercise
-the CPU fallback. If the ICD or its entry point is absent, the compositor
-still tries the standard Vulkan loader.
+### Direct presentation on Pi 4
 
-The compute pipeline writes a mapped output buffer. After the fence,
-the server copies damaged rows into the display's drawing buffer. The
-expected GPU status is **Vulkan (buffered display)**. Direct scanout
-would require a separate driver integration. On a physical board, run
-`vulkan_compositor_test` first and check the reported device and pixel
-comparisons. After enabling the compositor and restarting, check the
-backend again, then exercise the clipping and transition tests below.
+With GPU acceleration enabled, app_server tries Mesa GLES 3 on
+`rpi_display.accelerant` with `/dev/graphics/v3d/0`, V3D 4.2 and
+`GL_EXT_shader_framebuffer_fetch`. The compositor thread owns the EGL
+context. It caches window textures by backing area and revision, uploads
+changed rows or rectangles and draws only damaged regions. Opaque copies
+use a simple texture fetch. Transparency, rounded corners, glows and
+shadows read the underlying tile. The cache holds up to 128 textures
+and 32 megapixels. Idle trimming releases the cache, composition image
+and display import.
+
+After the render fence and retrace wait, the compositor rechecks the
+display generation, cursor and pending CPU writes. Mesa's
+`summit_haiku_present_framebuffer` imports the firmware framebuffer and
+copies the damaged rectangles from the GLES image on the GPU. The
+[display probe](../../tools/rpi4/v3d_present_check.cpp) uses the same
+API. Screen captures and direct-window comparisons refresh the CPU mirror
+on demand. The display continues scanning the same surface throughout
+the copy. Atomic page flips and tear-free presentation would require
+additional driver support.
+
+Tiny updates (under 16,384 pixels), direct client surfaces, blur, scaled
+transitions, unsupported layouts and frames requiring synchronous work on
+another thread use CPU composition. Failed imports back off for one second
+or until a new display generation. A render or presentation timeout
+disables GLES for the session. A late copy triggers another CPU repaint.
+
+Run `pi_compositor_test` on the board. It presents to a private buffer,
+checks the pixels and row padding at two pitches and rejects a mismatched
+generation. Exit code 77 means the required backend was unavailable.
+To test the real display, enable the compositor and GPU acceleration,
+restart, move a window and check for **V3D GLES (direct display)** in
+Appearance and `direct V3D GLES frame` in the system log. Then run
+`pi_compositor_test --rpi-display` with the desktop unobscured and at
+least 901×701 logical pixels. The test moves a translucent window 40
+times, reads both the exposed and covered pixels from the display, checks
+the active backend, then compares native and cropped logical captures.
+
+### Pi 4 direct display measurements, 24 December 2026
+
+On the Pi 4 Model B with build 4629 and the updated components, an
+offscreen test drew two cached layers on a 4K target. The lower one was
+opaque and the upper one used both window and pixel alpha. These are
+medians in milliseconds over nine warmed frames. Each column includes
+its own completion wait. The copy used a private linear buffer to avoid
+changing the desktop. The timings exclude retrace and window uploads.
+
+| Damage | GLES render | GPU copy |
+| --- | ---: | ---: |
+| 400×225 | 1.14 | 0.30 |
+| 800×450 | 2.75 | 0.86 |
+| 1920×1080 | 12.16 | 4.21 |
+| 2560×1440 | 21.50 | 7.46 |
+| 3840×2160 | 46.07 | 16.28 |
+
+With the real display at 3840×2160, 60 Hz and 200% scaling, moving a
+translucent window over a solid background took 25.18 ms median and
+25.45 ms p95 across 40 moves. The previous buffered build measured
+25.48 ms and 26.06 ms. The same GLES workload at 1920×1080 and 100%
+scaling took 8.65 ms median. These measurements poll the visible pixels
+after each move, with an 8 ms pause between moves. Full 4K composition
+still exceeds one refresh interval. Small changes can avoid most of
+that work.
+
+The physical board matched 120 of 120 direct clipping captures at each
+resolution, passed minimize, restore, interrupted transitions and Show All,
+and returned to direct display after both mode changes. Native and logical
+readbacks matched the displayed colors.
+
+### Buffered Vulkan and CPU fallback
+
+If GLES initialization fails, the arm64 build with `/dev/graphics/v3d/0`
+tries Mesa's `libvulkan_broadcom.so` and `vk_icdGetInstanceProcAddr`,
+the same entry point as the [v3dv probe](../../tools/rpi4/mesa/vk_probe.c).
+This ICD ships on the full Pi image. If unavailable, app_server still
+tries the standard Vulkan loader. The compute pipeline writes a mapped
+buffer and the server copies damaged rows to the drawing buffer after the
+fence. Expect **Vulkan (buffered display)** on this path. The minimum
+image exercises CPU fallback.
 
 On 22 December 2026 the ARM64 minimum image booted under QEMU
 `raspi4b` with the firmware framebuffer. QEMU lacks a V3D device, so
@@ -424,11 +488,10 @@ copy back to the drawing buffer.
 | 1920×1080 | 18.91 | 201.48 |
 | 3840×2160 | 75.16 | 804.35 |
 
-With Vulkan selected on V3D, use CPU bands above 262,144 damage pixels
+On the V3D Vulkan fallback, use CPU bands above 262,144 damage pixels
 or 1,048,576 source pixels. Check work again before submission to account
 for overlapping layers, shadow samples and blur. The cutoff avoids losing
 the GPU backend to a predictable timeout during a full desktop redraw.
-For throughput on this Pi, enable compositing and leave Vulkan off.
 
 On HDMI at 3840×2160, 60 Hz and 200% scaling, capturing a single frame
 through the screen API can take longer than a workspace slide. Run
@@ -477,8 +540,9 @@ through the overlay. Both QEMU targets passed with CPU compositing.
 Direct display requires retrace support, a hardware cursor and a complete
 linear `B_RGB32` front buffer matching the drawing buffer. Software scaling
 or rotation and active screen observers keep using buffered presentation.
-Hardware render scaling uses device pixels. Intel and NVIDIA require one
-enabled output.
+Hardware render scaling uses device pixels. The Pi 4 GLES backend requires
+one enabled output. Its presentation path is described above. The following
+Vulkan backends use platform-specific imports.
 
 * **Intel i915** uses the Intel Vulkan driver (ANV) and the same blitter
   commands as the KMS accelerant. On an integrated GPU, Vulkan imports
@@ -1375,7 +1439,8 @@ and AMD hardware before integration.
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
-Terminal vulkan_compositor_test vulkan_scanout_test compositor_bitmap_copy_test
+Terminal vulkan_compositor_test vulkan_scanout_test pi_compositor_test
+compositor_bitmap_copy_test
 delayed_message_test device_copy_retry_test compositor_direct_clip_test
 compositor_display_change_test
 compositor_transition_test compositor_resize_test compositor_latency_test`.
@@ -1442,7 +1507,7 @@ Run `vulkan_scanout_test` only on an uncomposited NVK, RADV or i915 display.
 It needs a visible 800×600 logical direct window with a mapped drawing
 buffer. The optional arguments are logical left and top, defaulting to
 100 and 100. The system test for the complete compositor is to boot the prototype
-with Vulkan selected, move a large window and confirm direct display in
+with GPU acceleration selected, move a large window and confirm direct display in
 Appearance. Check screen capture and cursor changes, then retest after a
 mode switch.
 

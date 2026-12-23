@@ -33,7 +33,7 @@ private:
 									bool value);
 
 	static	bool				_Get(int32 code, bool defaultValue,
-									bool* direct = NULL);
+									bool* direct = NULL, bool* gles = NULL);
 	static	void				_Set(int32 code, bool value);
 
 			void				_SetEffects(uint32 effects);

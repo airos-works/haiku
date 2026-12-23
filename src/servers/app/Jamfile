@@ -79,7 +79,7 @@ Application app_server :
 	Compositor.cpp
 	WindowOverview.cpp
 	DesktopTransition.cpp
-	VulkanCompositor.cpp IntelScanout.cpp
+	VulkanCompositor.cpp IntelScanout.cpp PiCompositor.cpp
 	CursorManager.cpp
 	CursorSet.cpp
 	DelayedMessage.cpp
@@ -141,7 +141,7 @@ Application app_server :
 
 SEARCH on [ FGristFiles $(decorator_src) ] = [ FDirName $(HAIKU_TOP) src servers app decorator ] ;
 SEARCH on [ FGristFiles $(font_src) ] = [ FDirName $(HAIKU_TOP) src servers app font ] ;
-SEARCH on [ FGristFiles VulkanCompositor.cpp IntelScanout.cpp ]
+SEARCH on [ FGristFiles VulkanCompositor.cpp IntelScanout.cpp PiCompositor.cpp ]
 	= [ FDirName $(HAIKU_TOP) src servers app compositor ] ;
 SEARCH on [ FGristFiles EmojiTables.cpp ]
 	= [ FDirName $(HAIKU_TOP) src kits shared ] ;

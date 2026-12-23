@@ -21,3 +21,7 @@ SimpleTest compositor_display_change_test : DisplayChangeTest.cpp : be game ;
 SimpleTest compositor_transition_test : TransitionTest.cpp : be ;
 SimpleTest compositor_resize_test : ResizeTest.cpp : be ;
 SimpleTest compositor_latency_test : LatencyTest.cpp : be game [ TargetLibstdc++ ] ;
+
+UsePrivateHeaders app ;
+SimpleTest pi_compositor_test : PiCompositorTest.cpp PiCompositor.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
