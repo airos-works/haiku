@@ -17,64 +17,108 @@
 #include <syscall_restart.h>
 #include <util/AutoLock.h>
 #include <util/ThreadAutoLock.h>
-#include <util/OpenHashTable.h>
 #include <vm/vm.h>
 #include <vm/VMArea.h>
+#include <arch/cpu.h>
 #include <arch/generic/user_memory.h>
 
 
-/*! One UserMutexEntry corresponds to one mutex address.
- *
- * The mutex's "waiting" state is controlled by the rw_lock: a waiter acquires
- * a "read" lock before initiating a wait, and an unblocker acquires a "write"
- * lock. That way, unblockers can be sure that no waiters will start waiting
- * during unblock, and they can thus safely (without races) unset WAITING.
+/*! One UserMutexEntry corresponds to one mutex address. It exists as long as
+ * somebody waits (or is about to) and is protected by its bucket's lock.
  */
 struct UserMutexEntry {
 	generic_addr_t		address;
 	UserMutexEntry*		hash_next;
 	int32				ref_count;
+		// the threads in user_mutex_lock() and the like, not the unblockers
 
-	rw_lock				lock;
 	ConditionVariable	condition;
 	int32				starving;
 		// waiters that lost the released mutex kMaxCompeteLosses times; as
 		// long as there are any, unlocking hands the mutex over again
 };
 
-struct UserMutexHashDefinition {
-	typedef generic_addr_t	KeyType;
-	typedef UserMutexEntry	ValueType;
+/*! The entries of a team (or of all process-shared mutexes), by address.
+ *
+ * An ordinary pthread_cond_wait() inserts an entry and removes it again. With
+ * one lock for the whole table, all threads of a team that wait for unrelated
+ * things met there; now they only do if their addresses share a bucket.
+ *
+ * The lock also controls the "waiting" state of the bucket's mutexes: waiters
+ * hold it from looking at the mutex until they have been added to the
+ * condition, unblockers while they notify it. That way, unblockers can be
+ * sure that no waiters will start waiting during unblock, and they can thus
+ * safely (without races) unset WAITING.
+ *
+ * It is a mutex and not an rw_lock, as it is held for a few instructions only:
+ * an rw_lock is handed over to a sleeping writer, which then keeps everybody
+ * else waiting until it has been scheduled.
+ *
+ * No thread ever holds the locks of two buckets.
+ */
+struct UserMutexBucket {
+	mutex				lock;
+	UserMutexEntry*		entries;
 
-	size_t HashKey(generic_addr_t key) const
+	UserMutexEntry* Lookup(generic_addr_t address) const
 	{
-		return key >> 2;
+		UserMutexEntry* entry = entries;
+		while (entry != NULL && entry->address != address)
+			entry = entry->hash_next;
+		return entry;
 	}
 
-	size_t Hash(const UserMutexEntry* value) const
+	void Insert(UserMutexEntry* entry)
 	{
-		return HashKey(value->address);
+		entry->hash_next = entries;
+		entries = entry;
 	}
 
-	bool Compare(generic_addr_t key, const UserMutexEntry* value) const
+	void Remove(UserMutexEntry* entry)
 	{
-		return value->address == key;
+		UserMutexEntry** link = &entries;
+		while (*link != entry)
+			link = &(*link)->hash_next;
+		*link = entry->hash_next;
 	}
-
-	UserMutexEntry*& GetLink(UserMutexEntry* value) const
-	{
-		return value->hash_next;
-	}
-};
-
-typedef BOpenHashTable<UserMutexHashDefinition> UserMutexTable;
+} CACHE_LINE_ALIGN;
 
 
 struct user_mutex_context {
-	UserMutexTable table;
-	rw_lock lock;
+	static const uint32 kBucketBits = 6;
+	static const uint32 kBucketCount = 1 << kBucketBits;
+
+	UserMutexBucket buckets[kBucketCount];
+
+	void Init(const char* name)
+	{
+		for (uint32 i = 0; i < kBucketCount; i++) {
+			mutex_init(&buckets[i].lock, name);
+			buckets[i].entries = NULL;
+		}
+	}
+
+	~user_mutex_context()
+	{
+		for (uint32 i = 0; i < kBucketCount; i++) {
+			// This should be empty at this point in team destruction.
+			ASSERT(buckets[i].entries == NULL);
+			mutex_destroy(&buckets[i].lock);
+		}
+	}
+
+	UserMutexBucket& BucketFor(generic_addr_t address)
+	{
+		// Mutexes are often at the same offset of equally spaced objects, so
+		// all bits of the address have to count (Fibonacci hashing).
+		const uint64 hash = (uint64)(address >> 2) * 0x9e3779b97f4a7c15ULL;
+		return buckets[hash >> (64 - kBucketBits)];
+	}
 };
-static user_mutex_context sSharedUserMutexContext;
+static char sSharedUserMutexContextStorage[sizeof(user_mutex_context)]
+	CACHE_LINE_ALIGN;
+static user_mutex_context& sSharedUserMutexContext
+	= *(user_mutex_context*)sSharedUserMutexContextStorage;
 static const char* kUserMutexEntryType = "umtx entry";
 
 // The wait status of a waiter woken because the mutex was released rather
@@ -193,12 +237,12 @@ dump_user_mutex(int argc, char** argv)
 
 	UserMutexEntry* entry = (UserMutexEntry*)variable->Object();
 
-	const bool physical = (sSharedUserMutexContext.table.Lookup(entry->address) == entry);
+	const bool physical = sSharedUserMutexContext
+		.BucketFor(entry->address).Lookup(entry->address) == entry;
 	kprintf("user mutex entry %p\n", entry);
 	kprintf("  address:  0x%" B_PRIxPHYSADDR " (%s)\n", entry->address,
 		physical ? "physical" : "virtual");
 	kprintf("  refcount: %" B_PRId32 "\n", entry->ref_count);
-	kprintf("  lock:     %p\n", &entry->lock);
 
 	int32 mutex = 0;
 	status_t status = B_ERROR;
@@ -219,9 +263,8 @@ dump_user_mutex(int argc, char** argv)
 void
 user_mutex_init()
 {
-	sSharedUserMutexContext.lock = RW_LOCK_INITIALIZER("shared user mutex table");
-	if (sSharedUserMutexContext.table.Init() != B_OK)
-		panic("user_mutex_init(): Failed to init table!");
+	new(&sSharedUserMutexContext) user_mutex_context;
+	sSharedUserMutexContext.Init("shared user mutex table");
 
 	add_debugger_command_etc("user_mutex", &dump_user_mutex,
 		"Dump user-mutex info",
@@ -242,12 +285,7 @@ allocate_team_user_mutex_context(Team* team)
 	if (context == NULL)
 		return B_NO_MEMORY;
 
-	context->lock = RW_LOCK_INITIALIZER("user mutex table");
-	status_t status = context->table.Init();
-	if (status != B_OK) {
-		delete context;
-		return status;
-	}
+	context->Init("user mutex table");
 
 	team->user_mutex_context = context;
 	return B_OK;
@@ -257,113 +295,84 @@ allocate_team_user_mutex_context(Team* team)
 void
 delete_user_mutex_context(struct user_mutex_context* context)
 {
-	if (context == NULL)
-		return;
-
-	// This should be empty at this point in team destruction.
-	ASSERT(context->table.IsEmpty());
 	delete context;
 }
 
 
+/*! Returns the entry for \a address with a reference for the caller, creating
+ * it if there is none. The bucket must be locked.
+ */
 static UserMutexEntry*
-get_user_mutex_entry(struct user_mutex_context* context,
-	generic_addr_t address, bool noInsert = false, bool alreadyLocked = false)
+get_user_mutex_entry(UserMutexBucket& bucket, generic_addr_t address)
 {
-	ReadLocker tableReadLocker;
-	if (!alreadyLocked)
-		tableReadLocker.SetTo(context->lock, false);
+	ASSERT_LOCKED_MUTEX(&bucket.lock);
 
-	UserMutexEntry* entry = context->table.Lookup(address);
+	UserMutexEntry* entry = bucket.Lookup(address);
 	if (entry != NULL) {
-		atomic_add(&entry->ref_count, 1);
-		return entry;
-	} else if (noInsert)
-		return entry;
-
-	tableReadLocker.Unlock();
-	WriteLocker tableWriteLocker(context->lock);
-
-	entry = context->table.Lookup(address);
-	if (entry != NULL) {
-		atomic_add(&entry->ref_count, 1);
+		entry->ref_count++;
 		return entry;
 	}
 
 	entry = new(std::nothrow) UserMutexEntry;
 	if (entry == NULL) {
 		panic("UserMutexEntry allocation failed!");
-		return entry;
+		return NULL;
 	}
 
 	entry->address = address;
 	entry->ref_count = 1;
 	entry->starving = 0;
-	rw_lock_init(&entry->lock, "UserMutexEntry lock");
 	entry->condition.Init(entry, kUserMutexEntryType);
 
-	context->table.Insert(entry);
+	bucket.Insert(entry);
 	return entry;
 }
 
 
+/*! Drops a reference; unlocks the bucket. */
 static void
-put_user_mutex_entry(struct user_mutex_context* context, UserMutexEntry* entry)
+put_user_mutex_entry(UserMutexBucket& bucket, UserMutexEntry* entry,
+	MutexLocker& locker)
 {
-	if (entry == NULL)
-		return;
+	ASSERT_LOCKED_MUTEX(&bucket.lock);
 
-	const generic_addr_t address = entry->address;
-	if (atomic_add(&entry->ref_count, -1) != 1)
-		return;
+	const bool unused = --entry->ref_count == 0;
+	if (unused)
+		bucket.Remove(entry);
+	locker.Unlock();
 
-	WriteLocker tableWriteLocker(context->lock);
-
-	// Was it removed & deleted while we were waiting for the lock?
-	if (context->table.Lookup(address) != entry)
-		return;
-
-	// Or did someone else acquire a reference to it?
-	if (atomic_get(&entry->ref_count) > 0)
-		return;
-
-	context->table.Remove(entry);
-	tableWriteLocker.Unlock();
-
-	rw_lock_destroy(&entry->lock);
-	delete entry;
+	if (unused)
+		delete entry;
 }
 
 
+/*! Waits with the bucket unlocked; it is locked again on return. */
 static status_t
 user_mutex_wait_locked(UserMutexEntry* entry,
-	uint32 flags, bigtime_t timeout, ReadLocker& locker)
+	uint32 flags, bigtime_t timeout, MutexLocker& locker)
 {
 	ConditionVariableEntry waiter;
 	entry->condition.Add(&waiter);
 	locker.Unlock();
 
-	return waiter.Wait(flags, timeout);
+	const status_t status = waiter.Wait(flags, timeout);
+
+	locker.Lock();
+	return status;
 }
 
 
 static bool
 user_mutex_prepare_to_lock(UserMutexEntry* entry, int32* mutex, bool isWired)
 {
-	ASSERT_READ_LOCKED_RW_LOCK(&entry->lock);
-
 	int32 oldValue = user_atomic_or(mutex,
 		B_USER_MUTEX_LOCKED | B_USER_MUTEX_WAITING, isWired);
 	if ((oldValue & B_USER_MUTEX_LOCKED) == 0
 			|| (oldValue & B_USER_MUTEX_DISABLED) != 0) {
 		// possibly unset waiting flag
-		if ((oldValue & B_USER_MUTEX_WAITING) == 0) {
-			rw_lock_read_unlock(&entry->lock);
-			rw_lock_write_lock(&entry->lock);
-			if (entry->condition.EntriesCount() == 0)
-				user_atomic_and(mutex, ~(int32)B_USER_MUTEX_WAITING, isWired);
-			rw_lock_write_unlock(&entry->lock);
-			rw_lock_read_lock(&entry->lock);
+		if ((oldValue & B_USER_MUTEX_WAITING) == 0
+			&& entry->condition.EntriesCount() == 0) {
+			user_atomic_and(mutex, ~(int32)B_USER_MUTEX_WAITING, isWired);
 		}
 		return true;
 	}
@@ -374,7 +383,7 @@ user_mutex_prepare_to_lock(UserMutexEntry* entry, int32* mutex, bool isWired)
 
 static status_t
 user_mutex_lock_locked(UserMutexEntry* entry, int32* mutex,
-	uint32 flags, bigtime_t timeout, ReadLocker& locker, bool isWired)
+	uint32 flags, bigtime_t timeout, MutexLocker& locker, bool isWired)
 {
 	if (user_mutex_prepare_to_lock(entry, mutex, isWired))
 		return B_OK;
@@ -389,25 +398,21 @@ user_mutex_lock_locked(UserMutexEntry* entry, int32* mutex,
 		// The mutex was released, not handed to us: try to take it. If a
 		// running thread was faster, the attempt has set WAITING again, so
 		// that thread's unlock will wake a waiter; wait again.
-		locker.Lock();
 		if (user_mutex_prepare_to_lock(entry, mutex, isWired)) {
 			error = B_OK;
 			break;
 		}
 
 		if (++losses == kMaxCompeteLosses)
-			atomic_add(&entry->starving, 1);
+			entry->starving++;
 	}
 
 	if (losses >= kMaxCompeteLosses)
-		atomic_add(&entry->starving, -1);
+		entry->starving--;
 
 	// possibly unset waiting flag
-	if (error != B_OK && entry->condition.EntriesCount() == 0) {
-		WriteLocker writeLocker(entry->lock);
-		if (entry->condition.EntriesCount() == 0)
-			user_atomic_and(mutex, ~(int32)B_USER_MUTEX_WAITING, isWired);
-	}
+	if (error != B_OK && entry->condition.EntriesCount() == 0)
+		user_atomic_and(mutex, ~(int32)B_USER_MUTEX_WAITING, isWired);
 
 	return error;
 }
@@ -416,7 +421,6 @@ user_mutex_lock_locked(UserMutexEntry* entry, int32* mutex,
 static void
 user_mutex_unblock(UserMutexEntry* entry, int32* mutex, uint32 flags, bool isWired)
 {
-	WriteLocker entryLocker(entry->lock);
 	if (entry->condition.EntriesCount() == 0) {
 		// Nobody is actually waiting at present.
 		user_atomic_and(mutex, ~(int32)B_USER_MUTEX_WAITING, isWired);
@@ -425,7 +429,7 @@ user_mutex_unblock(UserMutexEntry* entry, int32* mutex, uint32 flags, bool isWir
 
 	if ((flags & (B_USER_MUTEX_UNBLOCK_ALL | B_USER_MUTEX_UNBLOCK_RELEASED))
 			== B_USER_MUTEX_UNBLOCK_RELEASED
-		&& atomic_get(&entry->starving) == 0) {
+		&& entry->starving == 0) {
 		// The caller has released the mutex. Wake one waiter to compete for
 		// it rather than handing it the mutex: handing it over makes every
 		// other locker wait until that thread has been scheduled, and so
@@ -467,7 +471,7 @@ user_mutex_unblock(UserMutexEntry* entry, int32* mutex, uint32 flags, bool isWir
 
 static status_t
 user_mutex_sem_acquire_locked(UserMutexEntry* entry, int32* sem,
-	uint32 flags, bigtime_t timeout, ReadLocker& locker, bool isWired)
+	uint32 flags, bigtime_t timeout, MutexLocker& locker, bool isWired)
 {
 	// The semaphore may have been released in the meantime, and we also
 	// need to mark it as contended if it isn't already.
@@ -487,15 +491,13 @@ user_mutex_sem_acquire_locked(UserMutexEntry* entry, int32* sem,
 static void
 user_mutex_sem_release(UserMutexEntry* entry, int32* sem, bool isWired)
 {
-	WriteLocker entryLocker(entry->lock);
-
 	// The woken thread may reuse the semaphore's memory at once, so we must
 	// not touch *sem after waking it. No waiter can be added while we hold
-	// the write lock: if there is just one, mark the semaphore uncontended.
-	if (entry->condition.EntriesCount() == 1)
+	// the bucket's lock: if there is just one, mark the semaphore uncontended.
+	if (entry != NULL && entry->condition.EntriesCount() == 1)
 		user_atomic_test_and_set(sem, 0, -1, isWired);
 
-	if (entry->condition.NotifyOne(B_OK) == 0) {
+	if (entry == NULL || entry->condition.NotifyOne(B_OK) == 0) {
 		// no waiters - mark as uncontended and release
 		int32 oldValue = user_atomic_get(sem, isWired);
 		while (true) {
@@ -559,8 +561,8 @@ struct UserMutexContextFetcher {
 	status_t InitCheck() const
 		{ return fInitStatus; }
 
-	struct user_mutex_context* Context() const
-		{ return fContext; }
+	UserMutexBucket& Bucket() const
+		{ return fContext->BucketFor(fAddress); }
 
 	generic_addr_t Address() const
 		{ return fAddress; }
@@ -585,17 +587,15 @@ user_mutex_lock(int32* mutex, const char* name, uint32 flags, bigtime_t timeout)
 		return contextFetcher.InitCheck();
 
 	// get the lock
-	UserMutexEntry* entry = get_user_mutex_entry(contextFetcher.Context(),
+	UserMutexBucket& bucket = contextFetcher.Bucket();
+	MutexLocker locker(bucket.lock);
+	UserMutexEntry* entry = get_user_mutex_entry(bucket,
 		contextFetcher.Address());
 	if (entry == NULL)
 		return B_NO_MEMORY;
-	status_t error = B_OK;
-	{
-		ReadLocker entryLocker(entry->lock);
-		error = user_mutex_lock_locked(entry, mutex,
-			flags, timeout, entryLocker, contextFetcher.IsWired());
-	}
-	put_user_mutex_entry(contextFetcher.Context(), entry);
+	status_t error = user_mutex_lock_locked(entry, mutex, flags, timeout,
+		locker, contextFetcher.IsWired());
+	put_user_mutex_entry(bucket, entry, locker);
 
 	return error;
 }
@@ -614,46 +614,44 @@ user_mutex_switch_lock(int32* fromMutex, uint32 fromFlags,
 		return toFetcher.InitCheck();
 
 	// unlock the first mutex and lock the second one
-	UserMutexEntry* fromEntry = NULL,
-		*toEntry = get_user_mutex_entry(toFetcher.Context(), toFetcher.Address());
+	UserMutexBucket& toBucket = toFetcher.Bucket();
+	MutexLocker toLocker(toBucket.lock);
+	UserMutexEntry* toEntry = get_user_mutex_entry(toBucket,
+		toFetcher.Address());
 	if (toEntry == NULL)
 		return B_NO_MEMORY;
-	status_t error = B_OK;
-	{
-		ConditionVariableEntry waiter;
 
-		bool alreadyLocked = false;
-		{
-			ReadLocker entryLocker(toEntry->lock);
-			alreadyLocked = user_mutex_prepare_to_lock(toEntry, toMutex,
-				toFetcher.IsWired());
-			if (!alreadyLocked)
-				toEntry->condition.Add(&waiter);
-		}
+	ConditionVariableEntry waiter;
+	const bool alreadyLocked = user_mutex_prepare_to_lock(toEntry, toMutex,
+		toFetcher.IsWired());
+	if (!alreadyLocked)
+		toEntry->condition.Add(&waiter);
+	toLocker.Unlock();
 
-		const int32 oldValue = user_atomic_and(fromMutex, ~(int32)B_USER_MUTEX_LOCKED,
-			fromFetcher.IsWired());
-		if ((oldValue & B_USER_MUTEX_WAITING) != 0) {
-			fromEntry = get_user_mutex_entry(fromFetcher.Context(),
-				fromFetcher.Address(), true);
-			 if (fromEntry != NULL) {
-				 user_mutex_unblock(fromEntry, fromMutex, fromFlags,
-					 fromFetcher.IsWired());
-			 }
-		}
-
-		if (!alreadyLocked)
-			error = waiter.Wait(toFlags, timeout);
-		if (error == kUserMutexCompete) {
-			// Only if someone unlocked the second mutex with
-			// B_USER_MUTEX_UNBLOCK_RELEASED: compete for it like a locker.
-			ReadLocker entryLocker(toEntry->lock);
-			error = user_mutex_lock_locked(toEntry, toMutex, toFlags, timeout,
-				entryLocker, toFetcher.IsWired());
+	const int32 oldValue = user_atomic_and(fromMutex,
+		~(int32)B_USER_MUTEX_LOCKED, fromFetcher.IsWired());
+	if ((oldValue & B_USER_MUTEX_WAITING) != 0) {
+		UserMutexBucket& fromBucket = fromFetcher.Bucket();
+		MutexLocker fromLocker(fromBucket.lock);
+		UserMutexEntry* fromEntry = fromBucket.Lookup(fromFetcher.Address());
+		if (fromEntry != NULL) {
+			user_mutex_unblock(fromEntry, fromMutex, fromFlags,
+				fromFetcher.IsWired());
 		}
 	}
-	put_user_mutex_entry(fromFetcher.Context(), fromEntry);
-	put_user_mutex_entry(toFetcher.Context(), toEntry);
+
+	status_t error = B_OK;
+	if (!alreadyLocked)
+		error = waiter.Wait(toFlags, timeout);
+
+	toLocker.Lock();
+	if (error == kUserMutexCompete) {
+		// Only if someone unlocked the second mutex with
+		// B_USER_MUTEX_UNBLOCK_RELEASED: compete for it like a locker.
+		error = user_mutex_lock_locked(toEntry, toMutex, toFlags, timeout,
+			toLocker, toFetcher.IsWired());
+	}
+	put_user_mutex_entry(toBucket, toEntry, toLocker);
 
 	return error;
 }
@@ -684,21 +682,16 @@ _user_mutex_unblock(int32* mutex, uint32 flags)
 	UserMutexContextFetcher contextFetcher(mutex, flags);
 	if (contextFetcher.InitCheck() != B_OK)
 		return contextFetcher.InitCheck();
-	struct user_mutex_context* context = contextFetcher.Context();
 
-	// In the case where there is no entry, we must hold the read lock until we
-	// unset WAITING, because otherwise some other thread could initiate a wait.
-	ReadLocker tableReadLocker(context->lock);
-	UserMutexEntry* entry = get_user_mutex_entry(context,
-		contextFetcher.Address(), true, true);
-	if (entry == NULL) {
+	// In the case where there is no entry, we must hold the bucket's lock until
+	// we unset WAITING, because otherwise some other thread could initiate a wait.
+	UserMutexBucket& bucket = contextFetcher.Bucket();
+	MutexLocker locker(bucket.lock);
+	UserMutexEntry* entry = bucket.Lookup(contextFetcher.Address());
+	if (entry == NULL)
 		user_atomic_and(mutex, ~(int32)B_USER_MUTEX_WAITING, contextFetcher.IsWired());
-		tableReadLocker.Unlock();
-	} else {
-		tableReadLocker.Unlock();
+	else
 		user_mutex_unblock(entry, mutex, flags, contextFetcher.IsWired());
-	}
-	put_user_mutex_entry(context, entry);
 
 	return B_OK;
 }
@@ -731,18 +724,16 @@ _user_mutex_sem_acquire(int32* sem, const char* name, uint32 flags,
 	UserMutexContextFetcher contextFetcher(sem, flags);
 	if (contextFetcher.InitCheck() != B_OK)
 		return contextFetcher.InitCheck();
-	struct user_mutex_context* context = contextFetcher.Context();
 
-	UserMutexEntry* entry = get_user_mutex_entry(context, contextFetcher.Address());
+	UserMutexBucket& bucket = contextFetcher.Bucket();
+	MutexLocker locker(bucket.lock);
+	UserMutexEntry* entry = get_user_mutex_entry(bucket,
+		contextFetcher.Address());
 	if (entry == NULL)
 		return B_NO_MEMORY;
-	status_t error;
-	{
-		ReadLocker entryLocker(entry->lock);
-		error = user_mutex_sem_acquire_locked(entry, sem,
-			flags | B_CAN_INTERRUPT, timeout, entryLocker, contextFetcher.IsWired());
-	}
-	put_user_mutex_entry(context, entry);
+	status_t error = user_mutex_sem_acquire_locked(entry, sem,
+		flags | B_CAN_INTERRUPT, timeout, locker, contextFetcher.IsWired());
+	put_user_mutex_entry(bucket, entry, locker);
 
 	return syscall_restart_handle_timeout_post(error, timeout);
 }
@@ -757,14 +748,11 @@ _user_mutex_sem_release(int32* sem, uint32 flags)
 	UserMutexContextFetcher contextFetcher(sem, flags);
 	if (contextFetcher.InitCheck() != B_OK)
 		return contextFetcher.InitCheck();
-	struct user_mutex_context* context = contextFetcher.Context();
 
-	UserMutexEntry* entry = get_user_mutex_entry(context,
-		contextFetcher.Address());
-	{
-		user_mutex_sem_release(entry, sem, contextFetcher.IsWired());
-	}
-	put_user_mutex_entry(context, entry);
+	UserMutexBucket& bucket = contextFetcher.Bucket();
+	MutexLocker locker(bucket.lock);
+	user_mutex_sem_release(bucket.Lookup(contextFetcher.Address()), sem,
+		contextFetcher.IsWired());
 
 	return B_OK;
 }
