@@ -483,9 +483,28 @@ the second display moved to (730, 40) and resized to 550×760. The test
 then returned to a single display at 150%. Captures showed separate
 Overview grids, a canceled drag, and the live switcher centered and
 blurred on either display. The direct window passed its capture check
-after the rearrangement and after the second display went away. This
-exercises app_server layout handling. Physical connector changes and
-independent refresh rates still need testing on hardware.
+after the rearrangement and after the second display went away.
+
+### X12 with an LG TV (23 December 2026)
+
+Before the restart, connecting the LG TV SSCR2 on DP-2 yielded 46 modes.
+The TV showed a test window at 2560×1440. The Intel display controllers
+reported 119.998 Hz on the TV and 59.859 Hz on the 1920×1280 panel.
+
+With the TV still attached, build 4624 restarted into `14cbb9f622`.
+i915 exposed 38 modes, omitting 2560×1440 even on a second probe.
+The saved layout failed at both render scales and the desktop started
+at 100% with the TV at 4096×2160 and 30 Hz. Check the available modes
+after a restart before assuming the saved refresh rate took effect.
+
+With the panel restored to 150% and the TV at 1920×1080 and 100%,
+app_server used Iris Xe Vulkan and separate retrace queues. Sampling
+the two DRM vertical blank counters for a second each gave 59.859 Hz
+and 120.000 Hz. These measure scanout. To check composition, a temporary
+window moved across the boundary in ten-pixel steps. Screen captures
+matched both test colors at five positions, including one with a sample
+on each display. Interactive dragging, Overview and switcher placement
+still need a visual check on the physical displays.
 
 ## Measurements on 21 December 2026
 
