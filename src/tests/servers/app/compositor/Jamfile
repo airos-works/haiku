@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src tests servers app compositor ;
 
-UsePrivateHeaders [ FDirName graphics amdgpu_drm ] interface ;
+UsePrivateHeaders [ FDirName graphics amdgpu_drm ] [ FDirName graphics rpi_display ] interface ;
 local source = [ FDirName $(HAIKU_TOP) src servers app compositor ] ;
 UseHeaders $(source) ;
 SEARCH_SOURCE += $(source) ;

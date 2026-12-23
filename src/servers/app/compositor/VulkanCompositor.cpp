@@ -408,8 +408,26 @@ VulkanCompositor::_Resize(Buffer& buffer, uint32_t words, bool local)
 
 
 bool
+VulkanCompositor::IsV3D() const
+{
+	return strncmp(Name(), "V3D ", 4) == 0;
+}
+
+
+// V3D 4.2 takes 11 ms for two cached 400x300 layers, but 181 ms at
+// 1080p, longer than the desktop fence deadline. Avoid large uploads up
+// front and check the total work again after clipping and layering.
+bool
+VulkanCompositor::FitsDesktopFrame(uint64_t pixels, uint64_t sourcePixels) const
+{
+	return !IsV3D() || (pixels <= 256 * 1024 && sourcePixels <= 1024 * 1024);
+}
+
+
+bool
 VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels, bool reserveBlur)
 {
+	fWork = 0;
 	fReadyToPresent = false;
 	fBlurReserved = false;
 	fFrame++;
@@ -966,6 +984,10 @@ VulkanCompositor::Dispatch(Draw draw, uint32_t slot)
 void
 VulkanCompositor::_Dispatch(const Draw& draw)
 {
+	uint64_t pixels = uint64_t(draw.width) * draw.height;
+	if (draw.op == SHADOW || draw.op == GLOW)
+		pixels *= draw.count + 1;
+	fWork += pixels;
 	fAPI.CmdPushConstants(fCommands, fPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
 		0, sizeof(draw), &draw);
 	fAPI.CmdDispatch(fCommands, (draw.width + 7) / 8, (draw.height + 7) / 8, 1);
@@ -997,6 +1019,8 @@ VulkanCompositor::Blur(PresentRect rect)
 	draw.profile = rect.width;
 	draw.table = rect.height;
 	draw.offset = fWidth * fHeight;
+	// The reduction pass reads all 64 pixels in each tile.
+	fWork += uint64_t(draw.width) * draw.height * 63;
 	enum { REDUCE = SCALE + 1, HORIZONTAL, VERTICAL, EXPAND };
 	for (draw.op = REDUCE; draw.op <= EXPAND; draw.op++) {
 		if (draw.op == EXPAND) {

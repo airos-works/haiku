@@ -6,6 +6,7 @@
 // Sample the finished desktop, including the animation between the endpoints.
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <Application.h>
 #include <Bitmap.h>
@@ -14,7 +15,21 @@
 #include <Window.h>
 #include <WindowInfo.h>
 
+#include "PiDisplay.h"
 #include "TransitionLimits.h"
+
+
+static PiDisplay sPi;
+static uint32 sStep;
+
+
+// Unlike GetBitmap(), sampling the display doesn't wait for pending
+// frames. Allow large buffers to settle before comparing exact counts.
+static void
+settle(bigtime_t delay)
+{
+	snooze(sPi.Mapped() ? 1200000 : delay);
+}
 
 
 static BWindow*
@@ -40,6 +55,18 @@ static Sample
 sample(BScreen& screen)
 {
 	Sample result = {};
+	if (sPi.Mapped()) {
+		for (uint32 y = 0; y < sPi.Height(); y += sStep) {
+			for (uint32 x = 0; x < sPi.Width(); x += sStep) {
+				uint32 pixel = sPi.Pixel(x, y);
+				if (pixel == 0xe31f2a)
+					result.red++;
+				if (pixel == 0x2a1fe3)
+					result.blue++;
+			}
+		}
+		return result;
+	}
 	BBitmap* bitmap = NULL;
 	if (screen.GetBitmap(&bitmap, false) != B_OK || bitmap == NULL)
 		return result;
@@ -67,7 +94,7 @@ observe(BScreen& screen, const char* name, int32 full, bool red, bool slide,
 	bool expectMotion = true)
 {
 	int32 moving = 0;
-	bigtime_t until = system_time() + 300000;
+	bigtime_t until = system_time() + (sPi.Mapped() ? 750000 : 300000);
 	do {
 		Sample s = sample(screen);
 		if (slide ? (s.red > 0 && s.blue > 0) : (s.red > 0 && s.red < full * 9 / 10))
@@ -82,7 +109,7 @@ observe(BScreen& screen, const char* name, int32 full, bool red, bool slide,
 			correct ? "PASS" : "FAIL", name);
 		return correct;
 	}
-	printf("%s %s, %" B_PRId32 " intermediate frames, red %" B_PRId32
+	printf("%s %s, %" B_PRId32 " intermediate samples, red %" B_PRId32
 		", blue %" B_PRId32 "\n", correct && moving > 0 ? "PASS" : "FAIL",
 		name, moving, end.red, end.blue);
 	return correct && moving > 0;
@@ -100,15 +127,15 @@ check_show_all(BScreen& screen, BRect frame, int32 workspace)
 	right.left = left.right + 20;
 	BWindow* red = make_window(left, workspace, {227, 31, 42, 255});
 	BWindow* blue = make_window(right, workspace, {42, 31, 227, 255});
-	snooze(350000);
+	settle(350000);
 	Sample full = sample(screen);
 
 	do_minimize_team(BRect(), be_app->Team(), true);
-	snooze(350000);
+	settle(350000);
 	Sample hidden = sample(screen);
 	do_bring_to_front_team(BRect(), be_app->Team(), true);
 	int32 together = 0;
-	bigtime_t until = system_time() + 350000;
+	bigtime_t until = system_time() + (sPi.Mapped() ? 750000 : 350000);
 	do {
 		Sample s = sample(screen);
 		if (s.red > 0 && s.red < full.red * 9 / 10
@@ -121,7 +148,7 @@ check_show_all(BScreen& screen, BRect frame, int32 workspace)
 	bool success = full.red > 0 && full.blue > 0 && hidden.red == 0
 		&& hidden.blue == 0 && together > 0 && end.red == full.red
 		&& end.blue == full.blue;
-	printf("%s Show All, %" B_PRId32 " frames moving together, red %" B_PRId32
+	printf("%s Show All, %" B_PRId32 " samples moving together, red %" B_PRId32
 		"/%" B_PRId32 ", blue %" B_PRId32 "/%" B_PRId32 "\n",
 		success ? "PASS" : "FAIL", together, end.red, full.red, end.blue, full.blue);
 	if (red->Lock())
@@ -133,14 +160,25 @@ check_show_all(BScreen& screen, BRect frame, int32 workspace)
 
 
 int
-main()
+main(int argc, char** argv)
 {
+	if (argc > 2 || (argc == 2 && strcmp(argv[1], "--rpi-display") != 0)) {
+		fprintf(stderr, "Usage: %s [--rpi-display]\n", argv[0]);
+		return 1;
+	}
 	BApplication app("application/x-vnd.airOS-compositor-transition-test");
 	if (count_workspaces() < 2)
 		return 77;
 	BScreen screen;
 	BRect frame = screen.Frame();
 	float scale = screen.DeviceScale();
+	if (argc == 2) {
+		if (!sPi.Open()) {
+			fprintf(stderr, "Cannot sample the Pi display buffer\n");
+			return 77;
+		}
+		sStep = scale >= 1 ? (uint32)roundf(12 * scale) : 12;
+	}
 	uint64 width = (uint64)floorf((frame.Width() + 1) * scale);
 	uint64 height = (uint64)floorf((frame.Height() + 1) * scale);
 	bool slide = width * height <= kMaxTransitionPixels;
@@ -155,7 +193,7 @@ main()
 	int32 second = first == 0 ? 1 : 0;
 	BWindow* blue = make_window(frame, second, {42, 31, 227, 255});
 	BWindow* red = make_window(frame, first, {227, 31, 42, 255});
-	snooze(400000);
+	settle(400000);
 	int32 full = sample(screen).red;
 	bool success = full > 0;
 	red->Minimize(true);
@@ -170,7 +208,7 @@ main()
 	activate_workspace(second);
 	snooze(70000);
 	activate_workspace(first);
-	snooze(400000);
+	settle(400000);
 	Sample end = sample(screen);
 	success &= current_workspace() == first && end.red == full && end.blue == 0;
 	if (red->Lock())
@@ -179,5 +217,9 @@ main()
 		blue->Quit();
 	printf("%s transitions including interruption\n", success ? "PASS" : "FAIL");
 	success &= check_show_all(screen, frame, first);
+	if (sPi.Mapped() && !sPi.Unchanged()) {
+		fprintf(stderr, "Display changed during test\n");
+		return 1;
+	}
 	return success ? 0 : 1;
 }

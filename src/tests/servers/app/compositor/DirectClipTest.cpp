@@ -13,6 +13,8 @@
 #include <Screen.h>
 #include <View.h>
 
+#include "PiDisplay.h"
+
 
 // A WebKit-style window can use ordinary damaged view updates without
 // connecting to the display. Exercise both public constructors.
@@ -123,7 +125,7 @@ public:
 		}
 	}
 
-	bool PaintDirect()
+	bool PaintDirect(uint32 color = 0xff1a77cc)
 	{
 		BAutolock locker(fDirectLock);
 		if (fBits == NULL)
@@ -131,7 +133,7 @@ public:
 		for (int32 y = fStart; y <= fEnd; y++) {
 			uint32* row = (uint32*)(fBits + y * fPitch);
 			for (int32 x = fStart; x <= fEnd; x++)
-				row[x] = 0xff1a77cc;
+				row[x] = color;
 		}
 		return true;
 	}
@@ -213,15 +215,64 @@ check_recovery(ClipWindow* window, bigtime_t moveAfter)
 }
 
 
+// Checking through GetBitmap would wake the compositor. Wait for idle
+// polling to discover the writes on its own, including under an overlay.
+static bool
+check_overlay(ClipWindow* window, PiDisplay& display)
+{
+	BScreen screen;
+	uint32 p = (uint32)(105 * screen.DeviceScale());
+	if (p >= display.Width() || p >= display.Height())
+		return false;
+
+	auto check = [&](uint32 color, bool blended) {
+		if (!window->PaintDirect(color | 0xff000000))
+			return false;
+		snooze(400000);
+		uint32 seen = display.Pixel(p, p);
+		for (int shift = 0; shift < 24; shift += 8) {
+			int expected = (color >> shift) & 255;
+			if (blended)
+				expected = (expected + ((0xd42858 >> shift) & 255)) / 2;
+			int channel = (seen >> shift) & 255;
+			if (channel < expected - 1 || channel > expected + 1)
+				return false;
+		}
+		return true;
+	};
+
+	snooze(600000);
+	bool ok = check(0x1476cc, false) && check(0x42c064, false);
+	BWindow* overlay = new BWindow(BRect(68, 74, 200, 150), "Overlay",
+		B_TITLED_WINDOW, B_NOT_CLOSABLE | B_TRANSPARENT_WINDOW);
+	BView* view = new BView(overlay->Bounds(), "overlay", 0, 0);
+	view->SetViewColor(0xd4, 0x28, 0x58, 128);
+	overlay->AddChild(view);
+	overlay->Show();
+	snooze(800000);
+	ok &= check(0x1476cc, true) && check(0x42c064, true);
+	if (overlay->Lock())
+		overlay->Quit();
+	snooze(800000);
+	ok &= check(0x337db9, false) && display.Unchanged();
+	printf("%s idle direct writes before, under and after translucent overlay\n",
+		ok ? "PASS" : "FAIL");
+	return ok;
+}
+
+
 int
 main(int argc, char** argv)
 {
 	BApplication app("application/x-vnd.airOS-direct-clip-test");
+	PiDisplay display;
+	if (argc == 2 && !strcmp(argv[1], "--rpi-display") && !display.Open())
+		return 77;
 	if (!check_view_updates(true) || !check_view_updates(false))
 		return 1;
 	ClipWindow* window = new ClipWindow();
 	window->Show();
-	if (argc == 2) {
+	if (argc == 2 && !display.Mapped()) {
 		bigtime_t moveAfter = B_INFINITE_TIMEOUT;
 		if (!strcmp(argv[1], "--recover-move"))
 			moveAfter = 3500000;
@@ -267,11 +318,12 @@ main(int argc, char** argv)
 		delete bitmap;
 	}
 	int32 connections = window->Connections();
+	bool overlayOK = !display.Mapped() || check_overlay(window, display);
 	if (window->Lock())
 		window->Quit();
 	bool passed = result == B_OK && matches >= 100 && connections > 1 && updated;
 	printf("%s direct clip: %" B_PRId32 " connections, %" B_PRId32
 		" matching captures, direct update %s\n", passed ? "PASS" : "FAIL",
 		connections, matches, updated ? "seen" : "missing");
-	return passed ? 0 : 1;
+	return passed && overlayOK ? 0 : 1;
 }

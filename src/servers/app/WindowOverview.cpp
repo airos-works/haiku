@@ -782,7 +782,8 @@ WindowOverview::Draw(RenderingBuffer* target, const std::vector<Window*>& window
 		base.op = GPU::WINDOW;
 		base.pitch = fWidth;
 		base.alpha = alpha;
-		if (!gpu->Begin(fWidth, fHeight, pixels)
+		if (!gpu->FitsDesktopFrame(uint64(fWidth) * fHeight, pixels)
+			|| !gpu->Begin(fWidth, fHeight, pixels)
 			|| !gpu->Surface(UINT64_MAX, fRevision, bitmap->Bits(), fWidth, fHeight,
 				bitmap->BytesPerRow(), base.offset))
 			return false;

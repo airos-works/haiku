@@ -234,6 +234,21 @@ DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
 	if (!IsRestoring(desktop->FocusWindow()))
 		return false;
 
+	// Show All can deliver the windows a frame apart. Give siblings up
+	// to half a zoom to finish their initial redraw before starting the
+	// group. Never stall an animation already in progress.
+	if (fRestores.size() > 1 && now - fStart < kZoomTime / 2
+		&& std::none_of(fRestores.begin(), fRestores.end(),
+			[](const Restore& r) { return r.start != 0; })) {
+		for (Window* w = desktop->CurrentWindows().FirstWindow(); w != NULL;
+				w = w->NextWindow(fWorkspace)) {
+			if (!w->IsHidden() && !w->IsBufferReady() && IsRestoring(w)) {
+				fFrame = BRect(fAnchor, fAnchor);
+				return true;
+			}
+		}
+	}
+
 	// Resolve tokens in stacking order, not in the order requests arrived.
 	// Keep finished members in this pass until the last one lands, so they
 	// never slip behind a sibling that is still growing.
@@ -259,8 +274,17 @@ DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
 			& w->BufferInterface()->Buffer().Frame() & fBounds;
 		if (!source.IsValid())
 			continue;
-		if (!it->start)
+		if (!it->start) {
 			it->start = now;
+			// Join a recent group at the same scale. Late arrivals
+			// still get at least the second half of their own zoom.
+			for (const Restore& other : fRestores) {
+				if (other.start && other.start < now && now - other.start < kZoomTime) {
+					it->start = std::max(other.start, now - kZoomTime / 2);
+					break;
+				}
+			}
+		}
 		bigtime_t duration = fKind == kOpen ? kLifecycleTime : kZoomTime;
 		float t = std::min(1.0f, float(now - it->start) / duration);
 		moving |= t < 1;
@@ -270,8 +294,10 @@ DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
 		fFrame = fFrame.IsValid() ? fFrame | frame : frame;
 		scaled.push_back({w, source, frame, alpha});
 	}
+	// While waiting for buffers we only need a wakeup. The initial
+	// invalidation and each new buffer bring their own real damage.
 	if (!fFrame.IsValid())
-		fFrame = fBounds;
+		fFrame = BRect(fAnchor, fAnchor);
 	return moving;
 }
 
@@ -402,6 +428,7 @@ draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect fram
 		return roundf(destination.top + (y - source.top) * (destination.Height() + 1)
 			/ (source.Height() + 1));
 	};
+	std::vector<int32> columns;
 	for (int32 i = 0; i < region.CountRects(); i++) {
 		BRect r = region.RectAt(i) & source;
 		if (!r.IsValid())
@@ -432,13 +459,24 @@ draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect fram
 			continue;
 		}
 
+		// A large CPU zoom otherwise does a 64-bit division per pixel.
+		// Keep the exact center sampling used by the compute shader.
+		if (width != sw) {
+			columns.resize(width);
+			for (int32 x = 0; x < width; x++)
+				columns[x] = int64(2 * x + 1) * sw / (2 * width);
+		}
 		for (int32 y = 0; y < height; y++) {
 			int32 row = sy + int64(2 * y + 1) * sh / (2 * height);
 			const uint32* src = (const uint32*)((const uint8*)bits + row * stride) + sx;
 			uint32* dst = (uint32*)((uint8*)target->Bits()
 				+ (int32(to.top) + y) * target->BytesPerRow()) + int32(to.left);
+			if (alpha == 255 && width == sw) {
+				memcpy(dst, src, width * sizeof(uint32));
+				continue;
+			}
 			for (int32 x = 0; x < width; x++) {
-				uint32 pixel = src[int64(2 * x + 1) * sw / (2 * width)];
+				uint32 pixel = src[width == sw ? x : columns[x]];
 				if (alpha == 255) {
 					dst[x] = pixel;
 					continue;

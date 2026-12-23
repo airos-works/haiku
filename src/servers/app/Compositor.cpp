@@ -506,6 +506,54 @@ Compositor::_WaitForFrame(sem_id retrace)
 }
 
 
+// On a buffered desktop the drawing buffer itself is a baseline for
+// unobstructed, opaque pixels. No snapshot or GPU upload is needed.
+// Leave shadows, overlapping layers and transformed pixels to the normal
+// damage path. Never consume damage explicitly queued by a client.
+static void
+trim_direct_damage(HWInterface* interface, Window* window, int32 workspace,
+	BRegion& pixels)
+{
+	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
+	if (!buffer.HasScreenLayout() || !interface->LockParallelAccess())
+		return;
+	RenderingBuffer* target = interface->IsDoubleBuffered() ? interface->BackBuffer() : NULL;
+	if (!target || !target->Bits()
+		|| (target->ColorSpace() != B_RGB32 && target->ColorSpace() != B_RGBA32)) {
+		interface->UnlockParallelAccess();
+		return;
+	}
+
+	BRegion visible(pixels);
+	visible.IntersectWith(&window->Shape().OpaqueRegion());
+	BRegion bounds(buffer.Frame() & (BRect)target->Bounds());
+	visible.IntersectWith(&bounds);
+	for (Window* above = window->NextWindow(workspace); above && visible.CountRects();
+			above = above->NextWindow(workspace)) {
+		if (!above->IsHidden())
+			visible.Exclude(above->Shape().Bounds());
+	}
+	for (int32 i = 0; i < visible.CountRects(); i++) {
+		clipping_rect r = visible.RectAtInt(i);
+		size_t bytes = (r.right - r.left + 1) * 4;
+		auto matches = [&](int32 y) {
+			const uint8* row = (const uint8*)target->Bits() + y * target->BytesPerRow();
+			return memcmp(row + r.left * 4, buffer.PixelAt(r.left, y), bytes) == 0;
+		};
+		int32 top = r.top, bottom = r.bottom;
+		while (top <= bottom && matches(top))
+			top++;
+		while (bottom > top && matches(bottom))
+			bottom--;
+		if (top > r.top)
+			pixels.Exclude(BRect(r.left, r.top, r.right, top - 1));
+		if (bottom < r.bottom)
+			pixels.Exclude(BRect(r.left, bottom + 1, r.right, r.bottom));
+	}
+	interface->UnlockParallelAccess();
+}
+
+
 bool
 Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrace)
 {
@@ -528,7 +576,10 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 	fPolled.clear();
 	bool simple = !fTransition.Active() && !fDesktopStart && fSwitcherToken < 0
 		&& fFocusToken < 0;
-	bool check = fCheckDirect && fGPU && (simple || !damage.CountRects());
+	// Large V3D frames use CPU bands, so an old upload may no longer
+	// describe the displayed pixels even after a small Vulkan frame.
+	bool buffered = !fGPU || fGPU->IsV3D();
+	bool check = fCheckDirect && !buffered && (simple || !damage.CountRects());
 	// Additional readers helped on the Framework APU, but cost more
 	// aggregate CPU on Iris Xe. Keep quiet polling on one core too.
 	unsigned scanHelpers = 0;
@@ -542,6 +593,7 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 	BRegion direct;
 	BRegion covered;
 	bool skippedDirect = false;
+	bool polling = false;
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
 	for (Window* window = windows.LastWindow(); window != NULL;
@@ -577,6 +629,14 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 				})) {
 			skippedDirect = true;
 			continue;
+		}
+		polling = true;
+		if (buffered && simple && !fSnapPreview.IsValid() && !fDesktopShown
+			&& window->CompositeAlpha() == 255 && !window->IsTransparent()
+			&& window->Feel() != kMenuWindowFeel) {
+			trim_direct_damage(fDesktop->HWInterface(), window, workspace, pixels);
+			if (!pixels.CountRects())
+				continue;
 		}
 		direct.Include(&pixels);
 		if (!check)
@@ -623,7 +683,6 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 			edits.Include(dirty.OffsetByCopy(frame.LeftTop()));
 	}
 
-	bool polling = direct.CountRects() != 0;
 	// Transitions and live previews sample transformed coordinates.
 	// Detect idle frames as usual, then refresh the complete source.
 	if (!check || (!simple && edits.CountRects())) {
@@ -2051,7 +2110,8 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		sources += size;
 	}
 
-	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, needsBlur))
+	if (!gpu.FitsDesktopFrame(pixels, sources)
+		|| !gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, needsBlur))
 		return false;
 
 	auto pixel = [](rgb_color color) -> uint32 {
@@ -2203,6 +2263,8 @@ bool
 Compositor::_FinishVulkan(const BRegion& damage, uint32 commands)
 {
 	VulkanCompositor& gpu = *fGPU;
+	if (!gpu.FitsDesktopFrame())
+		return false;
 	bool direct = false;
 	fPendingRetrace = -1;
 	if (fTryScanout) {

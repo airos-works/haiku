@@ -201,9 +201,11 @@ copies only the on-screen window crop. Restore uses the live window buffer
 as soon as it is ready. Both use the scaling path shared with Overview.
 
 Overlapping restores on the same workspace share one transition. Deskbar's
-Show All can bring back several windows in any order. Each starts expanding
-when its buffer is ready. The compositor draws them in stacking order until
-the last window finishes. Changing focus within the group keeps it moving.
+Show All can bring back several windows in any order. A group can wait up
+to 90 ms for the initial buffers. A late window joins the zoom in progress
+with at least half its duration left. Earlier windows keep moving. The
+compositor draws them in stacking order until the last window finishes.
+Changing focus within the group keeps it moving.
 A switch or minimize replaces the active transition.
 
 Opening and closing eligible normal windows uses a 130 ms fade and a
@@ -399,9 +401,76 @@ With a 24-second startup delay, four tests across two boots each matched
 117 or 118 of 120 captures and saw the direct write. Minimize, restore,
 workspace changes and interruption passed. Show All restored both windows
 to their final sizes on all three runs. Only the first run captured a
-frame showing both windows expanding together. Verify animation timing
-and V3D on hardware. A separate Linux test loaded Mesa's llvmpipe ICD
-through its driver entry point and passed the pixel comparisons.
+frame showing both windows expanding together. A separate Linux test
+loaded Mesa's llvmpipe ICD through its driver entry point and passed
+the pixel comparisons.
+
+### Pi 4 hardware, 23 December 2026
+
+On a Pi 4 Model B running the arm64 build 4629 desktop with the updated
+components, app_server logged a Vulkan frame on V3D 4.2.14.0. The offscreen
+test checked 10,087,704 pixels across 24 frames, including blur, scaling,
+drag preview and workspace strips. The desktop keeps its 100 ms fence
+deadline. The offscreen test alone allows two seconds for large V3D draws.
+
+The following times are medians in milliseconds for two cached layers on
+an idle desktop, five samples per size. GPU time includes the fence and
+copy back to the drawing buffer.
+
+| Area | CPU, eight bands | V3D |
+| --- | ---: | ---: |
+| 400×300 | 1.26 | 12.30 |
+| 800×600 | 5.49 | 47.22 |
+| 1920×1080 | 18.91 | 201.48 |
+| 3840×2160 | 75.16 | 804.35 |
+
+With Vulkan selected on V3D, use CPU bands above 262,144 damage pixels
+or 1,048,576 source pixels. Check work again before submission to account
+for overlapping layers, shadow samples and blur. The cutoff avoids losing
+the GPU backend to a predictable timeout during a full desktop redraw.
+For throughput on this Pi, enable compositing and leave Vulkan off.
+
+On HDMI at 3840×2160, 60 Hz and 200% scaling, capturing a single frame
+through the screen API can take longer than a workspace slide. Run
+`compositor_transition_test --rpi-display` on an unobscured desktop to
+sample the displayed pixels directly. Multiple samples can observe the
+same frame. Keep the display mode fixed during
+this test and `compositor_latency_test`. Both check the buffer generation.
+Use the ordinary screenshot test separately at 1920×1080 and 100%.
+
+On CPU and V3D, an idle direct window can be too large to have a current
+GPU upload. Compare its unobstructed opaque rows against the drawing
+buffer and skip unchanged rows. Keep polling even if all rows match.
+Any area under a shadow or translucent window still needs compositing.
+Explicit damage from clients always reaches the compositor.
+
+These are median event-to-buffer times in milliseconds at 4K and 200%
+scaling. Each group had four warm-ups and 64 samples. The peer was an
+idle 1280×800 logical direct window on the same monitor. The test still
+has to read both buffers to detect unannounced writes.
+
+| Workload | Full redraw with peer | Row comparison with peer | No peer |
+| --- | ---: | ---: | ---: |
+| Cell update | 88.59 | 41.82 | 9.42 |
+| Scroll redraw | 86.17 | 42.92 | 17.51 |
+| Window move | 86.94 | 41.65 | 10.69 |
+
+Run `compositor_latency_test --peer 380` to repeat the middle column.
+Run `compositor_direct_clip_test --rpi-display` to check unannounced
+writes after idle and under a half-transparent overlay. This option
+requires an unobscured test window and a fixed mode.
+
+Overview, Show Desktop, the application switcher and Terminal output
+ran on the Pi. The separate Terminal OpenGL probe required GL 3.0, so
+Terminal used software drawing. The airShot capture test returned both
+1920×1080 logical and 3840×2160 native images with and without a cursor.
+Animation cadence is limited at 4K. During package verification a
+workspace switch reached its endpoint without a sample containing both
+windows. All three final 4K runs on the idle system showed intermediate
+frames in both directions, restored both windows together and passed
+interruption. The 1080p screenshot test passed too. Direct clipping
+matched all 120 captures at both resolutions and live writes were visible
+through the overlay. Both QEMU targets passed with CPU compositing.
 
 ## Direct display
 
@@ -1451,7 +1520,7 @@ mode switch.
 * With sparse uploads both llvmpipe and Iris Xe passed the 24 reference
   frames with 1,681,348 bytes uploaded. Check a blinking caret, scrolling
   and overlapping translucent windows on live Intel scanout for seams.
-* Before integration, run the complete desktop on hardware with the Vulkan
+* Before enabling by default, run the complete desktop on hardware with the Vulkan
   driver, including Terminal GL, fractional scaling, multiple outputs,
   direct windows, screen capture, memory pressure and device loss. Check
   update synchronization during rapid resize and drawing, including recovery

@@ -5,7 +5,7 @@
 // Time a synthetic event from posting to this window until its marker
 // reaches the published display buffer. No global input, screenshots or
 // forced compositor flushes in the timed path. Run unobscured on i915 or
-// amdgpu_kms. --capture checks the workload on QEMU without timing it.
+// amdgpu_kms or rpi_display. --capture checks the workload on QEMU without timing it.
 #include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +21,7 @@
 #include <Window.h>
 
 #include "I915Blitter.h"
+#include "PiDisplay.h"
 #include "amdgpu_drm.h"
 
 
@@ -53,9 +54,11 @@ public:
 	{
 		fScale = screen.DeviceScale();
 		fFD = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+		if (fFD < 0)
+			return fPi.Open();
 		drm_haiku_device_info info = {};
 		fTarget.op = DRM_HAIKU_SCANOUT_GET;
-		if (fFD < 0 || I915::Ioctl(fFD, DRM_HAIKU_IOCTL_DEVICE_INFO, &info) != B_OK
+		if (I915::Ioctl(fFD, DRM_HAIKU_IOCTL_DEVICE_INFO, &info) != B_OK
 			|| I915::Ioctl(fFD, DRM_HAIKU_IOCTL_SCANOUT, &fTarget) != B_OK
 			|| fTarget.pitch % 4 || fTarget.width > fTarget.pitch / 4
 			|| (uint64)fTarget.height * fTarget.pitch > fTarget.size)
@@ -82,6 +85,11 @@ public:
 
 	bool Matches(BScreen& screen, BPoint point, uint32 color) const
 	{
+		if (fPi.Mapped()) {
+			uint32 x = (uint32)(point.x * fScale);
+			uint32 y = (uint32)(point.y * fScale);
+			return x < fPi.Width() && y < fPi.Height() && fPi.Pixel(x, y) == color;
+		}
 		if (!fMap.address) {
 			BRect box(point, point + BPoint(1, 1));
 			BBitmap* bitmap = NULL;
@@ -102,6 +110,8 @@ public:
 
 	bool Unchanged() const
 	{
+		if (fPi.Mapped())
+			return fPi.Unchanged();
 		drm_haiku_scanout current = {};
 		current.op = DRM_HAIKU_SCANOUT_GET;
 		return I915::Ioctl(fFD, DRM_HAIKU_IOCTL_SCANOUT, &current) == B_OK
@@ -109,6 +119,7 @@ public:
 	}
 
 private:
+	PiDisplay fPi;
 	int fFD = -1;
 	float fScale = 1;
 	drm_haiku_map fMap = {};

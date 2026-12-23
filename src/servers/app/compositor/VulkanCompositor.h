@@ -36,6 +36,9 @@ public:
 	VulkanCompositor();
 	~VulkanCompositor();
 	bool Init(bool allowSoftware = false);
+	bool IsV3D() const;
+	bool FitsDesktopFrame(uint64_t pixels, uint64_t sourcePixels) const;
+	bool FitsDesktopFrame() const { return FitsDesktopFrame(fWork, 0); }
 	const char* Name() const { return fProperties.deviceName; }
 	bool Failed() const { return fFailed; }
 	bool DeviceLost() const { return fDeviceLost; }
@@ -167,6 +170,7 @@ private:
 	std::vector<Entry> fCache;
 	uint32_t fWidth = 0, fHeight = 0, fUsed = 0, fTable = 0;
 	uint64_t fUploaded = 0;
+	uint64_t fWork = 0;
 	uint64_t fTimeout = 0;
 	bool fFailed = false, fPending = false, fDeviceLost = false, fOutOfMemory = false;
 };

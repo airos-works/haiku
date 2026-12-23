@@ -87,6 +87,31 @@ draw_band(void* data)
 // and barriers are identical, including the second descriptor binding.
 class PresentationTest {
 public:
+	static void CheckDesktopBudget(GPU& gpu)
+	{
+		if (!gpu.IsV3D())
+			return;
+		CHECK(gpu.FitsDesktopFrame(120000, 240000));
+		CHECK(!gpu.FitsDesktopFrame(1920 * 1080, 0));
+		CHECK(!gpu.FitsDesktopFrame(1, 3840 * 2160));
+		CHECK(gpu.Begin(400, 300, 0));
+		GPU::Draw fill = {};
+		fill.width = 400;
+		fill.height = 300;
+		CHECK(gpu.Dispatch(fill) && gpu.FitsDesktopFrame());
+		gpu.Barrier();
+		CHECK(gpu.Dispatch(fill) && gpu.FitsDesktopFrame());
+		gpu.Barrier();
+		CHECK(gpu.Dispatch(fill) && !gpu.FitsDesktopFrame());
+		CHECK(gpu.Begin(400, 300, 0) && gpu.FitsDesktopFrame());
+		CHECK(gpu.Dispatch(fill) && gpu.Finish());
+		puts("PASS V3D desktop work limit and next-frame recovery");
+
+		// The offscreen comparisons deliberately submit work the desktop
+		// sends to CPU bands. No desktop locks are held by this process.
+		gpu.fTimeout = 2000000000;
+	}
+
 #ifdef __HAIKU__
 	static void BitmapCopy(GPU& gpu)
 	{
@@ -1387,6 +1412,7 @@ main(int argc, char** argv)
 		return 77;
 	}
 	printf("Vulkan device: %s\n", gpu.Name());
+	PresentationTest::CheckDesktopBudget(gpu);
 #ifdef __HAIKU__
 	if (argc == 2 && strcmp(argv[1], "--bitmap") == 0) {
 		if (!gpu.SupportsShared())
