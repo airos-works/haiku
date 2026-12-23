@@ -237,7 +237,7 @@ Window::InitCheck() const
 
 
 void
-Window::SetClipping(BRegion* stillAvailableOnScreen)
+Window::SetClipping(BRegion* stillAvailableOnScreen, bool retry)
 {
 	// this function is only called from the Desktop thread
 
@@ -348,8 +348,23 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 			fVisibleRegion.MakeEmpty();
 			fBufferReady = false;
 			fBufferLost = true;
-			if (frame.IsValid() && buffer.CanRetryAllocation())
-				fDesktop->ScheduleBufferRetry();
+			// Unrelated clipping changes can try the allocation, but
+			// must not consume the window's scheduled attempts.
+			bool first = !retry && fBufferRetryAt == B_INFINITE_TIMEOUT;
+			if (!frame.IsValid() || !buffer.CanRetryAllocation())
+				fBufferRetryAt = B_INFINITE_TIMEOUT;
+			else if (retry || first) {
+				const bigtime_t delays[] = {100000, 500000, 1500000, 4000000};
+				if (!retry)
+					fBufferRetryPass = 0;
+				if (fBufferRetryPass < (int32)B_COUNT_OF(delays))
+					fBufferRetryAt = system_time() + delays[fBufferRetryPass++];
+				else
+					fBufferRetryAt = B_INFINITE_TIMEOUT;
+			}
+			// A previous attempt to queue the wake itself may have failed.
+			if (fBufferRetryAt != B_INFINITE_TIMEOUT)
+				fDesktop->ScheduleBufferRetry(fBufferRetryAt, first);
 
 			// What is behind the window is shown where it was.
 			if (wasReady)
@@ -384,7 +399,13 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 		// A new buffer after a lost one starts out empty.
 		if (hasBuffer && fBufferLost) {
 			fBufferLost = false;
+			fBufferRetryAt = B_INFINITE_TIMEOUT;
 			ProcessDirtyRegion(fVisibleRegion);
+			// A clipping change can recover the buffer before the timer,
+			// or after its last attempt. Let the window thread check for
+			// a missing start after the desktop has finished this change.
+			if (buffer.HasScreenLayout() && !ServerWindow()->IsDirectlyAccessing())
+				ServerWindow()->RequestDirectRestart();
 		}
 
 		// The decorator draws its border differently around a rounded corner.
@@ -431,14 +452,6 @@ Window::ShapeContains(const BPoint& where) const
 }
 
 
-bool
-Window::NeedsBufferRetry() const
-{
-	return fBufferLost && fBufferInterface.IsSet()
-		&& fBufferInterface->Buffer().CanRetryAllocation();
-}
-
-
 /*!	The window lock must be held for writing.
 */
 void
@@ -451,6 +464,7 @@ Window::ReleaseBuffer()
 	// either until its clipping is rebuilt when it is shown.
 	fDrawingEngine->SetHWInterface(NULL);
 	fBufferInterface->ReleaseBuffer();
+	fBufferRetryAt = B_INFINITE_TIMEOUT;
 	fDrawingEngine->SetHWInterface(fBufferInterface.Get());
 
 	fBufferReady = false;

@@ -163,7 +163,7 @@ public:
 			Compositor*			GetCompositor() const
 									{ return fCompositor.Get(); }
 			rgb_color			CurrentBackgroundColor();
-			void				ScheduleBufferRetry(int32 pass = 1);
+			void				ScheduleBufferRetry(bigtime_t when, bool first = false);
 
 			void				RebuildAndRedrawAfterWindowChange(
 									Window* window, BRegion& dirty);
@@ -472,7 +472,7 @@ private:
 
 			ObjectDeleter<Compositor>
 								fCompositor;
-			int32				fBufferRetryPass = 0;
+			bigtime_t			fBufferRetryAt = B_INFINITE_TIMEOUT;
 };
 
 #endif	// DESKTOP_H

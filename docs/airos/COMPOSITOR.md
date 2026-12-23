@@ -216,12 +216,14 @@ The corresponding pull request heads were
 The air/OS base was `1e61734c7a`.
 
 * Ordinary windows reserve space for the current dimensions in 128-pixel
-  steps. After an allocation failure the desktop retries visible windows
-  together after successive delays of 100 ms, 500 ms and 1.5 s. It skips
-  windows that have recovered, closed or gone out of view, and requests
-  above the 512 MiB limit. A successful retry triggers a full redraw.
-  Persistent failures wait for a later clipping change after the third
-  attempt.
+  steps. A failed allocation requests early cleanup of idle GPU caches.
+  Each visible window gets four retries at successive intervals of
+  100 ms, 500 ms, 1.5 s and 4 s. The desktop schedules the earliest
+  deadline and skips windows that recovered, closed or went out of view.
+  Requests above the 512 MiB limit get no timer. After the last retry,
+  a clipping change can still restore the buffer. Recovery queues a full
+  redraw. The window thread restarts a direct connection if needed after
+  the desktop finishes updating the clip.
 * Each visible window draws into its own backing store. Moving a window
   usually reuses those pixels. The server clips changes against opaque
   coverage, then draws remaining layers back to front. It releases hidden
@@ -297,8 +299,10 @@ The air/OS base was `1e61734c7a`.
 A runtime Vulkan failure discards pending presentation, invalidates direct
 display and blur state, and redraws the full desktop from window buffers
 on the CPU. A worker disposes of the failed context outside the display
-and desktop locks. For a confirmed lost device with no pending submission,
-it tries to create and warm up a new context. The desktop continues drawing
+and desktop locks. A confirmed device loss or a required Vulkan operation
+running out of host or device memory allows a retry once no submission
+is pending. This also covers initial warm-up. Failure to import optional
+memory can still use the buffered path. The desktop continues drawing
 on the CPU until a replacement passes its pixel check. A fresh context
 starts with empty caches and queues a full redraw. The three retry delays
 are 250 ms, 1 s and 4 s. The budget covers the desktop session so a driver
@@ -320,6 +324,43 @@ separate QEMU build, every installed device reported loss on its first
 frame. After the original device and three replacements, the desktop
 stayed on CPU and passed the direct clip and transition tests. This
 simulation did not reset a physical GPU.
+
+### Memory pressure tests (23 December 2026)
+
+The offscreen Vulkan test substitutes host and device allocation failures,
+including a failed fence wait. A failed wait keeps the context quarantined
+even if submission reported device loss. Both llvmpipe and Iris Xe passed
+these checks and the 10,087,704 reference pixels. No test exhausts
+physical memory.
+
+An isolated X12 test used the compositor wait and recovery loops with
+Haiku semaphores, real Vulkan buffers and simulated damage. It injected
+an allocation error after the first warm-up. The replacement finished
+its first draw 312 ms after the test started. Cleanup started 99–127 µs
+after a pressure request, releasing a 32 MiB source allocation in each
+idle instance and retaining the one used for direct window comparisons.
+The installed desktop was unchanged.
+
+Three QEMU checks used temporary app_server builds with injected failures.
+
+* With direct window allocations denied for three seconds, the original
+  server missed both callbacks within eight seconds. With the fix,
+  `compositor_direct_clip_test --recover-move` reconnected on a move at
+  3.52 s and `--recover` reconnected without input at 6.13 s. With denial
+  extended to 6.8 s, `--recover-late` reconnected on a move at 7.03 s,
+  after all four retries. Each run matched 120 of 120 captures and picked
+  up the next direct write.
+* Two allocation failures followed by two device losses exhausted the
+  three replacements. The resize and transition tests passed on the CPU.
+* A simulated bitmap copy timed out and wrote to the old destination
+  100 ms later. The CPU completed the clipped draw. The test checked the
+  interior and all four margins after 250 ms without another client draw.
+
+With the faults removed, QEMU passed the deadline, bitmap, resize, direct
+clip and transition tests at 100% and 150% scaling. The separate
+`delayed_message_test` queued messages for 300, 40 and 120 ms. The
+original sender delivered the 300 ms message first on both QEMU and
+the X12. Both delivered the messages in deadline order with the fix.
 
 ## Raspberry Pi
 
@@ -1164,7 +1205,7 @@ and AMD hardware before integration.
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
 Terminal vulkan_compositor_test vulkan_scanout_test compositor_bitmap_copy_test
-compositor_direct_clip_test
+delayed_message_test compositor_direct_clip_test
 compositor_transition_test compositor_resize_test compositor_latency_test`.
 On x86_64 with Mesa also build `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.

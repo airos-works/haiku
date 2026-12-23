@@ -39,6 +39,8 @@ public:
 	const char* Name() const { return fProperties.deviceName; }
 	bool Failed() const { return fFailed; }
 	bool DeviceLost() const { return fDeviceLost; }
+	bool OutOfMemory() const { return fOutOfMemory; }
+	bool CanRecover() const { return !fPending && (fDeviceLost || fOutOfMemory); }
 	bool Pending() const { return fPending; }
 	// Between frames only. A polled direct client still needs its previous pixels.
 	void TrimIdle(bool keepDirect);
@@ -164,7 +166,7 @@ private:
 	uint32_t fWidth = 0, fHeight = 0, fUsed = 0, fTable = 0;
 	uint64_t fUploaded = 0;
 	uint64_t fTimeout = 0;
-	bool fFailed = false, fPending = false, fDeviceLost = false;
+	bool fFailed = false, fPending = false, fDeviceLost = false, fOutOfMemory = false;
 };
 
 #endif

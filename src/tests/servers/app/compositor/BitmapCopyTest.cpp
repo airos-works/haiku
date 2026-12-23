@@ -69,8 +69,29 @@ exercise(BScreen& screen, BWindow* window, BView* view, BBitmap& bitmap)
 	const int height = bitmap.Bounds().IntegerHeight() - 7;
 	BRect source(7, 3, 7 + width - 1, 3 + height - 1);
 	BRect destination = view->Bounds();
-	const uint32 colors[] = {0xffcc5522, 0xff224466, 0xffaa33dd, 0xff224466};
+	// Paint once through a single inset clip. If the copy fence fails,
+	// the new window area must retain all four margins and Painter must
+	// complete this very draw, even without another update from the app.
 	view->SetDrawingMode(B_OP_COPY);
+	view->SetHighColor(28, 80, 150);
+	view->FillRect(destination);
+	BRegion inner(destination.InsetByCopy(10, 10));
+	view->ConstrainClippingRegion(&inner);
+	std::fill_n(bits, pitch * (height + 8), 0xffce7531u);
+	view->DrawBitmap(&bitmap, source, destination, B_DEVICE_PIXEL_BITMAP);
+	view->Sync();
+	snooze(250000);
+	BRect frame = window->Frame();
+	if (!matches(screen, 100, 130, 0xffce7531u)
+		|| !matches(screen, int(frame.left) + 5, 130, 0xff1c5096u)
+		|| !matches(screen, int(frame.right) - 5, 130, 0xff1c5096u)
+		|| !matches(screen, 100, int(frame.top) + 5, 0xff1c5096u)
+		|| !matches(screen, 100, int(frame.bottom) - 5, 0xff1c5096u))
+		return false;
+	view->ConstrainClippingRegion(NULL);
+	puts("PASS single clipped copy and all four margins");
+
+	const uint32 colors[] = {0xffcc5522, 0xff224466, 0xffaa33dd, 0xff224466};
 	// The device-pixel Painter ignores bilinear filtering. Including the
 	// flag selects the identical CPU operation as a timing control.
 	for (int pass = 0; pass < 4; pass++) {
@@ -120,8 +141,8 @@ main()
 {
 	BApplication app("application/x-vnd.airOS-bitmap-copy-test");
 	BScreen screen;
-	BRect frame(40, 70, std::min(1159.0f, screen.Frame().right - 50),
-		std::min(719.0f, screen.Frame().bottom - 50));
+	BRect frame(40, 70, std::min(1239.0f, screen.Frame().right - 40),
+		std::min(779.0f, screen.Frame().bottom - 30));
 	if (frame.Width() < 300 || frame.Height() < 200)
 		return 77;
 	int width = int((frame.Width() + 1) * screen.DeviceScale()) + 16;

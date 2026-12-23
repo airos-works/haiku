@@ -77,6 +77,8 @@ VulkanCompositor::_Check(VkResult result)
 {
 	if (result == VK_ERROR_DEVICE_LOST)
 		fDeviceLost = true;
+	if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+		fOutOfMemory = true;
 	if (result != VK_SUCCESS)
 		fFailed = true;
 	return !fFailed;

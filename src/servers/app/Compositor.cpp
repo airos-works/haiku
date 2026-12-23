@@ -198,6 +198,18 @@ Compositor::CopyBitmap(WindowBuffer& window, const ServerBitmap& bitmap,
 }
 
 
+// The desktop schedules this with all windows locked. Let the compositor
+// release unused allocations outside that lock, before the first retry.
+void
+Compositor::RequestCacheTrim()
+{
+	if (fUseGPU) {
+		fTrimAt = 0;
+		release_sem(fWakeSem);
+	}
+}
+
+
 void
 Compositor::Composite(const BRegion& damage)
 {
@@ -260,7 +272,10 @@ Compositor::_Run()
 		VulkanCompositor* gpu = new(std::nothrow) VulkanCompositor;
 		if (gpu != NULL && gpu->Init())
 			_InstallGPU(gpu);
-		else
+		else if (gpu != NULL && gpu->CanRecover()) {
+			BAutolock locker(fLock);
+			_RetireGPU(gpu);
+		} else
 			delete gpu;
 	}
 	if (!HasGPU())
@@ -280,8 +295,9 @@ Compositor::_Run()
 		if (status != B_OK && status != B_TIMED_OUT && status != B_WOULD_BLOCK)
 			break;
 
-		// Only GPU activity postpones cleanup. Small CPU draws such as a
-		// blinking cursor must not keep an old workspace snapshot alive.
+		// The desktop may have requested immediate cleanup while we
+		// slept. Ordinary CPU draws leave the idle deadline unchanged.
+		trimAt = fTrimAt.load();
 		if (trimAt != B_INFINITE_TIMEOUT && system_time() >= trimAt) {
 			BAutolock locker(fLock);
 			// A synchronous capture or bitmap copy may have reset the
@@ -351,14 +367,29 @@ Compositor::_InstallGPU(VulkanCompositor* gpu)
 void
 Compositor::_FallbackToCPU()
 {
-	fRetiredGPU = fGPU;
+	_RetireGPU(fGPU);
 	fGPU = NULL;
+	fTrimAt = B_INFINITE_TIMEOUT;
 	fPendingPresent.MakeEmpty();
 	fPendingRetrace = -1;
 	fCheckDirect = fLastDirect = fTryScanout = false;
 	fBlurredPanel = BRect();
-	debug_printf("app_server: Vulkan %s, using CPU\n",
-		fRetiredGPU->DeviceLost() ? "device lost" : "compositor failed");
+
+	RenderingBuffer* target = fDesktop->HWInterface()->DrawingBuffer();
+	if (target)
+		_Composite(BRegion((BRect)target->Bounds()), false);
+}
+
+
+// Called under fLock, including when the initial warm-up fails. CPU
+// rendering can continue while the worker releases the old allocations.
+void
+Compositor::_RetireGPU(VulkanCompositor* gpu)
+{
+	fRetiredGPU = gpu;
+	const char* reason = gpu->DeviceLost() ? "device lost"
+		: gpu->OutOfMemory() ? "out of memory" : "compositor failed";
+	debug_printf("app_server: Vulkan %s, using CPU\n", reason);
 
 	// Even destroying a failed device can take time. Hand it off without
 	// holding up drawing or screen capture. At most one device is retired
@@ -374,10 +405,6 @@ Compositor::_FallbackToCPU()
 	}
 	if (fRecoveryThread >= 0)
 		release_sem(fRecoverySem);
-
-	RenderingBuffer* target = fDesktop->HWInterface()->DrawingBuffer();
-	if (target)
-		_Composite(BRegion((BRect)target->Bounds()), false);
 }
 
 
@@ -409,9 +436,11 @@ Compositor::_RecoverGPU()
 			retired = fRetiredGPU;
 			fRetiredGPU = NULL;
 		}
-		bool lost = retired->DeviceLost() && !retired->Pending();
+		// Release scarce memory before the first delay. A failed wait
+		// can also report OOM, but leaves the submission unconfirmed.
+		bool retry = retired->CanRecover();
 		delete retired;
-		if (!lost)
+		if (!retry)
 			return;
 
 		while (attempt < B_COUNT_OF(delays) && !fQuit) {

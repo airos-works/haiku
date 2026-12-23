@@ -3,6 +3,7 @@
  */
 
 #include <stdio.h>
+#include <string.h>
 
 #include <Application.h>
 #include <Autolock.h>
@@ -185,16 +186,60 @@ capture(void*)
 }
 
 
+// A test server can withhold screen-layout buffers for several seconds.
+// Wait for the callback before resizing or drawing. Either operation could
+// rebuild the clipping and hide a missing retry.
+static bool
+check_recovery(ClipWindow* window, bigtime_t moveAfter)
+{
+	bigtime_t start = system_time();
+	bool moved = false;
+	while (!window->Connections() && system_time() - start < 8000000) {
+		if (!moved && system_time() - start >= moveAfter) {
+			if (!window->Lock())
+				return false;
+			window->MoveBy(5, 0);
+			window->Sync();
+			window->Unlock();
+			moved = true;
+		}
+		snooze(10000);
+	}
+	bool connected = window->Connections() > 0;
+	printf("%s direct connection after %.1f ms, moved %s\n",
+		connected ? "PASS" : "FAIL", (system_time() - start) / 1000.0,
+		moved ? "yes" : "no");
+	return connected;
+}
+
+
 int
-main()
+main(int argc, char** argv)
 {
 	BApplication app("application/x-vnd.airOS-direct-clip-test");
 	if (!check_view_updates(true) || !check_view_updates(false))
 		return 1;
 	ClipWindow* window = new ClipWindow();
 	window->Show();
-	for (int i = 0; i < 100 && !window->Connections(); i++)
-		snooze(10000);
+	if (argc == 2) {
+		bigtime_t moveAfter = B_INFINITE_TIMEOUT;
+		if (!strcmp(argv[1], "--recover-move"))
+			moveAfter = 3500000;
+		else if (!strcmp(argv[1], "--recover-late"))
+			moveAfter = 7000000;
+		else if (strcmp(argv[1], "--recover") != 0)
+			return 1;
+		if (!check_recovery(window, moveAfter)) {
+			if (window->Lock())
+				window->Quit();
+			return 1;
+		}
+	} else {
+		for (int i = 0; i < 100 && !window->Connections(); i++)
+			snooze(10000);
+	}
+	// The opening transition samples a scaled version of the window.
+	snooze(400000);
 
 	window->Draw(0);
 	thread_id reader = spawn_thread(capture, "direct clip capture", B_NORMAL_PRIORITY, NULL);

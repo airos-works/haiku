@@ -168,7 +168,8 @@ public:
 
 			// setting and getting the "hard" clipping, you need to have
 			// WriteLock()ed the clipping!
-			void				SetClipping(BRegion* stillAvailableOnScreen);
+			void				SetClipping(BRegion* stillAvailableOnScreen,
+									bool retry = false);
 			// you need to have ReadLock()ed the clipping!
 			// When compositing, this is all the window can draw to, whether
 			// other windows are in front of it or not.
@@ -182,7 +183,7 @@ public:
 									{ return fBufferInterface.Get(); }
 			// Nothing of the window can be shown until it has first been drawn.
 			bool				IsBufferReady() const { return fBufferReady; }
-			bool				NeedsBufferRetry() const;
+			bigtime_t			BufferRetryAt() const { return fBufferRetryAt; }
 			// What the compositor shows of this window, on or off screen.
 			const BRegion&		CompositeRegion() const
 									{ return fCompositeRegion; }
@@ -671,6 +672,8 @@ private:
 			BPoint				fBufferOffset;
 			bool				fBufferReady;
 			bool				fBufferLost;
+			int32				fBufferRetryPass = 0;
+			bigtime_t			fBufferRetryAt = B_INFINITE_TIMEOUT;
 			bool				fHasRoundedCorners;
 			uint8				fCompositeAlpha;
 			BRegion				fTransparentRegion;

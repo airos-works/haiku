@@ -47,6 +47,7 @@ public:
 
 			status_t			InitCheck() const;
 			bool				HasGPU(bool* direct = NULL);
+			void				RequestCacheTrim();
 			bool				CopyBitmap(WindowBuffer& window, const ServerBitmap& bitmap,
 									BPoint source, BRect destination);
 			WindowOverview&		Overview() { return fOverview; }
@@ -120,6 +121,7 @@ private:
 			void				_Run();
 			void				_InstallGPU(VulkanCompositor* gpu);
 			void				_FallbackToCPU();
+			void				_RetireGPU(VulkanCompositor* gpu);
 	static	status_t			_RecoveryEntry(void* data);
 			void				_RecoverGPU();
 			void				_WaitForFrame(sem_id retrace);

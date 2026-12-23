@@ -457,14 +457,60 @@ public:
 				CHECK(!gpu._CheckImport(VK_ERROR_DEVICE_LOST));
 			}
 			CHECK(!gpu.Finish());
-			CHECK(gpu.Failed() && gpu.DeviceLost() && !gpu.Pending());
+			CHECK(gpu.Failed() && gpu.DeviceLost() && gpu.CanRecover());
 			CHECK(!gpu.Begin(8, 8, 0));
 		}
 		GPU timeout;
 		timeout.fPending = true;
 		CHECK(!timeout._Check(VK_TIMEOUT));
-		CHECK(timeout.Failed() && !timeout.DeviceLost() && timeout.Pending());
+		CHECK(timeout.Failed() && timeout.Pending() && !timeout.CanRecover());
 		printf("PASS device loss at submit, wait and import, timeout quarantine\n");
+	}
+
+	// Exercise a required allocation after warm-up, without actually
+	// exhausting memory on the machine running the test.
+	static void CheckMemoryPressure(bool software)
+	{
+		for (VkResult error : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY}) {
+			GPU gpu;
+			CHECK(gpu.Init(software));
+			CHECK(!gpu._CheckImport(error) && !gpu.Failed() && !gpu.CanRecover());
+			static VkResult failure;
+			failure = error;
+			gpu.fAPI.AllocateMemory = [](VkDevice, const VkMemoryAllocateInfo*,
+				const VkAllocationCallbacks*, VkDeviceMemory*) { return failure; };
+			CHECK(!gpu.Begin(32, 32, 1024 * 1024));
+			CHECK(gpu.Failed() && gpu.OutOfMemory() && !gpu.DeviceLost());
+			CHECK(gpu.CanRecover() && !gpu.Begin(1, 1, 0));
+		}
+
+		// An allocation error during a fence wait is ambiguous. Even a
+		// confirmed lost submit must stay quarantined if its wait failed.
+		for (bool lost : {false, true}) {
+			GPU gpu;
+			CHECK(gpu.Init(software) && gpu.Begin(8, 8, 0));
+			if (lost) {
+				gpu.fAPI.QueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*,
+					VkFence) { return VK_ERROR_DEVICE_LOST; };
+				gpu.fAPI.WaitForFences = [](VkDevice, uint32_t, const VkFence*,
+					VkBool32, uint64_t) { return VK_ERROR_OUT_OF_HOST_MEMORY; };
+			} else {
+				static PFN_vkWaitForFences wait;
+				wait = gpu.fAPI.WaitForFences;
+				gpu.fAPI.WaitForFences = [](VkDevice device, uint32_t count,
+					const VkFence* fences, VkBool32 all, uint64_t timeout) {
+					CHECK(wait(device, count, fences, all, timeout) == VK_SUCCESS);
+					return VK_ERROR_OUT_OF_HOST_MEMORY;
+				};
+			}
+			CHECK(!gpu.Finish() && gpu.OutOfMemory() && gpu.DeviceLost() == lost);
+			CHECK(gpu.Pending() && !gpu.CanRecover());
+			// No real work is outstanding in either test.
+			gpu.fPending = false;
+		}
+		GPU unsupported;
+		CHECK(!unsupported._Check(VK_ERROR_FEATURE_NOT_PRESENT) && !unsupported.CanRecover());
+		puts("PASS allocation failure, optional import and unconfirmed fence recovery rules");
 	}
 
 	static void Run(GPU& gpu)
@@ -1369,6 +1415,7 @@ main(int argc, char** argv)
 		return 0;
 	}
 	PresentationTest::CheckLoss(argc == 2 && strcmp(argv[1], "--software") == 0);
+	PresentationTest::CheckMemoryPressure(argc == 2 && strcmp(argv[1], "--software") == 0);
 	PresentationTest::Run(gpu);
 	PresentationTest::Trim(gpu);
 	check_partial(gpu);

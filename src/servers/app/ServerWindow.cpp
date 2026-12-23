@@ -83,6 +83,10 @@
 using std::nothrow;
 
 
+static const int32 kRedraw = 1;
+static const int32 kRestartDirect = 2;
+
+
 /*!	Returns whether a count of elements read from a client is not negative,
 	and small enough that its size in bytes fits in an int32 (and doesn't
 	wrap around in 32 bit).
@@ -467,11 +471,20 @@ ServerWindow::_FinishSheetAnimation()
 
 
 void
+ServerWindow::RequestDirectRestart()
+{
+	// A full port already guarantees that the loop will check the flag.
+	if ((atomic_or(&fPendingRequests, kRestartDirect) & kRestartDirect) == 0)
+		PostMessage(AS_REDRAW, 0);
+}
+
+
+void
 ServerWindow::RequestRedraw()
 {
 	// The flag first: the message may be received right away, and the window
 	// thread only redraws when it finds the flag set.
-	atomic_add(&fRedrawRequested, 1);
+	atomic_or(&fPendingRequests, kRedraw);
 
 	PostMessage(AS_REDRAW, 0);
 		// we don't care if this fails - it's only a notification, and if
@@ -1159,7 +1172,7 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 		case AS_REDRAW:
 			// Nothing to do here - the redraws are actually handled by looking
-			// at the fRedrawRequested member variable in _MessageLooper().
+			// at the pending requests in _MessageLooper().
 			break;
 
 		case AS_CAPTURE_WINDOW_CONTENT:
@@ -4664,8 +4677,11 @@ ServerWindow::_MessageLooper()
 				break;
 			}
 
-			// Acquire the appropriate lock
-			bool needsAllWindowsLocked = _MessageNeedsAllWindowsLocked(code);
+			// Take the requests together. A later request wakes the next
+			// iteration, including while we wait for the desktop lock.
+			int32 requests = atomic_and(&fPendingRequests, 0);
+			bool needsAllWindowsLocked = (requests & kRestartDirect) != 0
+				|| _MessageNeedsAllWindowsLocked(code);
 			if (needsAllWindowsLocked) {
 				// We may already still hold the read-lock from the previous
 				// inner-loop iteration.
@@ -4684,7 +4700,15 @@ ServerWindow::_MessageLooper()
 				}
 			}
 
-			if (atomic_and(&fRedrawRequested, 0) != 0) {
+			// The retry timer, show or mode change may already have
+			// reconnected this client while holding the write lock.
+			if ((requests & kRestartDirect) != 0
+				&& fWindow->IsVisible() && !fIsDirectlyAccessing
+				&& HasDirectFrameBufferAccess()) {
+				HandleDirectConnection(B_DIRECT_START | B_BUFFER_RESET);
+			}
+
+			if ((requests & kRedraw) != 0) {
 #ifdef PROFILE_MESSAGE_LOOP
 				bigtime_t redrawStart = system_time();
 #endif
