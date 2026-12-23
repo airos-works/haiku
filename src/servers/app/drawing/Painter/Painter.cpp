@@ -2056,6 +2056,34 @@ Painter::DeviceBitmapRect(BRect bitmapRect, BRect viewRect) const
 }
 
 
+/*!	Whether DrawBitmap() with these arguments puts every pixel of the bitmap on
+	a buffer pixel of its own, at DeviceBitmapRect(). B_DEVICE_PIXEL_BITMAP asks
+	for that; any other bitmap whose rectangle happens to have as many buffer
+	pixels is drawn that way too, filtered or not: the usual frame of a program
+	that knows nothing of densities at 100 %, and one with a frame for each at
+	200 %. Without a view transform only.
+*/
+bool
+Painter::DrawsDevicePixels(BRect bitmapRect, BRect viewRect,
+	uint32 options) const
+{
+	if ((options & ~(B_DEVICE_PIXEL_BITMAP | B_FILTER_BITMAP_BILINEAR
+			| B_WAIT_FOR_RETRACE)) != 0)
+		return false;
+	if ((options & B_DEVICE_PIXEL_BITMAP) != 0)
+		return true;
+
+	// where DrawBitmap() draws it
+	BRect destination = viewRect;
+	if (fDeviceScale != 1) {
+		if (!fSubpixelPrecise)
+			destination = AlignRect(destination);
+		destination = _DeviceRect(destination);
+	}
+	return destination == DeviceBitmapRect(bitmapRect, viewRect);
+}
+
+
 /*!	Where text drawn at a logical base line starts in the buffer. The base
 	line is the top edge of a pixel row, and goes where filled rectangles
 	put that edge, so text keeps its place among the lines and fills drawn

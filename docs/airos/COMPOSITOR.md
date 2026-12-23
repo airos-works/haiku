@@ -216,6 +216,56 @@ or minimize still takes effect. Switching while carrying a window skips the slid
 Menus, modal windows, screen locks and exclusive screen clients take priority.
 Transitions stop requesting frames and release temporary pixels at completion.
 
+## Programs on a composited desktop
+
+A program that draws through views needs no change: its window has a buffer
+of its own, exposing or moving the window asks for no redraw, and what it
+draws reaches the compositor as damage. These rules are for programs that
+produce frames.
+
+- **Ask at run time.** `is_composited_desktop()` (libbe) says whether the
+  desktop is composited. The answer holds for as long as app_server runs.
+  Compositing is optional, so keep the other path. A program that also runs on
+  systems without the function looks it up with `dlsym()`.
+- **No direct connection.** Pass `B_NO_DIRECT_CONNECTION` to `BDirectWindow`
+  when composited. A connected window gets a buffer the size of the screen
+  that app_server searches for changes at every blank, even when the program
+  draws only through views, and GPU copies into it are off. The flag has to
+  be given to the constructor. A program that waits for `DirectConnected()`
+  before it draws has to start without it.
+- **Draw a frame with the screen's pixels.** Make the bitmap
+  `BScreen::DeviceScale()` times the view's size, `B_RGB32` or `B_RGBA32`, and
+  draw it with `B_DEVICE_PIXEL_BITMAP` in `B_OP_COPY`. Nothing is scaled, and
+  a large frame is copied by the GPU where the driver can. Since 24 December
+  2026 app_server recognizes any bitmap that lands one to one on the window's
+  pixels, whichever options it is drawn with, so a plain `DrawBitmap()` at
+  100 % gets the same path. The flag is still needed at fractional scales,
+  where the view's size in pixels depends on its position.
+- **Don't wait for the retrace, use overlays or copy into the screen.** The
+  compositor shows windows at the blank itself. Waiting first delays every
+  frame, and pixels put into the screen are painted over.
+- **Draw what changed.** Invalidate the changed rectangles and don't redraw
+  an unchanged frame: every damaged pixel is composited again.
+- **OpenGL and Vulkan** need nothing. libGL, the Zink renderer and the Wayland
+  server give their frames to the window when composited, instead of copying
+  them into the screen. Ask for `BGL_DEVICE_PIXELS` so that a scaled desktop
+  does not enlarge the frames on the CPU.
+
+Quick Look, GLTeapot, the screen savers and GLUT programs follow these
+rules. GLUT reports a composited window as fully visible unless it is hidden,
+minimized or on another workspace, since no clipping list arrives.
+
+A screen saver from elsewhere that draws only from `DirectConnected()` shows
+nothing on a composited desktop; those of the system all have another way.
+
+Checked in QEMU (x86_64, CPU compositor, 3840×2160 at 150 %): airTime, GridCraft,
+MSGA, AirTop, Snap (llvmpipe), GLTeapot, a GLUT program, Quick Look playing a
+video, and the savers IFS, Butterfly and Flurry. A 720p video in airTime took as
+much CPU time in total as before at both scales, but at 150 % the scaling moved
+from app_server (87 to 48 % of a CPU) into the player (24 to 63 %), which leaves
+app_server a plain copy that a GPU can do. The GPU copy of such draws has not
+been measured on hardware yet.
+
 ## Implementation
 
 The window buffers, shapes, CPU compositor and preferences are adapted from
@@ -1318,7 +1368,9 @@ pitches and origins. The caller waits for the fence so the producer can
 reuse its bitmap after Sync. The normal compositor can sample the resulting
 window directly, including when the window is translucent.
 
-This path requires B_OP_COPY, only B_DEVICE_PIXEL_BITMAP, a one-to-one
+This path requires B_OP_COPY, a draw that lands one to one on the window's
+pixels (until 24 December 2026 only B_DEVICE_PIXEL_BITMAP and no other option;
+now B_FILTER_BITMAP_BILINEAR and B_WAIT_FOR_RETRACE too, or no option at all), an
 RGB32 or RGBA32 source at area offset zero, an identity view transform,
 no mask, and one clipped rectangle of at least 786,432 device pixels.
 Painter handles smaller draws, holes, direct screen layouts, unavailable

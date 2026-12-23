@@ -765,10 +765,12 @@ DrawingEngine::DrawBitmap(ServerBitmap* bitmap, const BRect& bitmapRect,
 	if (!transaction.IsDirty())
 		return;
 
-	// Only the device-pixel route has a guaranteed one-to-one mapping
-	// regardless of desktop scale. Use the exact device clipping region
-	// already computed for the draw, never its bounding box across holes.
-	if (options == B_DEVICE_PIXEL_BITMAP && fPainter->CanCopyBitmap()
+	// A bitmap drawn pixel for pixel can be copied into a composited window by
+	// the GPU, which the compositor also shows at the blank. Use the exact
+	// device clipping region already computed for the draw, never its bounding
+	// box across holes.
+	if (fPainter->CanCopyBitmap()
+		&& fPainter->DrawsDevicePixels(bitmapRect, viewRect, options)
 		&& transaction.DirtyRegion().CountRects() == 1
 		&& (bitmap->ColorSpace() == B_RGB32 || bitmap->ColorSpace() == B_RGBA32)
 		&& bitmapRect.IsValid() && bitmap->Bounds().Contains(bitmapRect)

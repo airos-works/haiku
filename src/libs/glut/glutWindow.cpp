@@ -570,7 +570,10 @@ __glutConvertDisplayMode(unsigned long *options)
 
 /*!	Very thin wrapper around BWindow */
 GlutBWindow::GlutBWindow(BRect frame, const char *name)
-	: BDirectWindow(frame, name, B_TITLED_WINDOW, 0)
+	: BDirectWindow(frame, name, B_TITLED_WINDOW,
+		// Composited, frames go into the window's own buffer.
+		is_composited_desktop() ? B_NO_DIRECT_CONNECTION : 0),
+	fComposited(is_composited_desktop())
 {
 	fConnectionDisabled = false;
 	bgl = 0;
@@ -607,11 +610,40 @@ GlutBWindow::DirectConnected(direct_buffer_info *info)
 			newVisState = GLUT_PARTIALLY_RETAINED;
 	}
 
-	if (newVisState != bgl->visState) {
-		bgl->visState = newVisState;
+	_SetVisState(newVisState);
+}
+
+
+void
+GlutBWindow::_SetVisState(int state)
+{
+	if (state != bgl->visState) {
+		bgl->visState = state;
 		bgl->anyevents = bgl->windowStatusEvent = true;
 		gBlock.NewEvent();
 	}
+}
+
+
+/*!	Without a direct connection nothing says what of the window is covered, and
+	a composited window keeps its contents: it is all there or not at all.
+*/
+void
+GlutBWindow::_UpdateVisState(uint32 workspaces)
+{
+	if (!fComposited || bgl == NULL)
+		return;
+	_SetVisState(bgl->visible && (Workspaces() & workspaces) != 0
+		? GLUT_FULLY_RETAINED : GLUT_HIDDEN);
+}
+
+
+void
+GlutBWindow::WorkspaceActivated(int32 workspace, bool active)
+{
+	BDirectWindow::WorkspaceActivated(workspace, active);
+	if (active)
+		_UpdateVisState(1 << workspace);
 }
 
 
@@ -643,6 +675,7 @@ GlutBWindow::Minimize(bool minimize)
 {
 	bgl->visible = !minimize;
 	BWindow::Minimize(minimize);
+	_UpdateVisState(1 << current_workspace());
 }
 
 
@@ -651,6 +684,7 @@ GlutBWindow::Hide()
 {
 	BWindow::Hide();
 	bgl->visible = false;
+	_UpdateVisState(1 << current_workspace());
 }
 
 
@@ -659,4 +693,5 @@ GlutBWindow::Show()
 {
 	BWindow::Show();
 	bgl->visible = true;
+	_UpdateVisState(1 << current_workspace());
 }

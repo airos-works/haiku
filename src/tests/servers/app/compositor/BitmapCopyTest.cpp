@@ -12,6 +12,7 @@
 #include <Window.h>
 
 #include <algorithm>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -92,8 +93,11 @@ exercise(BScreen& screen, BWindow* window, BView* view, BBitmap& bitmap)
 	puts("PASS single clipped copy and all four margins");
 
 	const uint32 colors[] = {0xffcc5522, 0xff224466, 0xffaa33dd, 0xff224466};
-	// The device-pixel Painter ignores bilinear filtering. Including the
-	// flag selects the identical CPU operation as a timing control.
+	// Painter ignores an option it does not know, while a draw with one is
+	// never copied by the GPU: the identical CPU operation as a timing
+	// control. The bilinear filter has nothing to do at one to one and must
+	// not get in the way of the copy.
+	const uint32 kUnknownOption = 0x40000000;
 	for (int pass = 0; pass < 4; pass++) {
 		// Alternate both sides so an old frame cannot pass.
 		for (int y = 0; y < height; y++) {
@@ -103,6 +107,8 @@ exercise(BScreen& screen, BWindow* window, BView* view, BBitmap& bitmap)
 		}
 		uint32 flags = B_DEVICE_PIXEL_BITMAP;
 		if (pass == 0 || pass == 3)
+			flags |= kUnknownOption;
+		else if (pass == 2)
 			flags |= B_FILTER_BITMAP_BILINEAR;
 		bigtime_t start = 0, cpu = -1;
 		for (int frame = -3; frame < 60; frame++) {
@@ -116,7 +122,7 @@ exercise(BScreen& screen, BWindow* window, BView* view, BBitmap& bitmap)
 		bigtime_t elapsed = system_time() - start;
 		bigtime_t endCPU = server_cpu();
 		printf("%dx%d %s %.3f ms/draw including Sync", width, height,
-			flags == B_DEVICE_PIXEL_BITMAP ? "eligible" : "control",
+			(flags & kUnknownOption) == 0 ? "eligible" : "control",
 			elapsed / 60000.0);
 		if (cpu >= 0 && endCPU >= cpu)
 			printf(", app_server CPU %.3f ms/draw", (endCPU - cpu) / 60000.0);
@@ -125,6 +131,23 @@ exercise(BScreen& screen, BWindow* window, BView* view, BBitmap& bitmap)
 			|| !matches(screen, int(window->Frame().right) - 40, 130, ~colors[pass]))
 			return false;
 	}
+	// A program that knows nothing of densities, with a frame of exactly the
+	// view's pixels: one to one at whole scales without asking for it.
+	const float scale = screen.DeviceScale();
+	if (scale == floorf(scale)) {
+		for (int y = 0; y < height; y++) {
+			uint32* row = bits + (y + 3) * pitch + 7;
+			std::fill_n(row, width / 2, 0xff66aa11u);
+			std::fill_n(row + width / 2, width - width / 2, 0xff1166aau);
+		}
+		view->DrawBitmap(&bitmap, source, destination, 0);
+		view->Sync();
+		if (!matches(screen, 100, 130, 0xff66aa11u)
+			|| !matches(screen, int(window->Frame().right) - 40, 130, 0xff1166aau))
+			return false;
+		view->DrawBitmap(&bitmap, source, destination, B_DEVICE_PIXEL_BITMAP);
+		puts("PASS plain draw of a frame with the view's pixels");
+	}
 	BRegion clip(destination);
 	clip.Exclude(BRect(45, 40, 95, 90));
 	view->ConstrainClippingRegion(&clip);
@@ -132,7 +155,7 @@ exercise(BScreen& screen, BWindow* window, BView* view, BBitmap& bitmap)
 	view->DrawBitmap(&bitmap, source, destination, B_DEVICE_PIXEL_BITMAP);
 	view->Sync();
 	return matches(screen, 165, 130, 0xff274827u)
-		&& matches(screen, 100, 130, colors[3]);
+		&& matches(screen, 100, 130, scale == floorf(scale) ? 0xff66aa11u : colors[3]);
 }
 
 

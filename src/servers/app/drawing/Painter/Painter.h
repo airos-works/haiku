@@ -110,6 +110,8 @@ public:
 									{ return fValidClipping && fIdentityViewTransform
 										&& !fInternal.fMaskedUnpackedScanline
 										&& fDrawingMode == B_OP_COPY; }
+			bool				DrawsDevicePixels(BRect bitmapRect,
+									BRect viewRect, uint32 options) const;
 	inline	drawing_mode		DrawingMode() const
 									{ return fDrawingMode; }
 			void				SetBlendingMode(source_alpha srcAlpha,

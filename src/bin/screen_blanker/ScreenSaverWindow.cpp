@@ -79,6 +79,18 @@ ScreenSaverFilter::Filter(BMessage* message, BHandler** target)
 //	#pragma mark - ScreenSaverWindow
 
 
+/*!	On a composited desktop a direct connection is to a buffer the size of the
+	screen that app_server searches for changes at every blank, and the frames
+	of the savers that draw through a view or OpenGL would not be copied by the
+	GPU. All the savers that come with the system can do without it.
+*/
+static uint32
+connection_flag()
+{
+	return is_composited_desktop() ? B_NO_DIRECT_CONNECTION : 0;
+}
+
+
 /*!
 	This is the BDirectWindow subclass that rendering occurs in.
 	A view is added to it so that BView based screensavers will work.
@@ -88,7 +100,7 @@ ScreenSaverWindow::ScreenSaverWindow(BRect frame, bool test)
 	BDirectWindow(frame, "ScreenSaver Window",
 		B_NO_BORDER_WINDOW_LOOK, kWindowScreenFeel,
 		B_NOT_RESIZABLE | B_NOT_MOVABLE | B_NOT_MINIMIZABLE
-		| B_NOT_ZOOMABLE | B_NOT_CLOSABLE, B_ALL_WORKSPACES),
+		| B_NOT_ZOOMABLE | B_NOT_CLOSABLE | connection_flag(), B_ALL_WORKSPACES),
 	fTopView(NULL),
 	fSaverRunner(NULL),
 	fFilter(NULL)

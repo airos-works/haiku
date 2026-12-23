@@ -112,6 +112,12 @@ public:
 	void Minimize(bool minimized);  // minimized windows are not visible
 	void Hide();
 	void Show();
+	void WorkspaceActivated(int32 workspace, bool active);
 	GlutWindow *bgl;
 	bool fConnectionDisabled;
+
+private:
+	void _SetVisState(int state);
+	void _UpdateVisState(uint32 workspaces);
+	bool fComposited;	// no DirectConnected()
 };

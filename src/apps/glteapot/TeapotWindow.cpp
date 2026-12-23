@@ -24,7 +24,9 @@
 TeapotWindow::TeapotWindow(BRect rect, const char* name, window_type wt,
 	ulong something)
 	:
-	BDirectWindow(rect, name, wt, something)
+	// Composited, OpenGL's frames go into the window's own buffer.
+	BDirectWindow(rect, name, wt, something
+		| (is_composited_desktop() ? B_NO_DIRECT_CONNECTION : 0))
 {
 	// at the frame buffer's density on a scaled desktop, where libGL can
 	GLenum type = BGL_RGB | BGL_DEPTH | BGL_DOUBLE | BGL_DEVICE_PIXELS;

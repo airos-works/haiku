@@ -83,7 +83,9 @@ PreviewWindow::PreviewWindow(AddOnManager* addOns)
 		"Quick Look", B_NO_BORDER_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
 		B_NOT_ZOOMABLE | B_NOT_MINIMIZABLE | B_NOT_RESIZABLE | B_AVOID_FOCUS
 			| B_NO_WORKSPACE_ACTIVATION | B_NOT_ANCHORED_ON_ACTIVATE
-			| B_ASYNCHRONOUS_CONTROLS),
+			| B_ASYNCHRONOUS_CONTROLS
+			// Composited, previews are drawn into the window's own buffer.
+			| (is_composited_desktop() ? B_NO_DIRECT_CONNECTION : 0)),
 	fAddOns(addOns),
 	fIndex(0),
 	fAnimation(NULL),
