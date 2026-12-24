@@ -27,12 +27,15 @@
 #include <arch/int.h>
 #include <heap.h>
 #include <kernel.h>
+#include <low_resource_manager.h>
 #include <Notifications.h>
 #include <restrictions.h>
 #include <sem.h>
+#include <smp.h>
 #include <syscall_restart.h>
 #include <team.h>
 #include <tracing.h>
+#include <util/atomic.h>
 #include <util/AutoLock.h>
 #include <util/list.h>
 #include <util/iovec_support.h>
@@ -695,15 +698,181 @@ is_port_closed(Port* port)
 }
 
 
+// #pragma mark - messages
+
+
+/*	Buffers of large messages that have been read are kept for the next ones.
+	malloc() takes one lock per size from 2 KiB on, and above 16 KiB it maps
+	new memory each time, and unmaps it again with an interrupt to all
+	processors: a message of 20 KB cost ten times as much as one of 16 KB, and
+	all processors together did not get more of them through than one.
+
+	A few buffers per size are enough, as messages rarely stay long: at most
+	2 MiB in all, given back when memory is low. Only messages that are queued
+	at the time count against kTotalSpaceLimit.
+*/
+static const size_t kMessageBufferSizes[] = {
+	4 * 1024, 8 * 1024, 16 * 1024, 32 * 1024,
+	64 * 1024 + sizeof(port_message)
+		// the buffers of app_server links and the like
+};
+static const int32 kMessageBufferSizeCount
+	= (int32)B_COUNT_OF(kMessageBufferSizes);
+static const size_t kMinCachedMessageSize = 2 * 1024;
+	// smaller ones: malloc() keeps some for each processor itself
+static const int32 kMessageBufferSlots = 16;
+
+struct MessageBufferCache {
+	void*			slots[kMessageBufferSlots];
+} CACHE_LINE_ALIGN;
+
+static MessageBufferCache sMessageBufferCaches[kMessageBufferSizeCount];
+
+
+/*!	The index in kMessageBufferSizes for a message of the size (header
+	included), or -1 if its buffer isn't kept.
+*/
+static inline int32
+message_buffer_index(size_t size)
+{
+	if (size <= kMinCachedMessageSize)
+		return -1;
+
+	for (int32 i = 0; i < kMessageBufferSizeCount; i++) {
+		if (size <= kMessageBufferSizes[i])
+			return i;
+	}
+	return -1;
+}
+
+
+/*!	What a message of the size (header included) really takes. */
+static inline size_t
+message_buffer_size(size_t size)
+{
+	int32 index = message_buffer_index(size);
+	return index >= 0 ? kMessageBufferSizes[index] : size;
+}
+
+
+static void*
+allocate_message_buffer(size_t size)
+{
+	int32 index = message_buffer_index(size);
+	if (index < 0)
+		return malloc(size);
+
+	// Each processor starts at another slot. (It is only a start, so it does
+	// not matter if we are moved to another one.)
+	void** slots = sMessageBufferCaches[index].slots;
+	int32 start = smp_get_current_cpu();
+	for (int32 i = 0; i < kMessageBufferSlots; i++) {
+		void** slot = &slots[(start + i) % kMessageBufferSlots];
+		if (atomic_pointer_get(slot) == NULL)
+			continue;
+		void* buffer = atomic_pointer_get_and_set(slot, (void*)NULL);
+		if (buffer != NULL)
+			return buffer;
+	}
+
+	return malloc(kMessageBufferSizes[index]);
+}
+
+
+static void
+free_message_buffer(void* buffer, size_t size)
+{
+	int32 index = message_buffer_index(size);
+	if (index >= 0 && low_resource_state(B_KERNEL_RESOURCE_PAGES
+			| B_KERNEL_RESOURCE_MEMORY) == B_NO_LOW_RESOURCE) {
+		void** slots = sMessageBufferCaches[index].slots;
+		int32 start = smp_get_current_cpu();
+		for (int32 i = 0; i < kMessageBufferSlots; i++) {
+			void** slot = &slots[(start + i) % kMessageBufferSlots];
+			if (atomic_pointer_get(slot) == NULL
+				&& atomic_pointer_test_and_set(slot, buffer, (void*)NULL)
+					== NULL) {
+				return;
+			}
+		}
+	}
+
+	free(buffer);
+}
+
+
+static void
+low_resource_free_message_buffers(void* /*data*/, uint32 /*resources*/,
+	int32 /*level*/)
+{
+	for (int32 i = 0; i < kMessageBufferSizeCount; i++) {
+		for (int32 k = 0; k < kMessageBufferSlots; k++) {
+			free(atomic_pointer_get_and_set(&sMessageBufferCaches[i].slots[k],
+				(void*)NULL));
+		}
+	}
+}
+
+
+/*!	To be called after space was given back. Either this sees who waits, or
+	that thread sees the space, as it looks again after it was counted (see
+	get_port_message()).
+*/
+static inline void
+notify_space_waiters()
+{
+	if (__atomic_load_n(&sWaitingForSpace, __ATOMIC_SEQ_CST) > 0)
+		sNoSpaceCondition.NotifyAll();
+}
+
+
 static void
 put_port_message(port_message* message)
 {
 	const size_t size = sizeof(port_message) + message->size;
-	free(message);
+	free_message_buffer(message, size);
 
-	atomic_add(&sTotalSpaceCommited, -size);
-	if (sWaitingForSpace > 0)
-		sNoSpaceCondition.NotifyAll();
+	atomic_add(&sTotalSpaceCommited, -(int32)message_buffer_size(size));
+
+	notify_space_waiters();
+}
+
+
+/*!	Reserves space for a message, if there is some. All processors meet at the
+	counter with each message, so this takes only one access to it. When there
+	is no space, the counter was too high for a moment, and another thread may
+	have found no space because of that: it is told to look again.
+*/
+static inline bool
+commit_message_space(size_t size)
+{
+	const int32 previouslyCommited = atomic_add(&sTotalSpaceCommited, size);
+	if (previouslyCommited + size <= kTotalSpaceLimit)
+		return true;
+
+	atomic_add(&sTotalSpaceCommited, -(int32)size);
+	notify_space_waiters();
+	return false;
+}
+
+
+/*!	The same for a thread that waits for space. It must not notify others in
+	turn (they would keep each other awake), so it leaves the counter alone
+	unless there is space.
+*/
+static bool
+commit_message_space_waiting(size_t size)
+{
+	int32 commited = __atomic_load_n(&sTotalSpaceCommited, __ATOMIC_SEQ_CST);
+	while (commited + size <= kTotalSpaceLimit) {
+		const int32 previous = atomic_test_and_set(&sTotalSpaceCommited,
+			commited + (int32)size, commited);
+		if (previous == commited)
+			return true;
+		commited = previous;
+	}
+
+	return false;
 }
 
 
@@ -716,18 +885,16 @@ get_port_message(int32 code, size_t bufferSize, uint32 flags, bigtime_t timeout,
 	port_message** _message, Port& port)
 {
 	const size_t size = sizeof(port_message) + bufferSize;
+	const size_t commitedSize = message_buffer_size(size);
 
 	while (true) {
-		int32 previouslyCommited = atomic_add(&sTotalSpaceCommited, size);
-
-		while (previouslyCommited + size > kTotalSpaceLimit) {
+		const bool commited = commit_message_space(commitedSize);
+		while (!commited && !commit_message_space_waiting(commitedSize)) {
 			// TODO: add per team limit
 
 			// We are not allowed to allocate more memory, as our
 			// space limit has been reached - just wait until we get
 			// some free space again.
-
-			atomic_add(&sTotalSpaceCommited, -size);
 
 			// TODO: we don't want to wait - but does that also mean we
 			// shouldn't wait for free memory?
@@ -736,14 +903,18 @@ get_port_message(int32 code, size_t bufferSize, uint32 flags, bigtime_t timeout,
 
 			ConditionVariableEntry entry;
 			sNoSpaceCondition.Add(&entry);
+			atomic_add(&sWaitingForSpace, 1);
+
+			// Look again now that whoever frees space notifies us: it may
+			// have been the last one to do so before that.
+			if (commit_message_space_waiting(commitedSize)) {
+				atomic_add(&sWaitingForSpace, -1);
+				break;
+					// (the entry removes itself)
+			}
 
 			port_id portID = port.id;
 			mutex_unlock(&port.lock);
-
-			atomic_add(&sWaitingForSpace, 1);
-
-			// TODO: right here the condition could be notified and we'd
-			//       miss it.
 
 			status_t status = entry.Wait(flags, timeout);
 
@@ -759,15 +930,13 @@ get_port_message(int32 code, size_t bufferSize, uint32 flags, bigtime_t timeout,
 				return B_BAD_PORT_ID;
 			}
 
-			if (status == B_TIMED_OUT)
-				return B_TIMED_OUT;
-
-			previouslyCommited = atomic_add(&sTotalSpaceCommited, size);
-			continue;
+			// timed out or interrupted
+			if (status != B_OK)
+				return status;
 		}
 
 		// Quota is fulfilled, try to allocate the buffer
-		port_message* message = (port_message*)malloc(size);
+		port_message* message = (port_message*)allocate_message_buffer(size);
 		if (message != NULL) {
 			message->code = code;
 			message->size = bufferSize;
@@ -778,7 +947,8 @@ get_port_message(int32 code, size_t bufferSize, uint32 flags, bigtime_t timeout,
 
 		// We weren't able to allocate and we'll start over,so we remove our
 		// size from the commited-counter again.
-		atomic_add(&sTotalSpaceCommited, -size);
+		atomic_add(&sTotalSpaceCommited, -(int32)commitedSize);
+		notify_space_waiters();
 		continue;
 	}
 }
@@ -985,6 +1155,10 @@ port_init(kernel_args *args)
 	}
 
 	sNoSpaceCondition.Init(&sPorts, "port space");
+
+	register_low_resource_handler(&low_resource_free_message_buffers, NULL,
+		B_KERNEL_RESOURCE_PAGES | B_KERNEL_RESOURCE_MEMORY
+			| B_KERNEL_RESOURCE_ADDRESS_SPACE, 0);
 
 	// add debugger commands
 	add_debugger_command_etc("ports", &dump_port_list,

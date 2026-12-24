@@ -149,6 +149,7 @@ SimpleTest fpu_control_syscall_test : fpu_control_syscall_test.cpp ;
 SimpleTest scheduler_pinned_power_saving_test
 	: scheduler_pinned_power_saving_test.cpp ;
 SimpleTest port_delete_race_test : port_delete_race_test.cpp ;
+SimpleTest port_space_wait_test : port_space_wait_test.cpp ;
 
 # a team's entries for its exited threads: joining later, and the cost of a
 # join after many detached threads (airos-works/haiku#190)
