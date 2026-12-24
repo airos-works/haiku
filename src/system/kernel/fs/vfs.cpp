@@ -1106,6 +1106,20 @@ dec_vnode_ref_count(struct vnode* vnode, bool alwaysFree, bool reenter)
 	if (vnode == NULL)
 		ASSERT_UNREACHABLE();
 
+	// As long as ours is not the last reference, there is nothing to do but
+	// to give it back, which takes no lock: the vnode cannot go away before we
+	// have, and we don't touch it afterwards. (Every path lookup of every
+	// thread gets and puts the same few directories. Taking their lock to do
+	// so made the threads wait for each other, asleep.)
+	int32 refCount = atomic_get(&vnode->ref_count);
+	while (refCount > 1) {
+		const int32 previous = atomic_test_and_set(&vnode->ref_count,
+			refCount - 1, refCount);
+		if (previous == refCount)
+			return B_OK;
+		refCount = previous;
+	}
+
 	ReadLocker locker(sVnodeLock);
 	AutoLocker<Vnode> nodeLocker(vnode);
 
@@ -1230,12 +1244,16 @@ restart:
 		// Try to increment the vnode's reference count without locking.
 		// (We can't use atomic_add here, as if the vnode is unused,
 		// we need to hold its lock to mark it used again.)
-		const int32 oldRefCount = atomic_get(&vnode->ref_count);
-		if (oldRefCount > 0 && atomic_test_and_set(&vnode->ref_count,
-				oldRefCount + 1, oldRefCount) == oldRefCount) {
-			rw_lock_read_unlock(&sVnodeLock);
-			*_vnode = vnode;
-			return B_OK;
+		int32 refCount = atomic_get(&vnode->ref_count);
+		while (refCount > 0) {
+			const int32 previous = atomic_test_and_set(&vnode->ref_count,
+				refCount + 1, refCount);
+			if (previous == refCount) {
+				rw_lock_read_unlock(&sVnodeLock);
+				*_vnode = vnode;
+				return B_OK;
+			}
+			refCount = previous;
 		}
 	}
 
@@ -4909,10 +4927,15 @@ vfs_get_vnode_cache(struct vnode* vnode, VMCache** _cache, bool allocate)
 			vnode->Unlock();
 			rw_lock_read_unlock(&sVnodeLock);
 
-			status = vm_create_vnode_cache(vnode, queue, &vnode->cache);
+			VMCache* cache = NULL;
+			status = vm_create_vnode_cache(vnode, queue, &cache);
 
 			rw_lock_read_lock(&sVnodeLock);
 			vnode->Lock();
+			if (status == B_OK) {
+				// (fs_sync() looks at it without the vnode's lock)
+				atomic_pointer_set(&vnode->cache, cache);
+			}
 			vnode->SetBusy(wasBusy);
 		} else
 			status = B_BAD_VALUE;
@@ -4945,7 +4968,7 @@ vfs_set_vnode_cache(struct vnode* vnode, VMCache* _cache)
 	if (vnode->cache != NULL) {
 		status = B_NOT_ALLOWED;
 	} else {
-		vnode->cache = _cache;
+		atomic_pointer_set(&vnode->cache, _cache);
 		_cache->AcquireRef();
 	}
 
@@ -8610,7 +8633,7 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 				// from the chain.
 				coveredNode->covered_by = coveringNode;
 				coveringNode->covers = coveredNode;
-				vnode->ref_count -= 2;
+				atomic_add(&vnode->ref_count, -2);
 
 				vnode->covered_by = NULL;
 				vnode->covers = NULL;
@@ -8620,28 +8643,28 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 				// We only have a covered vnode. Remove its link to us.
 				coveredNode->covered_by = NULL;
 				coveredNode->SetCovered(false);
-				vnode->ref_count--;
+				atomic_add(&vnode->ref_count, -1);
 
 				// If the other node is an external vnode, we keep its link
 				// link around so we can put the reference later on. Otherwise
 				// we get rid of it right now.
 				if (coveredNode->mount == mount) {
 					vnode->covers = NULL;
-					coveredNode->ref_count--;
+					atomic_add(&coveredNode->ref_count, -1);
 				}
 			}
 		} else if (Vnode* coveringNode = vnode->covered_by) {
 			// We only have a covering vnode. Remove its link to us.
 			coveringNode->covers = NULL;
 			coveringNode->SetCovering(false);
-			vnode->ref_count--;
+			atomic_add(&vnode->ref_count, -1);
 
 			// If the other node is an external vnode, we keep its link
 			// link around so we can put the reference later on. Otherwise
 			// we get rid of it right now.
 			if (coveringNode->mount == mount) {
 				vnode->covered_by = NULL;
-				coveringNode->ref_count--;
+				atomic_add(&coveringNode->ref_count, -1);
 			}
 		}
 
@@ -8698,9 +8721,29 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 }
 
 
+/*!	Whether sync() has to care about a vnode's cache. The cache is not waited
+	for: this is called with locks held that may be waited for with the cache's
+	lock held.
+*/
+static bool
+cache_may_have_modified_pages(VMCache* cache)
+{
+	if (!cache->TryLock())
+		return true;
+
+	const bool result = cache->page_count > 0
+		&& cache->MayHaveModifiedPages();
+
+	cache->Unlock();
+	return result;
+}
+
+
 static status_t
 fs_sync(dev_t device)
 {
+	static const int32 kMaxVnodesPerLock = 256;
+
 	struct fs_mount* mount;
 	status_t status = get_mount(device, &mount);
 	if (status != B_OK)
@@ -8715,16 +8758,14 @@ fs_sync(dev_t device)
 	status_t pagesStatus = B_OK;
 
 	while (true) {
-		WriteLocker locker(sVnodeLock);
-			// Note: That's the easy way. Which is probably OK for sync(),
-			// since it's a relatively rare call and doesn't need to allow for
-			// a lot of concurrency. Using a read lock would be possible, but
-			// also more involved, since we had to lock the individual nodes
-			// and take care of the locking order, which we might not want to
-			// do while holding fs_mount::lock.
+		// The read lock keeps vnodes that are not busy from being freed: that
+		// starts with making them busy, and before their cache goes the write
+		// lock is needed. It is given back every now and then, since those who
+		// wait for it as writers keep everybody else waiting, too.
+		ReadLocker locker(sVnodeLock);
 
 		// synchronize access to vnode list
-		mutex_lock(&mount->lock);
+		MutexLocker mountLocker(mount->lock);
 
 		struct vnode* vnode;
 		if (!marker.IsRemoved()) {
@@ -8734,26 +8775,36 @@ fs_sync(dev_t device)
 		} else
 			vnode = mount->vnodes.First();
 
-		while (vnode != NULL && (vnode->cache == NULL
-			|| vnode->IsRemoved() || vnode->IsBusy())) {
-			// TODO: we could track writes (and writable mapped vnodes)
-			//	and have a simple flag that we could test for here
+		// Most vnodes have nothing to write: find the next one that may have.
+		bool found = false;
+		int32 maxVnodesToSee = kMaxVnodesPerLock;
+		struct vnode* lastSeen = NULL;
+		while (vnode != NULL && maxVnodesToSee-- > 0) {
+			lastSeen = vnode;
+			VMCache* cache = atomic_pointer_get(&vnode->cache);
+			if (cache != NULL && !vnode->IsRemoved() && !vnode->IsBusy()
+				&& cache_may_have_modified_pages(cache)) {
+				found = true;
+				break;
+			}
 			vnode = mount->vnodes.GetNext(vnode);
 		}
-
-		if (vnode != NULL) {
-			// insert marker vnode again
-			mount->vnodes.InsertBefore(mount->vnodes.GetNext(vnode), &marker);
-			marker.SetRemoved(false);
-		}
-
-		mutex_unlock(&mount->lock);
 
 		if (vnode == NULL)
 			break;
 
-		vnode = lookup_vnode(mount->id, vnode->id);
-		if (vnode == NULL || vnode->IsBusy())
+		// insert marker vnode again
+		mount->vnodes.InsertBefore(mount->vnodes.GetNext(lastSeen), &marker);
+		marker.SetRemoved(false);
+
+		// (a vnode's lock must not be waited for with the mount's lock held)
+		mountLocker.Unlock();
+
+		if (!found)
+			continue;
+
+		AutoLocker<Vnode> nodeLocker(vnode);
+		if (vnode->IsBusy() || vnode->IsRemoved())
 			continue;
 
 		if (inc_vnode_ref_count(vnode) == 0) {
@@ -8761,6 +8812,7 @@ fs_sync(dev_t device)
 			vnode_used(vnode);
 		}
 
+		nodeLocker.Unlock();
 		locker.Unlock();
 
 		if (vnode->cache != NULL && !vnode->IsRemoved()) {

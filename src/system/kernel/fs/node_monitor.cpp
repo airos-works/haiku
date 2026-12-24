@@ -214,8 +214,42 @@ class NodeMonitorService : public NotificationService {
 
 		typedef BOpenHashTable<VolumeHashDefinition> VolumeMonitorHash;
 
+		// How many monitors there are for the nodes and volumes that share a
+		// hash value. Read without the lock, to tell that nobody listens:
+		// most of what happens in a file system interests nobody, and all
+		// file systems would have to wait for the one lock to find that out.
+		static const uint32 kFilterSize = 1024;
+
+		int32& _FilterCount(dev_t device, ino_t node)
+		{
+			uint32 hash = (uint32)(node >> 32) * 31 + (uint32)node;
+			hash = (hash ^ ((uint32)device << 7)) * 2654435761U;
+			return fFilter[hash >> 22];
+		}
+		int32& _VolumeFilterCount(dev_t device)
+			{ return _FilterCount(device, -2); }
+		int32& _FilterCount(node_monitor* monitor, bool isVolumeListener)
+		{
+			return isVolumeListener ? _VolumeFilterCount(monitor->device)
+				: _FilterCount(monitor->device, monitor->node);
+		}
+
+		bool _MayHaveListeners(dev_t device, ino_t node)
+			{ return atomic_get(&_FilterCount(device, node)) != 0; }
+		bool _VolumeMayHaveListeners(dev_t device)
+			{ return atomic_get(&_VolumeFilterCount(device)) != 0; }
+		bool _MayHaveListeners(dev_t device, ino_t directory, ino_t node)
+		{
+			// (a mount point's directory is on another volume: that is found
+			// out with the lock held)
+			return directory == node || _VolumeMayHaveListeners(device)
+				|| _MayHaveListeners(device, node)
+				|| (directory > 0 && _MayHaveListeners(device, directory));
+		}
+
 		MonitorHash	fMonitors;
 		VolumeMonitorHash fVolumeMonitors;
+		int32		fFilter[kFilterSize];
 		recursive_lock fRecursiveLock;
 };
 
@@ -227,6 +261,7 @@ static NodeMonitorService sNodeMonitorService;
 
 NodeMonitorService::NodeMonitorService()
 {
+	memset(fFilter, 0, sizeof(fFilter));
 	recursive_lock_init(&fRecursiveLock, "node monitor");
 }
 
@@ -255,6 +290,8 @@ NodeMonitorService::_RemoveMonitor(node_monitor *monitor, uint32 flags)
 		fVolumeMonitors.Remove(monitor);
 	else
 		fMonitors.Remove(monitor);
+
+	atomic_add(&_FilterCount(monitor, (flags & B_WATCH_VOLUME) != 0), -1);
 	delete monitor;
 }
 
@@ -373,6 +410,8 @@ NodeMonitorService::_GetMonitor(io_context *context, dev_t device, ino_t node,
 		delete monitor;
 		return B_NO_MEMORY;
 	}
+
+	atomic_add(&_FilterCount(monitor, isVolumeListener), 1);
 
 	*_monitor = monitor;
 	return B_OK;
@@ -626,6 +665,12 @@ NodeMonitorService::NotifyEntryCreatedOrRemoved(int32 opcode, dev_t device,
 	if (!name)
 		return B_BAD_VALUE;
 
+	if (!_VolumeMayHaveListeners(device)
+		&& !_MayHaveListeners(device, directory)
+		&& (opcode == B_ENTRY_CREATED || !_MayHaveListeners(device, node))) {
+		return B_OK;
+	}
+
 	RecursiveLocker locker(fRecursiveLock);
 
 	// get the lists of all interested listeners
@@ -674,6 +719,13 @@ NodeMonitorService::NotifyEntryMoved(dev_t device, ino_t fromDirectory,
 	dev_t nodeDevice = device;
 	vfs_resolve_vnode_to_covering_vnode(device, node, &nodeDevice, &node);
 
+	if (!_VolumeMayHaveListeners(device)
+		&& !_MayHaveListeners(nodeDevice, node)
+		&& !_MayHaveListeners(device, fromDirectory)
+		&& !_MayHaveListeners(device, toDirectory)) {
+		return B_OK;
+	}
+
 	RecursiveLocker locker(fRecursiveLock);
 
 	// get the lists of all interested listeners
@@ -719,6 +771,9 @@ inline status_t
 NodeMonitorService::NotifyStatChanged(dev_t device, ino_t directory, ino_t node,
 	uint32 statFields)
 {
+	if (!_MayHaveListeners(device, directory, node))
+		return B_OK;
+
 	RecursiveLocker locker(fRecursiveLock);
 
 	// get the lists of all interested listeners depending on whether its an
@@ -781,6 +836,9 @@ NodeMonitorService::NotifyAttributeChanged(dev_t device, ino_t directory,
 {
 	if (!attribute)
 		return B_BAD_VALUE;
+
+	if (!_MayHaveListeners(device, directory, node))
+		return B_OK;
 
 	RecursiveLocker locker(fRecursiveLock);
 

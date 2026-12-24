@@ -71,7 +71,8 @@ public:
 		if (resizeNeeded == 0)
 			return true;
 
-		return HashTable::_Resize(resizeNeeded);
+		// (that is in bytes)
+		return HashTable::_Resize(resizeNeeded / sizeof(ValueType*));
 	}
 };
 

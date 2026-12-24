@@ -647,6 +647,8 @@ VMCache::Init(const char* name, uint32 cacheType, uint32 allocationFlags)
 	read_around_failed = 0;
 	read_around_next = -1;
 	fCopiedPagesCount = 0;
+	fModifiedRanges = NULL;
+	fMappingsMayBeModified = false;
 	type = cacheType;
 	fPageEventWaiters = NULL;
 
@@ -826,6 +828,9 @@ VMCache::InsertPage(vm_page* page, off_t offset)
 
 	pages.Insert(page);
 
+	if (page->modified || page->State() == PAGE_STATE_MODIFIED)
+		PageModified(page);
+
 	if (page->WiredCount() > 0)
 		IncrementWiredPagesCount();
 }
@@ -896,6 +901,9 @@ VMCache::MovePage(vm_page* page, off_t offset)
 	page_count++;
 	page->SetCacheRef(fCacheRef);
 
+	if (page->modified || page->State() == PAGE_STATE_MODIFIED)
+		PageModified(page);
+
 	if (page->WiredCount() > 0) {
 		IncrementWiredPagesCount();
 		oldCache->DecrementWiredPagesCount();
@@ -923,6 +931,8 @@ VMCache::MoveAllPages(VMCache* fromCache)
 	AssertLocked();
 	fromCache->AssertLocked();
 	ASSERT(page_count == 0);
+	ASSERT(fModifiedRanges == NULL && fromCache->fModifiedRanges == NULL);
+		// (it is anonymous memory that is moved)
 
 	std::swap(fromCache->pages, pages);
 	page_count = fromCache->page_count;
@@ -1012,6 +1022,11 @@ VMCache::InsertAreaLocked(VMArea* area)
 
 	areas.Insert(area, false);
 
+	if ((area->protection & (B_WRITE_AREA | B_KERNEL_WRITE_AREA)) != 0
+		|| area->page_protections != NULL) {
+		MayBeMappedWritable();
+	}
+
 	AcquireStoreRef();
 }
 
@@ -1093,6 +1108,31 @@ VMCache::WriteModified(bool waitForBusyPages)
 	Unlock();
 
 	return status;
+}
+
+
+/*!	To be called before going through all pages that may be modified. When the
+	cache is no longer mapped, what the mappings knew about modified pages has
+	been moved to the pages: from here on fModifiedRanges can keep track of
+	them again, once all pages have been looked at.
+	The cache must be locked.
+*/
+void
+VMCache::CheckMappingsMayBeModified()
+{
+	AssertLocked();
+
+	// (Areas that map our pages, but not writable, may also belong to one of
+	// our consumers. A page keeps the modified flag of a mapping that is not
+	// writable any more.)
+	if (!fMappingsMayBeModified || fModifiedRanges == NULL || !areas.IsEmpty()
+		|| !consumers.IsEmpty()) {
+		return;
+	}
+
+	fModifiedRanges->SetAllModified(
+		(virtual_end + B_PAGE_SIZE - 1) >> PAGE_SHIFT);
+	fMappingsMayBeModified = false;
 }
 
 
@@ -1544,6 +1584,9 @@ VMCache::Dump(bool showPages) const
 	kprintf("  virtual_base: 0x%" B_PRIx64 "\n", virtual_base);
 	kprintf("  virtual_end:  0x%" B_PRIx64 "\n", virtual_end);
 	kprintf("  temporary:    %" B_PRIu32 "\n", uint32(temporary));
+	kprintf("  modified:     %s%s\n", fModifiedRanges == NULL
+			? "not tracked" : fModifiedRanges->IsClean() ? "no" : "maybe",
+		fMappingsMayBeModified ? ", or through a mapping" : "");
 	kprintf("  lock:         %p\n", &fLock);
 #if KDEBUG
 	kprintf("  lock.holder:  %" B_PRId32 "\n", fLock.holder);

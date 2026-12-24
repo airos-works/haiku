@@ -16,6 +16,7 @@
 #include <vm/vm.h>
 #include <vm/vm_types.h>
 #include <vm/VMArea.h>
+#include <vm/VMModifiedRanges.h>
 
 #include "kernel_debug_config.h"
 
@@ -171,6 +172,16 @@ public:
 			status_t			WriteModified(
 									bool waitForBusyPages = true);
 
+	// where modified pages are, see VMModifiedRanges
+	inline	void				PageModified(vm_page* page);
+	inline	void				MayBeMappedWritable();
+	inline	bool				MayHaveModifiedPages() const;
+	inline	VMModifiedRanges*	ModifiedRanges() const
+									{ return fModifiedRanges; }
+	inline	bool				MappingsMayBeModified() const
+									{ return fMappingsMayBeModified; }
+			void				CheckMappingsMayBeModified();
+
 	virtual	int32				MaxPagesPerWrite() const
 									{ return -1; } // no restriction
 	virtual	int32				MaxPagesPerAsyncWrite() const
@@ -262,6 +273,15 @@ private:
 			page_num_t			fWiredPagesCount;
 			uint64				fFaultCount;
 			uint64				fCopiedPagesCount;
+
+protected:
+	// (at the end: add-ons know the fields before)
+			VMModifiedRanges*	fModifiedRanges;
+				// NULL: the cache does not keep track of its modified pages
+private:
+			bool				fMappingsMayBeModified;
+				// pages are, or were, mapped writable: the mappings know
+				// about changes that fModifiedRanges doesn't
 };
 
 
@@ -372,6 +392,41 @@ VMCache::MarkPageUnbusy(vm_page* page)
 
 	page->busy = false;
 	NotifyPageEvents(page, PAGE_EVENT_NOT_BUSY);
+}
+
+
+/*!	To be called when \a page gets changes that are not in the backing store,
+	other than through a mapping. The cache must be locked.
+*/
+void
+VMCache::PageModified(vm_page* page)
+{
+	if (fModifiedRanges != NULL) {
+		AssertLocked();
+		fModifiedRanges->SetModified(page->cache_offset);
+	}
+}
+
+
+/*!	To be called when an area of this cache may map pages writable from now
+	on: a write through a mapping sets its modified flag, and nothing else.
+	The cache must be locked.
+*/
+void
+VMCache::MayBeMappedWritable()
+{
+	fMappingsMayBeModified = true;
+}
+
+
+/*!	Whether the cache may have pages that differ from the backing store. If
+	not, looking for them can be saved. The cache must be locked.
+*/
+bool
+VMCache::MayHaveModifiedPages() const
+{
+	return fModifiedRanges == NULL || fMappingsMayBeModified
+		|| !fModifiedRanges->IsClean();
 }
 
 

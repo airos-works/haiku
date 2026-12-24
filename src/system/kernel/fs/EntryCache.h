@@ -59,7 +59,8 @@ struct EntryCacheGeneration {
 								EntryCacheGeneration();
 								~EntryCacheGeneration();
 
-			status_t			Init(int32 entriesSize);
+			void				SetEntries(EntryCacheEntry** newEntries,
+									int32 newSize);
 };
 
 
@@ -97,7 +98,14 @@ struct EntryCacheHashDefinition {
 };
 
 
-class EntryCache {
+/*!	Caches the entries of a volume's directories.
+
+	The entries are kept in generations: an entry that is used goes to the
+	current one, and when that is full, the oldest one makes room. A generation
+	gets its array only when its turn comes, and the first ones are small, so
+	that a volume with a handful of entries needs a few KiB.
+*/
+class EntryCache : public DoublyLinkedListLinkImpl<EntryCache> {
 public:
 								EntryCache();
 								~EntryCache();
@@ -121,6 +129,14 @@ private:
 private:
 			bool				_AddEntryToCurrentGeneration(
 									EntryCacheEntry* entry, bool move);
+			EntryCacheEntry*	_ClearGeneration(int32 generation,
+									EntryCacheEntry* entriesToFree);
+			void				_FreeEntries(EntryCacheEntry* entries);
+			void				_ResizeTableIfNeeded();
+
+			void				_FreeOldGenerations(int32 level);
+	static	void				_LowResourceHandler(void* data,
+									uint32 resources, int32 level);
 
 private:
 			rw_lock				fLock;
@@ -128,6 +144,7 @@ private:
 			int32				fGenerationCount;
 			EntryCacheGeneration* fGenerations;
 			int32				fCurrentGeneration;
+			bool				fInList;
 };
 
 

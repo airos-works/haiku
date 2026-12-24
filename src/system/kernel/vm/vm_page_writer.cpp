@@ -107,20 +107,24 @@ public:
 	PageWriterRun()
 		:
 		fWrappers(NULL),
-		fTransfers(NULL)
+		fTransfers(NULL),
+		fOwnsArrays(false)
 	{
 	}
 
 	status_t Init(uint32 maxPages, uint32 maxTransfers,
 		uint32 allocationFlags, bool holdsReferences);
+	void InitWithoutMemory(PageWriteWrapper* wrapper,
+		PageWriteTransfer* transfer);
 	~PageWriterRun();
 
 	void PrepareNextRun();
 	bool AddPage(vm_page* page);
 	uint32 PageCount() const { return fWrapperCount; }
+	uint32 TransferCount() const { return fTransferCount; }
 
-	void Start(uint32 flags);
-	uint32 Finish();
+	void Start(uint32 flags, bool synchronous = false);
+	uint32 Finish(status_t* _error = NULL);
 	void ReleaseReferences();
 
 	void PageWritten(PageWriteTransfer* transfer, status_t status,
@@ -136,6 +140,7 @@ private:
 	int32				fPendingTransfers;
 	PageWriteWrapper*	fWrappers;
 	PageWriteTransfer*	fTransfers;
+	bool				fOwnsArrays;
 	ConditionVariable	fAllFinishedCondition;
 	ConditionVariableEntry fWaitEntry;
 };
@@ -147,10 +152,12 @@ public:
 	bool AddPage(vm_page* page);
 
 	status_t Schedule(uint32 flags);
+	status_t Write(uint32 flags);
 
 	void SetStatus(status_t status, size_t transferred);
 
 	status_t Status() const	{ return fStatus; }
+	status_t PageStatus(vm_page* page, bool& _again) const;
 	struct VMCache* Cache() const { return fCache; }
 	uint32 PageCount() const { return fPageCount; }
 
@@ -164,6 +171,7 @@ private:
 	uint32				fPageCount;
 	int32				fMaxPages;
 	status_t			fStatus;
+	size_t				fTransferred;
 	uint32				fVecCount;
 	generic_io_vec		fVecs[32]; // TODO: make dynamic/configurable
 };
@@ -174,7 +182,7 @@ public:
 	PageWriteWrapper();
 	~PageWriteWrapper();
 	void SetTo(vm_page* page);
-	bool Done(status_t result);
+	bool Done(const PageWriteTransfer& transfer, status_t* _error);
 
 private:
 	vm_page*			fPage;
@@ -256,11 +264,13 @@ move_page_to_appropriate_queue(vm_page *page)
 
 /*!	The page's cache must be locked.
 	The page queues must not be locked.
+	\param _error If given, set when the page could not be written, unless there
+		was an error before.
 	\return \c true if the page was written successfully respectively could be
 		handled somehow, \c false otherwise.
 */
 bool
-PageWriteWrapper::Done(status_t result)
+PageWriteWrapper::Done(const PageWriteTransfer& transfer, status_t* _error)
 {
 	if (!fIsActive)
 		panic("completing page write wrapper that is not active");
@@ -271,12 +281,19 @@ PageWriteWrapper::Done(status_t result)
 		// Set unbusy and notify later by hand.
 
 	bool success = true;
+	status_t result = B_OK;
+	bool again = false;
 
 	if (!fPage->busy_io) {
 		// The busy_io flag was cleared. That means the cache tried to remove
 		// the page while we were trying to write it. Let the cache handle the rest.
 		fCache->FreeRemovedPage(fPage);
-	} else if (result == B_OK) {
+	} else if ((result = transfer.PageStatus(fPage, again)) == B_OK) {
+		if (again) {
+			fPage->modified = true;
+			fCache->PageModified(fPage);
+		}
+
 		// put it into the active/inactive queue
 		move_page_to_appropriate_queue(fPage);
 		fPage->busy_io = false;
@@ -304,6 +321,8 @@ PageWriteWrapper::Done(status_t result)
 		DEBUG_PAGE_ACCESS_END(fPage);
 
 		fCache->NotifyPageEvents(fPage, PAGE_EVENT_NOT_BUSY);
+		if (_error != NULL && *_error == B_OK)
+			*_error = result;
 		success = false;
 	}
 
@@ -324,6 +343,7 @@ PageWriteTransfer::SetTo(PageWriterRun* run, vm_page* page, int32 maxPages)
 	fPageCount = 1;
 	fMaxPages = maxPages;
 	fStatus = B_OK;
+	fTransferred = 0;
 
 	fVecs[0].base = (phys_addr_t)page->PhysicalPageNumber() << PAGE_SHIFT;
 	fVecs[0].length = B_PAGE_SIZE;
@@ -393,13 +413,20 @@ PageWriteTransfer::AddPage(vm_page* page)
 status_t
 PageWriteTransfer::Schedule(uint32 flags)
 {
+	return fCache->WriteAsync((off_t)fOffset << PAGE_SHIFT, fVecs, fVecCount,
+		(phys_size_t)fPageCount << PAGE_SHIFT, flags | B_PHYSICAL_IO_REQUEST,
+		this);
+}
+
+
+/*!	Writes the pages like Schedule(), but returns only when that is done, and
+	does not tell the run.
+*/
+status_t
+PageWriteTransfer::Write(uint32 flags)
+{
 	off_t writeOffset = (off_t)fOffset << PAGE_SHIFT;
 	generic_size_t writeLength = (phys_size_t)fPageCount << PAGE_SHIFT;
-
-	if (fRun != NULL) {
-		return fCache->WriteAsync(writeOffset, fVecs, fVecCount, writeLength,
-			flags | B_PHYSICAL_IO_REQUEST, this);
-	}
 
 	status_t status = fCache->Write(writeOffset, fVecs, fVecCount,
 		flags | B_PHYSICAL_IO_REQUEST, &writeLength);
@@ -412,19 +439,39 @@ PageWriteTransfer::Schedule(uint32 flags)
 void
 PageWriteTransfer::SetStatus(status_t status, size_t transferred)
 {
-	// only succeed if all pages up to the last one have been written fully
-	// and the last page has at least been written partially -- or all up to
-	// the end of the cache: a truncate while the pages were written makes
-	// the file system stop at the new end, and the pages after it are no
-	// longer in the cache (Resize() takes them away from the writer). (Read
-	// without the cache lock: a stale, larger end only fails as before.)
-	if (status == B_OK && transferred <= (fPageCount - 1) * B_PAGE_SIZE
-		&& ((off_t)fOffset << PAGE_SHIFT) + (off_t)transferred
-			< fCache->virtual_end) {
-		status = B_ERROR;
-	}
-
+	fTransferred = status == B_OK ? transferred : 0;
 	fStatus = status;
+}
+
+
+/*!	Whether one of the pages has been written. The page must still be in the
+	cache, and the cache be locked.
+
+	The file system stops at the end of the file. When a truncate moved that
+	while the pages were written, those after it are no longer in the cache,
+	and those before it are written, whatever size the file has by now.
+	\param _again Set if the page has to be written once more: the file ended in
+		it, and has grown since. That is not an error, what is there now came
+		after the write had begun.
+*/
+status_t
+PageWriteTransfer::PageStatus(vm_page* page, bool& _again) const
+{
+	_again = false;
+	if (fStatus != B_OK)
+		return fStatus;
+
+	const off_t pageStart = (off_t)page->cache_offset << PAGE_SHIFT;
+	const off_t end = min_c(pageStart + (off_t)B_PAGE_SIZE,
+		fCache->virtual_end);
+	const off_t writtenEnd = (fOffset << PAGE_SHIFT) + (off_t)fTransferred;
+	if (writtenEnd >= end)
+		return B_OK;
+	if (writtenEnd <= pageStart)
+		return B_ERROR;
+
+	_again = true;
+	return B_OK;
 }
 
 
@@ -451,6 +498,7 @@ PageWriterRun::Init(uint32 maxPages, uint32 maxTransfers,
 	fWrappers = new(malloc_flags(allocationFlags)) PageWriteWrapper[maxPages];
 	fTransfers
 		= new(malloc_flags(allocationFlags)) PageWriteTransfer[maxTransfers];
+	fOwnsArrays = true;
 	if (fWrappers == NULL || fTransfers == NULL)
 		return B_NO_MEMORY;
 
@@ -458,10 +506,27 @@ PageWriterRun::Init(uint32 maxPages, uint32 maxTransfers,
 }
 
 
+/*!	Prepares a run for a single page that needs no memory but what it is given.
+*/
+void
+PageWriterRun::InitWithoutMemory(PageWriteWrapper* wrapper,
+	PageWriteTransfer* transfer)
+{
+	fMaxPages = 1;
+	fMaxTransfers = 1;
+	fHoldsReferences = false;
+	fWrappers = wrapper;
+	fTransfers = transfer;
+	PrepareNextRun();
+}
+
+
 PageWriterRun::~PageWriterRun()
 {
-	delete[] fWrappers;
-	delete[] fTransfers;
+	if (fOwnsArrays) {
+		delete[] fWrappers;
+		delete[] fTransfers;
+	}
 }
 
 
@@ -498,16 +563,22 @@ PageWriterRun::AddPage(vm_page* page)
 
 /*!	Schedules the writes of all pages previously added; Finish() waits for
 	them. The same thread has to call both.
+	\param synchronous Do the writes one after the other right here, which
+		takes less memory.
 */
 void
-PageWriterRun::Start(uint32 flags)
+PageWriterRun::Start(uint32 flags, bool synchronous)
 {
-	atomic_set(&fPendingTransfers, fTransferCount);
+	atomic_set(&fPendingTransfers, synchronous ? 0 : fTransferCount);
 
 	fAllFinishedCondition.Init(this, "page writer wait for I/O");
 	fAllFinishedCondition.Add(&fWaitEntry);
 
-	if (fTransferCount == 0) {
+	if (synchronous) {
+		for (uint32 i = 0; i < fTransferCount; i++)
+			fTransfers[i].Write(flags);
+	}
+	if (synchronous || fTransferCount == 0) {
 		fAllFinishedCondition.NotifyAll();
 		return;
 	}
@@ -521,10 +592,12 @@ PageWriterRun::Start(uint32 flags)
 /*!	Waits for the writes Start() scheduled, and marks the pages depending on
 	the outcome. A run that holds references has to release them afterwards
 	(ReleaseReferences()).
+	\param _error If given, set to the first error that kept a page from being
+		written, and left alone when there was none.
 	\return The number of pages that could not be written or otherwise handled.
 */
 uint32
-PageWriterRun::Finish()
+PageWriterRun::Finish(status_t* _error)
 {
 	// wait until all pages have been written
 	fWaitEntry.Wait();
@@ -539,10 +612,18 @@ PageWriterRun::Finish()
 	uint32 wrapperIndex = 0;
 	for (uint32 i = 0; i < fTransferCount; i++) {
 		PageWriteTransfer& transfer = fTransfers[i];
+		if (_error != NULL && transfer.Status() == B_NO_MEMORY) {
+			// whoever wants to know depends on it: without a request that has
+			// to be allocated it may work
+			transfer.Write(0);
+		}
+
 		transfer.Cache()->Lock();
 
+		// (a page a truncate removed meanwhile does not count as failed: its
+		// data is meant to be gone)
 		for (uint32 j = 0; j < transfer.PageCount(); j++) {
-			if (!fWrappers[wrapperIndex++].Done(transfer.Status()))
+			if (!fWrappers[wrapperIndex++].Done(transfer, _error))
 				failedPages++;
 		}
 
@@ -923,8 +1004,8 @@ ModifiedPageQueue::_WriterThreadEntry(void* _this)
 
 
 static const bigtime_t kBusyPageWaitLimit = 10 * 1000 * 1000;
-	// how long a write-back that waits for busy pages waits for them in all,
-	// before it leaves the rest behind (see below)
+	// how long a write-back waits for one busy page, before it leaves that and
+	// all others it finds busy behind (see below)
 
 
 /*!	Whether a page someone has busy may hold changes that are not on disk.
@@ -939,189 +1020,129 @@ busy_page_may_be_modified(vm_page* page)
 }
 
 
-/*!	vm_page_write_modified_page_range() one transfer at a time, waited for:
-	what it does when it cannot get the memory for more.
-	\return The first error a transfer returned, \c B_OK when all pages could
-		be written.
+/*!	The runs vm_page_write_modified_page_range() writes pages with. Most calls
+	have few pages to write: they get a small run. Only when that is full, two
+	large ones take its place, one being written while the other is filled.
 */
-static status_t
-write_modified_page_range_synchronously(struct VMCache* cache,
-	uint32 firstPage, uint32 endPage, bool waitForBusyPages, bool markedOnly)
-{
-	static const int32 kMaxPages = 256;
-	int32 maxPages = cache->MaxPagesPerWrite();
-	if (maxPages < 0 || maxPages > kMaxPages)
-		maxPages = kMaxPages;
+class RangeWriterRuns {
+public:
+	RangeWriterRuns()
+		:
+		fRunCount(0),
+		fNextRun(0),
+		fCurrent(NULL),
+		fPending(NULL),
+		fError(B_OK),
+		fLowMemory(false)
+	{
+	}
 
-	const uint32 allocationFlags = HEAP_DONT_WAIT_FOR_MEMORY
+	/*!	Adds a page that shall be written. The page's cache must be locked.
+		\return \c false when there is no room for the page until Write() is
+			called.
+	*/
+	bool AddPage(vm_page* page)
+	{
+		if (fCurrent == NULL)
+			_Init();
+		return fCurrent->AddPage(page);
+	}
+
+	/*!	Writes the pages added since the last call. When this returns, they
+		may still be being written. No cache may be locked.
+		\param last There are no more pages.
+	*/
+	void Write(bool last)
+	{
+		if (fCurrent == NULL || fCurrent->PageCount() == 0)
+			return;
+
+		// A single transfer that nothing else goes on next to is as fast when
+		// it is done right here, and needs no other thread to tell us.
+		fCurrent->Start(0, fLowMemory
+			|| (last && fPending == NULL && fCurrent->TransferCount() == 1));
+
+		_Finish(fPending);
+		fPending = fCurrent;
+
+		if (last)
+			return;
+
+		if (fRunCount == 1 && !fLowMemory) {
+			// this is about more than a few pages
+			if (fRuns[1].Init(kLargeRunPages, kLargeRunTransfers,
+					kAllocationFlags, false) == B_OK
+				&& fRuns[2].Init(kLargeRunPages, kLargeRunTransfers,
+					kAllocationFlags, false) == B_OK) {
+				fRunCount = 3;
+			} else
+				fLowMemory = true;
+		}
+
+		if (fRunCount == 3) {
+			fCurrent = &fRuns[1 + fNextRun];
+			fNextRun ^= 1;
+		} else
+			_Finish(fPending);
+
+		fCurrent->PrepareNextRun();
+	}
+
+	/*!	Waits for all writes. No cache may be locked.
+		\return The first error since the start.
+	*/
+	status_t Finish()
+	{
+		_Finish(fPending);
+		return fError;
+	}
+
+private:
+	void _Init()
+	{
+		// When memory is low, do not start more requests than we have to: this
+		// may be called to free some.
+		fLowMemory = low_resource_state(B_KERNEL_RESOURCE_PAGES
+			| B_KERNEL_RESOURCE_MEMORY) >= B_LOW_RESOURCE_WARNING;
+
+		if (fRuns[0].Init(kSmallRunPages, kSmallRunTransfers, kAllocationFlags,
+				false) == B_OK) {
+			fRunCount = 1;
+			fCurrent = &fRuns[0];
+		} else {
+			// don't fail, just write page by page
+			fReserveRun.InitWithoutMemory(&fReserveWrapper, &fReserveTransfer);
+			fCurrent = &fReserveRun;
+			fLowMemory = true;
+		}
+	}
+
+	void _Finish(PageWriterRun*& run)
+	{
+		if (run != NULL)
+			run->Finish(&fError);
+		run = NULL;
+	}
+
+private:
+	static const uint32 kSmallRunPages = 32;
+	static const uint32 kSmallRunTransfers = 4;
+	static const uint32 kLargeRunPages = 256;
+	static const uint32 kLargeRunTransfers = 24;
+	static const uint32 kAllocationFlags = HEAP_DONT_WAIT_FOR_MEMORY
 		| HEAP_DONT_LOCK_KERNEL_SPACE;
 
-	PageWriteWrapper stackWrappersPool[2];
-	PageWriteWrapper* stackWrappers[1];
-	PageWriteWrapper* wrapperPool
-		= new(malloc_flags(allocationFlags)) PageWriteWrapper[maxPages + 1];
-	PageWriteWrapper** wrappers
-		= new(malloc_flags(allocationFlags)) PageWriteWrapper*[maxPages];
-	if (wrapperPool == NULL || wrappers == NULL) {
-		// don't fail, just limit our capabilities
-		delete[] wrapperPool;
-		delete[] wrappers;
-		wrapperPool = stackWrappersPool;
-		wrappers = stackWrappers;
-		maxPages = 1;
-	}
-
-	int32 nextWrapper = 0;
-	int32 usedWrappers = 0;
-
-	PageWriteTransfer transfer;
-	bool transferEmpty = true;
-	status_t result = B_OK;
-
-	// waiting for busy pages: when we stop, and how long we sleep next
-	bigtime_t waitDeadline = -1;
-	bigtime_t waitStep = 0;
-	uint32 lastWaitOffset = 0;
-
-	VMCachePagesTree::Iterator it
-		= cache->pages.GetIterator(firstPage, true, true);
-	page_num_t resumeOffset = firstPage;
-
-	while (true) {
-		vm_page* page = it.Next();
-		if (page != NULL)
-			resumeOffset = page->cache_offset + 1;
-		if (page == NULL || page->cache_offset >= endPage) {
-			if (transferEmpty)
-				break;
-
-			page = NULL;
-		}
-
-		// A busy page is written by someone else right now (the page
-		// writer), or a read() or write() copies it: its changes may not be
-		// on disk when they are done. Who asks for the pages to be on disk
-		// (fsync(), sync()) has to wait for it (airos-works/haiku#223).
-		// Not for ever: this can be called with file system locks held that
-		// the page's owner may need to get to the end.
-		bool waitForPage = false;
-		uint32 waitOffset = 0;
-		if (page != NULL) {
-			if (page->busy) {
-				if (waitForBusyPages && busy_page_may_be_modified(page)) {
-					bigtime_t now = system_time();
-					if (waitDeadline < 0)
-						waitDeadline = now + kBusyPageWaitLimit;
-					if (now < waitDeadline) {
-						waitForPage = true;
-						waitOffset = page->cache_offset;
-					} else if (waitStep >= 0) {
-						dprintf("vm_page_write_modified_page_range(): cache "
-							"%p: busy pages for %" B_PRId64 " s, left "
-							"behind\n", cache, kBusyPageWaitLimit / 1000000);
-						waitStep = -1;
-					}
-				}
-				page = NULL;
-			} else if (page->State() != PAGE_STATE_MODIFIED
-				&& (markedOnly ? !page->modified
-					: !vm_test_map_modification(page))) {
-				page = NULL;
-			}
-		}
-
-		PageWriteWrapper* wrapper = NULL;
-		if (page != NULL) {
-			wrapper = &wrapperPool[nextWrapper++];
-			if (nextWrapper > maxPages)
-				nextWrapper = 0;
-
-			DEBUG_PAGE_ACCESS_START(page);
-
-			wrapper->SetTo(page);
-
-			if (transferEmpty || transfer.AddPage(page)) {
-				if (transferEmpty) {
-					transfer.SetTo(NULL, page, maxPages);
-					transferEmpty = false;
-				}
-
-				DEBUG_PAGE_ACCESS_END(page);
-
-				wrappers[usedWrappers++] = wrapper;
-				continue;
-			}
-
-			DEBUG_PAGE_ACCESS_END(page);
-		}
-
-		if (!transferEmpty) {
-			cache->Unlock();
-			status_t status = transfer.Schedule(0);
-			cache->Lock();
-
-			// The iterator holds the page after the last one it returned,
-			// and nothing kept that page in this cache while it was
-			// unlocked: the page daemon may have freed it and another cache
-			// taken it. Following it wrote that cache's pages: an anonymous
-			// cache's write goes to swap, a panic in swap_slot_alloc() when
-			// there is no swap file. Look the next page up again.
-			it = cache->pages.GetIterator(resumeOffset, true, true);
-
-			// A page a truncate removed while it was written is not an error
-			// (Done() says so): writing it can fail for being beyond the end
-			// of the file now, and its data is meant to be gone.
-			bool failed = false;
-			for (int32 i = 0; i < usedWrappers; i++) {
-				if (!wrappers[i]->Done(status))
-					failed = true;
-			}
-
-			if (failed && result == B_OK)
-				result = status;
-
-			usedWrappers = 0;
-
-			if (page != NULL && page->Cache() != cache) {
-				// The page that did not fit is busy for the next transfer,
-				// but a truncate removed it while the cache was unlocked:
-				// let the wrapper free it, and start no transfer with a page
-				// that has no cache.
-				wrapper->Done(B_OK);
-				page = NULL;
-			}
-
-			if (page != NULL) {
-				transfer.SetTo(NULL, page, maxPages);
-				wrappers[usedWrappers++] = wrapper;
-			} else
-				transferEmpty = true;
-		}
-
-		if (waitForPage) {
-			// (polled: a page event wait cannot time out)
-			if (waitOffset != lastWaitOffset || waitStep <= 0)
-				waitStep = 50;
-			else
-				waitStep = min_c(waitStep * 2, 20000);
-			lastWaitOffset = waitOffset;
-
-			cache->Unlock();
-			snooze(waitStep);
-			cache->Lock();
-
-			// the page may be gone, clean or modified again: look again
-			it = cache->pages.GetIterator(waitOffset, true, true);
-		}
-	}
-
-	if (wrapperPool != stackWrappersPool) {
-		delete[] wrapperPool;
-		delete[] wrappers;
-	}
-
-	return result;
-}
+	PageWriterRun		fRuns[3];
+	PageWriterRun		fReserveRun;
+	PageWriteWrapper	fReserveWrapper;
+	PageWriteTransfer	fReserveTransfer;
+	uint32				fRunCount;
+	uint32				fNextRun;
+	PageWriterRun*		fCurrent;
+	PageWriterRun*		fPending;
+	status_t			fError;
+	bool				fLowMemory;
+};
 
 
 /*!	Writes a range of modified pages of a cache to disk.
@@ -1143,89 +1164,149 @@ status_t
 vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 	uint32 endPage, bool waitForBusyPages, bool markedOnly)
 {
-	// Off for now: on a 16-core Xeon with an NVMe disk the asynchronous runs
-	// below still panicked under concurrent fsync() and sync() (a transfer of
-	// a run being finished without its cache, after the notification race in
-	// PageWriterRun was fixed): some completion still reaches a run that is
-	// already finished or reused. Until that is found, fsync() and sync()
-	// write one transfer at a time as before efe75687b7.
-	// (They also neither wait for busy pages nor report errors.)
-	static const bool kAsynchronousRuns = false;
-	if (!kAsynchronousRuns || waitForBusyPages) {
-		return write_modified_page_range_synchronously(cache, firstPage,
-			endPage, waitForBusyPages, markedOnly);
+	if (!markedOnly)
+		cache->CheckMappingsMayBeModified();
+	if (cache->page_count == 0 || !cache->MayHaveModifiedPages())
+		return B_OK;
+
+	// Look only where modified pages can be, if the cache knows. (Not as long
+	// as it is mapped writable: the mappings have to be asked for each page.)
+	VMModifiedRanges* ranges = cache->MappingsMayBeModified()
+		? NULL : cache->ModifiedRanges();
+	const uint32 writerGroup = ranges != NULL ? ranges->StartWriting() : 0;
+
+	VMModifiedRanges::page_number position = firstPage;
+	VMModifiedRanges::page_number end = endPage;
+	if (end >= (page_num_t)((cache->virtual_end + B_PAGE_SIZE - 1)
+			>> PAGE_SHIFT)) {
+		// there are no pages after it: up to the end of the last range
+		end = UINT64_MAX;
 	}
 
-	// Asynchronous writes, in runs: one is written while the next is
-	// collected and scheduled. (The caller's reference to the cache keeps
-	// its store, which may be on its way out: no references of our own.)
-	static const uint32 kMaxPages = 256;
-	static const uint32 kMaxTransfers = 32;
-	const uint32 allocationFlags = HEAP_DONT_WAIT_FOR_MEMORY
-		| HEAP_DONT_LOCK_KERNEL_SPACE;
+	// (The caller's reference to the cache keeps its store, which may be on
+	// its way out: no references of our own.)
+	RangeWriterRuns runs;
 
-	PageWriterRun* runs = new(malloc_flags(allocationFlags)) PageWriterRun[2];
-	if (runs == NULL
-		|| runs[0].Init(kMaxPages, kMaxTransfers, allocationFlags, false)
-			!= B_OK
-		|| runs[1].Init(kMaxPages, kMaxTransfers, allocationFlags, false)
-			!= B_OK) {
-		delete[] runs;
-		return write_modified_page_range_synchronously(cache, firstPage,
-			endPage, false, markedOnly);
-	}
+	// waiting for busy pages: when we stop, and how long we sleep next
+	bigtime_t waitDeadline = 0;
+	bigtime_t waitStep = 0;
+	bool waitedTooLong = false;
+	VMModifiedRanges::page_number lastWaitOffset = UINT64_MAX;
 
-	PageWriterRun* pendingRun = NULL;
-	uint32 nextRun = 0;
-	uint32 position = firstPage;
-	bool atEnd = false;
-	while (!atEnd) {
-		PageWriterRun& run = runs[nextRun];
-		run.PrepareNextRun();
+	while (position < end) {
+		// collect pages until the run is full, or one has to be waited for
+		bool runFull = false;
+		bool waitForPage = false;
 
-		atEnd = true;
-		VMCachePagesTree::Iterator it
-			= cache->pages.GetIterator(position, true, true);
-		while (vm_page* page = it.Next()) {
-			if (page->cache_offset >= endPage)
-				break;
-
-			if (!page->busy && (page->State() == PAGE_STATE_MODIFIED
-					|| (markedOnly ? page->modified
-						: vm_test_map_modification(page)))) {
-				DEBUG_PAGE_ACCESS_START(page);
-				const bool added = run.AddPage(page);
-				DEBUG_PAGE_ACCESS_END(page);
-				if (!added) {
-					// the run is full: the next one starts with this page
-					atEnd = false;
+		while (position < end && !runFull && !waitForPage) {
+			VMModifiedRanges::page_number rangeEnd = end;
+			if (ranges != NULL) {
+				if (!ranges->FindRange(position, rangeEnd)) {
+					position = end;
 					break;
 				}
+				if (rangeEnd > end)
+					rangeEnd = end;
+				if (position >= rangeEnd) {
+					position = end;
+					break;
+				}
+
+				// From now on they count as modified again only when one of
+				// their pages is changed (again), or left behind below.
+				ranges->SetBeingWritten(position, rangeEnd, writerGroup);
 			}
-			position = page->cache_offset + 1;
+
+			VMCachePagesTree::Iterator it
+				= cache->pages.GetIterator(position, true, true);
+			while (vm_page* page = it.Next()) {
+				if (page->cache_offset >= rangeEnd)
+					break;
+
+				if (page->busy) {
+					// Its changes may not be on disk when whoever has it busy
+					// is done with it: the page writer or another fsync()
+					// writes it right now, or a read() or write() copies it.
+					// Who asks for the pages to be on disk (fsync(), sync())
+					// has to wait for it (airos-works/haiku#223). Not for
+					// ever: this can be called with file system locks held
+					// that the page's owner may need to get to the end.
+					if (busy_page_may_be_modified(page)) {
+						if (waitForBusyPages && !waitedTooLong) {
+							position = page->cache_offset;
+							waitForPage = true;
+							break;
+						}
+						cache->PageModified(page);
+					}
+				} else if (page->State() == PAGE_STATE_MODIFIED
+					|| (markedOnly || !cache->MappingsMayBeModified()
+						? page->modified : vm_test_map_modification(page))) {
+					DEBUG_PAGE_ACCESS_START(page);
+					if (page->State() != PAGE_STATE_MODIFIED
+						&& !page->IsMapped()) {
+						// (nothing else tells others that wait for modified
+						// pages what this one is busy for)
+						vm_page_set_state(page, PAGE_STATE_MODIFIED);
+					}
+					const bool added = runs.AddPage(page);
+					DEBUG_PAGE_ACCESS_END(page);
+					if (!added) {
+						// the next run starts with this page
+						position = page->cache_offset;
+						runFull = true;
+						break;
+					}
+				}
+			}
+
+			if (!runFull && !waitForPage)
+				position = rangeEnd;
 		}
 
-		if (run.PageCount() == 0)
-			break;
-
+		// Nothing keeps a page in the cache while that is unlocked, other
+		// than being busy: don't use the iterator afterwards.
 		cache->Unlock();
-		run.Start(0);
-		if (pendingRun != NULL)
-			pendingRun->Finish();
-		cache->Lock();
+		runs.Write(position >= end);
 
-		pendingRun = &run;
-		nextRun ^= 1;
+		if (waitForPage) {
+			// Someone who waits for one of our pages in turn must not have to
+			// wait for us.
+			runs.Finish();
+
+			// (The limit is for a page that does not get free. That others
+			// keep writing pages of a large file, so that we have to wait for
+			// one after the other, is no reason to leave any behind.)
+			const bigtime_t now = system_time();
+			if (position != lastWaitOffset)
+				waitDeadline = now + kBusyPageWaitLimit;
+			if (now >= waitDeadline) {
+				dprintf("vm_page_write_modified_page_range(): cache %p: busy "
+					"pages for %" B_PRId64 " s, left behind\n", cache,
+					kBusyPageWaitLimit / 1000000);
+				waitedTooLong = true;
+			} else {
+				// (polled: a page event wait cannot time out)
+				if (position != lastWaitOffset)
+					waitStep = 50;
+				else
+					waitStep = min_c(waitStep * 2, 20000);
+				lastWaitOffset = position;
+				snooze(waitStep);
+			}
+		}
+		cache->Lock();
 	}
 
-	if (pendingRun != NULL) {
-		cache->Unlock();
-		pendingRun->Finish();
-		cache->Lock();
-	}
+	cache->Unlock();
+	const status_t status = runs.Finish();
+	cache->Lock();
 
-	delete[] runs;
-	return B_OK;
+	// (the pages are clean now, or have been set modified again)
+	if (ranges != NULL)
+		ranges->WritingDone(writerGroup);
+
+	return status;
 }
 
 
@@ -1236,8 +1317,8 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 status_t
 vm_page_write_modified_pages(VMCache *cache, bool waitForBusyPages)
 {
-	return vm_page_write_modified_page_range(cache, 0,
-		(cache->virtual_end + B_PAGE_SIZE - 1) >> PAGE_SHIFT, waitForBusyPages);
+	return vm_page_write_modified_page_range(cache, 0, UINT32_MAX,
+		waitForBusyPages);
 }
 
 

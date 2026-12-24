@@ -42,6 +42,7 @@ VMVnodeCache::Init(struct vnode* vnode, ModifiedPageQueue* modifiedQueue,
 	fFileCacheRef = NULL;
 	fModifiedPageQueue.SetTo(modifiedQueue, false);
 	fVnodeDeleted = false;
+	fModifiedRanges = &fRanges;
 
 	vfs_vnode_to_node_ref(fVnode, &fDevice, &fInode);
 
