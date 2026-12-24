@@ -102,6 +102,7 @@ private:
 			status_t	_SendQueued(bool force = false);
 			status_t	_RetransmitSynchronizeAcknowledge();
 
+			void		_RetrySendLater();
 			status_t	_Disconnect(bool closing);
 			ssize_t		_AvailableData() const;
 			void		_NotifyReader();

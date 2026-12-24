@@ -1651,8 +1651,9 @@ TCPEndpoint::_IsWaitingForPeer() const
 	if (fSendUnacknowledged < fSendMax)
 		return true;
 
-	return fSendWindow > 0
-		&& (fSendQueue.Used() > 0 || state_needs_finish(fState));
+	// (a FIN doesn't need the window)
+	return fSendQueue.Used() > 0
+		? fSendWindow > 0 : state_needs_finish(fState);
 }
 
 
@@ -1789,14 +1790,25 @@ TCPEndpoint::_SendKeepAlive()
 }
 
 
+/*!	What could not be sent, for a reason that has nothing to do with the peer,
+	is tried again when the retransmit timer runs out.
+*/
+void
+TCPEndpoint::_RetrySendLater()
+{
+	if (!gStackModule->is_timer_active(&fRetransmitTimer)) {
+		gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
+		T(TimerSet(this, "retransmit", fRetransmitTimeout));
+	}
+}
+
+
 /*!	Sends the FIN flag to the peer when the connection is still open.
 	Moves the endpoint to the next state depending on where it was.
 */
 status_t
 TCPEndpoint::_Disconnect(bool closing)
 {
-	tcp_state previousState = fState;
-
 	if (fState == SYNCHRONIZE_RECEIVED || fState == ESTABLISHED) {
 		// We "should send a RST if there is any unread received data,
 		// or if any new data is received" (RFC 2525 § 2.17). This
@@ -1811,12 +1823,12 @@ TCPEndpoint::_Disconnect(bool closing)
 
 	T(State(this));
 
-	status_t status = _SendQueued();
-	if (status != B_OK) {
-		fState = previousState;
-		T(State(this));
-		return status;
-	}
+	// If the FIN cannot leave now (the device's queue is full), the
+	// retransmit timer sends it later, like data. Going back to the previous
+	// state lost it: nothing tried again, shutdown() succeeded, and the peer
+	// waited for the end of the stream for ever.
+	if (_SendQueued() != B_OK && (fFlags & FLAG_USER_CLOSED) == 0)
+		_RetrySendLater();
 
 	if ((fFlags & FLAG_USER_CLOSED) != 0)
 		fState = CLOSED;
@@ -4128,14 +4140,17 @@ TCPEndpoint::_SendQueued(bool force)
 			break;
 
 		net_buffer *buffer = gBufferModule->create(256);
-		if (buffer == NULL)
+		if (buffer == NULL) {
+			_RetrySendLater();
 			return B_NO_MEMORY;
+		}
 
 		status_t status = B_OK;
 		if (segmentLength > 0)
 			status = fSendQueue.Get(buffer, fSendNext, segmentLength);
 		if (status < B_OK) {
 			gBufferModule->free(buffer);
+			_RetrySendLater();
 			return status;
 		}
 
@@ -4153,10 +4168,7 @@ TCPEndpoint::_SendQueued(bool force)
 			// Let the retransmit timer try again later, so that queued data
 			// still leaves once the path is back, and the connection still
 			// times out if it never is.
-			if (!gStackModule->is_timer_active(&fRetransmitTimer)) {
-				gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
-				T(TimerSet(this, "retransmit", fRetransmitTimeout));
-			}
+			_RetrySendLater();
 			return status;
 		}
 
@@ -4413,8 +4425,11 @@ TCPEndpoint::_Acknowledged(tcp_segment_header& segment)
 		}
 	}
 
-	// if there is data left to be sent, send it now
-	if (fSendQueue.Used() > 0)
+	// if there is data left to be sent, or a FIN that could not leave when it
+	// was due, send it now
+	if (fSendQueue.Used() > 0
+		|| (state_needs_finish(fState)
+			&& fSendMax <= fSendQueue.LastSequence()))
 		_SendQueued();
 }
 
