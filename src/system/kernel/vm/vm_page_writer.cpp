@@ -734,6 +734,9 @@ ModifiedPageQueue::_PageWriter()
 		pendingRun = NULL;
 		uint32 failedPages = run->Finish();
 
+		if (failedPages < pendingPages)
+			vm_page_notify_pages_written();
+
 		if (failedPages == pendingPages)
 			pagesSinceLastSuccessfulWrite += pendingPagesSeen;
 		else

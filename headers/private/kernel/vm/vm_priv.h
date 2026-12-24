@@ -53,6 +53,7 @@ void vm_kernel_args_init_post_area(kernel_args* args);
 status_t vm_daemon_init(void);
 
 bool vm_page_should_do_active_paging();
+void vm_page_notify_pages_written();
 
 const char *page_state_to_string(int state);
 	// for debugging purposes only

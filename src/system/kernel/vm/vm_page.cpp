@@ -87,7 +87,15 @@ static uint32 sInactivePagesTarget;
 
 // Wait interval between page daemon runs.
 static const bigtime_t kIdleScanWaitInterval = 1000000LL;	// 1 sec
-static const bigtime_t kBusyScanWaitInterval = 500000LL;	// 0.5 sec
+
+// While memory is short, the page daemon scans again at once as long as that
+// gets it pages. Otherwise it waits: for pages being written, but not longer
+// than the first interval (the page writer wakes it), or for the pages in use
+// to be used, or not, before it looks at them again.
+static const bigtime_t kBusyScanWriteWait = 100000LL;		// 0.1 sec
+static const bigtime_t kBusyScanMinInterval = 10000LL;		// 10 ms
+// What it backs off to when a scan finds nothing at all it can do.
+static const bigtime_t kBusyScanMaxInterval = 250000LL;		// 0.25 sec
 
 // Number of idle runs after which we want to have processed the full active
 // queue, while memory is short (a fraction of free + cached pages below
@@ -184,6 +192,8 @@ static uint64 sIgnoredPages;
 static int32 sUnreservedFreePages;
 static int32 sUnsatisfiedPageReservations;
 static int32 sModifiedTemporaryPages;
+static bool sPageDaemonPaging = false;
+	// the page daemon is in a run of full scans
 
 // Queue markers are descriptors after the pages in the page array, so that
 // the queues can link them (VMPageLink). The first is the page daemon's, for
@@ -1521,12 +1531,59 @@ do_active_paging(const page_stats& pageStats)
 }
 
 
+/*!	Once it is paging, the page daemon goes on until there is half as much
+	again as what makes it start: a batch of pages, instead of a few each
+	time the threads allocating memory have used those up.
+*/
+static int32
+active_paging_deficit(const page_stats& pageStats)
+{
+	return pageStats.unsatisfiedReservations
+		+ (int32)(sFreeOrCachedPagesTarget + sFreeOrCachedPagesTarget / 2)
+		- (pageStats.totalFreePages + pageStats.cachedPages);
+}
+
+
 bool
 vm_page_should_do_active_paging()
 {
+	if (sPageDaemonPaging)
+		return true;
+
 	page_stats pageStats;
 	get_page_stats(pageStats);
 	return do_active_paging(pageStats);
+}
+
+
+/*!	Called by the page writers after they have written pages, which are
+	cached ones now: only the page daemon hands them on to the threads
+	waiting for memory.
+*/
+void
+vm_page_notify_pages_written()
+{
+	if (sPageDaemonPaging)
+		sPageDaemonCondition.WakeUp();
+}
+
+
+/*!	Called after pages have been reserved: starts the page daemon when free
+	and cached pages get few, before the threads that need memory have to
+	wait for it.
+*/
+static inline void
+wake_page_daemon_if_low()
+{
+	if (atomic_get(&sUnreservedFreePages) >= (int32)sFreePagesTarget
+		|| sPageDaemonPaging) {
+		return;
+	}
+
+	page_stats pageStats;
+	get_page_stats(pageStats);
+	if (do_active_paging(pageStats))
+		sPageDaemonCondition.WakeUp();
 }
 
 
@@ -2397,12 +2454,20 @@ idle_scan_active_pages(page_stats& pageStats)
 }
 
 
+//! What a full scan did.
+struct full_scan_result {
+	uint32	reclaimed;		// pages cached or freed
+	uint32	flushed;		// pages given to a page writer
+	uint32	deactivated;	// pages moved from the active to the inactive queue
+	uint32	aged;			// pages not used since they were last looked at
+};
+
+
 static void
-full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel)
+full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel,
+	full_scan_result& _result)
 {
-	int32 pagesToFree = pageStats.unsatisfiedReservations
-		+ sFreeOrCachedPagesTarget
-		- (pageStats.totalFreePages + pageStats.cachedPages);
+	int32 pagesToFree = active_paging_deficit(pageStats);
 	if (pagesToFree <= 0)
 		return;
 
@@ -2414,8 +2479,16 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel)
 
 	// Determine how many pages at maximum to send to the modified queue. Since
 	// it is relatively expensive to page out pages, we do that on a grander
-	// scale only when things get desperate.
-	uint32 maxToFlush = despairLevel <= 1 ? 32 : 10000;
+	// scale only when things get desperate. Pages waiting to be paged out
+	// already count: scans follow each other quickly, and must not send
+	// everything there is to a slow disk.
+	uint32 maxToFlush = 32;
+	if (despairLevel > 1) {
+		const int32 maxPending = std::min(std::max(pagesToFree, (int32)256) * 4,
+			(int32)10000);
+		maxToFlush = std::max(
+			maxPending - atomic_get(&sModifiedTemporaryPages), (int32)0);
+	}
 
 	vm_page& marker = *sPageDaemonMarker;
 	init_page_marker(marker);
@@ -2473,6 +2546,8 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel)
 			if (usageCount > kPageUsageMax)
 				usageCount = kPageUsageMax;
 		} else {
+			if (page->usage_count > 0)
+				_result.aged++;
 			usageCount += page->usage_count - (int32)kPageUsageDecline;
 			if (usageCount < 0)
 				usageCount = 0;
@@ -2529,6 +2604,9 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel)
 
 	queueLocker.Unlock();
 
+	_result.reclaimed += pagesToCached;
+	_result.flushed += pagesToModified;
+
 	time = system_time() - time;
 	TRACE_DAEMON("  -> inactive scan (%7" B_PRId64 " us): scanned: %7" B_PRIu32
 		", moved: %" B_PRIu32 " -> cached, %" B_PRIu32 " -> modified, %"
@@ -2545,7 +2623,8 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel)
 
 
 static void
-full_scan_active_pages(page_stats& pageStats, int32 despairLevel)
+full_scan_active_pages(page_stats& pageStats, int32 despairLevel,
+	full_scan_result& _result)
 {
 	vm_page& marker = *sPageDaemonMarker;
 	init_page_marker(marker);
@@ -2554,10 +2633,9 @@ full_scan_active_pages(page_stats& pageStats, int32 despairLevel)
 	InterruptsSpinLocker queueLocker(queue.GetLock());
 	uint32 maxToScan = queue.Count();
 
-	int32 pagesToDeactivate = pageStats.unsatisfiedReservations
-		+ sFreeOrCachedPagesTarget
-		- (pageStats.totalFreePages + pageStats.cachedPages)
-		+ std::max((int32)sInactivePagesTarget - (int32)maxToScan, (int32)0);
+	int32 pagesToDeactivate = active_paging_deficit(pageStats)
+		+ std::max((int32)sInactivePagesTarget
+			- (int32)sInactivePageQueue.Count(), (int32)0);
 	if (pagesToDeactivate <= 0)
 		return;
 
@@ -2619,10 +2697,18 @@ full_scan_active_pages(page_stats& pageStats, int32 despairLevel)
 				usageCount = 0;
 				set_page_state(page, PAGE_STATE_INACTIVE);
 				pagesToInactive++;
-			}
+				pagesToDeactivate--;
+			} else
+				_result.aged++;
 		}
 
 		page->usage_count = usageCount;
+
+		// Go on behind this page next time, as the idle scan does: scans
+		// start at the head of the queue, and would age the pages there with
+		// each of them, and those further back never.
+		if (page->State() == PAGE_STATE_ACTIVE)
+			vm_page_requeue(page, true, NULL);
 
 		DEBUG_PAGE_ACCESS_END(page);
 
@@ -2633,6 +2719,10 @@ full_scan_active_pages(page_stats& pageStats, int32 despairLevel)
 		nextPage = queue.Next(&marker);
 		queue.Remove(&marker);
 	}
+
+	queueLocker.Unlock();
+
+	_result.deactivated += pagesToInactive;
 
 	time = system_time() - time;
 	TRACE_DAEMON("  ->   active scan (%7" B_PRId64 " us): scanned: %7" B_PRIu32
@@ -2662,18 +2752,18 @@ page_daemon_idle_scan(page_stats& pageStats)
 }
 
 
-static void
+static full_scan_result
 page_daemon_full_scan(page_stats& pageStats, int32 despairLevel)
 {
+	full_scan_result result = {};
+
 	TRACE_DAEMON("page daemon: full run: free: %" B_PRIu32 ", cached: %"
-		B_PRIu32 ", to free: %" B_PRIu32 "\n", pageStats.totalFreePages,
-		pageStats.cachedPages, pageStats.unsatisfiedReservations
-			+ sFreeOrCachedPagesTarget
-			- (pageStats.totalFreePages + pageStats.cachedPages));
+		B_PRIu32 ", to free: %" B_PRId32 "\n", pageStats.totalFreePages,
+		pageStats.cachedPages, active_paging_deficit(pageStats));
 
 	// Walk the inactive list and transfer pages to the cached and modified
 	// queues.
-	full_scan_inactive_pages(pageStats, despairLevel);
+	full_scan_inactive_pages(pageStats, despairLevel, result);
 
 	// Free cached pages. Also wake up reservation waiters.
 	get_page_stats(pageStats);
@@ -2683,11 +2773,14 @@ page_daemon_full_scan(page_stats& pageStats, int32 despairLevel)
 		uint32 freed = free_cached_pages(pagesToFree, true);
 		if (freed > 0)
 			unreserve_pages(freed);
+		result.reclaimed += freed;
 	}
 
 	// Walk the active list and move pages to the inactive queue.
 	get_page_stats(pageStats);
-	full_scan_active_pages(pageStats, despairLevel);
+	full_scan_active_pages(pageStats, despairLevel, result);
+
+	return result;
 }
 
 
@@ -2695,6 +2788,7 @@ static status_t
 page_daemon(void* /*unused*/)
 {
 	int32 despairLevel = 0;
+	bigtime_t idleWait = kBusyScanMinInterval;
 
 	while (true) {
 		sPageDaemonCondition.ClearActivated();
@@ -2705,26 +2799,56 @@ page_daemon(void* /*unused*/)
 		page_stats pageStats;
 		get_page_stats(pageStats);
 
-		if (!do_active_paging(pageStats)) {
+		if (!(sPageDaemonPaging ? active_paging_deficit(pageStats) > 0
+				: do_active_paging(pageStats))) {
 			// Things look good -- just maintain statistics and keep the pool
 			// of actually free pages full enough.
+			sPageDaemonPaging = false;
 			despairLevel = 0;
+			idleWait = kBusyScanMinInterval;
 			page_daemon_idle_scan(pageStats);
 			sPageDaemonCondition.Wait(kIdleScanWaitInterval, false);
-		} else {
-			// Not enough free pages. We need to do some real work.
-			despairLevel = std::max(despairLevel + 1, (int32)3);
-			page_daemon_full_scan(pageStats, despairLevel);
-
-			// Don't wait after the first full scan, but rather immediately
-			// check whether we were successful in freeing enough pages and
-			// re-run with increased despair level. The first scan is
-			// conservative with respect to moving inactive modified pages to
-			// the modified list to avoid thrashing. The second scan, however,
-			// will not hold back.
-			if (despairLevel > 1)
-				snooze(kBusyScanWaitInterval);
+			continue;
 		}
+
+		// Not enough free pages. We need to do some real work.
+		sPageDaemonPaging = true;
+		despairLevel = std::min(despairLevel + 1, (int32)3);
+		const full_scan_result result
+			= page_daemon_full_scan(pageStats, despairLevel);
+
+		// Don't wait after the first full scan, but rather immediately
+		// check whether we were successful in freeing enough pages and
+		// re-run with increased despair level. The first scan is
+		// conservative with respect to moving inactive modified pages to
+		// the modified list to avoid thrashing. The second scan, however,
+		// will not hold back.
+		if (despairLevel == 1)
+			continue;
+
+		if (result.reclaimed > 0) {
+			idleWait = kBusyScanMinInterval;
+			continue;
+		}
+
+		if (result.flushed > 0 || atomic_get(&sModifiedTemporaryPages) > 0) {
+			// The next pages come from the page writer, which wakes us.
+			if (sPageDaemonCondition.Wait(kBusyScanWriteWait, false)) {
+				idleWait = kBusyScanMinInterval;
+				continue;
+			}
+		}
+
+		// Nothing to free yet. The pages just deactivated, and those not used
+		// since the last scan, can be when we look again; but leave time for
+		// them to be used. If there are none (all memory is wired, or swap
+		// is full), looking again won't help soon. This wait is not cut short:
+		// each thread that runs out of memory would have us look at all pages
+		// again.
+		if (result.deactivated > 0 || result.aged > 0)
+			idleWait = kBusyScanMinInterval;
+		snooze(idleWait);
+		idleWait = std::min(idleWait * 2, kBusyScanMaxInterval);
 	}
 
 	return B_OK;
@@ -2741,8 +2865,10 @@ reserve_pages(uint32 missing, int priority, bool dontWait)
 
 	while (true) {
 		missing -= reserve_some_pages(missing, dontTouch);
-		if (missing == 0)
+		if (missing == 0) {
+			wake_page_daemon_if_low();
 			return 0;
+		}
 
 		if (sUnsatisfiedPageReservations == 0) {
 			// Never wait for a page's cache lock here: every thread that
@@ -2752,8 +2878,10 @@ reserve_pages(uint32 missing, int priority, bool dontWait)
 			// page daemon's full scan does; if too few are left, we wait for
 			// the daemon below.
 			missing -= free_cached_pages(missing, true);
-			if (missing == 0)
+			if (missing == 0) {
+				wake_page_daemon_if_low();
 				return 0;
+			}
 		}
 
 		if (dontWait)
