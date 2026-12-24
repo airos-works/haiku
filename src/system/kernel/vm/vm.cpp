@@ -2621,11 +2621,9 @@ _vm_map_file(team_id team, const char* name, void** _address,
 
 	// TODO: this only works for file systems that use the file cache
 	VMCache* cache;
-	status = vfs_get_vnode_cache(vnode, &cache, false);
+	status = vfs_get_locked_vnode_cache(vnode, &cache, false);
 	if (status < B_OK)
 		return status;
-
-	cache->Lock();
 
 	if (mapping != REGION_PRIVATE_MAP && (cache->virtual_base > offset
 			|| PAGE_ALIGN(cache->virtual_end) < (off_t)(offset + size))) {
@@ -4943,18 +4941,27 @@ fault_get_page(PageFaultContext& context)
 		FTRACE(("get new page, copy it, and put it into the topmost cache\n"));
 		page = vm_page_allocate_page(&context.reservation, PAGE_STATE_ACTIVE);
 
-		// To not needlessly kill concurrency we unlock all caches but the top
-		// one while copying the page. Lacking another mechanism to ensure that
-		// the source page doesn't disappear, we mark it busy.
-		sourcePage->busy = true;
-		context.cacheChainLocker.UnlockKeepRefs(true);
+		if (sourcePage->Cache()->type == CACHE_TYPE_VNODE) {
+			// A page of a program or library: whoever starts another one at
+			// the same time wants to copy the same pages. Were they busy
+			// meanwhile, everyone would wait for them, and locking their cache
+			// twice costs more than the copying. So keep the locks.
+			vm_memcpy_physical_page(page->PhysicalPageNumber() * B_PAGE_SIZE,
+				sourcePage->PhysicalPageNumber() * B_PAGE_SIZE);
+		} else {
+			// To not needlessly kill concurrency we unlock all caches but the
+			// top one while copying the page. Lacking another mechanism to
+			// ensure that the source page doesn't disappear, we mark it busy.
+			sourcePage->busy = true;
+			context.cacheChainLocker.UnlockKeepRefs(true);
 
-		// copy the page
-		vm_memcpy_physical_page(page->PhysicalPageNumber() * B_PAGE_SIZE,
-			sourcePage->PhysicalPageNumber() * B_PAGE_SIZE);
+			// copy the page
+			vm_memcpy_physical_page(page->PhysicalPageNumber() * B_PAGE_SIZE,
+				sourcePage->PhysicalPageNumber() * B_PAGE_SIZE);
 
-		context.cacheChainLocker.RelockCaches(true);
-		sourcePage->Cache()->MarkPageUnbusy(sourcePage);
+			context.cacheChainLocker.RelockCaches(true);
+			sourcePage->Cache()->MarkPageUnbusy(sourcePage);
+		}
 		sourcePage->Cache()->IncrementCopiedPagesCount();
 
 		// insert the new page into our cache
