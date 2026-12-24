@@ -14,6 +14,7 @@
 #include <Autolock.h>
 #include <Catalog.h>
 #include <Collator.h>
+#include <DateFormatterCache.h>
 #include <Debug.h>
 #include <DefaultCatalog.h>
 #include <Directory.h>
@@ -163,6 +164,7 @@ LocaleRosterData::Refresh()
 
 	_LoadLocaleSettings();
 	_LoadTimeSettings();
+	CachedDateFormatter::EmptyCache();
 
 	return B_OK;
 }
@@ -191,6 +193,7 @@ LocaleRosterData::SetDefaultFormattingConventions(
 		return B_ERROR;
 
 	status = _SetDefaultFormattingConventions(newFormattingConventions);
+	CachedDateFormatter::EmptyCache();
 
 	if (status == B_OK)
 		status = _SaveLocaleSettings();
@@ -216,6 +219,7 @@ LocaleRosterData::SetDefaultTimeZone(const BTimeZone& newZone)
 		return B_ERROR;
 
 	status = _SetDefaultTimeZone(newZone);
+	CachedDateFormatter::EmptyCache();
 
 	if (status == B_OK)
 		status = _SaveTimeSettings();
@@ -241,6 +245,7 @@ LocaleRosterData::SetPreferredLanguages(const BMessage* languages)
 		return B_ERROR;
 
 	status = _SetPreferredLanguages(languages);
+	CachedDateFormatter::EmptyCache();
 
 	if (status == B_OK)
 		status = _SaveLocaleSettings();

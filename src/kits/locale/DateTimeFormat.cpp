@@ -9,8 +9,7 @@
 #include <unicode/uversion.h>
 #include <DateTimeFormat.h>
 
-#include <AutoDeleter.h>
-#include <Autolock.h>
+#include <DateFormatterCache.h>
 #include <FormattingConventionsPrivate.h>
 #include <LanguagePrivate.h>
 #include <TimeZone.h>
@@ -23,6 +22,8 @@
 
 
 U_NAMESPACE_USE
+
+using BPrivate::CachedDateFormatter;
 
 
 BDateTimeFormat::BDateTimeFormat(const BLocale* locale)
@@ -103,7 +104,8 @@ BDateTimeFormat::Format(char* target, size_t maxSize, time_t time,
 {
 	BString format;
 	fConventions.GetDateTimeFormat(dateStyle, timeStyle, format);
-	ObjectDeleter<DateFormat> dateFormatter(_CreateDateTimeFormatter(format));
+	CachedDateFormatter dateFormatter(BPrivate::DATE_TIME_FORMATTER,
+		fConventions, fLanguage, format);
 	if (!dateFormatter.IsSet())
 		return B_NO_MEMORY;
 
@@ -127,17 +129,10 @@ BDateTimeFormat::Format(BString& target, const time_t time,
 {
 	BString format;
 	fConventions.GetDateTimeFormat(dateStyle, timeStyle, format);
-	ObjectDeleter<DateFormat> dateFormatter(_CreateDateTimeFormatter(format));
+	CachedDateFormatter dateFormatter(BPrivate::DATE_TIME_FORMATTER,
+		fConventions, fLanguage, format, timeZone);
 	if (!dateFormatter.IsSet())
 		return B_NO_MEMORY;
-
-	if (timeZone != NULL) {
-		ObjectDeleter<TimeZone> icuTimeZone(
-			TimeZone::createTimeZone(timeZone->ID().String()));
-		if (!icuTimeZone.IsSet())
-			return B_NO_MEMORY;
-		dateFormatter->setTimeZone(*icuTimeZone.Get());
-	}
 
 	UnicodeString icuString;
 	dateFormatter->format((UDate)time * 1000, icuString);
@@ -153,21 +148,6 @@ BDateTimeFormat::Format(BString& target, const time_t time,
 DateFormat*
 BDateTimeFormat::_CreateDateTimeFormatter(const BString& format) const
 {
-	Locale* icuLocale
-		= fConventions.UseStringsFromPreferredLanguage()
-			? BLanguage::Private(&fLanguage).ICULocale()
-			: BFormattingConventions::Private(&fConventions).ICULocale();
-
-	icu::DateFormat* dateFormatter = icu::DateFormat::createDateTimeInstance(
-		DateFormat::kDefault, DateFormat::kDefault, *icuLocale);
-	if (dateFormatter == NULL)
-		return NULL;
-
-	SimpleDateFormat* dateFormatterImpl
-		= static_cast<SimpleDateFormat*>(dateFormatter);
-
-	UnicodeString pattern(format.String());
-	dateFormatterImpl->applyPattern(pattern);
-
-	return dateFormatter;
+	return CachedDateFormatter::Create(BPrivate::DATE_TIME_FORMATTER, fConventions,
+		fLanguage, format);
 }

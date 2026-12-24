@@ -9,7 +9,7 @@
 #include <unicode/uversion.h>
 #include <FormattingConventions.h>
 
-#include <AutoDeleter.h>
+#include <DateFormatterCache.h>
 #include <IconUtils.h>
 #include <List.h>
 #include <Language.h>
@@ -434,18 +434,10 @@ BFormattingConventions::GetDateFormat(BDateFormatStyle style,
 	if (outFormat.Length() > 0)
 		return B_OK;
 
-	ObjectDeleter<DateFormat> dateFormatter(
-		DateFormat::createDateInstance((DateFormat::EStyle)style, *fICULocale));
-	if (!dateFormatter.IsSet())
-		return B_NO_MEMORY;
-
-	SimpleDateFormat* dateFormatterImpl
-		= static_cast<SimpleDateFormat*>(dateFormatter.Get());
-
-	UnicodeString icuString;
-	dateFormatterImpl->toPattern(icuString);
-	BStringByteSink stringConverter(&outFormat);
-	icuString.toUTF8(stringConverter);
+	status_t status = BPrivate::get_icu_date_time_pattern(*fICULocale, style, -1,
+		outFormat);
+	if (status != B_OK)
+		return status;
 
 	fCachedDateFormats[style] = outFormat;
 
@@ -467,18 +459,10 @@ BFormattingConventions::GetTimeFormat(BTimeFormatStyle style,
 	if (outFormat.Length() > 0)
 		return B_OK;
 
-	ObjectDeleter<DateFormat> timeFormatter(
-		DateFormat::createTimeInstance((DateFormat::EStyle)style, *fICULocale));
-	if (!timeFormatter.IsSet())
-		return B_NO_MEMORY;
-
-	SimpleDateFormat* timeFormatterImpl
-		= static_cast<SimpleDateFormat*>(timeFormatter.Get());
-
-	UnicodeString icuString;
-	timeFormatterImpl->toPattern(icuString);
-	BStringByteSink stringConverter(&outFormat);
-	icuString.toUTF8(stringConverter);
+	status_t status = BPrivate::get_icu_date_time_pattern(*fICULocale, -1, style,
+		outFormat);
+	if (status != B_OK)
+		return status;
 
 	CoerceFormatForClock(outFormat);
 
@@ -510,19 +494,10 @@ BFormattingConventions::GetDateTimeFormat(BDateFormatStyle dateStyle,
 	if (outFormat.Length() > 0)
 		return B_OK;
 
-	ObjectDeleter<DateFormat> dateFormatter(
-		DateFormat::createDateTimeInstance((DateFormat::EStyle)dateStyle,
-			(DateFormat::EStyle)timeStyle, *fICULocale));
-	if (!dateFormatter.IsSet())
-		return B_NO_MEMORY;
-
-	SimpleDateFormat* dateFormatterImpl
-		= static_cast<SimpleDateFormat*>(dateFormatter.Get());
-
-	UnicodeString icuString;
-	dateFormatterImpl->toPattern(icuString);
-	BStringByteSink stringConverter(&outFormat);
-	icuString.toUTF8(stringConverter);
+	status_t status = BPrivate::get_icu_date_time_pattern(*fICULocale, dateStyle,
+		timeStyle, outFormat);
+	if (status != B_OK)
+		return status;
 
 	CoerceFormatForClock(outFormat);
 

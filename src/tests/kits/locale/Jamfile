@@ -40,6 +40,15 @@ Application ICUTest :
 	ICUTest.cpp :
 	be [ TargetLibsupc++ ] [ BuildFeatureAttribute icu : libraries ] ;
 
+Includes [ FGristFiles DateFormatCacheTest.cpp ]
+	: [ BuildFeatureAttribute icu : headers ] ;
+
+SimpleTest date_format_cache_test :
+	DateFormatCacheTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+		[ BuildFeatureAttribute icu : libraries ]
+	;
+
 Addon catalogTestAddOn
 	: catalogTestAddOn.cpp
 	: be

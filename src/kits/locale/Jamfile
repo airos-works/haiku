@@ -25,6 +25,7 @@ local sources =
 
 	# in progress
 	DateFormat.cpp
+	DateFormatterCache.cpp
 	DateTimeFormat.cpp
 	DurationFormat.cpp
 	NumberFormat.cpp

@@ -52,18 +52,12 @@ BFormat::InitCheck() const
 status_t
 BFormat::_Initialize(const BLocale& locale)
 {
-	BFormattingConventions conventions;
-	BLanguage language;
-
-	fInitStatus = locale.GetFormattingConventions(&conventions);
+	fInitStatus = locale.GetFormattingConventions(&fConventions);
 	if (fInitStatus != B_OK)
 		return fInitStatus;
 
-	fInitStatus = locale.GetLanguage(&language);
-	if (fInitStatus != B_OK)
-		return fInitStatus;
-
-	return _Initialize(language, conventions);
+	fInitStatus = locale.GetLanguage(&fLanguage);
+	return fInitStatus;
 }
 
 
