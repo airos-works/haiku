@@ -777,7 +777,8 @@ private:
 			void				_DrawAfterChildren(BRect screenUpdateRect);
 			void				_FontsUpdated(BMessage*);
 			void				_UpdateSystemFont();
-			void				_Pulse();
+			bool				_NeedsPulse() const;
+			bool				_Pulse();
 
 			void				_UpdateStateForRemove();
 			void				_UpdatePattern(::pattern pattern);

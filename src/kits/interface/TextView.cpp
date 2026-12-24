@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <typeinfo>
 
 #include <Alignment.h>
 #include <Application.h>
@@ -55,12 +56,14 @@
 
 #include <EmojiTables.h>
 #include <binary_compatibility/Interface.h>
+#include <ViewPrivate.h>
 #include <AccessibilityPrivate.h>
 
 #include "InlineInput.h"
 #include "LineBuffer.h"
 #include "StyleBuffer.h"
 #include "TextGapBuffer.h"
+#include "TextInput.h"
 #include "UndoBuffer.h"
 #include "utf8_functions.h"
 #include "WidthBuffer.h"
@@ -517,6 +520,18 @@ BTextView::Archive(BMessage* data, bool deep) const
 }
 
 
+/*!	The view's Pulse() only blinks the caret, which it does while the view is
+	active: until then the window can do without pulses. A derived class may
+	use them for something else.
+*/
+static bool
+pulses_only_caret(const BTextView* view)
+{
+	return typeid(*view) == typeid(BTextView)
+		|| typeid(*view) == typeid(_BTextInput_);
+}
+
+
 void
 BTextView::AttachedToWindow()
 {
@@ -524,7 +539,9 @@ BTextView::AttachedToWindow()
 
 	SetDrawingMode(B_OP_COPY);
 
-	Window()->SetPulseRate(500000);
+	if (pulses_only_caret(this))
+		BView::Private(this).SetPulseIdle(true);
+	BView::Private(this).ChangePulseRate(500000);
 
 	fCaretVisible = false;
 	fCaretTime = 0;
@@ -5505,6 +5522,7 @@ void
 BTextView::_Activate()
 {
 	fActive = true;
+	BView::Private(this).SetPulseIdle(false);
 
 	// Create a new offscreen BBitmap
 	_NewOffscreen();
@@ -5687,6 +5705,8 @@ void
 BTextView::_Deactivate()
 {
 	fActive = false;
+	if (pulses_only_caret(this))
+		BView::Private(this).SetPulseIdle(true);
 
 	_CancelInputMethod();
 	_DeleteOffscreen();

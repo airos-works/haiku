@@ -37,6 +37,7 @@
 #include <MenuBar.h>
 #include <Message.h>
 #include <MessageQueue.h>
+#include <MessageRunner.h>
 #include <ObjectList.h>
 #include <Picture.h>
 #include <Point.h>
@@ -229,6 +230,8 @@ ViewState::ViewState()
 	view_bitmap_options = 0;
 	view_bitmap_placements = NULL;
 	view_bitmap_placement_count = 0;
+
+	pulse_idle = false;
 }
 
 
@@ -1163,10 +1166,9 @@ BView::SetFlags(uint32 flags)
 		return;
 
 	if (fOwner) {
-		if (flags & B_PULSE_NEEDED) {
+		if ((flags & B_PULSE_NEEDED) != 0 && !fState->pulse_idle) {
 			_CheckLock();
-			if (fOwner->fPulseRunner == NULL)
-				fOwner->SetPulseRate(fOwner->PulseRate());
+			fOwner->_StartPulse();
 		}
 
 		uint32 changesFlags = flags ^ fFlags;
@@ -6781,10 +6783,9 @@ BView::_Attach()
 	// check for the B_PULSE_NEEDED flag and make sure the
 	// window set's up the pulse messaging
 	if (fOwner) {
-		if (fFlags & B_PULSE_NEEDED) {
+		if (_NeedsPulse()) {
 			_CheckLock();
-			if (fOwner->fPulseRunner == NULL)
-				fOwner->SetPulseRate(fOwner->PulseRate());
+			fOwner->_StartPulse();
 		}
 
 		if (!fOwner->IsHidden())
@@ -6998,16 +6999,31 @@ BView::_UpdateSystemFont()
 }
 
 
-void
+bool
+BView::_NeedsPulse() const
+{
+	return (fFlags & B_PULSE_NEEDED) != 0 && !fState->pulse_idle;
+}
+
+
+/*!	Lets the view and its children pulse.
+	\return \c true, if one of them still needs it.
+*/
+bool
 BView::_Pulse()
 {
 	if ((Flags() & B_PULSE_NEEDED) != 0)
 		Pulse();
 
+	bool needed = _NeedsPulse();
+
 	for (BView* child = fFirstChild; child != NULL;
 			child = child->fNextSibling) {
-		child->_Pulse();
+		if (child->_Pulse())
+			needed = true;
 	}
+
+	return needed;
 }
 
 
@@ -7644,6 +7660,34 @@ BView::Private::ReconnectViewBitmaps()
 	for (BView* child = fView->fFirstChild; child != NULL;
 			child = child->fNextSibling) {
 		BView::Private(child).ReconnectViewBitmaps();
+	}
+}
+
+
+void
+BView::Private::SetPulseIdle(bool idle)
+{
+	fView->fState->pulse_idle = idle;
+
+	if (fView->fOwner != NULL && fView->_NeedsPulse())
+		fView->fOwner->_StartPulse();
+}
+
+
+void
+BView::Private::ChangePulseRate(bigtime_t rate)
+{
+	BWindow* window = fView->fOwner;
+	if (window == NULL || window->fPulseRate == rate)
+		return;
+
+	const bool wasOff = window->fPulseRate == 0;
+	window->fPulseRate = rate;
+	if (window->fPulseRunner != NULL)
+		window->fPulseRunner->SetInterval(rate);
+	else if (wasOff) {
+		// views may have asked for pulses while there were none to be had
+		window->_StartPulse();
 	}
 }
 
