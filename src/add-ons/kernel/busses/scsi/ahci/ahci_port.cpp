@@ -482,10 +482,10 @@ AHCIPort::Interrupt()
 	uint32 is = fRegs->is;
 	fRegs->is = is; // clear interrupts
 
-	if (is & PORT_INT_ERROR) {
+	// Not every error keeps the command from finishing. Its end may have been
+	// reported by the same interrupt, and there will not be another one.
+	if (is & PORT_INT_ERROR)
 		InterruptErrorHandler(is);
-		return;
-	}
 
 	uint32 ci = fRegs->ci;
 
@@ -1464,6 +1464,7 @@ AHCIPort::ExecuteSataRequest(sata_request* request, bool isWrite)
 
 	cpu_status cpu = disable_interrupts();
 	acquire_spinlock(&fSpinlock);
+	fError = false;
 	fCommandsActive |= 1;
 	memory_full_barrier();
 	fRegs->ci = 1;
