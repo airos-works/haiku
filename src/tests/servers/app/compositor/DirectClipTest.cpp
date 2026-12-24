@@ -228,10 +228,7 @@ check_overlay(ClipWindow* window, DisplayBuffer& display)
 	if (p >= display.Width() || p >= display.Height())
 		return false;
 
-	auto check = [&](uint32 color, bool blended) {
-		if (!window->PaintDirect(color | 0xff000000))
-			return false;
-		snooze(400000);
+	auto matches = [&](uint32 color, bool blended) {
 		uint32 seen = display.Pixel(p, p);
 		for (int shift = 0; shift < 24; shift += 8) {
 			int expected = (color >> shift) & 255;
@@ -247,6 +244,13 @@ check_overlay(ClipWindow* window, DisplayBuffer& display)
 		return true;
 	};
 
+	auto check = [&](uint32 color, bool blended) {
+		if (!window->PaintDirect(color | 0xff000000))
+			return false;
+		snooze(400000);
+		return matches(color, blended);
+	};
+
 	snooze(600000);
 	bool ok = check(0x1476cc, false) && check(0x42c064, false);
 	BWindow* overlay = new BWindow(BRect(68, 74, 200, 150), "Overlay",
@@ -257,10 +261,27 @@ check_overlay(ClipWindow* window, DisplayBuffer& display)
 	overlay->Show();
 	snooze(800000);
 	ok &= check(0x1476cc, true) && check(0x42c064, true);
+
+	// Keep another part of the same buffer busy. Small repaints must
+	// neither postpone the idle deadline nor consume the unseen write.
+	snooze(400000);
+	ok &= window->PaintDirect(0xff337db9);
+	bigtime_t until = system_time() + 400000;
+	int frame = 0;
+	while (system_time() < until) {
+		if (!overlay->Lock())
+			return false;
+		view->SetHighColor((frame++ & 1) ? 255 : 0, 55, 72);
+		view->FillRect(BRect(95, 40, 120, 60));
+		view->Sync();
+		overlay->Unlock();
+		snooze(8000);
+	}
+	ok &= matches(0x337db9, true);
 	if (overlay->Lock())
 		overlay->Quit();
 	snooze(800000);
-	ok &= check(0x337db9, false) && display.Unchanged();
+	ok &= check(0x1476cc, false) && display.Unchanged();
 	printf("%s idle direct writes before, under and after translucent overlay\n",
 		ok ? "PASS" : "FAIL");
 	return ok;

@@ -262,7 +262,7 @@ Compositor::DisplaysChanged()
 	fPendingPresent.MakeEmpty();
 	fPendingRetrace = -1;
 	fCheckDirect = fLastDirect = false;
-	fNextBufferedPoll = 0;
+	fNextDirectPoll = 0;
 	if (fGPU)
 		fGPU->DiscardScanout();
 
@@ -645,8 +645,9 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 	// A quiet direct client has its own deadline. Give a queued update
 	// priority for at most one extra refresh, even if more updates arrive.
 	// Synchronous captures always check for unannounced writes.
-	bool defer = buffered && simple && pollInterval && fNextBufferedPoll != 0
-		&& system_time() < fNextBufferedPoll + (damage.CountRects() ? kFrameInterval : 0);
+	bool defer = (buffered || check) && simple && pollInterval && fNextDirectPoll != 0
+		&& system_time() < fNextDirectPoll + (buffered && damage.CountRects()
+			? kFrameInterval : 0);
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
 	for (Window* window = windows.LastWindow(); window != NULL;
@@ -709,6 +710,11 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 			check = false;
 			continue;
 		}
+		// Until the next quiet poll, only compare source pixels requested
+		// by this frame. Keep the empty entry for an unrelated window:
+		// Surface() must not consume a concurrent write outside the damage.
+		if (defer)
+			pixels.MakeEmpty();
 		// The same buffer holds decorations outside DirectRegion().
 		// Compare requested updates there too, without acknowledging
 		// any unpresented writes elsewhere in the buffer.
@@ -762,17 +768,16 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 		// sample less often. Real damage always wakes the semaphore.
 		bigtime_t now = system_time();
 		if (!polling) {
-			fNextBufferedPoll = 0;
+			fNextDirectPoll = 0;
 			*pollInterval = skippedDirect ? kIdlePollInterval : B_INFINITE_TIMEOUT;
 		} else if (now - fLastDirectChange <= kActivePollDuration) {
-			fNextBufferedPoll = 0;
+			fNextDirectPoll = 0;
 			*pollInterval = 0;
-		} else if (buffered) {
+		} else {
 			if (!defer)
-				fNextBufferedPoll = now + kIdlePollInterval;
-			*pollInterval = std::max<bigtime_t>(0, fNextBufferedPoll - now);
-		} else
-			*pollInterval = kIdlePollInterval;
+				fNextDirectPoll = now + kIdlePollInterval;
+			*pollInterval = std::max<bigtime_t>(0, fNextDirectPoll - now);
+		}
 	}
 	if (damage.CountRects()) {
 		if (drew)

@@ -230,7 +230,7 @@ private:
 			bool				fLastDirect = false;
 			bool				fCheckDirect = false;
 			bigtime_t			fLastDirectChange = 0;
-			bigtime_t			fNextBufferedPoll = 0;
+			bigtime_t			fNextDirectPoll = 0;
 			uint32				fDirectFrames = 0;
 			BRegion				fPendingPresent;
 			sem_id				fPendingRetrace = -1;
