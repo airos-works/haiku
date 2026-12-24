@@ -92,6 +92,7 @@ MIMEManager::MIMEManager()
 	fDatabase(BPrivate::Storage::Mime::default_database_location(),
 		init_mime_sniffer_add_on_manager(), this),
 	fDatabaseLocker(new(std::nothrow) DatabaseLocker(this)),
+	fAppMetaMimeCache(&fDatabase),
 	fThreadManager()
 {
 	AddHandler(&fThreadManager);
@@ -132,6 +133,7 @@ MIMEManager::MessageReceived(BMessage *message)
 
 		case B_REG_MIME_DELETE_PARAM:
 			HandleDeleteParam(message);
+			fAppMetaMimeCache.MakeEmpty();
 			break;
 
 		case B_REG_MIME_START_WATCHING:
@@ -159,6 +161,8 @@ MIMEManager::MessageReceived(BMessage *message)
 			if (!err)
 				err = message->what == B_REG_MIME_INSTALL
 					? fDatabase.Install(type) : fDatabase.Delete(type);
+			if (message->what == B_REG_MIME_DELETE)
+				fAppMetaMimeCache.MakeEmpty();
 
 			reply.what = B_REG_RESULT;
 			reply.AddInt32("result", err);
@@ -274,6 +278,16 @@ MIMEManager::MessageReceived(BMessage *message)
 			if (!err)
 				err = message->FindInt32("force", &force);
 
+			// Every application asks for this when it starts.
+			if (!err && message->what == B_REG_MIME_CREATE_APP_META_MIME
+				&& !recursive && force == 0
+				&& fAppMetaMimeCache.Contains(root)) {
+				reply.what = B_REG_RESULT;
+				reply.AddInt32("result", B_OK);
+				message->SendReply(&reply, this);
+				break;
+			}
+
 			// Detach the message for synchronous calls
 			if (!err && synchronous) {
 				DetachCurrentMessage();
@@ -289,7 +303,8 @@ MIMEManager::MessageReceived(BMessage *message)
 								: "create_app_meta_mime (a)",
 							B_NORMAL_PRIORITY + 1, &fDatabase, fDatabaseLocker,
 							BMessenger(&fThreadManager), &root, recursive,
-							force, synchronous ? message : NULL);
+							force, synchronous ? message : NULL,
+							&fAppMetaMimeCache);
 						break;
 
 					case B_REG_MIME_UPDATE_MIME_INFO:
@@ -345,6 +360,7 @@ MIMEManager::MessageReceived(BMessage *message)
 			// the packages' data/mime_db into them). Forget what we have read
 			// from them so far.
 			fDatabase.InvalidateCaches();
+			fAppMetaMimeCache.MakeEmpty();
 			break;
 
 		default:

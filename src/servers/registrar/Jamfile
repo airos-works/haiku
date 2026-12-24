@@ -40,6 +40,7 @@ Application registrar
 	WatchingService.cpp
 
 	# mime
+	AppMetaMimeCache.cpp
 	CreateAppMetaMimeThread.cpp
 	MimeUpdateThread.cpp
 	RegistrarThread.cpp
