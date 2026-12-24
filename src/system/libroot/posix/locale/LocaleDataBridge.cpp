@@ -119,6 +119,16 @@ LocaleDataBridge::LocaleDataBridge(bool isGlobal)
 }
 
 
+LocaleDataBridge::LocaleDataBridge(bool isGlobal, bool isTimeGlobal)
+	:
+	ctypeDataBridge(isGlobal),
+	numericDataBridge(isGlobal),
+	timeConversionDataBridge(isTimeGlobal),
+	posixLanginfo(gPosixLanginfo)
+{
+}
+
+
 void
 LocaleDataBridge::ApplyToCurrentThread()
 {

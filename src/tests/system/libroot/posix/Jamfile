@@ -33,6 +33,17 @@ SimpleTest fseek_test : fseek_test.cpp ;
 SimpleTest getsubopt_test : getsubopt_test.cpp ;
 SimpleTest locale_test : locale_test.cpp ;
 SimpleTest locale_startup_race_test : locale_startup_race_test.c ;
+SimpleTest locale_icu_load_test : locale_icu_load_test.cpp ;
+if [ FIsBuildFeatureEnabled icu ] {
+	local headers = [ BuildFeatureAttribute icu : headers ] ;
+	ObjectHdrs [ FGristFiles locale_tables_test.o ]
+		: [ PrivateHeaders [ FDirName libroot locale ]
+			[ FDirName libroot time ] shared ]
+			[ BuildFeatureAttribute icu : headers : path ] ;
+	Includes [ FGristFiles locale_tables_test.cpp ] : $(headers) ;
+	SimpleTest locale_tables_test : locale_tables_test.cpp
+		: [ BuildFeatureAttribute icu : libraries ] [ TargetLibstdc++ ] ;
+}
 SimpleTest malloc_return_test : malloc_return_test.cpp ;
 SimpleTest malloc_pools_test : malloc_pools_test.cpp ;
 SimpleTest getauxval_test : getauxval_test.c ;

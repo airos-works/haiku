@@ -11,7 +11,7 @@
 
 #include <ErrnoMaintainer.h>
 
-#include "LocaleBackend.h"
+#include "LazyLocaleBackend.h"
 #include "LocaleInternal.h"
 
 
@@ -19,6 +19,7 @@ using BPrivate::Libroot::gGlobalLocaleBackend;
 using BPrivate::Libroot::gGlobalLocaleDataBridge;
 using BPrivate::Libroot::GetCurrentLocaleInfo;
 using BPrivate::Libroot::GetLocalesFromEnvironment;
+using BPrivate::Libroot::LazyLocaleBackend;
 using BPrivate::Libroot::LocaleBackend;
 using BPrivate::Libroot::LocaleBackendData;
 using BPrivate::Libroot::LocaleDataBridge;
@@ -265,8 +266,10 @@ getlocalename_l(int category, locale_t l)
 {
 	LocaleBackend* backend = (l == LC_GLOBAL_LOCALE) ?
 		gGlobalLocaleBackend : (LocaleBackend*)((LocaleBackendData*)l)->backend;
-	if (backend == NULL)
+	if (backend == NULL
+		|| (l == LC_GLOBAL_LOCALE && LazyLocaleBackend::IsCreatingICU())) {
 		return "POSIX";
+	}
 	return backend->SetLocale(category, NULL);
 }
 

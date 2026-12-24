@@ -84,6 +84,12 @@ update_time_zone(bool force)
 
 	pthread_once(&sTimeZoneForkHookOnce, &register_time_zone_fork_hook);
 
+	// Not with the lock held: a library that is being initialized may call
+	// localtime(), too, and its thread has the runtime loader's lock, which
+	// loading ICU needs.
+	LocaleBackend* backend = GetCurrentLocaleBackend();
+	LocaleBackend::PrepareICU(backend);
+
 	mutex_lock(&sTimeZoneLock);
 
 	int32 generation = __get_time_zone_generation();
@@ -96,7 +102,7 @@ update_time_zone(bool force)
 		sTimeZoneKnown = true;
 	}
 
-	GetCurrentLocaleBackend()->TZSet(sTimeZoneID, getenv("TZ"));
+	backend->TZSet(sTimeZoneID, getenv("TZ"));
 
 	mutex_unlock(&sTimeZoneLock);
 }
