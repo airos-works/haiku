@@ -31,6 +31,21 @@ enum net_buffer_flags {
 };
 
 
+/*!	Counts what a sender gave to a device and what is still waiting there.
+	The sender attaches it to a buffer with charge_send_account(). The charge
+	goes away with the buffer, unless the driver takes it over because it only
+	keeps a copy of the data: it then moves send_account and send_charge to
+	what it does keep, clears send_account, and calls release_send_account()
+	once the frame was sent. That may happen with the driver's locks held and
+	in any thread, so nobody is notified; the sender looks at the count.
+*/
+typedef struct net_send_account {
+	int32					ref_count;
+		// one for the sender, and one for each buffer
+	int32					bytes;
+} net_send_account;
+
+
 typedef struct net_buffer {
 	struct list_link		link;
 
@@ -55,6 +70,9 @@ typedef struct net_buffer {
 		// for NET_BUFFER_SEGMENTATION_OFFLOAD
 	uint32					queue_memory;
 		// for the queue the buffer is in: the memory it charged for it
+	struct net_send_account* send_account;
+	uint32					send_charge;
+		// see net_send_account
 } net_buffer;
 
 struct ancillary_data_container;
@@ -125,6 +143,15 @@ struct net_buffer_module_info {
 	status_t		(*append_to_free_space)(net_buffer* buffer,
 						net_buffer* with);
 	size_t			(*memory_size)(net_buffer* buffer);
+
+	net_send_account* (*create_send_account)(void);
+	void			(*put_send_account)(net_send_account* account);
+	void			(*charge_send_account)(net_send_account* account,
+						net_buffer* buffer);
+	void			(*release_send_account)(net_send_account* account,
+						uint32 charge);
+	bigtime_t		(*last_send_release)(void);
+		// when that was last called, for any account
 };
 
 

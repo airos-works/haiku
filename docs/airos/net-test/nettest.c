@@ -941,6 +941,144 @@ test_ipv6_ext(void)
 	close(u);
 }
 
+/* ---- received segments of IPv6 connections are merged ---- */
+
+static void
+send_tcp6(uint16_t port, uint8_t flags, uint32_t seq, uint32_t ack,
+	const uint8_t* data, int length, int bad)
+{
+	uint8_t buf[2048];
+	struct tcp_hdr* t = (struct tcp_hdr*)buf;
+	memset(t, 0, sizeof(*t));
+	t->sport = htons(PEER_PORT);
+	t->dport = htons(port);
+	t->seq = htonl(seq);
+	t->ack = htonl(ack);
+	t->off = (sizeof(*t) / 4) << 4;
+	t->flags = flags;
+	t->win = htons(65000);
+	if (length > 0)
+		memcpy(buf + sizeof(*t), data, length);
+	int total = sizeof(*t) + length;
+
+	uint8_t pseudo[40];
+	memset(pseudo, 0, sizeof(pseudo));
+	memcpy(pseudo, kPeer6, 16);
+	memcpy(pseudo + 16, kGuest6, 16);
+	pseudo[34] = total >> 8;
+	pseudo[35] = total & 0xff;
+	pseudo[39] = IPPROTO_TCP;
+	t->sum = fold(sum16(buf, total, sum16(pseudo, 40, 0)));
+	if (bad)
+		buf[total - 1] ^= 0x55;
+	write_ip6(kPeer6, kGuest6, IPPROTO_TCP, buf, total);
+}
+
+/* reads a TCP segment the guest sent over IPv6 */
+static int
+read_tcp6(struct tcp_hdr* t, int timeout_ms)
+{
+	uint8_t buf[2048];
+	bigtime_t end = now_ms() + timeout_ms;
+	while (now_ms() < end) {
+		int n = tun_read(buf, sizeof(buf), end - now_ms());
+		if (n >= 60 && (buf[0] >> 4) == 6 && buf[6] == IPPROTO_TCP) {
+			memcpy(t, buf + 40, sizeof(*t));
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static uint64_t
+segments_coalesced(void)
+{
+	/* tcp_segments_coalesced is the 23th counter of net_protocol_stats */
+	uint64_t stats[64];
+	memset(stats, 0, sizeof(stats));
+	if (_kern_generic_syscall("network/stats", 1, stats, sizeof(stats)) != B_OK)
+		return 0;
+	return stats[22];
+}
+
+static void
+test_gro6(void)
+{
+	const char* name = "gro6";
+	system("ifconfig tun/0 inet6 fd00::1 prefixlen 64");
+	usleep(300000);
+
+	int fd = socket(AF_INET6, SOCK_STREAM, 0);
+	fcntl(fd, F_SETFL, O_NONBLOCK);
+	struct sockaddr_in6 a;
+	memset(&a, 0, sizeof(a));
+	a.sin6_len = sizeof(a);
+	a.sin6_family = AF_INET6;
+	memcpy(&a.sin6_addr, kPeer6, 16);
+	a.sin6_port = htons(PEER_PORT);
+	connect(fd, (struct sockaddr*)&a, sizeof(a));
+
+	struct tcp_hdr t;
+	do {
+		if (!read_tcp6(&t, 3000)) {
+			fail(name, "no SYN");
+			close(fd);
+			return;
+		}
+	} while ((t.flags & F_SYN) == 0);
+	uint16_t port = ntohs(t.sport);
+	uint32_t ack = ntohl(t.seq) + 1, seq = 5000;
+	send_tcp6(port, F_SYN | F_ACK, seq++, ack, NULL, 0, 0);
+	read_tcp6(&t, 1000);
+
+	/* bursts of 30 full segments; in every second burst one is damaged first,
+	 * and has to be sent again */
+	enum { kSegment = 1220, kBurst = 30, kRounds = 40 };
+	static uint8_t data[kSegment * kBurst], got[kSegment * kBurst];
+	uint64_t before = segments_coalesced();
+	fcntl(fd, F_SETFL, 0);
+	set_timeout(fd, 2000);
+	for (int round = 0; round < kRounds; round++) {
+		for (size_t i = 0; i < sizeof(data); i++)
+			data[i] = (uint8_t)(i * 7 + (i >> 8) + round);
+		int bad = (round & 1) != 0 ? 11 : -1;
+		for (int i = 0; i < kBurst; i++) {
+			send_tcp6(port, F_ACK | (i == kBurst - 1 ? F_PSH : 0),
+				seq + i * kSegment, ack, data + i * kSegment, kSegment,
+				i == bad);
+		}
+		if (bad >= 0) {
+			usleep(20000);
+			send_tcp6(port, F_ACK, seq + bad * kSegment, ack,
+				data + bad * kSegment, kSegment, 0);
+		}
+		seq += sizeof(data);
+		size_t done = 0;
+		while (done < sizeof(got)) {
+			ssize_t n = recv(fd, got + done, sizeof(got) - done, 0);
+			if (n <= 0)
+				break;
+			done += n;
+		}
+		if (done != sizeof(got) || memcmp(got, data, done) != 0) {
+			fail(name, "round %d: %d of %d bytes, %s", round, (int)done,
+				(int)sizeof(got), done == sizeof(got) ? "wrong" : "missing");
+			close(fd);
+			return;
+		}
+		drain(5);
+	}
+	uint64_t merged = segments_coalesced() - before;
+	send_tcp6(port, F_RST | F_ACK, seq, ack, NULL, 0, 0);
+	close(fd);
+	if (merged < kRounds)
+		fail(name, "only %d of %d segments merged", (int)merged,
+			kRounds * kBurst);
+	else
+		pass(name, "%d of %d segments merged, all data right", (int)merged,
+			kRounds * kBurst);
+}
+
 /* ---- #130: ioctls ---- */
 
 static void
@@ -2953,6 +3091,8 @@ main(int argc, char** argv)
 			test_udp_empty();
 		else if (!strcmp(t, "ipv6ext"))
 			test_ipv6_ext();
+		else if (!strcmp(t, "gro6"))
+			test_gro6();
 		else
 			printf("unknown test %s\n", t);
 	}

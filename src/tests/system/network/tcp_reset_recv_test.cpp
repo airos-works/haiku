@@ -8,6 +8,7 @@
 	the fix the reader was woken, found the endpoint CLOSED with nothing
 	queued, and went back to sleep for good -- pkgman hung forever in its
 	HTTP thread when a server reset a download.
+	A recv() that comes after the reset gets the same; it lost the data.
 */
 
 
@@ -163,6 +164,28 @@ main()
 
 	// MSG_WAITALL wants more than arrived: the partial data, then the error
 	run("waitall", MSG_WAITALL, kPartialSize, kPartialSize, 0);
+
+	// recv() is called only after the reset: the same
+	{
+		int client, server;
+		connected_pair(client, server);
+		char data[kPartialSize] = {};
+		if (send(server, data, sizeof(data), 0) != (ssize_t)sizeof(data))
+			perror("send");
+		usleep(100000);
+		reset(server);
+		usleep(100000);
+
+		ReadResult result = { client, 0, 0, 0, 0, 0, false };
+		timeval timeout = { 5, 0 };
+		setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+		reader(&result);
+		check("late", "first recv()", result.first, result.firstError,
+			kPartialSize, 0);
+		check("late", "second recv()", result.second, result.secondError, -1,
+			ECONNRESET);
+		close(client);
+	}
 
 	if (sFailures != 0) {
 		printf("%d failure(s)\n", sFailures);

@@ -210,12 +210,15 @@ ethernet_up(net_device *_device)
 		uint32 offload = 0;
 		if (device->supports_net_buffer
 			&& ioctl(device->fd, ETHER_GET_OFFLOAD, &offload,
-				sizeof(offload)) == 0
-			&& (offload & ETHER_OFFLOAD_TX_CHECKSUM_IPV4) != 0) {
+				sizeof(offload)) != 0)
+			offload = 0;
+		if ((offload & ETHER_OFFLOAD_TX_CHECKSUM_IPV4) != 0) {
 			device->offload |= NET_DEVICE_OFFLOAD_TX_CHECKSUM_IPV4;
 			if ((offload & ETHER_OFFLOAD_TCP_SEGMENTATION_IPV4) != 0)
 				device->offload |= NET_DEVICE_OFFLOAD_TCP_SEGMENTATION_IPV4;
 		}
+		if ((offload & ETHER_COUNTS_SENT) != 0)
+			device->offload |= NET_DEVICE_COUNTS_SENT;
 	}
 
 	if (ioctl(device->fd, ETHER_GETFRAMESIZE, &device->frame_size, sizeof(uint32)) < 0) {
@@ -354,6 +357,17 @@ ethernet_send_data(net_device *_device, net_buffer *buffer)
 	if (allocated)
 		gBufferModule->free(allocated);
 	return B_OK;
+}
+
+
+/*!	Has the driver look for frames that were sent, see net_send_account. */
+void
+ethernet_reclaim_sent(net_device *_device)
+{
+	ethernet_device *device = (ethernet_device *)_device;
+
+	if (device->fd != -1)
+		ioctl(device->fd, ETHER_RECLAIM_SENT, NULL, 0);
 }
 
 
@@ -570,6 +584,7 @@ net_device_module_info sEthernetModule = {
 	ethernet_add_multicast,
 	ethernet_remove_multicast,
 	ethernet_receive_data_batch,
+	ethernet_reclaim_sent,
 };
 
 module_info *modules[] = {

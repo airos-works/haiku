@@ -79,7 +79,9 @@ public:
 
 private:
 			void		_StartPersistTimer();
-			size_t		_SendSpace() const;
+			size_t		_SendSpace();
+			size_t		_SendQueueFree();
+			size_t		_ReceiveQueueFree() const;
 			void		_FillInfo(tcp_info& info) const;
 			void		_EnterTimeWait();
 			void		_UpdateTimeWait();
@@ -150,6 +152,8 @@ private:
 			void		_SendProbe();
 			uint64		_PacingRate() const;
 			bool		_PacingAllows(uint32 bytes);
+			net_device*	_SendDevice() const;
+			bool		_DeviceAllows();
 			void		_DuplicateAcknowledge(tcp_segment_header& segment);
 			bool		_UpdateScoreboard(const tcp_segment_header& segment);
 			void		_PruneScoreboard();
@@ -186,6 +190,8 @@ private:
 	EndpointManager* fManager;
 	uid_t			fPortOwner;
 		// who bound the socket, see EndpointManager::_CanSharePort()
+	bool			fLocalAddressSelected;
+		// by the route of the connection, not by bind()
 	ConditionVariable
 					fReceiveCondition;
 	ConditionVariable
@@ -343,6 +349,19 @@ private:
 	bigtime_t		fPacingTime;
 	int64			fPacingBudget;
 		// bytes the pacing lets out now (RFC 9002-style token bucket)
+	net_send_account* fSendAccount;
+		// the data of this connection the device has not sent yet
+	bigtime_t		fDeviceWaitStart;
+	int32			fDeviceWaitBytes;
+		// since when the connection waits for the device to send this much,
+		// 0 if it does not
+	bool			fDeviceTellsLate;
+		// no device told that it sent anything for longer than the data
+		// should wait there
+	uint8			fDeviceLimitShift;
+	bigtime_t		fDeviceLimitRaised;
+		// how often the limit was doubled, because the device ran dry or did
+		// not tell that it sent anything, and when that was last
 	net_timer		fDelayedAcknowledgeTimer;
 	net_timer		fTimeWaitTimer;
 	net_timer		fKeepAliveTimer;

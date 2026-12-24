@@ -24,6 +24,7 @@
 #include <AutoDeleter.h>
 #include <team.h>
 #include <util/AutoLock.h>
+#include <util/AVLTree.h>
 #include <util/list.h>
 #include <WeakReferenceable.h>
 
@@ -61,7 +62,18 @@ static const uint32 kMaxSocketBufferSize = 16 * 1024 * 1024;
 struct net_socket_private;
 typedef DoublyLinkedList<net_socket_private> SocketList;
 
-struct net_socket_private : net_socket,
+struct SocketTreeDefinition {
+	typedef uint32				Key;
+	typedef net_socket_private	Value;
+
+	AVLTreeNode* GetAVLTreeNode(net_socket_private* socket) const;
+	net_socket_private* GetValue(AVLTreeNode* node) const;
+	int Compare(uint32 id, const net_socket_private* socket) const;
+	int Compare(const net_socket_private* a, const net_socket_private* b) const;
+};
+typedef AVLTree<SocketTreeDefinition> SocketTree;
+
+struct net_socket_private : net_socket, AVLTreeNode,
 		DoublyLinkedListLinkImpl<net_socket_private>,
 		BWeakReferenceable {
 	net_socket_private();
@@ -82,8 +94,40 @@ struct net_socket_private : net_socket,
 	mutex						lock;
 
 	bool						is_connected;
-	bool						is_in_socket_list;
+	bool						is_in_socket_tree;
+
+	uint32						id;
+		// its key in sSockets
 };
+
+
+inline AVLTreeNode*
+SocketTreeDefinition::GetAVLTreeNode(net_socket_private* socket) const
+{
+	return socket;
+}
+
+
+inline net_socket_private*
+SocketTreeDefinition::GetValue(AVLTreeNode* node) const
+{
+	return static_cast<net_socket_private*>(node);
+}
+
+
+inline int
+SocketTreeDefinition::Compare(uint32 id, const net_socket_private* socket) const
+{
+	return id < socket->id ? -1 : id > socket->id ? 1 : 0;
+}
+
+
+inline int
+SocketTreeDefinition::Compare(const net_socket_private* a,
+	const net_socket_private* b) const
+{
+	return Compare(a->id, b);
+}
 
 
 int socket_bind(net_socket* socket, const struct sockaddr* address,
@@ -93,7 +137,10 @@ int socket_setsockopt(net_socket* socket, int level, int option,
 ssize_t socket_read_avail(net_socket* socket);
 bool socket_acquire(net_socket* socket);
 
-static SocketList sSocketList;
+static SocketTree sSockets;
+	// all sockets but those that wait to be accepted, in the order they came,
+	// so that socket_get_next_stat() finds where to go on
+static uint32 sLastSocketID;
 static mutex sSocketLock;
 static mutex sParentLock;
 	// guards net_socket_private::parent for readers that do not hold the
@@ -104,6 +151,20 @@ static mutex sParentLock;
 static const int32 kMinSocketBufferSize = 1024;
 
 
+/*!	You must hold sSocketLock when calling this function. */
+static void
+add_socket(net_socket_private* socket)
+{
+	do {
+		// 0 is where socket_get_next_stat() starts, and its cookie is the
+		// ID after the socket's
+		if (++sLastSocketID == UINT32_MAX)
+			sLastSocketID = 1;
+		socket->id = sLastSocketID;
+	} while (sSockets.Insert(socket) != B_OK);
+}
+
+
 net_socket_private::net_socket_private()
 	:
 	owner(-1),
@@ -111,7 +172,7 @@ net_socket_private::net_socket_private()
 	child_count(0),
 	select_pool(NULL),
 	is_connected(false),
-	is_in_socket_list(false)
+	is_in_socket_tree(false)
 {
 	first_protocol = NULL;
 	first_info = NULL;
@@ -119,6 +180,7 @@ net_socket_private::net_socket_private()
 	linger = 0;
 	bound_to_device = 0;
 	error = 0;
+	send_size_limit = 0;
 
 	address.ss_len = 0;
 	peer.ss_len = 0;
@@ -142,9 +204,9 @@ net_socket_private::~net_socket_private()
 	if (parent != NULL)
 		panic("socket still has a parent!");
 
-	if (is_in_socket_list) {
+	if (is_in_socket_tree) {
 		MutexLocker _(sSocketLock);
-		sSocketList.Remove(this);
+		sSockets.Remove(this);
 	}
 
 	mutex_lock(&lock);
@@ -168,17 +230,17 @@ net_socket_private::~net_socket_private()
 void
 net_socket_private::RemoveFromParent()
 {
-	ASSERT(!is_in_socket_list && parent != NULL);
+	ASSERT(!is_in_socket_tree && parent != NULL);
 
 	mutex_lock(&sParentLock);
 	parent = NULL;
 	mutex_unlock(&sParentLock);
 
 	mutex_lock(&sSocketLock);
-	sSocketList.Add(this);
+	add_socket(this);
 	mutex_unlock(&sSocketLock);
 
-	is_in_socket_list = true;
+	is_in_socket_tree = true;
 
 	ReleaseReference();
 }
@@ -474,7 +536,7 @@ dump_sockets(int argc, char** argv)
 {
 	kprintf("address        kind  owner protocol   module_info parent\n");
 
-	SocketList::Iterator iterator = sSocketList.GetIterator();
+	SocketTree::Iterator iterator = sSockets.GetIterator();
 	while (net_socket_private* socket = iterator.Next()) {
 		print_socket_line(socket, "");
 
@@ -515,10 +577,10 @@ socket_open(int family, int type, int protocol, net_socket** _socket)
 	}
 
 	socket->owner = team_get_current_team_id();
-	socket->is_in_socket_list = true;
+	socket->is_in_socket_tree = true;
 
 	mutex_lock(&sSocketLock);
-	sSocketList.Add(socket);
+	add_socket(socket);
 	mutex_unlock(&sSocketLock);
 
 	*_socket = socket;
@@ -677,30 +739,22 @@ socket_get_next_stat(uint32* _cookie, int family, struct net_stat* stat)
 {
 	MutexLocker locker(sSocketLock);
 
-	net_socket_private* socket = NULL;
-	SocketList::Iterator iterator = sSocketList.GetIterator();
-	uint32 cookie = *_cookie;
-	uint32 count = 0;
+	// the cookie is the smallest ID the socket may have
+	// TODO: also traverse the pending connections
+	net_socket_private* socket = sSockets.FindClosest(*_cookie, false);
+	while (socket != NULL) {
+		// A socket whose last reference is gone is waiting for sSocketLock to
+		// leave the tree.
+		if ((family == -1 || family == socket->family)
+			&& socket_acquire(socket))
+			break;
 
-	while (true) {
-		socket = iterator.Next();
-		if (socket == NULL)
-			return B_ENTRY_NOT_FOUND;
-
-		// TODO: also traverse the pending connections
-		if (count == cookie) {
-			// A socket whose last reference is gone is waiting for
-			// sSocketLock to leave the list; the next one takes its place.
-			if (socket_acquire(socket))
-				break;
-			continue;
-		}
-
-		if (family == -1 || family == socket->family)
-			count++;
+		socket = sSockets.Next(socket);
 	}
+	if (socket == NULL)
+		return B_ENTRY_NOT_FOUND;
 
-	*_cookie = count + 1;
+	*_cookie = socket->id + 1;
 
 	stat->family = socket->family;
 	stat->type = socket->type;
@@ -788,7 +842,7 @@ spawn_child(net_socket* _parent, net_socket** _socket, bool completed)
 	socket->send = parent->send;
 	socket->receive = parent->receive;
 	socket->options = parent->options & (SO_KEEPALIVE | SO_DONTROUTE | SO_LINGER
-		| SO_OOBINLINE | SO_REUSEPORT);
+		| SO_OOBINLINE | SO_REUSEADDR | SO_REUSEPORT);
 	socket->linger = parent->linger;
 	socket->owner = parent->owner;
 	memcpy(&socket->address, &parent->address, parent->address.ss_len);
@@ -1946,7 +2000,7 @@ socket_std_ops(int32 op, ...)
 	switch (op) {
 		case B_MODULE_INIT:
 		{
-			new (&sSocketList) SocketList;
+			new (&sSockets) SocketTree;
 			mutex_init(&sSocketLock, "socket list");
 			mutex_init(&sParentLock, "socket parent");
 
@@ -1957,7 +2011,7 @@ socket_std_ops(int32 op, ...)
 			return B_OK;
 		}
 		case B_MODULE_UNINIT:
-			ASSERT(sSocketList.IsEmpty());
+			ASSERT(sSockets.IsEmpty());
 			mutex_destroy(&sSocketLock);
 			mutex_destroy(&sParentLock);
 

@@ -11,6 +11,7 @@
 
 #include "TCPEndpoint.h"
 
+#include <net/if_media.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/tcp.h>
@@ -534,6 +535,7 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	ProtocolSocket(socket),
 	fManager(NULL),
 	fPortOwner(0),
+	fLocalAddressSelected(false),
 	fOptions(0),
 	fNotSentLowWaterMark(0),
 	fTotalRetransmits(0),
@@ -630,6 +632,12 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	gStackModule->init_timer(&fPacingTimer, TCPEndpoint::_PacingTimer, this);
 	fPacingTime = 0;
 	fPacingBudget = 0;
+	fSendAccount = NULL;
+	fDeviceWaitStart = 0;
+	fDeviceWaitBytes = 0;
+	fDeviceTellsLate = false;
+	fDeviceLimitShift = 0;
+	fDeviceLimitRaised = 0;
 	gStackModule->init_timer(&fRetransmitTimer, TCPEndpoint::_RetransmitTimer,
 		this);
 	gStackModule->init_timer(&fDelayedAcknowledgeTimer,
@@ -690,6 +698,8 @@ TCPEndpoint::~TCPEndpoint()
 
 	mutex_destroy(&fLock);
 
+	gBufferModule->put_send_account(fSendAccount);
+		// (buffers still in the device keep it alive)
 	gDatalinkModule->put_route(Domain(), fRoute);
 }
 
@@ -1083,7 +1093,7 @@ TCPEndpoint::SendData(net_buffer *buffer)
 
 	while (left > 0) {
 		// (an SO_SNDLOWAT of 0 still needs room for a byte to go on)
-		while (fSendQueue.Free() < min_c(
+		while (_SendQueueFree() < min_c(
 				max_c((size_t)socket->send.low_water_mark, (size_t)1),
 				fSendQueue.Size())) {
 			// initiate a send before waiting
@@ -1103,7 +1113,7 @@ TCPEndpoint::SendData(net_buffer *buffer)
 				return EPIPE;
 		}
 
-		size_t size = fSendQueue.Free();
+		size_t size = _SendQueueFree();
 		if (size < left) {
 			// we need to split the original buffer
 			net_buffer* clone = gBufferModule->clone(buffer, false);
@@ -1193,7 +1203,9 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 
 	*_buffer = NULL;
 
-	if (fState == CLOSED || fState == LISTEN) {
+	// what arrived before a reset can still be read
+	if (fState == LISTEN
+		|| (fState == CLOSED && fReceiveQueue.Available() == 0)) {
 		if (socket->error != B_OK)
 			return socket->error;
 		return ENOTCONN;
@@ -1247,8 +1259,12 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 		if (fReceiveQueue.Available() > 0) {
 			if (fReceiveQueue.Available() >= dataNeeded
 				|| (fReceiveQueue.PushedData() > 0
-					&& fReceiveQueue.PushedData() >= fReceiveQueue.Available()))
+					&& fReceiveQueue.PushedData() >= fReceiveQueue.Available())
+				|| (fReceiveQueue.IsContiguous()
+					&& _ReceiveQueueFree() < fReceiveMaxSegmentSize)) {
+				// (in the last case, no more fits into the queue)
 				break;
+			}
 		} else if (fState == FINISH_RECEIVED) {
 			// ``If no text is awaiting delivery, the RECEIVE will
 			//   get a Connection closing''.
@@ -1863,7 +1879,7 @@ TCPEndpoint::_MarkEstablished()
 		release_sem_etc(fAcceptSemaphore, 1, B_DO_NOT_RESCHEDULE);
 
 	fSendCondition.NotifyAll();
-	gSocketModule->notify(socket, B_SELECT_WRITE, fSendQueue.Free());
+	gSocketModule->notify(socket, B_SELECT_WRITE, _SendQueueFree());
 }
 
 
@@ -2486,7 +2502,8 @@ TCPEndpoint::_UpdateSendBuffer()
 	if (target <= fSendQueue.Size())
 		return;
 
-	if (low_resource_state(B_KERNEL_RESOURCE_MEMORY) != B_NO_LOW_RESOURCE)
+	if (low_resource_state(B_KERNEL_RESOURCE_MEMORY) != B_NO_LOW_RESOURCE
+		|| BufferQueue::IsMemoryTight())
 		return;
 
 	fSendQueue.SetMaxBytes(target);
@@ -2550,7 +2567,8 @@ TCPEndpoint::_UpdateReceiveBuffer()
 	fReceiveSizingReference = fReceiveNext;
 
 	// TODO: add low_resource hook to reduce window sizes.
-	if (low_resource_state(B_KERNEL_RESOURCE_MEMORY) != B_NO_LOW_RESOURCE)
+	if (low_resource_state(B_KERNEL_RESOURCE_MEMORY) != B_NO_LOW_RESOURCE
+		|| BufferQueue::IsMemoryTight())
 		return;
 
 	// Target a window large enough to fit one second of traffic.
@@ -2624,7 +2642,8 @@ TCPEndpoint::_NotifyReader()
 void
 TCPEndpoint::_NotifyWriter()
 {
-	if (fSendQueue.Free() >= net_socket_send_low_water(socket))
+	const size_t free = _SendQueueFree();
+	if (free >= net_socket_send_low_water(socket))
 		fSendCondition.NotifyAll();
 	gSocketModule->notify(socket, B_SELECT_WRITE, _SendSpace());
 }
@@ -2635,13 +2654,45 @@ TCPEndpoint::_NotifyWriter()
 	still change its mind about what to send next.
 */
 size_t
-TCPEndpoint::_SendSpace() const
+TCPEndpoint::_SendSpace()
 {
 	if (fNotSentLowWaterMark != 0
 		&& fSendQueue.Available(fSendMax) >= fNotSentLowWaterMark)
 		return 0;
 
-	return fSendQueue.Free();
+	return _SendQueueFree();
+}
+
+
+/*!	What the receive queue has room for: less than its size allows for when
+	memory is tight, but always enough for SO_RCVLOWAT. Nothing that would be
+	refused, see BufferQueue::MemoryExceeded().
+*/
+size_t
+TCPEndpoint::_ReceiveQueueFree() const
+{
+	const size_t minimum = socket->receive.low_water_mark;
+	if (fReceiveQueue.MemoryExceeded(true, minimum))
+		return 0;
+
+	// What waits behind a gap lies within the window.
+	const size_t size = fReceiveQueue.CurrentSize(minimum);
+	const size_t used = fReceiveQueue.Available();
+	return size > used ? size - used : 0;
+}
+
+
+/*!	What the send queue has room for: less than its size allows for when memory
+	is tight, but always enough for SO_SNDLOWAT once everything is
+	acknowledged. Tells the socket about it, too, which decides by the size of
+	the queue when it is writable.
+*/
+size_t
+TCPEndpoint::_SendQueueFree()
+{
+	const size_t size = fSendQueue.CurrentSize(socket->send.low_water_mark);
+	socket->send_size_limit = size;
+	return size > fSendQueue.Used() ? size - fSendQueue.Used() : 0;
 }
 
 
@@ -2929,6 +2980,12 @@ TCPEndpoint::_ListenReceive(tcp_segment_header& segment, net_buffer* buffer)
 
 	// TODO: drop broadcast/multicast
 
+	if (!BufferQueue::CanAddConnection()) {
+		// The peer tries again. The connections there are come first.
+		NET_STAT_INC(gStackModule, tcp_connections_refused);
+		return DROP;
+	}
+
 	// spawn new endpoint for accept()
 	net_socket* newSocket;
 	if (gSocketModule->spawn_pending_socket(socket, &newSocket) < B_OK) {
@@ -3102,7 +3159,8 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		} else if (segment.acknowledge == fSendUnacknowledged
 			&& fReceiveQueue.IsContiguous()
 			&& fReceiveQueue.Free() >= segmentLength
-			&& !fReceiveQueue.MemoryExceeded(true)
+			&& !fReceiveQueue.MemoryExceeded(true,
+				socket->receive.low_water_mark)
 			&& (fFlags & FLAG_NO_RECEIVE) == 0) {
 			if (_AddData(segment, buffer))
 				_NotifyReader();
@@ -3215,13 +3273,15 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		return DROP;
 	}
 
-	if (fState == FINISH_ACKNOWLEDGED
+	if (fState == FINISH_ACKNOWLEDGED && (fFlags & FLAG_CLOSED) != 0
 		&& segment.AcknowledgeOnly()
 		&& (fReceiveMaxAdvertised - fReceiveNext).Number() == 0
 		&& segmentLength == 0
 		&& segment.acknowledge == fSendUnacknowledged) {
 		// reset the connection - received another ack packet
 		// while finish acknowledged and zero receive window
+		// Only if the socket was closed, and nobody will ever make room: after
+		// a shutdown(SHUT_WR), the program still reads what is in the queue.
 		return DROP | RESET;
 	}
 
@@ -3326,6 +3386,14 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		// Our current send window is less than a segment wide, and the new one
 		// is larger, so trigger a send in case there's anything to be sent.
 		action |= SEND_QUEUED;
+
+		if (fSendWindow == 0 && fSendUnacknowledged < fSendMax
+			&& !gStackModule->is_timer_active(&fRetransmitTimer)) {
+			// What was sent before the window closed was dropped, and
+			// nothing but the persist timer has been running since.
+			fSendNext = fSendUnacknowledged;
+			fDuplicateAcknowledgeCount = 0;
+		}
 	}
 
 	fSendWindow = advertisedWindow;
@@ -3355,8 +3423,11 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		}
 
 		if (segment.acknowledge == fSendUnacknowledged) {
+			// (With a closed window, this answers a probe, or data that had
+			// no room any more.)
 			if (buffer->size == 0
-				&& (advertisedWindow == previousSendWindow || reported)
+				&& ((advertisedWindow == previousSendWindow
+						&& advertisedWindow > 0) || reported)
 				&& (segment.flags & TCP_FLAG_FINISH) == 0 && fSendUnacknowledged != fSendMax) {
 				TRACE("Receive(): duplicate ack!");
 				_DuplicateAcknowledge(segment);
@@ -3424,15 +3495,20 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 	const bool inSequence = segment.sequence <= fReceiveNext;
 	// (What nobody will read isn't queued, but still acknowledged below.)
 	const bool memoryExceeded = bufferSize > 0 && _ShouldReceive()
-		&& fReceiveQueue.MemoryExceeded(inSequence);
+		&& fReceiveQueue.MemoryExceeded(inSequence,
+			socket->receive.low_water_mark);
 
 	if ((bufferSize > 0 || (segment.flags & TCP_FLAG_FINISH) != 0)
 		&& _ShouldReceive() && !memoryExceeded)
 		notify = _AddData(segment, buffer);
 	else if (memoryExceeded) {
-		if (inSequence)
+		if (inSequence) {
 			NET_STAT_INC(gStackModule, tcp_out_of_window_drops);
-		else
+			// Take back the window: the peer then waits for the update that
+			// is sent once the application has read something, instead of
+			// trying again after longer and longer timeouts.
+			fReceiveMaxAdvertised = fReceiveNext;
+		} else
 			NET_STAT_INC(gStackModule, tcp_out_of_order_drops);
 		action = (action & ~KEEP) | DROP | IMMEDIATE_ACKNOWLEDGE;
 		segment.flags &= ~TCP_FLAG_FINISH;
@@ -3701,10 +3777,18 @@ TCPEndpoint::_PrepareSendSegment()
 		fDuplicateSackLeft = fDuplicateSackRight;
 	}
 
-	size_t availableBytes = fReceiveQueue.Free();
-	// window size must remain same for duplicate acknowledgements
-	if (!fReceiveQueue.IsContiguous())
-		availableBytes = (fReceiveMaxAdvertised - fReceiveNext).Number();
+	size_t availableBytes = _ReceiveQueueFree();
+	if (fReceiveNext < fReceiveMaxAdvertised) {
+		const size_t offered = (fReceiveMaxAdvertised - fReceiveNext).Number();
+		if (!fReceiveQueue.IsContiguous()) {
+			// window size must remain same for duplicate acknowledgements
+			availableBytes = offered;
+		} else {
+			// when memory is tight, don't take back what the peer was offered
+			availableBytes = max_c(availableBytes,
+				min_c(fReceiveQueue.Free(), offered));
+		}
+	}
 	segment.SetAdvertisedWindow(availableBytes, fReceiveWindowShift);
 
 	segment.acknowledge = fReceiveNext.Number();
@@ -3754,15 +3838,22 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 
 	// Leave the checksum to a device that can compute it. A segment to this
 	// machine does not leave its memory, and nobody looks at the checksum.
+	net_device* device = _SendDevice();
 	if (fRoute != NULL && (fRoute->flags & RTF_LOCAL) != 0) {
 		buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_OFFLOAD;
-	} else if (fRoute != NULL && fRoute->interface_address != NULL
-		&& fRoute->interface_address->interface != NULL
-		&& fRoute->interface_address->interface->device != NULL
-		&& (fRoute->interface_address->interface->device->offload
-			& NET_DEVICE_OFFLOAD_TX_CHECKSUM_IPV4) != 0
+	} else if (device != NULL
+		&& (device->offload & NET_DEVICE_OFFLOAD_TX_CHECKSUM_IPV4) != 0
 		&& Domain()->family == AF_INET) {
 		buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_OFFLOAD;
+	}
+
+	if (device != NULL && size > 0
+		&& (device->offload & NET_DEVICE_COUNTS_SENT) != 0) {
+		// see _DeviceAllows()
+		if (fSendAccount == NULL)
+			fSendAccount = gBufferModule->create_send_account();
+		if (fSendAccount != NULL)
+			gBufferModule->charge_send_account(fSendAccount, buffer);
 	}
 
 	status_t status = add_tcp_header(AddressModule(), segment, buffer);
@@ -3864,9 +3955,11 @@ TCPEndpoint::_ShouldSendSegment(tcp_segment_header& segment, uint32 length,
 
 		// if the window opened by at least the maximum segment size, or half
 		// the maximum buffer size, we send a window update (RFC 1122,
-		// 4.2.3.3: min(RCV.BUFF/2, Eff.snd.MSS))
-		if (window >= fReceiveMaxSegmentSize
-			|| window >= (socket->receive.buffer_size >> 1))
+		// 4.2.3.3: min(RCV.BUFF/2, Eff.snd.MSS)); the buffer can be smaller
+		// than a segment when memory is tight
+		const size_t size = min_c((size_t)socket->receive.buffer_size,
+			fReceiveQueue.CurrentSize(socket->receive.low_water_mark));
+		if (window >= fReceiveMaxSegmentSize || window >= (size >> 1))
 			return true;
 	}
 
@@ -4093,13 +4186,11 @@ TCPEndpoint::_SendQueued(bool force)
 	// A device that segments TCP gets up to NET_DEVICE_MAX_OFFLOAD_SIZE in
 	// one buffer, a whole number of segments; not for retransmissions, nor
 	// in fast recovery (airos-works/haiku#124)
+	net_device* device = _SendDevice();
 	const bool segmentation = !retransmit && fDuplicateAcknowledgeCount == 0
 		&& fState == ESTABLISHED && Domain()->family == AF_INET
-		&& fRoute != NULL && fRoute->interface_address != NULL
-		&& fRoute->interface_address->interface != NULL
-		&& fRoute->interface_address->interface->device != NULL
-		&& (fRoute->interface_address->interface->device->offload
-			& NET_DEVICE_OFFLOAD_TCP_SEGMENTATION_IPV4) != 0;
+		&& device != NULL
+		&& (device->offload & NET_DEVICE_OFFLOAD_TCP_SEGMENTATION_IPV4) != 0;
 
 	do {
 		uint32 optionsLength = tcp_options_length(segment);
@@ -4163,6 +4254,14 @@ TCPEndpoint::_SendQueued(bool force)
 				&& !gStackModule->is_timer_active(&fPersistTimer)
 				&& !gStackModule->is_timer_active(&fRetransmitTimer))
 				_StartPersistTimer();
+			break;
+		}
+
+		// Data stays here while enough of it waits in the device. What has
+		// to be sent again does not wait: it is little, and overdue.
+		if (!force && !retransmit && segmentLength > 0 && !_DeviceAllows()) {
+			// it is not the window that holds it back
+			fCongestionWindowLimited = false;
 			break;
 		}
 
@@ -4252,16 +4351,16 @@ TCPEndpoint::_MaxSegmentSize(const sockaddr* address) const
 status_t
 TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 {
-	if (fRoute == NULL) {
-		fRoute = gDatalinkModule->get_route(Domain(), peer);
-		if (fRoute == NULL)
-			return ENETUNREACH;
+	// the socket may have been connected to somewhere else before
+	gDatalinkModule->put_route(Domain(), fRoute);
+	fRoute = gDatalinkModule->get_route(Domain(), peer);
+	if (fRoute == NULL)
+		return ENETUNREACH;
 
-		if ((fRoute->flags & RTF_LOCAL) != 0)
-			fFlags |= FLAG_LOCAL;
-		else
-			fFlags &= ~FLAG_LOCAL;
-	}
+	if ((fRoute->flags & RTF_LOCAL) != 0)
+		fFlags |= FLAG_LOCAL;
+	else
+		fFlags &= ~FLAG_LOCAL;
 
 	// make sure connection does not already exist
 	sockaddr_storage storage;
@@ -4328,6 +4427,8 @@ TCPEndpoint::_Acknowledged(tcp_segment_header& segment)
 		fScoreboardKeptAtTimeout = false;
 		fRetransmitStart = 0;
 			// the peer makes progress, restart the give-up clock
+		if ((fFlags & FLAG_CLOSED) != 0 && !BufferQueue::IsMemoryTight())
+			_UpdateTimeWait();
 		uint32 flightSize = (fSendMax - fSendUnacknowledged).Number();
 		int32 expectedSamples = flightSize / (fSendMaxSegmentSize << 1);
 
@@ -4820,6 +4921,132 @@ TCPEndpoint::_PacingAllows(uint32 bytes)
 }
 
 
+//	#pragma mark - device queue
+
+
+// How long the data of a connection may wait in the device. Wireless devices
+// put many frames into one transmission and need some to choose from.
+static const bigtime_t kDeviceQueueTime = 2000;
+static const bigtime_t kWirelessQueueTime = 8000;
+// When a device that did not tell that anything was sent is given more.
+static const bigtime_t kDeviceStallTime = 10000;
+static const bigtime_t kWirelessStallTime = 50000;
+static const uint8 kMaxDeviceLimitShift = 12;
+// The most a connection gets because the device ran out of data: twice.
+static const uint8 kMaxDryLimitShift = 1;
+
+
+/*!	The device the connection sends with, NULL if there is none. */
+net_device*
+TCPEndpoint::_SendDevice() const
+{
+	if (fRoute == NULL || (fRoute->flags & RTF_LOCAL) != 0
+		|| fRoute->interface_address == NULL
+		|| fRoute->interface_address->interface == NULL)
+		return NULL;
+
+	return fRoute->interface_address->interface->device;
+}
+
+
+/*!	Whether the device has room for more of this connection's data; if not, the
+	pacing timer or the next acknowledgement tries again.
+
+	Without a limit, an upload filled the whole ring of the device, and
+	everything else waited behind it: a ping took 11 instead of 0.2 ms at
+	1 Gbit/s, and more on slower links. What the device cannot send now can as
+	well wait here, as with TCP small queues in Linux.
+
+	The device may be slow to tell what it sent (interrupt moderation, or it
+	only looks when it sends the next frame), and the connection must not stop
+	for that. What the peer acknowledged has left in any case. A device that
+	tells nothing for a while gets twice as much. So does one that ran out of
+	data while some was held back here: this thread came too late, or the
+	acknowledgements did. As with byte queue limits in Linux.
+
+	If a device tells about everything at once, and only every few milliseconds,
+	twice may not be enough: the rate estimated below then falls with what was
+	let out, again and again. Such a device gets more each time that happens.
+	(A link that is only slow finishes one frame after the other, those of this
+	connection or of others.)
+*/
+bool
+TCPEndpoint::_DeviceAllows()
+{
+	net_device* device = _SendDevice();
+	if (fSendAccount == NULL || device == NULL
+		|| (device->offload & NET_DEVICE_COUNTS_SENT) == 0)
+		return true;
+
+	const int32 queued = atomic_get(&fSendAccount->bytes);
+	const uint32 flight = (fSendMax - fSendUnacknowledged).Number();
+	const uint32 waiting = min_c((uint32)max_c(queued, (int32)0), flight);
+	const bigtime_t now = system_time();
+	const bool wireless = IFM_TYPE(device->media) == IFM_IEEE80211;
+	const bigtime_t queueTime = wireless ? kWirelessQueueTime
+		: kDeviceQueueTime;
+	if (waiting == 0 && fDeviceWaitStart != 0) {
+		const uint8 maxShift = fDeviceTellsLate
+			? kMaxDeviceLimitShift : kMaxDryLimitShift;
+		if (fDeviceLimitShift <= maxShift) {
+			fDeviceLimitShift = min_c(fDeviceLimitShift + 1, maxShift);
+			fDeviceLimitRaised = now;
+		}
+	}
+	if (waiting < 2 * fSendMaxSegmentSize || fSmoothedRTT <= 0) {
+		fDeviceWaitStart = 0;
+		return true;
+	}
+
+	// What is in flight takes a round trip, however long its queues are: that
+	// is what the path carries. (The congestion window can be much larger.)
+	const uint64 rate = max_c((uint64)flight * 1000000 / fSmoothedRTT,
+		(uint64)1);
+	uint64 limit = rate * queueTime / 1000000;
+	limit = max_c(limit, 2 * (uint64)fSendMaxSegmentSize)
+		<< fDeviceLimitShift;
+
+	if (waiting < limit) {
+		fDeviceWaitStart = 0;
+		if (fDeviceLimitShift > 0 && now - fDeviceLimitRaised > 1000000) {
+			// it may have been the link, not the device
+			fDeviceLimitShift--;
+			fDeviceLimitRaised = now;
+		}
+		return true;
+	}
+
+	const bigtime_t drainTime = (bigtime_t)(waiting * 1000000ULL / rate);
+	if (fDeviceWaitStart == 0 || queued != fDeviceWaitBytes) {
+		fDeviceWaitStart = now;
+		fDeviceWaitBytes = queued;
+		fDeviceTellsLate = false;
+	} else if (now - fDeviceWaitStart > 4 * drainTime
+			+ (wireless ? kWirelessStallTime : kDeviceStallTime)) {
+		if (fDeviceLimitShift < kMaxDeviceLimitShift)
+			fDeviceLimitShift++;
+		fDeviceLimitRaised = now;
+		fDeviceWaitStart = 0;
+		return true;
+	} else {
+		const bigtime_t since = max_c(fDeviceWaitStart,
+			gBufferModule->last_send_release());
+		if (now - since > queueTime + queueTime / 2)
+			fDeviceTellsLate = true;
+	}
+
+	if (!gStackModule->is_timer_active(&fPacingTimer)) {
+		// When half of the limit is left. The device may be faster than this
+		// connection was so far, and _PacingAllows() does not make up for
+		// more than a millisecond.
+		gStackModule->set_timer(&fPacingTimer, max_c((bigtime_t)100,
+			min_c((bigtime_t)((waiting - limit / 2) * 1000000ULL / rate),
+				(bigtime_t)1000)));
+	}
+	return false;
+}
+
+
 //	#pragma mark - tail loss probe (RFC 8985 7)
 
 
@@ -5076,6 +5303,13 @@ TCPEndpoint::_PacingTimer(net_timer* timer, void* _endpoint)
 		|| (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
 
+	if (endpoint->fDeviceWaitStart != 0) {
+		// waiting for the device, which may only look when it is asked to
+		net_device* device = endpoint->_SendDevice();
+		if (device != NULL && device->module->reclaim_sent != NULL)
+			device->module->reclaim_sent(device);
+	}
+
 	if ((endpoint->fFlags & (FLAG_RECOVERY | FLAG_OPTION_SACK_PERMITTED))
 			== (FLAG_RECOVERY | FLAG_OPTION_SACK_PERMITTED)) {
 		endpoint->fSendNext = endpoint->fSendMax;
@@ -5115,7 +5349,7 @@ TCPEndpoint::_PersistTimer(net_timer* timer, void* _endpoint)
 		// timer, and its expiry was taken for a loss, each time: the
 		// timeout doubled, the congestion window fell to one segment, and
 		// the back off below never ran (airos-works/haiku#173).
-		if (endpoint->fSendQueue.Available(endpoint->fSendNext) > 0)
+		if (endpoint->fSendQueue.Used() > 0)
 			endpoint->_SendKeepAlive();
 	} else {
 		// what was held back for a full segment's worth goes out now
@@ -5125,8 +5359,7 @@ TCPEndpoint::_PersistTimer(net_timer* timer, void* _endpoint)
 	// Keep probing, backing off, while the window stays closed and data
 	// waits: a lost window update used to stall the connection after the
 	// one probe (airos-works/haiku#125).
-	if (endpoint->fSendWindow == 0
-		&& endpoint->fSendQueue.Available(endpoint->fSendNext) > 0
+	if (endpoint->fSendWindow == 0 && endpoint->fSendQueue.Used() > 0
 		&& !gStackModule->is_timer_active(&endpoint->fPersistTimer)
 		&& !gStackModule->is_timer_active(&endpoint->fRetransmitTimer)) {
 		if (endpoint->fPersistShift < 6)
@@ -5238,6 +5471,17 @@ TCPEndpoint::MakeWayForNewConnection(const tcp_segment_header& segment)
 }
 
 
+/*!	The 2MSL timer. If the socket was closed, it also runs in the states before
+	TIME_WAIT, and ends the connection.
+
+	What the program wrote before it closed the socket may take longer than that
+	to send, though, and nobody would learn that the rest was thrown away. So
+	_Acknowledged() starts the timer again whenever the peer took some of it.
+	When it expires, the peer took nothing for the whole time, because its
+	window is closed, and gets a reset. Linux and FreeBSD limit this case as
+	well, with a similar time. While all connections together take too much
+	memory, the timer is not started again.
+*/
 /*static*/ void
 TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 {
@@ -5247,10 +5491,25 @@ TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 	MutexLocker locker(endpoint->fLock);
 	if (!locker.IsLocked() || (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
+	if (gStackModule->is_timer_active(timer)) {
+		// it was started again while this waited for the lock
+		return;
+	}
 
 	if ((endpoint->fFlags & FLAG_CLOSED) == 0) {
 		endpoint->fFlags |= FLAG_DELETE_ON_CLOSE;
 		return;
+	}
+
+	const tcp_state state = endpoint->fState;
+	if (state == FINISH_SENT || state == CLOSING
+		|| state == WAIT_FOR_FINISH_ACKNOWLEDGE) {
+		// not everything was acknowledged
+		endpoint->_CancelConnectionTimers();
+		endpoint->fState = CLOSED;
+		T(State(endpoint));
+		endpoint->fSendNext = endpoint->fSendMax;
+		endpoint->_SendReset(true);
 	}
 
 	endpoint->fFlags &= ~FLAG_CLOSED;
@@ -5335,5 +5594,8 @@ TCPEndpoint::Dump() const
 		fKeepAliveIdle, fKeepAliveInterval, fKeepAliveCount, fKeepAliveProbes);
 	kprintf("  congestion window: %" B_PRIu32 "\n", fCongestionWindow);
 	kprintf("  slow start threshold: %" B_PRIu32 "\n", fSlowStartThreshold);
+	kprintf("  waiting in the device: %" B_PRId32 " (limit raised %" B_PRIu8
+		" times)\n", fSendAccount != NULL ? fSendAccount->bytes : 0,
+		fDeviceLimitShift);
 }
 

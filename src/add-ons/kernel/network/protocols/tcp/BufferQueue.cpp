@@ -12,6 +12,8 @@
 #include <KernelExport.h>
 #include <arpa/inet.h>
 
+#include <kernel.h>
+
 
 //#define TRACE_BUFFER_QUEUE
 #ifdef TRACE_BUFFER_QUEUE
@@ -31,12 +33,22 @@ static const size_t kMaxMergedSize = 1600;
 	// what fits into a buffer that has a single block of memory; two buffers
 	// that are smaller together are merged
 
+static const size_t kMinQueueMemory = 64 * 1024;
+	// what a queue may always take, no matter what the others do
+static const size_t kReserveSize = 16 * 1024;
+	// a queue asks for this much at once, as sMemory is shared by all CPUs
+
+int64 BufferQueue::sMemory = 0;
+int64 BufferQueue::sMemoryTight = INT64_MAX;
+int64 BufferQueue::sMemoryLimit = INT64_MAX;
+
 
 BufferQueue::BufferQueue(size_t maxBytes)
 	:
 	fMaxBytes(maxBytes),
 	fNumBytes(0),
 	fMemory(0),
+	fReserved(0),
 	fContiguousBytes(0),
 	fFirstSequence(0),
 	fLastSequence(0),
@@ -55,6 +67,104 @@ BufferQueue::~BufferQueue()
 	while ((buffer = fList.RemoveHead()) != NULL) {
 		gBufferModule->free(buffer);
 	}
+
+	fMemory = 0;
+	_UpdateReserved();
+}
+
+
+/*!	Sets the limits for the memory of all connections together, by the memory
+	of the machine. From a sixteenth of it on, connections share what there is:
+	buffers stop growing, windows get smaller, and data that arrives ahead of
+	its turn is dropped. From an eighth on, each queue can only have
+	kMinQueueMemory, and at half as much again no new connections are accepted.
+	Every connection can go on with that, if slowly.
+*/
+/*static*/ void
+BufferQueue::InitMemoryLimits()
+{
+	system_info info;
+	if (get_system_info(&info) != B_OK)
+		return;
+
+	const int64 memory = (int64)info.max_pages * B_PAGE_SIZE;
+	sMemoryTight = memory / 16;
+	sMemoryLimit = memory / 8;
+}
+
+
+/*static*/ bool
+BufferQueue::IsMemoryTight()
+{
+	return atomic_get64(&sMemory) > sMemoryTight;
+}
+
+
+/*static*/ bool
+BufferQueue::IsMemoryExhausted()
+{
+	return atomic_get64(&sMemory) > sMemoryLimit;
+}
+
+
+/*static*/ bool
+BufferQueue::CanAddConnection()
+{
+	return atomic_get64(&sMemory) <= sMemoryLimit + sMemoryLimit / 2;
+}
+
+
+/*static*/ void
+BufferQueue::DumpMemory()
+{
+	kprintf("memory of all queues: %" B_PRId64 " KB (tight at %" B_PRId64
+		" KB, limit %" B_PRId64 " KB)\n", sMemory / 1024, sMemoryTight / 1024,
+		sMemoryLimit / 1024);
+}
+
+
+/*!	How much data the queue should hold: Size(), but less when all connections
+	together take much memory. It is never less than the \a minimum, or what the
+	application waits for would not come.
+*/
+size_t
+BufferQueue::CurrentSize(size_t minimum) const
+{
+	const int64 memory = atomic_get64(&sMemory);
+	if (memory <= sMemoryTight)
+		return fMaxBytes;
+
+	return min_c(fMaxBytes, max_c(minimum,
+		(size_t)(memory > sMemoryLimit ? 16 * 1024 : 65535)));
+}
+
+
+/*!	Whether the buffers take so much more memory than the size of the queue
+	allows for that nothing should be added. This is not the case for any
+	segment sizes a peer normally sends, as small ones are merged: the worst of
+	those take less than six times their size.
+	Data that is next \a inSequence gets a higher limit, so that there is always
+	room for the segment that closes a gap and lets the rest be read. As long as
+	there is nothing to read, it is never refused: reading could not make room
+	(SO_RCVBUF may have shrunk the queue below what waits behind the gap).
+	The same goes for the memory of all queues together, as long as the queue can
+	hold the \a minimum the application waits for.
+*/
+bool
+BufferQueue::MemoryExceeded(bool inSequence, size_t minimum) const
+{
+	if (inSequence && fContiguousBytes == 0)
+		return false;
+
+	const size_t limit = 4 * fMaxBytes + 256 * 1024;
+	if (fMemory > (inSequence ? 2 * limit : limit))
+		return true;
+
+	if (fMemory <= kMinQueueMemory)
+		return false;
+	if (inSequence)
+		return fContiguousBytes >= minimum && IsMemoryExhausted();
+	return IsMemoryTight();
 }
 
 
@@ -104,6 +214,21 @@ BufferQueue::_Charge(net_buffer* buffer)
 {
 	buffer->queue_memory = gBufferModule->memory_size(buffer);
 	fMemory += buffer->queue_memory;
+	_UpdateReserved();
+}
+
+
+void
+BufferQueue::_UpdateReserved()
+{
+	if (fMemory > fReserved || fReserved - fMemory > 2 * kReserveSize
+		|| fMemory == 0) {
+		const size_t reserved = ROUNDUP(fMemory, kReserveSize);
+		if (reserved != fReserved) {
+			atomic_add64(&sMemory, (int64)reserved - (int64)fReserved);
+			fReserved = reserved;
+		}
+	}
 }
 
 
@@ -112,6 +237,7 @@ void
 BufferQueue::_Free(net_buffer* buffer)
 {
 	fMemory -= buffer->queue_memory;
+	_UpdateReserved();
 	gBufferModule->free(buffer);
 }
 

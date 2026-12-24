@@ -41,6 +41,9 @@ typedef struct net_socket {
 	}						send, receive;
 
 	status_t				error;
+	uint32					send_size_limit;
+		// what the send queue can hold now, if the protocol lets it have less
+		// than send.buffer_size, or 0
 } net_socket;
 
 
@@ -54,10 +57,13 @@ typedef struct net_socket {
 static inline size_t
 net_socket_send_low_water(const net_socket* socket)
 {
+	const uint32 limit = socket->send_size_limit;
+	const uint32 size = limit != 0 && limit < socket->send.buffer_size
+		? limit : socket->send.buffer_size;
 	if (socket->send.low_water_mark <= 1)
-		return socket->send.buffer_size / 3;
-	return socket->send.low_water_mark < socket->send.buffer_size
-		? socket->send.low_water_mark : socket->send.buffer_size;
+		return size / 3;
+	return socket->send.low_water_mark < size
+		? socket->send.low_water_mark : size;
 }
 
 

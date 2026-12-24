@@ -22,6 +22,7 @@ floods. Every test prints `PASS <name>` or `FAIL <name>: why`.
 | `persist` | the persist timer keeps probing a closed window |
 | `zerowindow` | a closed window with everything acknowledged: probes one below SND.UNA (which a peer answers), backing off, no retransmit timeout; a lost window update is repaired by the next probe and the data follows at the full congestion window (#173) |
 | `synreset` | a reset without an acknowledgement does not end connect(), one that has it does (RFC 9293 3.10.7.3) |
+| `gro6` | full segments of an IPv6 connection that arrive together are merged; a damaged one is not |
 | `ooo`, `synflood`, `fragflood`, `udpburst`, `udpempty`, `ipv6ext`, `rfc5961`, `predictable`, `mss12`, `mss1460`, `icmp`, `timewait`, `ioctl`, `priv` | the #126-#130 fixes |
 | `sink N` / `[sndbuf B] send ADDR S` | throughput between two guests |
 | `[rounds R] sink N` / `[linger S] sendn ADDR MB COUNT` | COUNT uploads of MB each, timed until the receiver closes (or, with `linger`, until a lingering `close()` returns); the sink takes R connections (default 3) |
@@ -127,3 +128,23 @@ Traps:
   before blaming the sender.
 - The relay's UDP sockets are capped at `net.core.rmem_max` (about 200 KB), so
   very large bursts also lose frames before the relay sees them.
+
+## How long small packets wait behind an upload
+
+`wire.c` (on the host) starts QEMU with a second network card on a link of a
+given rate and delay, and plays the machine at its other end. The link takes
+frames from the guest only as fast as it sends them, so they queue in the
+guest, as in front of a real network card. `uplat.cpp` (in the guest) uploads
+and measures UDP echo times meanwhile:
+
+```
+gcc -O2 -o wire wire.c
+./wire wire.conf 100 0 -- qemu-system-x86_64 ... \
+	-netdev dgram,id=w,local.type=fd,local.str=9 -device virtio-net-pci,netdev=w
+# in the guest
+ifconfig /dev/net/virtio/0 inet 10.9.1.1 netmask 255.255.255.0 up
+./uplat 10.9.1.2 1 5
+```
+
+Writing "RATE DELAY" to `wire.conf` changes the link while the guest runs.
+Above about 300 Mbit/s the host, not the link, was the limit.

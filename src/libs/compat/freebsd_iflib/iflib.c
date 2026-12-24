@@ -3159,7 +3159,16 @@ txq_max_rs_deferred(iflib_txq_t txq)
 #define NTXQSETS(ctx) ((ctx)->ifc_softc_ctx.isc_ntxqsets)
 #define NRXQSETS(ctx) ((ctx)->ifc_softc_ctx.isc_nrxqsets)
 #define QIDX(ctx, m) ((((m)->m_pkthdr.flowid & ctx->ifc_softc_ctx.isc_rss_table_mask) % NTXQSETS(ctx)) + FIRST_QSET(ctx))
+#ifdef __HAIKU__
+/*
+ * What was sent is freed at once, not up to a whole packet's worth of
+ * descriptors later (40 to 64): TCP looks at what is left in the ring (see
+ * net_send_account). ift_processed only counts complete packets.
+ */
+#define DESC_RECLAIMABLE(q) ((int)((q)->ift_processed - (q)->ift_cleaned))
+#else
 #define DESC_RECLAIMABLE(q) ((int)((q)->ift_processed - (q)->ift_cleaned - (q)->ift_ctx->ifc_softc_ctx.isc_tx_nsegments))
+#endif
 
 /* XXX we should be setting this to something other than zero */
 #define RECLAIM_THRESH(ctx) ((ctx)->ifc_sctx->isc_tx_reclaim_thresh)
@@ -4082,6 +4091,37 @@ iflib_ifmp_purge(iflib_txq_t txq)
 	r->drain = iflib_txq_drain;
 	r->can_drain = iflib_txq_can_drain;
 }
+
+#ifdef __HAIKU__
+/*
+ * Frees the packets that were sent; otherwise only the next transmission does.
+ */
+static void
+iflib_if_reclaim_sent(if_t ifp)
+{
+	if_ctx_t ctx = if_getsoftc(ifp);
+	iflib_txq_t txq = ctx->ifc_txqs;
+	int i;
+
+	if (!(if_getdrvflags(ifp) & IFF_DRV_RUNNING) || !LINK_ACTIVE(ctx))
+		return;
+
+	for (i = 0; i < NTXQSETS(ctx); i++, txq++) {
+		if (ctx->ifc_sysctl_simple_tx) {
+			mtx_lock(&txq->ift_mtx);
+			(void)iflib_completed_tx_reclaim(txq, RECLAIM_THRESH(ctx));
+			mtx_unlock(&txq->ift_mtx);
+		} else if (!ifmp_ring_is_idle(txq->ift_br)) {
+			/* somebody drains it, which reclaims, or it is stalled */
+			ifmp_ring_check_drainage(txq->ift_br, TX_BATCH_SIZE);
+		} else if (txq->ift_in_use != 0) {
+			/* an empty item, to become the one that drains the ring */
+			ifmp_ring_enqueue(txq->ift_br, (void **)&txq, 1,
+			    TX_BATCH_SIZE, 0);
+		}
+	}
+}
+#endif
 
 static void
 _task_fn_tx(void *context)
@@ -5849,6 +5889,9 @@ iflib_register(if_ctx_t ctx)
 	if_settransmitfn(ifp, iflib_if_transmit);
 #endif
 	if_setqflushfn(ifp, iflib_if_qflush);
+#ifdef __HAIKU__
+	ifp->if_reclaim_sent = iflib_if_reclaim_sent;
+#endif
 	if_setgetcounterfn(ifp, iflib_if_get_counter);
 	if_setflags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST);
 	ctx->ifc_vlan_attach_event =
