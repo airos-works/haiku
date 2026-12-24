@@ -60,6 +60,7 @@ All rights reserved.
 const uint32 kAutomountSettingsChanged = 'achg';
 const uint32 kBootMountSettingsChanged = 'bchg';
 const uint32 kEjectWhenUnmountingChanged = 'ejct';
+const uint32 kTrimVolumesChanged = 'trim';
 
 
 //	#pragma mark - AutomountSettingsPanel
@@ -122,6 +123,12 @@ AutomountSettingsPanel::AutomountSettingsPanel()
 		B_TRANSLATE("Eject when unmounting"),
 		new BMessage(kEjectWhenUnmountingChanged));
 
+	fTrimVolumesCheckBox = new BCheckBox("trimVolumes",
+		B_TRANSLATE("Trim solid-state disks once a week"),
+		new BMessage(kTrimVolumesChanged));
+	fTrimVolumesCheckBox->SetToolTip(B_TRANSLATE("Tells the disks which blocks "
+		"are free. This keeps them fast."));
+
 	// Buttons
 
 	fMountAllNow = new BButton("mountAll", B_TRANSLATE("Mount all disks now"),
@@ -145,7 +152,10 @@ AutomountSettingsPanel::AutomountSettingsPanel()
 				.Add(fInitialMountAllBFSCheck)
 				.Add(fInitialMountAllCheck)
 				.End()
-			.Add(fEjectWhenUnmountingCheckBox)
+			.AddGroup(B_VERTICAL, 0)
+				.Add(fEjectWhenUnmountingCheckBox)
+				.Add(fTrimVolumesCheckBox)
+				.End()
 			.End()
 		.Add(new BSeparatorView(B_HORIZONTAL/*, B_FANCY_BORDER*/))
 		.AddGroup(B_HORIZONTAL, spacing)
@@ -216,6 +226,7 @@ AutomountSettingsPanel::AttachedToWindow()
 	fAutoMountAllBFSCheck->SetTarget(this);
 	fScanningDisabledCheck->SetTarget(this);
 	fEjectWhenUnmountingCheckBox->SetTarget(this);
+	fTrimVolumesCheckBox->SetTarget(this);
 
 	fMountAllNow->SetTarget(fTarget);
 }
@@ -235,6 +246,7 @@ AutomountSettingsPanel::MessageReceived(BMessage* message)
 
 		case kBootMountSettingsChanged:
 		case kEjectWhenUnmountingChanged:
+		case kTrimVolumesChanged:
 			_SendSettings(false);
 			break;
 
@@ -268,6 +280,7 @@ AutomountSettingsPanel::_SendSettings(bool rescan)
 
 	message.AddBool("ejectWhenUnmounting",
 		(bool)fEjectWhenUnmountingCheckBox->Value());
+	message.AddBool("trimVolumes", (bool)fTrimVolumesCheckBox->Value());
 
 	fTarget.SendMessage(&message);
 
@@ -318,5 +331,10 @@ AutomountSettingsPanel::_ParseSettings(const BMessage& settings)
 
 	if (settings.FindBool("ejectWhenUnmounting", &result) == B_OK && result)
 		fEjectWhenUnmountingCheckBox->SetValue(B_CONTROL_ON);
+
+	// (a server that does not know it does not trim)
+	fTrimVolumesCheckBox->SetValue(
+		settings.FindBool("trimVolumes", &result) == B_OK && result
+			? B_CONTROL_ON : B_CONTROL_OFF);
 }
 

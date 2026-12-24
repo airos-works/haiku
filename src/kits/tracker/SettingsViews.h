@@ -198,6 +198,7 @@ private:
 			BRadioButton*		fAutoMountAllCheck;
 
 			BCheckBox*			fEjectWhenUnmountingCheckBox;
+			BCheckBox*			fTrimVolumesCheckBox;
 
 			BButton*			fMountAllNow;
 

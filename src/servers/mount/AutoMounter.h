@@ -15,6 +15,7 @@
 class BPartition;
 class BPath;
 class NetworkShares;
+class VolumeTrimmer;
 
 
 enum mount_mode {
@@ -68,11 +69,13 @@ private:
 			mount_mode			fNormalMode;
 			mount_mode			fRemovableMode;
 			bool				fEjectWhenUnmounting;
+			bool				fTrimVolumes;
 
 			BFile				fPrefsFile;
 			BMessage			fSettings;
 
 			NetworkShares*		fNetworkShares;
+			VolumeTrimmer*		fVolumeTrimmer;
 };
 
 
