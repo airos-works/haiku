@@ -10,6 +10,7 @@
 
 #include <Application.h>
 #include <Bitmap.h>
+#include <InterfacePrivate.h>
 #include <Screen.h>
 #include <View.h>
 #include <Window.h>
@@ -162,9 +163,16 @@ check_show_all(BScreen& screen, BRect frame, int32 workspace)
 int
 main(int argc, char** argv)
 {
-	if (argc > 2 || (argc == 2 && strcmp(argv[1], "--rpi-display") != 0)) {
-		fprintf(stderr, "Usage: %s [--rpi-display]\n", argv[0]);
-		return 1;
+	bool display = false, vertical = false;
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--rpi-display") == 0)
+			display = true;
+		else if (strcmp(argv[i], "--vertical") == 0)
+			vertical = true;
+		else {
+			fprintf(stderr, "Usage: %s [--rpi-display] [--vertical]\n", argv[0]);
+			return 1;
+		}
 	}
 	BApplication app("application/x-vnd.airOS-compositor-transition-test");
 	if (count_workspaces() < 2)
@@ -172,7 +180,7 @@ main(int argc, char** argv)
 	BScreen screen;
 	BRect frame = screen.Frame();
 	float scale = screen.DeviceScale();
-	if (argc == 2) {
+	if (display) {
 		if (!sPi.Open()) {
 			fprintf(stderr, "Cannot sample the Pi display buffer\n");
 			return 77;
@@ -191,6 +199,15 @@ main(int argc, char** argv)
 	}
 	int32 first = current_workspace();
 	int32 second = first == 0 ? 1 : 0;
+	if (vertical) {
+		uint32 columns, rows;
+		BPrivate::get_workspaces_layout(&columns, &rows);
+		if (columns == 0 || rows < 2) {
+			fprintf(stderr, "Vertical slide needs two workspace rows.\n");
+			return 77;
+		}
+		second = first < (int32)columns ? first + columns : first - columns;
+	}
 	BWindow* blue = make_window(frame, second, {42, 31, 227, 255});
 	BWindow* red = make_window(frame, first, {227, 31, 42, 255});
 	settle(400000);

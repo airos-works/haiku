@@ -66,6 +66,7 @@ private:
 			std::vector<Restore> fRestores;
 			BRect				fBounds;
 			bigtime_t			fStart = 0;
+			bigtime_t			fSlideElapsed = 0;
 			uint64				fRevision = 0;
 			MallocBuffer*		fSnapshot = NULL;
 			BRegion				fRegion;

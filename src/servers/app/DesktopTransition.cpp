@@ -109,6 +109,7 @@ DesktopTransition::StartWorkspace(Desktop* desktop, int32 destination)
 	fWorkspace = destination;
 	fFrame = fBounds;
 	fKind = kWorkspace;
+	fSlideElapsed = 0;
 	return fSnapshot;
 }
 
@@ -312,6 +313,13 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 	if (fStart == 0)
 		fStart = now;
 	bigtime_t elapsed = now - fStart;
+	if (fKind == kWorkspace && elapsed < kSlideTime + kSlideTime / 2) {
+		// A slow first redraw can otherwise jump from the old desktop
+		// straight to the new one. Limit a single step, then catch up to
+		// the clock. Never replay a stale slide after a long stall.
+		elapsed = std::min(elapsed, fSlideElapsed + kSlideTime / 3);
+		fSlideElapsed = elapsed;
+	}
 	bigtime_t duration = fKind == kWorkspace ? kSlideTime
 		: (fKind == kClose ? kLifecycleTime : kZoomTime);
 	bool live = fKind == kRestore || fKind == kOpen;
