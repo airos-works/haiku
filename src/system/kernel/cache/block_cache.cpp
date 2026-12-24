@@ -2668,10 +2668,13 @@ retry:
 
 		rw_lock_write_lock(&cache->lock);
 		if (bytesRead < blockSize) {
+			status_t error = errno;
+
+			// wake up who else wants this block, they will try it themselves
+			mark_block_unbusy_reading(cache, block);
 			cache->RemoveBlock(block);
 			TB(Error(cache, blockNumber, "read failed", bytesRead));
 
-			status_t error = errno;
 			TRACE_ALWAYS("could not read block %" B_PRIdOFF ": bytesRead: %zd,"
 				" error: %s\n", blockNumber, bytesRead, strerror(error));
 			if (error == B_OK)
