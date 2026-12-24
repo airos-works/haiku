@@ -35,6 +35,10 @@ public:
 
 			void				UpdateResamplingAlgorithm();
 
+			bigtime_t			BufferDuration(size_t size) const;
+			bigtime_t			MixBufferDuration() const;
+				// how much the mix buffer holds
+
 	// The physical input channels
 			int					GetInputChannelCount();
 			int					GetInputChannelType(int channel);
@@ -76,6 +80,8 @@ protected:
 									int32 frames);
 
 private:
+			void				_ClearMixBuffer(int32 fromFrame,
+									int32 toFrame);
 			void				_UpdateInputChannelDestinationMask();
 			void				_UpdateInputChannelDestinations();
 

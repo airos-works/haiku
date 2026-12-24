@@ -62,6 +62,7 @@ public:
 
 			void				BufferReceived(BBuffer* buffer,
 									bigtime_t lateness);
+			bool				HasRoomFor(BBuffer* buffer);
 
 			void				InputFormatChanged(int32 inputID,
 									const media_multi_audio_format& format);
@@ -97,6 +98,7 @@ private:
 			void				_UpdateResamplers(
 									const media_multi_audio_format& format);
 			void				_ApplyOutputFormat();
+			bigtime_t			_MixLatency() const;
 			void				_SendMonitorBuffer(bigtime_t eventTime,
 									bool silent);
 	static	int32				_MixThreadEntry(void* arg);

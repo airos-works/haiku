@@ -36,6 +36,7 @@ public:
 
 			void				HandleInputBuffer(BBuffer* buffer,
 									bigtime_t lateness);
+			bool				_StoreNow(BBuffer* buffer);
 
 			status_t			CreateBufferGroup(BBufferGroup** buffer) const;
 

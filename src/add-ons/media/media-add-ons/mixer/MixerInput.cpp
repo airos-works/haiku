@@ -139,8 +139,7 @@ MixerInput::BufferReceived(BBuffer* buffer)
 	data = buffer->Data();
 	size = buffer->SizeUsed();
 	start = buffer->Header()->start_time;
-	buffer_duration = duration_for_frames(fInput.format.u.raw_audio.frame_rate,
-		size / bytes_per_frame(fInput.format.u.raw_audio));
+	buffer_duration = BufferDuration(size);
 	if (start < 0) {
 		ERROR("MixerInput::BufferReceived: buffer with negative start time of "
 			"%lld dropped\n", start);
@@ -202,7 +201,18 @@ MixerInput::BufferReceived(BBuffer* buffer)
 						out_frames++;
 					} else {
 						// buffer more than 10% of buffer duration too late
-						// TODO: zerofill buffer
+						// What is between it and the last one is old data
+						// that was played before.
+						if (start - fLastDataAvailableTime
+								>= MixBufferDuration()) {
+							_ClearMixBuffer(0, fMixBufferFrameCount);
+						} else if (expected_frame <= offset)
+							_ClearMixBuffer(expected_frame, offset);
+						else {
+							_ClearMixBuffer(expected_frame,
+								fMixBufferFrameCount);
+							_ClearMixBuffer(0, offset);
+						}
 						printf("MAJOR glitch, buffer too late, time delta "
 							"%" B_PRIdBIGTIME "\n", start
 							- fLastDataAvailableTime);
@@ -718,6 +728,31 @@ MixerInput::IsEnabled()
 }
 
 
+bigtime_t
+MixerInput::BufferDuration(size_t size) const
+{
+	return duration_for_frames(fInput.format.u.raw_audio.frame_rate,
+		size / bytes_per_frame(fInput.format.u.raw_audio));
+}
+
+
+bigtime_t
+MixerInput::MixBufferDuration() const
+{
+	if (fMixBufferFrameRate <= 0)
+		return 0;
+	return duration_for_frames(fMixBufferFrameRate, fMixBufferFrameCount);
+}
+
+
+void
+MixerInput::_ClearMixBuffer(int32 fromFrame, int32 toFrame)
+{
+	memset(fMixBuffer + fromFrame * fInputChannelCount, 0,
+		(toFrame - fromFrame) * fInputChannelCount * sizeof(float));
+}
+
+
 void
 MixerInput::SetMixBufferFormat(int32 framerate, int32 frames)
 {
@@ -757,8 +792,11 @@ MixerInput::SetMixBufferFormat(int32 framerate, int32 frames)
 		fInput.format.u.raw_audio.frame_rate,
 		frames_per_buffer(fInput.format.u.raw_audio));
 	bigtime_t outputBufferLength = duration_for_frames(framerate, frames);
+	// One output buffer more than needed: buffers that come early are then
+	// stored at once (MixerCore::HasRoomFor()).
 	bigtime_t mixerBufferLength
-		= max_c(3 * inputBufferLength, 2 * outputBufferLength);
+		= max_c(3 * inputBufferLength, 2 * outputBufferLength)
+			+ outputBufferLength;
 	int temp = frames_for_duration(framerate, mixerBufferLength);
 	fMixBufferFrameCount = ((temp / frames) + 1) * frames;
 

@@ -258,6 +258,34 @@ MixerCore::BufferReceived(BBuffer *buffer, bigtime_t lateness)
 }
 
 
+/*!	Whether the buffer can be stored now, without overwriting what the mix
+	thread did not read yet.
+*/
+bool
+MixerCore::HasRoomFor(BBuffer* buffer)
+{
+	ASSERT_LOCKED();
+	if (!fRunning || fMixBufferFrameRate <= 0)
+		return false;
+
+	const media_header* header = buffer->Header();
+	for (int i = 0; MixerInput* input = Input(i); i++) {
+		if (input->ID() != header->destination)
+			continue;
+
+		// The mix thread may still have to read a buffer whose time is up,
+		// and be half a buffer late with it.
+		const bigtime_t outputDuration
+			= duration_for_frames(fMixBufferFrameRate, fMixBufferFrameCount);
+		const bigtime_t oldest = fTimeSource->Now() + fDownstreamLatency
+			+ _MixLatency() - outputDuration - outputDuration / 2;
+		return header->start_time + input->BufferDuration(header->size_used)
+			<= oldest + input->MixBufferDuration();
+	}
+	return false;
+}
+
+
 void
 MixerCore::InputFormatChanged(int32 inputID,
 	const media_multi_audio_format &format)
@@ -541,6 +569,15 @@ MixerCore::_MixThreadEntry(void* arg)
 }
 
 
+/*!	How long before it has to be sent a buffer is mixed. */
+bigtime_t
+MixerCore::_MixLatency() const
+{
+	return max((bigtime_t)3600, bigtime_t(0.4 * buffer_duration(
+		fOutput->MediaOutput().format.u.raw_audio)));
+}
+
+
 void
 MixerCore::_MixThread()
 {
@@ -567,8 +604,7 @@ MixerCore::_MixThread()
 
 	const bigtime_t start = fTimeSource->Now();
 
-	bigtime_t eventLatency = max((bigtime_t)3600, bigtime_t(0.4 * buffer_duration(
-		fOutput->MediaOutput().format.u.raw_audio)));
+	bigtime_t eventLatency = _MixLatency();
 
 	// TODO: when the format changes while running, everything is wrong!
 	bigtime_t bufferRequestTimeout = buffer_duration(
