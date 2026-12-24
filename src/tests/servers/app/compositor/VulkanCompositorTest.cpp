@@ -636,9 +636,11 @@ measure(GPU& gpu, int width, int height, bool update)
 	}
 	for (int i = -5; i < 30; i++) {
 		unsigned alpha = 192 + (i & 1);
+		// Change the whole layer outside the timed section. A single
+		// column exercises sparse uploads instead (see measure_damage).
 		if (update) {
-			for (int y = 0; y < height; y++)
-				window[y * width] ^= 0x00ffffff;
+			for (uint32_t& pixel : window)
+				pixel ^= 0x00ffffff;
 		}
 		auto start = Clock::now();
 		memcpy(reference.data(), back.data(), count * 4);
@@ -671,18 +673,18 @@ measure(GPU& gpu, int width, int height, bool update)
 		};
 		if (gpu.IsDiscrete()) {
 			if (update) {
-				for (int y = 0; y < height; y++)
-					window[y * width] ^= 0x0000ff00;
+				for (uint32_t& pixel : window)
+					pixel ^= 0x0000ff00;
 			}
 			render(false, 20 + 2 * i);
-			if (update) {
-				for (int y = 0; y < height; y++)
-					window[y * width] ^= 0x0000ff00;
-			}
 			double ready = milliseconds(start);
 			GPU::PresentRect rect = {0, 0, uint32_t(width), uint32_t(height)};
 			CHECK(gpu.Present(&rect, 1));
 			double total = milliseconds(start);
+			if (update) {
+				for (uint32_t& pixel : window)
+					pixel ^= 0x0000ff00;
+			}
 			if (i >= 0) {
 				resident.push_back(ready);
 				displayed.push_back(total);
