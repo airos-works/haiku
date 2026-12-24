@@ -134,3 +134,12 @@ Resampler::Resampler()
 }
 
 
+Resampler::~Resampler()
+{
+}
+
+
+void
+Resampler::Reset()
+{
+}

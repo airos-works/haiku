@@ -30,6 +30,10 @@
 
 #define SETTINGS_VERSION ((int32)0x94251601)
 
+// Beside the settings structure, which has only the algorithms that existed
+// before December 2026, for the sake of older versions reading the file.
+static const char* const kResamplingField = "resampling";
+
 
 MixerSettings::MixerSettings()
 	:
@@ -371,7 +375,12 @@ MixerSettings::Save()
 
 	BMessage msg;
 	msg.AddInt32("version", SETTINGS_VERSION);
+	const int algorithm = fSettings.ResamplingAlgorithm;
+	if (algorithm == kResampleSinc)
+		fSettings.ResamplingAlgorithm = kResampleLinear;
 	msg.AddData("settings", B_RAW_TYPE, (void *)&fSettings, sizeof(fSettings));
+	fSettings.ResamplingAlgorithm = algorithm;
+	msg.AddInt32(kResamplingField, algorithm);
 	msg.AddMessage("output", &fOutputSetting);
 	for (int i = 0; i < MAX_INPUT_SETTINGS; i++)
 		msg.AddMessage("input", &fInputSetting[i]);
@@ -413,7 +422,7 @@ MixerSettings::Load()
 	fSettings.AllowOutputChannelRemapping = false;
 	fSettings.AllowInputChannelRemapping = false;
 	fSettings.InputGainControls = 0;
-	fSettings.ResamplingAlgorithm = 2;
+	fSettings.ResamplingAlgorithm = kResampleSinc;
 	fSettings.RefuseOutputFormatChange = false;
 	fSettings.RefuseInputFormatChange = true;
 
@@ -456,6 +465,14 @@ MixerSettings::Load()
 		return;
 	}
 	memcpy((void *)&fSettings, data, sizeof(fSettings));
+
+	// An older file always has the algorithm in it, chosen or not. What was
+	// the best one then becomes the best one now.
+	int32 algorithm;
+	if (msg.FindInt32(kResamplingField, &algorithm) == B_OK)
+		fSettings.ResamplingAlgorithm = algorithm;
+	else if (fSettings.ResamplingAlgorithm == kResampleLinear)
+		fSettings.ResamplingAlgorithm = kResampleSinc;
 
 	msg.FindMessage("output", &fOutputSetting);
 	for (int i = 0; i < MAX_INPUT_SETTINGS; i++)

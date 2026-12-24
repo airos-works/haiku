@@ -130,7 +130,8 @@ MixerCore::UpdateResamplingAlgorithm()
 {
 	ASSERT_LOCKED();
 
-	_UpdateResamplers(fOutput->MediaOutput().format.u.raw_audio);
+	if (fOutput != NULL)
+		_UpdateResamplers(fOutput->MediaOutput().format.u.raw_audio);
 
 	for (int32 i = fInputs->CountItems() - 1; i >= 0; i--) {
 		MixerInput* input
@@ -471,7 +472,9 @@ MixerCore::_UpdateResamplers(const media_multi_audio_format& format)
 	fResampler = new Resampler*[fMixBufferChannelCount];
 	for (int i = 0; i < fMixBufferChannelCount; i++) {
 		switch (Settings()->ResamplingAlgorithm()) {
-			case 2:
+			case kResampleLinear:
+			case kResampleSinc:
+				// the counts are the same here: it only converts the format
 				fResampler[i] = new Interpolate(
 					media_raw_audio_format::B_AUDIO_FLOAT, format.format);
 				break;

@@ -13,8 +13,10 @@ class Resampler {
 public:
 								Resampler(uint32 sourceFormat,
 									uint32 destFormat);
+	virtual						~Resampler();
 
-			status_t			InitCheck() const;
+			// what comes next does not continue what came before
+	virtual	void				Reset();
 
 			void				Resample(const void* src, int32 srcSampleOffset,
 									int32 srcSampleCount, void* dest,

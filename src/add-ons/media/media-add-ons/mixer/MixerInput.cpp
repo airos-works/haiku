@@ -17,7 +17,9 @@
 #include "Interpolate.h"
 #include "MixerInput.h"
 #include "MixerUtils.h"
+#include "MixerSettings.h"
 #include "Resampler.h"
+#include "SincResampler.h"
 
 
 MixerInput::MixerInput(MixerCore* core, const media_input& input,
@@ -204,6 +206,10 @@ MixerInput::BufferReceived(BBuffer* buffer)
 						printf("MAJOR glitch, buffer too late, time delta "
 							"%" B_PRIdBIGTIME "\n", start
 							- fLastDataAvailableTime);
+						// The resampler still has the end of the last buffer,
+						// which would be heard as a click here.
+						for (int i = 0; i < fInputChannelCount; i++)
+							fResampler[i]->Reset();
 					}
 				} else { // start <= fLastDataAvailableTime
 					// the new buffer is too early
@@ -345,10 +351,27 @@ MixerInput::UpdateResamplingAlgorithm()
 		delete[] fResampler;
 	}
 	// create resamplers
+	const float inputRate = fInput.format.u.raw_audio.frame_rate;
+	const int algorithm = fCore->Settings()->ResamplingAlgorithm();
 	fResampler = new Resampler*[fInputChannelCount];
 	for (int i = 0; i < fInputChannelCount; i++) {
-		switch (fCore->Settings()->ResamplingAlgorithm()) {
-			case 2:
+		// At the same rate, there is only the sample format to convert, and
+		// without an output, nothing at all yet.
+		if (algorithm == kResampleSinc && fMixBufferFrameRate > 0
+			&& inputRate != fMixBufferFrameRate) {
+			SincResampler* resampler = new SincResampler(
+				fInput.format.u.raw_audio.format, inputRate,
+				fMixBufferFrameRate);
+			if (resampler->InitCheck() == B_OK) {
+				fResampler[i] = resampler;
+				continue;
+			}
+			delete resampler;
+		}
+
+		switch (algorithm) {
+			case kResampleLinear:
+			case kResampleSinc:
 				fResampler[i] = new Interpolate(
 					fInput.format.u.raw_audio.format,
 					media_raw_audio_format::B_AUDIO_FLOAT);
@@ -701,8 +724,12 @@ MixerInput::SetMixBufferFormat(int32 framerate, int32 frames)
 	TRACE("MixerInput::SetMixBufferFormat: framerate %ld, frames %ld\n",
 		framerate, frames);
 
+	bool rateChanged = framerate != fMixBufferFrameRate;
 	fMixBufferFrameRate = framerate;
 	fDebugMixBufferFrames = frames;
+
+	if (rateChanged)
+		UpdateResamplingAlgorithm();
 
 	// frames and/or framerate can be 0 (if no output is connected)
 	if (framerate == 0 || frames == 0) {
