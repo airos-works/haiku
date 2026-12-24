@@ -1168,6 +1168,8 @@ AHCIPort::ScsiUnmap(scsi_ccb* request, scsi_unmap_parameter_list* unmapBlocks)
 {
 	if (!fTrimSupported || fMaxTrimRangeBlocks == 0) {
 		ERROR("TRIM error: Invalid TRIM support values detected\n");
+		request->subsys_status = SCSI_REQ_INVALID;
+		gSCSI->finished(request, 1);
 		return;
 	}
 

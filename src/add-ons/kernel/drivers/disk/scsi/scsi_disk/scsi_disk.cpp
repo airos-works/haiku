@@ -173,8 +173,10 @@ trim_device(das_driver_info* device, fs_trim_data* trimData)
 
 	scsi_block_range* blockRanges = (scsi_block_range*)
 		malloc(trimData->range_count * sizeof(*blockRanges));
-	if (blockRanges == NULL)
+	if (blockRanges == NULL) {
+		device->scsi->free_ccb(request);
 		return B_NO_MEMORY;
+	}
 
 	MemoryDeleter deleter(blockRanges);
 
@@ -202,6 +204,7 @@ trim_device(das_driver_info* device, fs_trim_data* trimData)
 			dprintf("trim_device(): range offset (LBA) %" B_PRIu64
 				" exceeds device capacity %" B_PRIu64 "\n",
 				blockRanges[i].lba, device->capacity);
+			device->scsi->free_ccb(request);
 			return B_BAD_VALUE;
 		}
 		uint64 maxSize = device->capacity - blockRanges[i].lba;
