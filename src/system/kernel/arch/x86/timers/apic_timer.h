@@ -8,5 +8,6 @@
 #include <SupportDefs.h>
 
 status_t apic_timer_per_cpu_init(struct kernel_args *args, int32 cpu);
+void apic_timer_restore_per_cpu(void* cookie, int cpu);
 
 #endif /* _KERNEL_ARCH_x86_TIMERS_APIC_H */
