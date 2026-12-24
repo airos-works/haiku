@@ -49,10 +49,7 @@ FontCache::Default()
 FontCacheEntry*
 FontCache::FontCacheEntryFor(const ServerFont& font, bool forceVector)
 {
-	static const size_t signatureSize = 512;
-	char signature[signatureSize];
-	FontCacheEntry::GenerateSignature(signature, signatureSize, font,
-		forceVector);
+	const FontCacheEntry::Signature signature(font, forceVector);
 
 	AutoReadLocker readLocker(this);
 

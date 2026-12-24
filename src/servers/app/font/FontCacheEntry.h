@@ -161,9 +161,32 @@ class FontCacheEntry : public MultiLocker, public BReferenceable {
 			bool				GetKerning(uint32 glyphCode1,
 									uint32 glyphCode2, double* x, double* y);
 
-	static	void				GenerateSignature(char* signature,
-									size_t signatureSize,
-									const ServerFont& font, bool forceVector);
+	//! What the glyphs in an entry depend on
+	struct Signature {
+								Signature() {}
+								Signature(const ServerFont& font,
+									bool forceVector);
+
+			bool				operator==(const Signature& other) const;
+			bool				operator!=(const Signature& other) const
+									{ return !(*this == other); }
+			uint32				GetHashCode() const;
+
+			// Manager addresses and family/style IDs can be reused after an
+			// app exits. This retained style stays unique for the cache
+			// entry's lifetime.
+			const void*			manager;
+			const void*			style;
+			uint32				familyAndStyle;
+			// The whole size: sizes that round alike can still differ in the
+			// pixel size and the advances the engine takes from them.
+			float				size;
+			uint16				face;
+			uint8				renderingType;
+			uint8				averageWeight;
+			bool				hinting;
+			bool				deviceScaled;
+	};
 
 	// private to FontCache class:
 			void				UpdateUsage();

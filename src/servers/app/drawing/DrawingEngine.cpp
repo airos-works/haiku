@@ -1837,13 +1837,12 @@ DrawingEngine::DrawString(const char* string, int32 length,
 		}
 	}
 
-	// use a FontCacheRefernece to speed up the second pass of
-	// drawing the string
-	FontCacheReference cacheReference;
+	// the second pass, that draws the string, takes the glyphs and
+	// their places from the first one
+	GlyphRun glyphRun;
+	FontCacheReference cacheReference(&glyphRun);
 
 //bigtime_t now = system_time();
-// TODO: BoundingBox is quite slow!! Optimizing it will be beneficial.
-// Cursiously, the DrawString after it is actually faster!?!
 // TODO: make the availability of the hardware cursor part of the
 // HW acceleration flags and skip all calculations for HideFloatingOverlays
 // in case we don't have one.
@@ -1871,9 +1870,10 @@ DrawingEngine::DrawString(const char* string, int32 length,
 {
 	ASSERT_PARALLEL_LOCKED();
 
-	// use a FontCacheReference to speed up the second pass of
-	// drawing the string
-	FontCacheReference cacheReference;
+	// the second pass, that draws the string, takes the glyphs and
+	// their places from the first one
+	GlyphRun glyphRun;
+	FontCacheReference cacheReference(&glyphRun);
 
 	BPoint penLocation;
 	BRect b = fPainter->BoundingBox(string, length, offsets, &penLocation,
