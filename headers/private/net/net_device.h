@@ -46,6 +46,9 @@ typedef struct net_device {
 	// cuts TCP segments over IPv4 of up to NET_DEVICE_MAX_OFFLOAD_SIZE bytes
 	// into MTU-sized ones
 #define NET_DEVICE_MAX_OFFLOAD_SIZE	64000
+#define NET_DEVICE_COUNTS_SENT	0x04
+	// releases the net_send_account of a buffer when the frame was sent, so
+	// that a sender can see how much waits in the device
 
 
 struct net_device_module_info {
@@ -77,6 +80,10 @@ struct net_device_module_info {
 		// optional: waits for one buffer like receive_data(), then also
 		// returns those already there, up to maxCount; B_NOT_SUPPORTED
 		// (without waiting) when the device cannot
+
+	void		(*reclaim_sent)(net_device* device);
+		// optional, for NET_DEVICE_COUNTS_SENT: looks for frames that were
+		// sent meanwhile. Many drivers only do that when they send the next.
 };
 
 

@@ -30,6 +30,7 @@
 #include <kernel.h>
 #include <lock.h>
 #include <net_buffer.h>
+#include <NetSendCharges.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
@@ -190,6 +191,7 @@ struct genet_info {
 
 	mutex			rxLock;
 	mutex			txLock;
+	NetSendCharges<DESCRIPTOR_COUNT> txCharges;
 	sem_id			rxSemaphore;
 	sem_id			txSemaphore;
 	uint32			rxIndex;	// consumer
@@ -559,6 +561,7 @@ genet_start(genet_info* info)
 	write32(info, ring + RING_TX_CONS_INDEX, 0);
 	info->txIndex = read32(info, ring + RING_TX_CONS_INDEX) & DMA_INDEX_MASK;
 	info->txCleaned = info->txIndex;
+	info->txCharges.ReleaseAll();
 	write32(info, ring + RING_TX_PROD_INDEX, info->txIndex);
 	write32(info, ring + RING_MBUF_DONE_THRESH, 8);
 	write32(info, ring + RING_TX_FLOW_PERIOD, 0);
@@ -647,6 +650,22 @@ genet_receive(genet_info* info, net_buffer** _buffer)
 }
 
 
+/*!	Forgets the descriptors the controller has sent, and returns how many are
+	left.
+*/
+static uint32
+clean_tx(genet_info* info)
+{
+	uint32 consumed = read32(info, TDMA_BASE + DMA_RING(DEFAULT_RING)
+		+ RING_TX_CONS_INDEX) & DMA_INDEX_MASK;
+	while (info->txCleaned != consumed && info->txCleaned != info->txIndex) {
+		info->txCharges.Release(info->txCleaned % DESCRIPTOR_COUNT);
+		info->txCleaned = (info->txCleaned + 1) & DMA_INDEX_MASK;
+	}
+	return (info->txIndex - info->txCleaned) & DMA_INDEX_MASK;
+}
+
+
 static status_t
 genet_send(genet_info* info, net_buffer* buffer)
 {
@@ -658,18 +677,14 @@ genet_send(genet_info* info, net_buffer* buffer)
 
 	MutexLocker locker(info->txLock);
 	while (true) {
-		uint32 consumed = read32(info, ring + RING_TX_CONS_INDEX)
-			& DMA_INDEX_MASK;
-		uint32 pending = (info->txIndex - consumed) & DMA_INDEX_MASK;
-		if (pending < DESCRIPTOR_COUNT - 1)
+		if (clean_tx(info) < DESCRIPTOR_COUNT - 1)
 			break;
 
 		if (info->nonblocking)
 			return B_WOULD_BLOCK;
 
 		write32(info, INTRL2_0 + INTRL2_CPU_MASK_CLEAR, IRQ_TXDMA_DONE);
-		consumed = read32(info, ring + RING_TX_CONS_INDEX) & DMA_INDEX_MASK;
-		if (((info->txIndex - consumed) & DMA_INDEX_MASK) < DESCRIPTOR_COUNT - 1)
+		if (clean_tx(info) < DESCRIPTOR_COUNT - 1)
 			continue;
 		locker.Unlock();
 
@@ -699,6 +714,7 @@ genet_send(genet_info* info, net_buffer* buffer)
 		length << DESC_LENGTH_SHIFT | DESC_TX_QTAG_MASK | DESC_TX_APPEND_CRC
 			| DESC_SOP | DESC_EOP);
 
+	info->txCharges.Take(sBufferModule, slot, buffer);
 	info->txIndex = (info->txIndex + 1) & DMA_INDEX_MASK;
 	write32(info, ring + RING_TX_PROD_INDEX, info->txIndex);
 	locker.Unlock();
@@ -755,6 +771,7 @@ genet_init_device(void* _info, void** _cookie)
 
 	mutex_init(&info->rxLock, "bcm_genet rx");
 	mutex_init(&info->txLock, "bcm_genet tx");
+	info->txCharges.Init();
 	info->rxSemaphore = -1;
 	info->txSemaphore = -1;
 	info->linkChangeSemaphore = -1;
@@ -780,6 +797,7 @@ genet_uninit_device(void* cookie)
 
 	genet_stop(info);
 	mutex_destroy(&info->rxLock);
+	info->txCharges.ReleaseAll();
 	mutex_destroy(&info->txLock);
 	delete_area(info->bufferArea);
 	delete_area(info->registerArea);
@@ -913,6 +931,21 @@ genet_control(void* cookie, uint32 op, void* buffer, size_t length)
 			state.speed = (uint64)info->linkSpeed * 1000000;
 			state.quality = 1000;
 			return user_memcpy(buffer, &state, sizeof(state));
+		}
+
+		case ETHER_GET_OFFLOAD:
+		{
+			uint32 offload = ETHER_COUNTS_SENT;
+			if (length < sizeof(offload))
+				return B_BAD_VALUE;
+			return user_memcpy(buffer, &offload, sizeof(offload));
+		}
+
+		case ETHER_RECLAIM_SENT:
+		{
+			MutexLocker locker(info->txLock);
+			clean_tx(info);
+			return B_OK;
 		}
 
 		case ETHER_SEND_NET_BUFFER:

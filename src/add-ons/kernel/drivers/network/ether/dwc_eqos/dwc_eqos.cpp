@@ -33,6 +33,7 @@
 #include <kernel.h>
 #include <lock.h>
 #include <net_buffer.h>
+#include <NetSendCharges.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
@@ -253,6 +254,7 @@ struct eqos_info {
 
 	mutex			rxLock;
 	mutex			txLock;
+	NetSendCharges<DESCRIPTOR_COUNT> txCharges;
 	spinlock		interruptLock;
 		// for DMA_CH0_INTERRUPT_ENABLE: the interrupt handler, the reader and
 		// the sender all change it
@@ -799,6 +801,7 @@ eqos_start(eqos_info* info)
 	}
 	memory_full_barrier();
 	info->rxIndex = 0;
+	info->txCharges.ReleaseAll();
 	info->txIndex = 0;
 	info->txCleaned = 0;
 
@@ -904,6 +907,7 @@ clean_tx(eqos_info* info)
 {
 	while (info->txCleaned != info->txIndex
 		&& (info->txRing[info->txCleaned].des3 & DES3_OWN) == 0) {
+		info->txCharges.Release(info->txCleaned);
 		info->txCleaned = (info->txCleaned + 1) % DESCRIPTOR_COUNT;
 	}
 }
@@ -971,6 +975,7 @@ eqos_send(eqos_info* info, net_buffer* buffer)
 	memory_write_barrier();
 	descriptor.des3 = DES3_OWN | DES3_FD | DES3_LD | length;
 
+	info->txCharges.Take(sBufferModule, index, buffer);
 	info->txIndex = (index + 1) % DESCRIPTOR_COUNT;
 	memory_full_barrier();
 	write32(info, DMA_CH0_TXDESC_TAIL,
@@ -1067,6 +1072,7 @@ eqos_init_device(void* _info, void** _cookie)
 
 	mutex_init(&info->rxLock, "dwc_eqos rx");
 	mutex_init(&info->txLock, "dwc_eqos tx");
+	info->txCharges.Init();
 	B_INITIALIZE_SPINLOCK(&info->interruptLock);
 	info->rxSemaphore = -1;
 	info->txSemaphore = -1;
@@ -1092,6 +1098,7 @@ eqos_uninit_device(void* cookie)
 
 	eqos_stop(info);
 	mutex_destroy(&info->rxLock);
+	info->txCharges.ReleaseAll();
 	mutex_destroy(&info->txLock);
 	delete_area(info->bufferArea);
 	delete_area(info->descriptorArea);
@@ -1244,6 +1251,21 @@ eqos_control(void* cookie, uint32 op, void* buffer, size_t length)
 			state.speed = (uint64)info->linkSpeed * 1000000;
 			state.quality = 1000;
 			return user_memcpy(buffer, &state, sizeof(state));
+		}
+
+		case ETHER_GET_OFFLOAD:
+		{
+			uint32 offload = ETHER_COUNTS_SENT;
+			if (length < sizeof(offload))
+				return B_BAD_VALUE;
+			return user_memcpy(buffer, &offload, sizeof(offload));
+		}
+
+		case ETHER_RECLAIM_SENT:
+		{
+			MutexLocker locker(info->txLock);
+			clean_tx(info);
+			return B_OK;
 		}
 
 		case ETHER_SEND_NET_BUFFER:

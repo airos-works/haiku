@@ -1086,6 +1086,65 @@ copy_metadata(net_buffer* destination, const net_buffer* source)
 }
 
 
+//	#pragma mark - send accounts
+
+
+static int64 sLastSendRelease;
+
+
+static net_send_account*
+create_send_account()
+{
+	net_send_account* account
+		= (net_send_account*)malloc(sizeof(net_send_account));
+	if (account == NULL)
+		return NULL;
+
+	account->ref_count = 1;
+	account->bytes = 0;
+	return account;
+}
+
+
+static void
+put_send_account(net_send_account* account)
+{
+	if (account != NULL && atomic_add(&account->ref_count, -1) == 1)
+		free(account);
+}
+
+
+/*!	Counts the \a buffer (as large as it is now) until it is freed or its
+	driver says it was sent.
+*/
+static void
+charge_send_account(net_send_account* account, net_buffer* buffer)
+{
+	ASSERT(buffer->send_account == NULL);
+
+	atomic_add(&account->ref_count, 1);
+	atomic_add(&account->bytes, buffer->size);
+	buffer->send_account = account;
+	buffer->send_charge = buffer->size;
+}
+
+
+static void
+release_send_account(net_send_account* account, uint32 charge)
+{
+	atomic_add(&account->bytes, -(int32)charge);
+	put_send_account(account);
+	atomic_set64(&sLastSendRelease, system_time());
+}
+
+
+static bigtime_t
+last_send_release()
+{
+	return atomic_get64(&sLastSendRelease);
+}
+
+
 //	#pragma mark - module API
 
 
@@ -1132,6 +1191,8 @@ create_buffer(size_t headerSpace)
 	buffer->buffer_flags = 0;
 	buffer->segment_size = 0;
 	buffer->queue_memory = 0;
+	buffer->send_account = NULL;
+	buffer->send_charge = 0;
 	buffer->size = 0;
 
 	CHECK_BUFFER(buffer);
@@ -1165,6 +1226,8 @@ free_buffer(net_buffer* _buffer)
 
 	if (buffer->interface_address != NULL)
 		((InterfaceAddress*)buffer->interface_address)->ReleaseReference();
+	if (buffer->send_account != NULL)
+		release_send_account(buffer->send_account, buffer->send_charge);
 
 	free_net_buffer(buffer);
 }
@@ -2475,5 +2538,11 @@ net_buffer_module_info gNetBufferModule = {
 
 	append_to_free_space,
 	memory_size,
+
+	create_send_account,
+	put_send_account,
+	charge_send_account,
+	release_send_account,
+	last_send_release,
 };
 

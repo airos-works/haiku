@@ -272,6 +272,52 @@ compat_receive_batch(void *cookie, ether_receive_batch *batch)
 }
 
 
+typedef struct send_account_tag {
+	struct m_tag			tag;
+	net_send_account		*account;
+	uint32					charge;
+} send_account_tag;
+
+#define SEND_ACCOUNT_TAG_COOKIE	0x68616b75
+#define SEND_ACCOUNT_TAG		1
+
+
+static void
+free_send_account_tag(struct m_tag *_tag)
+{
+	send_account_tag *tag = (send_account_tag *)_tag;
+	gBufferModule->release_send_account(tag->account, tag->charge);
+	m_tag_free_default(_tag);
+}
+
+
+/*!	Has the mbuf carry the net_buffer's charge to its sender's account (see
+	net_send_account), until the driver frees the frame it sent. An mbuf tag
+	stays with the packet when the driver moves its header to another mbuf, and
+	a copy of the tag is freed without calling us, so the charge is always
+	released exactly once.
+*/
+static bool
+attach_send_account(struct mbuf *mb, net_buffer *buffer)
+{
+	send_account_tag *tag;
+	if (buffer->send_account == NULL)
+		return false;
+
+	tag = (send_account_tag *)m_tag_alloc(SEND_ACCOUNT_TAG_COOKIE,
+		SEND_ACCOUNT_TAG, sizeof(send_account_tag) - sizeof(struct m_tag),
+		M_NOWAIT);
+	if (tag == NULL)
+		return false;
+
+	tag->account = buffer->send_account;
+	tag->charge = buffer->send_charge;
+	tag->tag.m_tag_free = free_send_account_tag;
+	m_tag_prepend(mb, &tag->tag);
+	return true;
+}
+
+
 static status_t
 compat_send(void *cookie, net_buffer *buffer)
 {
@@ -367,10 +413,15 @@ compat_send(void *cookie, net_buffer *buffer)
 		}
 	}
 
+	const bool counted = attach_send_account(mb, buffer);
+
 	IFF_LOCKGIANT(ifp);
 	int result = ifp->if_output(ifp, mb, NULL, NULL);
 	IFF_UNLOCKGIANT(ifp);
 
+	// (the mbuf is gone by now, whatever the result)
+	if (counted)
+		buffer->send_account = NULL;
 	if (result == 0)
 		gBufferModule->free(buffer);
 	return result;
@@ -527,10 +578,21 @@ compat_control(void *cookie, uint32 op, void *arg, size_t length)
 					&& (ifp->if_capenable & IFCAP_TSO4) != 0)
 					offload |= ETHER_OFFLOAD_TCP_SEGMENTATION_IPV4;
 			}
+			offload |= ETHER_COUNTS_SENT;
 			if (length < sizeof(offload))
 				return B_BAD_VALUE;
 			return user_memcpy(arg, &offload, sizeof(offload));
 		}
+
+		case ETHER_RECLAIM_SENT:
+			if ((ifp->flags & (DEVICE_GONE | DEVICE_CLOSED)) != 0)
+				return B_DEV_NOT_READY;
+			if (ifp->if_reclaim_sent != NULL) {
+				IFF_LOCKGIANT(ifp);
+				ifp->if_reclaim_sent(ifp);
+				IFF_UNLOCKGIANT(ifp);
+			}
+			return B_OK;
 
 		case ETHER_SEND_NET_BUFFER:
 			if (arg == NULL || length == 0)

@@ -11,6 +11,7 @@
 
 #include "TCPEndpoint.h"
 
+#include <net/if_media.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/tcp.h>
@@ -630,6 +631,12 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	gStackModule->init_timer(&fPacingTimer, TCPEndpoint::_PacingTimer, this);
 	fPacingTime = 0;
 	fPacingBudget = 0;
+	fSendAccount = NULL;
+	fDeviceWaitStart = 0;
+	fDeviceWaitBytes = 0;
+	fDeviceTellsLate = false;
+	fDeviceLimitShift = 0;
+	fDeviceLimitRaised = 0;
 	gStackModule->init_timer(&fRetransmitTimer, TCPEndpoint::_RetransmitTimer,
 		this);
 	gStackModule->init_timer(&fDelayedAcknowledgeTimer,
@@ -690,6 +697,8 @@ TCPEndpoint::~TCPEndpoint()
 
 	mutex_destroy(&fLock);
 
+	gBufferModule->put_send_account(fSendAccount);
+		// (buffers still in the device keep it alive)
 	gDatalinkModule->put_route(Domain(), fRoute);
 }
 
@@ -3754,15 +3763,22 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 
 	// Leave the checksum to a device that can compute it. A segment to this
 	// machine does not leave its memory, and nobody looks at the checksum.
+	net_device* device = _SendDevice();
 	if (fRoute != NULL && (fRoute->flags & RTF_LOCAL) != 0) {
 		buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_OFFLOAD;
-	} else if (fRoute != NULL && fRoute->interface_address != NULL
-		&& fRoute->interface_address->interface != NULL
-		&& fRoute->interface_address->interface->device != NULL
-		&& (fRoute->interface_address->interface->device->offload
-			& NET_DEVICE_OFFLOAD_TX_CHECKSUM_IPV4) != 0
+	} else if (device != NULL
+		&& (device->offload & NET_DEVICE_OFFLOAD_TX_CHECKSUM_IPV4) != 0
 		&& Domain()->family == AF_INET) {
 		buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_OFFLOAD;
+	}
+
+	if (device != NULL && size > 0
+		&& (device->offload & NET_DEVICE_COUNTS_SENT) != 0) {
+		// see _DeviceAllows()
+		if (fSendAccount == NULL)
+			fSendAccount = gBufferModule->create_send_account();
+		if (fSendAccount != NULL)
+			gBufferModule->charge_send_account(fSendAccount, buffer);
 	}
 
 	status_t status = add_tcp_header(AddressModule(), segment, buffer);
@@ -4093,13 +4109,11 @@ TCPEndpoint::_SendQueued(bool force)
 	// A device that segments TCP gets up to NET_DEVICE_MAX_OFFLOAD_SIZE in
 	// one buffer, a whole number of segments; not for retransmissions, nor
 	// in fast recovery (airos-works/haiku#124)
+	net_device* device = _SendDevice();
 	const bool segmentation = !retransmit && fDuplicateAcknowledgeCount == 0
 		&& fState == ESTABLISHED && Domain()->family == AF_INET
-		&& fRoute != NULL && fRoute->interface_address != NULL
-		&& fRoute->interface_address->interface != NULL
-		&& fRoute->interface_address->interface->device != NULL
-		&& (fRoute->interface_address->interface->device->offload
-			& NET_DEVICE_OFFLOAD_TCP_SEGMENTATION_IPV4) != 0;
+		&& device != NULL
+		&& (device->offload & NET_DEVICE_OFFLOAD_TCP_SEGMENTATION_IPV4) != 0;
 
 	do {
 		uint32 optionsLength = tcp_options_length(segment);
@@ -4163,6 +4177,14 @@ TCPEndpoint::_SendQueued(bool force)
 				&& !gStackModule->is_timer_active(&fPersistTimer)
 				&& !gStackModule->is_timer_active(&fRetransmitTimer))
 				_StartPersistTimer();
+			break;
+		}
+
+		// Data stays here while enough of it waits in the device. What has
+		// to be sent again does not wait: it is little, and overdue.
+		if (!force && !retransmit && segmentLength > 0 && !_DeviceAllows()) {
+			// it is not the window that holds it back
+			fCongestionWindowLimited = false;
 			break;
 		}
 
@@ -4820,6 +4842,132 @@ TCPEndpoint::_PacingAllows(uint32 bytes)
 }
 
 
+//	#pragma mark - device queue
+
+
+// How long the data of a connection may wait in the device. Wireless devices
+// put many frames into one transmission and need some to choose from.
+static const bigtime_t kDeviceQueueTime = 2000;
+static const bigtime_t kWirelessQueueTime = 8000;
+// When a device that did not tell that anything was sent is given more.
+static const bigtime_t kDeviceStallTime = 10000;
+static const bigtime_t kWirelessStallTime = 50000;
+static const uint8 kMaxDeviceLimitShift = 12;
+// The most a connection gets because the device ran out of data: twice.
+static const uint8 kMaxDryLimitShift = 1;
+
+
+/*!	The device the connection sends with, NULL if there is none. */
+net_device*
+TCPEndpoint::_SendDevice() const
+{
+	if (fRoute == NULL || (fRoute->flags & RTF_LOCAL) != 0
+		|| fRoute->interface_address == NULL
+		|| fRoute->interface_address->interface == NULL)
+		return NULL;
+
+	return fRoute->interface_address->interface->device;
+}
+
+
+/*!	Whether the device has room for more of this connection's data; if not, the
+	pacing timer or the next acknowledgement tries again.
+
+	Without a limit, an upload filled the whole ring of the device, and
+	everything else waited behind it: a ping took 11 instead of 0.2 ms at
+	1 Gbit/s, and more on slower links. What the device cannot send now can as
+	well wait here, as with TCP small queues in Linux.
+
+	The device may be slow to tell what it sent (interrupt moderation, or it
+	only looks when it sends the next frame), and the connection must not stop
+	for that. What the peer acknowledged has left in any case. A device that
+	tells nothing for a while gets twice as much. So does one that ran out of
+	data while some was held back here: this thread came too late, or the
+	acknowledgements did. As with byte queue limits in Linux.
+
+	If a device tells about everything at once, and only every few milliseconds,
+	twice may not be enough: the rate estimated below then falls with what was
+	let out, again and again. Such a device gets more each time that happens.
+	(A link that is only slow finishes one frame after the other, those of this
+	connection or of others.)
+*/
+bool
+TCPEndpoint::_DeviceAllows()
+{
+	net_device* device = _SendDevice();
+	if (fSendAccount == NULL || device == NULL
+		|| (device->offload & NET_DEVICE_COUNTS_SENT) == 0)
+		return true;
+
+	const int32 queued = atomic_get(&fSendAccount->bytes);
+	const uint32 flight = (fSendMax - fSendUnacknowledged).Number();
+	const uint32 waiting = min_c((uint32)max_c(queued, (int32)0), flight);
+	const bigtime_t now = system_time();
+	const bool wireless = IFM_TYPE(device->media) == IFM_IEEE80211;
+	const bigtime_t queueTime = wireless ? kWirelessQueueTime
+		: kDeviceQueueTime;
+	if (waiting == 0 && fDeviceWaitStart != 0) {
+		const uint8 maxShift = fDeviceTellsLate
+			? kMaxDeviceLimitShift : kMaxDryLimitShift;
+		if (fDeviceLimitShift <= maxShift) {
+			fDeviceLimitShift = min_c(fDeviceLimitShift + 1, maxShift);
+			fDeviceLimitRaised = now;
+		}
+	}
+	if (waiting < 2 * fSendMaxSegmentSize || fSmoothedRTT <= 0) {
+		fDeviceWaitStart = 0;
+		return true;
+	}
+
+	// What is in flight takes a round trip, however long its queues are: that
+	// is what the path carries. (The congestion window can be much larger.)
+	const uint64 rate = max_c((uint64)flight * 1000000 / fSmoothedRTT,
+		(uint64)1);
+	uint64 limit = rate * queueTime / 1000000;
+	limit = max_c(limit, 2 * (uint64)fSendMaxSegmentSize)
+		<< fDeviceLimitShift;
+
+	if (waiting < limit) {
+		fDeviceWaitStart = 0;
+		if (fDeviceLimitShift > 0 && now - fDeviceLimitRaised > 1000000) {
+			// it may have been the link, not the device
+			fDeviceLimitShift--;
+			fDeviceLimitRaised = now;
+		}
+		return true;
+	}
+
+	const bigtime_t drainTime = (bigtime_t)(waiting * 1000000ULL / rate);
+	if (fDeviceWaitStart == 0 || queued != fDeviceWaitBytes) {
+		fDeviceWaitStart = now;
+		fDeviceWaitBytes = queued;
+		fDeviceTellsLate = false;
+	} else if (now - fDeviceWaitStart > 4 * drainTime
+			+ (wireless ? kWirelessStallTime : kDeviceStallTime)) {
+		if (fDeviceLimitShift < kMaxDeviceLimitShift)
+			fDeviceLimitShift++;
+		fDeviceLimitRaised = now;
+		fDeviceWaitStart = 0;
+		return true;
+	} else {
+		const bigtime_t since = max_c(fDeviceWaitStart,
+			gBufferModule->last_send_release());
+		if (now - since > queueTime + queueTime / 2)
+			fDeviceTellsLate = true;
+	}
+
+	if (!gStackModule->is_timer_active(&fPacingTimer)) {
+		// When half of the limit is left. The device may be faster than this
+		// connection was so far, and _PacingAllows() does not make up for
+		// more than a millisecond.
+		gStackModule->set_timer(&fPacingTimer, max_c((bigtime_t)100,
+			min_c((bigtime_t)((waiting - limit / 2) * 1000000ULL / rate),
+				(bigtime_t)1000)));
+	}
+	return false;
+}
+
+
 //	#pragma mark - tail loss probe (RFC 8985 7)
 
 
@@ -5075,6 +5223,13 @@ TCPEndpoint::_PacingTimer(net_timer* timer, void* _endpoint)
 	if (!locker.IsLocked() || endpoint->State() == CLOSED
 		|| (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
+
+	if (endpoint->fDeviceWaitStart != 0) {
+		// waiting for the device, which may only look when it is asked to
+		net_device* device = endpoint->_SendDevice();
+		if (device != NULL && device->module->reclaim_sent != NULL)
+			device->module->reclaim_sent(device);
+	}
 
 	if ((endpoint->fFlags & (FLAG_RECOVERY | FLAG_OPTION_SACK_PERMITTED))
 			== (FLAG_RECOVERY | FLAG_OPTION_SACK_PERMITTED)) {
@@ -5335,5 +5490,8 @@ TCPEndpoint::Dump() const
 		fKeepAliveIdle, fKeepAliveInterval, fKeepAliveCount, fKeepAliveProbes);
 	kprintf("  congestion window: %" B_PRIu32 "\n", fCongestionWindow);
 	kprintf("  slow start threshold: %" B_PRIu32 "\n", fSlowStartThreshold);
+	kprintf("  waiting in the device: %" B_PRId32 " (limit raised %" B_PRIu8
+		" times)\n", fSendAccount != NULL ? fSendAccount->bytes : 0,
+		fDeviceLimitShift);
 }
 

@@ -37,6 +37,7 @@
 #include <kernel.h>
 #include <lock.h>
 #include <net_buffer.h>
+#include <NetSendCharges.h>
 #include <util/AutoLock.h>
 
 #include "ether_driver.h"
@@ -358,6 +359,7 @@ struct tc956x_device {
 
 	mutex			rxLock;
 	mutex			txLock;
+	NetSendCharges<DESCRIPTOR_COUNT> txCharges;
 	spinlock		interruptLock;
 		// for DMA_CH0_INT_EN: the interrupt handler, the reader and
 		// the sender all change it
@@ -1242,6 +1244,7 @@ tc956x_start(tc956x_device* device)
 		give_rx_descriptor(device, i);
 	memory_full_barrier();
 	device->rxIndex = 0;
+	device->txCharges.ReleaseAll();
 	device->txIndex = 0;
 	device->txCleaned = 0;
 
@@ -1359,6 +1362,7 @@ clean_tx(tc956x_device* device)
 {
 	while (device->txCleaned != device->txIndex
 		&& (device->txRing[device->txCleaned].des3 & DES3_OWN) == 0) {
+		device->txCharges.Release(device->txCleaned);
 		device->txCleaned = (device->txCleaned + 1) % DESCRIPTOR_COUNT;
 	}
 }
@@ -1425,6 +1429,7 @@ tc956x_send(tc956x_device* device, net_buffer* buffer)
 	memory_write_barrier();
 	descriptor.des3 = DES3_OWN | DES3_FD | DES3_LD | length;
 
+	device->txCharges.Take(sBufferModule, index, buffer);
 	device->txIndex = (index + 1) % DESCRIPTOR_COUNT;
 	memory_full_barrier();
 	write32(device, DMA_CH0_TXDESC_TAIL,
@@ -1608,6 +1613,21 @@ tc956x_control(void* cookie, uint32 op, void* buffer, size_t length)
 			state.speed = (uint64)device->linkSpeed * 1000000;
 			state.quality = 1000;
 			return user_memcpy(buffer, &state, sizeof(state));
+		}
+
+		case ETHER_GET_OFFLOAD:
+		{
+			uint32 offload = ETHER_COUNTS_SENT;
+			if (length < sizeof(offload))
+				return B_BAD_VALUE;
+			return user_memcpy(buffer, &offload, sizeof(offload));
+		}
+
+		case ETHER_RECLAIM_SENT:
+		{
+			MutexLocker locker(device->txLock);
+			clean_tx(device);
+			return B_OK;
 		}
 
 		case ETHER_SEND_NET_BUFFER:
@@ -2011,6 +2031,7 @@ device_init(tc956x_device* device)
 
 	mutex_init(&device->rxLock, "tc956x rx");
 	mutex_init(&device->txLock, "tc956x tx");
+	device->txCharges.Init();
 	B_INITIALIZE_SPINLOCK(&device->interruptLock);
 	mutex_init(&device->mdioLock, "tc956x mdio");
 	device->rxSemaphore = -1;
@@ -2043,6 +2064,7 @@ device_uninit(tc956x_device* device)
 		sPCI->unconfigure_msi(pci.bus, pci.device, pci.function);
 	}
 	mutex_destroy(&device->rxLock);
+	device->txCharges.ReleaseAll();
 	mutex_destroy(&device->txLock);
 	mutex_destroy(&device->mdioLock);
 	delete_area(device->bufferArea);

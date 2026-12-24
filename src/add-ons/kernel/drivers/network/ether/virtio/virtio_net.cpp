@@ -52,6 +52,9 @@ struct BufInfo : DoublyLinkedListLinkImpl<BufInfo> {
 	physical_entry			entry;
 	physical_entry			hdrEntry;
 	uint32					rxUsedLength;
+	net_send_account*		sendAccount;
+	uint32					sendCharge;
+		// of the net_buffer whose data is being sent, see net_send_account
 };
 
 
@@ -196,12 +199,30 @@ get_feature_name(uint64 feature)
 }
 
 
+/*!	Makes the buffers the device has sent available again. The caller holds
+	the transmit lock, or nobody else uses the device any more.
+*/
+static void
+virtio_net_reclaim_tx(virtio_net_driver_info* info)
+{
+	BufInfo* buf = NULL;
+	while (info->virtio->queue_dequeue(info->txQueues[0], (void**)&buf, NULL)
+		&& buf != NULL) {
+		if (buf->sendAccount != NULL) {
+			sBufferModule->release_send_account(buf->sendAccount,
+				buf->sendCharge);
+			buf->sendAccount = NULL;
+		}
+		info->txFreeList.Add(buf);
+		buf = NULL;
+	}
+}
+
+
 static status_t
 virtio_net_drain_queues(virtio_net_driver_info* info)
 {
-	BufInfo* buf = NULL;
-	while (info->virtio->queue_dequeue(info->txQueues[0], (void**)&buf, NULL))
-		info->txFreeList.Add(buf);
+	virtio_net_reclaim_tx(info);
 
 	while (info->virtio->queue_dequeue(info->rxQueues[0], NULL, NULL))
 		;
@@ -442,6 +463,7 @@ virtio_net_init_device(void* _info, void** _cookie)
 		}
 
 		info->txBufInfos[i] = buf;
+		buf->sendAccount = NULL;
 		buf->hdr = (struct virtio_net_hdr*)((addr_t)txBuffer
 			+ i * BUFFER_SIZE);
 		buf->buffer = (char*)((addr_t)buf->hdr + sizeof(virtio_net_tx_hdr));
@@ -550,7 +572,13 @@ virtio_net_uninit_device(void* _cookie)
 		delete info->rxBufInfos[i];
 	}
 	for (int i = 0; i < info->txSizes[0]; i++) {
-		delete info->txBufInfos[i];
+		BufInfo* buf = info->txBufInfos[i];
+		if (buf->sendAccount != NULL) {
+			// was never sent
+			sBufferModule->release_send_account(buf->sendAccount,
+				buf->sendCharge);
+		}
+		delete buf;
 	}
 	delete_area(info->rxArea);
 	delete_area(info->txArea);
@@ -788,6 +816,7 @@ virtio_net_send(void* cookie, net_buffer* buffer)
 	virtio_net_driver_info* info = handle->info;
 
 	mutex_lock(&info->txLock);
+	virtio_net_reclaim_tx(info);
 	while (info->txFreeList.Head() == NULL) {
 		mutex_unlock(&info->txLock);
 		if (info->nonblocking)
@@ -805,15 +834,8 @@ virtio_net_send(void* cookie, net_buffer* buffer)
 			acquire_sem_etc(info->txDone, semCount, B_RELATIVE_TIMEOUT, 0);
 
 		mutex_lock(&info->txLock);
-		while (info->txDone != -1) {
-			BufInfo* buf = NULL;
-			if (!info->virtio->queue_dequeue(info->txQueues[0], (void**)&buf,
-					NULL) || buf == NULL) {
-				break;
-			}
-
-			info->txFreeList.Add(buf);
-		}
+		if (info->txDone != -1)
+			virtio_net_reclaim_tx(info);
 	}
 	BufInfo* buf = info->txFreeList.RemoveHead();
 
@@ -831,11 +853,19 @@ virtio_net_send(void* cookie, net_buffer* buffer)
 	entries[1] = buf->entry;
 	entries[1].size = size;
 
+	// the sender learns from its account when the frame was sent
+	buf->sendAccount = buffer->send_account;
+	buf->sendCharge = buffer->send_charge;
+
 	// queue the virtio_net_hdr + buffer data
 	status_t status = info->virtio->queue_request_v(info->txQueues[0],
 		entries, 2, 0, buf);
-	if (status != B_OK)
+	if (status == B_OK)
+		buffer->send_account = NULL;
+	else {
+		buf->sendAccount = NULL;
 		info->txFreeList.Add(buf);
+	}
 	mutex_unlock(&info->txLock);
 
 	if (status != B_OK) {
@@ -993,6 +1023,21 @@ virtio_net_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 
 			return user_memcpy(buffer, &state, sizeof(ether_link_state_t));
 		}
+
+		case ETHER_GET_OFFLOAD:
+		{
+			uint32 offload = ETHER_COUNTS_SENT;
+			if (length < sizeof(offload))
+				return B_BAD_VALUE;
+			return user_memcpy(buffer, &offload, sizeof(offload));
+		}
+
+		case ETHER_RECLAIM_SENT:
+			mutex_lock(&info->txLock);
+			if (info->txDone != -1)
+				virtio_net_reclaim_tx(info);
+			mutex_unlock(&info->txLock);
+			return B_OK;
 
 		case ETHER_SEND_NET_BUFFER:
 			if (buffer == NULL || length == 0)

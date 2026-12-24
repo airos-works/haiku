@@ -38,6 +38,7 @@
 #include <kernel.h>
 #include <lock.h>
 #include <net_buffer.h>
+#include <NetSendCharges.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
@@ -237,6 +238,7 @@ struct gem_info {
 
 	mutex			rxLock;
 	mutex			txLock;
+	NetSendCharges<DESCRIPTOR_COUNT> txCharges;
 	spinlock		lock;
 		// NCR's read-modify-writes, and the TX interrupt bookkeeping below
 	sem_id			rxSemaphore;
@@ -660,6 +662,7 @@ gem_init_rings(gem_info* info)
 	memory_full_barrier();
 
 	info->rxIndex = 0;
+	info->txCharges.ReleaseAll();
 	info->txIndex = 0;
 	info->txCleaned = 0;
 
@@ -957,6 +960,7 @@ clean_tx(gem_info* info)
 				== 0) {
 			break;
 		}
+		info->txCharges.Release(info->txCleaned);
 		info->txCleaned = (info->txCleaned + 1) % DESCRIPTOR_COUNT;
 	}
 	dma_read_barrier();
@@ -1042,6 +1046,7 @@ gem_send(gem_info* info, net_buffer* buffer)
 	dma_write_barrier();
 	descriptor[DESC_CONTROL] = length | TX_LAST
 		| (index == DESCRIPTOR_COUNT - 1 ? TX_WRAP : 0);
+	info->txCharges.Take(sBufferModule, index, buffer);
 	info->txIndex = (index + 1) % DESCRIPTOR_COUNT;
 
 	// the descriptor in memory before the controller is told about it
@@ -1222,6 +1227,7 @@ gem_init_device(void* _info, void** _cookie)
 
 	mutex_init(&info->rxLock, "rp1_gem rx");
 	mutex_init(&info->txLock, "rp1_gem tx");
+	info->txCharges.Init();
 	B_INITIALIZE_SPINLOCK(&info->lock);
 	info->rxSemaphore = -1;
 	info->txSemaphore = -1;
@@ -1255,6 +1261,7 @@ gem_uninit_device(void* cookie)
 
 	gem_stop(info);
 	mutex_destroy(&info->rxLock);
+	info->txCharges.ReleaseAll();
 	mutex_destroy(&info->txLock);
 	delete_area(info->bufferArea);
 	delete_area(info->descriptorArea);
@@ -1397,6 +1404,21 @@ gem_control(void* cookie, uint32 op, void* buffer, size_t length)
 			state.speed = (uint64)info->linkSpeed * 1000000;
 			state.quality = 1000;
 			return user_memcpy(buffer, &state, sizeof(state));
+		}
+
+		case ETHER_GET_OFFLOAD:
+		{
+			uint32 offload = ETHER_COUNTS_SENT;
+			if (length < sizeof(offload))
+				return B_BAD_VALUE;
+			return user_memcpy(buffer, &offload, sizeof(offload));
+		}
+
+		case ETHER_RECLAIM_SENT:
+		{
+			MutexLocker locker(info->txLock);
+			clean_tx(info);
+			return B_OK;
 		}
 
 		case ETHER_SEND_NET_BUFFER:

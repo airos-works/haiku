@@ -295,6 +295,9 @@ struct ifnet {
 	sem_id				link_state_sem;
 	int32				open_count;
 	int32				flags;
+	void				(*if_reclaim_sent)(struct ifnet *);
+		/* free the frames that were sent, for drivers that otherwise only do
+		 * so when they send the next one */
 };
 
 typedef void if_init_f_t(void *);

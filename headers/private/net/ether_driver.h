@@ -32,6 +32,9 @@ enum {
 		/* what the device computes for the stack (uint32 *, ETHER_OFFLOAD_*) */
 	ETHER_RECEIVE_NET_BUFFERS,
 		/* receive several net_buffers at once (ether_receive_batch *) */
+	ETHER_RECLAIM_SENT,
+		/* let go of the frames that were sent meanwhile (no argument), for
+		   drivers that report ETHER_COUNTS_SENT */
 };
 
 /* ETHER_RECEIVE_NET_BUFFERS: waits for one frame like ETHER_RECEIVE_NET_BUFFER,
@@ -49,6 +52,8 @@ typedef struct ether_receive_batch {
 #define ETHER_OFFLOAD_TCP_SEGMENTATION_IPV4	0x02
 	/* TCP segments over IPv4 of up to 64000 bytes (net_buffers flagged
 	   NET_BUFFER_SEGMENTATION_OFFLOAD, see there) */
+#define ETHER_COUNTS_SENT	0x04
+	/* keeps the net_send_account of a net_buffer until the frame was sent */
 
 
 /* ETHER_GETADDR - MAC address */
