@@ -135,7 +135,13 @@ enum {
 	PORT_CMD_ICC_ACTIVE		= (1 << 28),	// Interface Communication control
 	PORT_CMD_ICC_SLUMBER	= (6 << 28),	// Interface Communication control
 	PORT_CMD_ICC_MASK		= (0xf<<28),	// Interface Communication control
+	PORT_CMD_ASP	= (1 << 27),	// Aggressive Slumber (else Partial)
+	PORT_CMD_ALPE	= (1 << 26),	// Aggressive Link Power Mgmt. Enable
 	PORT_CMD_ATAPI	= (1 << 24),	// Device is ATAPI
+	PORT_CMD_ESP	= (1 << 21),	// External SATA Port
+	PORT_CMD_CPD	= (1 << 20),	// Cold Presence Detection
+	PORT_CMD_MPSP	= (1 << 19),	// Mechanical Presence Switch
+	PORT_CMD_HPCP	= (1 << 18),	// Hot Plug Capable Port
 	PORT_CMD_CR		= (1 << 15),	// Command List Running (DMA active)
 	PORT_CMD_FR		= (1 << 14),	// FIS Receive Running
 	PORT_CMD_FRE	= (1 << 4),		// FIS Receive Enable

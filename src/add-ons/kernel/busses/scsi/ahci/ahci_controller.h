@@ -38,6 +38,7 @@ public:
 								// ATI SB600: at most 255 sectors per command
 			bool			CanQueue(uint32 driveQuirks) const;
 								// native command queuing
+			bool			CanSaveLinkPower() const;
 
 private:
 			status_t		InitPCI(phys_addr_t *_address, size_t *_size);

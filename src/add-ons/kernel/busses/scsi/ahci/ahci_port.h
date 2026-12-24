@@ -99,6 +99,10 @@ private:
 		uint8	error;
 	};
 
+	void		InitLinkPower(const ata_device_infoblock &ataData,
+					uint32 driveQuirks);
+	void		SetLinkPower(bool enable);
+
 	void		InitQueue(const ata_device_infoblock &ataData,
 					uint32 driveQuirks);
 	void		UninitQueue();
@@ -151,6 +155,8 @@ private:
 	bool							fLinkUp;
 	bigtime_t						fNoDeviceSince;
 	bool							fError;
+	bool							fLinkPower;
+									// the link sleeps while the port is idle
 	bool							fFlushSupported;
 	bool							fFlushExtSupported;
 	bool							fTrimSupported;

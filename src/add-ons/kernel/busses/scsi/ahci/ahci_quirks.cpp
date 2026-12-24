@@ -52,6 +52,19 @@ static const struct drive_quirk {
 	// lose data that was not trimmed
 	{ "SuperSSpeed S238*", NULL, AHCI_QUIRK_NO_TRIM },
 	{ "M88V29*", NULL, AHCI_QUIRK_NO_TRIM },
+
+	// do not come back from a link power state, or lose data
+	{ "ST1000LM024 HN-M101MBB", NULL, AHCI_QUIRK_NO_LPM },
+	{ "CT*0BX*00SSD1", NULL, AHCI_QUIRK_NO_LPM },
+	{ "Crucial_CT512MX100*", NULL, AHCI_QUIRK_NO_LPM },
+	{ "Crucial_CT480M500*", NULL, AHCI_QUIRK_NO_LPM },
+	{ "Crucial_CT960M500*", NULL, AHCI_QUIRK_NO_LPM },
+	{ "R3SL240G", NULL, AHCI_QUIRK_NO_LPM },
+	{ "Apacer AS340*", NULL, AHCI_QUIRK_NO_LPM },
+	{ "SAMSUNG MZMPC128HBFU-000MV", "CXM14M1Q", AHCI_QUIRK_NO_LPM },
+	{ "SAMSUNG SSD PM830 mSATA *", "CXM13D1Q", AHCI_QUIRK_NO_LPM },
+	{ "SAMSUNG MZ7TD256HAFV-000L9", NULL, AHCI_QUIRK_NO_LPM },
+	{ "SAMSUNG MZ7TE512HMHP-000L1", "EXT06L0Q", AHCI_QUIRK_NO_LPM },
 };
 
 

@@ -394,6 +394,28 @@ AHCIController::CanQueue(uint32 driveQuirks) const
 }
 
 
+/*!	Whether the links may enter a power saving state. That is off unless the
+	"link_power_management" option of the "ahci" driver settings asks for it:
+	some drives do not come back from it, and we cannot know all of them.
+*/
+bool
+AHCIController::CanSaveLinkPower() const
+{
+	const uint32 kNeeded = CAP_SALP | CAP_PSC;
+	if ((fRegs->cap & kNeeded) != kNeeded)
+		return false;
+
+	void* settings = load_driver_settings("ahci");
+	if (settings == NULL)
+		return false;
+
+	bool enabled = get_driver_boolean_parameter(settings,
+		"link_power_management", false, true);
+	unload_driver_settings(settings);
+	return enabled;
+}
+
+
 status_t
 AHCIController::ConfigureInterrupts(const pci_info& info)
 {

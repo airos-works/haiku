@@ -102,6 +102,7 @@ AHCIPort::AHCIPort(AHCIController* controller, int index)
 	fLinkUp(false),
 	fNoDeviceSince(0),
 	fError(false),
+	fLinkPower(false),
 	fFlushSupported(false),
 	fFlushExtSupported(false),
 	fTrimSupported(false),
@@ -479,11 +480,65 @@ AHCIPort::Probe()
 		fRegs->cmd &= ~PORT_CMD_ATAPI;
 	FlushPostedWrites();
 
+	if (fLinkPower)
+		SetLinkPower(true);
+			// the reset has turned it off
+
 	TRACE("device signature 0x%08" B_PRIx32 " (%s)\n", fRegs->sig,
 		fRegs->sig == SATA_SIG_ATAPI ? "ATAPI" : fRegs->sig == SATA_SIG_ATA
 			? "ATA" : "unknown");
 
 	return B_OK;
+}
+
+
+/*!	Lets the link go to sleep when the port is idle, if that is asked for, the
+	controller and the drive can do it, and the drive is not one that can be
+	unplugged: the controller could not tell if it was, while the link sleeps.
+*/
+void
+AHCIPort::InitLinkPower(const ata_device_infoblock& ataData,
+	uint32 driveQuirks)
+{
+	const uint32 kRemovable = PORT_CMD_ESP | PORT_CMD_CPD | PORT_CMD_MPSP
+		| PORT_CMD_HPCP;
+	const bool enable = !fIsATAPI && fRegs->sig == SATA_SIG_ATA
+		&& (fRegs->cmd & kRemovable) == 0
+		&& (driveQuirks & AHCI_QUIRK_NO_LPM) == 0
+		&& ataData.host_initiated_link_power_supported
+		&& !ataData.word_76_bit_0_reserved
+		&& fController->CanSaveLinkPower();
+	if (enable == fLinkPower || StartTransfer() != B_OK)
+		return;
+
+	SetLinkPower(enable);
+	FinishTransfer();
+
+	dprintf("ahci: port %d: link power management %s\n", fIndex,
+		enable ? "on" : "off");
+}
+
+
+/*!	Must be called while no command is running. */
+void
+AHCIPort::SetLinkPower(bool enable)
+{
+	// Only the partial state: the link is back from it after 10 us, while
+	// slumber takes 10 ms, and has trouble with more drives.
+	if (enable) {
+		fLinkPower = true;
+		fRegs->ie = PORT_INT_MASK & ~PORT_INT_PRC;
+		fRegs->sctl &= ~SCTL_PORT_IPM_NOPART;
+		fRegs->cmd = (fRegs->cmd & ~PORT_CMD_ASP) | PORT_CMD_ALPE;
+	} else {
+		fRegs->cmd &= ~PORT_CMD_ALPE;
+		fRegs->sctl |= SCTL_PORT_IPM_NOPART;
+		FlushPostedWrites();
+		_ClearErrorRegister();
+		fRegs->ie = PORT_INT_MASK;
+		fLinkPower = false;
+	}
+	FlushPostedWrites();
 }
 
 
@@ -524,6 +579,10 @@ AHCIPort::Interrupt()
 {
 	uint32 is = fRegs->is;
 	fRegs->is = is; // clear interrupts
+	if (fLinkPower) {
+		// it changes whenever the link goes to sleep
+		is &= ~PORT_INT_PRC;
+	}
 
 	acquire_spinlock(&fSpinlock);
 	if (fActiveTags != 0) {
@@ -1004,6 +1063,7 @@ AHCIPort::ScsiInquiry(scsi_ccb* request)
 		if ((quirks & AHCI_QUIRK_NO_TRIM) != 0)
 			fTrimSupported = false;
 		InitQueue(ataData, quirks);
+		InitLinkPower(ataData, quirks);
 	}
 
 	// There's not enough space to fit all of the data in. ATA has 40 bytes for
