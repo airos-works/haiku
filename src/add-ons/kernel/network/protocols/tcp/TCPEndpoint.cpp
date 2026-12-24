@@ -3336,6 +3336,14 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		// Our current send window is less than a segment wide, and the new one
 		// is larger, so trigger a send in case there's anything to be sent.
 		action |= SEND_QUEUED;
+
+		if (fSendWindow == 0 && fSendUnacknowledged < fSendMax
+			&& !gStackModule->is_timer_active(&fRetransmitTimer)) {
+			// What was sent before the window closed was dropped, and
+			// nothing but the persist timer has been running since.
+			fSendNext = fSendUnacknowledged;
+			fDuplicateAcknowledgeCount = 0;
+		}
 	}
 
 	fSendWindow = advertisedWindow;
@@ -3365,8 +3373,11 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		}
 
 		if (segment.acknowledge == fSendUnacknowledged) {
+			// (With a closed window, this answers a probe, or data that had
+			// no room any more.)
 			if (buffer->size == 0
-				&& (advertisedWindow == previousSendWindow || reported)
+				&& ((advertisedWindow == previousSendWindow
+						&& advertisedWindow > 0) || reported)
 				&& (segment.flags & TCP_FLAG_FINISH) == 0 && fSendUnacknowledged != fSendMax) {
 				TRACE("Receive(): duplicate ack!");
 				_DuplicateAcknowledge(segment);
@@ -5271,7 +5282,7 @@ TCPEndpoint::_PersistTimer(net_timer* timer, void* _endpoint)
 		// timer, and its expiry was taken for a loss, each time: the
 		// timeout doubled, the congestion window fell to one segment, and
 		// the back off below never ran (airos-works/haiku#173).
-		if (endpoint->fSendQueue.Available(endpoint->fSendNext) > 0)
+		if (endpoint->fSendQueue.Used() > 0)
 			endpoint->_SendKeepAlive();
 	} else {
 		// what was held back for a full segment's worth goes out now
@@ -5281,8 +5292,7 @@ TCPEndpoint::_PersistTimer(net_timer* timer, void* _endpoint)
 	// Keep probing, backing off, while the window stays closed and data
 	// waits: a lost window update used to stall the connection after the
 	// one probe (airos-works/haiku#125).
-	if (endpoint->fSendWindow == 0
-		&& endpoint->fSendQueue.Available(endpoint->fSendNext) > 0
+	if (endpoint->fSendWindow == 0 && endpoint->fSendQueue.Used() > 0
 		&& !gStackModule->is_timer_active(&endpoint->fPersistTimer)
 		&& !gStackModule->is_timer_active(&endpoint->fRetransmitTimer)) {
 		if (endpoint->fPersistShift < 6)
