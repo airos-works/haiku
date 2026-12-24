@@ -284,23 +284,6 @@ add_random_view(std::vector<BView*>& views)
 }
 
 
-//!	Whether another view that isn't one of its children is above this one.
-static bool
-is_covered(BView* view)
-{
-	BRect frame = view->Bounds();
-	for (; view->Parent() != NULL; view = view->Parent()) {
-		frame = view->ConvertToParent(frame);
-		for (BView* above = view->NextSibling(); above != NULL;
-				above = above->NextSibling()) {
-			if (!above->IsHidden(above) && above->Frame().Intersects(frame))
-				return true;
-		}
-	}
-	return false;
-}
-
-
 static void
 test_clipping(int32 steps)
 {
@@ -336,9 +319,6 @@ test_clipping(int32 steps)
 					view->ResizeTo(random_value(1, 200), random_value(1, 160));
 					break;
 				case 4:
-					// scrolling copies what lies on top along
-					if (is_covered(view))
-						break;
 					what = "scroll";
 					view->ScrollBy(random_value(-15, 15),
 						random_value(-15, 15));

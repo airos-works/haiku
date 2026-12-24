@@ -827,24 +827,62 @@ View::ScrollBy(int32 x, int32 y, BRegion* dirtyRegion)
 	if (!copyRegion)
 		return;
 	copyRegion->Set((clipping_rect)stillVisibleBounds);
-	fWindow->CopyContents(copyRegion, -x, -y);
+
+	// What other views show on top of this one doesn't scroll: neither is it
+	// copied, nor is anything copied over it. That is drawn again.
+	BRegion covered;
+	_GetCoveredRegion(oldBounds, covered);
+	if (covered.CountRects() > 0) {
+		copyRegion->Exclude(&covered);
+		covered.OffsetBy(x, y);
+		copyRegion->Exclude(&covered);
+	}
 
 	// find the dirty region as far as we are
 	// concerned
-	BRegion* dirty = copyRegion;
-		// reuse copyRegion and call it dirty
+	BRegion dirty((BRect)oldBounds);
+	BRegion copied(*copyRegion);
+	copied.OffsetBy(-x, -y);
+	dirty.Exclude(&copied);
 
-	dirty->Set((clipping_rect)oldBounds);
-	stillVisibleBounds.OffsetBy(-x, -y);
-	dirty->Exclude((clipping_rect)stillVisibleBounds);
-	dirtyRegion->Include(dirty);
+	fWindow->CopyContents(copyRegion, -x, -y);
 
-	fWindow->RecycleRegion(dirty);
+	dirtyRegion->Include(&dirty);
+
+	fWindow->RecycleRegion(copyRegion);
 
 	// the screen clipping of this view and it's
 	// children is no longer valid
 	InvalidateScreenClipping();
 	RebuildClipping(false);
+}
+
+
+/*!	Where other views lie on top of this one, within the visible \a bounds of
+	it (both in screen coordinates): the siblings after it, and those of its
+	parents. Its own children scroll with it, and don't count.
+*/
+void
+View::_GetCoveredRegion(const IntRect& bounds, BRegion& covered) const
+{
+	for (const View* view = this; view->fParent != NULL;
+			view = view->fParent) {
+		if (view->NextSibling() == NULL)
+			continue;
+
+		const SimpleTransform transform
+			= view->fParent->LocalToScreenTransform();
+		for (const View* above = view->NextSibling(); above != NULL;
+				above = above->NextSibling()) {
+			if (!above->IsVisible())
+				continue;
+			IntRect frame = above->Frame();
+			transform.Apply(&frame);
+			frame = frame & bounds;
+			if (frame.IsValid())
+				covered.Include((clipping_rect)frame);
+		}
+	}
 }
 
 

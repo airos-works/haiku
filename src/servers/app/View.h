@@ -235,6 +235,8 @@ protected:
 	virtual	void			_ScreenToLocalTransform(
 								SimpleTransform& transform) const;
 
+			void			_GetCoveredRegion(const IntRect& bounds,
+								BRegion& covered) const;
 			BRegion&		_ScreenClipping(const BRegion* windowContentClipping,
 								bool force = false) const;
 			void			_MoveScreenClipping(int32 x, int32 y,
