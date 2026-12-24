@@ -106,6 +106,7 @@ extern "C" {
 
 
 uint32 x86_get_cpu_apic_id(int32 cpu);
+void x86_init_logical_ici(void);
 
 
 #ifdef __cplusplus

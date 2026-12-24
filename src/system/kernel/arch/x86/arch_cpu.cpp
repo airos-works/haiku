@@ -33,6 +33,7 @@
 
 #include <arch_system_info.h>
 #include <arch/x86/apic.h>
+#include <arch/x86/arch_smp.h>
 #include <arch/x86/arch_suspend.h>
 #include <arch/x86/timer.h>
 #include <boot/kernel_args.h>
@@ -1841,6 +1842,8 @@ arch_cpu_init_post_vm(kernel_args* args)
 status_t
 arch_cpu_init_post_modules(kernel_args* args)
 {
+	x86_init_logical_ici();
+
 	// initialize CPU module
 
 	void* cookie = open_module_list("cpu");
