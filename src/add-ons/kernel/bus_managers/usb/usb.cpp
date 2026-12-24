@@ -700,7 +700,7 @@ get_nth_child(usb_device _hub, uint8 index, usb_device *childDevice)
 		return B_DEV_INVALID_PIPE;
 
 	Hub *hub = (Hub *)object.Get();
-	for (uint8 i = 0; i < 8; i++) {
+	for (uint8 i = 0; i < USB_MAX_PORT_COUNT; i++) {
 		if (hub->ChildAt(i) == NULL)
 			continue;
 
@@ -730,7 +730,7 @@ get_device_parent(usb_device _device, usb_device *parentHub, uint8 *portIndex)
 		return B_ENTRY_NOT_FOUND;
 
 	Hub *hub = (Hub *)parent;
-	for (uint8 i = 0; i < 8; i++) {
+	for (uint8 i = 0; i < USB_MAX_PORT_COUNT; i++) {
 		if (hub->ChildAt(i) == object.Get()) {
 			*portIndex = i;
 			*parentHub = hub->USBID();
