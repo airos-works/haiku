@@ -41,7 +41,7 @@ public:
 			int				PopulateSackInfo(tcp_sequence sequence, int maxSackCount, tcp_sack* sacks);
 
 			size_t				Used() const { return fNumBytes; }
-			int32				CountBuffers() const { return fList.Count(); }
+	inline	bool				MemoryExceeded(bool inSequence) const;
 	inline	size_t				Free() const;
 			size_t				Size() const { return fMaxBytes; }
 
@@ -59,9 +59,16 @@ public:
 #endif
 
 private:
+			bool				_Merge(net_buffer* buffer);
+			void				_Charge(net_buffer* buffer);
+			void				_Free(net_buffer* buffer);
+
+private:
 			SegmentList			fList;
 			size_t				fMaxBytes;
 			size_t				fNumBytes;
+			size_t				fMemory;
+				// what the buffers really take, see MemoryExceeded()
 			size_t				fContiguousBytes;
 			tcp_sequence		fFirstSequence;
 			tcp_sequence		fLastSequence;
@@ -93,6 +100,25 @@ BufferQueue::Free() const
 		return fMaxBytes - fNumBytes;
 
 	return 0;
+}
+
+/*!	Whether the buffers take so much more memory than the size of the queue
+	allows for that nothing should be added. This is not the case for any
+	segment sizes a peer normally sends, as small ones are merged: the worst of
+	those take less than six times their size.
+	Data that is next \a inSequence gets a higher limit, so that there is always
+	room for the segment that closes a gap and lets the rest be read. As long as
+	there is nothing to read, it is never refused: reading could not make room
+	(SO_RCVBUF may have shrunk the queue below what waits behind the gap).
+*/
+bool
+BufferQueue::MemoryExceeded(bool inSequence) const
+{
+	if (inSequence && fContiguousBytes == 0)
+		return false;
+
+	const size_t limit = 4 * fMaxBytes + 256 * 1024;
+	return fMemory > (inSequence ? 2 * limit : limit);
 }
 
 #endif	// BUFFER_QUEUE_H

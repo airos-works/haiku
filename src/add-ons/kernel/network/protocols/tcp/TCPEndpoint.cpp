@@ -2937,6 +2937,7 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		} else if (segment.acknowledge == fSendUnacknowledged
 			&& fReceiveQueue.IsContiguous()
 			&& fReceiveQueue.Free() >= segmentLength
+			&& !fReceiveQueue.MemoryExceeded(true)
 			&& (fFlags & FLAG_NO_RECEIVE) == 0) {
 			if (_AddData(segment, buffer))
 				_NotifyReader();
@@ -3252,20 +3253,22 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 	// the size as we still need it later.
 	const uint32 bufferSize = buffer->size;
 
-	// Out-of-order segments wait in the receive queue, one buffer each. The
-	// queue counts their payload only, so one-byte segments could pin a
-	// 2 KB block per byte of window; their number is limited to what
-	// half-kilobyte segments would need (airos-works/haiku#129). A dropped
-	// segment is sent again by the peer once the gap closes.
-	bool outOfOrderLimit = segment.sequence > fReceiveNext
-		&& fReceiveQueue.CountBuffers()
-			> (int32)(fReceiveQueue.Size() / 512 + 64);
+	// The window counts the data, but the buffers of small segments take many
+	// times that (airos-works/haiku#129). A dropped segment is sent again by
+	// the peer, once the gap closes or the application reads.
+	const bool inSequence = segment.sequence <= fReceiveNext;
+	// (What nobody will read isn't queued, but still acknowledged below.)
+	const bool memoryExceeded = bufferSize > 0 && _ShouldReceive()
+		&& fReceiveQueue.MemoryExceeded(inSequence);
 
 	if ((bufferSize > 0 || (segment.flags & TCP_FLAG_FINISH) != 0)
-		&& _ShouldReceive() && !outOfOrderLimit)
+		&& _ShouldReceive() && !memoryExceeded)
 		notify = _AddData(segment, buffer);
-	else if (outOfOrderLimit) {
-		NET_STAT_INC(gStackModule, tcp_out_of_order_drops);
+	else if (memoryExceeded) {
+		if (inSequence)
+			NET_STAT_INC(gStackModule, tcp_out_of_window_drops);
+		else
+			NET_STAT_INC(gStackModule, tcp_out_of_order_drops);
 		action = (action & ~KEEP) | DROP | IMMEDIATE_ACKNOWLEDGE;
 		segment.flags &= ~TCP_FLAG_FINISH;
 	} else {

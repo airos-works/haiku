@@ -53,6 +53,8 @@ typedef struct net_buffer {
 	uint16					buffer_flags;
 	uint16					segment_size;
 		// for NET_BUFFER_SEGMENTATION_OFFLOAD
+	uint32					queue_memory;
+		// for the queue the buffer is in: the memory it charged for it
 } net_buffer;
 
 struct ancillary_data_container;
@@ -119,6 +121,10 @@ struct net_buffer_module_info {
 	void			(*swap_addresses)(net_buffer* buffer);
 
 	void			(*dump)(net_buffer* buffer);
+
+	status_t		(*append_to_free_space)(net_buffer* buffer,
+						net_buffer* with);
+	size_t			(*memory_size)(net_buffer* buffer);
 };
 
 

@@ -27,10 +27,16 @@
 #endif
 
 
+static const size_t kMaxMergedSize = 1600;
+	// what fits into a buffer that has a single block of memory; two buffers
+	// that are smaller together are merged
+
+
 BufferQueue::BufferQueue(size_t maxBytes)
 	:
 	fMaxBytes(maxBytes),
 	fNumBytes(0),
+	fMemory(0),
 	fContiguousBytes(0),
 	fFirstSequence(0),
 	fLastSequence(0),
@@ -49,6 +55,64 @@ BufferQueue::~BufferQueue()
 	while ((buffer = fList.RemoveHead()) != NULL) {
 		gBufferModule->free(buffer);
 	}
+}
+
+
+/*!	Adds the data of \a buffer, which follows on the last one's, to that one,
+	and frees \a buffer. Every buffer takes at least 2.5 KB, no matter how small
+	it is; without this, a queue of single bytes took 3,000 times its size, and
+	sending or reading it went through a list of as many buffers.
+	Returns false if they are too large together; nothing is changed then.
+*/
+bool
+BufferQueue::_Merge(net_buffer* buffer)
+{
+	net_buffer* last = fList.Last();
+	if (last == NULL || buffer->size > kMaxMergedSize)
+		return false;
+
+	if (gBufferModule->append_to_free_space(last, buffer) != B_OK) {
+		if (last->size + buffer->size > kMaxMergedSize)
+			return false;
+
+		// The data of the last buffer belongs to another one, too (on a local
+		// connection, to the sender's), or is not in one piece.
+		net_buffer* merged = gBufferModule->duplicate(last);
+		if (merged == NULL)
+			return false;
+		if (gBufferModule->append_to_free_space(merged, buffer) != B_OK) {
+			gBufferModule->free(merged);
+			return false;
+		}
+
+		merged->sequence = last->sequence;
+		if (fGetHint == last)
+			fGetHint = merged;
+		fList.Remove(last);
+		_Free(last);
+		fList.Add(merged);
+		_Charge(merged);
+	}
+
+	gBufferModule->free(buffer);
+	return true;
+}
+
+
+void
+BufferQueue::_Charge(net_buffer* buffer)
+{
+	buffer->queue_memory = gBufferModule->memory_size(buffer);
+	fMemory += buffer->queue_memory;
+}
+
+
+/*!	Frees a \a buffer that was removed from the list. */
+void
+BufferQueue::_Free(net_buffer* buffer)
+{
+	fMemory -= buffer->queue_memory;
+	gBufferModule->free(buffer);
 }
 
 
@@ -102,18 +166,22 @@ BufferQueue::Add(net_buffer *buffer, tcp_sequence sequence)
 
 	if (fList.IsEmpty() || sequence >= fLastSequence) {
 		// we usually just add the buffer to the end of the queue
-		fList.Add(buffer);
-		buffer->sequence = sequence.Number();
+		const uint32 size = buffer->size;
+		if (sequence != fLastSequence || !_Merge(buffer)) {
+			fList.Add(buffer);
+			buffer->sequence = sequence.Number();
+			_Charge(buffer);
+		}
 
 		if (sequence == fLastSequence
 			&& fLastSequence - fFirstSequence == fNumBytes) {
 			// there is no hole in the buffer, we can make the whole buffer
 			// available
-			fContiguousBytes += buffer->size;
+			fContiguousBytes += size;
 		}
 
-		fLastSequence = sequence + buffer->size;
-		fNumBytes += buffer->size;
+		fLastSequence = sequence + size;
+		fNumBytes += size;
 
 		TRACE(("  out0: first: %" B_PRIu32 ", last: %" B_PRIu32 ", num: %"
 			B_PRIuSIZE ", cont: %" B_PRIuSIZE "\n",	fFirstSequence.Number(),
@@ -154,7 +222,7 @@ BufferQueue::Add(net_buffer *buffer, tcp_sequence sequence)
 			} else {
 				fList.Remove(previous);
 				fNumBytes -= previous->size;
-				gBufferModule->free(previous);
+				_Free(previous);
 			}
 		} else if (tcp_sequence(previous->sequence + previous->size)
 				>= sequence + buffer->size) {
@@ -183,7 +251,7 @@ BufferQueue::Add(net_buffer *buffer, tcp_sequence sequence)
 
 			fList.Remove(remove);
 			fNumBytes -= remove->size;
-			gBufferModule->free(remove);
+			_Free(remove);
 		} else if (tcp_sequence(next->sequence) > sequence) {
 			// We have the end of this buffer already
 			gBufferModule->remove_trailer(buffer,
@@ -205,6 +273,7 @@ BufferQueue::Add(net_buffer *buffer, tcp_sequence sequence)
 
 	fList.InsertBefore(next, buffer);
 	buffer->sequence = sequence.Number();
+	_Charge(buffer);
 	fNumBytes += buffer->size;
 
 	// we might need to update the number of bytes available
@@ -262,7 +331,7 @@ BufferQueue::RemoveUntil(tcp_sequence sequence)
 
 			fContiguousBytes -= buffer->size;
 			lastRemoved = buffer->sequence + buffer->size;
-			gBufferModule->free(buffer);
+			_Free(buffer);
 		} else {
 			// remove the header as far as needed
 			size_t size = (sequence - buffer->sequence).Number();
@@ -378,6 +447,7 @@ BufferQueue::Get(size_t bytes, bool remove, net_buffer **_buffer)
 		if (buffer == fGetHint)
 			fGetHint = NULL;
 		fList.Remove(buffer);
+		fMemory -= buffer->queue_memory;
 	}
 
 	// clone/copy the remaining data
@@ -404,7 +474,7 @@ BufferQueue::Get(size_t bytes, bool remove, net_buffer **_buffer)
 			if (source == fGetHint)
 				fGetHint = NULL;
 			iterator.Remove();
-			gBufferModule->free(source);
+			_Free(source);
 		} else {
 			gBufferModule->remove_header(source, size);
 			source->sequence += size;
@@ -501,6 +571,7 @@ BufferQueue::Verify(bool full) const
 
 	if (fList.First() == NULL) {
 		ASSERT(fNumBytes == 0);
+		ASSERT(fMemory == 0);
 		return;
 	}
 	ASSERT(fList.First()->size > 0);
