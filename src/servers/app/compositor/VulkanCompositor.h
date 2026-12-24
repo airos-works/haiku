@@ -108,7 +108,7 @@ private:
 		uint32_t width, height, offset;
 	};
 	bool _Resize(Buffer& buffer, uint32_t words, bool local = false);
-	void _Upload(uint32_t offset, uint32_t words);
+	void _Upload(const VkBufferCopy* copies, uint32_t count);
 	void _Free(Buffer& buffer);
 	bool _OpenDevice(bool allowSoftware);
 	bool _CreatePipeline();

@@ -830,19 +830,22 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 			&& uint64_t(r.y) + r.height <= height)
 			scan = r;
 	}
-	// Bound transfer count even for alternating lines. Never read a
-	// write-combined allocation.
+	// Record sparse rows in one transfer with one barrier. Keep a
+	// bounded list even for alternating lines. The last region spans
+	// any remaining gaps, which already contain valid cached pixels.
+	const uint32_t kMaxRuns = 64;
+	VkBufferCopy copies[kMaxRuns];
 	uint32_t runs = 0;
 	uint32_t first = 0, end = 0;
 	auto flush = [&]() {
 		if (end <= first)
 			return;
+		uint64_t bytes = uint64_t(end - first) * 4;
 		if (fDiscrete) {
-			_Upload(offset + first, end - first);
-			fUncommitted = true;
+			uint64_t start = uint64_t(offset + first) * 4;
+			copies[runs++] = {start, start, bytes};
 		}
-		fUploaded += uint64_t(end - first) * 4;
-		runs++;
+		fUploaded += bytes;
 	};
 	for (uint32_t y = scan.y; y < scan.y + scan.height; y++) {
 		const uint8_t* row = (const uint8_t*)pixels + size_t(y) * bytesPerRow;
@@ -863,7 +866,7 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 			}
 		}
 		uint32_t begin = y * width + left;
-		if (begin != end && (!fDiscrete || runs < 15)) {
+		if (begin != end && runs < kMaxRuns - 1) {
 			flush();
 			first = begin;
 		}
@@ -871,16 +874,19 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 		end = y * width + right;
 	}
 	flush();
+	if (runs) {
+		_Upload(copies, runs);
+		fUncommitted = true;
+	}
 	slot->revision = revision;
 	return true;
 }
 
 
 void
-VulkanCompositor::_Upload(uint32_t offset, uint32_t words)
+VulkanCompositor::_Upload(const VkBufferCopy* copies, uint32_t count)
 {
-	VkBufferCopy copy = {offset * 4, offset * 4, words * 4};
-	fAPI.CmdCopyBuffer(fCommands, fSource.handle, fLocalSource.handle, 1, &copy);
+	fAPI.CmdCopyBuffer(fCommands, fSource.handle, fLocalSource.handle, count, copies);
 	VkMemoryBarrier barrier = {};
 	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -964,7 +970,8 @@ VulkanCompositor::Dispatch(Draw draw, uint32_t slot)
 		return false;
 	if (fDiscrete && draw.op >= CORNER && draw.op <= GLOW && !fTablesCopied) {
 		// All tables will have been written by the time we submit the batch.
-		_Upload(0, kTableWords);
+		VkBufferCopy tables = {0, 0, kTableWords * 4};
+		_Upload(&tables, 1);
 		fTablesCopied = true;
 	}
 	fFirstRow = std::min(fFirstRow, uint32_t(draw.y));

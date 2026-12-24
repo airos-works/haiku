@@ -1035,7 +1035,7 @@ measure_direct_damage(GPU& gpu)
 static void
 check_sparse(GPU& gpu)
 {
-	const uint32_t width = 131, height = 65, pitch = 144;
+	const uint32_t width = 131, height = 139, pitch = 144;
 	std::vector<uint32_t> pixels(pitch * height, 0xff112233);
 	for (uint32_t pass = 0; pass < 5; pass++) {
 		if (pass == 1)
@@ -1103,7 +1103,7 @@ check_changes(GPU& gpu)
 		d.alpha = 255;
 		CHECK(gpu.Surface(6555, pass == 5 ? 0 : pass + 1, pixels.data(),
 			width, height, pitch * 4, d.offset, &changes));
-		if (pass == 1 && !gpu.IsDiscrete())
+		if (pass == 1)
 			CHECK(gpu.Uploaded() == 80);
 		CHECK(gpu.Dispatch(d));
 		CHECK(gpu.Finish());
