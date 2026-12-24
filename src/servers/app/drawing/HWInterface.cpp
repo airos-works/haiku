@@ -43,8 +43,15 @@ static const bigtime_t kDeviceCopyRetryDelay = 10000000;
 static const bigtime_t kDeviceCopyMaxRetryDelay = 300000000;
 
 
-// how long before the blank the flush takes its picture (_FlipShadow())
-static const bigtime_t kFlipMargin = 4000;
+// How long before the blank the flush takes its picture (_FlipShadow()): the
+// more it is, the older is what the screen shows. _FlipMargin() says what is
+// needed. The copy to the screen starts kHeadStart before the blank.
+static const bigtime_t kMinFlipMargin = 1500;
+static const bigtime_t kMaxFlipMargin = 4000;
+static const bigtime_t kHeadStart = 500;
+static const int32 kSafeFlips = 300;
+// for how long the time a copy took is remembered (one to two times this)
+static const bigtime_t kWriteTimesWindow = 10000000;
 
 
 HWInterfaceListener::HWInterfaceListener()
@@ -100,6 +107,8 @@ HWInterface::HWInterface()
 	fFlushHasBlanks(true),
 	fShadowCurrent(0),
 	fShadowReaders(0),
+	fFlipMargin(kMaxFlipMargin),
+	fSafeFlips(0),
 	fDeviceCopyOff(false),
 	fDeviceCopyLost(false),
 	fDeviceCopyRetried(false),
@@ -762,6 +771,7 @@ HWInterface::_CopyRegionToFront(const BRegion& wanted)
 					if (!fShadowWrites[i].used) {
 						fShadowWrites[i].shadow = which;
 						fShadowWrites[i].used = true;
+						fShadowWrites[i].began = system_time();
 						slot = i;
 						break;
 					}
@@ -1115,6 +1125,7 @@ HWInterface::NextFlip(BRect screenFrame, bigtime_t now, bigtime_t& _flipAt,
 	_period = target->modePeriod;
 	// of the last frame that was flushed
 	const bigtime_t lastBlank = target->lastBlank;
+	const bigtime_t margin = fFlipMargin;
 	fFlushLock.Unlock();
 
 	if (!flushing || _period <= 0 || lastBlank == 0
@@ -1122,7 +1133,7 @@ HWInterface::NextFlip(BRect screenFrame, bigtime_t now, bigtime_t& _flipAt,
 		return false;
 	}
 
-	_flipAt = lastBlank - kFlipMargin;
+	_flipAt = lastBlank - margin;
 	if (_flipAt <= now)
 		_flipAt += ((now - _flipAt) / _period + 1) * _period;
 	return true;
@@ -1401,7 +1412,8 @@ HWInterface::_RefreshDeviceShadows()
 			|| shadow->Width() != backBuffer->Width()
 			|| shadow->Height() != backBuffer->Height())
 			continue;
-		if (!_CopyBackToShadowByDevice(shadow, BRegion((BRect)backBuffer->Bounds())))
+		if (!_CopyBackToShadowByDevice(shadow,
+				BRegion((BRect)backBuffer->Bounds())))
 			return false;
 	}
 	return true;
@@ -1437,7 +1449,7 @@ HWInterface::_DumpFlushState()
 			writes++;
 	}
 	debug_printf("app_server: flush dump: %" B_PRId32 " shadow writes under "
-		"way\n", writes);
+		"way, flip %.1f ms before the blank\n", writes, fFlipMargin / 1000.0);
 	for (int32 i = 0; i < fFlushTargetCount; i++) {
 		FlushTarget& target = fFlushTargets[i];
 		clipping_rect p0 = target.pending[0].FrameInt();
@@ -1734,8 +1746,11 @@ HWInterface::_QueueForFlush(const BRegion& region, int32 shadowSlot,
 {
 	if (!fFlushLock.Lock())
 		return false;
-	if (shadowSlot >= 0)
+	if (shadowSlot >= 0) {
 		fShadowWrites[shadowSlot].used = false;
+		_NoteShadowWrite(region,
+			system_time() - fShadowWrites[shadowSlot].began);
+	}
 	if (!fFlushing || shadowSlot < 0) {
 		// not in a shadow: copied as drawn
 		fFlushLock.Unlock();
@@ -1851,13 +1866,16 @@ HWInterface::_FlushThread(FlushTarget& target)
 			}
 		}
 		if (next != 0) {
-			bigtime_t flipAt = next - kFlipMargin;
+			bigtime_t flipAt = next - atomic_get64(&fFlipMargin);
 			if (flipAt > now + 200) {
 				snooze_until(flipAt, B_SYSTEM_TIMEBASE);
 				// This first sleep also samples scheduler jitter. Keep the
 				// full allowance for a run of frames after a slow wake.
-				if (fromScan && system_time() - flipAt >= kSlowWake)
-					recoveryFrames = kRecoveryFrames;
+				if (system_time() - flipAt >= kSlowWake) {
+					if (fromScan)
+						recoveryFrames = kRecoveryFrames;
+					_FlipSafely();
+				}
 			}
 		}
 		int32 which = _FlipShadow();
@@ -1866,7 +1884,7 @@ HWInterface::_FlushThread(FlushTarget& target)
 			// Sleep through most of the old fixed spin, retaining recent
 			// wake latency plus a small margin. Grow immediately on a
 			// slow wake and reduce the spin time gradually after that.
-			const bigtime_t copyAt = next - 500;
+			const bigtime_t copyAt = next - kHeadStart;
 			const bigtime_t wakeAt = copyAt
 				- (recoveryFrames > 0 ? kMaxMargin : wakeMargin);
 			if (wakeAt > system_time()) {
@@ -2031,14 +2049,98 @@ HWInterface::_StopFlushWorkers(FlushTarget& target)
 }
 
 
-/*!	Copies what is waiting for the target, in order from the top: a region's
-	rectangles come sorted that way. A large flush is split into bands of
-	rows, one per worker thread and one for this thread. When the blank is
-	known, each copy is checked against where the scan should be by then (a
-	frame's time over the output's rows, which leaves the blank's own lines
-	as a margin): behind it at the start, the rows up to the scan still
-	show the old picture; behind it at the end, the scan overtook the copy.
+/*!	Remembers how long a copy into a shadow took. fFlushLock must be held.
 */
+void
+HWInterface::_NoteShadowWrite(const BRegion& region, bigtime_t duration)
+{
+	const bigtime_t now = system_time();
+	if (now - fWriteTimes[0].since >= kWriteTimesWindow) {
+		fWriteTimes[1] = now - fWriteTimes[0].since < 2 * kWriteTimesWindow
+			? fWriteTimes[0] : WriteTimes();
+		fWriteTimes[0] = WriteTimes();
+		fWriteTimes[0].since = now;
+	}
+
+	WriteTimes& times = fWriteTimes[0];
+	times.longest = max_c(times.longest, duration);
+
+	int64 pixels = 0;
+	const int32 count = region.CountRects();
+	for (int32 i = 0; i < count; i++) {
+		const clipping_rect r = region.RectAtInt(i);
+		pixels += (int64)(r.right - r.left + 1) * (r.bottom - r.top + 1);
+	}
+	// small ones say little about how fast it goes
+	if (pixels >= 128 * 1024)
+		times.perMegapixel = max_c(times.perMegapixel,
+			duration * 1048576 / pixels);
+}
+
+
+//!	A flip was too late: the next ones have the most time.
+void
+HWInterface::_FlipSafely()
+{
+	if (fFlushLock.Lock()) {
+		fSafeFlips = kSafeFlips;
+		atomic_set64(&fFlipMargin, kMaxFlipMargin);
+		fFlushLock.Unlock();
+	}
+}
+
+
+/*!	How long before the blank to flip the shadows from now on. A copy into the
+	one that is flipped away may have started just before that, and has to be
+	over when the flush wants to copy from it, or the flush is late and the
+	screen shows parts of two frames.
+
+	That is time for the longest copy of the last seconds, and for one of a
+	whole screen at the slowest pace of these, as such a copy can come at any
+	time. It is the longest margin as long as there was no large copy to tell
+	the pace, and for a while after a flush was late. fFlushLock must be held.
+*/
+bigtime_t
+HWInterface::_FlipMargin()
+{
+	if (fSafeFlips > 0) {
+		fSafeFlips--;
+		return kMaxFlipMargin;
+	}
+
+	const bigtime_t now = system_time();
+	bigtime_t longest = 0;
+	bigtime_t perMegapixel = 0;
+	for (int32 i = 0; i < 2; i++) {
+		if (now - fWriteTimes[i].since > (i + 1) * kWriteTimesWindow)
+			continue;
+		longest = max_c(longest, fWriteTimes[i].longest);
+		perMegapixel = max_c(perMegapixel, fWriteTimes[i].perMegapixel);
+	}
+	if (perMegapixel == 0)
+		return kMaxFlipMargin;
+
+	int64 pixels = 0;
+	for (int32 i = 0; i < fFlushTargetCount; i++) {
+		// the first one is for the whole buffer, when there are no others
+		if ((i == 0) == fFlushPerOutput)
+			continue;
+		// (not from the buffer itself: a mode change may be replacing it)
+		const IntRect frame = fFlushTargets[i].frame;
+		if (frame.IsValid()) {
+			pixels = max_c(pixels,
+				(int64)(frame.Width() + 1) * (frame.Height() + 1));
+		}
+	}
+	if (pixels == 0)
+		return kMaxFlipMargin;
+
+	const bigtime_t margin = kHeadStart + kHeadStart
+		+ max_c(longest, pixels * perMegapixel / 1048576);
+	return max_c(kMinFlipMargin, min_c(margin, kMaxFlipMargin));
+}
+
+
 /*!	The other shadow becomes the current one (the drawing ops' target),
 	unless a target is still copying from it: then the generation stays.
 	Returns the shadow to copy from. */
@@ -2059,12 +2161,21 @@ HWInterface::_FlipShadow()
 	}
 	if (consumed)
 		fShadowCurrent ^= 1;
+	atomic_set64(&fFlipMargin, _FlipMargin());
 	int32 which = fShadowCurrent ^ 1;
 	fFlushLock.Unlock();
 	return which;
 }
 
 
+/*!	Copies what is waiting for the target, in order from the top: a region's
+	rectangles come sorted that way. A large flush is split into bands of
+	rows, one per worker thread and one for this thread. When the blank is
+	known, each copy is checked against where the scan should be by then (a
+	frame's time over the output's rows, which leaves the blank's own lines
+	as a margin): behind it at the start, the rows up to the scan still
+	show the old picture; behind it at the end, the scan overtook the copy.
+*/
 void
 HWInterface::_FlushPending(FlushTarget& target, bigtime_t blank, int32 which)
 {
@@ -2121,6 +2232,8 @@ HWInterface::_FlushPending(FlushTarget& target, bigtime_t blank, int32 which)
 		snooze(20);
 	}
 	target.waitedWrites = system_time() - waitBegan;
+	if (blank != 0 && target.waitedWrites > 100)
+		_FlipSafely();
 
 	struct Reading {
 		Reading(HWInterface* interface) : fInterface(interface) {}

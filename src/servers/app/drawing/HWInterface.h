@@ -334,6 +334,10 @@ private:
 	static	status_t			_FlushThreadEntry(void* data);
 			void				_FlushThread(FlushTarget& target);
 			int32				_FlipShadow();
+			void				_NoteShadowWrite(const BRegion& region,
+									bigtime_t duration);
+			bigtime_t			_FlipMargin();
+			void				_FlipSafely();
 			void				_FlushPending(FlushTarget& target,
 									bigtime_t blank, int32 which);
 			float				_FlushScanRow(FlushTarget& target,
@@ -527,8 +531,22 @@ private:
 			struct ShadowWrite {
 				int32			shadow;
 				bool			used;
+				bigtime_t		began;
 			};
 			ShadowWrite			fShadowWrites[32];
+
+			// how long these take, to know when to flip the shadows
+			// (_FlipMargin()), of this and of the previous few seconds
+			struct WriteTimes {
+				bigtime_t		since = 0;
+				bigtime_t		longest = 0;
+				bigtime_t		perMegapixel = 0;
+									// of the slowest large one, 0: none
+			};
+			WriteTimes			fWriteTimes[2];
+			int64				fFlipMargin;
+			int32				fSafeFlips;
+									// so many with the longest margin
 			volatile bool		fDeviceCopyOff;
 									// the no_device_copy file: the CPU
 									// copies from the device's shadows
