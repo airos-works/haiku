@@ -299,6 +299,14 @@ parse_dynamic_segment(image_t* image)
 			case DT_PLTRELSZ:
 				image->pltrel_len = d[i].d_un.d_val;
 				break;
+			case DT_RELR:
+				// relative relocations in the packed format
+				image->relr = (elf_addr*)
+					(d[i].d_un.d_ptr + image->regions[0].delta);
+				break;
+			case DT_RELRSZ:
+				image->relr_len = d[i].d_un.d_val;
+				break;
 			case DT_INIT:
 				image->init_routine
 					= (d[i].d_un.d_ptr + image->regions[0].delta);

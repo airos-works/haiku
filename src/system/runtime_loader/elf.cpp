@@ -290,10 +290,43 @@ load_dependencies(image_t* image, bool preload = false)
 }
 
 
+/*!	Applies the packed relative relocations (DT_RELR). An even entry is the
+	address of a word to relocate. An odd one is a bitmap that says which of
+	the words that follow the last one are to be relocated, too.
+*/
+static void
+relocate_relr(image_t *image)
+{
+	const addr_t delta = image->regions[0].delta;
+	const size_t kBitmapWords = sizeof(elf_addr) * 8 - 1;
+	const size_t count = image->relr_len / sizeof(elf_addr);
+	elf_addr *next = NULL;
+
+	for (size_t i = 0; i < count; i++) {
+		elf_addr entry = image->relr[i];
+		if ((entry & 1) == 0) {
+			next = (elf_addr*)(entry + delta);
+			*next++ += delta;
+			continue;
+		}
+
+		elf_addr *word = next;
+		for (entry >>= 1; entry != 0; entry >>= 1, word++) {
+			if ((entry & 1) != 0)
+				*word += delta;
+		}
+		next += kBitmapWords;
+	}
+}
+
+
 static status_t
 relocate_image(image_t *rootImage, image_t *image)
 {
 	SymbolLookupCache cache(image);
+
+	if (image->relr != NULL)
+		relocate_relr(image);
 
 	status_t status = arch_relocate_image(rootImage, image, &cache);
 	if (status < B_OK) {
