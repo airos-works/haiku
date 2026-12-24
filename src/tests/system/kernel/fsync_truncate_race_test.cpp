@@ -102,7 +102,9 @@ truncate_thread(void*)
 		// Somewhere in the file, so that the pages fsync() has not reached
 		// yet go away while it writes.
 		seed = seed * 1103515245 + 12345;
-		off_t size = (off_t)((seed >> 8) % kFilePages) * kPageSize;
+		// (and every other time in the middle of a page)
+		off_t size = (off_t)((seed >> 8) % kFilePages) * kPageSize
+			+ (seed >> 7) % 2 * (kPageSize / 2 + 1);
 		if (ftruncate(sFD, size) != 0
 			|| ftruncate(sFD, (off_t)kFilePages * kPageSize) != 0) {
 			fprintf(stderr, "ftruncate(): %s\n", strerror(errno));

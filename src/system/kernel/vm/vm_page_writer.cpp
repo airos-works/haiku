@@ -157,6 +157,7 @@ public:
 	void SetStatus(status_t status, size_t transferred);
 
 	status_t Status() const	{ return fStatus; }
+	status_t PageStatus(vm_page* page, bool& _again) const;
 	struct VMCache* Cache() const { return fCache; }
 	uint32 PageCount() const { return fPageCount; }
 
@@ -170,6 +171,7 @@ private:
 	uint32				fPageCount;
 	int32				fMaxPages;
 	status_t			fStatus;
+	size_t				fTransferred;
 	uint32				fVecCount;
 	generic_io_vec		fVecs[32]; // TODO: make dynamic/configurable
 };
@@ -180,7 +182,7 @@ public:
 	PageWriteWrapper();
 	~PageWriteWrapper();
 	void SetTo(vm_page* page);
-	bool Done(status_t result);
+	bool Done(const PageWriteTransfer& transfer, status_t* _error);
 
 private:
 	vm_page*			fPage;
@@ -262,11 +264,13 @@ move_page_to_appropriate_queue(vm_page *page)
 
 /*!	The page's cache must be locked.
 	The page queues must not be locked.
+	\param _error If given, set when the page could not be written, unless there
+		was an error before.
 	\return \c true if the page was written successfully respectively could be
 		handled somehow, \c false otherwise.
 */
 bool
-PageWriteWrapper::Done(status_t result)
+PageWriteWrapper::Done(const PageWriteTransfer& transfer, status_t* _error)
 {
 	if (!fIsActive)
 		panic("completing page write wrapper that is not active");
@@ -277,12 +281,19 @@ PageWriteWrapper::Done(status_t result)
 		// Set unbusy and notify later by hand.
 
 	bool success = true;
+	status_t result = B_OK;
+	bool again = false;
 
 	if (!fPage->busy_io) {
 		// The busy_io flag was cleared. That means the cache tried to remove
 		// the page while we were trying to write it. Let the cache handle the rest.
 		fCache->FreeRemovedPage(fPage);
-	} else if (result == B_OK) {
+	} else if ((result = transfer.PageStatus(fPage, again)) == B_OK) {
+		if (again) {
+			fPage->modified = true;
+			fCache->PageModified(fPage);
+		}
+
 		// put it into the active/inactive queue
 		move_page_to_appropriate_queue(fPage);
 		fPage->busy_io = false;
@@ -310,6 +321,8 @@ PageWriteWrapper::Done(status_t result)
 		DEBUG_PAGE_ACCESS_END(fPage);
 
 		fCache->NotifyPageEvents(fPage, PAGE_EVENT_NOT_BUSY);
+		if (_error != NULL && *_error == B_OK)
+			*_error = result;
 		success = false;
 	}
 
@@ -330,6 +343,7 @@ PageWriteTransfer::SetTo(PageWriterRun* run, vm_page* page, int32 maxPages)
 	fPageCount = 1;
 	fMaxPages = maxPages;
 	fStatus = B_OK;
+	fTransferred = 0;
 
 	fVecs[0].base = (phys_addr_t)page->PhysicalPageNumber() << PAGE_SHIFT;
 	fVecs[0].length = B_PAGE_SIZE;
@@ -425,19 +439,39 @@ PageWriteTransfer::Write(uint32 flags)
 void
 PageWriteTransfer::SetStatus(status_t status, size_t transferred)
 {
-	// only succeed if all pages up to the last one have been written fully
-	// and the last page has at least been written partially -- or all up to
-	// the end of the cache: a truncate while the pages were written makes
-	// the file system stop at the new end, and the pages after it are no
-	// longer in the cache (Resize() takes them away from the writer). (Read
-	// without the cache lock: a stale, larger end only fails as before.)
-	if (status == B_OK && transferred <= (fPageCount - 1) * B_PAGE_SIZE
-		&& ((off_t)fOffset << PAGE_SHIFT) + (off_t)transferred
-			< fCache->virtual_end) {
-		status = B_ERROR;
-	}
-
+	fTransferred = status == B_OK ? transferred : 0;
 	fStatus = status;
+}
+
+
+/*!	Whether one of the pages has been written. The page must still be in the
+	cache, and the cache be locked.
+
+	The file system stops at the end of the file. When a truncate moved that
+	while the pages were written, those after it are no longer in the cache,
+	and those before it are written, whatever size the file has by now.
+	\param _again Set if the page has to be written once more: the file ended in
+		it, and has grown since. That is not an error, what is there now came
+		after the write had begun.
+*/
+status_t
+PageWriteTransfer::PageStatus(vm_page* page, bool& _again) const
+{
+	_again = false;
+	if (fStatus != B_OK)
+		return fStatus;
+
+	const off_t pageStart = (off_t)page->cache_offset << PAGE_SHIFT;
+	const off_t end = min_c(pageStart + (off_t)B_PAGE_SIZE,
+		fCache->virtual_end);
+	const off_t writtenEnd = (fOffset << PAGE_SHIFT) + (off_t)fTransferred;
+	if (writtenEnd >= end)
+		return B_OK;
+	if (writtenEnd <= pageStart)
+		return B_ERROR;
+
+	_again = true;
+	return B_OK;
 }
 
 
@@ -588,16 +622,12 @@ PageWriterRun::Finish(status_t* _error)
 
 		// (a page a truncate removed meanwhile does not count as failed: its
 		// data is meant to be gone)
-		const uint32 failedBefore = failedPages;
 		for (uint32 j = 0; j < transfer.PageCount(); j++) {
-			if (!fWrappers[wrapperIndex++].Done(transfer.Status()))
+			if (!fWrappers[wrapperIndex++].Done(transfer, _error))
 				failedPages++;
 		}
 
 		transfer.Cache()->Unlock();
-
-		if (_error != NULL && *_error == B_OK && failedPages != failedBefore)
-			*_error = transfer.Status();
 	}
 
 	ASSERT(wrapperIndex == fWrapperCount);
