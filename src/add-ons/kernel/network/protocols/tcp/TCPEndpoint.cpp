@@ -2872,6 +2872,14 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 			_UpdateRoundTripTime(tcp_diff_timestamp(fSendTime), 1);
 		fSendTime = 0;
 
+		// The SYN is acknowledged. _Acknowledged() below finds nothing new,
+		// and so left its timer running: on a connection that was silent
+		// for its first second it ran out, which counted as a loss, and
+		// the connection began with a window of one segment and slow start
+		// already over.
+		gStackModule->cancel_timer(&fRetransmitTimer);
+		T(TimerSet(this, "retransmit", -1));
+
 		_MarkEstablished();
 	} else {
 		// simultaneous open
@@ -4286,17 +4294,21 @@ TCPEndpoint::_Retransmit()
 		}
 	}
 
-	// a timeout is not undone
-	fUndoRetransmits = -1;
-
 	// Synchronized states give up once the peer has not acknowledged
 	// anything for the user timeout (RFC 1122 4.2.3.5 R2, RFC 5482). The
 	// SYN_SENT state is limited by the connect timeout instead (see below).
 	bigtime_t giveUpIn = -1;
 	if (fState >= ESTABLISHED && fState != TIME_WAIT) {
-		if (!_IsWaitingForPeer())
+		if (!_IsWaitingForPeer()) {
+			// Nothing is in flight, so nothing was lost: the window and the
+			// timeout stay as they are. What a closed window holds back is
+			// the persist timer's business.
 			fRetransmitStart = 0;
-		else {
+			if (fSendQueue.Used() > 0
+				&& !gStackModule->is_timer_active(&fPersistTimer))
+				_StartPersistTimer();
+			return;
+		} else {
 			const bigtime_t now = system_time();
 			if (fRetransmitStart == 0) {
 				// the timer was started when the oldest unacknowledged data
@@ -4319,6 +4331,9 @@ TCPEndpoint::_Retransmit()
 			}
 		}
 	}
+
+	// a timeout is not undone
+	fUndoRetransmits = -1;
 
 	if (fState == SYNCHRONIZE_SENT
 		&& system_time() - fRetransmitStart >= TCP_CONNECTION_TIMEOUT) {
