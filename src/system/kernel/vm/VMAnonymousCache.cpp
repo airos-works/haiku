@@ -645,6 +645,10 @@ VMAnonymousCache::SetCanSwapPages(off_t base, size_t size, bool canSwap)
 }
 
 
+/*!	Frees the swap space of a range of pages.
+	\param skipBusyPages Leave that of pages being read or written alone, the
+		I/O still uses it (see _FreePagesAndSwapSpace()).
+*/
 void
 VMAnonymousCache::_FreeSwapPageRange(off_t fromOffset, off_t toOffset,
 	bool skipBusyPages)
@@ -674,18 +678,8 @@ VMAnonymousCache::_FreeSwapPageRange(off_t fromOffset, off_t toOffset,
 
 		if (skipBusyPages) {
 			vm_page* page = LookupPage(pageIndex * B_PAGE_SIZE);
-			if (page != NULL && page->busy) {
-				// TODO: We skip (i.e. leak) swap space of busy pages, since
-				// there could be I/O going on (paging in/out). Waiting is
-				// not an option as 1. unlocking the cache means that new
-				// swap pages could be added in a range we've already
-				// cleared (since the cache still has the old size) and 2.
-				// we'd risk a deadlock in case we come from the file cache
-				// and the FS holds the node's write-lock. We should mark
-				// the page invalid and let the one responsible clean up.
-				// There's just no such mechanism yet.
+			if ((page != NULL && page->busy) || _HasRemovedBusyPage(pageIndex))
 				continue;
-			}
 		}
 
 		swap_slot_dealloc(slotIndex, 1);
@@ -725,6 +719,53 @@ VMAnonymousCache::_ReleaseUnusedSwapReservation()
 }
 
 
+/*!	Frees a range of pages and their swap space.
+	Must not leave the swap space of a page behind: its old contents would come
+	back, instead of zeros, when the page is accessed again. So wait for pages
+	being read from swap first (maybe on behalf of a page next to them), and
+	then free the pages and the swap space without unlocking the cache: while it
+	is unlocked, any page can be written, stolen, or read.
+	There is no waiting for pages being written. They are removed, their swap
+	space belongs to nobody then (see StoreHasPage()), and RemovedPageFreed()
+	frees it when the write has ended.
+	\return The number of pages freed.
+*/
+page_num_t
+VMAnonymousCache::_FreePagesAndSwapSpace(page_num_t startPage,
+	page_num_t endPage)
+{
+	// Do it in parts, there might always be a page being read somewhere in a
+	// large range.
+	static const page_num_t kMaxPages = 8 * SWAP_BLOCK_PAGES;
+
+	page_num_t freed = 0;
+	while (startPage < endPage) {
+		const page_num_t partEnd = min_c(endPage,
+			(startPage / kMaxPages + 1) * kMaxPages);
+
+		VMCachePagesTree::Iterator it
+			= pages.GetIterator(startPage, true, true);
+		while (vm_page* page = it.Next()) {
+			if (page->cache_offset >= partEnd)
+				break;
+			if (page->busy && !page->busy_io) {
+				WaitForPageEvents(page, PAGE_EVENT_NOT_BUSY, true);
+				it = pages.GetIterator(startPage, true, true);
+			}
+		}
+
+		const off_t offset = (off_t)startPage << PAGE_SHIFT;
+		const off_t size = (off_t)(partEnd - startPage) << PAGE_SHIFT;
+		_FreeSwapPageRange(offset, offset + size);
+		freed += VMCache::Discard(offset, size) >> PAGE_SHIFT;
+
+		startPage = partEnd;
+	}
+
+	return freed;
+}
+
+
 status_t
 VMAnonymousCache::Resize(off_t newSize, int priority)
 {
@@ -733,8 +774,8 @@ VMAnonymousCache::Resize(off_t newSize, int priority)
 			return B_NO_MEMORY;
 	}
 
-	_FreeSwapPageRange(newSize + B_PAGE_SIZE - 1,
-		virtual_end + B_PAGE_SIZE - 1);
+	_FreePagesAndSwapSpace(PAGE_ALIGN(newSize) >> PAGE_SHIFT,
+		PAGE_ALIGN(virtual_end) >> PAGE_SHIFT);
 	return VMCache::Resize(newSize, priority);
 }
 
@@ -747,7 +788,7 @@ VMAnonymousCache::Rebase(off_t newBase, int priority)
 		fNoSwapPages->Shift(sizeDifference);
 	}
 
-	_FreeSwapPageRange(virtual_base, newBase);
+	_FreePagesAndSwapSpace(virtual_base >> PAGE_SHIFT, newBase >> PAGE_SHIFT);
 	return VMCache::Rebase(newBase, priority);
 }
 
@@ -755,8 +796,8 @@ VMAnonymousCache::Rebase(off_t newBase, int priority)
 ssize_t
 VMAnonymousCache::Discard(off_t offset, off_t size)
 {
-	_FreeSwapPageRange(offset, offset + size);
-	const ssize_t discarded = VMCache::Discard(offset, size);
+	const ssize_t discarded = _FreePagesAndSwapSpace(offset >> PAGE_SHIFT,
+		PAGE_ALIGN(offset + size) >> PAGE_SHIFT) * B_PAGE_SIZE;
 	if (discarded > 0 && fCanOvercommit) {
 		// The pages that remain keep their commitment, whatever was counted
 		// for them when they were faulted in.
@@ -835,8 +876,10 @@ VMAnonymousCache::Adopt(VMCache* _source, off_t offset, off_t size,
 			swap_addr_t sourceBlockIndex = sourcePageIndex & SWAP_BLOCK_MASK;
 			swap_addr_t slotIndex
 				= sourceSwapBlock->swap_slots[sourceBlockIndex];
-			if (slotIndex == SWAP_SLOT_NONE)
+			if (slotIndex == SWAP_SLOT_NONE
+				|| source->_HasRemovedBusyPage(sourcePageIndex)) {
 				continue;
+			}
 
 			ASSERT(swapBlock->swap_slots[blockIndex] == SWAP_SLOT_NONE);
 
@@ -989,10 +1032,28 @@ VMAnonymousCache::StoreHasPage(off_t offset)
 	if (fAllocatedSwapSize == 0)
 		return false;
 
-	if (_SwapBlockGetAddress(offset >> PAGE_SHIFT) != SWAP_SLOT_NONE)
-		return true;
+	// Swap space that a page is still written to which has been removed
+	// meanwhile has the contents of that page, not of what is there now.
+	return _SwapBlockGetAddress(offset >> PAGE_SHIFT) != SWAP_SLOT_NONE
+		&& !_HasRemovedBusyPage(offset >> PAGE_SHIFT);
+}
 
-	return false;
+
+/*!	A page that was removed while it was written to swap: nobody can use its
+	swap space. A new page at its place was not written there yet (see
+	CanWritePage()).
+*/
+void
+VMAnonymousCache::RemovedPageFreed(page_num_t pageIndex)
+{
+	const swap_addr_t slotIndex = _SwapBlockGetAddress(pageIndex);
+	if (slotIndex == SWAP_SLOT_NONE)
+		return;
+
+	swap_slot_dealloc(slotIndex, 1);
+	fAllocatedSwapSize -= B_PAGE_SIZE;
+	_ReleaseUnusedSwapReservation();
+	_SwapBlockFree(pageIndex, 1);
 }
 
 
@@ -1292,6 +1353,11 @@ VMAnonymousCache::CanWritePage(off_t offset)
 	if (fNoSwapPages != NULL && fNoSwapPages->Get(pageIndex))
 		return false;
 
+	// A page that was here before is still being written, maybe to the swap
+	// slot this one would get: the older data could arrive last.
+	if (_HasRemovedBusyPage(pageIndex))
+		return false;
+
 	// We can definitely write the page if we have not used all of our
 	// reserved swap space, or the page already has a swap slot assigned.
 	if (fAllocatedSwapSize < fReservedSwapSize
@@ -1344,14 +1410,16 @@ VMAnonymousCache::GetSwapReadRange(off_t offset, off_t& start, off_t& end)
 
 	for (page_num_t i = page; i > firstPage && page - i < slot; i--) {
 		if (_SwapBlockGetAddress(i - 1) != slot - (page - i) - 1
-			|| LookupPage((off_t)(i - 1) << PAGE_SHIFT) != NULL) {
+			|| LookupPage((off_t)(i - 1) << PAGE_SHIFT) != NULL
+			|| _HasRemovedBusyPage(i - 1)) {
 			break;
 		}
 		start -= B_PAGE_SIZE;
 	}
 	for (page_num_t i = page + 1; i < endPage; i++) {
 		if (_SwapBlockGetAddress(i) != slot + (i - page)
-			|| LookupPage((off_t)i << PAGE_SHIFT) != NULL) {
+			|| LookupPage((off_t)i << PAGE_SHIFT) != NULL
+			|| _HasRemovedBusyPage(i)) {
 			break;
 		}
 		end += B_PAGE_SIZE;
@@ -1692,9 +1760,13 @@ VMAnonymousCache::_MergeSwapPages(VMAnonymousCache* source)
 			off_t pageOffset = pageIndex << PAGE_SHIFT;
 			if (pageOffset < virtual_base || pageOffset >= virtual_end
 				|| pageOffset >= source_end || LookupPage(pageOffset) != NULL
-				|| (swapBlock != NULL && swapBlock->swap_slots[i] != SWAP_SLOT_NONE)) {
+				|| (swapBlock != NULL
+					&& swapBlock->swap_slots[i] != SWAP_SLOT_NONE)
+				|| _HasRemovedBusyPage(pageIndex)) {
 				// The consumer already has a page or a swapped out page
-				// at this index. So we can free the source swap space.
+				// at this index, or had one that it was told to drop and that
+				// is still being written, which gives the index a slot. So we
+				// can free the source swap space.
 				swap_slot_dealloc(sourceSlotIndex, 1);
 				sourceSwapBlock->swap_slots[i] = SWAP_SLOT_NONE;
 				sourceSwapBlock->used--;

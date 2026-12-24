@@ -844,8 +844,32 @@ VMCache::FreeRemovedPage(vm_page* page)
 {
 	AssertLocked();
 
+	const page_num_t pageIndex = page->cache_offset;
 	fRemovedBusyPages.Remove(page);
 	vm_page_free(this, page);
+
+	RemovedPageFreed(pageIndex);
+}
+
+
+/*!	Whether a page that was at \a pageIndex has been removed while it was read
+	or written, and that hasn't ended yet. The cache must be locked.
+*/
+bool
+VMCache::_HasRemovedBusyPage(page_num_t pageIndex)
+{
+	if (fRemovedBusyPages.IsEmpty())
+		return false;
+
+	AssertLocked();
+
+	for (RemovedPagesQueue::Iterator it = fRemovedBusyPages.GetIterator();
+			vm_page* page = it.Next();) {
+		if (page->cache_offset == pageIndex)
+			return true;
+	}
+
+	return false;
 }
 
 
@@ -1417,6 +1441,16 @@ status_t
 VMCache::CommitPages(page_num_t count, int priority)
 {
 	return B_OK;
+}
+
+
+/*!	Called when the I/O of a page has ended that was removed from the cache
+	meanwhile, and the page has been freed. There may be a new page at
+	\a pageIndex by now. The cache is locked.
+*/
+void
+VMCache::RemovedPageFreed(page_num_t pageIndex)
+{
 }
 
 

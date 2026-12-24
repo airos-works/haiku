@@ -51,6 +51,7 @@ public:
 	virtual	off_t				Commitment() const;
 	virtual	bool				CanOvercommit();
 	virtual	status_t			CommitPages(page_num_t count, int priority);
+	virtual	void				RemovedPageFreed(page_num_t pageIndex);
 	virtual	status_t			Commit(off_t size, int priority);
 	virtual	void				TakeCommitmentFrom(VMCache* from, off_t commitment);
 
@@ -105,6 +106,8 @@ private:
 
 			void				_FreeSwapPageRange(off_t fromOffset,
 									off_t toOffset, bool skipBusyPages = true);
+			page_num_t			_FreePagesAndSwapSpace(page_num_t startPage,
+									page_num_t endPage);
 			void				_ReleaseUnusedSwapReservation();
 
 private:

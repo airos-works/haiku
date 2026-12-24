@@ -214,9 +214,12 @@ public:
 protected:
 	virtual	void				DeleteObject() = 0;
 
+			bool				_HasRemovedBusyPage(page_num_t pageIndex);
+
 public:
 	// After the other virtuals: add-ons built before it call those.
 	virtual	status_t			CommitPages(page_num_t count, int priority);
+	virtual	void				RemovedPageFreed(page_num_t pageIndex);
 
 			VMArea::CacheList	areas;
 			ConsumerList		consumers;
