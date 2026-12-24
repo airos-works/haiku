@@ -1030,18 +1030,18 @@ Journal::FlushLogAndBlocks()
 }
 
 
-/*!	Locks the journal, in addition to flushing the log and blocks. A return
-	value of \c B_OK indicates that the operation was successful, and that
-	the journal is locked.
+/*!	Locks the journal, in addition to flushing the log and, if \a flushBlocks is
+	\c true, the blocks. A return value of \c B_OK indicates that the operation
+	was successful, and that the journal is locked.
 */
 status_t
-Journal::FlushLogAndLockJournal()
+Journal::FlushLogAndLockJournal(bool flushBlocks)
 {
 	status_t status = Lock(NULL, true);
 	if (status != B_OK)
 		return status;
 
-	status = _FlushLog(true, true, true);
+	status = _FlushLog(true, flushBlocks, true);
 
 	if (status != B_OK)
 		recursive_lock_unlock(&fLock);

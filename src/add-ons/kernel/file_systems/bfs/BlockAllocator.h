@@ -82,9 +82,10 @@ private:
 #endif
 			bool			_AddTrim(fs_trim_data& trimData, uint32 maxRanges,
 								uint64 offset, uint64 size);
-			status_t		_TrimNext(fs_trim_data& trimData, uint32 maxRanges,
-								uint64 offset, uint64 size, bool force,
+			status_t		_TrimStep(uint64& block, uint64 end,
+								fs_trim_data& trimData, uint32 maxRanges,
 								uint64& trimmedSize);
+			status_t		_Trim(fs_trim_data& trimData, uint64& trimmedSize);
 
 	static	status_t		_Initialize(BlockAllocator* self);
 

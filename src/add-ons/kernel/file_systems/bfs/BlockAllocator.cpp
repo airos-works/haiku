@@ -1536,17 +1536,32 @@ BlockAllocator::_CheckGroup(int32 groupIndex) const
 #endif	// DEBUG_ALLOCATION_GROUPS
 
 
+/*!	Tells the device which blocks between \a offset and \a offset + \a size
+	are free.
+
+	A block must not be allocated before the device got rid of it, or it could
+	lose what is written to it. But the device may need seconds for a whole
+	volume, and nobody could create, extend or delete a file meanwhile. So this
+	is done in small steps, and others can go on between them.
+*/
 status_t
 BlockAllocator::Trim(uint64 offset, uint64 size, uint64& trimmedSize)
 {
-	// TODO: Remove this check when offset and size handling is implemented
-	if (offset != 0
-		|| fVolume->NumBlocks() < 0
-		|| size < (uint64)fVolume->NumBlocks() * fVolume->BlockSize()) {
-		INFORM(("BFS Trim: Ranges smaller than the file system size"
-			" are not supported yet.\n"));
-		return B_UNSUPPORTED;
-	}
+	trimmedSize = 0;
+
+	if (fVolume->IsReadOnly())
+		return B_READ_ONLY_DEVICE;
+
+	const uint32 blockShift = fVolume->BlockShift();
+	const uint64 numBlocks = fVolume->NumBlocks();
+	const uint64 volumeSize = numBlocks << blockShift;
+	if (offset >= volumeSize)
+		return B_OK;
+
+	// only whole blocks inside the range
+	const uint64 end = (offset + min_c(size, volumeSize - offset))
+		>> blockShift;
+	uint64 block = (offset + fVolume->BlockSize() - 1) >> blockShift;
 
 	const uint32 kTrimRanges = 128;
 	fs_trim_data* trimData = (fs_trim_data*)malloc(sizeof(fs_trim_data)
@@ -1555,73 +1570,92 @@ BlockAllocator::Trim(uint64 offset, uint64 size, uint64& trimmedSize)
 		return B_NO_MEMORY;
 
 	MemoryDeleter deleter(trimData);
-	RecursiveLocker locker(fLock);
 
-	// TODO: take given offset and size into account!
-	int32 lastGroup = fNumGroups - 1;
-	uint32 firstBlock = 0;
-	uint32 firstBit = 0;
-	uint64 currentBlock = 0;
-	uint32 blockShift = fVolume->BlockShift();
+	while (block < end) {
+		// What a transaction has freed is still in use after a crash, as long
+		// as the transaction is not in the log.
+		Journal* journal = fVolume->GetJournal(0);
+		status_t status = journal->FlushLogAndLockJournal(false);
+		if (status != B_OK)
+			return status;
+
+		// Nobody can free or allocate a block without this lock. The journal is
+		// not needed then: others can use it as long as they do neither.
+		RecursiveLocker locker(fLock);
+		journal->Unlock(NULL, true);
+
+		status = _TrimStep(block, end, *trimData, kTrimRanges, trimmedSize);
+		if (status != B_OK)
+			return status;
+	}
+
+	return B_OK;
+}
+
+
+/*!	Trims the free blocks starting with \a block, until there are enough of them
+	for one step, or \a end is reached. \a block is then set to the first one
+	that has not been looked at. The allocator must be locked.
+*/
+status_t
+BlockAllocator::_TrimStep(uint64& block, uint64 end, fs_trim_data& trimData,
+	uint32 maxRanges, uint64& trimmedSize)
+{
+	ASSERT_LOCKED_RECURSIVE(&fLock);
+
+	static const uint64 kMaxStepSize = 1024 * 1024 * 1024;
+	static const uint32 kMaxBitmapBlocks = 64;
+
+	const uint32 blockShift = fVolume->BlockShift();
+	const uint32 bitsPerBlock = fVolume->BlockSize() << 3;
 
 	uint64 firstFree = 0;
 	uint64 freeLength = 0;
+	uint64 stepSize = 0;
+	bool full = false;
 
-	trimData->range_count = 0;
-	trimmedSize = 0;
-
-	// The bitmap's last block has bits beyond the volume's end. They are no
-	// blocks: on a volume grown into its partition they made a free run that
-	// started at the partition's end, which devfs refuses (B_BAD_VALUE), so
-	// the whole trim failed.
-	const uint64 numBlocks = fVolume->NumBlocks();
+	trimData.range_count = 0;
 
 	AllocationBlock cached(fVolume);
-	for (int32 groupIndex = 0; groupIndex <= lastGroup
-			&& currentBlock < numBlocks; groupIndex++) {
-		AllocationGroup& group = fGroups[groupIndex];
+	for (uint32 i = 0; i < kMaxBitmapBlocks && block < end && !full; i++) {
+		// The groups follow each other, all but the last one have the same size
+		const uint64 bitmapBlock = block / bitsPerBlock;
+		const int32 groupIndex = bitmapBlock / fBlocksPerGroup;
+		if (groupIndex >= fNumGroups)
+			RETURN_ERROR(B_BAD_DATA);
 
-		for (uint32 block = firstBlock; block < group.NumBitmapBlocks()
-				&& currentBlock < numBlocks; block++) {
-			cached.SetTo(group, block);
+		status_t status = cached.SetTo(fGroups[groupIndex],
+			bitmapBlock % fBlocksPerGroup);
+		if (status != B_OK)
+			RETURN_ERROR(status);
 
-			for (uint32 i = firstBit; i < cached.NumBlockBits()
-					&& currentBlock < numBlocks; i++) {
-				if (cached.IsUsed(i)) {
-					// Block is in use
-					if (freeLength > 0) {
-						// Overflow is unlikely to happen, but check it anyway
-						if ((firstFree << blockShift) >> blockShift
-								!= firstFree
-							|| (freeLength << blockShift) >> blockShift
-								!= freeLength) {
-							FATAL(("BlockAllocator::Trim:"
-								" Overflow detected!\n"));
-							return B_ERROR;
-						}
-						status_t status = _TrimNext(*trimData, kTrimRanges,
-							firstFree << blockShift, freeLength << blockShift,
-							false, trimmedSize);
-						if (status != B_OK)
-							return status;
+		uint32 bit = block % bitsPerBlock;
+		if (bit >= cached.NumBlockBits())
+			RETURN_ERROR(B_BAD_DATA);
 
-						freeLength = 0;
-					}
-				} else if (freeLength++ == 0) {
-					// Block is free, start new free range
-					firstFree = currentBlock;
-				}
-
-				currentBlock++;
+		for (; bit < cached.NumBlockBits() && block < end && !full;
+				bit++, block++) {
+			if (!cached.IsUsed(bit)) {
+				if (freeLength++ == 0)
+					firstFree = block;
+				stepSize += fVolume->BlockSize();
+				full = stepSize >= kMaxStepSize;
+			} else if (freeLength > 0) {
+				full = _AddTrim(trimData, maxRanges, firstFree << blockShift,
+					freeLength << blockShift);
+				freeLength = 0;
 			}
 		}
-
-		firstBlock = 0;
-		firstBit = 0;
 	}
 
-	return _TrimNext(*trimData, kTrimRanges, firstFree << blockShift,
-		freeLength << blockShift, true, trimmedSize);
+	if (freeLength > 0) {
+		// (there is a range left: only the last one can end the loop above,
+		// and that resets the length)
+		_AddTrim(trimData, maxRanges, firstFree << blockShift,
+			freeLength << blockShift);
+	}
+
+	return _Trim(trimData, trimmedSize);
 }
 
 
@@ -1731,35 +1765,30 @@ BlockAllocator::_AddTrim(fs_trim_data& trimData, uint32 maxRanges,
 }
 
 
+/*!	Trims the ranges collected with _AddTrim(). */
 status_t
-BlockAllocator::_TrimNext(fs_trim_data& trimData, uint32 maxRanges,
-	uint64 offset, uint64 size, bool force, uint64& trimmedSize)
+BlockAllocator::_Trim(fs_trim_data& trimData, uint64& trimmedSize)
 {
-	PRINT(("_TrimNext(index %" B_PRIu32 ", offset %" B_PRIu64 ", size %"
-		B_PRIu64 ")\n", trimData.range_count, offset, size));
+	if (trimData.range_count == 0)
+		return B_OK;
 
-	const bool rangesFilled = _AddTrim(trimData, maxRanges, offset, size);
-
-	if (rangesFilled || force) {
-		// Trim now
-		trimData.trimmed_size = 0;
 #ifdef DEBUG_TRIM
-		dprintf("TRIM: BFS: free ranges (bytes):\n");
-		for (uint32 i = 0; i < trimData.range_count; i++) {
-			dprintf("[%3" B_PRIu32 "] %" B_PRIu64 " : %" B_PRIu64 "\n", i,
-				trimData.ranges[i].offset, trimData.ranges[i].size);
-		}
+	dprintf("TRIM: BFS: free ranges (bytes):\n");
+	for (uint32 i = 0; i < trimData.range_count; i++) {
+		dprintf("[%3" B_PRIu32 "] %" B_PRIu64 " : %" B_PRIu64 "\n", i,
+			trimData.ranges[i].offset, trimData.ranges[i].size);
+	}
 #endif
-		if (ioctl(fVolume->Device(), B_TRIM_DEVICE, &trimData,
-				sizeof(fs_trim_data)
-					+ 2 * sizeof(uint64) * (trimData.range_count - 1)) != 0) {
-			return errno;
-		}
 
-		trimmedSize += trimData.trimmed_size;
-		trimData.range_count = 0;
+	trimData.trimmed_size = 0;
+	if (ioctl(fVolume->Device(), B_TRIM_DEVICE, &trimData,
+			sizeof(fs_trim_data)
+				+ 2 * sizeof(uint64) * (trimData.range_count - 1)) != 0) {
+		return errno;
 	}
 
+	trimmedSize += trimData.trimmed_size;
+	trimData.range_count = 0;
 	return B_OK;
 }
 

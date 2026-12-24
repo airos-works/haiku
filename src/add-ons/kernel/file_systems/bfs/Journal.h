@@ -39,7 +39,7 @@ public:
 
 			status_t		FlushLogIfChanged(off_t blockNumber);
 			status_t		FlushLogAndBlocks();
-			status_t		FlushLogAndLockJournal();
+			status_t		FlushLogAndLockJournal(bool flushBlocks = true);
 
 			Volume*			GetVolume() const { return fVolume; }
 			int32			TransactionID() const { return fTransactionID; }
