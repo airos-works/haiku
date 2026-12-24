@@ -171,6 +171,11 @@ enum {
 							| PORT_INT_IPM | PORT_INT_PRC | PORT_INT_PC \
 							| PORT_INT_UF)
 
+// what ends all queued commands
+#define PORT_INT_QUEUE_ERROR	(PORT_INT_TFE | PORT_INT_HBF | PORT_INT_HBD \
+									| PORT_INT_IF | PORT_INT_OF | PORT_INT_PRC \
+									| PORT_INT_PC | PORT_INT_UF)
+
 #define PORT_INT_MASK	(PORT_INT_ERROR | PORT_INT_DP | PORT_INT_SDB \
 							| PORT_INT_DS | PORT_INT_PS | PORT_INT_DHR)
 

@@ -440,6 +440,8 @@ ahci_register_device(device_node *parent)
 		{ B_DMA_MAX_SEGMENT_BLOCKS, B_UINT32_TYPE, { .ui32 = 0x10000 }},
 		{ B_DMA_MAX_SEGMENT_COUNT, B_UINT32_TYPE,
 			{ .ui32 = PRD_TABLE_ENTRY_COUNT }},
+		// with native command queuing
+		{ SCSI_SIM_ASYNC_IO_ITEM, B_UINT8_TYPE, { .ui8 = 1 }},
 		// Probed from CAP_S64A; see ahci_dma_high_address() above.
 		{ B_DMA_HIGH_ADDRESS, B_UINT64_TYPE, { .ui64 = highAddress }},
 		{ NULL }

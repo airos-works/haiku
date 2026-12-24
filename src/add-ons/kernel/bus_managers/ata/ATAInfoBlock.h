@@ -148,7 +148,13 @@ typedef struct ata_device_infoblock {
 		word_75_bit_5_15_reserved				: 11
 	);
 
-	uint16	word_76_79_reserved[4];
+	B_LBITFIELD16_4(
+		word_76_bit_0_reserved					: 1,
+		sata_generations_supported				: 7,
+		native_command_queuing_supported		: 1,
+		word_76_bit_9_15						: 7
+	);
+	uint16	word_77_79_reserved[3];
 
 	B_LBITFIELD16_14(
 		word_80_bit_0_reserved					: 1,

@@ -8,6 +8,8 @@
 
 #include <ATAInfoBlock.h>
 #include <arch/atomic.h>
+#include <condition_variable.h>
+#include <lock.h>
 
 #include "ahci_defs.h"
 
@@ -60,8 +62,12 @@ private:
 
 	void		ExecuteSataRequest(sata_request *request, bool isWrite = false);
 
-	status_t	PortReset();
-	status_t	StartPortReset();
+	status_t	RunCommand(sata_request *request, bool isWrite,
+					bigtime_t timeout, int *_taskFile,
+					size_t *_bytesTransferred);
+
+	status_t	PortReset(bool force = false);
+	status_t	StartPortReset(bool force = false);
 	status_t	FinishPortReset();
 	status_t	Probe();
 
@@ -84,6 +90,34 @@ private:
 #if defined(__aarch64__)
 	bool		IsDirectDMA(const physical_entry *sgTable, int sgCount, size_t dataSize);
 #endif
+
+	// ahci_queue.cpp
+	struct QueuedCommand;
+	struct QueueError {
+		int8	tag;
+		uint8	status;
+		uint8	error;
+	};
+
+	void		InitQueue(const ata_device_infoblock &ataData,
+					uint32 driveQuirks);
+	void		UninitQueue();
+	void		FreeQueue();
+	bool		QueueReadWrite(scsi_ccb *request, uint64 lba,
+					size_t sectorCount, bool isWrite);
+	void		QueueInterrupt(uint32 interrupts);
+
+	status_t	_AllocateQueue();
+	bool		_CanQueue() const;
+	int			_AcquireTag();
+	void		_ReleaseTag(int tag);
+	void		_CheckQueue();
+	void		_CheckTimeouts();
+	void		_FinishQueued(int tag, const QueueError *error);
+	void		_RecoverQueue();
+	status_t	_ReadQueueError(QueueError &_error);
+	void		_QueueThread();
+	static status_t	_QueueThreadEntry(void *self);
 
 private:
 	AHCIController*			fController;
@@ -123,11 +157,56 @@ private:
 	bool							fTrimReturnsZeros;
 	uint32							fMaxTrimRangeBlocks;
 
+	// Which commands may run: protected by fGateLock.
+	mutex							fGateLock;
+	ConditionVariable				fGateCondition;
+	bool							fExclusive;
+									// a command has the port for itself, or
+									// waits until the queue is empty
+	bool							fQueuedTurn;
+									// ... has to let the queued ones go first
+	int32							fQueuedWaiting;
+	uint32							fQueueTags;
+									// the slots for queued commands, 0: the
+									// port does not queue
+	uint32							fFreeTags;
+
+	// The state of the queued commands: protected by fSpinlock.
+	uint32							fActiveTags;
+	uint32							fDoneTags;
+	uint32							fUnsentTags;
+									// not sent, because the queue was stopped
+	uint32							fQueueErrorInterrupts;
+	bool							fQueueStopped;
+	bool							fQueueIdle;
+									// the thread needs to be told of a new
+									// command
+	bool							fQueueTerminating;
+
+	uint32							fQueueErrors;
+	uint32							fQueueProtocolErrors;
+	bigtime_t						fQueuePauseEnd;
+
+	mutex							fQueueInitLock;
+	QueuedCommand*					fQueue;
+	area_id							fQueueArea;
+	thread_id						fQueueThread;
+	ConditionVariable				fQueueCondition;
+
 	volatile fis *					fFIS;
 	volatile command_list_entry *	fCommandList;
 	volatile command_table *		fCommandTable;
 	volatile prd *					fPRDTable;
 };
+
+
+void
+AHCIPort::_ClearErrorRegister()
+{
+	// clear error bits
+	fRegs->serr = fRegs->serr;
+	FlushPostedWrites();
+}
 
 
 inline void

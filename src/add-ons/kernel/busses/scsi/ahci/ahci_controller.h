@@ -36,6 +36,8 @@ public:
 								{ return fPCIVendorID == 0x1002
 									&& fPCIDeviceID == 0x4380; }
 								// ATI SB600: at most 255 sectors per command
+			bool			CanQueue(uint32 driveQuirks) const;
+								// native command queuing
 
 private:
 			status_t		InitPCI(phys_addr_t *_address, size_t *_size);

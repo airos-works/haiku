@@ -7,6 +7,8 @@
 #include <string.h>
 #include <vm/vm.h>
 
+#include <ATACommands.h>
+
 #include "sata_request.h"
 #include "scsi_cmds.h"
 
@@ -159,6 +161,18 @@ sata_request::SetFeature(uint16 feature)
 }
 
 
+/*!	A read or write with native command queuing. */
+void
+sata_request::SetQueuedCommand(bool isWrite, uint64 lba, uint32 sectorCount,
+	uint8 tag)
+{
+	SetATA48Command(isWrite ? ATA_COMMAND_WRITE_FPDMA_QUEUED
+		: ATA_COMMAND_READ_FPDMA_QUEUED, lba, tag << 3);
+	SetFeature(sectorCount);
+		// 0 means 65536
+}
+
+
 void
 sata_request::SetATAPICommand(size_t transferLength)
 {
@@ -222,45 +236,48 @@ sata_request::_SetSense(uint8 status, uint8 error)
 
 
 void
+sata_request::SetResult(int tfd, size_t bytesTransfered)
+{
+	fCcb->data_resid = fCcb->data_length - bytesTransfered;
+	if ((tfd & (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) == 0) {
+		fCcb->device_status = SCSI_STATUS_GOOD;
+		fCcb->subsys_status = SCSI_REQ_CMP;
+		return;
+	}
+
+	fCcb->device_status = SCSI_STATUS_CHECK_CONDITION;
+	fCcb->subsys_status = SCSI_REQ_CMP_ERR;
+	if (!fIsATAPI)
+		_SetSense(tfd & 0xff, (tfd >> 8) & 0xff);
+}
+
+
+void
 sata_request::Finish(int tfd, size_t bytesTransfered)
 {
-	if ((tfd & (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) != 0) {
-		uint8 status = tfd & 0xff;
-		uint8 error = (tfd >> 8) & 0xff;
-
-		if (!IsTestUnitReady()) {
-			dprintf("ahci: sata_request::finish ATA command 0x%02x failed:"
-				" status 0x%02x, error 0x%02x\n", fFis[2], status, error);
+	if ((tfd & (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) != 0
+		&& !IsTestUnitReady()) {
+		dprintf("ahci: sata_request::finish ATA command 0x%02x failed:"
+			" status 0x%02x, error 0x%02x\n", fFis[2], tfd & 0xff,
+			(tfd >> 8) & 0xff);
+		if (fIsATAPI) {
+			dprintf("ahci: sata_request::finish ATAPI packet %02x %02x %02x "
+				"%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
+				"%02x (len %d)\n", fCcb->cdb[0], fCcb->cdb[1], fCcb->cdb[2],
+				fCcb->cdb[3], fCcb->cdb[4], fCcb->cdb[5], fCcb->cdb[6],
+				fCcb->cdb[7], fCcb->cdb[8], fCcb->cdb[9], fCcb->cdb[10],
+				fCcb->cdb[11], fCcb->cdb[12], fCcb->cdb[13], fCcb->cdb[14],
+				fCcb->cdb[15], fCcb->cdb_length);
 		}
 	}
 
-	if ((tfd & ATA_STATUS_ERROR) != 0
-		&& ((tfd >> 8) & ATA_ERROR_ABORTED) != 0 && fIgnoreAbort) {
+	if (fIgnoreAbort && (tfd & ATA_STATUS_ERROR) != 0
+		&& ((tfd >> 8) & ATA_ERROR_ABORTED) != 0) {
 		tfd = 0;
 	}
 
-	if (fCcb) {
-		fCcb->data_resid = fCcb->data_length - bytesTransfered;
-		fCcb->device_status = SCSI_STATUS_GOOD;
-		fCcb->subsys_status = SCSI_REQ_CMP;
-		if (tfd & (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) {
-			fCcb->subsys_status = SCSI_REQ_CMP_ERR;
-			if (fIsATAPI) {
-				if (!IsTestUnitReady()) {
-					dprintf("ahci: sata_request::finish ATAPI packet %02x %02x "
-						"%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
-						"%02x %02x %02x %02x (len %d)\n",
-						fCcb->cdb[0], fCcb->cdb[1], fCcb->cdb[2], fCcb->cdb[3],
-						fCcb->cdb[4], fCcb->cdb[5], fCcb->cdb[6], fCcb->cdb[7],
-						fCcb->cdb[8], fCcb->cdb[9], fCcb->cdb[10],
-						fCcb->cdb[11], fCcb->cdb[12], fCcb->cdb[13],
-						fCcb->cdb[14], fCcb->cdb[15], fCcb->cdb_length);
-				}
-
-				fCcb->device_status = SCSI_STATUS_CHECK_CONDITION;
-			} else
-				_SetSense(tfd & 0xff, (tfd >> 8) & 0xff);
-		}
+	if (fCcb != NULL) {
+		SetResult(tfd, bytesTransfered);
 		gSCSI->finished(fCcb, 1);
 		delete this;
 	} else {

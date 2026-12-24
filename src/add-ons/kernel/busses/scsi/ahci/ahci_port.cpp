@@ -25,6 +25,7 @@
 #include <AutoDeleter.h>
 
 #include "ahci_controller.h"
+#include "ahci_quirks.h"
 #include "ahci_tracing.h"
 #include "sata_request.h"
 #include "scsi_cmds.h"
@@ -60,6 +61,18 @@
 #define DSM_MAX_LBA_VALUE			UINT64_C(0xffffffffffff)
 
 
+/*!	Copies \a name to \a buffer without the spaces around it. */
+static const char*
+trim_name(char* buffer, const char* name, size_t size)
+{
+	strlcpy(buffer, name + strspn(name, " "), size);
+	size_t length = strlen(buffer);
+	while (length > 0 && buffer[length - 1] == ' ')
+		buffer[--length] = '\0';
+	return buffer;
+}
+
+
 AHCIPort::AHCIPort(AHCIController* controller, int index)
 	:
 	fController(controller),
@@ -93,11 +106,33 @@ AHCIPort::AHCIPort(AHCIController* controller, int index)
 	fFlushExtSupported(false),
 	fTrimSupported(false),
 	fTrimReturnsZeros(false),
-	fMaxTrimRangeBlocks(0)
+	fMaxTrimRangeBlocks(0),
+	fExclusive(false),
+	fQueuedTurn(false),
+	fQueuedWaiting(0),
+	fQueueTags(0),
+	fFreeTags(0),
+	fActiveTags(0),
+	fDoneTags(0),
+	fUnsentTags(0),
+	fQueueErrorInterrupts(0),
+	fQueueStopped(false),
+	fQueueIdle(false),
+	fQueueTerminating(false),
+	fQueueErrors(0),
+	fQueueProtocolErrors(0),
+	fQueuePauseEnd(0),
+	fQueue(NULL),
+	fQueueArea(-1),
+	fQueueThread(-1)
 {
 	B_INITIALIZE_SPINLOCK(&fSpinlock);
 	fRequestSem = create_sem(1, "ahci request");
 	fResponseSem = create_sem(0, "ahci response");
+	mutex_init(&fGateLock, "ahci port");
+	mutex_init(&fQueueInitLock, "ahci queue init");
+	fGateCondition.Init(this, "ahci port");
+	fQueueCondition.Init(this, "ahci queue");
 }
 
 
@@ -105,6 +140,8 @@ AHCIPort::~AHCIPort()
 {
 	delete_sem(fRequestSem);
 	delete_sem(fResponseSem);
+	mutex_destroy(&fGateLock);
+	mutex_destroy(&fQueueInitLock);
 }
 
 
@@ -241,6 +278,8 @@ AHCIPort::Uninit()
 	if (fArea < B_OK)
 		return;
 
+	UninitQueue();
+
 	// Spec v1.3.1, §10.3.2 - Shut down port before unsetting FRE
 
 	// shutdown the port
@@ -272,6 +311,7 @@ AHCIPort::Uninit()
 	fRegs->fbu  = 0;
 	FlushPostedWrites();
 
+	FreeQueue();
 	delete_area(fArea);
 	fArea = -1;
 #if defined(__aarch64__)
@@ -283,9 +323,9 @@ AHCIPort::Uninit()
 
 
 status_t
-AHCIPort::PortReset()
+AHCIPort::PortReset(bool force)
 {
-	status_t status = StartPortReset();
+	status_t status = StartPortReset(force);
 	if (status != B_OK)
 		return status;
 
@@ -299,8 +339,11 @@ AHCIPort::PortReset()
 }
 
 
+/*!	Restarts the port. The device gets a COMRESET if it is busy, or if
+	\a force is \c true.
+*/
 status_t
-AHCIPort::StartPortReset()
+AHCIPort::StartPortReset(bool force)
 {
 	TRACE("AHCIPort::StartPortReset port %d\n", fIndex);
 
@@ -323,7 +366,7 @@ AHCIPort::StartPortReset()
 		== SSTS_PORT_DET_PRESENT;
 
 	// Wait for BSY and DRQ to clear (idle port)
-	if (!linkEstablished
+	if (force || !linkEstablished
 		|| wait_until_clear(&fRegs->tfd,
 			ATA_STATUS_BUSY | ATA_STATUS_DATA_REQUEST, 1000000) < B_OK) {
 		// If we can't clear busy, do a full comreset
@@ -481,6 +524,18 @@ AHCIPort::Interrupt()
 {
 	uint32 is = fRegs->is;
 	fRegs->is = is; // clear interrupts
+
+	acquire_spinlock(&fSpinlock);
+	if (fActiveTags != 0) {
+		if ((is & PORT_INT_ERROR) != 0) {
+			// this is also what clears some of the interrupts
+			_ClearErrorRegister();
+		}
+		QueueInterrupt(is);
+		release_spinlock(&fSpinlock);
+		return;
+	}
+	release_spinlock(&fSpinlock);
 
 	// Not every error keeps the command from finishing. Its end may have been
 	// reported by the same interrupt, and there will not be another one.
@@ -657,21 +712,6 @@ AHCIPort::FillPrdTable(volatile prd* prdTable, int* prdCount, int prdMax,
 
 
 status_t
-AHCIPort::StartTransfer()
-{
-	status_t status;
-	do {
-		status = acquire_sem(fRequestSem);
-	} while (status == B_INTERRUPTED);
-	if (status != B_OK)
-		return status;
-	// A completion racing a prior timeout must not satisfy the next command.
-	while (acquire_sem_etc(fResponseSem, 1, B_RELATIVE_TIMEOUT, 0) == B_OK) {}
-	return B_OK;
-}
-
-
-status_t
 AHCIPort::WaitForTransfer(int* tfd, bigtime_t timeout)
 {
 	status_t result = acquire_sem_etc(fResponseSem, 1, B_RELATIVE_TIMEOUT,
@@ -692,13 +732,6 @@ AHCIPort::WaitForTransfer(int* tfd, bigtime_t timeout)
 		*tfd = fRegs->tfd;
 	}
 	return result;
-}
-
-
-void
-AHCIPort::FinishTransfer()
-{
-	release_sem(fRequestSem);
 }
 
 
@@ -962,6 +995,17 @@ AHCIPort::ScsiInquiry(scsi_ccb* request)
 	TRACE("serial number: %s\n", serialNumber);
 	TRACE("firmware rev.: %s\n", firmwareRev);
 
+	if (!fIsATAPI) {
+		char trimmedModel[sizeof(modelNumber)];
+		char trimmedFirmware[sizeof(firmwareRev)];
+		const uint32 quirks = ahci_drive_quirks(
+			trim_name(trimmedModel, modelNumber, sizeof(trimmedModel)),
+			trim_name(trimmedFirmware, firmwareRev, sizeof(trimmedFirmware)));
+		if ((quirks & AHCI_QUIRK_NO_TRIM) != 0)
+			fTrimSupported = false;
+		InitQueue(ataData, quirks);
+	}
+
 	// There's not enough space to fit all of the data in. ATA has 40 bytes for
 	// the model number, 20 for the serial number and another 8 for the
 	// firmware revision. SCSI has room for 8 for vendor ident, 16 for product
@@ -1133,6 +1177,9 @@ AHCIPort::ScsiReadWrite(scsi_ccb* request, uint64 lba, size_t sectorCount,
 		gSCSI->finished(request, 1);
 		return;
 	}
+	if (QueueReadWrite(request, lba, sectorCount, isWrite))
+		return;
+
 	sata_request* sreq = new(std::nothrow) sata_request(request);
 	if (sreq == NULL) {
 		TRACE("out of memory when allocating read/write request\n");
@@ -1358,12 +1405,42 @@ AHCIPort::ExecuteSataRequest(sata_request* request, bool isWrite)
 		request->Abort();
 		return;
 	}
-	if (fDMAFailed) {
-		FinishTransfer();
-		request->Abort();
-		return;
+
+	int tfd = 0;
+	size_t bytesTransfered = 0;
+	if (fDMAFailed)
+		status = B_IO_ERROR;
+	else {
+		status = RunCommand(request, isWrite, 20000000, &tfd,
+			&bytesTransfered);
 	}
 
+	// Keep the per-port payload owned until readback has finished.
+	FinishTransfer();
+
+	if (status == B_OK) {
+		request->Finish(tfd, bytesTransfered);
+	} else if (status == B_ERROR
+		&& (tfd & (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) != 0) {
+		// The device refused the command. Finish() logs that, unless it is the
+		// answer of a drive without medium, which is asked every second.
+		request->Finish(tfd, 0);
+	} else {
+		ERROR("ExecuteAtaRequest port %d: transfer failed (%" B_PRId32 ")\n",
+			fIndex, status);
+		request->Abort();
+	}
+}
+
+
+/*!	Runs the command of \a request in slot 0 and waits for its end. The caller
+	must have the port for itself.
+*/
+status_t
+AHCIPort::RunCommand(sata_request* request, bool isWrite, bigtime_t timeout,
+	int* _taskFile, size_t* _bytesTransferred)
+{
+	status_t status = B_OK;
 	int prdEntrys = 0;
 	size_t dataSize = request->Size();
 #if defined(__aarch64__)
@@ -1419,9 +1496,7 @@ AHCIPort::ExecuteSataRequest(sata_request* request, bool isWrite)
 #endif
 	if (status != B_OK) {
 		ERROR("port %d: invalid DMA payload (%" B_PRId32 ")\n", fIndex, status);
-		FinishTransfer();
-		request->Abort();
-		return;
+		return B_BAD_VALUE;
 	}
 
 	FLOW("prdEntrys %d\n", prdEntrys);
@@ -1437,11 +1512,8 @@ AHCIPort::ExecuteSataRequest(sata_request* request, bool isWrite)
 	if (request->IsATAPI()) {
 		// ATAPI PACKET is a 12 or 16 byte SCSI command
 		if (request->CCB() == NULL || request->CCB()->cdb_length == 0
-			|| request->CCB()->cdb_length > 16) {
-			FinishTransfer();
-			request->Abort();
-			return;
-		}
+			|| request->CCB()->cdb_length > 16)
+			return B_BAD_VALUE;
 		memset((char*)fCommandTable->acmd, 0, 32);
 		memcpy((char*)fCommandTable->acmd, request->CCB()->cdb,
 			request->CCB()->cdb_length);
@@ -1460,9 +1532,7 @@ AHCIPort::ExecuteSataRequest(sata_request* request, bool isWrite)
 			fDMAFailed = true;
 			fDevicePresent = false;
 		}
-		FinishTransfer();
-		request->Abort();
-		return;
+		return B_BUSY;
 	}
 
 	cpu_status cpu = disable_interrupts();
@@ -1476,7 +1546,7 @@ AHCIPort::ExecuteSataRequest(sata_request* request, bool isWrite)
 	restore_interrupts(cpu);
 
 	int tfd = 0;
-	status = WaitForTransfer(&tfd, 20000000);
+	status = WaitForTransfer(&tfd, timeout);
 	memory_full_barrier();
 	size_t bytesTransfered = fCommandList->prdbc;
 	if (status == B_OK && ((fRegs->ci & 1) != 0 || bytesTransfered > dataSize))
@@ -1523,25 +1593,9 @@ AHCIPort::ExecuteSataRequest(sata_request* request, bool isWrite)
 		status = request->CopyData(fDMABuffer, bytesTransfered, true);
 	}
 #endif
-	// Keep the per-port payload owned until readback has finished.
-	FinishTransfer();
-
-	if (status != B_OK) {
-		if (status == B_ERROR
-			&& (tfd & (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) != 0) {
-			// The device refused the command. Finish() logs that, unless it is
-			// the answer of a drive without medium, which is asked every
-			// second.
-			request->Finish(tfd, 0);
-		} else {
-			ERROR("ExecuteAtaRequest port %d: transfer failed (%" B_PRId32
-				")\n", fIndex, status);
-			request->Abort();
-		}
-		return;
-	}
-
-	request->Finish(tfd, bytesTransfered);
+	*_taskFile = tfd;
+	*_bytesTransferred = bytesTransfered;
+	return status;
 }
 
 
@@ -1822,13 +1876,4 @@ AHCIPort::Disable()
 	}
 
 	return true;
-}
-
-
-void
-AHCIPort::_ClearErrorRegister()
-{
-	// clear error bits
-	fRegs->serr = fRegs->serr;
-	FlushPostedWrites();
 }
