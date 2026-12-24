@@ -845,8 +845,10 @@ extern void nvme_ctrlr_set_fetch_callback(struct nvme_ctrlr *ctrlr,
 
 /**
  * @brief Process completions of the admin queue, in an interrupt handler
+ *
+ * @return How many there were.
  */
-extern void nvme_ctrlr_harvest_admin(struct nvme_ctrlr *ctrlr);
+extern unsigned int nvme_ctrlr_harvest_admin(struct nvme_ctrlr *ctrlr);
 #endif
 
 /**

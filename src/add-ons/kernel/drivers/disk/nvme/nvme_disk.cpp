@@ -287,6 +287,8 @@ struct nvme_disk_driver_info {
 	transfer_count			async_writes;
 		// A bounced write must not read-modify-write blocks under others:
 		// it write locks this and waits for the asynchronous ones.
+		// Nobody may hold this or suspend_lock, not even for reading, while
+		// notifying a request.
 
 	rw_lock					suspend_lock;
 		// read locked while commands are sent (and waited for, when they are
@@ -882,8 +884,13 @@ nvme_interrupt_handler(void* _vector)
 		// completed, the admin queue as well.
 		atomic_add(&info->pollers, 1);
 		if (atomic_get(&info->queues_down) == 0)
-			nvme_ctrlr_harvest_admin(info->ctrlr);
+			completions += nvme_ctrlr_harvest_admin(info->ctrlr);
 		atomic_add(&info->pollers, -1);
+
+		// Whoever claims a level-triggered interrupt is the last one asked:
+		// the handler of another disk on the same line would never run.
+		if (completions == 0)
+			return B_UNHANDLED_INTERRUPT;
 	}
 	return completions > 0 ? B_INVOKE_SCHEDULER : B_HANDLED_INTERRUPT;
 }

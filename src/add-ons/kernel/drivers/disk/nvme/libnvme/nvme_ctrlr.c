@@ -1330,11 +1330,12 @@ void nvme_ctrlr_set_fetch_callback(struct nvme_ctrlr *ctrlr,
 	ctrlr->fetch_fn = fetch_fn;
 }
 
-void nvme_ctrlr_harvest_admin(struct nvme_ctrlr *ctrlr)
+unsigned int nvme_ctrlr_harvest_admin(struct nvme_ctrlr *ctrlr)
 {
 	/* (enabling it is up to those who set it up) */
-	if (ctrlr->adminq.enabled)
-		nvme_qpair_harvest(&ctrlr->adminq, 0);
+	if (!ctrlr->adminq.enabled)
+		return 0;
+	return nvme_qpair_harvest(&ctrlr->adminq, 0);
 }
 
 unsigned int nvme_qpair_vector(struct nvme_qpair *qpair)
