@@ -18,6 +18,10 @@ SimpleTest fs_attr_test :
 	fs_attr_test.cpp
 ;
 
+SimpleTest arm64_system_time_test :
+	arm64_system_time_test.cpp
+;
+
 UsePrivateHeaders kernel system ;
 
 SimpleTest system_watching_test :
