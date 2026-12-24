@@ -253,6 +253,7 @@ struct IORequest : IORequestChunk, DoublyLinkedListLinkImpl<IORequest> {
 			void				NotifyFinished();
 			bool				HasCallbacks() const;
 			void				SetStatusAndNotify(status_t status);
+			void				Abort(status_t status);
 
 			void				OperationFinished(IOOperation* operation);
 			void				SubRequestFinished(IORequest* request,

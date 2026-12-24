@@ -316,11 +316,18 @@ IOSchedulerSimple::ScheduleRequest(IORequest* request)
 }
 
 
+/*!	Makes \a request fail with \a status: no more operations are prepared for
+	it, and it is finished with its last pending operation, or by
+	_FinishAbortedRequests() if there is none.
+	Must be called with \c fLock held. Operations that are already prepared
+	or running are not recalled.
+*/
 void
 IOSchedulerSimple::AbortRequest(IORequest* request, status_t status)
 {
-	// TODO:...
-//B_CANCELED
+	ASSERT_LOCKED_MUTEX(&fLock);
+
+	request->Abort(status);
 }
 
 
@@ -412,34 +419,79 @@ IOSchedulerSimple::_Finisher()
 				// finished yet. After a partial transfer it is: the rest
 				// cannot follow the gap.
 				request->SetUnfinished();
-			} else {
-				// Remove the request from the request owner.
-				RequestOwner* owner = (RequestOwner*)request->Owner();
-				owner->requests.TakeFrom(&owner->completed_requests);
-				owner->requests.Remove(request);
-				request->SetOwner(NULL);
-
-				if (!owner->IsActive()) {
-					fActiveRequestOwners.Remove(owner);
-					if (owner->thread != -1) {
-						fRequestOwners->Remove(owner);
-						object_cache_free(sRequestOwnerCache, owner, 0);
-					}
-				}
-
-				if (request->HasCallbacks()) {
-					// The request has callbacks that may take some time to
-					// perform, so we hand it over to the request notifier.
-					fFinishedRequests.Add(request);
-					fFinishedRequestCondition.NotifyAll();
-				} else {
-					// No callbacks -- finish the request right now.
-					IOSchedulerRoster::Default()->Notify(
-						IO_SCHEDULER_REQUEST_FINISHED, this, request);
-					request->NotifyFinished();
-				}
-			}
+			} else
+				_RequestDone(request);
 		}
+	}
+}
+
+
+/*!	Takes the finished \a request from its owner and performs its
+	notifications. The request may be gone afterwards.
+	Must be called with \c fLock held.
+
+	\return \c true, if the owner has other requests, \c false, if it is not
+		active anymore and may be gone, too.
+*/
+bool
+IOSchedulerSimple::_RequestDone(IORequest* request)
+{
+	ASSERT_LOCKED_MUTEX(&fLock);
+
+	// Remove the request from the request owner.
+	RequestOwner* owner = (RequestOwner*)request->Owner();
+	owner->requests.TakeFrom(&owner->completed_requests);
+	owner->requests.Remove(request);
+	request->SetOwner(NULL);
+
+	const bool ownerActive = owner->IsActive();
+	if (!ownerActive) {
+		fActiveRequestOwners.Remove(owner);
+		if (owner->thread != -1) {
+			fRequestOwners->Remove(owner);
+			object_cache_free(sRequestOwnerCache, owner, 0);
+		}
+	}
+
+	if (request->HasCallbacks()) {
+		// The request has callbacks that may take some time to
+		// perform, so we hand it over to the request notifier.
+		fFinishedRequests.Add(request);
+		fFinishedRequestCondition.NotifyAll();
+	} else {
+		// No callbacks -- finish the request right now.
+		IOSchedulerRoster::Default()->Notify(IO_SCHEDULER_REQUEST_FINISHED,
+			this, request);
+		request->NotifyFinished();
+	}
+
+	return ownerActive;
+}
+
+
+/*!	Finishes the aborted requests that have no pending operation, which
+	_Finisher() therefore never gets to see.
+*/
+void
+IOSchedulerSimple::_FinishAbortedRequests()
+{
+	ASSERT_LOCKED_MUTEX(&fLock);
+
+	RequestOwner* owner = fActiveRequestOwners.Head();
+	while (owner != NULL) {
+		RequestOwner* nextOwner = fActiveRequestOwners.GetNext(owner);
+
+		IORequest* request;
+		do {
+			owner->requests.TakeFrom(&owner->completed_requests);
+			request = owner->requests.Head();
+			while (request != NULL
+				&& (!request->IsFinished() || request->Status() == B_OK)) {
+				request = owner->requests.GetNext(request);
+			}
+		} while (request != NULL && _RequestDone(request));
+
+		owner = nextOwner;
 	}
 }
 
@@ -938,6 +990,7 @@ IOSchedulerSimple::_Scheduler()
 		const int32 activeOwnerCount = fActiveRequestOwners.Count();
 		int32 ownersWithoutWork = 0;
 			// the owners in a row that had nothing (more) to add
+		bool requestsAborted = false;
 
 		while (resourcesAvailable && iterationBandwidth >= (off_t)fBlockSize) {
 //dprintf("IOSchedulerSimple::_Scheduler(): request owner: %p (thread %ld)\n",
@@ -990,6 +1043,11 @@ IOSchedulerSimple::_Scheduler()
 					// completed list, so we don't pick it up again.
 					owner->requests.Remove(request);
 					owner->completed_requests.Add(request);
+
+					if (request->Status() < B_OK && request->IsFinished()) {
+						requestsAborted = true;
+						ownersWithoutWork = -1;
+					}
 				}
 			}
 
@@ -1002,7 +1060,7 @@ IOSchedulerSimple::_Scheduler()
 				ownersWithoutWork = 0;
 			} else if (++ownersWithoutWork >= activeOwnerCount) {
 				// once around the owners, and nobody had anything to add
-				if (operationCount == 0) {
+				if (operationCount == 0 && !requestsAborted) {
 					panic("IOSchedulerSimple: no requests for any of the %"
 						B_PRId32 " active owners (owner %p, thread %" B_PRId32
 						")", activeOwnerCount, owner, owner->thread);
@@ -1040,6 +1098,12 @@ IOSchedulerSimple::_Scheduler()
 			} else
 				fActiveRequestOwners.InsertAfter(owner, &marker);
 			owner = NULL;
+		}
+
+		if (requestsAborted) {
+			_FinishAbortedRequests();
+			if (operations.IsEmpty())
+				continue;
 		}
 
 		if (operations.IsEmpty()) {

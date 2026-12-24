@@ -1043,6 +1043,22 @@ IORequest::SetStatusAndNotify(status_t status)
 }
 
 
+/*!	Makes the request fail with \a status once its pending operations are
+	finished: nothing more is to be transferred. Does not notify anyone.
+*/
+void
+IORequest::Abort(status_t status)
+{
+	MutexLocker locker(fLock);
+
+	if (fStatus != 1)
+		return;
+
+	fStatus = status;
+	fPartialTransfer = true;
+}
+
+
 void
 IORequest::OperationFinished(IOOperation* operation)
 {

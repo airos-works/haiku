@@ -19,6 +19,12 @@ SimpleTest driver_list_test :
 	DriverList.cpp
 ;
 
+SimpleTest dma_translate_test :
+	dma_translate_test.cpp
+	# includes dma_resources.cpp and IORequest.cpp
+	: [ TargetLibsupc++ ]
+;
+
 KernelAddon <test_driver>dma_resource_test :
 	dma_resource_test.cpp
 ;
