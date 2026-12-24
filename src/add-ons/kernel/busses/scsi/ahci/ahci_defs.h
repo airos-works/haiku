@@ -307,6 +307,15 @@ typedef struct {
 } _PACKED prd;
 
 #define PRD_TABLE_ENTRY_COUNT 168
+	// enough for the largest transfer, if none of its pages are contiguous
+
+#define AHCI_MAX_TRANSFER_BLOCKS 1024
+	// 512 KiB. LBA48 could do 65536 blocks, but some drives time out with
+	// more than 1024, and the I/O scheduler does not make larger operations.
+#define AHCI_MAX_TRANSFER_BLOCKS_28BIT 248
+	// LBA28 can do 256, but that is encoded as 0, which some drives get wrong.
+	// 248 is the largest multiple of 4 KiB below that.
+#define AHCI_MAX_TRANSFER_BLOCKS_ATAPI 255
 #define PRD_MAX_DATA_LENGTH 0x400000 /* 4 MB */
 
 

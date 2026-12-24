@@ -424,8 +424,8 @@ das_set_capacity(das_driver_info* info, uint64 capacity, uint32 blockSize, uint3
 		}
 
 		// TODO: we need to replace the DMAResource in our IOScheduler
-		status_t status = info->dma_resource->Init(info->node, blockSize, 1024,
-			32);
+		status_t status = info->dma_resource->Init(info->node, blockSize,
+			DMA_BUFFER_COUNT, DMA_BOUNCE_BUFFER_COUNT);
 		if (status != B_OK)
 			panic("initializing DMAResource failed: %s", strerror(status));
 

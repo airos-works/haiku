@@ -1711,7 +1711,12 @@ AHCIPort::ScsiGetRestrictions(bool* isATAPI, bool* noAutoSense,
 {
 	*isATAPI = fIsATAPI;
 	*noAutoSense = fIsATAPI; // emulated auto sense for ATA, but not ATAPI
-	*maxBlocks = fUse48BitCommands ? 65536 : 256;
+	if (fIsATAPI)
+		*maxBlocks = AHCI_MAX_TRANSFER_BLOCKS_ATAPI;
+	else if (fUse48BitCommands && !fController->HasSmallTransfers())
+		*maxBlocks = AHCI_MAX_TRANSFER_BLOCKS;
+	else
+		*maxBlocks = AHCI_MAX_TRANSFER_BLOCKS_28BIT;
 #if defined(__aarch64__)
 	if (!ahci_direct_dma()) {
 		*maxBlocks = min_c(*maxBlocks,

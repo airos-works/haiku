@@ -520,8 +520,10 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 			if (operation == NULL)
 				return false;
 
+			// Do not cut off a tiny operation because only that much is left of
+			// the quantum: it costs as much as one with the minimum.
 			status_t status = fDMAResource->TranslateNext(request, operation,
-				quantum);
+				max_c(quantum, fMinOperationBandwidth));
 			if (status != B_OK) {
 				operation->SetParent(NULL);
 				fUnusedOperations.Add(operation);

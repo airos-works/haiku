@@ -939,8 +939,9 @@ cd_set_capacity(cd_driver_info* info, uint64 capacity, uint32 blockSize, uint32 
 		}
 
 		// TODO: we need to replace the DMAResource in our IOScheduler
-		status_t status = info->dma_resource->Init(info->node, blockSize, 1024,
-			32);
+		// (the drive executes one command at a time)
+		status_t status = info->dma_resource->Init(info->node, blockSize, 32,
+			4);
 		if (status != B_OK)
 			panic("initializing DMAResource failed: %s", strerror(status));
 

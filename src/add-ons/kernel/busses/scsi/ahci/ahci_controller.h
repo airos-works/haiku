@@ -32,6 +32,11 @@ public:
 
 			device_node *	DeviceNode() { return fNode; }
 
+			bool			HasSmallTransfers() const
+								{ return fPCIVendorID == 0x1002
+									&& fPCIDeviceID == 0x4380; }
+								// ATI SB600: at most 255 sectors per command
+
 private:
 			status_t		InitPCI(phys_addr_t *_address, size_t *_size);
 			bool			IsDevicePresent(uint device);

@@ -6,7 +6,8 @@
 // Runs the kernel's DMAResource and IORequest code against a disk and a
 // physical memory that are arrays: random requests under the restrictions of
 // several real controllers. Checks for every operation that it keeps to the
-// restrictions, for every request that exactly its bytes were transferred, and
+// restrictions and does not end inside a physical block without need, for every
+// request that exactly its bytes were transferred, and
 // that no DMA or bounce buffer gets lost, in particular when TranslateNext()
 // has to give up: a resource that loses a DMA buffer with every "busy" stops
 // its disk for good after a while.
@@ -433,10 +434,17 @@ test_requests(const Controller& controller, DMAResource& resource, int count)
 		off_t next = offset;
 		while (request.RemainingBytes() > 0) {
 			IOOperation operation;
-			CHECK(resource.TranslateNext(&request, &operation, 0) == B_OK);
+			size_t maxLength = random_below(3) == 0
+				? (1 + random_below(1024)) * controller.blockSize : 0;
+			CHECK(resource.TranslateNext(&request, &operation, maxLength)
+				== B_OK);
 			CHECK(operation.OriginalOffset() == next);
 			CHECK(operation.OriginalLength() > 0);
 			next += operation.OriginalLength();
+			if (next < offset + (off_t)length) {
+				// split between physical blocks
+				CHECK(next % 4096 == 0 || operation.Length() < 4096);
+			}
 			do {
 				run_operation(controller, operation);
 			} while (!operation.Finish());

@@ -32,6 +32,12 @@ const phys_size_t kMaxBounceBufferSize = 4 * B_PAGE_SIZE;
 	// buffer is split into pieces of its size.
 const phys_size_t kMaxSingleBounceBufferSize = 256 * B_PAGE_SIZE;
 
+// A request that is too large for one operation is split at a multiple of
+// this: a transfer that starts or ends inside a physical block of the medium
+// costs a disk with 4 KiB blocks a read-modify-write cycle when writing (a
+// revolution of a hard disk), and reading the block twice.
+const generic_size_t kSplitAlignment = 4096;
+
 
 DMABuffer*
 DMABuffer::Create(size_t count)
@@ -766,6 +772,14 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 			if (length == 0)
 				panic("don't do this to me!");
 			dmaLength += length;
+		}
+	}
+
+	if (offset + (off_t)dmaLength < requestEnd) {
+		generic_size_t toCut = (offset + dmaLength) & (kSplitAlignment - 1);
+		if (toCut < dmaLength && (toCut & (fBlockSize - 1)) == 0) {
+			_CutBuffer(*dmaBuffer, physicalBounceBuffer, bounceLeft, toCut);
+			dmaLength -= toCut;
 		}
 	}
 
