@@ -570,8 +570,12 @@ TabDecorator::_SetTitle(Decorator::Tab* tab, const char* string,
 	rect = rect | TabRect(CountTabs() - 1);
 		// Update the rect to guarantee it updates all the tabs
 
-	rect.bottom++;
-		// the border will look differently when the title is adjacent
+	// The border is drawn differently under the tab. At fractional
+	// scales the frame rings can extend beyond the next logical row.
+	if (fTopTab->look == kLeftTitledWindowLook)
+		rect.right = max_c(rect.right, fLeftBorder.right);
+	else
+		rect.bottom = max_c(rect.bottom, fTopBorder.bottom);
 
 	updateRegion->Include(rect);
 }
