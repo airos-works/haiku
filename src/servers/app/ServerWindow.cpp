@@ -641,7 +641,8 @@ ServerWindow::_HasOwnView(View* view)
 
 
 View*
-ServerWindow::_CreateView(BPrivate::LinkReceiver& link, View** _parent)
+ServerWindow::_CreateView(BPrivate::LinkReceiver& link, View** _parent,
+	View** _before)
 {
 	// NOTE: no need to check for a lock. This is a private method.
 
@@ -653,6 +654,7 @@ ServerWindow::_CreateView(BPrivate::LinkReceiver& link, View** _parent)
 	uint32 flags;
 	bool hidden;
 	int32 parentToken;
+	int32 beforeToken = B_NULL_TOKEN;
 	char* name = NULL;
 	rgb_color viewColor;
 	BPoint scrollingOffset;
@@ -668,6 +670,7 @@ ServerWindow::_CreateView(BPrivate::LinkReceiver& link, View** _parent)
 	link.Read<bool>(&hidden);
 	link.Read<rgb_color>(&viewColor);
 	link.Read<int32>(&parentToken);
+	link.Read<int32>(&beforeToken);
 
 	STRACE(("ServerWindow(%s)::_CreateView()-> view %s, token %" B_PRId32 "\n",
 		fTitle, name, token));
@@ -728,6 +731,18 @@ fDesktop->LockAllWindows();
 		}
 
 		*_parent = parent;
+	}
+
+	if (_before != NULL) {
+		View* before = NULL;
+		if (beforeToken != B_NULL_TOKEN
+			&& (App()->ViewTokens().GetToken(beforeToken, B_HANDLER_TOKEN,
+					(void**)&before) != B_OK
+				|| !_HasOwnView(before))) {
+			before = NULL;
+		}
+
+		*_before = before;
 	}
 
 	return newView;
@@ -1396,9 +1411,10 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				"%s\n", fTitle, fCurrentView->Name()));
 
 			View* parent = NULL;
-			View* newView = _CreateView(link, &parent);
+			View* before = NULL;
+			View* newView = _CreateView(link, &parent, &before);
 			if (parent != NULL && newView != NULL)
-				parent->AddChild(newView);
+				parent->AddChild(newView, before);
 			else {
 				delete newView;
 				debug_printf("ServerWindow %s: Message AS_VIEW_CREATE: "

@@ -270,6 +270,16 @@ random_frame(BView* parent)
 }
 
 
+/*!	To add a view before, or NULL for on top of all others. */
+static BView*
+random_child(BView* parent)
+{
+	if (random_value(0, 1) == 0 || parent->CountChildren() == 0)
+		return NULL;
+	return parent->ChildAt(random_value(0, parent->CountChildren() - 1));
+}
+
+
 static BView*
 add_random_view(std::vector<BView*>& views)
 {
@@ -278,7 +288,7 @@ add_random_view(std::vector<BView*>& views)
 	BView* parent = views[random_value(0, min_c((int32)views.size() - 1, 12))];
 	BView* view = new ColorView(random_frame(parent),
 		kModes[random_value(0, 3)]);
-	parent->AddChild(view);
+	parent->AddChild(view, random_child(parent));
 	views.push_back(view);
 	return view;
 }
@@ -332,12 +342,11 @@ test_clipping(int32 steps)
 					break;
 				case 6:
 				{
-					// With its children it is on top of the others then. (The
-					// app_server is not told of the view to add it before.)
+					// with its children
 					what = "remove and add";
 					BView* parent = view->Parent();
 					view->RemoveSelf();
-					parent->AddChild(view);
+					parent->AddChild(view, random_child(parent));
 					break;
 				}
 				case 7:

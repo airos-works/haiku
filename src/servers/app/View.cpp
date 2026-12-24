@@ -253,8 +253,11 @@ View::UpdateCurrentDrawingRegion()
 }
 
 
+/*!	Adds the \a view below the sibling \a before, or on top of all of them if
+	that is \c NULL, or not a child of this view.
+*/
 void
-View::AddChild(View* view)
+View::AddChild(View* view, View* before)
 {
 	if (view->fParent) {
 		printf("View::AddChild() - View already has a parent\n");
@@ -263,15 +266,25 @@ View::AddChild(View* view)
 
 	view->fParent = this;
 
-	if (!fLastChild) {
-		// no children yet
-		fFirstChild = view;
+	if (before != NULL && before->fParent == this) {
+		view->fNextSibling = before;
+		view->fPreviousSibling = before->fPreviousSibling;
+		if (view->fPreviousSibling != NULL)
+			view->fPreviousSibling->fNextSibling = view;
+		else
+			fFirstChild = view;
+		before->fPreviousSibling = view;
 	} else {
-		// append view to formerly last child
-		fLastChild->fNextSibling = view;
-		view->fPreviousSibling = fLastChild;
+		if (!fLastChild) {
+			// no children yet
+			fFirstChild = view;
+		} else {
+			// append view to formerly last child
+			fLastChild->fNextSibling = view;
+			view->fPreviousSibling = fLastChild;
+		}
+		fLastChild = view;
 	}
-	fLastChild = view;
 
 	view->UpdateVisibleDeep(fVisible);
 
