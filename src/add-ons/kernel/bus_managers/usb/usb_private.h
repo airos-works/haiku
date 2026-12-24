@@ -259,6 +259,11 @@ virtual	status_t						SetWakeSource(Device *device,
 											bool wake);
 virtual	status_t						PlatformResetPort(uint8 index);
 
+		// Where the buffers of a transfer with physical addresses have to
+		// lie: below this address
+virtual	uint64							PhysicalTransferLimit() const
+											{ return UINT32_MAX; }
+
 		Object *						RootObject() const
 											{ return fRootObject; }
 

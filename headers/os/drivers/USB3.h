@@ -314,6 +314,19 @@ typedef struct usb_device_speed_args {
 	uint32		speed;
 } usb_device_speed_args;
 
+/*
+ * usb_ioctl() opcode: the highest physical address (exclusive) of the buffers
+ * queue_bulk_v_physical() takes for a device. It depends on the host
+ * controller: UINT32_MAX for one that reaches the first 4 GB only, UINT64_MAX
+ * where there is no limit.
+ */
+#define	B_USB_GET_DMA_LIMIT			'gdma'
+
+typedef struct usb_dma_limit_args {
+	usb_device	device;
+	uint64		high_address;
+} usb_dma_limit_args;
+
 
 #ifdef __cplusplus
 }

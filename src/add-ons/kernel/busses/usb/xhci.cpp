@@ -415,6 +415,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fStack(stack),
 		fDMAAllocator(NULL),
 		fDMAAnyAddress(false),
+		fTransfers64Bit(false),
 		fIRQ(platform != NULL ? platform->interrupt : 0),
 		fUseMSI(false),
 		fInterruptInstalled(false),
@@ -580,6 +581,18 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 			"machine's memory lies above 4 GB\n");
 		return;
 	}
+
+	// "dma_64bit true" in the xhci settings: data above 4 GB goes to and from
+	// the controller directly. Off by default until it has run on real
+	// controllers: one that gets such an address wrong corrupts data.
+	const bool can64Bit = HCC_AC64(cparams) != 0 && _Trusted64BitDMA();
+	void* dmaSettings = load_driver_settings("xhci");
+	fTransfers64Bit = can64Bit && get_driver_boolean_parameter(dmaSettings,
+		"dma_64bit", false, true);
+	unload_driver_settings(dmaSettings);
+	TRACE_ALWAYS("buffers above 4 GB: %s\n", fTransfers64Bit ? "direct"
+		: can64Bit && fDMAAllocator == NULL
+			? "copied (\"dma_64bit true\" changes that)" : "copied");
 
 	// if 64 bytes context structures, then 1
 	fContextSizeShift = HCC_CSZ(cparams);
@@ -884,6 +897,43 @@ XHCI::_IsDisabledSuperSpeedPort(uint8 index) const
 {
 	return fUSB2Only && index < fPortCount
 		&& fPortSpeeds[index] >= USB_SPEED_SUPERSPEED;
+}
+
+
+/*!	Whether a controller that claims 64 bit addressing (AC64) may be trusted
+	with it, when the settings ask for that. A wrong claim corrupts data on a
+	disk, and there are a few: Linux (XHCI_NO_64BIT_SUPPORT) and FreeBSD
+	(usedma32) list ASMedia's ASM1042A, ASM1142, ASM2142 and ASM3242, NEC's
+	uPD720200 and Renesas' uPD720201. So only Intel's controllers, those in
+	AMD's Zen processors, and QEMU's are.
+*/
+bool
+XHCI::_Trusted64BitDMA() const
+{
+	if (fPCIInfo == NULL)
+		return false;
+
+	switch (fPCIInfo->vendor_id) {
+		case PCI_VENDOR_AMD:
+			// (0x13xx to 0x16xx; not the ones in the chipsets: 0x43xx, which
+			// ASMedia designed, and the older 0x78xx and 0x79xx)
+			return (fPCIInfo->device_id & 0xf000) == 0x1000;
+		case PCI_VENDOR_INTEL:
+		case PCI_VENDOR_QEMU:
+			return true;
+	}
+	return false;
+}
+
+
+uint64
+XHCI::PhysicalTransferLimit() const
+{
+	// Without cache coherency the data is copied by the CPU, see
+	// _DirectPhysical().
+	if (fTransfers64Bit || fDMAAllocator != NULL)
+		return UINT64_MAX;
+	return UINT32_MAX;
 }
 
 
@@ -2428,10 +2478,10 @@ XHCI::SubmitNormalRequest(Transfer* transfer)
 		// zero). Covering every vector here sent the rest twice.
 		generic_size_t left = transfer->FragmentLength();
 		for (size_t i = 0; i < transfer->VectorCount() && left > 0; i++) {
-			// There's an XHCI context parameter to indicate if the controller is
-			// 64-bit capable, but for consistency we require 32-bit DMA.
-			if ((transferVec[i].base + transferVec[i].length) > UINT32_MAX)
+			if (!fTransfers64Bit
+				&& transferVec[i].base + transferVec[i].length > UINT32_MAX) {
 				return B_BAD_VALUE;
+			}
 
 			const generic_size_t length = min_c(transferVec[i].length, left);
 			for (generic_size_t offset = 0; offset < length; trbCount++) {

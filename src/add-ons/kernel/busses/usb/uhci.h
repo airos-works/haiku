@@ -118,6 +118,10 @@ virtual	status_t					CancelQueuedTransfers(Pipe *pipe, bool force);
 
 virtual	const char *				TypeName() const { return "uhci"; };
 
+			// a transfer's data goes through buffers of the driver's own
+virtual	uint64						PhysicalTransferLimit() const
+										{ return UINT64_MAX; }
+
 private:
 		// Controller resets
 		void						GlobalReset();

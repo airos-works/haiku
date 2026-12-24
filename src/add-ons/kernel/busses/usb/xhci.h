@@ -176,6 +176,7 @@ public:
 								~XHCI();
 
 	virtual	const char *		TypeName() const { return "xhci"; }
+	virtual	uint64				PhysicalTransferLimit() const;
 
 			status_t			Start();
 			status_t			Suspend(int32 state);
@@ -321,6 +322,7 @@ private:
 									const char* name);
 	inline	void				_DeviceMemoryBarrier();
 	inline	bool				_DirectPhysical(Transfer* transfer) const;
+			bool				_Trusted64BitDMA() const;
 			generic_size_t		_PhysicalTRBLength(phys_addr_t address,
 									generic_size_t remaining,
 									const xhci_endpoint* endpoint) const;
@@ -384,6 +386,8 @@ private:
 			Stack *				fStack;
 			PhysicalMemoryAllocator* fDMAAllocator;
 			bool				fDMAAnyAddress;
+			bool				fTransfers64Bit;
+				// reaches transfer buffers above 4 GB
 			uint32				fIRQ;
 			bool				fUseMSI;
 			bool				fInterruptInstalled;
