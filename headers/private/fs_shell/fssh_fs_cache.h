@@ -96,6 +96,8 @@ extern void				fssh_block_cache_put(void *_cache,
 							fssh_off_t blockNumber);
 extern fssh_status_t	fssh_block_cache_prefetch(void* _cache, fssh_off_t blockNumber,
 							fssh_size_t* _numBlocks);
+extern fssh_status_t	fssh_block_cache_prefetch_list(void* _cache,
+							const fssh_off_t* blockNumbers, fssh_size_t count);
 
 /* file cache */
 extern void *			fssh_file_cache_create(fssh_mount_id mountID,

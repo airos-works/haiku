@@ -16,6 +16,7 @@
 #include <fs_cache.h>
 
 #include <condition_variable.h>
+#include <heap.h>
 #include <lock.h>
 #include <low_resource_manager.h>
 #include <slab/Slab.h>
@@ -373,6 +374,9 @@ private:
 			size_t				fNumAllocated;
 			cached_block** 		fBlocks;
 			generic_io_vec* 	fDestVecs;
+			uint8*				fBuffer;
+				// The blocks are read into this one, if they are smaller than
+				// a page: drives cannot take such a list of vectors directly
 };
 #endif // !BUILDING_USERLAND_FS_SERVER
 
@@ -1664,10 +1668,11 @@ BlockPrefetcher::BlockPrefetcher(block_cache* cache, off_t blockNumber, size_t n
 	fCache(cache),
 	fBlockNumber(blockNumber),
 	fNumRequested(numBlocks),
-	fNumAllocated(0)
+	fNumAllocated(0),
+	fBuffer(NULL)
 {
-	fBlocks = new cached_block*[numBlocks];
-	fDestVecs = new generic_io_vec[numBlocks];
+	fBlocks = new(std::nothrow) cached_block*[numBlocks];
+	fDestVecs = new(std::nothrow) generic_io_vec[numBlocks];
 }
 
 
@@ -1675,6 +1680,7 @@ BlockPrefetcher::~BlockPrefetcher()
 {
 	delete[] fBlocks;
 	delete[] fDestVecs;
+	free(fBuffer);
 }
 
 
@@ -1690,6 +1696,9 @@ BlockPrefetcher::Allocate()
 		B_PRIdOFF "\n", fNumRequested, fBlockNumber);
 
 	ASSERT_LOCKED_MUTEX(&fCache->lock);
+
+	if (fBlocks == NULL || fDestVecs == NULL)
+		return B_NO_MEMORY;
 
 	size_t finalNumBlocks = fNumRequested;
 
@@ -1743,14 +1752,31 @@ BlockPrefetcher::ReadAsync(WriteLocker& cacheLocker)
 
 	size_t blockSize = fCache->block_size;
 	generic_io_vec* vecs = fDestVecs;
+	size_t vecCount = fNumAllocated;
 	for (size_t i = 0; i < fNumAllocated; ++i) {
 		vecs[i].base = reinterpret_cast<generic_addr_t>(fBlocks[i]->current_data);
 		vecs[i].length = blockSize;
 		mark_block_busy_reading(fCache, fBlocks[i]);
 	}
 
-	IORequest* request = new IORequest;
-	status_t status = request->Init(fBlockNumber * blockSize, vecs, fNumAllocated,
+	if (fNumAllocated > 1 && blockSize < B_PAGE_SIZE) {
+		fBuffer = (uint8*)malloc_etc(
+			ROUNDUP(fNumAllocated * blockSize, B_PAGE_SIZE),
+			HEAP_DONT_WAIT_FOR_MEMORY);
+		if (fBuffer != NULL) {
+			vecs[0].base = reinterpret_cast<generic_addr_t>(fBuffer);
+			vecs[0].length = fNumAllocated * blockSize;
+			vecCount = 1;
+		}
+	}
+
+	IORequest* request = new(std::nothrow) IORequest;
+	if (request == NULL) {
+		_RemoveAllocated(fNumAllocated, fNumAllocated);
+		return B_NO_MEMORY;
+	}
+
+	status_t status = request->Init(fBlockNumber * blockSize, vecs, vecCount,
 		fNumAllocated * blockSize, false, B_DELETE_IO_REQUEST);
 	if (status != B_OK) {
 		TB(Error(fCache, fBlockNumber, "IORequest::Init starting here failed", status));
@@ -1768,7 +1794,9 @@ BlockPrefetcher::ReadAsync(WriteLocker& cacheLocker)
 	// do_fd_io() may invoke callbacks directly, so we need to have unlocked the cache.
 	cacheLocker.Unlock();
 
-	return do_fd_io(fCache->fd, request);
+	do_fd_io(fCache->fd, request);
+		// An error is reported to the callback, which deletes this object
+	return B_OK;
 }
 
 
@@ -1785,9 +1813,19 @@ BlockPrefetcher::_IOFinishedCallback(void* cookie, io_request* request, status_t
 void
 BlockPrefetcher::_IOFinished(status_t status, generic_size_t bytesTransferred)
 {
+	const size_t blockSize = fCache->block_size;
+	const bool success = bytesTransferred >= fNumAllocated * blockSize;
+	if (success && fBuffer != NULL) {
+		// (nobody else touches the blocks as long as they are busy)
+		for (size_t i = 0; i < fNumAllocated; i++) {
+			memcpy(fBlocks[i]->current_data, fBuffer + i * blockSize,
+				blockSize);
+		}
+	}
+
 	WriteLocker locker(&fCache->lock);
 
-	if (bytesTransferred < (fNumAllocated * fCache->block_size)) {
+	if (!success) {
 		_RemoveAllocated(fNumAllocated, fNumAllocated);
 
 		TB(Error(fCache, fBlockNumber, "prefetch starting here failed", status));
@@ -2123,10 +2161,15 @@ block_cache::_GetUnusedBlock()
 
 	for (block_list::Iterator iterator = unused_blocks.GetIterator();
 			cached_block* block = iterator.Next();) {
+		if (block->busy_reading || block->busy_writing) {
+			// (BlockPrefetcher reads into unused blocks)
+			continue;
+		}
+
 		TB(Flush(this, block, true));
 
 		// this can only happen if no transactions are used
-		if (block->is_dirty && !block->busy_writing && !block->discard)
+		if (block->is_dirty && !block->discard)
 			BlockWriter::WriteBlock(this, block);
 
 		// remove block from lists
@@ -2179,21 +2222,22 @@ mark_block_unbusy_reading(block_cache* cache, cached_block* block)
 }
 
 
-/*!	Cache must be locked.
+/*!	Waits until a \a block that is being read may be there. The cache must be
+	locked, and is unlocked meanwhile: if the block could not be read, it is
+	gone now, so it must be looked up again.
 */
 static void
 wait_for_busy_reading_block(block_cache* cache, cached_block* block)
 {
-	while (block->busy_reading) {
-		// wait for at least the specified block to be read in
-		ConditionVariableEntry entry;
-		cache->busy_reading_condition.Add(&entry);
-		block->busy_reading_waiters = true;
+	ASSERT(block->busy_reading);
 
-		rw_lock_write_unlock(&cache->lock);
-		entry.Wait();
-		rw_lock_write_lock(&cache->lock);
-	}
+	ConditionVariableEntry entry;
+	cache->busy_reading_condition.Add(&entry);
+	block->busy_reading_waiters = true;
+
+	rw_lock_write_unlock(&cache->lock);
+	entry.Wait();
+	rw_lock_write_lock(&cache->lock);
 }
 
 
@@ -4094,6 +4138,11 @@ block_cache_discard(void* _cache, off_t blockNumber, size_t numBlocks)
 
 	for (size_t i = 0; i < numBlocks; i++, blockNumber++) {
 		cached_block* block = cache->hash.Lookup(blockNumber);
+		while (block != NULL && block->busy_reading) {
+			// it might still be prefetched
+			wait_for_busy_reading_block(cache, block);
+			block = cache->hash.Lookup(blockNumber);
+		}
 		if (block == NULL)
 			continue;
 
@@ -4302,6 +4351,43 @@ block_cache_put(void* _cache, off_t blockNumber)
 }
 
 
+#ifndef BUILDING_USERLAND_FS_SERVER
+/*!	Schedules a run of blocks to be read, up to the first one that is already
+	cached. The cache must be write locked, and is unlocked by \a locker if
+	anything is read.
+*/
+static status_t
+prefetch_blocks(block_cache* cache, off_t blockNumber, size_t numBlocks,
+	WriteLocker& locker, size_t* _numBlocks)
+{
+	BlockPrefetcher* blockPrefetcher = new(std::nothrow) BlockPrefetcher(cache,
+		blockNumber, numBlocks);
+	if (blockPrefetcher == NULL)
+		return B_NO_MEMORY;
+
+	status_t status = blockPrefetcher->Allocate();
+	if (status != B_OK || blockPrefetcher->NumAllocated() == 0) {
+		TRACE("prefetch_blocks returning early (%s): allocated %" B_PRIuSIZE
+			"\n", strerror(status), blockPrefetcher->NumAllocated());
+		delete blockPrefetcher;
+		return status;
+	}
+
+	numBlocks = blockPrefetcher->NumAllocated();
+
+	status = blockPrefetcher->ReadAsync(locker);
+	if (status != B_OK) {
+		delete blockPrefetcher;
+		return status;
+	}
+
+	// (the prefetcher deletes itself when the blocks have been read)
+	*_numBlocks = numBlocks;
+	return B_OK;
+}
+#endif // !BUILDING_USERLAND_FS_SERVER
+
+
 /*! Allocates blocks and schedules them to be read from disk, but does not get references to the
 	blocks.
 	@param blockNumber The index of the first requested block.
@@ -4322,26 +4408,68 @@ block_cache_prefetch(void* _cache, off_t blockNumber, size_t* _numBlocks)
 	size_t numBlocks = *_numBlocks;
 	*_numBlocks = 0;
 
-	BlockPrefetcher* blockPrefetcher = new BlockPrefetcher(cache, blockNumber, numBlocks);
-
-	status_t status = blockPrefetcher->Allocate();
-	if (status != B_OK || blockPrefetcher->NumAllocated() == 0) {
-		TRACE("block_cache_prefetch returning early (%s): allocated %" B_PRIuSIZE "\n",
-			strerror(status), blockPrefetcher->NumAllocated());
-		delete blockPrefetcher;
-		return status;
-	}
-
-	numBlocks = blockPrefetcher->NumAllocated();
-
-	status = blockPrefetcher->ReadAsync(locker);
-
-	if (status == B_OK)
-		*_numBlocks = numBlocks;
-
-	return status;
+	return prefetch_blocks(cache, blockNumber, numBlocks, locker, _numBlocks);
 #else // BUILDING_USERLAND_FS_SERVER
 	*_numBlocks = 0;
+	return B_UNSUPPORTED;
+#endif // !BUILDING_USERLAND_FS_SERVER
+}
+
+
+/*!	Schedules all of the \a count blocks that are not cached yet to be read, but
+	does not get references to them. In contrast to block_cache_prefetch(), the
+	blocks can be anywhere. They should be sorted, though: only blocks that
+	follow each other in \a blockNumbers are read together.
+	This is for blocks that the caller will probably need soon. It does nothing
+	when memory is low.
+*/
+status_t
+block_cache_prefetch_list(void* _cache, const off_t* blockNumbers, size_t count)
+{
+#ifndef BUILDING_USERLAND_FS_SERVER
+	static const size_t kMaxRun = 32;
+
+	block_cache* cache = (block_cache*)_cache;
+
+	if (low_resource_state(B_KERNEL_RESOURCE_PAGES | B_KERNEL_RESOURCE_MEMORY
+			| B_KERNEL_RESOURCE_ADDRESS_SPACE) != B_NO_LOW_RESOURCE)
+		return B_NO_MEMORY;
+
+	// Usually all of the blocks are there already; this does not need the
+	// write lock.
+	ReadLocker readLocker(&cache->lock);
+	size_t first = 0;
+	while (first < count && cache->hash.Lookup(blockNumbers[first]) != NULL)
+		first++;
+	readLocker.Unlock();
+
+	while (first < count) {
+		size_t run = 1;
+		while (first + run < count && run < kMaxRun
+			&& blockNumbers[first + run] == blockNumbers[first] + (off_t)run)
+			run++;
+
+		WriteLocker locker(&cache->lock);
+
+		size_t cached = 0;
+		while (cached < run
+			&& cache->hash.Lookup(blockNumbers[first + cached]) != NULL)
+			cached++;
+
+		size_t scheduled = 0;
+		if (cached < run) {
+			status_t status = prefetch_blocks(cache,
+				blockNumbers[first + cached], run - cached, locker,
+				&scheduled);
+			if (status != B_OK)
+				return status;
+		}
+
+		first += cached + scheduled;
+	}
+
+	return B_OK;
+#else // BUILDING_USERLAND_FS_SERVER
 	return B_UNSUPPORTED;
 #endif // !BUILDING_USERLAND_FS_SERVER
 }

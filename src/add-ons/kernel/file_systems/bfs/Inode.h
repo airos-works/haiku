@@ -151,6 +151,8 @@ public:
 			status_t			FindBlockRun(off_t pos, block_run& run,
 									off_t& offset) const;
 
+			void				PrefetchTree();
+
 			status_t			ReadAt(off_t pos, uint8* buffer, size_t* length);
 			status_t			WriteAt(Transaction& transaction, off_t pos,
 									const uint8* buffer, size_t* length);

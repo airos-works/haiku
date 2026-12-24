@@ -872,6 +872,7 @@
 #define block_cache_set_dirty			fssh_block_cache_set_dirty
 #define block_cache_put					fssh_block_cache_put
 #define block_cache_prefetch			fssh_block_cache_prefetch
+#define block_cache_prefetch_list		fssh_block_cache_prefetch_list
 
 /* file cache */
 #define file_cache_create				fssh_file_cache_create

@@ -1799,6 +1799,49 @@ Inode::FindBlockRun(off_t pos, block_run& run, off_t& offset) const
 }
 
 
+/*!	Starts to read the beginning of a tree that is about to be iterated over,
+	so that its nodes are not read, and waited for, one after the other.
+*/
+void
+Inode::PrefetchTree()
+{
+	static const off_t kMaxPrefetch = 256 * 1024;
+
+	InodeReadLocker locker(this);
+
+	const uint32 blockShift = fVolume->BlockShift();
+	const off_t size = min_c(round_up(Size(), fVolume->BlockSize()),
+		kMaxPrefetch);
+	const int32 kMaxBlocks = 64;
+	off_t blocks[kMaxBlocks];
+	int32 count = 0;
+
+	for (off_t pos = 0; pos < size;) {
+		block_run run;
+		off_t offset;
+		if (FindBlockRun(pos, run, offset) != B_OK)
+			break;
+
+		const off_t end = min_c(size,
+			offset + ((off_t)run.Length() << blockShift));
+		for (; pos < end; pos += fVolume->BlockSize()) {
+			if (count == kMaxBlocks) {
+				if (block_cache_prefetch_list(fVolume->BlockCache(), blocks,
+						count) != B_OK)
+					return;
+				count = 0;
+			}
+			blocks[count++] = fVolume->ToBlock(run)
+				+ ((pos - offset) >> blockShift);
+		}
+	}
+
+	// A single block will be read right away anyway
+	if (count > 1)
+		block_cache_prefetch_list(fVolume->BlockCache(), blocks, count);
+}
+
+
 /*!	Returns all runs of the indirect range of a tree, or NULL, if there are
 	none, or if they could not be retrieved.
 

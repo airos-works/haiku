@@ -1891,3 +1891,11 @@ fssh_block_cache_prefetch(void* _cache, fssh_off_t blockNumber, fssh_size_t* _nu
 	*_numBlocks = 0;
 	return FSSH_B_UNSUPPORTED;
 }
+
+
+fssh_status_t
+fssh_block_cache_prefetch_list(void* _cache, const fssh_off_t* blockNumbers,
+	fssh_size_t count)
+{
+	return FSSH_B_UNSUPPORTED;
+}

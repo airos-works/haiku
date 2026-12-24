@@ -80,6 +80,8 @@ extern status_t block_cache_set_dirty(void *cache, off_t blockNumber,
 					bool isDirty, int32 transaction);
 extern void block_cache_put(void *cache, off_t blockNumber);
 extern status_t block_cache_prefetch(void* cache, off_t blockNumber, size_t* _numBlocks);
+extern status_t block_cache_prefetch_list(void* cache,
+					const off_t* blockNumbers, size_t count);
 
 /* file cache */
 extern void *file_cache_create(dev_t mountID, ino_t vnodeID, off_t size);

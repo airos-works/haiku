@@ -11,8 +11,9 @@
 #include "block_cache.cpp"
 
 
-// block_cache.cpp's prefetcher uses the kernel I/O request API. These tests
-// never prefetch, so the API only has to link; any use is a test failure.
+// block_cache.cpp uses the kernel I/O request API to prefetch, and to write to
+// devices. These tests do neither, so the API only has to link; any use is a
+// test failure.
 IORequestChunk::IORequestChunk() {}
 IORequestChunk::~IORequestChunk() {}
 IORequest::IORequest() { panic("IORequest used in block_cache_test"); }
@@ -30,6 +31,26 @@ void
 IORequest::SetFinishedCallback(io_request_finished_callback, void*)
 {
 	panic("IORequest::SetFinishedCallback() used in block_cache_test");
+}
+
+status_t
+IORequest::Init(off_t, generic_addr_t, generic_size_t, bool, uint32)
+{
+	panic("IORequest::Init() used in block_cache_test");
+	return B_NOT_SUPPORTED;
+}
+
+status_t
+IORequest::Wait(uint32, bigtime_t)
+{
+	panic("IORequest::Wait() used in block_cache_test");
+	return B_NOT_SUPPORTED;
+}
+
+void*
+memalign_etc(size_t alignment, size_t size, uint32)
+{
+	return alignment == 0 ? malloc(size) : memalign(alignment, size);
 }
 
 status_t

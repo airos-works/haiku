@@ -1813,6 +1813,16 @@ bfs_open_dir(fs_volume* _volume, fs_vnode* _node, void** _cookie)
 }
 
 
+static int
+compare_blocks(const void* _a, const void* _b)
+{
+	const off_t a = *(const off_t*)_a;
+	const off_t b = *(const off_t*)_b;
+
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+
 static status_t
 bfs_read_dir(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 	struct dirent* dirent, size_t bufferSize, uint32* _num)
@@ -1824,6 +1834,16 @@ bfs_read_dir(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 
 	uint32 maxCount = *_num;
 	uint32 count = 0;
+
+	// Who reads a directory usually wants to know something about its entries
+	// next, one after the other. An inode's ID is its block: start to read
+	// them all.
+	const uint32 kMaxInodes = 128;
+	off_t inodeBlocks[kMaxInodes];
+	uint32 inodeCount = 0;
+
+	if (iterator->IsAtStart())
+		((Inode*)_node->private_node)->PrefetchTree();
 
 	while (count < maxCount && bufferSize > sizeof(struct dirent)) {
 		ino_t id;
@@ -1849,8 +1869,18 @@ bfs_read_dir(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 		dirent->d_dev = volume->ID();
 		dirent->d_ino = id;
 
+		if (inodeCount < kMaxInodes && id > 0
+			&& id < volume->NumBlocks())
+			inodeBlocks[inodeCount++] = volume->VnodeToBlock(id);
+
 		dirent = next_dirent(dirent, length, bufferSize);
 		count++;
+	}
+
+	if (inodeCount > 1) {
+		qsort(inodeBlocks, inodeCount, sizeof(off_t), &compare_blocks);
+		block_cache_prefetch_list(volume->BlockCache(), inodeBlocks,
+			inodeCount);
 	}
 
 	*_num = count;
