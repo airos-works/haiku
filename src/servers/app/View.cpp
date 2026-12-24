@@ -1546,10 +1546,11 @@ View::_ScreenClipping(const BRegion* windowContentClipping, bool force) const
 
 		// see if parts of our bounds are hidden underneath
 		// the parent, the local clipping does not account for this
+		// (its size does not tell: without the children it may be smaller
+		// than what is visible, and still reach out of the parent)
 		IntRect clippedBounds = Bounds();
 		ConvertToVisibleInTopView(&clippedBounds);
-		if (clippedBounds.Width() < fScreenClipping.Frame().Width()
-			|| clippedBounds.Height() < fScreenClipping.Frame().Height()) {
+		if (!clippedBounds.Contains(IntRect(fScreenClipping.Frame()))) {
 			BRegion temp;
 			temp.Set((clipping_rect)clippedBounds);
 			fScreenClipping.IntersectWith(&temp);

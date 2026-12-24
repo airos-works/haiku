@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src tests servers app render_stream ;
+
+SimpleTest RenderStreamTest :
+	RenderStreamTest.cpp
+	: be game [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
