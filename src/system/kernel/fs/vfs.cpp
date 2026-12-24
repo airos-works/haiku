@@ -1106,6 +1106,20 @@ dec_vnode_ref_count(struct vnode* vnode, bool alwaysFree, bool reenter)
 	if (vnode == NULL)
 		ASSERT_UNREACHABLE();
 
+	// As long as ours is not the last reference, there is nothing to do but
+	// to give it back, which takes no lock: the vnode cannot go away before we
+	// have, and we don't touch it afterwards. (Every path lookup of every
+	// thread gets and puts the same few directories. Taking their lock to do
+	// so made the threads wait for each other, asleep.)
+	int32 refCount = atomic_get(&vnode->ref_count);
+	while (refCount > 1) {
+		const int32 previous = atomic_test_and_set(&vnode->ref_count,
+			refCount - 1, refCount);
+		if (previous == refCount)
+			return B_OK;
+		refCount = previous;
+	}
+
 	ReadLocker locker(sVnodeLock);
 	AutoLocker<Vnode> nodeLocker(vnode);
 
@@ -1230,12 +1244,16 @@ restart:
 		// Try to increment the vnode's reference count without locking.
 		// (We can't use atomic_add here, as if the vnode is unused,
 		// we need to hold its lock to mark it used again.)
-		const int32 oldRefCount = atomic_get(&vnode->ref_count);
-		if (oldRefCount > 0 && atomic_test_and_set(&vnode->ref_count,
-				oldRefCount + 1, oldRefCount) == oldRefCount) {
-			rw_lock_read_unlock(&sVnodeLock);
-			*_vnode = vnode;
-			return B_OK;
+		int32 refCount = atomic_get(&vnode->ref_count);
+		while (refCount > 0) {
+			const int32 previous = atomic_test_and_set(&vnode->ref_count,
+				refCount + 1, refCount);
+			if (previous == refCount) {
+				rw_lock_read_unlock(&sVnodeLock);
+				*_vnode = vnode;
+				return B_OK;
+			}
+			refCount = previous;
 		}
 	}
 
@@ -8615,7 +8633,7 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 				// from the chain.
 				coveredNode->covered_by = coveringNode;
 				coveringNode->covers = coveredNode;
-				vnode->ref_count -= 2;
+				atomic_add(&vnode->ref_count, -2);
 
 				vnode->covered_by = NULL;
 				vnode->covers = NULL;
@@ -8625,28 +8643,28 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 				// We only have a covered vnode. Remove its link to us.
 				coveredNode->covered_by = NULL;
 				coveredNode->SetCovered(false);
-				vnode->ref_count--;
+				atomic_add(&vnode->ref_count, -1);
 
 				// If the other node is an external vnode, we keep its link
 				// link around so we can put the reference later on. Otherwise
 				// we get rid of it right now.
 				if (coveredNode->mount == mount) {
 					vnode->covers = NULL;
-					coveredNode->ref_count--;
+					atomic_add(&coveredNode->ref_count, -1);
 				}
 			}
 		} else if (Vnode* coveringNode = vnode->covered_by) {
 			// We only have a covering vnode. Remove its link to us.
 			coveringNode->covers = NULL;
 			coveringNode->SetCovering(false);
-			vnode->ref_count--;
+			atomic_add(&vnode->ref_count, -1);
 
 			// If the other node is an external vnode, we keep its link
 			// link around so we can put the reference later on. Otherwise
 			// we get rid of it right now.
 			if (coveringNode->mount == mount) {
 				vnode->covered_by = NULL;
-				coveringNode->ref_count--;
+				atomic_add(&coveringNode->ref_count, -1);
 			}
 		}
 

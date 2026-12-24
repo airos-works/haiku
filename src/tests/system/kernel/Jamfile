@@ -117,6 +117,9 @@ SimpleTest fsync_truncate_race_test : fsync_truncate_race_test.cpp ;
 # mapping: compares what is on the device
 SimpleTest fsync_durability_test : fsync_durability_test.cpp ;
 
+# many threads create, rename, remove and look up the same files at once
+SimpleTest vnode_race_test : vnode_race_test.cpp ;
+
 # a new semaphore reported the latest holder of the one that had its slot
 # before (airos-works/haiku#153)
 SimpleTest sem_slot_reuse_test : sem_slot_reuse_test.cpp ;
