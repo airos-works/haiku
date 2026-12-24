@@ -4,7 +4,8 @@
  */
 
 
-/*!	Checks that what fdatasync() and fsync() confirmed survives a crash.
+/*!	Checks that what fdatasync(), fsync(), and writing to a file that was opened
+	with O_DSYNC or O_SYNC confirmed survives a crash.
 
 	A BFS volume in an image file is mounted, a file on it extended and synced.
 	The image is then copied as it is, while the volume is still mounted: that
@@ -31,7 +32,7 @@
 
 
 static const off_t kImageSize = 24 * 1024 * 1024;
-static const int kRounds = 6;
+static const int kRounds = 9;
 static const int kReuseRounds = 5;
 static const off_t kFreeForReuse = 1536 * 1024;
 static const size_t kReuseFileSize = 150 * 1000;
@@ -113,17 +114,18 @@ unmount_copy()
 
 
 /*!	\a dataOnly: use fdatasync(). \a separateFD: sync with a second file
-	descriptor, that has written nothing itself.
+	descriptor, that has written nothing itself. \a openFlags: O_DSYNC or
+	O_SYNC, which do not need any of that.
 */
 static bool
-test_round(int round, bool dataOnly, bool separateFD)
+test_round(int round, bool dataOnly, bool separateFD, int openFlags)
 {
 	char path[400];
 	char copyPath[400];
 	snprintf(path, sizeof(path), "%s/file%d", sMountPoint, round);
 	snprintf(copyPath, sizeof(copyPath), "%s/file%d", sCopyMountPoint, round);
 
-	int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+	int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | openFlags, 0644);
 	if (fd < 0)
 		fail("creating a file", strerror(errno));
 	int syncFD = fd;
@@ -144,7 +146,8 @@ test_round(int round, bool dataOnly, bool separateFD)
 
 	if (write(fd, buffer, size) != (ssize_t)size)
 		fail("writing a file", strerror(errno));
-	if ((dataOnly ? fdatasync(syncFD) : fsync(syncFD)) != 0)
+	if (openFlags == 0
+		&& (dataOnly ? fdatasync(syncFD) : fsync(syncFD)) != 0)
 		fail("syncing a file", strerror(errno));
 
 	copy_image();
@@ -174,8 +177,10 @@ test_round(int round, bool dataOnly, bool separateFD)
 
 	unmount_copy();
 
-	printf("%s: %s()%s: wrote %zu bytes, %lld bytes after the crash%s\n",
-		success ? "ok" : "FAILED", dataOnly ? "fdatasync" : "fsync",
+	const char* method = openFlags == O_DSYNC ? "O_DSYNC"
+		: openFlags == O_SYNC ? "O_SYNC" : dataOnly ? "fdatasync()" : "fsync()";
+	printf("%s: %s%s: wrote %zu bytes, %lld bytes after the crash%s\n",
+		success ? "ok" : "FAILED", method,
 		separateFD ? " with another descriptor" : "", size,
 		(long long)foundSize, success || foundSize != (off_t)size
 			? "" : ", with wrong contents");
@@ -339,7 +344,8 @@ main()
 
 	int failed = 0;
 	for (int round = 0; round < kRounds; round++) {
-		if (!test_round(round, round % 3 != 2, round % 3 == 1))
+		const int openFlags = round < 6 ? 0 : round % 2 == 0 ? O_DSYNC : O_SYNC;
+		if (!test_round(round, round % 3 != 2, round % 3 == 1, openFlags))
 			failed++;
 	}
 

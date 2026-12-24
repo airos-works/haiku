@@ -7032,15 +7032,8 @@ common_fcntl(int fd, int op, size_t argument, bool kernel)
 
 
 static status_t
-common_sync(int fd, bool dataOnly, bool kernel)
+sync_vnode(struct vnode* vnode, bool dataOnly)
 {
-	FUNCTION(("common_sync: entry. fd %d kernel %d, data only %d\n", fd, kernel, dataOnly));
-
-	struct vnode* vnode;
-	FileDescriptorPutter descriptor(get_fd_and_vnode(fd, &vnode, kernel));
-	if (!descriptor.IsSet())
-		return B_FILE_ERROR;
-
 	status_t status;
 	if (HAS_FS_CALL(vnode, fsync))
 		status = FS_CALL(vnode, fsync, dataOnly);
@@ -7057,6 +7050,41 @@ common_sync(int fd, bool dataOnly, bool kernel)
 	}
 
 	return status;
+}
+
+
+static status_t
+common_sync(int fd, bool dataOnly, bool kernel)
+{
+	FUNCTION(("common_sync: entry. fd %d kernel %d, data only %d\n", fd, kernel, dataOnly));
+
+	struct vnode* vnode;
+	FileDescriptorPutter descriptor(get_fd_and_vnode(fd, &vnode, kernel));
+	if (!descriptor.IsSet())
+		return B_FILE_ERROR;
+
+	return sync_vnode(vnode, dataOnly);
+}
+
+
+/*!	To be called after something was written to \a descriptor. If it was opened
+	with O_SYNC or O_DSYNC, this only returns when that is on the disk, like
+	fsync() or fdatasync().
+*/
+status_t
+vfs_sync_after_write(struct file_descriptor* descriptor)
+{
+	if ((descriptor->open_mode & (O_SYNC | O_DSYNC)) == 0
+		|| descriptor->ops != &sFileOps)
+		return B_OK;
+
+	struct vnode* vnode = descriptor->u.vnode;
+	if (!S_ISREG(vnode->Type()) || !HAS_FS_CALL(vnode, fsync))
+		return B_OK;
+
+	status_t status = sync_vnode(vnode,
+		(descriptor->open_mode & O_SYNC) == 0);
+	return status == B_UNSUPPORTED ? B_OK : status;
 }
 
 

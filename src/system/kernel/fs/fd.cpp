@@ -871,6 +871,11 @@ common_vector_io(int fd, off_t pos, const iovec* vecs, size_t count, bool write,
 		if (write) {
 			result = descriptor->ops->fd_writev(descriptor.Get(), pos,
 				vecs, count);
+			if (result > 0) {
+				status_t status = vfs_sync_after_write(descriptor.Get());
+				if (status != B_OK)
+					return status;
+			}
 		} else {
 			result = descriptor->ops->fd_readv(descriptor.Get(), pos,
 				vecs, count);
@@ -916,6 +921,12 @@ common_vector_io(int fd, off_t pos, const iovec* vecs, size_t count, bool write,
 	if (movePosition) {
 		descriptor->pos = write && (descriptor->open_mode & O_APPEND) != 0
 			? descriptor->ops->fd_seek(descriptor.Get(), 0, SEEK_END) : pos;
+	}
+
+	if (write && bytesTransferred > 0) {
+		status = vfs_sync_after_write(descriptor.Get());
+		if (status != B_OK)
+			return status;
 	}
 
 	return bytesTransferred;
@@ -967,6 +978,12 @@ common_user_io(int fd, off_t pos, void* buffer, size_t length, bool write)
 	if (movePosition) {
 		descriptor->pos = write && (descriptor->open_mode & O_APPEND) != 0
 			? descriptor->ops->fd_seek(descriptor.Get(), 0, SEEK_END) : pos + length;
+	}
+
+	if (write && length > 0) {
+		status = vfs_sync_after_write(descriptor.Get());
+		if (status != B_OK)
+			return status;
 	}
 
 	return length <= SSIZE_MAX ? (ssize_t)length : SSIZE_MAX;
@@ -1287,6 +1304,12 @@ _kern_write(int fd, off_t pos, const void* buffer, size_t length)
 
 		if (movePosition)
 			descriptor->pos = pos + length;
+
+		if (length > 0) {
+			status_t status = vfs_sync_after_write(descriptor.Get());
+			if (status != B_OK)
+				return status;
+		}
 	}
 
 	return bytesWritten;
