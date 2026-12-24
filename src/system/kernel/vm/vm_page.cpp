@@ -63,7 +63,7 @@
 #define PAGE_ASSERT(page, condition)	\
 	ASSERT_PRINT((condition), "page: %p", (page))
 
-#define SCRUB_SIZE 32
+#define SCRUB_SIZE 256
 	// this many pages will be cleared at once in the page scrubber thread
 
 #if B_HAIKU_64_BIT && !DEBUG_PAGE_QUEUE && !DEBUG_PAGE_ACCESS \
@@ -207,7 +207,14 @@ static vm_page* sPageDaemonMarker;
 static int32 sFreePageMarkers = -1;
 	// a bit for each marker of the pool that is free
 
-static ConditionVariable sFreePageCondition;
+// The page scrubber keeps a stock of clear pages: when fewer than half of it
+// are left, it fills it up again and goes back to sleep. More would not help:
+// a program that needs memory uses it far faster than it can be cleared ahead,
+// and clearing all free memory kept the CPU from sleeping for hours after
+// every start of the system.
+static uint32 sClearPagesTarget;
+static const uint32 kMaxClearPagesTarget = 64 * 1024 * 1024 / B_PAGE_SIZE;
+static ConditionVariable sScrubberCondition;
 static mutex sPageDeficitLock = MUTEX_INITIALIZER("page deficit");
 
 // This lock must be used whenever the free or clear page queues are changed.
@@ -1689,6 +1696,31 @@ page_queue_for(vm_page* page, uint8 state)
 }
 
 
+/*!	Whether there are enough free pages that aren't clear yet for a run of the
+	page scrubber.
+*/
+static inline bool
+can_scrub_pages()
+{
+	return sFreePageQueue.Count() >= SCRUB_SIZE
+		&& atomic_get(&sUnreservedFreePages)
+			>= (int32)(sFreePagesTarget + SCRUB_SIZE);
+}
+
+
+/*!	Called after clear pages have been taken from their queue, with interrupts
+	enabled.
+*/
+static inline void
+wake_page_scrubber_if_needed()
+{
+	if (sClearPageQueue.Count() < sClearPagesTarget / 2
+		&& sScrubberCondition.EntriesCount() > 0 && can_scrub_pages()) {
+		sScrubberCondition.NotifyAll();
+	}
+}
+
+
 /*!	Moves all pages of all stocks back to the global queues. The caller
 	write-locks sFreePageQueuesLock (or otherwise knows that no stock is
 	being refilled).
@@ -1755,7 +1787,7 @@ page_stock_take(VMPageQueue::PageList& list, uint32& count, bool& _wasClear)
 
 
 static vm_page*
-page_stock_allocate(bool clear, bool& _wasClear)
+page_stock_allocate(bool clear, bool& _wasClear, bool& _refilled)
 {
 	if (atomic_get(&sPageStocksDisabled) != 0)
 		return NULL;
@@ -1784,6 +1816,7 @@ page_stock_allocate(bool clear, bool& _wasClear)
 	if (sPageStocksDisabled != 0)
 		return NULL;
 
+	_refilled = true;
 	for (int pass = 0; pass < 2; pass++) {
 		bool clearQueue = clear == (pass == 0);
 		VMPageQueue& queue = clearQueue ? sClearPageQueue : sFreePageQueue;
@@ -1887,11 +1920,8 @@ free_page(vm_page* page, bool clear)
 
 	DEBUG_PAGE_ACCESS_END(page);
 
-	if (page_stock_free(page, clear)) {
-		if (!clear && sFreePageCondition.EntriesCount() > 0)
-			sFreePageCondition.NotifyAll();
+	if (page_stock_free(page, clear))
 		return;
-	}
 
 	ReadLocker locker(sFreePageQueuesLock);
 
@@ -1901,10 +1931,6 @@ free_page(vm_page* page, bool clear)
 	} else {
 		page->SetState(PAGE_STATE_FREE);
 		sFreePageQueue.PrependUnlocked(page);
-		// only the page scrubber waits; don't take the condition variable's
-		// lock for every page freed (#97)
-		if (sFreePageCondition.EntriesCount() > 0)
-			sFreePageCondition.NotifyAll();
 	}
 
 	locker.Unlock();
@@ -2055,10 +2081,9 @@ mark_page_range_in_use(page_num_t startPage, page_num_t length, bool wired)
 
 
 /*!
-	This is a background thread that wakes up when its condition is notified
-	and moves some pages from the free queue over to the clear queue.
-	Given enough time, it will clear out all pages from the free queue - we
-	could probably slow it down after having reached a certain threshold.
+	This is a background thread that clears free pages, and moves them over
+	to the clear queue, so that programs don't have to wait for that. It wakes
+	up when half of the clear pages it keeps ready are gone.
 */
 static int32
 page_scrubber(void *unused)
@@ -2067,13 +2092,17 @@ page_scrubber(void *unused)
 
 	TRACE(("page_scrubber starting...\n"));
 
-	ConditionVariableEntry entry;
 	for (;;) {
-		while (sFreePageQueue.Count() == 0
-				|| atomic_get(&sUnreservedFreePages)
-					< (int32)sFreePagesTarget) {
-			sFreePageCondition.Add(&entry);
-			entry.Wait();
+		if (sClearPageQueue.Count() >= sClearPagesTarget
+			|| !can_scrub_pages()) {
+			ConditionVariableEntry entry;
+			sScrubberCondition.Add(&entry);
+			// Pages may have been taken since we looked.
+			if (sClearPageQueue.Count() >= sClearPagesTarget / 2
+				|| !can_scrub_pages()) {
+				entry.Wait();
+			}
+			continue;
 		}
 
 		// Since we temporarily remove pages from the free pages reserve,
@@ -2132,9 +2161,6 @@ page_scrubber(void *unused)
 		unreserve_pages(reserved);
 
 		TA(ScrubbedPages(scrubCount));
-
-		// wait at least 100ms between runs
-		snooze(100 * 1000);
 	}
 
 	return 0;
@@ -2330,8 +2356,6 @@ free_cached_pages(uint32 pagesToFree, bool dontWait)
 	if (marker != NULL)
 		put_page_marker(marker);
 	permit_page_faults();
-
-	sFreePageCondition.NotifyAll();
 
 	return pagesFreed;
 }
@@ -3172,7 +3196,9 @@ vm_page_init_post_area(kernel_args *args)
 status_t
 vm_page_init_post_thread(kernel_args *args)
 {
-	new (&sFreePageCondition) ConditionVariable;
+	new (&sScrubberCondition) ConditionVariable;
+	sClearPagesTarget = std::min((uint32)(vm_page_num_pages() / 64),
+		kMaxClearPagesTarget);
 
 	// create a kernel thread to clear out pages
 
@@ -3319,8 +3345,9 @@ vm_page_allocate_page(vm_page_reservation* reservation, uint32 flags)
 	}
 
 	bool stockPageWasClear = false;
+	bool stockRefilled = false;
 	vm_page* page = page_stock_allocate((flags & VM_PAGE_ALLOC_CLEAR) != 0,
-		stockPageWasClear);
+		stockPageWasClear, stockRefilled);
 	const bool fromStock = page != NULL;
 
 	ReadLocker locker;
@@ -3389,6 +3416,9 @@ vm_page_allocate_page(vm_page_reservation* reservation, uint32 flags)
 	if ((flags & VM_PAGE_ALLOC_CLEAR) != 0 && oldPageState != PAGE_STATE_CLEAR)
 		clear_page(page);
 
+	if (stockRefilled || !fromStock)
+		wake_page_scrubber_if_needed();
+
 #if VM_PAGE_ALLOCATION_TRACKING_AVAILABLE
 	page->allocation_tracking_info.Init(
 		TA(AllocatePage(page->PhysicalPageNumber())));
@@ -3419,8 +3449,6 @@ allocate_page_run_cleanup(VMPageQueue::PageList& freePages,
 		DEBUG_PAGE_ACCESS_END(page);
 		sClearPageQueue.PrependUnlocked(page);
 	}
-
-	sFreePageCondition.NotifyAll();
 }
 
 
