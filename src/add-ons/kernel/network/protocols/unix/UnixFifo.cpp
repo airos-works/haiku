@@ -489,10 +489,11 @@ UnixFifo::Read(const iovec* vecs, size_t vecCount,
 	fReaders.Remove(&request);
 	fReadRequested -= request.TotalSize();
 
-	if (firstInQueue && !fReaders.IsEmpty() && fBuffer.Readable() > 0
-			&& !IsReadShutdown()) {
+	if (firstInQueue && !fReaders.IsEmpty()
+			&& (fBuffer.Readable() > 0 || fShutdown != 0)) {
 		// There's more to read, other readers, and we were first in the queue.
-		// So we need to notify the others.
+		// So we need to notify the others. The same goes for the end of the
+		// stream: Shutdown() has woken them, but they still had to wait for us.
 		fReadCondition.NotifyAll();
 	}
 
@@ -540,10 +541,11 @@ UnixFifo::Write(const iovec* vecs, size_t vecCount,
 	fWriters.Remove(&request);
 	fWriteRequested -= request.TotalSize();
 
-	if (firstInQueue && !fWriters.IsEmpty() && fBuffer.Writable() > 0
-			&& !IsWriteShutdown()) {
+	if (firstInQueue && !fWriters.IsEmpty()
+			&& (fBuffer.Writable() > 0 || fShutdown != 0)) {
 		// There's more space for writing, other writers, and we were first in
-		// the queue. So we need to notify the others.
+		// the queue. So we need to notify the others, also if nobody will ever
+		// read what they want to write.
 		fWriteCondition.NotifyAll();
 	}
 
