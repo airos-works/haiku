@@ -22,7 +22,8 @@ public:
 	bool Begin(int32 width, int32 height, uint32 generation);
 	bool Fill(const BRegion& region, rgb_color color);
 	bool Surface(area_id key, BRect frame, const void* pixels, uint32 stride,
-		uint64 revision, uint64 base, BRect changes);
+		uint64 revision, uint64 base, BRect changes, BRect crop = BRect());
+	uint64 Uploaded() const;
 	bool Window(const BRegion& region, uint8 alpha, bool perPixel = false);
 	bool Corner(const BRegion& region, uint8 alpha, BRect frame, int32 flip,
 		const uint8* coverage);

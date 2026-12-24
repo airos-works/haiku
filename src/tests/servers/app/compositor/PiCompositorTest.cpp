@@ -4,6 +4,7 @@
 
 // Exercise V3D in a private buffer by default. --rpi-display tests app_server
 // on an unobscured desktop, including the capture mirror after direct writes.
+#include <algorithm>
 #include <stdio.h>
 #include <string.h>
 #include <vector>
@@ -119,9 +120,76 @@ check(PiCompositor& gpu, uint32* output, int pitch)
 				pixels + (10 + y) * 128 + x, 48 * 4) == 0);
 		}
 	}
+	// Keep the same area through a move, a partial reveal, an edit
+	// outside the cached crop, a one-pixel update and an origin change.
+	const uint32 expectedBytes[] = {48 * 40 * 4, 0, 0, 0, 4, 48 * 40 * 4};
+	for (int pass = 0; pass < 6; pass++) {
+		BRect crop(3, 10, 50, 49);
+		if (pass == 2)
+			crop.InsetBy(8, 8);
+		if (pass == 5)
+			crop.OffsetBy(54, 0);
+		BRect view = frame.OffsetByCopy(pass * 7, pass * 2);
+		BRect dest = crop.OffsetByCopy(view.LeftTop());
+		BRegion region(dest);
+		uint64 revision = pass < 3 ? 4 : pass == 3 ? 5 : 6;
+		int editX = pass == 3 ? 70 : 30;
+		BRect edit(editX, 20, editX, 20);
+		if (pass == 3 || pass == 4)
+			pixels[20 * 128 + editX] ^= 0x35aa99;
+		CHECK(gpu.Begin(width, height, 1));
+		CHECK(gpu.Surface(2, view, pixels, 128 * 4, revision, revision - 1, edit, crop));
+		CHECK(gpu.Uploaded() == expectedBytes[pass]);
+		CHECK(gpu.Window(region, 255));
+		CHECK(gpu.Finish());
+		CHECK(gpu.Present(region, 1, pitch * 4, output));
+		for (int y = 0; y <= crop.IntegerHeight(); y++) {
+			CHECK(memcmp(output + (int(dest.top) + y) * pitch + int(dest.left),
+				pixels + (int(crop.top) + y) * 128 + int(crop.left),
+				(crop.IntegerWidth() + 1) * 4) == 0);
+		}
+	}
 	gpu.Trim();
+	printf("PASS resident crop, zero-byte move and four-byte edit at pitch %d\n", pitch * 4);
 	printf("PASS pitch %d, layers, cached edits, masks, shadows, clipping and guards\n",
 		pitch * 4);
+	return 0;
+}
+
+
+// At 200% these are the backing sizes of the wide and tall resize
+// cases. Exercise the 4K crops even when no HDMI display is connected.
+static int
+check_resize(PiCompositor& gpu, uint32* output)
+{
+	const int width = 3840, height = 2160;
+	BRect screen(0, 0, width - 1, height - 1);
+	std::vector<uint32> pixels(6144 * 512);
+	for (int pass = 0; pass < 12; pass++) {
+		bool tall = pass % 2 != 0;
+		int pitch = tall ? 512 : 6144;
+		BRect frame(80, 80, 80 + pitch - 1, 80 + (tall ? 6144 : 512) - 1);
+		BRect visible = frame & screen;
+		BRect crop = visible.OffsetToCopy(0, 0);
+		BRegion damage(visible);
+		// Alternate a resize and an in-place repaint of the same crop.
+		for (int step = 0; step < 2; step++) {
+			uint32 color = step == 0 ? 0xffe31f2a : 0xff2a1fe3;
+			std::fill(pixels.begin(), pixels.end(), color);
+			uint64 revision = 10 + pass * 2 + step;
+			CHECK(gpu.Begin(width, height, 2));
+			CHECK(gpu.Surface(5, frame, pixels.data(), pitch * 4, revision,
+				step ? revision - 1 : 0, frame.OffsetToCopy(0, 0), crop));
+			CHECK(gpu.Window(damage, 255));
+			CHECK(gpu.Finish());
+			CHECK(gpu.Present(damage, 2, width * 4, output));
+			for (int y = 80; y <= visible.bottom; y++) {
+				CHECK(memcmp(output + y * width + 80, pixels.data(),
+					(crop.IntegerWidth() + 1) * 4) == 0);
+			}
+		}
+	}
+	puts("PASS 4K wide and tall crops, including in-place repaints");
 	return 0;
 }
 
@@ -186,7 +254,9 @@ check_display(BWindow* window, PiDisplay& display, BScreen& screen)
 
 	// Observe both the covered and the newly exposed pixels before any
 	// screenshot can force a synchronous redraw.
-	for (int i = 0; i < 40; i++) {
+	std::vector<bigtime_t> times;
+	for (int i = 0; i < 42; i++) {
+		bigtime_t start = system_time();
 		int left = (i & 1) ? 150 : 350;
 		CHECK(window->Lock());
 		window->MoveTo(left, 190);
@@ -200,9 +270,14 @@ check_display(BWindow* window, PiDisplay& display, BScreen& screen)
 			CHECK(system_time() < deadline);
 			snooze(300);
 		}
+		if (i >= 2)
+			times.push_back(system_time() - start);
 		snooze(8000);
 	}
 	CHECK(display.Unchanged());
+	std::sort(times.begin(), times.end());
+	printf("Translucent move: 40 samples, median %.2f ms, p95 %.2f ms, max %.2f ms\n",
+		times[20] / 1000.0, times[37] / 1000.0, times.back() / 1000.0);
 	{
 		BPrivate::AppServerLink link;
 		link.StartMessage(AS_IS_VULKAN_COMPOSITOR_ACTIVE);
@@ -277,7 +352,7 @@ main(int argc, char** argv)
 	}
 	void* bits;
 	area_id area = create_area("Pi compositor test", &bits, B_ANY_ADDRESS,
-		512 * 192 * 4, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+		3840 * 2160 * 4, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
 	CHECK(area >= 0);
 	{
 		PiCompositor gpu;
@@ -288,6 +363,7 @@ main(int argc, char** argv)
 		CHECK(check(gpu, (uint32*)bits, 333) == 0);
 		CHECK(check(gpu, (uint32*)bits, 512) == 0);
 		CHECK(check_ramp(gpu, (uint32*)bits) == 0);
+		CHECK(check_resize(gpu, (uint32*)bits) == 0);
 	}
 	delete_area(area);
 	return 0;

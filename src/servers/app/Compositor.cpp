@@ -39,6 +39,8 @@
 static const bigtime_t kFrameInterval = 16667;
 static const bigtime_t kActivePollDuration = 250000;
 static const bigtime_t kIdlePollInterval = 50000;
+static const bigtime_t kQuietPollInterval = 100000;
+static const bigtime_t kQuietAfter = 2000000;
 static const bigtime_t kIdleTrimDelay = 5000000;
 
 // Drawing is shared out between at most this many threads, in about twice as
@@ -774,8 +776,12 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 			fNextDirectPoll = 0;
 			*pollInterval = 0;
 		} else {
-			if (!defer)
-				fNextDirectPoll = now + kIdlePollInterval;
+			// Back off only after sustained inactivity. Repaints still
+			// wake immediately and captures always inspect the buffer.
+			if (!defer) {
+				bool quiet = now - fLastDirectChange > kQuietAfter;
+				fNextDirectPoll = now + (quiet ? kQuietPollInterval : kIdlePollInterval);
+			}
 			*pollInterval = std::max<bigtime_t>(0, fNextDirectPoll - now);
 		}
 	}
@@ -943,7 +949,8 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		BRegion visible(bounds);
 		visible.OffsetBy(-offset.x, -offset.y);
 		remaining.IntersectWith(&visible);
-	}
+	} else if (glass.empty() && fTransition.Active())
+		fTransition.ExcludeCovered(remaining, scaled);
 	_BuildLayers(target, remaining, glass.empty() ? NULL : &glass);
 	if (useGPU && fPi && !fPi->Failed() && !fTransition.Active() && scaled.empty()
 		&& !panel && glass.empty() && !fSnapPreview.IsValid()
@@ -2196,16 +2203,14 @@ Compositor::_DrawPi(const BRegion& damage)
 		BRect changed;
 		uint64 base;
 		uint64 revision = interface->TakeChanges(base, changed);
+		BRect crop;
 		if (int64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1) > maxPixels) {
-			// Large windows may expose just a strip during a move. Keep
-			// the original pitch and upload only the sampled rectangle.
-			// Its origin can change without a revision or a size change.
-			frame = layer.region.Frame() & frame;
-			revision = base = 0;
+			crop = layer.region.Frame() & frame;
+			crop.OffsetBy(-frame.left, -frame.top);
 		}
 		bool uploaded = buffer.InitCheck() == B_OK && frame.IsValid()
 			&& gpu.Surface(buffer.Area(), frame, buffer.PixelAt(frame.left, frame.top),
-				buffer.BytesPerRow(), revision, base, changed);
+				buffer.BytesPerRow(), revision, base, changed, crop);
 		interface->UnlockExclusiveAccess();
 		if (!uploaded || !gpu.Window(layer.clear, layer.alpha, true))
 			return false;

@@ -49,7 +49,10 @@ check_frame(BWindow* window, BView* view, int32 width, int32 height,
 	window->Unlock();
 
 	BScreen screen;
-	BRect sample(100, 100, 119, 119);
+	// Check both a retained pixel and the newly exposed part of the window.
+	BRect sample(100, 100, width > height ? 400 : 100, width > height ? 100 : 320);
+	uint32 first = 0, last = 0;
+	uint32 expected = (uint32(color.red) << 16) | (color.green << 8) | color.blue;
 	bigtime_t start = system_time();
 	bool matched = false;
 	do {
@@ -57,9 +60,11 @@ check_frame(BWindow* window, BView* view, int32 width, int32 height,
 		BBitmap* bitmap = NULL;
 		if (screen.GetBitmap(&bitmap, false, &sample) == B_OK
 			&& bitmap != NULL && bitmap->ColorSpace() == B_RGB32) {
-			const uint8* pixel = (const uint8*)bitmap->Bits();
-			matched = pixel[2] == color.red && pixel[1] == color.green
-				&& pixel[0] == color.blue;
+			const uint8* bits = (const uint8*)bitmap->Bits();
+			first = *(const uint32*)bits & 0xffffff;
+			bits += bitmap->Bounds().IntegerHeight() * bitmap->BytesPerRow();
+			last = ((const uint32*)bits)[bitmap->Bounds().IntegerWidth()] & 0xffffff;
+			matched = first == expected && last == expected;
 		}
 		delete bitmap;
 	} while (!matched && system_time() - start < 3000000);
@@ -72,6 +77,11 @@ check_frame(BWindow* window, BView* view, int32 width, int32 height,
 		&& bounds.IntegerHeight() + 1 == height;
 	printf("%s resize to %" B_PRId32 " x %" B_PRId32 " in %.1f ms\n",
 		matched ? "PASS" : "FAIL", width, height, (system_time() - start) / 1000.0);
+	if (!matched) {
+		printf("Expected %06" B_PRIx32 ", got %06" B_PRIx32 " and %06" B_PRIx32
+			" at %.0f x %.0f\n", expected, first, last, bounds.Width() + 1,
+			bounds.Height() + 1);
+	}
 	return matched;
 }
 

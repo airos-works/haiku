@@ -338,6 +338,14 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 	bigtime_t duration = fKind == kWorkspace ? kSlideTime
 		: (fKind == kClose ? kLifecycleTime : kZoomTime);
 	if (fKind == kWorkspace || fKind == kMinimize) {
+		// A newly visible workspace may still be allocating its buffers.
+		// Keep the outgoing desktop visible through the first step while
+		// the focused window paints. Never hold up a switch indefinitely.
+		if (fKind == kWorkspace && fElapsed <= duration / 3 && elapsed < duration) {
+			Window* focus = desktop->FocusWindow();
+			if (focus && !focus->IsBufferReady())
+				elapsed = std::min(elapsed, duration / 3);
+		}
 		bool first = fElapsed == 0;
 		elapsed = advance(elapsed, duration, fKind == kWorkspace ? 3 : 2, fElapsed);
 		// Charge at most one step for setup. Leave time for incoming
@@ -442,6 +450,55 @@ DesktopTransition::_Slide(GPU* gpu, uint32& commands) const
 
 // Map all edges on the same half-open pixel grid. The tab and body can be
 // separate rectangles and must share the same seam at fractional scales.
+static BRect
+scaled_rect(BRect r, BRect source, BRect destination)
+{
+	auto mapX = [&](float x) {
+		return roundf(destination.left + (x - source.left) * (destination.Width() + 1)
+			/ (source.Width() + 1));
+	};
+	auto mapY = [&](float y) {
+		return roundf(destination.top + (y - source.top) * (destination.Height() + 1)
+			/ (source.Height() + 1));
+	};
+	return BRect(mapX(r.left), mapY(r.top), mapX(r.right + 1) - 1, mapY(r.bottom + 1) - 1);
+}
+
+
+// A full-opacity zoom replaces the pixels it covers. Skip the largest
+// solid rectangle under each layer without fragmenting the damage around
+// rounded corners. Use the identical edge rounding as draw_scaled().
+void
+DesktopTransition::ExcludeCovered(BRegion& remaining, const ScaledLayers& scaled) const
+{
+	auto exclude = [&](const BRegion& region, BRect source, BRect destination) {
+		BRect largest;
+		int64 area = 0;
+		for (int32 i = 0; i < region.CountRects(); i++) {
+			BRect r = region.RectAt(i) & source;
+			if (!r.IsValid())
+				continue;
+			int64 size = int64(r.IntegerWidth() + 1) * (r.IntegerHeight() + 1);
+			if (size > area) {
+				largest = r;
+				area = size;
+			}
+		}
+		if (area) {
+			BRect to = scaled_rect(largest, source, destination);
+			if (to.IsValid())
+				remaining.Exclude(to);
+		}
+	};
+	if ((fKind == kMinimize || fKind == kClose) && fAlpha == 255)
+		exclude(fRegion, fSource, fFrame);
+	for (const ScaledLayer& layer : scaled) {
+		if (layer.alpha == 255)
+			exclude(layer.window->CompositeRegion(), layer.source, layer.frame);
+	}
+}
+
+
 static bool
 draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect frame,
 	uint64 key, uint64 revision, const BRegion& region, BRect source, BRect destination,
@@ -452,20 +509,12 @@ draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect fram
 	if (gpu && !gpu->Surface(key, revision, bits, pitch, frame.IntegerHeight() + 1,
 			stride, offset))
 		return false;
-	auto mapX = [&](float x) {
-		return roundf(destination.left + (x - source.left) * (destination.Width() + 1)
-			/ (source.Width() + 1));
-	};
-	auto mapY = [&](float y) {
-		return roundf(destination.top + (y - source.top) * (destination.Height() + 1)
-			/ (source.Height() + 1));
-	};
 	std::vector<int32> columns;
 	for (int32 i = 0; i < region.CountRects(); i++) {
 		BRect r = region.RectAt(i) & source;
 		if (!r.IsValid())
 			continue;
-		BRect to(mapX(r.left), mapY(r.top), mapX(r.right + 1) - 1, mapY(r.bottom + 1) - 1);
+		BRect to = scaled_rect(r, source, destination);
 		if (!to.IsValid() || (band && !band->Intersects(to)))
 			continue;
 		int32 sx = r.left - frame.left;

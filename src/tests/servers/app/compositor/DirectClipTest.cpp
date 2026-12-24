@@ -251,7 +251,9 @@ check_overlay(ClipWindow* window, DisplayBuffer& display)
 		return matches(color, blended);
 	};
 
-	snooze(600000);
+	// Wait past the long-idle threshold. The next write must still
+	// appear without an invalidation or a synchronous capture.
+	snooze(2400000);
 	bool ok = check(0x1476cc, false) && check(0x42c064, false);
 	BWindow* overlay = new BWindow(BRect(68, 74, 200, 150), "Overlay",
 		B_TITLED_WINDOW, B_NOT_CLOSABLE | B_TRANSPARENT_WINDOW);

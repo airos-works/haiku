@@ -149,6 +149,7 @@ struct Texture {
 	area_id key = -1;
 	int32 width = 0, height = 0;
 	uint64 revision = 0, used = 0;
+	BRect crop;
 
 	uint64 Pixels() const { return uint64(width) * height; }
 };
@@ -222,7 +223,7 @@ struct PiCompositor::Context {
 	int corner = -1, tint = -1, boxes = -1;
 	Name masks[65] = {};
 	Texture cache[128];
-	uint64 pixels = 0, serial = 0;
+	uint64 pixels = 0, serial = 0, uploaded = 0;
 	int32 width = 0, height = 0, limit = 0, draws = 0;
 	BRect source;
 	uint32 generation = 0;
@@ -513,6 +514,7 @@ PiCompositor::Begin(int32 width, int32 height, uint32 generation)
 	if (c.retryAt > system_time())
 		return false;
 	c.serial++;
+	c.uploaded = 0;
 	c.draws = 0;
 	c.source = BRect();
 	if (width != c.width || height != c.height) {
@@ -532,27 +534,47 @@ PiCompositor::Begin(int32 width, int32 height, uint32 generation)
 }
 
 
+uint64
+PiCompositor::Uploaded() const
+{
+	return fContext->uploaded;
+}
+
+
+// The pointer addresses the full backing store. Track crops in buffer
+// coordinates so translating the window does not invalidate its texture.
 bool
 PiCompositor::Surface(area_id key, BRect frame, const void* bits, uint32 stride,
-	uint64 revision, uint64 base, BRect changes)
+	uint64 revision, uint64 base, BRect changes, BRect crop)
 {
 	Context& c = *fContext;
-	int32 w = frame.IntegerWidth() + 1, h = frame.IntegerHeight() + 1;
-	uint64 size = uint64(w) * h;
-	if (key < 0 || !bits || w <= 0 || h <= 0 || w > c.limit || h > c.limit
-		|| stride % 4 || uint32(w) > stride / 4 || size > kMaxFramePixels)
+	BRect bounds = frame.OffsetToCopy(0, 0);
+	if (!crop.IsValid())
+		crop = bounds;
+	if (key < 0 || !bits || !frame.IsValid() || !bounds.Contains(crop)
+		|| stride % 4 || uint32(bounds.IntegerWidth() + 1) > stride / 4)
 		return false;
+
 	Texture* slot = NULL;
 	for (Texture& entry : c.cache) {
 		if (entry.key == key) {
-			if (entry.width != w || entry.height != h)
-				c.Drop(entry);
+			// A smaller exposed strip may already be in the old texture.
+			// A resize can leave the same area ID with smaller bounds.
+			if (revision && entry.crop.Contains(crop) && bounds.Contains(entry.crop)
+				&& (revision == entry.revision || (base && base == entry.revision)))
+				crop = entry.crop;
 			slot = &entry;
 			break;
 		}
 		if (!slot || entry.used < slot->used)
 			slot = &entry;
 	}
+	int32 w = crop.IntegerWidth() + 1, h = crop.IntegerHeight() + 1;
+	uint64 size = uint64(w) * h;
+	if (w <= 0 || h <= 0 || w > c.limit || h > c.limit || size > kMaxFramePixels)
+		return false;
+	if (slot->key == key && (slot->width != w || slot->height != h))
+		c.Drop(*slot);
 	if (slot->key != key) {
 		if (slot->name)
 			c.Drop(*slot);
@@ -571,24 +593,32 @@ PiCompositor::Surface(area_id key, BRect frame, const void* bits, uint32 stride,
 		slot->height = h;
 		c.pixels += size;
 	}
-	c.source = frame;
+	c.source = crop.OffsetByCopy(frame.LeftTop());
 	slot->used = c.serial;
 	bool fresh = !slot->name;
 	c.Bind(slot->name);
-	if (!fresh && revision && revision == slot->revision)
+	bool same = !fresh && slot->crop == crop;
+	if (same && revision && revision == slot->revision)
 		return true;
-	c.PixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
-	if (fresh) {
-		c.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, bits);
-	} else {
-		BRect r(0, 0, w - 1, h - 1);
-		if (base && slot->revision == base && changes.IsValid() && r.Contains(changes))
-			r = changes;
-		const uint8* pixels = (const uint8*)bits + int32(r.top) * stride + int32(r.left) * 4;
-		c.TexSubImage2D(GL_TEXTURE_2D, 0, int32(r.left), int32(r.top),
-			r.IntegerWidth() + 1, r.IntegerHeight() + 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+
+	BRect update = crop;
+	if (same && base && slot->revision == base && changes.IsValid() && bounds.Contains(changes))
+		update = crop & changes;
+	if (update.IsValid()) {
+		const uint8* pixels = (const uint8*)bits + size_t(update.top) * stride
+			+ size_t(update.left) * 4;
+		c.PixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
+		if (fresh) {
+			c.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		} else {
+			c.TexSubImage2D(GL_TEXTURE_2D, 0, int32(update.left - crop.left),
+				int32(update.top - crop.top), update.IntegerWidth() + 1,
+				update.IntegerHeight() + 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		}
+		c.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+		c.uploaded += uint64(update.IntegerWidth() + 1) * (update.IntegerHeight() + 1) * 4;
 	}
-	c.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+	slot->crop = crop;
 	slot->revision = revision;
 	return c.Check();
 }
@@ -715,19 +745,39 @@ PiCompositor::Present(const BRegion& damage, uint32 generation, uint32 pitch, vo
 		return false;
 	c.ready = false;
 	int32 rects[256 * 4];
+	int32 count = 0;
+	auto append = [&](clipping_rect r) {
+		if (count == 256)
+			return false;
+		rects[4 * count] = r.left;
+		rects[4 * count + 1] = r.top;
+		rects[4 * count + 2] = r.right;
+		rects[4 * count + 3] = r.bottom;
+		count++;
+		return true;
+	};
 	for (int32 i = 0; i < damage.CountRects(); i++) {
 		clipping_rect r = damage.RectAtInt(i);
 		if (r.left < 0 || r.top < 0 || r.right >= c.width || r.bottom >= c.height)
 			return false;
-		rects[4 * i] = r.left;
-		rects[4 * i + 1] = r.top;
-		rects[4 * i + 2] = r.right;
-		rects[4 * i + 3] = r.bottom;
+		// On V3D the aligned copy can leave an entire rectangle stale
+		// when it reaches the bottom of a 2160-line buffer. Send the
+		// last row through the edge copy in the same submission. If the
+		// list no longer fits, let the caller repaint on the CPU.
+		if (r.bottom == c.height - 1 && r.top < r.bottom) {
+			clipping_rect body = r;
+			body.bottom--;
+			if (!append(body))
+				return false;
+			r.top = r.bottom;
+		}
+		if (!append(r))
+			return false;
 	}
 	PresentRequest request = {};
 	request.version = 1;
 	request.rects = rects;
-	request.count = damage.CountRects();
+	request.count = count;
 	request.framesInFlight = 1;
 	request.completed = [](void* cookie) { release_sem((sem_id)(addr_t)cookie); };
 	request.cookie = (void*)(addr_t)c.done;

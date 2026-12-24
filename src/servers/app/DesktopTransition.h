@@ -40,6 +40,8 @@ public:
 			BPoint				Offset() const { return fOffset; }
 			BRect				Frame() const { return fFrame; }
 			uint64				SourcePixels(const ScaledLayers& scaled) const;
+			void				ExcludeCovered(BRegion& remaining,
+									const ScaledLayers& scaled) const;
 			void				DrawSlideBand(RenderingBuffer* target, BRect band) const;
 			bool				Draw(RenderingBuffer* target, const ScaledLayers& scaled,
 									VulkanCompositor* gpu, uint32& commands,
