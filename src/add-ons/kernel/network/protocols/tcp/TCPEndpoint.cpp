@@ -2980,8 +2980,11 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 		return DROP | RESET;
 	}
 
-	if (segment.flags & TCP_FLAG_RESET) {
-		_HandleReset(ECONNREFUSED);
+	if ((segment.flags & TCP_FLAG_RESET) != 0) {
+		// Only a reset that acknowledges our SYN is an answer to it (RFC 9293
+		// section 3.10.7.3).
+		if ((segment.flags & TCP_FLAG_ACKNOWLEDGE) != 0)
+			_HandleReset(ECONNREFUSED);
 		return DROP;
 	}
 

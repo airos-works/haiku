@@ -681,6 +681,70 @@ test_icmp(void)
 	test_icmp_case(1);
 }
 
+/* A reset only answers a SYN if it acknowledges it (RFC 9293 3.10.7.3). */
+static void
+test_syn_reset(void)
+{
+	const char* name = "synreset";
+	int fd = guest_connect_start(NULL);
+	struct seg s;
+	struct peer p;
+	memset(&p, 0, sizeof(p));
+	bigtime_t end = now_ms() + 3000;
+	while (now_ms() < end) {
+		if (read_seg(&s, 300) && s.proto == IPPROTO_TCP && (s.flags & F_SYN)
+			&& s.dport == PEER_PORT) {
+			p.guest_port = s.sport;
+			p.guest_next = s.seq + 1;
+			break;
+		}
+	}
+	if (p.guest_port == 0) {
+		fail(name, "no SYN seen");
+		close(fd);
+		return;
+	}
+	send_tcp(&p, F_RST, 4711, 0, 0, NULL, 0);
+	usleep(50000);
+	p.seq = 0x10000000;
+	send_tcp(&p, F_SYN | F_ACK, p.seq++, p.guest_next, 1460, NULL, 0);
+	usleep(50000);
+	int error = 0;
+	socklen_t length = sizeof(error);
+	getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length);
+	struct sockaddr_in a;
+	length = sizeof(a);
+	if (error != 0 || getpeername(fd, (struct sockaddr*)&a, &length) != 0
+		|| send(fd, "x", 1, MSG_DONTWAIT) != 1) {
+		fail(name, "a reset without an ACK ended connect(): %s",
+			strerror(error != 0 ? error : errno));
+	} else
+		pass(name, "a reset without an ACK does not end connect()");
+	send_tcp(&p, F_RST | F_ACK, p.seq, p.guest_next, 0, NULL, 0);
+	close(fd);
+
+	/* one that has it does, at once */
+	fd = guest_connect_start(NULL);
+	p.guest_port = 0;
+	end = now_ms() + 3000;
+	while (now_ms() < end && p.guest_port == 0) {
+		if (read_seg(&s, 300) && s.proto == IPPROTO_TCP && (s.flags & F_SYN)
+			&& s.dport == PEER_PORT) {
+			p.guest_port = s.sport;
+			send_tcp(&p, F_RST | F_ACK, 0, s.seq + 1, 0, NULL, 0);
+		}
+	}
+	usleep(50000);
+	error = 0;
+	length = sizeof(error);
+	getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length);
+	if (error != ECONNREFUSED)
+		fail("synrefused", "connect() says: %s", strerror(error));
+	else
+		pass("synrefused", NULL);
+	close(fd);
+}
+
 /* ---- #127: sequence numbers, ports, IP IDs ---- */
 
 static void
@@ -2782,6 +2846,8 @@ main(int argc, char** argv)
 			test_icmp();
 		else if (!strcmp(t, "predictable"))
 			test_predictable();
+		else if (!strcmp(t, "synreset"))
+			test_syn_reset();
 		else if (!strcmp(t, "sack"))
 			test_sack();
 		else if (!strcmp(t, "recovery"))
