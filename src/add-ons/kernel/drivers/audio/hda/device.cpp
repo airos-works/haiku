@@ -35,6 +35,8 @@ shutdown_controller(hda_controller* controller)
 static status_t
 start_controller(hda_controller* controller)
 {
+	get_settings_from_file();
+
 	if (controller->display_path[0] != 0)
 		hda_open_display(controller);
 
@@ -54,7 +56,6 @@ start_controller(hda_controller* controller)
 			return status;
 		}
 	}
-	get_settings_from_file();
 	return B_OK;
 }
 

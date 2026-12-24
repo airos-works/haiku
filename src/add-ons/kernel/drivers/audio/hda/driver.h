@@ -382,6 +382,7 @@ extern device_hooks gDriverHooks;
 extern pci_module_info* gPci;
 extern hda_controller gCards[MAX_CARDS];
 extern uint32 gNumCards;
+extern int32 gDMASnooping;
 
 /* hda_codec.c */
 const char* get_widget_location(uint32 location);

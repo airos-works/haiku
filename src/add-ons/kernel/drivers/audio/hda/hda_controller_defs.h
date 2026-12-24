@@ -157,6 +157,10 @@
 #define INTEL_SCH_HDA_DEVC				0x78
 #define INTEL_SCH_HDA_DEVC_SNOOP		(1 << 11)
 
+/* offset in the PCI Express capability */
+#define PCIE_DEVICE_CONTROL				0x08
+#define PCIE_DEVICE_CONTROL_NO_SNOOP	(1 << 11)
+
 
 typedef uint32 corb_t;
 typedef struct {
