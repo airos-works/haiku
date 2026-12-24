@@ -17,7 +17,7 @@ class BScrollView;
 class BMenuItem;
 class BMenu;
 
-class HeaderView;
+class ProbeHeaderView;
 class DataView;
 class EditorLooper;
 
@@ -59,7 +59,7 @@ private:
 private:
 			DataEditor			fEditor;
 			EditorLooper*		fEditorLooper;
-			HeaderView*			fHeaderView;
+			ProbeHeaderView*			fHeaderView;
 			DataView*			fDataView;
 			BScrollView*		fScrollView;
 			BMenuItem*			fPasteMenuItem;
