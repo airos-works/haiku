@@ -313,9 +313,9 @@ The air/OS base was `1e61734c7a`.
   miss requires a full refresh. Workspace slides and switcher previews
   can sample transformed coordinates and refresh whole sources.
   After an empty poll the worker waits up to 16.67 ms on the damage
-  semaphore, rising to 50 ms after 250 ms without direct changes. New
-  damage interrupts either wait. Actual frames keep retrace pacing. A sheet
-  keeps its full backing store while sliding.
+  semaphore, rising to 50 ms after 250 ms without direct changes and
+  to 100 ms after two seconds. New damage interrupts the wait. Actual
+  frames keep retrace pacing. A sheet keeps its full backing store while sliding.
 * An application that can draw entirely through views can pass
   `B_NO_DIRECT_CONNECTION` to either `BDirectWindow` constructor. The Game
   Kit consumes this option before creating the window. For its lifetime
@@ -461,9 +461,12 @@ additional driver support.
 The GLES path accepts 16,384 to 2,073,600 damaged pixels per frame.
 The bounding box sampled from each window must also fit within 2,073,600
 pixels. For a larger backing store, upload only this box using the
-original row pitch. Refresh it even when the revision and dimensions
-match because a move can change its origin. Updates outside these
-limits, direct client surfaces, blur, scaled transitions, unsupported
+original row pitch. Cache its bounds in buffer coordinates. A move
+can reuse the resident pixels if they contain the new box and the
+revision matches. When the change history is continuous, patch the
+intersection of the changes with the entire resident box. Refresh the
+box when its origin changes beyond the cached bounds or history is lost.
+Updates outside these limits, direct client surfaces, blur, scaled transitions, unsupported
 layouts and synchronous work on another thread use CPU composition.
 Failed imports back off for one second or until a new display generation. A render or presentation timeout
 disables GLES for the session. A late copy triggers another CPU repaint.
@@ -1761,13 +1764,97 @@ Their installed servers still showed 189 and 1,540 stale border pixels
 respectively in the title test. Neither machine ran the replacement
 server. The GTX 1070 checks ran offscreen.
 
+## Resident crops and hardware regression runs, 25 December 2026
+
+Run [compositor-regression.sh](../../tools/airos/compositor-regression.sh)
+from the directory of test executables on an unobscured desktop. The
+tests open windows and switch workspaces. For example, on a Pi 4 use
+`sh compositor-regression.sh pi all 33`. Choose `vulkan` on Intel, AMD or
+NVIDIA, or `capture` in QEMU without a supported display mapping. The
+optional groups are `gpu`, `desktop`, `motion` and `idle`. The optional
+p95 limit in milliseconds applies to every timed workload. Capture runs
+measure no display latency. Exit 1 indicates a failure, 2 invalid
+arguments and 77 unavailable coverage. Hardware runs check the active
+backend before and after testing. An individual frame may still use
+buffered presentation or CPU drawing.
+
+For NVIDIA RM, set `BUILD_COMPOSITOR_TESTS=1` when running the
+[accelerant build](../../src/add-ons/accelerants/nvidia_rm/build-cross.sh).
+Use its four display clients with the other Jam-built tests. They sample
+a duplicate of the published scanout object and check its identity after
+measurement. The GTX 1070 workstation had no attached monitor. Its
+buffered 1920×1080 results measure framebuffer publication only. The
+installed Game Kit predates `B_NO_DIRECT_CONNECTION`. The direct clip
+test failed with that library and passed with a matching build of
+`libgame.so` in the test process's library path.
+
+Each row below gives p95 milliseconds for three sets of 64 events, then
+app_server CPU time as a percentage of one core over a three-second
+interval. The peer is a static 800×600 logical direct window. It can
+hide other direct pixels, particularly with Summit on the Pi.
+
+| Display | Peer | Cell | Scroll | Move | CPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Pi 4, 3840×2160, 200% | No | 21.98 | 28.23 | 21.59 | 36.90% |
+| Pi 4 | Yes | 29.67 | 33.96 | 26.94 | 43.84% |
+| X12 Iris Xe, 1920×1280, 150% | No | 17.04 | 24.73 | 19.00 | 0.60% |
+| X12 | Yes | 20.50 | 18.90 | 17.32 | 1.86% |
+| GTX 1070 NVK | No | 13.94 | 13.73 | 13.80 | 0.11% |
+| GTX 1070 NVK | Yes | 13.81 | 13.88 | 13.97 | 0.29% |
+
+The X12 used direct Vulkan presentation and was on AC power. There
+was no discharge measurement. Its title resize test went from 189
+wrong pixels to zero. Both Vulkan devices matched 10,087,704 reference
+pixels and passed injected device loss, fence timeout and allocation
+failure tests. No live device reset was forced. The Framework Desktop
+remained on the earlier build. The live x86_64 tests preceded the
+final guard against reversing slide progress when the focus changes.
+The final guard ran on the Pi and in QEMU.
+
+With the same Summit launch setting as above, the Pi's 40 translucent
+moves went from 41.42 ms p95 on the previous server to 25.13–25.43 ms
+in four runs with resident crops. The final server measured 25.84 ms.
+One subsequent run of the older move probe missed the first overlay
+before timing began. Two repeats passed at 25.59 and 25.94 ms p95.
+
+The private GLES test checked both pitches, zero upload bytes for a
+move, four for a one-pixel change, changed crop origins and all 262,144
+color ramp pixels. A wide-to-tall resize sometimes left red and black
+bands in a blue window. Copying through the bottom row of a 3840×2160
+private buffer reproduced the stale rectangle on every tall pass.
+Stopping one row earlier worked. Sending the last row separately in the
+same request reduced failures from 63 to zero across 80 private copies
+at ten heights and eight widths. With HDMI restored, 16 runs of the
+expanded resize test passed all 80 sizes at 200%. Both the retained
+pixel and the exposed area changed color. The display palette, title
+shadow, direct clipping, minimize, restore and Show All tests passed.
+
+With Summit visible, some horizontal and vertical slides reached the
+correct endpoint without a sample containing both workspaces. One
+return first showed the incoming window at 735 ms. Scrolling with the
+extra direct window also missed the 33 ms target. Repeating the suite
+after requesting that Summit minimize yielded 34.80 ms for that scroll
+and one horizontal slide with no intermediate sample. The x86_64 QEMU run
+passed both axes. ARM QEMU passed palette, capture, clipping and resize
+but missed intermediate workspace frames.
+
+On the ROCK 5 ITX, the installed arm64 build 3203 exposed no eligible
+Vulkan device. Its 1080p desktop passed the palette, title and capture
+workloads and drew the five resize shapes correctly. The memory check
+failed because the server reported zero additional window buffer bytes.
+The portable `vulkan_compositor_test --mirror-bench` verified padded
+strides, unaligned clips and edits across worker bands without a GPU.
+For 40 comparisons of 3600×2000 pixels the median fell from 5.43 ms
+to 3.45 ms using four threads, while process CPU time rose from 5.43 to
+13.38 ms. Quiet comparisons stay serial.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
 Terminal vulkan_compositor_test vulkan_scanout_test pi_compositor_test
 compositor_palette_test compositor_bitmap_copy_test
 delayed_message_test device_copy_retry_test compositor_direct_clip_test
-compositor_display_change_test
+compositor_display_change_test compositor_backend_test compositor_tab_shadow_test
 compositor_transition_test compositor_resize_test compositor_latency_test`.
 On x86_64 with Mesa also build `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.
