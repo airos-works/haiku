@@ -445,9 +445,14 @@ ImageMemoryNeeded(BFile& file)
 	uint64 pixels = 0;
 	uint32 dimensions[2];
 	if (size >= 24 && memcmp(header, "\x89PNG\r\n\x1a\n", 8) == 0) {
+		// The translator makes it smaller while it reads it, and has neither
+		// the file nor the picture in memory. But it can't make it smaller than
+		// this, with 16 bytes for each pixel if it is interlaced, and 4 in the
+		// bitmap.
 		memcpy(dimensions, header + 16, sizeof(dimensions));
 		pixels = (uint64)B_BENDIAN_TO_HOST_INT32(dimensions[0])
 			* B_BENDIAN_TO_HOST_INT32(dimensions[1]);
+		return min_c(pixels / (128 * 128), (uint64)kMost) * 20;
 	} else if (size >= 30 && memcmp(header, "RIFF", 4) == 0
 		&& memcmp(header + 8, "WEBP", 4) == 0) {
 		uint32 width = 0;

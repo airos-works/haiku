@@ -440,10 +440,115 @@ test_leak(const Data& data, int32 width, int32 height, const char* name)
 }
 
 
+/*!	A bitmap as a PNG file, that may be interlaced. */
+static bool
+encode_png(const BBitmap& picture, bool interlaced, Data& data)
+{
+	BBitmap* bitmap = new BBitmap(picture);
+	BBitmapStream stream(bitmap);
+	BMessage options;
+	options.AddInt32("png /interlace", interlaced ? 1 : 0);
+	BMallocIO output;
+	status_t status = BTranslatorRoster::Default()->Translate(&stream, NULL,
+		&options, &output, B_PNG_FORMAT);
+	const uint8* buffer = (const uint8*)output.Buffer();
+	data.assign(buffer, buffer + output.BufferLength());
+	return check(status == B_OK && data.size() > 28
+			&& data[28] == (interlaced ? 1 : 0),
+		"PNG: can't write it, interlaced %d", interlaced);
+}
+
+
+static void
+test_png()
+{
+	// The passes of an interlaced file add up to the same picture.
+	static const int32 kSizes[][2] = { { 1200, 800 }, { 1, 1 }, { 2, 700 },
+		{ 701, 3 }, { 523, 1021 }, { 5, 5 }, { 40000, 5 }, { 3, 40000 } };
+	static const int32 kHints[] = { 1, 2, 3, 100, 256 };
+	for (size_t i = 0; i < B_COUNT_OF(kSizes); i++) {
+		const int32 width = kSizes[i][0];
+		const int32 height = kSizes[i][1];
+		BBitmap* bitmap = create_picture(width, height, false);
+		Data plain;
+		Data interlaced;
+		if (encode_png(*bitmap, false, plain)
+			&& encode_png(*bitmap, true, interlaced)) {
+			for (size_t j = 0; j < B_COUNT_OF(kHints); j++) {
+				Picture a;
+				Picture b;
+				const int32 hint = kHints[j];
+				check(decode(plain, hint, &a) == B_OK
+						&& decode(interlaced, hint, &b) == B_OK
+						&& a.width == b.width && a.height == b.height
+						&& a.pixels == b.pixels,
+					"PNG, %d x %d, hint %d: another picture if interlaced",
+					(int)width, (int)height, (int)hint);
+				check(max_c(a.width, a.height)
+						>= min_c(hint, max_c(width, height)),
+					"PNG, %d x %d, hint %d: %d x %d", (int)width, (int)height,
+					(int)hint, (int)a.width, (int)a.height);
+			}
+
+			interlaced.resize(interlaced.size() * 2 / 3);
+			plain.resize(plain.size() * 2 / 3);
+			if (plain.size() > 200) {
+				check(decode(plain, 0, NULL) != B_OK
+						&& decode(plain, 1, NULL) != B_OK
+						&& decode(interlaced, 0, NULL) != B_OK
+						&& decode(interlaced, 1, NULL) != B_OK,
+					"PNG, %d x %d: a file that is cut off was read",
+					(int)width, (int)height);
+			}
+		}
+		delete bitmap;
+	}
+
+	// Where a picture is transparent, it has a color that must not be seen. In
+	// every fourth row it is not, and one column of four is half transparent.
+	BBitmap bitmap(BRect(0, 0, 799, 599), B_RGBA32);
+	for (int32 y = 0; y < 600; y++) {
+		uint32* row = (uint32*)((uint8*)bitmap.Bits()
+			+ y * bitmap.BytesPerRow());
+		for (int32 x = 0; x < 800; x++) {
+			row[x] = y % 4 != 0 ? 0x00ff00ff
+				: x % 4 == 0 ? 0x80204060 : 0xff204060;
+		}
+	}
+	for (int32 interlaced = 0; interlaced < 2; interlaced++) {
+		Data data;
+		if (!encode_png(bitmap, interlaced != 0, data))
+			continue;
+		BMemoryIO input(data.data(), data.size());
+		BMessage options;
+		options.AddInt32(B_TRANSLATOR_EXT_SIZE_HINT, 200);
+		BBitmapStream stream;
+		BBitmap* small = NULL;
+		if (!check(BTranslatorRoster::Default()->Translate(&input, NULL,
+					&options, &stream, B_TRANSLATOR_BITMAP) == B_OK
+				&& stream.DetachBitmap(&small) == B_OK,
+				"PNG with alpha: not read"))
+			continue;
+		check(small->Bounds() == BRect(0, 0, 199, 149)
+			&& small->ColorSpace() == B_RGBA32, "PNG with alpha: wrong bitmap");
+		// (128 + 3 * 255) / 16
+		int32 wrong = 0;
+		for (size_t i = 0; i < small->BitsLength() / 4; i++) {
+			if (((uint32*)small->Bits())[i] != 0x38204060)
+				wrong++;
+		}
+		check(wrong == 0, "PNG with alpha: %d wrong pixels, %#x", (int)wrong,
+			(unsigned)*(uint32*)small->Bits());
+		delete small;
+	}
+}
+
+
 int
 main()
 {
 	disable_debugger(1);
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	resume_thread(spawn_thread(watchdog, "watchdog", B_NORMAL_PRIORITY, NULL));
 
 	BApplication app("application/x-vnd.Haiku-translator_size_hint_test");
@@ -470,8 +575,7 @@ main()
 			continue;
 		}
 
-		const bool scales = kFormats[i].type != B_PNG_FORMAT;
-		test_picture(data, 1200, 800, name, scales);
+		test_picture(data, 1200, 800, name, true);
 		if (kFormats[i].type == B_JPEG_FORMAT) {
 			Data narrow;
 			if (encode(701, 523, kFormats[i].gray, B_JPEG_FORMAT, narrow)
@@ -511,6 +615,7 @@ main()
 	}
 
 	test_two_components();
+	test_png();
 
 	printf("%d checks, %d failures\n", (int)sChecks, (int)sFailures);
 	return sFailures == 0 ? 0 : 1;
