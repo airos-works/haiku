@@ -503,6 +503,7 @@ private:
 			volatile bool		fFlushing;
 									// copies go through the threads
 			thread_id			fFlushKnobThread;
+			port_id				fFlushKnobPort;
 			bool				fFlushWanted;
 			bool				fFlushHasBlanks;
 									// a retrace semaphore to wait for:

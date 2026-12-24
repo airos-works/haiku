@@ -11,8 +11,10 @@
 
 #include <Autolock.h>
 #include <BitmapPrivate.h>
+#include <Directory.h>
 #include <Entry.h>
 #include <FindDirectory.h>
+#include <NodeMonitor.h>
 #include <Path.h>
 
 #include <new>
@@ -20,9 +22,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <syslog.h>
 #include <unistd.h>
 
+#include <syscalls.h>
 #include <vesa/vesa_info.h>
 
 #include "drawing_support.h"
@@ -92,6 +96,7 @@ HWInterface::HWInterface()
 	fQuitFlush(false),
 	fFlushing(false),
 	fFlushKnobThread(-1),
+	fFlushKnobPort(-1),
 	fFlushWanted(false),
 	fFlushHasBlanks(true),
 	fShadowCurrent(0),
@@ -986,6 +991,11 @@ HWInterface::_AbandonFlushing()
 	debug_printf("app_server: vertical blank flush: abandoned\n");
 	fFlushing = false;
 	fQuitFlush = true;
+	if (fFlushKnobPort >= 0) {
+		// wakes the thread
+		delete_port(fFlushKnobPort);
+		fFlushKnobPort = -1;
+	}
 	if (fFlushKnobThread >= 0) {
 		status_t result;
 		wait_for_thread(fFlushKnobThread, &result);
@@ -1158,6 +1168,7 @@ HWInterface::_StartFlushing()
 
 	// for comparisons: a file named no_vblank_flush in the user's
 	// app_server settings switches the flush off while it exists
+	fFlushKnobPort = create_port(8, "vertical blank flush switch");
 	fFlushKnobThread = spawn_thread(_FlushKnobEntry,
 		"vertical blank flush switch", B_LOW_PRIORITY, this);
 	if (fFlushKnobThread >= 0)
@@ -1180,11 +1191,22 @@ HWInterface::_FlushKnobThread()
 	BPath settings;
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &settings) != B_OK)
 		return;
+	settings.Append("app_server");
 	BPath deviceCopy(settings);
 	BPath dump(settings);
-	settings.Append("app_server/no_vblank_flush");
-	deviceCopy.Append("app_server/no_device_copy");
-	dump.Append("app_server/vblank_flush_dump");
+
+	// The files are looked for when their directory changes. The port also
+	// tells of copies the device lost, and its end of the thread's.
+	const port_id port = fFlushKnobPort;
+	create_directory(settings.Path(), 0755);
+	struct stat directoryStat;
+	bool watching = stat(settings.Path(), &directoryStat) == 0
+		&& _kern_start_watching(directoryStat.st_dev, directoryStat.st_ino,
+			B_WATCH_DIRECTORY, port, 0) == B_OK;
+
+	settings.Append("no_vblank_flush");
+	deviceCopy.Append("no_device_copy");
+	dump.Append("vblank_flush_dump");
 	while (!fQuitFlush) {
 		// for diagnosis: the flush's state goes to the syslog when the file
 		// is created (it is removed again)
@@ -1216,9 +1238,28 @@ HWInterface::_FlushKnobThread()
 			_TakeUpDeviceCopies();
 			UnlockExclusiveAccess();
 		}
-		snooze(fDeviceCopyFirstDelay < 500000 ? fDeviceCopyFirstDelay / 2
-			: 500000);
+
+		bigtime_t timeout = B_INFINITE_TIMEOUT;
+		if (fDeviceCopyLost) {
+			timeout = fDeviceCopyFirstDelay < 500000
+				? fDeviceCopyFirstDelay / 2 : 500000;
+		} else if (!watching)
+			timeout = 2000000;
+
+		int32 code;
+		ssize_t status;
+		do {
+			status = read_port_etc(port, &code, NULL, 0, B_RELATIVE_TIMEOUT,
+				timeout);
+			timeout = 0;
+				// several notices at once need only one look
+		} while (status >= 0);
+		if (status == B_BAD_PORT_ID)
+			break;
 	}
+
+	if (watching)
+		_kern_stop_notifying(port, 0);
 }
 
 
@@ -1239,6 +1280,9 @@ HWInterface::_DeviceCopyFailed(const char* what)
 	}
 	fDeviceCopyLostAt = system_time();
 	fDeviceCopyLost = true;
+
+	// the thread that takes them up again may be asleep for good
+	write_port_etc(fFlushKnobPort, 'lost', NULL, 0, B_RELATIVE_TIMEOUT, 0);
 }
 
 
@@ -1438,6 +1482,11 @@ HWInterface::_StopFlushing()
 		fFlushLock.Unlock();
 	}
 	fQuitFlush = true;
+	if (fFlushKnobPort >= 0) {
+		// wakes the thread
+		delete_port(fFlushKnobPort);
+		fFlushKnobPort = -1;
+	}
 	if (fFlushKnobThread >= 0) {
 		status_t result;
 		wait_for_thread(fFlushKnobThread, &result);
