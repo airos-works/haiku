@@ -34,6 +34,7 @@ SimpleTest getsubopt_test : getsubopt_test.cpp ;
 SimpleTest locale_test : locale_test.cpp ;
 SimpleTest locale_startup_race_test : locale_startup_race_test.c ;
 SimpleTest malloc_return_test : malloc_return_test.cpp ;
+SimpleTest malloc_pools_test : malloc_pools_test.cpp ;
 SimpleTest getauxval_test : getauxval_test.c ;
 SimpleTest locale_thread_exit_test : locale_thread_exit_test.cpp
 	: [ TargetLibstdc++ ] ;

@@ -11,6 +11,7 @@
 #include <errno_private.h>
 #include <libroot_private.h>
 #include <shared/locks.h>
+#include <system/user_mutex_defs.h>
 #include <system/tls.h>
 
 #include "PagesAllocator.h"
@@ -197,9 +198,12 @@ static struct {
 } __attribute__((aligned(128))) sMallocMutexes[_MALLOC_MUTEXES];
 static pthread_once_t sThreadedMallocInitOnce = PTHREAD_ONCE_INIT;
 
-static int32 sNextMallocThreadID = 1;
+extern int32 __gCPUCount;
 
-static u_int mopts_nmutexes();
+static u_int mopts_nmutexes(void);
+static u_int choose_thread_pool(void);
+static void leave_thread_pool(u_int index);
+static void reset_pool_threads(int index);
 static void _malloc_init(int from_rthreads);
 
 
@@ -207,6 +211,14 @@ static inline void
 _MALLOC_LOCK(int32 index)
 {
 	mutex_lock(&sMallocMutexes[index].lock);
+}
+
+
+static inline bool
+_MALLOC_TRYLOCK(int32 index)
+{
+	return atomic_test_and_set(&sMallocMutexes[index].lock.lock,
+		B_USER_MUTEX_LOCKED, 0) == 0;
 }
 
 
@@ -242,16 +254,29 @@ __init_heap()
 }
 
 
-static int32
-get_thread_malloc_id()
+/*	The slot has the index of the thread's pool, 0 for the main thread (which
+	has pool 1), or -1 as long as the thread hasn't used the heap. */
+
+
+static inline void
+set_thread_pool(u_int index)
 {
-	int32 result = (int32)(intptr_t)tls_get(TLS_MALLOC_SLOT);
-	if (result == -1) {
-		// thread has never called malloc() before; assign it an ID.
-		result = atomic_add(&sNextMallocThreadID, 1);
-		tls_set(TLS_MALLOC_SLOT, (void*)(intptr_t)result);
-	}
-	return result;
+	tls_set(TLS_MALLOC_SLOT, (void*)(intptr_t)index);
+}
+
+
+static inline u_int
+get_thread_pool()
+{
+	int32 index = (int32)(intptr_t)tls_get(TLS_MALLOC_SLOT);
+	if (index > 0)
+		return index;
+	if (index == 0)
+		return 1;
+
+	index = choose_thread_pool();
+	set_thread_pool(index);
+	return index;
 }
 
 
@@ -266,10 +291,11 @@ __heap_thread_init()
 void
 __heap_thread_exit()
 {
-	const int32 id = (int32)(intptr_t)tls_get(TLS_MALLOC_SLOT);
-	if (id != -1 && id == (sNextMallocThreadID - 1)) {
-		// Try to "de-allocate" this thread's ID.
-		atomic_test_and_set(&sNextMallocThreadID, id, id + 1);
+	const int32 index = (int32)(intptr_t)tls_get(TLS_MALLOC_SLOT);
+	if (index > 0) {
+		leave_thread_pool(index);
+		// It may still use the heap, but isn't counted any more.
+		set_thread_pool(0);
 	}
 }
 
@@ -297,6 +323,7 @@ __heap_after_fork_child()
 	u_int nmutexes = mopts_nmutexes();
 	for (i = 0; i < nmutexes; i++)
 		mutex_init(&sMallocMutexes[i].lock, "heap mutex");
+	reset_pool_threads((int32)(intptr_t)tls_get(TLS_MALLOC_SLOT));
 
 	__pages_allocator_after_fork(0);
 }

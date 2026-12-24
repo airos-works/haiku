@@ -80,7 +80,18 @@
  * pages stay resident: with 64, a team that had freed its memory kept tens of
  * MiB of it (#252). */
 #define MALLOC_DEFAULT_CACHE	8
+/* How many pools there are at first, and that a pool must have been found
+ * locked this often, within this time in microseconds, for a thread to get
+ * another one. */
+#define MALLOC_DEFAULT_MUTEXES	8
+#define MALLOC_CONTENTION_COUNT	32
+#define MALLOC_CONTENTION_TIME	10000
+/* The pools that are added keep only this fraction of the free pages the first
+ * ones do, and no large blocks: with 24 of them, on 32 CPUs, a team that had
+ * freed its memory would otherwise keep 120 MiB more of it. */
+#define MALLOC_ADDED_POOL_CACHE	4
 #else
+#define MALLOC_DEFAULT_MUTEXES	8
 #define MALLOC_DEFAULT_CACHE	64
 #endif
 #define MALLOC_CHUNK_LISTS	4
@@ -185,6 +196,9 @@ struct dir_info {
 	int mutex;
 #ifdef __HAIKU__ /* cross-thread free optimization */
 	int last_found_pool;
+	int32 threads;			/* that allocate from this pool */
+	int contentions;		/* how often it was locked already... */
+	bigtime_t contention_start;	/* ...since then */
 #endif
 	int malloc_mt;			/* multi-threaded mode? */
 					/* lists of free chunk info structs */
@@ -299,9 +313,11 @@ static union {
 #define mopts	malloc_readonly.mopts
 
 #ifdef __HAIKU__
-static inline u_int mopts_nmutexes()
+static inline u_int mopts_nmutexes(void)
 {
-	return mopts.malloc_pool[1]->malloc_mt ? mopts.malloc_mutexes : 2;
+	/* The number may grow, and is changed after the new pool is ready. */
+	return mopts.malloc_pool[1]->malloc_mt
+	    ? (u_int)atomic_get((int32 *)&mopts.malloc_mutexes) : 2;
 }
 #else
 char		*malloc_options;	/* compile-time options */
@@ -393,12 +409,27 @@ getpool(void)
 		return mopts.malloc_pool[1];
 	else	/* first one reserved for special pool */
 #ifdef __HAIKU__
-		return mopts.malloc_pool[1 + get_thread_malloc_id() %
+		return mopts.malloc_pool[get_thread_pool()];
 #else
 		return mopts.malloc_pool[1 + TIB_GET()->tib_tid %
-#endif
 		    (mopts.malloc_mutexes - 1)];
+#endif
 }
+
+#ifdef __HAIKU__
+static struct dir_info *lock_contended_pool(struct dir_info *d);
+
+/*
+ * Locks the pool, or another one that the calling thread has from now on.
+ */
+static inline struct dir_info *
+lock_thread_pool(struct dir_info *d)
+{
+	if (_MALLOC_TRYLOCK(d->mutex))
+		return d;
+	return lock_contended_pool(d);
+}
+#endif
 
 static __dead void
 wrterror(struct dir_info *d, char *msg, ...)
@@ -574,9 +605,10 @@ omalloc_init(void)
 	/*
 	 * Default options
 	 */
-	/* On Haiku, MALLOC_OPTIONS="+" doubles the pools for a process with many
-	 * threads, such as WebKit's WebProcess (JIT threads). */
-	mopts.malloc_mutexes = 8;
+	/* On Haiku, there will be more when threads that share one often wait for
+	 * each other (see lock_contended_pool()). MALLOC_OPTIONS="+" doubles the
+	 * number to start with. */
+	mopts.malloc_mutexes = MALLOC_DEFAULT_MUTEXES;
 #ifndef __HAIKU__
 	mopts.def_malloc_junk = 1;
 #endif
@@ -1503,13 +1535,184 @@ malloc_recurse(struct dir_info *d)
 	errno = EDEADLK;
 }
 
+static void
+init_pool(struct dir_info *d, u_int index, u_int maxcache, u_int bigcache)
+{
+	u_int j;
+
+	if (index == 0) {
+		omalloc_poolinit(d, MAP_CONCEAL);
+		d->malloc_junk = 2;
+		d->bigcache_size = 0;
+		for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++)
+			d->smallcache[j].max = 0;
+	} else {
+		size_t sz = 0;
+
+		omalloc_poolinit(d, 0);
+		d->malloc_junk = mopts.def_malloc_junk;
+		d->bigcache_size = bigcache;
+		for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
+			d->smallcache[j].max = maxcache >> (j / 8);
+			sz += d->smallcache[j].max * sizeof(void *);
+		}
+		sz += d->bigcache_size * sizeof(struct bigcache);
+		if (sz > 0) {
+			void *p = MMAP(sz, 0);
+			if (p == MAP_FAILED)
+				wrterror(NULL, "malloc_init mmap2 failed");
+			if (mimmutable(p, sz))
+				wrterror(NULL,
+				    "malloc_init mimmutable2 failed");
+			for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
+				d->smallcache[j].pages = p;
+				p = (char *)p + d->smallcache[j].max *
+				    sizeof(void *);
+			}
+			d->bigcache = p;
+		}
+	}
+	d->mutex = index;
+#ifdef __HAIKU__ /* cross-thread free optimization */
+	d->last_found_pool = -1;
+	/* the main thread always has pool 1 */
+	d->threads = index == 1 ? 1 : 0;
+#endif
+}
+
+#ifdef __HAIKU__
+/*
+ * Gives a new thread the pool that the fewest threads have. Threads are short
+ * for this: no lock, but no two that start together get the same one either.
+ */
+static u_int
+choose_thread_pool(void)
+{
+	for (;;) {
+		u_int i, nmutexes = mopts_nmutexes();
+		u_int best = 1;
+		int32 threads = atomic_get(&mopts.malloc_pool[1]->threads);
+
+		for (i = 2; i < nmutexes; i++) {
+			int32 count = atomic_get(&mopts.malloc_pool[i]->threads);
+			if (count < threads) {
+				best = i;
+				threads = count;
+			}
+		}
+		if (atomic_test_and_set(&mopts.malloc_pool[best]->threads,
+		    threads + 1, threads) == threads)
+			return best;
+	}
+}
+
+static void
+leave_thread_pool(u_int index)
+{
+	atomic_add(&mopts.malloc_pool[index]->threads, -1);
+}
+
+/*
+ * Adds a pool. There are as many as threads can run at a time at most: each
+ * costs memory, for its own free chunks and pages. Lock 0 must be held.
+ */
+static struct dir_info *
+add_pool(void)
+{
+	u_int index = mopts.malloc_mutexes;
+	struct dir_info *d;
+
+	/* pool 0 isn't for threads; with MALLOC_OPTIONS=- there are to be few */
+	if (index >= _MALLOC_MUTEXES || index > (u_int)__gCPUCount ||
+	    index < MALLOC_DEFAULT_MUTEXES)
+		return NULL;
+
+	d = MMAP(PAGEROUND(sizeof(*d)), 0);
+	if (d == MAP_FAILED)
+		return NULL;
+	init_pool(d, index, mopts.def_maxcache / MALLOC_ADDED_POOL_CACHE, 0);
+	d->malloc_mt = 1;
+	mopts.malloc_pool[index] = d;
+	atomic_set((int32 *)&mopts.malloc_mutexes, index + 1);
+	return d;
+}
+
+/*
+ * Called when another thread has the lock of the calling thread's pool. When
+ * that happens all the time, because threads that share the pool allocate a
+ * lot, the thread gets another pool. What it has allocated stays where it is.
+ * A thread that has the pool for itself keeps it: then it's the threads that
+ * free its memory, and they'd follow it.
+ */
+static struct dir_info *
+lock_contended_pool(struct dir_info *d)
+{
+	struct dir_info *other = NULL;
+	bigtime_t now;
+	int32 threads, fewest;
+	u_int i;
+
+	_MALLOC_LOCK(d->mutex);
+	threads = atomic_get(&d->threads);
+	if (!d->malloc_mt || threads < 2)
+		return d;
+
+	now = system_time();
+	if (now - d->contention_start > MALLOC_CONTENTION_TIME) {
+		d->contention_start = now;
+		d->contentions = 0;
+	}
+	if (++d->contentions < MALLOC_CONTENTION_COUNT)
+		return d;
+	d->contentions = 0;
+
+	/* It's locked before the others when forking: don't wait for it. */
+	if (!_MALLOC_TRYLOCK(0))
+		return d;
+	fewest = threads - 1;
+	for (i = 1; i < mopts.malloc_mutexes; i++) {
+		int32 count = atomic_get(&mopts.malloc_pool[i]->threads);
+		if (count < fewest) {
+			other = mopts.malloc_pool[i];
+			fewest = count;
+		}
+	}
+	if (other == NULL)
+		other = add_pool();
+	if (other != NULL) {
+		atomic_add(&other->threads, 1);
+		leave_thread_pool(d->mutex);
+		set_thread_pool(other->mutex);
+	}
+	_MALLOC_UNLOCK(0);
+	if (other == NULL)
+		return d;
+
+	_MALLOC_UNLOCK(d->mutex);
+	_MALLOC_LOCK(other->mutex);
+	return other;
+}
+
+/*
+ * After fork(), only the calling thread is left.
+ */
+static void
+reset_pool_threads(int index)
+{
+	u_int i, nmutexes = mopts_nmutexes();
+
+	for (i = 1; i < nmutexes; i++)
+		mopts.malloc_pool[i]->threads = i == 1 || (int)i == index;
+}
+#endif
+
 #ifdef __HAIKU__
 static
 #endif
 void
 _malloc_init(int from_rthreads)
 {
-	u_int i, j, nmutexes;
+	u_int i, nmutexes;
 	struct dir_info *d;
 
 	_MALLOC_LOCK(1);
@@ -1562,49 +1765,18 @@ _malloc_init(int from_rthreads)
 		d->malloc_mt = from_rthreads;
 		if (d->canary1 == ~d->canary2)
 			continue;
-		if (i == 0) {
-			omalloc_poolinit(d, MAP_CONCEAL);
-			d->malloc_junk = 2;
-			d->bigcache_size = 0;
-			for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++)
-				d->smallcache[j].max = 0;
-		} else {
-			size_t sz = 0;
-
-			omalloc_poolinit(d, 0);
-			d->malloc_junk = mopts.def_malloc_junk;
-			d->bigcache_size = mopts.def_maxcache;
-			for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
-				d->smallcache[j].max =
-				    mopts.def_maxcache >> (j / 8);
-				sz += d->smallcache[j].max * sizeof(void *);
-			}
-			sz += d->bigcache_size * sizeof(struct bigcache);
-			if (sz > 0) {
-				void *p = MMAP(sz, 0);
-				if (p == MAP_FAILED)
-					wrterror(NULL,
-					    "malloc_init mmap2 failed");
-				if (mimmutable(p, sz))
-					wrterror(NULL,
-					    "malloc_init mimmutable2 failed");
-				for (j = 0; j < MAX_SMALLCACHEABLE_SIZE; j++) {
-					d->smallcache[j].pages = p;
-					p = (char *)p + d->smallcache[j].max *
-					    sizeof(void *);
-				}
-				d->bigcache = p;
-			}
-		}
-		d->mutex = i;
-#ifdef __HAIKU__ /* cross-thread free optimization */
-		d->last_found_pool = -1;
-#endif
+		init_pool(d, i, mopts.def_maxcache, mopts.def_maxcache);
 	}
 
 	_MALLOC_UNLOCK(1);
 }
 DEF_STRONG(_malloc_init);
+
+#ifdef __HAIKU__
+#define LOCK_POOL(d)	d = lock_thread_pool(d)
+#else
+#define LOCK_POOL(d)	_MALLOC_LOCK((d)->mutex)
+#endif
 
 #define PROLOGUE(p, fn)			\
 	d = (p); 			\
@@ -1612,7 +1784,7 @@ DEF_STRONG(_malloc_init);
 		/* _malloc_init(0); */	\
 		d = (p);		\
 	}				\
-	_MALLOC_LOCK(d->mutex);		\
+	LOCK_POOL(d);			\
 	d->func = fn;			\
 	if (d->active++) {		\
 		malloc_recurse(d);	\
@@ -1670,22 +1842,25 @@ findpool(void *p, struct dir_info *argpool, struct dir_info **foundpool,
 		u_int i, nmutexes;
 		int first, skip;
 
-		nmutexes = mopts.malloc_pool[1]->malloc_mt ?
-		    mopts.malloc_mutexes : 2;
 #ifdef __HAIKU__ /* cross-thread free optimization */
+		nmutexes = mopts_nmutexes();
 		first = argpool->last_found_pool;
 		skip = -1;
+#else
+		nmutexes = mopts.malloc_pool[1]->malloc_mt ?
+		    mopts.malloc_mutexes : 2;
 #endif
 		for (i = 1; i < nmutexes; i++) {
 #ifdef __HAIKU__ /* cross-thread free optimization */
 			u_int j;
 			if (first >= 0) {
-				j = first & (nmutexes - 1);
+				j = first;
 				skip = j;
 				first = -1;
 				i--;
 			} else {
-				j = (argpool->mutex + i) & (nmutexes - 1);
+				/* not always a power of 2: pools are added */
+				j = (argpool->mutex + i) % nmutexes;
 				if (skip >= 0 && j == skip)
 					continue;
 			}
@@ -1856,7 +2031,7 @@ free(void *ptr)
 	d = getpool();
 	if (d == NULL)
 		wrterror(d, "free() called before allocation");
-	_MALLOC_LOCK(d->mutex);
+	LOCK_POOL(d);
 	d->func = "free";
 	if (d->active++) {
 		malloc_recurse(d);
@@ -1897,7 +2072,7 @@ freezero(void *ptr, size_t sz)
 	d = getpool();
 	if (d == NULL)
 		wrterror(d, "freezero() called before allocation");
-	_MALLOC_LOCK(d->mutex);
+	LOCK_POOL(d);
 	d->func = "freezero";
 	if (d->active++) {
 		malloc_recurse(d);
@@ -2126,7 +2301,7 @@ malloc_usable_size(void *ptr)
 		return 0;
 
 	d = getpool();
-	_MALLOC_LOCK(d->mutex);
+	LOCK_POOL(d);
 	d->active++;
 	d->func = "malloc_usable_size";
 
@@ -2481,7 +2656,7 @@ posix_memalign(void **memptr, size_t alignment, size_t size)
 		_malloc_init(0);
 		d = getpool();
 	}
-	_MALLOC_LOCK(d->mutex);
+	LOCK_POOL(d);
 	d->func = "posix_memalign";
 	if (d->active++) {
 		malloc_recurse(d);
