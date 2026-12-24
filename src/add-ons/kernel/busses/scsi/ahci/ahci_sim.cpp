@@ -173,12 +173,14 @@ ahci_path_inquiry(scsi_sim_cookie cookie, scsi_path_inquiry *info)
 
 	memset(info, 0, sizeof(*info));
 	info->version_num = 1;
-	// supports tagged requests and soft reset
-	info->hba_inquiry = 0; // SCSI_PI_TAG_ABLE | SCSI_PI_SOFT_RST;
+	// Every port has its own queue, and lets a request wait until there is
+	// place in it. The SCSI manager must not hold back requests for one drive
+	// because of another one.
+	info->hba_inquiry = SCSI_PI_TAG_ABLE;
 	// controller is 32, devices are 0 to 31
 	info->initiator_id = 32;
 	// adapter command queue size
-	info->hba_queue_size = 1;
+	info->hba_queue_size = 32 * 32;
 
 	return SCSI_REQ_CMP;
 }
