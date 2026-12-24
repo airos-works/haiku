@@ -245,6 +245,11 @@ private:
 static const uint32 kFaultAroundPages = 16;
 // Read-around grows up to this for faults that follow each other.
 static const uint32 kMaxReadAroundPages = 256;
+// The same for pages read back from swap. Memory is short then, and nothing
+// tells whether the pages around the one that faulted are wanted, too, unless
+// faults follow each other: start with less.
+static const uint32 kSwapReadAroundPages = 8;
+static const uint32 kMaxSwapReadAroundPages = 64;
 // Anonymous areas smaller than this get one page per fault.
 static const size_t kMinAnonymousFaultAroundAreaSize = 1024 * 1024;
 
@@ -4161,6 +4166,8 @@ struct PageFaultContext {
 	off_t					extraOffsets[kFaultAroundPages];
 	uint32					extraCount;
 	vm_page_reservation		extraReservation;
+	bool					swapReadReserved;
+								// tried to get pages for a swap read-around
 
 
 	PageFaultContext(VMAddressSpace* addressSpace, bool isWrite)
@@ -4168,7 +4175,8 @@ struct PageFaultContext {
 		addressSpaceLocker(addressSpace, true),
 		map(addressSpace->TranslationMap()),
 		area(NULL),
-		isWrite(isWrite)
+		isWrite(isWrite),
+		swapReadReserved(false)
 	{
 		extraReservation.count = 0;
 	}
@@ -4201,11 +4209,61 @@ struct PageFaultContext {
 };
 
 
+#if ENABLE_SWAP_SUPPORT
+/*!	Finds the range of swapped out pages to read with the one that faulted:
+	those around it that are next to it in the swap file, too, in an aligned
+	window that grows while faults follow each other.
+	Memory is short when there is something in swap, so the pages for them
+	are cached ones as a rule. Taking those can't be done with caches locked:
+	if it is needed, \c false is returned, with the caches and the address
+	space unlocked, and the fault has to start over with the pages in
+	\a context.extraReservation.
+*/
+static bool
+fault_swap_read_range(PageFaultContext& context, VMAnonymousCache* cache,
+	off_t& start, off_t& end)
+{
+	uint32 windowPages = kSwapReadAroundPages;
+	if (context.cacheOffset == cache->read_around_next
+		&& cache->read_around_pages >= kSwapReadAroundPages) {
+		windowPages = std::min((uint32)cache->read_around_pages * 2,
+			kMaxSwapReadAroundPages);
+	}
+	start = ROUNDDOWN(context.cacheOffset,
+		(off_t)kSwapReadAroundPages * B_PAGE_SIZE);
+	end = start + (off_t)windowPages * B_PAGE_SIZE;
+	const off_t windowEnd = end;
+
+	cache->GetSwapReadRange(context.cacheOffset, start, end);
+
+	uint32 extra = (end - start) / B_PAGE_SIZE - 1;
+	if (extra > context.extraReservation.count) {
+		if (!context.swapReadReserved) {
+			context.swapReadReserved = true;
+			context.UnlockAll();
+			vm_page_unreserve_pages(&context.extraReservation);
+			vm_page_try_reserve_pages(&context.extraReservation, extra,
+				VM_PRIORITY_USER);
+			return false;
+		}
+
+		start = context.cacheOffset;
+		end = start + B_PAGE_SIZE;
+	}
+
+	cache->read_around_pages = windowPages;
+	cache->read_around_next = windowEnd;
+	return true;
+}
+#endif	// ENABLE_SWAP_SUPPORT
+
+
 /*!	Reads the page at \a context.cacheOffset of \a cache from its store,
-	and, for file data, the pages around it that are missing too, in one
-	request (#98). The read-around window is aligned to kFaultAroundPages and
-	grows up to kMaxReadAroundPages while faults follow each other. On return
-	the caches and the address space are unlocked.
+	and the pages around it that are missing too, in one request (#98). For
+	file data, the read-around window is aligned to kFaultAroundPages and
+	grows up to kMaxReadAroundPages while faults follow each other; for swap,
+	see fault_swap_read_range(). On return the caches and the address space
+	are unlocked.
 */
 static status_t
 fault_read_pages(PageFaultContext& context, VMCache* cache)
@@ -4252,6 +4310,18 @@ fault_read_pages(PageFaultContext& context, VMCache* cache)
 		cache->read_around_pages = windowPages;
 		cache->read_around_next = windowEnd;
 	}
+#if ENABLE_SWAP_SUPPORT
+	else if (cache->type == CACHE_TYPE_RAM && !cache->read_around_failed) {
+		VMAnonymousCache* anonymousCache
+			= dynamic_cast<VMAnonymousCache*>(cache);
+		if (anonymousCache != NULL) {
+			if (!fault_swap_read_range(context, anonymousCache, start, end))
+				return B_OK;
+			aroundReservation = context.extraReservation;
+			context.extraReservation.count = 0;
+		}
+	}
+#endif
 
 	const uint32 count = (end - start) / B_PAGE_SIZE;
 	vm_page* stackPages[kFaultAroundPages];
