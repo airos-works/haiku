@@ -587,6 +587,7 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fKeepAliveProbes(0),
 	fReceivedTimestamp(0),
 	fTimestampOffset(0),
+	fLastTimestamp(0),
 	fLastChallengeAcknowledge(0),
 	fCongestionWindow(0),
 	fSlowStartThreshold(0),
@@ -3648,7 +3649,16 @@ TCPEndpoint::_PrepareSendSegment()
 		if ((fFlags & FLAG_OPTION_TIMESTAMP) != 0) {
 			segment.options |= TCP_HAS_TIMESTAMPS;
 			segment.timestamp_reply = fReceivedTimestamp;
-			segment.timestamp_value = tcp_now() + fTimestampOffset;
+
+			// The clocks of the CPUs can differ, by a millisecond and more in
+			// a virtual machine. The timestamps of a connection must not go
+			// back when it is served by another CPU: the peer drops such a
+			// segment as an old duplicate (RFC 7323, 5.3).
+			uint32 now = tcp_now();
+			if (fLastTimestamp - now < 1000)
+				now = fLastTimestamp;
+			fLastTimestamp = now;
+			segment.timestamp_value = now + fTimestampOffset;
 		}
 
 		if ((segment.flags & TCP_FLAG_SYNCHRONIZE) != 0

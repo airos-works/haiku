@@ -284,6 +284,8 @@ private:
 	uint32			fReceivedTimestamp;
 	uint32			fTimestampOffset;
 		// added to our timestamp values, different for every connection
+	uint32			fLastTimestamp;
+		// the latest one sent, without the offset
 	bigtime_t		fLastChallengeAcknowledge;
 
 	tcp_sequence	fReceiveSizingReference;
