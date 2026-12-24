@@ -2569,8 +2569,9 @@ _vm_map_file(team_id team, const char* name, void** _address,
 		// trigger prefetch somewhere else.
 
 		// Limit speculative reads to 1 MiB per mapping. Some file systems
-		// (including packagefs) service this I/O synchronously: large requests
-		// delay application startup by reading code that may never be used.
+		// (packagefs, when it is busy) service this I/O synchronously: large
+		// requests delay application startup by reading code that may never be
+		// used.
 		// Only prefetch if the cache contains fewer pages than this amount.
 		const size_t prefetch = min_c(size, 1LL * 1024 * 1024);
 		if (cache->page_count < (prefetch / B_PAGE_SIZE))

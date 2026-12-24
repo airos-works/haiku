@@ -3,6 +3,9 @@ SubDir HAIKU_TOP src add-ons kernel file_systems packagefs ;
 UsePrivateKernelHeaders ;
 UsePrivateHeaders package shared storage support file_systems ;
 
+SubDirHdrs $(HAIKU_TOP) src system kernel device_manager ;
+	# for IORequest.h
+
 UseBuildFeatureHeaders zlib ;
 Includes [ FGristFiles ZlibCompressionAlgorithm.cpp ]
 	: [ BuildFeatureAttribute zlib : headers ] ;
@@ -63,6 +66,7 @@ HAIKU_PACKAGE_FS_SOURCES =
 	PackagesDirectory.cpp
 	PackageSettings.cpp
 	PackageSymlink.cpp
+	ParallelReader.cpp
 	Resolvable.cpp
 	ResolvableFamily.cpp
 	SizeIndex.cpp

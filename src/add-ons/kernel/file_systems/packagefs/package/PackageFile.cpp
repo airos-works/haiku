@@ -21,6 +21,7 @@
 #include "DebugSupport.h"
 #include "ClassCache.h"
 #include "Package.h"
+#include "ParallelReader.h"
 
 
 using namespace BPackageKit::BHPKG;
@@ -103,6 +104,12 @@ struct PackageFile::DataAccessor {
 			fData->UncompressedSize() - offset);
 
 		if (toRead > 0) {
+			if (!fData->IsEncodedInline()
+				&& ParallelReader::Read(fReader,
+					fData->DataV2().Offset() + offset, toRead, request)) {
+				return EINPROGRESS;
+			}
+
 			IORequestOutput output(request);
 			status_t error = fReader->ReadDataToOutput(offset, toRead, &output);
 			if (error != B_OK)

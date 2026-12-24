@@ -209,6 +209,14 @@ CachedDataReader::_ReadCacheLine(off_t lineOffset, size_t lineSize,
 
 	cacheLocker.Unlock();
 
+	if (missingPages == linePageCount && requestOffset == lineOffset
+		&& requestLength == lineSize) {
+		// The whole cache line is requested and none of it is cached. Whoever
+		// asked for that keeps it (files have a cache of their own), so spare us
+		// the copy, and the memory for it.
+		return fReader->ReadDataToOutput(requestOffset, requestLength, output);
+	}
+
 	if (missingPages > 0) {
 // TODO: If the missing pages range doesn't intersect with the request, just
 // satisfy the request and don't read anything at all.
