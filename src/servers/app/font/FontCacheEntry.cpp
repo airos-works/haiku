@@ -526,27 +526,54 @@ FontCacheEntry::GetKerning(uint32 glyphCode1, uint32 glyphCode2,
 }
 
 
-/*static*/ void
-FontCacheEntry::GenerateSignature(char* signature, size_t signatureSize,
-	const ServerFont& font, bool forceVector)
+// #pragma mark - Signature
+
+
+FontCacheEntry::Signature::Signature(const ServerFont& font, bool forceVector)
+	:
+	manager(font.Manager()),
+	style(font.GetStyle()),
+	familyAndStyle(font.GetFamilyAndStyle()),
+	size(font.Size()),
+	face(font.Face()),
+	renderingType(_RenderTypeFor(font, forceVector)),
+	averageWeight(gSubpixelAverageWeight),
+	hinting(font.Hinting()),
+	deviceScaled(font.IsDeviceScaled())
 {
-	glyph_rendering renderingType = _RenderTypeFor(font, forceVector);
-
-	// TODO: read more of these from the font
-	FT_Encoding charMap = FT_ENCODING_NONE;
-	bool hinting = font.Hinting();
-	uint8 averageWeight = gSubpixelAverageWeight;
-
-	// Manager addresses and family/style IDs can be reused after an app
-	// exits. This retained style stays unique for the cache entry's lifetime.
-	// The whole size: sizes that round alike can still differ in the
-	// pixel size and the advances the engine takes from them.
-	snprintf(signature, signatureSize,
-		"%" B_PRId32 ",%p,%p,%u,%d,%d,%.9g,%d,%d,%d",
-		font.GetFamilyAndStyle(), font.Manager(), font.GetStyle(), charMap,
-		font.Face(), int(renderingType), font.Size(), hinting, averageWeight,
-		font.IsDeviceScaled());
+	// TODO: read more of these from the font (the character map)
 }
+
+
+bool
+FontCacheEntry::Signature::operator==(const Signature& other) const
+{
+	return manager == other.manager && style == other.style
+		&& familyAndStyle == other.familyAndStyle
+		&& memcmp(&size, &other.size, sizeof(size)) == 0
+		&& face == other.face && renderingType == other.renderingType
+		&& averageWeight == other.averageWeight && hinting == other.hinting
+		&& deviceScaled == other.deviceScaled;
+}
+
+
+uint32
+FontCacheEntry::Signature::GetHashCode() const
+{
+	uint32 sizeBits;
+	memcpy(&sizeBits, &size, sizeof(sizeBits));
+
+	uint32 hash = familyAndStyle;
+	hash = hash * 31 + (uint32)((addr_t)style >> 4);
+	hash = hash * 31 + (sizeBits ^ (sizeBits >> 13));
+	hash = hash * 31 + face;
+	hash = hash * 31 + renderingType + (hinting ? 16 : 0)
+		+ (deviceScaled ? 32 : 0);
+	return hash ^ (hash >> 16);
+}
+
+
+// #pragma mark -
 
 
 void

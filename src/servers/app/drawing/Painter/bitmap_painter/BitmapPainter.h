@@ -40,7 +40,8 @@ private:
 			bool				_DrawAreaSampled(const BRect& sourceRect,
 									bool overlay);
 
-			void				_ConvertColorSpace(ObjectDeleter<BBitmap>&
+			IntRect				_NeededPart();
+			bool				_ConvertColorSpace(ObjectDeleter<BBitmap>&
 									convertedBitmapDeleter);
 
 			template<typename sourcePixel>

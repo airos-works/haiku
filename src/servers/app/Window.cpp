@@ -932,9 +932,9 @@ Window::SetTopView(View* topView)
 
 
 View*
-Window::ViewAt(const BPoint& where)
+Window::ViewAt(const BPoint& where, IntRect* _area)
 {
-	return fTopView->ViewAt(where);
+	return fTopView->ViewAt(where, _area);
 }
 
 
@@ -1386,6 +1386,14 @@ Window::MouseMoved(BMessage *message, BPoint where, int32* _viewToken,
 		//		new app cursor shouldn't override view cursor, ...
 		ServerWindow()->App()->SetCurrentCursor(view->Cursor());
 	}
+}
+
+
+//!	See Desktop::ScheduleWindowMove().
+void
+Window::PendingMouseMove()
+{
+	fWindowBehaviour->PendingMouseMove();
 }
 
 
@@ -2192,6 +2200,10 @@ Window::_TriggerContentRedraw(BRegion& dirty, const BRegion& expose)
 				fDrawingEngine->SetCopyToFrontEnabled(true);
 				fTopView->Draw(fDrawingEngine.Get(), &expose, &fContentRegion,
 					true);
+				if (!copyToFrontEnabled) {
+					// in an update: before the client draws there
+					fDrawingEngine->CopyPending();
+				}
 			}
 			fDrawingEngine->SetCopyToFrontEnabled(copyToFrontEnabled);
 			fDrawingEngine->UnlockParallelAccess();

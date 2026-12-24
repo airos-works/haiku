@@ -117,7 +117,8 @@ public:
 								int32& left);
 
 			bool			HasView(View* view);
-			View*			ViewAt(const BPoint& where);
+			View*			ViewAt(const BPoint& where,
+								IntRect* _area = NULL);
 
 public:
 			void			MoveBy(int32 dx, int32 dy,
@@ -134,8 +135,6 @@ public:
 
 			void			CopyBits(IntRect src, IntRect dst,
 								BRegion& windowContentClipping);
-
-			const BRegion&	LocalClipping() const { return fLocalClipping; }
 
 			const rgb_color& ViewColor() const
 								{ return fViewColor; }
@@ -235,6 +234,9 @@ protected:
 	virtual	void			_ScreenToLocalTransform(
 								SimpleTransform& transform) const;
 
+			void			_GetCoveredRegion(const IntRect& bounds,
+								BRegion& covered) const;
+			const BRegion&	_LocalClipping() const;
 			BRegion&		_ScreenClipping(const BRegion* windowContentClipping,
 								bool force = false) const;
 			void			_MoveScreenClipping(int32 x, int32 y,
@@ -294,7 +296,8 @@ protected:
 							fPicture;
 
 			// clipping
-			BRegion			fLocalClipping;
+	mutable	BRegion			fLocalClipping;
+	mutable	bool			fLocalClippingValid;
 
 	mutable	BRegion			fScreenClipping;
 	mutable	bool			fScreenClippingValid;

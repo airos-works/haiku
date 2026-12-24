@@ -145,8 +145,8 @@ Layer::RenderToBitmap(Canvas* canvas)
 		oldOffset = mask->SetCanvasGeometry(IntPoint(0, 0), boundingBox);
 	}
 
-	layerCanvas.CurrentState()->SetDrawingMode(B_OP_ALPHA);
-	layerCanvas.CurrentState()->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_COMPOSITE);
+	const DrawState::SavedModes savedModes
+		= layerCanvas.CurrentState()->EnterLayer(fOpacity != 255);
 
 	layerCanvas.ResyncDrawState();
 		// Apply state to the new drawing engine of the layer canvas
@@ -168,6 +168,8 @@ Layer::RenderToBitmap(Canvas* canvas)
 		mask->SetCanvasGeometry(oldOffset, boundingBox);
 		layerCanvas.ResyncDrawState();
 	}
+
+	layerCanvas.CurrentState()->LeaveLayer(savedModes);
 
 	canvas->SetDrawState(layerCanvas.DetachDrawState());
 		// Update state in canvas (the top-of-stack state could be a different

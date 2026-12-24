@@ -214,7 +214,11 @@ What the flush needed on the way there, each found by the CRC:
   written had shown a moved window without its uncovered strip);
 - the flip comes 4 ms before the blank is due, so a large write that
   picked the old shadow is over when the copy starts (copies had begun
-  with the scan at row 234);
+  with the scan at row 234). Since December 2026 it is 1.5 to 4 ms: what the
+  longest write of the last 10 to 20 s took, or a whole screen at the slowest
+  pace of these, and 1 ms more (`HWInterface::_FlipMargin()`). It is 4 ms
+  until a large write told the pace, and for 300 flips after one that was
+  late;
 - the copy goes down the screen in bands of 64 rows across all rects,
   as the scan does (rects side by side had been copied one after the
   other, the later ones behind the scan).

@@ -24,12 +24,58 @@
 
 #include <ctype.h>
 
+/*!	The glyphs of a string and where they go, from the first pass over it. The
+	second one for the same string, font and place then doesn't have to decode
+	the string and look up its glyphs again.
+*/
+struct GlyphRun {
+	static const int32 kMaxGlyphs = 128;
+
+	struct Glyph {
+		const GlyphCache*	glyph;
+			// valid as long as the font cache entry is referenced
+		double				x;
+		double				y;
+	};
+
+	GlyphRun()
+		:
+		count(0),
+		complete(false)
+	{
+	}
+
+	bool Add(const GlyphCache* glyph, double x, double y)
+	{
+		if (count == kMaxGlyphs)
+			return false;
+		glyphs[count].glyph = glyph;
+		glyphs[count].x = x;
+		glyphs[count].y = y;
+		count++;
+		return true;
+	}
+
+	Glyph					glyphs[kMaxGlyphs];
+	int32					count;
+	double					endX;
+	double					endY;
+	bool					complete;
+};
+
+
 class FontCacheReference {
 public:
-	FontCacheReference()
+	/*!	With a \a run, LayoutGlyphs() fills it in when it is called with this
+		reference first, and takes the glyphs from it from then on. It has to be
+		called with the same arguments then, and the consumer must not care
+		about the character codes and advances.
+	*/
+	FontCacheReference(GlyphRun* run = NULL)
 		:
 		fCacheEntry(NULL),
 		fFallbackReference(NULL),
+		fRun(run),
 		fLocked(false),
 		fWriteLocked(false)
 	{
@@ -159,6 +205,11 @@ public:
 		return fCacheEntry;
 	}
 
+	inline GlyphRun* Run() const
+	{
+		return fRun;
+	}
+
 	inline bool WriteLocked() const
 	{
 		return fWriteLocked;
@@ -182,6 +233,7 @@ private:
 private:
 			FontCacheEntry*		fCacheEntry;
 			FontCacheReference*	fFallbackReference;
+			GlyphRun*			fRun;
 			bool				fLocked;
 			bool				fWriteLocked;
 };
@@ -346,6 +398,19 @@ GlyphLayoutEngine::LayoutGlyphs(GlyphConsumer& consumer,
 
 	consumer.Start();
 
+	GlyphRun* run = pCacheReference->Run();
+	if (run != NULL && run->complete) {
+		for (int32 i = 0; i < run->count; i++) {
+			const GlyphRun::Glyph& glyph = run->glyphs[i];
+			if (!consumer.ConsumeGlyph(i, 0, glyph.glyph, entry, glyph.x,
+					glyph.y, 0, 0)) {
+				break;
+			}
+		}
+		consumer.Finish(run->endX, run->endY);
+		return true;
+	}
+
 	double x = 0.0;
 	double y = 0.0;
 	if (offsets) {
@@ -456,10 +521,14 @@ GlyphLayoutEngine::LayoutGlyphs(GlyphConsumer& consumer,
 					? delta->space : delta->nonspace;
 			}
 
+			if (run != NULL && !run->Add(glyph, x, y))
+				run = NULL;
+
 			if (!consumer.ConsumeGlyph(index++, charCode, glyph, entry, x, y,
 					advanceX, advanceY)) {
 				advanceX = 0.0;
 				advanceY = 0.0;
+				run = NULL;
 				break;
 			}
 
@@ -477,6 +546,7 @@ GlyphLayoutEngine::LayoutGlyphs(GlyphConsumer& consumer,
 			if (stopped) {
 				advanceX = 0.0;
 				advanceY = 0.0;
+				run = NULL;
 				break;
 			}
 		}
@@ -489,6 +559,12 @@ GlyphLayoutEngine::LayoutGlyphs(GlyphConsumer& consumer,
 	x += advanceX;
 	y += advanceY;
 	consumer.Finish(x, y);
+
+	if (run != NULL) {
+		run->endX = x;
+		run->endY = y;
+		run->complete = true;
+	}
 
 	return true;
 }

@@ -33,6 +33,9 @@ public:
 
 	virtual	void				ModifiersChanged(int32 modifiers);
 
+	/*! Called at the time asked for with Desktop::ScheduleWindowMove(). */
+	virtual	void				PendingMouseMove();
+
 			bool				IsDragging() const { return fIsDragging; }
 			bool				IsResizing() const { return fIsResizing; }
 

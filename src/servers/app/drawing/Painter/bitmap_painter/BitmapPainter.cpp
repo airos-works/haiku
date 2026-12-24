@@ -19,6 +19,7 @@
 #include "DrawBitmapNearestNeighbor.h"
 #include "DrawBitmapNoScale.h"
 #include "drawing_support.h"
+#include "IntRect.h"
 #include "ServerBitmap.h"
 #include "SystemPalette.h"
 
@@ -116,7 +117,8 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 	}
 
 	ObjectDeleter<BBitmap> convertedBitmapDeleter;
-	_ConvertColorSpace(convertedBitmapDeleter);
+	if (!_ConvertColorSpace(convertedBitmapDeleter))
+		return;
 
 	if ((fOptions & B_TILE_BITMAP) == 0) {
 		// optimized version if there is no scale
@@ -370,12 +372,42 @@ Painter::BitmapPainter::_HasAlphaMask()
 }
 
 
-void
+/*!	The part of the bitmap that has to be converted to be drawn. Often only a
+	little of it is visible: a program shows a strip of a large bitmap, or an
+	update is for a few lines of it.
+*/
+IntRect
+Painter::BitmapPainter::_NeededPart()
+{
+	const IntRect whole(0, 0, (int32)fBitmap.width() - 1,
+		(int32)fBitmap.height() - 1);
+	if ((fOptions & B_TILE_BITMAP) != 0 || _HasScale()
+		|| _HasAffineTransform() || fOffset.x != floorf(fOffset.x)
+		|| fOffset.y != floorf(fOffset.y)
+		|| BRect(IntRect(fDestinationRect)) != fDestinationRect) {
+		return whole;
+	}
+
+	IntRect part(fDestinationRect & fPainter->ClippingRegion()->Frame());
+	if (!part.IsValid())
+		return part;
+	part.OffsetBy(-(int32)fOffset.x, -(int32)fOffset.y);
+	part = part & whole;
+	// where a byte begins, with up to eight pixels in it
+	part.left &= ~7;
+	return part;
+}
+
+
+/*!	Makes a B_RGBA32 bitmap of what is needed of this one, if it isn't one
+	already. Returns \c false if there is nothing to draw.
+*/
+bool
 Painter::BitmapPainter::_ConvertColorSpace(
 	ObjectDeleter<BBitmap>& convertedBitmapDeleter)
 {
 	if (fColorSpace == B_RGBA32)
-		return;
+		return true;
 
 	if (fColorSpace == B_RGB32
 		&& (fPainter->fDrawingMode == B_OP_COPY
@@ -389,25 +421,33 @@ Painter::BitmapPainter::_ConvertColorSpace(
 		|| fPainter->fDrawingMode == B_OP_ALPHA
 #endif
 		)) {
-		return;
+		return true;
 	}
 
-	BBitmap* conversionBitmap = new(std::nothrow) BBitmap(fBitmapBounds,
-		B_BITMAP_NO_SERVER_LINK, B_RGBA32);
-	if (conversionBitmap == NULL) {
+	const IntRect part = _NeededPart();
+	if (!part.IsValid())
+		return false;
+	const int32 width = part.Width() + 1;
+	const int32 height = part.Height() + 1;
+
+	BBitmap* conversionBitmap = new(std::nothrow) BBitmap(
+		BRect(0, 0, width - 1, height - 1), B_BITMAP_NO_SERVER_LINK, B_RGBA32);
+	if (conversionBitmap == NULL || conversionBitmap->InitCheck() != B_OK) {
 		fprintf(stderr, "BitmapPainter::_ConvertColorSpace() - "
 			"out of memory for creating temporary conversion bitmap\n");
-		return;
+		delete conversionBitmap;
+		return false;
 	}
 	convertedBitmapDeleter.SetTo(conversionBitmap);
 
-	status_t err = conversionBitmap->ImportBits(fBitmap.buf(),
-		fBitmap.height() * fBitmap.stride(),
-		fBitmap.stride(), 0, fColorSpace);
+	uint8* firstRow = fBitmap.row_ptr(part.top);
+	status_t err = conversionBitmap->ImportBits(firstRow,
+		height * fBitmap.stride(), fBitmap.stride(), fColorSpace,
+		BPoint(part.left, 0), B_ORIGIN, BSize(width - 1, height - 1));
 	if (err < B_OK) {
 		fprintf(stderr, "BitmapPainter::_ConvertColorSpace() - "
 			"colorspace conversion failed: %s\n", strerror(err));
-		return;
+		return false;
 	}
 
 	// the original bitmap might have had some of the
@@ -415,9 +455,8 @@ Painter::BitmapPainter::_ConvertColorSpace(
 	// make transparent in our RGBA32 bitmap again.
 	switch (fColorSpace) {
 		case B_RGB32:
-			_TransparentMagicToAlpha((uint32 *)fBitmap.buf(),
-				fBitmap.width(), fBitmap.height(),
-				fBitmap.stride(), B_TRANSPARENT_MAGIC_RGBA32,
+			_TransparentMagicToAlpha((uint32*)firstRow + part.left,
+				width, height, fBitmap.stride(), B_TRANSPARENT_MAGIC_RGBA32,
 				conversionBitmap);
 			break;
 
@@ -427,9 +466,8 @@ Painter::BitmapPainter::_ConvertColorSpace(
 		// when importing the bitmap. Maybe it applies to
 		// B_RGB16 though?
 		case B_RGB15:
-			_TransparentMagicToAlpha((uint16 *)fBitmap.buf(),
-				fBitmap.width(), fBitmap.height(),
-				fBitmap.stride(), B_TRANSPARENT_MAGIC_RGBA15,
+			_TransparentMagicToAlpha((uint16*)firstRow + part.left,
+				width, height, fBitmap.stride(), B_TRANSPARENT_MAGIC_RGBA15,
 				conversionBitmap);
 			break;
 
@@ -437,10 +475,19 @@ Painter::BitmapPainter::_ConvertColorSpace(
 			break;
 	}
 
-	fBitmap.attach((uint8*)conversionBitmap->Bits(),
-		(uint32)fBitmapBounds.IntegerWidth() + 1,
-		(uint32)fBitmapBounds.IntegerHeight() + 1,
+	if (width != (int32)fBitmap.width() || height != (int32)fBitmap.height()) {
+		// (not with a scale: the offset is one in bitmap pixels, too)
+		fDestinationRect = fDestinationRect & BRect(part.left + fOffset.x,
+			part.top + fOffset.y, part.right + fOffset.x,
+			part.bottom + fOffset.y);
+		fOffset.x += part.left;
+		fOffset.y += part.top;
+		fBitmapBounds = conversionBitmap->Bounds();
+	}
+
+	fBitmap.attach((uint8*)conversionBitmap->Bits(), width, height,
 		conversionBitmap->BytesPerRow());
+	return true;
 }
 
 

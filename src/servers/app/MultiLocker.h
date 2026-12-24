@@ -54,6 +54,10 @@ public:
 			bool				WriteLock();
 			bool				TryWriteLock();
 
+			// for a thread that has it locked for reading: does another one
+			// wait to write? Only a hint, the answer may be old already.
+			bool				HasWaitingWriter() const;
+
 			// unlocking after reading or writing
 			bool				ReadUnlock();
 			bool				WriteUnlock();

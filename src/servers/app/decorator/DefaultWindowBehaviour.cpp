@@ -88,6 +88,16 @@ struct DefaultWindowBehaviour::State {
 	{
 	}
 
+	//!	The time has come for a move that was put off
+	virtual void PendingMouseMove()
+	{
+	}
+
+	//!	A mouse button is about to be released: what was put off is due now
+	virtual void FinishMouseMove()
+	{
+	}
+
 protected:
 	DefaultWindowBehaviour&	fBehavior;
 	Window*					fWindow;
@@ -109,7 +119,11 @@ struct DefaultWindowBehaviour::MouseTrackingState : State {
 		fMinimizeCheckOnMouseUp(minimizeCheckOnMouseUp),
 		fLastMousePosition(where),
 		fMouseMoveDistance(0),
-		fLastMoveTime(system_time())
+		fLastMoveTime(system_time()),
+		fPendingPosition(where),
+		fMovePending(false),
+		fLastStepTime(fLastMoveTime),
+		fStepDuration(0)
 	{
 	}
 
@@ -144,15 +158,61 @@ struct DefaultWindowBehaviour::MouseTrackingState : State {
 
 	virtual void MouseMoved(BMessage* message, BPoint where, bool isFake)
 	{
-		// Limit the rate at which "mouse moved" events are handled that move
-		// or resize the window. At the moment this affects also tab sliding,
-		// but 1/75 s is a pretty fine granularity anyway, so don't bother.
-		bigtime_t now = system_time();
-		if (now - fLastMoveTime < 13333) {
-			// TODO: add a "timed event" to query for
-			// the then current mouse position
+		// The mouse reports its position more often than the display shows a
+		// frame. The window follows once per frame, to the last position
+		// known then.
+		fPendingPosition = where;
+		fMovePending = true;
+		PendingMouseMove();
+	}
+
+	virtual void PendingMouseMove()
+	{
+		if (!fMovePending)
 			return;
-		}
+
+		const bigtime_t now = system_time();
+		const bigtime_t due = fDesktop->NextWindowMoveTime(fWindow, now,
+			fLastStepTime, fStepDuration, MinStepInterval());
+		if (due > now)
+			fDesktop->ScheduleWindowMove(due);
+		else
+			_Step(now);
+	}
+
+	virtual void FinishMouseMove()
+	{
+		// a click stays one, whatever the mouse did in its last few ms
+		if (fMovePending && !fWindowActionOnMouseUp && !fMinimizeCheckOnMouseUp)
+			_Step(system_time());
+	}
+
+	/*!	The least time between two steps. Each size of a window has its
+		contents laid out and drawn anew, and this is what the programs were
+		asked for so far.
+	*/
+	virtual bigtime_t MinStepInterval() const
+	{
+		return 13333;
+	}
+
+	virtual void MouseMovedAction(BPoint& delta, bigtime_t now)
+	{
+	}
+
+	virtual void MouseUpWindowAction()
+	{
+		// default is window activation
+		fDesktop->ActivateWindow(fWindow);
+	}
+
+private:
+	void _Step(bigtime_t now)
+	{
+		const BPoint where = fPendingPosition;
+		fMovePending = false;
+		fLastStepTime = now;
+
 		if (fWindowActionOnMouseUp || fMinimizeCheckOnMouseUp) {
 			if (now - fLastMoveTime >= kWindowActivationTimeout) {
 				// This click is too long already for window activation/
@@ -189,16 +249,8 @@ struct DefaultWindowBehaviour::MouseTrackingState : State {
 
 		// set the new mouse position
 		fLastMousePosition += delta;
-	}
 
-	virtual void MouseMovedAction(BPoint& delta, bigtime_t now)
-	{
-	}
-
-	virtual void MouseUpWindowAction()
-	{
-		// default is window activation
-		fDesktop->ActivateWindow(fWindow);
+		fStepDuration = system_time() - now;
 	}
 
 protected:
@@ -209,6 +261,12 @@ protected:
 	BPoint				fLastMousePosition;
 	float				fMouseMoveDistance;
 	bigtime_t			fLastMoveTime;
+
+private:
+	BPoint				fPendingPosition;
+	bool				fMovePending;
+	bigtime_t			fLastStepTime;
+	bigtime_t			fStepDuration;
 };
 
 
@@ -315,6 +373,12 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 			}
 		} else
 			delta = BPoint(0, 0);
+	}
+
+	virtual bigtime_t MinStepInterval() const
+	{
+		// only moved: with every frame of the display
+		return 0;
 	}
 
 	virtual void ModifiersChanged(BPoint where, int32 modifiers)
@@ -1045,8 +1109,22 @@ DefaultWindowBehaviour::MouseDown(BMessage* message, BPoint where,
 void
 DefaultWindowBehaviour::MouseUp(BMessage* message, BPoint where)
 {
+	if (!fState.IsSet())
+		return;
+
+	// The window ends up where the button was released. (Without a message the
+	// window goes away.)
+	if (message->what == B_MOUSE_UP)
+		fState->FinishMouseMove();
+	fState->MouseUp(message, where);
+}
+
+
+void
+DefaultWindowBehaviour::PendingMouseMove()
+{
 	if (fState.IsSet())
-		fState->MouseUp(message, where);
+		fState->PendingMouseMove();
 }
 
 

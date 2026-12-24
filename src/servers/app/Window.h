@@ -229,7 +229,8 @@ public:
 
 			void				SetTopView(View* topView);
 			View*				TopView() const { return fTopView.Get(); }
-			View*				ViewAt(const BPoint& where);
+			View*				ViewAt(const BPoint& where,
+									IntRect* _area = NULL);
 
 	virtual	bool				IsOffscreenWindow() const { return false; }
 
@@ -266,6 +267,9 @@ public:
 									{ return fUpdateRequested; }
 
 			bool				CanDraw() const { return fCaptureSession || IsVisible(); }
+			DrawingEngine*		ScreenDrawingEngine() const
+									// also while the window is captured
+									{ return fDrawingEngine.Get(); }
 			DrawingEngine*		GetDrawingEngine() const
 									{ return fCaptureSession
 										? fCaptureEngine.Get()
@@ -305,6 +309,7 @@ public:
 									int32* _viewToken, bool isLatestMouseMoved,
 									bool isFake);
 
+			void				PendingMouseMove();
 			void				ModifiersChanged(int32 modifiers);
 
 			// some hooks to inform the client window

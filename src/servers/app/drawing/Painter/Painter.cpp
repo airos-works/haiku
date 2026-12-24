@@ -2515,6 +2515,12 @@ Painter::_RasterizePath(VertexSource& path) const
 		fSubpixRasterizer.add_path(path);
 		agg::render_scanlines(fSubpixRasterizer,
 			fSubpixPackedScanline, fSubpixRenderer);
+
+		// the filter spreads the colors at the ends to the next pixels
+		BRect touched = _BoundingBox(path);
+		if (touched.IsValid())
+			touched.InsetBy(-1, 0);
+		return _Clipped(touched);
 	} else {
 		fRasterizer.reset();
 		fRasterizer.add_path(path);

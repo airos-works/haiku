@@ -99,6 +99,17 @@ public:
 			void				SetPenSize(float size);
 	inline	float				PenSize() const
 									{ return fPenSize; }
+	inline	float				MiterPenSize() const
+									// what the tips of a stroke reach
+									{ return fLineJoinMode == B_MITER_JOIN
+										&& fMiterLimit > 1
+										? fPenSize * fMiterLimit : fPenSize; }
+	inline	float				CapPenSize() const
+									// the same for the ends of a line: the
+									// corners of a square cap are further out
+									{ return fLineCapMode == B_SQUARE_CAP
+										? fPenSize * (float)M_SQRT2
+										: fPenSize; }
 			void				SetStrokeMode(cap_mode lineCap,
 									join_mode joinMode, float miterLimit);
 			void				SetFillRule(int32 fillRule);
@@ -276,11 +287,17 @@ public:
 
 			BRect				InvertRect(const BRect& r) const;
 
-	inline	BRect				TransformAndClipRect(BRect rect) const;
+	inline	BRect				TransformAndClipRect(BRect rect,
+									bool softEdges = false) const;
 			BRect				DeviceBitmapRect(BRect bitmapRect,
 									BRect viewRect) const;
 			void				FillDeviceRect(const BRect& deviceRect,
 									const rgb_color& color) const;
+			bool				HasSoftFills() const
+									{ return fSubpixelPrecise
+										&& fDeviceScale != 1; }
+									// a filled rectangle can end within
+									// a buffer pixel (_MakeRectPath())
 			bool				HasIdentityViewTransform() const
 									{ return fIdentityViewTransform; }
 	inline	BRect				ClipRect(BRect rect) const;
@@ -433,18 +450,33 @@ private:
 };
 
 
+/*!	The buffer pixels that drawing \a rect touches. With \a softEdges it is the
+	frame of a shape or a line drawn with antialiasing: that can color the
+	pixels right next to the frame as well, as does everything that is drawn
+	with a transformation.
+*/
 inline BRect
-Painter::TransformAndClipRect(BRect rect) const
+Painter::TransformAndClipRect(BRect rect, bool softEdges) const
 {
 	rect.left = floorf(rect.left);
 	rect.top = floorf(rect.top);
 	rect.right = ceilf(rect.right);
 	rect.bottom = ceilf(rect.bottom);
 
-	if (!fIdentityViewTransform)
+	if (!rect.IsValid())
+		return _Clipped(rect);
+
+	if (!fIdentityViewTransform) {
+		// up to the far edges of the last pixels, which may be large ones
+		rect.right++;
+		rect.bottom++;
 		rect = fTransform.TransformBounds(rect);
-	else if (fDeviceScale != 1)
+		rect.right--;
+		rect.bottom--;
+	} else if (fDeviceScale != 1)
 		rect = _DeviceRect(rect);
+	if (softEdges || !fIdentityViewTransform)
+		rect.InsetBy(-1, -1);
 
 	return _Clipped(rect);
 }

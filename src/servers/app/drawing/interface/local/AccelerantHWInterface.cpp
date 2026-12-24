@@ -2097,14 +2097,14 @@ AccelerantHWInterface::_CopyShadowByDevice(RenderingBuffer* shadow,
 }
 
 
-/*!	What was drawn in \a area of the back buffer, copied into a shadow in
-	the device's memory by the device. In bands of about 2 MB, each one
-	copy the accelerant waits for: the flush's copies to the screen at a
-	blank go between them rather than after the whole area.
+/*!	What was drawn in \a region of the back buffer, copied into a shadow in
+	the device's memory by the device. Each copy, which the accelerant waits
+	for, is of about 2 MB at most: the flush's copies to the screen at a blank
+	go between them rather than after the whole region.
 */
 bool
 AccelerantHWInterface::_CopyBackToShadowByDevice(RenderingBuffer* shadow,
-	const IntRect& area)
+	const BRegion& region)
 {
 	if (fAccCopyFrameBufferSource == NULL || _DeviceCopiesLost())
 		return false;
@@ -2120,22 +2120,49 @@ AccelerantHWInterface::_CopyBackToShadowByDevice(RenderingBuffer* shadow,
 	}
 
 	const int32 kBandPixels = 512 * 1024;
-	int32 width = area.right - area.left + 1;
-	int32 bandRows = max_c(16, kBandPixels / max_c(width, 1));
-	for (int32 top = area.top; top <= area.bottom; top += bandRows) {
-		fill_rect_params rect;
-		rect.left = area.left;
-		rect.top = top;
-		rect.right = area.right;
-		rect.bottom = min_c(top + bandRows - 1, area.bottom);
-		if (fAccCopyFrameBufferSource(from->ID(), to->ID(), &rect, 1)
-				!= B_OK) {
-			_DeviceCopyFailed("copy the back buffer");
-			return false;
+	const int32 count = region.CountRects();
+	fill_rect_params rects[64];
+	uint32 chunk = 0;
+	int32 pixels = 0;
+	for (int32 i = 0; i < count; i++) {
+		const clipping_rect area = region.RectAtInt(i);
+		const int32 width = area.right - area.left + 1;
+		const int32 bandRows = max_c(16, kBandPixels / width);
+		for (int32 top = area.top; top <= area.bottom; top += bandRows) {
+			const int32 bottom = min_c(top + bandRows - 1, area.bottom);
+			const int32 size = width * (bottom - top + 1);
+			if (chunk == B_COUNT_OF(rects)
+				|| (chunk > 0 && pixels + size > kBandPixels)) {
+				if (!_CopyRectsToShadow(from, to, rects, chunk))
+					return false;
+				chunk = 0;
+				pixels = 0;
+			}
+			rects[chunk].left = area.left;
+			rects[chunk].top = top;
+			rects[chunk].right = area.right;
+			rects[chunk].bottom = bottom;
+			chunk++;
+			pixels += size;
 		}
 	}
+	if (chunk > 0 && !_CopyRectsToShadow(from, to, rects, chunk))
+		return false;
+
 	_DeviceCopyWorked();
 	return true;
+}
+
+
+bool
+AccelerantHWInterface::_CopyRectsToShadow(DeviceSourceBuffer* from,
+	DeviceSourceBuffer* to, const fill_rect_params* rects, uint32 count)
+{
+	if (fAccCopyFrameBufferSource(from->ID(), to->ID(), rects, count) == B_OK)
+		return true;
+
+	_DeviceCopyFailed("copy the back buffer");
+	return false;
 }
 
 

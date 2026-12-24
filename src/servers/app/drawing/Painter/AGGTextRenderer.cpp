@@ -193,6 +193,7 @@ public:
 				_DrawHorizontalLine(y - (fontHeight.ascent + fontHeight.descent) / 4);
 			}
 		}
+		_IncludeHorizontalLines(y);
 
 		if (fNextCharPos) {
 			fNextCharPos->x = x;
@@ -344,10 +345,50 @@ public:
 
 	IntRect Bounds() const
 	{
-		return fBounds;
+		IntRect bounds = fBounds;
+		const double contour = fRenderer.fContour.width();
+		if (bounds.IsValid() && contour > 0) {
+			// False bold draws outlines larger than the glyphs, by half of the
+			// contour's width, and up to its miter limit (4) at sharp corners.
+			const int32 reach = (int32)ceil(contour / 2 * 4);
+			bounds.InsetBy(-reach, -reach);
+		}
+		return bounds;
 	}
 
 private:
+	/*!	What Finish() draws may lie below or above all of the glyphs. This comes
+		after it, as the lines are as long as the glyphs are wide.
+	*/
+	void _IncludeHorizontalLines(double y)
+	{
+		const uint16 face = fRenderer.fFont.Face();
+		if ((face & (B_UNDERSCORE_FACE | B_STRIKEOUT_FACE)) == 0
+			|| !fBounds.IsValid()) {
+			return;
+		}
+
+		// the filter for subpixels spreads the ends to the next pixels
+		fBounds.left--;
+		fBounds.right++;
+
+		const double halfWidth = fRenderer.fFont.Size() / 24;
+		if ((face & B_UNDERSCORE_FACE) != 0) {
+			fBounds.top = min_c(fBounds.top,
+				(int32)floor(y + 2.5 - halfWidth));
+			fBounds.bottom = max_c(fBounds.bottom,
+				(int32)ceil(y + 2.5 + halfWidth));
+		}
+		if ((face & B_STRIKEOUT_FACE) != 0) {
+			font_height height;
+			fRenderer.fFont.GetHeight(height);
+			const double line = y - (height.ascent + height.descent) / 4 + 0.5;
+			fBounds.top = min_c(fBounds.top, (int32)floor(line - halfWidth));
+			fBounds.bottom = max_c(fBounds.bottom,
+				(int32)ceil(line + halfWidth));
+		}
+	}
+
 	void _DrawHorizontalLine(float y)
 	{
 		agg::path_storage path;

@@ -254,8 +254,11 @@ Canvas::BlendLayer(Layer* layerPtr)
 
 	if (layer->Opacity() < 255) {
 		BReference<AlphaMask> mask(new(std::nothrow) UniformAlphaMask(layer->Opacity()), true);
-		if (mask == NULL)
+		if (mask == NULL) {
+			PopState();
+			ResyncDrawState();
 			return;
+		}
 
 		SetAlphaMask(mask);
 	}

@@ -105,6 +105,37 @@ namespace agg
 		}
 
 		//--------------------------------------------------------------------
+		// The same for what is drawn into the one row y (already translated to
+		// the base renderer): only the rectangles there. The region has them
+		// sorted from top to bottom, those of a row all with the same height.
+		bool first_clip_box_at(int y)
+		{
+			if (!m_region)
+				return false;
+
+			y += m_offset_y;
+			int first = 0;
+			int end = m_region->CountRects();
+			while (first < end)
+			{
+				const int middle = (first + end) / 2;
+				if (m_region->RectAtInt(middle).bottom < y)
+					first = middle + 1;
+				else
+					end = middle;
+			}
+			m_curr_cb = first;
+			return set_clip_box_at(y);
+		}
+
+		//--------------------------------------------------------------------
+		bool next_clip_box_at(int y)
+		{
+			m_curr_cb++;
+			return set_clip_box_at(y + m_offset_y);
+		}
+
+		//--------------------------------------------------------------------
 		void reset_clipping(bool visibility)
 		{
 			m_ren.reset_clipping(visibility);
@@ -208,7 +239,8 @@ namespace agg
 		{
 			translate_to_base_ren(x, y);
 
-			first_clip_box();
+			if (!first_clip_box_at(y))
+				return;
 			do
 			{
 				if(m_ren.inbox(x, y))
@@ -217,7 +249,7 @@ namespace agg
 					break;
 				}
 			}
-			while(next_clip_box());
+			while(next_clip_box_at(y));
 		}
 
 		//--------------------------------------------------------------------
@@ -225,7 +257,8 @@ namespace agg
 		{
 			translate_to_base_ren(x, y);
 
-			first_clip_box();
+			if (!first_clip_box_at(y))
+				return;
 			do
 			{
 				if(m_ren.inbox(x, y))
@@ -234,7 +267,7 @@ namespace agg
 					break;
 				}
 			}
-			while(next_clip_box());
+			while(next_clip_box_at(y));
 		}
 
 		//--------------------------------------------------------------------
@@ -260,12 +293,13 @@ namespace agg
 			translate_to_base_ren(x1, y);
 			translate_to_base_ren_x(x2);
 
-			first_clip_box();
+			if (!first_clip_box_at(y))
+				return;
 			do
 			{
 				m_ren.copy_hline(x1, y, x2, c);
 			}
-			while(next_clip_box());
+			while(next_clip_box_at(y));
 		}
 
 		//--------------------------------------------------------------------
@@ -289,12 +323,13 @@ namespace agg
 			translate_to_base_ren(x1, y);
 			translate_to_base_ren_x(x2);
 
-			first_clip_box();
+			if (!first_clip_box_at(y))
+				return;
 			do
 			{
 				m_ren.blend_hline(x1, y, x2, c, cover);
 			}
-			while(next_clip_box());
+			while(next_clip_box_at(y));
 		}
 
 		//--------------------------------------------------------------------
@@ -348,12 +383,13 @@ namespace agg
 		{
 			translate_to_base_ren(x, y);
 
-			first_clip_box();
+			if (!first_clip_box_at(y))
+				return;
 			do
 			{
 				m_ren.blend_solid_hspan(x, y, len, c, covers);
 			}
-			while(next_clip_box());
+			while(next_clip_box_at(y));
 		}
 
 		//--------------------------------------------------------------------
@@ -362,12 +398,13 @@ namespace agg
 		{
 			translate_to_base_ren(x, y);
 
-			first_clip_box();
+			if (!first_clip_box_at(y))
+				return;
 			do
 			{
 				m_ren.blend_solid_hspan_subpix(x, y, len, c, covers);
 			}
-			while(next_clip_box());
+			while(next_clip_box_at(y));
 		}
 
 		//--------------------------------------------------------------------
@@ -392,12 +429,13 @@ namespace agg
 		{
 			translate_to_base_ren(x, y);
 
-			first_clip_box();
+			if (!first_clip_box_at(y))
+				return;
 			do
 			{
 				m_ren.blend_color_hspan(x, y, len, colors, covers, cover);
 			}
-			while(next_clip_box());
+			while(next_clip_box_at(y));
 		}
 
 		//--------------------------------------------------------------------
@@ -452,6 +490,21 @@ namespace agg
 		}
 
 	private:
+		// y is in the region's coordinates here
+		bool set_clip_box_at(int y)
+		{
+			if ((int)m_curr_cb >= m_region->CountRects())
+				return false;
+
+			clipping_rect cb = m_region->RectAtInt(m_curr_cb);
+			if (cb.top > y)
+				return false;
+
+			translate_to_base_ren(cb);
+			m_ren.clip_box_naked(cb.left, cb.top, cb.right, cb.bottom);
+			return true;
+		}
+
 		renderer_region(const renderer_region<PixelFormat>&);
 		const renderer_region<PixelFormat>&
 			operator = (const renderer_region<PixelFormat>&);

@@ -233,6 +233,7 @@ public:
 	// Drawing there makes them current again; reading the drawing buffer as
 	// the screen's contents takes them from the frame buffer first.
 			void				MarkStale(const BRegion& region);
+			void				MarkCurrent(const BRegion& region);
 			void				RefreshStale(const BRegion& region);
 			void				ForgetStale();
 
@@ -266,6 +267,8 @@ public:
 			void				WaitForPendingFlush(bigtime_t timeout);
 									// until what was queued so far is on
 									// the screen (not locked)
+			bool				NextFlip(BRect screenFrame, bigtime_t now,
+									bigtime_t& _flipAt, bigtime_t& _period);
 			status_t			GetScanTiming(BRect screenFrame,
 									display_scan_timing& timing);
 									// for the output that shows most of
@@ -304,7 +307,7 @@ protected:
 	// taken up again (_TakeUpDeviceCopies()).
 	virtual	bool				_CopyBackToShadowByDevice(
 									RenderingBuffer* shadow,
-									const IntRect& area)
+									const BRegion& region)
 									{ return false; }
 
 	// When the device's copies fail (its driver lost the engine, say), the
@@ -323,12 +326,18 @@ protected:
 private:
 			struct FlushWorker;
 			struct FlushTarget;
-			status_t			_CopyAreaToFront(const IntRect& area);
-			bool				_QueueForFlush(const IntRect& area,
+			FlushTarget*		_FlushTargetFor(const IntRect& area) const;
+			status_t			_CopyRegionToFront(const BRegion& region);
+			status_t			_CopyAreaToFront(const BRegion& region);
+			bool				_QueueForFlush(const BRegion& region,
 									int32 shadowSlot, int32 shadow);
 	static	status_t			_FlushThreadEntry(void* data);
 			void				_FlushThread(FlushTarget& target);
 			int32				_FlipShadow();
+			void				_NoteShadowWrite(const BRegion& region,
+									bigtime_t duration);
+			bigtime_t			_FlipMargin();
+			void				_FlipSafely();
 			void				_FlushPending(FlushTarget& target,
 									bigtime_t blank, int32 which);
 			float				_FlushScanRow(FlushTarget& target,
@@ -520,11 +529,24 @@ private:
 			int32				fShadowReaders;
 									// targets copying from the other
 			struct ShadowWrite {
-				IntRect			rect;
 				int32			shadow;
 				bool			used;
+				bigtime_t		began;
 			};
 			ShadowWrite			fShadowWrites[32];
+
+			// how long these take, to know when to flip the shadows
+			// (_FlipMargin()), of this and of the previous few seconds
+			struct WriteTimes {
+				bigtime_t		since = 0;
+				bigtime_t		longest = 0;
+				bigtime_t		perMegapixel = 0;
+									// of the slowest large one, 0: none
+			};
+			WriteTimes			fWriteTimes[2];
+			int64				fFlipMargin;
+			int32				fSafeFlips;
+									// so many with the longest margin
 			volatile bool		fDeviceCopyOff;
 									// the no_device_copy file: the CPU
 									// copies from the device's shadows

@@ -12,6 +12,8 @@
 #include <SupportDefs.h>
 #include <string.h>
 
+#include "BlendRows.h"
+
 class BRect;
 
 
@@ -20,6 +22,16 @@ class BRect;
 static inline void
 gfxset32(uint8* dst, uint32 color, int32 numBytes)
 {
+#ifdef __x86_64__
+	if (numBytes >= 1024) {
+		// Takes a while to start, and then writes whole cache lines, without
+		// reading them first
+		size_t count = numBytes / 4;
+		asm volatile("rep stosl" : "+D" (dst), "+c" (count) : "a" (color)
+			: "memory");
+		return;
+	}
+#endif
 	uint64 s64 = ((uint64)color << 32) | color;
 	if (numBytes >= 8 && ((addr_t)dst % 8 != 0)) {
 		*(uint32*)dst = color;
@@ -45,30 +57,10 @@ union pixel32 {
 static inline void
 blend_line32(uint8* buffer, int32 pixels, uint8 r, uint8 g, uint8 b, uint8 a)
 {
-	pixel32 p;
-
-	r = (r * a) >> 8;
-	g = (g * a) >> 8;
-	b = (b * a) >> 8;
-	a = 255 - a;
-
-	uint8 tempBuffer[pixels * 4];
-
-	uint8* t = tempBuffer;
-	uint8* s = buffer;
-
-	for (int32 i = 0; i < pixels; i++) {
-		p.data32 = *(uint32*)s;
-
-		t[0] = ((p.data8[0] * a) >> 8) + b;
-		t[1] = ((p.data8[1] * a) >> 8) + g;
-		t[2] = ((p.data8[2] * a) >> 8) + r;
-
-		t += 4;
-		s += 4;
-	}
-
-	memcpy(buffer, tempBuffer, pixels * 4);
+	// opaque afterwards, as with BLEND()
+	const uint8 color[4] = { (uint8)((b * a) >> 8), (uint8)((g * a) >> 8),
+		(uint8)((r * a) >> 8), 0 };
+	BlendRows::BlendColor(buffer, color, 255 - a, pixels);
 }
 
 void align_rect_to_pixels(BRect* rect);

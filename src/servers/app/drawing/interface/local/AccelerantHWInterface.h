@@ -21,6 +21,7 @@
 
 
 class AccelerantBuffer;
+class DeviceSourceBuffer;
 class RenderingBuffer;
 
 
@@ -122,7 +123,11 @@ protected:
 									const BRegion& region);
 	virtual	bool				_CopyBackToShadowByDevice(
 									RenderingBuffer* shadow,
-									const IntRect& area);
+									const BRegion& region);
+			bool				_CopyRectsToShadow(DeviceSourceBuffer* from,
+									DeviceSourceBuffer* to,
+									const fill_rect_params* rects,
+									uint32 count);
 
 private:
 			int					_OpenGraphicsDevice(int deviceNumber);

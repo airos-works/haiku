@@ -53,6 +53,7 @@ DrawState::DrawState()
 	fAlphaSrcMode(B_PIXEL_ALPHA),
 	fAlphaFncMode(B_ALPHA_OVERLAY),
 	fDrawingModeLocked(false),
+	fRequestedModes{B_OP_COPY, B_PIXEL_ALPHA, B_ALPHA_OVERLAY},
 
 	fPenLocation(0.0f, 0.0f),
 	fPenSize(1.0f),
@@ -91,6 +92,7 @@ DrawState::DrawState(const DrawState& other)
 	fAlphaSrcMode(other.fAlphaSrcMode),
 	fAlphaFncMode(other.fAlphaFncMode),
 	fDrawingModeLocked(other.fDrawingModeLocked),
+	fRequestedModes(other.fRequestedModes),
 
 	fPenLocation(other.fPenLocation),
 	fPenSize(other.fPenSize),
@@ -234,15 +236,14 @@ DrawState::ReadFromLink(BPrivate::LinkReceiver& link)
 	fWhichHighColorTint = info.whichHighColorTint;
 	fWhichLowColorTint = info.whichLowColorTint;
 	fPattern = info.pattern;
-	fDrawingMode = info.drawingMode;
+	SetDrawingMode(info.drawingMode);
 	fOrigin = info.origin;
 	fScale = info.scale;
 	fLineJoinMode = info.lineJoin;
 	fLineCapMode = info.lineCap;
 	fMiterLimit = info.miterLimit;
 	fFillRule = info.fillRule;
-	fAlphaSrcMode = info.alphaSourceMode;
-	fAlphaFncMode = info.alphaFunctionMode;
+	SetBlendingMode(info.alphaSourceMode, info.alphaFunctionMode);
 	fFontAliasing = info.fontAntialiasing;
 
 	if (fPreviousState.IsSet()) {
@@ -296,15 +297,15 @@ DrawState::WriteToLink(BPrivate::LinkSender& link) const
 	info.viewStateInfo.whichHighColorTint = fWhichHighColorTint;
 	info.viewStateInfo.whichLowColorTint = fWhichLowColorTint;
 	info.viewStateInfo.pattern = (::pattern)fPattern.GetPattern();
-	info.viewStateInfo.drawingMode = fDrawingMode;
+	info.viewStateInfo.drawingMode = fRequestedModes.drawingMode;
 	info.viewStateInfo.origin = fOrigin;
 	info.viewStateInfo.scale = fScale;
 	info.viewStateInfo.lineJoin = fLineJoinMode;
 	info.viewStateInfo.lineCap = fLineCapMode;
 	info.viewStateInfo.miterLimit = fMiterLimit;
 	info.viewStateInfo.fillRule = fFillRule;
-	info.viewStateInfo.alphaSourceMode = fAlphaSrcMode;
-	info.viewStateInfo.alphaFunctionMode = fAlphaFncMode;
+	info.viewStateInfo.alphaSourceMode = fRequestedModes.alphaSrcMode;
+	info.viewStateInfo.alphaFunctionMode = fRequestedModes.alphaFncMode;
 	info.viewStateInfo.fontAntialiasing = fFontAliasing;
 
 
@@ -635,6 +636,7 @@ DrawState::SetPattern(const Pattern& pattern)
 bool
 DrawState::SetDrawingMode(drawing_mode mode)
 {
+	fRequestedModes.drawingMode = mode;
 	if (!fDrawingModeLocked) {
 		fDrawingMode = mode;
 		return true;
@@ -646,6 +648,8 @@ DrawState::SetDrawingMode(drawing_mode mode)
 bool
 DrawState::SetBlendingMode(source_alpha srcMode, alpha_function fncMode)
 {
+	fRequestedModes.alphaSrcMode = srcMode;
+	fRequestedModes.alphaFncMode = fncMode;
 	if (!fDrawingModeLocked) {
 		fAlphaSrcMode = srcMode;
 		fAlphaFncMode = fncMode;
@@ -659,6 +663,52 @@ void
 DrawState::SetDrawingModeLocked(bool locked)
 {
 	fDrawingModeLocked = locked;
+}
+
+
+bool
+DrawState::Modes::operator==(const Modes& other) const
+{
+	return drawingMode == other.drawingMode
+		&& alphaSrcMode == other.alphaSrcMode
+		&& alphaFncMode == other.alphaFncMode;
+}
+
+
+/*!	The contents of a layer start in B_OP_ALPHA, whatever the program has set,
+	and with \a lockMode they stay in it. Returns what LeaveLayer() needs.
+*/
+DrawState::SavedModes
+DrawState::EnterLayer(bool lockMode)
+{
+	const SavedModes saved = {
+		{ fDrawingMode, fAlphaSrcMode, fAlphaFncMode },
+		fRequestedModes, fDrawingModeLocked
+	};
+
+	if (!fDrawingModeLocked) {
+		fDrawingMode = B_OP_ALPHA;
+		fAlphaSrcMode = B_PIXEL_ALPHA;
+		fAlphaFncMode = B_ALPHA_COMPOSITE;
+		fDrawingModeLocked = lockMode;
+	}
+	return saved;
+}
+
+
+/*!	After the contents of a layer were drawn: the modes are again what they
+	were before, or what the program asked for since. It does not know that
+	there was another one in between, and will not set the same mode again.
+*/
+void
+DrawState::LeaveLayer(const SavedModes& saved)
+{
+	const Modes& modes = saved.locked || fRequestedModes == saved.requested
+		? saved.modes : fRequestedModes;
+	fDrawingMode = modes.drawingMode;
+	fAlphaSrcMode = modes.alphaSrcMode;
+	fAlphaFncMode = modes.alphaFncMode;
+	fDrawingModeLocked = saved.locked;
 }
 
 

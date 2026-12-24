@@ -164,6 +164,11 @@ public:
 									{ return fCompositor.Get(); }
 			rgb_color			CurrentBackgroundColor();
 			void				ScheduleBufferRetry(bigtime_t when, bool first = false);
+			bigtime_t			NextWindowMoveTime(Window* window,
+									bigtime_t now, bigtime_t lastMove,
+									bigtime_t moveDuration,
+									bigtime_t minInterval);
+			void				ScheduleWindowMove(bigtime_t when);
 
 			void				RebuildAndRedrawAfterWindowChange(
 									Window* window, BRegion& dirty);
@@ -473,6 +478,8 @@ private:
 			ObjectDeleter<Compositor>
 								fCompositor;
 			bigtime_t			fBufferRetryAt = B_INFINITE_TIMEOUT;
+			bigtime_t			fWindowMoveAt = 0;
+									// the wake asked for, 0: none
 };
 
 #endif	// DESKTOP_H

@@ -780,6 +780,21 @@ ViewHWInterface::IsDoubleBuffered() const
 
 
 status_t
+ViewHWInterface::InvalidateRegion(const BRegion& region)
+{
+	// the window has to hear of every rectangle
+	const int32 count = region.CountRects();
+	for (int32 i = 0; i < count; i++) {
+		status_t result = Invalidate(region.RectAt(i));
+		if (result != B_OK)
+			return result;
+	}
+
+	return B_OK;
+}
+
+
+status_t
 ViewHWInterface::Invalidate(const BRect& frame)
 {
 	status_t ret = HWInterface::Invalidate(frame);

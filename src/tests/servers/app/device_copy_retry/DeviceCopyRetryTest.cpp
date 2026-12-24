@@ -306,7 +306,7 @@ protected:
 	}
 
 	virtual bool _CopyBackToShadowByDevice(RenderingBuffer* shadow,
-		const IntRect& area)
+		const BRegion& region)
 	{
 		DeviceBuffer* target = dynamic_cast<DeviceBuffer*>(shadow);
 		if (target == NULL || _DeviceCopiesLost())
@@ -316,9 +316,11 @@ protected:
 			_DeviceCopyFailed("copy the back buffer");
 			return false;
 		}
-		clipping_rect r = { area.left, area.top, area.right, area.bottom };
-		copy_rect((uint8*)target->Pixels(), target->BytesPerRow(),
-			(const uint8*)fBack.Bits(), fBack.BytesPerRow(), r);
+		for (int32 i = 0; i < region.CountRects(); i++) {
+			copy_rect((uint8*)target->Pixels(), target->BytesPerRow(),
+				(const uint8*)fBack.Bits(), fBack.BytesPerRow(),
+				region.RectAtInt(i));
+		}
 		atomic_add(&fDeviceCopies, 1);
 		_DeviceCopyWorked();
 		return true;

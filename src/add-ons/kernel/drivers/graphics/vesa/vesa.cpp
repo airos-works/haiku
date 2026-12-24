@@ -308,7 +308,8 @@ remap_frame_buffer(vesa_info& info, addr_t physicalBase, uint32 width,
 	if (!info.complete_frame_buffer_mapped) {
 		addr_t base = physicalBase;
 		size_t size = bytesPerRow * height;
-		bool remap = !initializing;
+		bool remap = !initializing || info.frame_buffer_area < 0;
+			// when opened again there is no mapping from the boot loader
 
 		if (info.physical_frame_buffer_size != 0) {
 			// we can map the complete frame buffer
@@ -328,8 +329,10 @@ remap_frame_buffer(vesa_info& info, addr_t physicalBase, uint32 width,
 				bytesPerRow);
 			updated = true;
 
-			vm_change_clones_to_null_areas(info.frame_buffer_area);
-			delete_area(info.frame_buffer_area);
+			if (info.frame_buffer_area >= 0) {
+				vm_change_clones_to_null_areas(info.frame_buffer_area);
+				delete_area(info.frame_buffer_area);
+			}
 
 			info.frame_buffer = frameBuffer;
 			info.frame_buffer_area = area;
@@ -398,13 +401,22 @@ vesa_init(vesa_info& info)
 		memcpy((uint8*)&sharedInfo + sharedSize, modes, modesSize);
 	}
 
+	info.frame_buffer = bufferInfo->frame_buffer;
 	info.frame_buffer_area = bufferInfo->area;
 
-	remap_frame_buffer(info, bufferInfo->physical_frame_buffer,
-		bufferInfo->width, bufferInfo->height, bufferInfo->depth,
-		bufferInfo->bytes_per_row, true);
-		// Does not matter if this fails - the frame buffer was already mapped
-		// before.
+	// The boot loader's mapping is ours now, and goes with the first remap or
+	// uninit. Whoever opens the device after that must not find it anymore.
+	bufferInfo->area = -1;
+
+	status_t status = remap_frame_buffer(info,
+		bufferInfo->physical_frame_buffer, bufferInfo->width,
+		bufferInfo->height, bufferInfo->depth, bufferInfo->bytes_per_row, true);
+	if (status != B_OK && info.frame_buffer_area < 0) {
+		delete_area(info.shared_area);
+		return status;
+	}
+		// Otherwise it does not matter if this fails - the frame buffer was
+		// already mapped before.
 
 	sharedInfo.current_mode.virtual_width = bufferInfo->width;
 	sharedInfo.current_mode.virtual_height = bufferInfo->height;
@@ -419,9 +431,15 @@ vesa_init(vesa_info& info)
 	}
 
 	bios_state* state;
-	status_t status = vbe_call_prepare(&state);
-	if (status != B_OK)
+	status = vbe_call_prepare(&state);
+	if (status != B_OK) {
+		// The mode is still that of the boot loader, and the console keeps
+		// using the mapping: leave it for whoever comes next.
+		bufferInfo->area = info.frame_buffer_area;
+		bufferInfo->frame_buffer = info.frame_buffer;
+		delete_area(info.shared_area);
 		return status;
+	}
 
 	// Determine if BIOS patching can be used to inject extra video modes not available in the
 	// VESA BIOS. Enable this by default only on cards where it was confirmed to work.
@@ -473,6 +491,9 @@ void
 vesa_uninit(vesa_info& info)
 {
 	dprintf(DEVICE_NAME": vesa_uninit()\n");
+
+	// the kernel's console must not write to the mapping anymore
+	frame_buffer_update(0, 0, 0, 0, 0);
 
 	vm_change_clones_to_null_areas(info.frame_buffer_area);
 	delete_area(info.frame_buffer_area);

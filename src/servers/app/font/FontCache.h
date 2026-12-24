@@ -11,7 +11,6 @@
 
 #include "FontCacheEntry.h"
 #include "HashMap.h"
-#include "HashString.h"
 #include "MultiLocker.h"
 #include "ServerFont.h"
 
@@ -33,7 +32,8 @@ class FontCache : public MultiLocker {
 
 	static	FontCache			sDefaultInstance;
 
-	typedef HashMap<HashString, BReference<FontCacheEntry> > FontMap;
+	typedef HashMap<FontCacheEntry::Signature, BReference<FontCacheEntry> >
+		FontMap;
 
 			FontMap				fFontCacheEntries;
 };

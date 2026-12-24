@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src tests servers app compositor ;
 
-UsePrivateHeaders [ FDirName graphics amdgpu_drm ] [ FDirName graphics rpi_display ] interface ;
+UsePrivateHeaders shared [ FDirName graphics amdgpu_drm ] [ FDirName graphics rpi_display ] interface ;
 local source = [ FDirName $(HAIKU_TOP) src servers app compositor ] ;
 UseHeaders $(source) ;
 SEARCH_SOURCE += $(source) ;
@@ -21,6 +21,7 @@ SimpleTest compositor_direct_clip_test : DirectClipTest.cpp : be game ;
 SimpleTest compositor_display_change_test : DisplayChangeTest.cpp : be game ;
 SimpleTest compositor_transition_test : TransitionTest.cpp : be ;
 SimpleTest compositor_resize_test : ResizeTest.cpp : be ;
+SimpleTest compositor_tab_shadow_test : TabShadowTest.cpp : be ;
 SimpleTest compositor_latency_test : LatencyTest.cpp : be game [ TargetLibstdc++ ] ;
 
 UsePrivateHeaders app ;

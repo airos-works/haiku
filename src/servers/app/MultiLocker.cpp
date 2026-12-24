@@ -428,3 +428,15 @@ MultiLocker::TryWriteLock()
 	return true;
 #endif
 }
+
+
+bool
+MultiLocker::HasWaitingWriter() const
+{
+#if MULTI_LOCKER_DEBUG
+	int32 count;
+	return get_sem_count(fLock, &count) == B_OK && count < 0;
+#else
+	return atomic_get((int32*)&fLock.writer_count) > 0;
+#endif
+}

@@ -29,6 +29,12 @@ WindowBehaviour::ModifiersChanged(int32 modifiers)
 }
 
 
+void
+WindowBehaviour::PendingMouseMove()
+{
+}
+
+
 bool
 WindowBehaviour::AlterDeltaForSnap(Window* window, BPoint& delta, bigtime_t now)
 {
