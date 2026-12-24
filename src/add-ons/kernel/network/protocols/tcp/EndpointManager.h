@@ -78,6 +78,7 @@ public:
 			status_t		SetConnection(TCPEndpoint* endpoint,
 								const sockaddr* local, const sockaddr* peer,
 								const sockaddr* interfaceLocal);
+			void			RemoveConnection(TCPEndpoint* endpoint);
 			status_t		SetPassive(TCPEndpoint* endpoint);
 
 			status_t		Bind(TCPEndpoint* endpoint,

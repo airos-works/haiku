@@ -834,7 +834,7 @@ TCPEndpoint::Connect(const sockaddr* address)
 		status_t status = _WaitForEstablished(locker, timeout);
 		TRACE("  Connect(): Connection complete: %s (timeout was %"
 			B_PRIdBIGTIME ")", strerror(status), timeout);
-		return posix_error(status);
+		return _ConnectStatus(status);
 	}
 
 	// Can only call connect() from CLOSED or LISTEN states
@@ -867,8 +867,12 @@ TCPEndpoint::Connect(const sockaddr* address)
 	// unconsumed socket->error (e.g. from an earlier failed connect) would
 	// end the wait for this handshake at once, and be reported by every
 	// send() of this connection once it is CLOSED
-	fFlags &= ~FLAG_WAS_ESTABLISHED;
+	// (FLAG_DELETE_ON_CLOSE from then would have close() throw away what
+	// this connection still has to send)
+	fFlags &= ~(FLAG_WAS_ESTABLISHED | FLAG_DELETE_ON_CLOSE);
 	socket->error = B_OK;
+	fRetransmitStart = system_time();
+		// when the attempt began, see _Retransmit()
 	fState = SYNCHRONIZE_SENT;
 	T(State(this));
 
@@ -902,7 +906,27 @@ TCPEndpoint::Connect(const sockaddr* address)
 	status = _WaitForEstablished(locker, absoluteTimeout);
 	TRACE("  Connect(): Connection complete: %s (timeout was %" B_PRIdBIGTIME
 		")", strerror(status), timeout);
-	return posix_error(status);
+	return _ConnectStatus(status);
+}
+
+
+/*!	What connect() returns for \a status, the result of the wait for the
+	handshake. The attempt ends with ETIMEDOUT once the peer did not answer for
+	TCP_CONNECTION_TIMEOUT; when only the socket's own SO_SNDTIMEO ran out, it
+	goes on, as for a non-blocking socket.
+*/
+status_t
+TCPEndpoint::_ConnectStatus(status_t status)
+{
+	if (status != B_TIMED_OUT)
+		return status;
+
+	if (socket->send.timeout < TCP_CONNECTION_TIMEOUT)
+		return EINPROGRESS;
+
+	if (fState == SYNCHRONIZE_SENT)
+		_HandleReset(ETIMEDOUT);
+	return ETIMEDOUT;
 }
 
 
@@ -2803,6 +2827,15 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 		// comes from a peer's TIME_WAIT endpoint of an earlier connection.
 		if ((segment.flags & TCP_FLAG_RESET) != 0)
 			return DROP;
+
+		// The peer still has a connection on these addresses and ports (we
+		// restarted, or it missed our last segments), and our RST ends it
+		// (RFC 9293 section 3.5.1): the next SYN is accepted, so do not wait
+		// a second for it the first time.
+		if (fRetransmitInitialCount == 0) {
+			gStackModule->set_timer(&fRetransmitTimer,
+				TCP_SYN_AFTER_RESET_TIMEOUT);
+		}
 		return DROP | RESET;
 	}
 
@@ -2821,6 +2854,7 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 	// relies on it still sitting at the ISS.
 	if ((segment.flags & TCP_FLAG_ACKNOWLEDGE) != 0)
 		fSendUnacknowledged = segment.acknowledge;
+	fRetransmitStart = 0;
 	_PrepareReceivePath(segment);
 
 	if (segment.flags & TCP_FLAG_ACKNOWLEDGE) {
@@ -3360,8 +3394,11 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		_SendQueued();
 
 	// handle RESET action separately to use actual connection
-	// to generate the segment information
-	if ((segmentAction & RESET) != 0 && _SendReset(true) == B_OK) {
+	// to generate the segment information; not in SYNCHRONIZE_SENT, where only
+	// SEG.ACK makes the reset acceptable to the peer (the caller sends that
+	// one), and where the connection goes on
+	if ((segmentAction & RESET) != 0 && fState != SYNCHRONIZE_SENT
+		&& _SendReset(true) == B_OK) {
 		fState = CLOSED;
 		segmentAction &= ~RESET;
 	}
@@ -4254,7 +4291,7 @@ TCPEndpoint::_Retransmit()
 
 	// Synchronized states give up once the peer has not acknowledged
 	// anything for the user timeout (RFC 1122 4.2.3.5 R2, RFC 5482). The
-	// SYN_SENT state is limited by the connect timeout instead.
+	// SYN_SENT state is limited by the connect timeout instead (see below).
 	bigtime_t giveUpIn = -1;
 	if (fState >= ESTABLISHED && fState != TIME_WAIT) {
 		if (!_IsWaitingForPeer())
@@ -4281,6 +4318,13 @@ TCPEndpoint::_Retransmit()
 				return;
 			}
 		}
+	}
+
+	if (fState == SYNCHRONIZE_SENT
+		&& system_time() - fRetransmitStart >= TCP_CONNECTION_TIMEOUT) {
+		// nobody may wait in connect(): a non-blocking one learns of it here
+		_HandleReset(ETIMEDOUT);
+		return;
 	}
 
 	if (fState < ESTABLISHED && fRetransmitInitialCount < 4) {
@@ -4310,7 +4354,10 @@ TCPEndpoint::_Retransmit()
 	if (fState == SYNCHRONIZE_SENT) {
 		if (_SendAcknowledge() == B_OK)
 			fRetransmitInitialCount++;
-		gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
+		const bigtime_t left = max_c(fRetransmitStart
+			+ TCP_CONNECTION_TIMEOUT - system_time(), (bigtime_t)0);
+		gStackModule->set_timer(&fRetransmitTimer,
+			min_c(fRetransmitTimeout, left));
 	} else if (fState == SYNCHRONIZE_RECEIVED) {
 		// The SYN-ACK. _SendQueued() below cannot retransmit it: it refuses
 		// every state under ESTABLISHED, so sending this state there left the
@@ -4912,37 +4959,51 @@ TCPEndpoint::_KeepAliveTimer(net_timer* timer, void* _endpoint)
 }
 
 
-/*!	A SYN arrived for this connection while it is in TIME_WAIT: the peer opens
-	a new connection on the same addresses and ports, as a client making many
-	short connections does once its ephemeral ports wrap around. If the
-	segment clearly belongs to a new incarnation (a newer timestamp, or a
-	sequence number past the old connection's end; RFC 1122 4.2.2.13 and
-	RFC 6191), the TIME_WAIT ends now and true is returned: the caller hands
+/*!	A SYN arrived for this connection while it is over: in TIME_WAIT, or CLOSED
+	with the application still holding the socket. The peer opens a new
+	connection on the same addresses and ports, as a client making many short
+	connections does once its ephemeral ports wrap around. If the segment
+	clearly belongs to a new incarnation (a newer timestamp, or a sequence
+	number past the old connection's end; RFC 1122 4.2.2.13 and RFC 6191),
+	this endpoint gives up the addresses and true is returned: the caller hands
 	the segment to the listening endpoint. Before, such a SYN was dropped, and
-	the peer's connect() hung for up to the whole 2 MSL (two minutes).
+	the peer's connect() hung for up to the whole 2 MSL (two minutes), or until
+	the application closed its socket.
 */
 bool
-TCPEndpoint::EndTimeWaitForNewConnection(const tcp_segment_header& segment)
+TCPEndpoint::MakeWayForNewConnection(const tcp_segment_header& segment)
 {
 	MutexLocker locker(fLock);
-	if (!locker.IsLocked() || fState != TIME_WAIT
-		|| (fFlags & FLAG_CLOSED) == 0) {
+	if (!locker.IsLocked() || (fState != TIME_WAIT && fState != CLOSED))
 		return false;
-	}
 	if ((segment.flags & (TCP_FLAG_SYNCHRONIZE | TCP_FLAG_ACKNOWLEDGE
 			| TCP_FLAG_RESET)) != TCP_FLAG_SYNCHRONIZE) {
 		return false;
 	}
 
+	if (fState == CLOSED) {
+		// reset or timed out: nothing of it can be confused with the new one
+		fManager->RemoveConnection(this);
+		return true;
+	}
+
+	const bool newSequence = tcp_sequence(segment.sequence) > fReceiveNext;
 	bool newIncarnation;
 	if ((fFlags & FLAG_OPTION_TIMESTAMP) != 0
 		&& (segment.options & TCP_HAS_TIMESTAMPS) != 0) {
-		newIncarnation
-			= (int32)(segment.timestamp_value - fReceivedTimestamp) > 0;
+		const int32 age = (int32)(segment.timestamp_value - fReceivedTimestamp);
+		newIncarnation = age > 0 || (age == 0 && newSequence);
 	} else
-		newIncarnation = tcp_sequence(segment.sequence) > fReceiveNext;
+		newIncarnation = newSequence;
 	if (!newIncarnation)
 		return false;
+
+	if ((fFlags & FLAG_CLOSED) == 0) {
+		// The application has not closed the socket yet, and may still read
+		// what is left: only take the endpoint out of the way.
+		fManager->RemoveConnection(this);
+		return true;
+	}
 
 	// The TIME_WAIT timer holds the last reference of a closed socket; take
 	// it over unless the timer is firing right now.
@@ -4950,6 +5011,7 @@ TCPEndpoint::EndTimeWaitForNewConnection(const tcp_segment_header& segment)
 		return false;
 	T(TimerSet(this, "time-wait", -1));
 
+	fFlags &= ~FLAG_CLOSED;
 	fState = CLOSED;
 	T(State(this));
 	locker.Unlock();

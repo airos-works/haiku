@@ -57,7 +57,7 @@ public:
 			status_t	SetOption(int option, const void* value, int length);
 
 			tcp_state	State() const { return fState; }
-			bool		EndTimeWaitForNewConnection(
+			bool		MakeWayForNewConnection(
 							const tcp_segment_header& segment);
 			bool		IsBound() const;
 			bool		IsLocal() const;
@@ -102,6 +102,7 @@ private:
 			void		_NotifyReader();
 			bool		_ShouldReceive() const;
 			status_t	_ClosedSendStatus() const;
+			status_t	_ConnectStatus(status_t status);
 			void		_HandleReset(status_t error);
 			int32		_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 							net_buffer* buffer);

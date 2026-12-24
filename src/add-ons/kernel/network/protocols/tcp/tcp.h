@@ -198,6 +198,7 @@ operator==(tcp_sequence a, tcp_sequence b)
 #define TCP_MAX_RETRANSMIT_TIMEOUT		60000000	// 60 secs
 // New value for timeout in case of lost SYN (RFC 6298)
 #define TCP_SYN_RETRANSMIT_TIMEOUT 		1000000		// 1 sec
+#define TCP_SYN_AFTER_RESET_TIMEOUT		10000		// 10 msecs
 // How many times a SYN-ACK is retransmitted before the half-open connection
 // is given up on. A bound is needed where one is not for the SYN: nothing is
 // waiting on a passive connection that has not been accepted yet, so there is

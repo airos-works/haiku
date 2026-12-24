@@ -306,6 +306,17 @@ EndpointManager::SetConnection(TCPEndpoint* endpoint, const sockaddr* _local,
 }
 
 
+/*!	Takes \a endpoint out of the connection table, so that its addresses can
+	be used by another connection. It stays bound to its port.
+*/
+void
+EndpointManager::RemoveConnection(TCPEndpoint* endpoint)
+{
+	WriteLocker _(fLock);
+	fConnectionHash.Remove(endpoint);
+}
+
+
 status_t
 EndpointManager::SetPassive(TCPEndpoint* endpoint)
 {
