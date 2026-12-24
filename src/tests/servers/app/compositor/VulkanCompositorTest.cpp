@@ -860,28 +860,36 @@ private:
 
 
 static void
-check_scan(GPU& gpu)
+check_scan(GPU* gpu)
 {
 	const uint32_t w = 3179, h = 2019, pitch = 3200;
 	GPU::PresentRect clip = {3, 5, w - 7, h - 11};
 	std::vector<uint32_t> src(pitch * h, 0xff223344);
-	uint32_t offset;
-	CHECK(gpu.Begin(16, 16, w * h));
-	CHECK(gpu.Surface(42, 0, src.data(), w, h, pitch * 4, offset));
-	CHECK(gpu.Finish());
+	if (gpu) {
+		uint32_t offset;
+		CHECK(gpu->Begin(16, 16, w * h));
+		CHECK(gpu->Surface(42, 0, src.data(), w, h, pitch * 4, offset));
+		CHECK(gpu->Finish());
+	}
 	ScanWorkers pool;
 	// The buffered display compares two screen layouts. Neither stride
 	// needs to match the clip or the packed Vulkan source.
 	const uint32_t mirrorPitch = w + 9;
 	std::vector<uint32_t> mirror(mirrorPitch * h, 0xff223344);
 	auto compare = [&](bool changed) {
-		DirectScan scan(gpu, 42, src.data(), w, h, pitch * 4, clip, 7);
-		pool.Run(scan);
-		GPU::PresentRect r, serial;
-		CHECK(scan.Result(r));
-		CHECK(gpu.DirectChanges(42, src.data(), w, h, pitch * 4, clip, serial));
-		CHECK(r.width == serial.width && r.height == serial.height
-			&& r.x == serial.x && r.y == serial.y);
+		GPU::PresentRect r = GPU::CompareRows(mirror.data(), mirrorPitch * 4,
+			src.data(), pitch * 4, clip);
+		if (gpu) {
+			DirectScan scan(*gpu, 42, src.data(), w, h, pitch * 4, clip, 7);
+			pool.Run(scan);
+			GPU::PresentRect parallel, serial;
+			CHECK(scan.Result(parallel));
+			CHECK(gpu->DirectChanges(42, src.data(), w, h, pitch * 4, clip, serial));
+			for (const auto& result : {parallel, serial}) {
+				CHECK(r.width == result.width && r.height == result.height
+					&& r.x == result.x && r.y == result.y);
+			}
+		}
 		CHECK((r.width != 0) == changed);
 		DirectScan buffered(mirror.data(), mirrorPitch * 4, src.data(), pitch * 4,
 			clip, 3);
@@ -909,10 +917,14 @@ check_scan(GPU& gpu)
 	CHECK(dirty.x == clip.x && dirty.y == clip.y && dirty.width == clip.width
 		&& dirty.height == clip.height);
 
-	DirectScan missing(gpu, 43, src.data(), w, h, pitch * 4, clip, 3);
+	if (!gpu) {
+		puts("PASS buffered scans, padded strides, unaligned clips and band boundaries");
+		return;
+	}
+	DirectScan missing(*gpu, 43, src.data(), w, h, pitch * 4, clip, 3);
 	pool.Run(missing);
 	CHECK(!missing.Result(dirty));
-	DirectScan small(gpu, 42, src.data(), w, h, pitch * 4, {3, 5, 65, 1}, 7);
+	DirectScan small(*gpu, 42, src.data(), w, h, pitch * 4, {3, 5, 65, 1}, 7);
 	CHECK(!small.Helpers());
 	small.Run();
 	CHECK(small.Result(dirty) && dirty.x == 3 && dirty.y == 5 && dirty.height == 1);
@@ -1436,6 +1448,7 @@ main(int argc, char** argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	if (argc == 2 && strcmp(argv[1], "--mirror-bench") == 0) {
+		check_scan(NULL);
 		measure_scan(NULL);
 		return 0;
 	}
@@ -1595,6 +1608,6 @@ main(int argc, char** argv)
 		std::chrono::steady_clock::now() - start).count();
 	printf("PASS: %d frames, %d pixels checked, %llu bytes uploaded, %.1f ms including reference\n",
 		frames, frames * width * height, (unsigned long long)uploaded, elapsed);
-	check_scan(gpu);
+	check_scan(&gpu);
 	return 0;
 }

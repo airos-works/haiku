@@ -25,5 +25,6 @@ SimpleTest compositor_tab_shadow_test : TabShadowTest.cpp : be ;
 SimpleTest compositor_latency_test : LatencyTest.cpp : be game [ TargetLibstdc++ ] ;
 
 UsePrivateHeaders app ;
+SimpleTest compositor_backend_test : BackendTest.cpp : be ;
 SimpleTest pi_compositor_test : PiCompositorTest.cpp PiCompositor.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;

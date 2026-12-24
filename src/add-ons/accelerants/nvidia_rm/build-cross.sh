@@ -105,6 +105,28 @@ $TOOLS-g++ -nostdlib -o "$OUT/bin/nvscanout" \
 	-Wl,--no-undefined -Wl,-rpath-link,"$BUILD"
 echo "built nvscanout into $OUT/bin"
 
+# Optional display tests use the same RM objects as nvscanout. Keep the
+# external NVIDIA headers out of normal Haiku and other GPU builds.
+if [[ ${BUILD_COMPOSITOR_TESTS:-0} == 1 ]]; then
+	mkdir -p "$OBJDIR/compositor"
+	tests="$HAIKU/src/tests/servers/app/compositor"
+	for test in Palette DirectClip Latency Transition; do
+		name=$(echo "$test" | sed 's/DirectClip/direct_clip/' | tr '[:upper:]' '[:lower:]')
+		$TOOLS-g++ -std=c++20 "${FLAGS[@]}" -DCOMPOSITOR_TEST_NVIDIA \
+			-I"$HAIKU/headers/os/game" -I"$HAIKU/headers/private/interface" \
+			-I"$HAIKU/src/servers/app/compositor" -c "$tests/${test}Test.cpp" \
+			-o "$OBJDIR/compositor/${test}Test.o"
+		$TOOLS-g++ -nostdlib -o "$OUT/bin/compositor_${name}_test" \
+			"$OBJ/system/glue/arch/x86_64/crti.o" "$GCCLIB/crtbegin.o" \
+			"$OBJ/system/glue/start_dyn.o" "$OBJ/system/glue/init_term_dyn.o" \
+			"$OBJDIR/compositor/${test}Test.o" "$TOOLDIR"/{ErrorUtils,NvRmApi,NvRmDevice,nvstatus}.o \
+			"$OBJ/kits/game/libgame.so" "$OBJ/kits/libbe.so" "$OBJ/system/libroot/libroot.so" \
+			"$GCC_SYSLIBS_RUNTIME/lib/libstdc++.so" "$GCC_SYSLIBS_RUNTIME/lib/libgcc_s.so" \
+			"$GCCLIB/libgcc.a" "$GCCLIB/crtend.o" "$OBJ/system/glue/arch/x86_64/crtn.o" \
+			-Wl,--no-undefined -Wl,-rpath-link,"$BUILD"
+	done
+fi
+
 # Diagnostic tool: counts the display's vertical blanks (see VblankTest.cpp).
 TOOLDIR=$OBJDIR/nvvblank
 mkdir -p "$TOOLDIR"

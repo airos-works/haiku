@@ -1,0 +1,117 @@
+#!/bin/sh
+# Run on Haiku from the directory containing the test executables. These
+# tests open windows and switch workspaces. Leave the desktop unobscured.
+set -u
+usage()
+{
+	echo "Usage: $0 pi|vulkan|capture [all|gpu|desktop|motion|idle] [p95-ms]" >&2
+	exit 2
+}
+
+backend=${1:-}
+group=${2:-all}
+limit=${3:-}
+[ "$#" -le 3 ] || usage
+case "$backend" in
+	pi|vulkan) display=--display ;;
+	capture) display= ;;
+	*) usage ;;
+esac
+case "$group" in
+	all|gpu|desktop|motion|idle) ;;
+	*) usage ;;
+esac
+if [ "$backend" = capture ]; then
+	[ -z "$limit" ] && [ "$group" != gpu ] && [ "$group" != idle ] || usage
+fi
+if [ -n "$limit" ]; then
+	[ "$group" != desktop ] || usage
+	[ "$group" != gpu ] || [ "$backend" = pi ] || usage
+	awk -v n="$limit" 'BEGIN {exit !(n ~ /^[0-9]+([.][0-9]+)?$/ && n > 0)}' || usage
+fi
+failures=0
+skipped=0
+checks=0
+
+run()
+{
+	checks=$((checks + 1))
+	echo "Running $*"
+	output=$(./"$@" 2>&1)
+	status=$?
+	printf '%s\n' "$output"
+	if [ "$status" = 77 ]; then
+		echo "SKIP $* requires unavailable hardware or configuration"
+		skipped=$((skipped + 1))
+	elif [ "$status" != 0 ]; then
+		echo "FAIL $* exited with $status"
+		failures=$((failures + 1))
+	fi
+}
+
+timed()
+{
+	run "$@"
+	[ -n "$limit" ] || return 0
+	[ "$status" = 0 ] || return 0
+	# Scan every workload, including the worst one. Missing measurements
+	# cannot satisfy a budget, even if the executable exited successfully.
+	if ! printf '%s\n' "$output" | awk -v limit="$limit" -v test="$1" '
+		/samples, median/ {
+			for (i = 1; i < NF; i++) {
+				if ($i != "p95" || $(i+1) !~ /^[0-9]+[.][0-9]+$/) continue
+				n++
+				if ($(i+1) + 0 > limit + 0) {
+					print "FAIL p95 exceeds " limit " ms for " $0
+					bad = 1
+				}
+			}
+		}
+		END {
+			if (n != (test == "pi_compositor_test" ? 1 : 3)) {
+				print "FAIL missing p95 measurements"
+				bad = 1
+			}
+			exit bad
+		}'; then
+		failures=$((failures + 1))
+	fi
+}
+
+if [ "$backend" != capture ]; then
+	run compositor_backend_test "$backend"
+	if [ "$group" = all ] || [ "$group" = gpu ]; then
+		if [ "$backend" = pi ]; then
+			run pi_compositor_test
+			timed pi_compositor_test --rpi-display
+		else
+			run vulkan_compositor_test
+		fi
+	fi
+fi
+if [ "$group" = all ] || [ "$group" = desktop ]; then
+	run compositor_palette_test $display
+	run compositor_tab_shadow_test
+	run compositor_direct_clip_test $display
+	run compositor_resize_test
+	run compositor_palette_test $display
+fi
+if [ "$group" = all ] || [ "$group" = motion ]; then
+	run compositor_transition_test $display
+	run compositor_transition_test $display --vertical
+	if [ "$backend" = capture ]; then
+		run compositor_latency_test --capture
+	else
+		timed compositor_latency_test
+	fi
+fi
+if [ "$backend" != capture ]; then
+	if [ "$group" = all ] || [ "$group" = idle ]; then
+		run compositor_latency_test --idle --small-peer 370
+		timed compositor_latency_test --small-peer 370
+	fi
+	run compositor_backend_test "$backend"
+fi
+echo "$checks checks, $failures failures, $skipped skipped"
+[ "$failures" = 0 ] || exit 1
+[ "$skipped" = 0 ] || exit 77

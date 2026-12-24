@@ -214,14 +214,58 @@ measure(BScreen& screen, TestWindow* window, const Scanout& output, bool capture
 }
 
 
+static bigtime_t
+server_cpu()
+{
+	static team_id server = -1;
+	if (server < 0) {
+		int32 cookie = 0;
+		team_info team;
+		while (get_next_team_info(&cookie, &team) == B_OK) {
+			if (!strcmp(team.args, "/boot/system/servers/app_server")) {
+				server = team.team;
+				break;
+			}
+		}
+	}
+	team_usage_info usage;
+	if (server < 0 || get_team_usage_info(server, B_TEAM_USAGE_SELF, &usage) != B_OK)
+		return -1;
+	return usage.user_time + usage.kernel_time;
+}
+
+
+// Report aggregate app_server time across its threads. Compare a quiet
+// desktop with the same desktop plus a static direct window.
+static bool
+idle_cpu(const char* name)
+{
+	snooze(3000000);
+	bigtime_t start = system_time();
+	bigtime_t before = server_cpu();
+	snooze(3000000);
+	bigtime_t after = server_cpu();
+	if (before < 0 || after < before)
+		return false;
+	printf("%s: app_server used %.2f%% of one CPU\n", name,
+		100.0 * (after - before) / (system_time() - start));
+	return true;
+}
+
+
 int
 main(int argc, char** argv)
 {
 	BApplication app("application/x-vnd.airOS-compositor-latency-test");
 	BScreen screen;
 	bool capture = false;
+	bool idle = false;
 	BRect peerFrame;
 	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--idle") == 0) {
+			idle = true;
+			continue;
+		}
 		if (strcmp(argv[i], "--capture") == 0) {
 			capture = true;
 			continue;
@@ -229,7 +273,7 @@ main(int argc, char** argv)
 		bool small = strcmp(argv[i], "--small-peer") == 0;
 		bool peer = small || strcmp(argv[i], "--peer") == 0;
 		if ((!peer && strcmp(argv[i], "--x") != 0) || i + 1 == argc) {
-			fprintf(stderr, "Usage: %s [--capture] [--x left] "
+			fprintf(stderr, "Usage: %s [--capture | --idle] [--x left] "
 				"[--peer left | --small-peer left]\n", argv[0]);
 			return 1;
 		}
@@ -250,8 +294,14 @@ main(int argc, char** argv)
 		fprintf(stderr, "Place the windows fully on screen without overlap.\n");
 		return 1;
 	}
+	if (idle && (capture || !peerFrame.IsValid())) {
+		fprintf(stderr, "--idle needs a direct peer and cannot use --capture.\n");
+		return 1;
+	}
+	if (idle && !idle_cpu("Desktop"))
+		return 1;
 	Scanout output;
-	if (!capture && !output.Open(screen)) {
+	if (!idle && !capture && !output.Open(screen)) {
 		fprintf(stderr, "No supported display buffer mapping\n");
 		return 77;
 	}
@@ -260,11 +310,16 @@ main(int argc, char** argv)
 		peer = new PeerWindow(peerFrame);
 		peer->Show();
 	}
-	TestWindow* window = new TestWindow;
-	window->Show();
-	bool ok = measure(screen, window, output, capture);
-	if (window->Lock())
-		window->Quit();
+	bool ok;
+	if (idle)
+		ok = idle_cpu("Desktop with static direct window");
+	else {
+		TestWindow* window = new TestWindow;
+		window->Show();
+		ok = measure(screen, window, output, capture);
+		if (window->Lock())
+			window->Quit();
+	}
 	if (peer) {
 		if (!peer->Connected()) {
 			fprintf(stderr, "Idle peer did not retain a direct connection.\n");

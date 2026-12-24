@@ -5,6 +5,10 @@
 #ifndef COMPOSITOR_TEST_DISPLAY_BUFFER_H
 #define COMPOSITOR_TEST_DISPLAY_BUFFER_H
 
+#ifdef COMPOSITOR_TEST_NVIDIA
+#include "NvidiaDisplay.h"
+#else
+
 #include <fcntl.h>
 
 #include "I915Blitter.h"
@@ -93,4 +97,5 @@ private:
 	drm_haiku_scanout fTarget = {};
 };
 
+#endif
 #endif
