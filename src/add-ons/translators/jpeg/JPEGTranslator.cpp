@@ -39,6 +39,7 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <LayoutBuilder.h>
 #include <TabView.h>
 #include <TextView.h>
+#include <TranslatorSizeHint.h>
 
 #include "be_jerror.h"
 #include "exif_parser.h"
@@ -371,15 +372,25 @@ convert_from_24_to_32(uint8* in, uint8* out, int32 inRowBytes, int32 xStep)
 }
 
 
-//! 8-bit to 8-bit, only need when rotating the image
-void
-translate_8(uint8* in, uint8* out, int32 inRowBytes, int32 xStep)
+/*!	Copies rows of finished pixels to their places in a rotated or mirrored
+	image. A row may become a column there: small blocks at a time keep the
+	number of cache lines in use low.
+*/
+template<typename Pixel> static void
+place_rows(const uint8* in, int32 inRowBytes, int32 width, int32 rowCount,
+	uint8* out, int32 xStep, int32 yStep)
 {
-	for (int32 i = 0; i < inRowBytes; i++) {
-		out[0] = in[0];
-
-		in++;
-		out += xStep;
+	const int32 kBlockSize = 16;
+	for (int32 blockX = 0; blockX < width; blockX += kBlockSize) {
+		const int32 endX = min_c(blockX + kBlockSize, width);
+		for (int32 y = 0; y < rowCount; y++) {
+			const Pixel* from = (const Pixel*)(in + y * inRowBytes);
+			uint8* to = out + (ssize_t)y * yStep + (ssize_t)blockX * xStep;
+			for (int32 x = blockX; x < endX; x++) {
+				*(Pixel*)to = from[x];
+				to += xStep;
+			}
+		}
 	}
 }
 
@@ -1085,33 +1096,47 @@ JPEGTranslator::Decompress(BPositionIO* in, BPositionIO* out,
 	int outColorComponents = 4;
 
 	// Function pointer to convert function
-	// It will point to proper function if needed
+	// It will point to proper function if needed, that is if libjpeg can't
+	// deliver the pixels as they go to the bitmap
 	void (*converter)(uchar* inScanLine, uchar* outScanLine,
-		int32 inRowBytes, int32 xStep) = convert_from_24_to_32;
+		int32 inRowBytes, int32 xStep) = NULL;
+#ifdef JCS_ALPHA_EXTENSIONS
+	const J_COLOR_SPACE rgb32 = JCS_EXT_BGRA;
+	const int rgb32Components = 4;
+	void (*const rgb32Converter)(uchar*, uchar*, int32, int32) = NULL;
+#else
+	const J_COLOR_SPACE rgb32 = JCS_RGB;
+	const int rgb32Components = 3;
+	void (*const rgb32Converter)(uchar*, uchar*, int32, int32)
+		= convert_from_24_to_32;
+#endif
 
-	// If color space isn't rgb
-	if (cinfo.out_color_space != JCS_RGB) {
+	if (cinfo.out_color_space == JCS_RGB) {
+		cinfo.out_color_space = rgb32;
+		cinfo.output_components = rgb32Components;
+		converter = rgb32Converter;
+	} else {
 		switch (cinfo.out_color_space) {
 			case JCS_UNKNOWN:		/* error/unspecified */
+				// two components, for example: they do not make a bitmap
 				syslog(LOG_ERR, "From Type: Jpeg uses unknown color type\n");
-				break;
+				return Error((j_common_ptr)&cinfo, B_NO_TRANSLATOR);
 			case JCS_GRAYSCALE:		/* monochrome */
 				// Check if user wants to read only as RGB32 or not
 				if (!fSettings->SetGetBool(JPEG_SET_ALWAYS_RGB32, NULL)) {
 					// Grayscale
 					outColorSpace = B_GRAY8;
 					outColorComponents = 1;
-					converter = translate_8;
 				} else {
 					// RGB
-					cinfo.out_color_space = JCS_RGB;
-					cinfo.output_components = 3;
-					converter = convert_from_24_to_32;
+					cinfo.out_color_space = rgb32;
+					cinfo.output_components = rgb32Components;
+					converter = rgb32Converter;
 				}
 				break;
 			case JCS_YCbCr:		/* Y/Cb/Cr (also known as YUV) */
-				cinfo.out_color_space = JCS_RGB;
-				converter = convert_from_24_to_32;
+				cinfo.out_color_space = rgb32;
+				converter = rgb32Converter;
 				break;
 			case JCS_YCCK:		/* Y/Cb/Cr/K */
 				// Let libjpeg convert it to CMYK
@@ -1127,8 +1152,20 @@ JPEGTranslator::Decompress(BPositionIO* in, BPositionIO* out,
 			default:
 				syslog(LOG_ERR,
 						"From Type: Jpeg uses hmm... i don't know really :(\n");
-				break;
+				return Error((j_common_ptr)&cinfo, B_NO_TRANSLATOR);
 		}
+	}
+
+	// For a small picture, let the library make one of a half, a quarter or an
+	// eighth of the size from the lower frequencies alone.
+	const int32 sizeHint = BPrivate::translator_size_hint(ioExtension);
+	if (sizeHint > 0) {
+		const uint32 longerSide = max_c(cinfo.image_width, cinfo.image_height);
+		cinfo.scale_num = 1;
+		cinfo.scale_denom = 8;
+		while (cinfo.scale_denom > 1
+			&& longerSide / cinfo.scale_denom < (uint32)sizeHint)
+			cinfo.scale_denom /= 2;
 	}
 
 	// Initialize decompression
@@ -1142,8 +1179,20 @@ JPEGTranslator::Decompress(BPositionIO* in, BPositionIO* out,
 			orientation = 1;
 	}
 
-	if (orientation != 1 && converter == NULL)
-		converter = translate_8;
+	if (orientation < 1 || orientation > 8)
+		orientation = 1;
+
+	if (sizeHint > 0 && cinfo.scale_denom > 1) {
+		BPrivate::set_translator_full_size(ioExtension,
+			orientation > 4 ? cinfo.image_height : cinfo.image_width,
+			orientation > 4 ? cinfo.image_width : cinfo.image_height);
+	}
+
+	if ((uint64)cinfo.output_width * cinfo.output_height * outColorComponents
+			> INT32_MAX) {
+		// more than a BBitmap can hold
+		return Error((j_common_ptr)&cinfo, B_NO_MEMORY);
+	}
 
 	int32 outputWidth = orientation > 4 ? cinfo.output_height : cinfo.output_width;
 	int32 outputHeight = orientation > 4 ? cinfo.output_width : cinfo.output_height;
@@ -1155,6 +1204,7 @@ JPEGTranslator::Decompress(BPositionIO* in, BPositionIO* out,
 	int32 yStep = dest_index(outputWidth, outputHeight,
 		0, 1, orientation) * outColorComponents - destOffset;
 	bool needAll = orientation != 1;
+	const int32 rowsAtOnce = needAll && converter == NULL ? 16 : 1;
 
 	// Initialize this bounds rect to the size of your image
 	BRect bounds(0, 0, outputWidth - 1, outputHeight - 1);
@@ -1197,11 +1247,10 @@ printf("destOffset = %ld, xStep = %ld, yStep = %ld, input: %ld x %ld, output: %l
 	// Allocate scanline
 	// Use libjpeg memory allocation functions, so in case of error it will free them itself
     inScanLine = (unsigned char *)(cinfo.mem->alloc_large)((j_common_ptr)&cinfo,
-    	JPOOL_PERMANENT, inRowBytes);
+		JPOOL_PERMANENT, inRowBytes * rowsAtOnce);
 
-	// We need 2nd scanline storage only for conversion
-	if (converter != NULL) {
-		// There will be conversion, allocate second scanline...
+	// We need 2nd scanline storage only for conversion, or to turn the image
+	if (converter != NULL || needAll) {
 		// Use libjpeg memory allocation functions, so in case of error it will
 		// free them itself
 	    dest = (uint8*)(cinfo.mem->alloc_large)((j_common_ptr)&cinfo,
@@ -1211,6 +1260,26 @@ printf("destOffset = %ld, xStep = %ld, yStep = %ld, input: %ld x %ld, output: %l
 		destLine = inScanLine;
 
 	while (cinfo.output_scanline < cinfo.output_height) {
+		if (rowsAtOnce > 1) {
+			int32 rowCount = 0;
+			while (rowCount < rowsAtOnce
+				&& cinfo.output_scanline < cinfo.output_height) {
+				JSAMPROW row = inScanLine + rowCount * inRowBytes;
+				jpeg_read_scanlines(&cinfo, &row, 1);
+				rowCount++;
+			}
+
+			if (outColorComponents == 4) {
+				place_rows<uint32>(inScanLine, inRowBytes, cinfo.output_width,
+					rowCount, destLine, xStep, yStep);
+			} else {
+				place_rows<uint8>(inScanLine, inRowBytes, cinfo.output_width,
+					rowCount, destLine, xStep, yStep);
+			}
+			destLine += (ssize_t)rowCount * yStep;
+			continue;
+		}
+
 		// Read scanline
 		jpeg_read_scanlines(&cinfo, &inScanLine, 1);
 

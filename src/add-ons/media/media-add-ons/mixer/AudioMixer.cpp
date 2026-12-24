@@ -318,12 +318,46 @@ AudioMixer::BufferReceived(BBuffer *buffer)
 
 	//PRINT(4, "buffer received at %12Ld, should arrive at %12Ld, delta %12Ld\n", TimeSource()->Now(), buffer->Header()->start_time, TimeSource()->Now() - buffer->Header()->start_time);
 
+	// Producers send their buffers earlier than needed, so that one can be
+	// late. If there is room, take it right away: waiting for its time in the
+	// event queue would wake this thread up again for each buffer. Buffers in
+	// the queue go first. They only had to wait while there was no room.
+	while (const media_timed_event* first = EventQueue()->FirstEvent()) {
+		if (first->type != BTimedEventQueue::B_HANDLE_BUFFER
+			|| !_StoreNow((BBuffer*)first->pointer))
+			break;
+		media_timed_event stored;
+		EventQueue()->RemoveFirstEvent(&stored);
+			// does not recycle the buffer, as it is asked for the event
+	}
+	if (!EventQueue()->HasEvents() && _StoreNow(buffer))
+		return;
+
 	// to receive the buffer at the right time,
 	// push it through the event looper
 	media_timed_event event(buffer->Header()->start_time,
 		BTimedEventQueue::B_HANDLE_BUFFER, buffer,
 		BTimedEventQueue::B_RECYCLE_BUFFER);
 	EventQueue()->AddEvent(event);
+}
+
+
+/*!	Stores and recycles the buffer, unless there is no room for it yet. */
+bool
+AudioMixer::_StoreNow(BBuffer* buffer)
+{
+	fCore->Lock();
+	const bool hasRoom = fCore->HasRoomFor(buffer);
+	fCore->Unlock();
+	if (!hasRoom)
+		return false;
+
+	const bigtime_t lateness = BTimeSource::RealTime()
+		- TimeSource()->RealTimeFor(buffer->Header()->start_time,
+			EventLatency() + SchedulingLatency());
+	HandleInputBuffer(buffer, max((bigtime_t)0, lateness));
+	buffer->Recycle();
+	return true;
 }
 
 
@@ -2336,15 +2370,12 @@ AudioMixer::UpdateParameterWeb()
 
 	dp = group->MakeDiscreteParameter(PARAM_ETC(70), B_MEDIA_RAW_AUDIO,
 		B_TRANSLATE("Resampling algorithm:"), B_INPUT_MUX);
-	dp->AddItem(0, B_TRANSLATE("Low quality (drop/repeat samples)"));
-	dp->AddItem(2, B_TRANSLATE("High quality (linear interpolation)"));
-
-	// Note: The following code is outcommented on purpose
-	// and is about to be modified at a later point
-	/*
-	dp->AddItem(1, B_TRANSLATE("Drop/repeat samples (template based)"));
-	dp->AddItem(3, B_TRANSLATE("17th order filtering"));
-	*/
+	dp->AddItem(kResampleDropRepeat,
+		B_TRANSLATE("Low quality (drop/repeat samples)"));
+	dp->AddItem(kResampleLinear,
+		B_TRANSLATE("Medium quality (linear interpolation)"));
+	dp->AddItem(kResampleSinc,
+		B_TRANSLATE("High quality (sinc filter)"));
 
 	/* Remove those option from the GUI, but keep them in the settings
 	group->MakeDiscreteParameter(PARAM_ETC(80), B_MEDIA_RAW_AUDIO,

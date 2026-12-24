@@ -236,6 +236,127 @@ update_pci_register(hda_controller* controller, uint8 reg, uint32 mask,
 }
 
 
+#if defined(__i386__) || defined(__x86_64__)
+
+
+/*!	Clears "Enable No Snoop" in the controller's PCI Express capability (Device
+	Control, PCI Express Base Specification 7.5.3.4): the device may then not
+	mark any of its transfers as "no snoop", so all of them see the CPU's
+	caches.
+*/
+static void
+disable_no_snoop(hda_controller* controller)
+{
+	const pci_info& info = controller->pci_info;
+	uint8 offset;
+	if (gPci->find_pci_capability(info.bus, info.device, info.function,
+			PCI_cap_id_pcie, &offset) != B_OK)
+		return;
+
+	update_pci_register(controller, offset + PCIE_DEVICE_CONTROL,
+		(uint16)~PCIE_DEVICE_CONTROL_NO_SNOOP, 0, 2);
+}
+
+
+#endif	// __i386__ || __x86_64__
+
+
+/*!	Makes the controller's DMA see the CPU's caches, if it is known how to for
+	this one. Returns whether its memory can be mapped cached.
+*/
+static bool
+init_dma_snooping(hda_controller* controller, uint32 quirks)
+{
+	// Only x86 keeps the memory a PCI device reads and writes coherent with
+	// the caches by definition. Elsewhere it depends on the host bridge.
+#if defined(__i386__) || defined(__x86_64__)
+	if ((quirks & HDA_QUIRK_SNOOP) == 0)
+		return false;
+
+	// What AMD's and NVIDIA's controllers read back from these registers
+	// says nothing: the ones without them (the AMD Family 17h and 19h
+	// controllers, the audio function of NVIDIA's graphics cards) ignore the
+	// write and snoop all the same. Linux writes the registers of the same
+	// devices, never looks at them again and uses cached memory
+	// (azx_init_pci() and azx_check_snoop_available() in hda_intel.c).
+	// Uncached memory was the price of checking: 0.1 microseconds for each
+	// sample.
+	switch (controller->pci_info.vendor_id) {
+		case PCI_VENDOR_NVIDIA:
+			update_pci_register(controller, NVIDIA_HDA_TRANSREG,
+				NVIDIA_HDA_TRANSREG_MASK, NVIDIA_HDA_ENABLE_COHBITS, 1);
+			update_pci_register(controller, NVIDIA_HDA_ISTRM_COH,
+				(uint8)~NVIDIA_HDA_ENABLE_COHBIT, NVIDIA_HDA_ENABLE_COHBIT, 1);
+			update_pci_register(controller, NVIDIA_HDA_OSTRM_COH,
+				(uint8)~NVIDIA_HDA_ENABLE_COHBIT, NVIDIA_HDA_ENABLE_COHBIT, 1);
+			disable_no_snoop(controller);
+			return true;
+
+		case PCI_VENDOR_AMD:
+		case PCI_VENDOR_ATI:
+			update_pci_register(controller, ATI_HDA_MISC_CNTR2,
+				ATI_HDA_MISC_CNTR2_MASK, ATI_HDA_ENABLE_SNOOP, 1);
+			disable_no_snoop(controller);
+			return true;
+
+		case PCI_VENDOR_INTEL:
+			return update_pci_register(controller, INTEL_SCH_HDA_DEVC,
+				~INTEL_SCH_HDA_DEVC_SNOOP, 0, 2, true);
+	}
+#endif
+	return false;
+}
+
+
+/*!	Maps memory the controller and the CPU share so that both see the same:
+	nothing to do for a controller that snoops.
+*/
+static void
+set_dma_memory_type(hda_controller* controller, area_id area,
+	phys_addr_t physicalAddress)
+{
+	if (controller->dma_snooping)
+		return;
+
+	status_t status = vm_set_area_memory_type(area, physicalAddress,
+		B_UNCACHED_MEMORY);
+	if (status != B_OK) {
+		dprintf("hda: could not map DMA memory uncached: %s\n",
+			strerror(status));
+	}
+}
+
+
+/*!	The same for the playback buffers, which are only written, and where the
+	order of the writes does not matter until the controller gets there: they
+	are write-combining where that is known to work, which is many times faster
+	to write than uncached memory.
+*/
+static void
+set_playback_memory_type(hda_controller* controller, area_id area,
+	phys_addr_t physicalAddress, uint8* buffer, size_t size)
+{
+#ifdef __x86_64__
+	if (!controller->dma_snooping) {
+		// The zeros the pages were cleared with may still be in the caches.
+		// Unlike with uncached memory, the CPU need not look for them there,
+		// and they would overwrite the sound when they are written back.
+		const size_t kCacheLineSize = 64;
+		asm volatile("mfence" : : : "memory");
+		for (size_t offset = 0; offset < size; offset += kCacheLineSize)
+			asm volatile("clflush %0" : "+m" (buffer[offset]));
+		asm volatile("mfence" : : : "memory");
+
+		if (vm_set_area_memory_type(area, physicalAddress,
+				B_WRITE_COMBINING_MEMORY) == B_OK)
+			return;
+	}
+#endif
+
+	set_dma_memory_type(controller, area, physicalAddress);
+}
+
+
 static inline rirb_t&
 current_rirb(hda_controller* controller)
 {
@@ -695,10 +816,8 @@ init_corb_rirb_pos(hda_controller* controller, uint32 quirks)
 		return status;
 	}
 
-	if (!controller->dma_snooping) {
-		vm_set_area_memory_type(controller->corb_rirb_pos_area,
-			pe.address, B_UNCACHED_MEMORY);
-	}
+	set_dma_memory_type(controller, controller->corb_rirb_pos_area,
+		pe.address);
 
 	// Program CORB/RIRB for these locations
 	controller->Write32(HDAC_CORB_BASE_LOWER, (uint32)pe.address);
@@ -1031,12 +1150,13 @@ hda_stream_setup_buffers(hda_audio_group* audioGroup, hda_stream* stream,
 	uint32 alloc = stream->buffer_size * stream->num_buffers;
 	alloc = PAGE_ALIGN(alloc);
 
-	// Allocate memory for buffers
+	// Allocate memory for buffers: for programs, too, but only once it has the
+	// right type, as the kernel must not touch it from then on
 	uint8* buffer;
 	stream->buffer_area = create_area("hda buffers", (void**)&buffer,
 		B_ANY_KERNEL_ADDRESS, alloc,
 		stream->controller->is_64_bit ? B_CONTIGUOUS : B_32_BIT_CONTIGUOUS,
-		B_READ_AREA | B_WRITE_AREA);
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
 	if (stream->buffer_area < B_OK)
 		return stream->buffer_area;
 
@@ -1050,9 +1170,22 @@ hda_stream_setup_buffers(hda_audio_group* audioGroup, hda_stream* stream,
 
 	phys_addr_t bufferPhysicalAddress = pe.address;
 
-	if (!stream->controller->dma_snooping) {
-		vm_set_area_memory_type(stream->buffer_area,
-			bufferPhysicalAddress, B_UNCACHED_MEMORY);
+	if (stream->type == STREAM_PLAYBACK) {
+		// What is written there is out of the CPU's write buffers long before
+		// the controller gets to it: buffer_exchange() takes locks, and the
+		// controller plays the buffer after the next interrupt.
+		set_playback_memory_type(stream->controller, stream->buffer_area,
+			bufferPhysicalAddress, buffer, alloc);
+	} else {
+		set_dma_memory_type(stream->controller, stream->buffer_area,
+			bufferPhysicalAddress);
+	}
+
+	status = set_area_protection(stream->buffer_area,
+		B_READ_AREA | B_WRITE_AREA);
+	if (status != B_OK) {
+		delete_area(stream->buffer_area);
+		return status;
 	}
 
 	dprintf("hda: %s(%s): Allocated %" B_PRIu32 " bytes for %" B_PRIu32
@@ -1090,10 +1223,8 @@ hda_stream_setup_buffers(hda_audio_group* audioGroup, hda_stream* stream,
 
 	stream->physical_buffer_descriptors = pe.address;
 
-	if (!stream->controller->dma_snooping) {
-		vm_set_area_memory_type(stream->buffer_descriptors_area,
-			stream->physical_buffer_descriptors, B_UNCACHED_MEMORY);
-	}
+	set_dma_memory_type(stream->controller, stream->buffer_descriptors_area,
+		stream->physical_buffer_descriptors);
 
 	dprintf("hda: %s(%s): Allocated %" B_PRIu32 " bytes for %" B_PRIu32
 		" BDLEs\n", __func__, desc, alloc, bdlCount);
@@ -1428,49 +1559,15 @@ hda_hw_init(hda_controller* controller)
 			1);
 	}
 
-	controller->dma_snooping = false;
-
-	if ((quirks & HDA_QUIRK_SNOOP) != 0) {
-		switch (pciInfo.vendor_id) {
-			case PCI_VENDOR_NVIDIA:
-			{
-				controller->dma_snooping = update_pci_register(controller,
-					NVIDIA_HDA_TRANSREG, NVIDIA_HDA_TRANSREG_MASK,
-					NVIDIA_HDA_ENABLE_COHBITS, 1, true);
-				if (!controller->dma_snooping)
-					break;
-
-				controller->dma_snooping = update_pci_register(controller,
-					NVIDIA_HDA_ISTRM_COH, ~NVIDIA_HDA_ENABLE_COHBIT,
-					NVIDIA_HDA_ENABLE_COHBIT, 1, true);
-				if (!controller->dma_snooping)
-					break;
-
-				controller->dma_snooping = update_pci_register(controller,
-					NVIDIA_HDA_OSTRM_COH, ~NVIDIA_HDA_ENABLE_COHBIT,
-					NVIDIA_HDA_ENABLE_COHBIT, 1, true);
-
-				break;
-			}
-
-			case PCI_VENDOR_AMD:
-			case PCI_VENDOR_ATI:
-			{
-				controller->dma_snooping = update_pci_register(controller,
-					ATI_HDA_MISC_CNTR2, ATI_HDA_MISC_CNTR2_MASK,
-					ATI_HDA_ENABLE_SNOOP, 1, true);
-				break;
-			}
-
-			case PCI_VENDOR_INTEL:
-				controller->dma_snooping = update_pci_register(controller,
-					INTEL_SCH_HDA_DEVC, ~INTEL_SCH_HDA_DEVC_SNOOP, 0, 2, true);
-				break;
-		}
+	controller->dma_snooping = init_dma_snooping(controller, quirks);
+	if (gDMASnooping >= 0) {
+		// the user knows better
+		controller->dma_snooping = gDMASnooping != 0;
 	}
 
-	dprintf("hda: DMA snooping: %s\n",
-		controller->dma_snooping ? "yes" : "no");
+	dprintf("hda: DMA snooping: %s%s\n",
+		controller->dma_snooping ? "yes" : "no",
+		gDMASnooping >= 0 ? " (set in hda.settings)" : "");
 
 	capabilities = controller->Read16(HDAC_GLOBAL_CAP);
 	controller->num_input_streams = GLOBAL_CAP_INPUT_STREAMS(capabilities);

@@ -231,6 +231,8 @@ private:
 			status_t			_SetNodeOutputFrameRate(float frameRate);
 			void				_UpdateInternalLatency(
 									const media_format& format);
+			bool				_IsOldDefaultRate(int32 parameterID,
+									const void* value, size_t size) const;
 
 private:
 			status_t			fInitStatus;
@@ -259,6 +261,9 @@ private:
 			MultiAudioDevice*	fDevice;
 			BParameterWeb*		fWeb;
 			BMessage			fConfig;
+			bool				fInputRateChosen;
+			bool				fOutputRateChosen;
+				// by the user, as opposed to our default
 };
 
 

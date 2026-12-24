@@ -11,6 +11,16 @@ SimpleTest mixerToy :
 	: be [ TargetLibsupc++ ]
 ;
 
+SimpleTest mixer_resampler_test :
+	mixer_resampler_test.cpp
+
+	Resampler.cpp
+	Interpolate.cpp
+	SincResampler.cpp
+
+	: be [ TargetLibstdc++ ]
+;
+
 # Tell Jam where to find these sources
-SEARCH on [ FGristFiles Resampler.cpp Interpolate.cpp ]
+SEARCH on [ FGristFiles Resampler.cpp Interpolate.cpp SincResampler.cpp ]
 	= [ FDirName $(HAIKU_TOP) src add-ons media media-add-ons mixer ] ;

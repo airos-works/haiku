@@ -19,7 +19,8 @@ uint32 convert_from_sample_rate(float rate);
 uint32 convert_to_media_format(uint32 format);
 int16 convert_to_valid_bits(uint32 format);
 uint32 convert_from_media_format(uint32 format);
-uint32 select_sample_rate(uint32 rate);
+uint32 select_sample_rate(uint32 rates);
+uint32 highest_sample_rate(uint32 rates);
 uint32 select_format(uint32 format);
 
 // device driver interface

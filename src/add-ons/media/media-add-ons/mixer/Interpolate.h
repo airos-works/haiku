@@ -14,7 +14,12 @@ public:
 							Interpolate(uint32 sourceFormat,
 								uint32 destFormat);
 
+	virtual	void			Reset();
+
 			float			fOldSample;
+
+private:
+			float			fSilence;
 };
 
 

@@ -19,6 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <AutoDeleter.h>
+#include <TranslatorSizeHint.h>
+
 #include "avif/avif.h"
 
 #include "ConfigView.h"
@@ -401,69 +404,87 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	void* streamData = malloc(streamSize);
 	if (streamData == NULL)
 		return B_NO_MEMORY;
+	MemoryDeleter streamDataDeleter(streamData);
 
-	if (stream->Read(streamData, streamSize) != streamSize) {
-		free(streamData);
+	if (stream->Read(streamData, streamSize) != streamSize)
 		return B_IO_ERROR;
-	}
 
 	avifDecoder* decoder = avifDecoderCreate();
-	if (decoder == NULL) {
-		free(streamData);
+	if (decoder == NULL)
 		return B_NO_MEMORY;
-	}
+	CObjectDeleter<avifDecoder, void, avifDecoderDestroy>
+		decoderDeleter(decoder);
+
+	const int32 sizeHint = BPrivate::translator_size_hint(ioExtension);
+	system_info info;
+	if (sizeHint == 0 && get_system_info(&info) == B_OK)
+		decoder->maxThreads = min_c((int32)info.cpu_count, 8);
 
 	avifResult setIOMemoryResult = avifDecoderSetIOMemory(decoder,
 		reinterpret_cast<const uint8_t *>(streamData), streamSize);
-	if (setIOMemoryResult != AVIF_RESULT_OK) {
-		free(streamData);
+	if (setIOMemoryResult != AVIF_RESULT_OK)
 		return B_NO_MEMORY;
-	}
 
 	avifResult decodeResult = avifDecoderParse(decoder);
-	if (decodeResult != AVIF_RESULT_OK) {
-		free(streamData);
+	if (decodeResult != AVIF_RESULT_OK)
 		return B_ILLEGAL_DATA;
-	}
 
 	// We don’t support animations yet.
-	if (decoder->imageCount != 1) {
-		free(streamData);
+	if (decoder->imageCount != 1)
 		return B_ILLEGAL_DATA;
-	}
 
 	avifResult nextImageResult = avifDecoderNextImage(decoder);
-	free(streamData);
 	if (nextImageResult != AVIF_RESULT_OK)
 		return B_ILLEGAL_DATA;
 
 	avifImage* image = decoder->image;
+	const uint32 longerSide = max_c(image->width, image->height);
+	if (sizeHint > 0 && longerSide > (uint32)sizeHint) {
+		// Less to convert, and less memory. If the library was built without
+		// scaling, it leaves the image alone.
+		const uint32 fullWidth = image->width;
+		const uint32 fullHeight = image->height;
+		avifDiagnostics diagnostics;
+		avifResult scaleResult = avifImageScale(image,
+			max_c(1, (uint64)fullWidth * sizeHint / longerSide),
+			max_c(1, (uint64)fullHeight * sizeHint / longerSide),
+			&diagnostics);
+		if (scaleResult == AVIF_RESULT_OK) {
+			BPrivate::set_translator_full_size(ioExtension, fullWidth,
+				fullHeight);
+		} else if (scaleResult != AVIF_RESULT_NOT_IMPLEMENTED)
+			return B_ILLEGAL_DATA;
+	}
+
 	int width = image->width;
 	int height = image->height;
-	avifRGBFormat format;
 	uint8_t* pixels;
 	uint32_t rowBytes;
 	color_space colors;
 
+	avifRGBImage rgb = {};
+	CObjectDeleter<avifRGBImage, void, avifRGBImageFreePixels>
+		rgbDeleter(&rgb);
 	bool convertToRGB = true;
 	if (image->alphaPlane) {
-		format = AVIF_RGB_FORMAT_BGRA;
 		colors = B_RGBA32;
 	} else if (image->yuvFormat == AVIF_PIXEL_FORMAT_YUV400) {
 		colors = B_GRAY8;
 		convertToRGB = false;
 	} else {
-		format = AVIF_RGB_FORMAT_BGR;
-		colors = B_RGB24;
+		// Not B_RGB24: libavif puts no padding at the end of a row, and a
+		// BBitmap needs rows of a multiple of four bytes.
+		colors = B_RGB32;
 	}
 
 	if (convertToRGB) {
-		avifRGBImage rgb;
 		avifRGBImageSetDefaults(&rgb, image);
 		rgb.depth = 8;
-		rgb.format = format;
+		rgb.format = AVIF_RGB_FORMAT_BGRA;
+		rgb.maxThreads = decoder->maxThreads;
 
-		avifRGBImageAllocatePixels(&rgb);
+		if (avifRGBImageAllocatePixels(&rgb) != AVIF_RESULT_OK)
+			return B_NO_MEMORY;
 		avifResult conversionResult = avifImageYUVToRGB(image, &rgb);
 		if (conversionResult != AVIF_RESULT_OK)
 			return B_ILLEGAL_DATA;
@@ -482,12 +503,14 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 		rowBytes = image->yuvRowBytes[0];
 	}
 
-	uint32 dataSize = rowBytes * height;
+	// The rows of a gray image that was scaled may not be padded either.
+	const uint32 bitmapRowBytes = (rowBytes + 3) & ~3;
+	uint32 dataSize = bitmapRowBytes * height;
 
 	TranslatorBitmap bitmapHeader;
 	bitmapHeader.magic = B_TRANSLATOR_BITMAP;
 	bitmapHeader.bounds.Set(0, 0, width - 1, height - 1);
-	bitmapHeader.rowBytes = rowBytes;
+	bitmapHeader.rowBytes = bitmapRowBytes;
 	bitmapHeader.colors = colors;
 	bitmapHeader.dataSize = dataSize;
 
@@ -510,9 +533,19 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	if (headerOnly)
 		return B_OK;
 
-	bytesWritten = target->Write(pixels, dataSize);
-	if (bytesWritten < B_OK)
-		return bytesWritten;
+	if (bitmapRowBytes == rowBytes) {
+		bytesWritten = target->Write(pixels, dataSize);
+		return bytesWritten < B_OK ? bytesWritten : B_OK;
+	}
+
+	const uint32 padding = 0;
+	for (int y = 0; y < height; y++) {
+		bytesWritten = target->Write(pixels + (size_t)y * rowBytes, rowBytes);
+		if (bytesWritten >= B_OK)
+			bytesWritten = target->Write(&padding, bitmapRowBytes - rowBytes);
+		if (bytesWritten < B_OK)
+			return bytesWritten;
+	}
 	return B_OK;
 }
 

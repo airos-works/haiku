@@ -16,6 +16,7 @@
 #include <BufferIO.h>
 #include <Messenger.h>
 #include <TranslatorRoster.h>
+#include <TranslatorSizeHint.h>
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -254,6 +255,19 @@ RAWTranslator::DerivedTranslate(BPositionIO* stream,
 
 			if (imageIndex < 0 || imageIndex >= (int32)raw.CountImages())
 				status = B_BAD_VALUE;
+		}
+
+		const int32 sizeHint = BPrivate::translator_size_hint(settings);
+		image_data_info full;
+		if (status == B_OK && sizeHint > 0
+			&& raw.ImageAt(imageIndex, full) == B_OK && full.is_raw
+			&& (max_c(full.output_width, full.output_height) + 1) / 2
+				>= (uint32)sizeHint) {
+			// One pixel from each group of four sensors: nothing has to be
+			// interpolated, which is what takes the time.
+			raw.SetHalfSize(true);
+			BPrivate::set_translator_full_size(settings, full.output_width,
+				full.output_height);
 		}
 		if (status == B_OK && !headerOnly)
 			status = raw.ReadImageAt(imageIndex, buffer, bufferSize);

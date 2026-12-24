@@ -17,7 +17,9 @@
 #include "Interpolate.h"
 #include "MixerInput.h"
 #include "MixerUtils.h"
+#include "MixerSettings.h"
 #include "Resampler.h"
+#include "SincResampler.h"
 
 
 MixerInput::MixerInput(MixerCore* core, const media_input& input,
@@ -137,8 +139,7 @@ MixerInput::BufferReceived(BBuffer* buffer)
 	data = buffer->Data();
 	size = buffer->SizeUsed();
 	start = buffer->Header()->start_time;
-	buffer_duration = duration_for_frames(fInput.format.u.raw_audio.frame_rate,
-		size / bytes_per_frame(fInput.format.u.raw_audio));
+	buffer_duration = BufferDuration(size);
 	if (start < 0) {
 		ERROR("MixerInput::BufferReceived: buffer with negative start time of "
 			"%lld dropped\n", start);
@@ -200,10 +201,25 @@ MixerInput::BufferReceived(BBuffer* buffer)
 						out_frames++;
 					} else {
 						// buffer more than 10% of buffer duration too late
-						// TODO: zerofill buffer
+						// What is between it and the last one is old data
+						// that was played before.
+						if (start - fLastDataAvailableTime
+								>= MixBufferDuration()) {
+							_ClearMixBuffer(0, fMixBufferFrameCount);
+						} else if (expected_frame <= offset)
+							_ClearMixBuffer(expected_frame, offset);
+						else {
+							_ClearMixBuffer(expected_frame,
+								fMixBufferFrameCount);
+							_ClearMixBuffer(0, offset);
+						}
 						printf("MAJOR glitch, buffer too late, time delta "
 							"%" B_PRIdBIGTIME "\n", start
 							- fLastDataAvailableTime);
+						// The resampler still has the end of the last buffer,
+						// which would be heard as a click here.
+						for (int i = 0; i < fInputChannelCount; i++)
+							fResampler[i]->Reset();
 					}
 				} else { // start <= fLastDataAvailableTime
 					// the new buffer is too early
@@ -345,10 +361,27 @@ MixerInput::UpdateResamplingAlgorithm()
 		delete[] fResampler;
 	}
 	// create resamplers
+	const float inputRate = fInput.format.u.raw_audio.frame_rate;
+	const int algorithm = fCore->Settings()->ResamplingAlgorithm();
 	fResampler = new Resampler*[fInputChannelCount];
 	for (int i = 0; i < fInputChannelCount; i++) {
-		switch (fCore->Settings()->ResamplingAlgorithm()) {
-			case 2:
+		// At the same rate, there is only the sample format to convert, and
+		// without an output, nothing at all yet.
+		if (algorithm == kResampleSinc && fMixBufferFrameRate > 0
+			&& inputRate != fMixBufferFrameRate) {
+			SincResampler* resampler = new SincResampler(
+				fInput.format.u.raw_audio.format, inputRate,
+				fMixBufferFrameRate);
+			if (resampler->InitCheck() == B_OK) {
+				fResampler[i] = resampler;
+				continue;
+			}
+			delete resampler;
+		}
+
+		switch (algorithm) {
+			case kResampleLinear:
+			case kResampleSinc:
 				fResampler[i] = new Interpolate(
 					fInput.format.u.raw_audio.format,
 					media_raw_audio_format::B_AUDIO_FLOAT);
@@ -695,14 +728,43 @@ MixerInput::IsEnabled()
 }
 
 
+bigtime_t
+MixerInput::BufferDuration(size_t size) const
+{
+	return duration_for_frames(fInput.format.u.raw_audio.frame_rate,
+		size / bytes_per_frame(fInput.format.u.raw_audio));
+}
+
+
+bigtime_t
+MixerInput::MixBufferDuration() const
+{
+	if (fMixBufferFrameRate <= 0)
+		return 0;
+	return duration_for_frames(fMixBufferFrameRate, fMixBufferFrameCount);
+}
+
+
+void
+MixerInput::_ClearMixBuffer(int32 fromFrame, int32 toFrame)
+{
+	memset(fMixBuffer + fromFrame * fInputChannelCount, 0,
+		(toFrame - fromFrame) * fInputChannelCount * sizeof(float));
+}
+
+
 void
 MixerInput::SetMixBufferFormat(int32 framerate, int32 frames)
 {
 	TRACE("MixerInput::SetMixBufferFormat: framerate %ld, frames %ld\n",
 		framerate, frames);
 
+	bool rateChanged = framerate != fMixBufferFrameRate;
 	fMixBufferFrameRate = framerate;
 	fDebugMixBufferFrames = frames;
+
+	if (rateChanged)
+		UpdateResamplingAlgorithm();
 
 	// frames and/or framerate can be 0 (if no output is connected)
 	if (framerate == 0 || frames == 0) {
@@ -730,8 +792,11 @@ MixerInput::SetMixBufferFormat(int32 framerate, int32 frames)
 		fInput.format.u.raw_audio.frame_rate,
 		frames_per_buffer(fInput.format.u.raw_audio));
 	bigtime_t outputBufferLength = duration_for_frames(framerate, frames);
+	// One output buffer more than needed: buffers that come early are then
+	// stored at once (MixerCore::HasRoomFor()).
 	bigtime_t mixerBufferLength
-		= max_c(3 * inputBufferLength, 2 * outputBufferLength);
+		= max_c(3 * inputBufferLength, 2 * outputBufferLength)
+			+ outputBufferLength;
 	int temp = frames_for_duration(framerate, mixerBufferLength);
 	fMixBufferFrameCount = ((temp / frames) + 1) * frames;
 

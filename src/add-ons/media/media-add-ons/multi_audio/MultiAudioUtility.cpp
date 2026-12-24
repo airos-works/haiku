@@ -123,15 +123,37 @@ convert_from_media_format(uint32 format)
 }
 
 
+/*!	The rate a device runs at unless the user has chosen another one in the
+	Media preferences: 48 kHz, the rate of films, calls and most hardware.
+	It covers all one can hear. The highest rate the device offers, used here
+	before, costs the conversion to it and four times the memory traffic (at
+	192 kHz) for as long as anything plays, and adds nothing.
+*/
 uint32
-select_sample_rate(uint32 rate)
+select_sample_rate(uint32 rates)
 {
-	// highest rate
-	uint32 crate = B_SR_1536000;
-	while (crate != 0) {
-		if (rate & crate)
-			return crate;
-		crate >>= 1;
+	if ((rates & B_SR_48000) != 0)
+		return B_SR_48000;
+	if ((rates & B_SR_44100) != 0)
+		return B_SR_44100;
+
+	// the next higher one, or else the best there is
+	for (uint32 rate = B_SR_48000; rate <= B_SR_1536000; rate <<= 1) {
+		if ((rates & rate) != 0)
+			return rate;
+	}
+	return highest_sample_rate(rates);
+}
+
+
+uint32
+highest_sample_rate(uint32 rates)
+{
+	uint32 rate = B_SR_1536000;
+	while (rate != 0) {
+		if ((rates & rate) != 0)
+			return rate;
+		rate >>= 1;
 	}
 	return 0;
 }

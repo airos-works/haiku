@@ -16,6 +16,13 @@ class MixerOutput;
 
 #define MAX_INPUT_SETTINGS	50
 
+// MixerSettings::ResamplingAlgorithm()
+enum {
+	kResampleDropRepeat		= 0,
+	kResampleLinear			= 2,
+	kResampleSinc			= 4
+};
+
 class MixerSettings {
 	public:
 										MixerSettings();

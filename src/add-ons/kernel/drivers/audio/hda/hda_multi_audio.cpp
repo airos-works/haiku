@@ -83,6 +83,10 @@ static struct {
 	int32 record_buffer_count;
 } requested_settings;
 
+int32 gDMASnooping = -1;
+	// whether the controllers' DMA sees the CPU's caches: 1 or 0 if the
+	// settings say so ("dma_snooping on"), -1 if it is up to the driver
+
 
 void
 get_settings_from_file()
@@ -95,8 +99,10 @@ get_settings_from_file()
 	dprintf("looking for settings file\n");
 
 	void *settings_handle = load_driver_settings(HDA_SETTINGS);
-	if (settings_handle == NULL)
+	if (settings_handle == NULL) {
+		gDMASnooping = -1;
 		return;
+	}
 
 	item = get_driver_parameter (settings_handle, "play_buffer_frames", NULL,
 		NULL);
@@ -129,6 +135,16 @@ get_settings_from_file()
 		if (*end == '\0')
 			requested_settings.record_buffer_count = value;
 	}
+
+	// For a controller that crackles because it does not see the caches
+	// although the driver believes it does ("off"), or the other way round.
+	// Set in one go: another controller may be starting at the same time.
+	item = get_driver_parameter(settings_handle, "dma_snooping", NULL, NULL);
+	if (item != NULL) {
+		gDMASnooping = get_driver_boolean_parameter(settings_handle,
+			"dma_snooping", true, true) ? 1 : 0;
+	} else
+		gDMASnooping = -1;
 
 	unload_driver_settings(settings_handle);
 }

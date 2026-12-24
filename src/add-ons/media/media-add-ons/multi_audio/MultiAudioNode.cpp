@@ -37,6 +37,11 @@
 #define PARAMETER_ID_OUTPUT_FREQUENCY	2
 
 
+// In a saved configuration: the sample rates in it are the user's choice. Those
+// without it hold whatever rate the device ran at.
+static const char* const kRatesChosenField = "ratesChosen";
+
+
 // Bytes in one device record buffer for a capture output of this format.
 // Each output carries only its own channels, so this must use the output's
 // channel count: sizing it for the whole device (all input channels) made a
@@ -209,7 +214,9 @@ MultiAudioNode::MultiAudioNode(BMediaAddOn* addon, const char* name,
 	fThread(-1),
 	fDevice(device),
 	fWeb(NULL),
-	fConfig()
+	fConfig(),
+	fInputRateChosen(false),
+	fOutputRateChosen(false)
 {
 	CALLED();
 	fInitStatus = B_NO_INIT;
@@ -542,7 +549,8 @@ MultiAudioNode::NodeRegistered()
 	ssize_t size;
 	while (fConfig.FindInt32("parameterID", index, &parameterID) == B_OK) {
 		if (fConfig.FindData("parameterData", B_RAW_TYPE, index, &data, &size)
-				== B_OK) {
+				== B_OK
+			&& !_IsOldDefaultRate(parameterID, data, size)) {
 			SetParameterValue(parameterID, TimeSource()->Now(), data, size);
 		}
 		index++;
@@ -1524,7 +1532,11 @@ MultiAudioNode::SetParameterValue(int32 id, bigtime_t performanceTime,
 			return;
 		memcpy(&rate, value, sizeof(rate));
 
-		if (rate == fOutputPreferredFormat.u.raw_audio.frame_rate)
+		if ((fDevice->Description().output_rates & rate) == 0)
+			return;
+		fOutputRateChosen = true;
+		if (rate == fDevice->FormatInfo().output.rate
+			&& id != PARAMETER_ID_INPUT_FREQUENCY)
 			return;
 
 		// create a cookie RequestCompleted() can get the old frame rate from,
@@ -1576,7 +1588,10 @@ MultiAudioNode::SetParameterValue(int32 id, bigtime_t performanceTime,
 			return;
 		memcpy(&rate, value, sizeof(rate));
 
-		if (rate == fInputPreferredFormat.u.raw_audio.frame_rate)
+		if ((fDevice->Description().input_rates & rate) == 0)
+			return;
+		fInputRateChosen = true;
+		if (rate == fDevice->FormatInfo().input.rate)
 			return;
 
 		// create a cookie RequestCompleted() can get the old frame rate from,
@@ -2104,6 +2119,30 @@ MultiAudioNode::_FillNextBuffer(node_input& input, BBuffer* buffer)
 	if (input.fResampler != NULL) {
 		size_t srcStride = channelCount * inputSampleSize;
 
+		// The usual device takes the channels interleaved, just as the buffer
+		// holds them. Then convert all of them in one go: going over the
+		// device's buffer once per channel writes every piece of it as often,
+		// which is slow where the buffer is not cached.
+		size_t outputSampleSize = input.fFormat.u.raw_audio.format
+			& media_raw_audio_format::B_AUDIO_SIZE_MASK;
+		char* base = _PlaybackBuffer(input.fBufferCycle, input.fChannelId);
+		bool interleaved = true;
+		for (uint32 channel = 0; channel < channelCount; channel++) {
+			if (_PlaybackBuffer(input.fBufferCycle, input.fChannelId + channel)
+					!= base + channel * outputSampleSize
+				|| _PlaybackStride(input.fBufferCycle,
+						input.fChannelId + channel)
+					!= channelCount * outputSampleSize) {
+				interleaved = false;
+				break;
+			}
+		}
+		if (interleaved) {
+			input.fResampler->Resample(buffer->Data(), inputSampleSize, base,
+				outputSampleSize, bufferSize * channelCount);
+			return;
+		}
+
 		for (uint32 channel = 0; channel < channelCount; channel++) {
 			char* src = (char*)buffer->Data() + channel * inputSampleSize;
 			char* dst = _PlaybackBuffer(input.fBufferCycle,
@@ -2318,6 +2357,14 @@ MultiAudioNode::GetConfigurationFor(BMessage* message)
 			&& parameter->Type() != BParameter::B_DISCRETE_PARAMETER)
 			continue;
 
+		// Our default is not a setting: saved as one, it could never be
+		// changed again.
+		if ((parameter->ID() == PARAMETER_ID_INPUT_FREQUENCY
+				&& !fInputRateChosen)
+			|| (parameter->ID() == PARAMETER_ID_OUTPUT_FREQUENCY
+				&& !fOutputRateChosen))
+			continue;
+
 		PRINT(("getting parameter %" B_PRIi32 "\n", parameter->ID()));
 		size_t size = bufferSize;
 		bigtime_t lastChange;
@@ -2339,9 +2386,37 @@ MultiAudioNode::GetConfigurationFor(BMessage* message)
 		}
 	}
 
+	message->AddBool(kRatesChosenField, true);
+
 	free(buffer);
 	PRINT_OBJECT(*message);
 	return B_OK;
+}
+
+
+/*!	Whether the value is a sample rate that was saved without the user having
+	chosen it: up to December 2026 a device ran at its highest rate, and that
+	was saved with everything else. A user who did choose the highest one can't
+	be told from that, and has to do it once more.
+*/
+bool
+MultiAudioNode::_IsOldDefaultRate(int32 parameterID, const void* value,
+	size_t size) const
+{
+	uint32 rates;
+	if (parameterID == PARAMETER_ID_INPUT_FREQUENCY)
+		rates = fDevice->Description().input_rates;
+	else if (parameterID == PARAMETER_ID_OUTPUT_FREQUENCY)
+		rates = fDevice->Description().output_rates;
+	else
+		return false;
+
+	uint32 rate;
+	if (fConfig.HasBool(kRatesChosenField) || size != sizeof(rate))
+		return false;
+
+	memcpy(&rate, value, sizeof(rate));
+	return rate == MultiAudio::highest_sample_rate(rates);
 }
 
 

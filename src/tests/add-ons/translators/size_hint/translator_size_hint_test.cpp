@@ -1,0 +1,517 @@
+/*
+ * Copyright 2026 Haiku, Inc. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ */
+
+
+/*!	Reads generated pictures with the translators, at full size and with
+	B_TRANSLATOR_EXT_SIZE_HINT, and compares: the small one has to be the same
+	picture, the same way up, and at least as large as asked for. Also reads
+	damaged files, and looks for memory that is not freed.
+*/
+
+
+#include <math.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <initializer_list>
+#include <string>
+#include <vector>
+
+#include <Application.h>
+#include <Bitmap.h>
+#include <BitmapStream.h>
+#include <DataIO.h>
+#include <OS.h>
+#include <TranslatorFormats.h>
+#include <TranslatorRoster.h>
+
+#include <TranslatorSizeHint.h>
+
+
+#ifndef B_AVIF_FORMAT
+#	define B_AVIF_FORMAT 'AVIF'
+#endif
+
+typedef std::vector<uint8> Data;
+
+static int32 sChecks = 0;
+static int32 sFailures = 0;
+
+
+static bool
+check(bool ok, const char* format, ...)
+{
+	sChecks++;
+	if (ok)
+		return true;
+
+	sFailures++;
+	printf("FAILED: ");
+	va_list args;
+	va_start(args, format);
+	vprintf(format, args);
+	va_end(args);
+	printf("\n");
+	return false;
+}
+
+
+struct Picture {
+	int32	width;
+	int32	height;
+	int32	fullWidth;
+	int32	fullHeight;
+	std::vector<float> pixels;
+		// blue, green, red
+
+	const float* At(int32 x, int32 y) const
+	{
+		return &pixels[(size_t)(y * width + x) * 3];
+	}
+};
+
+
+static status_t
+watchdog(void*)
+{
+	snooze(120000000);
+	printf("FAILED: timed out\n");
+	fflush(stdout);
+	_exit(1);
+	return B_OK;
+}
+
+
+/*!	Different in each corner, with an edge, and smooth otherwise. */
+static BBitmap*
+create_picture(int32 width, int32 height, bool gray)
+{
+	BBitmap* bitmap = new BBitmap(BRect(0, 0, width - 1, height - 1),
+		gray ? B_GRAY8 : B_RGB32);
+	for (int32 y = 0; y < height; y++) {
+		uint8* row = (uint8*)bitmap->Bits() + y * bitmap->BytesPerRow();
+		for (int32 x = 0; x < width; x++) {
+			float u = (float)x / width;
+			float v = (float)y / height;
+			float red = 230 * u;
+			float green = 230 * v;
+			float blue = 120 + 80 * sinf(u * 9) * cosf(v * 7);
+			if (u < 0.3 && v < 0.2)
+				red = green = blue = 240;
+			if (gray)
+				row[x] = (uint8)((red + green + blue) / 3);
+			else {
+				row[x * 4] = (uint8)blue;
+				row[x * 4 + 1] = (uint8)green;
+				row[x * 4 + 2] = (uint8)red;
+				row[x * 4 + 3] = 255;
+			}
+		}
+	}
+	return bitmap;
+}
+
+
+static status_t
+encode(int32 width, int32 height, bool gray, uint32 type, Data& data)
+{
+	BBitmapStream stream(create_picture(width, height, gray));
+	BMallocIO output;
+	status_t status = BTranslatorRoster::Default()->Translate(&stream, NULL,
+		NULL, &output, type);
+	if (status != B_OK)
+		return status;
+	const uint8* buffer = (const uint8*)output.Buffer();
+	data.assign(buffer, buffer + output.BufferLength());
+	return B_OK;
+}
+
+
+static status_t
+decode(const Data& data, int32 hint, Picture* picture)
+{
+	BMemoryIO input(data.data(), data.size());
+	BMessage options;
+	if (hint > 0)
+		options.AddInt32(B_TRANSLATOR_EXT_SIZE_HINT, hint);
+
+	BBitmapStream stream;
+	status_t status = BTranslatorRoster::Default()->Translate(&input, NULL,
+		hint > 0 ? &options : NULL, &stream, B_TRANSLATOR_BITMAP);
+	if (status != B_OK)
+		return status;
+	BBitmap* bitmap = NULL;
+	status = stream.DetachBitmap(&bitmap);
+	if (status != B_OK)
+		return status;
+
+	if (picture != NULL) {
+		picture->width = bitmap->Bounds().IntegerWidth() + 1;
+		picture->height = bitmap->Bounds().IntegerHeight() + 1;
+		picture->fullWidth = options.GetInt32(B_TRANSLATOR_EXT_FULL_WIDTH,
+			picture->width);
+		picture->fullHeight = options.GetInt32(B_TRANSLATOR_EXT_FULL_HEIGHT,
+			picture->height);
+		picture->pixels.resize((size_t)picture->width * picture->height * 3);
+
+		int32 pixelSize = 4;
+		if (bitmap->ColorSpace() == B_RGB24)
+			pixelSize = 3;
+		else if (bitmap->ColorSpace() == B_GRAY8)
+			pixelSize = 1;
+		float* to = picture->pixels.data();
+		for (int32 y = 0; y < picture->height; y++) {
+			const uint8* from = (const uint8*)bitmap->Bits()
+				+ y * bitmap->BytesPerRow();
+			for (int32 x = 0; x < picture->width; x++) {
+				for (int32 i = 0; i < 3; i++)
+					*to++ = from[pixelSize == 1 ? 0 : i];
+				from += pixelSize;
+			}
+		}
+	}
+	delete bitmap;
+	return B_OK;
+}
+
+
+/*!	The mean of the picture's pixels in the given part (0 to 1) of it. */
+static void
+average(const Picture& picture, float left, float top, float right,
+	float bottom, float* color)
+{
+	int32 x0 = (int32)(left * picture.width);
+	int32 y0 = (int32)(top * picture.height);
+	int32 x1 = max_c(x0 + 1, (int32)(right * picture.width));
+	int32 y1 = max_c(y0 + 1, (int32)(bottom * picture.height));
+	color[0] = color[1] = color[2] = 0;
+	for (int32 y = y0; y < y1; y++) {
+		for (int32 x = x0; x < x1; x++) {
+			for (int32 i = 0; i < 3; i++)
+				color[i] += picture.At(x, y)[i];
+		}
+	}
+	for (int32 i = 0; i < 3; i++)
+		color[i] /= (x1 - x0) * (y1 - y0);
+}
+
+
+static void
+compare(const Picture& full, const Picture& small, const char* name)
+{
+	// 32 fields along either side
+	const int32 kFields = 32;
+	double sum = 0;
+	double worst = 0;
+	for (int32 y = 0; y < kFields; y++) {
+		for (int32 x = 0; x < kFields; x++) {
+			float a[3];
+			float b[3];
+			average(full, (float)x / kFields, (float)y / kFields,
+				(float)(x + 1) / kFields, (float)(y + 1) / kFields, a);
+			average(small, (float)x / kFields, (float)y / kFields,
+				(float)(x + 1) / kFields, (float)(y + 1) / kFields, b);
+			for (int32 i = 0; i < 3; i++) {
+				double difference = fabs(a[i] - b[i]);
+				sum += difference;
+				worst = max_c(worst, difference);
+			}
+		}
+	}
+	sum /= kFields * kFields * 3;
+	// fields with a part of the edge differ by as much as it is off by a part
+	// of a pixel
+	check(sum < 1.5, "%s: mean difference %g of 255", name, sum);
+	check(worst < 40, "%s: largest difference %g of 255", name, worst);
+}
+
+
+static void
+test_picture(const Data& data, int32 width, int32 height, const char* name,
+	bool scales)
+{
+	Picture full;
+	status_t status = decode(data, 0, &full);
+	if (!check(status == B_OK, "%s: full size: %s", name, strerror(status)))
+		return;
+	check(full.width == width && full.height == height,
+		"%s: full size is %d x %d", name, (int)full.width, (int)full.height);
+
+	static const int32 kHints[] = { 1, 100, 256, 5000 };
+	for (size_t i = 0; i < B_COUNT_OF(kHints); i++) {
+		const int32 hint = kHints[i];
+		Picture small;
+		status = decode(data, hint, &small);
+		if (!check(status == B_OK, "%s: hint %d: %s", name, (int)hint,
+				strerror(status)))
+			continue;
+
+		const int32 longer = max_c(small.width, small.height);
+		check(longer >= min_c(hint, max_c(width, height)),
+			"%s: hint %d gave %d x %d", name, (int)hint, (int)small.width,
+			(int)small.height);
+		check(small.fullWidth == width && small.fullHeight == height,
+			"%s: hint %d: size of the picture is %d x %d", name, (int)hint,
+			(int)small.fullWidth, (int)small.fullHeight);
+		// each side is rounded to a pixel
+		check(fabs((double)small.width * height / width - small.height) <= 1.01
+				|| fabs((double)small.height * width / height - small.width)
+					<= 1.01,
+			"%s: hint %d gave %d x %d", name, (int)hint, (int)small.width,
+			(int)small.height);
+		if (scales && hint == 256) {
+			check(longer <= 2 * hint + 1, "%s: hint %d gave %d x %d", name,
+				(int)hint, (int)small.width, (int)small.height);
+		}
+		if (longer >= 256) {
+			char title[100];
+			snprintf(title, sizeof(title), "%s, %d x %d", name,
+				(int)small.width, (int)small.height);
+			compare(full, small, title);
+		}
+	}
+}
+
+
+/*!	Puts an EXIF segment with nothing but the orientation behind the first two
+	bytes of the JPEG file.
+*/
+static Data
+with_orientation(const Data& data, uint8 orientation)
+{
+	const uint8 segment[] = { 0xff, 0xe1, 0, 34, 'E', 'x', 'i', 'f', 0, 0,
+		'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0,
+		orientation, 0, 0, 0, 0, 0, 0, 0 };
+	Data result(data.begin(), data.begin() + 2);
+	result.insert(result.end(), segment, segment + sizeof(segment));
+	result.insert(result.end(), data.begin() + 2, data.end());
+	return result;
+}
+
+
+static void
+test_orientation(const Data& data, const char* name)
+{
+	Picture upright;
+	if (!check(decode(data, 0, &upright) == B_OK, "%s: not read", name))
+		return;
+
+	for (int32 orientation = 0; orientation <= 9; orientation++) {
+		Data turned = with_orientation(data, orientation);
+		const int32 effective
+			= orientation < 1 || orientation > 8 ? 1 : orientation;
+		const int32 width = effective > 4 ? upright.height : upright.width;
+		const int32 height = effective > 4 ? upright.width : upright.height;
+		char title[100];
+		snprintf(title, sizeof(title), "%s, orientation %d", name,
+			(int)orientation);
+
+		Picture picture;
+		if (!check(decode(turned, 0, &picture) == B_OK, "%s: not read", title))
+			continue;
+		if (!check(picture.width == width && picture.height == height,
+				"%s: %d x %d", title, (int)picture.width, (int)picture.height))
+			continue;
+
+		// The full size has to have the very same pixels.
+		int32 different = 0;
+		for (int32 y = 0; y < height; y++) {
+			for (int32 x = 0; x < width; x++) {
+				// EXIF 2.3, 4.6.4: where row 0 and column 0 are
+				int32 fromX = x;
+				int32 fromY = y;
+				switch (effective) {
+					case 2: fromX = width - 1 - x; break;
+					case 3: fromX = width - 1 - x; fromY = height - 1 - y;
+						break;
+					case 4: fromY = height - 1 - y; break;
+					case 5: fromX = y; fromY = x; break;
+					case 6: fromX = y; fromY = width - 1 - x; break;
+					case 7: fromX = height - 1 - y; fromY = width - 1 - x;
+						break;
+					case 8: fromX = height - 1 - y; fromY = x; break;
+				}
+				if (memcmp(picture.At(x, y), upright.At(fromX, fromY),
+						3 * sizeof(float)) != 0)
+					different++;
+			}
+		}
+		check(different == 0, "%s: %d pixels are wrong", title,
+			(int)different);
+
+		test_picture(turned, width, height, title, true);
+	}
+}
+
+
+static void
+test_damaged(const Data& data, const char* name)
+{
+	// The result does not matter, only that there is one.
+	int32 readable = 0;
+	int32 count = 0;
+	for (int32 i = 0; i < 24; i++) {
+		Data damaged(data);
+		if (i < 12)
+			damaged.resize(data.size() * i / 12);
+		else {
+			srand(i);
+			for (int32 j = 0; j < 20; j++)
+				damaged[rand() % damaged.size()] = rand();
+		}
+		for (int32 hint = 0; hint <= 256; hint += 256) {
+			count++;
+			if (decode(damaged, hint, NULL) == B_OK)
+				readable++;
+		}
+	}
+	sChecks++;
+	printf("%s: %d damaged files, %d read in part\n", name, (int)count,
+		(int)readable);
+}
+
+
+/*!	A valid JPEG file with two components, whose meaning nobody knows. There are
+	fewer bytes in it for each pixel than in a bitmap.
+*/
+static void
+test_two_components()
+{
+	const int32 size = 512;
+	Data data;
+	auto add = [&](std::initializer_list<int> bytes) {
+		for (int byte : bytes)
+			data.push_back(byte);
+	};
+	add({ 0xff, 0xd8, 0xff, 0xdb, 0, 67, 0 });
+	data.insert(data.end(), 64, 1);
+	add({ 0xff, 0xc0, 0, 14, 8, size >> 8, size & 0xff, size >> 8, size & 0xff,
+		2, 1, 0x11, 0, 2, 0x11, 0 });
+	// one code of one bit each: no difference to the last block, end of block
+	for (int table = 0; table <= 0x10; table += 0x10) {
+		add({ 0xff, 0xc4, 0, 20, table, 1 });
+		data.insert(data.end(), 15, 0);
+		add({ 0 });
+	}
+	add({ 0xff, 0xda, 0, 10, 2, 1, 0, 2, 0, 0, 63, 0 });
+	data.insert(data.end(), size / 8 * size / 8 * 4 / 8, 0);
+	add({ 0xff, 0xd9 });
+
+	for (int32 hint = 0; hint <= 256; hint += 256) {
+		check(decode(data, hint, NULL) != B_OK,
+			"JPEG with two components, hint %d: was read", (int)hint);
+	}
+}
+
+
+static int64
+team_memory()
+{
+	int64 size = 0;
+	ssize_t cookie = 0;
+	area_info info;
+	while (get_next_area_info(B_CURRENT_TEAM, &cookie, &info) == B_OK)
+		size += info.ram_size;
+	return size;
+}
+
+
+static void
+test_leak(const Data& data, int32 width, int32 height, const char* name)
+{
+	for (int32 hint = 0; hint <= 256; hint += 256) {
+		for (int32 i = 0; i < 5; i++)
+			decode(data, hint, NULL);
+		int64 before = team_memory();
+		const int32 kRounds = 20;
+		for (int32 i = 0; i < kRounds; i++)
+			decode(data, hint, NULL);
+		int64 perRound = (team_memory() - before) / kRounds;
+		printf("%s, hint %d: %" B_PRId64 " bytes more for each time it is read"
+			"\n", name, (int)hint, perRound);
+		check(perRound < width * height / 4, "%s: hint %d leaks", name,
+			(int)hint);
+	}
+}
+
+
+int
+main()
+{
+	disable_debugger(1);
+	resume_thread(spawn_thread(watchdog, "watchdog", B_NORMAL_PRIORITY, NULL));
+
+	BApplication app("application/x-vnd.Haiku-translator_size_hint_test");
+
+	static const struct {
+		const char*	name;
+		uint32		type;
+		bool		gray;
+	} kFormats[] = {
+		{ "JPEG", B_JPEG_FORMAT, false },
+		{ "gray JPEG", B_JPEG_FORMAT, true },
+		{ "WebP", B_WEBP_FORMAT, false },
+		{ "AVIF", B_AVIF_FORMAT, false },
+		{ "PNG", B_PNG_FORMAT, false }
+	};
+
+	for (size_t i = 0; i < B_COUNT_OF(kFormats); i++) {
+		const char* name = kFormats[i].name;
+		Data data;
+		status_t status = encode(1200, 800, kFormats[i].gray, kFormats[i].type,
+			data);
+		if (status != B_OK) {
+			printf("%s: skipped, can't write it: %s\n", name, strerror(status));
+			continue;
+		}
+
+		const bool scales = kFormats[i].type != B_PNG_FORMAT;
+		test_picture(data, 1200, 800, name, scales);
+		if (kFormats[i].type == B_JPEG_FORMAT) {
+			Data narrow;
+			if (encode(701, 523, kFormats[i].gray, B_JPEG_FORMAT, narrow)
+					== B_OK)
+				test_orientation(narrow, name);
+		}
+		test_damaged(data, name);
+		test_leak(data, 1200, 800, name);
+
+		static const int32 kSizes[][2] = { { 1, 1 }, { 3, 2 }, { 1, 3000 },
+			{ 1001, 7 }, { 257, 255 }, { 1003, 1501 } };
+		for (size_t j = 0; j < B_COUNT_OF(kSizes); j++) {
+			const int32 width = kSizes[j][0];
+			const int32 height = kSizes[j][1];
+			if (encode(width, height, kFormats[i].gray, kFormats[i].type, data)
+					!= B_OK) {
+				printf("%s, %d x %d: skipped, can't write it\n", name,
+					(int)width, (int)height);
+				continue;
+			}
+			char title[100];
+			snprintf(title, sizeof(title), "%s, %d x %d", name, (int)width,
+				(int)height);
+			Picture picture;
+			status = decode(data, 0, &picture);
+			check(status == B_OK && picture.width == width
+				&& picture.height == height, "%s: %s", title, strerror(status));
+			Picture small;
+			status = decode(data, 256, &small);
+			check(status == B_OK && small.fullWidth == width
+				&& small.fullHeight == height
+				&& max_c(small.width, small.height)
+					>= min_c(256, max_c(width, height)),
+				"%s: with a hint: %s, %d x %d", title, strerror(status),
+				(int)small.width, (int)small.height);
+		}
+	}
+
+	test_two_components();
+
+	printf("%d checks, %d failures\n", (int)sChecks, (int)sFailures);
+	return sFailures == 0 ? 0 : 1;
+}
