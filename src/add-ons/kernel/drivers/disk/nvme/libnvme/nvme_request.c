@@ -33,28 +33,30 @@
 
 #include "nvme_internal.h"
 
+#include <malloc.h>
+
 /*
- * Allocate a request descriptor from the queue pair free list.
+ * Allocate a request descriptor from the queue pair free list. Each stands for
+ * one command ID, so a request that was allocated can be submitted as well.
  */
 static struct nvme_request *nvme_alloc_request(struct nvme_qpair *qpair)
 {
 	struct nvme_request *req;
+	cpu_status state;
 
-	pthread_mutex_lock(&qpair->lock);
+	state = nvme_queue_lock_lock(&qpair->lock);
 
-	req = STAILQ_FIRST(&qpair->free_req);
-	if (req) {
-		STAILQ_REMOVE_HEAD(&qpair->free_req, stailq);
-		memset(&req->cmd, 0, sizeof(struct nvme_cmd));
-	}
+	req = LIST_FIRST(&qpair->free_req);
+	if (req)
+		LIST_REMOVE(req, list);
 
-	pthread_mutex_unlock(&qpair->lock);
+	nvme_queue_lock_unlock(&qpair->lock, state);
 
 	return req;
 }
 
-static void nvme_request_cb_complete_child(void *child_arg,
-					   const struct nvme_cpl *cpl)
+void nvme_request_cb_complete_child(void *child_arg,
+				    const struct nvme_cpl *cpl)
 {
 	struct nvme_request *child = child_arg;
 	struct nvme_request *parent = child->parent;
@@ -76,31 +78,52 @@ void nvme_request_completion_poll_cb(void *arg, const struct nvme_cpl *cpl)
 	struct nvme_completion_poll_status *status = arg;
 
 	memcpy(&status->cpl, cpl, sizeof(*cpl));
-	status->done = true;
+	atomic_set(&status->done, 1);
+		/* the last access: whoever waits may be gone then */
 }
 
 int nvme_request_pool_construct(struct nvme_qpair *qpair)
 {
+	const size_t lists_size = qpair->trackers * NVME_REQUEST_LIST_SIZE;
 	struct nvme_request *req;
+	phys_addr_t phys_addr = 0;
 	unsigned int i;
 
-	qpair->num_reqs = qpair->trackers * NVME_IO_ENTRIES_VS_TRACKERS_RATIO;
-	qpair->reqs = calloc(qpair->num_reqs, sizeof(struct nvme_request));
+	/* (aligned: the commands in them are copied with SSE or AVX) */
+	qpair->reqs = memalign(__alignof__(struct nvme_request),
+			       qpair->trackers * sizeof(struct nvme_request));
 	if (!qpair->reqs) {
 		nvme_err("QPair %d: allocate %u requests failed\n",
-			 (int)qpair->id, qpair->num_reqs);
+			 (int)qpair->id, qpair->trackers);
 		return ENOMEM;
 	}
+	memset(qpair->reqs, 0, qpair->trackers * sizeof(struct nvme_request));
 
-	nvme_info("QPair %d: %d requests in pool\n",
-		  (int)qpair->id,
-		  (int)qpair->num_reqs);
+	/*
+	 * The lists do not cross a page boundary, as their size divides the
+	 * page size.
+	 */
+	qpair->lists = nvme_mem_alloc_node(lists_size, PAGE_SIZE,
+					   NVME_NODE_ID_ANY, &phys_addr);
+	if (!qpair->lists) {
+		nvme_err("QPair %d: allocate PRP lists failed\n",
+			 (int)qpair->id);
+		free(qpair->reqs);
+		qpair->reqs = NULL;
+		return ENOMEM;
+	}
+	memset(qpair->lists, 0, lists_size);
 
-	for(i = 0; i < qpair->num_reqs; i++) {
+	for (i = qpair->trackers; i-- > 0;) {
 		req = &qpair->reqs[i];
 		req->qpair = qpair;
-		STAILQ_INSERT_TAIL(&qpair->free_req, req, stailq);
-		req++;
+		req->cid = i;
+		req->list_page = -1;
+		req->prp_list = (uint64_t *)((uint8_t *)qpair->lists
+			+ i * NVME_REQUEST_LIST_SIZE);
+		req->own_list_bus_addr = phys_addr + i * NVME_REQUEST_LIST_SIZE;
+		req->prp_list_bus_addr = req->own_list_bus_addr;
+		LIST_INSERT_HEAD(&qpair->free_req, req, list);
 	}
 
 	return 0;
@@ -111,16 +134,22 @@ void nvme_request_pool_destroy(struct nvme_qpair *qpair)
 	struct nvme_request *req;
 	unsigned int n = 0;
 
-	while ((req = STAILQ_FIRST(&qpair->free_req))) {
-		STAILQ_REMOVE_HEAD(&qpair->free_req, stailq);
+	if (qpair->reqs == NULL)
+		return;
+
+	while ((req = LIST_FIRST(&qpair->free_req))) {
+		LIST_REMOVE(req, list);
 		n++;
 	}
 
-	if (n != qpair->num_reqs)
+	if (n != qpair->trackers)
 		nvme_err("QPair %d: Freed %d/%d requests\n",
-			 (int)qpair->id, n, (int)qpair->num_reqs);
+			 (int)qpair->id, n, (int)qpair->trackers);
 
+	nvme_free(qpair->lists);
+	qpair->lists = NULL;
 	free(qpair->reqs);
+	qpair->reqs = NULL;
 }
 
 struct nvme_request *nvme_request_allocate(struct nvme_qpair *qpair,
@@ -175,18 +204,42 @@ struct nvme_request *nvme_request_allocate_null(struct nvme_qpair *qpair,
 
 void nvme_request_free_locked(struct nvme_request *req)
 {
+	struct nvme_qpair *qpair = req->qpair;
+
 	nvme_assert(req->child_reqs == 0, "Number of child request not 0\n");
 
-	STAILQ_INSERT_HEAD(&req->qpair->free_req, req, stailq);
+	if (req->list_page >= 0) {
+		const uint32_t offset = req->cid * NVME_REQUEST_LIST_SIZE;
+
+		qpair->free_list_pages[qpair->num_free_list_pages++]
+			= req->list_page;
+		req->list_page = -1;
+		req->prp_list = (uint64_t *)((uint8_t *)qpair->lists + offset);
+		req->prp_list_bus_addr = req->own_list_bus_addr;
+	}
+
+	LIST_INSERT_HEAD(&qpair->free_req, req, list);
 }
 
+/*
+ * Free a request that was not submitted, and its children.
+ */
 void nvme_request_free(struct nvme_request *req)
 {
-	pthread_mutex_lock(&req->qpair->lock);
+	struct nvme_qpair *qpair = req->qpair;
+	struct nvme_request *child;
+	cpu_status state;
 
+	state = nvme_queue_lock_lock(&qpair->lock);
+
+	while (req->child_reqs > 0) {
+		child = TAILQ_FIRST(&req->children);
+		nvme_request_remove_child(req, child);
+		nvme_request_free_locked(child);
+	}
 	nvme_request_free_locked(req);
 
-	pthread_mutex_unlock(&req->qpair->lock);
+	nvme_queue_lock_unlock(&qpair->lock, state);
 }
 
 void nvme_request_add_child(struct nvme_request *parent,

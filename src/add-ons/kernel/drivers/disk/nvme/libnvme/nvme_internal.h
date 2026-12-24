@@ -124,9 +124,16 @@
  * the contents of the submission and completion queues, it will show a longer
  * history of data.
  */
-#define NVME_IO_ENTRIES		        (1024U)
+#define NVME_IO_ENTRIES		        (256U)
 #define NVME_IO_TRACKERS	        (128U)
-#define NVME_IO_ENTRIES_VS_TRACKERS_RATIO (NVME_IO_ENTRIES / NVME_IO_TRACKERS)
+
+/*
+ * Every request has a short list of its own for its PRP entries (32: transfers
+ * of up to 128 KiB) or SGL descriptors (16). Larger ones borrow one of the
+ * queue pair's few whole pages.
+ */
+#define NVME_REQUEST_LIST_SIZE		(256U)
+#define NVME_IO_LIST_PAGES		(16U)
 
 /*
  * NVME_MAX_SGL_DESCRIPTORS defines the maximum number of descriptors in one SGL
@@ -280,10 +287,10 @@ struct nvme_request {
 	TAILQ_ENTRY(nvme_request)	 child_tailq;
 
 	/*
-	 * For queueing in qpair queued_req or free_req.
+	 * For queueing in the qpair's free_req, outstanding_req or fetch_req.
 	 */
 	struct nvme_qpair		 *qpair;
-	STAILQ_ENTRY(nvme_request)	 stailq;
+	LIST_ENTRY(nvme_request)	 list;
 
 	/*
 	 * Points to a parent request if part of a split request,
@@ -300,62 +307,54 @@ struct nvme_request {
 	 */
 	struct nvme_cpl		         parent_status;
 
+	/*
+	 * The command ID (the request's index in the qpair's array), and
+	 * whether the controller has the command.
+	 */
+	uint16_t			 cid;
+	bool				 active;
+
+	/*
+	 * Device visible memory for this request's PRP or SGL list, and the
+	 * page of the qpair it borrowed for a longer one (-1: none).
+	 */
+	int16_t				 list_page;
+	uint64_t			 *prp_list;
+	uint64_t			 prp_list_bus_addr;
+	uint64_t			 own_list_bus_addr;
+
+#if defined(NVME_HAIKU_NONCOHERENT_DMA)
+	/*
+	 * The completion, while the data waits to be fetched (fetch_req).
+	 */
+	struct nvme_cpl			 cpl;
+#endif
+
 } __attribute__((aligned(64)));
 
 struct nvme_completion_poll_status {
 	struct nvme_cpl		cpl;
-	bool			done;
+	int32_t			done;
 };
 
 struct nvme_async_event_request {
 	struct nvme_ctrlr	*ctrlr;
 	struct nvme_request	*req;
 	struct nvme_cpl		cpl;
+	int32_t			repost;
 };
 
-struct nvme_tracker {
-
-	LIST_ENTRY(nvme_tracker)	list;
-
-	struct nvme_request		*req;
-#if INTPTR_MAX == INT32_MAX
-	int32_t __pad[3];
-#elif !defined(INTPTR_MAX)
-#	error Need definition of INTPTR_MAX!
-#endif
-
-	uint16_t			cid;
-
-	uint16_t			rsvd1: 15;
-	uint16_t			active: 1;
-
-	uint32_t			rsvd2;
-
-	uint64_t			prp_sgl_bus_addr;
-
-	union {
-		uint64_t			prp[NVME_MAX_PRP_LIST_ENTRIES];
-		struct nvme_sgl_descriptor	sgl[NVME_MAX_SGL_DESCRIPTORS];
-	} u;
-
-	uint64_t			rsvd3;
-};
-
-/*
- * struct nvme_tracker must be exactly 4K so that the prp[] array does not
- * cross a page boundery and so that there is no padding required to meet
- * alignment requirements.
- */
-nvme_static_assert(sizeof(struct nvme_tracker) == 4096,
-		   "nvme_tracker is not 4K");
-nvme_static_assert((offsetof(struct nvme_tracker, u.sgl) & 7) == 0,
-		   "SGL must be Qword aligned");
+nvme_static_assert(NVME_MAX_PRP_LIST_ENTRIES * sizeof(uint64_t) <= PAGE_SIZE
+		   && NVME_MAX_SGL_DESCRIPTORS
+			* sizeof(struct nvme_sgl_descriptor) <= PAGE_SIZE,
+		   "the longest list must fit in a page");
 
 struct nvme_qpair {
 	/*
-	 * Guards access to this structure.
+	 * Guards access to this structure, also against the interrupt handler:
+	 * a spinlock. Callbacks of requests are called with it held.
 	 */
-	pthread_mutex_t				lock;
+	nvme_queue_lock				lock;
 
 	volatile uint32_t	        *sq_tdbl;
 	volatile uint32_t	        *cq_hdbl;
@@ -370,24 +369,33 @@ struct nvme_qpair {
 	 */
 	struct nvme_cpl		        *cpl;
 
-	LIST_HEAD(, nvme_tracker)	free_tr;
-	LIST_HEAD(, nvme_tracker)	outstanding_tr;
-
 	/*
-	 * Array of trackers indexed by command ID.
+	 * Array of requests indexed by command ID: "trackers" of them.
 	 */
 	uint16_t			trackers;
-	struct nvme_tracker		*tr;
+	struct nvme_request		*reqs;
+	LIST_HEAD(, nvme_request)	free_req;
+	LIST_HEAD(, nvme_request)	outstanding_req;
 
 #if defined(NVME_HAIKU_NONCOHERENT_DMA)
+	/*
+	 * Completed by the controller, but the data has to be copied or its
+	 * cache lines invalidated: nvme_qpair_poll() does it, in a thread.
+	 */
+	LIST_HEAD(, nvme_request)	fetch_req;
 	void**				dma_buffers;
 	phys_addr_t*			dma_bus_addresses;
 #endif
 
-	struct nvme_request		*reqs;
-	unsigned int			num_reqs;
-	STAILQ_HEAD(, nvme_request)	free_req;
-	STAILQ_HEAD(, nvme_request)	queued_req;
+	/*
+	 * The short lists of all requests, and the pages for longer ones.
+	 */
+	void				*lists;
+	uint8_t				*list_pages;
+	phys_addr_t			list_pages_bus_addr;
+	uint16_t			num_list_pages;
+	uint16_t			num_free_list_pages;
+	uint8_t				free_list_pages[NVME_IO_LIST_PAGES];
 
 	uint16_t			id;
 
@@ -503,6 +511,13 @@ struct nvme_ctrlr {
 	 * 0 or 1 puts every completion queue on vector 0.
 	 */
 	unsigned int			io_vectors;
+
+	/*
+	 * Called when nvme_qpair_harvest() found a command complete whose data
+	 * a thread has to fetch with nvme_qpair_poll(), with the queue pair
+	 * locked and the argument for the command's callback.
+	 */
+	void				(*fetch_fn)(void *cb_arg);
 #endif
 
 	/*
@@ -571,6 +586,7 @@ struct nvme_ctrlr {
 
 	uint32_t			num_aers;
 	struct nvme_async_event_request	aer[NVME_MAX_ASYNC_EVENTS];
+	int32_t				aers_to_repost;
 	nvme_aer_cb		        aer_cb_fn;
 	void				*aer_cb_arg;
 
@@ -708,6 +724,8 @@ extern int nvme_admin_fw_commit(struct nvme_ctrlr *ctrlr,
 extern int nvme_admin_fw_image_dl(struct nvme_ctrlr *ctrlr,
 				  void *fw, uint32_t size, uint32_t offset);
 
+extern void nvme_request_cb_complete_child(void *child_arg,
+					   const struct nvme_cpl *cpl);
 extern void nvme_request_completion_poll_cb(void *arg,
 					    const struct nvme_cpl *cpl);
 
@@ -731,6 +749,8 @@ extern void nvme_qpair_fail(struct nvme_qpair *qpair);
 extern int nvme_request_pool_construct(struct nvme_qpair *qpair);
 
 extern void nvme_request_pool_destroy(struct nvme_qpair *qpair);
+
+extern void nvme_ctrlr_repost_aers(struct nvme_ctrlr *ctrlr);
 
 extern struct nvme_request *nvme_request_allocate(struct nvme_qpair *qpair,
 		      const struct nvme_payload *payload, uint32_t payload_size,

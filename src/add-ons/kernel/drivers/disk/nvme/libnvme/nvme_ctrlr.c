@@ -666,16 +666,12 @@ static void nvme_ctrlr_async_event_cb(void *arg, const struct nvme_cpl *cpl)
 		ctrlr->aer_cb_fn(ctrlr->aer_cb_arg, cpl);
 
 	/*
-	 * Repost another asynchronous event request to replace
-	 * the one that just completed.
+	 * Another asynchronous event request replaces the one that just
+	 * completed, but not from here, with the queue locked: see
+	 * nvme_ctrlr_repost_aers().
 	 */
-	if (nvme_ctrlr_construct_and_submit_aer(ctrlr, aer))
-		/*
-		 * We can't do anything to recover from a failure here,
-		 * so just print a warning message and leave the
-		 * AER unsubmitted.
-		 */
-		nvme_err("Initialize AER failed\n");
+	aer->repost = 1;
+	atomic_set(&ctrlr->aers_to_repost, 1);
 }
 
 /*
@@ -696,6 +692,32 @@ static int nvme_ctrlr_construct_and_submit_aer(struct nvme_ctrlr *ctrlr,
 	req->cmd.opc = NVME_OPC_ASYNC_EVENT_REQUEST;
 
 	return nvme_qpair_submit_request(&ctrlr->adminq, req);
+}
+
+/*
+ * Post the async event requests again that completed.
+ */
+void nvme_ctrlr_repost_aers(struct nvme_ctrlr *ctrlr)
+{
+	unsigned int i;
+
+	if (atomic_get(&ctrlr->aers_to_repost) == 0
+	    || atomic_get_and_set(&ctrlr->aers_to_repost, 0) == 0)
+		return;
+
+	for (i = 0; i < ctrlr->num_aers; i++) {
+		struct nvme_async_event_request *aer = &ctrlr->aer[i];
+
+		if (atomic_get_and_set(&aer->repost, 0) == 0)
+			continue;
+		if (nvme_ctrlr_construct_and_submit_aer(ctrlr, aer))
+			/*
+			 * We can't do anything to recover from a failure here,
+			 * so just print a warning message and leave the
+			 * AER unsubmitted.
+			 */
+			nvme_err("Initialize AER failed\n");
+	}
 }
 
 /*
@@ -725,6 +747,7 @@ static int nvme_ctrlr_configure_aer(struct nvme_ctrlr *ctrlr)
 
 	for (i = 0; i < ctrlr->num_aers; i++) {
 		aer = &ctrlr->aer[i];
+		aer->repost = 0;
 		if (nvme_ctrlr_construct_and_submit_aer(ctrlr, aer)) {
 			nvme_notice("Construct AER failed\n");
 			return -1;
@@ -1299,6 +1322,19 @@ int nvme_ctrlr_get_feature(struct nvme_ctrlr *ctrlr,
 void nvme_ctrlr_set_io_vectors(struct nvme_ctrlr *ctrlr, unsigned int vectors)
 {
 	ctrlr->io_vectors = vectors;
+}
+
+void nvme_ctrlr_set_fetch_callback(struct nvme_ctrlr *ctrlr,
+				   void (*fetch_fn)(void *cb_arg))
+{
+	ctrlr->fetch_fn = fetch_fn;
+}
+
+void nvme_ctrlr_harvest_admin(struct nvme_ctrlr *ctrlr)
+{
+	/* (enabling it is up to those who set it up) */
+	if (ctrlr->adminq.enabled)
+		nvme_qpair_harvest(&ctrlr->adminq, 0);
 }
 
 unsigned int nvme_qpair_vector(struct nvme_qpair *qpair)

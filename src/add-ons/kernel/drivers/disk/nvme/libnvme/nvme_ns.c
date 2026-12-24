@@ -259,7 +259,7 @@ _nvme_ns_split_request(struct nvme_ns *ns,
 	uint32_t remaining_lba_count = lba_count;
 	uint32_t offset = 0;
 	uint32_t md_offset = 0;
-	struct nvme_request *child, *tmp;
+	struct nvme_request *child;
 
 	if (ns->flags & NVME_NS_DPS_PI_SUPPORTED) {
 		/* for extended LBA only */
@@ -276,14 +276,8 @@ _nvme_ns_split_request(struct nvme_ns *ns,
 		child = _nvme_ns_rw(ns, qpair, payload, lba, lba_count, cb_fn,
 				    cb_arg, opc, io_flags, apptag_mask, apptag);
 		if (child == NULL) {
-			if (req->child_reqs) {
-				/* free all child nvme_request  */
-				TAILQ_FOREACH_SAFE(child, &req->children,
-						   child_tailq, tmp) {
-					nvme_request_remove_child(req, child);
-					nvme_request_free(child);
-				}
-			}
+			/* (with the children it has so far) */
+			nvme_request_free(req);
 			return NULL;
 		}
 

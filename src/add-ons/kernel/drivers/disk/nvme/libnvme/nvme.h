@@ -800,6 +800,9 @@ extern int nvme_ioqp_submit_cmd(struct nvme_qpair *qpair,
 /**
  * @brief Process I/O command completions
  *
+ * Callbacks are called with the queue pair locked and interrupts disabled:
+ * they may not wait, take long, or use the queue pair.
+ *
  * @param qpair			I/O queue pair handle
  * @param max_completions	Maximum number of completions to check
  *
@@ -817,6 +820,34 @@ extern int nvme_ioqp_submit_cmd(struct nvme_qpair *qpair,
  */
 extern unsigned int nvme_qpair_poll(struct nvme_qpair *qpair,
 				   unsigned int max_completions);
+
+#ifdef __HAIKU__
+/**
+ * @brief Process I/O command completions, in an interrupt handler
+ *
+ * As nvme_qpair_poll(), but it may be called with interrupts disabled:
+ * commands whose data must still be copied to memory by the CPU are not
+ * completed, but left for the next nvme_qpair_poll(), and reported to the
+ * function given to nvme_ctrlr_set_fetch_callback().
+ */
+extern unsigned int nvme_qpair_harvest(struct nvme_qpair *qpair,
+				       unsigned int max_completions);
+
+/**
+ * @brief Set the function that is told of commands nvme_qpair_poll() has to
+ * complete, see nvme_qpair_harvest()
+ *
+ * It is called with the queue pair locked and interrupts disabled, and gets
+ * the argument given for the command's callback.
+ */
+extern void nvme_ctrlr_set_fetch_callback(struct nvme_ctrlr *ctrlr,
+					  void (*fetch_fn)(void *cb_arg));
+
+/**
+ * @brief Process completions of the admin queue, in an interrupt handler
+ */
+extern void nvme_ctrlr_harvest_admin(struct nvme_ctrlr *ctrlr);
+#endif
 
 /**
  * @brief Open a name space

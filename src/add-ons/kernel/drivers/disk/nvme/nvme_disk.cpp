@@ -17,6 +17,7 @@
 #include <kernel.h>
 #include <smp.h>
 #include <thread.h>
+#include <timer.h>
 #include <util/AutoLock.h>
 #include <util/ThreadAutoLock.h>
 
@@ -113,10 +114,10 @@ struct nvme_async_io;
 struct qpair_info;
 
 
-/*!	One NVMe command. Its completion is learned either by the thread that
-	waits for it (synchronous: waiter, completed) or by the transfer it is
-	part of (async), which completes its io_request when its last command
-	has.
+/*!	One NVMe command. Whoever completes the queue learns of its completion
+	(the interrupt handler, usually), and either wakes the thread that waits
+	for the command (synchronous: waiter, state), or, if it was the last one,
+	has the transfer that it is part of (async) reported.
 */
 struct nvme_io_request {
 	status_t status;
@@ -133,9 +134,19 @@ struct nvme_io_request {
 	uint32 iovec_offset;
 
 	qpair_info* qpair;
-	int32 completed;
 	nvme_async_io* async;
-		// NULL: a synchronous command, its waiter polls the queue
+		// NULL: a synchronous command
+	ConditionVariable* waiter;
+	int32 state;
+		// of a synchronous command: COMMAND_*
+};
+
+
+enum {
+	COMMAND_PENDING,
+	COMMAND_COMPLETED,
+		// but the waiter is still being notified
+	COMMAND_DONE
 };
 
 
@@ -154,11 +165,55 @@ struct nvme_async_io {
 	status_t				status;
 	off_t					failed;
 		// where the first failed command starts (INT64_MAX: none failed)
-	bool					write_locked;
-		// holds rounded_write_lock for reading
+	bool					write;
 	nvme_async_io*			next;
 	int32					command_count;
 	nvme_io_request			commands[];
+};
+
+
+/*!	Counts transfers in flight. Those who start one do so with a lock held for
+	reading; who must have none in flight takes that lock for writing, and
+	then waits for the count to drop to zero. The count is released by the
+	interrupt handler, which could not unlock the lock itself, so nobody has
+	to run for that.
+*/
+struct transfer_count {
+	int32					count;
+	int32					waiting;
+	ConditionVariable		condition;
+
+	void Init(const char* name)
+	{
+		count = 0;
+		waiting = 0;
+		condition.Init(this, name);
+	}
+
+	void Acquire()
+	{
+		atomic_add(&count, 1);
+	}
+
+	//! With interrupts disabled or not. Does not access it after another
+	//! thread may have found it zero, unless that waits.
+	void Release()
+	{
+		if (atomic_add(&count, -1) == 1 && atomic_get(&waiting) != 0)
+			condition.NotifyAll();
+	}
+
+	//! Returns whether there are none, after \a timeout at the latest.
+	bool WaitForNone(bigtime_t timeout)
+	{
+		atomic_add(&waiting, 1);
+		ConditionVariableEntry entry;
+		condition.Add(&entry);
+		if (atomic_get(&count) != 0)
+			entry.Wait(B_RELATIVE_TIMEOUT, timeout);
+		atomic_add(&waiting, -1);
+		return atomic_get(&count) == 0;
+	}
 };
 
 
@@ -175,29 +230,30 @@ struct qpair_info {
 	nvme_disk_driver_info*	info;
 	uint32					index;
 	uint32					vector;
-	// The queue's completion thread waits for its interrupt here.
+	// The queue's completion thread waits here for transfers to report.
 	ConditionVariable		interrupt;
 	int32					interrupted;
 	int32					interrupt_count;
 	int32					idle;
 	int32					outstanding;
 	int32					async_outstanding;
-		// commands of asynchronous transfers: the completion thread's
-	// Threads waiting for a synchronous command wait here; the interrupt
-	// wakes them, and they complete the queue themselves.
-	ConditionVariable		sync_condition;
-	int32					sync_waiters;
+		// commands of asynchronous transfers: the watchdog looks after them
+	// Threads that found all of the queue's commands in use wait here for
+	// one to complete.
+	ConditionVariable		free_condition;
+	int32					free_waiters;
 	bool					polling;
 	thread_id				thread;
-	bool					reporting;
-		// the completion thread is reporting transfers (only it looks)
-	// transfers whose last command completed, to be reported once the
-	// queue is unlocked
+	// transfers whose last command completed, for the completion thread to
+	// report
 	spinlock				done_lock;
 	nvme_async_io*			done;
-	nvme_async_io*			released;
-		// transfers completed by another thread, whose locks it released:
-		// for the completion thread to report
+	// Looks for completions without an interrupt while asynchronous
+	// transfers are on their way.
+	struct timer			watchdog;
+	int32					watchdog_active;
+	int32					watchdog_interrupts;
+	int32					without_interrupt;
 };
 
 
@@ -228,11 +284,15 @@ struct nvme_disk_driver_info {
 	thread_id				deferred_thread;
 
 	rw_lock					rounded_write_lock;
-		// Nobody may hold this or suspend_lock, not even for reading, while
-		// notifying a request.
+	transfer_count			async_writes;
+		// A bounced write must not read-modify-write blocks under others:
+		// it write locks this and waits for the asynchronous ones.
 
 	rw_lock					suspend_lock;
-		// read locked for every command, write locked while suspended
+		// read locked while commands are sent (and waited for, when they are
+		// synchronous), write locked while suspended
+	transfer_count			async_transfers;
+		// what a suspend has to wait for besides
 	bool					suspended;
 
 	pci_device_module_info*	pci;
@@ -316,8 +376,13 @@ nvme_disk_set_capacity(nvme_disk_driver_info* info, uint64 capacity,
 
 
 static int32 nvme_interrupt_handler(void* _vector);
+static int32 queue_watchdog(struct timer* timer);
+#if defined(NVME_HAIKU_NONCOHERENT_DMA)
+static void io_fetch_callback(void* _request);
+#endif
 static status_t setup_interrupts(nvme_disk_driver_info* info,
 	pci_device_module_info* pci, pci_device* pcidev, uint32 qpairs);
+static void remove_interrupts(nvme_disk_driver_info* info);
 static status_t start_threads(nvme_disk_driver_info* info);
 static void stop_threads(nvme_disk_driver_info* info);
 
@@ -530,6 +595,11 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	// each is set up, as the admin queue's completions interrupt from now on
 	// (the set feature commands below).
 	info->qpair_count = 0;
+	info->queues_down = 0;
+	info->pollers = 0;
+#if defined(NVME_HAIKU_NONCOHERENT_DMA)
+	nvme_ctrlr_set_fetch_callback(info->ctrlr, io_fetch_callback);
+#endif
 
 	// Interrupts: with MSI-X a vector for each queue pair besides the admin
 	// queue's, so that a completion wakes only the thread of its own queue
@@ -560,14 +630,17 @@ nvme_disk_init_device(void* _info, void** _cookie)
 		qpinfo.idle = 0;
 		qpinfo.outstanding = 0;
 		qpinfo.async_outstanding = 0;
-		qpinfo.sync_condition.Init(&qpinfo, "nvme_disk command");
-		qpinfo.sync_waiters = 0;
+		qpinfo.free_condition.Init(&qpinfo, "nvme_disk free command");
+		qpinfo.free_waiters = 0;
 		qpinfo.polling = info->polling;
 		qpinfo.thread = -1;
-		qpinfo.reporting = false;
 		B_INITIALIZE_SPINLOCK(&qpinfo.done_lock);
 		qpinfo.done = NULL;
-		qpinfo.released = NULL;
+		memset(&qpinfo.watchdog, 0, sizeof(qpinfo.watchdog));
+		qpinfo.watchdog.user_data = &qpinfo;
+		qpinfo.watchdog_active = 0;
+		qpinfo.watchdog_interrupts = 0;
+		qpinfo.without_interrupt = 0;
 		// published once set up (a full barrier): the interrupt handler may
 		// look at it at once
 		atomic_add((int32*)&info->qpair_count, 1);
@@ -581,6 +654,7 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	}
 	if (info->qpair_count == 0) {
 		TRACE_ERROR("failed to allocate qpairs!\n");
+		remove_interrupts(info);
 		nvme_ctrlr_close(info->ctrlr);
 		return B_NO_MEMORY;
 	}
@@ -611,6 +685,7 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	err = info->dma_resource.Init(restrictions, B_PAGE_SIZE, buffers, buffers);
 	if (err != 0) {
 		TRACE_ERROR("failed to initialize DMA resource!\n");
+		remove_interrupts(info);
 		nvme_ctrlr_close(info->ctrlr);
 		return err;
 	}
@@ -618,12 +693,16 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	info->dma_buffers_sem = create_sem(buffers, "nvme buffers sem");
 	if (info->dma_buffers_sem < 0) {
 		TRACE_ERROR("failed to create DMA buffers semaphore!\n");
+		remove_interrupts(info);
 		nvme_ctrlr_close(info->ctrlr);
 		return info->dma_buffers_sem;
 	}
 
-	if (info->request_owners.Init(buffers) != B_OK)
+	if (info->request_owners.Init(buffers) != B_OK) {
+		remove_interrupts(info);
+		nvme_ctrlr_close(info->ctrlr);
 		return B_ERROR;
+	}
 
 	mutex_init(&info->request_owners_lock, "nvme request owners");
 	B_INITIALIZE_SPINLOCK(&info->deferred_lock);
@@ -632,10 +711,14 @@ nvme_disk_init_device(void* _info, void** _cookie)
 
 	// set up rounded-write lock
 	rw_lock_init(&info->rounded_write_lock, "nvme rounded writes");
+	info->async_writes.Init("nvme_disk writes");
 	rw_lock_init(&info->suspend_lock, "nvme suspend");
+	info->async_transfers.Init("nvme_disk transfers");
 
 	status = start_threads(info);
 	if (status != B_OK) {
+		stop_threads(info);
+		remove_interrupts(info);
 		nvme_ctrlr_close(info->ctrlr);
 		return status;
 	}
@@ -652,12 +735,7 @@ nvme_disk_uninit_device(void* _cookie)
 	nvme_disk_driver_info* info = (nvme_disk_driver_info*)_cookie;
 
 	stop_threads(info);
-	for (uint32 i = 0; i < info->vector_count; i++) {
-		if (info->vectors[i].irq != 0) {
-			remove_io_interrupt_handler(info->vectors[i].irq,
-				nvme_interrupt_handler, &info->vectors[i]);
-		}
-	}
+	remove_interrupts(info);
 
 	rw_lock_destroy(&info->rounded_write_lock);
 	rw_lock_destroy(&info->suspend_lock);
@@ -719,47 +797,95 @@ static int ior_next_sge(nvme_io_request* request, uint64_t* address,
 	uint32_t* length);
 
 
-// How long a completion thread waits for an interrupt before it looks at
-// its queue anyway, while commands are outstanding: a safety net for lost
-// interrupts. Three completions in a row found that way, without an
-// interrupt, and the queue is polled instead.
-static const bigtime_t kInterruptGrace = 20000;
-// The same, when nothing was outstanding as it went to sleep.
-static const bigtime_t kIdleCheck = 1000000;
+// How often the watchdog looks at a queue with asynchronous transfers
+// outstanding: a safety net for lost interrupts. Three times in a row that
+// it finds completions while there was no interrupt, and the queue is polled
+// instead.
+static const bigtime_t kWatchdogInterval = 20000;
 // Polling (no interrupts): the first and the longest wait between looks.
 static const bigtime_t kMinPollDelay = 20;
 static const bigtime_t kMaxPollDelay = 2000;
-// A synchronous waiter looks at its queue after this long without an
-// interrupt, and gives the controller up after kSyncGiveUp without its
-// completion.
+// A synchronous waiter looks at its queue after this long without having been
+// woken, and gives the controller up after kSyncGiveUp without its completion.
 static const bigtime_t kSyncWaitTimeout = 20000;
 static const bigtime_t kSyncGiveUp = 20000000;
 
 
+/*!	Completes what the controller finished on this queue, in any context.
+	Threads use poll_qpair().
+*/
+static uint32
+harvest_qpair(qpair_info* qpinfo)
+{
+	nvme_disk_driver_info* info = qpinfo->info;
+	uint32 completions = 0;
+	atomic_add(&info->pollers, 1);
+	if (atomic_get(&info->queues_down) == 0)
+		completions = nvme_qpair_harvest(qpinfo->qpair, 0);
+	atomic_add(&info->pollers, -1);
+	return completions;
+}
+
+
+/*!	As harvest_qpair(), but it also completes the commands whose data the CPU
+	has to copy (ARM64), which an interrupt handler leaves alone.
+*/
+static uint32
+poll_qpair(qpair_info* qpinfo)
+{
+	nvme_disk_driver_info* info = qpinfo->info;
+	uint32 completions = 0;
+	atomic_add(&info->pollers, 1);
+	if (atomic_get(&info->queues_down) == 0)
+		completions = nvme_qpair_poll(qpinfo->qpair, 0);
+	atomic_add(&info->pollers, -1);
+	return completions;
+}
+
+
+/*!	Waits until none of the counted transfers is on its way any more; the
+	caller holds the lock that keeps others from starting one.
+	The interrupt handler completes them. Where it can't, this thread does:
+	the completion threads may be waiting for the lock the caller holds, in a
+	report that does I/O.
+*/
+static void
+wait_for_transfers(nvme_disk_driver_info* info, transfer_count& transfers)
+{
+	while (!transfers.WaitForNone(info->polling
+			? kMaxPollDelay : kSyncWaitTimeout)) {
+		for (uint32 i = 0; i < info->qpair_count; i++)
+			poll_qpair(&info->qpairs[i]);
+	}
+}
+
+
+/*!	Completes the queues of the vector: the callbacks of the commands wake
+	exactly those that wait for them.
+*/
 static int32
 nvme_interrupt_handler(void* _vector)
 {
 	interrupt_vector* vector = (interrupt_vector*)_vector;
 	nvme_disk_driver_info* info = vector->info;
-	bool woken = false;
-	for (uint32 i = 0; i < info->qpair_count; i++) {
+	uint32 completions = 0;
+	const uint32 count = atomic_get((int32*)&info->qpair_count);
+	for (uint32 i = 0; i < count; i++) {
 		qpair_info* qpinfo = &info->qpairs[i];
 		if (info->vector_count > 1 && qpinfo->vector != vector->entry)
 			continue;
-		atomic_set(&qpinfo->interrupted, 1);
 		atomic_add(&qpinfo->interrupt_count, 1);
-		woken = true;
-		// Waiters for synchronous commands complete the queue themselves
-		// (the waiter of a command is woken by its interrupt, not by another
-		// thread); the completion thread is needed for asynchronous ones.
-		if (atomic_get(&qpinfo->sync_waiters) > 0) {
-			qpinfo->sync_condition.NotifyAll();
-			if (atomic_get(&qpinfo->async_outstanding) == 0)
-				continue;
-		}
-		qpinfo->interrupt.NotifyOne();
+		completions += harvest_qpair(qpinfo);
 	}
-	return woken ? B_INVOKE_SCHEDULER : B_HANDLED_INTERRUPT;
+	if (info->handled_flags != 0) {
+		// The PCI interrupt line stays asserted until all queues are
+		// completed, the admin queue as well.
+		atomic_add(&info->pollers, 1);
+		if (atomic_get(&info->queues_down) == 0)
+			nvme_ctrlr_harvest_admin(info->ctrlr);
+		atomic_add(&info->pollers, -1);
+	}
+	return completions > 0 ? B_INVOKE_SCHEDULER : B_HANDLED_INTERRUPT;
 }
 
 
@@ -770,12 +896,72 @@ get_qpair(nvme_disk_driver_info* info)
 }
 
 
-//! A polling completion thread that sleeps because nothing is outstanding
-//! is woken when something is again.
 static void
-command_submitted(qpair_info* qpinfo)
+wake_completion_thread(qpair_info* qpinfo)
 {
-	// (with interrupts, the completion's wakes the queue's thread)
+	atomic_set(&qpinfo->interrupted, 1);
+	qpinfo->interrupt.NotifyOne();
+}
+
+
+/*!	While asynchronous transfers are on their way, looks for completions whose
+	interrupt got lost. (Who waits for a synchronous command does so itself.)
+	A timer hook, so that nothing has to wake up while there is no I/O.
+*/
+static int32
+queue_watchdog(struct timer* timer)
+{
+	qpair_info* qpinfo = (qpair_info*)timer->user_data;
+
+	const int32 interruptCount = atomic_get(&qpinfo->interrupt_count);
+	const uint32 completions = harvest_qpair(qpinfo);
+	if (completions > 0 && interruptCount == qpinfo->watchdog_interrupts) {
+		// (An interrupt may be on its way: only a series of these means that
+		// there are none.)
+		if (++qpinfo->without_interrupt >= 3 && !qpinfo->polling) {
+			TRACE_ALWAYS("queue %" B_PRIu32 ": completions without "
+				"interrupts, polling it from now on\n", qpinfo->index);
+			qpinfo->polling = true;
+			wake_completion_thread(qpinfo);
+		}
+	} else if (interruptCount != qpinfo->watchdog_interrupts)
+		qpinfo->without_interrupt = 0;
+	qpinfo->watchdog_interrupts = interruptCount;
+
+	if (!qpinfo->polling && atomic_get(&qpinfo->info->quit) == 0) {
+		if (atomic_get(&qpinfo->async_outstanding) == 0) {
+			atomic_get_and_set(&qpinfo->watchdog_active, 0);
+				// (atomic_set() would let the read below overtake it)
+			// Did someone submit another one, and find it still active?
+			if (atomic_get(&qpinfo->async_outstanding) == 0
+				|| atomic_test_and_set(&qpinfo->watchdog_active, 1, 0) != 0) {
+				return completions > 0
+					? B_INVOKE_SCHEDULER : B_HANDLED_INTERRUPT;
+			}
+		}
+		add_timer(timer, queue_watchdog, kWatchdogInterval,
+			B_ONE_SHOT_RELATIVE_TIMER);
+	}
+	return completions > 0 ? B_INVOKE_SCHEDULER : B_HANDLED_INTERRUPT;
+}
+
+
+//! Accounts for a command that is about to be submitted.
+static void
+command_submitted(qpair_info* qpinfo, bool async)
+{
+	if (async) {
+		atomic_add(&qpinfo->async_outstanding, 1);
+		if (!qpinfo->polling && atomic_get(&qpinfo->watchdog_active) == 0
+			&& atomic_test_and_set(&qpinfo->watchdog_active, 1, 0) == 0) {
+			add_timer(&qpinfo->watchdog, queue_watchdog, kWatchdogInterval,
+				B_ONE_SHOT_RELATIVE_TIMER);
+		}
+	}
+
+	// A polling completion thread that sleeps because nothing is outstanding
+	// is woken when something is again. (With interrupts, the completion's
+	// wakes it.)
 	if (atomic_add(&qpinfo->outstanding, 1) == 0 && qpinfo->polling
 		&& atomic_get(&qpinfo->idle) != 0) {
 		qpinfo->interrupt.NotifyOne();
@@ -783,23 +969,32 @@ command_submitted(qpair_info* qpinfo)
 }
 
 
-/*!	The last command of a transfer completed (or the transfer could not be
-	submitted further): it gives up the locks it held for its commands.
-*/
+//! The command was completed, or could not be submitted.
 static void
-release_transfer_locks(nvme_async_io* io)
+command_finished(qpair_info* qpinfo, bool async)
 {
-	nvme_disk_driver_info* info = io->info;
-	if (io->write_locked)
-		rw_lock_read_unlock(&info->rounded_write_lock);
-	rw_lock_read_unlock(&info->suspend_lock);
+	atomic_add(&qpinfo->outstanding, -1);
+	if (async)
+		atomic_add(&qpinfo->async_outstanding, -1);
 }
 
 
-/*!	Reports a transfer whose locks have been released to whoever asked for
-	it, without any queue locked. The report may start more I/O, and it may
-	wait for I/O (a file system that reads a block to map the next part of a
-	request).
+/*!	The last command of a transfer completed (or the transfer could not be
+	submitted further): others need not wait for it any longer. In any
+	context.
+*/
+static void
+release_transfer(nvme_async_io* io)
+{
+	if (io->write)
+		io->info->async_writes.Release();
+	io->info->async_transfers.Release();
+}
+
+
+/*!	Reports a transfer that has been released to whoever asked for it,
+	without any lock held. The report may start more I/O, and it may wait for
+	I/O (a file system that reads a block to map the next part of a request).
 */
 static void
 report_transfer(nvme_async_io* io)
@@ -813,27 +1008,23 @@ report_transfer(nvme_async_io* io)
 }
 
 
-//! A transfer that ended while it was being submitted, on the submitter.
-static void
-async_io_done(nvme_async_io* io)
-{
-	release_transfer_locks(io);
-	report_transfer(io);
-}
-
-
-//! Called by libnvme with the queue pair's lock held: nothing here may
-//! wait or start I/O.
+/*!	Called by libnvme with the queue pair's (spin)lock held, mostly by the
+	interrupt handler: nothing here may wait or start I/O.
+*/
 static void
 io_finished_callback(nvme_io_request* request, const struct nvme_cpl* cpl)
 {
 	status_t status = nvme_cpl_is_error(cpl) ? B_IO_ERROR : B_OK;
 	qpair_info* qpinfo = request->qpair;
-	atomic_add(&qpinfo->outstanding, -1);
-
 	nvme_async_io* io = request->async;
+	command_finished(qpinfo, io != NULL);
+
+	// (They can use the command as soon as the queue pair is unlocked. All of
+	// them, as they may need different things for it.)
+	if (atomic_get(&qpinfo->free_waiters) > 0)
+		qpinfo->free_condition.NotifyAll();
+
 	if (io != NULL) {
-		atomic_add(&qpinfo->async_outstanding, -1);
 		if (status != B_OK) {
 			const off_t offset = request->lba_start * io->info->block_size;
 			InterruptsSpinLocker locker(io->lock);
@@ -843,19 +1034,48 @@ io_finished_callback(nvme_io_request* request, const struct nvme_cpl* cpl)
 				io->failed = offset;
 		}
 		if (atomic_add(&io->pending, -1) == 1) {
+			release_transfer(io);
+
 			InterruptsSpinLocker locker(qpinfo->done_lock);
 			io->next = qpinfo->done;
 			qpinfo->done = io;
+			locker.Unlock();
+
+			wake_completion_thread(qpinfo);
 		}
 		return;
 	}
 
 	request->status = status;
-	atomic_set(&request->completed, 1);
+	atomic_set(&request->state, COMMAND_COMPLETED);
+	request->waiter->NotifyAll();
+	atomic_set(&request->state, COMMAND_DONE);
 		// the last access: the waiter returns as soon as it sees this
-	if (atomic_get(&qpinfo->sync_waiters) > 0)
-		qpinfo->sync_condition.NotifyAll();
 }
+
+
+#if defined(NVME_HAIKU_NONCOHERENT_DMA)
+/*!	Called by libnvme with the queue pair's (spin)lock held, when the data of a
+	command has arrived, but is to be fetched by a thread: whoever waits for
+	it does, with poll_qpair(), and the completion thread for asynchronous
+	transfers.
+*/
+static void
+io_fetch_callback(void* _request)
+{
+	nvme_io_request* request = (nvme_io_request*)_request;
+	qpair_info* qpinfo = request->qpair;
+	if (request->async != NULL)
+		wake_completion_thread(qpinfo);
+	else
+		request->waiter->NotifyAll();
+
+	// The command is free only after that, and the completion thread may be
+	// one of those that wait for one.
+	if (atomic_get(&qpinfo->free_waiters) > 0)
+		qpinfo->free_condition.NotifyAll();
+}
+#endif
 
 
 /*!	Gives requests to the thread that sends what reports started.
@@ -885,7 +1105,13 @@ defer_requests(nvme_disk_driver_info* info, IORequestList& requests)
 	nvme_disk_io_request() sends them when it is done), and given to the
 	thread for deferred requests.
 
-	The transfers have given up their locks already, see poll_qpair().
+	Only a queue's completion thread does this. A report runs the callbacks of
+	someone else's request, which may need a lock that another thread that
+	happens to complete the queue holds: a file system that reads a block
+	while it maps a file holds that file's map lock, and the report of another
+	transfer of the same file maps the file's next part (airos-works/haiku#166).
+	Nothing has to wait for this thread but those who asked for the transfers:
+	it may read blocks synchronously in a report, even while a suspend waits.
 */
 static void
 report_transfers(nvme_disk_driver_info* info, nvme_async_io* done)
@@ -935,90 +1161,11 @@ is_completion_thread(nvme_disk_driver_info* info)
 }
 
 
-/*!	Completes what the controller finished on this queue. Any thread may do
-	this; the queue's completion thread does it on every interrupt.
-
-	Finished asynchronous transfers give up their locks at once, whoever
-	completes them, but they are reported by the completion thread only, and
-	not while it is reporting already. A report runs the callbacks of someone
-	else's request, which may need a lock that the thread completing the
-	queue holds: a file system that reads a block while it maps a file (a
-	synchronous command, whose waiter completes the queue) holds that file's
-	map lock, and the report of another transfer of the same file maps the
-	file's next part (airos-works/haiku#166). The completion thread itself
-	gets there when a report of its own reads such a block.
-	The locks go first, as a report may read synchronously, which read-locks
-	suspend_lock again: a suspend that waits to write-lock it would wait for
-	the transfers that are not reported yet, and the report for the suspend.
-*/
-static uint32
-poll_qpair(qpair_info* qpinfo)
-{
-	nvme_disk_driver_info* info = qpinfo->info;
-	uint32 completions = 0;
-	atomic_add(&info->pollers, 1);
-	if (atomic_get(&info->queues_down) == 0)
-		completions = nvme_qpair_poll(qpinfo->qpair, 0);
-	atomic_add(&info->pollers, -1);
-		// (What was completed before the queues went down is still
-		// reported.)
-
-	nvme_async_io* done;
-	{
-		InterruptsSpinLocker locker(qpinfo->done_lock);
-		done = qpinfo->done;
-		qpinfo->done = NULL;
-	}
-	for (nvme_async_io* io = done; io != NULL; io = io->next)
-		release_transfer_locks(io);
-
-	// (without its thread, at start-up or should it be gone: whoever is here)
-	const thread_id thread = qpinfo->thread;
-	if (thread > 0 && (thread != thread_get_current_thread_id()
-			|| qpinfo->reporting)) {
-		if (done != NULL) {
-			nvme_async_io* last = done;
-			while (last->next != NULL)
-				last = last->next;
-
-			InterruptsSpinLocker locker(qpinfo->done_lock);
-			last->next = qpinfo->released;
-			qpinfo->released = done;
-			locker.Unlock();
-
-			// as its interrupt would
-			atomic_set(&qpinfo->interrupted, 1);
-			qpinfo->interrupt.NotifyOne();
-		}
-		return completions;
-	}
-
-	{
-		InterruptsSpinLocker locker(qpinfo->done_lock);
-		if (qpinfo->released != NULL) {
-			nvme_async_io* last = qpinfo->released;
-			while (last->next != NULL)
-				last = last->next;
-			last->next = done;
-			done = qpinfo->released;
-			qpinfo->released = NULL;
-		}
-	}
-
-	if (done != NULL) {
-		qpinfo->reporting = thread > 0;
-		report_transfers(info, done);
-		qpinfo->reporting = false;
-	}
-	return completions;
-}
-
-
-/*!	Completes what the controller finishes on a queue, and reports finished
-	transfers. It runs on the processor that the queue's interrupt goes to
-	(and whose threads use the queue): an interrupt wakes it, and it wakes
-	the waiter, without involving another processor. (The mask does not
-	keep it from running when that processor is disabled.)
+/*!	Reports finished transfers. It runs on the processor that the queue's
+	interrupt goes to (and whose threads use the queue): an interrupt wakes
+	it, and it wakes the waiter, without involving another processor. (The
+	mask does not keep it from running when that processor is disabled.)
+	Without interrupts, it polls the queue as well.
 */
 static status_t
 completion_thread(void* data)
@@ -1026,8 +1173,6 @@ completion_thread(void* data)
 	qpair_info* qpinfo = (qpair_info*)data;
 	nvme_disk_driver_info* info = qpinfo->info;
 	bigtime_t pollDelay = kMinPollDelay;
-	int32 withoutInterrupt = 0;
-	int32 lastInterruptCount = 0;
 
 	if (qpinfo->index < (uint32)smp_get_num_cpus()) {
 		CPUSet mask;
@@ -1041,64 +1186,41 @@ completion_thread(void* data)
 	}
 
 	while (atomic_get(&info->quit) == 0) {
-		bool interrupted = atomic_get_and_set(&qpinfo->interrupted, 0) != 0;
-		bool timedOut = false;
-		if (!interrupted) {
+		{
 			ConditionVariableEntry entry;
 			qpinfo->interrupt.Add(&entry);
-			interrupted = atomic_get_and_set(&qpinfo->interrupted, 0) != 0;
-			if (!interrupted) {
-				const bool outstanding = atomic_get(&qpinfo->outstanding) > 0;
-				const bool asyncOutstanding
-					= atomic_get(&qpinfo->async_outstanding) > 0;
-				bigtime_t timeout;
+			if (atomic_get_and_set(&qpinfo->interrupted, 0) == 0) {
+				bigtime_t timeout = B_INFINITE_TIMEOUT;
 				if (qpinfo->polling) {
-					timeout = pollDelay;
-					if (!outstanding) {
-						atomic_set(&qpinfo->idle, 1);
-						if (atomic_get(&qpinfo->outstanding) == 0)
-							timeout = B_INFINITE_TIMEOUT;
-					}
-				} else {
-					// (Synchronous commands are their waiters' to complete,
-					// commands submitted while it sleeps without any are
-					// looked for after kIdleCheck, should their interrupt
-					// get lost.)
-					timeout = asyncOutstanding ? kInterruptGrace : kIdleCheck;
+					atomic_get_and_set(&qpinfo->idle, 1);
+						// (a full barrier: command_submitted() counts the
+						// command first and looks at this then)
+					if (atomic_get(&qpinfo->outstanding) > 0)
+						timeout = pollDelay;
 				}
-				timedOut = entry.Wait(
+				entry.Wait(
 					timeout == B_INFINITE_TIMEOUT ? 0 : B_RELATIVE_TIMEOUT,
-					timeout == B_INFINITE_TIMEOUT ? 0 : timeout) == B_TIMED_OUT;
+					timeout == B_INFINITE_TIMEOUT ? 0 : timeout);
 				atomic_set(&qpinfo->idle, 0);
-				interrupted = atomic_get_and_set(&qpinfo->interrupted, 0) != 0;
+				atomic_set(&qpinfo->interrupted, 0);
 			}
 		}
 		if (atomic_get(&info->quit) != 0)
 			break;
 
-		const uint32 completions = poll_qpair(qpinfo);
-		if (qpinfo->polling) {
-			pollDelay = completions > 0 ? kMinPollDelay
+#if !defined(NVME_HAIKU_NONCOHERENT_DMA)
+		if (qpinfo->polling)
+#endif
+		{
+			pollDelay = poll_qpair(qpinfo) > 0 ? kMinPollDelay
 				: min_c(pollDelay * 2, kMaxPollDelay);
-		} else if (!timedOut) {
-			// an interrupt
-			withoutInterrupt = 0;
-		} else if (completions > 0) {
-			// Found without being woken: slow commands (whose interrupt is
-			// still to come) look like that too, but then interrupts do
-			// arrive in between.
-			const int32 interruptCount
-				= atomic_get(&qpinfo->interrupt_count);
-			if (interruptCount != lastInterruptCount) {
-				lastInterruptCount = interruptCount;
-				withoutInterrupt = 0;
-			}
-			if (++withoutInterrupt >= 3) {
-				TRACE_ALWAYS("queue %" B_PRIu32 ": completions without "
-					"interrupts, polling it from now on\n", qpinfo->index);
-				qpinfo->polling = true;
-			}
 		}
+
+		InterruptsSpinLocker locker(qpinfo->done_lock);
+		nvme_async_io* done = qpinfo->done;
+		qpinfo->done = NULL;
+		locker.Unlock();
+		report_transfers(info, done);
 	}
 	return B_OK;
 }
@@ -1143,8 +1265,6 @@ static status_t
 start_threads(nvme_disk_driver_info* info)
 {
 	info->quit = 0;
-	info->queues_down = 0;
-	info->pollers = 0;
 	info->bounced = 0;
 
 	info->deferred_thread = spawn_kernel_thread(deferred_requests_thread,
@@ -1175,9 +1295,13 @@ stop_threads(nvme_disk_driver_info* info)
 		qpair_info* qpinfo = &info->qpairs[i];
 		if (qpinfo->thread < 0)
 			continue;
-		qpinfo->interrupt.NotifyAll();
+		wake_completion_thread(qpinfo);
 		wait_for_thread(qpinfo->thread, NULL);
 		qpinfo->thread = -1;
+
+		// (its hook does not set it again now, but it may just have)
+		cancel_timer(&qpinfo->watchdog);
+		cancel_timer(&qpinfo->watchdog);
 	}
 	if (info->deferred_thread >= 0) {
 		// (after the completion threads: none of them defers any more; with
@@ -1292,81 +1416,134 @@ setup_interrupts(nvme_disk_driver_info* info, pci_device_module_info* pci,
 }
 
 
-//! Readies a command for submit_command() and await_command().
-static inline void
-prepare_sync_command(nvme_io_request* request)
-{
-	request->completed = 0;
-	request->async = NULL;
-}
-
-
-/*!	Submits a command, waiting for a free request when the queue has none
-	(on a completion thread only for a synchronous command of a report).
-*/
-static int
-submit_command(nvme_disk_driver_info* info, qpair_info* qpinfo,
-	nvme_io_request* request)
-{
-	request->qpair = qpinfo;
-	for (int32 attempt = 0;; attempt++) {
-		if (request->async != NULL)
-			atomic_add(&qpinfo->async_outstanding, 1);
-		command_submitted(qpinfo);
-		int ret;
-		if (request->write) {
-			ret = nvme_ns_writev(info->ns, qpinfo->qpair, request->lba_start,
-				request->lba_count, (nvme_cmd_cb)io_finished_callback, request,
-				0, (nvme_req_reset_sgl_cb)ior_reset_sgl,
-				(nvme_req_next_sge_cb)ior_next_sge);
-		} else {
-			ret = nvme_ns_readv(info->ns, qpinfo->qpair, request->lba_start,
-				request->lba_count, (nvme_cmd_cb)io_finished_callback, request,
-				0, (nvme_req_reset_sgl_cb)ior_reset_sgl,
-				(nvme_req_next_sge_cb)ior_next_sge);
-		}
-		if (ret == 0)
-			return 0;
-		atomic_add(&qpinfo->outstanding, -1);
-		if (request->async != NULL)
-			atomic_add(&qpinfo->async_outstanding, -1);
-		if (ret != ENOMEM || attempt >= 10000)
-			return ret;
-
-		// Every request of the queue is in use: complete some, and try again.
-		poll_qpair(qpinfo);
-		snooze(attempt < 10 ? 10 : 100);
-	}
-}
-
-
-/*!	Waits for a synchronous command: the queue's interrupt wakes this
-	thread, which completes the queue itself, as does whoever else completes
-	it. (Then a completion thread that is busy reporting is no matter, and
-	neither is one that is the waiter.) Asynchronous transfers that it finds
-	finished are left to the completion thread, see poll_qpair().
+/*!	To be called before the controller is closed: the handler looks at its
+	queues.
 */
 static void
-await_command(nvme_disk_driver_info* info, qpair_info* qpinfo,
-	nvme_io_request* request)
+remove_interrupts(nvme_disk_driver_info* info)
 {
+	for (uint32 i = 0; i < info->vector_count; i++) {
+		if (info->vectors[i].irq != 0) {
+			remove_io_interrupt_handler(info->vectors[i].irq,
+				nvme_interrupt_handler, &info->vectors[i]);
+		}
+	}
+	info->vector_count = 0;
+}
+
+
+/*!	A command that a thread waits for: readied, submitted (with
+	submit_command() or by the user), and awaited with await_command().
+*/
+struct nvme_sync_request : nvme_io_request {
+	nvme_sync_request(qpair_info* queue)
+	{
+		memset((nvme_io_request*)this, 0, sizeof(nvme_io_request));
+		Prepare(queue);
+	}
+
+	void Prepare(qpair_info* queue)
+	{
+		status = EINPROGRESS;
+		qpair = queue;
+		async = NULL;
+		fCondition.Init(this, "nvme_disk command");
+		waiter = &fCondition;
+		state = COMMAND_PENDING;
+	}
+
+private:
+	ConditionVariable	fCondition;
+};
+
+
+/*!	Calls \a submit to submit a command, and waits for a free one when all of
+	the queue are in use.
+*/
+template<typename Submit>
+static int
+submit_command(nvme_io_request* request, Submit submit)
+{
+	qpair_info* qpinfo = request->qpair;
+	const bool async = request->async != NULL;
+
+	command_submitted(qpinfo, async);
+	int ret = submit();
+	if (ret == 0)
+		return 0;
+	command_finished(qpinfo, async);
+	if (ret != ENOMEM)
+		return ret;
+
 	const bigtime_t start = system_time();
-	bool failed = false;
-	atomic_add(&qpinfo->sync_waiters, 1);
+	atomic_add(&qpinfo->free_waiters, 1);
 	while (true) {
 		ConditionVariableEntry entry;
-		qpinfo->sync_condition.Add(&entry);
+		qpinfo->free_condition.Add(&entry);
 
-		// done already? (a fast device, or one emulated)
+		// Completes what the interrupt handler could not: maybe nobody else
+		// does, when this is a completion thread.
 		poll_qpair(qpinfo);
-		if (atomic_get(&request->completed) != 0)
+
+		command_submitted(qpinfo, async);
+		ret = submit();
+		if (ret == 0)
+			break;
+		command_finished(qpinfo, async);
+		if (ret != ENOMEM || system_time() - start > kSyncGiveUp)
 			break;
 
-		if (entry.Wait(B_RELATIVE_TIMEOUT, qpinfo->polling
-				? kMaxPollDelay : kSyncWaitTimeout) == B_OK
-			|| qpinfo->polling) {
-			continue;
+		entry.Wait(B_RELATIVE_TIMEOUT,
+			qpinfo->polling ? kMaxPollDelay : kSyncWaitTimeout);
+	}
+	atomic_add(&qpinfo->free_waiters, -1);
+	return ret;
+}
+
+
+/*!	Submits a read or write.
+*/
+static int
+submit_transfer(nvme_disk_driver_info* info, nvme_io_request* request)
+{
+	return submit_command(request, [=]() {
+		return (request->write ? nvme_ns_writev : nvme_ns_readv)(info->ns,
+			request->qpair->qpair, request->lba_start, request->lba_count,
+			(nvme_cmd_cb)io_finished_callback, request, 0,
+			(nvme_req_reset_sgl_cb)ior_reset_sgl,
+			(nvme_req_next_sge_cb)ior_next_sge);
+	});
+}
+
+
+/*!	Waits for a synchronous command: whoever completes it, normally the
+	interrupt handler, wakes this thread and no other. Without a completion
+	for a while, the thread looks itself.
+*/
+static void
+await_command(nvme_sync_request* request)
+{
+	qpair_info* qpinfo = request->qpair;
+	const bigtime_t start = system_time();
+	bool failed = false;
+	bool woken = false;
+	while (true) {
+		ConditionVariableEntry entry;
+		request->waiter->Add(&entry);
+
+		if (woken) {
+			// ... but not because it is complete: its data has to be
+			// fetched, there was no interrupt, or there never is one.
+			poll_qpair(qpinfo);
 		}
+		if (atomic_get(&request->state) != COMMAND_PENDING)
+			break;
+
+		entry.Wait(B_RELATIVE_TIMEOUT,
+			qpinfo->polling ? kMaxPollDelay : kSyncWaitTimeout);
+		if (atomic_get(&request->state) != COMMAND_PENDING)
+			break;
+		woken = true;
 
 		if (!failed && system_time() - start > kSyncGiveUp) {
 			// The controller stalled: fail what it has, which completes
@@ -1376,7 +1553,10 @@ await_command(nvme_disk_driver_info* info, qpair_info* qpinfo,
 			failed = true;
 		}
 	}
-	atomic_add(&qpinfo->sync_waiters, -1);
+
+	// It is being notified with interrupts disabled: this does not take long.
+	while (atomic_get(&request->state) != COMMAND_DONE)
+		cpu_pause();
 }
 
 
@@ -1418,15 +1598,12 @@ ior_next_sge(nvme_io_request* request, uint64_t* address, uint32_t* length)
 
 //! One command, waited for.
 static status_t
-do_nvme_io_request(nvme_disk_driver_info* info, nvme_io_request* request)
+do_nvme_io_request(nvme_disk_driver_info* info, nvme_sync_request* request)
 {
 	ReadLocker suspendLocker(info->suspend_lock);
-	request->status = EINPROGRESS;
+	request->Prepare(get_qpair(info));
 
-	prepare_sync_command(request);
-
-	qpair_info* qpinfo = get_qpair(info);
-	int ret = submit_command(info, qpinfo, request);
+	int ret = submit_transfer(info, request);
 	if (ret != 0) {
 		TRACE_ERROR("attempt to queue %s I/O at LBA %" B_PRIdOFF " of %" B_PRIuSIZE
 			" blocks failed!\n", request->write ? "write" : "read",
@@ -1436,7 +1613,7 @@ do_nvme_io_request(nvme_disk_driver_info* info, nvme_io_request* request)
 		return ret;
 	}
 
-	await_command(info, qpinfo, request);
+	await_command(request);
 
 	if (request->status != B_OK) {
 		TRACE_ERROR("%s at LBA %" B_PRIdOFF " of %" B_PRIuSIZE
@@ -1465,8 +1642,10 @@ nvme_disk_bounced_io(nvme_disk_handle* handle, io_request* request,
 	}
 
 	WriteLocker writeLocker;
-	if (request->IsWrite())
+	if (request->IsWrite()) {
 		writeLocker.SetTo(handle->info->rounded_write_lock, false);
+		wait_for_transfers(handle->info, handle->info->async_writes);
+	}
 
 	status_t status = acquire_sem(handle->info->dma_buffers_sem);
 	if (status != B_OK) {
@@ -1481,7 +1660,7 @@ nvme_disk_bounced_io(nvme_disk_handle* handle, io_request* request,
 		"; Write %s\n", request, request->Offset(), request->Length(),
 		request->IsWrite() ? "yes" : "no");
 
-	nvme_io_request nvme_request;
+	nvme_sync_request nvme_request(NULL);
 	while (request->RemainingBytes() > 0) {
 		IOOperation operation;
 		status = handle->info->dma_resource.TranslateNext(request, &operation, 0);
@@ -1642,15 +1821,19 @@ do_async_io(nvme_disk_driver_info* info, io_request* request,
 	B_INITIALIZE_SPINLOCK(&io->lock);
 	io->status = B_OK;
 	io->failed = INT64_MAX;
-	io->write_locked = transfer.write;
+	io->write = transfer.write;
 	io->next = NULL;
 	io->command_count = commands;
 
-	// Held until the last command completes: a bounced write must not
-	// read-modify-write blocks under these, and a suspend must wait for them.
-	if (transfer.write)
-		rw_lock_read_lock(&info->rounded_write_lock);
-	rw_lock_read_lock(&info->suspend_lock);
+	// A bounced write must not read-modify-write blocks under these, and a
+	// suspend must wait for them: counted until the last command completes.
+	ReadLocker roundedLocker;
+	if (transfer.write) {
+		roundedLocker.SetTo(info->rounded_write_lock, false);
+		info->async_writes.Acquire();
+	}
+	ReadLocker suspendLocker(info->suspend_lock);
+	info->async_transfers.Acquire();
 
 	qpair_info* qpinfo = get_qpair(info);
 	off_t lba = start / block_size;
@@ -1675,9 +1858,10 @@ do_async_io(nvme_disk_driver_info* info, io_request* request,
 		}
 		command->status = EINPROGRESS;
 		command->async = io;
+		command->qpair = qpinfo;
 
 		atomic_add(&io->pending, 1);
-		int ret = submit_command(info, qpinfo, command);
+		int ret = submit_transfer(info, command);
 		if (ret != 0) {
 			TRACE_ERROR("attempt to queue %s I/O at LBA %" B_PRIdOFF " of %"
 				B_PRIuSIZE " blocks failed!\n", transfer.write ? "write" : "read",
@@ -1693,9 +1877,14 @@ do_async_io(nvme_disk_driver_info* info, io_request* request,
 		lba += command->lba_count;
 	}
 
+	suspendLocker.Unlock();
+	roundedLocker.Unlock();
+
 	// the submitter's reference
-	if (atomic_add(&io->pending, -1) == 1)
-		async_io_done(io);
+	if (atomic_add(&io->pending, -1) == 1) {
+		release_transfer(io);
+		report_transfer(io);
+	}
 	return B_OK;
 }
 
@@ -1906,32 +2095,34 @@ do_io(nvme_disk_handle* handle, io_request* request, bool waited)
 
 	const uint32 max_io_blocks = handle->info->max_io_blocks;
 	int32 remaining = nvme_request.iovec_count;
-	nvme_request.lba_start = rounded_pos / block_size;
+	nvme_sync_request command(NULL);
+	command.write = nvme_request.write;
+	command.iovecs = nvme_request.iovecs;
+	command.lba_start = rounded_pos / block_size;
 	while (remaining > 0) {
-		nvme_request.iovec_count = min_c(remaining,
-			NVME_MAX_SGL_DESCRIPTORS / 2);
+		command.iovec_count = min_c(remaining, NVME_MAX_SGL_DESCRIPTORS / 2);
 
-		nvme_request.lba_count = 0;
-		for (int i = 0; i < nvme_request.iovec_count; i++) {
-			uint32 new_lba_count = nvme_request.lba_count
-				+ (nvme_request.iovecs[i].size / block_size);
-			if (nvme_request.lba_count > 0 && new_lba_count > max_io_blocks) {
+		command.lba_count = 0;
+		for (int i = 0; i < command.iovec_count; i++) {
+			uint32 new_lba_count = command.lba_count
+				+ (command.iovecs[i].size / block_size);
+			if (command.lba_count > 0 && new_lba_count > max_io_blocks) {
 				// We already have a nonzero length, and adding this vec would
 				// make us go over (or we already are over.) Stop adding.
-				nvme_request.iovec_count = i;
+				command.iovec_count = i;
 				break;
 			}
 
-			nvme_request.lba_count = new_lba_count;
+			command.lba_count = new_lba_count;
 		}
 
-		status = do_nvme_io_request(handle->info, &nvme_request);
+		status = do_nvme_io_request(handle->info, &command);
 		if (status != B_OK)
 			break;
 
-		nvme_request.iovecs += nvme_request.iovec_count;
-		remaining -= nvme_request.iovec_count;
-		nvme_request.lba_start += nvme_request.lba_count;
+		command.iovecs += command.iovec_count;
+		remaining -= command.iovec_count;
+		command.lba_start += command.lba_count;
 	}
 
 	if (status != B_OK)
@@ -1940,7 +2131,7 @@ do_io(nvme_disk_handle* handle, io_request* request, bool waited)
 	readLocker.Unlock();
 
 	request->SetTransferredBytes(status != B_OK,
-		(nvme_request.lba_start * block_size) - rounded_pos);
+		(command.lba_start * block_size) - rounded_pos);
 	request->SetStatusAndNotify(status);
 	return status;
 }
@@ -1950,6 +2141,14 @@ static status_t
 nvme_disk_io_request(nvme_disk_handle* handle, io_request* request,
 	bool waited)
 {
+	if (waited) {
+		// The caller waits for this one, whatever it is doing (a file system
+		// may read a block in a callback). Nobody else is told of its
+		// completion, so that starts no other requests.
+		do_io(handle, request, true);
+		return B_OK;
+	}
+
 	MutexLocker requestOwnersLocker(handle->info->request_owners_lock);
 
 	// Use a RequestOwner per-thread to avoid recursion due to
@@ -1957,13 +2156,6 @@ nvme_disk_io_request(nvme_disk_handle* handle, io_request* request,
 	NVMeRequestOwner* existingOwner = handle->info->request_owners.Lookup(
 		thread_get_current_thread_id());
 	if (existingOwner != NULL) {
-		if (waited) {
-			// The caller waits for this one (a file system reading a block
-			// in a callback): nobody would send it before that wait.
-			requestOwnersLocker.Unlock();
-			do_io(handle, request, true);
-			return B_OK;
-		}
 		existingOwner->requests_queue.Add(request);
 		return B_OK;
 	}
@@ -1981,8 +2173,7 @@ nvme_disk_io_request(nvme_disk_handle* handle, io_request* request,
 		request = owner.requests_queue.RemoveHead();
 		// do_io() completes every request, including errors. Notification may
 		// delete it through the caller's callback before do_io() returns.
-		do_io(handle, request, waited);
-		waited = false;
+		do_io(handle, request, false);
 	}
 
 	requestOwnersLocker.Lock();
@@ -2055,21 +2246,15 @@ nvme_disk_flush(nvme_disk_driver_info* info)
 	CALLED();
 	ReadLocker suspendLocker(info->suspend_lock);
 
-	nvme_io_request request = {};
-	prepare_sync_command(&request);
-	request.status = EINPROGRESS;
-
-	qpair_info* qpinfo = get_qpair(info);
-	request.qpair = qpinfo;
-	command_submitted(qpinfo);
-	int ret = nvme_ns_flush(info->ns, qpinfo->qpair,
-		(nvme_cmd_cb)io_finished_callback, &request);
-	if (ret != 0) {
-		atomic_add(&qpinfo->outstanding, -1);
+	nvme_sync_request request(get_qpair(info));
+	int ret = submit_command(&request, [&]() {
+		return nvme_ns_flush(info->ns, request.qpair->qpair,
+			(nvme_cmd_cb)io_finished_callback, (nvme_io_request*)&request);
+	});
+	if (ret != 0)
 		return ret;
-	}
 
-	await_command(info, qpinfo, &request);
+	await_command(&request);
 	return request.status;
 }
 
@@ -2125,19 +2310,16 @@ nvme_disk_trim(nvme_disk_driver_info* info, fs_trim_data* trimData)
 		if (batch.Count() == 0)
 			return B_OK;
 		ReadLocker suspendLocker(info->suspend_lock);
-		nvme_io_request request = {};
-		prepare_sync_command(&request);
-		request.status = EINPROGRESS;
-		qpair_info* qpair = get_qpair(info);
-		request.qpair = qpair;
-		command_submitted(qpair);
-		if (nvme_ns_deallocate(info->ns, qpair->qpair, dsmRanges, batch.Count(),
-				(nvme_cmd_cb)io_finished_callback, &request) != 0) {
-			atomic_add(&qpair->outstanding, -1);
+		nvme_sync_request request(get_qpair(info));
+		int ret = submit_command(&request, [&]() {
+			return nvme_ns_deallocate(info->ns, request.qpair->qpair,
+				dsmRanges, batch.Count(), (nvme_cmd_cb)io_finished_callback,
+				(nvme_io_request*)&request);
+		});
+		if (ret != 0)
 			return B_IO_ERROR;
-		}
 		// Completion is required before this DMA buffer may be reused or freed.
-		await_command(info, qpair, &request);
+		await_command(&request);
 		status_t status = request.status;
 		if (status == B_OK) {
 			trimData->trimmed_size += batch.Blocks() * info->block_size;
@@ -2427,15 +2609,19 @@ restore_msix_vector(nvme_disk_driver_info* info)
 }
 
 
-/*!	Takes the queues down before the controller is shut down: with all I/O
-	done (the suspend lock is write locked), the completion threads (which
-	look at their queues on their own) must stay away from them until the
-	controller and its queues are set up again.
+/*!	Takes the queues down before the controller is shut down. All I/O has to
+	be done: the suspend lock is write locked, so no more is started, and what
+	is still on its way is waited for. The interrupt handler, the watchdogs
+	and the completion threads (which look at their queues on their own) must
+	stay away from them until the controller and its queues are set up again.
 */
 static void
 take_queues_down(nvme_disk_driver_info* info)
 {
-	atomic_set(&info->queues_down, 1);
+	wait_for_transfers(info, info->async_transfers);
+
+	atomic_get_and_set(&info->queues_down, 1);
+		// (a full barrier: who does not see it is seen as a poller)
 	while (atomic_get(&info->pollers) > 0)
 		snooze(100);
 }

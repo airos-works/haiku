@@ -66,8 +66,10 @@ static int nvme_admin_wait_cmd(struct nvme_ctrlr *ctrlr,
 {
 
 	/* Wait for completion and check result */
-	while (status->done == false)
-		nvme_qpair_poll(&ctrlr->adminq, 0);
+	while (atomic_get(&status->done) == 0) {
+		if (nvme_qpair_poll(&ctrlr->adminq, 0) == 0)
+			nvme_pause();
+	}
 
 	if (nvme_cpl_is_error(&status->cpl)) {
 		nvme_notice("Admin command failed\n");
@@ -88,7 +90,7 @@ static int nvme_admin_exec_cmd(struct nvme_ctrlr *ctrlr,
 	int ret;
 
 	/* Submit the command */
-	status.done = false;
+	status.done = 0;
 	ret = nvme_admin_submit_cmd(ctrlr, cmd, buf, len,
 				    nvme_request_completion_poll_cb,
 				    &status);
@@ -131,13 +133,15 @@ int nvme_admin_identify_nvm_ctrlr(struct nvme_ctrlr *ctrlr,
 	cmd.opc = NVME_OPC_IDENTIFY;
 	cmd.cdw10 = NVME_IDENTIFY_CTRLR_NVM;
 	/* CDW11.CSI is zero for the NVM command set. */
-	status.done = false;
+	status.done = 0;
 	ret = nvme_admin_submit_cmd(ctrlr, &cmd, cdata, sizeof(*cdata),
 				   nvme_request_completion_poll_cb, &status);
 	if (ret != 0)
 		return ret;
-	while (!status.done)
-		nvme_qpair_poll(&ctrlr->adminq, 0);
+	while (atomic_get(&status.done) == 0) {
+		if (nvme_qpair_poll(&ctrlr->adminq, 0) == 0)
+			nvme_pause();
+	}
 
 	/* Older controllers may reject this optional Identify selector. */
 	if (status.cpl.status.sct == NVME_SCT_GENERIC &&
@@ -167,7 +171,7 @@ int nvme_admin_get_feature(struct nvme_ctrlr *ctrlr,
 	cmd.cdw11 = cdw11;
 
 	/* Submit the command */
-	status.done = false;
+	status.done = 0;
 	ret = nvme_admin_submit_cmd(ctrlr, &cmd, NULL, 0,
 				    nvme_request_completion_poll_cb,
 				    &status);
@@ -209,7 +213,7 @@ int nvme_admin_set_feature(struct nvme_ctrlr *ctrlr,
 	cmd.cdw15 = cdw15;
 
 	/* Submit the command */
-	status.done = false;
+	status.done = 0;
 	ret = nvme_admin_submit_cmd(ctrlr, &cmd, buf, len,
 				    nvme_request_completion_poll_cb,
 				    &status);
@@ -364,7 +368,7 @@ int nvme_admin_create_ns(struct nvme_ctrlr *ctrlr,
 	cmd.cdw10 = NVME_NS_MANAGEMENT_CREATE;
 
 	/* Submit the command */
-	status.done = false;
+	status.done = 0;
 	ret = nvme_admin_submit_cmd(ctrlr, &cmd,
 				    nsdata, sizeof(struct nvme_ns_data),
 				    nvme_request_completion_poll_cb,

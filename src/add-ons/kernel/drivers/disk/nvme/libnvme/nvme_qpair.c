@@ -308,14 +308,6 @@ static bool nvme_qpair_completion_retry(const struct nvme_cpl *cpl)
 	}
 }
 
-static void nvme_qpair_construct_tracker(struct nvme_tracker *tr,
-					 uint16_t cid, uint64_t phys_addr)
-{
-	tr->prp_sgl_bus_addr = phys_addr + offsetof(struct nvme_tracker, u.prp);
-	tr->cid = cid;
-	tr->active = false;
-}
-
 static inline void nvme_qpair_copy_command(struct nvme_cmd *dst,
 					   const struct nvme_cmd *src)
 {
@@ -339,22 +331,20 @@ static inline void nvme_qpair_copy_command(struct nvme_cmd *dst,
 #endif
 }
 
-static void nvme_qpair_submit_tracker(struct nvme_qpair *qpair,
-				      struct nvme_tracker *tr)
+/*
+ * Hand a command to the controller. The qpair is locked.
+ */
+static void nvme_qpair_submit_command(struct nvme_qpair *qpair,
+				      struct nvme_request *req)
 {
-	struct nvme_request *req = tr->req;
-
 	/*
-	 * Set the tracker active and copy its command
+	 * Set the request active and copy its command
 	 * to the submission queue.
 	 */
-	nvme_debug("qpair %d: Submit command, tail %d, cid %d / %d\n",
-		   qpair->id,
-		   (int)qpair->sq_tail,
-		   (int)tr->cid,
-		   (int)tr->req->cmd.cid);
+	nvme_debug("qpair %d: Submit command, tail %d, cid %d\n",
+		   qpair->id, (int)qpair->sq_tail, (int)req->cmd.cid);
 
-	qpair->tr[tr->cid].active = true;
+	req->active = true;
 	nvme_qpair_copy_command(&qpair->cmd[qpair->sq_tail], &req->cmd);
 #if defined(NVME_HAIKU_NONCOHERENT_DMA)
 	if (!qpair->sq_in_cmb) {
@@ -371,19 +361,27 @@ static void nvme_qpair_submit_tracker(struct nvme_qpair *qpair,
 	nvme_mmio_write_4(qpair->sq_tdbl, qpair->sq_tail);
 }
 
-static void nvme_qpair_complete_tracker(struct nvme_qpair *qpair,
-					struct nvme_tracker *tr,
+/*
+ * Report a request's completion and free it. The qpair is locked.
+ */
+static void nvme_qpair_finish_request(struct nvme_request *req,
+				      const struct nvme_cpl *cpl)
+{
+	if (req->cb_fn)
+		req->cb_fn(req->cb_arg, cpl);
+
+	nvme_request_free_locked(req);
+}
+
+/*
+ * The controller is done with a request. The qpair is locked.
+ */
+static void nvme_qpair_complete_request(struct nvme_qpair *qpair,
+					struct nvme_request *req,
 					struct nvme_cpl *cpl,
 					bool print_on_error)
 {
-	struct nvme_request *req = tr->req;
 	bool retry, error;
-
-	if (!req) {
-		nvme_crit("tracker has no request\n");
-		qpair->tr[cpl->cid].active = false;
-		goto done;
-	}
 
 	error = nvme_cpl_is_error(cpl);
 	retry = error && nvme_qpair_completion_retry(cpl) &&
@@ -393,79 +391,77 @@ static void nvme_qpair_complete_tracker(struct nvme_qpair *qpair,
 		nvme_qpair_print_completion(qpair, cpl);
 	}
 
-	qpair->tr[cpl->cid].active = false;
-
-	if (cpl->cid != req->cmd.cid)
-		nvme_crit("cpl and command CID mismatch (%d / %d)\n",
-			  (int)cpl->cid, (int)req->cmd.cid);
-
 	if (retry) {
 		req->retries++;
-		nvme_qpair_submit_tracker(qpair, tr);
+		nvme_qpair_submit_command(qpair, req);
 		return;
 	}
 
+	req->active = false;
+	LIST_REMOVE(req, list);
+
 #if defined(NVME_HAIKU_NONCOHERENT_DMA)
-	struct nvme_cpl completion = *cpl;
-	if (nvme_dma_direct()) {
-		if (req->payload_size != 0
-		    && (nvme_opc_get_data_transfer(req->cmd.opc) & NVME_DATA_CONTROLLER_TO_HOST))
-			nvme_dma_unmap_payload(req);
-	} else if (!error && req->payload_size != 0
-	    && (nvme_opc_get_data_transfer(req->cmd.opc) & NVME_DATA_CONTROLLER_TO_HOST)) {
-		if (nvme_dma_copy_payload(req, qpair->dma_buffers[tr->cid],
-				NVME_DMA_TO_HOST) != 0) {
-			completion.status.sct = NVME_SCT_GENERIC;
-			completion.status.sc = NVME_SC_DATA_TRANSFER_ERROR;
-			completion.status.dnr = 1;
-		}
+	/*
+	 * What the controller wrote is still in a buffer, or the CPU's caches
+	 * hold something else: that takes too long for an interrupt handler.
+	 */
+	if (!error && req->payload_size != 0
+	    && (nvme_opc_get_data_transfer(req->cmd.opc)
+		& NVME_DATA_CONTROLLER_TO_HOST)) {
+		const struct nvme_request *owner = req;
+
+		req->cpl = *cpl;
+		LIST_INSERT_HEAD(&qpair->fetch_req, req, list);
+		if (req->cb_fn == nvme_request_cb_complete_child)
+			owner = req->parent;
+		if (qpair->ctrlr->fetch_fn != NULL && qpair->id != 0)
+			qpair->ctrlr->fetch_fn(owner->cb_arg);
+		return;
 	}
-	cpl = &completion;
 #endif
 
-	if (req->cb_fn)
-		req->cb_fn(req->cb_arg, cpl);
-
-	nvme_request_free_locked(req);
-
-done:
-	tr->req = NULL;
-
-	LIST_REMOVE(tr, list);
-	LIST_INSERT_HEAD(&qpair->free_tr, tr, list);
+	nvme_qpair_finish_request(req, cpl);
 }
 
-static void nvme_qpair_submit_queued_requests(struct nvme_qpair *qpair)
+#if defined(NVME_HAIKU_NONCOHERENT_DMA)
+/*
+ * Fetch the data of completed commands, and complete their requests.
+ */
+static void nvme_qpair_fetch_payloads(struct nvme_qpair *qpair)
 {
-	STAILQ_HEAD(, nvme_request) req_queue;
-	STAILQ_INIT(&req_queue);
+	struct nvme_request *req;
+	cpu_status state;
 
-	pthread_mutex_lock(&qpair->lock);
+	state = nvme_queue_lock_lock(&qpair->lock);
 
-	STAILQ_CONCAT(&req_queue, &qpair->queued_req);
+	while ((req = LIST_FIRST(&qpair->fetch_req)) != NULL) {
+		struct nvme_cpl cpl = req->cpl;
 
-	/*
-	 * If the controller is in the middle of a reset, don't
-	 * try to submit queued requests - let the reset logic
-	 * handle that instead.
-	 */
-	while (!qpair->ctrlr->resetting && LIST_FIRST(&qpair->free_tr)
-			&& !STAILQ_EMPTY(&req_queue)) {
-		struct nvme_request *req = STAILQ_FIRST(&req_queue);
-		STAILQ_REMOVE_HEAD(&req_queue, stailq);
+		LIST_REMOVE(req, list);
+		nvme_queue_lock_unlock(&qpair->lock, state);
 
-		pthread_mutex_unlock(&qpair->lock);
-		nvme_qpair_submit_request(qpair, req);
-		pthread_mutex_lock(&qpair->lock);
+		if (nvme_dma_direct()) {
+			nvme_dma_unmap_payload(req);
+		} else if (nvme_dma_copy_payload(req, qpair->dma_buffers[req->cid],
+				NVME_DMA_TO_HOST) != 0) {
+			cpl.status.sct = NVME_SCT_GENERIC;
+			cpl.status.sc = NVME_SC_DATA_TRANSFER_ERROR;
+			cpl.status.dnr = 1;
+		}
+
+		state = nvme_queue_lock_lock(&qpair->lock);
+		nvme_qpair_finish_request(req, &cpl);
 	}
 
-	STAILQ_CONCAT(&qpair->queued_req, &req_queue);
-
-	pthread_mutex_unlock(&qpair->lock);
+	nvme_queue_lock_unlock(&qpair->lock, state);
 }
+#endif
 
-static void nvme_qpair_manual_complete_tracker(struct nvme_qpair *qpair,
-					       struct nvme_tracker *tr,
+/*
+ * Complete a request the controller did not. The qpair is locked.
+ */
+static void nvme_qpair_manual_complete_request(struct nvme_qpair *qpair,
+					       struct nvme_request *req,
 					       uint32_t sct,
 					       uint32_t sc,
 					       uint32_t dnr,
@@ -475,153 +471,186 @@ static void nvme_qpair_manual_complete_tracker(struct nvme_qpair *qpair,
 
 	memset(&cpl, 0, sizeof(cpl));
 	cpl.sqid = qpair->id;
-	cpl.cid = tr->cid;
+	cpl.cid = req->cid;
 	cpl.status.sct = sct;
 	cpl.status.sc = sc;
 	cpl.status.dnr = dnr;
 
-	nvme_qpair_complete_tracker(qpair, tr, &cpl, print_on_error);
-}
-
-static void nvme_qpair_manual_complete_request(struct nvme_qpair *qpair,
-					       struct nvme_request *req,
-					       uint32_t sct, uint32_t sc,
-					       bool print_on_error)
-{
-	struct nvme_cpl	cpl;
-	bool error;
-
-	memset(&cpl, 0, sizeof(cpl));
-	cpl.sqid = qpair->id;
-	cpl.status.sct = sct;
-	cpl.status.sc = sc;
-
-	error = nvme_cpl_is_error(&cpl);
-
-	if (error && print_on_error) {
-		nvme_qpair_print_command(qpair, &req->cmd);
-		nvme_qpair_print_completion(qpair, &cpl);
-	}
-
-	if (req->cb_fn)
-		req->cb_fn(req->cb_arg, &cpl);
-
-	nvme_request_free_locked(req);
+	nvme_qpair_complete_request(qpair, req, &cpl, print_on_error);
 }
 
 static void nvme_qpair_abort_aers(struct nvme_qpair *qpair)
 {
-	struct nvme_tracker *tr;
+	struct nvme_request *req, *tmp;
 
-	tr = LIST_FIRST(&qpair->outstanding_tr);
-	while (tr != NULL) {
-		nvme_assert(tr->req != NULL,
-			    "tr->req == NULL in abort_aers\n");
-		if (tr->req->cmd.opc == NVME_OPC_ASYNC_EVENT_REQUEST) {
-			nvme_qpair_manual_complete_tracker(qpair, tr,
+	LIST_FOREACH_SAFE(req, &qpair->outstanding_req, list, tmp) {
+		if (req->cmd.opc == NVME_OPC_ASYNC_EVENT_REQUEST) {
+			nvme_qpair_manual_complete_request(qpair, req,
 					      NVME_SCT_GENERIC,
 					      NVME_SC_ABORTED_SQ_DELETION,
 					      0, false);
-			tr = LIST_FIRST(&qpair->outstanding_tr);
-			continue;
 		}
-		tr = LIST_NEXT(tr, list);
 	}
 }
-
-static inline void _nvme_qpair_admin_qpair_destroy(struct nvme_qpair *qpair)
-{
-	nvme_qpair_abort_aers(qpair);
-}
-
-static inline void _nvme_qpair_req_bad_phys(struct nvme_qpair *qpair,
-					    struct nvme_tracker *tr)
-{
-	/*
-	 * Bad vtophys translation, so abort this request
-	 * and return immediately, without retry.
-	 */
-	nvme_qpair_manual_complete_tracker(qpair, tr, NVME_SCT_GENERIC,
-					   NVME_SC_INVALID_FIELD,
-					   1, true);
-}
-
-#if defined(NVME_HAIKU_NONCOHERENT_DMA)
-static int _nvme_qpair_build_contig_request(struct nvme_qpair *qpair,
-					    struct nvme_request *req,
-					    struct nvme_tracker *tr);
-static int _nvme_qpair_build_prps_sgl_request(struct nvme_qpair *qpair,
-					      struct nvme_request *req,
-					      struct nvme_tracker *tr);
 
 /*
- * Direct DMA (the "direct_dma" setting): the controller gets the payload's
- * own pages, as on x86, with the CPU caches cleaned and invalidated around
- * the transfer (nvme_dma_map_payload(), nvme_dma_unmap_payload()).
+ * Make sure the request's list has room for "size" bytes of PRP entries or SGL
+ * descriptors. Fails with ENOMEM when all pages are in use.
  */
-static int nvme_qpair_build_direct_request(struct nvme_qpair *qpair,
-		struct nvme_request *req, struct nvme_tracker *tr)
+static int nvme_qpair_reserve_list(struct nvme_qpair *qpair,
+				   struct nvme_request *req, size_t size)
 {
-	int ret;
+	cpu_status state;
 
-	if (nvme_dma_map_payload(req) != 0) {
-		nvme_crit("qpair %u: payload of %u bytes is not cache line "
-			"aligned or not addressable for direct DMA\n", qpair->id,
-			req->payload_size);
-		nvme_qpair_manual_complete_tracker(qpair, tr, NVME_SCT_GENERIC,
-			NVME_SC_DATA_TRANSFER_ERROR, 1, true);
-		return -EINVAL;
+	if (size <= NVME_REQUEST_LIST_SIZE)
+		return 0;
+	if (size > PAGE_SIZE || qpair->num_list_pages == 0)
+		return EINVAL;
+
+	state = nvme_queue_lock_lock(&qpair->lock);
+	if (qpair->num_free_list_pages > 0) {
+		req->list_page
+			= qpair->free_list_pages[--qpair->num_free_list_pages];
 	}
+	nvme_queue_lock_unlock(&qpair->lock, state);
 
-	/*
-	 * PRP lists, also where the controller takes SGLs: every controller
-	 * takes them, so the path that QEMU's controller exercises is the one
-	 * the boards' SSDs get.
-	 */
-	if (req->payload.type == NVME_PAYLOAD_TYPE_CONTIG)
-		ret = _nvme_qpair_build_contig_request(qpair, req, tr);
-	else
-		ret = _nvme_qpair_build_prps_sgl_request(qpair, req, tr);
-	if (ret != 0)
-		return ret;
+	if (req->list_page < 0)
+		return ENOMEM;
 
-	/*
-	 * The PRP list is in the trackers' noncached memory: clean the
-	 * linear map's lines of it, as for the commands.
-	 */
-	if (req->cmd.dptr.prp.prp2 == tr->prp_sgl_bus_addr) {
-		size_t entries = req->payload_size / PAGE_SIZE + 2;
-		if (entries > NVME_MAX_PRP_LIST_ENTRIES)
-			entries = NVME_MAX_PRP_LIST_ENTRIES;
-		nvme_dma_clean_alias(tr->prp_sgl_bus_addr,
-			entries * sizeof(uint64_t));
-	}
+	req->prp_list = (uint64_t *)(qpair->list_pages
+		+ req->list_page * PAGE_SIZE);
+	req->prp_list_bus_addr = qpair->list_pages_bus_addr
+		+ req->list_page * PAGE_SIZE;
 	return 0;
 }
-#endif
 
 /*
- * Build PRP list describing physically contiguous payload buffer.
+ * Get the next physically contiguous piece of a payload, "offset" bytes into
+ * the request's part of it (for SGL payloads: the one after the last).
  */
-#if defined(NVME_HAIKU_NONCOHERENT_DMA)
-nvme_static_assert(NVME_DMA_MAX_TRANSFER <= NVME_MAX_PRP_LIST_ENTRIES * PAGE_SIZE,
-	"DMA buffer exceeds the PRP list capacity");
+static int nvme_request_next_piece(struct nvme_request *req, uint32_t offset,
+				   uint64_t *phys_addr, uint32_t *length)
+{
+	const uint32_t remaining = req->payload_size - offset;
 
+	if (req->payload.type == NVME_PAYLOAD_TYPE_CONTIG) {
+		*phys_addr = nvme_mem_vtophys(req->payload.u.contig
+			+ req->payload_offset + offset);
+		if (*phys_addr == NVME_VTOPHYS_ERROR)
+			return EFAULT;
+		*length = PAGE_SIZE - (*phys_addr & (PAGE_SIZE - 1));
+	} else {
+		if (req->payload.u.sgl.next_sge_fn(req->payload.u.sgl.cb_arg,
+						   phys_addr, length) != 0
+		    || *length == 0)
+			return EFAULT;
+	}
+
+	*length = nvme_min(*length, remaining);
+	return 0;
+}
+
+/*
+ * Describe the payload with Physical Region Pages: all but the first piece
+ * must start, and all but the last must end on a page boundary.
+ */
+static int nvme_qpair_build_prps(struct nvme_qpair *qpair,
+				 struct nvme_request *req)
+{
+	uint32_t offset = 0, length, entries = 0, total = 0;
+	uint64_t phys_addr;
+	int ret;
+
+	if (req->payload.md) {
+		req->cmd.mptr = nvme_mem_vtophys(req->payload.md
+			+ req->md_offset);
+		if (req->cmd.mptr == NVME_VTOPHYS_ERROR)
+			return EFAULT;
+	}
+
+	req->cmd.psdt = NVME_PSDT_PRP;
+	req->cmd.dptr.prp.prp2 = 0;
+
+	while (offset < req->payload_size) {
+		uint32_t unaligned, done = 0;
+
+		ret = nvme_request_next_piece(req, offset, &phys_addr, &length);
+		if (ret != 0)
+			return ret;
+
+		unaligned = phys_addr & (PAGE_SIZE - 1);
+		if ((phys_addr & 0x3) != 0 || (offset > 0 && unaligned != 0)
+		    || (offset + length < req->payload_size
+			&& ((phys_addr + length) & (PAGE_SIZE - 1)) != 0)) {
+			nvme_crit("payload piece %#llx, %u bytes, does not fit "
+				  "a PRP list\n", (unsigned long long)phys_addr,
+				  length);
+			return EINVAL;
+		}
+
+		if (offset == 0) {
+			total = (unaligned + req->payload_size + PAGE_SIZE - 1)
+				/ PAGE_SIZE;
+			if (total > 2) {
+				/* the first entry goes into the command */
+				ret = nvme_qpair_reserve_list(qpair, req,
+					(total - 1) * sizeof(uint64_t));
+				if (ret != 0)
+					return ret;
+				req->cmd.dptr.prp.prp2 = req->prp_list_bus_addr;
+			}
+		}
+
+		while (done < length) {
+			if (entries == 0)
+				req->cmd.dptr.prp.prp1 = phys_addr;
+			else if (total == 2)
+				req->cmd.dptr.prp.prp2 = phys_addr + done;
+			else
+				req->prp_list[entries - 1] = phys_addr + done;
+			entries++;
+			done += PAGE_SIZE - ((phys_addr + done)
+				& (PAGE_SIZE - 1));
+		}
+
+		offset += length;
+	}
+
+	nvme_assert(entries == total, "PRP entries miscounted\n");
+
+#if defined(NVME_HAIKU_NONCOHERENT_DMA)
+	/*
+	 * The PRP list is in noncached memory: clean the linear map's lines
+	 * of it, as for the commands.
+	 */
+	if (total > 2) {
+		nvme_dma_clean_alias(req->prp_list_bus_addr,
+			(total - 1) * sizeof(uint64_t));
+	}
+#endif
+	return 0;
+}
+
+#if defined(NVME_HAIKU_NONCOHERENT_DMA)
+nvme_static_assert(NVME_DMA_MAX_TRANSFER / PAGE_SIZE * sizeof(uint64_t)
+		<= NVME_REQUEST_LIST_SIZE,
+	"a DMA buffer needs a longer PRP list than a request has");
+
+/*
+ * Copy the payload to or, on completion, from the DMA buffer the request has:
+ * it is page-aligned, physically contiguous RAM.
+ */
 static int nvme_qpair_build_dma_request(struct nvme_qpair *qpair,
-		struct nvme_request *req, struct nvme_tracker *tr)
+					struct nvme_request *req)
 {
 	enum nvme_dma_copy operation =
 		(nvme_opc_get_data_transfer(req->cmd.opc) & NVME_DATA_HOST_TO_CONTROLLER)
 		? NVME_DMA_FROM_HOST : NVME_DMA_VALIDATE;
-	int ret = nvme_dma_copy_payload(req, qpair->dma_buffers[tr->cid], operation);
-	if (ret != 0) {
-		nvme_qpair_manual_complete_tracker(qpair, tr, NVME_SCT_GENERIC,
-			NVME_SC_DATA_TRANSFER_ERROR, 1, true);
-		return ret;
-	}
+	int ret = nvme_dma_copy_payload(req, qpair->dma_buffers[req->cid], operation);
+	if (ret != 0)
+		return EINVAL;
 
-	// Every tracker owns one page-aligned, physically contiguous RAM buffer.
-	uint64_t address = qpair->dma_bus_addresses[tr->cid];
+	uint64_t address = qpair->dma_bus_addresses[req->cid];
 	uint32_t pages = (req->payload_size + PAGE_SIZE - 1) / PAGE_SIZE;
 	req->cmd.psdt = NVME_PSDT_PRP;
 	req->cmd.dptr.prp.prp1 = address;
@@ -629,306 +658,140 @@ static int nvme_qpair_build_dma_request(struct nvme_qpair *qpair,
 	if (pages == 2)
 		req->cmd.dptr.prp.prp2 = address + PAGE_SIZE;
 	else if (pages > 2) {
-		req->cmd.dptr.prp.prp2 = tr->prp_sgl_bus_addr;
+		req->cmd.dptr.prp.prp2 = req->prp_list_bus_addr;
 		for (uint32_t page = 1; page < pages; page++)
-			tr->u.prp[page - 1] = address + page * PAGE_SIZE;
-		nvme_dma_clean_alias(tr->prp_sgl_bus_addr,
+			req->prp_list[page - 1] = address + page * PAGE_SIZE;
+		nvme_dma_clean_alias(req->prp_list_bus_addr,
 			(pages - 1) * sizeof(uint64_t));
 	}
 	if (operation == NVME_DMA_FROM_HOST)
 		nvme_dma_clean_alias(address, req->payload_size);
 	return 0;
 }
-#endif
-
-static int _nvme_qpair_build_contig_request(struct nvme_qpair *qpair,
-					    struct nvme_request *req,
-					    struct nvme_tracker *tr)
-{
-	uint64_t phys_addr;
-	void *seg_addr;
-	uint32_t nseg, cur_nseg, modulo, unaligned;
-	void *md_payload;
-	void *payload = req->payload.u.contig + req->payload_offset;
-
-	phys_addr = nvme_mem_vtophys(payload);
-	if (phys_addr == NVME_VTOPHYS_ERROR) {
-		_nvme_qpair_req_bad_phys(qpair, tr);
-		return -1;
-	}
-	nseg = req->payload_size >> PAGE_SHIFT;
-	modulo = req->payload_size & (PAGE_SIZE - 1);
-	unaligned = phys_addr & (PAGE_SIZE - 1);
-	if (modulo || unaligned)
-		nseg += 1 + ((modulo + unaligned - 1) >> PAGE_SHIFT);
-
-	if (req->payload.md) {
-		md_payload = req->payload.md + req->md_offset;
-		tr->req->cmd.mptr = nvme_mem_vtophys(md_payload);
-		if (tr->req->cmd.mptr == NVME_VTOPHYS_ERROR) {
-			_nvme_qpair_req_bad_phys(qpair, tr);
-			return -1;
-		}
-	}
-
-	tr->req->cmd.psdt = NVME_PSDT_PRP;
-	tr->req->cmd.dptr.prp.prp1 = phys_addr;
-	if (nseg == 2) {
-		seg_addr = payload + PAGE_SIZE - unaligned;
-		tr->req->cmd.dptr.prp.prp2 = nvme_mem_vtophys(seg_addr);
-	} else if (nseg > 2) {
-		cur_nseg = 1;
-		tr->req->cmd.dptr.prp.prp2 = (uint64_t)tr->prp_sgl_bus_addr;
-		while (cur_nseg < nseg) {
-			seg_addr = payload + cur_nseg * PAGE_SIZE - unaligned;
-			phys_addr = nvme_mem_vtophys(seg_addr);
-			if (phys_addr == NVME_VTOPHYS_ERROR) {
-				_nvme_qpair_req_bad_phys(qpair, tr);
-				return -1;
-			}
-			tr->u.prp[cur_nseg - 1] = phys_addr;
-			cur_nseg++;
-		}
-	}
-
-	return 0;
-}
-
+#else
 /*
- * Build SGL list describing scattered payload buffer.
+ * Describe the payload with a Scatter Gather List.
  */
-static int _nvme_qpair_build_hw_sgl_request(struct nvme_qpair *qpair,
-					    struct nvme_request *req,
-					    struct nvme_tracker *tr)
+static int nvme_qpair_build_sgl(struct nvme_qpair *qpair,
+				struct nvme_request *req)
 {
 	struct nvme_sgl_descriptor *sgl;
+	uint32_t offset, length, count = 0, i;
 	uint64_t phys_addr;
-	uint32_t remaining_transfer_len, length, nseg = 0;
 	int ret;
 
-	/*
-	 * Build scattered payloads.
-	 */
-	nvme_assert(req->payload_size != 0,
-		    "cannot build SGL for zero-length transfer\n");
-	nvme_assert(req->payload.type == NVME_PAYLOAD_TYPE_SGL,
-		    "sgl payload type required\n");
-	nvme_assert(req->payload.u.sgl.reset_sgl_fn != NULL,
-		    "sgl reset callback required\n");
-	nvme_assert(req->payload.u.sgl.next_sge_fn != NULL,
-		    "sgl callback required\n");
-	req->payload.u.sgl.reset_sgl_fn(req->payload.u.sgl.cb_arg,
-					req->payload_offset);
+	for (offset = 0; offset < req->payload_size; offset += length) {
+		ret = nvme_request_next_piece(req, offset, &phys_addr, &length);
+		if (ret != 0)
+			return ret;
+		if (++count > NVME_MAX_SGL_DESCRIPTORS)
+			return EINVAL;
+	}
 
-	sgl = tr->u.sgl;
 	req->cmd.psdt = NVME_PSDT_SGL_MPTR_SGL;
 	req->cmd.dptr.sgl1.unkeyed.subtype = 0;
 
-	remaining_transfer_len = req->payload_size;
-
-	while (remaining_transfer_len > 0) {
-
-		if (nseg >= NVME_MAX_SGL_DESCRIPTORS) {
-			_nvme_qpair_req_bad_phys(qpair, tr);
-			return -1;
-		}
-
-		ret = req->payload.u.sgl.next_sge_fn(req->payload.u.sgl.cb_arg,
-						     &phys_addr, &length);
-		if (ret != 0) {
-			_nvme_qpair_req_bad_phys(qpair, tr);
-			return ret;
-		}
-
-		length = nvme_min(remaining_transfer_len, length);
-		remaining_transfer_len -= length;
-
-		sgl->unkeyed.type = NVME_SGL_TYPE_DATA_BLOCK;
-		sgl->unkeyed.length = length;
-		sgl->address = phys_addr;
-		sgl->unkeyed.subtype = 0;
-
-		sgl++;
-		nseg++;
-
-	}
-
-	if (nseg == 1) {
+	if (count == 1) {
 		/*
 		 * The whole transfer can be described by a single Scatter
 		 * Gather List descriptor. Use the special case described
 		 * by the spec where SGL1's type is Data Block.
-		 * This means the SGL in the tracker is not used at all,
-		 * so copy the first (and only) SGL element into SGL1.
 		 */
 		req->cmd.dptr.sgl1.unkeyed.type = NVME_SGL_TYPE_DATA_BLOCK;
-		req->cmd.dptr.sgl1.address = tr->u.sgl[0].address;
-		req->cmd.dptr.sgl1.unkeyed.length = tr->u.sgl[0].unkeyed.length;
-	} else {
-		/* For now we only support 1 SGL segment in NVMe controller */
-		req->cmd.dptr.sgl1.unkeyed.type = NVME_SGL_TYPE_LAST_SEGMENT;
-		req->cmd.dptr.sgl1.address = tr->prp_sgl_bus_addr;
-		req->cmd.dptr.sgl1.unkeyed.length =
-			nseg * sizeof(struct nvme_sgl_descriptor);
+		req->cmd.dptr.sgl1.address = phys_addr;
+		req->cmd.dptr.sgl1.unkeyed.length = length;
+		return 0;
 	}
 
-	return 0;
-}
+	ret = nvme_qpair_reserve_list(qpair, req,
+				      count * sizeof(struct nvme_sgl_descriptor));
+	if (ret != 0)
+		return ret;
 
-/*
- * Build Physical Region Page list describing scattered payload buffer.
- */
-static int _nvme_qpair_build_prps_sgl_request(struct nvme_qpair *qpair,
-					      struct nvme_request *req,
-					      struct nvme_tracker *tr)
-{
-	uint64_t phys_addr, prp2 = 0;
-	uint32_t data_transferred, remaining_transfer_len, length;
-	uint32_t nseg, cur_nseg, total_nseg = 0, last_nseg = 0;
-	uint32_t modulo, unaligned, sge_count = 0;
-	int ret;
-
-	/*
-	 * Build scattered payloads.
-	 */
-	nvme_assert(req->payload.type == NVME_PAYLOAD_TYPE_SGL,
-		    "sgl payload type required\n");
-	nvme_assert(req->payload.u.sgl.reset_sgl_fn != NULL,
-		    "sgl reset callback required\n");
 	req->payload.u.sgl.reset_sgl_fn(req->payload.u.sgl.cb_arg,
 					req->payload_offset);
-
-	remaining_transfer_len = req->payload_size;
-
-	while (remaining_transfer_len > 0) {
-
-		nvme_assert(req->payload.u.sgl.next_sge_fn != NULL,
-			    "sgl callback required\n");
-
-		ret = req->payload.u.sgl.next_sge_fn(req->payload.u.sgl.cb_arg,
-						    &phys_addr, &length);
-		if (ret != 0) {
-			_nvme_qpair_req_bad_phys(qpair, tr);
-			return -1;
-		}
-
-		nvme_assert((phys_addr & 0x3) == 0, "address must be dword aligned\n");
-		nvme_assert((length >= remaining_transfer_len) || ((phys_addr + length) % PAGE_SIZE) == 0,
-			"All SGEs except last must end on a page boundary\n");
-		nvme_assert((sge_count == 0) || (phys_addr % PAGE_SIZE) == 0,
-			"All SGEs except first must start on a page boundary\n");
-
-		data_transferred = nvme_min(remaining_transfer_len, length);
-
-		nseg = data_transferred >> PAGE_SHIFT;
-		modulo = data_transferred & (PAGE_SIZE - 1);
-		unaligned = phys_addr & (PAGE_SIZE - 1);
-		if (modulo || unaligned)
-			nseg += 1 + ((modulo + unaligned - 1) >> PAGE_SHIFT);
-
-		if (total_nseg == 0) {
-			req->cmd.psdt = NVME_PSDT_PRP;
-			req->cmd.dptr.prp.prp1 = phys_addr;
-		}
-
-		total_nseg += nseg;
-		sge_count++;
-		remaining_transfer_len -= data_transferred;
-
-		if (total_nseg == 2) {
-			if (sge_count == 1)
-				tr->req->cmd.dptr.prp.prp2 = phys_addr +
-					PAGE_SIZE - unaligned;
-			else if (sge_count == 2)
-				tr->req->cmd.dptr.prp.prp2 = phys_addr;
-			/* save prp2 value */
-			prp2 = tr->req->cmd.dptr.prp.prp2;
-		} else if (total_nseg > 2) {
-			if (sge_count == 1)
-				cur_nseg = 1;
-			else
-				cur_nseg = 0;
-
-			tr->req->cmd.dptr.prp.prp2 =
-				(uint64_t)tr->prp_sgl_bus_addr;
-
-			while (cur_nseg < nseg) {
-				if (prp2) {
-					tr->u.prp[0] = prp2;
-					tr->u.prp[last_nseg + 1] = phys_addr +
-						cur_nseg * PAGE_SIZE - unaligned;
-				} else {
-					tr->u.prp[last_nseg] = phys_addr +
-						cur_nseg * PAGE_SIZE - unaligned;
-				}
-				last_nseg++;
-				cur_nseg++;
-			}
-		}
+	sgl = (struct nvme_sgl_descriptor *)req->prp_list;
+	for (i = 0, offset = 0; i < count; i++, sgl++, offset += length) {
+		ret = nvme_request_next_piece(req, offset, &phys_addr, &length);
+		if (ret != 0)
+			return ret;
+		sgl->unkeyed.type = NVME_SGL_TYPE_DATA_BLOCK;
+		sgl->unkeyed.length = length;
+		sgl->address = phys_addr;
+		sgl->unkeyed.subtype = 0;
 	}
 
+	/* For now we only support 1 SGL segment in NVMe controller */
+	req->cmd.dptr.sgl1.unkeyed.type = NVME_SGL_TYPE_LAST_SEGMENT;
+	req->cmd.dptr.sgl1.address = req->prp_list_bus_addr;
+	req->cmd.dptr.sgl1.unkeyed.length =
+		count * sizeof(struct nvme_sgl_descriptor);
 	return 0;
 }
+#endif
 
-static void _nvme_qpair_admin_qpair_enable(struct nvme_qpair *qpair)
+/*
+ * Make a request ready for submission. Nobody else has it yet, so this needs
+ * no lock.
+ */
+static int nvme_qpair_build_request(struct nvme_qpair *qpair,
+				    struct nvme_request *req)
 {
-	struct nvme_tracker *tr, *tr_temp;
+	req->cmd.cid = req->cid;
+
+	if (req->payload_size == 0) {
+		/* Null payload - leave PRP fields zeroed */
+		return 0;
+	}
+
+	if (req->payload.type != NVME_PAYLOAD_TYPE_CONTIG
+	    && req->payload.type != NVME_PAYLOAD_TYPE_SGL)
+		return EINVAL;
+
+#if defined(NVME_HAIKU_NONCOHERENT_DMA)
+	if (!nvme_dma_direct())
+		return nvme_qpair_build_dma_request(qpair, req);
 
 	/*
-	 * Manually abort each outstanding admin command.  Do not retry
-	 * admin commands found here, since they will be left over from
-	 * a controller reset and its likely the context in which the
-	 * command was issued no longer applies.
+	 * Direct DMA (the "direct_dma" setting): the controller gets the
+	 * payload's own pages, as on x86, with the CPU caches cleaned and
+	 * invalidated around the transfer.
 	 */
-	LIST_FOREACH_SAFE(tr, &qpair->outstanding_tr, list, tr_temp) {
-		nvme_info("Aborting outstanding admin command\n");
-		nvme_qpair_manual_complete_tracker(qpair, tr, NVME_SCT_GENERIC,
-						   NVME_SC_ABORTED_BY_REQUEST,
-						   1 /* do not retry */, true);
+	if (nvme_dma_map_payload(req) != 0) {
+		nvme_crit("qpair %u: payload of %u bytes is not cache line "
+			"aligned or not addressable for direct DMA\n", qpair->id,
+			req->payload_size);
+		return EINVAL;
 	}
+#endif
 
-	qpair->enabled = true;
+	if (req->payload.type == NVME_PAYLOAD_TYPE_SGL) {
+		req->payload.u.sgl.reset_sgl_fn(req->payload.u.sgl.cb_arg,
+						req->payload_offset);
+#if !defined(NVME_HAIKU_NONCOHERENT_DMA)
+		/*
+		 * (Not with direct DMA: every controller takes PRP lists, so
+		 * the path that QEMU's controller exercises is the one the
+		 * boards' SSDs get.)
+		 */
+		if (qpair->ctrlr->flags & NVME_CTRLR_SGL_SUPPORTED)
+			return nvme_qpair_build_sgl(qpair, req);
+#endif
+	}
+	return nvme_qpair_build_prps(qpair, req);
 }
 
-static void _nvme_qpair_io_qpair_enable(struct nvme_qpair *qpair)
+static void _nvme_qpair_abort_outstanding(struct nvme_qpair *qpair,
+					  uint32_t dnr)
 {
-	struct nvme_tracker *tr, *temp;
-	struct nvme_request *req;
+	struct nvme_request *req, *tmp;
 
-	qpair->enabled = true;
-
-	qpair->ctrlr->enabled_io_qpairs++;
-
-	/* Manually abort each queued I/O. */
-	while (!STAILQ_EMPTY(&qpair->queued_req)) {
-		req = STAILQ_FIRST(&qpair->queued_req);
-		STAILQ_REMOVE_HEAD(&qpair->queued_req, stailq);
-		nvme_info("Aborting queued I/O command\n");
+	LIST_FOREACH_SAFE(req, &qpair->outstanding_req, list, tmp) {
+		nvme_info("Aborting outstanding command\n");
 		nvme_qpair_manual_complete_request(qpair, req, NVME_SCT_GENERIC,
 						   NVME_SC_ABORTED_BY_REQUEST,
-						   true);
+						   dnr, true);
 	}
-
-	/* Manually abort each outstanding I/O. */
-	LIST_FOREACH_SAFE(tr, &qpair->outstanding_tr, list, temp) {
-		nvme_info("Aborting outstanding I/O command\n");
-		nvme_qpair_manual_complete_tracker(qpair, tr, NVME_SCT_GENERIC,
-						   NVME_SC_ABORTED_BY_REQUEST,
-						   0, true);
-	}
-}
-
-static inline void _nvme_qpair_admin_qpair_disable(struct nvme_qpair *qpair)
-{
-	qpair->enabled = false;
-	nvme_qpair_abort_aers(qpair);
-}
-
-static inline void _nvme_qpair_io_qpair_disable(struct nvme_qpair *qpair)
-{
-	qpair->enabled = false;
-
-	qpair->ctrlr->enabled_io_qpairs--;
 }
 
 /*
@@ -962,16 +825,14 @@ int nvme_qpair_construct(struct nvme_ctrlr *ctrlr, struct nvme_qpair *qpair,
 			 uint16_t entries, uint16_t trackers)
 {
 	volatile uint32_t *doorbell_base;
-	struct nvme_tracker *tr;
 	uint64_t offset;
-	phys_addr_t phys_addr = 0;
 	uint16_t i;
 	int ret;
 
 	nvme_assert(entries != 0, "Invalid number of entries\n");
 	nvme_assert(trackers != 0, "Invalid trackers\n");
 
-	pthread_mutex_init(&qpair->lock, NULL);
+	nvme_queue_lock_init(&qpair->lock);
 
 #if defined(NVME_HAIKU_NONCOHERENT_DMA)
 	// Keep bounded DMA storage ready before submissions can hold this lock.
@@ -1043,10 +904,11 @@ int nvme_qpair_construct(struct nvme_ctrlr *ctrlr, struct nvme_qpair *qpair,
 	qpair->cq_hdbl = doorbell_base +
 		(2 * qpair->id + 1) * ctrlr->doorbell_stride_u32;
 
-	LIST_INIT(&qpair->free_tr);
-	LIST_INIT(&qpair->outstanding_tr);
-	STAILQ_INIT(&qpair->free_req);
-	STAILQ_INIT(&qpair->queued_req);
+	LIST_INIT(&qpair->free_req);
+	LIST_INIT(&qpair->outstanding_req);
+#if defined(NVME_HAIKU_NONCOHERENT_DMA)
+	LIST_INIT(&qpair->fetch_req);
+#endif
 
 	/* Request pool */
 	if (nvme_request_pool_construct(qpair)) {
@@ -1055,29 +917,27 @@ int nvme_qpair_construct(struct nvme_ctrlr *ctrlr, struct nvme_qpair *qpair,
 	}
 
 	/*
-	 * Reserve space for all of the trackers in a single allocation.
-	 * struct nvme_tracker must be padded so that its size is already
-	 * a power of 2. This ensures the PRP list embedded in the nvme_tracker
-	 * object will not span a 4KB boundary, while allowing access to
-	 * trackers in tr[] via normal array indexing.
+	 * Pages for lists that are longer than the requests' own. (The DMA
+	 * buffers of ARM64 are small and contiguous: they need none.)
 	 */
-	qpair->tr = nvme_mem_alloc_node(sizeof(struct nvme_tracker) * trackers,
-					sizeof(struct nvme_tracker),
-					NVME_NODE_ID_ANY, &phys_addr);
-	if (!qpair->tr) {
-		nvme_err("Allocate request trackers failed\n");
-		goto fail;
-	}
-	memset(qpair->tr, 0, sizeof(struct nvme_tracker) * trackers);
-
-	nvme_debug("Allocated qpair %d trackers at %p / 0x%lx\n",
-		   qpair->id, qpair->tr, phys_addr);
-
-	for (i = 0; i < trackers; i++) {
-		tr = &qpair->tr[i];
-		nvme_qpair_construct_tracker(tr, i, phys_addr);
-		LIST_INSERT_HEAD(&qpair->free_tr, tr, list);
-		phys_addr += sizeof(struct nvme_tracker);
+	qpair->num_list_pages = 0;
+#if defined(NVME_HAIKU_NONCOHERENT_DMA)
+	if (qpair->id != 0 && nvme_dma_direct())
+#else
+	if (qpair->id != 0)
+#endif
+		qpair->num_list_pages = nvme_min(NVME_IO_LIST_PAGES, trackers);
+	qpair->num_free_list_pages = 0;
+	if (qpair->num_list_pages > 0) {
+		qpair->list_pages = nvme_mem_alloc_node(
+			qpair->num_list_pages * PAGE_SIZE, PAGE_SIZE,
+			NVME_NODE_ID_ANY, &qpair->list_pages_bus_addr);
+		if (!qpair->list_pages) {
+			nvme_err("Allocate list pages failed\n");
+			goto fail;
+		}
+		for (i = 0; i < qpair->num_list_pages; i++)
+			qpair->free_list_pages[qpair->num_free_list_pages++] = i;
 	}
 
 #if defined(NVME_HAIKU_NONCOHERENT_DMA)
@@ -1119,8 +979,11 @@ void nvme_qpair_destroy(struct nvme_qpair *qpair)
 	if (!qpair->ctrlr)
 		return; // Not initialized.
 
-	if (nvme_qpair_is_admin_queue(qpair))
-		_nvme_qpair_admin_qpair_destroy(qpair);
+	if (nvme_qpair_is_admin_queue(qpair)) {
+		cpu_status state = nvme_queue_lock_lock(&qpair->lock);
+		nvme_qpair_abort_aers(qpair);
+		nvme_queue_lock_unlock(&qpair->lock, state);
+	}
 
 #if defined(NVME_HAIKU_NONCOHERENT_DMA)
 	if (qpair->dma_buffers) {
@@ -1143,15 +1006,13 @@ void nvme_qpair_destroy(struct nvme_qpair *qpair)
 		nvme_free(qpair->cpl);
 		qpair->cpl = NULL;
 	}
-	if (qpair->tr) {
-		nvme_free(qpair->tr);
-		qpair->tr = NULL;
+	if (qpair->list_pages) {
+		nvme_free(qpair->list_pages);
+		qpair->list_pages = NULL;
 	}
 	nvme_request_pool_destroy(qpair);
 
 	qpair->ctrlr = NULL;
-
-	pthread_mutex_destroy(&qpair->lock);
 }
 
 static bool nvme_qpair_enabled(struct nvme_qpair *qpair)
@@ -1162,16 +1023,18 @@ static bool nvme_qpair_enabled(struct nvme_qpair *qpair)
 	return qpair->enabled;
 }
 
+/*
+ * Submit a request, or all children of one that was split. The request is
+ * freed when that fails, and its callback is not called.
+ */
 int nvme_qpair_submit_request(struct nvme_qpair *qpair,
 			      struct nvme_request *req)
 {
-	struct nvme_tracker *tr;
-	struct nvme_request *child_req, *tmp;
-	struct nvme_ctrlr *ctrlr = qpair->ctrlr;
-	bool child_req_failed = false;
+	struct nvme_request *child, *tmp;
+	cpu_status state;
 	int ret = 0;
 
-	if (ctrlr->failed) {
+	if (qpair->ctrlr->failed) {
 		nvme_request_free(req);
 		return ENXIO;
 	}
@@ -1179,97 +1042,58 @@ int nvme_qpair_submit_request(struct nvme_qpair *qpair,
 	nvme_qpair_enabled(qpair);
 
 	if (req->child_reqs) {
-
-		/*
-		 * This is a splitted (parent) request. Submit all of the
-		 * children but not the parent request itself, since the
-		 * parent is the original unsplit request.
-		 */
-		TAILQ_FOREACH_SAFE(child_req, &req->children, child_tailq, tmp) {
-			if (!child_req_failed) {
-				ret = nvme_qpair_submit_request(qpair, child_req);
-				if (ret != 0)
-					child_req_failed = true;
-			} else {
-				/* free remaining child_reqs since
-				 * one child_req fails */
-				nvme_request_remove_child(req, child_req);
-				nvme_request_free(child_req);
-			}
+		TAILQ_FOREACH(child, &req->children, child_tailq) {
+			ret = nvme_qpair_build_request(qpair, child);
+			if (ret != 0)
+				break;
 		}
+	} else
+		ret = nvme_qpair_build_request(qpair, req);
 
+	if (ret != 0) {
+		nvme_request_free(req);
 		return ret;
 	}
 
-	pthread_mutex_lock(&qpair->lock);
+	state = nvme_queue_lock_lock(&qpair->lock);
 
-	tr = LIST_FIRST(&qpair->free_tr);
-	if (tr == NULL || !qpair->enabled || !STAILQ_EMPTY(&qpair->queued_req)) {
+	if (!qpair->enabled) {
+		/* in the middle of a controller reset */
+		nvme_queue_lock_unlock(&qpair->lock, state);
+		nvme_request_free(req);
+		return ENXIO;
+	}
+
+	if (req->child_reqs) {
 		/*
-		 * No tracker is available, the qpair is disabled due
-		 * to an in-progress controller-level reset, or
-		 * there are already queued requests.
-		 *
-		 * Put the request on the qpair's request queue to be
-		 * processed when a tracker frees up via a command
-		 * completion or when the controller reset is completed.
+		 * This is a splitted (parent) request. Submit all of the
+		 * children but not the parent request itself, since the
+		 * parent is the original unsplit request. (None of them
+		 * completes before the qpair is unlocked.)
 		 */
-		STAILQ_INSERT_TAIL(&qpair->queued_req, req, stailq);
-		pthread_mutex_unlock(&qpair->lock);
-
-		if (tr)
-			nvme_qpair_submit_queued_requests(qpair);
-		return 0;
+		TAILQ_FOREACH_SAFE(child, &req->children, child_tailq, tmp) {
+			LIST_INSERT_HEAD(&qpair->outstanding_req, child, list);
+			nvme_qpair_submit_command(qpair, child);
+		}
+	} else {
+		LIST_INSERT_HEAD(&qpair->outstanding_req, req, list);
+		nvme_qpair_submit_command(qpair, req);
 	}
 
-	/* remove tr from free_tr */
-	LIST_REMOVE(tr, list);
-	LIST_INSERT_HEAD(&qpair->outstanding_tr, tr, list);
-	tr->req = req;
-	req->cmd.cid = tr->cid;
-
-	if (req->payload_size == 0) {
-		/* Null payload - leave PRP fields zeroed */
-		ret = 0;
-#if defined(NVME_HAIKU_NONCOHERENT_DMA)
-	} else if (nvme_dma_direct()) {
-		ret = nvme_qpair_build_direct_request(qpair, req, tr);
-	} else {
-		ret = nvme_qpair_build_dma_request(qpair, req, tr);
-#else
-	} else if (req->payload.type == NVME_PAYLOAD_TYPE_CONTIG) {
-		ret = _nvme_qpair_build_contig_request(qpair, req, tr);
-	} else if (req->payload.type == NVME_PAYLOAD_TYPE_SGL) {
-		if (ctrlr->flags & NVME_CTRLR_SGL_SUPPORTED)
-			ret = _nvme_qpair_build_hw_sgl_request(qpair, req, tr);
-		else
-			ret = _nvme_qpair_build_prps_sgl_request(qpair, req, tr);
-	} else {
-		nvme_qpair_manual_complete_tracker(qpair, tr, NVME_SCT_GENERIC,
-						   NVME_SC_INVALID_FIELD,
-						   1 /* do not retry */, true);
-		ret = -EINVAL;
-#endif
-	}
-
-	if (ret == 0)
-		nvme_qpair_submit_tracker(qpair, tr);
-
-	pthread_mutex_unlock(&qpair->lock);
-
-	return ret;
+	nvme_queue_lock_unlock(&qpair->lock, state);
+	return 0;
 }
 
 /*
- * Poll for completion of NVMe commands submitted to the
- * specified I/O queue pair.
+ * Complete the commands the controller has finished.
  */
-unsigned int nvme_qpair_poll(struct nvme_qpair *qpair,
-			     unsigned int max_completions)
+unsigned int nvme_qpair_harvest(struct nvme_qpair *qpair,
+				unsigned int max_completions)
 {
-	struct nvme_tracker *tr;
+	struct nvme_request *req;
 	struct nvme_cpl	*cpl;
 	uint32_t num_completions = 0;
+	cpu_status state;
 
 	if (!nvme_qpair_enabled(qpair))
 		/*
@@ -1289,7 +1113,7 @@ unsigned int nvme_qpair_poll(struct nvme_qpair *qpair,
 		 */
 		max_completions = qpair->entries - 1;
 
-	pthread_mutex_lock(&qpair->lock);
+	state = nvme_queue_lock_lock(&qpair->lock);
 
 	while (1) {
 
@@ -1305,9 +1129,9 @@ unsigned int nvme_qpair_poll(struct nvme_qpair *qpair,
 			nvme_panic("completion command ID exceeds tracker array\n");
 			break;
 		}
-		tr = &qpair->tr[cpl->cid];
-		if (tr->active) {
-			nvme_qpair_complete_tracker(qpair, tr, cpl, true);
+		req = &qpair->reqs[cpl->cid];
+		if (req->active) {
+			nvme_qpair_complete_request(qpair, req, cpl, true);
 		} else {
 #ifdef __HAIKU__
 			// Seen now and then on the Dragon Q8B's first reads at boot.
@@ -1350,17 +1174,34 @@ unsigned int nvme_qpair_poll(struct nvme_qpair *qpair,
 	if (num_completions > 0)
 		nvme_mmio_write_4(qpair->cq_hdbl, qpair->cq_head);
 
-	pthread_mutex_unlock(&qpair->lock);
+	nvme_queue_lock_unlock(&qpair->lock, state);
 
-	if (!STAILQ_EMPTY(&qpair->queued_req))
-		nvme_qpair_submit_queued_requests(qpair);
+	if (num_completions > 0 && nvme_qpair_is_admin_queue(qpair))
+		nvme_ctrlr_repost_aers(qpair->ctrlr);
+
+	return num_completions;
+}
+
+/*
+ * Poll for completion of NVMe commands submitted to the
+ * specified I/O queue pair.
+ */
+unsigned int nvme_qpair_poll(struct nvme_qpair *qpair,
+			     unsigned int max_completions)
+{
+	unsigned int num_completions
+		= nvme_qpair_harvest(qpair, max_completions);
+
+#if defined(NVME_HAIKU_NONCOHERENT_DMA)
+	nvme_qpair_fetch_payloads(qpair);
+#endif
 
 	return num_completions;
 }
 
 void nvme_qpair_reset(struct nvme_qpair *qpair)
 {
-	pthread_mutex_lock(&qpair->lock);
+	cpu_status state = nvme_queue_lock_lock(&qpair->lock);
 
 	qpair->sq_tail = qpair->cq_head = 0;
 
@@ -1375,65 +1216,57 @@ void nvme_qpair_reset(struct nvme_qpair *qpair)
 	memset(qpair->cmd, 0, qpair->entries * sizeof(struct nvme_cmd));
 	memset(qpair->cpl, 0, qpair->entries * sizeof(struct nvme_cpl));
 
-	pthread_mutex_unlock(&qpair->lock);
+	nvme_queue_lock_unlock(&qpair->lock, state);
 }
 
 void nvme_qpair_enable(struct nvme_qpair *qpair)
 {
-	pthread_mutex_lock(&qpair->lock);
+	cpu_status state = nvme_queue_lock_lock(&qpair->lock);
+
+	if (qpair->enabled) {
+		/* someone else was faster */
+		nvme_queue_lock_unlock(&qpair->lock, state);
+		return;
+	}
+	qpair->enabled = true;
 
 	if (nvme_qpair_is_io_queue(qpair))
-		_nvme_qpair_io_qpair_enable(qpair);
-	else
-		_nvme_qpair_admin_qpair_enable(qpair);
+		qpair->ctrlr->enabled_io_qpairs++;
 
-	pthread_mutex_unlock(&qpair->lock);
+	/*
+	 * Manually abort each outstanding command. Do not retry admin
+	 * commands found here, since they will be left over from a controller
+	 * reset and its likely the context in which the command was issued no
+	 * longer applies.
+	 */
+	_nvme_qpair_abort_outstanding(qpair,
+		nvme_qpair_is_io_queue(qpair) ? 0 : 1);
+
+	nvme_queue_lock_unlock(&qpair->lock, state);
 }
 
 void nvme_qpair_disable(struct nvme_qpair *qpair)
 {
-	pthread_mutex_lock(&qpair->lock);
+	cpu_status state = nvme_queue_lock_lock(&qpair->lock);
+
+	qpair->enabled = false;
 
 	if (nvme_qpair_is_io_queue(qpair))
-		_nvme_qpair_io_qpair_disable(qpair);
+		qpair->ctrlr->enabled_io_qpairs--;
 	else
-		_nvme_qpair_admin_qpair_disable(qpair);
+		nvme_qpair_abort_aers(qpair);
 
-	pthread_mutex_unlock(&qpair->lock);
+	nvme_queue_lock_unlock(&qpair->lock, state);
 }
 
+/*
+ * Fail everything the controller has.
+ */
 void nvme_qpair_fail(struct nvme_qpair *qpair)
 {
-	struct nvme_tracker *tr;
-	struct nvme_request *req;
+	cpu_status state = nvme_queue_lock_lock(&qpair->lock);
 
-	pthread_mutex_lock(&qpair->lock);
+	_nvme_qpair_abort_outstanding(qpair, 1);
 
-	while (!STAILQ_EMPTY(&qpair->queued_req)) {
-
-		nvme_notice("Failing queued I/O command\n");
-		req = STAILQ_FIRST(&qpair->queued_req);
-		STAILQ_REMOVE_HEAD(&qpair->queued_req, stailq);
-		nvme_qpair_manual_complete_request(qpair, req, NVME_SCT_GENERIC,
-						   NVME_SC_ABORTED_BY_REQUEST,
-						   true);
-
-	}
-
-	/* Manually abort each outstanding I/O. */
-	while (!LIST_EMPTY(&qpair->outstanding_tr)) {
-
-		/*
-		 * Do not remove the tracker. The abort_tracker path
-		 * will do that for us.
-		 */
-		nvme_notice("Failing outstanding I/O command\n");
-		tr = LIST_FIRST(&qpair->outstanding_tr);
-		nvme_qpair_manual_complete_tracker(qpair, tr, NVME_SCT_GENERIC,
-						   NVME_SC_ABORTED_BY_REQUEST,
-						   1, true);
-
-	}
-
-	pthread_mutex_unlock(&qpair->lock);
+	nvme_queue_lock_unlock(&qpair->lock, state);
 }
