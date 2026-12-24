@@ -264,12 +264,6 @@ UnixDatagramEndpoint::Send(const iovec* vecs, size_t vecCount,
 			= new (std::nothrow) UnixFifo(UNIX_MAX_TRANSFER_UNIT, UnixFifoType::Datagram);
 		if (targetEndpoint->fReceiveFifo == NULL)
 			RETURN_ERROR(B_NO_MEMORY);
-
-		status = targetEndpoint->fReceiveFifo->Init();
-		if (status != B_OK) {
-			targetEndpoint->_UnsetReceiveFifo();
-			RETURN_ERROR(status);
-		}
 	}
 
 	UnixFifo* targetFifo = targetEndpoint->fReceiveFifo;
@@ -353,12 +347,6 @@ UnixDatagramEndpoint::Receive(const iovec* vecs, size_t vecCount,
 			UnixFifoType::Datagram);
 		if (fReceiveFifo == NULL)
 			RETURN_ERROR(B_NO_MEMORY);
-
-		status = fReceiveFifo->Init();
-		if (status != B_OK) {
-			_UnsetReceiveFifo();
-			RETURN_ERROR(status);
-		}
 	}
 
 	UnixFifo* fifo = fReceiveFifo;

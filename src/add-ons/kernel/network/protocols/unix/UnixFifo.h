@@ -72,8 +72,6 @@ public:
 	UnixBufferQueue(size_t capacity, UnixFifoType type);
 	~UnixBufferQueue();
 
-	status_t Init();
-
 	size_t	Readable() const;
 	size_t	Writable() const;
 
@@ -82,6 +80,9 @@ public:
 
 	size_t Capacity() const				{ return fCapacity; }
 	status_t SetCapacity(size_t capacity);
+
+private:
+	size_t _PrepareWrite(size_t size);
 
 private:
 	struct AncillaryDataEntry : DoublyLinkedListLinkImpl<AncillaryDataEntry> {
@@ -99,6 +100,7 @@ private:
 	typedef DoublyLinkedList<DatagramEntry> DatagramList;
 
 	ring_buffer*		fBuffer;
+		// NULL before the first write, grows up to fCapacity
 	size_t				fCapacity;
 	AncillaryDataList	fAncillaryData;
 	DatagramList		fDatagrams;
@@ -110,8 +112,6 @@ class UnixFifo final : public BReferenceable {
 public:
 	UnixFifo(size_t capacity, UnixFifoType type);
 	~UnixFifo();
-
-	status_t Init();
 
 	bool Lock()
 	{

@@ -296,14 +296,13 @@ UnixStreamEndpoint::Connect(const struct sockaddr* _address)
 	ObjectDeleter<UnixFifo> fifoDeleter(fifo);
 	ObjectDeleter<UnixFifo> peerFifoDeleter(peerFifo);
 
-	status_t error;
-	if ((error = fifo->Init()) != B_OK || (error = peerFifo->Init()) != B_OK)
-		return error;
+	if (fifo == NULL || peerFifo == NULL)
+		return B_NO_MEMORY;
 
 	// spawn new endpoint for accept()
 	net_socket* newSocket;
-	error = gSocketModule->spawn_pending_socket(listeningEndpoint->socket,
-		&newSocket);
+	status_t error = gSocketModule->spawn_pending_socket(
+		listeningEndpoint->socket, &newSocket);
 	if (error != B_OK)
 		RETURN_ERROR(error);
 
