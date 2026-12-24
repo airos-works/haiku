@@ -10,6 +10,10 @@
 	This must hold on the connecting and on the accepted side, while the peer
 	keeps its end open. BSocketMessenger relies on it to stop its reader
 	thread.
+
+	The same goes for a socket that was shut down for writing once the peer
+	closes, too: a server that polls for the end of its client after its last
+	answer waited for ever.
 */
 
 
@@ -171,6 +175,45 @@ test_wake(bool acceptedSide, int how, wait_kind kind)
 }
 
 
+static void
+test_peer_closes(bool acceptedSide, bool reset)
+{
+	int client, server;
+	if (!connected_pair(client, server)) {
+		check(false, "set up a connected pair");
+		return;
+	}
+	int sock = acceptedSide ? server : client;
+	int peer = acceptedSide ? client : server;
+
+	shutdown(sock, SHUT_WR);
+	struct pollfd pollFD = { peer, POLLIN, 0 };
+	poll(&pollFD, 1, 2000);
+	if (reset) {
+		struct linger option = { 1, 0 };
+		setsockopt(peer, SOL_SOCKET, SO_LINGER, &option, sizeof(option));
+	}
+	close(peer);
+	usleep(50000);
+
+	char what[160];
+	pollFD.fd = sock;
+	int result = poll(&pollFD, 1, 2000);
+	snprintf(what, sizeof(what), "%s side, SHUT_WR, then the peer %s: poll() "
+		"reports it readable (returned %d)",
+		acceptedSide ? "accepted" : "connecting", reset ? "resets" : "closes",
+		result);
+	check(result == 1, what);
+	if (result == 1 && !reset) {
+		char byte;
+		check(recv(sock, &byte, 1, MSG_DONTWAIT) == 0,
+			"  and recv() returns the end of the stream");
+	}
+
+	close(sock);
+}
+
+
 int
 main()
 {
@@ -181,6 +224,11 @@ main()
 			test_wake(side == 1, hows[how], WAIT_POLL);
 			test_wake(side == 1, hows[how], WAIT_RECV);
 		}
+	}
+
+	for (int side = 0; side < 2; side++) {
+		test_peer_closes(side == 1, false);
+		test_peer_closes(side == 1, true);
 	}
 
 	printf("%d failure(s)\n", sFailures);

@@ -113,6 +113,9 @@ SimpleTest fsync_busy_pages_test : fsync_busy_pages_test.cpp ;
 # swap_slot_alloc() without a swap file).
 SimpleTest fsync_truncate_race_test : fsync_truncate_race_test.cpp ;
 
+# waiting for a thread interrupted its system calls
+SimpleTest resume_interrupt_test : resume_interrupt_test.cpp ;
+
 # a new semaphore reported the latest holder of the one that had its slot
 # before (airos-works/haiku#153)
 SimpleTest sem_slot_reuse_test : sem_slot_reuse_test.cpp ;

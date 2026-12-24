@@ -12,6 +12,7 @@ floods. Every test prints `PASS <name>` or `FAIL <name>: why`.
 | `rtoresend` | after a retransmit timeout, a duplicate ACK does not stop the resend until the next timeout (#125) |
 | `lostresend` | a segment and its first resend are lost in a bulk transfer: repaired well before the retransmit timeout (#125) |
 | `finloss` | the last short segment with the FIN is lost after close(): it is resent (#125; it never was) |
+| `finwindow` | the peer closes its window with data and the FIN in flight, and the window update is lost: a timer keeps running and all of it arrives |
 | `tailloss` | the last two segments of a write are repaired by a tail loss probe in well under the 200 ms retransmit timeout (#125) |
 | `reorder` | a segment arrives two segments late (two duplicate ACKs with SACK, no loss): nothing is sent twice (#113: limited transmit repeated two segments every time) |
 | `rttramp` | the peer's ACKs come back later and later (20 to 420 ms) with 64 KB in flight: the round trip estimate follows, no spurious timeouts (#125 item 2) |
@@ -20,6 +21,7 @@ floods. Every test prints `PASS <name>` or `FAIL <name>: why`.
 | `winupdate` | window updates are not duplicate ACKs |
 | `persist` | the persist timer keeps probing a closed window |
 | `zerowindow` | a closed window with everything acknowledged: probes one below SND.UNA (which a peer answers), backing off, no retransmit timeout; a lost window update is repaired by the next probe and the data follows at the full congestion window (#173) |
+| `synreset` | a reset without an acknowledgement does not end connect(), one that has it does (RFC 9293 3.10.7.3) |
 | `ooo`, `synflood`, `fragflood`, `udpburst`, `udpempty`, `ipv6ext`, `rfc5961`, `predictable`, `mss12`, `mss1460`, `icmp`, `timewait`, `ioctl`, `priv` | the #126-#130 fixes |
 | `sink N` / `[sndbuf B] send ADDR S` | throughput between two guests |
 | `[rounds R] sink N` / `[linger S] sendn ADDR MB COUNT` | COUNT uploads of MB each, timed until the receiver closes (or, with `linger`, until a lingering `close()` returns); the sink takes R connections (default 3) |

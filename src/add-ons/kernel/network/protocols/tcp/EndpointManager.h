@@ -78,6 +78,7 @@ public:
 			status_t		SetConnection(TCPEndpoint* endpoint,
 								const sockaddr* local, const sockaddr* peer,
 								const sockaddr* interfaceLocal);
+			void			RemoveConnection(TCPEndpoint* endpoint);
 			status_t		SetPassive(TCPEndpoint* endpoint);
 
 			status_t		Bind(TCPEndpoint* endpoint,
@@ -101,6 +102,10 @@ public:
 			void			Dump() const;
 
 private:
+			bool			_CanSharePort(TCPEndpoint* endpoint,
+								TCPEndpoint* user) const;
+			TCPEndpoint*	_SelectListener(TCPEndpoint* first,
+								const sockaddr* local, const sockaddr* peer);
 			TCPEndpoint*	_LookupConnection(const sockaddr* local,
 								const sockaddr* peer);
 			status_t		_Bind(TCPEndpoint* endpoint,

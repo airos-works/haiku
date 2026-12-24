@@ -26,6 +26,9 @@
 #include <stddef.h>
 
 
+struct tcp_info;
+
+
 class TCPEndpoint : public net_protocol, public ProtocolSocket {
 public:
 						TCPEndpoint(net_socket* socket);
@@ -57,7 +60,7 @@ public:
 			status_t	SetOption(int option, const void* value, int length);
 
 			tcp_state	State() const { return fState; }
-			bool		EndTimeWaitForNewConnection(
+			bool		MakeWayForNewConnection(
 							const tcp_segment_header& segment);
 			bool		IsBound() const;
 			bool		IsLocal() const;
@@ -76,6 +79,8 @@ public:
 
 private:
 			void		_StartPersistTimer();
+			size_t		_SendSpace() const;
+			void		_FillInfo(tcp_info& info) const;
 			void		_EnterTimeWait();
 			void		_UpdateTimeWait();
 			void		_Close();
@@ -97,11 +102,14 @@ private:
 			status_t	_SendQueued(bool force = false);
 			status_t	_RetransmitSynchronizeAcknowledge();
 
+			void		_RetrySendLater();
 			status_t	_Disconnect(bool closing);
 			ssize_t		_AvailableData() const;
 			void		_NotifyReader();
+			void		_NotifyWriter();
 			bool		_ShouldReceive() const;
 			status_t	_ClosedSendStatus() const;
+			status_t	_ConnectStatus(status_t status);
 			void		_HandleReset(status_t error);
 			int32		_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 							net_buffer* buffer);
@@ -176,12 +184,21 @@ private:
 
 	mutex			fLock;
 	EndpointManager* fManager;
+	uid_t			fPortOwner;
+		// who bound the socket, see EndpointManager::_CanSharePort()
 	ConditionVariable
 					fReceiveCondition;
 	ConditionVariable
 					fSendCondition;
 	sem_id			fAcceptSemaphore;
 	uint8			fOptions;
+	uint32			fNotSentLowWaterMark;
+		// TCP_NOTSENT_LOWAT, 0 when not set
+	uint32			fTotalRetransmits;
+	uint32			fSmallSegments;
+	tcp_sequence	fFirstSmallSegment;
+		// how many incomplete segments were sent since the end of this one,
+		// which is not acknowledged yet
 
 	uint8			fSendWindowShift;
 	uint8			fReceiveWindowShift;
@@ -267,6 +284,8 @@ private:
 	uint32			fReceivedTimestamp;
 	uint32			fTimestampOffset;
 		// added to our timestamp values, different for every connection
+	uint32			fLastTimestamp;
+		// the latest one sent, without the offset
 	bigtime_t		fLastChallengeAcknowledge;
 
 	tcp_sequence	fReceiveSizingReference;

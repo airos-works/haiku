@@ -193,7 +193,14 @@ int _user_setrlimit(int resource, const struct rlimit * rlp);
 static inline bool
 thread_is_interrupted(Thread* thread, uint32 flags)
 {
-	sigset_t pendingSignals = thread->AllPendingSignals();
+	// The signal of resume_thread() only wakes a suspended thread, and leaves
+	// one that is blocked already alone. It must not keep a thread from
+	// blocking either: wait_for_thread() and pthread_join() resume the thread
+	// they wait for, too, and its system call failed with B_INTERRUPTED if
+	// that came just before it blocked. (After suspend_thread(), the wait is
+	// interrupted by that.)
+	sigset_t pendingSignals = thread->AllPendingSignals()
+		& ~SIGNAL_TO_MASK(SIGNAL_CONTINUE_THREAD);
 	return ((flags & B_CAN_INTERRUPT) != 0
 			&& (pendingSignals & ~thread->sig_block_mask) != 0)
 		|| ((flags & B_KILL_CAN_INTERRUPT) != 0

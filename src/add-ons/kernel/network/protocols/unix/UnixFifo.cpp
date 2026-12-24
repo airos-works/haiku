@@ -20,6 +20,10 @@
 #include "UnixDebug.h"
 
 
+static const size_t kInitialBufferAllocation = 4096;
+	// including the ring_buffer itself
+
+
 // #pragma mark - UnixRequest
 
 
@@ -137,27 +141,54 @@ UnixBufferQueue::~UnixBufferQueue()
 }
 
 
-status_t
-UnixBufferQueue::Init()
-{
-	fBuffer = create_ring_buffer(fCapacity);
-	if (fBuffer == NULL)
-		return B_NO_MEMORY;
-	return B_OK;
-}
-
-
 size_t
 UnixBufferQueue::Readable() const
 {
-	return ring_buffer_readable(fBuffer);
+	return fBuffer != NULL ? ring_buffer_readable(fBuffer) : 0;
 }
 
 
 size_t
 UnixBufferQueue::Writable() const
 {
-	return ring_buffer_writable(fBuffer);
+	const size_t readable = Readable();
+	return fCapacity > readable ? fCapacity - readable : 0;
+}
+
+
+/*!	Makes room for \a size more bytes, as far as the capacity allows, and
+	returns how many can be written now.
+	The buffer starts small and grows when it is needed: most connections only
+	ever carry short messages, many none at all in one direction, and the
+	buffers took 137 KB of kernel memory for each.
+*/
+size_t
+UnixBufferQueue::_PrepareWrite(size_t size)
+{
+	size = min_c(size, Writable());
+
+	const size_t available
+		= fBuffer != NULL ? ring_buffer_writable(fBuffer) : 0;
+	if (available >= size)
+		return size;
+
+	const size_t readable = Readable();
+	size_t allocation = kInitialBufferAllocation;
+	while (allocation - sizeof(ring_buffer) < readable + size)
+		allocation *= 2;
+
+	ring_buffer* newBuffer = create_ring_buffer(
+		min_c(allocation - sizeof(ring_buffer), fCapacity));
+	if (newBuffer == NULL)
+		return available;
+
+	if (fBuffer != NULL) {
+		ring_buffer_move(newBuffer, readable, fBuffer);
+		delete_ring_buffer(fBuffer);
+	}
+	fBuffer = newBuffer;
+
+	return size;
 }
 
 
@@ -296,7 +327,12 @@ UnixBufferQueue::Write(UnixRequest& request)
 {
 	bool user = gStackModule->is_syscall();
 
-	size_t writable = Writable();
+	const size_t requested = min_c((size_t)request.BytesRemaining(),
+		Writable());
+	size_t writable = _PrepareWrite(requested);
+	if (writable == 0 && requested > 0)
+		return B_NO_MEMORY;
+
 	void* data;
 	size_t size;
 
@@ -312,11 +348,11 @@ UnixBufferQueue::Write(UnixRequest& request)
 			memcpy(&datagramEntry->address, request.Address(), sizeof(datagramEntry->address));
 		datagramEntry->size = request.TotalSize();
 
-		// This should have been handled in UnixFifo
+		// UnixFifo has checked that the capacity allows for it
 		if (writable < datagramEntry->size) {
 			TRACE("UnixBufferQueue::Write(): not enough space for"
 				"datagram of size %lu (%lu bytes left)\n", datagramEntry->size, writable);
-			return B_ERROR;
+			return B_NO_MEMORY;
 		}
 	}
 
@@ -379,17 +415,11 @@ UnixBufferQueue::Write(UnixRequest& request)
 status_t
 UnixBufferQueue::SetCapacity(size_t capacity)
 {
-	if (capacity < ring_buffer_readable(fBuffer))
+	if (capacity < Readable())
 		return B_OK;
 
-	ring_buffer* newBuffer = create_ring_buffer(capacity);
-	if (newBuffer == NULL)
-		return B_NO_MEMORY;
-
-	ring_buffer_move(newBuffer, ring_buffer_readable(fBuffer), fBuffer);
-	delete_ring_buffer(fBuffer);
-
-	fBuffer = newBuffer;
+	// The buffer grows when it is written to. One that is too large already
+	// stays, only as much of it as was asked for is used.
 	fCapacity = capacity;
 
 	return B_OK;
@@ -419,13 +449,6 @@ UnixFifo::UnixFifo(size_t capacity, UnixFifoType type)
 UnixFifo::~UnixFifo()
 {
 	mutex_destroy(&fLock);
-}
-
-
-status_t
-UnixFifo::Init()
-{
-	return fBuffer.Init();
 }
 
 
@@ -466,10 +489,11 @@ UnixFifo::Read(const iovec* vecs, size_t vecCount,
 	fReaders.Remove(&request);
 	fReadRequested -= request.TotalSize();
 
-	if (firstInQueue && !fReaders.IsEmpty() && fBuffer.Readable() > 0
-			&& !IsReadShutdown()) {
+	if (firstInQueue && !fReaders.IsEmpty()
+			&& (fBuffer.Readable() > 0 || fShutdown != 0)) {
 		// There's more to read, other readers, and we were first in the queue.
-		// So we need to notify the others.
+		// So we need to notify the others. The same goes for the end of the
+		// stream: Shutdown() has woken them, but they still had to wait for us.
 		fReadCondition.NotifyAll();
 	}
 
@@ -517,10 +541,11 @@ UnixFifo::Write(const iovec* vecs, size_t vecCount,
 	fWriters.Remove(&request);
 	fWriteRequested -= request.TotalSize();
 
-	if (firstInQueue && !fWriters.IsEmpty() && fBuffer.Writable() > 0
-			&& !IsWriteShutdown()) {
+	if (firstInQueue && !fWriters.IsEmpty()
+			&& (fBuffer.Writable() > 0 || fShutdown != 0)) {
 		// There's more space for writing, other writers, and we were first in
-		// the queue. So we need to notify the others.
+		// the queue. So we need to notify the others, also if nobody will ever
+		// read what they want to write.
 		fWriteCondition.NotifyAll();
 	}
 

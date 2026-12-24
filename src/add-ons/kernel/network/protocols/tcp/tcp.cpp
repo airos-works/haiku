@@ -466,6 +466,30 @@ add_tcp_header(net_address_module_info* addressModule,
 }
 
 
+/*!	Writes the address and port of \a address to \a data, for a hash of them.
+	\return the number of bytes written, at most 18.
+*/
+size_t
+append_address(uint8* data, const sockaddr* address)
+{
+	if (address->sa_family == AF_INET) {
+		const sockaddr_in* in = (const sockaddr_in*)address;
+		memcpy(data, &in->sin_addr, sizeof(in->sin_addr));
+		memcpy(data + sizeof(in->sin_addr), &in->sin_port,
+			sizeof(in->sin_port));
+		return sizeof(in->sin_addr) + sizeof(in->sin_port);
+	}
+	if (address->sa_family == AF_INET6) {
+		const sockaddr_in6* in6 = (const sockaddr_in6*)address;
+		memcpy(data, &in6->sin6_addr, sizeof(in6->sin6_addr));
+		memcpy(data + sizeof(in6->sin6_addr), &in6->sin6_port,
+			sizeof(in6->sin6_port));
+		return sizeof(in6->sin6_addr) + sizeof(in6->sin6_port);
+	}
+	return 0;
+}
+
+
 size_t
 tcp_options_length(tcp_segment_header& segment)
 {
@@ -764,9 +788,9 @@ tcp_receive_data(net_buffer* buffer)
 
 	TCPEndpoint* endpoint = endpointManager->FindConnection(
 		buffer->destination, buffer->source);
-	if (endpoint != NULL && endpoint->State() == TIME_WAIT
-		&& (segment.flags & TCP_FLAG_SYNCHRONIZE) != 0
-		&& endpoint->EndTimeWaitForNewConnection(segment)) {
+	if (endpoint != NULL && (segment.flags & TCP_FLAG_SYNCHRONIZE) != 0
+		&& (endpoint->State() == TIME_WAIT || endpoint->State() == CLOSED)
+		&& endpoint->MakeWayForNewConnection(segment)) {
 		// The old connection is gone (or going); a listening endpoint gets
 		// the SYN.
 		gSocketModule->release_socket(endpoint->socket);
@@ -988,7 +1012,7 @@ net_protocol_module_info sTCPModule = {
 		0,
 		tcp_std_ops
 	},
-	0,
+	NET_PROTOCOL_STREAM_QUEUE,
 
 	tcp_init_protocol,
 	tcp_uninit_protocol,

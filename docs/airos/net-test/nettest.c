@@ -681,6 +681,70 @@ test_icmp(void)
 	test_icmp_case(1);
 }
 
+/* A reset only answers a SYN if it acknowledges it (RFC 9293 3.10.7.3). */
+static void
+test_syn_reset(void)
+{
+	const char* name = "synreset";
+	int fd = guest_connect_start(NULL);
+	struct seg s;
+	struct peer p;
+	memset(&p, 0, sizeof(p));
+	bigtime_t end = now_ms() + 3000;
+	while (now_ms() < end) {
+		if (read_seg(&s, 300) && s.proto == IPPROTO_TCP && (s.flags & F_SYN)
+			&& s.dport == PEER_PORT) {
+			p.guest_port = s.sport;
+			p.guest_next = s.seq + 1;
+			break;
+		}
+	}
+	if (p.guest_port == 0) {
+		fail(name, "no SYN seen");
+		close(fd);
+		return;
+	}
+	send_tcp(&p, F_RST, 4711, 0, 0, NULL, 0);
+	usleep(50000);
+	p.seq = 0x10000000;
+	send_tcp(&p, F_SYN | F_ACK, p.seq++, p.guest_next, 1460, NULL, 0);
+	usleep(50000);
+	int error = 0;
+	socklen_t length = sizeof(error);
+	getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length);
+	struct sockaddr_in a;
+	length = sizeof(a);
+	if (error != 0 || getpeername(fd, (struct sockaddr*)&a, &length) != 0
+		|| send(fd, "x", 1, MSG_DONTWAIT) != 1) {
+		fail(name, "a reset without an ACK ended connect(): %s",
+			strerror(error != 0 ? error : errno));
+	} else
+		pass(name, "a reset without an ACK does not end connect()");
+	send_tcp(&p, F_RST | F_ACK, p.seq, p.guest_next, 0, NULL, 0);
+	close(fd);
+
+	/* one that has it does, at once */
+	fd = guest_connect_start(NULL);
+	p.guest_port = 0;
+	end = now_ms() + 3000;
+	while (now_ms() < end && p.guest_port == 0) {
+		if (read_seg(&s, 300) && s.proto == IPPROTO_TCP && (s.flags & F_SYN)
+			&& s.dport == PEER_PORT) {
+			p.guest_port = s.sport;
+			send_tcp(&p, F_RST | F_ACK, 0, s.seq + 1, 0, NULL, 0);
+		}
+	}
+	usleep(50000);
+	error = 0;
+	length = sizeof(error);
+	getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length);
+	if (error != ECONNREFUSED)
+		fail("synrefused", "connect() says: %s", strerror(error));
+	else
+		pass("synrefused", NULL);
+	close(fd);
+}
+
 /* ---- #127: sequence numbers, ports, IP IDs ---- */
 
 static void
@@ -1690,6 +1754,66 @@ test_fin_loss(void)
 			"(%u of 10000 bytes)", p.guest_next - base);
 	else
 		pass(name, "the lost last segment and FIN were resent");
+}
+
+/* The peer closes its window with data and our FIN in flight, drops them, and
+   the window update that opens it again is lost: it only answers what the
+   guest sends. The retransmit timeout found no room to send anything, and no
+   timer ran any more. */
+static void
+test_fin_window(void)
+{
+	const char* name = "fin-window";
+	struct peer p;
+	int fd = handshake(name, &p, 1460, 1);
+	if (fd < 0)
+		return;
+	static char data[6000];
+	memset(data, 'c', sizeof(data));
+	send(fd, data, sizeof(data), 0);
+	shutdown(fd, SHUT_WR);
+
+	uint32_t base = p.guest_next;
+	int closed = 0, finished = 0;
+	struct seg sg;
+	bigtime_t start = now_ms(), end = start + 12000;
+	while (now_ms() < end && !finished) {
+		if (!read_seg(&sg, 20) || sg.proto != IPPROTO_TCP
+			|| sg.sport != p.guest_port)
+			continue;
+		if (sg.has_ts)
+			p.ts_recent = sg.tsval;
+		if (now_ms() < start + 1000) {
+			/* the first segment fills the window, all else is dropped */
+			if (!closed && sg.seq == p.guest_next && sg.len > 0) {
+				p.guest_next += sg.len;
+				sPeerWindow = 0;
+				send_tcp(&p, F_ACK, p.seq, p.guest_next, 0, NULL, 0);
+				closed = 1;
+			}
+			continue;
+		}
+		sPeerWindow = 65535;
+		if (sg.seq == p.guest_next) {
+			p.guest_next += sg.len;
+			if ((sg.flags & F_FIN) != 0) {
+				p.guest_next++;
+				finished = 1;
+			}
+		}
+		send_tcp(&p, F_ACK, p.seq, p.guest_next, 0, NULL, 0);
+	}
+	sPeerWindow = 65535;
+	send_tcp(&p, F_RST | F_ACK, p.seq, p.guest_next, 0, NULL, 0);
+	close(fd);
+	if (!closed)
+		fail(name, "no data seen");
+	else if (!finished)
+		fail(name, "the connection hangs after %u of %u bytes",
+			p.guest_next - base, (unsigned)sizeof(data));
+	else
+		pass(name, "all data and the FIN arrived after %.1f s",
+			(now_ms() - start) / 1000.0);
 }
 
 static void
@@ -2782,6 +2906,8 @@ main(int argc, char** argv)
 			test_icmp();
 		else if (!strcmp(t, "predictable"))
 			test_predictable();
+		else if (!strcmp(t, "synreset"))
+			test_syn_reset();
 		else if (!strcmp(t, "sack"))
 			test_sack();
 		else if (!strcmp(t, "recovery"))
@@ -2803,6 +2929,8 @@ main(int argc, char** argv)
 			sSackMode = 0;
 		} else if (!strcmp(t, "finloss"))
 			test_fin_loss();
+		else if (!strcmp(t, "finwindow"))
+			test_fin_window();
 		else if (!strcmp(t, "tailloss"))
 			test_tail_loss();
 		else if (!strcmp(t, "rtoresend"))

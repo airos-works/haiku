@@ -1131,6 +1131,7 @@ create_buffer(size_t headerSpace)
 	buffer->msg_flags = 0;
 	buffer->buffer_flags = 0;
 	buffer->segment_size = 0;
+	buffer->queue_memory = 0;
 	buffer->size = 0;
 
 	CHECK_BUFFER(buffer);
@@ -1797,6 +1798,59 @@ append_data(net_buffer* buffer, const void* data, size_t size)
 }
 
 
+/*!	Copies the data of \a with to the end of \a buffer if it fits into the space
+	that is left there already, so that no more memory is needed for it. \a with
+	is not changed.
+	Buffers that were cloned from \a buffer before are not affected, they only
+	know the data it had then. That also holds while they are being sent.
+
+	\return B_BUFFER_OVERFLOW if there is not enough space, or none that belongs
+		to \a buffer alone (its last data is itself cloned).
+*/
+static status_t
+append_to_free_space(net_buffer* _buffer, net_buffer* with)
+{
+	net_buffer_private* buffer = (net_buffer_private*)_buffer;
+	data_node* node = buffer->buffers.Last();
+	if (node == NULL || node->TailSpace() < with->size)
+		return B_BUFFER_OVERFLOW;
+
+	void* data;
+	status_t status = append_size(buffer, with->size, &data);
+	if (status != B_OK)
+		return status;
+
+	status = read_data(with, 0, data, with->size);
+	if (status != B_OK)
+		trim_data(buffer, buffer->size - with->size);
+	return status;
+}
+
+
+/*!	Returns how much memory \a buffer keeps from being freed, which can be a
+	thousand times its size. Data it shares with other buffers counts in full.
+*/
+static size_t
+memory_size(net_buffer* _buffer)
+{
+	net_buffer_private* buffer = (net_buffer_private*)_buffer;
+
+	size_t size = sizeof(net_buffer_private) + BUFFER_SIZE;
+	const data_header* last = buffer->allocation_header;
+
+	data_node* node = buffer->buffers.First();
+	while (node != NULL) {
+		if (node->header != last && node->header != buffer->allocation_header) {
+			size += BUFFER_SIZE;
+			last = node->header;
+		}
+		node = buffer->buffers.GetNext(node);
+	}
+
+	return size;
+}
+
+
 /*!	Removes bytes from the beginning of the buffer.
 */
 static status_t
@@ -2418,5 +2472,8 @@ net_buffer_module_info gNetBufferModule = {
 	swap_addresses,
 
 	dump_buffer,	// dump
+
+	append_to_free_space,
+	memory_size,
 };
 

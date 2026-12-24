@@ -44,6 +44,23 @@ typedef struct net_socket {
 } net_socket;
 
 
+/*!	How much room a protocol with NET_PROTOCOL_STREAM_QUEUE has to have in its
+	send queue before a waiting writer is woken and select() and poll() report
+	the socket writable: a third of the queue, unless the application asked for
+	something else with SO_SNDLOWAT. With a single byte, a writer came back for
+	a few segments after every acknowledgement.
+	Whoever waits and whoever wakes must use the same rule.
+*/
+static inline size_t
+net_socket_send_low_water(const net_socket* socket)
+{
+	if (socket->send.low_water_mark <= 1)
+		return socket->send.buffer_size / 3;
+	return socket->send.low_water_mark < socket->send.buffer_size
+		? socket->send.low_water_mark : socket->send.buffer_size;
+}
+
+
 struct net_socket_module_info {
 	struct module_info info;
 

@@ -198,6 +198,7 @@ operator==(tcp_sequence a, tcp_sequence b)
 #define TCP_MAX_RETRANSMIT_TIMEOUT		60000000	// 60 secs
 // New value for timeout in case of lost SYN (RFC 6298)
 #define TCP_SYN_RETRANSMIT_TIMEOUT 		1000000		// 1 sec
+#define TCP_SYN_AFTER_RESET_TIMEOUT		10000		// 10 msecs
 // How many times a SYN-ACK is retransmitted before the half-open connection
 // is given up on. A bound is needed where one is not for the SYN: nothing is
 // waiting on a passive connection that has not been accepted yet, so there is
@@ -334,6 +335,7 @@ void put_endpoint_manager(EndpointManager* manager);
 status_t add_tcp_header(net_address_module_info* addressModule,
 	tcp_segment_header& segment, net_buffer* buffer);
 size_t tcp_options_length(tcp_segment_header& segment);
+size_t append_address(uint8* data, const sockaddr* address);
 
 const char* name_for_state(tcp_state state);
 

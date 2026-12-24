@@ -787,7 +787,8 @@ spawn_child(net_socket* _parent, net_socket** _socket, bool completed)
 	// inherit parent's properties
 	socket->send = parent->send;
 	socket->receive = parent->receive;
-	socket->options = parent->options & (SO_KEEPALIVE | SO_DONTROUTE | SO_LINGER | SO_OOBINLINE);
+	socket->options = parent->options & (SO_KEEPALIVE | SO_DONTROUTE | SO_LINGER
+		| SO_OOBINLINE | SO_REUSEPORT);
 	socket->linger = parent->linger;
 	socket->owner = parent->owner;
 	memcpy(&socket->address, &parent->address, parent->address.ss_len);
@@ -976,6 +977,21 @@ socket_aborted(net_socket* _socket)
 //	#pragma mark - notifications
 
 
+/*!	Whether select() and poll() report the socket writable when send_avail()
+	is \a available.
+*/
+static bool
+is_writable(net_socket* socket, ssize_t available)
+{
+	if (available < B_OK)
+		return true;
+	if ((socket->first_info->flags & NET_PROTOCOL_STREAM_QUEUE) != 0)
+		return available >= (ssize_t)net_socket_send_low_water(socket);
+
+	return available >= (ssize_t)socket->send.low_water_mark;
+}
+
+
 status_t
 socket_request_notification(net_socket* _socket, uint8 event, selectsync* sync)
 {
@@ -1008,9 +1024,7 @@ socket_request_notification(net_socket* _socket, uint8 event, selectsync* sync)
 			if ((socket->options & SO_ACCEPTCONN) != 0)
 				break;
 
-			ssize_t available = socket_send_avail(socket);
-			if ((ssize_t)socket->send.low_water_mark <= available
-				|| available < B_OK)
+			if (is_writable(socket, socket_send_avail(socket)))
 				notify_select_event(sync, event);
 			break;
 		}
@@ -1086,11 +1100,8 @@ socket_request_notifications(net_socket* _socket, uint16 events,
 
 	if ((events & SELECT_FLAG(B_SELECT_WRITE)) != 0
 		&& (socket->options & SO_ACCEPTCONN) == 0) {
-		ssize_t available = socket_send_avail(socket);
-		if ((ssize_t)socket->send.low_water_mark <= available
-			|| available < B_OK) {
+		if (is_writable(socket, socket_send_avail(socket)))
 			notify_select_event(sync, B_SELECT_WRITE);
-		}
 	}
 
 	if ((events & SELECT_FLAG(B_SELECT_ERROR)) != 0 && socket->error != B_OK)
@@ -1127,10 +1138,8 @@ socket_notify(net_socket* _socket, uint8 event, int32 value)
 			break;
 
 		case B_SELECT_WRITE:
-			if ((ssize_t)socket->send.low_water_mark > value
-					&& value >= B_OK && !atomic) {
+			if (!atomic && !is_writable(socket, value))
 				notify = false;
-			}
 			break;
 
 		case B_SELECT_ERROR:
@@ -1612,18 +1621,42 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 		}
 	}
 
+	// What a non-blocking send copies beyond the free space of the send queue
+	// is copied for nothing, and again with the next call: an upload of large
+	// buffers copied each byte 5 to 20 times. (MSG_EOF and MSG_OOB refer to
+	// the end of all of the data.)
+	const bool limitToSpace
+		= (socket->first_info->flags & NET_PROTOCOL_STREAM_QUEUE) != 0
+			&& ((flags & MSG_DONTWAIT) != 0 || socket->send.timeout == 0)
+			&& (flags & (MSG_EOF | MSG_OOB)) == 0;
+
 	ssize_t bytesSent = 0;
 	size_t vecOffset = 0;
 	uint32 vecIndex = 0;
 
 	while (bytesLeft > 0 || atomic) {
+		size_t maxSize = socket->send.buffer_size;
+		if (limitToSpace) {
+			// (while the connection is being established there is none, but
+			// the protocol takes data then; it also knows what an error means)
+			const ssize_t available = socket_send_avail(socket);
+			if (available >= 0
+				&& (available == 0 || (socket->send.low_water_mark > 1
+					&& available
+						< (ssize_t)net_socket_send_low_water(socket)))
+				&& ((net_socket_private*)socket)->is_connected) {
+				return bytesSent > 0 ? bytesSent : B_WOULD_BLOCK;
+			}
+			if (available > 0 && (size_t)available < maxSize)
+				maxSize = available;
+		}
+
 		// TODO: useful, maybe even computed header space!
 		net_buffer* buffer = gNetBufferModule.create(256);
 		if (buffer == NULL)
 			return ENOBUFS;
 
-		while (buffer->size < socket->send.buffer_size
-			&& buffer->size < bytesLeft) {
+		while (buffer->size < maxSize && buffer->size < bytesLeft) {
 			if (vecIndex > 0 && vecOffset == 0) {
 				// retrieve next iovec buffer from header
 				data = header->msg_iov[vecIndex].iov_base;
@@ -1631,8 +1664,8 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 			}
 
 			size_t bytes = length;
-			if (buffer->size + bytes > socket->send.buffer_size)
-				bytes = socket->send.buffer_size - buffer->size;
+			if (buffer->size + bytes > maxSize)
+				bytes = maxSize - buffer->size;
 
 			if (gNetBufferModule.append(buffer, data, bytes) < B_OK) {
 				gNetBufferModule.free(buffer);
