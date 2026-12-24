@@ -492,6 +492,7 @@ public:
 	virtual void AdaptToDesktopIntegrationChange(BMessage*);
 
 	void SetTextWidgetToCheck(BTextWidget*, BTextWidget* = NULL);
+	void EnsurePulse();
 
 	BTextWidget* ActiveTextWidget() { return fActiveTextWidget; };
 	void SetActiveTextWidget(BTextWidget* widget);
@@ -693,6 +694,7 @@ protected:
 	void SelectPoses(BRect, BList**);
 	void AddRemoveSelectionRange(BPoint where, bool extendSelection, BPose* pose);
 
+	void _ChangePulseRate(bigtime_t rate);
 	void _BeginSelectionRect(const BPoint& point, bool extendSelection);
 	void _UpdateSelectionRect(const BPoint& point);
 	void _EndSelectionRect();

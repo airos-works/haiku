@@ -4739,6 +4739,10 @@ BContainerWindow::DelayedTaskLoop()
 	if (!fTaskLoop)
 		fTaskLoop = new PiggybackTaskLoop;
 
+	// the caller is about to add a task
+	if (PoseView() != NULL)
+		PoseView()->EnsurePulse();
+
 	return fTaskLoop;
 }
 
@@ -5290,6 +5294,13 @@ BContainerWindow::PulseTaskLoop()
 {
 	if (fTaskLoop)
 		fTaskLoop->PulseMe();
+}
+
+
+bool
+BContainerWindow::HasDelayedTasks() const
+{
+	return fTaskLoop != NULL && fTaskLoop->HasTasks();
 }
 
 

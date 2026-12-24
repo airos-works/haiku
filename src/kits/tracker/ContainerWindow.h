@@ -215,6 +215,7 @@ public:
 	void PulseTaskLoop();
 		// called by some view that has pulse, either BackgroundView
 		// or BPoseView
+	bool HasDelayedTasks() const;
 
 	static bool DefaultStateSourceNode(const char* name, BNode* result,
 		bool createNew = false, bool createFolder = true);

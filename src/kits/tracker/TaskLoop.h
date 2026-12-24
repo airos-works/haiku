@@ -213,9 +213,6 @@ public:
 	StandAloneTaskLoop(bool keepThread, bigtime_t heartBeat = 400000);
 	~StandAloneTaskLoop();
 
-protected:
-	void AddTask(DelayedTask*);
-
 private:
 	static status_t RunBinder(void*);
 	void Run();
@@ -225,6 +222,8 @@ private:
 
 	volatile bool fNeedToQuit;
 	volatile thread_id fScanThread;
+	sem_id fWakeSemaphore;
+		// released when a task was added, or to quit
 	bool fKeepThread;
 
 	typedef TaskLoop _inherited;
@@ -240,6 +239,7 @@ public:
 	PiggybackTaskLoop(bigtime_t heartBeat = 100000);
 	~PiggybackTaskLoop();
 	virtual void PulseMe();
+	bool HasTasks();
 private:
 	virtual bool KeepPulsingWhenEmpty() const;
 	virtual void StartPulsingIfNeeded();
