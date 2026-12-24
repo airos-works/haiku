@@ -725,16 +725,13 @@ park_cpu(void* /*cookie*/, int cpu)
 
 
 static status_t
-wait_for_flag(int32* flag, bigtime_t timeout, bool interruptsEnabled)
+wait_for_flag(int32* flag, bigtime_t timeout)
 {
 	bigtime_t end = system_time() + timeout;
 	while (atomic_get(flag) == 0) {
 		if (system_time() > end)
 			return B_TIMED_OUT;
-		if (interruptsEnabled)
-			snooze(1000);
-		else
-			spin(100);
+		spin(100);
 	}
 	return B_OK;
 }
@@ -771,7 +768,7 @@ start_cpu(int32 cpu)
 			break;
 	}
 
-	status_t status = wait_for_flag(&sRestarted[cpu], 1000000, false);
+	status_t status = wait_for_flag(&sRestarted[cpu], 1000000);
 	if (status != B_OK) {
 		INFO("CPU %" B_PRId32 " did not restart, progress %u\n", cpu,
 			*(uint8*)physical_page(kWakeupArgsPage + kProgressOffset));
@@ -814,21 +811,28 @@ x86_suspend_restart_cpu(int32 cpu)
 			return status;
 	}
 
+	// Do not sleep until the CPU runs again: others may wait for its answer to
+	// an inter-processor call, with interrupts disabled. If the timer that is to
+	// wake us up belongs to one of them, all would wait forever.
+	thread_pin_to_current_cpu(thread_get_current_thread());
+	cpu_status state = disable_interrupts();
+
 	sAdjustTSC = false;
 	atomic_set(&sParked[cpu], 0);
 	call_single_cpu(cpu, &park_cpu, NULL);
 
-	status_t status = wait_for_flag(&sParked[cpu], 1000000, true);
-	if (status != B_OK) {
+	status_t status = wait_for_flag(&sParked[cpu], 1000000);
+	const bool parked = status == B_OK;
+	if (parked)
+		status = start_cpu(cpu);
+
+	restore_interrupts(state);
+	thread_unpin_from_current_cpu(thread_get_current_thread());
+
+	if (!parked) {
 		INFO("CPU %" B_PRId32 " did not park\n", cpu);
 		return status;
 	}
-
-	thread_pin_to_current_cpu(thread_get_current_thread());
-	cpu_status state = disable_interrupts();
-	status = start_cpu(cpu);
-	restore_interrupts(state);
-	thread_unpin_from_current_cpu(thread_get_current_thread());
 
 	if (status == B_OK && wasEnabled)
 		cpu_set_enabled(cpu, true);
@@ -940,7 +944,7 @@ x86_suspend_enter_s3(const x86_suspend_s3_args* args)
 			SMP_MSG_FLAG_ASYNC);
 
 		for (int32 cpu = 1; cpu < cpuCount; cpu++) {
-			if (wait_for_flag(&sParked[cpu], 1000000, false) != B_OK) {
+			if (wait_for_flag(&sParked[cpu], 1000000) != B_OK) {
 				INFO("CPU %" B_PRId32 " did not park\n", cpu);
 				status = B_TIMED_OUT;
 				break;
