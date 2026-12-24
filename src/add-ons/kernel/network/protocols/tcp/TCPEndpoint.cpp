@@ -4423,6 +4423,8 @@ TCPEndpoint::_Acknowledged(tcp_segment_header& segment)
 		fScoreboardKeptAtTimeout = false;
 		fRetransmitStart = 0;
 			// the peer makes progress, restart the give-up clock
+		if ((fFlags & FLAG_CLOSED) != 0 && !BufferQueue::IsMemoryTight())
+			_UpdateTimeWait();
 		uint32 flightSize = (fSendMax - fSendUnacknowledged).Number();
 		int32 expectedSamples = flightSize / (fSendMaxSegmentSize << 1);
 
@@ -5465,6 +5467,17 @@ TCPEndpoint::MakeWayForNewConnection(const tcp_segment_header& segment)
 }
 
 
+/*!	The 2MSL timer. If the socket was closed, it also runs in the states before
+	TIME_WAIT, and ends the connection.
+
+	What the program wrote before it closed the socket may take longer than that
+	to send, though, and nobody would learn that the rest was thrown away. So
+	_Acknowledged() starts the timer again whenever the peer took some of it.
+	When it expires, the peer took nothing for the whole time, because its
+	window is closed, and gets a reset. Linux and FreeBSD limit this case as
+	well, with a similar time. While all connections together take too much
+	memory, the timer is not started again.
+*/
 /*static*/ void
 TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 {
@@ -5474,10 +5487,25 @@ TCPEndpoint::_TimeWaitTimer(net_timer* timer, void* _endpoint)
 	MutexLocker locker(endpoint->fLock);
 	if (!locker.IsLocked() || (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
+	if (gStackModule->is_timer_active(timer)) {
+		// it was started again while this waited for the lock
+		return;
+	}
 
 	if ((endpoint->fFlags & FLAG_CLOSED) == 0) {
 		endpoint->fFlags |= FLAG_DELETE_ON_CLOSE;
 		return;
+	}
+
+	const tcp_state state = endpoint->fState;
+	if (state == FINISH_SENT || state == CLOSING
+		|| state == WAIT_FOR_FINISH_ACKNOWLEDGE) {
+		// not everything was acknowledged
+		endpoint->_CancelConnectionTimers();
+		endpoint->fState = CLOSED;
+		T(State(endpoint));
+		endpoint->fSendNext = endpoint->fSendMax;
+		endpoint->_SendReset(true);
 	}
 
 	endpoint->fFlags &= ~FLAG_CLOSED;
