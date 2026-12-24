@@ -151,8 +151,8 @@ main()
 	printf("stopped peer: %zu of %zu bytes after %lld s, then %s\n", received,
 		kSize, (long long)((system_time() - start) / 1000000),
 		bytes == 0 ? "the end" : strerror(error));
-	if (bytes == 0 || error != ECONNRESET) {
-		printf("FAILED: it has to see a reset\n");
+	if (received == 0 || bytes == 0 || error != ECONNRESET) {
+		printf("FAILED: it has to get what had arrived, and then the reset\n");
 		sPassed = false;
 	}
 

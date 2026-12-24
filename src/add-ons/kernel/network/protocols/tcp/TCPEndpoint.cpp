@@ -1203,7 +1203,9 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 
 	*_buffer = NULL;
 
-	if (fState == CLOSED || fState == LISTEN) {
+	// what arrived before a reset can still be read
+	if (fState == LISTEN
+		|| (fState == CLOSED && fReceiveQueue.Available() == 0)) {
 		if (socket->error != B_OK)
 			return socket->error;
 		return ENOTCONN;
