@@ -27,3 +27,5 @@ KernelAddon broadcom43xx :
 	freebsd_wlan.a
 	libfreebsd_network.a
 	;
+
+SetDriverPciIds broadcom43xx ;

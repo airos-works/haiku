@@ -44,7 +44,9 @@
 
 #define ACPI_EC_DRIVER_NAME "drivers/power/acpi_embedded_controller/driver_v1"
 
-#define ACPI_EC_DEVICE_NAME "drivers/power/acpi_embedded_controller/device_v1"
+// This must lead to the file of the ACPI bus manager: the module is looked for
+// again each time the device is opened.
+#define ACPI_EC_DEVICE_NAME "bus_managers/acpi/embedded_controller/device_v1"
 
 /* Base Namespace devices are published to */
 #define ACPI_EC_BASENAME "power/embedded_controller/%d"

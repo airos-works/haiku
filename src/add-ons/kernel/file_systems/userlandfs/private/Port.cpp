@@ -188,9 +188,10 @@ Port::Receive(void** _message, size_t* _size, bigtime_t timeout)
 	port_id port = (fOwner ? fInfo.owner_port : fInfo.client_port);
 
 	// wait for the next message
-	status_t error = B_OK;
+	status_t error;
 	ssize_t bufferSize;
 	do {
+		error = B_OK;
 		// TODO: When compiling for userland, we might want to save this syscall
 		// by using read_port_etc() directly, using a sufficiently large
 		// on-stack buffer and copying onto the heap.

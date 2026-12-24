@@ -79,6 +79,14 @@ public:
 			void				RegisterLayoutItem(BLayoutItem* item);
 			void				DeregisterLayoutItem(BLayoutItem* item);
 
+			// The view has B_PULSE_NEEDED set, but its Pulse() has nothing to
+			// do for now: the window does without pulses, if no other view
+			// needs them. Defined in View.cpp
+			void				SetPulseIdle(bool idle);
+			// Changes the rate of the window's pulses, but does not start any,
+			// as BWindow::SetPulseRate() does. Defined in View.cpp
+			void				ChangePulseRate(bigtime_t rate);
+
 			bool				RemoveSelf()
 									{ return fView->_RemoveSelf(); }
 
@@ -245,6 +253,9 @@ class ViewState {
 		// each placement, in turn (NULL for a plain view bitmap)
 		BRect*				view_bitmap_placements;
 		int32				view_bitmap_placement_count;
+
+		// see BView::Private::SetPulseIdle()
+		bool				pulse_idle;
 
 	private:
 		// owns view_bitmap_placements

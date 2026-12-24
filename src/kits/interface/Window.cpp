@@ -1369,8 +1369,13 @@ FrameMoved(origin);
 
 		case B_PULSE:
 			if (target == this && fPulseRunner) {
-				fTopView->_Pulse();
+				bool needed = fTopView->_Pulse();
 				fLink->Flush();
+				if (!needed && !fPulseRequested) {
+					// until a view needs it again, see _StartPulse()
+					delete fPulseRunner;
+					fPulseRunner = NULL;
+				}
 			} else
 				target->MessageReceived(message);
 			break;
@@ -1867,8 +1872,13 @@ void
 BWindow::SetPulseRate(bigtime_t rate)
 {
 	// TODO: What about locking?!?
-	if (rate < 0
-		|| (rate == fPulseRate && !((rate == 0) ^ (fPulseRunner == NULL))))
+	if (rate < 0)
+		return;
+
+	// Pulses the application asked for never stop on their own.
+	fPulseRequested = rate > 0;
+
+	if (rate == fPulseRate && !((rate == 0) ^ (fPulseRunner == NULL)))
 		return;
 
 	fPulseRate = rate;
@@ -1886,6 +1896,21 @@ BWindow::SetPulseRate(bigtime_t rate)
 		delete fPulseRunner;
 		fPulseRunner = NULL;
 	}
+}
+
+
+/*!	Starts the pulses for a view that needs them, at the window's rate. They
+	stop once no view needs them anymore.
+*/
+void
+BWindow::_StartPulse()
+{
+	if (fPulseRunner != NULL || fPulseRate <= 0)
+		return;
+
+	BMessage message(B_PULSE);
+	fPulseRunner = new(std::nothrow) BMessageRunner(BMessenger(this),
+		&message, fPulseRate);
 }
 
 
@@ -3030,6 +3055,7 @@ BWindow::_InitData(BRect frame, const char* title, window_look look,
 
 	// We set the default pulse rate, but we don't start the pulse
 	fPulseRate = 500000;
+	fPulseRequested = false;
 	fPulseRunner = NULL;
 
 	fIsFilePanel = false;

@@ -234,6 +234,8 @@ static driver_t vr_driver = {
 };
 
 DRIVER_MODULE(vr, pci, vr_driver, 0, 0);
+MODULE_PNP_INFO("U16:vendor;U16:device", pci, vr, vr_devs,
+    nitems(vr_devs) - 1);
 DRIVER_MODULE(miibus, vr, miibus_driver, 0, 0);
 
 static int

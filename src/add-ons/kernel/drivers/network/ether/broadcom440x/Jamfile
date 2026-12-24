@@ -19,6 +19,8 @@ KernelAddon broadcom440x :
 	: libfreebsd_network.a freebsd_mii.a
 	;
 
+SetDriverPciIds broadcom440x ;
+
 ObjectHdrs [ FGristFiles bmtphy$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
 Includes [ FGristFiles bmtphy.c ] : <src!libs!compat!freebsd_network>miidevs.h ;

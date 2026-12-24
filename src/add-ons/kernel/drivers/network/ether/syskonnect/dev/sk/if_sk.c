@@ -328,6 +328,8 @@ static driver_t sk_driver = {
 };
 
 DRIVER_MODULE(skc, pci, skc_driver, NULL, NULL);
+MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, skc, sk_devs,
+    nitems(sk_devs) - 1);
 DRIVER_MODULE(sk, skc, sk_driver, NULL, NULL);
 DRIVER_MODULE(miibus, sk, miibus_driver, NULL, NULL);
 

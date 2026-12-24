@@ -210,10 +210,11 @@ BStatusWindow::BStatusWindow()
 	fMouseDownFilter = new BStatusMouseFilter();
 	AddCommonFilter(fMouseDownFilter);
 
+	SetPulseRate(0);
+		// there is nothing to update before the first status item is added
+
 	BView* view = new StatusBackgroundView(Bounds());
 	AddChild(view);
-
-	SetPulseRate(1000000);
 
 	Hide();
 	Show();
@@ -268,6 +269,7 @@ BStatusWindow::CreateStatusItem(thread_id thread, StatusWindowState type)
 	if (IsHidden()) {
 		fRetainDesktopFocus = desktopActive;
 		Minimize(false);
+		SetPulseRate(1000000);
 		Show();
 	} else
 		fRetainDesktopFocus &= desktopActive;
@@ -346,6 +348,8 @@ BStatusWindow::RemoveStatusItem(thread_id thread)
 				}
 			}
 			Hide();
+			SetPulseRate(0);
+				// nothing to update while there is nothing to show
 			if (desktop != NULL) {
 				// desktop was active when we first started,
 				// make it active again

@@ -24,3 +24,5 @@ KernelAddon marvell88w8335 :
 	freebsd_wlan.a
 	libfreebsd_network.a
 	;
+
+SetDriverPciIds marvell88w8335 ;

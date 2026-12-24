@@ -27,6 +27,8 @@ KernelAddon broadcom570x :
 	: libfreebsd_network.a freebsd_mii.a $(appleLibraries)
 	;
 
+SetDriverPciIds broadcom570x ;
+
 
 ObjectHdrs [ FGristFiles brgphy$(SUFOBJ) if_bge$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;

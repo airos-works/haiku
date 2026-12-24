@@ -176,6 +176,8 @@ static driver_t sge_driver = {
 };
 
 DRIVER_MODULE(sge, pci, sge_driver, 0, 0);
+MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, sge, sge_devs,
+    nitems(sge_devs) - 1);
 DRIVER_MODULE(miibus, sge, miibus_driver, 0, 0);
 
 /* Define to show Tx/Rx error status. */

@@ -18,6 +18,8 @@ KernelAddon ipro100 :
 	: libfreebsd_network.a freebsd_mii.a
 	;
 
+SetDriverPciIds ipro100 ;
+
 ObjectHdrs [ FGristFiles inphy$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
 Includes [ FGristFiles inphy.c ] : <src!libs!compat!freebsd_network>miidevs.h ;

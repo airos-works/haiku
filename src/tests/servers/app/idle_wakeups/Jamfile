@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src tests servers app idle_wakeups ;
+
+UsePrivateHeaders interface ;
+
+SimpleTest IdleWakeupsTest :
+	IdleWakeupsTest.cpp
+	: be [ TargetLibsupc++ ]
+;

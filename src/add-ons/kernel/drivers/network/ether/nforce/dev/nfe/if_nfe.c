@@ -265,6 +265,8 @@ static struct nfe_type nfe_devs[] = {
 	    "NVIDIA nForce MCP89 Networking Adapter"},
 	{0, 0, NULL}
 };
+MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, nfe, nfe_devs,
+    nitems(nfe_devs) - 1);
 
 /* Probe for supported hardware ID's */
 static int

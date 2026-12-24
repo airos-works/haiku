@@ -24,3 +24,5 @@ KernelAddon aironetwifi :
 	freebsd_wlan.a
 	libfreebsd_network.a
 	;
+
+SetDriverPciIds aironetwifi ;

@@ -490,6 +490,7 @@ StandAloneTaskLoop::StandAloneTaskLoop(bool keepThread, bigtime_t heartBeat)
 	TaskLoop(heartBeat),
 	fNeedToQuit(false),
 	fScanThread(-1),
+	fWakeSemaphore(create_sem(0, "TrackerTaskLoop wake")),
 	fKeepThread(keepThread)
 {
 }
@@ -502,7 +503,9 @@ StandAloneTaskLoop::~StandAloneTaskLoop()
 	bool easyOut = (fScanThread == -1);
 	fLock.Unlock();
 
-	if (!easyOut)
+	release_sem(fWakeSemaphore);
+
+	if (!easyOut) {
 		for (int32 timeout = 10000; ; timeout--) {
 			// use a 10 sec timeout value in case the spawned
 			// thread is stuck somewhere
@@ -522,6 +525,9 @@ StandAloneTaskLoop::~StandAloneTaskLoop()
 
 			snooze(1000);
 		}
+	}
+
+	delete_sem(fWakeSemaphore);
 }
 
 
@@ -534,6 +540,10 @@ StandAloneTaskLoop::StartPulsingIfNeeded()
 		fScanThread = spawn_thread(StandAloneTaskLoop::RunBinder,
 			"TrackerTaskLoop", B_LOW_PRIORITY, this);
 		resume_thread(fScanThread);
+	} else {
+		// the new task may have to run before the loop would look again, and
+		// without any other task it sleeps until it is woken
+		release_sem_etc(fWakeSemaphore, 1, B_DO_NOT_RESCHEDULE);
 	}
 }
 
@@ -574,39 +584,20 @@ StandAloneTaskLoop::Run()
 			return;
 		}
 
-		// figure out when to run next by checking out when the different
-		// tasks wan't to be woken up, snooze until a little bit before that
-		// time
+		// Figure out when to run next by checking out when the different
+		// tasks want to be woken up, and sleep until then, or without any task
+		// until there is one: adding a task wakes us up.
 		bigtime_t now = system_time();
-		bigtime_t latestRunTime = LatestRunTime() - 1000;
-		bigtime_t afterHeartBeatTime = now + fHeartBeat;
-		bigtime_t snoozeTill = latestRunTime < afterHeartBeatTime ?
-			latestRunTime : afterHeartBeatTime;
+		bigtime_t sleepTill = B_INFINITE_TIMEOUT;
+		if (fTaskList.CountItems() > 0)
+			sleepTill = max_c(LatestRunTime(), now + 1000);
 
 		autoLock.Unlock();
 
-		if (snoozeTill > now)
-			snooze_until(snoozeTill, B_SYSTEM_TIMEBASE);
-		else
-			snooze(1000);
-	}
-}
-
-
-void
-StandAloneTaskLoop::AddTask(DelayedTask* delayedTask)
-{
-	_inherited::AddTask(delayedTask);
-	if (fScanThread < 0)
-		return;
-
-	// wake up the loop thread if it is asleep
-	thread_info info;
-	get_thread_info(fScanThread, &info);
-	if (info.state == B_THREAD_ASLEEP) {
-		suspend_thread(fScanThread);
-		snooze(1000);	// snooze because BeBook sez so
-		resume_thread(fScanThread);
+		status_t status = acquire_sem_etc(fWakeSemaphore, 1,
+			B_ABSOLUTE_TIMEOUT, sleepTill);
+		if (status == B_BAD_SEM_ID)
+			snooze(fHeartBeat);
 	}
 }
 
@@ -641,6 +632,14 @@ PiggybackTaskLoop::PulseMe()
 			fPulseMe = false;
 		fNextHeartBeatTime = time + fHeartBeat;
 	}
+}
+
+
+bool
+PiggybackTaskLoop::HasTasks()
+{
+	AutoLock<BLocker> autoLock(&fLock);
+	return fTaskList.CountItems() > 0;
 }
 
 

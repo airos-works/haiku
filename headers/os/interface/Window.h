@@ -387,6 +387,7 @@ private:
 			void				_DetachAutomaticSheet();
 			void				_WaitForSheetToClose();
 			void				_PropagateMessageToChildViews(BMessage*);
+			void				_StartPulse();
 
 private:
 			char*				fTitle;
@@ -412,7 +413,7 @@ private:
 			bool				fIsFilePanel;
 			bool				fTouchDragReleased;
 			bigtime_t			fPulseRate;
-			bool				_unused5;
+			bool				fPulseRequested;
 			bool				fMinimized;
 			bool				fNoQuitShortcut;
 			bool				_unused6;

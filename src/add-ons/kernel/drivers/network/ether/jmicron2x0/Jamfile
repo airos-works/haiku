@@ -19,6 +19,8 @@ KernelAddon jmicron2x0 :
 	: libfreebsd_network.a freebsd_mii.a
 	;
 
+SetDriverPciIds jmicron2x0 ;
+
 ObjectHdrs [ FGristFiles jmphy$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
 Includes [ FGristFiles jmphy.c ] : <src!libs!compat!freebsd_network>miidevs.h ;

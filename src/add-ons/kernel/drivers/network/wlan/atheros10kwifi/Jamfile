@@ -57,3 +57,5 @@ KernelAddon atheros10kwifi :
 	freebsd_wlan.a
 	libfreebsd_network.a
 	;
+
+SetDriverPciIds atheros10kwifi ;

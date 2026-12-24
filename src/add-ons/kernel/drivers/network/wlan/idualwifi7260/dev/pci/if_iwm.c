@@ -150,6 +150,7 @@
 #undef DPRINTF /* defined in ieee80211_priv.h */
 
 #ifdef __FreeBSD_version
+#include <sys/module.h>
 #include <sys/device.h>
 #include <net/ifq.h>
 #define DEVNAME(_s) gDriverName
@@ -12331,6 +12332,8 @@ static driver_t iwm_pci_driver = {
 };
 
 DRIVER_MODULE(iwm, pci, iwm_pci_driver, NULL, NULL);
+MODULE_PNP_INFO("U16:vendor;U16:device", pci, iwm, iwm_devices,
+    nitems(iwm_devices));
 #else
 int
 iwm_activate(struct device *self, int act)

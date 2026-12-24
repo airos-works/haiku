@@ -73,6 +73,7 @@ All rights reserved.
 
 bool TExpandoMenuBar::sDoMonitor = false;
 thread_id TExpandoMenuBar::sMonThread = B_ERROR;
+port_id TExpandoMenuBar::sMonPort = -1;
 BLocker TExpandoMenuBar::sMonLocker("expando monitor");
 
 typedef std::map<BString, TTeamMenuItem*> TeamMenuItemMap;
@@ -933,6 +934,10 @@ TExpandoMenuBar::StartMonitoringWindows()
 	if (sMonThread != B_ERROR)
 		return;
 
+	// The app_server tells the port about changes; with room for one message,
+	// it collects them while the thread is busy.
+	sMonPort = create_port(1, "expando window list");
+
 	sDoMonitor = true;
 	sMonThread = spawn_thread(monitor_team_windows,
 		"Expando Window Watcher", B_LOW_PRIORITY, this);
@@ -947,6 +952,10 @@ TExpandoMenuBar::StopMonitoringWindows()
 		return;
 
 	sDoMonitor = false;
+	delete_port(sMonPort);
+		// wakes the thread
+	sMonPort = -1;
+
 	status_t returnCode;
 	wait_for_thread(sMonThread, &returnCode);
 
@@ -954,12 +963,27 @@ TExpandoMenuBar::StopMonitoringWindows()
 }
 
 
+/*!	Has the windows looked at now, not when the app_server tells about a change:
+	one that was just restarted does not know our port yet.
+*/
+void
+TExpandoMenuBar::AppServerRestarted()
+{
+	write_port_etc(sMonPort, 0, NULL, 0, B_RELATIVE_TIMEOUT, 0);
+}
+
+
 int32
 TExpandoMenuBar::monitor_team_windows(void* arg)
 {
 	TExpandoMenuBar* teamMenu = (TExpandoMenuBar*)arg;
+	const port_id port = sMonPort;
 
 	while (teamMenu->sDoMonitor) {
+		// Before the windows are looked at, so that no change is missed. This
+		// is repeated for an app_server that was restarted.
+		bool watching = port >= 0 && watch_window_list(port) == B_OK;
+
 		sMonLocker.Lock();
 
 		if (teamMenu->Window()->LockWithTimeout(50000) == B_OK) {
@@ -980,7 +1004,7 @@ TExpandoMenuBar::monitor_team_windows(void* arg)
 			bool resize = false;
 			TTeamMenuItem* teamItem = NULL;
 
-			for (int32 i = 0; i < totalItems; i++) {
+			for (int32 i = 0; i < teamMenu->CountItems(); i++) {
 				if (teamMenu->SubmenuAt(i) == NULL)
 					continue;
 
@@ -1049,15 +1073,15 @@ TExpandoMenuBar::monitor_team_windows(void* arg)
 				}
 			}
 
-			// Remove any remaining items which require an update.
-			for (int32 i = 0; i < totalItems; i++) {
+			// Remove any remaining items which require an update: all of them,
+			// as the next look may be a while away.
+			for (int32 i = teamMenu->CountItems() - 1; i >= 0; i--) {
 				if (!teamMenu->SubmenuAt(i)) {
 					item = static_cast<TWindowMenuItem*>(teamMenu->ItemAt(i));
 					if (item && item->RequiresUpdate()) {
 						item = static_cast<TWindowMenuItem*>
 							(teamMenu->RemoveItem(i));
 						delete item;
-						totalItems--;
 
 						resize = true;
 					}
@@ -1073,12 +1097,34 @@ TExpandoMenuBar::monitor_team_windows(void* arg)
 			}
 
 			teamMenu->Window()->Unlock();
+		} else {
+			// The change that woke us up was not looked at: do it soon.
+			watching = false;
 		}
 
 		sMonLocker.Unlock();
 
-		// sleep for a bit...
-		snooze(150000);
+		// Wait for a change. A look now and then in between is only for
+		// safety, unless there is no app_server that tells us.
+		if (port < 0) {
+			snooze(150000);
+			continue;
+		}
+
+		int32 code;
+		status_t status;
+		do {
+			status = read_port_etc(port, &code, NULL, 0, B_RELATIVE_TIMEOUT,
+				watching ? 10000000 : 150000);
+		} while (status == B_INTERRUPTED);
+		if (status == B_BAD_PORT_ID)
+			break;
+
+		if (status >= 0) {
+			// Changes tend to come in groups. This also limits what a window
+			// that changes its title all the time can cost.
+			snooze(50000);
+		}
 	}
 	return B_OK;
 }

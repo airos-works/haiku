@@ -27,6 +27,7 @@
 #include "Directory.h"
 #include "Query.h"
 #include "PackageFSRoot.h"
+#include "ParallelReader.h"
 #include "StringConstants.h"
 #include "StringPool.h"
 #include "Utils.h"
@@ -322,6 +323,11 @@ packagefs_io(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 		RETURN_ERROR(B_READ_ONLY_DEVICE);
 
 	status_t error = node->Read(request);
+	if (error == EINPROGRESS) {
+		// The request will be notified (or already is, and gone).
+		return B_OK;
+	}
+
 	notify_io_request(request, error);
 	return error;
 }
@@ -1202,9 +1208,12 @@ packagefs_std_ops(int32 op, ...)
 				create_object_cache("pkgfs TKAVLTreeNodes",
 					sizeof(TwoKeyAVLTreeNode<void*>), CACHE_NO_DEPOT);
 
+			ParallelReader::Init();
+
 			error = PackageFSRoot::GlobalInit();
 			if (error != B_OK) {
 				ERROR("Failed to init PackageFSRoot\n");
+				ParallelReader::Uninit();
 				StringConstants::Cleanup();
 				StringPool::Cleanup();
 				exit_debugging();
@@ -1218,6 +1227,7 @@ packagefs_std_ops(int32 op, ...)
 		{
 			PRINT("package_std_ops(): B_MODULE_UNINIT\n");
 			PackageFSRoot::GlobalUninit();
+			ParallelReader::Uninit();
 			delete_object_cache(TwoKeyAVLTreeNode<void*>::sNodeCache);
 			object_cache_free((object_cache*)
 				PackageFileHeapAccessorBase::sQuadChunkCache,

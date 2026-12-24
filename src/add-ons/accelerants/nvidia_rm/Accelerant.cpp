@@ -2487,42 +2487,75 @@ status_t NvAccelerant::RetraceThreadEntry(void *arg)
 
 void NvAccelerant::RetraceThread()
 {
+	// How long before a blank is due to start looking for it, and how often to
+	// look from then on.
+	const bigtime_t kMargin = 500;
+	const bigtime_t kPollInterval = 200;
+	const bigtime_t kDefaultPeriod = 16667;
+	const bigtime_t kMaxPeriod = 100000;
+
 	auto *data = (volatile NvKmsVblankSemControlData *)fVblankMapping.Address();
 	uint64 previous = 0;
 	bigtime_t lastChange = system_time();
+	bigtime_t lastBlank = 0;
+		// the last change that was seen when it happened, not some time later
 	bigtime_t lastWaiter = 0;
+	bool polling = false;
 
 	while (!fQuitRetraceThread.load()) {
-		// Following the display closely costs a few hundred wake-ups a second,
+		volatile NvKmsVblankSemControlDataOneHead &one = data->head[fHead];
+
+		// (The refresh rate is in thousandths of a hertz, as NVKMS has it.)
+		// There is no refresh rate before the first mode is set, and the mode
+		// may be set while we look at it.
+		const display_timing timing = fCurrentHaikuMode.timing;
+		bigtime_t period = kDefaultPeriod;
+		if (timing.h_total != 0 && timing.v_total != 0) {
+			period = 1000000000LL / MAX(1, (int64)CalcRefreshRate(timing));
+			period = MAX(2 * kMargin, MIN(period, kMaxPeriod));
+		}
+
+		// Following the display closely takes several wake-ups per frame,
 		// which is worth paying only while somebody waits for blanks. A
 		// semaphore with a negative count has threads blocked on it. Whoever
 		// waited is likely to wait again soon, and may start just before a
 		// blank (app_server's flush does, in every frame it has something to
-		// copy): the blanks are followed for a second after the last waiter
-		// was seen, so that such a wait is let go on the blank it aimed at,
-		// not on the one after. A look every so often, which leaves the
-		// processor alone in between, takes as the last blank the count after
-		// it, and a blank that went by while it slept is lost. Only after a
-		// quiet second is that the way: the first wait after a quiet spell
-		// can be one blank late.
+		// copy): the blanks are followed for three more frames, so that such
+		// a wait is let go on the blank it aimed at, not on the one after.
+		//
+		// Otherwise a single look right before each blank is enough: it finds
+		// everybody who began to wait since the last one. Only a wait that
+		// starts after that look, after a quiet spell, is one blank late. When
+		// the blanks are due follows from the last one that was seen to
+		// happen. The display has a clock of its own, so one blank per second
+		// is awaited closely even if nobody else does.
 		int32 count = 0;
 		const bool waiting = get_sem_count(fRetraceSem, &count) == B_OK
 			&& count < 0;
+		const bigtime_t now = system_time();
 		if (waiting)
-			lastWaiter = system_time();
-		else if (system_time() - lastWaiter > 1000000) {
-			snooze(10000);
-			previous = data->head[fHead].vblankCount;
-			lastChange = system_time();
+			lastWaiter = now;
+		else if (now - lastWaiter > 3 * period && now - lastBlank < 1000000) {
+			const int64 frames = (now - lastBlank + kMargin) / period + 1;
+			const bigtime_t due = lastBlank + frames * period;
+			snooze_until(due - kMargin, B_SYSTEM_TIMEBASE);
+			const uint64 vblankCount = one.vblankCount;
+			if (vblankCount != previous) {
+				lastChange = system_time();
+				// Woken up too late, this blank is what those who began to
+				// wait meanwhile are waiting for: leave it to be found below.
+				if (lastChange < due)
+					previous = vblankCount;
+			}
+			polling = false;
 			continue;
 		}
 
-		volatile NvKmsVblankSemControlDataOneHead &one = data->head[fHead];
 		const uint64 vblankCount = one.vblankCount;
 
 		if (vblankCount != previous) {
 			previous = vblankCount;
-			lastChange = system_time();
+			lastChange = now;
 
 			// Every program waiting on this blank is let go on this blank,
 			// rather than one of them per blank. B_RELEASE_ALL also leaves the
@@ -2532,22 +2565,28 @@ void NvAccelerant::RetraceThread()
 				B_DO_NOT_RESCHEDULE | B_RELEASE_ALL);
 
 			// The next blank is a frame away; there is no sense looking for it
-			// until most of that frame has gone by. (The refresh rate is in
-			// thousandths of a hertz, as NVKMS has it.)
-			bigtime_t period = 1000000000LL / MAX(1, (int64)CalcRefreshRate(
-				fCurrentHaikuMode.timing));
-			snooze(period > 2000 ? period - 1500 : 0);
+			// until most of that frame has gone by - if the frame began just
+			// now. Without a look right before this one it may have begun long
+			// ago.
+			if (polling) {
+				lastBlank = now;
+				snooze(period - kMargin);
+			} else
+				snooze(period / 2);
+			polling = false;
 			continue;
 		}
 
 		// Nothing is changing - the display is off, or the head this was
 		// enabled on is no longer driving anything. Stop spinning on it.
-		if (system_time() - lastChange > 500000) {
+		if (now - lastChange > 500000) {
 			snooze(100000);
+			polling = false;
 			continue;
 		}
 
-		snooze(200);
+		snooze(kPollInterval);
+		polling = true;
 	}
 }
 

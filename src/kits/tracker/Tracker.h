@@ -87,6 +87,7 @@ public:
 	virtual void ReadyToRun();
 	virtual void MessageReceived(BMessage* message);
 	virtual void Pulse();
+	void UpdatePulseRate();
 	virtual void RefsReceived(BMessage* message);
 	virtual void ArgvReceived(int32 argc, char** argv);
 

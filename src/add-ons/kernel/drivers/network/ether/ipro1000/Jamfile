@@ -36,3 +36,5 @@ KernelAddon ipro1000 :
 	igb_txrx.c
 	: freebsd_iflib.a libfreebsd_network.a
 	;
+
+SetDriverPciIds ipro1000 ;

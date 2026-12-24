@@ -286,9 +286,7 @@ TTracker::TTracker()
 	SetMallocLeakChecking(true);
 #endif
 
-	// This is how often it should update the free space bar on the
-	// volume icons
-	SetPulseRate(1000000);
+	UpdatePulseRate();
 
 	gLaunchLooper = new LaunchLooper();
 	gLaunchLooper->Run();
@@ -629,6 +627,8 @@ TTracker::MessageReceived(BMessage* message)
 			break;
 
 		case kShowVolumeSpaceBar:
+			UpdatePulseRate();
+			// supposed to fall through
 		case kSpaceBarColorChanged:
 			gPeriodicUpdatePoses.DoPeriodicUpdate(true);
 			break;
@@ -680,6 +680,16 @@ TTracker::MessageReceived(BMessage* message)
 			_inherited::MessageReceived(message);
 			break;
 	}
+}
+
+
+/*!	Pulse() updates the free space bars on the volume icons: it is called as
+	often as those should follow a change, and not at all without them.
+*/
+void
+TTracker::UpdatePulseRate()
+{
+	SetPulseRate(TrackerSettings().ShowVolumeSpaceBar() ? 3000000 : 0);
 }
 
 

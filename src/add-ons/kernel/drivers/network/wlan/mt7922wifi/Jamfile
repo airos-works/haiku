@@ -25,3 +25,5 @@ KernelAddon mt7922wifi :
 	freebsd_wlan.a
 	libfreebsd_network.a
 	;
+
+SetDriverPciIds mt7922wifi ;

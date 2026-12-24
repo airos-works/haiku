@@ -14,6 +14,8 @@ KernelAddon radeon_hd :
 	: libgraphicscommon.a
 ;
 
+SetDriverPciIds radeon_hd ;
+
 SEARCH on [ FGristFiles
 		kernel_cpp.cpp 
 	] = [ FDirName $(HAIKU_TOP) src system kernel util ] ;

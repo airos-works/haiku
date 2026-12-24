@@ -20,6 +20,8 @@ KernelAddon sis900 :
 	: freebsd_mii.a libfreebsd_network.a
 	;
 
+SetDriverPciIds sis900 ;
+
 ObjectHdrs [ FGristFiles icsphy$(SUFOBJ) nsphyter$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
 Includes [ FGristFiles icsphy.c nsphyter.c ] : <src!libs!compat!freebsd_network>miidevs.h ;

@@ -59,6 +59,15 @@ const char* kActiveColorPref = "deskbar_active_color";
 static const char* const kDebuggerSignature
 	= "application/x-vnd.Haiku-Debugger";
 
+// How often the bars are updated, while they move and while they do not
+const bigtime_t kUpdateInterval = 250000;
+const bigtime_t kQuietUpdateInterval = 1000000;
+const int32 kQuietUpdates = 8;
+	// this many updates without a move before the longer interval
+
+// The top pixel of a bar is mixed in this many steps
+const int32 kPixelSteps = 4;
+
 const rgb_color kKernelBlue = {20, 20, 231,	255};
 const rgb_color kIdleGreen = {110, 190,110,	255};
 
@@ -172,7 +181,7 @@ ProcessController::ProcessController(BRect frame, bool temp)
 	fTerminalIcon(kTerminalSig),
 	kCPUCount(sysconf(_SC_NPROCESSORS_CONF)),
 	fTemp(temp),
-	fLastBarHeight(new float[kCPUCount]),
+	fLastBarLevel(new int32[kCPUCount]),
 	fCPUTimes(new double[kCPUCount]),
 	fPrevActive(new bigtime_t[kCPUCount])
 {
@@ -196,7 +205,7 @@ ProcessController::ProcessController(BMessage *data)
 	fTerminalIcon(kTerminalSig),
 	kCPUCount(sysconf(_SC_NPROCESSORS_CONF)),
 	fTemp(false),
-	fLastBarHeight(new float[kCPUCount]),
+	fLastBarLevel(new int32[kCPUCount]),
 	fCPUTimes(new double[kCPUCount]),
 	fPrevActive(new bigtime_t[kCPUCount])
 {
@@ -215,7 +224,7 @@ ProcessController::ProcessController(BSize size)
 	fTerminalIcon(kTerminalSig),
 	kCPUCount(sysconf(_SC_NPROCESSORS_CONF)),
 	fTemp(false),
-	fLastBarHeight(new float[kCPUCount]),
+	fLastBarLevel(new int32[kCPUCount]),
 	fCPUTimes(new double[kCPUCount]),
 	fPrevActive(new bigtime_t[kCPUCount])
 {
@@ -239,20 +248,21 @@ ProcessController::~ProcessController()
 
 	delete[] fPrevActive;
 	delete[] fCPUTimes;
-	delete[] fLastBarHeight;
+	delete[] fLastBarLevel;
 }
 
 
 void
 ProcessController::Init()
 {
-	memset(fLastBarHeight, 0, sizeof(float) * kCPUCount);
+	memset(fLastBarLevel, 0, sizeof(int32) * kCPUCount);
 	memset(fCPUTimes, 0, sizeof(double) * kCPUCount);
 	memset(fPrevActive, 0, sizeof(bigtime_t) * kCPUCount);
 
 	gPCView = this;
 	fMessageRunner = NULL;
-	fLastMemoryHeight = 0;
+	fLastMemoryLevel = 0;
+	fQuietUpdates = 0;
 	fPrevTime = 0;
 
 	_LoadSettings();
@@ -329,7 +339,8 @@ ProcessController::MessageReceived(BMessage *message)
 	switch (message->what) {
 		case 'Puls':
 			Update ();
-			DoDraw (false);
+			_AdaptUpdateInterval(DoDraw(false) > 1);
+				// one step is noise
 			break;
 
 		case 'QtTm':
@@ -608,7 +619,10 @@ ProcessController::AttachedToWindow()
 
 	BMessenger messenger(this);
 	BMessage message('Puls');
-	fMessageRunner = new BMessageRunner(messenger, &message, 250000, -1);
+	delete fMessageRunner;
+	fMessageRunner = new BMessageRunner(messenger, &message, kUpdateInterval,
+		-1);
+	fQuietUpdates = 0;
 }
 
 
@@ -642,9 +656,35 @@ ProcessController::Draw(BRect)
 }
 
 
+/*!	Nobody can see how often bars that stand still are updated, but every
+	update wakes up the processor, the Deskbar, and the registrar: do it less
+	often until they move again.
+*/
 void
+ProcessController::_AdaptUpdateInterval(bool moving)
+{
+	if (fMessageRunner == NULL)
+		return;
+
+	if (moving) {
+		if (fQuietUpdates >= kQuietUpdates)
+			fMessageRunner->SetInterval(kUpdateInterval);
+		fQuietUpdates = 0;
+	} else if (fQuietUpdates < kQuietUpdates) {
+		if (++fQuietUpdates == kQuietUpdates)
+			fMessageRunner->SetInterval(kQuietUpdateInterval);
+	}
+}
+
+
+/*!	Draws the bars that changed since the last time, or everything if \a force
+	is \c true.
+	\return The most steps one of the bars moved.
+*/
+int32
 ProcessController::DoDraw(bool force)
 {
+	int32 moved = 0;
 	BRect bounds(Bounds());
 
 	float h = floorf(bounds.Height ()) - 2;
@@ -687,12 +727,18 @@ ProcessController::DoDraw(bool force)
 		StrokeRect(BRect(leftMem - 1, top - 1, leftMem + memWidth, bottom + 1));
 
 	for (unsigned int x = 0; x < gCPUcount; x++) {
+		int32 level = (int32)(fCPUTimes[x] * (h + 1) * kPixelSteps);
+		if (!force && level == fLastBarLevel[x]) {
+			left += barWidth + barGap;
+			continue;
+		}
+		moved = max_c(moved, abs(level - fLastBarLevel[x]));
+
 		right = left + barWidth - 1;
-		float rem = fCPUTimes[x] * (h + 1);
-		float barHeight = floorf (rem);
-		rem -= barHeight;
+		float barHeight = level / kPixelSteps;
+		float rem = float(level % kPixelSteps) / kPixelSteps;
 		float limit = bottom - barHeight;	// horizontal line
-		float previousLimit = bottom - fLastBarHeight[x];
+		float previousLimit = bottom - fLastBarLevel[x] / kPixelSteps;
 		float idleTop = top;
 
 		if (!force && previousLimit > top)
@@ -716,13 +762,16 @@ ProcessController::DoDraw(bool force)
 			FillRect(BRect(left, limit + 1, right, active_bottom));
 		}
 		left += barWidth + barGap;
-		fLastBarHeight[x] = barHeight;
+		fLastBarLevel[x] = level;
 	}
 
+	int32 memoryLevel = (int32)(fMemoryUsage * (h + 1) * kPixelSteps);
+	if (!force && memoryLevel == fLastMemoryLevel)
+		return moved;
+
 	float rightMem = bounds.Width() - 1;
-	float rem = fMemoryUsage * (h + 1);
-	float barHeight = floorf(rem);
-	rem -= barHeight;
+	float barHeight = memoryLevel / kPixelSteps;
+	float rem = float(memoryLevel % kPixelSteps) / kPixelSteps;
 
 	rgb_color used_memory_color;
 	float sq = fMemoryUsage * fMemoryUsage;
@@ -731,7 +780,7 @@ ProcessController::DoDraw(bool force)
 	mix_colors(used_memory_color, memory_color, swap_color, sq);
 
 	float limit = bottom - barHeight;	// horizontal line
-	float previousLimit = bottom - fLastMemoryHeight;
+	float previousLimit = bottom - fLastMemoryLevel / kPixelSteps;
 	float free_top = top;
 	if (!force && previousLimit > top)
 		free_top = previousLimit - 1;
@@ -753,7 +802,10 @@ ProcessController::DoDraw(bool force)
 		SetHighColor(used_memory_color);
 		FillRect(BRect(leftMem, limit + 1, rightMem, usedBottom));
 	}
-	fLastMemoryHeight = barHeight;
+	moved = max_c(moved, abs(memoryLevel - fLastMemoryLevel));
+	fLastMemoryLevel = memoryLevel;
+
+	return moved;
 }
 
 

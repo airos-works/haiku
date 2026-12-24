@@ -20,6 +20,8 @@ KernelAddon 3com :
 	: libfreebsd_network.a freebsd_mii.a
 	;
 
+SetDriverPciIds 3com ;
+
 ObjectHdrs [ FGristFiles bmtphy$(SUFOBJ) xlphy$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
 Includes [ FGristFiles bmtphy.c xlphy.c ]

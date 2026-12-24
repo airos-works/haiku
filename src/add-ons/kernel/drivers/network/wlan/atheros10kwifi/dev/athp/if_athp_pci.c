@@ -119,28 +119,31 @@ MODULE_DEPEND(athp, firmware, 1, 1, 1);
 MODULE_DEPEND(athp, alq, 1, 1, 1);
 MODULE_VERSION(athp, 1);
 
+static const struct athp_pci_ident {
+	uint16_t	vendor;
+	uint16_t	device;
+	const char	*name;
+} athp_pci_ids[] = {
+	{ 0x168c, 0x003c, "QCA988x" },
+	{ 0x168c, 0x003e, "QCA6174" },
+	{ 0x168c, 0x0040, "QCA9980/QCA9990" },
+	{ 0, 0, NULL }
+};
+MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, athp, athp_pci_ids,
+    nitems(athp_pci_ids) - 1);
+
 static int
 athp_pci_probe(device_t dev)
 {
-	int vendor_id, device_id;
+	const struct athp_pci_ident *ident;
 
-	vendor_id = pci_get_vendor(dev);
-	device_id = pci_get_device(dev);
-	if (vendor_id == 0x168c && device_id == 0x003c) {
-		device_set_desc(dev, "QCA988x");
-		return (BUS_PROBE_DEFAULT);
+	for (ident = athp_pci_ids; ident->name != NULL; ident++) {
+		if (pci_get_vendor(dev) == ident->vendor &&
+		    pci_get_device(dev) == ident->device) {
+			device_set_desc(dev, ident->name);
+			return (BUS_PROBE_DEFAULT);
+		}
 	}
-
-	if (vendor_id == 0x168c && device_id == 0x003e) {
-		device_set_desc(dev, "QCA6174");
-		return (BUS_PROBE_DEFAULT);
-	}
-
-	if (vendor_id == 0x168c && device_id == 0x0040) {
-		device_set_desc(dev, "QCA9980/QCA9990");
-		return (BUS_PROBE_DEFAULT);
-	}
-
 
 	return (ENXIO);
 }

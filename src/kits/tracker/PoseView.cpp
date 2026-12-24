@@ -79,6 +79,7 @@ All rights reserved.
 #include <BitmapPrivate.h>
 #include <InterfacePrivate.h>
 #include <PathMonitor.h>
+#include <ViewPrivate.h>
 
 #include "Attributes.h"
 #include "AutoLock.h"
@@ -1026,6 +1027,33 @@ BPoseView::Pulse()
 	// Do we have a TextWidget waiting for its double-click check to expire?
 	if (fTextWidgetToCheck != NULL)
 		fTextWidgetToCheck->CheckExpiration();
+
+	// The Desktop window is always there, but has neither scroll bars nor an
+	// item count: this view does without pulses until there is something to
+	// wait for, see EnsurePulse().
+	if (IsDesktopView() && fAutoScrollState == kAutoScrollOff
+		&& fTextWidgetToCheck == NULL && !window->HasDelayedTasks()) {
+		BView::Private(this).SetPulseIdle(true);
+	}
+}
+
+
+/*!	Has the view pulse, at the window's present rate, if it had stopped to. */
+void
+BPoseView::EnsurePulse()
+{
+	BView::Private(this).SetPulseIdle(false);
+}
+
+
+/*!	Like BWindow::SetPulseRate(), but leaves it to the views of the window
+	whether there are any pulses.
+*/
+void
+BPoseView::_ChangePulseRate(bigtime_t rate)
+{
+	BView::Private(this).ChangePulseRate(rate);
+	EnsurePulse();
 }
 
 
@@ -8347,7 +8375,7 @@ BPoseView::_BeginSelectionRect(const BPoint& point, bool shouldExtend)
 
 	if (fAutoScrollState == kAutoScrollOff) {
 		fAutoScrollState = kAutoScrollOn;
-		Window()->SetPulseRate(20000);
+		_ChangePulseRate(20000);
 	}
 }
 
@@ -8496,7 +8524,7 @@ BPoseView::MouseMoved(BPoint where, uint32 transit, const BMessage* dragMessage)
 			if (fAutoScrollState == kAutoScrollOff) {
 				// turn on auto scrolling if it's not yet on
 				fAutoScrollState = kWaitForTransition;
-				window->SetPulseRate(100000);
+				_ChangePulseRate(100000);
 			}
 			break;
 
@@ -8829,6 +8857,9 @@ BPoseView::SetTextWidgetToCheck(BTextWidget* widget, BTextWidget* old)
 {
 	if (old == NULL || fTextWidgetToCheck == old)
 		fTextWidgetToCheck = widget;
+
+	if (fTextWidgetToCheck != NULL)
+		EnsurePulse();
 }
 
 
@@ -9019,7 +9050,7 @@ BPoseView::DragSelectedPoses(const BPose* pose, BPoint where, uint32 buttons)
 
 	// turn on auto scrolling
 	fAutoScrollState = kWaitForTransition;
-	Window()->SetPulseRate(100000);
+	_ChangePulseRate(100000);
 }
 
 
@@ -11813,7 +11844,7 @@ BPoseView::HandleAutoScroll()
 
 	if (buttons == 0) {
 		fAutoScrollState = kAutoScrollOff;
-		Window()->SetPulseRate(500000);
+		_ChangePulseRate(500000);
 		return;
 	}
 

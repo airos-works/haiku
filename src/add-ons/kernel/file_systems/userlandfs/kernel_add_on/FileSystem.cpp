@@ -26,12 +26,6 @@
 #include "SingleReplyRequestHandler.h"
 
 
-// The time after which the notification thread times out at the port and
-// restarts the loop. Of interest only when the FS is deleted. It is the
-// maximal time the destructor has to wait for the thread.
-static const bigtime_t kNotificationRequestTimeout = 50000;	// 50 ms
-
-
 // #pragma mark - SelectSyncMap
 
 
@@ -183,10 +177,18 @@ FileSystem::~FileSystem()
 {
 	fTerminating = true;
 
-	// wait for the notification thread to terminate
+	// Wait for the notification thread to terminate. It sleeps until it gets a
+	// request, so send it one that says nothing. The port has room for a
+	// single message only: try again, should there have been another one.
 	if (fNotificationThread >= 0) {
-		int32 result;
-		wait_for_thread(fNotificationThread, &result);
+		const Request wakeRequest(NO_REQUEST);
+		const port_id port = fNotificationPort->GetPortInfo()->client_port;
+		status_t result;
+		do {
+			write_port_etc(port, 0, &wakeRequest, sizeof(wakeRequest),
+				B_RELATIVE_TIMEOUT, 0);
+		} while (wait_for_thread_etc(fNotificationThread, B_RELATIVE_TIMEOUT,
+				50000, &result) == B_TIMED_OUT);
 	}
 
 	// delete our data structures
@@ -771,15 +773,20 @@ FileSystem::_NotificationThread()
 		if (fNotificationPort->InitCheck() != B_OK)
 			return fNotificationPort->InitCheck();
 		KernelRequestHandler handler(this, NO_REQUEST);
-		fNotificationPort->HandleRequests(&handler, NULL,
-			kNotificationRequestTimeout);
+		fNotificationPort->HandleRequests(&handler, NULL);
 	}
 	// We eat all remaining notification requests, so that they aren't
 	// presented to the file system, when it is mounted next time.
 	// TODO: We should probably use a special handler that sends an ack reply,
 	// but ignores the requests otherwise.
-	KernelRequestHandler handler(this, NO_REQUEST);
-	fNotificationPort->HandleRequests(&handler, NULL, 0);
+	status_t error;
+	do {
+		KernelRequestHandler handler(this, NO_REQUEST);
+		error = fNotificationPort->HandleRequests(&handler, NULL, 0);
+	} while ((error == B_OK || error == B_BAD_DATA)
+		&& fNotificationPort->InitCheck() == B_OK);
+		// B_BAD_DATA is what the destructor's request leads to; there may be
+		// others behind it
 	return 0;
 }
 

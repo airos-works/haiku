@@ -20,3 +20,5 @@ KernelAddon iprowifi3945 :
 	openbsd_wlan.a
 	libfreebsd_network.a
 	;
+
+SetDriverPciIds iprowifi3945 ;

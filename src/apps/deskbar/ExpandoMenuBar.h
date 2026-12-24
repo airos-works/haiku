@@ -101,6 +101,7 @@ public:
 
 			void			StartMonitoringWindows();
 			void			StopMonitoringWindows();
+	static	void			AppServerRestarted();
 
 private:
 	static	int				CompareByName(const void* first,
@@ -135,6 +136,7 @@ private:
 
 	static	bool			sDoMonitor;
 	static	thread_id		sMonThread;
+	static	port_id			sMonPort;
 	static	BLocker			sMonLocker;
 };
 

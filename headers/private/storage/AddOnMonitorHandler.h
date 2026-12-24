@@ -73,6 +73,7 @@ protected:
 									int32 statFields);
 
 private:
+			void				_SchedulePulse();
 			void				_HandlePendingEntries();
 			void				_EntryCreated(add_on_entry_info& info);
 
@@ -119,6 +120,7 @@ private:
 private:
 			DirectoryList		fDirectories;
 			EntryList			fPendingEntries;
+			bool				fPulseScheduled;
 };
 
 

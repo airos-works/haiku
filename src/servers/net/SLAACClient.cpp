@@ -65,7 +65,8 @@ SLAACClient::SLAACClient(BMessenger target, const char* device)
 	fWakeWrite(-1),
 	fStop(0),
 	fHaveMAC(false),
-	fHaveDefaultRoute(false)
+	fHaveDefaultRoute(false),
+	fLoggedAdvertCount(0)
 {
 	memset(fMAC, 0, sizeof(fMAC));
 	memset(&fDefaultGateway, 0, sizeof(fDefaultGateway));
@@ -507,6 +508,34 @@ SLAACClient::_ExpireRouters()
 }
 
 
+/*!	Returns whether a router says something else than the last time. Routers
+	repeat their advertisements every few seconds to minutes, for ever; the
+	log only needs to have them once.
+*/
+bool
+SLAACClient::_IsNewAdvert(const in6_addr& from, uint16 lifetime, uint8 flags)
+{
+	const uint32 kMaxAdverts = B_COUNT_OF(fLoggedAdverts);
+	LoggedAdvert* advert = NULL;
+	for (uint32 i = 0; i < min_c(fLoggedAdvertCount, kMaxAdverts); i++) {
+		if (memcmp(&fLoggedAdverts[i].from, &from, sizeof(from)) == 0) {
+			advert = &fLoggedAdverts[i];
+			break;
+		}
+	}
+
+	if (advert == NULL)
+		advert = &fLoggedAdverts[fLoggedAdvertCount++ % kMaxAdverts];
+	else if (advert->lifetime == lifetime && advert->flags == flags)
+		return false;
+
+	advert->from = from;
+	advert->lifetime = lifetime;
+	advert->flags = flags;
+	return true;
+}
+
+
 void
 SLAACClient::_UpdateDnsServer(const in6_addr& address, uint32 lifetime,
 	bigtime_t now)
@@ -629,6 +658,25 @@ SLAACClient::_ExpirePrefixes()
 	}
 	if (dnsExpired)
 		_ApplyResolver();
+}
+
+
+/*!	When _ExpireRouters() or _ExpirePrefixes() have something to do next. */
+bigtime_t
+SLAACClient::_NextExpiration() const
+{
+	bigtime_t next = B_INFINITE_TIMEOUT;
+	for (int32 i = 0; i < 4; i++) {
+		if (fRouters[i].inUse)
+			next = min_c(next, fRouters[i].validUntil);
+	}
+	for (int32 i = 0; i < 8; i++) {
+		if (fPrefixes[i].inUse && fPrefixes[i].validUntil != 0)
+			next = min_c(next, fPrefixes[i].validUntil);
+		if (fDnsServers[i].inUse && fDnsServers[i].validUntil != 0)
+			next = min_c(next, fDnsServers[i].validUntil);
+	}
+	return next;
 }
 
 
@@ -845,10 +893,14 @@ SLAACClient::_ApplyAdvert(const uint8* buffer, ssize_t bytes,
 		return B_BAD_VALUE;
 
 	uint16 lifetime = ntohs(ra->nd_ra_router_lifetime);
-	syslog(LOG_INFO, "slaac %s: RA from %s lifetime=%u M=%d O=%d\n",
-		Device(), _ToString(from.sin6_addr).String(), lifetime,
-		(ra->nd_ra_flags_reserved & ND_RA_FLAG_MANAGED) != 0,
-		(ra->nd_ra_flags_reserved & ND_RA_FLAG_OTHER) != 0);
+	const bool log = _IsNewAdvert(from.sin6_addr, lifetime,
+		ra->nd_ra_flags_reserved);
+	if (log) {
+		syslog(LOG_INFO, "slaac %s: RA from %s lifetime=%u M=%d O=%d\n",
+			Device(), _ToString(from.sin6_addr).String(), lifetime,
+			(ra->nd_ra_flags_reserved & ND_RA_FLAG_MANAGED) != 0,
+			(ra->nd_ra_flags_reserved & ND_RA_FLAG_OTHER) != 0);
+	}
 	const uint8* option = data + sizeof(struct nd_router_advert);
 	const uint8* end = data + length;
 
@@ -874,10 +926,14 @@ SLAACClient::_ApplyAdvert(const uint8* buffer, ssize_t bytes,
 			char prefixText[INET6_ADDRSTRLEN];
 			inet_ntop(AF_INET6, &info->nd_opt_pi_prefix, prefixText,
 				sizeof(prefixText));
-			syslog(LOG_INFO, "slaac %s: PIO %s/%u A=%d L=%d\n", Device(),
-				prefixText, info->nd_opt_pi_prefix_len,
-				(info->nd_opt_pi_flags_reserved & ND_OPT_PI_FLAG_AUTO) != 0,
-				(info->nd_opt_pi_flags_reserved & ND_OPT_PI_FLAG_ONLINK) != 0);
+			if (log) {
+				syslog(LOG_INFO, "slaac %s: PIO %s/%u A=%d L=%d\n", Device(),
+					prefixText, info->nd_opt_pi_prefix_len,
+					(info->nd_opt_pi_flags_reserved & ND_OPT_PI_FLAG_AUTO)
+						!= 0,
+					(info->nd_opt_pi_flags_reserved & ND_OPT_PI_FLAG_ONLINK)
+						!= 0);
+			}
 			uint32 valid = ntohl(info->nd_opt_pi_valid_time);
 			uint32 preferred = ntohl(info->nd_opt_pi_preferred_time);
 			// RFC 4862 section 5.5.3 c): preferred above valid is ignored.
@@ -921,7 +977,7 @@ SLAACClient::_ApplyAdvert(const uint8* buffer, ssize_t bytes,
 
 	_ApplyResolver();
 
-	if (!havePrefix) {
+	if (log && !havePrefix) {
 		syslog(LOG_INFO, "slaac %s: RA from %s M=%d O=%d without SLAAC /64 "
 			"prefix (DHCPv6 %s)\n", Device(),
 			_ToString(from.sin6_addr).String(), managed, other,
@@ -1023,9 +1079,17 @@ SLAACClient::_Run()
 			if (fWakeRead > maxFd)
 				maxFd = fWakeRead;
 		}
+		// Sleep until the next solicitation is due or something expires;
+		// Stop() writes to the wake pipe.
+		bigtime_t wakeAt = _NextExpiration();
+		if (!configured || solicits < kMaxSolicits)
+			wakeAt = min_c(wakeAt, nextSolicit);
+		bigtime_t waitUs = wakeAt - system_time();
+		waitUs = max_c(waitUs, 1000);
+		waitUs = min_c(waitUs, fWakeRead >= 0 ? 60000000LL : 1000000LL);
 		timeval wait;
-		wait.tv_sec = 1;
-		wait.tv_usec = 0;
+		wait.tv_sec = waitUs / 1000000;
+		wait.tv_usec = waitUs % 1000000;
 		int ready = select(maxFd + 1, &readSet, NULL, NULL, &wait);
 		if (ready < 0) {
 			if (errno == EINTR)

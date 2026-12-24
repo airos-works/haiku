@@ -19,6 +19,8 @@ KernelAddon marvell_yukon :
 	: libfreebsd_network.a freebsd_mii.a
 	;
 
+SetDriverPciIds marvell_yukon ;
+
 ObjectHdrs [ FGristFiles e1000phy$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
 Includes [ FGristFiles e1000phy.c ] : <src!libs!compat!freebsd_network>miidevs.h ;

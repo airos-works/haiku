@@ -928,6 +928,7 @@ SpaceBarSettingsView::SetDefaults()
 	if (!settings.ShowVolumeSpaceBar()) {
 		settings.SetShowVolumeSpaceBar(true);
 		send_bool_notices(kShowVolumeSpaceBar, "ShowVolumeSpaceBar", kDefaultShowVolumeSpaceBar);
+		tracker->PostMessage(kShowVolumeSpaceBar);
 	}
 
 	if (settings.UsedSpaceColor() != kDefaultUsedSpaceColor
@@ -968,6 +969,7 @@ SpaceBarSettingsView::Revert()
 		settings.SetShowVolumeSpaceBar(fSpaceBarShow);
 		send_bool_notices(kShowVolumeSpaceBar, "ShowVolumeSpaceBar",
 			fSpaceBarShow);
+		tracker->PostMessage(kShowVolumeSpaceBar);
 	}
 
 	if (settings.UsedSpaceColor() != fUsedSpaceColor

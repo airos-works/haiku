@@ -16,3 +16,5 @@ KernelAddon sis19x :
 	if_sge.c
 	: libfreebsd_network.a freebsd_mii.a
 	;
+
+SetDriverPciIds sis19x ;

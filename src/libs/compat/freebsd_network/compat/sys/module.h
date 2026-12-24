@@ -2,6 +2,7 @@
 #define _FBSD_COMPAT_SYS_MODULE_H_
 
 
+#include <driver_pci_ids.h>
 #include <sys/linker_set.h>
 
 
@@ -19,6 +20,8 @@ typedef enum modeventtype {
 
 #define MODULE_VERSION(name, version)
 #define MODULE_DEPEND(module, mdepend, vmin, vpref, vmax)
-#define	MODULE_PNP_INFO(d, b, unique, t, n)
+/* Only used for PCI. The driver's Jamfile has to use SetDriverPciIds, too. */
+#define	MODULE_PNP_INFO(d, b, unique, t, n) \
+	DRIVER_PCI_IDS(b##_##unique, d, t, n)
 
 #endif

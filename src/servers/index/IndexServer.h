@@ -93,7 +93,6 @@ private:
 			VolumeObserverHandler	fVolumeObserverHandler;
 
 			AnalyserMonitorHandler	fAddOnMonitorHandler;
-			BMessageRunner*			fPulseRunner;
 };
 
 

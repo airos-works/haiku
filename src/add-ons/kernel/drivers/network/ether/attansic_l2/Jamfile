@@ -16,3 +16,5 @@ KernelAddon attansic_l2 :
 	if_ae.c
 	: libfreebsd_network.a freebsd_mii.a
 	;
+
+SetDriverPciIds attansic_l2 ;
