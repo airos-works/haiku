@@ -633,6 +633,18 @@ IOSchedulerSimple::_CheckAndBlockWrites(IOOperationList& operations, IOOperation
 			currentWriteBlock = nextWriteBlock;
 		}
 
+		// The block is about to be read, so that the rest of it can be written
+		// back. A write to it that starts at the same time might only be done
+		// after that, and would be undone: let it finish first.
+		for (IOOperationList::Iterator it = operations.GetIterator();
+				IOOperation* other = it.Next();) {
+			if (other->IsWrite() && other->TotalOffset() <= end
+				&& begin < other->TotalOffset()
+					+ (off_t)other->TotalLength()) {
+				return false;
+			}
+		}
+
 		// Add the write blocks
 		if (operation->HasPartialBegin()) {
 			WriteBlock* writeBlock = new WriteBlock();
