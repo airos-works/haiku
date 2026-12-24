@@ -1744,9 +1744,12 @@ vm_create_anonymous_area(team_id team, const char *name, addr_t size,
 			return B_BAD_VALUE;
 	}
 
-	// Large pages need large page aligned addresses (#99).
+	// Large pages need large page aligned addresses (#99). mmap()ed memory may
+	// be told to use them (MADV_HUGEPAGE) only once it has its address: align
+	// that if a large page would fit.
 	virtual_address_restrictions largePageRestrictions;
-	if ((protection & B_LARGE_PAGES_AREA) != 0) {
+	if ((protection & B_LARGE_PAGES_AREA) != 0
+		|| (flags & CREATE_AREA_ALIGN_LARGE_PAGES) != 0) {
 		if (wiring != B_NO_LOCK || guardSize != 0)
 			protection &= ~B_LARGE_PAGES_AREA;
 		else if (virtualAddressRestrictions->address_specification
@@ -2451,6 +2454,8 @@ _vm_map_file(team_id team, const char* name, void** _address,
 		virtualRestrictions.address = *_address;
 		virtualRestrictions.address_specification = addressSpec;
 		physical_address_restrictions physicalRestrictions = {};
+		if (addressSpec == B_RANDOMIZED_ANY_ADDRESS)
+			mappingFlags |= CREATE_AREA_ALIGN_LARGE_PAGES;
 		return vm_create_anonymous_area(team, name, size, B_NO_LOCK, protection,
 			mappingFlags, 0, &virtualRestrictions, &physicalRestrictions, kernel,
 			_address);
