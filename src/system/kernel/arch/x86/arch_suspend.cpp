@@ -42,6 +42,7 @@
 #include <arch/x86/arch_smp.h>
 #include <arch/x86/descriptors.h>
 #include <arch/x86/ioapic.h>
+#include <arch/x86/timer.h>
 #include <util/AutoLock.h>
 #include <AutoDeleter.h>
 
@@ -599,10 +600,9 @@ x86_suspend_restore_cpu(x86_suspend_context* context)
 	if (sAdjustTSC) {
 		// The TSC was reset while sleeping. Continue where the boot CPU
 		// stopped, so that system_time() stays monotonic.
-		uint64 tsc = x86_read_msr(IA32_MSR_TSC);
 		if (cpu == 0)
-			sTSCDelta = context->tsc - tsc;
-		x86_write_msr(IA32_MSR_TSC, tsc + sTSCDelta);
+			sTSCDelta = context->tsc - x86_read_msr(IA32_MSR_TSC);
+		x86_adjust_tsc(sTSCDelta);
 	}
 
 	x86_write_msr(IA32_MSR_STAR, context->star);
@@ -718,6 +718,8 @@ park_cpu(void* /*cookie*/, int cpu)
 	// We were restarted. The local APIC timer is stopped, get it going again
 	// so that pending timer events are handled.
 	atomic_set(&sRestarted[cpu], 1);
+	x86_tsc_sync_target(cpu, false);
+		// see start_cpu()
 	arch_timer_set_hardware_timer(1000);
 }
 
@@ -773,8 +775,13 @@ start_cpu(int32 cpu)
 	if (status != B_OK) {
 		INFO("CPU %" B_PRId32 " did not restart, progress %u\n", cpu,
 			*(uint8*)physical_page(kWakeupArgsPage + kProgressOffset));
+		return status;
 	}
-	return status;
+
+	// If its counter had to be corrected at boot, it has to be again.
+	x86_tsc_sync(cpu);
+	x86_tsc_sync_report(cpu);
+	return B_OK;
 }
 
 
