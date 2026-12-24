@@ -178,6 +178,8 @@ private:
 
 	mutex			fLock;
 	EndpointManager* fManager;
+	uid_t			fPortOwner;
+		// who bound the socket, see EndpointManager::_CanSharePort()
 	ConditionVariable
 					fReceiveCondition;
 	ConditionVariable

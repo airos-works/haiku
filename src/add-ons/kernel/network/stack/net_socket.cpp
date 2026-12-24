@@ -787,7 +787,8 @@ spawn_child(net_socket* _parent, net_socket** _socket, bool completed)
 	// inherit parent's properties
 	socket->send = parent->send;
 	socket->receive = parent->receive;
-	socket->options = parent->options & (SO_KEEPALIVE | SO_DONTROUTE | SO_LINGER | SO_OOBINLINE);
+	socket->options = parent->options & (SO_KEEPALIVE | SO_DONTROUTE | SO_LINGER
+		| SO_OOBINLINE | SO_REUSEPORT);
 	socket->linger = parent->linger;
 	socket->owner = parent->owner;
 	memcpy(&socket->address, &parent->address, parent->address.ss_len);

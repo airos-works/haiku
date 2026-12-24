@@ -102,6 +102,10 @@ public:
 			void			Dump() const;
 
 private:
+			bool			_CanSharePort(TCPEndpoint* endpoint,
+								TCPEndpoint* user) const;
+			TCPEndpoint*	_SelectListener(TCPEndpoint* first,
+								const sockaddr* local, const sockaddr* peer);
 			TCPEndpoint*	_LookupConnection(const sockaddr* local,
 								const sockaddr* peer);
 			status_t		_Bind(TCPEndpoint* endpoint,

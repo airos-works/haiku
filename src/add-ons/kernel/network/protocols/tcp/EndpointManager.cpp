@@ -267,6 +267,59 @@ EndpointManager::Init()
 //	#pragma mark - connections
 
 
+/*!	Whether \a endpoint may use the address and port of \a user, too: both
+	have to agree to that with SO_REUSEPORT before they are bound, and belong
+	to the same user, so that nobody can take connections from someone else's
+	server. The server's connections inherit the option, a new process can join
+	at any time.
+*/
+bool
+EndpointManager::_CanSharePort(TCPEndpoint* endpoint, TCPEndpoint* user) const
+{
+	return (endpoint->socket->options & SO_REUSEPORT) != 0
+		&& (user->socket->options & SO_REUSEPORT) != 0
+		&& endpoint->fPortOwner == user->fPortOwner;
+}
+
+
+/*!	Spreads the connections to an address that several sockets listen on
+	(SO_REUSEPORT) over them. \a first is the one the hash table has found, all
+	others with the same key follow in its bucket. You must hold the fLock.
+*/
+TCPEndpoint*
+EndpointManager::_SelectListener(TCPEndpoint* first, const sockaddr* local,
+	const sockaddr* peer)
+{
+	if (first == NULL || (first->socket->options & SO_REUSEPORT) == 0)
+		return first;
+
+	uint32 selected = 0;
+	for (int32 pass = 0; pass < 2; pass++) {
+		uint32 count = 0;
+		for (TCPEndpoint* endpoint = first; endpoint != NULL;
+				endpoint = endpoint->fConnectionHashLink) {
+			if (endpoint->State() != LISTEN
+				|| !endpoint->LocalAddress().EqualTo(*first->LocalAddress(),
+					true)
+				|| !endpoint->PeerAddress().EqualTo(*first->PeerAddress(),
+					true))
+				continue;
+
+			if (pass == 1 && count == selected)
+				return endpoint;
+			count++;
+		}
+		if (count <= 1)
+			break;
+
+		// (the table uses the low bits)
+		selected = (hash_connection(local, peer) >> 16) % count;
+	}
+
+	return first;
+}
+
+
 /*!	Returns the endpoint matching the connection.
 	You must hold the manager's lock when calling this method (either read or
 	write).
@@ -346,6 +399,7 @@ EndpointManager::SetPassive(TCPEndpoint* endpoint)
 		SocketAddressStorage local(AddressModule());
 		local.SetToEmpty();
 
+		endpoint->fPortOwner = geteuid();
 		status_t status = _BindToEphemeral(endpoint, *local);
 		if (status < B_OK)
 			return status;
@@ -354,7 +408,8 @@ EndpointManager::SetPassive(TCPEndpoint* endpoint)
 	SocketAddressStorage passive(AddressModule());
 	passive.SetToEmpty();
 
-	if (_LookupConnection(*endpoint->LocalAddress(), *passive))
+	TCPEndpoint* user = _LookupConnection(*endpoint->LocalAddress(), *passive);
+	if (user != NULL && !_CanSharePort(endpoint, user))
 		return EADDRINUSE;
 
 	endpoint->PeerAddress().SetTo(*passive);
@@ -381,7 +436,8 @@ EndpointManager::FindConnection(sockaddr* local, sockaddr* peer)
 	SocketAddressStorage wildcard(AddressModule());
 	wildcard.SetToEmpty();
 
-	endpoint = _LookupConnection(local, *wildcard);
+	endpoint = _SelectListener(_LookupConnection(local, *wildcard), local,
+		peer);
 	if (endpoint != NULL) {
 		TRACE(("TCP: Received packet corresponds to wildcard endpoint %p\n",
 			endpoint));
@@ -393,7 +449,8 @@ EndpointManager::FindConnection(sockaddr* local, sockaddr* peer)
 	localWildcard.SetToEmpty();
 	localWildcard.SetPort(AddressModule()->get_port(local));
 
-	endpoint = _LookupConnection(*localWildcard, *wildcard);
+	endpoint = _SelectListener(_LookupConnection(*localWildcard, *wildcard),
+		local, peer);
 	if (endpoint != NULL) {
 		TRACE(("TCP: Received packet corresponds to local wildcard endpoint "
 			"%p\n", endpoint));
@@ -419,6 +476,8 @@ EndpointManager::Bind(TCPEndpoint* endpoint, const sockaddr* address)
 		return EAFNOSUPPORT;
 
 	WriteLocker locker(fLock);
+
+	endpoint->fPortOwner = geteuid();
 
 	if (AddressModule()->get_port(address) == 0)
 		return _BindToEphemeral(endpoint, address);
@@ -462,6 +521,9 @@ EndpointManager::_BindToAddress(WriteLocker& locker, TCPEndpoint* endpoint,
 
 			if (user->LocalAddress().IsEmpty(false)
 				|| address.EqualTo(*user->LocalAddress(), false)) {
+				if (_CanSharePort(endpoint, user))
+					continue;
+
 				// Check if this belongs to a local connection
 
 				// Note, while we hold our lock, the endpoint cannot go away,
