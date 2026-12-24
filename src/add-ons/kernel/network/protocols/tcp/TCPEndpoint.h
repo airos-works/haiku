@@ -195,6 +195,10 @@ private:
 	uint32			fNotSentLowWaterMark;
 		// TCP_NOTSENT_LOWAT, 0 when not set
 	uint32			fTotalRetransmits;
+	uint32			fSmallSegments;
+	tcp_sequence	fFirstSmallSegment;
+		// how many incomplete segments were sent since the end of this one,
+		// which is not acknowledged yet
 
 	uint8			fSendWindowShift;
 	uint8			fReceiveWindowShift;

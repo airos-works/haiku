@@ -350,6 +350,13 @@ static const int kTimestampFactor = 1000;
 static const uint32 kInitialSlowStartThreshold = 0x3fffffff;
 	// conversion factor between usec system time and msec tcp time
 
+static const uint32 kMaxSmallSegments = 256;
+	// How many incomplete segments may be sent in a round trip; beyond that,
+	// small writes wait for each other. This is far more than a program sends
+	// that waits for answers, but each takes a buffer of 2.5 KB everywhere, and
+	// a window of data written in single bytes had 100,000s of them on the way.
+	// Others count the congestion window in segments for the same reason.
+
 static const uint32 kMinimumSendSegmentSize = 216;
 	// The smallest maximum segment size (data plus options) we accept from a
 	// peer's SYN or from an ICMP "fragmentation needed" error, as FreeBSD's
@@ -530,6 +537,8 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fOptions(0),
 	fNotSentLowWaterMark(0),
 	fTotalRetransmits(0),
+	fSmallSegments(0),
+	fFirstSmallSegment(0),
 	fSendWindowShift(0),
 	fReceiveWindowShift(0),
 	fSendUnacknowledged(0),
@@ -3784,6 +3793,11 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 
 	if (segmentLength != 0 && fState == ESTABLISHED)
 		--fSendMaxSegments;
+	if (segmentLength != 0 && !isRetransmit
+		&& segmentLength + tcp_options_length(segment) < fSendMaxSegmentSize) {
+		if (fSmallSegments++ == 0)
+			fFirstSmallSegment = fSendMax;
+	}
 
 	if (fSendTime == 0 && !isRetransmit
 			&& (segmentLength != 0 || (segment.flags & TCP_FLAG_SYNCHRONIZE) != 0)) {
@@ -3811,13 +3825,16 @@ TCPEndpoint::_ShouldSendSegment(tcp_segment_header& segment, uint32 length,
 		// Avoid the silly window syndrome - we only send a segment in case:
 		// - we have a full segment to send, or
 		// - we're at the end of our buffer queue, unless the application has
-		//   told us that more is to come (TCP_NOPUSH), or
+		//   told us that more is to come (TCP_NOPUSH), or many small ones are
+		//   on their way already (the next acknowledgement sends the rest), or
 		// - the buffer is at least larger than half of the maximum send window,
 		//   or
 		// - we're retransmitting data
 		if (length >= segmentMaxSize
 				// more than one segment: for a device that segments TCP
 			|| ((fOptions & TCP_NOPUSH) == 0
+				&& fSmallSegments < max_c(kMaxSmallSegments,
+					fCongestionWindow / fSendMaxSegmentSize)
 				&& tcp_sequence(fSendNext + length)
 					== fSendQueue.LastSequence())
 			|| (fSendMaxWindow > 0 && length >= fSendMaxWindow / 2))
@@ -4248,6 +4265,7 @@ TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 	fSendMax = fInitialSendSequence;
 	fSendUrgentOffset = fInitialSendSequence;
 	fRecover = fInitialSendSequence;
+	fSmallSegments = 0;
 	_InitRecoveryMarks(fInitialSendSequence);
 
 	// we are counting the SYN here
@@ -4387,6 +4405,8 @@ TCPEndpoint::_Acknowledged(tcp_segment_header& segment)
 
 		if (fSendNext < fSendUnacknowledged)
 			fSendNext = fSendUnacknowledged;
+		if (fSendUnacknowledged >= fFirstSmallSegment)
+			fSmallSegments = 0;
 
 		if (fFlags & FLAG_OPTION_TIMESTAMP) {
 			int32 roundTrip = tcp_diff_timestamp(

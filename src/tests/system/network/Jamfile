@@ -48,6 +48,9 @@ SimpleTest tcp_connection_test : tcp_connection_test.cpp
 SimpleTest tcp_connect_stale_test : tcp_connect_stale_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest tcp_small_writes_test : tcp_small_writes_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest tcp_options_test : tcp_options_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
