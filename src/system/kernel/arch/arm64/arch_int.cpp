@@ -297,9 +297,13 @@ class InterruptScope {
 public:
 	InterruptScope(struct iframe *iframe) {
 		fThread = thread_get_current_thread();
-		if (fThread)
+		if (fThread) {
 			arm64_push_iframe(&fThread->arch_info.iframes, iframe);
-		else
+
+			// interrupts are still disabled
+			if ((iframe->spsr & PSR_M_MASK) == PSR_M_EL0t)
+				thread_at_kernel_entry();
+		} else
 			arm64_push_iframe(&gBootFrameStack, iframe);
 	}
 
@@ -570,7 +574,6 @@ do_sync_handler(iframe * frame)
 				}
 			}
 
-			thread_at_kernel_entry();
 			thread_get_current_thread()->arch_info.old_x0 = frame->x[0];
 
 			enable_interrupts();
