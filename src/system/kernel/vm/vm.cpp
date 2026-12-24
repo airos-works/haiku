@@ -4527,6 +4527,7 @@ fault_read_pages(PageFaultContext& context, VMCache* cache)
 	aligned by address, like the large pages: one that reached across a large
 	page boundary would leave pages in the next large page's range, and
 	fault_map_large_page() could not use that.
+	Not for kernel memory, see fault_around().
 */
 static void
 fault_find_anonymous_window(PageFaultContext& context, VMCache* lastCache)
@@ -4534,6 +4535,7 @@ fault_find_anonymous_window(PageFaultContext& context, VMCache* lastCache)
 	VMCache* topCache = context.topCache;
 	VMArea* area = context.area;
 	if (area == NULL || area->wiring != B_NO_LOCK
+		|| area->address_space == VMAddressSpace::Kernel()
 		|| area->Size() < kMinAnonymousFaultAroundAreaSize
 		|| !topCache->temporary
 		|| topCache->CanOvercommit() || topCache->GuardSize() != 0
@@ -4619,6 +4621,9 @@ fault_allocate_anonymous_pages(PageFaultContext& context)
 	what a fork() leaves behind when the other team has ended.
 	The caches from the top one down to the one of the faulting page are
 	locked.
+	Not for kernel memory: map_page() allocates memory, which must not happen
+	with the kernel's translation map locked. The slab allocator locks a cache
+	first, and then that map.
 */
 static void
 fault_around(PageFaultContext& context, VMArea* area, addr_t faultAddress)
@@ -4626,7 +4631,9 @@ fault_around(PageFaultContext& context, VMArea* area, addr_t faultAddress)
 	VMCache* pageCache = context.page->Cache();
 	const bool isAnonymous = pageCache->type == CACHE_TYPE_RAM;
 	if ((pageCache->type != CACHE_TYPE_VNODE && !isAnonymous)
-		|| area->wiring != B_NO_LOCK || !fault_around_allowed()) {
+		|| area->wiring != B_NO_LOCK
+		|| area->address_space == VMAddressSpace::Kernel()
+		|| !fault_around_allowed()) {
 		return;
 	}
 
