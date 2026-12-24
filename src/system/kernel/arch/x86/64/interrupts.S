@@ -311,9 +311,23 @@ STATIC_FUNCTION(intr_bottom):
 	movq	(gFPUSaveLength), %rcx
 	subq	%rcx, %rsp
 	leaq	(%rsp), %rdi
-	shrq	$3, %rcx
-	movq	$0, %rax
-	rep stosq
+
+	// XSAVE leaves parts of its header alone that have to be 0 for XRSTOR. The
+	// rest of the area needs no clearing: what isn't saved isn't restored
+	// either, and nobody else gets to see it. (FXSAVE has no header, the area
+	// ends there.)
+	cmpq	$512, %rcx
+	jbe		1f
+	xorl	%eax, %eax
+	movq	%rax, 512(%rdi)
+	movq	%rax, 520(%rdi)
+	movq	%rax, 528(%rdi)
+	movq	%rax, 536(%rdi)
+	movq	%rax, 544(%rdi)
+	movq	%rax, 552(%rdi)
+	movq	%rax, 560(%rdi)
+	movq	%rax, 568(%rdi)
+1:
 	movl	(gXsaveMask), %eax
 	movl	(gXsaveMask+4), %edx
 	movq	%rsp, %rdi
