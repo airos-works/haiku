@@ -252,7 +252,8 @@ rebalance(const ThreadData* threadData)
 		int32 otherNewLoad = other->GetLoad() + threadLoad;
 		if (overloaded) {
 			// moving it makes the two closer
-			return coreNewLoad - other->GetLoad() >= kLoadDifference / 2
+			return coreNewLoad - other->GetRequestedLoad()
+					>= kLoadDifference / 2
 				? other : core;
 		}
 		return coreNewLoad - otherNewLoad >= kLoadDifference / 2 ? other : core;

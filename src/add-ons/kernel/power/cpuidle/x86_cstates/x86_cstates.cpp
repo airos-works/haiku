@@ -44,7 +44,13 @@ static int sCStateCount;
 static int sTimeStep = BASE_TIME_STEP;
 static bool sEnableWait = false;
 
-static bigtime_t* sIdleTime;
+// Written on each wake-up from idle: a cache line for each processor, so that
+// they don't take it from each other.
+struct CPUIdleTime {
+	bigtime_t	average;
+} CACHE_LINE_ALIGN;
+
+static CPUIdleTime sIdleTime[SMP_MAX_CPUS];
 
 
 static inline void
@@ -95,7 +101,7 @@ cstates_idle(void)
 	}
 
 	bigtime_t timeStep = sTimeStep;
-	bigtime_t idleTime = sIdleTime[cpu];
+	bigtime_t idleTime = sIdleTime[cpu].average;
 	int state = min_c(idleTime / timeStep, sCStateCount - 1);
 
 	if(state < 0 || state >= sCStateCount) {
@@ -127,7 +133,7 @@ cstates_idle(void)
 
 	// Negative delta shouldn't happen, but apparently it does...
 	if (delta >= 0)
-		sIdleTime[cpu] = (idleTime + delta) / 2;
+		sIdleTime[cpu].average = (idleTime + delta) / 2;
 }
 
 
@@ -219,24 +225,11 @@ init_cstates()
 		return B_ERROR;
 	}
 
-	sIdleTime = new(std::nothrow) bigtime_t[smp_get_num_cpus()];
-	if (sIdleTime == NULL)
-		return B_NO_MEMORY;
-	memset(sIdleTime, 0, sizeof(bigtime_t) * smp_get_num_cpus());
-
 	cstates_set_scheduler_mode(SCHEDULER_MODE_LOW_LATENCY);
 
 	dprintf("using x86 C-States: C0%s, deepest MWAIT %#" B_PRIx32 "\n",
 		cStates, sCStates[sCStateCount - 1].fCode
 			| (sCStates[sCStateCount - 1].fSubStatesCount - 1));
-	return B_OK;
-}
-
-
-static status_t
-uninit_cstates()
-{
-	delete[] sIdleTime;
 	return B_OK;
 }
 
@@ -249,7 +242,6 @@ std_ops(int32 op, ...)
 			return init_cstates();
 
 		case B_MODULE_UNINIT:
-			uninit_cstates();
 			return B_OK;
 	}
 

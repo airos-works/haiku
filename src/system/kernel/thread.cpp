@@ -2270,8 +2270,14 @@ thread_exit(void)
 		// remember how long this thread lasted
 		bigtime_t now = system_time();
 
+		// The thread leaves one list and enters the other. The team's own
+		// locks matter as well: Team::CPUTime() goes through the list of
+		// the team with only its time_lock held, and signals are sent with
+		// only its signal_lock held.
 		InterruptsSpinLocker signalLocker(kernelTeam->signal_lock);
+		SpinLocker oldTeamSignalLocker(team->signal_lock);
 		SpinLocker teamTimeLocker(kernelTeam->time_lock);
+		SpinLocker oldTeamTimeLocker(team->time_lock);
 		SpinLocker threadTimeLocker(thread->time_lock);
 
 		thread->kernel_time += now - thread->last_time;
@@ -2298,7 +2304,9 @@ thread_exit(void)
 		remove_thread_from_team(team, thread);
 		insert_thread_into_team(kernelTeam, thread);
 
+		oldTeamTimeLocker.Unlock();
 		teamTimeLocker.Unlock();
+		oldTeamSignalLocker.Unlock();
 		signalLocker.Unlock();
 
 		teamLocker.Unlock();

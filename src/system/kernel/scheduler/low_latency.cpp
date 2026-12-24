@@ -241,13 +241,14 @@ rebalance(const ThreadData* threadData)
 	ASSERT(other != NULL);
 
 	// Check if the least loaded core is significantly less loaded than
-	// the current one. For the current one that is what its threads ask
-	// for: GetLoad() stops at "all of it", and a core with two threads that
-	// each want a processor to themselves looked no fuller than a core with
-	// one. The second thread then never left (moving it "would not bring
-	// the two loads closer"), while another core sat idle.
+	// the current one. Both by what their threads ask for: GetLoad() stops at
+	// "all of it", and a core with two threads that each want a processor to
+	// themselves looked no fuller than a core with one. The second thread
+	// then never left (moving it "would not bring the two loads closer"),
+	// while another core sat idle. And with all cores full a thread went to
+	// any of them, also to one with more threads than its own.
 	int32 coreLoad = core->GetRequestedLoad();
-	int32 otherLoad = other->GetLoad();
+	int32 otherLoad = other->GetRequestedLoad();
 	if (other == core || otherLoad + kLoadDifference >= coreLoad)
 		return core;
 

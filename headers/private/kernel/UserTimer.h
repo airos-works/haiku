@@ -130,11 +130,14 @@ protected:
 private:
 			void				_Update(Thread* unscheduledThread, bool checkRunning,
 									Thread* lockedThread = NULL);
+			void				_SetActive(bool active);
+			void				_CancelKernelTimer();
 
 private:
 			Team*				fTeam;
 			int32				fRunningThreads;
 			bool				fAbsolute;
+			bool				fActive;	// armed, in the team's list
 
 public:
 			// conceptually package private
@@ -157,7 +160,11 @@ struct TeamUserTimeUserTimer : public UserTimer {
 			void				Check();
 
 private:
+			void				_SetActive(bool active);
+
+private:
 			Team*				fTeam;
+			bool				fActive;	// armed, in the team's list
 
 public:
 			// conceptually package private
@@ -186,8 +193,12 @@ protected:
 	virtual	void				HandleTimer();
 
 private:
+			void				_SetActive(bool active);
+
+private:
 			Thread*				fThread;
 			bool				fAbsolute;
+			bool				fActive;	// armed, in the thread's list
 
 public:
 			// conceptually package private

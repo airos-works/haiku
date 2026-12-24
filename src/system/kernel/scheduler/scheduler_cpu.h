@@ -78,7 +78,7 @@ public:
 						void			ComputeLoad();
 
 						ThreadData*		ChooseNextThread(ThreadData* oldThread,
-											bool putAtBack);
+											bool putAtBack, bool& _overdue);
 
 						void			TrackActivity(ThreadData* oldThreadData,
 											ThreadData* nextThreadData);
@@ -89,6 +89,10 @@ public:
 	static inline		CPUEntry*		GetCPU(int32 cpu);
 
 private:
+						ThreadData*		_OverdueThread(
+											const ThreadRunQueue& queue,
+											ThreadData* chosen,
+											bigtime_t now) const;
 						void			_RequestPerformanceLevel(
 											ThreadData* threadData);
 
@@ -102,6 +106,8 @@ private:
 
 						ThreadRunQueue	fRunQueue;
 						spinlock		fQueueLock;
+						bigtime_t		fLastOverdueCheck;
+						bigtime_t		fLastLowPriorityTurn;
 
 						int32			fLoad;
 
@@ -163,6 +169,9 @@ public:
 
 	inline				int32			GetLoad() const;
 	inline				int32			GetRequestedLoad() const;
+	// the run queue lock must be held
+	inline				const ThreadRunQueue&	RunQueue() const
+											{ return fRunQueue; }
 	inline				uint32			LoadMeasurementEpoch() const
 											{ return fLoadMeasurementEpoch; }
 
@@ -214,6 +223,9 @@ private:
 						friend class DebugDumper;
 } CACHE_LINE_ALIGN;
 
+// The cores by what their threads ask of each of their processors
+// (GetRequestedLoad()), which can be more than all of it: with more busy
+// threads than processors, the cores with the fewest come first.
 class CoreLoadHeap : public MinMaxHeap<CoreEntry, int32> {
 public:
 										CoreLoadHeap() { }

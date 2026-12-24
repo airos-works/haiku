@@ -170,6 +170,8 @@ scheduler_enqueue_in_run_queue(Thread *thread)
 
 	if (threadData->ShouldCancelPenalty())
 		threadData->CancelPenalty();
+	else
+		threadData->CancelAdditionalPenalty();
 
 	enqueue(thread, true);
 }
@@ -238,28 +240,68 @@ scheduler_reschedule_ici()
 }
 
 
-static inline void
-stop_cpu_timers(Thread* fromThread, Thread* toThread)
+/*!	The timers on CPU time (timer_create(), setitimer(ITIMER_PROF)) run only
+	while their thread, or any thread of their team, does. Hardly a program has
+	any, so look whether there are some before taking the locks: the team's
+	time_lock is shared by all processors its threads run on, and the kernel
+	team's by all that go idle. At 16 processors its threads switched a fifth
+	as often as those of separate teams.
+
+	A timer that another processor sets right now can be missed here. It then
+	expires too early, which its HandleTimer() finds out.
+
+	Must be called before the thread is in a run queue again. A processor that
+	chooses it there waits for its scheduler_lock with that of the thread it
+	ran before locked. We would wait here for time_lock, and who has that may
+	be waking up just that other thread: the one that delivers the signals of
+	timers.
+
+	Returns whether continue_cpu_timers() has to be called if the thread
+	continues to run.
+*/
+static inline bool
+stop_cpu_timers(Thread* fromThread)
 {
-	SpinLocker teamLocker(&fromThread->team->time_lock);
+	Team* team = fromThread->team;
+	if (!fromThread->HasActiveCPUTimeUserTimers()
+		&& !team->HasActiveCPUTimeUserTimers()) {
+		return false;
+	}
+
+	SpinLocker teamLocker(&team->time_lock);
 	SpinLocker threadLocker(&fromThread->time_lock);
 
 	if (fromThread->HasActiveCPUTimeUserTimers()
-		|| fromThread->team->HasActiveCPUTimeUserTimers()) {
-		user_timer_stop_cpu_timers(fromThread, toThread);
+		|| team->HasActiveCPUTimeUserTimers()) {
+		user_timer_stop_cpu_timers(fromThread, NULL);
 	}
+	return true;
 }
 
 
 static inline void
-continue_cpu_timers(Thread* thread, cpu_ent* cpu)
+continue_cpu_timers(Thread* thread)
 {
-	SpinLocker teamLocker(&thread->team->time_lock);
+	// Unlike above, a timer missed here would not expire at all. Who sets one
+	// puts it into the list first and looks who is running then
+	// (TeamTimeUserTimer::_SetActive()), and switch_thread() has set the
+	// running thread: one of the two sees the other.
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+	Team* team = thread->team;
+	if (!thread->HasActiveCPUTimeUserTimers()
+		&& !team->HasActiveCPUTimeUserTimers()) {
+		return;
+	}
+
+	SpinLocker teamLocker(&team->time_lock);
 	SpinLocker threadLocker(&thread->time_lock);
 
 	if (thread->HasActiveCPUTimeUserTimers()
-		|| thread->team->HasActiveCPUTimeUserTimers()) {
-		user_timer_continue_cpu_timers(thread, cpu->previous_thread);
+		|| team->HasActiveCPUTimeUserTimers()) {
+		// (NULL: the timers were stopped before it was known whether the next
+		// thread is one of the same team.)
+		user_timer_continue_cpu_timers(thread, NULL);
 	}
 }
 
@@ -272,7 +314,7 @@ thread_resumes(Thread* thread)
 	release_spinlock(&cpu->previous_thread->scheduler_lock);
 
 	// continue CPU time based user timers
-	continue_cpu_timers(thread, cpu);
+	continue_cpu_timers(thread);
 
 	// notify the user debugger code
 	if ((thread->flags & THREAD_FLAGS_DEBUGGER_INSTALLED) != 0)
@@ -309,9 +351,6 @@ switch_thread(Thread* fromThread, Thread* toThread)
 		|| fromThread->debug_info.profile.counter_armed) {
 		user_debug_thread_unscheduled(fromThread);
 	}
-
-	// stop CPU time based user timers
-	stop_cpu_timers(fromThread, toThread);
 
 	// the performance counters' share of each (where there are any)
 	if (gCpuCountersActive)
@@ -354,6 +393,9 @@ reschedule(int32 nextState)
 	bool useOldThreadMask = false;
 
 	oldThreadData->StopCPUTime();
+
+	// stop CPU time based user timers
+	const bool stoppedCPUTimers = stop_cpu_timers(oldThread);
 
 	SchedulerModeLocker modeLocker;
 
@@ -406,6 +448,7 @@ reschedule(int32 nextState)
 
 	// select thread with the biggest priority and enqueue back the old thread
 	ThreadData* nextThreadData;
+	bool nextThreadOverdue = false;
 	if (gCPU[thisCPU].disabled) {
 		if (!oldThreadData->IsIdle()) {
 			if (oldThread->pinned_to_cpu == 0) {
@@ -476,7 +519,7 @@ reschedule(int32 nextState)
 
 		nextThreadData
 			= cpu->ChooseNextThread(enqueueOldThread ? oldThreadData : NULL,
-				putOldThreadAtBack);
+				putOldThreadAtBack, nextThreadOverdue);
 
 		if (oldThreadShouldMigrate) {
 			enqueue(oldThread, true);
@@ -510,6 +553,16 @@ reschedule(int32 nextState)
 		}
 
 		acquire_spinlock(&nextThread->scheduler_lock);
+
+		if (nextThreadOverdue) {
+			// The wait has made up for the time it used. (Not before we have
+			// its lock: scheduler_set_thread_priority() may be at it, and the
+			// thread would keep the effective priority of before.)
+			nextThreadData->CancelPenalty();
+
+			CoreCPUHeapLocker cpuLocker(core);
+			cpu->UpdatePriority(nextThreadData->GetEffectivePriority());
+		}
 	}
 
 	TRACE("reschedule(): cpu %" B_PRId32 ", next thread = %" B_PRId32 "\n", thisCPU,
@@ -544,6 +597,13 @@ reschedule(int32 nextState)
 
 		if (nextThread != oldThread)
 			switch_thread(oldThread, nextThread);
+	}
+
+	// (After switch_thread() that is up to thread_resumes(): this is long after
+	// then, "nextThread" was the one that took over from us.)
+	if (nextThread == oldThread && stoppedCPUTimers) {
+		modeLocker.Unlock();
+		continue_cpu_timers(oldThread);
 	}
 }
 

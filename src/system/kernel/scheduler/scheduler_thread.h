@@ -54,6 +54,7 @@ public:
 
 	inline	void		CancelPenalty();
 	inline	bool		ShouldCancelPenalty() const;
+	inline	void		CancelAdditionalPenalty();
 	// it used up its quanta since it last waited for something long enough
 	inline	bool		IsPenalized() const	{ return fPriorityPenalty > 0; }
 
@@ -93,6 +94,8 @@ public:
 
 	inline	bool		IsEnqueued() const	{ return fEnqueued; }
 	inline	void		SetDequeued()	{ fEnqueued = false; }
+	// since when it is in a run queue
+	inline	bigtime_t	EnqueuedSince() const	{ return fEnqueuedSince; }
 
 	inline	int32		GetLoad() const	{ return fNeededLoad; }
 
@@ -121,6 +124,7 @@ private:
 			bigtime_t	fWentSleepActive;
 
 			bool		fEnqueued;
+			bigtime_t	fEnqueuedSince;
 			bool		fReady;
 
 			Thread*		fThread;
@@ -247,11 +251,13 @@ ThreadData::StopCPUTime()
 	fThread->last_time = 0;
 	threadTimeLocker.Unlock();
 
-	// If the old thread's team has user time timers, check them now.
+	// If the old thread's team has user time timers, check them now. One that
+	// is just being set is found the next time.
 	Team* team = fThread->team;
-	SpinLocker teamTimeLocker(team->time_lock);
-	if (team->HasActiveUserTimeUserTimers())
+	if (team->HasActiveUserTimeUserTimers()) {
+		SpinLocker teamTimeLocker(team->time_lock);
 		user_timer_check_team_user_timers(team);
+	}
 }
 
 
@@ -285,6 +291,28 @@ ThreadData::ShouldCancelPenalty() const
 	if (fCore == NULL)
 		return false;
 	return system_time() - fWentSleep > gCurrentMode->base_quantum / 2;
+}
+
+
+/*!	The additional penalty takes busy threads down to priority 1 and back in
+	turns, so that each gets to run while others are busy as well. It is not
+	for a thread that waited, however short: that made room by itself. It used
+	to keep the priority it happened to have, and one that worked for 300 us
+	and waited for 200 in turns, a thread playing video or answering requests,
+	woke up at priority 1 every few times. It could not preempt a background
+	thread then and was milliseconds late.
+	What it used up counts still (fPriorityPenalty): a thread that keeps a
+	processor busy but for short waits does not get ahead of others like it.
+*/
+inline void
+ThreadData::CancelAdditionalPenalty()
+{
+	SCHEDULER_ENTER_FUNCTION();
+
+	if (fAdditionalPenalty != 0) {
+		fAdditionalPenalty = 0;
+		_ComputeEffectivePriority();
+	}
 }
 
 
@@ -409,6 +437,7 @@ ThreadData::PutBack()
 	SCHEDULER_ENTER_FUNCTION();
 
 	int32 priority = GetEffectivePriority();
+	fEnqueuedSince = system_time();
 
 	if (fThread->pinned_to_cpu > 0) {
 		ASSERT(fThread->cpu != NULL);
@@ -462,6 +491,7 @@ ThreadData::Enqueue(bool& wasRunQueueEmpty)
 	fThread->state = B_THREAD_READY;
 
 	const int32 priority = GetEffectivePriority();
+	fEnqueuedSince = system_time();
 	if (fThread->pinned_to_cpu > 0) {
 		ASSERT(fThread->previous_cpu != NULL);
 		CPUEntry* cpu = CPUEntry::GetCPU(fThread->previous_cpu->cpu_num);

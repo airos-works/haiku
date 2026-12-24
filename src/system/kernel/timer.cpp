@@ -29,7 +29,9 @@ struct per_cpu_timer_data {
 	spinlock		lock;
 	timer*			events;
 	timer*			current_event;
-	int32			current_event_in_progress;
+	int32			hook_count;
+						// incremented before and after each hook: odd while one
+						// is being executed
 	bigtime_t		real_time_offset;
 };
 
@@ -258,7 +260,7 @@ timer_interrupt()
 
 		cpuData.events = event->next;
 		cpuData.current_event = event;
-		atomic_set(&cpuData.current_event_in_progress, 1);
+		atomic_add(&cpuData.hook_count, 1);
 
 		release_spinlock(spinlock);
 
@@ -271,7 +273,7 @@ timer_interrupt()
 		if (event->hook)
 			rc = event->hook(event);
 
-		atomic_set(&cpuData.current_event_in_progress, 0);
+		atomic_add(&cpuData.hook_count, 1);
 
 		acquire_spinlock(spinlock);
 
@@ -382,31 +384,27 @@ cancel_timer(timer* event)
 
 	per_cpu_timer_data& cpuData = sPerCPU[cpu];
 
-	if (event != cpuData.current_event) {
-		// The timer hook is not yet being executed.
-		timer* current = cpuData.events;
-		timer* previous = NULL;
+	// Remove it from the list. It can also be in there while its hook is being
+	// executed: some hooks add their timer again.
+	timer* current = cpuData.events;
+	timer* previous = NULL;
 
-		while (current != NULL) {
-			if (current == event) {
-				// we found it
-				if (previous == NULL)
-					cpuData.events = current->next;
-				else
-					previous->next = current->next;
-				current->next = NULL;
-				// break out of the whole thing
-				break;
-			}
-			previous = current;
-			current = current->next;
+	while (current != NULL) {
+		if (current == event) {
+			// we found it
+			if (previous == NULL)
+				cpuData.events = current->next;
+			else
+				previous->next = current->next;
+			current->next = NULL;
+			// break out of the whole thing
+			break;
 		}
+		previous = current;
+		current = current->next;
+	}
 
-		// If not found, we assume this was a one-shot timer and has already
-		// fired.
-		if (current == NULL)
-			return true;
-
+	if (current != NULL) {
 		// invalidate CPU field
 		event->cpu = 0xffff;
 
@@ -417,8 +415,12 @@ cancel_timer(timer* event)
 			else
 				set_hardware_timer(cpuData.events->schedule_time);
 		}
+	}
 
-		return false;
+	if (event != cpuData.current_event) {
+		// The timer hook is not being executed. If the event was not in the
+		// list, we assume this was a one-shot timer and has already fired.
+		return current == NULL;
 	}
 
 	// The timer hook is currently being executed. We clear the current
@@ -430,10 +432,16 @@ cancel_timer(timer* event)
 	// for the hook to complete. When called from the timer hook we don't
 	// wait either, of course.
 	if (cpu != smp_get_current_cpu()) {
+		// Wait for this hook only: the CPU may go on with the next one at
+		// once, and that one may need a lock the caller holds. (An even count:
+		// ours has returned already, just now.)
+		const int32 hookCount = atomic_get(&cpuData.hook_count);
 		spinLocker.Unlock();
 
-		while (atomic_get(&cpuData.current_event_in_progress) == 1)
-			cpu_wait(&cpuData.current_event_in_progress, 0);
+		if ((hookCount & 1) != 0) {
+			while (atomic_get(&cpuData.hook_count) == hookCount)
+				cpu_pause();
+		}
 	}
 
 	return true;

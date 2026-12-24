@@ -498,7 +498,10 @@ RealTimeUserTimer::HandleTimer()
 
 TeamTimeUserTimer::TeamTimeUserTimer(Team* team)
 	:
-	fTeam(team)
+	fTeam(team),
+	fRunningThreads(0),
+	fAbsolute(false),
+	fActive(false)
 {
 	if (fTeam != NULL)
 		fTeam->AcquireReference();
@@ -511,6 +514,7 @@ TeamTimeUserTimer::TeamTimeUserTimer(Team* team)
 TeamTimeUserTimer::~TeamTimeUserTimer()
 {
 	ASSERT(!fScheduled);
+	ASSERT(!fActive);
 
 	if (fTeam != NULL)
 		fTeam->ReleaseReference();
@@ -541,12 +545,8 @@ TeamTimeUserTimer::Schedule(bigtime_t nextTime, bigtime_t interval,
 		_oldInterval = 0;
 	}
 
-	// Cancel the old timer, if still scheduled.
-	if (fScheduled) {
-		fScheduled = false;
-		cancel_timer(&fTimer);
-		fTeam->UserTimerDeactivated(this);
-	}
+	// Cancel the old timer.
+	Deactivate();
 
 	// schedule the new timer
 	fNextTime = nextTime;
@@ -558,11 +558,14 @@ TeamTimeUserTimer::Schedule(bigtime_t nextTime, bigtime_t interval,
 
 	// if the team is going away, don't reschedule
 	if (fTeam->state >= TEAM_STATE_SHUTDOWN) {
+		fNextTime = B_INFINITE_TIMEOUT;
 		timeLocker.Unlock();
 		fTeam->ReleaseReference();
 		fTeam = NULL;
 		return;
 	}
+
+	_SetActive(true);
 
 	fAbsolute = (flags & B_RELATIVE_TIMEOUT) == 0;
 
@@ -606,12 +609,9 @@ TeamTimeUserTimer::Deactivate()
 	if (fTeam == NULL)
 		return;
 
-	// unschedule & deactivate, if scheduled
-	if (fScheduled) {
-		fScheduled = false;
-		cancel_timer(&fTimer);
-		fTeam->UserTimerDeactivated(this);
-	}
+	_CancelKernelTimer();
+	_SetActive(false);
+	fNextTime = B_INFINITE_TIMEOUT;
 }
 
 
@@ -671,17 +671,59 @@ TeamTimeUserTimer::HandleTimer()
 	}
 	SpinLocker timeLocker(fTeam->time_lock, true);
 
+	// Threads can have stopped running just when the kernel timer was set for
+	// them (see stop_cpu_timers() in the scheduler): not yet, then.
+	if (fTeam->CPUTime(false) < fNextTime) {
+		fScheduled = false;
+		_Update(NULL, true);
+		return;
+	}
+
 	UserTimer::HandleTimer();
 
 	// If the timer is not periodic, it is no longer active. Otherwise
 	// reschedule the kernel timer.
-	fTeam->UserTimerDeactivated(this);
-
 	if (fInterval != 0) {
 		UpdatePeriodicStartTime();
 		_Update(NULL, false);
-	} else
+	} else {
 		fNextTime = B_INFINITE_TIMEOUT;
+		_SetActive(false);
+	}
+}
+
+
+/*!	Puts the timer into the team's list of active ones, or removes it from
+	there. It is active as long as it is armed, that is until it has fired for
+	the last time, whether or not a thread of the team is running.
+
+	The caller must hold \c time_lock.
+*/
+void
+TeamTimeUserTimer::_SetActive(bool active)
+{
+	if (active == fActive)
+		return;
+
+	fActive = active;
+	if (active) {
+		fTeam->UserTimerActivated(this);
+
+		// The scheduler looks at the list without holding time_lock. Either
+		// it sees the timer, or we see the thread it switches to.
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	} else
+		fTeam->UserTimerDeactivated(this);
+}
+
+
+void
+TeamTimeUserTimer::_CancelKernelTimer()
+{
+	if (fScheduled) {
+		fScheduled = false;
+		cancel_timer(&fTimer);
+	}
 }
 
 
@@ -707,11 +749,7 @@ TeamTimeUserTimer::_Update(Thread* unscheduledThread, bool checkRunning, Thread*
 	}
 
 	// unschedule the kernel timer, if scheduled
-	if (fScheduled) {
-		fScheduled = false;
-		cancel_timer(&fTimer);
-		fTeam->UserTimerDeactivated(this);
-	}
+	_CancelKernelTimer();
 
 	// if no more threads are running, we're done
 	if (fRunningThreads == 0)
@@ -741,7 +779,6 @@ TeamTimeUserTimer::_Update(Thread* unscheduledThread, bool checkRunning, Thread*
 		// We use B_TIMER_USE_TIMER_STRUCT_TIMES, so period remains 0, which
 		// our base class expects.
 
-	fTeam->UserTimerActivated(this);
 	fScheduled = true;
 }
 
@@ -751,7 +788,8 @@ TeamTimeUserTimer::_Update(Thread* unscheduledThread, bool checkRunning, Thread*
 
 TeamUserTimeUserTimer::TeamUserTimeUserTimer(Team* team)
 	:
-	fTeam(team)
+	fTeam(team),
+	fActive(false)
 {
 	if (fTeam != NULL)
 		fTeam->AcquireReference();
@@ -794,12 +832,8 @@ TeamUserTimeUserTimer::Schedule(bigtime_t nextTime, bigtime_t interval,
 		_oldInterval = 0;
 	}
 
-	// Cancel the old timer, if still scheduled.
-	if (fScheduled) {
-		fScheduled = false;
-		cancel_timer(&fTimer);
-		fTeam->UserTimerDeactivated(this);
-	}
+	// Cancel the old timer.
+	Deactivate();
 
 	// schedule the new timer
 	fNextTime = nextTime;
@@ -811,11 +845,14 @@ TeamUserTimeUserTimer::Schedule(bigtime_t nextTime, bigtime_t interval,
 
 	// if the team is going away, don't reschedule
 	if (fTeam->state >= TEAM_STATE_SHUTDOWN) {
+		fNextTime = B_INFINITE_TIMEOUT;
 		timeLocker.Unlock();
 		fTeam->ReleaseReference();
 		fTeam = NULL;
 		return;
 	}
+
+	_SetActive(true);
 
 	// convert relative to absolute timeouts
 	if ((flags & B_RELATIVE_TIMEOUT) != 0)
@@ -857,10 +894,8 @@ TeamUserTimeUserTimer::Deactivate()
 	if (fTeam == NULL)
 		return;
 
-	if (fScheduled) {
-		fTeam->UserTimerDeactivated(this);
-		fScheduled = false;
-	}
+	_SetActive(false);
+	fNextTime = B_INFINITE_TIMEOUT;
 }
 
 
@@ -884,7 +919,7 @@ TeamUserTimeUserTimer::Check()
 	// If the timer is not periodic, it is no longer active. Otherwise compute
 	// the event time.
 	if (fInterval == 0) {
-		fTeam->UserTimerDeactivated(this);
+		_SetActive(false);
 		fNextTime = B_INFINITE_TIMEOUT;
 		return;
 	}
@@ -893,9 +928,26 @@ TeamUserTimeUserTimer::Check()
 	// (CheckPeriodicOverrun() only makes it > now - fInterval).
 	CheckPeriodicOverrun(now);
 	fNextTime += fInterval;
+}
 
-	fTeam->UserTimerActivated(this);
-	fScheduled = true;
+
+/*!	Puts the timer into the team's list of active ones, or removes it from
+	there. It stays in there as long as it is armed: Check() is called for
+	the timers in the list only.
+
+	The caller must hold \c time_lock.
+*/
+void
+TeamUserTimeUserTimer::_SetActive(bool active)
+{
+	if (active == fActive)
+		return;
+
+	fActive = active;
+	if (active)
+		fTeam->UserTimerActivated(this);
+	else
+		fTeam->UserTimerDeactivated(this);
 }
 
 
@@ -904,7 +956,9 @@ TeamUserTimeUserTimer::Check()
 
 ThreadTimeUserTimer::ThreadTimeUserTimer(Thread* thread)
 	:
-	fThread(thread)
+	fThread(thread),
+	fAbsolute(false),
+	fActive(false)
 {
 	if (fThread != NULL)
 		fThread->AcquireReference();
@@ -917,6 +971,7 @@ ThreadTimeUserTimer::ThreadTimeUserTimer(Thread* thread)
 ThreadTimeUserTimer::~ThreadTimeUserTimer()
 {
 	ASSERT(!fScheduled);
+	ASSERT(!fActive);
 
 	if (fThread != NULL)
 		fThread->ReleaseReference();
@@ -947,12 +1002,8 @@ ThreadTimeUserTimer::Schedule(bigtime_t nextTime, bigtime_t interval,
 		_oldInterval = 0;
 	}
 
-	// Cancel the old timer, if still scheduled.
-	if (fScheduled) {
-		fScheduled = false;
-		cancel_timer(&fTimer);
-		fThread->UserTimerDeactivated(this);
-	}
+	// Cancel the old timer.
+	Deactivate();
 
 	// schedule the new timer
 	fNextTime = nextTime;
@@ -964,11 +1015,14 @@ ThreadTimeUserTimer::Schedule(bigtime_t nextTime, bigtime_t interval,
 
 	// if the thread is going away, don't reschedule
 	if (fThread->state >= THREAD_STATE_FREE_ON_RESCHED) {
+		fNextTime = B_INFINITE_TIMEOUT;
 		timeLocker.Unlock();
 		fThread->ReleaseReference();
 		fThread = NULL;
 		return;
 	}
+
+	_SetActive(true);
 
 	fAbsolute = (flags & B_RELATIVE_TIMEOUT) == 0;
 
@@ -1013,12 +1067,9 @@ ThreadTimeUserTimer::Deactivate()
 	if (fThread == NULL)
 		return;
 
-	// unschedule & deactivate, if scheduled
-	if (fScheduled) {
-		fScheduled = false;
-		cancel_timer(&fTimer);
-		fThread->UserTimerDeactivated(this);
-	}
+	Stop();
+	_SetActive(false);
+	fNextTime = B_INFINITE_TIMEOUT;
 }
 
 
@@ -1036,7 +1087,9 @@ ThreadTimeUserTimer::Start()
 	if (fThread == NULL)
 		return;
 
-	ASSERT(!fScheduled);
+	// It can be scheduled already, when it was set by another thread while
+	// this one was being switched to or from.
+	Stop();
 
 	// add the kernel timer
 	bigtime_t now = fThread->CPUTime(false);
@@ -1057,7 +1110,6 @@ ThreadTimeUserTimer::Start()
 	uint32 flags = B_ONE_SHOT_ABSOLUTE_TIMER | B_TIMER_USE_TIMER_STRUCT_TIMES;
 	add_timer(&fTimer, &HandleTimerHook, fTimer.schedule_time, flags);
 
-	fThread->UserTimerActivated(this);
 	fScheduled = true;
 }
 
@@ -1072,15 +1124,13 @@ ThreadTimeUserTimer::Start()
 void
 ThreadTimeUserTimer::Stop()
 {
-	if (fThread == NULL)
+	if (fThread == NULL || !fScheduled)
 		return;
 
-	ASSERT(fScheduled);
-
-	// cancel the kernel timer
+	// Cancel the kernel timer. The timer remains active: Start() is called
+	// when the thread runs again.
 	fScheduled = false;
 	cancel_timer(&fTimer);
-	fThread->UserTimerDeactivated(this);
 
 	// TODO: To avoid odd race conditions, we should check the current time of
 	// the thread (ignoring the time since last_time) and manually fire the
@@ -1108,10 +1158,8 @@ ThreadTimeUserTimer::TimeWarped(bigtime_t changedBy)
 		fNextTime += changedBy;
 
 	// reschedule the kernel timer
-	if (fScheduled) {
-		Stop();
+	if (fScheduled)
 		Start();
-	}
 }
 
 
@@ -1125,16 +1173,52 @@ ThreadTimeUserTimer::HandleTimer()
 	}
 	SpinLocker timeLocker(fThread->time_lock, true);
 
+	// The thread can have stopped running just when the kernel timer was set
+	// (see stop_cpu_timers() in the scheduler): not yet, then. When it isn't
+	// running anymore, the timer is started again with the thread.
+	if (fThread->CPUTime(false) < fNextTime) {
+		fScheduled = false;
+		if (fThread->cpu != NULL)
+			Start();
+		return;
+	}
+
 	UserTimer::HandleTimer();
-	fThread->UserTimerDeactivated(this);
 
 	// If the timer is periodic, reschedule the kernel timer. Otherwise it
 	// is no longer active.
 	if (fInterval > 0) {
 		UpdatePeriodicStartTime();
-		Start();
-	} else
+		if (fThread->cpu != NULL)
+			Start();
+	} else {
 		fNextTime = B_INFINITE_TIMEOUT;
+		_SetActive(false);
+	}
+}
+
+
+/*!	Puts the timer into the thread's list of active ones, or removes it from
+	there. It is active as long as it is armed, that is until it has fired for
+	the last time, whether or not the thread is running.
+
+	The caller must hold \c time_lock.
+*/
+void
+ThreadTimeUserTimer::_SetActive(bool active)
+{
+	if (active == fActive)
+		return;
+
+	fActive = active;
+	if (active) {
+		fThread->UserTimerActivated(this);
+
+		// The scheduler looks at the list without holding time_lock. Either
+		// it sees the timer, or we see that the thread is running.
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	} else
+		fThread->UserTimerDeactivated(this);
 }
 
 
