@@ -2616,6 +2616,15 @@ re_int_task(void *arg, int npending)
 		rval = re_rxeof(sc, NULL);
 
 	/*
+	 * re_rxeof() drops the lock: the interface may have been stopped,
+	 * and there is nothing left to do then, see re_intr_msi().
+	 */
+	if ((if_getdrvflags(ifp) & IFF_DRV_RUNNING) == 0) {
+		RL_UNLOCK(sc);
+		return;
+	}
+
+	/*
 	 * Some chips will ignore a second TX request issued
 	 * while an existing transmission is in progress. If
 	 * the transmitter goes idle but there are still
