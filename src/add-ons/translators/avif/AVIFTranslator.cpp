@@ -434,7 +434,6 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	avifImage* image = decoder->image;
 	int width = image->width;
 	int height = image->height;
-	avifRGBFormat format;
 	uint8_t* pixels;
 	uint32_t rowBytes;
 	color_space colors;
@@ -444,20 +443,20 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 		rgbDeleter(&rgb);
 	bool convertToRGB = true;
 	if (image->alphaPlane) {
-		format = AVIF_RGB_FORMAT_BGRA;
 		colors = B_RGBA32;
 	} else if (image->yuvFormat == AVIF_PIXEL_FORMAT_YUV400) {
 		colors = B_GRAY8;
 		convertToRGB = false;
 	} else {
-		format = AVIF_RGB_FORMAT_BGR;
-		colors = B_RGB24;
+		// Not B_RGB24: libavif puts no padding at the end of a row, and a
+		// BBitmap needs rows of a multiple of four bytes.
+		colors = B_RGB32;
 	}
 
 	if (convertToRGB) {
 		avifRGBImageSetDefaults(&rgb, image);
 		rgb.depth = 8;
-		rgb.format = format;
+		rgb.format = AVIF_RGB_FORMAT_BGRA;
 
 		if (avifRGBImageAllocatePixels(&rgb) != AVIF_RESULT_OK)
 			return B_NO_MEMORY;
@@ -479,12 +478,14 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 		rowBytes = image->yuvRowBytes[0];
 	}
 
-	uint32 dataSize = rowBytes * height;
+	// The rows of a gray image come as the decoder has them.
+	const uint32 bitmapRowBytes = (rowBytes + 3) & ~3;
+	uint32 dataSize = bitmapRowBytes * height;
 
 	TranslatorBitmap bitmapHeader;
 	bitmapHeader.magic = B_TRANSLATOR_BITMAP;
 	bitmapHeader.bounds.Set(0, 0, width - 1, height - 1);
-	bitmapHeader.rowBytes = rowBytes;
+	bitmapHeader.rowBytes = bitmapRowBytes;
 	bitmapHeader.colors = colors;
 	bitmapHeader.dataSize = dataSize;
 
@@ -507,9 +508,19 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	if (headerOnly)
 		return B_OK;
 
-	bytesWritten = target->Write(pixels, dataSize);
-	if (bytesWritten < B_OK)
-		return bytesWritten;
+	if (bitmapRowBytes == rowBytes) {
+		bytesWritten = target->Write(pixels, dataSize);
+		return bytesWritten < B_OK ? bytesWritten : B_OK;
+	}
+
+	const uint32 padding = 0;
+	for (int y = 0; y < height; y++) {
+		bytesWritten = target->Write(pixels + (size_t)y * rowBytes, rowBytes);
+		if (bytesWritten >= B_OK)
+			bytesWritten = target->Write(&padding, bitmapRowBytes - rowBytes);
+		if (bytesWritten < B_OK)
+			return bytesWritten;
+	}
 	return B_OK;
 }
 
