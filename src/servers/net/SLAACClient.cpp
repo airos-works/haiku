@@ -632,6 +632,25 @@ SLAACClient::_ExpirePrefixes()
 }
 
 
+/*!	When _ExpireRouters() or _ExpirePrefixes() have something to do next. */
+bigtime_t
+SLAACClient::_NextExpiration() const
+{
+	bigtime_t next = B_INFINITE_TIMEOUT;
+	for (int32 i = 0; i < 4; i++) {
+		if (fRouters[i].inUse)
+			next = min_c(next, fRouters[i].validUntil);
+	}
+	for (int32 i = 0; i < 8; i++) {
+		if (fPrefixes[i].inUse && fPrefixes[i].validUntil != 0)
+			next = min_c(next, fPrefixes[i].validUntil);
+		if (fDnsServers[i].inUse && fDnsServers[i].validUntil != 0)
+			next = min_c(next, fDnsServers[i].validUntil);
+	}
+	return next;
+}
+
+
 void
 SLAACClient::_WithdrawPrefix(PrefixRecord& record)
 {
@@ -1023,9 +1042,17 @@ SLAACClient::_Run()
 			if (fWakeRead > maxFd)
 				maxFd = fWakeRead;
 		}
+		// Sleep until the next solicitation is due or something expires;
+		// Stop() writes to the wake pipe.
+		bigtime_t wakeAt = _NextExpiration();
+		if (!configured || solicits < kMaxSolicits)
+			wakeAt = min_c(wakeAt, nextSolicit);
+		bigtime_t waitUs = wakeAt - system_time();
+		waitUs = max_c(waitUs, 1000);
+		waitUs = min_c(waitUs, fWakeRead >= 0 ? 60000000LL : 1000000LL);
 		timeval wait;
-		wait.tv_sec = 1;
-		wait.tv_usec = 0;
+		wait.tv_sec = waitUs / 1000000;
+		wait.tv_usec = waitUs % 1000000;
 		int ready = select(maxFd + 1, &readSet, NULL, NULL, &wait);
 		if (ready < 0) {
 			if (errno == EINTR)

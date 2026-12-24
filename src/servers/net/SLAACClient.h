@@ -65,6 +65,7 @@ private:
 			bool				_Stopped() const;
 			void				_Wake();
 			void				_ExpirePrefixes();
+			bigtime_t			_NextExpiration() const;
 			void				_WithdrawPrefix(PrefixRecord& record);
 			status_t			_ApplyPrefix(const in6_addr& prefix,
 									uint8 length, uint8 flags, uint32 valid,

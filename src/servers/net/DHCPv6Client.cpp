@@ -805,12 +805,16 @@ DHCPv6Client::_Run()
 				nextSend = now + 60 * kSecond;
 		}
 
-		bigtime_t waitUs = 1000000;
-		if (nextSend > system_time()) {
-			waitUs = nextSend - system_time();
-			if (waitUs > 1000000)
-				waitUs = 1000000;
+		// Sleep until there is something to send or the lease ends; Stop()
+		// writes to the wake pipe.
+		bigtime_t wakeAt = nextSend;
+		if (fInstalled && fValid != 0 && fValid != 0xffffffff) {
+			wakeAt = min_c(wakeAt,
+				fLeaseStart + (bigtime_t)fValid * kSecond);
 		}
+		bigtime_t waitUs = wakeAt - system_time();
+		waitUs = max_c(waitUs, 1000);
+		waitUs = min_c(waitUs, fWakeRead >= 0 ? 60 * kSecond : kSecond);
 		fd_set readSet;
 		FD_ZERO(&readSet);
 		FD_SET(socket, &readSet);
