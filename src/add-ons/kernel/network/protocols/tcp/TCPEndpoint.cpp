@@ -2474,7 +2474,10 @@ TCPEndpoint::_AvailableData() const
 	// the stream, also on an accepted socket (which has no FLAG_CAN_NOTIFY).
 	if (availableData == 0 && (fFlags & FLAG_NO_RECEIVE) != 0)
 		return ESHUTDOWN;
-	if (availableData == 0 && !_ShouldReceive() && (fFlags & FLAG_CAN_NOTIFY) != 0)
+	// The same once the connection cannot bring any more data: the peer is done
+	// after we were (CLOSING, TIME_WAIT), or the connection is gone.
+	if (availableData == 0 && !_ShouldReceive()
+		&& (fFlags & (FLAG_CAN_NOTIFY | FLAG_WAS_ESTABLISHED)) != 0)
 		return ENOTCONN;
 	if (availableData == 0 && (fState == FINISH_RECEIVED || fState == WAIT_FOR_FINISH_ACKNOWLEDGE))
 		return ESHUTDOWN;
