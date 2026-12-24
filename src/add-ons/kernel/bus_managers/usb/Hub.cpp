@@ -17,6 +17,8 @@
 
 #include <StackOrHeapArray.h>
 
+#include <kdevice_manager.h>
+
 
 // Resets of a port in a row: a device that still fails after that is broken.
 static const uint8 kMaxPlatformResets = 3;
@@ -41,6 +43,10 @@ static const uint32 kHubStatusFailures = 5;
 static const uint8 kMaxHubResets = 3;
 static const uint8 kHubAnswerPasses = 60;
 
+// A hub that did not report this many changes, which only the regular check
+// of its ports found, is asked for them in every round.
+static const uint8 kMaxMissedChanges = 3;
+
 
 Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 	usb_device_descriptor &desc, int8 deviceAddress, usb_speed speed,
@@ -52,6 +58,14 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 		fPowerOnToPowerGood(0),
 		fDebounceInitialPorts(depth == 0 && speed >= USB_SPEED_SUPERSPEED),
 		fPowerOnTime(0),
+		fInterruptQueued(0),
+		fReportsChanges(0),
+		fChangeReported(0),
+		fMissedChanges(0),
+		fPortsQuiet(false),
+		fPortCheck(false),
+		fNextPortCheck(0),
+		fResumeCount(0),
 		fUnansweredExplores(0),
 		fEnumeratingPort(0),
 		fAnswerPasses(0)
@@ -169,8 +183,7 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 		? GetStack()->GetObject(interface->endpoint[0].handle) : NULL;
 	if (object != NULL && (object->Type() & USB_OBJECT_INTERRUPT_PIPE) != 0) {
 		fInterruptPipe = (InterruptPipe *)object;
-		fInterruptPipe->QueueInterrupt(fInterruptStatus,
-			sizeof(fInterruptStatus), InterruptCallback, this);
+		_QueueStatusInterrupt();
 	} else {
 		TRACE_ALWAYS("no interrupt pipe found\n");
 	}
@@ -384,8 +397,10 @@ Hub::_ResetPortOnce(uint8 index)
 void
 Hub::RequestReenumerate(uint8 index)
 {
-	if (index < fPortCount)
+	if (index < fPortCount) {
 		fReenumerate[index] = true;
+		atomic_set(&fChangeReported, 1);
+	}
 }
 
 
@@ -409,7 +424,7 @@ Hub::RequestHubReset(Hub* child)
 		TRACE_ALWAYS("port %" B_PRId32 ": the hub does not answer any more, "
 			"setting it up again (%u of %u)\n", i, fHubResets[i],
 			kMaxHubResets);
-		fReenumerate[i] = true;
+		RequestReenumerate(i);
 		return;
 	}
 }
@@ -464,12 +479,18 @@ Hub::Explore(change_item **changeList)
 	if (initial)
 		_DebounceInitialPorts(stable);
 
+	const bool explorePorts = _PortsNeedExploring();
 	bool answered = false;
-	for (int32 i = 0; i < fPortCount; i++) {
+	bool quiet = true;
+	for (int32 i = 0; explorePorts && i < fPortCount; i++) {
 		status_t result = UpdatePortStatus(i);
-		if (result < B_OK)
+		if (result < B_OK) {
+			quiet = false;
 			continue;
+		}
 		answered = true;
+		if (fPortStatus[i].change != 0)
+			quiet = false;
 
 		if (fReenumerate[i]) {
 			// Asked for through reset_port(), or the hub on the port stopped
@@ -791,7 +812,15 @@ Hub::Explore(change_item **changeList)
 				0, NULL, 0, NULL);
 		}
 
+		// Ports with something to be tried again later are looked at in
+		// every round.
+		if (stuck || ((fPortStatus[i].status & PORT_STATUS_CONNECTION) != 0)
+				!= (fChildren[i] != NULL)) {
+			quiet = false;
+		}
 	}
+	if (explorePorts)
+		_PortsExplored(quiet);
 
 	// explore down the tree if we have hubs connected
 	for (int32 i = 0; i < fPortCount; i++) {
@@ -800,6 +829,9 @@ Hub::Explore(change_item **changeList)
 
 		((Hub *)fChildren[i])->Explore(changeList);
 	}
+
+	if (!explorePorts)
+		return;
 
 	Object* parent = Parent();
 	Hub* parentHub = parent != NULL && (parent->Type() & USB_OBJECT_HUB) != 0
@@ -827,11 +859,96 @@ Hub::Explore(change_item **changeList)
 }
 
 
+/*!	Asks the hub to report the next change on one of its ports. It answers
+	at once when there is one already.
+*/
+void
+Hub::_QueueStatusInterrupt()
+{
+	if (fInterruptPipe == NULL || atomic_get(&fReportsChanges) < 0
+		|| atomic_get_and_set(&fInterruptQueued, 1) != 0) {
+		return;
+	}
+
+	// a whole packet: less than what the hub sends is an error
+	const size_t length = std::min(sizeof(fInterruptStatus),
+		std::max(fInterruptPipe->MaxPacketSize(), (size_t)1));
+	if (fInterruptPipe->QueueInterrupt(fInterruptStatus, length,
+			InterruptCallback, this) != B_OK) {
+		// A root hub has no such pipe in truth. (A hub that did report
+		// something may only be suspended.)
+		atomic_test_and_set(&fReportsChanges, -1, 0);
+		atomic_set(&fInterruptQueued, 0);
+		// nothing would report a change: ask in the next round as well
+		fPortsQuiet = false;
+	}
+}
+
+
+/*!	Whether this round of exploring has to ask for the status of the ports. A
+	hub that reports changes through its interrupt pipe is asked only after it
+	did, and now and then to be safe: asking each port of each hub every
+	second kept their links from ever becoming idle. A hub is trusted with
+	that once it has reported something.
+*/
+bool
+Hub::_PortsNeedExploring()
+{
+	const bool reported = atomic_get_and_set(&fChangeReported, 0) != 0;
+	const uint32 resumeCount = device_manager_resume_count();
+	const bool resumed = resumeCount != fResumeCount;
+	fResumeCount = resumeCount;
+
+	fPortCheck = false;
+	if (reported || resumed || !fPortsQuiet
+		|| atomic_get(&fReportsChanges) <= 0) {
+		return true;
+	}
+
+	fPortCheck = system_time() >= fNextPortCheck;
+	return fPortCheck;
+}
+
+
+/*!	Called after the status of all ports was asked for. If the round was
+	\a quiet, there was no change, and there is nothing to be tried again.
+*/
+void
+Hub::_PortsExplored(bool quiet)
+{
+	fPortsQuiet = quiet;
+	fNextPortCheck = system_time() + USB_DELAY_HUB_CHECK;
+
+	if (fPortCheck && !quiet && atomic_get(&fChangeReported) == 0
+		&& ++fMissedChanges == kMaxMissedChanges) {
+		TRACE_ALWAYS("the hub does not report all changes, asking for them\n");
+		atomic_set(&fReportsChanges, -1);
+	}
+
+	_QueueStatusInterrupt();
+}
+
+
 void
 Hub::InterruptCallback(void *cookie, status_t status, void *data,
 	size_t actualLength)
 {
-	TRACE_STATIC((Hub *)cookie, "interrupt callback!\n");
+	Hub *hub = (Hub *)cookie;
+	TRACE_STATIC(hub, "interrupt callback!\n");
+
+	// The next one is queued once the ports have been explored: the hub
+	// repeats its report until the changes are cleared. (A change that is
+	// never cleared costs one report per round, not a flood of them.)
+	atomic_set(&hub->fInterruptQueued, 0);
+
+	if (status == B_OK && actualLength > 0) {
+		atomic_set(&hub->fReportsChanges, 1);
+		atomic_set(&hub->fChangeReported, 1);
+			// (the next round of exploring, at most a second away)
+	} else if (status != B_CANCELED) {
+		// the ports are asked for in every round again
+		atomic_set(&hub->fReportsChanges, -1);
+	}
 }
 
 

@@ -709,6 +709,9 @@ virtual	status_t						BuildDeviceName(char *string,
 											Device *device);
 
 private:
+		void							_QueueStatusInterrupt();
+		bool							_PortsNeedExploring();
+		void							_PortsExplored(bool quiet);
 		void							_PowerOnPorts();
 		void							_DebounceInitialPorts(bool *stable);
 		status_t						_DebouncePort(uint8 index);
@@ -725,7 +728,22 @@ private:
 		bool							fDebounceInitialPorts;
 		bigtime_t						fPowerOnTime;
 
-		usb_port_status					fInterruptStatus[USB_MAX_PORT_COUNT];
+		// the bitmap of changed ports the interrupt pipe delivers
+		uint8							fInterruptStatus[
+											(USB_MAX_PORT_COUNT + 1 + 7) / 8];
+		int32							fInterruptQueued;
+		// the interrupt pipe has reported a change (1), or failed (-1)
+		int32							fReportsChanges;
+		// a change was reported since the ports were last explored
+		int32							fChangeReported;
+		uint8							fMissedChanges;
+		// the last round found nothing to do or to come back for
+		bool							fPortsQuiet;
+		// this round is only the check of a hub that reported nothing
+		bool							fPortCheck;
+		bigtime_t						fNextPortCheck;
+		uint32							fResumeCount;
+
 		usb_port_status					fPortStatus[USB_MAX_PORT_COUNT];
 		// explore rounds in a row in which no port answered
 		uint32							fUnansweredExplores;
