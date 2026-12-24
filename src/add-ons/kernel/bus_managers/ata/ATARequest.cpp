@@ -94,6 +94,10 @@ ATARequest::Start(scsi_ccb *ccb)
 	if (mutex_trylock(&fLock) != B_OK)
 		return B_BUSY;
 
+	// The channel uses the same request for all commands. One without DMA, like a
+	// cache flush, must not enable the interrupt: nobody waits for it, and the
+	// kernel switches off an interrupt that is never handled.
+	fUseDMA = false;
 	fCCB = ccb;
 	fStatus = SCSI_REQ_CMP;
 	fCCB->device_status = SCSI_STATUS_GOOD;
