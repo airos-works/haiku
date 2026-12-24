@@ -14,6 +14,7 @@
 
 #include <HashMap.h>
 #include <HashString.h>
+#include <HttpRequest.h>
 
 using namespace BPrivate::Network;
 
@@ -55,6 +56,8 @@ BUrlContext::BUrlContext()
 
 BUrlContext::~BUrlContext()
 {
+	BHttpRequest::_ForgetConnections(this);
+
 	BHttpAuthenticationMap::Iterator iterator
 		= fAuthenticationMap->GetIterator();
 	while (iterator.HasNext())

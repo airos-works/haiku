@@ -14,8 +14,12 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -38,6 +42,7 @@ using namespace BPrivate::Network;
 
 
 static const int32 kHttpBufferSize = 4096;
+static const int32 kReceiveBufferSize = 32768;
 static const bigtime_t kAddressAttemptTimeout = 1500000;
 	// Allow one SYN retransmission before trying the next address.
 
@@ -63,7 +68,42 @@ referer_for(const BUrl& url)
 
 namespace BPrivate {
 
-	class CheckedSecureSocket: public BSecureSocket
+	// What the secure sockets of a request need to know about it. The socket may
+	// be used by other requests later.
+	class RequestCertificateChecker
+	{
+		public:
+			RequestCertificateChecker(BHttpRequest* request)
+				:
+				fRequest(request),
+				fHasException(false)
+			{
+			}
+
+			virtual ~RequestCertificateChecker()
+			{
+			}
+
+			void			ForgetRequest()
+								{ fRequest = NULL; }
+
+			// The certificate was not valid, but the user or the context of
+			// this very request accepted it.
+			bool			HasException() const
+								{ return fHasException; }
+
+		protected:
+			bool			Check(BCertificate& certificate,
+								const char* message);
+
+		private:
+			BHttpRequest*	fRequest;
+			bool			fHasException;
+	};
+
+
+	class CheckedSecureSocket: public BSecureSocket,
+		public RequestCertificateChecker
 	{
 		public:
 			CheckedSecureSocket(BHttpRequest* request);
@@ -73,16 +113,13 @@ namespace BPrivate {
 
 			bool			CertificateVerificationFailed(BCertificate& certificate,
 					const char* message);
-
-		private:
-			BHttpRequest*	fRequest;
 	};
 
 
 	CheckedSecureSocket::CheckedSecureSocket(BHttpRequest* request)
 		:
 		BSecureSocket(),
-		fRequest(request)
+		RequestCertificateChecker(request)
 	{
 	}
 
@@ -91,20 +128,18 @@ namespace BPrivate {
 	CheckedSecureSocket::CertificateVerificationFailed(BCertificate& certificate,
 		const char* message)
 	{
-		return fRequest->_CertificateVerificationFailed(certificate, message);
+		return Check(certificate, message);
 	}
 
 
-	class CheckedProxySecureSocket: public BProxySecureSocket
+	class CheckedProxySecureSocket: public BProxySecureSocket,
+		public RequestCertificateChecker
 	{
 		public:
 			CheckedProxySecureSocket(const BNetworkAddress& proxy, BHttpRequest* request);
 
 			bool			CertificateVerificationFailed(BCertificate& certificate,
 					const char* message);
-
-		private:
-			BHttpRequest*	fRequest;
 	};
 
 
@@ -112,7 +147,7 @@ namespace BPrivate {
 		BHttpRequest* request)
 		:
 		BProxySecureSocket(proxy),
-		fRequest(request)
+		RequestCertificateChecker(request)
 	{
 	}
 
@@ -121,9 +156,246 @@ namespace BPrivate {
 	CheckedProxySecureSocket::CertificateVerificationFailed(BCertificate& certificate,
 		const char* message)
 	{
-		return fRequest->_CertificateVerificationFailed(certificate, message);
+		return Check(certificate, message);
+	}
+
+
+	bool
+	RequestCertificateChecker::Check(BCertificate& certificate,
+		const char* message)
+	{
+		if (fRequest == NULL
+			|| !fRequest->_CertificateVerificationFailed(certificate, message)) {
+			return false;
+		}
+		fHasException = true;
+		return true;
 	}
 };
+
+
+// #pragma mark - idle connections
+
+
+namespace {
+
+/*!	Connections that wait for another request to the same server. Opening one
+	costs a round trip, or two and some milliseconds of computing with TLS, more
+	than the answer for a small file does.
+
+	There is no thread that closes them after a while: this code is linked
+	statically into add-ons too, and those can be unloaded at any time. They
+	are closed when the next request to any server notices that they are too
+	old. Until then the server usually has closed its side.
+*/
+class IdleConnections {
+public:
+								IdleConnections();
+								~IdleConnections();
+
+			void				Add(BAbstractSocket* socket,
+									const BString& key);
+			BAbstractSocket*	Take(const BString& key);
+			void				Forget(const BString& keyEnd);
+
+	static	IdleConnections&	Default()
+									{ return sDefault; }
+
+private:
+			struct Connection {
+				BAbstractSocket* socket;
+				BString			key;
+				bigtime_t		idleSince;
+				bigtime_t		realIdleSince;
+				pid_t			team;
+
+				Connection()
+					:
+					socket(NULL),
+					idleSince(0),
+					realIdleSince(0),
+					team(-1)
+				{
+				}
+
+				bool IsOurs() const
+				{
+					// After a fork() the connection still belongs to the
+					// parent. (Deleting our copy of the socket is fine, that
+					// does not send anything.)
+					return team == getpid();
+				}
+
+				bool IsTooOld() const
+				{
+					// The system time does not advance while the computer
+					// sleeps, and the real time can be changed.
+					bigtime_t realIdle
+						= real_time_clock_usecs() - realIdleSince;
+					return system_time() - idleSince > kMaxIdleTime
+						|| realIdle < 0 || realIdle > kMaxIdleTime;
+				}
+			};
+
+			static const int32 kMaxConnections = 8;
+			static const bigtime_t kMaxIdleTime = 30000000;
+				// Many servers wait for 60 seconds or more, some only for 5.
+
+			typedef std::vector<BAbstractSocket*> SocketList;
+
+			void				_RemoveOld(SocketList& sockets);
+
+			Connection			fConnections[kMaxConnections];
+			bool				fIsGone;
+									// The program exits, but there might
+									// still be requests.
+
+	static	IdleConnections		sDefault;
+};
+
+
+IdleConnections IdleConnections::sDefault;
+
+static pthread_mutex_t sConnectionLock = PTHREAD_MUTEX_INITIALIZER;
+
+
+IdleConnections::IdleConnections()
+	:
+	fIsGone(false)
+{
+}
+
+
+IdleConnections::~IdleConnections()
+{
+	// Only close the file descriptors, for the case that this is an add-on that
+	// is unloaded. When the program exits the SSL library may be gone already.
+	pthread_mutex_lock(&sConnectionLock);
+	for (int32 i = 0; i < kMaxConnections; i++) {
+		if (fConnections[i].socket != NULL)
+			close(fConnections[i].socket->Socket());
+		fConnections[i].socket = NULL;
+	}
+	fIsGone = true;
+	pthread_mutex_unlock(&sConnectionLock);
+}
+
+
+void
+IdleConnections::Add(BAbstractSocket* socket, const BString& key)
+{
+	SocketList old;
+
+	// Programs that are started in the meantime must not keep it open.
+	fcntl(socket->Socket(), F_SETFD, FD_CLOEXEC);
+
+	pthread_mutex_lock(&sConnectionLock);
+	if (fIsGone) {
+		pthread_mutex_unlock(&sConnectionLock);
+		return;
+	}
+	_RemoveOld(old);
+
+	// Use a free place, or that of the connection that is idle for longest.
+	int32 place = 0;
+	for (int32 i = 0; i < kMaxConnections; i++) {
+		if (fConnections[i].socket == NULL) {
+			place = i;
+			break;
+		}
+		if (fConnections[i].idleSince < fConnections[place].idleSince)
+			place = i;
+	}
+	Connection& connection = fConnections[place];
+	if (connection.socket != NULL)
+		old.push_back(connection.socket);
+	connection.socket = socket;
+	connection.key = key;
+	connection.idleSince = system_time();
+	connection.realIdleSince = real_time_clock_usecs();
+	connection.team = getpid();
+	pthread_mutex_unlock(&sConnectionLock);
+
+	for (size_t i = 0; i < old.size(); i++)
+		delete old[i];
+}
+
+
+/*!	Returns a connection the server has not closed so far, or \c NULL.
+*/
+BAbstractSocket*
+IdleConnections::Take(const BString& key)
+{
+	SocketList old;
+	BAbstractSocket* socket;
+	do {
+		pthread_mutex_lock(&sConnectionLock);
+		_RemoveOld(old);
+
+		// the most recently used one is the most likely to be open
+		Connection* found = NULL;
+		for (int32 i = 0; i < kMaxConnections; i++) {
+			Connection& connection = fConnections[i];
+			if (connection.socket != NULL && connection.key == key
+				&& (found == NULL || connection.idleSince > found->idleSince)) {
+				found = &connection;
+			}
+		}
+		socket = NULL;
+		if (found != NULL) {
+			socket = found->socket;
+			found->socket = NULL;
+		}
+		pthread_mutex_unlock(&sConnectionLock);
+
+		if (socket == NULL)
+			break;
+		if (socket->WaitForReadable(0) == B_WOULD_BLOCK)
+			break;
+
+		// The server has closed it, or sent something nobody asked for.
+		old.push_back(socket);
+	} while (true);
+
+	for (size_t i = 0; i < old.size(); i++)
+		delete old[i];
+	return socket;
+}
+
+
+/*!	Makes sure that connections with a key that ends in \a keyEnd are not used
+	anymore. This might be called when the program exits, so they are not
+	closed here.
+*/
+void
+IdleConnections::Forget(const BString& keyEnd)
+{
+	pthread_mutex_lock(&sConnectionLock);
+	for (int32 i = 0; !fIsGone && i < kMaxConnections; i++) {
+		if (fConnections[i].key.EndsWith(keyEnd))
+			fConnections[i].key = "";
+	}
+	pthread_mutex_unlock(&sConnectionLock);
+}
+
+
+void
+IdleConnections::_RemoveOld(SocketList& sockets)
+{
+	for (int32 i = 0; i < kMaxConnections; i++) {
+		if (fConnections[i].socket != NULL
+			&& (fConnections[i].IsTooOld() || !fConnections[i].IsOurs())) {
+			sockets.push_back(fConnections[i].socket);
+			fConnections[i].socket = NULL;
+		}
+	}
+}
+
+
+}	// namespace
+
+
+// #pragma mark - BHttpRequest
 
 
 BHttpRequest::BHttpRequest(const BUrl& url, BDataIO* output, bool ssl,
@@ -143,7 +415,8 @@ BHttpRequest::BHttpRequest(const BUrl& url, BDataIO* output, bool ssl,
 	fOptInputDataSize(-1),
 	fOptRangeStart(-1),
 	fOptRangeEnd(-1),
-	fOptFollowLocation(true)
+	fOptFollowLocation(true),
+	fKeepAlive(false)
 {
 	_ResetOptions();
 	fSocket = NULL;
@@ -165,7 +438,8 @@ BHttpRequest::BHttpRequest(const BHttpRequest& other)
 	fOptInputDataSize(-1),
 	fOptRangeStart(other.fOptRangeStart),
 	fOptRangeEnd(other.fOptRangeEnd),
-	fOptFollowLocation(other.fOptFollowLocation)
+	fOptFollowLocation(other.fOptFollowLocation),
+	fKeepAlive(false)
 {
 	_ResetOptions();
 		// FIXME some options may be copied from other instead.
@@ -392,9 +666,16 @@ BHttpRequest::Result() const
 status_t
 BHttpRequest::Stop()
 {
+	// Once fQuit is set the thread of the request leaves fSocket alone, see
+	// _Connect() and _EndConnection().
+	pthread_mutex_lock(&sConnectionLock);
+	if (fRunning)
+		fQuit = true;
+	BAbstractSocket* socket = fSocket;
+	pthread_mutex_unlock(&sConnectionLock);
 
-	if (fSocket != NULL) {
-		fSocket->Disconnect();
+	if (socket != NULL) {
+		socket->Disconnect();
 			// Unlock any pending connect, read or write operation.
 	}
 	return BNetworkRequest::Stop();
@@ -445,6 +726,13 @@ is_safe_in_request(const BString& string)
 status_t
 BHttpRequest::_ProtocolLoop()
 {
+	// Writing to a connection that the server has closed must be an error, not
+	// the end of the application. This thread only runs this request.
+	sigset_t signals;
+	sigemptyset(&signals);
+	sigaddset(&signals, SIGPIPE);
+	pthread_sigmask(SIG_BLOCK, &signals, NULL);
+
 	// Initialize the request redirection loop
 	int8 maxRedirs = fOptMaxRedirs;
 	bool newRequest;
@@ -651,11 +939,64 @@ get_codings(const BHttpHeaders& headers, const char* name,
 }
 
 
+// Whether the final response comes after this one.
+static bool
+is_interim_response(int32 statusCode)
+{
+	return statusCode >= 100 && statusCode < 200
+		&& statusCode != B_HTTP_STATUS_SWITCHING_PROTOCOLS;
+}
+
+
+// Whether there is no doubt about the length of the response.
+static bool
+has_clear_length(const BHttpHeaders& headers)
+{
+	int32 count = 0;
+	for (int32 i = 0; i < headers.CountHeaders(); i++) {
+		const BHttpHeader& header = headers.HeaderAt(i);
+		if (!header.NameIs("Content-Length"))
+			continue;
+
+		BString value(header.Value());
+		value.Trim();
+		if (++count > 1 || value.IsEmpty() || value.Length() > 18
+			|| strspn(value, "0123456789") != (size_t)value.Length()) {
+			return false;
+		}
+	}
+	return count == 1;
+}
+
+
+// Whether the server or the proxy is going to close the connection.
+static bool
+closes_connection(const BHttpHeaders& headers, bool usesProxy)
+{
+	BStringList options;
+	get_codings(headers, "Connection", options);
+	if (usesProxy) {
+		// never standardized, but sent by some
+		get_codings(headers, "Proxy-Connection", options);
+	}
+	return options.HasString("close");
+}
+
+
 status_t
 BHttpRequest::_Connect()
 {
-	delete fSocket;
-	fSocket = NULL;
+	pthread_mutex_lock(&sConnectionLock);
+	BAbstractSocket* previousSocket = NULL;
+	if (!fQuit) {
+		// otherwise Stop() may be using it
+		previousSocket = fSocket;
+		fSocket = NULL;
+	}
+	pthread_mutex_unlock(&sConnectionLock);
+	delete previousSocket;
+	if (fQuit)
+		return B_INTERRUPTED;
 
 	if (fSSL && fContext->UseProxy()) {
 		// The proxy resolves the origin. Never try a direct connection.
@@ -739,10 +1080,154 @@ BHttpRequest::_Connect()
 }
 
 
+static BString
+key_for_context(const BUrlContext* context)
+{
+	BString key;
+	key.SetToFormat(" %p", context);
+	return key;
+}
+
+
+/*!	To be called when the context is deleted: there might be another one at the
+	same address soon.
+*/
+/*static*/ void
+BHttpRequest::_ForgetConnections(const BUrlContext* context)
+{
+	IdleConnections::Default().Forget(key_for_context(context));
+}
+
+
+/*!	What a connection must have in common with this request to be used for it.
+*/
+BString
+BHttpRequest::_ConnectionKey() const
+{
+	BString key;
+	BString host = fUrl.Host();
+	host.ToLower();
+	const int port = fUrl.HasPort() ? fUrl.Port() : (fSSL ? 443 : 80);
+	const bool useProxy = fContext->UseProxy();
+
+	// Without TLS a proxy takes requests to all servers on one connection.
+	if (fSSL || !useProxy)
+		key << (fSSL ? "https://" : "http://") << host << ':' << port;
+	if (useProxy) {
+		key << " proxy " << fContext->GetProxyHost() << ':'
+			<< fContext->GetProxyPort();
+	}
+
+	// Different contexts don't share anything, and should not become related
+	// for the server either.
+	return key << key_for_context(fContext);
+}
+
+
+/*!	Whether the request can be sent again without asking anyone. The server might
+	close a connection at the very moment we send a request on it, and one
+	cannot know if it was processed. So only a request that changes nothing may
+	use a connection again.
+*/
+bool
+BHttpRequest::_IsRepeatable() const
+{
+	return fOptPostFields == NULL && fOptInputData == NULL
+		&& (fRequestMethod == B_HTTP_GET || fRequestMethod == B_HTTP_HEAD
+			|| fRequestMethod == B_HTTP_OPTIONS);
+}
+
+
+/*!	Uses a connection that an earlier request has left open.
+*/
+bool
+BHttpRequest::_ReuseConnection()
+{
+	BAbstractSocket* socket
+		= IdleConnections::Default().Take(_ConnectionKey());
+	if (socket == NULL)
+		return false;
+	if (socket->SetTimeout(fTimeout) != B_OK) {
+		delete socket;
+		return false;
+	}
+
+	pthread_mutex_lock(&sConnectionLock);
+	BAbstractSocket* previousSocket = socket;
+	const bool reuse = !fQuit;
+	if (reuse) {
+		previousSocket = fSocket;
+		fSocket = socket;
+	}
+	pthread_mutex_unlock(&sConnectionLock);
+	delete previousSocket;
+
+	return reuse;
+}
+
+
+/*!	Done with the connection: keep it for the next request with the same \a key,
+	or close it if that is \c NULL.
+*/
+void
+BHttpRequest::_EndConnection(const BString* key)
+{
+	pthread_mutex_lock(&sConnectionLock);
+	BAbstractSocket* socket = NULL;
+	if (!fQuit) {
+		// otherwise Stop() may be about to close it
+		socket = fSocket;
+		fSocket = NULL;
+	}
+	pthread_mutex_unlock(&sConnectionLock);
+	if (socket == NULL)
+		return;
+
+	BPrivate::RequestCertificateChecker* checker
+		= dynamic_cast<BPrivate::RequestCertificateChecker*>(socket);
+	if (key == NULL || (checker != NULL && checker->HasException())) {
+		socket->Disconnect();
+		delete socket;
+		return;
+	}
+
+	if (checker != NULL)
+		checker->ForgetRequest();
+	IdleConnections::Default().Add(socket, *key);
+}
+
+
 status_t
 BHttpRequest::_MakeRequest()
 {
-	status_t connectError = _Connect();
+	bool connectionDied = false;
+	if (_IsRepeatable() && _ReuseConnection()) {
+		status_t status = _MakeRequest(true, connectionDied);
+		if (!connectionDied)
+			return status;
+
+		_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT,
+			"The server has closed the connection, opening another.");
+	}
+
+	return _MakeRequest(false, connectionDied);
+}
+
+
+/*!	Sends the request and reads the response.
+	\param reused Whether to use the present connection instead of a new one.
+	\param _connectionDied Set to \c true if the connection was closed before
+		anything of the response arrived. It is unknown then if the server got
+		the request.
+*/
+status_t
+BHttpRequest::_MakeRequest(bool reused, bool& _connectionDied)
+{
+	_connectionDied = false;
+
+	const BString key = _ConnectionKey();
+
+	status_t connectError = reused ? B_OK : _Connect();
 
 	if (connectError != B_OK) {
 		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
@@ -755,24 +1240,28 @@ BHttpRequest::_MakeRequest()
 		fListener->ConnectionOpened(this);
 
 	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT,
-		"Connection opened, sending request.");
+		reused ? "Using an open connection, sending request."
+			: "Connection opened, sending request.");
 
 	BString requestHeaders;
 	requestHeaders.Append(_SerializeRequest());
 	requestHeaders.Append(_SerializeHeaders());
 	requestHeaders.Append("\r\n");
-	fSocket->Write(requestHeaders.String(), requestHeaders.Length());
+	bool requestSent = fSocket->WriteExactly(requestHeaders.String(),
+		requestHeaders.Length()) == B_OK;
 	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Request sent.");
 
-	_SendPostData();
+	// (The server may have answered without waiting for all of it.)
+	requestSent &= _SendPostData();
 	fRequestStatus = kRequestInitialState;
-
-
 
 	// Receive loop
 	bool disableListener = false;
 	bool receiveEnd = false;
 	bool parseEnd = false;
+	bool isComplete = false;
+		// whether the response ended where it said it would
+	bool hasBody = true;
 	bool readByChunks = false;
 	bool decompress = false;
 	status_t readError = B_OK;
@@ -782,8 +1271,13 @@ BHttpRequest::_MakeRequest()
 	size_t previousBufferSize = 0;
 	off_t bytesUnpacked = 0;
 	off_t headerBytesReceived = 0;
+	ArrayDeleter<char> receiveBuffer(new(std::nothrow) char[kReceiveBufferSize]);
 	char* inputTempBuffer = new(std::nothrow) char[kHttpBufferSize];
 	ArrayDeleter<char> inputTempBufferDeleter(inputTempBuffer);
+	if (!receiveBuffer.IsSet() || inputTempBuffer == NULL) {
+		_EndConnection(NULL);
+		return B_NO_MEMORY;
+	}
 	ssize_t inputTempSize = kHttpBufferSize;
 	ssize_t chunkSize = -1;
 	DynamicBuffer decompressorStorage;
@@ -792,8 +1286,14 @@ BHttpRequest::_MakeRequest()
 
 	while (!fQuit && !(receiveEnd && parseEnd)) {
 		if ((!receiveEnd) && (fInputBuffer.Size() == previousBufferSize)) {
-			BStackOrHeapArray<char, 4096> chunk(kHttpBufferSize);
-			bytesRead = fSocket->Read(chunk, kHttpBufferSize);
+			char* chunk = receiveBuffer.Get();
+			bytesRead = fSocket->Read(chunk, kReceiveBufferSize);
+
+			if (bytesRead <= 0 && bytesRead != B_WOULD_BLOCK && reused && !fQuit
+				&& headerBytesReceived == 0) {
+				_connectionDied = true;
+				break;
+			}
 
 			if (bytesRead < 0) {
 				// The socket blocks, so B_WOULD_BLOCK means that nothing
@@ -802,6 +1302,11 @@ BHttpRequest::_MakeRequest()
 					? B_TIMED_OUT : bytesRead;
 				break;
 			} else if (bytesRead == 0) {
+				if (fRequestStatus < kRequestHeadersReceived) {
+					// This is no response.
+					readError = B_IO_ERROR;
+					break;
+				}
 				// Check if we got the expected number of bytes.
 				// Exceptions:
 				// - If the content-length is not known (bytesTotal is 0), for
@@ -847,8 +1352,10 @@ BHttpRequest::_MakeRequest()
 
 			//! ProtocolHook:ResponseStarted
 			if (fRequestStatus >= kRequestStatusReceived && fListener != NULL
-					&& !disableListener)
+					&& !disableListener
+					&& !is_interim_response(fResult.StatusCode())) {
 				fListener->ResponseStarted(this);
+			}
 		}
 
 		if (fRequestStatus < kRequestHeadersReceived) {
@@ -862,6 +1369,14 @@ BHttpRequest::_MakeRequest()
 					"Response header section too large.");
 				readError = B_BAD_DATA;
 				break;
+			}
+
+			if (fRequestStatus >= kRequestHeadersReceived
+				&& is_interim_response(fResult.StatusCode())) {
+				// The response is still to come (RFC 9110 section 15.2).
+				fHeaders.Clear();
+				fRequestStatus = kRequestInitialState;
+				continue;
 			}
 
 			if (fRequestStatus >= kRequestHeadersReceived) {
@@ -919,18 +1434,28 @@ BHttpRequest::_MakeRequest()
 				// (RFC 9112 section 6.3): the body ends with the last chunk,
 				// or when the connection closes.
 				int32 index = fHeaders.HasHeader("Content-Length");
-				if (index != B_ERROR && transferCount == 0)
+				if (index != B_ERROR && transferCount == 0) {
 					bytesTotal = atoll(fHeaders.HeaderAt(index).Value());
-				else
+					if (!has_clear_length(fHeaders))
+						fKeepAlive = false;
+				} else
 					bytesTotal = -1;
+
+				if (closes_connection(fHeaders, fContext->UseProxy())
+					|| (transferCount > 0 && !readByChunks)) {
+					fKeepAlive = false;
+				}
 
 				if (fRequestMethod == B_HTTP_HEAD
 					|| fResult.StatusCode() == 204
 					|| fResult.StatusCode() == 304) {
 					// A response to a HEAD request, a 204 ("no content") and a
 					// 304 ("not modified") have no body, whatever their headers
-					// say (RFC 9112 section 6.3), and the socket will be closed.
+					// say (RFC 9112 section 6.3).
 					receiveEnd = true;
+					readByChunks = false;
+					hasBody = false;
+					isComplete = fInputBuffer.Size() == 0;
 				}
 			}
 		}
@@ -938,7 +1463,33 @@ BHttpRequest::_MakeRequest()
 		if (fRequestStatus >= kRequestHeadersReceived) {
 			// If Transfer-Encoding is chunked, we should read a complete
 			// chunk in buffer before handling it
-			if (readByChunks) {
+			if (readByChunks && fRequestStatus >= kRequestContentReceived) {
+				// After the last chunk there can be more header fields, which
+				// nobody is interested in. An empty line is the end.
+				bytesRead = -1;
+				BString line;
+				while (bytesRead < 0 && _GetLine(line) == B_OK) {
+					if (line.IsEmpty()) {
+						// (Nothing may follow, and this is only reached again
+						// when something did.)
+						isComplete = !receiveEnd && fInputBuffer.Size() == 0;
+						bytesRead = 0;
+					}
+				}
+				if (bytesRead < 0 && receiveEnd) {
+					// We have got the data, don't be strict.
+					fInputBuffer = BNetBuffer();
+					bytesRead = 0;
+				}
+				if (bytesRead < 0
+					&& (off_t)fInputBuffer.Size() > kMaxResponseHeaderSize) {
+					readError = B_BAD_DATA;
+					break;
+				}
+
+				if (bytesRead == 0)
+					receiveEnd = true;
+			} else if (readByChunks) {
 				if (chunkSize >= 0) {
 					if ((ssize_t)fInputBuffer.Size() >= chunkSize + 2) {
 							// 2 more bytes to handle the closing CR+LF
@@ -989,17 +1540,16 @@ BHttpRequest::_MakeRequest()
 							break;
 						}
 
-						chunkSize = size;
-						if (chunkSize == 0)
+						// A chunk of 0 bytes indicates the end of the chunked
+						// transfer
+						if (size > 0)
+							chunkSize = size;
+						else
 							fRequestStatus = kRequestContentReceived;
 
 						bytesRead = -1;
 					}
 				}
-
-				// A chunk of 0 bytes indicates the end of the chunked transfer
-				if (bytesRead == 0)
-					receiveEnd = true;
 			} else {
 				bytesRead = fInputBuffer.Size();
 
@@ -1056,8 +1606,10 @@ BHttpRequest::_MakeRequest()
 					fListener->DownloadProgress(this, bytesReceived,
 						std::max((off_t)0, bytesTotal));
 
-				if (bytesTotal >= 0 && bytesReceived >= bytesTotal)
+				if (hasBody && bytesTotal >= 0 && bytesReceived >= bytesTotal) {
 					receiveEnd = true;
+					isComplete = bytesReceived == bytesTotal;
+				}
 
 				if (decompress && receiveEnd && !disableListener) {
 					readError = decompressingStream->Flush();
@@ -1088,7 +1640,11 @@ BHttpRequest::_MakeRequest()
 		parseEnd = (fInputBuffer.Size() == 0);
 	}
 
-	fSocket->Disconnect();
+	const bool keep = isComplete && fKeepAlive && requestSent
+		&& !_connectionDied && readError == B_OK
+		&& key == _ConnectionKey();
+			// the proxy of the context might have been changed in the meantime
+	_EndConnection(keep ? &key : NULL);
 
 	if (readError != B_OK)
 		return readError;
@@ -1113,6 +1669,11 @@ BHttpRequest::_ParseStatus()
 		return;
 
 	fRequestStatus = kRequestStatusReceived;
+
+	// Before HTTP/1.1 connections were not kept open, unless both sides said
+	// so, and that did not work with proxies.
+	if (!statusLine.StartsWith("HTTP/1.") || statusLine.ByteAt(7) == '0')
+		fKeepAlive = false;
 
 	BString statusCodeStr;
 	BString statusText;
@@ -1209,10 +1770,19 @@ BHttpRequest::_SerializeHeaders()
 			// want to handle this. Very few websites support only deflate,
 			// and most of them will send gzip, or at worst, uncompressed data.
 
-		outputHeaders.AddHeader("Connection", "close");
-			// Let the remote server close the connection after response since
-			// we don't handle multiple request on a single connection
-	}
+		// The connection is kept open, unless somebody says otherwise. If the
+		// caller is in charge of the fields that tell how long the request is,
+		// we don't rely on them.
+		fKeepAlive = fOptHeaders == NULL
+			|| (fOptHeaders->HasHeader("Connection") < 0
+				&& fOptHeaders->HasHeader("Content-Length") < 0
+				&& fOptHeaders->HasHeader("Transfer-Encoding") < 0
+				&& fOptHeaders->HasHeader("Expect") < 0
+				&& fOptHeaders->HasHeader("Upgrade") < 0);
+		if (!fKeepAlive)
+			outputHeaders.AddHeader("Connection", "close");
+	} else
+		fKeepAlive = false;
 
 	// Classic HTTP headers
 	if (fOptUserAgent.CountChars() > 0)
@@ -1332,22 +1902,54 @@ BHttpRequest::_SerializeHeaders()
 }
 
 
-void
+// Writes the body of a request, and counts how much that is.
+struct RequestBodyWriter {
+	BAbstractSocket*	socket;
+	off_t				written;
+	bool				failed;
+
+	RequestBodyWriter(BAbstractSocket* _socket)
+		:
+		socket(_socket),
+		written(0),
+		failed(false)
+	{
+	}
+
+	void Write(const void* buffer, size_t size)
+	{
+		size_t bytesWritten = 0;
+		if (socket->WriteExactly(buffer, size, &bytesWritten) != B_OK)
+			failed = true;
+		written += bytesWritten;
+	}
+};
+
+
+/*!	Returns whether as much was sent as the header announced. Otherwise the
+	server would take the next request for a part of this one, or the other way
+	round.
+*/
+bool
 BHttpRequest::_SendPostData()
 {
+	RequestBodyWriter body(fSocket);
+	off_t announced = 0;
+
 	if (fRequestMethod == B_HTTP_POST && fOptPostFields != NULL) {
+		announced = fOptPostFields->ContentLength();
 		if (fOptPostFields->GetFormType() != B_HTTP_FORM_MULTIPART) {
 			BString outputBuffer = fOptPostFields->RawData();
 			_EmitDebug(B_URL_PROTOCOL_DEBUG_TRANSFER_OUT,
 				"%s", outputBuffer.String());
-			fSocket->Write(outputBuffer.String(), outputBuffer.Length());
+			body.Write(outputBuffer.String(), outputBuffer.Length());
 		} else {
 			for (BHttpForm::Iterator it = fOptPostFields->GetIterator();
 				const BHttpFormData* currentField = it.Next();
 				) {
 				_EmitDebug(B_URL_PROTOCOL_DEBUG_TRANSFER_OUT,
 					it.MultipartHeader().String());
-				fSocket->Write(it.MultipartHeader().String(),
+				body.Write(it.MultipartHeader().String(),
 					it.MultipartHeader().Length());
 
 				switch (currentField->Type()) {
@@ -1357,7 +1959,7 @@ BHttpRequest::_SendPostData()
 						break;
 
 					case B_HTTPFORM_STRING:
-						fSocket->Write(currentField->String().String(),
+						body.Write(currentField->String().String(),
 							currentField->String().Length());
 						break;
 
@@ -1376,7 +1978,7 @@ BHttpRequest::_SendPostData()
 							readSize = upFile.Read(readBuffer,
 								sizeof(readBuffer));
 							while (readSize > 0) {
-								fSocket->Write(readBuffer, readSize);
+								body.Write(readBuffer, readSize);
 								sent += readSize;
 								if (fListener != NULL)
 									fListener->UploadProgress(this, sent,
@@ -1388,19 +1990,20 @@ BHttpRequest::_SendPostData()
 							break;
 						}
 					case B_HTTPFORM_BUFFER:
-						fSocket->Write(currentField->Buffer(),
+						body.Write(currentField->Buffer(),
 							currentField->BufferSize());
 						break;
 				}
 
-				fSocket->Write("\r\n", 2);
+				body.Write("\r\n", 2);
 			}
 
 			BString footer = fOptPostFields->GetMultipartFooter();
-			fSocket->Write(footer.String(), footer.Length());
+			body.Write(footer.String(), footer.Length());
 		}
 	} else if ((fRequestMethod == B_HTTP_POST || fRequestMethod == B_HTTP_PUT)
 		&& fOptInputData != NULL) {
+		announced = fOptInputDataSize;
 
 		// If the input data is seekable, we rewind it for each new request.
 		BPositionIO* seekableData
@@ -1423,20 +2026,22 @@ BHttpRequest::_SendPostData()
 				size_t hexLength = snprintf(hexSize, sizeof(hexSize), "%lx\r\n",
 					read);
 
-				fSocket->Write(hexSize, hexLength);
-				fSocket->Write(outputTempBuffer, read);
-				fSocket->Write("\r\n", 2);
+				body.Write(hexSize, hexLength);
+				body.Write(outputTempBuffer, read);
+				body.Write("\r\n", 2);
 			} else {
-				fSocket->Write(outputTempBuffer, read);
+				body.Write(outputTempBuffer, read);
 			}
 		}
 
 		if (fOptInputDataSize < 0) {
 			// Chunked transfer terminating sequence
-			fSocket->Write("0\r\n\r\n", 5);
+			body.Write("0\r\n\r\n", 5);
+			announced = body.written;
 		}
 	}
 
+	return !body.failed && body.written == announced;
 }
 
 

@@ -317,7 +317,6 @@ HttpTest::ProxyTest()
 		"Content-Length: 0\r\n"
 		"Accept: */*\r\n"
 		"Accept-Encoding: gzip\r\n"
-		"Connection: close\r\n"
 		"User-Agent: Services Kit (Haiku)\r\n"
 		"X-Forwarded-For: 127.0.0.1:PORT\r\n");
 	HttpHeaderMap expectedResponseHeaders;
@@ -390,7 +389,6 @@ HttpTest::UploadTest()
 		"Host: 127.0.0.1:PORT\r\n"
 		"Accept: */*\r\n"
 		"Accept-Encoding: gzip\r\n"
-		"Connection: close\r\n"
 		"User-Agent: Services Kit (Haiku)\r\n"
 		"Content-Type: multipart/form-data; boundary=<<BOUNDARY-ID>>\r\n"
 		"Content-Length: 1404\r\n"
@@ -468,7 +466,6 @@ HttpTest::AuthBasicTest()
 		"Host: 127.0.0.1:PORT\r\n"
 		"Accept: */*\r\n"
 		"Accept-Encoding: gzip\r\n"
-		"Connection: close\r\n"
 		"User-Agent: Services Kit (Haiku)\r\n"
 		"Referer: SCHEME://127.0.0.1:PORT/auth/basic/walter/secret\r\n"
 		"Authorization: Basic d2FsdGVyOnNlY3JldA==\r\n");
@@ -504,7 +501,6 @@ HttpTest::AuthDigestTest()
 		"Host: 127.0.0.1:PORT\r\n"
 		"Accept: */*\r\n"
 		"Accept-Encoding: gzip\r\n"
-		"Connection: close\r\n"
 		"User-Agent: Services Kit (Haiku)\r\n"
 		"Referer: SCHEME://127.0.0.1:PORT/auth/digest/walter/secret\r\n"
 		"Authorization: Digest username=\"walter\","
@@ -607,7 +603,6 @@ HttpTest::_GetTest(const BString& path)
 		"Host: 127.0.0.1:PORT\r\n"
 		"Accept: */*\r\n"
 		"Accept-Encoding: gzip\r\n"
-		"Connection: close\r\n"
 		"User-Agent: Services Kit (Haiku)\r\n");
 	HttpHeaderMap expectedResponseHeaders;
 	expectedResponseHeaders["Content-Encoding"] = "gzip";
