@@ -417,6 +417,9 @@ EndpointManager::SetPassive(TCPEndpoint* endpoint)
 	if (user != NULL && !_CanSharePort(endpoint, user))
 		return EADDRINUSE;
 
+	// it is still in there if connect() failed, see SetConnection()
+	fConnectionHash.RemoveUnchecked(endpoint);
+
 	endpoint->PeerAddress().SetTo(*passive);
 	fConnectionHash.Insert(endpoint);
 	return B_OK;

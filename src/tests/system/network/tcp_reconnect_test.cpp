@@ -121,6 +121,29 @@ main(int argc, char** argv)
 		}
 	}
 
+	// a socket whose connect() failed can still become a server
+	for (int i = 0; i < 100; i++) {
+		int server = socket(AF_INET, SOCK_STREAM, 0);
+		sockaddr_in own = chosen;
+		if (bind(server, (sockaddr*)&own, sizeof(own)) != 0)
+			fail("bind the server");
+		getsockname(server, (sockaddr*)&own, &length);
+		if (connect(server, (sockaddr*)&closed, sizeof(closed)) == 0
+			|| errno != ECONNREFUSED)
+			fail("connect() of the server to a closed port");
+		if (listen(server, 1) != 0)
+			fail("listen() after a failed connect()");
+		int other = socket(AF_INET, SOCK_STREAM, 0);
+		if (connect(other, (sockaddr*)&own, sizeof(own)) != 0)
+			fail("connect() to the server");
+		int accepted = accept(server, NULL, NULL);
+		if (accepted < 0)
+			fail("accept");
+		close(other);
+		close(accepted);
+		close(server);
+	}
+
 	printf("all passed\n");
 	return 0;
 }
