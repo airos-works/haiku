@@ -22,6 +22,7 @@ class InodeAllocator;
 class NodeGetter;
 class Transaction;
 class BlockRunBuffer;
+struct indirect_runs;
 
 
 
@@ -274,6 +275,10 @@ private:
 									data_stream* dataStream, block_run run,
 									off_t targetSize, int32* rest = NULL);
 
+			// finding the runs of the indirect range
+			const indirect_runs* _IndirectRuns() const;
+			void				_StreamChanged();
+
 			// moving the data stream
 			status_t			_WriteBufferedRuns(Transaction& transaction,
 									BlockRunBuffer& buffer,
@@ -301,6 +306,7 @@ private:
 			void*				fMap;
 			int32				fOpenCount;
 			bfs_inode			fNode;
+			mutable indirect_runs* fIndirectRuns;
 
 			off_t				fOldSize;
 			off_t				fOldLastModified;

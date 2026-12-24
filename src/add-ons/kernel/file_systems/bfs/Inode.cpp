@@ -12,6 +12,10 @@
 #include "BPlusTree.h"
 #include "Index.h"
 
+#ifndef FS_SHELL
+#	include <util/atomic.h>
+#endif
+
 
 #if BFS_TRACING && !defined(FS_SHELL) && !defined(_BOOT_MODE)
 namespace BFSInodeTracing {
@@ -198,6 +202,21 @@ private:
 			uint8*				fDataBuffer;
 	static const int32			kDataBufferSize = 32 * 1024;
 									// == 32 kB
+};
+
+
+/*!	The runs of the indirect range of a stream, in the order of their offsets,
+	as Inode::_IndirectRuns() decodes them.
+*/
+struct indirect_runs {
+	struct entry {
+		off_t		end;
+			// the offset in the stream behind this run
+		block_run	run;
+	};
+
+	int32			count;
+	entry			entries[0];
 };
 
 
@@ -503,7 +522,8 @@ Inode::Inode(Volume* volume, ino_t id)
 	fAttributes(NULL),
 	fCache(NULL),
 	fMap(NULL),
-	fOpenCount(0)
+	fOpenCount(0),
+	fIndirectRuns(NULL)
 {
 	PRINT(("Inode::Inode(volume = %p, id = %" B_PRIdINO ") @ %p\n",
 		volume, id, this));
@@ -539,7 +559,8 @@ Inode::Inode(Volume* volume, Transaction& transaction, ino_t id, mode_t mode,
 	fAttributes(NULL),
 	fCache(NULL),
 	fMap(NULL),
-	fOpenCount(0)
+	fOpenCount(0),
+	fIndirectRuns(NULL)
 {
 	PRINT(("Inode::Inode(volume = %p, transaction = %p, id = %" B_PRIdINO
 		") @ %p\n", volume, &transaction, id, this));
@@ -585,6 +606,7 @@ Inode::~Inode()
 	file_cache_delete(FileCache());
 	file_map_delete(Map());
 	delete fTree;
+	free(fIndirectRuns);
 
 	rw_lock_destroy(&fLock);
 	rw_lock_destroy(&fGapLock);
@@ -695,6 +717,7 @@ Inode::UpdateNodeFromDisk()
 		return status;
 	}
 
+	_StreamChanged();
 	memcpy(&fNode, node.Node(), sizeof(bfs_inode));
 	fNode.flags &= HOST_ENDIAN_TO_BFS_INT32(INODE_PERMANENT_FLAGS);
 	return B_OK;
@@ -1695,10 +1718,31 @@ Inode::FindBlockRun(off_t pos, block_run& run, off_t& offset) const
 			if (run.Length() != data->double_indirect.Length())
 				RETURN_ERROR(B_BAD_DATA);
 
-			offset = data->MaxIndirectRange() + (index * indirectSize)
+			offset = data->MaxIndirectRange() + ((off_t)index * indirectSize)
 				+ (current * directSize);
 		} else {
 			// access to indirect blocks
+
+			const indirect_runs* runs = _IndirectRuns();
+			if (runs != NULL) {
+				// find the first run that ends behind the position
+				int32 lower = 0;
+				int32 upper = runs->count;
+				while (lower < upper) {
+					int32 middle = (lower + upper) / 2;
+					if (runs->entries[middle].end > pos)
+						upper = middle;
+					else
+						lower = middle + 1;
+				}
+				if (lower == runs->count)
+					RETURN_ERROR(B_ERROR);
+
+				run = runs->entries[lower].run;
+				offset = runs->entries[lower].end
+					- ((uint32)run.Length() << fVolume->BlockShift());
+				return fVolume->ValidateBlockRun(run);
+			}
 
 			int32 runsPerBlock = fVolume->BlockSize() / sizeof(block_run);
 			off_t runBlockEnd = data->MaxDirectRange();
@@ -1752,6 +1796,102 @@ Inode::FindBlockRun(off_t pos, block_run& run, off_t& offset) const
 		return B_ENTRY_NOT_FOUND;
 	}
 	return fVolume->ValidateBlockRun(run);
+}
+
+
+/*!	Returns all runs of the indirect range of a tree, or NULL, if there are
+	none, or if they could not be retrieved.
+
+	FindBlockRun() is called for each node that an operation on the tree
+	touches. The index trees grow for years, in small steps, and so can have
+	several hundred runs: adding up their lengths each time was a good part of
+	the time that it took to create a file.
+	Regular files do not need this, they have the file map.
+
+	The inode must be locked. The array stays valid until the lock is released,
+	or the stream is changed.
+*/
+const indirect_runs*
+Inode::_IndirectRuns() const
+{
+	if (!IsContainer())
+		return NULL;
+
+#ifdef FS_SHELL
+	indirect_runs* runs = fIndirectRuns;
+#else
+	indirect_runs* runs = atomic_pointer_get(&fIndirectRuns);
+#endif
+	if (runs != NULL)
+		return runs;
+
+	const data_stream* data = &Node().data;
+	const int32 runsPerBlock = fVolume->BlockSize() / sizeof(block_run);
+	const off_t block = fVolume->ToBlock(data->indirect);
+	CachedBlock cached(fVolume);
+
+	// count them, to not keep more memory than necessary
+	int32 count = 0;
+	for (int32 i = 0; i < data->indirect.Length(); i++) {
+		if (cached.SetTo(block + i) != B_OK)
+			return NULL;
+
+		const block_run* array = (const block_run*)cached.Block();
+		int32 current = 0;
+		while (current < runsPerBlock && !array[current].IsZero())
+			current++;
+
+		count += current;
+		if (current < runsPerBlock)
+			break;
+	}
+	if (count == 0)
+		return NULL;
+
+	runs = (indirect_runs*)malloc(sizeof(indirect_runs)
+		+ count * sizeof(indirect_runs::entry));
+	if (runs == NULL)
+		return NULL;
+
+	off_t end = data->MaxDirectRange();
+	for (int32 i = 0; i < count; i++) {
+		if (i % runsPerBlock == 0
+			&& cached.SetTo(block + i / runsPerBlock) != B_OK) {
+			free(runs);
+			return NULL;
+		}
+
+		const block_run& run
+			= ((const block_run*)cached.Block())[i % runsPerBlock];
+		end += (uint32)run.Length() << fVolume->BlockShift();
+		runs->entries[i].end = end;
+		runs->entries[i].run = run;
+	}
+	runs->count = count;
+
+#ifdef FS_SHELL
+	fIndirectRuns = runs;
+#else
+	// Another reader may have been faster
+	indirect_runs* other = atomic_pointer_test_and_set(&fIndirectRuns, runs,
+		(indirect_runs*)NULL);
+	if (other != NULL) {
+		free(runs);
+		return other;
+	}
+#endif
+	return runs;
+}
+
+
+/*!	Must be called whenever the runs of the stream change; the inode must be
+	write locked, if others can see it already.
+*/
+void
+Inode::_StreamChanged()
+{
+	free(fIndirectRuns);
+	fIndirectRuns = NULL;
 }
 
 
@@ -1992,6 +2132,8 @@ Inode::_AddBlockRun(Transaction& transaction, data_stream* dataStream,
 	block_run run, off_t targetSize, int32* rest)
 {
 	status_t status;
+
+	_StreamChanged();
 
 	if (rest)
 		*rest = 0;
@@ -2549,6 +2691,8 @@ Inode::_ShrinkStream(Transaction& transaction, off_t size)
 {
 	data_stream* data = &Node().data;
 	status_t status;
+
+	_StreamChanged();
 
 	if (data->MaxDoubleIndirectRange() > size) {
 		off_t* maxDoubleIndirect = &data->max_double_indirect_range;
@@ -3127,6 +3271,7 @@ Inode::MoveStream()
 
 	_FreeIndirectBlocks(transaction, &fNode.data);
 
+	_StreamChanged();
 	fNode.data = newStream;
 	status = WriteBack(transaction);
 	if (status != B_OK)
