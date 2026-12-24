@@ -370,9 +370,50 @@ BOutlineListView::RemoveItems(int32 fullListIndex, int32 count)
 	if (fullListIndex < 0)
 		return false;
 
-	// TODO: very bad for performance!!
-	while (count--)
-		BOutlineListView::RemoveItem(fullListIndex);
+	// Find the range that goes. This has the same result as calling
+	// RemoveItem() "count" times, and that deletes the subitems of an item, but
+	// only if the item is visible.
+	const int32 fullCount = FullListCountItems();
+	int32 fullListEnd = fullListIndex;
+	int32 visibleIndex = -1;
+	int32 visibleCount = 0;
+	BList subItems;
+	while (count-- > 0 && fullListEnd < fullCount) {
+		BListItem* item = FullListItemAt(fullListEnd++);
+		if (!item->IsItemVisible())
+			continue;
+
+		if (visibleCount++ == 0)
+			visibleIndex = IndexOf(item);
+
+		while (fullListEnd < fullCount) {
+			BListItem* subItem = FullListItemAt(fullListEnd);
+			if (subItem->OutlineLevel() <= item->OutlineLevel())
+				break;
+
+			if (subItem->IsItemVisible())
+				visibleCount++;
+			subItems.AddItem(subItem);
+			fullListEnd++;
+		}
+	}
+
+	fFullList.RemoveItems(fullListIndex, fullListEnd - fullListIndex);
+
+	// The item before the range might have lost its last subitem, or got those
+	// of an invisible item that was removed.
+	if (fullListIndex > 0) {
+		BListItem* previous = FullListItemAt(fullListIndex - 1);
+		BListItem* next = FullListItemAt(fullListIndex);
+		previous->fHasSubitems = next != NULL
+			&& next->OutlineLevel() > previous->OutlineLevel();
+	}
+
+	if (visibleCount > 0)
+		BListView::RemoveItems(visibleIndex, visibleCount);
+
+	for (int32 i = 0; i < subItems.CountItems(); i++)
+		delete (BListItem*)subItems.ItemAt(i);
 
 	return true;
 }

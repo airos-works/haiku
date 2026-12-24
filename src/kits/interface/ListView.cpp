@@ -1025,20 +1025,58 @@ BListView::RemoveItem(BListItem* item)
 bool
 BListView::RemoveItems(int32 index, int32 count)
 {
-	if (index >= fList.CountItems())
-		index = -1;
-
-	if (index < 0)
+	if (index < 0 || index >= fList.CountItems())
 		return false;
 
-	if (fAnchorIndex != -1 && index < fAnchorIndex)
+	count = std::min(count, fList.CountItems() - index);
+	if (count <= 0)
+		return true;
+
+	const int32 end = index + count;
+
+	// The removed items lose their selection, as in RemoveItem().
+	bool selectionChanged = false;
+	if (fFirstSelected != -1) {
+		const int32 last = std::min(end - 1, fLastSelected);
+		for (int32 i = std::max(index, fFirstSelected); i <= last; i++) {
+			BListItem* item = ItemAt(i);
+			if (item->IsSelected()) {
+				item->Deselect();
+				selectionChanged = true;
+			}
+		}
+	}
+
+	if (fAnchorIndex >= end)
+		fAnchorIndex -= count;
+	else if (fAnchorIndex > index)
 		fAnchorIndex = index;
 
 	fList.RemoveItems(index, count);
-	if (index < fList.CountItems())
-		_RecalcItemTops(index);
+
+	if (fFirstSelected >= end)
+		fFirstSelected -= count;
+	else if (fFirstSelected >= index)
+		fFirstSelected = _CalcFirstSelected(index);
+
+	if (fLastSelected >= end)
+		fLastSelected -= count;
+	else if (fLastSelected >= index)
+		fLastSelected = _CalcLastSelected(index - 1);
+
+	if (fFirstSelected == -1 || fLastSelected == -1)
+		fFirstSelected = fLastSelected = -1;
+
+	_RecalcItemTops(index);
 
 	Invalidate();
+	_FixupScrollBar();
+
+	if (selectionChanged) {
+		SelectionChanged();
+		InvokeNotify(fSelectMessage, B_CONTROL_MODIFIED);
+	}
+
 	return true;
 }
 
