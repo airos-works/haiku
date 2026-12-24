@@ -170,6 +170,8 @@ scheduler_enqueue_in_run_queue(Thread *thread)
 
 	if (threadData->ShouldCancelPenalty())
 		threadData->CancelPenalty();
+	else
+		threadData->CancelAdditionalPenalty();
 
 	enqueue(thread, true);
 }

@@ -54,6 +54,7 @@ public:
 
 	inline	void		CancelPenalty();
 	inline	bool		ShouldCancelPenalty() const;
+	inline	void		CancelAdditionalPenalty();
 	// it used up its quanta since it last waited for something long enough
 	inline	bool		IsPenalized() const	{ return fPriorityPenalty > 0; }
 
@@ -287,6 +288,28 @@ ThreadData::ShouldCancelPenalty() const
 	if (fCore == NULL)
 		return false;
 	return system_time() - fWentSleep > gCurrentMode->base_quantum / 2;
+}
+
+
+/*!	The additional penalty takes busy threads down to priority 1 and back in
+	turns, so that each gets to run while others are busy as well. It is not
+	for a thread that waited, however short: that made room by itself. It used
+	to keep the priority it happened to have, and one that worked for 300 us
+	and waited for 200 in turns, a thread playing video or answering requests,
+	woke up at priority 1 every few times. It could not preempt a background
+	thread then and was milliseconds late.
+	What it used up counts still (fPriorityPenalty): a thread that keeps a
+	processor busy but for short waits does not get ahead of others like it.
+*/
+inline void
+ThreadData::CancelAdditionalPenalty()
+{
+	SCHEDULER_ENTER_FUNCTION();
+
+	if (fAdditionalPenalty != 0) {
+		fAdditionalPenalty = 0;
+		_ComputeEffectivePriority();
+	}
 }
 
 
