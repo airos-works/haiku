@@ -1012,7 +1012,7 @@ net_protocol_module_info sTCPModule = {
 		0,
 		tcp_std_ops
 	},
-	0,
+	NET_PROTOCOL_STREAM_QUEUE,
 
 	tcp_init_protocol,
 	tcp_uninit_protocol,

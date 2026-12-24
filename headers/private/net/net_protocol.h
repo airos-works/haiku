@@ -63,6 +63,10 @@ typedef struct net_protocol {
 
 // net_protocol_module_info::flags field
 #define NET_PROTOCOL_ATOMIC_MESSAGES 0x01
+#define NET_PROTOCOL_STREAM_QUEUE	0x02
+	// send_avail() is the free space of a send queue that holds
+	// net_socket::send::buffer_size bytes of a stream: a non-blocking send only
+	// gets as much data as fits (see net_socket_send_low_water())
 
 
 struct net_protocol_module_info {

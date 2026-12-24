@@ -100,6 +100,7 @@ private:
 			status_t	_Disconnect(bool closing);
 			ssize_t		_AvailableData() const;
 			void		_NotifyReader();
+			void		_NotifyWriter();
 			bool		_ShouldReceive() const;
 			status_t	_ClosedSendStatus() const;
 			status_t	_ConnectStatus(status_t status);

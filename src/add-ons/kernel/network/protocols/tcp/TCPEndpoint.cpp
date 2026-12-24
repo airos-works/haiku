@@ -1069,7 +1069,10 @@ TCPEndpoint::SendData(net_buffer *buffer)
 	}
 
 	while (left > 0) {
-		while (fSendQueue.Free() < socket->send.low_water_mark) {
+		// (an SO_SNDLOWAT of 0 still needs room for a byte to go on)
+		while (fSendQueue.Free() < min_c(
+				max_c((size_t)socket->send.low_water_mark, (size_t)1),
+				fSendQueue.Size())) {
 			// initiate a send before waiting
 			_SendQueued();
 
@@ -1141,7 +1144,7 @@ TCPEndpoint::SendAvailable()
 		available = fSendQueue.Free();
 	else if (is_establishing(fState))
 		available = 0;
-	else if ((fFlags & FLAG_CAN_NOTIFY) != 0)
+	else if ((fFlags & (FLAG_CAN_NOTIFY | FLAG_WAS_ESTABLISHED)) != 0)
 		available = EPIPE;
 
 	TRACE("SendAvailable(): %" B_PRIdSSIZE, available);
@@ -1314,6 +1317,8 @@ TCPEndpoint::SetSendBufferSize(size_t length)
 	MutexLocker _(fLock);
 	fSendQueue.SetMaxBytes(length);
 	fFlags &= ~FLAG_AUTO_SEND_BUFFER_SIZE;
+	if (is_writable(fState))
+		_NotifyWriter();
 	return B_OK;
 }
 
@@ -2482,6 +2487,19 @@ TCPEndpoint::_NotifyReader()
 {
 	fReceiveCondition.NotifyAll();
 	gSocketModule->notify(socket, B_SELECT_READ, _AvailableData());
+}
+
+
+/*!	Wakes whoever waits for room in the send queue, if there is enough of it.
+	SO_SNDLOWAT may be changed at any time, so that is what send() goes by.
+*/
+void
+TCPEndpoint::_NotifyWriter()
+{
+	const size_t available = fSendQueue.Free();
+	if (available >= net_socket_send_low_water(socket))
+		fSendCondition.NotifyAll();
+	gSocketModule->notify(socket, B_SELECT_WRITE, available);
 }
 
 
@@ -4246,9 +4264,9 @@ TCPEndpoint::_Acknowledged(tcp_segment_header& segment)
 		_UpdateSendBuffer();
 
 		if (is_writable(fState)) {
-			// notify threads waiting on the socket to become writable again
-			fSendCondition.NotifyAll();
-			gSocketModule->notify(socket, B_SELECT_WRITE, fSendQueue.Free());
+			// notify threads waiting on the socket to become writable again,
+			// once it is worth it
+			_NotifyWriter();
 		} else if (fSendQueue.Used() == 0) {
 			// a close() lingering for the queue to drain waits for this;
 			// it slept out the whole linger time before
