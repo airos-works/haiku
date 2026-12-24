@@ -487,13 +487,16 @@ AHCIPort::Interrupt()
 	if (is & PORT_INT_ERROR)
 		InterruptErrorHandler(is);
 
-	uint32 ci = fRegs->ci;
+	acquire_spinlock(&fSpinlock);
+
+	// Read with the lock held: a command that another CPU starts after this was
+	// read would look like it was done already.
+	const uint32 ci = fRegs->ci;
 
 	RWTRACE("[%lld] %ld AHCIPort::Interrupt port %d, fCommandsActive 0x%08"
 		B_PRIx32 ", is 0x%08" B_PRIx32 ", ci 0x%08" B_PRIx32 "\n",
 		system_time(), find_thread(NULL), fIndex, fCommandsActive, is, ci);
 
-	acquire_spinlock(&fSpinlock);
 	if ((fCommandsActive & 1) && !(ci & 1)) {
 		fCommandsActive &= ~1;
 		release_sem_etc(fResponseSem, 1, B_DO_NOT_RESCHEDULE);
