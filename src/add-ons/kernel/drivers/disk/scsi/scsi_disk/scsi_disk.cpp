@@ -167,50 +167,59 @@ trim_device(das_driver_info* device, fs_trim_data* trimData)
 
 	trimData->trimmed_size = 0;
 
+	const uint32 blockSize = device->block_size;
+	if (blockSize == 0)
+		return B_DEV_NO_MEDIA;
+
 	scsi_ccb* request = device->scsi->alloc_ccb(device->scsi_device);
 	if (request == NULL)
 		return B_NO_MEMORY;
 
 	scsi_block_range* blockRanges = (scsi_block_range*)
 		malloc(trimData->range_count * sizeof(*blockRanges));
-	if (blockRanges == NULL)
+	if (blockRanges == NULL) {
+		device->scsi->free_ccb(request);
 		return B_NO_MEMORY;
+	}
 
 	MemoryDeleter deleter(blockRanges);
 
+	// Only blocks that are completely in a range may be trimmed, the others
+	// contain other data as well. What is left of a range may be nothing.
+	uint32 blockRangeCount = 0;
 	for (uint32 i = 0; i < trimData->range_count; i++) {
-		uint64 startBytes = trimData->ranges[i].offset;
-		uint64 sizeBytes = trimData->ranges[i].size;
-		uint32 blockSize = device->block_size;
+		const uint64 offset = trimData->ranges[i].offset;
+		const uint64 size = min_c(trimData->ranges[i].size,
+			UINT64_MAX - offset);
 
-		// Align to a block boundary so we don't discard blocks
-		// that could also contain some other data
-		uint64 blockOffset = startBytes % blockSize;
-		if (blockOffset == 0) {
-			blockRanges[i].lba = startBytes / blockSize;
-			blockRanges[i].size = sizeBytes / blockSize;
-		} else {
-			blockRanges[i].lba = startBytes / blockSize + 1;
-			blockRanges[i].size = (sizeBytes - (blockSize - blockOffset))
-				/ blockSize;
-		}
-	}
+		const uint64 lba = offset / blockSize
+			+ (offset % blockSize != 0 ? 1 : 0);
+		const uint64 endLba = (offset + size) / blockSize;
+		if (endLba <= lba)
+			continue;
 
-	// Check ranges against device capacity and make them fit
-	for (uint32 i = 0; i < trimData->range_count; i++) {
-		if (blockRanges[i].lba >= device->capacity) {
+		if (lba >= device->capacity) {
 			dprintf("trim_device(): range offset (LBA) %" B_PRIu64
-				" exceeds device capacity %" B_PRIu64 "\n",
-				blockRanges[i].lba, device->capacity);
+				" exceeds device capacity %" B_PRIu64 "\n", lba,
+				device->capacity);
+			device->scsi->free_ccb(request);
 			return B_BAD_VALUE;
 		}
-		uint64 maxSize = device->capacity - blockRanges[i].lba;
-		blockRanges[i].size = min_c(blockRanges[i].size, maxSize);
+
+		blockRanges[blockRangeCount].lba = lba;
+		blockRanges[blockRangeCount].size
+			= min_c(endLba, device->capacity) - lba;
+		blockRangeCount++;
 	}
 
-	uint64 trimmedBlocks;
+	if (blockRangeCount == 0) {
+		device->scsi->free_ccb(request);
+		return B_OK;
+	}
+
+	uint64 trimmedBlocks = 0;
 	status_t status = sSCSIPeripheral->trim_device(device->scsi_periph_device,
-		request, blockRanges, trimData->range_count, &trimmedBlocks);
+		request, blockRanges, blockRangeCount, &trimmedBlocks);
 
 	device->scsi->free_ccb(request);
 	// Some blocks may have been trimmed even if trim_device returns a failure
