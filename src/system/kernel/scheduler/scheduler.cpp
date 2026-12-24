@@ -203,13 +203,17 @@ scheduler_set_thread_priority(Thread *thread, int32 priority)
 
 	if (thread->state != B_THREAD_READY) {
 		if (thread->state == B_THREAD_RUNNING) {
-			ASSERT(threadData->Core() != NULL);
-
 			ASSERT(thread->cpu != NULL);
 			CPUEntry* cpu = &gCPUEntries[thread->cpu->cpu_num];
 
-			CoreCPUHeapLocker _(threadData->Core());
-			cpu->UpdatePriority(priority);
+			// The CPU may have been disabled and not have switched to its idle
+			// thread yet: then it is not in the heap anymore, and the thread
+			// may have no core. (That does not change while we hold the scheduler
+			// mode lock.)
+			if (!thread->cpu->disabled) {
+				CoreCPUHeapLocker _(cpu->Core());
+				cpu->UpdatePriority(priority);
+			}
 		}
 
 		return oldPriority;
