@@ -969,6 +969,9 @@ device_removed(net_device* device)
 }
 
 
+/*!	Hands \a buffer to the receive queue of the \a device's interface. If this
+	fails, the buffer still belongs to the caller.
+*/
 status_t
 device_enqueue_buffer(net_device* device, net_buffer* buffer)
 {
@@ -977,12 +980,8 @@ device_enqueue_buffer(net_device* device, net_buffer* buffer)
 		return B_DEVICE_NOT_FOUND;
 
 	status_t status = interface->deframe_func(interface->device, buffer);
-	if (status != B_OK) {
-		gNetBufferModule.free(buffer);
-		return status;
-	}
-
-	status = fifo_enqueue_buffer(&interface->receive_queue, buffer);
+	if (status == B_OK)
+		status = fifo_enqueue_buffer(&interface->receive_queue, buffer);
 
 	put_device_interface(interface);
 	return status;
