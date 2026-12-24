@@ -478,6 +478,8 @@ MessageDeliverer::MessageDeliverer()
 	: fLock("message deliverer"),
 	  fTargetPorts(NULL),
 	  fDelivererThread(-1),
+	  fRetrySemaphore(-1),
+	  fRetryPending(false),
 	  fTerminating(false)
 {
 }
@@ -486,6 +488,10 @@ MessageDeliverer::MessageDeliverer()
 MessageDeliverer::~MessageDeliverer()
 {
 	fTerminating = true;
+
+	// wakes the deliverer thread, if there is nothing to retry
+	if (fRetrySemaphore >= 0)
+		delete_sem(fRetrySemaphore);
 
 	if (fDelivererThread >= 0) {
 		int32 result;
@@ -503,6 +509,10 @@ MessageDeliverer::Init()
 	fTargetPorts = new(nothrow) TargetPortMap;
 	if (!fTargetPorts)
 		return B_NO_MEMORY;
+
+	fRetrySemaphore = create_sem(0, "message deliverer retry");
+	if (fRetrySemaphore < 0)
+		return fRetrySemaphore;
 
 	// spawn the deliverer thread
 	fDelivererThread = spawn_thread(MessageDeliverer::_DelivererThreadEntry,
@@ -698,6 +708,10 @@ MessageDeliverer::DeliverMessage(const void *messageData, int32 messageSize,
 
 		// add the message
 		status_t error = port->PushMessage(messageRef, token);
+		if (error == B_OK && !fRetryPending) {
+			fRetryPending = true;
+			release_sem(fRetrySemaphore);
+		}
 		_PutTargetPort(port);
 		if (error != B_OK)
 			return error;
@@ -794,31 +808,54 @@ int32
 MessageDeliverer::_DelivererThread()
 {
 	while (!fTerminating) {
-		snooze(kRetryDelay);
-		if (fTerminating)
+		// Nearly always every message could be delivered right away, and there
+		// is nothing to do until one had to be queued.
+		status_t status;
+		do {
+			status = acquire_sem(fRetrySemaphore);
+		} while (status == B_INTERRUPTED);
+		if (status != B_OK)
 			break;
 
-		// iterate through all target ports and try sending the messages
-		BAutolock _(fLock);
-		for (TargetPortMap::iterator it = fTargetPorts->begin();
-			 it != fTargetPorts->end();) {
-			TargetPort *port = it->second;
-
-			// try sending all messages; any error but a full port probably
-			// means that the port is gone
-			status_t error = _SendQueuedMessages(port);
-			bool portError = error != B_OK && error != B_WOULD_BLOCK;
-
-			// next port
-			if (portError || port->IsEmpty()) {
-				TargetPortMap::iterator oldIt = it;
-				++it;
-				delete port;
-				fTargetPorts->erase(oldIt);
-			} else
-				++it;
+		while (!fTerminating) {
+			snooze(kRetryDelay);
+			if (fTerminating || !_RetryQueuedMessages())
+				break;
 		}
 	}
 
 	return 0;
+}
+
+
+/*!	\brief Tries to send the queued messages of all target ports.
+
+	\return \c true, if there are still messages left to be sent.
+*/
+bool
+MessageDeliverer::_RetryQueuedMessages()
+{
+	BAutolock _(fLock);
+
+	for (TargetPortMap::iterator it = fTargetPorts->begin();
+		 it != fTargetPorts->end();) {
+		TargetPort *port = it->second;
+
+		// try sending all messages; any error but a full port probably
+		// means that the port is gone
+		status_t error = _SendQueuedMessages(port);
+		bool portError = error != B_OK && error != B_WOULD_BLOCK;
+
+		// next port
+		if (portError || port->IsEmpty()) {
+			TargetPortMap::iterator oldIt = it;
+			++it;
+			delete port;
+			fTargetPorts->erase(oldIt);
+		} else
+			++it;
+	}
+
+	fRetryPending = !fTargetPorts->empty();
+	return fRetryPending;
 }

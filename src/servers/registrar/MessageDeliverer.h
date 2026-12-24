@@ -90,12 +90,15 @@ private:
 
 	static int32 _DelivererThreadEntry(void *data);
 	int32 _DelivererThread();
+	bool _RetryQueuedMessages();
 
 	static MessageDeliverer	*sDeliverer;
 
 	BLocker			fLock;
 	TargetPortMap	*fTargetPorts;
 	thread_id		fDelivererThread;
+	sem_id			fRetrySemaphore;
+	bool			fRetryPending;
 	volatile bool	fTerminating;
 };
 
