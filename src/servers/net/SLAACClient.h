@@ -46,6 +46,12 @@ private:
 				bool			inUse;
 			};
 
+			struct LoggedAdvert {
+				in6_addr		from;
+				uint16			lifetime;
+				uint8			flags;
+			};
+
 	static	status_t			_Thread(void* data);
 			status_t			_Run();
 			status_t			_EnsureLinkLocal(BNetworkInterface& interface);
@@ -76,6 +82,8 @@ private:
 			void				_UpdateRouter(const sockaddr_in6& router,
 									uint16 lifetime, uint8 flags, uint32 ifIndex);
 			void				_ExpireRouters();
+			bool				_IsNewAdvert(const in6_addr& from,
+									uint16 lifetime, uint8 flags);
 			void				_SelectDefaultRouter(uint32 ifIndex,
 									const char* why);
 
@@ -91,6 +99,8 @@ private:
 			RouterRecord		fRouters[4];
 			PrefixRecord		fPrefixes[8];
 			DnsRecord			fDnsServers[8];
+			LoggedAdvert		fLoggedAdverts[8];
+			uint32				fLoggedAdvertCount;
 };
 
 
