@@ -70,6 +70,8 @@ typedef DoublyLinkedListLink<cached_block> block_link;
 struct cached_block {
 	cached_block*	next;			// next in hash
 	cached_block*	transaction_next;
+	cached_block*	touched_next;
+		// next in the transaction's list of touched blocks
 	block_link		link;
 	off_t			block_number;
 	void*			current_data;
@@ -79,13 +81,9 @@ struct cached_block {
 		// When in a transaction, this contains the original data from before
 		// the transaction.
 	void*			parent_data;
-		// This is a lazily alloced buffer that represents the contents of the
-		// block in the parent transaction. It may point to current_data if the
-		// contents have been changed only in the parent transaction, or, if the
-		// block has been changed in the current sub transaction already, to a
-		// new block containing the contents changed in the parent transaction.
-		// If this is NULL, the block has not been changed in the parent
-		// transaction at all.
+		// The contents of the block in the parent transaction, if both the
+		// parent (in_parent is set) and the current sub transaction changed
+		// it. Otherwise NULL.
 #if BLOCK_CACHE_DEBUG_CHANGED
 	void*			compare;
 #endif
@@ -104,6 +102,13 @@ struct cached_block {
 	bool			busy_writing_copy : 1;
 		// The block writer writes a copy of the data: a transaction can
 		// change the block meanwhile.
+	bool			touched : 1;
+		// Changed or discarded since the last sub transaction was started
+		// (or since the transaction was, without any): the block is in the
+		// touched list of its transaction.
+	bool			in_parent : 1;
+		// Changed in the transaction before its current sub transaction was
+		// started.
 	cache_transaction* transaction;
 		// This is the current active transaction, if any, the block is
 		// currently in (meaning was changed as a part of it).
@@ -260,7 +265,6 @@ struct block_cache : DoublyLinkedListLinkImpl<block_cache> {
 	void*			Allocate();
 	void			FreeBlock(cached_block* block);
 	cached_block*	NewBlock(off_t blockNumber);
-	void			FreeBlockParentData(cached_block* block);
 
 	void			RemoveUnusedBlocks(int32 count, int32 minSecondsOld = 0);
 	void			RemoveBlock(cached_block* block);
@@ -281,6 +285,9 @@ struct cache_transaction {
 	int32			main_num_blocks;
 	int32			sub_num_blocks;
 	cached_block*	first_block;
+	cached_block*	first_touched;
+		// What the current sub transaction changed or discarded. Starting the
+		// next one has to visit only these, not all blocks of the transaction.
 	block_list		blocks;
 	ListenerList	listeners;
 	bool			open;
@@ -1113,6 +1120,7 @@ cache_transaction::cache_transaction()
 	main_num_blocks = 0;
 	sub_num_blocks = 0;
 	first_block = NULL;
+	first_touched = NULL;
 	open = true;
 	has_sub_transaction = false;
 	last_used = system_time();
@@ -1225,6 +1233,35 @@ supersede_blocks_in_previous_transaction(block_cache* cache,
 	}
 
 	return writer.Write();
+}
+
+
+/*!	Notes that the current sub transaction (or the transaction, as long as it
+	has none) has changed or discarded the \a block, which must be part of it.
+*/
+static inline void
+touch_block(cache_transaction* transaction, cached_block* block)
+{
+	if (block->touched)
+		return;
+
+	block->touched = true;
+	block->touched_next = transaction->first_touched;
+	transaction->first_touched = block;
+}
+
+
+/*!	Resets what a block notes about its transaction, when it leaves that, or
+	the transaction ends.
+*/
+static inline void
+block_left_transaction(cached_block* block)
+{
+	block->transaction_next = NULL;
+	block->touched_next = NULL;
+	block->transaction = NULL;
+	block->touched = false;
+	block->in_parent = false;
 }
 
 
@@ -1941,6 +1978,7 @@ block_cache::NewBlock(off_t blockNumber)
 	block->ref_count = 0;
 	block->last_accessed = 0;
 	block->transaction_next = NULL;
+	block->touched_next = NULL;
 	block->transaction = block->previous_transaction = NULL;
 	block->original_data = NULL;
 	block->parent_data = NULL;
@@ -1953,21 +1991,13 @@ block_cache::NewBlock(off_t blockNumber)
 	block->busy_reading_waiters = false;
 	block->busy_writing_waiters = false;
 	block->busy_writing_copy = false;
+	block->touched = false;
+	block->in_parent = false;
 #if BLOCK_CACHE_DEBUG_CHANGED
 	block->compare = NULL;
 #endif
 
 	return block;
-}
-
-
-void
-block_cache::FreeBlockParentData(cached_block* block)
-{
-	ASSERT(block->parent_data != NULL);
-	if (block->parent_data != block->current_data)
-		Free(block->parent_data);
-	block->parent_data = NULL;
 }
 
 
@@ -2025,13 +2055,11 @@ block_cache::DiscardBlock(cached_block* block)
 	ASSERT(block->discard);
 	ASSERT(block->previous_transaction == NULL);
 
-	if (block->parent_data != NULL)
-		FreeBlockParentData(block);
+	Free(block->parent_data);
+	block->parent_data = NULL;
 
-	if (block->original_data != NULL) {
-		Free(block->original_data);
-		block->original_data = NULL;
-	}
+	Free(block->original_data);
+	block->original_data = NULL;
 
 	RemoveBlock(block);
 }
@@ -2437,6 +2465,7 @@ get_writable_cached_block(block_cache* cache, off_t blockNumber,
 		&& (transactionID == -1 || !block->busy_writing_copy))
 		wait_for_busy_writing_block(cache, block);
 
+	const bool wasDiscarded = block->discard;
 	block->discard = false;
 
 	// if there is no transaction support, we just return the current block
@@ -2503,11 +2532,10 @@ get_writable_cached_block(block_cache* cache, off_t blockNumber,
 		transaction->first_block = block;
 		transaction->num_blocks++;
 	}
-	if (transaction != NULL)
-		transaction->last_used = system_time();
-
-	bool wasUnchanged = block->original_data == NULL
-		|| block->previous_transaction != NULL;
+	transaction->last_used = system_time();
+	if (transaction->has_sub_transaction && (!block->touched || wasDiscarded))
+		transaction->sub_num_blocks++;
+	touch_block(transaction, block);
 
 	if (!(allocated && cleared) && block->original_data == NULL) {
 		// we already have data, so we need to preserve it
@@ -2527,7 +2555,8 @@ get_writable_cached_block(block_cache* cache, off_t blockNumber,
 		rw_lock_write_lock(&cache->lock);
 		mark_block_unbusy_reading(cache, block);
 	}
-	if (block->parent_data == block->current_data) {
+	if (transaction->has_sub_transaction && block->in_parent
+		&& block->parent_data == NULL) {
 		// remember any previous contents for the parent transaction
 		block->parent_data = cache->Allocate();
 		if (block->parent_data == NULL) {
@@ -2546,11 +2575,7 @@ get_writable_cached_block(block_cache* cache, off_t blockNumber,
 
 		rw_lock_write_lock(&cache->lock);
 		mark_block_unbusy_reading(cache, block);
-
-		transaction->sub_num_blocks++;
-	} else if (transaction != NULL && transaction->has_sub_transaction
-		&& block->parent_data == NULL && wasUnchanged)
-		transaction->sub_num_blocks++;
+	}
 
 	if (cleared) {
 		mark_block_busy_reading(cache, block);
@@ -3378,18 +3403,27 @@ cache_end_transaction(void* _cache, int32 id,
 		}
 		if (block->parent_data != NULL) {
 			ASSERT(transaction->has_sub_transaction);
-			cache->FreeBlockParentData(block);
+			cache->Free(block->parent_data);
+			block->parent_data = NULL;
 		}
 
 		// move the block to the previous transaction list
 		transaction->blocks.Add(block);
 
 		block->previous_transaction = transaction;
-		block->transaction_next = NULL;
-		block->transaction = NULL;
+		block_left_transaction(block);
 	}
 
+	transaction->first_block = NULL;
+	transaction->first_touched = NULL;
 	transaction->open = false;
+	if (transaction->num_blocks == 0) {
+		// All blocks were discarded: nobody will write the last one
+		notify_transaction_listeners(cache, transaction,
+			TRANSACTION_WRITTEN);
+		cache->transaction_hash.Remove(transaction);
+		delete_transaction(cache, transaction);
+	}
 	return B_OK;
 }
 
@@ -3426,11 +3460,10 @@ cache_abort_transaction(void* _cache, int32 id)
 			cache->Free(block->original_data);
 			block->original_data = NULL;
 		}
-		if (transaction->has_sub_transaction && block->parent_data != NULL)
-			cache->FreeBlockParentData(block);
+		cache->Free(block->parent_data);
+		block->parent_data = NULL;
 
-		block->transaction_next = NULL;
-		block->transaction = NULL;
+		block_left_transaction(block);
 		block->discard = false;
 		if (block->previous_transaction == NULL)
 			block->is_dirty = false;
@@ -3485,6 +3518,11 @@ cache_detach_sub_transaction(void* _cache, int32 id,
 		return B_NO_MEMORY;
 	}
 
+	// The blocks are counted here: a block that the parent discarded and the
+	// sub transaction uses again is no longer one of the parent's, though it
+	// was when main_num_blocks was set.
+	int32 parentBlocks = 0;
+
 	cached_block* last = NULL;
 	cached_block* next;
 	for (cached_block* block = transaction->first_block; block != NULL;
@@ -3494,31 +3532,28 @@ cache_detach_sub_transaction(void* _cache, int32 id,
 
 		if (block->discard) {
 			cache->DiscardBlock(block);
-			transaction->main_num_blocks--;
 			continue;
 		}
 
-		if (block->parent_data != NULL) {
-			// The block changed in the parent - free the original data, since
-			// they will be replaced by what is in current.
-			ASSERT(block->original_data != NULL);
-			cache->Free(block->original_data);
+		const bool inParent = block->in_parent;
+		const bool inSub = block->touched;
+		block_left_transaction(block);
 
-			if (block->parent_data != block->current_data) {
-				// The block had been changed in both transactions
-				block->original_data = block->parent_data;
-			} else {
-				// The block has only been changed in the parent
-				block->original_data = NULL;
-			}
+		if (inParent) {
+			// The original data will be replaced by what the parent made of
+			// the block, which is its current data unless the sub transaction
+			// changed it as well.
+			cache->Free(block->original_data);
+			block->original_data = block->parent_data;
 			block->parent_data = NULL;
 
 			// move the block to the previous transaction list
 			transaction->blocks.Add(block);
 			block->previous_transaction = transaction;
+			parentBlocks++;
 		}
 
-		if (block->original_data != NULL) {
+		if (inSub) {
 			// This block had been changed in the current sub transaction,
 			// we need to move this block over to the new transaction.
 			ASSERT(block->parent_data == NULL);
@@ -3529,22 +3564,29 @@ cache_detach_sub_transaction(void* _cache, int32 id,
 				last->transaction_next = block;
 
 			block->transaction = newTransaction;
+			newTransaction->num_blocks++;
+			touch_block(newTransaction, block);
 			last = block;
-		} else
-			block->transaction = NULL;
-
-		block->transaction_next = NULL;
+		}
 	}
 
-	newTransaction->num_blocks = transaction->sub_num_blocks;
-
+	transaction->first_block = NULL;
+	transaction->first_touched = NULL;
 	transaction->open = false;
 	transaction->has_sub_transaction = false;
-	transaction->num_blocks = transaction->main_num_blocks;
+	transaction->num_blocks = parentBlocks;
 	transaction->sub_num_blocks = 0;
 
 	cache->transaction_hash.Insert(newTransaction);
 	cache->last_transaction = newTransaction;
+
+	if (transaction->num_blocks == 0) {
+		// All blocks of the parent were discarded
+		notify_transaction_listeners(cache, transaction,
+			TRANSACTION_WRITTEN);
+		cache->transaction_hash.Remove(transaction);
+		delete_transaction(cache, transaction);
+	}
 
 	return newTransaction->id;
 }
@@ -3577,7 +3619,7 @@ cache_abort_sub_transaction(void* _cache, int32 id)
 	for (; block != NULL; block = next) {
 		next = block->transaction_next;
 
-		if (block->parent_data == NULL) {
+		if (!block->in_parent) {
 			// The parent transaction didn't change the block, but the sub
 			// transaction did - we need to revert to the original data.
 			// The block is no longer part of the transaction
@@ -3592,8 +3634,7 @@ cache_abort_sub_transaction(void* _cache, int32 id)
 			else
 				transaction->first_block = next;
 
-			block->transaction_next = NULL;
-			block->transaction = NULL;
+			block_left_transaction(block);
 			transaction->num_blocks--;
 
 			if (block->previous_transaction == NULL) {
@@ -3609,7 +3650,7 @@ cache_abort_sub_transaction(void* _cache, int32 id)
 				}
 			}
 		} else {
-			if (block->parent_data != block->current_data) {
+			if (block->parent_data != NULL) {
 				// The block has been changed and must be restored - the block
 				// is still dirty and part of the transaction
 				TRACE("cache_abort_sub_transaction(id = %" B_PRId32 "): "
@@ -3618,9 +3659,11 @@ cache_abort_sub_transaction(void* _cache, int32 id)
 				memcpy(block->current_data, block->parent_data,
 					cache->block_size);
 				cache->Free(block->parent_data);
+				block->parent_data = NULL;
 				// The block stays dirty
 			}
-			block->parent_data = NULL;
+			block->touched = false;
+			block->touched_next = NULL;
 			last = block;
 		}
 
@@ -3628,6 +3671,7 @@ cache_abort_sub_transaction(void* _cache, int32 id)
 	}
 
 	// all subsequent changes will go into the main transaction
+	transaction->first_touched = NULL;
 	transaction->has_sub_transaction = false;
 	transaction->sub_num_blocks = 0;
 
@@ -3652,18 +3696,24 @@ cache_start_sub_transaction(void* _cache, int32 id)
 
 	notify_transaction_listeners(cache, transaction, TRANSACTION_ENDED);
 
-	// move all changed blocks up to the parent
+	// Move the changed blocks up to the parent. This is done for every
+	// operation of a file system while a transaction is open, and that can
+	// have thousands of blocks: only those have to be visited that changed
+	// since this was called the last time.
 
-	cached_block* block = transaction->first_block;
+	cached_block* block = transaction->first_touched;
 	cached_block* next;
 	for (; block != NULL; block = next) {
-		next = block->transaction_next;
+		next = block->touched_next;
+		block->touched_next = NULL;
+		block->touched = false;
 
 		if (block->parent_data != NULL) {
 			// There already is an older sub transaction - we acknowledge
 			// its changes and move its blocks up to the parent
 			ASSERT(transaction->has_sub_transaction);
-			cache->FreeBlockParentData(block);
+			cache->Free(block->parent_data);
+			block->parent_data = NULL;
 		}
 		if (block->discard) {
 			// This block has been discarded in the parent transaction.
@@ -3677,13 +3727,15 @@ cache_start_sub_transaction(void* _cache, int32 id)
 				cache->Free(block->original_data);
 				block->original_data = NULL;
 			}
+			block->in_parent = false;
 			continue;
 		}
 
-		// we "allocate" the parent data lazily, that means, we don't copy
-		// the data (and allocate memory for it) until we need to
-		block->parent_data = block->current_data;
+		// The parent's data is copied (and memory for it allocated) only
+		// when the sub transaction changes the block, too
+		block->in_parent = true;
 	}
+	transaction->first_touched = NULL;
 
 	// all subsequent changes will go into the sub transaction
 	transaction->has_sub_transaction = true;
@@ -3762,16 +3814,14 @@ cache_next_block_in_transaction(void* _cache, int32 id, bool mainOnly,
 	else
 		block = block->transaction_next;
 
-	if (transaction->has_sub_transaction) {
-		if (mainOnly) {
-			// find next block that the parent changed
-			while (block != NULL && block->parent_data == NULL)
-				block = block->transaction_next;
-		} else {
-			// find next non-discarded block
-			while (block != NULL && block->discard)
-				block = block->transaction_next;
-		}
+	if (transaction->has_sub_transaction && mainOnly) {
+		// find next block that the parent changed
+		while (block != NULL && !block->in_parent)
+			block = block->transaction_next;
+	} else {
+		// find next non-discarded block
+		while (block != NULL && block->discard)
+			block = block->transaction_next;
 	}
 
 	if (block == NULL)
@@ -3780,7 +3830,8 @@ cache_next_block_in_transaction(void* _cache, int32 id, bool mainOnly,
 	if (_blockNumber)
 		*_blockNumber = block->block_number;
 	if (_data)
-		*_data = mainOnly ? block->parent_data : block->current_data;
+		*_data = mainOnly && block->parent_data != NULL
+			? block->parent_data : block->current_data;
 	if (_unchangedData)
 		*_unchangedData = block->original_data;
 
@@ -3885,12 +3936,10 @@ block_cache_delete(void* _cache, bool allowWrites)
 			// A transaction's change that the sync above could not write:
 			// the device failed, or is gone and its volume is unmounted by
 			// force (airos-works/haiku#222). There is nowhere to put it.
-			if (block->parent_data != NULL)
-				cache->FreeBlockParentData(block);
-			if (block->original_data != NULL) {
-				cache->Free(block->original_data);
-				block->original_data = NULL;
-			}
+			cache->Free(block->parent_data);
+			block->parent_data = NULL;
+			cache->Free(block->original_data);
+			block->original_data = NULL;
 			unwrittenBlocks++;
 		}
 		cache->FreeBlock(block);
@@ -4055,14 +4104,15 @@ block_cache_discard(void* _cache, off_t blockNumber, size_t numBlocks)
 			cache->unused_block_count--;
 			cache->RemoveBlock(block);
 		} else {
-			if (block->transaction != NULL && block->parent_data != NULL
-				&& block->parent_data != block->current_data) {
+			if (block->parent_data != NULL) {
 				panic("Discarded block %" B_PRIdOFF " has already been changed in this "
 					"transaction!", blockNumber);
 			}
 
 			// mark it as discarded (in the current transaction only, if any)
 			block->discard = true;
+			if (block->transaction != NULL)
+				touch_block(block->transaction, block);
 		}
 	}
 }

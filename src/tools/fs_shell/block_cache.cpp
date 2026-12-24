@@ -62,11 +62,14 @@ typedef DoublyLinkedListLink<cached_block> block_link;
 struct cached_block {
 	cached_block*	next;			// next in hash
 	cached_block*	transaction_next;
+	cached_block*	touched_next;
 	block_link		link;
 	fssh_off_t		block_number;
 	void*			current_data;
 	void*			original_data;
 	void*			parent_data;
+		// what the parent transaction made of the block, if the sub
+		// transaction changed it as well
 #ifdef DEBUG_CHANGED
 	void			*compare;
 #endif
@@ -77,6 +80,11 @@ struct cached_block {
 	bool			is_dirty : 1;
 	bool			unused : 1;
 	bool			discard : 1;
+	bool			touched : 1;
+		// changed or discarded since the last sub transaction was started,
+		// and in the touched list of its transaction
+	bool			in_parent : 1;
+		// changed before the current sub transaction was started
 	cache_transaction* transaction;
 	cache_transaction* previous_transaction;
 
@@ -154,6 +162,7 @@ struct cache_transaction {
 	int32_t			main_num_blocks;
 	int32_t			sub_num_blocks;
 	cached_block*	first_block;
+	cached_block*	first_touched;
 	block_list		blocks;
 	fssh_transaction_notification_hook notification_hook;
 	void*			notification_data;
@@ -386,6 +395,7 @@ cache_transaction::cache_transaction()
 	main_num_blocks = 0;
 	sub_num_blocks = 0;
 	first_block = NULL;
+	first_touched = NULL;
 	notification_hook = NULL;
 	notification_data = NULL;
 	open = true;
@@ -431,6 +441,35 @@ static cache_transaction*
 lookup_transaction(block_cache* cache, int32_t id)
 {
 	return (cache_transaction*)hash_lookup(cache->transaction_hash, &id);
+}
+
+
+/*!	Notes that the current sub transaction (or the transaction, as long as it
+	has none) has changed or discarded the \a block, which must be part of it.
+*/
+static inline void
+touch_block(cache_transaction* transaction, cached_block* block)
+{
+	if (block->touched)
+		return;
+
+	block->touched = true;
+	block->touched_next = transaction->first_touched;
+	transaction->first_touched = block;
+}
+
+
+/*!	Resets what a block notes about its transaction, when it leaves that, or
+	the transaction ends.
+*/
+static inline void
+block_left_transaction(cached_block* block)
+{
+	block->transaction_next = NULL;
+	block->touched_next = NULL;
+	block->transaction = NULL;
+	block->touched = false;
+	block->in_parent = false;
 }
 
 
@@ -577,6 +616,9 @@ block_cache::NewBlock(fssh_off_t blockNumber)
 	block->ref_count = 0;
 	block->accessed = 0;
 	block->transaction_next = NULL;
+	block->touched_next = NULL;
+	block->touched = false;
+	block->in_parent = false;
 	block->transaction = block->previous_transaction = NULL;
 	block->original_data = NULL;
 	block->parent_data = NULL;
@@ -634,9 +676,7 @@ block_cache::RemoveBlock(cached_block* block)
 void
 block_cache::DiscardBlock(cached_block* block)
 {
-	if (block->parent_data != NULL && block->parent_data != block->current_data)
-		Free(block->parent_data);
-
+	Free(block->parent_data);
 	block->parent_data = NULL;
 
 	if (block->original_data != NULL) {
@@ -799,6 +839,7 @@ get_writable_cached_block(block_cache* cache, fssh_off_t blockNumber,
 	if (status != FSSH_B_OK)
 		return status;
 
+	const bool wasDiscarded = block->discard;
 	block->discard = false;
 
 	// if there is no transaction support, we just return the current block
@@ -845,8 +886,9 @@ get_writable_cached_block(block_cache* cache, fssh_off_t blockNumber,
 		transaction->num_blocks++;
 	}
 
-	bool wasUnchanged = block->original_data == NULL
-		|| block->previous_transaction != NULL;
+	if (transaction->has_sub_transaction && (!block->touched || wasDiscarded))
+		transaction->sub_num_blocks++;
+	touch_block(transaction, block);
 
 	if (!(allocated && cleared) && block->original_data == NULL) {
 		// we already have data, so we need to preserve it
@@ -859,7 +901,8 @@ get_writable_cached_block(block_cache* cache, fssh_off_t blockNumber,
 
 		fssh_memcpy(block->original_data, block->current_data, cache->block_size);
 	}
-	if (block->parent_data == block->current_data) {
+	if (transaction->has_sub_transaction && block->in_parent
+		&& block->parent_data == NULL) {
 		// remember any previous contents for the parent transaction
 		block->parent_data = cache->Allocate();
 		if (block->parent_data == NULL) {
@@ -870,10 +913,7 @@ get_writable_cached_block(block_cache* cache, fssh_off_t blockNumber,
 		}
 
 		fssh_memcpy(block->parent_data, block->current_data, cache->block_size);
-		transaction->sub_num_blocks++;
-	} else if (transaction != NULL && transaction->has_sub_transaction
-		&& block->parent_data == NULL && wasUnchanged)
-		transaction->sub_num_blocks++;
+	}
 
 	if (cleared)
 		fssh_memset(block->current_data, 0, cache->block_size);
@@ -1088,21 +1128,26 @@ fssh_cache_end_transaction(void* _cache, int32_t id,
 			cache->Free(block->original_data);
 			block->original_data = NULL;
 		}
-		if (transaction->has_sub_transaction) {
-			if (block->parent_data != block->current_data)
-				cache->Free(block->parent_data);
-			block->parent_data = NULL;
-		}
+		cache->Free(block->parent_data);
+		block->parent_data = NULL;
 
 		// move the block to the previous transaction list
 		transaction->blocks.Add(block);
 
 		block->previous_transaction = transaction;
-		block->transaction_next = NULL;
-		block->transaction = NULL;
+		block_left_transaction(block);
 	}
 
+	transaction->first_block = NULL;
+	transaction->first_touched = NULL;
 	transaction->open = false;
+	if (transaction->num_blocks == 0) {
+		// All blocks were discarded: nobody will write the last one
+		notify_transaction_listeners(cache, transaction,
+			FSSH_TRANSACTION_WRITTEN);
+		hash_remove(cache->transaction_hash, transaction);
+		delete_transaction(cache, transaction);
+	}
 	return FSSH_B_OK;
 }
 
@@ -1137,14 +1182,10 @@ fssh_cache_abort_transaction(void* _cache, int32_t id)
 			cache->Free(block->original_data);
 			block->original_data = NULL;
 		}
-		if (transaction->has_sub_transaction) {
-			if (block->parent_data != block->current_data)
-				cache->Free(block->parent_data);
-			block->parent_data = NULL;
-		}
+		cache->Free(block->parent_data);
+		block->parent_data = NULL;
 
-		block->transaction_next = NULL;
-		block->transaction = NULL;
+		block_left_transaction(block);
 		block->discard = false;
 	}
 
@@ -1190,6 +1231,11 @@ fssh_cache_detach_sub_transaction(void* _cache, int32_t id,
 		return FSSH_B_NO_MEMORY;
 	}
 
+	// The blocks are counted here: a block that the parent discarded and the
+	// sub transaction uses again is no longer one of the parent's, though it
+	// was when main_num_blocks was set.
+	int32_t parentBlocks = 0;
+
 	// iterate through all blocks and free the unchanged original contents
 
 	cached_block* block = transaction->first_block;
@@ -1204,49 +1250,57 @@ fssh_cache_detach_sub_transaction(void* _cache, int32_t id,
 		}
 		if (block->discard) {
 			cache->DiscardBlock(block);
-			transaction->main_num_blocks--;
 			continue;
 		}
 
-		if (block->original_data != NULL && block->parent_data != NULL) {
-			// free the original data if the parent data of the transaction
-			// will be made current - but keep them otherwise
+		const bool inParent = block->in_parent;
+		const bool inSub = block->touched;
+		block_left_transaction(block);
+
+		if (inParent) {
+			// The original data will be replaced by what the parent made of
+			// the block, which is its current data unless the sub transaction
+			// changed it as well.
 			cache->Free(block->original_data);
-			block->original_data = NULL;
-		}
-		if (block->parent_data == NULL
-			|| block->parent_data != block->current_data) {
-			// we need to move this block over to the new transaction
 			block->original_data = block->parent_data;
+			block->parent_data = NULL;
+
+			// move the block to the previous transaction list
+			transaction->blocks.Add(block);
+			block->previous_transaction = transaction;
+			parentBlocks++;
+		}
+
+		if (inSub) {
+			// we need to move this block over to the new transaction
 			if (last == NULL)
 				newTransaction->first_block = block;
 			else
 				last->transaction_next = block;
 
 			block->transaction = newTransaction;
+			newTransaction->num_blocks++;
+			touch_block(newTransaction, block);
 			last = block;
-		} else
-			block->transaction = NULL;
-
-		if (block->parent_data != NULL) {
-			// move the block to the previous transaction list
-			transaction->blocks.Add(block);
-			block->previous_transaction = transaction;
-			block->parent_data = NULL;
 		}
-
-		block->transaction_next = NULL;
 	}
 
-	newTransaction->num_blocks = transaction->sub_num_blocks;
-
+	transaction->first_block = NULL;
+	transaction->first_touched = NULL;
 	transaction->open = false;
 	transaction->has_sub_transaction = false;
-	transaction->num_blocks = transaction->main_num_blocks;
+	transaction->num_blocks = parentBlocks;
 	transaction->sub_num_blocks = 0;
 
 	hash_insert(cache->transaction_hash, newTransaction);
 	cache->last_transaction = newTransaction;
+
+	if (transaction->num_blocks == 0) {
+		notify_transaction_listeners(cache, transaction,
+			FSSH_TRANSACTION_WRITTEN);
+		hash_remove(cache->transaction_hash, transaction);
+		delete_transaction(cache, transaction);
+	}
 
 	return newTransaction->id;
 }
@@ -1273,31 +1327,60 @@ fssh_cache_abort_sub_transaction(void* _cache, int32_t id)
 	// revert all changes back to the version of the parent
 
 	cached_block* block = transaction->first_block;
+	cached_block* last = NULL;
 	cached_block* next;
 	for (; block != NULL; block = next) {
 		next = block->transaction_next;
 
-		if (block->parent_data == NULL) {
+		if (!block->in_parent) {
+			// The parent transaction didn't change the block, but the sub
+			// transaction did - we need to revert to the original data.
+			// The block is no longer part of the transaction
 			if (block->original_data != NULL) {
-				// the parent transaction didn't change the block, but the sub
-				// transaction did - we need to revert from the original data
+				// The block might not have original data if was empty
 				fssh_memcpy(block->current_data, block->original_data,
 					cache->block_size);
 			}
-		} else if (block->parent_data != block->current_data) {
-			// the block has been changed and must be restored
-			TRACE(("cache_abort_sub_transaction(id = %ld): restored contents of block %lld\n",
-				transaction->id, block->block_number));
-			fssh_memcpy(block->current_data, block->parent_data,
-				cache->block_size);
-			cache->Free(block->parent_data);
+
+			if (last != NULL)
+				last->transaction_next = next;
+			else
+				transaction->first_block = next;
+
+			block_left_transaction(block);
+			transaction->num_blocks--;
+
+			if (block->previous_transaction == NULL) {
+				cache->Free(block->original_data);
+				block->original_data = NULL;
+				block->is_dirty = false;
+
+				if (block->ref_count == 0) {
+					// Move the block into the unused list if possible
+					block->unused = true;
+					cache->unused_blocks.Add(block);
+				}
+			}
+		} else {
+			if (block->parent_data != NULL) {
+				// The block has been changed and must be restored
+				TRACE(("cache_abort_sub_transaction(id = %ld): restored contents of block %lld\n",
+					transaction->id, block->block_number));
+				fssh_memcpy(block->current_data, block->parent_data,
+					cache->block_size);
+				cache->Free(block->parent_data);
+				block->parent_data = NULL;
+			}
+			block->touched = false;
+			block->touched_next = NULL;
+			last = block;
 		}
 
-		block->parent_data = NULL;
 		block->discard = false;
 	}
 
 	// all subsequent changes will go into the main transaction
+	transaction->first_touched = NULL;
 	transaction->has_sub_transaction = false;
 	transaction->sub_num_blocks = 0;
 
@@ -1321,38 +1404,39 @@ fssh_cache_start_sub_transaction(void* _cache, int32_t id)
 
 	notify_transaction_listeners(cache, transaction, FSSH_TRANSACTION_ENDED);
 
-	// move all changed blocks up to the parent
+	// Move the blocks that changed since this was called the last time up to
+	// the parent
 
-	cached_block* block = transaction->first_block;
-	cached_block* last = NULL;
+	cached_block* block = transaction->first_touched;
 	cached_block* next;
 	for (; block != NULL; block = next) {
-		next = block->transaction_next;
+		next = block->touched_next;
+		block->touched_next = NULL;
+		block->touched = false;
+
+		// there may be an older sub transaction - we acknowledge its changes
+		cache->Free(block->parent_data);
+		block->parent_data = NULL;
 
 		if (block->discard) {
-			// This block has been discarded in the parent transaction
-			if (last != NULL)
-				last->transaction_next = next;
-			else
-				transaction->first_block = next;
-
-			cache->DiscardBlock(block);
-			transaction->num_blocks--;
+			// This block has been discarded in the parent transaction.
+			// Just throw away any changes made in this transaction, so that
+			// it can still be reverted to its original contents if needed
+			if (block->original_data != NULL) {
+				fssh_memcpy(block->current_data, block->original_data,
+					cache->block_size);
+				cache->Free(block->original_data);
+				block->original_data = NULL;
+			}
+			block->in_parent = false;
 			continue;
 		}
-		if (transaction->has_sub_transaction
-			&& block->parent_data != NULL
-			&& block->parent_data != block->current_data) {
-			// there already is an older sub transaction - we acknowledge
-			// its changes and move its blocks up to the parent
-			cache->Free(block->parent_data);
-		}
 
-		// we "allocate" the parent data lazily, that means, we don't copy
-		// the data (and allocate memory for it) until we need to
-		block->parent_data = block->current_data;
-		last = block;
+		// The parent's data is copied (and memory for it allocated) only
+		// when the sub transaction changes the block, too
+		block->in_parent = true;
 	}
+	transaction->first_touched = NULL;
 
 	// all subsequent changes will go into the sub transaction
 	transaction->has_sub_transaction = true;
@@ -1404,16 +1488,14 @@ fssh_cache_next_block_in_transaction(void* _cache, int32_t id, bool mainOnly,
 	else
 		block = block->transaction_next;
 
-	if (transaction->has_sub_transaction) {
-		if (mainOnly) {
-			// find next block that the parent changed
-			while (block != NULL && block->parent_data == NULL)
-				block = block->transaction_next;
-		} else {
-			// find next non-discarded block
-			while (block != NULL && block->discard)
-				block = block->transaction_next;
-		}
+	if (transaction->has_sub_transaction && mainOnly) {
+		// find next block that the parent changed
+		while (block != NULL && !block->in_parent)
+			block = block->transaction_next;
+	} else {
+		// find next non-discarded block
+		while (block != NULL && block->discard)
+			block = block->transaction_next;
 	}
 
 	if (block == NULL)
@@ -1422,7 +1504,8 @@ fssh_cache_next_block_in_transaction(void* _cache, int32_t id, bool mainOnly,
 	if (_blockNumber)
 		*_blockNumber = block->block_number;
 	if (_data)
-		*_data = mainOnly ? block->parent_data : block->current_data;
+		*_data = mainOnly && block->parent_data != NULL
+			? block->parent_data : block->current_data;
 	if (_unchangedData)
 		*_unchangedData = block->original_data;
 
@@ -1636,14 +1719,15 @@ fssh_block_cache_discard(void* _cache, fssh_off_t blockNumber,
 			cache->unused_blocks.Remove(block);
 			cache->RemoveBlock(block);
 		} else {
-			if (block->transaction != NULL && block->parent_data != NULL
-				&& block->parent_data != block->current_data) {
+			if (block->parent_data != NULL) {
 				fssh_panic("Discarded block %" FSSH_B_PRIdOFF " has already "
 					"been changed in this transaction!", blockNumber);
 			}
 
 			// mark it as discarded (in the current transaction only, if any)
 			block->discard = true;
+			if (block->transaction != NULL)
+				touch_block(block->transaction, block);
 		}
 	}
 }
