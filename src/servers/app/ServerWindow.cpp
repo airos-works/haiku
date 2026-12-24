@@ -730,6 +730,10 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 					_Show();
 				else
 					_Hide();
+
+				// The level counts even if this changed nothing on screen, as
+				// with a window that is minimized as well.
+				fDesktop->WindowListChanged();
 			}
 			break;
 		}

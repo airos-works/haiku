@@ -548,6 +548,8 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 	fWorkspacesLock("workspaces list"),
 	fWindowLock("window lock"),
 
+	fWindowListPortsLock("window list ports"),
+
 	fMouseEventWindow(NULL),
 	fWindowUnderMouse(NULL),
 	fLockedFocusWindow(NULL),
@@ -561,6 +563,8 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 {
 	fCursorRenderScale = 100;
 	memset(fLastWorkspaceFocus, 0, sizeof(fLastWorkspaceFocus));
+	for (int32 i = 0; i < kMaxWindowListPorts; i++)
+		fWindowListPorts[i] = -1;
 
 	char name[B_OS_NAME_LENGTH];
 	Desktop::_GetLooperName(name, sizeof(name));
@@ -1659,6 +1663,7 @@ Desktop::_ShowOrRestoreWindow(Window* window, bool restoring)
 
 	window->SetHidden(false);
 	fFocusList.AddWindow(window);
+	WindowListChanged();
 
 	// If the window is on the current workspace, we'll show it. Special
 	// handling for floating windows, as they can only be shown if their
@@ -1766,6 +1771,7 @@ Desktop::HideWindow(Window* window, bool fromMinimize)
 	window->ReleaseBuffer();
 
 	NotifyWindowHidden(window, fromMinimize);
+	WindowListChanged();
 
 	Window* sheetParent = window->SheetParent();
 	if (sheetParent != NULL && !window->IsSheetHiddenWithParent()) {
@@ -1798,6 +1804,7 @@ Desktop::MinimizeWindow(Window* window, bool minimize)
 			// this will unminimize the window for us
 		NotifyWindowMinimized(window, minimize);
 	}
+	WindowListChanged();
 
 	UnlockAllWindows();
 }
@@ -2293,6 +2300,7 @@ Desktop::SetWindowWorkspaces(Window* window, uint32 workspaces)
 			_ChangeWindowWorkspaces(window, oldWorkspaces, workspaces);
 		}
 	}
+	WindowListChanged();
 	UnlockAllWindows();
 }
 
@@ -2326,6 +2334,7 @@ Desktop::AddWindow(Window *window)
 	_ChangeWindowWorkspaces(window, 0, window->Workspaces());
 
 	NotifyWindowAdded(window);
+	WindowListChanged();
 
 	UnlockAllWindows();
 }
@@ -2356,6 +2365,7 @@ Desktop::RemoveWindow(Window *window)
 	_ChangeWindowWorkspaces(window, window->Workspaces(), 0);
 
 	NotifyWindowRemoved(window);
+	WindowListChanged();
 
 	UnlockAllWindows();
 
@@ -2547,6 +2557,7 @@ Desktop::SetWindowFeel(Window* window, window_feel newFeel)
 		SetFocusWindow();
 
 	NotifyWindowFeelChanged(window, newFeel);
+	WindowListChanged();
 
 	UnlockAllWindows();
 }
@@ -2578,6 +2589,7 @@ Desktop::SetWindowTitle(Window *window, const char* title)
 	window->SetTitle(title, dirty);
 
 	RebuildAndRedrawAfterWindowChange(window, dirty);
+	WindowListChanged();
 }
 
 
@@ -3164,6 +3176,59 @@ Desktop::WriteWindowList(team_id team, BPrivate::LinkSender& sender)
 	}
 
 	sender.Flush();
+}
+
+
+/*!	Has a message written to the port each time WindowListChanged() is called,
+	until the port is gone.
+*/
+status_t
+Desktop::WatchWindowList(port_id port)
+{
+	port_info info;
+	status_t status = get_port_info(port, &info);
+	if (status != B_OK)
+		return status;
+
+	BAutolock _(fWindowListPortsLock);
+
+	int32 freeIndex = -1;
+	for (int32 i = 0; i < kMaxWindowListPorts; i++) {
+		if (fWindowListPorts[i] == port)
+			return B_OK;
+		if (fWindowListPorts[i] < 0
+			|| get_port_info(fWindowListPorts[i], &info) != B_OK) {
+			fWindowListPorts[i] = -1;
+			freeIndex = i;
+		}
+	}
+	if (freeIndex < 0)
+		return B_BUSY;
+
+	fWindowListPorts[freeIndex] = port;
+	return B_OK;
+}
+
+
+/*!	Has to be called after any change of what WriteWindowList() or
+	WriteWindowInfo() tell about the windows, their positions excepted. Whoever
+	asks for them in return waits for the window lock, if we still have it.
+*/
+void
+Desktop::WindowListChanged()
+{
+	BAutolock _(fWindowListPortsLock);
+
+	for (int32 i = 0; i < kMaxWindowListPorts; i++) {
+		if (fWindowListPorts[i] < 0)
+			continue;
+
+		// A full port already has a message that was not read yet.
+		status_t status = write_port_etc(fWindowListPorts[i],
+			BPrivate::kWindowListChanged, NULL, 0, B_RELATIVE_TIMEOUT, 0);
+		if (status == B_BAD_PORT_ID)
+			fWindowListPorts[i] = -1;
+	}
 }
 
 
@@ -4169,6 +4234,7 @@ Desktop::_ChangeWindowWorkspaces(Window* window, uint32 oldWorkspaces,
 	_UpdateSubsetWorkspaces(window);
 
 	NotifyWindowWorkspacesChanged(window, newWorkspaces);
+	WindowListChanged();
 
 	UnlockAllWindows();
 }
@@ -5705,6 +5771,7 @@ Desktop::_SetWorkspace(int32 index, bool moveFocusWindow)
 
 	fPreviousWorkspace = fCurrentWorkspace;
 	fCurrentWorkspace = index;
+	WindowListChanged();
 
 	// Change the display modes, if needed
 	_SetCurrentWorkspaceConfiguration();

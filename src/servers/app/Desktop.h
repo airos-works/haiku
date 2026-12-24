@@ -303,6 +303,8 @@ public:
 									BPrivate::LinkSender& sender);
 			void				WriteWindowInfo(int32 serverToken,
 									BPrivate::LinkSender& sender);
+			status_t			WatchWindowList(port_id port);
+			void				WindowListChanged();
 			void				WriteApplicationOrder(int32 workspace,
 									BPrivate::LinkSender& sender);
 			void				WriteWindowOrder(int32 workspace,
@@ -451,6 +453,12 @@ private:
 			ServerCursorReference fManagementCursor;
 
 			MultiLocker			fWindowLock;
+
+			static const int32	kMaxWindowListPorts = 8;
+			BLocker				fWindowListPortsLock;
+									// innermost lock
+			port_id				fWindowListPorts[kMaxWindowListPorts];
+									// see WatchWindowList(), -1 if unused
 
 			BRegion				fBackgroundRegion;
 			BRegion				fScreenRegion;

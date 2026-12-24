@@ -81,6 +81,15 @@ status_t read_window_thumbnail(int32 serverToken, BBitmap* bitmap,
 	bigtime_t timeout, bool* _drawn);
 status_t get_window_order(int32 workspace, int32** _tokens, int32* _count);
 
+// Has a message with the code kWindowListChanged and no data written to the
+// port whenever a window comes, goes, is hidden, shown or minimized, changes
+// its title, feel or workspaces, and when another workspace is shown. When
+// the port is full, the message is dropped: a port with a capacity of one
+// collects all changes until it is read. It ends when the port is deleted, or
+// with the app_server: call it again now and then, that is harmless.
+const int32 kWindowListChanged = 'WLch';
+status_t watch_window_list(port_id port);
+
 }	// namespace BPrivate
 
 

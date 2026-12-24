@@ -687,6 +687,17 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_WATCH_WINDOW_LIST:
+		{
+			port_id port;
+			status_t status = link.Read<port_id>(&port);
+			if (status == B_OK)
+				status = fDesktop->WatchWindowList(port);
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+
 		case AS_GET_WINDOW_ORDER:
 		{
 			int32 workspace;

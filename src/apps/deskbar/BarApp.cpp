@@ -67,6 +67,7 @@ All rights reserved.
 #include "BarView.h"
 #include "BarWindow.h"
 #include "DeskbarUtils.h"
+#include "ExpandoMenuBar.h"
 #include "FSUtils.h"
 #include "PreferencesWindow.h"
 #include "ResourceSet.h"
@@ -421,6 +422,11 @@ TBarApp::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case kStartIconPreloader:
 			StartIconPreloader();
+			break;
+
+		case kMsgAppServerStarted:
+			BApplication::MessageReceived(message);
+			TExpandoMenuBar::AppServerRestarted();
 			break;
 
 		// BDeskbar originating messages we can handle

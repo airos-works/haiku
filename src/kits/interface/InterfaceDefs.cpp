@@ -1885,6 +1885,20 @@ get_application_order(int32 workspace, team_id** _applications,
 
 
 status_t
+watch_window_list(port_id port)
+{
+	BPrivate::AppServerLink link;
+
+	link.StartMessage(AS_WATCH_WINDOW_LIST);
+	link.Attach<port_id>(port);
+
+	int32 code;
+	status_t status = link.FlushWithReply(code);
+	return status != B_OK ? status : code;
+}
+
+
+status_t
 read_window_bitmap(int32 serverToken, BBitmap* bitmap, bigtime_t timeout,
 	bool* _drawn)
 {

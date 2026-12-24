@@ -438,6 +438,10 @@ enum {
 	AS_UPDATE_SWITCHER,
 	AS_GET_COMPOSITOR_EFFECTS,
 	AS_SET_COMPOSITOR_EFFECTS,
+
+	// Have a port told when the list of windows, or what it says about them,
+	// changes, see watch_window_list()
+	AS_WATCH_WINDOW_LIST,
 	AS_LAST_CODE
 };
 
