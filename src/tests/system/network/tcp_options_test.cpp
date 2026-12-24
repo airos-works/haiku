@@ -71,6 +71,23 @@ listen_on(sockaddr_in& address, bool share)
 }
 
 
+static bool
+connected_pair(int& client, int& server)
+{
+	sockaddr_in address = {};
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	int listener = listen_on(address, false);
+	client = socket(AF_INET, SOCK_STREAM, 0);
+	if (listener < 0
+		|| connect(client, (sockaddr*)&address, sizeof(address)) != 0)
+		return false;
+	server = accept(listener, NULL, NULL);
+	close(listener);
+	return server >= 0;
+}
+
+
 static void
 test_reuse_port()
 {
@@ -136,12 +153,86 @@ test_reuse_port()
 }
 
 
+static void
+test_info(int client)
+{
+	tcp_info info;
+	memset(&info, 0xff, sizeof(info));
+	socklen_t length = sizeof(info);
+	check(getsockopt(client, IPPROTO_TCP, TCP_INFO, &info, &length) == 0
+			&& length == sizeof(info), "TCP_INFO");
+	printf("    state %d, rtt %u us, cwnd %u, mss %u, retransmits %u\n",
+		info.tcpi_state, (unsigned)info.tcpi_rtt, (unsigned)info.tcpi_snd_cwnd,
+		(unsigned)info.tcpi_snd_mss, (unsigned)info.tcpi_total_retrans);
+	check(info.tcpi_state == TCPI_STATE_ESTABLISHED && info.tcpi_snd_cwnd > 0
+			&& info.tcpi_snd_mss > 0 && info.tcpi_rtt < 5000000,
+		"  its values make sense");
+
+	uint8_t state = 0;
+	length = 1;
+	check(getsockopt(client, IPPROTO_TCP, TCP_INFO, &state, &length) != 0,
+		"  a buffer that is too small is refused");
+}
+
+
+static void
+test_not_sent(int client, int server)
+{
+	fcntl(client, F_SETFL, O_NONBLOCK);
+	int limit = 16384;
+	setsockopt(client, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &limit, sizeof(limit));
+
+	// The peer doesn't read: what doesn't fit into its window isn't sent.
+	static char buffer[4096];
+	size_t written = 0;
+	double start = now();
+	while (now() - start < 5 && wait_for(client, POLLOUT, 200)) {
+		ssize_t bytes = write(client, buffer, sizeof(buffer));
+		if (bytes > 0)
+			written += bytes;
+	}
+
+	int queued = 0;
+	socklen_t length = sizeof(queued);
+	getsockopt(client, SOL_SOCKET, SO_SNDBUF, &queued, &length);
+	printf("    %zu bytes written, send buffer %d\n", written, queued);
+	check(!wait_for(client, POLLOUT, 0), "TCP_NOTSENT_LOWAT: not writable");
+
+	// ... and it becomes writable again once the peer reads
+	size_t total = 0;
+	bool writable = false;
+	fcntl(server, F_SETFL, O_NONBLOCK);
+	while (total < written && wait_for(server, POLLIN, 2000)) {
+		ssize_t bytes = read(server, buffer, sizeof(buffer));
+		if (bytes <= 0)
+			break;
+		total += bytes;
+		writable |= wait_for(client, POLLOUT, 0);
+	}
+	check(writable && total == written, "  writable again after reading");
+
+	limit = 0;
+	setsockopt(client, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &limit, sizeof(limit));
+}
+
+
 int
 main()
 {
 	alarm(300);
 
 	test_reuse_port();
+
+	int client;
+	int server;
+	if (!connected_pair(client, server)) {
+		check(false, "set up a connection");
+		return 1;
+	}
+	test_info(client);
+	test_not_sent(client, server);
+	close(client);
+	close(server);
 
 	printf("%s\n", sFailures == 0 ? "all passed" : "FAILED");
 	return sFailures == 0 ? 0 : 1;

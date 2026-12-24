@@ -528,6 +528,8 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fManager(NULL),
 	fPortOwner(0),
 	fOptions(0),
+	fNotSentLowWaterMark(0),
+	fTotalRetransmits(0),
 	fSendWindowShift(0),
 	fReceiveWindowShift(0),
 	fSendUnacknowledged(0),
@@ -1142,7 +1144,7 @@ TCPEndpoint::SendAvailable()
 	ssize_t available = 0;
 
 	if (is_writable(fState))
-		available = fSendQueue.Free();
+		available = _SendSpace();
 	else if (is_establishing(fState))
 		available = 0;
 	else if ((fFlags & (FLAG_CAN_NOTIFY | FLAG_WAS_ESTABLISHED)) != 0)
@@ -1334,6 +1336,70 @@ TCPEndpoint::SetReceiveBufferSize(size_t length)
 }
 
 
+/*!	Fills in what TCP_INFO returns; the unit of the windows is a segment. */
+void
+TCPEndpoint::_FillInfo(tcp_info& info) const
+{
+	static const struct {
+		tcp_state	state;
+		uint8		info;
+	} kStates[] = {
+		{ CLOSED, TCPI_STATE_CLOSE },
+		{ LISTEN, TCPI_STATE_LISTEN },
+		{ SYNCHRONIZE_SENT, TCPI_STATE_SYN_SENT },
+		{ SYNCHRONIZE_RECEIVED, TCPI_STATE_SYN_RECV },
+		{ ESTABLISHED, TCPI_STATE_ESTABLISHED },
+		{ FINISH_RECEIVED, TCPI_STATE_CLOSE_WAIT },
+		{ WAIT_FOR_FINISH_ACKNOWLEDGE, TCPI_STATE_LAST_ACK },
+		{ FINISH_SENT, TCPI_STATE_FIN_WAIT1 },
+		{ FINISH_ACKNOWLEDGED, TCPI_STATE_FIN_WAIT2 },
+		{ CLOSING, TCPI_STATE_CLOSING },
+		{ TIME_WAIT, TCPI_STATE_TIME_WAIT }
+	};
+
+	memset(&info, 0, sizeof(info));
+
+	for (size_t i = 0; i < B_COUNT_OF(kStates); i++) {
+		if (kStates[i].state == fState)
+			info.tcpi_state = kStates[i].info;
+	}
+
+	if ((fFlags & FLAG_OPTION_TIMESTAMP) != 0)
+		info.tcpi_options |= TCPI_OPT_TIMESTAMPS;
+	if ((fFlags & FLAG_OPTION_SACK_PERMITTED) != 0)
+		info.tcpi_options |= TCPI_OPT_SACK;
+	if ((fFlags & FLAG_OPTION_WINDOW_SCALE) != 0) {
+		info.tcpi_options |= TCPI_OPT_WSCALE;
+		info.tcpi_snd_wscale = fSendWindowShift;
+		info.tcpi_rcv_wscale = fReceiveWindowShift;
+	}
+
+	const uint32 segmentSize = max_c(fSendMaxSegmentSize, (uint32)1);
+	info.tcpi_rto = fRetransmitTimeout;
+	info.tcpi_snd_mss = fSendMaxSegmentSize;
+	info.tcpi_rcv_mss = fReceiveMaxSegmentSize;
+	info.tcpi_advmss = fReceiveMaxSegmentSize;
+	info.tcpi_unacked = ((fSendMax - fSendUnacknowledged).Number()
+		+ segmentSize - 1) / segmentSize;
+	for (int32 i = 0; i < fScoreboardCount; i++) {
+		info.tcpi_sacked += ((fScoreboard[i].right - fScoreboard[i].left)
+			.Number() + segmentSize - 1) / segmentSize;
+	}
+	if (fLastReceiveTime > 0) {
+		info.tcpi_last_data_recv = info.tcpi_last_ack_recv
+			= (system_time() - fLastReceiveTime) / 1000;
+	}
+	if (fSmoothedRTT >= 0) {
+		info.tcpi_rtt = fSmoothedRTT;
+		info.tcpi_rttvar = fRTTVariation;
+	}
+	info.tcpi_snd_ssthresh = fSlowStartThreshold / segmentSize;
+	info.tcpi_snd_cwnd = fCongestionWindow / segmentSize;
+	info.tcpi_rcv_space = fReceiveQueue.Size();
+	info.tcpi_total_retrans = fTotalRetransmits;
+}
+
+
 status_t
 TCPEndpoint::GetOption(int option, void* _value, int* _length)
 {
@@ -1341,6 +1407,8 @@ TCPEndpoint::GetOption(int option, void* _value, int* _length)
 		return B_BAD_VALUE;
 
 	int* value = (int*)_value;
+
+	MutexLocker _(fLock);
 
 	switch (option) {
 		case TCP_NODELAY:
@@ -1350,6 +1418,20 @@ TCPEndpoint::GetOption(int option, void* _value, int* _length)
 				*value = 0;
 			*_length = sizeof(int);
 			return B_OK;
+
+		case TCP_NOTSENT_LOWAT:
+			*value = fNotSentLowWaterMark;
+			*_length = sizeof(int);
+			return B_OK;
+
+		case TCP_INFO:
+		{
+			tcp_info info;
+			_FillInfo(info);
+			*_length = min_c(*_length, (int)sizeof(info));
+			memcpy(_value, &info, *_length);
+			return B_OK;
+		}
 
 		case TCP_MAXSEG:
 			*value = fReceiveMaxSegmentSize;
@@ -1394,6 +1476,12 @@ TCPEndpoint::SetOption(int option, const void* _value, int length)
 				fOptions |= TCP_NODELAY;
 			else
 				fOptions &= ~TCP_NODELAY;
+			return B_OK;
+
+		case TCP_NOTSENT_LOWAT:
+			fNotSentLowWaterMark = value;
+			if (is_writable(fState))
+				_NotifyWriter();
 			return B_OK;
 
 		case TCP_USER_TIMEOUT:
@@ -2500,10 +2588,24 @@ TCPEndpoint::_NotifyReader()
 void
 TCPEndpoint::_NotifyWriter()
 {
-	const size_t available = fSendQueue.Free();
-	if (available >= net_socket_send_low_water(socket))
+	if (fSendQueue.Free() >= net_socket_send_low_water(socket))
 		fSendCondition.NotifyAll();
-	gSocketModule->notify(socket, B_SELECT_WRITE, available);
+	gSocketModule->notify(socket, B_SELECT_WRITE, _SendSpace());
+}
+
+
+/*!	What a program that doesn't want to block may write: nothing while there is
+	more data waiting than it wants to have (TCP_NOTSENT_LOWAT), so that it can
+	still change its mind about what to send next.
+*/
+size_t
+TCPEndpoint::_SendSpace() const
+{
+	if (fNotSentLowWaterMark != 0
+		&& fSendQueue.Available(fSendMax) >= fNotSentLowWaterMark)
+		return 0;
+
+	return fSendQueue.Free();
 }
 
 
@@ -3633,8 +3735,10 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 	status = next->module->send_routed_data(next, fRoute, buffer);
 	if (status == B_OK) {
 		NET_STAT_INC(gStackModule, tcp_sent);
-		if (isRetransmit)
+		if (isRetransmit) {
 			NET_STAT_INC(gStackModule, tcp_retransmitted);
+			fTotalRetransmits++;
+		}
 	}
 	if (status < B_OK) {
 		gBufferModule->free(buffer);
@@ -3642,8 +3746,13 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 	}
 
 	fSendNext += size;
-	if (fSendMax < fSendNext)
+	if (fSendMax < fSendNext) {
 		fSendMax = fSendNext;
+		if (fNotSentLowWaterMark != 0 && is_writable(fState)) {
+			// sending, too, can make the socket writable then
+			_NotifyWriter();
+		}
+	}
 
 	fReceiveMaxAdvertised = fReceiveNext + segment.AdvertisedWindow(fReceiveWindowShift);
 

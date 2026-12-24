@@ -26,6 +26,9 @@
 #include <stddef.h>
 
 
+struct tcp_info;
+
+
 class TCPEndpoint : public net_protocol, public ProtocolSocket {
 public:
 						TCPEndpoint(net_socket* socket);
@@ -76,6 +79,8 @@ public:
 
 private:
 			void		_StartPersistTimer();
+			size_t		_SendSpace() const;
+			void		_FillInfo(tcp_info& info) const;
 			void		_EnterTimeWait();
 			void		_UpdateTimeWait();
 			void		_Close();
@@ -186,6 +191,9 @@ private:
 					fSendCondition;
 	sem_id			fAcceptSemaphore;
 	uint8			fOptions;
+	uint32			fNotSentLowWaterMark;
+		// TCP_NOTSENT_LOWAT, 0 when not set
+	uint32			fTotalRetransmits;
 
 	uint8			fSendWindowShift;
 	uint8			fReceiveWindowShift;
