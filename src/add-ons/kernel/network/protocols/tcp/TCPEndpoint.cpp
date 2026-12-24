@@ -415,27 +415,6 @@ tcp_now()
 }
 
 
-static size_t
-append_address(uint8* data, const sockaddr* address)
-{
-	if (address->sa_family == AF_INET) {
-		const sockaddr_in* in = (const sockaddr_in*)address;
-		memcpy(data, &in->sin_addr, sizeof(in->sin_addr));
-		memcpy(data + sizeof(in->sin_addr), &in->sin_port,
-			sizeof(in->sin_port));
-		return sizeof(in->sin_addr) + sizeof(in->sin_port);
-	}
-	if (address->sa_family == AF_INET6) {
-		const sockaddr_in6* in6 = (const sockaddr_in6*)address;
-		memcpy(data, &in6->sin6_addr, sizeof(in6->sin6_addr));
-		memcpy(data + sizeof(in6->sin6_addr), &in6->sin6_port,
-			sizeof(in6->sin6_port));
-		return sizeof(in6->sin6_addr) + sizeof(in6->sin6_port);
-	}
-	return 0;
-}
-
-
 /*!	A value that depends on the connection's addresses and ports and on a
 	secret made at boot, and that nobody else can work out: RFC 6528 for the
 	initial sequence number, RFC 7323 section 7.1 for the timestamp offset

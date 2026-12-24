@@ -466,6 +466,30 @@ add_tcp_header(net_address_module_info* addressModule,
 }
 
 
+/*!	Writes the address and port of \a address to \a data, for a hash of them.
+	\return the number of bytes written, at most 18.
+*/
+size_t
+append_address(uint8* data, const sockaddr* address)
+{
+	if (address->sa_family == AF_INET) {
+		const sockaddr_in* in = (const sockaddr_in*)address;
+		memcpy(data, &in->sin_addr, sizeof(in->sin_addr));
+		memcpy(data + sizeof(in->sin_addr), &in->sin_port,
+			sizeof(in->sin_port));
+		return sizeof(in->sin_addr) + sizeof(in->sin_port);
+	}
+	if (address->sa_family == AF_INET6) {
+		const sockaddr_in6* in6 = (const sockaddr_in6*)address;
+		memcpy(data, &in6->sin6_addr, sizeof(in6->sin6_addr));
+		memcpy(data + sizeof(in6->sin6_addr), &in6->sin6_port,
+			sizeof(in6->sin6_port));
+		return sizeof(in6->sin6_addr) + sizeof(in6->sin6_port);
+	}
+	return 0;
+}
+
+
 size_t
 tcp_options_length(tcp_segment_header& segment)
 {

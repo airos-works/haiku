@@ -335,6 +335,7 @@ void put_endpoint_manager(EndpointManager* manager);
 status_t add_tcp_header(net_address_module_info* addressModule,
 	tcp_segment_header& segment, net_buffer* buffer);
 size_t tcp_options_length(tcp_segment_header& segment);
+size_t append_address(uint8* data, const sockaddr* address);
 
 const char* name_for_state(tcp_state state);
 

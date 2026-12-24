@@ -17,6 +17,7 @@
 #include <KernelExport.h>
 #include <util/Random.h>
 
+#include <NetSecret.h>
 #include <NetUtilities.h>
 #include <net_stat.h>
 #include <tracing.h>
@@ -138,6 +139,24 @@ static const uint16 kFirstEphemeralPort = 10000;
 static const uint16 kLastEphemeralPort = 65535;
 
 
+/*!	A keyed hash of all of both addresses and ports. The table uses its low
+	bits, and those have to depend on what differs between the connections of a
+	server: its peers' ports and the low half of their addresses. The address
+	module's hash only has them in the high bits, so that all connections of a
+	server on IPv4 shared one bucket, and each segment received walked the
+	whole list. The key keeps the peers from choosing the bucket.
+*/
+static size_t
+hash_connection(const sockaddr* local, const sockaddr* peer)
+{
+	uint8 data[2 * (16 + 2)];
+	size_t length = append_address(data, local);
+	length += append_address(data + length, peer);
+
+	return (size_t)net_secret_hash(gTCPSecret, data, length);
+}
+
+
 ConnectionHashDefinition::ConnectionHashDefinition(EndpointManager* manager)
 	:
 	fManager(manager)
@@ -148,15 +167,15 @@ ConnectionHashDefinition::ConnectionHashDefinition(EndpointManager* manager)
 size_t
 ConnectionHashDefinition::HashKey(const KeyType& key) const
 {
-	return ConstSocketAddress(fManager->AddressModule(),
-		key.first).HashPair(key.second);
+	return hash_connection(key.first, key.second);
 }
 
 
 size_t
 ConnectionHashDefinition::Hash(TCPEndpoint* endpoint) const
 {
-	return endpoint->LocalAddress().HashPair(*endpoint->PeerAddress());
+	return hash_connection(*endpoint->LocalAddress(),
+		*endpoint->PeerAddress());
 }
 
 
