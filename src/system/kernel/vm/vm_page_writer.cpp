@@ -1020,11 +1020,6 @@ busy_page_may_be_modified(vm_page* page)
 }
 
 
-// With asynchronous runs, concurrent fsync()s and sync()s panicked on a 16-core
-// machine with an NVMe disk: a completion found its run gone.
-static const bool kAsynchronousRuns = false;
-
-
 /*!	The runs vm_page_write_modified_page_range() writes pages with. Most calls
 	have few pages to write: they get a small run. Only when that is full, two
 	large ones take its place, one being written while the other is filled.
@@ -1064,7 +1059,7 @@ public:
 
 		// A single transfer that nothing else goes on next to is as fast when
 		// it is done right here, and needs no other thread to tell us.
-		fCurrent->Start(0, !kAsynchronousRuns || fLowMemory
+		fCurrent->Start(0, fLowMemory
 			|| (last && fPending == NULL && fCurrent->TransferCount() == 1));
 
 		_Finish(fPending);
