@@ -193,10 +193,17 @@ the destination, so moving Deskbar moves the target too.
 The switch changes the active workspace immediately. Before the old
 buffers are released, the compositor makes one outgoing snapshot using
 the CPU layer renderer. Vulkan draws the incoming layers at their translated
-positions and copies the exposed strip of the snapshot. On CPU, the same
-strip is combined with an in-place move of the incoming scene. Minimizing
-copies only the on-screen window crop. Restore uses the live window buffer
-as soon as it is ready. Both use the scaling path shared with Overview.
+positions and copies the exposed strip of the snapshot. CPU workers draw
+both strips in horizontal bands. Minimizing copies only the on-screen
+window crop. Restore uses the live window buffer as soon as it is ready.
+Both use the scaling path shared with Overview. On CPU, each worker
+draws its rows of the zoom after the last backdrop filter. All workers
+map source rows using the full destination rectangle.
+
+Slides and minimize animations count snapshot setup as up to one step.
+A step is at most 70 ms for a slide and 90 ms for a minimize or restore.
+After a stall of at least 1.5 times the duration, the animation goes
+straight to its destination. Each restored window tracks its own progress.
 
 Overlapping restores on the same workspace share one transition. Deskbar's
 Show All can bring back several windows in any order. A group can wait up
@@ -295,9 +302,11 @@ The air/OS base was `1e61734c7a`.
   under a shared lock can race with drawing and reallocate the same region
   twice. During normal polling, the compositor subtracts opaque windows in
   front of each direct client. Transparent windows keep their live backdrops.
-  Vulkan compares the remaining rectangles with the last upload even
-  when another view has queued a redraw. The comparison includes requested
-  areas of the same buffer outside the direct clip, such as the title tab.
+  Vulkan compares the remaining rectangles with the last upload. Between
+  idle polls a queued redraw checks only the requested parts of a cached
+  direct buffer, including areas outside the direct clip such as its title
+  tab. Repeated redraws leave the next full poll at its original deadline.
+  A synchronous capture still checks all visible pixels.
   Only changed bounds join the queued damage. A quiet direct window on
   a different display can therefore stay out of the frame. Limiting the
   upload to those bounds keeps later writes visible to the next poll. A cache
@@ -449,15 +458,20 @@ on demand. The display continues scanning the same surface throughout
 the copy. Atomic page flips and tear-free presentation would require
 additional driver support.
 
-Tiny updates (under 16,384 pixels), direct client surfaces, blur, scaled
-transitions, unsupported layouts and frames requiring synchronous work on
-another thread use CPU composition. Failed imports back off for one second
-or until a new display generation. A render or presentation timeout
+The GLES path accepts 16,384 to 2,073,600 damaged pixels per frame.
+The bounding box sampled from each window must also fit within 2,073,600
+pixels. For a larger backing store, upload only this box using the
+original row pitch. Refresh it even when the revision and dimensions
+match because a move can change its origin. Updates outside these
+limits, direct client surfaces, blur, scaled transitions, unsupported
+layouts and synchronous work on another thread use CPU composition.
+Failed imports back off for one second or until a new display generation. A render or presentation timeout
 disables GLES for the session. A late copy triggers another CPU repaint.
 
 Run `pi_compositor_test` on the board. It presents to a private buffer,
-checks the pixels and row padding at two pitches and rejects a mismatched
-generation. Exit code 77 means the required backend was unavailable.
+checks the pixels and row padding at two pitches, moves an equal-sized
+crop between different origins and rejects a mismatched generation.
+Exit code 77 means the required backend was unavailable.
 To test the real display, enable the compositor and GPU acceleration,
 restart, move a window and check for **V3D GLES (direct display)** in
 Appearance and `direct V3D GLES frame` in the system log. Then run
@@ -1667,6 +1681,85 @@ frame rings extended below the row invalidated by the title change.
 Repainting through the inner edge of the adjacent border left zero
 differences in QEMU at 100%, 125%, 150%, 175% and 200%. The X12 kept
 its installed server throughout.
+
+### Pi 4 with Summit and quiet Vulkan clients, 25 December 2026
+
+On the Pi 4 at 3840×2160 and 200%, the December 22 Summit package
+reported presenting 3548×1806 frames directly to the screen. A 42-pixel
+strip of the red test window turned white without a compositor repaint.
+Launching that browser with `SUMMIT_DIRECT_PRESENT=0` removed the strip.
+This setting applies only to that launch. The browser still opens a
+direct connection. [Summit e55a58c61](https://github.com/airos-works/summit/commit/e55a58c61c2d9dd116e532315f9bc718740ea155)
+also opts out of the direct connection on composited desktops.
+
+A trace showed one full 4K redraw holding the compositor for 283 ms.
+The size limits above keep those frames on CPU while allowing smaller
+moves over large windows to use GLES. The table shows p95 time in ms
+from posting an event to observing the display buffer. The first
+column used the previous server. The second added timing instrumentation
+and disabled direct browser presentation. The last column gives the
+range of three runs with the updated server and the same browser setting.
+The browser change accounts for much of the improvement.
+
+| Workload | Earlier server | Browser direct presentation off | Updated server, also off |
+| --- | ---: | ---: | ---: |
+| Translucent move, 40 events | 61.25 | 25.57 | 41.65–42.08 |
+| Cell update, 64 events | 67.44 | 20.38 | 20.60–21.62 |
+| Scroll redraw, 64 events | 56.60 | 30.40 | 21.57–27.89 |
+| Small window move, 64 events | 50.48 | 27.61 | 20.14–23.81 |
+
+The translucent move median was 25.31–25.42 ms. Its p95 exceeded the
+33 ms goal and the single instrumented run with the browser workaround.
+One scroll took 71.52 ms. Background activity varied. After the tests,
+app_server used 6–38% of one core in three-second samples with Summit
+open. These runs do not establish a power saving.
+
+Both axes passed with Summit closed. With Summit open, six runs reached
+the expected final pixels for all 12 workspace switches, six minimizes
+and six restores by 750 ms. All six Show All checks passed. Four slides
+and one restore missed intermediate samples. The title test found zero
+stale pixels. The display palette, direct clip and both GLES pitches
+passed, including 262,144 light and dark ramp samples. A separate host
+comparison of the old scaling loop with 16 bands in reverse order
+matched 2,048 randomized zooms.
+
+Both architectures built. The x86-64 QEMU guest missed a forward slide
+sample and passed both axes on a rerun. The arm64 guest passed palette,
+capture and clipping but missed motion and failed Show All. The physical
+Pi results above use display sampling, while QEMU uses screen captures.
+
+On Iris Xe, Radeon 8060S and GTX 1070 the standalone Vulkan test matched
+10,087,704 reference pixels per GPU. A separate probe with the compositor
+polling logic and Vulkan source cache replayed 37 wakeups at 10 ms
+intervals. It picked up a requested edit immediately, found an unrelated
+write at the 50 ms deadline and resumed active polling. All three GPUs
+matched 29 full scans and eight clipped scans. This probe used simulated
+wake times and real GPU uploads.
+
+In two runs of `vulkan_compositor_test --shared`, the 1080p producer
+saved 8,294,400 uploaded bytes per frame on both integrated GPUs.
+The test measures the producer and compositor sharing a surface.
+These timings exclude desktop scheduling and retrace.
+
+| Device | Staged, ms | Shared, ms | Staged thread CPU, ms | Shared thread CPU, ms |
+| --- | ---: | ---: | ---: | ---: |
+| X12 Iris Xe | 3.62 / 3.66 | 1.69 / 1.35 | 1.36 / 1.40 | 0.09 / 0.09 |
+| Framework Radeon 8060S | 0.47 / 0.52 | 0.075 / 0.071 | 0.25 / 0.28 | 0.017 / 0.016 |
+
+On the GTX 1070, the 4K cached VRAM benchmark including an offscreen
+presentation copy took 9.83 and 12.81 ms median over 30 frames per run.
+The X12 was on AC power during ten samples at 42 °C and 99.1–99.4%
+CPU idle. This was the installed desktop. There is no battery discharge
+comparison for the new code.
+
+The installed servers on the X12 (150%) and Framework Desktop (three
+4K displays at 175%) passed the display palette and direct clip tests,
+including an unannounced write under a translucent window during repeated
+repaints elsewhere. The X12 passed both slide directions. The Framework
+desktop exceeded the snapshot limit and checked only the endpoints.
+Their installed servers still showed 189 and 1,540 stale border pixels
+respectively in the title test. Neither machine ran the replacement
+server. The GTX 1070 checks ran offscreen.
 
 ## Verification and next steps
 
