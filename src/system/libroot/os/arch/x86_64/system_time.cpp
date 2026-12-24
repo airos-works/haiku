@@ -11,7 +11,11 @@
 #include <x86intrin.h>
 
 
-static uint64_t cv_factor;
+// The kernel's assembly code reads it, see thread_time_macros.h.
+extern "C" __attribute__((visibility("hidden")))
+	uint64_t __x86_system_time_factor;
+uint64_t __x86_system_time_factor;
+
 static uint64_t cv_factor_nsec;
 
 
@@ -19,7 +23,7 @@ static int64_t
 __system_time_lfence()
 {
 	__builtin_ia32_lfence();
-	__uint128_t time = static_cast<__uint128_t>(__rdtsc()) * cv_factor;
+	__uint128_t time = static_cast<__uint128_t>(__rdtsc()) * __x86_system_time_factor;
 	return time >> 64;
 }
 
@@ -28,7 +32,7 @@ static int64_t
 __system_time_rdtscp()
 {
 	uint32_t aux;
-	__uint128_t time = static_cast<__uint128_t>(__rdtscp(&aux)) * cv_factor;
+	__uint128_t time = static_cast<__uint128_t>(__rdtscp(&aux)) * __x86_system_time_factor;
 	return time >> 64;
 }
 
@@ -62,7 +66,7 @@ static int64_t (*sSystemTimeNsecs)(void) = __system_time_nsecs_lfence;
 extern "C" void
 __x86_setup_system_time(uint64_t cv, uint64_t cv_nsec)
 {
-	cv_factor = cv;
+	__x86_system_time_factor = cv;
 	cv_factor_nsec = cv_nsec;
 
 	cpuid_info cpuInfo;

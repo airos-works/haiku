@@ -195,7 +195,7 @@ STrap(iframe* frame)
 	if (SstatusReg{.val = frame->status}.spp == modeU) {
 		thread_get_current_thread()->arch_info.userFrame = frame;
 		thread_get_current_thread()->arch_info.oldA0 = frame->a0;
-		thread_at_kernel_entry(system_time());
+		thread_at_kernel_entry();
 	}
 	const auto& kernelExit = ScopeExit([&]() {
 		if (SstatusReg{.val = frame->status}.spp == modeU) {

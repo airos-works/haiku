@@ -235,8 +235,7 @@ ThreadData::StartCPUTime()
 {
 	SCHEDULER_ENTER_FUNCTION();
 
-	SpinLocker threadTimeLocker(fThread->time_lock);
-	fThread->last_time = system_time();
+	fThread->StartCPUTime();
 }
 
 
@@ -246,10 +245,7 @@ ThreadData::StopCPUTime()
 	SCHEDULER_ENTER_FUNCTION();
 
 	// User time is tracked in thread_at_kernel_entry()
-	SpinLocker threadTimeLocker(fThread->time_lock);
-	fThread->kernel_time += system_time() - fThread->last_time;
-	fThread->last_time = 0;
-	threadTimeLocker.Unlock();
+	fThread->StopCPUTime();
 
 	// If the old thread's team has user time timers, check them now. One that
 	// is just being set is found the next time.

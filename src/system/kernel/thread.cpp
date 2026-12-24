@@ -282,6 +282,7 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
 	signal_stack_enabled(false),
 	in_kernel(true),
 	has_yielded(false),
+	time_sequence(0),
 	scheduler_data(NULL),
 	user_thread(NULL),
 	fault_handler(0),
@@ -1342,16 +1343,8 @@ fill_thread_info(Thread *thread, thread_info *info, size_t size)
 	info->stack_end = (void *)(thread->user_stack_base
 		+ thread->user_stack_size);
 
-	InterruptsSpinLocker threadTimeLocker(thread->time_lock);
-	info->user_time = thread->user_time;
-	info->kernel_time = thread->kernel_time;
-	if (thread->last_time != 0) {
-		const bigtime_t current = system_time() - thread->last_time;
-		if (thread->in_kernel)
-			info->kernel_time += current;
-		else
-			info->user_time += current;
-	}
+	InterruptsLocker interruptsLocker;
+	thread->GetCPUTimes(info->user_time, info->kernel_time);
 }
 
 
@@ -2271,9 +2264,6 @@ thread_exit(void)
 			// removing the thread and putting its death entry to the parent
 			// team needs to be an atomic operation
 
-		// remember how long this thread lasted
-		bigtime_t now = system_time();
-
 		// The thread leaves one list and enters the other. The team's own
 		// locks matter as well: Team::CPUTime() goes through the list of
 		// the team with only its time_lock held, and signals are sent with
@@ -2284,8 +2274,8 @@ thread_exit(void)
 		SpinLocker oldTeamTimeLocker(team->time_lock);
 		SpinLocker threadTimeLocker(thread->time_lock);
 
-		thread->kernel_time += now - thread->last_time;
-		thread->last_time = now;
+		// remember how long this thread lasted
+		thread->AccountKernelTime(false);
 
 		team->dead_threads_kernel_time += thread->kernel_time;
 		team->dead_threads_user_time += thread->user_time;
@@ -2560,18 +2550,14 @@ thread_exit(void)
 	Interrupts are disabled.
 */
 void
-thread_at_kernel_entry(bigtime_t now)
+thread_at_kernel_entry()
 {
 	Thread *thread = thread_get_current_thread();
 
 	TRACE(("thread_at_kernel_entry: entry thread %" B_PRId32 "\n", thread->id));
 
 	// track user time
-	SpinLocker threadTimeLocker(thread->time_lock);
-	thread->user_time += now - thread->last_time;
-	thread->last_time = now;
-	thread->in_kernel = true;
-	threadTimeLocker.Unlock();
+	thread->AccountUserTime();
 }
 
 
@@ -2596,11 +2582,7 @@ thread_at_kernel_exit(void)
 	update_thread_sigmask_on_exit(thread);
 
 	// track kernel time
-	bigtime_t now = system_time();
-	SpinLocker threadTimeLocker(thread->time_lock);
-	thread->in_kernel = false;
-	thread->kernel_time += now - thread->last_time;
-	thread->last_time = now;
+	thread->AccountKernelTime(true);
 }
 
 
@@ -2619,11 +2601,7 @@ thread_at_kernel_exit_no_signals(void)
 	update_thread_sigmask_on_exit(thread);
 
 	// track kernel time
-	bigtime_t now = system_time();
-	SpinLocker threadTimeLocker(thread->time_lock);
-	thread->in_kernel = false;
-	thread->kernel_time += now - thread->last_time;
-	thread->last_time = now;
+	thread->AccountKernelTime(true);
 }
 
 

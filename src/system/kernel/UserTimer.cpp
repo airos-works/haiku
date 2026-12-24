@@ -628,12 +628,12 @@ TeamTimeUserTimer::Deactivate()
 		currently running and which is in the process of being unscheduled.
 */
 void
-TeamTimeUserTimer::Update(Thread* unscheduledThread, Thread* lockedThread)
+TeamTimeUserTimer::Update(Thread* unscheduledThread)
 {
 	if (fTeam == NULL)
 		return;
 
-	_Update(unscheduledThread, true, lockedThread);
+	_Update(unscheduledThread, true);
 }
 
 
@@ -735,7 +735,7 @@ TeamTimeUserTimer::_CancelKernelTimer()
 		being unscheduled.
 */
 void
-TeamTimeUserTimer::_Update(Thread* unscheduledThread, bool checkRunning, Thread* lockedThread)
+TeamTimeUserTimer::_Update(Thread* unscheduledThread, bool checkRunning)
 {
 	if (checkRunning) {
 		// determine how many of the team's threads are currently running
@@ -756,7 +756,7 @@ TeamTimeUserTimer::_Update(Thread* unscheduledThread, bool checkRunning, Thread*
 		return;
 
 	// There are still threads running. Reschedule the kernel timer.
-	bigtime_t now = fTeam->CPUTime(unscheduledThread != NULL, lockedThread);
+	bigtime_t now = fTeam->CPUTime(unscheduledThread != NULL);
 
 	// If periodic, check whether the start time is too far in the past.
 	if (fInterval > 0)
@@ -1678,7 +1678,7 @@ user_timer_stop_cpu_timers(Thread* thread, Thread* nextThread)
 		for (TeamTimeUserTimerList::ConstIterator it
 					= thread->team->CPUTimeUserTimerIterator();
 				TeamTimeUserTimer* timer = it.Next();) {
-			timer->Update(thread, thread);
+			timer->Update(thread);
 		}
 	}
 }
@@ -1692,7 +1692,7 @@ user_timer_continue_cpu_timers(Thread* thread, Thread* previousThread)
 		for (TeamTimeUserTimerList::ConstIterator it
 					= thread->team->CPUTimeUserTimerIterator();
 				TeamTimeUserTimer* timer = it.Next();) {
-			timer->Update(NULL, thread);
+			timer->Update(NULL);
 		}
 	}
 

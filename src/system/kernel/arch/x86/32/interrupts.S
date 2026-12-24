@@ -22,17 +22,15 @@
 #include "syscall_table.h"
 
 
-#define LOCK_THREAD_TIME()									\
-	lea		THREAD_time_lock(%edi), %eax;					\
-	pushl	%eax;											\
-	call	acquire_spinlock;
-		/* leave spinlock address on stack for UNLOCK_THREAD_TIME() */
+// Only the thread itself writes its times, with interrupts disabled. Who reads
+// them tries again when time_sequence was odd or has changed, see
+// Thread::GetCPUTimes(). The clock must be read after they can see that it is
+// odd, hence the LOCK prefix.
+#define BEGIN_THREAD_TIME_UPDATE()							\
+	lock incl	THREAD_time_sequence(%edi);
 
-#define UNLOCK_THREAD_TIME()								\
-	/* spinlock address still on stack from */				\
-	/* LOCK_THREAD_TIME() */								\
-	call	release_spinlock;								\
-	addl	$4, %esp;
+#define END_THREAD_TIME_UPDATE()							\
+	incl	THREAD_time_sequence(%edi);
 
 #define UPDATE_THREAD_USER_TIME_COMMON()					\
 	movl	%eax, %ebx;				/* save for later */	\
@@ -52,14 +50,13 @@
 	movb	$1, THREAD_in_kernel(%edi);
 
 #define UPDATE_THREAD_USER_TIME()							\
-	LOCK_THREAD_TIME()										\
+	BEGIN_THREAD_TIME_UPDATE()								\
 	call	system_time;									\
 	UPDATE_THREAD_USER_TIME_COMMON()						\
-	UNLOCK_THREAD_TIME()
+	END_THREAD_TIME_UPDATE()
 
 #define UPDATE_THREAD_KERNEL_TIME()							\
-	LOCK_THREAD_TIME()										\
-															\
+	BEGIN_THREAD_TIME_UPDATE()								\
 	call	system_time;									\
 															\
 	movl	%eax, %ebx;				/* save for later */	\
@@ -78,7 +75,7 @@
 	/* thread->in_kernel = false; */						\
 	movb	$0, THREAD_in_kernel(%edi);						\
 															\
-	UNLOCK_THREAD_TIME()									\
+	END_THREAD_TIME_UPDATE()
 
 #define PUSH_IFRAME_BOTTOM(iframeType)	\
 	pusha;								\

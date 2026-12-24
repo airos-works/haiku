@@ -38,6 +38,7 @@ SimpleTest durable_write : durable_write.cpp ;
 SimpleTest illegal_instruction_test : illegal_instruction_test.cpp ;
 SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
 
+SimpleTest cpu_time_read_test : cpu_time_read_test.cpp ;
 SimpleTest cpu_timer_disarmed_test : cpu_timer_disarmed_test.c ;
 SimpleTest cpu_time_timers_test : cpu_time_timers_test.cpp ;
 

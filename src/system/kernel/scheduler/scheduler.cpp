@@ -332,8 +332,7 @@ scheduler_new_thread_entry(Thread* thread)
 {
 	thread_resumes(thread);
 
-	SpinLocker locker(thread->time_lock);
-	thread->last_time = system_time();
+	thread->StartCPUTime();
 }
 
 
