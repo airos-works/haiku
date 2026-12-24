@@ -331,6 +331,17 @@ _nsloadmod(const char *source, nss_module_register_fn reg_fn)
 		goto out;
 	} else {
 #ifdef __ELF__
+#ifdef __HAIKU__
+		/*
+		 * These are built in (dispatched through the callers' own
+		 * tables). Looking for modules of these names searches the
+		 * library path twice per program that resolves a name, and logs
+		 * an error each time.
+		 */
+		if (strcmp(mod.name, NSSRC_FILES) == 0
+		    || strcmp(mod.name, NSSRC_DNS) == 0)
+			goto out;
+#endif
 		if (snprintf(buf, sizeof(buf), "nss_%s.so.%d", mod.name,
 		    NSS_MODULE_INTERFACE_VERSION) >= (int)sizeof(buf))
 			goto out;
