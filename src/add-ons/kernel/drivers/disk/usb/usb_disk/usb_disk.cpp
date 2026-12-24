@@ -1380,12 +1380,19 @@ usb_disk_update_capacity(device_lun* lun)
 
 	if (lun->io_scheduler == NULL) {
 		dma_restrictions restrictions = {};
-		// A host controller may take the buffers' physical addresses as
-		// they are, and then 32 bit ones only. A machine whose memory
-		// starts above 4 GB (Apple Silicon) has no such controller, and no
-		// memory that could meet the restriction either.
-		if (vm_page_min_address() <= UINT32_MAX)
-			restrictions.high_address = UINT32_MAX;
+		// The host controller takes the buffers' physical addresses as they
+		// are; what lies above its limit is copied. A machine whose memory
+		// starts above 4 GB (Apple Silicon) has no controller with such a
+		// limit, and no memory that could meet it either.
+		usb_dma_limit_args limit = { lun->device->device, UINT32_MAX };
+		if (gUSBModule->usb_ioctl(B_USB_GET_DMA_LIMIT, &limit, sizeof(limit))
+				!= B_OK) {
+			limit.high_address = UINT32_MAX;
+		}
+		if (limit.high_address != UINT64_MAX
+			&& vm_page_min_address() <= UINT32_MAX) {
+			restrictions.high_address = limit.high_address;
+		}
 		restrictions.max_transfer_size = (lun->block_size * MAX_IO_BLOCKS);
 		if (lun->device->bulk_max_packet_size >= 1024
 			&& lun->block_size <= MAX_SUPERSPEED_IO_SIZE) {
@@ -1641,8 +1648,11 @@ usb_disk_attach(device_node* node, usb_device newDevice, void** cookie)
 			result = usb_disk_send_diagnostic(lun);
 		}
 
+		// (Not if the inquiry failed: the device is given up below whatever
+		// it answers now. The device manager is locked meanwhile, and a
+		// device that was pulled lets every command time out.)
 		err_act action = err_act_ok;
-		for (uint32 tries = 0; tries < 8; tries++) {
+		for (uint32 tries = 0; result == B_OK && tries < 8; tries++) {
 			TRACE("usb lun %" B_PRIu8 " inquiry attempt %" B_PRIu32 " begin\n",
 				i, tries);
 			status_t ready = usb_disk_test_unit_ready(lun, &action);

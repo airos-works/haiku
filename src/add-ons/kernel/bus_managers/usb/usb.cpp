@@ -651,6 +651,19 @@ usb_ioctl(uint32 opcode, void *buffer, size_t bufferSize)
 			args->speed = ((Device *)object.Get())->Speed();
 			return B_OK;
 		}
+
+		case B_USB_GET_DMA_LIMIT: {
+			if (buffer == NULL || bufferSize != sizeof(usb_dma_limit_args))
+				return B_BAD_VALUE;
+			usb_dma_limit_args *args = (usb_dma_limit_args *)buffer;
+			BReference<Object> object(gUSBStack->GetObject(args->device),
+				true);
+			if (!object.IsSet() || (object->Type() & USB_OBJECT_DEVICE) == 0)
+				return B_BAD_VALUE;
+			args->high_address
+				= object->GetBusManager()->PhysicalTransferLimit();
+			return B_OK;
+		}
 	}
 
 	return B_DEV_INVALID_IOCTL;
@@ -687,7 +700,7 @@ get_nth_child(usb_device _hub, uint8 index, usb_device *childDevice)
 		return B_DEV_INVALID_PIPE;
 
 	Hub *hub = (Hub *)object.Get();
-	for (uint8 i = 0; i < 8; i++) {
+	for (uint8 i = 0; i < USB_MAX_PORT_COUNT; i++) {
 		if (hub->ChildAt(i) == NULL)
 			continue;
 
@@ -717,7 +730,7 @@ get_device_parent(usb_device _device, usb_device *parentHub, uint8 *portIndex)
 		return B_ENTRY_NOT_FOUND;
 
 	Hub *hub = (Hub *)parent;
-	for (uint8 i = 0; i < 8; i++) {
+	for (uint8 i = 0; i < USB_MAX_PORT_COUNT; i++) {
 		if (hub->ChildAt(i) == object.Get()) {
 			*portIndex = i;
 			*parentHub = hub->USBID();

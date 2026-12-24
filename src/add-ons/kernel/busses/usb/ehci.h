@@ -120,6 +120,10 @@ virtual	status_t					NotifyPipeChange(Pipe *pipe,
 
 virtual	const char *				TypeName() const { return "ehci"; }
 
+			// a transfer's data goes through buffers of the driver's own
+virtual	uint64						PhysicalTransferLimit() const
+										{ return UINT64_MAX; }
+
 private:
 		status_t					AllocateChunk(void** logicalAddress,
 										phys_addr_t* physicalAddress, size_t size);

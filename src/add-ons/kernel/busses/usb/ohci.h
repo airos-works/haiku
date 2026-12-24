@@ -57,6 +57,10 @@ virtual	status_t					NotifyPipeChange(Pipe *pipe,
 
 virtual	const char *				TypeName() const { return "ohci"; };
 
+			// a transfer's data goes through buffers of the driver's own
+virtual	uint64						PhysicalTransferLimit() const
+										{ return UINT64_MAX; }
+
 private:
 		// Interrupt functions
 static	int32						_InterruptHandler(void *data);

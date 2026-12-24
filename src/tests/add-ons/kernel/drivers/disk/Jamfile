@@ -1,0 +1,5 @@
+SubDir HAIKU_TOP src tests add-ons kernel drivers disk ;
+
+SimpleTest disk_verify_test :
+	disk_verify_test.cpp
+;
