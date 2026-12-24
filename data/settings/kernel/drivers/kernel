@@ -89,3 +89,8 @@ load_symbols true
 	# x86_64 only: a CPU keeps the address space of a program loaded while it is
 	# idle, so that the program goes on faster after a short wait. Off by
 	# default, as it has not been tried on many processors yet.
+
+#asid_16_bit true
+	# arm64 only: tell 1024 programs apart in the TLB instead of 256, if the
+	# processor can. Off by default, as it has not been tried on real hardware
+	# yet.

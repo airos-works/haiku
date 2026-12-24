@@ -19,6 +19,7 @@ extern "C" {
 // Device-nGnRE where other device memory is Device-nGnRnE. To be called before
 // anything maps it.
 void arm64_add_posted_mmio_range(phys_addr_t base, phys_size_t size);
+void arm64_use_16_bit_asids();
 
 #ifdef __cplusplus
 }

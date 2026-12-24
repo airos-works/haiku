@@ -35,13 +35,17 @@ static struct {
 static int32 sPostedRangeCount = 0;
 
 // ASID Management
-static constexpr size_t kAsidBits = 8;
-static constexpr size_t kNumAsids = (1 << kAsidBits);
+// Every CPU has at least 8 bits for them. Most have 16; of these we use as many
+// as there may be processes on a well used machine, so that none has to give up
+// its ASID, and with it what the TLBs hold of it, for another one.
+static constexpr size_t kMinAsids = 256;
+static constexpr size_t kMaxAsids = 1024;
+static size_t sNumAsids = kMinAsids;
 static spinlock sAsidLock = B_SPINLOCK_INITIALIZER;
 // ASID zero belongs to the empty TTBR0 table and must never identify a user map.
-static uint64 sAsidBitMap[kNumAsids / 64] = {1};
+static uint64 sAsidBitMap[kMaxAsids / 64] = {1};
 // A mapping from ASID to translation map.
-static VMSAv8TranslationMap* sAsidMapping[kNumAsids] = {};
+static VMSAv8TranslationMap* sAsidMapping[kMaxAsids] = {};
 
 
 static void
@@ -76,7 +80,7 @@ static size_t
 alloc_first_free_asid(void)
 {
 	int asid = 0;
-	for (size_t i = 0; i < B_COUNT_OF(sAsidBitMap); ++i) {
+	for (size_t i = 0; i < sNumAsids / 64; ++i) {
 		int avail = __builtin_ffsll(~sAsidBitMap[i]);
 		if (avail != 0) {
 			sAsidBitMap[i] |= (uint64_t{1} << (avail-1));
@@ -86,7 +90,17 @@ alloc_first_free_asid(void)
 		asid += 64;
 	}
 
-	return kNumAsids;
+	return sNumAsids;
+}
+
+
+/*!	Called when all CPUs have been set up to tell 16 bit ASIDs apart, before
+	there is the first user address space.
+*/
+void
+arm64_use_16_bit_asids()
+{
+	sNumAsids = kMaxAsids;
 }
 
 
@@ -230,8 +244,8 @@ VMSAv8TranslationMap::AcquireASID()
 		return fASID;
 
 	size_t asid = alloc_first_free_asid();
-	if (asid == kNumAsids) {
-		for (asid = 1; asid < kNumAsids; asid++) {
+	if (asid == sNumAsids) {
+		for (asid = 1; asid < sNumAsids; asid++) {
 			VMSAv8TranslationMap* victim = sAsidMapping[asid];
 			if (atomic_test_and_set(&victim->fRefcount, kAsidStealing, 0) != 0)
 				continue;
@@ -240,7 +254,7 @@ VMSAv8TranslationMap::AcquireASID()
 			atomic_set(&victim->fRefcount, 0);
 			break;
 		}
-		if (asid == kNumAsids)
+		if (asid == sNumAsids)
 			panic("cannot assign ASID");
 	}
 
