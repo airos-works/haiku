@@ -3271,13 +3271,15 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		return DROP;
 	}
 
-	if (fState == FINISH_ACKNOWLEDGED
+	if (fState == FINISH_ACKNOWLEDGED && (fFlags & FLAG_CLOSED) != 0
 		&& segment.AcknowledgeOnly()
 		&& (fReceiveMaxAdvertised - fReceiveNext).Number() == 0
 		&& segmentLength == 0
 		&& segment.acknowledge == fSendUnacknowledged) {
 		// reset the connection - received another ack packet
 		// while finish acknowledged and zero receive window
+		// Only if the socket was closed, and nobody will ever make room: after
+		// a shutdown(SHUT_WR), the program still reads what is in the queue.
 		return DROP | RESET;
 	}
 

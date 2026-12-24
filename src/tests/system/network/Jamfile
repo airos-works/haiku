@@ -85,6 +85,9 @@ SimpleTest tcp_memory_limit_test : tcp_memory_limit_test.cpp
 SimpleTest tcp_close_slow_peer_test : tcp_close_slow_peer_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest tcp_shutdown_full_window_test : tcp_shutdown_full_window_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest socket_list_test : socket_list_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
