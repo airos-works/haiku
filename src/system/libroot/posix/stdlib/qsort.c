@@ -56,13 +56,51 @@ static inline char	*med3(char *, char *, char *, cmp_t *, void *);
 static inline void
 swapfunc(char *a, char *b, size_t es)
 {
+	/*
+	 * If the comparison function doesn't always return the same for the
+	 * same elements ("shuffling" with a random one, for example), vecswap()
+	 * is used for ranges that overlap, by whole elements. Going on in steps
+	 * that are not larger than the distance keeps all elements then, too.
+	 */
+	size_t distance = a < b ? b - a : a - b;
 	char t;
 
-	do {
+	if (distance == 0)
+		return;
+
+	/* The compiler turns each memcpy() into one load or store. */
+	if (distance >= sizeof(uint64_t)) {
+		while (es >= sizeof(uint64_t)) {
+			uint64_t ta, tb;
+
+			memcpy(&ta, a, sizeof(ta));
+			memcpy(&tb, b, sizeof(tb));
+			memcpy(a, &tb, sizeof(tb));
+			memcpy(b, &ta, sizeof(ta));
+			a += sizeof(ta);
+			b += sizeof(tb);
+			es -= sizeof(ta);
+		}
+	}
+	if (distance >= sizeof(uint32_t)) {
+		while (es >= sizeof(uint32_t)) {
+			uint32_t ta, tb;
+
+			memcpy(&ta, a, sizeof(ta));
+			memcpy(&tb, b, sizeof(tb));
+			memcpy(a, &tb, sizeof(tb));
+			memcpy(b, &ta, sizeof(ta));
+			a += sizeof(ta);
+			b += sizeof(tb);
+			es -= sizeof(ta);
+		}
+	}
+	while (es > 0) {
 		t = *a;
 		*a++ = *b;
 		*b++ = t;
-	} while (--es > 0);
+		es--;
+	}
 }
 
 #define	vecswap(a, b, n)				\
