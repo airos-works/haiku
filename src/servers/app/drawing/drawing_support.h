@@ -22,6 +22,16 @@ class BRect;
 static inline void
 gfxset32(uint8* dst, uint32 color, int32 numBytes)
 {
+#ifdef __x86_64__
+	if (numBytes >= 1024) {
+		// Takes a while to start, and then writes whole cache lines, without
+		// reading them first
+		size_t count = numBytes / 4;
+		asm volatile("rep stosl" : "+D" (dst), "+c" (count) : "a" (color)
+			: "memory");
+		return;
+	}
+#endif
 	uint64 s64 = ((uint64)color << 32) | color;
 	if (numBytes >= 8 && ((addr_t)dst % 8 != 0)) {
 		*(uint32*)dst = color;
