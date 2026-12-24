@@ -104,6 +104,21 @@ check(PiCompositor& gpu, uint32* output, int pitch)
 			}
 		}
 	}
+	// Move a same-sized crop across a padded source without changing
+	// its key. Revision zero must refresh even the second crop.
+	for (int x : {3, 57}) {
+		BRect crop(39 + x, 32, 39 + x + 47, 71);
+		BRegion region(crop);
+		CHECK(gpu.Begin(width, height, 1));
+		CHECK(gpu.Surface(1, crop, pixels + 10 * 128 + x, 128 * 4, 0, 0, BRect()));
+		CHECK(gpu.Window(region, 255));
+		CHECK(gpu.Finish());
+		CHECK(gpu.Present(region, 1, pitch * 4, output));
+		for (int y = 0; y < 40; y++) {
+			CHECK(memcmp(output + (32 + y) * pitch + 39 + x,
+				pixels + (10 + y) * 128 + x, 48 * 4) == 0);
+		}
+	}
 	gpu.Trim();
 	printf("PASS pitch %d, layers, cached edits, masks, shadows, clipping and guards\n",
 		pitch * 4);
@@ -226,7 +241,10 @@ live_test()
 	CHECK(675 * screen.DeviceScale() < display.Width());
 	CHECK(300 * screen.DeviceScale() < display.Height());
 
-	BWindow* bottom = new BWindow(BRect(45, 70, 870, 670), "Pi presentation",
+	// On a 200% 4K desktop the backing store exceeds the upload
+	// budget, but the strip sampled during a move still fits.
+	int right = screen.Frame().right >= 1050 ? 1000 : 870;
+	BWindow* bottom = new BWindow(BRect(45, 70, right, 670), "Pi presentation",
 		B_TITLED_WINDOW, B_NOT_CLOSABLE);
 	BView* back = new BView(bottom->Bounds(), "background", 0, 0);
 	back->SetViewColor(51, 45, 193);

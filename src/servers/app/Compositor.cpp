@@ -2141,11 +2141,19 @@ Compositor::_DrawPi(const BRegion& damage)
 		clipping_rect r = damage.RectAtInt(i);
 		pixels += uint64(r.right - r.left + 1) * (r.bottom - r.top + 1);
 	}
-	if (pixels < 128 * 128)
+	// Bound both rendering and uploads. A full 4K texture upload on
+	// V3D can hold the desktop lock longer than a workspace animation.
+	const int64 maxPixels = 1920 * 1080;
+	if (pixels < 128 * 128 || pixels > maxPixels)
 		return false;
 	for (size_t i = 0; i < fBandLayerCount; i++) {
 		const Layer& layer = *fLayers[i];
-		if (layer.region.CountRects() && layer.window->BufferInterface()->Buffer().HasScreenLayout())
+		if (!layer.region.CountRects())
+			continue;
+		const WindowBuffer& buffer = layer.window->BufferInterface()->Buffer();
+		BRect crop = layer.region.Frame();
+		if (buffer.HasScreenLayout()
+			|| int64(crop.IntegerWidth() + 1) * (crop.IntegerHeight() + 1) > maxPixels)
 			return false;
 	}
 
@@ -2175,6 +2183,13 @@ Compositor::_DrawPi(const BRegion& damage)
 		BRect changed;
 		uint64 base;
 		uint64 revision = interface->TakeChanges(base, changed);
+		if (int64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1) > maxPixels) {
+			// Large windows may expose just a strip during a move. Keep
+			// the original pitch and upload only the sampled rectangle.
+			// Its origin can change without a revision or a size change.
+			frame = layer.region.Frame() & frame;
+			revision = base = 0;
+		}
 		bool uploaded = buffer.InitCheck() == B_OK && frame.IsValid()
 			&& gpu.Surface(buffer.Area(), frame, buffer.PixelAt(frame.left, frame.top),
 				buffer.BytesPerRow(), revision, base, changed);
