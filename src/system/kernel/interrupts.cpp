@@ -48,6 +48,13 @@ struct io_handler {
 #endif
 };
 
+#if DEBUG_INTERRUPTS
+struct CACHE_LINE_ALIGN cpu_interrupt_counts {
+	int64				handled;
+	int64				unhandled;
+};
+#endif
+
 struct io_vector {
 	struct io_handler	*handler_list;
 	spinlock			vector_lock;
@@ -72,6 +79,9 @@ struct io_vector {
 	int64				unhandled_count;
 	int					trigger_count;
 	int					ignored_count;
+
+	cpu_interrupt_counts*	cpu_counts;
+		// by CPU, instead of the above for a per-CPU vector
 #endif
 };
 
@@ -96,6 +106,18 @@ static const int32 kExtendedVectorBlockSize = 32;
 static io_vector* sExtendedVectorBlocks[
 	NUM_EXTENDED_IO_VECTORS / kExtendedVectorBlockSize];
 #endif
+
+
+/*!	Whether each CPU has the vector for itself: the interrupts between CPUs and
+	those of the local timer. All CPUs run them at once, all the time, so their
+	handling must not write to anything the CPUs share.
+*/
+static inline bool
+is_per_cpu_vector(const io_vector* vector)
+{
+	return vector->no_lock_vector && (vector->type == INTERRUPT_TYPE_ICI
+		|| vector->type == INTERRUPT_TYPE_LOCAL_IRQ);
+}
 
 
 /*!	The state of interrupt vector \a vector, NULL if there is none: it is
@@ -169,6 +191,7 @@ init_io_vector(io_vector& vector, int32 number)
 	vector.unhandled_count = 0;
 	vector.trigger_count = 0;
 	vector.ignored_count = 0;
+	vector.cpu_counts = NULL;
 #endif
 	vector.handler_list = NULL;
 
@@ -239,9 +262,18 @@ dump_int_statistics(int argc, char **argv)
 			&& vector.handler_list == NULL)
 			continue;
 
+		int64 handledCount = vector.handled_count;
+		int64 unhandledCount = vector.unhandled_count;
+		if (vector.cpu_counts != NULL) {
+			for (int32 cpu = 0; cpu < smp_get_num_cpus(); cpu++) {
+				handledCount += vector.cpu_counts[cpu].handled;
+				unhandledCount += vector.cpu_counts[cpu].unhandled;
+			}
+		}
+
 		kprintf("int %3" B_PRId32 ", enabled %" B_PRId32 ", handled %8" B_PRId64
 			", unhandled %8" B_PRId64 "%s%s\n", i, vector.enable_count,
-			vector.handled_count, vector.unhandled_count,
+			handledCount, unhandledCount,
 			B_SPINLOCK_IS_LOCKED(&vector.vector_lock) ? ", ACTIVE" : "",
 			vector.handler_list == NULL ? ", no handler" : "");
 
@@ -264,6 +296,8 @@ dump_int_statistics(int argc, char **argv)
 			kprintf(", data %p, handled ", io->data);
 			if (io->no_handled_info)
 				kprintf("<unknown>\n");
+			else if (vector.cpu_counts != NULL)
+				kprintf("%8" B_PRId64 "\n", handledCount);
 			else
 				kprintf("%8" B_PRId64 "\n", io->handled_count);
 		}
@@ -384,6 +418,48 @@ update_int_load(io_vector& vector)
 }
 
 
+/*!	io_interrupt_handler() for a per-CPU vector: no locks, no load tracking (it
+	is there to move vectors to other CPUs), and counters by CPU. */
+static int
+per_cpu_interrupt_handler(io_vector* vector, interrupt_trigger_mode triggerMode,
+	bigtime_t start)
+{
+	int status = B_UNHANDLED_INTERRUPT;
+	bool handled = false;
+
+	for (io_handler* io = vector->handler_list; io != NULL; io = io->next) {
+		status = io->func(io->data);
+		if (status != B_UNHANDLED_INTERRUPT) {
+			handled = true;
+			if (triggerMode == B_LEVEL_TRIGGERED)
+				break;
+		}
+	}
+
+	ASSERT_PRINT(!are_interrupts_enabled(),
+		"interrupts enabled after calling handlers for vector %" B_PRId32,
+		vector->assignment.irq);
+
+	cpu_ent* cpu = get_cpu_struct();
+
+#if DEBUG_INTERRUPTS
+	if (vector->cpu_counts != NULL) {
+		cpu_interrupt_counts& counts = vector->cpu_counts[cpu->cpu_num];
+		if (handled)
+			counts.handled++;
+		else
+			counts.unhandled++;
+	}
+#endif
+
+	cpu->interrupt_time += system_time() - start;
+
+	if (triggerMode == B_LEVEL_TRIGGERED)
+		return status;
+	return handled ? B_HANDLED_INTERRUPT : B_UNHANDLED_INTERRUPT;
+}
+
+
 /*!	Actually process an interrupt via the handlers registered for that
 	vector (IRQ).
 */
@@ -405,6 +481,9 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 	// exceptions and syscalls have their own handlers
 	ASSERT(ioVector->type != INTERRUPT_TYPE_EXCEPTION
 		&& ioVector->type != INTERRUPT_TYPE_SYSCALL);
+
+	if (is_per_cpu_vector(ioVector) && ioVector->handler_list != NULL)
+		return per_cpu_interrupt_handler(ioVector, triggerMode, start);
 
 	SpinLocker vectorLocker(ioVector->vector_lock, false, !ioVector->no_lock_vector);
 
@@ -610,6 +689,21 @@ install_io_interrupt_handler(int32 vector, interrupt_handler handler, void *data
 	io = (struct io_handler *)malloc(sizeof(struct io_handler));
 	if (io == NULL)
 		return B_NO_MEMORY;
+
+#if DEBUG_INTERRUPTS
+	if ((ioVector->type == INTERRUPT_TYPE_ICI
+			|| ioVector->type == INTERRUPT_TYPE_LOCAL_IRQ)
+		&& (flags & B_NO_LOCK_VECTOR) != 0 && ioVector->cpu_counts == NULL) {
+		// (never freed: a vector like that is not given back. Without it
+		// there are just no numbers.)
+		size_t size = sizeof(cpu_interrupt_counts) * smp_get_num_cpus();
+		void* counts = memalign(CACHE_LINE_SIZE, size);
+		if (counts != NULL) {
+			memset(counts, 0, size);
+			ioVector->cpu_counts = (cpu_interrupt_counts*)counts;
+		}
+	}
+#endif
 
 	arch_debug_remove_interrupt_handler(vector);
 		// There might be a temporary debug interrupt installed on this
