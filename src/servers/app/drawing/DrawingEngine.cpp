@@ -800,8 +800,9 @@ DrawingEngine::DrawArc(BRect r, const float& angle, const float& span,
 
 	BRect clipped(r);
 	if (!filled)
-		extend_by_stroke_width(clipped, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+		extend_by_stroke_width(clipped, fPainter->CapPenSize());
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(clipped, true));
 	if (!transaction.IsDirty())
 		return;
 
@@ -825,7 +826,12 @@ DrawingEngine::DrawArc(BRect r, const float& angle, const float& span,
 
 	make_rect_valid(r);
 	fPainter->AlignEllipseRect(&r, true);
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(r));
+
+	BRect clipped(r);
+	if (!filled)
+		extend_by_stroke_width(clipped, fPainter->CapPenSize());
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(clipped, true));
 	if (!transaction.IsDirty())
 		return;
 
@@ -882,7 +888,8 @@ DrawingEngine::DrawEllipse(BRect r, bool filled)
 	clipped.right = ceilf(clipped.right);
 	clipped.bottom = ceilf(clipped.bottom);
 
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(clipped, true));
 	if (!transaction.IsDirty())
 		return;
 
@@ -907,7 +914,8 @@ DrawingEngine::DrawEllipse(BRect r, bool filled, const BGradient& gradient)
 	clipped.right = ceilf(clipped.right);
 	clipped.bottom = ceilf(clipped.bottom);
 
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(clipped, true));
 	if (!transaction.IsDirty())
 		return;
 
@@ -922,9 +930,12 @@ DrawingEngine::DrawPolygon(BPoint* ptlist, int32 numpts, BRect bounds,
 	ASSERT_PARALLEL_LOCKED();
 
 	make_rect_valid(bounds);
-	if (!filled)
-		extend_by_stroke_width(bounds, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(bounds));
+	if (!filled) {
+		extend_by_stroke_width(bounds,
+			max_c(fPainter->MiterPenSize(), fPainter->CapPenSize()));
+	}
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(bounds, true));
 	if (!transaction.IsDirty())
 		return;
 
@@ -939,9 +950,12 @@ DrawingEngine::DrawPolygon(BPoint* ptlist, int32 numpts, BRect bounds,
 	ASSERT_PARALLEL_LOCKED();
 
 	make_rect_valid(bounds);
-	if (!filled)
-		extend_by_stroke_width(bounds, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(bounds));
+	if (!filled) {
+		extend_by_stroke_width(bounds,
+			max_c(fPainter->MiterPenSize(), fPainter->CapPenSize()));
+	}
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(bounds, true));
 	if (!transaction.IsDirty())
 		return;
 
@@ -1093,7 +1107,8 @@ DrawingEngine::StrokeRect(BRect r)
 	make_rect_valid(r);
 	BRect clipped(r);
 	extend_by_stroke_width(clipped, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(clipped, true));
 	if (!transaction.IsDirty())
 		return;
 
@@ -1110,7 +1125,8 @@ DrawingEngine::FillRect(BRect r)
 
 	r = fPainter->AlignRect(r);
 
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(r));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(r, fPainter->HasSoftFills()));
 	if (!transaction.IsDirty())
 		return;
 
@@ -1127,7 +1143,8 @@ DrawingEngine::StrokeRect(BRect r, const BGradient& gradient)
 	make_rect_valid(r);
 	BRect clipped(r);
 	extend_by_stroke_width(clipped, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(clipped, true));
 	if (!transaction.IsDirty())
 		return;
 
@@ -1143,7 +1160,8 @@ DrawingEngine::FillRect(BRect r, const BGradient& gradient)
 	make_rect_valid(r);
 	r = fPainter->AlignRect(r);
 
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(r));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(r, fPainter->HasSoftFills()));
 	if (!transaction.IsDirty())
 		return;
 
@@ -1156,7 +1174,8 @@ DrawingEngine::FillRegion(BRegion& r)
 {
 	ASSERT_PARALLEL_LOCKED();
 
-	BRect clipped = fPainter->TransformAndClipRect(r.Frame());
+	BRect clipped = fPainter->TransformAndClipRect(r.Frame(),
+		fPainter->HasSoftFills());
 	DrawTransaction transaction(this, clipped);
 	if (!transaction.IsDirty())
 		return;
@@ -1172,7 +1191,8 @@ DrawingEngine::FillRegion(BRegion& r, const BGradient& gradient)
 {
 	ASSERT_PARALLEL_LOCKED();
 
-	BRect clipped = fPainter->TransformAndClipRect(r.Frame());
+	BRect clipped = fPainter->TransformAndClipRect(r.Frame(),
+		fPainter->HasSoftFills());
 	DrawTransaction transaction(this, clipped);
 	if (!transaction.IsDirty())
 		return;
@@ -1191,7 +1211,17 @@ DrawingEngine::DrawRoundRect(BRect r, float xrad, float yrad, bool filled)
 	make_rect_valid(r);
 	if (!filled)
 		extend_by_stroke_width(r, fPainter->PenSize());
-	BRect clipped = fPainter->TransformAndClipRect(r);
+	BRect clipped(r);
+	if (!filled) {
+		// The stroke lies half outside of what is drawn. Where corners overlap
+		// the outline turns back, and has a miter joint there.
+		bool overlap = 2 * xrad > r.Width() || 2 * yrad > r.Height();
+		extend_by_stroke_width(clipped,
+			overlap ? fPainter->MiterPenSize() : fPainter->PenSize());
+	}
+	// corners larger than the rectangle reach over its other side
+	clipped.InsetBy(min_c(r.Width() - xrad, 0), min_c(r.Height() - yrad, 0));
+	clipped = fPainter->TransformAndClipRect(clipped, true);
 
 	clipped.left = floorf(clipped.left);
 	clipped.top = floorf(clipped.top);
@@ -1218,7 +1248,17 @@ DrawingEngine::DrawRoundRect(BRect r, float xrad, float yrad,
 	make_rect_valid(r);
 	if (!filled)
 		extend_by_stroke_width(r, fPainter->PenSize());
-	BRect clipped = fPainter->TransformAndClipRect(r);
+	BRect clipped(r);
+	if (!filled) {
+		// The stroke lies half outside of what is drawn. Where corners overlap
+		// the outline turns back, and has a miter joint there.
+		bool overlap = 2 * xrad > r.Width() || 2 * yrad > r.Height();
+		extend_by_stroke_width(clipped,
+			overlap ? fPainter->MiterPenSize() : fPainter->PenSize());
+	}
+	// corners larger than the rectangle reach over its other side
+	clipped.InsetBy(min_c(r.Width() - xrad, 0), min_c(r.Height() - yrad, 0));
+	clipped = fPainter->TransformAndClipRect(clipped, true);
 
 	clipped.left = floorf(clipped.left);
 	clipped.top = floorf(clipped.top);
@@ -1297,8 +1337,9 @@ DrawingEngine::DrawTriangle(BPoint* pts, const BRect& bounds, bool filled)
 
 	BRect clipped(bounds);
 	if (!filled)
-		extend_by_stroke_width(clipped, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+		extend_by_stroke_width(clipped, fPainter->MiterPenSize());
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(clipped, true));
 	if (!transaction.IsDirty())
 		return;
 
@@ -1317,8 +1358,9 @@ DrawingEngine::DrawTriangle(BPoint* pts, const BRect& bounds,
 
 	BRect clipped(bounds);
 	if (!filled)
-		extend_by_stroke_width(clipped, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+		extend_by_stroke_width(clipped, fPainter->MiterPenSize());
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(clipped, true));
 	if (!transaction.IsDirty())
 		return;
 
@@ -1336,8 +1378,9 @@ DrawingEngine::StrokeLine(const BPoint& start, const BPoint& end)
 
 	BRect touched(start, end);
 	make_rect_valid(touched);
-	extend_by_stroke_width(touched, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(touched));
+	extend_by_stroke_width(touched, fPainter->CapPenSize());
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(touched, true));
 	if (!transaction.IsDirty())
 		return;
 
@@ -1352,8 +1395,9 @@ DrawingEngine::StrokeLine(const BPoint& start, const BPoint& end, const BGradien
 
 	BRect touched(start, end);
 	make_rect_valid(touched);
-	extend_by_stroke_width(touched, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(touched));
+	extend_by_stroke_width(touched, fPainter->CapPenSize());
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(touched, true));
 	if (!transaction.IsDirty())
 		return;
 
@@ -1385,8 +1429,9 @@ DrawingEngine::StrokeLineArray(int32 numLines,
 			max_c(data->startPoint.y, data->endPoint.y));
 		touched = touched | box;
 	}
-	extend_by_stroke_width(touched, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(touched));
+	extend_by_stroke_width(touched, fPainter->CapPenSize());
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(touched, true));
 	if (!transaction.IsDirty())
 		return;
 

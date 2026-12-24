@@ -13,6 +13,13 @@
 	  same pixels as with another app_server: "RenderStreamTest -o file" writes
 	  checksums, "RenderStreamTest -c file" compares with them. With -d the
 	  pictures are written next to the program, too.
+	- What each command draws is on the screen right after it, not only when
+	  something else is drawn there: with -e. This reads the screen, but at
+	  another scale than 100 % BScreen::ReadBitmap() returns the drawing buffer
+	  instead: there it only finds something with compositing.
+
+	The checksums depend on the order in which the scales are used after the
+	app_server was started. Use the same order for both runs.
 
 	Needs a running app_server and a screen of at least 800x600, not much more.
 	Every wait has a deadline.
@@ -422,6 +429,70 @@ measure_layout()
 }
 
 
+// #pragma mark - text
+
+
+/*!	All of a string gets to the screen: outlines (false bold), and lines
+	below or through the text, reach out of its glyphs. The screen is read
+	before and after all of it was copied, which another view on top does.
+*/
+static void
+test_text_bounds()
+{
+	BWindow* window = new TestWindow("text");
+	BView* view = new BView(window->Bounds(), "text", B_FOLLOW_ALL,
+		B_WILL_DRAW);
+	window->AddChild(view);
+	BView* toucher = new BView(window->Bounds(), "toucher", B_FOLLOW_ALL,
+		B_WILL_DRAW | B_TRANSPARENT_BACKGROUND);
+	toucher->SetViewColor(B_TRANSPARENT_COLOR);
+	window->AddChild(toucher);
+	window->Show();
+	window->Lock();
+	settle(window);
+
+	static const char* const kStrings[] = { "e", ".", "_", "WAVE" };
+	int32 good = 0;
+	int32 count = 0;
+	for (int32 i = 0; i < 48; i++) {
+		BFont font(be_plain_font);
+		font.SetSize(i < 24 ? 12 : 40);
+		if (i % 3 == 0)
+			font.SetFalseBoldWidth(i < 24 ? 1 : 3);
+		else
+			font.SetFace(i % 3 == 1 ? B_UNDERSCORE_FACE : B_STRIKEOUT_FACE);
+		if (i / 12 % 2 != 0)
+			font.SetRotation(48);
+		view->SetFont(&font);
+		view->FillRect(view->Bounds(), B_SOLID_LOW);
+		window->Sync();
+
+		view->DrawString(kStrings[i / 3 % 4], BPoint(200, 200));
+		view->Sync();
+		BBitmap* before = read_screen(window);
+		toucher->InvertRect(toucher->Bounds());
+		toucher->InvertRect(toucher->Bounds());
+		toucher->Sync();
+		BBitmap* after = read_screen(window);
+		count++;
+		if (before != NULL && after != NULL
+			&& checksum(before) == checksum(after)) {
+			good++;
+		} else {
+			printf("FAIL: \"%s\" size %g, false bold %g, face %#x, rotation %g"
+				" is not all on the screen\n", kStrings[i / 3 % 4], font.Size(),
+				font.FalseBoldWidth(), font.Face(), font.Rotation());
+			sFailures++;
+		}
+		delete before;
+		delete after;
+	}
+	printf("%s: all of a string gets to the screen, %d of %d right\n",
+		good == count ? "ok  " : "FAIL", (int)good, (int)count);
+	window->Quit();
+}
+
+
 // #pragma mark - drawing commands
 
 
@@ -431,6 +502,9 @@ public:
 		:
 		BView(frame, "stream", B_FOLLOW_ALL, B_WILL_DRAW),
 		fPattern(B_SOLID_HIGH),
+		fCheckEach(false),
+		fToucher(NULL),
+		fCommand(-1),
 		fCommands(0),
 		fUpdating(false),
 		fDrawn(false)
@@ -496,8 +570,10 @@ public:
 	}
 
 	void MakeBitmaps();
+	void CheckEach();
 
 private:
+	void _CheckScreen();
 	BPoint _Point()
 	{
 		return BPoint(random_value(-20, kWidth + 20) + random_value(0, 3) / 4.0,
@@ -516,6 +592,9 @@ private:
 
 	std::vector<BBitmap*> fBitmaps;
 	pattern	fPattern;
+	bool	fCheckEach;
+	BView*	fToucher;
+	int32	fCommand;
 	int32	fCommands;
 	bool	fUpdating;
 	bool	fDrawn;
@@ -653,7 +732,12 @@ StreamView::_Command(bool nested)
 		"the quick brown fox jumps over the lazy dog 0123456789" };
 
 	const pattern p = fPattern;
-	switch (random_value(0, 25)) {
+	const int32 command = random_value(0, 25);
+	if (!nested)
+		fCommand = command;
+	else if (fCheckEach)
+		printf("nested command %d\n", (int)command);
+	switch (command) {
 		case 0:
 			FillRect(_Rect(), p);
 			break;
@@ -813,12 +897,73 @@ StreamView::_Command(bool nested)
 }
 
 
+/*!	With -e the screen is read after each command, before and after all of it
+	was copied, which another view on top does. It tells which command draws
+	outside of the area the app_server thinks it does.
+*/
+void
+StreamView::CheckEach()
+{
+	fCheckEach = true;
+	fToucher = new BView(Window()->Bounds(), "toucher", B_FOLLOW_ALL,
+		B_WILL_DRAW | B_TRANSPARENT_BACKGROUND);
+	fToucher->SetViewColor(B_TRANSPARENT_COLOR);
+	Window()->AddChild(fToucher);
+}
+
+
+void
+StreamView::_CheckScreen()
+{
+	Sync();
+	BBitmap* before = read_screen(Window());
+	fToucher->InvertRect(fToucher->Bounds());
+	fToucher->InvertRect(fToucher->Bounds());
+	fToucher->Sync();
+	BBitmap* after = read_screen(Window());
+	int32 wrong = 0;
+	BRect where;
+	for (int32 y = 0; before != NULL && after != NULL && y < kHeight; y++) {
+		const uint32* a = (const uint32*)((const uint8*)before->Bits()
+			+ y * before->BytesPerRow());
+		const uint32* b = (const uint32*)((const uint8*)after->Bits()
+			+ y * after->BytesPerRow());
+		for (int32 x = 0; x < kWidth; x++) {
+			if (((a[x] ^ b[x]) & 0xffffff) != 0) {
+				BRect pixel(x, y, x, y);
+				where = wrong++ == 0 ? pixel : where | pixel;
+			}
+		}
+	}
+	if (wrong > 0) {
+		BRegion clipping;
+		GetClippingRegion(&clipping);
+		BFont font;
+		GetFont(&font);
+		printf("command %d: %d pixels in %g,%g-%g,%g (mode %d, pen %g, "
+			"cap %d, join %d, scale %g, origin %g,%g, transform %d, "
+			"clipping %d, subpixel %d, font %g rotation %g shear %g bold %g)\n",
+			(int)fCommand, (int)wrong, where.left, where.top, where.right,
+			where.bottom, (int)DrawingMode(), PenSize(), (int)LineCapMode(),
+			(int)LineJoinMode(), Scale(), Origin().x, Origin().y,
+			!Transform().IsIdentity(), (int)clipping.CountRects(),
+			(Flags() & B_SUBPIXEL_PRECISE) != 0, font.Size(), font.Rotation(),
+			font.Shear(), font.FalseBoldWidth());
+		sFailures++;
+	}
+	delete before;
+	delete after;
+}
+
+
 void
 StreamView::DrawCommands(int32 count)
 {
 	for (int32 i = 0; i < count; i++) {
 		if (random_value(0, 2) == 0)
 			_State();
+		fCommand = -1;
+			// (what is drawn in a pushed state or a layer)
 		if (random_value(0, 40) == 0) {
 			PushState();
 			ClipToRect(_Rect(300));
@@ -830,13 +975,17 @@ StreamView::DrawCommands(int32 count)
 			_Command(true);
 			EndLayer();
 		}
+		if (fCheckEach && !fUpdating)
+			_CheckScreen();
 		_Command();
+		if (fCheckEach && !fUpdating)
+			_CheckScreen();
 	}
 }
 
 
 static void
-run_stream(int32 groups, bool dump, std::vector<uint32>& sums)
+run_stream(int32 groups, bool dump, bool checkEach, std::vector<uint32>& sums)
 {
 	BWindow* window = new TestWindow("stream");
 	StreamView* view = new StreamView(window->Bounds());
@@ -867,6 +1016,9 @@ run_stream(int32 groups, bool dump, std::vector<uint32>& sums)
 		sFailures++;
 		groups = 0;
 	}
+
+	if (checkEach)
+		view->CheckEach();
 
 	int32 incomplete = 0;
 	for (int32 group = 0; group < groups; group++) {
@@ -914,6 +1066,7 @@ run_tests(void* data)
 	const char* write = NULL;
 	bool dump = false;
 	bool layout = false;
+	bool checkEach = false;
 	int32 groups = 200;
 	for (; *args != NULL; args++) {
 		if (strcmp(*args, "-c") == 0 && args[1] != NULL)
@@ -924,25 +1077,33 @@ run_tests(void* data)
 			groups = atoi(*++args);
 		else if (strcmp(*args, "-d") == 0)
 			dump = true;
+		else if (strcmp(*args, "-e") == 0)
+			checkEach = true;
 		else if (strcmp(*args, "-l") == 0)
 			layout = true;
 	}
 
 	if (layout)
 		measure_layout();
-	else
+	else {
+		test_text_bounds();
 		test_clipping(150);
+	}
 
-	if (compare != NULL || write != NULL) {
+	if (compare != NULL || write != NULL || checkEach) {
 		sSeed = 4711;
 		std::vector<uint32> sums;
-		run_stream(groups, dump, sums);
+		run_stream(groups, dump, checkEach, sums);
 		if ((int32)sums.size() != groups)
 			sFailures++;
 
-		FILE* file = fopen(write != NULL ? write : compare,
-			write != NULL ? "w" : "r");
-		if (file == NULL) {
+		FILE* file = compare == NULL && write == NULL ? NULL
+			: fopen(write != NULL ? write : compare,
+				write != NULL ? "w" : "r");
+		if (compare == NULL && write == NULL) {
+			printf("%s: what each command draws gets to the screen\n",
+				sFailures == 0 ? "ok  " : "FAIL");
+		} else if (file == NULL) {
 			printf("FAIL: cannot open the file\n");
 			sFailures++;
 		} else if (write != NULL) {
