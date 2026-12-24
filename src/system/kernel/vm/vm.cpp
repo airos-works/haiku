@@ -3573,6 +3573,8 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 		}
 
 		area->protection = newProtection;
+		if (becomesWritable)
+			cache->MayBeMappedWritable();
 	}
 
 	return status;
@@ -7146,6 +7148,9 @@ _user_set_memory_protection(void* _address, size_t size, uint32 protection)
 			area->protection = (area->protection & ~kMemoryProtectionFlags)
 				| protection;
 		}
+
+		if ((protection & (B_WRITE_AREA | B_KERNEL_WRITE_AREA)) != 0)
+			topCache->MayBeMappedWritable();
 
 		map->Lock();
 		for (addr_t pageAddress = area->Base() + offset;

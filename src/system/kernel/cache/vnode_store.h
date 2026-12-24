@@ -69,6 +69,7 @@ private:
 			dev_t				fDevice;
 	BReference<ModifiedPageQueue> fModifiedPageQueue;
 	volatile bool				fVnodeDeleted;
+			VMModifiedRanges	fRanges;
 };
 
 

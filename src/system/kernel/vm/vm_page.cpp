@@ -1863,6 +1863,13 @@ set_page_state(vm_page *page, int pageState)
 {
 	DEBUG_PAGE_ACCESS_CHECK(page);
 
+	if (pageState == PAGE_STATE_MODIFIED) {
+		// (also when that is its state already: whoever wrote the page back
+		// while it was changed again returns it this way)
+		if (VMCache* cache = page->Cache())
+			cache->PageModified(page);
+	}
+
 	if (pageState == page->State())
 		return;
 
