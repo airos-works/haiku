@@ -103,7 +103,7 @@ public:
 			void				AddResolvable(Resolvable* resolvable);
 			void				AddDependency(Dependency* dependency);
 
-			int					Open();
+			int					Open(bool cached = false);
 			void				Close();
 
 			status_t			CreateDataReader(const PackageData& data,

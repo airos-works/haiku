@@ -26,7 +26,10 @@
 #include <AutoDeleterDrivers.h>
 #include <PackagesDirectoryDefs.h>
 
+#include <file_cache.h>
+#include <smp.h>
 #include <team.h>
+#include <util/Vector.h>
 #include <vfs.h>
 
 #include "AttributeIndex.h"
@@ -112,6 +115,170 @@ struct Volume::Stub : DoublyLinkedListLinkImpl<Stub> {
 	Directory*	directory;
 	uint32		nodeCount;
 		// the nodes below the directory
+};
+
+
+// #pragma mark - PackageLoader
+
+
+/*!	Loads packages in several threads: most of the time goes into reading and
+	decompressing their tables of contents, and the packages have nothing to do
+	with each other until they are added to the volume.
+	What will be needed from the disk is requested for all packages first, so
+	that the disk always has something to do, and can choose the order.
+*/
+struct Volume::PackageLoader {
+	/*!	With \a ignoreErrors packages that cannot be loaded are left out,
+		otherwise the first such package makes Load() fail.
+	*/
+	PackageLoader(Volume* volume, PackagesDirectory* directory,
+		bool ignoreErrors)
+		:
+		fVolume(volume),
+		fDirectory(directory),
+		fIgnoreErrors(ignoreErrors),
+		fNextToPrefetch(0),
+		fNext(0),
+		fStatus(B_OK)
+	{
+	}
+
+	~PackageLoader()
+	{
+		for (int32 i = 0; i < CountPackages(); i++) {
+			if (fPackages[i].package != NULL)
+				fPackages[i].package->ReleaseReference();
+			free(fPackages[i].name);
+		}
+	}
+
+	bool AddPackage(const char* name)
+	{
+		Entry entry = { strdup(name), NULL };
+		if (entry.name == NULL)
+			return false;
+		if (fPackages.PushBack(entry) != B_OK) {
+			free(entry.name);
+			return false;
+		}
+		return true;
+	}
+
+	int32 CountPackages() const
+	{
+		return fPackages.Count();
+	}
+
+	/*!	After Load() succeeded only. Needs the volume's (and the system
+		volume's) write lock.
+	*/
+	void AddPackagesToVolume()
+	{
+		for (int32 i = 0; i < CountPackages(); i++) {
+			if (fPackages[i].package != NULL)
+				fVolume->_AddPackage(fPackages[i].package);
+		}
+	}
+
+	status_t Load()
+	{
+		const bigtime_t startTime = system_time();
+
+		thread_id threads[kMaxThreads - 1];
+		int32 threadCount = 0;
+		const int32 maxThreads = min_c(min_c(smp_get_num_cpus(), kMaxThreads),
+			CountPackages()) - 1;
+		while (threadCount < maxThreads) {
+			// (The file descriptors are the kernel's.)
+			thread_id thread = spawn_kernel_thread(&_LoadEntry,
+				"packagefs loader", B_NORMAL_PRIORITY, this);
+			if (thread < 0)
+				break;
+			threads[threadCount++] = thread;
+			resume_thread(thread);
+		}
+
+		_Load();
+
+		for (int32 i = 0; i < threadCount; i++)
+			wait_for_thread(threads[i], NULL);
+
+		dprintf("packagefs: loaded %" B_PRId32 " packages in %" B_PRId64
+			" ms\n", CountPackages(), (system_time() - startTime) / 1000);
+		return fStatus;
+	}
+
+private:
+	static status_t _LoadEntry(void* self)
+	{
+		((PackageLoader*)self)->_Load();
+		return B_OK;
+	}
+
+	void _Load()
+	{
+		while (true) {
+			const int32 index = atomic_add(&fNextToPrefetch, 1);
+			if (index >= CountPackages())
+				break;
+			_Prefetch(fPackages[index].name);
+		}
+
+		while (atomic_get(&fStatus) == B_OK) {
+			const int32 index = atomic_add(&fNext, 1);
+			if (index >= CountPackages())
+				break;
+
+			Entry& entry = fPackages[index];
+			status_t error = fVolume->_LoadPackage(fDirectory, entry.name,
+				entry.package);
+			if (error != B_OK) {
+				entry.package = NULL;
+				ERROR("Failed to load package \"%s\": %s\n", entry.name,
+					strerror(error));
+				if (!fIgnoreErrors)
+					atomic_set(&fStatus, error);
+			}
+		}
+	}
+
+	/*!	Has the file cache read the header of the package file, and its end,
+		where the table of contents is. This only starts reading.
+	*/
+	void _Prefetch(const char* name)
+	{
+		struct stat st;
+		if (fstatat(fDirectory->DirectoryFD(), name, &st, 0) != 0
+			|| !S_ISREG(st.st_mode)) {
+			// Load() deals with that
+			return;
+		}
+
+		off_t tailOffset = st.st_size - kPrefetchTailSize;
+		if (tailOffset > 0)
+			cache_prefetch(st.st_dev, st.st_ino, 0, B_PAGE_SIZE);
+		else
+			tailOffset = 0;
+		cache_prefetch(st.st_dev, st.st_ino, tailOffset, kPrefetchTailSize);
+	}
+
+private:
+	static const int32 kMaxThreads = 4;
+	static const size_t kPrefetchTailSize = 32 * 1024;
+		// all that is needed of 19 out of 20 packages
+
+	struct Entry {
+		char*		name;
+		Package*	package;
+	};
+
+	Volume*				fVolume;
+	PackagesDirectory*	fDirectory;
+	bool				fIgnoreErrors;
+	Vector<Entry>		fPackages;
+	int32				fNextToPrefetch;
+	int32				fNext;
+	int32				fStatus;
 };
 
 
@@ -911,7 +1078,8 @@ Volume::_AddInitialPackagesFromActivationFile(
 	// null-terminate to simplify parsing
 	fileContent[st.st_size] = '\0';
 
-	// parse the file and add the respective packages
+	// parse the file and load the respective packages
+	PackageLoader loader(this, packagesDirectory, false);
 	const char* packageName = fileContent;
 	char* const fileContentEnd = fileContent + st.st_size;
 	while (packageName < fileContentEnd) {
@@ -931,13 +1099,20 @@ Volume::_AddInitialPackagesFromActivationFile(
 			RETURN_ERROR(B_BAD_DATA);
 		}
 
-		status_t error = _LoadAndAddInitialPackage(packagesDirectory,
-			packageName);
-		if (error != B_OK)
-			RETURN_ERROR(error);
+		if (!loader.AddPackage(packageName))
+			RETURN_ERROR(B_NO_MEMORY);
 
 		packageName = packageNameEnd + 1;
 	}
+
+	status_t error = loader.Load();
+	if (error != B_OK)
+		RETURN_ERROR(error);
+
+	// add them
+	VolumeWriteLocker systemVolumeLocker(_SystemVolumeIfNotSelf());
+	VolumeWriteLocker volumeLocker(this);
+	loader.AddPackagesToVolume();
 
 	return B_OK;
 }
@@ -960,6 +1135,7 @@ Volume::_AddInitialPackagesFromDirectory()
 		RETURN_ERROR(errno);
 	}
 
+	PackageLoader loader(this, fPackagesDirectory, true);
 	while (dirent* entry = readdir(dir.Get())) {
 		// skip "." and ".."
 		if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
@@ -972,28 +1148,17 @@ Volume::_AddInitialPackagesFromDirectory()
 			continue;
 		}
 
-		_LoadAndAddInitialPackage(fPackagesDirectory, entry->d_name);
+		if (!loader.AddPackage(entry->d_name))
+			RETURN_ERROR(B_NO_MEMORY);
 	}
 
-	return B_OK;
-}
-
-
-status_t
-Volume::_LoadAndAddInitialPackage(PackagesDirectory* packagesDirectory,
-	const char* name)
-{
-	Package* package;
-	status_t error = _LoadPackage(packagesDirectory, name, package);
-	if (error != B_OK) {
-		ERROR("Failed to load package \"%s\": %s\n", name, strerror(error));
+	status_t error = loader.Load();
+	if (error != B_OK)
 		RETURN_ERROR(error);
-	}
-	BReference<Package> packageReference(package, true);
 
 	VolumeWriteLocker systemVolumeLocker(_SystemVolumeIfNotSelf());
 	VolumeWriteLocker volumeLocker(this);
-	_AddPackage(package);
+	loader.AddPackagesToVolume();
 
 	return B_OK;
 }

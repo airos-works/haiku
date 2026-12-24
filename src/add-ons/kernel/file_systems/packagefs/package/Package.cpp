@@ -997,8 +997,13 @@ Package::AddDependency(Dependency* dependency)
 }
 
 
+/*!	Opens the package file, or adds to the count of its users.
+	With \a cached its data go through the file cache, for loading the package.
+	Otherwise they do not, and what the cache has of the file is dropped: the
+	unpacked data are cached already, and need the memory more.
+*/
 int
-Package::Open()
+Package::Open(bool cached)
 {
 	MutexLocker locker(fLock);
 	if (fOpenCount > 0) {
@@ -1008,7 +1013,7 @@ Package::Open()
 
 	// open the file
 	fFD = openat(fPackagesDirectory->DirectoryFD(), fFileName,
-		O_RDONLY | O_NOCACHE);
+		O_RDONLY | (cached ? 0 : O_NOCACHE));
 	if (fFD < 0) {
 		status_t error = errno;
 		fFD = _OpenMovedFile();
@@ -1251,8 +1256,9 @@ Package::_FreeDirectoryInfos(DirectoryInfo* directories, int32 count)
 status_t
 Package::_Load(const PackageSettings& settings, bool leaveOutDirectories)
 {
-	// open package file
-	int fd = Open();
+	// open package file; its table of contents may be in the file cache or on
+	// the way there, see Volume::PackageLoader
+	int fd = Open(true);
 	if (fd < 0)
 		RETURN_ERROR(fd);
 	PackageCloser packageCloser(this);
