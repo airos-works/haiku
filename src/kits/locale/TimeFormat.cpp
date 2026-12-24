@@ -10,10 +10,8 @@
 #include <TimeFormat.h>
 
 #include <AutoDeleter.h>
-#include <Autolock.h>
+#include <DateFormatterCache.h>
 #include <DateTime.h>
-#include <FormattingConventionsPrivate.h>
-#include <LanguagePrivate.h>
 #include <TimeZone.h>
 
 #include <ICUWrapper.h>
@@ -25,6 +23,8 @@
 
 
 U_NAMESPACE_USE
+
+using BPrivate::CachedDateFormatter;
 
 
 BTimeFormat::BTimeFormat()
@@ -66,7 +66,10 @@ ssize_t
 BTimeFormat::Format(char* string, size_t maxSize, time_t time,
 	BTimeFormatStyle style) const
 {
-	ObjectDeleter<DateFormat> timeFormatter(_CreateTimeFormatter(style));
+	BString format;
+	fConventions.GetTimeFormat(style, format);
+	CachedDateFormatter timeFormatter(BPrivate::TIME_FORMATTER,
+		fConventions, fLanguage, format);
 	if (!timeFormatter.IsSet())
 		return B_NO_MEMORY;
 
@@ -87,17 +90,12 @@ status_t
 BTimeFormat::Format(BString& string, const time_t time,
 	const BTimeFormatStyle style, const BTimeZone* timeZone) const
 {
-	ObjectDeleter<DateFormat> timeFormatter(_CreateTimeFormatter(style));
+	BString format;
+	fConventions.GetTimeFormat(style, format);
+	CachedDateFormatter timeFormatter(BPrivate::TIME_FORMATTER,
+		fConventions, fLanguage, format, timeZone);
 	if (!timeFormatter.IsSet())
 		return B_NO_MEMORY;
-
-	if (timeZone != NULL) {
-		ObjectDeleter<TimeZone> icuTimeZone(
-			TimeZone::createTimeZone(timeZone->ID().String()));
-		if (!icuTimeZone.IsSet())
-			return B_NO_MEMORY;
-		timeFormatter->setTimeZone(*icuTimeZone.Get());
-	}
 
 	UnicodeString icuString;
 	timeFormatter->format((UDate)time * 1000, icuString);
@@ -114,7 +112,10 @@ status_t
 BTimeFormat::Format(BString& string, int*& fieldPositions, int& fieldCount,
 	time_t time, BTimeFormatStyle style) const
 {
-	ObjectDeleter<DateFormat> timeFormatter(_CreateTimeFormatter(style));
+	BString format;
+	fConventions.GetTimeFormat(style, format);
+	CachedDateFormatter timeFormatter(BPrivate::TIME_FORMATTER,
+		fConventions, fLanguage, format);
 	if (!timeFormatter.IsSet())
 		return B_NO_MEMORY;
 
@@ -154,7 +155,10 @@ status_t
 BTimeFormat::GetTimeFields(BDateElement*& fields, int& fieldCount,
 	BTimeFormatStyle style) const
 {
-	ObjectDeleter<DateFormat> timeFormatter(_CreateTimeFormatter(style));
+	BString format;
+	fConventions.GetTimeFormat(style, format);
+	CachedDateFormatter timeFormatter(BPrivate::TIME_FORMATTER,
+		fConventions, fLanguage, format);
 	if (!timeFormatter.IsSet())
 		return B_NO_MEMORY;
 
@@ -230,24 +234,9 @@ BTimeFormat::Parse(BString source, BTimeFormatStyle style, BTime& output)
 DateFormat*
 BTimeFormat::_CreateTimeFormatter(const BTimeFormatStyle style) const
 {
-	Locale* icuLocale
-		= fConventions.UseStringsFromPreferredLanguage()
-			? BLanguage::Private(&fLanguage).ICULocale()
-			: BFormattingConventions::Private(&fConventions).ICULocale();
-
-	icu::DateFormat* timeFormatter
-		= icu::DateFormat::createTimeInstance(DateFormat::kShort, *icuLocale);
-	if (timeFormatter == NULL)
-		return NULL;
-
-	SimpleDateFormat* timeFormatterImpl
-		= static_cast<SimpleDateFormat*>(timeFormatter);
-
 	BString format;
 	fConventions.GetTimeFormat(style, format);
 
-	UnicodeString pattern(format.String());
-	timeFormatterImpl->applyPattern(pattern);
-
-	return timeFormatter;
+	return CachedDateFormatter::Create(BPrivate::TIME_FORMATTER, fConventions,
+		fLanguage, format);
 }

@@ -578,6 +578,9 @@ private:
 									port_id port, int32 token,
 									bigtime_t timeout);
 
+			uint32				_ItemOffset(const field_header* field,
+									int32 index) const;
+
 	static	void				_StaticInit();
 	static	void				_StaticReInitForkedChild();
 	static	void				_StaticCleanup();
@@ -599,7 +602,10 @@ private:
 
 			void*				fArchivingPointer;
 
-			uint32				fReserved[8];
+			mutable	int64		fLastFoundItem;
+				// where FindData() was last, see _ItemOffset()
+
+			uint32				fReserved[6];
 
 			enum				{ sNumReplyPorts = 3 };
 	static	port_id				sReplyPorts[sNumReplyPorts];

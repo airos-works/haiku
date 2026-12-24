@@ -171,6 +171,11 @@ SimpleTest DanoMessageTest :
 	dano_message.cpp
 	: be ;
 
+# finding the items of a field while the message changes
+SimpleTest message_item_access_test :
+	MessageItemAccessTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
+
 # BMessage::Unflatten() of damaged flattened messages (#177)
 SimpleTest message_unflatten_test :
 	MessageUnflattenTest.cpp

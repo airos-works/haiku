@@ -7,6 +7,7 @@
 
 #include <mime/Database.h>
 
+#include "AppMetaMimeCache.h"
 #include "RegistrarThreadManager.h"
 
 
@@ -32,6 +33,7 @@ private:
 private:
 	BPrivate::Storage::Mime::Database fDatabase;
 	DatabaseLocker* fDatabaseLocker;
+	BPrivate::Storage::Mime::AppMetaMimeCache fAppMetaMimeCache;
 	RegistrarThreadManager fThreadManager;
 	BMessenger fManagerMessenger;
 };

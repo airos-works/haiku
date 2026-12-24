@@ -17,6 +17,13 @@ SimpleTest RosterShell
 
 SimpleTest message_deliverer_test : message_deliverer_test.cpp : be ;
 
+# create_app_meta_mime() for an application that did not change
+
+SimpleTest app_meta_mime_test
+	: app_meta_mime_test.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
+
 # A user application that is slow to quit (saving, busy, hung, modal), and
 # the request that quits the user applications as a shutdown does.
 
@@ -111,6 +118,7 @@ Application test_registrar
 	WatchingService.cpp
 
 	# mime
+	AppMetaMimeCache.cpp
 	CreateAppMetaMimeThread.cpp
 	MimeUpdateThread.cpp
 	RegistrarThread.cpp

@@ -21,6 +21,9 @@ namespace Storage {
 namespace Mime {
 
 
+class AppMetaMimeCache;
+
+
 class CreateAppMetaMimeThread : public MimeUpdateThread {
 public:
 								CreateAppMetaMimeThread(const char* name,
@@ -29,13 +32,15 @@ public:
 										databaseLocker,
 									BMessenger managerMessenger,
 									const entry_ref* root, bool recursive,
-									int32 force, BMessage* replyee);
+									int32 force, BMessage* replyee,
+									AppMetaMimeCache* cache);
 
 	virtual	status_t			DoMimeUpdate(const entry_ref* entry,
 									bool* _entryIsDir);
 
 private:
 			AppMetaMimeCreator	fCreator;
+			AppMetaMimeCache*	fCache;
 };
 
 

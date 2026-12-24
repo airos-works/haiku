@@ -28,6 +28,7 @@ U_NAMESPACE_USE
 class BNumberFormatImpl {
 public:
 					BNumberFormatImpl();
+					BNumberFormatImpl(const BNumberFormatImpl& other);
 					~BNumberFormatImpl();
 
 	NumberFormat*	GetInteger(BFormattingConventions* convention);
@@ -39,6 +40,10 @@ public:
 						size_t maxSize, const double value);
 	status_t		ApplyFormatter(NumberFormat* formatter, BString& string,
 						const double value);
+
+private:
+	static NumberFormat* _Clone(const NumberFormat* format)
+						{ return format != NULL ? format->clone() : NULL; }
 
 private:
 	NumberFormat*	fIntegerFormat;
@@ -55,6 +60,17 @@ BNumberFormatImpl::BNumberFormatImpl()
 	fFloatFormat = NULL;
 	fCurrencyFormat = NULL;
 	fPercentFormat = NULL;
+}
+
+
+// Each object deletes its formatters, so a copy needs its own.
+BNumberFormatImpl::BNumberFormatImpl(const BNumberFormatImpl& other)
+	:
+	fIntegerFormat(_Clone(other.fIntegerFormat)),
+	fFloatFormat(_Clone(other.fFloatFormat)),
+	fCurrencyFormat(_Clone(other.fCurrencyFormat)),
+	fPercentFormat(_Clone(other.fPercentFormat))
+{
 }
 
 

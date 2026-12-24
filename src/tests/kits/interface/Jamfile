@@ -114,6 +114,16 @@ SimpleTest ScrollViewTest :
 	: be [ TargetLibsupc++ ]
 	;
 
+SimpleTest column_list_view_rows_test :
+	ColumnListViewRowsTest.cpp
+	: be libcolumnlistview.a [ TargetLibstdc++ ] [ TargetLibsupc++ ] localestub
+	;
+
+SimpleTest list_view_remove_items_test :
+	ListViewRemoveItemsTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;
+
 # BFont::StringWidth() widths remembered in the kit are app_server's (#191)
 UsePrivateHeaders app ;
 SimpleTest string_width_cache_test :

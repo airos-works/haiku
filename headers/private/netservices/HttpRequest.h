@@ -18,8 +18,7 @@
 
 
 namespace BPrivate {
-	class CheckedSecureSocket;
-	class CheckedProxySecureSocket;
+	class RequestCertificateChecker;
 };
 
 
@@ -66,6 +65,7 @@ public:
 
 private:
 			friend class BUrlProtocolRoster;
+			friend class BUrlContext;
 
 								BHttpRequest(const BUrl& url,
 									BDataIO* output,
@@ -78,11 +78,18 @@ private:
 			void				_ResetOptions();
 			status_t			_ProtocolLoop();
 			status_t			_Connect();
+			bool				_ReuseConnection();
+			void				_EndConnection(const BString* key);
+			BString				_ConnectionKey() const;
+	static	void				_ForgetConnections(const BUrlContext* context);
+			bool				_IsRepeatable() const;
 			status_t			_MakeRequest();
+			status_t			_MakeRequest(bool reused,
+									bool& _connectionDied);
 
 			BString				_SerializeRequest();
 			BString				_SerializeHeaders();
-			void				_SendPostData();
+			bool				_SendPostData();
 
 			void				_ParseStatus();
 			void				_ParseHeaders();
@@ -94,8 +101,7 @@ private:
 			BString&			_ResultStatusText();
 
 	// SSL failure management
-	friend	class				BPrivate::CheckedSecureSocket;
-	friend	class				BPrivate::CheckedProxySecureSocket;
+	friend	class				BPrivate::RequestCertificateChecker;
 			bool				_CertificateVerificationFailed(
 									BCertificate& certificate,
 									const char* message);
@@ -145,6 +151,9 @@ private:
 			bool				fOptDisableListener : 1;
 			bool				fOptAutoReferer : 1;
 			bool				fOptStopOnError : 1;
+
+			bool				fKeepAlive : 1;
+				// whether both sides agree to use the connection again
 };
 
 // Request method

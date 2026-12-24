@@ -11,9 +11,8 @@
 #include <DateFormat.h>
 
 #include <AutoDeleter.h>
-#include <Autolock.h>
+#include <DateFormatterCache.h>
 #include <FormattingConventionsPrivate.h>
-#include <LanguagePrivate.h>
 #include <Locale.h>
 #include <LocaleRoster.h>
 #include <TimeZone.h>
@@ -28,6 +27,8 @@
 
 
 U_NAMESPACE_USE
+
+using BPrivate::CachedDateFormatter;
 
 
 static const DateFormatSymbols::DtWidthType kDateFormatStyleToWidth[] = {
@@ -82,7 +83,10 @@ ssize_t
 BDateFormat::Format(char* string, const size_t maxSize, const time_t time,
 	const BDateFormatStyle style) const
 {
-	ObjectDeleter<DateFormat> dateFormatter(_CreateDateFormatter(style));
+	BString format;
+	fConventions.GetDateFormat(style, format);
+	CachedDateFormatter dateFormatter(BPrivate::DATE_FORMATTER,
+		fConventions, fLanguage, format);
 	if (!dateFormatter.IsSet())
 		return B_NO_MEMORY;
 
@@ -103,17 +107,12 @@ status_t
 BDateFormat::Format(BString& string, const time_t time,
 	const BDateFormatStyle style, const BTimeZone* timeZone) const
 {
-	ObjectDeleter<DateFormat> dateFormatter(_CreateDateFormatter(style));
+	BString format;
+	fConventions.GetDateFormat(style, format);
+	CachedDateFormatter dateFormatter(BPrivate::DATE_FORMATTER,
+		fConventions, fLanguage, format, timeZone);
 	if (!dateFormatter.IsSet())
 		return B_NO_MEMORY;
-
-	if (timeZone != NULL) {
-		ObjectDeleter<TimeZone> icuTimeZone(
-			TimeZone::createTimeZone(timeZone->ID().String()));
-		if (!icuTimeZone.IsSet())
-			return B_NO_MEMORY;
-		dateFormatter->setTimeZone(*icuTimeZone.Get());
-	}
 
 	UnicodeString icuString;
 	dateFormatter->format((UDate)time * 1000, icuString);
@@ -133,7 +132,10 @@ BDateFormat::Format(BString& string, const BDate& time,
 	if (!time.IsValid())
 		return B_BAD_DATA;
 
-	ObjectDeleter<DateFormat> dateFormatter(_CreateDateFormatter(style));
+	BString format;
+	fConventions.GetDateFormat(style, format);
+	CachedDateFormatter dateFormatter(BPrivate::DATE_FORMATTER,
+		fConventions, fLanguage, format, timeZone);
 	if (!dateFormatter.IsSet())
 		return B_NO_MEMORY;
 
@@ -147,7 +149,6 @@ BDateFormat::Format(BString& string, const BDate& time,
 			TimeZone::createTimeZone(timeZone->ID().String()));
 		if (!icuTimeZone.IsSet())
 			return B_NO_MEMORY;
-		dateFormatter->setTimeZone(*icuTimeZone.Get());
 		calendar->setTimeZone(*icuTimeZone.Get());
 	}
 
@@ -171,7 +172,10 @@ status_t
 BDateFormat::Format(BString& string, int*& fieldPositions, int& fieldCount,
 	const time_t time, const BDateFormatStyle style) const
 {
-	ObjectDeleter<DateFormat> dateFormatter(_CreateDateFormatter(style));
+	BString format;
+	fConventions.GetDateFormat(style, format);
+	CachedDateFormatter dateFormatter(BPrivate::DATE_FORMATTER,
+		fConventions, fLanguage, format);
 	if (!dateFormatter.IsSet())
 		return B_NO_MEMORY;
 
@@ -212,7 +216,10 @@ status_t
 BDateFormat::GetFields(BDateElement*& fields, int& fieldCount,
 	BDateFormatStyle style) const
 {
-	ObjectDeleter<DateFormat> dateFormatter(_CreateDateFormatter(style));
+	BString format;
+	fConventions.GetDateFormat(style, format);
+	CachedDateFormatter dateFormatter(BPrivate::DATE_FORMATTER,
+		fConventions, fLanguage, format);
 	if (!dateFormatter.IsSet())
 		return B_NO_MEMORY;
 
@@ -315,13 +322,15 @@ BDateFormat::GetMonthName(int month, BString& outName,
 	if (style < 0 || style >= B_DATE_FORMAT_STYLE_COUNT)
 		return B_BAD_VALUE;
 
-	DateFormat* format = _CreateDateFormatter(B_LONG_DATE_FORMAT);
+	BString format;
+	fConventions.GetDateFormat(B_LONG_DATE_FORMAT, format);
+	CachedDateFormatter formatter(BPrivate::DATE_FORMATTER,
+		fConventions, fLanguage, format);
 
-	SimpleDateFormat* simpleFormat = dynamic_cast<SimpleDateFormat*>(format);
-	if (simpleFormat == NULL) {
-		delete format;
+	SimpleDateFormat* simpleFormat
+		= dynamic_cast<SimpleDateFormat*>(formatter.Get());
+	if (simpleFormat == NULL)
 		return B_ERROR;
-	}
 
 	const DateFormatSymbols* symbols = simpleFormat->getDateFormatSymbols();
 
@@ -329,15 +338,12 @@ BDateFormat::GetMonthName(int month, BString& outName,
 	const UnicodeString* names = symbols->getMonths(count,
 		DateFormatSymbols::STANDALONE, kDateFormatStyleToWidth[style]);
 
-	if (month > count || month <= 0) {
-		delete simpleFormat;
+	if (month > count || month <= 0)
 		return B_BAD_DATA;
-	}
 
 	BStringByteSink stringConverter(&outName);
 	names[month - 1].toUTF8(stringConverter);
 
-	delete simpleFormat;
 	return B_OK;
 }
 
@@ -349,13 +355,15 @@ BDateFormat::GetDayName(int day, BString& outName,
 	if (style < 0 || style >= B_DATE_FORMAT_STYLE_COUNT)
 		return B_BAD_VALUE;
 
-	DateFormat* format = _CreateDateFormatter(B_LONG_DATE_FORMAT);
+	BString format;
+	fConventions.GetDateFormat(B_LONG_DATE_FORMAT, format);
+	CachedDateFormatter formatter(BPrivate::DATE_FORMATTER,
+		fConventions, fLanguage, format);
 
-	SimpleDateFormat* simpleFormat = dynamic_cast<SimpleDateFormat*>(format);
-	if (simpleFormat == NULL) {
-		delete format;
+	SimpleDateFormat* simpleFormat
+		= dynamic_cast<SimpleDateFormat*>(formatter.Get());
+	if (simpleFormat == NULL)
 		return B_ERROR;
-	}
 
 	const DateFormatSymbols* symbols = simpleFormat->getDateFormatSymbols();
 
@@ -363,15 +371,12 @@ BDateFormat::GetDayName(int day, BString& outName,
 	const UnicodeString* names = symbols->getWeekdays(count,
 		DateFormatSymbols::STANDALONE, kDateFormatStyleToWidth[style]);
 
-	if (day >= count || day <= 0) {
-		delete simpleFormat;
+	if (day >= count || day <= 0)
 		return B_BAD_DATA;
-	}
 
 	BStringByteSink stringConverter(&outName);
 	names[_ConvertDayNumberToICU(day)].toUTF8(stringConverter);
 
-	delete simpleFormat;
 	return B_OK;
 }
 
@@ -402,25 +407,9 @@ BDateFormat::Parse(BString source, BDateFormatStyle style, BDate& output)
 DateFormat*
 BDateFormat::_CreateDateFormatter(const BDateFormatStyle style) const
 {
-	Locale* icuLocale
-		= fConventions.UseStringsFromPreferredLanguage()
-			? BLanguage::Private(&fLanguage).ICULocale()
-			: BFormattingConventions::Private(&fConventions).ICULocale();
-
-	icu::DateFormat* dateFormatter
-		= icu::DateFormat::createDateInstance(DateFormat::kShort, *icuLocale);
-	if (dateFormatter == NULL)
-		return NULL;
-
-	SimpleDateFormat* dateFormatterImpl
-		= static_cast<SimpleDateFormat*>(dateFormatter);
-
 	BString format;
 	fConventions.GetDateFormat(style, format);
 
-	UnicodeString pattern(format.String());
-	dateFormatterImpl->applyPattern(pattern);
-
-	return dateFormatter;
+	return CachedDateFormatter::Create(BPrivate::DATE_FORMATTER, fConventions,
+		fLanguage, format);
 }
-
