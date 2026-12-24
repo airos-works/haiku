@@ -2323,6 +2323,37 @@ free_cached_page(vm_page *page, bool dontWait)
 }
 
 
+/*!	Puts a cached page that has been read since it was queued at the end of
+	the queue and forgets that it was read (see
+	vm_page_mark_cached_page_used()).
+	\return Whether it did, i.e. whether the page should not be freed yet.
+*/
+static bool
+give_cached_page_second_chance(vm_page* page, bool dontWait)
+{
+	// Just a hint without the cache's lock: this is the same page, but it may
+	// belong to someone else by now.
+	if (!page->accessed)
+		return false;
+
+	if (vm_cache_acquire_locked_page_cache(page, dontWait) == NULL)
+		return false;
+	VMCache* cache = page->Cache();
+
+	const bool used = !page->busy && page->State() == PAGE_STATE_CACHED
+		&& page->accessed;
+	if (used) {
+		DEBUG_PAGE_ACCESS_START(page);
+		page->accessed = false;
+		sCachedPageQueue.RequeueUnlocked(page, true);
+		DEBUG_PAGE_ACCESS_END(page);
+	}
+
+	cache->ReleaseRefAndUnlock();
+	return used;
+}
+
+
 static uint32
 free_cached_pages(uint32 pagesToFree, bool dontWait)
 {
@@ -2331,10 +2362,21 @@ free_cached_pages(uint32 pagesToFree, bool dontWait)
 
 	uint32 pagesFreed = 0;
 
+	// Pages that were read again get a second chance. Not all of them,
+	// though: a thread that needs one page must not look at the whole queue
+	// first when everything in it has been used.
+	uint32 secondChances = marker != NULL ? 32 + pagesToFree * 2 : 0;
+
 	while (pagesFreed < pagesToFree) {
 		vm_page *page = find_cached_page_candidate(marker);
 		if (page == NULL)
 			break;
+
+		if (secondChances > 0
+			&& give_cached_page_second_chance(page, dontWait)) {
+			secondChances--;
+			continue;
+		}
 
 		if (free_cached_page(page, dontWait)) {
 			ReadLocker locker(sFreePageQueuesLock);
@@ -3932,6 +3974,26 @@ vm_page_requeue(struct vm_page *page, bool tail, VMPageQueue** _queue)
 		return;
 
 	queue->RequeueUnlocked(page, tail);
+}
+
+
+/*!	Remembers that a page of the file cache has been read, for a page that is
+	not mapped: free_cached_pages() keeps it for another round of the queue
+	then. This doesn't lock the queue, which all processors reading cached
+	files share.
+	The page's cache must be locked.
+*/
+void
+vm_page_mark_cached_page_used(struct vm_page *page)
+{
+	PAGE_ASSERT(page, page->Cache() != NULL);
+	page->Cache()->AssertLocked();
+
+	// (a modified page is a cached one once it has been written back)
+	if (!page->accessed && (page->State() == PAGE_STATE_CACHED
+			|| page->State() == PAGE_STATE_MODIFIED)) {
+		page->accessed = true;
+	}
 }
 
 

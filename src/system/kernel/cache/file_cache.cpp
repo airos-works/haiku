@@ -1011,13 +1011,7 @@ do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 				vm_page* runPage = run[i];
 				cache->MarkPageUnbusy(runPage);
 
-				// requeue it, so that the queue roughly remains LRU sorted
-				if (runPage->State() == PAGE_STATE_CACHED
-					|| runPage->State() == PAGE_STATE_MODIFIED) {
-					DEBUG_PAGE_ACCESS_START(runPage);
-					vm_page_requeue(runPage, true, NULL);
-					DEBUG_PAGE_ACCESS_END(runPage);
-				}
+				vm_page_mark_cached_page_used(runPage);
 			}
 
 			// what was copied, accounted for as page by page below
@@ -1099,10 +1093,11 @@ do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 				cache->MarkPageUnbusy(page);
 			}
 
-			// If it is cached only, requeue the page, so the respective queue
-			// roughly remains LRU first sorted.
-			if (page->State() == PAGE_STATE_CACHED
-					|| page->State() == PAGE_STATE_MODIFIED) {
+			if (!doWrite) {
+				vm_page_mark_cached_page_used(page);
+			} else if (page->State() == PAGE_STATE_MODIFIED) {
+				// Requeue the page, so that those that are written to again
+				// and again are written back after the others.
 				DEBUG_PAGE_ACCESS_START(page);
 				vm_page_requeue(page, true, NULL);
 				DEBUG_PAGE_ACCESS_END(page);
