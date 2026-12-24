@@ -367,8 +367,9 @@ err:
 
 
 /*!	Whether the port of a drive with the given \a driveQuirks may use native
-	command queuing. The "ncq" option of the "ahci" driver settings turns it
-	off, and so does the safe mode.
+	command queuing. It is off unless the "ncq" option of the "ahci" driver
+	settings turns it on: it has not run with a real disk yet
+	(airos-works/haiku#526). The safe mode turns it off in any case.
 */
 bool
 AHCIController::CanQueue(uint32 driveQuirks) const
@@ -377,10 +378,10 @@ AHCIController::CanQueue(uint32 driveQuirks) const
 		|| !ahci_controller_can_queue(fPCIVendorID, fPCIDeviceID, driveQuirks))
 		return false;
 
-	bool enabled = true;
+	bool enabled = false;
 	void* settings = load_driver_settings("ahci");
 	if (settings != NULL) {
-		enabled = get_driver_boolean_parameter(settings, "ncq", true, true);
+		enabled = get_driver_boolean_parameter(settings, "ncq", false, true);
 		unload_driver_settings(settings);
 	}
 	settings = load_driver_settings(B_SAFEMODE_DRIVER_SETTINGS);
