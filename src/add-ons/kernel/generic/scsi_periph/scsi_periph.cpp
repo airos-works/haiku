@@ -143,7 +143,9 @@ static scsi_periph_interface sSCSIPeripheralModule = {
 	periph_send_start_stop,
 	periph_get_media_status,
 
-	periph_compose_device_name
+	periph_compose_device_name,
+
+	periph_start_io
 };
 
 scsi_periph_interface *modules[] = {

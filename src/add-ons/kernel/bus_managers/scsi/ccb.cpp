@@ -45,6 +45,7 @@ scsi_alloc_ccb(scsi_device_info *device)
 	// TODO: should we better omit that to find bugs easier?
 	ccb->sg_list = NULL;
 	ccb->io_operation = NULL;
+	ccb->finished_hook = NULL;
 	ccb->sort = -1;
 
 	SHOW_FLOW(3, "path=%d", ccb->path_id);

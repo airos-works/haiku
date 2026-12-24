@@ -26,6 +26,9 @@ struct IOScheduler;
 #define DMA_BOUNCE_BUFFER_COUNT	8
 
 
+struct RetryQueue;
+
+
 struct das_driver_info {
 	device_node*			node;
 	::scsi_periph_device	scsi_periph_device;
@@ -33,6 +36,8 @@ struct das_driver_info {
 	scsi_device_interface*	scsi;
 	IOScheduler*			io_scheduler;
 	DMAResource*			dma_resource;
+	RetryQueue*				retry_queue;
+								// NULL: one operation at a time
 
 	uint64					capacity;
 	uint32					block_size;

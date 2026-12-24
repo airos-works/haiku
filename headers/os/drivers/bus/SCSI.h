@@ -154,6 +154,12 @@ typedef struct scsi_ccb {
 	const physical_entry *orig_sg_list;
 	uint16		orig_sg_count;
 	uint32		orig_data_length;
+
+	// If set, this is called when the request is finished, instead of
+	// notifying completion_cond. It may be called before async_io() returns,
+	// must not block for long, and may free the ccb.
+	void		(*finished_hook)(struct scsi_ccb *ccb);
+	void		*finished_cookie;	// for the owner of the hook
 } scsi_ccb;
 #else
 typedef struct scsi_ccb scsi_ccb;
@@ -299,7 +305,8 @@ typedef struct scsi_device_interface {
 	void (*free_ccb)(scsi_ccb *ccb);
 
 	// execute command asynchronously
-	// when it's finished, the condvar of the ccb is released
+	// when it's finished, the condvar of the ccb is released, or its
+	// finished_hook called
 	// you must provide a S/G list if data_len != 0
 	void (*async_io)(scsi_ccb *ccb);
 	// execute command synchronously
@@ -409,6 +416,9 @@ typedef struct scsi_for_sim_interface {
 
 // node type
 #define SCSI_SIM_TYPE_NAME "bus/scsi/v1"
+// whether scsi_io() of the SIM returns before the command is finished, for the
+// commands that gain from it (optional, uint8)
+#define SCSI_SIM_ASYNC_IO_ITEM "scsi/async_io"
 // controller name (required, string)
 #define SCSI_DESCRIPTION_CONTROLLER_NAME "controller_name"
 

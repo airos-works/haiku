@@ -70,6 +70,12 @@ typedef struct scsi_periph_callbacks {
 	// (you don't need to call periph->media_changed, but it's doesn't if you do)
 	// ccb - request at your disposal
 	void (*media_changed)(periph_device_cookie cookie, scsi_ccb *request);
+
+	// *** asynchronous I/O (can be NULL if start_io() is not used)
+	// called when an operation started by start_io() is done, maybe before
+	// start_io() returned; must not block
+	void (*io_finished)(periph_device_cookie cookie, io_operation *operation,
+		status_t status, size_t bytesTransferred);
 } scsi_periph_callbacks;
 
 typedef struct scsi_block_range {
@@ -144,6 +150,11 @@ typedef struct scsi_periph_interface {
 	// compose device name consisting of prefix and path/target/LUN
 	// (result must be freed by caller)
 	char *(*compose_device_name)(device_node *device_node, const char *prefix);
+
+	// Start an operation and leave it to the io_finished callback to tell the
+	// result. Nothing is retried: use io() for an operation that failed.
+	// If this returns an error, the operation was not started.
+	status_t (*start_io)(scsi_periph_device device, io_operation *operation);
 } scsi_periph_interface;
 
 #define SCSI_PERIPH_MODULE_NAME "generic/scsi_periph/v1"

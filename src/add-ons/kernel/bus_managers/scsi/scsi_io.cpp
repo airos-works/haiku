@@ -16,6 +16,19 @@
 #include <algorithm>
 
 
+/*!	Tells the owner of the \a request that it is done. The request may be gone
+	afterwards.
+*/
+static void
+notify_request_finished(scsi_ccb *request, status_t status = B_OK)
+{
+	if (request->finished_hook != NULL)
+		request->finished_hook(request);
+	else
+		request->completion_cond.NotifyOne(status);
+}
+
+
 /** put request back in queue because of device/bus overflow */
 
 void
@@ -194,7 +207,7 @@ finish_autosense(scsi_device_info *device)
 	}
 
 	// inform peripheral driver
-	orig_request->completion_cond.NotifyOne();
+	notify_request_finished(orig_request);
 }
 
 
@@ -325,7 +338,7 @@ scsi_request_finished(scsi_ccb *request, uint num_requests)
 	else {
 		// tell peripheral driver about completion
 		if (!do_autosense)
-			request->completion_cond.NotifyOne();
+			notify_request_finished(request);
 	}
 }
 
@@ -483,7 +496,7 @@ err2:
 	if (request->buffered)
 		scsi_release_dma_buffer(request);
 err:
-	request->completion_cond.NotifyOne(B_ERROR);
+	notify_request_finished(request, B_ERROR);
 	return;
 }
 
@@ -570,11 +583,11 @@ scsi_abort(scsi_ccb *req_to_abort)
 			if (req_to_abort->buffered)
 				scsi_release_dma_buffer(req_to_abort);
 
-			// tell peripheral driver about
-			req_to_abort->completion_cond.NotifyOne(B_CANCELED);
-
 			if (start_retry)
 				release_sem(bus->start_service);
+
+			// tell peripheral driver about
+			notify_request_finished(req_to_abort, B_CANCELED);
 
 			break;
 		}

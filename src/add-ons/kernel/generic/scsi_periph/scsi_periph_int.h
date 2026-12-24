@@ -111,6 +111,8 @@ status_t periph_read_write(scsi_periph_device_info *device, scsi_ccb *request,
 	bool isWrite, size_t* _bytesTransferred);
 status_t periph_io(scsi_periph_device_info* device, io_operation* operation,
 	size_t *_bytesTransferred);
+status_t periph_start_io(scsi_periph_device_info* device,
+	io_operation* operation);
 status_t periph_ioctl(scsi_periph_handle_info *handle, int op,
 	void *buf, size_t len);
 void periph_sync_queue_daemon(void *arg, int iteration);
