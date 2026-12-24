@@ -162,6 +162,8 @@ private:
 	bool							fTrimSupported;
 	bool							fTrimReturnsZeros;
 	uint32							fMaxTrimRangeBlocks;
+	uint64							fMaxTrimSectors;
+									// that one command may trim
 
 	// Which commands may run: protected by fGateLock.
 	mutex							fGateLock;

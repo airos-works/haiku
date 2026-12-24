@@ -53,6 +53,9 @@ static const struct drive_quirk {
 	{ "SuperSSpeed S238*", NULL, AHCI_QUIRK_NO_TRIM },
 	{ "M88V29*", NULL, AHCI_QUIRK_NO_TRIM },
 
+	// lock up when one command trims more than 128 MiB
+	{ "SanDisk SD[789]*", NULL, AHCI_QUIRK_MAX_TRIM_128M },
+
 	// do not come back from a link power state, or lose data
 	{ "ST1000LM024 HN-M101MBB", NULL, AHCI_QUIRK_NO_LPM },
 	{ "CT*0BX*00SSD1", NULL, AHCI_QUIRK_NO_LPM },

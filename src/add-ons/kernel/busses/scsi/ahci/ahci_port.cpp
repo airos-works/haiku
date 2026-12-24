@@ -108,6 +108,7 @@ AHCIPort::AHCIPort(AHCIController* controller, int index)
 	fTrimSupported(false),
 	fTrimReturnsZeros(false),
 	fMaxTrimRangeBlocks(0),
+	fMaxTrimSectors(UINT64_MAX),
 	fExclusive(false),
 	fQueuedTurn(false),
 	fQueuedWaiting(0),
@@ -1062,6 +1063,8 @@ AHCIPort::ScsiInquiry(scsi_ccb* request)
 			trim_name(trimmedFirmware, firmwareRev, sizeof(trimmedFirmware)));
 		if ((quirks & AHCI_QUIRK_NO_TRIM) != 0)
 			fTrimSupported = false;
+		fMaxTrimSectors = (quirks & AHCI_QUIRK_MAX_TRIM_128M) != 0
+			? 128 * 1024 * 1024 / 512 : UINT64_MAX;
 		InitQueue(ataData, quirks);
 		InitLinkPower(ataData, quirks);
 	}
@@ -1341,6 +1344,7 @@ AHCIPort::ScsiUnmap(scsi_ccb* request, scsi_unmap_parameter_list* unmapBlocks)
 	memset(lbaRanges, 0, lbaRangesAllocatedSize);
 		// Entries with range length of 0 will be ignored
 	uint32 lbaIndex = 0;
+	uint64 commandSectors = 0;
 	for (uint32 i = 0; i < scsiRangeCount; i++) {
 		uint64 lba = B_BENDIAN_TO_HOST_INT64(unmapBlocks->blocks[i].lba);
 		uint64 length = (uint32)B_BENDIAN_TO_HOST_INT32(
@@ -1358,21 +1362,26 @@ AHCIPort::ScsiUnmap(scsi_ccb* request, scsi_unmap_parameter_list* unmapBlocks)
 		// Split large ranges if needed.
 		// Range length is limited by:
 		//   - max value of the range field (DSM_MAX_RANGE_VALUE)
+		//   - what is left of the sectors the drive can trim at once
 		while (length > 0) {
 			uint64 ataRange = min_c(length, DSM_MAX_RANGE_VALUE);
+			ataRange = min_c(ataRange, fMaxTrimSectors - commandSectors);
 			lbaRanges[lbaIndex++]
 				= B_HOST_TO_LENDIAN_INT64((ataRange << 48) | lba);
+			commandSectors += ataRange;
 
 			// Split into multiple requests if needed.
 			// The number of entries in a request is limited by:
 			//   - the maximum number of 512-byte blocks reported by the device
 			//   - maximum possible value of the COUNT field
 			//   - the size of our buffer
+			//   - the number of sectors the drive can trim at once
 			if (lbaIndex >= fMaxTrimRangeBlocks * DSM_RANGE_BLOCK_ENTRIES
 				|| (((lbaIndex + 1) * sizeof(uint64) + 511) / 512)
 					> DSM_MAX_COUNT_48
 				|| lbaIndex >= lbaRangesAllocatedSize / sizeof(uint64)
-				|| (i == scsiRangeCount - 1 && length <= DSM_MAX_RANGE_VALUE))
+				|| commandSectors >= fMaxTrimSectors
+				|| (i == scsiRangeCount - 1 && length == ataRange))
 			{
 				uint32 lbaRangeCount = lbaIndex;
 				if (lbaRangeCount % DSM_RANGE_BLOCK_ENTRIES != 0)
@@ -1414,6 +1423,7 @@ AHCIPort::ScsiUnmap(scsi_ccb* request, scsi_unmap_parameter_list* unmapBlocks)
 					request->subsys_status = SCSI_REQ_CMP;
 
 				lbaIndex = 0;
+				commandSectors = 0;
 				memset(lbaRanges, 0, lbaRangesSize);
 			}
 
