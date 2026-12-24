@@ -229,7 +229,8 @@ public:
 
 			void				SetTopView(View* topView);
 			View*				TopView() const { return fTopView.Get(); }
-			View*				ViewAt(const BPoint& where);
+			View*				ViewAt(const BPoint& where,
+									IntRect* _area = NULL);
 
 	virtual	bool				IsOffscreenWindow() const { return false; }
 

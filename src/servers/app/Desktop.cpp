@@ -163,7 +163,14 @@ public:
 		int32* _viewToken, BMessage* latestMouseMoved);
 
 private:
+	void		_SetHistoryArea(Window* window, BPoint where,
+					EventTarget* target, int32 viewToken);
+
+private:
 	Desktop*	fDesktop;
+	EventTarget* fHistoryTarget;
+	int32		fHistoryViewToken;
+	IntRect		fHistoryArea;
 	int32		fLastClickButtons;
 	int32		fLastClickModifiers;
 	int32		fResetClickCount;
@@ -341,12 +348,52 @@ KeyboardFilter::RemoveTarget(EventTarget* target)
 MouseFilter::MouseFilter(Desktop* desktop)
 	:
 	fDesktop(desktop),
+	fHistoryTarget(NULL),
+	fHistoryViewToken(B_NULL_TOKEN),
 	fLastClickButtons(0),
 	fLastClickModifiers(0),
 	fResetClickCount(0),
 	fLastClickPoint(),
 	fLastClickTarget()
 {
+}
+
+
+/*!	Remembers where the mouse can go without that another view gets its events,
+	as long as no window or view changes. All windows are locked.
+*/
+void
+MouseFilter::_SetHistoryArea(Window* window, BPoint where, EventTarget* target,
+	int32 viewToken)
+{
+	IntRect area(window->Frame());
+	if (fDesktop->MouseEventWindow() != window) {
+		// only where the window is on top (windows with a shape, and what the
+		// compositor shows otherwise, are not worth the trouble)
+		if (fDesktop->GetCompositor() != NULL)
+			return;
+		const BRegion& content = window->VisibleContentRegion();
+		const IntPoint point(where);
+		bool found = false;
+		const int32 count = content.CountRects();
+		for (int32 i = 0; i < count && !found; i++) {
+			const IntRect rect(content.RectAt(i));
+			if (rect.Contains(point)) {
+				area = rect;
+				found = true;
+			}
+		}
+		if (!found)
+			return;
+	}
+
+	View* view = window->ViewAt(where, &area);
+	if (view == NULL || view->Token() != viewToken)
+		return;
+
+	fHistoryArea = area;
+	fHistoryViewToken = viewToken;
+	fHistoryTarget = target;
 }
 
 
@@ -361,6 +408,20 @@ MouseFilter::Filter(BMessage* message, EventTarget** _target, int32* _viewToken,
 	int32 buttons;
 	if (message->FindInt32("buttons", &buttons) != B_OK)
 		buttons = 0;
+
+	// A newer position of the mouse is already known? This one is for the
+	// views that want its whole path. To find the view takes the lock that all
+	// drawing waits for. If the last event went to the same target, and this
+	// one is still where that view is, it isn't needed. The target is known to
+	// exist: the dispatcher just gave it to us, and would not after the window
+	// was gone.
+	if (message->what == B_MOUSE_MOVED && latestMouseMoved != NULL
+		&& latestMouseMoved != message && fHistoryTarget != NULL
+		&& *_target == fHistoryTarget && fHistoryArea.Contains(where)) {
+		*_viewToken = fHistoryViewToken;
+		return B_DISPATCH_MESSAGE;
+	}
+	fHistoryTarget = NULL;
 
 	if (!fDesktop->LockAllWindows())
 		return B_DISPATCH_MESSAGE;
@@ -475,6 +536,8 @@ MouseFilter::Filter(BMessage* message, EventTarget** _target, int32* _viewToken,
 
 			*_viewToken = viewToken;
 			*_target = &window->EventTarget();
+
+			_SetHistoryArea(window, where, *_target, viewToken);
 		}
 	} else if (message->what == B_MOUSE_DOWN) {
 		// the mouse-down didn't hit a window -- reset the click target

@@ -117,7 +117,8 @@ public:
 								int32& left);
 
 			bool			HasView(View* view);
-			View*			ViewAt(const BPoint& where);
+			View*			ViewAt(const BPoint& where,
+								IntRect* _area = NULL);
 
 public:
 			void			MoveBy(int32 dx, int32 dy,

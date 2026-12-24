@@ -932,9 +932,9 @@ Window::SetTopView(View* topView)
 
 
 View*
-Window::ViewAt(const BPoint& where)
+Window::ViewAt(const BPoint& where, IntRect* _area)
 {
-	return fTopView->ViewAt(where);
+	return fTopView->ViewAt(where, _area);
 }
 
 

@@ -458,8 +458,26 @@ View::HasView(View* view)
 }
 
 
+//!	Cuts the area so that it leaves out the frame, but still has the point.
+static void
+cut_from_area(IntRect& area, const IntRect& frame, const IntPoint& point)
+{
+	if (point.x > frame.right)
+		area.left = max_c(area.left, frame.right + 1);
+	else if (point.x < frame.left)
+		area.right = min_c(area.right, frame.left - 1);
+	else if (point.y > frame.bottom)
+		area.top = max_c(area.top, frame.bottom + 1);
+	else
+		area.bottom = min_c(area.bottom, frame.top - 1);
+}
+
+
+/*!	The view at the point, in screen coordinates. If \a _area is given it is
+	cut down to a rectangle around the point where the answer is the same.
+*/
 View*
-View::ViewAt(const BPoint& where)
+View::ViewAt(const BPoint& where, IntRect* _area)
 {
 	if (!fVisible)
 		return NULL;
@@ -468,11 +486,16 @@ View::ViewAt(const BPoint& where)
 	if (Parent() != NULL)
 		Parent()->LocalToScreenTransform().Apply(&frame);
 
-	if (!frame.Contains(where))
+	if (!frame.Contains(where)) {
+		if (_area != NULL && frame.IsValid())
+			cut_from_area(*_area, frame, where);
 		return NULL;
+	}
+	if (_area != NULL)
+		*_area = *_area & frame;
 
 	for (View* child = FirstChild(); child; child = child->NextSibling()) {
-		View* view = child->ViewAt(where);
+		View* view = child->ViewAt(where, _area);
 		if (view != NULL)
 			return view;
 	}

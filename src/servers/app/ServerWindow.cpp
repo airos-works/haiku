@@ -4764,14 +4764,19 @@ ServerWindow::_MessageLooper()
 				fDesktop->UnlockAllWindows();
 
 			// Only process up to 70 waiting messages at once (we have the
-			// Desktop locked), but don't hold the lock longer than 10 ms
+			// Desktop locked), but don't hold the lock longer than 10 ms, or
+			// when another thread wants to change something
 			if (!receiver.HasMessages() || ++messagesProcessed > 70) {
 				if (lockedDesktopSingleWindow)
 					_UnlockSingleWindow();
 				break;
 			}
 			const bigtime_t now = system_time();
-			if (now - processingStart > 10000) {
+			if (now - processingStart > 10000
+				|| (lockedDesktopSingleWindow
+					&& fDesktop->WindowLocker().HasWaitingWriter())) {
+				// Someone (often the mouse) waits for all windows to pause,
+				// and meanwhile no other window gets to draw either
 				if (lockedDesktopSingleWindow)
 					_UnlockSingleWindow();
 				break;
