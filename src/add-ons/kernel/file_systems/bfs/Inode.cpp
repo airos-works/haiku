@@ -2039,6 +2039,20 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	if ((uint64)pos + (uint64)length > (uint64)oldSize) {
 		// let's grow the data stream to the size needed
 		status = SetFileSize(transaction, newSize);
+		if (status == B_DEVICE_FULL && ownTransaction
+			&& fVolume->Allocator().HasBusyBlocks()) {
+			// There may be enough blocks that were freed a moment ago.
+			// (fGapLock keeps other writes out meanwhile, but not an open()
+			// with O_TRUNC)
+			status = WriteBack(transaction);
+			writeLocker.Unlock();
+			if (status == B_OK)
+				status = ReleaseFreedBlocks(transaction);
+			writeLocker.Lock();
+			oldSize = Size();
+			if (status == B_OK)
+				status = SetFileSize(transaction, newSize);
+		}
 		if (status != B_OK) {
 			*_length = 0;
 			writeLocker.Unlock();
@@ -2130,6 +2144,25 @@ Inode::FillGapWithZeros(off_t pos, off_t newSize)
 	}
 
 	return B_OK;
+}
+
+
+/*!	Ends \a transaction, which failed to allocate blocks for file data, and
+	starts it again when all blocks that were freed so far can be used.
+	The caller must not hold the lock of the inode.
+*/
+status_t
+Inode::ReleaseFreedBlocks(Transaction& transaction)
+{
+	status_t status = transaction.Done();
+	if (status != B_OK)
+		return status;
+
+	status = fVolume->GetJournal(BlockNumber())->ReleaseFreedBlocks();
+	if (status != B_OK)
+		return status;
+
+	return transaction.Start(fVolume, BlockNumber());
 }
 
 
@@ -2524,7 +2557,7 @@ Inode::_GrowStream(Transaction& transaction, off_t size)
 		status_t status = fVolume->Allocate(transaction, this, blocksRequested,
 			run, minimum,
 			smallFile && blocksNeeded * 2 <= blocksRequested
-				? blocksNeeded : 0);
+				? blocksNeeded : 0, NeedsFileCache());
 		if (status != B_OK)
 			return status;
 
@@ -2551,7 +2584,7 @@ Inode::_GrowStream(Transaction& transaction, off_t size)
 
 			status = fVolume->Free(transaction,
 				block_run::Run(run.AllocationGroup(),
-				run.Start() + run.Length(), rest));
+				run.Start() + run.Length(), rest), FREED_UNUSED);
 			if (status != B_OK)
 				return status;
 
@@ -2592,7 +2625,8 @@ Inode::_DoubleIndirectBlockLength() const
 */
 status_t
 Inode::_FreeStaticStreamArray(Transaction& transaction, int32 level,
-	block_run run, off_t size, off_t offset, off_t& max)
+	block_run run, off_t size, off_t offset, off_t& max,
+	freed_blocks_type type)
 {
 	int32 indirectSize;
 	if (level == 0) {
@@ -2637,14 +2671,14 @@ Inode::_FreeStaticStreamArray(Transaction& transaction, int32 level,
 			status_t status = B_OK;
 			if (level == 0) {
 				status = _FreeStaticStreamArray(transaction, 1, array[index],
-					size, offset, max);
+					size, offset, max, type);
 				if (status == B_OK && offset >= size) {
 					// nothing of this array is used anymore: free its blocks
 					// as well, not only the runs it pointed to
 					status = fVolume->Free(transaction, array[index]);
 				}
 			} else if (offset >= size)
-				status = fVolume->Free(transaction, array[index]);
+				status = fVolume->Free(transaction, array[index], type);
 			else
 				max = HOST_ENDIAN_TO_BFS_INT64(offset + indirectSize);
 
@@ -2678,7 +2712,8 @@ Inode::_FreeStaticStreamArray(Transaction& transaction, int32 level,
 */
 status_t
 Inode::_FreeStreamArray(Transaction& transaction, block_run* array,
-	uint32 arrayLength, off_t size, off_t& offset, off_t& max)
+	uint32 arrayLength, off_t size, off_t& offset, off_t& max,
+	freed_blocks_type type)
 {
 	PRINT(("FreeStreamArray: arrayLength %" B_PRId32 ", size %" B_PRIdOFF
 		", offset %" B_PRIdOFF ", max %" B_PRIdOFF "\n", arrayLength, size,
@@ -2722,15 +2757,19 @@ Inode::_FreeStreamArray(Transaction& transaction, block_run* array,
 				max = HOST_ENDIAN_TO_BFS_INT64(offset);
 		}
 
-		if (fVolume->Free(transaction, run) < B_OK)
+		if (fVolume->Free(transaction, run, type) < B_OK)
 			return B_IO_ERROR;
 	}
 	return B_OK;
 }
 
 
+/*!	Frees what the stream has after \a size. \a type tells what these blocks
+	were used for; the arrays that point to them are metadata anyway.
+*/
 status_t
-Inode::_ShrinkStream(Transaction& transaction, off_t size)
+Inode::_ShrinkStream(Transaction& transaction, off_t size,
+	freed_blocks_type type)
 {
 	data_stream* data = &Node().data;
 	status_t status;
@@ -2742,7 +2781,7 @@ Inode::_ShrinkStream(Transaction& transaction, off_t size)
 			// gcc 4 work-around: "error: cannot bind packed field
 			// 'data->data_stream::max_double_indirect_range' to 'off_t&'"
 		status = _FreeStaticStreamArray(transaction, 0, data->double_indirect,
-			size, data->MaxIndirectRange(), *maxDoubleIndirect);
+			size, data->MaxIndirectRange(), *maxDoubleIndirect, type);
 		if (status != B_OK)
 			return status;
 
@@ -2769,7 +2808,8 @@ Inode::_ShrinkStream(Transaction& transaction, off_t size)
 				// gcc 4 work-around: "error: cannot bind packed field
 				// 'data->data_stream::max_indirect_range' to 'off_t&'"
 			if (_FreeStreamArray(transaction, array, fVolume->BlockSize()
-					/ sizeof(block_run), size, offset, *maxIndirect) != B_OK)
+					/ sizeof(block_run), size, offset, *maxIndirect, type)
+					!= B_OK)
 				return B_IO_ERROR;
 		}
 		if (data->max_direct_range == data->max_indirect_range) {
@@ -2785,7 +2825,7 @@ Inode::_ShrinkStream(Transaction& transaction, off_t size)
 			// gcc 4 work-around: "error: cannot bind packed field
 			// 'data->data_stream::max_direct_range' to 'off_t&'"
 		status = _FreeStreamArray(transaction, data->direct, NUM_DIRECT_BLOCKS,
-			size, offset, *maxDirect);
+			size, offset, *maxDirect, type);
 		if (status != B_OK)
 			return status;
 	}
@@ -2808,6 +2848,9 @@ Inode::SetFileSize(Transaction& transaction, off_t size)
 
 	T(Resize(this, oldSize, size, false));
 
+	const freed_blocks_type type = NeedsFileCache()
+		? FREED_FILE_DATA : FREED_METADATA;
+
 	// should the data stream grow or shrink?
 	status_t status;
 	if (size > oldSize) {
@@ -2815,10 +2858,10 @@ Inode::SetFileSize(Transaction& transaction, off_t size)
 		if (status < B_OK) {
 			// if the growing of the stream fails, the whole operation
 			// fails, so we should shrink the stream to its former size
-			_ShrinkStream(transaction, oldSize);
+			_ShrinkStream(transaction, oldSize, type);
 		}
 	} else
-		status = _ShrinkStream(transaction, size);
+		status = _ShrinkStream(transaction, size, type);
 
 	if (status < B_OK)
 		return status;
@@ -2878,7 +2921,7 @@ Inode::TrimPreallocation(Transaction& transaction)
 	T(Resize(this, max_c(Node().data.MaxDirectRange(),
 		Node().data.MaxIndirectRange()), Size(), true));
 
-	status_t status = _ShrinkStream(transaction, Size());
+	status_t status = _ShrinkStream(transaction, Size(), FREED_UNUSED);
 	if (status < B_OK)
 		return status;
 
@@ -3058,7 +3101,8 @@ Inode::_WriteBufferedRuns(Transaction& transaction, BlockRunBuffer& buffer,
 			}
 
 			status = fVolume->Allocator().AllocateBlocks(transaction, 0, 0,
-					buffer.NumBlocks(), doubleIndirectBlockLength, run);
+					buffer.NumBlocks(), doubleIndirectBlockLength, run, 0, true,
+					true);
 			if (status != B_OK)
 				return status;
 
@@ -3071,7 +3115,7 @@ Inode::_WriteBufferedRuns(Transaction& transaction, BlockRunBuffer& buffer,
 				blocksToWrite = run.Length();
 		} else {
 			status = fVolume->Allocator().AllocateBlocks(transaction, 0, 0,
-				buffer.NumBlocks(), 1, run);
+				buffer.NumBlocks(), 1, run, 0, true, true);
 			if (status != B_OK)
 				return status;
 
@@ -3090,7 +3134,7 @@ Inode::_WriteBufferedRuns(Transaction& transaction, BlockRunBuffer& buffer,
 			ASSERT(inDoubleIndirect == false);
 			inDoubleIndirect = true;
 
-			status = fVolume->Free(transaction, run);
+			status = fVolume->Free(transaction, run, FREED_UNUSED);
 			if (status != B_OK)
 				return status;
 

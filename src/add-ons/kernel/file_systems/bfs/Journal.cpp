@@ -75,11 +75,12 @@ private:
 class LogEntry : public DoublyLinkedListLinkImpl<LogEntry> {
 public:
 							LogEntry(Journal* journal, uint32 logStart,
-								uint32 length);
+								uint32 length, int64 sequence);
 							~LogEntry();
 
 			uint32			Start() const { return fStart; }
 			uint32			Length() const { return fLength; }
+			int64			Sequence() const { return fSequence; }
 
 #ifdef BFS_DEBUGGER_COMMANDS
 			void			SetTransactionID(int32 id) { fTransactionID = id; }
@@ -92,6 +93,7 @@ private:
 			Journal*		fJournal;
 			uint32			fStart;
 			uint32			fLength;
+			int64			fSequence;
 #ifdef BFS_DEBUGGER_COMMANDS
 			int32			fTransactionID;
 #endif
@@ -156,11 +158,13 @@ private:
 //	#pragma mark - LogEntry
 
 
-LogEntry::LogEntry(Journal* journal, uint32 start, uint32 length)
+LogEntry::LogEntry(Journal* journal, uint32 start, uint32 length,
+		int64 sequence)
 	:
 	fJournal(journal),
 	fStart(start),
-	fLength(length)
+	fLength(length),
+	fSequence(sequence)
 {
 }
 
@@ -327,6 +331,9 @@ Journal::Journal(Volume* volume)
 	fUnwrittenSince(0),
 	fIdleFlushRequested(0),
 	fDurableLogStart(volume->LogStart()),
+	fNextEntrySequence(1),
+	fFirstEntrySequence(1),
+	fTransactionID(0),
 	fHasSubtransaction(false),
 	fSeparateSubTransactions(false)
 {
@@ -594,6 +601,25 @@ Journal::_FlushDriveCache()
 }
 
 
+/*!	Makes sure that a crash does not replay the entries before the present log
+	start anymore: their place in the log, and what they freed, can be used
+	again. The journal must be locked.
+*/
+void
+Journal::_MakeLogStartDurable()
+{
+	mutex_lock(&fEntriesLock);
+	const int32 logStart = fVolume->LogStart();
+	const int64 firstEntry = fFirstEntrySequence;
+	mutex_unlock(&fEntriesLock);
+
+	_FlushDriveCache();
+
+	fDurableLogStart = logStart;
+	fVolume->Allocator().LogEntriesRemoved(firstEntry);
+}
+
+
 /*!	Like FreeLogBlocks(), but as the superblock on the medium has it. */
 uint32
 Journal::_DurableFreeLogBlocks() const
@@ -671,6 +697,11 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 		}
 
 		journal->fVolume->LogStart() = superBlock.LogStart();
+		if (status == B_OK) {
+			LogEntry* first = journal->fEntries.First();
+			journal->fFirstEntrySequence = first != NULL
+				? first->Sequence() : journal->fNextEntrySequence;
+		}
 	}
 
 	mutex_unlock(&journal->fEntriesLock);
@@ -827,6 +858,8 @@ Journal::_WriteTransactionToLog()
 				NULL);
 			_SetUnwrittenTransactions(0);
 		}
+		fVolume->Allocator().TransactionWritten(fNextEntrySequence, detached,
+			false);
 		return B_OK;
 	}
 
@@ -849,11 +882,8 @@ Journal::_WriteTransactionToLog()
 	// The space of finished entries can be used again only when the superblock
 	// that says so is on the medium: until then a crash replays the log from
 	// the old start.
-	if (entryLength >= _DurableFreeLogBlocks()) {
-		int32 logStart = fVolume->LogStart();
-		_FlushDriveCache();
-		fDurableLogStart = logStart;
-	}
+	if (entryLength >= _DurableFreeLogBlocks())
+		_MakeLogStartDurable();
 
 	// Write log entries to disk
 
@@ -890,8 +920,11 @@ Journal::_WriteTransactionToLog()
 
 	const int32 logPosition = writer.Position();
 
+	// (only changed with the journal locked)
+	const int64 sequence = fNextEntrySequence;
+
 	LogEntry* logEntry = new(std::nothrow) LogEntry(this, fVolume->LogEnd(),
-		entryLength);
+		entryLength, sequence);
 	if (logEntry == NULL) {
 		FATAL(("no memory to allocate log entries!"));
 		return B_NO_MEMORY;
@@ -923,15 +956,16 @@ Journal::_WriteTransactionToLog()
 	T(LogEntry(logEntry, fVolume->LogEnd(), true));
 
 	fEntries.Add(logEntry);
+	fNextEntrySequence++;
 	fUsed += logEntry->Length();
 
 	mutex_unlock(&fEntriesLock);
 
 	// We need to flush the drives own cache here to ensure
 	// disk consistency.
-	int32 writtenLogStart = fVolume->LogStart();
-	_FlushDriveCache();
-	fDurableLogStart = writtenLogStart;
+	_MakeLogStartDurable();
+	fVolume->Allocator().TransactionWritten(sequence, detached,
+		status == B_OK);
 
 	// at this point, we can finally end the transaction - we're in
 	// a guaranteed valid state
@@ -1050,6 +1084,49 @@ Journal::FlushLogAndLockJournal(bool flushBlocks)
 }
 
 
+/*!	Makes all blocks that were freed usable for file data, which the allocator
+	does not do before it is safe (see BlockAllocator::Free()). This is for
+	a volume that has no others left. It cannot be done in a transaction, and
+	fails with B_DEVICE_FULL then.
+*/
+status_t
+Journal::ReleaseFreedBlocks(bool alreadyLocked)
+{
+	RecursiveLocker locker(fLock);
+	if (recursive_lock_get_recursion(&fLock) > (alreadyLocked ? 2 : 1))
+		return B_DEVICE_FULL;
+
+	return _ReleaseFreedBlocks();
+}
+
+
+status_t
+Journal::_ReleaseFreedBlocks()
+{
+	if (fUnwrittenTransactions != 0) {
+		status_t status = _WriteTransactionToLog();
+		if (status != B_OK)
+			return status;
+	}
+
+	status_t status = cache_sync_transaction(fVolume->BlockCache(),
+		fTransactionID);
+	if (status != B_OK)
+		return status;
+
+	_MakeLogStartDurable();
+
+	mutex_lock(&fEntriesLock);
+	const bool logEmpty = fFirstEntrySequence == fNextEntrySequence;
+	mutex_unlock(&fEntriesLock);
+	if (!logEmpty)
+		return B_IO_ERROR;
+
+	fVolume->Allocator().ReleaseBusyBlocks();
+	return B_OK;
+}
+
+
 status_t
 Journal::Lock(Transaction* owner, bool separateSubTransactions, bool canWait)
 {
@@ -1061,6 +1138,12 @@ Journal::Lock(Transaction* owner, bool separateSubTransactions, bool canWait)
 	if (!fSeparateSubTransactions && recursive_lock_get_recursion(&fLock) > 1) {
 		// we'll just use the current transaction again
 		return B_OK;
+	}
+
+	if (owner != NULL && recursive_lock_get_recursion(&fLock) == 1
+		&& fVolume->Allocator().IsShortOfBlocks()) {
+		// If this does not work, the transaction may still have enough
+		_ReleaseFreedBlocks();
 	}
 
 	if (separateSubTransactions)
@@ -1090,6 +1173,8 @@ Journal::Lock(Transaction* owner, bool separateSubTransactions, bool canWait)
 			recursive_lock_unlock(&fLock);
 			return fTransactionID;
 		}
+
+		fVolume->Allocator().TransactionStarted();
 
 		cache_add_transaction_listener(fVolume->BlockCache(), fTransactionID,
 			TRANSACTION_IDLE, _TransactionIdle, this);
@@ -1172,6 +1257,7 @@ status_t
 Journal::_TransactionDone(bool success)
 {
 	if (!success) {
+		fVolume->Allocator().TransactionAborted(_HasSubTransaction());
 		if (_HasSubTransaction()) {
 			cache_abort_sub_transaction(fVolume->BlockCache(), fTransactionID);
 			// We can continue to use the parent transaction afterwards

@@ -197,6 +197,7 @@ private:
 class AllocationGroup {
 public:
 	AllocationGroup();
+	~AllocationGroup();
 
 	void Initialize(uint32 start, uint32 numBits, uint32 numBitmapBlocks);
 	void InitializeEmpty(uint32 start, uint32 numBits, uint32 numBitmapBlocks);
@@ -221,6 +222,12 @@ public:
 
 	void SetLargest(int32 start, int32 length);
 
+	bool HasBusyBlocks() const { return fBusyCount > 0; }
+	bool IsBusy(uint32 block) const
+		{ return (fBusy[block / 32] & (1UL << (block % 32))) != 0; }
+	status_t MarkBusy(uint32 start, uint32 length, uint32& _added);
+	uint32 ClearBusy(uint32 start, uint32 length);
+
 private:
 	uint32	fNumBits;
 	uint32	fNumBitmapBlocks;
@@ -231,6 +238,10 @@ private:
 	int32	fLargestStart;
 	int32	fLargestLength;
 	bool	fLargestValid;
+
+	uint32*	fBusy;
+		// a bitmap, only there if there are any
+	uint32	fBusyCount;
 };
 
 
@@ -410,8 +421,16 @@ AllocationGroup::AllocationGroup()
 	:
 	fFirstFree(-1),
 	fFreeBits(0),
-	fLargestValid(false)
+	fLargestValid(false),
+	fBusy(NULL),
+	fBusyCount(0)
 {
+}
+
+
+AllocationGroup::~AllocationGroup()
+{
+	free(fBusy);
 }
 
 
@@ -624,7 +643,73 @@ AllocationGroup::SetLargest(int32 start, int32 length)
 }
 
 
+/*!	Marks blocks that must not be used for file data yet, whether the block
+	bitmap has them as free or not. \a _added is set to the number of blocks
+	that were not marked already.
+*/
+status_t
+AllocationGroup::MarkBusy(uint32 start, uint32 length, uint32& _added)
+{
+	_added = 0;
+
+	if (fBusy == NULL) {
+		fBusy = (uint32*)calloc((fNumBits + 31) / 32, sizeof(uint32));
+		if (fBusy == NULL)
+			return B_NO_MEMORY;
+	}
+
+	for (uint32 block = start; block < start + length; block++) {
+		if (IsBusy(block))
+			continue;
+
+		fBusy[block / 32] |= 1UL << (block % 32);
+		_added++;
+	}
+
+	fBusyCount += _added;
+	return B_OK;
+}
+
+
+//!	Returns the number of blocks that had been marked.
+uint32
+AllocationGroup::ClearBusy(uint32 start, uint32 length)
+{
+	if (fBusy == NULL)
+		return 0;
+
+	uint32 cleared = 0;
+	for (uint32 block = start; block < start + length; block++) {
+		if (!IsBusy(block))
+			continue;
+
+		fBusy[block / 32] &= ~(1UL << (block % 32));
+		cleared++;
+	}
+
+	fBusyCount -= cleared;
+	if (fBusyCount == 0) {
+		free(fBusy);
+		fBusy = NULL;
+	}
+	return cleared;
+}
+
+
 //	#pragma mark -
+
+
+struct BlockAllocator::freed_run {
+	int64	log_entry;
+		// the one that has the transaction which freed the run, or one of
+		// the constants below
+	int32	group;
+	uint16	start;
+	uint16	length;
+};
+
+static const int64 kOpenTransaction = -1;
+static const int64 kOpenTransactionFileData = -2;
 
 
 BlockAllocator::BlockAllocator(Volume* volume)
@@ -632,7 +717,15 @@ BlockAllocator::BlockAllocator(Volume* volume)
 	fVolume(volume),
 	fGroups(NULL),
 	fAllowedBeginBlock(0),
-	fAllowedEndBlock(0)
+	fAllowedEndBlock(0),
+	fFreedRuns(NULL),
+	fFreedCount(0),
+	fFreedCapacity(0),
+	fFreedInLog(0),
+	fFreedInMainTransaction(0),
+	fBusyBlocks(0),
+	fBusyOverlaps(false),
+	fBusyUnknown(false)
 {
 	recursive_lock_init(&fLock, "bfs allocator");
 }
@@ -642,6 +735,7 @@ BlockAllocator::~BlockAllocator()
 {
 	recursive_lock_destroy(&fLock);
 	delete[] fGroups;
+	free(fFreedRuns);
 }
 
 
@@ -745,6 +839,13 @@ BlockAllocator::Reinitialize()
 	status_t status = fVolume->GetJournal(0)->FlushLogAndLockJournal();
 	if (status != B_OK)
 		return status;
+
+	// The groups are about to go, and what they know about busy blocks
+	status = fVolume->GetJournal(0)->ReleaseFreedBlocks(true);
+	if (status != B_OK) {
+		fVolume->GetJournal(0)->Unlock(NULL, true);
+		return status;
+	}
 
 	recursive_lock_lock(&fLock);
 		// the lock will be unlocked by _Initialize()
@@ -927,16 +1028,23 @@ BlockAllocator::IsCompletelyOutsideAllowedRange(block_run run) const
 	With \a discard, the block cache drops what it holds of the new blocks
 	(see below); a caller that gets all of them through the block cache in
 	\a transaction right away does not need that.
+
+	Blocks \a forFileData are written in place, without the log. They are never
+	taken from the busy ones, see Free(): if there is nothing else left, this
+	fails with B_DEVICE_FULL, and HasBusyBlocks() tells that it is worth another
+	try after Journal::ReleaseFreedBlocks().
 */
 status_t
 BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 	uint16 start, uint16 maximum, uint16 minimum, block_run& run,
-	uint16 needed, bool discard)
+	uint16 needed, bool discard, bool forFileData)
 {
 	if (maximum == 0)
 		return B_BAD_VALUE;
 	if (fAllowedEndBlock > fVolume->NumBlocks())
 		return B_BAD_VALUE;
+	if (forFileData && fBusyUnknown)
+		return B_DEVICE_FULL;
 
 	// A run shorter than minimum cannot be used (the double indirect range
 	// takes multiples of its base length): stopping at one for what is needed
@@ -1014,11 +1122,13 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 		if (start < group.FirstFree())
 			start = group.FirstFree();
 
+		const bool skipBusy = forFileData && group.HasBusyBlocks();
+
 		if (group.LargestValid()) {
 			if (group.LargestLength() < bestLength)
 				continue;
 
-			if (group.LargestStart() >= start
+			if (!skipBusy && group.LargestStart() >= start
 				&& group.LargestStart() + group.LargestLength() <= (int32)end) {
 				if (group.LargestLength() >= bestLength) {
 					bestGroup = groupIndex;
@@ -1044,7 +1154,8 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 		int32 groupLargestStart = -1;
 		int32 groupLargestLength = -1;
 		int32 currentBit = start;
-		bool canFindGroupLargest = start == 0 && end == group.NumBits();
+		bool canFindGroupLargest = start == 0 && end == group.NumBits()
+			&& !skipBusy;
 
 		// If end is the first bit in a block, the last block considered is the
 		// previous one, and the end bit is bitsPerFullBlock.
@@ -1068,7 +1179,8 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 
 			// find a block large enough to hold the allocation
 			for (uint32 bit = start % bitsPerFullBlock; bit < endBit; bit++) {
-				if (!cached.IsUsed(bit)) {
+				const bool isUsed = cached.IsUsed(bit);
+				if (!isUsed && (!skipBusy || !group.IsBusy(currentBit))) {
 					if (currentLength == 0) {
 						// start new range
 						currentStart = currentBit;
@@ -1110,9 +1222,12 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 
 					// Advance the current bit to one before the next free (or last) bit,
 					// so that the next loop iteration will check the next free bit.
-					const uint32 nextFreeOffset = cached.NextFree(bit) - bit;
-					bit += nextFreeOffset - 1;
-					currentBit += nextFreeOffset - 1;
+					if (isUsed) {
+						const uint32 nextFreeOffset
+							= cached.NextFree(bit) - bit;
+						bit += nextFreeOffset - 1;
+						currentBit += nextFreeOffset - 1;
+					}
 				}
 				currentBit++;
 			}
@@ -1220,7 +1335,8 @@ BlockAllocator::AllocateForInode(Transaction& transaction,
 
 status_t
 BlockAllocator::Allocate(Transaction& transaction, Inode* inode,
-	off_t numBlocks, block_run& run, uint16 minimum, off_t needed)
+	off_t numBlocks, block_run& run, uint16 minimum, off_t needed,
+	bool forFileData)
 {
 	if (numBlocks <= 0)
 		return B_ERROR;
@@ -1277,7 +1393,7 @@ BlockAllocator::Allocate(Transaction& transaction, Inode* inode,
 		needed = 0;
 
 	return AllocateBlocks(transaction, group, start, numBlocks, minimum, run,
-		needed);
+		needed, true, forFileData);
 }
 
 
@@ -1341,8 +1457,23 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, off_t start, off_t leng
 }
 
 
+/*!	Frees \a run in the block bitmap as part of \a transaction.
+
+	Its blocks can hold metadata again right away, as that goes through the
+	log, too. File data does not, and must not be written to them before it is
+	sure that nothing brings back what they were:
+	- As long as the transaction is not in the log, a crash undoes it. The
+	  blocks then still belong to what was removed.
+	- As long as an older version of a block that was metadata is in the log, a
+	  crash writes it back to its place, over what is there by then. This is
+	  over when the log no longer has the transaction that freed the block,
+	  because everything before it is gone by then as well.
+	Until then they are busy for AllocateBlocks(). \a type tells what to wait
+	for.
+*/
 status_t
-BlockAllocator::Free(Transaction& transaction, block_run run)
+BlockAllocator::Free(Transaction& transaction, block_run run,
+	freed_blocks_type type)
 {
 	int32 group = run.AllocationGroup();
 	uint16 start = run.Start();
@@ -1398,6 +1529,9 @@ BlockAllocator::Free(Transaction& transaction, block_run run)
 
 	fVolume->SuperBlock().used_blocks =
 		HOST_ENDIAN_TO_BFS_INT64(fVolume->UsedBlocks() - run.Length());
+
+	if (type != FREED_UNUSED)
+		_AddFreedRun(run, type == FREED_FILE_DATA);
 	return B_OK;
 }
 
@@ -1428,6 +1562,208 @@ BlockAllocator::Free(Transaction& transaction, off_t start, off_t length)
 		group++;
 	}
 	return B_OK;
+}
+
+
+/*!	Whether there is so little space beside the busy blocks that they should be
+	released before the next transaction starts: it cannot do it itself, and
+	only some of the callers can try again when it fails.
+*/
+bool
+BlockAllocator::IsShortOfBlocks() const
+{
+	return fBusyUnknown
+		|| (fBusyBlocks > 0 && fVolume->FreeBlocks() - fBusyBlocks < 256);
+}
+
+
+//!	A transaction, or a sub transaction of the open one, starts.
+void
+BlockAllocator::TransactionStarted()
+{
+	fFreedInMainTransaction = fFreedCount;
+}
+
+
+//!	What the open transaction, or only its sub transaction, freed is in use.
+void
+BlockAllocator::TransactionAborted(bool onlySubTransaction)
+{
+	const int32 first = onlySubTransaction
+		? fFreedInMainTransaction : fFreedInLog;
+	if (first == fFreedCount)
+		return;
+
+	for (int32 i = first; i < fFreedCount; i++)
+		_ClearBusy(i);
+
+	fFreedCount = first;
+	fFreedInMainTransaction = first;
+	_RemarkBusy();
+}
+
+
+/*!	The open transaction is in the log as \a logEntry, maybe
+	\a withoutSubTransaction, which then is the open one. If that is
+	\a durable, the blocks that had file data are free for everything.
+*/
+void
+BlockAllocator::TransactionWritten(int64 logEntry, bool withoutSubTransaction,
+	bool durable)
+{
+	const int32 end = withoutSubTransaction
+		? fFreedInMainTransaction : fFreedCount;
+	int32 count = fFreedInLog;
+
+	for (int32 i = fFreedInLog; i < end; i++) {
+		if (durable && fFreedRuns[i].log_entry == kOpenTransactionFileData) {
+			_ClearBusy(i);
+			continue;
+		}
+		fFreedRuns[count] = fFreedRuns[i];
+		fFreedRuns[count++].log_entry = logEntry;
+	}
+
+	const bool cleared = count != end;
+	if (cleared) {
+		memmove(fFreedRuns + count, fFreedRuns + end,
+			(fFreedCount - end) * sizeof(freed_run));
+		fFreedCount -= end - count;
+	}
+	fFreedInLog = count;
+	fFreedInMainTransaction = count;
+
+	if (cleared)
+		_RemarkBusy();
+}
+
+
+/*!	The log on the medium starts with \a firstLogEntry now: what the entries
+	before it freed can be used for everything.
+*/
+void
+BlockAllocator::LogEntriesRemoved(int64 firstLogEntry)
+{
+	int32 count = 0;
+	while (count < fFreedInLog && fFreedRuns[count].log_entry < firstLogEntry)
+		_ClearBusy(count++);
+
+	if (count == 0)
+		return;
+
+	fFreedCount -= count;
+	fFreedInLog -= count;
+	fFreedInMainTransaction -= count;
+	memmove(fFreedRuns, fFreedRuns + count, fFreedCount * sizeof(freed_run));
+	_RemarkBusy();
+}
+
+
+//!	The log is empty, and there is no open transaction.
+void
+BlockAllocator::ReleaseBusyBlocks()
+{
+	for (int32 i = 0; i < fFreedCount; i++)
+		_ClearBusy(i);
+
+	free(fFreedRuns);
+	fFreedRuns = NULL;
+	fFreedCount = fFreedCapacity = 0;
+	fFreedInLog = fFreedInMainTransaction = 0;
+	fBusyOverlaps = false;
+	fBusyUnknown = false;
+}
+
+
+void
+BlockAllocator::_AddFreedRun(block_run run, bool fileData)
+{
+	const int64 state = fileData ? kOpenTransactionFileData : kOpenTransaction;
+
+	if (fFreedCount > fFreedInMainTransaction) {
+		// Files are mostly removed one after the other, and so are their
+		// blocks: extend the last run, if possible.
+		freed_run& last = fFreedRuns[fFreedCount - 1];
+		if (last.log_entry == state && last.group == run.AllocationGroup()
+			&& (uint32)last.start + last.length == run.Start()
+			&& (uint32)last.length + run.Length() <= MAX_BLOCK_RUN_LENGTH) {
+			uint32 added;
+			if (fGroups[last.group].MarkBusy(run.Start(), run.Length(), added)
+					!= B_OK) {
+				fBusyUnknown = true;
+				return;
+			}
+			last.length += run.Length();
+			fBusyBlocks += added;
+			if (added != run.Length())
+				fBusyOverlaps = true;
+			return;
+		}
+	}
+
+	if (fFreedCount == fFreedCapacity) {
+		int32 capacity = max_c(fFreedCapacity * 2, 64);
+		freed_run* runs = (freed_run*)realloc(fFreedRuns,
+			capacity * sizeof(freed_run));
+		if (runs == NULL) {
+			fBusyUnknown = true;
+			return;
+		}
+		fFreedRuns = runs;
+		fFreedCapacity = capacity;
+	}
+
+	freed_run& freed = fFreedRuns[fFreedCount++];
+	freed.log_entry = state;
+	freed.group = run.AllocationGroup();
+	freed.start = run.Start();
+	freed.length = run.Length();
+	_MarkBusy(fFreedCount - 1);
+}
+
+
+void
+BlockAllocator::_MarkBusy(int32 index)
+{
+	const freed_run& run = fFreedRuns[index];
+	uint32 added;
+	if (fGroups[run.group].MarkBusy(run.start, run.length, added) != B_OK) {
+		fBusyUnknown = true;
+		return;
+	}
+
+	fBusyBlocks += added;
+	if (added != run.length) {
+		// The block was freed, used for metadata, and freed again.
+		fBusyOverlaps = true;
+	}
+}
+
+
+void
+BlockAllocator::_ClearBusy(int32 index)
+{
+	const freed_run& run = fFreedRuns[index];
+	fBusyBlocks -= fGroups[run.group].ClearBusy(run.start, run.length);
+}
+
+
+/*!	Has to follow _ClearBusy(), when the runs that are done with are out of the
+	list: others in it may have some of the same blocks.
+*/
+void
+BlockAllocator::_RemarkBusy()
+{
+	if (!fBusyOverlaps)
+		return;
+
+	fBusyOverlaps = false;
+	for (int32 i = 0; i < fFreedCount; i++) {
+		// (what is still marked would look like an overlap)
+		_ClearBusy(i);
+	}
+	for (int32 i = 0; i < fFreedCount; i++)
+		_MarkBusy(i);
 }
 
 

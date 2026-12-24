@@ -181,6 +181,13 @@ ResizeVisitor::VisitInode(Inode* inode, const char* treeName)
 		INFORM(("Need to move data stream of inode %" B_PRIdINO ": %s\n", inode->ID(), treeName));
 		if (!fDryRun) {
 			status = inode->MoveStream();
+			if (status == B_DEVICE_FULL
+				&& GetVolume()->Allocator().HasBusyBlocks()) {
+				// What was moved before left blocks that can be used now
+				status = GetVolume()->GetJournal(0)->ReleaseFreedBlocks();
+				if (status == B_OK)
+					status = inode->MoveStream();
+			}
 			if (status != B_OK) {
 				FATAL(("Resize: Failed to move file stream, inode %" B_PRIdINO
 					", \"%s\"!\n", inode->ID(), name));

@@ -946,6 +946,18 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 			off_t oldSize = inode->Size();
 
 			status = inode->SetFileSize(transaction, stat->st_size);
+			if (status == B_DEVICE_FULL
+				&& volume->Allocator().HasBusyBlocks()) {
+				// There may be enough blocks that were freed a moment ago
+				status = inode->WriteBack(transaction);
+				if (status == B_OK)
+					status = inode->ReleaseFreedBlocks(transaction);
+				if (status == B_OK) {
+					inode->WriteLockInTransaction(transaction);
+					oldSize = inode->Size();
+					status = inode->SetFileSize(transaction, stat->st_size);
+				}
+			}
 			if (status != B_OK)
 				return status;
 

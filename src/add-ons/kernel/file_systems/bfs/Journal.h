@@ -40,6 +40,7 @@ public:
 			status_t		FlushLogIfChanged(off_t blockNumber);
 			status_t		FlushLogAndBlocks();
 			status_t		FlushLogAndLockJournal(bool flushBlocks = true);
+			status_t		ReleaseFreedBlocks(bool alreadyLocked = false);
 
 			Volume*			GetVolume() const { return fVolume; }
 			int32			TransactionID() const { return fTransactionID; }
@@ -72,6 +73,8 @@ private:
 	static	status_t		_LogFlusher(void* _journal);
 			void			_SetUnwrittenTransactions(int32 count);
 			void			_FlushDriveCache();
+			void			_MakeLogStartDurable();
+			status_t		_ReleaseFreedBlocks();
 			uint32			_DurableFreeLogBlocks() const;
 
 private:
@@ -91,6 +94,10 @@ private:
 			uint8*			fLogBuffer;
 			mutex			fEntriesLock;
 			LogEntryList	fEntries;
+			int64			fNextEntrySequence;
+			int64			fFirstEntrySequence;
+				// of the entry at the log start in the superblock; both are
+				// guarded by fEntriesLock
 			bigtime_t		fTimestamp;
 			int32			fTransactionID;
 			bool			fHasSubtransaction;

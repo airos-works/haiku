@@ -161,6 +161,7 @@ public:
 			status_t			SetFileSize(Transaction& transaction,
 									off_t size);
 			status_t			Append(Transaction& transaction, off_t bytes);
+			status_t			ReleaseFreedBlocks(Transaction& transaction);
 			status_t			TrimPreallocation(Transaction& transaction);
 			bool				NeedsTrimming() const;
 
@@ -262,17 +263,19 @@ private:
 			size_t				_DoubleIndirectBlockLength() const;
 			status_t			_FreeStaticStreamArray(Transaction& transaction,
 									int32 level, block_run run, off_t size,
-									off_t offset, off_t& max);
+									off_t offset, off_t& max,
+									freed_blocks_type type);
 			status_t			_FreeStreamArray(Transaction& transaction,
 									block_run* array, uint32 arrayLength,
-									off_t size, off_t& offset, off_t& max);
+									off_t size, off_t& offset, off_t& max,
+									freed_blocks_type type);
 			status_t			_AllocateBlockArray(Transaction& transaction,
 									block_run& run, size_t length,
 									bool variableSize = false);
 			status_t			_GrowStream(Transaction& transaction,
 									off_t size);
 			status_t			_ShrinkStream(Transaction& transaction,
-									off_t size);
+									off_t size, freed_blocks_type type);
 			status_t			_AddBlockRun(Transaction& transaction,
 									data_stream* dataStream, block_run run,
 									off_t targetSize, int32* rest = NULL);
