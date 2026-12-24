@@ -247,11 +247,13 @@ ThreadData::StopCPUTime()
 	fThread->last_time = 0;
 	threadTimeLocker.Unlock();
 
-	// If the old thread's team has user time timers, check them now.
+	// If the old thread's team has user time timers, check them now. One that
+	// is just being set is found the next time.
 	Team* team = fThread->team;
-	SpinLocker teamTimeLocker(team->time_lock);
-	if (team->HasActiveUserTimeUserTimers())
+	if (team->HasActiveUserTimeUserTimers()) {
+		SpinLocker teamTimeLocker(team->time_lock);
 		user_timer_check_team_user_timers(team);
+	}
 }
 
 

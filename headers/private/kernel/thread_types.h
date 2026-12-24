@@ -455,6 +455,8 @@ public:
 			void				UserTimerDeactivated(ThreadTimeUserTimer* timer)
 									{ fCPUTimeUserTimers.Remove(timer); }
 			void				DeactivateCPUTimeUserTimers();
+									// Without time_lock that is a hint only,
+									// see scheduler.cpp: stop_cpu_timers().
 			bool				HasActiveCPUTimeUserTimers() const
 									{ return !fCPUTimeUserTimers.IsEmpty(); }
 			ThreadTimeUserTimerList::ConstIterator
