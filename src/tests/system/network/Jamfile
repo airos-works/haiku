@@ -3,6 +3,7 @@ SubDir HAIKU_TOP src tests system network ;
 SubDirSysHdrs $(HAIKU_TOP) headers compatibility bsd ;
 	# getifaddrs()
 UsePrivateHeaders net ;
+UsePrivateSystemHeaders ;
 
 SimpleTest firefox_crash : firefox_crash.cpp : $(TARGET_NETWORK_LIBS) ;
 
@@ -70,6 +71,9 @@ SimpleTest tcp_loopback_stall_test : tcp_loopback_stall_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest tcp_shutdown_select_test : tcp_shutdown_select_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest socket_list_test : socket_list_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest test4 : test4.c
