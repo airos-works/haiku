@@ -19,6 +19,7 @@
 #include <Autolock.h>
 #include <BitmapStream.h>
 #include <Entry.h>
+#include <Looper.h>
 #include <Messenger.h>
 #include <Mime.h>
 #include <Node.h>
@@ -88,6 +89,315 @@ static pthread_cond_t sImageMemoryFreed = PTHREAD_COND_INITIALIZER;
 
 static std::list<GenerateThumbnailJob*> sActiveJobs;
 static BLocker sActiveJobsLock;
+
+
+//	#pragma mark - quitting
+
+
+// When the program quits, the application object and the connection to the
+// app_server go, and then all static objects, while the workers are still
+// there. StopThumbnails() ends their work before. Most of it is over soon, but
+// decoding a very large picture can take ten seconds. So a worker says when it
+// does something for which it needs nothing but the heap (LeavableSection). It
+// is not waited for then, and must not come back from there any more.
+
+enum {
+	WORKING = 0,
+	STOPPING,
+		// what is being made is not wanted any more
+	LEFT_BEHIND
+		// nobody waits for the workers in a LeavableSection any more
+};
+
+static const bigtime_t kStopTime = 1000000;
+	// for all workers to end
+static const bigtime_t kLongestStopTime = 10000000;
+	// for those outside of a LeavableSection
+
+static int32 sWorkState = WORKING;
+static int32 sWorkingCount;
+	// workers that have a job
+static int32 sLeavableCount;
+	// of them, those in a LeavableSection
+static pthread_mutex_t sWorkLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sWorkChanged = PTHREAD_COND_INITIALIZER;
+	// these, and the ones for the memory, are never destroyed
+
+
+static inline bool
+IsStopping()
+{
+	return atomic_get(&sWorkState) != WORKING;
+}
+
+
+/*!	For a worker that was left behind: it ends together with the team. */
+static void
+WaitForTheEnd()
+{
+	while (true)
+		snooze(B_INFINITE_TIMEOUT);
+}
+
+
+static bool
+BeginWork()
+{
+	pthread_mutex_lock(&sWorkLock);
+	const bool working = sWorkState == WORKING;
+	if (working)
+		sWorkingCount++;
+	pthread_mutex_unlock(&sWorkLock);
+	return working;
+}
+
+
+static void
+EndWork()
+{
+	pthread_mutex_lock(&sWorkLock);
+	sWorkingCount--;
+	pthread_cond_broadcast(&sWorkChanged);
+	pthread_mutex_unlock(&sWorkLock);
+}
+
+
+static void
+EnterLeavableSection()
+{
+	pthread_mutex_lock(&sWorkLock);
+	sLeavableCount++;
+	pthread_cond_broadcast(&sWorkChanged);
+	pthread_mutex_unlock(&sWorkLock);
+}
+
+
+static void
+ExitLeavableSection()
+{
+	pthread_mutex_lock(&sWorkLock);
+	const bool leftBehind = sWorkState == LEFT_BEHIND;
+	if (!leftBehind)
+		sLeavableCount--;
+	pthread_mutex_unlock(&sWorkLock);
+
+	if (leftBehind)
+		WaitForTheEnd();
+}
+
+
+class LeavableSection {
+public:
+	LeavableSection()	{ EnterLeavableSection(); }
+	~LeavableSection()	{ ExitLeavableSection(); }
+};
+
+
+/*!	The file a picture is read from. It ends early when the program quits, and
+	the translator with it.
+
+	Looking for the translator is quick. It needs the lock of the translator
+	roster and static objects of all translators, like their catalogs. So it is
+	waited for. The leavable section starts when the chosen translator reads for
+	the first time: from then on, it needs only what it has.
+*/
+class PictureFile : public BFile {
+public:
+	PictureFile()
+		:
+		fIsIdentified(false),
+		fIsLeavable(false)
+	{
+	}
+
+	void SetIdentified()
+	{
+		fIsIdentified = true;
+	}
+
+	void EnterSection()
+	{
+		if (!fIsLeavable) {
+			EnterLeavableSection();
+			fIsLeavable = true;
+		}
+	}
+
+	void ExitSection()
+	{
+		if (fIsLeavable) {
+			ExitLeavableSection();
+			fIsLeavable = false;
+		}
+	}
+
+	virtual ssize_t Read(void* buffer, size_t size)
+	{
+		const ssize_t bytesRead = _GoOn() ? BFile::Read(buffer, size) : 0;
+		// from a slow disk or the network, it may have taken long
+		return _GoOn() ? bytesRead : 0;
+	}
+
+	virtual ssize_t ReadAt(off_t position, void* buffer, size_t size)
+	{
+		const ssize_t bytesRead
+			= _GoOn() ? BFile::ReadAt(position, buffer, size) : 0;
+		return _GoOn() ? bytesRead : 0;
+	}
+
+private:
+	bool _GoOn()
+	{
+		if (fIsIdentified)
+			EnterSection();
+
+		const int32 state = atomic_get(&sWorkState);
+		if (state == LEFT_BEHIND && fIsLeavable)
+			WaitForTheEnd();
+		return state == WORKING;
+	}
+
+private:
+	bool	fIsIdentified;
+	bool	fIsLeavable;
+};
+
+
+/*!	The bitmap a picture is decoded to. */
+class PictureStream : public BBitmapStream {
+public:
+	PictureStream(PictureFile& file)
+		:
+		fFile(file)
+	{
+	}
+
+	virtual ssize_t WriteAt(off_t position, const void* data, size_t size)
+	{
+		if (position >= (off_t)sizeof(TranslatorBitmap) && !IsStopping())
+			return BBitmapStream::WriteAt(position, data, size);
+
+		// With the header, the bitmap is made. That needs the app_server.
+		fFile.ExitSection();
+		const ssize_t written = IsStopping()
+			? B_CANCELED : BBitmapStream::WriteAt(position, data, size);
+		fFile.EnterSection();
+		return written;
+	}
+
+private:
+	PictureFile&	fFile;
+};
+
+
+/*!	Calls StopThumbnails() when the application object is deleted, after the
+	windows are gone.
+*/
+class ThumbnailStopper : public BLooper {
+public:
+	ThumbnailStopper()
+		:
+		BLooper("thumbnail stopper")
+	{
+	}
+
+	virtual void Quit()
+	{
+		StopThumbnails();
+		BLooper::Quit();
+	}
+};
+
+
+/*!	With \a leaveBehind, does not give those in a LeavableSection a moment to
+	end what they do.
+*/
+static void
+StopWorkers(bool leaveBehind)
+{
+	pthread_mutex_lock(&sWorkLock);
+	const bool wasWorking = sWorkState == WORKING;
+	if (wasWorking)
+		atomic_set(&sWorkState, leaveBehind ? LEFT_BEHIND : STOPPING);
+	pthread_mutex_unlock(&sWorkLock);
+	if (!wasWorking)
+		return;
+
+	{
+		// Deletes the jobs that wait, and lets the workers that do go
+		BAutolock locker(sThumbnailQueuesLock);
+		for (int32 i = 0; i < TOTAL_THUMBNAIL_WORKERS; i++) {
+			if (sThumbnailQueues[i].jobs != NULL)
+				sThumbnailQueues[i].jobs->Close();
+		}
+	}
+
+	// those that wait for memory
+	pthread_mutex_lock(&sImageMemoryLock);
+	pthread_cond_broadcast(&sImageMemoryFreed);
+	pthread_mutex_unlock(&sImageMemoryLock);
+
+	const bigtime_t start = system_time();
+	pthread_mutex_lock(&sWorkLock);
+	while (sWorkingCount > 0) {
+		const bigtime_t passed = system_time() - start;
+		if (passed >= kStopTime)
+			atomic_set(&sWorkState, LEFT_BEHIND);
+		if ((sWorkState == LEFT_BEHIND && sWorkingCount == sLeavableCount)
+			|| passed >= kLongestStopTime)
+			break;
+
+		timespec until;
+		clock_gettime(CLOCK_REALTIME, &until);
+		until.tv_nsec += 50 * 1000 * 1000;
+		if (until.tv_nsec >= 1000 * 1000 * 1000) {
+			until.tv_nsec -= 1000 * 1000 * 1000;
+			until.tv_sec++;
+		}
+		pthread_cond_timedwait(&sWorkChanged, &sWorkLock, &until);
+	}
+	pthread_mutex_unlock(&sWorkLock);
+}
+
+
+void
+StopThumbnails()
+{
+	StopWorkers(false);
+}
+
+
+/*!	For programs that end without deleting the application object. No translator
+	may go on then, not even to say that its file ended early.
+*/
+struct StopThumbnailsAtExit {
+	~StopThumbnailsAtExit()
+	{
+		StopWorkers(true);
+	}
+};
+
+
+/*!	The translators, that also have static objects, like their catalogs. They
+	are deleted before those that existed already when they were loaded. So the
+	workers have to be stopped even before that.
+*/
+static BTranslatorRoster*
+LoadedTranslators()
+{
+	BTranslatorRoster* roster;
+	{
+		// Once the program calls exit(), the runtime loader does not let any
+		// other thread go on that loads an add-on.
+		LeavableSection section;
+		roster = BTranslatorRoster::Default();
+	}
+	static StopThumbnailsAtExit sStopThumbnailsAtExit;
+	return roster;
+}
+
+
+//	#pragma mark -
 
 
 static BRect
@@ -508,7 +818,11 @@ class ImageMemoryReservation {
 public:
 	ImageMemoryReservation(BFile& file)
 	{
-		const int64 needed = ImageMemoryNeeded(file);
+		int64 needed;
+		{
+			LeavableSection section;
+			needed = ImageMemoryNeeded(file);
+		}
 
 		pthread_mutex_lock(&sImageMemoryLock);
 		if (sImageMemoryLimit == 0) {
@@ -520,7 +834,7 @@ public:
 		const int64 kLeast = 32 * 1024 * 1024;
 		fSize = min_c(max_c(needed, kLeast), sImageMemoryLimit);
 		while (sImageMemoryUsed > 0
-			&& sImageMemoryUsed + fSize > sImageMemoryLimit)
+			&& sImageMemoryUsed + fSize > sImageMemoryLimit && !IsStopping())
 			pthread_cond_wait(&sImageMemoryFreed, &sImageMemoryLock);
 		sImageMemoryUsed += fSize;
 		pthread_mutex_unlock(&sImageMemoryLock);
@@ -544,23 +858,30 @@ ThumbnailFromQuickLook(const entry_ref& ref, const char* mimeType, int32 size)
 {
 	// videos, documents and the like: the Quick Look add-ons draw them, in
 	// the quick_look server, so their code never runs in Tracker
-	BMessenger server(B_QUICK_LOOK_SIGNATURE);
-	if (!server.IsValid()) {
-		// started on demand; give it a moment to be there
-		be_roster->Launch(B_QUICK_LOOK_SIGNATURE);
-		for (int32 i = 0; i < 20 && !server.IsValid(); i++) {
-			snooze(100000);
-			server = BMessenger(B_QUICK_LOOK_SIGNATURE);
+	BMessage reply;
+	{
+		LeavableSection section;
+
+		BMessenger server(B_QUICK_LOOK_SIGNATURE);
+		if (!server.IsValid()) {
+			// started on demand; give it a moment to be there
+			be_roster->Launch(B_QUICK_LOOK_SIGNATURE);
+			for (int32 i = 0; i < 20 && !server.IsValid() && !IsStopping();
+					i++) {
+				snooze(100000);
+				server = BMessenger(B_QUICK_LOOK_SIGNATURE);
+			}
+			if (!server.IsValid())
+				return NULL;
 		}
-		if (!server.IsValid())
+
+		BMessage request(kMsgQuickLookThumbnail);
+		request.AddRef("ref", &ref);
+		request.AddInt32("size", size);
+		if (server.SendMessage(&request, &reply, 5000000, 60000000) != B_OK)
 			return NULL;
 	}
-
-	BMessage request(kMsgQuickLookThumbnail);
-	request.AddRef("ref", &ref);
-	request.AddInt32("size", size);
-	BMessage reply;
-	if (server.SendMessage(&request, &reply, 5000000, 60000000) != B_OK)
+	if (IsStopping())
 		return NULL;
 
 	BMessage archive;
@@ -586,11 +907,15 @@ GenerateThumbnailJob::Execute()
 	if (!IsWanted())
 		return B_CANCELED;
 
-	BFile file(&fRef, B_READ_ONLY);
+	PictureFile file;
 	node_ref node;
-	status_t status = file.InitCheck();
-	if (status == B_OK)
-		status = file.GetNodeRef(&node);
+	status_t status;
+	{
+		LeavableSection section;
+		status = file.SetTo(&fRef, B_READ_ONLY);
+		if (status == B_OK)
+			status = file.GetNodeRef(&node);
+	}
 	if (status != B_OK)
 		return status;
 	if (node != fNodeRef) {
@@ -606,7 +931,7 @@ GenerateThumbnailJob::Execute()
 		// until the bitmap is gone, too
 	if (isImage) {
 		reservationDeleter.SetTo(new ImageMemoryReservation(file));
-		if (!IsWanted()) {
+		if (IsStopping() || !IsWanted()) {
 			// the window was closed while other pictures had the memory
 			return B_CANCELED;
 		}
@@ -617,9 +942,21 @@ GenerateThumbnailJob::Execute()
 		BMessage options;
 		options.AddInt32(B_TRANSLATOR_EXT_SIZE_HINT, 2 * B_XXL_ICON);
 
-		BBitmapStream imageStream;
-		status = BTranslatorRoster::Default()->Translate(&file, NULL, &options,
-			&imageStream, B_TRANSLATOR_BITMAP, 0, fMimeType);
+		PictureStream imageStream(file);
+		BTranslatorRoster* roster = LoadedTranslators();
+		translator_info info;
+		status = roster->Identify(&file, &options, &info, 0, fMimeType,
+			B_TRANSLATOR_BITMAP);
+		if (status == B_OK) {
+			file.SetIdentified();
+			status = roster->Translate(&file, &info, &options, &imageStream,
+				B_TRANSLATOR_BITMAP);
+			file.ExitSection();
+		}
+		if (IsStopping()) {
+			// the picture may not be complete
+			return B_CANCELED;
+		}
 		if (status != B_OK) {
 			// not a picture after all, or a damaged one: do not read it
 			// again for every redraw
@@ -639,6 +976,10 @@ GenerateThumbnailJob::Execute()
 		}
 	} else {
 		image = ThumbnailFromQuickLook(fRef, fMimeType, B_XXL_ICON);
+		if (IsStopping()) {
+			delete image;
+			return B_CANCELED;
+		}
 		if (image == NULL) {
 			RememberFailure(file, fNodeRef);
 			// draw the type's icon instead
@@ -673,7 +1014,7 @@ GenerateThumbnailJob::Execute()
 		BBitmap* thumbPointer = &thumb;
 		BBitmapStream thumbStream(thumbPointer);
 		BMallocIO stream;
-		status_t translated = BTranslatorRoster::Default()->Translate(
+		status_t translated = LoadedTranslators()->Translate(
 			&thumbStream, NULL, NULL, &stream, B_WEBP_FORMAT);
 		// the stream must never delete the bitmap, which lives on the stack,
 		// also when there is no WebP translator
@@ -746,11 +1087,12 @@ thumbnail_worker(void* castToQueue)
 		atomic_add(&queue->idleCount, -1);
 		if (status == B_INTERRUPTED)
 			continue;
-		if (status != B_OK)
+		if (status != B_OK || !BeginWork())
 			break;
 
 		job->Run();
 		delete job;
+		EndWork();
 	}
 
 	return B_OK;
@@ -762,6 +1104,19 @@ static status_t
 QueueThumbnailJob(GenerateThumbnailJob* job, ThumbnailWorkers kind)
 {
 	BAutolock locker(sThumbnailQueuesLock);
+
+	if (IsStopping())
+		return B_SHUTTING_DOWN;
+
+	static bool sStopperRegistered = false;
+	if (!sStopperRegistered && be_app != NULL) {
+		ThumbnailStopper* stopper = new ThumbnailStopper;
+		stopper->Unlock();
+			// a new looper is locked by its thread, and this one may be gone
+			// when the application quits
+		be_app->RegisterLooper(stopper);
+		sStopperRegistered = true;
+	}
 
 	ThumbnailQueue& queue = sThumbnailQueues[kind];
 	if (queue.jobs == NULL) {
@@ -805,6 +1160,9 @@ static status_t
 GenerateThumbnail(Model* model, color_space colorSpace, BSize size,
 	BView* view, BPoint where)
 {
+	if (IsStopping())
+		return B_NOT_SUPPORTED;
+
 	// First check we do not have a job queued already.
 	BAutolock jobsLock(sActiveJobsLock);
 	for (std::list<GenerateThumbnailJob*>::iterator it = sActiveJobs.begin();
@@ -988,6 +1346,15 @@ ShouldGenerateThumbnail(const char* type)
 	BAutolock locker(sNoThumbnailTypesLock);
 	return sNoThumbnailTypes.find(string) == sNoThumbnailTypes.end();
 }
+
+
+//	#pragma mark -
+
+
+// The threads must stop before any static object goes that they may use. This is
+// the last of those in this file, so it is the first of them to go. For the ones
+// that did not exist yet, there is another in LoadedTranslators().
+static StopThumbnailsAtExit sStopThumbnailsAtExit;
 
 
 } // namespace BPrivate
