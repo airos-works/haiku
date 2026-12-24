@@ -135,8 +135,6 @@ public:
 			void			CopyBits(IntRect src, IntRect dst,
 								BRegion& windowContentClipping);
 
-			const BRegion&	LocalClipping() const { return fLocalClipping; }
-
 			const rgb_color& ViewColor() const
 								{ return fViewColor; }
 			void			SetViewColor(const rgb_color& color)
@@ -237,6 +235,7 @@ protected:
 
 			void			_GetCoveredRegion(const IntRect& bounds,
 								BRegion& covered) const;
+			const BRegion&	_LocalClipping() const;
 			BRegion&		_ScreenClipping(const BRegion* windowContentClipping,
 								bool force = false) const;
 			void			_MoveScreenClipping(int32 x, int32 y,
@@ -296,7 +295,8 @@ protected:
 							fPicture;
 
 			// clipping
-			BRegion			fLocalClipping;
+	mutable	BRegion			fLocalClipping;
+	mutable	bool			fLocalClippingValid;
 
 	mutable	BRegion			fScreenClipping;
 	mutable	bool			fScreenClippingValid;

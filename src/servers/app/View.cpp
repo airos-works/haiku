@@ -81,6 +81,26 @@ resize_frame(IntRect& frame, uint32 resizingMode, int32 x, int32 y)
 //	#pragma mark -
 
 
+/*!	Adds the rectangles to the region. Every union makes a new region of all
+	rectangles so far: with halves that are put together the cost of many of
+	them grows about linearly, and not with the square of their number.
+*/
+static void
+include_rects(BRegion& region, const clipping_rect* rects, int32 count)
+{
+	if (count <= 4) {
+		for (int32 i = 0; i < count; i++)
+			region.Include(rects[i]);
+		return;
+	}
+
+	include_rects(region, rects, count / 2);
+	BRegion other;
+	include_rects(other, rects + count / 2, count - count / 2);
+	region.Include(&other);
+}
+
+
 View::View(IntRect frame, IntPoint scrollingOffset, const char* name,
 		int32 token, uint32 resizeMode, uint32 flags)
 	:
@@ -120,7 +140,8 @@ View::View(IntRect frame, IntPoint scrollingOffset, const char* name,
 	fCursor(NULL),
 	fPicture(NULL),
 
-	fLocalClipping((BRect)Bounds()),
+	fLocalClipping(),
+	fLocalClippingValid(false),
 	fScreenClipping(),
 	fScreenClippingValid(false),
 	fUserClipping(NULL),
@@ -1442,7 +1463,7 @@ View::PrintToStream() const
 	printf("  fWindow:          %p\n", fWindow);
 	printf("  fParent:          %p\n", fParent);
 	printf("  fLocalClipping:\n");
-	fLocalClipping.PrintToStream();
+	_LocalClipping().PrintToStream();
 	printf("  fScreenClipping:\n");
 	fScreenClipping.PrintToStream();
 	printf("  valid:            %d\n", fScreenClippingValid);
@@ -1468,36 +1489,20 @@ View::PrintToStream() const
 }
 
 
+/*!	The local clipping is only marked here, and built when it is needed next
+	(_LocalClipping()): a layout pass moves and resizes every child of a view
+	in a message of its own, and each of them changes the parent's clipping.
+*/
 void
 View::RebuildClipping(bool deep)
 {
-	// the clipping spans over the bounds area
-	fLocalClipping.Set((clipping_rect)Bounds());
+	fLocalClippingValid = false;
 
-	if (View* child = FirstChild()) {
-		// if this view does not draw over children,
-		// exclude all children from the clipping
-		if ((fFlags & B_DRAW_ON_CHILDREN) == 0) {
-			BRegion* childrenRegion = fWindow->GetRegion();
-			if (!childrenRegion)
-				return;
-
-			for (; child; child = child->NextSibling()) {
-				if (child->IsVisible()
-					&& (child->fFlags & B_TRANSPARENT_BACKGROUND) == 0) {
-					childrenRegion->Include((clipping_rect)child->Frame());
-				}
-			}
-
-			fLocalClipping.Exclude(childrenRegion);
-			fWindow->RecycleRegion(childrenRegion);
-		}
-		// if the operation is "deep", make children rebuild their
-		// clipping too
-		if (deep) {
-			for (child = FirstChild(); child; child = child->NextSibling())
-				child->RebuildClipping(true);
-		}
+	// if the operation is "deep", make children rebuild their
+	// clipping too
+	if (deep) {
+		for (View* child = FirstChild(); child; child = child->NextSibling())
+			child->RebuildClipping(true);
 	}
 
 	// add the user clipping in case there is one
@@ -1575,11 +1580,54 @@ View::InvalidateScreenClipping()
 }
 
 
+/*!	The bounds without the children (unless the view draws on them). As with
+	the screen clipping, this is only called by who may change the view: the
+	window's thread, or any thread with all windows locked.
+*/
+const BRegion&
+View::_LocalClipping() const
+{
+	if (fLocalClippingValid)
+		return fLocalClipping;
+
+	// the clipping spans over the bounds area
+	const clipping_rect bounds = (clipping_rect)Bounds();
+	fLocalClipping.Set(bounds);
+	fLocalClippingValid = true;
+
+	// if this view does not draw over children,
+	// exclude all children from the clipping
+	if (FirstChild() == NULL || (fFlags & B_DRAW_ON_CHILDREN) != 0)
+		return fLocalClipping;
+
+	std::vector<clipping_rect> frames;
+	for (View* child = FirstChild(); child; child = child->NextSibling()) {
+		if (!child->IsVisible()
+			|| (child->fFlags & B_TRANSPARENT_BACKGROUND) != 0) {
+			continue;
+		}
+		const clipping_rect frame = (clipping_rect)child->Frame();
+		if (frame.left <= bounds.right && frame.right >= bounds.left
+			&& frame.top <= bounds.bottom && frame.bottom >= bounds.top) {
+			frames.push_back(frame);
+		}
+	}
+
+	if (!frames.empty()) {
+		BRegion childrenRegion;
+		include_rects(childrenRegion, &frames[0], frames.size());
+		fLocalClipping.Exclude(&childrenRegion);
+	}
+
+	return fLocalClipping;
+}
+
+
 BRegion&
 View::_ScreenClipping(const BRegion* windowContentClipping, bool force) const
 {
 	if (!fScreenClippingValid || force) {
-		fScreenClipping = fLocalClipping;
+		fScreenClipping = _LocalClipping();
 		LocalToScreenTransform().Apply(&fScreenClipping);
 
 		// see if parts of our bounds are hidden underneath
