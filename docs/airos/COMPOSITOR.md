@@ -1527,6 +1527,87 @@ changes every pixel for its full-layer workload so sparse transfers
 no longer invalidate its full-upload check. On the Radeon, GTX 1070
 and Pi V3D the Vulkan test matched 10,087,704 reference pixels each.
 
+## Direct polling and workspace slides, 25 December 2026
+
+On a Pi 4 at 3840×2160, 60 Hz and 200% scale, a trace with Summit open
+showed polls spending 24–35 ms checking a large, mostly quiet direct
+window. Repainting the remaining edge rectangles often took only 30 µs.
+A workspace slide spent another 20–47 ms moving the incoming strip and
+copying the outgoing snapshot in a separate pass.
+
+The buffered compositor now skips comparisons inside queued damage.
+Pixels exposed by a move will be repainted and the old contents of those
+pixels cannot establish that the underlying client drew. Outside the queued
+area, compare opaque pixels with the refreshed display mirror using the
+same clipped row comparison as the Vulkan source cache. Keep checking
+through translucent layers at the active rate. Conservative edge repaints
+alone no longer restart the 250 ms activity timer. A queued redraw can take
+priority over a quiet poll for one additional refresh. Further redraws
+cannot keep extending that deadline. Synchronous captures still poll.
+
+Run `vulkan_compositor_test --mirror-bench` for 40 comparisons of a
+3600×2000 rectangle in two 3840-pixel strides, alternating one and four
+readers. This mode needs no Vulkan device. Times below are medians in ms.
+The CPU column includes all threads.
+
+| Host | One reader | Four readers | CPU, one / four |
+| --- | ---: | ---: | ---: |
+| Pi 4 | 21.51 | 24.17 | 21.51 / 93.89 |
+| Framework Desktop, Radeon 8060S | 1.53 | 0.58 | 1.54 / 1.97 |
+| X399, GTX 1070 | 3.57 | 1.56 | 3.58 / 6.10 |
+
+The mirror scan stays serial. Vulkan retains its existing device-specific
+worker choices. The three devices each matched 10,087,704 reference pixels,
+including translated strips. The padded mirror and upload comparisons
+agreed on unaligned clips and edits spanning worker boundaries.
+
+CPU workspace slides now draw incoming layers at their translated positions
+and copy the outgoing snapshot in the same destination bands. Each frame
+advances the 210 ms slide by up to 70 ms. When 315 ms have elapsed,
+the compositor goes straight to the destination. Run
+`compositor_transition_test --vertical` on a desktop with two or more
+workspace rows. Add `--rpi-display` on the Pi. The display test counts
+samples, which can include repeated frames.
+
+The Pi 4 ran build 4629 with the updated app_server, direct GLES and
+the same HDMI mode throughout. The baseline used an instrumented server
+from `e9674c11c4`. The timed runs post one event at a time and wait for
+its pixels in the display buffer. Times are milliseconds from posting to
+visible pixels. They include scheduling and presentation, so they do
+not measure sustained frame rate. The background workload was a restored
+Summit session with a large direct window. Its activity can vary.
+
+| Workload | Baseline median with Summit | New median with Summit | New p95 with Summit | New median without Summit |
+| --- | ---: | ---: | ---: | ---: |
+| Translucent move, two sets of 40 | 87.41 / 85.61 | 25.56 / 25.53 | 59.28 / 59.29 | 25.23 |
+| Cell update, 64 | 60.43 | 15.21 | 52.11 | 9.41 |
+| Scroll redraw, 64 | 56.17 | 21.25 | 61.99 | 11.60 |
+| Small window move, 64 | 56.20 | 15.00 | 51.54 | 10.89 |
+
+The 33 ms target holds for the medians. A full comparison can still
+delay a frame. The 16.7 ms target remains out of reach for the larger
+moves. The translucent test moved a 401×301 logical window between two
+positions 200 units apart over an opaque window. It checked the blended
+and exposed pixels, then verified native and logical captures. Use
+`compositor_latency_test` for the other three workloads.
+
+The Pi 4 passed all four quiet desktop runs of minimize, restore,
+workspace switching, interruption and Show All, two per axis. All 120
+direct clip captures matched with Summit open. Idle writes before,
+under and after a translucent overlay, UI colors and both GLES pitches
+also passed. With Summit open, transitions still sometimes missed
+motion samples or had different pixel counts at the 750 ms endpoint.
+This also happened on the baseline. Two additional checks, one per
+axis, saw part of the old workspace at 750 ms. The sampled window
+pixels matched on both checks 600 ms later. The busy desktop still
+needs work on the delay between requesting a switch and seeing it
+finish.
+
+Both architectures built. QEMU on arm64 and x86-64 sometimes missed
+intermediate samples while showing the expected final pixels. Reruns
+passed both axes, including 150% scale on x86-64. No Intel hardware
+result was available for this run.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
