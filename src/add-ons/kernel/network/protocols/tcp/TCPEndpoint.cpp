@@ -1093,7 +1093,7 @@ TCPEndpoint::SendData(net_buffer *buffer)
 
 	while (left > 0) {
 		// (an SO_SNDLOWAT of 0 still needs room for a byte to go on)
-		while (fSendQueue.Free() < min_c(
+		while (_SendQueueFree() < min_c(
 				max_c((size_t)socket->send.low_water_mark, (size_t)1),
 				fSendQueue.Size())) {
 			// initiate a send before waiting
@@ -1113,7 +1113,7 @@ TCPEndpoint::SendData(net_buffer *buffer)
 				return EPIPE;
 		}
 
-		size_t size = fSendQueue.Free();
+		size_t size = _SendQueueFree();
 		if (size < left) {
 			// we need to split the original buffer
 			net_buffer* clone = gBufferModule->clone(buffer, false);
@@ -1257,8 +1257,12 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 		if (fReceiveQueue.Available() > 0) {
 			if (fReceiveQueue.Available() >= dataNeeded
 				|| (fReceiveQueue.PushedData() > 0
-					&& fReceiveQueue.PushedData() >= fReceiveQueue.Available()))
+					&& fReceiveQueue.PushedData() >= fReceiveQueue.Available())
+				|| (fReceiveQueue.IsContiguous()
+					&& _ReceiveQueueFree() < fReceiveMaxSegmentSize)) {
+				// (in the last case, no more fits into the queue)
 				break;
+			}
 		} else if (fState == FINISH_RECEIVED) {
 			// ``If no text is awaiting delivery, the RECEIVE will
 			//   get a Connection closing''.
@@ -1873,7 +1877,7 @@ TCPEndpoint::_MarkEstablished()
 		release_sem_etc(fAcceptSemaphore, 1, B_DO_NOT_RESCHEDULE);
 
 	fSendCondition.NotifyAll();
-	gSocketModule->notify(socket, B_SELECT_WRITE, fSendQueue.Free());
+	gSocketModule->notify(socket, B_SELECT_WRITE, _SendQueueFree());
 }
 
 
@@ -2496,7 +2500,8 @@ TCPEndpoint::_UpdateSendBuffer()
 	if (target <= fSendQueue.Size())
 		return;
 
-	if (low_resource_state(B_KERNEL_RESOURCE_MEMORY) != B_NO_LOW_RESOURCE)
+	if (low_resource_state(B_KERNEL_RESOURCE_MEMORY) != B_NO_LOW_RESOURCE
+		|| BufferQueue::IsMemoryTight())
 		return;
 
 	fSendQueue.SetMaxBytes(target);
@@ -2560,7 +2565,8 @@ TCPEndpoint::_UpdateReceiveBuffer()
 	fReceiveSizingReference = fReceiveNext;
 
 	// TODO: add low_resource hook to reduce window sizes.
-	if (low_resource_state(B_KERNEL_RESOURCE_MEMORY) != B_NO_LOW_RESOURCE)
+	if (low_resource_state(B_KERNEL_RESOURCE_MEMORY) != B_NO_LOW_RESOURCE
+		|| BufferQueue::IsMemoryTight())
 		return;
 
 	// Target a window large enough to fit one second of traffic.
@@ -2634,7 +2640,8 @@ TCPEndpoint::_NotifyReader()
 void
 TCPEndpoint::_NotifyWriter()
 {
-	if (fSendQueue.Free() >= net_socket_send_low_water(socket))
+	const size_t free = _SendQueueFree();
+	if (free >= net_socket_send_low_water(socket))
 		fSendCondition.NotifyAll();
 	gSocketModule->notify(socket, B_SELECT_WRITE, _SendSpace());
 }
@@ -2645,13 +2652,45 @@ TCPEndpoint::_NotifyWriter()
 	still change its mind about what to send next.
 */
 size_t
-TCPEndpoint::_SendSpace() const
+TCPEndpoint::_SendSpace()
 {
 	if (fNotSentLowWaterMark != 0
 		&& fSendQueue.Available(fSendMax) >= fNotSentLowWaterMark)
 		return 0;
 
-	return fSendQueue.Free();
+	return _SendQueueFree();
+}
+
+
+/*!	What the receive queue has room for: less than its size allows for when
+	memory is tight, but always enough for SO_RCVLOWAT. Nothing that would be
+	refused, see BufferQueue::MemoryExceeded().
+*/
+size_t
+TCPEndpoint::_ReceiveQueueFree() const
+{
+	const size_t minimum = socket->receive.low_water_mark;
+	if (fReceiveQueue.MemoryExceeded(true, minimum))
+		return 0;
+
+	// What waits behind a gap lies within the window.
+	const size_t size = fReceiveQueue.CurrentSize(minimum);
+	const size_t used = fReceiveQueue.Available();
+	return size > used ? size - used : 0;
+}
+
+
+/*!	What the send queue has room for: less than its size allows for when memory
+	is tight, but always enough for SO_SNDLOWAT once everything is
+	acknowledged. Tells the socket about it, too, which decides by the size of
+	the queue when it is writable.
+*/
+size_t
+TCPEndpoint::_SendQueueFree()
+{
+	const size_t size = fSendQueue.CurrentSize(socket->send.low_water_mark);
+	socket->send_size_limit = size;
+	return size > fSendQueue.Used() ? size - fSendQueue.Used() : 0;
 }
 
 
@@ -2939,6 +2978,12 @@ TCPEndpoint::_ListenReceive(tcp_segment_header& segment, net_buffer* buffer)
 
 	// TODO: drop broadcast/multicast
 
+	if (!BufferQueue::CanAddConnection()) {
+		// The peer tries again. The connections there are come first.
+		NET_STAT_INC(gStackModule, tcp_connections_refused);
+		return DROP;
+	}
+
 	// spawn new endpoint for accept()
 	net_socket* newSocket;
 	if (gSocketModule->spawn_pending_socket(socket, &newSocket) < B_OK) {
@@ -3112,7 +3157,8 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		} else if (segment.acknowledge == fSendUnacknowledged
 			&& fReceiveQueue.IsContiguous()
 			&& fReceiveQueue.Free() >= segmentLength
-			&& !fReceiveQueue.MemoryExceeded(true)
+			&& !fReceiveQueue.MemoryExceeded(true,
+				socket->receive.low_water_mark)
 			&& (fFlags & FLAG_NO_RECEIVE) == 0) {
 			if (_AddData(segment, buffer))
 				_NotifyReader();
@@ -3445,15 +3491,20 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 	const bool inSequence = segment.sequence <= fReceiveNext;
 	// (What nobody will read isn't queued, but still acknowledged below.)
 	const bool memoryExceeded = bufferSize > 0 && _ShouldReceive()
-		&& fReceiveQueue.MemoryExceeded(inSequence);
+		&& fReceiveQueue.MemoryExceeded(inSequence,
+			socket->receive.low_water_mark);
 
 	if ((bufferSize > 0 || (segment.flags & TCP_FLAG_FINISH) != 0)
 		&& _ShouldReceive() && !memoryExceeded)
 		notify = _AddData(segment, buffer);
 	else if (memoryExceeded) {
-		if (inSequence)
+		if (inSequence) {
 			NET_STAT_INC(gStackModule, tcp_out_of_window_drops);
-		else
+			// Take back the window: the peer then waits for the update that
+			// is sent once the application has read something, instead of
+			// trying again after longer and longer timeouts.
+			fReceiveMaxAdvertised = fReceiveNext;
+		} else
 			NET_STAT_INC(gStackModule, tcp_out_of_order_drops);
 		action = (action & ~KEEP) | DROP | IMMEDIATE_ACKNOWLEDGE;
 		segment.flags &= ~TCP_FLAG_FINISH;
@@ -3722,10 +3773,18 @@ TCPEndpoint::_PrepareSendSegment()
 		fDuplicateSackLeft = fDuplicateSackRight;
 	}
 
-	size_t availableBytes = fReceiveQueue.Free();
-	// window size must remain same for duplicate acknowledgements
-	if (!fReceiveQueue.IsContiguous())
-		availableBytes = (fReceiveMaxAdvertised - fReceiveNext).Number();
+	size_t availableBytes = _ReceiveQueueFree();
+	if (fReceiveNext < fReceiveMaxAdvertised) {
+		const size_t offered = (fReceiveMaxAdvertised - fReceiveNext).Number();
+		if (!fReceiveQueue.IsContiguous()) {
+			// window size must remain same for duplicate acknowledgements
+			availableBytes = offered;
+		} else {
+			// when memory is tight, don't take back what the peer was offered
+			availableBytes = max_c(availableBytes,
+				min_c(fReceiveQueue.Free(), offered));
+		}
+	}
 	segment.SetAdvertisedWindow(availableBytes, fReceiveWindowShift);
 
 	segment.acknowledge = fReceiveNext.Number();
@@ -3892,9 +3951,11 @@ TCPEndpoint::_ShouldSendSegment(tcp_segment_header& segment, uint32 length,
 
 		// if the window opened by at least the maximum segment size, or half
 		// the maximum buffer size, we send a window update (RFC 1122,
-		// 4.2.3.3: min(RCV.BUFF/2, Eff.snd.MSS))
-		if (window >= fReceiveMaxSegmentSize
-			|| window >= (socket->receive.buffer_size >> 1))
+		// 4.2.3.3: min(RCV.BUFF/2, Eff.snd.MSS)); the buffer can be smaller
+		// than a segment when memory is tight
+		const size_t size = min_c((size_t)socket->receive.buffer_size,
+			fReceiveQueue.CurrentSize(socket->receive.low_water_mark));
+		if (window >= fReceiveMaxSegmentSize || window >= (size >> 1))
 			return true;
 	}
 

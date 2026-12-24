@@ -180,6 +180,7 @@ net_socket_private::net_socket_private()
 	linger = 0;
 	bound_to_device = 0;
 	error = 0;
+	send_size_limit = 0;
 
 	address.ss_len = 0;
 	peer.ss_len = 0;

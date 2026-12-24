@@ -302,6 +302,7 @@ dump_endpoints(int argc, char** argv)
 		if (manager != NULL)
 			manager->Dump();
 	}
+	BufferQueue::DumpMemory();
 
 	return 0;
 }
@@ -911,6 +912,7 @@ tcp_init()
 {
 	rw_lock_init(&sEndpointManagersLock, "endpoint managers");
 	net_secret_init(gTCPSecret);
+	BufferQueue::InitMemoryLimits();
 
 	status_t status = gStackModule->register_domain_protocols(AF_INET,
 		SOCK_STREAM, 0,

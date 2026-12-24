@@ -79,7 +79,9 @@ public:
 
 private:
 			void		_StartPersistTimer();
-			size_t		_SendSpace() const;
+			size_t		_SendSpace();
+			size_t		_SendQueueFree();
+			size_t		_ReceiveQueueFree() const;
 			void		_FillInfo(tcp_info& info) const;
 			void		_EnterTimeWait();
 			void		_UpdateTimeWait();

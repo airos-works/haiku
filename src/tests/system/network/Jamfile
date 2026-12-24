@@ -79,6 +79,9 @@ SimpleTest tcp_restart_test : tcp_restart_test.cpp
 SimpleTest tcp_reconnect_test : tcp_reconnect_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest tcp_memory_limit_test : tcp_memory_limit_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest socket_list_test : socket_list_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
