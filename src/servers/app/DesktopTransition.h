@@ -42,11 +42,13 @@ public:
 			uint64				SourcePixels(const ScaledLayers& scaled) const;
 			void				DrawSlideBand(RenderingBuffer* target, BRect band) const;
 			bool				Draw(RenderingBuffer* target, const ScaledLayers& scaled,
-									VulkanCompositor* gpu, uint32& commands) const;
+									VulkanCompositor* gpu, uint32& commands,
+									const BRect* band = NULL) const;
 
 	static	bool				DrawWindow(RenderingBuffer* target, Window* window,
 									BRect source, BRect destination, uint8 alpha,
-									VulkanCompositor* gpu, uint32& commands);
+									VulkanCompositor* gpu, uint32& commands,
+									const BRect* band = NULL);
 
 private:
 			enum Kind { kNone, kWorkspace, kMinimize, kRestore, kOpen, kClose };
@@ -54,6 +56,7 @@ private:
 				int32			token;
 				bigtime_t		requested;
 				bigtime_t		start;
+				bigtime_t		elapsed;
 			};
 			bool				_PrepareRestores(Desktop* desktop, bigtime_t now,
 									ScaledLayers& scaled);
@@ -66,7 +69,7 @@ private:
 			std::vector<Restore> fRestores;
 			BRect				fBounds;
 			bigtime_t			fStart = 0;
-			bigtime_t			fSlideElapsed = 0;
+			bigtime_t			fElapsed = 0;
 			uint64				fRevision = 0;
 			MallocBuffer*		fSnapshot = NULL;
 			BRegion				fRegion;

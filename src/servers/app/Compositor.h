@@ -160,7 +160,8 @@ private:
 									BRect& backdrop);
 			void				_PrepareGlass(BRegion& damage, BRect bounds,
 									std::vector<Glass>& glass);
-			void				_DrawGlassBands(const BRegion& damage, BRegion& background);
+			void				_DrawGlassBands(const BRegion& damage, BRegion& background,
+									const DesktopTransition::ScaledLayers& scaled);
 			void				_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 									const std::vector<Glass>* glass = NULL);
 			bool				_DrawPi(const BRegion& damage);
@@ -250,6 +251,7 @@ private:
 			sem_id				fHelpDoneSem;
 			RenderingBuffer*	fBandTarget;
 			const BRegion*		fBandBackground;
+			const DesktopTransition::ScaledLayers* fBandScaled = NULL;
 			rgb_color			fBandColor;
 			size_t				fBandLayerCount;
 			size_t				fBandFirstLayer = 0;

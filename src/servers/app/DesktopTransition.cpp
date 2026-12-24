@@ -59,6 +59,7 @@ DesktopTransition::Cancel()
 	fSnapshot = NULL;
 	fKind = kNone;
 	fStart = 0;
+	fElapsed = 0;
 	fFrame = BRect();
 	fOffset = BPoint(0, 0);
 	fRegion.MakeEmpty();
@@ -109,7 +110,10 @@ DesktopTransition::StartWorkspace(Desktop* desktop, int32 destination)
 	fWorkspace = destination;
 	fFrame = fBounds;
 	fKind = kWorkspace;
-	fSlideElapsed = 0;
+	// Count the outgoing snapshot and workspace setup against the slide.
+	// On a large display they can take several refreshes, and the screen
+	// already shows the old workspace at the start of that work.
+	fStart = system_time();
 	return fSnapshot;
 }
 
@@ -136,7 +140,7 @@ DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring,
 	if (restoring && fKind == kRestore && fWorkspace == desktop->CurrentWorkspace()
 		&& fBounds == (BRect)target->Bounds()) {
 		if (!IsRestoring(window))
-			fRestores.push_back({window->ServerWindow()->ServerToken(), system_time(), 0});
+			fRestores.push_back({window->ServerWindow()->ServerToken(), system_time(), 0, 0});
 		return;
 	}
 
@@ -161,7 +165,7 @@ DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring,
 	}
 
 	if (restoring) {
-		fRestores.push_back({window->ServerWindow()->ServerToken(), system_time(), 0});
+		fRestores.push_back({window->ServerWindow()->ServerToken(), system_time(), 0, 0});
 		fKind = lifecycle ? kOpen : kRestore;
 		return;
 	}
@@ -174,6 +178,9 @@ DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring,
 	fSource = window->CompositeRegion().Frame() & buffer.Frame() & fBounds;
 	if (buffer.InitCheck() != B_OK || !_Allocate(fSource))
 		return;
+	// The original size is already visible during the snapshot.
+	if (!lifecycle)
+		fStart = system_time();
 	fRegion = window->CompositeRegion();
 	for (uint32 y = 0; y < fSnapshot->Height(); y++) {
 		memcpy((uint8*)fSnapshot->Bits() + y * fSnapshot->BytesPerRow(),
@@ -194,6 +201,18 @@ DesktopTransition::IsRestoring(Window* window) const
 			return true;
 	}
 	return false;
+}
+
+
+// A slow redraw should still show motion. Limit a single step and then
+// catch up with the clock. Never replay an animation after a long stall.
+static bigtime_t
+advance(bigtime_t elapsed, bigtime_t duration, int steps, bigtime_t& previous)
+{
+	if (elapsed < duration + duration / 2)
+		elapsed = std::min(elapsed, previous + duration / steps);
+	previous = elapsed;
+	return elapsed;
 }
 
 
@@ -287,7 +306,10 @@ DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
 			}
 		}
 		bigtime_t duration = fKind == kOpen ? kLifecycleTime : kZoomTime;
-		float t = std::min(1.0f, float(now - it->start) / duration);
+		bigtime_t elapsed = now - it->start;
+		if (fKind == kRestore)
+			elapsed = advance(elapsed, duration, 2, it->elapsed);
+		float t = std::min(1.0f, float(elapsed) / duration);
 		moving |= t < 1;
 		uint8 alpha;
 		BRect frame = fKind == kOpen ? lifecycle_frame(source, 1 - ease(t), alpha)
@@ -313,15 +335,16 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 	if (fStart == 0)
 		fStart = now;
 	bigtime_t elapsed = now - fStart;
-	if (fKind == kWorkspace && elapsed < kSlideTime + kSlideTime / 2) {
-		// A slow first redraw can otherwise jump from the old desktop
-		// straight to the new one. Limit a single step, then catch up to
-		// the clock. Never replay a stale slide after a long stall.
-		elapsed = std::min(elapsed, fSlideElapsed + kSlideTime / 3);
-		fSlideElapsed = elapsed;
-	}
 	bigtime_t duration = fKind == kWorkspace ? kSlideTime
 		: (fKind == kClose ? kLifecycleTime : kZoomTime);
+	if (fKind == kWorkspace || fKind == kMinimize) {
+		bool first = fElapsed == 0;
+		elapsed = advance(elapsed, duration, fKind == kWorkspace ? 3 : 2, fElapsed);
+		// Charge at most one step for setup. Leave time for incoming
+		// windows to paint before the animation finishes.
+		if (first)
+			fStart = now - elapsed;
+	}
 	bool live = fKind == kRestore || fKind == kOpen;
 	if (fBounds != (BRect)target->Bounds() || fWorkspace != desktop->CurrentWorkspace()
 		|| !can_animate(desktop) || (!live && elapsed >= duration)) {
@@ -422,7 +445,7 @@ DesktopTransition::_Slide(GPU* gpu, uint32& commands) const
 static bool
 draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect frame,
 	uint64 key, uint64 revision, const BRegion& region, BRect source, BRect destination,
-	uint8 alpha, GPU* gpu, uint32& commands)
+	uint8 alpha, GPU* gpu, uint32& commands, const BRect* band)
 {
 	uint32_t offset = 0;
 	int32 pitch = frame.IntegerWidth() + 1;
@@ -443,7 +466,7 @@ draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect fram
 		if (!r.IsValid())
 			continue;
 		BRect to(mapX(r.left), mapY(r.top), mapX(r.right + 1) - 1, mapY(r.bottom + 1) - 1);
-		if (!to.IsValid())
+		if (!to.IsValid() || (band && !band->Intersects(to)))
 			continue;
 		int32 sx = r.left - frame.left;
 		int32 sy = r.top - frame.top;
@@ -475,7 +498,11 @@ draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect fram
 			for (int32 x = 0; x < width; x++)
 				columns[x] = int64(2 * x + 1) * sw / (2 * width);
 		}
-		for (int32 y = 0; y < height; y++) {
+		// Clip the destination loop, not the mapping. Adjacent workers
+		// must sample the same rows as a single pass over the whole zoom.
+		int32 first = band ? std::max(0, int32(band->top - to.top)) : 0;
+		int32 last = band ? std::min(height, int32(band->bottom - to.top) + 1) : height;
+		for (int32 y = first; y < last; y++) {
 			int32 row = sy + int64(2 * y + 1) * sh / (2 * height);
 			const uint32* src = (const uint32*)((const uint8*)bits + row * stride) + sx;
 			uint32* dst = (uint32*)((uint8*)target->Bits()
@@ -505,31 +532,31 @@ draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect fram
 
 bool
 DesktopTransition::DrawWindow(RenderingBuffer* target, Window* window, BRect source,
-	BRect destination, uint8 alpha, GPU* gpu, uint32& commands)
+	BRect destination, uint8 alpha, GPU* gpu, uint32& commands, const BRect* band)
 {
 	const WindowBufferHWInterface* interface = window->BufferInterface();
 	const WindowBuffer& buffer = interface->Buffer();
 	BRect frame = buffer.Frame();
 	return draw_scaled(target, buffer.PixelAt(frame.left, frame.top), buffer.BytesPerRow(),
 		frame, buffer.Area(), buffer.HasScreenLayout() ? 0 : interface->Revision(),
-		window->CompositeRegion(), source, destination, alpha, gpu, commands);
+		window->CompositeRegion(), source, destination, alpha, gpu, commands, band);
 }
 
 
 bool
 DesktopTransition::Draw(RenderingBuffer* target, const ScaledLayers& scaled,
-	GPU* gpu, uint32& commands) const
+	GPU* gpu, uint32& commands, const BRect* band) const
 {
 	if (fKind == kWorkspace)
 		return gpu == NULL || _Slide(gpu, commands);
 	for (const ScaledLayer& layer : scaled) {
 		if (!DrawWindow(target, layer.window, layer.source, layer.frame, layer.alpha,
-				gpu, commands))
+				gpu, commands, band))
 			return false;
 	}
 	if (fKind == kMinimize || fKind == kClose) {
 		return draw_scaled(target, fSnapshot->Bits(), fSnapshot->BytesPerRow(), fSource,
-			kSnapshotKey, fRevision, fRegion, fSource, fFrame, fAlpha, gpu, commands);
+			kSnapshotKey, fRevision, fRegion, fSource, fFrame, fAlpha, gpu, commands, band);
 	}
 	return true;
 }

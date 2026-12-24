@@ -967,9 +967,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 			remaining = screenDamage = full;
 			_BuildLayers(target, remaining, &glass);
 		}
-		_DrawGlassBands(screenDamage, remaining);
-		uint32 commands = 0;
-		fTransition.Draw(target, scaled, NULL, commands);
+		_DrawGlassBands(screenDamage, remaining, scaled);
 		_DrawSnapPreview(target, NULL);
 	}
 	if (!fPendingPresent.CountRects())
@@ -1381,7 +1379,8 @@ Compositor::_PrepareGlass(BRegion& damage, BRect bounds, std::vector<Glass>& gla
 // Join all workers before filtering, then continue with the next span of
 // layers. Each filter sees the fully assembled image below its own window.
 void
-Compositor::_DrawGlassBands(const BRegion& damage, BRegion& background)
+Compositor::_DrawGlassBands(const BRegion& damage, BRegion& background,
+	const DesktopTransition::ScaledLayers& scaled)
 {
 	for (size_t i = fBandLayerCount; i-- > 0;) {
 		BRect area = fLayers[i]->blur;
@@ -1397,7 +1396,11 @@ Compositor::_DrawGlassBands(const BRegion& damage, BRegion& background)
 		BackdropBlur::Apply(bits, area.IntegerWidth() + 1, area.IntegerHeight() + 1, pitch);
 	}
 	fBandFirstLayer = 0;
+	// Apply zooms only on the last pass, after all backdrop filters.
+	// The workers finish before this frame's window references expire.
+	fBandScaled = &scaled;
 	_DrawBands(damage);
+	fBandScaled = NULL;
 }
 
 
@@ -1730,6 +1733,11 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 			_Copy(target, window, part);
 		else
 			_Blend(target, window, part, layer->alpha);
+	}
+
+	if (fBandScaled != NULL) {
+		uint32 commands = 0;
+		fTransition.Draw(fBandTarget, *fBandScaled, NULL, commands, &band);
 	}
 }
 
