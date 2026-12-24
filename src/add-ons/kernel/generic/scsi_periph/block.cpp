@@ -719,6 +719,14 @@ trim_writesame10(scsi_periph_device_info* device, scsi_ccb* request,
 		uint64 maxLength = min_c(device->max_unmap_lba_count,
 				WS10_MAX_BLOCK_COUNT_VALUE);
 		while (length > 0) {
+			if (lba > WS10_MAX_LBA_VALUE) {
+				// The rest cannot be addressed: the LBA would start over at the
+				// beginning of the device, and erase what is there.
+				SHOW_ERROR0(1, "LBA value is too large!"
+					" The rest of this unmap range will be skipped.");
+				break;
+			}
+
 			uint64 trimLength = min_c(length, maxLength);
 			if (trimLength == 0) {
 				SHOW_ERROR0(1,

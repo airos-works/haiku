@@ -42,6 +42,7 @@
 
 #include "MountServer.h"
 #include "NetworkShares.h"
+#include "VolumeTrimmer.h"
 
 #include "Utilities.h"
 
@@ -378,7 +379,9 @@ AutoMounter::AutoMounter()
 	fNormalMode(kRestorePreviousVolumes),
 	fRemovableMode(kAllVolumes),
 	fEjectWhenUnmounting(true),
-	fNetworkShares(NULL)
+	fTrimVolumes(true),
+	fNetworkShares(NULL),
+	fVolumeTrimmer(NULL)
 {
 	set_thread_priority(Thread(), B_LOW_PRIORITY);
 
@@ -390,6 +393,14 @@ AutoMounter::AutoMounter()
 			delete fNetworkShares;
 			fNetworkShares = NULL;
 		}
+
+		fVolumeTrimmer = new(std::nothrow) VolumeTrimmer;
+		if (fVolumeTrimmer != NULL && fVolumeTrimmer->Init() != B_OK) {
+			delete fVolumeTrimmer;
+			fVolumeTrimmer = NULL;
+		}
+		if (fVolumeTrimmer != NULL)
+			fVolumeTrimmer->SetEnabled(fTrimVolumes);
 	} else {
 		// defeat automounter in safe mode, don't even care about the settings
 		fNormalMode = kNoVolumes;
@@ -408,6 +419,7 @@ AutoMounter::~AutoMounter()
 	BDiskDeviceRoster().StopWatching(this);
 	stop_watching_network(this);
 
+	delete fVolumeTrimmer;
 	delete fNetworkShares;
 }
 
@@ -457,6 +469,9 @@ AutoMounter::MessageReceived(BMessage* message)
 			_UpdateSettingsFromMessage(message);
 			_GetSettings(&fSettings);
 			_WriteSettings();
+
+			if (fVolumeTrimmer != NULL)
+				fVolumeTrimmer->SetEnabled(fTrimVolumes);
 
 			if (rescanNow)
 				_MountVolumes(fNormalMode, fRemovableMode);
@@ -980,6 +995,11 @@ AutoMounter::_UpdateSettingsFromMessage(BMessage* message)
 	bool eject;
 	if (message->FindBool("ejectWhenUnmounting", &eject) == B_OK)
 		fEjectWhenUnmounting = eject;
+
+	// weekly TRIM
+	bool trim;
+	if (message->FindBool("trimVolumes", &trim) == B_OK)
+		fTrimVolumes = trim;
 }
 
 
@@ -1000,6 +1020,7 @@ AutoMounter::_GetSettings(BMessage *message)
 	message->AddBool("autoMountAllBFS", bfs);
 
 	message->AddBool("ejectWhenUnmounting", fEjectWhenUnmounting);
+	message->AddBool("trimVolumes", fTrimVolumes);
 
 	// Save mounted volumes so we can optionally mount them on next
 	// startup

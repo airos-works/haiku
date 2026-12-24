@@ -114,8 +114,10 @@ public:
 								block_run& run);
 			status_t		Allocate(Transaction& transaction, Inode* inode,
 								off_t numBlocks, block_run& run,
-								uint16 minimum = 1, off_t needed = 0);
-			status_t		Free(Transaction& transaction, block_run run);
+								uint16 minimum = 1, off_t needed = 0,
+								bool forFileData = false);
+			status_t		Free(Transaction& transaction, block_run run,
+								freed_blocks_type type = FREED_METADATA);
 			void			SetCheckingThread(thread_id thread)
 								{ fCheckingThread = thread; }
 			bool			IsCheckingThread() const
@@ -222,17 +224,17 @@ Volume::AllocateForInode(Transaction& transaction, const block_run* parent,
 
 inline status_t
 Volume::Allocate(Transaction& transaction, Inode* inode, off_t numBlocks,
-	block_run& run, uint16 minimum, off_t needed)
+	block_run& run, uint16 minimum, off_t needed, bool forFileData)
 {
 	return fBlockAllocator.Allocate(transaction, inode, numBlocks, run,
-		minimum, needed);
+		minimum, needed, forFileData);
 }
 
 
 inline status_t
-Volume::Free(Transaction& transaction, block_run run)
+Volume::Free(Transaction& transaction, block_run run, freed_blocks_type type)
 {
-	return fBlockAllocator.Free(transaction, run);
+	return fBlockAllocator.Free(transaction, run, type);
 }
 
 

@@ -39,7 +39,8 @@ public:
 
 			status_t		FlushLogIfChanged(off_t blockNumber);
 			status_t		FlushLogAndBlocks();
-			status_t		FlushLogAndLockJournal();
+			status_t		FlushLogAndLockJournal(bool flushBlocks = true);
+			status_t		ReleaseFreedBlocks(bool alreadyLocked = false);
 
 			Volume*			GetVolume() const { return fVolume; }
 			int32			TransactionID() const { return fTransactionID; }
@@ -59,7 +60,9 @@ private:
 			status_t		_FlushLog(bool canWait, bool flushBlocks,
 								bool alreadyLocked = false);
 			uint32			_TransactionSize() const;
+			uint32			_LogEntryLength(uint32 blockCount) const;
 			status_t		_WriteTransactionToLog();
+			status_t		_CommitTransaction();
 			status_t		_CheckRunArray(const run_array* array);
 			status_t		_ReplayRunArray(int32* start);
 			status_t		_TransactionDone(bool success);
@@ -70,7 +73,12 @@ private:
 								void* _journal);
 	static	status_t		_LogFlusher(void* _journal);
 			void			_SetUnwrittenTransactions(int32 count);
-			void			_FlushDriveCache();
+			status_t		_UpdateLogStart();
+			status_t		_RestoreSuperBlock();
+			status_t		_FlushDriveCache();
+			status_t		_MakeLogStartDurable();
+			status_t		_CommitError();
+			status_t		_ReleaseFreedBlocks();
 			uint32			_DurableFreeLogBlocks() const;
 
 private:
@@ -87,8 +95,19 @@ private:
 			int32			fDurableLogStart;
 				// the log start of a superblock that has reached the medium,
 				// guarded by fLock
+			int32			fFlushWorks;
+				// whether the drive ever accepted to flush its cache
+			bool			fSuperBlockUncertain;
+				// the medium may have a log end without an entry
+			bool			fCommitUncertain;
+				// the last entry may still be in the drive's cache only
+			uint8*			fLogBuffer;
 			mutex			fEntriesLock;
 			LogEntryList	fEntries;
+			int64			fNextEntrySequence;
+			int64			fFirstEntrySequence;
+				// of the entry at the log start in the superblock; both are
+				// guarded by fEntriesLock
 			bigtime_t		fTimestamp;
 			int32			fTransactionID;
 			bool			fHasSubtransaction;

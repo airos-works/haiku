@@ -408,6 +408,9 @@ public:
 			void				SkipDuplicates();
 
 			BPlusTree*			Tree() const { return fTree; }
+			bool				IsAtStart() const
+									{ return fCurrentNodeOffset
+										== BPLUSTREE_NULL; }
 
 #ifdef DEBUG
 			void				Dump();

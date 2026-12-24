@@ -11,8 +11,9 @@
 #include "block_cache.cpp"
 
 
-// block_cache.cpp's prefetcher uses the kernel I/O request API. These tests
-// never prefetch, so the API only has to link; any use is a test failure.
+// block_cache.cpp uses the kernel I/O request API to prefetch, and to write to
+// devices. These tests do neither, so the API only has to link; any use is a
+// test failure.
 IORequestChunk::IORequestChunk() {}
 IORequestChunk::~IORequestChunk() {}
 IORequest::IORequest() { panic("IORequest used in block_cache_test"); }
@@ -30,6 +31,26 @@ void
 IORequest::SetFinishedCallback(io_request_finished_callback, void*)
 {
 	panic("IORequest::SetFinishedCallback() used in block_cache_test");
+}
+
+status_t
+IORequest::Init(off_t, generic_addr_t, generic_size_t, bool, uint32)
+{
+	panic("IORequest::Init() used in block_cache_test");
+	return B_NOT_SUPPORTED;
+}
+
+status_t
+IORequest::Wait(uint32, bigtime_t)
+{
+	panic("IORequest::Wait() used in block_cache_test");
+	return B_NOT_SUPPORTED;
+}
+
+void*
+memalign_etc(size_t alignment, size_t size, uint32)
+{
+	return alignment == 0 ? malloc(size) : memalign(alignment, size);
 }
 
 status_t
@@ -670,8 +691,181 @@ test_block_cache_discard()
 
 	cache_end_transaction(gCache, id, NULL, NULL);
 	cache_sync_transaction(gCache, id);
+}
 
-	stop_test();
+
+/*!	Checks the blocks that a journal would write for the transaction. */
+void
+test_logged_blocks(int32 id, const off_t* numbers, int32 count,
+	const int32* expected, int32 line, bool mainOnly = false)
+{
+	int32 found = 0;
+	long cookie = 0;
+	off_t number;
+	void* data;
+	while (cache_next_block_in_transaction(gCache, id, mainOnly, &cookie,
+			&number, &data, NULL) == B_OK) {
+		int32 index = 0;
+		while (index < count && numbers[index] != number)
+			index++;
+		if (index == count)
+			error(line, "Block %lld must not be in the log!", number);
+		if (*(int32*)data != expected[index]) {
+			error(line, "Block %lld is 0x%lx in the log, should be 0x%lx!",
+				number, *(int32*)data, expected[index]);
+		}
+		found++;
+	}
+	if (found != count)
+		error(line, "%ld blocks in the log, should be %ld!", found, count);
+}
+
+
+void
+count_event(int32 id, int32 event, void* data)
+{
+	atomic_add((int32*)data, 1);
+}
+
+
+//!	For the tests that do not describe all blocks in gBlocks.
+void
+delete_cache()
+{
+	block_cache_delete(gCache, true);
+	gCache = NULL;
+}
+
+
+/*!	What a journal does when a transaction gets too large while an operation is
+	going on: it writes what was there before that operation, and goes on with
+	the rest in a new transaction.
+*/
+void
+test_detach_sub_transaction()
+{
+	start_test("Detach sub");
+
+	// block 0 is changed in both, 1 in the main one only, 2 in the sub
+	// transaction only, and 3 is new in the sub transaction
+	int32 id = cache_start_transaction(gCache);
+	for (int32 i = 0; i < 4; i++)
+		gBlocks[i].present = gBlocks[i].read = true;
+	gBlocks[3].read = false;
+
+	or_block(block_cache_get_writable(gCache, 0, id), BLOCK_CHANGED_IN_MAIN);
+	block_cache_put(gCache, 0);
+	or_block(block_cache_get_writable(gCache, 1, id), BLOCK_CHANGED_IN_MAIN);
+	block_cache_put(gCache, 1);
+
+	cache_start_sub_transaction(gCache, id);
+	TEST_TRANSACTION(id, 2, 2, 0);
+
+	or_block(block_cache_get_writable(gCache, 0, id), BLOCK_CHANGED_IN_SUB);
+	block_cache_put(gCache, 0);
+	or_block(block_cache_get_writable(gCache, 0, id), BLOCK_CHANGED_IN_SUB);
+	block_cache_put(gCache, 0);
+	or_block(block_cache_get_writable(gCache, 2, id), BLOCK_CHANGED_IN_SUB);
+	block_cache_put(gCache, 2);
+	or_block(block_cache_get_empty(gCache, 3, id), BLOCK_CHANGED_IN_SUB);
+	block_cache_put(gCache, 3);
+	TEST_TRANSACTION(id, 4, 2, 3);
+
+	const off_t mainBlockNumbers[] = { 0, 1 };
+	const int32 mainBlocks[] = {
+		1 | BLOCK_CHANGED_IN_MAIN, 2 | BLOCK_CHANGED_IN_MAIN
+	};
+	test_logged_blocks(id, mainBlockNumbers, 2, mainBlocks, __LINE__, true);
+
+	int32 written = 0;
+	int32 newID = cache_detach_sub_transaction(gCache, id, &count_event,
+		&written);
+	TEST_ASSERT(newID > id);
+	TEST_TRANSACTION(id, 2, 2, 0);
+	TEST_TRANSACTION(newID, 3, 0, 0);
+
+	// the detached transaction is finished with the state before the sub
+	// transaction
+	gBlocks[0].write = gBlocks[1].write = true;
+	cache_sync_transaction(gCache, id);
+	TEST_ASSERT(gBlocks[0].written && gBlocks[1].written);
+	TEST_ASSERT(!gBlocks[2].written && !gBlocks[3].written);
+	TEST_ASSERT(written == 1);
+
+	// The next sub transaction starts with everything unchanged
+	cache_start_sub_transaction(gCache, newID);
+	TEST_TRANSACTION(newID, 3, 3, 0);
+	or_block(block_cache_get_writable(gCache, 2, newID), BLOCK_CHANGED_IN_MAIN);
+	block_cache_put(gCache, 2);
+	TEST_TRANSACTION(newID, 3, 3, 1);
+	cache_abort_sub_transaction(gCache, newID);
+	TEST_TRANSACTION(newID, 3, 3, 0);
+
+	const off_t subBlockNumbers[] = { 0, 2, 3 };
+	const int32 subBlocks[] = {
+		1 | BLOCK_CHANGED_IN_MAIN | BLOCK_CHANGED_IN_SUB,
+		3 | BLOCK_CHANGED_IN_SUB,
+		BLOCK_CHANGED_IN_SUB
+	};
+	test_logged_blocks(newID, subBlockNumbers, 3, subBlocks, __LINE__);
+
+	gBlocks[2].write = gBlocks[3].write = true;
+	cache_end_transaction(gCache, newID, NULL, NULL);
+	cache_sync_transaction(gCache, newID);
+	TEST_ASSERT(gBlocks[2].written && gBlocks[3].written);
+	delete_cache();
+}
+
+
+/*!	A block that is freed and used again in a later operation of the same
+	transaction.
+*/
+void
+test_discard_and_reuse()
+{
+	start_test("Discard in main, reuse in sub, detach sub");
+
+	int32 id = cache_start_transaction(gCache);
+	gBlocks[0].present = gBlocks[0].read = true;
+	gBlocks[1].present = true;
+
+	or_block(block_cache_get_writable(gCache, 0, id), BLOCK_CHANGED_IN_MAIN);
+	block_cache_put(gCache, 0);
+	or_block(block_cache_get_empty(gCache, 1, id), BLOCK_CHANGED_IN_MAIN);
+	block_cache_put(gCache, 1);
+	block_cache_discard(gCache, 1, 1);
+
+	cache_start_sub_transaction(gCache, id);
+	set_block(block_cache_get_empty(gCache, 1, id), BLOCK_CHANGED_IN_SUB);
+	block_cache_put(gCache, 1);
+
+	int32 newID = cache_detach_sub_transaction(gCache, id, NULL, NULL);
+	TEST_TRANSACTION(newID, 1, 0, 0);
+
+	const off_t blockNumbers[] = { 1 };
+	const int32 blocks[] = { BLOCK_CHANGED_IN_SUB };
+	test_logged_blocks(newID, blockNumbers, 1, blocks, __LINE__);
+
+	gBlocks[0].write = gBlocks[1].write = true;
+	cache_end_transaction(gCache, newID, NULL, NULL);
+	cache_sync_transaction(gCache, newID);
+	TEST_ASSERT(gBlocks[0].written && gBlocks[1].written);
+	delete_cache();
+
+	start_test("Discard everything");
+
+	id = cache_start_transaction(gCache);
+	block_cache_get_empty(gCache, 0, id);
+	block_cache_put(gCache, 0);
+	block_cache_discard(gCache, 0, 1);
+
+	// Nothing is left that would be written, but whoever waits for the
+	// transaction to be done must be told
+	int32 written = 0;
+	cache_end_transaction(gCache, id, &count_event, &written);
+	cache_sync_transaction(gCache, id);
+	TEST_ASSERT(written == 1);
+	delete_cache();
 }
 
 
@@ -688,5 +882,9 @@ main(int argc, char** argv)
 	test_abort_transaction();
 	test_abort_sub_transaction();
 	test_block_cache_discard();
+	test_detach_sub_transaction();
+	test_discard_and_reuse();
+
+	printf("all tests passed\n");
 	return 0;
 }

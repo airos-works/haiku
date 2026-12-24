@@ -22,6 +22,7 @@ class InodeAllocator;
 class NodeGetter;
 class Transaction;
 class BlockRunBuffer;
+struct indirect_runs;
 
 
 
@@ -150,6 +151,8 @@ public:
 			status_t			FindBlockRun(off_t pos, block_run& run,
 									off_t& offset) const;
 
+			void				PrefetchTree();
+
 			status_t			ReadAt(off_t pos, uint8* buffer, size_t* length);
 			status_t			WriteAt(Transaction& transaction, off_t pos,
 									const uint8* buffer, size_t* length);
@@ -158,6 +161,7 @@ public:
 			status_t			SetFileSize(Transaction& transaction,
 									off_t size);
 			status_t			Append(Transaction& transaction, off_t bytes);
+			status_t			ReleaseFreedBlocks(Transaction& transaction);
 			status_t			TrimPreallocation(Transaction& transaction);
 			bool				NeedsTrimming() const;
 
@@ -166,6 +170,12 @@ public:
 
 			status_t			Free(Transaction& transaction);
 			status_t			Sync();
+
+			// file descriptors that use this node, or one of its attributes
+			void				Opened() { atomic_add(&fOpenCount, 1); }
+			void				Closed() { atomic_add(&fOpenCount, -1); }
+			bool				IsOpen()
+									{ return atomic_get(&fOpenCount) > 0; }
 
 			bfs_inode&			Node() { return fNode; }
 			const bfs_inode&	Node() const { return fNode; }
@@ -253,20 +263,26 @@ private:
 			size_t				_DoubleIndirectBlockLength() const;
 			status_t			_FreeStaticStreamArray(Transaction& transaction,
 									int32 level, block_run run, off_t size,
-									off_t offset, off_t& max);
+									off_t offset, off_t& max,
+									freed_blocks_type type);
 			status_t			_FreeStreamArray(Transaction& transaction,
 									block_run* array, uint32 arrayLength,
-									off_t size, off_t& offset, off_t& max);
+									off_t size, off_t& offset, off_t& max,
+									freed_blocks_type type);
 			status_t			_AllocateBlockArray(Transaction& transaction,
 									block_run& run, size_t length,
 									bool variableSize = false);
 			status_t			_GrowStream(Transaction& transaction,
 									off_t size);
 			status_t			_ShrinkStream(Transaction& transaction,
-									off_t size);
+									off_t size, freed_blocks_type type);
 			status_t			_AddBlockRun(Transaction& transaction,
 									data_stream* dataStream, block_run run,
 									off_t targetSize, int32* rest = NULL);
+
+			// finding the runs of the indirect range
+			const indirect_runs* _IndirectRuns() const;
+			void				_StreamChanged();
 
 			// moving the data stream
 			status_t			_WriteBufferedRuns(Transaction& transaction,
@@ -293,7 +309,9 @@ private:
 			Inode*				fAttributes;
 			void*				fCache;
 			void*				fMap;
+			int32				fOpenCount;
 			bfs_inode			fNode;
+			mutable indirect_runs* fIndirectRuns;
 
 			off_t				fOldSize;
 			off_t				fOldLastModified;

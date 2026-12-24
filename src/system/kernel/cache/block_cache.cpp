@@ -10,12 +10,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 
 #include <KernelExport.h>
 #include <fs_cache.h>
 
+#include <AutoDeleter.h>
 #include <condition_variable.h>
+#include <heap.h>
 #include <lock.h>
 #include <low_resource_manager.h>
 #include <slab/Slab.h>
@@ -70,6 +73,8 @@ typedef DoublyLinkedListLink<cached_block> block_link;
 struct cached_block {
 	cached_block*	next;			// next in hash
 	cached_block*	transaction_next;
+	cached_block*	touched_next;
+		// next in the transaction's list of touched blocks
 	block_link		link;
 	off_t			block_number;
 	void*			current_data;
@@ -79,13 +84,9 @@ struct cached_block {
 		// When in a transaction, this contains the original data from before
 		// the transaction.
 	void*			parent_data;
-		// This is a lazily alloced buffer that represents the contents of the
-		// block in the parent transaction. It may point to current_data if the
-		// contents have been changed only in the parent transaction, or, if the
-		// block has been changed in the current sub transaction already, to a
-		// new block containing the contents changed in the parent transaction.
-		// If this is NULL, the block has not been changed in the parent
-		// transaction at all.
+		// The contents of the block in the parent transaction, if both the
+		// parent (in_parent is set) and the current sub transaction changed
+		// it. Otherwise NULL.
 #if BLOCK_CACHE_DEBUG_CHANGED
 	void*			compare;
 #endif
@@ -104,6 +105,13 @@ struct cached_block {
 	bool			busy_writing_copy : 1;
 		// The block writer writes a copy of the data: a transaction can
 		// change the block meanwhile.
+	bool			touched : 1;
+		// Changed or discarded since the last sub transaction was started
+		// (or since the transaction was, without any): the block is in the
+		// touched list of its transaction.
+	bool			in_parent : 1;
+		// Changed in the transaction before its current sub transaction was
+		// started.
 	cache_transaction* transaction;
 		// This is the current active transaction, if any, the block is
 		// currently in (meaning was changed as a part of it).
@@ -224,6 +232,8 @@ struct block_cache : DoublyLinkedListLinkImpl<block_cache> {
 	const int		fd;
 	off_t			max_blocks;
 	const size_t	block_size;
+	const bool		write_async;
+		// whether BlockWriter may start several writes at once
 	int32			next_transaction_id;
 	cache_transaction* last_transaction;
 	TransactionTable transaction_hash;
@@ -260,7 +270,6 @@ struct block_cache : DoublyLinkedListLinkImpl<block_cache> {
 	void*			Allocate();
 	void			FreeBlock(cached_block* block);
 	cached_block*	NewBlock(off_t blockNumber);
-	void			FreeBlockParentData(cached_block* block);
 
 	void			RemoveUnusedBlocks(int32 count, int32 minSecondsOld = 0);
 	void			RemoveBlock(cached_block* block);
@@ -281,6 +290,9 @@ struct cache_transaction {
 	int32			main_num_blocks;
 	int32			sub_num_blocks;
 	cached_block*	first_block;
+	cached_block*	first_touched;
+		// What the current sub transaction changed or discarded. Starting the
+		// next one has to visit only these, not all blocks of the transaction.
 	block_list		blocks;
 	ListenerList	listeners;
 	bool			open;
@@ -314,6 +326,12 @@ public:
 private:
 			void*				_Data(cached_block* block) const;
 			void				_CopyData();
+			uint32				_CountRun(uint32 first, uint32 max) const;
+			bool				_WriteAsync(cache_transaction* transaction);
+#ifndef BUILDING_USERLAND_FS_SERVER
+			void				_WriteAsyncRuns(uint8* data, uint32 first,
+									uint32 count, status_t* statuses);
+#endif
 			status_t			_WriteBlocks(uint32 first, uint32 count);
 			void				_BlockDone(cached_block* block,
 									cache_transaction* transaction);
@@ -324,6 +342,9 @@ private:
 
 private:
 	static	const size_t		kBufferSize = 64;
+	static	const size_t		kAsyncBytes = 512 * 1024;
+		// how much _WriteAsync() copies and writes at once
+	static	const uint32		kMaxAsyncWrites = 32;
 
 			block_cache*		fCache;
 			cached_block*		fBuffer[kBufferSize];
@@ -366,6 +387,9 @@ private:
 			size_t				fNumAllocated;
 			cached_block** 		fBlocks;
 			generic_io_vec* 	fDestVecs;
+			uint8*				fBuffer;
+				// The blocks are read into this one, if they are smaller than
+				// a page: drives cannot take such a list of vectors directly
 };
 #endif // !BUILDING_USERLAND_FS_SERVER
 
@@ -1113,6 +1137,7 @@ cache_transaction::cache_transaction()
 	main_num_blocks = 0;
 	sub_num_blocks = 0;
 	first_block = NULL;
+	first_touched = NULL;
 	open = true;
 	has_sub_transaction = false;
 	last_used = system_time();
@@ -1225,6 +1250,35 @@ supersede_blocks_in_previous_transaction(block_cache* cache,
 	}
 
 	return writer.Write();
+}
+
+
+/*!	Notes that the current sub transaction (or the transaction, as long as it
+	has none) has changed or discarded the \a block, which must be part of it.
+*/
+static inline void
+touch_block(cache_transaction* transaction, cached_block* block)
+{
+	if (block->touched)
+		return;
+
+	block->touched = true;
+	block->touched_next = transaction->first_touched;
+	transaction->first_touched = block;
+}
+
+
+/*!	Resets what a block notes about its transaction, when it leaves that, or
+	the transaction ends.
+*/
+static inline void
+block_left_transaction(cached_block* block)
+{
+	block->transaction_next = NULL;
+	block->touched_next = NULL;
+	block->transaction = NULL;
+	block->touched = false;
+	block->in_parent = false;
 }
 
 
@@ -1362,6 +1416,12 @@ BlockWriter::Write(cache_transaction* transaction, bool canUnlock)
 	qsort(fBlocks, fCount, sizeof(void*), &_CompareBlocks);
 	fDeletedTransaction = false;
 
+	if (canUnlock && fCache->write_async && _WriteAsync(transaction)) {
+		rw_lock_write_lock(&fCache->lock);
+		fCount = 0;
+		return fStatus;
+	}
+
 	if (fCopyData && canUnlock) {
 		rw_lock_write_lock(&fCache->lock);
 		_CopyData();
@@ -1371,13 +1431,7 @@ BlockWriter::Write(cache_transaction* transaction, bool canUnlock)
 	bigtime_t start = system_time();
 
 	for (uint32 i = 0; i < fCount;) {
-		uint32 blocks = 1;
-		for (; (i + blocks) < fCount && blocks < IOV_MAX; blocks++) {
-			const uint32 j = i + blocks;
-			if (fBlocks[j]->block_number != (fBlocks[j - 1]->block_number + 1))
-				break;
-		}
-
+		uint32 blocks = _CountRun(i, min_c(fCount - i, (size_t)IOV_MAX));
 		status_t status = _WriteBlocks(i, blocks);
 
 		// Each run of blocks is done as soon as it is on the disk: a
@@ -1483,6 +1537,192 @@ BlockWriter::_CopyData()
 		block->busy_writing_copy = true;
 	}
 }
+
+
+/*!	Returns how many blocks starting with the one at index \a first follow
+	each other on the disk, \a max at most.
+*/
+uint32
+BlockWriter::_CountRun(uint32 first, uint32 max) const
+{
+	uint32 blocks = 1;
+	while (blocks < max && fBlocks[first + blocks]->block_number
+			== fBlocks[first + blocks - 1]->block_number + 1) {
+		blocks++;
+	}
+	return blocks;
+}
+
+
+/*!	Writes the (sorted) blocks from copies, many runs of them at the same time.
+	The blocks of a transaction are spread over the disk: writing one run after
+	the other, each of them waited for, took hundreds of milliseconds for a
+	large one, and a file system may have to wait for that with its journal
+	locked. The copies are also what makes a run a single vector, which drives
+	can take as it is: the blocks can be smaller than a page.
+	The cache must be unlocked.
+	\return \c false if nothing was done, because it makes no sense for these
+		blocks, or because there is no memory: write them one by one.
+*/
+bool
+BlockWriter::_WriteAsync(cache_transaction* transaction)
+{
+#ifndef BUILDING_USERLAND_FS_SERVER
+	if (_CountRun(0, fCount) == fCount && fCount * fCache->block_size
+			<= B_PAGE_SIZE) {
+		// a single small run
+		return false;
+	}
+
+	const uint32 maxBlocks = min_c(fCount,
+		max_c(kAsyncBytes / fCache->block_size, 1));
+
+	// (whole pages start at a page without asking for an alignment, which
+	// would create an area each time)
+	uint8* data = (uint8*)malloc_etc(
+		ROUNDUP(maxBlocks * fCache->block_size, B_PAGE_SIZE),
+		HEAP_DONT_WAIT_FOR_MEMORY);
+	MemoryDeleter dataDeleter(data);
+	status_t* statuses = (status_t*)malloc_etc(maxBlocks * sizeof(status_t),
+		HEAP_DONT_WAIT_FOR_MEMORY);
+	MemoryDeleter statusesDeleter(statuses);
+	if (data == NULL || statuses == NULL)
+		return false;
+
+	bigtime_t start = system_time();
+
+	for (uint32 first = 0; first < fCount;) {
+		const uint32 count = min_c(maxBlocks, fCount - first);
+
+		rw_lock_write_lock(&fCache->lock);
+		for (uint32 i = 0; i < count; i++) {
+			cached_block* block = fBlocks[first + i];
+			ASSERT(block->busy_writing);
+
+			memcpy(data + i * fCache->block_size, _Data(block),
+				fCache->block_size);
+			block->busy_writing_copy = true;
+			TB(Write(fCache, block));
+		}
+		rw_lock_write_unlock(&fCache->lock);
+
+		_WriteAsyncRuns(data, first, count, statuses);
+
+		rw_lock_write_lock(&fCache->lock);
+		for (uint32 i = 0; i < count; i++) {
+			cached_block* block = fBlocks[first + i];
+			block->busy_writing_copy = false;
+			if (statuses[i] != B_OK) {
+				// propagate to global error handling; the block will not be
+				// marked clean
+				if (fStatus == B_OK)
+					fStatus = statuses[i];
+				_UnmarkWriting(block);
+			} else
+				_BlockDone(block, transaction);
+		}
+		rw_lock_write_unlock(&fCache->lock);
+
+		first += count;
+	}
+
+	if (fStatus == B_OK && fCount >= 8) {
+		rw_lock_write_lock(&fCache->lock);
+		fCache->last_block_write = system_time();
+		fCache->last_block_write_duration = (fCache->last_block_write - start)
+			/ fCount;
+		rw_lock_write_unlock(&fCache->lock);
+	}
+	return true;
+#else	// BUILDING_USERLAND_FS_SERVER
+	return false;
+#endif
+}
+
+
+#ifndef BUILDING_USERLAND_FS_SERVER
+
+
+/*!	Writes \a count blocks starting with the one at index \a first, whose
+	contents are in \a data, and waits for all of them. The result for each
+	block is stored in \a statuses.
+*/
+void
+BlockWriter::_WriteAsyncRuns(uint8* data, uint32 first, uint32 count,
+	status_t* statuses)
+{
+	const size_t blockSize = fCache->block_size;
+
+	struct {
+		IORequest*	request;
+		uint32		index;
+		uint32		count;
+	} runs[kMaxAsyncWrites];
+	uint32 started = 0;
+	uint32 finished = 0;
+
+	for (uint32 index = 0; index < count || finished < started;) {
+		if (index < count && started - finished < kMaxAsyncWrites) {
+			// start the next one
+			const uint32 blocks = _CountRun(first + index, count - index);
+
+			IORequest* request
+				= new(malloc_flags(HEAP_DONT_WAIT_FOR_MEMORY)) IORequest;
+			if (request != NULL && request->Init(
+					fBlocks[first + index]->block_number * (off_t)blockSize,
+					(generic_addr_t)(data + index * blockSize),
+					blocks * blockSize, true, 0) == B_OK) {
+				do_fd_io(fCache->fd, request);
+					// an error is reported by the request as well
+			} else {
+				delete request;
+				request = NULL;
+			}
+
+			const uint32 slot = started++ % kMaxAsyncWrites;
+			runs[slot].request = request;
+			runs[slot].index = index;
+			runs[slot].count = blocks;
+			index += blocks;
+			continue;
+		}
+
+		// wait for the oldest one
+		const uint32 slot = finished++ % kMaxAsyncWrites;
+		IORequest* request = runs[slot].request;
+		const size_t size = runs[slot].count * blockSize;
+		const off_t blockNumber
+			= fBlocks[first + runs[slot].index]->block_number;
+
+		status_t status = B_NO_MEMORY;
+		if (request != NULL) {
+			status = request->Wait();
+			if (status == B_OK && request->IsPartialTransfer())
+				status = B_IO_ERROR;
+			delete request;
+		}
+		if (status != B_OK) {
+			// This may only have been a lack of memory: try the simple way
+			ssize_t written = write_pos(fCache->fd,
+				blockNumber * (off_t)blockSize,
+				data + runs[slot].index * blockSize, size);
+			status = written == (ssize_t)size
+				? B_OK : written < 0 && errno != 0 ? errno : B_IO_ERROR;
+		}
+		if (status != B_OK) {
+			TB(Error(fCache, blockNumber, "write failed", status));
+			TRACE_ALWAYS("could not write back %" B_PRIu32 " blocks (start "
+				"block %" B_PRIdOFF "): %s\n", runs[slot].count, blockNumber,
+				strerror(status));
+		}
+
+		for (uint32 i = 0; i < runs[slot].count; i++)
+			statuses[runs[slot].index + i] = status;
+	}
+}
+
+
+#endif	// !BUILDING_USERLAND_FS_SERVER
 
 
 status_t
@@ -1627,10 +1867,11 @@ BlockPrefetcher::BlockPrefetcher(block_cache* cache, off_t blockNumber, size_t n
 	fCache(cache),
 	fBlockNumber(blockNumber),
 	fNumRequested(numBlocks),
-	fNumAllocated(0)
+	fNumAllocated(0),
+	fBuffer(NULL)
 {
-	fBlocks = new cached_block*[numBlocks];
-	fDestVecs = new generic_io_vec[numBlocks];
+	fBlocks = new(std::nothrow) cached_block*[numBlocks];
+	fDestVecs = new(std::nothrow) generic_io_vec[numBlocks];
 }
 
 
@@ -1638,6 +1879,7 @@ BlockPrefetcher::~BlockPrefetcher()
 {
 	delete[] fBlocks;
 	delete[] fDestVecs;
+	free(fBuffer);
 }
 
 
@@ -1653,6 +1895,9 @@ BlockPrefetcher::Allocate()
 		B_PRIdOFF "\n", fNumRequested, fBlockNumber);
 
 	ASSERT_LOCKED_MUTEX(&fCache->lock);
+
+	if (fBlocks == NULL || fDestVecs == NULL)
+		return B_NO_MEMORY;
 
 	size_t finalNumBlocks = fNumRequested;
 
@@ -1706,14 +1951,31 @@ BlockPrefetcher::ReadAsync(WriteLocker& cacheLocker)
 
 	size_t blockSize = fCache->block_size;
 	generic_io_vec* vecs = fDestVecs;
+	size_t vecCount = fNumAllocated;
 	for (size_t i = 0; i < fNumAllocated; ++i) {
 		vecs[i].base = reinterpret_cast<generic_addr_t>(fBlocks[i]->current_data);
 		vecs[i].length = blockSize;
 		mark_block_busy_reading(fCache, fBlocks[i]);
 	}
 
-	IORequest* request = new IORequest;
-	status_t status = request->Init(fBlockNumber * blockSize, vecs, fNumAllocated,
+	if (fNumAllocated > 1 && blockSize < B_PAGE_SIZE) {
+		fBuffer = (uint8*)malloc_etc(
+			ROUNDUP(fNumAllocated * blockSize, B_PAGE_SIZE),
+			HEAP_DONT_WAIT_FOR_MEMORY);
+		if (fBuffer != NULL) {
+			vecs[0].base = reinterpret_cast<generic_addr_t>(fBuffer);
+			vecs[0].length = fNumAllocated * blockSize;
+			vecCount = 1;
+		}
+	}
+
+	IORequest* request = new(std::nothrow) IORequest;
+	if (request == NULL) {
+		_RemoveAllocated(fNumAllocated, fNumAllocated);
+		return B_NO_MEMORY;
+	}
+
+	status_t status = request->Init(fBlockNumber * blockSize, vecs, vecCount,
 		fNumAllocated * blockSize, false, B_DELETE_IO_REQUEST);
 	if (status != B_OK) {
 		TB(Error(fCache, fBlockNumber, "IORequest::Init starting here failed", status));
@@ -1731,7 +1993,9 @@ BlockPrefetcher::ReadAsync(WriteLocker& cacheLocker)
 	// do_fd_io() may invoke callbacks directly, so we need to have unlocked the cache.
 	cacheLocker.Unlock();
 
-	return do_fd_io(fCache->fd, request);
+	do_fd_io(fCache->fd, request);
+		// An error is reported to the callback, which deletes this object
+	return B_OK;
 }
 
 
@@ -1748,9 +2012,19 @@ BlockPrefetcher::_IOFinishedCallback(void* cookie, io_request* request, status_t
 void
 BlockPrefetcher::_IOFinished(status_t status, generic_size_t bytesTransferred)
 {
+	const size_t blockSize = fCache->block_size;
+	const bool success = bytesTransferred >= fNumAllocated * blockSize;
+	if (success && fBuffer != NULL) {
+		// (nobody else touches the blocks as long as they are busy)
+		for (size_t i = 0; i < fNumAllocated; i++) {
+			memcpy(fBlocks[i]->current_data, fBuffer + i * blockSize,
+				blockSize);
+		}
+	}
+
 	WriteLocker locker(&fCache->lock);
 
-	if (bytesTransferred < (fNumAllocated * fCache->block_size)) {
+	if (!success) {
 		_RemoveAllocated(fNumAllocated, fNumAllocated);
 
 		TB(Error(fCache, fBlockNumber, "prefetch starting here failed", status));
@@ -1803,12 +2077,29 @@ BlockPrefetcher::_RemoveAllocated(size_t unbusyCount, size_t removeCount)
 //	#pragma mark - block_cache
 
 
+/*!	Whether \a fd is a device, not a file (a mounted disk image): writing a
+	file with I/O requests would go past its file cache.
+*/
+static bool
+is_device(int fd)
+{
+#ifndef BUILDING_USERLAND_FS_SERVER
+	struct stat stat;
+	return fd >= 0 && fstat(fd, &stat) == 0
+		&& (S_ISCHR(stat.st_mode) || S_ISBLK(stat.st_mode));
+#else
+	return false;
+#endif
+}
+
+
 block_cache::block_cache(int _fd, off_t numBlocks, size_t blockSize,
 		bool readOnly)
 	:
 	fd(_fd),
 	max_blocks(numBlocks),
 	block_size(blockSize),
+	write_async(is_device(_fd)),
 	next_transaction_id(1),
 	last_transaction(NULL),
 	buffer_cache(NULL),
@@ -1941,6 +2232,7 @@ block_cache::NewBlock(off_t blockNumber)
 	block->ref_count = 0;
 	block->last_accessed = 0;
 	block->transaction_next = NULL;
+	block->touched_next = NULL;
 	block->transaction = block->previous_transaction = NULL;
 	block->original_data = NULL;
 	block->parent_data = NULL;
@@ -1953,21 +2245,13 @@ block_cache::NewBlock(off_t blockNumber)
 	block->busy_reading_waiters = false;
 	block->busy_writing_waiters = false;
 	block->busy_writing_copy = false;
+	block->touched = false;
+	block->in_parent = false;
 #if BLOCK_CACHE_DEBUG_CHANGED
 	block->compare = NULL;
 #endif
 
 	return block;
-}
-
-
-void
-block_cache::FreeBlockParentData(cached_block* block)
-{
-	ASSERT(block->parent_data != NULL);
-	if (block->parent_data != block->current_data)
-		Free(block->parent_data);
-	block->parent_data = NULL;
 }
 
 
@@ -2025,13 +2309,11 @@ block_cache::DiscardBlock(cached_block* block)
 	ASSERT(block->discard);
 	ASSERT(block->previous_transaction == NULL);
 
-	if (block->parent_data != NULL)
-		FreeBlockParentData(block);
+	Free(block->parent_data);
+	block->parent_data = NULL;
 
-	if (block->original_data != NULL) {
-		Free(block->original_data);
-		block->original_data = NULL;
-	}
+	Free(block->original_data);
+	block->original_data = NULL;
 
 	RemoveBlock(block);
 }
@@ -2095,10 +2377,15 @@ block_cache::_GetUnusedBlock()
 
 	for (block_list::Iterator iterator = unused_blocks.GetIterator();
 			cached_block* block = iterator.Next();) {
+		if (block->busy_reading || block->busy_writing) {
+			// (BlockPrefetcher reads into unused blocks)
+			continue;
+		}
+
 		TB(Flush(this, block, true));
 
 		// this can only happen if no transactions are used
-		if (block->is_dirty && !block->busy_writing && !block->discard)
+		if (block->is_dirty && !block->discard)
 			BlockWriter::WriteBlock(this, block);
 
 		// remove block from lists
@@ -2151,21 +2438,22 @@ mark_block_unbusy_reading(block_cache* cache, cached_block* block)
 }
 
 
-/*!	Cache must be locked.
+/*!	Waits until a \a block that is being read may be there. The cache must be
+	locked, and is unlocked meanwhile: if the block could not be read, it is
+	gone now, so it must be looked up again.
 */
 static void
 wait_for_busy_reading_block(block_cache* cache, cached_block* block)
 {
-	while (block->busy_reading) {
-		// wait for at least the specified block to be read in
-		ConditionVariableEntry entry;
-		cache->busy_reading_condition.Add(&entry);
-		block->busy_reading_waiters = true;
+	ASSERT(block->busy_reading);
 
-		rw_lock_write_unlock(&cache->lock);
-		entry.Wait();
-		rw_lock_write_lock(&cache->lock);
-	}
+	ConditionVariableEntry entry;
+	cache->busy_reading_condition.Add(&entry);
+	block->busy_reading_waiters = true;
+
+	rw_lock_write_unlock(&cache->lock);
+	entry.Wait();
+	rw_lock_write_lock(&cache->lock);
 }
 
 
@@ -2380,10 +2668,13 @@ retry:
 
 		rw_lock_write_lock(&cache->lock);
 		if (bytesRead < blockSize) {
+			status_t error = errno;
+
+			// wake up who else wants this block, they will try it themselves
+			mark_block_unbusy_reading(cache, block);
 			cache->RemoveBlock(block);
 			TB(Error(cache, blockNumber, "read failed", bytesRead));
 
-			status_t error = errno;
 			TRACE_ALWAYS("could not read block %" B_PRIdOFF ": bytesRead: %zd,"
 				" error: %s\n", blockNumber, bytesRead, strerror(error));
 			if (error == B_OK)
@@ -2437,6 +2728,7 @@ get_writable_cached_block(block_cache* cache, off_t blockNumber,
 		&& (transactionID == -1 || !block->busy_writing_copy))
 		wait_for_busy_writing_block(cache, block);
 
+	const bool wasDiscarded = block->discard;
 	block->discard = false;
 
 	// if there is no transaction support, we just return the current block
@@ -2503,11 +2795,10 @@ get_writable_cached_block(block_cache* cache, off_t blockNumber,
 		transaction->first_block = block;
 		transaction->num_blocks++;
 	}
-	if (transaction != NULL)
-		transaction->last_used = system_time();
-
-	bool wasUnchanged = block->original_data == NULL
-		|| block->previous_transaction != NULL;
+	transaction->last_used = system_time();
+	if (transaction->has_sub_transaction && (!block->touched || wasDiscarded))
+		transaction->sub_num_blocks++;
+	touch_block(transaction, block);
 
 	if (!(allocated && cleared) && block->original_data == NULL) {
 		// we already have data, so we need to preserve it
@@ -2527,7 +2818,8 @@ get_writable_cached_block(block_cache* cache, off_t blockNumber,
 		rw_lock_write_lock(&cache->lock);
 		mark_block_unbusy_reading(cache, block);
 	}
-	if (block->parent_data == block->current_data) {
+	if (transaction->has_sub_transaction && block->in_parent
+		&& block->parent_data == NULL) {
 		// remember any previous contents for the parent transaction
 		block->parent_data = cache->Allocate();
 		if (block->parent_data == NULL) {
@@ -2546,11 +2838,7 @@ get_writable_cached_block(block_cache* cache, off_t blockNumber,
 
 		rw_lock_write_lock(&cache->lock);
 		mark_block_unbusy_reading(cache, block);
-
-		transaction->sub_num_blocks++;
-	} else if (transaction != NULL && transaction->has_sub_transaction
-		&& block->parent_data == NULL && wasUnchanged)
-		transaction->sub_num_blocks++;
+	}
 
 	if (cleared) {
 		mark_block_busy_reading(cache, block);
@@ -3378,18 +3666,27 @@ cache_end_transaction(void* _cache, int32 id,
 		}
 		if (block->parent_data != NULL) {
 			ASSERT(transaction->has_sub_transaction);
-			cache->FreeBlockParentData(block);
+			cache->Free(block->parent_data);
+			block->parent_data = NULL;
 		}
 
 		// move the block to the previous transaction list
 		transaction->blocks.Add(block);
 
 		block->previous_transaction = transaction;
-		block->transaction_next = NULL;
-		block->transaction = NULL;
+		block_left_transaction(block);
 	}
 
+	transaction->first_block = NULL;
+	transaction->first_touched = NULL;
 	transaction->open = false;
+	if (transaction->num_blocks == 0) {
+		// All blocks were discarded: nobody will write the last one
+		notify_transaction_listeners(cache, transaction,
+			TRANSACTION_WRITTEN);
+		cache->transaction_hash.Remove(transaction);
+		delete_transaction(cache, transaction);
+	}
 	return B_OK;
 }
 
@@ -3426,11 +3723,10 @@ cache_abort_transaction(void* _cache, int32 id)
 			cache->Free(block->original_data);
 			block->original_data = NULL;
 		}
-		if (transaction->has_sub_transaction && block->parent_data != NULL)
-			cache->FreeBlockParentData(block);
+		cache->Free(block->parent_data);
+		block->parent_data = NULL;
 
-		block->transaction_next = NULL;
-		block->transaction = NULL;
+		block_left_transaction(block);
 		block->discard = false;
 		if (block->previous_transaction == NULL)
 			block->is_dirty = false;
@@ -3485,6 +3781,11 @@ cache_detach_sub_transaction(void* _cache, int32 id,
 		return B_NO_MEMORY;
 	}
 
+	// The blocks are counted here: a block that the parent discarded and the
+	// sub transaction uses again is no longer one of the parent's, though it
+	// was when main_num_blocks was set.
+	int32 parentBlocks = 0;
+
 	cached_block* last = NULL;
 	cached_block* next;
 	for (cached_block* block = transaction->first_block; block != NULL;
@@ -3494,31 +3795,28 @@ cache_detach_sub_transaction(void* _cache, int32 id,
 
 		if (block->discard) {
 			cache->DiscardBlock(block);
-			transaction->main_num_blocks--;
 			continue;
 		}
 
-		if (block->parent_data != NULL) {
-			// The block changed in the parent - free the original data, since
-			// they will be replaced by what is in current.
-			ASSERT(block->original_data != NULL);
-			cache->Free(block->original_data);
+		const bool inParent = block->in_parent;
+		const bool inSub = block->touched;
+		block_left_transaction(block);
 
-			if (block->parent_data != block->current_data) {
-				// The block had been changed in both transactions
-				block->original_data = block->parent_data;
-			} else {
-				// The block has only been changed in the parent
-				block->original_data = NULL;
-			}
+		if (inParent) {
+			// The original data will be replaced by what the parent made of
+			// the block, which is its current data unless the sub transaction
+			// changed it as well.
+			cache->Free(block->original_data);
+			block->original_data = block->parent_data;
 			block->parent_data = NULL;
 
 			// move the block to the previous transaction list
 			transaction->blocks.Add(block);
 			block->previous_transaction = transaction;
+			parentBlocks++;
 		}
 
-		if (block->original_data != NULL) {
+		if (inSub) {
 			// This block had been changed in the current sub transaction,
 			// we need to move this block over to the new transaction.
 			ASSERT(block->parent_data == NULL);
@@ -3529,22 +3827,29 @@ cache_detach_sub_transaction(void* _cache, int32 id,
 				last->transaction_next = block;
 
 			block->transaction = newTransaction;
+			newTransaction->num_blocks++;
+			touch_block(newTransaction, block);
 			last = block;
-		} else
-			block->transaction = NULL;
-
-		block->transaction_next = NULL;
+		}
 	}
 
-	newTransaction->num_blocks = transaction->sub_num_blocks;
-
+	transaction->first_block = NULL;
+	transaction->first_touched = NULL;
 	transaction->open = false;
 	transaction->has_sub_transaction = false;
-	transaction->num_blocks = transaction->main_num_blocks;
+	transaction->num_blocks = parentBlocks;
 	transaction->sub_num_blocks = 0;
 
 	cache->transaction_hash.Insert(newTransaction);
 	cache->last_transaction = newTransaction;
+
+	if (transaction->num_blocks == 0) {
+		// All blocks of the parent were discarded
+		notify_transaction_listeners(cache, transaction,
+			TRANSACTION_WRITTEN);
+		cache->transaction_hash.Remove(transaction);
+		delete_transaction(cache, transaction);
+	}
 
 	return newTransaction->id;
 }
@@ -3577,7 +3882,7 @@ cache_abort_sub_transaction(void* _cache, int32 id)
 	for (; block != NULL; block = next) {
 		next = block->transaction_next;
 
-		if (block->parent_data == NULL) {
+		if (!block->in_parent) {
 			// The parent transaction didn't change the block, but the sub
 			// transaction did - we need to revert to the original data.
 			// The block is no longer part of the transaction
@@ -3592,8 +3897,7 @@ cache_abort_sub_transaction(void* _cache, int32 id)
 			else
 				transaction->first_block = next;
 
-			block->transaction_next = NULL;
-			block->transaction = NULL;
+			block_left_transaction(block);
 			transaction->num_blocks--;
 
 			if (block->previous_transaction == NULL) {
@@ -3609,7 +3913,7 @@ cache_abort_sub_transaction(void* _cache, int32 id)
 				}
 			}
 		} else {
-			if (block->parent_data != block->current_data) {
+			if (block->parent_data != NULL) {
 				// The block has been changed and must be restored - the block
 				// is still dirty and part of the transaction
 				TRACE("cache_abort_sub_transaction(id = %" B_PRId32 "): "
@@ -3618,9 +3922,11 @@ cache_abort_sub_transaction(void* _cache, int32 id)
 				memcpy(block->current_data, block->parent_data,
 					cache->block_size);
 				cache->Free(block->parent_data);
+				block->parent_data = NULL;
 				// The block stays dirty
 			}
-			block->parent_data = NULL;
+			block->touched = false;
+			block->touched_next = NULL;
 			last = block;
 		}
 
@@ -3628,6 +3934,7 @@ cache_abort_sub_transaction(void* _cache, int32 id)
 	}
 
 	// all subsequent changes will go into the main transaction
+	transaction->first_touched = NULL;
 	transaction->has_sub_transaction = false;
 	transaction->sub_num_blocks = 0;
 
@@ -3652,18 +3959,24 @@ cache_start_sub_transaction(void* _cache, int32 id)
 
 	notify_transaction_listeners(cache, transaction, TRANSACTION_ENDED);
 
-	// move all changed blocks up to the parent
+	// Move the changed blocks up to the parent. This is done for every
+	// operation of a file system while a transaction is open, and that can
+	// have thousands of blocks: only those have to be visited that changed
+	// since this was called the last time.
 
-	cached_block* block = transaction->first_block;
+	cached_block* block = transaction->first_touched;
 	cached_block* next;
 	for (; block != NULL; block = next) {
-		next = block->transaction_next;
+		next = block->touched_next;
+		block->touched_next = NULL;
+		block->touched = false;
 
 		if (block->parent_data != NULL) {
 			// There already is an older sub transaction - we acknowledge
 			// its changes and move its blocks up to the parent
 			ASSERT(transaction->has_sub_transaction);
-			cache->FreeBlockParentData(block);
+			cache->Free(block->parent_data);
+			block->parent_data = NULL;
 		}
 		if (block->discard) {
 			// This block has been discarded in the parent transaction.
@@ -3677,13 +3990,15 @@ cache_start_sub_transaction(void* _cache, int32 id)
 				cache->Free(block->original_data);
 				block->original_data = NULL;
 			}
+			block->in_parent = false;
 			continue;
 		}
 
-		// we "allocate" the parent data lazily, that means, we don't copy
-		// the data (and allocate memory for it) until we need to
-		block->parent_data = block->current_data;
+		// The parent's data is copied (and memory for it allocated) only
+		// when the sub transaction changes the block, too
+		block->in_parent = true;
 	}
+	transaction->first_touched = NULL;
 
 	// all subsequent changes will go into the sub transaction
 	transaction->has_sub_transaction = true;
@@ -3762,16 +4077,14 @@ cache_next_block_in_transaction(void* _cache, int32 id, bool mainOnly,
 	else
 		block = block->transaction_next;
 
-	if (transaction->has_sub_transaction) {
-		if (mainOnly) {
-			// find next block that the parent changed
-			while (block != NULL && block->parent_data == NULL)
-				block = block->transaction_next;
-		} else {
-			// find next non-discarded block
-			while (block != NULL && block->discard)
-				block = block->transaction_next;
-		}
+	if (transaction->has_sub_transaction && mainOnly) {
+		// find next block that the parent changed
+		while (block != NULL && !block->in_parent)
+			block = block->transaction_next;
+	} else {
+		// find next non-discarded block
+		while (block != NULL && block->discard)
+			block = block->transaction_next;
 	}
 
 	if (block == NULL)
@@ -3780,7 +4093,8 @@ cache_next_block_in_transaction(void* _cache, int32 id, bool mainOnly,
 	if (_blockNumber)
 		*_blockNumber = block->block_number;
 	if (_data)
-		*_data = mainOnly ? block->parent_data : block->current_data;
+		*_data = mainOnly && block->parent_data != NULL
+			? block->parent_data : block->current_data;
 	if (_unchangedData)
 		*_unchangedData = block->original_data;
 
@@ -3885,12 +4199,10 @@ block_cache_delete(void* _cache, bool allowWrites)
 			// A transaction's change that the sync above could not write:
 			// the device failed, or is gone and its volume is unmounted by
 			// force (airos-works/haiku#222). There is nowhere to put it.
-			if (block->parent_data != NULL)
-				cache->FreeBlockParentData(block);
-			if (block->original_data != NULL) {
-				cache->Free(block->original_data);
-				block->original_data = NULL;
-			}
+			cache->Free(block->parent_data);
+			block->parent_data = NULL;
+			cache->Free(block->original_data);
+			block->original_data = NULL;
 			unwrittenBlocks++;
 		}
 		cache->FreeBlock(block);
@@ -4045,6 +4357,11 @@ block_cache_discard(void* _cache, off_t blockNumber, size_t numBlocks)
 
 	for (size_t i = 0; i < numBlocks; i++, blockNumber++) {
 		cached_block* block = cache->hash.Lookup(blockNumber);
+		while (block != NULL && block->busy_reading) {
+			// it might still be prefetched
+			wait_for_busy_reading_block(cache, block);
+			block = cache->hash.Lookup(blockNumber);
+		}
 		if (block == NULL)
 			continue;
 
@@ -4055,14 +4372,15 @@ block_cache_discard(void* _cache, off_t blockNumber, size_t numBlocks)
 			cache->unused_block_count--;
 			cache->RemoveBlock(block);
 		} else {
-			if (block->transaction != NULL && block->parent_data != NULL
-				&& block->parent_data != block->current_data) {
+			if (block->parent_data != NULL) {
 				panic("Discarded block %" B_PRIdOFF " has already been changed in this "
 					"transaction!", blockNumber);
 			}
 
 			// mark it as discarded (in the current transaction only, if any)
 			block->discard = true;
+			if (block->transaction != NULL)
+				touch_block(block->transaction, block);
 		}
 	}
 }
@@ -4252,6 +4570,43 @@ block_cache_put(void* _cache, off_t blockNumber)
 }
 
 
+#ifndef BUILDING_USERLAND_FS_SERVER
+/*!	Schedules a run of blocks to be read, up to the first one that is already
+	cached. The cache must be write locked, and is unlocked by \a locker if
+	anything is read.
+*/
+static status_t
+prefetch_blocks(block_cache* cache, off_t blockNumber, size_t numBlocks,
+	WriteLocker& locker, size_t* _numBlocks)
+{
+	BlockPrefetcher* blockPrefetcher = new(std::nothrow) BlockPrefetcher(cache,
+		blockNumber, numBlocks);
+	if (blockPrefetcher == NULL)
+		return B_NO_MEMORY;
+
+	status_t status = blockPrefetcher->Allocate();
+	if (status != B_OK || blockPrefetcher->NumAllocated() == 0) {
+		TRACE("prefetch_blocks returning early (%s): allocated %" B_PRIuSIZE
+			"\n", strerror(status), blockPrefetcher->NumAllocated());
+		delete blockPrefetcher;
+		return status;
+	}
+
+	numBlocks = blockPrefetcher->NumAllocated();
+
+	status = blockPrefetcher->ReadAsync(locker);
+	if (status != B_OK) {
+		delete blockPrefetcher;
+		return status;
+	}
+
+	// (the prefetcher deletes itself when the blocks have been read)
+	*_numBlocks = numBlocks;
+	return B_OK;
+}
+#endif // !BUILDING_USERLAND_FS_SERVER
+
+
 /*! Allocates blocks and schedules them to be read from disk, but does not get references to the
 	blocks.
 	@param blockNumber The index of the first requested block.
@@ -4272,26 +4627,68 @@ block_cache_prefetch(void* _cache, off_t blockNumber, size_t* _numBlocks)
 	size_t numBlocks = *_numBlocks;
 	*_numBlocks = 0;
 
-	BlockPrefetcher* blockPrefetcher = new BlockPrefetcher(cache, blockNumber, numBlocks);
-
-	status_t status = blockPrefetcher->Allocate();
-	if (status != B_OK || blockPrefetcher->NumAllocated() == 0) {
-		TRACE("block_cache_prefetch returning early (%s): allocated %" B_PRIuSIZE "\n",
-			strerror(status), blockPrefetcher->NumAllocated());
-		delete blockPrefetcher;
-		return status;
-	}
-
-	numBlocks = blockPrefetcher->NumAllocated();
-
-	status = blockPrefetcher->ReadAsync(locker);
-
-	if (status == B_OK)
-		*_numBlocks = numBlocks;
-
-	return status;
+	return prefetch_blocks(cache, blockNumber, numBlocks, locker, _numBlocks);
 #else // BUILDING_USERLAND_FS_SERVER
 	*_numBlocks = 0;
+	return B_UNSUPPORTED;
+#endif // !BUILDING_USERLAND_FS_SERVER
+}
+
+
+/*!	Schedules all of the \a count blocks that are not cached yet to be read, but
+	does not get references to them. In contrast to block_cache_prefetch(), the
+	blocks can be anywhere. They should be sorted, though: only blocks that
+	follow each other in \a blockNumbers are read together.
+	This is for blocks that the caller will probably need soon. It does nothing
+	when memory is low.
+*/
+status_t
+block_cache_prefetch_list(void* _cache, const off_t* blockNumbers, size_t count)
+{
+#ifndef BUILDING_USERLAND_FS_SERVER
+	static const size_t kMaxRun = 32;
+
+	block_cache* cache = (block_cache*)_cache;
+
+	if (low_resource_state(B_KERNEL_RESOURCE_PAGES | B_KERNEL_RESOURCE_MEMORY
+			| B_KERNEL_RESOURCE_ADDRESS_SPACE) != B_NO_LOW_RESOURCE)
+		return B_NO_MEMORY;
+
+	// Usually all of the blocks are there already; this does not need the
+	// write lock.
+	ReadLocker readLocker(&cache->lock);
+	size_t first = 0;
+	while (first < count && cache->hash.Lookup(blockNumbers[first]) != NULL)
+		first++;
+	readLocker.Unlock();
+
+	while (first < count) {
+		size_t run = 1;
+		while (first + run < count && run < kMaxRun
+			&& blockNumbers[first + run] == blockNumbers[first] + (off_t)run)
+			run++;
+
+		WriteLocker locker(&cache->lock);
+
+		size_t cached = 0;
+		while (cached < run
+			&& cache->hash.Lookup(blockNumbers[first + cached]) != NULL)
+			cached++;
+
+		size_t scheduled = 0;
+		if (cached < run) {
+			status_t status = prefetch_blocks(cache,
+				blockNumbers[first + cached], run - cached, locker,
+				&scheduled);
+			if (status != B_OK)
+				return status;
+		}
+
+		first += cached + scheduled;
+	}
+
+	return B_OK;
+#else // BUILDING_USERLAND_FS_SERVER
 	return B_UNSUPPORTED;
 #endif // !BUILDING_USERLAND_FS_SERVER
 }
