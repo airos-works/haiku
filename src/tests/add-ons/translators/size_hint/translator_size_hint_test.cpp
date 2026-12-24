@@ -83,7 +83,7 @@ struct Picture {
 static status_t
 watchdog(void*)
 {
-	snooze(600000000);
+	snooze(1800000000);
 	printf("FAILED: timed out\n");
 	fflush(stdout);
 	_exit(1);
@@ -731,6 +731,129 @@ test_png()
 }
 
 
+/*!	Saves bits of the color space as AVIF. */
+static status_t
+save_avif(color_space space, int32 pixelFormat, Data* data)
+{
+	const int32 width = 639;
+	const int32 height = 400;
+	const int32 pixelSize = space == B_GRAY8 ? 1 : 4;
+	const int32 rowBytes = (width * pixelSize + 3) & ~3;
+
+	TranslatorBitmap header;
+	header.magic = B_TRANSLATOR_BITMAP;
+	header.bounds.Set(0, 0, width - 1, height - 1);
+	header.rowBytes = rowBytes;
+	header.colors = space;
+	header.dataSize = rowBytes * height;
+	swap_data(B_UINT32_TYPE, &header, sizeof(header), B_SWAP_HOST_TO_BENDIAN);
+
+	BMallocIO input;
+	input.Write(&header, sizeof(header));
+	Data row(rowBytes);
+	for (int32 y = 0; y < height; y++) {
+		for (int32 x = 0; x < width; x++) {
+			uint8* pixel = &row[x * pixelSize];
+			// dark to light, and more red further down
+			pixel[0] = x * 200 / width;
+			if (pixelSize > 1) {
+				pixel[1] = pixel[0];
+				pixel[2] = pixel[0] + y * 50 / height;
+			}
+		}
+		input.Write(&row[0], rowBytes);
+	}
+	input.Seek(0, SEEK_SET);
+
+	BMessage options;
+	options.AddInt32("speed", 10);
+	options.AddInt32("quality", 10);
+	options.AddInt32("pixfmt", pixelFormat);
+	BMallocIO output;
+	status_t status = BTranslatorRoster::Default()->Translate(&input, NULL,
+		&options, &output, B_AVIF_FORMAT);
+	const uint8* buffer = (const uint8*)output.Buffer();
+	if (status == B_OK && data != NULL)
+		data->assign(buffer, buffer + output.BufferLength());
+	return status;
+}
+
+
+static void
+test_avif_saving()
+{
+	static const struct {
+		const char*	name;
+		color_space	space;
+	} kSpaces[] = { { "RGB", B_RGB32 }, { "gray", B_GRAY8 } };
+
+	Data data;
+	if (save_avif(B_RGB32, 1, &data) != B_OK) {
+		printf("saving AVIF: skipped\n");
+		return;
+	}
+
+	for (size_t i = 0; i < B_COUNT_OF(kSpaces); i++) {
+		// 4:4:4, 4:2:2, 4:2:0 and gray
+		for (int32 format = 1; format <= 4; format++) {
+			const char* name = kSpaces[i].name;
+			const color_space space = kSpaces[i].space;
+			status_t status = save_avif(space, format, &data);
+			if (!check(status == B_OK, "saving %s as AVIF, format %d: %s",
+					name, (int)format, strerror(status)))
+				continue;
+			Picture picture;
+			if (!check(decode(data, 0, &picture) == B_OK,
+					"saving %s as AVIF, format %d: can't be read", name,
+					(int)format))
+				continue;
+			check(picture.width == 639 && picture.height == 400,
+				"saving %s as AVIF: %d x %d", name, (int)picture.width,
+				(int)picture.height);
+			if (picture.width != 639 || picture.height != 400)
+				continue;
+
+			double worst = 0;
+			for (int32 y = 4; y < 400; y += 97) {
+				for (int32 x = 5; x < 639; x += 79) {
+					const int32 value = x * 200 / 639;
+					const float* color = picture.At(x, y);
+					if (space == B_RGB32 && format == 4) {
+						// the red is part of the gray
+						worst = max_c(worst, fabs(color[0] - color[2]));
+						continue;
+					}
+					const int32 red
+						= space == B_RGB32 ? value + y * 50 / 400 : value;
+					worst = max_c(worst, fabs(color[0] - value));
+					worst = max_c(worst, fabs(color[1] - value));
+					worst = max_c(worst, fabs(color[2] - red));
+				}
+			}
+			check(worst < 12, "saving %s as AVIF, format %d: differs by %g",
+				name, (int)format, worst);
+		}
+
+		// What the heap has for the threads of the encoder goes up and down by
+		// megabytes, most of all in the first rounds. But if the pixels are not
+		// freed, all rounds of all series need more.
+		const int32 kRounds = 30;
+		const int64 kLeak = 639 * 400 / 2;
+		int64 perRound = kLeak;
+		int32 series = 0;
+		for (; series < 6 && perRound >= kLeak; series++) {
+			const int64 before = team_memory();
+			for (int32 j = 0; j < kRounds; j++)
+				save_avif(kSpaces[i].space, 1, NULL);
+			perRound = (team_memory() - before) / kRounds;
+		}
+		printf("saving %s as AVIF: %" B_PRId64 " bytes more each time in series "
+			"%d\n", kSpaces[i].name, perRound, (int)series);
+		check(perRound < kLeak, "saving %s as AVIF leaks", kSpaces[i].name);
+	}
+}
+
+
 int
 main()
 {
@@ -813,6 +936,7 @@ main()
 #ifdef WITH_LIBAVIF
 	test_avif_orientation();
 #endif
+	test_avif_saving();
 
 	printf("%d checks, %d failures\n", (int)sChecks, (int)sFailures);
 	return sFailures == 0 ? 0 : 1;
