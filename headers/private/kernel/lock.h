@@ -72,7 +72,12 @@ typedef struct rw_lock {
 								// Number of readers that have already
 								// incremented "count", but have not yet started
 								// to wait at the time the last writer unlocked.
-	uint32					flags;
+	uint16					flags;
+	uint16					woken;
+								// Waiting writers woken to compete for the
+								// lock that have not looked at it yet;
+								// rw_lock_destroy() waits for them. (Used to
+								// be the upper half of "flags", always 0.)
 } rw_lock;
 
 #define RW_LOCK_WRITER_COUNT_BASE	0x10000
@@ -113,7 +118,7 @@ typedef struct rw_lock {
 #define RECURSIVE_LOCK_INITIALIZER(name) \
 	{ MUTEX_INITIALIZER(name), -1, 0 }
 #define RW_LOCK_INITIALIZER(name) \
-	{ name, NULL, B_SPINLOCK_INITIALIZER, -1, 0, 0, 0, 0, 0 }
+	{ name, NULL, B_SPINLOCK_INITIALIZER, -1, 0, 0, 0, 0, 0, 0 }
 
 
 #ifdef __cplusplus
