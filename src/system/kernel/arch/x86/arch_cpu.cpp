@@ -1788,6 +1788,13 @@ arch_cpu_init_post_vm(kernel_args* args)
 			dprintf("PCID disabled per safemode setting\n");
 	}
 
+	// Leaving a program's page tables loaded while the CPU is idle or runs a
+	// kernel thread, see arch_thread.cpp. Off, until it has run on real
+	// hardware.
+	gX86LazyTLBEnabled = get_safemode_boolean("lazy_tlb", false);
+	if (gX86LazyTLBEnabled)
+		dprintf("enable lazy TLB\n");
+
 	// if available enable XSAVE (XSAVE and extended states)
 	gHasXsave = x86_check_feature(IA32_FEATURE_EXT_XSAVE, FEATURE_EXT);
 	if (gHasXsave) {

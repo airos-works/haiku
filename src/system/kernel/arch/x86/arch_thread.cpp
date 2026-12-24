@@ -195,6 +195,48 @@ arch_thread_init_tls(Thread *thread)
 
 
 #ifdef __x86_64__
+
+/*	Lazy TLB. A kernel thread, the idle thread above all, does not use the lower
+	half of the address space. So a CPU that switches to one keeps the page
+	tables of the program that ran before: when the program goes on, as it does
+	after most short waits, the TLB still has its entries, and CR3 has not been
+	written twice. (That empties the TLB on CPUs without PCIDs, as AMD's up to
+	Zen 2.)
+
+	Meanwhile the CPU is not in the paging structures' active_on_cpus: nobody
+	interrupts it to invalidate something it does not use. Instead it compares
+	tlb_generation when it comes back, and loads the page tables again if it is
+	not the one it had when it loaded them for the last time. That is, also if
+	the program itself has unmapped something since then: tlb_generation cannot
+	tell whether this CPU has seen the last invalidation.
+
+	Entering the bit in active_on_cpus and reading tlb_generation, in this
+	order, against changing tlb_generation and reading active_on_cpus in
+	X86VMTranslationMap::Flush(): either we see the change, or the other one
+	sees that this CPU has to be interrupted.
+
+	Page tables are only freed with their translation map. Before it does that,
+	X86VMTranslationMap64Bit's destructor makes all CPUs leave them, see
+	x86_leave_paging_structures().
+
+	The states are accessed by the CPU itself only, with interrupts disabled.
+
+	A mistake in this would have programs see or change memory that is not
+	theirs. So until it has run on enough different processors, it has to be
+	switched on: "lazy_tlb true" in the kernel settings.
+*/
+bool gX86LazyTLBEnabled = false;
+
+struct CACHE_LINE_ALIGN lazy_tlb_state {
+	int64	generation;
+		// tlb_generation of the active_paging_structures as they were loaded
+	bool	lazy;
+		// active_paging_structures are loaded, but not used
+};
+
+static lazy_tlb_state sLazyTLBStates[SMP_MAX_CPUS];
+
+
 static inline X86PagingStructures*
 kernel_paging_structures()
 {
@@ -215,13 +257,13 @@ kernel_paging_structures()
 	read here interrupts this CPU, one before it shows in the generation.
 */
 static inline addr_t
-pcid_page_directory(cpu_ent* cpu, X86PagingStructures* structures)
+pcid_page_directory(cpu_ent* cpu, X86PagingStructures* structures,
+	int64 generation)
 {
 	addr_t pageDirectory = structures->pgdir_phys;
 	if (structures == kernel_paging_structures())
 		return pageDirectory | X86_CR3_NOFLUSH;
 
-	const int64 generation = atomic_get64(&structures->tlb_generation);
 	auto& slots = cpu->arch.pcid_slots;
 	for (uint32 i = 0; i < X86_PCID_SLOTS; i++) {
 		if (slots[i].id != structures->pcid_id)
@@ -247,8 +289,12 @@ pcid_page_directory(cpu_ent* cpu, X86PagingStructures* structures)
 static inline void
 load_paging_structures(cpu_ent* cpu, X86PagingStructures* structures)
 {
+	const int64 generation = atomic_get64(&structures->tlb_generation);
+	sLazyTLBStates[cpu->cpu_num].generation = generation;
+
 	x86_swap_pgdir(gX86PCIDEnabled
-		? pcid_page_directory(cpu, structures) : structures->pgdir_phys);
+		? pcid_page_directory(cpu, structures, generation)
+		: structures->pgdir_phys);
 }
 
 
@@ -265,6 +311,7 @@ leave_paging_structures(addr_t _structures, int currentCPU, addr_t, addr_t)
 	kernelStructures->active_on_cpus.SetBitAtomic(currentCPU);
 	kernelStructures->AddReference();
 	cpu->arch.active_paging_structures = kernelStructures;
+	sLazyTLBStates[currentCPU].lazy = false;
 	load_paging_structures(cpu, kernelStructures);
 
 	structures->RemoveReference();
@@ -272,10 +319,11 @@ leave_paging_structures(addr_t _structures, int currentCPU, addr_t, addr_t)
 
 
 /*!	Makes all CPUs that still have the page tables of \a structures loaded, but
-	have no use for them, load the kernel's: the last thread of a program goes on
-	in the kernel's team without a thread switch, and does not change them. To be
-	called before the page tables are freed, when there is no thread anymore that
-	could use them. Interrupts must be enabled.
+	have no use for them, load the kernel's. There can be such CPUs without lazy
+	TLB, too: the last thread of a program goes on in the kernel's team without a
+	thread switch, and does not change them. To be called before the page tables
+	are freed, when there is no thread anymore that could use them. Interrupts
+	must be enabled.
 */
 void
 x86_leave_paging_structures(X86PagingStructures* structures)
@@ -328,13 +376,38 @@ arch_thread_context_switch(Thread* from, Thread* to)
 		= cpuData->arch.active_paging_structures;
 	VMAddressSpace* toAddressSpace = to->team->address_space;
 
-	X86PagingStructures* toPagingStructures;
-	if (toAddressSpace != NULL
-		&& (toPagingStructures = static_cast<X86VMTranslationMap*>(
-				toAddressSpace->TranslationMap())->PagingStructures())
-					!= activePagingStructures) {
+	X86PagingStructures* toPagingStructures = activePagingStructures;
+	if (toAddressSpace != NULL) {
+		toPagingStructures = static_cast<X86VMTranslationMap*>(
+			toAddressSpace->TranslationMap())->PagingStructures();
+	}
+
+	const int cpu = cpuData->cpu_num;
+#ifdef __x86_64__
+	bool& lazy = sLazyTLBStates[cpu].lazy;
+	if (toAddressSpace == NULL) {
+		// (has always been left as it is)
+	} else if (toPagingStructures == activePagingStructures) {
+		if (lazy) {
+			// The program goes on where it was.
+			lazy = false;
+			activePagingStructures->active_on_cpus.SetBitAtomic(cpu);
+			if (atomic_get64(&activePagingStructures->tlb_generation)
+					!= sLazyTLBStates[cpu].generation) {
+				load_paging_structures(cpuData, activePagingStructures);
+			}
+		}
+	} else if (gX86LazyTLBEnabled
+		&& toPagingStructures == kernel_paging_structures()) {
+		// A kernel thread can do with any page tables.
+		if (!lazy) {
+			lazy = true;
+			activePagingStructures->active_on_cpus.ClearBitAtomic(cpu);
+		}
+	} else
+#endif
+	if (toPagingStructures != activePagingStructures) {
 		// update on which CPUs the address space is used
-		int cpu = cpuData->cpu_num;
 		activePagingStructures->active_on_cpus.ClearBitAtomic(cpu);
 		toPagingStructures->active_on_cpus.SetBitAtomic(cpu);
 
@@ -344,6 +417,7 @@ arch_thread_context_switch(Thread* from, Thread* to)
 
 		// set the new page directory
 #ifdef __x86_64__
+		lazy = false;
 		load_paging_structures(cpuData, toPagingStructures);
 #else
 		x86_swap_pgdir(toPagingStructures->pgdir_phys);

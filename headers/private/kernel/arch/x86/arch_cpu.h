@@ -487,6 +487,7 @@
 extern "C" {
 #endif
 extern bool gX86PCIDEnabled;
+extern bool gX86LazyTLBEnabled;
 #ifdef __cplusplus
 }
 #endif
