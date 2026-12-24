@@ -61,6 +61,7 @@ class OutlineView;
 class TitleView;
 class BRowContainer;
 class RecursiveOutlineIterator;
+class VisibleRowList;
 
 }	// ns BPrivate
 
@@ -149,6 +150,10 @@ private:
 			BPrivate::
 			BRowContainer*		fChildList;
 			bool				fIsExpanded;
+			uint32				fVisibleBlock : 24;
+				// The block of BPrivate::VisibleRowList this row is in, 0 if it
+				// is not in an open branch. In what used to be padding, so
+				// that the size stays the same.
 			float				fHeight;
 			BRow*				fNextSelected;
 			BRow*				fPrevSelected;
@@ -159,6 +164,7 @@ private:
 	friend class BColumnListView;
 	friend class BPrivate::RecursiveOutlineIterator;
 	friend class BPrivate::OutlineView;
+	friend class BPrivate::VisibleRowList;
 };
 
 // Information about a single column in the list.  A column knows

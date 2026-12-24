@@ -51,6 +51,9 @@ All rights reserved.
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+#include <vector>
 
 #include <Application.h>
 #include <Bitmap.h>
@@ -263,6 +266,114 @@ private:
 };
 
 
+/*!	The rows in open branches, in the order in which they are displayed.
+
+	Finds a row by its position and the position of a row without walking the
+	rows from the top. The rows are kept in blocks; every block knows how high
+	its rows are together, and where it begins. The latter is computed when it
+	is needed, starting from the first block that might have moved. A row
+	remembers its block.
+*/
+class VisibleRowList {
+private:
+	struct Entry {
+		BRow*	row;
+		float	height;
+		int32	level;
+	};
+
+	struct Block;
+
+public:
+	class Cursor {
+	public:
+								Cursor();
+
+			BRow*				Row() const;
+									// NULL when past the last row
+			int32				Level() const;
+			float				Top() const
+									{ return fTop; }
+			int32				Index() const
+									{ return fIndex; }
+			void				GoToNext();
+
+	private:
+			friend class VisibleRowList;
+
+			const VisibleRowList* fList;
+			Block*				fBlock;
+			int32				fEntry;
+			double				fTop;
+			int32				fIndex;
+	};
+
+								VisibleRowList(BRowContainer* rows);
+								~VisibleRowList();
+
+			void				MakeEmpty();
+			void				Invalidate();
+
+			void				Add(BRow* row, int32 rowIndex);
+			void				AddOpenBranch(BRow* parent);
+			void				Remove(BRow* row);
+			void				RemoveOpenBranch(BRow* parent);
+
+			bool				Find(const BRow* row, Cursor& _cursor);
+			Cursor				FindAt(float y);
+
+private:
+								VisibleRowList(const VisibleRowList&);
+			VisibleRowList&		operator=(const VisibleRowList&);
+
+			void				_Build();
+			void				_Free();
+			Block*				_BlockFor(const BRow* row) const;
+			void				_Insert(BRow* row, Block* block, int32 index,
+									int32 level);
+			Block*				_AddBlock(int32 order);
+			void				_RemoveBlock(Block* block);
+			void				_ValidateTops(int32 order);
+			void				_InvalidateTops(int32 order);
+	static	BRow*				_LastInOpenBranch(BRow* row);
+			void				_SetTo(Cursor& cursor, Block* block,
+									int32 index);
+
+			BRowContainer*		fRows;
+			std::vector<Block*>	fBlocks;
+			std::vector<Block*>	fBlocksByID;
+				// the ID 0 is not used
+			std::vector<uint32>	fFreeIDs;
+			int32				fValidTops;
+			bool				fNeedsBuild;
+};
+
+
+struct VisibleRowList::Block {
+	static const int32 kMaxEntries = 128;
+
+	uint32	id;
+	int32	order;
+	int32	count;
+	double	height;
+
+	// only valid if order < fValidTops
+	double	top;
+	int32	index;
+
+	Entry	entries[kMaxEntries];
+
+	int32 IndexOf(const BRow* row) const
+	{
+		for (int32 i = 0; i < count; i++) {
+			if (entries[i].row == row)
+				return i;
+		}
+		return -1;
+	}
+};
+
+
 class OutlineView : public BView {
 	typedef BView _inherited;
 public:
@@ -291,6 +402,8 @@ public:
 			void				RemoveRows(BList* rows);
 			void 				RemoveRow(BRow*);
 			BRowContainer*		RowList();
+			void				RowsReordered()
+									{ fVisibleRows.Invalidate(); }
 			void				UpdateRow(BRow*);
 			bool				FindParent(BRow* row, BRow** _parent,
 									bool* _isVisible);
@@ -339,11 +452,14 @@ private:
 			void				InvalidateCachedPositions();
 			bool				FindVisibleRect(BRow* row, BRect* _rect);
 			bool				RemoveRowFromSelectionOnly(BRow* row);
+			void				_ForgetRows(BRow* row);
+	static	bool				_IsOpenBranch(const BRow* row);
 
 			BList*				fColumns;
 			BList*				fSortColumns;
 			float				fItemsHeight;
 			BRowContainer		fRows;
+			VisibleRowList		fVisibleRows;
 			BRect				fVisibleRect;
 
 #if DOUBLE_BUFFERED_COLUMN_RESIZE
@@ -646,6 +762,7 @@ BRow::BRow()
 	:
 	fChildList(NULL),
 	fIsExpanded(false),
+	fVisibleBlock(0),
 	fHeight(std::max(kMinRowHeight,
 		ceilf(be_plain_font->Size() * kRowSpacing))),
 	fNextSelected(NULL),
@@ -660,6 +777,7 @@ BRow::BRow(float height)
 	:
 	fChildList(NULL),
 	fIsExpanded(false),
+	fVisibleBlock(0),
 	fHeight(height),
 	fNextSelected(NULL),
 	fPrevSelected(NULL),
@@ -1560,6 +1678,7 @@ BColumnListView::SwapRows(int32 index1, int32 index2, BRow* parentRow1,
 	container1->ReplaceItem(index1, row2);
 	container2->ReplaceItem(index2, row1);
 	std::swap(row1->fParent, row2->fParent);
+	fOutlineView->RowsReordered();
 
 	BRect rect1;
 	BRect rect2;
@@ -3346,6 +3465,457 @@ TitleView::FrameResized(float width, float height)
 }
 
 
+// #pragma mark - VisibleRowList
+
+
+VisibleRowList::Cursor::Cursor()
+	:
+	fList(NULL),
+	fBlock(NULL),
+	fEntry(0),
+	fTop(0),
+	fIndex(0)
+{
+}
+
+
+BRow*
+VisibleRowList::Cursor::Row() const
+{
+	return fBlock != NULL ? fBlock->entries[fEntry].row : NULL;
+}
+
+
+int32
+VisibleRowList::Cursor::Level() const
+{
+	return fBlock != NULL ? fBlock->entries[fEntry].level : 0;
+}
+
+
+void
+VisibleRowList::Cursor::GoToNext()
+{
+	if (fBlock == NULL)
+		return;
+
+	fTop += fBlock->entries[fEntry].height + 1;
+	fIndex++;
+
+	if (++fEntry < fBlock->count)
+		return;
+
+	size_t next = fBlock->order + 1;
+	fBlock = next < fList->fBlocks.size() ? fList->fBlocks[next] : NULL;
+	fEntry = 0;
+}
+
+
+VisibleRowList::VisibleRowList(BRowContainer* rows)
+	:
+	fRows(rows),
+	fValidTops(0),
+	fNeedsBuild(false)
+{
+	fBlocksByID.push_back(NULL);
+}
+
+
+VisibleRowList::~VisibleRowList()
+{
+	_Free();
+}
+
+
+/*!	The rows are not touched, they may be gone already.
+*/
+void
+VisibleRowList::MakeEmpty()
+{
+	_Free();
+	fNeedsBuild = false;
+}
+
+
+/*!	For changes that affect many rows. The list is built again when somebody
+	asks for something.
+*/
+void
+VisibleRowList::Invalidate()
+{
+	fNeedsBuild = true;
+}
+
+
+/*!	Adds a row that is in its parent's list already, at \a rowIndex. The parent
+	must be open and in here itself. The row must not have open children.
+*/
+void
+VisibleRowList::Add(BRow* row, int32 rowIndex)
+{
+	if (fNeedsBuild)
+		return;
+
+	BRowContainer* siblings = fRows;
+	int32 level = 0;
+	Block* block = NULL;
+	int32 index = 0;
+
+	// Find the row this one comes after.
+	BRow* previous = row->fParent;
+	if (previous != NULL) {
+		siblings = previous->fChildList;
+		block = _BlockFor(previous);
+		if (block == NULL)
+			return;
+		index = block->IndexOf(previous);
+		level = block->entries[index].level + 1;
+	}
+
+	if (rowIndex > 0) {
+		previous = _LastInOpenBranch(siblings->ItemAt(rowIndex - 1));
+		block = _BlockFor(previous);
+		index = block->IndexOf(previous);
+	}
+
+	if (previous != NULL)
+		index++;
+	else if (!fBlocks.empty())
+		block = fBlocks[0];
+
+	_Insert(row, block, index, level);
+}
+
+
+/*!	Adds all rows in open branches below the given row, which was just opened.
+*/
+void
+VisibleRowList::AddOpenBranch(BRow* parent)
+{
+	if (fNeedsBuild)
+		return;
+
+	Block* block = _BlockFor(parent);
+	if (block == NULL)
+		return;
+
+	int32 index = block->IndexOf(parent);
+	const int32 level = block->entries[index].level + 1;
+
+	for (RecursiveOutlineIterator iterator(parent->fChildList);
+		iterator.CurrentRow() != NULL; iterator.GoToNext()) {
+		BRow* row = iterator.CurrentRow();
+		_Insert(row, block, index + 1, level + iterator.CurrentLevel());
+		block = fBlocksByID[row->fVisibleBlock];
+		index = block->IndexOf(row);
+	}
+}
+
+
+void
+VisibleRowList::Remove(BRow* row)
+{
+	if (fNeedsBuild) {
+		row->fVisibleBlock = 0;
+		return;
+	}
+
+	Block* block = _BlockFor(row);
+	if (block == NULL)
+		return;
+
+	const int32 index = block->IndexOf(row);
+	block->height -= block->entries[index].height + 1;
+	block->count--;
+	memmove(block->entries + index, block->entries + index + 1,
+		(block->count - index) * sizeof(Entry));
+	row->fVisibleBlock = 0;
+
+	_InvalidateTops(block->order + 1);
+
+	if (block->count == 0) {
+		_RemoveBlock(block);
+		return;
+	}
+
+	// Don't let many nearly empty blocks remain.
+	if (block->count > Block::kMaxEntries / 4
+		|| block->order + 1 == (int32)fBlocks.size()) {
+		return;
+	}
+	Block* next = fBlocks[block->order + 1];
+	if (block->count + next->count > Block::kMaxEntries / 2)
+		return;
+
+	for (int32 i = 0; i < next->count; i++) {
+		block->entries[block->count++] = next->entries[i];
+		next->entries[i].row->fVisibleBlock = block->id;
+	}
+	block->height += next->height;
+	_RemoveBlock(next);
+}
+
+
+/*!	Removes all rows in open branches below the given row.
+*/
+void
+VisibleRowList::RemoveOpenBranch(BRow* parent)
+{
+	for (RecursiveOutlineIterator iterator(parent->fChildList);
+		iterator.CurrentRow() != NULL; iterator.GoToNext()) {
+		Remove(iterator.CurrentRow());
+	}
+}
+
+
+bool
+VisibleRowList::Find(const BRow* row, Cursor& _cursor)
+{
+	if (row == NULL)
+		return false;
+
+	_Build();
+
+	Block* block = _BlockFor(row);
+	if (block == NULL)
+		return false;
+
+	_SetTo(_cursor, block, block->IndexOf(row));
+	return true;
+}
+
+
+/*!	Returns the first row that does not end above \a y. If there is none, the
+	cursor has no row, and its top is where another row would be added.
+*/
+VisibleRowList::Cursor
+VisibleRowList::FindAt(float y)
+{
+	_Build();
+
+	Cursor cursor;
+	cursor.fList = this;
+	if (fBlocks.empty())
+		return cursor;
+
+	_ValidateTops(fBlocks.size() - 1);
+
+	// the last block that begins at or above y
+	int32 lower = 0;
+	int32 upper = fBlocks.size() - 1;
+	while (lower < upper) {
+		int32 middle = (lower + upper + 1) / 2;
+		if (fBlocks[middle]->top <= y)
+			lower = middle;
+		else
+			upper = middle - 1;
+	}
+
+	_SetTo(cursor, fBlocks[lower], 0);
+	while (cursor.fBlock != NULL
+		&& cursor.fTop + cursor.fBlock->entries[cursor.fEntry].height < y) {
+		cursor.GoToNext();
+	}
+
+	return cursor;
+}
+
+
+void
+VisibleRowList::_Build()
+{
+	if (!fNeedsBuild)
+		return;
+
+	_Free();
+	fNeedsBuild = false;
+
+	// Leave some space in the blocks for rows that are inserted later.
+	const int32 kFill = Block::kMaxEntries * 3 / 4;
+
+	Block* block = NULL;
+	for (RecursiveOutlineIterator iterator(fRows);
+		iterator.CurrentRow() != NULL; iterator.GoToNext()) {
+		if (block == NULL || block->count == kFill)
+			block = _AddBlock(fBlocks.size());
+
+		_Insert(iterator.CurrentRow(), block, block->count,
+			iterator.CurrentLevel());
+	}
+}
+
+
+void
+VisibleRowList::_Free()
+{
+	for (size_t i = 0; i < fBlocks.size(); i++)
+		delete fBlocks[i];
+
+	fBlocks.clear();
+	fBlocksByID.resize(1);
+	fFreeIDs.clear();
+	fValidTops = 0;
+}
+
+
+/*!	Returns \c NULL if the row is not in an open branch of this list.
+*/
+VisibleRowList::Block*
+VisibleRowList::_BlockFor(const BRow* row) const
+{
+	const uint32 id = row->fVisibleBlock;
+	if (id == 0 || id >= fBlocksByID.size())
+		return NULL;
+
+	Block* block = fBlocksByID[id];
+	if (block == NULL || block->IndexOf(row) < 0) {
+		// it is in another list view
+		return NULL;
+	}
+
+	return block;
+}
+
+
+void
+VisibleRowList::_Insert(BRow* row, Block* block, int32 index, int32 level)
+{
+	if (block == NULL)
+		block = _AddBlock(0);
+
+	if (block->count == Block::kMaxEntries) {
+		Block* next = _AddBlock(block->order + 1);
+		if (index == block->count) {
+			// Rows are usually added at the end, or one after the other: leave
+			// this block full.
+			block = next;
+			index = 0;
+		} else {
+			const int32 half = block->count / 2;
+			for (int32 i = half; i < block->count; i++) {
+				const Entry& entry = block->entries[i];
+				next->entries[next->count++] = entry;
+				next->height += entry.height + 1;
+				entry.row->fVisibleBlock = next->id;
+			}
+			block->count = half;
+			block->height -= next->height;
+
+			if (index > half) {
+				block = next;
+				index -= half;
+			}
+		}
+	}
+
+	memmove(block->entries + index + 1, block->entries + index,
+		(block->count - index) * sizeof(Entry));
+	Entry& entry = block->entries[index];
+	entry.row = row;
+	entry.height = row->Height();
+	entry.level = level;
+	block->count++;
+	block->height += entry.height + 1;
+	row->fVisibleBlock = block->id;
+
+	_InvalidateTops(block->order + 1);
+}
+
+
+VisibleRowList::Block*
+VisibleRowList::_AddBlock(int32 order)
+{
+	Block* block = new Block;
+	block->order = order;
+	block->count = 0;
+	block->height = 0;
+
+	if (fFreeIDs.empty()) {
+		block->id = fBlocksByID.size();
+		fBlocksByID.push_back(block);
+	} else {
+		block->id = fFreeIDs.back();
+		fFreeIDs.pop_back();
+		fBlocksByID[block->id] = block;
+	}
+
+	fBlocks.insert(fBlocks.begin() + order, block);
+	for (size_t i = order + 1; i < fBlocks.size(); i++)
+		fBlocks[i]->order = i;
+
+	_InvalidateTops(order);
+	return block;
+}
+
+
+void
+VisibleRowList::_RemoveBlock(Block* block)
+{
+	const int32 order = block->order;
+	fBlocks.erase(fBlocks.begin() + order);
+	for (size_t i = order; i < fBlocks.size(); i++)
+		fBlocks[i]->order = i;
+
+	fBlocksByID[block->id] = NULL;
+	fFreeIDs.push_back(block->id);
+	delete block;
+
+	_InvalidateTops(order);
+}
+
+
+void
+VisibleRowList::_ValidateTops(int32 order)
+{
+	for (; fValidTops <= order; fValidTops++) {
+		Block* block = fBlocks[fValidTops];
+		if (fValidTops == 0) {
+			block->top = 0;
+			block->index = 0;
+		} else {
+			const Block* previous = fBlocks[fValidTops - 1];
+			block->top = previous->top + previous->height;
+			block->index = previous->index + previous->count;
+		}
+	}
+}
+
+
+void
+VisibleRowList::_InvalidateTops(int32 order)
+{
+	if (fValidTops > order)
+		fValidTops = order;
+}
+
+
+/*static*/ BRow*
+VisibleRowList::_LastInOpenBranch(BRow* row)
+{
+	while (row->fIsExpanded && row->fChildList != NULL
+		&& row->fChildList->CountItems() > 0) {
+		row = row->fChildList->ItemAt(row->fChildList->CountItems() - 1);
+	}
+
+	return row;
+}
+
+
+void
+VisibleRowList::_SetTo(Cursor& cursor, Block* block, int32 index)
+{
+	_ValidateTops(block->order);
+
+	cursor.fList = this;
+	cursor.fBlock = block;
+	cursor.fEntry = index;
+	cursor.fTop = block->top;
+	cursor.fIndex = block->index + index;
+	for (int32 i = 0; i < index; i++)
+		cursor.fTop += block->entries[i].height + 1;
+}
+
+
 // #pragma mark - OutlineView
 
 
@@ -3357,6 +3927,7 @@ OutlineView::OutlineView(BRect rect, BList* visibleColumns, BList* sortColumns,
 	fColumns(visibleColumns),
 	fSortColumns(sortColumns),
 	fItemsHeight(0.0),
+	fVisibleRows(&fRows),
 	fVisibleRect(rect.OffsetToCopy(0, 0)),
 	fFocusRow(0),
 	fRollOverRow(0),
@@ -3376,6 +3947,7 @@ OutlineView::OutlineView(BRect rect, BList* visibleColumns, BList* sortColumns,
 	fEditMode(false),
 	fDragging(false),
 	fClickCount(0),
+	fTargetRow(NULL),
 	fDropHighlightY(-1)
 {
 	SetViewColor(B_TRANSPARENT_COLOR);
@@ -3405,7 +3977,8 @@ OutlineView::Clear()
 {
 	DeselectAll();
 		// Make sure selection list doesn't point to deleted rows!
-	fRowsRemoved = true;
+	_ForgetRows(NULL);
+	fVisibleRows.MakeEmpty();
 	RecursiveDeleteRows(&fRows, false);
 	fItemsHeight = 0.0;
 	FixScrollBar(true);
@@ -3472,16 +4045,15 @@ OutlineView::RecursiveDeleteRows(BRowContainer* list, bool isOwner)
 	if (list == NULL)
 		return;
 
-	while (true) {
-		BRow* row = list->RemoveItemAt(0L);
-		if (row == 0)
-			break;
-
+	const int32 count = list->CountItems();
+	for (int32 i = 0; i < count; i++) {
+		BRow* row = list->ItemAt(i);
 		if (row->fChildList)
 			RecursiveDeleteRows(row->fChildList, true);
 
 		delete row;
 	}
+	list->MakeEmpty(false);
 
 	if (isOwner)
 		delete list;
@@ -3501,16 +4073,15 @@ OutlineView::RedrawColumn(BColumn* column, float leftEdge, bool isFirstColumn)
 
 	font_height fh;
 	GetFontHeight(&fh);
-	float line = 0.0;
-	bool tintedLine = true;
-	for (RecursiveOutlineIterator iterator(&fRows); iterator.CurrentRow();
-		line += iterator.CurrentRow()->Height() + 1, iterator.GoToNext()) {
+	for (VisibleRowList::Cursor cursor = fVisibleRows.FindAt(fVisibleRect.top);
+		cursor.Row() != NULL; cursor.GoToNext()) {
 
-		BRow* row = iterator.CurrentRow();
+		BRow* row = cursor.Row();
+		const float line = cursor.Top();
 		float rowHeight = row->Height();
 		if (line > fVisibleRect.bottom)
 			break;
-		tintedLine = !tintedLine;
+		const bool tintedLine = cursor.Index() % 2 != 0;
 
 		if (line + rowHeight >= fVisibleRect.top) {
 #if DOUBLE_BUFFERED_COLUMN_RESIZE
@@ -3555,9 +4126,9 @@ OutlineView::RedrawColumn(BColumn* column, float leftEdge, bool isFirstColumn)
 			if (isFirstColumn) {
 				// If this is the first column, double buffer drawing the latch
 				// too.
-				destRect.left += iterator.CurrentLevel() * kOutlineLevelIndent
+				destRect.left += cursor.Level() * kOutlineLevelIndent
 					- fMasterView->LatchWidth();
-				sourceRect.left += iterator.CurrentLevel() * kOutlineLevelIndent
+				sourceRect.left += cursor.Level() * kOutlineLevelIndent
 					- fMasterView->LatchWidth();
 
 				LatchType pos = B_NO_LATCH;
@@ -3653,16 +4224,15 @@ OutlineView::Draw(BRect invalidBounds)
 	font_height fh;
 	GetFontHeight(&fh);
 
-	float line = 0.0;
-	bool tintedLine = true;
+	VisibleRowList::Cursor cursor = fVisibleRows.FindAt(invalidBounds.top);
 	int32 numColumns = fColumns->CountItems();
-	for (RecursiveOutlineIterator iterator(&fRows); iterator.CurrentRow();
-		iterator.GoToNext()) {
-		BRow* row = iterator.CurrentRow();
+	for (; cursor.Row() != NULL; cursor.GoToNext()) {
+		BRow* row = cursor.Row();
+		const float line = cursor.Top();
 		if (line > invalidBounds.bottom)
 			break;
 
-		tintedLine = !tintedLine;
+		const bool tintedLine = cursor.Index() % 2 != 0;
 		float rowHeight = row->Height();
 
 		if (line >= invalidBounds.top - rowHeight) {
@@ -3710,7 +4280,7 @@ OutlineView::Draw(BRect invalidBounds)
 					BRect destRect(fullRect);
 					if (isFirstColumn) {
 						fullRect.left -= fMasterView->LatchWidth();
-						destRect.left += iterator.CurrentLevel()
+						destRect.left += cursor.Level()
 							* kOutlineLevelIndent;
 						if (destRect.left >= destRect.right) {
 							// clipped
@@ -3807,10 +4377,9 @@ OutlineView::Draw(BRect invalidBounds)
 			SetHighColor(fMasterView->Color(B_COLOR_ROW_DIVIDER));
 			StrokeRect(BRect(0, line, 10000.0, line + rowHeight));
 		}
-
-		line += rowHeight + 1;
 	}
 
+	const float line = cursor.Top();
 	if (line <= invalidBounds.bottom) {
 		// fill background below last item
 		SetHighColor(fMasterView->Color(B_COLOR_BACKGROUND));
@@ -3830,22 +4399,11 @@ BRow*
 OutlineView::FindRow(float ypos, int32* _rowIndent, float* _top)
 {
 	if (_rowIndent && _top) {
-		float line = 0.0;
-		for (RecursiveOutlineIterator iterator(&fRows); iterator.CurrentRow();
-			iterator.GoToNext()) {
-
-			BRow* row = iterator.CurrentRow();
-			if (line > ypos)
-				break;
-
-			float rowHeight = row->Height();
-			if (ypos <= line + rowHeight) {
-				*_top = line;
-				*_rowIndent = iterator.CurrentLevel();
-				return row;
-			}
-
-			line += rowHeight + 1;
+		VisibleRowList::Cursor cursor = fVisibleRows.FindAt(ypos);
+		if (cursor.Row() != NULL && cursor.Top() <= ypos) {
+			*_top = cursor.Top();
+			*_rowIndent = cursor.Level();
+			return cursor.Row();
 		}
 	}
 
@@ -4140,6 +4698,10 @@ OutlineView::MouseMoved(BPoint position, uint32 /*transit*/,
 
 		switch (fCurrentState) {
 			case LATCH_CLICKED:
+				if (fTargetRow == NULL) {
+					// the row was removed in the meantime
+					break;
+				}
 				if (fTargetRow->fNextSelected != 0)
 					SetHighColor(fMasterView->Color(B_COLOR_SELECTION));
 				else
@@ -4157,6 +4719,8 @@ OutlineView::MouseMoved(BPoint position, uint32 /*transit*/,
 				break;
 
 			case ROW_CLICKED:
+				if (fTargetRow == NULL)
+					break;
 				if (abs((int)(position.x - fClickPoint.x)) > kRowDragSensitivity
 					|| abs((int)(position.y - fClickPoint.y))
 						> kRowDragSensitivity) {
@@ -4238,7 +4802,7 @@ OutlineView::MouseUp(BPoint position)
 
 	switch (fCurrentState) {
 		case LATCH_CLICKED:
-			if (fLatchRect.Contains(position)) {
+			if (fTargetRow != NULL && fLatchRect.Contains(position)) {
 				fMasterView->ExpandOrCollapse(fTargetRow,
 					!fTargetRow->fIsExpanded);
 			}
@@ -4470,10 +5034,14 @@ OutlineView::ExpandOrCollapse(BRow* parentRow, bool expand)
 	if (parentRow->fIsExpanded == expand)
 		return;
 
+	// This has to come first: it may have to build the list of visible rows,
+	// and that must not have the rows yet that AddOpenBranch() adds below.
+	BRect parentRect;
+	const bool isInOpenBranch = FindRect(parentRow, &parentRect);
+
 	parentRow->fIsExpanded = expand;
 
-	BRect parentRect;
-	if (FindRect(parentRow, &parentRect)) {
+	if (isInOpenBranch) {
 		// Determine my new height
 		float subTreeHeight = 0.0;
 		if (parentRow->fIsExpanded)
@@ -4494,6 +5062,11 @@ OutlineView::ExpandOrCollapse(BRow* parentRow, bool expand)
 			}
 		fItemsHeight += subTreeHeight;
 
+		if (expand)
+			fVisibleRows.AddOpenBranch(parentRow);
+		else
+			fVisibleRows.RemoveOpenBranch(parentRow);
+
 		// Adjust focus row if necessary.
 		if (FindRect(fFocusRow, &fFocusRowRect) == false) {
 			// focus row is in a subtree that has collapsed,
@@ -4506,6 +5079,49 @@ OutlineView::ExpandOrCollapse(BRow* parentRow, bool expand)
 			fVisibleRect.bottom));
 		FixScrollBar(false);
 	}
+}
+
+
+/*!	Drops the pointers to the given row, which is about to be removed, and to
+	those below it. After that it may be deleted. \c NULL stands for all rows.
+	The focus row is taken care of elsewhere, as it moves on to another row.
+*/
+void
+OutlineView::_ForgetRows(BRow* row)
+{
+	fRowsRemoved = true;
+
+	BRow** pointers[] = {
+		&fTargetRow, &fRollOverRow, &fLastSelectedItem, &fFirstSelectedItem
+	};
+	for (size_t i = 0; i < B_COUNT_OF(pointers); i++) {
+		BRow* other = *pointers[i];
+		while (other != row && other != NULL)
+			other = other->fParent;
+		if (other == row)
+			*pointers[i] = NULL;
+	}
+
+	if (row == NULL) {
+		fFocusRow = NULL;
+		fCurrentRow = NULL;
+		fCurrentField = NULL;
+		fCurrentColumn = NULL;
+	}
+}
+
+
+/*!	Whether children of the given row are displayed (as far as they are within
+	the visible part). \c NULL stands for the top level.
+*/
+/*static*/ bool
+OutlineView::_IsOpenBranch(const BRow* row)
+{
+	for (; row != NULL; row = row->fParent) {
+		if (!row->fIsExpanded)
+			return false;
+	}
+	return true;
 }
 
 
@@ -4531,7 +5147,6 @@ OutlineView::RemoveRow(BRow* row)
 {
 	if (row == NULL)
 		return;
-	fRowsRemoved = true;
 
 	BRow* parentRow = NULL;
 	bool parentIsVisible = false;
@@ -4573,6 +5188,12 @@ OutlineView::RemoveRow(BRow* row)
 		else
 			ScrollBy(0.0, -Bounds().top);
 	}
+
+	if (row->fIsExpanded)
+		fVisibleRows.RemoveOpenBranch(row);
+	fVisibleRows.Remove(row);
+	_ForgetRows(row);
+
 	if (parentRow != NULL) {
 		parentRow->fChildList->RemoveItem(row);
 		if (parentRow->fChildList->CountItems() == 0) {
@@ -4610,7 +5231,6 @@ OutlineView::RemoveRows(BList* rows)
 {
 	if (rows->IsEmpty())
 		return;
-	fRowsRemoved = true;
 
 	// a limitation of the method is that all of the rows must be on the same
 	// parent.
@@ -4693,13 +5313,31 @@ OutlineView::RemoveRows(BList* rows)
 			ScrollBy(0.0, -Bounds().top);
 	}
 
+	for (int32 i = 0; i < countRows; i++) {
+		BRow* row = static_cast<BRow*>(rows->ItemAt(i));
+		if (row->fIsExpanded)
+			fVisibleRows.RemoveOpenBranch(row);
+		fVisibleRows.Remove(row);
+		_ForgetRows(row);
+
+		// This marks the rows for the loop below.
+		row->fList = NULL;
+	}
+
+	// Remove all of them in one go, searching each in the list takes long when
+	// there are many.
+	BRowContainer* list = parentRow != NULL ? parentRow->fChildList : &fRows;
+	BList* items = BObjectList<BRow>::Private(list).AsBList();
+	const int32 countItems = items->CountItems();
+	BRow** itemArray = (BRow**)items->Items();
+	int32 countLeft = 0;
+	for (int32 i = 0; i < countItems; i++) {
+		if (itemArray[i]->fList != NULL)
+			itemArray[countLeft++] = itemArray[i];
+	}
+	items->RemoveItems(countLeft, countItems - countLeft);
+
 	if (parentRow != NULL) {
-
-		for (int32 i = 0; i < countRows; i++) {
-			BRow* row = static_cast<BRow*>(rows->ItemAt(i));
-			parentRow->fChildList->RemoveItem(row);
-		}
-
 		if (parentRow->fChildList->CountItems() == 0) {
 			delete parentRow->fChildList;
 			parentRow->fChildList = 0;
@@ -4708,11 +5346,6 @@ OutlineView::RemoveRows(BList* rows)
 			BRect parentRowRect;
 			if (parentIsVisible && FindRect(parentRow, &parentRowRect))
 				Invalidate(parentRowRect);
-		}
-	} else {
-		for (int32 i = 0; i < countRows; i++) {
-			BRow* row = static_cast<BRow*>(rows->ItemAt(i));
-			fRows.RemoveItem(row);
 		}
 	}
 
@@ -4852,6 +5485,12 @@ OutlineView::AddRows(BList* addedRows, int32 index, BRow* parentRow)
 	const bool parentRowEmptyOnEntry = parentRow == NULL
 		|| parentRow->fChildList == NULL
 		|| parentRow->fChildList->CountItems() == 0;
+	const bool isInOpenBranch = _IsOpenBranch(parentRow);
+
+	// If there are more, the list of visible rows is built again.
+	const int32 kMaxSingleRows = 64;
+	if (isInOpenBranch && addedRows->CountItems() > kMaxSingleRows)
+		fVisibleRows.Invalidate();
 
 	float maxRowHeight = 0.0f;
 	float sumRowHeight = 0.0f;
@@ -4864,6 +5503,9 @@ OutlineView::AddRows(BList* addedRows, int32 index, BRow* parentRow)
 		int insertedIndex = AddRowToParentOnly(row, index, parentRow);
 
 		if (insertedIndex >= 0) {
+			if (isInOpenBranch && countAddedRows <= kMaxSingleRows)
+				fVisibleRows.Add(row, insertedIndex);
+
 			if (firstIndex < 0 || insertedIndex <= firstIndex) {
 				firstIndex = insertedIndex;
 				firstRow = row;
@@ -4885,7 +5527,7 @@ OutlineView::AddRows(BList* addedRows, int32 index, BRow* parentRow)
 	// Now that the rows are loaded in, the metrics and other aspects of the
 	// user interface need to be updated.
 
-	if (parentRow == 0 || parentRow->fIsExpanded)
+	if (isInOpenBranch)
 		fItemsHeight += (sumRowHeight + static_cast<float>(countAddedRows));
 			// the height of the rows plus 1.0 for each row.
 
@@ -4931,13 +5573,16 @@ OutlineView::AddRow(BRow* row, int32 Index, BRow* parentRow)
 	if (!row)
 		return;
 
-	AddRowToParentOnly(row, Index, parentRow);
+	const int32 rowIndex = AddRowToParentOnly(row, Index, parentRow);
+	const bool isInOpenBranch = _IsOpenBranch(parentRow);
+	if (isInOpenBranch)
+		fVisibleRows.Add(row, rowIndex);
 
 #ifdef DOUBLE_BUFFERED_COLUMN_RESIZE
 	ResizeBufferView()->UpdateMaxHeight(row->Height());
 #endif
 
-	if (parentRow == 0 || parentRow->fIsExpanded)
+	if (isInOpenBranch)
 		fItemsHeight += row->Height() + 1;
 
 	FixScrollBar(false);
@@ -5141,18 +5786,8 @@ bool
 OutlineView::FindVisibleRect(BRow* row, BRect* _rect)
 {
 	if (row && _rect) {
-		float line = 0.0;
-		for (RecursiveOutlineIterator iterator(&fRows); iterator.CurrentRow();
-			iterator.GoToNext()) {
-
-			if (iterator.CurrentRow() == row) {
-				_rect->Set(fVisibleRect.left, line, fVisibleRect.right,
-					line + row->Height());
-				return line <= fVisibleRect.bottom;
-			}
-
-			line += iterator.CurrentRow()->Height() + 1;
-		}
+		if (FindRect(row, _rect))
+			return _rect->top <= fVisibleRect.bottom;
 	}
 	return false;
 }
@@ -5164,19 +5799,13 @@ OutlineView::FindVisibleRect(BRow* row, BRect* _rect)
 bool
 OutlineView::FindRect(const BRow* row, BRect* _rect)
 {
-	float line = 0.0;
-	for (RecursiveOutlineIterator iterator(&fRows); iterator.CurrentRow();
-		iterator.GoToNext()) {
-		if (iterator.CurrentRow() == row) {
-			_rect->Set(fVisibleRect.left, line, fVisibleRect.right,
-				line + row->Height());
-			return true;
-		}
+	VisibleRowList::Cursor cursor;
+	if (!fVisibleRows.Find(row, cursor))
+		return false;
 
-		line += iterator.CurrentRow()->Height() + 1;
-	}
-
-	return false;
+	_rect->Set(fVisibleRect.left, cursor.Top(), fVisibleRect.right,
+		cursor.Top() + row->Height());
+	return true;
 }
 
 
@@ -5198,20 +5827,18 @@ void
 OutlineView::DeselectAll()
 {
 	// Invalidate all selected rows
-	float line = 0.0;
-	for (RecursiveOutlineIterator iterator(&fRows); iterator.CurrentRow();
-		iterator.GoToNext()) {
+	for (VisibleRowList::Cursor cursor = fVisibleRows.FindAt(fVisibleRect.top);
+		cursor.Row() != NULL; cursor.GoToNext()) {
+		const float line = cursor.Top();
 		if (line > fVisibleRect.bottom)
 			break;
 
-		BRow* row = iterator.CurrentRow();
+		BRow* row = cursor.Row();
 		if (line + row->Height() > fVisibleRect.top) {
 			if (row->fNextSelected != 0)
 				Invalidate(BRect(fVisibleRect.left, line, fVisibleRect.right,
 					line + row->Height()));
 		}
-
-		line += row->Height() + 1;
 	}
 
 	// Set items not selected
@@ -5268,6 +5895,7 @@ OutlineView::SortList(BRowContainer* list, bool isVisible)
 		BRow** items
 			= (BRow**) BObjectList<BRow>::Private(list).AsBList()->Items();
 		int32 numItems = list->CountItems();
+		bool changed = false;
 		int h;
 		for (h = 1; h < numItems / 9; h = 3 * h + 1)
 			;
@@ -5277,15 +5905,19 @@ OutlineView::SortList(BRowContainer* list, bool isVisible)
 				BRow* temp = items[step];
 				int i;
 				for (i = step - h; i >= 0; i -= h) {
-					if (CompareRows(temp, items[i]) < 0)
+					if (CompareRows(temp, items[i]) < 0) {
 						items[i + h] = items[i];
-					else
+						changed = true;
+					} else
 						break;
 				}
 
 				items[i + h] = temp;
 			}
 		}
+
+		if (changed)
+			fVisibleRows.Invalidate();
 
 		if (isVisible) {
 			Invalidate();
