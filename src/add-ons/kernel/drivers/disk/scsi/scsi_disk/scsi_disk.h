@@ -19,6 +19,15 @@ struct IOScheduler;
 #define SCSI_DISK_DRIVER_MODULE_NAME "drivers/disk/scsi/scsi_disk/driver_v1"
 #define SCSI_DISK_DEVICE_MODULE_NAME "drivers/disk/scsi/scsi_disk/device_v1"
 
+// How many operations the I/O scheduler can have prepared or running: as many
+// as it starts in one iteration, and twice what a drive can queue. Bounce
+// buffers are only for transfers that are not aligned.
+#define DMA_BUFFER_COUNT		64
+#define DMA_BOUNCE_BUFFER_COUNT	8
+
+
+struct RetryQueue;
+
 
 struct das_driver_info {
 	device_node*			node;
@@ -27,6 +36,8 @@ struct das_driver_info {
 	scsi_device_interface*	scsi;
 	IOScheduler*			io_scheduler;
 	DMAResource*			dma_resource;
+	RetryQueue*				retry_queue;
+								// NULL: one operation at a time
 
 	uint64					capacity;
 	uint32					block_size;

@@ -32,6 +32,12 @@ const phys_size_t kMaxBounceBufferSize = 4 * B_PAGE_SIZE;
 	// buffer is split into pieces of its size.
 const phys_size_t kMaxSingleBounceBufferSize = 256 * B_PAGE_SIZE;
 
+// A request that is too large for one operation is split at a multiple of
+// this: a transfer that starts or ends inside a physical block of the medium
+// costs a disk with 4 KiB blocks a read-modify-write cycle when writing (a
+// revolution of a hard disk), and reading the block twice.
+const generic_size_t kSplitAlignment = 4096;
+
 
 DMABuffer*
 DMABuffer::Create(size_t count)
@@ -433,7 +439,8 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 	uint32 vecIndex = request->VecIndex();
 	uint32 vecOffset = request->VecOffset();
 	generic_size_t totalLength = min_c(request->RemainingBytes(),
-		fRestrictions.max_transfer_size);
+		fRestrictions.max_transfer_size - partialBegin);
+		// a partial begin is part of the transfer, too
 
 	if (maxOperationLength > 0
 		&& maxOperationLength < totalLength + partialBegin) {
@@ -447,6 +454,21 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 		return B_BUSY;
 
 	dmaBuffer->SetVecCount(0);
+
+	// Whatever makes us return early, the DMA buffer has to go back: the
+	// caller only gets (and later recycles) it with a prepared operation.
+	struct BufferReturner {
+		DMABufferList&	list;
+		DMABuffer*		buffer;
+
+		~BufferReturner()
+		{
+			if (buffer != NULL) {
+				buffer->SetBounceBuffer(NULL);
+				list.Add(buffer);
+			}
+		}
+	} bufferReturner = { fDMABuffers, dmaBuffer };
 
 	generic_io_vec* vecs = NULL;
 	uint32 segmentCount = 0;
@@ -687,8 +709,14 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 			_CutBuffer(*dmaBuffer, physicalBounceBuffer, bounceLeft, diff);
 			dmaLength -= diff;
 
-			if (_AddBounceBuffer(*dmaBuffer, physicalBounceBuffer,
+			const phys_size_t previousBounceLeft = bounceLeft;
+			if (dmaLength + fBlockSize > fRestrictions.max_transfer_size
+				|| _AddBounceBuffer(*dmaBuffer, physicalBounceBuffer,
 					bounceLeft, fBlockSize, true) == 0) {
+				// remove what it may have added before it failed
+				_CutBuffer(*dmaBuffer, physicalBounceBuffer, bounceLeft,
+					previousBounceLeft - bounceLeft);
+
 				// If we cannot write anything, we can't process the request at
 				// all.
 				TRACE("  adding bounce buffer failed!!!\n");
@@ -747,6 +775,14 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 		}
 	}
 
+	if (offset + (off_t)dmaLength < requestEnd) {
+		generic_size_t toCut = (offset + dmaLength) & (kSplitAlignment - 1);
+		if (toCut < dmaLength && (toCut & (fBlockSize - 1)) == 0) {
+			_CutBuffer(*dmaBuffer, physicalBounceBuffer, bounceLeft, toCut);
+			dmaLength -= toCut;
+		}
+	}
+
 	operation->SetBuffer(dmaBuffer);
 	operation->SetBlockSize(fBlockSize);
 	operation->SetOriginalRange(originalOffset,
@@ -764,9 +800,14 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 
 
 	status_t error = operation->Prepare(request);
-	if (error != B_OK)
+	if (error != B_OK) {
+		if (operation->UsesBounceBuffer())
+			fBounceBuffers.Add(bounceBuffer);
+		operation->SetBuffer(NULL);
 		return error;
+	}
 
+	bufferReturner.buffer = NULL;
 	request->Advance(operation->OriginalLength());
 
 	return B_OK;

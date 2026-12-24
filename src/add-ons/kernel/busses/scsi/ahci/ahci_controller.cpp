@@ -4,6 +4,7 @@
  */
 
 #include "ahci_controller.h"
+#include "ahci_quirks.h"
 #include "util.h"
 
 #include <algorithm>
@@ -339,12 +340,79 @@ AHCIController::Init()
 		}
 	}
 
+	// Wait for the devices of all ports together: an empty port takes 100 ms,
+	// and most machines have several of them.
+	for (bigtime_t waited = 0;; waited += kResetPollInterval) {
+		bool done = true;
+		for (int i = 0; i < fPortCount; i++) {
+			if (fPort[i] && !fPort[i]->PollReset(waited, kResetTimeout))
+				done = false;
+		}
+		if (done)
+			break;
+		snooze(kResetPollInterval);
+	}
+
+	for (int i = 0; i < fPortCount; i++) {
+		if (fPort[i])
+			fPort[i]->Init3();
+	}
 
 	return B_OK;
 
 err:
 	Uninit();
 	return B_ERROR;
+}
+
+
+/*!	Whether the port of a drive with the given \a driveQuirks may use native
+	command queuing. The "ncq" option of the "ahci" driver settings turns it
+	off, and so does the safe mode.
+*/
+bool
+AHCIController::CanQueue(uint32 driveQuirks) const
+{
+	if ((fRegs->cap & CAP_SNCQ) == 0
+		|| !ahci_controller_can_queue(fPCIVendorID, fPCIDeviceID, driveQuirks))
+		return false;
+
+	bool enabled = true;
+	void* settings = load_driver_settings("ahci");
+	if (settings != NULL) {
+		enabled = get_driver_boolean_parameter(settings, "ncq", true, true);
+		unload_driver_settings(settings);
+	}
+	settings = load_driver_settings(B_SAFEMODE_DRIVER_SETTINGS);
+	if (settings != NULL) {
+		if (get_driver_boolean_parameter(settings, B_SAFEMODE_SAFE_MODE, false,
+				true))
+			enabled = false;
+		unload_driver_settings(settings);
+	}
+	return enabled;
+}
+
+
+/*!	Whether the links may enter a power saving state. That is off unless the
+	"link_power_management" option of the "ahci" driver settings asks for it:
+	some drives do not come back from it, and we cannot know all of them.
+*/
+bool
+AHCIController::CanSaveLinkPower() const
+{
+	const uint32 kNeeded = CAP_SALP | CAP_PSC;
+	if ((fRegs->cap & kNeeded) != kNeeded)
+		return false;
+
+	void* settings = load_driver_settings("ahci");
+	if (settings == NULL)
+		return false;
+
+	bool enabled = get_driver_boolean_parameter(settings,
+		"link_power_management", false, true);
+	unload_driver_settings(settings);
+	return enabled;
 }
 
 

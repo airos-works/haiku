@@ -717,7 +717,7 @@ IOOperation::Dump() const
 	kprintf("  transferred:      %" B_PRIuGENADDR "\n", fTransferredBytes);
 	kprintf("  block size:       %" B_PRIuGENADDR "\n", fBlockSize);
 	kprintf("  saved vec index:  %u\n", fSavedVecIndex);
-	kprintf("  saved vec length: %u\n", fSavedVecLength);
+	kprintf("  saved vec length: %" B_PRIu32 "\n", fSavedVecLength);
 	kprintf("  r/w:              %s\n", IsWrite() ? "write" : "read");
 	kprintf("  phase:            %s\n", fPhase == PHASE_READ_BEGIN
 		? "read begin" : fPhase == PHASE_READ_END ? "read end"
@@ -1040,6 +1040,22 @@ IORequest::SetStatusAndNotify(status_t status)
 	locker.Unlock();
 
 	NotifyFinished();
+}
+
+
+/*!	Makes the request fail with \a status once its pending operations are
+	finished: nothing more is to be transferred. Does not notify anyone.
+*/
+void
+IORequest::Abort(status_t status)
+{
+	MutexLocker locker(fLock);
+
+	if (fStatus != 1)
+		return;
+
+	fStatus = status;
+	fPartialTransfer = true;
 }
 
 

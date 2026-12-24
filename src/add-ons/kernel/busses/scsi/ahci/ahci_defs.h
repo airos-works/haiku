@@ -135,7 +135,13 @@ enum {
 	PORT_CMD_ICC_ACTIVE		= (1 << 28),	// Interface Communication control
 	PORT_CMD_ICC_SLUMBER	= (6 << 28),	// Interface Communication control
 	PORT_CMD_ICC_MASK		= (0xf<<28),	// Interface Communication control
+	PORT_CMD_ASP	= (1 << 27),	// Aggressive Slumber (else Partial)
+	PORT_CMD_ALPE	= (1 << 26),	// Aggressive Link Power Mgmt. Enable
 	PORT_CMD_ATAPI	= (1 << 24),	// Device is ATAPI
+	PORT_CMD_ESP	= (1 << 21),	// External SATA Port
+	PORT_CMD_CPD	= (1 << 20),	// Cold Presence Detection
+	PORT_CMD_MPSP	= (1 << 19),	// Mechanical Presence Switch
+	PORT_CMD_HPCP	= (1 << 18),	// Hot Plug Capable Port
 	PORT_CMD_CR		= (1 << 15),	// Command List Running (DMA active)
 	PORT_CMD_FR		= (1 << 14),	// FIS Receive Running
 	PORT_CMD_FRE	= (1 << 4),		// FIS Receive Enable
@@ -170,6 +176,11 @@ enum {
 							| PORT_INT_IF | PORT_INT_INF | PORT_INT_OF \
 							| PORT_INT_IPM | PORT_INT_PRC | PORT_INT_PC \
 							| PORT_INT_UF)
+
+// what ends all queued commands
+#define PORT_INT_QUEUE_ERROR	(PORT_INT_TFE | PORT_INT_HBF | PORT_INT_HBD \
+									| PORT_INT_IF | PORT_INT_OF | PORT_INT_PRC \
+									| PORT_INT_PC | PORT_INT_UF)
 
 #define PORT_INT_MASK	(PORT_INT_ERROR | PORT_INT_DP | PORT_INT_SDB \
 							| PORT_INT_DS | PORT_INT_PS | PORT_INT_DHR)
@@ -307,6 +318,15 @@ typedef struct {
 } _PACKED prd;
 
 #define PRD_TABLE_ENTRY_COUNT 168
+	// enough for the largest transfer, if none of its pages are contiguous
+
+#define AHCI_MAX_TRANSFER_BLOCKS 1024
+	// 512 KiB. LBA48 could do 65536 blocks, but some drives time out with
+	// more than 1024, and the I/O scheduler does not make larger operations.
+#define AHCI_MAX_TRANSFER_BLOCKS_28BIT 248
+	// LBA28 can do 256, but that is encoded as 0, which some drives get wrong.
+	// 248 is the largest multiple of 4 KiB below that.
+#define AHCI_MAX_TRANSFER_BLOCKS_ATAPI 255
 #define PRD_MAX_DATA_LENGTH 0x400000 /* 4 MB */
 
 

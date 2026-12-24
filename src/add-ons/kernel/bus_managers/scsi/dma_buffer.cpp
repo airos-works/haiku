@@ -129,6 +129,7 @@ scsi_copy_dma_buffer(scsi_ccb *request, uint32 size, bool to_buffer)
 			vm_memcpy_to_physical(sg_list->address, buffer_data, bytes, false);
 
 		buffer_data += bytes;
+		size -= bytes;
 	}
 
 	return true;

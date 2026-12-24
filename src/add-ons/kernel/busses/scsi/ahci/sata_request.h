@@ -24,6 +24,8 @@ public:
 			void				SetATA48Command(uint8 command, uint64 lba,
 									uint16 sectorCount);
 			void				SetFeature(uint16 feature);
+			void				SetQueuedCommand(bool isWrite, uint64 lba,
+									uint32 sectorCount, uint8 tag);
 
 			void				SetATAPICommand(size_t transferLength);
 			bool				IsATAPI();
@@ -36,15 +38,24 @@ public:
 			status_t			CopyData(void* buffer, size_t size, bool toRequest,
 									bool validateOnly = false);
 			void				Finish(int tfd, size_t bytesTransfered);
+			void				SetResult(int tfd, size_t bytesTransfered);
+									// of the SCSI request
 			void				Abort();
 
 			void				WaitForCompletion();
 			int					CompletionStatus();
 
+			void				SetIgnoreAbort() { fIgnoreAbort = true; }
+									// a device that does not know the command
+									// is not an error
+
 private:
+			void				_SetSense(uint8 status, uint8 error);
+
 			scsi_ccb*			fCcb;
 			uint8				fFis[20];
 			bool				fIsATAPI;
+			bool				fIgnoreAbort;
 			sem_id				fCompletionSem;
 			int					fCompletionStatus;
 			void*				fData;

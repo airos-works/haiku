@@ -24,8 +24,10 @@
 
 #include <AutoDeleter.h>
 
+#include <condition_variable.h>
 #include <fs/devfs.h>
 #include <kernel.h>
+#include <util/AutoLock.h>
 #include <util/fs_trim_support.h>
 
 #include "dma_resources.h"
@@ -229,11 +231,22 @@ trim_device(das_driver_info* device, fs_trim_data* trimData)
 }
 
 
-static status_t
-do_io(void* cookie, IOOperation* operation)
-{
-	das_driver_info* info = (das_driver_info*)cookie;
+/*!	The operations that were started without waiting for them, and failed.
+	Its thread runs them again, one after the other: that can take a while, and
+	the scheduler and whoever reported the error must not wait for it.
+*/
+struct RetryQueue {
+	mutex				lock;
+	ConditionVariable	condition;
+	IOOperationList		operations;
+	thread_id			thread;
+	bool				terminating;
+};
 
+
+static status_t
+do_sync_io(das_driver_info* info, IOOperation* operation)
+{
 	// TODO: this can go away as soon as we pushed the IOOperation to the upper
 	// layers - we can then set scsi_periph::io() as callback for the scheduler
 	size_t bytesTransferred = 0;
@@ -242,6 +255,108 @@ do_io(void* cookie, IOOperation* operation)
 
 	info->io_scheduler->OperationCompleted(operation, status, bytesTransferred);
 	return status;
+}
+
+
+static status_t
+do_io(void* cookie, IOOperation* operation)
+{
+	das_driver_info* info = (das_driver_info*)cookie;
+
+	if (info->retry_queue != NULL && sSCSIPeripheral->start_io(
+			info->scsi_periph_device, operation) == B_OK)
+		return B_OK;
+
+	return do_sync_io(info, operation);
+}
+
+
+static void
+das_io_finished(das_driver_info* info, IOOperation* operation, status_t status,
+	size_t bytesTransferred)
+{
+	if (status == B_OK) {
+		info->io_scheduler->OperationCompleted(operation, status,
+			bytesTransferred);
+		return;
+	}
+
+	MutexLocker locker(info->retry_queue->lock);
+	info->retry_queue->operations.Add(operation);
+	info->retry_queue->condition.NotifyAll();
+}
+
+
+static status_t
+retry_thread(void* _info)
+{
+	das_driver_info* info = (das_driver_info*)_info;
+	RetryQueue* queue = info->retry_queue;
+
+	MutexLocker locker(queue->lock);
+	while (true) {
+		IOOperation* operation = queue->operations.RemoveHead();
+		if (operation != NULL) {
+			locker.Unlock();
+			do_sync_io(info, operation);
+			locker.Lock();
+		} else if (queue->terminating)
+			return B_OK;
+		else
+			queue->condition.Wait(&queue->lock);
+	}
+}
+
+
+/*!	Lets the scheduler start more than one operation at a time, if the bus can
+	do that.
+*/
+static void
+init_retry_queue(das_driver_info* info)
+{
+	uint8 async;
+	if (sDeviceManager->get_attr_uint8(info->node, SCSI_SIM_ASYNC_IO_ITEM,
+			&async, true) != B_OK || async == 0)
+		return;
+
+	RetryQueue* queue = new(std::nothrow) RetryQueue;
+	if (queue == NULL)
+		return;
+
+	mutex_init(&queue->lock, "scsi_disk retry queue");
+	queue->condition.Init(queue, "scsi_disk retry queue");
+	queue->terminating = false;
+
+	info->retry_queue = queue;
+	queue->thread = spawn_kernel_thread(&retry_thread, "scsi_disk retry",
+		B_NORMAL_PRIORITY + 2, info);
+	if (queue->thread < 0) {
+		info->retry_queue = NULL;
+		mutex_destroy(&queue->lock);
+		delete queue;
+		return;
+	}
+	resume_thread(queue->thread);
+}
+
+
+static void
+uninit_retry_queue(das_driver_info* info)
+{
+	RetryQueue* queue = info->retry_queue;
+	if (queue == NULL)
+		return;
+
+	mutex_lock(&queue->lock);
+	queue->terminating = true;
+	queue->condition.NotifyAll();
+	mutex_unlock(&queue->lock);
+
+	wait_for_thread(queue->thread, NULL);
+
+	info->retry_queue = NULL;
+	mutex_destroy(&queue->lock);
+	delete queue;
 }
 
 
@@ -271,6 +386,7 @@ das_uninit_device(void* _cookie)
 {
 	das_driver_info* info = (das_driver_info*)_cookie;
 
+	uninit_retry_queue(info);
 	delete info->io_scheduler;
 }
 
@@ -433,8 +549,8 @@ das_set_capacity(das_driver_info* info, uint64 capacity, uint32 blockSize, uint3
 		}
 
 		// TODO: we need to replace the DMAResource in our IOScheduler
-		status_t status = info->dma_resource->Init(info->node, blockSize, 1024,
-			32);
+		status_t status = info->dma_resource->Init(info->node, blockSize,
+			DMA_BUFFER_COUNT, DMA_BOUNCE_BUFFER_COUNT);
 		if (status != B_OK)
 			panic("initializing DMAResource failed: %s", strerror(status));
 
@@ -448,6 +564,7 @@ das_set_capacity(das_driver_info* info, uint64 capacity, uint32 blockSize, uint3
 		if (status != B_OK)
 			panic("initializing IOScheduler failed: %s", strerror(status));
 
+		init_retry_queue(info);
 		info->io_scheduler->SetCallback(do_io, info);
 	}
 
@@ -467,7 +584,9 @@ das_media_changed(das_driver_info *device, scsi_ccb *request)
 
 scsi_periph_callbacks callbacks = {
 	(void (*)(periph_device_cookie, uint64, uint32, uint32))das_set_capacity,
-	(void (*)(periph_device_cookie, scsi_ccb *))das_media_changed
+	(void (*)(periph_device_cookie, scsi_ccb *))das_media_changed,
+	(void (*)(periph_device_cookie, io_operation *, status_t, size_t))
+		das_io_finished
 };
 
 

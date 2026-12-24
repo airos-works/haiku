@@ -181,7 +181,9 @@ register_sim(device_node *parent)
 
 			{ SCSI_DESCRIPTION_CONTROLLER_NAME, B_STRING_TYPE,
 				{ .string = AHCI_DEVICE_MODULE_NAME }},
-			{ B_DMA_MAX_TRANSFER_BLOCKS, B_UINT32_TYPE, { .ui32 = 255 }},
+			// AHCIPort::ScsiGetRestrictions() lowers this for some devices
+			{ B_DMA_MAX_TRANSFER_BLOCKS, B_UINT32_TYPE,
+				{ .ui32 = AHCI_MAX_TRANSFER_BLOCKS }},
 			{ AHCI_ID_ITEM, B_UINT32_TYPE, { .ui32 = (uint32)id }},
 //			{ PNP_MANAGER_ID_GENERATOR, B_STRING_TYPE,
 //				{ .string = AHCI_ID_GENERATOR }},
@@ -437,7 +439,9 @@ ahci_register_device(device_node *parent)
 		// max size of S/G block is 16 bits with zero being 64K
 		{ B_DMA_MAX_SEGMENT_BLOCKS, B_UINT32_TYPE, { .ui32 = 0x10000 }},
 		{ B_DMA_MAX_SEGMENT_COUNT, B_UINT32_TYPE,
-			{ .ui32 = 32 /* whatever... */ }},
+			{ .ui32 = PRD_TABLE_ENTRY_COUNT }},
+		// with native command queuing
+		{ SCSI_SIM_ASYNC_IO_ITEM, B_UINT8_TYPE, { .ui8 = 1 }},
 		// Probed from CAP_S64A; see ahci_dma_high_address() above.
 		{ B_DMA_HIGH_ADDRESS, B_UINT64_TYPE, { .ui64 = highAddress }},
 		{ NULL }
