@@ -236,15 +236,6 @@ scheduler_set_thread_priority(Thread *thread, int32 priority)
 }
 
 
-void
-scheduler_reschedule_ici()
-{
-	// This function is called as a result of an incoming ICI.
-	// Since invoke_scheduler will have been set by whatever sent the ICI, we
-	// shouldn't set it here (as the scheduler may have already cleared it.)
-}
-
-
 /*!	The timers on CPU time (timer_create(), setitimer(ITIMER_PROF)) run only
 	while their thread, or any thread of their team, does. Hardly a program has
 	any, so look whether there are some before taking the locks: the team's

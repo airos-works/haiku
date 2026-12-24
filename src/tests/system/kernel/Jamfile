@@ -258,6 +258,8 @@ SimpleTest syscall_time : syscall_time.cpp ;
 
 SimpleTest system_time_cpus_test : system_time_cpus_test.cpp ;
 
+SimpleTest tlb_stale_write_test : tlb_stale_write_test.cpp ;
+
 SimpleTest wait_test_1 : wait_test_1.c ;
 SimpleTest wait_test_2 : wait_test_2.cpp ;
 SimpleTest wait_test_3 : wait_test_3.cpp ;

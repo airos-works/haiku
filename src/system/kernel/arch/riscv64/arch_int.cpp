@@ -15,6 +15,7 @@
 #include <syscall_numbers.h>
 #include <arch_cpu_defs.h>
 #include <arch_thread_types.h>
+#include <arch/atomic.h>
 #include <arch/debug.h>
 #include <util/AutoLock.h>
 #include <platform/sbi/sbi_syscalls.h>
@@ -318,6 +319,9 @@ STrap(iframe* frame)
 		}
 		case causeInterrupt + sSoftInt: {
 			ClearBitsSip(1 << sSoftInt);
+			// Look into the mailbox only after that: a message that is not
+			// in there yet then comes with another interrupt.
+			memory_full_barrier();
 			// dprintf("sSoftInt(%" B_PRId32 ")\n", smp_get_current_cpu());
 			smp_intercpu_interrupt_handler(smp_get_current_cpu());
 			AfterInterrupt();

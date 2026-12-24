@@ -13,6 +13,7 @@
 #include <KernelExport.h>
 
 #include <boot/stage2.h>
+#include <arch/atomic.h>
 #include <arch/smp.h>
 #include <debug.h>
 #include <interrupts.h>
@@ -51,6 +52,8 @@ arch_smp_send_multicast_ici(CPUSet& cpuSet)
 					hartMask |= (uint64)1 << gCPU[i].arch.hartId;
 			}
 			// TODO: handle hart ID >= 64
+			// what was written so far must be visible to the others first
+			memory_full_barrier();
 			sbi_send_ipi(hartMask, 0);
 			break;
 		}
@@ -71,6 +74,7 @@ arch_smp_send_ici(int32 target_cpu)
 	switch (gPlatform) {
 	case kPlatformSbi:
 		// dprintf("arch_smp_send_ici(%" B_PRId32 ")\n", target_cpu);
+		memory_full_barrier();
 		sbi_send_ipi((uint64)1 << gCPU[target_cpu].arch.hartId, 0);
 		break;
 	case kPlatformMNative:
@@ -86,6 +90,7 @@ arch_smp_send_broadcast_ici()
 	switch (gPlatform) {
 	case kPlatformSbi:
 		// dprintf("arch_smp_send_broadcast_ici()\n");
+		memory_full_barrier();
 		sbi_send_ipi(0, -1);
 		break;
 	case kPlatformMNative:

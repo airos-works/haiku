@@ -32,6 +32,7 @@
 #include <interrupts.h>
 #include <spinlock_contention.h>
 #include <thread.h>
+#include <util/AutoLock.h>
 #include <util/atomic.h>
 
 #include "kernel_debug_config.h"
@@ -66,29 +67,105 @@
 #define MSG_ALLOCATE_PER_CPU		(4)
 
 // These macros define the number of unsuccessful iterations in
-// acquire_spinlock() and acquire_spinlock_nocheck() after which the functions
-// panic(), assuming a deadlock.
+// acquire_spinlock() and acquire_write_spinlock_nocheck() after which the
+// functions panic(), assuming a deadlock.
 #define SPINLOCK_DEADLOCK_COUNT				100000000
 #define SPINLOCK_DEADLOCK_COUNT_NO_CHECK	2000000000
 
 
+/*	Inter-CPU interrupts (ICIs) and their messages.
+
+	A CPU that wants something of others puts a message into the mailbox of
+	each of them and interrupts them. Unrelated senders share nothing: no lock,
+	no list, no counter; the CPUs that are not addressed are not touched. All
+	that is shared is what has to be: the mailbox of a CPU, among those that
+	write to it, and the message, between its sender and its targets.
+
+	Mailbox. A list per CPU. Anyone pushes, with a compare-and-swap; only the
+	CPU itself takes messages off, always with interrupts disabled. So a message
+	that is in the list stays there while the CPU looks at it. A message is in
+	the lists of all its targets at once, therefore it has a link for each CPU.
+
+	Life of a message. The sender fills it, sets "pending" to the number of its
+	targets, pushes it, and interrupts them. A target takes it off its list,
+	runs it and, as the very last thing it does with it, decrements "pending".
+	From then on the message is not its to touch.
+	- Synchronous: the sender waits for "pending" to become 0, and owns the
+	  message again. It is one of the two the CPU has for itself
+	  (sync_messages): interrupts are disabled from the moment it is taken until
+	  it is given back, so the CPU can need another one only for something it
+	  runs from its own mailbox while it waits. Should that happen a third time,
+	  the message comes from the pool.
+	- Asynchronous: from the pool (sFreeMessages, with a lock, as these are
+	  rare), and the last target returns it.
+
+	Two things need no message:
+	- SMP_MSG_RESCHEDULE: the sender has set the target's invoke_scheduler,
+	  which it looks at on its way out of every interrupt.
+	- SMP_MSG_CPU_HALT: a flag of the target ("halt"). Entering the kernel
+	  debugger must not depend on any lock or on a message being free. The CPU
+	  that panics may have interrupted itself anywhere in here.
+
+	Who waits for whom. A sender of a synchronous message, and whoever waits for
+	a free message or for a spinlock (acquire_spinlock() and the like), spins
+	with interrupts disabled, and works off its own mailbox while it does. So
+	CPUs that wait for each other in a circle all make progress. What must not
+	happen is that a CPU waits for another one with interrupts disabled in a
+	loop that does not call process_all_pending_ici(). (The lock of the pool is
+	taken in such a loop, but its owner never waits for anything.)
+	Functions sent with SMP_MSG_CALL_FUNCTION run with interrupts disabled, on
+	the target in its interrupt handler or in one of the loops above, i.e.
+	possibly while it holds spinlocks: they must not take a lock that is
+	otherwise taken with interrupts enabled or that their sender holds.
+
+	A CPU that is disabled (gCPU[].disabled) runs its idle thread, takes
+	interrupts and is a target like any other. A CPU that does not take
+	interrupts (parked for suspend, or stuck) holds up every synchronous sender
+	until it does. In the kernel debugger the other CPUs go on emptying their
+	mailboxes (debug_trap_cpu_in_kdl()), so that a sender caught in between gets
+	its answer. A message that is interrupted by the debugger (its target stops
+	in the middle of it) is finished when the debugger is left.
+
+	Before smp_wake_up_non_boot_cpus() there are no ICIs: the other CPUs spin in
+	smp_trap_non_boot_cpus() and flush their TLBs when they leave it.
+
+	Order. What the sender wrote before it sent the message (page tables, in the
+	case of a TLB invalidation) is visible to the target when it runs it: the
+	push is a full barrier, and arch_smp_send_*ici() make sure that the
+	interrupt does not overtake it.
+*/
 struct smp_msg {
-	struct smp_msg	*next;
+	// written by the sender only, before the message is sent
 	int32			message;
+	uint32			flags;
 	addr_t			data;
 	addr_t			data2;
 	addr_t			data3;
-	void			*data_ptr;
-	uint32			flags;
-	int32			ref_count;
-	int32			done;
-	CPUSet			proc_bitmap;
+	void*			data_ptr;
+	smp_msg*		next_free;
+		// in sFreeMessages
+
+	// Decremented by each target when it is done. On a cache line of its own,
+	// so that this does not take the above from the targets that still read it.
+	int32			pending CACHE_LINE_ALIGN;
+
+	// the links in the mailboxes, by CPU
+	smp_msg*		next[0] CACHE_LINE_ALIGN;
 };
 
-enum mailbox_source {
-	MAILBOX_LOCAL,
-	MAILBOX_BCAST,
+#define SYNC_MESSAGES_PER_CPU		(2)
+
+struct CACHE_LINE_ALIGN smp_cpu {
+	// written by other CPUs
+	smp_msg*		mailbox;
+	int32			halt;
+
+	// used by the CPU itself only
+	int32			sync_messages_used CACHE_LINE_ALIGN;
+	smp_msg*		sync_messages[SYNC_MESSAGES_PER_CPU];
 };
+
+static smp_cpu sSMPCPUs[SMP_MAX_CPUS];
 
 static int32 sBootCPUSpin = 0;
 
@@ -97,18 +174,14 @@ static CPUSet sEarlyCPUCallSet;
 static void (*sEarlyCPUCallFunction)(void*, int);
 static void* sEarlyCPUCallCookie;
 
-static struct smp_msg* sFreeMessages = NULL;
+static smp_msg* sFreeMessages = NULL;
 static int32 sFreeMessageCount = 0;
 static rw_spinlock sFreeMessageSpinlock = B_RW_SPINLOCK_INITIALIZER;
-
-static struct smp_msg* sBroadcastMessages = NULL;
-static rw_spinlock sBroadcastMessageSpinlock = B_RW_SPINLOCK_INITIALIZER;
-static int32 sBroadcastMessageCounter;
 
 static bool sICIEnabled = false;
 static int32 sNumCPUs = 1;
 
-static int32 process_pending_ici(int32 currentCPU);
+static bool process_pending_ici(int32 currentCPU);
 
 
 #if DEBUG_SPINLOCKS
@@ -178,43 +251,31 @@ update_lock_held(spinlock* lock)
 static int
 dump_ici_messages(int argc, char** argv)
 {
-	// count broadcast messages
-	int32 count = 0;
-	int32 doneCount = 0;
-	int32 unreferencedCount = 0;
-	smp_msg* message = sBroadcastMessages;
-	while (message != NULL) {
-		count++;
-		if (message->done == 1)
-			doneCount++;
-		if (message->ref_count <= 0)
-			unreferencedCount++;
-		message = message->next;
-	}
+	kprintf("free messages: %" B_PRId32 "\n", sFreeMessageCount);
 
-	kprintf("ICI broadcast messages: %" B_PRId32 ", first: %p\n", count,
-		sBroadcastMessages);
-	kprintf("  done:         %" B_PRId32 "\n", doneCount);
-	kprintf("  unreferenced: %" B_PRId32 "\n", unreferencedCount);
-
-	// count per-CPU messages
 	for (int32 i = 0; i < sNumCPUs; i++) {
-		count = 0;
-		message = gCPU[i].cpu_msg;
-		while (message != NULL) {
+		int32 count = 0;
+		for (smp_msg* message = sSMPCPUs[i].mailbox; message != NULL;
+				message = message->next[i]) {
 			count++;
-			message = message->next;
 		}
 
-		kprintf("CPU %" B_PRId32 " messages: %" B_PRId32 ", first: %p\n", i,
-			count, gCPU[i].cpu_msg);
+		kprintf("CPU %" B_PRId32 " messages: %" B_PRId32 ", first: %p%s\n", i,
+			count, sSMPCPUs[i].mailbox, sSMPCPUs[i].halt != 0 ? ", halt" : "");
+
+		for (int32 k = 0; k < sSMPCPUs[i].sync_messages_used
+				&& k < SYNC_MESSAGES_PER_CPU; k++) {
+			smp_msg* message = sSMPCPUs[i].sync_messages[k];
+			kprintf("  has sent %p, %" B_PRId32 " to answer\n", message,
+				message->pending);
+		}
 	}
 
 	return 0;
 }
 
 
-int
+static int
 dump_ici_message(int argc, char** argv)
 {
 	if (argc != 2) {
@@ -228,22 +289,13 @@ dump_ici_message(int argc, char** argv)
 
 	smp_msg* message = (smp_msg*)(addr_t)address;
 	kprintf("ICI message %p:\n", message);
-	kprintf("  next:        %p\n", message->next);
 	kprintf("  message:     %" B_PRId32 "\n", message->message);
 	kprintf("  data:        0x%lx\n", message->data);
 	kprintf("  data2:       0x%lx\n", message->data2);
 	kprintf("  data3:       0x%lx\n", message->data3);
 	kprintf("  data_ptr:    %p\n", message->data_ptr);
 	kprintf("  flags:       %" B_PRIx32 "\n", message->flags);
-	kprintf("  ref_count:   %" B_PRIx32 "\n", message->ref_count);
-	kprintf("  done:        %s\n", message->done == 1 ? "true" : "false");
-
-	kprintf("  proc_bitmap: ");
-	for (int32 i = 0; i < sNumCPUs; i++) {
-		if (message->proc_bitmap.GetBit(i))
-			kprintf("%s%" B_PRId32, i != 0 ? ", " : "", i);
-	}
-	kprintf("\n");
+	kprintf("  pending:     %" B_PRId32 "\n", message->pending);
 
 	return 0;
 }
@@ -252,7 +304,7 @@ dump_ici_message(int argc, char** argv)
 static inline void
 process_all_pending_ici(int32 currentCPU)
 {
-	while (process_pending_ici(currentCPU) != B_ENTRY_NOT_FOUND)
+	while (process_pending_ici(currentCPU))
 		;
 }
 
@@ -404,14 +456,13 @@ acquire_write_spinlock(rw_spinlock* lock)
 }
 
 
+/*!	Does not process ICIs while it waits: only for a lock that is never held
+	while its owner waits for something itself. */
 static void
 acquire_write_spinlock_nocheck(rw_spinlock* lock)
 {
 	uint32 count = 0;
-	while (true) {
-		if (try_acquire_write_spinlock(lock))
-			break;
-
+	while (!try_acquire_write_spinlock(lock)) {
 		while (lock->lock != 0) {
 			if (++count == SPINLOCK_DEADLOCK_COUNT_NO_CHECK) {
 				panic("acquire_write_spinlock(): Failed to acquire spinlock %p "
@@ -419,30 +470,6 @@ acquire_write_spinlock_nocheck(rw_spinlock* lock)
 				count = 0;
 			}
 
-			cpu_wait(&lock->lock, 0);
-		}
-	}
-}
-
-
-/*! Equivalent to acquire_write_spinlock(), save for currentCPU parameter
- * (in order to avoid accessing the current thread structure.) */
-static void
-acquire_write_spinlock_cpu(int32 currentCPU, rw_spinlock* lock)
-{
-	uint32 count = 0;
-	while (true) {
-		if (try_acquire_write_spinlock(lock))
-			break;
-
-		while (lock->lock != 0) {
-			if (++count == SPINLOCK_DEADLOCK_COUNT) {
-				panic("acquire_write_spinlock(): Failed to acquire spinlock %p "
-					"for a long time!", lock);
-				count = 0;
-			}
-
-			process_all_pending_ici(currentCPU);
 			cpu_wait(&lock->lock, 0);
 		}
 	}
@@ -501,27 +528,6 @@ acquire_read_spinlock(rw_spinlock* lock)
 			}
 
 			process_all_pending_ici(currentCPU);
-			cpu_wait(&lock->lock, 0);
-		}
-	}
-}
-
-
-static void
-acquire_read_spinlock_nocheck(rw_spinlock* lock)
-{
-	uint32 count = 0;
-	while (1) {
-		if (try_acquire_read_spinlock(lock))
-			break;
-
-		while ((lock->lock & (1u << 31)) != 0) {
-			if (++count == SPINLOCK_DEADLOCK_COUNT_NO_CHECK) {
-				panic("acquire_read_spinlock(): Failed to acquire spinlock %p "
-					"for a long time!", lock);
-				count = 0;
-			}
-
 			cpu_wait(&lock->lock, 0);
 		}
 	}
@@ -592,271 +598,190 @@ release_read_seqlock(seqlock* lock, uint32 count)
 }
 
 
-/*!	Finds a free message and gets it.
-	NOTE: has side effect of disabling interrupts
-	return value is the former interrupt state
+/*!	Gets a message from the pool, waiting for one if there is none. Interrupts
+	must be disabled.
 */
-static cpu_status
-find_free_message(struct smp_msg** msg)
+static smp_msg*
+get_free_message(int32 currentCPU)
 {
-	TRACE("find_free_message: entry\n");
-
-	cpu_status state;
-
-retry:
-	while (sFreeMessageCount <= 0) {
-		ASSERT(are_interrupts_enabled());
-		cpu_pause();
-	}
-
-	state = disable_interrupts();
-	acquire_write_spinlock(&sFreeMessageSpinlock);
-
-	if (sFreeMessageCount <= 0) {
-		// someone grabbed one while we were getting the lock,
-		// go back to waiting for it
+	while (true) {
+		acquire_write_spinlock_nocheck(&sFreeMessageSpinlock);
+		smp_msg* msg = sFreeMessages;
+		if (msg != NULL) {
+			sFreeMessages = msg->next_free;
+			sFreeMessageCount--;
+		}
 		release_write_spinlock(&sFreeMessageSpinlock);
-		restore_interrupts(state);
-		goto retry;
-	}
 
-	*msg = sFreeMessages;
-	sFreeMessages = (*msg)->next;
-	sFreeMessageCount--;
+		if (msg != NULL)
+			return msg;
 
-	release_write_spinlock(&sFreeMessageSpinlock);
-
-	TRACE("find_free_message: returning msg %p\n", *msg);
-
-	return state;
-}
-
-
-/*!	Similar to find_free_message(), but expects the interrupts to be disabled
-	already.
-*/
-static void
-find_free_message_interrupts_disabled(int32 currentCPU,
-	struct smp_msg** _message)
-{
-	TRACE("find_free_message_interrupts_disabled: entry\n");
-
-	acquire_write_spinlock_cpu(currentCPU, &sFreeMessageSpinlock);
-	while (sFreeMessageCount <= 0) {
-		release_write_spinlock(&sFreeMessageSpinlock);
+		// The others return theirs when they have processed them, which may
+		// need us to process ours.
 		process_all_pending_ici(currentCPU);
 		cpu_pause();
-		acquire_write_spinlock_cpu(currentCPU, &sFreeMessageSpinlock);
 	}
-
-	*_message = sFreeMessages;
-	sFreeMessages = (*_message)->next;
-	sFreeMessageCount--;
-
-	release_write_spinlock(&sFreeMessageSpinlock);
-
-	TRACE("find_free_message_interrupts_disabled: returning msg %p\n",
-		*_message);
 }
 
 
 static void
-return_free_message(struct smp_msg* msg)
+return_free_message(smp_msg* msg)
 {
-	TRACE("return_free_message: returning msg %p\n", msg);
-
 	acquire_write_spinlock_nocheck(&sFreeMessageSpinlock);
-	msg->next = sFreeMessages;
+	msg->next_free = sFreeMessages;
 	sFreeMessages = msg;
 	sFreeMessageCount++;
 	release_write_spinlock(&sFreeMessageSpinlock);
 }
 
 
-static void
-prepend_message(struct smp_msg*& mailbox, struct smp_msg* msg)
+/*!	Gets a message to send. Interrupts must be disabled, and stay so until
+	wait_for_message() has been called.
+*/
+static smp_msg*
+prepare_message(int32 currentCPU, int32 message, addr_t data, addr_t data2,
+	addr_t data3, void* dataPointer, uint32 flags)
 {
+	smp_msg* msg;
+	if ((flags & SMP_MSG_FLAG_SYNC) != 0) {
+		smp_cpu& cpu = sSMPCPUs[currentCPU];
+		int32 index = cpu.sync_messages_used++;
+		if (index < SYNC_MESSAGES_PER_CPU)
+			msg = cpu.sync_messages[index];
+		else
+			msg = get_free_message(currentCPU);
+	} else
+		msg = get_free_message(currentCPU);
+
+	msg->message = message;
+	msg->data = data;
+	msg->data2 = data2;
+	msg->data3 = data3;
+	msg->data_ptr = dataPointer;
+	msg->flags = flags;
+	return msg;
+}
+
+
+/*!	The counterpart of prepare_message(): waits until all targets have
+	processed the message, if it is a synchronous one. The message must not be
+	used anymore afterwards.
+*/
+static void
+wait_for_message(int32 currentCPU, smp_msg* msg, uint32 flags)
+{
+	if ((flags & SMP_MSG_FLAG_SYNC) == 0) {
+		// The last target returns it, and may have done so already.
+		return;
+	}
+
+	while (atomic_get(&msg->pending) != 0) {
+		process_all_pending_ici(currentCPU);
+		cpu_wait(&msg->pending, 0);
+	}
+
+	if (--sSMPCPUs[currentCPU].sync_messages_used >= SYNC_MESSAGES_PER_CPU)
+		return_free_message(msg);
+}
+
+
+static inline void
+push_message(int32 targetCPU, smp_msg* msg)
+{
+	smp_msg** mailbox = &sSMPCPUs[targetCPU].mailbox;
+	smp_msg* next = atomic_pointer_get(mailbox);
 	while (true) {
-		struct smp_msg* next = atomic_pointer_get(&mailbox);
-		msg->next = next;
-		if (atomic_pointer_test_and_set(&mailbox, msg, next) == next)
+		msg->next[targetCPU] = next;
+		smp_msg* previous = atomic_pointer_test_and_set(mailbox, msg, next);
+		if (previous == next)
 			break;
-		cpu_pause();
+		next = previous;
 	}
 }
 
 
-static struct smp_msg*
-check_for_message(int currentCPU, mailbox_source& sourceMailbox)
+/*!	Takes the next message out of the CPU's mailbox. Only the CPU itself does
+	that, with interrupts disabled.
+*/
+static inline smp_msg*
+pop_message(int32 currentCPU)
 {
-	if (!sICIEnabled)
-		return NULL;
-
-	struct smp_msg** mailbox = &gCPU[currentCPU].cpu_msg;
-	struct smp_msg* msg = atomic_pointer_get(mailbox);
-	if (msg != NULL) {
-		// since only this CPU ever dequeues, we can just use atomics
-		while (true) {
-			if (atomic_pointer_test_and_set(mailbox, msg->next, msg) == msg)
-				break;
-
-			cpu_pause();
-			msg = atomic_pointer_get(mailbox);
-			ASSERT(msg != NULL);
-		}
-
-		TRACE(" cpu %d: found msg %p in cpu mailbox\n", currentCPU, msg);
-		sourceMailbox = MAILBOX_LOCAL;
-	} else if (atomic_get(&get_cpu_struct()->ici_counter)
-		!= atomic_get(&sBroadcastMessageCounter)) {
-
-		// try getting one from the broadcast mailbox
-		acquire_read_spinlock_nocheck(&sBroadcastMessageSpinlock);
-
-		msg = sBroadcastMessages;
-		while (msg != NULL) {
-			if (!msg->proc_bitmap.GetBitAtomic(currentCPU)) {
-				// we have handled this one already
-				msg = msg->next;
-				continue;
-			}
-
-			// mark it so we won't try to process this one again
-			msg->proc_bitmap.ClearBitAtomic(currentCPU);
-			atomic_add(&gCPU[currentCPU].ici_counter, 1);
-
-			sourceMailbox = MAILBOX_BCAST;
+	smp_msg** mailbox = &sSMPCPUs[currentCPU].mailbox;
+	smp_msg* msg = atomic_pointer_get(mailbox);
+	while (msg != NULL) {
+		smp_msg* first = atomic_pointer_test_and_set(mailbox,
+			msg->next[currentCPU], msg);
+		if (first == msg)
 			break;
-		}
-		release_read_spinlock(&sBroadcastMessageSpinlock);
-
-		if (msg != NULL) {
-			TRACE(" cpu %d: found msg %p in broadcast mailbox\n", currentCPU,
-				msg);
-		}
+		msg = first;
 	}
-
 	return msg;
 }
 
 
 static void
-finish_message_processing(int currentCPU, struct smp_msg* msg,
-	mailbox_source sourceMailbox)
+invoke_smp_msg(int32 message, addr_t data, addr_t data2, addr_t data3,
+	void* dataPointer, int32 currentCPU)
 {
-	if (atomic_add(&msg->ref_count, -1) != 1)
-		return;
-
-	// we were the last one to decrement the ref_count
-	// it's our job to remove it from the list & possibly clean it up
-
-	// clean up the message
-	if (sourceMailbox == MAILBOX_BCAST)
-		acquire_write_spinlock_nocheck(&sBroadcastMessageSpinlock);
-
-	TRACE("cleaning up message %p\n", msg);
-
-	if (sourceMailbox != MAILBOX_BCAST) {
-		// local mailbox -- the message has already been removed in
-		// check_for_message()
-	} else if (msg == sBroadcastMessages) {
-		sBroadcastMessages = msg->next;
-	} else {
-		// we need to walk to find the message in the list.
-		// we can't use any data found when previously walking through
-		// the list, since the list may have changed. But, we are guaranteed
-		// to at least have msg in it.
-		struct smp_msg* last = NULL;
-		struct smp_msg* msg1;
-
-		msg1 = sBroadcastMessages;
-		while (msg1 != NULL && msg1 != msg) {
-			last = msg1;
-			msg1 = msg1->next;
-		}
-
-		// by definition, last must be something
-		if (msg1 == msg && last != NULL)
-			last->next = msg->next;
-		else
-			panic("last == NULL or msg != msg1");
-	}
-
-	if (sourceMailbox == MAILBOX_BCAST)
-		release_write_spinlock(&sBroadcastMessageSpinlock);
-
-	if ((msg->flags & SMP_MSG_FLAG_FREE_ARG) != 0 && msg->data_ptr != NULL)
-		free(msg->data_ptr);
-
-	if ((msg->flags & SMP_MSG_FLAG_SYNC) != 0) {
-		atomic_set(&msg->done, 1);
-		// the caller cpu should now free the message
-	} else {
-		// in the !SYNC case, we get to free the message
-		return_free_message(msg);
-	}
-}
-
-
-static void
-invoke_smp_msg(struct smp_msg* msg, int currentCPU, bool* haltCPU)
-{
-	switch (msg->message) {
+	switch (message) {
 		case SMP_MSG_INVALIDATE_PAGE_RANGE:
-			arch_cpu_invalidate_tlb_range(msg->data, msg->data2, msg->data3);
+			arch_cpu_invalidate_tlb_range(data, data2, data3);
 			break;
 		case SMP_MSG_INVALIDATE_PAGE_LIST:
-			arch_cpu_invalidate_tlb_list(msg->data, (addr_t*)msg->data2, (int)msg->data3);
+			arch_cpu_invalidate_tlb_list(data, (addr_t*)data2, (int)data3);
 			break;
 		case SMP_MSG_USER_INVALIDATE_PAGES:
-			arch_cpu_user_tlb_invalidate(msg->data);
+			arch_cpu_user_tlb_invalidate(data);
 			break;
 		case SMP_MSG_GLOBAL_INVALIDATE_PAGES:
 			arch_cpu_global_tlb_invalidate();
 			break;
-		case SMP_MSG_CPU_HALT:
-			*haltCPU = true;
-			break;
 		case SMP_MSG_CALL_FUNCTION:
 		{
-			smp_call_func func = (smp_call_func)msg->data_ptr;
+			smp_call_func func = (smp_call_func)dataPointer;
 			if (func != NULL)
-				func(msg->data, currentCPU, msg->data2, msg->data3);
+				func(data, currentCPU, data2, data3);
 			break;
 		}
-		case SMP_MSG_RESCHEDULE:
-			scheduler_reschedule_ici();
-			break;
 
 		default:
-			dprintf("smp_intercpu_interrupt_handler: got unknown message %" B_PRId32 "\n",
-				msg->message);
+			dprintf("smp: got unknown ICI message %" B_PRId32 "\n", message);
 			break;
 	}
 }
 
 
-static status_t
+/*!	Processes one message, if there is any.
+	\return \c false, if there was none.
+*/
+static bool
 process_pending_ici(int32 currentCPU)
 {
-	mailbox_source sourceMailbox;
-	struct smp_msg* msg = check_for_message(currentCPU, sourceMailbox);
-	if (msg == NULL)
-		return B_ENTRY_NOT_FOUND;
+	smp_cpu& cpu = sSMPCPUs[currentCPU];
 
-	TRACE("  cpu %" B_PRId32 " message = %" B_PRId32 "\n", currentCPU, msg->message);
-
-	bool haltCPU = false;
-	invoke_smp_msg(msg, currentCPU, &haltCPU);
-
-	// finish dealing with this message, possibly removing it from the list
-	finish_message_processing(currentCPU, msg, sourceMailbox);
-
-	// special case for the halt message
-	if (haltCPU)
+	if (atomic_get(&cpu.halt) != 0
+		&& atomic_get_and_set(&cpu.halt, 0) != 0) {
+		// (returns at once, if the debugger has been left already)
 		debug_trap_cpu_in_kdl(currentCPU, false);
+		return true;
+	}
 
-	return B_OK;
+	smp_msg* msg = pop_message(currentCPU);
+	if (msg == NULL)
+		return false;
+
+	TRACE("  cpu %" B_PRId32 " message = %" B_PRId32 "\n", currentCPU,
+		msg->message);
+
+	invoke_smp_msg(msg->message, msg->data, msg->data2, msg->data3,
+		msg->data_ptr, currentCPU);
+
+	// Decrementing "pending" gives a synchronous message back to its sender.
+	const bool sync = (msg->flags & SMP_MSG_FLAG_SYNC) != 0;
+	if (atomic_add(&msg->pending, -1) == 1 && !sync)
+		return_free_message(msg);
+
+	return true;
 }
 
 
@@ -948,48 +873,28 @@ smp_send_ici(int32 targetCPU, int32 message, addr_t data, addr_t data2,
 		"data3 0x%lx, ptr %p, flags 0x%" B_PRIx32 "\n", targetCPU, message, data, data2,
 		data3, dataPointer, flags);
 
-	// find_free_message leaves interrupts disabled
-	struct smp_msg *msg;
-	cpu_status state = find_free_message(&msg);
+	InterruptsLocker _;
 
-	int currentCPU = smp_get_current_cpu();
+	int32 currentCPU = smp_get_current_cpu();
 	if (targetCPU == currentCPU) {
 		// nope, can't do that
 		ASSERT(false);
-		return_free_message(msg);
-		restore_interrupts(state);
 		return;
 	}
 
-	// set up the message
-	msg->message = message;
-	msg->data = data;
-	msg->data2 = data2;
-	msg->data3 = data3;
-	msg->data_ptr = dataPointer;
-	msg->ref_count = 1;
-	msg->flags = flags;
-	msg->done = 0;
-
-	// stick it in the appropriate cpu's mailbox
-	prepend_message(gCPU[targetCPU].cpu_msg, msg);
-
-	arch_smp_send_ici(targetCPU);
-
-	if ((flags & SMP_MSG_FLAG_SYNC) != 0) {
-		// wait for the other cpu to finish processing it
-		// the interrupt handler will ref count it to <0
-		// if the message is sync after it has removed it from the mailbox
-		while (msg->done == 0) {
-			process_all_pending_ici(currentCPU);
-			cpu_wait(&msg->done, 1);
-		}
-		// for SYNC messages, it's our responsibility to put it
-		// back into the free list
-		return_free_message(msg);
+	if (message == SMP_MSG_RESCHEDULE) {
+		// The interrupt is all it takes, see above.
+		arch_smp_send_ici(targetCPU);
+		return;
 	}
 
-	restore_interrupts(state);
+	smp_msg* msg = prepare_message(currentCPU, message, data, data2, data3,
+		dataPointer, flags);
+	msg->pending = 1;
+	push_message(targetCPU, msg);
+	arch_smp_send_ici(targetCPU);
+
+	wait_for_message(currentCPU, msg, flags);
 }
 
 
@@ -997,76 +902,32 @@ void
 smp_broadcast_ici(int32 message, addr_t data, addr_t data2, addr_t data3,
 	void *dataPointer, uint32 flags)
 {
-	if (!sICIEnabled) {
-		smp_msg dummy;
-		dummy.message = message;
-		dummy.data = data;
-		dummy.data2 = data2;
-		dummy.data3 = data3;
-		dummy.data_ptr = dataPointer;
+	InterruptsLocker _;
 
-		cpu_status state = disable_interrupts();
-		invoke_smp_msg(&dummy, 0, NULL);
-		restore_interrupts(state);
+	if (!sICIEnabled) {
+		invoke_smp_msg(message, data, data2, data3, dataPointer, 0);
 		return;
 	}
 
-	TRACE("smp_broadcast_ici: cpu %" B_PRId32 " mess 0x%" B_PRIx32 ", data 0x%lx, data2 "
-		"0x%lx, data3 0x%lx, ptr %p, flags 0x%" B_PRIx32 "\n", smp_get_current_cpu(),
-		message, data, data2, data3, dataPointer, flags);
-
-	// find_free_message leaves interrupts disabled
-	struct smp_msg *msg;
-	cpu_status state = find_free_message(&msg);
-
 	int32 currentCPU = smp_get_current_cpu();
 
-	msg->message = message;
-	msg->data = data;
-	msg->data2 = data2;
-	msg->data3 = data3;
-	msg->data_ptr = dataPointer;
-	msg->ref_count = sNumCPUs;
-	msg->flags = flags;
-	msg->proc_bitmap.SetAll();
-	msg->done = 0;
+	TRACE("smp_broadcast_ici: cpu %" B_PRId32 " mess 0x%" B_PRIx32 ", data 0x%lx, data2 "
+		"0x%lx, data3 0x%lx, ptr %p, flags 0x%" B_PRIx32 "\n", currentCPU,
+		message, data, data2, data3, dataPointer, flags);
 
-	TRACE("smp_broadcast_ici%d: inserting msg %p into broadcast "
-		"mbox\n", currentCPU, msg);
-
-	// stick it in the appropriate cpu's mailbox
-	acquire_read_spinlock_nocheck(&sBroadcastMessageSpinlock);
-	prepend_message(sBroadcastMessages, msg);
-	release_read_spinlock(&sBroadcastMessageSpinlock);
-
-	atomic_add(&sBroadcastMessageCounter, 1);
-
+	smp_msg* msg = prepare_message(currentCPU, message, data, data2, data3,
+		dataPointer, flags);
+	msg->pending = sNumCPUs - 1;
+	for (int32 i = 0; i < sNumCPUs; i++) {
+		if (i != currentCPU)
+			push_message(i, msg);
+	}
 	arch_smp_send_broadcast_ici();
 
-	TRACE("smp_broadcast_ici: sent interrupt\n");
+	// (not from the message, which can be someone else's already)
+	invoke_smp_msg(message, data, data2, data3, dataPointer, currentCPU);
 
-	if ((flags & SMP_MSG_FLAG_SYNC) != 0) {
-		// wait for the other cpus to finish processing it
-		// the interrupt handler will ref count it to <0
-		// if the message is sync after it has removed it from the mailbox
-		TRACE("smp_broadcast_ici: waiting for ack\n");
-
-		while (msg->done == 0) {
-			process_all_pending_ici(currentCPU);
-			cpu_wait(&msg->done, 1);
-		}
-
-		TRACE("smp_broadcast_ici: returning message to free list\n");
-
-		// for SYNC messages, it's our responsibility to put it
-		// back into the free list
-		return_free_message(msg);
-	} else {
-		// make sure this CPU has processed the message at least
-		process_all_pending_ici(currentCPU);
-	}
-
-	restore_interrupts(state);
+	wait_for_message(currentCPU, msg, flags);
 }
 
 
@@ -1081,90 +942,10 @@ smp_multicast_ici(const CPUSet& cpuMask, int32 message, addr_t data,
 	}
 
 	ASSERT(thread_get_current_thread()->pinned_to_cpu);
-	int32 currentCPU = smp_get_current_cpu();
-	bool self = cpuMask.GetBit(currentCPU);
 
-	int32 targetCPUs = 0, firstNonCurrentCPU = -1;
-	for (int32 i = 0; i < sNumCPUs; i++) {
-		if (cpuMask.GetBit(i)) {
-			targetCPUs++;
-			if (firstNonCurrentCPU < 0 && i != currentCPU)
-				firstNonCurrentCPU = i;
-		}
-	}
-
-	if (targetCPUs == 0) {
-		panic("smp_multicast_ici(): 0 CPU mask");
-		return;
-	}
-
-	// find_free_message leaves interrupts disabled
-	struct smp_msg *msg;
-	cpu_status state = find_free_message(&msg);
-
-	msg->message = message;
-	msg->data = data;
-	msg->data2 = data2;
-	msg->data3 = data3;
-	msg->data_ptr = dataPointer;
-	msg->ref_count = targetCPUs;
-	msg->flags = flags;
-	msg->done = 0;
-	msg->proc_bitmap = cpuMask;
-
-	if ((!self && targetCPUs == 1) || (self && targetCPUs == 2)) {
-		// stick it in the appropriate cpu's mailbox
-		prepend_message(gCPU[firstNonCurrentCPU].cpu_msg, msg);
-
-		arch_smp_send_ici(firstNonCurrentCPU);
-
-		if (self) {
-			// invoke for ourselves
-			invoke_smp_msg(msg, currentCPU, NULL);
-			finish_message_processing(currentCPU, msg, MAILBOX_LOCAL);
-		}
-	} else {
-		bool broadcast = (!self && targetCPUs == sNumCPUs - 1)
-			|| (self && targetCPUs == sNumCPUs);
-
-		// stick it in the broadcast mailbox
-		acquire_read_spinlock_nocheck(&sBroadcastMessageSpinlock);
-		prepend_message(sBroadcastMessages, msg);
-		release_read_spinlock(&sBroadcastMessageSpinlock);
-
-		atomic_add(&sBroadcastMessageCounter, 1);
-		for (int32 i = 0; i < sNumCPUs; i++) {
-			if (!cpuMask.GetBit(i))
-				atomic_add(&gCPU[i].ici_counter, 1);
-		}
-
-		if (broadcast) {
-			arch_smp_send_broadcast_ici();
-		} else {
-			CPUSet sendMask = cpuMask;
-			sendMask.ClearBit(currentCPU);
-			arch_smp_send_multicast_ici(sendMask);
-		}
-	}
-
-	if ((flags & SMP_MSG_FLAG_SYNC) != 0) {
-		// wait for the other cpus to finish processing it
-		// the interrupt handler will ref count it to <0
-		// if the message is sync after it has removed it from the mailbox
-		while (msg->done == 0) {
-			process_all_pending_ici(currentCPU);
-			cpu_wait(&msg->done, 1);
-		}
-
-		// for SYNC messages, it's our responsibility to put it
-		// back into the free list
-		return_free_message(msg);
-	} else if (self) {
-		// if broadcast, make sure this CPU has processed the message at least
-		process_all_pending_ici(currentCPU);
-	}
-
-	restore_interrupts(state);
+	InterruptsLocker _;
+	smp_multicast_ici_interrupts_disabled(smp_get_current_cpu(), cpuMask,
+		message, data, data2, data3, dataPointer, flags);
 }
 
 
@@ -1179,84 +960,52 @@ smp_multicast_ici_interrupts_disabled(int32 currentCPU, const CPUSet& cpuMask,
 		"data 0x%lx, data2 0x%lx, data3 0x%lx, ptr %p, flags 0x%" B_PRIx32 "\n",
 		currentCPU, message, data, data2, data3, dataPointer, flags);
 
-	int32 targetCPUs = 0;
+	CPUSet targets;
+	int32 targetCount = 0;
+	int32 lastTarget = -1;
 	for (int32 i = 0; i < sNumCPUs; i++) {
-		if (cpuMask.GetBit(i))
-			targetCPUs++;
+		if (i != currentCPU && cpuMask.GetBit(i)) {
+			targets.SetBit(i);
+			targetCount++;
+			lastTarget = i;
+		}
 	}
+	const bool self = cpuMask.GetBit(currentCPU);
 
-	if (targetCPUs == 0) {
+	if (targetCount == 0 && !self) {
 		panic("smp_multicast_ici_interrupts_disabled(): 0 CPU mask");
 		return;
 	}
 
-	struct smp_msg *msg;
-	find_free_message_interrupts_disabled(currentCPU, &msg);
-
-	msg->message = message;
-	msg->data = data;
-	msg->data2 = data2;
-	msg->data3 = data3;
-	msg->data_ptr = dataPointer;
-	msg->ref_count = targetCPUs;
-	msg->flags = flags;
-	msg->done = 0;
-	msg->proc_bitmap = cpuMask;
-
-	bool self = cpuMask.GetBit(currentCPU);
-	bool broadcast = (!self && targetCPUs == sNumCPUs - 1)
-		|| (self && targetCPUs == sNumCPUs);
-
-	TRACE("smp_multicast_ici_interrupts_disabled %" B_PRId32 ": inserting msg %p "
-		"into broadcast mbox\n", currentCPU, msg);
-
-	// stick it in the appropriate cpu's mailbox
-	acquire_write_spinlock_nocheck(&sBroadcastMessageSpinlock);
-	msg->next = sBroadcastMessages;
-	sBroadcastMessages = msg;
-	release_write_spinlock(&sBroadcastMessageSpinlock);
-
-	atomic_add(&sBroadcastMessageCounter, 1);
-	for (int32 i = 0; i < sNumCPUs; i++) {
-		if (!cpuMask.GetBit(i))
-			atomic_add(&gCPU[i].ici_counter, 1);
-	}
-
-	if (broadcast) {
-		arch_smp_send_broadcast_ici();
-	} else {
-		CPUSet sendMask = cpuMask;
-		sendMask.ClearBit(currentCPU);
-		arch_smp_send_multicast_ici(sendMask);
-	}
-
-	TRACE("smp_multicast_ici_interrupts_disabled %" B_PRId32 ": sent interrupt\n",
-		currentCPU);
-
-	if ((flags & SMP_MSG_FLAG_SYNC) != 0) {
-		// wait for the other cpus to finish processing it
-		// the interrupt handler will ref count it to <0
-		// if the message is sync after it has removed it from the mailbox
-		TRACE("smp_multicast_ici_interrupts_disabled %" B_PRId32 ": waiting for "
-			"ack\n", currentCPU);
-
-		while (msg->done == 0) {
-			process_all_pending_ici(currentCPU);
-			cpu_wait(&msg->done, 1);
+	smp_msg* msg = NULL;
+	if (message == SMP_MSG_CPU_HALT) {
+		// no message, see above
+		for (int32 i = 0; i < sNumCPUs; i++) {
+			if (targets.GetBit(i))
+				atomic_set(&sSMPCPUs[i].halt, 1);
 		}
-
-		TRACE("smp_multicast_ici_interrupts_disabled %" B_PRId32 ": returning "
-			"message to free list\n", currentCPU);
-
-		// for SYNC messages, it's our responsibility to put it
-		// back into the free list
-		return_free_message(msg);
-	} else if (self) {
-		// make sure this CPU has processed the message at least
-		process_all_pending_ici(currentCPU);
+	} else if (targetCount > 0) {
+		msg = prepare_message(currentCPU, message, data, data2, data3,
+			dataPointer, flags);
+		msg->pending = targetCount;
+		for (int32 i = 0; i < sNumCPUs; i++) {
+			if (targets.GetBit(i))
+				push_message(i, msg);
+		}
 	}
 
-	TRACE("smp_multicast_ici_interrupts_disabled: done\n");
+	if (targetCount == 1)
+		arch_smp_send_ici(lastTarget);
+	else if (targetCount == sNumCPUs - 1)
+		arch_smp_send_broadcast_ici();
+	else if (targetCount > 0)
+		arch_smp_send_multicast_ici(targets);
+
+	if (self && message != SMP_MSG_CPU_HALT)
+		invoke_smp_msg(message, data, data2, data3, dataPointer, currentCPU);
+
+	if (msg != NULL)
+		wait_for_message(currentCPU, msg, flags);
 }
 
 
@@ -1364,9 +1113,9 @@ dump_stuck_stack(int32 cpu, Thread* thread)
 /*!	The ICI watch: a thread that looks four times a second for a CPU whose
 	mailbox has held a message for a second (an ICI that did not arrive,
 	or a CPU that does not take interrupts any more) and for the pool of
-	messages running low, which hangs every sender (they wait for a free
-	message with interrupts off). It says so in the syslog and sends the
-	CPU's interrupt again, without another message.
+	messages running low, which hangs the senders of asynchronous messages
+	(they wait for a free one with interrupts off). It says so in the syslog
+	and sends the CPU's interrupt again, without another message.
 */
 static int32
 ici_watch(void*)
@@ -1384,7 +1133,7 @@ ici_watch(void*)
 	for (;;) {
 		snooze(250000);
 		for (int32 i = 0; i < sNumCPUs; i++) {
-			struct smp_msg* msg = atomic_pointer_get(&gCPU[i].cpu_msg);
+			smp_msg* msg = atomic_pointer_get(&sSMPCPUs[i].mailbox);
 			if (msg == NULL || gCPU[i].disabled) {
 				seen[i] = 0;
 				continue;
@@ -1415,7 +1164,7 @@ ici_watch(void*)
 		}
 
 		int32 free = atomic_get(&sFreeMessageCount);
-		if (free < sNumCPUs && (lowReports++ < 100 || lowReports % 1000 == 0)) {
+		if (free < min_c(sNumCPUs, 4) && (lowReports++ < 100 || lowReports % 1000 == 0)) {
 			dprintf("smp: only %" B_PRId32 " ICI messages free\n", free);
 		}
 	}
@@ -1477,8 +1226,13 @@ smp_init(kernel_args* args)
 	if (args->num_cpus > 1) {
 		sNumCPUs = args->num_cpus;
 
-		struct smp_msg* messages;
-		size_t size = ROUNDUP(sNumCPUs * MSG_ALLOCATE_PER_CPU * sizeof(smp_msg), B_PAGE_SIZE);
+		// for each CPU its own ones and a share of the pool
+		const size_t messageSize = ROUNDUP(sizeof(smp_msg)
+			+ sNumCPUs * sizeof(smp_msg*), CACHE_LINE_SIZE);
+		const size_t count = sNumCPUs
+			* (SYNC_MESSAGES_PER_CPU + MSG_ALLOCATE_PER_CPU);
+		uint8* messages;
+		size_t size = ROUNDUP(count * messageSize, B_PAGE_SIZE);
 		area_id area = create_area("smp ici msgs", (void**)&messages, B_ANY_KERNEL_ADDRESS,
 			size, B_FULL_LOCK, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
 		if (area < 0) {
@@ -1487,11 +1241,18 @@ smp_init(kernel_args* args)
 		}
 		memset((void*)messages, 0, size);
 
-		for (size_t i = 0; i < (size / sizeof(smp_msg)); i++) {
-			struct smp_msg* msg = &messages[i];
-			msg->next = sFreeMessages;
-			sFreeMessages = msg;
-			sFreeMessageCount++;
+		for (int32 i = 0; i < sNumCPUs; i++) {
+			for (int32 k = 0; k < SYNC_MESSAGES_PER_CPU; k++) {
+				sSMPCPUs[i].sync_messages[k] = (smp_msg*)messages;
+				messages += messageSize;
+			}
+			for (int32 k = 0; k < MSG_ALLOCATE_PER_CPU; k++) {
+				smp_msg* msg = (smp_msg*)messages;
+				messages += messageSize;
+				msg->next_free = sFreeMessages;
+				sFreeMessages = msg;
+				sFreeMessageCount++;
+			}
 		}
 	}
 	TRACE("smp_init: calling arch_smp_init\n");

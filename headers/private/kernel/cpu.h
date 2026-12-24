@@ -67,8 +67,10 @@ typedef struct CACHE_LINE_ALIGN cpu_ent {
 	bigtime_t		last_kernel_time;
 	bigtime_t		last_user_time;
 
-	struct smp_msg* cpu_msg;
-	int32			ici_counter;
+	void*			_unused_cpu_msg;
+	int32			_unused_ici_counter;
+		// (the mailbox is in smp.cpp; these keep the fields below where
+		// modules expect them)
 
 	// used in the kernel debugger
 	addr_t			fault_handler;

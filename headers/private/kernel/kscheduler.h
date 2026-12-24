@@ -27,8 +27,6 @@ extern "C" {
 */
 void scheduler_enqueue_in_run_queue(Thread* thread);
 
-void scheduler_reschedule_ici(void);
-
 /*!	Selects a thread from the ready-to-run queue and, if that's not the
 	calling thread, switches the current CPU's context to run the selected
 	thread.
