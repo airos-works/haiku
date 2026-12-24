@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src tests servers app blend_rows ;
+
+SubDirHdrs [ FDirName $(HAIKU_TOP) src servers app drawing ] ;
+
+SimpleTest BlendRowsTest :
+	BlendRowsTest.cpp
+	: be [ TargetLibstdc++ ]
+;

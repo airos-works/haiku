@@ -17,6 +17,7 @@
 #include <String.h>
 #include <WindowPrivate.h>
 
+#include "BlendRows.h"
 #include "CompositorScale.h"
 #include "Desktop.h"
 #include "DesktopSettings.h"
@@ -1890,7 +1891,6 @@ Compositor::_Blend(RenderingBuffer* target, Window* window,
 	BRect bufferFrame = buffer.Frame();
 	uint8* bits = (uint8*)target->Bits();
 	uint32 bytesPerRow = target->BytesPerRow();
-	const uint32 inverse = 255 - alpha;
 
 	int32 count = region.CountRects();
 	for (int32 i = 0; i < count; i++) {
@@ -1901,15 +1901,9 @@ Compositor::_Blend(RenderingBuffer* target, Window* window,
 		rect.bottom = min_c(rect.bottom, (int32)bufferFrame.bottom);
 
 		for (int32 y = rect.top; y <= rect.bottom; y++) {
-			const uint8* src = buffer.PixelAt(rect.left, y);
-			uint8* dst = bits + y * bytesPerRow + rect.left * 4;
-			for (int32 x = rect.left; x <= rect.right; x++) {
-				dst[0] = (src[0] * alpha + dst[0] * inverse + 127) / 255;
-				dst[1] = (src[1] * alpha + dst[1] * inverse + 127) / 255;
-				dst[2] = (src[2] * alpha + dst[2] * inverse + 127) / 255;
-				src += 4;
-				dst += 4;
-			}
+			BlendRows::BlendConstant(bits + y * bytesPerRow + rect.left * 4,
+				buffer.PixelAt(rect.left, y), alpha,
+				rect.right - rect.left + 1);
 		}
 	}
 }
@@ -1939,23 +1933,9 @@ Compositor::_BlendPixels(RenderingBuffer* target, Window* window,
 		rect.bottom = min_c(rect.bottom, (int32)bufferFrame.bottom);
 
 		for (int32 y = rect.top; y <= rect.bottom; y++) {
-			const uint8* src = buffer.PixelAt(rect.left, y);
-			uint8* dst = bits + y * bytesPerRow + rect.left * 4;
-			for (int32 x = rect.left; x <= rect.right; x++) {
-				uint32 cover = alpha == 255 ? src[3] : src[3] * alpha / 255;
-				if (cover == 255) {
-					dst[0] = src[0];
-					dst[1] = src[1];
-					dst[2] = src[2];
-				} else if (cover != 0) {
-					uint32 inverse = 255 - cover;
-					dst[0] = (src[0] * cover + dst[0] * inverse + 127) / 255;
-					dst[1] = (src[1] * cover + dst[1] * inverse + 127) / 255;
-					dst[2] = (src[2] * cover + dst[2] * inverse + 127) / 255;
-				}
-				src += 4;
-				dst += 4;
-			}
+			BlendRows::BlendPixels(bits + y * bytesPerRow + rect.left * 4,
+				buffer.PixelAt(rect.left, y), alpha,
+				rect.right - rect.left + 1);
 		}
 	}
 }
