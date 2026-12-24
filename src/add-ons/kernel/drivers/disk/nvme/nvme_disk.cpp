@@ -228,6 +228,8 @@ struct nvme_disk_driver_info {
 	thread_id				deferred_thread;
 
 	rw_lock					rounded_write_lock;
+		// Nobody may hold this or suspend_lock, not even for reading, while
+		// notifying a request.
 
 	rw_lock					suspend_lock;
 		// read locked for every command, write locked while suspended
@@ -1468,6 +1470,7 @@ nvme_disk_bounced_io(nvme_disk_handle* handle, io_request* request,
 
 	status_t status = acquire_sem(handle->info->dma_buffers_sem);
 	if (status != B_OK) {
+		writeLocker.Unlock();
 		request->SetStatusAndNotify(status);
 		return status;
 	}
@@ -1523,6 +1526,11 @@ nvme_disk_bounced_io(nvme_disk_handle* handle, io_request* request,
 	}
 
 	release_sem(handle->info->dma_buffers_sem);
+
+	// Notifying unlocks the caller's memory, which needs the lock of its
+	// address space. Whoever holds that one may be waiting for memory, and
+	// so for a page to be written to this disk, which needs our lock.
+	writeLocker.Unlock();
 
 	// Notify() also takes care of UnlockMemory().
 	if (!request->IsFinished())
