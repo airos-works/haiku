@@ -335,6 +335,9 @@ struct Thread : TeamThreadIteratorEntry<thread_id>, KernelReferenceable {
 	jmp_buf			fault_handler_state;
 	int16			page_faults_allowed;
 	int16			page_fault_waits_allowed;
+	int16			io_finished_hooks;
+						// > 0: in the finished hook of a file system, see
+						// put_vnode(). Only accessed by this thread.
 
 	BKernel::Team	*team;	// protected by team lock, thread lock, scheduler
 							// lock, team_lock

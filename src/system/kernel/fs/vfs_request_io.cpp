@@ -274,8 +274,16 @@ do_iterative_fd_io_finish(void* _cookie, io_request* request, status_t status,
 	iterative_io_cookie* cookie = (iterative_io_cookie*)_cookie;
 
 	if (cookie->finished != NULL) {
+		// This may be the thread that reports all finished transfers of a disk.
+		// The hook usually puts the vnode. If that was the last reference to a
+		// deleted file, the file system would have to remove it, and wait for
+		// its journal, and so for this disk: put_vnode() leaves that to the
+		// vnode undertaker.
+		Thread* thread = thread_get_current_thread();
+		thread->io_finished_hooks++;
 		cookie->finished(cookie->cookie, request, status, partialTransfer,
 			bytesTransferred);
+		thread->io_finished_hooks--;
 	}
 
 	put_fd(cookie->descriptor);
