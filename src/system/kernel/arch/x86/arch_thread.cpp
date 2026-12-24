@@ -18,6 +18,8 @@
 #include <interrupts.h>
 #include <team.h>
 #include <thread.h>
+#include <util/AutoLock.h>
+#include <util/atomic.h>
 #include <vm/vm_types.h>
 #include <vm/VMAddressSpace.h>
 
@@ -193,6 +195,18 @@ arch_thread_init_tls(Thread *thread)
 
 
 #ifdef __x86_64__
+static inline X86PagingStructures*
+kernel_paging_structures()
+{
+	static X86PagingStructures* sKernelStructures = NULL;
+	if (sKernelStructures == NULL) {
+		sKernelStructures = static_cast<X86VMTranslationMap*>(
+			VMAddressSpace::Kernel()->TranslationMap())->PagingStructures();
+	}
+	return sKernelStructures;
+}
+
+
 /*!	The CR3 value for switching to \a structures with PCIDs (#104): the
 	kernel's own address space is PCID 0 and never needs a flush; a team's
 	gets one of the CPU's PCID slots, and its entries survive as long as
@@ -203,14 +217,8 @@ arch_thread_init_tls(Thread *thread)
 static inline addr_t
 pcid_page_directory(cpu_ent* cpu, X86PagingStructures* structures)
 {
-	static X86PagingStructures* sKernelStructures = NULL;
-	if (sKernelStructures == NULL) {
-		sKernelStructures = static_cast<X86VMTranslationMap*>(
-			VMAddressSpace::Kernel()->TranslationMap())->PagingStructures();
-	}
-
 	addr_t pageDirectory = structures->pgdir_phys;
-	if (structures == sKernelStructures)
+	if (structures == kernel_paging_structures())
 		return pageDirectory | X86_CR3_NOFLUSH;
 
 	const int64 generation = atomic_get64(&structures->tlb_generation);
@@ -231,7 +239,76 @@ pcid_page_directory(cpu_ent* cpu, X86PagingStructures* structures)
 	slots[i].generation = generation;
 	return pageDirectory | (i + 1);
 }
-#endif
+
+
+/*!	Loads the page tables of \a structures, which must be marked active on this
+	CPU already.
+*/
+static inline void
+load_paging_structures(cpu_ent* cpu, X86PagingStructures* structures)
+{
+	x86_swap_pgdir(gX86PCIDEnabled
+		? pcid_page_directory(cpu, structures) : structures->pgdir_phys);
+}
+
+
+static void
+leave_paging_structures(addr_t _structures, int currentCPU, addr_t, addr_t)
+{
+	X86PagingStructures* structures = (X86PagingStructures*)_structures;
+	cpu_ent* cpu = &gCPU[currentCPU];
+	if (cpu->arch.active_paging_structures != structures)
+		return;
+
+	X86PagingStructures* kernelStructures = kernel_paging_structures();
+	structures->active_on_cpus.ClearBitAtomic(currentCPU);
+	kernelStructures->active_on_cpus.SetBitAtomic(currentCPU);
+	kernelStructures->AddReference();
+	cpu->arch.active_paging_structures = kernelStructures;
+	load_paging_structures(cpu, kernelStructures);
+
+	structures->RemoveReference();
+}
+
+
+/*!	Makes all CPUs that still have the page tables of \a structures loaded, but
+	have no use for them, load the kernel's: the last thread of a program goes on
+	in the kernel's team without a thread switch, and does not change them. To be
+	called before the page tables are freed, when there is no thread anymore that
+	could use them. Interrupts must be enabled.
+*/
+void
+x86_leave_paging_structures(X86PagingStructures* structures)
+{
+	// No CPU can load them anymore, so none that we find not using them here
+	// has to be asked.
+	CPUSet cpus;
+	bool any = false;
+	const int32 cpuCount = smp_get_num_cpus();
+	for (int32 i = 0; i < cpuCount; i++) {
+		if (atomic_pointer_get(&gCPU[i].arch.active_paging_structures)
+				== structures) {
+			cpus.SetBit(i);
+			any = true;
+		}
+	}
+	if (!any)
+		return;
+
+	if (cpuCount == 1) {
+		InterruptsLocker interruptsLocker;
+		leave_paging_structures((addr_t)structures, 0, 0, 0);
+		return;
+	}
+
+	Thread* thread = thread_get_current_thread();
+	thread_pin_to_current_cpu(thread);
+	smp_multicast_ici(cpus, SMP_MSG_CALL_FUNCTION, (addr_t)structures, 0, 0,
+		(void*)&leave_paging_structures, SMP_MSG_FLAG_SYNC);
+	thread_unpin_from_current_cpu(thread);
+}
+
+#endif	// __x86_64__
 
 
 void
@@ -266,12 +343,11 @@ arch_thread_context_switch(Thread* from, Thread* to)
 		cpuData->arch.active_paging_structures = toPagingStructures;
 
 		// set the new page directory
-		addr_t newPageDirectory = toPagingStructures->pgdir_phys;
 #ifdef __x86_64__
-		if (gX86PCIDEnabled)
-			newPageDirectory = pcid_page_directory(cpuData, toPagingStructures);
+		load_paging_structures(cpuData, toPagingStructures);
+#else
+		x86_swap_pgdir(toPagingStructures->pgdir_phys);
 #endif
-		x86_swap_pgdir(newPageDirectory);
 
 		// This CPU no longer uses the previous paging structures.
 		activePagingStructures->RemoveReference();

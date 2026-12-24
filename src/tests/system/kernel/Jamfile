@@ -7,6 +7,7 @@ SimpleTest scheduler_latency_test : scheduler_latency_test.cpp
 	: [ TargetLibstdc++ ] ;
 SimpleTest thread_affinity_other : thread_affinity_other.cpp ;
 
+SimpleTest address_space_switch_test : address_space_switch_test.cpp ;
 SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
 
 if $(TARGET_ARCH) = arm64 {
@@ -38,6 +39,8 @@ SimpleTest durable_write : durable_write.cpp ;
 
 SimpleTest illegal_instruction_test : illegal_instruction_test.cpp ;
 SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
+
+SimpleTest page_reuse_test : page_reuse_test.cpp ;
 
 SimpleTest cpu_time_read_test : cpu_time_read_test.cpp ;
 SimpleTest cpu_timer_disarmed_test : cpu_timer_disarmed_test.c ;

@@ -55,6 +55,9 @@ X86VMTranslationMap64Bit::~X86VMTranslationMap64Bit()
 	if (fPagingStructures == NULL)
 		return;
 
+	// The page tables may still be loaded on CPUs that run kernel threads now.
+	x86_leave_paging_structures(fPagingStructures);
+
 	if (fPageMapper == NULL) {
 		fPagingStructures->RemoveReference();
 		return;

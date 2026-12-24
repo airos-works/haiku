@@ -54,4 +54,9 @@ X86PagingStructures::RemoveReference()
 }
 
 
+#ifdef __x86_64__
+void x86_leave_paging_structures(X86PagingStructures* structures);
+#endif
+
+
 #endif	// KERNEL_ARCH_X86_PAGING_X86_PAGING_STRUCTURES_H
