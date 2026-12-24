@@ -100,6 +100,7 @@ private:
 			struct SceneEntry {
 				const Window*	window;
 				BRect			frame;
+				std::vector<BRect> shadowRects;
 			};
 			struct Glass {
 				Window*			window;

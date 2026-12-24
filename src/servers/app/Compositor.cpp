@@ -1741,6 +1741,21 @@ Compositor::AnimateWindow(Window* window, bool restoring, bool lifecycle)
 }
 
 
+//!	Adds the shadows of the \a rects that aren't among the \a others.
+static void
+include_changed_shadows(BRegion& damage, const std::vector<BRect>& rects,
+	const std::vector<BRect>& others)
+{
+	for (size_t i = 0; i < rects.size(); i++) {
+		if (std::find(others.begin(), others.end(), rects[i]) != others.end())
+			continue;
+
+		const float margin = WindowShape::ShadowMargin();
+		damage.Include(rects[i].InsetByCopy(-margin, -margin));
+	}
+}
+
+
 void
 Compositor::SceneChanged()
 {
@@ -1753,7 +1768,8 @@ Compositor::SceneChanged()
 		if (window->IsHidden())
 			continue;
 
-		SceneEntry entry = { window, window->Shape().Bounds() };
+		const WindowShape& shape = window->Shape();
+		SceneEntry entry = { window, shape.Bounds(), shape.ShadowRects() };
 		scene.push_back(entry);
 	}
 
@@ -1792,6 +1808,13 @@ Compositor::SceneChanged()
 		} else if (fScene[previousIndex[i]].frame != scene[i].frame) {
 			damage.Include(fScene[previousIndex[i]].frame);
 			damage.Include(scene[i].frame);
+		} else {
+			// A tab that got shorter with the window's title takes its shadow
+			// with it, which lies outside of what the window draws.
+			const std::vector<BRect>& before
+				= fScene[previousIndex[i]].shadowRects;
+			include_changed_shadows(damage, before, scene[i].shadowRects);
+			include_changed_shadows(damage, scene[i].shadowRects, before);
 		}
 	}
 
