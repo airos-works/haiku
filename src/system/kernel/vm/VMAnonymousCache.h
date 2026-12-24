@@ -86,6 +86,9 @@ public:
 			void				GetSwapReadRange(off_t offset, off_t& start,
 									off_t& end);
 
+			off_t				AllocatedSwapSize() const
+									{ return fAllocatedSwapSize; }
+
 protected:
 	virtual	void				DeleteObject();
 

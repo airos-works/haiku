@@ -653,7 +653,7 @@ get_area_page_protection(VMArea* area, addr_t pageAddress)
 }
 
 
-/*! Computes the committed size an area's cache ought to have,
+/*! Computes how many pages an area's cache ought to have committed,
 	based on the area's page_protections and any pages already present.
 */
 static inline size_t
@@ -665,10 +665,19 @@ compute_area_page_commitment(VMArea* area)
 
 	if (area->page_protections == NULL) {
 		if ((area->protection & commitProtection) != 0)
-			return area->Size();
+			return area->Size() / B_PAGE_SIZE;
 
-		// TODO: We should also include pages in the store here!
-		return area->cache->page_count * B_PAGE_SIZE;
+		size_t pages = area->cache->page_count;
+#if ENABLE_SWAP_SUPPORT
+		// A page may have swap space, too, so this can be a bit too much.
+		VMAnonymousCache* anonymousCache
+			= dynamic_cast<VMAnonymousCache*>(area->cache);
+		if (anonymousCache != NULL)
+			pages += anonymousCache->AllocatedSwapSize() / B_PAGE_SIZE;
+#endif
+		const size_t cachePages = PAGE_ALIGN(area->cache->virtual_end
+			- area->cache->virtual_base) / B_PAGE_SIZE;
+		return std::min(pages, cachePages);
 	}
 
 	const size_t bytes = area_page_protections_size(area->Size());

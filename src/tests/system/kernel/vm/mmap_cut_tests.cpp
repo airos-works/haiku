@@ -141,9 +141,8 @@ map_cut_protect_test()
 int
 map_cut_fork_test()
 {
-	char name[24];
-	sprintf(name, "/shm-mmap-cut-fork-test-%d", getpid());
-	name[sizeof(name) - 1] = '\0';
+	char name[48];
+	snprintf(name, sizeof(name), "/shm-mmap-cut-fork-test-%d", getpid());
 	shm_unlink(name);
 	int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
 	shm_unlink(name);
@@ -194,6 +193,46 @@ map_cut_fork_test()
 }
 
 
+/*!	Cuts many small read-only mappings in two. That needs no memory, so there
+	has to be enough for others afterwards.
+*/
+int
+map_readonly_cut_test()
+{
+	const size_t size = 16 * B_PAGE_SIZE;
+	const size_t otherSize = 128 * 1024 * 1024;
+	const int count = 1024;
+	uint8* mappings[count];
+	int status = 0;
+
+	int i = 0;
+	while (i < count && status == 0) {
+		mappings[i] = (uint8*)mmap(NULL, size, PROT_READ,
+			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (mappings[i] == MAP_FAILED) {
+			status = -1;
+			break;
+		}
+		munmap(mappings[i] + 8 * B_PAGE_SIZE, B_PAGE_SIZE);
+		i++;
+
+		void* other = mmap(NULL, otherSize, PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (other == MAP_FAILED)
+			status = -1;
+		else
+			munmap(other, otherSize);
+	}
+
+	if (status != 0)
+		printf("map-readonly-cut test failed: no memory after %d cuts!\n", i);
+
+	while (i-- > 0)
+		munmap(mappings[i], size);
+	return status;
+}
+
+
 int
 main()
 {
@@ -216,6 +255,9 @@ main()
 		return status;
 
 	if ((status = map_cut_fork_test()) != 0)
+		return status;
+
+	if ((status = map_readonly_cut_test()) != 0)
 		return status;
 
 	return 0;
