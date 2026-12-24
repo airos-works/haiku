@@ -73,6 +73,8 @@ private:
 								void* _journal);
 	static	status_t		_LogFlusher(void* _journal);
 			void			_SetUnwrittenTransactions(int32 count);
+			status_t		_RemoveWrittenEntries();
+			status_t		_FreeLogSpace(uint32 blocks);
 			status_t		_UpdateLogStart();
 			status_t		_RestoreSuperBlock();
 			status_t		_FlushDriveCache();

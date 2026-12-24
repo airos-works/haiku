@@ -84,6 +84,11 @@ public:
 			uint32			Length() const { return fLength; }
 			int64			Sequence() const { return fSequence; }
 
+			//! All its blocks were written to their places. Whoever sets this
+			//! must not use the entry afterwards: it can be deleted at once.
+			void			SetWritten() { atomic_set(&fWritten, 1); }
+			bool			IsWritten() { return atomic_get(&fWritten) != 0; }
+
 #ifdef BFS_DEBUGGER_COMMANDS
 			void			SetTransactionID(int32 id) { fTransactionID = id; }
 			int32			TransactionID() const { return fTransactionID; }
@@ -96,6 +101,7 @@ private:
 			uint32			fStart;
 			uint32			fLength;
 			int64			fSequence;
+			int32			fWritten;
 #ifdef BFS_DEBUGGER_COMMANDS
 			int32			fTransactionID;
 #endif
@@ -166,7 +172,8 @@ LogEntry::LogEntry(Journal* journal, uint32 start, uint32 length,
 	fJournal(journal),
 	fStart(start),
 	fLength(length),
-	fSequence(sequence)
+	fSequence(sequence),
+	fWritten(0)
 {
 }
 
@@ -689,9 +696,14 @@ Journal::_DurableFreeLogBlocks() const
 
 /*!	This is a callback function that is called by the cache, whenever
 	all blocks of a transaction have been flushed to disk.
-	This lets us keep track of completed transactions, and update
-	the log start pointer as needed. Note, the transactions may not be
-	completed in the order they were written.
+	This lets us keep track of completed transactions. Note, the transactions
+	may not be completed in the order they were written.
+
+	It is called by the block cache's notifier thread, which others wait for
+	with their journal locked. It must not wait for a disk, nor for a lock
+	someone has while waiting for a disk: when this volume is an image file on
+	another one, that needs the other volume's journal. _RemoveWrittenEntries()
+	does the rest.
 */
 /*static*/ void
 Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
@@ -702,45 +714,88 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 		logEntry, transactionID));
 
 	Journal* journal = logEntry->GetJournal();
-	status_t status = B_OK;
 
-	// Set log_start pointer if possible...
+	logEntry->SetWritten();
+	release_sem(journal->fLogFlusherSem);
+}
 
-	mutex_lock(&journal->fEntriesLock);
 
-	bool flushed = false;
-	while (!flushed && logEntry == journal->fEntries.First()) {
-		// This takes the entry out of the log, and with it those behind it
-		// that were finished earlier. The drive may still have their blocks
-		// only in its cache, and could write the superblock first.
-		mutex_unlock(&journal->fEntriesLock);
-		status = journal->_FlushDriveCache();
-		flushed = true;
-		mutex_lock(&journal->fEntriesLock);
+/*!	Takes the finished entries at the start of the log out of it. The log
+	flusher does this soon after an entry was finished; who needs it done calls
+	this after the block cache was synced. The journal needs not be locked.
+*/
+status_t
+Journal::_RemoveWrittenEntries()
+{
+	int64 lastWritten = 0;
+
+	mutex_lock(&fEntriesLock);
+	LogEntry* entry = fEntries.First();
+	while (entry != NULL && entry->IsWritten()) {
+		lastWritten = entry->Sequence();
+		entry = fEntries.GetNext(entry);
 	}
+	mutex_unlock(&fEntriesLock);
 
-	const bool update = logEntry == journal->fEntries.First();
+	if (lastWritten == 0)
+		return B_OK;
 
-	T(LogEntry(logEntry, journal->fVolume->SuperBlock().LogStart(), false));
-
-	journal->fUsed -= logEntry->Length();
-	journal->fEntries.Remove(logEntry);
-
-	delete logEntry;
+	// The drive may still have the blocks of these entries only in its cache,
+	// and could write the superblock first. If this fails, they stay in the
+	// log, and the next one to come here tries it again.
+	status_t status = _FlushDriveCache();
+	if (status != B_OK)
+		return status;
 
 	// Update the superblock, and change the disk's state, if necessary. This
-	// needs the lock, too: _WriteTransactionToLog() changes the same fields.
+	// needs the lock, too: _CommitTransaction() changes the same fields.
 
-	if (update && status == B_OK)
-		status = journal->_UpdateLogStart();
-	if (status != B_OK) {
-		// The entry stays in the log on the medium, where it does no harm. The
-		// next one that is finished, or a full log, tries it again.
-		FATAL(("_TransactionWritten: could not move the log start: %s\n",
-			strerror(status)));
+	mutex_lock(&fEntriesLock);
+
+	bool removed = false;
+	while ((entry = fEntries.First()) != NULL
+		&& entry->Sequence() <= lastWritten) {
+		T(LogEntry(entry, fVolume->SuperBlock().LogStart(), false));
+
+		fUsed -= entry->Length();
+		fEntries.Remove(entry);
+		delete entry;
+		removed = true;
 	}
 
-	mutex_unlock(&journal->fEntriesLock);
+	// (someone else may have done it meanwhile)
+	if (removed)
+		status = _UpdateLogStart();
+
+	mutex_unlock(&fEntriesLock);
+
+	if (status != B_OK) {
+		// The entries stay in the log on the medium, where they do no harm.
+		// The next one that is finished, or a full log, tries it again.
+		FATAL(("could not move the log start: %s\n", strerror(status)));
+	}
+	return status;
+}
+
+
+/*!	Tries to get more than \a blocks free blocks in the log, if there are not
+	enough. The journal must be locked.
+*/
+status_t
+Journal::_FreeLogSpace(uint32 blocks)
+{
+	if (blocks < FreeLogBlocks())
+		return B_OK;
+
+	// There may be finished entries the log flusher did not get to yet
+	status_t status = _RemoveWrittenEntries();
+	if (status == B_OK && blocks < FreeLogBlocks())
+		return B_OK;
+
+	status = cache_sync_transaction(fVolume->BlockCache(), fTransactionID);
+	if (status == B_OK)
+		status = _RemoveWrittenEntries();
+	return status;
 }
 
 
@@ -787,7 +842,8 @@ Journal::_TransactionIdle(int32 transactionID, int32 event, void* _journal)
 
 
 /*!	Writes the log when the current transaction is idle, and when finished
-	transactions have waited in memory for kMaxUnwrittenTime.
+	transactions have waited in memory for kMaxUnwrittenTime. Also takes the
+	entries out of the log whose blocks have been written.
 */
 /*static*/ status_t
 Journal::_LogFlusher(void* _journal)
@@ -810,8 +866,9 @@ Journal::_LogFlusher(void* _journal)
 		}
 
 		if (status == B_OK) {
-			// The idle notice, or a new batch of transactions that needs
-			// a deadline
+			// Finished log entries, the idle notice, or a new batch of
+			// transactions that needs a deadline
+			journal->_RemoveWrittenEntries();
 			if (atomic_get_and_set(&journal->fIdleFlushRequested, 0) != 0)
 				journal->_FlushLog(false, false);
 		} else if (status == B_TIMED_OUT) {
@@ -957,8 +1014,7 @@ Journal::_CommitTransaction()
 	// would then equal the log start, which means "empty", so a crash would
 	// replay nothing, and later entries would overwrite pending ones.
 	if (entryLength >= FreeLogBlocks()) {
-		status_t status = cache_sync_transaction(fVolume->BlockCache(),
-			fTransactionID);
+		status_t status = _FreeLogSpace(entryLength);
 		if (entryLength >= FreeLogBlocks() && status == B_OK) {
 			// The log start could not be moved when the entries were finished
 			status = _FlushDriveCache();
@@ -1048,7 +1104,7 @@ Journal::_CommitTransaction()
 
 	// Update the log end pointer in the superblock. The entry has to be in the
 	// list as soon as the log end includes it: when the entry before it is
-	// finished meanwhile, _TransactionWritten() would otherwise see an empty
+	// finished meanwhile, _RemoveWrittenEntries() would otherwise see an empty
 	// list, move the log start to the new log end, and with that drop this
 	// entry from the log before its blocks are written.
 
@@ -1148,6 +1204,10 @@ Journal::_FlushLog(bool canWait, bool flushBlocks, bool alreadyLocked)
 		status_t flushStatus = fVolume->FlushDevice();
 		if (status == B_OK)
 			status = flushStatus;
+
+		// The log is empty now, and the superblock has to say so. If this
+		// fails, nothing is lost: the entries are replayed.
+		_RemoveWrittenEntries();
 	}
 
 	recursive_lock_unlock(&fLock);
@@ -1239,6 +1299,8 @@ Journal::_ReleaseFreedBlocks()
 
 	status_t status = cache_sync_transaction(fVolume->BlockCache(),
 		fTransactionID);
+	if (status == B_OK)
+		status = _RemoveWrittenEntries();
 	if (status == B_OK)
 		status = _MakeLogStartDurable();
 	if (status != B_OK)
@@ -1403,8 +1465,7 @@ Journal::_TransactionDone(bool success)
 	if (size < fMaxTransactionSize) {
 		// Flush the log from time to time, so that we have enough space
 		// for this transaction
-		if (size >= FreeLogBlocks())
-			cache_sync_transaction(fVolume->BlockCache(), fTransactionID);
+		_FreeLogSpace(size);
 
 		_SetUnwrittenTransactions(fUnwrittenTransactions + 1);
 		return B_OK;

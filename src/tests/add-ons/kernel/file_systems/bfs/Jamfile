@@ -28,6 +28,11 @@ SimpleTest bfs_fdatasync_test :
 	bfs_fdatasync_test.cpp
 ;
 
+SimpleTest bfs_image_sync_test :
+	bfs_image_sync_test.cpp
+	: be
+;
+
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs array ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs bufferPool ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs btree ;
