@@ -861,15 +861,23 @@ bfs_fsync(fs_volume* _volume, fs_vnode* _node, bool dataOnly)
 	Inode* inode = (Inode*)_node->private_node;
 
 	status_t status = inode->Sync();
-	if (status != B_OK || dataOnly || volume->IsReadOnly())
+	if (status != B_OK || volume->IsReadOnly())
 		return status;
+
+	// The VFS uses this hook with dataOnly, too, to write back a vnode it
+	// frees; nobody has that open anymore. That is no request to make the
+	// file durable, and would cost a commit for every deleted file.
+	if (dataOnly && !inode->IsOpen())
+		return B_OK;
 
 	// The data is on its way to the disk, but a change to the inode itself
 	// (its size and blocks, or for a directory the time stamp an entry
 	// changed) is in the journal's current transaction, which is written only
 	// once the volume has been idle for a while: commit it, so that a crash
 	// cannot leave the old contents, or a file full of zeros, behind.
-	// (dataOnly: fdatasync(), and the VFS writing back a vnode it frees.)
+	// fdatasync() needs this as well: without the size and the blocks, the
+	// data cannot be read back. (Overwriting data does not change the inode
+	// until the file is closed, so that does not commit anything here.)
 	return volume->GetJournal(0)->FlushLogIfChanged(inode->BlockNumber());
 }
 
@@ -1082,6 +1090,7 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 
 	if (status == B_OK) {
 		// register the cookie
+		inode->Opened();
 		*_cookie = cookie;
 
 		if (created) {
@@ -1451,6 +1460,7 @@ bfs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 
 	fileCacheEnabler.Detach();
 	cookieDeleter.Detach();
+	inode->Opened();
 	*_cookie = cookie;
 	return B_OK;
 }
@@ -1641,6 +1651,7 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 	if ((cookie->open_mode & O_NOCACHE) != 0 && inode->FileCache() != NULL)
 		file_cache_enable(inode->FileCache());
 
+	inode->Closed();
 	delete cookie;
 	return B_OK;
 }
@@ -1796,6 +1807,7 @@ bfs_open_dir(fs_volume* _volume, fs_vnode* _node, void** _cookie)
 	if (iterator == NULL)
 		RETURN_ERROR(B_NO_MEMORY);
 
+	inode->Opened();
 	*_cookie = iterator;
 	return B_OK;
 }
@@ -1866,8 +1878,9 @@ bfs_close_dir(fs_volume* /*_volume*/, fs_vnode* /*node*/, void* /*_cookie*/)
 
 
 static status_t
-bfs_free_dir_cookie(fs_volume* _volume, fs_vnode* node, void* _cookie)
+bfs_free_dir_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 {
+	((Inode*)_node->private_node)->Closed();
 	delete (TreeIterator*)_cookie;
 	return B_OK;
 }
@@ -1962,7 +1975,11 @@ bfs_create_attr(fs_volume* _volume, fs_vnode* _node, const char* name,
 	Inode* inode = (Inode*)_node->private_node;
 	Attribute attribute(inode);
 
-	return attribute.Create(name, type, openMode, (attr_cookie**)_cookie);
+	status_t status = attribute.Create(name, type, openMode,
+		(attr_cookie**)_cookie);
+	if (status == B_OK)
+		inode->Opened();
+	return status;
 }
 
 
@@ -1975,7 +1992,10 @@ bfs_open_attr(fs_volume* _volume, fs_vnode* _node, const char* name,
 	Inode* inode = (Inode*)_node->private_node;
 	Attribute attribute(inode);
 
-	return attribute.Open(name, openMode, (attr_cookie**)_cookie);
+	status_t status = attribute.Open(name, openMode, (attr_cookie**)_cookie);
+	if (status == B_OK)
+		inode->Opened();
+	return status;
 }
 
 
@@ -1989,6 +2009,7 @@ bfs_close_attr(fs_volume* _volume, fs_vnode* _file, void* cookie)
 static status_t
 bfs_free_attr_cookie(fs_volume* _volume, fs_vnode* _file, void* cookie)
 {
+	((Inode*)_file->private_node)->Closed();
 	delete (attr_cookie*)cookie;
 	return B_OK;
 }

@@ -167,6 +167,12 @@ public:
 			status_t			Free(Transaction& transaction);
 			status_t			Sync();
 
+			// file descriptors that use this node, or one of its attributes
+			void				Opened() { atomic_add(&fOpenCount, 1); }
+			void				Closed() { atomic_add(&fOpenCount, -1); }
+			bool				IsOpen()
+									{ return atomic_get(&fOpenCount) > 0; }
+
 			bfs_inode&			Node() { return fNode; }
 			const bfs_inode&	Node() const { return fNode; }
 
@@ -293,6 +299,7 @@ private:
 			Inode*				fAttributes;
 			void*				fCache;
 			void*				fMap;
+			int32				fOpenCount;
 			bfs_inode			fNode;
 
 			off_t				fOldSize;
