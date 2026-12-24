@@ -1389,6 +1389,14 @@ Window::MouseMoved(BMessage *message, BPoint where, int32* _viewToken,
 }
 
 
+//!	See Desktop::ScheduleWindowMove().
+void
+Window::PendingMouseMove()
+{
+	fWindowBehaviour->PendingMouseMove();
+}
+
+
 void
 Window::ModifiersChanged(int32 modifiers)
 {

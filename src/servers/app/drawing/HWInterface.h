@@ -267,6 +267,8 @@ public:
 			void				WaitForPendingFlush(bigtime_t timeout);
 									// until what was queued so far is on
 									// the screen (not locked)
+			bool				NextFlip(BRect screenFrame, bigtime_t now,
+									bigtime_t& _flipAt, bigtime_t& _period);
 			status_t			GetScanTiming(BRect screenFrame,
 									display_scan_timing& timing);
 									// for the output that shows most of
@@ -324,6 +326,7 @@ protected:
 private:
 			struct FlushWorker;
 			struct FlushTarget;
+			FlushTarget*		_FlushTargetFor(const IntRect& area) const;
 			status_t			_CopyRegionToFront(const BRegion& region);
 			status_t			_CopyAreaToFront(const BRegion& region);
 			bool				_QueueForFlush(const BRegion& region,

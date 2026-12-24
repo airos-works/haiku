@@ -43,6 +43,10 @@ static const bigtime_t kDeviceCopyRetryDelay = 10000000;
 static const bigtime_t kDeviceCopyMaxRetryDelay = 300000000;
 
 
+// how long before the blank the flush takes its picture (_FlipShadow())
+static const bigtime_t kFlipMargin = 4000;
+
+
 HWInterfaceListener::HWInterfaceListener()
 {
 }
@@ -1057,6 +1061,74 @@ HWInterface::_AbandonFlushing()
 }
 
 
+//! The flush target that shows most of the area. fFlushLock must be held.
+HWInterface::FlushTarget*
+HWInterface::_FlushTargetFor(const IntRect& area) const
+{
+	FlushTarget* best = &fFlushTargets[0];
+	if (fFlushPerOutput) {
+		int64 bestOverlap = -1;
+		for (int32 i = 1; i < fFlushTargetCount; i++) {
+			FlushTarget& target = fFlushTargets[i];
+			if (!target.frame.IsValid())
+				continue;
+			IntRect overlap = target.frame & area;
+			int64 size = overlap.IsValid()
+				? int64(overlap.Width() + 1) * (overlap.Height() + 1) : 0;
+			if (size > bestOverlap) {
+				bestOverlap = size;
+				best = &target;
+			}
+		}
+	}
+	return best;
+}
+
+
+/*!	When the flush next takes its picture of what was drawn, on the display
+	that shows most of \a screenFrame: what is drawn after \a _flipAt is seen a
+	frame later. Does not wait for the display. \a _period is the time between
+	two of its frames, 0 when it is not known. Returns false when the time of
+	the flip is not known: there is no such flush, or it had nothing to do
+	lately.
+*/
+bool
+HWInterface::NextFlip(BRect screenFrame, bigtime_t now, bigtime_t& _flipAt,
+	bigtime_t& _period)
+{
+	_period = 0;
+
+	const float factor = RenderScaleFactor();
+	const IntRect area((int32)floorf(screenFrame.left * factor),
+		(int32)floorf(screenFrame.top * factor),
+		(int32)ceilf((screenFrame.right + 1) * factor) - 1,
+		(int32)ceilf((screenFrame.bottom + 1) * factor) - 1);
+
+	if (!fFlushLock.Lock())
+		return false;
+	if (fFlushTargets == NULL || fFlushTargetCount == 0) {
+		fFlushLock.Unlock();
+		return false;
+	}
+	const FlushTarget* target = _FlushTargetFor(area);
+	const bool flushing = fFlushing;
+	_period = target->modePeriod;
+	// of the last frame that was flushed
+	const bigtime_t lastBlank = target->lastBlank;
+	fFlushLock.Unlock();
+
+	if (!flushing || _period <= 0 || lastBlank == 0
+		|| now - lastBlank >= 1000000) {
+		return false;
+	}
+
+	_flipAt = lastBlank - kFlipMargin;
+	if (_flipAt <= now)
+		_flipAt += ((now - _flipAt) / _period + 1) * _period;
+	return true;
+}
+
+
 static const int32 kMaxFlushTargets = 16;
 static const bigtime_t kDefaultFramePeriod = 16667;
 
@@ -1084,22 +1156,7 @@ HWInterface::GetScanTiming(BRect screenFrame, display_scan_timing& timing)
 		fFlushLock.Unlock();
 		return B_UNSUPPORTED;
 	}
-	FlushTarget* best = &fFlushTargets[0];
-	if (fFlushPerOutput) {
-		int64 bestOverlap = -1;
-		for (int32 i = 1; i < fFlushTargetCount; i++) {
-			FlushTarget& target = fFlushTargets[i];
-			if (!target.frame.IsValid())
-				continue;
-			IntRect overlap = target.frame & area;
-			int64 size = overlap.IsValid()
-				? int64(overlap.Width() + 1) * (overlap.Height() + 1) : 0;
-			if (size > bestOverlap) {
-				bestOverlap = size;
-				best = &target;
-			}
-		}
-	}
+	FlushTarget* best = _FlushTargetFor(area);
 	uint32 outputID = best->outputID;
 	IntRect frame = best->frame;
 	int32 scanLineKnown = best->scanLineKnown;
@@ -1794,7 +1851,7 @@ HWInterface::_FlushThread(FlushTarget& target)
 			}
 		}
 		if (next != 0) {
-			bigtime_t flipAt = next - 4000;
+			bigtime_t flipAt = next - kFlipMargin;
 			if (flipAt > now + 200) {
 				snooze_until(flipAt, B_SYSTEM_TIMEBASE);
 				// This first sleep also samples scheduler jitter. Keep the

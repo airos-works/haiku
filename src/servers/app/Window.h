@@ -308,6 +308,7 @@ public:
 									int32* _viewToken, bool isLatestMouseMoved,
 									bool isFake);
 
+			void				PendingMouseMove();
 			void				ModifiersChanged(int32 modifiers);
 
 			// some hooks to inform the client window

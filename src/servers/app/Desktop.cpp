@@ -111,6 +111,7 @@ static const bigtime_t kSheetClientPoll = 3000;
 
 
 static const int32 kRetryWindowBuffers = 'rWbf';
+static const int32 kMoveWindow = 'mvWn';
 
 
 //#define DEBUG_DESKTOP
@@ -3384,6 +3385,16 @@ void
 Desktop::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 {
 	switch (code) {
+		case kMoveWindow:
+		{
+			// the window under the mouse is due to follow it
+			AutoWriteLocker locker(fWindowLock);
+			fWindowMoveAt = 0;
+			if (fMouseEventWindow != NULL)
+				fMouseEventWindow->PendingMouseMove();
+			break;
+		}
+
 		case kRetryWindowBuffers:
 		{
 			AutoWriteLocker locker(fWindowLock);
@@ -4299,6 +4310,80 @@ Desktop::_DetermineScreenFor(BRect frame)
 
 	// TODO: choose the screen depending on where most of the area is
 	return fVirtualScreen.ScreenAt(0);
+}
+
+
+/*!	When a window that follows the mouse should do its next step, \a now or
+	later. One step for each frame of the display that shows it is all that
+	can be seen, and it should show where the mouse is as late as possible:
+	shortly before the flush takes its picture. Where that time is not known,
+	the steps are a frame apart.
+
+	\param moveDuration How long the last step took.
+	\param minInterval The least time between two steps.
+*/
+bigtime_t
+Desktop::NextWindowMoveTime(Window* window, bigtime_t now, bigtime_t lastMove,
+	bigtime_t moveDuration, bigtime_t minInterval)
+{
+	// The wake may come up to half the minimal delay early, and other threads
+	// want the lock, too.
+	const bigtime_t kSlack = DM_MINIMUM_DELAY;
+
+	bigtime_t flipAt = 0;
+	bigtime_t period = 0;
+	// The compositor draws its picture a while after the windows moved: the
+	// time of the flip does not tell when the step has to be made.
+	const bool known = HWInterface()->NextFlip(window->Frame(), now, flipAt,
+		period) && !fCompositor.IsSet();
+	if (period <= 0)
+		period = 13333;
+			// 75 Hz
+
+	// Overdue, as the last wake was late or had to wait for the lock? Then the
+	// step isn't put off once more for a better time: it could go on like that.
+	if (now - lastMove >= max_c(period * 3 / 2, minInterval))
+		return now;
+
+	bigtime_t due;
+	if (known) {
+		const bigtime_t lead = min_c(max_c(1500, moveDuration + 1000),
+			period / 2);
+		due = flipAt - lead;
+		// A step already made for this flip? The next one is for the next.
+		if (lastMove >= due - period / 2 && lastMove > flipAt - period)
+			due += period;
+		else if (due < now && flipAt - now < moveDuration
+			&& now - lastMove < period) {
+			// too late for this flip
+			due += period;
+		}
+		while (due < lastMove + minInterval - kSlack)
+			due += period;
+	} else
+		due = lastMove + max_c(period, minInterval);
+
+	return due <= now + kSlack / 2 ? now : due;
+}
+
+
+/*!	The window that follows the mouse gets a PendingMouseMove() at that time.
+	There is only one such window.
+*/
+void
+Desktop::ScheduleWindowMove(bigtime_t when)
+{
+	ASSERT_MULTI_WRITE_LOCKED(fWindowLock);
+
+	// There is one on its way already? (One that is long overdue is lost.)
+	if (fWindowMoveAt != 0 && fWindowMoveAt <= when
+		&& fWindowMoveAt > system_time() - 100000) {
+		return;
+	}
+
+	DelayedMessage move(kMoveWindow, when, true);
+	if (move.AddTarget(MessagePort()) && move.Flush() == B_OK)
+		fWindowMoveAt = when;
 }
 
 
