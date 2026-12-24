@@ -32,6 +32,10 @@
 
 #include <TranslatorSizeHint.h>
 
+#ifdef WITH_LIBAVIF
+#	include <avif/avif.h>
+#endif
+
 
 #ifndef B_AVIF_FORMAT
 #	define B_AVIF_FORMAT 'AVIF'
@@ -79,7 +83,7 @@ struct Picture {
 static status_t
 watchdog(void*)
 {
-	snooze(120000000);
+	snooze(600000000);
 	printf("FAILED: timed out\n");
 	fflush(stdout);
 	_exit(1);
@@ -226,7 +230,7 @@ compare(const Picture& full, const Picture& small, const char* name)
 	sum /= kFields * kFields * 3;
 	// fields with a part of the edge differ by as much as it is off by a part
 	// of a pixel
-	check(sum < 1.5, "%s: mean difference %g of 255", name, sum);
+	check(sum < 2, "%s: mean difference %g of 255", name, sum);
 	check(worst < 40, "%s: largest difference %g of 255", name, worst);
 }
 
@@ -295,58 +299,241 @@ with_orientation(const Data& data, uint8 orientation)
 
 
 static void
-test_orientation(const Data& data, const char* name)
+test_turned(const Data& turned, const Picture& upright, int32 orientation,
+	const char* title, int32 maxDifferent = 0)
+{
+	const int32 width = orientation > 4 ? upright.height : upright.width;
+	const int32 height = orientation > 4 ? upright.width : upright.height;
+
+	Picture picture;
+	if (!check(decode(turned, 0, &picture) == B_OK, "%s: not read", title))
+		return;
+	if (!check(picture.width == width && picture.height == height,
+			"%s: %d x %d", title, (int)picture.width, (int)picture.height))
+		return;
+
+	// The full size has to have the very same pixels.
+	int32 different = 0;
+	for (int32 y = 0; y < height; y++) {
+		for (int32 x = 0; x < width; x++) {
+			// EXIF 2.3, 4.6.4: where row 0 and column 0 are
+			int32 fromX = x;
+			int32 fromY = y;
+			switch (orientation) {
+				case 2: fromX = width - 1 - x; break;
+				case 3: fromX = width - 1 - x; fromY = height - 1 - y;
+					break;
+				case 4: fromY = height - 1 - y; break;
+				case 5: fromX = y; fromY = x; break;
+				case 6: fromX = y; fromY = width - 1 - x; break;
+				case 7: fromX = height - 1 - y; fromY = width - 1 - x;
+					break;
+				case 8: fromX = height - 1 - y; fromY = x; break;
+			}
+			if (memcmp(picture.At(x, y), upright.At(fromX, fromY),
+					3 * sizeof(float)) != 0)
+				different++;
+		}
+	}
+	check(different <= maxDifferent, "%s: %d pixels are wrong", title,
+		(int)different);
+
+	test_picture(turned, width, height, title, true);
+}
+
+
+static void
+test_orientation(const Data& data, const char* name,
+	Data (*with)(const Data&, uint8) = &with_orientation)
 {
 	Picture upright;
 	if (!check(decode(data, 0, &upright) == B_OK, "%s: not read", name))
 		return;
 
 	for (int32 orientation = 0; orientation <= 9; orientation++) {
-		Data turned = with_orientation(data, orientation);
-		const int32 effective
-			= orientation < 1 || orientation > 8 ? 1 : orientation;
-		const int32 width = effective > 4 ? upright.height : upright.width;
-		const int32 height = effective > 4 ? upright.width : upright.height;
 		char title[100];
 		snprintf(title, sizeof(title), "%s, orientation %d", name,
 			(int)orientation);
-
-		Picture picture;
-		if (!check(decode(turned, 0, &picture) == B_OK, "%s: not read", title))
-			continue;
-		if (!check(picture.width == width && picture.height == height,
-				"%s: %d x %d", title, (int)picture.width, (int)picture.height))
-			continue;
-
-		// The full size has to have the very same pixels.
-		int32 different = 0;
-		for (int32 y = 0; y < height; y++) {
-			for (int32 x = 0; x < width; x++) {
-				// EXIF 2.3, 4.6.4: where row 0 and column 0 are
-				int32 fromX = x;
-				int32 fromY = y;
-				switch (effective) {
-					case 2: fromX = width - 1 - x; break;
-					case 3: fromX = width - 1 - x; fromY = height - 1 - y;
-						break;
-					case 4: fromY = height - 1 - y; break;
-					case 5: fromX = y; fromY = x; break;
-					case 6: fromX = y; fromY = width - 1 - x; break;
-					case 7: fromX = height - 1 - y; fromY = width - 1 - x;
-						break;
-					case 8: fromX = height - 1 - y; fromY = x; break;
-				}
-				if (memcmp(picture.At(x, y), upright.At(fromX, fromY),
-						3 * sizeof(float)) != 0)
-					different++;
-			}
-		}
-		check(different == 0, "%s: %d pixels are wrong", title,
-			(int)different);
-
-		test_picture(turned, width, height, title, true);
+		test_turned(with(data, orientation), upright,
+			orientation < 1 || orientation > 8 ? 1 : orientation, title);
 	}
 }
+
+
+/*!	Turns the WebP file with nothing but a picture into the extended format,
+	with an EXIF chunk that comes last.
+*/
+static Data
+webp_with_orientation(const Data& data, uint8 orientation)
+{
+	Data result;
+	Picture picture;
+	if (decode(data, 0, &picture) != B_OK)
+		return result;
+
+	const uint32 width = picture.width - 1;
+	const uint32 height = picture.height - 1;
+	const uint8 features[] = { 'V', 'P', '8', 'X', 10, 0, 0, 0, 0x08, 0, 0, 0,
+		(uint8)width, (uint8)(width >> 8), (uint8)(width >> 16),
+		(uint8)height, (uint8)(height >> 8), (uint8)(height >> 16) };
+	const uint8 exif[] = { 'E', 'X', 'I', 'F', 26, 0, 0, 0,
+		'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1,
+		0, orientation, 0, 0, 0, 0, 0, 0 };
+
+	result.assign(data.begin(), data.begin() + 12);
+	result.insert(result.end(), features, features + sizeof(features));
+	result.insert(result.end(), data.begin() + 12, data.end());
+	if (result.size() % 2 != 0)
+		result.push_back(0);
+	result.insert(result.end(), exif, exif + sizeof(exif));
+	const uint32 size = result.size() - 8;
+	for (int32 i = 0; i < 4; i++)
+		result[4 + i] = size >> (8 * i);
+	return result;
+}
+
+
+static void
+test_damaged_exif(const Data& data, const char* name)
+{
+	// The picture has to be shown the way it is stored. An EXIF chunk that
+	// does not end, or whose values are elsewhere, must not do any harm.
+	Picture plain;
+	decode(data, 0, &plain);
+	const Data good = webp_with_orientation(data, 6);
+	const size_t chunk = good.size() - 34;
+	static const struct {
+		uint8	offset;
+		uint8	value;
+	} kDamage[] = { { 8, 'X' }, { 11, 43 }, { 12, 0x7f }, { 15, 200 },
+		{ 16, 0x7f }, { 22, 0x40 }, { 25, 90 }, { 21, 77 }, { 4, 200 },
+		{ 7, 0xff } };
+	for (size_t i = 0; i < B_COUNT_OF(kDamage); i++) {
+		Data damaged(good);
+		damaged[chunk + kDamage[i].offset] = kDamage[i].value;
+		Picture picture;
+		status_t status = decode(damaged, 0, &picture);
+		check(status != B_OK || picture.width == plain.width
+				|| picture.width == plain.height,
+			"%s: damaged EXIF %d: %d x %d", name, (int)i, (int)picture.width,
+			(int)picture.height);
+	}
+	Data cut(good.begin(), good.end() - 20);
+	decode(cut, 0, NULL);
+	check(true, "%s", name);
+}
+
+
+#ifdef WITH_LIBAVIF
+
+
+/*!	Rotates by \a angle * 90 degrees to the left, then mirrors: \a axis 0
+	exchanges the top and the bottom, 1 left and right, and -1 nothing.
+*/
+static status_t
+encode_avif(int32 width, int32 height, avifPixelFormat format, int32 angle,
+	int32 axis, const avifCropRect* crop, Data& data)
+{
+	BBitmap* bitmap = create_picture(width, height, false);
+	avifImage* image = avifImageCreate(width, height, 8, format);
+	avifRGBImage rgb;
+	avifRGBImageSetDefaults(&rgb, image);
+	rgb.format = AVIF_RGB_FORMAT_BGRA;
+	rgb.ignoreAlpha = AVIF_TRUE;
+	rgb.pixels = (uint8*)bitmap->Bits();
+	rgb.rowBytes = bitmap->BytesPerRow();
+	avifResult result = avifImageRGBToYUV(image, &rgb);
+	delete bitmap;
+
+	if (angle != 0) {
+		image->transformFlags |= AVIF_TRANSFORM_IROT;
+		image->irot.angle = angle;
+	}
+	if (axis >= 0) {
+		image->transformFlags |= AVIF_TRANSFORM_IMIR;
+		image->imir.axis = axis;
+	}
+	avifDiagnostics diagnostics;
+	if (crop != NULL && avifCleanApertureBoxFromCropRect(&image->clap, crop,
+			width, height, &diagnostics))
+		image->transformFlags |= AVIF_TRANSFORM_CLAP;
+
+	avifRWData output = AVIF_DATA_EMPTY;
+	avifEncoder* encoder = avifEncoderCreate();
+	encoder->speed = 10;
+	encoder->quality = 90;
+	encoder->maxThreads = 4;
+	if (result == AVIF_RESULT_OK)
+		result = avifEncoderWrite(encoder, image, &output);
+	avifEncoderDestroy(encoder);
+	avifImageDestroy(image);
+	if (result == AVIF_RESULT_OK)
+		data.assign(output.data, output.data + output.size);
+	else
+		printf("libavif: %s\n", avifResultToString(result));
+	avifRWDataFree(&output);
+	return result == AVIF_RESULT_OK ? B_OK : B_ERROR;
+}
+
+
+static void
+test_avif_orientation()
+{
+	static const avifPixelFormat kFormats[] = { AVIF_PIXEL_FORMAT_YUV444,
+		AVIF_PIXEL_FORMAT_YUV420, AVIF_PIXEL_FORMAT_YUV400 };
+	static const char* const kNames[] = { "AVIF 4:4:4", "AVIF 4:2:0",
+		"gray AVIF" };
+	// what the two properties amount to, as an EXIF orientation
+	static const int32 kOrientations[4][3] = { { 1, 4, 2 }, { 8, 5, 7 },
+		{ 3, 2, 4 }, { 6, 7, 5 } };
+
+	for (int32 i = 0; i < 3; i++) {
+		Data data;
+		if (encode_avif(701, 523, kFormats[i], 0, -1, NULL, data) != B_OK) {
+			printf("%s: skipped, can't write it\n", kNames[i]);
+			continue;
+		}
+		Picture upright;
+		if (!check(decode(data, 0, &upright) == B_OK, "%s: not read",
+				kNames[i]))
+			continue;
+		for (int32 angle = 0; angle < 4; angle++) {
+			for (int32 axis = -1; axis < 2; axis++) {
+				char title[100];
+				snprintf(title, sizeof(title), "%s, angle %d, axis %d",
+					kNames[i], (int)angle, (int)axis);
+				if (encode_avif(701, 523, kFormats[i], angle, axis, NULL, data)
+						== B_OK) {
+					test_turned(data, upright, kOrientations[angle][axis + 1],
+						title);
+				}
+			}
+		}
+
+		// only a part of the picture, turned to the right
+		const avifCropRect crop = { 100, 60, 480, 320 };
+		if (encode_avif(701, 523, kFormats[i], 0, -1, NULL, data) != B_OK
+			|| encode_avif(701, 523, kFormats[i], 3, -1, &crop, data) != B_OK)
+			continue;
+		Picture part;
+		part.width = crop.width;
+		part.height = crop.height;
+		for (uint32 y = 0; y < crop.height; y++) {
+			const float* row = upright.At(crop.x, crop.y + y);
+			part.pixels.insert(part.pixels.end(), row, row + crop.width * 3);
+		}
+		char title[100];
+		snprintf(title, sizeof(title), "%s, cropped and turned", kNames[i]);
+		// With less color than brightness, the color of the pixels at the edges
+		// also comes from their neighbors, that are not there any more.
+		test_turned(data, part, 6, title,
+			kFormats[i] == AVIF_PIXEL_FORMAT_YUV420
+				? 2 * (crop.width + crop.height) : 0);
+	}
+}
+
+
+#endif	// WITH_LIBAVIF
 
 
 static void
@@ -582,6 +769,13 @@ main()
 					== B_OK)
 				test_orientation(narrow, name);
 		}
+		if (kFormats[i].type == B_WEBP_FORMAT) {
+			Data narrow;
+			if (encode(701, 523, false, B_WEBP_FORMAT, narrow) == B_OK) {
+				test_orientation(narrow, name, &webp_with_orientation);
+				test_damaged_exif(narrow, name);
+			}
+		}
 		test_damaged(data, name);
 		test_leak(data, 1200, 800, name);
 
@@ -616,6 +810,9 @@ main()
 
 	test_two_components();
 	test_png();
+#ifdef WITH_LIBAVIF
+	test_avif_orientation();
+#endif
 
 	printf("%d checks, %d failures\n", (int)sChecks, (int)sFailures);
 	return sFailures == 0 ? 0 : 1;

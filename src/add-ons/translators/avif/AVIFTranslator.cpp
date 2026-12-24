@@ -25,6 +25,7 @@
 #include "avif/avif.h"
 
 #include "ConfigView.h"
+#include "ImageOrientation.h"
 #include "TranslatorSettings.h"
 
 
@@ -386,6 +387,46 @@ AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 }
 
 
+/*!	How the file wants its picture to be turned, as an EXIF orientation. (The
+	EXIF data of an AVIF file, if there is any, is not to be used for that.)
+*/
+static int32
+avif_orientation(const avifImage* image)
+{
+	// first it is rotated to the left, then mirrored
+	static const int32 kOrientations[4][3] = {
+		// not mirrored, top and bottom exchanged, left and right exchanged
+		{ 1, 4, 2 },
+		{ 8, 5, 7 },
+		{ 3, 2, 4 },
+		{ 6, 7, 5 }
+	};
+
+	int32 angle = 0;
+	if ((image->transformFlags & AVIF_TRANSFORM_IROT) != 0)
+		angle = image->irot.angle & 3;
+	int32 mirror = 0;
+	if ((image->transformFlags & AVIF_TRANSFORM_IMIR) != 0)
+		mirror = image->imir.axis == 0 ? 1 : 2;
+	return kOrientations[angle][mirror];
+}
+
+
+/*!	Lets \a view be the part of the \a image that is to be shown, if that is
+	not all of it.
+*/
+static bool
+crop_image(const avifImage* image, avifImage* view)
+{
+	avifCropRect rect;
+	avifDiagnostics diagnostics;
+	return (image->transformFlags & AVIF_TRANSFORM_CLAP) != 0
+		&& avifCropRectConvertCleanApertureBox(&rect, &image->clap,
+			image->width, image->height, image->yuvFormat, &diagnostics)
+		&& avifImageSetViewRect(view, image, &rect) == AVIF_RESULT_OK;
+}
+
+
 status_t
 AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	uint32 outType, BPositionIO* target)
@@ -438,6 +479,18 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 		return B_ILLEGAL_DATA;
 
 	avifImage* image = decoder->image;
+	const int32 orientation = avif_orientation(image);
+
+	CObjectDeleter<avifImage, void, avifImageDestroy> viewDeleter;
+	if ((image->transformFlags & AVIF_TRANSFORM_CLAP) != 0) {
+		avifImage* view = avifImageCreateEmpty();
+		if (view == NULL)
+			return B_NO_MEMORY;
+		viewDeleter.SetTo(view);
+		if (crop_image(image, view))
+			image = view;
+	}
+
 	const uint32 longerSide = max_c(image->width, image->height);
 	if (sizeHint > 0 && longerSide > (uint32)sizeHint) {
 		// Less to convert, and less memory. If the library was built without
@@ -450,8 +503,9 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 			max_c(1, (uint64)fullHeight * sizeHint / longerSide),
 			&diagnostics);
 		if (scaleResult == AVIF_RESULT_OK) {
-			BPrivate::set_translator_full_size(ioExtension, fullWidth,
-				fullHeight);
+			BPrivate::set_translator_full_size(ioExtension,
+				orientation > 4 ? fullHeight : fullWidth,
+				orientation > 4 ? fullWidth : fullHeight);
 		} else if (scaleResult != AVIF_RESULT_NOT_IMPLEMENTED)
 			return B_ILLEGAL_DATA;
 	}
@@ -501,6 +555,32 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 		// TODO: Add support for more than just the luma plane.
 		pixels = image->yuvPlanes[0];
 		rowBytes = image->yuvRowBytes[0];
+	}
+
+	MemoryDeleter turnedDeleter;
+	if (orientation != 1) {
+		const int32 bytesPerPixel = convertToRGB ? 4 : 1;
+		const uint32 turnedRowBytes
+			= ((orientation > 4 ? height : width) * bytesPerPixel + 3) & ~3;
+		const OrientedLayout layout(width, height, orientation, bytesPerPixel,
+			turnedRowBytes);
+
+		uint8_t* turned = (uint8_t*)calloc(layout.height, turnedRowBytes);
+		if (turned == NULL)
+			return B_NO_MEMORY;
+		turnedDeleter.SetTo(turned);
+
+		if (convertToRGB) {
+			place_rows<uint32>(pixels, rowBytes, width, height,
+				turned + layout.offset, layout.xStep, layout.yStep);
+		} else {
+			place_rows<uint8>(pixels, rowBytes, width, height,
+				turned + layout.offset, layout.xStep, layout.yStep);
+		}
+		pixels = turned;
+		rowBytes = turnedRowBytes;
+		width = layout.width;
+		height = layout.height;
 	}
 
 	// The rows of a gray image that was scaled may not be padded either.

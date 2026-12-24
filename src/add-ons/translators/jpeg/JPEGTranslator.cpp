@@ -43,6 +43,7 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "be_jerror.h"
 #include "exif_parser.h"
+#include "ImageOrientation.h"
 #include "TranslatorWindow.h"
 
 
@@ -112,39 +113,6 @@ const uint32 kNumDefaultSettings = sizeof(sDefaultSettings) / sizeof(TranSetting
 
 
 namespace conversion {
-
-
-static bool
-x_flipped(int32 orientation)
-{
-	return orientation == 2 || orientation == 3
-		|| orientation == 6 || orientation == 7;
-}
-
-
-static bool
-y_flipped(int32 orientation)
-{
-	return orientation == 3 || orientation == 4
-		|| orientation == 7 || orientation == 8;
-}
-
-
-static int32
-dest_index(uint32 width, uint32 height, uint32 x, uint32 y, int32 orientation)
-{
-	if (orientation > 4) {
-		uint32 temp = x;
-		x = y;
-		y = temp;
-	}
-	if (y_flipped(orientation))
-		y = height - 1 - y;
-	if (x_flipped(orientation))
-		x = width - 1 - x;
-
-	return y * width + x;
-}
 
 
 //	#pragma mark - conversion for compression
@@ -368,29 +336,6 @@ convert_from_24_to_32(uint8* in, uint8* out, int32 inRowBytes, int32 xStep)
 
 		in += 3;
 		out += xStep;
-	}
-}
-
-
-/*!	Copies rows of finished pixels to their places in a rotated or mirrored
-	image. A row may become a column there: small blocks at a time keep the
-	number of cache lines in use low.
-*/
-template<typename Pixel> static void
-place_rows(const uint8* in, int32 inRowBytes, int32 width, int32 rowCount,
-	uint8* out, int32 xStep, int32 yStep)
-{
-	const int32 kBlockSize = 16;
-	for (int32 blockX = 0; blockX < width; blockX += kBlockSize) {
-		const int32 endX = min_c(blockX + kBlockSize, width);
-		for (int32 y = 0; y < rowCount; y++) {
-			const Pixel* from = (const Pixel*)(in + y * inRowBytes);
-			uint8* to = out + (ssize_t)y * yStep + (ssize_t)blockX * xStep;
-			for (int32 x = blockX; x < endX; x++) {
-				*(Pixel*)to = from[x];
-				to += xStep;
-			}
-		}
 	}
 }
 
@@ -1194,15 +1139,13 @@ JPEGTranslator::Decompress(BPositionIO* in, BPositionIO* out,
 		return Error((j_common_ptr)&cinfo, B_NO_MEMORY);
 	}
 
-	int32 outputWidth = orientation > 4 ? cinfo.output_height : cinfo.output_width;
-	int32 outputHeight = orientation > 4 ? cinfo.output_width : cinfo.output_height;
-
-	int32 destOffset = dest_index(outputWidth, outputHeight,
-		0, 0, orientation) * outColorComponents;
-	int32 xStep = dest_index(outputWidth, outputHeight,
-		1, 0, orientation) * outColorComponents - destOffset;
-	int32 yStep = dest_index(outputWidth, outputHeight,
-		0, 1, orientation) * outColorComponents - destOffset;
+	const OrientedLayout layout(cinfo.output_width, cinfo.output_height,
+		orientation, outColorComponents);
+	const int32 outputWidth = layout.width;
+	const int32 outputHeight = layout.height;
+	const ssize_t destOffset = layout.offset;
+	const ssize_t xStep = layout.xStep;
+	const ssize_t yStep = layout.yStep;
 	bool needAll = orientation != 1;
 	const int32 rowsAtOnce = needAll && converter == NULL ? 16 : 1;
 
