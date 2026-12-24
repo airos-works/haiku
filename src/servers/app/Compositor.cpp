@@ -38,6 +38,7 @@
 // 60 Hz, for screens where the driver can't tell
 static const bigtime_t kFrameInterval = 16667;
 static const bigtime_t kActivePollDuration = 250000;
+static const bigtime_t kIdlePollInterval = 50000;
 static const bigtime_t kIdleTrimDelay = 5000000;
 
 // Drawing is shared out between at most this many threads, in about twice as
@@ -261,6 +262,7 @@ Compositor::DisplaysChanged()
 	fPendingPresent.MakeEmpty();
 	fPendingRetrace = -1;
 	fCheckDirect = fLastDirect = false;
+	fNextBufferedPoll = 0;
 	if (fGPU)
 		fGPU->DiscardScanout();
 
@@ -545,50 +547,57 @@ Compositor::_WaitForFrame(sem_id retrace)
 // unobstructed, opaque pixels. No snapshot or GPU upload is needed.
 // Leave shadows, overlapping layers and transformed pixels to the normal
 // damage path. Never consume damage explicitly queued by a client.
-static void
-trim_direct_damage(HWInterface* interface, Window* window, int32 workspace,
-	BRegion& pixels)
+// Return true when a change was observed or we have no usable baseline.
+bool
+Compositor::_TrimDirectDamage(Window* window, int32 workspace, BRegion& pixels)
 {
+	HWInterface* interface = fDesktop->HWInterface();
 	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
 	if (!buffer.HasScreenLayout() || !interface->LockParallelAccess())
-		return;
+		return true;
 	RenderingBuffer* target = interface->IsDoubleBuffered() ? interface->BackBuffer() : NULL;
 	if (!target || !target->Bits()
 		|| (target->ColorSpace() != B_RGB32 && target->ColorSpace() != B_RGBA32)) {
 		interface->UnlockParallelAccess();
-		return;
+		return true;
 	}
 
 	BRegion visible(pixels);
 	visible.IntersectWith(&window->Shape().OpaqueRegion());
 	BRegion bounds(buffer.Frame() & (BRect)target->Bounds());
 	visible.IntersectWith(&bounds);
+	bool changed = false;
 	for (Window* above = window->NextWindow(workspace); above && visible.CountRects();
 			above = above->NextWindow(workspace)) {
-		if (!above->IsHidden())
-			visible.Exclude(above->Shape().Bounds());
+		if (above->IsHidden())
+			continue;
+		// The mirror cannot identify writes through a translucent layer.
+		// Keep checking those clients at the active rate.
+		if ((above->CompositeAlpha() != 255 || above->IsTransparent())
+			&& visible.Intersects(above->CompositeRegion().Frame()))
+			changed = true;
+		visible.Exclude(above->Shape().Bounds());
 	}
 	// A previously covered window may have been presented directly.
 	// Compare against those pixels only after refreshing the CPU mirror.
 	interface->RefreshStale(visible);
+	// On the Pi 4 a single reader already saturates the memory
+	// bandwidth available to the mirror scan (see --mirror-bench).
 	for (int32 i = 0; i < visible.CountRects(); i++) {
 		clipping_rect r = visible.RectAtInt(i);
-		size_t bytes = (r.right - r.left + 1) * 4;
-		auto matches = [&](int32 y) {
-			const uint8* row = (const uint8*)target->Bits() + y * target->BytesPerRow();
-			return memcmp(row + r.left * 4, buffer.PixelAt(r.left, y), bytes) == 0;
-		};
-		int32 top = r.top, bottom = r.bottom;
-		while (top <= bottom && matches(top))
-			top++;
-		while (bottom > top && matches(bottom))
-			bottom--;
-		if (top > r.top)
-			pixels.Exclude(BRect(r.left, r.top, r.right, top - 1));
-		if (bottom < r.bottom)
-			pixels.Exclude(BRect(r.left, bottom + 1, r.right, r.bottom));
+		DirectScan::Rect clip = {uint32(r.left), uint32(r.top),
+			uint32(r.right - r.left + 1), uint32(r.bottom - r.top + 1)};
+		DirectScan::Rect dirty = VulkanCompositor::CompareRows(target->Bits(),
+			target->BytesPerRow(), buffer.Bits(), buffer.BytesPerRow(), clip);
+		pixels.Exclude(visible.RectAt(i));
+		if (dirty.width) {
+			pixels.Include(BRect(dirty.x, dirty.y, dirty.x + dirty.width - 1,
+				dirty.y + dirty.height - 1));
+			changed = true;
+		}
 	}
 	interface->UnlockParallelAccess();
+	return changed;
 }
 
 
@@ -632,6 +641,12 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 	BRegion covered;
 	bool skippedDirect = false;
 	bool polling = false;
+	bool changed = false;
+	// A quiet direct client has its own deadline. Give a queued update
+	// priority for at most one extra refresh, even if more updates arrive.
+	// Synchronous captures always check for unannounced writes.
+	bool defer = buffered && simple && pollInterval && fNextBufferedPoll != 0
+		&& system_time() < fNextBufferedPoll + (damage.CountRects() ? kFrameInterval : 0);
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
 	for (Window* window = windows.LastWindow(); window != NULL;
@@ -672,10 +687,18 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 		if (buffered && simple && !fSnapPreview.IsValid() && !fDesktopShown
 			&& window->CompositeAlpha() == 255 && !window->IsTransparent()
 			&& window->Feel() != kMenuWindowFeel) {
-			trim_direct_damage(fDesktop->HWInterface(), window, workspace, pixels);
+			if (defer)
+				continue;
+			// A move exposes stale pixels in the mirror. They will be
+			// repainted anyway and do not imply the client is active.
+			pixels.Exclude(&damage);
 			if (!pixels.CountRects())
 				continue;
-		}
+			changed |= _TrimDirectDamage(window, workspace, pixels);
+			if (!pixels.CountRects())
+				continue;
+		} else if (buffered)
+			changed = true;
 		direct.Include(&pixels);
 		if (!check)
 			continue;
@@ -729,15 +752,27 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 	}
 	if (edits.CountRects()) {
 		damage.Include(&edits);
-		fLastDirectChange = system_time();
+		// Shadows and rounded edges still need repainting on a poll,
+		// but are not themselves evidence of a new direct write.
+		if (!buffered || changed)
+			fLastDirectChange = system_time();
 	}
 	if (pollInterval != NULL) {
 		// Active clients run at retrace. After a quiet quarter second,
 		// sample less often. Real damage always wakes the semaphore.
-		if (polling)
-			*pollInterval = system_time() - fLastDirectChange > kActivePollDuration ? 50000 : 0;
-		else
-			*pollInterval = skippedDirect ? 50000 : B_INFINITE_TIMEOUT;
+		bigtime_t now = system_time();
+		if (!polling) {
+			fNextBufferedPoll = 0;
+			*pollInterval = skippedDirect ? kIdlePollInterval : B_INFINITE_TIMEOUT;
+		} else if (now - fLastDirectChange <= kActivePollDuration) {
+			fNextBufferedPoll = 0;
+			*pollInterval = 0;
+		} else if (buffered) {
+			if (!defer)
+				fNextBufferedPoll = now + kIdlePollInterval;
+			*pollInterval = std::max<bigtime_t>(0, fNextBufferedPoll - now);
+		} else
+			*pollInterval = kIdlePollInterval;
 	}
 	if (damage.CountRects()) {
 		if (drew)

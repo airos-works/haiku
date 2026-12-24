@@ -145,6 +145,8 @@ private:
 			void				_Composite(const BRegion& damage, bool useGPU = true);
 
 
+			bool				_TrimDirectDamage(Window* window, int32 workspace,
+									BRegion& pixels);
 			void				_RunDirectScan(DirectScan& scan);
 	static	status_t			_HelperEntry(void* data);
 			void				_Help();
@@ -228,6 +230,7 @@ private:
 			bool				fLastDirect = false;
 			bool				fCheckDirect = false;
 			bigtime_t			fLastDirectChange = 0;
+			bigtime_t			fNextBufferedPoll = 0;
 			uint32				fDirectFrames = 0;
 			BRegion				fPendingPresent;
 			sem_id				fPendingRetrace = -1;

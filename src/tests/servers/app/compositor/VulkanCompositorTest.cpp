@@ -870,6 +870,10 @@ check_scan(GPU& gpu)
 	CHECK(gpu.Surface(42, 0, src.data(), w, h, pitch * 4, offset));
 	CHECK(gpu.Finish());
 	ScanWorkers pool;
+	// The buffered display compares two screen layouts. Neither stride
+	// needs to match the clip or the packed Vulkan source.
+	const uint32_t mirrorPitch = w + 9;
+	std::vector<uint32_t> mirror(mirrorPitch * h, 0xff223344);
 	auto compare = [&](bool changed) {
 		DirectScan scan(gpu, 42, src.data(), w, h, pitch * 4, clip, 7);
 		pool.Run(scan);
@@ -879,9 +883,17 @@ check_scan(GPU& gpu)
 		CHECK(r.width == serial.width && r.height == serial.height
 			&& r.x == serial.x && r.y == serial.y);
 		CHECK((r.width != 0) == changed);
+		DirectScan buffered(mirror.data(), mirrorPitch * 4, src.data(), pitch * 4,
+			clip, 3);
+		pool.Run(buffered);
+		GPU::PresentRect match;
+		CHECK(buffered.Result(match));
+		CHECK(r.width == match.width && r.height == match.height
+			&& r.x == match.x && r.y == match.y);
 		return r;
 	};
 
+	mirror[clip.y * mirrorPitch + w]++; // Padding in the mirror.
 	src[5 * pitch + 2]++;
 	src[5 * pitch + w - 4]++;
 	src[100 * pitch + w]++;
@@ -904,7 +916,8 @@ check_scan(GPU& gpu)
 	CHECK(!small.Helpers());
 	small.Run();
 	CHECK(small.Result(dirty) && dirty.x == 3 && dirty.y == 5 && dirty.height == 1);
-	printf("PASS: parallel direct scans, unaligned clips, band boundaries and cache miss\n");
+	printf("PASS: parallel direct scans, padded mirror, unaligned clips, "
+		"band boundaries and cache miss\n");
 }
 
 
@@ -917,20 +930,25 @@ cpu_milliseconds()
 }
 
 
-// Two quiet direct windows with a three-panel row stride. Alternate the
-// order to spread clock changes over both cases. No drawing or retrace.
+// Two quiet Vulkan windows on a display wall or one against the drawing
+// buffer on a single 4K display. Alternate order to spread clock changes
+// over both cases. No drawing or retrace.
 static void
-measure_scan(GPU& gpu)
+measure_scan(GPU* gpu)
 {
-	const uint32_t w = 3600, h = 2000, pitch = 11520;
+	const uint32_t w = 3600, h = 2000, pitch = gpu ? 11520 : 3840;
 	std::vector<uint32_t> src(pitch * h, 0xff223344);
+	std::vector<uint32_t> mirror;
 	GPU::PresentRect full = {0, 0, w, h};
-	CHECK(gpu.Begin(16, 16, 2 * w * h));
-	for (int j = 0; j < 2; j++) {
-		uint32_t offset;
-		CHECK(gpu.Surface(42 + j, 0, src.data() + j * 3840, w, h, pitch * 4, offset));
-	}
-	CHECK(gpu.Finish());
+	if (gpu) {
+		CHECK(gpu->Begin(16, 16, 2 * w * h));
+		for (int j = 0; j < 2; j++) {
+			uint32_t offset;
+			CHECK(gpu->Surface(42 + j, 0, src.data() + j * 3840, w, h, pitch * 4, offset));
+		}
+		CHECK(gpu->Finish());
+	} else
+		mirror = src;
 	ScanWorkers pool;
 	std::vector<double> elapsed[2], cpu[2];
 	for (int i = 0; i < 44; i++) {
@@ -938,15 +956,24 @@ measure_scan(GPU& gpu)
 			int parallel = (i + pass) % 2;
 			double startCPU = cpu_milliseconds();
 			auto start = Clock::now();
-			for (int j = 0; j < 2; j++) {
-				DirectScan scan(gpu, 42 + j, src.data() + j * 3840, w, h, pitch * 4,
-					full, parallel ? 3 : 0);
+			auto run = [&](DirectScan& scan) {
 				if (parallel)
 					pool.Run(scan);
 				else
 					scan.Run();
 				GPU::PresentRect result;
 				CHECK(scan.Result(result) && !result.width);
+			};
+			if (gpu) {
+				for (int j = 0; j < 2; j++) {
+					DirectScan scan(*gpu, 42 + j, src.data() + j * 3840, w, h, pitch * 4,
+						full, parallel ? 3 : 0);
+					run(scan);
+				}
+			} else {
+				DirectScan scan(mirror.data(), pitch * 4, src.data(), pitch * 4,
+					full, parallel ? 3 : 0);
+				run(scan);
 			}
 			double ms = milliseconds(start);
 			double work = cpu_milliseconds() - startCPU;
@@ -959,8 +986,8 @@ measure_scan(GPU& gpu)
 	for (int i = 0; i < 2; i++) {
 		std::sort(elapsed[i].begin(), elapsed[i].end());
 		std::sort(cpu[i].begin(), cpu[i].end());
-		printf("threads %d, 2 x 3600x2000, 40 scans: median %.3f ms, p95 %.3f ms, "
-			"median process CPU %.3f ms\n", i ? 4 : 1,
+		printf("threads %d, %d x 3600x2000, 40 scans: median %.3f ms, p95 %.3f ms, "
+			"median process CPU %.3f ms\n", i ? 4 : 1, gpu ? 2 : 1,
 			(elapsed[i][19] + elapsed[i][20]) / 2, elapsed[i][37],
 			(cpu[i][19] + cpu[i][20]) / 2);
 	}
@@ -1408,6 +1435,10 @@ int
 main(int argc, char** argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
+	if (argc == 2 && strcmp(argv[1], "--mirror-bench") == 0) {
+		measure_scan(NULL);
+		return 0;
+	}
 	GPU gpu;
 	if (!gpu.Init(argc == 2 && strcmp(argv[1], "--software") == 0)) {
 		fprintf(stderr, "No eligible Vulkan device\n");
@@ -1428,7 +1459,7 @@ main(int argc, char** argv)
 	}
 #endif
 	if (argc == 2 && strcmp(argv[1], "--scan-bench") == 0) {
-		measure_scan(gpu);
+		measure_scan(&gpu);
 		return 0;
 	}
 	if (argc == 2 && strcmp(argv[1], "--direct-bench") == 0) {

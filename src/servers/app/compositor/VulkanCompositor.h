@@ -49,6 +49,8 @@ public:
 	void TrimIdle(bool keepDirect);
 	bool Begin(uint32_t width, uint32_t height, uint64_t sourcePixels,
 		bool reserveBlur = false);
+	static PresentRect CompareRows(const void* previous, uint32_t oldPitch,
+		const void* pixels, uint32_t bytesPerRow, PresentRect clip);
 	bool DirectChanges(uint64_t key, const void* pixels, uint32_t width,
 		uint32_t height, uint32_t bytesPerRow, PresentRect clip, PresentRect& changed) const;
 	bool Surface(uint64_t key, uint64_t revision, const void* pixels,

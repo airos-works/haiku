@@ -579,41 +579,52 @@ VulkanCompositor::DirectChanges(uint64_t key, const void* pixels, uint32_t width
 			|| entry.revision != 0)
 			continue;
 		const uint32_t* previous = fSource.data + entry.offset;
-		uint32_t left = clip.x + clip.width, top = clip.y + clip.height;
-		uint32_t right = 0, bottom = 0;
-		for (uint32_t y = clip.y; y < clip.y + clip.height; y++) {
-			const uint8_t* row = (const uint8_t*)pixels + size_t(y) * bytesPerRow;
-			const uint32_t* old = previous + y * width;
-			if (equal_row(old + clip.x, row + clip.x * 4, clip.width * 4))
-				continue;
-			uint32_t start = clip.x, end = clip.x + clip.width;
-			// Stop trimming as soon as we reach the bounds of earlier
-			// rows. Dense animation needs no per-pixel search.
-			while (start < left && end - start > 16
-				&& !memcmp(old + start, row + start * 4, 64))
-				start += 16;
-			while (end > right && end - start > 16) {
-				uint32_t block = start + ((end - start - 1) & ~15u);
-				if (memcmp(old + block, row + block * 4, (end - block) * 4))
-					break;
-				end = block;
-			}
-			left = std::min(left, start);
-			right = std::max(right, end);
-			top = std::min(top, y);
-			bottom = y + 1;
-			if (left == clip.x && right == clip.x + clip.width
-				&& bottom - top >= 128) {
-				// A large moving image is cheaper to upload once.
-				bottom = clip.y + clip.height;
-				break;
-			}
-		}
-		if (bottom)
-			changed = {left, top, right - left, bottom - top};
+		changed = CompareRows(previous, width * 4, pixels, bytesPerRow, clip);
 		return true;
 	}
 	return false;
+}
+
+
+// The caller clips to both surfaces first. A desktop mirror can have a
+// different stride from the live window, unlike the packed upload cache.
+VulkanCompositor::PresentRect
+VulkanCompositor::CompareRows(const void* previous, uint32_t oldPitch,
+	const void* pixels, uint32_t bytesPerRow, PresentRect clip)
+{
+	uint32_t left = clip.x + clip.width, top = clip.y + clip.height;
+	uint32_t right = 0, bottom = 0;
+	for (uint32_t y = clip.y; y < clip.y + clip.height; y++) {
+		const uint8_t* row = (const uint8_t*)pixels + size_t(y) * bytesPerRow;
+		const uint8_t* old = (const uint8_t*)previous + size_t(y) * oldPitch;
+		if (equal_row(old + clip.x * 4, row + clip.x * 4, clip.width * 4))
+			continue;
+		uint32_t start = clip.x, end = clip.x + clip.width;
+		// Stop trimming as soon as we reach the bounds of earlier
+		// rows. Dense animation needs no per-pixel search.
+		while (start < left && end - start > 16
+			&& !memcmp(old + start * 4, row + start * 4, 64))
+			start += 16;
+		while (end > right && end - start > 16) {
+			uint32_t block = start + ((end - start - 1) & ~15u);
+			if (memcmp(old + block * 4, row + block * 4, (end - block) * 4))
+				break;
+			end = block;
+		}
+		left = std::min(left, start);
+		right = std::max(right, end);
+		top = std::min(top, y);
+		bottom = y + 1;
+		if (left == clip.x && right == clip.x + clip.width
+			&& bottom - top >= 128) {
+			// A large moving image is cheaper to upload once.
+			bottom = clip.y + clip.height;
+			break;
+		}
+	}
+	if (!bottom)
+		return {};
+	return {left, top, right - left, bottom - top};
 }
 
 
