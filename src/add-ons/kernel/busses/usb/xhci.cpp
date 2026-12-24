@@ -467,6 +467,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fSuppressedTransferErrors(0),
 		fLastTransferErrorCode(COMP_INVALID)
 {
+	memset(fDevices, 0, sizeof(fDevices));
 	memset(fPortChange, 0, sizeof(fPortChange));
 	memset(fPortWakeArmed, 0, sizeof(fPortWakeArmed));
 	B_INITIALIZE_SPINLOCK(&fSpinlock);
@@ -738,7 +739,6 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 	memset(fPortSpeeds, 0, sizeof(fPortSpeeds));
 	memset(fStuckWarmResetChange, 0, sizeof(fStuckWarmResetChange));
 	memset(fPortGoneChange, 0, sizeof(fPortGoneChange));
-	memset((void*)fDevices, 0, sizeof(fDevices));
 
 	// "idle_d3 true" for every controller, or "idle_d3 c1:00.4 ..." for
 	// those; PCI ones only (FDT controllers have no PCI info and no D3)
@@ -824,6 +824,8 @@ XHCI::~XHCI()
 		delete_area(fScratchpadArea[i]);
 	delete_area(fDcbaArea);
 	delete fDMAAllocator;
+	for (int32 i = 0; i < XHCI_MAX_DEVICES; i++)
+		free(fDevices[i]);
 
 	if (fUseMSI) {
 		fPci->disable_msi(fDevice);
@@ -977,8 +979,9 @@ XHCI::Start()
 	}
 
 	fSlotCount = HCS_MAX_SLOTS(capabilities);
-	if (fSlotCount > XHCI_MAX_DEVICES)
-		fSlotCount = XHCI_MAX_DEVICES;
+	// (slot numbers start at 1)
+	if (fSlotCount > XHCI_MAX_DEVICES - 1)
+		fSlotCount = XHCI_MAX_DEVICES - 1;
 	WriteOpReg(XHCI_CONFIG, fSlotCount);
 
 	// find out which protocol is used for each port
@@ -1194,7 +1197,8 @@ XHCI::Suspend(int32 state)
 		// ("idle_suspend_disks true" suspends it anyway: a USB stick
 		// comes back from U3 as the same device)
 		for (int32 slot = 1; slot < XHCI_MAX_DEVICES; slot++) {
-			if (fDevices[slot].slot != 0 && fDevices[slot].keep_running) {
+			xhci_device* device = _DeviceAt(slot);
+			if (device != NULL && device->keep_running) {
 				if (fIdleSuspendDisks) {
 					TRACE_ALWAYS("slot %" B_PRId32 " holds a file system; "
 						"suspended all the same (idle_suspend_disks)\n", slot);
@@ -1310,7 +1314,7 @@ XHCI::_DetachDevices()
 
 		bool attached = false;
 		for (int32 slot = 1; slot < XHCI_MAX_DEVICES; slot++) {
-			if (fDevices[slot].slot != 0) {
+			if (_DeviceAt(slot) != NULL) {
 				attached = true;
 				break;
 			}
@@ -1420,8 +1424,8 @@ void
 XHCI::_StopEndpoints(int32& stopped)
 {
 	for (int32 slot = 1; slot < XHCI_MAX_DEVICES; slot++) {
-		xhci_device* device = &fDevices[slot];
-		if (device->slot == 0)
+		xhci_device* device = _DeviceAt(slot);
+		if (device == NULL)
 			continue;
 
 		for (int32 i = 0; i < XHCI_MAX_ENDPOINTS - 1; i++) {
@@ -1449,8 +1453,8 @@ XHCI::_ResetResumeDevices()
 	bool used[XHCI_MAX_DEVICES] = {};
 	uint8 rootPort[XHCI_MAX_DEVICES] = {};
 	for (int32 slot = 1; slot < XHCI_MAX_DEVICES; slot++) {
-		xhci_device* device = &fDevices[slot];
-		if (device->slot == 0 || device->input_ctx == NULL)
+		xhci_device* device = _DeviceAt(slot);
+		if (device == NULL || device->input_ctx == NULL)
 			continue;
 		used[slot] = true;
 		uint32 dwslot0 = _ReadContext(&device->input_ctx->slot.dwslot0);
@@ -1492,9 +1496,9 @@ XHCI::_ResetResumeDevices()
 			if (got != 0 && got <= fSlotCount && !used[got])
 				fillers[fillerCount++] = got;
 			for (int32 other = slot; other < XHCI_MAX_DEVICES; other++) {
-				if (used[other] && fDevices[other].input_ctx != NULL) {
+				if (used[other] && fDevices[other]->input_ctx != NULL) {
 					uint32 port = SLOT_1_RH_PORT_GET(_ReadContext(
-						&fDevices[other].input_ctx->slot.dwslot1));
+						&fDevices[other]->input_ctx->slot.dwslot1));
 					if (port >= 1 && port <= fPortCount)
 						fPortChange[port - 1] = kPortLost;
 				}
@@ -1502,7 +1506,7 @@ XHCI::_ResetResumeDevices()
 			break;
 		}
 
-		xhci_device* device = &fDevices[slot];
+		xhci_device* device = fDevices[slot];
 		uint8 port = rootPort[slot];
 		status_t status = port >= 1 && port <= fPortCount
 			? _ResetResumeDevice(device, port - 1) : B_DEV_NOT_READY;
@@ -1751,8 +1755,8 @@ XHCI::_SuspendToIdle()
 	status_t commandStatus = B_OK;
 	for (int32 slot = 1; slot < XHCI_MAX_DEVICES
 			&& commandStatus != B_TIMED_OUT; slot++) {
-		xhci_device* device = &fDevices[slot];
-		if (device->slot == 0)
+		xhci_device* device = _DeviceAt(slot);
+		if (device == NULL)
 			continue;
 
 		for (int32 i = 0; i < XHCI_MAX_ENDPOINTS - 1; i++) {
@@ -1785,8 +1789,8 @@ XHCI::_SuspendToIdle()
 	bool keepAwake[XHCI_MAX_PORTS] = {};
 	bool wakeSource[XHCI_MAX_PORTS] = {};
 	for (int32 slot = 1; slot < XHCI_MAX_DEVICES; slot++) {
-		xhci_device* device = &fDevices[slot];
-		if (device->slot == 0 || device->input_ctx == NULL)
+		xhci_device* device = _DeviceAt(slot);
+		if (device == NULL || device->input_ctx == NULL)
 			continue;
 
 		uint32 dwslot0 = _ReadContext(&device->input_ctx->slot.dwslot0);
@@ -2254,8 +2258,8 @@ XHCI::_ResumeFromIdle()
 	// Restart the endpoints that still have transfers queued.
 	int32 restartedEndpoints = 0;
 	for (int32 slot = 1; slot < XHCI_MAX_DEVICES; slot++) {
-		xhci_device* device = &fDevices[slot];
-		if (device->slot == 0)
+		xhci_device* device = _DeviceAt(slot);
+		if (device == NULL)
 			continue;
 
 		for (int32 i = 0; i < XHCI_MAX_ENDPOINTS - 1; i++) {
@@ -2848,8 +2852,8 @@ void
 XHCI::_FinishDeferredCancels()
 {
 	for (int32 slot = 1; slot < XHCI_MAX_DEVICES; slot++) {
-		xhci_device* device = &fDevices[slot];
-		if (device->slot == 0)
+		xhci_device* device = _DeviceAt(slot);
+		if (device == NULL)
 			continue;
 
 		for (int32 i = 0; i < XHCI_MAX_ENDPOINTS - 1; i++) {
@@ -3409,7 +3413,7 @@ XHCI::FreeDescriptor(xhci_td* descriptor)
 			// all places are taken, the smallest chunk goes.
 			MutexLocker locker(fChunkLock);
 			xhci_td_chunk* chunks = fDevices[descriptor->chunk_slot]
-				.td_chunks[descriptor->chunk_endpoint];
+				->td_chunks[descriptor->chunk_endpoint];
 			xhci_td_chunk* place = NULL;
 			for (int32 i = 0; i < XHCI_MAX_TRANSFERS; i++) {
 				if (chunks[i].trbs == NULL) {
@@ -3570,6 +3574,16 @@ XHCI::ReadDescriptor(xhci_td *descriptor, generic_io_vec *vector, size_t vectorC
 }
 
 
+/*!	The device in \a slot, NULL when there is none.
+*/
+inline xhci_device*
+XHCI::_DeviceAt(uint8 slot) const
+{
+	xhci_device* device = fDevices[slot];
+	return device != NULL && device->slot != 0 ? device : NULL;
+}
+
+
 Device*
 XHCI::AllocateDevice(Hub* parent, int8 hubAddress, uint8 hubPort, usb_speed speed)
 {
@@ -3588,12 +3602,23 @@ XHCI::AllocateDevice(Hub* parent, int8 hubAddress, uint8 hubPort, usb_speed spee
 		return NULL;
 	}
 
-	if (fDevices[slot].slot != 0) {
+	if (_DeviceAt(slot) != NULL) {
 		TRACE_ERROR("AllocateDevice: slot already used\n");
 		return NULL;
 	}
 
-	struct xhci_device* device = &fDevices[slot];
+	if (fDevices[slot] == NULL) {
+		// (all zero is what the members start with, as after
+		// CleanupDevice())
+		fDevices[slot] = (xhci_device*)calloc(1, sizeof(xhci_device));
+		if (fDevices[slot] == NULL) {
+			TRACE_ERROR("no memory for a device\n");
+			DisableSlot(slot);
+			return NULL;
+		}
+	}
+
+	struct xhci_device* device = fDevices[slot];
 	device->slot = slot;
 
 	device->input_ctx_area = AllocateArea((void **)&device->input_ctx,
@@ -4410,7 +4435,7 @@ XHCI::ConfigureEndpoint(xhci_endpoint* ep, uint8 slot, uint8 number, uint8 type,
 	bool directionIn, uint16 interval, uint16 maxPacketSize, usb_speed speed,
 	uint8 maxBurst, uint16 bytesPerInterval)
 {
-	struct xhci_device* device = &fDevices[slot];
+	struct xhci_device* device = fDevices[slot];
 
 	uint32 dwendpoint0 = 0;
 	uint32 dwendpoint1 = 0;
@@ -5059,7 +5084,11 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 		return;
 	}
 
-	xhci_device* device = &fDevices[slot];
+	xhci_device* device = fDevices[slot];
+	if (device == NULL) {
+		TRACE_ERROR("got a transfer event for a slot that was never used\n");
+		return;
+	}
 	xhci_endpoint* endpoint = &device->endpoints[endpointNumber - 1];
 
 	if (endpoint->trbs == NULL) {

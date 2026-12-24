@@ -255,6 +255,7 @@ private:
 			int32				Interrupt();
 
 			// Device management
+	inline	xhci_device*		_DeviceAt(uint8 slot) const;
 			void				CleanupDevice(xhci_device *device);
 
 			// Endpoint management
@@ -501,7 +502,9 @@ private:
 			void *				fScratchpad[XHCI_MAX_SCRATCHPADS];
 
 			// Devices
-			struct xhci_device	fDevices[XHCI_MAX_DEVICES];
+			// (by slot; allocated when a slot is first used, and kept: an event
+			// for a slot that was just disabled may still look at it)
+			struct xhci_device*	fDevices[XHCI_MAX_DEVICES];
 			int32				fContextSizeShift; // 0/1 for 32/64 bytes
 
 			// Transfers
