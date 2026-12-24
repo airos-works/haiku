@@ -429,6 +429,80 @@ measure_layout()
 }
 
 
+// #pragma mark - layers
+
+
+static uint32
+pixel_at(BWindow* window, int32 x, int32 y)
+{
+	window->Sync();
+	BBitmap* bitmap = read_screen(window);
+	if (bitmap == NULL)
+		return 0;
+	const uint32 value = ((uint32*)((uint8*)bitmap->Bits()
+		+ y * bitmap->BytesPerRow()))[x] & 0xffffff;
+	delete bitmap;
+	return value;
+}
+
+
+/*!	After a layer the view draws in the mode it had, or was given since. The
+	color has an alpha of 0, which shows in B_OP_ALPHA only.
+*/
+static void
+test_layer_modes()
+{
+	BWindow* window = new TestWindow("layer");
+	BView* view = new BView(window->Bounds(), "layer", B_FOLLOW_ALL,
+		B_WILL_DRAW);
+	window->AddChild(view);
+	window->Show();
+	window->Lock();
+	settle(window);
+
+	static const char* const kCases[] = { "transparent layer", "opaque layer",
+		"layer within a transparent layer", "layer within an opaque layer",
+		"mode set in the layer", "mode set in the inner layer" };
+	int32 good = 0;
+	for (int32 i = 0; i < 6; i++) {
+		view->SetDrawingMode(i >= 4 ? B_OP_ALPHA : B_OP_COPY);
+		view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+		view->SetDrawingMode(B_OP_COPY);
+		view->SetHighColor(0, 0, 255);
+		view->FillRect(BRect(0, 0, 99, 99));
+		if (i >= 4)
+			view->SetDrawingMode(B_OP_ALPHA);
+
+		view->BeginLayer(i == 1 || i == 3 ? 255 : 128);
+		view->FillRect(BRect(0, 0, 20, 20));
+		if (i == 2 || i == 3 || i == 5) {
+			view->BeginLayer(100);
+			view->FillRect(BRect(0, 0, 10, 10));
+			if (i == 5)
+				view->SetDrawingMode(B_OP_COPY);
+			view->EndLayer();
+		} else if (i == 4)
+			view->SetDrawingMode(B_OP_COPY);
+		view->EndLayer();
+
+		view->SetHighColor(0, 255, 0, 0);
+		view->FillRect(BRect(50, 50, 99, 99));
+		const drawing_mode mode = view->DrawingMode();
+		const uint32 color = pixel_at(window, 70, 70);
+		if (color == 0x00ff00 && mode == B_OP_COPY)
+			good++;
+		else {
+			printf("FAIL: %s: %06x drawn in mode %d after it\n", kCases[i],
+				(unsigned)color, (int)mode);
+			sFailures++;
+		}
+	}
+	printf("%s: drawing mode after layers, %d of 6 right\n",
+		good == 6 ? "ok  " : "FAIL", (int)good);
+	window->Quit();
+}
+
+
 // #pragma mark - text
 
 
@@ -560,8 +634,6 @@ public:
 		SetOrigin(B_ORIGIN);
 		SetScale(1);
 		ConstrainClippingRegion(NULL);
-		// after a layer the app_server has another mode than the view
-		SetDrawingMode(B_OP_COPY);
 		SetDrawingMode(B_OP_INVERT);
 		FillRect(Bounds());
 		FillRect(Bounds());
@@ -1086,6 +1158,7 @@ run_tests(void* data)
 	if (layout)
 		measure_layout();
 	else {
+		test_layer_modes();
 		test_text_bounds();
 		test_clipping(150);
 	}

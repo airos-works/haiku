@@ -2194,8 +2194,10 @@ fDesktop->LockSingleWindow();
 				"View: %s\n", Title(), fCurrentView->Name()));
 
 			ViewBlendingModeInfo info;
-			info.sourceAlpha = fCurrentView->CurrentState()->AlphaSrcMode();
-			info.alphaFunction = fCurrentView->CurrentState()->AlphaFncMode();
+			info.sourceAlpha
+				= fCurrentView->CurrentState()->RequestedAlphaSrcMode();
+			info.alphaFunction
+				= fCurrentView->CurrentState()->RequestedAlphaFncMode();
 
 			fLink.StartMessage(B_OK);
 			fLink.Attach<ViewBlendingModeInfo>(info);
@@ -2222,7 +2224,7 @@ fDesktop->LockSingleWindow();
 		case AS_VIEW_GET_DRAWING_MODE:
 		{
 			int8 drawingMode
-				= (int8)(fCurrentView->CurrentState()->GetDrawingMode());
+				= (int8)fCurrentView->CurrentState()->RequestedDrawingMode();
 
 			DTRACE(("ServerWindow %s: Message AS_VIEW_GET_DRAW_MODE: "
 				"View: %s -> %s\n", Title(), fCurrentView->Name(),
@@ -2700,13 +2702,6 @@ fDesktop->LockSingleWindow();
 			Layer* layer = new(std::nothrow) Layer(opacity);
 			if (layer == NULL)
 				break;
-
-			if (opacity != 255) {
-				fCurrentView->CurrentState()->SetDrawingMode(B_OP_ALPHA);
-				fCurrentView->CurrentState()->SetBlendingMode(B_PIXEL_ALPHA,
-					B_ALPHA_COMPOSITE);
-				fCurrentView->CurrentState()->SetDrawingModeLocked(true);
-			}
 
 			fCurrentView->SetPicture(layer);
 			break;
@@ -3580,7 +3575,6 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 
 			fCurrentView->BlendAllLayers();
 			fCurrentView->SetPicture(NULL);
-			fCurrentView->CurrentState()->SetDrawingModeLocked(false);
 			break;
 		}
 
@@ -4535,13 +4529,6 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			Layer* nextLayer = new(std::nothrow) Layer(opacity);
 			if (nextLayer == NULL)
 				break;
-
-			if (opacity != 255) {
-				fCurrentView->CurrentState()->SetDrawingMode(B_OP_ALPHA);
-				fCurrentView->CurrentState()->SetBlendingMode(B_PIXEL_ALPHA,
-					B_ALPHA_COMPOSITE);
-				fCurrentView->CurrentState()->SetDrawingModeLocked(true);
-			}
 
 			nextLayer->PushLayer(layer);
 			fCurrentView->SetPicture(nextLayer);

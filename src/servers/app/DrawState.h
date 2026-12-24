@@ -129,6 +129,31 @@ public:
 
 		void				SetDrawingModeLocked(bool locked);
 
+							// what was asked for last, also while another mode
+							// is in effect or the mode is locked
+		drawing_mode		RequestedDrawingMode() const
+								{ return fRequestedModes.drawingMode; }
+		source_alpha		RequestedAlphaSrcMode() const
+								{ return fRequestedModes.alphaSrcMode; }
+		alpha_function		RequestedAlphaFncMode() const
+								{ return fRequestedModes.alphaFncMode; }
+
+							// the modes for the contents of a layer
+		struct Modes {
+			drawing_mode	drawingMode;
+			source_alpha	alphaSrcMode;
+			alpha_function	alphaFncMode;
+
+			bool			operator==(const Modes& other) const;
+		};
+		struct SavedModes {
+			Modes			modes;
+			Modes			requested;
+			bool			locked;
+		};
+		SavedModes			EnterLayer(bool lockMode);
+		void				LeaveLayer(const SavedModes& saved);
+
 							// pen
 		void				SetPenLocation(BPoint location);
 		BPoint				PenLocation() const;
@@ -198,6 +223,7 @@ protected:
 		source_alpha		fAlphaSrcMode;
 		alpha_function		fAlphaFncMode;
 		bool				fDrawingModeLocked;
+		Modes				fRequestedModes;
 
 		BPoint				fPenLocation;
 		float				fPenSize;
