@@ -343,7 +343,8 @@ The air/OS base was `1e61734c7a`.
   a different revision or a direct client requires the full comparison.
   With host-cached memory the uploader skips unchanged rows.
   Changed rows omit matching 16-pixel blocks at either end. Discrete GPUs
-  merge runs to stay within 16 transfers per window. New surfaces and
+  send up to 64 runs in one copy command per surface, followed by one
+  barrier. The final run includes any remaining gaps. New surfaces and
   uncached staging memory use full copies. In buffered mode, discrete
   GPUs copy the span of touched scanlines to host memory. After a fence
   completes, only dirty rectangles go into the air/OS drawing buffer. The
@@ -1488,11 +1489,49 @@ the check ran at 5.01 seconds and retained the comparison buffer.
 The installed desktop stayed on the previous build. Test the full desktop
 and AMD hardware before integration.
 
+## Color and upload checks, 24 December 2026
+
+On the Pi 4 at 3840×2160 and 200% scale, an appearance file containing
+only compositor settings left all 39 palette entries unset. The Interface
+Kit substituted light defaults. The server used the transparent marker
+itself for drawing. A tab swatch read `#777477` instead of `#ffcb00`.
+Resolving missing entries and saved markers when loading the active
+palette keeps the server and clients in agreement. Explicit colors take
+precedence over the defaults.
+
+Run `compositor_palette_test` on an unobscured desktop. It compares
+nine high colors, nine tinted low colors and the view background with
+`ui_color()`. All 19 samples failed on the original Pi desktop and
+passed after applying the missing defaults through the settings API,
+with direct GLES still active. The private V3D test also matched all
+262,144 pixels across light and dark panel backgrounds, two window
+opacities and every combination of input red and pixel alpha.
+
+The patched server passed the swatches in x86_64 and Pi 4 QEMU using
+the original compositor-only settings. Wait until the desktop has drawn
+before running the test. An early emulated Pi run captured only the
+window background. The x86_64 tests also passed with a partial dark
+palette and after switching to 150% scale.
+
+With Summit open on that desktop, two runs of 40 translucent window
+moves took 85.46 and 88.31 ms median. Cell, scroll and move medians
+were 56–61 ms in the 64-sample latency test. These runs include other
+desktop activity. Investigate the cost of polling a large direct window
+separately before attributing that latency to V3D.
+
+On the GTX 1070, a tracked 1×20 edit on a 1920×1280 surface fell from
+30,784 bytes to 80 bytes per frame in `--blur-bench`. With a full
+comparison the same edit fell from 31,744 to 1,280 bytes. The Radeon
+8060S also reported 80 and 1,280 bytes respectively. `--bench` now
+changes every pixel for its full-layer workload so sparse transfers
+no longer invalidate its full-upload check. On the Radeon, GTX 1070
+and Pi V3D the Vulkan test matched 10,087,704 reference pixels each.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
 Terminal vulkan_compositor_test vulkan_scanout_test pi_compositor_test
-compositor_bitmap_copy_test
+compositor_palette_test compositor_bitmap_copy_test
 delayed_message_test device_copy_retry_test compositor_direct_clip_test
 compositor_display_change_test
 compositor_transition_test compositor_resize_test compositor_latency_test`.
