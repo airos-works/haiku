@@ -10,11 +10,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 
 #include <KernelExport.h>
 #include <fs_cache.h>
 
+#include <AutoDeleter.h>
 #include <condition_variable.h>
 #include <heap.h>
 #include <lock.h>
@@ -230,6 +232,8 @@ struct block_cache : DoublyLinkedListLinkImpl<block_cache> {
 	const int		fd;
 	off_t			max_blocks;
 	const size_t	block_size;
+	const bool		write_async;
+		// whether BlockWriter may start several writes at once
 	int32			next_transaction_id;
 	cache_transaction* last_transaction;
 	TransactionTable transaction_hash;
@@ -322,6 +326,12 @@ public:
 private:
 			void*				_Data(cached_block* block) const;
 			void				_CopyData();
+			uint32				_CountRun(uint32 first, uint32 max) const;
+			bool				_WriteAsync(cache_transaction* transaction);
+#ifndef BUILDING_USERLAND_FS_SERVER
+			void				_WriteAsyncRuns(uint8* data, uint32 first,
+									uint32 count, status_t* statuses);
+#endif
 			status_t			_WriteBlocks(uint32 first, uint32 count);
 			void				_BlockDone(cached_block* block,
 									cache_transaction* transaction);
@@ -332,6 +342,9 @@ private:
 
 private:
 	static	const size_t		kBufferSize = 64;
+	static	const size_t		kAsyncBytes = 512 * 1024;
+		// how much _WriteAsync() copies and writes at once
+	static	const uint32		kMaxAsyncWrites = 32;
 
 			block_cache*		fCache;
 			cached_block*		fBuffer[kBufferSize];
@@ -1403,6 +1416,12 @@ BlockWriter::Write(cache_transaction* transaction, bool canUnlock)
 	qsort(fBlocks, fCount, sizeof(void*), &_CompareBlocks);
 	fDeletedTransaction = false;
 
+	if (canUnlock && fCache->write_async && _WriteAsync(transaction)) {
+		rw_lock_write_lock(&fCache->lock);
+		fCount = 0;
+		return fStatus;
+	}
+
 	if (fCopyData && canUnlock) {
 		rw_lock_write_lock(&fCache->lock);
 		_CopyData();
@@ -1412,13 +1431,7 @@ BlockWriter::Write(cache_transaction* transaction, bool canUnlock)
 	bigtime_t start = system_time();
 
 	for (uint32 i = 0; i < fCount;) {
-		uint32 blocks = 1;
-		for (; (i + blocks) < fCount && blocks < IOV_MAX; blocks++) {
-			const uint32 j = i + blocks;
-			if (fBlocks[j]->block_number != (fBlocks[j - 1]->block_number + 1))
-				break;
-		}
-
+		uint32 blocks = _CountRun(i, min_c(fCount - i, (size_t)IOV_MAX));
 		status_t status = _WriteBlocks(i, blocks);
 
 		// Each run of blocks is done as soon as it is on the disk: a
@@ -1524,6 +1537,192 @@ BlockWriter::_CopyData()
 		block->busy_writing_copy = true;
 	}
 }
+
+
+/*!	Returns how many blocks starting with the one at index \a first follow
+	each other on the disk, \a max at most.
+*/
+uint32
+BlockWriter::_CountRun(uint32 first, uint32 max) const
+{
+	uint32 blocks = 1;
+	while (blocks < max && fBlocks[first + blocks]->block_number
+			== fBlocks[first + blocks - 1]->block_number + 1) {
+		blocks++;
+	}
+	return blocks;
+}
+
+
+/*!	Writes the (sorted) blocks from copies, many runs of them at the same time.
+	The blocks of a transaction are spread over the disk: writing one run after
+	the other, each of them waited for, took hundreds of milliseconds for a
+	large one, and a file system may have to wait for that with its journal
+	locked. The copies are also what makes a run a single vector, which drives
+	can take as it is: the blocks can be smaller than a page.
+	The cache must be unlocked.
+	\return \c false if nothing was done, because it makes no sense for these
+		blocks, or because there is no memory: write them one by one.
+*/
+bool
+BlockWriter::_WriteAsync(cache_transaction* transaction)
+{
+#ifndef BUILDING_USERLAND_FS_SERVER
+	if (_CountRun(0, fCount) == fCount && fCount * fCache->block_size
+			<= B_PAGE_SIZE) {
+		// a single small run
+		return false;
+	}
+
+	const uint32 maxBlocks = min_c(fCount,
+		max_c(kAsyncBytes / fCache->block_size, 1));
+
+	// (whole pages start at a page without asking for an alignment, which
+	// would create an area each time)
+	uint8* data = (uint8*)malloc_etc(
+		ROUNDUP(maxBlocks * fCache->block_size, B_PAGE_SIZE),
+		HEAP_DONT_WAIT_FOR_MEMORY);
+	MemoryDeleter dataDeleter(data);
+	status_t* statuses = (status_t*)malloc_etc(maxBlocks * sizeof(status_t),
+		HEAP_DONT_WAIT_FOR_MEMORY);
+	MemoryDeleter statusesDeleter(statuses);
+	if (data == NULL || statuses == NULL)
+		return false;
+
+	bigtime_t start = system_time();
+
+	for (uint32 first = 0; first < fCount;) {
+		const uint32 count = min_c(maxBlocks, fCount - first);
+
+		rw_lock_write_lock(&fCache->lock);
+		for (uint32 i = 0; i < count; i++) {
+			cached_block* block = fBlocks[first + i];
+			ASSERT(block->busy_writing);
+
+			memcpy(data + i * fCache->block_size, _Data(block),
+				fCache->block_size);
+			block->busy_writing_copy = true;
+			TB(Write(fCache, block));
+		}
+		rw_lock_write_unlock(&fCache->lock);
+
+		_WriteAsyncRuns(data, first, count, statuses);
+
+		rw_lock_write_lock(&fCache->lock);
+		for (uint32 i = 0; i < count; i++) {
+			cached_block* block = fBlocks[first + i];
+			block->busy_writing_copy = false;
+			if (statuses[i] != B_OK) {
+				// propagate to global error handling; the block will not be
+				// marked clean
+				if (fStatus == B_OK)
+					fStatus = statuses[i];
+				_UnmarkWriting(block);
+			} else
+				_BlockDone(block, transaction);
+		}
+		rw_lock_write_unlock(&fCache->lock);
+
+		first += count;
+	}
+
+	if (fStatus == B_OK && fCount >= 8) {
+		rw_lock_write_lock(&fCache->lock);
+		fCache->last_block_write = system_time();
+		fCache->last_block_write_duration = (fCache->last_block_write - start)
+			/ fCount;
+		rw_lock_write_unlock(&fCache->lock);
+	}
+	return true;
+#else	// BUILDING_USERLAND_FS_SERVER
+	return false;
+#endif
+}
+
+
+#ifndef BUILDING_USERLAND_FS_SERVER
+
+
+/*!	Writes \a count blocks starting with the one at index \a first, whose
+	contents are in \a data, and waits for all of them. The result for each
+	block is stored in \a statuses.
+*/
+void
+BlockWriter::_WriteAsyncRuns(uint8* data, uint32 first, uint32 count,
+	status_t* statuses)
+{
+	const size_t blockSize = fCache->block_size;
+
+	struct {
+		IORequest*	request;
+		uint32		index;
+		uint32		count;
+	} runs[kMaxAsyncWrites];
+	uint32 started = 0;
+	uint32 finished = 0;
+
+	for (uint32 index = 0; index < count || finished < started;) {
+		if (index < count && started - finished < kMaxAsyncWrites) {
+			// start the next one
+			const uint32 blocks = _CountRun(first + index, count - index);
+
+			IORequest* request
+				= new(malloc_flags(HEAP_DONT_WAIT_FOR_MEMORY)) IORequest;
+			if (request != NULL && request->Init(
+					fBlocks[first + index]->block_number * (off_t)blockSize,
+					(generic_addr_t)(data + index * blockSize),
+					blocks * blockSize, true, 0) == B_OK) {
+				do_fd_io(fCache->fd, request);
+					// an error is reported by the request as well
+			} else {
+				delete request;
+				request = NULL;
+			}
+
+			const uint32 slot = started++ % kMaxAsyncWrites;
+			runs[slot].request = request;
+			runs[slot].index = index;
+			runs[slot].count = blocks;
+			index += blocks;
+			continue;
+		}
+
+		// wait for the oldest one
+		const uint32 slot = finished++ % kMaxAsyncWrites;
+		IORequest* request = runs[slot].request;
+		const size_t size = runs[slot].count * blockSize;
+		const off_t blockNumber
+			= fBlocks[first + runs[slot].index]->block_number;
+
+		status_t status = B_NO_MEMORY;
+		if (request != NULL) {
+			status = request->Wait();
+			if (status == B_OK && request->IsPartialTransfer())
+				status = B_IO_ERROR;
+			delete request;
+		}
+		if (status != B_OK) {
+			// This may only have been a lack of memory: try the simple way
+			ssize_t written = write_pos(fCache->fd,
+				blockNumber * (off_t)blockSize,
+				data + runs[slot].index * blockSize, size);
+			status = written == (ssize_t)size
+				? B_OK : written < 0 && errno != 0 ? errno : B_IO_ERROR;
+		}
+		if (status != B_OK) {
+			TB(Error(fCache, blockNumber, "write failed", status));
+			TRACE_ALWAYS("could not write back %" B_PRIu32 " blocks (start "
+				"block %" B_PRIdOFF "): %s\n", runs[slot].count, blockNumber,
+				strerror(status));
+		}
+
+		for (uint32 i = 0; i < runs[slot].count; i++)
+			statuses[runs[slot].index + i] = status;
+	}
+}
+
+
+#endif	// !BUILDING_USERLAND_FS_SERVER
 
 
 status_t
@@ -1878,12 +2077,29 @@ BlockPrefetcher::_RemoveAllocated(size_t unbusyCount, size_t removeCount)
 //	#pragma mark - block_cache
 
 
+/*!	Whether \a fd is a device, not a file (a mounted disk image): writing a
+	file with I/O requests would go past its file cache.
+*/
+static bool
+is_device(int fd)
+{
+#ifndef BUILDING_USERLAND_FS_SERVER
+	struct stat stat;
+	return fd >= 0 && fstat(fd, &stat) == 0
+		&& (S_ISCHR(stat.st_mode) || S_ISBLK(stat.st_mode));
+#else
+	return false;
+#endif
+}
+
+
 block_cache::block_cache(int _fd, off_t numBlocks, size_t blockSize,
 		bool readOnly)
 	:
 	fd(_fd),
 	max_blocks(numBlocks),
 	block_size(blockSize),
+	write_async(is_device(_fd)),
 	next_transaction_id(1),
 	last_transaction(NULL),
 	buffer_cache(NULL),

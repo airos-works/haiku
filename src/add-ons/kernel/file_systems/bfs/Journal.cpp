@@ -7,9 +7,11 @@
 //! Transaction and logging
 
 
-#include <StackOrHeapArray.h>
-
 #include "Journal.h"
+
+#ifndef FS_SHELL
+#	include <heap.h>
+#endif
 
 #include "Debug.h"
 #include "Inode.h"
@@ -21,7 +23,7 @@ struct run_array {
 	block_run	runs[0];
 
 	void Init(int32 blockSize);
-	void Insert(block_run& run);
+	void Add(const block_run& run);
 
 	int32 CountRuns() const { return BFS_ENDIAN_TO_HOST_INT32(count); }
 	int32 MaxRuns() const { return BFS_ENDIAN_TO_HOST_INT32(max_runs) - 1; }
@@ -29,38 +31,46 @@ struct run_array {
 	const block_run& RunAt(int32 i) const { return runs[i]; }
 
 	static int32 MaxRuns(int32 blockSize);
-
-private:
-	static int _Compare(block_run& a, block_run& b);
-	int32 _FindInsertionIndex(block_run& run);
 };
 
-class RunArrays {
+
+//!	A block of the transaction that is written to the log.
+struct logged_block {
+	off_t		number;
+	const void*	data;
+
+	static int Compare(const void* _a, const void* _b);
+};
+
+
+/*!	Writes consecutive blocks into the log area, starting over at its beginning
+	when its end is reached. The blocks are collected in a buffer: they can be
+	smaller than a page, and lie anywhere in memory, which many drivers can
+	only handle by copying them again, in small pieces.
+*/
+class LogWriter {
 public:
-							RunArrays(Journal* journal);
-							~RunArrays();
+							LogWriter(Volume* volume, int32 logSize,
+								int32 position, uint8* buffer,
+								int32 bufferBlocks);
 
-			status_t		Insert(off_t blockNumber);
+			//! The next block in the buffer, to be filled by the caller.
+			uint8*			NextBlock();
+			void			Flush();
 
-			run_array*		ArrayAt(int32 i) { return fArrays.Array()[i]; }
-			int32			CountArrays() const { return fArrays.CountItems(); }
-
-			uint32			CountBlocks() const { return fBlockCount; }
-			uint32			LogEntryLength() const
-								{ return CountBlocks() + CountArrays(); }
-
-			int32			MaxArrayLength();
+			int32			Position() const;
 
 private:
-			status_t		_AddArray();
-			bool			_ContainsRun(block_run& run);
-			bool			_AddRun(block_run& run);
-
-			Journal*		fJournal;
-			uint32			fBlockCount;
-			Stack<run_array*> fArrays;
-			run_array*		fLastArray;
+			Volume*			fVolume;
+			off_t			fLogOffset;
+			int32			fLogSize;
+			int32			fPosition;
+				// of the first block in the buffer, in the log area
+			uint8*			fBuffer;
+			int32			fBufferBlocks;
+			int32			fUsed;
 };
+
 
 class LogEntry : public DoublyLinkedListLinkImpl<LogEntry> {
 public:
@@ -143,27 +153,6 @@ private:
 //	#pragma mark -
 
 
-static void
-add_to_iovec(iovec* vecs, int32& index, int32 max, const void* address,
-	size_t size)
-{
-	if (index > 0 && (addr_t)vecs[index - 1].iov_base
-			+ vecs[index - 1].iov_len == (addr_t)address) {
-		// the iovec can be combined with the previous one
-		vecs[index - 1].iov_len += size;
-		return;
-	}
-
-	if (index == max)
-		panic("no more space for iovecs!");
-
-	// we need to start a new iovec
-	vecs[index].iov_base = const_cast<void*>(address);
-	vecs[index].iov_len = size;
-	index++;
-}
-
-
 //	#pragma mark - LogEntry
 
 
@@ -197,24 +186,15 @@ run_array::Init(int32 blockSize)
 }
 
 
-/*!	Inserts the block_run into the array. You will have to make sure the
+/*!	Adds the block_run to the end of the array. You will have to make sure the
 	array is large enough to contain the entry before calling this function.
 */
 void
-run_array::Insert(block_run& run)
+run_array::Add(const block_run& run)
 {
-	int32 index = _FindInsertionIndex(run);
-	if (index == -1) {
-		// add to the end
-		runs[CountRuns()] = run;
-	} else {
-		// insert at index
-		memmove(&runs[index + 1], &runs[index],
-			(CountRuns() - index) * sizeof(off_t));
-		runs[index] = run;
-	}
-
-	count = HOST_ENDIAN_TO_BFS_INT32(CountRuns() + 1);
+	const int32 index = CountRuns();
+	runs[index] = run;
+	count = HOST_ENDIAN_TO_BFS_INT32(index + 1);
 }
 
 
@@ -230,168 +210,72 @@ run_array::MaxRuns(int32 blockSize)
 }
 
 
+//	#pragma mark - logged_block
+
+
 /*static*/ int
-run_array::_Compare(block_run& a, block_run& b)
+logged_block::Compare(const void* _a, const void* _b)
 {
-	int cmp = a.AllocationGroup() - b.AllocationGroup();
-	if (cmp == 0)
-		return a.Start() - b.Start();
+	const logged_block* a = (const logged_block*)_a;
+	const logged_block* b = (const logged_block*)_b;
 
-	return cmp;
+	return a->number < b->number ? -1 : a->number > b->number ? 1 : 0;
 }
 
 
-int32
-run_array::_FindInsertionIndex(block_run& run)
-{
-	int32 min = 0, max = CountRuns() - 1;
-	int32 i = 0;
-	if (max >= 8) {
-		while (min <= max) {
-			i = (min + max) / 2;
-
-			int cmp = _Compare(runs[i], run);
-			if (cmp < 0)
-				min = i + 1;
-			else if (cmp > 0)
-				max = i - 1;
-			else
-				return -1;
-		}
-
-		if (_Compare(runs[i], run) < 0)
-			i++;
-	} else {
-		for (; i <= max; i++) {
-			if (_Compare(runs[i], run) > 0)
-				break;
-		}
-		if (i == count)
-			return -1;
-	}
-
-	return i;
-}
+//	#pragma mark - LogWriter
 
 
-//	#pragma mark - RunArrays
-
-
-RunArrays::RunArrays(Journal* journal)
+LogWriter::LogWriter(Volume* volume, int32 logSize, int32 position,
+	uint8* buffer, int32 bufferBlocks)
 	:
-	fJournal(journal),
-	fBlockCount(0),
-	fArrays(),
-	fLastArray(NULL)
+	fVolume(volume),
+	fLogOffset(volume->ToBlock(volume->Log())),
+	fLogSize(logSize),
+	fPosition(position),
+	fBuffer(buffer),
+	fBufferBlocks(bufferBlocks),
+	fUsed(0)
 {
 }
 
 
-RunArrays::~RunArrays()
+uint8*
+LogWriter::NextBlock()
 {
-	run_array* array;
-	while (fArrays.Pop(&array))
-		free(array);
+	if (fUsed == fBufferBlocks || fPosition + fUsed == fLogSize)
+		Flush();
+
+	return fBuffer + (fUsed++ << fVolume->BlockShift());
 }
 
 
-bool
-RunArrays::_ContainsRun(block_run& run)
+void
+LogWriter::Flush()
 {
-	for (int32 i = 0; i < CountArrays(); i++) {
-		run_array* array = ArrayAt(i);
+	if (fUsed == 0)
+		return;
 
-		for (int32 j = 0; j < array->CountRuns(); j++) {
-			block_run& arrayRun = array->runs[j];
-			if (run.AllocationGroup() != arrayRun.AllocationGroup())
-				continue;
-
-			if (run.Start() >= arrayRun.Start()
-				&& run.Start() + run.Length()
-					<= arrayRun.Start() + arrayRun.Length())
-				return true;
-		}
+	const size_t size = (size_t)fUsed << fVolume->BlockShift();
+	ssize_t written = write_pos(fVolume->Device(),
+		(fLogOffset + fPosition) << fVolume->BlockShift(), fBuffer, size);
+	if (written != (ssize_t)size) {
+		FATAL(("could not write log area: %s!\n",
+			strerror(written < 0 ? errno : B_IO_ERROR)));
 	}
 
-	return false;
+	fPosition = Position();
+	fUsed = 0;
 }
 
 
-/*!	Adds the specified block_run into the array.
-	Note: it doesn't support overlapping - it must only be used
-	with block_runs of length 1!
+/*!	Where the next block will be written. An entry can end exactly at the end
+	of the log; the next one, and so the log end, is then at its beginning.
 */
-bool
-RunArrays::_AddRun(block_run& run)
-{
-	ASSERT(run.length == 1);
-
-	// Be's BFS log replay routine can only deal with block_runs of size 1
-	// A pity, isn't it? Too sad we have to be compatible.
-
-	if (fLastArray == NULL || fLastArray->CountRuns() == fLastArray->MaxRuns())
-		return false;
-
-	fLastArray->Insert(run);
-	fBlockCount++;
-	return true;
-}
-
-
-status_t
-RunArrays::_AddArray()
-{
-	int32 blockSize = fJournal->GetVolume()->BlockSize();
-
-	run_array* array = (run_array*)malloc(blockSize);
-	if (array == NULL)
-		return B_NO_MEMORY;
-
-	if (fArrays.Push(array) != B_OK) {
-		free(array);
-		return B_NO_MEMORY;
-	}
-
-	array->Init(blockSize);
-	fLastArray = array;
-	return B_OK;
-}
-
-
-status_t
-RunArrays::Insert(off_t blockNumber)
-{
-	Volume* volume = fJournal->GetVolume();
-	block_run run = volume->ToBlockRun(blockNumber);
-
-	if (fLastArray != NULL) {
-		// check if the block is already in the array
-		if (_ContainsRun(run))
-			return B_OK;
-	}
-
-	// insert block into array
-
-	if (!_AddRun(run)) {
-		// array is full
-		if (_AddArray() != B_OK || !_AddRun(run))
-			return B_NO_MEMORY;
-	}
-
-	return B_OK;
-}
-
-
 int32
-RunArrays::MaxArrayLength()
+LogWriter::Position() const
 {
-	int32 max = 0;
-	for (int32 i = 0; i < CountArrays(); i++) {
-		if (ArrayAt(i)->CountRuns() > max)
-			max = ArrayAt(i)->CountRuns();
-	}
-
-	return max;
+	return (fPosition + fUsed) % fLogSize;
 }
 
 
@@ -405,6 +289,31 @@ RunArrays::MaxArrayLength()
 	done on it meanwhile out of the log for hours.
 */
 static const bigtime_t kMaxUnwrittenTime = 5000000;
+
+/*!	The size of the buffer that is always there to write the log, so that this
+	works without memory. It is also enough for the usual fsync().
+*/
+static const size_t kLogBufferSize = 64 * 1024;
+
+//!	The size of the buffer for a large transaction, if there is memory.
+static const size_t kLargeLogBufferSize = 512 * 1024;
+
+
+/*!	I/O is done directly from the buffer if it starts at a page. This does not
+	wait for memory: there might be none before the log is written.
+*/
+static uint8*
+allocate_log_buffer(size_t size)
+{
+#ifdef FS_SHELL
+	return (uint8*)malloc(size);
+#else
+	// (the kernel heap returns whole pages for this size; asking for the
+	// alignment would create an area each time)
+	return (uint8*)malloc_etc(ROUNDUP(size, B_PAGE_SIZE),
+		HEAP_DONT_WAIT_FOR_MEMORY);
+#endif
+}
 
 
 Journal::Journal(Volume* volume)
@@ -423,6 +332,12 @@ Journal::Journal(Volume* volume)
 {
 	recursive_lock_init(&fLock, "bfs journal");
 	mutex_init(&fEntriesLock, "bfs journal entries");
+#ifdef FS_SHELL
+	fLogBuffer = allocate_log_buffer(kLogBufferSize);
+#else
+	// (this one can wait for memory)
+	fLogBuffer = (uint8*)malloc(kLogBufferSize);
+#endif
 
 	fLogFlusherSem = create_sem(0, "bfs log flusher");
 	fLogFlusher = spawn_kernel_thread(&Journal::_LogFlusher, "bfs log flusher",
@@ -442,6 +357,7 @@ Journal::~Journal()
 
 	FlushLogAndBlocks();
 
+	free(fLogBuffer);
 	recursive_lock_destroy(&fLock);
 	mutex_destroy(&fEntriesLock);
 }
@@ -450,7 +366,7 @@ Journal::~Journal()
 status_t
 Journal::InitCheck()
 {
-	return B_OK;
+	return fLogBuffer != NULL ? B_OK : B_NO_MEMORY;
 }
 
 
@@ -866,29 +782,40 @@ Journal::_WriteTransactionToLog()
 
 	fHasSubtransaction = false;
 
-	int32 blockShift = fVolume->BlockShift();
-	off_t logOffset = fVolume->ToBlock(fVolume->Log()) << blockShift;
-	off_t logStart = fVolume->LogEnd() % fLogSize;
-	off_t logPosition = logStart;
-	status_t status;
+	// Collect the changed blocks
 
-	// create run_array structures for all changed blocks
-
-	RunArrays runArrays(this);
+	int32 blockCount = 0;
+	const int32 maxBlocks = cache_blocks_in_transaction(fVolume->BlockCache(),
+		fTransactionID);
+	logged_block* blocks = (logged_block*)malloc(
+		max_c(maxBlocks, 1) * sizeof(logged_block));
+	if (blocks == NULL) {
+		FATAL(("no memory to write the log!\n"));
+		return B_NO_MEMORY;
+	}
+	MemoryDeleter blocksDeleter(blocks);
 
 	off_t blockNumber;
+	void* data;
 	long cookie = 0;
 	while (cache_next_block_in_transaction(fVolume->BlockCache(),
-			fTransactionID, detached, &cookie, &blockNumber, NULL,
+			fTransactionID, detached, &cookie, &blockNumber, &data,
 			NULL) == B_OK) {
-		status = runArrays.Insert(blockNumber);
-		if (status < B_OK) {
-			FATAL(("filling log entry failed!"));
-			return status;
+		if (blockCount == maxBlocks) {
+			panic("bfs: transaction %d has more than its %d blocks!",
+				(int)fTransactionID, (int)maxBlocks);
+			return B_BAD_DATA;
 		}
+
+		// The data stays where it is: only the owner of the journal can change
+		// a block of the open transaction. For a detached one, it is what the
+		// block was before the sub transaction, which is not done yet.
+		blocks[blockCount].number = blockNumber;
+		blocks[blockCount].data = data;
+		blockCount++;
 	}
 
-	if (runArrays.CountBlocks() == 0) {
+	if (blockCount == 0) {
 		// nothing has changed during this transaction
 		if (detached) {
 			fTransactionID = cache_detach_sub_transaction(fVolume->BlockCache(),
@@ -903,22 +830,26 @@ Journal::_WriteTransactionToLog()
 		return B_OK;
 	}
 
+	qsort(blocks, blockCount, sizeof(logged_block), &logged_block::Compare);
+
+	const uint32 entryLength = _LogEntryLength(blockCount);
+
 	// If necessary, flush the log, so that we have enough space for this
 	// transaction. The entry must not fill the log completely: the log end
 	// would then equal the log start, which means "empty", so a crash would
 	// replay nothing, and later entries would overwrite pending ones.
-	if (runArrays.LogEntryLength() >= FreeLogBlocks()) {
+	if (entryLength >= FreeLogBlocks()) {
 		cache_sync_transaction(fVolume->BlockCache(), fTransactionID);
-		if (runArrays.LogEntryLength() >= FreeLogBlocks()) {
+		if (entryLength >= FreeLogBlocks()) {
 			panic("no space in log after sync (%ld for %ld blocks)!",
-				(long)FreeLogBlocks(), (long)runArrays.LogEntryLength());
+				(long)FreeLogBlocks(), (long)entryLength);
 		}
 	}
 
 	// The space of finished entries can be used again only when the superblock
 	// that says so is on the medium: until then a crash replays the log from
 	// the old start.
-	if (runArrays.LogEntryLength() >= _DurableFreeLogBlocks()) {
+	if (entryLength >= _DurableFreeLogBlocks()) {
 		int32 logStart = fVolume->LogStart();
 		_FlushDriveCache();
 		fDurableLogStart = logStart;
@@ -926,81 +857,41 @@ Journal::_WriteTransactionToLog()
 
 	// Write log entries to disk
 
-	int32 maxVecs = runArrays.MaxArrayLength() + 1;
-		// one extra for the index block
+	const uint32 blockSize = fVolume->BlockSize();
+	size_t bufferSize = min_c((size_t)entryLength * blockSize,
+		kLargeLogBufferSize);
+	uint8* largeBuffer = NULL;
+	if (bufferSize > kLogBufferSize)
+		largeBuffer = allocate_log_buffer(bufferSize);
+	MemoryDeleter largeBufferDeleter(largeBuffer);
+	if (largeBuffer == NULL)
+		bufferSize = kLogBufferSize;
 
-	BStackOrHeapArray<iovec, 8> vecs(maxVecs);
-	if (!vecs.IsValid()) {
-		// TODO: write back log entries directly?
-		return B_NO_MEMORY;
+	LogWriter writer(fVolume, fLogSize, fVolume->LogEnd() % fLogSize,
+		largeBuffer != NULL ? largeBuffer : fLogBuffer, bufferSize / blockSize);
+
+	for (int32 index = 0; index < blockCount;) {
+		run_array* array = (run_array*)writer.NextBlock();
+		array->Init(blockSize);
+
+		// Be's BFS log replay routine can only deal with block_runs of size 1
+		// A pity, isn't it? Too sad we have to be compatible.
+		const int32 count = min_c(blockCount - index, array->MaxRuns());
+		for (int32 i = 0; i < count; i++)
+			array->Add(fVolume->ToBlockRun(blocks[index + i].number));
+
+		for (int32 i = 0; i < count; i++)
+			memcpy(writer.NextBlock(), blocks[index + i].data, blockSize);
+
+		index += count;
 	}
 
-	for (int32 k = 0; k < runArrays.CountArrays(); k++) {
-		run_array* array = runArrays.ArrayAt(k);
-		int32 index = 0, count = 1;
-		int32 wrap = fLogSize - logStart;
+	writer.Flush();
 
-		add_to_iovec(vecs, index, maxVecs, (void*)array, fVolume->BlockSize());
-
-		// add block runs
-
-		for (int32 i = 0; i < array->CountRuns(); i++) {
-			const block_run& run = array->RunAt(i);
-			off_t blockNumber = fVolume->ToBlock(run);
-
-			for (int32 j = 0; j < run.Length(); j++) {
-				if (count >= wrap) {
-					// We need to write back the first half of the entry
-					// directly as the log wraps around
-					if (writev_pos(fVolume->Device(), logOffset
-						+ (logStart << blockShift), vecs, index) < 0)
-						FATAL(("could not write log area!\n"));
-
-					logPosition = logStart + count;
-					logStart = 0;
-					wrap = fLogSize;
-					count = 0;
-					index = 0;
-				}
-
-				// make blocks available in the cache
-				const void* data = block_cache_get(fVolume->BlockCache(),
-					blockNumber + j);
-				if (data == NULL)
-					return B_IO_ERROR;
-
-				add_to_iovec(vecs, index, maxVecs, data, fVolume->BlockSize());
-				count++;
-			}
-		}
-
-		// write back the rest of the log entry
-		if (count > 0) {
-			logPosition = logStart + count;
-			if (writev_pos(fVolume->Device(), logOffset
-					+ (logStart << blockShift), vecs, index) < 0)
-				FATAL(("could not write log area: %s!\n", strerror(errno)));
-		}
-
-		// release blocks again
-		for (int32 i = 0; i < array->CountRuns(); i++) {
-			const block_run& run = array->RunAt(i);
-			off_t blockNumber = fVolume->ToBlock(run);
-
-			for (int32 j = 0; j < run.Length(); j++) {
-				block_cache_put(fVolume->BlockCache(), blockNumber + j);
-			}
-		}
-
-		logStart = logPosition % fLogSize;
-	}
-
-	// An entry can end exactly at the end of the log; the next one, and so
-	// the log end, then starts at the beginning of the log.
-	logPosition %= fLogSize;
+	const int32 logPosition = writer.Position();
 
 	LogEntry* logEntry = new(std::nothrow) LogEntry(this, fVolume->LogEnd(),
-		runArrays.LogEntryLength());
+		entryLength);
 	if (logEntry == NULL) {
 		FATAL(("no memory to allocate log entries!"));
 		return B_NO_MEMORY;
@@ -1026,7 +917,7 @@ Journal::_WriteTransactionToLog()
 	fVolume->SuperBlock().flags = SUPER_BLOCK_DISK_DIRTY;
 	fVolume->SuperBlock().log_end = HOST_ENDIAN_TO_BFS_INT64(logPosition);
 
-	status = fVolume->WriteSuperBlock();
+	status_t status = fVolume->WriteSuperBlock();
 
 	fVolume->LogEnd() = logPosition;
 	T(LogEntry(logEntry, fVolume->LogEnd(), true));
@@ -1261,10 +1152,19 @@ Journal::_TransactionSize() const
 	if (count <= 0)
 		return 0;
 
-	// take the number of array blocks in this transaction into account
-	uint32 maxRuns = run_array::MaxRuns(fVolume->BlockSize());
-	uint32 arrayBlocks = (count + maxRuns - 1) / maxRuns;
-	return count + arrayBlocks;
+	return _LogEntryLength(count);
+}
+
+
+/*!	Returns the size of a log entry for \a blockCount changed blocks, which
+	includes the blocks of the arrays that tell where they belong.
+*/
+uint32
+Journal::_LogEntryLength(uint32 blockCount) const
+{
+	// (same as run_array::MaxRuns() of an initialized array)
+	uint32 maxRuns = run_array::MaxRuns(fVolume->BlockSize()) - 1;
+	return blockCount + (blockCount + maxRuns - 1) / maxRuns;
 }
 
 

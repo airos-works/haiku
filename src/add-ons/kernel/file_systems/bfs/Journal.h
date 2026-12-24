@@ -59,6 +59,7 @@ private:
 			status_t		_FlushLog(bool canWait, bool flushBlocks,
 								bool alreadyLocked = false);
 			uint32			_TransactionSize() const;
+			uint32			_LogEntryLength(uint32 blockCount) const;
 			status_t		_WriteTransactionToLog();
 			status_t		_CheckRunArray(const run_array* array);
 			status_t		_ReplayRunArray(int32* start);
@@ -87,6 +88,7 @@ private:
 			int32			fDurableLogStart;
 				// the log start of a superblock that has reached the medium,
 				// guarded by fLock
+			uint8*			fLogBuffer;
 			mutex			fEntriesLock;
 			LogEntryList	fEntries;
 			bigtime_t		fTimestamp;
