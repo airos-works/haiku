@@ -786,8 +786,11 @@ CoreEntry::_UnassignThread(Thread* thread, void* data)
 	CoreEntry* core = static_cast<CoreEntry*>(data);
 	ThreadData* threadData = thread->scheduler_data;
 
-	if (threadData->Core() == core && thread->pinned_to_cpu == 0)
+	// (There is none yet while the thread is being created.)
+	if (threadData != NULL && threadData->Core() == core
+		&& thread->pinned_to_cpu == 0) {
 		threadData->UnassignCore();
+	}
 }
 
 
@@ -921,8 +924,9 @@ DebugDumper::DumpIdleCoresInPackage(PackageEntry* package)
 DebugDumper::_AnalyzeCoreThreads(Thread* thread, void* data)
 {
 	CoreThreadsData* threadsData = static_cast<CoreThreadsData*>(data);
-	if (thread->scheduler_data->Core() == threadsData->fCore)
-		threadsData->fLoad += thread->scheduler_data->GetLoad();
+	ThreadData* threadData = thread->scheduler_data;
+	if (threadData != NULL && threadData->Core() == threadsData->fCore)
+		threadsData->fLoad += threadData->GetLoad();
 }
 
 

@@ -28,6 +28,7 @@
 #include <scheduler_defs.h>
 #include <smp.h>
 #include <timer.h>
+#include <util/atomic.h>
 #include <util/Random.h>
 
 #include "scheduler_common.h"
@@ -653,9 +654,12 @@ scheduler_reschedule(int32 nextState)
 status_t
 scheduler_on_thread_create(Thread* thread, bool idleThread)
 {
-	thread->scheduler_data = new(std::nothrow) ThreadData(thread);
-	if (thread->scheduler_data == NULL)
+	ThreadData* threadData = new(std::nothrow) ThreadData(thread);
+	if (threadData == NULL)
 		return B_NO_MEMORY;
+
+	// The thread is in the thread table already.
+	atomic_pointer_set(&thread->scheduler_data, threadData);
 	return B_OK;
 }
 
