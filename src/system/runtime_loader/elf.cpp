@@ -111,15 +111,18 @@ preload_image(char const* path, image_t **image)
 }
 
 
-static void
-preload_images(image_t **image, int32 *_count = NULL)
+/*!	Loads the images named in LD_PRELOAD into \a images, one after the other,
+	and returns how many were loaded. One that cannot be loaded has been
+	reported by load_image() and is left out: the program runs without it.
+	With \a images being \c NULL nothing is loaded, and the number of names,
+	the most there can be, is returned.
+*/
+static int32
+preload_images(image_t** images)
 {
 	const char* imagePaths = getenv("LD_PRELOAD");
-	if (imagePaths == NULL) {
-		if (_count != NULL)
-			*_count = 0;
-		return;
-	}
+	if (imagePaths == NULL)
+		return 0;
 
 	int32 count = 0;
 
@@ -142,7 +145,7 @@ preload_images(image_t **image, int32 *_count = NULL)
 		if (pathLen > sizeof(path) - 1)
 			continue;
 
-		if (image == NULL) {
+		if (images == NULL) {
 			count++;
 			continue;
 		}
@@ -150,13 +153,13 @@ preload_images(image_t **image, int32 *_count = NULL)
 		path[pathLen] = '\0';
 
 		// load the image
-		preload_image(path, &image[count++]);
+		if (preload_image(path, &images[count]) >= 0)
+			count++;
 	}
 
-	KTRACE("rld: preload_images count: %d", count);
+	KTRACE("rld: preload_images count: %" B_PRId32, count);
 
-	if (_count != NULL)
-		*_count = count;
+	return count;
 }
 
 
@@ -175,7 +178,7 @@ load_immediate_dependencies(image_t *image, bool preload)
 
 	int32 preloadedCount = 0;
 	if (preload) {
-		preload_images(NULL, &preloadedCount);
+		preloadedCount = preload_images(NULL);
 		image->num_needed += preloadedCount;
 	}
 	if (image->num_needed == 0)
@@ -193,8 +196,12 @@ load_immediate_dependencies(image_t *image, bool preload)
 	}
 
 	memset(image->needed, 0, image->num_needed * sizeof(image_t *));
-	if (preload)
-		preload_images(image->needed);
+	if (preload) {
+		// Everyone who follows needed[] relies on there being no gaps.
+		int32 loadedCount = preload_images(image->needed);
+		image->num_needed -= preloadedCount - loadedCount;
+		preloadedCount = loadedCount;
+	}
 	runpath = find_dt_runpath(image);
 	if (runpath == NULL)
 		rpath = find_dt_rpath(image);
@@ -283,10 +290,43 @@ load_dependencies(image_t* image, bool preload = false)
 }
 
 
+/*!	Applies the packed relative relocations (DT_RELR). An even entry is the
+	address of a word to relocate. An odd one is a bitmap that says which of
+	the words that follow the last one are to be relocated, too.
+*/
+static void
+relocate_relr(image_t *image)
+{
+	const addr_t delta = image->regions[0].delta;
+	const size_t kBitmapWords = sizeof(elf_addr) * 8 - 1;
+	const size_t count = image->relr_len / sizeof(elf_addr);
+	elf_addr *next = NULL;
+
+	for (size_t i = 0; i < count; i++) {
+		elf_addr entry = image->relr[i];
+		if ((entry & 1) == 0) {
+			next = (elf_addr*)(entry + delta);
+			*next++ += delta;
+			continue;
+		}
+
+		elf_addr *word = next;
+		for (entry >>= 1; entry != 0; entry >>= 1, word++) {
+			if ((entry & 1) != 0)
+				*word += delta;
+		}
+		next += kBitmapWords;
+	}
+}
+
+
 static status_t
 relocate_image(image_t *rootImage, image_t *image)
 {
 	SymbolLookupCache cache(image);
+
+	if (image->relr != NULL)
+		relocate_relr(image);
 
 	status_t status = arch_relocate_image(rootImage, image, &cache);
 	if (status < B_OK) {

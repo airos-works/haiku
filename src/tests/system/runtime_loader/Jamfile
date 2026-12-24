@@ -13,3 +13,4 @@ SimpleTest hardening_test : hardening_test.cpp hardening_test_fortify.cpp
 LINKFLAGS on hardening_test = [ on hardening_test return $(LINKFLAGS) ]
 	-Xlinker -z -Xlinker lazy ;
 SimpleTest runtime_loader_printf_test : runtime_loader_printf_test.cpp ;
+SimpleTest preload_missing_test : preload_missing_test.cpp ;

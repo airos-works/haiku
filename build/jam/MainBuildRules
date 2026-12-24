@@ -39,6 +39,19 @@ rule AddSharedObjectGlueCode
 			# loader's relocation cache and existing tools.
 			LINKFLAGS on $(1) = [ on $(1) return $(LINKFLAGS) ]
 				-Wl,--hash-style=both ;
+
+			# Bind the calls of a library to its own functions when linking.
+			# The runtime loader would otherwise look up each of them by name
+			# at every start (-z now), which was most of its work. This is for
+			# functions only: data, like vtables and typeinfo, has to be the
+			# same everywhere. Not for libroot: programs and libraries may
+			# replace functions like malloc() or operator new, and it has to
+			# use the replacement, too.
+			if $(type) = LIBRARY && ! $(DONT_LINK_AGAINST_LIBROOT)
+				&& $(HAIKU_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) != 1 {
+				LINKFLAGS on $(1) = [ on $(1) return $(LINKFLAGS) ]
+					-Wl,-Bsymbolic-functions ;
+			}
 		}
 	}
 

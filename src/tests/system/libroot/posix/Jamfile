@@ -33,7 +33,19 @@ SimpleTest fseek_test : fseek_test.cpp ;
 SimpleTest getsubopt_test : getsubopt_test.cpp ;
 SimpleTest locale_test : locale_test.cpp ;
 SimpleTest locale_startup_race_test : locale_startup_race_test.c ;
+SimpleTest locale_icu_load_test : locale_icu_load_test.cpp ;
+if [ FIsBuildFeatureEnabled icu ] {
+	local headers = [ BuildFeatureAttribute icu : headers ] ;
+	ObjectHdrs [ FGristFiles locale_tables_test.o ]
+		: [ PrivateHeaders [ FDirName libroot locale ]
+			[ FDirName libroot time ] shared ]
+			[ BuildFeatureAttribute icu : headers : path ] ;
+	Includes [ FGristFiles locale_tables_test.cpp ] : $(headers) ;
+	SimpleTest locale_tables_test : locale_tables_test.cpp
+		: [ BuildFeatureAttribute icu : libraries ] [ TargetLibstdc++ ] ;
+}
 SimpleTest malloc_return_test : malloc_return_test.cpp ;
+SimpleTest malloc_pools_test : malloc_pools_test.cpp ;
 SimpleTest getauxval_test : getauxval_test.c ;
 SimpleTest locale_thread_exit_test : locale_thread_exit_test.cpp
 	: [ TargetLibstdc++ ] ;
@@ -42,6 +54,7 @@ SimpleTest memalign_test : memalign_test.cpp : [ TargetLibsupc++ ] ;
 SimpleTest mprotect_test : mprotect_test.cpp ;
 SimpleTest pthread_key_exit_test : pthread_key_exit_test.c ;
 SimpleTest pthread_signal_test : pthread_signal_test.cpp ;
+SimpleTest qsort_test : qsort_test.c ;
 SimpleTest realtime_sem_test1 : realtime_sem_test1.cpp ;
 SimpleTest seek_and_write_test : seek_and_write_test.cpp ;
 SimpleTest setpgid_test : setpgid_test.cpp ;

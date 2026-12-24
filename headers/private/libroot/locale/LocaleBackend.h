@@ -105,6 +105,7 @@ struct LocaleDataBridge {
 	const char** const			posixLanginfo;
 
 	LocaleDataBridge(bool isGlobal);
+	LocaleDataBridge(bool isGlobal, bool isTimeGlobal);
 
 	void ApplyToCurrentThread();
 };
@@ -164,6 +165,12 @@ public:
 	static	status_t			LoadBackend();
 	static  status_t			CreateBackend(LocaleBackend*& backendOut);
 	static  void				DestroyBackend(LocaleBackend* instance);
+
+			// the backend in libroot-addon-icu.so, for LazyLocaleBackend
+	static	bool				LoadICUFunctions();
+	static	LocaleBackend*		CreateICUBackend();
+	static	void				DestroyICUBackend(LocaleBackend* instance);
+	static	void				PrepareICU(LocaleBackend* instance);
 };
 
 

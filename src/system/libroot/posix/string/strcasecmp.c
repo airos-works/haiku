@@ -43,13 +43,19 @@ strcasecmp(const char *s1, const char *s2)
 {
 	const u_char *us1 = (const u_char *)s1;
 	const u_char *us2 = (const u_char *)s2;
+	// The table is the calling thread's. Getting it costs more than comparing
+	// a character, so do it only once.
+	const int *lower = *__ctype_tolower_loc();
+	u_char c1, c2;
 
-	while (tolower(*us1) == tolower(*us2++)) {
-		if (*us1++ == '\0')
-			return 0;
-	}
+	do {
+		c1 = *us1++;
+		c2 = *us2++;
+		if (c1 != c2 && lower[c1] != lower[c2])
+			return lower[c1] - lower[c2];
+	} while (c1 != '\0');
 
-	return tolower(*us1) - tolower(*--us2);
+	return 0;
 }
 
 
@@ -59,13 +65,15 @@ strncasecmp(const char *s1, const char *s2, size_t n)
 	if (n != 0) {
 		const u_char *us1 = (const u_char *)s1;
 		const u_char *us2 = (const u_char *)s2;
+		const int *lower = *__ctype_tolower_loc();
+		u_char c1, c2;
 
 		do {
-			if (tolower(*us1) != tolower(*us2++))
-				return tolower(*us1) - tolower(*--us2);
-			if (*us1++ == '\0')
-				break;
-		} while (--n != 0);
+			c1 = *us1++;
+			c2 = *us2++;
+			if (c1 != c2 && lower[c1] != lower[c2])
+				return lower[c1] - lower[c2];
+		} while (c1 != '\0' && --n != 0);
 	}
 	return 0;
 }

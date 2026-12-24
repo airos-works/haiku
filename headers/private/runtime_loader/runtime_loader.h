@@ -143,6 +143,8 @@ typedef struct image_t {
 	int					rela_len;
 	elf_rel				*pltrel;
 	int					pltrel_len;
+	elf_addr			*relr;
+	int					relr_len;
 
 	// init/term functions
 	addr_t				*init_array;

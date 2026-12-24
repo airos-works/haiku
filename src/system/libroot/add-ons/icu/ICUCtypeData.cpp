@@ -250,7 +250,7 @@ ICUCtypeData::MultibyteToWchar(wchar_t* wcOut, const char* mb, size_t mbLen,
 	size_t sourceLengthUsed = buffer - mb;
 	size_t targetLengthUsed = (size_t)(target - targetBuffer);
 
-	if (U16_IS_LEAD(targetBuffer[0])) {
+	if (targetLengthUsed > 0 && U16_IS_LEAD(targetBuffer[0])) {
 		// we have a surrogate pair, read the second character
 		TRACE(("MultibyteToWchar(): have a surrogate pair\n"));
 		icuStatus = U_ZERO_ERROR;
