@@ -535,6 +535,7 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	ProtocolSocket(socket),
 	fManager(NULL),
 	fPortOwner(0),
+	fLocalAddressSelected(false),
 	fOptions(0),
 	fNotSentLowWaterMark(0),
 	fTotalRetransmits(0),
@@ -4274,16 +4275,16 @@ TCPEndpoint::_MaxSegmentSize(const sockaddr* address) const
 status_t
 TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 {
-	if (fRoute == NULL) {
-		fRoute = gDatalinkModule->get_route(Domain(), peer);
-		if (fRoute == NULL)
-			return ENETUNREACH;
+	// the socket may have been connected to somewhere else before
+	gDatalinkModule->put_route(Domain(), fRoute);
+	fRoute = gDatalinkModule->get_route(Domain(), peer);
+	if (fRoute == NULL)
+		return ENETUNREACH;
 
-		if ((fRoute->flags & RTF_LOCAL) != 0)
-			fFlags |= FLAG_LOCAL;
-		else
-			fFlags &= ~FLAG_LOCAL;
-	}
+	if ((fRoute->flags & RTF_LOCAL) != 0)
+		fFlags |= FLAG_LOCAL;
+	else
+		fFlags &= ~FLAG_LOCAL;
 
 	// make sure connection does not already exist
 	sockaddr_storage storage;

@@ -188,6 +188,8 @@ private:
 	EndpointManager* fManager;
 	uid_t			fPortOwner;
 		// who bound the socket, see EndpointManager::_CanSharePort()
+	bool			fLocalAddressSelected;
+		// by the route of the connection, not by bind()
 	ConditionVariable
 					fReceiveCondition;
 	ConditionVariable

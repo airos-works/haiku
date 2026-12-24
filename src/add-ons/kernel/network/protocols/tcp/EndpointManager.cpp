@@ -342,7 +342,11 @@ EndpointManager::SetConnection(TCPEndpoint* endpoint, const sockaddr* _local,
 	SocketAddressStorage local(AddressModule());
 	local.SetTo(_local);
 
-	if (local.IsEmpty(false)) {
+	// (the address an earlier connection of the socket was given does not
+	// have to fit this one)
+	const bool selectLocal = local.IsEmpty(false)
+		|| endpoint->fLocalAddressSelected;
+	if (selectLocal) {
 		uint16 port = local.Port();
 		local.SetTo(interfaceLocal);
 		local.SetPort(port);
@@ -370,6 +374,7 @@ EndpointManager::SetConnection(TCPEndpoint* endpoint, const sockaddr* _local,
 	fConnectionHash.RemoveUnchecked(endpoint);
 
 	endpoint->LocalAddress().SetTo(*local);
+	endpoint->fLocalAddressSelected = selectLocal;
 	endpoint->PeerAddress().SetTo(peer);
 	T(Connect(endpoint));
 
@@ -478,6 +483,7 @@ EndpointManager::Bind(TCPEndpoint* endpoint, const sockaddr* address)
 	WriteLocker locker(fLock);
 
 	endpoint->fPortOwner = geteuid();
+	endpoint->fLocalAddressSelected = false;
 
 	if (AddressModule()->get_port(address) == 0)
 		return _BindToEphemeral(endpoint, address);
