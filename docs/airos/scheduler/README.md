@@ -210,6 +210,36 @@ Pairs of threads that only wake each other lose, as they start further apart.
 A free core on the same L3 for a thread that finds its own taken gave 14.13,
 sparing the cores that went idle in the last 5 ms 13.93, both together 14.17.
 
+## Threads that wait often, or answer each other (2026-12-24)
+
+Findings of the performance review. KVM guest with 8 CPUs on a busy host, so
+all numbers vary by about 30 %; nothing here was run on real hardware yet.
+
+- The additional penalty (busy threads go down to priority 1 and back in turns)
+  stayed over waits shorter than half a time slice. It is reset by every wait
+  now; the penalty for used time stays.
+- Two threads that answer each other use up no time slice, and could keep a
+  processor from a third one of the same or higher priority. Each CPU looks
+  every 5 ms for a thread that waited 20 ms only because of its penalty, or
+  500 ms with a lower priority (`CPUEntry::_OverdueThread()`).
+- The heap of the busy cores is ordered by requested load.
+
+| | before | after |
+| --- | --- | --- |
+| lateness of 4 threads, 300 us work / 200 us sleep, 8 busy at priority 1 | 1070, 1619 us | 37, 53, 65 us |
+| same, power saving | 1442 us | 39 us |
+| thread of priority 10 next to a pair of priority 5, one CPU: share | 0 % | 26 - 53 % |
+| next to a pair of priority 10: longest wait | 372 ms | 23 - 32 ms |
+| thread of priority 5 next to a pair of priority 10: share | 18 % | 0.4 - 20 % |
+| 24 busy threads on 8 CPUs, most to least work | 3.2, 4.2 | 1.4, 1.2, 1.5 |
+| 48 on 16 CPUs | 9.0 | 1.4 |
+| 12 on 8 CPUs | 2.5, 2.7 | 2.2, 3.0, 2.4 |
+
+`src/tests/system/kernel/scheduler_answering_pair_test` checks the second. Left:
+12 threads on 8 CPUs stay where they are, so four have a CPU to themselves and
+eight share one; and round trips of unpinned pairs still take 70 - 100 ms once
+in a while (3 of 12 runs of 3 s), which has not been explained.
+
 ## Open
 
 - The ROCK 5 has no DVFS at all: the A76 and A55 clusters stay at the

@@ -148,6 +148,8 @@ SimpleTest fpu_control_syscall_test : fpu_control_syscall_test.cpp ;
 # for its run.
 SimpleTest scheduler_pinned_power_saving_test
 	: scheduler_pinned_power_saving_test.cpp ;
+SimpleTest scheduler_answering_pair_test
+	: scheduler_answering_pair_test.cpp ;
 SimpleTest port_delete_race_test : port_delete_race_test.cpp ;
 SimpleTest port_space_wait_test : port_space_wait_test.cpp ;
 

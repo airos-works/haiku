@@ -33,6 +33,15 @@ IdlePackageList gIdlePackageList;
 rw_spinlock gIdlePackageLock = B_RW_SPINLOCK_INITIALIZER;
 int32 gPackageCount;
 
+// How long a thread may wait for others that keep the processor busy (see
+// CPUEntry::_OverdueThread()): when it is only behind them because of its
+// penalty, and when its own priority is lower. How often a CPU looks, and how
+// often it runs one of lower priority, however many there are.
+static const bigtime_t kMaxPenaltyWait = 20000;
+static const bigtime_t kMaxLowPriorityWait = 500000;
+static const bigtime_t kOverdueCheckInterval = 5000;
+static const bigtime_t kLowPriorityInterval = 100000;
+
 
 /*!	The fastest core with nothing to run and nothing on its way that the
 	thread may use and that is at least \a minCapacity fast; NULL when there
@@ -153,6 +162,8 @@ ThreadRunQueue::Dump() const
 
 CPUEntry::CPUEntry()
 	:
+	fLastOverdueCheck(0),
+	fLastLowPriorityTurn(0),
 	fLoad(0),
 	fMeasureActiveTime(0),
 	fMeasureTime(0),
@@ -287,10 +298,19 @@ CPUEntry::ComputeLoad()
 }
 
 
+/*!	Chooses the thread to run next and takes it out of its run queue.
+	\a _overdue is set when that is one that has waited there for too long
+	because of its penalty or priority. The caller must cancel the penalty: it
+	belongs to the thread's scheduler_lock, which cannot be acquired while the
+	run queues are locked.
+*/
 ThreadData*
-CPUEntry::ChooseNextThread(ThreadData* oldThread, bool putAtBack)
+CPUEntry::ChooseNextThread(ThreadData* oldThread, bool putAtBack,
+	bool& _overdue)
 {
 	SCHEDULER_ENTER_FUNCTION();
+
+	_overdue = false;
 
 	int32 oldPriority = -1;
 	if (oldThread != NULL)
@@ -314,10 +334,36 @@ CPUEntry::ChooseNextThread(ThreadData* oldThread, bool putAtBack)
 		sharedPriority = sharedThread->GetEffectivePriority();
 
 	int32 rest = std::max(pinnedPriority, sharedPriority);
+	ThreadData* chosen;
 	if (oldPriority > rest || (!putAtBack && oldPriority == rest))
+		chosen = oldThread;
+	else
+		chosen = sharedPriority > pinnedPriority ? sharedThread : pinnedThread;
+
+	const bigtime_t now = system_time();
+	if (now - fLastOverdueCheck >= kOverdueCheckInterval) {
+		fLastOverdueCheck = now;
+
+		ThreadData* overdue = _OverdueThread(fCore->RunQueue(), chosen, now);
+		const bool shared = overdue != NULL;
+		if (!shared)
+			overdue = _OverdueThread(fRunQueue, chosen, now);
+		if (overdue != NULL) {
+			if (shared)
+				fCore->Remove(overdue);
+			else
+				Remove(overdue);
+			if (overdue->GetPriority() < chosen->GetPriority())
+				fLastLowPriorityTurn = now;
+			_overdue = true;
+			return overdue;
+		}
+	}
+
+	if (chosen == oldThread)
 		return oldThread;
 
-	if (sharedPriority > pinnedPriority) {
+	if (chosen == sharedThread) {
 		fCore->Remove(sharedThread);
 		return sharedThread;
 	}
@@ -326,6 +372,55 @@ CPUEntry::ChooseNextThread(ThreadData* oldThread, bool putAtBack)
 
 	Remove(pinnedThread);
 	return pinnedThread;
+}
+
+
+/*!	Returns a thread of the queue that has waited there for too long.
+
+	Penalties let threads take turns, as long as whoever runs gets one, too.
+	Two threads that answer each other do not: each waits while the other runs,
+	so neither uses up its time, and together they can keep the processor for
+	as long as they like. Another thread of the same or even a higher priority,
+	but with a penalty, was not run at all then.
+
+	A thread of lower priority should wait, but not forever: it may have a lock
+	that others need. It gets a time slice now and then.
+*/
+ThreadData*
+CPUEntry::_OverdueThread(const ThreadRunQueue& queue, ThreadData* chosen,
+	bigtime_t now) const
+{
+	SCHEDULER_ENTER_FUNCTION();
+
+	if (chosen->IsIdle() || chosen->IsRealTime())
+		return NULL;
+
+	// The first of each priority waits the longest, but for threads that were
+	// put back there; those come next then.
+	const int32 chosenPriority = chosen->GetEffectivePriority();
+	ThreadData* overdue = NULL;
+	for (int32 i = B_LOWEST_ACTIVE_PRIORITY; i < chosenPriority; i++) {
+		ThreadData* thread = queue.GetHead(i);
+		if (thread == NULL)
+			continue;
+
+		if (thread->GetPriority() < chosen->GetPriority()) {
+			if (now - fLastLowPriorityTurn < kLowPriorityInterval
+				|| now - thread->EnqueuedSince() < kMaxLowPriorityWait) {
+				continue;
+			}
+		} else if (now - thread->EnqueuedSince() < kMaxPenaltyWait)
+			continue;
+
+		// the highest priority first, and of the same the one that waits longest
+		if (overdue == NULL || thread->GetPriority() > overdue->GetPriority()
+			|| (thread->GetPriority() == overdue->GetPriority()
+				&& thread->EnqueuedSince() < overdue->EnqueuedSince())) {
+			overdue = thread;
+		}
+	}
+
+	return overdue;
 }
 
 

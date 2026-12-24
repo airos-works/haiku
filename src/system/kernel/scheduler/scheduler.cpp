@@ -448,6 +448,7 @@ reschedule(int32 nextState)
 
 	// select thread with the biggest priority and enqueue back the old thread
 	ThreadData* nextThreadData;
+	bool nextThreadOverdue = false;
 	if (gCPU[thisCPU].disabled) {
 		if (!oldThreadData->IsIdle()) {
 			if (oldThread->pinned_to_cpu == 0) {
@@ -518,7 +519,7 @@ reschedule(int32 nextState)
 
 		nextThreadData
 			= cpu->ChooseNextThread(enqueueOldThread ? oldThreadData : NULL,
-				putOldThreadAtBack);
+				putOldThreadAtBack, nextThreadOverdue);
 
 		if (oldThreadShouldMigrate) {
 			enqueue(oldThread, true);
@@ -552,6 +553,16 @@ reschedule(int32 nextState)
 		}
 
 		acquire_spinlock(&nextThread->scheduler_lock);
+
+		if (nextThreadOverdue) {
+			// The wait has made up for the time it used. (Not before we have
+			// its lock: scheduler_set_thread_priority() may be at it, and the
+			// thread would keep the effective priority of before.)
+			nextThreadData->CancelPenalty();
+
+			CoreCPUHeapLocker cpuLocker(core);
+			cpu->UpdatePriority(nextThreadData->GetEffectivePriority());
+		}
 	}
 
 	TRACE("reschedule(): cpu %" B_PRId32 ", next thread = %" B_PRId32 "\n", thisCPU,

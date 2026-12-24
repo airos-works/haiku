@@ -94,6 +94,8 @@ public:
 
 	inline	bool		IsEnqueued() const	{ return fEnqueued; }
 	inline	void		SetDequeued()	{ fEnqueued = false; }
+	// since when it is in a run queue
+	inline	bigtime_t	EnqueuedSince() const	{ return fEnqueuedSince; }
 
 	inline	int32		GetLoad() const	{ return fNeededLoad; }
 
@@ -122,6 +124,7 @@ private:
 			bigtime_t	fWentSleepActive;
 
 			bool		fEnqueued;
+			bigtime_t	fEnqueuedSince;
 			bool		fReady;
 
 			Thread*		fThread;
@@ -434,6 +437,7 @@ ThreadData::PutBack()
 	SCHEDULER_ENTER_FUNCTION();
 
 	int32 priority = GetEffectivePriority();
+	fEnqueuedSince = system_time();
 
 	if (fThread->pinned_to_cpu > 0) {
 		ASSERT(fThread->cpu != NULL);
@@ -487,6 +491,7 @@ ThreadData::Enqueue(bool& wasRunQueueEmpty)
 	fThread->state = B_THREAD_READY;
 
 	const int32 priority = GetEffectivePriority();
+	fEnqueuedSince = system_time();
 	if (fThread->pinned_to_cpu > 0) {
 		ASSERT(fThread->previous_cpu != NULL);
 		CPUEntry* cpu = CPUEntry::GetCPU(fThread->previous_cpu->cpu_num);
