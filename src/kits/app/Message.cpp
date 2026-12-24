@@ -386,6 +386,7 @@ BMessage::_InitCommon(bool initHeader)
 	fQueueLink = NULL;
 
 	fArchivingPointer = NULL;
+	fLastFoundItem = 0;
 
 	if (initHeader)
 		return _InitHeader();
@@ -448,6 +449,7 @@ BMessage::_Clear()
 	fData = NULL;
 
 	fArchivingPointer = NULL;
+	fLastFoundItem = 0;
 
 	fFieldsAvailable = 0;
 	fDataAvailable = 0;
@@ -1821,6 +1823,49 @@ BMessage::_FindField(const char* name, type_code type, field_header** result)
 }
 
 
+/*!	The offset of an item of a field without a fixed size, from the start of
+	the field's items.
+
+	The items have to be walked. In order not to start from the first one each
+	time, which made loops over all items quadratic, the last item found is
+	remembered: its field (10 bits), its index (22 bits) and its offset
+	(32 bits). That is a single value, as several threads may read the same
+	message at the same time. Items only move when one before them is removed
+	or replaced; those functions come through here with the index of that
+	item, and thereby forget the later ones.
+*/
+uint32
+BMessage::_ItemOffset(const field_header* field, int32 index) const
+{
+	const uint32 kMaxFields = 1 << 10;
+	const uint32 kMaxItems = 1 << 22;
+
+	const uint8* items = fData + field->offset + field->name_length;
+	const uint32 fieldIndex = field - fFields;
+	uint32 offset = 0;
+	int32 i = 0;
+
+	const uint64 last = (uint64)atomic_get64(&fLastFoundItem);
+	const int32 lastIndex = (last >> 32) & (kMaxItems - 1);
+	if (lastIndex <= index && (last >> 54) == fieldIndex) {
+		// (0 is the first item of the first field, always correct)
+		i = lastIndex;
+		offset = (uint32)last;
+	}
+
+	for (; i < index; i++)
+		offset += *(uint32*)(items + offset) + sizeof(uint32);
+
+	if (fieldIndex < kMaxFields && (uint32)index < kMaxItems) {
+		atomic_set64(&fLastFoundItem, (int64)(((uint64)fieldIndex << 54)
+			| ((uint64)index << 32) | offset));
+	} else
+		atomic_set64(&fLastFoundItem, 0);
+
+	return offset;
+}
+
+
 status_t
 BMessage::_AddField(const char* name, type_code type, bool isFixedSize,
 	field_header** result)
@@ -1877,6 +1922,9 @@ BMessage::_RemoveField(field_header* field)
 		+ field->name_length));
 	if (result != B_OK)
 		return result;
+
+	// the index of the fields after this one changes
+	fLastFoundItem = 0;
 
 	int32 index = ((uint8*)field - (uint8*)fFields) / sizeof(field_header);
 	int32 nextField = field->next_field;
@@ -2027,13 +2075,12 @@ BMessage::RemoveData(const char* name, int32 index)
 
 		field->data_size -= size;
 	} else {
-		uint8* pointer = fData + offset;
-		for (int32 i = 0; i < index; i++) {
-			offset += *(uint32*)pointer + sizeof(uint32);
-			pointer = fData + offset;
-		}
+		offset += _ItemOffset(field, index);
+			// This makes it the last found item. It still is one afterwards:
+			// the next item takes its place, or it is the end of the field and
+			// nobody can ask for this index until AddData() puts an item there.
 
-		size_t currentSize = *(uint32*)pointer + sizeof(uint32);
+		size_t currentSize = *(uint32*)(fData + offset) + sizeof(uint32);
 		result = _ResizeData(offset, -currentSize);
 		if (result != B_OK)
 			return result;
@@ -2101,9 +2148,8 @@ BMessage::FindData(const char* name, type_code type, int32 index,
 		if (numBytes != NULL)
 			*numBytes = bytes;
 	} else {
-		uint8* pointer = fData + field->offset + field->name_length;
-		for (int32 i = 0; i < index; i++)
-			pointer += *(uint32*)pointer + sizeof(uint32);
+		uint8* pointer = fData + field->offset + field->name_length
+			+ _ItemOffset(field, index);
 
 		*data = pointer + sizeof(uint32);
 		if (numBytes != NULL)
@@ -2145,15 +2191,11 @@ BMessage::ReplaceData(const char* name, type_code type, int32 index,
 		memcpy(fData + field->offset + field->name_length + index * size, data,
 			size);
 	} else {
-		uint32 offset = field->offset + field->name_length;
-		uint8* pointer = fData + offset;
+		uint32 offset = field->offset + field->name_length
+			+ _ItemOffset(field, index);
+			// the items up to this one stay where they are
 
-		for (int32 i = 0; i < index; i++) {
-			offset += *(uint32*)pointer + sizeof(uint32);
-			pointer = fData + offset;
-		}
-
-		size_t currentSize = *(uint32*)pointer;
+		size_t currentSize = *(uint32*)(fData + offset);
 		int32 change = numBytes - currentSize;
 		result = _ResizeData(offset, change);
 		if (result != B_OK)
