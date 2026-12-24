@@ -361,6 +361,8 @@ private:
 			thread_id			fSortThread;
 			int32				fNumSorted;
 			bool				fSortCancelled;
+			bool				fRowsRemoved;
+				// tells the sort thread that its lists may be gone
 
 			enum CurrentState {
 				INACTIVE,
@@ -1555,8 +1557,9 @@ BColumnListView::SwapRows(int32 index1, int32 index2, BRow* parentRow1,
 	if (row2 == NULL)
 		return false;
 
-	container1->ReplaceItem(index2, row1);
-	container2->ReplaceItem(index1, row2);
+	container1->ReplaceItem(index1, row2);
+	container2->ReplaceItem(index2, row1);
+	std::swap(row1->fParent, row2->fParent);
 
 	BRect rect1;
 	BRect rect2;
@@ -3360,6 +3363,7 @@ OutlineView::OutlineView(BRect rect, BList* visibleColumns, BList* sortColumns,
 	fLastSelectedItem(0),
 	fFirstSelectedItem(0),
 	fSortThread(B_BAD_THREAD_ID),
+	fRowsRemoved(false),
 	fCurrentState(INACTIVE),
 	fMasterView(listView),
 	fSelectionMode(B_MULTIPLE_SELECTION_LIST),
@@ -3401,6 +3405,7 @@ OutlineView::Clear()
 {
 	DeselectAll();
 		// Make sure selection list doesn't point to deleted rows!
+	fRowsRemoved = true;
 	RecursiveDeleteRows(&fRows, false);
 	fItemsHeight = 0.0;
 	FixScrollBar(true);
@@ -4526,6 +4531,7 @@ OutlineView::RemoveRow(BRow* row)
 {
 	if (row == NULL)
 		return;
+	fRowsRemoved = true;
 
 	BRow* parentRow = NULL;
 	bool parentIsVisible = false;
@@ -4604,6 +4610,7 @@ OutlineView::RemoveRows(BList* rows)
 {
 	if (rows->IsEmpty())
 		return;
+	fRowsRemoved = true;
 
 	// a limitation of the method is that all of the rows must be on the same
 	// parent.
@@ -4842,10 +4849,9 @@ OutlineView::AddRows(BList* addedRows, int32 index, BRow* parentRow)
 	if (addedRows->IsEmpty())
 		return;
 
-	bool parentRowEmptyOnEntry = true;
-
-	if (parentRow)
-		parentRowEmptyOnEntry = parentRow->fChildList->CountItems() == 0;
+	const bool parentRowEmptyOnEntry = parentRow == NULL
+		|| parentRow->fChildList == NULL
+		|| parentRow->fChildList->CountItems() == 0;
 
 	float maxRowHeight = 0.0f;
 	float sumRowHeight = 0.0f;
@@ -5323,6 +5329,7 @@ OutlineView::DeepSort()
 
 	if (Window()->Lock() == false)
 		return;
+	fRowsRemoved = false;
 
 	bool doneSorting = false;
 	while (!doneSorting && !fSortCancelled) {
@@ -5335,6 +5342,16 @@ OutlineView::DeepSort()
 		bool haveLock = SortList(currentEntry->list, currentEntry->isVisible);
 		if (!haveLock)
 			return ;	// window is gone.
+
+		if (fRowsRemoved) {
+			// The window was unlocked in the meantime, and the lists on our
+			// stack might not exist anymore. What is sorted already takes
+			// little time.
+			fRowsRemoved = false;
+			stackTop = 0;
+			stack[stackTop].listIndex = 0;
+			continue;
+		}
 
 		// Fix focus rect.
 		InvalidateCachedPositions();
