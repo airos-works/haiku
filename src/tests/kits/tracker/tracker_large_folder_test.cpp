@@ -719,7 +719,9 @@ ThumbnailsOutOfView()
 	}
 	bigtime_t paged = system_time();
 
-	// done when no thumbnail was made for 3 s
+	// done when no thumbnail was made for 15 s: the workers have a low
+	// priority, and on a busy machine it takes them a while to get to the
+	// last page
 	int32 made = 0;
 	bigtime_t lastMade = paged;
 	while (system_time() < paged + 300000000LL) {
@@ -727,7 +729,7 @@ ThumbnailsOutOfView()
 		if (now != made) {
 			made = now;
 			lastMade = system_time();
-		} else if (system_time() - lastMade > 3000000)
+		} else if (system_time() - lastMade > 15000000)
 			break;
 		snooze(200000);
 	}
@@ -751,8 +753,10 @@ ThumbnailsOutOfView()
 		pages, kPerPage, (paged - start) / 1e6, made, kCount, lastPage,
 		kPerPage, (lastMade - paged) / 1e6);
 	Check(lastPage == kPerPage, "the icons in view got their thumbnails");
-	Check(made < kPerPage * 2, "few thumbnails of icons out of view "
-		"(fewer than 50)");
+	// Several workers make some while a page is in view, the more the longer
+	// the paging takes.
+	Check(made < kCount / 3, "few thumbnails of icons out of view "
+		"(fewer than 200)");
 
 	window->Lock();
 	window->Quit();

@@ -18,6 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <AutoDeleter.h>
+#include <TranslatorSizeHint.h>
+
 #include "webp/encode.h"
 #include "webp/decode.h"
 
@@ -332,15 +335,38 @@ WebPTranslator::_TranslateFromWebP(BPositionIO* stream, BMessage* ioExtension,
 		return B_IO_ERROR;
 	}
 
-	int width, height;
-	uint8* out = WebPDecodeBGRA((const uint8*)streamData, streamSize, &width,
-		&height);
-	free(streamData);
+	FreeAllocation _(streamData);
 
-	if (out == NULL)
+	WebPDecoderConfig config;
+	if (!WebPInitDecoderConfig(&config))
+		return B_ERROR;
+	if (WebPGetFeatures((const uint8*)streamData, streamSize, &config.input)
+			!= VP8_STATUS_OK)
 		return B_ILLEGAL_DATA;
 
-	FreeAllocation _(out);
+	int width = config.input.width;
+	int height = config.input.height;
+	config.output.colorspace = MODE_BGRA;
+
+	const int32 sizeHint = BPrivate::translator_size_hint(ioExtension);
+	const int32 longerSide = max_c(width, height);
+	if (sizeHint > 0 && longerSide > sizeHint) {
+		BPrivate::set_translator_full_size(ioExtension, width, height);
+		width = max_c(1, (int32)((int64)width * sizeHint / longerSide));
+		height = max_c(1, (int32)((int64)height * sizeHint / longerSide));
+		config.options.use_scaling = 1;
+		config.options.scaled_width = width;
+		config.options.scaled_height = height;
+	}
+
+	if (WebPDecode((const uint8*)streamData, streamSize, &config)
+			!= VP8_STATUS_OK) {
+		WebPFreeDecBuffer(&config.output);
+		return B_ILLEGAL_DATA;
+	}
+	CObjectDeleter<WebPDecBuffer, void, WebPFreeDecBuffer>
+		outputDeleter(&config.output);
+	const uint8* out = config.output.u.RGBA.rgba;
 
 	uint32 dataSize = width * 4 * height;
 

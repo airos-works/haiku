@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include <AutoDeleter.h>
+#include <TranslatorSizeHint.h>
 
 #include "avif/avif.h"
 
@@ -414,8 +415,9 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	CObjectDeleter<avifDecoder, void, avifDecoderDestroy>
 		decoderDeleter(decoder);
 
+	const int32 sizeHint = BPrivate::translator_size_hint(ioExtension);
 	system_info info;
-	if (get_system_info(&info) == B_OK)
+	if (sizeHint == 0 && get_system_info(&info) == B_OK)
 		decoder->maxThreads = min_c((int32)info.cpu_count, 8);
 
 	avifResult setIOMemoryResult = avifDecoderSetIOMemory(decoder,
@@ -436,6 +438,24 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 		return B_ILLEGAL_DATA;
 
 	avifImage* image = decoder->image;
+	const uint32 longerSide = max_c(image->width, image->height);
+	if (sizeHint > 0 && longerSide > (uint32)sizeHint) {
+		// Less to convert, and less memory. If the library was built without
+		// scaling, it leaves the image alone.
+		const uint32 fullWidth = image->width;
+		const uint32 fullHeight = image->height;
+		avifDiagnostics diagnostics;
+		avifResult scaleResult = avifImageScale(image,
+			max_c(1, (uint64)fullWidth * sizeHint / longerSide),
+			max_c(1, (uint64)fullHeight * sizeHint / longerSide),
+			&diagnostics);
+		if (scaleResult == AVIF_RESULT_OK) {
+			BPrivate::set_translator_full_size(ioExtension, fullWidth,
+				fullHeight);
+		} else if (scaleResult != AVIF_RESULT_NOT_IMPLEMENTED)
+			return B_ILLEGAL_DATA;
+	}
+
 	int width = image->width;
 	int height = image->height;
 	uint8_t* pixels;
@@ -483,7 +503,7 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 		rowBytes = image->yuvRowBytes[0];
 	}
 
-	// The rows of a gray image come as the decoder has them.
+	// The rows of a gray image that was scaled may not be padded either.
 	const uint32 bitmapRowBytes = (rowBytes + 3) & ~3;
 	uint32 dataSize = bitmapRowBytes * height;
 

@@ -1,0 +1,9 @@
+SubDir HAIKU_TOP src tests add-ons translators size_hint ;
+
+UsePrivateHeaders shared ;
+
+SimpleTest translator_size_hint_test :
+	translator_size_hint_test.cpp
+
+	: be translation [ TargetLibstdc++ ]
+;

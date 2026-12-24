@@ -13,6 +13,7 @@
 #include <set>
 #include <vector>
 #include <fs_attr.h>
+#include <pthread.h>
 
 #include <Application.h>
 #include <Autolock.h>
@@ -34,6 +35,7 @@
 #include <AutoDeleter.h>
 #include <JobQueue.h>
 #include <QuickLookDefs.h>
+#include <TranslatorSizeHint.h>
 
 #include "Attributes.h"
 #include "Commands.h"
@@ -54,14 +56,35 @@ namespace BPrivate {
 //	#pragma mark - thumbnail generation
 
 
+// Each kind of file has its own workers, so that a few large pictures or slow
+// documents don't hold up everything else.
 enum ThumbnailWorkers {
 	SMALLER_FILES_WORKER = 0,
 	LARGER_FILES_WORKER,
+	QUICK_LOOK_WORKER,
 
 	TOTAL_THUMBNAIL_WORKERS
 };
 using BSupportKit::BPrivate::JobQueue;
-static JobQueue* sThumbnailWorkers[TOTAL_THUMBNAIL_WORKERS];
+
+struct ThumbnailQueue {
+	JobQueue*	jobs;
+	int32		workerCount;
+	int32		idleCount;
+		// workers that wait for a job
+};
+static ThumbnailQueue sThumbnailQueues[TOTAL_THUMBNAIL_WORKERS];
+static BLocker sThumbnailQueuesLock("thumbnail queues");
+
+static const int32 kMaxImageWorkers = 8;
+static const int32 kMaxQuickLookWorkers = 2;
+	// they only wait for the quick_look server
+
+// what the workers reading images may use together, and how much that is now
+static int64 sImageMemoryLimit;
+static int64 sImageMemoryUsed;
+static pthread_mutex_t sImageMemoryLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sImageMemoryFreed = PTHREAD_COND_INITIALIZER;
 
 static std::list<GenerateThumbnailJob*> sActiveJobs;
 static BLocker sActiveJobsLock;
@@ -312,6 +335,205 @@ IsImageType(const char* type)
 }
 
 
+/*!	The memory libjpeg needs for the coefficients of the whole picture, if it
+	comes in several scans (progressive), or 0. Otherwise it reads the picture
+	row by row.
+*/
+static uint64
+JPEGCoefficientMemory(BFile& file)
+{
+	off_t offset = 2;
+	uint64 samples = 0;
+	uint8 componentCount = 0;
+	bool progressive = false;
+
+	// the segments up to the first scan; photos have a few dozen at most
+	for (int32 i = 0; i < 256; i++) {
+		uint8 data[32];
+		const ssize_t size = file.ReadAt(offset, data, sizeof(data));
+		if (size < 10 || data[0] != 0xff)
+			return 0;
+
+		const uint8 marker = data[1];
+		if (marker == 0xff) {
+			// fill byte
+			offset++;
+			continue;
+		}
+		if (marker == 0xda) {
+			// start of scan
+			return progressive || data[4] < componentCount
+				? samples * sizeof(int16) : 0;
+		}
+		if (marker >= 0xc0 && marker <= 0xcf && marker != 0xc4
+			&& marker != 0xc8 && marker != 0xcc) {
+			// start of frame
+			progressive = (marker & 3) == 2;
+			componentCount = data[9];
+			uint32 maxX = 1;
+			uint32 maxY = 1;
+			uint32 sum = 0;
+			for (int32 c = 0; c < componentCount && 11 + 3 * c < size; c++) {
+				const uint32 samplingX = data[11 + 3 * c] >> 4;
+				const uint32 samplingY = data[11 + 3 * c] & 0xf;
+				maxX = max_c(maxX, samplingX);
+				maxY = max_c(maxY, samplingY);
+				sum += samplingX * samplingY;
+			}
+			samples = (uint64)(data[5] << 8 | data[6])
+				* (data[7] << 8 | data[8]) * sum / (maxX * maxY);
+		}
+		offset += 2 + (data[2] << 8 | data[3]);
+	}
+	return 0;
+}
+
+
+/*!	The number of pixels in the first image of a TIFF file, or 0. */
+static uint64
+TIFFPixels(BFile& file, const uint8* header)
+{
+	const bool bigEndian = header[0] == 'M';
+	auto read16 = [=](const uint8* data) -> uint32 {
+		return bigEndian ? data[0] << 8 | data[1] : data[1] << 8 | data[0];
+	};
+	auto read32 = [=](const uint8* data) -> uint32 {
+		return bigEndian ? read16(data) << 16 | read16(data + 2)
+			: read16(data + 2) << 16 | read16(data);
+	};
+
+	// The entries are sorted, and only two may come before the size.
+	uint8 directory[2 + 4 * 12];
+	if (file.ReadAt(read32(header + 4), directory, sizeof(directory))
+			!= (ssize_t)sizeof(directory))
+		return 0;
+
+	uint64 width = 0;
+	uint64 height = 0;
+	for (int32 i = 0; i < 4 && i < (int32)read16(directory); i++) {
+		const uint8* entry = directory + 2 + i * 12;
+		const uint32 tag = read16(entry);
+		const uint32 value = read16(entry + 2) == 3
+			? read16(entry + 8) : read32(entry + 8);
+		if (tag == 256)
+			width = value;
+		else if (tag == 257)
+			height = value;
+	}
+	return width * height;
+}
+
+
+/*!	About how much memory reading the image takes.
+
+	Many formats pack an even area so well that the size of the file says
+	nothing: a scanned page of 35 megapixels may take 50 kB. Their translators
+	need room for all pixels, whose number is near the start of the file.
+*/
+static int64
+ImageMemoryNeeded(BFile& file)
+{
+	off_t fileSize = 0;
+	file.GetSize(&fileSize);
+	const int64 kMost = (int64)1 << 40;
+
+	// a JPEG photo takes up to 16 bytes for one in the file
+	int64 needed = min_c(max_c((int64)fileSize, 0), kMost) * 16;
+
+	uint8 header[4096];
+	const ssize_t size = file.ReadAt(0, header, sizeof(header));
+	uint64 pixels = 0;
+	uint32 dimensions[2];
+	if (size >= 24 && memcmp(header, "\x89PNG\r\n\x1a\n", 8) == 0) {
+		memcpy(dimensions, header + 16, sizeof(dimensions));
+		pixels = (uint64)B_BENDIAN_TO_HOST_INT32(dimensions[0])
+			* B_BENDIAN_TO_HOST_INT32(dimensions[1]);
+	} else if (size >= 30 && memcmp(header, "RIFF", 4) == 0
+		&& memcmp(header + 8, "WEBP", 4) == 0) {
+		uint32 width = 0;
+		uint32 height = 0;
+		if (memcmp(header + 12, "VP8X", 4) == 0) {
+			width = (header[24] | header[25] << 8 | header[26] << 16) + 1;
+			height = (header[27] | header[28] << 8 | header[29] << 16) + 1;
+		} else if (memcmp(header + 12, "VP8L", 4) == 0) {
+			width = (header[21] | (header[22] & 0x3f) << 8) + 1;
+			height = (header[22] >> 6 | header[23] << 2
+				| (header[24] & 0xf) << 10) + 1;
+		} else {
+			width = header[26] | (header[27] & 0x3f) << 8;
+			height = header[28] | (header[29] & 0x3f) << 8;
+		}
+		pixels = (uint64)width * height;
+	} else if (size >= 10 && memcmp(header, "GIF8", 4) == 0) {
+		pixels = (uint64)(header[6] | header[7] << 8)
+			* (header[8] | header[9] << 8);
+	} else if (size >= 26 && memcmp(header, "BM", 2) == 0) {
+		memcpy(dimensions, header + 18, sizeof(dimensions));
+		pixels = (uint64)B_LENDIAN_TO_HOST_INT32(dimensions[0])
+			* llabs((int32)B_LENDIAN_TO_HOST_INT32(dimensions[1]));
+			// from bottom to top if negative
+	} else if (size >= 8 && (memcmp(header, "II*\0", 4) == 0
+			|| memcmp(header, "MM\0*", 4) == 0)) {
+		pixels = TIFFPixels(file, header);
+	} else if (size >= 4 && memcmp(header, "\xff\xd8\xff", 3) == 0) {
+		needed = max_c(needed,
+			(int64)min_c(JPEGCoefficientMemory(file), (uint64)kMost));
+	} else if (size >= 12 && memcmp(header + 4, "ftyp", 4) == 0) {
+		// AVIF, HEIF: the largest of the image size boxes
+		for (ssize_t i = 12; i + 16 <= size; i++) {
+			if (memcmp(header + i, "ispe", 4) != 0)
+				continue;
+			memcpy(dimensions, header + i + 8, sizeof(dimensions));
+			pixels = max_c(pixels,
+				(uint64)B_BENDIAN_TO_HOST_INT32(dimensions[0])
+					* B_BENDIAN_TO_HOST_INT32(dimensions[1]));
+		}
+	}
+
+	// the bitmap, or what the decoder has in its place
+	return max_c(needed, (int64)min_c(pixels, (uint64)kMost) * 4);
+}
+
+
+/*!	Waits until there is memory for decoding one more image, as long as the
+	object exists. An image that needs more than the limit is read when no
+	other is.
+*/
+class ImageMemoryReservation {
+public:
+	ImageMemoryReservation(BFile& file)
+	{
+		const int64 needed = ImageMemoryNeeded(file);
+
+		pthread_mutex_lock(&sImageMemoryLock);
+		if (sImageMemoryLimit == 0) {
+			system_info info;
+			get_system_info(&info);
+			sImageMemoryLimit = (int64)info.max_pages * B_PAGE_SIZE / 4;
+		}
+
+		const int64 kLeast = 32 * 1024 * 1024;
+		fSize = min_c(max_c(needed, kLeast), sImageMemoryLimit);
+		while (sImageMemoryUsed > 0
+			&& sImageMemoryUsed + fSize > sImageMemoryLimit)
+			pthread_cond_wait(&sImageMemoryFreed, &sImageMemoryLock);
+		sImageMemoryUsed += fSize;
+		pthread_mutex_unlock(&sImageMemoryLock);
+	}
+
+	~ImageMemoryReservation()
+	{
+		pthread_mutex_lock(&sImageMemoryLock);
+		sImageMemoryUsed -= fSize;
+		pthread_cond_broadcast(&sImageMemoryFreed);
+		pthread_mutex_unlock(&sImageMemoryLock);
+	}
+
+private:
+	int64	fSize;
+};
+
+
 static BBitmap*
 ThumbnailFromQuickLook(const entry_ref& ref, const char* mimeType, int32 size)
 {
@@ -372,10 +594,26 @@ GenerateThumbnailJob::Execute()
 	}
 
 	BBitmap* image = NULL;
+	int32 fullWidth = 0;
+	int32 fullHeight = 0;
 	bool isImage = IsImageType(fMimeType);
+	ObjectDeleter<ImageMemoryReservation> reservationDeleter;
+		// until the bitmap is gone, too
 	if (isImage) {
+		reservationDeleter.SetTo(new ImageMemoryReservation(file));
+		if (!IsWanted()) {
+			// the window was closed while other pictures had the memory
+			return B_CANCELED;
+		}
+
+		// A large photo need not be decoded at its full size. Twice the size of
+		// the thumbnail, as scaling a bitmap down by more than that would leave
+		// out pixels.
+		BMessage options;
+		options.AddInt32(B_TRANSLATOR_EXT_SIZE_HINT, 2 * B_XXL_ICON);
+
 		BBitmapStream imageStream;
-		status = BTranslatorRoster::Default()->Translate(&file, NULL, NULL,
+		status = BTranslatorRoster::Default()->Translate(&file, NULL, &options,
 			&imageStream, B_TRANSLATOR_BITMAP, 0, fMimeType);
 		if (status != B_OK) {
 			// not a picture after all, or a damaged one: do not read it
@@ -387,6 +625,13 @@ GenerateThumbnailJob::Execute()
 		status = imageStream.DetachBitmap(&image);
 		if (status != B_OK)
 			return status;
+
+		if (options.FindInt32(B_TRANSLATOR_EXT_FULL_WIDTH, &fullWidth) != B_OK
+			|| options.FindInt32(B_TRANSLATOR_EXT_FULL_HEIGHT, &fullHeight)
+				!= B_OK) {
+			fullWidth = image->Bounds().IntegerWidth() + 1;
+			fullHeight = image->Bounds().IntegerHeight() + 1;
+		}
 	} else {
 		image = ThumbnailFromQuickLook(fRef, fMimeType, B_XXL_ICON);
 		if (image == NULL) {
@@ -406,13 +651,11 @@ GenerateThumbnailJob::Execute()
 	bool canWrite = true;
 	if (isImage) {
 		// the picture's size, for a column; not for a page or a frame
-		const int32 width = image->Bounds().IntegerWidth() + 1;
 		const size_t written = file.WriteAttr("Media:Width", B_INT32_TYPE,
-			0, &width, sizeof(int32));
+			0, &fullWidth, sizeof(int32));
 		canWrite = written == sizeof(int32);
 		if (canWrite) {
-			const int32 height = image->Bounds().IntegerHeight() + 1;
-			file.WriteAttr("Media:Height", B_INT32_TYPE, 0, &height,
+			file.WriteAttr("Media:Height", B_INT32_TYPE, 0, &fullHeight,
 				sizeof(int32));
 		}
 	}
@@ -488,12 +731,14 @@ GenerateThumbnailJob::Execute()
 
 
 static status_t
-thumbnail_worker(void* castToJobQueue)
+thumbnail_worker(void* castToQueue)
 {
-	JobQueue* queue = (JobQueue*)castToJobQueue;
+	ThumbnailQueue* queue = (ThumbnailQueue*)castToQueue;
 	while (true) {
 		BSupportKit::BJob* job;
-		status_t status = queue->Pop(B_INFINITE_TIMEOUT, false, &job);
+		atomic_add(&queue->idleCount, 1);
+		status_t status = queue->jobs->Pop(B_INFINITE_TIMEOUT, false, &job);
+		atomic_add(&queue->idleCount, -1);
 		if (status == B_INTERRUPTED)
 			continue;
 		if (status != B_OK)
@@ -504,6 +749,50 @@ thumbnail_worker(void* castToJobQueue)
 	}
 
 	return B_OK;
+}
+
+
+/*!	Queues the job, and starts one more worker for it if all are busy. */
+static status_t
+QueueThumbnailJob(GenerateThumbnailJob* job, ThumbnailWorkers kind)
+{
+	BAutolock locker(sThumbnailQueuesLock);
+
+	ThumbnailQueue& queue = sThumbnailQueues[kind];
+	if (queue.jobs == NULL) {
+		JobQueue* jobs = new(std::nothrow) JobQueue();
+		if (jobs == NULL)
+			return B_NO_MEMORY;
+		status_t status = jobs->InitCheck();
+		if (status != B_OK) {
+			delete jobs;
+			return status;
+		}
+		queue.jobs = jobs;
+	}
+
+	int32 maxWorkers = kMaxQuickLookWorkers;
+	if (kind != QUICK_LOOK_WORKER) {
+		system_info info;
+		get_system_info(&info);
+		maxWorkers = min_c((int32)info.cpu_count, kMaxImageWorkers);
+	}
+
+	const bool allBusy
+		= (int32)queue.jobs->CountJobs() >= atomic_get(&queue.idleCount);
+	if (queue.workerCount == 0
+		|| (queue.workerCount < maxWorkers && allBusy)) {
+		// Several of them, with much to compute: the windows come first.
+		thread_id thread = spawn_thread(thumbnail_worker, "thumbnail worker",
+			B_LOW_PRIORITY, &queue);
+		if (thread >= 0) {
+			queue.workerCount++;
+			resume_thread(thread);
+		} else if (queue.workerCount == 0)
+			return thread;
+	}
+
+	return queue.jobs->AddJob(job);
 }
 
 
@@ -543,33 +832,18 @@ GenerateThumbnail(Model* model, color_space colorSpace, BSize size,
 		job->AddPlace(view, where);
 	}
 
-	JobQueue** jobQueue;
-	if (st.st_size >= (128 * kKBSize)) {
-		jobQueue = &sThumbnailWorkers[LARGER_FILES_WORKER];
-	} else {
-		jobQueue = &sThumbnailWorkers[SMALLER_FILES_WORKER];
+	ThumbnailWorkers kind = QUICK_LOOK_WORKER;
+	if (IsImageType(model->MimeType())) {
+		kind = st.st_size >= 128 * kKBSize
+			? LARGER_FILES_WORKER : SMALLER_FILES_WORKER;
 	}
 
-	if ((*jobQueue) == NULL) {
-		// We need to create the worker.
-		*jobQueue = new(std::nothrow) JobQueue();
-		if ((*jobQueue) == NULL)
-			return B_NO_MEMORY;
-		if ((*jobQueue)->InitCheck() != B_OK)
-			return (*jobQueue)->InitCheck();
-		thread_id thread = spawn_thread(thumbnail_worker, "thumbnail worker",
-			B_NORMAL_PRIORITY, *jobQueue);
-		if (thread < B_OK)
-			return thread;
-		resume_thread(thread);
-	}
+	status = QueueThumbnailJob(job, kind);
+	if (status != B_OK)
+		return status;
 
 	jobDeleter.Detach();
-	status = (*jobQueue)->AddJob(job);
-	if (status == B_OK)
-		return B_BUSY;
-
-	return status;
+	return B_BUSY;
 }
 
 
