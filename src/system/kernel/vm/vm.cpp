@@ -4441,21 +4441,23 @@ fault_read_pages(PageFaultContext& context, VMCache* cache)
 }
 
 
-/*!	A fault on a page no cache has, in a large anonymous area: also inserts
-	zeroed pages for the rest of the aligned window around it, to be mapped
-	with it (#99), as long as memory is plentiful. Only the top cache is
-	locked.
+/*!	A fault on a page no cache has, in a large anonymous area: finds the
+	other missing pages of the window around it, as long as memory is
+	plentiful (#99). All caches down to \a lastCache are locked. The window is
+	aligned by address, like the large pages: one that reached across a large
+	page boundary would leave pages in the next large page's range, and
+	fault_map_large_page() could not use that.
 */
 static void
-fault_allocate_anonymous_pages(PageFaultContext& context)
+fault_find_anonymous_window(PageFaultContext& context, VMCache* lastCache)
 {
-	VMCache* cache = context.topCache;
+	VMCache* topCache = context.topCache;
 	VMArea* area = context.area;
 	if (area == NULL || area->wiring != B_NO_LOCK
 		|| area->Size() < kMinAnonymousFaultAroundAreaSize
-		|| !cache->temporary || cache->source != NULL
-		|| cache->CanOvercommit() || cache->GuardSize() != 0
-		|| (cache->type != CACHE_TYPE_RAM)
+		|| !topCache->temporary
+		|| topCache->CanOvercommit() || topCache->GuardSize() != 0
+		|| (topCache->type != CACHE_TYPE_RAM)
 		|| area->page_protections != NULL
 		|| vm_page_num_free_pages() < vm_page_num_pages() / 16
 		|| low_resource_state(B_KERNEL_RESOURCE_PAGES | B_KERNEL_RESOURCE_MEMORY)
@@ -4464,55 +4466,87 @@ fault_allocate_anonymous_pages(PageFaultContext& context)
 	}
 
 	const off_t windowSize = (off_t)kFaultAroundPages * B_PAGE_SIZE;
-	const off_t areaStart = area->cache_offset;
-	const off_t areaEnd = area->cache_offset + (off_t)area->Size();
-	off_t start = std::max(ROUNDDOWN(context.cacheOffset, windowSize),
-		std::max(areaStart, cache->virtual_base));
-	off_t end = std::min(ROUNDDOWN(context.cacheOffset, windowSize) + windowSize,
-		std::min(areaEnd, cache->virtual_end));
-
-	uint32 wanted = 0;
-	for (off_t offset = start; offset < end; offset += B_PAGE_SIZE) {
-		if (offset != context.cacheOffset && cache->LookupPage(offset) == NULL
-			&& !cache->StoreHasPage(offset)) {
-			wanted++;
-		}
-	}
-	vm_page_unreserve_pages(&context.extraReservation);
-	if (wanted == 0 || !vm_page_try_reserve_free_pages(
-			&context.extraReservation, wanted, VM_PRIORITY_USER)) {
-		return;
-	}
+	const addr_t address = area->Base()
+		+ (addr_t)(context.cacheOffset - area->cache_offset);
+	const off_t windowStart = context.cacheOffset
+		- (off_t)(address & (addr_t)(windowSize - 1));
+	const off_t start = std::max(windowStart,
+		std::max(area->cache_offset, topCache->virtual_base));
+	const off_t end = std::min(windowStart + windowSize,
+		std::min(area->cache_offset + (off_t)area->Size(),
+			topCache->virtual_end));
 
 	for (off_t offset = start; offset < end; offset += B_PAGE_SIZE) {
-		if (offset == context.cacheOffset || cache->LookupPage(offset) != NULL
-			|| cache->StoreHasPage(offset)) {
+		if (offset == context.cacheOffset)
 			continue;
+
+		bool missing = true;
+		for (VMCache* cache = topCache; ; cache = cache->source) {
+			if (cache->LookupPage(offset) != NULL
+				|| cache->StoreHasPage(offset)) {
+				missing = false;
+				break;
+			}
+			if (cache->source == NULL || offset >= cache->source_end)
+				break;
+			if (cache == lastCache) {
+				// The caches below aren't locked: there may be a page.
+				missing = false;
+				break;
+			}
 		}
 
-		vm_page* page = vm_page_allocate_page(&context.extraReservation,
-			PAGE_STATE_ACTIVE | VM_PAGE_ALLOC_CLEAR);
-		cache->InsertPage(page, offset);
-		DEBUG_PAGE_ACCESS_END(page);
-		context.extraPages[context.extraCount] = page;
-		context.extraOffsets[context.extraCount] = offset;
-		context.extraCount++;
+		if (missing)
+			context.extraOffsets[context.extraCount++] = offset;
 	}
 }
 
 
-/*!	After a page fault on file data has been resolved: maps the pages in the
-	aligned window around the faulting address that are in memory already
-	and not mapped, read-only (#98). Their accessed flags stay clear, so that
-	the page daemon does not take them for used. The caches from the top one
-	down to the one of the faulting page are locked.
+/*!	Inserts zeroed pages at the offsets fault_find_anonymous_window() found, to
+	be mapped with the page that faulted. Only the top cache is locked; it has
+	been since.
+*/
+static void
+fault_allocate_anonymous_pages(PageFaultContext& context)
+{
+	const uint32 wanted = context.extraCount;
+	if (wanted == 0)
+		return;
+
+	vm_page_unreserve_pages(&context.extraReservation);
+	if (!vm_page_try_reserve_free_pages(&context.extraReservation, wanted,
+			VM_PRIORITY_USER)) {
+		context.extraCount = 0;
+		return;
+	}
+
+	for (uint32 i = 0; i < wanted; i++) {
+		vm_page* page = vm_page_allocate_page(&context.extraReservation,
+			PAGE_STATE_ACTIVE | VM_PAGE_ALLOC_CLEAR);
+		context.topCache->InsertPage(page, context.extraOffsets[i]);
+		DEBUG_PAGE_ACCESS_END(page);
+		context.extraPages[i] = page;
+	}
+}
+
+
+/*!	After a page fault on a page in memory has been resolved: maps the pages in
+	the aligned window around the faulting address that are in memory already
+	and not mapped, too (#98). Their accessed flags stay clear, so that the
+	page daemon does not take them for used. File data is mapped read-only, as
+	are pages of a cache below the top one. Anonymous memory's own pages get
+	the access the area allows, also where they are mapped read-only: that is
+	what a fork() leaves behind when the other team has ended.
+	The caches from the top one down to the one of the faulting page are
+	locked.
 */
 static void
 fault_around(PageFaultContext& context, VMArea* area, addr_t faultAddress)
 {
 	VMCache* pageCache = context.page->Cache();
-	if (pageCache->type != CACHE_TYPE_VNODE || area->wiring != B_NO_LOCK
-		|| !fault_around_allowed()) {
+	const bool isAnonymous = pageCache->type == CACHE_TYPE_RAM;
+	if ((pageCache->type != CACHE_TYPE_VNODE && !isAnonymous)
+		|| area->wiring != B_NO_LOCK || !fault_around_allowed()) {
 		return;
 	}
 
@@ -4542,14 +4576,25 @@ fault_around(PageFaultContext& context, VMArea* area, addr_t faultAddress)
 				}
 			}
 
-			uint32 protection = get_area_page_protection(area, address)
-				& ~(B_WRITE_AREA | B_KERNEL_WRITE_AREA);
+			uint32 protection = get_area_page_protection(area, address);
+			const bool canWrite = isAnonymous && page != NULL
+				&& page->Cache() == context.topCache;
+			if (!canWrite)
+				protection &= ~(B_WRITE_AREA | B_KERNEL_WRITE_AREA);
 			if (page != NULL && !page->busy
 				&& (protection & (B_READ_AREA | B_EXECUTE_AREA)) != 0) {
 				phys_addr_t physicalAddress;
 				uint32 flags;
-				if (map->Query(address, &physicalAddress, &flags) != B_OK
-					|| (flags & PAGE_PRESENT) == 0) {
+				if (map->Query(address, &physicalAddress, &flags) == B_OK
+					&& (flags & PAGE_PRESENT) != 0) {
+					if (context.isWrite && canWrite
+						&& (protection & B_WRITE_AREA) != 0
+						&& (flags & B_WRITE_AREA) == 0
+						&& physicalAddress / B_PAGE_SIZE
+							== page->PhysicalPageNumber()) {
+						map->ProtectPage(area, address, protection);
+					}
+				} else {
 					DEBUG_PAGE_ACCESS_START(page);
 					status_t status = map_page(area, page, address, protection,
 						&context.reservation);
@@ -4736,10 +4781,12 @@ static status_t
 fault_get_page(PageFaultContext& context)
 {
 	VMCache* cache = context.topCache;
+	VMCache* lastCache = NULL;
 	vm_page* page = NULL;
 
 	while (cache != NULL) {
 		// We already hold the lock of the cache at this point.
+		lastCache = cache;
 
 		page = cache->LookupPage(context.cacheOffset);
 		if (page != NULL && page->busy) {
@@ -4782,6 +4829,8 @@ fault_get_page(PageFaultContext& context)
 	if (page == NULL) {
 		// There was no adequate page. Insert a clean one into the topmost cache.
 		cache = context.topCache;
+
+		fault_find_anonymous_window(context, lastCache);
 
 		// We don't need the other caches anymore.
 		context.cacheChainLocker.Unlock(context.topCache);
@@ -5163,10 +5212,12 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 			vm_page_set_state(context.page, PAGE_STATE_ACTIVE);
 
 		if (status == B_OK) {
-			if (context.extraCount > 0)
+			if (context.extraCount > 0) {
 				fault_map_anonymous_pages(context, area);
-			else if (!isWrite && wirePage == NULL)
+			} else if (wirePage == NULL && !context.pageAllocated
+				&& (!isWrite || context.page->Cache()->type == CACHE_TYPE_RAM)) {
 				fault_around(context, area, address);
+			}
 		}
 
 		// also wire the page, if requested
