@@ -82,6 +82,9 @@ public:
 
 	virtual	status_t			AcquireUnreferencedStoreRef();
 
+			void				GetSwapReadRange(off_t offset, off_t& start,
+									off_t& end);
+
 protected:
 	virtual	void				DeleteObject();
 
@@ -93,6 +96,8 @@ private:
 									swap_addr_t slotIndex, uint32 count);
 			void				_SwapBlockFree(off_t pageIndex, uint32 count);
 			swap_addr_t			_SwapBlockGetAddress(off_t pageIndex);
+			uint32				_SwapBlockGetRun(off_t pageIndex,
+									uint32 maxCount, swap_addr_t& _slotIndex);
 
 			void				_MergePagesSmallerConsumer(
 									VMAnonymousCache* source);

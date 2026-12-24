@@ -734,6 +734,9 @@ ModifiedPageQueue::_PageWriter()
 		pendingRun = NULL;
 		uint32 failedPages = run->Finish();
 
+		if (failedPages < pendingPages)
+			vm_page_notify_pages_written();
+
 		if (failedPages == pendingPages)
 			pagesSinceLastSuccessfulWrite += pendingPagesSeen;
 		else
@@ -911,14 +914,25 @@ ModifiedPageQueue::_PageWriter()
 			numPages++;
 
 			// Write adjacent pages at the same time, if they're also modified.
+			// (For swap, only those that go into one request: taking more
+			// pages of one program than from the queue brings nothing.)
+			uint32 maxAdjacentPages = kNumPages;
 			if (cache->temporary)
-				continue;
-			while (page->cache_next != NULL && numPages < kNumPages) {
+				maxAdjacentPages = cache->MaxPagesPerAsyncWrite() - 1;
+			while (page->cache_next != NULL && numPages < kNumPages
+				&& maxAdjacentPages-- > 0) {
+				vm_page* previousPage = page;
 				page = page->cache_next;
 				if (page->busy || page->State() != PAGE_STATE_MODIFIED)
 					break;
 				if (page->WiredCount() > 0)
 					break;
+				if (cache->temporary
+					&& (page->cache_offset != previousPage->cache_offset + 1
+						|| !cache->CanWritePage(
+							(off_t)page->cache_offset << PAGE_SHIFT))) {
+					break;
+				}
 
 				DEBUG_PAGE_ACCESS_START(page);
 				queue.RequeueUnlocked(page, true);

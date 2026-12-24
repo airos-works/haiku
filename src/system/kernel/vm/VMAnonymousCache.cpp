@@ -24,6 +24,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <new>
+
 #include <FindDirectory.h>
 #include <KernelExport.h>
 #include <NodeMonitor.h>
@@ -84,8 +87,16 @@
 #define SWAP_BLOCK_SHIFT 5		/* 1 << SWAP_BLOCK_SHIFT == SWAP_BLOCK_PAGES */
 #define SWAP_BLOCK_MASK  (SWAP_BLOCK_PAGES - 1)
 
+// Pages written to swap together. The swap space bitmap hands out this many
+// adjacent slots at most.
+static const uint32 kMaxPagesPerAsyncWrite = BITMAP_RADIX;
+
 
 static const char* const kDefaultSwapPath = "/var/swap";
+
+// The largest swap file made without being asked for a size. (The
+// VirtualMemory preferences show the same.)
+static const off_t kMaxAutomaticSwapSize = (off_t)16 * 1024 * 1024 * 1024;
 
 struct swap_file : DoublyLinkedListLinkImpl<swap_file> {
 	int				fd;
@@ -153,6 +164,7 @@ static swap_file* sSwapFileAlloc = NULL; // allocate from here
 static uint32 sSwapFileCount = 0;
 
 static off_t sAvailableSwapSpace = 0;
+static off_t sTotalSwapSpace = 0;
 static mutex sAvailableSwapSpaceLock;
 
 static object_cache* sSwapBlockCache;
@@ -295,7 +307,10 @@ swap_slot_alloc(uint32 count)
 
 	if (j == sSwapFileCount) {
 		mutex_unlock(&sSwapFileListLock);
-		panic("swap_slot_alloc: swap space exhausted!\n");
+		// The callers have reserved the space, but not in one piece: they try
+		// again with fewer slots.
+		if (count == 1)
+			panic("swap_slot_alloc: swap space exhausted!\n");
 		return SWAP_SLOT_NONE;
 	}
 
@@ -399,48 +414,133 @@ swap_hash_resizer(void*, int)
 // #pragma mark -
 
 
+/*!	The callback of a WriteAsync(). The pages can go to several runs of swap
+	slots, with an I/O request for each.
+*/
 class VMAnonymousCache::WriteCallback : public StackableAsyncIOCallback {
 public:
-	WriteCallback(VMAnonymousCache* cache, AsyncIOCallback* callback)
-		:
-		StackableAsyncIOCallback(callback),
-		fCache(cache)
+	class Run : public AsyncIOCallback {
+	public:
+		virtual void IOFinished(status_t status, bool partialTransfer,
+			generic_size_t bytesTransferred)
+		{
+			callback->_RunFinished(this, status, partialTransfer,
+				bytesTransferred);
+		}
+
+		WriteCallback*	callback;
+		page_num_t		pageIndex;
+		swap_addr_t		slotIndex;
+		uint32			count;
+		bool			newSlots;
+		generic_size_t	length;
+	};
+
+	/*!	There can be hundreds of these in flight while memory is short: with
+		room for as many runs as the pages may need, not for the most there
+		can be.
+	*/
+	static WriteCallback* Create(VMAnonymousCache* cache,
+		AsyncIOCallback* callback, uint32 maxRuns, bool vip)
 	{
+		void* buffer = malloc_etc(
+			sizeof(WriteCallback) + maxRuns * sizeof(Run),
+			vip ? HEAP_PRIORITY_VIP : 0);
+		if (buffer == NULL)
+			return NULL;
+		return new(buffer) WriteCallback(cache, callback);
 	}
 
-	void SetTo(page_num_t pageIndex, swap_addr_t slotIndex, bool newSlot)
+	void Delete()
 	{
-		fPageIndex = pageIndex;
-		fSlotIndex = slotIndex;
-		fNewSlot = newSlot;
+		this->~WriteCallback();
+		free(this);
 	}
+
+	void AddRun(page_num_t pageIndex, swap_addr_t slotIndex, uint32 count,
+		bool newSlots)
+	{
+		Run& run = *new(&RunAt(fRunCount++)) Run;
+		run.callback = this;
+		run.pageIndex = pageIndex;
+		run.slotIndex = slotIndex;
+		run.count = count;
+		run.newSlots = newSlots;
+		fPendingRuns = fRunCount;
+	}
+
+	uint32 CountRuns() const	{ return fRunCount; }
+	Run& RunAt(uint32 index)
+		{ return reinterpret_cast<Run*>(this + 1)[index]; }
 
 	virtual void IOFinished(status_t status, bool partialTransfer,
 		generic_size_t bytesTransferred)
 	{
-		if (fNewSlot) {
+		// only the runs are given to the I/O functions
+		panic("VMAnonymousCache::WriteCallback::IOFinished() called");
+	}
+
+private:
+	WriteCallback(VMAnonymousCache* cache, AsyncIOCallback* callback)
+		:
+		StackableAsyncIOCallback(callback),
+		fCache(cache),
+		fRunCount(0),
+		fPendingRuns(0),
+		fStatus(B_OK),
+		fPartialTransfer(false),
+		fBytesTransferred(0)
+	{
+	}
+
+	void _RunFinished(Run* run, status_t status, bool partialTransfer,
+		generic_size_t bytesTransferred)
+	{
+		// A run that was not written completely must not count as written:
+		// the caller only learns how many bytes were in all, not which.
+		if (status == B_OK && bytesTransferred < run->length)
+			status = B_IO_ERROR;
+
+		if (run->newSlots) {
 			if (status == B_OK) {
-				fCache->_SwapBlockBuild(fPageIndex, fSlotIndex, 1);
+				fCache->_SwapBlockBuild(run->pageIndex, run->slotIndex,
+					run->count);
 			} else {
-				// Free the slot before giving back its reservation, so that
-				// the reservation never exceeds the free slots.
-				swap_slot_dealloc(fSlotIndex, 1);
+				// Free the slots before giving back their reservation, so
+				// that the reservation never exceeds the free slots.
+				swap_slot_dealloc(run->slotIndex, run->count);
 
 				AutoLocker<VMCache> locker(fCache);
-				fCache->fAllocatedSwapSize -= B_PAGE_SIZE;
+				fCache->fAllocatedSwapSize -= (off_t)run->count * B_PAGE_SIZE;
 				fCache->_ReleaseUnusedSwapReservation();
 			}
 		}
 
-		fNextCallback->IOFinished(status, partialTransfer, bytesTransferred);
-		delete this;
+		if (status != B_OK)
+			atomic_set(&fStatus, status);
+		if (partialTransfer)
+			fPartialTransfer = true;
+		atomic_add64(&fBytesTransferred, bytesTransferred);
+
+		// The last one tells who waits for the pages, all of them or none:
+		// if one run failed, all pages are treated as not written, which is
+		// right for those that were, too.
+		if (atomic_add(&fPendingRuns, -1) != 1)
+			return;
+
+		fNextCallback->IOFinished(atomic_get(&fStatus), fPartialTransfer,
+			atomic_get64(&fBytesTransferred));
+		Delete();
 	}
 
 private:
 	VMAnonymousCache*	fCache;
-	page_num_t			fPageIndex;
-	swap_addr_t			fSlotIndex;
-	bool				fNewSlot;
+	uint32				fRunCount;
+	int32				fPendingRuns;
+	int32				fStatus;
+	bool				fPartialTransfer;
+	int64				fBytesTransferred;
+		// followed by the runs
 };
 
 
@@ -909,35 +1009,67 @@ VMAnonymousCache::DebugStoreHasPage(off_t offset)
 }
 
 
+/*!	Reads the swapped out pages starting at \a offset into the given vectors,
+	each a whole number of pages. All of them must have swap slots.
+*/
 status_t
 VMAnonymousCache::Read(off_t offset, const generic_io_vec* vecs, size_t count,
 	uint32 flags, generic_size_t* _numBytes)
 {
-	off_t pageIndex = offset >> PAGE_SHIFT;
+	page_num_t pageIndex = offset >> PAGE_SHIFT;
+	size_t vecIndex = 0;
+	generic_size_t vecOffset = 0;
+	generic_size_t bytesRead = 0;
+	status_t status = B_OK;
 
-	for (uint32 i = 0, j = 0; i < count; i = j) {
-		swap_addr_t startSlotIndex = _SwapBlockGetAddress(pageIndex + i);
-		for (j = i + 1; j < count; j++) {
-			swap_addr_t slotIndex = _SwapBlockGetAddress(pageIndex + j);
-			if (slotIndex != startSlotIndex + j - i)
-				break;
+	while (vecIndex < count) {
+		// the next pages in adjacent swap slots, as vectors of their own
+		swap_addr_t slotIndex;
+		const generic_size_t runLength = (generic_size_t)B_PAGE_SIZE
+			* _SwapBlockGetRun(pageIndex, UINT32_MAX, slotIndex);
+		if (slotIndex == SWAP_SLOT_NONE) {
+			panic("VMAnonymousCache::Read(): cache %p has no swap slot for "
+				"page %" B_PRIuPHYSADDR, this, (phys_addr_t)pageIndex);
+			status = B_ERROR;
+			break;
 		}
 
-		T(ReadPage(this, pageIndex, startSlotIndex));
-			// TODO: Assumes that only one page is read.
+		generic_io_vec runVecs[8];
+		uint32 runVecCount = 0;
+		generic_size_t length = 0;
+		while (vecIndex < count && length < runLength
+			&& runVecCount < B_COUNT_OF(runVecs)) {
+			generic_io_vec& vec = runVecs[runVecCount++];
+			vec.base = vecs[vecIndex].base + vecOffset;
+			vec.length = std::min(vecs[vecIndex].length - vecOffset,
+				runLength - length);
+			length += vec.length;
+			vecOffset += vec.length;
+			if (vecOffset == vecs[vecIndex].length) {
+				vecIndex++;
+				vecOffset = 0;
+			}
+		}
 
-		swap_file* swapFile = find_swap_file(startSlotIndex);
+		T(ReadPage(this, pageIndex, slotIndex));
 
-		off_t pos = (off_t)(startSlotIndex - swapFile->first_slot)
-			* B_PAGE_SIZE;
+		swap_file* swapFile = find_swap_file(slotIndex);
+		off_t pos = (off_t)(slotIndex - swapFile->first_slot) * B_PAGE_SIZE;
 
-		status_t status = vfs_read_pages(swapFile->vnode, swapFile->cookie, pos,
-			vecs + i, j - i, flags, _numBytes);
+		generic_size_t transferred = length;
+		status = vfs_read_pages(swapFile->vnode, swapFile->cookie, pos,
+			runVecs, runVecCount, flags, &transferred);
+		if (status == B_OK && transferred < length)
+			status = B_IO_ERROR;
 		if (status != B_OK)
-			return status;
+			break;
+
+		bytesRead += length;
+		pageIndex += length / B_PAGE_SIZE;
 	}
 
-	return B_OK;
+	*_numBytes = bytesRead;
+	return status;
 }
 
 
@@ -1038,64 +1170,118 @@ VMAnonymousCache::Write(off_t offset, const generic_io_vec* vecs, size_t count,
 }
 
 
+/*!	Writes up to MaxPagesPerAsyncWrite() pages. New swap slots are adjacent
+	where the swap file has room, so that it takes one request to write them,
+	and one to read them back.
+	The pages are busy, so nobody else gives them slots, or frees those.
+*/
 status_t
 VMAnonymousCache::WriteAsync(off_t offset, const generic_io_vec* vecs,
 	size_t count, generic_size_t numBytes, uint32 flags,
 	AsyncIOCallback* _callback)
 {
-	// TODO: Currently this method is only used for single pages. Either make
-	// more flexible use of it or change the interface!
-	// This implementation relies on the current usage!
-	ASSERT(count == 1);
-	ASSERT(numBytes <= B_PAGE_SIZE);
+	const page_num_t firstPage = offset >> PAGE_SHIFT;
+	const uint32 pageCount = (numBytes + B_PAGE_SIZE - 1) >> PAGE_SHIFT;
+	ASSERT(pageCount > 0 && pageCount <= kMaxPagesPerAsyncWrite);
 
-	page_num_t pageIndex = offset >> PAGE_SHIFT;
-	swap_addr_t slotIndex = _SwapBlockGetAddress(pageIndex);
-	bool newSlot = slotIndex == SWAP_SLOT_NONE;
-
-	// If the page doesn't have any swap space yet, allocate it.
-	if (newSlot) {
-		AutoLocker<VMCache> locker(this);
-		if ((fAllocatedSwapSize + B_PAGE_SIZE) > fReservedSwapSize) {
-			if (swap_space_reserve(B_PAGE_SIZE) != B_PAGE_SIZE) {
-				_callback->IOFinished(B_ERROR, true, 0);
-				return B_ERROR;
-			}
-			fReservedSwapSize += B_PAGE_SIZE;
-		}
-
-		fAllocatedSwapSize += B_PAGE_SIZE;
-		slotIndex = swap_slot_alloc(1);
-	}
-
-	// create our callback
-	WriteCallback* callback = (flags & B_VIP_IO_REQUEST) != 0
-		? new(malloc_flags(HEAP_PRIORITY_VIP)) WriteCallback(this, _callback)
-		: new(std::nothrow) WriteCallback(this, _callback);
+	WriteCallback* callback = WriteCallback::Create(this, _callback, pageCount,
+		(flags & B_VIP_IO_REQUEST) != 0);
 	if (callback == NULL) {
-		if (newSlot) {
-			swap_slot_dealloc(slotIndex, 1);
-
-			AutoLocker<VMCache> locker(this);
-			fAllocatedSwapSize -= B_PAGE_SIZE;
-			_ReleaseUnusedSwapReservation();
-		}
 		_callback->IOFinished(B_NO_MEMORY, true, 0);
 		return B_NO_MEMORY;
 	}
-	// TODO: If the page already had swap space assigned, we don't need an own
-	// callback.
 
-	callback->SetTo(pageIndex, slotIndex, newSlot);
+	// Reserve swap space for the pages that have none yet.
+	uint32 newPages = 0;
+	for (uint32 i = 0; i < pageCount;) {
+		swap_addr_t slotIndex;
+		uint32 run = _SwapBlockGetRun(firstPage + i, pageCount - i, slotIndex);
+		if (slotIndex == SWAP_SLOT_NONE)
+			newPages += run;
+		i += run;
+	}
 
-	T(WritePage(this, pageIndex, slotIndex));
+	if (newPages > 0) {
+		AutoLocker<VMCache> locker(this);
+		const off_t newSize = fAllocatedSwapSize
+			+ (off_t)newPages * B_PAGE_SIZE;
+		if (newSize > fReservedSwapSize) {
+			const off_t difference = newSize - fReservedSwapSize;
+			const off_t reserved = swap_space_reserve(difference);
+			if (reserved != difference) {
+				swap_space_unreserve(reserved);
+				locker.Unlock();
+				callback->Delete();
+				_callback->IOFinished(B_ERROR, true, 0);
+				return B_ERROR;
+			}
+			fReservedSwapSize += difference;
+		}
+		fAllocatedSwapSize = newSize;
+	}
 
-	// write the page asynchrounously
-	swap_file* swapFile = find_swap_file(slotIndex);
-	off_t pos = (off_t)(slotIndex - swapFile->first_slot) * B_PAGE_SIZE;
+	// Find the slots.
+	for (uint32 i = 0; i < pageCount;) {
+		swap_addr_t slotIndex;
+		uint32 run = _SwapBlockGetRun(firstPage + i, pageCount - i, slotIndex);
+		if (slotIndex != SWAP_SLOT_NONE) {
+			callback->AddRun(firstPage + i, slotIndex, run, false);
+			i += run;
+			continue;
+		}
 
-	return vfs_asynchronous_write_pages(swapFile->vnode, swapFile->cookie, pos,
-		vecs, 1, numBytes, flags, callback);
+		while (run > 0) {
+			uint32 slots = run;
+			while ((slotIndex = swap_slot_alloc(slots)) == SWAP_SLOT_NONE)
+				slots = std::max(slots / 2, (uint32)1);
+			callback->AddRun(firstPage + i, slotIndex, slots, true);
+			i += slots;
+			run -= slots;
+		}
+	}
+
+	// Write the pages. The callback can be gone once its last run is given
+	// away.
+	const uint32 runCount = callback->CountRuns();
+	size_t vecIndex = 0;
+	generic_size_t vecOffset = 0;
+	status_t status = B_OK;
+	for (uint32 i = 0; i < runCount; i++) {
+		WriteCallback::Run& run = callback->RunAt(i);
+
+		const generic_size_t length = std::min(
+			(generic_size_t)run.count * B_PAGE_SIZE,
+			numBytes - (generic_size_t)(run.pageIndex - firstPage)
+				* B_PAGE_SIZE);
+		run.length = length;
+		generic_io_vec runVecs[kMaxPagesPerAsyncWrite];
+		uint32 runVecCount = 0;
+		for (generic_size_t left = length; left > 0;) {
+			ASSERT(vecIndex < count);
+			generic_io_vec& vec = runVecs[runVecCount++];
+			vec.base = vecs[vecIndex].base + vecOffset;
+			vec.length = std::min(vecs[vecIndex].length - vecOffset, left);
+			left -= vec.length;
+			vecOffset += vec.length;
+			if (vecOffset == vecs[vecIndex].length) {
+				vecIndex++;
+				vecOffset = 0;
+			}
+		}
+
+		T(WritePage(this, run.pageIndex, run.slotIndex));
+
+		swap_file* swapFile = find_swap_file(run.slotIndex);
+		off_t pos = (off_t)(run.slotIndex - swapFile->first_slot)
+			* B_PAGE_SIZE;
+
+		status_t error = vfs_asynchronous_write_pages(swapFile->vnode,
+			swapFile->cookie, pos, runVecs, runVecCount, length, flags, &run);
+		if (error != B_OK)
+			status = error;
+	}
+
+	return status;
 }
 
 
@@ -1121,7 +1307,55 @@ VMAnonymousCache::CanWritePage(off_t offset)
 int32
 VMAnonymousCache::MaxPagesPerAsyncWrite() const
 {
-	return 1;
+	// When swap space gets short, write the pages one by one: pages written
+	// together all fail when there is not enough space for all of them.
+	if (atomic_get64(&sAvailableSwapSpace)
+			< (off_t)kMaxPagesPerAsyncWrite * B_PAGE_SIZE * 16) {
+		return 1;
+	}
+
+	return kMaxPagesPerAsyncWrite;
+}
+
+
+/*!	Finds the pages around the swapped out one at \a offset that can be read
+	with it in one request: those that aren't in memory, and have the swap
+	slots next to it. The cache must be locked.
+	\param start The first offset to look at; set to that of the first page.
+	\param end The end of the range to look at; set to the end of the last page.
+*/
+void
+VMAnonymousCache::GetSwapReadRange(off_t offset, off_t& start, off_t& end)
+{
+	AssertLocked();
+
+	const page_num_t page = offset >> PAGE_SHIFT;
+	const page_num_t firstPage
+		= std::max(start, virtual_base) >> PAGE_SHIFT;
+	const page_num_t endPage
+		= PAGE_ALIGN(std::min(end, virtual_end)) >> PAGE_SHIFT;
+
+	start = offset;
+	end = offset + B_PAGE_SIZE;
+
+	const swap_addr_t slot = _SwapBlockGetAddress(page);
+	if (slot == SWAP_SLOT_NONE)
+		return;
+
+	for (page_num_t i = page; i > firstPage && page - i < slot; i--) {
+		if (_SwapBlockGetAddress(i - 1) != slot - (page - i) - 1
+			|| LookupPage((off_t)(i - 1) << PAGE_SHIFT) != NULL) {
+			break;
+		}
+		start -= B_PAGE_SIZE;
+	}
+	for (page_num_t i = page + 1; i < endPage; i++) {
+		if (_SwapBlockGetAddress(i) != slot + (i - page)
+			|| LookupPage((off_t)i << PAGE_SHIFT) != NULL) {
+			break;
+		}
+		end += B_PAGE_SIZE;
+	}
 }
 
 
@@ -1313,6 +1547,42 @@ VMAnonymousCache::_SwapBlockGetAddress(off_t pageIndex)
 	}
 
 	return slotIndex;
+}
+
+
+/*!	Returns how many pages from \a pageIndex on, \a maxCount at most, have
+	adjacent swap slots, the first of them in \a _slotIndex; or how many have
+	none, if that is \c SWAP_SLOT_NONE.
+	Looks at one swap block at a time, so the run can go on behind it.
+*/
+uint32
+VMAnonymousCache::_SwapBlockGetRun(off_t pageIndex, uint32 maxCount,
+	swap_addr_t& _slotIndex)
+{
+	ReadLocker locker(sSwapHashLock);
+
+	uint32 blockIndex = pageIndex & SWAP_BLOCK_MASK;
+	maxCount = std::min(maxCount, SWAP_BLOCK_PAGES - blockIndex);
+
+	swap_hash_key key = { this, pageIndex };
+	swap_block* swap = sSwapHashTable.Lookup(key);
+	if (swap == NULL) {
+		_slotIndex = SWAP_SLOT_NONE;
+		return maxCount;
+	}
+
+	_slotIndex = swap->swap_slots[blockIndex];
+	uint32 count = 1;
+	while (count < maxCount) {
+		swap_addr_t slotIndex = swap->swap_slots[blockIndex + count];
+		if (slotIndex != (_slotIndex == SWAP_SLOT_NONE
+				? SWAP_SLOT_NONE : _slotIndex + count)) {
+			break;
+		}
+		count++;
+	}
+
+	return count;
 }
 
 
@@ -1614,6 +1884,7 @@ swap_file_add(const char* path)
 
 	mutex_lock(&sAvailableSwapSpaceLock);
 	sAvailableSwapSpace += (off_t)pageCount * B_PAGE_SIZE;
+	sTotalSwapSpace += (off_t)pageCount * B_PAGE_SIZE;
 	mutex_unlock(&sAvailableSwapSpaceLock);
 
 	vm_unreserve_memory_or_swap((off_t)pageCount * B_PAGE_SIZE);
@@ -1660,6 +1931,7 @@ swap_file_delete(const char* path)
 
 	mutex_lock(&sAvailableSwapSpaceLock);
 	sAvailableSwapSpace -= swapFileSize * B_PAGE_SIZE;
+	sTotalSwapSpace -= swapFileSize * B_PAGE_SIZE;
 	mutex_unlock(&sAvailableSwapSpaceLock);
 
 	truncate(path, 0);
@@ -1705,6 +1977,7 @@ swap_init(void)
 	// init available swap space
 	mutex_init(&sAvailableSwapSpaceLock, "avail swap space");
 	sAvailableSwapSpace = 0;
+	sTotalSwapSpace = 0;
 
 	add_debugger_command_etc("swap", &dump_swap_info,
 		"Print infos about the swap usage",
@@ -1784,6 +2057,11 @@ swap_init_post_modules()
 			// Memory under 1GB? double the swap
 			swapSize *= 2;
 		}
+		// With a lot of memory, as much swap space again would only take
+		// room on the disk: a system that has gigabytes in swap is not usable
+		// any more, long before all of it is used.
+		if (swapSize > kMaxAutomaticSwapSize)
+			swapSize = kMaxAutomaticSwapSize;
 		// Automatic swap defaults to the boot device
 		swapDeviceID = gBootDevice;
 	}
@@ -1893,9 +2171,19 @@ swap_init_post_modules()
 
 
 //! Used by page daemon to free swap space.
+/*!	Frees the swap space of a page that is in memory and in use again, if swap
+	space is getting short. As long as it isn't, the page better keeps its
+	copy there: unless it is changed, it can be paged out again without
+	writing it, and pages written together stay together.
+*/
 bool
 swap_free_page_swap_space(vm_page* page)
 {
+	if (atomic_get64(&sAvailableSwapSpace)
+			> atomic_get64(&sTotalSwapSpace) / 2) {
+		return false;
+	}
+
 	VMAnonymousCache* cache = dynamic_cast<VMAnonymousCache*>(page->Cache());
 	if (cache == NULL)
 		return false;
