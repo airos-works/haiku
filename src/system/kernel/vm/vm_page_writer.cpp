@@ -1156,16 +1156,13 @@ private:
 		waited for (for a while), rather than left behind: for those who need
 		the pages to be on disk. Not when the caller has pages of the cache
 		busy itself.
-	\param markedOnly Write only pages already known to be modified, without
-		asking the translation maps of all their mappings.
 	\return The first write error, \c B_OK when all pages could be written.
 */
 status_t
 vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
-	uint32 endPage, bool waitForBusyPages, bool markedOnly)
+	uint32 endPage, bool waitForBusyPages)
 {
-	if (!markedOnly)
-		cache->CheckMappingsMayBeModified();
+	cache->CheckMappingsMayBeModified();
 	if (cache->page_count == 0 || !cache->MayHaveModifiedPages())
 		return B_OK;
 
@@ -1240,7 +1237,7 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 						cache->PageModified(page);
 					}
 				} else if (page->State() == PAGE_STATE_MODIFIED
-					|| (markedOnly || !cache->MappingsMayBeModified()
+					|| (!cache->MappingsMayBeModified()
 						? page->modified : vm_test_map_modification(page))) {
 					DEBUG_PAGE_ACCESS_START(page);
 					if (page->State() != PAGE_STATE_MODIFIED

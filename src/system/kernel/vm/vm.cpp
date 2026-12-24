@@ -3005,22 +3005,13 @@ delete_area(VMAddressSpace* addressSpace, VMArea* area,
 			deletingAddressSpace, ignoreTopCachePageFlags);
 	}
 
-	if (!area->cache->temporary) {
-		// UnmapArea() has moved the area's modified flags to its pages, so
-		// write back only the area's range, and only the pages marked
-		// modified. Pages still mapped elsewhere are written when those
-		// mappings go, or by the page writer. Asking every mapping of every
-		// page of the whole cache made each unmap cost O(pages * mappings).
-		// (the pages someone has busy go to the page writer: we may hold
-		// the lock of the address space they are being copied to)
-		VMCache* cache = area->cache;
-		cache->Lock();
-		vm_page_write_modified_page_range(cache,
-			area->cache_offset >> PAGE_SHIFT,
-			(area->cache_offset + area->Size() + B_PAGE_SIZE - 1) >> PAGE_SHIFT,
-			false, true);
-		cache->Unlock();
-	}
+	// UnmapArea() has moved the area's modified flags to its pages. Those of a
+	// file that nobody has mapped any more are in the queue of the page writer
+	// now, like the ones write() has changed, and fsync() finds them. Don't
+	// write them back here: the address space is locked, and the locks of file
+	// systems and disks that would need can belong to someone who waits for it.
+	// An I/O scheduler, for example, needs it to unlock the buffer of a read()
+	// of the same program, and until then the whole disk stands still.
 
 	uint32 allocationFlags = addressSpace == VMAddressSpace::Kernel()
 		? HEAP_DONT_WAIT_FOR_MEMORY | HEAP_DONT_LOCK_KERNEL_SPACE : 0;
