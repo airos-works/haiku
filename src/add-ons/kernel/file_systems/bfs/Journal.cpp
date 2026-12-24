@@ -417,6 +417,7 @@ Journal::Journal(Volume* volume)
 	fUnwrittenTransactions(0),
 	fUnwrittenSince(0),
 	fIdleFlushRequested(0),
+	fDurableLogStart(volume->LogStart()),
 	fHasSubtransaction(false),
 	fSeparateSubTransactions(false)
 {
@@ -626,6 +627,10 @@ Journal::ReplayLog()
 	}
 
 	PRINT(("replaying worked fine!\n"));
+
+	// The blocks must be on the medium before the log no longer has them.
+	_FlushDriveCache();
+
 	fVolume->SuperBlock().log_start = HOST_ENDIAN_TO_BFS_INT64(logEnd);
 	fVolume->SuperBlock().log_end = HOST_ENDIAN_TO_BFS_INT64(logEnd);
 	fVolume->LogStart() = logEnd;
@@ -633,7 +638,12 @@ Journal::ReplayLog()
 	fVolume->SuperBlock().flags = HOST_ENDIAN_TO_BFS_INT32(
 		SUPER_BLOCK_DISK_CLEAN);
 
-	return fVolume->WriteSuperBlock();
+	status_t status = fVolume->WriteSuperBlock();
+	if (status == B_OK) {
+		_FlushDriveCache();
+		fDurableLogStart = logEnd;
+	}
+	return status;
 }
 
 
@@ -654,6 +664,27 @@ bool
 Journal::CurrentTransactionTooLarge() const
 {
 	return CurrentTransactionSize() >= fLogSize;
+}
+
+
+/*!	Makes the drive write its own cache: what was written to it before is on
+	the medium afterwards.
+*/
+void
+Journal::_FlushDriveCache()
+{
+	// If that call fails, we can't do anything about it anyway
+	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
+}
+
+
+/*!	Like FreeLogBlocks(), but as the superblock on the medium has it. */
+uint32
+Journal::_DurableFreeLogBlocks() const
+{
+	return fDurableLogStart <= fVolume->LogEnd()
+		? fLogSize - fVolume->LogEnd() + fDurableLogStart
+		: fDurableLogStart - fVolume->LogEnd();
 }
 
 
@@ -679,6 +710,17 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 
 	mutex_lock(&journal->fEntriesLock);
 
+	bool flushed = false;
+	while (!flushed && logEntry == journal->fEntries.First()) {
+		// This takes the entry out of the log, and with it those behind it
+		// that were finished earlier. The drive may still have their blocks
+		// only in its cache, and could write the superblock first.
+		mutex_unlock(&journal->fEntriesLock);
+		journal->_FlushDriveCache();
+		flushed = true;
+		mutex_lock(&journal->fEntriesLock);
+	}
+
 	if (logEntry == journal->fEntries.First()) {
 		LogEntry* next = journal->fEntries.GetNext(logEntry);
 		if (next != NULL) {
@@ -696,11 +738,11 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 
 	journal->fUsed -= logEntry->Length();
 	journal->fEntries.Remove(logEntry);
-	mutex_unlock(&journal->fEntriesLock);
 
 	delete logEntry;
 
-	// update the superblock, and change the disk's state, if necessary
+	// Update the superblock, and change the disk's state, if necessary. This
+	// needs the lock, too: _WriteTransactionToLog() changes the same fields.
 
 	if (update) {
 		if (superBlock.log_start == superBlock.log_end)
@@ -714,6 +756,8 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 
 		journal->fVolume->LogStart() = superBlock.LogStart();
 	}
+
+	mutex_unlock(&journal->fEntriesLock);
 }
 
 
@@ -871,6 +915,15 @@ Journal::_WriteTransactionToLog()
 		}
 	}
 
+	// The space of finished entries can be used again only when the superblock
+	// that says so is on the medium: until then a crash replays the log from
+	// the old start.
+	if (runArrays.LogEntryLength() >= _DurableFreeLogBlocks()) {
+		int32 logStart = fVolume->LogStart();
+		_FlushDriveCache();
+		fDurableLogStart = logStart;
+	}
+
 	// Write log entries to disk
 
 	int32 maxVecs = runArrays.MaxArrayLength() + 1;
@@ -957,7 +1010,18 @@ Journal::_WriteTransactionToLog()
 	logEntry->SetTransactionID(fTransactionID);
 #endif
 
-	// Update the log end pointer in the superblock
+	// The entry must be on the medium before the superblock refers to it. The
+	// drive can write its cache in any order: with only the superblock written,
+	// a crash would replay the old contents of this part of the log.
+	_FlushDriveCache();
+
+	// Update the log end pointer in the superblock. The entry has to be in the
+	// list as soon as the log end includes it: when the entry before it is
+	// finished meanwhile, _TransactionWritten() would otherwise see an empty
+	// list, move the log start to the new log end, and with that drop this
+	// entry from the log before its blocks are written.
+
+	mutex_lock(&fEntriesLock);
 
 	fVolume->SuperBlock().flags = SUPER_BLOCK_DISK_DIRTY;
 	fVolume->SuperBlock().log_end = HOST_ENDIAN_TO_BFS_INT64(logPosition);
@@ -967,18 +1031,19 @@ Journal::_WriteTransactionToLog()
 	fVolume->LogEnd() = logPosition;
 	T(LogEntry(logEntry, fVolume->LogEnd(), true));
 
+	fEntries.Add(logEntry);
+	fUsed += logEntry->Length();
+
+	mutex_unlock(&fEntriesLock);
+
 	// We need to flush the drives own cache here to ensure
 	// disk consistency.
-	// If that call fails, we can't do anything about it anyway
-	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
+	int32 writtenLogStart = fVolume->LogStart();
+	_FlushDriveCache();
+	fDurableLogStart = writtenLogStart;
 
 	// at this point, we can finally end the transaction - we're in
 	// a guaranteed valid state
-
-	mutex_lock(&fEntriesLock);
-	fEntries.Add(logEntry);
-	fUsed += logEntry->Length();
-	mutex_unlock(&fEntriesLock);
 
 	if (detached) {
 		fTransactionID = cache_detach_sub_transaction(fVolume->BlockCache(),

@@ -70,6 +70,8 @@ private:
 								void* _journal);
 	static	status_t		_LogFlusher(void* _journal);
 			void			_SetUnwrittenTransactions(int32 count);
+			void			_FlushDriveCache();
+			uint32			_DurableFreeLogBlocks() const;
 
 private:
 			Volume*			fVolume;
@@ -82,6 +84,9 @@ private:
 			bigtime_t		fUnwrittenSince;
 				// when the oldest of them was done, 0 without any
 			int32			fIdleFlushRequested;
+			int32			fDurableLogStart;
+				// the log start of a superblock that has reached the medium,
+				// guarded by fLock
 			mutex			fEntriesLock;
 			LogEntryList	fEntries;
 			bigtime_t		fTimestamp;
