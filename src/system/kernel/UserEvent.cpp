@@ -150,12 +150,18 @@ TeamSignalEvent::DoDPC(DPCQueue* queue)
 	InterruptsSpinLocker locker(fTeam->signal_lock);
 	status_t error = send_signal_to_team_locked(fTeam, fSignal->Number(),
 		fSignal, B_DO_NOT_RESCHEDULE);
-	locker.Unlock();
-	fTeam->ReleaseReference();
 
 	// There are situations (for certain signals), in which
 	// send_signal_to_team_locked() succeeds without queuing the signal.
-	if (error != B_OK || !fSignal->IsPending())
+	// When it was queued, who handles it marks it unused. To be found out with
+	// the lock held: once it has been dequeued it isn't pending either, and
+	// marked unused twice, it would be fired and queued again in between, and
+	// then once more while it is in the queue.
+	const bool queued = error == B_OK && fSignal->IsPending();
+	locker.Unlock();
+	fTeam->ReleaseReference();
+
+	if (!queued)
 		fSignal->SetUnused();
 
 	// We're no longer queued in the DPC queue, so we can be reused.
@@ -220,13 +226,14 @@ ThreadSignalEvent::DoDPC(DPCQueue* queue)
 	SpinLocker locker(fThread->team->signal_lock);
 	status_t error = send_signal_to_thread_locked(fThread, fSignal->Number(),
 		fSignal, B_DO_NOT_RESCHEDULE);
+
+	// see TeamSignalEvent::DoDPC()
+	const bool queued = error == B_OK && fSignal->IsPending();
 	locker.Unlock();
 	teamLocker.Unlock();
 	fThread->ReleaseReference();
 
-	// There are situations (for certain signals), in which
-	// send_signal_to_team_locked() succeeds without queuing the signal.
-	if (error != B_OK || !fSignal->IsPending())
+	if (!queued)
 		fSignal->SetUnused();
 
 	// We're no longer queued in the DPC queue, so we can be reused.
