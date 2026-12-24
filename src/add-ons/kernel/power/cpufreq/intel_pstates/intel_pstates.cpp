@@ -17,11 +17,15 @@
 #include <smp.h>
 #include <util/AutoLock.h>
 
+#include "pstate_policy.h"
+
 
 #define INTEL_PSTATES_MODULE_NAME	CPUFREQ_MODULES_PREFIX "/intel_pstates/v1"
 
 
-const int kMinimalInterval = 50000;
+// Don't lower the P-state again sooner than this after a change (us). It is
+// raised at once.
+const bigtime_t kMinimalInterval = 50000;
 
 static uint16 sMinPState;
 static uint16 sMaxPState;
@@ -43,9 +47,6 @@ struct CPUEntry {
 	uint16		fCurrentPState;
 
 	bigtime_t	fLastUpdate;
-
-	uint64		fPrevAperf;
-	uint64		fPrevMperf;
 } CACHE_LINE_ALIGN;
 static CPUEntry* sCPUEntries;
 
@@ -78,29 +79,6 @@ pstates_set_scheduler_mode(scheduler_mode mode)
 }
 
 
-static int
-measure_pstate(CPUEntry* entry)
-{
-	InterruptsLocker locker;
-
-	uint64 mperf = x86_read_msr(IA32_MSR_MPERF);
-	uint64 aperf = x86_read_msr(IA32_MSR_APERF);
-
-	locker.Unlock();
-
-	if (mperf == 0 || mperf == entry->fPrevMperf)
-		return sMinPState;
-
-	int oldPState = sMaxPState * (aperf - entry->fPrevAperf)
-		/ (mperf - entry->fPrevMperf);
-	oldPState = min_c(max_c(oldPState, sMinPState), sBoostPState);
-	entry->fPrevAperf = aperf;
-	entry->fPrevMperf = mperf;
-
-	return oldPState;
-}
-
-
 static inline void
 set_pstate(uint16 pstate)
 {
@@ -116,24 +94,33 @@ set_pstate(uint16 pstate)
 }
 
 
+static inline pstate_limits
+get_limits()
+{
+	return (pstate_limits){ sMinPState, sMaxPState, sBoostPState };
+}
+
+
+/*!	This used to go a fifth of the way from the measured P-state to the
+	highest one, rounded down, every 50 ms. A busy thread waited 0.4 s for its
+	clock, and the last four steps (3.0 to 3.3 GHz on a Xeon E5-2670) were
+	never asked for.
+*/
 static status_t
 pstates_increase_performance(int delta)
 {
-	CPUEntry* entry = &sCPUEntries[smp_get_current_cpu()];
-
 	if (sHWPActive)
 		return B_NOT_SUPPORTED;
 
-	if (system_time() - entry->fLastUpdate < kMinimalInterval)
+	if (delta <= 0) {
+		// just at the target, or scheduler_update_policy() asking whether
+		// there is anything to call
 		return B_OK;
+	}
 
-	int pState = measure_pstate(entry);
-	pState += (sBoostPState - pState) * delta / kCPUPerformanceScaleMax;
-
-	if (sAvoidBoost && pState < (sMaxPState + sBoostPState) / 2)
-		pState = min_c(pState, sMaxPState);
-
-	set_pstate(pState);
+	CPUEntry* entry = &sCPUEntries[smp_get_current_cpu()];
+	set_pstate(pstate_policy_raise(get_limits(), entry->fCurrentPState, delta,
+		sAvoidBoost));
 	return B_OK;
 }
 
@@ -141,16 +128,17 @@ pstates_increase_performance(int delta)
 static status_t
 pstates_decrease_performance(int delta)
 {
-	CPUEntry* entry = &sCPUEntries[smp_get_current_cpu()];
-
 	if (sHWPActive)
 		return B_NOT_SUPPORTED;
 
-	if (system_time() - entry->fLastUpdate < kMinimalInterval)
-		return B_OK;
+	CPUEntry* entry = &sCPUEntries[smp_get_current_cpu()];
+	int pState = pstate_policy_lower(get_limits(), entry->fCurrentPState,
+		delta, sAvoidBoost);
 
-	int pState = measure_pstate(entry);
-	pState -= (pState - sMinPState) * delta / kCPUPerformanceScaleMax;
+	if (pState < entry->fCurrentPState
+		&& system_time() - entry->fLastUpdate < kMinimalInterval) {
+		return B_OK;
+	}
 
 	set_pstate(pState);
 	return B_OK;
@@ -229,10 +217,8 @@ set_normal_pstate(void* /* dummy */, int cpu)
 			x86_write_msr(IA32_MSR_HWP_REQUEST_PKG, hwpRequest);
 		} else
 			x86_write_msr(IA32_MSR_HWP_REQUEST, hwpRequest);
-	} else {
-		measure_pstate(&sCPUEntries[cpu]);
+	} else
 		set_pstate(sMaxPState);
-	}
 }
 
 
@@ -242,6 +228,8 @@ init_pstates()
 	if (!x86_check_feature(IA32_FEATURE_MSR, FEATURE_COMMON))
 		return B_ERROR;
 
+	// Every processor this is for has these counters. Without them it is most
+	// likely a virtual one, which has no P-states to set.
 	if (!x86_check_feature(IA32_FEATURE_APERFMPERF, FEATURE_6_ECX))
 		return B_ERROR;
 
@@ -257,6 +245,12 @@ init_pstates()
 		&& sHWPEPP);
 	sMinPState = (platformInfo >> 40) & 0xff;
 	sMaxPState = (platformInfo >> 8) & 0xff;
+	if (sMaxPState == 0) {
+		// A hypervisor answers this register with 0. It may not know the next
+		// one at all, and reading it would be a general protection fault.
+		dprintf("no Intel P-States: the base clock ratio is 0\n");
+		return B_ERROR;
+	}
 	sBoostPState
 		= max_c(x86_read_msr(IA32_MSR_TURBO_RATIO_LIMIT) & 0xff, sMaxPState);
 	/* x86_check_feature(IA32_FEATURE_HWP_PLR, FEATURE_6_EAX)) */
@@ -266,7 +260,7 @@ init_pstates()
 		", boost %" B_PRIu16 "%s\n", sMinPState, sMaxPState, sBoostPState,
 		sHWPActive ? ", HWP active" : "");
 
-	if (sMaxPState <= sMinPState || sMaxPState == 0) {
+	if (sMaxPState <= sMinPState) {
 		dprintf("unexpected or invalid Intel P-States limits, aborting\n");
 		return B_ERROR;
 	}
