@@ -843,6 +843,25 @@ intersect_area(VMArea* area, addr_t& address, addr_t& size, addr_t& offset)
 }
 
 
+/*!	Returns a page of the given range of \a cache that is busy, or \c NULL.
+	The cache must be locked.
+*/
+static vm_page*
+find_busy_page(VMCache* cache, page_num_t firstPage, page_num_t endPage)
+{
+	VMCachePagesTree::Iterator it
+		= cache->pages.GetIterator(firstPage, true, true);
+	while (vm_page* page = it.Next()) {
+		if (page->cache_offset >= endPage)
+			break;
+		if (page->busy)
+			return page;
+	}
+
+	return NULL;
+}
+
+
 /*!	Cuts a piece out of an area. If the given cut range covers the complete
 	area, it is deleted. If it covers the beginning or the end, the area is
 	resized accordingly. If the range covers some part in the middle of the
@@ -852,10 +871,14 @@ intersect_area(VMArea* area, addr_t& address, addr_t& size, addr_t& offset)
 	to the second area.
 	The address space must be write locked.
 	The caller must ensure that no part of the given range is wired.
+	\param locker If given, the function may have to wait for the I/O of a page
+		before it has changed anything. It unlocks this then, waits, and returns
+		\c B_BUSY: the caller has to lock it and to look at its areas again.
 */
 static status_t
 cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
-	addr_t size, VMArea** _secondArea, bool kernel)
+	addr_t size, VMArea** _secondArea, bool kernel,
+	AddressSpaceWriteLocker* locker)
 {
 	addr_t offset;
 	if (!intersect_area(area, address, size, offset))
@@ -1005,6 +1028,32 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 	const addr_t secondSize = area->Size() - offset - size;
 	const off_t secondCacheOffset = area->cache_offset + (secondBase - area->Base());
 
+	const page_num_t cutPage = (area->cache_offset + offset) >> PAGE_SHIFT;
+	const page_num_t secondPage = secondCacheOffset >> PAGE_SHIFT;
+	bool splitCache = onlyCacheUser;
+	if (splitCache) {
+		// The pages behind the cut move to a cache of their own below. Not
+		// while they are read from or written to swap space: who does that
+		// goes on with the old cache. It would enter the swap slot there, and
+		// the page, clean now but without a copy anywhere, could be dropped.
+		// (Resize() would wait for those that are cut out.)
+		vm_page* busyPage = find_busy_page(cache, cutPage,
+			secondPage + (secondSize >> PAGE_SHIFT));
+		if (busyPage != NULL && locker != NULL) {
+			// Not with the address space locked: the I/O scheduler may need
+			// that to unlock the buffer of another request, before it gets to
+			// ours.
+			cacheChainLocker.Unlock(cache);
+			locker->Unlock();
+			cache->WaitForPageEvents(busyPage, PAGE_EVENT_NOT_BUSY, false);
+			cache->ReleaseRef();
+			return B_BUSY;
+		}
+
+		// Without waiting the two areas have to share the cache.
+		splitCache = busyPage == NULL;
+	}
+
 	// Unmap the cut range only. The pages behind it stay mapped and move to
 	// the second area below: an I/O may have them wired (lock_memory_etc())
 	// and find them through the page tables while it runs.
@@ -1041,7 +1090,7 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 	VMArea* secondArea;
 	AutoLocker<VMCache> secondCacheLocker;
 
-	if (onlyCacheUser) {
+	if (splitCache) {
 		// Create a new cache for the second area.
 		VMCache* secondCache;
 		error = VMCacheFactory::CreateAnonymousCache(secondCache,
@@ -1203,6 +1252,15 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 		free_etc(areaOldProtections, allocationFlags);
 	}
 
+	if (onlyCacheUser && !splitCache) {
+		// Nobody else needs what was in the cut range. Discard() would wait
+		// for busy pages: then leave it to the end of the cache.
+		cacheChainLocker.Unlock(cache);
+		cacheChainLocker.SetTo(cache);
+		if (find_busy_page(cache, cutPage, secondPage) == NULL)
+			cache->Discard(area->cache_offset + offset, size);
+	}
+
 	if (_secondArea != NULL)
 		*_secondArea = secondArea;
 
@@ -1213,10 +1271,12 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 /*!	Deletes or cuts all areas in the given address range.
 	The address space must be write-locked.
 	The caller must ensure that no part of the given range is wired.
+	\param locker See cut_area(). When this returns \c B_BUSY, areas in the
+		range may be gone already.
 */
-status_t
-vm_unmap_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size,
-	bool kernel)
+static status_t
+unmap_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size,
+	bool kernel, AddressSpaceWriteLocker* locker)
 {
 	size = PAGE_ALIGN(size);
 
@@ -1240,7 +1300,7 @@ vm_unmap_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size
 		VMArea* area = it.Next();) {
 
 		status_t error = cut_area(addressSpace, area, address, size, NULL,
-			kernel);
+			kernel, locker);
 		if (error != B_OK)
 			return error;
 			// Failing after already messing with areas is ugly, but we
@@ -1248,6 +1308,18 @@ vm_unmap_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size
 	}
 
 	return B_OK;
+}
+
+
+/*!	Deletes or cuts all areas in the given address range.
+	The address space must be write-locked, and stays so.
+	The caller must ensure that no part of the given range is wired.
+*/
+status_t
+vm_unmap_address_range(VMAddressSpace* addressSpace, addr_t address, addr_t size,
+	bool kernel)
+{
+	return unmap_address_range(addressSpace, address, size, kernel, NULL);
 }
 
 
@@ -7062,17 +7134,28 @@ _user_unmap_memory(void* _address, size_t size)
 		return B_BAD_ADDRESS;
 	}
 
-	// Write lock the address space and ensure the address range is not wired.
-	AddressSpaceWriteLocker locker;
-	do {
-		status_t status = locker.SetTo(team_get_current_team_id());
-		if (status != B_OK)
-			return status;
-	} while (wait_if_address_range_is_wired(locker.AddressSpace(), address,
-			size, &locker));
+	// When memory is short, there may always be some page of a large area that
+	// is just being read or written. So don't wait for them for ever.
+	static const int32 kMaxWaits = 50;
 
-	// unmap
-	return vm_unmap_address_range(locker.AddressSpace(), address, size, false);
+	for (int32 waits = 0; ; waits++) {
+		// Write lock the address space and ensure the address range is not
+		// wired.
+		AddressSpaceWriteLocker locker;
+		do {
+			status_t status = locker.SetTo(team_get_current_team_id());
+			if (status != B_OK)
+				return status;
+		} while (wait_if_address_range_is_wired(locker.AddressSpace(), address,
+				size, &locker));
+
+		// unmap
+		const bool mayWait = waits < kMaxWaits;
+		status_t status = unmap_address_range(locker.AddressSpace(), address,
+			size, false, mayWait ? &locker : NULL);
+		if (status != B_BUSY || !mayWait)
+			return status;
+	}
 }
 
 
