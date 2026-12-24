@@ -184,8 +184,10 @@ protected:
 			generic_size_t		fOriginalLength;
 			generic_size_t		fTransferredBytes;
 			generic_size_t		fBlockSize;
+			uint32				fSavedVecLength;
+									// a bounce buffer vec can be larger than
+									// 64 KiB
 			uint16				fSavedVecIndex;
-			uint16				fSavedVecLength;
 			uint8				fPhase;
 			bool				fPartialBegin;
 			bool				fPartialEnd;
