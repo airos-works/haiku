@@ -632,7 +632,10 @@ CoreEntry::_UpdateLoad(bool forceUpdate)
 	if (intervalEnded) {
 		WriteSpinLocker locker(fLoadLock);
 
-		newKey = intervalSkipped ? fCurrentLoad : GetLoad();
+		// (Both per processor. fCurrentLoad alone counted a core with two of
+		// them for up to twice as busy as it was, after a pause.)
+		newKey = intervalSkipped ? fCurrentLoad / fCPUCount
+			: GetRequestedLoad();
 
 		ASSERT(fCurrentLoad >= 0);
 		ASSERT(fLoad >= fCurrentLoad);
@@ -641,7 +644,7 @@ CoreEntry::_UpdateLoad(bool forceUpdate)
 		fLoadMeasurementEpoch++;
 		fLastLoadUpdate = now;
 	} else
-		newKey = GetLoad();
+		newKey = GetRequestedLoad();
 
 	int32 oldKey = CoreLoadHeap::GetKey(this);
 

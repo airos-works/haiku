@@ -214,6 +214,9 @@ private:
 						friend class DebugDumper;
 } CACHE_LINE_ALIGN;
 
+// The cores by what their threads ask of each of their processors
+// (GetRequestedLoad()), which can be more than all of it: with more busy
+// threads than processors, the cores with the fewest come first.
 class CoreLoadHeap : public MinMaxHeap<CoreEntry, int32> {
 public:
 										CoreLoadHeap() { }
