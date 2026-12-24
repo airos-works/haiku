@@ -379,7 +379,8 @@ AutoMounter::AutoMounter()
 	fNormalMode(kRestorePreviousVolumes),
 	fRemovableMode(kAllVolumes),
 	fEjectWhenUnmounting(true),
-	fTrimVolumes(true),
+	fTrimVolumes(false),
+		// (until it has been checked on real disks, airos-works/haiku#456)
 	fNetworkShares(NULL),
 	fVolumeTrimmer(NULL)
 {
