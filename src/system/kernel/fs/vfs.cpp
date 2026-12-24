@@ -4909,10 +4909,15 @@ vfs_get_vnode_cache(struct vnode* vnode, VMCache** _cache, bool allocate)
 			vnode->Unlock();
 			rw_lock_read_unlock(&sVnodeLock);
 
-			status = vm_create_vnode_cache(vnode, queue, &vnode->cache);
+			VMCache* cache = NULL;
+			status = vm_create_vnode_cache(vnode, queue, &cache);
 
 			rw_lock_read_lock(&sVnodeLock);
 			vnode->Lock();
+			if (status == B_OK) {
+				// (fs_sync() looks at it without the vnode's lock)
+				atomic_pointer_set(&vnode->cache, cache);
+			}
 			vnode->SetBusy(wasBusy);
 		} else
 			status = B_BAD_VALUE;
@@ -4945,7 +4950,7 @@ vfs_set_vnode_cache(struct vnode* vnode, VMCache* _cache)
 	if (vnode->cache != NULL) {
 		status = B_NOT_ALLOWED;
 	} else {
-		vnode->cache = _cache;
+		atomic_pointer_set(&vnode->cache, _cache);
 		_cache->AcquireRef();
 	}
 
@@ -8698,9 +8703,29 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 }
 
 
+/*!	Whether sync() has to care about a vnode's cache. The cache is not waited
+	for: this is called with locks held that may be waited for with the cache's
+	lock held.
+*/
+static bool
+cache_may_have_modified_pages(VMCache* cache)
+{
+	if (!cache->TryLock())
+		return true;
+
+	const bool result = cache->page_count > 0
+		&& cache->MayHaveModifiedPages();
+
+	cache->Unlock();
+	return result;
+}
+
+
 static status_t
 fs_sync(dev_t device)
 {
+	static const int32 kMaxVnodesPerLock = 256;
+
 	struct fs_mount* mount;
 	status_t status = get_mount(device, &mount);
 	if (status != B_OK)
@@ -8715,16 +8740,14 @@ fs_sync(dev_t device)
 	status_t pagesStatus = B_OK;
 
 	while (true) {
-		WriteLocker locker(sVnodeLock);
-			// Note: That's the easy way. Which is probably OK for sync(),
-			// since it's a relatively rare call and doesn't need to allow for
-			// a lot of concurrency. Using a read lock would be possible, but
-			// also more involved, since we had to lock the individual nodes
-			// and take care of the locking order, which we might not want to
-			// do while holding fs_mount::lock.
+		// The read lock keeps vnodes that are not busy from being freed: that
+		// starts with making them busy, and before their cache goes the write
+		// lock is needed. It is given back every now and then, since those who
+		// wait for it as writers keep everybody else waiting, too.
+		ReadLocker locker(sVnodeLock);
 
 		// synchronize access to vnode list
-		mutex_lock(&mount->lock);
+		MutexLocker mountLocker(mount->lock);
 
 		struct vnode* vnode;
 		if (!marker.IsRemoved()) {
@@ -8734,26 +8757,36 @@ fs_sync(dev_t device)
 		} else
 			vnode = mount->vnodes.First();
 
-		while (vnode != NULL && (vnode->cache == NULL
-			|| vnode->IsRemoved() || vnode->IsBusy())) {
-			// TODO: we could track writes (and writable mapped vnodes)
-			//	and have a simple flag that we could test for here
+		// Most vnodes have nothing to write: find the next one that may have.
+		bool found = false;
+		int32 maxVnodesToSee = kMaxVnodesPerLock;
+		struct vnode* lastSeen = NULL;
+		while (vnode != NULL && maxVnodesToSee-- > 0) {
+			lastSeen = vnode;
+			VMCache* cache = atomic_pointer_get(&vnode->cache);
+			if (cache != NULL && !vnode->IsRemoved() && !vnode->IsBusy()
+				&& cache_may_have_modified_pages(cache)) {
+				found = true;
+				break;
+			}
 			vnode = mount->vnodes.GetNext(vnode);
 		}
-
-		if (vnode != NULL) {
-			// insert marker vnode again
-			mount->vnodes.InsertBefore(mount->vnodes.GetNext(vnode), &marker);
-			marker.SetRemoved(false);
-		}
-
-		mutex_unlock(&mount->lock);
 
 		if (vnode == NULL)
 			break;
 
-		vnode = lookup_vnode(mount->id, vnode->id);
-		if (vnode == NULL || vnode->IsBusy())
+		// insert marker vnode again
+		mount->vnodes.InsertBefore(mount->vnodes.GetNext(lastSeen), &marker);
+		marker.SetRemoved(false);
+
+		// (a vnode's lock must not be waited for with the mount's lock held)
+		mountLocker.Unlock();
+
+		if (!found)
+			continue;
+
+		AutoLocker<Vnode> nodeLocker(vnode);
+		if (vnode->IsBusy() || vnode->IsRemoved())
 			continue;
 
 		if (inc_vnode_ref_count(vnode) == 0) {
@@ -8761,6 +8794,7 @@ fs_sync(dev_t device)
 			vnode_used(vnode);
 		}
 
+		nodeLocker.Unlock();
 		locker.Unlock();
 
 		if (vnode->cache != NULL && !vnode->IsRemoved()) {
