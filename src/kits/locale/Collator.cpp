@@ -19,6 +19,7 @@
 #include <Message.h>
 
 #include <unicode/coll.h>
+#include <unicode/stringpiece.h>
 #include <unicode/tblcoll.h>
 
 
@@ -180,7 +181,9 @@ BCollator::Compare(const char* s1, const char* s2) const
 
 	// TODO : handle fIgnorePunctuation
 	UErrorCode error = U_ZERO_ERROR;
-	return fICUCollator->compare(s1, s2, error);
+	return fICUCollator->compareUTF8(StringPiece(s1), StringPiece(s2), error);
+		// reads the UTF-8 as it is; compare() would first convert both
+		// strings to UTF-16, whole, in newly allocated buffers when long
 }
 
 

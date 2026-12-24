@@ -40,8 +40,14 @@ Application ICUTest :
 	ICUTest.cpp :
 	be [ TargetLibsupc++ ] [ BuildFeatureAttribute icu : libraries ] ;
 
-Includes [ FGristFiles DateFormatCacheTest.cpp ]
+Includes [ FGristFiles CollatorOrderTest.cpp DateFormatCacheTest.cpp ]
 	: [ BuildFeatureAttribute icu : headers ] ;
+
+SimpleTest collator_order_test :
+	CollatorOrderTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+		[ BuildFeatureAttribute icu : libraries ]
+	;
 
 SimpleTest date_format_cache_test :
 	DateFormatCacheTest.cpp
