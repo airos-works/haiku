@@ -28,6 +28,12 @@
 #include <AccessibilityPrivate.h>
 
 
+namespace BPrivate {
+	extern int32 gListItemLayoutChanges;
+		// in ListItem.cpp
+}
+
+
 struct track_data {
 	BPoint		drag_start;
 	int32		item_index;
@@ -212,9 +218,30 @@ BListView::Draw(BRect updateRect)
 		return;
 
 	BRect itemFrame(0, 0, Bounds().right, -1);
-	for (int i = 0; i < count; i++) {
+
+	// Skip the items above the update rect
+	int32 first = 0;
+	const bool topsAreRight = _ItemTopsAreRight();
+	if (topsAreRight) {
+		int32 high = count;
+		while (first < high) {
+			const int32 middle = first + (high - first) / 2;
+			if (ItemAt(middle)->Bottom() < updateRect.top)
+				first = middle + 1;
+			else
+				high = middle;
+		}
+		if (first == count)
+			return;
+		itemFrame.top = ItemAt(first)->Top();
+	}
+
+	for (int32 i = first; i < count; i++) {
 		BListItem* item = ItemAt(i);
 		itemFrame.bottom = itemFrame.top + ceilf(item->Height()) - 1;
+
+		if (topsAreRight && itemFrame.top > updateRect.bottom)
+			break;
 
 		if (itemFrame.Intersects(updateRect))
 			DrawItem(item, itemFrame);
@@ -1658,6 +1685,10 @@ BListView::_InitObject(list_view_type type)
 	fSelectMessage = NULL;
 	fScrollView = NULL;
 
+	fCheckedLayoutChanges = 0;
+	fCheckedItemCount = -1;
+	fItemTopsAreRight = false;
+
 	fTrack = new track_data;
 	fTrack->drag_start = B_ORIGIN;
 	fTrack->item_index = -1;
@@ -2167,6 +2198,39 @@ BListView::_RecalcItemTops(int32 start, int32 end)
 		item->SetTop(top);
 		top += ceilf(item->Height());
 	}
+}
+
+
+/*!	Whether the items lie one below the other, each where its Top() says.
+
+	That is not so after a program has changed the height of an item without
+	telling the view. Items are drawn by their heights then, as ever.
+*/
+bool
+BListView::_ItemTopsAreRight()
+{
+	const int32 count = CountItems();
+	const int32 changes = atomic_get(&BPrivate::gListItemLayoutChanges);
+	if (fCheckedLayoutChanges == changes && fCheckedItemCount == count)
+		return fItemTopsAreRight;
+
+	fCheckedLayoutChanges = changes;
+	fCheckedItemCount = count;
+	fItemTopsAreRight = false;
+
+	// This has to be the same calculation as in Draw(), it is rounded in very
+	// long lists.
+	float top = 0;
+	for (int32 i = 0; i < count; i++) {
+		const BListItem* item = ItemAt(i);
+		if (item->Top() != top || !(item->Height() >= 0))
+			return false;
+		const float bottom = top + ceilf(item->Height()) - 1;
+		top = bottom + 1;
+	}
+
+	fItemTopsAreRight = true;
+	return true;
 }
 
 

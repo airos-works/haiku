@@ -119,6 +119,11 @@ SimpleTest column_list_view_rows_test :
 	: be libcolumnlistview.a [ TargetLibstdc++ ] [ TargetLibsupc++ ] localestub
 	;
 
+SimpleTest list_view_draw_test :
+	ListViewDrawTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;
+
 SimpleTest list_view_remove_items_test :
 	ListViewRemoveItemsTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
