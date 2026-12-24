@@ -191,12 +191,33 @@ get_signal_stack(Thread* thread, struct iframe* frame,
 }
 
 
+/*!	Makes the FP/SIMD state in the frame of a system call a complete one: what
+	the program finds in the registers when the call returns. Needed by those
+	who copy it, or want to change it (the way back to user mode only loads it
+	into the registers, if it is complete).
+*/
+static void
+arm64_complete_fp_state(iframe* frame)
+{
+	if (frame->fpu_partial == 0)
+		return;
+
+	// see _fp_restore_partial()
+	memset(&frame->fpu.regs[0], 0, 8 * 16);
+	for (int i = 8; i < 16; i++)
+		frame->fpu.regs[i * 2 + 1] = 0;
+	memset(&frame->fpu.regs[16 * 2], 0, 16 * 16);
+	frame->fpu_partial = 0;
+}
+
+
 status_t
 arch_setup_signal_frame(Thread *thread, struct sigaction *sa,
 	struct signal_frame_data *signalFrameData)
 {
 	iframe_stack* iframes = &thread->arch_info.iframes;
 	iframe *frame = iframes->frames[iframes->index - 1];
+	arm64_complete_fp_state(frame);
 
 	memcpy(signalFrameData->context.uc_mcontext.x, frame->x, sizeof(frame->x));
 	signalFrameData->context.uc_mcontext.x[29] = frame->fp;
@@ -264,6 +285,8 @@ arch_restore_signal_frame(struct signal_frame_data* signalFrameData)
 	frame->spsr = (frame->spsr & ~(uint64)PSR_USER_SETTABLE)
 		| (signalFrameData->context.uc_mcontext.spsr & PSR_USER_SETTABLE);
 	frame->sp = signalFrameData->context.uc_mcontext.sp;
+	frame->fpu_partial = 0;
+		// all of it is replaced
 	memcpy(frame->fpu.regs, signalFrameData->context.uc_mcontext.fp_q,
 		sizeof(signalFrameData->context.uc_mcontext.fp_q));
 	frame->fpu.fpsr = signalFrameData->context.uc_mcontext.fpsr;
@@ -278,6 +301,7 @@ arch_store_fork_frame(struct arch_fork_arg *arg)
 {
 	iframe_stack* iframes = &thread_get_current_thread()->arch_info.iframes;
 	memcpy(&arg->frame, iframes->frames[iframes->index - 1], sizeof(iframe));
+	arm64_complete_fp_state(&arg->frame);
 	arg->frame.x[0] = 0;
 }
 

@@ -11,6 +11,7 @@ SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
 
 if $(TARGET_ARCH) = arm64 {
 	SimpleTest arm64_debugger_test : arm64_debugger_test.cpp ;
+	SimpleTest arm64_syscall_fp_test : arm64_syscall_fp_test.cpp ;
 }
 
 SimpleTest fibo_load_image : fibo_load_image.cpp ;
