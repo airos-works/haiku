@@ -1292,7 +1292,8 @@ AHCIPort::ScsiUnmap(scsi_ccb* request, scsi_unmap_parameter_list* unmapBlocks)
 				ExecuteSataRequest(&sreq, true);
 				sreq.WaitForCompletion();
 
-				if ((sreq.CompletionStatus() & ATA_STATUS_ERROR) != 0) {
+				if ((sreq.CompletionStatus()
+						& (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) != 0) {
 					ERROR("trim failed (%" B_PRIu32
 						" ATA ranges)!\n", lbaRangeCount);
 					request->subsys_status = SCSI_REQ_CMP_ERR;
