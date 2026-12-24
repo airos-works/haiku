@@ -1756,6 +1756,66 @@ test_fin_loss(void)
 		pass(name, "the lost last segment and FIN were resent");
 }
 
+/* The peer closes its window with data and our FIN in flight, drops them, and
+   the window update that opens it again is lost: it only answers what the
+   guest sends. The retransmit timeout found no room to send anything, and no
+   timer ran any more. */
+static void
+test_fin_window(void)
+{
+	const char* name = "fin-window";
+	struct peer p;
+	int fd = handshake(name, &p, 1460, 1);
+	if (fd < 0)
+		return;
+	static char data[6000];
+	memset(data, 'c', sizeof(data));
+	send(fd, data, sizeof(data), 0);
+	shutdown(fd, SHUT_WR);
+
+	uint32_t base = p.guest_next;
+	int closed = 0, finished = 0;
+	struct seg sg;
+	bigtime_t start = now_ms(), end = start + 12000;
+	while (now_ms() < end && !finished) {
+		if (!read_seg(&sg, 20) || sg.proto != IPPROTO_TCP
+			|| sg.sport != p.guest_port)
+			continue;
+		if (sg.has_ts)
+			p.ts_recent = sg.tsval;
+		if (now_ms() < start + 1000) {
+			/* the first segment fills the window, all else is dropped */
+			if (!closed && sg.seq == p.guest_next && sg.len > 0) {
+				p.guest_next += sg.len;
+				sPeerWindow = 0;
+				send_tcp(&p, F_ACK, p.seq, p.guest_next, 0, NULL, 0);
+				closed = 1;
+			}
+			continue;
+		}
+		sPeerWindow = 65535;
+		if (sg.seq == p.guest_next) {
+			p.guest_next += sg.len;
+			if ((sg.flags & F_FIN) != 0) {
+				p.guest_next++;
+				finished = 1;
+			}
+		}
+		send_tcp(&p, F_ACK, p.seq, p.guest_next, 0, NULL, 0);
+	}
+	sPeerWindow = 65535;
+	send_tcp(&p, F_RST | F_ACK, p.seq, p.guest_next, 0, NULL, 0);
+	close(fd);
+	if (!closed)
+		fail(name, "no data seen");
+	else if (!finished)
+		fail(name, "the connection hangs after %u of %u bytes",
+			p.guest_next - base, (unsigned)sizeof(data));
+	else
+		pass(name, "all data and the FIN arrived after %.1f s",
+			(now_ms() - start) / 1000.0);
+}
+
 static void
 test_window_update(void)
 {
@@ -2869,6 +2929,8 @@ main(int argc, char** argv)
 			sSackMode = 0;
 		} else if (!strcmp(t, "finloss"))
 			test_fin_loss();
+		else if (!strcmp(t, "finwindow"))
+			test_fin_window();
 		else if (!strcmp(t, "tailloss"))
 			test_tail_loss();
 		else if (!strcmp(t, "rtoresend"))

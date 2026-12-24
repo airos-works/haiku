@@ -4137,13 +4137,15 @@ TCPEndpoint::_SendQueued(bool force)
 
 		if (retransmit && fDuplicateAcknowledgeCount == 0 && !holeEnd
 			&& segmentLength < segmentMaxSize
+			&& (segmentLength == 0 || fSendUnacknowledged < fSendNext)
 			&& fSendNext + segmentLength < fSendQueue.LastSequence()) {
 			// (the end of the data, not fSendMax: that counts a FIN too, so
 			// the last, short segment before a FIN was never resent after a
 			// timeout and the connection hung - airos-works/haiku#125)
 			// After a timeout, slow start resends in full segments: the
 			// window counts the MSS with its options, so what is left of it
-			// would otherwise go out as a runt of a few bytes
+			// would otherwise go out as a runt of a few bytes. But the first
+			// one goes in any case: the peer's window may be that small.
 			break;
 		}
 
@@ -4587,8 +4589,21 @@ TCPEndpoint::_Retransmit()
 		fRetransmitInitialCount++;
 		_RetransmitSynchronizeAcknowledge();
 		gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
-	} else
+	} else {
 		_SendQueued();
+
+		// While the peer owes us an acknowledgement, a timer has to run, also
+		// if nothing could be sent now: a window that was closed after we had
+		// shut down our side stopped them all, and a lost window update then
+		// left the connection hanging.
+		if (fSendUnacknowledged < fSendMax) {
+			if (fSendWindow == 0 && fSendQueue.Used() > 0) {
+				if (!gStackModule->is_timer_active(&fPersistTimer))
+					_StartPersistTimer();
+			} else
+				_RetrySendLater();
+		}
+	}
 
 	if (giveUpIn >= 0 && giveUpIn < fRetransmitTimeout
 		&& gStackModule->is_timer_active(&fRetransmitTimer)) {

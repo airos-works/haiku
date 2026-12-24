@@ -12,6 +12,7 @@ floods. Every test prints `PASS <name>` or `FAIL <name>: why`.
 | `rtoresend` | after a retransmit timeout, a duplicate ACK does not stop the resend until the next timeout (#125) |
 | `lostresend` | a segment and its first resend are lost in a bulk transfer: repaired well before the retransmit timeout (#125) |
 | `finloss` | the last short segment with the FIN is lost after close(): it is resent (#125; it never was) |
+| `finwindow` | the peer closes its window with data and the FIN in flight, and the window update is lost: a timer keeps running and all of it arrives |
 | `tailloss` | the last two segments of a write are repaired by a tail loss probe in well under the 200 ms retransmit timeout (#125) |
 | `reorder` | a segment arrives two segments late (two duplicate ACKs with SACK, no loss): nothing is sent twice (#113: limited transmit repeated two segments every time) |
 | `rttramp` | the peer's ACKs come back later and later (20 to 420 ms) with 64 KB in flight: the round trip estimate follows, no spurious timeouts (#125 item 2) |
