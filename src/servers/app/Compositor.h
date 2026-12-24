@@ -97,6 +97,17 @@ public:
 			void				FocusChanged(Window* window);
 
 private:
+			struct BandTarget {
+				uint8*			bits;
+				uint32			pitch;
+				int32			x;
+				int32			y;
+
+				uint8* PixelAt(int32 left, int32 top) const
+				{
+					return bits + (top + y) * pitch + (left + x) * 4;
+				}
+			};
 			struct SceneEntry {
 				const Window*	window;
 				BRect			frame;
@@ -160,19 +171,19 @@ private:
 			void				_DrawBand(const BRect& band,
 									std::vector<uint8>& shadowColumns);
 
-			void				_Fill(RenderingBuffer* target,
+			void				_Fill(const BandTarget& target,
 									const BRegion& region, const rgb_color& color);
-			void				_Copy(RenderingBuffer* target, Window* window,
+			void				_Copy(const BandTarget& target, Window* window,
 									const BRegion& region);
-			void				_Blend(RenderingBuffer* target, Window* window,
+			void				_Blend(const BandTarget& target, Window* window,
 									const BRegion& region, uint8 alpha);
-			void				_BlendPixels(RenderingBuffer* target,
+			void				_BlendPixels(const BandTarget& target,
 									Window* window, const BRegion& region,
 									uint8 alpha);
-			void				_BlendEdges(RenderingBuffer* target,
+			void				_BlendEdges(const BandTarget& target,
 									Window* window, const BRegion& region,
 									uint8 alpha);
-			void				_DrawShadow(RenderingBuffer* target,
+			void				_DrawShadow(const BandTarget& target,
 									Window* window, const BRegion& region,
 									std::vector<uint8>& columns);
 

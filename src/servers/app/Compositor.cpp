@@ -1650,8 +1650,14 @@ Compositor::_DrawNextBands(std::vector<uint8>& shadowColumns)
 void
 Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 {
-	RenderingBuffer* target = fBandTarget;
-	const BRegion clip(band);
+	// The incoming layers were clipped to the visible strip before
+	// _BuildLayers(). Write directly at their translated positions, so
+	// no worker needs to move another band's pixels after drawing.
+	BPoint offset = fTransition.Offset();
+	BandTarget target = {(uint8*)fBandTarget->Bits(), fBandTarget->BytesPerRow(),
+		int32(offset.x), int32(offset.y)};
+	fTransition.DrawSlideBand(fBandTarget, band);
+	const BRegion clip(band.OffsetByCopy(0, -offset.y));
 
 	BRegion part(clip);
 	part.IntersectWith(fBandBackground);
@@ -1844,20 +1850,17 @@ Compositor::SceneChanged()
 
 
 void
-Compositor::_Fill(RenderingBuffer* target, const BRegion& region,
+Compositor::_Fill(const BandTarget& target, const BRegion& region,
 	const rgb_color& color)
 {
 	uint32 pixel = (uint32)color.blue | ((uint32)color.green << 8)
 		| ((uint32)color.red << 16) | (255UL << 24);
 
-	uint8* bits = (uint8*)target->Bits();
-	uint32 bytesPerRow = target->BytesPerRow();
-
 	int32 count = region.CountRects();
 	for (int32 i = 0; i < count; i++) {
 		clipping_rect rect = region.RectAtInt(i);
 		for (int32 y = rect.top; y <= rect.bottom; y++) {
-			uint32* dst = (uint32*)(bits + y * bytesPerRow) + rect.left;
+			uint32* dst = (uint32*)target.PixelAt(rect.left, y);
 			for (int32 x = rect.left; x <= rect.right; x++)
 				*dst++ = pixel;
 		}
@@ -1866,7 +1869,7 @@ Compositor::_Fill(RenderingBuffer* target, const BRegion& region,
 
 
 void
-Compositor::_Copy(RenderingBuffer* target, Window* window,
+Compositor::_Copy(const BandTarget& target, Window* window,
 	const BRegion& region)
 {
 	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
@@ -1874,9 +1877,6 @@ Compositor::_Copy(RenderingBuffer* target, Window* window,
 		return;
 
 	BRect bufferFrame = buffer.Frame();
-
-	uint8* bits = (uint8*)target->Bits();
-	uint32 bytesPerRow = target->BytesPerRow();
 
 	int32 count = region.CountRects();
 	for (int32 i = 0; i < count; i++) {
@@ -1890,11 +1890,11 @@ Compositor::_Copy(RenderingBuffer* target, Window* window,
 
 		size_t bytes = (size_t)(rect.right - rect.left + 1) * 4;
 		const uint8* src = buffer.PixelAt(rect.left, rect.top);
-		uint8* dst = bits + rect.top * bytesPerRow + rect.left * 4;
+		uint8* dst = target.PixelAt(rect.left, rect.top);
 		for (int32 y = rect.top; y <= rect.bottom; y++) {
 			memcpy(dst, src, bytes);
 			src += buffer.BytesPerRow();
-			dst += bytesPerRow;
+			dst += target.pitch;
 		}
 	}
 }
@@ -1904,7 +1904,7 @@ Compositor::_Copy(RenderingBuffer* target, Window* window,
 	it.
 */
 void
-Compositor::_Blend(RenderingBuffer* target, Window* window,
+Compositor::_Blend(const BandTarget& target, Window* window,
 	const BRegion& region, uint8 alpha)
 {
 	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
@@ -1912,8 +1912,6 @@ Compositor::_Blend(RenderingBuffer* target, Window* window,
 		return;
 
 	BRect bufferFrame = buffer.Frame();
-	uint8* bits = (uint8*)target->Bits();
-	uint32 bytesPerRow = target->BytesPerRow();
 
 	int32 count = region.CountRects();
 	for (int32 i = 0; i < count; i++) {
@@ -1924,7 +1922,7 @@ Compositor::_Blend(RenderingBuffer* target, Window* window,
 		rect.bottom = min_c(rect.bottom, (int32)bufferFrame.bottom);
 
 		for (int32 y = rect.top; y <= rect.bottom; y++) {
-			BlendRows::BlendConstant(bits + y * bytesPerRow + rect.left * 4,
+			BlendRows::BlendConstant(target.PixelAt(rect.left, y),
 				buffer.PixelAt(rect.left, y), alpha,
 				rect.right - rect.left + 1);
 		}
@@ -1936,7 +1934,7 @@ Compositor::_Blend(RenderingBuffer* target, Window* window,
 	by the alpha of each pixel, and the window's own \a alpha on top.
 */
 void
-Compositor::_BlendPixels(RenderingBuffer* target, Window* window,
+Compositor::_BlendPixels(const BandTarget& target, Window* window,
 	const BRegion& region, uint8 alpha)
 {
 	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
@@ -1944,8 +1942,6 @@ Compositor::_BlendPixels(RenderingBuffer* target, Window* window,
 		return;
 
 	BRect bufferFrame = buffer.Frame();
-	uint8* bits = (uint8*)target->Bits();
-	uint32 bytesPerRow = target->BytesPerRow();
 
 	int32 count = region.CountRects();
 	for (int32 i = 0; i < count; i++) {
@@ -1956,7 +1952,7 @@ Compositor::_BlendPixels(RenderingBuffer* target, Window* window,
 		rect.bottom = min_c(rect.bottom, (int32)bufferFrame.bottom);
 
 		for (int32 y = rect.top; y <= rect.bottom; y++) {
-			BlendRows::BlendPixels(bits + y * bytesPerRow + rect.left * 4,
+			BlendRows::BlendPixels(target.PixelAt(rect.left, y),
 				buffer.PixelAt(rect.left, y), alpha,
 				rect.right - rect.left + 1);
 		}
@@ -1968,7 +1964,7 @@ Compositor::_BlendPixels(RenderingBuffer* target, Window* window,
 	window's own \a alpha is applied on top of the coverage of the corners.
 */
 void
-Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
+Compositor::_BlendEdges(const BandTarget& target, Window* window,
 	const BRegion& region, uint8 alpha)
 {
 	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
@@ -1976,8 +1972,6 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 		return;
 
 	BRect bufferFrame = buffer.Frame();
-	uint8* bits = (uint8*)target->Bits();
-	uint32 bytesPerRow = target->BytesPerRow();
 
 	const std::vector<WindowShape::Corner>& corners = window->Shape().Corners();
 	for (size_t c = 0; c < corners.size(); c++) {
@@ -2000,7 +1994,7 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 				}
 
 				const uint8* src = buffer.PixelAt(rect.left, y);
-				uint8* dst = bits + y * bytesPerRow + rect.left * 4;
+				uint8* dst = target.PixelAt(rect.left, y);
 				for (int32 x = rect.left; x <= rect.right; x++) {
 					int32 column = x - (int32)corner.frame.left;
 					if (corner.kind == WindowShape::RIGHT_TOP
@@ -2027,7 +2021,7 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 	shape casts a shadow, and each pixel gets the darkest one of them.
 */
 void
-Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
+Compositor::_DrawShadow(const BandTarget& target, Window* window,
 	const BRegion& region, std::vector<uint8>& columns)
 {
 	const WindowShape& shape = window->Shape();
@@ -2038,9 +2032,6 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 	const rgb_color glow = shape.GlowColor();
 	const uint32 strength = isGlow
 		? WindowShape::GlowAlpha() : WindowShape::ShadowAlpha();
-
-	uint8* bits = (uint8*)target->Bits();
-	uint32 bytesPerRow = target->BytesPerRow();
 
 	// The blurred edge at a distance from a rectangle's side
 	#define EDGE(distance) ((distance) < -margin ? 0 : (distance) > margin \
@@ -2064,7 +2055,7 @@ Compositor::_DrawShadow(RenderingBuffer* target, Window* window,
 		}
 
 		for (int32 y = rect.top; y <= rect.bottom; y++) {
-			uint8* dst = bits + y * bytesPerRow + rect.left * 4;
+			uint8* dst = target.PixelAt(rect.left, y);
 			for (int32 x = 0; x < width; x++) {
 				uint32 alpha = 0;
 				for (size_t k = 0; k < rects.size(); k++) {

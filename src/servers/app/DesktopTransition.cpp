@@ -357,54 +357,55 @@ DesktopTransition::SourcePixels(const ScaledLayers& scaled) const
 }
 
 
-// The GPU has already drawn the incoming layers at their translated
-// coordinates. The CPU fallback moves only the visible strip, in place.
-bool
-DesktopTransition::_Slide(RenderingBuffer* target, GPU* gpu, uint32& commands) const
+// Both renderers draw the incoming workspace at its final position for
+// this frame. The outgoing strip comes from the immutable snapshot. While
+// capturing that snapshot, the band target is the snapshot itself.
+void
+DesktopTransition::DrawSlideBand(RenderingBuffer* target, BRect band) const
 {
-	int32 width = target->Width();
-	int32 height = target->Height();
-	int32 x = fOffset.x;
-	int32 y = fOffset.y;
-	int32 outX = x - int32(fTravel.x);
-	int32 outY = y - int32(fTravel.y);
-	int32 outWidth = width - abs(outX);
-	int32 outHeight = height - abs(outY);
-	if (outWidth == 0 || outHeight == 0)
+	if (fKind != kWorkspace || target == fSnapshot)
+		return;
+	BPoint origin = fOffset - fTravel;
+	BRect strip = band & fBounds.OffsetByCopy(origin);
+	if (!strip.IsValid())
+		return;
+
+	size_t bytes = (strip.IntegerWidth() + 1) * 4;
+	const uint8* src = (const uint8*)fSnapshot->Bits()
+		+ int32(strip.top - origin.y) * fSnapshot->BytesPerRow()
+		+ int32(strip.left - origin.x) * 4;
+	uint8* dst = (uint8*)target->Bits() + int32(strip.top) * target->BytesPerRow()
+		+ int32(strip.left) * 4;
+	for (int32 y = strip.top; y <= strip.bottom; y++) {
+		memcpy(dst, src, bytes);
+		src += fSnapshot->BytesPerRow();
+		dst += target->BytesPerRow();
+	}
+}
+
+
+bool
+DesktopTransition::_Slide(GPU* gpu, uint32& commands) const
+{
+	BPoint origin = fOffset - fTravel;
+	BRect strip = fBounds & fBounds.OffsetByCopy(origin);
+	if (!strip.IsValid())
 		return true;
 
-	if (gpu) {
-		GPU::Draw draw = {};
-		draw.op = GPU::WINDOW;
-		draw.alpha = 255;
-		draw.x = std::max(0, outX);
-		draw.y = std::max(0, outY);
-		draw.width = outWidth;
-		draw.height = outHeight;
-		draw.pitch = width;
-		if (!gpu->Surface(kSnapshotKey, fRevision, fSnapshot->Bits(), width, height,
-				fSnapshot->BytesPerRow(), draw.offset))
-			return false;
-		draw.offset += std::max(0, -outY) * width + std::max(0, -outX);
-		commands++;
-		return gpu->Dispatch(draw);
-	}
-
-	uint8* dst = (uint8*)target->Bits();
-	int32 pitch = target->BytesPerRow();
-	int32 rows = height - abs(y);
-	for (int32 i = 0; i < rows && abs(x) < width; i++) {
-		int32 row = y > 0 ? rows - 1 - i : i - std::min(y, 0);
-		memmove(dst + (row + y) * pitch + std::max(0, x) * 4,
-			dst + row * pitch + std::max(0, -x) * 4, (width - abs(x)) * 4);
-	}
-	const uint8* src = (const uint8*)fSnapshot->Bits();
-	for (int32 i = 0; i < outHeight; i++) {
-		memcpy(dst + (i + std::max(0, outY)) * pitch + std::max(0, outX) * 4,
-			src + (i + std::max(0, -outY)) * fSnapshot->BytesPerRow()
-				+ std::max(0, -outX) * 4, outWidth * 4);
-	}
-	return true;
+	GPU::Draw draw = {};
+	draw.op = GPU::WINDOW;
+	draw.alpha = 255;
+	draw.x = strip.left;
+	draw.y = strip.top;
+	draw.width = strip.IntegerWidth() + 1;
+	draw.height = strip.IntegerHeight() + 1;
+	draw.pitch = fSnapshot->Width();
+	if (!gpu->Surface(kSnapshotKey, fRevision, fSnapshot->Bits(), fSnapshot->Width(),
+			fSnapshot->Height(), fSnapshot->BytesPerRow(), draw.offset))
+		return false;
+	draw.offset += int32(strip.top - origin.y) * draw.pitch + int32(strip.left - origin.x);
+	commands++;
+	return gpu->Dispatch(draw);
 }
 
 
@@ -512,7 +513,7 @@ DesktopTransition::Draw(RenderingBuffer* target, const ScaledLayers& scaled,
 	GPU* gpu, uint32& commands) const
 {
 	if (fKind == kWorkspace)
-		return _Slide(target, gpu, commands);
+		return gpu == NULL || _Slide(gpu, commands);
 	for (const ScaledLayer& layer : scaled) {
 		if (!DrawWindow(target, layer.window, layer.source, layer.frame, layer.alpha,
 				gpu, commands))

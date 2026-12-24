@@ -40,6 +40,7 @@ public:
 			BPoint				Offset() const { return fOffset; }
 			BRect				Frame() const { return fFrame; }
 			uint64				SourcePixels(const ScaledLayers& scaled) const;
+			void				DrawSlideBand(RenderingBuffer* target, BRect band) const;
 			bool				Draw(RenderingBuffer* target, const ScaledLayers& scaled,
 									VulkanCompositor* gpu, uint32& commands) const;
 
@@ -57,7 +58,7 @@ private:
 			bool				_PrepareRestores(Desktop* desktop, bigtime_t now,
 									ScaledLayers& scaled);
 			bool				_Allocate(BRect frame);
-			bool				_Slide(RenderingBuffer* target, VulkanCompositor* gpu,
+			bool				_Slide(VulkanCompositor* gpu,
 									uint32& commands) const;
 
 			Kind				fKind = kNone;
