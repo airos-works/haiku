@@ -117,6 +117,8 @@ private:
 	bool							fLinkUp;
 	bigtime_t						fNoDeviceSince;
 	bool							fError;
+	bool							fFlushSupported;
+	bool							fFlushExtSupported;
 	bool							fTrimSupported;
 	bool							fTrimReturnsZeros;
 	uint32							fMaxTrimRangeBlocks;

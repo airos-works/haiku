@@ -89,6 +89,8 @@ AHCIPort::AHCIPort(AHCIController* controller, int index)
 	fLinkUp(false),
 	fNoDeviceSince(0),
 	fError(false),
+	fFlushSupported(false),
+	fFlushExtSupported(false),
 	fTrimSupported(false),
 	fTrimReturnsZeros(false),
 	fMaxTrimRangeBlocks(0)
@@ -903,6 +905,9 @@ AHCIPort::ScsiInquiry(scsi_ccb* request)
 		fSectorCount = ataData.SectorCount(fUse48BitCommands, true);
 		fSectorSize = ataData.SectorSize();
 		fPhysicalSectorSize = ataData.PhysicalSectorSize();
+		fFlushSupported = ataData.mandatory_flush_cache_supported
+			|| ataData.flush_cache_ext_supported;
+		fFlushExtSupported = ataData.flush_cache_ext_supported;
 		fTrimSupported = ataData.data_set_management_support;
 		fTrimReturnsZeros = ataData.supports_read_zero_after_trim;
 		fMaxTrimRangeBlocks = B_LENDIAN_TO_HOST_INT16(
@@ -1005,8 +1010,11 @@ AHCIPort::ScsiSynchronizeCache(scsi_ccb* request)
 		return;
 	}
 
-	sreq->SetATACommand(fUse48BitCommands
+	// Both write back the whole cache.
+	sreq->SetATACommand(fFlushExtSupported
 		? ATA_COMMAND_FLUSH_CACHE_EXT : ATA_COMMAND_FLUSH_CACHE);
+	if (!fFlushSupported)
+		sreq->SetIgnoreAbort();
 	ExecuteSataRequest(sreq);
 }
 

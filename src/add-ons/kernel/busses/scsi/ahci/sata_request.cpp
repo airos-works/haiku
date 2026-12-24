@@ -18,6 +18,7 @@ sata_request::sata_request()
 	:
 	fCcb(NULL),
 	fIsATAPI(false),
+	fIgnoreAbort(false),
 	fCompletionSem(create_sem(0, "sata completion")),
 	fCompletionStatus(0),
 	fData(NULL),
@@ -30,6 +31,7 @@ sata_request::sata_request(scsi_ccb* ccb)
 	:
 	fCcb(ccb),
 	fIsATAPI(false),
+	fIgnoreAbort(false),
 	fCompletionSem(-1),
 	fCompletionStatus(0),
 	fData(NULL),
@@ -173,6 +175,52 @@ sata_request::SetATAPICommand(size_t transferLength)
 }
 
 
+/*!	Translates the status and error registers of a failed ATA command to the
+	sense data a SCSI disk would have returned for it. Without that, the
+	periph layer has nothing that says the command failed.
+*/
+void
+sata_request::_SetSense(uint8 status, uint8 error)
+{
+	static const struct {
+		uint8	mask;
+		uint8	key;
+		uint16	code;
+	} kSenseCodes[] = {
+		// most specific first
+		{ATA_ERROR_UNCORRECTABLE, SCSIS_KEY_MEDIUM_ERROR,
+			SCSIS_ASC_UNREC_READ_ERR},
+		{ATA_ERROR_INVALID_ADDRESS, SCSIS_KEY_MEDIUM_ERROR,
+			SCSIS_ASC_RECORD_NOT_FOUND},
+		{ATA_ERROR_INTERFACE_CRC, SCSIS_KEY_ABORTED_COMMAND,
+			SCSIS_ASC_SCSI_PARITY_ERR},
+		{ATA_ERROR_NO_MEDIA, SCSIS_KEY_NOT_READY, SCSIS_ASC_NO_MEDIUM},
+		{ATA_ERROR_ABORTED, SCSIS_KEY_ABORTED_COMMAND, SCSIS_ASC_NO_SENSE},
+		{0, SCSIS_KEY_HARDWARE_ERROR, SCSIS_ASC_INTERNAL_FAILURE}
+	};
+
+	size_t i = 0;
+	while (kSenseCodes[i].mask != 0 && ((error & kSenseCodes[i].mask) == 0
+			|| (status & ATA_STATUS_ERROR) == 0)) {
+		i++;
+	}
+
+	scsi_sense sense;
+	memset(&sense, 0, sizeof(sense));
+	sense.error_code = SCSIS_CURR_ERROR;
+	sense.sense_key = kSenseCodes[i].key;
+	sense.asc = kSenseCodes[i].code >> 8;
+	sense.ascq = kSenseCodes[i].code & 0xff;
+	sense.add_sense_length = sizeof(sense) - 7;
+
+	const size_t length = min_c(sizeof(fCcb->sense), sizeof(sense));
+	memcpy(fCcb->sense, &sense, length);
+	fCcb->sense_resid = SCSI_MAX_SENSE_SIZE - length;
+	fCcb->device_status = SCSI_STATUS_CHECK_CONDITION;
+	fCcb->subsys_status |= SCSI_AUTOSNS_VALID;
+}
+
+
 void
 sata_request::Finish(int tfd, size_t bytesTransfered)
 {
@@ -184,6 +232,11 @@ sata_request::Finish(int tfd, size_t bytesTransfered)
 			dprintf("ahci: sata_request::finish ATA command 0x%02x failed:"
 				" status 0x%02x, error 0x%02x\n", fFis[2], status, error);
 		}
+	}
+
+	if ((tfd & ATA_STATUS_ERROR) != 0
+		&& ((tfd >> 8) & ATA_ERROR_ABORTED) != 0 && fIgnoreAbort) {
+		tfd = 0;
 	}
 
 	if (fCcb) {
@@ -205,24 +258,8 @@ sata_request::Finish(int tfd, size_t bytesTransfered)
 				}
 
 				fCcb->device_status = SCSI_STATUS_CHECK_CONDITION;
-			} else {
-				// TODO ATA error handling goes here
-/*
-				// TODO check ABORT bit if this is useful
-				if ((tfd >> 8) & 0x04) { // ABRT
-					fCcb->subsys_status = SCSI_REQ_ABORTED;
-				} else {
-					fCcb->device_status = SCSI_STATUS_CHECK_CONDITION;
-					fCcb->subsys_status |= SCSI_AUTOSNS_VALID;
-					fCcb->sense_resid = 0; //FIXME
-					scsi_sense *sense = (scsi_sense *)fCcb->sense;
-					sense->error_code = SCSIS_CURR_ERROR;
-					sense->sense_key = error >> 4;
-					sense->asc = 0;
-					sense->ascq = 0;
-				}
-*/
-			}
+			} else
+				_SetSense(tfd & 0xff, (tfd >> 8) & 0xff);
 		}
 		gSCSI->finished(fCcb, 1);
 		delete this;

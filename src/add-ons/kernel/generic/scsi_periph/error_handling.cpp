@@ -144,7 +144,11 @@ err_res check_sense(scsi_periph_device_info *device, scsi_ccb *request)
 
 				case SCSIS_KEY_MEDIUM_ERROR:
 					SHOW_ERROR0(2, "Medium error");
-					return MK_ERROR( err_act_retry, B_DEV_RECALIBRATE_ERROR);
+					// A disk has tried hard before it reports a sector as
+					// unreadable, for up to 30 seconds.
+					return MK_ERROR(device->removable
+							|| sense->asc != SCSIS_ASC_UNREC_READ_ERR >> 8
+						? err_act_retry : err_act_fail, B_DEV_READ_ERROR);
 
 				case SCSIS_KEY_HARDWARE_ERROR:
 					SHOW_ERROR0(2, "Hardware error");
@@ -178,8 +182,7 @@ err_res check_sense(scsi_periph_device_info *device, scsi_ccb *request)
 					return MK_ERROR(err_act_fail, B_ERROR);
 
 				case SCSIS_KEY_ABORTED_COMMAND:
-					// proper error code?
-					return MK_ERROR(err_act_retry, B_ERROR);
+					return MK_ERROR(err_act_retry, B_IO_ERROR);
 
 				case SCSIS_KEY_EQUAL:
 				case SCSIS_KEY_MISCOMPARE:

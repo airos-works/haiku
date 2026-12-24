@@ -41,10 +41,17 @@ public:
 			void				WaitForCompletion();
 			int					CompletionStatus();
 
+			void				SetIgnoreAbort() { fIgnoreAbort = true; }
+									// a device that does not know the command
+									// is not an error
+
 private:
+			void				_SetSense(uint8 status, uint8 error);
+
 			scsi_ccb*			fCcb;
 			uint8				fFis[20];
 			bool				fIsATAPI;
+			bool				fIgnoreAbort;
 			sem_id				fCompletionSem;
 			int					fCompletionStatus;
 			void*				fData;
