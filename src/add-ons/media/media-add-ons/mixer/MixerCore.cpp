@@ -660,6 +660,31 @@ MixerCore::_MixThread()
 			continue;
 		}
 
+		// If this thread was held up for so long that the inputs may have
+		// stored new sound in the place of what should be read now (see
+		// HasRoomFor()), leave out all buffers whose time is over, and go on
+		// with the next one that can be made in time.
+		const bigtime_t duration
+			= duration_for_frames(fMixBufferFrameRate, fMixBufferFrameCount);
+		const bigtime_t lateness = fTimeSource->Now() + eventLatency
+			+ fDownstreamLatency - eventTime;
+		if (lateness > duration + duration / 2) {
+			const int64 skipped = (frames_for_duration(fMixBufferFrameRate,
+					lateness) + fMixBufferFrameCount - 1)
+				/ fMixBufferFrameCount;
+			ERROR("MixerCore: %lld usec late, skipping %lld buffers\n",
+				lateness, skipped);
+			bufferIndex += skipped;
+			framePos += skipped * fMixBufferFrameCount;
+
+			// The end of the last buffer does not belong in front of the next.
+			for (int i = 0; i < fMixBufferChannelCount; i++)
+				fResampler[i]->Reset();
+
+			Unlock();
+			continue;
+		}
+
 		// no inputs or output muted, skip further processing and just send an
 		// empty buffer
 		if (fInputs->IsEmpty() || fOutput->IsMuted()) {
@@ -707,6 +732,8 @@ MixerCore::_MixThread()
 
 		// Init the channel information for each MixerInput.
 		for (int i = 0; MixerInput* input = Input(i); i++) {
+			input->ClearMissingFrames(currentFramePos, eventTime,
+				fMixBufferFrameCount);
 			int count = input->GetMixerChannelCount();
 			for (int channel = 0; channel < count; channel++) {
 				int type;
