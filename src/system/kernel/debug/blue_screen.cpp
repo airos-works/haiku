@@ -642,6 +642,11 @@ blue_screen_enter(bool debugOutput)
 		return B_NO_INIT;
 
 	sModule->get_size(&sScreen.columns, &sScreen.rows);
+	if (sScreen.columns <= 0 || sScreen.rows <= 0) {
+		// The driver has closed the frame buffer, there is no screen to use.
+		return B_NO_INIT;
+	}
+
 #if !NO_CLEAR
 	sModule->clear(sScreen.attr);
 #else

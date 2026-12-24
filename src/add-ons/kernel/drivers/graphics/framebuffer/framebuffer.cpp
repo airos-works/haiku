@@ -75,8 +75,10 @@ remap_frame_buffer(framebuffer_info& info, addr_t physicalBase, uint32 width,
 	frame_buffer_update(frameBuffer, width, height, depth,
 		bytesPerRow);
 
-	vm_change_clones_to_null_areas(info.frame_buffer_area);
-	delete_area(info.frame_buffer_area);
+	if (info.frame_buffer_area >= 0) {
+		vm_change_clones_to_null_areas(info.frame_buffer_area);
+		delete_area(info.frame_buffer_area);
+	}
 
 	info.frame_buffer = frameBuffer;
 	info.frame_buffer_area = area;
@@ -112,13 +114,22 @@ framebuffer_init(framebuffer_info& info)
 
 	memset(&sharedInfo, 0, sizeof(vesa_shared_info));
 
+	info.frame_buffer = bufferInfo->frame_buffer;
 	info.frame_buffer_area = bufferInfo->area;
 
-	remap_frame_buffer(info, bufferInfo->physical_frame_buffer,
-		bufferInfo->width, bufferInfo->height, bufferInfo->depth,
-		bufferInfo->bytes_per_row);
-		// Does not matter if this fails - the frame buffer was already mapped
-		// before.
+	// The boot loader's mapping is ours now, and goes with the first remap or
+	// uninit. Whoever opens the device after that must not find it anymore.
+	bufferInfo->area = -1;
+
+	status_t status = remap_frame_buffer(info,
+		bufferInfo->physical_frame_buffer, bufferInfo->width,
+		bufferInfo->height, bufferInfo->depth, bufferInfo->bytes_per_row);
+	if (status != B_OK && info.frame_buffer_area < 0) {
+		delete_area(info.shared_area);
+		return status;
+	}
+		// Otherwise it does not matter if this fails - the frame buffer was
+		// already mapped before.
 
 	sharedInfo.current_mode.virtual_width = bufferInfo->width;
 	sharedInfo.current_mode.virtual_height = bufferInfo->height;
@@ -149,6 +160,9 @@ void
 framebuffer_uninit(framebuffer_info& info)
 {
 	dprintf(DEVICE_NAME": framebuffer_uninit()\n");
+
+	// the kernel's console must not write to the mapping anymore
+	frame_buffer_update(0, 0, 0, 0, 0);
 
 	vm_change_clones_to_null_areas(info.frame_buffer_area);
 	delete_area(info.frame_buffer_area);
