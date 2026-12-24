@@ -266,6 +266,9 @@ public:
 									{ return fUpdateRequested; }
 
 			bool				CanDraw() const { return fCaptureSession || IsVisible(); }
+			DrawingEngine*		ScreenDrawingEngine() const
+									// also while the window is captured
+									{ return fDrawingEngine.Get(); }
 			DrawingEngine*		GetDrawingEngine() const
 									{ return fCaptureSession
 										? fCaptureEngine.Get()

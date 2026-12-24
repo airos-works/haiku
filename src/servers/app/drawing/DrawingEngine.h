@@ -52,6 +52,13 @@ public:
 								// buffer pixels per logical pixel
 	virtual	void			CopyToFront(/*const*/ BRegion& region);
 
+	// gather the copies to the front buffer
+			void			BeginBatch();
+			void			EndBatch();
+			void			FlushBatch();
+			void			FlushBatchIfDue(bigtime_t now);
+			void			CopyPending();
+
 	// locking
 			bool			TryLockBitmapAccess(HWInterface* target);
 			bool			LockParallelAccess();
@@ -233,7 +240,13 @@ private:
 			bool			fRetraceRequested;
 								// drawing that is not on the screen yet
 								// asked for B_WAIT_FOR_RETRACE
+			bool			fBatching;
+			BRegion			fPending;
+								// drawn, and to be copied to the front
+								// buffer with the batch (buffer pixels)
+			bigtime_t		fPendingSince;
 
+			void			_CopyDrawn(const BRegion& region);
 			bool			_CopyRegion(/*const*/ BRegion* region,
 								int32 xOffset, int32 yOffset);
 			void			_ScaleRegion(const BRegion& region,

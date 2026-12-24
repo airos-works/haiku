@@ -2192,6 +2192,10 @@ Window::_TriggerContentRedraw(BRegion& dirty, const BRegion& expose)
 				fDrawingEngine->SetCopyToFrontEnabled(true);
 				fTopView->Draw(fDrawingEngine.Get(), &expose, &fContentRegion,
 					true);
+				if (!copyToFrontEnabled) {
+					// in an update: before the client draws there
+					fDrawingEngine->CopyPending();
+				}
 			}
 			fDrawingEngine->SetCopyToFrontEnabled(copyToFrontEnabled);
 			fDrawingEngine->UnlockParallelAccess();

@@ -123,6 +123,8 @@ private:
 
 			void				_Show();
 			void				_Hide();
+			void				_LockSingleWindow();
+			void				_UnlockSingleWindow();
 			void				_FinishSheetAnimation();
 
 			// message handling methods.

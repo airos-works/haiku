@@ -41,6 +41,11 @@
 #endif
 
 
+// How much may be drawn in a batch before it is copied to the front buffer
+static const int32 kMaxPendingRects = 32;
+static const bigtime_t kMaxPendingTime = 2000;
+
+
 static inline void
 make_rect_valid(BRect& rect)
 {
@@ -146,9 +151,12 @@ public:
 	~DrawTransaction()
 	{
 		if (fEngine->fCopyToFront) {
-			if (fWaitForRetrace && IsDirty())
+			if (fWaitForRetrace && IsDirty()) {
+				fEngine->CopyPending();
 				fEngine->fGraphicsCard->WaitForRetraceBeforeCopy();
-			fEngine->fGraphicsCard->InvalidateRegion(fDirty);
+				fEngine->fGraphicsCard->InvalidateRegion(fDirty);
+			} else
+				fEngine->_CopyDrawn(fDirty);
 		} else if (fWaitForRetrace)
 			fEngine->fRetraceRequested = true;
 		if (fOverlaysHidden)
@@ -199,7 +207,9 @@ DrawingEngine::DrawingEngine(HWInterface* interface)
 	fPainter(new Painter()),
 	fGraphicsCard(NULL),
 	fCopyToFront(true),
-	fRetraceRequested(false)
+	fRetraceRequested(false),
+	fBatching(false),
+	fPendingSince(0)
 {
 	SetHWInterface(interface);
 }
@@ -330,6 +340,98 @@ DrawingEngine::CopyToFront(/*const*/ BRegion& region)
 		return;
 	}
 	fGraphicsCard->InvalidateRegion(region);
+}
+
+
+/*!	From here on, what is drawn to be copied to the front buffer is gathered,
+	and copied with FlushBatch() or EndBatch(). Many small drawing operations
+	in a row, as when the user types or a progress bar grows, then cost one
+	copy instead of one each. On some graphics cards that is a job for the
+	device with a wait for it.
+
+	Only for the window's thread, while it holds the window lock for reading.
+	The windows cannot move then, and no other thread uses the engine. The
+	batch has to end before the lock is released. The interface must not be
+	locked when these are called.
+*/
+void
+DrawingEngine::BeginBatch()
+{
+	fBatching = fGraphicsCard != NULL && fGraphicsCard->IsDoubleBuffered();
+}
+
+
+void
+DrawingEngine::EndBatch()
+{
+	FlushBatch();
+	fBatching = false;
+}
+
+
+void
+DrawingEngine::FlushBatch()
+{
+	if (fPending.CountRects() == 0)
+		return;
+
+	if (LockParallelAccess()) {
+		CopyPending();
+		UnlockParallelAccess();
+	} else
+		fPending.MakeEmpty();
+}
+
+
+/*!	To be called between the operations of a batch: what was drawn is not kept
+	back for so long that it shows, nor are the rectangles allowed to become so
+	many that it costs more to gather them than to copy them.
+*/
+void
+DrawingEngine::FlushBatchIfDue(bigtime_t now)
+{
+	const int32 count = fPending.CountRects();
+	if (count > kMaxPendingRects
+		|| (count > 0 && now - fPendingSince >= kMaxPendingTime)) {
+		FlushBatch();
+	}
+}
+
+
+//!	The same with the interface already locked.
+void
+DrawingEngine::CopyPending()
+{
+	if (fPending.CountRects() == 0)
+		return;
+
+	fGraphicsCard->InvalidateRegion(fPending);
+	fPending.MakeEmpty();
+}
+
+
+/*!	The region (buffer pixels) was drawn into, and has to get to the front
+	buffer.
+*/
+void
+DrawingEngine::_CopyDrawn(const BRegion& region)
+{
+	if (!fBatching) {
+		fGraphicsCard->InvalidateRegion(region);
+		return;
+	}
+	if (region.CountRects() == 0)
+		return;
+
+	// This cannot wait: the drawing buffer would be refreshed with what is
+	// on the screen where a direct window drew before.
+	fGraphicsCard->MarkCurrent(region);
+
+	if (fPending.CountRects() == 0) {
+		fPendingSince = system_time();
+		fPending = region;
+	} else
+		fPending.Include(&region);
 }
 
 
@@ -716,7 +818,10 @@ DrawingEngine::_CopyRegion(/*const*/ BRegion* region, int32 xOffset,
 		inDegreeZeroNodes.pop();
 
 		BRect touched = CopyRect(n->rect, xOffset, yOffset);
-		fGraphicsCard->Invalidate(touched);
+		if (fBatching && fCopyToFront)
+			_CopyDrawn(BRegion(touched));
+		else
+			fGraphicsCard->Invalidate(touched);
 
 		for (int32 k = 0; k < n->next_pointer; k++) {
 			n->pointers[k]->in_degree--;

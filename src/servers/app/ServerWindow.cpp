@@ -362,9 +362,9 @@ ServerWindow::_PrepareQuit()
 {
 	if (fThread == find_thread(NULL)) {
 		// make sure we're hidden
-		fDesktop->LockSingleWindow();
+		_LockSingleWindow();
 		_Hide();
-		fDesktop->UnlockSingleWindow();
+		_UnlockSingleWindow();
 	} else if (fThread >= B_OK)
 		PostMessage(AS_INTERNAL_HIDE_WINDOW);
 }
@@ -391,12 +391,12 @@ ServerWindow::_Show()
 
 	if (!fQuitting && fWindow->SheetAnimation() < 0) {
 		// a sheet shown again while it slides back in: it comes out again
-		fDesktop->UnlockSingleWindow();
+		_UnlockSingleWindow();
 		fDesktop->LockAllWindows();
 		if (fWindow->SheetAnimation() < 0)
 			fDesktop->StartSheetAnimation(fWindow.Get(), 1);
 		fDesktop->UnlockAllWindows();
-		fDesktop->LockSingleWindow();
+		_LockSingleWindow();
 		return;
 	}
 
@@ -406,12 +406,12 @@ ServerWindow::_Show()
 
 	// TODO: Maybe we need to dispatch a message to the desktop to show/hide us
 	// instead of doing it from this thread.
-	fDesktop->UnlockSingleWindow();
+	_UnlockSingleWindow();
 	fDesktop->ShowWindow(fWindow.Get());
 	if (fDirectWindowInfo.IsSet() && fDirectWindowInfo->IsFullScreen())
 		_ResizeToFullScreen();
 
-	fDesktop->LockSingleWindow();
+	_LockSingleWindow();
 }
 
 
@@ -426,7 +426,7 @@ ServerWindow::_Hide()
 	if (fWindow->IsHidden() || fWindow->IsOffscreenWindow())
 		return;
 
-	fDesktop->UnlockSingleWindow();
+	_UnlockSingleWindow();
 
 	if (fWindow->SheetParent() != NULL) {
 		fDesktop->LockAllWindows();
@@ -437,14 +437,37 @@ ServerWindow::_Hide()
 			// last step hides it (AS_SHEET_ANIMATION_STEP).
 			fDesktop->StartSheetAnimation(fWindow.Get(), -1);
 			fDesktop->UnlockAllWindows();
-			fDesktop->LockSingleWindow();
+			_LockSingleWindow();
 			return;
 		}
 		fDesktop->UnlockAllWindows();
 	}
 
 	fDesktop->HideWindow(fWindow.Get());
+	_LockSingleWindow();
+}
+
+
+/*!	With the window lock held for reading, the copies of what this thread draws
+	to the front buffer are gathered (DrawingEngine::BeginBatch()). They have to
+	be made before the lock is released, as everything can move then. All of
+	this class takes the lock with these two methods.
+*/
+void
+ServerWindow::_LockSingleWindow()
+{
 	fDesktop->LockSingleWindow();
+	if (fWindow.IsSet())
+		fWindow->ScreenDrawingEngine()->BeginBatch();
+}
+
+
+void
+ServerWindow::_UnlockSingleWindow()
+{
+	if (fWindow.IsSet())
+		fWindow->ScreenDrawingEngine()->EndBatch();
+	fDesktop->UnlockSingleWindow();
 }
 
 
@@ -744,9 +767,9 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				DTRACE(("ServerWindow %s: Message AS_MINIMIZE_WINDOW, "
 					"minimize: %d\n", Title(), minimize));
 
-				fDesktop->UnlockSingleWindow();
+				_UnlockSingleWindow();
 				fDesktop->MinimizeWindow(fWindow.Get(), minimize);
-				fDesktop->LockSingleWindow();
+				_LockSingleWindow();
 			}
 			break;
 		}
@@ -760,14 +783,14 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			DTRACE(("ServerWindow %s: Message AS_ACTIVATE_WINDOW: activate: "
 				"%d\n", Title(), activate));
 
-			fDesktop->UnlockSingleWindow();
+			_UnlockSingleWindow();
 
 			if (activate)
 				fDesktop->SelectWindow(fWindow.Get());
 			else
 				fDesktop->SendWindowBehind(fWindow.Get(), NULL);
 
-			fDesktop->LockSingleWindow();
+			_LockSingleWindow();
 			break;
 		}
 		case AS_SEND_BEHIND:
@@ -1481,10 +1504,10 @@ ServerWindow::_DispatchViewMessage(int32 code,
 						// locked itself, waits for Desktop write lock, but
 						// we have it, now we are trying to lock the event
 						// dispatcher -> deadlock)
-fDesktop->UnlockSingleWindow();
+_UnlockSingleWindow();
 						fDesktop->EventDispatcher().RemoveListener(
 							EventTarget(), token);
-fDesktop->LockSingleWindow();
+_LockSingleWindow();
 					}
 
 					if (fCurrentView == view || fCurrentView->HasParent(view))
@@ -1540,7 +1563,7 @@ fDesktop->LockSingleWindow();
 			if (link.Read<uint32>(&options) == B_OK) {
 				fCurrentView->SetEventMask(eventMask, options);
 
-fDesktop->UnlockSingleWindow();
+_UnlockSingleWindow();
 				// TODO: possible deadlock!
 				if (eventMask != 0 || options != 0) {
 					fDesktop->EventDispatcher().AddListener(EventTarget(),
@@ -1549,7 +1572,7 @@ fDesktop->UnlockSingleWindow();
 					fDesktop->EventDispatcher().RemoveListener(EventTarget(),
 						fCurrentView->Token());
 				}
-fDesktop->LockSingleWindow();
+_LockSingleWindow();
 			}
 			break;
 		}
@@ -1561,7 +1584,7 @@ fDesktop->LockSingleWindow();
 
 			link.Read<uint32>(&eventMask);
 			if (link.Read<uint32>(&options) == B_OK) {
-fDesktop->UnlockSingleWindow();
+_UnlockSingleWindow();
 				// TODO: possible deadlock
 				if (eventMask != 0 || options != 0) {
 					if (options & B_LOCK_WINDOW_FOCUS)
@@ -1572,7 +1595,7 @@ fDesktop->UnlockSingleWindow();
 					fDesktop->EventDispatcher().RemoveTemporaryListener(EventTarget(),
 						fCurrentView->Token());
 				}
-fDesktop->LockSingleWindow();
+_LockSingleWindow();
 			}
 
 			// TODO: support B_LOCK_WINDOW_FOCUS option in Desktop
@@ -2579,10 +2602,10 @@ fDesktop->LockSingleWindow();
 						BReference<ServerBitmap> bitmap(
 							fServerApp->GetBitmap(bitmapToken), true);
 						// TODO: possible deadlock
-fDesktop->UnlockSingleWindow();
+_UnlockSingleWindow();
 						fDesktop->EventDispatcher().SetDragMessage(dragMessage,
 							bitmap, offset);
-fDesktop->LockSingleWindow();
+_LockSingleWindow();
 				}
 				delete[] buffer;
 			}
@@ -2612,10 +2635,10 @@ fDesktop->LockSingleWindow();
 				if (link.Read(buffer, bufferSize) == B_OK
 					&& dragMessage.Unflatten(&stream) == B_OK) {
 						// TODO: possible deadlock
-fDesktop->UnlockSingleWindow();
+_UnlockSingleWindow();
 						fDesktop->EventDispatcher().SetDragMessage(dragMessage,
 							NULL /* should be dragRect */, offset);
-fDesktop->LockSingleWindow();
+_LockSingleWindow();
 				}
 				delete[] buffer;
 			}
@@ -4651,7 +4674,7 @@ ServerWindow::_MessageLooper()
 				}
 
 				if (lockedDesktopSingleWindow)
-					fDesktop->UnlockSingleWindow();
+					_UnlockSingleWindow();
 
 				if (fWindow->SheetAnimation() != 0)
 					_FinishSheetAnimation();
@@ -4673,7 +4696,7 @@ ServerWindow::_MessageLooper()
 				// We may already still hold the read-lock from the previous
 				// inner-loop iteration.
 				if (lockedDesktopSingleWindow) {
-					fDesktop->UnlockSingleWindow();
+					_UnlockSingleWindow();
 					lockedDesktopSingleWindow = false;
 				}
 				fDesktop->LockAllWindows();
@@ -4682,7 +4705,7 @@ ServerWindow::_MessageLooper()
 				// so there is nothing else to do besides read-locking unless
 				// we already have the read-lock from the previous iteration.
 				if (!lockedDesktopSingleWindow) {
-					fDesktop->LockSingleWindow();
+					_LockSingleWindow();
 					lockedDesktopSingleWindow = true;
 				}
 			}
@@ -4694,6 +4717,11 @@ ServerWindow::_MessageLooper()
 				&& HasDirectFrameBufferAccess()) {
 				HandleDirectConnection(B_DIRECT_START | B_BUFFER_RESET);
 			}
+
+			// The client may look at the screen once it has its reply, and an
+			// update draws what is not to be seen before it is complete.
+			if ((requests & kRedraw) != 0 || receiver.NeedsReply())
+				fWindow->ScreenDrawingEngine()->FlushBatch();
 
 			if ((requests & kRedraw) != 0) {
 #ifdef PROFILE_MESSAGE_LOOP
@@ -4737,12 +4765,19 @@ ServerWindow::_MessageLooper()
 
 			// Only process up to 70 waiting messages at once (we have the
 			// Desktop locked), but don't hold the lock longer than 10 ms
-			if (!receiver.HasMessages() || ++messagesProcessed > 70
-				|| system_time() - processingStart > 10000) {
+			if (!receiver.HasMessages() || ++messagesProcessed > 70) {
 				if (lockedDesktopSingleWindow)
-					fDesktop->UnlockSingleWindow();
+					_UnlockSingleWindow();
 				break;
 			}
+			const bigtime_t now = system_time();
+			if (now - processingStart > 10000) {
+				if (lockedDesktopSingleWindow)
+					_UnlockSingleWindow();
+				break;
+			}
+			if (lockedDesktopSingleWindow)
+				fWindow->ScreenDrawingEngine()->FlushBatchIfDue(now);
 
 			// next message
 			status_t status = receiver.GetNextMessage(code);
@@ -4750,7 +4785,7 @@ ServerWindow::_MessageLooper()
 				// that shouldn't happen, it's our port
 				printf("Someone deleted our message port!\n");
 				if (lockedDesktopSingleWindow)
-					fDesktop->UnlockSingleWindow();
+					_UnlockSingleWindow();
 
 				// try to let our client die happily
 				NotifyQuitRequested();

@@ -233,6 +233,7 @@ public:
 	// Drawing there makes them current again; reading the drawing buffer as
 	// the screen's contents takes them from the frame buffer first.
 			void				MarkStale(const BRegion& region);
+			void				MarkCurrent(const BRegion& region);
 			void				RefreshStale(const BRegion& region);
 			void				ForgetStale();
 
@@ -304,7 +305,7 @@ protected:
 	// taken up again (_TakeUpDeviceCopies()).
 	virtual	bool				_CopyBackToShadowByDevice(
 									RenderingBuffer* shadow,
-									const IntRect& area)
+									const BRegion& region)
 									{ return false; }
 
 	// When the device's copies fail (its driver lost the engine, say), the
@@ -323,8 +324,9 @@ protected:
 private:
 			struct FlushWorker;
 			struct FlushTarget;
-			status_t			_CopyAreaToFront(const IntRect& area);
-			bool				_QueueForFlush(const IntRect& area,
+			status_t			_CopyRegionToFront(const BRegion& region);
+			status_t			_CopyAreaToFront(const BRegion& region);
+			bool				_QueueForFlush(const BRegion& region,
 									int32 shadowSlot, int32 shadow);
 	static	status_t			_FlushThreadEntry(void* data);
 			void				_FlushThread(FlushTarget& target);
@@ -520,7 +522,6 @@ private:
 			int32				fShadowReaders;
 									// targets copying from the other
 			struct ShadowWrite {
-				IntRect			rect;
 				int32			shadow;
 				bool			used;
 			};

@@ -645,13 +645,34 @@ status_t
 HWInterface::InvalidateRegion(const BRegion& region)
 {
 	int32 count = region.CountRects();
-	for (int32 i = 0; i < count; i++) {
-		status_t result = Invalidate(region.RectAt(i));
-		if (result != B_OK)
-			return result;
+	if (count == 0)
+		return B_OK;
+
+	if (atomic_get(&fScreenObserverCount) > 0) {
+		for (int32 i = 0; i < count; i++)
+			_ScreenChanged(region.RectAt(i));
 	}
 
+	MarkCurrent(region);
+	if (IsDoubleBuffered())
+		return _CopyRegionToFront(region);
+
 	return B_OK;
+}
+
+
+/*!	The region (frame buffer pixels) was drawn into: the drawing buffer is the
+	current one there. Read locked.
+*/
+void
+HWInterface::MarkCurrent(const BRegion& region)
+{
+	if (atomic_get(&fHasStale) == 0)
+		return;
+
+	BAutolock _(fStaleLock);
+	fStaleRegion.Exclude(&region);
+	atomic_set(&fHasStale, fStaleRegion.CountRects() > 0 ? 1 : 0);
 }
 
 
@@ -681,21 +702,43 @@ HWInterface::Invalidate(const BRect& frame)
 status_t
 HWInterface::CopyBackToFront(const BRect& frame)
 {
+	// we need to mess with the area, but it is const
+	IntRect area(frame);
+	if (!area.IsValid())
+		return B_BAD_VALUE;
+
+	BRegion region;
+	region.Set((clipping_rect)area);
+	return _CopyRegionToFront(region);
+}
+
+
+/*!	The region's rectangles go to the flush's shadow (or to the screen)
+	together: that takes the lock, and a job and a wait of the device, once
+	and not for every rectangle. Read locked.
+*/
+status_t
+HWInterface::_CopyRegionToFront(const BRegion& wanted)
+{
 	RenderingBuffer* frontBuffer = FrontBuffer();
 	RenderingBuffer* backBuffer = BackBuffer();
 
 	if (!backBuffer || !frontBuffer)
 		return B_NO_INIT;
 
-	// we need to mess with the area, but it is const
-	IntRect area(frame);
-	IntRect bufferClip(backBuffer->Bounds());
-
-	if (!area.IsValid() || !area.Intersects(bufferClip))
-		return B_BAD_VALUE;
-
 	// make sure we don't copy out of bounds
-	area = bufferClip & area;
+	BRegion region(wanted);
+	const clipping_rect bounds = (clipping_rect)IntRect(backBuffer->Bounds());
+	const clipping_rect frame = region.FrameInt();
+	if (frame.left < bounds.left || frame.top < bounds.top
+		|| frame.right > bounds.right || frame.bottom > bounds.bottom) {
+		BRegion bufferRegion;
+		bufferRegion.Set(bounds);
+		region.IntersectWith(&bufferRegion);
+	}
+	const int32 count = region.CountRects();
+	if (count == 0)
+		return B_BAD_VALUE;
 
 	if (fFlushing && fSoftwareRotation == 0) {
 		// what is drawn goes into the current shadow now, from which the
@@ -713,7 +756,6 @@ HWInterface::CopyBackToFront(const BRect& frame)
 			if (shadow != NULL) {
 				for (int32 i = 0; i < 32; i++) {
 					if (!fShadowWrites[i].used) {
-						fShadowWrites[i].rect = area;
 						fShadowWrites[i].shadow = which;
 						fShadowWrites[i].used = true;
 						slot = i;
@@ -727,44 +769,51 @@ HWInterface::CopyBackToFront(const BRect& frame)
 			// a shadow in the device's memory: the device copies, the CPU
 			// is free (or, when it cannot, the flush copies from the back
 			// buffer until the device is taken up again)
-			_CopyBackToShadowByDevice(shadow, area);
+			_CopyBackToShadowByDevice(shadow, region);
 		} else if (shadow != NULL && slot >= 0) {
 			uint32 srcBPR = backBuffer->BytesPerRow();
 			uint32 dstBPR = shadow->BytesPerRow();
-			uint8* src = (uint8*)backBuffer->Bits() + area.top * srcBPR
-				+ area.left * 4;
-			uint8* dst = (uint8*)shadow->Bits() + area.top * dstBPR
-				+ area.left * 4;
-			size_t bytes = (area.right - area.left + 1) * 4;
-			for (int32 y = area.top; y <= area.bottom; y++) {
-				memcpy(dst, src, bytes);
-				src += srcBPR;
-				dst += dstBPR;
+			for (int32 i = 0; i < count; i++) {
+				const clipping_rect area = region.RectAtInt(i);
+				uint8* src = (uint8*)backBuffer->Bits() + area.top * srcBPR
+					+ area.left * 4;
+				uint8* dst = (uint8*)shadow->Bits() + area.top * dstBPR
+					+ area.left * 4;
+				size_t bytes = (area.right - area.left + 1) * 4;
+				for (int32 y = area.top; y <= area.bottom; y++) {
+					memcpy(dst, src, bytes);
+					src += srcBPR;
+					dst += dstBPR;
+				}
 			}
 		}
-		if (_QueueForFlush(area, slot, which))
+		if (_QueueForFlush(region, slot, which))
 			return B_OK;
 	}
 
-	return _CopyAreaToFront(area);
+	return _CopyAreaToFront(region);
 }
 
 
-/*!	Copies the area (within the back buffer) to the screen now, leaving out
+/*!	Copies the region (within the back buffer) to the screen now, leaving out
 	the cursor's place and drawing the cursor over it. Read locked.
 */
 status_t
-HWInterface::_CopyAreaToFront(const IntRect& area)
+HWInterface::_CopyAreaToFront(const BRegion& area)
 {
 	bool cursorLocked = fFloatingOverlaysLock.Lock();
 
-	BRegion region((BRect)area);
+	BRegion region(area);
 	if (IsDoubleBuffered())
 		region.Exclude((clipping_rect)_CursorFrame());
 
 	_CopyBackToFront(region);
 
-	_DrawCursor(area);
+	// only where something was copied: elsewhere the back buffer may not be
+	// ready to be shown
+	const int32 count = area.CountRects();
+	for (int32 i = 0; i < count; i++)
+		_DrawCursor(IntRect(area.RectAt(i)));
 
 	if (cursorLocked)
 		fFloatingOverlaysLock.Unlock();
@@ -1295,7 +1344,7 @@ HWInterface::_RefreshDeviceShadows()
 			|| shadow->Width() != backBuffer->Width()
 			|| shadow->Height() != backBuffer->Height())
 			continue;
-		if (!_CopyBackToShadowByDevice(shadow, IntRect(backBuffer->Bounds())))
+		if (!_CopyBackToShadowByDevice(shadow, BRegion((BRect)backBuffer->Bounds())))
 			return false;
 	}
 	return true;
@@ -1596,7 +1645,7 @@ HWInterface::_UpdateFlushTargets()
 					min_c(shadow->BitsLength(), backBuffer->BitsLength()));
 			} else {
 				filled = _CopyBackToShadowByDevice(shadow,
-					IntRect(backBuffer->Bounds()));
+					BRegion((BRect)backBuffer->Bounds()));
 			}
 			if (filled)
 				fFlushShadow[i].SetTo(shadow);
@@ -1623,7 +1672,7 @@ HWInterface::_UpdateFlushTargets()
 
 
 bool
-HWInterface::_QueueForFlush(const IntRect& area, int32 shadowSlot,
+HWInterface::_QueueForFlush(const BRegion& region, int32 shadowSlot,
 	int32 which)
 {
 	if (!fFlushLock.Lock())
@@ -1637,6 +1686,7 @@ HWInterface::_QueueForFlush(const IntRect& area, int32 shadowSlot,
 	}
 
 	// to every output that shows some of it, or else to the whole screen
+	const IntRect area(region.Frame());
 	bool routed = false;
 	if (fFlushPerOutput) {
 		for (int32 i = 1; i < fFlushTargetCount; i++) {
@@ -1644,7 +1694,16 @@ HWInterface::_QueueForFlush(const IntRect& area, int32 shadowSlot,
 			if (!target.frame.IsValid() || !target.frame.Intersects(area))
 				continue;
 			bool wasEmpty = target.pending[which].CountRects() == 0;
-			target.pending[which].Include((clipping_rect)(target.frame & area));
+			if (target.frame.Contains(area))
+				target.pending[which].Include(&region);
+			else {
+				BRegion shown;
+				shown.Set((clipping_rect)target.frame);
+				shown.IntersectWith(&region);
+				if (shown.CountRects() == 0)
+					continue;
+				target.pending[which].Include(&shown);
+			}
 			target.queued++;
 			if (wasEmpty)
 				release_sem_etc(target.wake, 1, B_DO_NOT_RESCHEDULE);
@@ -1654,7 +1713,7 @@ HWInterface::_QueueForFlush(const IntRect& area, int32 shadowSlot,
 	if (!routed) {
 		FlushTarget& target = fFlushTargets[0];
 		bool wasEmpty = target.pending[which].CountRects() == 0;
-		target.pending[which].Include((clipping_rect)area);
+		target.pending[which].Include(&region);
 		target.queued++;
 		if (wasEmpty)
 			release_sem_etc(target.wake, 1, B_DO_NOT_RESCHEDULE);
