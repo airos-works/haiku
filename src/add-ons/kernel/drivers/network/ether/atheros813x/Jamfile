@@ -16,3 +16,5 @@ KernelAddon atheros813x :
 	if_alc.c
 	: libfreebsd_network.a freebsd_mii.a
 	;
+
+SetDriverPciIds atheros813x ;

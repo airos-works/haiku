@@ -57,6 +57,7 @@
 #include <dev/pci/if_wpivar.h>
 
 #ifdef __FreeBSD_version
+#include <sys/module.h>
 #include <sys/device.h>
 #include <net/ifq.h>
 #define DEVNAME(_s) gDriverName
@@ -205,6 +206,8 @@ static driver_t wpi_pci_driver = {
 };
 
 DRIVER_MODULE(wpi, pci, wpi_pci_driver, NULL, NULL);
+MODULE_PNP_INFO("U16:vendor;U16:device", pci, wpi, wpi_devices,
+    nitems(wpi_devices));
 #else
 struct cfdriver wpi_cd = {
 	NULL, "wpi", DV_IFNET

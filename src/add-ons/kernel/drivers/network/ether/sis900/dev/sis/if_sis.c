@@ -2407,4 +2407,6 @@ static driver_t sis_driver = {
 };
 
 DRIVER_MODULE(sis, pci, sis_driver, 0, 0);
+MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, sis, sis_devs,
+    nitems(sis_devs) - 1);
 DRIVER_MODULE(miibus, sis, miibus_driver, 0, 0);

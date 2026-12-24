@@ -19,6 +19,8 @@ KernelAddon nforce :
 	: libfreebsd_network.a freebsd_mii.a
 	;
 
+SetDriverPciIds nforce ;
+
 ObjectHdrs [ FGristFiles ciphy$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
 Includes [ FGristFiles ciphy.c ] : <src!libs!compat!freebsd_network>miidevs.h ;

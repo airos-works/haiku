@@ -227,6 +227,8 @@ static driver_t vge_driver = {
 };
 
 DRIVER_MODULE(vge, pci, vge_driver, 0, 0);
+MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, vge, vge_devs,
+    nitems(vge_devs) - 1);
 DRIVER_MODULE(miibus, vge, miibus_driver, 0, 0);
 
 #ifdef VGE_EEPROM

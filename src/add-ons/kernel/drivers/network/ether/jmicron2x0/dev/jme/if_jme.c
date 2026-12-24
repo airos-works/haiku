@@ -189,6 +189,8 @@ static driver_t jme_driver = {
 };
 
 DRIVER_MODULE(jme, pci, jme_driver, 0, 0);
+MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, jme, jme_devs,
+    nitems(jme_devs));
 DRIVER_MODULE(miibus, jme, miibus_driver, 0, 0);
 
 static struct resource_spec jme_res_spec_mem[] = {

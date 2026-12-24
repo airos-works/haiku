@@ -74,6 +74,7 @@
 #include <dev/pci/if_mwxreg.h>
 
 #ifdef __FreeBSD_version
+#include <sys/module.h>
 #include <sys/device.h>
 #include <net/ifq.h>
 #define DEVNAME(_s) gDriverName
@@ -2336,6 +2337,8 @@ static driver_t mwx_pci_driver = {
 };
 
 DRIVER_MODULE(mwx, pci, mwx_pci_driver, NULL, NULL);
+MODULE_PNP_INFO("U16:vendor;U16:device", pci, mwx, mwx_devices,
+    nitems(mwx_devices));
 #else
 int
 mwx_activate(struct device *self, int act)

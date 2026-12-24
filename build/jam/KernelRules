@@ -180,6 +180,24 @@ rule KernelMergeObject
 	MergeObjectFromObjects $(1) : $(2:S=$(SUFOBJ)) : $(4) ;
 }
 
+rule SetDriverPciIds target
+{
+	# SetDriverPciIds <driver> ;
+	# For a kernel add-on in drivers/dev that declares all devices it is for
+	# with DRIVER_PCI_IDS() (or MODULE_PNP_INFO()): the kernel will not load it
+	# if none of them is there. See headers/private/kernel/driver_pci_ids.h.
+
+	Depends $(target) : <build>set_driver_pci_ids ;
+	SetDriverPciIds1 $(target) : <build>set_driver_pci_ids ;
+}
+
+actions SetDriverPciIds1
+{
+	$(HOST_ADD_BUILD_COMPATIBILITY_LIB_DIR) \
+	$(2[1]) "$(1)"
+}
+
+
 rule KernelStaticLibrary
 {
 	# KernelStaticLibrary <name> : <sources> : <extra cc flags> ;

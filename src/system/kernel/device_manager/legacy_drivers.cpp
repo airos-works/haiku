@@ -8,15 +8,20 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <new>
 #include <stdio.h>
 
 #include <FindDirectory.h>
+#include <fs_info.h>
 #include <image.h>
 #include <NodeMonitor.h>
+#include <PCI.h>
 
+#include <AutoDeleterDrivers.h>
 #include <boot_device.h>
 #include <boot/kernel_args.h>
+#include <driver_pci_ids.h>
 #include <elf.h>
 #include <find_directory_private.h>
 #include <fs/devfs.h>
@@ -24,6 +29,7 @@
 #include <fs/node_monitor.h>
 #include <Notifications.h>
 #include <safemode.h>
+#include <syscalls.h>
 #include <util/DoublyLinkedList.h>
 #include <util/OpenHashTable.h>
 #include <util/Stack.h>
@@ -283,6 +289,79 @@ static DriverTable* sDriverHash;
 //	#pragma mark - driver private
 
 
+/*!	Returns whether the driver at \a path is only for PCI devices that are not
+	there, so that there is no point in loading it. The driver's file tells
+	which devices it is for (see driver_pci_ids.h).
+	Whenever anything is unclear, this returns \c false.
+*/
+static bool
+driver_lacks_hardware(const char* path)
+{
+	FileDescriptorCloser file(open(path, O_RDONLY | O_CLOEXEC));
+	if (!file.IsSet())
+		return false;
+
+	FileDescriptorCloser attribute(_kern_open_attr(file.Get(), NULL,
+		DRIVER_PCI_IDS_ATTRIBUTE, B_RAW_TYPE, O_RDONLY));
+	if (!attribute.IsSet())
+		return false;
+
+	// Only believe files in packages. Overwriting a driver with another one
+	// leaves the attributes of the old one in place.
+	struct stat stat;
+	fs_info fsInfo;
+	if (fstat(file.Get(), &stat) != 0
+		|| _kern_read_fs_info(stat.st_dev, &fsInfo) != B_OK
+		|| strcmp(fsInfo.fsh_name, "packagefs") != 0) {
+		return false;
+	}
+
+	pci_module_info* pci;
+	if (get_module(B_PCI_MODULE_NAME, (module_info**)&pci) != B_OK)
+		return false;
+
+	bool lacksHardware = false;
+	off_t position = 0;
+	while (true) {
+		driver_pci_id ids[64];
+		const ssize_t bytesRead = _kern_read(attribute.Get(), position, ids,
+			sizeof(ids));
+		if (bytesRead < 0 || bytesRead % sizeof(driver_pci_id) != 0) {
+			lacksHardware = false;
+			break;
+		}
+		if (bytesRead == 0)
+			break;
+		position += bytesRead;
+
+		// Without any PCI device this stays false.
+		lacksHardware = false;
+		bool found = false;
+		pci_info info;
+		for (long i = 0; !found && pci->get_nth_pci_info(i, &info) == B_OK;
+				i++) {
+			lacksHardware = true;
+			for (size_t k = 0; k < bytesRead / sizeof(driver_pci_id); k++) {
+				if ((ids[k].vendor == info.vendor_id
+						|| ids[k].vendor == DRIVER_PCI_ID_ANY)
+					&& (ids[k].device == info.device_id
+						|| ids[k].device == DRIVER_PCI_ID_ANY)) {
+					found = true;
+					break;
+				}
+			}
+		}
+		if (found || !lacksHardware) {
+			lacksHardware = false;
+			break;
+		}
+	}
+
+	put_module(B_PCI_MODULE_NAME);
+	return lacksHardware;
+}
+
+
 /*!	Collects all published devices of a driver, compares them to what the
 	driver would publish now, and then publishes/unpublishes the devices
 	as needed.
@@ -375,6 +454,12 @@ load_driver(legacy_driver* driver)
 	// load the module
 	image_id image = driver->image;
 	if (image < 0) {
+		if (driver_lacks_hardware(driver->path)) {
+			TRACE(("devfs: \"%s\" has no hardware, not loaded\n",
+				driver->name));
+			return driver->image = ENXIO;
+		}
+
 		image = load_kernel_add_on(driver->path);
 		if (image < 0)
 			return image;
@@ -1158,10 +1243,22 @@ new_driver_entry(const char* path, dev_t device, ino_t node)
 static status_t
 try_drivers(DriverEntryList& list)
 {
+	int32 skipped = 0;
 	while (true) {
 		driver_entry* entry = list.RemoveHead();
 		if (entry == NULL)
 			break;
+
+		if (driver_lacks_hardware(entry->path)) {
+			// Only remember it: it is looked at again when hardware is plugged
+			// in, or when it is updated.
+			legacy_driver_add(entry->path);
+			skipped++;
+
+			free(entry->path);
+			delete entry;
+			continue;
+		}
 
 		image_id image = load_kernel_add_on(entry->path);
 		if (image >= 0) {
@@ -1176,6 +1273,11 @@ try_drivers(DriverEntryList& list)
 
 		free(entry->path);
 		delete entry;
+	}
+
+	if (skipped > 0) {
+		dprintf("devfs: %" B_PRId32 " drivers not loaded, their PCI devices are "
+			"not there\n", skipped);
 	}
 
 	return B_OK;

@@ -1,0 +1,11 @@
+SubDir HAIKU_TOP src tools set_driver_pci_ids ;
+
+# (That directory also has replacements for headers like <string.h>.)
+SubDirC++Flags -idirafter [ FDirName $(HAIKU_TOP) headers private kernel ] ;
+
+USES_BE_API on <build>set_driver_pci_ids = true ;
+
+BuildPlatformMain <build>set_driver_pci_ids
+	: set_driver_pci_ids.cpp
+	: $(HOST_LIBBE) $(HOST_LIBSTDC++) $(HOST_LIBSUPC++)
+;

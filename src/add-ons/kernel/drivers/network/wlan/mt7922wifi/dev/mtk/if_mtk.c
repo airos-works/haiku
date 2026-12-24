@@ -1253,3 +1253,5 @@ static driver_t mtk_driver = {
 };
 
 DRIVER_MODULE(mtk, pci, mtk_driver, NULL, NULL);
+MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, mtk, mtk_parts,
+    nitems(mtk_parts) - 1);

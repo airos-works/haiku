@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include <AGP.h>
+#include <driver_pci_ids.h>
 #include <KernelExport.h>
 #include <OS.h>
 #include <PCI.h>
@@ -665,6 +666,10 @@ const struct supported_device {
 	{0x73ff, 13, 5, RADEON_NAVI, CHIP_STD, "Radeon RX Navi (Dimgrey)"},
 #endif
 };
+
+// "vendor" is VENDOR_ID_ATI
+DRIVER_PCI_IDS(radeon_hd, "T:vendor=0x1002;U32:device",
+	kSupportedDevices, B_COUNT_OF(kSupportedDevices));
 
 
 int32 api_version = B_CUR_DRIVER_API_VERSION;

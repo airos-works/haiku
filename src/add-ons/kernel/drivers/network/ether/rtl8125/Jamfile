@@ -18,3 +18,5 @@ KernelAddon rtl8125 :
 	:
 	libfreebsd_network.a
 	;
+
+SetDriverPciIds rtl8125 ;

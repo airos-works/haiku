@@ -59,6 +59,7 @@
 //#include <dev/pci/pcidevs.h>
 
 #ifdef __FreeBSD_version
+#include <sys/module.h>
 #include <net/ifq.h>
 #define SC_DEV_FOR_PCI sc->sc_dev
 #define DEVNAME(_s) gDriverName
@@ -485,6 +486,8 @@ static driver_t rge_pci_driver = {
 };
 
 DRIVER_MODULE(rge, pci, rge_pci_driver, NULL, NULL);
+MODULE_PNP_INFO("U16:vendor;U16:device", pci, rge, rge_devices,
+    nitems(rge_devices));
 #else
 int
 rge_activate(struct device *self, int act)

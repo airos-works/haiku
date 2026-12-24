@@ -23,3 +23,5 @@ KernelAddon intel22x :
 	igc_txrx.c
 	: freebsd_iflib.a libfreebsd_network.a
 	;
+
+SetDriverPciIds intel22x ;

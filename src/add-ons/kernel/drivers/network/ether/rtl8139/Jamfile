@@ -19,6 +19,8 @@ KernelAddon rtl8139 :
 	: libfreebsd_network.a freebsd_mii.a
 	;
 
+SetDriverPciIds rtl8139 ;
+
 ObjectHdrs [ FGristFiles rlphy$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
 Includes [ FGristFiles rlphy.c ] : <src!libs!compat!freebsd_network>miidevs.h ;

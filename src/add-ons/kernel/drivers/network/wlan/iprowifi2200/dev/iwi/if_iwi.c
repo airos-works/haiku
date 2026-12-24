@@ -241,6 +241,8 @@ static driver_t iwi_driver = {
 };
 
 DRIVER_MODULE(iwi, pci, iwi_driver, NULL, NULL);
+MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, iwi, iwi_ident_table,
+    nitems(iwi_ident_table) - 1);
 
 MODULE_VERSION(iwi, 1);
 

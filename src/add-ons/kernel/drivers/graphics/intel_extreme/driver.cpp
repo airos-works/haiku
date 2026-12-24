@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include <AGP.h>
+#include <driver_pci_ids.h>
 #include <driver_settings.h>
 #include <KernelExport.h>
 #include <OS.h>
@@ -228,6 +229,10 @@ const struct supported_device {
 #endif
 
 };
+
+// "vendor" is VENDOR_ID_INTEL
+DRIVER_PCI_IDS(intel_extreme, "T:vendor=0x8086;U32:device",
+	kSupportedDevices, B_COUNT_OF(kSupportedDevices));
 
 int32 api_version = B_CUR_DRIVER_API_VERSION;
 

@@ -27,3 +27,5 @@ KernelAddon mediatekwifi :
 	openbsd_wlan.a
 	libfreebsd_network.a
 	;
+
+SetDriverPciIds mediatekwifi ;

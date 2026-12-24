@@ -19,6 +19,8 @@ KernelAddon attansic_l1 :
 	: libfreebsd_network.a freebsd_mii.a
 	;
 
+SetDriverPciIds attansic_l1 ;
+
 ObjectHdrs [ FGristFiles atphy$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
 Includes [ FGristFiles atphy.c ] : <src!libs!compat!freebsd_network>miidevs.h ;

@@ -284,6 +284,8 @@ static driver_t mwl_pci_driver = {
 };
 
 DRIVER_MODULE(mwl, pci, mwl_pci_driver, 0, 0);
+MODULE_PNP_INFO("U16:vendor;U16:device;D:#", pci, mwl, mwl_pci_ids,
+    nitems(mwl_pci_ids) - 1);
 MODULE_VERSION(mwl, 1);
 MODULE_DEPEND(mwl, wlan, 1, 1, 1);		/* 802.11 media layer */
 MODULE_DEPEND(mwl, firmware, 1, 1, 1);

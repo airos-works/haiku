@@ -20,3 +20,5 @@ KernelAddon idualwifi7260 :
 	openbsd_wlan.a
 	libfreebsd_network.a
 	;
+
+SetDriverPciIds idualwifi7260 ;

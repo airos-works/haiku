@@ -20,6 +20,8 @@ KernelAddon syskonnect :
 	: libfreebsd_network.a freebsd_mii.a
 	;
 
+SetDriverPciIds syskonnect ;
+
 ObjectHdrs [ FGristFiles e1000phy$(SUFOBJ) xmphy$(SUFOBJ) ]
 	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
 Includes [ FGristFiles e1000phy.c xmphy.c ] : <src!libs!compat!freebsd_network>miidevs.h ;

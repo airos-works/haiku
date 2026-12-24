@@ -17,6 +17,8 @@ KernelAddon intel_extreme :
 	: libgraphicscommon.a
 ;
 
+SetDriverPciIds intel_extreme ;
+
 SEARCH on [ FGristFiles
 		kernel_cpp.cpp 
 	] = [ FDirName $(HAIKU_TOP) src system kernel util ] ;

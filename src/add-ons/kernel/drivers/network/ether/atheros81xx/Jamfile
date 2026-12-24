@@ -16,3 +16,5 @@ KernelAddon atheros81xx :
 	if_ale.c
 	: libfreebsd_network.a freebsd_mii.a
 	;
+
+SetDriverPciIds atheros81xx ;

@@ -16,3 +16,5 @@ KernelAddon vmxnet :
 	if_vmx.c
 	: freebsd_iflib.a libfreebsd_network.a
 	;
+
+SetDriverPciIds vmxnet ;
