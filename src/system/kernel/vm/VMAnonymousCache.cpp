@@ -153,6 +153,7 @@ static swap_file* sSwapFileAlloc = NULL; // allocate from here
 static uint32 sSwapFileCount = 0;
 
 static off_t sAvailableSwapSpace = 0;
+static off_t sTotalSwapSpace = 0;
 static mutex sAvailableSwapSpaceLock;
 
 static object_cache* sSwapBlockCache;
@@ -1614,6 +1615,7 @@ swap_file_add(const char* path)
 
 	mutex_lock(&sAvailableSwapSpaceLock);
 	sAvailableSwapSpace += (off_t)pageCount * B_PAGE_SIZE;
+	sTotalSwapSpace += (off_t)pageCount * B_PAGE_SIZE;
 	mutex_unlock(&sAvailableSwapSpaceLock);
 
 	vm_unreserve_memory_or_swap((off_t)pageCount * B_PAGE_SIZE);
@@ -1660,6 +1662,7 @@ swap_file_delete(const char* path)
 
 	mutex_lock(&sAvailableSwapSpaceLock);
 	sAvailableSwapSpace -= swapFileSize * B_PAGE_SIZE;
+	sTotalSwapSpace -= swapFileSize * B_PAGE_SIZE;
 	mutex_unlock(&sAvailableSwapSpaceLock);
 
 	truncate(path, 0);
@@ -1705,6 +1708,7 @@ swap_init(void)
 	// init available swap space
 	mutex_init(&sAvailableSwapSpaceLock, "avail swap space");
 	sAvailableSwapSpace = 0;
+	sTotalSwapSpace = 0;
 
 	add_debugger_command_etc("swap", &dump_swap_info,
 		"Print infos about the swap usage",
@@ -1893,9 +1897,19 @@ swap_init_post_modules()
 
 
 //! Used by page daemon to free swap space.
+/*!	Frees the swap space of a page that is in memory and in use again, if swap
+	space is getting short. As long as it isn't, the page better keeps its
+	copy there: unless it is changed, it can be paged out again without
+	writing it, and pages written together stay together.
+*/
 bool
 swap_free_page_swap_space(vm_page* page)
 {
+	if (atomic_get64(&sAvailableSwapSpace)
+			> atomic_get64(&sTotalSwapSpace) / 2) {
+		return false;
+	}
+
 	VMAnonymousCache* cache = dynamic_cast<VMAnonymousCache*>(page->Cache());
 	if (cache == NULL)
 		return false;
