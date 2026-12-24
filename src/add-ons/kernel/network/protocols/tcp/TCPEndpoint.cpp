@@ -1419,6 +1419,11 @@ TCPEndpoint::GetOption(int option, void* _value, int* _length)
 			*_length = sizeof(int);
 			return B_OK;
 
+		case TCP_NOPUSH:
+			*value = (fOptions & TCP_NOPUSH) != 0 ? 1 : 0;
+			*_length = sizeof(int);
+			return B_OK;
+
 		case TCP_NOTSENT_LOWAT:
 			*value = fNotSentLowWaterMark;
 			*_length = sizeof(int);
@@ -1476,6 +1481,15 @@ TCPEndpoint::SetOption(int option, const void* _value, int length)
 				fOptions |= TCP_NODELAY;
 			else
 				fOptions &= ~TCP_NODELAY;
+			return B_OK;
+
+		case TCP_NOPUSH:
+			if (value)
+				fOptions |= TCP_NOPUSH;
+			else if ((fOptions & TCP_NOPUSH) != 0) {
+				fOptions &= ~TCP_NOPUSH;
+				_SendQueued();
+			}
 			return B_OK;
 
 		case TCP_NOTSENT_LOWAT:
@@ -3784,13 +3798,16 @@ TCPEndpoint::_ShouldSendSegment(tcp_segment_header& segment, uint32 length,
 	if (length > 0) {
 		// Avoid the silly window syndrome - we only send a segment in case:
 		// - we have a full segment to send, or
-		// - we're at the end of our buffer queue, or
+		// - we're at the end of our buffer queue, unless the application has
+		//   told us that more is to come (TCP_NOPUSH), or
 		// - the buffer is at least larger than half of the maximum send window,
 		//   or
 		// - we're retransmitting data
 		if (length >= segmentMaxSize
 				// more than one segment: for a device that segments TCP
-			|| tcp_sequence(fSendNext + length) == fSendQueue.LastSequence()
+			|| ((fOptions & TCP_NOPUSH) == 0
+				&& tcp_sequence(fSendNext + length)
+					== fSendQueue.LastSequence())
 			|| (fSendMaxWindow > 0 && length >= fSendMaxWindow / 2))
 			return true;
 	}

@@ -76,7 +76,8 @@ struct tcphdr {
 #define	TCP_MAXSEG				0x02
 	/* set maximum segment size */
 #define TCP_NOPUSH				0x04
-	/* don't use TH_PUSH */
+	/* int: hold back the last, incomplete segment until the option is cleared,
+	   the socket shut down, or a second has passed */
 #define TCP_NOOPT				0x08
 	/* don't use any TCP options */
 #define TCP_USER_TIMEOUT		0x12

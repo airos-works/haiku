@@ -5,7 +5,7 @@
 
 
 /*!	Socket options of TCP: SO_REUSEPORT (several sockets listen on the same port
-	and share its connections), TCP_INFO and TCP_NOTSENT_LOWAT.
+	and share its connections), TCP_INFO, TCP_NOTSENT_LOWAT and TCP_NOPUSH.
 */
 
 
@@ -216,6 +216,43 @@ test_not_sent(int client, int server)
 }
 
 
+static void
+test_no_push(int client, int server)
+{
+	fcntl(client, F_SETFL, 0);
+	fcntl(server, F_SETFL, 0);
+
+	int on = 1;
+	int off = 0;
+	char buffer[64];
+	check(setsockopt(client, IPPROTO_TCP, TCP_NOPUSH, &on, sizeof(on)) == 0,
+		"TCP_NOPUSH");
+	write(client, "one ", 4);
+	write(client, "two ", 4);
+	check(!wait_for(server, POLLIN, 100), "  small writes are held back");
+	double start = now();
+	setsockopt(client, IPPROTO_TCP, TCP_NOPUSH, &off, sizeof(off));
+	check(wait_for(server, POLLIN, 500) && now() - start < 0.4
+			&& read(server, buffer, sizeof(buffer)) == 8,
+		"  and sent together when it is cleared");
+
+	setsockopt(client, IPPROTO_TCP, TCP_NOPUSH, &on, sizeof(on));
+	write(client, "late", 4);
+	start = now();
+	bool arrived = wait_for(server, POLLIN, 5000);
+	printf("    after %.3f s\n", now() - start);
+	check(arrived && read(server, buffer, sizeof(buffer)) == 4,
+		"  and after a while if it is not");
+
+	write(client, "last", 4);
+	start = now();
+	shutdown(client, SHUT_WR);
+	check(wait_for(server, POLLIN, 500) && now() - start < 0.4
+			&& read(server, buffer, sizeof(buffer)) == 4,
+		"  and at once with shutdown()");
+}
+
+
 int
 main()
 {
@@ -231,6 +268,7 @@ main()
 	}
 	test_info(client);
 	test_not_sent(client, server);
+	test_no_push(client, server);
 	close(client);
 	close(server);
 
