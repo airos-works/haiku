@@ -516,8 +516,9 @@ EndpointManager::_BindToAddress(WriteLocker& locker, TCPEndpoint* endpoint,
 	if (ntohs(port) <= kLastReservedPort && geteuid() != 0)
 		return B_PERMISSION_DENIED;
 
-	bool retrying = false;
-	int32 retry = 0;
+	const bool reuse = (endpoint->socket->options & SO_REUSEADDR) != 0;
+	int32 waited = 0;
+	bool retry;
 	do {
 		EndpointTable::ValueIterator portUsers = fEndpointHash.Lookup(port);
 		retry = false;
@@ -525,40 +526,45 @@ EndpointManager::_BindToAddress(WriteLocker& locker, TCPEndpoint* endpoint,
 		while (portUsers.HasNext()) {
 			TCPEndpoint* user = portUsers.Next();
 
-			if (user->LocalAddress().IsEmpty(false)
-				|| address.EqualTo(*user->LocalAddress(), false)) {
-				if (_CanSharePort(endpoint, user))
+			if (!user->LocalAddress().IsEmpty(false)
+				&& !address.EqualTo(*user->LocalAddress(), false))
+				continue;
+			if (_CanSharePort(endpoint, user))
+				continue;
+
+			// Note, while we hold our lock, the endpoint cannot go away,
+			// it can only change its state - IsLocal() is safe to be used
+			// without having the endpoint locked.
+			tcp_state userState = user->State();
+
+			// Connections do not keep a server from being started again,
+			// as long as nobody listens. Those of its predecessor have
+			// inherited the option; a connection without it has to be over.
+			if (reuse && userState != LISTEN
+				&& (userState == TIME_WAIT || userState == CLOSED
+					|| (user->socket->options & SO_REUSEADDR) != 0))
+				continue;
+
+			// Check if this belongs to a local connection
+			if (user->IsLocal()
+				&& (userState > ESTABLISHED || userState == CLOSED)) {
+				// This is a closing local connection - give it some time
+				// to go away for real, but don't insist on it
+				if (waited == 2)
 					continue;
 
-				// Check if this belongs to a local connection
-
-				// Note, while we hold our lock, the endpoint cannot go away,
-				// it can only change its state - IsLocal() is safe to be used
-				// without having the endpoint locked.
-				tcp_state userState = user->State();
-				if (user->IsLocal()
-					&& (userState > ESTABLISHED || userState == CLOSED)) {
-					// This is a closing local connection - wait until it's
-					// gone away for real
-					locker.Unlock();
-					snooze(10000);
-					locker.Lock();
-						// TODO: make this better
-					if (!retrying) {
-						retrying = true;
-						retry = 5;
-					}
-					break;
-				}
-
-				if ((endpoint->socket->options & SO_REUSEADDR) == 0)
-					return EADDRINUSE;
-
-				if (userState != TIME_WAIT && userState != CLOSED)
-					return EADDRINUSE;
+				locker.Unlock();
+				snooze(10000);
+				locker.Lock();
+					// TODO: make this better
+				waited++;
+				retry = true;
+				break;
 			}
+
+			return EADDRINUSE;
 		}
-	} while (retry-- > 0);
+	} while (retry);
 
 	return _Bind(endpoint, *address);
 }
