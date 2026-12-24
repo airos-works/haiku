@@ -404,7 +404,7 @@ IOSchedulerSimple::_Finisher()
 		request->OperationFinished(operation);
 
 		// recycle the operation
-		MutexLocker _(fLock);
+		MutexLocker schedulerLocker(fLock);
 		if (fDMAResource != NULL)
 			fDMAResource->RecycleBuffer(operation->Buffer());
 
@@ -419,22 +419,37 @@ IOSchedulerSimple::_Finisher()
 				// finished yet. After a partial transfer it is: the rest
 				// cannot follow the gap.
 				request->SetUnfinished();
-			} else
-				_RequestDone(request);
+			} else {
+				IORequest* toNotify = NULL;
+				_RequestDone(request, &toNotify);
+
+				// Without our lock: unlocking the request's memory waits for
+				// the lock of an address space, whose owner may be about to
+				// schedule a request.
+				schedulerLocker.Unlock();
+				if (toNotify != NULL) {
+					IOSchedulerRoster::Default()->Notify(
+						IO_SCHEDULER_REQUEST_FINISHED, this, toNotify);
+					toNotify->NotifyFinished();
+				}
+			}
 		}
 	}
 }
 
 
-/*!	Takes the finished \a request from its owner and performs its
-	notifications. The request may be gone afterwards.
+/*!	Takes the finished \a request from its owner and sees to its notifications.
 	Must be called with \c fLock held.
 
+	\param _toNotify Set to the request, if the caller shall perform the
+		notifications, once it has released the lock. If it has callbacks, which
+		may take some time, or if this is \c NULL, the request notifier does
+		that, and the request may be gone when the lock is released.
 	\return \c true, if the owner has other requests, \c false, if it is not
 		active anymore and may be gone, too.
 */
 bool
-IOSchedulerSimple::_RequestDone(IORequest* request)
+IOSchedulerSimple::_RequestDone(IORequest* request, IORequest** _toNotify)
 {
 	ASSERT_LOCKED_MUTEX(&fLock);
 
@@ -453,17 +468,11 @@ IOSchedulerSimple::_RequestDone(IORequest* request)
 		}
 	}
 
-	if (request->HasCallbacks()) {
-		// The request has callbacks that may take some time to
-		// perform, so we hand it over to the request notifier.
+	if (_toNotify == NULL || request->HasCallbacks()) {
 		fFinishedRequests.Add(request);
 		fFinishedRequestCondition.NotifyAll();
-	} else {
-		// No callbacks -- finish the request right now.
-		IOSchedulerRoster::Default()->Notify(IO_SCHEDULER_REQUEST_FINISHED,
-			this, request);
-		request->NotifyFinished();
-	}
+	} else
+		*_toNotify = request;
 
 	return ownerActive;
 }
