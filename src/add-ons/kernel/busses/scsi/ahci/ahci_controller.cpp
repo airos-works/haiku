@@ -339,6 +339,23 @@ AHCIController::Init()
 		}
 	}
 
+	// Wait for the devices of all ports together: an empty port takes 100 ms,
+	// and most machines have several of them.
+	for (bigtime_t waited = 0;; waited += kResetPollInterval) {
+		bool done = true;
+		for (int i = 0; i < fPortCount; i++) {
+			if (fPort[i] && !fPort[i]->PollReset(waited, kResetTimeout))
+				done = false;
+		}
+		if (done)
+			break;
+		snooze(kResetPollInterval);
+	}
+
+	for (int i = 0; i < fPortCount; i++) {
+		if (fPort[i])
+			fPort[i]->Init3();
+	}
 
 	return B_OK;
 

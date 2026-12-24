@@ -85,6 +85,9 @@ AHCIPort::AHCIPort(AHCIController* controller, int index)
 	fIsATAPI(false),
 	fTestUnitReadyActive(false),
 	fPortReset(false),
+	fResetPending(false),
+	fLinkUp(false),
+	fNoDeviceSince(0),
 	fError(false),
 	fTrimSupported(false),
 	fTrimReturnsZeros(false),
@@ -185,7 +188,10 @@ AHCIPort::Init1()
 }
 
 
-// called with global interrupts enabled
+/*!	Starts the port and its first reset. The caller waits for the resets of
+	all ports together, with PollReset(), and calls Init3() then.
+	Called with global interrupts enabled.
+*/
 status_t
 AHCIPort::Init2()
 {
@@ -200,15 +206,29 @@ AHCIPort::Init2()
 
 	FlushPostedWrites();
 
-	// reset port and probe info
-	ResetDevice();
+	if (StartPortReset() != B_OK) {
+		ERROR("%s: port %d unable to hard reset device\n", __func__, fIndex);
+		fResetPending = false;
+	}
+
+	return B_OK;
+}
+
+
+/*!	Finishes the first reset and probes the device, if there is one. */
+void
+AHCIPort::Init3()
+{
+	if (!fDMAFailed && FinishPortReset() != B_OK) {
+		ERROR("%s: port %d unable to hard reset device\n", __func__, fIndex);
+	}
+
+	_ClearErrorRegister();
 
 	DumpHBAState();
 
 	TRACE("%s: port %d, device %s\n", __func__, fIndex,
 		fDevicePresent ? "present" : "absent");
-
-	return B_OK;
 }
 
 
@@ -260,35 +280,27 @@ AHCIPort::Uninit()
 }
 
 
-void
-AHCIPort::ResetDevice()
+status_t
+AHCIPort::PortReset()
 {
-	// perform a hard reset
-	if (PortReset() != B_OK) {
-		ERROR("%s: port %d unable to hard reset device\n", __func__, fIndex);
-		return;
+	status_t status = StartPortReset();
+	if (status != B_OK)
+		return status;
+
+	bigtime_t waited = 0;
+	while (!PollReset(waited, kResetTimeout)) {
+		snooze(kResetPollInterval);
+		waited += kResetPollInterval;
 	}
 
-	if (wait_until_set(&fRegs->ssts, SSTS_PORT_DET_NODEV, 100000) < B_OK)
-		TRACE("AHCIPort::ResetDevice port %d no device detected\n", fIndex);
-
-	_ClearErrorRegister();
-
-	if (fRegs->ssts & SSTS_PORT_DET_NOPHY) {
-		if (wait_until_set(&fRegs->ssts, 0x3, 500000) < B_OK) {
-			TRACE("AHCIPort::ResetDevice port %d device present but no phy "
-				"communication\n", fIndex);
-		}
-	}
-
-	_ClearErrorRegister();
+	return FinishPortReset();
 }
 
 
 status_t
-AHCIPort::PortReset()
+AHCIPort::StartPortReset()
 {
-	TRACE("AHCIPort::PortReset port %d\n", fIndex);
+	TRACE("AHCIPort::StartPortReset port %d\n", fIndex);
 
 	if (!Disable()) {
 		ERROR("%s: port %d unable to shutdown!\n", __func__, fIndex);
@@ -331,7 +343,18 @@ AHCIPort::PortReset()
 	if (!Enable())
 		return B_ERROR;
 
-	if (!_WaitForDevice(500000)) {
+	fResetPending = true;
+	fLinkUp = false;
+	fNoDeviceSince = 0;
+	return B_OK;
+}
+
+
+/*!	To be called when PollReset() returned \c true. */
+status_t
+AHCIPort::FinishPortReset()
+{
+	if (!fLinkUp) {
 		TRACE("%s: port %d: no device detected\n", __func__, fIndex);
 		fDevicePresent = false;
 		return B_OK;
@@ -341,35 +364,33 @@ AHCIPort::PortReset()
 }
 
 
-/*!	Waits for the PHY to report a device with an established link (DET 3),
-	for at most \a timeout. A port that reports no device at all for 100 ms
-	running has nothing attached, and the wait ends there: that is the
-	settling time Linux uses for the same decision, and after a COMRESET a
-	connected device answers within a few milliseconds. A device that is seen
-	but not yet talking (DET 1) keeps the wait going until the timeout.
-	Returns whether the link is established.
+/*!	Checks whether the PHY reports a device with an established link (DET 3)
+	\a waited microseconds after the reset was started. A port that reports no
+	device at all for 100 ms running has nothing attached: that is the settling
+	time Linux uses for the same decision, and after a COMRESET a connected
+	device answers within a few milliseconds. A device that is seen but not yet
+	talking (DET 1) has until \a timeout.
+
+	\return \c true, if there is nothing more to wait for: fLinkUp tells
+		whether the link is established.
 */
 bool
-AHCIPort::_WaitForDevice(bigtime_t timeout)
+AHCIPort::PollReset(bigtime_t waited, bigtime_t timeout)
 {
-	const bigtime_t kPollInterval = 10000;
 	const bigtime_t kNoDeviceSettleTime = 100000;
-	bigtime_t waited = 0;
-	bigtime_t noDeviceSince = 0;
-	while (true) {
-		uint32 detection = fRegs->ssts & HBA_PORT_DET_MASK;
-		if (detection == SSTS_PORT_DET_PRESENT)
-			return true;
-		if (detection == SSTS_PORT_DET_NODEV) {
-			if (waited - noDeviceSince >= kNoDeviceSettleTime)
-				return false;
-		} else
-			noDeviceSince = waited + kPollInterval;
-		if (waited >= timeout)
-			return false;
-		snooze(kPollInterval);
-		waited += kPollInterval;
-	}
+
+	if (!fResetPending)
+		return true;
+
+	uint32 detection = fRegs->ssts & HBA_PORT_DET_MASK;
+	if (detection == SSTS_PORT_DET_PRESENT)
+		fLinkUp = true;
+	else if (detection != SSTS_PORT_DET_NODEV)
+		fNoDeviceSince = waited + kResetPollInterval;
+
+	fResetPending = !fLinkUp && waited < timeout
+		&& waited - fNoDeviceSince < kNoDeviceSettleTime;
+	return !fResetPending;
 }
 
 

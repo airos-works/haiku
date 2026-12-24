@@ -15,6 +15,10 @@
 class AHCIController;
 class sata_request;
 
+// how long, and how often, a port is asked for its device after a reset
+static const bigtime_t kResetTimeout = 500000;
+static const bigtime_t kResetPollInterval = 10000;
+
 #if defined(__aarch64__)
 // One command is active per port. Bound its private DMA payload and let the
 // SCSI manager split larger disk requests before they reach the controller
@@ -28,6 +32,8 @@ public:
 
 	status_t	Init1();
 	status_t	Init2();
+	bool		PollReset(bigtime_t waited, bigtime_t timeout);
+	void		Init3();
 	void		Uninit();
 
 	void		Interrupt();
@@ -54,8 +60,9 @@ private:
 
 	void		ExecuteSataRequest(sata_request *request, bool isWrite = false);
 
-	void		ResetDevice();
 	status_t	PortReset();
+	status_t	StartPortReset();
+	status_t	FinishPortReset();
 	status_t	Probe();
 
 	bool		Enable();
@@ -70,7 +77,6 @@ private:
 	void		FinishTransfer();
 
 	inline	void				_ClearErrorRegister();
-			bool				_WaitForDevice(bigtime_t timeout);
 
 //	uint8 *		SetCommandFis(volatile command_list_entry *cmd, volatile fis *fis, const void *data, size_t dataSize);
 	status_t	FillPrdTable(volatile prd *prdTable, int *prdCount, int prdMax, const void *data, size_t dataSize);
@@ -105,6 +111,11 @@ private:
 	bool							fIsATAPI;
 	bool							fTestUnitReadyActive;
 	bool							fPortReset;
+	bool							fResetPending;
+									// a reset was started, and the port did
+									// not decide yet if it has a device
+	bool							fLinkUp;
+	bigtime_t						fNoDeviceSince;
 	bool							fError;
 	bool							fTrimSupported;
 	bool							fTrimReturnsZeros;
