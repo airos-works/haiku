@@ -62,6 +62,7 @@ private:
 			uint32			_TransactionSize() const;
 			uint32			_LogEntryLength(uint32 blockCount) const;
 			status_t		_WriteTransactionToLog();
+			status_t		_CommitTransaction();
 			status_t		_CheckRunArray(const run_array* array);
 			status_t		_ReplayRunArray(int32* start);
 			status_t		_TransactionDone(bool success);
@@ -72,8 +73,11 @@ private:
 								void* _journal);
 	static	status_t		_LogFlusher(void* _journal);
 			void			_SetUnwrittenTransactions(int32 count);
-			void			_FlushDriveCache();
-			void			_MakeLogStartDurable();
+			status_t		_UpdateLogStart();
+			status_t		_RestoreSuperBlock();
+			status_t		_FlushDriveCache();
+			status_t		_MakeLogStartDurable();
+			status_t		_CommitError();
 			status_t		_ReleaseFreedBlocks();
 			uint32			_DurableFreeLogBlocks() const;
 
@@ -91,6 +95,12 @@ private:
 			int32			fDurableLogStart;
 				// the log start of a superblock that has reached the medium,
 				// guarded by fLock
+			int32			fFlushWorks;
+				// whether the drive ever accepted to flush its cache
+			bool			fSuperBlockUncertain;
+				// the medium may have a log end without an entry
+			bool			fCommitUncertain;
+				// the last entry may still be in the drive's cache only
 			uint8*			fLogBuffer;
 			mutex			fEntriesLock;
 			LogEntryList	fEntries;

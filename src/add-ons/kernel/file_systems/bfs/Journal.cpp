@@ -56,7 +56,7 @@ public:
 
 			//! The next block in the buffer, to be filled by the caller.
 			uint8*			NextBlock();
-			void			Flush();
+			status_t		Flush();
 
 			int32			Position() const;
 
@@ -69,6 +69,8 @@ private:
 			uint8*			fBuffer;
 			int32			fBufferBlocks;
 			int32			fUsed;
+			status_t		fStatus;
+				// of the first write that failed
 };
 
 
@@ -239,7 +241,8 @@ LogWriter::LogWriter(Volume* volume, int32 logSize, int32 position,
 	fPosition(position),
 	fBuffer(buffer),
 	fBufferBlocks(bufferBlocks),
-	fUsed(0)
+	fUsed(0),
+	fStatus(B_OK)
 {
 }
 
@@ -254,22 +257,26 @@ LogWriter::NextBlock()
 }
 
 
-void
+//!	Returns an error if this or an earlier write failed.
+status_t
 LogWriter::Flush()
 {
 	if (fUsed == 0)
-		return;
+		return fStatus;
 
 	const size_t size = (size_t)fUsed << fVolume->BlockShift();
 	ssize_t written = write_pos(fVolume->Device(),
 		(fLogOffset + fPosition) << fVolume->BlockShift(), fBuffer, size);
 	if (written != (ssize_t)size) {
-		FATAL(("could not write log area: %s!\n",
-			strerror(written < 0 ? errno : B_IO_ERROR)));
+		status_t status = written < 0 ? errno : B_IO_ERROR;
+		FATAL(("could not write log area: %s!\n", strerror(status)));
+		if (fStatus == B_OK)
+			fStatus = status;
 	}
 
 	fPosition = Position();
 	fUsed = 0;
+	return fStatus;
 }
 
 
@@ -331,6 +338,9 @@ Journal::Journal(Volume* volume)
 	fUnwrittenSince(0),
 	fIdleFlushRequested(0),
 	fDurableLogStart(volume->LogStart()),
+	fFlushWorks(0),
+	fSuperBlockUncertain(false),
+	fCommitUncertain(false),
 	fNextEntrySequence(1),
 	fFirstEntrySequence(1),
 	fTransactionID(0),
@@ -552,7 +562,9 @@ Journal::ReplayLog()
 	PRINT(("replaying worked fine!\n"));
 
 	// The blocks must be on the medium before the log no longer has them.
-	_FlushDriveCache();
+	status_t status = _FlushDriveCache();
+	if (status != B_OK)
+		return status;
 
 	fVolume->SuperBlock().log_start = HOST_ENDIAN_TO_BFS_INT64(logEnd);
 	fVolume->SuperBlock().log_end = HOST_ENDIAN_TO_BFS_INT64(logEnd);
@@ -561,11 +573,9 @@ Journal::ReplayLog()
 	fVolume->SuperBlock().flags = HOST_ENDIAN_TO_BFS_INT32(
 		SUPER_BLOCK_DISK_CLEAN);
 
-	status_t status = fVolume->WriteSuperBlock();
-	if (status == B_OK) {
-		_FlushDriveCache();
+	status = fVolume->WriteSuperBlock();
+	if (status == B_OK && _FlushDriveCache() == B_OK)
 		fDurableLogStart = logEnd;
-	}
 	return status;
 }
 
@@ -592,12 +602,55 @@ Journal::CurrentTransactionTooLarge() const
 
 /*!	Makes the drive write its own cache: what was written to it before is on
 	the medium afterwards.
+	Many devices (and disk images) do not know this, and there is no common
+	error that says so. Only when it has worked before, a failure means that
+	something is wrong.
 */
-void
+status_t
 Journal::_FlushDriveCache()
 {
-	// If that call fails, we can't do anything about it anyway
-	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
+	if (ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE) == 0) {
+		atomic_set(&fFlushWorks, 1);
+		return B_OK;
+	}
+	if (atomic_get(&fFlushWorks) == 0)
+		return B_OK;
+
+	status_t status = errno;
+	FATAL(("could not flush the drive's cache: %s!\n", strerror(status)));
+	return status != B_OK ? status : B_IO_ERROR;
+}
+
+
+/*!	After the superblock with a new log end could not be written, it is not
+	known which one the medium has. If it is the new one, the place of the
+	entry must not be used again before that is put right.
+*/
+status_t
+Journal::_RestoreSuperBlock()
+{
+	mutex_lock(&fEntriesLock);
+	status_t status = fVolume->WriteSuperBlock();
+	mutex_unlock(&fEntriesLock);
+
+	if (status == B_OK)
+		status = _FlushDriveCache();
+	if (status == B_OK)
+		fSuperBlockUncertain = false;
+	return status;
+}
+
+
+/*!	Whether what was written to the log is on the medium for certain. If it was
+	not, this tries to flush the drive's cache once more.
+*/
+status_t
+Journal::_CommitError()
+{
+	if (!fCommitUncertain)
+		return B_OK;
+
+	return _MakeLogStartDurable();
 }
 
 
@@ -605,7 +658,7 @@ Journal::_FlushDriveCache()
 	start anymore: their place in the log, and what they freed, can be used
 	again. The journal must be locked.
 */
-void
+status_t
 Journal::_MakeLogStartDurable()
 {
 	mutex_lock(&fEntriesLock);
@@ -613,10 +666,14 @@ Journal::_MakeLogStartDurable()
 	const int64 firstEntry = fFirstEntrySequence;
 	mutex_unlock(&fEntriesLock);
 
-	_FlushDriveCache();
+	status_t status = _FlushDriveCache();
+	if (status != B_OK)
+		return status;
 
 	fDurableLogStart = logStart;
+	fCommitUncertain = false;
 	fVolume->Allocator().LogEntriesRemoved(firstEntry);
+	return B_OK;
 }
 
 
@@ -645,8 +702,7 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 		logEntry, transactionID));
 
 	Journal* journal = logEntry->GetJournal();
-	disk_super_block& superBlock = journal->fVolume->SuperBlock();
-	bool update = false;
+	status_t status = B_OK;
 
 	// Set log_start pointer if possible...
 
@@ -658,25 +714,14 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 		// that were finished earlier. The drive may still have their blocks
 		// only in its cache, and could write the superblock first.
 		mutex_unlock(&journal->fEntriesLock);
-		journal->_FlushDriveCache();
+		status = journal->_FlushDriveCache();
 		flushed = true;
 		mutex_lock(&journal->fEntriesLock);
 	}
 
-	if (logEntry == journal->fEntries.First()) {
-		LogEntry* next = journal->fEntries.GetNext(logEntry);
-		if (next != NULL) {
-			superBlock.log_start = HOST_ENDIAN_TO_BFS_INT64(next->Start()
-				% journal->fLogSize);
-		} else {
-			superBlock.log_start = HOST_ENDIAN_TO_BFS_INT64(
-				journal->fVolume->LogEnd());
-		}
+	const bool update = logEntry == journal->fEntries.First();
 
-		update = true;
-	}
-
-	T(LogEntry(logEntry, superBlock.LogStart(), false));
+	T(LogEntry(logEntry, journal->fVolume->SuperBlock().LogStart(), false));
 
 	journal->fUsed -= logEntry->Length();
 	journal->fEntries.Remove(logEntry);
@@ -686,25 +731,46 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 	// Update the superblock, and change the disk's state, if necessary. This
 	// needs the lock, too: _WriteTransactionToLog() changes the same fields.
 
-	if (update) {
-		if (superBlock.log_start == superBlock.log_end)
-			superBlock.flags = HOST_ENDIAN_TO_BFS_INT32(SUPER_BLOCK_DISK_CLEAN);
-
-		status_t status = journal->fVolume->WriteSuperBlock();
-		if (status != B_OK) {
-			FATAL(("_TransactionWritten: could not write back superblock: %s\n",
-				strerror(status)));
-		}
-
-		journal->fVolume->LogStart() = superBlock.LogStart();
-		if (status == B_OK) {
-			LogEntry* first = journal->fEntries.First();
-			journal->fFirstEntrySequence = first != NULL
-				? first->Sequence() : journal->fNextEntrySequence;
-		}
+	if (update && status == B_OK)
+		status = journal->_UpdateLogStart();
+	if (status != B_OK) {
+		// The entry stays in the log on the medium, where it does no harm. The
+		// next one that is finished, or a full log, tries it again.
+		FATAL(("_TransactionWritten: could not move the log start: %s\n",
+			strerror(status)));
 	}
 
 	mutex_unlock(&journal->fEntriesLock);
+}
+
+
+/*!	Lets the log start with the first entry that is not finished yet. The blocks
+	of those before it must be on the medium, and fEntriesLock be held.
+*/
+status_t
+Journal::_UpdateLogStart()
+{
+	disk_super_block& superBlock = fVolume->SuperBlock();
+	const int64 oldLogStart = superBlock.log_start;
+	const int32 oldFlags = superBlock.flags;
+
+	LogEntry* first = fEntries.First();
+	superBlock.log_start = HOST_ENDIAN_TO_BFS_INT64(first != NULL
+		? first->Start() % fLogSize : fVolume->LogEnd());
+	if (superBlock.log_start == superBlock.log_end)
+		superBlock.flags = HOST_ENDIAN_TO_BFS_INT32(SUPER_BLOCK_DISK_CLEAN);
+
+	status_t status = fVolume->WriteSuperBlock();
+	if (status != B_OK) {
+		superBlock.log_start = oldLogStart;
+		superBlock.flags = oldFlags;
+		return status;
+	}
+
+	fVolume->LogStart() = superBlock.LogStart();
+	fFirstEntrySequence = first != NULL
+		? first->Sequence() : fNextEntrySequence;
+	return B_OK;
 }
 
 
@@ -789,9 +855,23 @@ Journal::_SetUnwrittenTransactions(int32 count)
 status_t
 Journal::_WriteTransactionToLog()
 {
-	// TODO: in case of a failure, we need a backup plan like writing all
-	//	changed blocks back to disk immediately (hello disk corruption!)
+	status_t status = _CommitTransaction();
+	if (status != B_OK && fUnwrittenTransactions != 0) {
+		// Nothing is lost yet, and the disk may recover: the log flusher tries
+		// it again, but not without a pause.
+		atomic_set64(&fUnwrittenSince, system_time());
+	}
+	return status;
+}
 
+
+/*!	Does the work for _WriteTransactionToLog(). When this fails, the
+	transaction is still open, with its sub transaction, and the log on the
+	medium is as it was.
+*/
+status_t
+Journal::_CommitTransaction()
+{
 	bool detached = false;
 
 	if (_TransactionSize() >= fLogSize) {
@@ -811,7 +891,11 @@ Journal::_WriteTransactionToLog()
 		}
 	}
 
-	fHasSubtransaction = false;
+	if (fSuperBlockUncertain) {
+		status_t status = _RestoreSuperBlock();
+		if (status != B_OK)
+			return status;
+	}
 
 	// Collect the changed blocks
 
@@ -848,6 +932,7 @@ Journal::_WriteTransactionToLog()
 
 	if (blockCount == 0) {
 		// nothing has changed during this transaction
+		fHasSubtransaction = false;
 		if (detached) {
 			fTransactionID = cache_detach_sub_transaction(fVolume->BlockCache(),
 				fTransactionID, NULL, NULL);
@@ -872,18 +957,34 @@ Journal::_WriteTransactionToLog()
 	// would then equal the log start, which means "empty", so a crash would
 	// replay nothing, and later entries would overwrite pending ones.
 	if (entryLength >= FreeLogBlocks()) {
-		cache_sync_transaction(fVolume->BlockCache(), fTransactionID);
+		status_t status = cache_sync_transaction(fVolume->BlockCache(),
+			fTransactionID);
+		if (entryLength >= FreeLogBlocks() && status == B_OK) {
+			// The log start could not be moved when the entries were finished
+			status = _FlushDriveCache();
+			if (status == B_OK) {
+				mutex_lock(&fEntriesLock);
+				status = _UpdateLogStart();
+				mutex_unlock(&fEntriesLock);
+			}
+		}
 		if (entryLength >= FreeLogBlocks()) {
-			panic("no space in log after sync (%ld for %ld blocks)!",
-				(long)FreeLogBlocks(), (long)entryLength);
+			// The blocks of the earlier entries cannot be written to their
+			// places: only the log has them, so they have to stay there.
+			FATAL(("no space in log after sync (%ld for %ld blocks): %s!\n",
+				(long)FreeLogBlocks(), (long)entryLength, strerror(status)));
+			return status != B_OK ? status : B_IO_ERROR;
 		}
 	}
 
 	// The space of finished entries can be used again only when the superblock
 	// that says so is on the medium: until then a crash replays the log from
 	// the old start.
-	if (entryLength >= _DurableFreeLogBlocks())
-		_MakeLogStartDurable();
+	if (entryLength >= _DurableFreeLogBlocks()) {
+		status_t status = _MakeLogStartDurable();
+		if (status != B_OK)
+			return status;
+	}
 
 	// Write log entries to disk
 
@@ -916,7 +1017,9 @@ Journal::_WriteTransactionToLog()
 		index += count;
 	}
 
-	writer.Flush();
+	status_t status = writer.Flush();
+	if (status != B_OK)
+		return status;
 
 	const int32 logPosition = writer.Position();
 
@@ -937,7 +1040,11 @@ Journal::_WriteTransactionToLog()
 	// The entry must be on the medium before the superblock refers to it. The
 	// drive can write its cache in any order: with only the superblock written,
 	// a crash would replay the old contents of this part of the log.
-	_FlushDriveCache();
+	status = _FlushDriveCache();
+	if (status != B_OK) {
+		delete logEntry;
+		return status;
+	}
 
 	// Update the log end pointer in the superblock. The entry has to be in the
 	// list as soon as the log end includes it: when the entry before it is
@@ -947,10 +1054,21 @@ Journal::_WriteTransactionToLog()
 
 	mutex_lock(&fEntriesLock);
 
+	const int32 oldFlags = fVolume->SuperBlock().flags;
+	const int64 oldLogEnd = fVolume->SuperBlock().log_end;
 	fVolume->SuperBlock().flags = SUPER_BLOCK_DISK_DIRTY;
 	fVolume->SuperBlock().log_end = HOST_ENDIAN_TO_BFS_INT64(logPosition);
 
-	status_t status = fVolume->WriteSuperBlock();
+	status = fVolume->WriteSuperBlock();
+	if (status != B_OK) {
+		FATAL(("could not write the superblock: %s!\n", strerror(status)));
+		fVolume->SuperBlock().flags = oldFlags;
+		fVolume->SuperBlock().log_end = oldLogEnd;
+		fSuperBlockUncertain = true;
+		mutex_unlock(&fEntriesLock);
+		delete logEntry;
+		return status;
+	}
 
 	fVolume->LogEnd() = logPosition;
 	T(LogEntry(logEntry, fVolume->LogEnd(), true));
@@ -962,14 +1080,17 @@ Journal::_WriteTransactionToLog()
 	mutex_unlock(&fEntriesLock);
 
 	// We need to flush the drives own cache here to ensure
-	// disk consistency.
-	_MakeLogStartDurable();
+	// disk consistency. If that fails, the entry is in the log nevertheless;
+	// only who asked for a durable change needs to know, see _CommitError().
+	fCommitUncertain = true;
+	status = _MakeLogStartDurable();
 	fVolume->Allocator().TransactionWritten(sequence, detached,
 		status == B_OK);
 
 	// at this point, we can finally end the transaction - we're in
 	// a guaranteed valid state
 
+	fHasSubtransaction = false;
 	if (detached) {
 		fTransactionID = cache_detach_sub_transaction(fVolume->BlockCache(),
 			fTransactionID, _TransactionWritten, logEntry);
@@ -977,7 +1098,7 @@ Journal::_WriteTransactionToLog()
 		_SetUnwrittenTransactions(0);
 		_SetUnwrittenTransactions(1);
 
-		if (status == B_OK && _TransactionSize() >= fLogSize) {
+		if (_TransactionSize() >= fLogSize) {
 			// If the transaction is too large after writing, there is no way to
 			// recover, so let this transaction fail.
 			dprintf("transaction too large (%d blocks, log size %d)!\n",
@@ -990,7 +1111,7 @@ Journal::_WriteTransactionToLog()
 		_SetUnwrittenTransactions(0);
 	}
 
-	return status;
+	return B_OK;
 }
 
 
@@ -1020,9 +1141,14 @@ Journal::_FlushLog(bool canWait, bool flushBlocks, bool alreadyLocked)
 		if (status < B_OK)
 			FATAL(("writing current log entry failed: %s\n", strerror(status)));
 	}
+	if (status == B_OK)
+		status = _CommitError();
 
-	if (flushBlocks)
-		status = fVolume->FlushDevice();
+	if (flushBlocks) {
+		status_t flushStatus = fVolume->FlushDevice();
+		if (status == B_OK)
+			status = flushStatus;
+	}
 
 	recursive_lock_unlock(&fLock);
 	return status;
@@ -1048,6 +1174,8 @@ Journal::FlushLogIfChanged(off_t blockNumber)
 		if (status < B_OK)
 			FATAL(("writing current log entry failed: %s\n", strerror(status)));
 	}
+	if (status == B_OK)
+		status = _CommitError();
 
 	recursive_lock_unlock(&fLock);
 	return status;
@@ -1111,10 +1239,10 @@ Journal::_ReleaseFreedBlocks()
 
 	status_t status = cache_sync_transaction(fVolume->BlockCache(),
 		fTransactionID);
+	if (status == B_OK)
+		status = _MakeLogStartDurable();
 	if (status != B_OK)
 		return status;
-
-	_MakeLogStartDurable();
 
 	mutex_lock(&fEntriesLock);
 	const bool logEmpty = fFirstEntrySequence == fNextEntrySequence;
