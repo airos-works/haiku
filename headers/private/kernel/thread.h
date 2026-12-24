@@ -78,7 +78,7 @@ extern spinlock gThreadCreationLock;
 extern "C" {
 #endif
 
-void thread_at_kernel_entry(bigtime_t now);
+void thread_at_kernel_entry(void);
 	// called when the thread enters the kernel on behalf of the thread
 void thread_at_kernel_exit(void);
 void thread_at_kernel_exit_no_signals(void);

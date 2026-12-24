@@ -52,28 +52,24 @@ apic_timer_set_hardware_timer(bigtime_t relativeTimeout)
 	if (relativeTimeout < 1)
 		relativeTimeout = 1;
 
-	// calculation should be ok, since it's 64-bit
-	uint64 ticks = ((relativeTimeout * sApicTicsPerSec) / 1000000);
+	// The count has 32 bits, a few seconds: no need to calculate with more
+	// time than fits into 64 bits below.
+	if (relativeTimeout > 1000000000)
+		relativeTimeout = 1000000000;
+
+	// Rounded up, so that the timer does not fire before the event is due.
+	uint64 ticks = (relativeTimeout * sApicTicsPerSec + 999999) / 1000000;
 	if (ticks > UINT32_MAX)
 		ticks = UINT32_MAX;
 
-	cpu_status state = disable_interrupts();
+	TRACE("arch_smp_set_apic_timer: timeout %" B_PRIdBIGTIME ", tics/sec %"
+		B_PRIu32 ", tics %" B_PRId64 "\n", relativeTimeout, sApicTicsPerSec,
+		ticks);
 
-	// mask the timer
-	apic_set_lvt_timer(sApicTimerConfigBase | APIC_LVT_MASKED);
-
-	apic_set_lvt_initial_timer_count(0); // zero out the timer
-
-	// unmask the timer
-	apic_set_lvt_timer(sApicTimerConfigBase);
-
-	TRACE("arch_smp_set_apic_timer: config 0x%" B_PRIx32 ", timeout %" B_PRIdBIGTIME
-		", tics/sec %" B_PRIu32 ", tics %" B_PRId64 "\n", config, relativeTimeout,
-		sApicTicsPerSec, ticks);
-
-	apic_set_lvt_initial_timer_count(ticks); // start it up
-
-	restore_interrupts(state);
+	// In one-shot mode this (re)starts the timer, whatever it was doing. An
+	// interrupt that is on its way already comes nevertheless: then
+	// timer_interrupt() finds nothing to do, and sets the timer again.
+	apic_set_lvt_initial_timer_count(ticks);
 
 	return B_OK;
 }
@@ -82,15 +78,8 @@ apic_timer_set_hardware_timer(bigtime_t relativeTimeout)
 static status_t
 apic_timer_clear_hardware_timer()
 {
-	cpu_status state = disable_interrupts();
-
-	// mask the timer
-	apic_set_lvt_timer(sApicTimerConfigBase | APIC_LVT_MASKED);
-
-	// zero out the timer
+	// this stops it
 	apic_set_lvt_initial_timer_count(0);
-
-	restore_interrupts(state);
 	return B_OK;
 }
 
@@ -178,7 +167,7 @@ apic_timer_init(struct kernel_args *args)
 status_t
 apic_timer_per_cpu_init(struct kernel_args *args, int32 cpu)
 {
-	// setup timer
+	// no interrupts before the timer is set up
 	apic_set_lvt_timer(sApicTimerConfigBase | APIC_LVT_MASKED);
 
 	 // zero out the clock
@@ -187,7 +176,27 @@ apic_timer_per_cpu_init(struct kernel_args *args, int32 cpu)
 	// clock division by 1
 	apic_set_lvt_timer_divide_config(APIC_TIMER_DIVIDE_CONFIG_1);
 
+	// Setting the timer only sets the count from now on. (The boot CPU gets
+	// here before apic_timer_init() for the first time; that calls this again.)
+	if (sApicTimerConfigBase != 0)
+		apic_set_lvt_timer(sApicTimerConfigBase);
+
 	return B_OK;
+}
+
+
+/*!	Sets this CPU's timer entry again, without touching a timer that runs. For
+	after a sleep in which the platform may have changed it, although the CPUs
+	were only idle.
+*/
+void
+apic_timer_restore_per_cpu(void* /*cookie*/, int /*cpu*/)
+{
+	if (sApicTimerConfigBase == 0)
+		return;
+
+	apic_set_lvt_timer_divide_config(APIC_TIMER_DIVIDE_CONFIG_1);
+	apic_set_lvt_timer(sApicTimerConfigBase);
 }
 
 

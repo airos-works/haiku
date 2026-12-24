@@ -30,12 +30,12 @@ enum {
 	SMP_MSG_CPU_HALT,
 	SMP_MSG_CALL_FUNCTION,
 	SMP_MSG_RESCHEDULE
+		// only the interrupt: set the target's invoke_scheduler before
 };
 
 enum {
 	SMP_MSG_FLAG_ASYNC		= 0x0,
 	SMP_MSG_FLAG_SYNC		= 0x1,
-	SMP_MSG_FLAG_FREE_ARG	= 0x2,
 };
 
 typedef void (*smp_call_func)(addr_t data1, int32 currentCPU, addr_t data2, addr_t data3);

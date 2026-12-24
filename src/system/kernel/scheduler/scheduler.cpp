@@ -28,6 +28,7 @@
 #include <scheduler_defs.h>
 #include <smp.h>
 #include <timer.h>
+#include <util/atomic.h>
 #include <util/Random.h>
 
 #include "scheduler_common.h"
@@ -203,13 +204,17 @@ scheduler_set_thread_priority(Thread *thread, int32 priority)
 
 	if (thread->state != B_THREAD_READY) {
 		if (thread->state == B_THREAD_RUNNING) {
-			ASSERT(threadData->Core() != NULL);
-
 			ASSERT(thread->cpu != NULL);
 			CPUEntry* cpu = &gCPUEntries[thread->cpu->cpu_num];
 
-			CoreCPUHeapLocker _(threadData->Core());
-			cpu->UpdatePriority(priority);
+			// The CPU may have been disabled and not have switched to its idle
+			// thread yet: then it is not in the heap anymore, and the thread
+			// may have no core. (That does not change while we hold the scheduler
+			// mode lock.)
+			if (!thread->cpu->disabled) {
+				CoreCPUHeapLocker _(cpu->Core());
+				cpu->UpdatePriority(priority);
+			}
 		}
 
 		return oldPriority;
@@ -228,15 +233,6 @@ scheduler_set_thread_priority(Thread *thread, int32 priority)
 		enqueue(thread, true);
 
 	return oldPriority;
-}
-
-
-void
-scheduler_reschedule_ici()
-{
-	// This function is called as a result of an incoming ICI.
-	// Since invoke_scheduler will have been set by whatever sent the ICI, we
-	// shouldn't set it here (as the scheduler may have already cleared it.)
 }
 
 
@@ -327,8 +323,7 @@ scheduler_new_thread_entry(Thread* thread)
 {
 	thread_resumes(thread);
 
-	SpinLocker locker(thread->time_lock);
-	thread->last_time = system_time();
+	thread->StartCPUTime();
 }
 
 
@@ -649,9 +644,12 @@ scheduler_reschedule(int32 nextState)
 status_t
 scheduler_on_thread_create(Thread* thread, bool idleThread)
 {
-	thread->scheduler_data = new(std::nothrow) ThreadData(thread);
-	if (thread->scheduler_data == NULL)
+	ThreadData* threadData = new(std::nothrow) ThreadData(thread);
+	if (threadData == NULL)
 		return B_NO_MEMORY;
+
+	// The thread is in the thread table already.
+	atomic_pointer_set(&thread->scheduler_data, threadData);
 	return B_OK;
 }
 

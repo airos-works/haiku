@@ -944,27 +944,20 @@ Team::DeactivateCPUTimeUserTimers()
 	\return The team's current total CPU time.
 */
 bigtime_t
-Team::CPUTime(bool ignoreCurrentRun, Thread* lockedThread) const
+Team::CPUTime(bool ignoreCurrentRun) const
 {
 	bigtime_t time = cpu_clock_offset + dead_threads_kernel_time
 		+ dead_threads_user_time;
 
 	Thread* currentThread = thread_get_current_thread();
-	bigtime_t now = system_time();
 
 	for (Thread* thread = thread_list.First(); thread != NULL;
 			thread = thread_list.GetNext(thread)) {
-		bool alreadyLocked = thread == lockedThread;
-		SpinLocker threadTimeLocker(thread->time_lock, alreadyLocked);
-		time += thread->kernel_time + thread->user_time;
-
-		if (thread->last_time != 0) {
-			if (!ignoreCurrentRun || thread != currentThread)
-				time += now - thread->last_time;
-		}
-
-		if (alreadyLocked)
-			threadTimeLocker.Detach();
+		bigtime_t userTime;
+		bigtime_t kernelTime;
+		thread->GetCPUTimes(userTime, kernelTime,
+			!ignoreCurrentRun || thread != currentThread);
+		time += userTime + kernelTime;
 	}
 
 	return time;
@@ -982,15 +975,12 @@ Team::UserCPUTime() const
 {
 	bigtime_t time = dead_threads_user_time;
 
-	bigtime_t now = system_time();
-
 	for (Thread* thread = thread_list.First(); thread != NULL;
 			thread = thread_list.GetNext(thread)) {
-		SpinLocker threadTimeLocker(thread->time_lock);
-		time += thread->user_time;
-
-		if (thread->last_time != 0 && !thread->in_kernel)
-			time += now - thread->last_time;
+		bigtime_t userTime;
+		bigtime_t kernelTime;
+		thread->GetCPUTimes(userTime, kernelTime);
+		time += userTime;
 	}
 
 	return time;
@@ -2960,9 +2950,13 @@ common_get_team_usage_info(team_id id, int32 who, team_usage_info* info,
 		{
 			for (Thread* thread = team->thread_list.First(); thread != NULL;
 					thread = team->thread_list.GetNext(thread)) {
-				InterruptsSpinLocker threadTimeLocker(thread->time_lock);
-				kernelTime += thread->kernel_time;
-				userTime += thread->user_time;
+				bigtime_t threadUserTime;
+				bigtime_t threadKernelTime;
+				InterruptsLocker interruptsLocker;
+				thread->GetCPUTimes(threadUserTime, threadKernelTime,
+					false);
+				kernelTime += threadKernelTime;
+				userTime += threadUserTime;
 			}
 
 			kernelTime += team->dead_threads_kernel_time;
@@ -2978,9 +2972,13 @@ common_get_team_usage_info(team_id id, int32 who, team_usage_info* info,
 
 				for (Thread* thread = child->thread_list.First(); thread != NULL;
 						thread = child->thread_list.GetNext(thread)) {
-					InterruptsSpinLocker threadTimeLocker(thread->time_lock);
-					kernelTime += thread->kernel_time;
-					userTime += thread->user_time;
+					bigtime_t threadUserTime;
+					bigtime_t threadKernelTime;
+					InterruptsLocker interruptsLocker;
+					thread->GetCPUTimes(threadUserTime, threadKernelTime,
+						false);
+					kernelTime += threadKernelTime;
+					userTime += threadUserTime;
 				}
 
 				kernelTime += child->dead_threads_kernel_time;

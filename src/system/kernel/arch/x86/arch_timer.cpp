@@ -11,6 +11,7 @@
 #include <arch_system_info.h>
 
 #include <cpu.h>
+#include <smp.h>
 #include <timer.h>
 #include <interrupts.h>
 
@@ -558,6 +559,10 @@ x86_init_tsc(kernel_args* args)
 		calculate_cpu_conversion_factor(2, &conversionFactor);
 
 	gSystemTimeConversionFactor = conversionFactor;
+
+	// done by x86_tsc_preboot_init_percpu(), before there was any output
+	for (int32 i = 1; i < smp_get_num_cpus(); i++)
+		x86_tsc_sync_report(i);
 
 	// How long the firmware and the boot loader took: the TSC counted from
 	// reset until the kernel zeroed it, and the loader noted its value on

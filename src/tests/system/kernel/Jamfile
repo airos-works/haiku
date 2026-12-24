@@ -7,10 +7,12 @@ SimpleTest scheduler_latency_test : scheduler_latency_test.cpp
 	: [ TargetLibstdc++ ] ;
 SimpleTest thread_affinity_other : thread_affinity_other.cpp ;
 
+SimpleTest address_space_switch_test : address_space_switch_test.cpp ;
 SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
 
 if $(TARGET_ARCH) = arm64 {
 	SimpleTest arm64_debugger_test : arm64_debugger_test.cpp ;
+	SimpleTest arm64_syscall_fp_test : arm64_syscall_fp_test.cpp ;
 }
 
 SimpleTest fibo_load_image : fibo_load_image.cpp ;
@@ -38,6 +40,9 @@ SimpleTest durable_write : durable_write.cpp ;
 SimpleTest illegal_instruction_test : illegal_instruction_test.cpp ;
 SimpleTest fork_thread_exit_test : fork_thread_exit_test.cpp ;
 
+SimpleTest page_reuse_test : page_reuse_test.cpp ;
+
+SimpleTest cpu_time_read_test : cpu_time_read_test.cpp ;
 SimpleTest cpu_timer_disarmed_test : cpu_timer_disarmed_test.c ;
 SimpleTest cpu_time_timers_test : cpu_time_timers_test.cpp ;
 
@@ -250,6 +255,10 @@ SimpleTest syscall_restart_test : syscall_restart_test.cpp
 	: network [ TargetLibsupc++ ] ;
 
 SimpleTest syscall_time : syscall_time.cpp ;
+
+SimpleTest system_time_cpus_test : system_time_cpus_test.cpp ;
+
+SimpleTest tlb_stale_write_test : tlb_stale_write_test.cpp ;
 
 SimpleTest wait_test_1 : wait_test_1.c ;
 SimpleTest wait_test_2 : wait_test_2.cpp ;

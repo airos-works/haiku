@@ -33,6 +33,7 @@
 
 #include <arch_system_info.h>
 #include <arch/x86/apic.h>
+#include <arch/x86/arch_smp.h>
 #include <arch/x86/arch_suspend.h>
 #include <arch/x86/timer.h>
 #include <boot/kernel_args.h>
@@ -110,7 +111,6 @@ bool gHasSSE = false;
 static uint32 sCpuRendezvous;
 static uint32 sCpuRendezvous2;
 static uint32 sCpuRendezvous3;
-static vint32 sTSCSyncRendezvous;
 
 /* Some specials for the double fault handler */
 static addr_t sDoubleFaultStacks = 0;
@@ -1511,7 +1511,7 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 	x86_write_cr0(CR0_PROTECTED_MODE | CR0_PAGING | CR0_WRITE_PROTECT | CR0_NUMERIC_ERROR);
 
 	if (cpu == 0) {
-		// time since the CPU left reset, before the TSC is reset below;
+		// time since the CPU left reset, before the TSC is shifted below;
 		// x86_init_tsc() turns it into the firmware and loader boot times
 		uint32 low, high;
 		asm volatile("rdtsc" : "=a" (low), "=d" (high));
@@ -1522,27 +1522,8 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 			kDoubleFaultStackSize * 2 * smp_get_num_cpus(), 0, 0, 0);
 	}
 
-	// On SMP system we want to synchronize the CPUs' TSCs, so system_time()
-	// will return consistent values.
-	if (smp_get_num_cpus() > 1) {
-		// let the first CPU prepare the rendezvous point
-		if (cpu == 0)
-			sTSCSyncRendezvous = smp_get_num_cpus() - 1;
-
-		// One CPU after the other will drop out of this loop and be caught by
-		// the loop below, until the last CPU (0) gets there. Save for +/- a few
-		// cycles the CPUs should pass the second loop at the same time.
-		while (sTSCSyncRendezvous != cpu) {
-		}
-
-		sTSCSyncRendezvous = cpu - 1;
-
-		while (sTSCSyncRendezvous != -1) {
-		}
-
-		// reset TSC to 0
-		x86_write_msr(IA32_MSR_TSC, 0);
-	}
+	// system_time() has to return consistent values on all CPUs.
+	x86_tsc_preboot_init_percpu(cpu, gKernelEntryTSC);
 
 	x86_descriptors_preboot_init_percpu(args, cpu);
 
@@ -1807,6 +1788,13 @@ arch_cpu_init_post_vm(kernel_args* args)
 			dprintf("PCID disabled per safemode setting\n");
 	}
 
+	// Leaving a program's page tables loaded while the CPU is idle or runs a
+	// kernel thread, see arch_thread.cpp. Off, until it has run on real
+	// hardware.
+	gX86LazyTLBEnabled = get_safemode_boolean("lazy_tlb", false);
+	if (gX86LazyTLBEnabled)
+		dprintf("enable lazy TLB\n");
+
 	// if available enable XSAVE (XSAVE and extended states)
 	gHasXsave = x86_check_feature(IA32_FEATURE_EXT_XSAVE, FEATURE_EXT);
 	if (gHasXsave) {
@@ -1861,6 +1849,8 @@ arch_cpu_init_post_vm(kernel_args* args)
 status_t
 arch_cpu_init_post_modules(kernel_args* args)
 {
+	x86_init_logical_ici();
+
 	// initialize CPU module
 
 	void* cookie = open_module_list("cpu");

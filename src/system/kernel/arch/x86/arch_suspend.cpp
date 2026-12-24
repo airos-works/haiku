@@ -42,6 +42,7 @@
 #include <arch/x86/arch_smp.h>
 #include <arch/x86/descriptors.h>
 #include <arch/x86/ioapic.h>
+#include <arch/x86/timer.h>
 #include <util/AutoLock.h>
 #include <AutoDeleter.h>
 
@@ -599,10 +600,9 @@ x86_suspend_restore_cpu(x86_suspend_context* context)
 	if (sAdjustTSC) {
 		// The TSC was reset while sleeping. Continue where the boot CPU
 		// stopped, so that system_time() stays monotonic.
-		uint64 tsc = x86_read_msr(IA32_MSR_TSC);
 		if (cpu == 0)
-			sTSCDelta = context->tsc - tsc;
-		x86_write_msr(IA32_MSR_TSC, tsc + sTSCDelta);
+			sTSCDelta = context->tsc - x86_read_msr(IA32_MSR_TSC);
+		x86_adjust_tsc(sTSCDelta);
 	}
 
 	x86_write_msr(IA32_MSR_STAR, context->star);
@@ -718,21 +718,20 @@ park_cpu(void* /*cookie*/, int cpu)
 	// We were restarted. The local APIC timer is stopped, get it going again
 	// so that pending timer events are handled.
 	atomic_set(&sRestarted[cpu], 1);
+	x86_tsc_sync_target(cpu, false);
+		// see start_cpu()
 	arch_timer_set_hardware_timer(1000);
 }
 
 
 static status_t
-wait_for_flag(int32* flag, bigtime_t timeout, bool interruptsEnabled)
+wait_for_flag(int32* flag, bigtime_t timeout)
 {
 	bigtime_t end = system_time() + timeout;
 	while (atomic_get(flag) == 0) {
 		if (system_time() > end)
 			return B_TIMED_OUT;
-		if (interruptsEnabled)
-			snooze(1000);
-		else
-			spin(100);
+		spin(100);
 	}
 	return B_OK;
 }
@@ -769,12 +768,17 @@ start_cpu(int32 cpu)
 			break;
 	}
 
-	status_t status = wait_for_flag(&sRestarted[cpu], 1000000, false);
+	status_t status = wait_for_flag(&sRestarted[cpu], 1000000);
 	if (status != B_OK) {
 		INFO("CPU %" B_PRId32 " did not restart, progress %u\n", cpu,
 			*(uint8*)physical_page(kWakeupArgsPage + kProgressOffset));
+		return status;
 	}
-	return status;
+
+	// If its counter had to be corrected at boot, it has to be again.
+	x86_tsc_sync(cpu);
+	x86_tsc_sync_report(cpu);
+	return B_OK;
 }
 
 
@@ -807,21 +811,28 @@ x86_suspend_restart_cpu(int32 cpu)
 			return status;
 	}
 
+	// Do not sleep until the CPU runs again: others may wait for its answer to
+	// an inter-processor call, with interrupts disabled. If the timer that is to
+	// wake us up belongs to one of them, all would wait forever.
+	thread_pin_to_current_cpu(thread_get_current_thread());
+	cpu_status state = disable_interrupts();
+
 	sAdjustTSC = false;
 	atomic_set(&sParked[cpu], 0);
 	call_single_cpu(cpu, &park_cpu, NULL);
 
-	status_t status = wait_for_flag(&sParked[cpu], 1000000, true);
-	if (status != B_OK) {
+	status_t status = wait_for_flag(&sParked[cpu], 1000000);
+	const bool parked = status == B_OK;
+	if (parked)
+		status = start_cpu(cpu);
+
+	restore_interrupts(state);
+	thread_unpin_from_current_cpu(thread_get_current_thread());
+
+	if (!parked) {
 		INFO("CPU %" B_PRId32 " did not park\n", cpu);
 		return status;
 	}
-
-	thread_pin_to_current_cpu(thread_get_current_thread());
-	cpu_status state = disable_interrupts();
-	status = start_cpu(cpu);
-	restore_interrupts(state);
-	thread_unpin_from_current_cpu(thread_get_current_thread());
 
 	if (status == B_OK && wasEnabled)
 		cpu_set_enabled(cpu, true);
@@ -933,7 +944,7 @@ x86_suspend_enter_s3(const x86_suspend_s3_args* args)
 			SMP_MSG_FLAG_ASYNC);
 
 		for (int32 cpu = 1; cpu < cpuCount; cpu++) {
-			if (wait_for_flag(&sParked[cpu], 1000000, false) != B_OK) {
+			if (wait_for_flag(&sParked[cpu], 1000000) != B_OK) {
 				INFO("CPU %" B_PRId32 " did not park\n", cpu);
 				status = B_TIMED_OUT;
 				break;

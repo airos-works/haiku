@@ -57,6 +57,8 @@
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
+#include "timers/apic_timer.h"
+
 #include <AutoDeleter.h>
 
 
@@ -2131,6 +2133,8 @@ x86_suspend_enter_s2idle(x86_suspend_s2idle_args* args)
 	if (sampleIdle)
 		intel_read_idle(idleAfter);
 
+	// Setting a timer relies on this.
+	call_all_cpus_sync(&apic_timer_restore_per_cpu, NULL);
 	{
 		// the timers that came due get handled now
 		InterruptsLocker _;

@@ -120,16 +120,15 @@ struct TeamTimeUserTimer : public UserTimer {
 
 			void				Deactivate();
 
-			void				Update(Thread* unscheduledThread,
-									Thread* lockedThread = NULL);
+			void				Update(Thread* unscheduledThread);
 			void				TimeWarped(bigtime_t changedBy);
 
 protected:
 	virtual	void				HandleTimer();
 
 private:
-			void				_Update(Thread* unscheduledThread, bool checkRunning,
-									Thread* lockedThread = NULL);
+			void				_Update(Thread* unscheduledThread,
+									bool checkRunning);
 			void				_SetActive(bool active);
 			void				_CancelKernelTimer();
 

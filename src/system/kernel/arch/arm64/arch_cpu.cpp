@@ -15,6 +15,7 @@ extern "C" {
 #include <arch/arm64/arch_cpu_type.h>
 #include <arch/arm64/arch_platform_hooks.h>
 #include <arch/arm64/arch_suspend.h>
+#include <arch/arm64/arch_vm.h>
 #include <arch/arm64/cache_line_size.h>
 #include <boot/kernel_args.h>
 #include <commpage.h>
@@ -22,6 +23,7 @@ extern "C" {
 #include <elf.h>
 #include <hardware_watchdog.h>
 #include <interrupts.h>
+#include <safemode.h>
 #include <vm/vm.h>
 
 
@@ -373,6 +375,45 @@ arm64_cache_type_add_cpu(uint32 cpuCount)
 }
 
 
+/*!	Whether this CPU is to tell 16 bit ASIDs apart. Only when all can, more than
+	256 are used: the others would mix up two address spaces.
+
+	A mistake in this would have programs see or change memory that is not
+	theirs. So until it has run on enough different processors, it has to be
+	switched on: "asid_16_bit true" in the kernel settings. Without it nothing
+	changes: neither the CPU's setting, nor the number of ASIDs.
+*/
+static bool
+arm64_asid_bits_add_cpu(kernel_args* args, int currentCPU)
+{
+	static bool sEnabled;
+	static int32 sReported;
+	static int32 sWith16Bits;
+
+	const uint32 cpuCount = args->num_cpus;
+	if (currentCPU == 0) {
+		// The boot CPU gets here first, long before the others.
+		sEnabled = get_safemode_boolean_early(args, "asid_16_bit", false);
+	}
+	if (!sEnabled)
+		return false;
+
+	const bool has16Bits = ID_AA64MMFR0_ASID_BITS(
+		READ_SPECIALREG(ID_AA64MMFR0_EL1)) == ID_AA64MMFR0_ASID_BITS_16;
+	if (has16Bits)
+		atomic_add(&sWith16Bits, 1);
+
+	if ((uint32)atomic_add(&sReported, 1) + 1 == cpuCount) {
+		const bool use16Bits
+			= (uint32)atomic_get(&sWith16Bits) == cpuCount;
+		if (use16Bits)
+			arm64_use_16_bit_asids();
+		dprintf("arm64: %s bit ASIDs\n", use16Bits ? "16" : "8");
+	}
+	return has16Bits;
+}
+
+
 status_t
 arch_cpu_init_percpu(kernel_args *args, int curr_cpu)
 {
@@ -386,6 +427,8 @@ arch_cpu_init_percpu(kernel_args *args, int curr_cpu)
 	if (hafdbs == ID_AA64MMFR1_HAFDBS_AF_DBS) {
 		tcr |= (1UL << 40) | (1UL << 39);
 	}
+	if (arm64_asid_bits_add_cpu(args, curr_cpu))
+		tcr |= TCR_ASID_16;
 
 	WRITE_SPECIALREG(TCR_EL1, tcr);
 

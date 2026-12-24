@@ -17,6 +17,7 @@
 #include "asm_offsets.h"
 #include "syscall_numbers.h"
 #include "syscall_table.h"
+#include "thread_time_macros.h"
 
 
 // Push the remainder of the interrupt frame onto the stack.
@@ -65,50 +66,6 @@
 // The macros below require R12 to contain the current thread pointer. R12 is
 // callee-save so will be preserved through all function calls and only needs
 // to be obtained once.
-
-#define LOCK_THREAD_TIME()										\
-	leaq	THREAD_time_lock(%r12), %rdi;						\
-	call	acquire_spinlock;
-
-#define UNLOCK_THREAD_TIME()									\
-	leaq	THREAD_time_lock(%r12), %rdi;						\
-	call	release_spinlock;									\
-
-#define UPDATE_THREAD_USER_TIME()								\
-	LOCK_THREAD_TIME()											\
-																\
-	call	system_time;										\
-	movq	%rax, %r13;											\
-																\
-	/* thread->user_time += now - thread->last_time; */			\
-	subq	THREAD_last_time(%r12), %rax;						\
-	addq	%rax, THREAD_user_time(%r12);						\
-																\
-	/* thread->last_time = now; */								\
-	movq	%r13, THREAD_last_time(%r12);						\
-																\
-	/* thread->in_kernel = true; */								\
-	movb	$1, THREAD_in_kernel(%r12);							\
-																\
-	UNLOCK_THREAD_TIME()
-
-#define UPDATE_THREAD_KERNEL_TIME()								\
-	LOCK_THREAD_TIME()											\
-																\
-	call	system_time;										\
-	movq	%rax, %r13;											\
-																\
-	/* thread->kernel_time += now - thread->last_time; */		\
-	subq	THREAD_last_time(%r12), %rax;						\
-	addq	%rax, THREAD_kernel_time(%r12);						\
-																\
-	/* thread->last_time = now; */								\
-	movq	%r13, THREAD_last_time(%r12);						\
-																\
-	/* thread->in_kernel = false; */							\
-	movb	$0, THREAD_in_kernel(%r12);							\
-																\
-	UNLOCK_THREAD_TIME()
 
 #define STOP_USER_DEBUGGING()									\
 	testl	$(THREAD_FLAGS_BREAKPOINTS_INSTALLED				\
@@ -311,9 +268,23 @@ STATIC_FUNCTION(intr_bottom):
 	movq	(gFPUSaveLength), %rcx
 	subq	%rcx, %rsp
 	leaq	(%rsp), %rdi
-	shrq	$3, %rcx
-	movq	$0, %rax
-	rep stosq
+
+	// XSAVE leaves parts of its header alone that have to be 0 for XRSTOR. The
+	// rest of the area needs no clearing: what isn't saved isn't restored
+	// either, and nobody else gets to see it. (FXSAVE has no header, the area
+	// ends there.)
+	cmpq	$512, %rcx
+	jbe		1f
+	xorl	%eax, %eax
+	movq	%rax, 512(%rdi)
+	movq	%rax, 520(%rdi)
+	movq	%rax, 528(%rdi)
+	movq	%rax, 536(%rdi)
+	movq	%rax, 544(%rdi)
+	movq	%rax, 552(%rdi)
+	movq	%rax, 560(%rdi)
+	movq	%rax, 568(%rdi)
+1:
 	movl	(gXsaveMask), %eax
 	movl	(gXsaveMask+4), %edx
 	movq	%rsp, %rdi
@@ -516,8 +487,8 @@ FUNCTION(x86_64_syscall_entry):
 	jnz		.Lpre_syscall_debug
 
 .Lpre_syscall_debug_done:
-	// Restore the arguments from the iframe. UPDATE_THREAD_USER_TIME() makes
-	// 2 function calls which means they may have been overwritten. Note that
+	// Restore the arguments from the iframe. UPDATE_THREAD_USER_TIME() and
+	// the function calls above may have overwritten them. Note that
 	// argument 4 is in R10 on the frame rather than RCX as RCX is used by
 	// SYSCALL.
 	movq	IFRAME_di(%rbp), %rdi

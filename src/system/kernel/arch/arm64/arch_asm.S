@@ -3,6 +3,7 @@
  * Distributed under the terms of the MIT License.
  */
 #include <arch/arm/arch_cpu.h>
+#include <arch/arm64/arm_registers.h>
 #include <asm_defs.h>
 #include "asm_offsets.h"
 #include "syscall_numbers.h"
@@ -19,7 +20,9 @@ sub	\xt, sp, \xt
 sub	sp, sp, \xt
 .endm
 
-.macro EXCEPTION_ENTRY el has_syndrome
+// fp_partial: for an SVC save only the part of the FP/SIMD state a system call
+// has to preserve, see _fp_save_partial.
+.macro EXCEPTION_ENTRY el has_syndrome fp_partial
 	// interrupts are automatically disabled by hardware
 
 	// avoid using sp in case it is misaligned
@@ -48,7 +51,22 @@ sub	sp, sp, \xt
 	str	   x30,      [x19, #(IFRAME_lr)]
 
 	add x0, x19, #(IFRAME_fpu)
+.if \fp_partial
+	mrs	x1, ESR_EL1
+	lsr	x1, x1, #ESR_ELx_EC_SHIFT
+	cmp	x1, #EXCP_SVC64
+	cset	x3, eq
+	str	x3, [x19, #(IFRAME_fpu_partial)]
+	b.ne	1f
+	bl	_fp_save_partial
+	b	2f
+1:
 	bl	_fp_save
+2:
+.else
+	str	xzr, [x19, #(IFRAME_fpu_partial)]
+	bl	_fp_save
+.endif
 
 .if \el == 0
 	mrs x0, SP_EL0
@@ -82,7 +100,17 @@ sub	sp, sp, \xt
 	// x0, x1, x18, x19 will be restored at the very end
 
 	add x0, x19, #(IFRAME_fpu)
+.if \el == 0
+	ldr	x1, [x19, #(IFRAME_fpu_partial)]
+	cbz	x1, 1f
+	bl	_fp_restore_partial
+	b	2f
+1:
 	bl	_fp_restore
+2:
+.else
+	bl	_fp_restore
+.endif
 
 	ldr x0,  [x19, #(IFRAME_elr)]
 	ldr x1,  [x19, #(IFRAME_spsr)]
@@ -131,9 +159,9 @@ sub	sp, sp, \xt
 	eret
 .endm
 
-.macro EXCEPTION_HANDLER el name func has_syndrome=1
+.macro EXCEPTION_HANDLER el name func has_syndrome=1 fp_partial=0
 	STATIC_FUNCTION(handle_\name):
-		EXCEPTION_ENTRY \el \has_syndrome
+		EXCEPTION_ENTRY \el \has_syndrome \fp_partial
 
 		// prepare aligned sp for C function
 		and sp, x19, #0xfffffffffffffff0
@@ -187,7 +215,7 @@ EXCEPTION_HANDLER 1 el1h_irq do_irq_handler 0
 EXCEPTION_HANDLER 1 el1h_fiq do_fiq_handler 0
 EXCEPTION_HANDLER 1 el1h_error do_error_handler
 
-EXCEPTION_HANDLER 0 el0_sync do_sync_handler
+EXCEPTION_HANDLER 0 el0_sync do_sync_handler 1 1
 EXCEPTION_HANDLER 0 el0_irq do_irq_handler 0
 EXCEPTION_HANDLER 0 el0_fiq do_fiq_handler 0
 EXCEPTION_HANDLER 0 el0_error do_error_handler
@@ -260,6 +288,56 @@ FUNCTION(_fp_restore):
 1:
 	ret
 FUNCTION_END(_fp_restore)
+
+/*	A system call is a function call for the program: of the FP/SIMD registers
+	only the lower halves of v8 to v15 survive it (AAPCS64), and the kernel's
+	code preserves these like any other function does. So they are still in
+	place when the call is done. They are saved here nevertheless, for a signal
+	frame and for fork(), see arm64_complete_fp_state(). The other registers are
+	not saved. They are cleared at the end, as the kernel has used them.
+	FPSR and FPCR belong to the thread and are saved and restored.
+*/
+FUNCTION(_fp_save_partial):
+	stp q8, q9, [x0, #(8 * 16)]
+	stp q10, q11, [x0, #(10 * 16)]
+	stp q12, q13, [x0, #(12 * 16)]
+	stp q14, q15, [x0, #(14 * 16)]
+	mrs x1, FPSR
+	mrs x2, FPCR
+	add x0, x0, #(32 * 16)
+	stp x1, x2, [x0]
+
+	// reset FPCR and FPSR to prevent userspace state affecting kernel
+	msr FPSR, xzr
+	cbz x2, 1f
+	msr FPCR, xzr
+1:
+	ret
+FUNCTION_END(_fp_save_partial)
+
+FUNCTION(_fp_restore_partial):
+	add x0, x0, #(32 * 16)
+	ldp x1, x2, [x0]
+	msr FPSR, x1
+
+	// avoid restoring FPCR if it hasn't changed
+	mrs x3, FPCR
+	cmp x3, x2
+	beq 1f
+	msr FPCR, x2
+1:
+.irp n, 0, 1, 2, 3, 4, 5, 6, 7
+	movi v\n\().2d, #0
+.endr
+	// writing the lower half clears the upper one
+.irp n, 8, 9, 10, 11, 12, 13, 14, 15
+	mov v\n\().8b, v\n\().8b
+.endr
+.irp n, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+	movi v\n\().2d, #0
+.endr
+	ret
+FUNCTION_END(_fp_restore_partial)
 
 FUNCTION(_arch_context_swap):
 	// save

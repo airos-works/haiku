@@ -12,7 +12,8 @@
 #include "soc.h"
 
 
-static uint64 sTimerTicksUS;
+static uint64 sTimerFrequency;
+	// in Hz: not always whole MHz, e.g. 19.2 on Qualcomm's chips
 static bigtime_t sTimerMaxInterval;
 static bool sUsePhysicalTimer;
 static uint32 sTimerIRQ;
@@ -46,10 +47,15 @@ arch_timer_set_hardware_timer(bigtime_t timeout)
 	if (timeout > sTimerMaxInterval)
 		timeout = sTimerMaxInterval;
 
+	// Rounded up: a timer that fires early finds nothing to do, and has to be
+	// set again. (The product fits: it is less than 2^31 * 1000000 thanks to
+	// sTimerMaxInterval.)
+	uint64 ticks = (timeout * sTimerFrequency + 999999) / 1000000;
+
 	if (sUsePhysicalTimer)
-		WRITE_SPECIALREG(CNTP_TVAL_EL0, timeout * sTimerTicksUS);
+		WRITE_SPECIALREG(CNTP_TVAL_EL0, ticks);
 	else
-		WRITE_SPECIALREG(CNTV_TVAL_EL0, timeout * sTimerTicksUS);
+		WRITE_SPECIALREG(CNTV_TVAL_EL0, ticks);
 	set_timer_control(TIMER_ENABLE);
 }
 
@@ -102,19 +108,20 @@ arm64_timer_time_left()
 	// never set further ahead than that (sTimerMaxInterval)
 	int32 ticks = (int32)(sUsePhysicalTimer
 		? READ_SPECIALREG(CNTP_TVAL_EL0) : READ_SPECIALREG(CNTV_TVAL_EL0));
-	return ticks <= 0 ? 0 : ticks / (int64)sTimerTicksUS;
+	return ticks <= 0 ? 0 : (uint64)ticks * 1000000 / sTimerFrequency;
 }
 
 
 int
 arch_init_timer(kernel_args *args)
 {
-	sTimerTicksUS = READ_SPECIALREG(CNTFRQ_EL0) / 1000000;
-	sTimerMaxInterval = INT32_MAX / sTimerTicksUS;
+	sTimerFrequency = READ_SPECIALREG(CNTFRQ_EL0);
+	sTimerMaxInterval = (uint64)INT32_MAX * 1000000 / sTimerFrequency;
 	sUsePhysicalTimer = (READ_SPECIALREG(CurrentEL) >> 2) == 2;
 	sTimerIRQ = sUsePhysicalTimer ? HYP_PHYSICAL_TIMER_IRQ : VIRTUAL_TIMER_IRQ;
-	dprintf("ARM64 timer: %s, IRQ %u\n",
-		sUsePhysicalTimer ? "EL2 physical" : "EL1 virtual", sTimerIRQ);
+	dprintf("ARM64 timer: %s, IRQ %u, %" B_PRIu64 " Hz\n",
+		sUsePhysicalTimer ? "EL2 physical" : "EL1 virtual", sTimerIRQ,
+		sTimerFrequency);
 
 	set_timer_control(TIMER_DISABLED);
 	install_io_interrupt_handler(sTimerIRQ, &arch_timer_interrupt, NULL,

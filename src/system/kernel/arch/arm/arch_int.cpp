@@ -267,7 +267,7 @@ arch_arm_syscall(struct iframe *iframe)
 
 	thread_get_current_thread()->arch_info.userFrame = iframe;
 	thread_get_current_thread()->arch_info.oldR0 = iframe->r0;
-	thread_at_kernel_entry(system_time());
+	thread_at_kernel_entry();
 
 	enable_interrupts();
 

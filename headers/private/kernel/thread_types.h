@@ -12,6 +12,7 @@
 
 #include <pthread.h>
 
+#include <arch/cpu.h>
 #include <arch/thread_types.h>
 #include <condition_variable.h>
 #include <heap.h>
@@ -297,9 +298,10 @@ struct Thread : TeamThreadIteratorEntry<thread_id>, KernelReferenceable {
 	size_t			signal_stack_size;		// only accessed by this thread
 	bool			signal_stack_enabled;	// only accessed by this thread
 
-	bool			in_kernel;		// protected by time_lock, only written by
+	bool			in_kernel;		// see time_sequence, only written by
 									// this thread
 	bool			has_yielded;	// protected by scheduler lock
+	uint32			time_sequence;	// for user_time, see there
 	Scheduler::ThreadData*	scheduler_data; // protected by scheduler lock
 
 	struct user_thread*	user_thread;	// write-protected by fLock, only
@@ -366,14 +368,17 @@ struct Thread : TeamThreadIteratorEntry<thread_id>, KernelReferenceable {
 	int				kernel_errno;
 		// kernel "errno" differs from its userspace alter ego
 
-	// user_time, kernel_time, and last_time are only written by the thread
-	// itself, so they can be read by the thread without lock. Holding the
-	// scheduler lock and checking that the thread does not run also guarantees
-	// that the times will not change.
-	spinlock		time_lock;
-	bigtime_t		user_time;			// protected by time_lock
-	bigtime_t		kernel_time;		// protected by time_lock
-	bigtime_t		last_time;			// protected by time_lock
+	// user_time, kernel_time, last_time, and in_kernel are only written by the
+	// thread itself (or the scheduler on its CPU), with interrupts disabled and
+	// without a lock: twice in each system call. So the thread can just read
+	// them. Others use GetCPUTimes() or CPUTime(), which go by time_sequence:
+	// it is odd while the times change. Holding the scheduler lock and checking
+	// that the thread does not run also guarantees that the times will not
+	// change.
+	spinlock		time_lock;			// for the timers and cpu_clock_offset
+	bigtime_t		user_time;
+	bigtime_t		kernel_time;
+	bigtime_t		last_time;
 	bigtime_t		cpu_clock_offset;	// protected by time_lock
 	uint64			cpu_counters[4];	// <cpu_counters.h>: only the CPU
 										// it runs on adds to them
@@ -466,7 +471,18 @@ public:
 									CPUTimeUserTimerIterator() const
 									{ return fCPUTimeUserTimers.GetIterator(); }
 
+	inline	void				AccountUserTime();
+	inline	void				AccountKernelTime(bool toUserland);
+	inline	void				StartCPUTime();
+	inline	void				StopCPUTime();
+	inline	void				GetCPUTimes(bigtime_t& _userTime,
+									bigtime_t& _kernelTime,
+									bool includeCurrentRun = true) const;
 	inline	bigtime_t			CPUTime(bool ignoreCurrentRun) const;
+
+private:
+	inline	void				_BeginTimeUpdate();
+	inline	void				_EndTimeUpdate();
 
 private:
 			mutex				fLock;
@@ -689,8 +705,7 @@ public:
 	inline	TeamUserTimeUserTimerList::ConstIterator
 									UserTimeUserTimerIterator() const;
 
-			bigtime_t			CPUTime(bool ignoreCurrentRun,
-									Thread* lockedThread = NULL) const;
+			bigtime_t			CPUTime(bool ignoreCurrentRun) const;
 			bigtime_t			UserCPUTime() const;
 
 			ConditionVariable*	CoreDumpCondition() const
@@ -864,6 +879,129 @@ Thread::DequeuePendingSignal(sigset_t nonBlocked, Signal& buffer)
 }
 
 
+/*!	Begins a change of the thread's CPU times. For the thread itself only (or
+	the scheduler on its CPU), with interrupts disabled.
+
+	The clock must be read after the others can see this, hence the full barrier.
+	If the CPU were held up in between (by the host of a virtual machine, or by
+	firmware), GetCPUTimes() would count on to a later time than the one that is
+	entered, and return less the next time.
+*/
+inline void
+Thread::_BeginTimeUpdate()
+{
+	__atomic_store_n(&time_sequence, time_sequence + 1, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+
+inline void
+Thread::_EndTimeUpdate()
+{
+	__atomic_store_n(&time_sequence, time_sequence + 1, __ATOMIC_RELEASE);
+}
+
+
+/*!	The thread enters the kernel: the time since the last call was user time.
+	For the current thread, with interrupts disabled.
+*/
+inline void
+Thread::AccountUserTime()
+{
+	_BeginTimeUpdate();
+	bigtime_t now = system_time();
+	user_time += now - last_time;
+	last_time = now;
+	in_kernel = true;
+	_EndTimeUpdate();
+}
+
+
+/*!	The time since the last call was kernel time.
+	For the current thread, with interrupts disabled.
+	\param toUserland The thread leaves the kernel.
+*/
+inline void
+Thread::AccountKernelTime(bool toUserland)
+{
+	_BeginTimeUpdate();
+	bigtime_t now = system_time();
+	kernel_time += now - last_time;
+	last_time = now;
+	if (toUserland)
+		in_kernel = false;
+	_EndTimeUpdate();
+}
+
+
+/*!	The thread got a CPU. For the scheduler on this CPU, with interrupts
+	disabled.
+*/
+inline void
+Thread::StartCPUTime()
+{
+	_BeginTimeUpdate();
+	last_time = system_time();
+	_EndTimeUpdate();
+}
+
+
+/*!	The thread is about to lose its CPU. For the scheduler on this CPU, with
+	interrupts disabled.
+*/
+inline void
+Thread::StopCPUTime()
+{
+	_BeginTimeUpdate();
+	kernel_time += system_time() - last_time;
+	last_time = 0;
+	_EndTimeUpdate();
+}
+
+
+/*!	Returns how long the thread has run so far, both times as of one moment.
+
+	No lock is needed. Interrupts should be disabled, though: when the caller
+	is interrupted all the time, this takes long.
+
+	\param includeCurrentRun If \c true and the thread is currently running, add
+		the time since it entered or left the kernel for the last time.
+*/
+inline void
+Thread::GetCPUTimes(bigtime_t& _userTime, bigtime_t& _kernelTime,
+	bool includeCurrentRun) const
+{
+	while (true) {
+		uint32 sequence = __atomic_load_n(&time_sequence, __ATOMIC_ACQUIRE);
+		if ((sequence & 1) == 0) {
+			bigtime_t userTime = user_time;
+			bigtime_t kernelTime = kernel_time;
+			bigtime_t lastTime = last_time;
+			bool inKernel = in_kernel;
+
+			// The clock is read before the check, or the thread could have
+			// stopped running in between, and what comes back be more than it
+			// will have the next time.
+			if (includeCurrentRun && lastTime != 0) {
+				if (inKernel)
+					kernelTime += system_time() - lastTime;
+				else
+					userTime += system_time() - lastTime;
+			}
+
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			if (__atomic_load_n(&time_sequence, __ATOMIC_RELAXED)
+					== sequence) {
+				_userTime = userTime;
+				_kernelTime = kernelTime;
+				return;
+			}
+		}
+		arch_cpu_pause();
+	}
+}
+
+
 /*!	Returns the thread's current total CPU time (kernel + user + offset).
 
 	The caller must hold \c time_lock.
@@ -877,14 +1015,11 @@ Thread::DequeuePendingSignal(sigset_t nonBlocked, Signal& buffer)
 inline bigtime_t
 Thread::CPUTime(bool ignoreCurrentRun) const
 {
-	bigtime_t time = user_time + kernel_time + cpu_clock_offset;
+	bigtime_t userTime;
+	bigtime_t kernelTime;
+	GetCPUTimes(userTime, kernelTime, !ignoreCurrentRun);
 
-	// If currently running, also add the time since the last check, unless
-	// requested otherwise.
-	if (!ignoreCurrentRun && last_time != 0)
-		time += system_time() - last_time;
-
-	return time;
+	return userTime + kernelTime + cpu_clock_offset;
 }
 
 

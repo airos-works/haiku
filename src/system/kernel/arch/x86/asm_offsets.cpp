@@ -39,7 +39,7 @@ dummy()
 
 	// struct Thread
 	DEFINE_OFFSET_MACRO(THREAD, Thread, team);
-	DEFINE_OFFSET_MACRO(THREAD, Thread, time_lock);
+	DEFINE_OFFSET_MACRO(THREAD, Thread, time_sequence);
 	DEFINE_OFFSET_MACRO(THREAD, Thread, kernel_time);
 	DEFINE_OFFSET_MACRO(THREAD, Thread, user_time);
 	DEFINE_OFFSET_MACRO(THREAD, Thread, last_time);

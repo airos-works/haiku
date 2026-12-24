@@ -37,6 +37,9 @@ struct iframe {
 
 	// fpu
 	struct aarch64_fpu_state fpu;
+	uint64 fpu_partial;
+		// not 0 for a system call: fpu has only v8 to v15, FPSR and FPCR, see
+		// arm64_complete_fp_state()
 };
 
 
