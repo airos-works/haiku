@@ -1648,8 +1648,11 @@ usb_disk_attach(device_node* node, usb_device newDevice, void** cookie)
 			result = usb_disk_send_diagnostic(lun);
 		}
 
+		// (Not if the inquiry failed: the device is given up below whatever
+		// it answers now. The device manager is locked meanwhile, and a
+		// device that was pulled lets every command time out.)
 		err_act action = err_act_ok;
-		for (uint32 tries = 0; tries < 8; tries++) {
+		for (uint32 tries = 0; result == B_OK && tries < 8; tries++) {
 			TRACE("usb lun %" B_PRIu8 " inquiry attempt %" B_PRIu32 " begin\n",
 				i, tries);
 			status_t ready = usb_disk_test_unit_ready(lun, &action);
