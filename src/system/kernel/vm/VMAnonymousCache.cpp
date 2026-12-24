@@ -94,6 +94,10 @@ static const uint32 kMaxPagesPerAsyncWrite = BITMAP_RADIX;
 
 static const char* const kDefaultSwapPath = "/var/swap";
 
+// The largest swap file made without being asked for a size. (The
+// VirtualMemory preferences show the same.)
+static const off_t kMaxAutomaticSwapSize = (off_t)16 * 1024 * 1024 * 1024;
+
 struct swap_file : DoublyLinkedListLinkImpl<swap_file> {
 	int				fd;
 	struct vnode*	vnode;
@@ -2053,6 +2057,11 @@ swap_init_post_modules()
 			// Memory under 1GB? double the swap
 			swapSize *= 2;
 		}
+		// With a lot of memory, as much swap space again would only take
+		// room on the disk: a system that has gigabytes in swap is not usable
+		// any more, long before all of it is used.
+		if (swapSize > kMaxAutomaticSwapSize)
+			swapSize = kMaxAutomaticSwapSize;
 		// Automatic swap defaults to the boot device
 		swapDeviceID = gBootDevice;
 	}

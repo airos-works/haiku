@@ -31,6 +31,8 @@ static const char* const kWindowSettingsFile = "virtualmemory_preferences";
 static const char* const kVirtualMemorySettings = "virtual_memory";
 static const off_t kMegaByte = 1024 * 1024;
 static const off_t kGigaByte = kMegaByte * 1024;
+static const off_t kMaxAutomaticSwapSize = 16 * kGigaByte;
+	// This matches the behaviour of the kernel, too.
 
 
 Settings::Settings()
@@ -47,6 +49,8 @@ Settings::Settings()
 		// This matches the behaviour of the kernel
 		fDefaultSettings.size *= 2;
 	}
+	if (fDefaultSettings.size > kMaxAutomaticSwapSize)
+		fDefaultSettings.size = kMaxAutomaticSwapSize;
 
 	fDefaultSettings.volume = dev_for_path("/boot");
 }
