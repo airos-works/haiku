@@ -37,7 +37,6 @@ public:
 
 private:
 			status_t			fInitCheck;
-			BMessageRunner*		fPulseRunner;
 };
 
 

@@ -10,7 +10,6 @@
 #include "AddOnMonitor.h"
 #include "AddOnMonitorHandler.h"
 #include <Message.h>
-#include <MessageRunner.h>
 #include <Messenger.h>
 #include <stdio.h>
 
@@ -18,8 +17,7 @@
 AddOnMonitor::AddOnMonitor()
 	:
 	BLooper("AddOnMonitor"),
-	fInitCheck(B_NO_INIT),
-	fPulseRunner(NULL)
+	fInitCheck(B_NO_INIT)
 {
 }
 
@@ -27,8 +25,7 @@ AddOnMonitor::AddOnMonitor()
 AddOnMonitor::AddOnMonitor(AddOnMonitorHandler* handler)
 	:
 	BLooper("AddOnMonitor"),
-	fInitCheck(B_NO_INIT),
-	fPulseRunner(NULL)
+	fInitCheck(B_NO_INIT)
 {
 	SetHandler(handler);
 
@@ -43,7 +40,6 @@ AddOnMonitor::AddOnMonitor(AddOnMonitorHandler* handler)
 
 AddOnMonitor::~AddOnMonitor()
 {
-	delete fPulseRunner;
 }
 
 
@@ -63,9 +59,6 @@ AddOnMonitor::SetHandler(AddOnMonitorHandler* handler)
 	AddHandler(handler);
 	SetPreferredHandler(handler);
 
-	delete fPulseRunner;
-	fPulseRunner = NULL;
-
 	status_t status;
 	BMessenger messenger(handler, this, &status);
 	if (status != B_OK) {
@@ -73,23 +66,9 @@ AddOnMonitor::SetHandler(AddOnMonitorHandler* handler)
 		return;
 	}
 
+	// Have the directories added so far processed immediately; the handler
+	// itself takes care of anything that turns up later.
 	BMessage pulseMessage(B_PULSE);
-	fPulseRunner = new(std::nothrow) BMessageRunner(messenger, &pulseMessage,
-		1000000);
-	if (fPulseRunner == NULL) {
-		fInitCheck = B_NO_MEMORY;
-		return;
-	}
-
-	status = fPulseRunner->InitCheck();
-	if (status != B_OK) {
-		fInitCheck = status;
-		fprintf(stderr, "AddOnMonitor() : bad status returned by "
-			"fPulseRunner->InitCheck()\n");
-		return;
-	}
-
-	// Send an initial message to process added directories immediately
 	messenger.SendMessage(&pulseMessage);
 
 	fInitCheck = B_OK;

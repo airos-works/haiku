@@ -77,8 +77,7 @@ IndexServer::IndexServer()
 	:
 	BApplication("application/x-vnd.Haiku-index_server"),
 	fVolumeObserverHandler(this),
-	fAddOnMonitorHandler(this),
-	fPulseRunner(NULL)
+	fAddOnMonitorHandler(this)
 {
 	AddHandler(&fVolumeObserverHandler);
 	AddHandler(&fAddOnMonitorHandler);
@@ -97,8 +96,6 @@ IndexServer::~IndexServer()
 	}
 
 	_StopWatchingVolumes();
-
-	delete fPulseRunner;
 
 	RemoveHandler(&fVolumeObserverHandler);
 	RemoveHandler(&fAddOnMonitorHandler);
@@ -311,10 +308,6 @@ void
 IndexServer::_StartWatchingAddOns()
 {
 	AddHandler(&fAddOnMonitorHandler);
-
-	BMessage pulse(B_PULSE);
-	fPulseRunner = new BMessageRunner(&fAddOnMonitorHandler, &pulse, 1000000LL);
-		// the monitor handler needs a pulse to check if add-ons are ready
 
 	fAddOnMonitorHandler.AddAddOnDirectories("index_server");
 }

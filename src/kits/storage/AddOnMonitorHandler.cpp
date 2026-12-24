@@ -17,6 +17,8 @@
 #include <Autolock.h>
 #include <Directory.h>
 #include <FindDirectory.h>
+#include <MessageRunner.h>
+#include <Messenger.h>
 #include <Path.h>
 
 #include <driver_settings.h>
@@ -31,7 +33,8 @@
 
 AddOnMonitorHandler::AddOnMonitorHandler(const char* name)
 	:
-	NodeMonitorHandler(name != NULL ? name : "AddOnMonitorHandler")
+	NodeMonitorHandler(name != NULL ? name : "AddOnMonitorHandler"),
+	fPulseScheduled(false)
 {
 }
 
@@ -54,8 +57,12 @@ AddOnMonitorHandler::~AddOnMonitorHandler()
 void
 AddOnMonitorHandler::MessageReceived(BMessage* msg)
 {
-	if (msg->what == B_PULSE)
+	if (msg->what == B_PULSE) {
+		fPulseScheduled = false;
 		_HandlePendingEntries();
+		_SchedulePulse();
+			// for the entries that are not stable yet
+	}
 
 	inherited::MessageReceived(msg);
 }
@@ -109,6 +116,7 @@ AddOnMonitorHandler::AddDirectory(const node_ref* nref, bool sync)
 	if (sync)
 		_HandlePendingEntries();
 
+	_SchedulePulse();
 	return B_OK;
 }
 
@@ -206,6 +214,7 @@ AddOnMonitorHandler::EntryCreated(const char* name, ino_t directory,
 	make_node_ref(device, node, &entryInfo.nref);
 	make_node_ref(device, directory, &entryInfo.dir_nref);
 	fPendingEntries.push_back(entryInfo);
+	_SchedulePulse();
 }
 
 
@@ -503,6 +512,22 @@ AddOnMonitorHandler::StatChanged(ino_t node, dev_t device, int32 statFields)
 
 
 // #pragma mark - private
+
+
+/*!	Has the pending entries looked at in a second. Without any there is nothing
+	to wake up for. An owner that adds directories before the handler belongs to
+	a looper has to send it a B_PULSE message afterwards.
+*/
+void
+AddOnMonitorHandler::_SchedulePulse()
+{
+	if (fPulseScheduled || fPendingEntries.empty() || Looper() == NULL)
+		return;
+
+	BMessage pulse(B_PULSE);
+	fPulseScheduled = BMessageRunner::StartSending(BMessenger(this), &pulse,
+		1000000, 1) == B_OK;
+}
 
 
 //!	Process pending entries.

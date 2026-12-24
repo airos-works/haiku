@@ -122,7 +122,6 @@ private:
 
 			BMediaRoster*		fMediaRoster;
 			MonitorHandler*		fMonitorHandler;
-			BMessageRunner*		fPulseRunner;
 			port_id				fControlPort;
 			thread_id			fControlThread;
 			bool				fStartup;
@@ -212,7 +211,6 @@ MediaAddonServer::MediaAddonServer(const char* signature)
 	:
 	BApplication(signature),
 	fMonitorHandler(NULL),
-	fPulseRunner(NULL),
 	fStartup(true),
 	fStartupSound(true),
 	fSystemTimeSource(NULL)
@@ -239,7 +237,6 @@ MediaAddonServer::~MediaAddonServer()
 		gDormantNodeManager->UnregisterAddOn(iterator->second);
 
 	delete fMonitorHandler;
-	delete fPulseRunner;
 }
 
 
@@ -284,14 +281,6 @@ MediaAddonServer::ReadyToRun()
 
 	fMonitorHandler = new MonitorHandler(this);
 	AddHandler(fMonitorHandler);
-
-	BMessage pulse(B_PULSE);
-	// the monitor handler needs a pulse to check if add-ons are ready
-	fPulseRunner = new BMessageRunner(fMonitorHandler, &pulse, 1000000LL);
-
-	result = fPulseRunner->InitCheck();
-	if (result != B_OK)
-		ERROR("Can't create the pulse runner");
 
 	fMonitorHandler->AddAddOnDirectories("media");
 
