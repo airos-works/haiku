@@ -61,7 +61,15 @@ enum {
 	NON_DIRECTORY_ENTRY
 };
 
+// Both cookies start with it: an ioctl() can come with either of them.
+enum cookie_type {
+	OPEN_COOKIE,
+	OPEN_DIR_COOKIE
+};
+
+
 struct open_cookie {
+	cookie_type		type;
 	OverlayInode *	node;
 	int				open_mode;
 	void *			super_cookie;
@@ -69,6 +77,7 @@ struct open_cookie {
 
 
 struct open_dir_cookie {
+	cookie_type		type;
 	open_dir_cookie *	next;
 	uint32			index;
 	bool			attribute;
@@ -721,8 +730,10 @@ OverlayInode::_Open(int openMode, void **_cookie)
 	if (cookie == NULL)
 		return B_NO_MEMORY;
 
+	cookie->type = OPEN_COOKIE;
 	cookie->open_mode = openMode;
 	cookie->node = this;
+	cookie->super_cookie = NULL;
 	*_cookie = cookie;
 
 	if (fIsVirtual) {
@@ -1168,6 +1179,7 @@ OverlayInode::OpenDir(void **cookie, bool attribute)
 	if (dirCookie == NULL)
 		return B_NO_MEMORY;
 
+	dirCookie->type = OPEN_DIR_COOKIE;
 	dirCookie->index = 0;
 	dirCookie->attribute = attribute;
 	dirCookie->next = fDirCookies;
@@ -1876,6 +1888,22 @@ OverlayInode::_CreateCommon(const char *name, int type, int perms,
 	return B_UNSUPPORTED;
 
 
+/*!	Retrieves the cookie of the file system below, which must never get ours:
+	BFS notes in it that checkfs is at work, and did so in ours, over the
+	pointer to its own (airos-works/haiku#364).
+	An iterator has none, as it only reads our own entries.
+*/
+static bool
+get_super_cookie(void *cookie, void *&_superCookie)
+{
+	if (*(cookie_type *)cookie != OPEN_COOKIE)
+		return false;
+
+	_superCookie = ((open_cookie *)cookie)->super_cookie;
+	return true;
+}
+
+
 static status_t
 overlay_put_vnode(fs_volume *volume, fs_vnode *vnode, bool reenter)
 {
@@ -2087,7 +2115,11 @@ static status_t
 overlay_ioctl(fs_volume *volume, fs_vnode *vnode, void *cookie, uint32 op,
 	void *buffer, size_t length)
 {
-	OVERLAY_CALL(ioctl, cookie, op, buffer, length)
+	void *superCookie;
+	if (!get_super_cookie(cookie, superCookie))
+		return B_UNSUPPORTED;
+
+	OVERLAY_CALL(ioctl, superCookie, op, buffer, length)
 }
 
 
@@ -2103,7 +2135,11 @@ static status_t
 overlay_select(fs_volume *volume, fs_vnode *vnode, void *cookie, uint8 event,
 	selectsync *sync)
 {
-	OVERLAY_CALL(select, cookie, event, sync)
+	void *superCookie;
+	if (!get_super_cookie(cookie, superCookie))
+		return B_UNSUPPORTED;
+
+	OVERLAY_CALL(select, superCookie, event, sync)
 }
 
 
@@ -2111,7 +2147,11 @@ static status_t
 overlay_deselect(fs_volume *volume, fs_vnode *vnode, void *cookie, uint8 event,
 	selectsync *sync)
 {
-	OVERLAY_CALL(deselect, cookie, event, sync)
+	void *superCookie;
+	if (!get_super_cookie(cookie, superCookie))
+		return B_UNSUPPORTED;
+
+	OVERLAY_CALL(deselect, superCookie, event, sync)
 }
 
 
