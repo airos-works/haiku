@@ -16,11 +16,11 @@
 #include <Window.h>
 #include <WindowInfo.h>
 
-#include "PiDisplay.h"
+#include "DisplayBuffer.h"
 #include "TransitionLimits.h"
 
 
-static PiDisplay sPi;
+static DisplayBuffer sDisplay;
 static uint32 sStep;
 
 
@@ -29,7 +29,7 @@ static uint32 sStep;
 static void
 settle(bigtime_t delay)
 {
-	snooze(sPi.Mapped() ? 1200000 : delay);
+	snooze(sDisplay.Mapped() ? 1200000 : delay);
 }
 
 
@@ -56,10 +56,10 @@ static Sample
 sample(BScreen& screen)
 {
 	Sample result = {};
-	if (sPi.Mapped()) {
-		for (uint32 y = 0; y < sPi.Height(); y += sStep) {
-			for (uint32 x = 0; x < sPi.Width(); x += sStep) {
-				uint32 pixel = sPi.Pixel(x, y);
+	if (sDisplay.Mapped()) {
+		for (uint32 y = 0; y < sDisplay.Height(); y += sStep) {
+			for (uint32 x = 0; x < sDisplay.Width(); x += sStep) {
+				uint32 pixel = sDisplay.Pixel(x, y);
 				if (pixel == 0xe31f2a)
 					result.red++;
 				if (pixel == 0x2a1fe3)
@@ -95,7 +95,7 @@ observe(BScreen& screen, const char* name, int32 full, bool red, bool slide,
 	bool expectMotion = true)
 {
 	int32 moving = 0;
-	bigtime_t until = system_time() + (sPi.Mapped() ? 750000 : 300000);
+	bigtime_t until = system_time() + (sDisplay.Mapped() ? 750000 : 300000);
 	do {
 		Sample s = sample(screen);
 		if (slide ? (s.red > 0 && s.blue > 0) : (s.red > 0 && s.red < full * 9 / 10))
@@ -136,7 +136,7 @@ check_show_all(BScreen& screen, BRect frame, int32 workspace)
 	Sample hidden = sample(screen);
 	do_bring_to_front_team(BRect(), be_app->Team(), true);
 	int32 together = 0;
-	bigtime_t until = system_time() + (sPi.Mapped() ? 750000 : 350000);
+	bigtime_t until = system_time() + (sDisplay.Mapped() ? 750000 : 350000);
 	do {
 		Sample s = sample(screen);
 		if (s.red > 0 && s.red < full.red * 9 / 10
@@ -163,14 +163,16 @@ check_show_all(BScreen& screen, BRect frame, int32 workspace)
 int
 main(int argc, char** argv)
 {
-	bool display = false, vertical = false;
+	bool display = false, piOnly = false, vertical = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--rpi-display") == 0)
+			piOnly = true;
+		else if (strcmp(argv[i], "--display") == 0)
 			display = true;
 		else if (strcmp(argv[i], "--vertical") == 0)
 			vertical = true;
 		else {
-			fprintf(stderr, "Usage: %s [--rpi-display] [--vertical]\n", argv[0]);
+			fprintf(stderr, "Usage: %s [--display | --rpi-display] [--vertical]\n", argv[0]);
 			return 1;
 		}
 	}
@@ -180,9 +182,9 @@ main(int argc, char** argv)
 	BScreen screen;
 	BRect frame = screen.Frame();
 	float scale = screen.DeviceScale();
-	if (display) {
-		if (!sPi.Open()) {
-			fprintf(stderr, "Cannot sample the Pi display buffer\n");
+	if (display || piOnly) {
+		if (!sDisplay.Open(piOnly)) {
+			fprintf(stderr, "Cannot sample the display buffer\n");
 			return 77;
 		}
 		sStep = scale >= 1 ? (uint32)roundf(12 * scale) : 12;
@@ -234,7 +236,7 @@ main(int argc, char** argv)
 		blue->Quit();
 	printf("%s transitions including interruption\n", success ? "PASS" : "FAIL");
 	success &= check_show_all(screen, frame, first);
-	if (sPi.Mapped() && !sPi.Unchanged()) {
+	if (sDisplay.Mapped() && !sDisplay.Unchanged()) {
 		fprintf(stderr, "Display changed during test\n");
 		return 1;
 	}

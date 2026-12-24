@@ -13,7 +13,7 @@
 #include <Screen.h>
 #include <View.h>
 
-#include "PiDisplay.h"
+#include "DisplayBuffer.h"
 
 
 // A WebKit-style window can use ordinary damaged view updates without
@@ -112,8 +112,11 @@ public:
 		float scale = info->device_scale / 100.0f;
 		if (scale <= 0)
 			return;
-		fStart = int32(95 * scale);
-		fEnd = int32(125 * scale);
+		// Keep (105, 105) on a uniform background even with backdrop
+		// blur. The five-tap filter and interpolation read adjacent
+		// eight-pixel tiles on both sides of the sample.
+		fStart = int32(75 * scale);
+		fEnd = int32(135 * scale);
 		for (uint32 i = 0; i < info->clip_list_count; i++) {
 			const clipping_rect& r = info->clip_list[i];
 			if (r.left <= fStart && r.top <= fStart && r.right >= fEnd
@@ -218,7 +221,7 @@ check_recovery(ClipWindow* window, bigtime_t moveAfter)
 // Checking through GetBitmap would wake the compositor. Wait for idle
 // polling to discover the writes on its own, including under an overlay.
 static bool
-check_overlay(ClipWindow* window, PiDisplay& display)
+check_overlay(ClipWindow* window, DisplayBuffer& display)
 {
 	BScreen screen;
 	uint32 p = (uint32)(105 * screen.DeviceScale());
@@ -235,8 +238,11 @@ check_overlay(ClipWindow* window, PiDisplay& display)
 			if (blended)
 				expected = (expected + ((0xd42858 >> shift) & 255)) / 2;
 			int channel = (seen >> shift) & 255;
-			if (channel < expected - 1 || channel > expected + 1)
+			if (channel < expected - 1 || channel > expected + 1) {
+				printf("Direct write %06" B_PRIx32 "%s produced %06" B_PRIx32 "\n",
+					color, blended ? " under overlay" : "", seen);
 				return false;
+			}
 		}
 		return true;
 	};
@@ -265,8 +271,9 @@ int
 main(int argc, char** argv)
 {
 	BApplication app("application/x-vnd.airOS-direct-clip-test");
-	PiDisplay display;
-	if (argc == 2 && !strcmp(argv[1], "--rpi-display") && !display.Open())
+	DisplayBuffer display;
+	bool piOnly = argc == 2 && !strcmp(argv[1], "--rpi-display");
+	if ((piOnly || (argc == 2 && !strcmp(argv[1], "--display"))) && !display.Open(piOnly))
 		return 77;
 	if (!check_view_updates(true) || !check_view_updates(false))
 		return 1;

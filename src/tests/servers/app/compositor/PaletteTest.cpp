@@ -11,6 +11,9 @@
 #include <Window.h>
 
 #include <stdio.h>
+#include <string.h>
+
+#include "DisplayBuffer.h"
 
 
 static const color_which kColors[] = {
@@ -44,29 +47,25 @@ public:
 };
 
 
+template<typename ReadPixel>
 static bool
-check(BScreen& screen, BRect frame, bool report)
+check_colors(ReadPixel pixel, bool report)
 {
-	BBitmap bitmap(frame, B_RGB32);
-	if (bitmap.InitCheck() != B_OK || screen.ReadBitmap(&bitmap, false, &frame) != B_OK)
-		return false;
-
 	bool ok = true;
 	for (int row = 0; row < 3; row++) {
 		int y = row * kSize + kSize / 2;
-		const uint8* pixels = (const uint8*)bitmap.Bits() + y * bitmap.BytesPerRow();
 		for (int i = 0; i < (row == 2 ? 1 : kCount); i++) {
-			const uint8* p = pixels + 4 * (i * kSize + kSize / 2);
+			uint32 seen = pixel(i * kSize + kSize / 2, y);
 			rgb_color expected = ui_color(kColors[i]);
 			if (row == 1)
 				expected = tint_color(expected, B_DARKEN_1_TINT);
-			if (p[2] == expected.red && p[1] == expected.green && p[0] == expected.blue)
+			uint32 rgb = (expected.red << 16) | (expected.green << 8) | expected.blue;
+			if (seen == rgb)
 				continue;
 			ok = false;
 			if (report) {
-				printf("FAIL %s row %d: got %02x%02x%02x expected %02x%02x%02x\n",
-					ui_color_name(kColors[i]), row, p[2], p[1], p[0],
-					expected.red, expected.green, expected.blue);
+				printf("FAIL %s row %d: got %06" B_PRIx32 " expected %06" B_PRIx32 "\n",
+					ui_color_name(kColors[i]), row, seen, rgb);
 			}
 		}
 	}
@@ -74,11 +73,41 @@ check(BScreen& screen, BRect frame, bool report)
 }
 
 
+static bool
+check(BScreen& screen, BRect frame, const DisplayBuffer& display, bool report)
+{
+	if (display.Mapped()) {
+		float scale = screen.DeviceScale();
+		if (frame.right * scale >= display.Width() || frame.bottom * scale >= display.Height())
+			return false;
+		return check_colors([&](int x, int y) {
+			return display.Pixel((frame.left + x) * scale, (frame.top + y) * scale);
+		}, report);
+	}
+
+	BBitmap bitmap(frame, B_RGB32);
+	if (bitmap.InitCheck() != B_OK || screen.ReadBitmap(&bitmap, false, &frame) != B_OK)
+		return false;
+	return check_colors([&](int x, int y) {
+		const uint8* p = (const uint8*)bitmap.Bits() + y * bitmap.BytesPerRow() + 4 * x;
+		return uint32((p[2] << 16) | (p[1] << 8) | p[0]);
+	}, report);
+}
+
+
 int
-main()
+main(int argc, char** argv)
 {
 	BApplication app("application/x-vnd.airOS-compositor-palette-test");
 	BScreen screen;
+	DisplayBuffer display;
+	if (argc == 2 && !strcmp(argv[1], "--display")) {
+		if (!display.Open())
+			return 77;
+	} else if (argc != 1) {
+		fprintf(stderr, "Usage: %s [--display]\n", argv[0]);
+		return 1;
+	}
 	BRect frame(80, 120, 80 + kCount * kSize - 1, 120 + 3 * kSize - 1);
 	BWindow* window = new BWindow(frame, "System colors", B_TITLED_WINDOW,
 		B_NOT_RESIZABLE | B_NOT_CLOSABLE);
@@ -88,10 +117,14 @@ main()
 	bool ok;
 	do {
 		snooze(50000);
-		ok = check(screen, frame, false);
+		ok = check(screen, frame, display, false);
 	} while (!ok && system_time() < deadline);
 	if (!ok)
-		ok = check(screen, frame, true);
+		ok = check(screen, frame, display, true);
+	if (display.Mapped() && !display.Unchanged()) {
+		fprintf(stderr, "Display changed during test\n");
+		ok = false;
+	}
 	if (window->Lock())
 		window->Quit();
 	if (ok)

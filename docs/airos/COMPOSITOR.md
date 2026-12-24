@@ -1555,9 +1555,10 @@ The CPU column includes all threads.
 | Pi 4 | 21.51 | 24.17 | 21.51 / 93.89 |
 | Framework Desktop, Radeon 8060S | 1.53 | 0.58 | 1.54 / 1.97 |
 | X399, GTX 1070 | 3.57 | 1.56 | 3.58 / 6.10 |
+| ThinkPad X12, Iris Xe | 2.62 | 1.62 | 2.62 / 5.50 |
 
 The mirror scan stays serial. Vulkan retains its existing device-specific
-worker choices. The three devices each matched 10,087,704 reference pixels,
+worker choices. The four devices each matched 10,087,704 reference pixels,
 including translated strips. The padded mirror and upload comparisons
 agreed on unaligned clips and edits spanning worker boundaries.
 
@@ -1605,8 +1606,67 @@ finish.
 
 Both architectures built. QEMU on arm64 and x86-64 sometimes missed
 intermediate samples while showing the expected final pixels. Reruns
-passed both axes, including 150% scale on x86-64. No Intel hardware
-result was available for this run.
+passed both axes, including 150% scale on x86-64.
+
+### X12 follow-up and display buffer tests, 25 December 2026
+
+The X12 ran build 4860 on its internal 1920×1280 panel at 60 Hz and
+150% scale. The installed server logged direct Vulkan frames on Iris Xe.
+It predates the polling and slide changes above. The standalone Vulkan
+test used the new code. A tracked 1×20 edit uploaded 80 bytes, compared
+with 1,280 bytes for a full comparison. Two shared 1080p runs uploaded
+zero bytes per frame and took 1.62 and 1.77 ms, compared with 2.92 and
+3.62 ms for staged uploads.
+
+Run the following on an unobscured desktop. The display tests read the
+published buffer on i915, amdgpu_kms or rpi_display. They skip with
+status 77 when the mapping is unavailable. A change of buffer generation
+invalidates the result. Reading a pixel from this buffer does not tell
+us when the panel emitted light.
+
+```sh
+compositor_palette_test --display
+compositor_direct_clip_test --display
+compositor_transition_test --display
+compositor_transition_test --display --vertical
+compositor_latency_test
+compositor_latency_test --small-peer 370
+```
+
+The X12, Framework Desktop and Pi 4 matched all 19 UI color samples,
+including the menu background and active and inactive tab colors. Each
+matched 120 direct clip captures and showed new direct writes before,
+under and after a translucent window without a capture forcing a redraw.
+The patch of solid color around the sampled pixel must cover the blur
+filter's neighboring tiles. A smaller patch on the X12 mixed in the
+surrounding color. Both axes of the X12 transition test passed with
+display sampling and with ordinary captures.
+
+With Summit open, the Pi 4 still missed the 750 ms endpoint on the
+return trip along both axes. The sample contained 11,331 red points
+instead of 11,473. The x86-64 QEMU run missed motion during a forward
+slide and passed on a repeat. The arm64 QEMU smoke test passed palette,
+capture and clipping but missed intermediate samples and some endpoint
+counts on both axes.
+
+The smaller peer is an idle 800×600 logical direct window. The usual
+1280×800 peer would overlap the test window on the scaled X12. Each
+cell below gives the median and p95 in ms for 64 events on the installed
+desktop, from posting to the marker in the display buffer.
+
+| X12 workload | Alone, run 1 | With peer, run 1 | With peer, run 2 | Alone, run 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Cell update | 9.82 / 19.93 | 11.15 / 20.80 | 11.88 / 24.99 | 9.56 / 25.26 |
+| Scroll redraw | 10.21 / 17.44 | 11.51 / 26.31 | 12.43 / 22.76 | 10.41 / 22.52 |
+| Small window move | 10.38 / 19.36 | 11.47 / 22.11 | 11.50 / 24.21 | 9.24 / 17.25 |
+
+On the X12, `compositor_tab_shadow_test` found 189 stale pixels in a
+single row of the border after either lengthening or shortening a title.
+x86-64 QEMU reproduced the same counts at 150% and 175%. The scaled
+frame rings extended below the row invalidated by the title change.
+Repainting through the inner edge of the adjacent border left zero
+differences in QEMU at 100%, 125%, 150%, 175% and 200%. The X12 kept
+its installed server throughout.
 
 ## Verification and next steps
 

@@ -10,7 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <fcntl.h>
 #include <vector>
 
 #include <Application.h>
@@ -20,9 +19,7 @@
 #include <View.h>
 #include <Window.h>
 
-#include "I915Blitter.h"
-#include "PiDisplay.h"
-#include "amdgpu_drm.h"
+#include "DisplayBuffer.h"
 
 
 static BPoint sOrigin(48, 64);
@@ -39,58 +36,15 @@ marker(int sequence)
 
 class Scanout {
 public:
-	~Scanout()
-	{
-		if (fMap.address) {
-			drm_haiku_unmap unmap = {};
-			unmap.address = fMap.address;
-			I915::Ioctl(fFD, DRM_HAIKU_IOCTL_UNMAP, &unmap);
-		}
-		if (fFD >= 0)
-			close(fFD);
-	}
-
 	bool Open(BScreen& screen)
 	{
 		fScale = screen.DeviceScale();
-		fFD = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
-		if (fFD < 0)
-			return fPi.Open();
-		drm_haiku_device_info info = {};
-		fTarget.op = DRM_HAIKU_SCANOUT_GET;
-		if (I915::Ioctl(fFD, DRM_HAIKU_IOCTL_DEVICE_INFO, &info) != B_OK
-			|| I915::Ioctl(fFD, DRM_HAIKU_IOCTL_SCANOUT, &fTarget) != B_OK
-			|| fTarget.pitch % 4 || fTarget.width > fTarget.pitch / 4
-			|| (uint64)fTarget.height * fTarget.pitch > fTarget.size)
-			return false;
-
-		if (info.vendor_id == 0x8086) {
-			drm_i915_gem_mmap_offset offset = {};
-			offset.handle = fTarget.handle;
-			offset.flags = I915_MMAP_OFFSET_WB;
-			if (I915::Ioctl(fFD, DRM_IOCTL_I915_GEM_MMAP_OFFSET, &offset) != B_OK)
-				return false;
-			fMap.offset = offset.offset;
-		} else if (info.vendor_id == 0x1002) {
-			drm_amdgpu_gem_mmap offset = {};
-			offset.in.handle = fTarget.handle;
-			if (I915::Ioctl(fFD, DRM_IOCTL_AMDGPU_GEM_MMAP, &offset) != B_OK)
-				return false;
-			fMap.offset = offset.out.addr_ptr;
-		} else
-			return false;
-		fMap.size = (fTarget.size + B_PAGE_SIZE - 1) & ~(uint64)(B_PAGE_SIZE - 1);
-		return I915::Ioctl(fFD, DRM_HAIKU_IOCTL_MAP, &fMap) == B_OK && fMap.address;
+		return fDisplay.Open();
 	}
 
 	bool Matches(BScreen& screen, BPoint point, uint32 color) const
 	{
-		if (fPi.Mapped()) {
-			uint32 x = (uint32)(point.x * fScale);
-			uint32 y = (uint32)(point.y * fScale);
-			return x < fPi.Width() && y < fPi.Height() && fPi.Pixel(x, y) == color;
-		}
-		if (!fMap.address) {
+		if (!fDisplay.Mapped()) {
 			BRect box(point, point + BPoint(1, 1));
 			BBitmap* bitmap = NULL;
 			bool ok = screen.GetBitmap(&bitmap, false, &box) == B_OK
@@ -101,29 +55,14 @@ public:
 		}
 		uint32 x = (uint32)(point.x * fScale);
 		uint32 y = (uint32)(point.y * fScale);
-		if (x >= fTarget.width || y >= fTarget.height)
-			return false;
-		const volatile uint32* row = (const volatile uint32*)
-			(addr_t)(fMap.address + (uint64)y * fTarget.pitch);
-		return (row[x] & 0xffffff) == color;
+		return x < fDisplay.Width() && y < fDisplay.Height() && fDisplay.Pixel(x, y) == color;
 	}
 
-	bool Unchanged() const
-	{
-		if (fPi.Mapped())
-			return fPi.Unchanged();
-		drm_haiku_scanout current = {};
-		current.op = DRM_HAIKU_SCANOUT_GET;
-		return I915::Ioctl(fFD, DRM_HAIKU_IOCTL_SCANOUT, &current) == B_OK
-			&& current.generation == fTarget.generation;
-	}
+	bool Unchanged() const { return fDisplay.Unchanged(); }
 
 private:
-	PiDisplay fPi;
-	int fFD = -1;
+	DisplayBuffer fDisplay;
 	float fScale = 1;
-	drm_haiku_map fMap = {};
-	drm_haiku_scanout fTarget = {};
 };
 
 
@@ -287,16 +226,20 @@ main(int argc, char** argv)
 			capture = true;
 			continue;
 		}
-		bool peer = strcmp(argv[i], "--peer") == 0;
+		bool small = strcmp(argv[i], "--small-peer") == 0;
+		bool peer = small || strcmp(argv[i], "--peer") == 0;
 		if ((!peer && strcmp(argv[i], "--x") != 0) || i + 1 == argc) {
-			fprintf(stderr, "Usage: %s [--capture] [--x left] [--peer left]\n", argv[0]);
+			fprintf(stderr, "Usage: %s [--capture] [--x left] "
+				"[--peer left | --small-peer left]\n", argv[0]);
 			return 1;
 		}
 		char* end;
 		long left = strtol(argv[++i], &end, 10);
 		if (end == argv[i] || *end || left < 0 || left > screen.Frame().right)
 			return 1;
-		if (peer)
+		if (small)
+			peerFrame.Set(left, 64, left + 799, 663);
+		else if (peer)
 			peerFrame.Set(left, 64, left + 1279, 863);
 		else
 			sOrigin.x = left;
