@@ -561,13 +561,13 @@ is_page_in_area(VMArea* area, vm_page* page)
 static VMArea*
 lookup_area(VMAddressSpace* addressSpace, area_id id)
 {
-	VMAreas::ReadLock();
+	VMAreas::ReadLock(id);
 
 	VMArea* area = VMAreas::LookupLocked(id);
 	if (area != NULL && area->address_space != addressSpace)
 		area = NULL;
 
-	VMAreas::ReadUnlock();
+	VMAreas::ReadUnlock(id);
 
 	return area;
 }
@@ -3872,14 +3872,13 @@ vm_delete_areas(struct VMAddressSpace* addressSpace, bool deletingAddressSpace)
 	// remove all reserved areas in this address space
 	addressSpace->UnreserveAllAddressRanges(0);
 
-	// remove all areas from the areas map at once (to avoid lock contention)
-	VMAreas::WriteLock();
+	// remove all areas from the areas map first, so that nobody finds them
+	// any more
 	{
 		VMAddressSpace::AreaIterator it = addressSpace->GetAreaIterator();
 		while (VMArea* area = it.Next())
 			VMAreas::Remove(area);
 	}
-	VMAreas::WriteUnlock();
 
 	// delete all the areas in this address space
 	while (VMArea* area = addressSpace->FirstArea()) {
