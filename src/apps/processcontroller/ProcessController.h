@@ -29,12 +29,13 @@ class ProcessController : public BView {
 		virtual	void	AttachedToWindow();
 		virtual	void	MouseDown(BPoint where);
 		virtual	void	Draw(BRect updateRect);
-				void	DoDraw (bool force);
+				int32	DoDraw (bool force);
 		static	ProcessController* Instantiate(BMessage* data);
 		virtual	status_t Archive(BMessage *data, bool deep = true) const;
 
 		void			AboutRequested();
 		void			Update();
+		void			_AdaptUpdateInterval(bool moving);
 		void			DefaultColors();
 
 		// TODO: move those into private, and have getter methods
@@ -53,8 +54,9 @@ class ProcessController : public BView {
 		const int32		kCPUCount;
 		bool			fTemp;
 		float			fMemoryUsage;
-		float*			fLastBarHeight;
-		float			fLastMemoryHeight;
+		int32*			fLastBarLevel;
+		int32			fLastMemoryLevel;
+		int32			fQuietUpdates;
 		double*			fCPUTimes;
 		bigtime_t*		fPrevActive;
 		bigtime_t		fPrevTime;
