@@ -383,22 +383,26 @@ DesktopSettingsPrivate::_Load()
 				fControlLook = controlLook;
 			}
 
-			// colors
+			// A settings file can contain just the compositor switches.
+			// Older servers also saved B_TRANSPARENT_COLOR for missing
+			// entries. Resolve both as ui_color() does, before views and
+			// decorators start drawing or a mode switch saves this palette.
+			settings.FindBool("dark mode", &fShared.dark_mode);
 			for (int32 i = 0; i < kColorWhichCount; i++) {
+				color_which which = index_to_color_which(i);
+				if (color_which_to_index(which) != i)
+					continue;
+
 				char colorName[12];
 				snprintf(colorName, sizeof(colorName), "color%" B_PRId32,
-					(int32)index_to_color_which(i));
-
-				if (settings.FindInt32(colorName, (int32*)&fShared.colors[i]) != B_OK) {
-					// Set obviously bad value so the Appearance app can detect it
-					fShared.colors[i] = B_TRANSPARENT_COLOR;
+					(int32)which);
+				if (settings.FindInt32(colorName, (int32*)&fShared.colors[i]) != B_OK
+					|| fShared.colors[i] == B_TRANSPARENT_COLOR) {
+					fShared.colors[i] = BPrivate::GetSystemColor(which, fShared.dark_mode);
 				}
 			}
 
-			// light or dark appearance, and the other one's palette
-			bool darkMode;
-			if (settings.FindBool("dark mode", &darkMode) == B_OK)
-				fShared.dark_mode = darkMode;
+			// The other appearance's palette
 			for (int32 i = 0; i < kColorWhichCount; i++) {
 				char colorName[24];
 				snprintf(colorName, sizeof(colorName), "inactive color%" B_PRId32,

@@ -16,6 +16,7 @@ SimpleTest vulkan_scanout_test :
 ;
 
 SimpleTest compositor_bitmap_copy_test : BitmapCopyTest.cpp : be ;
+SimpleTest compositor_palette_test : PaletteTest.cpp : be ;
 SimpleTest compositor_direct_clip_test : DirectClipTest.cpp : be game ;
 SimpleTest compositor_display_change_test : DisplayChangeTest.cpp : be game ;
 SimpleTest compositor_transition_test : TransitionTest.cpp : be ;

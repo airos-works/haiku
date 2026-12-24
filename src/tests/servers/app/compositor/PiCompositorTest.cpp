@@ -6,6 +6,7 @@
 // on an unobscured desktop, including the capture mirror after direct writes.
 #include <stdio.h>
 #include <string.h>
+#include <vector>
 
 #include <Application.h>
 #include <Bitmap.h>
@@ -106,6 +107,45 @@ check(PiCompositor& gpu, uint32* output, int pitch)
 	gpu.Trim();
 	printf("PASS pitch %d, layers, cached edits, masks, shadows, clipping and guards\n",
 		pitch * 4);
+	return 0;
+}
+
+
+// Sweep every input byte and pixel alpha over the light and dark panel
+// colors. Rounding a normalized mix on V3D can miss by one channel level.
+static int
+check_ramp(PiCompositor& gpu, uint32* output)
+{
+	const int size = 256;
+	BRect frame(0, 0, size - 1, size - 1);
+	BRegion all(frame);
+	std::vector<uint32> pixels(size * size);
+	for (uint32 a = 0; a < size; a++) {
+		for (uint32 x = 0; x < size; x++)
+			pixels[a * size + x] = (a << 24) | (x << 16) | ((255 - x) << 8) | (x ^ a);
+	}
+
+	for (uint8 gray : {216, 53}) {
+		for (uint8 opacity : {255, 193}) {
+			CHECK(gpu.Begin(size, size, 1));
+			CHECK(gpu.Fill(all, {gray, gray, gray, 255}));
+			CHECK(gpu.Surface(2, frame, pixels.data(), size * 4, 1, 0, BRect()));
+			CHECK(gpu.Window(all, opacity, true));
+			CHECK(gpu.Finish());
+			CHECK(gpu.Present(all, 1, size * 4, output));
+			for (int i = 0; i < size * size; i++) {
+				uint32 alpha = (pixels[i] >> 24) * opacity / 255;
+				uint32 expected = blend(pixels[i], gray * 0x010101, alpha);
+				if (output[i] != expected) {
+					fprintf(stderr, "Panel %u opacity %u pixel %08x: expected %08x, saw %08x\n",
+						gray, opacity, pixels[i], expected, output[i]);
+					return 1;
+				}
+			}
+		}
+	}
+	gpu.Trim();
+	puts("PASS light and dark panel ramps, 262144 pixels");
 	return 0;
 }
 
@@ -229,6 +269,7 @@ main(int argc, char** argv)
 		}
 		CHECK(check(gpu, (uint32*)bits, 333) == 0);
 		CHECK(check(gpu, (uint32*)bits, 512) == 0);
+		CHECK(check_ramp(gpu, (uint32*)bits) == 0);
 	}
 	delete_area(area);
 	return 0;
