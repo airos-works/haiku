@@ -11,12 +11,12 @@
 	1448 bytes (airos-works/haiku#124).
 
 	The rules follow Linux's tcp_gro_receive(): only IPv4 without options or
-	fragmentation, only segments with ACK (and PSH) set and data in them, the
-	same addresses, ports, TOS, TTL, acknowledgement, window and TCP options
-	(timestamps included), sequence numbers that continue each other, and at
-	most 64 KB. The checksums of every segment are verified before it is
-	merged; the merged buffer is marked as verified, since its headers no
-	longer match the checksums.
+	fragmentation and IPv6 without extension headers, only segments with ACK
+	(and PSH) set and data in them, the same addresses, ports, TOS, TTL, flow
+	label, acknowledgement, window and TCP options (timestamps included),
+	sequence numbers that continue each other, and at most 64 KB. The checksums
+	of every segment are verified before it is merged; the merged buffer is
+	marked as verified, since its headers no longer match the checksums.
 */
 
 
@@ -39,6 +39,8 @@
 
 
 static const uint32 kMaxCoalescedSize = 65535;
+static const uint32 kIPv4HeaderSize = 20;
+static const uint32 kIPv6HeaderSize = 40;
 
 enum {
 	kTCPFlagFinish		= 0x01,
@@ -51,8 +53,10 @@ enum {
 
 
 struct segment_info {
-	uint8	headers[20 + 60];
-		// the IPv4 header (20 bytes) and the TCP header with its options
+	uint8	headers[kIPv6HeaderSize + 60];
+		// the IP header and the TCP header with its options
+	uint32	ipHeaderLength;
+		// tells IPv4 from IPv6, too
 	uint32	headerLength;
 		// both headers
 	uint32	tcpHeaderLength;
@@ -93,38 +97,55 @@ fold(uint32 sum)
 static bool
 parse_segment(net_buffer* buffer, segment_info& info)
 {
-	if (buffer->type != B_NET_FRAME_TYPE_IPV4
+	const bool isIPv6 = buffer->type == B_NET_FRAME_TYPE_IPV6;
+	if ((buffer->type != B_NET_FRAME_TYPE_IPV4 && !isIPv6)
 		|| buffer->interface_address != NULL
 		|| (buffer->msg_flags & (MSG_BCAST | MSG_MCAST)) != 0
-		|| buffer->size < 40 || buffer->size > kMaxCoalescedSize)
+		|| buffer->size > kMaxCoalescedSize)
+		return false;
+
+	const uint32 ipLength = isIPv6 ? kIPv6HeaderSize : kIPv4HeaderSize;
+	if (buffer->size < ipLength + 20)
 		return false;
 
 	uint8* ip = info.headers;
-	if (gNetBufferModule.read(buffer, 0, ip, 20) != B_OK)
+	if (gNetBufferModule.read(buffer, 0, ip, ipLength) != B_OK)
 		return false;
 
-	// IPv4 without options, not fragmented, carrying TCP
-	if (ip[0] != 0x45 || ip[9] != IPPROTO_TCP
-		|| (read16(ip + 6) & 0x3fff) != 0)
-		return false;
+	if (isIPv6) {
+		// TCP comes next
+		if ((ip[0] >> 4) != 6 || ip[6] != IPPROTO_TCP)
+			return false;
 
-	info.totalLength = read16(ip + 2);
+		info.totalLength = ipLength + read16(ip + 4);
+	} else {
+		// without options, not fragmented, carrying TCP
+		if (ip[0] != 0x45 || ip[9] != IPPROTO_TCP
+			|| (read16(ip + 6) & 0x3fff) != 0)
+			return false;
+
+		info.totalLength = read16(ip + 2);
+	}
+	info.ipHeaderLength = ipLength;
+
 	if (info.totalLength != buffer->size)
 		return false;
 
-	if ((buffer->buffer_flags & NET_BUFFER_L3_CHECKSUM_VALID) == 0
-		&& fold(compute_checksum(ip, 20)) != 0xffff)
+	if (!isIPv6
+		&& (buffer->buffer_flags & NET_BUFFER_L3_CHECKSUM_VALID) == 0
+		&& fold(compute_checksum(ip, ipLength)) != 0xffff)
 		return false;
 
-	uint8* tcp = ip + 20;
-	if (gNetBufferModule.read(buffer, 20, tcp, 20) != B_OK)
+	uint8* tcp = ip + ipLength;
+	if (gNetBufferModule.read(buffer, ipLength, tcp, 20) != B_OK)
 		return false;
 
 	info.tcpHeaderLength = (tcp[12] >> 4) * 4;
-	if (info.tcpHeaderLength < 20 || 20 + info.tcpHeaderLength > buffer->size)
+	if (info.tcpHeaderLength < 20
+		|| ipLength + info.tcpHeaderLength > buffer->size)
 		return false;
 	if (info.tcpHeaderLength > 20
-		&& gNetBufferModule.read(buffer, 40, tcp + 20,
+		&& gNetBufferModule.read(buffer, ipLength + 20, tcp + 20,
 			info.tcpHeaderLength - 20) != B_OK)
 		return false;
 
@@ -134,7 +155,7 @@ parse_segment(net_buffer* buffer, segment_info& info)
 		|| (flags & kTCPFlagAcknowledge) == 0)
 		return false;
 
-	info.headerLength = 20 + info.tcpHeaderLength;
+	info.headerLength = ipLength + info.tcpHeaderLength;
 	info.payload = buffer->size - info.headerLength;
 	if (info.payload == 0)
 		return false;
@@ -143,17 +164,18 @@ parse_segment(net_buffer* buffer, segment_info& info)
 
 	if ((buffer->buffer_flags & NET_BUFFER_L4_CHECKSUM_VALID) == 0) {
 		// pseudo header, then the TCP header and data
-		uint8 pseudo[12];
-		memcpy(pseudo, ip + 12, 8);
-		pseudo[8] = 0;
-		pseudo[9] = IPPROTO_TCP;
+		uint8 pseudo[4];
+		pseudo[0] = 0;
+		pseudo[1] = IPPROTO_TCP;
 		uint16 tcpLength = B_HOST_TO_BENDIAN_INT16(
-			(uint16)(buffer->size - 20));
-		memcpy(pseudo + 10, &tcpLength, 2);
+			(uint16)(buffer->size - ipLength));
+		memcpy(pseudo + 2, &tcpLength, 2);
 
 		uint32 sum = compute_checksum(pseudo, sizeof(pseudo));
-		sum += (uint16)gNetBufferModule.checksum(buffer, 20,
-			buffer->size - 20, false);
+		sum += (uint16)(isIPv6 ? compute_checksum(ip + 8, 32)
+			: compute_checksum(ip + 12, 8));
+		sum += (uint16)gNetBufferModule.checksum(buffer, ipLength,
+			buffer->size - ipLength, false);
 		if (fold(sum) != 0xffff)
 			return false;
 	}
@@ -169,7 +191,8 @@ parse_segment(net_buffer* buffer, segment_info& info)
 static bool
 continues(const segment_info& first, const segment_info& next)
 {
-	if (next.headerLength != first.headerLength
+	if (next.ipHeaderLength != first.ipHeaderLength
+		|| next.headerLength != first.headerLength
 		|| first.totalLength + next.payload > kMaxCoalescedSize
 		|| next.sequence != first.sequence + first.payload)
 		return false;
@@ -177,15 +200,21 @@ continues(const segment_info& first, const segment_info& next)
 	const uint8* a = first.headers;
 	const uint8* b = next.headers;
 
-	// IPv4: TOS, flags (DF), TTL, protocol, addresses
-	if (a[1] != b[1] || (read16(a + 6) != read16(b + 6)) || a[8] != b[8]
-		|| memcmp(a + 12, b + 12, 8) != 0)
-		return false;
+	if (first.ipHeaderLength == kIPv6HeaderSize) {
+		// traffic class and flow label, next header, hop limit, addresses
+		if (memcmp(a, b, 4) != 0 || memcmp(a + 6, b + 6, 34) != 0)
+			return false;
+	} else {
+		// TOS, flags (DF), TTL, protocol, addresses
+		if (a[1] != b[1] || (read16(a + 6) != read16(b + 6)) || a[8] != b[8]
+			|| memcmp(a + 12, b + 12, 8) != 0)
+			return false;
+	}
 
 	// TCP: ports, acknowledgement, header length, window, urgent pointer and
 	// options; the flags may differ in PSH only
-	const uint8* ta = a + 20;
-	const uint8* tb = b + 20;
+	const uint8* ta = a + first.ipHeaderLength;
+	const uint8* tb = b + first.ipHeaderLength;
 	if (memcmp(ta, tb, 4) != 0 || memcmp(ta + 8, tb + 8, 5) != 0
 		|| ((ta[13] ^ tb[13]) & ~kTCPFlagPush) != 0
 		|| memcmp(ta + 14, tb + 14, 2) != 0
@@ -218,16 +247,20 @@ append_segment(net_buffer* first, segment_info& firstInfo, net_buffer* next,
 	firstInfo.totalLength += nextInfo.payload;
 	firstInfo.payload += nextInfo.payload;
 
-	uint16 totalLength = B_HOST_TO_BENDIAN_INT16(
-		(uint16)firstInfo.totalLength);
-	memcpy(firstInfo.headers + 2, &totalLength, 2);
-	gNetBufferModule.write(first, 2, &totalLength, 2);
+	// (IPv6 doesn't count the IP header)
+	const bool isIPv6 = firstInfo.ipHeaderLength == kIPv6HeaderSize;
+	const uint32 lengthOffset = isIPv6 ? 4 : 2;
+	uint16 length = B_HOST_TO_BENDIAN_INT16((uint16)(firstInfo.totalLength
+		- (isIPv6 ? kIPv6HeaderSize : 0)));
+	memcpy(firstInfo.headers + lengthOffset, &length, 2);
+	gNetBufferModule.write(first, lengthOffset, &length, 2);
 
-	uint8 flags = firstInfo.headers[20 + 13] | (nextInfo.headers[20 + 13]
-		& kTCPFlagPush);
-	if (flags != firstInfo.headers[20 + 13]) {
-		firstInfo.headers[20 + 13] = flags;
-		gNetBufferModule.write(first, 20 + 13, &flags, 1);
+	const uint32 flagsOffset = firstInfo.ipHeaderLength + 13;
+	uint8 flags = firstInfo.headers[flagsOffset]
+		| (nextInfo.headers[flagsOffset] & kTCPFlagPush);
+	if (flags != firstInfo.headers[flagsOffset]) {
+		firstInfo.headers[flagsOffset] = flags;
+		gNetBufferModule.write(first, flagsOffset, &flags, 1);
 	}
 
 	// the checksums in the headers no longer match, but we checked them all
