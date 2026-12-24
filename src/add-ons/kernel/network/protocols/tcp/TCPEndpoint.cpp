@@ -3596,8 +3596,11 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 
 	PROBE(buffer, sendWindow);
 
-	// leave the checksum to a device that can compute it
-	if (fRoute != NULL && fRoute->interface_address != NULL
+	// Leave the checksum to a device that can compute it. A segment to this
+	// machine does not leave its memory, and nobody looks at the checksum.
+	if (fRoute != NULL && (fRoute->flags & RTF_LOCAL) != 0) {
+		buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_OFFLOAD;
+	} else if (fRoute != NULL && fRoute->interface_address != NULL
 		&& fRoute->interface_address->interface != NULL
 		&& fRoute->interface_address->interface->device != NULL
 		&& (fRoute->interface_address->interface->device->offload
@@ -4080,6 +4083,8 @@ TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 
 		if ((fRoute->flags & RTF_LOCAL) != 0)
 			fFlags |= FLAG_LOCAL;
+		else
+			fFlags &= ~FLAG_LOCAL;
 	}
 
 	// make sure connection does not already exist
@@ -4118,8 +4123,10 @@ TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 	}
 
 	// Increase to a default of 8 (window minimum 256 bytes, maximum 15 MB.)
-	if (fReceiveWindowShift < 8 && !IsLocal())
-		fReceiveWindowShift = 8;
+	// On a local connection, more than what fits into the CPU caches doesn't
+	// gain anything (maximum 512 KB), but without a shift the window cannot
+	// grow at all, and sender and receiver took turns with each 64 KB.
+	fReceiveWindowShift = max_c(fReceiveWindowShift, IsLocal() ? 3 : 8);
 
 	return B_OK;
 }
