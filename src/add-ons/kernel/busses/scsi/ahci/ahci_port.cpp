@@ -1512,13 +1512,17 @@ AHCIPort::ExecuteSataRequest(sata_request* request, bool isWrite)
 	FinishTransfer();
 
 	if (status != B_OK) {
-		ERROR("ExecuteAtaRequest port %d: transfer failed (%" B_PRId32 ")\n",
-			fIndex, status);
 		if (status == B_ERROR
 			&& (tfd & (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) != 0) {
+			// The device refused the command. Finish() logs that, unless it is
+			// the answer of a drive without medium, which is asked every
+			// second.
 			request->Finish(tfd, 0);
-		} else
+		} else {
+			ERROR("ExecuteAtaRequest port %d: transfer failed (%" B_PRId32
+				")\n", fIndex, status);
 			request->Abort();
+		}
 		return;
 	}
 
