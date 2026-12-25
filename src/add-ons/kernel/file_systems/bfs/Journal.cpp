@@ -352,6 +352,7 @@ Journal::Journal(Volume* volume)
 	fFirstEntrySequence(1),
 	fTransactionID(0),
 	fHasSubtransaction(false),
+	fEndPending(false),
 	fSeparateSubTransactions(false)
 {
 	recursive_lock_init(&fLock, "bfs journal");
@@ -931,6 +932,12 @@ Journal::_CommitTransaction()
 {
 	bool detached = false;
 
+	if (fEndPending) {
+		// Nothing was changed since the last entry was written: the log must
+		// not fill with copies of it.
+		return _EndTransaction(false, NULL);
+	}
+
 	if (_TransactionSize() >= fLogSize) {
 		// The current transaction won't fit into the log anymore (an entry
 		// must leave at least one block free, see below), try to
@@ -989,17 +996,10 @@ Journal::_CommitTransaction()
 
 	if (blockCount == 0) {
 		// nothing has changed during this transaction
-		fHasSubtransaction = false;
-		if (detached) {
-			fTransactionID = cache_detach_sub_transaction(fVolume->BlockCache(),
-				fTransactionID, NULL, NULL);
-			_SetUnwrittenTransactions(0);
-			_SetUnwrittenTransactions(1);
-		} else {
-			cache_end_transaction(fVolume->BlockCache(), fTransactionID, NULL,
-				NULL);
-			_SetUnwrittenTransactions(0);
-		}
+		status_t status = _EndTransaction(detached, NULL);
+		if (status != B_OK)
+			return status;
+
 		fVolume->Allocator().TransactionWritten(fNextEntrySequence, detached,
 			false);
 		return B_OK;
@@ -1042,6 +1042,26 @@ Journal::_CommitTransaction()
 			return status;
 	}
 
+	// Get the memory to end the transaction before its entry is in the log:
+	// after that, it has to end.
+
+	// (only changed with the journal locked)
+	const int64 sequence = fNextEntrySequence;
+
+	LogEntry* logEntry = new(std::nothrow) LogEntry(this, fVolume->LogEnd(),
+		entryLength, sequence);
+	if (logEntry == NULL
+		|| cache_add_transaction_listener(fVolume->BlockCache(), fTransactionID,
+			TRANSACTION_WRITTEN, _TransactionWritten, logEntry) != B_OK) {
+		FATAL(("no memory to allocate log entries!"));
+		delete logEntry;
+		return B_NO_MEMORY;
+	}
+
+#ifdef BFS_DEBUGGER_COMMANDS
+	logEntry->SetTransactionID(fTransactionID);
+#endif
+
 	// Write log entries to disk
 
 	const uint32 blockSize = fVolume->BlockSize();
@@ -1074,31 +1094,15 @@ Journal::_CommitTransaction()
 	}
 
 	status_t status = writer.Flush();
-	if (status != B_OK)
-		return status;
-
 	const int32 logPosition = writer.Position();
-
-	// (only changed with the journal locked)
-	const int64 sequence = fNextEntrySequence;
-
-	LogEntry* logEntry = new(std::nothrow) LogEntry(this, fVolume->LogEnd(),
-		entryLength, sequence);
-	if (logEntry == NULL) {
-		FATAL(("no memory to allocate log entries!"));
-		return B_NO_MEMORY;
-	}
-
-#ifdef BFS_DEBUGGER_COMMANDS
-	logEntry->SetTransactionID(fTransactionID);
-#endif
 
 	// The entry must be on the medium before the superblock refers to it. The
 	// drive can write its cache in any order: with only the superblock written,
 	// a crash would replay the old contents of this part of the log.
-	status = _FlushDriveCache();
+	if (status == B_OK)
+		status = _FlushDriveCache();
 	if (status != B_OK) {
-		delete logEntry;
+		_DeleteUnusedEntry(logEntry);
 		return status;
 	}
 
@@ -1122,7 +1126,7 @@ Journal::_CommitTransaction()
 		fVolume->SuperBlock().log_end = oldLogEnd;
 		fSuperBlockUncertain = true;
 		mutex_unlock(&fEntriesLock);
-		delete logEntry;
+		_DeleteUnusedEntry(logEntry);
 		return status;
 	}
 
@@ -1146,14 +1150,31 @@ Journal::_CommitTransaction()
 	// at this point, we can finally end the transaction - we're in
 	// a guaranteed valid state
 
-	fHasSubtransaction = false;
-	if (detached) {
-		fTransactionID = cache_detach_sub_transaction(fVolume->BlockCache(),
-			fTransactionID, _TransactionWritten, logEntry);
-		// the detached sub transaction is all that is left unwritten
-		_SetUnwrittenTransactions(0);
-		_SetUnwrittenTransactions(1);
+	status = _EndTransaction(detached, logEntry);
+	if (status != B_OK) {
+		// The blocks of an earlier transaction that are in this one as well
+		// could not be written to their places (or there was no memory left).
+		// The transaction stays open. That does no harm: its blocks go into the
+		// log again with what follows, and this entry stays there until they
+		// are written, as the listener does with the transaction.
+		FATAL(("could not end transaction %d: %s!\n", (int)fTransactionID,
+			strerror(status)));
+		if (detached) {
+			// Only what was done before the sub transaction is in the log
+			return status;
+		}
 
+		// All of it is in the log, and must not be aborted anymore: the next
+		// one becomes a sub transaction of it. If there is none, the log
+		// flusher tries it again after a pause.
+		fHasSubtransaction = false;
+		fEndPending = true;
+		_SetUnwrittenTransactions(fUnwrittenTransactions + 1);
+		atomic_set64(&fUnwrittenSince, system_time());
+		return B_OK;
+	}
+
+	if (detached) {
 		if (_TransactionSize() >= fLogSize) {
 			// If the transaction is too large after writing, there is no way to
 			// recover, so let this transaction fail.
@@ -1161,13 +1182,55 @@ Journal::_CommitTransaction()
 				(int)_TransactionSize(), (int)fLogSize);
 			return B_BUFFER_OVERFLOW;
 		}
-	} else {
-		cache_end_transaction(fVolume->BlockCache(), fTransactionID,
-			_TransactionWritten, logEntry);
-		_SetUnwrittenTransactions(0);
 	}
 
 	return B_OK;
+}
+
+
+/*!	Ends the current transaction in the block cache, or, with \a detach, the
+	part of it before its sub transaction, which becomes a new one. If this
+	fails, nothing has changed. When all blocks are written, \a logEntry (if any)
+	is finished.
+*/
+status_t
+Journal::_EndTransaction(bool detach, LogEntry* logEntry)
+{
+	transaction_notification_hook hook
+		= logEntry != NULL ? _TransactionWritten : NULL;
+
+	if (detach) {
+		const int32 id = cache_detach_sub_transaction(fVolume->BlockCache(),
+			fTransactionID, hook, logEntry);
+		if (id < 0)
+			return id;
+
+		fTransactionID = id;
+	} else {
+		status_t status = cache_end_transaction(fVolume->BlockCache(),
+			fTransactionID, hook, logEntry);
+		if (status != B_OK)
+			return status;
+	}
+
+	fHasSubtransaction = false;
+	fEndPending = false;
+	_SetUnwrittenTransactions(0);
+	if (detach) {
+		// the detached sub transaction is all that is left unwritten
+		_SetUnwrittenTransactions(1);
+	}
+	return B_OK;
+}
+
+
+/*!	Deletes an entry that could not be written to the log. */
+void
+Journal::_DeleteUnusedEntry(LogEntry* logEntry)
+{
+	cache_remove_transaction_listener(fVolume->BlockCache(), fTransactionID,
+		_TransactionWritten, logEntry);
+	delete logEntry;
 }
 
 
@@ -1208,6 +1271,12 @@ Journal::_FlushLog(bool canWait, bool flushBlocks, bool alreadyLocked)
 		// The log is empty now, and the superblock has to say so. If this
 		// fails, nothing is lost: the entries are replayed.
 		_RemoveWrittenEntries();
+
+		if (status == B_OK && fEndPending) {
+			// The blocks of the transaction that could not be ended are not in
+			// their places. Nobody must take the log for empty (and move it).
+			status = B_IO_ERROR;
+		}
 	}
 
 	recursive_lock_unlock(&fLock);
@@ -1356,6 +1425,7 @@ Journal::Lock(Transaction* owner, bool separateSubTransactions, bool canWait)
 			// start a sub transaction
 			cache_start_sub_transaction(fVolume->BlockCache(), fTransactionID);
 			fHasSubtransaction = true;
+			fEndPending = false;
 		} else
 			fTransactionID = cache_start_transaction(fVolume->BlockCache());
 

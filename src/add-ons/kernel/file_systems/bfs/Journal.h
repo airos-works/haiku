@@ -63,6 +63,8 @@ private:
 			uint32			_LogEntryLength(uint32 blockCount) const;
 			status_t		_WriteTransactionToLog();
 			status_t		_CommitTransaction();
+			status_t		_EndTransaction(bool detach, LogEntry* logEntry);
+			void			_DeleteUnusedEntry(LogEntry* logEntry);
 			status_t		_CheckRunArray(const run_array* array);
 			status_t		_ReplayRunArray(int32* start);
 			status_t		_TransactionDone(bool success);
@@ -113,6 +115,9 @@ private:
 			bigtime_t		fTimestamp;
 			int32			fTransactionID;
 			bool			fHasSubtransaction;
+			bool			fEndPending;
+				// the current transaction is in the log already, but could not
+				// be ended
 			bool			fSeparateSubTransactions;
 
 			thread_id		fLogFlusher;
