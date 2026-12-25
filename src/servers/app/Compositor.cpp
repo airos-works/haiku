@@ -357,6 +357,7 @@ Compositor::_Run()
 		debug_printf("app_server: CPU compositor\n");
 
 	bigtime_t pollInterval = B_INFINITE_TIMEOUT;
+	int retries = 0;
 	while (!fQuit) {
 		// Reuse the damage semaphore for one idle wake. A visible direct
 		// client already wakes us more frequently and keeps its own cadence.
@@ -430,10 +431,20 @@ Compositor::_Run()
 		sem_id retrace = -1;
 		bool pending = false;
 		bool pace = false;
+		bool retry = false;
 		if (fDesktop->LockSingleWindow()) {
-			pending = _CompositeDamage(&pollInterval, &pace, &retrace);
+			pending = _CompositeDamage(&pollInterval, &pace, &retrace,
+				retries < 4 ? &retry : NULL);
 			fDesktop->UnlockSingleWindow();
 		}
+		if (retry) {
+			// Give the painter a chance to finish outside all desktop
+			// locks. Bound the total requested delay to 3.75 ms.
+			snooze(250 << retries);
+			retries++;
+			continue;
+		}
+		retries = 0;
 		// Wait for the next poll on the wake semaphore so ordinary
 		// damage can interrupt the wait. A pending direct frame always
 		// needs its own retrace.
@@ -696,7 +707,8 @@ Compositor::_TrimDirectDamage(Window* window, int32 workspace, BRegion& pixels)
 
 
 bool
-Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrace)
+Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrace,
+	bool* retry)
 {
 	// A synchronous capture must also wait for damage already being drawn.
 	BAutolock locker(fLock);
@@ -901,7 +913,9 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 		bool previousSmall = fSmallUpdate;
 		fSmallUpdate = false;
 		fCheckDirect = false;
-		_Composite(damage);
+		bool ordinaryGLES = fGLES && simple && !pollOnly && !changed
+			&& !fDesktopShown && !fOverview.Active();
+		_Composite(damage, true, ordinaryGLES ? retry : NULL);
 		if (pace) {
 			// A buffered desktop already coalesces view updates in
 			// the display flush at retrace. Direct presentation can
@@ -949,7 +963,7 @@ Compositor::_RecordFrame(bigtime_t start, bool gpu)
 
 /*!	The window lock must be held at least for reading. */
 void
-Compositor::_Composite(const BRegion& damage, bool useGPU)
+Compositor::_Composite(const BRegion& damage, bool useGPU, bool* retry)
 {
 	if (damage.CountRects() == 0)
 		return;
@@ -1134,6 +1148,16 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		if (fGPU && fGPU->Failed()) {
 			interface->UnlockParallelAccess();
 			_FallbackToCPU();
+			return;
+		}
+		// Taking the CPU path mid-paint can expose an erased background
+		// until the painter invalidates the finished content. Retry only
+		// before uploading any window, never for a synchronous capture.
+		if (retry && fGLES && fReason == CompositorStats::kBusy && !fBandHasBlur
+			&& fGLES->Uploaded() == 0) {
+			interface->UnlockParallelAccess();
+			Composite(screenDamage);
+			*retry = true;
 			return;
 		}
 		// The CPU path draws into the live mirror. Never leave temporary

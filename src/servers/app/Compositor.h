@@ -143,10 +143,12 @@ private:
 			void				_RecoverGPU();
 			void				_WaitForFrame(sem_id retrace);
 			bool				_CompositeDamage(bigtime_t* pollInterval = NULL,
-									bool* pace = NULL, sem_id* retrace = NULL);
+									bool* pace = NULL, sem_id* retrace = NULL,
+									bool* retry = NULL);
 			void				_PresentPending();
 			void				_DiscardPending();
-			void				_Composite(const BRegion& damage, bool useGPU = true);
+			void				_Composite(const BRegion& damage, bool useGPU = true,
+									bool* retry = NULL);
 
 
 			bool				_TrimDirectDamage(Window* window, int32 workspace,
