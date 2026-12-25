@@ -1749,14 +1749,25 @@ cache_prefetch_vnode(struct vnode* vnode, off_t offset, size_t size)
 	VMCache* cache;
 	if (vfs_get_vnode_cache(vnode, &cache, false) != B_OK)
 		return;
-	if (cache->type != CACHE_TYPE_VNODE) {
+
+	// A file system layer may have its own on top of the file's, and not show
+	// all of the file any more.
+	VMCache* fileCache = cache;
+	off_t end = INT64_MAX;
+	while (fileCache != NULL && fileCache->type != CACHE_TYPE_VNODE) {
+		end = min_c(end, fileCache->source_end);
+		fileCache = fileCache->source;
+	}
+	if (fileCache == NULL || offset >= end) {
 		cache->ReleaseRef();
 		return;
 	}
 
-	file_cache_ref* ref = ((VMVnodeCache*)cache)->FileCacheRef();
-	if (ref != NULL)
-		prefetch_range(ref, offset, size, false);
+	file_cache_ref* ref = ((VMVnodeCache*)fileCache)->FileCacheRef();
+	if (ref != NULL) {
+		prefetch_range(ref, offset, (size_t)min_c((off_t)size, end - offset),
+			false);
+	}
 
 	cache->ReleaseRef();
 }

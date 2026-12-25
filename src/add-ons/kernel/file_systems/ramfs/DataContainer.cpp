@@ -304,7 +304,7 @@ DataContainer::_SwitchToCacheMode()
 
 	fCache = cache;
 	fCache->temporary = 1;
-	fCache->type = 0;
+	fCache->type = CACHE_TYPE_OTHER;
 	fCache->virtual_end = fSize;
 
 	error = fCache->Commit(fSize, VM_PRIORITY_USER);

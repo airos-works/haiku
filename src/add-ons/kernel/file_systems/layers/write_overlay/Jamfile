@@ -1,7 +1,9 @@
 SubDir HAIKU_TOP src add-ons kernel file_systems layers write_overlay ;
 
 UsePrivateKernelHeaders ;
+SubDirHdrs $(HAIKU_TOP) src system kernel cache ;
 SubDirHdrs $(HAIKU_TOP) src system kernel device_manager ;
+SubDirHdrs $(HAIKU_TOP) src system kernel vm ;
 
 KernelAddon write_overlay :
 	write_overlay.cpp

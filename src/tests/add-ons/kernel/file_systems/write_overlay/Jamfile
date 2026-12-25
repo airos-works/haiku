@@ -7,3 +7,11 @@ SimpleTest write_overlay_semantics_test :
 SimpleTest write_overlay_permissions_test :
 	write_overlay_permissions_test.cpp
 	: [ TargetLibstdc++ ] ;
+
+SimpleTest write_overlay_content_test :
+	write_overlay_content_test.cpp
+	: be [ TargetLibstdc++ ] ;
+
+SimpleTest file_truncate_race_test :
+	file_truncate_race_test.cpp
+	: be [ TargetLibstdc++ ] ;

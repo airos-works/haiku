@@ -645,6 +645,7 @@ VMCache::Init(const char* name, uint32 cacheType, uint32 allocationFlags)
 	fFaultCount = 0;
 	read_around_pages = 0;
 	read_around_failed = 0;
+	takes_source_pages = 0;
 	read_around_next = -1;
 	fCopiedPagesCount = 0;
 	fModifiedRanges = NULL;

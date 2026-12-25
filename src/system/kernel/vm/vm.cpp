@@ -4653,7 +4653,8 @@ fault_around(PageFaultContext& context, VMArea* area, addr_t faultAddress)
 {
 	VMCache* pageCache = context.page->Cache();
 	const bool isAnonymous = pageCache->type == CACHE_TYPE_RAM;
-	if ((pageCache->type != CACHE_TYPE_VNODE && !isAnonymous)
+	if ((pageCache->type != CACHE_TYPE_VNODE
+			&& pageCache->type != CACHE_TYPE_OTHER && !isAnonymous)
 		|| area->wiring != B_NO_LOCK
 		|| area->address_space == VMAddressSpace::Kernel()
 		|| !fault_around_allowed()) {
@@ -4957,6 +4958,16 @@ fault_get_page(PageFaultContext& context)
 		context.pageAllocated = true;
 
 		fault_allocate_anonymous_pages(context);
+	} else if (page->Cache() != context.topCache && context.isWrite
+		&& context.topCache->takes_source_pages) {
+		// Whoever has the page mapped (read-only, since it is not one of the
+		// top cache) keeps it, and sees what is going to be written.
+		ASSERT(page->Cache() == context.topCache->source);
+		DEBUG_PAGE_ACCESS_START(page);
+		vm_page_set_state(page, PAGE_STATE_ACTIVE);
+		context.topCache->MovePage(page);
+		page->modified = true;
+			// it cannot be read again from now on
 	} else if (page->Cache() != context.topCache && context.isWrite) {
 		// We have a page that has the data we want, but in the wrong cache
 		// object so we need to copy it and stick it into the top cache.

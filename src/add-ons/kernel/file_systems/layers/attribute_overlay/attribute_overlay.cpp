@@ -975,6 +975,7 @@ AttributeEntry::SetSize(size_t size)
 			return fStatus;
 		}
 
+		memset(newData + fEntry->size, 0, size - fEntry->size);
 		fData = newData;
 		fEntry->size = size;
 		return B_OK;
@@ -986,7 +987,8 @@ AttributeEntry::SetSize(size_t size)
 		return fStatus;
 	}
 
-	memcpy(newData, fData, min_c(fEntry->size, size));
+	memcpy(newData, fData, fEntry->size);
+	memset(newData + fEntry->size, 0, size - fEntry->size);
 	fEntry->size = size;
 	fAllocatedData = true;
 	fData = newData;
@@ -1049,7 +1051,12 @@ AttributeEntry::FillDirent(struct dirent *dirent, size_t bufferSize,
 status_t
 AttributeEntry::Read(off_t position, void *buffer, size_t *length)
 {
-	*length = (size_t)min_c((off_t)*length, fEntry->size - position);
+	if (position >= (off_t)fEntry->size) {
+		*length = 0;
+		return B_OK;
+	}
+
+	*length = min_c(*length, (size_t)(fEntry->size - position));
 	if (user_memcpy(buffer, fData + position, *length) != B_OK)
 		return B_BAD_ADDRESS;
 	return B_OK;
