@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <Application.h>
+#include <AppServerLink.h>
 #include <Bitmap.h>
 #include <DirectWindow.h>
 #include <Screen.h>
@@ -337,17 +338,7 @@ stream(TestWindow* window, const Scanout& output)
 static bigtime_t
 server_cpu(bigtime_t& compositor, bigtime_t& helpers)
 {
-	static team_id server = -1;
-	if (server < 0) {
-		int32 cookie = 0;
-		team_info team;
-		while (get_next_team_info(&cookie, &team) == B_OK) {
-			if (!strcmp(team.args, "/boot/system/servers/app_server")) {
-				server = team.team;
-				break;
-			}
-		}
-	}
+	team_id server = BPrivate::AppServerLink().TargetTeam();
 	team_usage_info usage;
 	if (server < 0 || get_team_usage_info(server, B_TEAM_USAGE_SELF, &usage) != B_OK)
 		return -1;
