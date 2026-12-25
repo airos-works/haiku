@@ -1918,8 +1918,10 @@ entire allocation. Display changes and memory pressure release it.
 At up to 1920×1080 the GLES compositor can wait two refreshes for the
 focused window to paint. On larger desktops it releases the locks between
 attempts for up to 210 ms, or 315 ms if the buffer is still missing.
-It checks incoming window locks before uploading the outgoing image. A
-busy painter sends the frame to the CPU. If setup took 210 to just under
+Direct V3D can use the first wait to prepare outgoing tiles from the
+immutable snapshot. Before drawing it checks incoming window locks and
+retries brief conflicts. A persistent conflict sends the frame to the
+CPU. If setup took 210 to just under
 420 ms, start at the midpoint. After a longer stall, go directly to the
 destination. An upload or presentation in progress can finish later.
 
@@ -1932,6 +1934,18 @@ record a GPU composition. The test reports CPU frames separately and
 checks the interrupted switch. The stock effects group covers Overview
 and blur. Synchronous tests use a strip through the middle of the moving
 windows during the slide and check both endpoints on the full screen.
+
+To require a GPU frame and **zero CPU slide frames** in each measured
+direction, run `tools/airos/compositor-regression.sh pi busy 300` and
+`tools/airos/compositor-regression.sh pi observer 300`. The optional
+limit here is in milliseconds from the switch request to the first
+sample containing both workspaces. The test polls the mapped display
+with an 8 ms delay between samples. This measures neither a completed
+flip nor a percentile. Other effects keep their usual GPU checks.
+The equivalent test option is `--gpu-slide-ms 300`. It requires a
+positive, finite number and a mapped display. The large stream test
+returns 77 when the default 800×600 window cannot fit. Explicit invalid
+placements still fail.
 
 Window buffers track the upper-left intersection retained through all
 resizes since the previous upload, including a shrink followed by growth.
@@ -2365,9 +2379,10 @@ For large repaint requests it checks up to 64 full-width bands. Skipping
 an upload requires an exact match of the old and new solid color,
 including alpha. Skipping the corresponding draw and display copy also
 requires a consecutive paint in the same opaque window, the same
-location, region, texture history and output generation, and a successful
-preceding direct presentation. A scene repair, capture or direct writer
-cannot use this shortcut.
+location, texture history and output generation, and a successful
+preceding direct presentation. The region must match or be inside a
+single rectangle from that presentation. A scene repair, capture or
+direct writer cannot use this shortcut.
 
 During resize, changes to window geometry now preserve a rectangle of
 opaque content at the same origin in the same backing store. Other damage
@@ -2438,6 +2453,99 @@ p95 gap of 16.90 ms. Both busy slide directions, effects, capture,
 palette, and the new resize cases passed. No new AMD desktop was tested.
 Both x86_64 and ARM64 QEMU passed the resize and transition tests.
 The ARM64 run used instruction counting at shift 2.
+
+### Preparing the first frame on 25 December 2026
+
+The first large V3D upload now records the colors of solid horizontal
+bands. A scroll that repaints a smaller rectangle inside that first
+paint can reuse them. In one 2304×1408 device-pixel example, the first
+scroll uploaded 2,064,384 bytes, down from 12,976,128. Across eight
+runs the median delay to the first marker fell from 47.2 to 28.7 ms.
+The number of displayed markers rose from 3,830 to 3,838 of 3,840.
+The largest p95 display interval rose from 16.86 to 17.28 ms.
+
+On direct V3D displays larger than 1920×1080 the compositor can prepare
+tiles of the old desktop during the first wait for the focused window.
+It checks the 16.67 ms budget between tiles. Drawing still checks the
+actual crop, snapshot revision and display generation. If an incoming
+window is busy, the compositor drops the locks and retries the same
+position up to four times, with 3.75 ms of scheduled delay in total.
+It can still draw on the CPU after the last attempt. A synchronous
+capture never waits for these retries.
+
+The Pi 4 ran V3D on a 3840×2160 memory framebuffer at 200% scale with
+simulated retrace. Timing here ends when each presentation completes.
+With busy windows the median time from the switch request to the first
+presentation fell from 231 ms over 24 switches to 216.5 ms over 32.
+The second fell from 311 to 299 ms. Both slide directions and all 16
+interruptions passed. The 32 switches produced 64 GPU slide frames and
+no CPU slide frames. Minimize, restore and Show All produced 48, 47 and
+48 GPU frames respectively, also with no CPU frames. Without the extra
+background windows the median first presentation took 185.5 ms versus
+183 ms before, and the second remained at 249.5 ms. These tests still
+show only a few full-screen frames per switch.
+
+Four forced lock misses at each position produced 32 retries followed
+by eight GPU frames. With six forced misses the compositor reached the
+retry limit and drew 12 CPU frames. Both runs passed the motion and
+interruption checks. A separate test injected four context losses
+before the first tile upload. The same process recovered four times
+and returned to GPU slides after drawing on the CPU.
+
+The 300 ms test passed on both axes with busy windows and with screen
+observation. The first mixed samples took 195–233 ms and 228–252 ms
+respectively. A deliberate 1 ms limit failed in both directions. The
+regular streams showed 5,759 of 5,760 markers, and the 800×600 stream
+showed 959 of 960. The largest p95 interval was 17.41 ms. All four
+large-window exposure tests passed across 501,999,744 display pixels.
+
+### Vulkan cache rollover on 25 December 2026
+
+The old size check allowed the current scene to fit but overlooked
+space still occupied by other workspaces. The renderer could run out
+of packed source memory after recording part of a frame. It now checks
+how many new pixels and cache entries the scene needs before recording
+any commands. This accounts for retained resize padding, shared buffers,
+snap previews, scaled windows, workspace snapshots and Overview. Direct
+polling keeps its comparison baseline. The renderer test replaces one
+of two large textures, verifies the resulting pixels, checks zero
+repeat uploads and separately fills all 512 source entries.
+
+On isolated 1920×1080 targets, seven pairs of switches per GPU exposed
+six Intel and eight Nvidia slide fallbacks in the traces before this
+change. Repeating the same sequence produced 164 Intel and 170 Nvidia
+GPU slide frames, zero CPU slide frames and zero cache failures. Both
+devices passed the new cache test and the 10,087,704-pixel comparison.
+The same server process on each GPU recovered from two simulated late
+fences and two simulated losses after actual completion. Each recovery
+passed motion and palette checks. No physical display was attached to
+the GTX 1070.
+
+The table gives the first mixed sample range for four busy switches
+and two with a screen observer, followed by the total GPU slide frames.
+Every row passed the 300 ms test with zero CPU slide frames.
+
+| Desktop | First mixed sample | GPU slide frames |
+| --- | ---: | ---: |
+| Pi 4, 640×480, buffered V3D | 50–107 ms | 72 |
+| Rock 5, 1920×1080, Mali | 35–75 ms | 68 |
+| X12, 1920×1280 at 150%, Iris Xe | 49–90 ms | 68 |
+| Isolated GTX 1070, 1920×1080, NVK | 48–73 ms | 74 |
+
+Sixteen further switches on the live X12 produced 186 GPU and zero
+CPU slide frames. The X12 passed all 30 desktop checks, three display
+sleep cycles, a scale change to 125% and back, a three-second suspend
+to idle and 144 immediate capture and display pairs. At 60 Hz, the
+X12 showed 5,759 of 5,760 regular markers and 959 of 960 large-window
+markers. The GTX 1070 showed all 5,760 and all 960. The largest p95
+intervals were 16.89 and 16.90 ms respectively.
+
+Both physical HDMI ports on the Pi 4 still reported disconnected.
+On its fallback framebuffer all 33,686 stable Deskbar, title and
+panel pixels matched. The 144 capture and display pairs passed,
+as did two runs of 48 pairs and 120 concurrent captures each.
+The live stream showed 957 of 960 markers with a maximum p95 interval
+of 16.89 ms. Both architectures passed the QEMU smoke tests.
 
 ## Verification and next steps
 

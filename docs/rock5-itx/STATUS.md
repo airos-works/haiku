@@ -3700,3 +3700,22 @@ The pressure test completed another 36 render or capture operations.
 With 23 live native clients and the desktop, the next client used
 softpipe. After release the queue count returned to one and Panfrost
 rendered again.
+
+### First visible motion on 25 December 2026
+
+The next GLES build on the 1920×1080 Mali desktop passed all 28 checks.
+The 144 immediate screenshot and display pairs, two runs of 48 pairs
+with 120 concurrent captures each, and all five retained resize cases
+passed. Deskbar, title and panel colors matched at 28,016 stable pixels.
+Three runs with and without a quiet direct client showed 5,757 of 5,760
+markers. The 800×600 test showed all 960. The largest p95 interval in
+either set was 16.85 ms. Another 36 renders and captures passed under
+pressure. All 24 queues were occupied before the next client used
+softpipe, and native rendering resumed after release.
+
+With the optional 300 ms limit, `compositor-regression.sh rock busy 300`
+found both workspaces in the same sample after 35–75 ms across the
+four switches. The two switches with `rock observer 300` took 52 and
+75 ms. Each had 11 or 12 GPU slide frames and zero CPU slide frames.
+The preloading of outgoing tiles on large direct V3D displays does not
+run on this buffered Mali desktop.
