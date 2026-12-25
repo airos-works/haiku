@@ -203,6 +203,16 @@ DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring,
 	fSource = window->CompositeRegion().Frame() & buffer.Frame() & fBounds;
 	if (buffer.InitCheck() != B_OK || !_Allocate(fSource))
 		return;
+	// A full snapshot of a tracked window has the same texels as its
+	// resident surface. Retain only its cache identity. The owned copy
+	// below is still needed for a miss, CPU fallback or display change.
+	fSnapshotTexture = INT64_MAX - 1;
+	fTextureRevision = fRevision;
+	if (!buffer.HasScreenLayout() && fSource == buffer.Frame()
+		&& window->BufferInterface()->TextureKey() >= 0) {
+		fSnapshotTexture = window->BufferInterface()->TextureKey();
+		fTextureRevision = window->BufferInterface()->Revision();
+	}
 	// The original size is already visible during the snapshot.
 	if (!lifecycle)
 		fStart = system_time();
@@ -403,7 +413,7 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 	}
 	bool live = fKind == kRestore || fKind == kOpen;
 	if (fBounds != (BRect)target->Bounds() || fWorkspace != desktop->CurrentWorkspace()
-		|| !can_animate(desktop) || (!live && elapsed >= duration)) {
+		|| !can_animate(desktop)) {
 		Cancel();
 		damage.Set((BRect)target->Bounds());
 		return;
@@ -411,11 +421,24 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 
 	if (fFrame.IsValid())
 		damage.Include(fFrame);
+	// The previous frame covers everything left to erase at the end
+	// of a minimize or close. A workspace frame covers the desktop.
+	if (!live && elapsed >= duration) {
+		Cancel();
+		return;
+	}
 	if (live) {
 		if (!_PrepareRestores(desktop, now, scaled)) {
+			// Redraw the windows at their final positions, including
+			// shadows which are absent from the scaled content.
+			if (scaled.size() != fRestores.size())
+				damage.Set(fBounds);
+			else {
+				for (const ScaledLayer& layer : scaled)
+					damage.Include(layer.window->Shape().Bounds() & fBounds);
+			}
 			scaled.clear();
 			Cancel();
-			damage.Set(fBounds);
 			return;
 		}
 	} else {
@@ -713,8 +736,8 @@ DesktopTransition::Draw(RenderingBuffer* target, const ScaledLayers& scaled,
 			return false;
 	}
 	if (ScalingSnapshot()) {
-		if (gl && !gl->Surface(INT64_MAX - 1, fSource, fSnapshot->Bits(),
-				fSnapshot->BytesPerRow(), fRevision, 0, BRect()))
+		if (gl && !gl->Surface(fSnapshotTexture, fSource, fSnapshot->Bits(),
+				fSnapshot->BytesPerRow(), fTextureRevision, 0, BRect()))
 			return false;
 		return draw_scaled(target, fSnapshot->Bits(), fSnapshot->BytesPerRow(), fSource,
 			kSnapshotKey, fRevision, fRegion, fSource, fFrame, fAlpha, gpu, commands, band, gl);

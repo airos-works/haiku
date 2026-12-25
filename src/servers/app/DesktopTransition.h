@@ -83,6 +83,8 @@ private:
 			bigtime_t			fElapsed = 0;
 			int32				fWaitFrames = 0;
 			uint64				fRevision = 0;
+			int64				fSnapshotTexture = -1;
+			uint64				fTextureRevision = 0;
 			MallocBuffer*		fSnapshot = NULL;
 			MallocBuffer*		fSpare = NULL;
 			bool				fReuse = false;

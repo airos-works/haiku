@@ -2003,8 +2003,17 @@ Compositor::AnimateWindow(Window* window, bool restoring, bool lifecycle)
 	fTransition.StartWindow(fDesktop, window, restoring, lifecycle);
 	RenderingBuffer* target = fDesktop->HWInterface()->DrawingBuffer();
 	if (target != NULL && (previous || fTransition.Active())) {
+		// The window and its shadow are the only old pixels to repair
+		// on a fresh zoom. Keep any other work queued for presentation.
+		// An interrupted animation may have drawn anywhere on screen.
+		BRegion damage(fPendingPresent);
+		BRect frame = window->Shape().Bounds() & (BRect)target->Bounds();
+		if (previous || !frame.IsValid())
+			damage.Set((BRect)target->Bounds());
+		else
+			damage.Include(frame);
 		_DiscardPending();
-		Composite(BRegion((BRect)target->Bounds()));
+		Composite(damage);
 	}
 }
 
