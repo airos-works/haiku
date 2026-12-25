@@ -49,6 +49,7 @@ public:
 			bool				ScalingSnapshot() const
 									{ return fKind == kMinimize || fKind == kClose; }
 			bool				WaitingForWorkspace(Desktop* desktop);
+			bool				DeferRestoreAtAnchor();
 			bool				DrawSlide(GLESCompositor& gpu) const;
 			void				DrawSlideBand(RenderingBuffer* target, BRect band) const;
 			bool				Draw(RenderingBuffer* target, const ScaledLayers& scaled,

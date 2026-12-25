@@ -1027,6 +1027,15 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	}
 	DesktopTransition::ScaledLayers scaled;
 	fTransition.Prepare(fDesktop, target, screenDamage, scaled);
+	// Until a restore has visible pixels, a GLES round trip for just
+	// the background can cost several refreshes and stall the painter.
+	// Carry all damage forward, except during synchronous capture.
+	if (useGPU && fGLES && !fGLES->Failed() && scaled.empty() && find_thread(NULL) == fThread
+		&& fTransition.DeferRestoreAtAnchor()) {
+		interface->UnlockParallelAccess();
+		Composite(screenDamage);
+		return;
+	}
 	_PrepareDesktop(screenDamage, (BRect)target->Bounds(), scaled);
 	Window* focus = fDesktop->FocusWindow();
 	fFocusAlpha = 255;

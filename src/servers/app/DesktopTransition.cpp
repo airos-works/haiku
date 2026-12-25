@@ -279,15 +279,19 @@ DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
 	if (!IsRestoring(desktop->FocusWindow()))
 		return false;
 
-	// Show All can deliver the windows a frame apart. Give siblings up
-	// to one zoom to finish their initial redraw before starting the
-	// group. Never stall an animation already in progress.
-	if (fRestores.size() > 1 && now - fStart < kZoomTime
+	// The decorator can mark a buffer ready while the client is still
+	// filling it. Give that first paint up to half a zoom. Show All
+	// can deliver siblings a frame apart, so continue to allow a whole
+	// zoom for missing buffers. Never stall a group already in motion.
+	bool painting = fKind == kRestore && now - fStart < kZoomTime / 2;
+	bool group = fRestores.size() > 1 && now - fStart < kZoomTime;
+	if ((painting || group)
 		&& std::none_of(fRestores.begin(), fRestores.end(),
 			[](const Restore& r) { return r.start != 0; })) {
 		for (Window* w = desktop->CurrentWindows().FirstWindow(); w != NULL;
 				w = w->NextWindow(fWorkspace)) {
-			if (!w->IsHidden() && !w->IsBufferReady() && IsRestoring(w)) {
+			if (!w->IsHidden() && IsRestoring(w)
+				&& (!w->IsBufferReady() || (painting && w->NeedsUpdate()))) {
 				fFrame = BRect(fAnchor, fAnchor);
 				return true;
 			}
@@ -458,6 +462,16 @@ DesktopTransition::WaitingForWorkspace(Desktop* desktop)
 	bool missing = !focus->IsBufferReady();
 	bigtime_t budget = missing ? kSlideTime * 3 / 2 : kSlideTime;
 	if (system_time() - fStart >= budget || (fWaitFrames >= 2 && !missing && !large))
+		return false;
+	fWaitFrames++;
+	return true;
+}
+
+
+bool
+DesktopTransition::DeferRestoreAtAnchor()
+{
+	if (fKind != kRestore || fWaitFrames >= 5 || system_time() - fStart >= kZoomTime / 2)
 		return false;
 	fWaitFrames++;
 	return true;
