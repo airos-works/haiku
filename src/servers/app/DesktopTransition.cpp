@@ -76,6 +76,7 @@ DesktopTransition::Cancel()
 	fStart = 0;
 	fElapsed = 0;
 	fWaitFrames = 0;
+	fRetrySlide = false;
 	fFrame = BRect();
 	fOffset = BPoint(0, 0);
 	fRegion.MakeEmpty();
@@ -385,7 +386,13 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 	bigtime_t elapsed = now - fStart;
 	bigtime_t duration = fKind == kWorkspace ? kSlideTime
 		: (fKind == kClose ? kLifecycleTime : kZoomTime);
-	if (fKind == kWorkspace || fKind == kMinimize) {
+	if (fRetrySlide) {
+		// A busy incoming window prevented submission. Retry the same
+		// position without extending the animation or replaying a stall.
+		fRetrySlide = false;
+		if (elapsed < duration + duration / 2)
+			elapsed = fElapsed;
+	} else if (fKind == kWorkspace || fKind == kMinimize) {
 		// A newly visible workspace may still be allocating its buffers.
 		// Keep the outgoing desktop visible through the first step while
 		// the focused window paints. Never hold up a switch indefinitely.
@@ -488,6 +495,23 @@ DesktopTransition::WaitingForWorkspace(Desktop* desktop)
 		return false;
 	fWaitFrames++;
 	return true;
+}
+
+
+bool
+DesktopTransition::PreloadSlide(GLESCompositor& gpu, uint32 generation, bigtime_t until) const
+{
+	if (!Sliding() || fWaitFrames != 1
+		|| uint64(fSnapshot->Width()) * fSnapshot->Height() <= 1920 * 1080
+		|| !gpu.Begin(fSnapshot->Width(), fSnapshot->Height(), generation))
+		return false;
+
+	// The first step normally reaches a third of the slide time. A
+	// different offset or an interrupted preload is harmless. DrawSlide
+	// checks every tile and fills in anything missing at the actual offset.
+	float progress = ease(1.0f / 3);
+	BPoint origin(-roundf(fTravel.x * progress), -roundf(fTravel.y * progress));
+	return gpu.Slide(fSnapshot->Bits(), fSnapshot->BytesPerRow(), fRevision, origin, until);
 }
 
 

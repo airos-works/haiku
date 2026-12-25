@@ -49,6 +49,9 @@ public:
 			bool				ScalingSnapshot() const
 									{ return fKind == kMinimize || fKind == kClose; }
 			bool				WaitingForWorkspace(Desktop* desktop);
+			bool				PreloadSlide(GLESCompositor& gpu, uint32 generation,
+									bigtime_t until) const;
+			void				RetrySlide() { fRetrySlide = true; }
 			bool				DeferRestoreAtAnchor();
 			bool				DrawSlide(GLESCompositor& gpu) const;
 			void				DrawSlideBand(RenderingBuffer* target, BRect band) const;
@@ -82,6 +85,7 @@ private:
 			bigtime_t			fStart = 0;
 			bigtime_t			fElapsed = 0;
 			int32				fWaitFrames = 0;
+			bool				fRetrySlide = false;
 			uint64				fRevision = 0;
 			int64				fSnapshotTexture = -1;
 			uint64				fTextureRevision = 0;

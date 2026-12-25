@@ -1141,7 +1141,7 @@ Texture::SkipSolidBands(const uint8* bits, uint32 stride, int32 w, int32 h, bool
 
 bool
 GLESCompositor::OpaqueTile(int64 key, BRect frame, const void* pixels, uint32 stride,
-	uint64 revision, BRect crop)
+	uint64 revision, BRect crop, bool preload)
 {
 	if (key < 0 || !pixels || !crop.IsValid() || !frame.OffsetToCopy(0, 0).Contains(crop)
 		|| stride % 4 || uint32(frame.IntegerWidth() + 1) > stride / 4)
@@ -1160,16 +1160,17 @@ GLESCompositor::OpaqueTile(int64 key, BRect frame, const void* pixels, uint32 st
 			}
 		}
 	}
-	BRegion part(crop.OffsetByCopy(frame.LeftTop()));
 	const uint8* first = (const uint8*)pixels + size_t(crop.top) * stride + int32(crop.left) * 4;
 	if (known || uniform_tile(first, stride, crop.IntegerWidth() + 1, crop.IntegerHeight() + 1)) {
 		if (!known && revision) {
 			c.solids[c.nextSolid] = {key, revision, crop};
 			c.nextSolid = (c.nextSolid + 1) % B_COUNT_OF(c.solids);
 		}
-		return c.Solid(part, first[2], first[1], first[0], first[3]);
+		return preload || c.Solid(BRegion(crop.OffsetByCopy(frame.LeftTop())),
+			first[2], first[1], first[0], first[3]);
 	}
-	return Surface(key, frame, pixels, stride, revision, 0, BRect(), crop) && Window(part, 255);
+	return Surface(key, frame, pixels, stride, revision, 0, BRect(), crop)
+		&& (preload || Window(BRegion(crop.OffsetByCopy(frame.LeftTop())), 255));
 }
 
 
@@ -1177,20 +1178,25 @@ GLESCompositor::OpaqueTile(int64 key, BRect frame, const void* pixels, uint32 st
 // Only upload tiles intersecting the visible strip, once per snapshot.
 // Do not round the translated edges independently at tile boundaries.
 bool
-GLESCompositor::Slide(const void* pixels, uint32 stride, uint64 revision, BPoint origin)
+GLESCompositor::Slide(const void* pixels, uint32 stride, uint64 revision, BPoint origin,
+	bigtime_t preloadUntil)
 {
 	Context& c = *fContext;
 	const int32 tile = kSlideTile;
 	BRect frame(0, 0, c.width - 1, c.height - 1);
 	BRect visible = frame & frame.OffsetByCopy(-origin.x, -origin.y);
-	c.offset = origin;
+	if (!preloadUntil)
+		c.offset = origin;
 	int64 key = int64(1) << 62;
 	for (int32 y = 0; y < c.height; y += tile) {
 		for (int32 x = 0; x < c.width; x += tile) {
+			if (preloadUntil && system_time() >= preloadUntil)
+				return true;
 			key++;
 			BRect crop = BRect(x, y, x + tile - 1, y + tile - 1) & frame;
 			BRect part = crop & visible;
-			if (part.IsValid() && !OpaqueTile(key, frame, pixels, stride, revision, part))
+			if (part.IsValid()
+				&& !OpaqueTile(key, frame, pixels, stride, revision, part, preloadUntil != 0))
 				return false;
 		}
 	}

@@ -926,7 +926,8 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 			&& !fDesktopShown && !fOverview.Active();
 		if (!ordinaryGLES || polling)
 			fOpaquePaint.key = -1;
-		_Composite(damage, true, ordinaryGLES ? retry : NULL);
+		bool slide = fGLES && !fGLES->Buffered() && fTransition.Sliding();
+		_Composite(damage, true, (ordinaryGLES || slide) ? retry : NULL);
 		if (pace) {
 			// A buffered desktop already coalesces view updates in
 			// the display flush at retrace. Direct presentation can
@@ -1048,7 +1049,18 @@ Compositor::_Composite(const BRegion& damage, bool useGPU, bool* retry)
 	}
 
 	if (useGPU && fTransition.WaitingForWorkspace(fDesktop)) {
+		// While the focus window paints, start preparing outgoing tiles
+		// for one tick. No window buffers or display pixels are touched,
+		// and the next frame rechecks the generation.
+		uint32 generation;
+		bool preload = fGLES && find_thread(NULL) == fThread && !fGLES->Buffered()
+			&& !fPendingPresent.CountRects() && !fGLES->Pending()
+			&& interface->CanPresentDirect(generation, false, bounds, NULL);
 		interface->UnlockParallelAccess();
+		if (preload && fTransition.PreloadSlide(*fGLES, generation, start + kFrameInterval)) {
+			fStats.uploaded += fGLES->Uploaded();
+			fTrimAt = system_time() + kIdleTrimDelay;
+		}
 		Composite(bounds);
 		return;
 	}
@@ -1165,8 +1177,12 @@ Compositor::_Composite(const BRegion& damage, bool useGPU, bool* retry)
 		// Taking the CPU path mid-paint can expose an erased background
 		// until the painter invalidates the finished content. Retry only
 		// before uploading any window, never for a synchronous capture.
+		// Slides acquire all incoming buffers before Begin(), so the
+		// upload count still belongs to the previous frame or preload.
 		if (retry && fGLES && fReason == CompositorStats::kBusy && !fBandHasBlur
-			&& fGLES->Uploaded() == 0) {
+			&& (fTransition.Sliding() || fGLES->Uploaded() == 0)) {
+			if (fTransition.Sliding())
+				fTransition.RetrySlide();
 			interface->UnlockParallelAccess();
 			Composite(screenDamage, fOpaquePaint.key);
 			*retry = true;

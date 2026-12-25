@@ -26,9 +26,10 @@ public:
 	bool Begin(int32 width, int32 height, uint32 generation, LoadAction load = kPreserve);
 	void SetOffset(BPoint offset);
 	static const int32 kSlideTile = 512;
-	bool Slide(const void* pixels, uint32 stride, uint64 revision, BPoint origin);
+	bool Slide(const void* pixels, uint32 stride, uint64 revision, BPoint origin,
+		bigtime_t preloadUntil = 0);
 	bool OpaqueTile(int64 key, BRect frame, const void* pixels, uint32 stride,
-		uint64 revision, BRect crop);
+		uint64 revision, BRect crop, bool preload = false);
 	bool Fill(const BRegion& region, rgb_color color);
 	bool Surface(int64 key, BRect frame, const void* pixels, uint32 stride,
 		uint64 revision, uint64 base, BRect changes, BRect crop = BRect(),

@@ -367,9 +367,17 @@ check_slide(GLESCompositor& gpu, uint32* output)
 		BPoint origin(travel.x == 0 ? 0 : travel.x > 0 ? -91 : 91,
 			travel.y == 0 ? 0 : travel.y > 0 ? -11 : 11);
 		BPoint offset = origin + travel;
+		bool preload = travel.y != 0;
+		if (preload) {
+			CHECK(gpu.Begin(width, height, 3));
+			CHECK(gpu.Slide(source.data(), pitch * 4, 31, origin, system_time()));
+			CHECK(gpu.Uploaded() == 0);
+			CHECK(gpu.Slide(source.data(), pitch * 4, 31, origin, B_INFINITE_TIMEOUT));
+		}
 		for (int pass = 0; pass < 2; pass++) {
 			CHECK(gpu.Begin(width, height, 3, GLESCompositor::kClear));
 			CHECK(gpu.Slide(source.data(), pitch * 4, 31, origin));
+			CHECK(!preload || gpu.Uploaded() == 0);
 			if (pass == 0 && travel == BPoint(width, 0))
 				CHECK(gpu.Uploaded() == uint64(width - 91) * height * 4);
 			gpu.SetOffset(offset);
