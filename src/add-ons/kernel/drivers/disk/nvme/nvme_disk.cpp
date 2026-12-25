@@ -874,8 +874,9 @@ defer_requests(nvme_disk_driver_info* info, IORequestList& requests)
 
 
 /*!	Reports finished transfers to those who asked for them. A report may
-	start more I/O on this thread, as an iterative file system request goes
-	on with its next part. That must not be sent from here: sending waits
+	start more I/O on this thread, as an iterative file system request did
+	with its next part (now the thread it comes from sends all of them, see
+	do_iterative_fd_io()). That must not be sent from here: sending waits
 	for rounded_write_lock and suspend_lock, and whoever holds or awaits
 	those for writing waits in turn for the transfers this thread has yet
 	to report, or, on a completion thread, yet to complete. (A bounced

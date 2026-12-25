@@ -65,6 +65,16 @@ struct virtual_vec_cookie {
 };
 
 
+static inline uint32
+allocation_flags(bool vip, bool dontWait)
+{
+	// (what the caller can do without is not taken from the reserve either)
+	if (dontWait)
+		return HEAP_DONT_WAIT_FOR_MEMORY;
+	return vip ? HEAP_PRIORITY_VIP : 0;
+}
+
+
 // #pragma mark -
 
 
@@ -85,13 +95,13 @@ IORequestChunk::~IORequestChunk()
 
 
 IOBuffer*
-IOBuffer::Create(size_t count, bool vip)
+IOBuffer::Create(size_t count, bool vip, bool dontWait)
 {
 	ASSERT(count < (UINT32_MAX / sizeof(generic_io_vec)));
 
 	size_t size = sizeof(IOBuffer) + sizeof(generic_io_vec) * (count - 1);
 	IOBuffer* buffer
-		= (IOBuffer*)(malloc_etc(size, vip ? HEAP_PRIORITY_VIP : 0));
+		= (IOBuffer*)(malloc_etc(size, allocation_flags(vip, dontWait)));
 	if (buffer == NULL)
 		return NULL;
 
@@ -758,11 +768,9 @@ IORequest::~IORequest()
 
 
 /* static */ IORequest*
-IORequest::Create(bool vip)
+IORequest::Create(bool vip, bool dontWait)
 {
-	return vip
-		? new(malloc_flags(HEAP_PRIORITY_VIP)) IORequest
-		: new(std::nothrow) IORequest;
+	return new(malloc_flags(allocation_flags(vip, dontWait))) IORequest;
 }
 
 
@@ -782,11 +790,12 @@ IORequest::Init(off_t offset, generic_addr_t buffer, generic_size_t length,
 status_t
 IORequest::Init(off_t offset, generic_size_t firstVecOffset,
 	generic_size_t lastVecSize, const generic_io_vec* vecs, size_t count,
-	generic_size_t length, bool write, uint32 flags)
+	generic_size_t length, bool write, uint32 flags, bool dontWait)
 {
 	ASSERT(offset >= 0);
 
-	fBuffer = IOBuffer::Create(count, (flags & B_VIP_IO_REQUEST) != 0);
+	fBuffer = IOBuffer::Create(count, (flags & B_VIP_IO_REQUEST) != 0,
+		dontWait);
 	if (fBuffer == NULL)
 		return B_NO_MEMORY;
 
@@ -820,7 +829,7 @@ IORequest::Init(off_t offset, generic_size_t firstVecOffset,
 
 status_t
 IORequest::CreateSubRequest(off_t parentOffset, off_t offset,
-	generic_size_t length, IORequest*& _subRequest)
+	generic_size_t length, IORequest*& _subRequest, bool dontWait)
 {
 	ASSERT(parentOffset >= fOffset && length <= fLength
 		&& parentOffset - fOffset <= (off_t)(fLength - length));
@@ -852,13 +861,13 @@ IORequest::CreateSubRequest(off_t parentOffset, off_t offset,
 	}
 
 	// create subrequest
-	IORequest* subRequest = Create((fFlags & B_VIP_IO_REQUEST) != 0);
+	IORequest* subRequest = Create((fFlags & B_VIP_IO_REQUEST) != 0, dontWait);
 	if (subRequest == NULL)
 		return B_NO_MEMORY;
 
 	status_t error = subRequest->Init(offset, vecOffset, remainingLength,
 		vecs + startVec, endVec - startVec + 1, length, fIsWrite,
-		fFlags & ~B_DELETE_IO_REQUEST);
+		fFlags & ~B_DELETE_IO_REQUEST, dontWait);
 	if (error != B_OK) {
 		delete subRequest;
 		return error;
