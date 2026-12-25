@@ -1055,6 +1055,8 @@ free_vnode(struct vnode* vnode, bool reenter)
 		}
 		vnode->SetBeingWrittenBack(false);
 	}
+	if (vnode->IsWriteBackPending())
+		vnode->SetWriteBackPending(false);
 
 	// Note: If this vnode has a cache attached, there will still be two
 	// references to that cache at this point. The last one belongs to the vnode
@@ -1170,6 +1172,8 @@ dec_vnode_ref_count(struct vnode* vnode, bool alwaysFree, bool reenter)
 
 	if (vnode->IsRemoved() || alwaysFree || vnode->mount->unmounting) {
 		vnode_to_be_freed(vnode);
+		if (!vnode->IsRemoved() && vnode->cache != NULL)
+			vnode->SetWriteBackPending(true);
 		vnode->SetBusy(true);
 		freeNode = true;
 	} else {
@@ -8902,6 +8906,7 @@ public:
 
 private:
 			struct vnode*		_NextVnode();
+			void				_WaitForFreedVnodes();
 			void				_WriteFiles(bool startHelpers);
 			void				_StartHelper();
 	static	status_t			_HelperEntry(void* self);
@@ -8920,6 +8925,7 @@ private:
 				// somebody creating files all the time there would be no end
 				// to it. (A vnode that is freed and loaded again gets behind
 				// it, too; free_vnode() has written its pages.)
+			int32				fSawFreedVnode;
 			int32				fError;
 			thread_id			fHelpers[kMaxHelpers];
 			int32				fHelperCount;
@@ -8929,6 +8935,7 @@ private:
 MountFilesWriter::MountFilesWriter(struct fs_mount* mount)
 	:
 	fMount(mount),
+	fSawFreedVnode(0),
 	fError(B_OK),
 	fHelperCount(0)
 {
@@ -8968,7 +8975,65 @@ MountFilesWriter::Write()
 	for (int32 i = 0; i < fHelperCount; i++)
 		wait_for_thread(fHelpers[i], NULL);
 
+	if (atomic_get(&fSawFreedVnode) != 0)
+		_WaitForFreedVnodes();
+
 	return atomic_get(&fError);
+}
+
+
+/*!	Waits until the vnodes that were busy because they are freed, so that
+	_NextVnode() left them out, have no modified pages anymore: free_vnode()
+	writes them back, but it may not have got to that yet.
+	(There is an end to this: a vnode that is freed does not come back to its
+	place in the list.)
+*/
+void
+MountFilesWriter::_WaitForFreedVnodes()
+{
+	static const bigtime_t kMinDelay = 500;
+	static const bigtime_t kMaxDelay = 20000;
+
+	{
+		// from the start again
+		ReadLocker locker(sVnodeLock);
+		MutexLocker mountLocker(fMount->lock);
+		fMount->vnodes.Remove(&fPosition);
+		fMount->vnodes.Add(&fPosition, false);
+	}
+
+	bigtime_t delay = kMinDelay;
+	while (true) {
+		bool pending = false;
+		{
+			ReadLocker locker(sVnodeLock);
+			MutexLocker mountLocker(fMount->lock);
+
+			struct vnode* next = fMount->vnodes.GetNext(&fPosition);
+			struct vnode* lastSeen = NULL;
+			int32 maxVnodesToSee = kMaxVnodesPerLock;
+			while (next != NULL && next != &fEnd && maxVnodesToSee-- > 0) {
+				pending = next->IsWriteBackPending();
+				if (pending)
+					break;
+				lastSeen = next;
+				next = fMount->vnodes.GetNext(next);
+			}
+
+			if (lastSeen != NULL) {
+				fMount->vnodes.Remove(&fPosition);
+				fMount->vnodes.InsertBefore(fMount->vnodes.GetNext(lastSeen),
+					&fPosition);
+				delay = kMinDelay;
+			} else if (!pending)
+				return;
+		}
+
+		if (pending) {
+			snooze(delay);
+			delay = min_c(delay * 2, kMaxDelay);
+		}
+	}
 }
 
 
@@ -8996,6 +9061,8 @@ MountFilesWriter::_NextVnode()
 		while (vnode == NULL && next != NULL && next != &fEnd
 			&& maxVnodesToSee-- > 0) {
 			lastSeen = next;
+			if (next->IsWriteBackPending())
+				atomic_set(&fSawFreedVnode, 1);
 			VMCache* cache = atomic_pointer_get(&next->cache);
 			if (cache != NULL && !next->IsRemoved() && !next->IsBusy()
 				&& cache_may_have_modified_pages(cache)) {
@@ -9019,8 +9086,11 @@ MountFilesWriter::_NextVnode()
 			continue;
 
 		AutoLocker<Vnode> nodeLocker(vnode);
-		if (vnode->IsBusy() || vnode->IsRemoved())
+		if (vnode->IsBusy() || vnode->IsRemoved()) {
+			if (vnode->IsWriteBackPending())
+				atomic_set(&fSawFreedVnode, 1);
 			continue;
+		}
 
 		if (inc_vnode_ref_count(vnode) == 0) {
 			// this vnode has been unused before
