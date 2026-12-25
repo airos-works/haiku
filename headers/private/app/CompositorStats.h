@@ -30,4 +30,30 @@ struct CompositorStats {
 	uint64 fallback[kReasonCount] = {};
 };
 
+
+// A second, optional payload. Keep the size and version of the original
+// counters unchanged for older clients. A frame may contain several effects.
+struct CompositorEffectStats {
+	struct Frames {
+		uint64 gpu = 0;
+		uint64 cpu = 0;
+
+		void Count(bool accelerated)
+		{
+			if (accelerated)
+				gpu++;
+			else
+				cpu++;
+		}
+	};
+
+	uint64 version = 1;
+	Frames slide;
+	Frames scale;
+	Frames overview;
+	Frames blur;
+	uint64 lateGLES = 0;
+	uint64 recoveredGLES = 0;
+};
+
 #endif

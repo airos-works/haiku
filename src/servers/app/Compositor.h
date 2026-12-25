@@ -49,7 +49,8 @@ public:
 
 			status_t			InitCheck() const;
 			bool				HasGPU(bool* direct = NULL, bool* gles = NULL,
-									CompositorStats* stats = NULL);
+									CompositorStats* stats = NULL,
+									CompositorEffectStats* effects = NULL);
 			void				RequestCacheTrim();
 			bool				CopyBitmap(WindowBuffer& window, const ServerBitmap& bitmap,
 									BPoint source, BRect destination);
@@ -167,7 +168,10 @@ private:
 									const DesktopTransition::ScaledLayers& scaled);
 			void				_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 									const std::vector<Glass>* glass = NULL);
-			bool				_DrawGLES(const BRegion& damage);
+			bool				_DrawGLES(const BRegion& damage,
+									const DesktopTransition::ScaledLayers& scaled,
+									const std::vector<Window*>* overview = NULL);
+			bool				_FinishGLES(const BRegion& damage, uint32 generation);
 			bool				_DrawVulkan(const BRegion& damage,
 									const DesktopTransition::ScaledLayers& scaled);
 			bool				_FinishVulkan(const BRegion& damage, uint32 commands);
@@ -214,6 +218,7 @@ private:
 			DesktopTransition	fTransition;
 			BLocker				fLock;
 			CompositorStats		fStats;
+			CompositorEffectStats fEffects;
 			CompositorStats::Reason fReason = CompositorStats::kUnavailable;
 			bool				fLowerHalf = false;
 

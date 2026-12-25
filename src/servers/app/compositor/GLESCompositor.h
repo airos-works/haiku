@@ -30,6 +30,8 @@ public:
 		const BRect* retained = NULL);
 	uint64 Uploaded() const;
 	bool Window(const BRegion& region, uint8 alpha, bool perPixel = false);
+	bool Scale(BRect source, BRect destination, uint8 alpha);
+	bool Blur(BRect area);
 	bool Corner(const BRegion& region, uint8 alpha, BRect frame, int32 flip,
 		const uint8* coverage);
 	bool Shadow(const BRegion& region, const uint8* profile, const BRect* boxes,
@@ -38,11 +40,16 @@ public:
 	bool Present(const BRegion& damage, uint32 generation, uint32 pitch,
 		void* destination = NULL);
 	bool Failed() const;
+	bool CanRecover() const;
 	bool Pending() const;
 	bool CompletedLate(BRegion& damage);
 	void Trim();
 
 private:
+	friend class GLESCompletionTest;
+	bool _Submit();
+	bool _Retire(bigtime_t timeout);
+
 	struct Context;
 	Context* fContext;
 };

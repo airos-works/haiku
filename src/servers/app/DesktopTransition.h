@@ -50,12 +50,12 @@ public:
 			void				DrawSlideBand(RenderingBuffer* target, BRect band) const;
 			bool				Draw(RenderingBuffer* target, const ScaledLayers& scaled,
 									VulkanCompositor* gpu, uint32& commands,
-									const BRect* band = NULL) const;
+									const BRect* band = NULL, GLESCompositor* gl = NULL) const;
 
 	static	bool				DrawWindow(RenderingBuffer* target, Window* window,
 									BRect source, BRect destination, uint8 alpha,
 									VulkanCompositor* gpu, uint32& commands,
-									const BRect* band = NULL);
+									const BRect* band = NULL, GLESCompositor* gl = NULL);
 
 private:
 			enum Kind { kNone, kWorkspace, kMinimize, kRestore, kOpen, kClose };

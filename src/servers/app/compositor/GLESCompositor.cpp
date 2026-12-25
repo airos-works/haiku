@@ -31,7 +31,8 @@ enum {
 	GL_VERTEX_SHADER = 0x8b31, GL_FRAGMENT_SHADER = 0x8b30,
 	GL_LINK_STATUS = 0x8b82, GL_TRIANGLES = 4,
 	GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117, GL_SYNC_FLUSH_COMMANDS_BIT = 1,
-	GL_ALREADY_SIGNALED = 0x911a, GL_CONDITION_SATISFIED = 0x911c
+	GL_ALREADY_SIGNALED = 0x911a, GL_TIMEOUT_EXPIRED = 0x911b,
+	GL_CONDITION_SATISFIED = 0x911c
 };
 
 // Version 1 of Mesa's summit_haiku_present, also used by
@@ -90,6 +91,95 @@ void main()
 		a = floor((a * pixel.a + 0.5) / 255.0);
 	vec3 old = floor(color.rgb * 255.0 + 0.5);
 	color.rgb = floor((pixel.rgb * a + old * (255.0 - a) + 127.0) / 255.0) / 255.0;
+}
+)";
+
+// DesktopTransition samples pixel centers and uses 256 as the denominator
+// for a partial fade. A normal window instead blends with rounding over 255.
+const char* kScale = R"(#version 300 es
+#extension GL_EXT_shader_framebuffer_fetch : require
+precision highp float;
+precision highp int;
+uniform highp sampler2D source;
+uniform ivec4 layer;  // texture origin, destination origin
+uniform ivec4 sizes;  // source and destination dimensions
+uniform int opacity;
+layout(location = 0) inout highp vec4 color;
+void main()
+{
+	ivec2 p = ivec2(gl_FragCoord.xy) - layer.zw;
+	ivec2 uv = layer.xy + ((2 * p + 1) * sizes.xy) / (2 * sizes.zw);
+	vec4 pixel = texelFetch(source, uv, 0).bgra;
+	if (opacity == 255) {
+		color = pixel;
+		return;
+	}
+	ivec3 rgb = ivec3(pixel.rgb * 255.0 + 0.5);
+	ivec3 old = ivec3(color.rgb * 255.0 + 0.5);
+	color = vec4(vec3((rgb * opacity + old * (256 - opacity)) >> 8) / 255.0, 1.0);
+}
+)";
+
+// Match BackdropBlur, including partial cells, edge extension and rounding
+// after each pass. These textures contain framebuffer colors, already RGBA.
+const char* kReduce = R"(#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D source;
+uniform ivec4 layer;
+out vec4 color;
+void main()
+{
+	ivec2 p = layer.xy + 8 * ivec2(gl_FragCoord.xy);
+	ivec3 sum = ivec3(0);
+	for (int j = 0; j < 8; j++) {
+		for (int i = 0; i < 8; i++) {
+			ivec2 uv = min(p + ivec2(i, j), layer.zw);
+			sum += ivec3(texelFetch(source, uv, 0).rgb * 255.0 + 0.5);
+		}
+	}
+	color = vec4(vec3((sum + 32) >> 6) / 255.0, 1.0);
+}
+)";
+
+const char* kFilter = R"(#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D source;
+uniform ivec4 layer;
+out vec4 color;
+ivec3 tap(int distance)
+{
+	ivec2 p = ivec2(gl_FragCoord.xy) + distance * layer.zw;
+	p = clamp(p, ivec2(0), layer.xy);
+	return ivec3(texelFetch(source, p, 0).rgb * 255.0 + 0.5);
+}
+void main()
+{
+	ivec3 sum = tap(-2) + 4 * tap(-1) + 6 * tap(0) + 4 * tap(1) + tap(2);
+	color = vec4(vec3((sum + 8) >> 4) / 255.0, 1.0);
+}
+)";
+
+const char* kExpand = R"(#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D source;
+uniform ivec4 layer;
+out vec4 color;
+ivec3 sampleAt(int x, int y)
+{
+	return ivec3(texelFetch(source, ivec2(x, y), 0).rgb * 255.0 + 0.5);
+}
+void main()
+{
+	ivec2 p = ivec2(gl_FragCoord.xy) - layer.xy + 4;
+	ivec2 f = 2 * (p % 8) + 1;
+	ivec2 a = max(p / 8 - 1, ivec2(0));
+	ivec2 b = min(p / 8, layer.zw);
+	ivec3 top = (16 - f.x) * sampleAt(a.x, a.y) + f.x * sampleAt(b.x, a.y);
+	ivec3 bottom = (16 - f.x) * sampleAt(a.x, b.y) + f.x * sampleAt(b.x, b.y);
+	color = vec4(vec3(((16 - f.y) * top + f.y * bottom + 128) >> 8) / 255.0, 1.0);
 }
 )";
 
@@ -223,6 +313,11 @@ struct GLESCompositor::Context {
 	Handle display = NULL, context = NULL, surface = NULL;
 	Name copy = 0, blend = 0, edges = 0, frame = 0, output = 0;
 	int copyLayer = -1, blendLayer = -1, edgeLayer = -1;
+	Name scale = 0;
+	int scaleLayer = -1, sizes = -1, opacity = -1;
+	Name reduce = 0, filter = 0, expand = 0, scratch[2] = {};
+	int reduceLayer = -1, filterLayer = -1, expandLayer = -1;
+	int cols = 0, rows = 0;
 	int corner = -1, tint = -1, boxes = -1;
 	Name masks[65] = {};
 	Texture cache[128];
@@ -232,8 +327,10 @@ struct GLESCompositor::Context {
 	BPoint offset;
 	uint32 generation = 0;
 	bigtime_t retryAt = 0;
+	Handle fence = NULL;
 	BRegion lateDamage;
 	bool buffered = false;
+	bool retryable = false;
 	bool failed = false, ready = false, imported = false;
 	sem_id done = -1;
 
@@ -334,6 +431,10 @@ GLESCompositor::Context::Setup()
 	const int configAttrs[] = {0x3033, 1, 0x3040, 4, 0x3024, 8, end};
 	const int contextAttrs[] = {0x3098, 3, end};
 	const int surfaceAttrs[] = {0x3057, 16, 0x3056, 16, end};
+	// Loading the firmware and opening the first hardware context can
+	// race at boot. A software context would double the CPU compositing
+	// cost. Retry with a new EGL display after the device has settled.
+	retryable = true;
 	display = GetDisplay(NULL);
 	int count = 0;
 	Handle config;
@@ -354,18 +455,24 @@ GLESCompositor::Context::Setup()
 		}
 		return false;
 	};
-	if (!renderer || !supports("GL_EXT_shader_framebuffer_fetch"))
+	if (!renderer)
+		return false;
+	if (strstr(renderer, "llvmpipe") || strstr(renderer, "softpipe")) {
+		debug_printf("app_server: ignoring software GLES renderer %s\n", renderer);
+		return false;
+	}
+	retryable = false;
+	if (!supports("GL_EXT_shader_framebuffer_fetch"))
 		return false;
 	if (buffered) {
 		// Read back only damaged pixels into the normal CPU drawing
 		// buffer. No V3D-specific import or framebuffer ownership here.
-		if (!supports("GL_EXT_read_format_bgra")
-			|| strstr(renderer, "llvmpipe") || strstr(renderer, "softpipe"))
+		if (!supports("GL_EXT_read_format_bgra"))
 			return false;
 	} else {
 		if (strncmp(renderer, "V3D 4.2", 7) != 0)
 			return false;
-		Handle mesa = dlopen("libEGL_mesa.so.0", RTLD_NOLOAD | RTLD_NOW);
+		static Handle mesa = dlopen("libEGL_mesa.so.0", RTLD_NOLOAD | RTLD_NOW);
 		if (!mesa)
 			return false;
 		present = (decltype(present))dlsym(mesa, "summit_haiku_present_framebuffer");
@@ -446,7 +553,7 @@ GLESCompositor::~GLESCompositor()
 	if (!fContext)
 		return;
 	Context& c = *fContext;
-	if (c.imported && !Pending())
+	if (c.imported && !c.lateDamage.CountRects())
 		c.release();
 	if (c.done >= 0)
 		delete_sem(c.done);
@@ -483,7 +590,7 @@ uint64
 GLESCompositor::ResidentBytes() const
 {
 	const Context& c = *fContext;
-	return (c.pixels + uint64(c.width) * c.height) * 4;
+	return (c.pixels + uint64(c.width) * c.height + 2 * uint64(c.cols) * c.rows) * 4;
 }
 
 
@@ -495,9 +602,16 @@ GLESCompositor::Failed() const
 
 
 bool
+GLESCompositor::CanRecover() const
+{
+	return fContext && (fContext->retryable || fContext->failed);
+}
+
+
+bool
 GLESCompositor::Pending() const
 {
-	return fContext->lateDamage.CountRects() != 0;
+	return fContext->fence || fContext->lateDamage.CountRects() != 0;
 }
 
 
@@ -505,7 +619,14 @@ bool
 GLESCompositor::CompletedLate(BRegion& damage)
 {
 	Context& c = *fContext;
-	if (!Pending() || acquire_sem_etc(c.done, 1, B_RELATIVE_TIMEOUT, 0) != B_OK)
+	if (c.fence) {
+		// Rendering touches only the private texture. The replacement
+		// CPU frame is already correct. Never present this old image.
+		damage.MakeEmpty();
+		return _Retire(0);
+	}
+	if (!c.lateDamage.CountRects()
+		|| acquire_sem_etc(c.done, 1, B_RELATIVE_TIMEOUT, 0) != B_OK)
 		return false;
 	damage = c.lateDamage;
 	c.lateDamage.MakeEmpty();
@@ -521,6 +642,11 @@ GLESCompositor::Trim()
 	if (Pending())
 		return;
 	c.ready = false;
+	if (c.scratch[0]) {
+		c.DeleteTextures(2, c.scratch);
+		c.scratch[0] = c.scratch[1] = 0;
+		c.cols = c.rows = 0;
+	}
 	if (c.output) {
 		c.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
 		c.DeleteTextures(1, &c.output);
@@ -543,7 +669,7 @@ GLESCompositor::Begin(int32 width, int32 height, uint32 generation)
 {
 	Context& c = *fContext;
 	c.ready = false;
-	if (c.failed || width <= 0 || height <= 0 || width > c.limit || height > c.limit
+	if (c.failed || Pending() || width <= 0 || height <= 0 || width > c.limit || height > c.limit
 		|| uint64(width) * height > kMaxFramePixels)
 		return false;
 	if (generation != c.generation) {
@@ -700,6 +826,98 @@ GLESCompositor::Surface(int64 key, BRect frame, const void* bits, uint32 stride,
 
 
 bool
+GLESCompositor::Scale(BRect source, BRect destination, uint8 alpha)
+{
+	Context& c = *fContext;
+	destination.OffsetBy(c.offset);
+	if (!source.IsValid() || !c.source.Contains(source) || !destination.IsValid()
+		|| destination.left < 0 || destination.top < 0 || destination.right >= c.width
+		|| destination.bottom >= c.height || ++c.draws > 2048)
+		return false;
+	int32 sw = source.IntegerWidth() + 1;
+	int32 sh = source.IntegerHeight() + 1;
+	int32 w = destination.IntegerWidth() + 1;
+	int32 h = destination.IntegerHeight() + 1;
+	if ((2 * int64(w) - 1) * sw > INT32_MAX || (2 * int64(h) - 1) * sh > INT32_MAX)
+		return false;
+
+	// Keep the ordinary desktop usable on a driver that cannot compile
+	// this optional program. Don't compile it again on every animation.
+	if (!c.scale) {
+		if (!c.Program(c.scale, c.scaleLayer, kScale))
+			return false;
+		c.sizes = c.GetUniformLocation(c.scale, "sizes");
+		c.opacity = c.GetUniformLocation(c.scale, "opacity");
+	}
+	if (c.sizes < 0 || c.opacity < 0)
+		return false;
+	c.UseProgram(c.scale);
+	c.Uniform4i(c.scaleLayer, source.left - c.source.left, source.top - c.source.top,
+		destination.left, destination.top);
+	c.Uniform4i(c.sizes, sw, sh, w, h);
+	c.Uniform1i(c.opacity, alpha);
+	c.Scissor(destination.left, destination.top, w, h);
+	c.DrawArrays(GL_TRIANGLES, 0, 3);
+	return true;
+}
+
+
+bool
+GLESCompositor::Blur(BRect area)
+{
+	Context& c = *fContext;
+	if (!area.IsValid() || c.offset != BPoint() || area.left < 0 || area.top < 0
+		|| area.right >= c.width || area.bottom >= c.height || c.draws > 2048 - 4)
+		return false;
+	if (!c.reduce) {
+		if (!c.Program(c.reduce, c.reduceLayer, kReduce)
+			|| !c.Program(c.filter, c.filterLayer, kFilter)
+			|| !c.Program(c.expand, c.expandLayer, kExpand))
+			return false;
+	}
+	if (c.expandLayer < 0)
+		return false;
+
+	// Reserve two 1/8-resolution images for all glass in this output.
+	// Clamp to the live rectangle on every pass, even if the previous
+	// filter covered a much larger area.
+	int cols = (area.IntegerWidth() + 8) / 8;
+	int rows = (area.IntegerHeight() + 8) / 8;
+	if (c.cols != (c.width + 7) / 8 || c.rows != (c.height + 7) / 8) {
+		c.cols = (c.width + 7) / 8;
+		c.rows = (c.height + 7) / 8;
+		for (Name& texture : c.scratch) {
+			c.Bind(texture);
+			c.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, c.cols, c.rows, 0, GL_RGBA,
+				GL_UNSIGNED_BYTE, NULL);
+		}
+		if (!c.Check())
+			return false;
+	}
+	auto pass = [&](Name input, Name output, Name program, int location,
+		int x, int y, int z, int w) {
+		c.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, output, 0);
+		c.BindTexture(GL_TEXTURE_2D, input);
+		c.UseProgram(program);
+		c.Uniform4i(location, x, y, z, w);
+		c.DrawArrays(GL_TRIANGLES, 0, 3);
+	};
+	c.source = BRect();
+	c.draws += 4;
+	c.Viewport(0, 0, cols, rows);
+	c.Scissor(0, 0, cols, rows);
+	pass(c.output, c.scratch[0], c.reduce, c.reduceLayer, area.left, area.top,
+		area.right, area.bottom);
+	pass(c.scratch[0], c.scratch[1], c.filter, c.filterLayer, cols - 1, rows - 1, 1, 0);
+	pass(c.scratch[1], c.scratch[0], c.filter, c.filterLayer, cols - 1, rows - 1, 0, 1);
+	c.Viewport(0, 0, c.width, c.height);
+	c.Scissor(area.left, area.top, area.IntegerWidth() + 1, area.IntegerHeight() + 1);
+	pass(c.scratch[0], c.output, c.expand, c.expandLayer, area.left, area.top, cols - 1, rows - 1);
+	return c.Check();
+}
+
+
+bool
 GLESCompositor::Context::Draw(const BRegion& region, int op, uint8 alpha)
 {
 	if (region.CountRects() == 0)
@@ -832,18 +1050,46 @@ GLESCompositor::Shadow(const BRegion& region, const uint8* profile, const BRect*
 bool
 GLESCompositor::Finish()
 {
-	Context& c = *fContext;
-	Handle fence = c.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-	if (!fence) {
-		c.failed = true;
+	if (!_Submit())
+		return false;
+	if (!_Retire(kTimeout)) {
+		// Keep the fence alive. The worker polls it without holding up
+		// callers on the desktop lock, then allows new submissions.
+		fContext->retryAt = system_time() + 1000000;
 		return false;
 	}
-	Name status = c.ClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, kTimeout * 1000);
-	c.DeleteSync(fence);
+	fContext->ready = !fContext->failed;
+	return fContext->ready;
+}
+
+
+bool
+GLESCompositor::_Submit()
+{
+	Context& c = *fContext;
+	c.ready = false;
+	if (Pending() || c.failed)
+		return false;
+	c.fence = c.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	if (!c.fence)
+		c.failed = true;
+	return c.fence != NULL;
+}
+
+
+bool
+GLESCompositor::_Retire(bigtime_t timeout)
+{
+	Context& c = *fContext;
+	Name status = c.ClientWaitSync(c.fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeout * 1000);
+	if (status == GL_TIMEOUT_EXPIRED)
+		return false;
+	c.DeleteSync(c.fence);
+	c.fence = NULL;
 	if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED)
 		c.failed = true;
-	c.ready = c.Check();
-	return c.ready;
+	c.Check();
+	return true;
 }
 
 
@@ -929,7 +1175,7 @@ GLESCompositor::Present(const BRegion& damage, uint32 generation, uint32 pitch, 
 		// The asynchronous copy can still overwrite a CPU repaint.
 		// Disable new submissions and repaint again once it retires.
 		c.lateDamage = damage;
-		c.failed = true;
+		c.retryAt = system_time() + 1000000;
 		return false;
 	}
 	return true;

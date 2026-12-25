@@ -25,6 +25,7 @@
 #include "Window.h"
 #include "WindowBuffer.h"
 #include "Workspace.h"
+#include "compositor/GLESCompositor.h"
 #include "compositor/VulkanCompositor.h"
 
 
@@ -767,12 +768,27 @@ WindowOverview::_LayoutDisplay(Desktop* desktop, BRect display,
 
 bool
 WindowOverview::Draw(RenderingBuffer* target, const std::vector<Window*>& windows,
-	const BRegion& damage, VulkanCompositor* gpu, uint32& commands)
+	const BRegion& damage, VulkanCompositor* gpu, uint32& commands, GLESCompositor* gl)
 {
 	typedef VulkanCompositor GPU;
 	UtilityBitmap* bitmap = fBackdrop->Bitmap();
 	uint32 alpha = uint32(255 * fProgress + 0.5f);
-	if (gpu != NULL) {
+	if (gl) {
+		BRect frame(0, 0, fWidth - 1, fHeight - 1);
+		if (!gl->Surface(INT64_MAX, frame, bitmap->Bits(), bitmap->BytesPerRow(),
+				fRevision, 0, BRect()))
+			return false;
+		if (alpha == 255) {
+			if (!gl->Window(damage, 255))
+				return false;
+		} else {
+			// The transition updates the entire desktop.
+			rgb_color color = {uint8(fDesktopColor >> 16), uint8(fDesktopColor >> 8),
+				uint8(fDesktopColor), 255};
+			if (!gl->Fill(damage, color) || !gl->Scale(frame, frame, alpha))
+				return false;
+		}
+	} else if (gpu != NULL) {
 		uint64 pixels = uint64(fWidth) * fHeight;
 		for (Window* window : windows) {
 			BRect frame = window->BufferInterface()->Buffer().Frame();
@@ -851,12 +867,13 @@ WindowOverview::Draw(RenderingBuffer* target, const std::vector<Window*>& window
 		BRect to(mix(start.left, dst.left), mix(start.top, dst.top),
 			mix(start.right, dst.right), mix(start.bottom, dst.bottom));
 		uint8 opacity = dragged == i ? 128 : 255;
-		if (!DesktopTransition::DrawWindow(target, windows[i], src, to, opacity, gpu, commands))
+		if (!DesktopTransition::DrawWindow(target, windows[i], src, to, opacity, gpu,
+				commands, NULL, gl))
 			return false;
 	}
 	if (dragged >= 0) {
 		return DesktopTransition::DrawWindow(target, windows[dragged], fItems[dragged].source,
-			fDragFrame, 232, gpu, commands);
+			fDragFrame, 232, gpu, commands, NULL, gl);
 	}
 	return true;
 }

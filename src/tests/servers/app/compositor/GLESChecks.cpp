@@ -7,6 +7,7 @@
 #include <string.h>
 #include <vector>
 
+#include "BackdropBlur.h"
 #include "GLESChecks.h"
 #include "GLESCompositor.h"
 
@@ -302,6 +303,142 @@ check_slide(GLESCompositor& gpu, uint32* output)
 }
 
 
+// A preview is a set of independently scaled rectangles. Test the center
+// sample of each pixel, a nonzero crop, fades and a reused window texture.
+static int
+check_scale(GLESCompositor& gpu, uint32* output)
+{
+	const int width = 333, height = 147, pitch = 352;
+	const uint32 background = 0xff2a4591;
+	BRect frame(-13, 27, 178, 131), crop(7, 11, 179, 90);
+	BRect source(4, 42, 161, 113);
+	BRect bounds(0, 0, width - 1, height - 1);
+	std::vector<uint32> bits(203 * 105);
+	for (size_t i = 0; i < bits.size(); i++)
+		bits[i] = 0xff000000 | ((i * 7919) & 0xffffff);
+	int pass = 0;
+	for (BRect dest : {BRect(1, 4, 321, 144), BRect(195, 55, 251, 66),
+			BRect(332, 146, 332, 146)}) {
+		for (uint8 alpha : {255, 232, 128, 1, 0}) {
+			std::fill(output, output + pitch * height, 0xbaadbeef);
+			CHECK(gpu.Begin(width, height, 4));
+			CHECK(gpu.Fill(BRegion(bounds), {42, 69, 145, 255}));
+			CHECK(gpu.Surface(17, frame, bits.data(), 203 * 4, 22, 0, BRect(), crop));
+			CHECK(gpu.Uploaded() == (pass++ ? 0 : 173 * 80 * 4));
+			CHECK(!gpu.Scale(frame, dest, alpha));
+			CHECK(!gpu.Scale(source, BRect(-1, 0, 3, 1), alpha));
+			CHECK(gpu.Scale(source, dest, alpha));
+			CHECK(gpu.Finish());
+			CHECK(gpu.Present(BRegion(bounds), 4, pitch * 4, output));
+			for (int y = 0; y < height; y++) {
+				for (int x = 0; x < pitch; x++) {
+					uint32 expected = x < width ? background : 0xbaadbeef;
+					if (dest.Contains(BPoint(x, y))) {
+						int u = 17 + (2 * (x - int(dest.left)) + 1) * 158
+							/ (2 * (dest.IntegerWidth() + 1));
+						int v = 15 + (2 * (y - int(dest.top)) + 1) * 72
+							/ (2 * (dest.IntegerHeight() + 1));
+						uint32 pixel = bits[203 * v + u];
+						expected = 0xff000000;
+						uint32 a = alpha == 255 ? 256 : alpha;
+						for (int shift = 0; shift < 24; shift += 8) {
+							uint32 value = ((pixel >> shift) & 255) * a
+								+ ((background >> shift) & 255) * (256 - a);
+							expected |= (value >> 8) << shift;
+						}
+					}
+					CHECK(output[y * pitch + x] == expected);
+				}
+			}
+		}
+	}
+	puts("PASS zoom, preview, crop, partial opacity and guard pixels");
+	return 0;
+}
+
+
+static int
+check_blur(GLESCompositor& gpu, uint32* output)
+{
+	const int width = 317, height = 193, pitch = 336;
+	BRect frame(0, 0, width - 1, height - 1);
+	std::vector<uint32> pixels(pitch * height, 0x77baad11);
+	for (int y = 0; y < height; y++) {
+		for (int x = 0; x < width; x++) {
+			unsigned n = y * width + x;
+			pixels[y * pitch + x] = 0xff000000 | ((n * 129791u ^ (n >> 3)) & 0xffffff);
+		}
+	}
+	for (int pass = 0; pass < 2; pass++) {
+		std::vector<uint32> expected(pixels);
+		std::fill(output, output + pitch * height, 0x77baad11);
+		CHECK(gpu.Begin(width, height, 5));
+		CHECK(gpu.Surface(19, frame, pixels.data(), pitch * 4, 31, 0, BRect()));
+		CHECK(gpu.Window(BRegion(frame), 255));
+		CHECK(!gpu.Blur(BRect(-1, 10, 11, 12)));
+		CHECK(!gpu.Blur(BRect(99, 99, width, height)));
+		// Reuse the scratch images across overlapping, partial and
+		// single-cell filters. The next draw must use the original output.
+		for (BRect r : {BRect(9, 5, 282, 138), BRect(32, 81, 316, 192),
+				BRect(0, 0, 0, 0), BRect(16, 7, 21, 144), BRect(110, 1, 290, 8)}) {
+			CHECK(BackdropBlur::Apply(&expected[int(r.top) * pitch + int(r.left)],
+				r.IntegerWidth() + 1, r.IntegerHeight() + 1, pitch * 4));
+			CHECK(gpu.Blur(r));
+		}
+		CHECK(gpu.Fill(BRegion(BRect(121, 90, 123, 90)), {227, 31, 42, 255}));
+		std::fill_n(&expected[90 * pitch + 121], 3, 0xffe31f2a);
+		CHECK(pass == 0 || gpu.Uploaded() == 0);
+		CHECK(gpu.Finish());
+		CHECK(gpu.Present(BRegion(frame), 5, pitch * 4, output));
+		for (size_t i = 0; i < expected.size(); i++) {
+			if (output[i] != expected[i]) {
+				fprintf(stderr, "Blur at %d,%d: 0x%08x expected 0x%08x\n", int(i % pitch),
+					int(i / pitch), unsigned(output[i]), unsigned(expected[i]));
+				return 1;
+			}
+		}
+	}
+	gpu.Trim();
+	CHECK(gpu.ResidentBytes() == 0);
+	puts("PASS overlapping backdrop blur, partial cells, padding and cache trim");
+	return 0;
+}
+
+
+// Leave a real fence outstanding, regardless of how quickly the driver
+// completes a small draw. This exercises the timeout path deterministically.
+class GLESCompletionTest {
+public:
+	static int Run(GLESCompositor& gpu, uint32* output)
+	{
+		BRegion all(BRect(0, 0, 127, 63));
+		CHECK(gpu.Begin(128, 64, 7));
+		CHECK(gpu.Fill(all, {218, 0, 41, 255}));
+		CHECK(gpu._Submit());
+		CHECK(gpu.Pending() && !gpu.Failed());
+		uint64 resident = gpu.ResidentBytes();
+		gpu.Trim();
+		CHECK(resident != 0 && gpu.ResidentBytes() == resident);
+		CHECK(!gpu.Begin(64, 64, 8));
+		CHECK(!gpu.Present(all, 7, 512, output));
+		BRegion repaint(all);
+		bigtime_t deadline = system_time() + 1000000;
+		while (!gpu.CompletedLate(repaint) && system_time() < deadline)
+			snooze(1000);
+		CHECK(!gpu.Pending() && !gpu.Failed() && !repaint.CountRects());
+		CHECK(!gpu.Present(all, 7, 512, output));
+		CHECK(gpu.Begin(128, 64, 8));
+		CHECK(gpu.Fill(all, {41, 0, 218, 255}));
+		CHECK(gpu.Finish());
+		CHECK(gpu.Present(all, 8, 512, output));
+		for (int i = 0; i < 128 * 64; ++i)
+			CHECK(output[i] == 0xff2900da);
+		puts("PASS deferred GLES fence, stale frame rejection and recovery");
+		return 0;
+	}
+};
+
+
 int
 test_gles(bool buffered)
 {
@@ -320,7 +457,10 @@ test_gles(bool buffered)
 		CHECK(check_ramp(gpu, (uint32*)bits) == 0);
 		CHECK(check_growth(gpu, (uint32*)bits) == 0);
 		CHECK(check_slide(gpu, (uint32*)bits) == 0);
+		CHECK(check_scale(gpu, (uint32*)bits) == 0);
+		CHECK(check_blur(gpu, (uint32*)bits) == 0);
 		CHECK(check_resize(gpu, (uint32*)bits) == 0);
+		CHECK(GLESCompletionTest::Run(gpu, (uint32*)bits) == 0);
 	}
 	delete_area(area);
 	return 0;

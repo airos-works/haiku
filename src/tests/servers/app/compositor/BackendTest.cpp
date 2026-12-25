@@ -54,6 +54,19 @@ main(int argc, char** argv)
 			"size", "direct client", "busy", "render", "present"};
 		for (int i = 0; i < CompositorStats::kReasonCount; i++)
 			printf("CPU %s %" B_PRIu64 "\n", names[i], stats.fallback[i]);
+		CompositorEffectStats effects;
+		if (link.Read<CompositorEffectStats>(&effects) == B_OK && effects.version == 1) {
+			auto print = [](const char* name, const CompositorEffectStats::Frames& frames) {
+				printf("%s frames GPU %" B_PRIu64 ", CPU %" B_PRIu64 "\n",
+					name, frames.gpu, frames.cpu);
+			};
+			print("Slide", effects.slide);
+			print("Scale", effects.scale);
+			print("Overview", effects.overview);
+			print("Blur", effects.blur);
+			printf("GLES late completions %" B_PRIu64 ", recovered contexts %" B_PRIu64
+				"\n", effects.lateGLES, effects.recoveredGLES);
+		}
 	}
 	return ok ? 0 : 1;
 }

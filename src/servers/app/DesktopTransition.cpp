@@ -535,7 +535,7 @@ DesktopTransition::ExcludeCovered(BRegion& remaining, const ScaledLayers& scaled
 static bool
 draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect frame,
 	uint64 key, uint64 revision, const BRegion& region, BRect source, BRect destination,
-	uint8 alpha, GPU* gpu, uint32& commands, const BRect* band)
+	uint8 alpha, GPU* gpu, uint32& commands, const BRect* band, GLESCompositor* gl)
 {
 	uint32_t offset = 0;
 	int32 pitch = frame.IntegerWidth() + 1;
@@ -550,6 +550,11 @@ draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect fram
 		BRect to = scaled_rect(r, source, destination);
 		if (!to.IsValid() || (band && !band->Intersects(to)))
 			continue;
+		if (gl) {
+			if (!gl->Scale(r, to, alpha))
+				return false;
+			continue;
+		}
 		int32 sx = r.left - frame.left;
 		int32 sy = r.top - frame.top;
 		int32 width = to.IntegerWidth() + 1;
@@ -614,31 +619,48 @@ draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect fram
 
 bool
 DesktopTransition::DrawWindow(RenderingBuffer* target, Window* window, BRect source,
-	BRect destination, uint8 alpha, GPU* gpu, uint32& commands, const BRect* band)
+	BRect destination, uint8 alpha, GPU* gpu, uint32& commands, const BRect* band,
+	GLESCompositor* gl)
 {
-	const WindowBufferHWInterface* interface = window->BufferInterface();
+	WindowBufferHWInterface* interface = window->BufferInterface();
 	const WindowBuffer& buffer = interface->Buffer();
 	BRect frame = buffer.Frame();
+	if (gl) {
+		// Use the same key as an ordinary window, including across retained
+		// resizes. Only the upload needs to exclude the painter.
+		if (!interface->TryLockExclusiveAccess())
+			return false;
+		bool ready = buffer.InitCheck() == B_OK && gl->Surface(interface->TextureKey(),
+			frame, buffer.PixelAt(frame.left, frame.top), buffer.BytesPerRow(),
+			buffer.HasScreenLayout() ? 0 : interface->Revision(), 0, BRect(),
+			source.OffsetByCopy(-frame.left, -frame.top));
+		interface->UnlockExclusiveAccess();
+		if (!ready)
+			return false;
+	}
 	return draw_scaled(target, buffer.PixelAt(frame.left, frame.top), buffer.BytesPerRow(),
 		frame, buffer.Area(), buffer.HasScreenLayout() ? 0 : interface->Revision(),
-		window->CompositeRegion(), source, destination, alpha, gpu, commands, band);
+		window->CompositeRegion(), source, destination, alpha, gpu, commands, band, gl);
 }
 
 
 bool
 DesktopTransition::Draw(RenderingBuffer* target, const ScaledLayers& scaled,
-	GPU* gpu, uint32& commands, const BRect* band) const
+	GPU* gpu, uint32& commands, const BRect* band, GLESCompositor* gl) const
 {
 	if (fKind == kWorkspace)
 		return gpu == NULL || _Slide(gpu, commands);
 	for (const ScaledLayer& layer : scaled) {
 		if (!DrawWindow(target, layer.window, layer.source, layer.frame, layer.alpha,
-				gpu, commands, band))
+				gpu, commands, band, gl))
 			return false;
 	}
 	if (fKind == kMinimize || fKind == kClose) {
+		if (gl && !gl->Surface(INT64_MAX - 1, fSource, fSnapshot->Bits(),
+				fSnapshot->BytesPerRow(), fRevision, 0, BRect()))
+			return false;
 		return draw_scaled(target, fSnapshot->Bits(), fSnapshot->BytesPerRow(), fSource,
-			kSnapshotKey, fRevision, fRegion, fSource, fFrame, fAlpha, gpu, commands, band);
+			kSnapshotKey, fRevision, fRegion, fSource, fFrame, fAlpha, gpu, commands, band, gl);
 	}
 	return true;
 }

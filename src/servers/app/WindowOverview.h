@@ -15,6 +15,7 @@ class BitmapDrawingEngine;
 class BMessage;
 class BRegion;
 class Desktop;
+class GLESCompositor;
 class RenderingBuffer;
 class VulkanCompositor;
 class Window;
@@ -39,7 +40,7 @@ public:
 			bool				Draw(RenderingBuffer* target,
 									const std::vector<Window*>& windows,
 									const BRegion& damage, VulkanCompositor* gpu,
-									uint32& commands);
+									uint32& commands, GLESCompositor* gl = NULL);
 			bool				Animating() const { return fClosing || fProgress < 1; }
 
 private:

@@ -142,7 +142,7 @@ Compositor::InitCheck() const
 
 
 bool
-Compositor::HasGPU(bool* direct, bool* gles, CompositorStats* stats)
+Compositor::HasGPU(bool* direct, bool* gles, CompositorStats* stats, CompositorEffectStats* effects)
 {
 	BAutolock locker(fLock);
 	if (direct != NULL)
@@ -154,6 +154,8 @@ Compositor::HasGPU(bool* direct, bool* gles, CompositorStats* stats)
 		*stats = fStats;
 		stats->resident = fGLES ? fGLES->ResidentBytes() : fGPU ? fGPU->ResidentBytes() : 0;
 	}
+	if (effects)
+		*effects = fEffects;
 	return fGPU != NULL || glesBackend;
 }
 
@@ -303,26 +305,44 @@ Compositor::_Run()
 {
 	// The ICD may compile a pipeline or probe hardware. Do it here without
 	// any desktop locks, and never in the thread that accepts applications.
+	bool buffered = false;
+	bigtime_t retryAt = B_INFINITE_TIMEOUT;
+	int attempts = 0;
+	auto retryGLES = [&]() {
+		const bigtime_t delays[] = {1000000, 5000000, 30000000};
+		if (attempts < 3)
+			retryAt = system_time() + delays[attempts++];
+	};
+	auto startGLES = [&]() {
+		retryAt = B_INFINITE_TIMEOUT;
+		GLESCompositor* gpu = new(std::nothrow) GLESCompositor;
+		if (gpu && gpu->Init(buffered)) {
+			BAutolock locker(fLock);
+			fGLES = gpu;
+			if (attempts > 0)
+				fEffects.recoveredGLES++;
+			debug_printf("app_server: %s GLES compositor ready\n",
+				buffered ? "buffered" : "V3D");
+		} else {
+			if (gpu && gpu->CanRecover())
+				retryGLES();
+			delete gpu;
+		}
+	};
 	if (fUseGPU) {
 		BString path;
 		fDesktop->HWInterface()->GetAccelerantPath(path);
-		bool buffered = path.EndsWith("/rk3588_display.accelerant");
-		if (buffered || path.EndsWith("/rpi_display.accelerant")) {
-			GLESCompositor* glesBackend = new(std::nothrow) GLESCompositor;
-			if (glesBackend && glesBackend->Init(buffered)) {
-				BAutolock locker(fLock);
-				fGLES = glesBackend;
-				debug_printf("app_server: %s GLES compositor ready\n",
-					buffered ? "buffered" : "V3D");
-			} else
-				delete glesBackend;
-		}
+		buffered = path.EndsWith("/rk3588_display.accelerant");
+		if (buffered || path.EndsWith("/rpi_display.accelerant"))
+			startGLES();
 	}
 	if (fUseGPU && !fGLES) {
 		VulkanCompositor* gpu = new(std::nothrow) VulkanCompositor;
-		if (gpu != NULL && gpu->Init())
+		if (gpu != NULL && gpu->Init()) {
+			retryAt = B_INFINITE_TIMEOUT;
 			_InstallGPU(gpu);
-		else if (gpu != NULL && gpu->CanRecover()) {
+		} else if (gpu != NULL && gpu->CanRecover()) {
+			retryAt = B_INFINITE_TIMEOUT;
 			BAutolock locker(fLock);
 			_RetireGPU(gpu);
 		} else
@@ -335,17 +355,40 @@ Compositor::_Run()
 	while (!fQuit) {
 		// Reuse the damage semaphore for one idle wake. A visible direct
 		// client already wakes us more frequently and keeps its own cadence.
-		bigtime_t trimAt = fTrimAt.load();
 		bigtime_t wait = pollInterval;
 		if (fGLES && fGLES->Pending()) {
+			BAutolock locker(fLock);
 			BRegion repaint;
-			if (fGLES->CompletedLate(repaint))
+			if (fGLES->CompletedLate(repaint)) {
+				fEffects.lateGLES++;
+				if (fTrimAt == B_INFINITE_TIMEOUT)
+					fTrimAt = system_time() + kIdleTrimDelay;
 				Composite(repaint);
-			else
+			} else
 				wait = std::min<bigtime_t>(wait, 100000);
 		}
-		if (wait == B_INFINITE_TIMEOUT && trimAt != B_INFINITE_TIMEOUT)
-			wait = std::max<bigtime_t>(0, trimAt - system_time());
+		if (fGLES && !fGLES->Pending() && fGLES->Failed()) {
+			GLESCompositor* retired;
+			{
+				BAutolock locker(fLock);
+				retired = fGLES;
+				fGLES = NULL;
+				fLastDirect = false;
+			}
+			delete retired;
+			debug_printf("app_server: GLES context failed, using CPU\n");
+			retryGLES();
+		}
+		if (retryAt != B_INFINITE_TIMEOUT) {
+			if (system_time() >= retryAt) {
+				startGLES();
+				continue;
+			}
+			wait = std::min(wait, std::max<bigtime_t>(0, retryAt - system_time()));
+		}
+		bigtime_t trimAt = fTrimAt.load();
+		if (trimAt != B_INFINITE_TIMEOUT)
+			wait = std::min(wait, std::max<bigtime_t>(0, trimAt - system_time()));
 		status_t status = acquire_sem_etc(fWakeSem, 1, B_RELATIVE_TIMEOUT, wait);
 		if (status == B_INTERRUPTED)
 			continue;
@@ -900,16 +943,20 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 			}
 			fBandTarget = target;
 			uint32 commands = 0;
-			if (!useGPU || !fGPU || !fOverview.Draw(target, windows, update, fGPU, commands)
-				|| !_FinishVulkan(update, commands)) {
+			if (useGPU && fGLES && !fGLES->Failed())
+				accelerated = _DrawGLES(update, {}, &windows);
+			if (useGPU && fGPU)
+				accelerated = fOverview.Draw(target, windows, update, fGPU, commands)
+					&& _FinishVulkan(update, commands);
+			if (!accelerated) {
 				if (fGPU && fGPU->Failed()) {
 					interface->UnlockParallelAccess();
 					_FallbackToCPU();
 					return;
 				}
 				fOverview.Draw(target, windows, update, NULL, commands);
-			} else
-				accelerated = true;
+			}
+			fEffects.overview.Count(accelerated);
 			_RecordFrame(start, accelerated);
 			if (!fPendingPresent.CountRects())
 				interface->InvalidateRegion(update);
@@ -986,7 +1033,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	BRegion publish;
 	Glass* cropped = NULL;
 	BRect full;
-	if (useGPU && fGPU && !panel && original.IsValid() && !fSnapPreview.IsValid()) {
+	if (useGPU && (fGPU || fGLES) && !panel && original.IsValid() && !fSnapPreview.IsValid()) {
 		for (Glass& entry : glass) {
 			if (!entry.active)
 				continue;
@@ -1017,18 +1064,10 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	} else if (glass.empty() && fTransition.Active())
 		fTransition.ExcludeCovered(remaining, scaled);
 	_BuildLayers(target, remaining, glass.empty() ? NULL : &glass);
-	if (useGPU && fGLES && !fGLES->Failed()
-		&& (!fTransition.Active() || fTransition.Sliding()) && scaled.empty()
-		&& !panel && glass.empty() && !fSnapPreview.IsValid()
-		&& _DrawGLES(screenDamage)) {
-		accelerated = true;
-		if (!fGLES->Buffered()) {
-			fPendingPresent = screenDamage;
-			fPendingRetrace = -1;
-		} else
-			fLastDirect = false;
-		fTrimAt = system_time() + kIdleTrimDelay;
-	} else if (useGPU && fGPU && _DrawVulkan(cropped ? publish : screenDamage, scaled)) {
+	const BRegion& damageToPresent = cropped ? publish : screenDamage;
+	if (useGPU && ((fGLES && !fGLES->Failed() && !fSnapPreview.IsValid()
+			&& _DrawGLES(damageToPresent, scaled))
+		|| (fGPU && _DrawVulkan(damageToPresent, scaled)))) {
 		accelerated = true;
 		if (cropped)
 			screenDamage = publish;
@@ -1048,6 +1087,12 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		_DrawGlassBands(screenDamage, remaining, scaled);
 		_DrawSnapPreview(target, NULL);
 	}
+	if (fTransition.Sliding())
+		fEffects.slide.Count(accelerated);
+	else if (fTransition.Active() || !scaled.empty())
+		fEffects.scale.Count(accelerated);
+	if (!glass.empty())
+		fEffects.blur.Count(accelerated);
 	_RecordFrame(start, accelerated);
 	if (!fPendingPresent.CountRects())
 		interface->InvalidateRegion(screenDamage);
@@ -2243,7 +2288,8 @@ Compositor::_DrawShadow(const BandTarget& target, Window* window,
 // Keep GL on its context thread. In particular, a synchronous airShot
 // capture can force a CPU redraw while a frame is waiting for retrace.
 bool
-Compositor::_DrawGLES(const BRegion& damage)
+Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLayers& scaled,
+	const std::vector<Window*>* overview)
 {
 	fReason = find_thread(NULL) != fThread
 		? CompositorStats::kSynchronous : CompositorStats::kDisplay;
@@ -2255,7 +2301,7 @@ Compositor::_DrawGLES(const BRegion& damage)
 	// If an idle direct client's edge repaint is still queued, let a
 	// new view update join its CPU flush. Submitting to GLES here can
 	// cost a second blank after waiting for the first copy to finish.
-	bool joinFlush = fNextDirectPoll != 0 && !fTransition.Active();
+	bool joinFlush = fNextDirectPoll != 0 && !fTransition.Active() && !overview;
 	if (!gpu.Buffered()
 		&& !fDesktop->HWInterface()->CanPresentDirect(generation, joinFlush, damage, NULL))
 		return false;
@@ -2270,8 +2316,18 @@ Compositor::_DrawGLES(const BRegion& damage)
 	const int64 maxPixels = 1920 * 1080;
 	fReason = CompositorStats::kSize;
 	bool slide = fTransition.Sliding();
-	if (!slide && (pixels < 128 * 128 || pixels > maxPixels))
+	bool transformed = overview || fTransition.Active() || !scaled.empty();
+	for (size_t i = 0; !transformed && i < fBandLayerCount; i++)
+		transformed = fLayers[i]->blur.IsValid();
+	if ((!transformed && pixels < 128 * 128) || (!slide && pixels > maxPixels))
 		return false;
+	uint32 commands = 0;
+	if (overview) {
+		fReason = CompositorStats::kRender;
+		return gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), generation)
+			&& fOverview.Draw(fBandTarget, *overview, damage, NULL, commands, &gpu)
+			&& _FinishGLES(damage, generation);
+	}
 	// After slow workspace setup, avoid a cold multi-megabyte upload
 	// when the slide is already due to finish.
 	if (slide && pixels > maxPixels && fTransition.SlideOverdue())
@@ -2282,7 +2338,7 @@ Compositor::_DrawGLES(const BRegion& damage)
 			continue;
 		const WindowBuffer& buffer = layer.window->BufferInterface()->Buffer();
 		BRect crop = layer.region.Frame();
-		if (buffer.HasScreenLayout()) {
+		if (!transformed && buffer.HasScreenLayout()) {
 			fReason = CompositorStats::kDirectClient;
 			return false;
 		}
@@ -2326,6 +2382,8 @@ Compositor::_DrawGLES(const BRegion& damage)
 		return false;
 	for (size_t i = fBandLayerCount; i-- > 0;) {
 		const Layer& layer = *fLayers[i];
+		if (layer.blur.IsValid() && !gpu.Blur(layer.blur))
+			return false;
 		const WindowShape& shape = layer.window->Shape();
 		if (layer.shadow.CountRects()) {
 			bool glow = shape.IsGlow();
@@ -2414,8 +2472,26 @@ Compositor::_DrawGLES(const BRegion& damage)
 		} else if (!draw(interface->TextureKey(), large ? visible : BRect()))
 			return false;
 	}
-	return gpu.Finish() && (!gpu.Buffered()
-		|| gpu.Present(damage, generation, fBandTarget->BytesPerRow(), fBandTarget->Bits()));
+	return fTransition.Draw(fBandTarget, scaled, NULL, commands, NULL, &gpu)
+		&& _FinishGLES(damage, generation);
+}
+
+
+bool
+Compositor::_FinishGLES(const BRegion& damage, uint32 generation)
+{
+	if (!fGLES->Finish())
+		return false;
+	if (fGLES->Buffered()) {
+		if (!fGLES->Present(damage, generation, fBandTarget->BytesPerRow(), fBandTarget->Bits()))
+			return false;
+		fLastDirect = false;
+	} else {
+		fPendingPresent = damage;
+		fPendingRetrace = -1;
+	}
+	fTrimAt = system_time() + kIdleTrimDelay;
+	return true;
 }
 
 

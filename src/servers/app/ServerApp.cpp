@@ -4138,10 +4138,13 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			bool direct = false;
 			bool gles = false;
 			CompositorStats stats;
-			fLink.Attach<bool>(compositor != NULL && compositor->HasGPU(&direct, &gles, &stats));
+			CompositorEffectStats effects;
+			fLink.Attach<bool>(compositor != NULL
+				&& compositor->HasGPU(&direct, &gles, &stats, &effects));
 			fLink.Attach<bool>(direct);
 			fLink.Attach<bool>(gles);
 			fLink.Attach<CompositorStats>(stats);
+			fLink.Attach<CompositorEffectStats>(effects);
 			fLink.Flush();
 			break;
 		}
