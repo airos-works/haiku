@@ -35,6 +35,9 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 	}
 }
 
+# (also for collecting the strings that can be translated)
+UseBuildFeatureHeaders jasper ;
+
 DoCatalogs JPEG2000Translator :
 	x-vnd.Haiku-JPEG2000Translator
 	:

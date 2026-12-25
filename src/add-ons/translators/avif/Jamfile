@@ -29,6 +29,9 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 	}
 }
 
+# (also for collecting the strings that can be translated)
+UseBuildFeatureHeaders libavif ;
+
 DoCatalogs AVIFTranslator :
 	x-vnd.Haiku-AVIFTranslator
 	:
