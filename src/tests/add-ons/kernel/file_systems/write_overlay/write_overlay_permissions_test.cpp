@@ -4,6 +4,7 @@
 
 // Run on both writable BFS and live images. Checking stat() alone misses
 // an overlay that reports the right bits but grants access unconditionally.
+// The directory to use can be given, it is /tmp otherwise.
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -13,6 +14,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <fs_attr.h>
+#include <TypeConstants.h>
+
+#include <syscalls.h>
+
 
 #define CHECK(expression) do { if (!(expression)) { \
 	fprintf(stderr, "line %d: %s failed\n", __LINE__, #expression); \
@@ -21,6 +27,45 @@
 
 static const uid_t kOtherUser = 1000;
 static const gid_t kOtherGroup = 1000;
+
+
+// Attributes have the permissions of their file.
+static int
+CheckAttributes()
+{
+	int secret = open("scratch/secret", O_RDONLY);
+	CHECK(secret < 0 && errno == EACCES);
+	CHECK(fs_open_attr("scratch/secret", "test", B_STRING_TYPE, O_RDONLY) < 0);
+
+	int shared = open("shared", O_RDONLY);
+	CHECK(shared >= 0);
+	int own = open("scratch/own", O_CREAT | O_EXCL | O_RDWR, 0600);
+	CHECK(own >= 0);
+
+	char buffer[8];
+	attr_info info;
+	CHECK(fs_read_attr(shared, "test", B_STRING_TYPE, 0, buffer, 8) == 6);
+	CHECK(fs_write_attr(shared, "test", B_STRING_TYPE, 0, "x", 1) < 0);
+	CHECK(fs_fopen_attr(shared, "test", B_STRING_TYPE, O_WRONLY) < 0);
+	CHECK(fs_fopen_attr(shared, "test", B_STRING_TYPE, O_RDWR) < 0);
+	CHECK(fs_fopen_attr(shared, "new", B_STRING_TYPE,
+		O_CREAT | O_WRONLY) < 0);
+	CHECK(fs_remove_attr(shared, "test") != 0);
+	CHECK(fs_stat_attr(shared, "test", &info) == 0 && info.size == 6);
+	CHECK(fs_stat_attr(shared, "new", &info) != 0);
+
+	CHECK(fs_write_attr(own, "own", B_STRING_TYPE, 0, "own", 3) == 3);
+	CHECK(_kern_rename_attr(shared, "test", own, "test") != B_OK);
+	CHECK(_kern_rename_attr(shared, "test", shared, "new") != B_OK);
+	CHECK(_kern_rename_attr(own, "own", shared, "own") != B_OK);
+	CHECK(fs_stat_attr(shared, "test", &info) == 0 && info.size == 6);
+	CHECK(fs_stat_attr(own, "own", &info) == 0 && info.size == 3);
+	CHECK(fs_remove_attr(own, "own") == 0);
+
+	CHECK(close(own) == 0 && close(shared) == 0);
+	CHECK(unlink("scratch/own") == 0);
+	return 0;
+}
 
 
 static int
@@ -51,14 +96,27 @@ CheckOtherUser()
 	fd = open("scratch/own", O_RDWR);
 	CHECK(fd >= 0 && close(fd) == 0);
 	CHECK(unlink("scratch/own") == 0);
+	return CheckAttributes();
+}
+
+
+static int
+WriteAttribute(const char* file)
+{
+	int fd = open(file, O_RDWR);
+	CHECK(fd >= 0);
+	CHECK(fs_write_attr(fd, "test", B_STRING_TYPE, 0, "value", 6) == 6);
+	CHECK(close(fd) == 0);
 	return 0;
 }
 
 
 int
-main()
+main(int argc, char** argv)
 {
-	char path[] = "/tmp/overlay-permissions-XXXXXX";
+	const char* directory = argc > 1 ? argv[1] : "/tmp";
+	char path[256];
+	snprintf(path, sizeof(path), "%s/overlay-permissions-XXXXXX", directory);
 	CHECK(mkdtemp(path) != NULL && chdir(path) == 0);
 	umask(0);
 	CHECK(chmod(".", 0755) == 0);
@@ -71,6 +129,9 @@ main()
 	CHECK(close(creat("private/public", 0644)) == 0);
 	CHECK(close(creat("database", 0600)) == 0);
 	CHECK(close(creat("shared", 0644)) == 0);
+	CHECK(close(creat("scratch/secret", 0600)) == 0);
+	CHECK(WriteAttribute("shared") == 0);
+	CHECK(WriteAttribute("scratch/secret") == 0);
 
 	pid_t child = fork();
 	CHECK(child >= 0);
@@ -80,8 +141,10 @@ main()
 	CHECK(waitpid(child, &status, 0) == child);
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	CHECK(unlink("private/public") == 0 && unlink("database") == 0);
-	CHECK(unlink("shared") == 0 && rmdir("scratch") == 0);
-	CHECK(rmdir("private") == 0 && chdir("/tmp") == 0 && rmdir(path) == 0);
-	puts("PASS cross-user file and directory access and creator ownership");
+	CHECK(unlink("shared") == 0 && unlink("scratch/secret") == 0);
+	CHECK(rmdir("scratch") == 0);
+	CHECK(rmdir("private") == 0 && chdir("/") == 0 && rmdir(path) == 0);
+	puts("PASS cross-user file, directory and attribute access and creator "
+		"ownership");
 	return 0;
 }

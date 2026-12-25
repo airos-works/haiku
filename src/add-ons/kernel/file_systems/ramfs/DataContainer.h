@@ -36,11 +36,24 @@ public:
 							 size_t *bytesWritten);
 
 private:
+	struct io_page {
+		vm_page*	page;
+		bool		needsClearing;
+			// new, and still has what was in the memory before
+	};
+
 	inline bool _RequiresCacheMode(size_t size);
 	inline bool _IsCacheMode() const;
 	status_t _SwitchToCacheMode();
-	status_t _DoCacheIO(off_t offset, uint8* buffer, ssize_t length,
-		size_t* bytesProcessed, bool isWrite, bool retriesAllowed = true);
+	void _ClearLastPage();
+	status_t _DoCacheIO(off_t offset, uint8* buffer, size_t length,
+		size_t* _bytesProcessed, bool isWrite);
+	status_t _CopyPages(off_t offset, uint8* buffer, size_t length,
+		size_t* _bytesProcessed, bool isWrite);
+	void _GetPagesForRead(off_t offset, size_t count, io_page* pages);
+	void _GetPagesForWrite(off_t offset, size_t length, size_t count,
+		io_page* pages);
+	void _PutPages(size_t count, io_page* pages);
 
 	inline int32 _CountBlocks() const;
 

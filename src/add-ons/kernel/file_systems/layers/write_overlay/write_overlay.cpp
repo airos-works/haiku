@@ -137,6 +137,10 @@ struct open_cookie {
 	OverlayInode *	node;
 	int				open_mode;
 	void *			super_cookie;
+	fs_vnode		super_vnode;
+		// Whose cookie that is, ops is NULL if there is none. An attribute can
+		// move to another file, or stop using the volume below, while it is
+		// open.
 };
 
 
@@ -206,7 +210,6 @@ public:
 		fs_volume *			Volume() { return fVolume->Volume(); }
 		fs_volume *			SuperVolume() { return fVolume->SuperVolume(); }
 
-		void				SetSuperVnode(fs_vnode *superVnode);
 		fs_vnode *			SuperVnode() { return &fSuperVnode; }
 
 		void				SetInodeNumber(ino_t inodeNumber);
@@ -217,6 +220,7 @@ public:
 		status_t			Unlink();
 		status_t			CreateCache();
 
+		status_t			DetachAttribute();
 		void				AcquireAttributeRef();
 		void				ReleaseAttributeRef();
 		void				AttributeRemoved();
@@ -272,7 +276,8 @@ public:
 		status_t			AddEntry(overlay_dirent *entry,
 								bool attribute = false,
 								int replaceKind = ANY_ENTRY);
-		void				RestoreEntry(overlay_dirent *entry);
+		void				RestoreEntry(overlay_dirent *entry,
+								bool attribute = false);
 		status_t			RemoveEntry(const char *name,
 								overlay_dirent **entry, bool attribute = false,
 								int kind = ANY_ENTRY);
@@ -702,14 +707,6 @@ OverlayInode::InitCheck()
 
 
 void
-OverlayInode::SetSuperVnode(fs_vnode *superVnode)
-{
-	RecursiveLocker locker(fLock);
-	fSuperVnode = *superVnode;
-}
-
-
-void
 OverlayInode::SetInodeNumber(ino_t inodeNumber)
 {
 	RecursiveLocker locker(fLock);
@@ -840,6 +837,48 @@ OverlayInode::CreateCache()
 
 	vfs_replace_vnode_cache(vnode, cache);
 	fCache = cache;
+	return B_OK;
+}
+
+
+/*!	To be called before an attribute gets another name or file: the volume below
+	only knows it under the old one. Brings its data here, and makes it one of
+	those that have never been there. Who has it open can go on using it.
+*/
+status_t
+OverlayInode::DetachAttribute()
+{
+	RecursiveLocker locker(fLock);
+	if (fIsVirtual)
+		return B_OK;
+
+	status_t status = _PopulateStat();
+	if (status != B_OK)
+		return status;
+
+	if (_ReadsOriginal()) {
+		open_cookie cookie;
+		cookie.super_vnode = fSuperVnode;
+		status = fSuperVnode.ops->open_attr(SuperVolume(), &fSuperVnode, fName,
+			O_RDONLY, &cookie.super_cookie);
+		if (status != B_OK)
+			return status;
+
+		status = _LoadOriginal(&cookie);
+
+		if (fSuperVnode.ops->close_attr != NULL) {
+			fSuperVnode.ops->close_attr(SuperVolume(), &fSuperVnode,
+				cookie.super_cookie);
+		}
+		if (fSuperVnode.ops->free_attr_cookie != NULL) {
+			fSuperVnode.ops->free_attr_cookie(SuperVolume(), &fSuperVnode,
+				cookie.super_cookie);
+		}
+		if (status != B_OK)
+			return status;
+	}
+
+	fIsVirtual = true;
 	return B_OK;
 }
 
@@ -1135,6 +1174,7 @@ OverlayInode::Open(int openMode, void **_cookie)
 	cookie->open_mode = openMode;
 	cookie->node = this;
 	cookie->super_cookie = NULL;
+	cookie->super_vnode.ops = NULL;
 	*_cookie = cookie;
 
 	if (!fIsVirtual
@@ -1185,6 +1225,7 @@ OverlayInode::Open(int openMode, void **_cookie)
 		return result;
 	}
 
+	cookie->super_vnode = fSuperVnode;
 	return B_OK;
 }
 
@@ -1192,16 +1233,17 @@ OverlayInode::Open(int openMode, void **_cookie)
 status_t
 OverlayInode::Close(void *_cookie)
 {
-	if (fIsVirtual)
+	open_cookie *cookie = (open_cookie *)_cookie;
+	fs_vnode *superVnode = &cookie->super_vnode;
+	if (superVnode->ops == NULL)
 		return B_OK;
 
-	open_cookie *cookie = (open_cookie *)_cookie;
 	if (fIsAttribute) {
-		return fSuperVnode.ops->close_attr(SuperVolume(), &fSuperVnode,
+		return superVnode->ops->close_attr(SuperVolume(), superVnode,
 			cookie->super_cookie);
 	}
 
-	return fSuperVnode.ops->close(SuperVolume(), &fSuperVnode,
+	return superVnode->ops->close(SuperVolume(), superVnode,
 		cookie->super_cookie);
 }
 
@@ -1211,13 +1253,14 @@ OverlayInode::FreeCookie(void *_cookie)
 {
 	status_t result = B_OK;
 	open_cookie *cookie = (open_cookie *)_cookie;
-	if (!fIsVirtual) {
+	fs_vnode *superVnode = &cookie->super_vnode;
+	if (superVnode->ops != NULL) {
 		if (fIsAttribute) {
-			result = fSuperVnode.ops->free_attr_cookie(SuperVolume(),
-				&fSuperVnode, cookie->super_cookie);
+			result = superVnode->ops->free_attr_cookie(SuperVolume(),
+				superVnode, cookie->super_cookie);
 		} else {
-			result = fSuperVnode.ops->free_cookie(SuperVolume(),
-				&fSuperVnode, cookie->super_cookie);
+			result = superVnode->ops->free_cookie(SuperVolume(),
+				superVnode, cookie->super_cookie);
 		}
 	}
 
@@ -1247,8 +1290,9 @@ OverlayInode::_ReadOriginal(void *_cookie, off_t position, void *buffer,
 		return B_BAD_VALUE;
 
 	if (fIsAttribute) {
-		return fSuperVnode.ops->read_attr(SuperVolume(), &fSuperVnode,
-			cookie->super_cookie, position, buffer, length);
+		return cookie->super_vnode.ops->read_attr(SuperVolume(),
+			&cookie->super_vnode, cookie->super_cookie, position, buffer,
+			length);
 	}
 	return fSuperVnode.ops->read(SuperVolume(), &fSuperVnode,
 		cookie->super_cookie, position, buffer, length);
@@ -2198,10 +2242,13 @@ OverlayInode::AddEntry(overlay_dirent *entry, bool attribute, int replaceKind)
 // RemoveEntry() kept the slot and the volume entry lock excludes other
 // mutations while a rename is in progress.
 void
-OverlayInode::RestoreEntry(overlay_dirent *entry)
+OverlayInode::RestoreEntry(overlay_dirent *entry, bool attribute)
 {
 	RecursiveLocker locker(fLock);
-	fDirents[fDirentCount++] = entry;
+	if (attribute)
+		fAttributeDirents[fAttributeDirentCount++] = entry;
+	else
+		fDirents[fDirentCount++] = entry;
 }
 
 
@@ -3292,41 +3339,54 @@ overlay_rename_attr(fs_volume *volume, fs_vnode *vnode,
 	TRACE("rename attr: \"%s\" -> \"%s\"\n", fromName, toName);
 	OverlayInode *fromNode = (OverlayInode *)vnode->private_node;
 	OverlayInode *toNode = (OverlayInode *)toVnode->private_node;
-	overlay_dirent *entry = NULL;
+	RecursiveLocker entryLocker(
+		((OverlayVolume *)volume->private_volume)->entryLock);
 
-	status_t result = toNode->CheckAccess(W_OK);
+	status_t result = fromNode->CheckAccess(W_OK);
+	if (result == B_OK)
+		result = toNode->CheckAccess(W_OK);
 	if (result != B_OK)
 		return result;
+
+	// Everything that can fail easily comes before the entry is moved.
+	OverlayInode *node = NULL;
+	result = fromNode->LookupAttribute(fromName, &node);
+	if (result != B_OK)
+		return result;
+	if (fromNode == toNode && strcmp(fromName, toName) == 0) {
+		node->ReleaseAttributeRef();
+		return B_OK;
+	}
+
+	result = node->DetachAttribute();
+	node->ReleaseAttributeRef();
+		// (the entry keeps it: we have the lock for changes of entries)
+	if (result != B_OK)
+		return result;
+
+	char *newName = strdup(toName);
+	if (newName == NULL)
+		return B_NO_MEMORY;
+
+	overlay_dirent *entry = NULL;
 	result = fromNode->RemoveEntry(fromName, &entry, true);
-	if (result != B_OK)
+	if (result != B_OK) {
+		free(newName);
 		return result;
+	}
 
 	char *oldName = entry->name;
-	entry->name = strdup(toName);
-	if (entry->name == NULL) {
-		entry->name = oldName;
-		if (fromNode->AddEntry(entry, true) != B_OK)
-			entry->dispose_attribute(volume, fromNode->InodeNumber());
-
-		return B_NO_MEMORY;
-	}
-
+	entry->name = newName;
 	result = toNode->AddEntry(entry, true);
 	if (result != B_OK) {
-		free(entry->name);
 		entry->name = oldName;
-		if (fromNode->AddEntry(entry, true) != B_OK)
-			entry->dispose_attribute(volume, fromNode->InodeNumber());
-
+		fromNode->RestoreEntry(entry, true);
+		free(newName);
 		return result;
 	}
 
-	OverlayInode *node = entry->node;
-	if (node == NULL)
-		return B_ERROR;
-
+	entry->inode_number = toNode->InodeNumber();
 	node->SetName(entry->name);
-	node->SetSuperVnode(toNode->SuperVnode());
 	node->SetInodeNumber(toNode->InodeNumber());
 
 	notify_attribute_changed(volume->id, -1, fromNode->InodeNumber(), fromName,
@@ -3515,7 +3575,10 @@ overlay_sync(fs_volume *volume)
 	TRACE_VOLUME("relaying volume op: sync\n");
 	if (volume->super_volume->ops->sync != NULL)
 		return volume->super_volume->ops->sync(volume->super_volume);
-	return B_UNSUPPORTED;
+
+	// Nothing to write (a read-only file system has no such hook). An error
+	// would keep the volume from being unmounted.
+	return B_OK;
 }
 
 
