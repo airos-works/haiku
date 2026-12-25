@@ -1198,8 +1198,15 @@ Journal::_FlushLog(bool canWait, bool flushBlocks)
 
 	// If the transaction is too large, only the part before its sub transaction
 	// is written, and the rest is left for another round.
-	while (fUnwrittenTransactions != 0 && _FullTransactionSize() != 0) {
+	size_t size;
+	while (fUnwrittenTransactions != 0 && (size = _FullTransactionSize()) != 0) {
 		status = _WriteTransactionToLog();
+		if (status == B_OK && fUnwrittenTransactions != 0
+			&& _FullTransactionSize() >= size) {
+			// Nothing was written: there is nothing before the sub transaction,
+			// and that alone is too large.
+			status = B_BUFFER_OVERFLOW;
+		}
 		if (status != B_OK) {
 			ERROR("Journal::_FlushLog(): Failed flushing transaction: %s\n",
 				strerror(status));
