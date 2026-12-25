@@ -1736,6 +1736,17 @@ VMCache::_RemoveConsumer(VMCache* consumer)
 	Lock();
 	consumers.Remove(consumer);
 	consumer->source = NULL;
+
+	if (type == CACHE_TYPE_VNODE) {
+		// Our store reference keeps the vnode, and that has a reference to this
+		// cache itself. So the consumer's can go right now, which saves locking
+		// the cache again: all programs that end at the same time want the lock
+		// of the libraries they shared.
+		ReleaseRefAndUnlock();
+		ReleaseStoreRef();
+		return;
+	}
+
 	Unlock();
 
 	// Release the store ref without holding the cache lock, as calling into

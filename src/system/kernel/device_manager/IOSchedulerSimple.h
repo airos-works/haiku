@@ -56,7 +56,8 @@ private:
 			struct Stall;
 
 			void				_Finisher();
-			bool				_RequestDone(IORequest* request);
+			bool				_RequestDone(IORequest* request,
+									IORequest** _toNotify = NULL);
 			void				_FinishAbortedRequests();
 			bool				_FinisherWorkPending();
 			off_t				_ComputeRequestOwnerBandwidth(

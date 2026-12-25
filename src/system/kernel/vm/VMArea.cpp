@@ -13,11 +13,11 @@
 #include <new>
 
 #include <heap.h>
+#include <util/AutoLock.h>
 #include <vm/VMAddressSpace.h>
 
 
-rw_lock VMAreas::sLock = RW_LOCK_INITIALIZER("areas tree");
-VMAreasTree VMAreas::sTree;
+VMAreas::Table VMAreas::sTables[kTableCount];
 static area_id sNextAreaID = 1;
 
 
@@ -227,7 +227,10 @@ VMArea::AddWaiterIfWired(VMAreaUnwiredWaiter* waiter, addr_t base, size_t size,
 /*static*/ status_t
 VMAreas::Init()
 {
-	new(&sTree) VMAreasTree;
+	for (uint32 i = 0; i < kTableCount; i++) {
+		rw_lock_init(&sTables[i].lock, "areas tree");
+		new(&sTables[i].tree) VMAreasTree;
+	}
 	return B_OK;
 }
 
@@ -235,9 +238,9 @@ VMAreas::Init()
 /*static*/ VMArea*
 VMAreas::Lookup(area_id id)
 {
-	ReadLock();
+	ReadLock(id);
 	VMArea* area = LookupLocked(id);
-	ReadUnlock();
+	ReadUnlock(id);
 	return area;
 }
 
@@ -245,22 +248,25 @@ VMAreas::Lookup(area_id id)
 /*static*/ area_id
 VMAreas::Find(const char* name)
 {
-	ReadLock();
-
+	// Of several areas with the name, the one with the lowest ID (which most
+	// often is the oldest one).
 	area_id id = B_NAME_NOT_FOUND;
 
-	// TODO: Iterating through the whole table can be very slow and the whole
-	// time we're holding the lock! Use a second hash table!
+	// TODO: Iterating through all tables can be very slow! Use a second hash
+	// table!
 
-	for (VMAreasTree::Iterator it = sTree.GetIterator();
-			VMArea* area = it.Next();) {
-		if (strcmp(area->name, name) == 0) {
-			id = area->id;
-			break;
+	for (uint32 i = 0; i < kTableCount; i++) {
+		ReadLocker locker(sTables[i].lock);
+		for (VMAreasTree::Iterator it = sTables[i].tree.GetIterator();
+				VMArea* area = it.Next();) {
+			if (id >= 0 && area->id > id)
+				break;
+			if (strcmp(area->name, name) == 0) {
+				id = area->id;
+				break;
+			}
 		}
 	}
-
-	ReadUnlock();
 
 	return id;
 }
@@ -269,17 +275,35 @@ VMAreas::Find(const char* name)
 /*static*/ status_t
 VMAreas::Insert(VMArea* area)
 {
-	WriteLock();
-	status_t status = sTree.Insert(area);
-	WriteUnlock();
-	return status;
+	Table& table = _TableFor(area->id);
+	WriteLocker locker(table.lock);
+	return table.tree.Insert(area);
 }
 
 
 /*static*/ void
 VMAreas::Remove(VMArea* area)
 {
-	WriteLock();
-	sTree.Remove(area);
-	WriteUnlock();
+	Table& table = _TableFor(area->id);
+	WriteLocker locker(table.lock);
+	table.tree.Remove(area);
+}
+
+
+/*!	For debugger commands: returns the area with the next higher ID, the first
+	one for \c NULL. Doesn't lock anything.
+*/
+/*static*/ VMArea*
+VMAreas::DebugNext(VMArea* area)
+{
+	const area_id id = area != NULL ? area->id + 1 : 0;
+
+	VMArea* next = NULL;
+	for (uint32 i = 0; i < kTableCount; i++) {
+		VMArea* candidate = sTables[i].tree.FindClosest(id, false);
+		if (candidate != NULL && (next == NULL || candidate->id < next->id))
+			next = candidate;
+	}
+
+	return next;
 }

@@ -214,31 +214,47 @@ struct VMAreasTreeDefinition {
 typedef AVLTree<VMAreasTreeDefinition> VMAreasTree;
 
 
+/*!	All areas by ID. Every thread's stack and every mapping of a program goes
+	in here and out again. With one table and one lock all of them would wait
+	for each other, so there are several, and the ID says which one: IDs are
+	given out one after the other, so that they spread evenly.
+	Nothing else may be locked with the lock of a table held, not even another
+	table.
+*/
 struct VMAreas {
 	static	status_t			Init();
 
-	static	status_t			ReadLock()
-									{ return rw_lock_read_lock(&sLock); }
-	static	void				ReadUnlock()
-									{ rw_lock_read_unlock(&sLock); }
-	static	status_t			WriteLock()
-									{ return rw_lock_write_lock(&sLock); }
-	static	void				WriteUnlock()
-									{ rw_lock_write_unlock(&sLock); }
+	static	status_t			ReadLock(area_id id)
+									{ return rw_lock_read_lock(
+										&_TableFor(id).lock); }
+	static	void				ReadUnlock(area_id id)
+									{ rw_lock_read_unlock(
+										&_TableFor(id).lock); }
 
 	static	VMArea*				LookupLocked(area_id id)
-									{ return sTree.Find(id); }
+									{ return _TableFor(id).tree.Find(id); }
 	static	VMArea*				Lookup(area_id id);
 	static	area_id				Find(const char* name);
 	static	status_t			Insert(VMArea* area);
 	static	void				Remove(VMArea* area);
 
-	static	VMAreasTree::Iterator GetIterator()
-									{ return sTree.GetIterator(); }
+	static	VMArea*				DebugNext(VMArea* area);
 
 private:
-	static	rw_lock				sLock;
-	static	VMAreasTree			sTree;
+	struct CACHE_LINE_ALIGN Table {
+		rw_lock					lock;
+		VMAreasTree				tree;
+	};
+
+	static const uint32			kTableCount = 32;
+
+private:
+	static	Table&				_TableFor(area_id id)
+									{ return sTables[
+										(uint32)id % kTableCount]; }
+
+private:
+	static	Table				sTables[kTableCount];
 };
 
 

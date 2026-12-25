@@ -49,6 +49,11 @@ static const bigtime_t kModifiedQuotaTimeout = 10 * 1000 * 1000;
 
 // cached pages a read copies with one round trip of the cache's lock
 #define COPY_RUN_PAGES		16
+
+// A read of no more than this copies with the cache locked (the headers of a
+// program or library fit).
+static const size_t kFewBytes = 768;
+
 #define LAST_ACCESSES		3
 
 // read-ahead: the first window of a sequential stream, its growth limit,
@@ -807,6 +812,36 @@ satisfy_cache_io(file_cache_ref* ref, cache_func function,
 }
 
 
+/*!	Copies a few bytes of a cached page to the buffer. The cache must be locked
+	and is unlocked. The start of each program and library is read by everybody
+	who starts it: this way the page is not busy meanwhile, so that nobody has to
+	wait for it, and the cache is locked only once.
+	(Not inlined, for the size of the stack frame.)
+*/
+static __attribute__((noinline)) status_t
+read_few_bytes_and_unlock(VMCache* cache, vm_page* page, int32 pageOffset,
+	addr_t buffer, size_t bytes)
+{
+	ASSERT(bytes <= kFewBytes);
+
+	// The buffer could be a mapping of this very file, so that it can't be
+	// accessed with the cache locked.
+	char copy[kFewBytes];
+	status_t status = vm_memcpy_from_physical(copy,
+		(phys_addr_t)page->PhysicalPageNumber() * B_PAGE_SIZE + pageOffset,
+		bytes, false);
+	vm_page_mark_cached_page_used(page);
+	cache->Unlock();
+
+	if (status != B_OK)
+		return status;
+	if (IS_USER_ADDRESS(buffer))
+		return user_memcpy((void*)buffer, copy, bytes);
+	memcpy((void*)buffer, copy, bytes);
+	return B_OK;
+}
+
+
 static status_t
 do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 	size_t* _size, bool doWrite)
@@ -950,6 +985,15 @@ do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 			}
 		}
 
+		if (page != NULL && !doWrite && useBuffer && bytesLeft <= kFewBytes
+			&& bytesLeft <= size_t(B_PAGE_SIZE - pageOffset)) {
+			// a small read, or the end of a larger one
+			locker.Detach();
+			status = read_few_bytes_and_unlock(cache, page, pageOffset, buffer,
+				bytesLeft);
+			return status == B_OK ? B_OK : partial(status);
+		}
+
 		if (page != NULL && !doWrite && useBuffer) {
 			// A read copies a run of cached pages with one round trip of the
 			// cache's lock: one page at a time, concurrent readers of the
@@ -1011,13 +1055,7 @@ do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 				vm_page* runPage = run[i];
 				cache->MarkPageUnbusy(runPage);
 
-				// requeue it, so that the queue roughly remains LRU sorted
-				if (runPage->State() == PAGE_STATE_CACHED
-					|| runPage->State() == PAGE_STATE_MODIFIED) {
-					DEBUG_PAGE_ACCESS_START(runPage);
-					vm_page_requeue(runPage, true, NULL);
-					DEBUG_PAGE_ACCESS_END(runPage);
-				}
+				vm_page_mark_cached_page_used(runPage);
 			}
 
 			// what was copied, accounted for as page by page below
@@ -1099,10 +1137,11 @@ do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 				cache->MarkPageUnbusy(page);
 			}
 
-			// If it is cached only, requeue the page, so the respective queue
-			// roughly remains LRU first sorted.
-			if (page->State() == PAGE_STATE_CACHED
-					|| page->State() == PAGE_STATE_MODIFIED) {
+			if (!doWrite) {
+				vm_page_mark_cached_page_used(page);
+			} else if (page->State() == PAGE_STATE_MODIFIED) {
+				// Requeue the page, so that those that are written to again
+				// and again are written back after the others.
 				DEBUG_PAGE_ACCESS_START(page);
 				vm_page_requeue(page, true, NULL);
 				DEBUG_PAGE_ACCESS_END(page);

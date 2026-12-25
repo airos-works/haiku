@@ -138,7 +138,10 @@ VMTranslationMap::UnmapArea(VMArea* area, bool deletingAddressSpace,
 			if ((flags & PAGE_MODIFIED) != 0)
 				page->modified = true;
 
-			if (pageFullyUnmapped) {
+			// (A page of the top cache that is going to be freed right after
+			// this needn't change the queue before.)
+			if (pageFullyUnmapped
+				&& (!ignoreTopCachePageFlags || cache != area->cache)) {
 				DEBUG_PAGE_ACCESS_START(page);
 
 				if (cache->temporary)
