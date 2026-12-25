@@ -39,14 +39,18 @@ struct EntryCacheKey {
 };
 
 
+static const ino_t kMissingNode = -1;
+
+
 struct EntryCacheEntry {
 	EntryCacheEntry*	hash_link;
 	ino_t				node_id;
+		// kMissingNode, if there is no such entry. Changed and read with only
+		// a read lock held: use atomics.
 	ino_t				dir_id;
 	uint32				hash;
 	int32				generation;
 	int32				index;
-	bool				missing;
 	char				name[1];
 };
 
