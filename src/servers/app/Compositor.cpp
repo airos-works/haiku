@@ -2770,12 +2770,18 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		}
 	} sampled;
 
+	VulkanSourcePlan plan(gpu);
 	uint64 padding = 0;
-	uint64 sources = fTransition.SourcePixels(scaled) + (fSnapPreview.IsValid() ? 1 : 0);
+	uint64 sources = fTransition.SourcePixels(scaled, &plan);
+	if (fSnapPreview.IsValid()) {
+		plan.Add(UINT64_MAX - 3, 1, 1);
+		sources++;
+	}
 	BPoint offset = fTransition.Offset();
 	for (size_t i = 0; i < fBandLayerCount; i++) {
 		Layer& layer = *fLayers[i];
 		layer.sharedSlot = 0;
+		layer.padded = false;
 		if (layer.region.CountRects() == 0)
 			continue;
 		WindowBufferHWInterface* interface = layer.window->BufferInterface();
@@ -2808,7 +2814,25 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		fReason = CompositorStats::kSize;
 		return false;
 	}
-	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, fBandHasBlur))
+	// Match the layout used by Surface, including resize slack. A polled
+	// direct buffer needs its exact comparison baseline until submission.
+	for (size_t i = 0; i < fBandLayerCount; i++) {
+		Layer& layer = *fLayers[i];
+		if (layer.sharedSlot || !layer.region.CountRects())
+			continue;
+		WindowBufferHWInterface* interface = layer.window->BufferInterface();
+		const WindowBuffer& buffer = interface->Buffer();
+		uint32 w = buffer.Frame().IntegerWidth() + 1;
+		uint32 h = buffer.Frame().IntegerHeight() + 1;
+		layer.padded = reserve && !buffer.HasScreenLayout() && uint64(w) * h >= 256 * 256;
+		layer.sourceKey = layer.padded ? (uint64(1) << 60) | interface->TextureKey()
+			: buffer.Area();
+		if (fPolled.empty())
+			plan.Add(layer.sourceKey, layer.padded ? GPU::Extent(w) : w,
+				layer.padded ? GPU::Extent(h) : h);
+	}
+	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, fBandHasBlur,
+			fPolled.empty() ? &plan : NULL))
 		return false;
 
 	auto pixel = [](rgb_color color) -> uint32 {
@@ -2907,8 +2931,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		uint64 revision = 0;
 		uint32 height = frame.IntegerHeight() + 1;
 		slot = layer.sharedSlot;
-		bool padded = reserve && !slot && !buffer.HasScreenLayout()
-			&& uint64(surface.pitch) * height >= 256 * 256;
+		bool padded = layer.padded;
 		GPU::PresentRect retained = {};
 		if (!buffer.HasScreenLayout()) {
 			BRect dirty, keep;
@@ -2925,8 +2948,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		if (slot)
 			surface.pitch = buffer.BytesPerRow() / 4;
 		else {
-			uint64 key = padded ? (uint64(1) << 60) | interface->TextureKey() : buffer.Area();
-			if (!gpu.Surface(key, revision, buffer.PixelAt(frame.left, frame.top),
+			if (!gpu.Surface(layer.sourceKey, revision, buffer.PixelAt(frame.left, frame.top),
 					surface.pitch, height, buffer.BytesPerRow(), surface.offset,
 					&changes, polled, padded ? &retained : NULL))
 				return false;

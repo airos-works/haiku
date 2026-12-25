@@ -14,6 +14,7 @@ class GLESCompositor;
 class MallocBuffer;
 class RenderingBuffer;
 class VulkanCompositor;
+class VulkanSourcePlan;
 class Window;
 
 
@@ -42,7 +43,8 @@ public:
 			bool				IsRestoring(Window* window) const;
 			BPoint				Offset() const { return fOffset; }
 			BRect				Frame() const { return fFrame; }
-			uint64				SourcePixels(const ScaledLayers& scaled) const;
+			uint64				SourcePixels(const ScaledLayers& scaled,
+									VulkanSourcePlan* plan = NULL) const;
 			void				ExcludeCovered(BRegion& remaining,
 									const ScaledLayers& scaled) const;
 			bool				Sliding() const { return fKind == kWorkspace; }

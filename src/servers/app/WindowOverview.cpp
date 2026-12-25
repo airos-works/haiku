@@ -789,9 +789,13 @@ WindowOverview::Draw(RenderingBuffer* target, const std::vector<Window*>& window
 				return false;
 		}
 	} else if (gpu != NULL) {
+		VulkanSourcePlan plan(*gpu);
+		plan.Add(UINT64_MAX, fWidth, fHeight);
 		uint64 pixels = uint64(fWidth) * fHeight;
 		for (Window* window : windows) {
-			BRect frame = window->BufferInterface()->Buffer().Frame();
+			const WindowBuffer& buffer = window->BufferInterface()->Buffer();
+			BRect frame = buffer.Frame();
+			plan.Add(buffer.Area(), frame.IntegerWidth() + 1, frame.IntegerHeight() + 1);
 			pixels += uint64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1);
 		}
 		GPU::Draw base = {};
@@ -799,7 +803,7 @@ WindowOverview::Draw(RenderingBuffer* target, const std::vector<Window*>& window
 		base.pitch = fWidth;
 		base.alpha = alpha;
 		if (!gpu->FitsDesktopFrame(uint64(fWidth) * fHeight, pixels)
-			|| !gpu->Begin(fWidth, fHeight, pixels)
+			|| !gpu->Begin(fWidth, fHeight, pixels, false, &plan)
 			|| !gpu->Surface(UINT64_MAX, fRevision, bitmap->Bits(), fWidth, fHeight,
 				bitmap->BytesPerRow(), base.offset))
 			return false;

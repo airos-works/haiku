@@ -463,11 +463,16 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 
 
 uint64
-DesktopTransition::SourcePixels(const ScaledLayers& scaled) const
+DesktopTransition::SourcePixels(const ScaledLayers& scaled, VulkanSourcePlan* plan) const
 {
 	uint64 pixels = fSnapshot ? uint64(fSnapshot->Width()) * fSnapshot->Height() : 0;
+	if (plan && fSnapshot)
+		plan->Add(kSnapshotKey, fSnapshot->Width(), fSnapshot->Height());
 	for (const ScaledLayer& layer : scaled) {
-		BRect frame = layer.window->BufferInterface()->Buffer().Frame();
+		const WindowBuffer& buffer = layer.window->BufferInterface()->Buffer();
+		BRect frame = buffer.Frame();
+		if (plan)
+			plan->Add(buffer.Area(), frame.IntegerWidth() + 1, frame.IntegerHeight() + 1);
 		pixels += uint64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1);
 	}
 	return pixels;

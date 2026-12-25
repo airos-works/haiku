@@ -10,6 +10,9 @@
 #include "../../../add-ons/neural/vulkan/VulkanApi.h"
 
 
+class VulkanSourcePlan;
+
+
 // Portable so the same dispatch and shader can be tested on a host Vulkan ICD.
 // The caller serializes frames and keeps shared sources stable until Finish().
 // Only Present() writes the imported display, and waits for completion.
@@ -50,7 +53,7 @@ public:
 	// Between frames only. A polled direct client still needs its previous pixels.
 	void TrimIdle(bool keepDirect);
 	bool Begin(uint32_t width, uint32_t height, uint64_t sourcePixels,
-		bool reserveBlur = false);
+		bool reserveBlur = false, const VulkanSourcePlan* plan = nullptr);
 	static PresentRect CompareRows(const void* previous, uint32_t oldPitch,
 		const void* pixels, uint32_t bytesPerRow, PresentRect clip);
 	bool DirectChanges(uint64_t key, const void* pixels, uint32_t width,
@@ -112,6 +115,7 @@ public:
 
 private:
 	friend class PresentationTest;
+	friend class VulkanSourcePlan;
 	// Private RADV and NVK import ABI. The driver fills in the actual
 	// allocation layout when it duplicates the display memory handle.
 	struct ScanoutImport {
@@ -131,6 +135,7 @@ private:
 		uint64_t key, revision;
 		uint32_t width, height, offset, validWidth, validHeight;
 	};
+	Entry* _FindSource(uint64_t key, uint32_t pitch, uint32_t rows);
 	bool _Resize(Buffer& buffer, uint32_t words, bool local = false);
 	void _Upload(const VkBufferCopy* copies, uint32_t count);
 	void _Free(Buffer& buffer);
@@ -198,6 +203,21 @@ private:
 	uint64_t fTimeout = 0;
 	bool fFailed = false, fPending = false, fDeviceLost = false, fOutOfMemory = false;
 	bool fTimeoutHit = false;
+};
+
+
+// Count only the packed sources that need new slots in this frame.
+// Existing entries can be overwritten in place even at a new revision.
+class VulkanSourcePlan {
+public:
+	explicit VulkanSourcePlan(VulkanCompositor& gpu) : fGPU(gpu) {}
+	void Add(uint64_t key, uint32_t pitch, uint32_t rows);
+
+private:
+	friend class VulkanCompositor;
+	VulkanCompositor& fGPU;
+	uint64_t fPixels = 0;
+	uint32_t fEntries = 0;
 };
 
 #endif

@@ -125,7 +125,9 @@ private:
 				bool			active;
 			};
 			struct Layer {
+				uint64			sourceKey;
 				uint32			sharedSlot;
+				bool			padded;
 				BRect			blur;
 				Window*			window;
 				BRegion			region;

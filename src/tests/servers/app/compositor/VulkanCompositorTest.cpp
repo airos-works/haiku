@@ -396,6 +396,58 @@ public:
 	}
 #endif
 
+	static void SourcePlan(GPU& gpu)
+	{
+		// A pair of surfaces fits in the minimum allocation, three do
+		// not. Replace the second once the first is already referenced.
+		const uint32_t width = 512, height = 768, size = width * height;
+		std::vector<uint32_t> a(size, 0xffda5201), b(size, 0xff0c68a1);
+		GPU::Draw draw = {};
+		draw.op = GPU::WINDOW;
+		draw.alpha = 255;
+		draw.pitch = width;
+		draw.width = width / 2;
+		draw.height = height;
+		uint64_t bytes = 0;
+		for (int pass = 0; pass < 4; pass++) {
+			uint64_t key = pass < 2 ? 12 : 13;
+			if (pass == 2)
+				b[width - 1] ^= 0x0000ff;
+			VulkanSourcePlan plan(gpu);
+			plan.Add(11, width, height);
+			plan.Add(key, width, height);
+			CHECK(gpu.Begin(width, height, 2 * size, false, &plan));
+			CHECK(gpu.Surface(11, 1, a.data(), width, height, width * 4, draw.offset));
+			draw.x = 0;
+			CHECK(gpu.Dispatch(draw));
+			CHECK(gpu.Surface(key, 1, b.data(), width, height, width * 4, draw.offset));
+			draw.x = width / 2;
+			draw.offset += width / 2;
+			CHECK(gpu.Dispatch(draw) && gpu.Finish());
+			CHECK(gpu.Uploaded() == (pass % 2 ? 0 : 2 * size * 4));
+			if (!pass)
+				bytes = gpu.ResidentBytes();
+			CHECK(gpu.ResidentBytes() == bytes);
+			for (uint32_t i = 0; i < size; i++)
+				CHECK(gpu.Pixels()[i] == (i % width < width / 2 ? a[i] : b[i]));
+		}
+
+		// Size alone is insufficient when the entry table is full.
+		draw.x = 0;
+		draw.width = draw.height = draw.pitch = 1;
+		CHECK(gpu.Begin(1, 1, 512));
+		for (uint32_t i = 0; i < 512; i++)
+			CHECK(gpu.Surface(i, 1, a.data(), 1, 1, 4, draw.offset));
+		CHECK(gpu.Dispatch(draw) && gpu.Finish());
+		VulkanSourcePlan plan(gpu);
+		plan.Add(512, 1, 1);
+		CHECK(gpu.Begin(1, 1, 1, false, &plan));
+		CHECK(gpu.Surface(512, 1, b.data(), 1, 1, 4, draw.offset));
+		CHECK(gpu.Dispatch(draw) && gpu.Finish() && gpu.Pixels()[0] == b[0]);
+		puts("PASS planned Vulkan uploads, cache rollover, reuse and full entry table");
+	}
+
+
 	static void Trim(GPU& gpu)
 	{
 		const uint32_t width = 64, height = 32, count = width * height;
@@ -1663,6 +1715,7 @@ main(int argc, char** argv)
 #endif
 	PresentationTest::Run(gpu);
 	PresentationTest::Trim(gpu);
+	PresentationTest::SourcePlan(gpu);
 	check_partial(gpu);
 	check_direct_damage(gpu);
 	check_sparse(gpu);

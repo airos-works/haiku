@@ -23,6 +23,7 @@
 // The beginning of the source buffer holds this frame's small coverage
 // tables and shadow rectangles. The remaining space caches window contents.
 static const uint32_t kTableWords = 65536;
+static const uint32_t kMaxEntries = 512;
 static const uint32_t kMaxWords = 32 * 1024 * 1024;
 // A workspace slide can sample both desktops. On three 4K displays a
 // single desktop is already 95 MiB. Grow only on demand, up to 256 MiB.
@@ -432,8 +433,30 @@ VulkanCompositor::FitsSources(uint64_t pixels) const
 }
 
 
+VulkanCompositor::Entry*
+VulkanCompositor::_FindSource(uint64_t key, uint32_t pitch, uint32_t rows)
+{
+	for (Entry& entry : fCache) {
+		if (entry.key == key && entry.width == pitch && entry.height == rows)
+			return &entry;
+	}
+	return nullptr;
+}
+
+
+void
+VulkanSourcePlan::Add(uint64_t key, uint32_t pitch, uint32_t rows)
+{
+	if (!fGPU._FindSource(key, pitch, rows)) {
+		fPixels += uint64_t(pitch) * rows;
+		fEntries++;
+	}
+}
+
+
 bool
-VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels, bool reserveBlur)
+VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels, bool reserveBlur,
+	const VulkanSourcePlan* plan)
 {
 	fWork = 0;
 	fReadyToPresent = false;
@@ -466,7 +489,11 @@ VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels, 
 	fEndRow = 0;
 	fTablesCopied = false;
 	// A cancelled frame may contain uploads that never reached the GPU.
-	if (fUncommitted || fUsed == 0 || sourcePixels + kTableWords > fSource.capacity) {
+	// A new scene can fit in the allocation but not after stale entries.
+	// Reclaim them before recording any commands that reference offsets.
+	bool full = plan && (fUsed + plan->fPixels > fSource.capacity
+		|| fCache.size() + plan->fEntries > kMaxEntries);
+	if (full || fUncommitted || fUsed == 0 || sourcePixels + kTableWords > fSource.capacity) {
 		fCache.clear();
 		fUsed = kTableWords;
 	}
@@ -810,13 +837,7 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 	if (!pixels || !area || width > bytesPerRow / 4 || area > fSource.capacity
 		|| pitch < width || rows < height || (retained && (polled || !revision)))
 		return false;
-	Entry* slot = NULL;
-	for (Entry& e : fCache) {
-		if (e.key == key && e.width == pitch && e.height == rows) {
-			slot = &e;
-			break;
-		}
-	}
+	Entry* slot = _FindSource(key, pitch, rows);
 	bool existing = slot != NULL;
 	// Never acknowledge a concurrent write outside this frame's damage.
 	// If Begin() evicted the baseline, force a full refresh next time.
@@ -825,7 +846,7 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 			|| uint64_t(polled->y) + polled->height > height))
 		return false;
 	if (!existing) {
-		if (area > fSource.capacity - fUsed || fCache.size() >= 512) {
+		if (area > fSource.capacity - fUsed || fCache.size() >= kMaxEntries) {
 			// Abandon this frame before submitting it. The CPU draws it
 			// and the next frame starts with an empty cache.
 			fUsed = 0;
