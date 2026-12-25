@@ -15,6 +15,18 @@
 #include <View.h>
 
 
+namespace BPrivate {
+
+// How often any item got another height or place. As long as it stays the same,
+// what a list view knows about the places of its items is still true, also if
+// a program changes a height without telling the view.
+int32 gListItemLayoutChanges = 0;
+
+}
+
+using BPrivate::gListItemLayoutChanges;
+
+
 BListItem::BListItem(uint32 level, bool expanded)
 	:
 	fTop(0.0),
@@ -133,7 +145,11 @@ BListItem::IsEnabled() const
 void
 BListItem::SetHeight(float height)
 {
+	if (height == fHeight)
+		return;
+
 	fHeight = height;
+	atomic_add(&gListItemLayoutChanges, 1);
 }
 
 
@@ -211,7 +227,11 @@ BListItem::IsItemVisible() const
 void
 BListItem::SetTop(float top)
 {
+	if (top == fTop)
+		return;
+
 	fTop = top;
+	atomic_add(&gListItemLayoutChanges, 1);
 }
 
 

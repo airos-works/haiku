@@ -44,6 +44,11 @@ UnitTestLib libmediatest.so :
 	: be media [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
 
+# After the thread of the mixer was held up, it goes on with what is to be
+# played now. Needs the media services and a sound output.
+SimpleTest mixer_stall_test : mixer_stall_test.cpp
+	: media be [ TargetLibstdc++ ] ;
+
 SubInclude HAIKU_TOP src tests kits media media_decoder ;
 SubInclude HAIKU_TOP src tests kits media mpeg2_decoder_test ;
 SubInclude HAIKU_TOP src tests kits media mp3_decoder_test ;

@@ -14,7 +14,6 @@
 #include <Messenger.h>
 #include <TranslatorRoster.h>
 
-#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +24,7 @@
 #include "avif/avif.h"
 
 #include "ConfigView.h"
+#include "ImageOrientation.h"
 #include "TranslatorSettings.h"
 
 
@@ -199,9 +199,6 @@ status_t
 AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 	uint32 outType, BPositionIO* target)
 {
-	// FIXME: This codepath is completely untested for now, due to libavif
-	// being built without any encoder in haikuports.
-
 	(void)ioExtension;
 	if (!outType)
 		outType = AVIF_IMAGE_FORMAT;
@@ -254,11 +251,6 @@ AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 			bytesPerPixel = 3;
 			break;
 
-		case B_YCbCr444:
-			bytesPerPixel = 3;
-			isRGB = false;
-			break;
-
 		case B_GRAY8:
 			bytesPerPixel = 1;
 			isRGB = false;
@@ -274,82 +266,67 @@ AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 	int height = bitsHeader.bounds.IntegerHeight() + 1;
 	int depth = 8;
 
+	if (width < 1 || height < 1 || bitsHeader.rowBytes / bytesPerPixel
+			< (uint32)width) {
+		return B_BAD_DATA;
+	}
+
+	// There are no colors to store.
+	if (!isRGB)
+		format = AVIF_PIXEL_FORMAT_YUV400;
+
 	avifImage* image = avifImageCreate(width, height, depth, format);
+	if (image == NULL)
+		return B_NO_MEMORY;
+	CObjectDeleter<avifImage, void, avifImageDestroy> imageDeleter(image);
 	image->colorPrimaries = AVIF_COLOR_PRIMARIES_BT709;
 	image->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
-	image->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_IDENTITY;
+	// Red, green and blue as they are, unless there is less of the colors than
+	// of the brightness: these have to be apart then.
+	image->matrixCoefficients = format == AVIF_PIXEL_FORMAT_YUV444
+		? AVIF_MATRIX_COEFFICIENTS_IDENTITY : AVIF_MATRIX_COEFFICIENTS_BT601;
+	image->yuvRange = AVIF_RANGE_FULL;
+
+	const size_t bitsSize = (size_t)height * bitsHeader.rowBytes;
+	uint8_t* pixels = static_cast<uint8_t*>(malloc(bitsSize));
+	if (pixels == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter pixelsDeleter(pixels);
+	if (stream->Read(pixels, bitsSize) != (ssize_t)bitsSize)
+		return B_IO_ERROR;
 
 	if (isRGB) {
-		image->yuvRange = AVIF_RANGE_FULL;
-
 		avifRGBImage rgb;
 		avifRGBImageSetDefaults(&rgb, image);
 		rgb.depth = depth;
 		rgb.format = rgbFormat;
 		rgb.ignoreAlpha = ignoreAlpha;
-		int bitsSize = height * bitsHeader.rowBytes;
-		rgb.pixels = static_cast<uint8_t*>(malloc(bitsSize));
-		if (rgb.pixels == NULL)
-			return B_NO_MEMORY;
+		rgb.pixels = pixels;
 		rgb.rowBytes = bitsHeader.rowBytes;
 
-		if (stream->Read(rgb.pixels, bitsSize) != bitsSize) {
-			free(rgb.pixels);
-			return B_IO_ERROR;
-		}
-
 		avifResult conversionResult = avifImageRGBToYUV(image, &rgb);
-		free(rgb.pixels);
 		if (conversionResult != AVIF_RESULT_OK)
 			return B_ERROR;
-	} else if (bytesPerPixel == 3) {
-		// TODO: Investigate moving that to libavif instead, and do so
-		// for other Y'CbCr formats too.
-		//
-		// See also https://github.com/AOMediaCodec/libavif/pull/235
-		assert(bitsHeader.colors == B_YCbCr444);
-		int bitsSize = height * bitsHeader.rowBytes;
-		uint8_t* pixels = static_cast<uint8_t*>(malloc(bitsSize));
-		if (stream->Read(pixels, bitsSize) != bitsSize)
-			return B_IO_ERROR;
-
-		uint8_t* luma = static_cast<uint8_t*>(malloc(bitsSize / 3));
-		uint8_t* cb = static_cast<uint8_t*>(malloc(bitsSize / 3));
-		uint8_t* cr = static_cast<uint8_t*>(malloc(bitsSize / 3));
-
-		for (int i = 0; i < bitsSize / 3; ++i) {
-			luma[i] = pixels[3 * i + 0];
-			cb[i] = pixels[3 * i + 1];
-			cr[i] = pixels[3 * i + 2];
-		}
-
-		image->yuvPlanes[0] = luma;
-		image->yuvPlanes[1] = cb;
-		image->yuvPlanes[2] = cr;
-
-		image->yuvRowBytes[0] = bitsHeader.rowBytes / 3;
-		image->yuvRowBytes[1] = bitsHeader.rowBytes / 3;
-		image->yuvRowBytes[2] = bitsHeader.rowBytes / 3;
-
-		image->yuvRange = AVIF_RANGE_LIMITED;
 	} else {
-		assert(bitsHeader.colors == B_GRAY8);
-		int bitsSize = height * bitsHeader.rowBytes;
-		uint8_t* luma = static_cast<uint8_t*>(malloc(bitsSize));
-		if (stream->Read(luma, bitsSize) != bitsSize)
-			return B_IO_ERROR;
+		// The plane has to be allocated by the library, or it does not free it
+		// with the image.
+		if (avifImageAllocatePlanes(image, AVIF_PLANES_YUV) != AVIF_RESULT_OK)
+			return B_NO_MEMORY;
 
-		image->yuvPlanes[0] = luma;
-		image->yuvPlanes[1] = nullptr;
-		image->yuvPlanes[2] = nullptr;
-
-		image->yuvRowBytes[0] = bitsHeader.rowBytes;
-		image->yuvRowBytes[1] = 0;
-		image->yuvRowBytes[2] = 0;
+		for (int y = 0; y < height; y++) {
+			memcpy(image->yuvPlanes[AVIF_CHAN_Y]
+					+ (size_t)y * image->yuvRowBytes[AVIF_CHAN_Y],
+				pixels + (size_t)y * bitsHeader.rowBytes, width);
+		}
 	}
+	pixelsDeleter.SetTo(NULL);
 
 	avifRWData output = AVIF_DATA_EMPTY;
 	avifEncoder* encoder = avifEncoderCreate();
+	if (encoder == NULL)
+		return B_NO_MEMORY;
+	CObjectDeleter<avifEncoder, void, avifEncoderDestroy>
+		encoderDeleter(encoder);
 
 	system_info info;
 	encoder->maxThreads = (get_system_info(&info) == B_OK) ?
@@ -369,8 +346,6 @@ AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 		= fSettings->SetGetInt32(AVIF_SETTING_TILES_VERTICAL);
 
 	avifResult encodeResult = avifEncoderWrite(encoder, image, &output);
-	avifImageDestroy(image);
-	avifEncoderDestroy(encoder);
 
 	if (encodeResult != AVIF_RESULT_OK) {
 		printf("ERROR: Failed to encode: %s\n",
@@ -380,9 +355,52 @@ AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 	}
 
 	// output contains a valid .avif file's contents
-	target->Write(output.data, output.size);
+	const ssize_t written = target->Write(output.data, output.size);
+	const bool complete = written == (ssize_t)output.size;
 	avifRWDataFree(&output);
-	return B_OK;
+	if (written < 0)
+		return written;
+	return complete ? B_OK : B_IO_ERROR;
+}
+
+
+/*!	How the file wants its picture to be turned, as an EXIF orientation. (The
+	EXIF data of an AVIF file, if there is any, is not to be used for that.)
+*/
+static int32
+avif_orientation(const avifImage* image)
+{
+	// first it is rotated to the left, then mirrored
+	static const int32 kOrientations[4][3] = {
+		// not mirrored, top and bottom exchanged, left and right exchanged
+		{ 1, 4, 2 },
+		{ 8, 5, 7 },
+		{ 3, 2, 4 },
+		{ 6, 7, 5 }
+	};
+
+	int32 angle = 0;
+	if ((image->transformFlags & AVIF_TRANSFORM_IROT) != 0)
+		angle = image->irot.angle & 3;
+	int32 mirror = 0;
+	if ((image->transformFlags & AVIF_TRANSFORM_IMIR) != 0)
+		mirror = image->imir.axis == 0 ? 1 : 2;
+	return kOrientations[angle][mirror];
+}
+
+
+/*!	Lets \a view be the part of the \a image that is to be shown, if that is
+	not all of it.
+*/
+static bool
+crop_image(const avifImage* image, avifImage* view)
+{
+	avifCropRect rect;
+	avifDiagnostics diagnostics;
+	return (image->transformFlags & AVIF_TRANSFORM_CLAP) != 0
+		&& avifCropRectConvertCleanApertureBox(&rect, &image->clap,
+			image->width, image->height, image->yuvFormat, &diagnostics)
+		&& avifImageSetViewRect(view, image, &rect) == AVIF_RESULT_OK;
 }
 
 
@@ -438,6 +456,18 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 		return B_ILLEGAL_DATA;
 
 	avifImage* image = decoder->image;
+	const int32 orientation = avif_orientation(image);
+
+	CObjectDeleter<avifImage, void, avifImageDestroy> viewDeleter;
+	if ((image->transformFlags & AVIF_TRANSFORM_CLAP) != 0) {
+		avifImage* view = avifImageCreateEmpty();
+		if (view == NULL)
+			return B_NO_MEMORY;
+		viewDeleter.SetTo(view);
+		if (crop_image(image, view))
+			image = view;
+	}
+
 	const uint32 longerSide = max_c(image->width, image->height);
 	if (sizeHint > 0 && longerSide > (uint32)sizeHint) {
 		// Less to convert, and less memory. If the library was built without
@@ -450,8 +480,9 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 			max_c(1, (uint64)fullHeight * sizeHint / longerSide),
 			&diagnostics);
 		if (scaleResult == AVIF_RESULT_OK) {
-			BPrivate::set_translator_full_size(ioExtension, fullWidth,
-				fullHeight);
+			BPrivate::set_translator_full_size(ioExtension,
+				orientation > 4 ? fullHeight : fullWidth,
+				orientation > 4 ? fullWidth : fullHeight);
 		} else if (scaleResult != AVIF_RESULT_NOT_IMPLEMENTED)
 			return B_ILLEGAL_DATA;
 	}
@@ -501,6 +532,32 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 		// TODO: Add support for more than just the luma plane.
 		pixels = image->yuvPlanes[0];
 		rowBytes = image->yuvRowBytes[0];
+	}
+
+	MemoryDeleter turnedDeleter;
+	if (orientation != 1) {
+		const int32 bytesPerPixel = convertToRGB ? 4 : 1;
+		const uint32 turnedRowBytes
+			= ((orientation > 4 ? height : width) * bytesPerPixel + 3) & ~3;
+		const OrientedLayout layout(width, height, orientation, bytesPerPixel,
+			turnedRowBytes);
+
+		uint8_t* turned = (uint8_t*)calloc(layout.height, turnedRowBytes);
+		if (turned == NULL)
+			return B_NO_MEMORY;
+		turnedDeleter.SetTo(turned);
+
+		if (convertToRGB) {
+			place_rows<uint32>(pixels, rowBytes, width, height,
+				turned + layout.offset, layout.xStep, layout.yStep);
+		} else {
+			place_rows<uint8>(pixels, rowBytes, width, height,
+				turned + layout.offset, layout.xStep, layout.yStep);
+		}
+		pixels = turned;
+		rowBytes = turnedRowBytes;
+		width = layout.width;
+		height = layout.height;
 	}
 
 	// The rows of a gray image that was scaled may not be padded either.

@@ -465,10 +465,11 @@ ICUCtypeData::WcharStringToMultibyte(char* mbDest, size_t mbDestLength,
 
 		// do the actual conversion
 		size_t destLength = mbDest == NULL ? 0 : mbDestLength - lengthOut;
-		char buffer[MB_CUR_MAX];
+		char buffer[MB_CUR_MAX + 1];
+			// ucnv_fromUChars() adds a NUL if there is room for it
 		size_t mbLength = ucnv_fromUChars(converter,
-			mbDest == NULL ? NULL : buffer, destLength, ucharBuffer,
-			ucharLength, &icuStatus);
+			mbDest == NULL ? NULL : buffer, min_c(destLength, sizeof(buffer)),
+			ucharBuffer, ucharLength, &icuStatus);
 		TRACE(("WcharStringToMultibyte() l:%lu mb:%p ml:%lu s:%p ul:%lu slu:%lu"
 				" uchar:%x st:%x\n", mbLength, mbDest, destLength, source,
 			ucharLength, sourceLengthUsed, *source, icuStatus));

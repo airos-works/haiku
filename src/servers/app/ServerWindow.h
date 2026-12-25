@@ -119,7 +119,7 @@ public:
 private:
 			bool				_HasOwnView(View* view);
 			View*				_CreateView(BPrivate::LinkReceiver &link,
-									View **_parent);
+									View **_parent, View **_before = NULL);
 
 			void				_Show();
 			void				_Hide();

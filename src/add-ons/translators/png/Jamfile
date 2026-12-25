@@ -1,6 +1,7 @@
 SubDir HAIKU_TOP src add-ons translators png ;
 
 SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
+UsePrivateHeaders shared ;
 
 AddResources PNGTranslator : PNGTranslator.rdef ;
 

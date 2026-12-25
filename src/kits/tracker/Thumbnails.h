@@ -41,6 +41,12 @@ bool ThumbnailFailed(const Model* model);
 // frame says nothing at mini icon size, the type's icon does).
 bool ThumbnailAtSize(const char* type, BSize size);
 
+// Ends the making of thumbnails for good, and waits until no thread is left
+// that uses anything that goes away when the program quits. That happens by
+// itself when the BApplication is deleted; Tracker deletes the icon cache
+// before. What is being made is given up.
+void StopThumbnails();
+
 
 } // namespace BPrivate
 

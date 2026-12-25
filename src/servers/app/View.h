@@ -87,7 +87,7 @@ public:
 			void			UpdateCurrentDrawingRegion();
 
 			// tree stuff
-			void			AddChild(View* view);
+			void			AddChild(View* view, View* before = NULL);
 			bool			RemoveChild(View* view);
 
 	inline	bool			HasParent(View* candidate) const

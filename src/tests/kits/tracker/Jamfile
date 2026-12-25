@@ -19,3 +19,9 @@ SimpleTest tracker_fsops_test : tracker_fsops_test.cpp
 #	tracker_large_folder_test /Data/t
 SimpleTest tracker_large_folder_test : tracker_large_folder_test.cpp
 	: be tracker translation shared [ TargetLibstdc++ ] ;
+
+# Programs that quit while thumbnails are made: they must not crash, nor wait
+# for long. It starts itself 60 times.
+#	thumbnail_quit_test /Data/q
+SimpleTest thumbnail_quit_test : thumbnail_quit_test.cpp
+	: be tracker translation shared [ TargetLibstdc++ ] ;

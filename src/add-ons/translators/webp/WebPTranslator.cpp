@@ -25,6 +25,7 @@
 #include "webp/decode.h"
 
 #include "ConfigView.h"
+#include "ImageOrientation.h"
 #include "TranslatorSettings.h"
 
 
@@ -49,6 +50,84 @@ class FreeAllocation {
 		void*	fBuffer;
 };
 
+
+/*!	The orientation in the EXIF \a data, or 1 (upright) if there is none, or
+	if anything is wrong with it.
+*/
+static int32
+exif_orientation(const uint8* data, size_t size)
+{
+	// as in a JPEG file; it does not belong here, but some programs write it
+	if (size >= 6 && memcmp(data, "Exif\0\0", 6) == 0) {
+		data += 6;
+		size -= 6;
+	}
+	if (size < 8)
+		return 1;
+
+	// a TIFF header, and the directory of the image it leads to
+	const bool bigEndian = memcmp(data, "MM\0*", 4) == 0;
+	if (!bigEndian && memcmp(data, "II*\0", 4) != 0)
+		return 1;
+
+	struct Reader {
+		const uint8*	data;
+		bool			bigEndian;
+
+		uint32 Short(size_t at) const
+		{
+			return bigEndian ? data[at] << 8 | data[at + 1]
+				: data[at + 1] << 8 | data[at];
+		}
+
+		uint32 Long(size_t at) const
+		{
+			return bigEndian ? Short(at) << 16 | Short(at + 2)
+				: Short(at + 2) << 16 | Short(at);
+		}
+	};
+	const Reader reader = { data, bigEndian };
+
+	const uint32 directory = reader.Long(4);
+	if (directory > size - 2)
+		return 1;
+	const uint32 count = min_c(reader.Short(directory),
+		(size - 2 - directory) / 12);
+	for (uint32 i = 0; i < count; i++) {
+		const size_t tag = directory + 2 + i * 12;
+		if (reader.Short(tag) != 0x112)
+			continue;
+
+		const uint32 type = reader.Short(tag + 2);
+		const uint32 orientation = type == 3 ? reader.Short(tag + 8)
+			: type == 4 ? reader.Long(tag + 8) : 1;
+		return orientation >= 1 && orientation <= 8 ? orientation : 1;
+	}
+	return 1;
+}
+
+
+/*!	How the picture is stored: libwebp leaves turning it to its user. */
+static int32
+webp_orientation(const uint8* data, size_t size)
+{
+	size_t offset = 12;
+		// "RIFF", size, "WEBP"
+	while (offset < size && size - offset >= 8) {
+		const uint8* chunk = data + offset;
+		const uint32 chunkSize = chunk[4] | chunk[5] << 8 | chunk[6] << 16
+			| (uint32)chunk[7] << 24;
+		offset += 8;
+		if (memcmp(chunk, "EXIF", 4) == 0) {
+			return exif_orientation(data + offset,
+				min_c(chunkSize, size - offset));
+		}
+		if (chunkSize >= size - offset)
+			break;
+		offset += (size_t)chunkSize + (chunkSize & 1);
+	}
+	return 1;
+}
 
 
 // The input formats that this translator knows how to read
@@ -350,8 +429,11 @@ WebPTranslator::_TranslateFromWebP(BPositionIO* stream, BMessage* ioExtension,
 
 	const int32 sizeHint = BPrivate::translator_size_hint(ioExtension);
 	const int32 longerSide = max_c(width, height);
+	const int32 orientation = webp_orientation((const uint8*)streamData,
+		streamSize);
 	if (sizeHint > 0 && longerSide > sizeHint) {
-		BPrivate::set_translator_full_size(ioExtension, width, height);
+		BPrivate::set_translator_full_size(ioExtension,
+			orientation > 4 ? height : width, orientation > 4 ? width : height);
 		width = max_c(1, (int32)((int64)width * sizeHint / longerSide));
 		height = max_c(1, (int32)((int64)height * sizeHint / longerSide));
 		config.options.use_scaling = 1;
@@ -369,6 +451,21 @@ WebPTranslator::_TranslateFromWebP(BPositionIO* stream, BMessage* ioExtension,
 	const uint8* out = config.output.u.RGBA.rgba;
 
 	uint32 dataSize = width * 4 * height;
+
+	MemoryDeleter turnedDeleter;
+	if (orientation != 1) {
+		uint8* turned = (uint8*)malloc(dataSize);
+		if (turned == NULL)
+			return B_NO_MEMORY;
+		turnedDeleter.SetTo(turned);
+
+		const OrientedLayout layout(width, height, orientation, 4);
+		place_rows<uint32>(out, width * 4, width, height,
+			turned + layout.offset, layout.xStep, layout.yStep);
+		out = turned;
+		width = layout.width;
+		height = layout.height;
+	}
 
 	TranslatorBitmap bitmapHeader;
 	bitmapHeader.magic = B_TRANSLATOR_BITMAP;

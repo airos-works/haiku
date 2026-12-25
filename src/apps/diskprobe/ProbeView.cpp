@@ -112,11 +112,11 @@ private:
 };
 
 
-class HeaderView : public BGridView, public BInvoker {
+class ProbeHeaderView : public BGridView, public BInvoker {
 public:
-								HeaderView(const entry_ref* ref,
+								ProbeHeaderView(const entry_ref* ref,
 									DataEditor& editor);
-	virtual						~HeaderView();
+	virtual						~ProbeHeaderView();
 
 	virtual	void				AttachedToWindow();
 	virtual	void				DetachedFromWindow();
@@ -388,10 +388,10 @@ PositionSlider::SetBlockSize(uint32 blockSize)
 }
 
 
-//	#pragma mark - HeaderView
+//	#pragma mark - ProbeHeaderView
 
 
-HeaderView::HeaderView(const entry_ref* ref, DataEditor& editor)
+ProbeHeaderView::ProbeHeaderView(const entry_ref* ref, DataEditor& editor)
 	: BGridView("probeHeader", B_USE_SMALL_SPACING, B_USE_SMALL_SPACING),
 	fAttribute(editor.Attribute()),
 	fFileSize(editor.FileSize()),
@@ -524,13 +524,13 @@ HeaderView::HeaderView(const entry_ref* ref, DataEditor& editor)
 }
 
 
-HeaderView::~HeaderView()
+ProbeHeaderView::~ProbeHeaderView()
 {
 }
 
 
 void
-HeaderView::AttachedToWindow()
+ProbeHeaderView::AttachedToWindow()
 {
 	SetTarget(Window());
 
@@ -557,7 +557,7 @@ HeaderView::AttachedToWindow()
 
 
 void
-HeaderView::DetachedFromWindow()
+ProbeHeaderView::DetachedFromWindow()
 {
 	Window()->RemoveShortcut(B_HOME, B_COMMAND_KEY);
 	Window()->RemoveShortcut(B_END, B_COMMAND_KEY);
@@ -567,14 +567,14 @@ HeaderView::DetachedFromWindow()
 
 
 void
-HeaderView::UpdateIcon()
+ProbeHeaderView::UpdateIcon()
 {
 	fIconView->UpdateIcon();
 }
 
 
 void
-HeaderView::FormatValue(char* buffer, size_t bufferSize, off_t value)
+ProbeHeaderView::FormatValue(char* buffer, size_t bufferSize, off_t value)
 {
 	snprintf(buffer, bufferSize, fBase == kHexBase ? "0x%" B_PRIxOFF : "%"
 		B_PRIdOFF, value);
@@ -582,7 +582,7 @@ HeaderView::FormatValue(char* buffer, size_t bufferSize, off_t value)
 
 
 void
-HeaderView::UpdatePositionViews(bool all)
+ProbeHeaderView::UpdatePositionViews(bool all)
 {
 	char buffer[64];
 	FormatValue(buffer, sizeof(buffer), fPosition / fBlockSize);
@@ -596,7 +596,7 @@ HeaderView::UpdatePositionViews(bool all)
 
 
 void
-HeaderView::UpdateOffsetViews(bool all)
+ProbeHeaderView::UpdateOffsetViews(bool all)
 {
 	char buffer[64];
 	FormatValue(buffer, sizeof(buffer), fPosition % fBlockSize);
@@ -610,7 +610,7 @@ HeaderView::UpdateOffsetViews(bool all)
 
 
 void
-HeaderView::UpdateFileSizeView()
+ProbeHeaderView::UpdateFileSizeView()
 {
 	BString string(B_TRANSLATE("of "));
 	char buffer[64];
@@ -623,7 +623,7 @@ HeaderView::UpdateFileSizeView()
 
 
 void
-HeaderView::SetBase(base_type type)
+ProbeHeaderView::SetBase(base_type type)
 {
 	if (fBase == type)
 		return;
@@ -637,7 +637,7 @@ HeaderView::SetBase(base_type type)
 
 
 void
-HeaderView::SetTo(off_t position, uint32 blockSize)
+ProbeHeaderView::SetTo(off_t position, uint32 blockSize)
 {
 	fPosition = position;
 	fLastPosition = (fLastPosition / fBlockSize) * blockSize;
@@ -651,7 +651,7 @@ HeaderView::SetTo(off_t position, uint32 blockSize)
 
 
 void
-HeaderView::NotifyTarget()
+ProbeHeaderView::NotifyTarget()
 {
 	BMessage update(kMsgPositionUpdate);
 	update.AddInt64("position", fPosition);
@@ -660,7 +660,7 @@ HeaderView::NotifyTarget()
 
 
 void
-HeaderView::MessageReceived(BMessage* message)
+ProbeHeaderView::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case B_OBSERVER_NOTICE_CHANGE: {
@@ -1055,7 +1055,7 @@ ProbeView::ProbeView(entry_ref* ref, const char* attribute,
 		settings->FindFloat("font_size", &fontSize);
 	}
 
-	fHeaderView = new HeaderView(&fEditor.Ref(), fEditor);
+	fHeaderView = new ProbeHeaderView(&fEditor.Ref(), fEditor);
 	fHeaderView->SetBase((base_type)baseType);
 
 	fDataView = new DataView(fEditor);
