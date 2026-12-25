@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <condition_variable.h>
 #include <AutoDeleter.h>
+#include <heap.h>
 #include <kernel.h>
 #include <smp.h>
 #include <thread.h>
@@ -1628,7 +1629,11 @@ do_async_io(nvme_disk_driver_info* info, io_request* request,
 	const size_t size = sizeof(nvme_async_io)
 		+ commands * sizeof(nvme_io_request)
 		+ vecCount * sizeof(physical_entry);
-	nvme_async_io* io = (nvme_async_io*)malloc(size);
+	// The page writer's transfers are what frees memory, they must not wait for
+	// any: our caller can do without this.
+	nvme_async_io* io = (nvme_async_io*)malloc_etc(size,
+		(request->Flags() & B_VIP_IO_REQUEST) != 0
+			? HEAP_PRIORITY_VIP | HEAP_DONT_WAIT_FOR_MEMORY : 0);
 	if (io == NULL)
 		return B_NO_MEMORY;
 
