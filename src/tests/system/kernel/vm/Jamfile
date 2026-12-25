@@ -35,6 +35,7 @@ SimpleTest device_area_fork_test : device_area_fork_test.cpp ;
 SimpleTest clear_caches_test : clear_caches_test.cpp ;
 SimpleTest tlb_shootdown_test : tlb_shootdown_test.cpp ;
 SimpleTest file_overwrite_map_test : file_overwrite_map_test.cpp ;
+SimpleTest file_grow_map_test : file_grow_map_test.cpp : be ;
 SimpleTest page_run_search_test : page_run_search_test.cpp ;
 SimpleTest anonymous_fault_test : anonymous_fault_test.cpp ;
 SimpleTest memory_pressure_test : memory_pressure_test.cpp ;

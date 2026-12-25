@@ -75,6 +75,16 @@ public:
 		vfs_put_vnode(fVnode);
 	}
 
+	status_t Fault(struct VMAddressSpace* aspace, off_t offset) override
+	{
+		// There is nothing behind the end of the file. A page added there
+		// would become part of it when it grows.
+		if (offset >= virtual_end)
+			return B_BAD_ADDRESS;
+
+		return VMAnonymousNoSwapCache::Fault(aspace, offset);
+	}
+
 protected:
 	virtual	void DeleteObject()
 	{
@@ -153,6 +163,7 @@ DataContainer::Resize(off_t newSize)
 				return error;
 
 			AutoLocker<VMCache> _(fCache);
+			_ClearLastPage();
 			error = fCache->Resize(newSize, VM_PRIORITY_USER);
 			if (error != B_OK)
 				return error;
@@ -172,8 +183,33 @@ DataContainer::Resize(off_t newSize)
 		fSmallBuffer = (uint8*)newBuffer;
 	}
 
+	if (!_IsCacheMode() && newSize > fSize) {
+		// the buffer still has what was cut off, or other data of the heap
+		memset(fSmallBuffer + fSize, 0, newSize - fSize);
+	}
+
 	fSize = newSize;
 	return B_OK;
+}
+
+
+/*!	To be called before the file grows: a mapping may have left something behind
+	its end, in its last page, that must not become part of it. Nothing else
+	does that, so there is nothing to do for a file that was never mapped
+	writable. The cache must be locked.
+*/
+void
+DataContainer::_ClearLastPage()
+{
+	const uint32 bytes = fSize % B_PAGE_SIZE;
+	if (bytes == 0 || !fCache->MappingsMayBeModified())
+		return;
+
+	vm_page* page = fCache->LookupPage(fSize);
+	if (page != NULL) {
+		vm_memset_physical(page->PhysicalPageNumber() * B_PAGE_SIZE + bytes, 0,
+			B_PAGE_SIZE - bytes);
+	}
 }
 
 

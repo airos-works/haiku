@@ -45,6 +45,7 @@ private:
 	inline bool _RequiresCacheMode(size_t size);
 	inline bool _IsCacheMode() const;
 	status_t _SwitchToCacheMode();
+	void _ClearLastPage();
 	status_t _DoCacheIO(off_t offset, uint8* buffer, size_t length,
 		size_t* _bytesProcessed, bool isWrite);
 	status_t _CopyPages(off_t offset, uint8* buffer, size_t length,
