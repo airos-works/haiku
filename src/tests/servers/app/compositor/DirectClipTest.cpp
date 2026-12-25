@@ -31,8 +31,54 @@ public:
 };
 
 
+// Vary the spacing so that the two draws can land on opposite sides
+// of a shadow flip. Taking the snapshot must wait for the second draw,
+// even if the previous frame is still on its way to the display.
 static bool
-check_view_updates(bool typed)
+check_capture(BScreen& screen, BView* view, DisplayBuffer& display)
+{
+	uint32 p = uint32(100 * screen.DeviceScale());
+	if (p >= display.Width() || p >= display.Height())
+		return false;
+	auto paint = [view](uint32 color) {
+		if (!view->LockLooper())
+			return false;
+		view->SetHighColor(color >> 16, color >> 8, color);
+		view->FillRect(BRect(50, 30, 80, 60));
+		view->Sync();
+		view->UnlockLooper();
+		return true;
+	};
+	for (int i = 0; i < 48; i++) {
+		if (!paint(0x5a7230 + i))
+			return false;
+		snooze(9000 + (i * 773) % 7400);
+		uint32 expected = 0xe84406 + i;
+		if (!paint(expected))
+			return false;
+
+		BRect box(100, 100, 103, 103);
+		BBitmap* bitmap = NULL;
+		bool ok = screen.GetBitmap(&bitmap, false, &box) == B_OK
+			&& bitmap && bitmap->ColorSpace() == B_RGB32;
+		uint32 captured = ok ? *(const uint32*)bitmap->Bits() & 0xffffff : 0;
+		uint32 shown = display.Pixel(p, p);
+		delete bitmap;
+		if (captured != expected || shown != expected) {
+			fprintf(stderr, "FAIL pair %d expected %06" B_PRIx32 ", captured %06"
+				B_PRIx32 ", displayed %06" B_PRIx32 "\n", i, expected, captured, shown);
+			return false;
+		}
+	}
+	if (!display.Unchanged())
+		return false;
+	puts("PASS second draw in 48 consecutive capture and display checks");
+	return true;
+}
+
+
+static bool
+check_view_updates(bool typed, DisplayBuffer& display)
 {
 	BRect frame(40, 60, 339, 229);
 	uint32 flags = B_NO_DIRECT_CONNECTION | B_DIRECT_DEVICE_PIXELS | B_NOT_CLOSABLE;
@@ -74,6 +120,8 @@ check_view_updates(bool typed)
 			delete bitmap;
 		}
 	}
+	if (ok && typed && display.Mapped())
+		ok = check_capture(screen, view, display);
 	ok &= atomic_get(&window->connections) == 0;
 	if (window->Lock())
 		window->Quit();
@@ -386,7 +434,7 @@ main(int argc, char** argv)
 	bool piOnly = argc == 2 && !strcmp(argv[1], "--rpi-display");
 	if ((piOnly || (argc == 2 && !strcmp(argv[1], "--display"))) && !display.Open(piOnly))
 		return 77;
-	if (!check_view_updates(true) || !check_view_updates(false))
+	if (!check_view_updates(true, display) || !check_view_updates(false, display))
 		return 1;
 	ClipWindow* window = new ClipWindow();
 	window->Show();
