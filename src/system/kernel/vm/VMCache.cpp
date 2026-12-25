@@ -846,9 +846,40 @@ VMCache::FreeRemovedPage(vm_page* page)
 
 	const page_num_t pageIndex = page->cache_offset;
 	fRemovedBusyPages.Remove(page);
+	NotifyPageEvents(page, PAGE_EVENT_NOT_BUSY);
+		// for WaitForRemovedPages()
 	vm_page_free(this, page);
 
 	RemovedPageFreed(pageIndex);
+}
+
+
+/*!	Waits until the I/O of all pages in the given range has ended that were
+	removed from the cache meanwhile (the file was truncated). One that is
+	written may not have been sent yet: if the file gets new contents there
+	before, the old ones would replace them on the disk.
+	The cache must be locked, but is unlocked while waiting.
+*/
+void
+VMCache::WaitForRemovedPages(page_num_t firstPage, page_num_t endPage)
+{
+	AssertLocked();
+
+	while (!fRemovedBusyPages.IsEmpty()) {
+		vm_page* found = NULL;
+		for (RemovedPagesQueue::Iterator it = fRemovedBusyPages.GetIterator();
+				vm_page* page = it.Next();) {
+			if (page->cache_offset >= firstPage
+				&& page->cache_offset < endPage) {
+				found = page;
+				break;
+			}
+		}
+		if (found == NULL)
+			return;
+
+		WaitForPageEvents(found, PAGE_EVENT_NOT_BUSY, true);
+	}
 }
 
 

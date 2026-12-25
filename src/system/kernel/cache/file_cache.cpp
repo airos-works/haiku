@@ -1870,6 +1870,15 @@ file_cache_write(void* _cacheRef, off_t offset,
 	// file system which called us to already have done that and made
 	// adjustments as necessary, unlike in read().
 
+	if (ref->cache->HasRemovedPages()) {
+		// The page writer may still have pages from before a truncation. (No
+		// lock is needed to look: the file system's keep the truncation and us
+		// apart.)
+		AutoLocker<VMCache> _(ref->cache);
+		ref->cache->WaitForRemovedPages(offset >> PAGE_SHIFT,
+			(offset + (off_t)*_size + B_PAGE_SIZE - 1) >> PAGE_SHIFT);
+	}
+
 	if (ref->disabled_count > 0) {
 		// Caching is disabled -- write directly to the file.
 		if (buffer != NULL) {
