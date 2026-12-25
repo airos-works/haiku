@@ -80,3 +80,7 @@ device_permissions_test
 # translations in the format that programs share (linkcatkeys -m) are those of
 # the older one, and a damaged catalog is refused or harmless (#387)
 flat_catalog_test
+# libroot knows the time zones without ICU, with the same results; fails when
+# the image has another ICU than libroot's tables, which it then says how to
+# make again (#390)
+time_zone_test

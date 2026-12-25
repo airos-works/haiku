@@ -9,6 +9,7 @@
 #include <locks.h>
 
 #include "LocaleBackend.h"
+#include "TimeZoneRules.h"
 
 
 namespace BPrivate {
@@ -17,7 +18,8 @@ namespace Libroot {
 
 /*!	The locale backend programs get. It knows by itself what nearly every
 	program asks for: locale names, the character functions and conversions of
-	UTF-8 locales, number formats, and how ASCII strings sort in most languages.
+	UTF-8 locales, number formats, how ASCII strings sort in most languages, and
+	the local time in the time zones that have a name.
 	Everything else is ICU's: its add-on (libroot-addon-icu.so) is loaded when
 	it is asked for the first time. Loading it at the first setlocale() took
 	longer than most command line programs run.
@@ -75,7 +77,8 @@ public:
 
 private:
 	static	const size_t		kNameSize = 128;
-									// as the ICU backend has it
+	static	const size_t		kTimeZoneIDSize = 128;
+									// as the ICU backend has them
 
 			enum ctype_encoding {
 				ENCODING_ASCII,
@@ -96,6 +99,10 @@ private:
 									{ return __atomic_load_n(&fICU,
 										__ATOMIC_ACQUIRE); }
 			LocaleBackend*		_CreateICU();
+
+			status_t			_SetTimeZone(const char* timeZoneID,
+									const char* tz);
+			LocaleBackend*		_ICUForLocalTime();
 
 private:
 			LocaleDataBridge*	fDataBridge;
@@ -120,6 +127,14 @@ private:
 									// ASCII sorts as in the root locale
 			bool				fLocaleConvKnown;
 			struct lconv		fLocaleConv;
+
+			TimeZoneRules		fTimeZone;
+			char				fTimeZoneName[kTimeZoneIDSize];
+									// ICU's name of fTimeZone
+			char				fTimeZoneID[kTimeZoneIDSize];
+									// what was asked for last
+			bool				fTimeZoneByICU;
+									// the zone is one only ICU can handle
 };
 
 
