@@ -4423,7 +4423,11 @@ fault_read_pages(PageFaultContext& context, VMCache* cache)
 	const uint32 pageCount = (end - start) / B_PAGE_SIZE;
 	MemoryDeleter pagesDeleter(pages != stackPages ? pages : NULL);
 
-	// insert fresh pages and mark them busy -- we're going to read them in
+	// Insert fresh pages and mark them busy -- we're going to read them in.
+	// Whoever truncates the file must not wait for them: he usually holds a
+	// lock of the file system that reading them needs. With busy_io set he
+	// removes them from the cache instead, and leaves it to us to free them.
+	const bool isFile = cache->type == CACHE_TYPE_VNODE;
 	for (uint32 i = 0; i < pageCount; i++) {
 		off_t offset = start + (off_t)i * B_PAGE_SIZE;
 		vm_page_reservation* reservation = offset == faultOffset
@@ -4431,6 +4435,7 @@ fault_read_pages(PageFaultContext& context, VMCache* cache)
 		pages[i] = vm_page_allocate_page(reservation,
 			(offset == faultOffset ? PAGE_STATE_ACTIVE : PAGE_STATE_CACHED)
 				| VM_PAGE_ALLOC_BUSY);
+		pages[i]->busy_io = isFile;
 		cache->InsertPage(pages[i], offset);
 		DEBUG_PAGE_ACCESS_END(pages[i]);
 	}
@@ -4491,9 +4496,18 @@ fault_read_pages(PageFaultContext& context, VMCache* cache)
 
 	cache->Lock();
 
+	bool truncated = false;
 	for (uint32 i = 0; i < pageCount; i++) {
 		vm_page* page = pages[i];
 		DEBUG_PAGE_ACCESS_START(page);
+
+		if (isFile && !page->busy_io) {
+			// The file was truncated, and the page is not in the cache anymore.
+			cache->FreeRemovedPage(page);
+			truncated = true;
+			continue;
+		}
+		page->busy_io = false;
 
 		if ((i == faultIndex ? status : aroundStatus) < B_OK) {
 			// on error remove and free the pages
@@ -4507,7 +4521,11 @@ fault_read_pages(PageFaultContext& context, VMCache* cache)
 		}
 	}
 
-	if (aroundStatus < B_OK && pageCount > 1) {
+	if (truncated) {
+		// An error may only mean that there is nothing to read anymore. The
+		// fault starts over, and sees whether the file still has its page.
+		status = B_OK;
+	} else if (aroundStatus < B_OK && pageCount > 1) {
 		// Every further fault in this window would first wait for the same
 		// request to fail again (a drive takes seconds over a bad block):
 		// this cache reads single pages from now on.
@@ -5014,10 +5032,10 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 	// page daemon/thief can do their job without problems.
 	size_t reservePages = 2 + context.map->MaxPagesNeededToMap(originalAddress,
 		originalAddress);
+	const int reservePriority = addressSpace == VMAddressSpace::Kernel()
+		? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER;
 	context.addressSpaceLocker.Unlock();
-	vm_page_reserve_pages(&context.reservation, reservePages,
-		addressSpace == VMAddressSpace::Kernel()
-			? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER);
+	vm_page_reserve_pages(&context.reservation, reservePages, reservePriority);
 
 #ifdef TRACE_FAULTS
 	const bool logFaults = true;
@@ -5141,8 +5159,18 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 			break;
 		}
 
-		if (context.restart)
+		if (context.restart) {
+			// Each page that was read took one of the reserved ones. There is
+			// one for that, but the page may be gone again already, any number
+			// of times (the file was truncated, or memory is low). Nothing is
+			// locked here, so we may wait for more.
+			if (context.reservation.count + 1 < reservePages) {
+				vm_page_unreserve_pages(&context.reservation);
+				vm_page_reserve_pages(&context.reservation, reservePages,
+					reservePriority);
+			}
 			continue;
+		}
 
 		// All went fine, all there is left to do is to map the page into the
 		// address space.
