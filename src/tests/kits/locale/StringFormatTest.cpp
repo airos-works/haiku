@@ -31,6 +31,7 @@ class StringFormatTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(RuRULocale_TemplateWithPlural_Returns1Obiekt);
 	CPPUNIT_TEST(RuRULocale_TemplateWithPlural_Returns2Obiekta);
 	CPPUNIT_TEST(RuRULocale_TemplateWithPlural_Returns5Obiektow);
+	CPPUNIT_TEST(Copy_OriginalDeleted_StillFormats);
 	CPPUNIT_TEST(InvalidTemplate_MissingClosingBrace_ReturnsNotOK);
 	CPPUNIT_TEST(InvalidTemplate_ExtraComma_ReturnsNotOK);
 	CPPUNIT_TEST(InvalidTemplate_MissingOther_ReturnsNotOK);
@@ -135,6 +136,20 @@ public:
 	void RuRULocale_TemplateWithPlural_Returns1Obiekt() { _Template("ru_RU", kRussianTemplate, 1, "1 объект"); }
 	void RuRULocale_TemplateWithPlural_Returns2Obiekta() { _Template("ru_RU", kRussianTemplate, 2, "2 объекта"); }
 	void RuRULocale_TemplateWithPlural_Returns5Obiektow() { _Template("ru_RU", kRussianTemplate, 5, "5 объектов"); }
+
+	void Copy_OriginalDeleted_StillFormats()
+	{
+		BLanguage language("en_US");
+		BStringFormat* original = new BStringFormat(language,
+			"A {0, plural, one{lizard} other{group of # lizards}}.");
+		BStringFormat copy(*original);
+		delete original;
+
+		BString output;
+		CPPUNIT_ASSERT_EQUAL(B_OK, copy.InitCheck());
+		CPPUNIT_ASSERT_EQUAL(B_OK, copy.Format(output, 3));
+		CPPUNIT_ASSERT_EQUAL(BString("A group of 3 lizards."), output);
+	}
 
 	void InvalidTemplate_MissingClosingBrace_ReturnsNotOK() { _Invalid("{0, plural, one{# dog} other{# dogs}"); }
 	void InvalidTemplate_ExtraComma_ReturnsNotOK() { _Invalid("{0, plural, one{# dog}, other{# dogs}}"); }
