@@ -3638,3 +3638,11 @@ publication in the mapped framebuffer. Panel timing remains unmeasured.
 All 21 desktop, busy and effects checks passed again. The actual
 Deskbar, title tab and panel matched the capture at every stable
 pixel, including exact menu and title colors.
+
+The live desktop passed the three checks in the compositor regression
+script's `rock observer` group. A registered screen observer and the
+display mapping both saw the correct workspace colors. With the
+observer active, minimize, restore and the two workspace slides used
+10, 12, 11 and 13 GPU frames respectively with zero CPU frames. The
+standalone Mali renderer also passed the partial readback, pitch,
+clipping, guard byte and replacement-context checks.

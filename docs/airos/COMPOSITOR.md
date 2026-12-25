@@ -2154,6 +2154,56 @@ an overloaded build host an ARM TCG frame took 1,002 ms and the guest
 missed motion and endpoints. The same checks passed with QEMU instruction
 counting at shift 2. That run tests correctness, not real-time pacing.
 
+### Screen sharing and paced readback on 25 December 2026
+
+Run the `observer` group on a mapped desktop with the compositor enabled.
+The test registers a screen observer, checks the initial copy and reads
+the changed area after switching workspaces in both directions. It also
+checks the displayed colors and per-effect GPU activity. It releases the
+observer before the interruption and Show All tests.
+
+On V3D an observer, a software cursor or an unavailable output can
+prevent direct presentation. With BGRA readback support the compositor
+can still render on GLES and read the damaged rectangles into the
+desktop drawing buffer. The regular flush then presents them. Direct
+presentation is reconsidered on the next frame. A temporary conflict
+with an idle direct client's queued copy still uses the CPU shortcut.
+
+With a screen observer on an isolated 3840×2160 Pi desktop, each slide
+went from three CPU frames and zero GPU frames to two GPU frames and
+zero CPU frames. Minimize and restore also ran on GLES. A separate
+busy-window run covered both axes, with 16 GPU slide frames and zero
+CPU slide frames. The 60 Hz stream test saw 5,755/5,760 markers across
+three runs. These used V3D, a memory framebuffer and simulated retrace.
+The live Pi, X12 and Rock 5 desktops all passed the observer group.
+
+Both physical HDMI ports were disconnected during the live Pi retest.
+The 1280×480 fallback desktop used buffered V3D. Pacing its ordinary
+updates at the display flush reduced the highest per-workload p95
+latency from 33.89 to 21.48 ms. The highest p95 gap fell from 33.13
+to 17.38 ms. Visible markers went from 2,850 to 2,858 out of 2,880,
+without a second direct window. The blur counter now records only
+frames that actually have a visible active filter. Eight edits outside
+the glass went from 19 reported CPU blurs to zero. Eight edits inside
+resulted in eight GPU blurs and zero CPU blurs.
+
+### Retrace with a drawing interval on 25 December 2026
+
+Run `retrace_test blanks 10 --delay-us 12000` on a 60 Hz display to
+spend 12 ms per frame outside the retrace wait. The KMS accelerant
+checked for waiters just after waking all of them. Even a client
+drawing every frame could appear idle once a second. Both the main
+and output clocks now sample the queue before releasing the waiters.
+The one-second grace period for idle clocks is unchanged.
+
+The X12 eDP panel runs at 59.86 Hz. For delays of 12,000, 3,300 and
+10,900 µs, the counts in ten seconds went from 590, 599 and 589 to
+599 each. The longest intervals went from 33.47, 17.10 and 33.49 ms
+to 16.93, 17.19 and 17.04 ms respectively. The X12 passed three
+display power cycles, a scale change and a three-second suspend to
+idle with i915 and Vulkan active on resume. The desktop stream still
+missed markers in short CPU repaints, even with this clock fix.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
