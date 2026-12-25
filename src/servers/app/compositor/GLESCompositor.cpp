@@ -256,8 +256,11 @@ struct Texture {
 	int32 width = 0, height = 0;
 	uint64 revision = 0, used = 0;
 	BRect crop;
+	uint64 solidBands = 0;
+	uint32 colors[64] = {};
 
 	uint64 Pixels() const { return uint64(width) * height; }
+	void SkipSolidBands(const uint8* bits, uint32 stride, int32 w, int32 h, BRegion& updates);
 };
 
 struct SolidTile {
@@ -369,6 +372,7 @@ struct GLESCompositor::Context {
 	Handle fence = NULL;
 	BRegion lateDamage;
 	bool buffered = false;
+	bool cleared = false;
 	bool supportsReadback = false;
 	bool retryable = false;
 	bool failed = false, ready = false, imported = false;
@@ -772,7 +776,8 @@ GLESCompositor::Begin(int32 width, int32 height, uint32 generation, LoadAction l
 	// A full clear lets tile renderers start without loading the previous
 	// frame. Reset the scissor left by the last partial draw. A caller
 	// requesting a clear must repaint the whole desktop.
-	if (load == kClear) {
+	c.cleared = load == kClear;
+	if (c.cleared) {
 		c.Scissor(0, 0, width, height);
 		c.ClearColor(0, 0, 0, 1);
 		c.Clear(GL_COLOR_BUFFER_BIT);
@@ -894,6 +899,16 @@ GLESCompositor::Surface(int64 key, BRect frame, const void* bits, uint32 stride,
 		BRegion dirty(changes);
 		updates.IntersectWith(&dirty);
 	}
+	// A view may repaint its whole background while scrolling a small
+	// amount of text. Only compare complete, tracked V3D uploads. An
+	// intervening crop, partial update or direct writer breaks the proof.
+	if (!same)
+		slot->solidBands = 0;
+	if (!c.buffered && retained && revision && size >= 512 * 512 && crop == bounds
+		&& updates.CountRects() == 1 && updates.Frame() == bounds) {
+		slot->SkipSolidBands((const uint8*)bits, stride, w, h, updates);
+	} else
+		slot->solidBands = 0;
 	c.PixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
 	for (int32 i = 0; i < updates.CountRects(); i++) {
 		BRect r = updates.RectAt(i);
@@ -1003,12 +1018,19 @@ GLESCompositor::Blur(BRect area)
 
 
 bool
-GLESCompositor::Context::Solid(const BRegion& region, uint8 red, uint8 green, uint8 blue, uint8 alpha)
+GLESCompositor::Context::Solid(const BRegion& region, uint8 red, uint8 green, uint8 blue,
+	uint8 alpha)
 {
 	if (region.CountRects() == 0)
 		return true;
-	UseProgram(solid);
-	Uniform4i(solidLayer, red, green, blue, alpha);
+	// A slide started with a full clear. V3D already has all its
+	// tiles and can clear the solid parts of the snapshot cheaply.
+	if (cleared)
+		ClearColor(red / 255.f, green / 255.f, blue / 255.f, alpha / 255.f);
+	else {
+		UseProgram(solid);
+		Uniform4i(solidLayer, red, green, blue, alpha);
+	}
 	return Draw(region, -1, 255);
 }
 
@@ -1033,7 +1055,10 @@ GLESCompositor::Context::Draw(const BRegion& region, int op, uint8 alpha)
 		if (++draws > 2048 || r.left < 0 || r.top < 0 || r.right >= width || r.bottom >= height)
 			return false;
 		Scissor(r.left, r.top, r.IntegerWidth() + 1, r.IntegerHeight() + 1);
-		DrawArrays(GL_TRIANGLES, 0, 3);
+		if (op < 0 && cleared)
+			Clear(GL_COLOR_BUFFER_BIT);
+		else
+			DrawArrays(GL_TRIANGLES, 0, 3);
 	}
 	return true;
 }
@@ -1046,7 +1071,7 @@ GLESCompositor::SetOffset(BPoint offset)
 }
 
 
-// For an opaque, unscaled rectangle, a clear is identical to a texture
+// For an opaque, unscaled rectangle, a fill is identical to a texture
 // copy if every BGRA pixel matches. Reject photos and gradients before
 // walking the rows. Never read row padding or a direct client's live bits.
 static bool
@@ -1062,6 +1087,41 @@ uniform_tile(const uint8* row, uint32 stride, int32 width, int32 height)
 			return false;
 	}
 	return true;
+}
+
+
+// Keep at most 64 full-width bands per texture. The first pixel
+// cheaply rejects a changing color. Only skip the upload when both
+// the old and new bands are known to have that exact color, including
+// alpha. Merge adjacent runs to keep the number of uploads small.
+void
+Texture::SkipSolidBands(const uint8* bits, uint32 stride, int32 w, int32 h, BRegion& updates)
+{
+	int32 rows = max_c(32, (h + 63) / 64);
+	uint64 next = 0;
+	int32 start = -1;
+	for (int32 y = 0, i = 0; y < h; y += rows, i++) {
+		int32 count = min_c(rows, h - y);
+		const uint8* line = bits + size_t(y) * stride;
+		uint32 pixel;
+		memcpy(&pixel, line, 4);
+		bool unchanged = false;
+		if (pixel == colors[i] && uniform_tile(line, stride, w, count)) {
+			uint64 bit = uint64(1) << i;
+			next |= bit;
+			unchanged = (solidBands & bit) != 0;
+		}
+		colors[i] = pixel;
+		if (unchanged && start < 0)
+			start = y;
+		if (!unchanged && start >= 0) {
+			updates.Exclude(BRect(0, start, w - 1, y - 1));
+			start = -1;
+		}
+	}
+	if (start >= 0)
+		updates.Exclude(BRect(0, start, w - 1, h - 1));
+	solidBands = next;
 }
 
 

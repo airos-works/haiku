@@ -267,6 +267,47 @@ check_ramp(GLESCompositor& gpu, uint32* output)
 
 // Exercise slack, GPU-to-GPU growth, shrink and a discontinuous revision.
 static int
+check_bands(GLESCompositor& gpu, uint32* output)
+{
+	const int width = 512, height = 515, pitch = 533;
+	BRect frame(0, 0, width - 1, height - 1);
+	BRegion all(frame);
+	std::vector<uint32> pixels(pitch * height, 0xff2345b7);
+	for (int y = 0; y < height; y++)
+		pixels[y * pitch + width] = y;
+	const int full = width * height;
+	const int uploaded[] = {full, full, 0, 32 * width, 32 * width, 1, full, 3 * width, full};
+	for (int pass = 0; pass < int(B_COUNT_OF(uploaded)); pass++) {
+		BRect edit = frame;
+		if (pass == 3 || pass == 4)
+			pixels[511 * pitch + 29] ^= 0x40000000;
+		if (pass == 5) {
+			edit.Set(80, 103, 80, 103);
+			pixels[103 * pitch + 80] ^= 0x020609;
+		}
+		if (pass == 6)
+			pixels[103 * pitch + 80] ^= 0x020609;
+		if (pass == 7 || pass == 8)
+			pixels[514 * pitch + 12] ^= 0x789abc;
+		uint64 revision = pass == 8 ? 0 : pass + 1;
+		CHECK(gpu.Begin(width, height, 1, GLESCompositor::kDiscard));
+		CHECK(gpu.Surface(7, frame, pixels.data(), pitch * 4, revision, pass, edit,
+			BRect(), &frame));
+		int expected = gpu.Buffered() && pass != 5 ? full : uploaded[pass];
+		CHECK(gpu.Uploaded() == uint64(expected) * 4);
+		CHECK(gpu.Window(all, 255));
+		CHECK(gpu.Finish());
+		CHECK(gpu.Present(all, 1, width * 4, output));
+		for (int y = 0; y < height; y++)
+			CHECK(memcmp(output + y * width, pixels.data() + y * pitch, width * 4) == 0);
+	}
+	gpu.Trim();
+	puts("PASS solid bands, alpha edit, partial repaint, short last band and untracked writer");
+	return 0;
+}
+
+
+static int
 check_growth(GLESCompositor& gpu, uint32* output)
 {
 	const int sizes[][2] = {{90, 70}, {91, 80}, {145, 87}, {88, 60}, {90, 70}, {90, 70}};
@@ -553,6 +594,7 @@ test_gles(bool buffered)
 		CHECK(check(gpu, (uint32*)bits, 333) == 0);
 		CHECK(check(gpu, (uint32*)bits, 512) == 0);
 		CHECK(check_ramp(gpu, (uint32*)bits) == 0);
+		CHECK(check_bands(gpu, (uint32*)bits) == 0);
 		CHECK(check_growth(gpu, (uint32*)bits) == 0);
 		CHECK(check_slide(gpu, (uint32*)bits) == 0);
 		CHECK(check_solid_tiles(gpu, (uint32*)bits) == 0);
