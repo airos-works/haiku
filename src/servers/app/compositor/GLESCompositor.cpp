@@ -720,7 +720,7 @@ GLESCompositor::Trim()
 
 
 bool
-GLESCompositor::Begin(int32 width, int32 height, uint32 generation)
+GLESCompositor::Begin(int32 width, int32 height, uint32 generation, bool clear)
 {
 	Context& c = *fContext;
 	c.ready = false;
@@ -751,6 +751,14 @@ GLESCompositor::Begin(int32 width, int32 height, uint32 generation)
 		c.Viewport(0, 0, width, height);
 		c.width = width;
 		c.height = height;
+	}
+	// A full clear lets tile renderers start without loading the previous
+	// frame. Reset the scissor left by the last partial draw. A caller
+	// requesting a clear must repaint the whole desktop.
+	if (clear) {
+		c.Scissor(0, 0, width, height);
+		c.ClearColor(0, 0, 0, 1);
+		c.Clear(GL_COLOR_BUFFER_BIT);
 	}
 	return true;
 }

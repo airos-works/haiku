@@ -22,7 +22,7 @@ public:
 	bool Buffered() const;
 	bool SupportsReadback() const;
 	uint64 ResidentBytes() const;
-	bool Begin(int32 width, int32 height, uint32 generation);
+	bool Begin(int32 width, int32 height, uint32 generation, bool clear = false);
 	void SetOffset(BPoint offset);
 	static const int32 kSlideTile = 512;
 	bool Slide(const void* pixels, uint32 stride, uint64 revision, BPoint origin);

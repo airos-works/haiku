@@ -2450,7 +2450,9 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 	}
 
 	fReason = CompositorStats::kRender;
-	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), generation))
+	// A slide replaces every pixel with either the outgoing snapshot
+	// or the incoming desktop. Ordinary updates retain the other pixels.
+	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), generation, slide))
 		return false;
 	if (slide && !fTransition.DrawSlide(gpu))
 		return false;

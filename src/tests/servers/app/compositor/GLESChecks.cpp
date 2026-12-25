@@ -288,7 +288,7 @@ check_slide(GLESCompositor& gpu, uint32* output)
 			travel.y == 0 ? 0 : travel.y > 0 ? -11 : 11);
 		BPoint offset = origin + travel;
 		for (int pass = 0; pass < 2; pass++) {
-			CHECK(gpu.Begin(width, height, 3));
+			CHECK(gpu.Begin(width, height, 3, true));
 			CHECK(gpu.Slide(source.data(), pitch * 4, 31, origin));
 			if (pass == 0 && travel == BPoint(width, 0))
 				CHECK(gpu.Uploaded() == uint64(width - 91) * height * 4);
