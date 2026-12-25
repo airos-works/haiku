@@ -1168,7 +1168,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU, bool* retry)
 		if (retry && fGLES && fReason == CompositorStats::kBusy && !fBandHasBlur
 			&& fGLES->Uploaded() == 0) {
 			interface->UnlockParallelAccess();
-			Composite(screenDamage);
+			Composite(screenDamage, fOpaquePaint.key);
 			*retry = true;
 			return;
 		}
@@ -2575,6 +2575,11 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 
 		WindowBufferHWInterface* interface = layer.window->BufferInterface();
 		if (!slide && !interface->TryLockExclusiveAccess()) {
+			// No surface was touched if the only painter is busy. On
+			// retry the same opaque pixels may still be on display.
+			// Intervening damage must still pass the source check.
+			if (fBandLayerCount == 1)
+				fOpaquePaint.key = previous;
 			fReason = CompositorStats::kBusy;
 			return false;
 		}
