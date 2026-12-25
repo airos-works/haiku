@@ -113,6 +113,8 @@ size_t gBlockSize;
 int32 gTest;
 int32 gSubTest;
 const char* gTestName;
+sem_id gWriteStarted = -1;
+	// if set, writes tell so, and take some time
 
 
 void
@@ -179,6 +181,11 @@ block_cache_write_pos(int fd, off_t offset, const void* buffer, size_t size)
 	gBlocks[index].written = true;
 	if (!gBlocks[index].write)
 		error(__LINE__, "Block %ld should not be written!\n", index);
+
+	if (gWriteStarted >= 0) {
+		release_sem(gWriteStarted);
+		snooze(20000);
+	}
 
 	return size;
 }
@@ -869,6 +876,101 @@ test_discard_and_reuse()
 }
 
 
+/*!	Changes blocks without a transaction, so that they have to be written before
+	they can be freed, and lets them look as if they were not used for a while.
+*/
+static void
+make_unused_changed_blocks(int32 count)
+{
+	for (int32 i = 0; i < count; i++) {
+		gBlocks[i].read = gBlocks[i].write = true;
+		or_block(block_cache_get_writable(gCache, i, -1),
+			BLOCK_CHANGED_IN_MAIN);
+		block_cache_put(gCache, i);
+	}
+
+	WriteLocker locker(&gCache->lock);
+	while (gCache->busy_writing_count > 0) {
+		// the block writer happened to come by
+		locker.Unlock();
+		snooze(10000);
+		locker.Lock();
+	}
+
+	gCache->num_dirty_blocks = 0;
+		// the block writer ignores the cache then
+	for (int32 i = 0; i < count; i++) {
+		cached_block* block = gCache->hash.Lookup(i);
+		block->is_dirty = true;
+		block->last_accessed -= 60;
+		gBlocks[i].written = false;
+	}
+}
+
+
+static status_t
+call_low_resource_handler(void* _done)
+{
+	block_cache_low_resource_handler(NULL, B_KERNEL_RESOURCE_MEMORY,
+		B_LOW_RESOURCE_CRITICAL);
+	atomic_set((int32*)_done, 1);
+	return B_OK;
+}
+
+
+/*!	A cache is deleted while the low resource handler is at it, and has given
+	its lock back to write a block (airos-works/haiku#447).
+*/
+void
+test_delete_in_low_resource_handler()
+{
+	start_test("Delete while the low resource handler runs");
+
+	make_unused_changed_blocks(4);
+
+	gWriteStarted = create_sem(0, "write started");
+	int32 done = 0;
+	thread_id thread = spawn_thread(&call_low_resource_handler,
+		"low resource handler", B_NORMAL_PRIORITY, &done);
+	resume_thread(thread);
+	status_t status = acquire_sem_etc(gWriteStarted, 1, B_RELATIVE_TIMEOUT,
+		10000000);
+	TEST_ASSERT(status == B_OK);
+
+	block_cache_delete(gCache, false);
+	TEST_ASSERT(atomic_get(&done) == 1);
+	for (int32 i = 0; i < 3; i++)
+		TEST_ASSERT(gBlocks[i].written);
+
+	wait_for_thread(thread, NULL);
+	delete_sem(gWriteStarted);
+	gWriteStarted = -1;
+	gCache = NULL;
+}
+
+
+/*!	The low resource handler does not wait for a cache that has no unused
+	blocks: who holds its lock may be waiting for memory.
+*/
+void
+test_low_resource_handler_does_not_wait()
+{
+	start_test("Low resource handler and a cache that is in use");
+
+	WriteLocker locker(&gCache->lock);
+
+	int32 done = 0;
+	thread_id thread = spawn_thread(&call_low_resource_handler,
+		"low resource handler", B_NORMAL_PRIORITY, &done);
+	resume_thread(thread);
+
+	status_t status = wait_for_thread_etc(thread, B_RELATIVE_TIMEOUT, 10000000,
+		NULL);
+	TEST_ASSERT(status == B_OK);
+	TEST_ASSERT(atomic_get(&done) == 1);
+}
+
+
 // #pragma mark -
 
 
@@ -884,6 +986,8 @@ main(int argc, char** argv)
 	test_block_cache_discard();
 	test_detach_sub_transaction();
 	test_discard_and_reuse();
+	test_low_resource_handler_does_not_wait();
+	test_delete_in_low_resource_handler();
 
 	printf("all tests passed\n");
 	return 0;
