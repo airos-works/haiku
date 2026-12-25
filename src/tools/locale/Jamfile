@@ -40,6 +40,7 @@ BuildPlatformMain <build>linkcatkeys :
 	PlainTextCatalog.cpp
 	HashMapCatalog.cpp
 	DefaultCatalog.cpp
+	FlatCatalogFormat.cpp
 	Catalog.cpp
 	CatalogData.cpp
 	: $(HOST_LIBBE) $(HOST_LIBSUPC++) $(HOST_LIBSTDC++) ;

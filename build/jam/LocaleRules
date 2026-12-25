@@ -86,6 +86,8 @@ rule LinkApplicationCatalog target : sources : signature : language
 	# file. Compiled catalog file will then be copied into the image, but only
 	# if the fingerprint matches the one from the untranslated catalog for the
 	# same file.
+	# The catalogs go into packages together with the system that reads them, so
+	# they are made in the format that is mapped instead of loaded (-m).
 
 	local subdir = [ on $(signature) return $(HAIKU_CATALOGS_SUBDIR) ] ;
 	MakeLocate $(target) : [ FDirName $(HAIKU_CATALOGS_OBJECT_DIR) $(subdir) ] ;
@@ -100,7 +102,7 @@ rule LinkApplicationCatalog target : sources : signature : language
 actions LinkApplicationCatalog1
 {
 	$(HOST_ADD_BUILD_COMPATIBILITY_LIB_DIR) \
-	$(2[1]) "$(2[2-])" -l $(HAIKU_CATALOG_LANGUAGE) \
+	$(2[1]) -m "$(2[2-])" -l $(HAIKU_CATALOG_LANGUAGE) \
 		-s $(HAIKU_CATALOG_SIGNATURE) -o "$(1)"
 }
 

@@ -283,21 +283,12 @@ MutableLocaleRoster::LoadCatalog(const char* signature,
 	if (defaultCatalogInfo == NULL)
 		return NULL;
 
-	BPrivate::DefaultCatalog* catalog = NULL;
+	BCatalogData* catalog = NULL;
 	const char* lang;
 	for (int32 l = 0; languages.FindString("language", l, &lang) == B_OK; ++l) {
-		catalog = new (std::nothrow) BPrivate::DefaultCatalog(NULL, signature,
-			lang);
-
-		if (catalog != NULL) {
-			if (catalog->InitCheck() != B_OK
-				|| catalog->ReadFromStandardLocations() != B_OK) {
-				delete catalog;
-				catalog = NULL;
-			} else {
-				defaultCatalogInfo->fLoadedCatalogs.AddItem(catalog);
-			}
-		}
+		catalog = DefaultCatalog::LoadFromStandardLocations(signature, lang);
+		if (catalog != NULL)
+			defaultCatalogInfo->fLoadedCatalogs.AddItem(catalog);
 
 		// Chain-load catalogs for languages that depend on
 		// other languages.
@@ -308,22 +299,15 @@ MutableLocaleRoster::LoadCatalog(const char* signature,
 		int32 pos;
 		BString langName(lang);
 		BCatalogData* currentCatalog = catalog;
-		BPrivate::DefaultCatalog* nextCatalog = NULL;
+		BCatalogData* nextCatalog = NULL;
 		while ((pos = langName.FindLast('_')) >= 0) {
 			// language is based on parent, so we load that, too:
 			// (even if the parent catalog was not found)
 			langName.Truncate(pos);
-			nextCatalog = new (std::nothrow) BPrivate::DefaultCatalog(NULL,
-				signature, langName.String());
-
+			nextCatalog = DefaultCatalog::LoadFromStandardLocations(signature,
+				langName.String());
 			if (nextCatalog == NULL)
 				continue;
-
-			if (nextCatalog->InitCheck() != B_OK
-				|| nextCatalog->ReadFromStandardLocations() != B_OK) {
-				delete nextCatalog;
-				continue;
-			}
 
 			defaultCatalogInfo->fLoadedCatalogs.AddItem(nextCatalog);
 
