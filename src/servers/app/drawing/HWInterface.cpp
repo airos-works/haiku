@@ -958,6 +958,7 @@ struct HWInterface::FlushTarget {
 	int32			timeouts;
 	bigtime_t		ignoredUntil;
 	bigtime_t		lastBlank;
+	bigtime_t		extraLead;
 	int64			wakes;			// the thread's rounds (for the dump)
 	bigtime_t		lastWake;
 
@@ -1145,7 +1146,7 @@ HWInterface::NextFlip(BRect screenFrame, bigtime_t now, bigtime_t& _flipAt,
 	_period = target->modePeriod;
 	// of the last frame that was flushed
 	const bigtime_t lastBlank = target->lastBlank;
-	const bigtime_t margin = fFlipMargin;
+	const bigtime_t margin = fFlipMargin + target->extraLead;
 	fFlushLock.Unlock();
 
 	if (!flushing || _period <= 0 || lastBlank == 0
@@ -1568,6 +1569,7 @@ HWInterface::_AddFlushTarget(uint32 outputID, const char* name)
 	target.timeouts = 0;
 	target.ignoredUntil = 0;
 	target.lastBlank = 0;
+	target.extraLead = 0;
 	target.wakes = 0;
 	target.lastWake = 0;
 	target.period = kDefaultFramePeriod;
@@ -1933,7 +1935,7 @@ HWInterface::_FlushThread(FlushTarget& target)
 			}
 		}
 		if (next != 0) {
-			bigtime_t flipAt = next - atomic_get64(&fFlipMargin);
+			bigtime_t flipAt = next - atomic_get64(&fFlipMargin) - target.extraLead;
 			if (flipAt > now + 200) {
 				snooze_until(flipAt, B_SYSTEM_TIMEBASE);
 				// This first sleep also samples scheduler jitter. Keep the
@@ -2261,6 +2263,11 @@ HWInterface::_FlushPending(FlushTarget& target, bigtime_t blank, int32 which)
 	// Queue order can interleave when a writer finishes on the older
 	// shadow, so only acknowledge the contiguous prefix.
 	queued = more ? target.firstQueued[which ^ 1] - 1 : target.queued;
+	// An update just missed the flip. At a steady refresh rate the
+	// following one can overwrite it a few microseconds before the
+	// next flip. Take the next shadow half a millisecond earlier while
+	// there is a frame waiting. The copy still starts at the same time.
+	target.extraLead = more && blank && fSingleOutput ? 500 : 0;
 	if (pending.CountRects() > 0)
 		fShadowReaders++;
 	fFlushLock.Unlock();
