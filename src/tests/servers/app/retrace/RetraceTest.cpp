@@ -5,9 +5,11 @@
 
 /*!	Is drawing that asks for B_WAIT_FOR_RETRACE timed to the display?
 
-	retrace_test blanks [seconds]
+	retrace_test blanks [seconds] [--delay-us N]
 		BScreen::WaitForRetrace() in a loop: how far apart the blanks are.
 		They should come at the display's refresh rate, evenly.
+		Delay the next wait to simulate drawing for N microseconds.
+		At 60 Hz try 12000, leaving about 4.7 ms before the next blank.
 	retrace_test draw [seconds] [--no-wait] [--update] [--size WxH]
 		a window drawing a full bitmap a frame with B_WAIT_FOR_RETRACE
 		(--no-wait: without), Sync() after each; frames per second. With
@@ -180,7 +182,7 @@ print_phases(const char* what, std::vector<double>& phases)
 
 
 static int
-test_blanks(double seconds, ScanLine* source)
+test_blanks(double seconds, ScanLine* source, bigtime_t delay)
 {
 	BScreen screen;
 	display_mode mode;
@@ -206,6 +208,8 @@ test_blanks(double seconds, ScanLine* source)
 	bigtime_t start = system_time();
 	bigtime_t last = start;
 	while (system_time() - start < (bigtime_t)(seconds * 1000000)) {
+		if (delay > 0)
+			snooze_until(last + delay, B_SYSTEM_TIMEBASE);
 		status = screen.WaitForRetrace(100000);
 		bigtime_t now = system_time();
 		double fraction;
@@ -541,7 +545,7 @@ test_lines(ScanLine* source)
 static void
 usage()
 {
-	fprintf(stderr, "usage: retrace_test blanks [seconds] [--line sunxi]\n"
+	fprintf(stderr, "usage: retrace_test blanks [seconds] [--delay-us N] [--line sunxi]\n"
 		"       retrace_test draw [seconds] [--no-wait] [--update] [--size WxH] "
 		"[--line sunxi]\n"
 		"       retrace_test move [seconds] [--size WxH] [--jump]\n"
@@ -560,6 +564,7 @@ main(int argc, char** argv)
 
 	const char* test = argv[1];
 	double seconds = 5;
+	bigtime_t delay = 0;
 	bool wait = true;
 	bool update = false;
 	bool jump = false;
@@ -576,6 +581,12 @@ main(int argc, char** argv)
 			if (sscanf(argv[++i], "%" B_SCNd32 "x%" B_SCNd32, &width, &height)
 					!= 2)
 				usage();
+		} else if (strcmp(argv[i], "--delay-us") == 0 && i + 1 < argc
+			&& strcmp(test, "blanks") == 0) {
+			char* end;
+			delay = strtol(argv[++i], &end, 10);
+			if (end == argv[i] || *end || delay < 0 || delay > 1000000)
+				usage();
 		} else if (strcmp(argv[i], "--line") == 0 && i + 1 < argc)
 			line = argv[++i];
 		else if (argv[i][0] != '-')
@@ -589,7 +600,7 @@ main(int argc, char** argv)
 
 	int result;
 	if (strcmp(test, "blanks") == 0)
-		result = test_blanks(seconds, source);
+		result = test_blanks(seconds, source, delay);
 	else if (strcmp(test, "draw") == 0)
 		result = test_draw(seconds, wait, update, width, height, source);
 	else if (strcmp(test, "move") == 0)

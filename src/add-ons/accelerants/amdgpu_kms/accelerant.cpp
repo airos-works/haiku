@@ -484,17 +484,36 @@ amdgpu_get_accelerant_device_info(accelerant_device_info* info)
 	nvidia_rm accelerant does.
 */
 static bool
-retrace_wanted(sem_id semaphore, bigtime_t& lastWaiter)
+has_retrace_waiter(sem_id semaphore)
 {
 	int32 count;
-	if (get_sem_count(semaphore, &count) == B_OK && count < 0) {
+	return get_sem_count(semaphore, &count) == B_OK && count < 0;
+}
+
+
+static bool
+retrace_wanted(sem_id semaphore, bigtime_t& lastWaiter)
+{
+	if (system_time() - lastWaiter <= 1000000)
+		return true;
+	if (has_retrace_waiter(semaphore)) {
 		lastWaiter = system_time();
 		return true;
 	}
-	if (system_time() - lastWaiter <= 1000000)
-		return true;
 	snooze(10000);
 	return false;
+}
+
+
+static void
+signal_retrace(sem_id semaphore, bigtime_t& lastWaiter)
+{
+	// Count waiters before waking them. Immediately after B_RELEASE_ALL
+	// the queue is normally empty, even for a client drawing every frame.
+	// Sampling only then put the thread to sleep for 10 ms every second.
+	if (has_retrace_waiter(semaphore))
+		lastWaiter = system_time();
+	release_sem_etc(semaphore, 1, B_RELEASE_ALL | B_DO_NOT_RESCHEDULE);
 }
 
 
@@ -512,8 +531,7 @@ retrace_thread(void*)
 			// nothing being scanned out: a 60 Hz clock instead
 			snooze(16667);
 		}
-		release_sem_etc(gInfo->retraceSemaphore, 1,
-			B_RELEASE_ALL | B_DO_NOT_RESCHEDULE);
+		signal_retrace(gInfo->retraceSemaphore, lastWaiter);
 	}
 	return B_OK;
 }
@@ -569,8 +587,7 @@ output_retrace_thread(void* data)
 				!= B_OK) {
 			snooze(16667);
 		}
-		release_sem_etc(gInfo->outputRetraceSemaphores[index], 1,
-			B_RELEASE_ALL | B_DO_NOT_RESCHEDULE);
+		signal_retrace(gInfo->outputRetraceSemaphores[index], lastWaiter);
 	}
 	return B_OK;
 }
