@@ -6,7 +6,8 @@
 #define _OBSD_COMPAT_NET_IF_VAR_H_
 
 
-#include_next <net/if_var.h>
+// Keep the dependency on the FreeBSD header visible to Jam (see if.h).
+#include <../../freebsd_network/compat/net/if_var.h>
 
 
 static inline int

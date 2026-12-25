@@ -6,7 +6,9 @@
 #define _OBSD_COMPAT_NET_IF_H_
 
 
-#include_next <net/if.h>
+// Jam cannot follow #include_next. Drivers embedding struct ifnet must
+// rebuild when the FreeBSD definitions of if_data or ifnet change.
+#include <../../freebsd_network/compat/net/if.h>
 
 
 #define LINK_STATE_IS_UP(_s)	\
