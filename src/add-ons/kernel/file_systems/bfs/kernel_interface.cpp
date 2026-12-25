@@ -545,11 +545,13 @@ bfs_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset, size_t size,
 	uint32 index = 0, max = *_count;
 	block_run run;
 	off_t fileOffset;
+	indirect_run_position position;
 
 	//FUNCTION_START(("offset = %lld, size = %lu\n", offset, size));
 
 	while (true) {
-		status_t status = inode->FindBlockRun(offset, run, fileOffset);
+		status_t status = inode->FindBlockRun(offset, run, fileOffset,
+			&position);
 		if (status != B_OK)
 			return status;
 

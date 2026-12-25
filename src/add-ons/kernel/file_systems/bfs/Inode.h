@@ -25,6 +25,22 @@ class BlockRunBuffer;
 struct indirect_runs;
 
 
+/*!	Where Inode::FindBlockRun() found the last run of the indirect range, so
+	that a search for the next one does not have to start over.
+*/
+struct indirect_run_position {
+	int32	index;
+		// of the run
+	off_t	offset;
+		// in the stream, where that run starts; 0 if there is none yet
+
+	indirect_run_position()
+		:
+		index(0),
+		offset(0)
+	{
+	}
+};
 
 
 // To be used in Inode::Create() as publishFlags
@@ -149,7 +165,9 @@ public:
 
 			// manipulating the data stream
 			status_t			FindBlockRun(off_t pos, block_run& run,
-									off_t& offset) const;
+									off_t& offset,
+									indirect_run_position* position
+										= NULL) const;
 
 			void				PrefetchTree();
 

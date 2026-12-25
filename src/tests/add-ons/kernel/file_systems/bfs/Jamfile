@@ -33,6 +33,11 @@ SimpleTest bfs_image_sync_test :
 	: be
 ;
 
+SimpleTest bfs_fragmented_map_test :
+	bfs_fragmented_map_test.cpp
+	: be [ TargetLibstdc++ ]
+;
+
 SimpleTest bfs_index_race_test :
 	bfs_index_race_test.cpp
 	: be

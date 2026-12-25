@@ -1674,9 +1674,13 @@ Inode::AllocatedSize() const
 	of the block_run returned; so "pos - offset" is for the block_run
 	what "pos" is for the whole stream.
 	The caller has to make sure that "pos" is inside the stream.
+	Who looks for several runs in ascending order can pass a \a position, and
+	each search starts where the last one ended. The stream must not change
+	meanwhile.
 */
 status_t
-Inode::FindBlockRun(off_t pos, block_run& run, off_t& offset) const
+Inode::FindBlockRun(off_t pos, block_run& run, off_t& offset,
+	indirect_run_position* position) const
 {
 	const data_stream* data = &Node().data;
 
@@ -1750,13 +1754,22 @@ Inode::FindBlockRun(off_t pos, block_run& run, off_t& offset) const
 			CachedBlock cached(fVolume);
 			off_t block = fVolume->ToBlock(data->indirect);
 
-			for (int32 i = 0; i < data->indirect.Length(); i++) {
+			int32 first = 0;
+			if (position != NULL && position->offset != 0
+				&& position->offset <= pos) {
+				first = position->index;
+				runBlockEnd = position->offset;
+			}
+
+			for (int32 i = first / runsPerBlock; i < data->indirect.Length();
+					i++) {
 				status_t status = cached.SetTo(block + i);
 				if (status != B_OK)
 					RETURN_ERROR(status);
 
 				block_run* indirect = (block_run*)cached.Block();
-				int32 current = -1;
+				int32 current = first % runsPerBlock - 1;
+				first = 0;
 				while (++current < runsPerBlock) {
 					if (indirect[current].IsZero())
 						break;
@@ -1767,6 +1780,10 @@ Inode::FindBlockRun(off_t pos, block_run& run, off_t& offset) const
 						run = indirect[current];
 						offset = runBlockEnd - ((uint32)run.Length()
 							<< cached.BlockShift());
+						if (position != NULL) {
+							position->index = i * runsPerBlock + current;
+							position->offset = offset;
+						}
 						return fVolume->ValidateBlockRun(run);
 					}
 				}
