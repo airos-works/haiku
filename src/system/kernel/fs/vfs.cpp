@@ -1095,8 +1095,11 @@ free_vnode(struct vnode* vnode, bool reenter)
 	// long as the vnode is busy and in the hash, that won't happen, but as
 	// soon as we've removed it from the hash, it could reload the vnode -- with
 	// a new cache attached!
-	if (vnode->cache != NULL && vnode->cache->type == CACHE_TYPE_VNODE)
-		((VMVnodeCache*)vnode->cache)->VnodeDeleted();
+	// (It may be the source of the vnode's one, see vfs_replace_vnode_cache().)
+	for (VMCache* cache = vnode->cache; cache != NULL; cache = cache->source) {
+		if (cache->type == CACHE_TYPE_VNODE)
+			((VMVnodeCache*)cache)->VnodeDeleted();
+	}
 
 	// The file system has removed the resources of the vnode now, so we can
 	// make it available again (by removing the busy vnode from the hash).
@@ -1539,7 +1542,12 @@ free_idle_unused_vnodes()
 
 		ASSERT(!vnode->IsBusy() && vnode->ref_count == 0);
 
-		if (vnode->cache != NULL && vnode->cache->page_count > 0) {
+		bool hasPages = false;
+		for (VMCache* cache = vnode->cache; cache != NULL && !hasPages;
+				cache = cache->source) {
+			hasPages = cache->page_count > 0;
+		}
+		if (hasPages) {
 			ReadLocker hotReadLocker(sHotVnodesLock);
 			InterruptsSpinLocker unusedLocker(sUnusedVnodesLock);
 			sUnusedVnodeList.Remove(vnode);
@@ -5098,6 +5106,31 @@ vfs_set_vnode_cache(struct vnode* vnode, VMCache* _cache)
 	vnode->Unlock();
 	rw_lock_read_unlock(&sVnodeLock);
 	return status;
+}
+
+
+/*!	Replaces the vnode's VMCache object, if it has one, for a file system layer
+	that puts its own on top of the one of the file system below. That one
+	should be the source of \a cache, which keeps it.
+	Nobody must be able to use the vnode yet. The function gets a reference to
+	\a cache, and releases the one to the old cache.
+*/
+extern "C" void
+vfs_replace_vnode_cache(struct vnode* vnode, VMCache* cache)
+{
+	cache->AcquireRef();
+
+	rw_lock_read_lock(&sVnodeLock);
+	vnode->Lock();
+
+	VMCache* oldCache = vnode->cache;
+	atomic_pointer_set(&vnode->cache, cache);
+
+	vnode->Unlock();
+	rw_lock_read_unlock(&sVnodeLock);
+
+	if (oldCache != NULL)
+		oldCache->ReleaseRef();
 }
 
 

@@ -27,6 +27,8 @@ class ModifiedPageQueue;
 
 
 enum {
+	CACHE_TYPE_OTHER = 0,
+		// a file system's own: the only place the data of a file is in
 	CACHE_TYPE_RAM = 1,
 	CACHE_TYPE_VNODE,
 	CACHE_TYPE_DEVICE,
@@ -242,6 +244,11 @@ public:
 				// size of the last read-around of a page fault (#98)
 			uint32				read_around_failed : 1;
 				// a read-around failed: faults read single pages
+			uint32				takes_source_pages : 1;
+				// A write fault takes the page from the source instead of
+				// copying it. The cache has to be the source's only consumer.
+				// Unlike the areas of a private mapping, those of a shared
+				// one would go on showing the old page otherwise.
 			off_t				read_around_next;
 				// a fault here continues that read-around sequentially
 
