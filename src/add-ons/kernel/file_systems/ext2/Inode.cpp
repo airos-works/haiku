@@ -831,9 +831,9 @@ Inode::_EnlargeDataStream(Transaction& transaction, off_t size)
 	TRACE("Inode::_EnlargeDataStream(): Setting size to %" B_PRIdOFF "\n",
 		size);
 	fNode.SetSize(size);
-	TRACE("Inode::_EnlargeDataStream(): Setting allocated block count to %"
-		B_PRIdOFF "\n", end);
-	return _SetNumBlocks(end * (fVolume->BlockSize() / 512));
+	TRACE("Inode::_EnlargeDataStream(): Allocated %" B_PRIdOFF " blocks\n",
+		end);
+	return _SetNumBlocks(NumBlocks() + end * (fVolume->BlockSize() / 512));
 }
 
 
@@ -861,19 +861,26 @@ Inode::_ShrinkDataStream(Transaction& transaction, off_t size)
 	}
 
 	off_t end = size == 0 ? 0 : (size - 1) / fVolume->BlockSize() + 1;
+	status_t status;
 	if (Flags() & EXT2_INODE_EXTENTS) {
 		ExtentStream stream(fVolume, this, &fNode.extent_stream, Size());
-		stream.Shrink(transaction, end);
-		ASSERT(stream.Check());
+		status = stream.Shrink(transaction, end);
+		ASSERT(status != B_OK || stream.Check());
 	} else {
 		DataStream stream(fVolume, &fNode.stream, oldSize);
-		stream.Shrink(transaction, end);
+		status = stream.Shrink(transaction, end);
 	}
+	if (status != B_OK)
+		return status;
 
 	fNode.SetSize(size);
-	TRACE("Inode::_ShrinkDataStream(): Setting allocated block count to %"
-		B_PRIdOFF "\n", end);
-	return _SetNumBlocks(end * (fVolume->BlockSize() / 512));
+	TRACE("Inode::_ShrinkDataStream(): Freed %" B_PRIdOFF " blocks\n", end);
+
+	// ("end" is the number of blocks that were freed, including those that held
+	// the block numbers. The count of an inode may be too low already.)
+	const uint64 freed = end * (fVolume->BlockSize() / 512);
+	const uint64 numBlocks = NumBlocks();
+	return _SetNumBlocks(numBlocks > freed ? numBlocks - freed : 0);
 }
 
 
