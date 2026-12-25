@@ -7,6 +7,7 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 
 static int gFailures = 0;
@@ -68,6 +69,16 @@ main()
 			(unsigned char)tiny[0], SOCK_STREAM & 0xff);
 		gFailures++;
 	}
+
+	// a connection without IP options has none: sshd asks this for each
+	// connection, to refuse those with source routing
+	unsigned char options[200];
+	len = sizeof(options);
+	if (getsockopt(fd, IPPROTO_IP, IP_OPTIONS, options, &len) != 0) {
+		printf("FAIL: getsockopt(IP_OPTIONS) failed\n");
+		gFailures++;
+	} else
+		check("ip-options", len, 0);
 
 	if (gFailures == 0)
 		printf("getsockopt-length-test: PASS\n");
