@@ -2139,6 +2139,11 @@ Inode::FillGapWithZeros(off_t pos, off_t newSize)
 		status_t status = file_cache_write(FileCache(), pos, NULL, &size);
 		if (status < B_OK)
 			return status;
+		if (size == 0) {
+			// Someone truncated the file meanwhile (an open() with O_TRUNC
+			// does not wait for fGapLock): there is no gap to fill anymore
+			return B_OK;
+		}
 
 		pos += size;
 	}
