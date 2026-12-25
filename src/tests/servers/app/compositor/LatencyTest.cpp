@@ -386,6 +386,7 @@ main(int argc, char** argv)
 	bool idle = false;
 	bool streaming = false;
 	bool large = false;
+	bool placed = false;
 	BRect peerFrame;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--large") == 0) {
@@ -419,8 +420,10 @@ main(int argc, char** argv)
 			peerFrame.Set(left, 64, left + 799, 663);
 		else if (peer)
 			peerFrame.Set(left, 64, left + 1279, 863);
-		else
+		else {
 			sOrigin.x = left;
+			placed = true;
+		}
 	}
 	if (streaming && (idle || capture)) {
 		fprintf(stderr, "--stream requires a display and cannot use --idle or --capture.\n");
@@ -434,6 +437,10 @@ main(int argc, char** argv)
 		sExtent.Set(799, 599);
 	}
 	BRect test(sOrigin, sOrigin + sExtent + BPoint(streaming ? kStreamSteps : kStep, 0));
+	if (large && !placed && !peerFrame.IsValid() && !screen.Frame().Contains(test)) {
+		fprintf(stderr, "Display too small for the large window and its travel.\n");
+		return 77;
+	}
 	if (!screen.Frame().Contains(test) || (peerFrame.IsValid()
 			&& (!screen.Frame().Contains(peerFrame) || peerFrame.Intersects(test)))) {
 		fprintf(stderr, "Place the windows fully on screen without overlap.\n");

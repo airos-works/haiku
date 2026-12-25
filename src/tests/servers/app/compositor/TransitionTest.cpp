@@ -6,6 +6,7 @@
 // Sample the finished desktop, including the animation between the endpoints.
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <Application.h>
@@ -28,6 +29,7 @@ static BBitmap* sStrip;
 static BBitmap* sRow;
 static bool sReadFailed;
 static bool sRequireGPU;
+static double sSlideBudget;
 
 
 // Unlike GetBitmap(), sampling the display doesn't wait for pending
@@ -171,7 +173,7 @@ check_gpu(CompositorEffectStats& previous, const char* name, bool slide = false)
 	auto before = slide ? previous.slide : previous.scale;
 	auto after = slide ? current.slide : current.scale;
 	previous = current;
-	bool used = after.gpu > before.gpu;
+	bool used = after.gpu > before.gpu && (!slide || !sSlideBudget || after.cpu == before.cpu);
 	printf("%s %s frames GPU %" B_PRIu64 ", CPU %" B_PRIu64 "\n",
 		used ? "PASS" : "FAIL", name, after.gpu - before.gpu, after.cpu - before.cpu);
 	return used;
@@ -223,10 +225,11 @@ sample(BScreen& screen, BBitmap* bitmap = sCapture)
 
 static bool
 observe(BScreen& screen, const char* name, int32 full, int32 row, bool red, bool slide,
-	bool expectMotion = true)
+	bool expectMotion = true, bigtime_t requested = 0)
 {
 	int32 moving = 0;
 	int32 distinct = 0;
+	bigtime_t firstMotion = -1;
 	Sample previous = {};
 	// First paint and synchronous readback can each span several frames
 	// on an emulated CPU. Use the same deadline as for live scanout.
@@ -234,6 +237,10 @@ observe(BScreen& screen, const char* name, int32 full, int32 row, bool red, bool
 	do {
 		Sample s = sample(screen, slide ? sStrip : sRow);
 		if (slide ? (s.red > 0 && s.blue > 0) : (s.red > 0 && s.red < row * 9 / 10)) {
+			// A screen capture can force a synchronous repaint. Only time
+			// observations of the mapped display, including request setup.
+			if (slide && moving == 0 && sDisplay.Mapped())
+				firstMotion = system_time() - requested;
 			moving++;
 			if (s.red != previous.red || s.blue != previous.blue)
 				distinct++;
@@ -248,6 +255,13 @@ observe(BScreen& screen, const char* name, int32 full, int32 row, bool red, bool
 		printf("%s %s, endpoint only (desktop exceeds snapshot limit)\n",
 			correct ? "PASS" : "FAIL", name);
 		return correct;
+	}
+	if (firstMotion >= 0) {
+		printf("%s first mixed sample at %.3f ms\n", name, firstMotion / 1000.0);
+		if (sSlideBudget && firstMotion / 1000.0 > sSlideBudget) {
+			fprintf(stderr, "FAIL %s exceeded the %.3f ms slide budget\n", name, sSlideBudget);
+			correct = false;
+		}
 	}
 	printf("%s %s, %" B_PRId32 " intermediate samples, %" B_PRId32
 		" changes, red %" B_PRId32
@@ -321,11 +335,23 @@ main(int argc, char** argv)
 			observeScreen = true;
 		else if (strcmp(argv[i], "--require-gpu") == 0)
 			sRequireGPU = true;
-		else {
+		else if (strcmp(argv[i], "--gpu-slide-ms") == 0 && i + 1 < argc) {
+			char* end;
+			sSlideBudget = strtod(argv[++i], &end);
+			if (*end || !isfinite(sSlideBudget) || sSlideBudget <= 0) {
+				fprintf(stderr, "Expected a positive slide budget in ms\n");
+				return 1;
+			}
+			sRequireGPU = true;
+		} else {
 			fprintf(stderr, "Usage: %s [--display | --rpi-display] [--vertical] "
-				"[--busy] [--observer] [--require-gpu]\n", argv[0]);
+				"[--busy] [--observer] [--require-gpu] [--gpu-slide-ms limit]\n", argv[0]);
 			return 1;
 		}
+	}
+	if (sSlideBudget && !display && !piOnly) {
+		fprintf(stderr, "--gpu-slide-ms requires a mapped display\n");
+		return 1;
 	}
 	BApplication app("application/x-vnd.airOS-compositor-transition-test");
 	if (count_workspaces() < 2)
@@ -422,13 +448,15 @@ main(int argc, char** argv)
 	red->Minimize(false);
 	success &= observe(screen, "restore", full, row, true, false);
 	success &= check_gpu(before, "restore");
+	bigtime_t requested = system_time();
 	activate_workspace(second);
-	success &= observe(screen, "forward", full, row, false, true, slide);
+	success &= observe(screen, "forward", full, row, false, true, slide, requested);
 	success &= check_gpu(before, "forward", true);
 	if (observeScreen)
 		observed &= observer.Check(0x2a1fe3, full);
+	requested = system_time();
 	activate_workspace(first);
-	success &= observe(screen, "back", full, row, true, true, slide);
+	success &= observe(screen, "back", full, row, true, true, slide, requested);
 	success &= check_gpu(before, "back", true);
 	if (observeScreen) {
 		observed &= observer.Check(0xe31f2a, full);

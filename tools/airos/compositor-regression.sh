@@ -4,7 +4,8 @@
 set -u
 usage()
 {
-	echo "Usage: $0 pi|vulkan|rock|gles|capture [all|gpu|desktop|motion|idle|effects|busy|stream|large|dpms|chrome|observer] [p95-ms]" >&2
+	echo "Usage: $0 pi|vulkan|rock|gles|capture [all|gpu|desktop|motion|idle|effects|busy|stream|large|dpms|chrome|observer] [limit-ms]" >&2
+	echo "For busy and observer, the limit requires GPU-only slides and bounds the first mixed sample. Other timed tests use p95." >&2
 	exit 2
 }
 
@@ -20,8 +21,8 @@ case "$backend" in
 esac
 case "$group" in
 	all|gpu|desktop|motion|idle|effects) ;;
-	busy|dpms|chrome|observer) [ -n "$display" ] && [ -z "$limit" ] || usage ;;
-	stream|large) [ -n "$display" ] || usage ;;
+	dpms|chrome) [ -n "$display" ] && [ -z "$limit" ] || usage ;;
+	busy|observer|stream|large) [ -n "$display" ] || usage ;;
 	*) usage ;;
 esac
 if [ "$backend" = capture ]; then
@@ -126,16 +127,19 @@ if [ "$group" = effects ]; then
 		run compositor_effects_test $display --require-gpu
 	fi
 fi
-if [ "$group" = busy ]; then
-	run compositor_transition_test "$display" --busy --require-gpu
-	run compositor_transition_test "$display" --busy --vertical --require-gpu
+if [ "$group" = busy ] || [ "$group" = observer ]; then
+	set -- "$display" "--$group" --require-gpu
+	if [ -n "$limit" ]; then
+		set -- "$@" --gpu-slide-ms "$limit"
+	fi
+	run compositor_transition_test "$@"
+	if [ "$group" = busy ]; then
+		run compositor_transition_test "$@" --vertical
+	fi
 fi
 if [ "$group" = chrome ]; then
 	run compositor_palette_test "$display"
 	run compositor_chrome_test --stock
-fi
-if [ "$group" = observer ]; then
-	run compositor_transition_test "$display" --observer --require-gpu
 fi
 if [ "$group" = stream ]; then
 	timed compositor_latency_test --stream
