@@ -8785,24 +8785,98 @@ cache_may_have_modified_pages(VMCache* cache)
 }
 
 
-static status_t
-fs_sync(dev_t device)
+/*!	Writes back the modified pages of all files of a mount, for fs_sync().
+
+	A file is waited for until it is written. Next to others who keep the disk
+	busy that takes long, and even with an idle one it leaves the disk nothing
+	to do between two files. So when there are more than a few of them, several
+	threads do it, each one file at a time, like as many fsync()s would.
+*/
+class MountFilesWriter {
+public:
+								MountFilesWriter(struct fs_mount* mount);
+								~MountFilesWriter();
+
+			status_t			Write();
+
+private:
+			struct vnode*		_NextVnode();
+			void				_WriteFiles(bool startHelpers);
+			void				_StartHelper();
+	static	status_t			_HelperEntry(void* self);
+
+private:
+	static	const int32			kMaxVnodesPerLock = 256;
+	static	const int32			kFilesBeforeHelp = 2;
+	static	const int32			kMaxHelpers = 7;
+
+			struct fs_mount*	fMount;
+			struct vnode		fPosition;
+				// in the mount's list, before the next vnode to look at
+			struct vnode		fEnd;
+				// after the last one that was there when we started: what
+				// comes later is not for this sync() to write, and with
+				// somebody creating files all the time there would be no end
+				// to it. (A vnode that is freed and loaded again gets behind
+				// it, too; free_vnode() has written its pages.)
+			int32				fError;
+			thread_id			fHelpers[kMaxHelpers];
+			int32				fHelperCount;
+};
+
+
+MountFilesWriter::MountFilesWriter(struct fs_mount* mount)
+	:
+	fMount(mount),
+	fError(B_OK),
+	fHelperCount(0)
 {
-	static const int32 kMaxVnodesPerLock = 256;
+	memset(&fPosition, 0, sizeof(fPosition));
+	fPosition.SetBusy(true);
+	memset(&fEnd, 0, sizeof(fEnd));
+	fEnd.SetBusy(true);
 
-	struct fs_mount* mount;
-	status_t status = get_mount(device, &mount);
-	if (status != B_OK)
-		return status;
+	// (fs_unmount() goes through the list with the write lock only)
+	ReadLocker locker(sVnodeLock);
+	MutexLocker mountLocker(fMount->lock);
+	fMount->vnodes.Add(&fPosition, false);
+	fMount->vnodes.Add(&fEnd);
+}
 
-	struct vnode marker;
-	memset(&marker, 0, sizeof(marker));
-	marker.SetBusy(true);
-	marker.SetRemoved(true);
 
-	// First, synchronize all file caches
-	status_t pagesStatus = B_OK;
+MountFilesWriter::~MountFilesWriter()
+{
+	ReadLocker locker(sVnodeLock);
+	MutexLocker mountLocker(fMount->lock);
+	fMount->vnodes.Remove(&fPosition);
+	fMount->vnodes.Remove(&fEnd);
+}
 
+
+/*!	Returns only when all files have been written.
+	\return The first error, if there was one.
+*/
+status_t
+MountFilesWriter::Write()
+{
+	_WriteFiles(true);
+
+	// They use this object. (It does not matter that they are in the kernel's
+	// team, and we may not be: that one is not found anymore means that it is
+	// done.)
+	for (int32 i = 0; i < fHelperCount; i++)
+		wait_for_thread(fHelpers[i], NULL);
+
+	return atomic_get(&fError);
+}
+
+
+/*!	Returns the next vnode that may have something to write, with a reference
+	to it, or \c NULL when there are no more.
+*/
+struct vnode*
+MountFilesWriter::_NextVnode()
+{
 	while (true) {
 		// The read lock keeps vnodes that are not busy from being freed: that
 		// starts with making them busy, and before their cache goes the write
@@ -8811,42 +8885,36 @@ fs_sync(dev_t device)
 		ReadLocker locker(sVnodeLock);
 
 		// synchronize access to vnode list
-		MutexLocker mountLocker(mount->lock);
-
-		struct vnode* vnode;
-		if (!marker.IsRemoved()) {
-			vnode = mount->vnodes.GetNext(&marker);
-			mount->vnodes.Remove(&marker);
-			marker.SetRemoved(true);
-		} else
-			vnode = mount->vnodes.First();
+		MutexLocker mountLocker(fMount->lock);
 
 		// Most vnodes have nothing to write: find the next one that may have.
-		bool found = false;
-		int32 maxVnodesToSee = kMaxVnodesPerLock;
+		struct vnode* next = fMount->vnodes.GetNext(&fPosition);
 		struct vnode* lastSeen = NULL;
-		while (vnode != NULL && maxVnodesToSee-- > 0) {
-			lastSeen = vnode;
-			VMCache* cache = atomic_pointer_get(&vnode->cache);
-			if (cache != NULL && !vnode->IsRemoved() && !vnode->IsBusy()
+		struct vnode* vnode = NULL;
+		int32 maxVnodesToSee = kMaxVnodesPerLock;
+		while (vnode == NULL && next != NULL && next != &fEnd
+			&& maxVnodesToSee-- > 0) {
+			lastSeen = next;
+			VMCache* cache = atomic_pointer_get(&next->cache);
+			if (cache != NULL && !next->IsRemoved() && !next->IsBusy()
 				&& cache_may_have_modified_pages(cache)) {
-				found = true;
-				break;
+				vnode = next;
 			}
-			vnode = mount->vnodes.GetNext(vnode);
+			next = fMount->vnodes.GetNext(next);
 		}
 
-		if (vnode == NULL)
-			break;
+		if (lastSeen == NULL)
+			return NULL;
 
-		// insert marker vnode again
-		mount->vnodes.InsertBefore(mount->vnodes.GetNext(lastSeen), &marker);
-		marker.SetRemoved(false);
+		// go on after it
+		fMount->vnodes.Remove(&fPosition);
+		fMount->vnodes.InsertBefore(fMount->vnodes.GetNext(lastSeen),
+			&fPosition);
 
 		// (a vnode's lock must not be waited for with the mount's lock held)
 		mountLocker.Unlock();
 
-		if (!found)
+		if (vnode == NULL)
 			continue;
 
 		AutoLocker<Vnode> nodeLocker(vnode);
@@ -8857,19 +8925,74 @@ fs_sync(dev_t device)
 			// this vnode has been unused before
 			vnode_used(vnode);
 		}
+		return vnode;
+	}
+}
 
-		nodeLocker.Unlock();
-		locker.Unlock();
+
+void
+MountFilesWriter::_WriteFiles(bool startHelpers)
+{
+	int32 count = 0;
+	while (struct vnode* vnode = _NextVnode()) {
+		if (startHelpers && ++count > kFilesBeforeHelp
+			&& fHelperCount < kMaxHelpers) {
+			_StartHelper();
+		}
 
 		if (vnode->cache != NULL && !vnode->IsRemoved()) {
 			// (a page that cannot be written makes it an error: an unmount
 			// then fails unless it is forced, its vnode would lose it)
-			status_t writeStatus = vnode->cache->WriteModified();
-			if (writeStatus != B_OK && pagesStatus == B_OK)
-				pagesStatus = writeStatus;
+			status_t status = vnode->cache->WriteModified();
+			if (status != B_OK)
+				atomic_test_and_set(&fError, status, B_OK);
 		}
 
 		put_vnode(vnode);
+	}
+}
+
+
+void
+MountFilesWriter::_StartHelper()
+{
+	// each needs memory to write with, and this may be there to free some
+	if (low_resource_state(B_KERNEL_RESOURCE_PAGES | B_KERNEL_RESOURCE_MEMORY)
+			>= B_LOW_RESOURCE_WARNING) {
+		return;
+	}
+
+	thread_id thread = spawn_kernel_thread(&_HelperEntry, "sync files",
+		thread_get_current_thread()->priority, this);
+	if (thread < 0)
+		return;
+
+	fHelpers[fHelperCount++] = thread;
+	resume_thread(thread);
+}
+
+
+/*static*/ status_t
+MountFilesWriter::_HelperEntry(void* self)
+{
+	((MountFilesWriter*)self)->_WriteFiles(false);
+	return B_OK;
+}
+
+
+static status_t
+fs_sync(dev_t device)
+{
+	struct fs_mount* mount;
+	status_t status = get_mount(device, &mount);
+	if (status != B_OK)
+		return status;
+
+	// First, synchronize all file caches
+	status_t pagesStatus;
+	{
+		MountFilesWriter writer(mount);
+		pagesStatus = writer.Write();
 	}
 
 	// Let the file systems do their synchronizing work

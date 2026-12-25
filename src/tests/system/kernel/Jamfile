@@ -128,6 +128,10 @@ SimpleTest fsync_durability_test : fsync_durability_test.cpp ;
 # many threads create, rename, remove and look up the same files at once
 SimpleTest vnode_race_test : vnode_race_test.cpp ;
 
+# sync() ends although others keep writing new files
+SimpleTest sync_busy_writers_test : sync_busy_writers_test.cpp
+	: [ TargetLibstdc++ ] ;
+
 # a new semaphore reported the latest holder of the one that had its slot
 # before (airos-works/haiku#153)
 SimpleTest sem_slot_reuse_test : sem_slot_reuse_test.cpp ;

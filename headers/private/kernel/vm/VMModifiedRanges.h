@@ -49,6 +49,7 @@ public:
 	inline	uint32				StartWriting();
 	inline	void				WritingDone(uint32 group);
 
+	inline	page_number			RangeEnd(page_number page) const;
 	inline	bool				FindRange(page_number& _page,
 									page_number& _endPage) const;
 	inline	void				SetBeingWritten(page_number firstPage,
@@ -168,6 +169,15 @@ VMModifiedRanges::WritingDone(uint32 group)
 
 	if (IsClean())
 		fRangeShift = kMinRangeShift;
+}
+
+
+/*!	Returns the end of the range \a page is in.
+*/
+VMModifiedRanges::page_number
+VMModifiedRanges::RangeEnd(page_number page) const
+{
+	return ((page >> fRangeShift) + 1) << fRangeShift;
 }
 
 

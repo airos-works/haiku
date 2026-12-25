@@ -1188,10 +1188,15 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 
 	VMModifiedRanges::page_number position = firstPage;
 	VMModifiedRanges::page_number end = endPage;
-	if (end >= (page_num_t)((cache->virtual_end + B_PAGE_SIZE - 1)
-			>> PAGE_SHIFT)) {
-		// there are no pages after it: up to the end of the last range
-		end = UINT64_MAX;
+	const VMModifiedRanges::page_number fileEnd
+		= (cache->virtual_end + B_PAGE_SIZE - 1) >> PAGE_SHIFT;
+	if (end >= fileEnd) {
+		// There are no pages after it now. Up to the end of the last range, so
+		// that this one can become clean, but not further: when somebody keeps
+		// writing to the end of the file, we would follow for ever.
+		end = fileEnd;
+		if (ranges != NULL && end > 0)
+			end = ranges->RangeEnd(end - 1);
 	}
 
 	// (The caller's reference to the cache keeps its store, which may be on
