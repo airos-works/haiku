@@ -140,9 +140,82 @@ vm_page_mapped_pages_count()
 static VMPageQueue sFreePageQueue;
 static VMPageQueue sClearPageQueue;
 static ModifiedPageQueue sDefaultModifiedPageQueue;
-static VMPageQueue sInactivePageQueue;
-static VMPageQueue sActivePageQueue;
 static VMPageQueue sCachedPageQueue;
+
+
+/*!	The active and the inactive pages. Every page a program gets, unmaps or
+	gives back goes into or out of one of these queues, so with one lock for
+	each all processors would wait for each other. Therefore they are split into
+	several queues with a lock each: which one a page belongs to depends on its
+	number, pages next to each other mostly belong to the same one. (What a
+	thread allocates in a row comes from a batch of pages, see page_stock.)
+	Only the page daemon needs the pages in an order, and it goes through all
+	queues at the same pace.
+*/
+struct SplitPageQueue {
+	void Init()
+	{
+		for (uint32 i = 0; i < kMaxParts; i++)
+			fParts[i].queue.Init();
+		fScanStart = 0;
+	}
+
+	static void SetPartCount(uint32 count)
+	{
+		sPartCount = count;
+	}
+
+	static uint32 CountParts()
+	{
+		return sPartCount;
+	}
+
+	VMPageQueue& PartAt(uint32 index)
+	{
+		return fParts[index].queue;
+	}
+
+	inline VMPageQueue* QueueFor(const vm_page* page);
+
+	// The part the next full scan begins with. Only for the page daemon.
+	uint32 ScanStart() const
+	{
+		return fScanStart;
+	}
+
+	void SetScanStart(uint32 index)
+	{
+		fScanStart = index % sPartCount;
+	}
+
+	page_num_t Count() const
+	{
+		page_num_t count = 0;
+		for (uint32 i = 0; i < sPartCount; i++)
+			count += fParts[i].queue.Count();
+		return count;
+	}
+
+public:
+	static const uint32 kMaxParts = 32;
+
+private:
+	static const uint32 kPagesInARow = 32;
+
+	struct CACHE_LINE_ALIGN Part {
+		VMPageQueue	queue;
+	};
+
+	static	uint32	sPartCount;
+						// a power of two
+			Part	fParts[kMaxParts];
+			uint32	fScanStart;
+};
+
+uint32 SplitPageQueue::sPartCount = 1;
+
+static SplitPageQueue sInactivePageQueue;
+static SplitPageQueue sActivePageQueue;
 
 // cached pages freed, and the page daemon's verdict on the rate
 static int32 sCachedPagesFreed;
@@ -180,6 +253,14 @@ update_cache_churn()
 
 
 static vm_page *sPages;
+
+inline VMPageQueue*
+SplitPageQueue::QueueFor(const vm_page* page)
+{
+	return &fParts[(page - sPages) / kPagesInARow & (sPartCount - 1)].queue;
+}
+
+
 static page_num_t sPhysicalPageOffset;
 vm_page* gPageArrayOrigin;
 vm_page* gPageLinkBase;
@@ -196,14 +277,15 @@ static bool sPageDaemonPaging = false;
 	// the page daemon is in a run of full scans
 
 // Queue markers are descriptors after the pages in the page array, so that
-// the queues can link them (VMPageLink). The first is the page daemon's, for
-// its full scans; free_cached_pages(), which any thread reserving pages can
-// call, takes one of the others.
+// the queues can link them (VMPageLink). The first ones are the page daemon's,
+// for its full scans (one for each part of a queue); free_cached_pages(), which
+// any thread reserving pages can call, takes one of the others.
 static const uint32 kPageMarkerPoolSize = 32;
 	// as many bits as sFreePageMarkers has
-static const uint32 kPageMarkerCount = 1 + kPageMarkerPoolSize;
+static const uint32 kPageDaemonMarkerCount = SplitPageQueue::kMaxParts;
+static const uint32 kPageMarkerCount
+	= kPageDaemonMarkerCount + kPageMarkerPoolSize;
 static vm_page* sPageMarkers;
-static vm_page* sPageDaemonMarker;
 static int32 sFreePageMarkers = -1;
 	// a bit for each marker of the pool that is free
 
@@ -885,8 +967,8 @@ find_page(int argc, char **argv)
 		{ "clear",		&sClearPageQueue },
 		{ "modified-default", &sDefaultModifiedPageQueue },
 		{ "modified-cache", page->Cache() != NULL ? page->Cache()->ModifiedQueue() : NULL },
-		{ "active",		&sActivePageQueue },
-		{ "inactive",	&sInactivePageQueue },
+		{ "active",		sActivePageQueue.QueueFor(page) },
+		{ "inactive",	sInactivePageQueue.QueueFor(page) },
 		{ "cached",		&sCachedPageQueue },
 		{ NULL, NULL }
 	};
@@ -1105,10 +1187,36 @@ dump_page_long(int argc, char **argv)
 }
 
 
+static void
+dump_page_queue(struct VMPageQueue* queue, bool list)
+{
+	kprintf("queue = %p, queue->head = %p, queue->tail = %p, queue->count = %"
+		B_PRIuPHYSADDR "\n", queue, queue->Head(), queue->Tail(),
+		queue->Count());
+
+	if (list) {
+		struct vm_page *page = queue->Head();
+
+		kprintf("page        cache       type       state  wired  usage\n");
+		for (page_num_t i = 0; page; i++, page = queue->Next(page)) {
+			if (page->Cache() == NULL) {
+				kprintf("%p  (marker)\n", page);
+				continue;
+			}
+			kprintf("%p  %p  %-7s %8s  %5d  %5d\n", page, page->Cache(),
+				vm_cache_type_to_string(page->Cache()->type),
+				page_state_to_string(page->State()),
+				page->WiredCount(), page->usage_count);
+		}
+	}
+}
+
+
 static int
 dump_page_queue(int argc, char **argv)
 {
-	struct VMPageQueue *queue;
+	struct VMPageQueue *queue = NULL;
+	SplitPageQueue *splitQueue = NULL;
 
 	if (argc < 2) {
 		kprintf("usage: page_queue <address/name> [list]\n");
@@ -1124,9 +1232,9 @@ dump_page_queue(int argc, char **argv)
 	else if (!strcmp(argv[1], "modified-default"))
 		queue = &sDefaultModifiedPageQueue;
 	else if (!strcmp(argv[1], "active"))
-		queue = &sActivePageQueue;
+		splitQueue = &sActivePageQueue;
 	else if (!strcmp(argv[1], "inactive"))
-		queue = &sInactivePageQueue;
+		splitQueue = &sInactivePageQueue;
 	else if (!strcmp(argv[1], "cached"))
 		queue = &sCachedPageQueue;
 	else {
@@ -1134,21 +1242,11 @@ dump_page_queue(int argc, char **argv)
 		return 0;
 	}
 
-	kprintf("queue = %p, queue->head = %p, queue->tail = %p, queue->count = %"
-		B_PRIuPHYSADDR "\n", queue, queue->Head(), queue->Tail(),
-		queue->Count());
-
-	if (argc == 3) {
-		struct vm_page *page = queue->Head();
-
-		kprintf("page        cache       type       state  wired  usage\n");
-		for (page_num_t i = 0; page; i++, page = queue->Next(page)) {
-			kprintf("%p  %p  %-7s %8s  %5d  %5d\n", page, page->Cache(),
-				vm_cache_type_to_string(page->Cache()->type),
-				page_state_to_string(page->State()),
-				page->WiredCount(), page->usage_count);
-		}
-	}
+	if (splitQueue != NULL) {
+		for (uint32 i = 0; i < SplitPageQueue::CountParts(); i++)
+			dump_page_queue(&splitQueue->PartAt(i), argc == 3);
+	} else
+		dump_page_queue(queue, argc == 3);
 	return 0;
 }
 
@@ -1670,9 +1768,9 @@ page_queue_for(vm_page* page, uint8 state)
 {
 	switch (state) {
 		case PAGE_STATE_ACTIVE:
-			return &sActivePageQueue;
+			return sActivePageQueue.QueueFor(page);
 		case PAGE_STATE_INACTIVE:
-			return &sInactivePageQueue;
+			return sInactivePageQueue.QueueFor(page);
 		case PAGE_STATE_MODIFIED:
 		{
 			VMPageQueue* queue = page->Cache()->ModifiedQueue();
@@ -2188,7 +2286,7 @@ remove_page_marker(struct vm_page &marker)
 	DEBUG_PAGE_ACCESS_CHECK(&marker);
 
 	if (marker.State() < PAGE_STATE_FIRST_UNQUEUED)
-		page_queue_for(NULL, marker.State())->RemoveUnlocked(&marker);
+		page_queue_for(&marker, marker.State())->RemoveUnlocked(&marker);
 
 	marker.SetState(PAGE_STATE_UNUSED);
 }
@@ -2204,7 +2302,7 @@ get_page_marker()
 		int32 previous = atomic_test_and_set(&sFreePageMarkers,
 			free & ~(int32)(1u << index), free);
 		if (previous == free) {
-			vm_page& marker = sPageMarkers[1 + index];
+			vm_page& marker = sPageMarkers[kPageDaemonMarkerCount + index];
 			init_page_marker(marker);
 			return &marker;
 		}
@@ -2220,8 +2318,114 @@ put_page_marker(vm_page* marker)
 {
 	remove_page_marker(*marker);
 	atomic_or(&sFreePageMarkers,
-		(int32)(1u << (marker - sPageMarkers - 1)));
+		(int32)(1u << (marker - sPageMarkers - kPageDaemonMarkerCount)));
 }
+
+
+/*!	Goes once through a split queue, for a full scan of the page daemon (the
+	only thread that may use this): from the oldest page to the newest, a few
+	pages of each part in turn. Pages may be removed from the queue or put at
+	its end meanwhile, the ones just returned included.
+	Many scans end early, when they have found enough pages. So each begins with
+	the part after the one the last scan ended with: otherwise the pages of the
+	first parts would be aged and taken away all the time, those of the last
+	ones hardly ever. A scan that saw all pages ended with the longest part, and
+	the next one begins with that: it would always be the last one otherwise.
+*/
+class PageQueueScan {
+public:
+	PageQueueScan(SplitPageQueue& queue)
+		:
+		fQueue(queue),
+		fPart(queue.ScanStart()),
+		fRun(0),
+		fLastPart(fPart),
+		fComplete(false)
+	{
+		for (uint32 i = 0; i < SplitPageQueue::CountParts(); i++) {
+			fToScan[i] = queue.PartAt(i).Count();
+			init_page_marker(sPageMarkers[i]);
+			fMarked[i] = false;
+		}
+	}
+
+	~PageQueueScan()
+	{
+		for (uint32 i = 0; i < SplitPageQueue::CountParts(); i++) {
+			if (fMarked[i])
+				fQueue.PartAt(i).RemoveUnlocked(&sPageMarkers[i]);
+		}
+		fQueue.SetScanStart(fComplete ? fLastPart : fLastPart + 1);
+	}
+
+	/*!	Returns the next page that isn't busy, \c NULL at the end. As nothing is
+		locked, the caller has to lock the page's cache and look at the page
+		again.
+	*/
+	vm_page* Next()
+	{
+		for (uint32 finished = 0; finished < SplitPageQueue::CountParts();) {
+			if (fRun < kPagesInTurn) {
+				if (vm_page* page = _NextInPart()) {
+					fRun++;
+					fLastPart = fPart;
+					return page;
+				}
+				finished++;
+			}
+			fPart = (fPart + 1) % SplitPageQueue::CountParts();
+			fRun = 0;
+		}
+		fComplete = true;
+		return NULL;
+	}
+
+private:
+	vm_page* _NextInPart()
+	{
+		if (fToScan[fPart] == 0)
+			return NULL;
+
+		VMPageQueue& queue = fQueue.PartAt(fPart);
+		vm_page* marker = &sPageMarkers[fPart];
+		InterruptsSpinLocker locker(queue.GetLock());
+
+		vm_page* page;
+		if (fMarked[fPart]) {
+			page = queue.Next(marker);
+			queue.Remove(marker);
+			fMarked[fPart] = false;
+		} else
+			page = queue.Head();
+
+		for (; page != NULL && fToScan[fPart] > 0; page = queue.Next(page)) {
+			fToScan[fPart]--;
+			if (!page->busy) {
+				// mark the position
+				queue.InsertAfter(page, marker);
+				fMarked[fPart] = true;
+				return page;
+			}
+		}
+
+		fToScan[fPart] = 0;
+		return NULL;
+	}
+
+private:
+	static const uint32 kPagesInTurn = 32;
+
+	SplitPageQueue&	fQueue;
+	uint32			fPart;
+	uint32			fRun;
+						// pages of this part in this turn
+	uint32			fLastPart;
+						// the one the last page was from
+	bool			fComplete;
+	page_num_t		fToScan[SplitPageQueue::kMaxParts];
+	bool			fMarked[SplitPageQueue::kMaxParts];
+						// whether the part's marker is in the queue
+};
 
 
 // #pragma mark -
@@ -2323,6 +2527,37 @@ free_cached_page(vm_page *page, bool dontWait)
 }
 
 
+/*!	Puts a cached page that has been read since it was queued at the end of
+	the queue and forgets that it was read (see
+	vm_page_mark_cached_page_used()).
+	\return Whether it did, i.e. whether the page should not be freed yet.
+*/
+static bool
+give_cached_page_second_chance(vm_page* page, bool dontWait)
+{
+	// Just a hint without the cache's lock: this is the same page, but it may
+	// belong to someone else by now.
+	if (!page->accessed)
+		return false;
+
+	if (vm_cache_acquire_locked_page_cache(page, dontWait) == NULL)
+		return false;
+	VMCache* cache = page->Cache();
+
+	const bool used = !page->busy && page->State() == PAGE_STATE_CACHED
+		&& page->accessed;
+	if (used) {
+		DEBUG_PAGE_ACCESS_START(page);
+		page->accessed = false;
+		sCachedPageQueue.RequeueUnlocked(page, true);
+		DEBUG_PAGE_ACCESS_END(page);
+	}
+
+	cache->ReleaseRefAndUnlock();
+	return used;
+}
+
+
 static uint32
 free_cached_pages(uint32 pagesToFree, bool dontWait)
 {
@@ -2331,10 +2566,21 @@ free_cached_pages(uint32 pagesToFree, bool dontWait)
 
 	uint32 pagesFreed = 0;
 
+	// Pages that were read again get a second chance. Not all of them,
+	// though: a thread that needs one page must not look at the whole queue
+	// first when everything in it has been used.
+	uint32 secondChances = marker != NULL ? 32 + pagesToFree * 2 : 0;
+
 	while (pagesFreed < pagesToFree) {
 		vm_page *page = find_cached_page_candidate(marker);
 		if (page == NULL)
 			break;
+
+		if (secondChances > 0
+			&& give_cached_page_second_chance(page, dontWait)) {
+			secondChances--;
+			continue;
+		}
 
 		if (free_cached_page(page, dontWait)) {
 			ReadLocker locker(sFreePageQueuesLock);
@@ -2433,15 +2679,23 @@ idle_scan_page(vm_page* page, VMCache* cache)
 }
 
 
+static void idle_scan_active_pages(VMPageQueue& queue, uint32 runs);
+
+
 static void
 idle_scan_active_pages(page_stats& pageStats)
 {
-	VMPageQueue& queue = sActivePageQueue;
+	const uint32 runs = idle_scan_runs_for_full_queue(pageStats);
+	for (uint32 i = 0; i < SplitPageQueue::CountParts(); i++)
+		idle_scan_active_pages(sActivePageQueue.PartAt(i), runs);
+}
 
-	// We want to scan the whole queue in roughly
-	// idle_scan_runs_for_full_queue() runs.
-	uint32 maxToScan = queue.Count()
-		/ idle_scan_runs_for_full_queue(pageStats) + 1;
+
+static void
+idle_scan_active_pages(VMPageQueue& queue, uint32 runs)
+{
+	// We want to scan the whole queue in roughly \a runs runs.
+	uint32 maxToScan = queue.Count() / runs + 1;
 
 	while (maxToScan > 0) {
 		maxToScan--;
@@ -2514,31 +2768,14 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel,
 			maxPending - atomic_get(&sModifiedTemporaryPages), (int32)0);
 	}
 
-	vm_page& marker = *sPageDaemonMarker;
-	init_page_marker(marker);
-
-	VMPageQueue& queue = sInactivePageQueue;
-	InterruptsSpinLocker queueLocker(queue.GetLock());
-	uint32 maxToScan = queue.Count();
+	PageQueueScan scan(sInactivePageQueue);
 	ModifiedPageQueue* modifiedQueue = NULL;
 
-	vm_page* nextPage = queue.Head();
-
-	while (pagesToFree > 0 && maxToScan > 0) {
-		maxToScan--;
-
+	while (pagesToFree > 0) {
 		// get the next page
-		vm_page* page = nextPage;
+		vm_page* page = scan.Next();
 		if (page == NULL)
 			break;
-		nextPage = queue.Next(page);
-
-		if (page->busy)
-			continue;
-
-		// mark the position
-		queue.InsertAfter(page, &marker);
-		queueLocker.Unlock();
 
 		// lock the page's cache
 		VMCache* cache = vm_cache_acquire_locked_page_cache(page, true);
@@ -2546,9 +2783,6 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel,
 				|| page->State() != PAGE_STATE_INACTIVE) {
 			if (cache != NULL)
 				cache->ReleaseRefAndUnlock();
-			queueLocker.Lock();
-			nextPage = queue.Next(&marker);
-			queue.Remove(&marker);
 			continue;
 		}
 
@@ -2619,14 +2853,7 @@ full_scan_inactive_pages(page_stats& pageStats, int32 despairLevel,
 		DEBUG_PAGE_ACCESS_END(page);
 
 		cache->ReleaseRefAndUnlock();
-
-		// remove the marker
-		queueLocker.Lock();
-		nextPage = queue.Next(&marker);
-		queue.Remove(&marker);
 	}
-
-	queueLocker.Unlock();
 
 	_result.reclaimed += pagesToCached;
 	_result.flushed += pagesToModified;
@@ -2650,13 +2877,6 @@ static void
 full_scan_active_pages(page_stats& pageStats, int32 despairLevel,
 	full_scan_result& _result)
 {
-	vm_page& marker = *sPageDaemonMarker;
-	init_page_marker(marker);
-
-	VMPageQueue& queue = sActivePageQueue;
-	InterruptsSpinLocker queueLocker(queue.GetLock());
-	uint32 maxToScan = queue.Count();
-
 	int32 pagesToDeactivate = active_paging_deficit(pageStats)
 		+ std::max((int32)sInactivePagesTarget
 			- (int32)sInactivePageQueue.Count(), (int32)0);
@@ -2668,32 +2888,19 @@ full_scan_active_pages(page_stats& pageStats, int32 despairLevel,
 	uint32 pagesToInactive = 0;
 	uint32 pagesScanned = 0;
 
-	vm_page* nextPage = queue.Head();
+	PageQueueScan scan(sActivePageQueue);
 
-	while (pagesToDeactivate > 0 && maxToScan > 0) {
-		maxToScan--;
-
+	while (pagesToDeactivate > 0) {
 		// get the next page
-		vm_page* page = nextPage;
+		vm_page* page = scan.Next();
 		if (page == NULL)
 			break;
-		nextPage = queue.Next(page);
-
-		if (page->busy)
-			continue;
-
-		// mark the position
-		queue.InsertAfter(page, &marker);
-		queueLocker.Unlock();
 
 		// lock the page's cache
 		VMCache* cache = vm_cache_acquire_locked_page_cache(page, true);
 		if (cache == NULL || page->busy || page->State() != PAGE_STATE_ACTIVE) {
 			if (cache != NULL)
 				cache->ReleaseRefAndUnlock();
-			queueLocker.Lock();
-			nextPage = queue.Next(&marker);
-			queue.Remove(&marker);
 			continue;
 		}
 
@@ -2737,14 +2944,7 @@ full_scan_active_pages(page_stats& pageStats, int32 despairLevel,
 		DEBUG_PAGE_ACCESS_END(page);
 
 		cache->ReleaseRefAndUnlock();
-
-		// remove the marker
-		queueLocker.Lock();
-		nextPage = queue.Next(&marker);
-		queue.Remove(&marker);
 	}
-
-	queueLocker.Unlock();
 
 	_result.deactivated += pagesToInactive;
 
@@ -3023,6 +3223,17 @@ vm_page_init(kernel_args *args)
 {
 	TRACE(("vm_page_init: entry\n"));
 
+	// Two parts of the active and inactive queues per CPU, so that it is rare
+	// that two need the same one at once.
+	uint32 queueParts = 1;
+	if (args->num_cpus > 1) {
+		while (queueParts < args->num_cpus * 2
+			&& queueParts < SplitPageQueue::kMaxParts) {
+			queueParts *= 2;
+		}
+	}
+	SplitPageQueue::SetPartCount(queueParts);
+
 	// init page queues
 	sDefaultModifiedPageQueue.Init();
 	sInactivePageQueue.Init();
@@ -3070,7 +3281,6 @@ vm_page_init(kernel_args *args)
 		sPageMarkers[i].InitState(PAGE_STATE_UNUSED);
 		sPageMarkers[i].busy = true;
 	}
-	sPageDaemonMarker = &sPageMarkers[0];
 
 	sUnreservedFreePages = sNumPages;
 
@@ -3600,8 +3810,21 @@ allocate_page_run(page_num_t start, page_num_t length, uint32 flags,
 
 	// add pages to target queue
 	if (pageState < PAGE_STATE_FIRST_UNQUEUED) {
+		// (which has several parts, and the pages next to each other go to
+		// the same one)
 		freePages.TakeFrom(&clearPages);
-		page_queue_for(NULL, pageState)->AppendUnlocked(freePages, length);
+		VMPageQueue::PageList pages;
+		uint32 count = 0;
+		while (vm_page* page = freePages.RemoveHead()) {
+			pages.Add(page);
+			count++;
+			VMPageQueue* queue = page_queue_for(page, pageState);
+			vm_page* next = freePages.Head();
+			if (next == NULL || page_queue_for(next, pageState) != queue) {
+				queue->AppendUnlocked(pages, count);
+				count = 0;
+			}
+		}
 	}
 
 #if VM_PAGE_ALLOCATION_TRACKING_AVAILABLE
@@ -3932,6 +4155,26 @@ vm_page_requeue(struct vm_page *page, bool tail, VMPageQueue** _queue)
 		return;
 
 	queue->RequeueUnlocked(page, tail);
+}
+
+
+/*!	Remembers that a page of the file cache has been read, for a page that is
+	not mapped: free_cached_pages() keeps it for another round of the queue
+	then. This doesn't lock the queue, which all processors reading cached
+	files share.
+	The page's cache must be locked.
+*/
+void
+vm_page_mark_cached_page_used(struct vm_page *page)
+{
+	PAGE_ASSERT(page, page->Cache() != NULL);
+	page->Cache()->AssertLocked();
+
+	// (a modified page is a cached one once it has been written back)
+	if (!page->accessed && (page->State() == PAGE_STATE_CACHED
+			|| page->State() == PAGE_STATE_MODIFIED)) {
+		page->accessed = true;
+	}
 }
 
 

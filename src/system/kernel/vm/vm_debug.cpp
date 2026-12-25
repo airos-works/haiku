@@ -547,8 +547,8 @@ dump_area(int argc, char** argv)
 	} else {
 		// walk through the area list, looking for the arguments as a name
 
-		VMAreasTree::Iterator it = VMAreas::GetIterator();
-		while ((area = it.Next()) != NULL) {
+		area = NULL;
+		while ((area = VMAreas::DebugNext(area)) != NULL) {
 			if (((mode & 4) != 0
 					&& !strcmp(argv[index], area->name))
 				|| (num != 0 && (((mode & 1) != 0 && (addr_t)area->id == num)
@@ -584,8 +584,8 @@ dump_area_list(int argc, char** argv)
 		B_PRINTF_POINTER_WIDTH, "addr", B_PRINTF_POINTER_WIDTH, "base",
 		B_PRINTF_POINTER_WIDTH, "size");
 
-	VMAreasTree::Iterator it = VMAreas::GetIterator();
-	while ((area = it.Next()) != NULL) {
+	area = NULL;
+	while ((area = VMAreas::DebugNext(area)) != NULL) {
 		if ((id != 0 && area->address_space->ID() != id)
 			|| (name != NULL && strstr(area->name, name) == NULL))
 			continue;

@@ -23,7 +23,7 @@ AddressSpaceLockerBase::GetAddressSpaceByAreaID(area_id id)
 {
 	VMAddressSpace* addressSpace = NULL;
 
-	VMAreas::ReadLock();
+	VMAreas::ReadLock(id);
 
 	VMArea* area = VMAreas::LookupLocked(id);
 	if (area != NULL) {
@@ -31,7 +31,7 @@ AddressSpaceLockerBase::GetAddressSpaceByAreaID(area_id id)
 		addressSpace->Get();
 	}
 
-	VMAreas::ReadUnlock();
+	VMAreas::ReadUnlock(id);
 
 	return addressSpace;
 }
@@ -275,7 +275,7 @@ AddressSpaceWriteLocker::SetFromArea(team_id team, area_id areaID,
 {
 	Unset();
 
-	VMAreas::ReadLock();
+	VMAreas::ReadLock(areaID);
 
 	area = VMAreas::LookupLocked(areaID);
 	if (area != NULL
@@ -285,7 +285,7 @@ AddressSpaceWriteLocker::SetFromArea(team_id team, area_id areaID,
 		fSpace->Get();
 	}
 
-	VMAreas::ReadUnlock();
+	VMAreas::ReadUnlock(areaID);
 
 	if (fSpace == NULL)
 		return B_BAD_VALUE;

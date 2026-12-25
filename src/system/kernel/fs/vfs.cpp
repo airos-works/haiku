@@ -4900,13 +4900,15 @@ vfs_write_pages(struct vnode* vnode, void* cookie, off_t pos,
 /*!	Gets the vnode's VMCache object. If it didn't have one, it will be
 	created if \a allocate is \c true.
 	In case it's successful, it will also grab a reference to the cache
-	it returns.
+	it returns, and the cache is locked.
 */
 extern "C" status_t
-vfs_get_vnode_cache(struct vnode* vnode, VMCache** _cache, bool allocate)
+vfs_get_locked_vnode_cache(struct vnode* vnode, VMCache** _cache,
+	bool allocate)
 {
 	if (vnode->cache != NULL) {
-		vnode->cache->AcquireRef();
+		vnode->cache->Lock();
+		vnode->cache->AcquireRefLocked();
 		*_cache = vnode->cache;
 		return B_OK;
 	}
@@ -4949,10 +4951,22 @@ vfs_get_vnode_cache(struct vnode* vnode, VMCache** _cache, bool allocate)
 	rw_lock_read_unlock(&sVnodeLock);
 
 	if (status == B_OK) {
-		vnode->cache->AcquireRef();
+		vnode->cache->Lock();
+		vnode->cache->AcquireRefLocked();
 		*_cache = vnode->cache;
 	}
 
+	return status;
+}
+
+
+/*!	Like vfs_get_locked_vnode_cache(), but the cache it returns isn't locked. */
+extern "C" status_t
+vfs_get_vnode_cache(struct vnode* vnode, VMCache** _cache, bool allocate)
+{
+	status_t status = vfs_get_locked_vnode_cache(vnode, _cache, allocate);
+	if (status == B_OK)
+		(*_cache)->Unlock();
 	return status;
 }
 

@@ -105,10 +105,11 @@ use_shared_name(uint32& random)
 			if (pread(fd, &node, sizeof(node), 0) == sizeof(node)
 				&& node != st.st_ino) {
 				// Someone may just be writing it for the first time: the file
-				// has its new size before the data. Then it is right soon. If
-				// it is not, this is the content of another file.
+				// has its new size before the data. Then it is right soon, or
+				// after some seconds when the writer has to wait for memory.
+				// If it is not, this is the content of another file.
 				const ino_t first = node;
-				for (int i = 0; i < 200 && node != st.st_ino; i++) {
+				for (int i = 0; i < 3000 && node != st.st_ino; i++) {
 					snooze(10000);
 					pread(fd, &node, sizeof(node), 0);
 				}
