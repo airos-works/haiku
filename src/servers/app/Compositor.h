@@ -269,6 +269,7 @@ private:
 			rgb_color			fBandColor;
 			size_t				fBandLayerCount;
 			size_t				fBandFirstLayer = 0;
+			bool				fBandHasBlur = false;
 			BRect				fBandBounds;
 			int32				fBandCount;
 			int32				fNextBand;

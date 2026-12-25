@@ -902,7 +902,10 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 			// the display flush at retrace. On a direct backend keep
 			// pacing CPU frames too. A resize can alternate between
 			// the two paths and publish a partial frame otherwise.
-			bool bufferedOnly = fGLES ? fGLES->Buffered() : !fGPU || fDirectFrames == 0;
+			// A V3D context can switch to readback when the display
+			// changes or an observer attaches. Use the actual last
+			// presentation. Pending direct frames always wait below.
+			bool bufferedOnly = fGLES ? !fLastDirect : !fGPU || fDirectFrames == 0;
 			bool ordinary = bufferedOnly && !pollOnly && simple
 				&& !fOverview.Active() && !changed;
 			bool idlePoll = pollOnly && stagger && !changed;
@@ -1137,7 +1140,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		fEffects.slide.Count(accelerated);
 	else if (fTransition.Active() || !scaled.empty())
 		fEffects.scale.Count(accelerated);
-	if (!glass.empty())
+	if (fBandHasBlur)
 		fEffects.blur.Count(accelerated);
 	_RecordFrame(start, accelerated);
 	if (!fPendingPresent.CountRects())
@@ -1579,6 +1582,7 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 	const std::vector<Glass>* glass)
 {
 	fBandFirstLayer = 0;
+	fBandHasBlur = false;
 	// Going from the front to the back, find out which part of which window
 	// can be seen.
 	WindowList& windows = fDesktop->CurrentWindows();
@@ -1636,6 +1640,9 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 			for (const Glass& entry : *glass) {
 				if (entry.window != window || !entry.active || !remaining.Intersects(entry.frame))
 					continue;
+				// Count only visible filters. The list also contains
+				// surfaces outside this frame's damage or fully covered.
+				fBandHasBlur = true;
 				layer->blur = entry.frame;
 				if (window->Feel() == kMenuWindowFeel)
 					layer->alpha = std::min<uint8>(layer->alpha, 214);
@@ -2374,9 +2381,7 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 	const uint64 maxPixels = 1920 * 1080;
 	fReason = CompositorStats::kSize;
 	bool slide = fTransition.Sliding();
-	bool blur = false;
-	for (size_t i = 0; !overview && !blur && i < fBandLayerCount; i++)
-		blur = fLayers[i]->blur.IsValid();
+	bool blur = !overview && fBandHasBlur;
 	bool zoom = fTransition.Active() || !scaled.empty();
 	bool transformed = overview || zoom || blur;
 	uint64 budget = overview || (zoom && !blur) ? kMaxTransitionPixels : maxPixels;
@@ -2583,10 +2588,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 	if (damage.CountRects() > 256)
 		return false;
 
-	bool needsBlur = false;
-	for (size_t i = 0; i < fBandLayerCount; i++)
-		needsBlur |= fLayers[i]->blur.IsValid();
-	if (pixels < 256 * 256 && !needsBlur && fPolled.empty())
+	if (pixels < 256 * 256 && !fBandHasBlur && fPolled.empty())
 		return false;
 
 	fReason = CompositorStats::kRender;
@@ -2641,7 +2643,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		fReason = CompositorStats::kSize;
 		return false;
 	}
-	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, needsBlur))
+	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, fBandHasBlur))
 		return false;
 
 	auto pixel = [](rgb_color color) -> uint32 {
