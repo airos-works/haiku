@@ -3681,3 +3681,22 @@ Three complete stream runs passed all workloads, displaying 5,735
 of 5,760 updates. After the changes, 23 simultaneous native client
 renderers plus the Mali desktop again used all 24 queues. The next
 client used software, then a fresh probe used Mali after release.
+
+### Larger compositor windows on 25 December 2026
+
+The 1920×1080 Mali desktop passed 28 checks, 144 pairs of immediate
+capture and display reads, and two further runs each with 48 pairs
+and 120 concurrent captures. All five new resize cases passed, including
+an edit in the retained area and checking the exposed window underneath.
+The wide and tall windows each added 2,883,584 bytes. The Deskbar, title
+and panel tests matched all 28,016 stable pixels.
+
+Three runs at 60 Hz with and without an idle direct client showed 5,754
+of 5,760 updates, with a maximum p95 display interval of 16.86 ms. The
+800×600 test in `compositor-regression.sh rock large 18` showed 959 of
+960. Eight phases each at 800×600 and 1152×704 showed 3,828 of 3,840
+updates across the four workloads. The largest p95 interval was 16.85 ms.
+The pressure test completed another 36 render or capture operations.
+With 23 live native clients and the desktop, the next client used
+softpipe. After release the queue count returned to one and Panfrost
+rendered again.

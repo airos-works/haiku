@@ -2339,6 +2339,106 @@ threshold and stayed near 33 ms, with 474 of 480 markers compared
 with 478 previously. In 32 runs per workload with the peer, scroll
 showed 1,918 of 1,920 markers and resize showed 1,898.
 
+### Larger windows and retained pixels on 25 December 2026
+
+Run `tools/airos/compositor-regression.sh pi large 18` on a mapped
+desktop with at least 908×664 logical pixels. Use `rock` for Mali
+and `vulkan` for the Vulkan backends. This runs
+`compositor_latency_test --stream --large` with an 800×600 window,
+including a 60-pixel move and resize. It checks the same four workloads
+and the same 95% visibility threshold as `stream`, without a second
+window. The 18 ms limit applies to the p95 interval between visible
+markers. A small interval can coexist with appreciable input latency.
+Use `--capture --large` for untimed correctness checks on QEMU.
+
+In an isolated 3840×2160 desktop on the Pi 4, clearing even a two-pixel
+exposed strip could load the previous frame into V3D. A solid draw
+reduced the median total for a 1602×1200 update from 17.13 to 9.69 ms.
+Discarding the previous target contents before rebuilding and publishing
+only the damaged pixels brought it to 8.17 ms. The same three runs at
+2304×1408 took 20.19, 14.83 and 12.20 ms. The totals include the copy
+to a memory framebuffer. Slides retain their full-screen clear.
+
+Direct V3D can now handle ordinary updates up to 2560×1440 device pixels.
+Above 1920×1080 it also bounds the combined area of the source crops.
+For large repaint requests it checks up to 64 full-width bands. Skipping
+an upload requires an exact match of the old and new solid color,
+including alpha. Skipping the corresponding draw and display copy also
+requires a consecutive paint in the same opaque window, the same
+location, region, texture history and output generation, and a successful
+preceding direct presentation. A scene repair, capture or direct writer
+cannot use this shortcut.
+
+During resize, changes to window geometry now preserve a rectangle of
+opaque content at the same origin in the same backing store. Other damage
+still applies inside the rectangle. This often leaves only small CPU
+copies of exposed strips and moved controls. The resize test moves a
+child view, changes another in place, and checks the window underneath
+after growing and shrinking along both axes. Both the CPU and buffer
+measurements use the server that owns the test windows. On the isolated
+Pi desktop at 200%, the wide and tall cases each added 11,534,336 bytes.
+
+A fresh minimize or restore repairs the window and its shadow, plus
+pending damage. Interrupting another effect retains full-screen repair.
+The minimize snapshot can reuse a texture with a matching identity
+and revision. In six Pi 4 runs the first minimize frame uploaded zero
+bytes each time, down from 8,216,640. The median time to the first
+presentation fell from 79 to 46 ms. These measurements used simulated
+60 Hz retrace with the Pi's native V3D renderer.
+
+The following Pi measurements used eight one-second runs at different
+phases of the refresh period, with the same moving markers as the
+standard test. Sizes are logical pixels at 200% scale. Each entry counts
+visible markers out of 480, before and after the larger-window changes.
+
+| Size | Move | Scroll redraw | Resize |
+| --- | ---: | ---: | ---: |
+| 800×600 | 248 → 480 | 238 → 480 | 361 → 478 |
+| 1152×704 | 248 → 480 | 174 → 479 | 240 → 477 |
+
+For the second size, the final p95 gaps were 17.83, 16.87 and 16.80 ms.
+The old scroll run had a 992 ms outlier. A separate repeat experiment
+found that a busy painter could force a whole-window display copy on
+each retry, even when only the top of the window had changed. The
+compositor now carries the source across a retry of the only layer
+when no window has been read yet. It waits outside desktop locks for
+up to four short delays totalling 3.75 ms. Eight more runs displayed
+3,830 of 3,840 scroll markers. The largest p95 gap was 16.86 ms.
+
+Two test windows, one decorated and the other borderless, were each
+tested separately at both sizes. Across 48 repaints per case, the
+display matched all 501,999,744 pixels checked during partial occlusion,
+exposure, movement and resize. The test also checked small screenshots.
+The display was the memory target above. The physical Pi connector
+still reported no monitor.
+
+On the same Pi target, six pairs of busy horizontal and vertical tests
+showed intermediate motion on all 24 completed workspace switches.
+Each used two GPU slide frames and zero CPU slide frames. All 12
+interruption checks passed. The measured minimize, restore and Show All
+operations used 36, 34 and 36 GPU frames respectively, with no CPU
+frames in those operations. In the 20 switches with complete timing
+traces the first presentation finished 212–252 ms after the request,
+and the second 279–335 ms after it. These full-screen animations still
+take several refresh periods per frame.
+
+On the X12, the regular 800×600 test passed at 150% scale with 959 of
+960 markers and a maximum p95 gap of 16.89 ms. Three runs with the
+smaller window, alone and beside an idle direct client, showed 5,754
+of 5,760 markers. The highest p95 event-to-marker latency fell from
+30.18 to 20.40 ms after limiting resize damage. The desktop passed 30
+checks, three display sleep cycles, a scale change, suspend to idle
+and the new resize cases. The Rock 5 passed the same large-window
+timing budget at 100% scale.
+
+The GTX 1070 ran the new Vulkan compositor on an isolated 1920×1080
+framebuffer, with no physical output. Three regular stream runs showed
+5,760 of 5,760 markers. The large test showed 960 of 960 with a maximum
+p95 gap of 16.90 ms. Both busy slide directions, effects, capture,
+palette, and the new resize cases passed. No new AMD desktop was tested.
+Both x86_64 and ARM64 QEMU passed the resize and transition tests.
+The ARM64 run used instruction counting at shift 2.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
