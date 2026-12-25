@@ -18,9 +18,10 @@ against the matching headers before using them.
    acceleration**. Restart. Compositing needs a double-buffered display
    and little-endian 32-bit drawing buffers. Safe mode bypasses it.
 2. Move a large window and reopen the tab to check the backend. With GPU
-   acceleration selected, app_server tries V3D GLES on a Pi 4 and Vulkan on
-   other GPUs. If initialization fails, it uses CPU compositing. **Direct
-   display** means the last attempted direct presentation succeeded.
+   acceleration selected, app_server tries direct GLES on a Pi 4,
+   buffered GLES on RK3588 and Vulkan on other GPUs. If no GPU backend
+   initializes, it uses CPU compositing. **Direct display** means the
+   last attempted direct presentation succeeded.
    **Buffered display** means direct presentation has yet to run or the
    compositor used the drawing buffer. The status is sampled when opening
    Appearance. Debug output logs the first direct frame and every 600th
@@ -185,25 +186,28 @@ uses the same source surface for the card and the smaller copy.
 
 With compositing enabled, switch workspaces with Command+F1 through
 Command+F12 or by clicking a workspace in Overview. The desktop slides
-for 210 ms along the dominant axis of the workspace grid. A normal window
+for a nominal 210 ms along the dominant axis of the workspace grid. A normal window
 minimized by double-clicking its tab shrinks toward Deskbar over 180 ms.
 Restoring it from Deskbar reverses that motion. Deskbar's frame supplies
 the destination, so moving Deskbar moves the target too.
 
 The switch changes the active workspace immediately. Before the old
 buffers are released, the compositor makes one outgoing snapshot using
-the CPU layer renderer. Vulkan draws the incoming layers at their translated
-positions and copies the exposed strip of the snapshot. CPU workers draw
-both strips in horizontal bands. Minimizing copies only the on-screen
+the CPU layer renderer. Vulkan and GLES draw the incoming layers at
+their translated positions and copy the exposed strip of the snapshot.
+CPU workers draw both strips in horizontal bands. Minimizing copies only the on-screen
 window crop. Restore uses the live window buffer as soon as it is ready.
 Both use the scaling path shared with Overview. On CPU, each worker
 draws its rows of the zoom after the last backdrop filter. All workers
 map source rows using the full destination rectangle.
 
-Slides and minimize animations count snapshot setup as up to one step.
-A step is at most 70 ms for a slide and 90 ms for a minimize or restore.
-After a stall of at least 1.5 times the duration, the animation goes
-straight to its destination. Each restored window tracks its own progress.
+Normally, a step advances at most 70 ms for a slide and 90 ms for a
+minimize or restore. If workspace setup consumes the entire slide, the
+first frame can start at the midpoint. After twice the slide duration
+in setup, or 1.5 times the duration during playback, the animation goes
+straight to its destination. A second switch during an active slide
+cancels it and repaints the new destination without another snapshot.
+Each restored window tracks its own progress.
 
 Overlapping restores on the same workspace share one transition. Deskbar's
 Show All can bring back several windows in any order. A group can wait up
@@ -458,7 +462,8 @@ on demand. The display continues scanning the same surface throughout
 the copy. Atomic page flips and tear-free presentation would require
 additional driver support.
 
-The GLES path accepts 16,384 to 2,073,600 damaged pixels per frame.
+Outside workspace slides, GLES accepts 16,384 to 2,073,600 damaged
+pixels per frame.
 The bounding box sampled from each window must also fit within 2,073,600
 pixels. For a larger backing store, upload only this box using the
 original row pitch. Cache its bounds in buffer coordinates. A move
@@ -1770,10 +1775,11 @@ Run [compositor-regression.sh](../../tools/airos/compositor-regression.sh)
 from the directory of test executables on an unobscured desktop. The
 tests open windows and switch workspaces. For example, on a Pi 4 use
 `sh compositor-regression.sh pi all 33`. Choose `vulkan` on Intel, AMD or
-NVIDIA, or `capture` in QEMU without a supported display mapping. The
-optional groups are `gpu`, `desktop`, `motion` and `idle`. The optional
-p95 limit in milliseconds applies to every timed workload. Capture runs
-measure no display latency. Exit 1 indicates a failure, 2 invalid
+NVIDIA, `gles` for a buffered GLES desktop, or `capture` in QEMU
+without a supported display mapping. The optional groups are `gpu`,
+`desktop`, `motion` and `idle`. The optional p95 limit in milliseconds
+applies to every timed workload. The `gles` and `capture` modes use
+screen captures without a latency budget. Exit 1 indicates a failure, 2 invalid
 arguments and 77 unavailable coverage. Hardware runs check the active
 backend before and after testing. An individual frame may still use
 buffered presentation or CPU drawing.
@@ -1848,10 +1854,150 @@ For 40 comparisons of 3600×2000 pixels the median fell from 5.43 ms
 to 3.45 ms using four threads, while process CPU time rose from 5.43 to
 13.38 ms. Quiet comparisons stay serial.
 
+## Tiled GLES slides and retained resizing, 25 December 2026
+
+The GLES renderer supports direct V3D presentation and buffered GLES
+on the ROCK 5 ITX. The latter uses an ES 3 context with coherent
+`GL_EXT_shader_framebuffer_fetch` and `GL_EXT_read_format_bgra`.
+It reads damaged BGRA rectangles into the normal drawing buffer with
+the destination row pitch. The existing display flush owns presentation.
+Software Mesa renderers such as llvmpipe and softpipe are ineligible.
+
+For a workspace slide, app_server assembles the outgoing snapshot once
+from the window buffers. GLES samples that image in 1024×1024 tiles,
+clipping the first upload to the visible part. The incoming workspace
+uses translated window, corner and shadow coordinates. Large incoming
+windows use a separate tile cache. A direct client can write without
+invalidation, so its tiles are uploaded again each frame.
+
+The compositor can wait up to two refreshes for the focused window to
+paint. It checks the incoming window locks before uploading the outgoing
+image. A busy painter sends the frame to the CPU. For slides above 1080p,
+new GLES submissions also stop at the original 210 ms deadline. If setup
+alone took 210 to just under 420 ms, start at the midpoint. After a longer
+stall, go directly to the destination. These limits govern scheduling.
+An upload or presentation already in progress can finish later.
+
+Window buffers track the upper-left intersection retained through all
+resizes since the previous upload, including a shrink followed by growth.
+A continuous revision history lets GLES retain the intersection, copy it
+on the GPU when capacity changes and upload exposed strips and edits.
+Vulkan keeps shared imports where available. For staged windows of at
+least 65,536 pixels it can round both dimensions up to multiples of 64
+when the frame fits. Within that allocation, one-pixel growth uploads
+one row or column and shrinking needs no upload. Changed capacity, stale
+history and eviction require revalidation. Direct clients continue to use
+the original packed comparison layout.
+
+Run `compositor_backend_test --stats` before and after a workload. The
+counters accumulate for the life of the compositor. The original backend
+flags still precede the optional statistics in the server reply. Older
+servers without the statistics return test status 77.
+
+* GPU and CPU counts measure compositions. A failed presentation can
+  count once as a GPU composition and again as a CPU repair. The slide
+  count includes GPU-rendered intermediate frames.
+* Discarded presentations include cancelled pending frames and failed
+  direct copies. This counter cannot measure what a physical panel missed.
+* Last, mean and peak composition times exclude the retrace wait and
+  direct presentation. The 16.67 ms threshold is a fixed 60 Hz reference.
+* Owned bytes cover the renderer's main source and output allocations.
+  Imported windows, scanout, driver overhead and CPU snapshots are excluded.
+  Uploads count source transfers for successful GPU compositions. Mirror
+  comparisons count the input bytes covered by buffered direct scans.
+* CPU reasons include intentional small and oversized updates, unsupported
+  effects, display restrictions, synchronous drawing, busy sources and
+  failed render or present attempts.
+
+After 250 ms without a detected write, buffered direct clients covering
+at least 1,048,576 pixels alternate upper and lower comparisons. The
+poll interval starts at 50 ms and increases to 100 ms after two quiet
+seconds. An unannounced write can therefore wait two polls plus
+scheduling time. Explicit invalidations, active writers and synchronous
+captures keep full coverage. When only conservative edge damage remains
+and the display thread already waits for retrace, a view update can
+wake the compositor immediately. During idle polling on V3D, view
+updates can join pending CPU copies instead of waiting through an
+extra blank for a direct copy. The display clip test checks both halves
+independently when a large enough window fits.
+
+### Hardware measurements
+
+The Pi 4 and X12 ran the updated app_server. Both passed the light UI
+palette, longer and shorter title shadow (zero incorrect pixels), 120
+concurrent direct captures, idle writes under an overlay and five
+resizes, including 12288×256 and 256×12288. The Pi passed the V3D
+private buffer checks and 40 translucent moves at 25.68 ms p95.
+The X12 recorded 59 GPU slide frames across both motion tests, including
+interruptions. Its 724 GPU and 468 CPU compositions included 457 CPU
+frames attributed to size or rectangle limits. There were 16 discarded
+presentations. No direct presentation failed.
+
+Each timing is p95 milliseconds across 64 events. CPU figures are
+percentages of one core over the three-second idle sample. The first
+CPU column covers all app_server threads, the second the compositor
+thread alone. The peer is an 800×600 logical static direct window.
+
+| Desktop | Peer | Cell | Scroll | Move | Server CPU | Compositor CPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Pi 4, 3840×2160, 200%, Summit | No | 24.09 | 25.04 | 20.14 | 37.50% | 0.22% |
+| Pi 4 with Summit | Yes | 21.60 | 25.91 | 21.85 | 43.59% | 4.25% |
+| X12 Iris Xe, 1920×1280, 150% | No | 17.10 | 16.92 | 17.23 | 0.62% | 0.01% |
+| X12 Iris Xe | Yes | 18.21 | 18.78 | 17.33 | 1.99% | 1.42% |
+
+Summit ran with `SUMMIT_DIRECT_PRESENT=0`. With Summit and a peer,
+scroll p95 had previously reached 33.96 ms. The following three-run
+series repeated the same 64-event scroll test on each revision. Compared
+megabytes cover all the mirror scans during the three runs, including
+the cell and move workloads.
+
+| Pi 4 change | Scroll p95 (ms) | Compared MB |
+| --- | --- | ---: |
+| Alternate after two quiet seconds | 28.92, 28.41, 28.92 | 507 |
+| Alternate sooner and let idle repaints yield | 34.13, 29.75, 30.29 | 492 |
+| Also join a pending CPU flush and cancel interrupted slides | 25.23, 24.78, 23.00 | 480 |
+
+Individual events still exceeded 33 ms in the full suite. Total server
+CPU with Summit remained high. In a separate five-second sample during
+development, the server's Summit application and browser window threads
+together accounted for about 32% of a core. The idle test now reports
+compositor and helper time separately.
+
+At 4K the Pi used CPU fallback for most slide frames. The full-window
+motion suite with Summit produced one GPU slide composition. It missed
+simultaneous Show All motion on one axis and sampled a partially painted
+vertical return at 750 ms. A separate vertical return reached the correct
+endpoint at 691 ms without a sample containing both workspaces. Four
+switches with ordinary desktop content produced one GPU slide composition
+and one discarded presentation. Those counters cannot establish whether
+that GPU frame reached the panel. Smooth 4K motion remains open.
+
+At 1920×1080 and 100% scale the motion tests produced 12 GPU slide frames,
+and both axes, interruption and Show All passed. The 4K palette and all
+five resizes passed again after returning to 200%. The repeat at 4K
+passed all five motion checks, including both axes, interruptions and
+Show All. Scroll p95 without the peer measured 25.26 ms on that run.
+
+Intel and NVIDIA each matched 10,087,704 reference pixels. Both passed
+separate tests for sparse resize uploads, stale revisions, device loss
+and allocation failure. On NVK the headless GTX 1070 passed
+13 checks against the installed server with a matching Game Kit scoped
+to the test process. Its buffered scroll p95 was 13.76 ms or 13.72 ms
+with a peer. The final Vulkan upload code ran in the standalone test.
+There was no new AMD hardware run. See the [ROCK 5 ITX test
+record](../rock5-itx/STATUS.md#buffered-gles-compositor-checks-on-25-december-2026)
+for Mali readback and live client capture.
+
+The x86_64 QEMU CPU run passed palette, capture, clipping, resizing,
+statistics and both motion tests. ARM64 QEMU passed the same static
+checks and reached both workspace endpoints, but missed intermediate
+samples during both motion tests, including Show All. Display mapping
+was unavailable in both guests.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
-Terminal vulkan_compositor_test vulkan_scanout_test pi_compositor_test
+Terminal vulkan_compositor_test vulkan_scanout_test pi_compositor_test gles_buffered_test
 compositor_palette_test compositor_bitmap_copy_test
 delayed_message_test device_copy_retry_test compositor_direct_clip_test
 compositor_display_change_test compositor_backend_test compositor_tab_shadow_test

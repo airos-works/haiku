@@ -1,6 +1,6 @@
 # Tested status
 
-Updated 2026-09-25 (Australia/Hobart). This page distinguishes lab readiness from native Haiku
+Updated 2026-12-25 (Australia/Hobart). This page distinguishes lab readiness from native Haiku
 support. No hardware row in the roadmap is accepted merely because Linux or
 firmware supports it.
 
@@ -3531,3 +3531,25 @@ passed on 13 December. There was no new board run that day.
 To restore polling, set `completion_interrupts false` in the
 `rk3588_vpu` driver settings. Use `parallel_blocks false` to serialize
 encode and decode jobs. The Mali GPU settings are independent.
+
+## Buffered GLES compositor checks on 25 December 2026
+
+The installed ARM64 build 3203 at 1920×1080 and 100% scale reported
+Mali-G610 (Panfrost), OpenGL ES 3.1, Mesa 25.3.6 (git-ac35dccd03).
+The Jam-built `gles_buffered_test` passed both padded pitches, masks,
+shadows, crop movement, retained resizing, 4K wide and tall crops,
+translated tiles in both directions on both axes and 262,144 color
+samples. Its `--capture` mode displayed the GLES output in an ordinary
+window and matched 234,112 desktop samples on two passes. The desktop
+must be awake and the window unobscured.
+
+During repeated process launches, Mesa switched to softpipe. The probe
+correctly returned 77. A normal reboot restored Panfrost and both tests
+passed again. The cause of the driver fallback remains open. The final
+test executable had SHA-256
+`fb4525bd5e0258eddcc194d34096294cce551fdbfb7018096abb25b6976037ce`.
+
+This verifies GLES drawing, readback and presentation through a client
+bitmap. The installed libbe lacks `BScreen::ReadDeviceBitmap`. Retain the
+existing server until testing with a matching system image. Live
+app_server selection and latency on RK3588 remain unverified.
