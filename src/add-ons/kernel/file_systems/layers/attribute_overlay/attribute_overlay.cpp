@@ -23,6 +23,7 @@
 #include <debug.h>
 #include <KernelExport.h>
 #include <NodeMonitor.h>
+#include <file_systems/fs_ops_support.h>
 #include <vm/vm.h>
 #include <vm/vm_page.h>
 
@@ -240,6 +241,8 @@ public:
 
 		void				SetRemoved() { fRemoved = true; }
 
+		status_t			CheckAccess(int accessMode);
+
 		status_t			GetAttributeFile(AttributeFile **attributeFile);
 		status_t			WriteAttributeFile();
 		status_t			RemoveAttributeFile();
@@ -415,6 +418,27 @@ status_t
 OverlayInode::InitCheck()
 {
 	return B_OK;
+}
+
+
+/*!	Whether the calling team may use the attributes that way: they have the
+	permissions of the file. (Not asked with access(), as a volume that is
+	read-only below can have its attributes changed here.)
+*/
+status_t
+OverlayInode::CheckAccess(int accessMode)
+{
+	if (fSuperVnode.ops->read_stat == NULL)
+		return B_UNSUPPORTED;
+
+	struct stat stat;
+	status_t result = fSuperVnode.ops->read_stat(SuperVolume(), &fSuperVnode,
+		&stat);
+	if (result != B_OK)
+		return result;
+
+	return check_access_permissions(accessMode, stat.st_mode, stat.st_gid,
+		stat.st_uid);
 }
 
 
@@ -1908,8 +1932,12 @@ overlay_create_attr(fs_volume *volume, fs_vnode *vnode, const char *name,
 	uint32 type, int openMode, void **cookie)
 {
 	OverlayInode *node = (OverlayInode *)vnode->private_node;
+	status_t result = node->CheckAccess(W_OK | open_mode_to_access(openMode));
+	if (result != B_OK)
+		return result;
+
 	AttributeFile *attributeFile = NULL;
-	status_t result = node->GetAttributeFile(&attributeFile);
+	result = node->GetAttributeFile(&attributeFile);
 	if (result != B_OK)
 		return result;
 
@@ -1923,8 +1951,12 @@ overlay_open_attr(fs_volume *volume, fs_vnode *vnode, const char *name,
 	int openMode, void **cookie)
 {
 	OverlayInode *node = (OverlayInode *)vnode->private_node;
+	status_t result = node->CheckAccess(open_mode_to_access(openMode));
+	if (result != B_OK)
+		return result;
+
 	AttributeFile *attributeFile = NULL;
-	status_t result = node->GetAttributeFile(&attributeFile);
+	result = node->GetAttributeFile(&attributeFile);
 	if (result != B_OK)
 		return result;
 
@@ -1985,8 +2017,14 @@ overlay_rename_attr(fs_volume *volume, fs_vnode *vnode,
 	const char *fromName, fs_vnode *toVnode, const char *toName)
 {
 	OverlayInode *node = (OverlayInode *)vnode->private_node;
+	status_t result = node->CheckAccess(W_OK);
+	if (result == B_OK && toVnode->private_node != vnode->private_node)
+		result = ((OverlayInode *)toVnode->private_node)->CheckAccess(W_OK);
+	if (result != B_OK)
+		return result;
+
 	AttributeFile *attributeFile = NULL;
-	status_t result = node->GetAttributeFile(&attributeFile);
+	result = node->GetAttributeFile(&attributeFile);
 	if (result != B_OK)
 		return result;
 
@@ -2007,8 +2045,12 @@ static status_t
 overlay_remove_attr(fs_volume *volume, fs_vnode *vnode, const char *name)
 {
 	OverlayInode *node = (OverlayInode *)vnode->private_node;
+	status_t result = node->CheckAccess(W_OK);
+	if (result != B_OK)
+		return result;
+
 	AttributeFile *attributeFile = NULL;
-	status_t result = node->GetAttributeFile(&attributeFile);
+	result = node->GetAttributeFile(&attributeFile);
 	if (result != B_OK)
 		return result;
 
