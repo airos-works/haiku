@@ -270,7 +270,7 @@ Compositor::DisplaysChanged()
 	BAutolock locker(fLock);
 	_DiscardPending();
 	fPendingRetrace = -1;
-	fCheckDirect = fLastDirect = false;
+	fSmallUpdate = fCheckDirect = fLastDirect = false;
 	fNextDirectPoll = 0;
 	if (fGPU)
 		fGPU->DiscardScanout();
@@ -498,7 +498,7 @@ Compositor::_FallbackToCPU()
 	fTrimAt = B_INFINITE_TIMEOUT;
 	_DiscardPending();
 	fPendingRetrace = -1;
-	fCheckDirect = fLastDirect = fTryScanout = false;
+	fSmallUpdate = fCheckDirect = fLastDirect = fTryScanout = false;
 	fBlurredPanel = BRect();
 
 	RenderingBuffer* target = fDesktop->HWInterface()->DrawingBuffer();
@@ -897,23 +897,24 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 		}
 	}
 	if (damage.CountRects()) {
+		bool bufferedOnly = fGLES ? !fLastDirect : !fGPU || fDirectFrames == 0;
+		bool previousSmall = fSmallUpdate;
+		fSmallUpdate = false;
+		fCheckDirect = false;
+		_Composite(damage);
 		if (pace) {
 			// A buffered desktop already coalesces view updates in
-			// the display flush at retrace. On a direct backend keep
-			// pacing CPU frames too. A resize can alternate between
-			// the two paths and publish a partial frame otherwise.
-			// A V3D context can switch to readback when the display
-			// changes or an observer attaches. Use the actual last
-			// presentation. Pending direct frames always wait below.
-			bool bufferedOnly = fGLES ? !fLastDirect : !fGPU || fDirectFrames == 0;
-			bool ordinary = bufferedOnly && !pollOnly && simple
+			// the display flush at retrace. Direct presentation can
+			// alternate with CPU repair during a resize. Keep pacing
+			// the first CPU frame, then let small updates join that
+			// flush if the direct clients were checked and quiet.
+			bool small = previousSmall && fSmallUpdate && (!polling || fCheckDirect);
+			bool ordinary = (bufferedOnly || small) && !pollOnly && simple
 				&& !fOverview.Active() && !changed;
 			bool idlePoll = pollOnly && stagger && !changed;
 			*pace = !(ordinary || idlePoll)
 				|| !fDesktop->HWInterface()->IsFlushingAtRetrace();
 		}
-		fCheckDirect = false;
-		_Composite(damage);
 		fPolled.clear();
 	}
 	if (pollInterval == NULL)
@@ -2599,8 +2600,19 @@ Compositor::_DrawVulkan(const BRegion& damage,
 	if (damage.CountRects() > 256)
 		return false;
 
-	if (pixels < 256 * 256 && !fBandHasBlur && fPolled.empty())
+	// An idle direct client elsewhere on the desktop does not make
+	// a small edit worth a queue submission. Keep its last uploaded
+	// pixels as the poll baseline only if nothing in the update can
+	// touch that buffer, including the decoration.
+	if (pixels < 256 * 256 && !fBandHasBlur
+		&& std::none_of(fPolled.begin(), fPolled.end(), [&damage](const SceneEntry& entry) {
+			return entry.frame.IsValid()
+				|| damage.Intersects(entry.window->BufferInterface()->Buffer().Frame());
+		})) {
+		fCheckDirect = !fPolled.empty();
+		fSmallUpdate = !gpu.IsV3D();
 		return false;
+	}
 
 	fReason = CompositorStats::kRender;
 	// DrawingEngine takes parallel access when painting. Keep the window

@@ -244,6 +244,7 @@ private:
 			bool				fTryScanout = false;
 			bool				fLastDirect = false;
 			bool				fCheckDirect = false;
+			bool				fSmallUpdate = false;
 			bigtime_t			fLastDirectChange = 0;
 			bigtime_t			fNextDirectPoll = 0;
 			uint32				fDirectFrames = 0;

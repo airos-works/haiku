@@ -227,6 +227,66 @@ check_recovery(ClipWindow* window, bigtime_t moveAfter)
 }
 
 
+// Publish an unannounced write while small redraws on another window
+// are using the display flush. Neither path may starve the other or
+// consume a direct write without presenting it.
+static bool
+check_peer(ClipWindow* window, DisplayBuffer& display)
+{
+	BScreen screen;
+	BRect frame(380, 134, 615, 361);
+	if (!screen.Frame().Contains(frame)) {
+		printf("SKIP unrelated view edits (screen too small)\n");
+		return true;
+	}
+	float scale = screen.DeviceScale();
+	uint32 direct = uint32(105 * scale);
+	uint32 x = uint32((frame.left + 25) * scale);
+	uint32 y = uint32((frame.top + 25) * scale);
+	if (x >= display.Width() || y >= display.Height())
+		return false;
+
+	BWindow* peer = new BWindow(frame, "View edits", B_NO_BORDER_WINDOW_LOOK,
+		B_NORMAL_WINDOW_FEEL, B_AVOID_FOCUS | B_NO_WORKSPACE_ACTIVATION);
+	BView* view = new BView(peer->Bounds(), "edit", 0, 0);
+	view->SetViewColor(30, 40, 50);
+	peer->AddChild(view);
+	peer->Show();
+	snooze(2600000);
+
+	bool ok = true;
+	const uint32 colors[] = {0x8c314b, 0x39a3d0};
+	for (uint32 color : colors) {
+		uint32 marker = color ^ 0xffffff;
+		if (!window->PaintDirect(0xff000000 | color)) {
+			ok = false;
+			break;
+		}
+		// Keep the disjoint edits coming past the quiet poll deadline.
+		// Read the published pixels directly so capture cannot hide a miss.
+		int step = 0;
+		bigtime_t end = system_time() + 400000;
+		while (system_time() < end) {
+			if (!peer->Lock())
+				return false;
+			view->SetHighColor(marker >> 16, marker >> 8, marker);
+			view->FillRect(BRect(20, 20, 30, 30));
+			view->SetHighColor((step++ & 1) ? 70 : 140, 134, 54);
+			view->FillRect(BRect(40, 40, 80, 60));
+			view->Sync();
+			peer->Unlock();
+			snooze(8000);
+		}
+		ok &= display.Pixel(direct, direct) == color && display.Pixel(x, y) == marker;
+	}
+	if (peer->Lock())
+		peer->Quit();
+	ok &= display.Unchanged();
+	printf("%s direct writes beside unrelated view edits\n", ok ? "PASS" : "FAIL");
+	return ok;
+}
+
+
 // Checking through GetBitmap would wake the compositor. Wait for idle
 // polling to discover the writes on its own, including under an overlay.
 static bool
@@ -376,12 +436,13 @@ main(int argc, char** argv)
 		delete bitmap;
 	}
 	int32 connections = window->Connections();
-	bool overlayOK = !display.Mapped() || check_overlay(window, display);
+	bool displayOK = !display.Mapped()
+		|| (check_peer(window, display) && check_overlay(window, display));
 	if (window->Lock())
 		window->Quit();
 	bool passed = result == B_OK && matches >= 100 && connections > 1 && updated;
 	printf("%s direct clip: %" B_PRId32 " connections, %" B_PRId32
 		" matching captures, direct update %s\n", passed ? "PASS" : "FAIL",
 		connections, matches, updated ? "seen" : "missing");
-	return passed && overlayOK ? 0 : 1;
+	return passed && displayOK ? 0 : 1;
 }
