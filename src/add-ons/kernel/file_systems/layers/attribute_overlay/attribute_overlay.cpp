@@ -13,7 +13,9 @@
 
 #include <dirent.h>
 
+#include <util/AutoLock.h>
 #include <util/kernel_cpp.h>
+#include <util/SplayTree.h>
 
 #include <fs_info.h>
 #include <fs_interface.h>
@@ -21,6 +23,8 @@
 #include <debug.h>
 #include <KernelExport.h>
 #include <NodeMonitor.h>
+#include <vm/vm.h>
+#include <vm/vm_page.h>
 
 
 //#define TRACE_OVERLAY
@@ -37,6 +41,20 @@
 
 #define ATTRIBUTE_OVERLAY_FILE_MAGIC			'attr'
 #define ATTRIBUTE_OVERLAY_ATTRIBUTE_DIR_NAME	"_HAIKU"
+
+
+/*!	Whether there is room for \a bytes more. All attributes are in the heap, and
+	the running programs crash without memory. For a volume that is full, there
+	is an error. (The write overlay has the same limit.)
+*/
+static bool
+has_room_for(size_t bytes)
+{
+	const uint64 keptFree = min_c(
+		(uint64)vm_page_num_pages() * B_PAGE_SIZE / 32,
+		(uint64)64 * 1024 * 1024);
+	return vm_available_memory() >= (off_t)(bytes + keptFree);
+}
 
 
 #define OVERLAY_CALL(op, params...) \
@@ -61,54 +79,33 @@ class AttributeEntry;
 
 
 struct attribute_dir_cookie {
+	attribute_dir_cookie *	next;
 	AttributeFile *	file;
 	uint32			index;
 };
 
 
-class OverlayVolume {
-public:
-							OverlayVolume(fs_volume *volume);
-							~OverlayVolume();
+/*!	The attributes of a file. Belongs to the node of the file. When that goes
+	away, it goes as well, unless something was changed: then the volume keeps
+	it for the next node of the file.
 
-		fs_volume *			Volume() { return fVolume; }
-		fs_volume *			SuperVolume() { return fVolume->super_volume; }
-
-private:
-		fs_volume *			fVolume;
-};
-
-
-class OverlayInode {
-public:
-							OverlayInode(OverlayVolume *volume,
-								fs_vnode *superVnode, ino_t inodeNumber);
-							~OverlayInode();
-
-		status_t			InitCheck();
-
-		fs_volume *			Volume() { return fVolume->Volume(); }
-		fs_volume *			SuperVolume() { return fVolume->SuperVolume(); }
-		fs_vnode *			SuperVnode() { return &fSuperVnode; }
-		ino_t				InodeNumber() { return fInodeNumber; }
-
-		status_t			GetAttributeFile(AttributeFile **attributeFile);
-		status_t			WriteAttributeFile();
-		status_t			RemoveAttributeFile();
-
-private:
-		OverlayVolume *		fVolume;
-		fs_vnode			fSuperVnode;
-		ino_t				fInodeNumber;
-		AttributeFile *		fAttributeFile;
-};
-
-
+	The lock protects everything in here, the entries included. It is held while
+	data is copied from or to a user buffer. That is fine, since no page fault
+	needs it: attributes cannot be mapped, and the pages of files are got from
+	the volume below. Nobody calls the VFS or the volume below with it.
+*/
 class AttributeFile {
 public:
 								AttributeFile(fs_volume *overlay,
-									fs_volume *volume, fs_vnode *vnode);
+									fs_volume *volume, fs_vnode *vnode,
+									ino_t inodeNumber);
 								~AttributeFile();
+
+			mutex *				Lock() { return &fLock; }
+
+			ino_t				InodeNumber() const { return fInodeNumber; }
+			bool				IsChanged() const { return fChanged; }
+			void				SetChanged() { fChanged = true; }
 
 			status_t			InitCheck() { return fStatus; }
 
@@ -121,23 +118,34 @@ public:
 			status_t			RemoveAttributeFile(fs_volume *overlay,
 									fs_volume *volume, fs_vnode *vnode);
 
-			status_t			ReadAttributeDir(struct dirent *dirent,
-									size_t bufferSize, uint32 *numEntries,
-									uint32 *index);
+			status_t			OpenAttributeDir(
+									attribute_dir_cookie **_cookie);
+			void				FreeAttributeDirCookie(
+									attribute_dir_cookie *cookie);
+			void				RewindAttributeDir(
+									attribute_dir_cookie *cookie);
+			status_t			ReadAttributeDir(attribute_dir_cookie *cookie,
+									struct dirent *dirent, size_t bufferSize,
+									uint32 *numEntries);
 
-			uint32				CountAttributes();
-			AttributeEntry *	FindAttribute(const char *name,
-									uint32 *index = NULL);
-
+			// Those that return an entry also get a reference to it for the
+			// caller.
 			status_t			CreateAttribute(const char *name, type_code type,
 									int openMode, AttributeEntry **entry);
 			status_t			OpenAttribute(const char *name, int openMode,
 									AttributeEntry **entry);
-			status_t			RemoveAttribute(const char *name,
-									AttributeEntry **entry);
-			status_t			AddAttribute(AttributeEntry *entry);
+			status_t			RemoveAttribute(const char *name);
+
+	static	status_t			RenameAttribute(AttributeFile *from,
+									const char *fromName, AttributeFile *to,
+									const char *toName);
 
 private:
+			AttributeEntry *	_FindAttribute(const char *name,
+									uint32 *index = NULL);
+			status_t			_AddAttribute(AttributeEntry *entry);
+			void				_RemoveAttribute(uint32 index);
+
 			struct attribute_file {
 				uint32			magic;
 					// ATTRIBUTE_OVERLAY_FILE_MAGIC
@@ -154,9 +162,97 @@ private:
 			attribute_file *	fFile;
 			uint32				fAttributeDirIndex;
 			AttributeEntry **	fEntries;
+
+			mutex				fLock;
+			ino_t				fInodeNumber;
+				// what the volume keeps it under
+			bool				fChanged;
+			attribute_dir_cookie *	fDirCookies;
+
+public:
+			SplayTreeLink<AttributeFile>	fVolumeLink;
 };
 
 
+struct AttributeFileTreeDefinition {
+	typedef ino_t			KeyType;
+	typedef AttributeFile	NodeType;
+
+	static ino_t GetKey(const AttributeFile *file)
+	{
+		return file->InodeNumber();
+	}
+
+	static SplayTreeLink<AttributeFile> *GetLink(AttributeFile *file)
+	{
+		return &file->fVolumeLink;
+	}
+
+	static int Compare(ino_t key, const AttributeFile *file)
+	{
+		return key == file->InodeNumber() ? 0
+			: (key < file->InodeNumber() ? -1 : 1);
+	}
+};
+
+
+/*!	Keeps the changed attributes of files whose node went away: they are nowhere
+	else. A reference to the node would keep them as well, but the volume could
+	not be unmounted with one.
+*/
+class OverlayVolume {
+public:
+							OverlayVolume(fs_volume *volume);
+							~OverlayVolume();
+
+		fs_volume *			Volume() { return fVolume; }
+		fs_volume *			SuperVolume() { return fVolume->super_volume; }
+
+		void				KeepAttributeFile(AttributeFile *file);
+		AttributeFile *		TakeAttributeFile(ino_t inodeNumber);
+
+private:
+		fs_volume *			fVolume;
+		mutex				fLock;
+		SplayTree<AttributeFileTreeDefinition> fAttributeFiles;
+};
+
+
+class OverlayInode {
+public:
+							OverlayInode(OverlayVolume *volume,
+								fs_vnode *superVnode, ino_t inodeNumber);
+							~OverlayInode();
+
+		status_t			InitCheck();
+
+		fs_volume *			Volume() { return fVolume->Volume(); }
+		fs_volume *			SuperVolume() { return fVolume->SuperVolume(); }
+		fs_vnode *			SuperVnode() { return &fSuperVnode; }
+		ino_t				InodeNumber() { return fInodeNumber; }
+
+		void				SetRemoved() { fRemoved = true; }
+
+		status_t			GetAttributeFile(AttributeFile **attributeFile);
+		status_t			WriteAttributeFile();
+		status_t			RemoveAttributeFile();
+
+private:
+		OverlayVolume *		fVolume;
+		fs_vnode			fSuperVnode;
+		ino_t				fInodeNumber;
+		mutex				fLock;
+			// protects fAttributeFile, but not what is in it
+		AttributeFile *		fAttributeFile;
+		bool				fRemoved;
+};
+
+
+/*!	An attribute. The list of the AttributeFile has a reference, and so does
+	everyone who has the attribute open, also after it has been removed. The
+	file cannot go away before those: they have it open, too.
+	Unless noted otherwise, the AttributeFile must be locked.
+*/
 class AttributeEntry {
 public:
 								AttributeEntry(AttributeFile *parent,
@@ -164,6 +260,15 @@ public:
 								AttributeEntry(AttributeFile *parent,
 									const char *name, type_code type);
 								~AttributeEntry();
+
+			// (no lock needed)
+			void				AcquireReference()
+									{ atomic_add(&fReferences, 1); }
+			void				ReleaseReference()
+									{ if (atomic_add(&fReferences, -1) == 1)
+										delete this; }
+
+			void				SetRemoved() { fRemoved = true; }
 
 			status_t			InitCheck() { return fStatus; }
 
@@ -185,6 +290,7 @@ public:
 			status_t			FillDirent(struct dirent *dirent,
 									size_t bufferSize, uint32 *numEntries);
 
+			// Locks the AttributeFile, as do Write() and ReadStat().
 			status_t			Read(off_t position, void *buffer,
 									size_t *length);
 			status_t			Write(off_t position, const void *buffer,
@@ -203,9 +309,11 @@ private:
 			} _PACKED;
 
 			AttributeFile *		fParent;
+			int32				fReferences;
 			attribute_entry *	fEntry;
 			uint8 *				fData;
 			status_t			fStatus;
+			bool				fRemoved;
 			bool				fAllocatedEntry;
 			bool				fAllocatedData;
 };
@@ -218,11 +326,41 @@ OverlayVolume::OverlayVolume(fs_volume *volume)
 	:
 	fVolume(volume)
 {
+	mutex_init(&fLock, "attribute overlay volume");
 }
 
 
 OverlayVolume::~OverlayVolume()
 {
+	while (AttributeFile *file = fAttributeFiles.FindMin()) {
+		fAttributeFiles.Remove(file);
+		delete file;
+	}
+
+	mutex_destroy(&fLock);
+}
+
+
+/*!	Takes over the \a file. Called when its node goes away; the VFS makes no
+	other one for the same file until that is done.
+*/
+void
+OverlayVolume::KeepAttributeFile(AttributeFile *file)
+{
+	MutexLocker locker(fLock);
+	fAttributeFiles.Insert(file);
+}
+
+
+/*!	Returns what is kept for the file, and forgets it. */
+AttributeFile *
+OverlayVolume::TakeAttributeFile(ino_t inodeNumber)
+{
+	MutexLocker locker(fLock);
+	AttributeFile *file = fAttributeFiles.Lookup(inodeNumber);
+	if (file != NULL)
+		fAttributeFiles.Remove(file);
+	return file;
 }
 
 
@@ -235,16 +373,28 @@ OverlayInode::OverlayInode(OverlayVolume *volume, fs_vnode *superVnode,
 	fVolume(volume),
 	fSuperVnode(*superVnode),
 	fInodeNumber(inodeNumber),
-	fAttributeFile(NULL)
+	fAttributeFile(NULL),
+	fRemoved(false)
 {
 	TRACE("inode created\n");
+	mutex_init(&fLock, "attribute overlay inode");
 }
 
 
 OverlayInode::~OverlayInode()
 {
 	TRACE("inode destroyed\n");
-	delete fAttributeFile;
+	if (fRemoved) {
+		// what a former node had is of no use any more, either
+		if (fAttributeFile == NULL)
+			fAttributeFile = fVolume->TakeAttributeFile(fInodeNumber);
+		delete fAttributeFile;
+	} else if (fAttributeFile != NULL && fAttributeFile->IsChanged())
+		fVolume->KeepAttributeFile(fAttributeFile);
+	else
+		delete fAttributeFile;
+
+	mutex_destroy(&fLock);
 }
 
 
@@ -258,9 +408,15 @@ OverlayInode::InitCheck()
 status_t
 OverlayInode::GetAttributeFile(AttributeFile **attributeFile)
 {
+	// (Reading what the volume below has only gets other nodes, those of
+	// directories and of the attribute file. Their attributes are not asked for.)
+	MutexLocker locker(fLock);
+
+	if (fAttributeFile == NULL)
+		fAttributeFile = fVolume->TakeAttributeFile(fInodeNumber);
 	if (fAttributeFile == NULL) {
 		fAttributeFile = new(std::nothrow) AttributeFile(Volume(),
-			SuperVolume(), &fSuperVnode);
+			SuperVolume(), &fSuperVnode, fInodeNumber);
 		if (fAttributeFile == NULL) {
 			TRACE_ALWAYS("no memory to allocate attribute file\n");
 			return B_NO_MEMORY;
@@ -318,7 +474,7 @@ OverlayInode::RemoveAttributeFile()
 
 
 AttributeFile::AttributeFile(fs_volume *overlay, fs_volume *volume,
-	fs_vnode *vnode)
+	fs_vnode *vnode, ino_t inodeNumber)
 	:
 	fStatus(B_NO_INIT),
 	fVolumeID(volume->id),
@@ -328,8 +484,13 @@ AttributeFile::AttributeFile(fs_volume *overlay, fs_volume *volume,
 	fAttributeFileInode(0),
 	fFile(NULL),
 	fAttributeDirIndex(0),
-	fEntries(NULL)
+	fEntries(NULL),
+	fInodeNumber(inodeNumber),
+	fChanged(false),
+	fDirCookies(NULL)
 {
+	mutex_init(&fLock, "attribute overlay attributes");
+
 	if (vnode->ops->get_vnode_name == NULL) {
 		TRACE_ALWAYS("cannot get vnode name, hook missing\n");
 		fStatus = B_UNSUPPORTED;
@@ -499,17 +660,17 @@ AttributeFile::AttributeFile(fs_volume *overlay, fs_volume *volume,
 
 AttributeFile::~AttributeFile()
 {
-	if (fFile == NULL)
-		return;
-
 	if (fEntries != NULL) {
-		for (uint32 i = 0; i < fFile->entry_count; i++)
-			delete fEntries[i];
+		for (uint32 i = 0; i < fFile->entry_count; i++) {
+			if (fEntries[i] != NULL)
+				fEntries[i]->ReleaseReference();
+		}
 
 		free(fEntries);
 	}
 
 	free(fFile);
+	mutex_destroy(&fLock);
 }
 
 
@@ -752,19 +913,11 @@ AttributeFile::RemoveAttributeFile(fs_volume *overlay, fs_volume *volume,
 }
 
 
-uint32
-AttributeFile::CountAttributes()
-{
-	if (fFile == NULL)
-		return 0;
-
-	return fFile->entry_count;
-}
-
-
 AttributeEntry *
-AttributeFile::FindAttribute(const char *name, uint32 *index)
+AttributeFile::_FindAttribute(const char *name, uint32 *index)
 {
+	ASSERT_LOCKED_MUTEX(&fLock);
+
 	for (uint32 i = 0; i < fFile->entry_count; i++) {
 		if (strcmp(fEntries[i]->Name(), name) == 0) {
 			if (index)
@@ -782,10 +935,14 @@ status_t
 AttributeFile::CreateAttribute(const char *name, type_code type, int openMode,
 	AttributeEntry **_entry)
 {
-	AttributeEntry *existing = FindAttribute(name);
+	MutexLocker locker(fLock);
+
+	AttributeEntry *existing = _FindAttribute(name);
 	if (existing != NULL) {
-		if ((openMode & O_TRUNC) != 0)
+		if ((openMode & O_TRUNC) != 0) {
 			existing->SetSize(0);
+			SetChanged();
+		}
 
 		// attribute already exists, only allow if the attribute type is
 		// compatible or the attribute size is 0
@@ -793,28 +950,28 @@ AttributeFile::CreateAttribute(const char *name, type_code type, int openMode,
 			if (existing->Size() != 0)
 				return B_FILE_EXISTS;
 			existing->SetType(type);
+			SetChanged();
 		}
 
-		if (existing->InitCheck() == B_OK) {
-			*_entry = existing;
-			return B_OK;
-		}
-
-		// we tried to change the existing item but failed, try to just
-		// remove it instead and creating a new one
-		RemoveAttribute(name, NULL);
+		existing->AcquireReference();
+		*_entry = existing;
+		return B_OK;
 	}
+
+	if (!has_room_for(B_PAGE_SIZE))
+		return B_DEVICE_FULL;
 
 	AttributeEntry *entry = new(std::nothrow) AttributeEntry(this, name, type);
 	if (entry == NULL)
 		return B_NO_MEMORY;
 
-	status_t result = AddAttribute(entry);
+	status_t result = _AddAttribute(entry);
 	if (result != B_OK) {
-		delete entry;
+		entry->ReleaseReference();
 		return result;
 	}
 
+	entry->AcquireReference();
 	*_entry = entry;
 	return B_OK;
 }
@@ -824,48 +981,74 @@ status_t
 AttributeFile::OpenAttribute(const char *name, int openMode,
 	AttributeEntry **_entry)
 {
-	AttributeEntry *entry = FindAttribute(name);
+	MutexLocker locker(fLock);
+
+	AttributeEntry *entry = _FindAttribute(name);
 	if (entry == NULL)
 		return B_ENTRY_NOT_FOUND;
 
-	if (openMode & O_TRUNC)
+	if (openMode & O_TRUNC) {
 		entry->SetSize(0);
+		SetChanged();
+	}
 
+	entry->AcquireReference();
 	*_entry = entry;
 	return B_OK;
 }
 
 
 status_t
-AttributeFile::RemoveAttribute(const char *name, AttributeEntry **_entry)
+AttributeFile::RemoveAttribute(const char *name)
 {
+	MutexLocker locker(fLock);
+
 	uint32 index = 0;
-	AttributeEntry *entry = FindAttribute(name, &index);
-	if (entry == NULL)
+	if (_FindAttribute(name, &index) == NULL)
 		return B_ENTRY_NOT_FOUND;
 
-	for (uint32 i = index + 1; i < fFile->entry_count; i++)
-		fEntries[i - 1] = fEntries[i];
-	fFile->entry_count--;
-
-	if (_entry)
-		*_entry = entry;
-	else
-		delete entry;
-
-	notify_attribute_changed(fVolumeID, -1, fFileInode, name, B_ATTR_REMOVED);
+	_RemoveAttribute(index);
 	return B_OK;
 }
 
 
+/*!	Takes the entry out of the list and releases the reference that had. Who has
+	it open can go on using it.
+*/
+void
+AttributeFile::_RemoveAttribute(uint32 index)
+{
+	AttributeEntry *entry = fEntries[index];
+
+	for (uint32 i = index + 1; i < fFile->entry_count; i++)
+		fEntries[i - 1] = fEntries[i];
+	fFile->entry_count--;
+	SetChanged();
+
+	// open directories go on with the entry that followed it
+	for (attribute_dir_cookie *cookie = fDirCookies; cookie != NULL;
+			cookie = cookie->next) {
+		if (cookie->index > index)
+			cookie->index--;
+	}
+
+	notify_attribute_changed(fVolumeID, -1, fFileInode, entry->Name(),
+		B_ATTR_REMOVED);
+
+	entry->SetRemoved();
+	entry->ReleaseReference();
+}
+
+
+/*!	Takes over the reference of the caller if it succeeds. */
 status_t
-AttributeFile::AddAttribute(AttributeEntry *entry)
+AttributeFile::_AddAttribute(AttributeEntry *entry)
 {
 	status_t result = entry->InitCheck();
 	if (result != B_OK)
 		return result;
 
-	if (FindAttribute(entry->Name()) != NULL)
+	if (_FindAttribute(entry->Name()) != NULL)
 		return B_FILE_EXISTS;
 
 	AttributeEntry **newEntries = (AttributeEntry **)realloc(fEntries,
@@ -875,6 +1058,7 @@ AttributeFile::AddAttribute(AttributeEntry *entry)
 
 	fEntries = newEntries;
 	fEntries[fFile->entry_count++] = entry;
+	SetChanged();
 
 	notify_attribute_changed(fVolumeID, -1, fFileInode, entry->Name(),
 		B_ATTR_CREATED);
@@ -883,16 +1067,123 @@ AttributeFile::AddAttribute(AttributeEntry *entry)
 }
 
 
+/*!	Renames an attribute, or moves it to another file. In the latter case, who
+	has it open keeps the old one: an entry never changes its file.
+*/
 status_t
-AttributeFile::ReadAttributeDir(struct dirent *dirent, size_t bufferSize,
-	uint32 *numEntries, uint32 *index)
+AttributeFile::RenameAttribute(AttributeFile *from, const char *fromName,
+	AttributeFile *to, const char *toName)
 {
-	if (fFile == NULL || *index >= fFile->entry_count) {
+	// the one with the lower address is locked first
+	MutexLocker locker(from < to ? from->fLock : to->fLock);
+	MutexLocker secondLocker;
+	if (from != to)
+		secondLocker.SetTo(from < to ? to->fLock : from->fLock, false);
+
+	uint32 index = 0;
+	AttributeEntry *entry = from->_FindAttribute(fromName, &index);
+	if (entry == NULL)
+		return B_ENTRY_NOT_FOUND;
+
+	if (from == to) {
+		if (strcmp(fromName, toName) == 0)
+			return B_OK;
+		if (from->_FindAttribute(toName) != NULL)
+			return B_FILE_EXISTS;
+
+		status_t result = entry->SetName(toName);
+		if (result != B_OK)
+			return result;
+
+		from->SetChanged();
+		notify_attribute_changed(from->fVolumeID, -1, from->fFileInode,
+			fromName, B_ATTR_REMOVED);
+		notify_attribute_changed(from->fVolumeID, -1, from->fFileInode, toName,
+			B_ATTR_CREATED);
+		return B_OK;
+	}
+
+	AttributeEntry *newEntry = new(std::nothrow) AttributeEntry(to, toName,
+		entry->Type());
+	if (newEntry == NULL)
+		return B_NO_MEMORY;
+
+	status_t result = newEntry->InitCheck();
+	if (result == B_OK)
+		result = newEntry->SetSize(entry->Size());
+	if (result == B_OK) {
+		memcpy(newEntry->Data(), entry->Data(), entry->Size());
+		result = to->_AddAttribute(newEntry);
+	}
+	if (result != B_OK) {
+		newEntry->ReleaseReference();
+		return result;
+	}
+
+	from->_RemoveAttribute(index);
+	return B_OK;
+}
+
+
+status_t
+AttributeFile::OpenAttributeDir(attribute_dir_cookie **_cookie)
+{
+	attribute_dir_cookie *cookie = (attribute_dir_cookie *)malloc(
+		sizeof(attribute_dir_cookie));
+	if (cookie == NULL)
+		return B_NO_MEMORY;
+
+	MutexLocker locker(fLock);
+	cookie->file = this;
+	cookie->index = 0;
+	cookie->next = fDirCookies;
+	fDirCookies = cookie;
+		// so that _RemoveAttribute() can keep its place
+
+	*_cookie = cookie;
+	return B_OK;
+}
+
+
+void
+AttributeFile::FreeAttributeDirCookie(attribute_dir_cookie *cookie)
+{
+	MutexLocker locker(fLock);
+	attribute_dir_cookie **link = &fDirCookies;
+	while (*link != NULL && *link != cookie)
+		link = &(*link)->next;
+	if (*link != NULL)
+		*link = cookie->next;
+	locker.Unlock();
+
+	free(cookie);
+}
+
+
+void
+AttributeFile::RewindAttributeDir(attribute_dir_cookie *cookie)
+{
+	MutexLocker locker(fLock);
+	cookie->index = 0;
+}
+
+
+status_t
+AttributeFile::ReadAttributeDir(attribute_dir_cookie *cookie,
+	struct dirent *dirent, size_t bufferSize, uint32 *numEntries)
+{
+	MutexLocker locker(fLock);
+
+	if (cookie->index >= fFile->entry_count) {
 		*numEntries = 0;
 		return B_OK;
 	}
 
-	return fEntries[(*index)++]->FillDirent(dirent, bufferSize, numEntries);
+	status_t result = fEntries[cookie->index]->FillDirent(dirent, bufferSize,
+		numEntries);
+	if (result == B_OK)
+		cookie->index++;
+	return result;
 }
 
 
@@ -902,9 +1193,11 @@ AttributeFile::ReadAttributeDir(struct dirent *dirent, size_t bufferSize,
 AttributeEntry::AttributeEntry(AttributeFile *parent, uint8 *buffer)
 	:
 	fParent(parent),
+	fReferences(1),
 	fEntry(NULL),
 	fData(NULL),
 	fStatus(B_NO_INIT),
+	fRemoved(false),
 	fAllocatedEntry(false),
 	fAllocatedData(false)
 {
@@ -921,9 +1214,11 @@ AttributeEntry::AttributeEntry(AttributeFile *parent, const char *name,
 	type_code type)
 	:
 	fParent(parent),
+	fReferences(1),
 	fEntry(NULL),
 	fData(NULL),
 	fStatus(B_NO_INIT),
+	fRemoved(false),
 	fAllocatedEntry(false),
 	fAllocatedData(false)
 {
@@ -960,6 +1255,7 @@ AttributeEntry::SetType(type_code type)
 }
 
 
+/*!	Changes nothing if it fails, and does not fail to make the data shorter. */
 status_t
 AttributeEntry::SetSize(size_t size)
 {
@@ -968,12 +1264,15 @@ AttributeEntry::SetSize(size_t size)
 		return B_OK;
 	}
 
+	if (!has_room_for(size)) {
+		// (the old data and the new may be there at the same time)
+		return B_DEVICE_FULL;
+	}
+
 	if (fAllocatedData) {
 		uint8 *newData = (uint8 *)realloc(fData, size);
-		if (newData == NULL) {
-			fStatus = B_NO_MEMORY;
-			return fStatus;
-		}
+		if (newData == NULL)
+			return B_NO_MEMORY;
 
 		memset(newData + fEntry->size, 0, size - fEntry->size);
 		fData = newData;
@@ -982,10 +1281,8 @@ AttributeEntry::SetSize(size_t size)
 	}
 
 	uint8 *newData = (uint8 *)malloc(size);
-	if (newData == NULL) {
-		fStatus = B_NO_MEMORY;
-		return fStatus;
-	}
+	if (newData == NULL)
+		return B_NO_MEMORY;
 
 	memcpy(newData, fData, fEntry->size);
 	memset(newData + fEntry->size, 0, size - fEntry->size);
@@ -996,22 +1293,19 @@ AttributeEntry::SetSize(size_t size)
 }
 
 
+/*!	Changes nothing if it fails. */
 status_t
 AttributeEntry::SetName(const char *name)
 {
 	size_t nameLength = strlen(name) + 1;
-	if (nameLength > 255) {
-		fStatus = B_NAME_TOO_LONG;
-		return fStatus;
-	}
+	if (nameLength > 255)
+		return B_NAME_TOO_LONG;
 
 	if (!fAllocatedEntry || fEntry->name_length < nameLength) {
 		attribute_entry *newEntry = (attribute_entry *)malloc(
 			sizeof(attribute_entry) + nameLength);
-		if (newEntry == NULL) {
-			fStatus = B_NO_MEMORY;
-			return fStatus;
-		}
+		if (newEntry == NULL)
+			return B_NO_MEMORY;
 
 		if (fEntry != NULL)
 			memcpy(newEntry, fEntry, sizeof(attribute_entry));
@@ -1032,15 +1326,15 @@ status_t
 AttributeEntry::FillDirent(struct dirent *dirent, size_t bufferSize,
 	uint32 *numEntries)
 {
-	dirent->d_dev = dirent->d_pdev = fParent->VolumeID();
-	dirent->d_ino = (ino_t)this;
-	dirent->d_pino = fParent->FileInode();
-	dirent->d_reclen = offsetof(struct dirent, d_name) + fEntry->name_length;
-	if (bufferSize < dirent->d_reclen) {
+	const size_t length = offsetof(struct dirent, d_name) + fEntry->name_length;
+	if (bufferSize < length) {
 		*numEntries = 0;
 		return B_BAD_VALUE;
 	}
 
+	dirent->d_dev = dirent->d_pdev = fParent->VolumeID();
+	dirent->d_ino = dirent->d_pino = fParent->FileInode();
+	dirent->d_reclen = length;
 	strncpy(dirent->d_name, fEntry->name, fEntry->name_length);
 	dirent->d_name[fEntry->name_length - 1] = 0;
 	*numEntries = 1;
@@ -1051,6 +1345,11 @@ AttributeEntry::FillDirent(struct dirent *dirent, size_t bufferSize,
 status_t
 AttributeEntry::Read(off_t position, void *buffer, size_t *length)
 {
+	if (position < 0)
+		return B_BAD_VALUE;
+
+	MutexLocker locker(fParent->Lock());
+
 	if (position >= (off_t)fEntry->size) {
 		*length = 0;
 		return B_OK;
@@ -1066,20 +1365,40 @@ AttributeEntry::Read(off_t position, void *buffer, size_t *length)
 status_t
 AttributeEntry::Write(off_t position, const void *buffer, size_t *length)
 {
-	size_t neededSize = position + *length;
-	if (neededSize > fEntry->size) {
+	const size_t toWrite = *length;
+	*length = 0;
+	if (position < 0)
+		return B_BAD_VALUE;
+	if (toWrite == 0)
+		return B_OK;
+	if ((uint64)position + toWrite > INT32_MAX)
+		return B_FILE_TOO_LARGE;
+
+	MutexLocker locker(fParent->Lock());
+
+	const size_t oldSize = fEntry->size;
+	const size_t neededSize = position + toWrite;
+	if (neededSize > oldSize) {
 		status_t result = SetSize(neededSize);
-		if (result != B_OK) {
-			*length = 0;
+		if (result != B_OK)
 			return result;
-		}
 	}
 
-	if (user_memcpy(fData + position, buffer, *length) != B_OK)
+	status_t result = user_memcpy(fData + position, buffer, toWrite);
+	if (result != B_OK && neededSize > oldSize)
+		SetSize(oldSize);
+
+	if (!fRemoved)
+		fParent->SetChanged();
+			// (a part may have been copied, also if that failed)
+	if (result != B_OK)
 		return B_BAD_ADDRESS;
 
-	notify_attribute_changed(fParent->VolumeID(), -1, fParent->FileInode(),
-		fEntry->name, B_ATTR_CHANGED);
+	*length = toWrite;
+	if (!fRemoved) {
+		notify_attribute_changed(fParent->VolumeID(), -1, fParent->FileInode(),
+			fEntry->name, B_ATTR_CHANGED);
+	}
 	return B_OK;
 }
 
@@ -1087,8 +1406,10 @@ AttributeEntry::Write(off_t position, const void *buffer, size_t *length)
 status_t
 AttributeEntry::ReadStat(struct stat *stat)
 {
+	MutexLocker locker(fParent->Lock());
+
 	stat->st_dev = fParent->VolumeID();
-	stat->st_ino = (ino_t)this;
+	stat->st_ino = fParent->FileInode();
 	stat->st_nlink = 1;
 	stat->st_blksize = 512;
 	stat->st_uid = 1;
@@ -1141,6 +1462,7 @@ overlay_remove_vnode(fs_volume *volume, fs_vnode *vnode, bool reenter)
 			reenter);
 	}
 
+	node->SetRemoved();
 	delete node;
 	return result;
 }
@@ -1470,15 +1792,7 @@ overlay_open_attr_dir(fs_volume *volume, fs_vnode *vnode, void **cookie)
 	if (result != B_OK)
 		return result;
 
-	attribute_dir_cookie *dirCookie = (attribute_dir_cookie *)malloc(
-		sizeof(attribute_dir_cookie));
-	if (dirCookie == NULL)
-		return B_NO_MEMORY;
-
-	dirCookie->file = attributeFile;
-	dirCookie->index = 0;
-	*cookie = dirCookie;
-	return B_OK;
+	return attributeFile->OpenAttributeDir((attribute_dir_cookie **)cookie);
 }
 
 
@@ -1492,7 +1806,8 @@ overlay_close_attr_dir(fs_volume *volume, fs_vnode *vnode, void *cookie)
 static status_t
 overlay_free_attr_dir_cookie(fs_volume *volume, fs_vnode *vnode, void *cookie)
 {
-	free(cookie);
+	attribute_dir_cookie *dirCookie = (attribute_dir_cookie *)cookie;
+	dirCookie->file->FreeAttributeDirCookie(dirCookie);
 	return B_OK;
 }
 
@@ -1502,8 +1817,8 @@ overlay_read_attr_dir(fs_volume *volume, fs_vnode *vnode, void *cookie,
 	struct dirent *buffer, size_t bufferSize, uint32 *num)
 {
 	attribute_dir_cookie *dirCookie = (attribute_dir_cookie *)cookie;
-	return dirCookie->file->ReadAttributeDir(buffer, bufferSize, num,
-		&dirCookie->index);
+	return dirCookie->file->ReadAttributeDir(dirCookie, buffer, bufferSize,
+		num);
 }
 
 
@@ -1511,7 +1826,7 @@ static status_t
 overlay_rewind_attr_dir(fs_volume *volume, fs_vnode *vnode, void *cookie)
 {
 	attribute_dir_cookie *dirCookie = (attribute_dir_cookie *)cookie;
-	dirCookie->index = 0;
+	dirCookie->file->RewindAttributeDir(dirCookie);
 	return B_OK;
 }
 
@@ -1556,6 +1871,7 @@ overlay_close_attr(fs_volume *volume, fs_vnode *vnode, void *cookie)
 static status_t
 overlay_free_attr_cookie(fs_volume *volume, fs_vnode *vnode, void *cookie)
 {
+	((AttributeEntry *)cookie)->ReleaseReference();
 	return B_OK;
 }
 
@@ -1600,7 +1916,7 @@ overlay_rename_attr(fs_volume *volume, fs_vnode *vnode,
 	AttributeFile *attributeFile = NULL;
 	status_t result = node->GetAttributeFile(&attributeFile);
 	if (result != B_OK)
-		return B_OK;
+		return result;
 
 	AttributeFile *toAttributeFile = attributeFile;
 	if (vnode->private_node != toVnode->private_node) {
@@ -1610,27 +1926,8 @@ overlay_rename_attr(fs_volume *volume, fs_vnode *vnode,
 			return result;
 	}
 
-	AttributeEntry *entry = NULL;
-	result = attributeFile->RemoveAttribute(fromName, &entry);
-	if (result != B_OK)
-		return result;
-
-	result = entry->SetName(toName);
-	if (result != B_OK) {
-		if (attributeFile->AddAttribute(entry) != B_OK)
-			delete entry;
-		return result;
-	}
-
-	result = toAttributeFile->AddAttribute(entry);
-	if (result != B_OK) {
-		if (entry->SetName(fromName) != B_OK
-			|| attributeFile->AddAttribute(entry) != B_OK)
-			delete entry;
-		return result;
-	}
-
-	return B_OK;
+	return AttributeFile::RenameAttribute(attributeFile, fromName,
+		toAttributeFile, toName);
 }
 
 
@@ -1643,7 +1940,7 @@ overlay_remove_attr(fs_volume *volume, fs_vnode *vnode, const char *name)
 	if (result != B_OK)
 		return result;
 
-	return attributeFile->RemoveAttribute(name, NULL);
+	return attributeFile->RemoveAttribute(name);
 }
 
 
