@@ -372,15 +372,15 @@ Compositor::_Run()
 
 		sem_id retrace = -1;
 		bool pending = false;
-		bool drew = false;
+		bool pace = false;
 		if (fDesktop->LockSingleWindow()) {
-			pending = _CompositeDamage(&pollInterval, &drew, &retrace);
+			pending = _CompositeDamage(&pollInterval, &pace, &retrace);
 			fDesktop->UnlockSingleWindow();
 		}
-		// An empty poll has no frame to pace. During the active period
-		// throttle the next poll on the wake semaphore so ordinary damage
-		// can interrupt the wait, even just after a direct client drew.
-		if (!pending && !drew) {
+		// Wait for the next poll on the wake semaphore so ordinary
+		// damage can interrupt the wait. A pending direct frame always
+		// needs its own retrace.
+		if (!pending && !pace) {
 			if (pollInterval == 0)
 				pollInterval = kFrameInterval;
 			continue;
@@ -611,7 +611,7 @@ Compositor::_TrimDirectDamage(Window* window, int32 workspace, BRegion& pixels)
 
 
 bool
-Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrace)
+Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrace)
 {
 	// A synchronous capture must also wait for damage already being drawn.
 	BAutolock locker(fLock);
@@ -660,7 +660,7 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 	// Stagger large idle mirror comparisons. Never limit a synchronous
 	// capture, an active writer, or the damage already queued by a view.
 	bool stagger = buffered && simple && !defer && pollInterval
-		&& system_time() - fLastDirectChange > kQuietAfter;
+		&& system_time() - fLastDirectChange > kActivePollDuration;
 	if (stagger)
 		fLowerHalf = !fLowerHalf;
 	WindowList& windows = fDesktop->CurrentWindows();
@@ -783,6 +783,7 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 		fPolled.clear();
 		edits = direct;
 	}
+	bool pollOnly = !damage.CountRects();
 	if (edits.CountRects()) {
 		damage.Include(&edits);
 		// Shadows and rounded edges still need repainting on a poll,
@@ -811,8 +812,13 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 		}
 	}
 	if (damage.CountRects()) {
-		if (drew)
-			*drew = true;
+		if (pace) {
+			// The display flush thread already paces a conservative
+			// repaint of idle direct-window edges. Do not hold up the
+			// next view update for another blank on the compositor thread.
+			*pace = !(pollOnly && stagger && !changed
+				&& fDesktop->HWInterface()->IsFlushingAtRetrace());
+		}
 		fCheckDirect = false;
 		_Composite(damage);
 		fPolled.clear();
@@ -1836,6 +1842,16 @@ Compositor::SwitchWorkspace(int32 destination)
 	if (fOverview.Active()
 		|| !(DesktopSettings(fDesktop).CompositorEffects() & kAnimateWorkspaces))
 		return;
+	// A second switch can arrive while the intermediate workspace
+	// is still painting. Do not snapshot its incomplete buffers or
+	// publish another frame from the previous switch. The desktop
+	// holds the window write lock until the destination is active.
+	if (fTransition.Sliding()) {
+		fTransition.Cancel();
+		_DiscardPending();
+		_RedrawScreen();
+		return;
+	}
 	// The old workspace releases its buffers during the switch. Assemble
 	// it once from the backing stores, never from a stale display mirror.
 	RenderingBuffer* snapshot = fTransition.StartWorkspace(fDesktop, destination);
@@ -2236,8 +2252,12 @@ Compositor::_DrawGLES(const BRegion& damage)
 		return false;
 	GLESCompositor& gpu = *fGLES;
 	uint32 generation = 0;
+	// If an idle direct client's edge repaint is still queued, let a
+	// new view update join its CPU flush. Submitting to GLES here can
+	// cost a second blank after waiting for the first copy to finish.
+	bool joinFlush = fNextDirectPoll != 0 && !fTransition.Active();
 	if (!gpu.Buffered()
-		&& !fDesktop->HWInterface()->CanPresentDirect(generation, false, damage, NULL))
+		&& !fDesktop->HWInterface()->CanPresentDirect(generation, joinFlush, damage, NULL))
 		return false;
 
 	uint64 pixels = 0;
