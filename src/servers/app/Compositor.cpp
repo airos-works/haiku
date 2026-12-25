@@ -898,11 +898,16 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 	}
 	if (damage.CountRects()) {
 		if (pace) {
-			// The display flush thread already paces a conservative
-			// repaint of idle direct-window edges. Do not hold up the
-			// next view update for another blank on the compositor thread.
-			*pace = !(pollOnly && stagger && !changed
-				&& fDesktop->HWInterface()->IsFlushingAtRetrace());
+			// A buffered desktop already coalesces view updates in
+			// the display flush at retrace. On a direct backend keep
+			// pacing CPU frames too. A resize can alternate between
+			// the two paths and publish a partial frame otherwise.
+			bool bufferedOnly = fGLES ? fGLES->Buffered() : !fGPU || fDirectFrames == 0;
+			bool ordinary = bufferedOnly && !pollOnly && simple
+				&& !fOverview.Active() && !changed;
+			bool idlePoll = pollOnly && stagger && !changed;
+			*pace = !(ordinary || idlePoll)
+				|| !fDesktop->HWInterface()->IsFlushingAtRetrace();
 		}
 		fCheckDirect = false;
 		_Composite(damage);
@@ -1012,8 +1017,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		remaining = screenDamage = bounds;
 	}
 
-	if (useGPU && fGLES && find_thread(NULL) == fThread
-		&& fTransition.WaitingForWorkspace(fDesktop)) {
+	if (useGPU && fTransition.WaitingForWorkspace(fDesktop)) {
 		interface->UnlockParallelAccess();
 		Composite(bounds);
 		return;
@@ -2367,7 +2371,11 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 	bool zoom = fTransition.Active() || !scaled.empty();
 	bool transformed = overview || zoom || blur;
 	uint64 budget = overview || (zoom && !blur) ? kMaxTransitionPixels : maxPixels;
-	if ((!transformed && pixels < 128 * 128) || (!slide && pixels > budget))
+	// Buffered GLES must read the result back as well. Keep short
+	// ordinary redraws on the same path as buffered Vulkan, including
+	// both halves of a small resize while the client repaints.
+	uint64 minimum = gpu.Buffered() ? 256 * 256 : 128 * 128;
+	if ((!transformed && pixels < minimum) || (!slide && pixels > budget))
 		return false;
 	uint32 commands = 0;
 	if (overview) {

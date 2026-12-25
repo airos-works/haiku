@@ -25,7 +25,7 @@ static DisplayBuffer sDisplay;
 static uint32 sStep;
 static BBitmap* sCapture;
 static BBitmap* sStrip;
-static BRect sStripBounds;
+static BBitmap* sRow;
 static bool sReadFailed;
 static bool sRequireGPU;
 
@@ -103,7 +103,7 @@ check_gpu(CompositorEffectStats& previous, const char* name, bool slide = false)
 
 
 static Sample
-sample(BScreen& screen, bool sliding = false)
+sample(BScreen& screen, BBitmap* bitmap = sCapture)
 {
 	Sample result = {};
 	if (sDisplay.Mapped()) {
@@ -120,8 +120,8 @@ sample(BScreen& screen, bool sliding = false)
 	}
 	// Reuse the server bitmap. Allocating, mapping and deleting it for
 	// every sample can take longer than the animation on a slow guest.
-	BBitmap* bitmap = sliding ? sStrip : sCapture;
-	if (!bitmap || screen.ReadBitmap(bitmap, false, sliding ? &sStripBounds : NULL) != B_OK) {
+	BRect bounds = bitmap->Bounds();
+	if (screen.ReadBitmap(bitmap, false, &bounds) != B_OK) {
 		sReadFailed = true;
 		return result;
 	}
@@ -146,16 +146,18 @@ sample(BScreen& screen, bool sliding = false)
 
 
 static bool
-observe(BScreen& screen, const char* name, int32 full, bool red, bool slide,
+observe(BScreen& screen, const char* name, int32 full, int32 row, bool red, bool slide,
 	bool expectMotion = true)
 {
 	int32 moving = 0;
 	int32 distinct = 0;
 	Sample previous = {};
-	bigtime_t until = system_time() + (sDisplay.Mapped() ? 750000 : 300000);
+	// First paint and synchronous readback can each span several frames
+	// on an emulated CPU. Use the same deadline as for live scanout.
+	bigtime_t until = system_time() + 750000;
 	do {
-		Sample s = sample(screen, slide);
-		if (slide ? (s.red > 0 && s.blue > 0) : (s.red > 0 && s.red < full * 9 / 10)) {
+		Sample s = sample(screen, slide ? sStrip : sRow);
+		if (slide ? (s.red > 0 && s.blue > 0) : (s.red > 0 && s.red < row * 9 / 10)) {
 			moving++;
 			if (s.red != previous.red || s.blue != previous.blue)
 				distinct++;
@@ -192,6 +194,7 @@ check_show_all(BScreen& screen, BRect frame, int32 workspace)
 	BWindow* blue = make_window(right, workspace, {42, 31, 227, 255});
 	settle(350000);
 	Sample full = sample(screen);
+	Sample row = sDisplay.Mapped() ? full : sample(screen, sRow);
 
 	do_minimize_team(BRect(), be_app->Team(), true);
 	settle(350000);
@@ -200,11 +203,11 @@ check_show_all(BScreen& screen, BRect frame, int32 workspace)
 	bool counters = !sRequireGPU || read_effect_stats(before);
 	do_bring_to_front_team(BRect(), be_app->Team(), true);
 	int32 together = 0;
-	bigtime_t until = system_time() + (sDisplay.Mapped() ? 750000 : 350000);
+	bigtime_t until = system_time() + 750000;
 	do {
-		Sample s = sample(screen);
-		if (s.red > 0 && s.red < full.red * 9 / 10
-			&& s.blue > 0 && s.blue < full.blue * 9 / 10)
+		Sample s = sample(screen, sRow);
+		if (s.red > 0 && s.red < row.red * 9 / 10
+			&& s.blue > 0 && s.blue < row.blue * 9 / 10)
 			together++;
 		snooze(5000);
 	} while (system_time() < until);
@@ -291,16 +294,23 @@ main(int argc, char** argv)
 		// A whole screenshot can take more than a frame on an emulated
 		// machine. Watch the boundary between the two windows along the
 		// direction of travel. The endpoints still use the full desktop.
-		sStripBounds = screen.Frame();
+		BRect strip = screen.Frame();
 		if (vertical)
-			sStripBounds.left = sStripBounds.right = floorf((frame.left + frame.right) / 2);
+			strip.left = strip.right = floorf((frame.left + frame.right) / 2);
 		else
-			sStripBounds.top = sStripBounds.bottom = floorf((frame.top + frame.bottom) / 2);
-		sStrip = new BBitmap(sStripBounds, B_RGB32);
+			strip.top = strip.bottom = floorf((frame.top + frame.bottom) / 2);
+		sStrip = new BBitmap(strip, B_RGB32);
+		// One horizontal band samples both Show All windows in the
+		// same readback. Compare to the identical band at rest.
+		BRect row = screen.Frame();
+		row.InsetBy(0, floorf(row.Height() * 0.4f));
+		sRow = new BBitmap(row, B_RGB32);
 		sCapture = new BBitmap(screen.Frame(), B_RGB32);
-		if (sCapture->InitCheck() != B_OK || sStrip->InitCheck() != B_OK) {
+		if (sCapture->InitCheck() != B_OK || sStrip->InitCheck() != B_OK
+			|| sRow->InitCheck() != B_OK) {
 			delete sCapture;
 			delete sStrip;
+			delete sRow;
 			return 1;
 		}
 	}
@@ -316,6 +326,7 @@ main(int argc, char** argv)
 				wallpaper->Quit();
 			delete sCapture;
 			delete sStrip;
+			delete sRow;
 			return 1;
 		}
 	}
@@ -323,24 +334,25 @@ main(int argc, char** argv)
 	BWindow* red = make_window(frame, first, {227, 31, 42, 255});
 	settle(400000);
 	int32 full = sample(screen).red;
+	int32 row = sDisplay.Mapped() ? full : sample(screen, sRow).red;
 	bool success = full > 0 && (!sRequireGPU || read_effect_stats(before));
 	red->Minimize(true);
-	success &= observe(screen, "minimize", full, false, false);
+	success &= observe(screen, "minimize", full, row, false, false);
 	success &= check_gpu(before, "minimize");
 	red->Minimize(false);
-	success &= observe(screen, "restore", full, true, false);
+	success &= observe(screen, "restore", full, row, true, false);
 	success &= check_gpu(before, "restore");
 	activate_workspace(second);
-	success &= observe(screen, "forward", full, false, true, slide);
+	success &= observe(screen, "forward", full, row, false, true, slide);
 	success &= check_gpu(before, "forward", true);
 	activate_workspace(first);
-	success &= observe(screen, "back", full, true, true, slide);
+	success &= observe(screen, "back", full, row, true, true, slide);
 	success &= check_gpu(before, "back", true);
 
 	activate_workspace(second);
 	snooze(70000);
 	activate_workspace(first);
-	settle(400000);
+	settle(750000);
 	Sample end = sample(screen);
 	int32 returned = current_workspace();
 	bool interrupted = returned == first && end.red == full && end.blue == 0;
@@ -362,6 +374,7 @@ main(int argc, char** argv)
 	success &= check_show_all(screen, frame, first);
 	delete sCapture;
 	delete sStrip;
+	delete sRow;
 	if (sReadFailed) {
 		fprintf(stderr, "Could not read desktop during transition\n");
 		return 1;

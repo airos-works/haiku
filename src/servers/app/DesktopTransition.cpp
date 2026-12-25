@@ -280,9 +280,9 @@ DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
 		return false;
 
 	// Show All can deliver the windows a frame apart. Give siblings up
-	// to half a zoom to finish their initial redraw before starting the
+	// to one zoom to finish their initial redraw before starting the
 	// group. Never stall an animation already in progress.
-	if (fRestores.size() > 1 && now - fStart < kZoomTime / 2
+	if (fRestores.size() > 1 && now - fStart < kZoomTime
 		&& std::none_of(fRestores.begin(), fRestores.end(),
 			[](const Restore& r) { return r.start != 0; })) {
 		for (Window* w = desktop->CurrentWindows().FirstWindow(); w != NULL;
@@ -373,12 +373,16 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 		}
 		bool first = fElapsed == 0;
 		// Setup on a large desktop can consume the entire animation.
-		// Show one midpoint in that case, then catch up. A genuinely
+		// Show a visible intermediate frame, then catch up. A genuinely
 		// stalled switch still goes straight to the destination.
-		if (first && fKind == kWorkspace && elapsed >= duration && elapsed < 2 * duration)
-			elapsed = fElapsed = duration / 2;
-		else
-			elapsed = advance(elapsed, duration, fKind == kWorkspace ? 3 : 2, fElapsed);
+		if (first && elapsed >= duration && elapsed < 2 * duration)
+			elapsed = fElapsed = duration / (fKind == kWorkspace ? 2 : 3);
+		else {
+			// Minimize also fades during the final third of the zoom.
+			// Leave a visible scaled frame before the fade, even if
+			// hiding the window took most of the animation budget.
+			elapsed = advance(elapsed, duration, fKind == kWorkspace ? 3 : 4, fElapsed);
+		}
 		// Charge at most one step for setup. Leave time for incoming
 		// windows to paint before the animation finishes.
 		if (first)
@@ -438,12 +442,13 @@ DesktopTransition::WaitingForWorkspace(Desktop* desktop)
 	Window* focus = desktop->FocusWindow();
 	if (!focus || (focus->IsBufferReady() && !focus->NeedsUpdate()))
 		return false;
-	// The first paint of a large workspace may run past the normal
-	// slide duration. Keep the previous complete desktop visible until
-	// the focus can participate. Do not wait on a slow client forever.
+	// Composing the empty desktop holds the locks the painter needs.
+	// This also applies on a slow CPU and during synchronous capture.
+	// Give a missing buffer longer than a pending edit to a usable one.
 	bool large = uint64(fSnapshot->Width()) * fSnapshot->Height() > 1920 * 1080;
-	bigtime_t budget = large && !focus->IsBufferReady() ? kSlideTime * 3 / 2 : kSlideTime;
-	if (system_time() - fStart >= budget || (fWaitFrames >= 2 && !large))
+	bool missing = !focus->IsBufferReady();
+	bigtime_t budget = missing ? kSlideTime * 3 / 2 : kSlideTime;
+	if (system_time() - fStart >= budget || (fWaitFrames >= 2 && !missing && !large))
 		return false;
 	fWaitFrames++;
 	return true;

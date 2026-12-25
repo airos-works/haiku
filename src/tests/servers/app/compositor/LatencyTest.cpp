@@ -269,8 +269,14 @@ stream(TestWindow* window, const Scanout& output)
 			? BPoint(230.5f, 90) : BPoint(12, 12));
 		std::vector<bigtime_t> times, gaps;
 		bigtime_t late = 0;
-		for (int pass = 0; pass < 2; pass++) {
-			auto position = [pass](int i) { return pass ? kStreamSteps - i : i; };
+		// Each pass ends just after a published frame. Vary the start
+		// of the next one across the refresh period instead of always
+		// giving the renderer the same time to make the next blank.
+		const int passes = 4;
+		for (int pass = 0; pass < passes; pass++) {
+			if (pass)
+				snooze(pass * 1000000 / (60 * passes));
+			auto position = [pass](int i) { return (pass & 1) ? kStreamSteps - i : i; };
 			if (output.Read(sample) != marker(position(0))) {
 				fprintf(stderr, "%s: initial marker missing, got %06x\n",
 					name, unsigned(output.Read(sample)));
@@ -320,7 +326,7 @@ stream(TestWindow* window, const Scanout& output)
 		double gap = p95(gaps);
 		printf("%s at 60 Hz: %d/%d visible, p95 gap %.2f ms, worst %.2f ms, "
 			"p95 latency %.2f ms, max post delay %.2f ms\n", name, int(times.size()),
-			2 * kStreamSteps, gap, gaps.back() / 1000., p95(times), late / 1000.);
+			passes * kStreamSteps, gap, gaps.back() / 1000., p95(times), late / 1000.);
 	}
 	return true;
 }
