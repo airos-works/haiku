@@ -2395,6 +2395,12 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 	bool zoom = fTransition.Active() || !scaled.empty();
 	bool transformed = overview || zoom || blur;
 	uint64 budget = overview || (zoom && !blur) ? kMaxTransitionPixels : maxPixels;
+	// A larger direct V3D update is useful for moving a normal window
+	// at 200% scale. Bound the combined source area as well as the
+	// damage. Full 4K repaints and multi-pass effects keep their limits.
+	bool largeUpdate = !buffered && !transformed && pixels > maxPixels;
+	if (largeUpdate)
+		budget = 2560 * 1440;
 	// Buffered GLES must read the result back as well. Keep short
 	// ordinary redraws on the same path as buffered Vulkan, including
 	// both halves of a small resize while the client repaints.
@@ -2420,8 +2426,11 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 			fReason = CompositorStats::kDirectClient;
 			return false;
 		}
-		if (uint64(crop.IntegerWidth() + 1) * (crop.IntegerHeight() + 1) > budget)
+		uint64 area = uint64(crop.IntegerWidth() + 1) * (crop.IntegerHeight() + 1);
+		if (area > budget)
 			return false;
+		if (largeUpdate)
+			budget -= area;
 	}
 
 	// A slide can upload a large outgoing snapshot. Check the incoming
