@@ -146,7 +146,7 @@ DesktopTransition::StartWorkspace(Desktop* desktop, int32 destination, bool reus
 
 void
 DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring,
-	bool lifecycle)
+	bool lifecycle, bool reuse)
 {
 	if (lifecycle && (desktop->FocusWindow() != window || fKind == kWorkspace
 		|| fKind == kRestore || window->IsTransparent()))
@@ -202,7 +202,20 @@ DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring,
 		return;
 	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
 	fSource = window->CompositeRegion().Frame() & buffer.Frame() & fBounds;
-	if (buffer.InitCheck() != B_OK || !_Allocate(fSource))
+	if (buffer.InitCheck() != B_OK || !fSource.IsValid())
+		return;
+
+	// A large zoom followed by a workspace switch otherwise faults in
+	// most of a 4K image twice. Reuse the one desktop allocation for
+	// either effect. Only the window crop is valid until the next slide.
+	uint32 width = fSource.IntegerWidth() + 1;
+	uint32 height = fSource.IntegerHeight() + 1;
+	uint64 pixels = uint64(target->Width()) * target->Height();
+	bool reserve = reuse && pixels > 1920 * 1080 && pixels <= kMaxTransitionPixels
+		&& (fSpare || uint64(width) * height * 4 >= pixels * 3);
+	if (reserve && _Allocate(fBounds))
+		fReuse = true;
+	else if (!_Allocate(fSource))
 		return;
 	// A full snapshot of a tracked window has the same texels as its
 	// resident surface. Retain only its cache identity. The owned copy
@@ -218,9 +231,9 @@ DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring,
 	if (!lifecycle)
 		fStart = system_time();
 	fRegion = window->CompositeRegion();
-	for (uint32 y = 0; y < fSnapshot->Height(); y++) {
+	for (uint32 y = 0; y < height; y++) {
 		memcpy((uint8*)fSnapshot->Bits() + y * fSnapshot->BytesPerRow(),
-			buffer.PixelAt(fSource.left, fSource.top + y), fSnapshot->Width() * 4);
+			buffer.PixelAt(fSource.left, fSource.top + y), width * 4);
 	}
 	fKind = lifecycle ? kClose : kMinimize;
 }
@@ -465,9 +478,15 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 uint64
 DesktopTransition::SourcePixels(const ScaledLayers& scaled, VulkanSourcePlan* plan) const
 {
-	uint64 pixels = fSnapshot ? uint64(fSnapshot->Width()) * fSnapshot->Height() : 0;
-	if (plan && fSnapshot)
-		plan->Add(kSnapshotKey, fSnapshot->Width(), fSnapshot->Height());
+	uint64 pixels = 0;
+	if (fSnapshot) {
+		BRect source = ScalingSnapshot() ? fSource : fBounds;
+		uint32 width = source.IntegerWidth() + 1;
+		uint32 height = source.IntegerHeight() + 1;
+		pixels = uint64(width) * height;
+		if (plan)
+			plan->Add(kSnapshotKey, width, height);
+	}
 	for (const ScaledLayer& layer : scaled) {
 		const WindowBuffer& buffer = layer.window->BufferInterface()->Buffer();
 		BRect frame = buffer.Frame();

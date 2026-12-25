@@ -2050,11 +2050,15 @@ Compositor::AnimateWindow(Window* window, bool restoring, bool lifecycle)
 {
 	BAutolock locker(fLock);
 	uint32 effect = lifecycle ? kAnimateNewWindows : kAnimateWindows;
+	uint32 enabled = DesktopSettings(fDesktop).CompositorEffects();
 	if (fOverview.Active() || fDesktopShown
-		|| !(DesktopSettings(fDesktop).CompositorEffects() & effect))
+		|| !(enabled & effect))
 		return;
 	bool previous = fTransition.Active();
-	fTransition.StartWindow(fDesktop, window, restoring, lifecycle);
+	bool reuse = fGLES && !fGLES->Buffered() && (enabled & kAnimateWorkspaces);
+	fTransition.StartWindow(fDesktop, window, restoring, lifecycle, reuse);
+	if (reuse && fTransition.ScalingSnapshot())
+		fSnapshotTrimAt = system_time() + kIdleTrimDelay;
 	RenderingBuffer* target = fDesktop->HWInterface()->DrawingBuffer();
 	if (target != NULL && (previous || fTransition.Active())) {
 		// The window and its shadow are the only old pixels to repair

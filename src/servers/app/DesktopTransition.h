@@ -37,7 +37,7 @@ public:
 			RenderingBuffer*	StartWorkspace(Desktop* desktop, int32 destination,
 									bool reuse);
 			void				StartWindow(Desktop* desktop, Window* window,
-									bool restoring, bool lifecycle);
+									bool restoring, bool lifecycle, bool reuse);
 			void				Prepare(Desktop* desktop, RenderingBuffer* target,
 									BRegion& damage, ScaledLayers& scaled);
 			bool				IsRestoring(Window* window) const;
