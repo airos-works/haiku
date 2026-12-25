@@ -1597,6 +1597,19 @@ err1:
 }
 
 
+/*!	Waits for \a waiter, which lives on the caller's stack, as does its
+	condition variable: VMArea::Unwire() holds that one's spinlock when it wakes
+	us, and still has to release it. Returning before that, we would have it
+	write a zero to whatever is on the stack at that place by then.
+*/
+static inline void
+wait_until_unwired(VMAreaUnwiredWaiter& waiter)
+{
+	waiter.waitEntry.Wait();
+	waiter.condition.WaitForNotifications();
+}
+
+
 /*!	Equivalent to wait_if_area_range_is_wired(area, area->Base(), area->Size(),
 	  locker1, locker2).
 */
@@ -1616,7 +1629,7 @@ wait_if_area_is_wired(VMArea* area, LockerType1* locker1, LockerType2* locker2)
 	if (locker2 != NULL)
 		locker2->Unlock();
 
-	waiter.waitEntry.Wait();
+	wait_until_unwired(waiter);
 
 	return true;
 }
@@ -1659,7 +1672,7 @@ wait_if_area_range_is_wired(VMArea* area, addr_t base, size_t size,
 	if (locker2 != NULL)
 		locker2->Unlock();
 
-	waiter.waitEntry.Wait();
+	wait_until_unwired(waiter);
 
 	return true;
 }
@@ -5299,7 +5312,7 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 					DEBUG_PAGE_ACCESS_END(context.page);
 
 				context.UnlockAll();
-				waiter.waitEntry.Wait();
+				wait_until_unwired(waiter);
 				continue;
 			}
 
