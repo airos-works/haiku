@@ -265,6 +265,11 @@ VMSAv8TranslationMap::AcquireASID()
 	flush_tlb_whole_asid(asid);
 	sAsidMapping[asid] = this;
 	atomic_set(&fASID, asid);
+
+	// Whoever changes an entry and then finds no ASID does not invalidate
+	// anything (see CurrentASID()). So this CPU must not read an entry before
+	// the others can see the ASID.
+	arm64_dsb(ish);
 	return asid;
 }
 
