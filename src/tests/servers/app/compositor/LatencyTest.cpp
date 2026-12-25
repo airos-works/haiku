@@ -25,6 +25,8 @@
 static BPoint sOrigin(48, 64);
 static const BRect kMarker(8, 8, 17, 17);
 static const int kStep = 16;
+static const int kStreamSteps = 60;
+static const uint32 kResize = 'rsiz';
 
 
 static uint32
@@ -60,6 +62,15 @@ public:
 
 	bool Unchanged() const { return fDisplay.Unchanged(); }
 
+	uint32 Read(BPoint point) const
+	{
+		uint32 x = uint32(point.x * fScale);
+		uint32 y = uint32(point.y * fScale);
+		if (x >= fDisplay.Width() || y >= fDisplay.Height())
+			return 0;
+		return fDisplay.Pixel(x, y);
+	}
+
 private:
 	DisplayBuffer fDisplay;
 	float fScale = 1;
@@ -70,7 +81,7 @@ class TestView : public BView {
 public:
 	TestView(BRect bounds)
 		:
-		BView(bounds, "latency", B_FOLLOW_NONE, B_WILL_DRAW)
+		BView(bounds, "latency", B_FOLLOW_ALL, B_WILL_DRAW)
 	{
 		SetViewColor(B_TRANSPARENT_COLOR);
 		SetLowColor(29, 39, 53);
@@ -121,15 +132,40 @@ private:
 };
 
 
+// With a fixed sample point, a ruler attached to the trailing edge tells
+// us which move or resize reached the display. Painting a new marker on
+// each request would measure that separate repaint instead.
+class Ruler : public BView {
+public:
+	Ruler()
+		:
+		BView(BRect(160, 84, 239, 99), "ruler", B_FOLLOW_RIGHT | B_FOLLOW_TOP, B_WILL_DRAW)
+	{
+		SetViewColor(B_TRANSPARENT_COLOR);
+	}
+
+	void Draw(BRect update) override
+	{
+		for (int i = 0; i <= kStreamSteps; ++i) {
+			uint32 color = marker(i);
+			SetHighColor(color >> 16, color >> 8, color);
+			FillRect(BRect(70 - i, 0, 70 - i, 15));
+		}
+	}
+};
+
+
 class TestWindow : public BWindow {
 public:
-	TestWindow()
+	explicit TestWindow(bool stream)
 		:
 		BWindow(BRect(sOrigin, sOrigin + BPoint(255, 105)), "Compositor latency",
 			B_NO_BORDER_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
 			B_AVOID_FOCUS | B_NO_WORKSPACE_ACTIVATION)
 	{
 		fView = new TestView(Bounds());
+		if (stream)
+			fView->AddChild(new Ruler());
 		AddChild(fView);
 	}
 
@@ -141,7 +177,11 @@ public:
 			return;
 		}
 		if (message->what == B_MOUSE_MOVED) {
-			MoveTo(sOrigin + BPoint((sequence % 2) * kStep, 0));
+			MoveTo(sOrigin + BPoint(message->GetInt32("delta", (sequence % 2) * kStep), 0));
+			return;
+		}
+		if (message->what == kResize) {
+			ResizeTo(255 + sequence, 105);
 			return;
 		}
 		fView->sequence = sequence;
@@ -214,6 +254,78 @@ measure(BScreen& screen, TestWindow* window, const Scanout& output, bool capture
 }
 
 
+// Keep sending at 60 Hz even if a previous event has not reached the screen.
+// Report coalesced updates as missing samples. Require the exact endpoints.
+static bool
+stream(TestWindow* window, const Scanout& output)
+{
+	snooze(500000);
+	for (uint32 what : {uint32(B_KEY_DOWN), uint32(B_MOUSE_WHEEL_CHANGED),
+			uint32(B_MOUSE_MOVED), kResize}) {
+		const char* name = what == B_KEY_DOWN ? "cell update"
+			: what == B_MOUSE_MOVED ? "window move" : what == kResize ? "window resize"
+			: "scroll redraw";
+		BPoint sample = sOrigin + (what == B_MOUSE_MOVED || what == kResize
+			? BPoint(230.5f, 90) : BPoint(12, 12));
+		std::vector<bigtime_t> times, gaps;
+		bigtime_t late = 0;
+		for (int pass = 0; pass < 2; pass++) {
+			auto position = [pass](int i) { return pass ? kStreamSteps - i : i; };
+			if (output.Read(sample) != marker(position(0))) {
+				fprintf(stderr, "%s: initial marker missing, got %06x\n",
+					name, unsigned(output.Read(sample)));
+				return false;
+			}
+			int sent = 0, seen = 0;
+			bigtime_t posted[kStreamSteps + 1];
+			bigtime_t start = system_time(), previous = 0;
+			while (seen < kStreamSteps) {
+				bigtime_t now = system_time();
+				bigtime_t due = start + sent * 1000000 / 60;
+				if (sent < kStreamSteps && now >= due) {
+					late = std::max(late, now - due);
+					posted[++sent] = now;
+					BMessage event(what);
+					event.AddInt32("latency sample", position(sent));
+					event.AddInt32("delta", position(sent));
+					if (window->PostMessage(&event) != B_OK)
+						return false;
+				}
+				uint32 color = output.Read(sample);
+				if (color >= marker(0) && color <= marker(kStreamSteps)) {
+					int step = position(color - marker(0));
+					if (step > seen && step <= sent) {
+						now = system_time();
+						times.push_back(now - posted[step]);
+						if (previous)
+							gaps.push_back(now - previous);
+						seen = step;
+						previous = now;
+					}
+				}
+				if (now - start > 1500000) {
+					fprintf(stderr, "%s: reached %d/%d, last color %06x\n",
+						name, seen, sent, unsigned(color));
+					return false;
+				}
+				snooze(200);
+			}
+		}
+		if (gaps.empty() || !output.Unchanged())
+			return false;
+		auto p95 = [](std::vector<bigtime_t>& samples) {
+			std::sort(samples.begin(), samples.end());
+			return samples[(samples.size() * 95 + 99) / 100 - 1] / 1000.;
+		};
+		double gap = p95(gaps);
+		printf("%s at 60 Hz: %d/%d visible, p95 gap %.2f ms, worst %.2f ms, "
+			"p95 latency %.2f ms, max post delay %.2f ms\n", name, int(times.size()),
+			2 * kStreamSteps, gap, gaps.back() / 1000., p95(times), late / 1000.);
+	}
+	return true;
+}
+
+
 static bigtime_t
 server_cpu(bigtime_t& compositor, bigtime_t& helpers)
 {
@@ -273,8 +385,13 @@ main(int argc, char** argv)
 	BScreen screen;
 	bool capture = false;
 	bool idle = false;
+	bool streaming = false;
 	BRect peerFrame;
 	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--stream") == 0) {
+			streaming = true;
+			continue;
+		}
 		if (strcmp(argv[i], "--idle") == 0) {
 			idle = true;
 			continue;
@@ -286,7 +403,7 @@ main(int argc, char** argv)
 		bool small = strcmp(argv[i], "--small-peer") == 0;
 		bool peer = small || strcmp(argv[i], "--peer") == 0;
 		if ((!peer && strcmp(argv[i], "--x") != 0) || i + 1 == argc) {
-			fprintf(stderr, "Usage: %s [--capture | --idle] [--x left] "
+			fprintf(stderr, "Usage: %s [--capture | --idle | --stream] [--x left] "
 				"[--peer left | --small-peer left]\n", argv[0]);
 			return 1;
 		}
@@ -301,7 +418,11 @@ main(int argc, char** argv)
 		else
 			sOrigin.x = left;
 	}
-	BRect test(sOrigin, sOrigin + BPoint(255 + kStep, 105));
+	if (streaming && (idle || capture)) {
+		fprintf(stderr, "--stream requires a display and cannot use --idle or --capture.\n");
+		return 1;
+	}
+	BRect test(sOrigin, sOrigin + BPoint(255 + (streaming ? kStreamSteps : kStep), 105));
 	if (!screen.Frame().Contains(test) || (peerFrame.IsValid()
 			&& (!screen.Frame().Contains(peerFrame) || peerFrame.Intersects(test)))) {
 		fprintf(stderr, "Place the windows fully on screen without overlap.\n");
@@ -327,9 +448,9 @@ main(int argc, char** argv)
 	if (idle)
 		ok = idle_cpu("Desktop with static direct window");
 	else {
-		TestWindow* window = new TestWindow;
+		TestWindow* window = new TestWindow(streaming);
 		window->Show();
-		ok = measure(screen, window, output, capture);
+		ok = streaming ? stream(window, output) : measure(screen, window, output, capture);
 		if (window->Lock())
 			window->Quit();
 	}

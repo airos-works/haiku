@@ -22,6 +22,8 @@
 
 static DisplayBuffer sDisplay;
 static uint32 sStep;
+static BBitmap* sCapture;
+static bool sReadFailed;
 
 
 // Unlike GetBitmap(), sampling the display doesn't wait for pending
@@ -68,13 +70,19 @@ sample(BScreen& screen)
 		}
 		return result;
 	}
-	BBitmap* bitmap = NULL;
-	if (screen.GetBitmap(&bitmap, false) != B_OK || bitmap == NULL)
+	// Reuse the server bitmap. Allocating, mapping and deleting it for
+	// every sample can take longer than the animation on a slow guest.
+	BBitmap* bitmap = sCapture;
+	if (!bitmap || screen.ReadBitmap(bitmap, false) != B_OK) {
+		sReadFailed = true;
 		return result;
+	}
 	if (bitmap->ColorSpace() == B_RGB32) {
-		for (int32 y = 0; y < bitmap->Bounds().Height(); y += 12) {
+		int32 width = bitmap->Bounds().IntegerWidth() + 1;
+		int32 height = bitmap->Bounds().IntegerHeight() + 1;
+		for (int32 y = 0; y < height; y += 12) {
 			const uint8* row = (const uint8*)bitmap->Bits() + y * bitmap->BytesPerRow();
-			for (int32 x = 0; x < bitmap->Bounds().Width(); x += 12) {
+			for (int32 x = 0; x < width; x += 12) {
 				const uint8* pixel = row + 4 * x;
 				if (pixel[1] != 31)
 					continue;
@@ -85,7 +93,6 @@ sample(BScreen& screen)
 			}
 		}
 	}
-	delete bitmap;
 	return result;
 }
 
@@ -95,11 +102,17 @@ observe(BScreen& screen, const char* name, int32 full, bool red, bool slide,
 	bool expectMotion = true)
 {
 	int32 moving = 0;
+	int32 distinct = 0;
+	Sample previous = {};
 	bigtime_t until = system_time() + (sDisplay.Mapped() ? 750000 : 300000);
 	do {
 		Sample s = sample(screen);
-		if (slide ? (s.red > 0 && s.blue > 0) : (s.red > 0 && s.red < full * 9 / 10))
+		if (slide ? (s.red > 0 && s.blue > 0) : (s.red > 0 && s.red < full * 9 / 10)) {
 			moving++;
+			if (s.red != previous.red || s.blue != previous.blue)
+				distinct++;
+			previous = s;
+		}
 		snooze(8000);
 	} while (system_time() < until);
 	Sample end = sample(screen);
@@ -110,9 +123,10 @@ observe(BScreen& screen, const char* name, int32 full, bool red, bool slide,
 			correct ? "PASS" : "FAIL", name);
 		return correct;
 	}
-	printf("%s %s, %" B_PRId32 " intermediate samples, red %" B_PRId32
+	printf("%s %s, %" B_PRId32 " intermediate samples, %" B_PRId32
+		" changes, red %" B_PRId32
 		", blue %" B_PRId32 "\n", correct && moving > 0 ? "PASS" : "FAIL",
-		name, moving, end.red, end.blue);
+		name, moving, distinct, end.red, end.blue);
 	return correct && moving > 0;
 }
 
@@ -193,6 +207,9 @@ main(int argc, char** argv)
 	uint64 height = (uint64)floorf((frame.Height() + 1) * scale);
 	bool slide = width * height <= kMaxTransitionPixels;
 	frame.InsetBy(70, 80);
+	// Leave room for a login notification above the pattern, without
+	// reducing the area sampled or accepting partial endpoint colors.
+	frame.OffsetBy(0, 64);
 	if (!slide) {
 		// Leave room for the decorator and shadow in the minimize snapshot.
 		// Workspace snapshots still cover the entire display wall.
@@ -209,6 +226,13 @@ main(int argc, char** argv)
 			return 77;
 		}
 		second = first < (int32)columns ? first + columns : first - columns;
+	}
+	if (!sDisplay.Mapped()) {
+		sCapture = new BBitmap(screen.Frame(), B_RGB32);
+		if (sCapture->InitCheck() != B_OK) {
+			delete sCapture;
+			return 1;
+		}
 	}
 	BWindow* blue = make_window(frame, second, {42, 31, 227, 255});
 	BWindow* red = make_window(frame, first, {227, 31, 42, 255});
@@ -229,13 +253,25 @@ main(int argc, char** argv)
 	activate_workspace(first);
 	settle(400000);
 	Sample end = sample(screen);
-	success &= current_workspace() == first && end.red == full && end.blue == 0;
+	int32 returned = current_workspace();
+	bool interrupted = returned == first && end.red == full && end.blue == 0;
+	if (!interrupted) {
+		fprintf(stderr, "FAIL interrupted switch, workspace %" B_PRId32 " expected %" B_PRId32
+			", red %" B_PRId32 "/%" B_PRId32 ", blue %" B_PRId32 "\n", returned, first,
+			end.red, full, end.blue);
+	}
+	success &= interrupted;
 	if (red->Lock())
 		red->Quit();
 	if (blue->Lock())
 		blue->Quit();
 	printf("%s transitions including interruption\n", success ? "PASS" : "FAIL");
 	success &= check_show_all(screen, frame, first);
+	delete sCapture;
+	if (sReadFailed) {
+		fprintf(stderr, "Could not read desktop during transition\n");
+		return 1;
+	}
 	if (sDisplay.Mapped() && !sDisplay.Unchanged()) {
 		fprintf(stderr, "Display changed during test\n");
 		return 1;

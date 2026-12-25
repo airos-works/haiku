@@ -4,7 +4,7 @@
 set -u
 usage()
 {
-	echo "Usage: $0 pi|vulkan|gles|capture [all|gpu|desktop|motion|idle] [p95-ms]" >&2
+	echo "Usage: $0 pi|vulkan|rock|gles|capture [all|gpu|desktop|motion|idle|effects] [p95-ms]" >&2
 	exit 2
 }
 
@@ -14,19 +14,21 @@ limit=${3:-}
 [ "$#" -le 3 ] || usage
 case "$backend" in
 	pi|vulkan) display=--display ;;
+	rock) backend=gles; display=--display ;;
 	gles|capture) display= ;;
 	*) usage ;;
 esac
 case "$group" in
-	all|gpu|desktop|motion|idle) ;;
+	all|gpu|desktop|motion|idle|effects) ;;
 	*) usage ;;
 esac
 if [ "$backend" = capture ]; then
 	[ -z "$limit" ] && [ "$group" != gpu ] && [ "$group" != idle ] || usage
 fi
 if [ -n "$limit" ]; then
-	[ "$backend" != gles ] || usage
+	[ -n "$display" ] || usage
 	[ "$group" != desktop ] || usage
+	[ "$group" != effects ] || usage
 	[ "$group" != gpu ] || [ "$backend" = pi ] || usage
 	awk -v n="$limit" 'BEGIN {exit !(n ~ /^[0-9]+([.][0-9]+)?$/ && n > 0)}' || usage
 fi
@@ -93,6 +95,15 @@ if [ "$backend" != capture ]; then
 		fi
 	fi
 fi
+# Opt in separately. The test toggles the team Overview shortcut and
+# temporarily enables transparent blur if it was off.
+if [ "$group" = effects ]; then
+	if [ "$backend" = capture ]; then
+		run compositor_effects_test
+	else
+		run compositor_effects_test $display --require-gpu
+	fi
+fi
 if [ "$group" = all ] || [ "$group" = desktop ]; then
 	run compositor_palette_test $display
 	run compositor_tab_shadow_test
@@ -112,7 +123,7 @@ fi
 if [ "$backend" != capture ]; then
 	if [ "$group" = all ] || [ "$group" = idle ]; then
 		run compositor_latency_test --idle --small-peer 370
-		if [ "$backend" = gles ]; then
+		if [ -z "$display" ]; then
 			run compositor_latency_test --capture --small-peer 370
 		else
 			timed compositor_latency_test --small-peer 370

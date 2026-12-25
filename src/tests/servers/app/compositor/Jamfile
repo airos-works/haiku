@@ -1,6 +1,7 @@
 SubDir HAIKU_TOP src tests servers app compositor ;
 
 UsePrivateHeaders shared [ FDirName graphics amdgpu_drm ] [ FDirName graphics rpi_display ] interface ;
+UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel drivers graphics rk3588_display ] ;
 local source = [ FDirName $(HAIKU_TOP) src servers app compositor ] ;
 UseHeaders $(source) ;
 SEARCH_SOURCE += $(source) ;
@@ -26,6 +27,7 @@ SimpleTest compositor_latency_test : LatencyTest.cpp : be game [ TargetLibstdc++
 
 UsePrivateHeaders app ;
 SimpleTest compositor_backend_test : BackendTest.cpp : be ;
+SimpleTest compositor_effects_test : EffectsTest.cpp : be ;
 SimpleTest pi_compositor_test : PiCompositorTest.cpp GLESChecks.cpp GLESCompositor.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
 

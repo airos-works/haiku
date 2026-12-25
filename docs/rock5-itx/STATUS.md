@@ -3549,7 +3549,29 @@ passed again. The cause of the driver fallback remains open. The final
 test executable had SHA-256
 `fb4525bd5e0258eddcc194d34096294cce551fdbfb7018096abb25b6976037ce`.
 
-This verifies GLES drawing, readback and presentation through a client
-bitmap. The installed libbe lacks `BScreen::ReadDeviceBitmap`. Retain the
-existing server until testing with a matching system image. Live
-app_server selection and latency on RK3588 remain unverified.
+### Live compositor on 25 December 2026
+
+The follow-up used a reversible app_server replacement on the same
+build. The installed libbe lacks `BScreen::ReadDeviceBitmap`. All server
+imports resolved against the installed libraries. Tests needing newer
+interfaces ran with private copies of libbe and libgame. At 1920×1080
+the server selected buffered GLES. The scanout probe reads from a clone of
+the active RK3588 framebuffer. It checks the active area, physical address,
+dimensions and pitch again after sampling.
+
+Both the desktop capture and mapped framebuffer suites passed 14 checks
+each. A notification at login covered 27×5 sampled pixels. Moving the
+test pattern below it preserved the full sampled area. Both workspace
+axes, cancellation and Show All passed. An additional transparent window
+and team Overview test recorded one GPU blur frame and 11 GPU Overview
+frames on the mapped run. The two colors returned to their original
+positions after Overview closed. The standalone renderer matched the
+CPU filter across partial cells and overlapping regions, and retired a
+deferred fence without presenting its contents.
+
+Repeated EGL launches and 36 successive rendering tests, 24 of them
+paired with concurrent EGL probes, did not reproduce the earlier software
+fallback. The probes all reported Panfrost. A first-queue error followed by successful
+firmware startup also occurred on working boots. Its presence alone does
+not explain the earlier softpipe context. The server rejects software
+contexts and bounds retries instead of accepting them as GPU acceleration.

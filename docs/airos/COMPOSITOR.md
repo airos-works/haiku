@@ -462,8 +462,9 @@ on demand. The display continues scanning the same surface throughout
 the copy. Atomic page flips and tear-free presentation would require
 additional driver support.
 
-Outside workspace slides, GLES accepts 16,384 to 2,073,600 damaged
-pixels per frame.
+For ordinary repaints GLES accepts 16,384 to 2,073,600 damaged pixels
+per frame. Effects can draw smaller regions. Workspace slides have a
+separate budget.
 The bounding box sampled from each window must also fit within 2,073,600
 pixels. For a larger backing store, upload only this box using the
 original row pitch. Cache its bounds in buffer coordinates. A move
@@ -471,10 +472,22 @@ can reuse the resident pixels if they contain the new box and the
 revision matches. When the change history is continuous, patch the
 intersection of the changes with the entire resident box. Refresh the
 box when its origin changes beyond the cached bounds or history is lost.
-Updates outside these limits, direct client surfaces, blur, scaled transitions, unsupported
-layouts and synchronous work on another thread use CPU composition.
-Failed imports back off for one second or until a new display generation. A render or presentation timeout
-disables GLES for the session. A late copy triggers another CPU repaint.
+GLES scales clipped window pieces for minimize, restore, Show All and
+Overview. It uses the CPU renderer's pixel centers and integer opacity
+rounding. The glass filter reduces the backdrop into 8×8 cells, filters
+along each axis and expands it back into the original image. Two small
+textures are shared between filters and released at idle. Scaling and
+glass shaders compile on first use. Ordinary direct-client updates,
+unsupported layouts and synchronous captures still use CPU composition.
+
+Failed imports back off for one second or until a new display generation.
+After a render timeout, CPU composition continues while the worker polls
+the outstanding fence. The old frame can never present. A late display
+copy can overwrite the replacement frame, so the worker queues the same
+damage again when that copy completes. A failed context is destroyed on
+its owning thread. After an EGL startup failure, a software renderer or a
+lost context, GLES can retry after one, five and thirty seconds. A working
+Vulkan fallback takes precedence over those retries.
 
 Run `pi_compositor_test` on the board. It presents to a private buffer,
 checks the pixels and row padding at two pitches, moves an equal-sized
@@ -1775,7 +1788,8 @@ Run [compositor-regression.sh](../../tools/airos/compositor-regression.sh)
 from the directory of test executables on an unobscured desktop. The
 tests open windows and switch workspaces. For example, on a Pi 4 use
 `sh compositor-regression.sh pi all 33`. Choose `vulkan` on Intel, AMD or
-NVIDIA, `gles` for a buffered GLES desktop, or `capture` in QEMU
+NVIDIA, `rock` for the RK3588 display, `gles` for a capture-only GLES
+desktop, or `capture` in QEMU
 without a supported display mapping. The optional groups are `gpu`,
 `desktop`, `motion` and `idle`. The optional p95 limit in milliseconds
 applies to every timed workload. The `gles` and `capture` modes use
@@ -1784,9 +1798,24 @@ arguments and 77 unavailable coverage. Hardware runs check the active
 backend before and after testing. An individual frame may still use
 buffered presentation or CPU drawing.
 
+Use the separate `effects` group to open a translucent window over a
+two-color pattern and check team Overview. It sends Ctrl+Shift+F9 and
+Escape to the input server and temporarily enables transparent blur.
+Keep the test desktop otherwise idle. On GPU backends it requires a GPU
+frame for both blur and Overview. Use `capture effects` to verify just the
+pixels, including on older servers that lack the effect counters.
+
+Run `compositor_latency_test --stream` with and without
+`--small-peer 370` on a 60 Hz output. The test posts 120 updates per
+workload at 60 Hz and samples the published buffer independently. A
+colored ruler follows the trailing window edge during moves and resizes.
+Check the visible count, the gaps between changes and the latency of
+those changes. Long delays in posting events can also affect the counts.
+These measurements stop at the framebuffer and exclude panel scanout.
+
 For NVIDIA RM, set `BUILD_COMPOSITOR_TESTS=1` when running the
 [accelerant build](../../src/add-ons/accelerants/nvidia_rm/build-cross.sh).
-Use its four display clients with the other Jam-built tests. They sample
+Use its five display clients with the other Jam-built tests. They sample
 a duplicate of the published scanout object and check its identity after
 measurement. The GTX 1070 workstation had no attached monitor. Its
 buffered 1920×1080 results measure framebuffer publication only. The
@@ -1890,6 +1919,9 @@ history and eviction require revalidation. Direct clients continue to use
 the original packed comparison layout.
 
 Run `compositor_backend_test --stats` before and after a workload. The
+counters for slide, scale, Overview and blur record CPU and GPU frames
+separately. One frame can include several effects. GLES late completions
+and successful context replacements have separate counters. These
 counters accumulate for the life of the compositor. The original backend
 flags still precede the optional statistics in the server reply. Older
 servers without the statistics return test status 77.
@@ -2001,7 +2033,8 @@ Terminal vulkan_compositor_test vulkan_scanout_test pi_compositor_test gles_buff
 compositor_palette_test compositor_bitmap_copy_test
 delayed_message_test device_copy_retry_test compositor_direct_clip_test
 compositor_display_change_test compositor_backend_test compositor_tab_shadow_test
-compositor_transition_test compositor_resize_test compositor_latency_test`.
+compositor_transition_test compositor_resize_test compositor_latency_test
+compositor_effects_test`.
 On x86_64 with Mesa also build `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.
 Use `--software` to permit a software ICD for correctness testing. Both shaders
