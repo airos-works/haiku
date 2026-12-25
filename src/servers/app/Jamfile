@@ -54,6 +54,8 @@ if [ FIsBuildFeatureEnabled fontconfig ] {
 	DrawState.cpp DrawingEngine.cpp Layer.cpp PictureBoundingBoxPlayer.cpp
 	ServerApp.cpp ServerBitmap.cpp ServerCursor.cpp ServerFont.cpp
 	ServerPicture.cpp ServerWindow.cpp View.cpp Window.cpp WindowShape.cpp WorkspacesView.cpp
+	DesktopListener.cpp EventDispatcher.cpp OffscreenServerWindow.cpp
+	OffscreenWindow.cpp VirtualScreen.cpp WindowBuffer.cpp WindowList.cpp Workspace.cpp
 	$(decorator_src) $(font_src) ]
 	: [ BuildFeatureAttribute freetype : headers ]
 	  [ BuildFeatureAttribute fontconfig : headers ] ;
@@ -64,6 +66,8 @@ if [ FIsBuildFeatureEnabled fontconfig ] {
 	DrawState.cpp DrawingEngine.cpp Layer.cpp PictureBoundingBoxPlayer.cpp
 	ServerApp.cpp ServerBitmap.cpp ServerCursor.cpp ServerFont.cpp
 	ServerPicture.cpp ServerWindow.cpp View.cpp Window.cpp WindowShape.cpp WorkspacesView.cpp
+	DesktopListener.cpp EventDispatcher.cpp OffscreenServerWindow.cpp
+	OffscreenWindow.cpp VirtualScreen.cpp WindowBuffer.cpp WindowList.cpp Workspace.cpp
 	$(decorator_src) $(font_src) ]
 	: [ BuildFeatureAttribute freetype : headers ] ;
 }
