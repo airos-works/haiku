@@ -66,6 +66,34 @@ static status_t allocate_data(struct buf* buf, int size);
 static status_t put_buf(struct buf* buf);
 
 
+/*! Added for the Haiku port. Copies what was changed in b_data back to one of the block cache
+	blocks it was assembled from.
+	In FreeBSD, a buf is locked until it is released. Here, two threads can have their own copy of
+	the same directory cluster at the same time: one that writes the entry of an open file back
+	(fsync() does, with no lock but that of the file), and one that adds or removes another file.
+	Each entry is protected by the lock of its file or of the directory, but not its neighbors: if
+	all of the copy was written back, those would become what they were when it was made. A file
+	could vanish that way, or a removed one return, whose clusters belong to somebody else by now.
+	@pre bo_lock is write locked.
+*/
+static void
+merge_block(const struct buf* buf, uint32 index, size_t blockSize)
+{
+	caddr_t block = (caddr_t)buf->b_bcpointers[index];
+	const char* data = buf->b_data + index * blockSize;
+	const char* original = buf->b_original + index * blockSize;
+	size_t i;
+
+	if (memcmp(data, original, blockSize) == 0)
+		return;
+
+	for (i = 0; i < blockSize; i++) {
+		if (data[i] != original[i])
+			block[i] = data[i];
+	}
+}
+
+
 /*! The FAT driver uses this in combination with vm_page_count_severe to detect low system
 	resources. However, there is no analagous Haiku function to map this to.
 */
@@ -145,8 +173,11 @@ _bwrite(struct buf* buf)
 		// copy b_data into mutiple block cache blocks and put them
 		uint32 cBlockCount = buf->b_bufsize / cBlockSize;
 		uint32 i;
+		rw_lock_write_lock(&deviceNode->v_bufobj.bo_lock.haikuRW);
+		for (i = 0; i < cBlockCount && buf->b_bcpointers[i] != NULL; ++i)
+			merge_block(buf, i, cBlockSize);
+		rw_lock_write_unlock(&deviceNode->v_bufobj.bo_lock.haikuRW);
 		for (i = 0; i < cBlockCount && buf->b_bcpointers[i] != NULL; ++i) {
-			memcpy((caddr_t)buf->b_bcpointers[i], buf->b_data + (i * cBlockSize), cBlockSize);
 			block_cache_put(blockCache, cachedBlock + i);
 			buf->b_bcpointers[i] = NULL;
 		}
@@ -343,6 +374,7 @@ getblkx(struct vnode* vp, daddr_t blkno, daddr_t dblkno, int size, int slpflag, 
 	if (foundExisting == false) {
 		newBuf = malloc(sizeof(struct buf), 0, 0);
 		newBuf->b_data = NULL;
+		newBuf->b_original = NULL;
 		newBuf->b_bufsize = 0;
 		for (i = 0; i < 128; ++i)
 			newBuf->b_bcpointers[i] = NULL;
@@ -419,6 +451,11 @@ getblkx(struct vnode* vp, daddr_t blkno, daddr_t dblkno, int size, int slpflag, 
 		// need to get more than one cached block and copy them to make a continuous buffer
 		off_t cachedBlock = BLOCK_TO_SECTOR(fatVolume, dblkno);
 		status = allocate_data(newBuf, size);
+		if (status == B_OK && newBuf->b_original == NULL) {
+			newBuf->b_original = (caddr_t)malloc(size, 0, 0);
+			if (newBuf->b_original == NULL)
+				status = B_NO_MEMORY;
+		}
 		if (status != 0) {
 			put_buf(newBuf);
 			return B_TO_POSIX_ERROR(status);
@@ -445,10 +482,13 @@ getblkx(struct vnode* vp, daddr_t blkno, daddr_t dblkno, int size, int slpflag, 
 		}
 
 		ASSERT(cBlockCount * cBlockSize == (u_long)newBuf->b_bufsize);
+		rw_lock_read_lock(&deviceNode->v_bufobj.bo_lock.haikuRW);
 		for (i = 0; i < cBlockCount; i++) {
 			memcpy(newBuf->b_data + (i * cBlockSize), (caddr_t)newBuf->b_bcpointers[i],
 				cBlockSize);
 		}
+		rw_lock_read_unlock(&deviceNode->v_bufobj.bo_lock.haikuRW);
+		memcpy(newBuf->b_original, newBuf->b_data, size);
 	}
 
 	newBuf->b_resid -= size;
@@ -544,6 +584,9 @@ allocate_data(struct buf* buf, int size)
 			bzero(buf->b_data, buf->b_bufsize);
 		} else {
 			free(buf->b_data, 0);
+			free(buf->b_original, 0);
+			buf->b_original = NULL;
+				// (has the size of b_data)
 			buf->b_data = (caddr_t)calloc(size, sizeof(char));
 			if (buf->b_data == NULL)
 				return B_NO_MEMORY;
@@ -578,6 +621,7 @@ put_buf(struct buf* buf)
 			++deviceNode->v_bufobj.bo_fatblocks;
 		} else {
 			free(buf->b_data, 0);
+			free(buf->b_original, 0);
 			free(buf, 0);
 		}
 	} else if (deviceNode->v_bufobj.bo_empties < BUF_CACHE_SIZE) {

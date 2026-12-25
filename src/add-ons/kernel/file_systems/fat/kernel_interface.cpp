@@ -131,7 +131,7 @@ static status_t iterative_io_get_vecs_hook(void* cookie, io_request* request, of
 static status_t iterative_io_finished_hook(void* cookie, io_request* request, status_t status,
 	bool partialTransfer, size_t bytesTransferred);
 
-static status_t _dosfs_sync(mount* volume, bool data = true);
+static status_t _dosfs_sync(mount* volume);
 static status_t _dosfs_fsync(vnode* bsdNode);
 static status_t _dosfs_read_vnode(mount* bsdVolume, const ino_t id, vnode** newNode, bool createFileCache = true);
 
@@ -618,7 +618,7 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 	}
 
 	if ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0)
-		_dosfs_sync(bsdVolume, false);
+		_dosfs_sync(bsdVolume);
 
 	RETURN_ERROR(status);
 }
@@ -639,11 +639,13 @@ dosfs_sync(fs_volume* volume)
 }
 
 
-/*! If data is true, include regular file data in the sync. Otherwise, only sync directories,
-	the FAT, and, if applicable, the fsinfo sector.
+/*! Sync directories, the FAT, and, if applicable, the fsinfo sector. The contents of regular files
+	are up to the VFS, which writes them before it calls the sync hook. We must not: it would need
+	references to the nodes, and with the locks held that are needed to remove one, it would wait
+	forever for a file that is being removed, or remove it itself.
 */
 status_t
-_dosfs_sync(struct mount* bsdVolume, bool data)
+_dosfs_sync(struct mount* bsdVolume)
 {
 	status_t status = B_OK;
 	status_t returnStatus = B_OK;
@@ -658,14 +660,6 @@ _dosfs_sync(struct mount* bsdVolume, bool data)
 	if (status != B_OK) {
 		REPORT_ERROR(status);
 		returnStatus = status;
-	}
-
-	if (data == true) {
-		status = sync_all_files(bsdVolume);
-		if (status != B_OK) {
-			REPORT_ERROR(status);
-			returnStatus = status;
-		}
 	}
 
 	return returnStatus;
@@ -913,7 +907,7 @@ dosfs_remove_vnode(fs_volume* volume, fs_vnode* vnode, bool reenter)
 			remove_from_vcache(bsdVolume, fatNode->de_inode);
 
 		if ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0)
-			_dosfs_sync(bsdVolume, false);
+			_dosfs_sync(bsdVolume);
 	}
 
 	free(fatNode);
@@ -1325,7 +1319,7 @@ dosfs_unlink(fs_volume* volume, fs_vnode* dir, const char* name)
 
 	if (status == B_OK && (bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0) {
 		// sync the parent directory changes
-		_dosfs_sync(bsdVolume, false);
+		_dosfs_sync(bsdVolume);
 	}
 
 	RETURN_ERROR(status);
@@ -2688,7 +2682,7 @@ dosfs_rmdir(fs_volume* volume, fs_vnode* parent, const char* name)
 	targetLocker.Unlock();
 
 	if ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0)
-		_dosfs_sync(bsdVolume, false);
+		_dosfs_sync(bsdVolume);
 
 	entry_cache_remove(volume->id, fatTarget->de_inode, "..");
 	entry_cache_remove(volume->id, fatParent->de_inode, name);
@@ -3191,6 +3185,7 @@ dev_bsd_node_uninit(vnode* devNode)
 	SLIST_FOREACH(listEntry, &devNode->v_bufobj.bo_clusterbufs, link)
 	{
 		free(listEntry->b_data);
+		free(listEntry->b_original);
 	}
 	while (!SLIST_EMPTY(&devNode->v_bufobj.bo_clusterbufs)) {
 		listEntry = SLIST_FIRST(&devNode->v_bufobj.bo_clusterbufs);
@@ -3203,6 +3198,7 @@ dev_bsd_node_uninit(vnode* devNode)
 	SLIST_FOREACH(listEntry, &devNode->v_bufobj.bo_fatbufs, link)
 	{
 		free(listEntry->b_data);
+		free(listEntry->b_original);
 	}
 	while (!SLIST_EMPTY(&devNode->v_bufobj.bo_fatbufs)) {
 		listEntry = SLIST_FIRST(&devNode->v_bufobj.bo_fatbufs);
