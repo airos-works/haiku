@@ -23,15 +23,21 @@
 #include <fs_interface.h>
 #include <io_requests.h>
 
+#include <AutoDeleter.h>
 #include <debug.h>
 #include <KernelExport.h>
 #include <NodeMonitor.h>
+#include <slab/Slab.h>
+#include <thread.h>
 #include <vfs.h>
 #include <vm/vm.h>
 #include <vm/vm_page.h>
+#include <vm/vm_priv.h>
 #include <vm/VMCache.h>
 
 #include "IORequest.h"
+#include "VMAnonymousNoSwapCache.h"
+#include "vnode_store.h"
 
 
 //#define TRACE_OVERLAY
@@ -52,6 +58,64 @@ status_t publish_overlay_vnode(fs_volume *volume, ino_t inodeNumber,
 	void *privateNode, int type);
 
 class OverlayInode;
+
+
+// Attributes and symbolic links up to this size are kept in one piece of the
+// heap: a page each would be many times the size of most of them.
+static const size_t kMaxSmallDataSize = 2048;
+static const size_t kMinSmallDataSize = 32;
+
+// the pages a read() or write() works on at a time
+static const uint32 kMaxTransferPages = 32;
+
+
+/*!	The memory of a file: it has the pages that were changed, and is the only
+	place they are in. read(), write() and mappings all use them. They count
+	as memory in use like those of ramfs, as there is nowhere to write them.
+
+	For a file of the volume below, the cache that one reads it into is the
+	source, as for a private mapping: pages that are not here come from there.
+	But no page is in both. One that is written to moves up here instead of
+	being copied (VMCache::takes_source_pages), and stays mapped where it is.
+	When a file gets shorter, the VM remembers how much of the source is still
+	to be seen (VMCache::source_end).
+
+	Large attributes use one as well; that has no vnode.
+*/
+class OverlayCache final : public VMAnonymousNoSwapCache {
+public:
+			status_t			Init(OverlayInode* node, struct vnode* vnode,
+									off_t size);
+			void				SetSource(VMCache* source);
+			void				Unset();
+
+	virtual	void				Delete();
+
+	virtual	status_t			Resize(off_t newSize, int priority);
+	virtual	ssize_t				Discard(off_t offset, off_t size);
+	virtual	status_t			Commit(off_t size, int priority);
+	virtual	status_t			Fault(struct VMAddressSpace* aspace,
+									off_t offset);
+
+	virtual	status_t			AcquireUnreferencedStoreRef();
+	virtual	void				AcquireStoreRef();
+	virtual	void				ReleaseStoreRef();
+
+			off_t				SourceSize() const;
+			status_t			SetSize(off_t newSize);
+
+protected:
+	virtual	void				DeleteObject();
+
+private:
+	static	vm_page*			_FindBusyPage(VMCache* cache,
+									page_num_t firstPage);
+			void				_TrimCommitment();
+
+			struct vnode*		fVnode;
+			OverlayInode*		fNode;
+};
+
 
 // what RemoveEntry() may remove: unlink() and rmdir() each want their own
 // kind, and an entry that is replaced has to be of the kind replacing it
@@ -97,22 +161,7 @@ struct overlay_dirent {
 						free(this);
 					}
 
-	void			dispose_attribute(fs_volume *volume, ino_t fileInode)
-					{
-						notify_attribute_changed(volume->id, -1, fileInode,
-							name, B_ATTR_REMOVED);
-						free(name);
-						free(this);
-					}
-};
-
-
-struct write_buffer {
-	write_buffer *	next;
-	off_t			position;
-	size_t			length;
-	size_t			capacity;
-	uint8			buffer[1];
+	void			dispose_attribute(fs_volume *volume, ino_t fileInode);
 };
 
 
@@ -151,7 +200,7 @@ public:
 
 		bool				IsVirtual() { return fIsVirtual; }
 		bool				IsModified() { return fIsModified; }
-		bool				IsDataModified() { return fIsDataModified; }
+		bool				HasChangedPages() const;
 		bool				IsAttribute() { return fIsAttribute; }
 
 		fs_volume *			Volume() { return fVolume->Volume(); }
@@ -164,9 +213,13 @@ public:
 		ino_t				InodeNumber() { return fInodeNumber; }
 
 		void				SetModified();
+		void				Pin();
 		status_t			Unlink();
-		void				SetDataModified();
-		void				CreateCache();
+		status_t			CreateCache();
+
+		void				AcquireAttributeRef();
+		void				ReleaseAttributeRef();
+		void				AttributeRemoved();
 
 		void				SetParentDir(OverlayInode *parentDir);
 		status_t			CheckMoveTo(OverlayInode *directory);
@@ -194,13 +247,9 @@ public:
 		status_t			Close(void *cookie);
 		status_t			FreeCookie(void *cookie);
 		status_t			Read(void *cookie, off_t position, void *buffer,
-								size_t *length, bool readPages,
-								IORequest *ioRequest);
+								size_t *length);
 		status_t			Write(void *cookie, off_t position,
-								const void *buffer, size_t length,
-								IORequest *request);
-		status_t			WriteData(void *cookie, off_t position,
-								const void *buffer, size_t length);
+								const void *buffer, size_t *length);
 
 		status_t			SynchronousIO(void *cookie, IORequest *request);
 
@@ -232,18 +281,30 @@ public:
 								OverlayInode **node, ino_t *nodeID);
 
 private:
-		status_t			_Open(int openMode, void **cookie);
-		off_t				_Size();
-		void				_TrimBuffers();
-		void				_SyncCache(off_t offset, off_t length,
-								bool writeBack);
+		bool				_ReadsOriginal() const;
+		status_t			_ReadOriginal(void *cookie, off_t position,
+								void *buffer, size_t *length);
+		status_t			_LoadOriginal(void *cookie);
+
+		status_t			_SetDataSize(off_t newSize);
+		status_t			_ResizeSmallData(size_t newSize);
+		status_t			_SwitchToCache();
+		void				_ClearLastPage();
+
+		status_t			_ReadData(void *cookie, off_t position,
+								uint8 *buffer, size_t *length);
+		status_t			_WriteData(off_t position, const uint8 *buffer,
+								size_t *length);
+		status_t			_ReadPages(void *cookie, off_t position,
+								uint8 *buffer, size_t *length);
+		status_t			_WritePages(off_t position, const uint8 *buffer,
+								size_t length);
+		uint32				_LockPages(off_t position, uint32 count);
+		status_t			_FillPage(vm_page *page, off_t offset);
 
 		status_t			_PopulateStat();
 		status_t			_PopulateDirents();
 		status_t			_PopulateAttributeDirents();
-		status_t			_ReadIntoRequest(void *superCookie, off_t position,
-								size_t &length, IORequest *ioRequest,
-								off_t requestOffset);
 		status_t			_CreateCommon(const char *name, int type, int perms,
 								ino_t *newInodeNumber, OverlayInode **node,
 								bool attribute, type_code attributeType, bool exclusive = false);
@@ -254,8 +315,9 @@ private:
 		const char *		fName;
 		fs_vnode			fSuperVnode;
 		ino_t				fInodeNumber;
-		write_buffer *		fWriteBuffers;
-		off_t				fOriginalNodeLength;
+		OverlayCache *		fCache;
+		uint8 *				fSmallData;
+		size_t				fSmallDataCapacity;
 		overlay_dirent **	fDirents;
 		uint32				fDirentCount;
 		overlay_dirent **	fAttributeDirents;
@@ -269,8 +331,23 @@ private:
 		bool				fIsAttribute;
 		bool				fIsModified;
 		bool				fIsDataModified;
-		void *				fFileCache;
+		int32				fIsPinned;
+		int32				fIsUnlinked;
+		int32				fAttributeRefs;
 };
+
+
+inline void
+overlay_dirent::dispose_attribute(fs_volume *volume, ino_t fileInode)
+{
+	if (node != NULL) {
+		node->AttributeRemoved();
+		node->ReleaseAttributeRef();
+	}
+	notify_attribute_changed(volume->id, -1, fileInode, name, B_ATTR_REMOVED);
+	free(name);
+	free(this);
+}
 
 
 static timespec
@@ -279,6 +356,17 @@ current_time()
 	bigtime_t now = real_time_clock_usecs();
 	timespec result = { now / 1000000, (long)(now % 1000000) * 1000 };
 	return result;
+}
+
+
+/*!	What a write() must leave for the running programs: they crash without
+	memory, while there is an error for a volume that is full.
+*/
+static uint64
+memory_kept_free()
+{
+	return MIN((uint64)vm_page_num_pages() * B_PAGE_SIZE / 32,
+		(uint64)64 * 1024 * 1024);
 }
 
 
@@ -299,6 +387,236 @@ OverlayVolume::~OverlayVolume()
 }
 
 
+//	#pragma mark OverlayCache
+
+
+status_t
+OverlayCache::Init(OverlayInode* node, struct vnode* vnode, off_t size)
+{
+	fNode = node;
+	fVnode = vnode;
+
+	// Memory is committed page by page: a file can have large holes.
+	status_t status = VMAnonymousNoSwapCache::Init(true, 0, 0, 0);
+	if (status != B_OK)
+		return status;
+
+	temporary = 1;
+	type = CACHE_TYPE_OTHER;
+	takes_source_pages = 1;
+	virtual_end = size;
+	return B_OK;
+}
+
+
+/*!	Both caches must be locked. Unlike AddConsumer(), this does not get a
+	reference to the vnode of the source: it is our own vnode, that would
+	never go away then.
+*/
+void
+OverlayCache::SetSource(VMCache* newSource)
+{
+	source = newSource;
+	source->consumers.Add(this);
+	source->AcquireRefLocked();
+}
+
+
+/*!	The node goes away. */
+void
+OverlayCache::Unset()
+{
+	Lock();
+	fNode = NULL;
+	ReleaseRefAndUnlock();
+}
+
+
+void
+OverlayCache::Delete()
+{
+	if (source != NULL) {
+		VMCache* oldSource = source;
+		oldSource->Lock();
+		oldSource->consumers.Remove(this);
+		source = NULL;
+		oldSource->ReleaseRefAndUnlock();
+	}
+
+	VMAnonymousNoSwapCache::Delete();
+}
+
+
+/*!	Gives back what is committed for pages that are gone. */
+void
+OverlayCache::_TrimCommitment()
+{
+	const off_t needed = (off_t)page_count * B_PAGE_SIZE;
+	if (committed_size > needed) {
+		vm_unreserve_memory(committed_size - needed);
+		committed_size = needed;
+	}
+}
+
+
+status_t
+OverlayCache::Resize(off_t newSize, int priority)
+{
+	status_t status = VMCache::Resize(newSize, priority);
+	_TrimCommitment();
+	return status;
+}
+
+
+ssize_t
+OverlayCache::Discard(off_t offset, off_t size)
+{
+	// The pages would come back as those of the original.
+	return 0;
+}
+
+
+status_t
+OverlayCache::Commit(off_t size, int priority)
+{
+	AssertLocked();
+
+	// Whoever adds a page commits the memory for it. The VM asks for all of
+	// it when an area becomes writable.
+	if (size < committed_size)
+		_TrimCommitment();
+	return B_OK;
+}
+
+
+status_t
+OverlayCache::Fault(struct VMAddressSpace* aspace, off_t offset)
+{
+	// behind the end of the file
+	if (offset >= virtual_end)
+		return B_BAD_ADDRESS;
+
+	return VMAnonymousNoSwapCache::Fault(aspace, offset);
+}
+
+
+status_t
+OverlayCache::AcquireUnreferencedStoreRef()
+{
+	return B_NOT_SUPPORTED;
+}
+
+
+void
+OverlayCache::AcquireStoreRef()
+{
+	if (fVnode != NULL)
+		vfs_acquire_vnode(fVnode);
+}
+
+
+void
+OverlayCache::ReleaseStoreRef()
+{
+	if (fVnode == NULL)
+		return;
+
+	// What was written through the mapping that goes away has to stay, also
+	// when nobody uses the file any more. (Nobody can take the node from us:
+	// we still have a reference to the vnode.)
+	if (page_count > 0)
+		fNode->Pin();
+	vfs_put_vnode(fVnode);
+}
+
+
+/*!	How much of the source is to be seen. */
+off_t
+OverlayCache::SourceSize() const
+{
+	return source != NULL ? min_c(source->virtual_end, source_end) : 0;
+}
+
+
+/*!	Changes the size of the file. When it gets shorter, pages of the source
+	that are cut off may be mapped, too. They have to go in the same moment in
+	which source_end hides them: a page fault relies on finding what is mapped
+	in one of the caches it has locked.
+*/
+status_t
+OverlayCache::SetSize(off_t newSize)
+{
+	const off_t firstByte = PAGE_ALIGN(newSize);
+	const page_num_t firstPage = firstByte >> PAGE_SHIFT;
+
+	// Resize() waits for busy pages. That must not happen with both caches
+	// locked: whoever has the page may need the other one.
+	while (true) {
+		Lock();
+		if (newSize >= virtual_end)
+			break;
+
+		vm_page* page = _FindBusyPage(this, firstPage);
+		if (page != NULL) {
+			WaitForPageEvents(page, PAGE_EVENT_NOT_BUSY, false);
+			continue;
+		}
+		if (source == NULL)
+			break;
+
+		source->Lock();
+		page = _FindBusyPage(source, firstPage);
+		if (page == NULL) {
+			// Only the pages go, the source keeps its size: the volume below
+			// still has the whole file. Those who read it, or ahead in it,
+			// without the lock of the node (see OverlayInode::Read()) may be
+			// about to add pages up to its end. They stay hidden.
+			const off_t sourceSize = source->virtual_end;
+			if (firstByte < sourceSize) {
+				source->Resize(firstByte, VM_PRIORITY_USER);
+				source->virtual_end = sourceSize;
+			}
+			break;
+		}
+
+		Unlock();
+		source->WaitForPageEvents(page, PAGE_EVENT_NOT_BUSY, false);
+	}
+
+	const bool sourceLocked = source != NULL && newSize < virtual_end;
+	status_t status = Resize(newSize, VM_PRIORITY_USER);
+	if (sourceLocked)
+		source->Unlock();
+	Unlock();
+	return status;
+}
+
+
+/*!	Returns a page from \a firstPage on that VMCache::Resize() would wait for.
+	The cache must be locked.
+*/
+vm_page*
+OverlayCache::_FindBusyPage(VMCache* cache, page_num_t firstPage)
+{
+	VMCachePagesTree::Iterator it = cache->pages.GetIterator(firstPage, true,
+		true);
+	while (vm_page* page = it.Next()) {
+		if (page->busy && !page->busy_io)
+			return page;
+	}
+	return NULL;
+}
+
+
+void
+OverlayCache::DeleteObject()
+{
+	static_assert(sizeof(OverlayCache) <= sizeof(VMVnodeCache),
+		"cache too large");
+	object_cache_delete(gVnodeCacheObjectCache, this);
+}
+
+
 //	#pragma mark OverlayInode
 
 
@@ -309,8 +627,9 @@ OverlayInode::OverlayInode(OverlayVolume *volume, fs_vnode *superVnode,
 		fParentID(parentDir != NULL ? parentDir->InodeNumber() : -1),
 		fName(name),
 		fInodeNumber(inodeNumber),
-		fWriteBuffers(NULL),
-		fOriginalNodeLength(-1),
+		fCache(NULL),
+		fSmallData(NULL),
+		fSmallDataCapacity(0),
 		fDirents(NULL),
 		fDirentCount(0),
 		fAttributeDirents(NULL),
@@ -323,7 +642,9 @@ OverlayInode::OverlayInode(OverlayVolume *volume, fs_vnode *superVnode,
 		fIsAttribute(attribute),
 		fIsModified(false),
 		fIsDataModified(false),
-		fFileCache(NULL)
+		fIsPinned(0),
+		fIsUnlinked(0),
+		fAttributeRefs(1)
 {
 	TRACE("inode created %" B_PRIdINO "\n", fInodeNumber);
 
@@ -351,15 +672,9 @@ OverlayInode::OverlayInode(OverlayVolume *volume, fs_vnode *superVnode,
 OverlayInode::~OverlayInode()
 {
 	TRACE("inode destroyed %" B_PRIdINO "\n", fInodeNumber);
-	if (fFileCache != NULL)
-		file_cache_delete(fFileCache);
-
-	write_buffer *element = fWriteBuffers;
-	while (element) {
-		write_buffer *next = element->next;
-		free(element);
-		element = next;
-	}
+	if (fCache != NULL)
+		fCache->Unset();
+	free(fSmallData);
 
 	for (uint32 i = 0; i < fDirentCount; i++) {
 		free(fDirents[i]->name);
@@ -368,6 +683,8 @@ OverlayInode::~OverlayInode()
 	free(fDirents);
 
 	for (uint32 i = 0; i < fAttributeDirentCount; i++) {
+		if (fAttributeDirents[i]->node != NULL)
+			fAttributeDirents[i]->node->ReleaseAttributeRef();
 		free(fAttributeDirents[i]->name);
 		free(fAttributeDirents[i]);
 	}
@@ -403,15 +720,46 @@ OverlayInode::SetInodeNumber(ino_t inodeNumber)
 void
 OverlayInode::SetModified()
 {
-	if (fIsAttribute || (fHasStat && fStat.st_nlink == 0)) {
-		fIsModified = true;
+	fIsModified = true;
+	if (!fIsAttribute)
+		Pin();
+}
+
+
+/*!	Keeps a changed node resident while it has a directory entry: it cannot
+	be had from the volume below. Also called when a mapping goes away, with
+	the address space locked, so this must not lock the node. Someone who has
+	that locked may be waiting for a page of that address space.
+*/
+void
+OverlayInode::Pin()
+{
+	if (atomic_get(&fIsUnlinked) != 0 || atomic_get(&fIsPinned) != 0)
+		return;
+
+	// The reference comes first: Unlink() puts it as soon as the node is
+	// marked. (The caller has one, so putting ours never is the last.)
+	acquire_vnode(Volume(), fInodeNumber);
+	if (atomic_get_and_set(&fIsPinned, 1) != 0) {
+		put_vnode(Volume(), fInodeNumber);
 		return;
 	}
 
-	// Keep modified data resident while the node has a directory entry.
-	void *unused = NULL;
-	get_vnode(Volume(), fInodeNumber, &unused);
-	fIsModified = true;
+	// unlinked meanwhile, maybe before it saw that the node is pinned
+	if (atomic_get(&fIsUnlinked) != 0
+		&& atomic_get_and_set(&fIsPinned, 0) != 0) {
+		put_vnode(Volume(), fInodeNumber);
+	}
+}
+
+
+/*!	Whether the file has pages the volume below doesn't, for example because
+	it is mapped and written to.
+*/
+bool
+OverlayInode::HasChangedPages() const
+{
+	return fCache != NULL && fCache->page_count > 0;
 }
 
 
@@ -431,30 +779,95 @@ OverlayInode::Unlink()
 	if (status == B_OK) {
 		fStat.st_nlink = 0;
 		fName = NULL;
-		if (fIsModified)
+		atomic_set(&fIsUnlinked, 1);
+		if (atomic_get_and_set(&fIsPinned, 0) != 0)
 			put_vnode(Volume(), fInodeNumber);
 	}
 	return status;
 }
 
 
-void
-OverlayInode::SetDataModified()
+/*!	Gives the vnode of a file the cache that keeps the changes. Must be called
+	before anyone else can use the vnode: from then on all mappings use that
+	cache.
+*/
+status_t
+OverlayInode::CreateCache()
 {
-	fIsDataModified = true;
-	if (!fIsModified)
-		SetModified();
+	RecursiveLocker locker(fLock);
+	status_t status = _PopulateStat();
+	if (status != B_OK || !S_ISREG(fStat.st_mode))
+		return status;
+
+	struct vnode *vnode;
+	status = vfs_lookup_vnode(Volume()->id, fInodeNumber, &vnode);
+	if (status != B_OK)
+		return status;
+
+	// the cache of the file system below
+	VMCache *source = NULL;
+	if (!fIsVirtual) {
+		status = vfs_get_locked_vnode_cache(vnode, &source, true);
+		if (status != B_OK)
+			return status;
+		if (source->virtual_end < fStat.st_size) {
+			// it has not used a cache
+			source->Resize(fStat.st_size, VM_PRIORITY_USER);
+		}
+		source->Unlock();
+	}
+
+	OverlayCache *cache = new(gVnodeCacheObjectCache, 0) OverlayCache;
+	if (cache == NULL)
+		status = B_NO_MEMORY;
+	else {
+		status = cache->Init(this, vnode, fStat.st_size);
+		if (status != B_OK)
+			cache->Delete();
+	}
+	if (status == B_OK && source != NULL) {
+		cache->Lock();
+		source->Lock();
+		cache->SetSource(source);
+		source->Unlock();
+		cache->Unlock();
+	}
+
+	if (source != NULL)
+		source->ReleaseRef();
+	if (status != B_OK)
+		return status;
+
+	vfs_replace_vnode_cache(vnode, cache);
+	fCache = cache;
+	return B_OK;
+}
+
+
+/*!	An attribute is used by its directory entry, and by those who have it
+	open, also after it has been removed.
+*/
+void
+OverlayInode::AcquireAttributeRef()
+{
+	atomic_add(&fAttributeRefs, 1);
 }
 
 
 void
-OverlayInode::CreateCache()
+OverlayInode::ReleaseAttributeRef()
 {
-	if (S_ISREG(fStat.st_mode)) {
-		fFileCache = file_cache_create(fStat.st_dev, fStat.st_ino, 0);
-		if (fFileCache != NULL)
-			file_cache_disable(fFileCache);
-	}
+	if (atomic_add(&fAttributeRefs, -1) == 1)
+		delete this;
+}
+
+
+void
+OverlayInode::AttributeRemoved()
+{
+	RecursiveLocker locker(fLock);
+	fName = NULL;
+		// belongs to the entry
 }
 
 
@@ -543,6 +956,7 @@ OverlayInode::Lookup(const char *name, ino_t *inodeNumber, OverlayInode **_node)
 }
 
 
+/*!	The caller has to release the reference to the attribute it gets. */
 status_t
 OverlayInode::LookupAttribute(const char *name, OverlayInode **node)
 {
@@ -568,6 +982,7 @@ OverlayInode::LookupAttribute(const char *name, OverlayInode **node)
 				dirent->node = newNode;
 			}
 
+			dirent->node->AcquireAttributeRef();
 			*node = dirent->node;
 			return B_OK;
 		}
@@ -652,14 +1067,11 @@ OverlayInode::WriteStat(const struct stat *stat, uint32 statMask)
 	bool sizeChanged = false;
 	if (statMask & B_STAT_SIZE) {
 		if (fStat.st_size != stat->st_size) {
-			fStat.st_size = stat->st_size;
-			if (!fIsDataModified)
-				SetDataModified();
-			_TrimBuffers();
-			// what was cut off the original is gone, also once the file
-			// grows again: that part reads as zeros now
-			if (fOriginalNodeLength > fStat.st_size)
-				fOriginalNodeLength = fStat.st_size;
+			if (stat->st_size < 0 || !S_ISREG(fStat.st_mode))
+				return B_BAD_VALUE;
+			status = _SetDataSize(stat->st_size);
+			if (status != B_OK)
+				return status;
 			sizeChanged = true;
 		}
 	}
@@ -686,9 +1098,6 @@ OverlayInode::WriteStat(const struct stat *stat, uint32 statMask)
 		SetModified();
 
 	locker.Unlock();
-	if (sizeChanged)
-		_SyncCache(0, 0, false);
-
 	notify_stat_changed(SuperVolume()->id, -1, fInodeNumber, statMask);
 	return B_OK;
 }
@@ -704,23 +1113,15 @@ OverlayInode::Create(const char *name, int openMode, int perms, void **cookie,
 	if (result != B_OK)
 		return result;
 
-	return newNode->Open(openMode, cookie);
-}
-
-
-status_t
-OverlayInode::Open(int openMode, void **_cookie)
-{
-	status_t result = _Open(openMode, _cookie);
-	if ((openMode & O_TRUNC) != 0)
-		_SyncCache(0, 0, false);
-
+	result = newNode->Open(openMode, cookie);
+	if (attribute)
+		newNode->ReleaseAttributeRef();
 	return result;
 }
 
 
 status_t
-OverlayInode::_Open(int openMode, void **_cookie)
+OverlayInode::Open(int openMode, void **_cookie)
 {
 	RecursiveLocker locker(fLock);
 	if (!fHasStat)
@@ -736,36 +1137,35 @@ OverlayInode::_Open(int openMode, void **_cookie)
 	cookie->super_cookie = NULL;
 	*_cookie = cookie;
 
-	if (fIsVirtual) {
-		if ((openMode & O_TRUNC) && fStat.st_size != 0) {
-			fStat.st_size = 0;
-			_TrimBuffers();
-
-			fStat.st_mtim = current_time();
-			notify_stat_changed(SuperVolume()->id, -1, fInodeNumber,
-				B_STAT_SIZE | B_STAT_MODIFICATION_TIME);
-		}
-
-		return B_OK;
-	}
-
-	if ((fIsAttribute && fSuperVnode.ops->open_attr == NULL)
-		|| (!fIsAttribute && fSuperVnode.ops->open == NULL))
+	if (!fIsVirtual
+		&& (fIsAttribute ? fSuperVnode.ops->open_attr == NULL
+			: fSuperVnode.ops->open == NULL)) {
+		free(cookie);
 		return B_UNSUPPORTED;
-
-	if (openMode & O_TRUNC) {
-		if (fStat.st_size != 0) {
-			fStat.st_size = 0;
-			_TrimBuffers();
-			if (!fIsDataModified)
-				SetDataModified();
-
-			fStat.st_mtim = current_time();
-			notify_stat_changed(SuperVolume()->id, -1, fInodeNumber,
-				B_STAT_SIZE | B_STAT_MODIFICATION_TIME);
-		}
-		fOriginalNodeLength = 0;
 	}
+
+	if (fIsAttribute && !fIsVirtual && fName == NULL) {
+		// removed after it was looked up
+		free(cookie);
+		return B_ENTRY_NOT_FOUND;
+	}
+
+	if ((openMode & O_TRUNC) != 0 && fStat.st_size != 0) {
+		status_t status = _SetDataSize(0);
+		if (status != B_OK) {
+			free(cookie);
+			return status;
+		}
+
+		fStat.st_mtim = current_time();
+		notify_stat_changed(SuperVolume()->id, -1, fInodeNumber,
+			B_STAT_SIZE | B_STAT_MODIFICATION_TIME);
+	}
+
+	if (fIsAttribute)
+		AcquireAttributeRef();
+	if (fIsVirtual)
+		return B_OK;
 
 	openMode &= ~(O_RDWR | O_WRONLY | O_TRUNC | O_CREAT);
 	status_t result;
@@ -779,6 +1179,9 @@ OverlayInode::_Open(int openMode, void **_cookie)
 
 	if (result != B_OK) {
 		free(cookie);
+		if (fIsAttribute)
+			ReleaseAttributeRef();
+				// (the caller has one)
 		return result;
 	}
 
@@ -819,312 +1222,766 @@ OverlayInode::FreeCookie(void *_cookie)
 	}
 
 	free(cookie);
+	if (fIsAttribute)
+		ReleaseAttributeRef();
 	return result;
 }
 
 
+/*!	Whether the data still is what the volume below has, and nothing of it is
+	here. (A file always has its cache here, which may be empty.)
+*/
+bool
+OverlayInode::_ReadsOriginal() const
+{
+	return !fIsVirtual && fCache == NULL && !fIsDataModified;
+}
+
+
 status_t
-OverlayInode::Read(void *_cookie, off_t position, void *buffer, size_t *length,
-	bool readPages, IORequest *ioRequest)
+OverlayInode::_ReadOriginal(void *_cookie, off_t position, void *buffer,
+	size_t *length)
+{
+	open_cookie *cookie = (open_cookie *)_cookie;
+	if (cookie == NULL)
+		return B_BAD_VALUE;
+
+	if (fIsAttribute) {
+		return fSuperVnode.ops->read_attr(SuperVolume(), &fSuperVnode,
+			cookie->super_cookie, position, buffer, length);
+	}
+	return fSuperVnode.ops->read(SuperVolume(), &fSuperVnode,
+		cookie->super_cookie, position, buffer, length);
+}
+
+
+status_t
+OverlayInode::Read(void *_cookie, off_t position, void *buffer, size_t *length)
 {
 	RecursiveLocker locker(fLock);
-	if (position >= fStat.st_size) {
-		*length = 0;
+	const size_t toRead = *length;
+	*length = 0;
+
+	status_t status = _PopulateStat();
+	if (status != B_OK)
+		return status;
+	if (position < 0)
+		return B_BAD_VALUE;
+	if (position >= fStat.st_size)
 		return B_OK;
+
+	size_t bytes = (size_t)MIN(fStat.st_size - position, (off_t)toRead);
+
+	if (_ReadsOriginal()
+		|| (fCache != NULL && fCache->page_count == 0
+			&& position + (off_t)bytes <= fCache->SourceSize())) {
+		// Nothing has been changed, as with most files. Those who read it
+		// need not wait for each other.
+		locker.Unlock();
+		*length = bytes;
+		return _ReadOriginal(_cookie, position, buffer, length);
 	}
 
-	uint8 *pointer = (uint8 *)buffer;
-	write_buffer *element = fWriteBuffers;
-	size_t bytesLeft = (size_t)MIN(fStat.st_size - position, (off_t)*length);
-	*length = bytesLeft;
-
-	void *superCookie = _cookie;
-	if (!fIsVirtual && !readPages && _cookie != NULL)
-		superCookie = ((open_cookie *)_cookie)->super_cookie;
-
-	while (bytesLeft > 0) {
-		size_t gapSize = bytesLeft;
-		if (element != NULL) {
-			gapSize = (size_t)MIN((off_t)bytesLeft, element->position > position ?
-				element->position - position : 0);
-		}
-
-		if (gapSize > 0 && !fIsVirtual && position < fOriginalNodeLength) {
-			// there's a part missing between the read position and our
-			// next position, fill the gap with original file content
-			size_t readLength = (size_t)MIN(fOriginalNodeLength - position,
-				(off_t)gapSize);
-			status_t result = B_ERROR;
-			if (readPages) {
-				iovec vector;
-				vector.iov_base = pointer;
-				vector.iov_len = readLength;
-
-				result = fSuperVnode.ops->read_pages(SuperVolume(),
-					&fSuperVnode, superCookie, position, &vector, 1,
-					&readLength);
-			} else if (ioRequest != NULL) {
-				// Not with a sub-request: one wakes its waiters before it
-				// tells its parent that it is done, so the request could be
-				// finished with a child still pending (the "fPendingChildren
-				// == 0" assertion), and then be notified again by that child.
-				result = _ReadIntoRequest(superCookie, position, readLength,
-					ioRequest, ioRequest->Offset()
-						+ ((addr_t)pointer - (addr_t)buffer));
-			} else if (fIsAttribute) {
-				result = fSuperVnode.ops->read_attr(SuperVolume(), &fSuperVnode,
-					superCookie, position, pointer, &readLength);
-			} else {
-				result = fSuperVnode.ops->read(SuperVolume(), &fSuperVnode,
-					superCookie, position, pointer, &readLength);
-			}
-
-			if (result != B_OK)
-				return result;
-
-			pointer += readLength;
-			position += readLength;
-			bytesLeft -= readLength;
-			gapSize -= readLength;
-		}
-
-		if (gapSize > 0) {
-			// there's a gap before our next position which we cannot
-			// fill with original file content, zero it out
-			if (ioRequest != NULL) {
-				status_t result = ioRequest->ClearData(ioRequest->Offset()
-					+ ((addr_t)pointer - (addr_t)buffer), gapSize);
-				if (result != B_OK)
-					return result;
-			} else
-				user_memset(pointer, 0, gapSize);
-
-			bytesLeft -= gapSize;
-			position += gapSize;
-			pointer += gapSize;
-		}
-
-		// we've reached the end
-		if (bytesLeft == 0 || element == NULL)
-			break;
-
-		off_t elementEnd = element->position + element->length;
-		if (elementEnd > position) {
-			size_t copyLength = (size_t)MIN(elementEnd - position,
-				(off_t)bytesLeft);
-
-			const void *source = element->buffer + (position
-				- element->position);
-			if (ioRequest != NULL) {
-				ioRequest->CopyData(source, ioRequest->Offset()
-					+ ((addr_t)pointer - (addr_t)buffer), copyLength);
-			} else if (user_memcpy(pointer, source, copyLength) < B_OK)
-				return B_BAD_ADDRESS;
-
-			bytesLeft -= copyLength;
-			position += copyLength;
-			pointer += copyLength;
-		}
-
-		element = element->next;
-	}
-
-	return B_OK;
-}
-
-
-/*!	Reads \a length bytes of the original file at \a position into
-	\a ioRequest at \a requestOffset; \a length returns how many there were.
-	The original file is read with I/O requests of our own (the file cache
-	would lead back here), not with sub-requests of \a ioRequest.
-*/
-status_t
-OverlayInode::_ReadIntoRequest(void *superCookie, off_t position,
-	size_t &length, IORequest *ioRequest, off_t requestOffset)
-{
-	static const size_t kChunkSize = 64 * 1024;
-	size_t bufferSize = MIN(length, kChunkSize);
-	uint8 *chunk = (uint8 *)malloc(bufferSize);
-	if (chunk == NULL)
-		return B_NO_MEMORY;
-
-	status_t result = B_OK;
-	size_t done = 0;
-	while (done < length) {
-		size_t chunkLength = MIN(length - done, bufferSize);
-		generic_io_vec vector;
-		vector.base = (generic_addr_t)chunk;
-		vector.length = chunkLength;
-
-		IORequest request;
-		result = request.Init(position + done, &vector, 1, chunkLength, false,
-			0);
-		if (result != B_OK)
-			break;
-		result = fSuperVnode.ops->io(SuperVolume(), &fSuperVnode, superCookie,
-			&request);
-		if (result == B_OK)
-			result = request.Wait(0, 0);
-		size_t readLength = request.TransferredBytes();
-		if (result != B_OK || readLength == 0)
-			break;
-
-		result = ioRequest->CopyData(chunk, requestOffset + done, readLength);
-		if (result != B_OK)
-			break;
-
-		done += readLength;
-		if (readLength < chunkLength)
-			break;
-	}
-
-	free(chunk);
-	length = done;
-	return result;
+	*length = bytes;
+	return _ReadData(_cookie, position, (uint8 *)buffer, length);
 }
 
 
 status_t
 OverlayInode::Write(void *_cookie, off_t position, const void *buffer,
-	size_t length, IORequest *ioRequest)
+	size_t *length)
 {
 	RecursiveLocker locker(fLock);
-	if (_cookie != NULL) {
-		open_cookie *cookie = (open_cookie *)_cookie;
-		if (cookie->open_mode & O_APPEND)
-			position = fStat.st_size;
-	}
+	const size_t toWrite = *length;
+	*length = 0;
 
-	if (position < 0 || length > (uint64)(INT64_MAX - position))
+	status_t status = _PopulateStat();
+	if (status != B_OK)
+		return status;
+
+	open_cookie *cookie = (open_cookie *)_cookie;
+	if (cookie != NULL && (cookie->open_mode & O_APPEND) != 0)
+		position = fStat.st_size;
+
+	if (position < 0 || toWrite > (uint64)(INT64_MAX - B_PAGE_SIZE - position))
 		return B_BAD_VALUE;
-	if (length == 0)
+	if (toWrite == 0)
 		return B_OK;
 
-	if (!fIsDataModified)
-		SetDataModified();
-
-	off_t end = position + length;
-	write_buffer **link = &fWriteBuffers;
-	while (*link != NULL && (*link)->position + (off_t)(*link)->length < position)
-		link = &(*link)->next;
-
-	write_buffer *first = *link;
-	write_buffer *after = first;
-	off_t start = position;
-	off_t mergedEnd = end;
-	while (after != NULL && after->position <= mergedEnd) {
-		start = MIN(start, after->position);
-		mergedEnd = MAX(mergedEnd, after->position + (off_t)after->length);
-		after = after->next;
+	if (_ReadsOriginal()) {
+		status = _LoadOriginal(_cookie);
+		if (status != B_OK)
+			return status;
 	}
+	if (!fIsModified)
+		SetModified();
 
-	const size_t maxCapacity = SIZE_MAX - sizeof(write_buffer);
-	if ((uint64)(mergedEnd - start) > maxCapacity)
-		return B_FILE_TOO_LARGE;
-	size_t newLength = mergedEnd - start;
-	write_buffer *element = NULL;
-	if (first != after && first->position == start
-		&& first->capacity >= newLength) {
-		element = first;
-	} else {
-		size_t capacity = newLength;
-		if (first != after && first->position == start
-			&& first->capacity <= maxCapacity / 2) {
-			// Leave room for appends. The total amount copied as a file
-			// grows is proportional to its final size.
-			capacity = MAX(capacity, first->capacity * 2);
-		}
-		element = (write_buffer *)malloc(sizeof(write_buffer) + capacity);
-		if (element == NULL && capacity > newLength) {
-			capacity = newLength;
-			element = (write_buffer *)malloc(sizeof(write_buffer) + capacity);
-		}
-		if (element == NULL)
-			return B_NO_MEMORY;
+	const off_t oldSize = fStat.st_size;
+	*length = toWrite;
+	status = _WriteData(position, (const uint8 *)buffer, length);
+	if (*length == 0)
+		return status;
 
-		element->capacity = capacity;
-		element->position = start;
-		if (start < position)
-			memcpy(element->buffer, first->buffer, position - start);
-	}
-
-	// Only the old prefix and suffix survive this write. Keep the old
-	// buffers linked until copying the caller's data has succeeded.
-	void *target = element->buffer + (position - start);
-	status_t result = ioRequest != NULL
-		? ioRequest->CopyData(ioRequest->Offset(), target, length)
-		: user_memcpy(target, buffer, length);
-	if (result != B_OK) {
-		if (element != first)
-			free(element);
-		return result;
-	}
-
-	for (write_buffer *current = first; current != after;) {
-		write_buffer *next = current->next;
-		if (current != element) {
-			if (current->position + (off_t)current->length > end) {
-				memcpy(element->buffer + (end - start),
-					current->buffer + (end - current->position), mergedEnd - end);
-			}
-			free(current);
-		}
-		current = next;
-	}
-
-	element->length = newLength;
-	element->next = after;
-	*link = element;
-
-	bool sizeChanged = end > fStat.st_size;
-	if (sizeChanged)
-		fStat.st_size = end;
 	fStat.st_mtim = current_time();
 
-	if (fIsAttribute) {
+	if (!fIsAttribute) {
+		notify_stat_changed(SuperVolume()->id, -1, fInodeNumber,
+			B_STAT_MODIFICATION_TIME
+				| (fStat.st_size != oldSize ? B_STAT_SIZE : 0));
+	} else if (fName != NULL) {
 		notify_attribute_changed(SuperVolume()->id, -1, fInodeNumber, fName,
 			B_ATTR_CHANGED);
-	} else {
-		notify_stat_changed(SuperVolume()->id, -1, fInodeNumber,
-			B_STAT_MODIFICATION_TIME | (sizeChanged ? B_STAT_SIZE : 0));
 	}
 
 	return B_OK;
 }
 
 
-/*!	write(): the data goes to the write buffers like any other, and the
-	cache of the file follows (see _SyncCache()).
+/*!	The first change of an attribute the volume below has brings all of it
+	here: most are small.
 */
 status_t
-OverlayInode::WriteData(void *_cookie, off_t position, const void *buffer,
-	size_t length)
+OverlayInode::_LoadOriginal(void *cookie)
 {
-	open_cookie *cookie = (open_cookie *)_cookie;
-	if (cookie != NULL && (cookie->open_mode & O_APPEND) != 0) {
-		// where Write() appends, unless another append comes first
-		position = _Size();
+	const off_t size = fStat.st_size;
+	if (size > 0) {
+		const size_t bufferSize = (size_t)MIN(size, (off_t)65536);
+		void *buffer = malloc(bufferSize);
+		if (buffer == NULL)
+			return B_NO_MEMORY;
+		MemoryDeleter bufferDeleter(buffer);
+
+		fStat.st_size = 0;
+		status_t status = B_OK;
+		while (fStat.st_size < size) {
+			size_t length = (size_t)MIN(size - fStat.st_size,
+				(off_t)bufferSize);
+			status = _ReadOriginal(cookie, fStat.st_size, buffer, &length);
+			if (status == B_OK && length == 0)
+				status = B_IO_ERROR;
+			if (status == B_OK) {
+				const size_t expected = length;
+				status = _WriteData(fStat.st_size, (uint8 *)buffer, &length);
+				if (status == B_OK && length < expected)
+					status = B_DEVICE_FULL;
+			}
+			if (status != B_OK)
+				break;
+		}
+
+		if (status != B_OK) {
+			// back to the original
+			if (fCache != NULL) {
+				fCache->Unset();
+				fCache = NULL;
+			}
+			free(fSmallData);
+			fSmallData = NULL;
+			fSmallDataCapacity = 0;
+			fStat.st_size = size;
+			return status;
+		}
 	}
 
-	_SyncCache(position, length, true);
-	status_t result = Write(_cookie, position, buffer, length, NULL);
-	_SyncCache(position, length, false);
-	return result;
+	fIsDataModified = true;
+	return B_OK;
+}
+
+
+/*!	Changes the size of the data. What is cut off is gone, and reads as zeros
+	when the file grows again.
+*/
+status_t
+OverlayInode::_SetDataSize(off_t newSize)
+{
+	if (newSize > INT64_MAX - B_PAGE_SIZE)
+		return B_FILE_TOO_LARGE;
+
+	// (size 0 is the only one the VFS sets for attributes)
+	if (_ReadsOriginal() && newSize != 0)
+		return B_UNSUPPORTED;
+
+	const off_t oldSize = fStat.st_size;
+
+	if (fCache == NULL && newSize > (off_t)kMaxSmallDataSize) {
+		status_t status = _SwitchToCache();
+		if (status != B_OK)
+			return status;
+	}
+
+	if (fCache == NULL) {
+		status_t status = _ResizeSmallData(newSize);
+		if (status != B_OK)
+			return status;
+		if (newSize > oldSize)
+			memset(fSmallData + oldSize, 0, newSize - oldSize);
+	} else {
+		if (newSize > oldSize)
+			_ClearLastPage();
+		else if (newSize % B_PAGE_SIZE != 0 && newSize < fCache->SourceSize()) {
+			// The original's page behind the new end would still be seen:
+			// have the page here, so that Resize() can clear its rest.
+			status_t status = _WritePages(newSize, NULL, 1);
+			if (status != B_OK)
+				return status;
+		}
+
+		status_t status = fCache->SetSize(newSize);
+		if (status != B_OK)
+			return status;
+	}
+
+	fStat.st_size = newSize;
+	fIsDataModified = true;
+	if (!fIsModified)
+		SetModified();
+	return B_OK;
+}
+
+
+status_t
+OverlayInode::_ResizeSmallData(size_t newSize)
+{
+	size_t capacity = kMinSmallDataSize;
+	while (capacity < newSize)
+		capacity *= 2;
+	if (newSize == 0) {
+		free(fSmallData);
+		fSmallData = NULL;
+		capacity = 0;
+	} else if (capacity != fSmallDataCapacity) {
+		uint8 *newData = (uint8 *)realloc(fSmallData, capacity);
+		if (newData == NULL)
+			return B_NO_MEMORY;
+		fSmallData = newData;
+	}
+
+	fSmallDataCapacity = capacity;
+	return B_OK;
+}
+
+
+/*!	The data of an attribute or symbolic link gets too large for the heap. */
+status_t
+OverlayInode::_SwitchToCache()
+{
+	OverlayCache *cache = new(gVnodeCacheObjectCache, 0) OverlayCache;
+	if (cache == NULL)
+		return B_NO_MEMORY;
+
+	const size_t size = fSmallData != NULL ? fStat.st_size : 0;
+	status_t status = cache->Init(NULL, NULL, size);
+	if (status != B_OK) {
+		cache->Delete();
+		return status;
+	}
+
+	fCache = cache;
+	if (size > 0) {
+		status = _WritePages(0, fSmallData, size);
+		if (status != B_OK) {
+			fCache = NULL;
+			cache->Unset();
+			return status;
+		}
+	}
+
+	free(fSmallData);
+	fSmallData = NULL;
+	fSmallDataCapacity = 0;
+	return B_OK;
+}
+
+
+/*!	To be called before the file grows: a mapping can have left something
+	behind its end, in its last page, that must not become part of it.
+*/
+void
+OverlayInode::_ClearLastPage()
+{
+	const uint32 bytes = fStat.st_size % B_PAGE_SIZE;
+	if (bytes == 0)
+		return;
+
+	AutoLocker<VMCache> locker(fCache);
+	while (true) {
+		vm_page *page = fCache->LookupPage(fStat.st_size);
+		if (page == NULL)
+			break;
+		if (page->busy) {
+			fCache->WaitForPageEvents(page, PAGE_EVENT_NOT_BUSY, true);
+			continue;
+		}
+
+		vm_memset_physical((phys_addr_t)page->PhysicalPageNumber()
+			* B_PAGE_SIZE + bytes, 0, B_PAGE_SIZE - bytes);
+		page->modified = true;
+		break;
+	}
+}
+
+
+/*!	Reads data that is here, or partly here, up to the end of the file.
+	Like for the file cache, the pages it works on are busy while the data is
+	copied, and that must not wait for a page: it could be one of ours, when
+	the buffer is a mapping of the same file. If a page is missing, the buffer
+	is locked into memory without any of our pages busy, and it goes on. That
+	the node is locked meanwhile is no problem, page faults don't need it.
+*/
+status_t
+OverlayInode::_ReadData(void *cookie, off_t position, uint8 *buffer,
+	size_t *_length)
+{
+	const size_t length = *_length;
+	*_length = 0;
+
+	if (fCache == NULL) {
+		status_t status = B_OK;
+		if (IS_USER_ADDRESS(buffer))
+			status = user_memcpy(buffer, fSmallData + position, length);
+		else
+			memcpy(buffer, fSmallData + position, length);
+		if (status == B_OK)
+			*_length = length;
+		return status;
+	}
+
+	size_t done = 0;
+	status_t status = B_OK;
+	while (done < length) {
+		size_t bytes = length - done;
+		status = _ReadPages(cookie, position + done, buffer + done, &bytes);
+		if ((status == B_BUSY || status == B_BAD_ADDRESS)
+			&& IS_USER_ADDRESS(buffer)) {
+			const size_t lockSize = MIN(length - done,
+				kMaxTransferPages * B_PAGE_SIZE);
+			status = lock_memory(buffer + done, lockSize, B_READ_DEVICE);
+			if (status != B_OK) {
+				if (status != B_NO_MEMORY)
+					status = B_BAD_ADDRESS;
+				break;
+			}
+
+			bytes = lockSize;
+			status = _ReadPages(cookie, position + done, buffer + done, &bytes);
+			unlock_memory(buffer + done, lockSize, B_READ_DEVICE);
+		}
+		if (status != B_OK)
+			break;
+
+		done += bytes;
+	}
+
+	*_length = done;
+	return done > 0 ? B_OK : status;
+}
+
+
+/*!	Reads the next pages that are here, or up to where they begin. \a _length
+	is set to how much that was.
+*/
+status_t
+OverlayInode::_ReadPages(void *cookie, off_t position, uint8 *buffer,
+	size_t *_length)
+{
+	size_t length = *_length;
+	const page_num_t firstPage = position >> PAGE_SHIFT;
+	const bool isUser = IS_USER_ADDRESS(buffer);
+
+	vm_page *pages[kMaxTransferPages];
+	uint32 count = 0;
+
+	fCache->Lock();
+	while (true) {
+		VMCachePagesTree::Iterator it = fCache->pages.GetIterator(firstPage,
+			true, true);
+		vm_page *page = it.Next();
+		if (page == NULL || page->cache_offset != firstPage) {
+			// not here
+			if (page != NULL) {
+				length = (size_t)MIN((off_t)length,
+					((off_t)page->cache_offset << PAGE_SHIFT) - position);
+			}
+			break;
+		}
+
+		if (page->busy) {
+			fCache->WaitForPageEvents(page, PAGE_EVENT_NOT_BUSY, true);
+			continue;
+		}
+
+		const uint32 maxPages = MIN(kMaxTransferPages,
+			(position % B_PAGE_SIZE + length + B_PAGE_SIZE - 1) / B_PAGE_SIZE);
+		while (page != NULL && page->cache_offset == firstPage + count
+			&& !page->busy && count < maxPages) {
+			page->busy = true;
+			pages[count++] = page;
+			page = it.Next();
+		}
+		break;
+	}
+	const off_t sourceSize = fCache->SourceSize();
+	fCache->Unlock();
+
+	status_t status = B_OK;
+	if (count == 0) {
+		if (position < sourceSize) {
+			length = (size_t)MIN((off_t)length, sourceSize - position);
+			status = _ReadOriginal(cookie, position, buffer, &length);
+			if (status == B_OK && length == 0)
+				status = B_IO_ERROR;
+		} else if (isUser)
+			status = user_memset(buffer, 0, length);
+		else
+			memset(buffer, 0, length);
+
+		*_length = length;
+		return status;
+	}
+
+	thread_get_current_thread()->page_fault_waits_allowed--;
+
+	size_t done = 0;
+	uint32 pageOffset = position % B_PAGE_SIZE;
+	for (uint32 i = 0; i < count; i++) {
+		const size_t bytes = MIN(length - done,
+				(size_t)B_PAGE_SIZE - pageOffset);
+		status = vm_memcpy_from_physical(buffer + done,
+			(phys_addr_t)pages[i]->PhysicalPageNumber() * B_PAGE_SIZE
+				+ pageOffset, bytes, isUser);
+		if (status != B_OK)
+			break;
+		done += bytes;
+		pageOffset = 0;
+	}
+
+	thread_get_current_thread()->page_fault_waits_allowed++;
+
+	fCache->Lock();
+	for (uint32 i = 0; i < count; i++)
+		fCache->MarkPageUnbusy(pages[i]);
+	fCache->Unlock();
+
+	*_length = done;
+	return done > 0 ? B_OK : status;
+}
+
+
+/*!	Writes data that is kept here, also behind the end of the file. An error
+	is returned only if nothing could be written.
+*/
+status_t
+OverlayInode::_WriteData(off_t position, const uint8 *buffer, size_t *_length)
+{
+	const size_t length = *_length;
+	const off_t end = position + length;
+	*_length = 0;
+
+	if (fCache == NULL && end > (off_t)kMaxSmallDataSize) {
+		status_t status = _SwitchToCache();
+		if (status != B_OK)
+			return status;
+	}
+
+	if (fCache == NULL) {
+		if (end > fStat.st_size) {
+			status_t status = _ResizeSmallData(end);
+			if (status != B_OK)
+				return status;
+			memset(fSmallData + fStat.st_size, 0, end - fStat.st_size);
+		}
+
+		status_t status = B_OK;
+		if (IS_USER_ADDRESS(buffer))
+			status = user_memcpy(fSmallData + position, buffer, length);
+		else
+			memcpy(fSmallData + position, buffer, length);
+		if (status != B_OK)
+			return status;
+
+		if (end > fStat.st_size)
+			fStat.st_size = end;
+		*_length = length;
+		return B_OK;
+	}
+
+	if (end > fStat.st_size)
+		_ClearLastPage();
+
+	size_t done = 0;
+	status_t status = B_OK;
+	while (done < length) {
+		const off_t offset = position + done;
+		const size_t bytes = MIN(length - done,
+			(size_t)(kMaxTransferPages * B_PAGE_SIZE - offset % B_PAGE_SIZE));
+		status = _WritePages(offset, buffer + done, bytes);
+		if ((status == B_BUSY || status == B_BAD_ADDRESS)
+			&& IS_USER_ADDRESS(buffer)) {
+			// see _ReadData()
+			status = lock_memory((void *)(buffer + done), bytes, 0);
+			if (status != B_OK) {
+				if (status != B_NO_MEMORY)
+					status = B_BAD_ADDRESS;
+				break;
+			}
+
+			status = _WritePages(offset, buffer + done, bytes);
+			unlock_memory((void *)(buffer + done), bytes, 0);
+		}
+		if (status != B_OK)
+			break;
+
+		done += bytes;
+		if (offset + (off_t)bytes > fStat.st_size)
+			fStat.st_size = offset + bytes;
+	}
+
+	*_length = done;
+	return done > 0 ? B_OK : status;
+}
+
+
+/*!	Writes at most kMaxTransferPages pages, all or nothing of the new ones.
+	Without a \a buffer, the page is only made one of the changed ones. The
+	size of the cache is increased where needed, but not fStat.st_size.
+*/
+status_t
+OverlayInode::_WritePages(off_t position, const uint8 *buffer, size_t length)
+{
+	const off_t start = ROUNDDOWN(position, (off_t)B_PAGE_SIZE);
+	const off_t end = position + length;
+	const uint32 count = (ROUNDUP(end, (off_t)B_PAGE_SIZE) - start)
+		/ B_PAGE_SIZE;
+
+	// Get memory for the pages that are missing. Mostly the first look at
+	// the cache tells how many.
+	VMCache *source = fCache->source;
+	vm_page_reservation reservation = {};
+	uint32 reserved = 0;
+	uint32 missing;
+	while (true) {
+		missing = _LockPages(start, count);
+		if (missing <= reserved)
+			break;
+
+		if (source != NULL)
+			source->Unlock();
+		fCache->Unlock();
+
+		const uint64 more = (uint64)(missing - reserved) * B_PAGE_SIZE;
+		if (vm_available_memory() < (off_t)(more + memory_kept_free())
+			|| vm_try_reserve_memory(more, VM_PRIORITY_USER, 1000000)
+				!= B_OK) {
+			vm_unreserve_memory((uint64)reserved * B_PAGE_SIZE);
+			vm_page_unreserve_pages(&reservation);
+			return B_DEVICE_FULL;
+		}
+		// Give back the reserved pages first: others may be waiting for
+		// those, and we for theirs.
+		vm_page_unreserve_pages(&reservation);
+		vm_page_reserve_pages(&reservation, missing, VM_PRIORITY_USER);
+		reserved = missing;
+	}
+
+	// The caches are locked, none of the pages is busy, and neither is one of
+	// the source that is missing here.
+	const off_t oldEnd = fCache->virtual_end;
+	if (end > oldEnd)
+		fCache->Resize(end, VM_PRIORITY_USER);
+	fCache->committed_size += (off_t)missing * B_PAGE_SIZE;
+
+	vm_page *pages[kMaxTransferPages];
+	uint32 newPages = 0;
+		// bit mask
+	uint32 pagesToFill = 0;
+	STATIC_ASSERT(kMaxTransferPages <= 32);
+
+	for (uint32 i = 0; i < count; i++) {
+		const off_t offset = start + (off_t)i * B_PAGE_SIZE;
+		vm_page *page = fCache->LookupPage(offset);
+		if (page == NULL && offset < fCache->SourceSize()) {
+			page = source->LookupPage(offset);
+			if (page != NULL) {
+				DEBUG_PAGE_ACCESS_START(page);
+				vm_page_set_state(page, page->IsMapped()
+					? PAGE_STATE_ACTIVE : PAGE_STATE_WIRED);
+				fCache->MovePage(page);
+				DEBUG_PAGE_ACCESS_END(page);
+			}
+		}
+		if (page == NULL) {
+			const bool partial = position > offset
+				|| end < offset + B_PAGE_SIZE;
+			page = vm_page_allocate_page(&reservation, PAGE_STATE_WIRED
+				| (partial ? VM_PAGE_ALLOC_CLEAR : 0));
+			fCache->InsertPage(page, offset);
+			DEBUG_PAGE_ACCESS_END(page);
+
+			newPages |= 1U << i;
+			if (partial && offset < fCache->SourceSize())
+				pagesToFill |= 1U << i;
+		}
+
+		page->busy = true;
+		pages[i] = page;
+	}
+	if (source != NULL)
+		source->Unlock();
+	fCache->Unlock();
+
+	if (reserved > missing)
+		vm_unreserve_memory((uint64)(reserved - missing) * B_PAGE_SIZE);
+	vm_page_unreserve_pages(&reservation);
+
+	// what the original has around the new data
+	status_t status = B_OK;
+	for (uint32 i = 0; i < count && status == B_OK; i++) {
+		if ((pagesToFill & (1U << i)) != 0)
+			status = _FillPage(pages[i], start + (off_t)i * B_PAGE_SIZE);
+	}
+
+	if (buffer != NULL && status == B_OK) {
+		const bool isUser = IS_USER_ADDRESS(buffer);
+		thread_get_current_thread()->page_fault_waits_allowed--;
+
+		size_t done = 0;
+		uint32 pageOffset = position - start;
+		for (uint32 i = 0; i < count; i++) {
+			const size_t bytes = MIN(length - done,
+				(size_t)B_PAGE_SIZE - pageOffset);
+			status = vm_memcpy_to_physical(
+				(phys_addr_t)pages[i]->PhysicalPageNumber() * B_PAGE_SIZE
+					+ pageOffset, buffer + done, bytes, isUser);
+			if (status != B_OK)
+				break;
+			done += bytes;
+			pageOffset = 0;
+		}
+
+		thread_get_current_thread()->page_fault_waits_allowed++;
+	}
+
+	fCache->Lock();
+	for (uint32 i = 0; i < count; i++) {
+		vm_page *page = pages[i];
+		if (status != B_OK && (newPages & (1U << i)) != 0) {
+			DEBUG_PAGE_ACCESS_START(page);
+			fCache->NotifyPageEvents(page, PAGE_EVENT_NOT_BUSY);
+			fCache->RemovePage(page);
+			vm_page_free(fCache, page);
+			continue;
+		}
+
+		// without it, the page could be taken for one that can be dropped
+		page->modified = true;
+		fCache->MarkPageUnbusy(page);
+	}
+	if (status != B_OK) {
+		// also gives back the memory of the pages that are gone
+		fCache->Resize(oldEnd, VM_PRIORITY_USER);
+	}
+	fCache->Unlock();
+
+	return status;
+}
+
+
+/*!	Locks the cache and its source, with none of \a count pages from
+	\a position on busy, neither here nor, if it is not here, in the source.
+	Returns how many are not here.
+*/
+uint32
+OverlayInode::_LockPages(off_t position, uint32 count)
+{
+	VMCache *source = fCache->source;
+	fCache->Lock();
+
+restart:
+	uint32 missing = 0;
+	const off_t sourceSize = fCache->SourceSize();
+	if (source != NULL)
+		source->Lock();
+
+	for (uint32 i = 0; i < count; i++) {
+		const off_t offset = position + (off_t)i * B_PAGE_SIZE;
+		vm_page *page = fCache->LookupPage(offset);
+		if (page != NULL) {
+			if (page->busy) {
+				if (source != NULL)
+					source->Unlock();
+				fCache->WaitForPageEvents(page, PAGE_EVENT_NOT_BUSY, true);
+				goto restart;
+			}
+			continue;
+		}
+
+		missing++;
+		if (offset >= sourceSize)
+			continue;
+
+		page = source->LookupPage(offset);
+		if (page != NULL && page->busy) {
+			// being read
+			fCache->Unlock();
+			source->WaitForPageEvents(page, PAGE_EVENT_NOT_BUSY, false);
+			fCache->Lock();
+			goto restart;
+		}
+	}
+
+	return missing;
+}
+
+
+/*!	Reads a page of the original, as a page fault does. */
+status_t
+OverlayInode::_FillPage(vm_page *page, off_t offset)
+{
+	generic_io_vec vec;
+	vec.base = (phys_addr_t)page->PhysicalPageNumber() * B_PAGE_SIZE;
+	vec.length = B_PAGE_SIZE;
+	generic_size_t bytes = B_PAGE_SIZE;
+	return fCache->source->Read(offset, &vec, 1, B_PHYSICAL_IO_REQUEST,
+		&bytes);
 }
 
 
 status_t
 OverlayInode::SynchronousIO(void *cookie, IORequest *request)
 {
-	status_t result;
-	size_t length = request->Length();
-	if (request->IsWrite())
-		result = Write(cookie, request->Offset(), NULL, length, request);
-	else
-		result = Read(cookie, request->Offset(), NULL, &length, false, request);
+	const size_t bufferSize = (size_t)MIN(request->Length(),
+		(generic_size_t)(kMaxTransferPages * B_PAGE_SIZE));
+	uint8 *buffer = (uint8 *)malloc(bufferSize);
+	status_t result = buffer != NULL || bufferSize == 0 ? B_OK : B_NO_MEMORY;
+	generic_size_t done = 0;
+
+	RecursiveLocker locker(fLock);
+	while (result == B_OK && done < request->Length()) {
+		const off_t offset = request->Offset() + done;
+		const size_t bytes = (size_t)MIN(request->Length() - done,
+			(generic_size_t)bufferSize);
+		size_t transferred = bytes;
+		if (request->IsWrite()) {
+			result = request->CopyData(offset, buffer, bytes);
+			if (result == B_OK)
+				result = Write(cookie, offset, buffer, &transferred);
+		} else {
+			result = Read(cookie, offset, buffer, &transferred);
+			if (result == B_OK && transferred > 0)
+				result = request->CopyData(buffer, offset, transferred);
+		}
+		if (result != B_OK)
+			break;
+
+		done += transferred;
+		if (transferred < bytes)
+			break;
+	}
+	locker.Unlock();
+	free(buffer);
 
 	if (result == B_OK)
-		request->SetTransferredBytes(false, length);
+		request->SetTransferredBytes(false, done);
 
 	request->SetStatusAndNotify(result);
 	return result;
@@ -1262,7 +2119,8 @@ OverlayInode::CreateSymlink(const char *name, const char *path, int mode)
 	if (result != B_OK)
 		return result;
 
-	result = newNode->Write(NULL, 0, path, strlen(path), NULL);
+	size_t length = strlen(path);
+	result = newNode->Write(NULL, 0, path, &length);
 	put_vnode(Volume(), newNode->InodeNumber());
 	return result;
 }
@@ -1275,7 +2133,7 @@ OverlayInode::ReadSymlink(char *buffer, size_t *bufferSize)
 		if (!S_ISLNK(fStat.st_mode))
 			return B_BAD_VALUE;
 
-		status_t result = Read(NULL, 0, buffer, bufferSize, false, NULL);
+		status_t result = Read(NULL, 0, buffer, bufferSize);
 		*bufferSize = fStat.st_size;
 		return result;
 	}
@@ -1432,123 +2290,6 @@ OverlayInode::RemoveEntry(const char *name, overlay_dirent **_entry,
 }
 
 
-off_t
-OverlayInode::_Size()
-{
-	RecursiveLocker locker(fLock);
-	if (!fHasStat)
-		_PopulateStat();
-
-	return fStat.st_size;
-}
-
-
-/*!	Brings the cache of the node's vnode in line with a change of the file.
-	Mappings of the file see the pages in that cache, but read() and write()
-	do not go through it: the file cache the overlay creates for a file of
-	its own stays disabled, and the one of the file system below (for the
-	other files) knows nothing of the write buffers. A program rewritten in
-	place without O_TRUNC (as scp does it) and run again got pages of its
-	previous version through its mappings, mixed with the new headers that
-	the runtime loader read().
-	The cache gets the node's size, and its pages in [offset, offset +
-	length) are dropped, so that they are read again. With \a writeBack,
-	before a write() to that range, what mappings changed there is written
-	back instead, which the write's dropping the pages would lose.
-	Not with fLock held: a page that is being read in or written back
-	through the overlay stays busy until it gets fLock, and busy pages are
-	waited for.
-*/
-void
-OverlayInode::_SyncCache(off_t offset, off_t length, bool writeBack)
-{
-	struct vnode *vnode;
-	VMCache *cache;
-	if (fIsAttribute
-		|| vfs_lookup_vnode(Volume()->id, fInodeNumber, &vnode) != B_OK
-		|| vfs_get_vnode_cache(vnode, &cache, false) != B_OK) {
-		return;
-	}
-
-	if (writeBack) {
-		cache->Lock();
-		if (length > 0) {
-			vm_page_write_modified_page_range(cache, offset / B_PAGE_SIZE,
-				(offset + length + B_PAGE_SIZE - 1) / B_PAGE_SIZE, true);
-		}
-		cache->Unlock();
-		cache->ReleaseRef();
-		return;
-	}
-
-	// fLock (for the size) cannot be taken with the cache locked: go again
-	// if the size changed meanwhile
-	off_t size;
-	do {
-		size = _Size();
-		cache->Lock();
-		cache->Resize(size, VM_PRIORITY_USER);
-		if (length > 0)
-			cache->Discard(offset, length);
-		cache->Unlock();
-	} while (_Size() != size);
-
-	cache->ReleaseRef();
-}
-
-
-void
-OverlayInode::_TrimBuffers()
-{
-	// the file size has been changed and we want to trim
-	// off everything that goes beyond the new size
-	write_buffer **link = &fWriteBuffers;
-	write_buffer *buffer = fWriteBuffers;
-
-	while (buffer != NULL) {
-		off_t bufferEnd = buffer->position + buffer->length;
-		if (bufferEnd > fStat.st_size)
-			break;
-
-		link = &buffer->next;
-		buffer = buffer->next;
-	}
-
-	if (buffer == NULL) {
-		// didn't find anything crossing or past the end
-		return;
-	}
-
-	if (buffer->position < fStat.st_size) {
-		// got a crossing buffer to resize
-		size_t newLength = fStat.st_size - buffer->position;
-		write_buffer *newBuffer = (write_buffer *)realloc(buffer,
-			sizeof(write_buffer) + newLength);
-
-		if (newBuffer != NULL) {
-			buffer = newBuffer;
-			buffer->capacity = newLength;
-			*link = newBuffer;
-		} else {
-			// we don't really care if it worked, if it didn't we simply
-			// keep the old buffer and reset it's size
-		}
-
-		buffer->length = newLength;
-		link = &buffer->next;
-		buffer = buffer->next;
-	}
-
-	// everything else we can throw away
-	*link = NULL;
-	while (buffer != NULL) {
-		write_buffer *next = buffer->next;
-		free(buffer);
-		buffer = next;
-	}
-}
-
-
 status_t
 OverlayInode::_PopulateStat()
 {
@@ -1568,8 +2309,6 @@ OverlayInode::_PopulateStat()
 
 		result = fSuperVnode.ops->read_attr_stat(SuperVolume(), &fSuperVnode,
 			cookie, &fStat);
-		if (result == B_OK)
-			fOriginalNodeLength = fStat.st_size;
 
 		if (fSuperVnode.ops->close_attr != NULL)
 			fSuperVnode.ops->close_attr(SuperVolume(), &fSuperVnode, cookie);
@@ -1589,9 +2328,6 @@ OverlayInode::_PopulateStat()
 	status_t result = fSuperVnode.ops->read_stat(SuperVolume(), &fSuperVnode,
 		&fStat);
 	fHasStat = result == B_OK;
-	if (result == B_OK)
-		fOriginalNodeLength = fStat.st_size;
-
 	return result;
 }
 
@@ -1832,6 +2568,8 @@ OverlayInode::_CreateCommon(const char *name, int type, int perms,
 		return B_NO_MEMORY;
 	}
 
+	// Nobody shall find the node before it is complete.
+	locker.Lock();
 	result = AddEntry(entry, attribute);
 	if (result != B_OK) {
 		free(entry->name);
@@ -1848,14 +2586,22 @@ OverlayInode::_CreateCommon(const char *name, int type, int perms,
 			delete node;
 			return result;
 		}
-	} else
-		entry->node = node;
 
-	node->Lock();
-	node->SetDataModified();
-	if (!attribute)
-		node->CreateCache();
-	node->Unlock();
+		result = node->CreateCache();
+		if (result != B_OK) {
+			ino_t id = entry->inode_number;
+			RemoveEntry(entry->name, NULL);
+			put_vnode(Volume(), id);
+			return result;
+		}
+	} else {
+		node->AcquireAttributeRef();
+			// for the caller
+		entry->node = node;
+	}
+
+	node->SetModified();
+	locker.Unlock();
 
 	if (newInodeNumber != NULL)
 		*newInodeNumber = entry->inode_number;
@@ -2009,36 +2755,39 @@ overlay_can_page(fs_volume *volume, fs_vnode *vnode, void *cookie)
 }
 
 
+/*!	Without a cookie, it is the cache of the file system below that reads (see
+	OverlayCache), and wants the original.
+*/
 static status_t
 overlay_read_pages(fs_volume *volume, fs_vnode *vnode, void *cookie, off_t pos,
 	const iovec *vecs, size_t count, size_t *numBytes)
 {
 	OverlayInode *node = (OverlayInode *)vnode->private_node;
-	size_t bytesLeft = *numBytes;
-
-	for (size_t i = 0; i < count; i++) {
-		size_t transferBytes = MIN(vecs[i].iov_len, bytesLeft);
-		status_t result = node->Read(cookie, pos, vecs[i].iov_base,
-			&transferBytes, true, NULL);
-		if (result != B_OK) {
-			*numBytes -= bytesLeft;
-			return result;
-		}
-
-		bytesLeft -= transferBytes;
-		if (bytesLeft == 0)
-			return B_OK;
-
-		if (transferBytes < vecs[i].iov_len) {
-			*numBytes -= bytesLeft;
-			return B_OK;
-		}
-
-		pos += transferBytes;
+	if (cookie == NULL && !node->IsVirtual()) {
+		fs_vnode *superVnode = node->SuperVnode();
+		if (superVnode->ops->read_pages == NULL)
+			return B_UNSUPPORTED;
+		return superVnode->ops->read_pages(volume->super_volume, superVnode,
+			NULL, pos, vecs, count, numBytes);
 	}
 
-	*numBytes = 0;
-	return B_OK;
+	size_t bytesLeft = *numBytes;
+	status_t result = B_OK;
+	for (size_t i = 0; i < count && bytesLeft > 0; i++) {
+		size_t length = MIN(vecs[i].iov_len, bytesLeft);
+		size_t transferred = length;
+		result = node->Read(cookie, pos, vecs[i].iov_base, &transferred);
+		if (result != B_OK)
+			break;
+
+		bytesLeft -= transferred;
+		pos += transferred;
+		if (transferred < length)
+			break;
+	}
+
+	*numBytes -= bytesLeft;
+	return result;
 }
 
 
@@ -2046,32 +2795,28 @@ static status_t
 overlay_write_pages(fs_volume *volume, fs_vnode *vnode, void *cookie, off_t pos,
 	const iovec *vecs, size_t count, size_t *numBytes)
 {
+	// Nothing is ever written to the volume below.
+	if (cookie == NULL)
+		return B_READ_ONLY_DEVICE;
+
 	OverlayInode *node = (OverlayInode *)vnode->private_node;
 	size_t bytesLeft = *numBytes;
+	status_t result = B_OK;
+	for (size_t i = 0; i < count && bytesLeft > 0; i++) {
+		size_t length = MIN(vecs[i].iov_len, bytesLeft);
+		size_t transferred = length;
+		result = node->Write(cookie, pos, vecs[i].iov_base, &transferred);
+		if (result != B_OK)
+			break;
 
-	for (size_t i = 0; i < count; i++) {
-		size_t transferBytes = MIN(vecs[i].iov_len, bytesLeft);
-		status_t result = node->Write(cookie, pos, vecs[i].iov_base,
-			transferBytes, NULL);
-		if (result != B_OK) {
-			*numBytes -= bytesLeft;
-			return result;
-		}
-
-		bytesLeft -= transferBytes;
-		if (bytesLeft == 0)
-			return B_OK;
-
-		if (transferBytes < vecs[i].iov_len) {
-			*numBytes -= bytesLeft;
-			return B_OK;
-		}
-
-		pos += transferBytes;
+		bytesLeft -= transferred;
+		pos += transferred;
+		if (transferred < length)
+			break;
 	}
 
-	*numBytes = 0;
-	return B_OK;
+	*numBytes -= bytesLeft;
+	return result;
 }
 
 
@@ -2080,8 +2825,16 @@ overlay_io(fs_volume *volume, fs_vnode *vnode, void *cookie,
 	io_request *request)
 {
 	OverlayInode *node = (OverlayInode *)vnode->private_node;
-	if (io_request_is_write(request) || node->IsModified())
+	const bool isWrite = io_request_is_write(request);
+	if (cookie == NULL && isWrite) {
+		// (see overlay_write_pages())
+		request->SetStatusAndNotify(B_READ_ONLY_DEVICE);
+		return B_READ_ONLY_DEVICE;
+	}
+	if (node->IsVirtual() || isWrite
+		|| (cookie != NULL && (node->IsModified() || node->HasChangedPages()))) {
 		return node->SynchronousIO(cookie, (IORequest *)request);
+	}
 
 	TRACE("relaying op: io\n");
 	fs_vnode *superVnode = node->SuperVnode();
@@ -2322,7 +3075,7 @@ overlay_read(fs_volume *volume, fs_vnode *vnode, void *cookie, off_t pos,
 {
 	TRACE("read\n");
 	return ((OverlayInode *)vnode->private_node)->Read(cookie, pos, buffer,
-		length, false, NULL);
+		length);
 }
 
 
@@ -2331,8 +3084,8 @@ overlay_write(fs_volume *volume, fs_vnode *vnode, void *cookie, off_t pos,
 	const void *buffer, size_t *length)
 {
 	TRACE("write\n");
-	return ((OverlayInode *)vnode->private_node)->WriteData(cookie, pos,
-		buffer, *length);
+	return ((OverlayInode *)vnode->private_node)->Write(cookie, pos, buffer,
+		length);
 }
 
 
@@ -2463,7 +3216,9 @@ overlay_open_attr(fs_volume *volume, fs_vnode *vnode, const char *name,
 	if (node == NULL)
 		return B_ERROR;
 
-	return node->Open(openMode, cookie);
+	result = node->Open(openMode, cookie);
+	node->ReleaseAttributeRef();
+	return result;
 }
 
 
@@ -2491,7 +3246,7 @@ overlay_read_attr(fs_volume *volume, fs_vnode *vnode, void *_cookie, off_t pos,
 {
 	TRACE("read_attr\n");
 	open_cookie *cookie = (open_cookie *)_cookie;
-	return cookie->node->Read(cookie, pos, buffer, length, false, NULL);
+	return cookie->node->Read(cookie, pos, buffer, length);
 }
 
 
@@ -2501,7 +3256,7 @@ overlay_write_attr(fs_volume *volume, fs_vnode *vnode, void *_cookie, off_t pos,
 {
 	TRACE("write_attr\n");
 	open_cookie *cookie = (open_cookie *)_cookie;
-	return cookie->node->Write(cookie, pos, buffer, *length, NULL);
+	return cookie->node->Write(cookie, pos, buffer, length);
 }
 
 
@@ -2782,6 +3537,15 @@ overlay_get_vnode(fs_volume *volume, ino_t id, fs_vnode *vnode, int *_type,
 			vnode->ops->put_vnode(volume->super_volume, vnode, reenter);
 			delete node;
 			return status;
+		}
+
+		if (S_ISREG(*_type)) {
+			status = node->CreateCache();
+			if (status != B_OK) {
+				vnode->ops->put_vnode(volume->super_volume, vnode, reenter);
+				delete node;
+				return status;
+			}
 		}
 
 		vnode->private_node = node;
