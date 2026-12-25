@@ -453,6 +453,27 @@ test_abort_transaction()
 	gBlocks[1].write = true;
 	gBlocks[1].is_dirty = false;
 	cache_sync_transaction(gCache, id);
+
+	start_test("Abort main, blocks can be freed");
+
+	id = cache_start_transaction(gCache);
+	gBlocks[0].present = gBlocks[0].read = true;
+	or_block(block_cache_get_writable(gCache, 0, id), BLOCK_CHANGED_IN_MAIN);
+	block_cache_put(gCache, 0);
+	cache_abort_transaction(gCache, id);
+
+	{
+		WriteLocker locker(&gCache->lock);
+		cached_block* cached = gCache->hash.Lookup(0);
+		TEST_ASSERT(cached != NULL && cached->unused);
+		TEST_ASSERT(gCache->unused_block_count == 1);
+	}
+
+	// and it can be used again
+	TEST_ASSERT(block_cache_get(gCache, 0) != NULL);
+	TEST_ASSERT(gCache->unused_block_count == 0);
+	block_cache_put(gCache, 0);
+	TEST_ASSERT(gCache->unused_block_count == 1);
 }
 
 

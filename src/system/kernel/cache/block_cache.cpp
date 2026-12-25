@@ -1812,7 +1812,7 @@ BlockWriter::_BlockDone(cached_block* block,
 				// use RemoveUnchecked so the iterator is still valid. A regular
 				// Remove can trigger a resize of the hash table which would
 				// result in the linked items in the table changing order.
-				fCache->transaction_hash.RemoveUnchecked(transaction);
+				fCache->transaction_hash.RemoveUnchecked(previous);
 			} else
 				fCache->transaction_hash.Remove(previous);
 
@@ -3773,8 +3773,17 @@ cache_abort_transaction(void* _cache, int32 id)
 
 		block_left_transaction(block);
 		block->discard = false;
-		if (block->previous_transaction == NULL)
+		if (block->previous_transaction == NULL) {
 			block->is_dirty = false;
+
+			if (block->ref_count == 0) {
+				// Nobody uses the block anymore: it can be freed
+				ASSERT(!block->unused);
+				block->unused = true;
+				cache->unused_blocks.Add(block);
+				cache->unused_block_count++;
+			}
+		}
 	}
 
 	cache->transaction_hash.Remove(transaction);
