@@ -46,6 +46,8 @@ public:
 			void				ExcludeCovered(BRegion& remaining,
 									const ScaledLayers& scaled) const;
 			bool				Sliding() const { return fKind == kWorkspace; }
+			bool				ScalingSnapshot() const
+									{ return fKind == kMinimize || fKind == kClose; }
 			bool				WaitingForWorkspace(Desktop* desktop);
 			bool				DrawSlide(GLESCompositor& gpu) const;
 			void				DrawSlideBand(RenderingBuffer* target, BRect band) const;

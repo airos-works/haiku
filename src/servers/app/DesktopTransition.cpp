@@ -345,7 +345,11 @@ DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
 		BRect frame = fKind == kOpen ? lifecycle_frame(source, 1 - ease(t), alpha)
 			: zoom_frame(source, fAnchor, 1 - ease(t), alpha);
 		fFrame = fFrame.IsValid() ? fFrame | frame : frame;
-		scaled.push_back({w, source, frame, alpha});
+		// The first restore frame at the anchor is transparent. Keep
+		// the next tick scheduled without locking or uploading a buffer
+		// that may still be in its first paint.
+		if (alpha != 0)
+			scaled.push_back({w, source, frame, alpha});
 	}
 	// While waiting for buffers we only need a wakeup. The initial
 	// invalidation and each new buffer bring their own real damage.
@@ -562,7 +566,7 @@ DesktopTransition::ExcludeCovered(BRegion& remaining, const ScaledLayers& scaled
 				remaining.Exclude(to);
 		}
 	};
-	if ((fKind == kMinimize || fKind == kClose) && fAlpha == 255)
+	if (ScalingSnapshot() && fAlpha == 255)
 		exclude(fRegion, fSource, fFrame);
 	for (const ScaledLayer& layer : scaled) {
 		if (layer.alpha == 255)
@@ -694,7 +698,7 @@ DesktopTransition::Draw(RenderingBuffer* target, const ScaledLayers& scaled,
 				gpu, commands, band, gl))
 			return false;
 	}
-	if (fKind == kMinimize || fKind == kClose) {
+	if (ScalingSnapshot()) {
 		if (gl && !gl->Surface(INT64_MAX - 1, fSource, fSnapshot->Bits(),
 				fSnapshot->BytesPerRow(), fRevision, 0, BRect()))
 			return false;

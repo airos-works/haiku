@@ -1138,7 +1138,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	}
 	if (fTransition.Sliding())
 		fEffects.slide.Count(accelerated);
-	else if (fTransition.Active() || !scaled.empty())
+	else if (fTransition.ScalingSnapshot() || !scaled.empty())
 		fEffects.scale.Count(accelerated);
 	if (fBandHasBlur)
 		fEffects.blur.Count(accelerated);
