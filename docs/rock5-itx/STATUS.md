@@ -3646,3 +3646,13 @@ observer active, minimize, restore and the two workspace slides used
 10, 12, 11 and 13 GPU frames respectively with zero CPU frames. The
 standalone Mali renderer also passed the partial readback, pitch,
 clipping, guard byte and replacement-context checks.
+
+After the solid-tile and scan-timing changes the rebooted Mali desktop
+passed 21 desktop, busy and effects checks, three screen observer checks
+and four chrome checks. The three stream runs showed 1,903, 1,918 and
+1,920 markers out of 1,920 each. The largest per-workload p95 gap was
+16.86 ms. All 24 renderer runs with concurrent EGL probes and 12 live
+captures passed. With one queue in use by the desktop, 23 simultaneous
+clients rendered the expected color on Mali. A further client at the
+24-queue limit used softpipe. Once the clients exited only the desktop
+queue remained and a fresh probe used Mali again.

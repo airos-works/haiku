@@ -2204,6 +2204,53 @@ display power cycles, a scale change and a three-second suspend to
 idle with i915 and Vulkan active on resume. The desktop stream still
 missed markers in short CPU repaints, even with this clock fix.
 
+### Small copies, solid tiles and late restores on 25 December 2026
+
+The X12 had a second source of missed frames. Short CPU copies could
+finish before the scan, without ever updating the hardware timestamp.
+Once a second the flush switched back to waiting on a semaphore. The
+observed gaps of about 36 ms coincided with this switch. The flush now
+asks for a fresh hardware timestamp when its sample expires. A start
+time reported during blanking can refer to the upcoming scan.
+
+With the retrace clock fix alone the X12 showed 5,686/5,760 markers.
+Renewing the timing sample raised that to 5,725/5,760. The highest
+per-workload p95 gap was 16.93 ms. In an eight-phase run the largest
+gap without a peer fell from 66.63 to 33.52 ms. All 480 scrolls and
+480 resizes in that run were visible. The desktop passed 30 checks,
+three display power cycles, a scale change and suspend to idle.
+
+The GTX 1070 workstation had no active physical output. The NVIDIA
+display query reported all eight display targets disconnected and
+`retrace_test` reported no retrace support in that state. Its live
+power-cycle and pixel checks cover the headless framebuffer only.
+
+On GLES, a solid check now covers smaller rectangles inside the same
+tile until the revision changes. Revision zero always requires a new
+check. A display generation change discards the history. The Pi and
+Rock 5 renderer tests verified edits inside and at the last pixel,
+smaller and larger crops, untracked content and generation changes.
+
+A Pi 4 benchmark compared all pixels in 360 frames at 3840×2160 across
+three scenes and four implementations. All matched. With reuse alone,
+the median time for the last of three slide positions fell from 46.2
+to 40.1 ms for a mixed scene and from 46.6 to 35.2 ms for a flat scene.
+For a gradient the times were 50.4 and 50.5 ms. These totals include
+the GPU wait and the copy to the memory framebuffer.
+
+During one 4K observer run a restore jumped from the fade at 67 ms to
+157 ms of a 180 ms animation. It reached the endpoint with no sampled
+intermediate size. The compositor now limits the step from the fade
+to a third of the duration. The initial jump from the anchor and the
+cutoff after a stall are unchanged. Replaying elapsed times of 0, 67,
+183 and 300 ms in an isolated server moved the third frame to 127 ms.
+The same observer test saw one and two intermediate samples in the two
+old-timing replays and six each in the two new ones. These counts vary
+with sampling phase. The live server and test client have no clock
+override. With natural timing all eight subsequent observer runs
+passed. Sixteen switches showed two GPU compositions apiece and no
+CPU slide frames. The test still requires the endpoint by 750 ms.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
