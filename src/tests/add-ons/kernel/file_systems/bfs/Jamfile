@@ -64,6 +64,10 @@ SimpleTest bfs_rewrite_sync_test :
 	bfs_rewrite_sync_test.cpp
 ;
 
+SimpleTest bfs_append_test :
+	bfs_append_test.cpp
+;
+
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs array ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs bufferPool ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs btree ;

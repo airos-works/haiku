@@ -2014,7 +2014,7 @@ Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 */
 status_t
 Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
-	size_t* _length)
+	size_t* _length, bool append)
 {
 	InodeReadLocker locker(this);
 
@@ -2027,7 +2027,11 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	// TODO: support INODE_LOGGED!
 
 	size_t length = *_length;
-	bool changeSize = (uint64)pos + (uint64)length > (uint64)Size();
+	if (append)
+		pos = VisibleSize();
+			// (for now, see below)
+	bool changeSize = append
+		|| (uint64)pos + (uint64)length > (uint64)Size();
 	bool ownTransaction = !transaction.IsStarted();
 		// a transaction started in here is one that only grows this file
 
@@ -2083,7 +2087,7 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	// while we had no lock.
 	// (VisibleSize() is less than Size() here only if a write failed that made
 	// the file longer, and could not be undone. This one has to fill that part.)
-	if ((uint64)pos + (uint64)length > (uint64)VisibleSize()) {
+	if (append || (uint64)pos + (uint64)length > (uint64)VisibleSize()) {
 		if (!gapLockedExclusively) {
 			// this write grows the file after all: it needs fGapLock
 			// exclusively, which comes before fLock
@@ -2101,6 +2105,11 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	}
 
 	off_t oldSize = VisibleSize();
+	if (append) {
+		// fGapLock is held exclusively: this is where the file ends until we
+		// are done
+		pos = oldSize;
+	}
 	off_t newSize = pos + length;
 	status_t status = B_OK;
 	bool sizeDone = false;
@@ -2122,6 +2131,10 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 				status = ReleaseFreedBlocks(transaction);
 			writeLocker.Lock();
 			oldSize = VisibleSize();
+			if (append) {
+				pos = oldSize;
+				newSize = pos + length;
+			}
 			StartFilling(oldSize);
 			if (status == B_OK)
 				status = SetFileSize(transaction, newSize);
