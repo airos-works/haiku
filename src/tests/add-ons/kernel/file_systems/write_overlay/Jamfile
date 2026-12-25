@@ -1,5 +1,7 @@
 SubDir HAIKU_TOP src tests add-ons kernel file_systems write_overlay ;
 
+UsePrivateSystemHeaders ;
+
 SimpleTest write_overlay_semantics_test :
 	write_overlay_semantics_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
@@ -14,4 +16,8 @@ SimpleTest write_overlay_content_test :
 
 SimpleTest file_truncate_race_test :
 	file_truncate_race_test.cpp
+	: be [ TargetLibstdc++ ] ;
+
+SimpleTest attribute_race_test :
+	attribute_race_test.cpp
 	: be [ TargetLibstdc++ ] ;
