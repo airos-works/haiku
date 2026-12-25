@@ -146,6 +146,8 @@ private:
 			void				_PrepareBlocksForHash(const char* string,
 									uint32 length, uint32* blocks, uint32 numBlocks);
 
+	inline	uint32				_Char(char c) const;
+
 	inline	status_t			_FallbackToLinearIteration(
 									DirectoryIterator** iterator);
 
@@ -153,6 +155,7 @@ private:
 			uint32				fBlockSize;
 			Inode*				fDirectory;
 			uint8				fHashVersion;
+			bool				fUnsignedHash;
 			uint32				fHashSeed[4];
 			HTreeEntryIterator*	fRootEntry;
 			ObjectDeleter<HTreeEntryIterator> fRootEntryDeleter;

@@ -21,6 +21,9 @@ typedef uint64 fsblock_t;		// filesystem block number
 
 #define EXT2_VOLUME_NAME_LENGTH	16
 
+// flags of the super block
+#define EXT2_FLAG_UNSIGNED_HASH		0x0002
+
 struct ext2_super_block {
 	uint32	num_inodes;
 	uint32	num_blocks;
@@ -145,6 +148,9 @@ struct ext2_super_block {
 		{ return B_LENDIAN_TO_HOST_INT32(journal_inode); }
 	ino_t  LastOrphan() const
 		{ return (ino_t)B_LENDIAN_TO_HOST_INT32(last_orphan); }
+	bool HasUnsignedHash() const
+		{ return (B_LENDIAN_TO_HOST_INT32(flags)
+			& EXT2_FLAG_UNSIGNED_HASH) != 0; }
 	uint32 HashSeed(uint8 i) const
 		{ return B_LENDIAN_TO_HOST_INT32(hash_seed[i]); }
 	uint16 GroupDescriptorSize() const
