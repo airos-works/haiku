@@ -262,6 +262,13 @@ DataStream::Shrink(Transaction& transaction, off_t& numBlocks)
 	off_t oldNumBlocks = fNumBlocks;
 	off_t blocksToRemove = fNumBlocks - numBlocks;
 
+	if (blocksToRemove <= 0) {
+		// Only the last block gets shorter. (If the file ends where its direct
+		// or indirect blocks end, there is no next indirect block to look at.)
+		numBlocks = 0;
+		return B_OK;
+	}
+
 	status_t status;
 
 	if (numBlocks < kMaxDirect) {
@@ -355,8 +362,8 @@ DataStream::_BlocksNeeded(off_t numBlocks)
 							/ kIndirectsPerBlock2;
 					} else {
 						blocksNeeded += (numBlocks - kMaxDoubleIndirect - 1)
-							/ kIndirectsPerBlock - (fNumBlocks 
-								- kMaxDoubleIndirect - 1) / kIndirectsPerBlock;
+							/ kIndirectsPerBlock2 - (fNumBlocks
+								- kMaxDoubleIndirect - 1) / kIndirectsPerBlock2;
 					}
 				}
 			}

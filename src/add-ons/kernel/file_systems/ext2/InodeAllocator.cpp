@@ -59,6 +59,7 @@ InodeAllocator::New(Transaction& transaction, Inode* parent, int32 mode,
 InodeAllocator::Free(Transaction& transaction, ino_t id, bool isDirectory)
 {
 	TRACE("InodeAllocator::Free(%d, %c)\n", (int)id, isDirectory ? 't' : 'f');
+	fVolume->ListenToTransaction(transaction);
 	MutexLocker lock(fLock);
 
 	uint32 numInodes = fVolume->InodesPerGroup();
@@ -99,6 +100,7 @@ status_t
 InodeAllocator::_Allocate(Transaction& transaction, uint32 preferredBlockGroup,
 	bool isDirectory, ino_t& id)
 {
+	fVolume->ListenToTransaction(transaction);
 	MutexLocker lock(fLock);
 
 	uint32 blockGroup = preferredBlockGroup;
