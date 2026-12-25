@@ -2600,15 +2600,17 @@ Compositor::_DrawVulkan(const BRegion& damage,
 	if (damage.CountRects() > 256)
 		return false;
 
-	// An idle direct client elsewhere on the desktop does not make
-	// a small edit worth a queue submission. Keep its last uploaded
-	// pixels as the poll baseline only if nothing in the update can
-	// touch that buffer, including the decoration.
+	// Keep the poll baseline when a small edit neither changes nor
+	// samples a direct buffer. A repaint of an opaque Deskbar can
+	// overlap the window's bounds without reading any of its pixels.
 	if (pixels < 256 * 256 && !fBandHasBlur
-		&& std::none_of(fPolled.begin(), fPolled.end(), [&damage](const SceneEntry& entry) {
-			return entry.frame.IsValid()
-				|| damage.Intersects(entry.window->BufferInterface()->Buffer().Frame());
-		})) {
+		&& std::none_of(fPolled.begin(), fPolled.end(),
+			[](const SceneEntry& entry) { return entry.frame.IsValid(); })
+		&& (fPolled.empty() || std::none_of(fLayers.begin(), fLayers.begin() + fBandLayerCount,
+			[](const Layer* layer) {
+				return layer->region.CountRects()
+					&& layer->window->BufferInterface()->Buffer().HasScreenLayout();
+			}))) {
 		fCheckDirect = !fPolled.empty();
 		fSmallUpdate = !gpu.IsV3D();
 		return false;
