@@ -1842,6 +1842,28 @@ devfs_io(fs_volume* volume, fs_vnode* _vnode, void* _cookie, io_request* request
 }
 
 
+/*!	Copies the \a count \a vecs to \a ioVecs, but only as many of them as it takes
+	for \a numBytes bytes. Callers pass vecs that are longer than what they ask
+	for: what follows on the disk may belong to something else.
+	Returns the number of bytes, and sets \a count to the number of vecs.
+*/
+static size_t
+prepare_io_vecs(const iovec* vecs, size_t& count, size_t numBytes,
+	generic_io_vec* ioVecs)
+{
+	size_t length = 0;
+	size_t index = 0;
+	for (; index < count && length < numBytes; index++) {
+		ioVecs[index].base = (generic_addr_t)vecs[index].iov_base;
+		ioVecs[index].length = min_c(vecs[index].iov_len, numBytes - length);
+		length += ioVecs[index].length;
+	}
+
+	count = index;
+	return length;
+}
+
+
 static status_t
 devfs_read_pages(fs_volume* _volume, fs_vnode* _vnode, void* _cookie,
 	off_t pos, const iovec* _vecs, size_t count, size_t* _numBytes)
@@ -1861,11 +1883,10 @@ devfs_read_pages(fs_volume* _volume, fs_vnode* _vnode, void* _cookie,
 	if (!vecs.IsValid())
 		return B_NO_MEMORY;
 
-	size_t length = 0;
-	for (size_t i = 0; i < count; i++) {
-		vecs[i].base = (generic_addr_t)_vecs[i].iov_base;
-		vecs[i].length = _vecs[i].iov_len;
-		length += vecs[i].length;
+	const size_t length = prepare_io_vecs(_vecs, count, *_numBytes, vecs);
+	if (length == 0) {
+		*_numBytes = 0;
+		return B_OK;
 	}
 
 	IORequest request;
@@ -1903,11 +1924,10 @@ devfs_write_pages(fs_volume* _volume, fs_vnode* _vnode, void* _cookie,
 	if (!vecs.IsValid())
 		return B_NO_MEMORY;
 
-	size_t length = 0;
-	for (size_t i = 0; i < count; i++) {
-		vecs[i].base = (generic_addr_t)_vecs[i].iov_base;
-		vecs[i].length = _vecs[i].iov_len;
-		length += vecs[i].length;
+	const size_t length = prepare_io_vecs(_vecs, count, *_numBytes, vecs);
+	if (length == 0) {
+		*_numBytes = 0;
+		return B_OK;
 	}
 
 	IORequest request;
