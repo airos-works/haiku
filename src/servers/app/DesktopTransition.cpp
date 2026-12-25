@@ -332,8 +332,13 @@ DesktopTransition::_PrepareRestores(Desktop* desktop, bigtime_t now,
 		}
 		bigtime_t duration = fKind == kOpen ? kLifecycleTime : kZoomTime;
 		bigtime_t elapsed = now - it->start;
-		if (fKind == kRestore)
-			elapsed = advance(elapsed, duration, 2, it->elapsed);
+		if (fKind == kRestore) {
+			// A half-duration jump from the fade can land at almost
+			// full size on a slow display. Keep a visible step in the
+			// middle. From the anchor we can go straight to halfway.
+			int steps = it->elapsed > 0 && it->elapsed < duration / 2 ? 3 : 2;
+			elapsed = advance(elapsed, duration, steps, it->elapsed);
+		}
 		float t = std::min(1.0f, float(elapsed) / duration);
 		moving |= t < 1;
 		uint8 alpha;
