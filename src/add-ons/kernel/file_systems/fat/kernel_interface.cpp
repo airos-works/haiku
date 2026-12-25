@@ -3191,6 +3191,7 @@ dev_bsd_node_uninit(vnode* devNode)
 	SLIST_FOREACH(listEntry, &devNode->v_bufobj.bo_clusterbufs, link)
 	{
 		free(listEntry->b_data);
+		free(listEntry->b_original);
 	}
 	while (!SLIST_EMPTY(&devNode->v_bufobj.bo_clusterbufs)) {
 		listEntry = SLIST_FIRST(&devNode->v_bufobj.bo_clusterbufs);
@@ -3203,6 +3204,7 @@ dev_bsd_node_uninit(vnode* devNode)
 	SLIST_FOREACH(listEntry, &devNode->v_bufobj.bo_fatbufs, link)
 	{
 		free(listEntry->b_data);
+		free(listEntry->b_original);
 	}
 	while (!SLIST_EMPTY(&devNode->v_bufobj.bo_fatbufs)) {
 		listEntry = SLIST_FIRST(&devNode->v_bufobj.bo_fatbufs);

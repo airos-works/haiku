@@ -88,6 +88,9 @@ struct buf {
 	void* b_bcpointers[128];
 		// If b_data is assembled from multiple block cache blocks, this holds pointers to
 		// each source block. The FAT specification allows up to 128 sectors per cluster.
+	caddr_t b_original;
+		// If b_data is assembled from multiple block cache blocks, what they held then:
+		// only what differs from it is written back. Same size as b_data, or NULL.
 	SLIST_ENTRY(buf) link;
 		// for the list members of struct bufobj
 };
