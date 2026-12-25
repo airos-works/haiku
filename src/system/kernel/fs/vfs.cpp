@@ -116,6 +116,11 @@
 #endif
 
 
+static const bigtime_t kUnmountBusyTimeout = 500000;
+	// how long fs_unmount() waits for a volume that no program uses
+static const bigtime_t kUnmountOpenRootTimeout = 50000;
+	// the same if only its root directory is open
+
 const static size_t kMaxPathLength = 65536;
 	// The absolute maximum path length (for getcwd() - this is not depending
 	// on PATH_MAX
@@ -8625,14 +8630,70 @@ err1:
 }
 
 
+/*!	Returns how long to wait for a volume that is still referenced. That is not
+	at all if a team has a file or directory of it open, or one as its current
+	or root directory. An open root directory gets a moment, though: system
+	servers open it to look at a new volume, and close it right away.
+	As with disconnect_mount_or_vnode_fds(), this can change at any time.
+*/
+static bigtime_t
+unmount_busy_timeout(struct fs_mount* mount)
+{
+	bigtime_t timeout = kUnmountBusyTimeout;
+
+	TeamListIterator teamIterator;
+	while (Team* team = teamIterator.Next()) {
+		BReference<Team> teamReference(team, true);
+		TeamLocker teamLocker(team);
+
+		io_context* context = team->io_context;
+		if (context == NULL)
+			continue;
+		ReadLocker contextLocker(context->lock);
+
+		teamLocker.Unlock();
+
+		rw_lock_read_lock(&sIOContextRootLock);
+		const bool isRoot = context->root != NULL
+			&& context->root->mount == mount;
+		rw_lock_read_unlock(&sIOContextRootLock);
+		if (isRoot || (context->cwd != NULL && context->cwd->mount == mount))
+			return 0;
+
+		for (uint32 i = 0; i < context->table_size; i++) {
+			struct file_descriptor* descriptor = context->fds[i];
+			if (descriptor == NULL
+				|| (descriptor->open_mode & O_DISCONNECTED) != 0) {
+				continue;
+			}
+
+			struct vnode* vnode = fd_vnode(descriptor);
+			if (vnode != NULL && vnode == mount->root_vnode)
+				timeout = kUnmountOpenRootTimeout;
+			else if ((vnode != NULL && vnode->mount == mount)
+				|| (vnode == NULL && descriptor->u.mount == mount)) {
+				return 0;
+			}
+		}
+	}
+
+	return timeout;
+}
+
+
+/*!	Does the work for fs_unmount(). If this returns \c B_BUSY,
+	\a _timeout tells how long to wait for whoever uses it: more than 0 if they
+	will be done soon, as far as one can tell. \a mountID is set then; \a path
+	cannot be used again.
+*/
 static status_t
-fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
+try_to_unmount(char* path, dev_t& mountID, uint32 flags, bool kernel,
+	bigtime_t& _timeout)
 {
 	struct fs_mount* mount;
 	status_t err;
 
-	FUNCTION(("fs_unmount(path '%s', dev %" B_PRId32 ", kernel %d\n", path,
-		mountID, kernel));
+	_timeout = 0;
 
 	VnodePutter pathVnode;
 	if (path != NULL) {
@@ -8658,6 +8719,10 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 
 	mount = find_mount(path != NULL ? pathVnode->device : mountID);
 	if (mount == NULL) {
+		if (path == NULL) {
+			// someone else was faster
+			return B_BAD_VALUE;
+		}
 		panic("fs_unmount: find_mount() failed on root vnode @%p of mount\n",
 			pathVnode.Get());
 	}
@@ -8708,15 +8773,19 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 
 	while (true) {
 		bool busy = false;
+		bool mapped = false;
 
 		// cycle through the list of vnodes associated with this mount and
 		// make sure all of them are not busy or have refs on them
 		VnodeList::Iterator iterator = mount->vnodes.GetIterator();
 		while (struct vnode* vnode = iterator.Next()) {
 			if (vnode->IsBusy()) {
-				dprintf("fs_unmount(): inode %" B_PRIdINO " is busy\n", vnode->id);
+				if (!busy) {
+					dprintf("fs_unmount(): inode %" B_PRIdINO " is busy\n",
+						vnode->id);
+				}
 				busy = true;
-				break;
+				continue;
 			}
 
 			// check the vnode's ref count -- subtract additional references for
@@ -8730,19 +8799,35 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 				refCount--;
 
 			if (refCount != 0) {
-				dprintf("fs_unmount(): inode %" B_PRIdINO " is still referenced\n", vnode->id);
+				if (!busy) {
+					dprintf("fs_unmount(): inode %" B_PRIdINO " is still "
+						"referenced\n", vnode->id);
+				}
 				// there are still vnodes in use on this mount, so we cannot
 				// unmount yet
 				busy = true;
-				break;
+
+				// A mapping needs no file descriptor. (The cache stays as long
+				// as its vnode is referenced; this is only a hint, so it does
+				// not have to be locked.)
+				if (vnode->cache != NULL && (!vnode->cache->areas.IsEmpty()
+						|| !vnode->cache->consumers.IsEmpty())) {
+					mapped = true;
+					break;
+				}
 			}
 		}
 
 		if (!busy)
 			break;
 
-		if ((flags & B_FORCE_UNMOUNT) == 0)
+		if ((flags & B_FORCE_UNMOUNT) == 0) {
+			vnodesWriteLocker.Unlock();
+			if (!mapped)
+				_timeout = unmount_busy_timeout(mount);
+			mountID = mount->id;
 			return B_BUSY;
+		}
 
 		if (disconnectedDescriptors) {
 			// wait a bit until the last access is finished, and then try again
@@ -8868,6 +8953,32 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 
 	delete mount;
 	return B_OK;
+}
+
+
+static status_t
+fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
+{
+	FUNCTION(("fs_unmount(path '%s', dev %" B_PRId32 ", kernel %d\n", path,
+		mountID, kernel));
+
+	// Looking up a path on the volume, or asking for its name or its free space
+	// uses its root directory for a moment. The mount_server, the launch_daemon,
+	// and others do that when they are told of a new volume. That is no reason to
+	// fail: give them a little time, but only if no program really uses it.
+	// Nothing is locked meanwhile that they could need.
+	const bigtime_t start = system_time();
+	bigtime_t delay = 1000;
+	while (true) {
+		bigtime_t timeout;
+		status_t status = try_to_unmount(path, mountID, flags, kernel, timeout);
+		if (status != B_BUSY || system_time() - start >= timeout)
+			return status;
+
+		path = NULL;
+		snooze(delay);
+		delay = min_c(delay * 2, 50000);
+	}
 }
 
 

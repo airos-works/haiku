@@ -1,7 +1,7 @@
 SubDir HAIKU_TOP src tests system kernel ;
 
 UsePrivateKernelHeaders ;
-UsePrivateHeaders shared ;
+UsePrivateHeaders shared storage ;
 
 SimpleTest scheduler_latency_test : scheduler_latency_test.cpp
 	: [ TargetLibstdc++ ] ;
@@ -282,6 +282,8 @@ SimpleTest syscall_time : syscall_time.cpp ;
 SimpleTest system_time_cpus_test : system_time_cpus_test.cpp ;
 
 SimpleTest tlb_stale_write_test : tlb_stale_write_test.cpp ;
+
+SimpleTest unmount_busy_test : unmount_busy_test.cpp : be ;
 
 SimpleTest wait_test_1 : wait_test_1.c ;
 SimpleTest wait_test_2 : wait_test_2.cpp ;
