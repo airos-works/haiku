@@ -2301,6 +2301,44 @@ Full-screen slides remain slower than one refresh. Both the Pi and Rock
 5 passed the standalone test of all four slide directions, including
 zero-byte repeat uploads.
 
+### Captures across a display flip, 25 December 2026
+
+Two successive view paints can land in different display shadows. The
+first copy used to acknowledge the latest queued request, including
+one still waiting in the other shadow. This could return an old pixel
+from a synchronous capture or leave the old color on screen after the
+capture returned. Each output now tracks the oldest request in each
+shadow and acknowledges only the contiguous sequence that has reached
+the display. If another update was already waiting at a single-output
+flip, the next flip starts 0.5 ms earlier. The copy still waits for
+vertical blank.
+
+For each of 144 pairs on each machine the test varied the gap from
+9 to 16.4 ms, synchronized the second paint and immediately requested
+a small screenshot. It compared both the capture and the mapped
+display with the second color.
+
+| Desktop | Old stale captures | Old stale display samples | New stale captures / display samples |
+| --- | ---: | ---: | ---: |
+| Pi 4 | 52 | 52 | 0 / 0 |
+| Rock 5 ITX | 76 | 76 | 0 / 0 |
+| X12 | 0 | 67 | 0 / 0 |
+
+The X12 can now combine consecutive small view edits in the display
+flush, including when a quiet direct window is elsewhere on screen.
+The check uses the visible layers in the damaged region. A Deskbar
+repaint over an obscured part of a direct window need not read that
+client. Changed direct buffers, active effects and mixed presentation
+still need pacing.
+
+With an idle direct peer, eight one-second runs per workload on the
+X12 reduced p95 latency for cell edits from 32.10 to 16.12 ms,
+scroll redraws from 29.96 to 20.38 ms and moves from 32.49 to 20.40 ms.
+All three showed 480 of 480 markers. Resizes crossed the CPU/GPU
+threshold and stayed near 33 ms, with 474 of 480 markers compared
+with 478 previously. In 32 runs per workload with the peer, scroll
+showed 1,918 of 1,920 markers and resize showed 1,898.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
@@ -2322,7 +2360,10 @@ check alone also covers CPU fallback.
 
 On a composited desktop run `compositor_direct_clip_test` with its window
 unobscured. It first checks both constructors with `B_NO_DIRECT_CONNECTION`,
-checking for callbacks, changed pixels and untouched pixels. It then
+checking for callbacks, changed pixels and untouched pixels. With
+`--display` it also checks 48 pairs of paints against both a capture
+and the mapped display, without a settling delay after the second
+paint. It then
 resizes a direct window while issuing normal view drawing
 commands and capturing the screen on another thread. It then writes a
 sample directly into the buffer and checks that it appears without a view

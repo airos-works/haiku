@@ -3664,3 +3664,20 @@ Resize pacing still varies with event timing. In the first of three
 stream runs, resizing beside a direct window showed 222 of 240
 updates with a 33.30 ms p95 gap. The two subsequent runs passed every
 workload at or below 16.86 ms. This remains a missed-frame case.
+
+The display queue fix reduced stale captures and stale display
+samples from 76 of 144 to zero in a paired-paint test on the live
+Mali desktop. The extended direct clipping test passed twice with
+matching Interface and Game Kit libraries loaded for the test only.
+Each run included 48 paired paints and 120 concurrent captures.
+The older installed Game Kit failed the no-direct-connection check.
+The desktop's installed libraries were left in place.
+
+With the extra half millisecond of flip lead when a second shadow
+is already pending, 32 one-second resize runs displayed 1,917 of
+1,920 updates alone and 1,919 with a direct peer, up from 1,902 and
+1,911. Both p95 gaps were 16.85 ms. Occasional 33 ms gaps remain.
+Three complete stream runs passed all workloads, displaying 5,735
+of 5,760 updates. After the changes, 23 simultaneous native client
+renderers plus the Mali desktop again used all 24 queues. The next
+client used software, then a fresh probe used Mali after release.
