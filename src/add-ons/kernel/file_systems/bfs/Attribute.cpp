@@ -130,6 +130,7 @@ Attribute::Create(const char* name, type_code type, int openMode,
 	attr_cookie* cookie = new(std::nothrow) attr_cookie;
 	if (cookie == NULL)
 		RETURN_ERROR(B_NO_MEMORY);
+	ObjectDeleter<attr_cookie> cookieDeleter(cookie);
 
 	fName = name;
 
@@ -139,10 +140,13 @@ Attribute::Create(const char* name, type_code type, int openMode,
 	cookie->open_mode = openMode;
 	cookie->create = true;
 
-	if (exists && (openMode & O_TRUNC) != 0)
-		_Truncate();
+	if (exists && (openMode & O_TRUNC) != 0) {
+		status = _Truncate(openMode);
+		if (status != B_OK)
+			return status;
+	}
 
-	*_cookie = cookie;
+	*_cookie = cookieDeleter.Detach();
 	return B_OK;
 }
 
@@ -161,6 +165,7 @@ Attribute::Open(const char* name, int openMode, attr_cookie** _cookie)
 	attr_cookie* cookie = new(std::nothrow) attr_cookie;
 	if (cookie == NULL)
 		RETURN_ERROR(B_NO_MEMORY);
+	ObjectDeleter<attr_cookie> cookieDeleter(cookie);
 
 	// initialize the cookie
 	strlcpy(cookie->name, fName, B_ATTR_NAME_LENGTH);
@@ -168,10 +173,13 @@ Attribute::Open(const char* name, int openMode, attr_cookie** _cookie)
 	cookie->create = false;
 
 	// Should we truncate the attribute?
-	if ((openMode & O_TRUNC) != 0)
-		_Truncate();
+	if ((openMode & O_TRUNC) != 0) {
+		status = _Truncate(openMode);
+		if (status != B_OK)
+			return status;
+	}
 
-	*_cookie = cookie;
+	*_cookie = cookieDeleter.Detach();
 	return B_OK;
 }
 
@@ -223,12 +231,29 @@ Attribute::Write(Transaction& transaction, attr_cookie* cookie, off_t pos,
 
 
 status_t
-Attribute::_Truncate()
+Attribute::_Truncate(int openMode)
 {
+	if (fInode->GetVolume()->IsReadOnly())
+		return B_READ_ONLY_DEVICE;
+
 	if (fSmall != NULL) {
-		// TODO: as long as Inode::_AddSmallData() works like it does,
-		// we've got nothing to do here
-		return B_OK;
+		// fs_write_attr() goes on with a write at the start, which replaces
+		// what is in the small_data section in a single transaction
+		if ((openMode & O_REPLACE_ATTRIBUTE) != 0 || fSmall->DataSize() == 0)
+			return B_OK;
+
+		// (the transaction must be started before anything is locked)
+		const uint32 type = fSmall->Type();
+		Put();
+
+		Transaction transaction(fInode->GetVolume(), fInode->BlockNumber());
+
+		size_t length = 0;
+		status_t status = fInode->WriteAttribute(transaction, fName, type, 0,
+			(const uint8*)"", &length, NULL);
+		if (status == B_OK)
+			status = transaction.Done();
+		return status;
 	}
 
 	if (fAttribute != NULL) {
@@ -243,7 +268,7 @@ Attribute::_Truncate()
 		if (status < B_OK)
 			return status;
 
-		transaction.Done();
+		return transaction.Done();
 	}
 
 	return B_OK;

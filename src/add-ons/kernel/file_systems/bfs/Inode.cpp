@@ -1487,8 +1487,9 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 		// initializing the index failed - it will just update the live
 		// queries in this case
 		if (pos < length || (uint64)pos < (uint64)oldLength) {
+			// (an empty attribute has no key)
 			status = index.Update(transaction, name, type, oldData, oldLength,
-				indexBuffer, length, this);
+				length > 0 ? indexBuffer : NULL, length, this);
 			if (status == B_BAD_INDEX)
 				status = B_OK;
 		}

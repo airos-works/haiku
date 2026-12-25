@@ -43,6 +43,7 @@
 #include <disk_device_manager/KDiskSystem.h>
 #include <fd.h>
 #include <file_cache.h>
+#include <file_systems/fs_ops_support.h>
 #include <fs/node_monitor.h>
 #include <KPath.h>
 #include <lock.h>
@@ -11150,8 +11151,13 @@ _user_write_attr(int fd, const char* userAttribute, uint32 type, off_t pos,
 
 	// Try to support the BeOS typical truncation as well as the position
 	// argument
-	int attr = attr_create(fd, NULL, attribute, type,
-		O_CREAT | O_WRONLY | (pos != 0 ? 0 : O_TRUNC), false);
+	int openMode = O_CREAT | O_WRONLY;
+	if (pos == 0) {
+		openMode |= O_TRUNC;
+		if (writeBytes != 0)
+			openMode |= O_REPLACE_ATTRIBUTE;
+	}
+	int attr = attr_create(fd, NULL, attribute, type, openMode, false);
 	if (attr < 0)
 		return attr;
 
