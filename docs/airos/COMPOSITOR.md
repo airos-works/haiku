@@ -487,7 +487,12 @@ copy can overwrite the replacement frame, so the worker queues the same
 damage again when that copy completes. A failed context is destroyed on
 its owning thread. After an EGL startup failure, a software renderer or a
 lost context, GLES can retry after one, five and thirty seconds. A working
-Vulkan fallback takes precedence over those retries.
+Vulkan fallback takes precedence over those retries. After 60 GPU frames
+the next outage gets a fresh retry budget. Where supported, the compositor
+requests EGL reset notification and checks the GL reset status before a
+new frame and on a fence timeout. A confirmed reset lets the compositor
+discard the private render fence. A slow fence with no reset stays pending.
+The separate asynchronous framebuffer copy still needs its callback.
 
 Run `pi_compositor_test` on the board. It presents to a private buffer,
 checks the pixels and row padding at two pitches, moves an equal-sized
@@ -2039,6 +2044,40 @@ statistics and both motion tests. ARM64 QEMU passed the same static
 checks and reached both workspace endpoints, but missed intermediate
 samples during both motion tests, including Show All. Display mapping
 was unavailable in both guests.
+
+### Follow-up on 25 December 2026
+
+The 32% Summit sample was reproducible in the first five seconds after
+four workspace changes. With 150 tabs the server spent 14.70% of a core
+in the application thread and 17.50% in the window thread. The next
+five seconds measured 5.34% and 6.36%. The work drained away at idle.
+Each tab's WebKit visibility filter queried the workspace for the window
+message and for its 286 copies to views. This produced 43,050 visibility
+queries per switch. Counting only the window delivery reduced that to
+150. In a private library test of that change on the Pi, both threads
+used less than 0.05% of a core after the switches. Summit commit
+79bc22c8 applies the change in WebKit. A 48-view test of the actual
+filter on the Pi and X12 counted 2,400 calls before and 48 after, with
+all child notifications preserved.
+
+After the Pi reboot, the physical connector reported no monitor. For
+the 4K runs a separate app_server used the Pi's V3D and Mesa copy path
+with a 3840×2160 memory target, 200% scale and simulated 60 Hz retrace.
+The live image and both captures agreed on the light UI color d8d8d8.
+Three pairs of busy horizontal and vertical tests showed 12 complete
+slides with two GPU compositions each and zero CPU slide frames. The
+first intermediate copy completed 198–243 ms after the switch request
+and the second at 281–326 ms. All interruptions and paired restores
+passed. Overview used five GPU frames and backdrop blur used one.
+The results show intermediate motion on V3D. The slides are still well
+below 60 Hz and these timings exclude physical HDMI scanout.
+
+Both GLES renderer tests kept a real private fence across an injected
+timeout, invalidated it on simulated loss and verified replacement pixels.
+In the private 4K server four separate simulated resets after known fence
+completion each triggered CPU fallback and one successful restart of
+GLES in the same server. Each time the stream reached its endpoint and
+the display palette passed.
 
 ## Verification and next steps
 

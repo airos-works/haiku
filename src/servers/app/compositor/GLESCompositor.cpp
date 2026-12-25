@@ -17,6 +17,7 @@ namespace {
 typedef unsigned int Name;
 typedef void* Handle;
 typedef unsigned int Boolean;
+typedef void (*Proc)();
 enum {
 	GL_VERSION = 0x1f02, GL_RENDERER = 0x1f01, GL_EXTENSIONS = 0x1f03,
 	GL_TEXTURE_2D = 0x0de1, GL_TEXTURE0 = 0x84c0, GL_TEXTURE1 = 0x84c1,
@@ -248,6 +249,18 @@ struct Texture {
 const uint64 kMaxCachedPixels = 32 * 1024 * 1024;
 const uint64 kMaxFramePixels = 10 * 1024 * 1024;
 const bigtime_t kTimeout = 100000;
+
+
+bool
+has_extension(const char* extensions, const char* name)
+{
+	size_t length = strlen(name);
+	for (const char* p = extensions; p && (p = strstr(p, name)); p += length) {
+		if ((p == extensions || p[-1] == ' ') && (!p[length] || p[length] == ' '))
+			return true;
+	}
+	return false;
+}
 } // namespace
 
 
@@ -255,6 +268,8 @@ struct GLESCompositor::Context {
 #define EGL(result, name, ...) result (*name)(__VA_ARGS__) = NULL
 	EGL(Handle, GetDisplay, Handle);
 	EGL(Boolean, Initialize, Handle, int*, int*);
+	EGL(const char*, QueryString, Handle, int);
+	EGL(Proc, GetProcAddress, const char*);
 	EGL(Boolean, BindAPI, Name);
 	EGL(Boolean, ChooseConfig, Handle, const int*, Handle*, int, int*);
 	EGL(Handle, CreateContext, Handle, Handle, Handle, const int*);
@@ -268,6 +283,7 @@ struct GLESCompositor::Context {
 	GL(const unsigned char*, GetString, Name);
 	GL(void, GetIntegerv, Name, int*);
 	GL(Name, GetError);
+	GL(Name, GetGraphicsResetStatus);
 	GL(Name, CreateShader, Name);
 	GL(void, ShaderSource, Name, int, const char* const*, const int*);
 	GL(void, CompileShader, Name);
@@ -340,6 +356,15 @@ struct GLESCompositor::Context {
 	void Bind(Name& texture);
 	bool Mask(int32 size, const uint8* values);
 	bool Draw(const BRegion& region, int op, uint8 alpha);
+	bool CheckForReset()
+	{
+		Name status = GetGraphicsResetStatus ? GetGraphicsResetStatus() : 0;
+		if (status) {
+			debug_printf("app_server: GLES context reset (0x%x)\n", status);
+			failed = true;
+		}
+		return failed;
+	}
 	bool Check()
 	{
 		if (GetError() != 0)
@@ -369,6 +394,8 @@ GLESCompositor::Context::Load()
 	if (!name) return false
 	LOAD(egl, "egl", GetDisplay);
 	LOAD(egl, "egl", Initialize);
+	LOAD(egl, "egl", QueryString);
+	LOAD(egl, "egl", GetProcAddress);
 	LOAD(egl, "egl", BindAPI);
 	LOAD(egl, "egl", ChooseConfig);
 	LOAD(egl, "egl", CreateContext);
@@ -441,20 +468,21 @@ GLESCompositor::Context::Setup()
 	if (!display || !Initialize(display, NULL, NULL) || !BindAPI(0x30a0)
 		|| !ChooseConfig(display, configAttrs, &config, 1, &count) || count != 1)
 		return false;
-	context = CreateContext(display, config, NULL, contextAttrs);
+	// A recovered CSF queue can leave a fence on the old queue that
+	// never signals. Ask for loss notification on drivers that support it.
+	if (has_extension(QueryString(display, 0x3055), "EGL_EXT_create_context_robustness")) {
+		const int resetAttrs[] = {0x3098, 3, 0x3138, 0x31bf, end};
+			// EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_EXT, EGL_LOSE_CONTEXT_ON_RESET_EXT
+		context = CreateContext(display, config, NULL, resetAttrs);
+	}
+	bool notify = context != NULL;
+	if (!context)
+		context = CreateContext(display, config, NULL, contextAttrs);
 	surface = CreatePbufferSurface(display, config, surfaceAttrs);
 	if (!context || !surface || !MakeCurrent(display, surface, surface, context))
 		return false;
 	const char* renderer = (const char*)GetString(GL_RENDERER);
 	const char* extensions = (const char*)GetString(GL_EXTENSIONS);
-	auto supports = [extensions](const char* name) {
-		size_t length = strlen(name);
-		for (const char* p = extensions; p && (p = strstr(p, name)); p += length) {
-			if ((p == extensions || p[-1] == ' ') && (!p[length] || p[length] == ' '))
-				return true;
-		}
-		return false;
-	};
 	if (!renderer)
 		return false;
 	if (strstr(renderer, "llvmpipe") || strstr(renderer, "softpipe")) {
@@ -462,12 +490,20 @@ GLESCompositor::Context::Setup()
 		return false;
 	}
 	retryable = false;
-	if (!supports("GL_EXT_shader_framebuffer_fetch"))
+	if (notify) {
+		if (has_extension(extensions, "GL_KHR_robustness"))
+			GetGraphicsResetStatus = (decltype(GetGraphicsResetStatus))
+				GetProcAddress("glGetGraphicsResetStatusKHR");
+		else if (has_extension(extensions, "GL_EXT_robustness"))
+			GetGraphicsResetStatus = (decltype(GetGraphicsResetStatus))
+				GetProcAddress("glGetGraphicsResetStatusEXT");
+	}
+	if (!has_extension(extensions, "GL_EXT_shader_framebuffer_fetch"))
 		return false;
 	if (buffered) {
 		// Read back only damaged pixels into the normal CPU drawing
 		// buffer. No V3D-specific import or framebuffer ownership here.
-		if (!supports("GL_EXT_read_format_bgra"))
+		if (!has_extension(extensions, "GL_EXT_read_format_bgra"))
 			return false;
 	} else {
 		if (strncmp(renderer, "V3D 4.2", 7) != 0)
@@ -623,7 +659,7 @@ GLESCompositor::CompletedLate(BRegion& damage)
 		// Rendering touches only the private texture. The replacement
 		// CPU frame is already correct. Never present this old image.
 		damage.MakeEmpty();
-		return _Retire(0);
+		return _Retire(0) && !c.failed;
 	}
 	if (!c.lateDamage.CountRects()
 		|| acquire_sem_etc(c.done, 1, B_RELATIVE_TIMEOUT, 0) != B_OK)
@@ -677,7 +713,7 @@ GLESCompositor::Begin(int32 width, int32 height, uint32 generation)
 		c.generation = generation;
 		c.retryAt = 0;
 	}
-	if (c.retryAt > system_time())
+	if (c.retryAt > system_time() || c.CheckForReset())
 		return false;
 	c.serial++;
 	c.uploaded = 0;
@@ -1118,8 +1154,18 @@ GLESCompositor::_Retire(bigtime_t timeout)
 {
 	Context& c = *fContext;
 	Name status = c.ClientWaitSync(c.fence, GL_SYNC_FLUSH_COMMANDS_BIT, timeout * 1000);
-	if (status == GL_TIMEOUT_EXPIRED)
+	return _FinishWait(status, status == GL_TIMEOUT_EXPIRED && c.CheckForReset());
+}
+
+
+bool
+GLESCompositor::_FinishWait(uint32 status, bool reset)
+{
+	// Only this fence protects a private texture. Never retire a pending
+	// framebuffer copy until its own completion callback has run.
+	if (status == GL_TIMEOUT_EXPIRED && !reset)
 		return false;
+	Context& c = *fContext;
 	c.DeleteSync(c.fence);
 	c.fence = NULL;
 	if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED)

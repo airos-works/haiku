@@ -52,6 +52,7 @@ private:
 	friend class GLESCompletionTest;
 	bool _Submit();
 	bool _Retire(bigtime_t timeout);
+	bool _FinishWait(uint32 status, bool reset);
 
 	struct Context;
 	Context* fContext;

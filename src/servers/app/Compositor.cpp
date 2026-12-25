@@ -311,6 +311,7 @@ Compositor::_Run()
 	bool buffered = false;
 	bigtime_t retryAt = B_INFINITE_TIMEOUT;
 	int attempts = 0;
+	uint64 firstFrame = 0;
 	auto retryGLES = [&]() {
 		const bigtime_t delays[] = {1000000, 5000000, 30000000};
 		if (attempts < 3)
@@ -322,6 +323,7 @@ Compositor::_Run()
 		if (gpu && gpu->Init(buffered)) {
 			BAutolock locker(fLock);
 			fGLES = gpu;
+			firstFrame = fStats.gpuFrames;
 			if (attempts > 0)
 				fEffects.recoveredGLES++;
 			debug_printf("app_server: %s GLES compositor ready\n",
@@ -374,6 +376,10 @@ Compositor::_Run()
 			GLESCompositor* retired;
 			{
 				BAutolock locker(fLock);
+				// Independent outages on a working device get a new
+				// retry budget. Keep backing off on repeated early loss.
+				if (fStats.gpuFrames - firstFrame >= 60)
+					attempts = 0;
 				retired = fGLES;
 				fGLES = NULL;
 				fLastDirect = false;

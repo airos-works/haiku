@@ -3600,3 +3600,23 @@ Nine cycles creating and destroying one, two and three contexts on one
 display also preserved distinct colors. The hardware limit is unchanged.
 These runs establish one cause of software fallback. The earlier session
 had no queue counts from which to identify its cause retrospectively.
+
+With Mesa 191ee553 also serving app_server on the RK3588, the desktop
+used one queue. All 23 additional clients drew the expected color in
+hardware. A further probe selected softpipe while all 24 queues were
+in use. After teardown the desktop retained one queue and a new probe
+used Mali again.
+
+In an earlier desktop run, the kernel on hrev60207_3203 logged engine
+error 5 (queue suspend), then a successful runtime recovery. New EGL
+clients could draw. The old compositor stayed at 224 GPU frames as its
+CPU count passed 5,000. Backend selection alone could not detect the
+problem. The compositor now requests reset notification and checks it
+before drawing and when waiting on a timed-out private render fence.
+
+The new 1920×1080 desktop passed all 21 checks in the busy, all and
+effects groups. The counters recorded 105 GPU and zero CPU slide frames,
+23 GPU Overview frames and one GPU blur frame. Another 24 render runs
+with concurrent EGL probes and 12 live client captures passed. The
+renderer test checked a simulated reset and replacement context on Mali.
+The kernel suspend error did not recur during those runs.

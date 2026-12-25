@@ -464,6 +464,19 @@ public:
 		for (int i = 0; i < 128 * 64; ++i)
 			CHECK(output[i] == 0xff2900da);
 		puts("PASS deferred GLES fence, stale frame rejection and recovery");
+
+		// Inject the two responses to a timeout after a real submission.
+		const uint32 timeout = 0x911b; // GL_TIMEOUT_EXPIRED
+		CHECK(gpu.Begin(128, 64, 9));
+		CHECK(gpu.Fill(all, {0, 255, 41, 255}));
+		CHECK(gpu._Submit());
+		CHECK(!gpu._FinishWait(timeout, false));
+		CHECK(gpu.Pending() && !gpu.Failed());
+		CHECK(gpu._FinishWait(timeout, true));
+		CHECK(!gpu.Pending() && gpu.Failed() && gpu.CanRecover());
+		CHECK(!gpu.Present(all, 9, 512, output));
+		CHECK(!gpu.Begin(128, 64, 9));
+		puts("PASS timed-out GLES fence retained until context loss");
 		return 0;
 	}
 };
@@ -492,6 +505,12 @@ test_gles(bool buffered)
 		CHECK(check_blur(gpu, (uint32*)bits) == 0);
 		CHECK(check_resize(gpu, (uint32*)bits) == 0);
 		CHECK(GLESCompletionTest::Run(gpu, (uint32*)bits) == 0);
+	}
+	{
+		GLESCompositor replacement;
+		CHECK(replacement.Init(buffered));
+		CHECK(check(replacement, (uint32*)bits, 333) == 0);
+		puts("PASS replacement GLES context and pixels");
 	}
 	delete_area(area);
 	return 0;
