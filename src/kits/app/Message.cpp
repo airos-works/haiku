@@ -81,6 +81,13 @@ extern "C" {
 //!	The area a large message's fields and data are sent in (_FlattenToArea())
 static const char* const kMessageAreaName = "BMessage data";
 
+/*!	The largest flattened message that is copied through the port. The kernel
+	has buffers of this size at hand for port messages; for larger ones it has
+	to get memory from the system each time, and then making an area is not
+	slower (see port.cpp).
+*/
+static const ssize_t kMaxSizeByPort = 64 * 1024;
+
 
 BBlockCache* BMessage::sMsgCache = NULL;
 port_id BMessage::sReplyPorts[sNumReplyPorts];
@@ -2340,8 +2347,7 @@ BMessage::_SendMessage(port_id port, team_id portOwner, int32 token,
 			return result;
 
 		return toMessage.SendTo(port, token);
-	} else if (fHeader->data_size > B_PAGE_SIZE * 10) {
-		// ToDo: bind the above size to the max port message size
+	} else if (FlattenedSize() > kMaxSizeByPort) {
 		// use message passing by area for such a large message
 		result = _FlattenToArea(&header);
 		if (result != B_OK)
