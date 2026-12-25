@@ -4,7 +4,7 @@
 set -u
 usage()
 {
-	echo "Usage: $0 pi|vulkan|rock|gles|capture [all|gpu|desktop|motion|idle|effects|busy|stream|dpms|chrome] [p95-ms]" >&2
+	echo "Usage: $0 pi|vulkan|rock|gles|capture [all|gpu|desktop|motion|idle|effects|busy|stream|dpms|chrome|observer] [p95-ms]" >&2
 	exit 2
 }
 
@@ -20,7 +20,7 @@ case "$backend" in
 esac
 case "$group" in
 	all|gpu|desktop|motion|idle|effects) ;;
-	busy|dpms|chrome) [ -n "$display" ] && [ -z "$limit" ] || usage ;;
+	busy|dpms|chrome|observer) [ -n "$display" ] && [ -z "$limit" ] || usage ;;
 	stream) [ -n "$display" ] || usage ;;
 	*) usage ;;
 esac
@@ -132,6 +132,9 @@ fi
 if [ "$group" = chrome ]; then
 	run compositor_palette_test "$display"
 	run compositor_chrome_test --stock
+fi
+if [ "$group" = observer ]; then
+	run compositor_transition_test "$display" --observer --require-gpu
 fi
 if [ "$group" = stream ]; then
 	timed compositor_latency_test --stream

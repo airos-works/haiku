@@ -68,7 +68,17 @@ check(GLESCompositor& gpu, uint32* output, int pitch)
 			CHECK(gpu.Corner(BRegion(corner), 255, corner, pass, mask));
 		CHECK(gpu.Finish());
 		CHECK(!gpu.Present(damage, 2, pitch * 4, output));
-		CHECK(gpu.Present(damage, 1, pitch * 4, output));
+		// A direct context may need to publish via the drawing buffer
+		// while a screen observer is active. Alternate both paths.
+		bool readback = gpu.SupportsReadback() && (pass & 1);
+		if (readback) {
+			CHECK(!gpu.Present(damage, 1, pitch * 4, NULL, true));
+			BRegion invalid(damage);
+			invalid.Include(BRect(0, height, 1, height));
+			CHECK(!gpu.Present(invalid, 1, pitch * 4, output, true));
+		}
+		CHECK(gpu.Present(damage, 1, pitch * 4, output, readback));
+		CHECK(!gpu.Present(damage, 1, pitch * 4, output, !readback));
 		for (int y = 0; y < height; y++) {
 			for (int x = 0; x < pitch; x++) {
 				uint32 expected = 0x5a5a5a5a;

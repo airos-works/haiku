@@ -58,6 +58,82 @@ struct Sample {
 };
 
 
+// A screen-sharing client makes the compositor keep the drawing buffer
+// current. Check the initial copy and subsequent damage independently
+// of the display mapping. Stop before the interruption and Show All.
+class Observer {
+public:
+	~Observer() { Stop(); }
+
+	bool Start()
+	{
+		uint64 bytes = uint64(sDisplay.Width()) * sDisplay.Height() * 4;
+		if (!bytes || bytes > kMaxTransitionPixels * 4)
+			return false;
+		fArea = create_area("observed desktop", &fBits, B_ANY_ADDRESS,
+			(bytes + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1),
+			B_NO_LOCK, B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
+		if (fArea < 0)
+			return false;
+		BPrivate::AppServerLink link;
+		link.StartMessage(AS_SCREEN_OBSERVER_START);
+		int32 status;
+		fActive = link.FlushWithReply(status) == B_OK && status == B_OK;
+		return fActive;
+	}
+
+	bool Check(uint32 marker, int32 full) const
+	{
+		if (!fActive || !sDisplay.Unchanged())
+			return false;
+		BPrivate::AppServerLink link;
+		link.StartMessage(AS_SCREEN_OBSERVER_READ);
+		link.Attach<area_id>(fArea);
+		link.Attach<int32>(sDisplay.Width() * 4);
+		int32 status, width, height;
+		if (link.FlushWithReply(status) != B_OK || status != B_OK
+			|| link.Read<int32>(&width) != B_OK || link.Read<int32>(&height) != B_OK
+			|| width != (int32)sDisplay.Width() || height != (int32)sDisplay.Height())
+			return false;
+
+		int32 count = 0;
+		for (int32 y = 0; y < height; y += sStep) {
+			const uint32* row = (const uint32*)fBits + y * width;
+			for (int32 x = 0; x < width; x += sStep) {
+				uint32 pixel = row[x] & 0xffffff;
+				if (pixel == marker)
+					count++;
+				if ((pixel == marker) != (sDisplay.Pixel(x, y) == marker))
+					return false;
+			}
+		}
+		return count == full && count > 0;
+	}
+
+	bool Stop()
+	{
+		bool stopped = true;
+		if (fActive) {
+			BPrivate::AppServerLink link;
+			link.StartMessage(AS_SCREEN_OBSERVER_STOP);
+			int32 status;
+			stopped = link.FlushWithReply(status) == B_OK && status == B_OK;
+			fActive = false;
+		}
+		if (fArea >= 0) {
+			delete_area(fArea);
+			fArea = -1;
+		}
+		return stopped;
+	}
+
+private:
+	area_id fArea = -1;
+	void* fBits = NULL;
+	bool fActive = false;
+};
+
+
 // One tiled desktop across both workspaces and one large, newly exposed
 // window on return. Keep the green channel distinct from the test colors.
 static BWindow*
@@ -231,7 +307,7 @@ check_show_all(BScreen& screen, BRect frame, int32 workspace)
 int
 main(int argc, char** argv)
 {
-	bool display = false, piOnly = false, vertical = false, busy = false;
+	bool display = false, piOnly = false, vertical = false, busy = false, observeScreen = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--rpi-display") == 0)
 			piOnly = true;
@@ -241,11 +317,13 @@ main(int argc, char** argv)
 			vertical = true;
 		else if (strcmp(argv[i], "--busy") == 0)
 			busy = true;
+		else if (strcmp(argv[i], "--observer") == 0)
+			observeScreen = true;
 		else if (strcmp(argv[i], "--require-gpu") == 0)
 			sRequireGPU = true;
 		else {
 			fprintf(stderr, "Usage: %s [--display | --rpi-display] [--vertical] "
-				"[--busy] [--require-gpu]\n", argv[0]);
+				"[--busy] [--observer] [--require-gpu]\n", argv[0]);
 			return 1;
 		}
 	}
@@ -267,7 +345,7 @@ main(int argc, char** argv)
 	bool slide = width * height <= kMaxTransitionPixels;
 	CompositorEffectStats before;
 	if ((sRequireGPU && (!slide || !sDisplay.Mapped() || !read_effect_stats(before)))
-		|| (busy && !slide))
+		|| (busy && !slide) || (observeScreen && (!slide || !sDisplay.Mapped())))
 		return 77;
 	frame.InsetBy(70, 80);
 	// Leave room for a login notification above the pattern, without
@@ -335,6 +413,8 @@ main(int argc, char** argv)
 	settle(400000);
 	int32 full = sample(screen).red;
 	int32 row = sDisplay.Mapped() ? full : sample(screen, sRow).red;
+	Observer observer;
+	bool observed = !observeScreen || (observer.Start() && observer.Check(0xe31f2a, full));
 	bool success = full > 0 && (!sRequireGPU || read_effect_stats(before));
 	red->Minimize(true);
 	success &= observe(screen, "minimize", full, row, false, false);
@@ -345,9 +425,17 @@ main(int argc, char** argv)
 	activate_workspace(second);
 	success &= observe(screen, "forward", full, row, false, true, slide);
 	success &= check_gpu(before, "forward", true);
+	if (observeScreen)
+		observed &= observer.Check(0x2a1fe3, full);
 	activate_workspace(first);
 	success &= observe(screen, "back", full, row, true, true, slide);
 	success &= check_gpu(before, "back", true);
+	if (observeScreen) {
+		observed &= observer.Check(0xe31f2a, full);
+		observed &= observer.Stop();
+		printf("%s screen observer and displayed workspace colors\n", observed ? "PASS" : "FAIL");
+		success &= observed;
+	}
 
 	activate_workspace(second);
 	snooze(70000);

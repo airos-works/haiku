@@ -2351,9 +2351,18 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 	// new view update join its CPU flush. Submitting to GLES here can
 	// cost a second blank after waiting for the first copy to finish.
 	bool joinFlush = fNextDirectPoll != 0 && !fTransition.Active() && !overview;
-	if (!gpu.Buffered()
-		&& !fDesktop->HWInterface()->CanPresentDirect(generation, joinFlush, damage, NULL))
-		return false;
+	bool buffered = gpu.Buffered();
+	HWInterface* interface = fDesktop->HWInterface();
+	if (!buffered && !interface->CanPresentDirect(generation, joinFlush, damage, NULL)) {
+		// No usable direct target (e.g. software cursor, screen observer
+		// or no active output). Keep rendering on GLES, and let the
+		// ordinary flush publish the drawing buffer. A temporarily busy
+		// direct target still takes the short CPU path above.
+		if (!gpu.SupportsReadback()
+			|| (joinFlush && interface->CanPresentDirect(generation, false, damage, NULL)))
+			return false;
+		buffered = true;
+	}
 
 	uint64 pixels = 0;
 	for (int32 i = 0; i < damage.CountRects(); i++) {
@@ -2374,7 +2383,7 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 	// Buffered GLES must read the result back as well. Keep short
 	// ordinary redraws on the same path as buffered Vulkan, including
 	// both halves of a small resize while the client repaints.
-	uint64 minimum = gpu.Buffered() ? 256 * 256 : 128 * 128;
+	uint64 minimum = buffered ? 256 * 256 : 128 * 128;
 	if ((!transformed && pixels < minimum) || (!slide && pixels > budget))
 		return false;
 	uint32 commands = 0;
@@ -2382,7 +2391,7 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 		fReason = CompositorStats::kRender;
 		return gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), generation)
 			&& fOverview.Draw(fBandTarget, *overview, damage, NULL, commands, &gpu)
-			&& _FinishGLES(damage, generation);
+			&& _FinishGLES(damage, generation, buffered);
 	}
 	if (!slide && zoom && fTransition.SourcePixels(scaled) > kMaxTransitionPixels)
 		return false;
@@ -2532,17 +2541,18 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 			return false;
 	}
 	return fTransition.Draw(fBandTarget, scaled, NULL, commands, NULL, &gpu)
-		&& _FinishGLES(damage, generation);
+		&& _FinishGLES(damage, generation, buffered);
 }
 
 
 bool
-Compositor::_FinishGLES(const BRegion& damage, uint32 generation)
+Compositor::_FinishGLES(const BRegion& damage, uint32 generation, bool buffered)
 {
 	if (!fGLES->Finish())
 		return false;
-	if (fGLES->Buffered()) {
-		if (!fGLES->Present(damage, generation, fBandTarget->BytesPerRow(), fBandTarget->Bits()))
+	if (buffered) {
+		if (!fGLES->Present(damage, generation, fBandTarget->BytesPerRow(),
+				fBandTarget->Bits(), true))
 			return false;
 		fLastDirect = false;
 	} else {

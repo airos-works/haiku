@@ -346,6 +346,7 @@ struct GLESCompositor::Context {
 	Handle fence = NULL;
 	BRegion lateDamage;
 	bool buffered = false;
+	bool supportsReadback = false;
 	bool retryable = false;
 	bool failed = false, ready = false, imported = false;
 	sem_id done = -1;
@@ -500,10 +501,11 @@ GLESCompositor::Context::Setup()
 	}
 	if (!has_extension(extensions, "GL_EXT_shader_framebuffer_fetch"))
 		return false;
+	supportsReadback = has_extension(extensions, "GL_EXT_read_format_bgra");
 	if (buffered) {
 		// Read back only damaged pixels into the normal CPU drawing
 		// buffer. No V3D-specific import or framebuffer ownership here.
-		if (!has_extension(extensions, "GL_EXT_read_format_bgra"))
+		if (!supportsReadback)
 			return false;
 	} else {
 		if (strncmp(renderer, "V3D 4.2", 7) != 0)
@@ -619,6 +621,13 @@ bool
 GLESCompositor::Buffered() const
 {
 	return fContext->buffered;
+}
+
+
+bool
+GLESCompositor::SupportsReadback() const
+{
+	return fContext->supportsReadback;
 }
 
 
@@ -1176,21 +1185,25 @@ GLESCompositor::_FinishWait(uint32 status, bool reset)
 
 
 bool
-GLESCompositor::Present(const BRegion& damage, uint32 generation, uint32 pitch, void* destination)
+GLESCompositor::Present(const BRegion& damage, uint32 generation, uint32 pitch, void* destination,
+	bool readback)
 {
 	Context& c = *fContext;
 	if (!c.ready || c.failed || generation != c.generation || pitch < uint32(c.width) * 4
 		|| pitch % 4 || damage.CountRects() <= 0 || damage.CountRects() > 256)
 		return false;
+	clipping_rect bounds = damage.FrameInt();
+	if (bounds.left < 0 || bounds.top < 0 || bounds.right >= c.width || bounds.bottom >= c.height)
+		return false;
+	if ((c.buffered || readback) && (!destination || !c.supportsReadback))
+		return false;
 	c.ready = false;
-	if (c.buffered) {
-		if (!destination)
-			return false;
+	if (c.buffered || readback) {
+		// The display can replace its drawing buffer on the next mode
+		// change. Complete all writes while the caller holds the lock.
 		c.PixelStorei(GL_PACK_ROW_LENGTH, pitch / 4);
 		for (int32 i = 0; i < damage.CountRects(); i++) {
 			clipping_rect r = damage.RectAtInt(i);
-			if (r.left < 0 || r.top < 0 || r.right >= c.width || r.bottom >= c.height)
-				return false;
 			uint8* pixels = (uint8*)destination + size_t(r.top) * pitch + r.left * 4;
 			c.ReadPixels(r.left, r.top, r.right - r.left + 1, r.bottom - r.top + 1,
 				GL_BGRA_EXT, GL_UNSIGNED_BYTE, pixels);
@@ -1212,8 +1225,6 @@ GLESCompositor::Present(const BRegion& damage, uint32 generation, uint32 pitch, 
 	};
 	for (int32 i = 0; i < damage.CountRects(); i++) {
 		clipping_rect r = damage.RectAtInt(i);
-		if (r.left < 0 || r.top < 0 || r.right >= c.width || r.bottom >= c.height)
-			return false;
 		// On V3D the aligned copy can leave an entire rectangle stale
 		// when it reaches the bottom of a 2160-line buffer. Send the
 		// last row through the edge copy in the same submission. If the

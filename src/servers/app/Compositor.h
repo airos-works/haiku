@@ -171,7 +171,8 @@ private:
 			bool				_DrawGLES(const BRegion& damage,
 									const DesktopTransition::ScaledLayers& scaled,
 									const std::vector<Window*>* overview = NULL);
-			bool				_FinishGLES(const BRegion& damage, uint32 generation);
+			bool				_FinishGLES(const BRegion& damage, uint32 generation,
+									bool buffered);
 			bool				_DrawVulkan(const BRegion& damage,
 									const DesktopTransition::ScaledLayers& scaled);
 			bool				_FinishVulkan(const BRegion& damage, uint32 commands);

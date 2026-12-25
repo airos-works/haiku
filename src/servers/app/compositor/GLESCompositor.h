@@ -20,6 +20,7 @@ public:
 
 	bool Init(bool buffered = false);
 	bool Buffered() const;
+	bool SupportsReadback() const;
 	uint64 ResidentBytes() const;
 	bool Begin(int32 width, int32 height, uint32 generation);
 	void SetOffset(BPoint offset);
@@ -41,7 +42,7 @@ public:
 		size_t count, uint8 alpha, rgb_color color, bool glow);
 	bool Finish();
 	bool Present(const BRegion& damage, uint32 generation, uint32 pitch,
-		void* destination = NULL);
+		void* destination = NULL, bool readback = false);
 	bool Failed() const;
 	bool CanRecover() const;
 	bool Pending() const;
