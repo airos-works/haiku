@@ -37,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "ElfImage.h"
 #include "ElfSymbolPatcher.h"
@@ -96,8 +97,13 @@ ElfSymbolPatchInfo::Entry::Patch(void* newAddress)
 {
 //printf("ElfSymbolPatchInfo::Entry::Patch(): patching %ld addresses\n",
 //fPatchTargetCount);
-	for (int i = 0; i < fPatchTargetCount; i++)
-		*fPatchTargets[i] = newAddress;
+	for (int i = 0; i < fPatchTargetCount; i++) {
+		// The runtime loader has made the table read-only (PT_GNU_RELRO).
+		const addr_t page = (addr_t)fPatchTargets[i]
+			& ~(addr_t)(B_PAGE_SIZE - 1);
+		if (mprotect((void*)page, B_PAGE_SIZE, PROT_READ | PROT_WRITE) == 0)
+			*fPatchTargets[i] = newAddress;
+	}
 }
 
 // constructor
