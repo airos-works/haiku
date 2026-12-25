@@ -4,7 +4,7 @@
 set -u
 usage()
 {
-	echo "Usage: $0 pi|vulkan|rock|gles|capture [all|gpu|desktop|motion|idle|effects|busy|stream|dpms|chrome|observer] [p95-ms]" >&2
+	echo "Usage: $0 pi|vulkan|rock|gles|capture [all|gpu|desktop|motion|idle|effects|busy|stream|large|dpms|chrome|observer] [p95-ms]" >&2
 	exit 2
 }
 
@@ -21,7 +21,7 @@ esac
 case "$group" in
 	all|gpu|desktop|motion|idle|effects) ;;
 	busy|dpms|chrome|observer) [ -n "$display" ] && [ -z "$limit" ] || usage ;;
-	stream) [ -n "$display" ] || usage ;;
+	stream|large) [ -n "$display" ] || usage ;;
 	*) usage ;;
 esac
 if [ "$backend" = capture ]; then
@@ -62,7 +62,8 @@ timed()
 	# Scan every workload, including the worst one. Missing measurements
 	# cannot satisfy a budget, even if the executable exited successfully.
 	if ! printf '%s\n' "$output" | awk -v limit="$limit" -v test="$1" -v group="$group" '
-		group == "stream" && / at 60 Hz: / {
+		BEGIN { stream = group == "stream" || group == "large" }
+		stream && / at 60 Hz: / {
 			# A run that drops updates can have short gaps between
 			# the few frames it did display. Check both quantities.
 			name = $1 " " $2
@@ -81,7 +82,7 @@ timed()
 				bad = 1
 			}
 		}
-		group != "stream" && /samples, median/ {
+		!stream && /samples, median/ {
 			for (i = 1; i < NF; i++) {
 				if ($i != "p95" || $(i+1) !~ /^[0-9]+[.][0-9]+$/) continue
 				n++
@@ -92,7 +93,7 @@ timed()
 			}
 		}
 		END {
-			if (n != (group == "stream" ? 4 : (test == "pi_compositor_test" ? 1 : 3))) {
+			if (n != (stream ? 4 : (test == "pi_compositor_test" ? 1 : 3))) {
 				print "FAIL missing p95 measurements"
 				bad = 1
 			}
@@ -139,6 +140,9 @@ fi
 if [ "$group" = stream ]; then
 	timed compositor_latency_test --stream
 	timed compositor_latency_test --stream --small-peer 370
+fi
+if [ "$group" = large ]; then
+	timed compositor_latency_test --stream --large
 fi
 # Only an explicit dpms request may power down the display.
 if [ "$group" = dpms ]; then

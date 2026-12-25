@@ -4,8 +4,8 @@
 
 // Time a synthetic event from posting to this window until its marker
 // reaches the published display buffer. No global input, screenshots or
-// forced compositor flushes in the timed path. Run unobscured on i915 or
-// amdgpu_kms or rpi_display. --capture checks the workload on QEMU without timing it.
+// forced compositor flushes in the timed path. Run unobscured on a mapped
+// display. --capture checks the workload on QEMU without timing it.
 #include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +23,7 @@
 
 
 static BPoint sOrigin(48, 64);
+static BPoint sExtent(255, 105);
 static const BRect kMarker(8, 8, 17, 17);
 static const int kStep = 16;
 static const int kStreamSteps = 60;
@@ -139,7 +140,8 @@ class Ruler : public BView {
 public:
 	Ruler()
 		:
-		BView(BRect(160, 84, 239, 99), "ruler", B_FOLLOW_RIGHT | B_FOLLOW_TOP, B_WILL_DRAW)
+		BView(BRect(sExtent.x - 95, 84, sExtent.x - 16, 99), "ruler",
+			B_FOLLOW_RIGHT | B_FOLLOW_TOP, B_WILL_DRAW)
 	{
 		SetViewColor(B_TRANSPARENT_COLOR);
 	}
@@ -159,7 +161,7 @@ class TestWindow : public BWindow {
 public:
 	explicit TestWindow(bool stream)
 		:
-		BWindow(BRect(sOrigin, sOrigin + BPoint(255, 105)), "Compositor latency",
+		BWindow(BRect(sOrigin, sOrigin + sExtent), "Compositor latency",
 			B_NO_BORDER_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
 			B_AVOID_FOCUS | B_NO_WORKSPACE_ACTIVATION)
 	{
@@ -181,7 +183,7 @@ public:
 			return;
 		}
 		if (message->what == kResize) {
-			ResizeTo(255 + sequence, 105);
+			ResizeTo(sExtent.x + sequence, sExtent.y);
 			return;
 		}
 		fView->sequence = sequence;
@@ -266,7 +268,7 @@ stream(TestWindow* window, const Scanout& output)
 			: what == B_MOUSE_MOVED ? "window move" : what == kResize ? "window resize"
 			: "scroll redraw";
 		BPoint sample = sOrigin + (what == B_MOUSE_MOVED || what == kResize
-			? BPoint(230.5f, 90) : BPoint(12, 12));
+			? BPoint(sExtent.x - 24.5f, 90) : BPoint(12, 12));
 		std::vector<bigtime_t> times, gaps;
 		bigtime_t late = 0;
 		// Each pass ends just after a published frame. Vary the start
@@ -392,8 +394,13 @@ main(int argc, char** argv)
 	bool capture = false;
 	bool idle = false;
 	bool streaming = false;
+	bool large = false;
 	BRect peerFrame;
 	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--large") == 0) {
+			large = true;
+			continue;
+		}
 		if (strcmp(argv[i], "--stream") == 0) {
 			streaming = true;
 			continue;
@@ -409,7 +416,7 @@ main(int argc, char** argv)
 		bool small = strcmp(argv[i], "--small-peer") == 0;
 		bool peer = small || strcmp(argv[i], "--peer") == 0;
 		if ((!peer && strcmp(argv[i], "--x") != 0) || i + 1 == argc) {
-			fprintf(stderr, "Usage: %s [--capture | --idle | --stream] [--x left] "
+			fprintf(stderr, "Usage: %s [--capture | --idle | --stream] [--large] [--x left] "
 				"[--peer left | --small-peer left]\n", argv[0]);
 			return 1;
 		}
@@ -428,7 +435,14 @@ main(int argc, char** argv)
 		fprintf(stderr, "--stream requires a display and cannot use --idle or --capture.\n");
 		return 1;
 	}
-	BRect test(sOrigin, sOrigin + BPoint(255 + (streaming ? kStreamSteps : kStep), 105));
+	if (large) {
+		if (idle) {
+			fprintf(stderr, "--idle has no test window to enlarge.\n");
+			return 1;
+		}
+		sExtent.Set(799, 599);
+	}
+	BRect test(sOrigin, sOrigin + sExtent + BPoint(streaming ? kStreamSteps : kStep, 0));
 	if (!screen.Frame().Contains(test) || (peerFrame.IsValid()
 			&& (!screen.Frame().Contains(peerFrame) || peerFrame.Intersects(test)))) {
 		fprintf(stderr, "Place the windows fully on screen without overlap.\n");
