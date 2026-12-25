@@ -1914,16 +1914,24 @@ rectangles in stable buffers the renderer checks every pixel before
 substituting a uniform clear for an upload. A workspace snapshot's
 allocation is reusable for five seconds. Every switch repaints the
 entire allocation. Display changes and memory pressure release it.
+On a direct V3D desktop larger than 1920×1080, with slides enabled,
+a minimize or close can also use this allocation. Reserve it when
+the window crop covers at least three quarters of the desktop or a
+spare is already available. Copy and sample only the window crop
+at the desktop row pitch. The limit stays at one 8-megapixel buffer.
 
 At up to 1920×1080 the GLES compositor can wait two refreshes for the
 focused window to paint. On larger desktops it releases the locks between
 attempts for up to 210 ms, or 315 ms if the buffer is still missing.
-Direct V3D can use the first wait to prepare outgoing tiles from the
-immutable snapshot. Before drawing it checks incoming window locks and
-retries brief conflicts. A persistent conflict sends the frame to the
-CPU. If setup took 210 to just under
-420 ms, start at the midpoint. After a longer stall, go directly to the
-destination. An upload or presentation in progress can finish later.
+Direct V3D can use the first two waits to prepare outgoing tiles from
+the immutable snapshot. Before drawing it checks incoming window locks.
+A V3D slide can retry six times, with up to 15.75 ms of scheduled
+delay outside the locks. Ordinary draws keep their four short retries.
+A persistent conflict sends the frame to the CPU. If setup took 210
+to just under 420 ms, start at the midpoint.
+After a longer stall, go directly to the destination. When less than
+a quarter of the previous step remains, draw the destination with its
+normal decorations. An upload or presentation in progress can finish later.
 
 Use `compositor-regression.sh pi busy` or the equivalent `rock` or
 `vulkan` command on an unobscured, mapped desktop with effect counters.
@@ -2080,6 +2088,23 @@ used less than 0.05% of a core after the switches. Summit commit
 79bc22c8 applies the change in WebKit. A 48-view test of the actual
 filter on the Pi and X12 counted 2,400 calls before and 48 after, with
 all child notifications preserved.
+Summit's `tools/test-engine-workspace-visibility.py` builds the filter
+from the pinned engine patch. Both versions reproduced those counts
+on the Pi 4, X12, Rock 5 and both QEMU architectures. Move, resize,
+minimize and restore still produced one check per tab.
+
+A second test used a separate profile on the Pi and checked that Summit
+had opened all 150 tabs. The figures below combine the two app_server
+threads for that instance only. Each column is a five-second sample,
+as a percentage of one core. All three samples before the switches
+read zero. The private library counted workspace queries with and
+without the duplicate checks. The installed WebKit was unchanged.
+
+| After four switches | 0–5 s | 5–10 s | 10–15 s |
+| --- | ---: | ---: | ---: |
+| Installed Summit | 17.00 | 24.75 | 0.00 |
+| With query counters | 16.75 | 24.59 | 0.00 |
+| With counters and one check per tab | 0.00 | 0.00 | 0.00 |
 
 After the Pi reboot, the physical connector reported no monitor. For
 the 4K runs a separate app_server used the Pi's V3D and Mesa copy path
@@ -2464,13 +2489,13 @@ runs the median delay to the first marker fell from 47.2 to 28.7 ms.
 The number of displayed markers rose from 3,830 to 3,838 of 3,840.
 The largest p95 display interval rose from 16.86 to 17.28 ms.
 
-On direct V3D displays larger than 1920×1080 the compositor can prepare
+On direct V3D displays larger than 1920×1080 the first version prepared
 tiles of the old desktop during the first wait for the focused window.
-It checks the 16.67 ms budget between tiles. Drawing still checks the
+It checked the 16.67 ms budget between tiles. Drawing still checks the
 actual crop, snapshot revision and display generation. If an incoming
-window is busy, the compositor drops the locks and retries the same
+window was busy, this build dropped the locks and retried the same
 position up to four times, with 3.75 ms of scheduled delay in total.
-It can still draw on the CPU after the last attempt. A synchronous
+It could still draw on the CPU after the last attempt. A synchronous
 capture never waits for these retries.
 
 The Pi 4 ran V3D on a 3840×2160 memory framebuffer at 200% scale with
@@ -2546,6 +2571,72 @@ panel pixels matched. The 144 capture and display pairs passed,
 as did two runs of 48 pairs and 120 concurrent captures each.
 The live stream showed 957 of 960 markers with a maximum p95 interval
 of 16.89 ms. Both architectures passed the QEMU smoke tests.
+
+### Reusing a snapshot on the Pi 4, 25 December 2026
+
+The 3840×2160 V3D test above used a separate desktop at 200% scale
+with simulated retrace. The same 33,177,600-byte allocation survived a
+minimize, both directions of a slide and Show All. After 5.4 idle
+seconds the count of desktop-sized buffers returned from four to three.
+In the busy scene the median time to finish the outgoing snapshot
+fell from 37 ms in 12 switches to 21 ms in 16 switches.
+
+The compositor also tried preparing outgoing tiles on the second wait,
+with its own 16.67 ms budget. That shortened the first two steps, but
+11 of 12 busy switches then drew one more intermediate frame for just
+5–22 pixels of remaining travel. The median time from request to
+composing the destination rose from 295.5 to 351 ms. Skipping this
+last step near the end of the easing curve brought it back to 294 ms.
+
+| Scene | Switches | First presentation | Second presentation | GPU slide frames | CPU slide frames |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Two extra backgrounds | 20 | 197 ms | 274 ms | 40 | 0 |
+| Ordinary windows | 12 | 146 ms | 201.5 ms | 35 | 0 |
+
+The times are medians from the switch request to the end of each copy.
+With a screen observer, all eight additional switches showed motion
+and used 16 GPU slide frames, zero CPU. The observer test saw its
+first mixed sample at 201–230 ms. The busy tests also used 37, 30 and
+30 GPU frames for minimize, restore and Show All, with zero CPU frames.
+
+The normal Deskbar ran on the separate desktop with a different
+application signature and its own settings. After horizontal and
+vertical switches and a switch with screen observation, the stock
+palette check matched 82,080 Deskbar pixels, 15,000 title tab pixels
+and 38,544 panel pixels on each pass. The physical HDMI ports remained
+disconnected during these tests.
+
+The two large windows displayed 2,874 of 2,880 movement, scrolling
+and resizing markers. The highest p95 gap was 17.70 ms. All four
+partial exposure tests passed across 501,999,744 pixels. With the same
+slide timing the six busy and observed switches on the X12, Rock 5
+and isolated GTX 1070 used 66, 66 and 71 GPU frames respectively,
+with zero CPU slide frames. The X12 passed three display sleep cycles,
+a scale change and suspend to idle.
+
+On the live Pi at 1280×480 with Summit running and both ports
+disconnected, 28 switches produced 319 GPU and four CPU slide frames.
+One CPU frame appeared in a mixed run of 12 switches and three more
+in 16 with a screen observer. The server recorded one busy buffer
+and no synchronous capture in each affected interval.
+
+The V3D slide retry limit now includes delays of 4 and 8 ms if the
+first four attempts to reacquire the buffers fail. In the isolated
+4K test, six forced misses per position produced 48 retries followed
+by eight GPU frames and zero CPU slide frames. The same injection
+had previously exhausted the retry limit. Seven forced misses per
+position now produced 60 retries followed by ten CPU slide frames.
+Both tests passed horizontal, vertical and interrupted switches.
+
+After restarting the live Pi at the same 1280×480 with Summit open,
+the 12 mixed and 16 observed switches used 139 and 183 GPU frames
+respectively, with zero CPU slide frames. The first mixed samples
+took 42.3–108.0 ms. All 33,686 stable Deskbar, title and panel
+pixels matched and the stock palette checks passed. The change is
+specific to workspace slides. The 14 minimize operations still used
+three CPU frames alongside 150 GPU frames. Restore and Show All
+each used 140 GPU and zero CPU frames. Both QEMU architectures passed
+the horizontal, vertical, resize and effects checks.
 
 ## Verification and next steps
 

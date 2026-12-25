@@ -3719,3 +3719,12 @@ four switches. The two switches with `rock observer 300` took 52 and
 75 ms. Each had 11 or 12 GPU slide frames and zero CPU slide frames.
 The preloading of outgoing tiles on large direct V3D displays does not
 run on this buffered Mali desktop.
+
+With the new slide end timing, four busy and two observed switches
+showed their first mixed samples after 66.7–91.9 ms. All 66 slide
+frames used the GPU. All 28 desktop checks passed, including 28,016
+matching Deskbar, title and panel pixels. Three runs with and without
+the direct client showed 5,746 of 5,760 markers and the larger window
+showed 958 of 960. The largest p95 gap was 16.86 ms. The pressure
+test again reached 23 native clients alongside the compositor and
+returned to one queue after release.
