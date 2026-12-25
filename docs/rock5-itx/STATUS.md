@@ -3656,3 +3656,11 @@ captures passed. With one queue in use by the desktop, 23 simultaneous
 clients rendered the expected color on Mali. A further client at the
 24-queue limit used softpipe. Once the clients exited only the desktop
 queue remained and a fresh probe used Mali again.
+
+On the restore update the live Mali desktop again passed all 28 checks.
+In the two busy transition tests, both restores used ten GPU frames
+each and both paired restores used nine. No restore used a CPU frame.
+Resize pacing still varies with event timing. In the first of three
+stream runs, resizing beside a direct window showed 222 of 240
+updates with a 33.30 ms p95 gap. The two subsequent runs passed every
+workload at or below 16.86 ms. This remains a missed-frame case.

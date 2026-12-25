@@ -2251,6 +2251,30 @@ override. With natural timing all eight subsequent observer runs
 passed. Sixteen switches showed two GPU compositions apiece and no
 CPU slide frames. The test still requires the endpoint by 750 ms.
 
+### Restoring a window during its first paint, 25 December 2026
+
+The decorator can mark a restored window's buffer ready before the
+client finishes painting. At 4K the compositor sometimes tried to
+upload it while its painter held the lock, even though the first zoom
+step was completely transparent. The compositor now skips transparent
+sources and counts a scale only when drawing a snapshot or a live
+scaled layer. It gives a new restore up to 90 ms for the first paint.
+A group already moving keeps its own clocks. While the restore is
+invisible, the GLES worker can defer up to five ticks within that
+budget. It releases the display lock and carries all damage forward.
+Synchronous captures still draw immediately.
+
+The isolated Pi server used V3D at 3840×2160 and 200% scale with a
+screen observer and simulated retrace. In eight runs with transparent
+uploads removed, the first visible composite finished in a median of
+265 ms after the first restore preparation. Deferring empty redraws
+and allowing the painter to finish lowered that to 143.5 ms. The
+number of visible scaling frames rose from 12 to 24 across eight
+restores. All 24 were GPU frames. The 16 workspace switches used 32
+GPU frames and no CPU frames. In separate busy tests both axes passed
+minimize, restore, interruption and paired Show All. The live Rock 5
+also passed all of these, with ten GPU frames for each restore.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
