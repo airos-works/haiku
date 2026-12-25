@@ -23,7 +23,10 @@ public:
 	uint64 ResidentBytes() const;
 	bool Begin(int32 width, int32 height, uint32 generation);
 	void SetOffset(BPoint offset);
+	static const int32 kSlideTile = 512;
 	bool Slide(const void* pixels, uint32 stride, uint64 revision, BPoint origin);
+	bool OpaqueTile(int64 key, BRect frame, const void* pixels, uint32 stride,
+		uint64 revision, BRect crop);
 	bool Fill(const BRegion& region, rgb_color color);
 	bool Surface(int64 key, BRect frame, const void* pixels, uint32 stride,
 		uint64 revision, uint64 base, BRect changes, BRect crop = BRect(),

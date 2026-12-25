@@ -32,6 +32,7 @@
 #include "compositor/BackdropBlur.h"
 #include "compositor/DirectScan.h"
 #include "compositor/GLESCompositor.h"
+#include "compositor/TransitionLimits.h"
 #include "compositor/VulkanCompositor.h"
 
 
@@ -275,6 +276,8 @@ Compositor::DisplaysChanged()
 		fGPU->DiscardScanout();
 
 	fTransition.Cancel();
+	fTransition.Trim();
+	fSnapshotTrimAt = B_INFINITE_TIMEOUT;
 	fOverview.DisplaysChanged();
 	fSnapPreview = BRect();
 	fSwitcherFrame = BRect();
@@ -386,7 +389,7 @@ Compositor::_Run()
 			}
 			wait = std::min(wait, std::max<bigtime_t>(0, retryAt - system_time()));
 		}
-		bigtime_t trimAt = fTrimAt.load();
+		bigtime_t trimAt = std::min(fTrimAt.load(), fSnapshotTrimAt.load());
 		if (trimAt != B_INFINITE_TIMEOUT)
 			wait = std::min(wait, std::max<bigtime_t>(0, trimAt - system_time()));
 		status_t status = acquire_sem_etc(fWakeSem, 1, B_RELATIVE_TIMEOUT, wait);
@@ -397,9 +400,14 @@ Compositor::_Run()
 
 		// The desktop may have requested immediate cleanup while we
 		// slept. Ordinary CPU draws leave the idle deadline unchanged.
-		trimAt = fTrimAt.load();
+		trimAt = std::min(fTrimAt.load(), fSnapshotTrimAt.load());
 		if (trimAt != B_INFINITE_TIMEOUT && system_time() >= trimAt) {
 			BAutolock locker(fLock);
+			// Continued GPU use should not retain a workspace snapshot.
+			if (fSnapshotTrimAt <= trimAt || fTrimAt == 0) {
+				fTransition.Trim();
+				fSnapshotTrimAt = B_INFINITE_TIMEOUT;
+			}
 			// A synchronous capture or bitmap copy may have reset the
 			// deadline while we slept. Both update it under this lock.
 			if (fTrimAt == trimAt) {
@@ -479,6 +487,8 @@ Compositor::_FallbackToCPU()
 {
 	_RetireGPU(fGPU);
 	fGPU = NULL;
+	fTransition.Trim();
+	fSnapshotTrimAt = B_INFINITE_TIMEOUT;
 	fTrimAt = B_INFINITE_TIMEOUT;
 	_DiscardPending();
 	fPendingRetrace = -1;
@@ -1899,9 +1909,12 @@ Compositor::SwitchWorkspace(int32 destination)
 	}
 	// The old workspace releases its buffers during the switch. Assemble
 	// it once from the backing stores, never from a stale display mirror.
-	RenderingBuffer* snapshot = fTransition.StartWorkspace(fDesktop, destination);
+	RenderingBuffer* snapshot = fTransition.StartWorkspace(fDesktop, destination,
+		fGLES != NULL);
 	if (snapshot == NULL)
 		return;
+	if (fGLES)
+		fSnapshotTrimAt = system_time() + kIdleTrimDelay;
 	BRegion bounds((BRect)snapshot->Bounds());
 	BRegion remaining(bounds);
 	_BuildLayers(snapshot, remaining);
@@ -2311,15 +2324,18 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 		clipping_rect r = damage.RectAtInt(i);
 		pixels += uint64(r.right - r.left + 1) * (r.bottom - r.top + 1);
 	}
-	// Bound both rendering and uploads. A full 4K texture upload on
-	// V3D can hold the desktop lock longer than a workspace animation.
-	const int64 maxPixels = 1920 * 1080;
+	// Keep ordinary redraws and multi-pass filters bounded. A transition
+	// can reuse its textures across several frames on a large display.
+	const uint64 maxPixels = 1920 * 1080;
 	fReason = CompositorStats::kSize;
 	bool slide = fTransition.Sliding();
-	bool transformed = overview || fTransition.Active() || !scaled.empty();
-	for (size_t i = 0; !transformed && i < fBandLayerCount; i++)
-		transformed = fLayers[i]->blur.IsValid();
-	if ((!transformed && pixels < 128 * 128) || (!slide && pixels > maxPixels))
+	bool blur = false;
+	for (size_t i = 0; !overview && !blur && i < fBandLayerCount; i++)
+		blur = fLayers[i]->blur.IsValid();
+	bool zoom = fTransition.Active() || !scaled.empty();
+	bool transformed = overview || zoom || blur;
+	uint64 budget = overview || (zoom && !blur) ? kMaxTransitionPixels : maxPixels;
+	if ((!transformed && pixels < 128 * 128) || (!slide && pixels > budget))
 		return false;
 	uint32 commands = 0;
 	if (overview) {
@@ -2328,9 +2344,7 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 			&& fOverview.Draw(fBandTarget, *overview, damage, NULL, commands, &gpu)
 			&& _FinishGLES(damage, generation);
 	}
-	// After slow workspace setup, avoid a cold multi-megabyte upload
-	// when the slide is already due to finish.
-	if (slide && pixels > maxPixels && fTransition.SlideOverdue())
+	if (!slide && zoom && fTransition.SourcePixels(scaled) > kMaxTransitionPixels)
 		return false;
 	for (size_t i = 0; !slide && i < fBandLayerCount; i++) {
 		const Layer& layer = *fLayers[i];
@@ -2342,7 +2356,7 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 			fReason = CompositorStats::kDirectClient;
 			return false;
 		}
-		if (int64(crop.IntegerWidth() + 1) * (crop.IntegerHeight() + 1) > maxPixels)
+		if (uint64(crop.IntegerWidth() + 1) * (crop.IntegerHeight() + 1) > budget)
 			return false;
 	}
 
@@ -2422,7 +2436,7 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 		if (!visible.IsValid())
 			return false;
 		visible.OffsetBy(-frame.left, -frame.top);
-		bool large = int64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1) > maxPixels;
+		bool large = uint64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1) > maxPixels;
 
 		auto draw = [&](int64 key, BRect crop) {
 			BRegion clip(crop.IsValid() ? crop.OffsetByCopy(frame.LeftTop()) : frame);
@@ -2432,8 +2446,13 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 				return true;
 			// A single narrow strip of wallpaper or a window border
 			// should not force a full tile transfer on the first frame.
-			if (slide && large)
+			if (slide && large) {
 				crop = part.Frame().OffsetByCopy(-frame.left, -frame.top);
+				if (!buffer.HasScreenLayout() && part.CountRects() == 1 && layer.alpha == 255
+					&& !layer.edge.Intersects(part.Frame()) && !layer.clear.Intersects(part.Frame())) {
+					return gpu.OpaqueTile(key, frame, bits, buffer.BytesPerRow(), revision, crop);
+				}
+			}
 			if (!gpu.Surface(key, frame, bits, buffer.BytesPerRow(), revision,
 					base, changed, crop, &retained))
 				return false;
@@ -2459,7 +2478,7 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 			// Separate these tiles from normal windows and outgoing snapshots.
 			// Screen-layout clients can write concurrently, so revision zero
 			// always refreshes their visible tiles.
-			const int32 tile = 1024;
+			const int32 tile = GLESCompositor::kSlideTile;
 			for (int32 y = int32(visible.top) / tile; y * tile <= visible.bottom; y++) {
 				for (int32 x = int32(visible.left) / tile; x * tile <= visible.right; x++) {
 					int64 key = (int64(1) << 61) | (int64(buffer.Area()) << 24)

@@ -6,10 +6,12 @@
 // compositing. Compare app_server's drawing colors with the client palette.
 #include <Application.h>
 #include <Bitmap.h>
+#include <Region.h>
 #include <Screen.h>
 #include <View.h>
 #include <Window.h>
 
+#include <initializer_list>
 #include <stdio.h>
 #include <string.h>
 
@@ -95,6 +97,60 @@ check(BScreen& screen, BRect frame, const DisplayBuffer& display, bool report)
 }
 
 
+// Tiled view backgrounds are drawn again when a workspace's windows
+// return. Check the original phase through separated clips and padding.
+static bool
+check_tiles()
+{
+	const int width = 19, height = 7;
+	BBitmap source(BRect(0, 0, width - 1, height - 1), 0, B_RGBA32, 96);
+	BBitmap target(BRect(0, 0, 100, 62), B_BITMAP_ACCEPTS_VIEWS, B_RGBA32, 424);
+	if (source.InitCheck() != B_OK || target.InitCheck() != B_OK || !target.Lock())
+		return false;
+	BView* view = new BView(target.Bounds(), "tiles", B_FOLLOW_NONE, 0);
+	target.AddChild(view);
+	view->SetDrawingMode(B_OP_COPY);
+	BRegion clip(BRect(3, 5, 96, 56));
+	clip.Exclude(BRect(21, 18, 46, 53));
+	view->ConstrainClippingRegion(&clip);
+	for (int y = 0; y < height; y++) {
+		uint32* row = (uint32*)((uint8*)source.Bits() + y * source.BytesPerRow());
+		for (int x = 0; x < width; x++)
+			row[x] = 0x51000000 + (x << 16) + (y << 8) + 193;
+	}
+
+	bool ok = true;
+	BRect destination(-5, 12, 93, 60);
+	for (BPoint phase : {BPoint(3, -6), BPoint(-47, 11)}) {
+		memset(target.Bits(), 0x64, target.BitsLength());
+		view->DrawTiledBitmap(&source, destination, phase);
+		for (int y = 0; y < 63; y++) {
+			const uint32* row = (const uint32*)((uint8*)target.Bits() + y * target.BytesPerRow());
+			for (int x = 0; x < 101; x++) {
+				uint32 expected = 0x64646464;
+				if (clip.Contains(x, y) && destination.Contains(BPoint(x, y))) {
+					int sx = (x - int(destination.left) + int(phase.x)) % width;
+					int sy = (y - int(destination.top) + int(phase.y)) % height;
+					// Solid B_OP_COPY makes the result opaque.
+					expected = 0xff000000 + ((sx + width) % width << 16)
+						+ ((sy + height) % height << 8) + 193;
+				}
+				if (row[x] != expected) {
+					if (ok)
+						printf("FAIL tile at %d,%d got %08x expected %08x\n", x, y,
+							unsigned(row[x]), unsigned(expected));
+					ok = false;
+				}
+			}
+		}
+	}
+	target.Unlock();
+	if (ok)
+		puts("PASS tiled background, phase, clips and alpha");
+	return ok;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -108,6 +164,8 @@ main(int argc, char** argv)
 		fprintf(stderr, "Usage: %s [--display]\n", argv[0]);
 		return 1;
 	}
+	if (!check_tiles())
+		return 1;
 	BRect frame(80, 120, 80 + kCount * kSize - 1, 120 + 3 * kSize - 1);
 	BWindow* window = new BWindow(frame, "System colors", B_TITLED_WINDOW,
 		B_NOT_RESIZABLE | B_NOT_CLOSABLE);

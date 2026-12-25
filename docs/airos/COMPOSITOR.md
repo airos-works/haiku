@@ -1893,19 +1893,33 @@ the destination row pitch. The existing display flush owns presentation.
 Software Mesa renderers such as llvmpipe and softpipe are ineligible.
 
 For a workspace slide, app_server assembles the outgoing snapshot once
-from the window buffers. GLES samples that image in 1024×1024 tiles,
+from the window buffers. GLES samples that image in 512×512 tiles,
 clipping the first upload to the visible part. The incoming workspace
 uses translated window, corner and shadow coordinates. Large incoming
 windows use a separate tile cache. A direct client can write without
-invalidation, so its tiles are uploaded again each frame.
+invalidation, so its tiles are uploaded again each frame. For opaque
+rectangles in stable buffers the renderer checks every pixel before
+substituting a uniform clear for an upload. A workspace snapshot's
+allocation is reusable for five seconds. Every switch repaints the
+entire allocation. Display changes and memory pressure release it.
 
-The compositor can wait up to two refreshes for the focused window to
-paint. It checks the incoming window locks before uploading the outgoing
-image. A busy painter sends the frame to the CPU. For slides above 1080p,
-new GLES submissions also stop at the original 210 ms deadline. If setup
-alone took 210 to just under 420 ms, start at the midpoint. After a longer
-stall, go directly to the destination. These limits govern scheduling.
-An upload or presentation already in progress can finish later.
+At up to 1920×1080 the GLES compositor can wait two refreshes for the
+focused window to paint. On larger desktops it releases the locks between
+attempts for up to 210 ms, or 315 ms if the buffer is still missing.
+It checks incoming window locks before uploading the outgoing image. A
+busy painter sends the frame to the CPU. If setup took 210 to just under
+420 ms, start at the midpoint. After a longer stall, go directly to the
+destination. An upload or presentation in progress can finish later.
+
+Use `compositor-regression.sh pi busy` or the equivalent `rock` or
+`vulkan` command on an unobscured, mapped desktop with effect counters.
+It puts a tiled background on both workspaces and an extra window on
+the first, then checks the image during and after both slide directions.
+Each minimize, restore, forward slide, return slide and Show All must
+record a GPU composition. The test reports CPU frames separately and
+checks the interrupted switch. The stock effects group covers Overview
+and blur. Synchronous tests use a strip through the middle of the moving
+windows during the slide and check both endpoints on the full screen.
 
 Window buffers track the upper-left intersection retained through all
 resizes since the previous upload, including a shrink followed by growth.

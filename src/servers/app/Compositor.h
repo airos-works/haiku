@@ -230,6 +230,7 @@ private:
 			std::atomic<bool>	fQuit;
 			bigtime_t			fNextFrame;
 			std::atomic<bigtime_t> fTrimAt{B_INFINITE_TIMEOUT};
+			std::atomic<bigtime_t> fSnapshotTrimAt{B_INFINITE_TIMEOUT};
 			const bool			fUseGPU;
 			VulkanCompositor*	fGPU;
 			VulkanCompositor*	fRetiredGPU = NULL;

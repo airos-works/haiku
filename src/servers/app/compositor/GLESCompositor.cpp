@@ -953,6 +953,43 @@ GLESCompositor::SetOffset(BPoint offset)
 }
 
 
+// For an opaque, unscaled rectangle, a clear is identical to a texture
+// copy if every BGRA pixel matches. Reject photos and gradients before
+// walking the rows. Never read row padding or a direct client's live bits.
+static bool
+uniform_tile(const uint8* row, uint32 stride, int32 width, int32 height)
+{
+	const uint8* pixel = row;
+	if (memcmp(pixel, row + (width - 1) * 4, 4)
+		|| memcmp(pixel, row + (height - 1) * size_t(stride), 4))
+		return false;
+	for (int32 y = 0; y < height; y++) {
+		const uint8* line = row + y * size_t(stride);
+		if (memcmp(pixel, line, 4) || memcmp(line, line + 4, (width - 1) * 4))
+			return false;
+	}
+	return true;
+}
+
+
+bool
+GLESCompositor::OpaqueTile(int64 key, BRect frame, const void* pixels, uint32 stride,
+	uint64 revision, BRect crop)
+{
+	if (!pixels || !crop.IsValid() || !frame.OffsetToCopy(0, 0).Contains(crop)
+		|| stride % 4 || uint32(frame.IntegerWidth() + 1) > stride / 4)
+		return false;
+
+	BRegion part(crop.OffsetByCopy(frame.LeftTop()));
+	const uint8* first = (const uint8*)pixels + size_t(crop.top) * stride + int32(crop.left) * 4;
+	if (uniform_tile(first, stride, crop.IntegerWidth() + 1, crop.IntegerHeight() + 1)) {
+		fContext->ClearColor(first[2] / 255.f, first[1] / 255.f, first[0] / 255.f, first[3] / 255.f);
+		return fContext->Draw(part, -1, 255);
+	}
+	return Surface(key, frame, pixels, stride, revision, 0, BRect(), crop) && Window(part, 255);
+}
+
+
 // The outgoing image is immutable for the duration of the switch.
 // Only upload tiles intersecting the visible strip, once per snapshot.
 // Do not round the translated edges independently at tile boundaries.
@@ -960,7 +997,7 @@ bool
 GLESCompositor::Slide(const void* pixels, uint32 stride, uint64 revision, BPoint origin)
 {
 	Context& c = *fContext;
-	const int32 tile = 1024;
+	const int32 tile = kSlideTile;
 	BRect frame(0, 0, c.width - 1, c.height - 1);
 	BRect visible = frame & frame.OffsetByCopy(-origin.x, -origin.y);
 	c.offset = origin;
@@ -970,8 +1007,7 @@ GLESCompositor::Slide(const void* pixels, uint32 stride, uint64 revision, BPoint
 			key++;
 			BRect crop = BRect(x, y, x + tile - 1, y + tile - 1) & frame;
 			BRect part = crop & visible;
-			if (part.IsValid() && (!Surface(key, frame, pixels, stride, revision, 0, BRect(),
-					part) || !Window(BRegion(part), 255)))
+			if (part.IsValid() && !OpaqueTile(key, frame, pixels, stride, revision, part))
 				return false;
 		}
 	}

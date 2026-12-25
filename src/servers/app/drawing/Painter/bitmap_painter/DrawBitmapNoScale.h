@@ -8,6 +8,8 @@
 #ifndef DRAW_BITMAP_NO_SCALE_H
 #define DRAW_BITMAP_NO_SCALE_H
 
+#include <ByteOrder.h>
+
 #include "BlendRows.h"
 #include "IntPoint.h"
 #include "IntRect.h"
@@ -127,6 +129,53 @@ struct Bgr32Copy : public DrawBitmapNoScale<Bgr32Copy>
 	void BlendRow(uint8* dst, const uint8* src, int32 numPixels)
 	{
 		memcpy(dst, src, numPixels * 4);
+	}
+
+	// A one-to-one tiled background can wrap in either direction. Keep
+	// its phase relative to the original destination across clip boxes.
+	static void DrawTiled(PainterAggInterface& target, agg::rendering_buffer& bitmap,
+		IntPoint offset, IntRect destination, bool solid)
+	{
+		const int32 width = bitmap.width(), height = bitmap.height();
+		// Match blend_color_hspan_copy_solid, which makes the output
+		// opaque. A patterned copy keeps the source alpha.
+		const uint32 alpha = solid ? B_HOST_TO_LENDIAN_INT32(0xff000000) : 0;
+		renderer_base& renderer = target.fBaseRenderer;
+		renderer.first_clip_box();
+		do {
+			int32 left = max_c(renderer.xmin(), destination.left);
+			int32 right = min_c(renderer.xmax(), destination.right);
+			int32 top = max_c(renderer.ymin(), destination.top);
+			int32 bottom = min_c(renderer.ymax(), destination.bottom);
+			if (left > right || top > bottom)
+				continue;
+			int32 start = (int64(left) - offset.x) % width;
+			int32 row = (int64(top) - offset.y) % height;
+			if (start < 0)
+				start += width;
+			if (row < 0)
+				row += height;
+			for (int32 y = top; y <= bottom; y++) {
+				const uint8* src = bitmap.row_ptr(row);
+				uint8* dst = target.fBuffer.row_ptr(y) + left * 4;
+				int32 column = start;
+				int32 remaining = right - left + 1;
+				while (remaining > 0) {
+					int32 count = min_c(width - column, remaining);
+					for (int32 i = 0; i < count; i++) {
+						uint32 pixel;
+						memcpy(&pixel, src + (column + i) * 4, 4);
+						pixel |= alpha;
+						memcpy(dst + i * 4, &pixel, 4);
+					}
+					dst += count * 4;
+					remaining -= count;
+					column = 0;
+				}
+				if (++row == height)
+					row = 0;
+			}
+		} while (renderer.next_clip_box());
 	}
 };
 

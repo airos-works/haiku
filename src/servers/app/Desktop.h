@@ -366,7 +366,8 @@ private:
 			void				_RebuildClippingForAllWindows(
 									BRegion& stillAvailableOnScreen);
 			void				_TriggerWindowRedrawing(
-									BRegion& dirtyRegion, BRegion& exposeRegion);
+									BRegion& dirtyRegion, BRegion& exposeRegion,
+									int32 previousWorkspace = -1);
 			void				_SetBackground(BRegion& background);
 			bool				_IsSafeMode() const;
 

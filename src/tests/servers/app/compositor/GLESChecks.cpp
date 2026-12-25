@@ -303,6 +303,36 @@ check_slide(GLESCompositor& gpu, uint32* output)
 }
 
 
+static int
+check_solid_tiles(GLESCompositor& gpu, uint32* output)
+{
+	const int width = 593, height = 201, pitch = 621;
+	BRect frame(-17, -7, width - 1, height - 1);
+	BRect crop(17, 7, width + 16, height + 6);
+	BRegion damage(BRect(0, 0, width - 1, height - 1));
+	std::vector<uint32> source(pitch * (height + 7));
+	for (int pass = 0; pass < 4; pass++) {
+		for (int y = 7; y < height + 7; y++)
+			std::fill_n(&source[y * pitch + 17], width, 0xffe2602a);
+		if (pass == 1)
+			source[107 * pitch + 144] ^= 1;
+		if (pass == 2)
+			source[(height + 6) * pitch + width + 16] ^= 0x800000;
+		CHECK(gpu.Begin(width, height, 7));
+		CHECK(gpu.OpaqueTile(1009, frame, source.data(), pitch * 4, 41 + pass, crop));
+		CHECK(gpu.Uploaded() == (pass == 1 || pass == 2 ? width * height * 4 : 0));
+		CHECK(gpu.Finish());
+		CHECK(gpu.Present(damage, 7, pitch * 4, output));
+		for (int y = 0; y < height; y++) {
+			for (int x = 0; x < width; x++)
+				CHECK(output[y * pitch + x] == source[(y + 7) * pitch + x + 17]);
+		}
+	}
+	puts("PASS flat slides, changed interior and last pixels, pitched and offset crops");
+	return 0;
+}
+
+
 // A preview is a set of independently scaled rectangles. Test the center
 // sample of each pixel, a nonzero crop, fades and a reused window texture.
 static int
@@ -457,6 +487,7 @@ test_gles(bool buffered)
 		CHECK(check_ramp(gpu, (uint32*)bits) == 0);
 		CHECK(check_growth(gpu, (uint32*)bits) == 0);
 		CHECK(check_slide(gpu, (uint32*)bits) == 0);
+		CHECK(check_solid_tiles(gpu, (uint32*)bits) == 0);
 		CHECK(check_scale(gpu, (uint32*)bits) == 0);
 		CHECK(check_blur(gpu, (uint32*)bits) == 0);
 		CHECK(check_resize(gpu, (uint32*)bits) == 0);

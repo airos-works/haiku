@@ -12,28 +12,13 @@
 #include <Application.h>
 #include <AppServerLink.h>
 #include <Bitmap.h>
-#include <CompositorStats.h>
 #include <Screen.h>
 #include <ServerProtocol.h>
 #include <View.h>
 #include <Window.h>
 
 #include "DisplayBuffer.h"
-
-
-static bool
-statistics(CompositorEffectStats& stats)
-{
-	BPrivate::AppServerLink link;
-	link.StartMessage(AS_IS_VULKAN_COMPOSITOR_ACTIVE);
-	int32 status;
-	bool gpu, direct, gles;
-	CompositorStats basic;
-	return link.FlushWithReply(status) == B_OK && status == B_OK
-		&& link.Read<bool>(&gpu) == B_OK && link.Read<bool>(&direct) == B_OK
-		&& link.Read<bool>(&gles) == B_OK && link.Read<CompositorStats>(&basic) == B_OK
-		&& link.Read<CompositorEffectStats>(&stats) == B_OK && stats.version == 1;
-}
+#include "EffectStats.h"
 
 
 static bool
@@ -187,7 +172,7 @@ main(int argc, char** argv)
 	DisplayBuffer display;
 	uint32 original;
 	CompositorEffectStats before, after;
-	bool counters = statistics(before);
+	bool counters = read_effect_stats(before);
 	if ((mapped && !display.Open()) || (requireGPU && !counters) || !get_effects(original)
 		|| screen.Frame().Width() < 599 || screen.Frame().Height() < 399)
 		return 77;
@@ -236,7 +221,7 @@ main(int argc, char** argv)
 	ok &= Sample(screen, display).Pattern(false);
 	if (base->Lock())
 		base->Quit();
-	if (counters && statistics(after)) {
+	if (counters && read_effect_stats(after)) {
 		uint64 blur = after.blur.gpu - before.blur.gpu;
 		uint64 overview = after.overview.gpu - before.overview.gpu;
 		printf("GPU frames blur %" B_PRIu64 ", Overview %" B_PRIu64 "\n", blur, overview);

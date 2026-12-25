@@ -4,7 +4,7 @@
 set -u
 usage()
 {
-	echo "Usage: $0 pi|vulkan|rock|gles|capture [all|gpu|desktop|motion|idle|effects] [p95-ms]" >&2
+	echo "Usage: $0 pi|vulkan|rock|gles|capture [all|gpu|desktop|motion|idle|effects|busy] [p95-ms]" >&2
 	exit 2
 }
 
@@ -20,6 +20,7 @@ case "$backend" in
 esac
 case "$group" in
 	all|gpu|desktop|motion|idle|effects) ;;
+	busy) [ -n "$display" ] && [ -z "$limit" ] || usage ;;
 	*) usage ;;
 esac
 if [ "$backend" = capture ]; then
@@ -103,6 +104,10 @@ if [ "$group" = effects ]; then
 	else
 		run compositor_effects_test $display --require-gpu
 	fi
+fi
+if [ "$group" = busy ]; then
+	run compositor_transition_test "$display" --busy --require-gpu
+	run compositor_transition_test "$display" --busy --vertical --require-gpu
 fi
 if [ "$group" = all ] || [ "$group" = desktop ]; then
 	run compositor_palette_test $display

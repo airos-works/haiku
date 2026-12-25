@@ -4566,14 +4566,23 @@ Desktop::_RebuildClippingForAllWindows(BRegion& stillAvailableOnScreen)
 
 
 void
-Desktop::_TriggerWindowRedrawing(BRegion& dirtyRegion, BRegion& exposeRegion)
+Desktop::_TriggerWindowRedrawing(BRegion& dirtyRegion, BRegion& exposeRegion,
+	int32 previousWorkspace)
 {
 	// send redraw messages to all windows intersecting the dirty region
 	for (Window* window = CurrentWindows().LastWindow(); window != NULL;
 			window = window->PreviousWindow(fCurrentWorkspace)) {
-		if (!window->IsHidden()
-			&& dirtyRegion.Intersects(window->VisibleRegion().Frame()))
-			window->ProcessDirtyRegion(dirtyRegion, exposeRegion);
+		if (window->IsHidden() || !dirtyRegion.Intersects(window->VisibleRegion().Frame()))
+			continue;
+		// Composited windows keep even their covered pixels. A common
+		// wallpaper can otherwise block the first paint on the new desktop.
+		// Clipping changes and content changes still invalidate themselves.
+		if (previousWorkspace >= 0 && window->InWorkspace(previousWorkspace)
+			&& window->IsBufferReady()
+			&& window->Anchor(previousWorkspace).position == window->Frame().LeftTop()
+			&& !window->ServerWindow()->HasDirectFrameBufferAccess())
+			continue;
+		window->ProcessDirtyRegion(dirtyRegion, exposeRegion);
 	}
 }
 
@@ -6024,7 +6033,11 @@ Desktop::_SetWorkspace(int32 index, bool moveFocusWindow)
 		SetFocusWindow(fLastWorkspaceFocus[index]);
 
 	_WindowChanged(NULL);
-	MarkDirty(dirty);
+	if (fCompositor.IsSet()) {
+		_TriggerWindowRedrawing(dirty, dirty, previousIndex);
+		fCompositor->Composite(compositor_pixels(dirty, HWInterface()->RenderScaleFactor()));
+	} else
+		MarkDirty(dirty);
 
 #if 0
 	// Show the dirty regions of this workspace switch

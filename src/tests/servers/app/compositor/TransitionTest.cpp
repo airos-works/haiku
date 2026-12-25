@@ -17,13 +17,17 @@
 #include <WindowInfo.h>
 
 #include "DisplayBuffer.h"
+#include "EffectStats.h"
 #include "TransitionLimits.h"
 
 
 static DisplayBuffer sDisplay;
 static uint32 sStep;
 static BBitmap* sCapture;
+static BBitmap* sStrip;
+static BRect sStripBounds;
 static bool sReadFailed;
+static bool sRequireGPU;
 
 
 // Unlike GetBitmap(), sampling the display doesn't wait for pending
@@ -54,8 +58,52 @@ struct Sample {
 };
 
 
+// One tiled desktop across both workspaces and one large, newly exposed
+// window on return. Keep the green channel distinct from the test colors.
+static BWindow*
+background(BRect frame, uint32 workspaces)
+{
+	BRect bounds = frame.OffsetToCopy(0, 0);
+	BBitmap image(bounds, B_RGB32);
+	if (image.InitCheck() != B_OK)
+		return NULL;
+	for (int y = 0; y <= bounds.bottom; y++) {
+		uint32* row = (uint32*)((uint8*)image.Bits() + y * image.BytesPerRow());
+		for (int x = 0; x <= bounds.right; x++)
+			row[x] = 0xff000000 | ((x / 10 + 30) % 185 << 16)
+				| ((y / 8 + 50) % 200 << 8) | ((x + 3 * y) / 9 + 60) % 180;
+	}
+	BWindow* window = new BWindow(frame, "Backdrop", B_NO_BORDER_WINDOW_LOOK,
+		B_NORMAL_WINDOW_FEEL, B_AVOID_FRONT | B_AVOID_FOCUS | B_NOT_CLOSABLE
+			| B_NO_WORKSPACE_ACTIVATION, workspaces);
+	BView* view = new BView(bounds, "image", B_FOLLOW_ALL, 0);
+	window->AddChild(view);
+	view->SetViewBitmap(&image);
+	window->Show();
+	return window;
+}
+
+
+static bool
+check_gpu(CompositorEffectStats& previous, const char* name, bool slide = false)
+{
+	if (!sRequireGPU)
+		return true;
+	CompositorEffectStats current;
+	if (!read_effect_stats(current))
+		return false;
+	auto before = slide ? previous.slide : previous.scale;
+	auto after = slide ? current.slide : current.scale;
+	previous = current;
+	bool used = after.gpu > before.gpu;
+	printf("%s %s frames GPU %" B_PRIu64 ", CPU %" B_PRIu64 "\n",
+		used ? "PASS" : "FAIL", name, after.gpu - before.gpu, after.cpu - before.cpu);
+	return used;
+}
+
+
 static Sample
-sample(BScreen& screen)
+sample(BScreen& screen, bool sliding = false)
 {
 	Sample result = {};
 	if (sDisplay.Mapped()) {
@@ -72,8 +120,8 @@ sample(BScreen& screen)
 	}
 	// Reuse the server bitmap. Allocating, mapping and deleting it for
 	// every sample can take longer than the animation on a slow guest.
-	BBitmap* bitmap = sCapture;
-	if (!bitmap || screen.ReadBitmap(bitmap, false) != B_OK) {
+	BBitmap* bitmap = sliding ? sStrip : sCapture;
+	if (!bitmap || screen.ReadBitmap(bitmap, false, sliding ? &sStripBounds : NULL) != B_OK) {
 		sReadFailed = true;
 		return result;
 	}
@@ -106,7 +154,7 @@ observe(BScreen& screen, const char* name, int32 full, bool red, bool slide,
 	Sample previous = {};
 	bigtime_t until = system_time() + (sDisplay.Mapped() ? 750000 : 300000);
 	do {
-		Sample s = sample(screen);
+		Sample s = sample(screen, slide);
 		if (slide ? (s.red > 0 && s.blue > 0) : (s.red > 0 && s.red < full * 9 / 10)) {
 			moving++;
 			if (s.red != previous.red || s.blue != previous.blue)
@@ -148,6 +196,8 @@ check_show_all(BScreen& screen, BRect frame, int32 workspace)
 	do_minimize_team(BRect(), be_app->Team(), true);
 	settle(350000);
 	Sample hidden = sample(screen);
+	CompositorEffectStats before;
+	bool counters = !sRequireGPU || read_effect_stats(before);
 	do_bring_to_front_team(BRect(), be_app->Team(), true);
 	int32 together = 0;
 	bigtime_t until = system_time() + (sDisplay.Mapped() ? 750000 : 350000);
@@ -163,6 +213,7 @@ check_show_all(BScreen& screen, BRect frame, int32 workspace)
 	bool success = full.red > 0 && full.blue > 0 && hidden.red == 0
 		&& hidden.blue == 0 && together > 0 && end.red == full.red
 		&& end.blue == full.blue;
+	success &= counters && check_gpu(before, "Show All");
 	printf("%s Show All, %" B_PRId32 " samples moving together, red %" B_PRId32
 		"/%" B_PRId32 ", blue %" B_PRId32 "/%" B_PRId32 "\n",
 		success ? "PASS" : "FAIL", together, end.red, full.red, end.blue, full.blue);
@@ -177,7 +228,7 @@ check_show_all(BScreen& screen, BRect frame, int32 workspace)
 int
 main(int argc, char** argv)
 {
-	bool display = false, piOnly = false, vertical = false;
+	bool display = false, piOnly = false, vertical = false, busy = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--rpi-display") == 0)
 			piOnly = true;
@@ -185,8 +236,13 @@ main(int argc, char** argv)
 			display = true;
 		else if (strcmp(argv[i], "--vertical") == 0)
 			vertical = true;
+		else if (strcmp(argv[i], "--busy") == 0)
+			busy = true;
+		else if (strcmp(argv[i], "--require-gpu") == 0)
+			sRequireGPU = true;
 		else {
-			fprintf(stderr, "Usage: %s [--display | --rpi-display] [--vertical]\n", argv[0]);
+			fprintf(stderr, "Usage: %s [--display | --rpi-display] [--vertical] "
+				"[--busy] [--require-gpu]\n", argv[0]);
 			return 1;
 		}
 	}
@@ -206,6 +262,10 @@ main(int argc, char** argv)
 	uint64 width = (uint64)floorf((frame.Width() + 1) * scale);
 	uint64 height = (uint64)floorf((frame.Height() + 1) * scale);
 	bool slide = width * height <= kMaxTransitionPixels;
+	CompositorEffectStats before;
+	if ((sRequireGPU && (!slide || !sDisplay.Mapped() || !read_effect_stats(before)))
+		|| (busy && !slide))
+		return 77;
 	frame.InsetBy(70, 80);
 	// Leave room for a login notification above the pattern, without
 	// reducing the area sampled or accepting partial endpoint colors.
@@ -228,9 +288,34 @@ main(int argc, char** argv)
 		second = first < (int32)columns ? first + columns : first - columns;
 	}
 	if (!sDisplay.Mapped()) {
+		// A whole screenshot can take more than a frame on an emulated
+		// machine. Watch the boundary between the two windows along the
+		// direction of travel. The endpoints still use the full desktop.
+		sStripBounds = screen.Frame();
+		if (vertical)
+			sStripBounds.left = sStripBounds.right = floorf((frame.left + frame.right) / 2);
+		else
+			sStripBounds.top = sStripBounds.bottom = floorf((frame.top + frame.bottom) / 2);
+		sStrip = new BBitmap(sStripBounds, B_RGB32);
 		sCapture = new BBitmap(screen.Frame(), B_RGB32);
-		if (sCapture->InitCheck() != B_OK) {
+		if (sCapture->InitCheck() != B_OK || sStrip->InitCheck() != B_OK) {
 			delete sCapture;
+			delete sStrip;
+			return 1;
+		}
+	}
+	BWindow* wallpaper = NULL;
+	BWindow* other = NULL;
+	if (busy) {
+		wallpaper = background(screen.Frame(), B_ALL_WORKSPACES);
+		other = background(screen.Frame().InsetByCopy(60, 49), 1u << first);
+		if (!wallpaper || !other) {
+			if (other && other->Lock())
+				other->Quit();
+			if (wallpaper && wallpaper->Lock())
+				wallpaper->Quit();
+			delete sCapture;
+			delete sStrip;
 			return 1;
 		}
 	}
@@ -238,15 +323,19 @@ main(int argc, char** argv)
 	BWindow* red = make_window(frame, first, {227, 31, 42, 255});
 	settle(400000);
 	int32 full = sample(screen).red;
-	bool success = full > 0;
+	bool success = full > 0 && (!sRequireGPU || read_effect_stats(before));
 	red->Minimize(true);
 	success &= observe(screen, "minimize", full, false, false);
+	success &= check_gpu(before, "minimize");
 	red->Minimize(false);
 	success &= observe(screen, "restore", full, true, false);
+	success &= check_gpu(before, "restore");
 	activate_workspace(second);
 	success &= observe(screen, "forward", full, false, true, slide);
+	success &= check_gpu(before, "forward", true);
 	activate_workspace(first);
 	success &= observe(screen, "back", full, true, true, slide);
+	success &= check_gpu(before, "back", true);
 
 	activate_workspace(second);
 	snooze(70000);
@@ -265,9 +354,14 @@ main(int argc, char** argv)
 		red->Quit();
 	if (blue->Lock())
 		blue->Quit();
+	if (other && other->Lock())
+		other->Quit();
+	if (wallpaper && wallpaper->Lock())
+		wallpaper->Quit();
 	printf("%s transitions including interruption\n", success ? "PASS" : "FAIL");
 	success &= check_show_all(screen, frame, first);
 	delete sCapture;
+	delete sStrip;
 	if (sReadFailed) {
 		fprintf(stderr, "Could not read desktop during transition\n");
 		return 1;

@@ -32,7 +32,9 @@ public:
 								~DesktopTransition();
 			bool				Active() const { return fKind != kNone; }
 			void				Cancel();
-			RenderingBuffer*	StartWorkspace(Desktop* desktop, int32 destination);
+			void				Trim();
+			RenderingBuffer*	StartWorkspace(Desktop* desktop, int32 destination,
+									bool reuse);
 			void				StartWindow(Desktop* desktop, Window* window,
 									bool restoring, bool lifecycle);
 			void				Prepare(Desktop* desktop, RenderingBuffer* target,
@@ -44,7 +46,6 @@ public:
 			void				ExcludeCovered(BRegion& remaining,
 									const ScaledLayers& scaled) const;
 			bool				Sliding() const { return fKind == kWorkspace; }
-			bool				SlideOverdue() const { return system_time() >= fSlideDeadline; }
 			bool				WaitingForWorkspace(Desktop* desktop);
 			bool				DrawSlide(GLESCompositor& gpu) const;
 			void				DrawSlideBand(RenderingBuffer* target, BRect band) const;
@@ -77,10 +78,11 @@ private:
 			BRect				fBounds;
 			bigtime_t			fStart = 0;
 			bigtime_t			fElapsed = 0;
-			bigtime_t			fSlideDeadline = 0;
 			int32				fWaitFrames = 0;
 			uint64				fRevision = 0;
 			MallocBuffer*		fSnapshot = NULL;
+			MallocBuffer*		fSpare = NULL;
+			bool				fReuse = false;
 			BRegion				fRegion;
 			BRect				fSource;
 			BRect				fFrame;

@@ -49,14 +49,28 @@ can_animate(Desktop* desktop)
 
 DesktopTransition::~DesktopTransition()
 {
+	Trim();
 	Cancel();
+}
+
+
+void
+DesktopTransition::Trim()
+{
+	delete fSpare;
+	fSpare = NULL;
+	fReuse = false;
 }
 
 
 void
 DesktopTransition::Cancel()
 {
-	delete fSnapshot;
+	if (fReuse)
+		fSpare = fSnapshot;
+	else
+		delete fSnapshot;
+	fReuse = false;
 	fSnapshot = NULL;
 	fKind = kNone;
 	fStart = 0;
@@ -78,7 +92,15 @@ DesktopTransition::_Allocate(BRect frame)
 	uint32 height = frame.IntegerHeight() + 1;
 	if (uint64(width) * height > kMaxTransitionPixels)
 		return false;
-	fSnapshot = new(std::nothrow) MallocBuffer(width, height);
+	// Reuse only the allocation. StartWorkspace repaints every pixel
+	// from the current windows. Never keep two snapshots or a window pointer.
+	if (fSpare && fSpare->Width() == width && fSpare->Height() == height) {
+		fSnapshot = fSpare;
+		fSpare = NULL;
+	} else {
+		Trim();
+		fSnapshot = new(std::nothrow) MallocBuffer(width, height);
+	}
 	if (!fSnapshot || fSnapshot->InitCheck() != B_OK) {
 		Cancel();
 		return false;
@@ -89,7 +111,7 @@ DesktopTransition::_Allocate(BRect frame)
 
 
 RenderingBuffer*
-DesktopTransition::StartWorkspace(Desktop* desktop, int32 destination)
+DesktopTransition::StartWorkspace(Desktop* desktop, int32 destination, bool reuse)
 {
 	Cancel();
 	RenderingBuffer* target = desktop->HWInterface()->DrawingBuffer();
@@ -98,6 +120,7 @@ DesktopTransition::StartWorkspace(Desktop* desktop, int32 destination)
 	fBounds = target->Bounds();
 	if (!_Allocate(fBounds))
 		return NULL;
+	fReuse = reuse;
 
 	int32 current = desktop->CurrentWorkspace();
 	int32 columns = std::max(1, DesktopSettings(desktop).WorkspacesColumns());
@@ -116,7 +139,6 @@ DesktopTransition::StartWorkspace(Desktop* desktop, int32 destination)
 	// On a large display they can take several refreshes, and the screen
 	// already shows the old workspace at the start of that work.
 	fStart = system_time();
-	fSlideDeadline = fStart + kSlideTime;
 	return fSnapshot;
 }
 
@@ -411,10 +433,17 @@ DesktopTransition::SourcePixels(const ScaledLayers& scaled) const
 bool
 DesktopTransition::WaitingForWorkspace(Desktop* desktop)
 {
-	if (!Sliding() || fElapsed || fWaitFrames >= 2 || system_time() - fStart >= kSlideTime)
+	if (!Sliding() || fElapsed)
 		return false;
 	Window* focus = desktop->FocusWindow();
 	if (!focus || (focus->IsBufferReady() && !focus->NeedsUpdate()))
+		return false;
+	// The first paint of a large workspace may run past the normal
+	// slide duration. Keep the previous complete desktop visible until
+	// the focus can participate. Do not wait on a slow client forever.
+	bool large = uint64(fSnapshot->Width()) * fSnapshot->Height() > 1920 * 1080;
+	bigtime_t budget = large && !focus->IsBufferReady() ? kSlideTime * 3 / 2 : kSlideTime;
+	if (system_time() - fStart >= budget || (fWaitFrames >= 2 && !large))
 		return false;
 	fWaitFrames++;
 	return true;

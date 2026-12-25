@@ -191,6 +191,15 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 	}
 
 	if ((fOptions & B_TILE_BITMAP) != 0) {
+		if (fPainter->fDrawingMode == B_OP_COPY && !fPainter->fSubpixelPrecise
+			&& !_HasAffineTransform() && !_HasAlphaMask()
+			&& !(fOptions & B_FILTER_BITMAP_BILINEAR)
+			&& fBitmap.width() >= 8 && fBitmap.height() > 0
+			&& fBitmap.buf() != fPainter->fInternal.fBuffer.buf()) {
+			Bgr32Copy::DrawTiled(fPainter->fInternal, fBitmap, fOffset, fDestinationRect,
+				fPainter->fPatternHandler.IsSolid());
+			return;
+		}
 		DrawBitmapGeneric<Tile>::Draw(fPainter, fPainter->fInternal, fBitmap,
 			fOffset, fScaleX, fScaleY, fDestinationRect, fOptions);
 	} else {

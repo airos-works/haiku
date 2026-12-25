@@ -3575,3 +3575,28 @@ fallback. The probes all reported Panfrost. A first-queue error followed by succ
 firmware startup also occurred on working boots. Its presence alone does
 not explain the earlier softpipe context. The server rejects software
 contexts and bounds retries instead of accepting them as GPU acceleration.
+
+### Panfrost queue pressure, 25 December 2026
+
+The first 48-byte `kCreateQueue` request asks to join a running CSF
+runtime. When there is no runtime, the driver returns `B_ENTRY_NOT_FOUND`
+and Mesa retries with the firmware. This exchange also happens on a
+healthy cold boot. Queue exhaustion returns `B_NO_MEMORY` instead.
+
+The fallback was reproducible with concurrent contexts. The desktop
+held two of the 24 native queues. With Mesa `d8bd4afa` a process with
+one EGL context used a queue to query capabilities, then another to
+submit work. Once 11 processes were drawing, a new process selected
+softpipe. Simultaneous launches could also fail during context creation.
+The installed Mesa `ac35dccd` showed the same limit.
+
+Mesa `191ee553`, pinned by airos-ci `00d40b7`, assigns the probe VM and
+unused queue to the first compatible context. On the same desktop, with
+the new EGL vendor selected per process, 12, 16, 20 and 22 simultaneous
+clients all reported Mali-G610 and returned the exact magenta pixel.
+At 22 clients the next probe selected softpipe. Each teardown returned
+to the initial two queue DMA areas, then a fresh probe reported Panfrost.
+Nine cycles creating and destroying one, two and three contexts on one
+display also preserved distinct colors. The hardware limit is unchanged.
+These runs establish one cause of software fallback. The earlier session
+had no queue counts from which to identify its cause retrospectively.
