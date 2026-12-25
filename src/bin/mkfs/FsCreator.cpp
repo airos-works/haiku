@@ -40,6 +40,11 @@ public:
 		fID = -1;
 	}
 
+	partition_id ID() const
+	{
+		return fID;
+	}
+
 private:
 	partition_id	fID;
 };
@@ -80,19 +85,24 @@ FsCreator::Run()
 			return false;
 		}
 
-		// try to register file device
+		// Try to register a file device. If there is one for this file already,
+		// someone else needs it, and it is not ours to remove.
+		BDiskDevice existingDevice;
+		const bool isRegistered
+			= roster.GetFileDeviceForPath(fPath, &existingDevice) == B_OK;
 
 		partition_id id = roster.RegisterFileDevice(fPath);
 		if (id < B_OK) {
 			std::cerr << kProgramName << ": Could not register file device for "
-				"path " << fPath << ": " << strerror(status) << std::endl;
+				"path " << fPath << ": " << strerror(id) << std::endl;
 			return false;
 		}
 
-		unregisterFileDevice.SetTo(id);
+		if (!isRegistered)
+			unregisterFileDevice.SetTo(id);
 
 		status = roster.GetPartitionWithID(id, &device, &partition);
-		if (!strncmp(fPath, "/dev", 4)) {
+		if (status != B_OK) {
 			std::cerr << kProgramName << ": Cannot find registered file device "
 				"for path " << fPath << ": " << strerror(status)
 				<< std::endl;
@@ -188,10 +198,17 @@ FsCreator::Run()
 		return false;
 	}
 
-	// TODO: should we keep the file device around, or unregister it
-	// after we're done? This could be an option, too (for now, we'll
-	// just keep them if everything went well).
-	unregisterFileDevice.Detach();
+	// The file device we registered goes away again: it keeps the file open,
+	// and its volume could not be unmounted. Whoever mounts the file gets a
+	// device of its own. If it is mounted by now, though, removing the device
+	// would unmount it by force.
+	BDiskDevice newDevice;
+	BPartition* newPartition;
+	if (unregisterFileDevice.ID() >= 0
+		&& (roster.GetPartitionWithID(unregisterFileDevice.ID(), &newDevice,
+				&newPartition) != B_OK || newPartition->IsMounted())) {
+		unregisterFileDevice.Detach();
+	}
 	return true;
 }
 
