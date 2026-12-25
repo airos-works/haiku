@@ -246,6 +246,12 @@ struct Texture {
 	uint64 Pixels() const { return uint64(width) * height; }
 };
 
+struct SolidTile {
+	int64 key = -1;
+	uint64 revision = 0;
+	BRect crop;
+};
+
 const uint64 kMaxCachedPixels = 32 * 1024 * 1024;
 const uint64 kMaxFramePixels = 10 * 1024 * 1024;
 const bigtime_t kTimeout = 100000;
@@ -337,6 +343,8 @@ struct GLESCompositor::Context {
 	int corner = -1, tint = -1, boxes = -1;
 	Name masks[65] = {};
 	Texture cache[128];
+	SolidTile solids[128];
+	size_t nextSolid = 0;
 	uint64 pixels = 0, serial = 0, uploaded = 0;
 	int32 width = 0, height = 0, limit = 0, draws = 0;
 	BRect source;
@@ -702,6 +710,8 @@ GLESCompositor::Trim()
 		if (entry.name)
 			c.Drop(entry);
 	}
+	for (SolidTile& tile : c.solids)
+		tile.revision = 0;
 	if (c.imported) {
 		c.release();
 		c.imported = false;
@@ -1021,15 +1031,32 @@ bool
 GLESCompositor::OpaqueTile(int64 key, BRect frame, const void* pixels, uint32 stride,
 	uint64 revision, BRect crop)
 {
-	if (!pixels || !crop.IsValid() || !frame.OffsetToCopy(0, 0).Contains(crop)
+	if (key < 0 || !pixels || !crop.IsValid() || !frame.OffsetToCopy(0, 0).Contains(crop)
 		|| stride % 4 || uint32(frame.IntegerWidth() + 1) > stride / 4)
 		return false;
 
+	// The outgoing strip shrinks every frame. A subset of a verified
+	// solid tile is still solid at the same revision. Keep just the
+	// bounds, never the buffer or its address. Revision zero is untracked.
+	Context& c = *fContext;
+	bool known = false;
+	if (revision) {
+		for (const SolidTile& tile : c.solids) {
+			if (tile.key == key && tile.revision == revision && tile.crop.Contains(crop)) {
+				known = true;
+				break;
+			}
+		}
+	}
 	BRegion part(crop.OffsetByCopy(frame.LeftTop()));
 	const uint8* first = (const uint8*)pixels + size_t(crop.top) * stride + int32(crop.left) * 4;
-	if (uniform_tile(first, stride, crop.IntegerWidth() + 1, crop.IntegerHeight() + 1)) {
-		fContext->ClearColor(first[2] / 255.f, first[1] / 255.f, first[0] / 255.f, first[3] / 255.f);
-		return fContext->Draw(part, -1, 255);
+	if (known || uniform_tile(first, stride, crop.IntegerWidth() + 1, crop.IntegerHeight() + 1)) {
+		if (!known && revision) {
+			c.solids[c.nextSolid] = {key, revision, crop};
+			c.nextSolid = (c.nextSolid + 1) % B_COUNT_OF(c.solids);
+		}
+		c.ClearColor(first[2] / 255.f, first[1] / 255.f, first[0] / 255.f, first[3] / 255.f);
+		return c.Draw(part, -1, 255);
 	}
 	return Surface(key, frame, pixels, stride, revision, 0, BRect(), crop) && Window(part, 255);
 }

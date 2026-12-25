@@ -318,27 +318,40 @@ check_solid_tiles(GLESCompositor& gpu, uint32* output)
 {
 	const int width = 593, height = 201, pitch = 621;
 	BRect frame(-17, -7, width - 1, height - 1);
-	BRect crop(17, 7, width + 16, height + 6);
-	BRegion damage(BRect(0, 0, width - 1, height - 1));
 	std::vector<uint32> source(pitch * (height + 7));
-	for (int pass = 0; pass < 4; pass++) {
-		for (int y = 7; y < height + 7; y++)
-			std::fill_n(&source[y * pitch + 17], width, 0xffe2602a);
-		if (pass == 1)
-			source[107 * pitch + 144] ^= 1;
-		if (pass == 2)
-			source[(height + 6) * pitch + width + 16] ^= 0x800000;
-		CHECK(gpu.Begin(width, height, 7));
-		CHECK(gpu.OpaqueTile(1009, frame, source.data(), pitch * 4, 41 + pass, crop));
-		CHECK(gpu.Uploaded() == (pass == 1 || pass == 2 ? width * height * 4 : 0));
+	for (int y = 7; y < height + 7; y++)
+		std::fill_n(&source[y * pitch + 17], width, 0xffe2602a);
+	auto draw = [&](int cols, uint64 revision, uint32 generation, bool solid) {
+		BRect crop(17, 7, cols + 16, height + 6);
+		BRegion damage(BRect(0, 0, cols - 1, height - 1));
+		CHECK(gpu.Begin(width, height, generation));
+		CHECK(gpu.OpaqueTile(1009, frame, source.data(), pitch * 4, revision, crop));
+		CHECK(gpu.Uploaded() == (solid ? 0 : uint64(cols) * height * 4));
 		CHECK(gpu.Finish());
-		CHECK(gpu.Present(damage, 7, pitch * 4, output));
+		CHECK(gpu.Present(damage, generation, pitch * 4, output));
 		for (int y = 0; y < height; y++) {
-			for (int x = 0; x < width; x++)
+			for (int x = 0; x < cols; x++)
 				CHECK(output[y * pitch + x] == source[(y + 7) * pitch + x + 17]);
 		}
-	}
-	puts("PASS flat slides, changed interior and last pixels, pitched and offset crops");
+		return 0;
+	};
+	CHECK(draw(width, 41, 7, true) == 0);
+	CHECK(draw(width / 2, 41, 7, true) == 0);
+	source[107 * pitch + 144] ^= 1;
+	CHECK(draw(width, 42, 7, false) == 0);
+	source[107 * pitch + 144] ^= 1;
+	source[(height + 6) * pitch + width + 16] ^= 0x800000;
+	CHECK(draw(width - 1, 43, 7, true) == 0);
+	CHECK(draw(width, 43, 7, false) == 0);
+	source[(height + 6) * pitch + width + 16] ^= 0x800000;
+	CHECK(draw(width, 44, 7, true) == 0);
+	source[107 * pitch + 144] ^= 1;
+	CHECK(draw(width, 44, 8, false) == 0);
+	source[107 * pitch + 144] ^= 1;
+	CHECK(draw(width, 0, 8, true) == 0);
+	source[107 * pitch + 144] ^= 1;
+	CHECK(draw(width, 0, 8, false) == 0);
+	puts("PASS flat tiles, shrinking and growing crops, edits, generation and untracked pixels");
 	return 0;
 }
 
