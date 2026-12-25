@@ -115,6 +115,8 @@ int32 gSubTest;
 const char* gTestName;
 sem_id gWriteStarted = -1;
 	// if set, writes tell so, and take some time
+off_t gGetWhileWriting = -1;
+	// this block is taken into use while it is written
 
 
 void
@@ -177,6 +179,9 @@ ssize_t
 block_cache_write_pos(int fd, off_t offset, const void* buffer, size_t size)
 {
 	int32 index = offset / gBlockSize;
+
+	if (index == gGetWhileWriting)
+		TEST_ASSERT(block_cache_get(gCache, index) != NULL);
 
 	gBlocks[index].written = true;
 	if (!gBlocks[index].write)
@@ -971,6 +976,51 @@ test_low_resource_handler_does_not_wait()
 }
 
 
+/*!	Without transactions, unused blocks may still have to be written. The cache
+	is not locked meanwhile, and the block can be taken into use again.
+*/
+void
+test_get_block_while_it_is_freed()
+{
+	start_test("Get an unused block that is written to be freed");
+
+	make_unused_changed_blocks(4);
+
+	gGetWhileWriting = 1;
+	{
+		WriteLocker locker(&gCache->lock);
+		gCache->RemoveUnusedBlocks(4);
+
+		cached_block* block = gCache->hash.Lookup(1);
+		TEST_ASSERT(block != NULL && block->ref_count == 1 && !block->unused);
+		TEST_ASSERT(gCache->hash.Lookup(0) == NULL);
+		TEST_ASSERT(gCache->hash.Lookup(2) == NULL);
+		TEST_ASSERT(gCache->hash.Lookup(3) == NULL);
+		TEST_ASSERT(gCache->unused_block_count == 0);
+	}
+	gGetWhileWriting = -1;
+	block_cache_put(gCache, 1);
+
+	// a changed block stays, if the lock must not be given up
+	{
+		WriteLocker locker(&gCache->lock);
+		cached_block* block = gCache->hash.Lookup(1);
+		TEST_ASSERT(block != NULL && block->unused);
+		block->last_accessed -= 60;
+		block->is_dirty = true;
+		gCache->RemoveUnusedBlocks(4, 0, false);
+		TEST_ASSERT(gCache->hash.Lookup(1) == block);
+
+		block->is_dirty = false;
+		gCache->RemoveUnusedBlocks(4, 0, false);
+		TEST_ASSERT(gCache->hash.Lookup(1) == NULL);
+	}
+
+	block_cache_delete(gCache, true);
+	gCache = NULL;
+}
+
+
 // #pragma mark -
 
 
@@ -988,6 +1038,7 @@ main(int argc, char** argv)
 	test_discard_and_reuse();
 	test_low_resource_handler_does_not_wait();
 	test_delete_in_low_resource_handler();
+	test_get_block_while_it_is_freed();
 
 	printf("all tests passed\n");
 	return 0;

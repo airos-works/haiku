@@ -278,7 +278,8 @@ struct block_cache : DoublyLinkedListLinkImpl<block_cache> {
 	void			FreeBlock(cached_block* block);
 	cached_block*	NewBlock(off_t blockNumber);
 
-	void			RemoveUnusedBlocks(int32 count, int32 minSecondsOld = 0);
+	void			RemoveUnusedBlocks(int32 count, int32 minSecondsOld = 0,
+						bool canUnlock = true);
 	void			RemoveBlock(cached_block* block);
 	void			DiscardBlock(cached_block* block);
 
@@ -2170,7 +2171,8 @@ block_cache::Allocate()
 		return block;
 
 	// recycle existing before allocating a new one
-	RemoveUnusedBlocks(100);
+	// (the callers work with a block, and must keep the lock)
+	RemoveUnusedBlocks(100, 0, false);
 
 	return object_cache_alloc(buffer_cache, 0);
 }
@@ -2255,13 +2257,21 @@ block_cache::NewBlock(off_t blockNumber)
 }
 
 
+/*!	Removes up to \a count blocks nobody uses from the cache.
+	Blocks that have been changed are written before, if \a canUnlock is
+	\c true: the lock of the cache is given up during that time. Otherwise, or
+	if writing failed, they stay.
+*/
 void
-block_cache::RemoveUnusedBlocks(int32 count, int32 minSecondsOld)
+block_cache::RemoveUnusedBlocks(int32 count, int32 minSecondsOld,
+	bool canUnlock)
 {
 	TRACE("block_cache: remove up to %" B_PRId32 " unused blocks\n", count);
 
-	for (block_list::Iterator iterator = unused_blocks.GetIterator();
-			cached_block* block = iterator.Next();) {
+	int32 maxWrites = canUnlock ? count : 0;
+
+	block_list::Iterator iterator = unused_blocks.GetIterator();
+	while (cached_block* block = iterator.Next()) {
 		if (minSecondsOld >= block->LastAccess()) {
 			// The list is sorted by last access
 			break;
@@ -2269,17 +2279,27 @@ block_cache::RemoveUnusedBlocks(int32 count, int32 minSecondsOld)
 		if (block->busy_reading || block->busy_writing)
 			continue;
 
+		// this can only happen if no transactions are used
+		if (block->is_dirty && !block->discard) {
+			if (maxWrites <= 0)
+				continue;
+
+			if (BlockWriter::WriteBlock(this, block) == B_OK)
+				maxWrites--;
+			else
+				maxWrites = 0;
+
+			// The cache was not locked while the block was written: somebody
+			// may use the block now, or it may be gone, and the list may have
+			// changed as well. Start again; the block is found there if it is
+			// still unused.
+			iterator = unused_blocks.GetIterator();
+			continue;
+		}
+
 		TB(Flush(this, block));
 		TRACE("  remove block %" B_PRIdOFF ", last accessed %" B_PRId32 "\n",
 			block->block_number, block->last_accessed);
-
-		// this can only happen if no transactions are used
-		if (block->is_dirty && !block->discard) {
-			if (block->busy_writing)
-				continue;
-
-			BlockWriter::WriteBlock(this, block);
-		}
 
 		// remove block from lists
 		iterator.Remove();
@@ -2319,6 +2339,10 @@ block_cache::DiscardBlock(cached_block* block)
 }
 
 
+/*!	Takes a block nobody uses out of the cache, to use it for another one.
+	The cache stays locked, so blocks that have to be written first are left
+	to the block writer.
+*/
 cached_block*
 block_cache::_GetUnusedBlock()
 {
@@ -2330,12 +2354,12 @@ block_cache::_GetUnusedBlock()
 			// (BlockPrefetcher reads into unused blocks)
 			continue;
 		}
+		if (block->is_dirty && !block->discard) {
+			// this can only happen if no transactions are used
+			continue;
+		}
 
 		TB(Flush(this, block, true));
-
-		// this can only happen if no transactions are used
-		if (block->is_dirty && !block->discard)
-			BlockWriter::WriteBlock(this, block);
 
 		// remove block from lists
 		iterator.Remove();
