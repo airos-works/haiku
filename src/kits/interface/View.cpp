@@ -5130,7 +5130,7 @@ BView::_AddChild(BView* child, BView* before)
 		_CheckLockAndSwitchCurrent();
 
 		child->_SetOwner(fOwner);
-		child->_CreateSelf();
+		child->_CreateSelf(before);
 		child->_Attach();
 
 		if (lockedOwner)
@@ -6589,9 +6589,11 @@ BView::_AddChildToList(BView* child, BView* before)
 	This is only done for views that are part of the view hierarchy, ie. when
 	they are attached to a window.
 	RemoveSelf() deletes the server object again.
+	In the server, too, it comes before the sibling \a before (which is below it
+	on the screen), or last. That sibling has to exist there already.
 */
 bool
-BView::_CreateSelf()
+BView::_CreateSelf(BView* before)
 {
 	// AS_VIEW_CREATE & AS_VIEW_CREATE_ROOT do not use the
 	// current view mechanism via _CheckLockAndSwitchCurrent() - the token
@@ -6616,6 +6618,8 @@ BView::_CreateSelf()
 		fOwner->fLink->Attach<int32>(B_NULL_TOKEN);
 	else
 		fOwner->fLink->Attach<int32>(_get_object_token_(fParent));
+	fOwner->fLink->Attach<int32>(before != NULL
+		? _get_object_token_(before) : B_NULL_TOKEN);
 	fOwner->fLink->Flush();
 
 	_CheckOwnerLockAndSwitchCurrent();

@@ -67,6 +67,8 @@ public:
 			bool				IsEnabled();
 
 	// only for use by MixerCore
+			void				ClearMissingFrames(int64 framepos,
+									bigtime_t time, int32 frames);
 			bool				GetMixerChannelInfo(int mixerChannel,
 									int64 framepos, bigtime_t time,
 									const float** _buffer,
@@ -160,7 +162,7 @@ MixerInput::GetMixerChannelInfo(int mixerChannel, int64 framepos,
 	}
 #endif
 
-	if (time > fLastDataAvailableTime)
+	if (time >= fLastDataAvailableTime)
 		return false;
 
 	int32 offset = framepos % fMixBufferFrameCount;

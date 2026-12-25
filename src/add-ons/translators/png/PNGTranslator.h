@@ -81,10 +81,10 @@ protected:
 		
 private:
 	status_t translate_from_png_to_bits(BPositionIO *inSource,
-		BPositionIO *outDestination);
+		BPositionIO *outDestination, BMessage *ioExtension);
 		
 	status_t translate_from_png(BPositionIO *inSource, uint32 outType,
-		BPositionIO *outDestination);
+		BPositionIO *outDestination, BMessage *ioExtension);
 		
 	status_t translate_from_bits_to_png(BPositionIO *inSource,
 		BPositionIO *outDestination);

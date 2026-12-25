@@ -2,8 +2,18 @@ SubDir HAIKU_TOP src tests add-ons translators size_hint ;
 
 UsePrivateHeaders shared ;
 
+local avifLibrary ;
+if [ FIsBuildFeatureEnabled libavif ] {
+	# writes the pictures that are turned
+	UseBuildFeatureHeaders libavif ;
+	SubDirC++Flags -DWITH_LIBAVIF ;
+	avifLibrary = [ BuildFeatureAttribute libavif : library ] ;
+	Includes [ FGristFiles translator_size_hint_test.cpp ]
+		: [ BuildFeatureAttribute libavif : headers ] ;
+}
+
 SimpleTest translator_size_hint_test :
 	translator_size_hint_test.cpp
 
-	: be translation [ TargetLibstdc++ ]
+	: be translation $(avifLibrary) [ TargetLibstdc++ ]
 ;

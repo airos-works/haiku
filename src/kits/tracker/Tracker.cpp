@@ -84,6 +84,7 @@ All rights reserved.
 #include "StatusWindow.h"
 #include "TaskLoop.h"
 #include "Thread.h"
+#include "Thumbnails.h"
 #include "TrackerSettings.h"
 #include "TrackerSettingsWindow.h"
 #include "TrackerString.h"
@@ -457,6 +458,9 @@ TTracker::Quit()
 
 	delete gPreloader;
 	delete fTaskLoop;
+
+	// its threads use the icon cache
+	StopThumbnails();
 	delete IconCache::sIconCache;
 
 	_inherited::Quit();

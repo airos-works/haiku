@@ -1590,6 +1590,14 @@ BApplication::_WindowQuitLoop(bool quitFilePanels, bool force)
 		if (!window->Lock())
 			continue;
 
+		if (window->fOffscreen) {
+			// Another thread was just making a bitmap that accepts views: its
+			// window is in the list before this is set, but locked until it is
+			// complete. It belongs to the bitmap. WindowAt() skips it now.
+			window->Unlock();
+			continue;
+		}
+
 		// don't quit file panels if we haven't been asked for it
 		if (!quitFilePanels && window->IsFilePanel()) {
 			window->Unlock();

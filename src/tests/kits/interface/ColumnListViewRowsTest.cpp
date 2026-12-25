@@ -329,6 +329,13 @@ private:
 			int32 index = _Random(2) == 0
 				? -1 : _Random(fView->CountRows(parent) + 1);
 			fView->AddRows(&rows, index, parent);
+			if (index >= 0 && !fSorted && !sCompareOnly) {
+				for (int32 i = 0; i < add; i++) {
+					check(fView->RowAt(index + i, parent) == rows.ItemAt(i),
+						"row %" B_PRId32 " of those added at %" B_PRId32
+						" is not at its place", i, index);
+				}
+			}
 			return "add rows";
 		}
 		if (count == 0)
@@ -530,8 +537,10 @@ private:
 			if (wanted < 0)
 				wanted = 0;
 			// The range is not always made smaller, to not scroll the list.
-			check(max >= wanted, "scroll bar ends at %g instead of %g",
-				max, wanted);
+			check(max == wanted
+					|| (max > wanted && outline->Bounds().top > wanted),
+				"scroll bar ends at %g instead of %g, the list is at %g",
+				max, wanted, outline->Bounds().top);
 		}
 
 		if (!draw)

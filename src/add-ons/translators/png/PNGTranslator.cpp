@@ -41,6 +41,8 @@
 #define PNG_NO_PEDANTIC_WARNINGS
 #include <png.h>
 
+#include <TranslatorSizeHint.h>
+
 #include "PNGView.h"
 
 #undef B_TRANSLATION_CONTEXT
@@ -162,7 +164,16 @@ void
 pngcb_read_data(png_structp ppng, png_bytep pdata, png_size_t length)
 {
 	BPositionIO *pio = get_pio(ppng);
-	pio->Read(pdata, static_cast<size_t>(length));
+	while (length > 0) {
+		const ssize_t bytesRead = pio->Read(pdata, length);
+		if (bytesRead <= 0) {
+			// The file is not complete, or its reader gives up. There is
+			// nothing in the buffer that could be decoded.
+			png_error(ppng, "Read Error");
+		}
+		pdata += bytesRead;
+		length -= bytesRead;
+	}
 }
 
 void
@@ -307,9 +318,169 @@ void alert_warning(png_structp ppng, png_const_charp error_msg)
 	// so the warnings are just ignored.
 }
 
+
+/*!	Makes a smaller version of a picture of 32 bit pixels while it is read, so
+	that the whole of it is never in memory: each pixel is the average of those
+	in its place.
+*/
+class SmallPicture {
+public:
+	SmallPicture(uint32 fullWidth, uint32 fullHeight, int32 sizeHint,
+			bool hasAlpha)
+		:
+		fFullWidth(fullWidth),
+		fFullHeight(fullHeight),
+		fHasAlpha(hasAlpha),
+		fRowsInMemory(0),
+		fColumnEnds(NULL),
+		fSums(NULL),
+		fRow(NULL)
+	{
+		// The sums must fit into 32 bits, and the shorter side can shrink up
+		// to twice as much as the longer one.
+		const uint32 longerSide = max_c(fullWidth, fullHeight);
+		const uint32 size = max_c((uint32)sizeHint,
+			longerSide / kLargestFactor + 1);
+		fWidth = max_c(1, (uint64)fullWidth * size / longerSide);
+		fHeight = max_c(1, (uint64)fullHeight * size / longerSide);
+	}
+
+	~SmallPicture()
+	{
+		delete[] fColumnEnds;
+		delete[] fSums;
+		delete[] fRow;
+	}
+
+	/*!	Is it worth it? */
+	static bool Wanted(uint32 fullWidth, uint32 fullHeight, int32 sizeHint)
+	{
+		return sizeHint > 0
+			&& max_c(fullWidth, fullHeight) / 2 >= (uint32)sizeHint;
+	}
+
+	/*!	With \a anyOrder, the rows can come in any order, as in the passes of
+		an interlaced file. Else they have to come from the top to the bottom.
+	*/
+	status_t Init(bool anyOrder)
+	{
+		fRowsInMemory = anyOrder ? fHeight : 1;
+		const size_t sums = (size_t)fRowsInMemory * fWidth * 4;
+		fColumnEnds = new(std::nothrow) uint32[fWidth];
+		fSums = new(std::nothrow) uint32[sums];
+		fRow = new(std::nothrow) uint8[fWidth * 4];
+		if (fColumnEnds == NULL || fSums == NULL || fRow == NULL)
+			return B_NO_MEMORY;
+
+		for (uint32 x = 0; x < fWidth; x++)
+			fColumnEnds[x] = _End(x, fFullWidth, fWidth);
+		memset(fSums, 0, sums * sizeof(uint32));
+		return B_OK;
+	}
+
+	uint32 Width() const	{ return fWidth; }
+	uint32 Height() const	{ return fHeight; }
+
+	/*!	Adds pixels of the row \a y of the file: the one at \a firstX, and
+		every \a stepX-th after that.
+	*/
+	void AddPixels(const uint8 *pixels, uint32 y, uint32 firstX = 0,
+		uint32 stepX = 1)
+	{
+		uint32 *sums = fSums;
+		if (fRowsInMemory > 1)
+			sums += (size_t)((uint64)y * fHeight / fFullHeight) * fWidth * 4;
+
+		uint32 x = firstX;
+		for (uint32 i = 0; i < fWidth; i++, sums += 4) {
+			const uint32 end = fColumnEnds[i];
+			uint32 blue = 0;
+			uint32 green = 0;
+			uint32 red = 0;
+			uint32 alpha = 0;
+			if (fHasAlpha) {
+				// what can't be seen has no color to add
+				for (; x < end; x += stepX, pixels += 4) {
+					blue += pixels[0] * pixels[3];
+					green += pixels[1] * pixels[3];
+					red += pixels[2] * pixels[3];
+					alpha += pixels[3];
+				}
+			} else {
+				for (; x < end; x += stepX, pixels += 4) {
+					blue += pixels[0];
+					green += pixels[1];
+					red += pixels[2];
+				}
+			}
+			sums[0] += blue;
+			sums[1] += green;
+			sums[2] += red;
+			sums[3] += alpha;
+		}
+	}
+
+	/*!	Is \a y the last row of the file that is a part of a row here? */
+	bool IsLastRow(uint32 y) const
+	{
+		return _End((uint64)y * fHeight / fFullHeight, fFullHeight, fHeight)
+			== y + 1;
+	}
+
+	/*!	The row \a y of this picture, once it has all of its pixels. Without
+		"any order" that is the one of the last pixels.
+	*/
+	const uint8 *Row(uint32 y)
+	{
+		const uint32 rows = _End(y, fFullHeight, fHeight)
+			- (y > 0 ? _End(y - 1, fFullHeight, fHeight) : 0);
+		uint32 *sums = fSums;
+		if (fRowsInMemory > 1)
+			sums += (size_t)y * fWidth * 4;
+
+		uint32 start = 0;
+		uint8 *pixel = fRow;
+		for (uint32 i = 0; i < fWidth; i++, sums += 4, pixel += 4) {
+			const uint32 count = (fColumnEnds[i] - start) * rows;
+			start = fColumnEnds[i];
+			const uint32 weight = fHasAlpha ? sums[3] : count;
+			for (int32 c = 0; c < 3; c++) {
+				pixel[c] = weight > 0
+					? ((uint64)sums[c] + weight / 2) / weight : 0;
+			}
+			pixel[3] = fHasAlpha ? (sums[3] + count / 2) / count : 255;
+		}
+
+		if (fRowsInMemory == 1)
+			memset(fSums, 0, (size_t)fWidth * 4 * sizeof(uint32));
+		return fRow;
+	}
+
+private:
+	static const uint32 kLargestFactor = 128;
+
+	/*!	Where the pixels end that \a index of \a count takes the place of. */
+	static uint32 _End(uint32 index, uint32 fullCount, uint32 count)
+	{
+		return (((uint64)index + 1) * fullCount + count - 1) / count;
+	}
+
+private:
+	uint32	fFullWidth;
+	uint32	fFullHeight;
+	uint32	fWidth;
+	uint32	fHeight;
+	bool	fHasAlpha;
+	uint32	fRowsInMemory;
+	uint32	*fColumnEnds;
+	uint32	*fSums;
+	uint8	*fRow;
+};
+
+
 status_t
 PNGTranslator::translate_from_png_to_bits(BPositionIO *inSource,
-	BPositionIO *outDestination)
+	BPositionIO *outDestination, BMessage *ioExtension)
 {
 	if (identify_png_header(inSource, NULL) != B_OK)
 		return B_NO_TRANSLATOR;
@@ -326,6 +497,7 @@ PNGTranslator::translate_from_png_to_bits(BPositionIO *inSource,
 	uint8 ** volatile prows = NULL;
 	uint8 * volatile prow = NULL;
 	volatile png_uint_32 nalloc = 0;
+	SmallPicture * volatile psmall = NULL;
 
 	png_structp ppng = NULL;
 	png_infop pinfo = NULL;
@@ -409,6 +581,23 @@ PNGTranslator::translate_from_png_to_bits(BPositionIO *inSource,
 			if (rowbytes < kbytes * width)
 				rowbytes = kbytes * width;
 
+			// what the bitmap gets
+			png_uint_32 outwidth = width, outheight = height;
+			const int32 sizehint = BPrivate::translator_size_hint(ioExtension);
+			if (SmallPicture::Wanted(width, height, sizehint)) {
+				psmall = new(std::nothrow) SmallPicture(width, height,
+					sizehint, balpha);
+				if (psmall == NULL
+					|| psmall->Init(interlace_type != PNG_INTERLACE_NONE)
+						!= B_OK) {
+					result = B_NO_MEMORY;
+					break;
+				}
+				outwidth = psmall->Width();
+				outheight = psmall->Height();
+				BPrivate::set_translator_full_size(ioExtension, width, height);
+			}
+
 			if (!bdataonly) {
 				// Write out the data to outDestination
 				// Construct and write Be bitmap header
@@ -416,20 +605,25 @@ PNGTranslator::translate_from_png_to_bits(BPositionIO *inSource,
 				bitsHeader.magic = B_TRANSLATOR_BITMAP;
 				bitsHeader.bounds.left = 0;
 				bitsHeader.bounds.top = 0;
-				bitsHeader.bounds.right = width - 1;
-				bitsHeader.bounds.bottom = height - 1;
-				bitsHeader.rowBytes = 4 * width;
+				bitsHeader.bounds.right = outwidth - 1;
+				bitsHeader.bounds.bottom = outheight - 1;
+				bitsHeader.rowBytes = 4 * outwidth;
 				if (balpha)
 					bitsHeader.colors = B_RGBA32;
 				else
 					bitsHeader.colors = B_RGB32;
-				bitsHeader.dataSize = bitsHeader.rowBytes * height;
+				bitsHeader.dataSize = bitsHeader.rowBytes * outheight;
 				if (swap_data(B_UINT32_TYPE, &bitsHeader,
 					sizeof(TranslatorBitmap), B_SWAP_HOST_TO_BENDIAN) != B_OK) {
 					result = B_ERROR;
 					break;
 				}
-				outDestination->Write(&bitsHeader, sizeof(TranslatorBitmap));
+				if (outDestination->Write(&bitsHeader, sizeof(TranslatorBitmap))
+						!= (ssize_t)sizeof(TranslatorBitmap)) {
+					// such as a bitmap that is too large to be made
+					result = B_IO_ERROR;
+					break;
+				}
 
 				if (bheaderonly) {
 					result = B_OK;
@@ -437,7 +631,53 @@ PNGTranslator::translate_from_png_to_bits(BPositionIO *inSource,
 				}
 			}
 
-			if (interlace_type == PNG_INTERLACE_NONE) {
+			if (psmall != NULL) {
+				prow = new(std::nothrow) uint8[rowbytes];
+				if (!prow) {
+					result = B_NO_MEMORY;
+					break;
+				}
+
+				if (interlace_type == PNG_INTERLACE_NONE) {
+					png_uint_32 outrow = 0;
+					for (png_uint_32 i = 0; i < height; i++) {
+						png_read_row(ppng, prow, NULL);
+						psmall->AddPixels(prow, i);
+						if (psmall->IsLastRow(i)) {
+							outDestination->Write(psmall->Row(outrow++),
+								outwidth * kbytes);
+						}
+					}
+				} else {
+					// Without png_set_interlace_handling(), the rows are those
+					// of the smaller images the file has, one after the other.
+					for (int pass = 0; pass < 7; pass++) {
+						if (PNG_PASS_COLS(width, pass) == 0)
+							continue;
+						const png_uint_32 rows = PNG_PASS_ROWS(height, pass);
+						for (png_uint_32 i = 0; i < rows; i++) {
+							png_read_row(ppng, prow, NULL);
+							psmall->AddPixels(prow,
+								PNG_ROW_FROM_PASS_ROW(i, pass),
+								PNG_PASS_START_COL(pass),
+								1 << PNG_PASS_COL_SHIFT(pass));
+						}
+					}
+					for (png_uint_32 i = 0; i < outheight; i++) {
+						outDestination->Write(psmall->Row(i),
+							outwidth * kbytes);
+					}
+
+					result = B_OK;
+						// as below
+				}
+
+				png_read_end(ppng, NULL);
+				result = B_OK;
+
+				break;
+
+			} else if (interlace_type == PNG_INTERLACE_NONE) {
 				// allocate buffer for storing PNG row
 				prow = new(std::nothrow) uint8[rowbytes];
 				if (!prow) {
@@ -493,6 +733,8 @@ PNGTranslator::translate_from_png_to_bits(BPositionIO *inSource,
 	if (ppng) {
 		delete[] prow;
 		prow = NULL;
+		delete psmall;
+		psmall = NULL;
 
 		// delete row pointers and array of pointers to rows
 		while (nalloc) {
@@ -514,11 +756,12 @@ PNGTranslator::translate_from_png_to_bits(BPositionIO *inSource,
 
 status_t
 PNGTranslator::translate_from_png(BPositionIO *inSource, uint32 outType,
-	BPositionIO *outDestination)
+	BPositionIO *outDestination, BMessage *ioExtension)
 {
-	if (outType == B_TRANSLATOR_BITMAP)
-		return translate_from_png_to_bits(inSource, outDestination);
-	else {
+	if (outType == B_TRANSLATOR_BITMAP) {
+		return translate_from_png_to_bits(inSource, outDestination,
+			ioExtension);
+	} else {
 		// Translate from PNG to PNG
 		translate_direct_copy(inSource, outDestination);
 		return B_OK;
@@ -1001,7 +1244,8 @@ PNGTranslator::DerivedTranslate(BPositionIO *inSource,
 		return translate_from_bits_to_png(inSource, outDestination);
 	else if (baseType == 0)
 		// if inSource is NOT in bits format
-		return translate_from_png(inSource, outType, outDestination);
+		return translate_from_png(inSource, outType, outDestination,
+			ioExtension);
 	else
 		return B_NO_TRANSLATOR;
 }

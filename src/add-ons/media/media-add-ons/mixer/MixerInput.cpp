@@ -745,6 +745,37 @@ MixerInput::MixBufferDuration() const
 }
 
 
+/*!	Of the frames that are to be read now, silences those that no buffer came
+	for: what is there was played before. That is so when the input ends, or
+	its next buffer is late.
+*/
+void
+MixerInput::ClearMissingFrames(int64 framepos, bigtime_t time, int32 frames)
+{
+	if (fMixBuffer == NULL || fLastDataFrameWritten < 0
+		|| time >= fLastDataAvailableTime) {
+		// GetMixerChannelInfo() does not let any of them be read
+		return;
+	}
+	if (time + duration_for_frames(fMixBufferFrameRate, frames)
+			<= fLastDataAvailableTime)
+		return;
+
+	const int32 offset = framepos % fMixBufferFrameCount;
+	const int32 end = (fLastDataFrameWritten + 1) % fMixBufferFrameCount;
+	int32 available = (end - offset + fMixBufferFrameCount)
+		% fMixBufferFrameCount;
+	if (available > fMixBufferFrameCount / 2) {
+		// The time and the frames are rounded differently: the last sound ended
+		// a frame or two before this buffer.
+		available = 0;
+	}
+	if (available < frames)
+		_ClearMixBuffer(offset + available,
+			min_c(offset + frames, fMixBufferFrameCount));
+}
+
+
 void
 MixerInput::_ClearMixBuffer(int32 fromFrame, int32 toFrame)
 {

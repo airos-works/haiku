@@ -5503,6 +5503,12 @@ OutlineView::AddRows(BList* addedRows, int32 index, BRow* parentRow)
 		int insertedIndex = AddRowToParentOnly(row, index, parentRow);
 
 		if (insertedIndex >= 0) {
+			if (insertedIndex == index) {
+				// the next one goes below it (when sorting, the index does not
+				// matter)
+				index++;
+			}
+
 			if (isInOpenBranch && countAddedRows <= kMaxSingleRows)
 				fVisibleRows.Add(row, insertedIndex);
 
@@ -5677,7 +5683,8 @@ OutlineView::FixScrollBar(bool scrollToFit)
 				vScrollBar->SetRange(0.0, maxScrollBarValue);
 				vScrollBar->SetSteps(20.0, fVisibleRect.Height());
 			}
-		} else if (vScrollBar->Value() == 0.0 || fItemsHeight == 0.0)
+		} else if (scrollToFit || vScrollBar->Value() == 0.0
+			|| fItemsHeight == 0.0)
 			vScrollBar->SetRange(0.0, 0.0);		// disable scroll bar.
 	}
 }
@@ -5765,13 +5772,21 @@ OutlineView::ScrollTo(BPoint position)
 	// the scroll bar because the user was scrolled down too far.  Take
 	// this opportunity to sneak it in if we can.
 	BScrollBar* vScrollBar = ScrollBar(B_VERTICAL);
-	float maxScrollBarValue = fItemsHeight - fVisibleRect.Height();
-	float min, max;
-	vScrollBar->GetRange(&min, &max);
+	const float maxScrollBarValue
+		= max_c(roundf(fItemsHeight - fVisibleRect.Height()), 0.0f);
+	float min = 0.0f;
+	float max = maxScrollBarValue;
+	if (vScrollBar != NULL)
+		vScrollBar->GetRange(&min, &max);
 	if (max != maxScrollBarValue && position.y > maxScrollBarValue)
 		FixScrollBar(true);
 
 	_inherited::ScrollTo(position);
+
+	if (max != maxScrollBarValue && position.y <= maxScrollBarValue) {
+		// back where there are rows: nothing moves
+		FixScrollBar(true);
+	}
 }
 
 
