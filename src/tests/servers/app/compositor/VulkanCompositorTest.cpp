@@ -538,6 +538,81 @@ public:
 		puts("PASS allocation failure, optional import and unconfirmed fence recovery rules");
 	}
 
+#ifdef __HAIKU__
+	// Substitute only the external allocation request. Create, bind and
+	// retire real Vulkan buffers, without opening the physical display.
+	static void CheckAMDImport(bool software)
+	{
+		GPU gpu;
+		CHECK(gpu.Init(software));
+		gpu._Free(gpu.fOutput);
+		gpu.fUseIntel = false;
+		gpu.fUseAMD = true;
+		const uint32_t width = 127, height = 89, pitch = 160 * 4;
+		CHECK(gpu.Begin(width, height, 0));
+		static GPU::ScanoutImport layout;
+		static PFN_vkAllocateMemory allocate;
+		static unsigned calls;
+		static VkResult result;
+		layout = {(VkStructureType)1000399000, nullptr, 128, 96, pitch, 1024 * 1024};
+		allocate = gpu.fAPI.AllocateMemory;
+		calls = 0;
+		result = VK_SUCCESS;
+		gpu.fAPI.AllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info,
+			const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
+			auto* target = (GPU::ScanoutImport*)info->pNext;
+			CHECK(target && target->sType == layout.sType && !target->pNext);
+			calls++;
+			if (result != VK_SUCCESS)
+				return result;
+			*target = layout;
+			VkMemoryAllocateInfo local = *info;
+			local.pNext = nullptr;
+			local.allocationSize = 1024 * 1024;
+			return allocate(device, &local, callbacks, memory);
+		};
+		const void* bits = &layout;
+		CHECK(gpu.ImportScanout(bits, pitch, 1));
+		CHECK(gpu.ImportScanout(bits, pitch, 1) && calls == 1);
+		GPU::Draw fill = {};
+		fill.width = width;
+		fill.height = height;
+		fill.color = 0xff417acd;
+		CHECK(gpu.Dispatch(fill) && gpu.Finish(false));
+		gpu.fPending = true;
+		CHECK(!gpu.ImportScanout(bits, pitch, 2));
+		CHECK(gpu.MatchesScanout(bits, width, height, pitch, 1));
+		gpu.fPending = false;
+		// A retained allocation up to 125% of the aligned dimensions
+		// fits. A frame from the previous generation cannot follow it.
+		layout.width = 160;
+		CHECK(gpu.ImportScanout(bits, pitch, 2) && calls == 2);
+		GPU::PresentRect all = {0, 0, width, height};
+		CHECK(!gpu.Present(&all, 1));
+		layout.height++;
+		CHECK(!gpu.ImportScanout(bits, pitch, 3) && !gpu.fScanout.handle);
+		CHECK(!gpu.ImportScanout(bits, pitch, 3) && calls == 3);
+		layout.height--;
+		layout.rowPitch += 4;
+		CHECK(!gpu.ImportScanout(bits, pitch, 4));
+		layout.rowPitch = pitch;
+		layout.size = pitch * layout.height - 1;
+		CHECK(!gpu.ImportScanout(bits, pitch, 5));
+		layout.size = 1024 * 1024;
+		result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+		CHECK(!gpu.ImportScanout(bits, pitch, 6) && !gpu.Failed());
+		result = VK_SUCCESS;
+		CHECK(gpu.ImportScanout(bits, pitch, 7) && calls == 7);
+		gpu.DiscardScanout();
+		CHECK(gpu.ImportScanout(bits, pitch, 7) && calls == 8);
+		result = VK_ERROR_DEVICE_LOST;
+		CHECK(!gpu.ImportScanout(bits, pitch, 8));
+		CHECK(gpu.Failed() && gpu.DeviceLost() && gpu.CanRecover());
+		gpu.fAPI.AllocateMemory = allocate;
+		puts("PASS simulated RADV import, retained modes, generation changes and loss");
+	}
+#endif
+
 	static void Run(GPU& gpu)
 	{
 		const unsigned width = 127, height = 89, stride = 138;
@@ -1548,6 +1623,9 @@ main(int argc, char** argv)
 	}
 	PresentationTest::CheckLoss(argc == 2 && strcmp(argv[1], "--software") == 0);
 	PresentationTest::CheckMemoryPressure(argc == 2 && strcmp(argv[1], "--software") == 0);
+#ifdef __HAIKU__
+	PresentationTest::CheckAMDImport(argc == 2 && strcmp(argv[1], "--software") == 0);
+#endif
 	PresentationTest::Run(gpu);
 	PresentationTest::Trim(gpu);
 	check_partial(gpu);

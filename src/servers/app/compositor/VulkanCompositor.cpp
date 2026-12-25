@@ -1183,13 +1183,17 @@ VulkanCompositor::MatchesScanout(const void* bits, uint32_t width, uint32_t heig
 bool
 VulkanCompositor::ImportScanout(const void* bits, uint32_t pitch, uint32_t generation)
 {
-	if (fFailed || (!fDiscrete && !fIntel && !fUseAMD) || !bits || pitch % 4 || pitch / 4 < fWidth
+	if (fPending || fFailed || (!fDiscrete && !fIntel && !fUseAMD)
+		|| !bits || pitch % 4 || pitch / 4 < fWidth
 		|| !fHeight || uint64_t(pitch) * fHeight > fProperties.limits.maxStorageBufferRange)
 		return false;
 	if (fScanoutBits == bits && fGeneration == generation && fScanoutWidth == fWidth
 		&& fScanoutHeight == fHeight && fScanoutPitch == pitch)
 		return fScanout.handle != VK_NULL_HANDLE || fIntelTarget;
 
+	// A completed frame belongs to the old mode, even if a driver
+	// reused the address, dimensions and pitch for this generation.
+	fReadyToPresent = false;
 	// A driver without the import facility should only be probed once per mode.
 	_Free(fScanout);
 	fScanoutBits = bits;
@@ -1236,12 +1240,7 @@ VulkanCompositor::_ImportScanout(uint32_t pitch)
 	// duplicates the display's memory handle and returns its actual layout.
 	if (!fUseAMD && (fProperties.vendorID != 0x10de || !strstr(Name(), "NVK")))
 		return false;
-	struct ImportScanout {
-		VkStructureType sType;
-		void* pNext;
-		uint32_t width, height, rowPitch;
-		VkDeviceSize size;
-	} screen = {};
+	ScanoutImport screen = {};
 	screen.sType = (VkStructureType)1000399000;
 	VkBufferCreateInfo info = {};
 	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;

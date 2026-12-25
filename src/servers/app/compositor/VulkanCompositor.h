@@ -110,6 +110,14 @@ public:
 
 private:
 	friend class PresentationTest;
+	// Private RADV and NVK import ABI. The driver fills in the actual
+	// allocation layout when it duplicates the display memory handle.
+	struct ScanoutImport {
+		VkStructureType sType;
+		void* pNext;
+		uint32_t width, height, rowPitch;
+		VkDeviceSize size;
+	};
 	struct Buffer {
 		VkBuffer handle;
 		VkDeviceMemory memory;
