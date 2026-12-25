@@ -545,11 +545,13 @@ bfs_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset, size_t size,
 	uint32 index = 0, max = *_count;
 	block_run run;
 	off_t fileOffset;
+	indirect_run_position position;
 
 	//FUNCTION_START(("offset = %lld, size = %lu\n", offset, size));
 
 	while (true) {
-		status_t status = inode->FindBlockRun(offset, run, fileOffset);
+		status_t status = inode->FindBlockRun(offset, run, fileOffset,
+			&position);
 		if (status != B_OK)
 			return status;
 
@@ -1592,7 +1594,10 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 		bool changedSize = false, changedTime = false;
 		Index index(volume);
 
-		if (needsTrimming) {
+		// The file may have been removed while the inode was not locked, or
+		// closed by someone else as well. Inode::Remove() has taken it out of
+		// the indices, and nobody would remove what is added to them now.
+		if (needsTrimming && inode->NeedsTrimming()) {
 			status = inode->TrimPreallocation(transaction);
 			if (status < B_OK) {
 				FATAL(("Could not trim preallocated blocks: inode %" B_PRIdINO
@@ -1614,7 +1619,13 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 					inode->WriteLockInTransaction(transaction);
 			}
 		}
-		if (status == B_OK && inode->OldSize() != inode->Size()) {
+
+		// (only asked now, as the inode was not locked between the two
+		// transactions above)
+		const bool updateIndices = !inode->IsDeleted();
+
+		if (status == B_OK && updateIndices
+			&& inode->OldSize() != inode->Size()) {
 			if (inode->InSizeIndex()) {
 				status = index.UpdateSize(transaction, inode);
 				if (status == B_BAD_INDEX)
@@ -1622,7 +1633,7 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 			}
 			changedSize = true;
 		}
-		if (status == B_OK
+		if (status == B_OK && updateIndices
 			&& inode->OldLastModified() != inode->LastModified()) {
 			if (inode->InLastModifiedIndex()) {
 				status = index.UpdateLastModified(transaction, inode,

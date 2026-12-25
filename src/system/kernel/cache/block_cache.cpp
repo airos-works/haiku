@@ -260,6 +260,13 @@ struct block_cache : DoublyLinkedListLinkImpl<block_cache> {
 	NotificationList pending_notifications;
 	ConditionVariable condition_variable;
 
+	int32			users;
+		// how many are at this cache in get_next_block_cache(). They do not
+		// hold the lock all the time, so block_cache_delete() waits for them.
+		// Guarded by sCachesLock, like the next two.
+	bool			deleting;
+	ConditionVariable users_condition;
+
 					block_cache(int fd, off_t numBlocks, size_t blockSize,
 						bool readOnly);
 					~block_cache();
@@ -271,13 +278,12 @@ struct block_cache : DoublyLinkedListLinkImpl<block_cache> {
 	void			FreeBlock(cached_block* block);
 	cached_block*	NewBlock(off_t blockNumber);
 
-	void			RemoveUnusedBlocks(int32 count, int32 minSecondsOld = 0);
+	void			RemoveUnusedBlocks(int32 count, int32 minSecondsOld = 0,
+						bool canUnlock = true);
 	void			RemoveBlock(cached_block* block);
 	void			DiscardBlock(cached_block* block);
 
 private:
-	static void		_LowMemoryHandler(void* data, uint32 resources,
-						int32 level);
 	cached_block*	_GetUnusedBlock();
 };
 
@@ -862,8 +868,6 @@ static sem_id sEventSemaphore;
 static mutex sNotificationsLock
 	= MUTEX_INITIALIZER("block cache notifications");
 static thread_id sNotifierWriterThread;
-static DoublyLinkedListLink<block_cache> sMarkCache;
-	// TODO: this only works if the link is the first entry of block_cache
 static object_cache* sBlockCache;
 
 
@@ -990,7 +994,8 @@ flush_pending_notifications()
 	while (iterator.HasNext()) {
 		block_cache* cache = iterator.Next();
 
-		flush_pending_notifications(cache);
+		if (!cache->deleting)
+			flush_pending_notifications(cache);
 	}
 }
 
@@ -2111,7 +2116,9 @@ block_cache::block_cache(int _fd, off_t numBlocks, size_t blockSize,
 	last_block_write(0),
 	last_block_write_duration(0),
 	num_dirty_blocks(0),
-	read_only(readOnly)
+	read_only(readOnly),
+	users(0),
+	deleting(false)
 {
 }
 
@@ -2119,8 +2126,6 @@ block_cache::block_cache(int _fd, off_t numBlocks, size_t blockSize,
 /*! Should be called with the cache's lock held. */
 block_cache::~block_cache()
 {
-	unregister_low_resource_handler(&_LowMemoryHandler, this);
-
 	delete_object_cache(buffer_cache);
 
 	rw_lock_destroy(&lock);
@@ -2136,6 +2141,7 @@ block_cache::Init()
 	busy_reading_condition.Init(this, "cache block busy_reading");
 	busy_writing_condition.Init(this, "cache block busy writing");
 	condition_variable.Init(this, "cache transaction sync");
+	users_condition.Init(this, "block cache users");
 
 	buffer_cache = create_object_cache("block cache buffers", block_size,
 		CACHE_NO_DEPOT | CACHE_LARGE_SLAB);
@@ -2145,12 +2151,7 @@ block_cache::Init()
 	if (hash.Init(1024) != B_OK)
 		return B_NO_MEMORY;
 
-	if (transaction_hash.Init(16) != B_OK)
-		return B_NO_MEMORY;
-
-	return register_low_resource_handler(&_LowMemoryHandler, this,
-		B_KERNEL_RESOURCE_PAGES | B_KERNEL_RESOURCE_MEMORY
-			| B_KERNEL_RESOURCE_ADDRESS_SPACE, 0);
+	return transaction_hash.Init(16);
 }
 
 
@@ -2170,7 +2171,8 @@ block_cache::Allocate()
 		return block;
 
 	// recycle existing before allocating a new one
-	RemoveUnusedBlocks(100);
+	// (the callers work with a block, and must keep the lock)
+	RemoveUnusedBlocks(100, 0, false);
 
 	return object_cache_alloc(buffer_cache, 0);
 }
@@ -2255,13 +2257,21 @@ block_cache::NewBlock(off_t blockNumber)
 }
 
 
+/*!	Removes up to \a count blocks nobody uses from the cache.
+	Blocks that have been changed are written before, if \a canUnlock is
+	\c true: the lock of the cache is given up during that time. Otherwise, or
+	if writing failed, they stay.
+*/
 void
-block_cache::RemoveUnusedBlocks(int32 count, int32 minSecondsOld)
+block_cache::RemoveUnusedBlocks(int32 count, int32 minSecondsOld,
+	bool canUnlock)
 {
 	TRACE("block_cache: remove up to %" B_PRId32 " unused blocks\n", count);
 
-	for (block_list::Iterator iterator = unused_blocks.GetIterator();
-			cached_block* block = iterator.Next();) {
+	int32 maxWrites = canUnlock ? count : 0;
+
+	block_list::Iterator iterator = unused_blocks.GetIterator();
+	while (cached_block* block = iterator.Next()) {
 		if (minSecondsOld >= block->LastAccess()) {
 			// The list is sorted by last access
 			break;
@@ -2269,17 +2279,27 @@ block_cache::RemoveUnusedBlocks(int32 count, int32 minSecondsOld)
 		if (block->busy_reading || block->busy_writing)
 			continue;
 
+		// this can only happen if no transactions are used
+		if (block->is_dirty && !block->discard) {
+			if (maxWrites <= 0)
+				continue;
+
+			if (BlockWriter::WriteBlock(this, block) == B_OK)
+				maxWrites--;
+			else
+				maxWrites = 0;
+
+			// The cache was not locked while the block was written: somebody
+			// may use the block now, or it may be gone, and the list may have
+			// changed as well. Start again; the block is found there if it is
+			// still unused.
+			iterator = unused_blocks.GetIterator();
+			continue;
+		}
+
 		TB(Flush(this, block));
 		TRACE("  remove block %" B_PRIdOFF ", last accessed %" B_PRId32 "\n",
 			block->block_number, block->last_accessed);
-
-		// this can only happen if no transactions are used
-		if (block->is_dirty && !block->discard) {
-			if (block->busy_writing)
-				continue;
-
-			BlockWriter::WriteBlock(this, block);
-		}
 
 		// remove block from lists
 		iterator.Remove();
@@ -2319,57 +2339,10 @@ block_cache::DiscardBlock(cached_block* block)
 }
 
 
-void
-block_cache::_LowMemoryHandler(void* data, uint32 resources, int32 level)
-{
-	TRACE("block_cache: low memory handler called with level %" B_PRId32 "\n", level);
-
-	// free some blocks according to the low memory state
-	// (if there is enough memory left, we don't free any)
-
-	block_cache* cache = (block_cache*)data;
-	if (cache->unused_block_count <= 1)
-		return;
-
-	int32 free = 0;
-	int32 secondsOld = 0;
-	switch (level) {
-		case B_NO_LOW_RESOURCE:
-			return;
-		case B_LOW_RESOURCE_NOTE:
-			free = cache->unused_block_count / 4;
-			secondsOld = 120;
-			break;
-		case B_LOW_RESOURCE_WARNING:
-			free = cache->unused_block_count / 2;
-			secondsOld = 10;
-			break;
-		case B_LOW_RESOURCE_CRITICAL:
-			free = cache->unused_block_count - 1;
-			secondsOld = 0;
-			break;
-	}
-
-	WriteLocker locker(&cache->lock);
-
-	if (!locker.IsLocked()) {
-		// If our block_cache were deleted, it could be that we had
-		// been called before that deletion went through, therefore,
-		// acquiring its lock might fail.
-		return;
-	}
-
-#ifdef TRACE_BLOCK_CACHE
-	uint32 oldUnused = cache->unused_block_count;
-#endif
-
-	cache->RemoveUnusedBlocks(free, secondsOld);
-
-	TRACE("block_cache::_LowMemoryHandler(): %p: unused: %" B_PRIu32 " -> %" B_PRIu32 "\n",
-		cache, oldUnused, cache->unused_block_count);
-}
-
-
+/*!	Takes a block nobody uses out of the cache, to use it for another one.
+	The cache stays locked, so blocks that have to be written first are left
+	to the block writer.
+*/
 cached_block*
 block_cache::_GetUnusedBlock()
 {
@@ -2381,12 +2354,12 @@ block_cache::_GetUnusedBlock()
 			// (BlockPrefetcher reads into unused blocks)
 			continue;
 		}
+		if (block->is_dirty && !block->discard) {
+			// this can only happen if no transactions are used
+			continue;
+		}
 
 		TB(Flush(this, block, true));
-
-		// this can only happen if no transactions are used
-		if (block->is_dirty && !block->discard)
-			BlockWriter::WriteBlock(this, block);
 
 		// remove block from lists
 		iterator.Remove();
@@ -3145,13 +3118,8 @@ dump_caches(int argc, char** argv)
 {
 	kprintf("Block caches:\n");
 	DoublyLinkedList<block_cache>::Iterator i = sCaches.GetIterator();
-	while (i.HasNext()) {
-		block_cache* cache = i.Next();
-		if (cache == (block_cache*)&sMarkCache)
-			continue;
-
-		kprintf("  %p\n", cache);
-	}
+	while (i.HasNext())
+		kprintf("  %p\n", i.Next());
 
 	return 0;
 }
@@ -3266,31 +3234,101 @@ dump_block_data(int argc, char** argv)
 
 
 /*!	Traverses through the block_cache list, and returns one cache after the
-	other. The cache returned is automatically locked when you get it, and
-	unlocked with the next call to this function. Ignores caches that are in
-	deletion state.
-	Returns \c NULL when the end of the list is reached.
+	other. The cache returned is not locked, but it is not deleted until the
+	next call to this function. Ignores caches that are in deletion state.
+	Returns \c NULL when the end of the list is reached; you have to go on until
+	then.
+*/
+static block_cache*
+get_next_block_cache(block_cache* last)
+{
+	MutexLocker _(sCachesLock);
+
+	// (the last one is still in the list, as we are one of its users)
+	block_cache* cache = last != NULL ? sCaches.GetNext(last) : sCaches.Head();
+	while (cache != NULL && cache->deleting)
+		cache = sCaches.GetNext(cache);
+
+	if (cache != NULL)
+		cache->users++;
+	if (last != NULL && --last->users == 0 && last->deleting)
+		last->users_condition.NotifyAll();
+
+	return cache;
+}
+
+
+/*!	Like get_next_block_cache(), but the cache returned is automatically locked
+	when you get it, and unlocked with the next call to this function. You may
+	give back its lock meanwhile, as writing blocks does.
 */
 static block_cache*
 get_next_locked_block_cache(block_cache* last)
 {
-	MutexLocker _(sCachesLock);
-
-	block_cache* cache;
-	if (last != NULL) {
+	if (last != NULL)
 		rw_lock_write_unlock(&last->lock);
 
-		cache = sCaches.GetNext((block_cache*)&sMarkCache);
-		sCaches.Remove((block_cache*)&sMarkCache);
-	} else
-		cache = sCaches.Head();
-
-	if (cache != NULL) {
+	block_cache* cache = get_next_block_cache(last);
+	if (cache != NULL)
 		rw_lock_write_lock(&cache->lock);
-		sCaches.InsertBefore(sCaches.GetNext(cache), (block_cache*)&sMarkCache);
-	}
 
 	return cache;
+}
+
+
+/*!	Frees some blocks of all caches according to the low memory state. There is
+	one handler for all of them that is never removed:
+	unregister_low_resource_handler() does not wait for a handler that is
+	running, which could still use a cache that is about to be deleted.
+*/
+static void
+block_cache_low_resource_handler(void* /*data*/, uint32 resources, int32 level)
+{
+	TRACE("block_cache: low memory handler called with level %" B_PRId32 "\n",
+		level);
+
+	if (level == B_NO_LOW_RESOURCE)
+		return;
+
+	block_cache* cache = NULL;
+	while ((cache = get_next_block_cache(cache)) != NULL) {
+		// Don't wait for the lock of a cache that has nothing to give: whoever
+		// holds it may be waiting for memory itself, with all unused blocks
+		// taken already, and the other handlers would not be called meanwhile.
+		if (cache->unused_block_count <= 1)
+			continue;
+
+		WriteLocker locker(&cache->lock);
+		if (cache->unused_block_count <= 1)
+			continue;
+
+		int32 free = 0;
+		int32 secondsOld = 0;
+		switch (level) {
+			case B_LOW_RESOURCE_NOTE:
+				free = cache->unused_block_count / 4;
+				secondsOld = 120;
+				break;
+			case B_LOW_RESOURCE_WARNING:
+				free = cache->unused_block_count / 2;
+				secondsOld = 10;
+				break;
+			case B_LOW_RESOURCE_CRITICAL:
+				free = cache->unused_block_count - 1;
+				secondsOld = 0;
+				break;
+		}
+
+#ifdef TRACE_BLOCK_CACHE
+		uint32 oldUnused = cache->unused_block_count;
+#endif
+
+		cache->RemoveUnusedBlocks(free, secondsOld);
+
+		TRACE("block_cache_low_resource_handler(): %p: unused: %" B_PRIu32
+			" -> %" B_PRIu32 "\n", cache, oldUnused,
+			cache->unused_block_count);
+	}
 }
 
 
@@ -3427,7 +3465,7 @@ is_valid_cache(block_cache* cache)
 	DoublyLinkedList<block_cache>::Iterator iterator = sCaches.GetIterator();
 	while (iterator.HasNext()) {
 		if (cache == iterator.Next())
-			return true;
+			return !cache->deleting;
 	}
 
 	return false;
@@ -3486,6 +3524,13 @@ block_cache_init(void)
 	sEventSemaphore = create_sem(0, "block cache event");
 	if (sEventSemaphore < B_OK)
 		return sEventSemaphore;
+
+	status_t status = register_low_resource_handler(
+		&block_cache_low_resource_handler, NULL,
+		B_KERNEL_RESOURCE_PAGES | B_KERNEL_RESOURCE_MEMORY
+			| B_KERNEL_RESOURCE_ADDRESS_SPACE, 0);
+	if (status != B_OK)
+		return status;
 
 	sNotifierWriterThread = spawn_kernel_thread(&block_notifier_and_writer,
 		"block notifier/writer", B_LOW_PRIORITY, NULL);
@@ -4178,7 +4223,18 @@ block_cache_delete(void* _cache, bool allowWrites)
 	if (allowWrites)
 		block_cache_sync(cache);
 
+	// Wait for the block writer and the low resource handler, if they are at
+	// this cache; they do not come back to it.
 	mutex_lock(&sCachesLock);
+	cache->deleting = true;
+	while (cache->users != 0) {
+		ConditionVariableEntry entry;
+		cache->users_condition.Add(&entry);
+
+		mutex_unlock(&sCachesLock);
+		entry.Wait();
+		mutex_lock(&sCachesLock);
+	}
 	sCaches.Remove(cache);
 	mutex_unlock(&sCachesLock);
 

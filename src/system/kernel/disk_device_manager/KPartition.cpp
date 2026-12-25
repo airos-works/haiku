@@ -1228,6 +1228,11 @@ KPartition::UninitializeContents(bool logChanges)
 					"device %" B_PRIdDEV ": %s\n", VolumeID(), strerror(error));
 			}
 
+			// If the volume was the owner of our (file) device, unmounting it
+			// has also removed the device, and that has uninitialized us.
+			if (DiskSystem() == NULL)
+				return B_OK;
+
 			SetVolumeID(-1);
 			flags |= B_PARTITION_CHANGED_VOLUME;
 		}

@@ -37,6 +37,16 @@ SimpleTest bfs_file_map_end_test :
 	bfs_file_map_end_test.cpp
 ;
 
+SimpleTest bfs_fragmented_map_test :
+	bfs_fragmented_map_test.cpp
+	: be [ TargetLibstdc++ ]
+;
+
+SimpleTest bfs_index_race_test :
+	bfs_index_race_test.cpp
+	: be
+;
+
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs array ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs bufferPool ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs btree ;

@@ -734,11 +734,15 @@ KDiskDeviceManager::CreateDevice(const char* path, bool* newlyCreated)
 status_t
 KDiskDeviceManager::DeleteDevice(const char* path)
 {
+	ManagerLocker managerLocker(this);
 	KDiskDevice* device = FindDevice(path);
 	if (device == NULL)
 		return B_ENTRY_NOT_FOUND;
 
 	PartitionRegistrar _(device, false);
+	managerLocker.Unlock();
+		// (the manager is locked after the device, not before it)
+
 	if (DeviceWriteLocker locker = device) {
 		if (_RemoveDevice(device))
 			return B_OK;
@@ -873,8 +877,14 @@ KDiskDeviceManager::PartitionAdded(KPartition* partition)
 bool
 KDiskDeviceManager::PartitionRemoved(KPartition* partition)
 {
-	if (partition && partition->PrepareForRemoval()
-		&& fPartitions->Remove(partition->ID())) {
+	// The manager is not locked while the partition is prepared, unless the
+	// caller did that already: a volume may have to be unmounted, and mounting
+	// locks the manager as well.
+	if (partition == NULL || !partition->PrepareForRemoval())
+		return false;
+
+	ManagerLocker locker(this);
+	if (fPartitions->Remove(partition->ID())) {
 		// TODO: If adding the partition to the obsolete list fails (due to lack
 		// of memory), we can't do anything about it. We will leak memory then.
 		fObsoletePartitions->Insert(partition);
@@ -1180,11 +1190,18 @@ KDiskDeviceManager::_AddDevice(KDiskDevice* device)
 }
 
 
+/*!	The device must be write locked, and registered by the caller. */
 bool
 KDiskDeviceManager::_RemoveDevice(KDiskDevice* device)
 {
-	if (device != NULL && fDevices->Remove(device->ID())
-		&& PartitionRemoved(device)) {
+	if (device == NULL)
+		return false;
+
+	ManagerLocker locker(this);
+	const bool removed = fDevices->Remove(device->ID());
+	locker.Unlock();
+
+	if (removed && PartitionRemoved(device)) {
 		_NotifyDeviceEvent(device, B_DEVICE_REMOVED,
 			B_DEVICE_REQUEST_DEVICE_LIST);
 		return true;
