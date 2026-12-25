@@ -42,6 +42,9 @@
 #define ATTRIBUTE_OVERLAY_FILE_MAGIC			'attr'
 #define ATTRIBUTE_OVERLAY_ATTRIBUTE_DIR_NAME	"_HAIKU"
 
+// All attributes of a file are read into the heap.
+static const off_t kMaxAttributeFileSize = 16 * 1024 * 1024;
+
 
 /*!	Whether there is room for \a bytes more. All attributes are in the heap, and
 	the running programs crash without memory. For a volume that is full, there
@@ -141,6 +144,10 @@ public:
 									const char *toName);
 
 private:
+			status_t			_ReadEntries(fs_volume *volume, fs_vnode *vnode,
+									void *cookie, off_t size);
+			void				_DeleteEntries();
+
 			AttributeEntry *	_FindAttribute(const char *name,
 									uint32 *index = NULL);
 			status_t			_AddAttribute(AttributeEntry *entry);
@@ -272,6 +279,8 @@ public:
 
 			status_t			InitCheck() { return fStatus; }
 
+	static	size_t				Validate(const uint8 *buffer, size_t bufferSize);
+
 			uint8 *				Entry() { return (uint8 *)fEntry; }
 			size_t				EntrySize();
 			uint8 *				Data() { return fData; }
@@ -308,6 +317,10 @@ private:
 				char			name[]; // 0 terminated, followed by data
 			} _PACKED;
 
+public:
+	static	const size_t		kMinEntrySize = sizeof(attribute_entry) + 1;
+
+private:
 			AttributeFile *		fParent;
 			int32				fReferences;
 			attribute_entry *	fEntry;
@@ -562,6 +575,8 @@ AttributeFile::AttributeFile(fs_volume *overlay, fs_volume *volume,
 
 		OverlayInode *overlayInode = NULL;
 		fStatus = get_vnode(overlay, inodeNumber, (void **)&overlayInode);
+		put_vnode(volume, inodeNumber);
+			// the reference of lookup(), there is ours now
 		if (fStatus != B_OK) {
 			TRACE_ALWAYS("getting vnode failed: %s\n", strerror(fStatus));
 			return;
@@ -595,22 +610,7 @@ AttributeFile::AttributeFile(fs_volume *overlay, fs_volume *volume,
 		return;
 	}
 
-	size_t readLength = stat.st_size;
-	uint8 *buffer = (uint8 *)malloc(readLength);
-	if (buffer == NULL) {
-		TRACE_ALWAYS("cannot allocate memory for read buffer\n");
-		put_vnode(volume, lastInodeNumber);
-		fStatus = B_NO_MEMORY;
-		return;
-	}
-
-	fStatus = currentVnode.ops->read(volume, &currentVnode, attrFileCookie, 0,
-		buffer, &readLength);
-	if (fStatus != B_OK) {
-		TRACE_ALWAYS("failed to read from file: %s\n", strerror(fStatus));
-		put_vnode(volume, lastInodeNumber);
-		return;
-	}
+	fStatus = _ReadEntries(volume, &currentVnode, attrFileCookie, stat.st_size);
 
 	if (currentVnode.ops->close != NULL)
 		currentVnode.ops->close(volume, &currentVnode, attrFileCookie);
@@ -618,59 +618,108 @@ AttributeFile::AttributeFile(fs_volume *overlay, fs_volume *volume,
 		currentVnode.ops->free_cookie(volume, &currentVnode, attrFileCookie);
 
 	put_vnode(volume, lastInodeNumber);
-
-	fFile = (attribute_file *)buffer;
-	if (fFile->magic != ATTRIBUTE_OVERLAY_FILE_MAGIC) {
-		TRACE_ALWAYS("attribute file has bad magic\n");
-		fStatus = B_BAD_VALUE;
-		return;
-	}
-
-	fEntries = (AttributeEntry **)malloc(fFile->entry_count
-		* sizeof(AttributeEntry *));
-	if (fEntries == NULL) {
-		TRACE_ALWAYS("no memory to allocate entry pointers\n");
-		fStatus = B_NO_MEMORY;
-		return;
-	}
-
-	for (uint32 i = 0; i < fFile->entry_count; i++)
-		fEntries[i] = NULL;
-
-	size_t totalSize = 0;
-	readLength -= sizeof(attribute_file) - 1;
-	for (uint32 i = 0; i < fFile->entry_count; i++) {
-		fEntries[i] = new(std::nothrow) AttributeEntry(this,
-			fFile->entries + totalSize);
-		if (fEntries[i] == NULL) {
-			TRACE_ALWAYS("no memory to allocate attribute entry\n");
-			fStatus = B_NO_MEMORY;
-			return;
-		}
-
-		totalSize += fEntries[i]->EntrySize() + fEntries[i]->DataSize();
-		if (totalSize > readLength) {
-			TRACE_ALWAYS("attribute entries are too large for buffer\n");
-			fStatus = B_BAD_VALUE;
-			return;
-		}
-	}
 }
 
 
 AttributeFile::~AttributeFile()
 {
-	if (fEntries != NULL) {
-		for (uint32 i = 0; i < fFile->entry_count; i++) {
-			if (fEntries[i] != NULL)
-				fEntries[i]->ReleaseReference();
+	_DeleteEntries();
+	mutex_destroy(&fLock);
+}
+
+
+/*!	Reads the attributes from their file on the medium. Nothing is relied on that
+	it says. If it is damaged, none of its attributes are used.
+*/
+status_t
+AttributeFile::_ReadEntries(fs_volume *volume, fs_vnode *vnode, void *cookie,
+	off_t size)
+{
+	const size_t headerSize = offsetof(attribute_file, entries);
+	if (size < (off_t)headerSize || size > (off_t)kMaxAttributeFileSize) {
+		TRACE_ALWAYS("attribute file has a bad size\n");
+		return B_BAD_VALUE;
+	}
+
+	size_t bytesLeft = size;
+	uint8 *buffer = (uint8 *)malloc(bytesLeft);
+	if (buffer == NULL) {
+		TRACE_ALWAYS("cannot allocate memory for read buffer\n");
+		return B_NO_MEMORY;
+	}
+
+	status_t result = vnode->ops->read(volume, vnode, cookie, 0, buffer,
+		&bytesLeft);
+	if (result == B_OK && bytesLeft < headerSize)
+		result = B_BAD_VALUE;
+	if (result != B_OK) {
+		TRACE_ALWAYS("failed to read from file: %s\n", strerror(result));
+		free(buffer);
+		return result;
+	}
+
+	fFile = (attribute_file *)buffer;
+	const uint32 count = fFile->entry_count;
+	fFile->entry_count = 0;
+		// counts those that are in fEntries
+	bytesLeft -= headerSize;
+
+	if (fFile->magic != ATTRIBUTE_OVERLAY_FILE_MAGIC) {
+		TRACE_ALWAYS("attribute file has bad magic\n");
+		result = B_BAD_VALUE;
+	} else if (count > bytesLeft / AttributeEntry::kMinEntrySize) {
+		TRACE_ALWAYS("attribute file is too small for its entries\n");
+		result = B_BAD_VALUE;
+	} else if (count > 0) {
+		fEntries = (AttributeEntry **)malloc(count * sizeof(AttributeEntry *));
+		if (fEntries == NULL) {
+			TRACE_ALWAYS("no memory to allocate entry pointers\n");
+			result = B_NO_MEMORY;
+		}
+	}
+
+	uint8 *entryBuffer = fFile->entries;
+	while (result == B_OK && fFile->entry_count < count) {
+		const size_t entrySize = AttributeEntry::Validate(entryBuffer,
+			bytesLeft);
+		if (entrySize == 0) {
+			TRACE_ALWAYS("attribute file has a bad entry\n");
+			result = B_BAD_VALUE;
+			break;
 		}
 
+		AttributeEntry *entry = new(std::nothrow) AttributeEntry(this,
+			entryBuffer);
+		if (entry == NULL) {
+			TRACE_ALWAYS("no memory to allocate attribute entry\n");
+			result = B_NO_MEMORY;
+			break;
+		}
+
+		fEntries[fFile->entry_count++] = entry;
+		entryBuffer += entrySize;
+		bytesLeft -= entrySize;
+	}
+
+	if (result != B_OK)
+		_DeleteEntries();
+	return result;
+}
+
+
+void
+AttributeFile::_DeleteEntries()
+{
+	if (fEntries != NULL) {
+		for (uint32 i = 0; i < fFile->entry_count; i++)
+			fEntries[i]->ReleaseReference();
+
 		free(fEntries);
+		fEntries = NULL;
 	}
 
 	free(fFile);
-	mutex_destroy(&fLock);
+	fFile = NULL;
 }
 
 
@@ -1243,7 +1292,30 @@ AttributeEntry::~AttributeEntry()
 size_t
 AttributeEntry::EntrySize()
 {
-	return sizeof(attribute_entry) - 1 + fEntry->name_length;
+	return sizeof(attribute_entry) + fEntry->name_length;
+}
+
+
+/*!	Returns the size of the entry in the buffer, with its data, or 0 if the
+	buffer does not hold a complete one.
+*/
+size_t
+AttributeEntry::Validate(const uint8 *buffer, size_t bufferSize)
+{
+	if (bufferSize < kMinEntrySize)
+		return 0;
+
+	const attribute_entry *entry = (const attribute_entry *)buffer;
+	const size_t headerSize = sizeof(attribute_entry) + entry->name_length;
+	if (entry->name_length == 0 || headerSize > bufferSize
+		|| strnlen(entry->name, entry->name_length)
+			!= (size_t)entry->name_length - 1) {
+		return 0;
+	}
+
+	if (entry->size > bufferSize - headerSize)
+		return 0;
+	return headerSize + entry->size;
 }
 
 
