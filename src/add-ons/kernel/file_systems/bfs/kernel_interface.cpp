@@ -520,6 +520,16 @@ bfs_io(fs_volume* _volume, fs_vnode* _node, void* _cookie, io_request* request)
 		RETURN_ERROR(B_BAD_VALUE);
 	}
 
+#ifndef FS_SHELL
+	if (inode->Lock().holder == find_thread(NULL)) {
+		// We are within a transaction that has the inode write locked, for
+		// example when an attribute gets a file of its own. The thread that
+		// calls the "finished" hook could not give back our lock then. The VFS
+		// reads or writes the pages in this thread instead.
+		return B_UNSUPPORTED;
+	}
+#endif
+
 	// We lock the node here and will unlock it in the "finished" hook.
 	rw_lock_read_lock(&inode->Lock());
 
