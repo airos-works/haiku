@@ -949,6 +949,7 @@ struct HWInterface::FlushTarget {
 	thread_id		thread;
 	sem_id			wake;			// something is pending
 	BRegion			pending[2];		// per shadow, fFlushLock
+	uint32			firstQueued[2];	// oldest outstanding request per shadow
 	uint32			queued;			// counts, fFlushLock: each queueing,
 	uint32			flushed;		// and the queueing a flush got to
 	FlushWorker*	workers;
@@ -972,6 +973,15 @@ struct HWInterface::FlushTarget {
 	float			worstLate;
 	bigtime_t		longest;
 	bigtime_t		reported;
+
+	void Queued(int32 which, bool wasEmpty)
+	{
+		queued++;
+		if (wasEmpty) {
+			firstQueued[which] = queued;
+			release_sem_etc(wake, 1, B_DO_NOT_RESCHEDULE);
+		}
+	}
 };
 
 
@@ -1570,6 +1580,7 @@ HWInterface::_AddFlushTarget(uint32 outputID, const char* name)
 	target.worstLate = 0;
 	target.longest = target.reported = 0;
 	target.queued = target.flushed = 0;
+	target.firstQueued[0] = target.firstQueued[1] = 0;
 	target.wake = create_sem(0, "vertical blank flush");
 	if (target.wake < 0)
 		return target.wake;
@@ -1825,9 +1836,7 @@ HWInterface::_QueueForFlush(const BRegion& region, int32 shadowSlot,
 					continue;
 				target.pending[which].Include(&shown);
 			}
-			target.queued++;
-			if (wasEmpty)
-				release_sem_etc(target.wake, 1, B_DO_NOT_RESCHEDULE);
+			target.Queued(which, wasEmpty);
 			routed = true;
 		}
 	}
@@ -1835,9 +1844,7 @@ HWInterface::_QueueForFlush(const BRegion& region, int32 shadowSlot,
 		FlushTarget& target = fFlushTargets[0];
 		bool wasEmpty = target.pending[which].CountRects() == 0;
 		target.pending[which].Include(&region);
-		target.queued++;
-		if (wasEmpty)
-			release_sem_etc(target.wake, 1, B_DO_NOT_RESCHEDULE);
+		target.Queued(which, wasEmpty);
 	}
 	fFlushLock.Unlock();
 	return true;
@@ -2249,7 +2256,11 @@ HWInterface::_FlushPending(FlushTarget& target, bigtime_t blank, int32 which)
 	target.pending[which].MakeEmpty();
 	more = target.pending[which ^ 1].CountRects() > 0;
 	targetFrame = target.frame;
-	queued = target.queued;
+	// The next shadow can already contain writes made after the flip.
+	// WaitForPendingFlush must not count them as displayed by this copy.
+	// Queue order can interleave when a writer finishes on the older
+	// shadow, so only acknowledge the contiguous prefix.
+	queued = more ? target.firstQueued[which ^ 1] - 1 : target.queued;
 	if (pending.CountRects() > 0)
 		fShadowReaders++;
 	fFlushLock.Unlock();
