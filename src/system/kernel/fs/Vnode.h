@@ -55,6 +55,10 @@ public:
 	inline	bool				IsHot() const;
 	inline	void				SetHot(bool hot);
 
+	// a busy vnode whose modified pages are being written, before it is freed
+	inline	bool				IsBeingWrittenBack() const;
+	inline	void				SetBeingWrittenBack(bool writing);
+
 	// setter requires sVnodeLock write-locked, getter is lockless
 	inline	bool				IsCovered() const;
 	inline	void				SetCovered(bool covered);
@@ -81,6 +85,7 @@ private:
 	static	const uint32		kFlagsHot			= 0x00000040;
 	static	const uint32		kFlagsCovered		= 0x00000080;
 	static	const uint32		kFlagsCovering		= 0x00000100;
+	static	const uint32		kFlagsBeingWrittenBack = 0x00000200;
 	static	const uint32		kFlagsType			= 0xfffff000;
 
 	static	const uint32		kBucketCount		= 32;
@@ -194,6 +199,23 @@ vnode::SetHot(bool hot)
 		atomic_or(&fFlags, kFlagsHot);
 	else
 		atomic_and(&fFlags, ~kFlagsHot);
+}
+
+
+bool
+vnode::IsBeingWrittenBack() const
+{
+	return (fFlags & kFlagsBeingWrittenBack) != 0;
+}
+
+
+void
+vnode::SetBeingWrittenBack(bool writing)
+{
+	if (writing)
+		atomic_or(&fFlags, kFlagsBeingWrittenBack);
+	else
+		atomic_and(&fFlags, ~kFlagsBeingWrittenBack);
 }
 
 
