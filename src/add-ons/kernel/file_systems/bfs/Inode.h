@@ -304,6 +304,8 @@ private:
 			status_t			_AddBlockRun(Transaction& transaction,
 									data_stream* dataStream, block_run run,
 									off_t targetSize, int32* rest = NULL);
+			void				_FreeEndOfRun(Transaction& transaction,
+									block_run run, int32 length);
 
 			// finding the runs of the indirect range
 			const indirect_runs* _IndirectRuns() const;

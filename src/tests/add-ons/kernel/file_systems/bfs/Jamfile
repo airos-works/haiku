@@ -29,6 +29,10 @@ SimpleTest bfs_index_key_size_test :
 	bfs_index_key_size_test.cpp
 ;
 
+SimpleTest bfs_disk_full_test :
+	bfs_disk_full_test.cpp
+;
+
 SimpleTest bfs_fdatasync_test :
 	bfs_fdatasync_test.cpp
 ;
