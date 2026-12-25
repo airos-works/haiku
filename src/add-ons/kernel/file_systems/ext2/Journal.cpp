@@ -14,7 +14,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <Drivers.h>
 #include <fs_cache.h>
+#include <util/AutoLock.h>
 
 #include "CachedBlock.h"
 #include "CRCTable.h"
@@ -184,17 +186,29 @@ Journal::InitCheck()
 status_t
 Journal::Uninit()
 {
+	// There can be an open transaction, even if the log was not started (again)
+	// yet: that is only done when a transaction is written to it.
+	status_t status = FlushLogAndBlocks();
+	if (status != B_OK)
+		return status;
+
+	RecursiveLocker locker(fLock);
 	if (!fIsStarted)
 		return B_OK;
 
-	status_t status = FlushLogAndBlocks();
-
-	if (status == B_OK) {
-		// Mark journal as clean
-		fLogStart = 0;
-		status = _SaveSuperBlock();
+	MutexLocker entriesLocker(fLogEntriesLock);
+	if (!fLogEntries.IsEmpty()) {
+		// Someone else has written to the log in the meantime
+		return B_OK;
 	}
 
+	// The blocks must have left the drive's cache before the log is given up.
+	// (Not every drive has one, so an error does not matter here.)
+	ioctl(fJournalVolume->Device(), B_FLUSH_DRIVE_CACHE);
+
+	// Mark journal as clean
+	fLogStart = 0;
+	status = _SaveSuperBlock();
 	fIsStarted = false;
 
 	return status;
@@ -1182,10 +1196,16 @@ Journal::_FlushLog(bool canWait, bool flushBlocks)
 		return B_OK;
 	}
 
-	if (fUnwrittenTransactions != 0 && _FullTransactionSize() != 0) {
+	// If the transaction is too large, only the part before its sub transaction
+	// is written, and the rest is left for another round.
+	while (fUnwrittenTransactions != 0 && _FullTransactionSize() != 0) {
 		status = _WriteTransactionToLog();
-		if (status < B_OK)
-			panic("Failed flushing transaction: %s\n", strerror(status));
+		if (status != B_OK) {
+			ERROR("Journal::_FlushLog(): Failed flushing transaction: %s\n",
+				strerror(status));
+			recursive_lock_unlock(&fLock);
+			return status;
+		}
 	}
 
 	TRACE("Journal::_FlushLog(): Attempting to flush journal volume at %p\n",
