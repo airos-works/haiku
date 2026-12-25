@@ -401,8 +401,12 @@ _user_get_disk_device_data(partition_id id, bool deviceOnly,
 }
 
 
+/*!	With \a untilUnmounted, a new device is removed when its last volume was
+	unmounted. Otherwise it stays until it is unregistered, also when it was
+	there before.
+*/
 partition_id
-_user_register_file_device(const char *_filename)
+_user_register_file_device(const char *_filename, bool untilUnmounted)
 {
 	UserStringParameter<false> filename;
 	status_t error = filename.Init(_filename, B_PATH_NAME_LENGTH);
@@ -414,9 +418,19 @@ _user_register_file_device(const char *_filename)
 	KDiskDeviceManager *manager = KDiskDeviceManager::Default();
 	if (ManagerLocker locker = manager) {
 		KFileDiskDevice *device = manager->FindFileDevice(path.Path());
-		if (device != NULL)
+		if (device != NULL) {
+			if (!untilUnmounted)
+				device->SetRemoveWhenUnmounted(false);
 			return device->ID();
-		return manager->CreateFileDevice(path.Path());
+		}
+
+		partition_id id = manager->CreateFileDevice(path.Path());
+		if (id >= 0 && untilUnmounted) {
+			device = manager->FindFileDevice(path.Path());
+			if (device != NULL)
+				device->SetRemoveWhenUnmounted(true);
+		}
+		return id;
 	}
 	return B_ERROR;
 }

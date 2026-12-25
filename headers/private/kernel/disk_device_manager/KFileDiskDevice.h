@@ -30,6 +30,12 @@ public:
 
 	static bool IsFileDevicePath(const char *devicePath);
 
+	// The device goes away with the last of its volumes that is unmounted.
+	void SetRemoveWhenUnmounted(bool remove)
+		{ atomic_set(&fRemoveWhenUnmounted, remove ? 1 : 0); }
+	bool IsRemovedWhenUnmounted()
+		{ return atomic_get(&fRemoveWhenUnmounted) != 0; }
+
 //	virtual void Dump(bool deep = true, int32 level = 0);
 
 protected:
@@ -44,6 +50,7 @@ private:
 
 private:
 	char			*fFilePath;
+	int32			fRemoveWhenUnmounted;
 };
 
 

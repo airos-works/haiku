@@ -592,7 +592,8 @@ extern partition_id	_kern_find_file_disk_device(const char *filename,
 extern status_t		_kern_get_disk_device_data(partition_id deviceID,
 						bool deviceOnly, struct user_disk_device_data *buffer,
 						size_t bufferSize, size_t *neededSize);
-extern partition_id	_kern_register_file_device(const char *filename);
+extern partition_id	_kern_register_file_device(const char *filename,
+							bool untilUnmounted);
 extern status_t		_kern_unregister_file_device(partition_id deviceID,
 						const char *filename);
 	// Only a valid deviceID or filename need to be passed. The other one

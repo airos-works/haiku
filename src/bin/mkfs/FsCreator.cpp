@@ -91,7 +91,8 @@ FsCreator::Run()
 		const bool isRegistered
 			= roster.GetFileDeviceForPath(fPath, &existingDevice) == B_OK;
 
-		partition_id id = roster.RegisterFileDevice(fPath);
+		partition_id id = isRegistered
+			? existingDevice.ID() : roster.RegisterFileDevice(fPath);
 		if (id < B_OK) {
 			std::cerr << kProgramName << ": Could not register file device for "
 				"path " << fPath << ": " << strerror(id) << std::endl;

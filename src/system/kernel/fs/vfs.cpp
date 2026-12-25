@@ -38,6 +38,7 @@
 #include <debug_heap.h>
 #include <disk_device_manager/KDiskDevice.h>
 #include <disk_device_manager/KDiskDeviceManager.h>
+#include <disk_device_manager/KFileDiskDevice.h>
 #include <disk_device_manager/KDiskDeviceUtils.h>
 #include <disk_device_manager/KDiskSystem.h>
 #include <fd.h>
@@ -178,7 +179,6 @@ struct fs_mount {
 	VnodeList		vnodes;
 	EntryCache		entry_cache;
 	bool			unmounting;
-	bool			owns_file_device;
 };
 
 
@@ -3325,8 +3325,7 @@ _dump_mount(struct fs_mount* mount)
 	kprintf(" covers:        %p\n", mount->root_vnode->covers);
 	kprintf(" partition:     %p\n", mount->partition);
 	kprintf(" lock:          %p\n", &mount->lock);
-	kprintf(" flags:        %s%s\n", mount->unmounting ? " unmounting" : "",
-		mount->owns_file_device ? " owns_file_device" : "");
+	kprintf(" flags:        %s\n", mount->unmounting ? " unmounting" : "");
 
 	fs_volume* volume = mount->volume;
 	while (volume != NULL) {
@@ -8431,7 +8430,6 @@ fs_mount(char* path, const char* device, const char* fsName, uint32 flags,
 	mount->root_vnode = NULL;
 	mount->covers_vnode = NULL;
 	mount->unmounting = false;
-	mount->owns_file_device = false;
 	mount->volume = NULL;
 
 	// build up the volume(s)
@@ -8597,8 +8595,12 @@ fs_mount(char* path, const char* device, const char* fsName, uint32 flags,
 		// keep a partition reference as long as the partition is mounted
 		partitionRegistrar.Detach();
 		mount->partition = partition;
-		mount->owns_file_device = newlyCreatedFileDevice;
 		fileDeviceDeleter.id = -1;
+		if (newlyCreatedFileDevice) {
+			// nobody else knows about the device, so nobody would remove it
+			static_cast<KFileDiskDevice*>(diskDevice)
+				->SetRemoveWhenUnmounted(true);
+		}
 	}
 
 	notify_mount(mount->id,
@@ -8860,8 +8862,7 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 	if (partition) {
 		partition->SetVolumeID(-1);
 
-		if (mount->owns_file_device)
-			KDiskDeviceManager::Default()->DeleteFileDevice(partition->ID());
+		ddm->DeleteUnmountedFileDevice(diskDevice);
 		partition->Unregister();
 	}
 

@@ -850,6 +850,28 @@ KDiskDeviceManager::DeleteFileDevice(partition_id id)
 }
 
 
+/*!	To be called after a volume of \a device was unmounted, with the device
+	write locked: if it is the device of a file that is only there for its
+	volumes, and this was the last one, it is removed.
+*/
+void
+KDiskDeviceManager::DeleteUnmountedFileDevice(KDiskDevice* device)
+{
+	KFileDiskDevice* fileDevice = dynamic_cast<KFileDiskDevice*>(device);
+	if (fileDevice == NULL || !fileDevice->IsRemovedWhenUnmounted())
+		return;
+
+	struct IsMountedVisitor : KPartitionVisitor {
+		virtual bool VisitPre(KPartition* partition)
+		{
+			return partition->IsMounted();
+		}
+	} visitor;
+	if (fileDevice->VisitEachDescendant(&visitor) == NULL)
+		DeleteFileDevice(fileDevice->ID());
+}
+
+
 int32
 KDiskDeviceManager::CountDevices()
 {
