@@ -2078,6 +2078,7 @@ Compositor::SceneChanged()
 
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
+	float scale = fDesktop->HWInterface()->RenderScaleFactor();
 	for (Window* window = windows.LastWindow(); window != NULL;
 			window = window->PreviousWindow(workspace)) {
 		if (window->IsHidden())
@@ -2085,6 +2086,30 @@ Compositor::SceneChanged()
 
 		const WindowShape& shape = window->Shape();
 		SceneEntry entry = { window, shape.Bounds(), shape.ShadowRects() };
+		// A normal buffer retains its upper-left intersection on resize.
+		// Keep one opaque rectangle in content coordinates, clear of the
+		// border, corners and shadow. Direct clients may change any pixel.
+		WindowBufferHWInterface* interface = window->BufferInterface();
+		if (interface && window->IsBufferReady() && !interface->Buffer().HasScreenLayout()
+			&& window->CompositeAlpha() == 255 && !window->IsTransparent()
+			&& window->TopLayerStackWindow() == window && window->Feel() != kMenuWindowFeel) {
+			entry.key = interface->TextureKey();
+			BRect buffer = interface->Buffer().Frame();
+			entry.origin = buffer.LeftTop();
+			BRect content = compositor_pixels(window->Frame(), scale) & buffer;
+			const BRegion& opaque = shape.OpaqueRegion();
+			int64 most = 0;
+			for (int32 i = 0; i < opaque.CountRects(); i++) {
+				BRect part = opaque.RectAt(i) & content;
+				if (!part.IsValid())
+					continue;
+				int64 area = int64(part.IntegerWidth() + 1) * (part.IntegerHeight() + 1);
+				if (area > most) {
+					entry.interior = part;
+					most = area;
+				}
+			}
+		}
 		scene.push_back(entry);
 	}
 
@@ -2121,8 +2146,18 @@ Compositor::SceneChanged()
 		if (previousIndex[i] < 0) {
 			damage.Include(scene[i].frame);
 		} else if (fScene[previousIndex[i]].frame != scene[i].frame) {
-			damage.Include(fScene[previousIndex[i]].frame);
-			damage.Include(scene[i].frame);
+			const SceneEntry& before = fScene[previousIndex[i]];
+			const SceneEntry& after = scene[i];
+			BRegion changed(before.frame);
+			changed.Include(after.frame);
+			if (after.key >= 0 && before.key == after.key && before.origin == after.origin) {
+				// Exclude only from this window's geometry change. Repaints
+				// in the overlap and damage from other layers still apply.
+				BRect kept = before.interior & after.interior;
+				if (kept.IsValid())
+					changed.Exclude(kept);
+			}
+			damage.Include(&changed);
 		} else {
 			// A tab that got shorter with the window's title takes its shadow
 			// with it, which lies outside of what the window draws.

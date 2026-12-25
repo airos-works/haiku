@@ -115,6 +115,9 @@ private:
 				const Window*	window;
 				BRect			frame;
 				std::vector<BRect> shadowRects;
+				area_id			key = -1;
+				BPoint			origin;
+				BRect			interior;
 			};
 			struct Glass {
 				Window*			window;
