@@ -800,7 +800,7 @@ BlockAllocator::InitializeAndClearBitmap(Transaction& transaction)
 		// the last allocation group may contain less blocks than the others
 		if (i == fNumGroups - 1) {
 			uint32 lastNumBits = fVolume->NumBlocks() - i * numBits;
-			uint32 lastNumBitmapBlocks = 1 + ((fGroups[i].NumBits() - 1)
+			uint32 lastNumBitmapBlocks = 1 + ((lastNumBits - 1)
 				>> (blockShift + 3));
 			fGroups[i].InitializeEmpty((uint32)offset, lastNumBits, lastNumBitmapBlocks);
 		} else {
@@ -899,7 +899,7 @@ BlockAllocator::_Initialize(BlockAllocator* allocator)
 		// the last allocation group may contain less blocks than the others
 		if (i == numGroups - 1) {
 			uint32 lastNumBits = volume->NumBlocks() - i * bitsPerGroup;
-			uint32 lastNumBitmapBlocks = 1 + ((groups[i].NumBits() - 1)
+			uint32 lastNumBitmapBlocks = 1 + ((lastNumBits - 1)
 				>> (blockShift + 3));
 			groups[i].Initialize((uint32)offset, lastNumBits, lastNumBitmapBlocks);
 		} else {
@@ -2019,7 +2019,8 @@ BlockAllocator::CheckBlocks(off_t start, off_t length, bool allocated,
 	AllocationBlock cached(fVolume);
 	RecursiveLocker locker(fLock);
 
-	while (groupBlock < fGroups[group].NumBitmapBlocks() && length > 0) {
+	// (after the last block of the volume, there is no group anymore)
+	while (length > 0 && groupBlock < fGroups[group].NumBitmapBlocks()) {
 		if (cached.SetTo(fGroups[group], groupBlock) != B_OK)
 			RETURN_ERROR(B_IO_ERROR);
 
