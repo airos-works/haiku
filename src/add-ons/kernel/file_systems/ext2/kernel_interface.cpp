@@ -598,7 +598,7 @@ ext2_read_stat(fs_volume* _volume, fs_vnode* _node, struct stat* stat)
 	inode->GetChangeTime(&stat->st_ctim);
 	inode->GetCreationTime(&stat->st_crtim);
 
-	stat->st_size = inode->Size();
+	stat->st_size = inode->VisibleSize();
 	stat->st_blocks = inode->NumBlocks();
 
 	return B_OK;
@@ -628,7 +628,7 @@ ext2_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 			mask, stat) != B_OK)
 		return B_NOT_ALLOWED;
 
-	if ((mask & B_STAT_SIZE) != 0 && inode->Size() != stat->st_size) {
+	if ((mask & B_STAT_SIZE) != 0 && inode->VisibleSize() != stat->st_size) {
 		if (inode->IsDirectory())
 			return B_IS_A_DIRECTORY;
 		if (!inode->IsFile())
@@ -637,17 +637,28 @@ ext2_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 		TRACE("ext2_write_stat: Old size: %ld, new size: %ld\n",
 			(long)inode->Size(), (long)stat->st_size);
 
-		off_t oldSize = inode->Size();
+		// A file that gets longer keeps its old size for everybody else, until
+		// the new part is filled with zeros. (The journal stays locked meanwhile,
+		// which keeps other writes out.)
+		const off_t oldSize = inode->VisibleSize();
+		const bool fill = stat->st_size > oldSize
+			&& (mask & B_STAT_SIZE_INSECURE) == 0;
+		if (fill)
+			inode->StartFilling(oldSize);
 
 		status_t status = inode->Resize(transaction, stat->st_size);
+		if (status == B_OK && fill) {
+			rw_lock_write_unlock(inode->Lock());
+			status = inode->FillGapWithZeros(oldSize, stat->st_size);
+			rw_lock_write_lock(inode->Lock());
+
+			// Aborting the transaction does not adjust the file cache
+			if (status != B_OK)
+				inode->Resize(transaction, oldSize);
+		}
+		inode->StopFilling(status == B_OK ? stat->st_size : oldSize);
 		if (status != B_OK)
 			return status;
-
-		if ((mask & B_STAT_SIZE_INSECURE) == 0) {
-			rw_lock_write_unlock(inode->Lock());
-			inode->FillGapWithZeros(oldSize, inode->Size());
-			rw_lock_write_lock(inode->Lock());
-		}
 
 		updateTime = true;
 	}
@@ -1212,14 +1223,11 @@ ext2_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 
 	file_cookie* cookie = (file_cookie*)_cookie;
 
-	if ((cookie->open_mode & O_APPEND) != 0)
-		pos = inode->Size();
-
 	TRACE("ext2_write(): Creating transaction\n");
 	Transaction transaction;
 
 	status_t status = inode->WriteAt(transaction, pos, (const uint8*)buffer,
-		_length);
+		_length, (cookie->open_mode & O_APPEND) != 0);
 	if (status == B_OK)
 		status = transaction.Done();
 	if (status == B_OK) {

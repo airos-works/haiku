@@ -59,6 +59,7 @@ public:
 			int32		Flags() const { return fNode.Flags(); }
 
 			off_t		Size() const { return fNode.Size(); }
+			off_t		VisibleSize() const;
 			uint64		NumBlocks();
 			void		GetChangeTime(struct timespec *timespec) const
 						{ fNode.GetChangeTime(timespec, fHasExtraAttributes); }
@@ -89,8 +90,11 @@ public:
 							uint32 *_count = NULL);
 			status_t	ReadAt(off_t pos, uint8 *buffer, size_t *length);
 			status_t	WriteAt(Transaction& transaction, off_t pos,
-							const uint8* buffer, size_t* length);
+							const uint8* buffer, size_t* length,
+							bool append = false);
 			status_t	FillGapWithZeros(off_t start, off_t end);
+			void		StartFilling(off_t oldSize);
+			void		StopFilling(off_t filledEnd);
 
 			status_t	Resize(Transaction& transaction, off_t size);
 
@@ -155,6 +159,10 @@ private:
 			uint32		_ExtentChecksum(ext2_extent_stream* stream) const;
 
 			rw_lock		fLock;
+			mutable int64 fFillStart;
+				// the size everybody else still sees while the file grows, see
+				// StartFilling(); otherwise INT64_MAX. Only changed with the
+				// journal locked.
 			::Volume*	fVolume;
 			ino_t		fID;
 			void*		fCache;

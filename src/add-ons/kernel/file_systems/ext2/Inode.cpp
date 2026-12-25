@@ -38,6 +38,7 @@
 
 Inode::Inode(Volume* volume, ino_t id)
 	:
+	fFillStart(INT64_MAX),
 	fVolume(volume),
 	fID(id),
 	fCache(NULL),
@@ -72,6 +73,7 @@ Inode::Inode(Volume* volume, ino_t id)
 
 Inode::Inode(Volume* volume)
 	:
+	fFillStart(INT64_MAX),
 	fVolume(volume),
 	fID(0),
 	fCache(NULL),
@@ -235,16 +237,86 @@ Inode::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 }
 
 
-status_t
-Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
+/*!	The size of the file for those who read it, or ask for its size. While a
+	write or ftruncate() makes it longer, it keeps its old size, until everything
+	it has got is there. Needs no lock.
+*/
+off_t
+Inode::VisibleSize() const
 {
-	return file_cache_read(FileCache(), pos, buffer, _length);
+	while (true) {
+		const off_t size = Size();
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			// If this is the new size already, then either fFillStart is set, or
+			// the file has been filled
+		const off_t fillStart = atomic_get64(&fFillStart);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+		// A write that fails takes the size back: that could be over since we
+		// looked at it. (This also reads both halves of the size again.)
+		if (size == Size())
+			return min_c(size, fillStart);
+	}
+}
+
+
+/*!	To be called before the file gets longer than \a oldSize, with the journal and
+	fLock locked. The new blocks still hold what was there before. Until
+	StopFilling() is called the file has its old size for everybody else: see
+	VisibleSize() for reading it and for its size, and file_cache_set_valid_end()
+	for page faults and what is read in advance. The caller fills the new part
+	from its beginning to its end meanwhile, and keeps the journal locked: every
+	write does, so no other one can come in between.
+*/
+void
+Inode::StartFilling(off_t oldSize)
+{
+	file_cache_set_valid_end(FileCache(), oldSize);
+	atomic_set64(&fFillStart, oldSize);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+		// who sees the new size must see this
+}
+
+
+/*!	The new part of the file has its contents up to \a filledEnd. If the file is
+	longer than that, because a write failed and the size could not be set back,
+	the rest stays hidden. The next write that gets there has to fill it.
+	The journal must still be locked.
+*/
+void
+Inode::StopFilling(off_t filledEnd)
+{
+	if (Size() <= filledEnd) {
+		file_cache_set_valid_end(FileCache(), INT64_MAX);
+		atomic_set64(&fFillStart, INT64_MAX);
+	} else
+		atomic_set64(&fFillStart, filledEnd);
 }
 
 
 status_t
+Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
+{
+	// Don't return a part of what a write is just adding. (The file cache only
+	// knows how far the write got.)
+	const off_t size = VisibleSize();
+	if (pos >= size) {
+		*_length = 0;
+		return B_OK;
+	}
+	if (pos >= 0 && (uint64)*_length > (uint64)(size - pos))
+		*_length = size - pos;
+
+	return file_cache_read(FileCache(), pos, buffer, _length);
+}
+
+
+/*!	With \a append, the data goes to the end of the file, whatever \a pos is. No
+	other write can get in between then.
+*/
+status_t
 Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
-	size_t* _length)
+	size_t* _length, bool append)
 {
 	TRACE("Inode::WriteAt(%" B_PRIdOFF ", %p, *(%p) = %" B_PRIuSIZE ")\n", pos,
 		buffer, _length, *_length);
@@ -259,7 +331,11 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	readLocker.Unlock();
 
 	TRACE("Inode::WriteAt(): Starting transaction\n");
-	transaction.Start(fVolume->GetJournal());
+	status_t status = transaction.Start(fVolume->GetJournal());
+	if (status != B_OK) {
+		*_length = 0;
+		return status;
+	}
 
 	WriteLocker writeLocker(fLock);
 
@@ -268,54 +344,58 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	_BigtimeToTimespec(real_time_clock_usecs(), &timespec);
 	SetModificationTime(&timespec);
 
-	// NOTE: Debugging info to find why sometimes resize doesn't happen
-	size_t length = *_length;
-#ifdef TRACE_EXT2
-	off_t oldEnd = pos + length;
-	TRACE("Inode::WriteAt(): Old calc for end? %x:%x\n",
-		(int)(oldEnd >> 32), (int)(oldEnd & 0xFFFFFFFF));
-#endif
+	const size_t length = *_length;
+	const off_t oldSize = VisibleSize();
+	if (append) {
+		// The journal is locked: this is where the file ends until we are done
+		pos = oldSize;
+	}
+	const off_t end = pos + (off_t)length;
+	const bool filling = end > oldSize;
 
-	off_t end = pos + (off_t)length;
-	off_t oldSize = Size();
+	TRACE("Inode::WriteAt(): Old size: %" B_PRIdOFF ", new size: %" B_PRIdOFF
+		"\n", oldSize, end);
 
-	TRACE("Inode::WriteAt(): Old size: %" B_PRIdOFF ":%" B_PRIdOFF
-		", new size: %" B_PRIdOFF ":%" B_PRIdOFF "\n",
-		oldSize >> 32, oldSize & 0xFFFFFFFF,
-		end >> 32, end & 0xFFFFFFFF);
-
-	if (end > oldSize) {
-		status_t status = Resize(transaction, end);
-		if (status != B_OK) {
-			*_length = 0;
-			WriteLockInTransaction(transaction);
-			return status;
-		}
-
-		status = WriteBack(transaction);
-		if (status != B_OK) {
-			*_length = 0;
-			WriteLockInTransaction(transaction);
-			return status;
-		}
+	if (filling) {
+		// The file keeps its old size for everybody else, until the data is
+		// there. (It may already be long enough, if a write failed that could
+		// not be undone.)
+		StartFilling(oldSize);
+		if (end > Size())
+			status = Resize(transaction, end);
+		if (status == B_OK)
+			status = WriteBack(transaction);
 	}
 
 	writeLocker.Unlock();
 
-	if (oldSize < pos)
-		FillGapWithZeros(oldSize, pos);
+	if (status == B_OK && oldSize < pos)
+		status = FillGapWithZeros(oldSize, pos);
 
-	if (length == 0) {
-		// Probably just changed the file size with the pos parameter
-		return B_OK;
+	// (if length is 0, just the file size has been changed with the pos
+	// parameter)
+	if (status == B_OK && length != 0) {
+		TRACE("Inode::WriteAt(): Performing write: %p, %" B_PRIdOFF ", %p, %"
+			B_PRIuSIZE "\n", FileCache(), pos, buffer, *_length);
+		status = file_cache_write(FileCache(), pos, buffer, _length);
 	}
-
-	TRACE("Inode::WriteAt(): Performing write: %p, %" B_PRIdOFF ", %p, %"
-		B_PRIuSIZE "\n", FileCache(), pos, buffer, *_length);
-	status_t status = file_cache_write(FileCache(), pos, buffer,
-		_length);
+	if (status != B_OK)
+		*_length = 0;
 
 	WriteLockInTransaction(transaction);
+
+	if (filling) {
+		const off_t filledEnd = status == B_OK
+			? pos + (off_t)*_length : oldSize;
+		if (filledEnd < end && filledEnd < Size()) {
+			// Take back what holds no data. This also adjusts the file cache,
+			// which aborting the transaction does not.
+			status_t undoStatus = Resize(transaction, filledEnd);
+			if (status == B_OK)
+				status = undoStatus;
+		}
+		StopFilling(filledEnd);
+	}
 
 	TRACE("Inode::WriteAt(): Done\n");
 
@@ -343,6 +423,8 @@ Inode::FillGapWithZeros(off_t start, off_t end)
 		status_t status = file_cache_write(fCache, start, NULL, &size);
 		if (status != B_OK)
 			return status;
+		if (size == 0)
+			return B_IO_ERROR;
 
 		start += size;
 	}
@@ -370,10 +452,8 @@ Inode::Resize(Transaction& transaction, off_t size)
 	status_t status;
 	if (size > oldSize) {
 		status = _EnlargeDataStream(transaction, size);
-		if (status != B_OK) {
-			// Restore original size
-			_ShrinkDataStream(transaction, oldSize);
-		}
+			// If this fails, the size is still the old one, and aborting the
+			// transaction takes back the blocks that could be allocated
 	} else
 		status = _ShrinkDataStream(transaction, size);
 
@@ -820,14 +900,18 @@ Inode::_EnlargeDataStream(Transaction& transaction, off_t size)
 	}
 
 	off_t end = size == 0 ? 0 : (size - 1) / fVolume->BlockSize() + 1;
+	status_t status;
 	if (Flags() & EXT2_INODE_EXTENTS) {
 		ExtentStream stream(fVolume, this, &fNode.extent_stream, Size());
-		stream.Enlarge(transaction, end);
-		ASSERT(stream.Check());
+		status = stream.Enlarge(transaction, end);
+		ASSERT(status != B_OK || stream.Check());
 	} else {
 		DataStream stream(fVolume, &fNode.stream, oldSize);
-		stream.Enlarge(transaction, end);
+		status = stream.Enlarge(transaction, end);
 	}
+	if (status != B_OK)
+		return status;
+
 	TRACE("Inode::_EnlargeDataStream(): Setting size to %" B_PRIdOFF "\n",
 		size);
 	fNode.SetSize(size);
