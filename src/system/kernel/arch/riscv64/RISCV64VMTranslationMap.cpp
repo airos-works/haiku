@@ -17,6 +17,7 @@
 #include <slab/Slab.h>
 #include <platform/sbi/sbi_syscalls.h>
 
+#include <safemode.h>
 #include <util/AutoLock.h>
 #include <util/ThreadAutoLock.h>
 
@@ -127,6 +128,14 @@ RISCV64VMTranslationMap::LookupPte(addr_t virtAdr, bool alloc,
 				return NULL;
 			DEBUG_PAGE_ACCESS_END(page);
 			fPageTableSize++;
+			if (!fIsKernel) {
+				if (level == 1) {
+					VMUserPageTables::InitTable(page, ROUNDDOWN(virtAdr,
+						(addr_t)B_PAGE_SIZE * pteCount), 0);
+					VMUserPageTables::DirectoryEntryAdded(TableOf(pte));
+				} else
+					VMUserPageTables::InitTable(page, 0, 0);
+			}
 			Pte newPte {
 				.isValid = true,
 				.isGlobal = fIsKernel,
@@ -138,6 +147,112 @@ RISCV64VMTranslationMap::LookupPte(addr_t virtAdr, bool alloc,
 	}
 	pte += VirtAdrPte(virtAdr, 0);
 	return pte;
+}
+
+
+/*!	The page of the table \a pte is in. */
+/*static*/ inline vm_page*
+RISCV64VMTranslationMap::TableOf(std::atomic<Pte>* pte)
+{
+	return vm_lookup_page(((addr_t)pte - (addr_t)VirtFromPhys(0))
+		/ B_PAGE_SIZE);
+}
+
+
+/*!	To be called when the valid last level entry \a pte has been cleared. Its
+	table is not freed before FreeEmptyTables().
+*/
+inline void
+RISCV64VMTranslationMap::EntryRemoved(std::atomic<Pte>* pte)
+{
+	if (!fIsKernel)
+		fTables.EntriesRemoved(TableOf(pte), 1);
+}
+
+
+bool RISCV64VMTranslationMap::sFreeEmptyTables = false;
+
+
+/*!	Whether empty tables are freed before the address space is deleted. Off
+	until it has run on real hardware, or at all: "free_page_tables true" in the
+	kernel settings.
+*/
+/*static*/ void
+RISCV64VMTranslationMap::InitFreeEmptyTables()
+{
+	sFreeEmptyTables = get_safemode_boolean("free_page_tables", false);
+	if (sFreeEmptyTables)
+		dprintf("free empty page tables\n");
+}
+
+
+/*!	Frees the last level tables that have been empty the longest, and the ones
+	above that become empty by that (#663). The map must be locked, and nobody
+	may use a pointer to a table meanwhile.
+
+	A CPU may have cached the entries that referred to them. An SFENCE.VMA for
+	one address only covers last level entries, so everything of the address
+	space is invalidated, on all CPUs that run it; one that switches to it does
+	that itself. As that is done by an interrupt we wait for, it also makes sure
+	that no CPU is in SetAccessedFlags(), which walks the tables without our
+	lock, but with interrupts disabled.
+*/
+void
+RISCV64VMTranslationMap::FreeEmptyTables()
+{
+	ASSERT_LOCKED_RECURSIVE(&fLock);
+	ASSERT(!fIsKernel);
+
+	VMUserPageTables::PageList freeTables;
+
+	while (vm_page* table = fTables.RemoveEmptyToFree()) {
+		const addr_t address = VMUserPageTables::Base(table);
+
+		auto directoryPte = (std::atomic<Pte>*)VirtFromPhys(fPageTable)
+			+ VirtAdrPte(address, 2);
+		auto pte = (std::atomic<Pte>*)VirtFromPhys(
+			B_PAGE_SIZE * directoryPte->load().ppn) + VirtAdrPte(address, 1);
+
+		ASSERT_ALWAYS_PRINT(pte->load().isValid
+				&& pte->load().ppn == table->PhysicalPageNumber(),
+			"table %p for %#" B_PRIxADDR ", but entry %#" B_PRIx64, table,
+			address, pte->load().val);
+
+#if KDEBUG_LEVEL_2
+		const Pte* entries = (Pte*)VirtFromPhys(
+			B_PAGE_SIZE * table->PhysicalPageNumber());
+		for (uint64 i = 0; i < pteCount; i++) {
+			ASSERT_PRINT(!entries[i].isValid, "table %p for %#" B_PRIxADDR
+				" is not empty: %" B_PRIu64 ": %#" B_PRIx64, table, address, i,
+				entries[i].val);
+		}
+#endif
+
+		pte->store({});
+		fPageTableSize--;
+		freeTables.Add(table);
+
+		vm_page* directory = TableOf(pte);
+		if (VMUserPageTables::DirectoryEntryRemoved(directory)) {
+			directoryPte->store({});
+			fPageTableSize--;
+			freeTables.Add(directory);
+		}
+	}
+
+	if (freeTables.IsEmpty())
+		return;
+
+	// invalidate everything
+	fInvalidPagesCount = PAGE_INVALIDATE_CACHE_SIZE + 1;
+	Flush();
+
+	vm_page_reservation reservation = {};
+	while (vm_page* table = freeTables.RemoveHead()) {
+		DEBUG_PAGE_ACCESS_START(table);
+		vm_page_free_etc(NULL, table, &reservation);
+	}
+	vm_page_unreserve_pages(&reservation);
 }
 
 
@@ -202,6 +317,8 @@ RISCV64VMTranslationMap::Unlock()
 	TRACE("RISCV64VMTranslationMap::Unlock()\n");
 	if (recursive_lock_get_recursion(&fLock) == 1) {
 		// we're about to release it for the last time
+		if (sFreeEmptyTables && fTables.TooManyEmpty())
+			FreeEmptyTables();
 		Flush();
 	}
 	recursive_lock_unlock(&fLock);
@@ -292,6 +409,9 @@ RISCV64VMTranslationMap::Map(addr_t virtualAddress, phys_addr_t physicalAddress,
 
 	newPte.val |= pte_memory_attributes(memoryType);
 
+	if (!fIsKernel && !pte->load().isValid)
+		fTables.EntryAdded(TableOf(pte));
+
 	pte->store(newPte);
 
 	// Note: We don't need to invalidate the TLB for this address, as previously
@@ -316,6 +436,8 @@ RISCV64VMTranslationMap::Unmap(addr_t start, addr_t end)
 		if (pte != NULL) {
 			fMapCount--;
 			Pte oldPte = pte->exchange({});
+			if (oldPte.isValid)
+				EntryRemoved(pte);
 			if (oldPte.isAccessed)
 				InvalidatePage(page);
 		}
@@ -335,16 +457,18 @@ RISCV64VMTranslationMap::UnmapPage(VMArea* area, addr_t address,
 		B_PRIxADDR ", %d)\n", (addr_t)area, area->name, address,
 		updatePageQueue);
 
+	// (The lock first: without it the table could be freed.)
+	RecursiveLocker locker(fLock);
 	ThreadCPUPinner pinner(thread_get_current_thread());
 
 	std::atomic<Pte>* pte = LookupPte(address, false, NULL);
 	if (pte == NULL || !pte->load().isValid)
 		return B_ENTRY_NOT_FOUND;
 
-	RecursiveLocker locker(fLock);
-
 	Pte oldPte = pte->exchange({});
 	fMapCount--;
+	if (!deletingAddressSpace)
+		EntryRemoved(pte);
 	pinner.Unlock();
 
 	if (oldPte.isAccessed) {
@@ -356,6 +480,9 @@ RISCV64VMTranslationMap::UnmapPage(VMArea* area, addr_t address,
 	}
 
 	if (_flags == NULL) {
+		if (sFreeEmptyTables && fTables.TooManyEmpty())
+			FreeEmptyTables();
+
 		locker.Detach();
 			// PageUnmapped() will unlock for us
 
@@ -400,6 +527,8 @@ RISCV64VMTranslationMap::UnmapPages(VMArea* area, addr_t base, size_t size,
 			continue;
 
 		fMapCount--;
+		if (!deletingAddressSpace)
+			EntryRemoved(pte);
 
 		if (oldPte.isAccessed && !deletingAddressSpace)
 			InvalidatePage(start);
@@ -412,6 +541,9 @@ RISCV64VMTranslationMap::UnmapPages(VMArea* area, addr_t base, size_t size,
 		// flush explicitly, since we directly use the lock
 		Flush();
 	}
+
+	if (sFreeEmptyTables && fTables.TooManyEmpty())
+		FreeEmptyTables();
 
 	// TODO: As in UnmapPage() we can lose page dirty flags here. ATM it's not
 	// really critical here, as in all cases this method is used, the unmapped
@@ -629,6 +761,9 @@ RISCV64VMTranslationMap::ClearAccessedAndModified(VMArea* area, addr_t address,
 		return false;
 
 	fMapCount--;
+	EntryRemoved(pte);
+	if (sFreeEmptyTables && fTables.TooManyEmpty())
+		FreeEmptyTables();
 
 	locker.Detach(); // UnaccessedPageUnmapped takes ownership
 	UnaccessedPageUnmapped(area, oldPte.ppn);

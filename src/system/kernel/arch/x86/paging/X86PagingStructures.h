@@ -56,6 +56,7 @@ X86PagingStructures::RemoveReference()
 
 #ifdef __x86_64__
 void x86_leave_paging_structures(X86PagingStructures* structures);
+void x86_leave_lazy_paging_structures(X86PagingStructures* structures);
 #endif
 
 

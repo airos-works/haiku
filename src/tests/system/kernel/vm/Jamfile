@@ -41,6 +41,7 @@ SimpleTest anonymous_fault_test : anonymous_fault_test.cpp ;
 SimpleTest memory_pressure_test : memory_pressure_test.cpp ;
 SimpleTest swap_discard_test : swap_discard_test.cpp ;
 SimpleTest shared_file_pages_test : shared_file_pages_test.cpp ;
+SimpleTest page_tables_test : page_tables_test.cpp ;
 
 if $(TARGET_ARCH) = arm64 {
 	# #296: cache maintenance ("dc ivac") aborts on a driver's own area

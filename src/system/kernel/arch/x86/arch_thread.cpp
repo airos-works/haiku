@@ -215,9 +215,10 @@ arch_thread_init_tls(Thread *thread)
 	X86VMTranslationMap::Flush(): either we see the change, or the other one
 	sees that this CPU has to be interrupted.
 
-	Page tables are only freed with their translation map. Before it does that,
-	X86VMTranslationMap64Bit's destructor makes all CPUs leave them, see
-	x86_leave_paging_structures().
+	Before X86VMTranslationMap64Bit frees page tables, it makes the CPUs that
+	have them loaded without using them leave them: a CPU may read page tables
+	ahead at any time. See x86_leave_paging_structures(), for all tables of an
+	address space, and x86_leave_lazy_paging_structures(), for some.
 
 	The states are accessed by the CPU itself only, with interrupts disabled.
 
@@ -307,29 +308,32 @@ leave_paging_structures(addr_t _structures, int currentCPU, addr_t, addr_t)
 		return;
 
 	X86PagingStructures* kernelStructures = kernel_paging_structures();
-	structures->active_on_cpus.ClearBitAtomic(currentCPU);
 	kernelStructures->active_on_cpus.SetBitAtomic(currentCPU);
 	kernelStructures->AddReference();
-	cpu->arch.active_paging_structures = kernelStructures;
 	sLazyTLBStates[currentCPU].lazy = false;
 	load_paging_structures(cpu, kernelStructures);
+	cpu->arch.active_paging_structures = kernelStructures;
+	structures->active_on_cpus.ClearBitAtomic(currentCPU);
 
 	structures->RemoveReference();
 }
 
 
-/*!	Makes all CPUs that still have the page tables of \a structures loaded, but
-	have no use for them, load the kernel's. There can be such CPUs without lazy
-	TLB, too: the last thread of a program goes on in the kernel's team without a
-	thread switch, and does not change them. To be called before the page tables
-	are freed, when there is no thread anymore that could use them. Interrupts
-	must be enabled.
-*/
-void
-x86_leave_paging_structures(X86PagingStructures* structures)
+static void
+leave_lazy_paging_structures(addr_t structures, int currentCPU, addr_t, addr_t)
 {
-	// No CPU can load them anymore, so none that we find not using them here
-	// has to be asked.
+	if (sLazyTLBStates[currentCPU].lazy)
+		leave_paging_structures(structures, currentCPU, 0, 0);
+}
+
+
+/*!	Calls \a function on all CPUs that have the page tables of \a structures
+	loaded now, and waits for it. Interrupts must be enabled.
+*/
+static void
+call_cpus_with_paging_structures(X86PagingStructures* structures,
+	smp_call_func function)
+{
 	CPUSet cpus;
 	bool any = false;
 	const int32 cpuCount = smp_get_num_cpus();
@@ -345,15 +349,50 @@ x86_leave_paging_structures(X86PagingStructures* structures)
 
 	if (cpuCount == 1) {
 		InterruptsLocker interruptsLocker;
-		leave_paging_structures((addr_t)structures, 0, 0, 0);
+		function((addr_t)structures, 0, 0, 0);
 		return;
 	}
 
 	Thread* thread = thread_get_current_thread();
 	thread_pin_to_current_cpu(thread);
 	smp_multicast_ici(cpus, SMP_MSG_CALL_FUNCTION, (addr_t)structures, 0, 0,
-		(void*)&leave_paging_structures, SMP_MSG_FLAG_SYNC);
+		(void*)function, SMP_MSG_FLAG_SYNC);
 	thread_unpin_from_current_cpu(thread);
+}
+
+
+/*!	Makes all CPUs that still have the page tables of \a structures loaded, but
+	have no use for them, load the kernel's. There can be such CPUs without lazy
+	TLB, too: the last thread of a program goes on in the kernel's team without a
+	thread switch, and does not change them. To be called before the page tables
+	are freed, when there is no thread anymore that could use them. Interrupts
+	must be enabled.
+*/
+void
+x86_leave_paging_structures(X86PagingStructures* structures)
+{
+	// No CPU can load them anymore, so none that we find not using them here
+	// has to be asked.
+	call_cpus_with_paging_structures(structures, &leave_paging_structures);
+}
+
+
+/*!	Makes the CPUs that have the page tables of \a structures loaded, but do
+	not use them (lazy TLB), load the kernel's. To be called when page tables
+	were taken out of an address space that goes on, before they are freed, and
+	after the invalidation for all CPUs that do use it. Interrupts must be
+	enabled.
+	A CPU that loads the page tables, or goes on using them, after that
+	invalidation sees the new tlb_generation and drops what it had, so it does
+	not matter if it is missed here.
+*/
+void
+x86_leave_lazy_paging_structures(X86PagingStructures* structures)
+{
+	if (gX86LazyTLBEnabled) {
+		call_cpus_with_paging_structures(structures,
+			&leave_lazy_paging_structures);
+	}
 }
 
 #endif	// __x86_64__
@@ -408,12 +447,10 @@ arch_thread_context_switch(Thread* from, Thread* to)
 #endif
 	if (toPagingStructures != activePagingStructures) {
 		// update on which CPUs the address space is used
-		activePagingStructures->active_on_cpus.ClearBitAtomic(cpu);
 		toPagingStructures->active_on_cpus.SetBitAtomic(cpu);
 
 		// assign the new paging structures to the CPU
 		toPagingStructures->AddReference();
-		cpuData->arch.active_paging_structures = toPagingStructures;
 
 		// set the new page directory
 #ifdef __x86_64__
@@ -423,7 +460,11 @@ arch_thread_context_switch(Thread* from, Thread* to)
 		x86_swap_pgdir(toPagingStructures->pgdir_phys);
 #endif
 
-		// This CPU no longer uses the previous paging structures.
+		// This CPU no longer uses the previous paging structures. (Not said
+		// before: while they are loaded, it may read page tables ahead, which
+		// must not be freed then.)
+		cpuData->arch.active_paging_structures = toPagingStructures;
+		activePagingStructures->active_on_cpus.ClearBitAtomic(cpu);
 		activePagingStructures->RemoveReference();
 	}
 

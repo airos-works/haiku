@@ -27,7 +27,8 @@
 X86VMTranslationMap::X86VMTranslationMap()
 	:
 	fPageMapper(NULL),
-	fInvalidPagesCount(0)
+	fInvalidPagesCount(0),
+	fTooManyEmptyTables(false)
 {
 }
 
@@ -75,10 +76,22 @@ X86VMTranslationMap::Unlock()
 
 	if (recursive_lock_get_recursion(&fLock) == 1) {
 		// we're about to release it for the last time
+		if (fTooManyEmptyTables)
+			FreeEmptyTables();
 		Flush();
 	}
 
 	recursive_lock_unlock(&fLock);
+}
+
+
+/*!	Frees page tables that have become empty, for maps that can do that. The
+	map must be locked, and nobody may use a pointer to a table meanwhile.
+*/
+void
+X86VMTranslationMap::FreeEmptyTables()
+{
+	fTooManyEmptyTables = false;
 }
 
 

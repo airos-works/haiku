@@ -8,6 +8,7 @@
 
 #include <arch_cpu_defs.h>
 #include <vm/VMTranslationMap.h>
+#include <vm/VMUserPageTables.h>
 #include <vm/vm_page.h>
 
 
@@ -131,6 +132,12 @@ public:
 
 	virtual	void				Flush();
 
+			void				FreeEmptyTables();
+
+	static	void				InitFreeEmptyTables();
+	static	bool				FreesEmptyTables()
+									{ return sFreeEmptyTables; }
+
 	enum HWFeature {
 		// Can HW update Access and Dirty flags, respectively?
 		HW_ACCESS = 0x1,
@@ -166,6 +173,9 @@ private:
 	VMSAv8TLBBatch fPendingInvalidations;
 		// of UnmapPage() calls that leave them to Flush() (UnmapArea()), under
 		// fLock
+	VMUserPageTables fTables;
+		// not used for the kernel's map
+	static bool sFreeEmptyTables;
 
 private:
 	static uint8_t MairIndex(uint8_t type);
@@ -173,7 +183,11 @@ private:
 	bool ValidateVa(addr_t va);
 	uint64_t* TableFromPa(phys_addr_t pa);
 	void FreeTable(phys_addr_t ptPa, uint64_t va, int level, vm_page_reservation* reservation);
-	phys_addr_t GetOrMakeTable(phys_addr_t ptPa, int level, int index, vm_page_reservation* reservation);
+	phys_addr_t GetOrMakeTable(phys_addr_t ptPa, int level, int index, addr_t va,
+		vm_page_reservation* reservation);
+	static vm_page* TableOf(const uint64_t* ptePtr);
+	uint64_t* TableEntry(addr_t va, int level);
+	void EntryRemoved(const uint64_t* ptePtr);
 	template<typename UpdatePte>
 	void ProcessRange(phys_addr_t ptPa, int level, addr_t va, size_t size,
 		vm_page_reservation* reservation, UpdatePte &&updatePte);

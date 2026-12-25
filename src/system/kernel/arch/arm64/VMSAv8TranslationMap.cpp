@@ -4,7 +4,10 @@
  */
 #include "VMSAv8TranslationMap.h"
 
+#include "arch_int_arm64.h"
+
 #include <algorithm>
+#include <safemode.h>
 #include <slab/Slab.h>
 #include <util/AutoLock.h>
 #include <util/ThreadAutoLock.h>
@@ -308,6 +311,8 @@ VMSAv8TranslationMap::Unlock()
 	if (recursive_lock_get_recursion(&fLock) == 1) {
 		// released for good: what UnmapPage() left to Flush()
 		Flush();
+		if (sFreeEmptyTables && fTables.TooManyEmpty())
+			FreeEmptyTables();
 	}
 	recursive_lock_unlock(&fLock);
 }
@@ -394,14 +399,150 @@ VMSAv8TranslationMap::FreeTable(phys_addr_t ptPa, uint64_t va, int level,
 }
 
 
+/*!	The page of the table \a ptePtr points into. */
+/*static*/ inline vm_page*
+VMSAv8TranslationMap::TableOf(const uint64_t* ptePtr)
+{
+	return vm_lookup_page(((addr_t)ptePtr - KERNEL_PMAP_BASE) / B_PAGE_SIZE);
+}
+
+
+/*!	The entry for \a va in its table of the given level. The tables above must
+	exist.
+*/
+uint64_t*
+VMSAv8TranslationMap::TableEntry(addr_t va, int level)
+{
+	const int tableBits = fPageBits - 3;
+	const uint64_t tableMask = (1UL << tableBits) - 1;
+	const uint64_t vaMask = (1UL << fVaBits) - 1;
+
+	phys_addr_t table = fPageTable;
+	for (int i = fInitialLevel; ; i++) {
+		int shift = tableBits * (3 - i) + fPageBits;
+		uint64_t* entry = TableFromPa(table)
+			+ (((va & vaMask) >> shift) & tableMask);
+		if (i == level)
+			return entry;
+		table = atomic_get64((int64_t*)entry) & kPteAddrMask;
+	}
+}
+
+
+/*!	To be called when the valid level 3 entry \a ptePtr has been cleared. Its
+	table is not freed before FreeEmptyTables().
+*/
+inline void
+VMSAv8TranslationMap::EntryRemoved(const uint64_t* ptePtr)
+{
+	if (!fIsKernel)
+		fTables.EntriesRemoved(TableOf(ptePtr), 1);
+}
+
+
+bool VMSAv8TranslationMap::sFreeEmptyTables = false;
+
+
+/*!	Whether empty tables are freed before the address space is deleted. Off
+	until it has run on real hardware, as QEMU has no walk caches that could go
+	on using a table: "free_page_tables true" in the kernel settings.
+*/
+/*static*/ void
+VMSAv8TranslationMap::InitFreeEmptyTables()
+{
+	sFreeEmptyTables = get_safemode_boolean("free_page_tables", false);
+	if (sFreeEmptyTables)
+		dprintf("free empty page tables\n");
+}
+
+
+/*!	Frees the level 3 tables that have been empty the longest, and the level 2
+	tables that become empty by that (#663). The map must be locked, and nobody
+	may use a pointer to a table meanwhile.
+
+	The entries that referred to them can be in the walk caches of all CPUs,
+	which may go on reading the tables because of that, and set access flags in
+	them. After the entries were cleared (which is also the break of
+	break-before-make for the next table there), everything of the ASID is
+	invalidated. That includes the walk caches (only the TLBI operations for the
+	last level leave them alone), and is broadcast to all CPUs.
+	sAsidLock: a map that has just lost its ASID may still have entries in the
+	walk caches, until who took the ASID has flushed it, with that lock held.
+	And one that gets an ASID after we have found none gets it after our store
+	of the entries.
+
+	A CPU can also be in fixup_entry(), which walks the tables without our lock:
+	wait for those, too.
+*/
+void
+VMSAv8TranslationMap::FreeEmptyTables()
+{
+	ASSERT_LOCKED_RECURSIVE(&fLock);
+	ASSERT(!fIsKernel);
+
+	VMUserPageTables::PageList freeTables;
+
+	while (vm_page* table = fTables.RemoveEmptyToFree()) {
+		const addr_t va = VMUserPageTables::Base(table);
+		uint64_t* entry = TableEntry(va, 2);
+
+		ASSERT_ALWAYS_PRINT((uint64_t)atomic_get64((int64_t*)entry)
+				== (((phys_addr_t)table->PhysicalPageNumber() << fPageBits)
+					| kPteTypeL012Table),
+			"table %p for %#" B_PRIxADDR ", but level 2 entry %#" B_PRIx64,
+			table, va, atomic_get64((int64_t*)entry));
+
+#if KDEBUG_LEVEL_2
+		const uint64_t* entries = TableFromPa(
+			(phys_addr_t)table->PhysicalPageNumber() << fPageBits);
+		for (uint32 i = 0; i < (1U << (fPageBits - 3)); i++) {
+			// (Protect() leaves attributes in entries that are not valid)
+			ASSERT_PRINT((entries[i] & kPteValidMask) == 0,
+				"table %p for %#" B_PRIxADDR " is not empty: %"
+				B_PRIu32 ": %#" B_PRIx64, table, va, i, entries[i]);
+		}
+#endif
+
+		atomic_set64((int64_t*)entry, 0);
+		freeTables.Add(table);
+
+		vm_page* directory = TableOf(entry);
+		if (VMUserPageTables::DirectoryEntryRemoved(directory)
+			&& fInitialLevel < 2) {
+			atomic_set64((int64_t*)TableEntry(va, 1), 0);
+			freeTables.Add(directory);
+		}
+	}
+
+	if (freeTables.IsEmpty())
+		return;
+
+	{
+		// A DSB only waits for the invalidations its own CPU issued.
+		arm64_dsb(ish);
+		InterruptsSpinLocker locker(sAsidLock);
+		if (fASID != -1)
+			flush_tlb_whole_asid(fASID);
+	}
+	arm64_wait_for_entry_fixups();
+
+	vm_page_reservation reservation = {};
+	while (vm_page* table = freeTables.RemoveHead()) {
+		DEBUG_PAGE_ACCESS_START(table);
+		vm_page_free_etc(NULL, table, &reservation);
+	}
+	vm_page_unreserve_pages(&reservation);
+}
+
+
 // Make a new page sub-table.
 // The parent table is `ptPa`, and the new sub-table's PTE will be at `index`
-// in it.
+// in it. It is for the address `va`.
 // Returns the physical address of the new table, or the address of the existing
 // one if the PTE is already filled.
 phys_addr_t
 VMSAv8TranslationMap::GetOrMakeTable(phys_addr_t ptPa, int level, int index,
-	vm_page_reservation* reservation)
+	addr_t va, vm_page_reservation* reservation)
 {
 	ASSERT(level < 3);
 
@@ -424,6 +565,13 @@ VMSAv8TranslationMap::GetOrMakeTable(phys_addr_t ptPa, int level, int index,
 		// splitting block mappings
 		ASSERT(type != kPteTypeL12Block);
 
+		if (!fIsKernel && level >= 1) {
+			// (level 2: a level 3 table, level 1: a level 2 table)
+			ASSERT_LOCKED_RECURSIVE(&fLock);
+			VMUserPageTables::InitTable(page, level == 2
+				? ROUNDDOWN(va, (addr_t)1 << (2 * fPageBits - 3)) : 0, 0);
+		}
+
 		// Ensure that writes to page being attached have completed
 		arm64_dsb(ishst);
 
@@ -438,6 +586,9 @@ VMSAv8TranslationMap::GetOrMakeTable(phys_addr_t ptPa, int level, int index,
 			vm_page_free_etc(NULL, page, reservation);
 			return oldPteRefetch & kPteAddrMask;
 		}
+
+		if (!fIsKernel && level == 2)
+			VMUserPageTables::DirectoryEntryAdded(TableOf(ptePtr));
 
 		return newTablePa;
 	}
@@ -636,7 +787,8 @@ VMSAv8TranslationMap::ProcessRange(phys_addr_t ptPa, int level, addr_t va, size_
 		if (level == 3) {
 			updatePte(ptePtr, effectiveVa);
 		} else {
-			phys_addr_t subTable = GetOrMakeTable(ptPa, level, index, reservation);
+			phys_addr_t subTable = GetOrMakeTable(ptPa, level, index,
+				effectiveVa, reservation);
 
 			// When reservation is null, we can't create a new subtable. This can be intentional,
 			// for example when called from Unmap().
@@ -847,6 +999,7 @@ VMSAv8TranslationMap::Map(addr_t va, phys_addr_t pa, uint32 attributes, uint32 m
 					B_PAGE_SIZE);
 			}
 
+			bool replaced = false;
 			while (true) {
 				uint64_t oldPte = atomic_get64((int64*)ptePtr);
 				uint64_t newPte = effectivePa
@@ -860,6 +1013,7 @@ VMSAv8TranslationMap::Map(addr_t va, phys_addr_t pa, uint32 attributes, uint32 m
 					// entry and flush the TLB as appropriate before we can write the new PTE.
 					if (!AttemptPteBreakBeforeMake(ptePtr, oldPte, effectiveVa))
 						continue;
+					replaced = true;
 				}
 
 				// Install the new PTE
@@ -868,6 +1022,9 @@ VMSAv8TranslationMap::Map(addr_t va, phys_addr_t pa, uint32 attributes, uint32 m
 				arm64_isb();
 				break;
 			}
+
+			if (!fIsKernel && !replaced)
+				fTables.EntryAdded(TableOf(ptePtr));
 		});
 
 	return B_OK;
@@ -894,6 +1051,8 @@ VMSAv8TranslationMap::Unmap(addr_t start, addr_t end)
 			ASSERT(effectiveVa <= end);
 			uint64_t oldPte = atomic_get_and_set64((int64_t*)ptePtr, 0);
 			batch.Add(oldPte, effectiveVa);
+			if ((oldPte & kPteValidMask) != 0)
+				EntryRemoved(ptePtr);
 		});
 	batch.Complete();
 
@@ -923,6 +1082,8 @@ VMSAv8TranslationMap::UnmapPage(VMArea* area, addr_t address,
 			oldPte = atomic_get_and_set64((int64_t*)ptePtr, 0);
 			if (deletingAddressSpace)
 				return;
+			if ((oldPte & kPteValidMask) != 0)
+				EntryRemoved(ptePtr);
 			if (_flags != NULL) {
 				// UnmapArea(): its Unlock() invalidates them all (#236)
 				fPendingInvalidations.Add(oldPte, effectiveVa);
@@ -940,6 +1101,9 @@ VMSAv8TranslationMap::UnmapPage(VMArea* area, addr_t address,
 	pinner.Unlock();
 
 	if (_flags == NULL) {
+		if (sFreeEmptyTables && fTables.TooManyEmpty())
+			FreeEmptyTables();
+
 		locker.Detach();
 		PageUnmapped(area, (oldPte & kPteAddrMask) >> fPageBits, is_pte_accessed(oldPte),
 			is_pte_dirty(oldPte), updatePageQueue);
@@ -983,6 +1147,8 @@ VMSAv8TranslationMap::UnmapPages(VMArea* area, addr_t address, size_t size,
 				batch.Add(oldPte, effectiveVa);
 			if ((oldPte & kPteValidMask) == 0)
 				return;
+			if (!deletingAddressSpace)
+				EntryRemoved(ptePtr);
 
 			if (area->cache_type == CACHE_TYPE_DEVICE)
 				return;
@@ -994,6 +1160,8 @@ VMSAv8TranslationMap::UnmapPages(VMArea* area, addr_t address, size_t size,
 		});
 
 	batch.Complete();
+	if (sFreeEmptyTables && fTables.TooManyEmpty())
+		FreeEmptyTables();
 
 	// TODO: As in UnmapPage() we can lose page dirty flags here. ATM it's not
 	// really critical here, as in all cases this method is used, the unmapped
@@ -1252,8 +1420,11 @@ VMSAv8TranslationMap::ClearAccessedAndModified(
 				if (unmapIfUnaccessed && (oldPte & kAttrAF) == 0)
 					newPte = 0;
 
-				if ((uint64_t)atomic_test_and_set64((int64_t*)ptePtr, newPte, oldPte) == oldPte)
+				if ((uint64_t)atomic_test_and_set64((int64_t*)ptePtr, newPte, oldPte) == oldPte) {
+					if (newPte == 0)
+						EntryRemoved(ptePtr);
 					break;
+				}
 			}
 			arm64_dsb(ishst); // Ensure PTE write completed
 		});
@@ -1277,6 +1448,9 @@ VMSAv8TranslationMap::ClearAccessedAndModified(
 	if (!unmapIfUnaccessed)
 		return false;
 
+	if (sFreeEmptyTables && fTables.TooManyEmpty())
+		FreeEmptyTables();
+
 	locker.Detach(); // UnaccessedPageUnmapped takes ownership
 	phys_addr_t oldPa = oldPte & kPteAddrMask;
 	UnaccessedPageUnmapped(area, oldPa >> fPageBits);
@@ -1294,6 +1468,8 @@ VMSAv8TranslationMap::TestAndClearAccessed(VMArea* area, addr_t address,
 	// A stale TLB entry only delays AF being set again, so no invalidation
 	// (and no sAsidLock); the entry is marked as possibly cached, so that
 	// the next change invalidates it. The dirty state stays.
+	// No lock either: the caller holds the page's cache lock, so the mapping
+	// stays, and with it the tables (only empty ones are freed).
 	ThreadCPUPinner pinner(thread_get_current_thread());
 
 	if (atomic_get(&fLargePageCount) > 0) {
@@ -1373,7 +1549,7 @@ VMSAv8TranslationMap::LargePageEntry(addr_t va, vm_page_reservation* reservation
 		uint64_t entry = atomic_get64((int64_t*)(TableFromPa(table) + index));
 		if ((entry & kPteTypeMask) == kPteTypeL12Block)
 			return NULL;
-		table = GetOrMakeTable(table, level, index, reservation);
+		table = GetOrMakeTable(table, level, index, va, reservation);
 		if (table == 0)
 			return NULL;
 	}
@@ -1449,6 +1625,7 @@ VMSAv8TranslationMap::MapLarge(addr_t va, phys_addr_t pa, uint32 attributes,
 	if ((attributes & (B_EXECUTE_AREA | B_KERNEL_EXECUTE_AREA)) != 0)
 		arch_cpu_sync_icache((void*)(KERNEL_PMAP_BASE + pa), largeSize);
 	atomic_set64((int64_t*)entry, pa | attr | kPteTypeL12Block);
+	VMUserPageTables::DirectoryEntryAdded(TableOf(entry));
 	arm64_dsb(ishst);
 	arm64_isb();
 
@@ -1498,6 +1675,7 @@ VMSAv8TranslationMap::SplitLargePage(addr_t va, uint64_t* entry)
 	vm_page* page = vm_page_allocate_page(&fSplitReservation,
 		PAGE_STATE_WIRED | VM_PAGE_ALLOC_CLEAR);
 	DEBUG_PAGE_ACCESS_END(page);
+	VMUserPageTables::InitTable(page, va, 1U << (fPageBits - 3));
 	phys_addr_t tablePa = page->PhysicalPageNumber() << fPageBits;
 	uint64_t* table = TableFromPa(tablePa);
 
