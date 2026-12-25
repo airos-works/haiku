@@ -110,8 +110,9 @@ echo "built nvscanout into $OUT/bin"
 if [[ ${BUILD_COMPOSITOR_TESTS:-0} == 1 ]]; then
 	mkdir -p "$OBJDIR/compositor"
 	tests="$HAIKU/src/tests/servers/app/compositor"
-	for test in Palette DirectClip Latency Transition Effects; do
-		name=$(echo "$test" | sed 's/DirectClip/direct_clip/' | tr '[:upper:]' '[:lower:]')
+	for test in Palette Chrome DirectClip Latency Transition Effects DisplayChange; do
+		name=$(echo "$test" | sed 's/DirectClip/direct_clip/;s/DisplayChange/display_change/' \
+			| tr '[:upper:]' '[:lower:]')
 		$TOOLS-g++ -std=c++20 "${FLAGS[@]}" -DCOMPOSITOR_TEST_NVIDIA \
 			-I"$HAIKU/headers/private/app" \
 			-I"$HAIKU/headers/os/game" -I"$HAIKU/headers/private/interface" \

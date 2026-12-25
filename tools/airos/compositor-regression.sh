@@ -4,7 +4,7 @@
 set -u
 usage()
 {
-	echo "Usage: $0 pi|vulkan|rock|gles|capture [all|gpu|desktop|motion|idle|effects|busy] [p95-ms]" >&2
+	echo "Usage: $0 pi|vulkan|rock|gles|capture [all|gpu|desktop|motion|idle|effects|busy|stream|dpms|chrome] [p95-ms]" >&2
 	exit 2
 }
 
@@ -20,7 +20,8 @@ case "$backend" in
 esac
 case "$group" in
 	all|gpu|desktop|motion|idle|effects) ;;
-	busy) [ -n "$display" ] && [ -z "$limit" ] || usage ;;
+	busy|dpms|chrome) [ -n "$display" ] && [ -z "$limit" ] || usage ;;
+	stream) [ -n "$display" ] || usage ;;
 	*) usage ;;
 esac
 if [ "$backend" = capture ]; then
@@ -60,8 +61,27 @@ timed()
 	[ "$status" = 0 ] || return 0
 	# Scan every workload, including the worst one. Missing measurements
 	# cannot satisfy a budget, even if the executable exited successfully.
-	if ! printf '%s\n' "$output" | awk -v limit="$limit" -v test="$1" '
-		/samples, median/ {
+	if ! printf '%s\n' "$output" | awk -v limit="$limit" -v test="$1" -v group="$group" '
+		group == "stream" && / at 60 Hz: / {
+			# A run that drops updates can have short gaps between
+			# the few frames it did display. Check both quantities.
+			name = $1 " " $2
+			if (name !~ /^(cell update|scroll redraw|window move|window resize)$/ || seen[name]++ ||
+					$6 !~ /^[0-9]+\/[1-9][0-9]*$/ || $7 " " $8 " " $9 != "visible, p95 gap" ||
+					$10 !~ /^[0-9]+[.][0-9]+$/ || $11 != "ms,") {
+				print "FAIL invalid stream result " $0
+				bad = 1
+				next
+			}
+			split($6, counts, "/")
+			n++
+			if (counts[1] + 0 > counts[2] + 0 || counts[1] * 100 < counts[2] * 95 ||
+					$10 + 0 > limit + 0) {
+				print "FAIL expected at least 95% visible and p95 gap within " limit " ms for " $0
+				bad = 1
+			}
+		}
+		group != "stream" && /samples, median/ {
 			for (i = 1; i < NF; i++) {
 				if ($i != "p95" || $(i+1) !~ /^[0-9]+[.][0-9]+$/) continue
 				n++
@@ -72,7 +92,7 @@ timed()
 			}
 		}
 		END {
-			if (n != (test == "pi_compositor_test" ? 1 : 3)) {
+			if (n != (group == "stream" ? 4 : (test == "pi_compositor_test" ? 1 : 3))) {
 				print "FAIL missing p95 measurements"
 				bad = 1
 			}
@@ -108,6 +128,19 @@ fi
 if [ "$group" = busy ]; then
 	run compositor_transition_test "$display" --busy --require-gpu
 	run compositor_transition_test "$display" --busy --vertical --require-gpu
+fi
+if [ "$group" = chrome ]; then
+	run compositor_palette_test "$display"
+	run compositor_chrome_test --stock
+fi
+if [ "$group" = stream ]; then
+	timed compositor_latency_test --stream
+	timed compositor_latency_test --stream --small-peer 370
+fi
+# Only an explicit dpms request may power down the display.
+if [ "$group" = dpms ]; then
+	run compositor_display_change_test --dpms "$display"
+	run compositor_palette_test "$display"
 fi
 if [ "$group" = all ] || [ "$group" = desktop ]; then
 	run compositor_palette_test $display

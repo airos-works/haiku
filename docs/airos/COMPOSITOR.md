@@ -381,16 +381,20 @@ is pending. This also covers initial warm-up. Failure to import optional
 memory can still use the buffered path. The desktop continues drawing
 on the CPU until a replacement passes its pixel check. A fresh context
 starts with empty caches and queues a full redraw. The three retry delays
-are 250 ms, 1 s and 4 s. The budget covers the desktop session so a driver
-that fails immediately after each successful warm-up cannot loop forever.
+are 250 ms, 1 s and 4 s. Sixty completed desktop frames on the same device
+renew the budget. Passing warm-up alone cannot restart the loop.
 
 Under the [Vulkan device loss rules](https://docs.vulkan.org/spec/latest/chapters/devsandqueues.html#devsandqueues-lost-device),
 a lost submit still requires a fence check. A lost wait retires the work
 for resource lifetime purposes. A timeout leaves completion uncertain.
 The warm-up fence has a two-second limit and runtime fences have a 100 ms
-limit. Unconfirmed work leaves one context quarantined until process exit
-and disables recovery. An unsupported scanout import alone still permits
-buffered Vulkan.
+limit. After a timeout the worker checks that same fence with a zero
+timeout. The delay between polls grows from 100 ms to one second. A
+successful or device-lost wait releases the quarantine and requests a
+full repaint in case a late display copy overwrote the CPU repair. An
+ambiguous wait error leaves the mappings quarantined until process exit.
+The separate Intel display blitter cannot be retired by a Vulkan fence.
+An unsupported scanout import still permits buffered Vulkan.
 
 The offscreen test substitutes error results at submit, wait and import,
 then checks that the failed context rejects new frames. It also tests the
@@ -462,9 +466,11 @@ on demand. The display continues scanning the same surface throughout
 the copy. Atomic page flips and tear-free presentation would require
 additional driver support.
 
-For ordinary repaints GLES accepts 16,384 to 2,073,600 damaged pixels
-per frame. Effects can draw smaller regions. Workspace slides have a
-separate budget.
+Ordinary GLES repaints accept up to 2,073,600 damaged pixels per frame.
+The lower threshold is 16,384 pixels on the V3D direct path and 65,536
+with buffered readback. Keeping both parts of a small resize on the CPU
+avoids stalling the painter on a readback. Effects can draw smaller
+regions. Workspace slides have a separate budget.
 The bounding box sampled from each window must also fit within 2,073,600
 pixels. For a larger backing store, upload only this box using the
 original row pitch. Cache its bounds in buffer coordinates. A move
@@ -1299,8 +1305,9 @@ the existing CPU path. Scaling and Overview retain their existing sources.
 Each import uses a private clone of an app_server area. Resizing or closing
 the window cannot invalidate the GPU address. The cache limits these
 mappings to 16 areas and 128 MiB total. It releases unused mappings after
-60 intervening Vulkan frames and checks for closed areas when idle. A fence timeout quarantines the mappings
-along with the queue. The direct frame log reports shared windows and
+60 intervening Vulkan frames and checks for closed areas when idle.
+A fence timeout quarantines the mappings along with the queue until the
+worker confirms retirement. The direct frame log reports shared windows and
 bytes staged, including any staged windows in a mixed frame.
 
 Run `vulkan_compositor_test --shared` on a supported device. A second
@@ -2079,11 +2086,79 @@ completion each triggered CPU fallback and one successful restart of
 GLES in the same server. Each time the stream reached its endpoint and
 the display palette passed.
 
+### Display, pacing and recovery checks on 25 December 2026
+
+The desktop regression script has three additional opt-in groups. Use
+the platform name `pi`, `rock` or `vulkan` with a mapped, unobscured display.
+
+* `chrome` compares stable pixels on the real Deskbar, a decorated
+  window's title tab and its panel against a device-resolution capture.
+  It reads scanout first and again after capture, since the clock can
+  change. At least 90% of each area must remain stable. The stock test
+  also requires exact menu, tab and panel palette values. For a custom
+  theme run `compositor_chrome_test` without `--stock`. Leave Deskbar
+  visible and the pointer outside those areas.
+* `dpms` powers the display off and on three times. A direct client
+  changes its marker after each wake. A fresh display mapping must see
+  the new color before capture. For an external scale or mode change
+  run `compositor_display_change_test --display` and change the display
+  within 30 seconds of the readiness message.
+* `stream 18` checks the p95 gap between visible updates in milliseconds.
+  Each workload must display at least 95% of the posted markers. Four
+  passes of 60 events start at different phases of the refresh period.
+  The workloads cover cell edits, scrolling, moving and resizing, first
+  alone and then beside an idle 800×600 direct window. The test also
+  reports event-to-marker latency, worst gap and posting delay.
+
+The display flush thread can already pace ordinary buffered damage at
+retrace. Waiting again in the compositor delayed some updates by another
+refresh. Animations and active direct writers keep their pacing. On a
+direct backend, CPU repair and direct presentation can alternate during
+a resize, so those frames still share one cadence.
+
+Three runs at 60 Hz gave the following results. Times are the largest
+individual p95 in ms over the 24 workloads. The two timing columns
+measure different intervals. These samples do not guarantee every
+frame met its deadline.
+
+| Desktop | Visible markers | Gap | Event to marker |
+| --- | ---: | ---: | ---: |
+| Rock 5 ITX, 1920×1080, Mali GLES | 5,758/5,760 | 16.86 | 20.71 |
+| X12, 1920×1280 at 150%, i915 Vulkan | 5,691/5,760 | 16.93 | 33.16 |
+| Isolated Pi 4, 3840×2160 at 200%, V3D | 5,756/5,760 | 17.22 | 33.11 |
+
+The Pi run used a memory framebuffer with simulated retrace. On the
+GTX 1070 an isolated 1080p NVK compositor showed 1,920/1,920 markers in
+one run, with a maximum p95 gap of 16.89 ms. The installed older server
+showed 1,910/1,920 and missed the 18 ms budget on resize beside the
+direct client (24.29 ms). The workstation was left running that server.
+
+All four live displays matched their stable Deskbar, title and panel
+pixels. The Pi was at 640×480 with HDMI disconnected. The X12 and
+GTX 1070 passed three DPMS cycles each. The X12 passed a 150% to 125%
+scale change and returned to 150%. A three-second suspend to idle
+resumed i915 with the palette intact and Vulkan active.
+
+Both Iris Xe and NVK matched all 10,087,704 reference pixels. The test
+also exercised RADV import and generation changes with substitute memory
+on those Vulkan devices. No physical AMD test was performed in this run.
+In separate isolated servers, two simulated fence timeouts and two
+device losses per GPU each led to CPU fallback, recovery and successful
+GPU transitions and palette checks without restarting the server.
+Fault injection followed known completion of the real GPU work.
+
+The capture-only transition test samples along the direction of travel
+and watches both Show All windows in one band. It checks the whole
+desktop at the endpoints. The x86_64 KVM guest passed both axes. On
+an overloaded build host an ARM TCG frame took 1,002 ms and the guest
+missed motion and endpoints. The same checks passed with QEMU instruction
+counting at shift 2. That run tests correctness, not real-time pacing.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
 Terminal vulkan_compositor_test vulkan_scanout_test pi_compositor_test gles_buffered_test
-compositor_palette_test compositor_bitmap_copy_test
+compositor_palette_test compositor_chrome_test compositor_bitmap_copy_test
 delayed_message_test device_copy_retry_test compositor_direct_clip_test
 compositor_display_change_test compositor_backend_test compositor_tab_shadow_test
 compositor_transition_test compositor_resize_test compositor_latency_test

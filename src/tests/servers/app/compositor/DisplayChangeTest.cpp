@@ -3,7 +3,9 @@
  */
 
 #include <stdio.h>
+#include <string.h>
 
+#include <Accelerant.h>
 #include <Application.h>
 #include <Autolock.h>
 #include <Bitmap.h>
@@ -12,9 +14,11 @@
 #include <Screen.h>
 #include <View.h>
 
+#include "DisplayBuffer.h"
 
-// Change a display externally while the window is open. No display settings
-// are changed by the test. Keep the sample visible throughout.
+
+// Keep a direct client alive through a mode change or an explicit DPMS
+// cycle. With no arguments the test only observes an external change.
 class DisplayWindow : public BDirectWindow {
 public:
 	DisplayWindow(BRect frame)
@@ -58,7 +62,7 @@ public:
 
 	int32 Changes() { return atomic_get(&fChanges); }
 
-	bool Check(uint32 color)
+	bool Check(uint32 color, bool display)
 	{
 		BRect sample;
 		{
@@ -76,6 +80,23 @@ public:
 		}
 
 		BScreen screen;
+		if (display) {
+			// Map afresh each time. A mode change or wake can replace
+			// the scanout even if its dimensions haven't changed.
+			DisplayBuffer output;
+			if (!output.Open())
+				return false;
+			uint32 x = uint32(sample.left * screen.DeviceScale());
+			uint32 y = uint32(sample.top * screen.DeviceScale());
+			if (x >= output.Width() || y >= output.Height())
+				return false;
+			// Check publication before GetBitmap can force any pending work.
+			int tries = 60;
+			while (tries-- && output.Pixel(x, y) != (color & 0xffffff))
+				snooze(20000);
+			if (output.Pixel(x, y) != (color & 0xffffff) || !output.Unchanged())
+				return false;
+		}
 		for (int i = 0; i < 30; i++) {
 			snooze(20000);
 			BBitmap* bitmap = NULL;
@@ -100,28 +121,74 @@ private:
 };
 
 
-int
-main()
+static bool
+cycle(BScreen& screen)
 {
+	bool off = screen.SetDPMS(B_DPMS_OFF) == B_OK;
+	snooze(2000000);
+	off &= screen.DPMSState() == B_DPMS_OFF;
+	// Always try to wake the display, including on a failed request.
+	for (int i = 0; i < 3; i++) {
+		status_t status = screen.SetDPMS(B_DPMS_ON);
+		snooze(2000000);
+		if (status == B_OK && screen.DPMSState() == B_DPMS_ON)
+			return off;
+	}
+	return false;
+}
+
+
+int
+main(int argc, char** argv)
+{
+	bool dpms = false, display = false;
+	for (int i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--dpms"))
+			dpms = true;
+		else if (!strcmp(argv[i], "--display"))
+			display = true;
+		else {
+			fprintf(stderr, "Usage: %s [--dpms] [--display]\n", argv[0]);
+			return 1;
+		}
+	}
 	BApplication app("application/x-vnd.airOS-display-change-test");
 	BScreen screen;
+	if (dpms && (!(screen.DPMSCapabilites() & B_DPMS_OFF)
+			|| screen.DPMSState() != B_DPMS_ON)) {
+		fprintf(stderr, "DPMS needs an active display with power-off support\n");
+		return 77;
+	}
+	if (display) {
+		DisplayBuffer probe;
+		if (!probe.Open())
+			return 77;
+	}
 	BRect frame = screen.Frame();
 	DisplayWindow* window = new DisplayWindow(BRect(frame.right - 319,
 		frame.bottom - 269, frame.right - 60, frame.bottom - 90));
 	window->Show();
 	snooze(500000);
 	int32 before = window->Changes();
-	bool passed = window->Check(0xffb74638);
-	if (passed) {
+	bool passed = window->Check(0xffb74638, display);
+	if (dpms) {
+		const uint32 colors[] = {0xff2584c1, 0xff61c44e, 0xffa34495};
+		for (int i = 0; passed && i < 3; i++) {
+			passed = cycle(screen) && window->Check(colors[i], display);
+			printf("%s DPMS cycle %d, direct pixels after wake\n", passed ? "PASS" : "FAIL",
+				i + 1);
+		}
+	} else if (passed) {
 		puts("Ready for a display change (30 seconds)");
 		fflush(stdout);
 		for (int i = 0; i < 300 && window->Changes() == before; i++)
 			snooze(100000);
 		snooze(500000);
-		passed = window->Changes() > before && window->Check(0xff2584c1);
+		passed = window->Changes() > before && window->Check(0xff2584c1, display);
 	}
 	if (window->Lock())
 		window->Quit();
-	printf("%s direct reconnection and capture after display change\n", passed ? "PASS" : "FAIL");
+	printf("%s direct client and capture after %s\n", passed ? "PASS" : "FAIL",
+		dpms ? "display sleep and wake" : "display reconnection");
 	return passed ? 0 : 1;
 }

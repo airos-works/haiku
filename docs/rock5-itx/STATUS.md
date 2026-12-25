@@ -3620,3 +3620,21 @@ effects groups. The counters recorded 105 GPU and zero CPU slide frames,
 with concurrent EGL probes and 12 live client captures passed. The
 renderer test checked a simulated reset and replacement context on Mali.
 The kernel suspend error did not recur during those runs.
+
+### Buffered desktop pacing on 25 December 2026
+
+On the same 1920×1080 Mali-G610 desktop with Mesa 191ee553, the
+compositor now lets the display flush thread pace ordinary updates.
+Small buffered repaints below 65,536 pixels stay on the CPU. On the
+previous server, scrolling beside an idle direct window showed 324 of
+360 markers with a 33.31 ms p95 gap. After the change the same test
+showed 360 of 360. Three longer runs varying the event phase across
+the refresh period showed 5,758 of 5,760 markers over cell edits,
+scrolling, moving and resizing, with and without the idle client. The
+largest individual p95 gap was 16.86 ms. A separate 16-phase resize
+probe still lost five of 60 markers in one phase. This measures
+publication in the mapped framebuffer. Panel timing remains unmeasured.
+
+All 21 desktop, busy and effects checks passed again. The actual
+Deskbar, title tab and panel matched the capture at every stable
+pixel, including exact menu and title colors.
