@@ -90,6 +90,7 @@ extern void file_cache_enable(void *cacheRef);
 extern bool file_cache_is_enabled(void *cacheRef);
 extern status_t file_cache_disable(void *cacheRef);
 extern status_t file_cache_set_size(void *cacheRef, off_t size);
+extern void file_cache_set_valid_end(void *cacheRef, off_t end);
 extern status_t file_cache_sync(void *cache);
 
 extern status_t file_cache_read(void *cacheRef, off_t offset,

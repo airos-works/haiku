@@ -132,6 +132,14 @@ file_cache_set_size(void *cacheRef, off_t size)
 }
 
 
+void
+file_cache_set_valid_end(void *cacheRef, off_t end)
+{
+	// The kernel side is not told. (A file system that calls this usually
+	// does not let anyone read behind that itself; a mapping can.)
+}
+
+
 status_t
 file_cache_sync(void *cacheRef)
 {

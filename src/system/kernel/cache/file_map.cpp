@@ -294,15 +294,17 @@ FileMap::_InvalidateAfter(off_t offset)
 	uint32 index;
 	file_extent* extent = _FindExtent(offset, &index);
 	if (extent != NULL) {
-		uint32 resizeTo = index + 1;
-
-		if (extent->offset + extent->disk.length > offset) {
+		if (fCacheAll && extent->offset < offset) {
+			// what is left must stay in the map, no more can be added to it
 			extent->disk.length = offset - extent->offset;
-			if (extent->disk.length == 0)
-				resizeTo = index;
+			index++;
 		}
 
-		_MakeSpace(resizeTo);
+		// Usually, this extent goes as a whole. If only its end was cut off,
+		// the file system would be asked for the rest of the map from there on.
+		// That may be in the middle of a block, and we don't know where that
+		// ends.
+		_MakeSpace(index);
 	}
 }
 

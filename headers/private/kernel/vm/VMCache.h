@@ -118,6 +118,10 @@ public:
 										_NotifyPageEvents(page, events); }
 	inline	void				MarkPageUnbusy(vm_page* page);
 			void				FreeRemovedPage(vm_page* page);
+			bool				HasRemovedPages() const
+									{ return !fRemovedBusyPages.IsEmpty(); }
+			void				WaitForRemovedPages(page_num_t firstPage,
+									page_num_t endPage);
 
 			vm_page*			LookupPage(off_t offset);
 			void				InsertPage(vm_page* page, off_t offset);

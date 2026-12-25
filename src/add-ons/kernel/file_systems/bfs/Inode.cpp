@@ -530,6 +530,7 @@ Inode::Inode(Volume* volume, ino_t id)
 
 	rw_lock_init(&fLock, "bfs inode");
 	rw_lock_init(&fGapLock, "bfs inode gap");
+	fFillStart = kNotFilling;
 	recursive_lock_init(&fSmallDataLock, "bfs inode small data");
 
 	if (UpdateNodeFromDisk() != B_OK) {
@@ -567,6 +568,7 @@ Inode::Inode(Volume* volume, Transaction& transaction, ino_t id, mode_t mode,
 
 	rw_lock_init(&fLock, "bfs inode");
 	rw_lock_init(&fGapLock, "bfs inode gap");
+	fFillStart = kNotFilling;
 	recursive_lock_init(&fSmallDataLock, "bfs inode small data");
 
 	NodeGetter node(volume);
@@ -1993,13 +1995,26 @@ Inode::_StreamChanged()
 status_t
 Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 {
+	// Don't return a part of what a write is just adding. (What the file cache
+	// has is valid at any time, but it only knows how far the write got.)
+	const off_t size = VisibleSize();
+	if (pos >= size) {
+		*_length = 0;
+		return B_OK;
+	}
+	if (pos >= 0 && (uint64)*_length > (uint64)(size - pos))
+		*_length = size - pos;
+
 	return file_cache_read(FileCache(), pos, buffer, _length);
 }
 
 
+/*!	With \a append, the data goes to the end of the file, whatever \a pos is. No
+	other write can get in between then.
+*/
 status_t
 Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
-	size_t* _length)
+	size_t* _length, bool append)
 {
 	InodeReadLocker locker(this);
 
@@ -2012,7 +2027,11 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	// TODO: support INODE_LOGGED!
 
 	size_t length = *_length;
-	bool changeSize = (uint64)pos + (uint64)length > (uint64)Size();
+	if (append)
+		pos = VisibleSize();
+			// (for now, see below)
+	bool changeSize = append
+		|| (uint64)pos + (uint64)length > (uint64)Size();
 	bool ownTransaction = !transaction.IsStarted();
 		// a transaction started in here is one that only grows this file
 
@@ -2066,7 +2085,9 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 
 	// Work around possible race condition: Someone might have shrunken the file
 	// while we had no lock.
-	if ((uint64)pos + (uint64)length > (uint64)Size()) {
+	// (VisibleSize() is less than Size() here only if a write failed that made
+	// the file longer, and could not be undone. This one has to fill that part.)
+	if (append || (uint64)pos + (uint64)length > (uint64)VisibleSize()) {
 		if (!gapLockedExclusively) {
 			// this write grows the file after all: it needs fGapLock
 			// exclusively, which comes before fLock
@@ -2083,13 +2104,21 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 		}
 	}
 
-	off_t oldSize = Size();
+	off_t oldSize = VisibleSize();
+	if (append) {
+		// fGapLock is held exclusively: this is where the file ends until we
+		// are done
+		pos = oldSize;
+	}
 	off_t newSize = pos + length;
 	status_t status = B_OK;
 	bool sizeDone = false;
+	bool filling = false;
 
 	if ((uint64)pos + (uint64)length > (uint64)oldSize) {
 		// let's grow the data stream to the size needed
+		filling = true;
+		StartFilling(oldSize);
 		status = SetFileSize(transaction, newSize);
 		if (status == B_DEVICE_FULL && ownTransaction
 			&& fVolume->Allocator().HasBusyBlocks()) {
@@ -2101,7 +2130,12 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 			if (status == B_OK)
 				status = ReleaseFreedBlocks(transaction);
 			writeLocker.Lock();
-			oldSize = Size();
+			oldSize = VisibleSize();
+			if (append) {
+				pos = oldSize;
+				newSize = pos + length;
+			}
+			StartFilling(oldSize);
 			if (status == B_OK)
 				status = SetFileSize(transaction, newSize);
 		}
@@ -2146,16 +2180,16 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 			status = file_cache_write(FileCache(), pos, buffer, _length);
 	}
 
-	if (sizeDone && (status != B_OK || pos + (off_t)*_length < newSize)) {
-		// The new size is already done, but the data did not get there:
-		// take back what holds none (as the failed transaction would have
-		// done), or reading it would show what the blocks held before.
-		// fGapLock keeps other writers out until here.
-		off_t keepSize = status == B_OK ? pos + *_length : oldSize;
-		Transaction undo(fVolume, BlockNumber());
-		WriteLockInTransaction(undo);
-		if (Size() == newSize && SetFileSize(undo, keepSize) == B_OK)
-			undo.Done();
+	if (filling) {
+		const off_t filledEnd = status == B_OK ? pos + (off_t)*_length : oldSize;
+		if (sizeDone && filledEnd < newSize) {
+			// The new size is already done, but the data did not get there:
+			// take back what holds none (as the failed transaction would have
+			// done), or reading it would show what the blocks held before.
+			// fGapLock keeps other writers out until here.
+			UndoGrowth(newSize, filledEnd, false);
+		}
+		StopFilling(filledEnd);
 	}
 
 	if (gapLockedExclusively)
@@ -2201,6 +2235,66 @@ Inode::FillGapWithZeros(off_t pos, off_t newSize)
 	}
 
 	return B_OK;
+}
+
+
+/*!	To be called before the file gets longer than \a oldSize, with fGapLock and
+	fLock write locked. The new blocks still hold what was there before. Until
+	StopFilling() is called the file has its old size for everybody else: see
+	VisibleSize() for reading it and for its size, and file_cache_set_valid_end()
+	for page faults and what is read in advance. So nobody has to wait for the
+	caller, who fills the new part from its beginning to its end meanwhile.
+*/
+void
+Inode::StartFilling(off_t oldSize)
+{
+	file_cache_set_valid_end(FileCache(), oldSize);
+	atomic_set64(&fFillStart, oldSize);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+		// who sees the new size must see this
+}
+
+
+/*!	The new part of the file has its contents up to \a filledEnd. If the file is
+	longer than that, because a write failed and the size could not be set back,
+	the rest stays hidden. The next write that gets there has to fill it.
+	fGapLock must still be write locked.
+*/
+void
+Inode::StopFilling(off_t filledEnd)
+{
+	if (Size() <= filledEnd) {
+		file_cache_set_valid_end(FileCache(), INT64_MAX);
+		atomic_set64(&fFillStart, kNotFilling);
+	} else
+		atomic_set64(&fFillStart, filledEnd);
+}
+
+
+/*!	Sets the size back to \a size after the file could not be filled up to
+	\a grownSize, and with \a updateIndex that in the size index as well (it is
+	updated anyway when the file is closed). fGapLock must be write locked.
+*/
+status_t
+Inode::UndoGrowth(off_t grownSize, off_t size, bool updateIndex)
+{
+	Transaction transaction(fVolume, BlockNumber());
+	WriteLockInTransaction(transaction);
+
+	// (an open() with O_TRUNC does not wait for fGapLock)
+	if (Size() != grownSize)
+		return B_OK;
+
+	status_t status = SetFileSize(transaction, size);
+	if (status == B_OK && updateIndex && !IsDeleted()) {
+		Index index(fVolume);
+		status = index.UpdateSize(transaction, this);
+		if (status == B_BAD_INDEX)
+			status = B_OK;
+	}
+	if (status == B_OK)
+		status = transaction.Done();
+	return status;
 }
 
 
