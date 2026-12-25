@@ -424,7 +424,13 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 			// Minimize also fades during the final third of the zoom.
 			// Leave a visible scaled frame before the fade, even if
 			// hiding the window took most of the animation budget.
+			bigtime_t previous = fElapsed;
 			elapsed = advance(elapsed, duration, fKind == kWorkspace ? 3 : 4, fElapsed);
+			// Near the end of a slide the easing curve barely moves.
+			// If less than a quarter of the last step remains, draw
+			// the destination now, including its normal decorations.
+			if (fKind == kWorkspace && duration - elapsed < (elapsed - previous) / 4)
+				elapsed = duration;
 		}
 		// Charge at most one step for setup. Leave time for incoming
 		// windows to paint before the animation finishes.
@@ -525,7 +531,7 @@ DesktopTransition::WaitingForWorkspace(Desktop* desktop)
 bool
 DesktopTransition::PreloadSlide(GLESCompositor& gpu, uint32 generation, bigtime_t until) const
 {
-	if (!Sliding() || fWaitFrames != 1
+	if (!Sliding() || fWaitFrames < 1 || fWaitFrames > 2
 		|| uint64(fSnapshot->Width()) * fSnapshot->Height() <= 1920 * 1080
 		|| !gpu.Begin(fSnapshot->Width(), fSnapshot->Height(), generation))
 		return false;

@@ -1049,9 +1049,9 @@ Compositor::_Composite(const BRegion& damage, bool useGPU, bool* retry)
 	}
 
 	if (useGPU && fTransition.WaitingForWorkspace(fDesktop)) {
-		// While the focus window paints, start preparing outgoing tiles
-		// for one tick. No window buffers or display pixels are touched,
-		// and the next frame rechecks the generation.
+		// Prepare outgoing tiles during the first two paint waits.
+		// Leave window buffers and display pixels alone. The next
+		// frame rechecks the generation.
 		uint32 generation;
 		bool preload = fGLES && find_thread(NULL) == fThread && !fGLES->Buffered()
 			&& !fPendingPresent.CountRects() && !fGLES->Pending()
