@@ -32,7 +32,8 @@ typedef struct IOOperation io_operation;
 
 class IOBuffer : public DoublyLinkedListLinkImpl<IOBuffer> {
 public:
-	static	IOBuffer*			Create(size_t count, bool vip);
+	static	IOBuffer*			Create(size_t count, bool vip,
+									bool dontWait = false);
 			void				Delete();
 
 			bool				IsVirtual() const { return !fPhysical; }
@@ -210,7 +211,7 @@ struct IORequest : IORequestChunk, DoublyLinkedListLinkImpl<IORequest> {
 								IORequest();
 	virtual						~IORequest();
 
-	static	IORequest*			Create(bool vip);
+	static	IORequest*			Create(bool vip, bool dontWait = false);
 
 			status_t			Init(off_t offset, generic_addr_t buffer,
 									generic_size_t length, bool write,
@@ -225,7 +226,7 @@ struct IORequest : IORequestChunk, DoublyLinkedListLinkImpl<IORequest> {
 									generic_size_t lastVecSize,
 									const generic_io_vec* vecs, size_t count,
 									generic_size_t length, bool write,
-									uint32 flags);
+									uint32 flags, bool dontWait = false);
 
 			void				SetOwner(IORequestOwner* owner)
 									{ fOwner = owner; }
@@ -233,7 +234,8 @@ struct IORequest : IORequestChunk, DoublyLinkedListLinkImpl<IORequest> {
 
 			status_t			CreateSubRequest(off_t parentOffset,
 									off_t offset, generic_size_t length,
-									IORequest*& subRequest);
+									IORequest*& subRequest,
+									bool dontWait = false);
 			void				DeleteSubRequests();
 
 			void				SetFinishedCallback(

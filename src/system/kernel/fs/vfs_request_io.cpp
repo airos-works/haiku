@@ -48,6 +48,21 @@ StackableAsyncIOCallback::StackableAsyncIOCallback(AsyncIOCallback* next)
 // #pragma mark -
 
 
+/*!	The thread that sends an iterative request in several rounds, while it
+	waits for one of them. Lives on that thread's stack.
+*/
+struct iterative_io_submitter {
+	ConditionVariable				condition;
+	bool							request_finished;
+
+	void RoundDone(bool finished)
+	{
+		request_finished = finished;
+		condition.NotifyAll();
+	}
+};
+
+
 struct iterative_io_cookie {
 	struct vnode*					vnode;
 	file_descriptor*				descriptor;
@@ -57,6 +72,8 @@ struct iterative_io_cookie {
 	off_t							request_offset;
 	io_request_finished_callback	next_finished_callback;
 	void*							next_finished_cookie;
+	iterative_io_submitter*			submitter;
+		// set while it waits for a round that is not the last one
 };
 
 
@@ -144,125 +161,208 @@ private:
 };
 
 
+/*!	Creates the next sub requests of an iterative request, as many as go into
+	one round.
+	\param _count Set to how many there are. If there are none, and no error
+		is returned, all that remained was sparse, or beyond the end.
+	\param _last Set to whether nothing is left for another round.
+*/
 static status_t
-do_iterative_fd_io_iterate(void* _cookie, io_request* request,
-	bool* _partialTransfer)
+do_iterative_fd_io_create_round(iterative_io_cookie* cookie,
+	io_request* request, size_t& _count, bool& _last)
 {
-	TRACE_RIO("[%ld] do_iterative_fd_io_iterate(request: %p)\n",
-		find_thread(NULL), request);
+	static const size_t kMaxVecs = 8;
+	static const size_t kMinSubRequests = 8;
+	static const size_t kMaxSubRequests = 64;
+		// enough for the 128 kB the file cache reads or writes at once, down
+		// to blocks of 2 kB; read-ahead and the page writer send up to 1 MB
+	static const size_t kMaxVIPSubRequests = 16;
+		// the page writer's: nobody waits for those, but others wait behind
+		// them for a slow disk
 
-	static const size_t kMaxSubRequests = 8;
-
-	iterative_io_cookie* cookie = (iterative_io_cookie*)_cookie;
-
-	request->DeleteSubRequests();
+	const size_t maxSubRequests = (request->Flags() & B_VIP_IO_REQUEST) != 0
+		? kMaxVIPSubRequests : kMaxSubRequests;
 
 	off_t requestOffset = cookie->request_offset;
 	size_t requestLength = request->Length()
 		- (requestOffset - request->Offset());
 
-	// get the next file vecs
-	file_io_vec vecs[kMaxSubRequests];
-	size_t vecCount = kMaxSubRequests;
-	status_t error = cookie->get_vecs(cookie->cookie, request, requestOffset,
-		requestLength, vecs, &vecCount);
-	if (error != B_OK && error != B_BUFFER_OVERFLOW)
-		return error;
-	if (vecCount == 0) {
-		*_partialTransfer = true;
-		return B_OK;
-	}
-	TRACE_RIO("[%ld]  got %zu file vecs\n", find_thread(NULL), vecCount);
-
-	// Reset the error code for the loop below
-	error = B_OK;
-
-	// create subrequests for the file vecs we've got
 	size_t subRequestCount = 0;
-	for (size_t i = 0;
-		i < vecCount && subRequestCount < kMaxSubRequests && error == B_OK;
-		i++) {
-		off_t vecOffset = vecs[i].offset;
-		off_t vecLength = min_c(vecs[i].length, (off_t)requestLength);
-		TRACE_RIO("[%ld]    vec %lu offset: %lld, length: %lld\n",
-			find_thread(NULL), i, vecOffset, vecLength);
+	bool partialTransfer = false;
+	status_t error = B_OK;
 
-		// Special offset -1 means that this is part of sparse file that is
-		// zero. We fill it in right here.
-		if (vecOffset == -1) {
-			if (request->IsWrite()) {
-				panic("do_iterative_fd_io_iterate(): write to sparse file "
-					"vector");
-				error = B_BAD_VALUE;
-				break;
+	while (requestLength > 0 && error == B_OK
+		&& subRequestCount + kMaxVecs <= maxSubRequests) {
+		// get the next file vecs
+		file_io_vec vecs[kMaxVecs];
+		size_t vecCount = kMaxVecs;
+		error = cookie->get_vecs(cookie->cookie, request, requestOffset,
+			requestLength, vecs, &vecCount);
+		if (error == B_BUFFER_OVERFLOW)
+			error = B_OK;
+		if (error != B_OK)
+			break;
+		TRACE_RIO("[%ld]  got %zu file vecs\n", find_thread(NULL), vecCount);
+
+		const off_t vecsOffset = requestOffset;
+
+		// create subrequests for the file vecs we've got
+		for (size_t i = 0; i < vecCount && requestLength > 0; i++) {
+			off_t vecOffset = vecs[i].offset;
+			off_t vecLength = min_c(vecs[i].length, (off_t)requestLength);
+			TRACE_RIO("[%ld]    vec %lu offset: %lld, length: %lld\n",
+				find_thread(NULL), i, vecOffset, vecLength);
+
+			// Special offset -1 means that this is part of sparse file that is
+			// zero. We fill it in right here.
+			if (vecOffset == -1) {
+				if (request->IsWrite()) {
+					panic("do_iterative_fd_io(): write to sparse file vector");
+					error = B_BAD_VALUE;
+					break;
+				}
+
+				error = request->ClearData(requestOffset, vecLength);
+				if (error != B_OK)
+					break;
+			} else if (vecLength > 0) {
+				// The pages under this request may be what others wait for to
+				// get memory: only the first few sub requests are worth a wait
+				// (or the page writer's reserve), more just make it faster.
+				IORequest* subRequest;
+				error = request->CreateSubRequest(requestOffset, vecOffset,
+					vecLength, subRequest, subRequestCount >= kMinSubRequests);
+				if (error != B_OK)
+					break;
+
+				subRequestCount++;
 			}
-
-			error = request->ClearData(requestOffset, vecLength);
-			if (error != B_OK)
-				break;
 
 			requestOffset += vecLength;
 			requestLength -= vecLength;
-			continue;
 		}
 
-		while (vecLength > 0 && subRequestCount < kMaxSubRequests) {
-			TRACE_RIO("[%ld]    creating subrequest: offset: %lld, length: "
-				"%lld\n", find_thread(NULL), vecOffset, vecLength);
-			IORequest* subRequest;
-			error = request->CreateSubRequest(requestOffset, vecOffset,
-				vecLength, subRequest);
-			if (error != B_OK)
-				break;
-
-			subRequestCount++;
-
-			size_t lengthProcessed = subRequest->Length();
-			vecOffset += lengthProcessed;
-			vecLength -= lengthProcessed;
-			requestOffset += lengthProcessed;
-			requestLength -= lengthProcessed;
+		if (error == B_OK && requestOffset == vecsOffset) {
+			// This is as far as the file goes.
+			partialTransfer = true;
+			break;
 		}
 	}
 
-	// Only if we couldn't create any subrequests, we fail.
+	// Only if we couldn't create any subrequests, we fail. Otherwise those we
+	// have are sent, and the rest is tried again in the next round.
 	if (error != B_OK && subRequestCount == 0)
 		return error;
-
-	// Reset the error code for the loop below
-	error = B_OK;
 
 	request->Advance(requestOffset - cookie->request_offset);
 	cookie->request_offset = requestOffset;
 
-	// If we don't have any sub requests at this point, that means all that
-	// remained were zeroed sparse file vectors. So the request is done now.
-	if (subRequestCount == 0) {
-		ASSERT(request->RemainingBytes() == 0);
-		request->SetStatusAndNotify(B_OK);
-		return B_OK;
-	}
+	if (partialTransfer)
+		request->SetTransferredBytes(true, request->TransferredBytes());
 
-	// Schedule the subrequests.
-	IORequest* nextSubRequest = request->FirstSubRequest();
-	while (nextSubRequest != NULL) {
-		IORequest* subRequest = nextSubRequest;
-		nextSubRequest = request->NextSubRequest(subRequest);
+	_count = subRequestCount;
+	_last = partialTransfer || request->RemainingBytes() == 0;
+	return B_OK;
+}
 
-		if (error == B_OK) {
-			TRACE_RIO("[%ld]  scheduling subrequest: %p\n", find_thread(NULL),
-				subRequest);
-			error = vfs_vnode_io(cookie->vnode, cookie->descriptor->cookie,
-				subRequest);
-		} else {
-			// Once scheduling a subrequest failed, we cancel all subsequent
-			// subrequests.
-			subRequest->SetStatusAndNotify(B_CANCELED);
+
+/*!	Sends an iterative request, a part of the file (or several) at a time. The
+	request is always finished, or will be, when this returns.
+
+	All of this is up to the thread the request comes from, never to the one
+	that reports finished transfers (a disk's or an I/O scheduler's), as that
+	one must not wait for anything a transfer is needed for that it has yet to
+	report. And each step can wait: get_vecs() for the lock of the file's map,
+	or for a block of its extent list; the sub requests for memory; and the
+	io() hook, if it is that of a file system (a mounted disk image), for the
+	image file's inode. All transfers of the image file have that one locked
+	until they are finished, and a write that waits for them keeps everyone
+	else out.
+
+	This thread may wait for all of them, as it may have to do the whole
+	transfer synchronously anyway, if the file system wants that. The transfers
+	it has sent never need it again to be finished: those that a file system
+	has to split are completely sent when its io() hook returns.
+
+	So, a request with very many parts is not entirely asynchronous. Usually it
+	is, the parts of a round do not wait for each other.
+
+	There is no error to return, not even if the first part could not be found:
+	the request has it, and has told whoever wants to know. An io() hook that
+	returned it would have the request done once more if it is B_UNSUPPORTED
+	(see vfs_vnode_io()), when it may be gone already.
+*/
+static void
+do_iterative_fd_io_rounds(iterative_io_cookie* cookie, io_request* request)
+{
+	while (true) {
+		size_t subRequestCount;
+		bool last;
+		status_t error = do_iterative_fd_io_create_round(cookie, request,
+			subRequestCount, last);
+		if (error != B_OK || subRequestCount == 0) {
+			ASSERT(error != B_OK || last);
+			request->SetStatusAndNotify(error);
+			return;
 		}
+
+		iterative_io_submitter submitter;
+		ConditionVariableEntry entry;
+		if (!last) {
+			submitter.condition.Init(cookie, "iterative I/O");
+			submitter.condition.Add(&entry);
+			cookie->submitter = &submitter;
+		}
+
+		// Schedule the subrequests. After the last one of the last round, the
+		// request and the cookie may be gone.
+		struct vnode* vnode = cookie->vnode;
+		void* openCookie = cookie->descriptor->cookie;
+		IORequest* nextSubRequest = request->FirstSubRequest();
+		while (nextSubRequest != NULL) {
+			IORequest* subRequest = nextSubRequest;
+			nextSubRequest = request->NextSubRequest(subRequest);
+
+			if (error == B_OK) {
+				TRACE_RIO("[%ld]  scheduling subrequest: %p\n",
+					find_thread(NULL), subRequest);
+				error = vfs_vnode_io(vnode, openCookie, subRequest);
+			} else {
+				// Once scheduling a subrequest failed, we cancel all subsequent
+				// subrequests.
+				subRequest->SetStatusAndNotify(B_CANCELED);
+			}
+		}
+
+		// TODO: Cancel the subrequests that were scheduled successfully.
+
+		if (last)
+			return;
+
+		entry.Wait();
+		submitter.condition.WaitForNotifications();
+		if (submitter.request_finished) {
+			// a part failed
+			return;
+		}
+
+		cookie->submitter = NULL;
+		request->DeleteSubRequests();
 	}
+}
 
-	// TODO: Cancel the subrequests that were scheduled successfully.
 
+/*!	All sub requests of a round are done, but the request is not. Called by the
+	thread that reported the last one.
+*/
+static status_t
+do_iterative_fd_io_round_done(void* _cookie, io_request* request,
+	bool* _partialTransfer)
+{
+	iterative_io_cookie* cookie = (iterative_io_cookie*)_cookie;
+
+	ASSERT(cookie->submitter != NULL);
+	cookie->submitter->RoundDone(false);
 	return B_OK;
 }
 
@@ -272,6 +372,11 @@ do_iterative_fd_io_finish(void* _cookie, io_request* request, status_t status,
 	bool partialTransfer, generic_size_t bytesTransferred)
 {
 	iterative_io_cookie* cookie = (iterative_io_cookie*)_cookie;
+
+	if (cookie->submitter != NULL) {
+		// it waits for a round, but there will be no other
+		cookie->submitter->RoundDone(true);
+	}
 
 	if (cookie->finished != NULL) {
 		// This may be the thread that reports all finished transfers of a disk.
@@ -555,30 +660,17 @@ do_iterative_fd_io(int fd, io_request* request, iterative_io_get_vecs getVecs,
 	iterationCookie->request_offset = request->Offset();
 	iterationCookie->next_finished_callback = request->FinishedCallback(
 		&iterationCookie->next_finished_cookie);
+	iterationCookie->submitter = NULL;
 
 	request->SetFinishedCallback(&do_iterative_fd_io_finish, iterationCookie);
-	if (getVecs != NULL)
-		request->SetIterationCallback(&do_iterative_fd_io_iterate, iterationCookie);
-
 	descriptorPutter.Detach();
 		// From now on the descriptor is put by our finish callback.
 
-	if (getVecs != NULL) {
-		bool partialTransfer = false;
-		status_t error = do_iterative_fd_io_iterate(iterationCookie, request,
-			&partialTransfer);
-		if (error != B_OK || partialTransfer) {
-			if (partialTransfer) {
-				request->SetTransferredBytes(partialTransfer,
-					request->TransferredBytes());
-			}
-
-			request->SetStatusAndNotify(error);
-			return error;
-		}
-	} else {
+	if (getVecs == NULL)
 		return vfs_vnode_io(vnode, descriptor->cookie, request);
-	}
 
+	request->SetIterationCallback(&do_iterative_fd_io_round_done,
+		iterationCookie);
+	do_iterative_fd_io_rounds(iterationCookie, request);
 	return B_OK;
 }

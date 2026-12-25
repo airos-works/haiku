@@ -21,7 +21,7 @@ IORequest::~IORequest() {}
 
 status_t
 IORequest::Init(off_t, generic_size_t, generic_size_t, const generic_io_vec*,
-	size_t, generic_size_t, bool, uint32)
+	size_t, generic_size_t, bool, uint32, bool)
 {
 	panic("IORequest::Init() used in block_cache_test");
 	return B_NOT_SUPPORTED;

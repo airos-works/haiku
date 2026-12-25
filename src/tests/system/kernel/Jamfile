@@ -96,6 +96,18 @@ SimpleTest raw_disk_dma_test : raw_disk_dma_test.cpp ;
 # scratch volume itself, so not in tools/airos/ci/guest-tests.
 SimpleTest fragmented_read_test : fragmented_read_test.cpp ;
 
+# writes and reads of fragmented files in a mounted disk image, against writes
+# to the image file: the thread that reports a disk's finished transfers went on
+# with such a request itself, and waited for the image file's inode, which the
+# transfers it had yet to report had locked (airos-works/haiku#593). Needs
+# 64 MiB of space, and makes and mounts an image itself.
+SimpleTest fragmented_image_test : fragmented_image_test.cpp ;
+
+# mmap() of files like that waited for the disk with the address space locked,
+# which the thread that reports finished transfers needed (airos-works/haiku#593).
+# Needs 48 MiB, and makes and mounts an image, too.
+SimpleTest fragmented_mmap_test : fragmented_mmap_test.cpp ;
+
 # modified pages of a file that is being removed, against a write that waits
 # for the modified page quota: the page writer went round its queue at full
 # speed and the write never returned (airos-works/haiku#146). Needs a slow
