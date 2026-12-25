@@ -276,7 +276,7 @@ check_bands(GLESCompositor& gpu, uint32* output)
 	for (int y = 0; y < height; y++)
 		pixels[y * pitch + width] = y;
 	const int full = width * height;
-	const int uploaded[] = {full, full, 0, 32 * width, 32 * width, 1, full, 3 * width, full};
+	const int uploaded[] = {full, 0, 0, 32 * width, 32 * width, 1, full, 3 * width, full};
 	for (int pass = 0; pass < int(B_COUNT_OF(uploaded)); pass++) {
 		BRect edit = frame;
 		if (pass == 3 || pass == 4)

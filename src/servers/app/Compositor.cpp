@@ -2630,7 +2630,9 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 				&& !layer.shadow.CountRects() && part == damage && layer.opaque == damage;
 			bool reuse = opaque && fLastDirect && previous == key
 				&& fOpaquePaint.generation == generation && fOpaquePaint.revision == base
-				&& fOpaquePaint.frame == frame && fOpaquePaint.visible == damage;
+				&& fOpaquePaint.frame == frame
+				&& (fOpaquePaint.visible == damage || (fOpaquePaint.visible.CountRects() == 1
+					&& fOpaquePaint.visible.Frame().Contains(damage.Frame())));
 			if (reuse)
 				reduced = damage;
 			if (!gpu.Surface(key, frame, bits, buffer.BytesPerRow(), revision,

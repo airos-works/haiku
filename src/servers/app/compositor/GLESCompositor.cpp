@@ -260,7 +260,8 @@ struct Texture {
 	uint32 colors[64] = {};
 
 	uint64 Pixels() const { return uint64(width) * height; }
-	void SkipSolidBands(const uint8* bits, uint32 stride, int32 w, int32 h, BRegion& updates);
+	void SkipSolidBands(const uint8* bits, uint32 stride, int32 w, int32 h, bool same,
+		BRegion& updates);
 };
 
 struct SolidTile {
@@ -907,7 +908,7 @@ GLESCompositor::Surface(int64 key, BRect frame, const void* bits, uint32 stride,
 		slot->solidBands = 0;
 	if (!c.buffered && retained && revision && size >= 512 * 512 && crop == bounds
 		&& updates.CountRects() == 1 && updates.Frame() == bounds) {
-		slot->SkipSolidBands((const uint8*)bits, stride, w, h, updates);
+		slot->SkipSolidBands((const uint8*)bits, stride, w, h, same, updates);
 		// The caller can opt in only when the display still shows
 		// this texture's previous revision at the same location.
 		if (repaint && tracked && same && *retained == bounds) {
@@ -1105,7 +1106,8 @@ uniform_tile(const uint8* row, uint32 stride, int32 width, int32 height)
 // the old and new bands are known to have that exact color, including
 // alpha. Merge adjacent runs to keep the number of uploads small.
 void
-Texture::SkipSolidBands(const uint8* bits, uint32 stride, int32 w, int32 h, BRegion& updates)
+Texture::SkipSolidBands(const uint8* bits, uint32 stride, int32 w, int32 h, bool same,
+	BRegion& updates)
 {
 	int32 rows = max_c(32, (h + 63) / 64);
 	uint64 next = 0;
@@ -1116,7 +1118,9 @@ Texture::SkipSolidBands(const uint8* bits, uint32 stride, int32 w, int32 h, BReg
 		uint32 pixel;
 		memcpy(&pixel, line, 4);
 		bool unchanged = false;
-		if (pixel == colors[i] && uniform_tile(line, stride, w, count)) {
+		// Record the initial upload so even the first scroll can reuse
+		// the background. A fresh texture has no valid old bands.
+		if ((!same || pixel == colors[i]) && uniform_tile(line, stride, w, count)) {
 			uint64 bit = uint64(1) << i;
 			next |= bit;
 			unchanged = (solidBands & bit) != 0;
