@@ -2275,6 +2275,32 @@ GPU frames and no CPU frames. In separate busy tests both axes passed
 minimize, restore, interruption and paired Show All. The live Rock 5
 also passed all of these, with ten GPU frames for each restore.
 
+### GLES tile loads on the Pi, 25 December 2026
+
+The incoming and outgoing strips together cover the desktop. Starting
+the slide with a full clear lets V3D skip loading the previous image.
+The clear resets the scissor to the target bounds. Other draws retain
+their existing pixels. A Pi 4 benchmark compared the previous path,
+invalidation and a clear, in both orders. All pixels matched across
+270 frames at 3840×2160. Invalidation left GPU wait times essentially
+unchanged. The clear saved about 5 ms per frame.
+
+Median total times in ms for the last of three slide positions include
+the GPU wait and the copy to a memory framebuffer.
+
+| Scene | Previous | Invalidate | Clear |
+| --- | ---: | ---: | ---: |
+| Gradient | 49.3 | 48.0 | 42.6 |
+| Flat and textured | 39.8 | 39.8 | 34.7 |
+| Flat | 35.0 | 35.1 | 30.2 |
+
+The isolated 4K desktop passed both busy slide axes, screen observation,
+palette, blur and Overview. Three motion runs displayed 5,753 of 5,760
+markers. The largest p95 gap was 17.38 ms. These are small updates.
+Full-screen slides remain slower than one refresh. Both the Pi and Rock
+5 passed the standalone test of all four slide directions, including
+zero-byte repeat uploads.
+
 ## Verification and next steps
 
 From a configured build directory, run `jam app_server amdgpu_kms.accelerant Appearance FlatDecorator
