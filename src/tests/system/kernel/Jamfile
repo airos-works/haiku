@@ -223,6 +223,8 @@ SimpleTest mlock_race_test : mlock_race_test.c ;
 
 SimpleTest path_resolution_test : path_resolution_test.cpp ;
 
+SimpleTest parent_directory_test : parent_directory_test.cpp ;
+
 SimpleTest port_close_test_1 : port_close_test_1.cpp ;
 SimpleTest port_close_test_2 : port_close_test_2.cpp ;
 

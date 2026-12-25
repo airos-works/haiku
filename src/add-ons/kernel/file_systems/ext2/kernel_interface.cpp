@@ -1408,7 +1408,7 @@ ext2_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	status = transaction.Done();
 	if (status != B_OK) {
 		entry_cache_add(volume->ID(), directory->ID(), name, id);
-		entry_cache_add(volume->ID(), id, "..", id);
+		entry_cache_add(volume->ID(), id, "..", directory->ID());
 	} else
 		notify_entry_removed(volume->ID(), directory->ID(), name, id);
 

@@ -1052,9 +1052,16 @@ free_vnode(struct vnode* vnode, bool reenter)
 	vnode->ref_count = -1;
 
 	if (!vnode->IsUnpublished()) {
-		if (vnode->IsRemoved())
+		if (vnode->IsRemoved()) {
+			if (S_ISDIR(vnode->Type())) {
+				// The file system forgot this entry when it removed the
+				// directory, but whoever was still in there may have looked it
+				// up again since. Nobody can anymore, and a new directory may
+				// get the ID as soon as the hook is called.
+				vnode->mount->entry_cache.Remove(vnode->id, "..");
+			}
 			FS_CALL(vnode, remove_vnode, reenter);
-		else
+		} else
 			FS_CALL(vnode, put_vnode, reenter);
 	}
 
