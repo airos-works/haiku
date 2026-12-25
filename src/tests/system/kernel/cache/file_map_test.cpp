@@ -4,9 +4,12 @@
  */
 
 
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include <OS.h>
 #include <fs_cache.h>
 #include <fs_interface.h>
 
@@ -30,7 +33,7 @@ public:
 	void SetMode(uint32 mode);
 	void Test();
 
-	status_t GetFileMap(off_t offset, off_t length, file_io_vec* vecs,
+	status_t GetFileMap(off_t offset, size_t length, file_io_vec* vecs,
 		size_t* _vecCount);
 
 private:
@@ -45,7 +48,7 @@ private:
 	file_io_vec	fVecs[MAX_VECS];
 	file_io_vec	fTestVecs[MAX_VECS];
 	uint32		fCount;
-	uint32		fTestCount;
+	size_t		fTestCount;
 	off_t		fTestOffset;
 	off_t		fTestLength;
 	off_t		fSize;
@@ -53,6 +56,8 @@ private:
 
 
 static bool sVerbose;
+static Map* sMap;
+	// stands for the only vnode there is
 
 
 Map::Map(const char* name, off_t size)
@@ -77,7 +82,8 @@ Map::SetTo(const char* name, off_t size)
 {
 	file_map_delete(fMap);
 
-	fMap = file_map_create((dev_t)this, 0, size);
+	sMap = this;
+	fMap = file_map_create(1, 1, size);
 	if (fMap == NULL)
 		_Error("Creating file map failed.");
 
@@ -93,7 +99,8 @@ Map::SetTo(const char* name, off_t size)
 Map&
 Map::Add(off_t offset, off_t length, off_t diskOffset)
 {
-	_Verbose("  Add(): offset %lld, length %lld, diskOffset %lld", offset,
+	_Verbose("  Add(): offset %" B_PRIdOFF ", length %" B_PRIdOFF
+		", diskOffset %" B_PRIdOFF, offset,
 		length, diskOffset);
 
 	if (fCount < MAX_VECS) {
@@ -119,7 +126,7 @@ Map::Clear()
 Map&
 Map::SetSize(off_t size)
 {
-	_Verbose("  SetSize(): size %lld", size);
+	_Verbose("  SetSize(): size %" B_PRIdOFF, size);
 	file_map_set_size(fMap, size);
 	fSize = size;
 	return *this;
@@ -129,7 +136,8 @@ Map::SetSize(off_t size)
 void
 Map::Invalidate(off_t start, off_t size)
 {
-	_Verbose("  Invalidate(): start %lld, size %lld", start, size);
+	_Verbose("  Invalidate(): start %" B_PRIdOFF ", size %" B_PRIdOFF, start,
+		size);
 	file_map_invalidate(fMap, start, size);
 }
 
@@ -144,7 +152,7 @@ Map::SetMode(uint32 mode)
 void
 Map::Test()
 {
-	printf("  Test %lu\n", ++fTest);
+	printf("  Test %" B_PRIu32 "\n", ++fTest);
 
 	for (off_t offset = 0; offset < fSize; offset += 256) {
 		fTestOffset = offset;
@@ -153,22 +161,23 @@ Map::Test()
 		status_t status = file_map_translate(fMap, offset, fTestLength,
 			fTestVecs, &fTestCount, 0);
 		if (status != B_OK) {
-			_Error("file_map_translate(offset %lld) failed: %s", offset,
+			_Error("file_map_translate(offset %" B_PRIdOFF ") failed: %s",
+			offset,
 				strerror(status));
 		}
 
 		int32 index = _IndexFor(offset);
 		if (index < 0)
-			_Error("index for offset %lld not found!", offset);
+			_Error("index for offset %" B_PRIdOFF " not found!", offset);
 		
 		off_t diff = offset - fOffsets[index];
 
 		if (fTestVecs[0].length > fSize - diff) {
-			_Error("size too large: got %lld, size is %lld",
+			_Error("size too large: got %" B_PRIdOFF ", size is %" B_PRIdOFF,
 				fTestVecs[0].length, fSize);
 		}
 		if (fTestVecs[0].offset != fVecs[index].offset + diff) {
-			_Error("offset mismatch: got %lld, should be %lld",
+			_Error("offset mismatch: got %" B_PRIdOFF ", should be %" B_PRIdOFF,
 				fTestVecs[0].offset, fVecs[index].offset + diff);
 		}
 	}
@@ -178,14 +187,15 @@ Map::Test()
 
 
 status_t
-Map::GetFileMap(off_t offset, off_t length, file_io_vec* vecs,
+Map::GetFileMap(off_t offset, size_t length, file_io_vec* vecs,
 	size_t* _vecCount)
 {
 	int32 index = _IndexFor(offset);
 	if (index < 0)
-		_Error("No vec for offset %lld\n", offset);
+		_Error("No vec for offset %" B_PRIdOFF "\n", offset);
 
-	_Verbose("    GetFileMap(): offset: %lld, length: %lld, index %ld", offset,
+	_Verbose("    GetFileMap(): offset: %" B_PRIdOFF ", length: %" B_PRIdOFF
+		", index %" B_PRId32, offset,
 		length, index);
 
 	uint32 count = 0;
@@ -199,13 +209,17 @@ Map::GetFileMap(off_t offset, off_t length, file_io_vec* vecs,
 		off_t diff = offset - fOffsets[index];
 		vecs[count].offset = fVecs[index].offset + diff;
 		vecs[count].length = fVecs[index].length - diff;
-		_Verbose("      [%lu] offset %lld, length %lld", count,
+		_Verbose("      [%" B_PRIu32 "] offset %" B_PRIdOFF
+			", length %" B_PRIdOFF, count,
 			vecs[count].offset, vecs[count].length);
 
-		length -= vecs[count].length;
 		offset += vecs[count].length;
 		index++;
 		count++;
+
+		if ((uint64)vecs[count - 1].length >= length)
+			break;
+		length -= vecs[count - 1].length;
 	}
 
 	*_vecCount = count;
@@ -225,20 +239,23 @@ Map::_Error(const char* format, ...)
 
 	va_end(args);
 	
-	fprintf(stderr, "  size %lld\n", fSize);
+	fprintf(stderr, "  size %" B_PRIdOFF "\n", fSize);
 
 	for (uint32 i = 0; i < fCount; i++) {
-		fprintf(stderr, "  [%lu] offset %lld, length %lld, disk offset %lld\n",
+		fprintf(stderr, "  [%" B_PRIu32 "] offset %" B_PRIdOFF
+			", length %" B_PRIdOFF ", disk offset %" B_PRIdOFF "\n",
 			i, fOffsets[i], fVecs[i].length, fVecs[i].offset);
 	}
 
 	if (fTestCount > 0) {
-		fprintf(stderr, "got for offset %lld, length %lld:\n",
+		fprintf(stderr, "got for offset %" B_PRIdOFF ", length %" B_PRIdOFF
+			":\n",
 			fTestOffset, fTestLength);
 	}
 
 	for (uint32 i = 0; i < fTestCount; i++) {
-		fprintf(stderr, "  [%lu] offset %lld, length %lld\n",
+		fprintf(stderr, "  [%" B_PRIu32 "] offset %" B_PRIdOFF
+			", length %" B_PRIdOFF "\n",
 			i, fTestVecs[i].offset, fTestVecs[i].length);
 	}
 
@@ -282,18 +299,17 @@ Map::_IndexFor(off_t offset)
 
 
 extern "C" status_t
-vfs_get_file_map(struct vnode* vnode, off_t offset, uint32 length,
+vfs_get_file_map(struct vnode* vnode, off_t offset, size_t length,
 	file_io_vec* vecs, size_t* _vecCount)
 {
-	Map* map = (Map*)vnode;
-	return map->GetFileMap(offset, length, vecs, _vecCount);
+	return sMap->GetFileMap(offset, length, vecs, _vecCount);
 }
 
 
 extern "C" status_t
 vfs_lookup_vnode(dev_t mountID, ino_t vnodeID, struct vnode** _vnode)
 {
-	*_vnode = (struct vnode*)mountID;
+	*_vnode = (struct vnode*)sMap;
 	return B_OK;
 }
 
@@ -332,5 +348,6 @@ main(int argc, char** argv)
 	map.SetSize(0);
 	map.Test();
 
+	printf("PASSED\n");
 	return 0;
 }
