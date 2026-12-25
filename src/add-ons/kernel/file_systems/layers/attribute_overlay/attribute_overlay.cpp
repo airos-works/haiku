@@ -2155,7 +2155,10 @@ overlay_sync(fs_volume *volume)
 	TRACE_VOLUME("relaying volume op: sync\n");
 	if (volume->super_volume->ops->sync != NULL)
 		return volume->super_volume->ops->sync(volume->super_volume);
-	return B_UNSUPPORTED;
+
+	// Nothing to write (a read-only file system has no such hook). An error
+	// would keep the volume from being unmounted.
+	return B_OK;
 }
 
 
