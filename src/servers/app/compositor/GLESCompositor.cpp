@@ -59,6 +59,20 @@ void main()
 }
 )";
 
+// On V3D even a two-pixel scissored clear can trigger a load and
+// store of the whole framebuffer. Draw partial fills in the same
+// render pass as the window covering the rest of the damaged tiles.
+const char* kSolid = R"(#version 300 es
+precision highp float;
+precision highp int;
+uniform ivec4 layer;
+out vec4 color;
+void main()
+{
+	color = vec4(layer) / 255.0;
+}
+)";
+
 // Keep the same top-to-bottom row order as the imported framebuffer.
 // Read the previous layer from the tile, with the integer rounding of
 // Blend.comp. Window pixels are BGRA, the Mesa presentation image is RGBA.
@@ -324,6 +338,7 @@ struct GLESCompositor::Context {
 	GL(void, Disable, Name);
 	GL(void, ClearColor, float, float, float, float);
 	GL(void, Clear, Name);
+	GL(void, InvalidateFramebuffer, Name, int, const Name*);
 	GL(void, DrawArrays, Name, int, int);
 	GL(Handle, FenceSync, Name, Name);
 	GL(Name, ClientWaitSync, Handle, Name, uint64);
@@ -333,8 +348,8 @@ struct GLESCompositor::Context {
 	void (*release)() = NULL;
 
 	Handle display = NULL, context = NULL, surface = NULL;
-	Name copy = 0, blend = 0, edges = 0, frame = 0, output = 0;
-	int copyLayer = -1, blendLayer = -1, edgeLayer = -1;
+	Name solid = 0, copy = 0, blend = 0, edges = 0, frame = 0, output = 0;
+	int solidLayer = -1, copyLayer = -1, blendLayer = -1, edgeLayer = -1;
 	Name scale = 0;
 	int scaleLayer = -1, sizes = -1, opacity = -1;
 	Name reduce = 0, filter = 0, expand = 0, scratch[2] = {};
@@ -364,6 +379,7 @@ struct GLESCompositor::Context {
 	bool Program(Name& program, int& layer, const char* fragment);
 	void Bind(Name& texture);
 	bool Mask(int32 size, const uint8* values);
+	bool Solid(const BRegion& region, uint8 red, uint8 green, uint8 blue, uint8 alpha);
 	bool Draw(const BRegion& region, int op, uint8 alpha);
 	bool CheckForReset()
 	{
@@ -450,6 +466,7 @@ GLESCompositor::Context::Load()
 	LOAD(gl, "gl", Disable);
 	LOAD(gl, "gl", ClearColor);
 	LOAD(gl, "gl", Clear);
+	InvalidateFramebuffer = (decltype(InvalidateFramebuffer))dlsym(gl, "glInvalidateFramebuffer");
 	LOAD(gl, "gl", DrawArrays);
 	LOAD(gl, "gl", FenceSync);
 	LOAD(gl, "gl", ClientWaitSync);
@@ -531,8 +548,8 @@ GLESCompositor::Context::Setup()
 	}
 
 	GetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
-	if (!Program(copy, copyLayer, kOpaque) || !Program(blend, blendLayer, kBlend)
-		|| !Program(edges, edgeLayer, kFragment))
+	if (!Program(solid, solidLayer, kSolid) || !Program(copy, copyLayer, kOpaque)
+		|| !Program(blend, blendLayer, kBlend) || !Program(edges, edgeLayer, kFragment))
 		return false;
 	Uniform1i(GetUniformLocation(edges, "mask"), 1);
 	corner = GetUniformLocation(edges, "corner");
@@ -720,7 +737,7 @@ GLESCompositor::Trim()
 
 
 bool
-GLESCompositor::Begin(int32 width, int32 height, uint32 generation, bool clear)
+GLESCompositor::Begin(int32 width, int32 height, uint32 generation, LoadAction load)
 {
 	Context& c = *fContext;
 	c.ready = false;
@@ -755,10 +772,15 @@ GLESCompositor::Begin(int32 width, int32 height, uint32 generation, bool clear)
 	// A full clear lets tile renderers start without loading the previous
 	// frame. Reset the scissor left by the last partial draw. A caller
 	// requesting a clear must repaint the whole desktop.
-	if (clear) {
+	if (load == kClear) {
 		c.Scissor(0, 0, width, height);
 		c.ClearColor(0, 0, 0, 1);
 		c.Clear(GL_COLOR_BUFFER_BIT);
+	} else if (load == kDiscard && c.InvalidateFramebuffer) {
+		// Only the repainted rectangles of this private target may be
+		// presented. Pixels on the display outside them stay untouched.
+		const Name attachment = GL_COLOR_ATTACHMENT0;
+		c.InvalidateFramebuffer(GL_FRAMEBUFFER, 1, &attachment);
 	}
 	return true;
 }
@@ -981,6 +1003,17 @@ GLESCompositor::Blur(BRect area)
 
 
 bool
+GLESCompositor::Context::Solid(const BRegion& region, uint8 red, uint8 green, uint8 blue, uint8 alpha)
+{
+	if (region.CountRects() == 0)
+		return true;
+	UseProgram(solid);
+	Uniform4i(solidLayer, red, green, blue, alpha);
+	return Draw(region, -1, 255);
+}
+
+
+bool
 GLESCompositor::Context::Draw(const BRegion& region, int op, uint8 alpha)
 {
 	if (region.CountRects() == 0)
@@ -1000,10 +1033,7 @@ GLESCompositor::Context::Draw(const BRegion& region, int op, uint8 alpha)
 		if (++draws > 2048 || r.left < 0 || r.top < 0 || r.right >= width || r.bottom >= height)
 			return false;
 		Scissor(r.left, r.top, r.IntegerWidth() + 1, r.IntegerHeight() + 1);
-		if (op < 0)
-			Clear(GL_COLOR_BUFFER_BIT);
-		else
-			DrawArrays(GL_TRIANGLES, 0, 3);
+		DrawArrays(GL_TRIANGLES, 0, 3);
 	}
 	return true;
 }
@@ -1063,8 +1093,7 @@ GLESCompositor::OpaqueTile(int64 key, BRect frame, const void* pixels, uint32 st
 			c.solids[c.nextSolid] = {key, revision, crop};
 			c.nextSolid = (c.nextSolid + 1) % B_COUNT_OF(c.solids);
 		}
-		c.ClearColor(first[2] / 255.f, first[1] / 255.f, first[0] / 255.f, first[3] / 255.f);
-		return c.Draw(part, -1, 255);
+		return c.Solid(part, first[2], first[1], first[0], first[3]);
 	}
 	return Surface(key, frame, pixels, stride, revision, 0, BRect(), crop) && Window(part, 255);
 }
@@ -1099,8 +1128,7 @@ GLESCompositor::Slide(const void* pixels, uint32 stride, uint64 revision, BPoint
 bool
 GLESCompositor::Fill(const BRegion& region, rgb_color color)
 {
-	fContext->ClearColor(color.red / 255.f, color.green / 255.f, color.blue / 255.f, 1);
-	return fContext->Draw(region, -1, 255);
+	return fContext->Solid(region, color.red, color.green, color.blue, 255);
 }
 
 

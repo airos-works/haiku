@@ -149,7 +149,39 @@ check(GLESCompositor& gpu, uint32* output, int pitch)
 				(crop.IntegerWidth() + 1) * 4) == 0);
 		}
 	}
+	// Expose a narrow strip on alternating sides. The previous target
+	// contents can be discarded, but the hole and row padding in the
+	// destination must survive the presentation unchanged.
+	for (int pass = 0; pass < 2; pass++) {
+		memset(output, 0x5a, pitch * height * 4);
+		BRect moved = frame.OffsetByCopy(pass ? -2 : 2, 0);
+		BRegion damage(frame);
+		damage.Include(moved);
+		damage.Exclude(BRect(71, 39, 117, 58));
+		BRegion strip(damage);
+		strip.Exclude(moved);
+		BRegion visible(moved);
+		visible.IntersectWith(&damage);
+		CHECK(gpu.Begin(width, height, 1, GLESCompositor::kDiscard));
+		CHECK(gpu.Fill(strip, {35, 117, 178, 255}));
+		CHECK(gpu.Surface(3, moved, pixels, 128 * 4, 1, 0, BRect()));
+		CHECK(!pass || gpu.Uploaded() == 0);
+		CHECK(gpu.Window(visible, 255));
+		CHECK(gpu.Finish());
+		CHECK(gpu.Present(damage, 1, pitch * 4, output));
+		for (int y = 0; y < height; y++) {
+			for (int x = 0; x < pitch; x++) {
+				uint32 expected = 0x5a5a5a5a;
+				if (visible.Contains(x, y))
+					expected = pixels[(y - int(moved.top)) * 128 + x - int(moved.left)];
+				else if (strip.Contains(x, y))
+					expected = 0xff2375b2;
+				CHECK(output[y * pitch + x] == expected);
+			}
+		}
+	}
 	gpu.Trim();
+	printf("PASS discarded target, exposed strips and untouched pixels at pitch %d\n", pitch * 4);
 	printf("PASS resident crop, zero-byte move and four-byte edit at pitch %d\n", pitch * 4);
 	printf("PASS pitch %d, layers, cached edits, masks, shadows, clipping and guards\n",
 		pitch * 4);
@@ -288,7 +320,7 @@ check_slide(GLESCompositor& gpu, uint32* output)
 			travel.y == 0 ? 0 : travel.y > 0 ? -11 : 11);
 		BPoint offset = origin + travel;
 		for (int pass = 0; pass < 2; pass++) {
-			CHECK(gpu.Begin(width, height, 3, true));
+			CHECK(gpu.Begin(width, height, 3, GLESCompositor::kClear));
 			CHECK(gpu.Slide(source.data(), pitch * 4, 31, origin));
 			if (pass == 0 && travel == BPoint(width, 0))
 				CHECK(gpu.Uploaded() == uint64(width - 91) * height * 4);

@@ -2451,9 +2451,12 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 	}
 
 	fReason = CompositorStats::kRender;
-	// A slide replaces every pixel with either the outgoing snapshot
-	// or the incoming desktop. Ordinary updates retain the other pixels.
-	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), generation, slide))
+	// A slide covers the entire desktop. Ordinary V3D updates rebuild
+	// every damaged pixel and present only those rectangles. Skip the
+	// load of the previous target even when the update is partial.
+	GLESCompositor::LoadAction load = slide ? GLESCompositor::kClear
+		: !buffered && !transformed ? GLESCompositor::kDiscard : GLESCompositor::kPreserve;
+	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), generation, load))
 		return false;
 	if (slide && !fTransition.DrawSlide(gpu))
 		return false;
