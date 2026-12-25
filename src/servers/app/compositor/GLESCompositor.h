@@ -1,8 +1,8 @@
 /*
  * Copyright 2026, air/OS contributors. Distributed under the MIT License.
  */
-#ifndef PI_COMPOSITOR_H
-#define PI_COMPOSITOR_H
+#ifndef GLES_COMPOSITOR_H
+#define GLES_COMPOSITOR_H
 
 #include <GraphicsDefs.h>
 #include <OS.h>
@@ -11,18 +11,23 @@
 
 // Single-threaded. The compositor looper owns the EGL context and the
 // presentation target. Other threads (e.g. synchronous captures) use CPU.
-class PiCompositor {
+class GLESCompositor {
 public:
-	PiCompositor();
-	~PiCompositor();
-	PiCompositor(const PiCompositor&) = delete;
-	PiCompositor& operator=(const PiCompositor&) = delete;
+	GLESCompositor();
+	~GLESCompositor();
+	GLESCompositor(const GLESCompositor&) = delete;
+	GLESCompositor& operator=(const GLESCompositor&) = delete;
 
-	bool Init();
+	bool Init(bool buffered = false);
+	bool Buffered() const;
+	uint64 ResidentBytes() const;
 	bool Begin(int32 width, int32 height, uint32 generation);
+	void SetOffset(BPoint offset);
+	bool Slide(const void* pixels, uint32 stride, uint64 revision, BPoint origin);
 	bool Fill(const BRegion& region, rgb_color color);
-	bool Surface(area_id key, BRect frame, const void* pixels, uint32 stride,
-		uint64 revision, uint64 base, BRect changes, BRect crop = BRect());
+	bool Surface(int64 key, BRect frame, const void* pixels, uint32 stride,
+		uint64 revision, uint64 base, BRect changes, BRect crop = BRect(),
+		const BRect* retained = NULL);
 	uint64 Uploaded() const;
 	bool Window(const BRegion& region, uint8 alpha, bool perPixel = false);
 	bool Corner(const BRegion& region, uint8 alpha, BRect frame, int32 flip,
@@ -31,7 +36,7 @@ public:
 		size_t count, uint8 alpha, rgb_color color, bool glow);
 	bool Finish();
 	bool Present(const BRegion& damage, uint32 generation, uint32 pitch,
-		void* testBuffer = NULL);
+		void* destination = NULL);
 	bool Failed() const;
 	bool Pending() const;
 	bool CompletedLate(BRegion& damage);

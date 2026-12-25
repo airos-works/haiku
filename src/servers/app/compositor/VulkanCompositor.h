@@ -53,9 +53,14 @@ public:
 		const void* pixels, uint32_t bytesPerRow, PresentRect clip);
 	bool DirectChanges(uint64_t key, const void* pixels, uint32_t width,
 		uint32_t height, uint32_t bytesPerRow, PresentRect clip, PresentRect& changed) const;
+	// Tracked window resizes use the same pitch within each capacity
+	// bucket. Direct windows and snapshots always remain tightly packed.
+	static uint32_t Extent(uint32_t size) { return (size + 63) & ~63u; }
+	bool FitsSources(uint64_t pixels) const;
 	bool Surface(uint64_t key, uint64_t revision, const void* pixels,
 		uint32_t width, uint32_t height, uint32_t bytesPerRow, uint32_t& offset,
-		const Changes* changes = nullptr, const PresentRect* polled = nullptr);
+		const Changes* changes = nullptr, const PresentRect* polled = nullptr,
+		const PresentRect* retained = nullptr);
 	bool Table(const uint8_t* bytes, uint32_t count, uint32_t& offset);
 	bool Rect(int32_t left, int32_t top, int32_t right, int32_t bottom,
 		uint32_t& offset);
@@ -94,6 +99,13 @@ public:
 	bool SupportsIntelScanout() const { return fUseIntel; }
 	bool IsDiscrete() const { return fDiscrete; }
 	const uint32_t* Pixels() const { return fOutput.data; }
+	// Owned staging and local allocations. Imported scanout and shared
+	// windows already belong to other owners.
+	uint64_t ResidentBytes() const
+	{
+		return (uint64_t(fSource.capacity) + fOutput.capacity + fLocalSource.capacity
+			+ fLocalOutput.capacity) * 4;
+	}
 	uint64_t Uploaded() const { return fUploaded; }
 
 private:
@@ -107,7 +119,7 @@ private:
 	};
 	struct Entry {
 		uint64_t key, revision;
-		uint32_t width, height, offset;
+		uint32_t width, height, offset, validWidth, validHeight;
 	};
 	bool _Resize(Buffer& buffer, uint32_t words, bool local = false);
 	void _Upload(const VkBufferCopy* copies, uint32_t count);

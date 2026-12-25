@@ -2,7 +2,7 @@
  * Copyright 2026, air/OS contributors. Distributed under the MIT License.
  */
 
-#include "PiCompositor.h"
+#include "GLESCompositor.h"
 
 #include <dlfcn.h>
 #include <new>
@@ -22,6 +22,7 @@ enum {
 	GL_TEXTURE_2D = 0x0de1, GL_TEXTURE0 = 0x84c0, GL_TEXTURE1 = 0x84c1,
 	GL_TEXTURE_MIN_FILTER = 0x2801, GL_TEXTURE_MAG_FILTER = 0x2800,
 	GL_NEAREST = 0x2600, GL_RGBA = 0x1908, GL_RGBA8 = 0x8058,
+	GL_BGRA_EXT = 0x80e1, GL_PACK_ROW_LENGTH = 0x0d02,
 	GL_R8 = 0x8229, GL_RED = 0x1903, GL_UNSIGNED_BYTE = 0x1401,
 	GL_UNPACK_ALIGNMENT = 0x0cf5, GL_UNPACK_ROW_LENGTH = 0x0cf2,
 	GL_MAX_TEXTURE_SIZE = 0x0d33, GL_SCISSOR_TEST = 0x0c11, GL_DITHER = 0x0bd0,
@@ -146,7 +147,7 @@ void main()
 
 struct Texture {
 	Name name = 0;
-	area_id key = -1;
+	int64 key = -1;
 	int32 width = 0, height = 0;
 	uint64 revision = 0, used = 0;
 	BRect crop;
@@ -160,7 +161,7 @@ const bigtime_t kTimeout = 100000;
 } // namespace
 
 
-struct PiCompositor::Context {
+struct GLESCompositor::Context {
 #define EGL(result, name, ...) result (*name)(__VA_ARGS__) = NULL
 	EGL(Handle, GetDisplay, Handle);
 	EGL(Boolean, Initialize, Handle, int*, int*);
@@ -198,12 +199,14 @@ struct PiCompositor::Context {
 	GL(void, TexParameteri, Name, Name, int);
 	GL(void, PixelStorei, Name, int);
 	GL(void, TexImage2D, Name, int, int, int, int, int, Name, Name, const void*);
+	GL(void, CopyTexSubImage2D, Name, int, int, int, int, int, int, int);
 	GL(void, TexSubImage2D, Name, int, int, int, int, int, Name, Name, const void*);
 	GL(void, GenFramebuffers, int, Name*);
 	GL(void, BindFramebuffer, Name, Name);
 	GL(void, FramebufferTexture2D, Name, Name, Name, Name, int);
 	GL(Name, CheckFramebufferStatus, Name);
 	GL(void, Viewport, int, int, int, int);
+	GL(void, ReadPixels, int, int, int, int, Name, Name, void*);
 	GL(void, Scissor, int, int, int, int);
 	GL(void, Enable, Name);
 	GL(void, Disable, Name);
@@ -226,9 +229,11 @@ struct PiCompositor::Context {
 	uint64 pixels = 0, serial = 0, uploaded = 0;
 	int32 width = 0, height = 0, limit = 0, draws = 0;
 	BRect source;
+	BPoint offset;
 	uint32 generation = 0;
 	bigtime_t retryAt = 0;
 	BRegion lateDamage;
+	bool buffered = false;
 	bool failed = false, ready = false, imported = false;
 	sem_id done = -1;
 
@@ -256,7 +261,7 @@ struct PiCompositor::Context {
 // GLVND and Mesa own process-wide dispatch and a completion thread.
 // Keep the libraries loaded for the lifetime of app_server.
 bool
-PiCompositor::Context::Load()
+GLESCompositor::Context::Load()
 {
 	static Handle egl = dlopen("libEGL.so.1", RTLD_NOW);
 	static Handle gl = dlopen("libGLESv2.so.2", RTLD_NOW);
@@ -300,11 +305,13 @@ PiCompositor::Context::Load()
 	LOAD(gl, "gl", PixelStorei);
 	LOAD(gl, "gl", TexImage2D);
 	LOAD(gl, "gl", TexSubImage2D);
+	LOAD(gl, "gl", CopyTexSubImage2D);
 	LOAD(gl, "gl", GenFramebuffers);
 	LOAD(gl, "gl", BindFramebuffer);
 	LOAD(gl, "gl", FramebufferTexture2D);
 	LOAD(gl, "gl", CheckFramebufferStatus);
 	LOAD(gl, "gl", Viewport);
+	LOAD(gl, "gl", ReadPixels);
 	LOAD(gl, "gl", Scissor);
 	LOAD(gl, "gl", Enable);
 	LOAD(gl, "gl", Disable);
@@ -320,7 +327,7 @@ PiCompositor::Context::Load()
 
 
 bool
-PiCompositor::Context::Setup()
+GLESCompositor::Context::Setup()
 {
 	const int end = 0x3038; // EGL_NONE
 	// Pbuffer, ES 2 or later, eight red bits.
@@ -339,20 +346,36 @@ PiCompositor::Context::Setup()
 		return false;
 	const char* renderer = (const char*)GetString(GL_RENDERER);
 	const char* extensions = (const char*)GetString(GL_EXTENSIONS);
-	if (!renderer || strncmp(renderer, "V3D 4.2", 7) != 0 || !extensions
-		|| !strstr(extensions, "GL_EXT_shader_framebuffer_fetch"))
+	auto supports = [extensions](const char* name) {
+		size_t length = strlen(name);
+		for (const char* p = extensions; p && (p = strstr(p, name)); p += length) {
+			if ((p == extensions || p[-1] == ' ') && (!p[length] || p[length] == ' '))
+				return true;
+		}
 		return false;
-
-	Handle mesa = dlopen("libEGL_mesa.so.0", RTLD_NOLOAD | RTLD_NOW);
-	if (!mesa)
+	};
+	if (!renderer || !supports("GL_EXT_shader_framebuffer_fetch"))
 		return false;
-	present = (decltype(present))dlsym(mesa, "summit_haiku_present_framebuffer");
-	release = (decltype(release))dlsym(mesa, "summit_haiku_present_release");
-	if (!present || !release)
-		return false;
-	done = create_sem(0, "V3D compositor completion");
-	if (done < 0)
-		return false;
+	if (buffered) {
+		// Read back only damaged pixels into the normal CPU drawing
+		// buffer. No V3D-specific import or framebuffer ownership here.
+		if (!supports("GL_EXT_read_format_bgra")
+			|| strstr(renderer, "llvmpipe") || strstr(renderer, "softpipe"))
+			return false;
+	} else {
+		if (strncmp(renderer, "V3D 4.2", 7) != 0)
+			return false;
+		Handle mesa = dlopen("libEGL_mesa.so.0", RTLD_NOLOAD | RTLD_NOW);
+		if (!mesa)
+			return false;
+		present = (decltype(present))dlsym(mesa, "summit_haiku_present_framebuffer");
+		release = (decltype(release))dlsym(mesa, "summit_haiku_present_release");
+		if (!present || !release)
+			return false;
+		done = create_sem(0, "V3D compositor completion");
+		if (done < 0)
+			return false;
+	}
 
 	GetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
 	if (!Program(copy, copyLayer, kOpaque) || !Program(blend, blendLayer, kBlend)
@@ -372,7 +395,7 @@ PiCompositor::Context::Setup()
 
 
 bool
-PiCompositor::Context::Program(Name& program, int& layer, const char* fragment)
+GLESCompositor::Context::Program(Name& program, int& layer, const char* fragment)
 {
 	program = CreateProgram();
 	for (int i = 0; i < 2; i++) {
@@ -388,7 +411,7 @@ PiCompositor::Context::Program(Name& program, int& layer, const char* fragment)
 	if (!linked) {
 		char log[512] = {};
 		GetProgramInfoLog(program, sizeof(log), NULL, log);
-		fprintf(stderr, "V3D compositor program: %s\n", log);
+		fprintf(stderr, "GLES compositor program: %s\n", log);
 		return false;
 	}
 	UseProgram(program);
@@ -399,7 +422,7 @@ PiCompositor::Context::Program(Name& program, int& layer, const char* fragment)
 
 
 void
-PiCompositor::Context::Bind(Name& texture)
+GLESCompositor::Context::Bind(Name& texture)
 {
 	if (!texture) {
 		GenTextures(1, &texture);
@@ -411,14 +434,14 @@ PiCompositor::Context::Bind(Name& texture)
 }
 
 
-PiCompositor::PiCompositor()
+GLESCompositor::GLESCompositor()
 	:
 	fContext(new(std::nothrow) Context)
 {
 }
 
 
-PiCompositor::~PiCompositor()
+GLESCompositor::~GLESCompositor()
 {
 	if (!fContext)
 		return;
@@ -440,29 +463,46 @@ PiCompositor::~PiCompositor()
 
 
 bool
-PiCompositor::Init()
+GLESCompositor::Init(bool buffered)
 {
-	return fContext && access("/dev/graphics/v3d/0", F_OK) == 0
-		&& fContext->Load() && fContext->Setup();
+	if (!fContext || (!buffered && access("/dev/graphics/v3d/0", F_OK) != 0))
+		return false;
+	fContext->buffered = buffered;
+	return fContext->Load() && fContext->Setup();
 }
 
 
 bool
-PiCompositor::Failed() const
+GLESCompositor::Buffered() const
+{
+	return fContext->buffered;
+}
+
+
+uint64
+GLESCompositor::ResidentBytes() const
+{
+	const Context& c = *fContext;
+	return (c.pixels + uint64(c.width) * c.height) * 4;
+}
+
+
+bool
+GLESCompositor::Failed() const
 {
 	return !fContext || fContext->failed;
 }
 
 
 bool
-PiCompositor::Pending() const
+GLESCompositor::Pending() const
 {
 	return fContext->lateDamage.CountRects() != 0;
 }
 
 
 bool
-PiCompositor::CompletedLate(BRegion& damage)
+GLESCompositor::CompletedLate(BRegion& damage)
 {
 	Context& c = *fContext;
 	if (!Pending() || acquire_sem_etc(c.done, 1, B_RELATIVE_TIMEOUT, 0) != B_OK)
@@ -475,7 +515,7 @@ PiCompositor::CompletedLate(BRegion& damage)
 
 
 void
-PiCompositor::Trim()
+GLESCompositor::Trim()
 {
 	Context& c = *fContext;
 	if (Pending())
@@ -499,7 +539,7 @@ PiCompositor::Trim()
 
 
 bool
-PiCompositor::Begin(int32 width, int32 height, uint32 generation)
+GLESCompositor::Begin(int32 width, int32 height, uint32 generation)
 {
 	Context& c = *fContext;
 	c.ready = false;
@@ -517,6 +557,7 @@ PiCompositor::Begin(int32 width, int32 height, uint32 generation)
 	c.uploaded = 0;
 	c.draws = 0;
 	c.source = BRect();
+	c.offset = BPoint();
 	if (width != c.width || height != c.height) {
 		c.Bind(c.output);
 		c.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
@@ -535,7 +576,7 @@ PiCompositor::Begin(int32 width, int32 height, uint32 generation)
 
 
 uint64
-PiCompositor::Uploaded() const
+GLESCompositor::Uploaded() const
 {
 	return fContext->uploaded;
 }
@@ -544,8 +585,8 @@ PiCompositor::Uploaded() const
 // The pointer addresses the full backing store. Track crops in buffer
 // coordinates so translating the window does not invalidate its texture.
 bool
-PiCompositor::Surface(area_id key, BRect frame, const void* bits, uint32 stride,
-	uint64 revision, uint64 base, BRect changes, BRect crop)
+GLESCompositor::Surface(int64 key, BRect frame, const void* bits, uint32 stride,
+	uint64 revision, uint64 base, BRect changes, BRect crop, const BRect* retained)
 {
 	Context& c = *fContext;
 	BRect bounds = frame.OffsetToCopy(0, 0);
@@ -573,51 +614,85 @@ PiCompositor::Surface(area_id key, BRect frame, const void* bits, uint32 stride,
 	uint64 size = uint64(w) * h;
 	if (w <= 0 || h <= 0 || w > c.limit || h > c.limit || size > kMaxFramePixels)
 		return false;
-	if (slot->key == key && (slot->width != w || slot->height != h))
-		c.Drop(*slot);
-	if (slot->key != key) {
-		if (slot->name)
-			c.Drop(*slot);
-		while (c.pixels + size > kMaxCachedPixels) {
+	// The cache tracks the valid rectangle separately from texture
+	// capacity. Reuse it across resizes only with continuous history.
+	bool tracked = slot->key == key && slot->name && revision && base
+		&& slot->revision == base && retained && retained->IsValid()
+		&& slot->crop.LeftTop() == crop.LeftTop();
+	BRect keep = tracked ? slot->crop & crop & *retained : BRect();
+	c.source = crop.OffsetByCopy(frame.LeftTop());
+	slot->used = c.serial;
+	if (slot->name && slot->key == key && slot->crop == crop
+		&& revision && revision == slot->revision) {
+		c.Bind(slot->name);
+		return true;
+	}
+
+	bool same = slot->key == key && slot->name && slot->crop == crop;
+	if (slot->key != key || w > slot->width || h > slot->height
+		|| size * 2 <= slot->Pixels()) {
+		// Leave room for interactive growth without reallocation on
+		// every pixel. Copy preserved texels on the GPU when growing.
+		int32 capacityW = w, capacityH = h;
+		if (retained && crop == bounds) {
+			capacityW = min_c(c.limit, (w + 63) & ~63);
+			capacityH = min_c(c.limit, (h + 63) & ~63);
+		}
+		uint64 capacity = uint64(capacityW) * capacityH;
+		while (c.pixels - slot->Pixels() + capacity > kMaxCachedPixels) {
 			Texture* oldest = NULL;
 			for (Texture& entry : c.cache) {
-				if (entry.name && (!oldest || entry.used < oldest->used))
+				if (&entry != slot && entry.name && (!oldest || entry.used < oldest->used))
 					oldest = &entry;
 			}
 			if (!oldest)
 				return false;
 			c.Drop(*oldest);
 		}
-		slot->key = key;
-		slot->width = w;
-		slot->height = h;
-		c.pixels += size;
-	}
-	c.source = crop.OffsetByCopy(frame.LeftTop());
-	slot->used = c.serial;
-	bool fresh = !slot->name;
-	c.Bind(slot->name);
-	bool same = !fresh && slot->crop == crop;
-	if (same && revision && revision == slot->revision)
-		return true;
-
-	BRect update = crop;
-	if (same && base && slot->revision == base && changes.IsValid() && bounds.Contains(changes))
-		update = crop & changes;
-	if (update.IsValid()) {
-		const uint8* pixels = (const uint8*)bits + size_t(update.top) * stride
-			+ size_t(update.left) * 4;
-		c.PixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
-		if (fresh) {
-			c.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-		} else {
-			c.TexSubImage2D(GL_TEXTURE_2D, 0, int32(update.left - crop.left),
-				int32(update.top - crop.top), update.IntegerWidth() + 1,
-				update.IntegerHeight() + 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		Name next = 0;
+		c.Bind(next);
+		c.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, capacityW, capacityH, 0,
+			GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		if (keep.IsValid()) {
+			c.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+				slot->name, 0);
+			c.CopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0,
+				keep.IntegerWidth() + 1, keep.IntegerHeight() + 1);
+			c.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+				c.output, 0);
 		}
-		c.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-		c.uploaded += uint64(update.IntegerWidth() + 1) * (update.IntegerHeight() + 1) * 4;
+		if (slot->name)
+			c.Drop(*slot);
+		slot->name = next;
+		slot->key = key;
+		slot->used = c.serial;
+		slot->width = capacityW;
+		slot->height = capacityH;
+		c.pixels += capacity;
+	} else
+		c.Bind(slot->name);
+
+	BRegion updates(crop);
+	if (keep.IsValid()) {
+		updates.Exclude(keep);
+		BRect dirty = crop & changes;
+		if (dirty.IsValid())
+			updates.Include(dirty);
+	} else if (!retained && same && revision && base && slot->revision == base
+		&& changes.IsValid() && bounds.Contains(changes)) {
+		BRegion dirty(changes);
+		updates.IntersectWith(&dirty);
 	}
+	c.PixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
+	for (int32 i = 0; i < updates.CountRects(); i++) {
+		BRect r = updates.RectAt(i);
+		const uint8* pixels = (const uint8*)bits + size_t(r.top) * stride + size_t(r.left) * 4;
+		c.TexSubImage2D(GL_TEXTURE_2D, 0, int32(r.left - crop.left),
+			int32(r.top - crop.top), r.IntegerWidth() + 1, r.IntegerHeight() + 1,
+			GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		c.uploaded += uint64(r.IntegerWidth() + 1) * (r.IntegerHeight() + 1) * 4;
+	}
+	c.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 	slot->crop = crop;
 	slot->revision = revision;
 	return c.Check();
@@ -625,7 +700,7 @@ PiCompositor::Surface(area_id key, BRect frame, const void* bits, uint32 stride,
 
 
 bool
-PiCompositor::Context::Draw(const BRegion& region, int op, uint8 alpha)
+GLESCompositor::Context::Draw(const BRegion& region, int op, uint8 alpha)
 {
 	if (region.CountRects() == 0)
 		return true;
@@ -634,12 +709,13 @@ PiCompositor::Context::Draw(const BRegion& region, int op, uint8 alpha)
 		if (op < 2)
 			UseProgram(opaque ? copy : blend);
 		Uniform4i(opaque ? copyLayer : op < 2 ? blendLayer : edgeLayer,
-			source.left, source.top, alpha, op);
+			source.left + offset.x, source.top + offset.y, alpha, op);
 	}
 	for (int32 i = 0; i < region.CountRects(); i++) {
 		BRect r = region.RectAt(i);
 		if (op >= 0 && op < 3 && !source.Contains(r))
 			return false;
+		r.OffsetBy(offset);
 		if (++draws > 2048 || r.left < 0 || r.top < 0 || r.right >= width || r.bottom >= height)
 			return false;
 		Scissor(r.left, r.top, r.IntegerWidth() + 1, r.IntegerHeight() + 1);
@@ -652,8 +728,42 @@ PiCompositor::Context::Draw(const BRegion& region, int op, uint8 alpha)
 }
 
 
+void
+GLESCompositor::SetOffset(BPoint offset)
+{
+	fContext->offset = offset;
+}
+
+
+// The outgoing image is immutable for the duration of the switch.
+// Only upload tiles intersecting the visible strip, once per snapshot.
+// Do not round the translated edges independently at tile boundaries.
 bool
-PiCompositor::Fill(const BRegion& region, rgb_color color)
+GLESCompositor::Slide(const void* pixels, uint32 stride, uint64 revision, BPoint origin)
+{
+	Context& c = *fContext;
+	const int32 tile = 1024;
+	BRect frame(0, 0, c.width - 1, c.height - 1);
+	BRect visible = frame & frame.OffsetByCopy(-origin.x, -origin.y);
+	c.offset = origin;
+	int64 key = int64(1) << 62;
+	for (int32 y = 0; y < c.height; y += tile) {
+		for (int32 x = 0; x < c.width; x += tile) {
+			key++;
+			BRect crop = BRect(x, y, x + tile - 1, y + tile - 1) & frame;
+			BRect part = crop & visible;
+			if (part.IsValid() && (!Surface(key, frame, pixels, stride, revision, 0, BRect(),
+					part) || !Window(BRegion(part), 255)))
+				return false;
+		}
+	}
+	c.offset = BPoint();
+	return true;
+}
+
+
+bool
+GLESCompositor::Fill(const BRegion& region, rgb_color color)
 {
 	fContext->ClearColor(color.red / 255.f, color.green / 255.f, color.blue / 255.f, 1);
 	return fContext->Draw(region, -1, 255);
@@ -661,14 +771,14 @@ PiCompositor::Fill(const BRegion& region, rgb_color color)
 
 
 bool
-PiCompositor::Window(const BRegion& region, uint8 alpha, bool perPixel)
+GLESCompositor::Window(const BRegion& region, uint8 alpha, bool perPixel)
 {
 	return fContext->Draw(region, perPixel ? 1 : 0, alpha);
 }
 
 
 bool
-PiCompositor::Context::Mask(int32 size, const uint8* values)
+GLESCompositor::Context::Mask(int32 size, const uint8* values)
 {
 	if (!values || size < 0 || size > 64)
 		return false;
@@ -685,20 +795,21 @@ PiCompositor::Context::Mask(int32 size, const uint8* values)
 
 
 bool
-PiCompositor::Corner(const BRegion& region, uint8 alpha, BRect frame, int32 flip,
+GLESCompositor::Corner(const BRegion& region, uint8 alpha, BRect frame, int32 flip,
 	const uint8* coverage)
 {
 	int32 size = frame.IntegerWidth() + 1;
 	if (size <= 0 || size != frame.IntegerHeight() + 1 || !fContext->Mask(size, coverage))
 		return false;
 	fContext->UseProgram(fContext->edges);
-	fContext->Uniform4i(fContext->corner, frame.left, frame.top, size, flip);
+	fContext->Uniform4i(fContext->corner, frame.left + fContext->offset.x,
+		frame.top + fContext->offset.y, size, flip);
 	return fContext->Draw(region, 2, alpha);
 }
 
 
 bool
-PiCompositor::Shadow(const BRegion& region, const uint8* profile, const BRect* boxes,
+GLESCompositor::Shadow(const BRegion& region, const uint8* profile, const BRect* boxes,
 	size_t count, uint8 alpha, rgb_color color, bool glow)
 {
 	Context& c = *fContext;
@@ -706,10 +817,10 @@ PiCompositor::Shadow(const BRegion& region, const uint8* profile, const BRect* b
 		return false;
 	int coords[8 * 4];
 	for (size_t i = 0; i < count; i++) {
-		coords[i * 4] = boxes[i].left;
-		coords[i * 4 + 1] = boxes[i].top;
-		coords[i * 4 + 2] = boxes[i].right;
-		coords[i * 4 + 3] = boxes[i].bottom;
+		coords[i * 4] = boxes[i].left + c.offset.x;
+		coords[i * 4 + 1] = boxes[i].top + c.offset.y;
+		coords[i * 4 + 2] = boxes[i].right + c.offset.x;
+		coords[i * 4 + 3] = boxes[i].bottom + c.offset.y;
 	}
 	c.UseProgram(c.edges);
 	c.Uniform4iv(c.boxes, count, coords);
@@ -719,7 +830,7 @@ PiCompositor::Shadow(const BRegion& region, const uint8* profile, const BRect* b
 
 
 bool
-PiCompositor::Finish()
+GLESCompositor::Finish()
 {
 	Context& c = *fContext;
 	Handle fence = c.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -737,13 +848,28 @@ PiCompositor::Finish()
 
 
 bool
-PiCompositor::Present(const BRegion& damage, uint32 generation, uint32 pitch, void* testBuffer)
+GLESCompositor::Present(const BRegion& damage, uint32 generation, uint32 pitch, void* destination)
 {
 	Context& c = *fContext;
 	if (!c.ready || c.failed || generation != c.generation || pitch < uint32(c.width) * 4
 		|| pitch % 4 || damage.CountRects() <= 0 || damage.CountRects() > 256)
 		return false;
 	c.ready = false;
+	if (c.buffered) {
+		if (!destination)
+			return false;
+		c.PixelStorei(GL_PACK_ROW_LENGTH, pitch / 4);
+		for (int32 i = 0; i < damage.CountRects(); i++) {
+			clipping_rect r = damage.RectAtInt(i);
+			if (r.left < 0 || r.top < 0 || r.right >= c.width || r.bottom >= c.height)
+				return false;
+			uint8* pixels = (uint8*)destination + size_t(r.top) * pitch + r.left * 4;
+			c.ReadPixels(r.left, r.top, r.right - r.left + 1, r.bottom - r.top + 1,
+				GL_BGRA_EXT, GL_UNSIGNED_BYTE, pixels);
+		}
+		c.PixelStorei(GL_PACK_ROW_LENGTH, 0);
+		return c.Check();
+	}
 	int32 rects[256 * 4];
 	int32 count = 0;
 	auto append = [&](clipping_rect r) {
@@ -781,8 +907,8 @@ PiCompositor::Present(const BRegion& damage, uint32 generation, uint32 pitch, vo
 	request.framesInFlight = 1;
 	request.completed = [](void* cookie) { release_sem((sem_id)(addr_t)cookie); };
 	request.cookie = (void*)(addr_t)c.done;
-	if (testBuffer) {
-		request.backBits = testBuffer;
+	if (destination) {
+		request.backBits = destination;
 		request.backPitch = pitch;
 		request.backWidth = c.width;
 		request.backHeight = c.height;

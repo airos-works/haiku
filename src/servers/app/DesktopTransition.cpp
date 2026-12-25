@@ -20,6 +20,7 @@
 #include "ServerWindow.h"
 #include "Window.h"
 #include "WindowBuffer.h"
+#include "compositor/GLESCompositor.h"
 #include "compositor/TransitionLimits.h"
 #include "compositor/VulkanCompositor.h"
 
@@ -60,6 +61,7 @@ DesktopTransition::Cancel()
 	fKind = kNone;
 	fStart = 0;
 	fElapsed = 0;
+	fWaitFrames = 0;
 	fFrame = BRect();
 	fOffset = BPoint(0, 0);
 	fRegion.MakeEmpty();
@@ -114,6 +116,7 @@ DesktopTransition::StartWorkspace(Desktop* desktop, int32 destination)
 	// On a large display they can take several refreshes, and the screen
 	// already shows the old workspace at the start of that work.
 	fStart = system_time();
+	fSlideDeadline = fStart + kSlideTime;
 	return fSnapshot;
 }
 
@@ -347,7 +350,13 @@ DesktopTransition::Prepare(Desktop* desktop, RenderingBuffer* target, BRegion& d
 				elapsed = std::min(elapsed, duration / 3);
 		}
 		bool first = fElapsed == 0;
-		elapsed = advance(elapsed, duration, fKind == kWorkspace ? 3 : 2, fElapsed);
+		// Setup on a large desktop can consume the entire animation.
+		// Show one midpoint in that case, then catch up. A genuinely
+		// stalled switch still goes straight to the destination.
+		if (first && fKind == kWorkspace && elapsed >= duration && elapsed < 2 * duration)
+			elapsed = fElapsed = duration / 2;
+		else
+			elapsed = advance(elapsed, duration, fKind == kWorkspace ? 3 : 2, fElapsed);
 		// Charge at most one step for setup. Leave time for incoming
 		// windows to paint before the animation finishes.
 		if (first)
@@ -393,6 +402,30 @@ DesktopTransition::SourcePixels(const ScaledLayers& scaled) const
 		pixels += uint64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1);
 	}
 	return pixels;
+}
+
+
+// Give the new workspace a chance to paint before uploading a whole
+// frame of empty background. Keep the previous desktop visible and let
+// the compositor release its locks between attempts.
+bool
+DesktopTransition::WaitingForWorkspace(Desktop* desktop)
+{
+	if (!Sliding() || fElapsed || fWaitFrames >= 2 || system_time() - fStart >= kSlideTime)
+		return false;
+	Window* focus = desktop->FocusWindow();
+	if (!focus || (focus->IsBufferReady() && !focus->NeedsUpdate()))
+		return false;
+	fWaitFrames++;
+	return true;
+}
+
+
+bool
+DesktopTransition::DrawSlide(GLESCompositor& gpu) const
+{
+	return Sliding() && gpu.Slide(fSnapshot->Bits(), fSnapshot->BytesPerRow(),
+		fRevision, fOffset - fTravel);
 }
 
 

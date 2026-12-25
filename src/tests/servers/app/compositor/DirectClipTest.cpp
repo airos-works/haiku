@@ -117,23 +117,31 @@ public:
 		// eight-pixel tiles on both sides of the sample.
 		fStart = int32(75 * scale);
 		fEnd = int32(135 * scale);
+		fLower = int32(550 * scale);
+		bool lower = false;
 		for (uint32 i = 0; i < info->clip_list_count; i++) {
 			const clipping_rect& r = info->clip_list[i];
+			if (r.left <= fStart && r.top <= fLower && r.right >= fEnd
+				&& r.bottom >= fLower + 3)
+				lower = true;
 			if (r.left <= fStart && r.top <= fStart && r.right >= fEnd
 				&& r.bottom >= fEnd) {
 				fBits = (uint8*)info->bits;
 				fPitch = info->bytes_per_row;
-				break;
 			}
 		}
+		if (!lower)
+			fLower = -1;
 	}
 
-	bool PaintDirect(uint32 color = 0xff1a77cc)
+	bool PaintDirect(uint32 color = 0xff1a77cc, bool lower = false)
 	{
 		BAutolock locker(fDirectLock);
-		if (fBits == NULL)
+		if (fBits == NULL || (lower && fLower < 0))
 			return false;
-		for (int32 y = fStart; y <= fEnd; y++) {
+		int32 first = lower ? fLower : fStart;
+		int32 last = lower ? fLower + 3 : fEnd;
+		for (int32 y = first; y <= last; y++) {
 			uint32* row = (uint32*)(fBits + y * fPitch);
 			for (int32 x = fStart; x <= fEnd; x++)
 				row[x] = color;
@@ -164,6 +172,7 @@ private:
 	int32	fPitch;
 	int32	fStart;
 	int32	fEnd;
+	int32	fLower;
 };
 
 
@@ -250,6 +259,25 @@ check_overlay(ClipWindow* window, DisplayBuffer& display)
 		snooze(400000);
 		return matches(color, blended);
 	};
+
+	// On large displays exercise both halves of an idle direct buffer.
+	// Write each half separately so detecting the first edit cannot
+	// hide starvation of the second half during quiet polling.
+	bool large = screen.Frame().Contains(BRect(40, 60, 839, 659))
+		&& 800 * 600 * screen.DeviceScale() * screen.DeviceScale() >= 1024 * 1024;
+	if (large && window->Lock()) {
+		window->ResizeTo(799, 599);
+		window->Unlock();
+		snooze(2600000);
+		if (!window->PaintDirect(0xffca1234, true))
+			return false;
+		snooze(400000);
+		uint32 y = (uint32)(550 * screen.DeviceScale()) + 1;
+		if (y >= display.Height() || (display.Pixel(p, y) & 0xffffff) != 0xca1234) {
+			fprintf(stderr, "Missed lower idle direct write\n");
+			return false;
+		}
+	}
 
 	// Wait past the long-idle threshold. The next write must still
 	// appear without an invalidation or a synchronous capture.

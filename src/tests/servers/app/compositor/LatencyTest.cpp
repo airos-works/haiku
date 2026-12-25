@@ -215,7 +215,7 @@ measure(BScreen& screen, TestWindow* window, const Scanout& output, bool capture
 
 
 static bigtime_t
-server_cpu()
+server_cpu(bigtime_t& compositor, bigtime_t& helpers)
 {
 	static team_id server = -1;
 	if (server < 0) {
@@ -231,6 +231,15 @@ server_cpu()
 	team_usage_info usage;
 	if (server < 0 || get_team_usage_info(server, B_TEAM_USAGE_SELF, &usage) != B_OK)
 		return -1;
+	int32 cookie = 0;
+	thread_info thread;
+	compositor = helpers = 0;
+	while (get_next_thread_info(server, &cookie, &thread) == B_OK) {
+		if (!strcmp(thread.name, "compositor"))
+			compositor += thread.user_time + thread.kernel_time;
+		else if (!strcmp(thread.name, "compositor helper"))
+			helpers += thread.user_time + thread.kernel_time;
+	}
 	return usage.user_time + usage.kernel_time;
 }
 
@@ -242,13 +251,17 @@ idle_cpu(const char* name)
 {
 	snooze(3000000);
 	bigtime_t start = system_time();
-	bigtime_t before = server_cpu();
+	bigtime_t worker, helpers, workerEnd, helpersEnd;
+	bigtime_t before = server_cpu(worker, helpers);
 	snooze(3000000);
-	bigtime_t after = server_cpu();
+	bigtime_t after = server_cpu(workerEnd, helpersEnd);
 	if (before < 0 || after < before)
 		return false;
-	printf("%s: app_server used %.2f%% of one CPU\n", name,
-		100.0 * (after - before) / (system_time() - start));
+	double percent = 100.0 / (system_time() - start);
+	printf("%s: app_server used %.2f%% of one CPU\n", name, percent * (after - before));
+	if (workerEnd >= worker && helpersEnd >= helpers)
+		printf("  compositor %.2f%%, helpers %.2f%% of one CPU\n",
+			percent * (workerEnd - worker), percent * (helpersEnd - helpers));
 	return true;
 }
 

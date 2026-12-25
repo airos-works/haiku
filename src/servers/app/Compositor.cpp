@@ -31,7 +31,7 @@
 #include "WindowShape.h"
 #include "compositor/BackdropBlur.h"
 #include "compositor/DirectScan.h"
-#include "compositor/PiCompositor.h"
+#include "compositor/GLESCompositor.h"
 #include "compositor/VulkanCompositor.h"
 
 
@@ -142,15 +142,19 @@ Compositor::InitCheck() const
 
 
 bool
-Compositor::HasGPU(bool* direct, bool* gles)
+Compositor::HasGPU(bool* direct, bool* gles, CompositorStats* stats)
 {
 	BAutolock locker(fLock);
 	if (direct != NULL)
 		*direct = fLastDirect;
-	bool pi = fPi && !fPi->Failed();
+	bool glesBackend = fGLES && !fGLES->Failed();
 	if (gles)
-		*gles = pi;
-	return fGPU != NULL || pi;
+		*gles = glesBackend;
+	if (stats) {
+		*stats = fStats;
+		stats->resident = fGLES ? fGLES->ResidentBytes() : fGPU ? fGPU->ResidentBytes() : 0;
+	}
+	return fGPU != NULL || glesBackend;
 }
 
 
@@ -248,7 +252,7 @@ Compositor::ScreenTaken()
 {
 	// Discard a frame awaiting retrace. ScreenReleased redraws everything.
 	BAutolock _(fLock);
-	fPendingPresent.MakeEmpty();
+	_DiscardPending();
 	fBlurredPanel = BRect();
 	fOverview.Cancel();
 	fTransition.Cancel();
@@ -261,7 +265,7 @@ void
 Compositor::DisplaysChanged()
 {
 	BAutolock locker(fLock);
-	fPendingPresent.MakeEmpty();
+	_DiscardPending();
 	fPendingRetrace = -1;
 	fCheckDirect = fLastDirect = false;
 	fNextDirectPoll = 0;
@@ -302,17 +306,19 @@ Compositor::_Run()
 	if (fUseGPU) {
 		BString path;
 		fDesktop->HWInterface()->GetAccelerantPath(path);
-		if (path.EndsWith("/rpi_display.accelerant")) {
-			PiCompositor* pi = new(std::nothrow) PiCompositor;
-			if (pi && pi->Init()) {
+		bool buffered = path.EndsWith("/rk3588_display.accelerant");
+		if (buffered || path.EndsWith("/rpi_display.accelerant")) {
+			GLESCompositor* glesBackend = new(std::nothrow) GLESCompositor;
+			if (glesBackend && glesBackend->Init(buffered)) {
 				BAutolock locker(fLock);
-				fPi = pi;
-				debug_printf("app_server: V3D GLES compositor ready\n");
+				fGLES = glesBackend;
+				debug_printf("app_server: %s GLES compositor ready\n",
+					buffered ? "buffered" : "V3D");
 			} else
-				delete pi;
+				delete glesBackend;
 		}
 	}
-	if (fUseGPU && !fPi) {
+	if (fUseGPU && !fGLES) {
 		VulkanCompositor* gpu = new(std::nothrow) VulkanCompositor;
 		if (gpu != NULL && gpu->Init())
 			_InstallGPU(gpu);
@@ -331,9 +337,9 @@ Compositor::_Run()
 		// client already wakes us more frequently and keeps its own cadence.
 		bigtime_t trimAt = fTrimAt.load();
 		bigtime_t wait = pollInterval;
-		if (fPi && fPi->Pending()) {
+		if (fGLES && fGLES->Pending()) {
 			BRegion repaint;
-			if (fPi->CompletedLate(repaint))
+			if (fGLES->CompletedLate(repaint))
 				Composite(repaint);
 			else
 				wait = std::min<bigtime_t>(wait, 100000);
@@ -357,8 +363,8 @@ Compositor::_Run()
 				fTrimAt = B_INFINITE_TIMEOUT;
 				if (fGPU && !fPendingPresent.CountRects())
 					fGPU->TrimIdle(pollInterval != B_INFINITE_TIMEOUT);
-				if (fPi && !fPi->Failed() && !fPendingPresent.CountRects())
-					fPi->Trim();
+				if (fGLES && !fGLES->Failed() && !fPendingPresent.CountRects())
+					fGLES->Trim();
 			}
 			if (status != B_OK && pollInterval == B_INFINITE_TIMEOUT)
 				continue;
@@ -393,13 +399,13 @@ Compositor::_Run()
 		}
 	}
 	// Tear down EGL on the same thread that made it current.
-	PiCompositor* pi;
+	GLESCompositor* glesBackend;
 	{
 		BAutolock locker(fLock);
-		pi = fPi;
-		fPi = NULL;
+		glesBackend = fGLES;
+		fGLES = NULL;
 	}
-	delete pi;
+	delete glesBackend;
 }
 
 
@@ -431,7 +437,7 @@ Compositor::_FallbackToCPU()
 	_RetireGPU(fGPU);
 	fGPU = NULL;
 	fTrimAt = B_INFINITE_TIMEOUT;
-	fPendingPresent.MakeEmpty();
+	_DiscardPending();
 	fPendingRetrace = -1;
 	fCheckDirect = fLastDirect = fTryScanout = false;
 	fBlurredPanel = BRect();
@@ -589,6 +595,7 @@ Compositor::_TrimDirectDamage(Window* window, int32 workspace, BRegion& pixels)
 		clipping_rect r = visible.RectAtInt(i);
 		DirectScan::Rect clip = {uint32(r.left), uint32(r.top),
 			uint32(r.right - r.left + 1), uint32(r.bottom - r.top + 1)};
+		fStats.compared += uint64(clip.width) * clip.height * 4;
 		DirectScan::Rect dirty = VulkanCompositor::CompareRows(target->Bits(),
 			target->BytesPerRow(), buffer.Bits(), buffer.BytesPerRow(), clip);
 		pixels.Exclude(visible.RectAt(i));
@@ -650,6 +657,12 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 	bool defer = (buffered || check) && simple && pollInterval && fNextDirectPoll != 0
 		&& system_time() < fNextDirectPoll + (buffered && damage.CountRects()
 			? kFrameInterval : 0);
+	// Stagger large idle mirror comparisons. Never limit a synchronous
+	// capture, an active writer, or the damage already queued by a view.
+	bool stagger = buffered && simple && !defer && pollInterval
+		&& system_time() - fLastDirectChange > kQuietAfter;
+	if (stagger)
+		fLowerHalf = !fLowerHalf;
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
 	for (Window* window = windows.LastWindow(); window != NULL;
@@ -695,6 +708,18 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 			// A move exposes stale pixels in the mirror. They will be
 			// repainted anyway and do not imply the client is active.
 			pixels.Exclude(&damage);
+			if (stagger) {
+				BRect half = window->DirectRegion().Frame();
+				int32 height = half.IntegerHeight() + 1;
+				if (int64(half.IntegerWidth() + 1) * height >= 1024 * 1024 && height >= 2) {
+					if (fLowerHalf)
+						half.top += height / 2;
+					else
+						half.bottom = half.top + height / 2 - 1;
+					BRegion band(half);
+					pixels.IntersectWith(&band);
+				}
+			}
 			if (!pixels.CountRects())
 				continue;
 			changed |= _TrimDirectDamage(window, workspace, pixels);
@@ -801,6 +826,27 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* drew, sem_id* retrac
 }
 
 
+void
+Compositor::_RecordFrame(bigtime_t start, bool gpu)
+{
+	uint64 elapsed = system_time() - start;
+	fStats.lastMicros = elapsed;
+	fStats.totalMicros += elapsed;
+	fStats.maxMicros = std::max(fStats.maxMicros, elapsed);
+	if (elapsed > uint64(kFrameInterval))
+		fStats.overBudget++;
+	if (gpu) {
+		fStats.gpuFrames++;
+		fStats.uploaded += fGLES ? fGLES->Uploaded() : fGPU->Uploaded();
+		if (fTransition.Sliding())
+			fStats.gpuSlides++;
+	} else {
+		fStats.cpuFrames++;
+		fStats.fallback[fReason]++;
+	}
+}
+
+
 /*!	The window lock must be held at least for reading. */
 void
 Compositor::_Composite(const BRegion& damage, bool useGPU)
@@ -823,6 +869,11 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		return;
 	}
 
+	bigtime_t start = system_time();
+	bool accelerated = false;
+	if (useGPU)
+		fReason = fGPU || (fGLES && !fGLES->Failed())
+			? CompositorStats::kEffects : CompositorStats::kUnavailable;
 	BRegion remaining(damage);
 	BRegion bounds((BRect)target->Bounds());
 	remaining.IntersectWith(&bounds);
@@ -851,7 +902,9 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 					return;
 				}
 				fOverview.Draw(target, windows, update, NULL, commands);
-			}
+			} else
+				accelerated = true;
+			_RecordFrame(start, accelerated);
 			if (!fPendingPresent.CountRects())
 				interface->InvalidateRegion(update);
 			interface->UnlockParallelAccess();
@@ -864,6 +917,12 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		remaining = screenDamage = bounds;
 	}
 
+	if (useGPU && fGLES && find_thread(NULL) == fThread
+		&& fTransition.WaitingForWorkspace(fDesktop)) {
+		interface->UnlockParallelAccess();
+		Composite(bounds);
+		return;
+	}
 	DesktopTransition::ScaledLayers scaled;
 	fTransition.Prepare(fDesktop, target, screenDamage, scaled);
 	_PrepareDesktop(screenDamage, (BRect)target->Bounds(), scaled);
@@ -952,13 +1011,19 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 	} else if (glass.empty() && fTransition.Active())
 		fTransition.ExcludeCovered(remaining, scaled);
 	_BuildLayers(target, remaining, glass.empty() ? NULL : &glass);
-	if (useGPU && fPi && !fPi->Failed() && !fTransition.Active() && scaled.empty()
+	if (useGPU && fGLES && !fGLES->Failed()
+		&& (!fTransition.Active() || fTransition.Sliding()) && scaled.empty()
 		&& !panel && glass.empty() && !fSnapPreview.IsValid()
-		&& _DrawPi(screenDamage)) {
-		fPendingPresent = screenDamage;
-		fPendingRetrace = -1;
+		&& _DrawGLES(screenDamage)) {
+		accelerated = true;
+		if (!fGLES->Buffered()) {
+			fPendingPresent = screenDamage;
+			fPendingRetrace = -1;
+		} else
+			fLastDirect = false;
 		fTrimAt = system_time() + kIdleTrimDelay;
 	} else if (useGPU && fGPU && _DrawVulkan(cropped ? publish : screenDamage, scaled)) {
+		accelerated = true;
 		if (cropped)
 			screenDamage = publish;
 	} else {
@@ -977,6 +1042,7 @@ Compositor::_Composite(const BRegion& damage, bool useGPU)
 		_DrawGlassBands(screenDamage, remaining, scaled);
 		_DrawSnapPreview(target, NULL);
 	}
+	_RecordFrame(start, accelerated);
 	if (!fPendingPresent.CountRects())
 		interface->InvalidateRegion(screenDamage);
 
@@ -1132,7 +1198,7 @@ Compositor::ToggleDesktop()
 	fDesktopShown = showing;
 	fDesktopFrom = from;
 	fDesktopStart = system_time();
-	fPendingPresent.MakeEmpty();
+	_DiscardPending();
 	_RedrawScreen();
 	return true;
 }
@@ -1527,6 +1593,16 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 }
 
 
+void
+Compositor::_DiscardPending()
+{
+	if (fPendingPresent.CountRects()) {
+		fStats.discarded++;
+		fPendingPresent.MakeEmpty();
+	}
+}
+
+
 /*!	The window lock and fLock are held. The scene can change while we
 	wait for retrace. New damage is queued separately for the next frame.
 	Only publish to the very same framebuffer we imported before the wait.
@@ -1536,10 +1612,12 @@ Compositor::_PresentPending()
 {
 	if (fPendingPresent.CountRects() == 0)
 		return;
+	if (fDesktop->IsDirectScreenLocked()) {
+		_DiscardPending();
+		return;
+	}
 	BRegion damage(fPendingPresent);
 	fPendingPresent.MakeEmpty();
-	if (fDesktop->IsDirectScreenLocked())
-		return;
 
 	HWInterface* interface = fDesktop->HWInterface();
 	bool presented = false;
@@ -1547,9 +1625,9 @@ Compositor::_PresentPending()
 		RenderingBuffer* front = interface->FrontBuffer();
 		uint32 generation;
 		sem_id retrace = -1;
-		if (fPi && front && find_thread(NULL) == fThread
+		if (fGLES && front && find_thread(NULL) == fThread
 			&& interface->CanPresentDirect(generation, true, damage, NULL)
-			&& fPi->Present(damage, generation, front->BytesPerRow())) {
+			&& fGLES->Present(damage, generation, front->BytesPerRow())) {
 			presented = true;
 			interface->PresentedDirect(damage);
 			if (++fDirectFrames == 1 || fDirectFrames % 600 == 0)
@@ -1582,6 +1660,8 @@ Compositor::_PresentPending()
 	// Rebuild the affected area from the windows, never from a stale mirror.
 	fLastDirect = presented;
 	if (!presented) {
+		fStats.discarded++;
+		fReason = CompositorStats::kPresent;
 		if (fGPU && fGPU->Failed()) {
 			_FallbackToCPU();
 			return;
@@ -1765,7 +1845,7 @@ Compositor::SwitchWorkspace(int32 destination)
 	BRegion remaining(bounds);
 	_BuildLayers(snapshot, remaining);
 	_DrawBands(bounds);
-	fPendingPresent.MakeEmpty();
+	_DiscardPending();
 	Composite(bounds);
 }
 
@@ -1796,7 +1876,7 @@ Compositor::AnimateWindow(Window* window, bool restoring, bool lifecycle)
 	fTransition.StartWindow(fDesktop, window, restoring, lifecycle);
 	RenderingBuffer* target = fDesktop->HWInterface()->DrawingBuffer();
 	if (target != NULL && (previous || fTransition.Active())) {
-		fPendingPresent.MakeEmpty();
+		_DiscardPending();
 		Composite(BRegion((BRect)target->Bounds()));
 	}
 }
@@ -2147,13 +2227,17 @@ Compositor::_DrawShadow(const BandTarget& target, Window* window,
 // Keep GL on its context thread. In particular, a synchronous airShot
 // capture can force a CPU redraw while a frame is waiting for retrace.
 bool
-Compositor::_DrawPi(const BRegion& damage)
+Compositor::_DrawGLES(const BRegion& damage)
 {
+	fReason = find_thread(NULL) != fThread
+		? CompositorStats::kSynchronous : CompositorStats::kDisplay;
 	if (find_thread(NULL) != fThread || damage.CountRects() > 256
 		|| WindowShape::ShadowMargin() != 15)
 		return false;
-	uint32 generation;
-	if (!fDesktop->HWInterface()->CanPresentDirect(generation, false, damage, NULL))
+	GLESCompositor& gpu = *fGLES;
+	uint32 generation = 0;
+	if (!gpu.Buffered()
+		&& !fDesktop->HWInterface()->CanPresentDirect(generation, false, damage, NULL))
 		return false;
 
 	uint64 pixels = 0;
@@ -2164,22 +2248,61 @@ Compositor::_DrawPi(const BRegion& damage)
 	// Bound both rendering and uploads. A full 4K texture upload on
 	// V3D can hold the desktop lock longer than a workspace animation.
 	const int64 maxPixels = 1920 * 1080;
-	if (pixels < 128 * 128 || pixels > maxPixels)
+	fReason = CompositorStats::kSize;
+	bool slide = fTransition.Sliding();
+	if (!slide && (pixels < 128 * 128 || pixels > maxPixels))
 		return false;
-	for (size_t i = 0; i < fBandLayerCount; i++) {
+	// After slow workspace setup, avoid a cold multi-megabyte upload
+	// when the slide is already due to finish.
+	if (slide && pixels > maxPixels && fTransition.SlideOverdue())
+		return false;
+	for (size_t i = 0; !slide && i < fBandLayerCount; i++) {
 		const Layer& layer = *fLayers[i];
 		if (!layer.region.CountRects())
 			continue;
 		const WindowBuffer& buffer = layer.window->BufferInterface()->Buffer();
 		BRect crop = layer.region.Frame();
-		if (buffer.HasScreenLayout()
-			|| int64(crop.IntegerWidth() + 1) * (crop.IntegerHeight() + 1) > maxPixels)
+		if (buffer.HasScreenLayout()) {
+			fReason = CompositorStats::kDirectClient;
+			return false;
+		}
+		if (int64(crop.IntegerWidth() + 1) * (crop.IntegerHeight() + 1) > maxPixels)
 			return false;
 	}
 
-	PiCompositor& gpu = *fPi;
-	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), generation)
-		|| !gpu.Fill(*fBandBackground, fBandColor))
+	// A slide can upload a large outgoing snapshot. Check the incoming
+	// buffers first so a busy painter never wastes that transfer. Never
+	// wait for a second window while holding the first window's lock.
+	struct SlideLocks {
+		std::vector<WindowBufferHWInterface*> held;
+		~SlideLocks()
+		{
+			for (WindowBufferHWInterface* interface : held)
+				interface->UnlockExclusiveAccess();
+		}
+	} locks;
+	if (slide) {
+		locks.held.reserve(fBandLayerCount);
+		for (size_t i = 0; i < fBandLayerCount; i++) {
+			const Layer& layer = *fLayers[i];
+			if (!layer.region.CountRects())
+				continue;
+			WindowBufferHWInterface* interface = layer.window->BufferInterface();
+			if (!interface->TryLockExclusiveAccess()) {
+				fReason = CompositorStats::kBusy;
+				return false;
+			}
+			locks.held.push_back(interface);
+		}
+	}
+
+	fReason = CompositorStats::kRender;
+	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), generation))
+		return false;
+	if (slide && !fTransition.DrawSlide(gpu))
+		return false;
+	gpu.SetOffset(fTransition.Offset());
+	if (!gpu.Fill(*fBandBackground, fBandColor))
 		return false;
 	for (size_t i = fBandLayerCount; i-- > 0;) {
 		const Layer& layer = *fLayers[i];
@@ -2196,37 +2319,83 @@ Compositor::_DrawPi(const BRegion& damage)
 			continue;
 
 		WindowBufferHWInterface* interface = layer.window->BufferInterface();
-		if (!interface->TryLockExclusiveAccess())
+		if (!slide && !interface->TryLockExclusiveAccess()) {
+			fReason = CompositorStats::kBusy;
 			return false;
+		}
+		// Layers are consumed in reverse lock order. Release each as
+		// soon as its pixels have been copied into the GL command stream.
+		if (slide)
+			locks.held.pop_back();
 		const WindowBuffer& buffer = interface->Buffer();
 		BRect frame = buffer.Frame();
-		BRect changed;
-		uint64 base;
-		uint64 revision = interface->TakeChanges(base, changed);
-		BRect crop;
-		if (int64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1) > maxPixels) {
-			crop = layer.region.Frame() & frame;
-			crop.OffsetBy(-frame.left, -frame.top);
-		}
-		bool uploaded = buffer.InitCheck() == B_OK && frame.IsValid()
-			&& gpu.Surface(buffer.Area(), frame, buffer.PixelAt(frame.left, frame.top),
-				buffer.BytesPerRow(), revision, base, changed, crop);
-		interface->UnlockExclusiveAccess();
-		if (!uploaded || !gpu.Window(layer.clear, layer.alpha, true))
+		struct Unlock {
+			WindowBufferHWInterface* interface;
+			~Unlock() { interface->UnlockExclusiveAccess(); }
+		} unlock = {interface};
+		if (buffer.InitCheck() != B_OK || !frame.IsValid())
 			return false;
-		if (layer.edge.CountRects()) {
-			for (const WindowShape::Corner& corner : shape.Corners()) {
-				BRegion part(corner.frame);
-				part.IntersectWith(&layer.edge);
-				if (part.CountRects() && !gpu.Corner(part, layer.alpha, corner.frame,
-						corner.kind, WindowShape::CoverageFor(corner.radius)))
-					return false;
+		BRect changed, retained;
+		uint64 base = 0;
+		uint64 revision = buffer.HasScreenLayout() ? 0
+			: interface->TakeChanges(base, changed, &retained);
+		const void* bits = buffer.PixelAt(frame.left, frame.top);
+		BRect visible = layer.region.Frame() & frame;
+		if (!visible.IsValid())
+			return false;
+		visible.OffsetBy(-frame.left, -frame.top);
+		bool large = int64(frame.IntegerWidth() + 1) * (frame.IntegerHeight() + 1) > maxPixels;
+
+		auto draw = [&](int64 key, BRect crop) {
+			BRegion clip(crop.IsValid() ? crop.OffsetByCopy(frame.LeftTop()) : frame);
+			BRegion part(layer.region);
+			part.IntersectWith(&clip);
+			if (!part.CountRects())
+				return true;
+			// A single narrow strip of wallpaper or a window border
+			// should not force a full tile transfer on the first frame.
+			if (slide && large)
+				crop = part.Frame().OffsetByCopy(-frame.left, -frame.top);
+			if (!gpu.Surface(key, frame, bits, buffer.BytesPerRow(), revision,
+					base, changed, crop, &retained))
+				return false;
+			part = layer.clear;
+			part.IntersectWith(&clip);
+			if (!gpu.Window(part, layer.alpha, true))
+				return false;
+			if (layer.edge.CountRects()) {
+				for (const WindowShape::Corner& corner : shape.Corners()) {
+					part.Set(corner.frame);
+					part.IntersectWith(&layer.edge);
+					part.IntersectWith(&clip);
+					if (part.CountRects() && !gpu.Corner(part, layer.alpha, corner.frame,
+							corner.kind, WindowShape::CoverageFor(corner.radius)))
+						return false;
+				}
 			}
-		}
-		if (!gpu.Window(layer.opaque, layer.alpha))
+			part = layer.opaque;
+			part.IntersectWith(&clip);
+			return gpu.Window(part, layer.alpha);
+		};
+		if (slide && large) {
+			// Separate these tiles from normal windows and outgoing snapshots.
+			// Screen-layout clients can write concurrently, so revision zero
+			// always refreshes their visible tiles.
+			const int32 tile = 1024;
+			for (int32 y = int32(visible.top) / tile; y * tile <= visible.bottom; y++) {
+				for (int32 x = int32(visible.left) / tile; x * tile <= visible.right; x++) {
+					int64 key = (int64(1) << 61) | (int64(buffer.Area()) << 24)
+						| (y << 12) | x;
+					BRect crop(x * tile, y * tile, (x + 1) * tile - 1, (y + 1) * tile - 1);
+					if (!draw(key, crop & frame.OffsetToCopy(0, 0)))
+						return false;
+				}
+			}
+		} else if (!draw(interface->TextureKey(), large ? visible : BRect()))
 			return false;
 	}
-	return gpu.Finish();
+	return gpu.Finish() && (!gpu.Buffered()
+		|| gpu.Present(damage, generation, fBandTarget->BytesPerRow(), fBandTarget->Bits()));
 }
 
 
@@ -2237,6 +2406,7 @@ bool
 Compositor::_DrawVulkan(const BRegion& damage,
 	const DesktopTransition::ScaledLayers& scaled)
 {
+	fReason = CompositorStats::kSize;
 	typedef VulkanCompositor GPU;
 	GPU& gpu = *fGPU;
 	uint64 pixels = 0;
@@ -2254,6 +2424,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 	if (pixels < 256 * 256 && !needsBlur && fPolled.empty())
 		return false;
 
+	fReason = CompositorStats::kRender;
 	// DrawingEngine takes parallel access when painting. Keep the window
 	// stable until the queue fence, including early returns on a failed draw.
 	struct SampledWindows {
@@ -2267,6 +2438,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		}
 	} sampled;
 
+	uint64 padding = 0;
 	uint64 sources = fTransition.SourcePixels(scaled) + (fSnapPreview.IsValid() ? 1 : 0);
 	BPoint offset = fTransition.Offset();
 	for (size_t i = 0; i < fBandLayerCount; i++) {
@@ -2293,10 +2465,18 @@ Compositor::_DrawVulkan(const BRegion& damage,
 			interface->UnlockExclusiveAccess();
 		}
 		sources += size;
+		if (!buffer.HasScreenLayout() && size >= 256 * 256)
+			padding += uint64(GPU::Extent(frame.IntegerWidth() + 1)) * GPU::Extent(height) - size;
 	}
 
-	if (!gpu.FitsDesktopFrame(pixels, sources)
-		|| !gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, needsBlur))
+	bool reserve = !gpu.IsV3D() && gpu.FitsSources(sources + padding);
+	if (reserve)
+		sources += padding;
+	if (!gpu.FitsDesktopFrame(pixels, sources)) {
+		fReason = CompositorStats::kSize;
+		return false;
+	}
+	if (!gpu.Begin(fBandTarget->Width(), fBandTarget->Height(), sources, needsBlur))
 		return false;
 
 	auto pixel = [](rgb_color color) -> uint32 {
@@ -2393,23 +2573,34 @@ Compositor::_DrawVulkan(const BRegion& damage,
 			break;
 		}
 		uint64 revision = 0;
+		uint32 height = frame.IntegerHeight() + 1;
+		slot = layer.sharedSlot;
+		bool padded = reserve && !slot && !buffer.HasScreenLayout()
+			&& uint64(surface.pitch) * height >= 256 * 256;
+		GPU::PresentRect retained = {};
 		if (!buffer.HasScreenLayout()) {
-			uint64 base;
-			BRect dirty;
-			revision = interface->TakeChanges(base, dirty);
+			BRect dirty, keep;
+			revision = interface->TakeChanges(changes.base, dirty, padded ? &keep : NULL);
+			if (keep.IsValid()) {
+				retained.width = keep.IntegerWidth() + 1;
+				retained.height = keep.IntegerHeight() + 1;
+			}
 			if (dirty.IsValid()) {
-				changes.base = base;
 				changes.area = {uint32_t(dirty.left), uint32_t(dirty.top),
 					uint32_t(dirty.IntegerWidth() + 1), uint32_t(dirty.IntegerHeight() + 1)};
 			}
 		}
-		slot = layer.sharedSlot;
 		if (slot)
 			surface.pitch = buffer.BytesPerRow() / 4;
-		else if (!gpu.Surface(buffer.Area(), revision, buffer.PixelAt(frame.left, frame.top),
-				surface.pitch, frame.IntegerHeight() + 1, buffer.BytesPerRow(),
-				surface.offset, &changes, polled))
-			return false;
+		else {
+			uint64 key = padded ? (uint64(1) << 60) | interface->TextureKey() : buffer.Area();
+			if (!gpu.Surface(key, revision, buffer.PixelAt(frame.left, frame.top),
+					surface.pitch, height, buffer.BytesPerRow(), surface.offset,
+					&changes, polled, padded ? &retained : NULL))
+				return false;
+			if (padded)
+				surface.pitch = GPU::Extent(surface.pitch);
+		}
 
 		surface.op = GPU::PIXELS;
 		if (!draw(layer.clear, surface, frame))

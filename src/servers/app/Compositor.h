@@ -9,6 +9,7 @@
 #include <atomic>
 #include <vector>
 
+#include <CompositorStats.h>
 #include <GraphicsDefs.h>
 #include <Locker.h>
 #include <OS.h>
@@ -22,7 +23,7 @@
 class Desktop;
 class DirectScan;
 class RenderingBuffer;
-class PiCompositor;
+class GLESCompositor;
 class VulkanCompositor;
 class WindowBuffer;
 class ServerBitmap;
@@ -47,7 +48,8 @@ public:
 								~Compositor();
 
 			status_t			InitCheck() const;
-			bool				HasGPU(bool* direct = NULL, bool* gles = NULL);
+			bool				HasGPU(bool* direct = NULL, bool* gles = NULL,
+									CompositorStats* stats = NULL);
 			void				RequestCacheTrim();
 			bool				CopyBitmap(WindowBuffer& window, const ServerBitmap& bitmap,
 									BPoint source, BRect destination);
@@ -142,6 +144,7 @@ private:
 			bool				_CompositeDamage(bigtime_t* pollInterval = NULL,
 									bool* drew = NULL, sem_id* retrace = NULL);
 			void				_PresentPending();
+			void				_DiscardPending();
 			void				_Composite(const BRegion& damage, bool useGPU = true);
 
 
@@ -164,10 +167,11 @@ private:
 									const DesktopTransition::ScaledLayers& scaled);
 			void				_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 									const std::vector<Glass>* glass = NULL);
-			bool				_DrawPi(const BRegion& damage);
+			bool				_DrawGLES(const BRegion& damage);
 			bool				_DrawVulkan(const BRegion& damage,
 									const DesktopTransition::ScaledLayers& scaled);
 			bool				_FinishVulkan(const BRegion& damage, uint32 commands);
+			void				_RecordFrame(bigtime_t start, bool gpu);
 			void				_DrawBands(const BRegion& damage);
 			void				_DrawNextBands(
 									std::vector<uint8>& shadowColumns);
@@ -209,6 +213,9 @@ private:
 			std::vector<SwitcherSlot> fSwitcherSlots;
 			DesktopTransition	fTransition;
 			BLocker				fLock;
+			CompositorStats		fStats;
+			CompositorStats::Reason fReason = CompositorStats::kUnavailable;
+			bool				fLowerHalf = false;
 
 			BLocker				fDamageLock;
 			BRegion				fDamage;
@@ -262,7 +269,7 @@ private:
 			const void*			fSceneBits;
 			uint32				fSceneWidth;
 			uint32				fSceneHeight;
-			PiCompositor*		fPi = NULL;
+			GLESCompositor*		fGLES = NULL;
 };
 
 

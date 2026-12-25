@@ -387,10 +387,17 @@ status_t
 WindowBufferHWInterface::SetFrame(const BRect& frame)
 {
 	BRect old = fBuffer.Frame();
+	bool valid = fBuffer.InitCheck() == B_OK;
 	if (fBuffer.SetFrame(frame)) {
-		if (old.Size() != frame.Size()) {
+		// A reallocation keeps the upper-left intersection. A release,
+		// allocation failure or layout change breaks that continuity.
+		if (!valid || fBuffer.InitCheck() != B_OK || fBuffer.HasScreenLayout()) {
+			fTextureKey = fBuffer.Area();
 			fChangeBase = 0;
-			fChanges = BRect();
+			fRetained = fChanges = BRect();
+		}
+		if (old.Size() != frame.Size()) {
+			fRetained = fRetained & frame.OffsetToCopy(0, 0);
 			atomic_add64(&fRevision, 1);
 		}
 		_NotifyFrameBufferChanged();
@@ -598,10 +605,16 @@ WindowBufferHWInterface::_Damaged(const BRegion& region)
 // The cache checks the base before using this hint. A failed submission,
 // intervening preview or eviction simply causes a full comparison next time.
 uint64
-WindowBufferHWInterface::TakeChanges(uint64& base, BRect& changed) const
+WindowBufferHWInterface::TakeChanges(uint64& base, BRect& changed, BRect* retained) const
 {
 	BAutolock locker(fChangeLock);
-	base = fChangeBase;
+	BRect bounds = fBuffer.Frame().OffsetToCopy(0, 0);
+	// Callers with a packed surface must revalidate the whole image
+	// after a resize, even if the window returned to its old size.
+	base = retained || fRetained == bounds ? fChangeBase : 0;
+	if (retained)
+		*retained = fRetained;
+	fRetained = bounds;
 	changed = fChanges;
 	fChanges = BRect();
 	fChangeBase = Revision();

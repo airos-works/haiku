@@ -1,0 +1,327 @@
+/*
+ * Copyright 2026, air/OS contributors. Distributed under the MIT License.
+ */
+
+#include <algorithm>
+#include <stdio.h>
+#include <string.h>
+#include <vector>
+
+#include "GLESChecks.h"
+#include "GLESCompositor.h"
+
+
+#define CHECK(condition) do { if (!(condition)) { \
+	fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #condition); return 1; \
+} } while (0)
+
+
+static uint32
+blend(uint32 pixel, uint32 under, uint32 alpha, bool round = true)
+{
+	uint32 result = 0xff000000;
+	for (int shift = 0; shift < 24; shift += 8) {
+		unsigned a = (pixel >> shift) & 255;
+		unsigned b = (under >> shift) & 255;
+		result |= ((a * alpha + b * (255 - alpha) + (round ? 127 : 0)) / 255) << shift;
+	}
+	return result;
+}
+
+
+static int
+check(GLESCompositor& gpu, uint32* output, int pitch)
+{
+	const int width = 320, height = 192;
+	uint32 pixels[128 * 84];
+	BRect frame(39, 22, 159, 105);
+	BRegion layer(frame);
+	BRegion all(BRect(0, 0, width - 1, height - 1));
+	uint8 profile[31], mask[16];
+	memset(profile, 255, sizeof(profile));
+	for (unsigned i = 0; i < 16; i++)
+		mask[i] = i * 17;
+	for (unsigned i = 0; i < 128 * 84; i++)
+		pixels[i] = i * 0x31251975u;
+	for (int pass = 0; pass < 5; pass++) {
+		BRect edit(5, 6, 7, 6);
+		if (pass == 1)
+			pixels[6 * 128 + 5] = 0x9d792566;
+		BRegion damage(all);
+		if (pass == 1)
+			damage.Set(edit.OffsetByCopy(frame.LeftTop()));
+		else if (pass == 2)
+			damage.Exclude(BRect(85, 24, 95, 55));
+		memset(output, 0x5a, pitch * height * 4);
+		CHECK(gpu.Begin(width, height, 1));
+		CHECK(gpu.Fill(all, {37, 83, 171, 255}));
+		CHECK(gpu.Surface(1, frame, pixels, 128 * 4, pass ? 2 : 1, 1, edit));
+		if (pass == 4)
+			CHECK(gpu.Window(layer, 255));
+		else
+			CHECK(gpu.Window(layer, 193, pass > 1));
+		BRect shadow(160, 110, 240, 166);
+		CHECK(gpu.Shadow(BRegion(shadow), profile, &shadow, 1, 68, {}, false));
+		BRect corner(39, 22, 42, 25);
+		if (pass < 4)
+			CHECK(gpu.Corner(BRegion(corner), 255, corner, pass, mask));
+		CHECK(gpu.Finish());
+		CHECK(!gpu.Present(damage, 2, pitch * 4, output));
+		CHECK(gpu.Present(damage, 1, pitch * 4, output));
+		for (int y = 0; y < height; y++) {
+			for (int x = 0; x < pitch; x++) {
+				uint32 expected = 0x5a5a5a5a;
+				if (damage.Contains(x, y)) {
+					expected = 0xff2553ab;
+					if (frame.Contains(BPoint(x, y))) {
+						uint32 p = pixels[(y - 22) * 128 + (x - 39)];
+						uint32 alpha = pass > 1 ? 193 * (p >> 24) / 255 : 193;
+						expected = pass == 4 ? p : blend(p, expected, alpha);
+						if (pass < 4 && corner.Contains(BPoint(x, y))) {
+							int u = (pass & 1) ? 42 - x : x - 39;
+							int v = (pass & 2) ? 25 - y : y - 22;
+							expected = blend(p, expected, mask[v * 4 + u]);
+						}
+					}
+					if (shadow.Contains(BPoint(x, y)))
+						expected = blend(0, expected, 68, false);
+				}
+				if (expected != output[y * pitch + x]) {
+					fprintf(stderr, "Pass %d, %d,%d: expected %08x, saw %08x\n",
+						pass, x, y, expected, output[y * pitch + x]);
+					return 1;
+				}
+			}
+		}
+	}
+	// Move a same-sized crop across a padded source without changing
+	// its key. Revision zero must refresh even the second crop.
+	for (int x : {3, 57}) {
+		BRect crop(39 + x, 32, 39 + x + 47, 71);
+		BRegion region(crop);
+		CHECK(gpu.Begin(width, height, 1));
+		CHECK(gpu.Surface(1, crop, pixels + 10 * 128 + x, 128 * 4, 0, 0, BRect()));
+		CHECK(gpu.Window(region, 255));
+		CHECK(gpu.Finish());
+		CHECK(gpu.Present(region, 1, pitch * 4, output));
+		for (int y = 0; y < 40; y++) {
+			CHECK(memcmp(output + (32 + y) * pitch + 39 + x,
+				pixels + (10 + y) * 128 + x, 48 * 4) == 0);
+		}
+	}
+	// Keep the same area through a move, a partial reveal, an edit
+	// outside the cached crop, a one-pixel update and an origin change.
+	const uint32 expectedBytes[] = {48 * 40 * 4, 0, 0, 0, 4, 48 * 40 * 4};
+	for (int pass = 0; pass < 6; pass++) {
+		BRect crop(3, 10, 50, 49);
+		if (pass == 2)
+			crop.InsetBy(8, 8);
+		if (pass == 5)
+			crop.OffsetBy(54, 0);
+		BRect view = frame.OffsetByCopy(pass * 7, pass * 2);
+		BRect dest = crop.OffsetByCopy(view.LeftTop());
+		BRegion region(dest);
+		uint64 revision = pass < 3 ? 4 : pass == 3 ? 5 : 6;
+		int editX = pass == 3 ? 70 : 30;
+		BRect edit(editX, 20, editX, 20);
+		if (pass == 3 || pass == 4)
+			pixels[20 * 128 + editX] ^= 0x35aa99;
+		CHECK(gpu.Begin(width, height, 1));
+		CHECK(gpu.Surface(2, view, pixels, 128 * 4, revision, revision - 1, edit, crop));
+		CHECK(gpu.Uploaded() == expectedBytes[pass]);
+		CHECK(gpu.Window(region, 255));
+		CHECK(gpu.Finish());
+		CHECK(gpu.Present(region, 1, pitch * 4, output));
+		for (int y = 0; y <= crop.IntegerHeight(); y++) {
+			CHECK(memcmp(output + (int(dest.top) + y) * pitch + int(dest.left),
+				pixels + (int(crop.top) + y) * 128 + int(crop.left),
+				(crop.IntegerWidth() + 1) * 4) == 0);
+		}
+	}
+	gpu.Trim();
+	printf("PASS resident crop, zero-byte move and four-byte edit at pitch %d\n", pitch * 4);
+	printf("PASS pitch %d, layers, cached edits, masks, shadows, clipping and guards\n",
+		pitch * 4);
+	return 0;
+}
+
+
+// At 200% these are the backing sizes of the wide and tall resize
+// cases. Exercise the 4K crops even when no HDMI display is connected.
+static int
+check_resize(GLESCompositor& gpu, uint32* output)
+{
+	const int width = 3840, height = 2160;
+	BRect screen(0, 0, width - 1, height - 1);
+	std::vector<uint32> pixels(6144 * 512);
+	for (int pass = 0; pass < 12; pass++) {
+		bool tall = pass % 2 != 0;
+		int pitch = tall ? 512 : 6144;
+		BRect frame(80, 80, 80 + pitch - 1, 80 + (tall ? 6144 : 512) - 1);
+		BRect visible = frame & screen;
+		BRect crop = visible.OffsetToCopy(0, 0);
+		BRegion damage(visible);
+		// Alternate a resize and an in-place repaint of the same crop.
+		for (int step = 0; step < 2; step++) {
+			uint32 color = step == 0 ? 0xffe31f2a : 0xff2a1fe3;
+			std::fill(pixels.begin(), pixels.end(), color);
+			uint64 revision = 10 + pass * 2 + step;
+			CHECK(gpu.Begin(width, height, 2));
+			CHECK(gpu.Surface(5, frame, pixels.data(), pitch * 4, revision,
+				step ? revision - 1 : 0, frame.OffsetToCopy(0, 0), crop));
+			CHECK(gpu.Window(damage, 255));
+			CHECK(gpu.Finish());
+			CHECK(gpu.Present(damage, 2, width * 4, output));
+			for (int y = 80; y <= visible.bottom; y++) {
+				CHECK(memcmp(output + y * width + 80, pixels.data(),
+					(crop.IntegerWidth() + 1) * 4) == 0);
+			}
+		}
+	}
+	puts("PASS 4K wide and tall crops, including in-place repaints");
+	return 0;
+}
+
+
+// Sweep every input byte and pixel alpha over the light and dark panel
+// colors. Rounding a normalized mix on V3D can miss by one channel level.
+static int
+check_ramp(GLESCompositor& gpu, uint32* output)
+{
+	const int size = 256;
+	BRect frame(0, 0, size - 1, size - 1);
+	BRegion all(frame);
+	std::vector<uint32> pixels(size * size);
+	for (uint32 a = 0; a < size; a++) {
+		for (uint32 x = 0; x < size; x++)
+			pixels[a * size + x] = (a << 24) | (x << 16) | ((255 - x) << 8) | (x ^ a);
+	}
+
+	for (uint8 gray : {216, 53}) {
+		for (uint8 opacity : {255, 193}) {
+			CHECK(gpu.Begin(size, size, 1));
+			CHECK(gpu.Fill(all, {gray, gray, gray, 255}));
+			CHECK(gpu.Surface(2, frame, pixels.data(), size * 4, 1, 0, BRect()));
+			CHECK(gpu.Window(all, opacity, true));
+			CHECK(gpu.Finish());
+			CHECK(gpu.Present(all, 1, size * 4, output));
+			for (int i = 0; i < size * size; i++) {
+				uint32 alpha = (pixels[i] >> 24) * opacity / 255;
+				uint32 expected = blend(pixels[i], gray * 0x010101, alpha);
+				if (output[i] != expected) {
+					fprintf(stderr, "Panel %u opacity %u pixel %08x: expected %08x, saw %08x\n",
+						gray, opacity, pixels[i], expected, output[i]);
+					return 1;
+				}
+			}
+		}
+	}
+	gpu.Trim();
+	puts("PASS light and dark panel ramps, 262144 pixels");
+	return 0;
+}
+
+
+// Exercise slack, GPU-to-GPU growth, shrink and a discontinuous revision.
+static int
+check_growth(GLESCompositor& gpu, uint32* output)
+{
+	const int sizes[][2] = {{90, 70}, {91, 80}, {145, 87}, {88, 60}, {90, 70}, {90, 70}};
+	uint32 pixels[160 * 96];
+	BRect previous;
+	for (int pass = 0; pass < 6; pass++) {
+		int w = sizes[pass][0], h = sizes[pass][1];
+		BRect frame(0, 0, w - 1, h - 1);
+		BRegion region(frame);
+		BRect keep = pass == 5 ? BRect() : frame & previous;
+		BRect edit(3, 4, 3, 4);
+		uint64 bytes = 0;
+		for (int y = 0; y < h; y++) {
+			for (int x = 0; x < w; x++) {
+				if (!keep.Contains(BPoint(x, y)) || (x == 3 && y == 4)) {
+					pixels[y * 160 + x] = 0xff234100 + y + x + pass;
+					bytes += 4;
+				}
+			}
+		}
+		CHECK(gpu.Begin(160, 96, 1));
+		CHECK(gpu.Surface(18, frame, pixels, 160 * 4, 2 + pass,
+			pass == 5 ? 1 : 1 + pass, edit, BRect(), &previous));
+		CHECK(gpu.Uploaded() == bytes);
+		CHECK(gpu.Window(region, 255) && gpu.Finish());
+		CHECK(gpu.Present(region, 1, 160 * 4, output));
+		for (int y = 0; y < h; y++)
+			CHECK(memcmp(output + y * 160, pixels + y * 160, w * 4) == 0);
+		previous = frame;
+	}
+	puts("PASS retained resize, exposed strips, one edit and stale revision");
+	return 0;
+}
+
+
+// Cross both tile seams, in both directions. The incoming layer is drawn
+// in workspace coordinates. The second frame reuses both textures.
+static int
+check_slide(GLESCompositor& gpu, uint32* output)
+{
+	const int width = 1217, height = 1039, pitch = 1232;
+	BRect frame(0, 0, width - 1, height - 1);
+	std::vector<uint32> source(pitch * height);
+	for (int y = 0; y < height; y++) {
+		for (int x = 0; x < width; x++)
+			source[y * pitch + x] = 0xff000000 | (y * width + x);
+	}
+	for (BPoint travel : {BPoint(width, 0), BPoint(-width, 0),
+			BPoint(0, height), BPoint(0, -height)}) {
+		BPoint origin(travel.x == 0 ? 0 : travel.x > 0 ? -91 : 91,
+			travel.y == 0 ? 0 : travel.y > 0 ? -11 : 11);
+		BPoint offset = origin + travel;
+		for (int pass = 0; pass < 2; pass++) {
+			CHECK(gpu.Begin(width, height, 3));
+			CHECK(gpu.Slide(source.data(), pitch * 4, 31, origin));
+			if (pass == 0 && travel == BPoint(width, 0))
+				CHECK(gpu.Uploaded() == uint64(width - 91) * height * 4);
+			gpu.SetOffset(offset);
+			BRegion incoming(frame & frame.OffsetByCopy(-offset.x, -offset.y));
+			CHECK(gpu.Surface(9, frame, source.data(), pitch * 4, 22, 0, BRect()));
+			CHECK(gpu.Window(incoming, 255));
+			CHECK(pass == 0 || gpu.Uploaded() == 0);
+			CHECK(gpu.Finish());
+			CHECK(gpu.Present(BRegion(frame), 3, pitch * 4, output));
+			for (int y = 0; y < height; y++) {
+				for (int x = 0; x < width; x++) {
+					int sx = (x - int(origin.x) + width) % width;
+					int sy = (y - int(origin.y) + height) % height;
+					CHECK(output[y * pitch + x] == source[sy * pitch + sx]);
+				}
+			}
+		}
+	}
+	puts("PASS translated workspace tiles on both axes and zero-byte redraw");
+	return 0;
+}
+
+
+int
+test_gles(bool buffered)
+{
+	void* bits;
+	area_id area = create_area("GLES compositor test", &bits, B_ANY_ADDRESS,
+		3840 * 2160 * 4, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+	CHECK(area >= 0);
+	{
+		GLESCompositor gpu;
+		if (!gpu.Init(buffered)) {
+			fprintf(stderr, "No compatible GLES compositor\n");
+			return 77;
+		}
+		CHECK(check(gpu, (uint32*)bits, 333) == 0);
+		CHECK(check(gpu, (uint32*)bits, 512) == 0);
+		CHECK(check_ramp(gpu, (uint32*)bits) == 0);
+		CHECK(check_growth(gpu, (uint32*)bits) == 0);
+		CHECK(check_slide(gpu, (uint32*)bits) == 0);
+		CHECK(check_resize(gpu, (uint32*)bits) == 0);
+	}
+	delete_area(area);
+	return 0;
+}

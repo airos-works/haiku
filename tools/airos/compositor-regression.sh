@@ -4,7 +4,7 @@
 set -u
 usage()
 {
-	echo "Usage: $0 pi|vulkan|capture [all|gpu|desktop|motion|idle] [p95-ms]" >&2
+	echo "Usage: $0 pi|vulkan|gles|capture [all|gpu|desktop|motion|idle] [p95-ms]" >&2
 	exit 2
 }
 
@@ -14,7 +14,7 @@ limit=${3:-}
 [ "$#" -le 3 ] || usage
 case "$backend" in
 	pi|vulkan) display=--display ;;
-	capture) display= ;;
+	gles|capture) display= ;;
 	*) usage ;;
 esac
 case "$group" in
@@ -25,6 +25,7 @@ if [ "$backend" = capture ]; then
 	[ -z "$limit" ] && [ "$group" != gpu ] && [ "$group" != idle ] || usage
 fi
 if [ -n "$limit" ]; then
+	[ "$backend" != gles ] || usage
 	[ "$group" != desktop ] || usage
 	[ "$group" != gpu ] || [ "$backend" = pi ] || usage
 	awk -v n="$limit" 'BEGIN {exit !(n ~ /^[0-9]+([.][0-9]+)?$/ && n > 0)}' || usage
@@ -84,6 +85,9 @@ if [ "$backend" != capture ]; then
 		if [ "$backend" = pi ]; then
 			run pi_compositor_test
 			timed pi_compositor_test --rpi-display
+		elif [ "$backend" = gles ]; then
+			run gles_buffered_test
+			run gles_buffered_test --capture
 		else
 			run vulkan_compositor_test
 		fi
@@ -99,7 +103,7 @@ fi
 if [ "$group" = all ] || [ "$group" = motion ]; then
 	run compositor_transition_test $display
 	run compositor_transition_test $display --vertical
-	if [ "$backend" = capture ]; then
+	if [ -z "$display" ]; then
 		run compositor_latency_test --capture
 	else
 		timed compositor_latency_test
@@ -108,7 +112,11 @@ fi
 if [ "$backend" != capture ]; then
 	if [ "$group" = all ] || [ "$group" = idle ]; then
 		run compositor_latency_test --idle --small-peer 370
-		timed compositor_latency_test --small-peer 370
+		if [ "$backend" = gles ]; then
+			run compositor_latency_test --capture --small-peer 370
+		else
+			timed compositor_latency_test --small-peer 370
+		fi
 	fi
 	run compositor_backend_test "$backend"
 fi

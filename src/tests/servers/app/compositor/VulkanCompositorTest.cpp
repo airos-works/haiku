@@ -1116,6 +1116,53 @@ check_sparse(GPU& gpu)
 
 
 static void
+check_resize(GPU& gpu)
+{
+	const uint32_t pitch = 400, height = 310;
+	std::vector<uint32_t> pixels(pitch * height, 0xff776655);
+	uint32_t widths[] = {330, 331, 331, 328, 332, 332, 385};
+	uint32_t heights[] = {300, 300, 301, 295, 301, 301, 302};
+	for (uint32_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+		uint32_t w = widths[i], h = heights[i];
+		GPU::PresentRect keep = {0, 0, i ? std::min(w, widths[i - 1]) : 0,
+			i ? std::min(h, heights[i - 1]) : 0};
+		GPU::Changes changes = {i, {}};
+		if (i == 4) {
+			pixels[3 * pitch + 7]++;
+			changes.area = {7, 3, 1, 1};
+		}
+		if (i == 5) {
+			pixels[9 * pitch + 5]++;
+			changes.base = 1;
+		}
+		for (uint32_t y = 0; y < h; y++) {
+			for (uint32_t x = y < keep.height ? keep.width : 0; x < w; x++)
+				pixels[y * pitch + x] = 0xff000000 + i + y * pitch + x;
+		}
+
+		CHECK(gpu.Begin(pitch, height, GPU::Extent(w) * GPU::Extent(h)));
+		GPU::Draw d = {};
+		d.op = GPU::WINDOW;
+		d.width = w;
+		d.height = h;
+		d.pitch = GPU::Extent(w);
+		d.alpha = 255;
+		CHECK(gpu.Surface(6556, i + 1, pixels.data(), w, h, pitch * 4, d.offset,
+			&changes, nullptr, &keep));
+		if (i == 1 || i == 2)
+			CHECK(gpu.Uploaded() == (i == 1 ? h : w) * 4);
+		if (i == 3)
+			CHECK(gpu.Uploaded() == 0);
+		CHECK(gpu.Dispatch(d));
+		CHECK(gpu.Finish());
+		for (uint32_t y = 0; y < h; y++)
+			CHECK(!memcmp(gpu.Pixels() + y * pitch, pixels.data() + y * pitch, w * 4));
+	}
+	printf("PASS: retained Vulkan resize, sparse strips, edits and stale history\n");
+}
+
+
+static void
 check_changes(GPU& gpu)
 {
 	const uint32_t width = 113, height = 41, pitch = 128;
@@ -1507,6 +1554,7 @@ main(int argc, char** argv)
 	check_direct_damage(gpu);
 	check_sparse(gpu);
 	check_changes(gpu);
+	check_resize(gpu);
 	check_scale(gpu);
 	check_transitions(gpu);
 	check_blur(gpu);

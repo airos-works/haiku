@@ -108,7 +108,9 @@ public:
 
 			uint64				Revision() const
 									{ return atomic_get64(&fRevision); }
-			uint64				TakeChanges(uint64& base, BRect& changed) const;
+			uint64				TakeChanges(uint64& base, BRect& changed,
+									BRect* retained = NULL) const;
+			area_id				TextureKey() const { return fTextureKey; }
 			void				SetBufferScale(uint16 scale) { fRenderScale = scale; }
 			void				SetWindow(Window* window) { fWindow = window; }
 
@@ -165,6 +167,8 @@ private:
 	mutable BLocker				fChangeLock;
 	mutable uint64				fChangeBase = 0;
 	mutable BRect				fChanges;
+	mutable BRect				fRetained;
+			area_id				fTextureKey = -1;
 };
 
 

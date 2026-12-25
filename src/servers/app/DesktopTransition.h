@@ -10,6 +10,7 @@
 #include <Region.h>
 
 class Desktop;
+class GLESCompositor;
 class MallocBuffer;
 class RenderingBuffer;
 class VulkanCompositor;
@@ -42,6 +43,10 @@ public:
 			uint64				SourcePixels(const ScaledLayers& scaled) const;
 			void				ExcludeCovered(BRegion& remaining,
 									const ScaledLayers& scaled) const;
+			bool				Sliding() const { return fKind == kWorkspace; }
+			bool				SlideOverdue() const { return system_time() >= fSlideDeadline; }
+			bool				WaitingForWorkspace(Desktop* desktop);
+			bool				DrawSlide(GLESCompositor& gpu) const;
 			void				DrawSlideBand(RenderingBuffer* target, BRect band) const;
 			bool				Draw(RenderingBuffer* target, const ScaledLayers& scaled,
 									VulkanCompositor* gpu, uint32& commands,
@@ -72,6 +77,8 @@ private:
 			BRect				fBounds;
 			bigtime_t			fStart = 0;
 			bigtime_t			fElapsed = 0;
+			bigtime_t			fSlideDeadline = 0;
+			int32				fWaitFrames = 0;
 			uint64				fRevision = 0;
 			MallocBuffer*		fSnapshot = NULL;
 			BRegion				fRegion;

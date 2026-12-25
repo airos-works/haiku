@@ -118,7 +118,7 @@ CompositorSettingsView::CompositorSettingsView(const char* name)
 			current = B_TRANSLATE("Active compositor: CPU");
 		else if (gles)
 			current = direct ? B_TRANSLATE("Active compositor: V3D GLES (direct display)")
-				: B_TRANSLATE("Active compositor: V3D GLES (buffered display)");
+				: B_TRANSLATE("Active compositor: GLES (buffered display)");
 		else if (direct)
 			current = B_TRANSLATE("Active compositor: Vulkan (direct display)");
 		else

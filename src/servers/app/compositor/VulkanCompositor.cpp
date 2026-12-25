@@ -425,6 +425,14 @@ VulkanCompositor::FitsDesktopFrame(uint64_t pixels, uint64_t sourcePixels) const
 
 
 bool
+VulkanCompositor::FitsSources(uint64_t pixels) const
+{
+	uint32_t limit = std::min(kMaxSourceWords, fProperties.limits.maxStorageBufferRange / 4);
+	return limit >= kTableWords && pixels <= limit - kTableWords;
+}
+
+
+bool
 VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels, bool reserveBlur)
 {
 	fWork = 0;
@@ -434,9 +442,7 @@ VulkanCompositor::Begin(uint32_t width, uint32_t height, uint64_t sourcePixels, 
 	fSharedCount = 0;
 	uint64_t area = uint64_t(width) * height;
 	uint32_t limit = std::min(kMaxWords, fProperties.limits.maxStorageBufferRange / 4);
-	uint32_t sourceLimit = std::min(kMaxSourceWords, fProperties.limits.maxStorageBufferRange / 4);
-	if (fFailed || !fFence || !area || area > limit || sourceLimit < kTableWords
-		|| sourcePixels > sourceLimit - kTableWords)
+	if (fFailed || !fFence || !area || area > limit || !FitsSources(sourcePixels))
 		return false;
 	// Two 1/8-scale scratch images follow the display pixels. They never
 	// participate in scanout, source uploads or readback.
@@ -796,14 +802,17 @@ VulkanCompositor::CopyBitmap(Bitmap source, PresentRect rect, Bitmap destination
 bool
 VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 	uint32_t width, uint32_t height, uint32_t bytesPerRow, uint32_t& offset,
-	const Changes* changes, const PresentRect* polled)
+	const Changes* changes, const PresentRect* polled, const PresentRect* retained)
 {
-	uint64_t area = uint64_t(width) * height;
-	if (!pixels || !area || width > bytesPerRow / 4 || area > fSource.capacity)
+	uint32_t pitch = retained ? Extent(width) : width;
+	uint32_t rows = retained ? Extent(height) : height;
+	uint64_t area = uint64_t(pitch) * rows;
+	if (!pixels || !area || width > bytesPerRow / 4 || area > fSource.capacity
+		|| pitch < width || rows < height || (retained && (polled || !revision)))
 		return false;
 	Entry* slot = NULL;
 	for (Entry& e : fCache) {
-		if (e.key == key && e.width == width && e.height == height) {
+		if (e.key == key && e.width == pitch && e.height == rows) {
 			slot = &e;
 			break;
 		}
@@ -822,23 +831,29 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 			fUsed = 0;
 			return false;
 		}
-		fCache.push_back({key, 0, width, height, fUsed});
+		fCache.push_back({key, 0, pitch, rows, fUsed, 0, 0});
 		slot = &fCache.back();
 		fUsed += uint32_t(area);
 	}
 	offset = slot->offset;
 	// Revision zero is for direct windows. They can change without notifying us.
-	if (revision && slot->revision == revision)
+	if (revision && slot->revision == revision && slot->validWidth == width
+		&& slot->validHeight == height)
 		return true;
 	// Only a complete sequence of invalidations since this exact cached
 	// revision can limit the comparison. Direct clients bypass invalidation.
 	PresentRect scan = {0, 0, width, height};
 	if (polled)
 		scan = *polled;
+	uint32_t keepWidth = 0, keepHeight = 0;
 	if (existing && revision && changes && changes->base && changes->base == slot->revision) {
 		const PresentRect& r = changes->area;
-		if (r.width && r.height && uint64_t(r.x) + r.width <= width
-			&& uint64_t(r.y) + r.height <= height)
+		bool valid = r.width && r.height && uint64_t(r.x) + r.width <= width
+			&& uint64_t(r.y) + r.height <= height;
+		if (retained && !retained->x && !retained->y && (valid || (!r.width && !r.height))) {
+			keepWidth = std::min(retained->width, slot->validWidth);
+			keepHeight = std::min(retained->height, slot->validHeight);
+		} else if (!retained && valid)
 			scan = r;
 	}
 	// Record sparse rows in one transfer with one barrier. Keep a
@@ -860,10 +875,23 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 	};
 	for (uint32_t y = scan.y; y < scan.y + scan.height; y++) {
 		const uint8_t* row = (const uint8_t*)pixels + size_t(y) * bytesPerRow;
-		uint32_t* target = fSource.data + offset + y * width;
+		uint32_t* target = fSource.data + offset + y * pitch;
 		uint32_t left = scan.x, right = left + scan.width;
-		if (existing && fSource.cached) {
-			if (equal_row(target + left, row + left * 4, scan.width * 4))
+		// Scan the exposed strips and any edit within the preserved
+		// intersection. Never compare against uninitialized padding.
+		if (y < keepHeight) {
+			left = std::min(width, keepWidth);
+			const PresentRect& r = changes->area;
+			if (y >= r.y && y < r.y + r.height) {
+				if (left == width)
+					right = r.x + r.width;
+				left = std::min(left, r.x);
+			}
+			if (left == right)
+				continue;
+		}
+		if (existing && y < slot->validHeight && right <= slot->validWidth && fSource.cached) {
+			if (equal_row(target + left, row + left * 4, (right - left) * 4))
 				continue;
 			// Narrow edits such as a caret need only the changed cache lines.
 			// Leave dense updates as a single contiguous transfer.
@@ -876,19 +904,28 @@ VulkanCompositor::Surface(uint64_t key, uint64_t revision, const void* pixels,
 				right = block;
 			}
 		}
-		uint32_t begin = y * width + left;
+		uint32_t begin = y * pitch + left;
+		// Keep a narrow vertical growth strip sparse on discrete GPUs.
+		if (retained && runs == kMaxRuns - 1 && right - left < width / 2) {
+			flush();
+			_Upload(copies, runs);
+			fUncommitted = true;
+			runs = first = end = 0;
+		}
 		if (begin != end && runs < kMaxRuns - 1) {
 			flush();
 			first = begin;
 		}
 		memcpy(target + left, row + left * 4, (right - left) * 4);
-		end = y * width + right;
+		end = y * pitch + right;
 	}
 	flush();
 	if (runs) {
 		_Upload(copies, runs);
 		fUncommitted = true;
 	}
+	slot->validWidth = width;
+	slot->validHeight = height;
 	slot->revision = revision;
 	return true;
 }

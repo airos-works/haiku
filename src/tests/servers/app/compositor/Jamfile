@@ -26,5 +26,8 @@ SimpleTest compositor_latency_test : LatencyTest.cpp : be game [ TargetLibstdc++
 
 UsePrivateHeaders app ;
 SimpleTest compositor_backend_test : BackendTest.cpp : be ;
-SimpleTest pi_compositor_test : PiCompositorTest.cpp PiCompositor.cpp
+SimpleTest pi_compositor_test : PiCompositorTest.cpp GLESChecks.cpp GLESCompositor.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
+
+SimpleTest gles_buffered_test : GLESBufferedTest.cpp GLESChecks.cpp GLESCompositor.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
