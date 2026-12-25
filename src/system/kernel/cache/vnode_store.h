@@ -52,6 +52,11 @@ public:
 			file_cache_ref*		FileCacheRef() const
 									{ return fFileCacheRef; }
 
+			off_t				ValidEnd();
+			void				SetValidEnd(off_t end);
+			void				DataAdded(off_t end)
+									{ if (fValidEnd < end) SetValidEnd(end); }
+
 			// how often the file got shorter, see file_cache_read()
 			int32				Truncations()
 									{ return atomic_get(&fTruncations); }
@@ -76,6 +81,8 @@ private:
 			int32				fTruncations;
 				// Every read looks at it, so it is not in file_cache_ref: other
 				// reads write there all the time.
+			int64				fValidEnd;
+				// while the file grows: where its contents end so far
 	BReference<ModifiedPageQueue> fModifiedPageQueue;
 	volatile bool				fVnodeDeleted;
 			VMModifiedRanges	fRanges;

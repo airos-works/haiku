@@ -67,6 +67,40 @@ fill_stat_time(const bfs_inode& node, struct stat& stat)
 }
 
 
+/*!	Calls Inode::StopFilling(), at the latest when it goes out of scope. */
+class FillStopper {
+public:
+	FillStopper()
+		:
+		fInode(NULL),
+		fFilledEnd(0)
+	{
+	}
+
+	~FillStopper()
+	{
+		Stop();
+	}
+
+	void SetTo(Inode* inode, off_t filledEnd)
+	{
+		fInode = inode;
+		fFilledEnd = filledEnd;
+	}
+
+	void Stop()
+	{
+		if (fInode != NULL)
+			fInode->StopFilling(fFilledEnd);
+		fInode = NULL;
+	}
+
+private:
+	Inode*	fInode;
+	off_t	fFilledEnd;
+};
+
+
 void
 fill_stat_buffer(Inode* inode, struct stat& stat)
 {
@@ -88,7 +122,7 @@ fill_stat_buffer(Inode* inode, struct stat& stat)
 		// symlinks report the size of the link here
 		stat.st_size = strlen(node.short_symlink);
 	} else
-		stat.st_size = inode->Size();
+		stat.st_size = inode->VisibleSize();
 
 	stat.st_blocks = inode->AllocatedSize() / DEV_BSIZE;
 }
@@ -940,7 +974,10 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 	// write that finds the new size waits until its range has been zeroed,
 	// instead of being overwritten by the zeros (as in Inode::WriteAt(), with
 	// the same order: fGapLock, transaction, inode lock).
+	// Until then, the file keeps its old size for everybody else.
 	WriteLocker gapLocker(inode->GapLock(), false, (mask & B_STAT_SIZE) != 0);
+	FillStopper fillStopper;
+		// goes before gapLocker, but after the transaction if that fails
 	off_t gapStart = 0;
 	off_t gapEnd = 0;
 	status_t status;
@@ -962,7 +999,15 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 			if (!inode->IsFile())
 				return B_BAD_VALUE;
 
-			off_t oldSize = inode->Size();
+			const bool fill = (mask & B_STAT_SIZE_INSECURE) == 0;
+			off_t oldSize = inode->VisibleSize();
+			if (!fill) {
+				// whatever the new blocks have is wanted
+				inode->StopFilling(INT64_MAX);
+			} else if (stat->st_size > oldSize) {
+				inode->StartFilling(oldSize);
+				fillStopper.SetTo(inode, oldSize);
+			}
 
 			status = inode->SetFileSize(transaction, stat->st_size);
 			if (status == B_DEVICE_FULL
@@ -973,7 +1018,11 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 					status = inode->ReleaseFreedBlocks(transaction);
 				if (status == B_OK) {
 					inode->WriteLockInTransaction(transaction);
-					oldSize = inode->Size();
+					oldSize = inode->VisibleSize();
+					if (fill && stat->st_size > oldSize) {
+						inode->StartFilling(oldSize);
+						fillStopper.SetTo(inode, oldSize);
+					}
 					status = inode->SetFileSize(transaction, stat->st_size);
 				}
 			}
@@ -981,7 +1030,7 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 				return status;
 
 			// the new blocks (if any) are filled with zeros below
-			if ((mask & B_STAT_SIZE_INSECURE) == 0 && inode->Size() > oldSize) {
+			if (fill && inode->Size() > oldSize) {
 				gapStart = oldSize;
 				gapEnd = inode->Size();
 			}
@@ -1062,9 +1111,14 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 	// way.
 	if (gapEnd > gapStart) {
 		status_t fillStatus = inode->FillGapWithZeros(gapStart, gapEnd);
+		if (fillStatus == B_OK)
+			fillStopper.SetTo(inode, gapEnd);
+		else
+			inode->UndoGrowth(gapEnd, gapStart, true);
 		if (status == B_OK)
 			status = fillStatus;
 	}
+	fillStopper.Stop();
 	gapLocker.Unlock();
 
 	if (status == B_OK)
@@ -1594,9 +1648,13 @@ bfs_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 
 		// periodically notify if the file size has changed
 		// TODO: should we better test for a change in the last_modified time only?
+		// Also if the index has the new size already: someone else closed the
+		// file while it was growing. Who was notified then still saw the old
+		// size, and there is no notification when we close it.
 		if (!inode->IsDeleted() && cookie->last_size != inode->Size()
-			&& system_time() > cookie->last_notification
-					+ INODE_NOTIFICATION_INTERVAL) {
+			&& (system_time() > cookie->last_notification
+					+ INODE_NOTIFICATION_INTERVAL
+				|| inode->OldSize() == inode->Size())) {
 			notify_stat_changed(volume->ID(), inode->ParentID(), inode->ID(),
 				B_STAT_MODIFICATION_TIME | B_STAT_SIZE | B_STAT_INTERIM_UPDATE);
 			cookie->last_size = inode->Size();

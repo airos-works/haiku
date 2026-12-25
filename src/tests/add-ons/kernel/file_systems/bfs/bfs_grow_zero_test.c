@@ -51,6 +51,7 @@ static int sCreates;
 
 static int sRaceFD;
 static volatile int sRaceDone;
+static volatile off_t sRaceSize;
 static off_t sRaceWritten[RACE_STEPS + 1];
 static int sRaceWrites;
 
@@ -283,8 +284,9 @@ verify_file(const char* name, off_t size, const off_t* patterns,
 }
 
 
-/*!	Writes a block at the end of the file's new range as soon as the file
-	has grown: after the size has changed, before the zeros get there.
+/*!	Writes a block at the end of the file's new range while the file grows:
+	after the size has changed, before the zeros get there. (fstat() does not
+	tell when that is: it has the new size when the zeros are there.)
 */
 static void*
 race_writer(void* arg)
@@ -293,13 +295,13 @@ race_writer(void* arg)
 	off_t seen = 0;
 
 	while (!sRaceDone || sRaceWrites < RACE_STEPS) {
-		struct stat st;
-		if (fstat(sRaceFD, &st) != 0 || st.st_size <= seen) {
+		if (sRaceSize <= seen) {
 			if (sRaceDone)
 				break;
 			continue;
 		}
-		seen = st.st_size;
+		seen = sRaceSize;
+		usleep(100 * (sRaceWrites % 8));
 		fill_pattern(block, seen - BLOCK);
 		if (pwrite(sRaceFD, block, BLOCK, seen - BLOCK) == BLOCK)
 			sRaceWritten[sRaceWrites++] = seen - BLOCK;
@@ -323,6 +325,7 @@ race(void)
 	}
 	pthread_create(&thread, NULL, race_writer, NULL);
 	for (step = 1; step <= RACE_STEPS; step++) {
+		sRaceSize = step * RACE_STEP_SIZE;
 		if (ftruncate(sRaceFD, step * RACE_STEP_SIZE) != 0) {
 			failed("ftruncate of grow-race.bin");
 			break;

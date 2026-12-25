@@ -253,9 +253,9 @@ PrecacheIO::IOFinished(status_t status, bool partialTransfer,
 		= (bytesTransferred + B_PAGE_SIZE - 1) / B_PAGE_SIZE;
 
 	// (someone may have truncated the file meanwhile, even before our offset)
-	const off_t cacheEnd = fCache->virtual_end;
-	if ((fOffset + (off_t)bytesTransferred) > cacheEnd)
-		bytesTransferred = max_c(cacheEnd - fOffset, 0);
+	const off_t validEnd = static_cast<VMVnodeCache*>(fCache)->ValidEnd();
+	if ((fOffset + (off_t)bytesTransferred) > validEnd)
+		bytesTransferred = max_c(validEnd - fOffset, 0);
 
 	for (uint32 i = 0; i < pagesTransferred; i++) {
 		DEBUG_PAGE_ACCESS_START(fPages[i]);
@@ -417,9 +417,9 @@ read_pages_and_clear_partial(file_cache_ref* ref, off_t offset,
 	generic_size_t bytesEnd = *_numBytes;
 
 	// (someone may have truncated the file meanwhile, even before "offset")
-	const off_t cacheEnd = ref->cache->virtual_end;
-	if (offset + (off_t)bytesEnd > cacheEnd)
-		bytesEnd = max_c(cacheEnd - offset, 0);
+	const off_t validEnd = ref->VnodeCache()->ValidEnd();
+	if (offset + (off_t)bytesEnd > validEnd)
+		bytesEnd = max_c(validEnd - offset, 0);
 
 	if (status == B_OK && bytesEnd < bytesUntouched) {
 		// Clear out any leftovers that were not touched by the above read.
@@ -596,6 +596,7 @@ write_to_cache(file_cache_ref* ref, off_t offset,
 	vm_page* pages[MAX_IO_VECS];
 	int32 pageIndex = 0;
 	status_t status = B_OK;
+	const off_t writeEnd = offset + pageOffset + (off_t)bufferSize;
 
 	// ToDo: this should be settable somewhere
 	bool writeThrough = false;
@@ -643,8 +644,10 @@ write_to_cache(file_cache_ref* ref, off_t offset,
 		generic_addr_t last = vecs[vecCount - 1].base
 			+ vecs[vecCount - 1].length - B_PAGE_SIZE;
 
-		if ((off_t)(offset + pageOffset + bufferSize) == ref->cache->virtual_end) {
-			// the space in the page after this write action needs to be cleaned
+		if (writeEnd >= ref->VnodeCache()->ValidEnd()) {
+			// The space in the page after this write action needs to be cleaned:
+			// that is where the file ends, for now at least. If it grows, the
+			// disk may already have blocks for what follows, but not the data.
 			vm_memset_physical(last + lastPageOffset, 0,
 				B_PAGE_SIZE - lastPageOffset);
 		} else {
@@ -653,9 +656,14 @@ write_to_cache(file_cache_ref* ref, off_t offset,
 			generic_io_vec readVec = { last, B_PAGE_SIZE };
 			generic_size_t bytesRead = B_PAGE_SIZE;
 
-			status = vfs_read_pages(ref->vnode, NULL,
-				PAGE_ALIGN(offset + pageOffset + bufferSize) - B_PAGE_SIZE,
-				&readVec, 1, B_PHYSICAL_IO_REQUEST, &bytesRead);
+			const off_t lastPage = PAGE_ALIGN(writeEnd) - B_PAGE_SIZE;
+			status = vfs_read_pages(ref->vnode, NULL, lastPage, &readVec, 1,
+				B_PHYSICAL_IO_REQUEST, &bytesRead);
+
+			// (the disk may have something else in the rest of the last block)
+			const off_t validEnd = ref->VnodeCache()->ValidEnd();
+			if (lastPage + (off_t)bytesRead > validEnd)
+				bytesRead = max_c(validEnd - lastPage, 0);
 
 			if (status == B_OK && bytesRead < B_PAGE_SIZE) {
 				// the space beyond the file size needs to be cleaned
@@ -723,6 +731,9 @@ write_to_cache(file_cache_ref* ref, off_t offset,
 		}
 	}
 
+	if (status == B_OK)
+		ref->VnodeCache()->DataAdded(writeEnd);
+
 	return status;
 }
 
@@ -735,7 +746,9 @@ write_to_cache(file_cache_ref* ref, off_t offset,
 	\param writeBack Whether these pages have to be written again, even though
 		the disk has the data: one may have been changed through a mapping, and
 		been written after our data.
-	The cache is unlocked for some of the time.
+	The cache is unlocked for some of the time. The valid end of the file
+	therefore follows what has been looked at: a page that is read into the
+	cache behind our back would get zeros from there on, and keep them.
 */
 static status_t
 update_cached_pages(file_cache_ref* ref, off_t offset, addr_t buffer,
@@ -753,6 +766,9 @@ update_cached_pages(file_cache_ref* ref, off_t offset, addr_t buffer,
 		const off_t pageStart = (off_t)page->cache_offset << PAGE_SHIFT;
 		if (pageStart >= end)
 			break;
+
+		// there are no pages before this one
+		ref->VnodeCache()->DataAdded(max_c(pageStart, offset));
 
 		if (page->busy) {
 			cache->WaitForPageEvents(page, PAGE_EVENT_NOT_BUSY, true);
@@ -796,8 +812,10 @@ update_cached_pages(file_cache_ref* ref, off_t offset, addr_t buffer,
 
 		buffer += bytes;
 		offset += bytes;
+		ref->VnodeCache()->DataAdded(offset);
 	}
 
+	ref->VnodeCache()->DataAdded(end);
 	return B_OK;
 }
 
@@ -1175,7 +1193,8 @@ do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 			if (status != B_OK)
 				return partial(status);
 
-			if ((lastOffset + (off_t)lastLeft) > cache->virtual_end) {
+			if ((lastOffset + (off_t)lastLeft)
+					> ref->VnodeCache()->ValidEnd()) {
 				// Someone else must've shrunk the cache.
 				if (lastOffset > startOffset)
 					*_size = lastOffset - startOffset;
@@ -1229,6 +1248,11 @@ do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 						vm_page_set_state(page, PAGE_STATE_MODIFIED);
 
 					DEBUG_PAGE_ACCESS_END(page);
+
+					if (status == B_OK) {
+						ref->VnodeCache()->DataAdded(offset + pageOffset
+							+ (off_t)bytesInPage);
+					}
 				}
 
 				cache->MarkPageUnbusy(page);
@@ -1259,7 +1283,11 @@ do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 			lastPageOffset = 0;
 		}
 
-		if ((lastOffset + (off_t)lastLeft) > cache->virtual_end) {
+		// (a read must not get to what a write is just adding, either)
+		if (doWrite
+			? lastOffset + (off_t)lastLeft > cache->virtual_end
+			: lastOffset + lastPageOffset + (off_t)lastLeft
+				> ref->VnodeCache()->ValidEnd()) {
 			// Someone else must've shrunk the cache.
 			if (lastOffset > startOffset)
 				*_size = lastOffset - startOffset;
@@ -1509,7 +1537,7 @@ static void
 prefetch_range(file_cache_ref* ref, off_t offset, size_t size, bool readAhead)
 {
 	VMCache* cache = ref->cache;
-	const off_t fileSize = cache->virtual_end;
+	const off_t fileSize = ref->VnodeCache()->ValidEnd();
 	if (size == 0 || offset >= fileSize)
 		return;
 	if ((off_t)(offset + size) > fileSize)
@@ -1569,8 +1597,8 @@ prefetch_range(file_cache_ref* ref, off_t offset, size_t size, bool readAhead)
 	page_num_t reserved = missing;
 	while (pos < end && reserved > 0) {
 		// (the file may have been truncated while the cache was not locked)
-		const off_t cacheEnd = ref->cache->virtual_end;
-		if (pos >= cacheEnd)
+		const off_t validEnd = ref->VnodeCache()->ValidEnd();
+		if (pos >= validEnd)
 			break;
 
 		// skip what is in memory already
@@ -1586,7 +1614,7 @@ prefetch_range(file_cache_ref* ref, off_t offset, size_t size, bool readAhead)
 		size_t maxRun = reserved * B_PAGE_SIZE;
 		if (readAhead)
 			maxRun = min_c(maxRun, (size_t)READ_AHEAD_CHUNK);
-		while (pos < end && pos < cacheEnd && runSize < maxRun
+		while (pos < end && pos < validEnd && runSize < maxRun
 			&& cache->LookupPage(pos) == NULL) {
 			runSize += B_PAGE_SIZE;
 			pos += B_PAGE_SIZE;
@@ -1708,6 +1736,7 @@ read_ahead(file_cache_ref* ref, off_t offset, size_t size)
 
 	if (length > 0 && start < cache->virtual_end)
 		prefetch_range(ref, start, length, true);
+			// (looks closer at where the file ends)
 }
 
 
@@ -1987,6 +2016,25 @@ file_cache_set_size(void* _cacheRef, off_t newSize)
 }
 
 
+/*!	For a file system that makes a file longer, whose new blocks hold something
+	else until the data has been written: called with the old size before
+	file_cache_set_size(). The new part does not exist for anybody then, up to
+	where it has been filled with file_cache_write(), which has to be done from
+	its beginning to its end. A read ends there, a page fault behind it fails.
+	When everything is filled, or the file has its old size again, this must be
+	called with INT64_MAX.
+	The file system must not let any other write happen meanwhile.
+*/
+extern "C" void
+file_cache_set_valid_end(void* _cacheRef, off_t end)
+{
+	file_cache_ref* ref = (file_cache_ref*)_cacheRef;
+
+	if (ref != NULL)
+		ref->VnodeCache()->SetValidEnd(end);
+}
+
+
 extern "C" status_t
 file_cache_sync(void* _cacheRef)
 {
@@ -2014,7 +2062,7 @@ file_cache_read(void* _cacheRef, off_t offset, void* buffer,
 
 	for (int32 restarts = 0; ; restarts++) {
 		const int32 truncations = ref->VnodeCache()->Truncations();
-		const off_t fileSize = ref->cache->virtual_end;
+		const off_t fileSize = ref->VnodeCache()->ValidEnd();
 		if (offset >= fileSize || requested == 0) {
 			*_size = 0;
 			return B_OK;

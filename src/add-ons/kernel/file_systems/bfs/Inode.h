@@ -114,6 +114,7 @@ public:
 			int32				Flags() const { return fNode.Flags(); }
 
 			off_t				Size() const { return fNode.data.Size(); }
+			off_t				VisibleSize() const;
 			off_t				AllocatedSize() const;
 			off_t				LastModified() const
 									{ return fNode.LastModifiedTime(); }
@@ -175,6 +176,11 @@ public:
 			status_t			WriteAt(Transaction& transaction, off_t pos,
 									const uint8* buffer, size_t* length);
 			status_t			FillGapWithZeros(off_t oldSize, off_t newSize);
+
+			void				StartFilling(off_t oldSize);
+			void				StopFilling(off_t filledEnd);
+			status_t			UndoGrowth(off_t grownSize, off_t size,
+									bool updateIndex);
 
 			status_t			SetFileSize(Transaction& transaction,
 									off_t size);
@@ -314,6 +320,8 @@ private:
 									block_run& run) const;
 
 private:
+	static	const int64			kNotFilling = INT64_MAX;
+
 			rw_lock				fLock;
 			rw_lock				fGapLock;
 				// WriteAt(): held exclusively by a write that grows the file
@@ -321,6 +329,9 @@ private:
 				// shared by all others; bfs_write_stat(): held exclusively
 				// across a change of the size and zeroing the new blocks;
 				// always taken before the transaction and fLock
+			mutable int64		fFillStart;
+				// the size everybody else still sees while the file grows,
+				// see StartFilling(); otherwise kNotFilling
 			Volume*				fVolume;
 			ino_t				fID;
 			BPlusTree*			fTree;
@@ -342,6 +353,29 @@ private:
 			mutable recursive_lock fSmallDataLock;
 			SinglyLinkedList<AttributeIterator> fIterators;
 };
+
+
+/*!	The size of the file for those who read it, or ask for its size. While a
+	write or ftruncate() makes it longer, it keeps its old size, until everything
+	it has got is there. Needs no lock.
+*/
+inline off_t
+Inode::VisibleSize() const
+{
+	while (true) {
+		const off_t size = Size();
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			// If this is the new size already, then either fFillStart is set, or
+			// the file has been filled
+		const off_t fillStart = atomic_get64(&fFillStart);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+		// The size is too large for a moment while blocks are added, and a write
+		// that fails takes it back: both could be over since we looked at it.
+		if (size == Size())
+			return min_c(size, fillStart);
+	}
+}
 
 
 /*!	Checks whether or not this node should be part of the name index */

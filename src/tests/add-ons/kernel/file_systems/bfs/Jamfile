@@ -52,6 +52,14 @@ SimpleTest bfs_index_race_test :
 	: be
 ;
 
+SimpleTest bfs_grow_read_test :
+	bfs_grow_read_test.cpp
+;
+
+SimpleTest bfs_file_model_test :
+	bfs_file_model_test.cpp
+;
+
 SimpleTest bfs_rewrite_sync_test :
 	bfs_rewrite_sync_test.cpp
 ;

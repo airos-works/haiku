@@ -41,6 +41,7 @@ VMVnodeCache::Init(struct vnode* vnode, ModifiedPageQueue* modifiedQueue,
 	fVnode = vnode;
 	fFileCacheRef = NULL;
 	fTruncations = 0;
+	fValidEnd = INT64_MAX;
 	fModifiedPageQueue.SetTo(modifiedQueue, false);
 	fVnodeDeleted = false;
 	fModifiedRanges = &fRanges;
@@ -48,6 +49,36 @@ VMVnodeCache::Init(struct vnode* vnode, ModifiedPageQueue* modifiedQueue,
 	vfs_vnode_to_node_ref(fVnode, &fDevice, &fInode);
 
 	return B_OK;
+}
+
+
+/*!	Where the contents of the file end. That is before virtual_end while the
+	file system makes the file longer, and the data (or the zeros) for the new
+	part is not there yet: what the disk has for it means nothing.
+	Can be called without the cache being locked.
+*/
+off_t
+VMVnodeCache::ValidEnd()
+{
+	// (in this order: who sees a new size must see that it is not filled yet)
+	off_t end = atomic_get64((int64*)&virtual_end);
+	while (true) {
+		const off_t validEnd = atomic_get64(&fValidEnd);
+
+		// a write that failed may have taken the size back since we looked at it
+		const off_t newEnd = atomic_get64((int64*)&virtual_end);
+		if (end == newEnd)
+			return min_c(end, validEnd);
+		end = newEnd;
+	}
+}
+
+
+void
+VMVnodeCache::SetValidEnd(off_t end)
+{
+	atomic_set64(&fValidEnd, end);
+	memory_write_barrier();
 }
 
 
@@ -67,7 +98,7 @@ bool
 VMVnodeCache::StoreHasPage(off_t offset)
 {
 	return ROUNDUP(offset, B_PAGE_SIZE) >= virtual_base
-		&& offset < virtual_end;
+		&& offset < ValidEnd();
 }
 
 
@@ -83,9 +114,9 @@ VMVnodeCache::Read(off_t offset, const generic_io_vec* vecs, size_t count,
 	generic_size_t bytesEnd = *_numBytes;
 
 	// (someone may have truncated the file meanwhile, even before "offset")
-	const off_t cacheEnd = virtual_end;
-	if (offset + (off_t)bytesEnd > cacheEnd)
-		bytesEnd = max_c(cacheEnd - offset, 0);
+	const off_t validEnd = ValidEnd();
+	if (offset + (off_t)bytesEnd > validEnd)
+		bytesEnd = max_c(validEnd - offset, 0);
 
 	// If the request could be filled completely, or an error occured,
 	// we're done here

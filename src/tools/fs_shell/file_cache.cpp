@@ -322,6 +322,13 @@ fssh_file_cache_set_size(void *_cacheRef, fssh_off_t size)
 }
 
 
+void
+fssh_file_cache_set_valid_end(void *_cacheRef, fssh_off_t end)
+{
+	// nobody else reads the file while it grows
+}
+
+
 fssh_status_t
 fssh_file_cache_sync(void *_cacheRef)
 {
