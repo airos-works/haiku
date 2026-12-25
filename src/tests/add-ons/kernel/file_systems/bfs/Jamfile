@@ -33,6 +33,10 @@ SimpleTest bfs_disk_full_test :
 	bfs_disk_full_test.cpp
 ;
 
+SimpleTest bfs_initialize_leak_test :
+	bfs_initialize_leak_test.cpp
+;
+
 SimpleTest bfs_fdatasync_test :
 	bfs_fdatasync_test.cpp
 ;
