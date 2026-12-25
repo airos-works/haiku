@@ -40,7 +40,7 @@ status_t low_resource_manager_init(void);
 status_t low_resource_manager_init_post_thread(void);
 int32 low_resource_state(uint32 resources);
 void low_resource(uint32 resource, uint64 requirements, uint32 flags,
-	uint32 timeout);
+	bigtime_t timeout);
 
 // these calls might get public some day
 status_t register_low_resource_handler(low_resource_func function, void *data,
