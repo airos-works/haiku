@@ -3218,6 +3218,11 @@ overlay_open_attr(fs_volume *volume, fs_vnode *vnode, const char *name,
 
 	result = node->Open(openMode, cookie);
 	node->ReleaseAttributeRef();
+	if (result == B_OK && (open_mode_to_access(openMode) & W_OK) != 0) {
+		// The attribute belongs to the file's node, and what is written to it
+		// would go with that one as soon as nobody uses it any more.
+		parentNode->Pin();
+	}
 	return result;
 }
 
