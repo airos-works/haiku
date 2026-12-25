@@ -348,27 +348,36 @@ DataContainer::_SwitchToCacheMode()
 	if (error != B_OK)
 		return error;
 
-	AutoLocker<VMCache> locker(cache);
+	cache->Lock();
+	cache->temporary = 1;
+	cache->type = CACHE_TYPE_OTHER;
+	cache->virtual_end = fSize;
+
+	error = cache->Commit(PAGE_ALIGN(fSize), VM_PRIORITY_USER);
+	if (error != B_OK) {
+		cache->ReleaseRefAndUnlock();
+		return error;
+	}
+	cache->Unlock();
+		// _DoCacheIO() locks it itself
 
 	fCache = cache;
-	fCache->temporary = 1;
-	fCache->type = CACHE_TYPE_OTHER;
-	fCache->virtual_end = fSize;
-
-	error = fCache->Commit(fSize, VM_PRIORITY_USER);
-	if (error != B_OK)
-		return error;
-
 	if (fSize != 0) {
 		size_t bytesWritten;
 		error = _DoCacheIO(0, fSmallBuffer, fSize, &bytesWritten, true);
+		if (error != B_OK) {
+			// the small buffer still has everything
+			fCache = NULL;
+			cache->Lock();
+			cache->ReleaseRefAndUnlock();
+			return error;
+		}
 	}
 
 	free(fSmallBuffer);
 	fSmallBuffer = NULL;
 	fSmallBufferSize = 0;
-
-	return error;
+	return B_OK;
 }
 
 
