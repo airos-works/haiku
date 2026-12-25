@@ -32,7 +32,7 @@ public:
 	bool Fill(const BRegion& region, rgb_color color);
 	bool Surface(int64 key, BRect frame, const void* pixels, uint32 stride,
 		uint64 revision, uint64 base, BRect changes, BRect crop = BRect(),
-		const BRect* retained = NULL);
+		const BRect* retained = NULL, BRegion* repaint = NULL);
 	uint64 Uploaded() const;
 	bool Window(const BRegion& region, uint8 alpha, bool perPixel = false);
 	bool Scale(BRect source, BRect destination, uint8 alpha);

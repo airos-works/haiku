@@ -802,7 +802,8 @@ GLESCompositor::Uploaded() const
 // coordinates so translating the window does not invalidate its texture.
 bool
 GLESCompositor::Surface(int64 key, BRect frame, const void* bits, uint32 stride,
-	uint64 revision, uint64 base, BRect changes, BRect crop, const BRect* retained)
+	uint64 revision, uint64 base, BRect changes, BRect crop, const BRect* retained,
+	BRegion* repaint)
 {
 	Context& c = *fContext;
 	BRect bounds = frame.OffsetToCopy(0, 0);
@@ -907,6 +908,15 @@ GLESCompositor::Surface(int64 key, BRect frame, const void* bits, uint32 stride,
 	if (!c.buffered && retained && revision && size >= 512 * 512 && crop == bounds
 		&& updates.CountRects() == 1 && updates.Frame() == bounds) {
 		slot->SkipSolidBands((const uint8*)bits, stride, w, h, updates);
+		// The caller can opt in only when the display still shows
+		// this texture's previous revision at the same location.
+		if (repaint && tracked && same && *retained == bounds) {
+			BRegion changed(updates);
+			changed.OffsetBy(frame.LeftTop());
+			changed.IntersectWith(repaint);
+			if (changed.CountRects() > 0 && changed.CountRects() <= 256)
+				*repaint = changed;
+		}
 	} else
 		slot->solidBands = 0;
 	c.PixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);

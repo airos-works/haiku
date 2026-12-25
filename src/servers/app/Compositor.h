@@ -58,7 +58,7 @@ public:
 
 			// Notes what has to be drawn again. This can be called from
 			// anywhere, and doesn't wait for anything.
-			void				Composite(const BRegion& damage);
+			void				Composite(const BRegion& damage, area_id paintSource = -1);
 
 			// Draws what is due right now, for reading back what is on the
 			// screen. No window lock may be held.
@@ -227,6 +227,7 @@ private:
 
 			BLocker				fDamageLock;
 			BRegion				fDamage;
+			area_id				fPaintSource = -1;
 			bool				fWakePending;
 			sem_id				fWakeSem;
 			thread_id			fThread;
@@ -252,6 +253,13 @@ private:
 			uint32				fDirectFrames = 0;
 			BRegion				fPendingPresent;
 			sem_id				fPendingRetrace = -1;
+			struct {
+				area_id			key = -1;
+				uint32			generation = 0;
+				uint64			revision = 0;
+				BRect			frame;
+				BRegion			visible;
+			}					fOpaquePaint;
 
 			std::vector<Layer*>	fLayers;
 			std::vector<SceneEntry>

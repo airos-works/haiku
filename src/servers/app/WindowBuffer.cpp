@@ -598,7 +598,7 @@ WindowBufferHWInterface::_Damaged(const BRegion& region)
 		}
 		atomic_add64(&fRevision, 1);
 	}
-	fCompositor->Composite(region);
+	fCompositor->Composite(region, fTextureKey);
 }
 
 

@@ -291,13 +291,20 @@ check_bands(GLESCompositor& gpu, uint32* output)
 			pixels[514 * pitch + 12] ^= 0x789abc;
 		uint64 revision = pass == 8 ? 0 : pass + 1;
 		CHECK(gpu.Begin(width, height, 1, GLESCompositor::kDiscard));
+		BRegion repaint(all);
 		CHECK(gpu.Surface(7, frame, pixels.data(), pitch * 4, revision, pass, edit,
-			BRect(), &frame));
+			BRect(), &frame, &repaint));
 		int expected = gpu.Buffered() && pass != 5 ? full : uploaded[pass];
 		CHECK(gpu.Uploaded() == uint64(expected) * 4);
-		CHECK(gpu.Window(all, 255));
+		BRect visible = frame;
+		if (!gpu.Buffered() && (pass == 3 || pass == 4))
+			visible.Set(0, 480, width - 1, 511);
+		if (!gpu.Buffered() && pass == 7)
+			visible.top = 512;
+		CHECK(repaint == BRegion(visible));
+		CHECK(gpu.Window(repaint, 255));
 		CHECK(gpu.Finish());
-		CHECK(gpu.Present(all, 1, width * 4, output));
+		CHECK(gpu.Present(repaint, 1, width * 4, output));
 		for (int y = 0; y < height; y++)
 			CHECK(memcmp(output + y * width, pixels.data() + y * pitch, width * 4) == 0);
 	}

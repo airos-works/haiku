@@ -226,12 +226,19 @@ Compositor::RequestCacheTrim()
 
 
 void
-Compositor::Composite(const BRegion& damage)
+Compositor::Composite(const BRegion& damage, area_id paintSource)
 {
 	if (damage.CountRects() == 0)
 		return;
 
 	BAutolock _(fDamageLock);
+	// Only a series of paints in the same window can reuse pixels
+	// from the last presentation. A scene change or repair must draw
+	// everything, even if the source texture hasn't changed.
+	if (!fDamage.CountRects())
+		fPaintSource = paintSource;
+	else if (fPaintSource != paintSource)
+		fPaintSource = -1;
 	fDamage.Include(&damage);
 	if (!fWakePending) {
 		fWakePending = true;
@@ -715,6 +722,8 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 	BRegion damage;
 	{
 		BAutolock _(fDamageLock);
+		if (fPaintSource != fOpaquePaint.key || !pollInterval)
+			fOpaquePaint.key = -1;
 		damage = fDamage;
 		fDamage.MakeEmpty();
 		fWakePending = false;
@@ -915,6 +924,8 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 		fCheckDirect = false;
 		bool ordinaryGLES = fGLES && simple && !pollOnly && !changed
 			&& !fDesktopShown && !fOverview.Active();
+		if (!ordinaryGLES || polling)
+			fOpaquePaint.key = -1;
 		_Composite(damage, true, ordinaryGLES ? retry : NULL);
 		if (pace) {
 			// A buffered desktop already coalesces view updates in
@@ -955,6 +966,7 @@ Compositor::_RecordFrame(bigtime_t start, bool gpu)
 		if (fTransition.Sliding())
 			fStats.gpuSlides++;
 	} else {
+		fOpaquePaint.key = -1;
 		fStats.cpuFrames++;
 		fStats.fallback[fReason]++;
 	}
@@ -1734,6 +1746,7 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 void
 Compositor::_DiscardPending()
 {
+	fOpaquePaint.key = -1;
 	if (fPendingPresent.CountRects()) {
 		fStats.discarded++;
 		fPendingPresent.MakeEmpty();
@@ -1798,6 +1811,7 @@ Compositor::_PresentPending()
 	// Rebuild the affected area from the windows, never from a stale mirror.
 	fLastDirect = presented;
 	if (!presented) {
+		fOpaquePaint.key = -1;
 		fStats.discarded++;
 		fReason = CompositorStats::kPresent;
 		if (fGPU && fGPU->Failed()) {
@@ -2390,6 +2404,8 @@ bool
 Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLayers& scaled,
 	const std::vector<Window*>* overview)
 {
+	area_id previous = fOpaquePaint.key;
+	fOpaquePaint.key = -1;
 	fReason = find_thread(NULL) != fThread
 		? CompositorStats::kSynchronous : CompositorStats::kDisplay;
 	if (find_thread(NULL) != fThread || damage.CountRects() > 256
@@ -2505,6 +2521,7 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 	gpu.SetOffset(fTransition.Offset());
 	if (!gpu.Fill(*fBandBackground, fBandColor))
 		return false;
+	BRegion reduced;
 	for (size_t i = fBandLayerCount; i-- > 0;) {
 		const Layer& layer = *fLayers[i];
 		if (layer.blur.IsValid() && !gpu.Blur(layer.blur))
@@ -2564,9 +2581,29 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 					return gpu.OpaqueTile(key, frame, bits, buffer.BytesPerRow(), revision, crop);
 				}
 			}
+			// For two consecutive direct paints of the same opaque
+			// pixels, a verified unchanged band in the texture also
+			// remains correct on screen. Never infer this after a move,
+			// overlay, failed presentation, capture or mode change.
+			bool opaque = !buffered && !transformed && fBandLayerCount == 1
+				&& pixels >= 512 * 512 && layer.alpha == 255 && revision
+				&& !layer.shadow.CountRects() && part == damage && layer.opaque == damage;
+			bool reuse = opaque && fLastDirect && previous == key
+				&& fOpaquePaint.generation == generation && fOpaquePaint.revision == base
+				&& fOpaquePaint.frame == frame && fOpaquePaint.visible == damage;
+			if (reuse)
+				reduced = damage;
 			if (!gpu.Surface(key, frame, bits, buffer.BytesPerRow(), revision,
-					base, changed, crop, &retained))
+					base, changed, crop, &retained, reuse ? &reduced : NULL))
 				return false;
+			if (opaque) {
+				fOpaquePaint.key = key;
+				fOpaquePaint.generation = generation;
+				fOpaquePaint.revision = revision;
+				fOpaquePaint.frame = frame;
+				fOpaquePaint.visible = damage;
+				return gpu.Window(reuse ? reduced : part, 255);
+			}
 			part = layer.clear;
 			part.IntersectWith(&clip);
 			if (!gpu.Window(part, layer.alpha, true))
@@ -2603,7 +2640,7 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 			return false;
 	}
 	return fTransition.Draw(fBandTarget, scaled, NULL, commands, NULL, &gpu)
-		&& _FinishGLES(damage, generation, buffered);
+		&& _FinishGLES(reduced.CountRects() ? reduced : damage, generation, buffered);
 }
 
 
