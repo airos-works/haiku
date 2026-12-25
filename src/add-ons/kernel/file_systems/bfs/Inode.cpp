@@ -950,6 +950,12 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 		while (!last->IsLast(node))
 			last = last->Next();
 
+		// A write at the start replaces the attribute, others only change a
+		// part of it.
+		size_t newDataSize = pos + length;
+		if (pos > 0 && newDataSize < item->DataSize())
+			newDataSize = item->DataSize();
+
 		// try to change the attributes value
 		if (item->data_size > pos + length
 			|| force
@@ -986,7 +992,7 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 
 			// Normally, we can just overwrite the attribute data as the size
 			// is specified by the type and does not change that often
-			if (pos + length != item->DataSize()) {
+			if (newDataSize != item->DataSize()) {
 				// move the attributes after the current one
 				small_data* next = item->Next();
 				if (!next->IsLast(node)) {
@@ -1003,7 +1009,7 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 						- (uint8*)last);
 				}
 
-				item->data_size = HOST_ENDIAN_TO_BFS_INT16(pos + length);
+				item->data_size = HOST_ENDIAN_TO_BFS_INT16(newDataSize);
 			}
 
 			item->type = HOST_ENDIAN_TO_BFS_INT32(type);
@@ -1014,7 +1020,7 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 			}
 			if (user_memcpy(item->Data() + pos, data, length) < B_OK)
 				return B_BAD_ADDRESS;
-			item->Data()[pos + length] = '\0';
+			item->Data()[newDataSize] = '\0';
 
 			return B_OK;
 		}
@@ -1045,7 +1051,7 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 	memset(item, 0, spaceNeeded);
 	item->type = HOST_ENDIAN_TO_BFS_INT32(type);
 	item->name_size = HOST_ENDIAN_TO_BFS_INT16(nameLength);
-	item->data_size = HOST_ENDIAN_TO_BFS_INT16(length);
+	item->data_size = HOST_ENDIAN_TO_BFS_INT16(pos + length);
 	strcpy(item->Name(), name);
 	if (user_memcpy(item->Data() + pos, data, length) < B_OK)
 		return B_BAD_ADDRESS;
@@ -1319,6 +1325,10 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 	Inode* attribute = NULL;
 	status_t status = B_OK;
 
+	// A write at the start replaces the attribute, others only change a part of
+	// it, and what is there already has to stay.
+	const bool replace = pos == 0;
+
 	if (GetAttribute(name, &attribute) != B_OK) {
 		// No attribute inode exists yet
 
@@ -1328,11 +1338,24 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 		if (status != B_OK)
 			return status;
 
+		uint8* keptData = NULL;
+		size_t keptLength = 0;
+
 		recursive_lock_lock(&fSmallDataLock);
 
 		small_data* smallData = FindSmallData(node.Node(), name);
 		if (smallData != NULL) {
 			oldLength = smallData->DataSize();
+			if (!replace && oldLength > 0) {
+				// needed if it gets a file below
+				keptLength = oldLength;
+				keptData = (uint8*)malloc(keptLength);
+				if (keptData == NULL) {
+					recursive_lock_unlock(&fSmallDataLock);
+					return B_NO_MEMORY;
+				}
+				memcpy(keptData, smallData->Data(), keptLength);
+			}
 			if (oldLength > 0) {
 				if (oldLength > MAX_INDEX_KEY_LENGTH)
 					oldLength = MAX_INDEX_KEY_LENGTH;
@@ -1342,6 +1365,8 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 			created = true;
 
 		recursive_lock_unlock(&fSmallDataLock);
+
+		MemoryDeleter keptDataDeleter(keptData);
 
 		// if the attribute doesn't exist yet (as a file), try to put it in the
 		// small_data section first - if that fails (due to insufficent space),
@@ -1361,7 +1386,14 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 			if (status != B_OK)
 				RETURN_ERROR(status);
 
-			created = true;
+			if (keptLength > 0) {
+				status = attribute->WriteAt(transaction, 0, keptData,
+					&keptLength);
+				if (status != B_OK) {
+					ReleaseAttribute(attribute);
+					RETURN_ERROR(status);
+				}
+			}
 		} else if (status == B_OK) {
 			// Update status time on attribute write
 			Node().status_change_time = HOST_ENDIAN_TO_BFS_INT64(
@@ -1401,8 +1433,11 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 		if (status != B_OK)
 			return status;
 
-		status = _AddSmallData(transaction, node, name, type, pos, buffer,
-			*_length);
+		status = B_DEVICE_FULL;
+		if (replace) {
+			status = _AddSmallData(transaction, node, name, type, pos, buffer,
+				*_length);
+		}
 
 		if (status == B_OK) {
 			// it does - remove its file
