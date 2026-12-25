@@ -1993,7 +1993,7 @@ OverlayInode::SetFlags(void *_cookie, int flags)
 {
 	// we can only handle O_APPEND, O_NONBLOCK is ignored.
 	open_cookie *cookie = (open_cookie *)_cookie;
-	cookie->open_mode = (cookie->open_mode & ~O_APPEND) | (flags & ~O_APPEND);
+	cookie->open_mode = (cookie->open_mode & ~O_APPEND) | (flags & O_APPEND);
 	return B_OK;
 }
 
