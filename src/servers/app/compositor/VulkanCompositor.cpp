@@ -38,7 +38,7 @@ VulkanCompositor::VulkanCompositor()
 VulkanCompositor::~VulkanCompositor()
 {
 	// A stalled driver must never hold up the desktop or see freed memory.
-	// Quarantine this single context until process exit on a fence timeout.
+	// Quarantine this single context if the worker could not confirm completion.
 	if (fPending)
 		return;
 	if (fDevice != VK_NULL_HANDLE && fAPI.DestroyDevice != NULL) {
@@ -1146,9 +1146,32 @@ VulkanCompositor::_Submit()
 	fPending = true;
 	VkResult waited = fAPI.WaitForFences(fDevice, 1, &fFence, VK_TRUE, fTimeout);
 	fPending = waited != VK_SUCCESS && waited != VK_ERROR_DEVICE_LOST;
+	fTimeoutHit = waited == VK_TIMEOUT;
 	if (!_Check(waited))
 		return false;
 	fUncommitted = false;
+	return true;
+}
+
+
+// Only the recovery thread owns this failed context. A timeout on the
+// separate Intel display blitter must never be retired by a Vulkan fence.
+bool
+VulkanCompositor::PollFence()
+{
+	if (!CanPollFence())
+		return false;
+	VkResult status = fAPI.WaitForFences(fDevice, 1, &fFence, VK_TRUE, 0);
+	if (status == VK_TIMEOUT)
+		return false;
+	if (status != VK_SUCCESS && status != VK_ERROR_DEVICE_LOST) {
+		// An ambiguous wait error cannot authorize freeing the device.
+		fTimeoutHit = false;
+		return false;
+	}
+	if (status == VK_ERROR_DEVICE_LOST)
+		fDeviceLost = true;
+	fPending = false;
 	return true;
 }
 

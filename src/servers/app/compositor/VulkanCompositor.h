@@ -43,7 +43,9 @@ public:
 	bool Failed() const { return fFailed; }
 	bool DeviceLost() const { return fDeviceLost; }
 	bool OutOfMemory() const { return fOutOfMemory; }
-	bool CanRecover() const { return !fPending && (fDeviceLost || fOutOfMemory); }
+	bool CanRecover() const { return !fPending && (fDeviceLost || fOutOfMemory || fTimeoutHit); }
+	bool CanPollFence() const { return fPending && fTimeoutHit; }
+	bool PollFence();
 	bool Pending() const { return fPending; }
 	// Between frames only. A polled direct client still needs its previous pixels.
 	void TrimIdle(bool keepDirect);
@@ -195,6 +197,7 @@ private:
 	uint64_t fWork = 0;
 	uint64_t fTimeout = 0;
 	bool fFailed = false, fPending = false, fDeviceLost = false, fOutOfMemory = false;
+	bool fTimeoutHit = false;
 };
 
 #endif

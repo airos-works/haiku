@@ -489,7 +489,41 @@ public:
 		timeout.fPending = true;
 		CHECK(!timeout._Check(VK_TIMEOUT));
 		CHECK(timeout.Failed() && timeout.Pending() && !timeout.CanRecover());
-		printf("PASS device loss at submit, wait and import, timeout quarantine\n");
+		CHECK(!timeout.CanPollFence() && !timeout.PollFence());
+		printf("PASS device loss at submit, wait and import, external timeout quarantine\n");
+	}
+
+	static void CheckLateFences(bool software)
+	{
+		for (VkResult end : {VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_ERROR_OUT_OF_HOST_MEMORY}) {
+			GPU gpu;
+			CHECK(gpu.Init(software) && gpu.Begin(8, 8, 0));
+			static PFN_vkWaitForFences wait;
+			static int calls;
+			static VkResult finalStatus;
+			wait = gpu.fAPI.WaitForFences;
+			calls = 0;
+			finalStatus = end;
+			gpu.fAPI.WaitForFences = [](VkDevice device, uint32_t count,
+				const VkFence* fences, VkBool32 all, uint64_t timeout) {
+				if (calls == 0) {
+					CHECK(timeout > 0);
+					CHECK(wait(device, count, fences, all, timeout) == VK_SUCCESS);
+				} else
+					CHECK(timeout == 0);
+				return ++calls < 3 ? VK_TIMEOUT : finalStatus;
+			};
+			CHECK(!gpu.Finish() && gpu.Failed() && gpu.CanPollFence());
+			CHECK(!gpu.PollFence() && gpu.Pending() && !gpu.CanRecover());
+			bool complete = end != VK_ERROR_OUT_OF_HOST_MEMORY;
+			CHECK(gpu.PollFence() == complete && !gpu.CanPollFence());
+			CHECK(gpu.Pending() != complete && gpu.CanRecover() == complete);
+			CHECK(gpu.DeviceLost() == (end == VK_ERROR_DEVICE_LOST));
+			CHECK(!gpu.PollFence() && calls == 3 && !gpu.Begin(8, 8, 0));
+			// The real fence completed on the first wait.
+			gpu.fPending = false;
+		}
+		puts("PASS late Vulkan fence, confirmed loss and ambiguous wait error");
 	}
 
 	// Exercise a required allocation after warm-up, without actually
@@ -1622,6 +1656,7 @@ main(int argc, char** argv)
 		return 0;
 	}
 	PresentationTest::CheckLoss(argc == 2 && strcmp(argv[1], "--software") == 0);
+	PresentationTest::CheckLateFences(argc == 2 && strcmp(argv[1], "--software") == 0);
 	PresentationTest::CheckMemoryPressure(argc == 2 && strcmp(argv[1], "--software") == 0);
 #ifdef __HAIKU__
 	PresentationTest::CheckAMDImport(argc == 2 && strcmp(argv[1], "--software") == 0);

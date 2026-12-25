@@ -346,7 +346,7 @@ Compositor::_Run()
 		if (gpu != NULL && gpu->Init()) {
 			retryAt = B_INFINITE_TIMEOUT;
 			_InstallGPU(gpu);
-		} else if (gpu != NULL && gpu->CanRecover()) {
+		} else if (gpu != NULL && (gpu->CanRecover() || gpu->CanPollFence())) {
 			retryAt = B_INFINITE_TIMEOUT;
 			BAutolock locker(fLock);
 			_RetireGPU(gpu);
@@ -513,7 +513,7 @@ void
 Compositor::_RetireGPU(VulkanCompositor* gpu)
 {
 	fRetiredGPU = gpu;
-	const char* reason = gpu->DeviceLost() ? "device lost"
+	const char* reason = gpu->CanPollFence() ? "fence timed out" : gpu->DeviceLost() ? "device lost"
 		: gpu->OutOfMemory() ? "out of memory" : "compositor failed";
 	debug_printf("app_server: Vulkan %s, using CPU\n", reason);
 
@@ -545,10 +545,31 @@ Compositor::_RecoveryEntry(void* data)
 void
 Compositor::_RecoverGPU()
 {
-	// Limit retries across the lifetime of this desktop. A driver can
-	// pass the warm-up and then lose the device on every real frame.
+	// Do not restart a broken driver forever just because it passes
+	// warm-up. Only a sustained run of real frames renews the budget.
 	const bigtime_t delays[] = { 250000, 1000000, 4000000 };
 	size_t attempt = 0;
+	auto retireFence = [&](VulkanCompositor* gpu) {
+		bigtime_t delay = 100000;
+		while (gpu->CanPollFence() && !fQuit) {
+			if (gpu->PollFence()) {
+				debug_printf("app_server: late Vulkan fence retired\n");
+				// A late display copy could overwrite the CPU repaint,
+				// even if no replacement device can be started.
+				if (fDesktop->LockSingleWindow()) {
+					_RedrawScreen();
+					fDesktop->UnlockSingleWindow();
+				}
+				return;
+			}
+			if (!gpu->CanPollFence())
+				return;
+			status_t status = acquire_sem_etc(fRecoverySem, 1, B_RELATIVE_TIMEOUT, delay);
+			if (status != B_TIMED_OUT && status != B_INTERRUPTED)
+				return;
+			delay = std::min<bigtime_t>(delay * 2, 1000000);
+		}
+	};
 	while (!fQuit) {
 		status_t status = acquire_sem(fRecoverySem);
 		if (status == B_INTERRUPTED)
@@ -561,9 +582,12 @@ Compositor::_RecoverGPU()
 			BAutolock locker(fLock);
 			retired = fRetiredGPU;
 			fRetiredGPU = NULL;
+			if (uint64(fGPUFrames) + fDirectFrames >= 60)
+				attempt = 0;
 		}
 		// Release scarce memory before the first delay. A failed wait
 		// can also report OOM, but leaves the submission unconfirmed.
+		retireFence(retired);
 		bool retry = retired->CanRecover();
 		delete retired;
 		if (!retry)
@@ -587,6 +611,8 @@ Compositor::_RecoverGPU()
 				}
 				break;
 			}
+			if (gpu != NULL)
+				retireFence(gpu);
 			bool pending = gpu != NULL && gpu->Pending();
 			delete gpu;
 			if (pending)
