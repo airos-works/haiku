@@ -50,6 +50,9 @@ static const bigtime_t kModifiedQuotaTimeout = 10 * 1000 * 1000;
 // cached pages a read copies with one round trip of the cache's lock
 #define COPY_RUN_PAGES		16
 
+// how often a read starts over because the file was truncated meanwhile
+static const int32 kMaxReadRestarts = 8;
+
 // A read of no more than this copies with the cache locked (the headers of a
 // program or library fit).
 static const size_t kFewBytes = 768;
@@ -91,6 +94,11 @@ struct file_cache_ref {
 		// lock is busy enough
 	uint32			read_ahead_clock;
 	read_ahead_stream read_ahead[READ_AHEAD_STREAMS];
+
+	inline VMVnodeCache* VnodeCache() const
+	{
+		return static_cast<VMVnodeCache*>(cache);
+	}
 
 	inline void SetLastAccess(int32 index, off_t access, bool isWrite)
 	{
@@ -244,8 +252,10 @@ PrecacheIO::IOFinished(status_t status, bool partialTransfer,
 	phys_size_t pagesTransferred
 		= (bytesTransferred + B_PAGE_SIZE - 1) / B_PAGE_SIZE;
 
-	if ((fOffset + (off_t)bytesTransferred) > fCache->virtual_end)
-		bytesTransferred = fCache->virtual_end - fOffset;
+	// (someone may have truncated the file meanwhile, even before our offset)
+	const off_t cacheEnd = fCache->virtual_end;
+	if ((fOffset + (off_t)bytesTransferred) > cacheEnd)
+		bytesTransferred = max_c(cacheEnd - fOffset, 0);
 
 	for (uint32 i = 0; i < pagesTransferred; i++) {
 		DEBUG_PAGE_ACCESS_START(fPages[i]);
@@ -406,8 +416,10 @@ read_pages_and_clear_partial(file_cache_ref* ref, off_t offset,
 
 	generic_size_t bytesEnd = *_numBytes;
 
-	if (offset + (off_t)bytesEnd > ref->cache->virtual_end)
-		bytesEnd = ref->cache->virtual_end - offset;
+	// (someone may have truncated the file meanwhile, even before "offset")
+	const off_t cacheEnd = ref->cache->virtual_end;
+	if (offset + (off_t)bytesEnd > cacheEnd)
+		bytesEnd = max_c(cacheEnd - offset, 0);
 
 	if (status == B_OK && bytesEnd < bytesUntouched) {
 		// Clear out any leftovers that were not touched by the above read.
@@ -1399,6 +1411,11 @@ prefetch_range(file_cache_ref* ref, off_t offset, size_t size, bool readAhead)
 	off_t pos = offset;
 	page_num_t reserved = missing;
 	while (pos < end && reserved > 0) {
+		// (the file may have been truncated while the cache was not locked)
+		const off_t cacheEnd = ref->cache->virtual_end;
+		if (pos >= cacheEnd)
+			break;
+
 		// skip what is in memory already
 		if (cache->LookupPage(pos) != NULL) {
 			pos += B_PAGE_SIZE;
@@ -1412,7 +1429,7 @@ prefetch_range(file_cache_ref* ref, off_t offset, size_t size, bool readAhead)
 		size_t maxRun = reserved * B_PAGE_SIZE;
 		if (readAhead)
 			maxRun = min_c(maxRun, (size_t)READ_AHEAD_CHUNK);
-		while (pos < end && runSize < maxRun
+		while (pos < end && pos < cacheEnd && runSize < maxRun
 			&& cache->LookupPage(pos) == NULL) {
 			runSize += B_PAGE_SIZE;
 			pos += B_PAGE_SIZE;
@@ -1803,9 +1820,12 @@ file_cache_set_size(void* _cacheRef, off_t newSize)
 	VMCache* cache = ref->cache;
 	AutoLocker<VMCache> _(cache);
 
+	const bool truncated = newSize < cache->virtual_end;
 	status_t status = cache->Resize(newSize, VM_PRIORITY_USER);
 		// Note, the priority doesn't really matter, since this cache doesn't
 		// reserve any memory.
+	if (truncated)
+		ref->VnodeCache()->Truncated();
 	return status;
 }
 
@@ -1833,30 +1853,43 @@ file_cache_read(void* _cacheRef, off_t offset, void* buffer,
 	// Bounds checking. We do this here so it applies to uncached I/O.
 	if (offset < 0)
 		return B_BAD_VALUE;
-	const off_t fileSize = ref->cache->virtual_end;
-	if (offset >= fileSize || *_size == 0) {
-		*_size = 0;
-		return B_OK;
+	const size_t requested = *_size;
+
+	for (int32 restarts = 0; ; restarts++) {
+		const int32 truncations = ref->VnodeCache()->Truncations();
+		const off_t fileSize = ref->cache->virtual_end;
+		if (offset >= fileSize || requested == 0) {
+			*_size = 0;
+			return B_OK;
+		}
+		*_size = min_c((off_t)requested, fileSize - offset);
+
+		const bool disabled = ref->disabled_count > 0;
+		status_t status;
+		if (disabled) {
+			// Caching is disabled -- read directly from the file.
+			generic_io_vec vec;
+			vec.base = (addr_t)buffer;
+			generic_size_t size = vec.length = *_size;
+			status = vfs_read_pages(ref->vnode, NULL, offset, &vec, 1, 0,
+				&size);
+			*_size = size;
+		} else
+			status = cache_io(ref, offset, (addr_t)buffer, _size, false);
+
+		if (ref->VnodeCache()->Truncations() != truncations
+			&& restarts < kMaxReadRestarts) {
+			// The file was truncated meanwhile. What we have may be the zeros
+			// behind its new end, or, if it grows again already, what its new
+			// blocks held before. And if we have nothing, there may still be
+			// something left to read.
+			continue;
+		}
+
+		if (status == B_OK && !disabled && *_size > 0)
+			read_ahead(ref, offset, *_size);
+		return status;
 	}
-	if ((off_t)(offset + *_size) > fileSize)
-		*_size = fileSize - offset;
-
-	if (ref->disabled_count > 0) {
-		// Caching is disabled -- read directly from the file.
-		generic_io_vec vec;
-		vec.base = (addr_t)buffer;
-		generic_size_t size = vec.length = *_size;
-		status_t error = vfs_read_pages(ref->vnode, NULL, offset, &vec, 1, 0,
-			&size);
-		*_size = size;
-		return error;
-	}
-
-	status_t status = cache_io(ref, offset, (addr_t)buffer, _size, false);
-	if (status == B_OK && *_size > 0)
-		read_ahead(ref, offset, *_size);
-
-	return status;
 }
 
 

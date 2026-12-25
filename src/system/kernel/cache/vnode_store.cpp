@@ -40,6 +40,7 @@ VMVnodeCache::Init(struct vnode* vnode, ModifiedPageQueue* modifiedQueue,
 
 	fVnode = vnode;
 	fFileCacheRef = NULL;
+	fTruncations = 0;
 	fModifiedPageQueue.SetTo(modifiedQueue, false);
 	fVnodeDeleted = false;
 	fModifiedRanges = &fRanges;
@@ -81,8 +82,10 @@ VMVnodeCache::Read(off_t offset, const generic_io_vec* vecs, size_t count,
 
 	generic_size_t bytesEnd = *_numBytes;
 
-	if (offset + (off_t)bytesEnd > virtual_end)
-		bytesEnd = virtual_end - offset;
+	// (someone may have truncated the file meanwhile, even before "offset")
+	const off_t cacheEnd = virtual_end;
+	if (offset + (off_t)bytesEnd > cacheEnd)
+		bytesEnd = max_c(cacheEnd - offset, 0);
 
 	// If the request could be filled completely, or an error occured,
 	// we're done here

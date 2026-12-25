@@ -52,6 +52,12 @@ public:
 			file_cache_ref*		FileCacheRef() const
 									{ return fFileCacheRef; }
 
+			// how often the file got shorter, see file_cache_read()
+			int32				Truncations()
+									{ return atomic_get(&fTruncations); }
+			void				Truncated()
+									{ atomic_add(&fTruncations, 1); }
+
 			void				VnodeDeleted()	{ fVnodeDeleted = true; }
 
 			dev_t				DeviceId() const
@@ -67,6 +73,9 @@ private:
 			file_cache_ref*		fFileCacheRef;
 			ino_t				fInode;
 			dev_t				fDevice;
+			int32				fTruncations;
+				// Every read looks at it, so it is not in file_cache_ref: other
+				// reads write there all the time.
 	BReference<ModifiedPageQueue> fModifiedPageQueue;
 	volatile bool				fVnodeDeleted;
 			VMModifiedRanges	fRanges;
