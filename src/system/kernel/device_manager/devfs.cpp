@@ -470,6 +470,12 @@ add_partition(struct devfs* fs, struct devfs_vnode* device, const char* name,
 
 	RecursiveLocker locker(fs->lock);
 
+	// the device may have been unpublished meanwhile
+	if (device->parent == NULL) {
+		status = B_ENTRY_NOT_FOUND;
+		goto err1;
+	}
+
 	// you cannot change a partition once set
 	if (devfs_find_in_dir(device->parent, name)) {
 		status = B_BAD_VALUE;
@@ -579,17 +585,22 @@ unpublish_node(struct devfs* fs, devfs_vnode* node, mode_t type)
 	if ((node->stream.type & S_IFMT) != type)
 		return B_BAD_TYPE;
 
-	recursive_lock_lock(&fs->lock);
+	RecursiveLocker locker(fs->lock);
+
+	if (node->parent == NULL) {
+		// someone else was faster
+		return B_ENTRY_NOT_FOUND;
+	}
 
 	status_t status = devfs_remove_from_dir(node->parent, node);
-	if (status < B_OK)
-		goto out;
+	if (status != B_OK)
+		return status;
 
-	status = remove_vnode(fs->volume, node->id);
+	// The node lives on as long as it is open, but its directory may be removed
+	// before.
+	node->parent = NULL;
 
-out:
-	recursive_lock_unlock(&fs->lock);
-	return status;
+	return remove_vnode(fs->volume, node->id);
 }
 
 
@@ -898,6 +909,10 @@ get_device_name(struct devfs_vnode* vnode, char* buffer, size_t size)
 
 	struct devfs_vnode* leaf = vnode;
 	size_t offset = 0;
+
+	// (a node that has been unpublished has no name anymore)
+	if (size > 0)
+		buffer[0] = '\0';
 
 	// count levels
 
@@ -1689,6 +1704,10 @@ devfs_ioctl(fs_volume* _volume, fs_vnode* _vnode, void* _cookie, uint32 op,
 				// but for now we assume it's mounted on /dev
 				strcpy(path, "/dev/");
 				get_device_name(vnode, path + 5, sizeof(path) - 5);
+				if (path[5] == '\0') {
+					// open, but not there anymore
+					return B_ENTRY_NOT_FOUND;
+				}
 				if (length && (length <= strlen(path)))
 					return ERANGE;
 				return user_strlcpy((char*)buffer, path, sizeof(path));
@@ -2153,7 +2172,16 @@ devfs_unpublish_file_device(const char* path)
 		return B_BAD_VALUE;
 	}
 
+	RecursiveLocker locker(&sDeviceFileSystem->lock);
+
+	// Each file device is published in a directory of its own, which has no
+	// use without it.
+	struct devfs_vnode* dir = node->parent;
 	status = unpublish_node(sDeviceFileSystem, node, S_IFCHR);
+	if (status == B_OK && dir != sDeviceFileSystem->root_vnode)
+		remove_empty_directory(sDeviceFileSystem, dir->parent, dir);
+
+	locker.Unlock();
 
 	put_vnode(sDeviceFileSystem->volume, node->id);
 	return status;
@@ -2201,6 +2229,8 @@ static status_t
 rename_partition(devfs_vnode* device, const char* oldName, const char* newName)
 {
 	RecursiveLocker locker(sDeviceFileSystem->lock);
+	if (device->parent == NULL)
+		return B_ENTRY_NOT_FOUND;
 	devfs_vnode* node = devfs_find_in_dir(device->parent, oldName);
 	if (node == NULL)
 		return B_ENTRY_NOT_FOUND;
@@ -2233,6 +2263,8 @@ static status_t
 set_partition_size(devfs_vnode* device, const char* name, off_t size)
 {
 	RecursiveLocker locker(sDeviceFileSystem->lock);
+	if (device->parent == NULL)
+		return B_ENTRY_NOT_FOUND;
 	devfs_vnode* node = devfs_find_in_dir(device->parent, name);
 	if (node == NULL)
 		return B_ENTRY_NOT_FOUND;
