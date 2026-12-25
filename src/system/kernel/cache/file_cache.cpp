@@ -727,6 +727,81 @@ write_to_cache(file_cache_ref* ref, off_t offset,
 }
 
 
+/*!	To be called after data was written to the file without the cache, with the
+	cache locked. Someone else may have read pages of that range into the cache
+	meanwhile (a page fault on a mapping of the file, or read ahead) and got
+	what the disk had before. They would keep that, so the data is copied to
+	them as well. Pages that are read from now on have the new contents.
+	\param writeBack Whether these pages have to be written again, even though
+		the disk has the data: one may have been changed through a mapping, and
+		been written after our data.
+	The cache is unlocked for some of the time.
+*/
+static status_t
+update_cached_pages(file_cache_ref* ref, off_t offset, addr_t buffer,
+	size_t size, bool useBuffer, bool writeBack)
+{
+	VMCache* cache = ref->cache;
+	const off_t end = offset + (off_t)size;
+
+	while (offset < end) {
+		VMCachePagesTree::Iterator it = cache->pages.GetIterator(
+			offset >> PAGE_SHIFT, true, true);
+		vm_page* page = it.Next();
+		if (page == NULL)
+			break;
+		const off_t pageStart = (off_t)page->cache_offset << PAGE_SHIFT;
+		if (pageStart >= end)
+			break;
+
+		if (page->busy) {
+			cache->WaitForPageEvents(page, PAGE_EVENT_NOT_BUSY, true);
+			continue;
+		}
+
+		if (pageStart > offset) {
+			buffer += pageStart - offset;
+			offset = pageStart;
+		}
+		const size_t bytes = min_c(pageStart + (off_t)B_PAGE_SIZE, end)
+			- offset;
+
+		// (as in do_cache_io())
+		page->busy = true;
+		cache->Unlock();
+
+		const phys_addr_t address
+			= (phys_addr_t)page->PhysicalPageNumber() * B_PAGE_SIZE
+				+ (offset - pageStart);
+		status_t status = B_OK;
+		if (useBuffer) {
+			status = vm_memcpy_to_physical(address, (void*)buffer, bytes,
+				IS_USER_ADDRESS(buffer));
+		} else
+			vm_memset_physical(address, 0, bytes);
+
+		cache->Lock();
+
+		if (writeBack) {
+			DEBUG_PAGE_ACCESS_START(page);
+			page->modified = true;
+			if (page->State() != PAGE_STATE_MODIFIED)
+				vm_page_set_state(page, PAGE_STATE_MODIFIED);
+			DEBUG_PAGE_ACCESS_END(page);
+		}
+		cache->MarkPageUnbusy(page);
+
+		if (status != B_OK)
+			return status;
+
+		buffer += bytes;
+		offset += bytes;
+	}
+
+	return B_OK;
+}
+
+
 static status_t
 write_zeros_to_file(struct vnode* vnode, off_t offset,
 	size_t* _size)
@@ -792,6 +867,10 @@ write_to_file(file_cache_ref* ref, off_t offset, int32 pageOffset,
 
 	ref->cache->Lock();
 
+	if (status == B_OK) {
+		status = update_cached_pages(ref, offset + pageOffset, buffer,
+			bufferSize, useBuffer, true);
+	}
 	return status;
 }
 
@@ -931,6 +1010,12 @@ do_cache_io(void* _cacheRef, off_t offset, addr_t buffer,
 				// In low memory situations we bypass the cache beyond a
 				// certain I/O size.
 				function = doWrite ? write_to_file : read_from_file;
+
+				// But not when the file is mapped shared: a page that is read
+				// from the disk and changed through the mapping while we write
+				// could be written, too, and overwrite our data.
+				if (doWrite && !cache->areas.IsEmpty())
+					function = write_to_cache;
 			} else
 				function = doWrite ? write_to_cache : read_into_cache;
 
@@ -1287,6 +1372,78 @@ cache_io(void* ref, off_t offset, addr_t buffer,
 	}
 
 	return status;
+}
+
+
+/*!	After a write to a file whose cache is disabled: only mappings use its pages
+	then, but they shall see the new contents as well.
+	\param mayBeModified What may_have_modified_pages() said before the write:
+		if so, the old contents of a page may have been on their way to the disk
+		while we wrote, and may have got there last. Who reads the file without
+		the cache would see them, so these pages are written again before the
+		write is over. Usually, there are none, and nothing to write.
+*/
+static status_t
+update_mapped_pages(file_cache_ref* ref, off_t offset, addr_t buffer,
+	size_t size, bool mayBeModified)
+{
+	const bool useBuffer = buffer != 0;
+	const uint32 firstPage = offset >> PAGE_SHIFT;
+	const uint32 endPage = (offset + (off_t)size + B_PAGE_SIZE - 1)
+		>> PAGE_SHIFT;
+	Thread* thread = thread_get_current_thread();
+
+	status_t status = B_OK;
+	while (status == B_OK && size > 0) {
+		const size_t chunk = min_c(size, (size_t)MAX_IO_VECS * B_PAGE_SIZE);
+
+		// As in cache_io(): the buffer may be a mapping of the very page that
+		// is busy while we copy to it.
+		bool locked = false;
+		while (true) {
+			ref->cache->Lock();
+			thread->page_fault_waits_allowed--;
+			mayBeModified |= ref->cache->MayHaveModifiedPages();
+			status = update_cached_pages(ref, offset, buffer, chunk, useBuffer,
+				mayBeModified);
+			thread->page_fault_waits_allowed++;
+			ref->cache->Unlock();
+
+			if (locked || !useBuffer
+				|| (status != B_BUSY && status != B_BAD_ADDRESS)) {
+				break;
+			}
+			status = lock_memory((void*)buffer, chunk, 0);
+			if (status != B_OK)
+				break;
+			locked = true;
+		}
+		if (locked)
+			unlock_memory((void*)buffer, chunk, 0);
+
+		buffer += chunk;
+		offset += chunk;
+		size -= chunk;
+	}
+
+	if (status == B_OK && mayBeModified) {
+		// (If this fails, the pages stay modified, and are written later.)
+		AutoLocker<VMCache> _(ref->cache);
+		vm_page_write_modified_page_range(ref->cache, firstPage, endPage, true);
+	}
+	return status;
+}
+
+
+/*!	Whether the cache of a file may have pages that are not on disk yet, or are
+	just being written.
+*/
+static bool
+may_have_modified_pages(file_cache_ref* ref)
+{
+	AutoLocker<VMCache> _(ref->cache);
+	ref->cache->CheckMappingsMayBeModified();
+	return ref->cache->page_count > 0 && ref->cache->MayHaveModifiedPages();
 }
 
 
@@ -1914,6 +2071,7 @@ file_cache_write(void* _cacheRef, off_t offset,
 
 	if (ref->disabled_count > 0) {
 		// Caching is disabled -- write directly to the file.
+		const bool mayBeModified = may_have_modified_pages(ref);
 		if (buffer != NULL) {
 			generic_io_vec vec;
 			vec.base = (addr_t)buffer;
@@ -1922,9 +2080,15 @@ file_cache_write(void* _cacheRef, off_t offset,
 			status_t error = vfs_write_pages(ref->vnode, NULL, offset, &vec,
 				1, 0, &size);
 			*_size = size;
+			if (error == B_OK)
+				error = update_mapped_pages(ref, offset, vec.base, size,
+					mayBeModified);
 			return error;
 		}
-		return write_zeros_to_file(ref->vnode, offset, _size);
+		status_t error = write_zeros_to_file(ref->vnode, offset, _size);
+		if (error == B_OK)
+			error = update_mapped_pages(ref, offset, 0, *_size, mayBeModified);
+		return error;
 	}
 
 	status_t status = cache_io(ref, offset,
