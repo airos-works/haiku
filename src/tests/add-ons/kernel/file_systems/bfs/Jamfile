@@ -33,6 +33,11 @@ SimpleTest bfs_image_sync_test :
 	: be
 ;
 
+SimpleTest bfs_index_race_test :
+	bfs_index_race_test.cpp
+	: be
+;
+
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs array ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs bufferPool ;
 SubInclude HAIKU_TOP src tests add-ons kernel file_systems bfs btree ;
