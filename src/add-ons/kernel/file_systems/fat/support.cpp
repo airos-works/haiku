@@ -1087,11 +1087,68 @@ fill_gap_with_zeros(vnode* bsdNode, off_t pos, off_t newSize)
 		status_t status = file_cache_write(bsdNode->v_cache, pos, NULL, &size);
 		if (status < B_OK)
 			return status;
+		if (size == 0)
+			return B_IO_ERROR;
 
 		pos += size;
 	}
 
 	return B_OK;
+}
+
+
+/*! The size of a file for those who read it, or ask for its size. While a write or ftruncate()
+	makes it longer, it keeps its old size, until everything it has got is there. Needs no lock.
+*/
+off_t
+visible_size(vnode* bsdNode)
+{
+	const volatile u_long& fileSize = reinterpret_cast<denode*>(bsdNode->v_data)->de_FileSize;
+
+	while (true) {
+		const u_long size = fileSize;
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			// If this is the new size already, then either v_fill_start is set, or the file has
+			// been filled
+		const off_t fillStart = atomic_get64(&bsdNode->v_fill_start);
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+		// A write that fails takes the size back: that could be over since we looked at it.
+		if (size == fileSize)
+			return min_c(static_cast<off_t>(size), fillStart);
+	}
+}
+
+
+/*! To be called before a file gets longer than oldSize, with v_size_lock and the node write locked.
+	The new clusters still hold what was there before. Until stop_filling() is called, the file has
+	its old size for everybody else: see visible_size() for reading it and for its size, and
+	file_cache_set_valid_end() for page faults and what is read in advance. The caller fills the
+	new part from its beginning to its end meanwhile.
+*/
+void
+start_filling(vnode* bsdNode, off_t oldSize)
+{
+	file_cache_set_valid_end(bsdNode->v_cache, oldSize);
+	atomic_set64(&bsdNode->v_fill_start, oldSize);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+		// who sees the new size must see this
+}
+
+
+/*! The new part of the file has its contents up to filledEnd. If the file is longer than that,
+	because a write failed and the size could not be set back, the rest stays hidden. The next write
+	that gets there fills it. v_size_lock must still be write locked.
+*/
+void
+stop_filling(vnode* bsdNode, off_t filledEnd)
+{
+	denode* fatNode = reinterpret_cast<denode*>(bsdNode->v_data);
+	if (static_cast<off_t>(fatNode->de_FileSize) <= filledEnd) {
+		file_cache_set_valid_end(bsdNode->v_cache, INT64_MAX);
+		atomic_set64(&bsdNode->v_fill_start, INT64_MAX);
+	} else
+		atomic_set64(&bsdNode->v_fill_start, filledEnd);
 }
 
 

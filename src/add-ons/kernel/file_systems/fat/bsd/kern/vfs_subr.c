@@ -115,6 +115,8 @@ getnewvnode(const char* tag, struct mount* mp, struct vop_vector* vops, struct v
 	newBsdNode->v_file_map = NULL;
 	newBsdNode->v_resizing = false;
 	newBsdNode->v_sync = false;
+	rw_lock_init(&newBsdNode->v_size_lock.haikuRW, "fat size");
+	newBsdNode->v_fill_start = INT64_MAX;
 
 	*vpp = newBsdNode;
 

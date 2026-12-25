@@ -112,6 +112,11 @@ struct vnode {
 	void* v_file_map; /* v file map for VREG nodes, otherwise NULL */
 	bool v_resizing; /* v disable IO (see comment in dosfs_wstat) */
 	bool v_sync; /* v use synchronous IO */
+	struct lock v_size_lock; /* u for VREG nodes; held while the size changes and until what was
+								added is filled, exclusively, and shared by other writes. Comes
+								before v_vnlock */
+	int64 v_fill_start; /* u the size others still see while the file grows, otherwise
+						   INT64_MAX; written with v_size_lock write locked */
 };
 
 
