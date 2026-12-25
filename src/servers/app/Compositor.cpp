@@ -440,13 +440,12 @@ Compositor::_Run()
 		bool pace = false;
 		bool retry = false;
 		if (fDesktop->LockSingleWindow()) {
-			pending = _CompositeDamage(&pollInterval, &pace, &retrace,
-				retries < 4 ? &retry : NULL);
+			pending = _CompositeDamage(&pollInterval, &pace, &retrace, &retry, retries);
 			fDesktop->UnlockSingleWindow();
 		}
 		if (retry) {
 			// Give the painter a chance to finish outside all desktop
-			// locks. Bound the total requested delay to 3.75 ms.
+			// locks. Four delays total 3.75 ms, six total 15.75 ms.
 			snooze(250 << retries);
 			retries++;
 			continue;
@@ -715,7 +714,7 @@ Compositor::_TrimDirectDamage(Window* window, int32 workspace, BRegion& pixels)
 
 bool
 Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrace,
-	bool* retry)
+	bool* retry, int retries)
 {
 	// A synchronous capture must also wait for damage already being drawn.
 	BAutolock locker(fLock);
@@ -926,8 +925,12 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 			&& !fDesktopShown && !fOverview.Active();
 		if (!ordinaryGLES || polling)
 			fOpaquePaint.key = -1;
+		// A newly visible V3D window can still be painting after
+		// the four short retries. A slide has the previous frame
+		// on screen and can afford up to one refresh in delays.
 		bool slide = fGLES && !fGLES->Buffered() && fTransition.Sliding();
-		_Composite(damage, true, (ordinaryGLES || slide) ? retry : NULL);
+		bool canRetry = slide ? retries < 6 : ordinaryGLES && retries < 4;
+		_Composite(damage, true, canRetry ? retry : NULL);
 		if (pace) {
 			// A buffered desktop already coalesces view updates in
 			// the display flush at retrace. Direct presentation can

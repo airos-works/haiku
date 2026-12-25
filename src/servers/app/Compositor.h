@@ -149,7 +149,7 @@ private:
 			void				_WaitForFrame(sem_id retrace);
 			bool				_CompositeDamage(bigtime_t* pollInterval = NULL,
 									bool* pace = NULL, sem_id* retrace = NULL,
-									bool* retry = NULL);
+									bool* retry = NULL, int retries = 0);
 			void				_PresentPending();
 			void				_DiscardPending();
 			void				_Composite(const BRegion& damage, bool useGPU = true,
