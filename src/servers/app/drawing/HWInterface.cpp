@@ -1889,14 +1889,25 @@ HWInterface::_FlushThread(FlushTarget& target)
 		bigtime_t now = system_time();
 		bigtime_t next = 0;
 		bool fromScan = false;
+		// Small copies can finish entirely before the scan starts. In
+		// that case _FlushScanRow() never samples the hardware, and
+		// switching back to the retrace semaphore once a second can
+		// cost a refresh. Renew the sample before falling back.
+		if (target.scanLineKnown == 1 && now - target.scanStart >= 1000000) {
+			_FlushScanRow(target, 0);
+			now = system_time();
+		}
 		if (target.scanLineKnown == 1 && target.scanStart != 0
-			&& target.scanPeriod > 0 && now - target.scanStart < 1000000) {
+			&& target.scanPeriod > 0 && now - target.scanStart < 1000000
+			&& target.scanStart - now <= target.scanPeriod) {
 			// The hardware told when its scans begin: the copy starts
 			// just before the next one, whatever the blank interrupt's
 			// own timing (on some GPUs it comes after the scan began).
-			next = target.scanStart + ((now - target.scanStart)
-				/ target.scanPeriod + 1) * target.scanPeriod;
-			if (next - now < 500)
+			// During the blank the reported start can be in the future.
+			next = target.scanStart;
+			if (next <= now)
+				next += ((now - next) / target.scanPeriod + 1) * target.scanPeriod;
+			if (next - now < kHeadStart)
 				next += target.scanPeriod;
 			fromScan = true;
 		} else {
