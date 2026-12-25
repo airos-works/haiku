@@ -101,14 +101,9 @@ KFileDiskDevice::SetTo(const char* filePath, const char* devicePath)
 void
 KFileDiskDevice::Unset()
 {
-	// remove the device and the directory it resides in
-	if (Path() && ID() >= 0) {
+	// remove the device (devfs removes the directory it resides in, too)
+	if (Path() && ID() >= 0)
 		_UnregisterDevice(Path());
-// TODO: Cleanup. The devfs will automatically remove the directory.
-//		KPath dirPath;
-//		if (_GetDirectoryPath(ID(), &dirPath) == B_OK)
-//			rmdir(dirPath.Path());
-	}
 
 	free(fFilePath);
 	fFilePath = NULL;
@@ -121,6 +116,18 @@ const char*
 KFileDiskDevice::FilePath() const
 {
 	return fFilePath;
+}
+
+
+/*!	Whether \a devicePath (a full path, "/dev/...") is the place of a device
+	that was made for a file.
+*/
+/*static*/ bool
+KFileDiskDevice::IsFileDevicePath(const char* devicePath)
+{
+	const size_t length = strlen(kFileDevicesDir);
+	return strncmp(devicePath, kFileDevicesDir, length) == 0
+		&& devicePath[length] == '/';
 }
 
 

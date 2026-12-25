@@ -107,7 +107,13 @@ mount_copy()
 static void
 unmount_copy()
 {
+	// The launch_daemon looks through each new volume, and keeps it busy for a
+	// moment.
 	status_t status = fs_unmount_volume(sCopyMountPoint, 0);
+	for (int i = 0; status == B_BUSY && i < 100; i++) {
+		snooze(100000);
+		status = fs_unmount_volume(sCopyMountPoint, 0);
+	}
 	if (status != B_OK)
 		fail("unmounting the copy", strerror(status));
 }

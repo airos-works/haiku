@@ -638,6 +638,11 @@ bfs_lookup(fs_volume* _volume, fs_vnode* _directory, const char* file,
 
 	Inode* inode;
 	status = get_vnode(volume->FSVolume(), *_vnodeID, (void**)&inode);
+	if (status == B_BUSY || status == B_NO_MEMORY) {
+		// The file is there, or was just removed or replaced (then the VFS
+		// asks again).
+		return status;
+	}
 	if (status != B_OK) {
 		REPORT_ERROR(status);
 		return B_ENTRY_NOT_FOUND;
@@ -1109,10 +1114,12 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 		status = file_cache_disable(inode->FileCache());
 	}
 
-	entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
-
-	if (status == B_OK)
+	if (status == B_OK) {
+		// (only now: *_vnodeID is not set if there was an error, for example as
+		// the file exists already, and others would find a wrong one)
+		entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
 		status = transaction.Done();
+	}
 
 	if (status == B_OK) {
 		// register the cookie
@@ -1208,6 +1215,36 @@ bfs_link(fs_volume* _volume, fs_vnode* dir, const char* name, fs_vnode* node)
 }
 
 
+/*!	Gets the vnode of the entry \a name, if there is one, for an operation that
+	is going to need it in a transaction, and is to be called before that is
+	started. If the vnode is just being freed, one has to wait for that, and
+	bfs_put_vnode() may need a transaction itself to get it done: within one, we
+	would wait for each other.
+	The entry can be a different one when the transaction has started, so this
+	may not help, but whoever uses it does no harm.
+	The reference must be given back before Transaction::Done(): then the last
+	one to a removed inode is that of the transaction, and its blocks are freed
+	with the journal still locked, in the same log entry. If they were freed
+	later, a crash in between would leave them allocated.
+*/
+static void
+get_entry_vnode(Volume* volume, Inode* directory, const char* name,
+	Vnode& _vnode)
+{
+	InodeReadLocker locker(directory);
+
+	BPlusTree* tree = directory->Tree();
+	ino_t id;
+	if (tree == NULL
+		|| tree->Find((const uint8*)name, strlen(name), &id) != B_OK) {
+		return;
+	}
+
+	locker.Unlock();
+	_vnode.SetTo(volume, id);
+}
+
+
 status_t
 bfs_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name)
 {
@@ -1223,6 +1260,9 @@ bfs_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status < B_OK)
 		return status;
 
+	Vnode vnode;
+	get_entry_vnode(volume, directory, name, vnode);
+
 	Transaction transaction(volume, directory->BlockNumber());
 
 	off_t id;
@@ -1230,6 +1270,7 @@ bfs_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status == B_OK) {
 		entry_cache_remove(volume->ID(), directory->ID(), name);
 
+		vnode.Unset();
 		status = transaction.Done();
 		if (status == B_OK)
 			notify_entry_removed(volume->ID(), directory->ID(), name, id);
@@ -1254,6 +1295,11 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 	// are we already done?
 	if (oldDirectory == newDirectory && !strcmp(oldName, newName))
 		return B_OK;
+
+	Vnode oldVnode;
+	get_entry_vnode(volume, oldDirectory, oldName, oldVnode);
+	Vnode replacedVnode;
+	get_entry_vnode(volume, newDirectory, newName, replacedVnode);
 
 	Transaction transaction(volume, oldDirectory->BlockNumber());
 
@@ -1281,15 +1327,16 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 
 	Vnode vnode(volume, id);
 	Inode* inode;
-	if (vnode.Get(&inode) != B_OK)
-		return B_IO_ERROR;
+	status = vnode.Get(&inode);
+	if (status != B_OK)
+		return status;
 
 	// Don't move a directory into one of its children - we soar up
 	// from the newDirectory to either the root node or the old
 	// directory, whichever comes first.
 	// If we meet our inode on that way, we have to bail out.
 
-	if (oldDirectory != newDirectory) {
+	if (oldDirectory != newDirectory && inode->IsDirectory()) {
 		ino_t parent = newDirectory->ID();
 		ino_t root = volume->RootNode()->ID();
 
@@ -1301,8 +1348,9 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 
 			Vnode vnode(volume, parent);
 			Inode* parentNode;
-			if (vnode.Get(&parentNode) != B_OK)
-				return B_ERROR;
+			status = vnode.Get(&parentNode);
+			if (status != B_OK)
+				return status;
 
 			parent = volume->ToVnode(parentNode->Parent());
 		}
@@ -1334,8 +1382,9 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 
 		Vnode vnode(volume, clobber);
 		Inode* other;
-		if (vnode.Get(&other) < B_OK)
-			return B_NAME_IN_USE;
+		status = vnode.Get(&other);
+		if (status != B_OK)
+			return status;
 
 		// only allowed, if either both nodes are directories or neither is
 		if (inode->IsDirectory() != other->IsDirectory())
@@ -1404,6 +1453,8 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 				entry_cache_remove(volume->ID(), oldDirectory->ID(), oldName);
 				entry_cache_add(volume->ID(), newDirectory->ID(), newName, id);
 
+				oldVnode.Unset();
+				replacedVnode.Unset();
 				status = transaction.Done();
 				if (status == B_OK) {
 					notify_entry_moved(volume->ID(), oldDirectory->ID(),
@@ -1793,6 +1844,9 @@ bfs_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	Volume* volume = (Volume*)_volume->private_volume;
 	Inode* directory = (Inode*)_directory->private_node;
 
+	Vnode vnode;
+	get_entry_vnode(volume, directory, name, vnode);
+
 	Transaction transaction(volume, directory->BlockNumber());
 
 	off_t id;
@@ -1803,6 +1857,7 @@ bfs_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 		entry_cache_remove(volume->ID(), directory->ID(), name);
 		entry_cache_remove(volume->ID(), id, "..");
 
+		vnode.Unset();
 		status = transaction.Done();
 		if (status == B_OK)
 			notify_entry_removed(volume->ID(), directory->ID(), name, id);

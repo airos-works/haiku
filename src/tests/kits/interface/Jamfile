@@ -134,6 +134,12 @@ SimpleTest list_view_remove_items_test :
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	;
 
+# random changes to a BOutlineListView leave no item behind or in it twice (#601)
+SimpleTest OutlineListViewChangesTest :
+	OutlineListViewChangesTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;
+
 # BFont::StringWidth() widths remembered in the kit are app_server's (#191)
 UsePrivateHeaders app ;
 SimpleTest string_width_cache_test :

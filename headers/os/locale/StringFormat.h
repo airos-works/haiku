@@ -27,6 +27,7 @@ public:
 								BStringFormat(const BLanguage& language,
 									const BString pattern);
 								BStringFormat(const BString pattern);
+								BStringFormat(const BStringFormat& other);
 								~BStringFormat();
 
 			status_t			InitCheck();

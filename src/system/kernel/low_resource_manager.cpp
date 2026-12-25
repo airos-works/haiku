@@ -328,7 +328,8 @@ dump_handlers(int argc, char** argv)
 	handlers, or until the timeout occurs (whichever happens first).
 */
 void
-low_resource(uint32 resource, uint64 requirements, uint32 flags, uint32 timeout)
+low_resource(uint32 resource, uint64 requirements, uint32 flags,
+	bigtime_t timeout)
 {
 	int32 newState = B_NO_LOW_RESOURCE;
 	switch (resource) {

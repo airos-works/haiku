@@ -28,6 +28,8 @@ public:
 
 	const char *FilePath() const;
 
+	static bool IsFileDevicePath(const char *devicePath);
+
 //	virtual void Dump(bool deep = true, int32 level = 0);
 
 protected:

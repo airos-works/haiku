@@ -691,6 +691,12 @@ KDiskDeviceManager::CreateDevice(const char* path, bool* newlyCreated)
 			return device->ID();
 		}
 
+		// The devices of files are made by CreateFileDevice() only. If we don't
+		// know this one, it has just been deleted, and the news of its creation
+		// (see DeviceWatcher) got here late.
+		if (KFileDiskDevice::IsFileDevicePath(path))
+			return B_ENTRY_NOT_FOUND;
+
 		// create a KDiskDevice for it
 		device = new(nothrow) KDiskDevice;
 		if (!device)
@@ -1388,6 +1394,10 @@ KDiskDeviceManager::_ScanPartition(KPartition* partition,
 	// the partition's device must be write-locked
 	if (partition == NULL)
 		return B_BAD_VALUE;
+	if (partition->Device()->IsObsolete()) {
+		// it was removed while the caller waited for the lock
+		return B_ENTRY_NOT_FOUND;
+	}
 	if (!partition->Device()->HasMedia() || partition->IsMounted())
 		return B_OK;
 

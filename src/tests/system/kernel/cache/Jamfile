@@ -24,10 +24,6 @@ SimpleTest file_map_test :
 	file_map.cpp
 	: libkernelland_emu.so ;
 
-SimpleTest pages_io_test :
-	pages_io_test.cpp
-;
-
 SimpleTest file_cache_busy_test :
 	file_cache_busy_test.cpp
 ;

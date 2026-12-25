@@ -33,6 +33,9 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 	}
 }
 
+# (also for collecting the strings that can be translated)
+UseBuildFeatureHeaders jpeg ;
+
 DoCatalogs JPEGTranslator :
 	x-vnd.Haiku-JPEGTranslator
 	:

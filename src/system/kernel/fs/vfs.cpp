@@ -138,7 +138,8 @@ struct fs_mount {
 	fs_mount()
 		:
 		volume(NULL),
-		device_name(NULL)
+		device_name(NULL),
+		freed_id_count(0)
 	{
 		mutex_init(&lock, "mount lock");
 	}
@@ -170,6 +171,10 @@ struct fs_mount {
 	struct vnode*	root_vnode;
 	struct vnode*	covers_vnode;	// immutable
 	KPartition*		partition;
+	int32			freed_id_count;
+		// how many node IDs others may have now, see lookup_dir_entry().
+		// (Read for each entry that is looked up; not next to the end of the
+		// entry cache, which is written to as often.)
 	VnodeList		vnodes;
 	EntryCache		entry_cache;
 	bool			unmounting;
@@ -354,6 +359,8 @@ static dev_t sNextMountID = 1;
 // How long to wait for busy vnodes (10s)
 #define BUSY_VNODE_RETRIES 2000
 #define BUSY_VNODE_DELAY 5000
+// how often to try again when nobody can be waiting for us meanwhile
+#define BUSY_VNODE_LONG_RETRIES 12000
 
 mode_t __gUmask = 022;
 
@@ -905,12 +912,21 @@ lookup_vnode(dev_t mountID, ino_t vnodeID)
 	This will also wait for BUSY_VNODE_DELAY before returning if one should
 	still wait for the vnode becoming unbusy.
 
+	The time is limited, as the one the vnode is busy for could be waiting for
+	us, for a lock of the file system for example. That is not to be expected if
+	we were not called by a file system, or while the vnode's pages are written
+	back (\a canWaitLong). But everything can take long when memory is short or
+	the disk is busy: then the limit is a minute instead of ten seconds.
+
 	\return \c true if one should retry, \c false if not.
 */
 static bool
-retry_busy_vnode(int32& tries, dev_t mountID, ino_t vnodeID)
+retry_busy_vnode(int32& tries, dev_t mountID, ino_t vnodeID,
+	bool canWaitLong)
 {
-	if (--tries < 0) {
+	const int32 limit = canWaitLong
+		? BUSY_VNODE_RETRIES - BUSY_VNODE_LONG_RETRIES : 0;
+	if (--tries < limit) {
 		// vnode doesn't seem to become unbusy
 		dprintf("vnode %" B_PRIdDEV ":%" B_PRIdINO
 			" is not becoming unbusy!\n", mountID, vnodeID);
@@ -1015,6 +1031,7 @@ free_vnode(struct vnode* vnode, bool reenter)
 		// became busy (get_vnode()) is done.
 		rw_lock_write_lock(&sVnodeLock);
 		vnode->ref_count = 1;
+		vnode->SetBeingWrittenBack(true);
 		rw_lock_write_unlock(&sVnodeLock);
 
 		// only the data needs to go back, this is no request to make it
@@ -1036,7 +1053,10 @@ free_vnode(struct vnode* vnode, bool reenter)
 			}
 			snooze(1000);
 		}
+		vnode->SetBeingWrittenBack(false);
 	}
+	if (vnode->IsWriteBackPending())
+		vnode->SetWriteBackPending(false);
 
 	// Note: If this vnode has a cache attached, there will still be two
 	// references to that cache at this point. The last one belongs to the vnode
@@ -1050,6 +1070,11 @@ free_vnode(struct vnode* vnode, bool reenter)
 	// other consumers will acquire this vnode in the meantime, we make the
 	// vnode's ref count negative.
 	vnode->ref_count = -1;
+
+	if (vnode->IsRemoved()) {
+		// From now on, a new file can get the ID.
+		atomic_add(&vnode->mount->freed_id_count, 1);
+	}
 
 	if (!vnode->IsUnpublished()) {
 		if (vnode->IsRemoved()) {
@@ -1147,6 +1172,8 @@ dec_vnode_ref_count(struct vnode* vnode, bool alwaysFree, bool reenter)
 
 	if (vnode->IsRemoved() || alwaysFree || vnode->mount->unmounting) {
 		vnode_to_be_freed(vnode);
+		if (!vnode->IsRemoved() && vnode->cache != NULL)
+			vnode->SetWriteBackPending(true);
 		vnode->SetBusy(true);
 		freeNode = true;
 	} else {
@@ -1270,6 +1297,7 @@ restart:
 		// vnodes in the Removed state (except ones still Unpublished)
 		// which are also Busy will disappear soon, so we do not wait for them.
 		const bool doNotWait = vnode->IsRemoved() && !vnode->IsUnpublished();
+		const bool canWaitLong = !reenter || vnode->IsBeingWrittenBack();
 
 		nodeLocker.Unlock();
 		rw_lock_read_unlock(&sVnodeLock);
@@ -1278,8 +1306,10 @@ restart:
 				mountID, vnodeID);
 			return B_BUSY;
 		}
-		if (doNotWait || !retry_busy_vnode(tries, mountID, vnodeID))
+		if (doNotWait || !retry_busy_vnode(tries, mountID, vnodeID,
+				canWaitLong)) {
 			return B_BUSY;
+		}
 
 		rw_lock_read_lock(&sVnodeLock);
 		goto restart;
@@ -2296,40 +2326,106 @@ entry_ref_to_vnode(dev_t mountID, ino_t directoryID, const char* name,
 
 /*!	Looks up the entry with name \a name in the directory represented by \a dir
 	and returns the respective vnode.
-	On success a reference to the vnode is acquired for the caller.
+	On success a reference to the vnode is acquired for the caller. Otherwise
+	\a _vnode is not touched: callers put what is in there.
 */
 static status_t
 lookup_dir_entry(struct vnode* dir, const char* name, struct vnode** _vnode)
 {
-	ino_t id;
-	bool missing;
+	static const int32 kMaxVerifications = 32;
+	static const int32 kMaxErrors = 4;
 
-	if (dir->mount->entry_cache.Lookup(dir->id, name, id, missing)) {
-		return missing ? B_ENTRY_NOT_FOUND
-			: get_vnode(dir->device, id, _vnode, true, false);
+	struct fs_mount* mount = dir->mount;
+	bigtime_t busySince = 0;
+	struct vnode* candidate = NULL;
+	bool askFileSystem = false;
+	int32 verifications = 0;
+	int32 errors = 0;
+
+	while (true) {
+		// Between finding the entry and getting its vnode, someone else may
+		// remove the file, or replace it with rename(). Then
+		// - its vnode is on its way out (B_BUSY),
+		// - there is no such node anymore, and the file system finds garbage,
+		// - or another file already got the ID, and we have that one.
+		// In all of these cases look again: the entry may be there, and
+		// belong to another file now.
+		const int32 freedIDs = atomic_get(&mount->freed_id_count);
+
+		struct vnode* vnode = NULL;
+		ino_t id;
+		bool missing = false;
+		status_t status;
+		const bool cached = !askFileSystem
+			&& mount->entry_cache.Lookup(dir->id, name, id, missing);
+		if (cached) {
+			status = missing ? B_ENTRY_NOT_FOUND
+				: get_vnode(dir->device, id, &vnode, true, false);
+		} else {
+			status = FS_CALL(dir, lookup, name, &id);
+			if (status == B_OK) {
+				// The lookup() hook calls get_vnode() or publish_vnode(), so we
+				// do already have a reference and just need to look the node up.
+				rw_lock_read_lock(&sVnodeLock);
+				vnode = lookup_vnode(dir->device, id);
+				rw_lock_read_unlock(&sVnodeLock);
+
+				if (vnode == NULL) {
+					panic("lookup_dir_entry(): could not lookup vnode (mountid "
+						"0x%" B_PRIx32 " vnid 0x%" B_PRIx64 ")\n", dir->device,
+						id);
+					status = B_ENTRY_NOT_FOUND;
+				}
+			}
+		}
+
+		// Nobody else could get the ID of the last one we found, as we kept the
+		// reference to it: if it is the same again, it is the right file.
+		const bool confirmed = status == B_OK && vnode == candidate;
+		if (candidate != NULL) {
+			put_vnode(candidate);
+			candidate = NULL;
+		}
+		if (confirmed) {
+			*_vnode = vnode;
+			return B_OK;
+		}
+		if (cached && missing)
+			return status;
+
+		if (status == B_BUSY) {
+			if (busySince == 0)
+				busySince = system_time();
+			else if (system_time() - busySince
+					>= (bigtime_t)BUSY_VNODE_LONG_RETRIES * BUSY_VNODE_DELAY) {
+				return status;
+			}
+
+			// The file system knows better than the entry cache, which is
+			// updated a bit later.
+			if (!cached)
+				snooze(BUSY_VNODE_DELAY);
+			askFileSystem = true;
+			continue;
+		}
+
+		// (An error is believed sooner: not every file system has an entry
+		// cache, and next to someone who deletes many files, asking one that
+		// is far away again and again would take long. But with the first one
+		// or two, the file may have been replaced each time.)
+		if (atomic_get(&mount->freed_id_count) == freedIDs
+			|| ++verifications > kMaxVerifications
+			|| (status != B_OK && ++errors > kMaxErrors)) {
+			if (status == B_OK)
+				*_vnode = vnode;
+			return status;
+		}
+
+		// Some file was freed meanwhile, maybe this one.
+		askFileSystem = false;
+		if (status == B_OK)
+			candidate = vnode;
 	}
-
-	status_t status = FS_CALL(dir, lookup, name, &id);
-	if (status != B_OK)
-		return status;
-
-	// The lookup() hook calls get_vnode() or publish_vnode(), so we do already
-	// have a reference and just need to look the node up.
-	rw_lock_read_lock(&sVnodeLock);
-	*_vnode = lookup_vnode(dir->device, id);
-	rw_lock_read_unlock(&sVnodeLock);
-
-	if (*_vnode == NULL) {
-		panic("lookup_dir_entry(): could not lookup vnode (mountid 0x%" B_PRIx32
-			" vnid 0x%" B_PRIx64 ")\n", dir->device, id);
-		return B_ENTRY_NOT_FOUND;
-	}
-
-//	ktrace_printf("lookup_dir_entry(): dir: %p (%ld, %lld), name: \"%s\" -> "
-//		"%p (%ld, %lld)", dir, dir->mount->id, dir->id, name, *_vnode,
-//		(*_vnode)->mount->id, (*_vnode)->id);
-
-	return B_OK;
 }
 
 
@@ -3894,8 +3990,9 @@ restart:
 		// create_new_vnode_and_lock() has locked for us
 
 	if (!nodeCreated && vnode->IsBusy()) {
+		const bool isBeingWrittenBack = vnode->IsBeingWrittenBack();
 		nodeLocker.Unlock();
-		if (!retry_busy_vnode(tries, volume->id, vnodeID))
+		if (!retry_busy_vnode(tries, volume->id, vnodeID, isBeingWrittenBack))
 			return B_BUSY;
 		goto restart;
 	}
@@ -3955,8 +4052,9 @@ restart:
 		&& vnode->private_node == privateNode && vnode->ops == ops) {
 		// already known, but not published
 	} else if (vnode->IsBusy()) {
+		const bool isBeingWrittenBack = vnode->IsBeingWrittenBack();
 		locker.Unlock();
-		if (!retry_busy_vnode(tries, volume->id, vnodeID))
+		if (!retry_busy_vnode(tries, volume->id, vnodeID, isBeingWrittenBack))
 			return B_BUSY;
 		goto restart;
 	} else
@@ -8808,6 +8906,7 @@ public:
 
 private:
 			struct vnode*		_NextVnode();
+			void				_WaitForFreedVnodes();
 			void				_WriteFiles(bool startHelpers);
 			void				_StartHelper();
 	static	status_t			_HelperEntry(void* self);
@@ -8826,6 +8925,7 @@ private:
 				// somebody creating files all the time there would be no end
 				// to it. (A vnode that is freed and loaded again gets behind
 				// it, too; free_vnode() has written its pages.)
+			int32				fSawFreedVnode;
 			int32				fError;
 			thread_id			fHelpers[kMaxHelpers];
 			int32				fHelperCount;
@@ -8835,6 +8935,7 @@ private:
 MountFilesWriter::MountFilesWriter(struct fs_mount* mount)
 	:
 	fMount(mount),
+	fSawFreedVnode(0),
 	fError(B_OK),
 	fHelperCount(0)
 {
@@ -8874,7 +8975,65 @@ MountFilesWriter::Write()
 	for (int32 i = 0; i < fHelperCount; i++)
 		wait_for_thread(fHelpers[i], NULL);
 
+	if (atomic_get(&fSawFreedVnode) != 0)
+		_WaitForFreedVnodes();
+
 	return atomic_get(&fError);
+}
+
+
+/*!	Waits until the vnodes that were busy because they are freed, so that
+	_NextVnode() left them out, have no modified pages anymore: free_vnode()
+	writes them back, but it may not have got to that yet.
+	(There is an end to this: a vnode that is freed does not come back to its
+	place in the list.)
+*/
+void
+MountFilesWriter::_WaitForFreedVnodes()
+{
+	static const bigtime_t kMinDelay = 500;
+	static const bigtime_t kMaxDelay = 20000;
+
+	{
+		// from the start again
+		ReadLocker locker(sVnodeLock);
+		MutexLocker mountLocker(fMount->lock);
+		fMount->vnodes.Remove(&fPosition);
+		fMount->vnodes.Add(&fPosition, false);
+	}
+
+	bigtime_t delay = kMinDelay;
+	while (true) {
+		bool pending = false;
+		{
+			ReadLocker locker(sVnodeLock);
+			MutexLocker mountLocker(fMount->lock);
+
+			struct vnode* next = fMount->vnodes.GetNext(&fPosition);
+			struct vnode* lastSeen = NULL;
+			int32 maxVnodesToSee = kMaxVnodesPerLock;
+			while (next != NULL && next != &fEnd && maxVnodesToSee-- > 0) {
+				pending = next->IsWriteBackPending();
+				if (pending)
+					break;
+				lastSeen = next;
+				next = fMount->vnodes.GetNext(next);
+			}
+
+			if (lastSeen != NULL) {
+				fMount->vnodes.Remove(&fPosition);
+				fMount->vnodes.InsertBefore(fMount->vnodes.GetNext(lastSeen),
+					&fPosition);
+				delay = kMinDelay;
+			} else if (!pending)
+				return;
+		}
+
+		if (pending) {
+			snooze(delay);
+			delay = min_c(delay * 2, kMaxDelay);
+		}
+	}
 }
 
 
@@ -8902,6 +9061,8 @@ MountFilesWriter::_NextVnode()
 		while (vnode == NULL && next != NULL && next != &fEnd
 			&& maxVnodesToSee-- > 0) {
 			lastSeen = next;
+			if (next->IsWriteBackPending())
+				atomic_set(&fSawFreedVnode, 1);
 			VMCache* cache = atomic_pointer_get(&next->cache);
 			if (cache != NULL && !next->IsRemoved() && !next->IsBusy()
 				&& cache_may_have_modified_pages(cache)) {
@@ -8925,8 +9086,11 @@ MountFilesWriter::_NextVnode()
 			continue;
 
 		AutoLocker<Vnode> nodeLocker(vnode);
-		if (vnode->IsBusy() || vnode->IsRemoved())
+		if (vnode->IsBusy() || vnode->IsRemoved()) {
+			if (vnode->IsWriteBackPending())
+				atomic_set(&fSawFreedVnode, 1);
 			continue;
+		}
 
 		if (inc_vnode_ref_count(vnode) == 0) {
 			// this vnode has been unused before

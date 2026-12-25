@@ -16,7 +16,8 @@
 	-d	where to put the file, /tmp by default
 
 	Fails when a page has the wrong contents, or a program made no progress for
-	two minutes. Prints the longest time each needed for one step.
+	two minutes. Prints the longest time each needed for one step, and what it
+	did in it.
 */
 
 #include <errno.h>
@@ -28,6 +29,8 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include <algorithm>
 
 #include <OS.h>
 
@@ -43,6 +46,8 @@ struct worker_state {
 	volatile int64			steps;
 	volatile bigtime_t		longest;
 	volatile bigtime_t		stepStart;
+	const char*	volatile	step;
+	const char*	volatile	longestStep;
 };
 
 static worker_state* sStates;
@@ -51,13 +56,19 @@ static bigtime_t sEnd;
 static const char* sDirectory = "/tmp";
 
 
+/*!	All steps are short, one call or up to 64 pages (256 kB), so that the times
+	of the programs can be compared.
+*/
 static void
-begin_step()
+begin_step(const char* step)
 {
 	bigtime_t now = system_time();
-	if (sState->steps > 0 && now - sState->stepStart > sState->longest)
+	if (sState->steps > 0 && now - sState->stepStart > sState->longest) {
 		sState->longest = now - sState->stepStart;
+		sState->longestStep = sState->step;
+	}
 	sState->stepStart = now;
+	sState->step = step;
 	sState->steps++;
 }
 
@@ -130,8 +141,8 @@ memory_worker(size_t size, uint32 salt)
 	uint8* generations = (uint8*)map_memory(pages);
 
 	for (size_t page = 0; page < pages; page++) {
-		if (page % 256 == 0)
-			begin_step();
+		if (page % 64 == 0)
+			begin_step("first write");
 		fill_page(base, page, 0, salt);
 	}
 
@@ -142,7 +153,7 @@ memory_worker(size_t size, uint32 salt)
 		const size_t count = sequential ? pages / 4 : 1024;
 		for (size_t i = 0; i < count; i++) {
 			if (i % 64 == 0) {
-				begin_step();
+				begin_step("use");
 				if (system_time() >= sEnd)
 					break;
 			}
@@ -155,10 +166,9 @@ memory_worker(size_t size, uint32 salt)
 		}
 	}
 
-	begin_step();
 	for (size_t page = 0; page < pages; page++) {
 		if (page % 64 == 0)
-			begin_step();
+			begin_step("last pass");
 		check_page("last pass", base, page, generations[page], salt);
 	}
 }
@@ -176,7 +186,8 @@ fork_worker(size_t size)
 
 	uint32 generation = 0;
 	while (system_time() < sEnd) {
-		begin_step();
+		begin_step("fork()");
+		const bigtime_t forkTime = system_time();
 		pid_t child = fork();
 		if (child < 0) {
 			// out of memory for it: not what is tested here
@@ -184,29 +195,49 @@ fork_worker(size_t size)
 			continue;
 		}
 		if (child == 0) {
+			sState = &sStates[kWorkers];
+			sState->name = "child";
+			sState->step = "start";
+			sState->stepStart = forkTime;
 			for (size_t page = 0; page < pages; page++) {
+				if (page % 64 == 0)
+					begin_step("copy on write");
 				check_page("child", base, page, generation, 1);
 				if (page % 3 == 0)
 					fill_page(base, page, 1000, 2);
 			}
 			for (size_t page = 0; page < pages; page++) {
+				if (page % 64 == 0)
+					begin_step("use after copy on write");
 				check_page("child again", base, page,
 					page % 3 == 0 ? 1000 : generation, page % 3 == 0 ? 2 : 1);
 			}
+			begin_step("end");
 			_exit(0);
 		}
 
-		for (size_t page = 0; page < pages; page += 2)
+		for (size_t page = 0; page < pages; page += 2) {
+			if (page % 64 == 0)
+				begin_step("copy on write");
 			fill_page(base, page, generation + 1, 1);
+		}
 
+		// The child touches 40 MB meanwhile. That is no single step, and it
+		// measures its own: only what comes after its last one counts here.
+		begin_step("wait for the child");
 		int status;
 		if (waitpid(child, &status, 0) != child || !WIFEXITED(status)
 			|| WEXITSTATUS(status) != 0) {
 			fprintf(stderr, "FAIL fork: child returned %#x\n", status);
 			_exit(1);
 		}
+		sState->stepStart
+			= std::max((bigtime_t)sState->stepStart,
+				(bigtime_t)sStates[kWorkers].stepStart);
 
 		for (size_t page = 0; page < pages; page++) {
+			if (page % 64 == 0)
+				begin_step("use after fork()");
 			check_page("parent", base, page,
 				page % 2 == 0 ? generation + 1 : generation, 1);
 			fill_page(base, page, generation + 1, 1);
@@ -235,7 +266,7 @@ file_worker(size_t size)
 	uint8 buffer[16 * B_PAGE_SIZE];
 	for (uint32 generation = 0; system_time() < sEnd; generation++) {
 		for (size_t page = 0; page < pages; page += 16) {
-			begin_step();
+			begin_step("write()");
 			for (size_t i = 0; i < 16; i++) {
 				// (the page number is that in the buffer)
 				fill_page(buffer, i, generation, (uint32)(page + i) * 7);
@@ -248,10 +279,12 @@ file_worker(size_t size)
 				_exit(1);
 			}
 		}
-		begin_step();
-		if (generation % 2 == 0)
+		if (generation % 2 == 0) {
+			begin_step("fsync()");
 			fsync(fd);
+		}
 
+		begin_step("mmap() of the file");
 		uint8* mapped = (uint8*)mmap(NULL, size, PROT_READ | PROT_WRITE,
 			MAP_SHARED, fd, 0);
 		if (mapped == MAP_FAILED) {
@@ -260,7 +293,7 @@ file_worker(size_t size)
 		}
 		for (size_t page = 0; page < pages; page++) {
 			if (page % 64 == 0)
-				begin_step();
+				begin_step("use the mapping");
 			check_page("mapped file",
 				mapped + (page - page % 16) * B_PAGE_SIZE, page % 16,
 				generation, (uint32)page * 7);
@@ -269,10 +302,11 @@ file_worker(size_t size)
 					generation + 5000, (uint32)page * 7);
 			}
 		}
+		begin_step("munmap() of the file");
 		munmap(mapped, size);
 
 		for (size_t page = 0; page < pages; page += 16) {
-			begin_step();
+			begin_step("read()");
 			if (pread(fd, buffer, sizeof(buffer), (off_t)page * B_PAGE_SIZE)
 					!= (ssize_t)sizeof(buffer)) {
 				fprintf(stderr, "FAIL file: read: %s\n", strerror(errno));
@@ -296,16 +330,22 @@ churn_worker(size_t size)
 	unsigned seed = 5;
 	const size_t pages = size / B_PAGE_SIZE;
 	for (uint32 round = 0; system_time() < sEnd; round++) {
-		begin_step();
+		begin_step("mmap()");
 		uint8* base = (uint8*)map_memory(size);
-		for (size_t page = 0; page < pages; page++)
+		for (size_t page = 0; page < pages; page++) {
+			if (page % 64 == 0)
+				begin_step("write new memory");
 			fill_page(base, page, round, 3);
+		}
 
 		const size_t first = rand_r(&seed) % (pages / 2);
 		const bool isFree = rand_r(&seed) % 2 == 0;
+		begin_step("madvise()");
 		madvise(base + first * B_PAGE_SIZE, pages / 4 * B_PAGE_SIZE,
 			isFree ? MADV_FREE : MADV_DONTNEED);
 		for (size_t page = 0; page < pages; page++) {
+			if (page % 64 == 0)
+				begin_step("use new memory");
 			if (page >= first && page < first + pages / 4) {
 				const uint64 value = *(uint64*)(base + page * B_PAGE_SIZE);
 				if (value != 0 && value != page_value(page, round, 3))
@@ -314,6 +354,7 @@ churn_worker(size_t size)
 			} else
 				check_page("churn", base, page, round, 3);
 		}
+		begin_step("munmap()");
 		munmap(base, size);
 	}
 }
@@ -374,9 +415,14 @@ main(int argc, char** argv)
 	mlock(sStates, B_PAGE_SIZE);
 	sEnd = system_time() + seconds * 1000000LL;
 
+	// (the last one is for the children of the fork worker)
+	sStates[kWorkers].name = "child";
+	sStates[kWorkers].step = sStates[kWorkers].longestStep = "";
+
 	pid_t workers[kWorkers];
 	for (int i = 0; i < kWorkers; i++) {
 		sStates[i].name = "starting";
+		sStates[i].step = sStates[i].longestStep = "";
 		sStates[i].stepStart = system_time();
 		workers[i] = fork();
 		if (workers[i] < 0) {
@@ -438,10 +484,11 @@ main(int argc, char** argv)
 		}
 	}
 
-	for (int i = 0; i < kWorkers; i++) {
-		printf("%-8s %8" B_PRId64 " steps, longest %6" B_PRId64 " ms\n",
+	for (int i = 0; i <= kWorkers; i++) {
+		printf("%-8s %8" B_PRId64 " steps, longest %6" B_PRId64 " ms (%s)\n",
 			(const char*)sStates[i].name, sStates[i].steps,
-			sStates[i].longest / 1000);
+			sStates[i].longest / 1000,
+			(const char*)sStates[i].longestStep);
 	}
 	get_system_info(&info);
 	printf("swap used at the end: %" B_PRIu64 " MiB\n",

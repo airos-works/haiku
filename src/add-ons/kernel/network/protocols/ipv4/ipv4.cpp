@@ -1510,6 +1510,12 @@ ipv4_getsockopt(net_protocol* _protocol, int level, int option, void* value,
 	if (level == IPPROTO_IP) {
 		bool isDgramOrRaw = protocol->socket->type == SOCK_DGRAM
 			|| protocol->socket->type == SOCK_RAW;
+		if (option == IP_OPTIONS) {
+			// Options cannot be set, and those of received packets are not
+			// kept: a socket never has any. (sshd asks for each connection.)
+			*_length = 0;
+			return B_OK;
+		}
 		if (option == IP_HDRINCL) {
 			return get_int_option(value, *_length,
 				(protocol->flags & IP_FLAG_HEADER_INCLUDED) != 0);

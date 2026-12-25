@@ -299,8 +299,10 @@ BOutlineListView::AddItem(BListItem* item, int32 fullListIndex)
 
 	if (item->fLevel > 0) {
 		BListItem* super = _SuperitemForIndex(fullListIndex, item->fLevel);
-		if (super == NULL)
+		if (super == NULL) {
+			item->SetItemVisible(false);
 			return true;
+		}
 
 		bool hadSubitems = super->fHasSubitems;
 		super->fHasSubitems = true;
@@ -317,6 +319,8 @@ BOutlineListView::AddItem(BListItem* item, int32 fullListIndex)
 	}
 
 	int32 listIndex = _FindPreviousVisibleIndex(fullListIndex);
+	item->SetItemVisible(true);
+		// (it may have been invisible in a list before)
 
 	if (!BListView::AddItem(item, IndexOf(FullListItemAt(listIndex)) + 1)) {
 		// adding didn't work out, we need to remove it from the main list again
@@ -371,8 +375,7 @@ BOutlineListView::RemoveItems(int32 fullListIndex, int32 count)
 		return false;
 
 	// Find the range that goes. This has the same result as calling
-	// RemoveItem() "count" times, and that deletes the subitems of an item, but
-	// only if the item is visible.
+	// RemoveItem() "count" times, and that deletes the subitems of an item.
 	const int32 fullCount = FullListCountItems();
 	int32 fullListEnd = fullListIndex;
 	int32 visibleIndex = -1;
@@ -380,10 +383,7 @@ BOutlineListView::RemoveItems(int32 fullListIndex, int32 count)
 	BList subItems;
 	while (count-- > 0 && fullListEnd < fullCount) {
 		BListItem* item = FullListItemAt(fullListEnd++);
-		if (!item->IsItemVisible())
-			continue;
-
-		if (visibleCount++ == 0)
+		if (item->IsItemVisible() && visibleCount++ == 0)
 			visibleIndex = IndexOf(item);
 
 		while (fullListEnd < fullCount) {
@@ -391,8 +391,8 @@ BOutlineListView::RemoveItems(int32 fullListIndex, int32 count)
 			if (subItem->OutlineLevel() <= item->OutlineLevel())
 				break;
 
-			if (subItem->IsItemVisible())
-				visibleCount++;
+			if (subItem->IsItemVisible() && visibleCount++ == 0)
+				visibleIndex = IndexOf(subItem);
 			subItems.AddItem(subItem);
 			fullListEnd++;
 		}
@@ -400,8 +400,7 @@ BOutlineListView::RemoveItems(int32 fullListIndex, int32 count)
 
 	fFullList.RemoveItems(fullListIndex, fullListEnd - fullListIndex);
 
-	// The item before the range might have lost its last subitem, or got those
-	// of an invisible item that was removed.
+	// The item before the range might have lost its last subitem.
 	if (fullListIndex > 0) {
 		BListItem* previous = FullListItemAt(fullListIndex - 1);
 		BListItem* next = FullListItemAt(fullListIndex);
@@ -702,6 +701,10 @@ BOutlineListView::SortItemsUnder(BListItem* superItem, bool oneLevelOnly,
 	// populates the entries back into the full and display lists
 
 	int32 firstIndex = FullListIndexOf(superItem) + 1;
+	if (superItem != NULL && firstIndex == 0)
+		return;
+
+	const int32 previousVisibleIndex = _FindPreviousVisibleIndex(firstIndex);
 	int32 lastIndex = firstIndex;
 	BList* tree = _BuildTree(superItem, lastIndex);
 
@@ -710,13 +713,16 @@ BOutlineListView::SortItemsUnder(BListItem* superItem, bool oneLevelOnly,
 	// Populate to the full list
 	_PopulateTree(tree, fFullList, firstIndex, false);
 
-	if (superItem == NULL
-		|| (superItem->IsItemVisible() && superItem->IsExpanded())) {
-		// Populate to BListView's list
-		firstIndex = fList.IndexOf(superItem) + 1;
-		lastIndex = firstIndex;
-		_PopulateTree(tree, fList, lastIndex, true);
+	// Populate to BListView's list. That has exactly the visible items in the
+	// order of the full list. (Don't go by which items are expanded: when an
+	// item skips a level, sorting can put it after one it does not belong to.)
+	firstIndex = 0;
+	if (previousVisibleIndex >= 0)
+		firstIndex = fList.IndexOf(FullListItemAt(previousVisibleIndex)) + 1;
+	lastIndex = firstIndex;
+	_PopulateTree(tree, fList, lastIndex, true);
 
+	if (lastIndex > firstIndex) {
 		if (fFirstSelected != -1) {
 			// update selection hints
 			fFirstSelected = _CalcFirstSelected(0);
@@ -852,6 +858,11 @@ BOutlineListView::ExpandOrCollapse(BListItem* item, bool expand)
 
 	item->fExpanded = expand;
 
+	// The subitems of an invisible item stay invisible. They follow when it
+	// becomes visible itself.
+	if (!item->IsItemVisible())
+		return;
+
 	// TODO: merge these cases together, they are pretty similar
 
 	if (expand) {
@@ -876,10 +887,11 @@ BOutlineListView::ExpandOrCollapse(BListItem* item, bool expand)
 				if (index <= fLastSelected)
 					fLastSelected++;
 
-				fList.AddItem(item, index++);
+				fList.AddItem(item, index);
 				item->Update(this, &font);
 				item->SetItemVisible(true);
 			}
+			index++;
 
 			if (item->HasSubitems() && !item->IsExpanded()) {
 				// Skip hidden children
@@ -887,6 +899,8 @@ BOutlineListView::ExpandOrCollapse(BListItem* item, bool expand)
 				items++;
 
 				while (count > 0 && items[0]->fLevel > subLevel) {
+					if (items[0]->IsItemVisible())
+						index++;
 					items++;
 					count--;
 				}
@@ -1026,9 +1040,10 @@ BOutlineListView::_PopulateTree(BList* tree, BList& target,
 	for (int32 index = 0; index < count; index++) {
 		BListItem* item = (BListItem*)tree->ItemAtFast(index);
 
-		items[firstIndex++] = item;
+		if (!onlyVisible || item->IsItemVisible())
+			items[firstIndex++] = item;
 
-		if (item->HasSubitems() && (!onlyVisible || item->IsExpanded())) {
+		if (item->HasSubitems()) {
 			_PopulateTree(item->fTemporaryList, target, firstIndex,
 				onlyVisible);
 		}
@@ -1180,22 +1195,22 @@ BOutlineListView::_RemoveItem(BListItem* item, int32 fullListIndex)
 	int32 superIndex;
 	BListItem* super = _SuperitemForIndex(fullListIndex, level, &superIndex);
 
-	if (item->IsItemVisible()) {
-		// remove children, too
-		while (fullListIndex + 1 < FullListCountItems()) {
-			BListItem* subItem = FullListItemAt(fullListIndex + 1);
+	// remove children, too
+	while (fullListIndex + 1 < FullListCountItems()) {
+		BListItem* subItem = FullListItemAt(fullListIndex + 1);
 
-			if (subItem->OutlineLevel() <= level)
-				break;
+		if (subItem->OutlineLevel() <= level)
+			break;
 
-			if (subItem->IsItemVisible())
-				BListView::RemoveItem(subItem);
+		if (subItem->IsItemVisible())
+			BListView::RemoveItem(subItem);
 
-			fFullList.RemoveItem(fullListIndex + 1);
-			delete subItem;
-		}
-		BListView::RemoveItem(item);
+		fFullList.RemoveItem(fullListIndex + 1);
+		delete subItem;
 	}
+
+	if (item->IsItemVisible())
+		BListView::RemoveItem(item);
 
 	fFullList.RemoveItem(fullListIndex);
 

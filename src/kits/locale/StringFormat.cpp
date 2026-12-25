@@ -36,6 +36,15 @@ BStringFormat::BStringFormat(const BString pattern)
 }
 
 
+BStringFormat::BStringFormat(const BStringFormat& other)
+	:
+	BFormat(other),
+	fFormatter(other.fFormatter != NULL
+		? new MessageFormat(*other.fFormatter) : NULL)
+{
+}
+
+
 BStringFormat::~BStringFormat()
 {
 	delete fFormatter;

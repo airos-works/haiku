@@ -3555,6 +3555,11 @@ Inode::Remove(Transaction& transaction, const char* name, ino_t* _id,
 	Vnode vnode(fVolume, id);
 	Inode* inode;
 	status_t status = vnode.Get(&inode);
+	if (status == B_BUSY || status == B_NO_MEMORY) {
+		// Nothing is wrong with the inode. Without its entry, nobody would ever
+		// free its blocks.
+		return status;
+	}
 	if (status < B_OK) {
 		REPORT_ERROR(status);
 		return fTree->Remove(transaction, name, id);
@@ -3676,6 +3681,8 @@ Inode::Create(Transaction& transaction, Inode* parent, const char* name,
 			Vnode vnode(volume, offset);
 			Inode* inode;
 			status_t status = vnode.Get(&inode);
+			if (status == B_BUSY || status == B_NO_MEMORY)
+				return status;
 			if (status != B_OK) {
 				REPORT_ERROR(status);
 				return B_ENTRY_NOT_FOUND;

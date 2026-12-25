@@ -21,3 +21,7 @@ SimpleTest DiskDeviceTest
 ;
 
 Depends DiskDeviceTest : userland_disk_system_modules ;
+
+# the directory of a file's device goes with it
+SimpleTest file_device_directory_test : file_device_directory_test.cpp
+	: be [ TargetLibsupc++ ] ;

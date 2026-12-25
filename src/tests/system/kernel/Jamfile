@@ -144,6 +144,9 @@ SimpleTest vnode_race_test : vnode_race_test.cpp ;
 SimpleTest sync_busy_writers_test : sync_busy_writers_test.cpp
 	: [ TargetLibstdc++ ] ;
 
+# replacing a file with rename() never lets others not find it (#614)
+SimpleTest rename_replace_test : rename_replace_test.cpp ;
+
 # a new semaphore reported the latest holder of the one that had its slot
 # before (airos-works/haiku#153)
 SimpleTest sem_slot_reuse_test : sem_slot_reuse_test.cpp ;
