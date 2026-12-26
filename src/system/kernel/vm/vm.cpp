@@ -6687,6 +6687,23 @@ extern "C" int32
 __get_memory_map_haiku(const void* address, size_t numBytes,
 	physical_entry* table, int32 numEntries)
 {
+	// BSD network drivers translate each DMA buffer with this one-byte
+	// query. The caller keeps the buffer wired. As in the interrupt path
+	// of get_memory_map_etc(), we can look it up without taking the map
+	// lock. Keep the private VM layout out of the driver binary.
+	const addr_t virtualAddress = (addr_t)address;
+	if (numBytes == 1 && numEntries == 1 && IS_KERNEL_ADDRESS(virtualAddress)) {
+		const addr_t page = ROUNDDOWN(virtualAddress, B_PAGE_SIZE);
+		phys_addr_t physical;
+		uint32 flags;
+		if (VMAddressSpace::Kernel()->TranslationMap()->QueryInterrupt(page,
+				&physical, &flags) == B_OK && (flags & PAGE_PRESENT) != 0) {
+			table[0].address = physical + (virtualAddress - page);
+			table[0].size = 1;
+			return B_OK;
+		}
+	}
+
 	uint32 entriesRead = numEntries;
 	status_t error = get_memory_map_etc(B_CURRENT_TEAM, address, numBytes,
 		table, &entriesRead);
