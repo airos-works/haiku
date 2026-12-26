@@ -1050,9 +1050,54 @@ arch_debug_stack_trace(void)
 }
 
 
+// Outside KDL the caller holds the scheduler lock with interrupts off.
+// Never enter the debugger's fault handler or follow a user frame into
+// another team's address space. Only the wired kernel stack can be read.
+static bool
+walk_kernel_stack(Thread* thread, bool (*callback)(void*, addr_t), void* context)
+{
+	addr_t bp;
+	if (thread == thread_get_current_thread())
+		bp = x86_get_stack_frame();
+	else if (thread->state == B_THREAD_RUNNING)
+		return false;
+	else
+		bp = thread->arch_info.GetFramePointer();
+
+	const addr_t base = thread->kernel_stack_base
+		+ KERNEL_STACK_GUARD_PAGES * B_PAGE_SIZE;
+	const addr_t top = thread->kernel_stack_top;
+	while (bp >= base && bp < top && top - bp >= sizeof(stack_frame)) {
+		addr_t ip, next;
+		if (is_iframe(thread, bp)) {
+			if (top - bp < sizeof(iframe))
+				break;
+			ip = ((iframe*)bp)->ip;
+			next = ((iframe*)bp)->bp;
+		} else {
+			stack_frame* frame = (stack_frame*)bp;
+			ip = frame->return_address;
+			next = (addr_t)frame->previous;
+		}
+
+		if (!IS_KERNEL_ADDRESS(ip))
+			break;
+		if (callback(context, ip))
+			return true;
+		if (next <= bp)
+			break;
+		bp = next;
+	}
+	return false;
+}
+
+
 bool
 arch_debug_walk_stack(Thread* thread, bool (*callback)(void*, addr_t), void* context)
 {
+	if (!debug_debugger_running())
+		return walk_kernel_stack(thread, callback, context);
+
 	DebuggedThreadSetter threadSetter(thread);
 
 	addr_t bp;
