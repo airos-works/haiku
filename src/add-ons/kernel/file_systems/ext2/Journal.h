@@ -286,6 +286,7 @@ protected:
 			uint32				fLogEnd;
 			uint32				fFreeBlocks;
 			uint32				fMaxTransactionSize;
+			uint32				fDescriptorTags;
 
 			uint32				fCurrentCommitID;
 
@@ -319,6 +320,7 @@ private:
 			
 			size_t				_CurrentTransactionSize() const;
 			size_t				_FullTransactionSize() const;
+			size_t				_LogBlocks(size_t size) const;
 			size_t				_MainTransactionSize() const;
 			
 	virtual	status_t			_TransactionDone(bool success);
