@@ -12,6 +12,8 @@ local sources =
 	Country.cpp
 	DefaultCatalog.cpp
 	EditableCatalog.cpp
+	FlatCatalog.cpp
+	FlatCatalogFormat.cpp
 	FormattingConventions.cpp
 	HashMapCatalog.cpp
 	InitLocaleKit.cpp

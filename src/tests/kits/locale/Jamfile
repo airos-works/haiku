@@ -55,6 +55,11 @@ SimpleTest date_format_cache_test :
 		[ BuildFeatureAttribute icu : libraries ]
 	;
 
+SimpleTest flat_catalog_test :
+	FlatCatalogTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;
+
 Addon catalogTestAddOn
 	: catalogTestAddOn.cpp
 	: be

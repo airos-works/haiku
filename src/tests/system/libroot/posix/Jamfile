@@ -43,6 +43,15 @@ if [ FIsBuildFeatureEnabled icu ] {
 	Includes [ FGristFiles locale_tables_test.cpp ] : $(headers) ;
 	SimpleTest locale_tables_test : locale_tables_test.cpp
 		: [ BuildFeatureAttribute icu : libraries ] [ TargetLibstdc++ ] ;
+
+	ObjectHdrs [ FGristFiles time_zone_test.o ]
+		: [ PrivateHeaders [ FDirName libroot locale ]
+			[ FDirName libroot time ] shared ]
+			[ FDirName $(HAIKU_TOP) src system libroot posix locale ]
+			[ BuildFeatureAttribute icu : headers : path ] ;
+	Includes [ FGristFiles time_zone_test.cpp ] : $(headers) ;
+	SimpleTest time_zone_test : time_zone_test.cpp
+		: [ BuildFeatureAttribute icu : libraries ] [ TargetLibstdc++ ] ;
 }
 SimpleTest malloc_return_test : malloc_return_test.cpp ;
 SimpleTest malloc_pools_test : malloc_pools_test.cpp ;

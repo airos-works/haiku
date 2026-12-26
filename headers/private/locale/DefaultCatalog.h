@@ -41,6 +41,9 @@ class DefaultCatalog : public HashMapCatalog {
 		status_t WriteToFile(const char *path = NULL);
 		status_t WriteToResource(const entry_ref &appOrAddOnRef);
 
+		status_t WriteFlatFile(const char *path = NULL);
+			// in the format all programs can share, see FlatCatalog.h
+
 		status_t ReadFromStandardLocations();
 
 		status_t SetRawString(const CatKey& key, const char *translated);
@@ -48,6 +51,9 @@ class DefaultCatalog : public HashMapCatalog {
 
 		static BCatalogData *Instantiate(const entry_ref& catalogOwner,
 			const char *language, uint32 fingerprint);
+		static BCatalogData *LoadFromStandardLocations(const char *signature,
+			const char *language);
+			// These two return a FlatCatalog for a file in that format.
 		static BCatalogData *Create(const char *signature,
 			const char *language);
 
@@ -58,6 +64,22 @@ class DefaultCatalog : public HashMapCatalog {
 		status_t Flatten(BDataIO *dataIO);
 		status_t Unflatten(BDataIO *dataIO);
 		void UpdateAttributes(BFile& catalogFile);
+
+		status_t _WriteFile(const char *path, bool flat);
+		status_t _ReadData(const void *data, size_t size);
+		status_t _ReadFlat(const void *data, size_t size);
+		static status_t _MakeCatalog(const void *data, size_t dataSize,
+			size_t size, const char *path, BFile *file, const char *signature,
+			const char *language, uint32 fingerprint,
+			BCatalogData *&_catalog);
+		static status_t _LoadFile(const char *path, const char *signature,
+			const char *language, uint32 fingerprint,
+			BCatalogData *&_catalog);
+		static status_t _LoadResource(const entry_ref &appOrAddOnRef,
+			const char *signature, const char *language, uint32 fingerprint,
+			BCatalogData *&_catalog);
+		static BCatalogData *_LoadFromStandardLocations(const char *signature,
+			const char *language, uint32 fingerprint);
 
 		mutable BString		fPath;
 };

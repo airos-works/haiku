@@ -23,7 +23,9 @@
 #include <LocaleData.h>
 #include <timelocal.h>
 
+#include "GregorianTime.h"
 #include "LocaleTables.h"
+#include "TimeZoneNames.h"
 
 
 extern "C" struct tm* __gmtime_r_fallback(const time_t* timep, struct tm* tmp);
@@ -43,12 +45,16 @@ static recursive_lock sICULock = RECURSIVE_LOCK_INITIALIZER("ICU locale");
 static thread_id sICUCreator = -1;
 static pthread_once_t sForkHookOnce = PTHREAD_ONCE_INIT;
 
+// Guards the time zone of every backend.
+static mutex sTimeZoneLock = MUTEX_INITIALIZER("locale time zone");
+
 
 static void
 reinit_icu_lock()
 {
 	recursive_lock_init(&sICULock, "ICU locale");
 	sICUCreator = -1;
+	mutex_init(&sTimeZoneLock, "locale time zone");
 }
 
 
@@ -254,8 +260,12 @@ LazyLocaleBackend::LazyLocaleBackend()
 	fICU(NULL),
 	fEncoding(ENCODING_ASCII),
 	fPlainCollation(false),
-	fLocaleConvKnown(true)
+	fLocaleConvKnown(true),
+	fTimeZoneByICU(false)
 {
+	fTimeZoneName[0] = '\0';
+	fTimeZoneID[0] = '\0';
+
 	pthread_once(&sForkHookOnce, &register_fork_hook);
 
 	for (int i = 0; i <= LC_LAST; i++) {
@@ -743,19 +753,176 @@ LazyLocaleBackend::Wcsxfrm(wchar_t* out, const wchar_t* in, size_t outSize,
 }
 
 
+/*!	Sets the time zone to the one ICU knows as \a timeZoneID, unless \a tz, the
+	content of the TZ variable, says something else.
+	Returns \c B_WOULD_BLOCK, if ICU is needed for it and not loaded. Then
+	PrepareICU() has to be called first: not here, as the caller has a lock.
+*/
 status_t
 LazyLocaleBackend::TZSet(const char* timeZoneID, const char* tz)
 {
-	if (LocaleBackend* icu = _ICU())
-		return icu->TZSet(timeZoneID, tz);
-	return B_MISSING_LIBRARY;
+	if (!__atomic_load_n(&fTimeZoneByICU, __ATOMIC_ACQUIRE)) {
+		MutexLocker locker(sTimeZoneLock);
+		if (_SetTimeZone(timeZoneID, tz) == B_OK)
+			return B_OK;
+		if (_ICUIfLoaded() == NULL) {
+			// If ICU can't be loaded either (after a chroot(), say), local time
+			// is UTC, but not that of the zone before.
+			TimeZoneRules none;
+			fTimeZone.Swap(none);
+			return B_WOULD_BLOCK;
+		}
+
+		// From now on ICU does it all: what it does with a zone can depend on
+		// the one before. That the new one is another has just been checked.
+		// Make sure that ICU, which may still have an older one, thinks so,
+		// too: it compares with the zone's ID and with its name.
+		static const char kNoZone[] = "\1";
+		fICU->TZSet(kNoZone, NULL);
+		strcpy(fICUDataBridge->timeConversionDataBridge.addrOfTZName[0],
+			kNoZone);
+		__atomic_store_n(&fTimeZoneByICU, true, __ATOMIC_RELEASE);
+	}
+
+	return fICU->TZSet(timeZoneID, tz);
+}
+
+
+/*!	Does what ICUTimeConversion::TZSet() does, for a zone ICU has a name for and
+	a locale whose names for it are known. Otherwise changes nothing and returns
+	an error. The lock must be held.
+*/
+status_t
+LazyLocaleBackend::_SetTimeZone(const char* timeZoneID, const char* tz)
+{
+	TimeConversionDataBridge& bridge = fDataBridge->timeConversionDataBridge;
+	const char* id = timeZoneID;
+	if (tz != NULL)
+		id = *tz == ':' ? tz + 1 : tz;
+	const bool isPlainName = tz != NULL && *tz != ':';
+	if (strlen(id) >= kTimeZoneIDSize)
+		return B_NOT_SUPPORTED;
+
+	if (fTimeZone.IsSet()) {
+		if (!isPlainName && strcasecmp(fTimeZoneID, id) == 0)
+			return B_OK;
+		if (isPlainName && strcasecmp(id, bridge.addrOfTZName[0]) == 0) {
+			// The name of the current zone, not of another one. (The
+			// first name is TZ itself, if it was set this way.)
+			strcpy(fTimeZoneID, id);
+			return B_OK;
+		}
+	}
+
+	if (isPlainName) {
+		// A name with an offset after it isn't one of a zone. ("GMT+0" is
+		// one as well: ICU can decide.)
+		const char* end = tz;
+		while (isalpha(*end))
+			end++;
+		if (*end == '-' || *end == '+')
+			return B_NOT_SUPPORTED;
+	}
+
+	const int64 now = time(NULL);
+	TimeZoneNames names(fNames[LC_TIME], now);
+	if (names.NameFor(0, 0, false) == NULL)
+		return B_NOT_SUPPORTED;
+
+	TimeZoneRules rules;
+	status_t status = rules.SetTo(id);
+	if (status != B_OK)
+		return status;
+
+	int32 offset;
+	int32 dstOffset;
+	rules.GetOffset(now, offset, dstOffset);
+	const char* standardName = names.NameFor(rules.Index(), offset, false);
+	const char* dstName = names.NameFor(rules.Index(),
+		offset + rules.DSTSavings(now), true);
+	if (standardName == NULL || dstName == NULL)
+		return B_NOT_SUPPORTED;
+	if (isPlainName)
+		standardName = tz;
+
+	fTimeZone.Swap(rules);
+	strcpy(fTimeZoneName, id);
+	strcpy(fTimeZoneID, id);
+
+	*bridge.addrOfTimezone = -(offset + dstOffset);
+	*bridge.addrOfDaylight = fTimeZone.UsesDST(now);
+	strlcpy(bridge.addrOfTZName[0], standardName, bridge.kTZNameLength);
+	strlcpy(bridge.addrOfTZName[1], dstName, bridge.kTZNameLength);
+	return B_OK;
+}
+
+
+/*!	Returns the ICU backend for a conversion from or to local time, with the
+	time zone that is set.
+*/
+LocaleBackend*
+LazyLocaleBackend::_ICUForLocalTime()
+{
+	LocaleBackend* icu = _ICU();
+	if (icu == NULL)
+		return NULL;
+
+	MutexLocker locker(sTimeZoneLock);
+	if (fTimeZoneName[0] == '\0'
+		|| __atomic_load_n(&fTimeZoneByICU, __ATOMIC_ACQUIRE)) {
+		return icu;
+	}
+
+	// The names stay what they are, also if the locale was changed after the
+	// time zone was set: ICU would now give those of the new locale.
+	const TimeConversionDataBridge& bridge
+		= fDataBridge->timeConversionDataBridge;
+	const int isDaylight = *bridge.addrOfDaylight;
+	const long offset = *bridge.addrOfTimezone;
+	char names[2][TimeConversionDataBridge::kTZNameLength];
+	strcpy(names[0], bridge.addrOfTZName[0]);
+	strcpy(names[1], bridge.addrOfTZName[1]);
+
+	icu->TZSet(fTimeZoneName, NULL);
+
+	TimeConversionDataBridge& icuBridge
+		= fICUDataBridge->timeConversionDataBridge;
+	*icuBridge.addrOfDaylight = isDaylight;
+	*icuBridge.addrOfTimezone = offset;
+	strcpy(icuBridge.addrOfTZName[0], names[0]);
+	strcpy(icuBridge.addrOfTZName[1], names[1]);
+	return icu;
 }
 
 
 status_t
 LazyLocaleBackend::Localtime(const time_t* inTime, struct tm* tmOut)
 {
-	if (LocaleBackend* icu = _ICU())
+	if (*inTime >= kFirstGregorianTime && *inTime <= kLastExactTime
+		&& !__atomic_load_n(&fTimeZoneByICU, __ATOMIC_ACQUIRE)) {
+		// (within these limits ICU's calendar does the same arithmetic, see
+		// ICUTimeConversion::Localtime())
+		MutexLocker locker(sTimeZoneLock);
+		if (fTimeZone.IsSet()) {
+			int32 offset;
+			int32 dstOffset;
+			fTimeZone.GetOffset(*inTime, offset, dstOffset);
+			offset += dstOffset;
+			const int64 local = (int64)*inTime + offset;
+			const time_t adjusted = (time_t)local;
+			if (adjusted == local && local >= kFirstGregorianTime
+				&& local <= kLastExactTime
+				&& __gmtime_r_fallback(&adjusted, tmOut) != NULL) {
+				tmOut->tm_gmtoff = offset;
+				tmOut->tm_isdst = dstOffset != 0;
+				tmOut->tm_zone = fDataBridge->timeConversionDataBridge
+					.addrOfTZName[tmOut->tm_isdst];
+				return B_OK;
+			}
+		}
+	}
+
+	if (LocaleBackend* icu = _ICUForLocalTime())
 		return icu->Localtime(inTime, tmOut);
 
 	// Without ICU there are no time zones.
@@ -777,10 +944,24 @@ LazyLocaleBackend::Gmtime(const time_t* inTime, struct tm* tmOut)
 status_t
 LazyLocaleBackend::Mktime(struct tm* inOutTm, time_t& timeOut)
 {
-	if (LocaleBackend* icu = _ICU())
+	if (LocaleBackend* icu = _ICUForLocalTime())
 		return icu->Mktime(inOutTm, timeOut);
+
+	// Without ICU, as in a program that has called chroot() since, the zone may
+	// still be known. The offset is that at about the same time.
 	timeOut = __mktime_fallback(inOutTm);
-	return B_OK;
+	MutexLocker locker(sTimeZoneLock);
+	if (!fTimeZone.IsSet())
+		return B_OK;
+	const time_t local = timeOut;
+	for (int i = 0; i < 2; i++) {
+		int32 offset;
+		int32 dstOffset;
+		fTimeZone.GetOffset(timeOut, offset, dstOffset);
+		timeOut = local - offset - dstOffset;
+	}
+	locker.Unlock();
+	return Localtime(&timeOut, inOutTm);
 }
 
 

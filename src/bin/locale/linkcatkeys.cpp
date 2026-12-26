@@ -27,10 +27,12 @@ void
 usage()
 {
 	fprintf(stderr,
-		"usage: linkcatkeys [-v] [-t(a|f|r)] [-o <outfile>] [-l <catalogLang>]\n"
+		"usage: linkcatkeys [-v] [-m] [-t(a|f|r)] [-o <outfile>] [-l <catalogLang>]\n"
 		"                   -s <catalogSig> <catalogFiles>\n"
 		"options:\n"
 		"  -l <catalogLang>\tlanguage of the target-catalog (default is English)\n"
+		"  -m\t\t\twrite the format that is shared in memory by all programs.\n"
+		"           \t\tOlder systems can't read it. (only with -tf)\n"
 		"  -o <outfile>\t\texplicitly specifies the name of the output-file\n"
 		"  -s <catalogSig>\tsignature of the target-catalog\n"
 		"  -t(a|f|r)\t\tspecifies target of resulting catalog (-tf is default)\n"
@@ -47,6 +49,7 @@ main(int argc, char **argv)
 {
 	bool showSummary = false;
 	bool showWarnings = false;
+	bool flat = false;
 	vector<const char *> inputFiles;
 	BString outputFile("default.catalog");
 	enum TargetType {
@@ -67,6 +70,8 @@ main(int argc, char **argv)
 					catalogSig = (++argv)[0];
 				else if (c == 'l')
 					catalogLang = (++argv)[0];
+				else if (c == 'm')
+					flat = true;
 				else if (c == 'v')
 					showSummary = true;
 				else if (c == 'w')
@@ -90,8 +95,10 @@ main(int argc, char **argv)
 			inputFiles.push_back(argv[0]);
 		}
 	}
-	if (inputFiles.empty() || !catalogSig || !outputFile.Length())
+	if (inputFiles.empty() || !catalogSig || !outputFile.Length()
+		|| (flat && outputTarget != TARGET_FILE)) {
 		usage();
+	}
 
 	EditableCatalog targetCatalog("Default", catalogSig, catalogLang.String());
 	if ((res = targetCatalog.InitCheck()) != B_OK) {
@@ -167,7 +174,8 @@ main(int argc, char **argv)
 			break;
 		}
 		default: {
-			res = targetCatalog.WriteToFile(outputFile.String());
+			res = flat ? targetCatImpl->WriteFlatFile(outputFile.String())
+				: targetCatalog.WriteToFile(outputFile.String());
 			if (res != B_OK) {
 				fprintf(stderr,
 					"couldn't write target-catalog to %s - error: %s\n",

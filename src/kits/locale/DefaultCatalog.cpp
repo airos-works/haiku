@@ -26,6 +26,7 @@
 #include <StackOrHeapArray.h>
 
 #include <DefaultCatalog.h>
+#include <FlatCatalog.h>
 #include <MutableLocaleRoster.h>
 
 
@@ -52,6 +53,13 @@ namespace BPrivate {
 
 const char *DefaultCatalog::kCatMimeType
 	= "locale/x-vnd.Be.locale-catalog.default";
+
+static const directory_which kDataDirectories[] = {
+	B_USER_NONPACKAGED_DATA_DIRECTORY,
+	B_USER_DATA_DIRECTORY,
+	B_SYSTEM_NONPACKAGED_DATA_DIRECTORY,
+	B_SYSTEM_DATA_DIRECTORY
+};
 
 static int16 kCatArchiveVersion = 1;
 	// version of the catalog archive structure, bump this if you change it!
@@ -167,29 +175,34 @@ DefaultCatalog::SetRawString(const CatKey& key, const char *translated)
 }
 
 
+/*!	Returns in \a _path where \a directory would have the catalog. */
+static bool
+get_catalog_path(directory_which directory, const BString& signature,
+	const BString& language, BString& _path)
+{
+	BPath path;
+	if (find_directory(directory, &path) != B_OK)
+		return false;
+
+	_path = path.Path();
+	_path << "/locale/" << kCatFolder
+		<< "/" << signature
+		<< "/" << language
+		<< kCatExtension;
+	return true;
+}
+
+
 status_t
 DefaultCatalog::ReadFromStandardLocations()
 {
-	// search in data folders
-
-	directory_which which[] = {
-		B_USER_NONPACKAGED_DATA_DIRECTORY,
-		B_USER_DATA_DIRECTORY,
-		B_SYSTEM_NONPACKAGED_DATA_DIRECTORY,
-		B_SYSTEM_DATA_DIRECTORY
-	};
-
 	status_t status = B_ENTRY_NOT_FOUND;
 
-	for (size_t i = 0; i < sizeof(which) / sizeof(which[0]); i++) {
-		BPath path;
-		if (find_directory(which[i], &path) == B_OK) {
-			BString catalogName(path.Path());
-			catalogName << "/locale/" << kCatFolder
-				<< "/" << fSignature
-				<< "/" << fLanguageName
-				<< kCatExtension;
-			status = ReadFromFile(catalogName.String());
+	for (size_t i = 0; i < B_COUNT_OF(kDataDirectories); i++) {
+		BString path;
+		if (get_catalog_path(kDataDirectories[i], fSignature, fLanguageName,
+				path)) {
+			status = ReadFromFile(path.String());
 			if (status == B_OK)
 				break;
 		}
@@ -226,8 +239,7 @@ DefaultCatalog::ReadFromFile(const char *path)
 		return res;
 	if (res < sz)
 		return res;
-	BMemoryIO memIO(buf, sz);
-	res = Unflatten(&memIO);
+	res = _ReadData(buf, sz);
 
 	if (res == B_OK) {
 		// some information living in member variables needs to be copied
@@ -258,15 +270,26 @@ DefaultCatalog::ReadFromResource(const entry_ref &appOrAddOnRef)
 	if (!buf)
 		return B_NAME_NOT_FOUND;
 
-	BMemoryIO memIO(buf, sz);
-	res = Unflatten(&memIO);
-
-	return res;
+	return _ReadData(buf, sz);
 }
 
 
 status_t
 DefaultCatalog::WriteToFile(const char *path)
+{
+	return _WriteFile(path, false);
+}
+
+
+status_t
+DefaultCatalog::WriteFlatFile(const char *path)
+{
+	return _WriteFile(path, true);
+}
+
+
+status_t
+DefaultCatalog::_WriteFile(const char *path, bool flat)
 {
 	BFile catalogFile;
 	if (path)
@@ -279,7 +302,12 @@ DefaultCatalog::WriteToFile(const char *path)
 	BMallocIO mallocIO;
 	mallocIO.SetBlockSize(max(fCatMap.Size() * 20, (int32)256));
 		// set a largish block-size in order to avoid reallocs
-	res = Flatten(&mallocIO);
+	if (flat) {
+		UpdateFingerprint();
+		res = flatten_catalog(*this, fSignature.String(),
+			fLanguageName.String(), fFingerprint, mallocIO);
+	} else
+		res = Flatten(&mallocIO);
 	if (res == B_OK) {
 		ssize_t wsz;
 		wsz = catalogFile.Write(mallocIO.Buffer(), mallocIO.BufferLength());
@@ -405,6 +433,57 @@ DefaultCatalog::Flatten(BDataIO *dataIO)
 }
 
 
+/*!	Reads a catalog in either format. \a data has to be aligned. */
+status_t
+DefaultCatalog::_ReadData(const void *data, size_t size)
+{
+	if (FlatCatalogReader::IsFlatCatalog(data, size))
+		return _ReadFlat(data, size);
+
+	BMemoryIO memIO(data, size);
+	return Unflatten(&memIO);
+}
+
+
+/*!	Fills the hash map from a flat catalog. (A program that only wants the
+	translations gets a FlatCatalog instead, see Instantiate().)
+*/
+status_t
+DefaultCatalog::_ReadFlat(const void *data, size_t size)
+{
+	fCatMap.Clear();
+
+	FlatCatalogReader reader;
+	status_t status = reader.SetTo(data, size);
+	if (status != B_OK)
+		return status;
+
+	if (reader.Fingerprint() != 0 && fFingerprint != 0
+		&& reader.Fingerprint() != fFingerprint) {
+		return B_MISMATCHED_VALUES;
+	}
+
+	fLanguageName = reader.Language();
+	fSignature = reader.Signature();
+	fFingerprint = reader.Fingerprint();
+
+	for (int32 i = 0; status == B_OK && i < reader.CountItems(); i++) {
+		CatKey key;
+		const char *string;
+		const char *context;
+		const char *comment;
+		const char *translation;
+		reader.GetItemAt(i, key.fHashVal, string, context, comment,
+			translation);
+		key.fString = string;
+		key.fContext = context;
+		key.fComment = comment;
+		status = fCatMap.Put(key, translation);
+	}
+	return status;
+}
+
+
 status_t
 DefaultCatalog::Unflatten(BDataIO *dataIO)
 {
@@ -470,17 +549,175 @@ DefaultCatalog::Unflatten(BDataIO *dataIO)
 }
 
 
+/*!	Makes a catalog, of the class that fits the format, of a file's or
+	resource's data. For a file \a path and \a file are given, and \a data may
+	be just its start (which has to be enough to tell the format).
+*/
+status_t
+DefaultCatalog::_MakeCatalog(const void *data, size_t dataSize, size_t size,
+	const char *path, BFile *file, const char *signature, const char *language,
+	uint32 fingerprint, BCatalogData *&_catalog)
+{
+	if (FlatCatalogReader::IsFlatCatalog(data, dataSize)) {
+		if (dataSize == size)
+			return FlatCatalog::Load(data, size, fingerprint, _catalog);
+		return FlatCatalog::Load(*file, size, fingerprint, _catalog);
+	}
+
+	BStackOrHeapArray<char, 0> buffer(dataSize == size ? 0 : size);
+	if (dataSize != size) {
+		if (!buffer.IsValid())
+			return B_NO_MEMORY;
+		memcpy(buffer, data, dataSize);
+		ssize_t bytesRead = file->ReadAt(dataSize, buffer + dataSize,
+			size - dataSize);
+		if (bytesRead < 0)
+			return bytesRead;
+		if ((size_t)bytesRead != size - dataSize)
+			return B_BAD_DATA;
+		data = buffer;
+	}
+
+	DefaultCatalog *catalog
+		= new(std::nothrow) DefaultCatalog(path, signature, language);
+	if (catalog == NULL)
+		return B_NO_MEMORY;
+	catalog->fFingerprint = fingerprint;
+
+	status_t status = catalog->_ReadData(data, size);
+	if (status != B_OK) {
+		delete catalog;
+		return status;
+	}
+
+	// (see ReadFromFile())
+	if (file != NULL)
+		catalog->UpdateAttributes(*file);
+
+	_catalog = catalog;
+	return B_OK;
+}
+
+
+status_t
+DefaultCatalog::_LoadFile(const char *path, const char *signature,
+	const char *language, uint32 fingerprint, BCatalogData *&_catalog)
+{
+	BFile file;
+	if (file.SetTo(path, B_READ_ONLY) != B_OK)
+		return B_ENTRY_NOT_FOUND;
+
+	off_t size;
+	status_t status = file.GetSize(&size);
+	if (status != B_OK)
+		return status;
+	if (size > INT32_MAX)
+		return B_BAD_DATA;
+
+	// Many catalogs are not larger than this.
+	uint32 start[B_PAGE_SIZE / sizeof(uint32)];
+	const size_t toRead = min(size, (off_t)sizeof(start));
+	ssize_t bytesRead = file.ReadAt(0, start, toRead);
+	if (bytesRead < 0)
+		return bytesRead;
+	if ((size_t)bytesRead != toRead)
+		return B_BAD_DATA;
+
+	return _MakeCatalog(start, toRead, size, path, &file, signature, language,
+		fingerprint, _catalog);
+}
+
+
+status_t
+DefaultCatalog::_LoadResource(const entry_ref &appOrAddOnRef,
+	const char *signature, const char *language, uint32 fingerprint,
+	BCatalogData *&_catalog)
+{
+	BFile file;
+	if (file.SetTo(&appOrAddOnRef, B_READ_ONLY) != B_OK)
+		return B_ENTRY_NOT_FOUND;
+
+	BResources resources;
+	status_t status = resources.SetTo(&file);
+	if (status != B_OK)
+		return status;
+
+	size_t size;
+	const void *data = resources.LoadResource('CADA', language, &size);
+	if (data == NULL)
+		return B_NAME_NOT_FOUND;
+
+	return _MakeCatalog(data, size, size, "", NULL, signature, language,
+		fingerprint, _catalog);
+}
+
+
+/*!	Loads the catalog the constructor for the same parameters would, but for one
+	that can be shared returns an object without a copy of its strings.
+*/
 BCatalogData *
 DefaultCatalog::Instantiate(const entry_ref &catalogOwner, const char *language,
 	uint32 fingerprint)
 {
-	DefaultCatalog *catalog
-		= new(std::nothrow) DefaultCatalog(catalogOwner, language, fingerprint);
-	if (catalog && catalog->InitCheck() != B_OK) {
-		delete catalog;
-		return NULL;
+	DefaultCatalog owner(NULL, "", language);
+	owner.SetSignature(catalogOwner);
+	const BString &signature = owner.fSignature;
+
+	// search for catalog living in sub-folder of app's folder:
+	node_ref nref;
+	nref.device = catalogOwner.device;
+	nref.node = catalogOwner.directory;
+	BDirectory appDir(&nref);
+	BString catalogName("locale/");
+	catalogName << kCatFolder
+		<< "/" << signature
+		<< "/" << language
+		<< kCatExtension;
+	BPath catalogPath(&appDir, catalogName.String());
+
+	BCatalogData *catalog = NULL;
+	if (_LoadFile(catalogPath.Path(), signature.String(), language, fingerprint,
+			catalog) == B_OK) {
+		return catalog;
 	}
-	return catalog;
+
+	catalog = _LoadFromStandardLocations(signature.String(), language,
+		fingerprint);
+	if (catalog != NULL)
+		return catalog;
+
+	// give lowest priority to catalog embedded as resource in application
+	// executable, so they can be overridden easily.
+	if (_LoadResource(catalogOwner, signature.String(), language, fingerprint,
+			catalog) == B_OK) {
+		return catalog;
+	}
+	return NULL;
+}
+
+
+BCatalogData *
+DefaultCatalog::LoadFromStandardLocations(const char *signature,
+	const char *language)
+{
+	return _LoadFromStandardLocations(signature, language, 0);
+}
+
+
+BCatalogData *
+DefaultCatalog::_LoadFromStandardLocations(const char *signature,
+	const char *language, uint32 fingerprint)
+{
+	for (size_t i = 0; i < B_COUNT_OF(kDataDirectories); i++) {
+		BString path;
+		BCatalogData *catalog;
+		if (get_catalog_path(kDataDirectories[i], signature, language, path)
+			&& _LoadFile(path.String(), signature, language, fingerprint,
+				catalog) == B_OK) {
+			return catalog;
+		}
+	}
+	return NULL;
 }
 
 
@@ -530,16 +767,9 @@ default_catalog_get_available_languages(BMessage* availableLanguages,
 
 	// search in data folders
 
-	directory_which which[] = {
-		B_USER_NONPACKAGED_DATA_DIRECTORY,
-		B_USER_DATA_DIRECTORY,
-		B_SYSTEM_NONPACKAGED_DATA_DIRECTORY,
-		B_SYSTEM_DATA_DIRECTORY
-	};
-
-	for (size_t i = 0; i < sizeof(which) / sizeof(which[0]); i++) {
+	for (size_t i = 0; i < B_COUNT_OF(BPrivate::kDataDirectories); i++) {
 		BPath path;
-		if (find_directory(which[i], &path) == B_OK) {
+		if (find_directory(BPrivate::kDataDirectories[i], &path) == B_OK) {
 			catalogName = BString("locale/")
 				<< kCatFolder
 				<< "/" << sigPattern;

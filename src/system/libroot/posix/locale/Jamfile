@@ -29,6 +29,8 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			localeconv.cpp
 			nl_langinfo.cpp
 			setlocale.cpp
+			TimeZoneNames.cpp
+			TimeZoneRules.cpp
 			UTF8Ctype.cpp
 			wctype_l.cpp
 			wctype.cpp

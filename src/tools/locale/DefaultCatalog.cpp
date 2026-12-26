@@ -26,6 +26,7 @@
 #include <StackOrHeapArray.h>
 
 #include <DefaultCatalog.h>
+#include <FlatCatalog.h>
 #include <LocaleRoster.h>
 
 #include <cstdio>
@@ -167,8 +168,7 @@ DefaultCatalog::ReadFromFile(const char *path)
 			res, sz, path);
 		return res;
 	}
-	BMemoryIO memIO(buf, sz);
-	res = Unflatten(&memIO);
+	res = _ReadData(buf, sz);
 
 	if (res == B_OK) {
 		// some information living in member variables needs to be copied
@@ -191,6 +191,20 @@ DefaultCatalog::ReadFromResource(const entry_ref &appOrAddOnRef)
 status_t
 DefaultCatalog::WriteToFile(const char *path)
 {
+	return _WriteFile(path, false);
+}
+
+
+status_t
+DefaultCatalog::WriteFlatFile(const char *path)
+{
+	return _WriteFile(path, true);
+}
+
+
+status_t
+DefaultCatalog::_WriteFile(const char *path, bool flat)
+{
 	BFile catalogFile;
 	if (path)
 		fPath = path;
@@ -202,7 +216,12 @@ DefaultCatalog::WriteToFile(const char *path)
 	BMallocIO mallocIO;
 	mallocIO.SetBlockSize(max_c(fCatMap.Size() * 20, 256));
 		// set a largish block-size in order to avoid reallocs
-	status = Flatten(&mallocIO);
+	if (flat) {
+		UpdateFingerprint();
+		status = flatten_catalog(*this, fSignature.String(),
+			fLanguageName.String(), fFingerprint, mallocIO);
+	} else
+		status = Flatten(&mallocIO);
 	if (status != B_OK)
 		return status;
 
@@ -304,6 +323,57 @@ DefaultCatalog::Flatten(BDataIO *dataIO)
 	}
 
 	return res;
+}
+
+
+/*!	Reads a catalog in either format. \a data has to be aligned. */
+status_t
+DefaultCatalog::_ReadData(const void *data, size_t size)
+{
+	if (FlatCatalogReader::IsFlatCatalog(data, size))
+		return _ReadFlat(data, size);
+
+	BMemoryIO memIO(data, size);
+	return Unflatten(&memIO);
+}
+
+
+/*!	Fills the hash map from a flat catalog. (A program that only wants the
+	translations gets a FlatCatalog instead, see Instantiate().)
+*/
+status_t
+DefaultCatalog::_ReadFlat(const void *data, size_t size)
+{
+	fCatMap.Clear();
+
+	FlatCatalogReader reader;
+	status_t status = reader.SetTo(data, size);
+	if (status != B_OK)
+		return status;
+
+	if (reader.Fingerprint() != 0 && fFingerprint != 0
+		&& reader.Fingerprint() != fFingerprint) {
+		return B_MISMATCHED_VALUES;
+	}
+
+	fLanguageName = reader.Language();
+	fSignature = reader.Signature();
+	fFingerprint = reader.Fingerprint();
+
+	for (int32 i = 0; status == B_OK && i < reader.CountItems(); i++) {
+		CatKey key;
+		const char *string;
+		const char *context;
+		const char *comment;
+		const char *translation;
+		reader.GetItemAt(i, key.fHashVal, string, context, comment,
+			translation);
+		key.fString = string;
+		key.fContext = context;
+		key.fComment = comment;
+		status = fCatMap.Put(key, translation);
+	}
+	return status;
 }
 
 
