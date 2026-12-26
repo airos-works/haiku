@@ -737,6 +737,12 @@ private:
 
 			ConditionVariable*	fCoreDumpCondition;
 									// protected by fLock
+
+public:
+	// Ordered by team ID under sTeamHashLock.
+	struct IDNode : AVLTreeNode {
+		Team* team;
+	} id_node;
 };
 
 

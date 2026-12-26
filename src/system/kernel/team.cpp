@@ -111,7 +111,61 @@ public:
 // #pragma mark - TeamTable
 
 
-typedef BKernel::TeamThreadTable<Team> TeamTable;
+// The public enumeration cookie is the next candidate ID. Threads and
+// teams share IDs, so the gaps can grow without bound on a busy machine.
+// Keep the hash for exact lookups and index live teams for successor queries.
+struct TeamIDTreeDefinition {
+	typedef team_id Key;
+	typedef Team Value;
+
+	AVLTreeNode* GetAVLTreeNode(Team* team) const
+	{
+		return &team->id_node;
+	}
+
+	Team* GetValue(AVLTreeNode* node) const
+	{
+		return static_cast<Team::IDNode*>(node)->team;
+	}
+
+	int Compare(team_id id, const Team* team) const
+	{
+		return id < team->id ? -1 : (id > team->id ? 1 : 0);
+	}
+
+	int Compare(const Team* a, const Team* b) const
+	{
+		return Compare(a->id, b);
+	}
+};
+
+
+struct TeamTable : BKernel::TeamThreadTable<Team> {
+	void Insert(Team* team)
+	{
+		team->id_node.team = team;
+		status_t status = fByID.Insert(team);
+		ASSERT_ALWAYS(status == B_OK);
+		TeamThreadTable<Team>::Insert(team);
+	}
+
+	void Remove(Team* team)
+	{
+		fByID.Remove(team);
+		TeamThreadTable<Team>::Remove(team);
+	}
+
+	Team* FindAtOrAfter(team_id id) const
+	{
+		Team* team = fByID.FindClosest(id, false);
+		while (team != NULL && !team->visible)
+			team = fByID.Next(team);
+		return team;
+	}
+
+private:
+	AVLTree<TeamIDTreeDefinition> fByID;
+};
 
 
 // #pragma mark - ProcessGroupHashDefinition
@@ -4143,20 +4197,11 @@ _get_team_info(team_id id, team_info* info, size_t size)
 status_t
 _get_next_team_info(int32* cookie, team_info* info, size_t size)
 {
-	int32 slot = *cookie;
-	if (slot < 1)
-		slot = 1;
+	if (*cookie == INT32_MIN)
+		return B_BAD_TEAM_ID;
 
 	InterruptsReadSpinLocker locker(sTeamHashLock);
-
-	team_id lastTeamID = peek_next_thread_id();
-		// TODO: This is broken, since the id can wrap around!
-
-	// get next valid team
-	Team* team = NULL;
-	while (slot < lastTeamID && !(team = team_get_team_struct_locked(slot)))
-		slot++;
-
+	Team* team = sTeamHash.FindAtOrAfter(max_c(*cookie, 1));
 	if (team == NULL)
 		return B_BAD_TEAM_ID;
 
@@ -4165,7 +4210,7 @@ _get_next_team_info(int32* cookie, team_info* info, size_t size)
 	locker.Unlock();
 
 	// fill in the info
-	*cookie = ++slot;
+	*cookie = team->id == INT32_MAX ? INT32_MIN : team->id + 1;
 	return fill_team_info(team, info, size);
 }
 
