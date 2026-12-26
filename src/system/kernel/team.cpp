@@ -94,6 +94,9 @@ struct team_arg {
 #define TEAM_ARGS_FLAG_NO_ASLR	0x01
 
 
+static const int32 kMaxForkCopyRetries = 50;
+
+
 namespace {
 
 
@@ -2219,6 +2222,53 @@ exec_team(const char* path, char**& _flatArgs, size_t flatArgsSize,
 }
 
 
+/*!	Copies all areas of the current team to the same addresses in the new team
+	\a team, whose main thread will be \a thread.
+	\a _changed is set, if the areas of the current team have changed meanwhile:
+	then what \a team has got is of no use, whatever is returned.
+*/
+static status_t
+copy_team_areas(Team* team, Thread* thread, bool& _changed)
+{
+	Thread* parentThread = thread_get_current_thread();
+	Team* parentTeam = parentThread->team;
+	VMAddressSpace* parentAddressSpace = parentTeam->address_space;
+	const int32 changeCount = parentAddressSpace->ChangeCount();
+
+	// TODO: should be able to handle stack areas differently (ie. don't have
+	// them copy-on-write)
+
+	status_t status = B_OK;
+	ssize_t areaCookie = 0;
+	area_info info;
+	while (status == B_OK && parentAddressSpace->ChangeCount() == changeCount
+		&& get_next_area_info(B_CURRENT_TEAM, &areaCookie, &info) == B_OK) {
+		if (info.area == parentTeam->user_data_area) {
+			// don't clone the user area; just create a new one
+			status = create_team_user_data(team, info.address);
+			if (status == B_OK)
+				thread->user_thread = team_allocate_user_thread(team);
+			continue;
+		}
+
+		void* address;
+		area_id area = vm_copy_area(team->address_space->ID(), info.name,
+			&address, B_CLONE_ADDRESS, info.area);
+		if (area < B_OK)
+			status = area;
+		else if (info.area == parentThread->user_stack_area)
+			thread->user_stack_area = area;
+	}
+
+	// with the lock, so that no one is in the middle of a change
+	parentAddressSpace->ReadLock();
+	_changed = parentAddressSpace->ChangeCount() != changeCount;
+	parentAddressSpace->ReadUnlock();
+
+	return status;
+}
+
+
 static thread_id
 fork_team(void)
 {
@@ -2226,10 +2276,8 @@ fork_team(void)
 	Team* parentTeam = parentThread->team;
 	Team* team;
 	arch_fork_arg* forkArgs;
-	struct area_info info;
 	thread_id threadID;
 	status_t status;
-	ssize_t areaCookie;
 	bool teamLimitReached = false;
 
 	TRACE(("fork_team(): team %" B_PRId32 "\n", parentTeam->id));
@@ -2306,35 +2354,31 @@ fork_team(void)
 	if (status < B_OK)
 		goto err3;
 
-	// copy all areas of the team
-	// TODO: should be able to handle stack areas differently (ie. don't have
-	// them copy-on-write)
+	// Copy all areas of the team. The child must get them as they were at one
+	// time: were an area replaced by one that overlaps another we have copied
+	// already, there would be no place for it, and memory a thread has mapped
+	// and told others about would be missing. So keep the other threads from
+	// changing the areas. One that was just about to do that may still come in
+	// between, then start anew.
+	parentTeam->address_space->FreezeLayout();
 
-	areaCookie = 0;
-	while (get_next_area_info(B_CURRENT_TEAM, &areaCookie, &info) == B_OK) {
-		if (info.area == parentTeam->user_data_area) {
-			// don't clone the user area; just create a new one
-			status = create_team_user_data(team, info.address);
-			if (status != B_OK)
-				break;
-
-			thread->user_thread = team_allocate_user_thread(team);
-		} else {
-			void* address;
-			area_id area = vm_copy_area(team->address_space->ID(), info.name,
-				&address, B_CLONE_ADDRESS, info.area);
-			if (area < B_OK) {
-				// skip areas deleted meanwhile, e.g. stacks of exiting threads
-				if (get_area_info(info.area, &info) != B_OK)
-					continue;
-				status = area;
-				break;
-			}
-
-			if (info.area == parentThread->user_stack_area)
-				thread->user_stack_area = area;
+	for (int32 triesLeft = kMaxForkCopyRetries; ; triesLeft--) {
+		bool changed;
+		status = copy_team_areas(team, thread, changed);
+		if (!changed)
+			break;
+		if (triesLeft == 0) {
+			status = EAGAIN;
+			break;
 		}
+
+		delete_team_user_data(team);
+		vm_delete_areas(team->address_space, false);
+		thread->user_thread = NULL;
+		thread->user_stack_area = -1;
 	}
+
+	parentTeam->address_space->ThawLayout();
 
 	if (status < B_OK)
 		goto err4;

@@ -31,7 +31,8 @@ class VMAddressSpace;
 status_t vm_page_fault(addr_t address, addr_t faultAddress, bool isWrite,
 	bool isExecute, bool isUser, addr_t *newip);
 status_t vm_soft_fault(VMAddressSpace* addressSpace, addr_t address,
-	bool isWrite, bool isExecute, bool isUser, vm_page** wirePage);
+	bool isWrite, bool isExecute, bool isUser, vm_page** wirePage,
+	bool heedFreeze = false);
 
 status_t vm_map_cache(VMAddressSpace* addressSpace,
 	VMCache* cache, off_t offset, const char* areaName, addr_t size, int wiring,

@@ -3803,6 +3803,9 @@ _user_spawn_thread(thread_creation_attributes* userAttributes)
 	if (error != B_OK)
 		return error;
 
+	VMAddressSpace::WaitForLayoutThaw();
+		// it gets a stack
+
 	// create the thread
 	thread_id threadID = thread_create_thread(attributes, false);
 

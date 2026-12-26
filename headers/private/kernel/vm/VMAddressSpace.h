@@ -12,6 +12,7 @@
 
 #include <OS.h>
 
+#include <condition_variable.h>
 #include <vm/vm_priv.h>
 #include <vm/VMArea.h>
 #include <vm/VMTranslationMap.h>
@@ -61,6 +62,19 @@ public:
 									{ atomic_add(&fFaultCount, 1); }
 			void				IncrementChangeCount()
 									{ fChangeCount++; }
+									// with the write lock held, whenever an
+									// area comes, goes, or changes its size
+									// or protection
+			int32				ChangeCount()
+									{ return atomic_get(&fChangeCount); }
+
+			void				FreezeLayout()
+									{ atomic_add(&fLayoutFreezeCount, 1); }
+			void				ThawLayout();
+			bool				IsLayoutFrozen()
+									{ return atomic_get(&fLayoutFreezeCount)
+										!= 0; }
+	static	bool				WaitForLayoutThaw();
 
 	inline	bool				IsRandomizingEnabled() const
 									{ return fRandomizingEnabled; }
@@ -152,6 +166,8 @@ protected:
 			int32				fRefCount;
 			int32				fFaultCount;
 			int32				fChangeCount;
+			int32				fLayoutFreezeCount;
+			ConditionVariable	fLayoutThawed;
 			VMTranslationMap*	fTranslationMap;
 			bool				fRandomizingEnabled;
 			bool				fDeleting;

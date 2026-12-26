@@ -19,6 +19,7 @@
 #include <util/OpenHashTable.h>
 
 #include <heap.h>
+#include <team.h>
 #include <thread.h>
 #include <vm/vm.h>
 #include <vm/VMArea.h>
@@ -37,6 +38,8 @@
 
 
 #define ASPACE_HASH_TABLE_SIZE 1024
+
+static const bigtime_t kMaxLayoutFreezeWait = 10000000;
 
 
 // #pragma mark - AddressSpaceHashDefinition
@@ -93,11 +96,13 @@ VMAddressSpace::VMAddressSpace(team_id id, addr_t base, size_t size,
 	fRefCount(1),
 	fFaultCount(0),
 	fChangeCount(0),
+	fLayoutFreezeCount(0),
 	fTranslationMap(NULL),
 	fRandomizingEnabled(true),
 	fDeleting(false)
 {
 	rw_lock_init(&fLock, name);
+	fLayoutThawed.Init(this, "layout thaw");
 }
 
 
@@ -111,6 +116,61 @@ VMAddressSpace::~VMAddressSpace()
 	delete fTranslationMap;
 
 	rw_lock_destroy(&fLock);
+}
+
+
+/*!	Ends what FreezeLayout() began: the team's threads may create, delete and
+	change areas again.
+
+	fork() freezes the layout of the parent's address space while it copies the
+	areas one by one, as the child must get them all as they were at one time.
+	This is no lock: only system calls that are about to change the layout wait
+	(WaitForLayoutThaw()), while they hold nothing. Those that are under way are
+	not waited for, so ChangeCount() tells whether one has come in between.
+
+	The contents have to be of one time, too: when a thread has written to one
+	area and then to another, the child must not have only the second. An area
+	that is copied becomes read-only, so whoever writes to it gets a page fault,
+	and vm_page_fault() waits until all are copied.
+*/
+void
+VMAddressSpace::ThawLayout()
+{
+	if (atomic_add(&fLayoutFreezeCount, -1) == 1)
+		fLayoutThawed.NotifyAll();
+}
+
+
+/*!	Called by system calls before they change the areas of the current team, and
+	for page faults of its threads.
+	The caller must not hold any locks.
+	Returns \c false, if the layout still is frozen, but the thread was killed or
+	has waited for too long.
+*/
+/*static*/ bool
+VMAddressSpace::WaitForLayoutThaw()
+{
+	VMAddressSpace* addressSpace
+		= thread_get_current_thread()->team->address_space;
+	if (atomic_get(&addressSpace->fLayoutFreezeCount) == 0)
+		return true;
+
+	// The one who has frozen the layout may wait for memory. Should that need
+	// this very thread, say because the team also is the server of a file
+	// system, then go on at some point: it notices, and starts anew.
+	const bigtime_t timeout = system_time() + kMaxLayoutFreezeWait;
+
+	while (true) {
+		ConditionVariableEntry entry;
+		addressSpace->fLayoutThawed.Add(&entry);
+		if (atomic_get(&addressSpace->fLayoutFreezeCount) == 0)
+			return true;
+
+		if (entry.Wait(B_ABSOLUTE_TIMEOUT | B_KILL_CAN_INTERRUPT, timeout)
+				!= B_OK) {
+			return false;
+		}
+	}
 }
 
 
