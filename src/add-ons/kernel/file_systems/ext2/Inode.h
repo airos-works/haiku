@@ -92,6 +92,7 @@ public:
 			status_t	WriteAt(Transaction& transaction, off_t pos,
 							const uint8* buffer, size_t* length,
 							bool append = false);
+			status_t	CheckWritable(off_t start, off_t end);
 			status_t	FillGapWithZeros(off_t start, off_t end);
 			void		StartFilling(off_t oldSize);
 			void		StopFilling(off_t filledEnd);

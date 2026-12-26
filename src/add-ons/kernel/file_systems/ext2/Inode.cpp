@@ -353,6 +353,15 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	const off_t end = pos + (off_t)length;
 	const bool filling = end > oldSize;
 
+	status = CheckWritable(min_c(pos, oldSize), min_c(end, oldSize));
+	if (status != B_OK) {
+		*_length = 0;
+		writeLocker.Unlock();
+		WriteLockInTransaction(transaction);
+			// reverts the modification time
+		return status;
+	}
+
 	TRACE("Inode::WriteAt(): Old size: %" B_PRIdOFF ", new size: %" B_PRIdOFF
 		"\n", oldSize, end);
 
@@ -403,6 +412,41 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 }
 
 
+/*!	Whether all blocks of the file from the one with \a start to the one before
+	\a end can be written to. A block that is missing, or was allocated, but never
+	written, cannot: we don't add blocks in the middle of a file.
+	If \a start is the end of the file, this checks its last block, which gets
+	zeros or data, too, when the file gets longer.
+*/
+status_t
+Inode::CheckWritable(off_t start, off_t end)
+{
+	const off_t blockSize = fVolume->BlockSize();
+	start -= start % blockSize;
+	end = min_c(end, Size());
+
+	while (start < end) {
+		fsblock_t block;
+		uint32 count = 1;
+		status_t status = FindBlock(start, block, &count);
+		if (status != B_OK)
+			return status;
+		if (count == 0)
+			return B_BAD_DATA;
+		if (block == 0) {
+			// TODO: allocate it
+			ERROR("inode %" B_PRIdINO " has a hole at %" B_PRIdOFF ", writing "
+				"there is not supported\n", fID, start);
+			return B_UNSUPPORTED;
+		}
+
+		start += count * blockSize;
+	}
+
+	return B_OK;
+}
+
+
 status_t
 Inode::FillGapWithZeros(off_t start, off_t end)
 {
@@ -443,8 +487,11 @@ Inode::Resize(Transaction& transaction, off_t size)
 
 	off_t oldSize = Size();
 
-	if (size == oldSize)
+	// (a file that is removed can have blocks without having a size)
+	if (size == oldSize && (!fUnlinked || size != 0 || NumBlocks() == 0
+			|| (Flags() & EXT2_INODE_EXTENTS) == 0)) {
 		return B_OK;
+	}
 
 	TRACE("Inode::Resize(): old size: %" B_PRIdOFF ", new size: %" B_PRIdOFF
 		"\n", oldSize, size);

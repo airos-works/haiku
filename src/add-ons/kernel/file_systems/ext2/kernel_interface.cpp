@@ -332,6 +332,59 @@ ext2_read_pages(fs_volume* _volume, fs_vnode* _node, void*,
 }
 
 
+/*!	Like write_file_io_vec_pages(), for a part of a file with holes. A page can
+	have some, or the memory of a mapped file. We don't add blocks in the middle
+	of a file, but if it's all zeros, nothing needs to be written there.
+*/
+static status_t
+write_around_holes(int device, const file_io_vec* fileVecs, size_t fileVecCount,
+	const iovec* vecs, size_t count, uint32& vecIndex, size_t& vecOffset,
+	size_t& _bytes)
+{
+	size_t bytesLeft = _bytes;
+
+	for (size_t i = 0; i < fileVecCount && bytesLeft > 0; i++) {
+		size_t length = (size_t)min_c(fileVecs[i].length, (off_t)bytesLeft);
+		if (fileVecs[i].offset >= 0) {
+			size_t written = length;
+			status_t status = write_file_io_vec_pages(device, &fileVecs[i], 1,
+				vecs, count, &vecIndex, &vecOffset, &written);
+			if (status != B_OK)
+				return status;
+			if (written != length)
+				return B_IO_ERROR;
+
+			bytesLeft -= length;
+			continue;
+		}
+
+		bytesLeft -= length;
+		while (length > 0) {
+			if (vecIndex >= count)
+				return B_BAD_VALUE;
+
+			const uint8* data = (const uint8*)vecs[vecIndex].iov_base
+				+ vecOffset;
+			const size_t size = min_c(length, vecs[vecIndex].iov_len - vecOffset);
+			for (size_t j = 0; j < size; j++) {
+				if (data[j] != 0)
+					return B_UNSUPPORTED;
+			}
+
+			length -= size;
+			vecOffset += size;
+			if (vecOffset == vecs[vecIndex].iov_len) {
+				vecIndex++;
+				vecOffset = 0;
+			}
+		}
+	}
+
+	_bytes -= bytesLeft;
+	return B_OK;
+}
+
+
 static status_t
 ext2_write_pages(fs_volume* _volume, fs_vnode* _node, void*,
 	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
@@ -363,9 +416,24 @@ ext2_write_pages(fs_volume* _volume, fs_vnode* _node, void*,
 
 		bool bufferOverflow = status == B_BUFFER_OVERFLOW;
 
+		bool hasHole = false;
+		for (size_t i = 0; i < fileVecCount; i++) {
+			if (fileVecs[i].offset < 0)
+				hasHole = true;
+		}
+
 		size_t bytes = bytesLeft;
-		status = write_file_io_vec_pages(volume->Device(), fileVecs,
-			fileVecCount, vecs, count, &vecIndex, &vecOffset, &bytes);
+		if (hasHole) {
+			status = write_around_holes(volume->Device(), fileVecs,
+				fileVecCount, vecs, count, vecIndex, vecOffset, bytes);
+			if (status != B_OK) {
+				ERROR("inode %" B_PRIdINO ": writing to a hole failed: %s\n",
+					inode->ID(), strerror(status));
+			}
+		} else {
+			status = write_file_io_vec_pages(volume->Device(), fileVecs,
+				fileVecCount, vecs, count, &vecIndex, &vecOffset, &bytes);
+		}
 		if (status != B_OK || !bufferOverflow)
 			break;
 
@@ -406,7 +474,7 @@ ext2_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset,
 		// ("offset" can be in the middle of the first block)
 		const uint32 inBlock = offset & (volume->BlockSize() - 1);
 		off_t blockOffset = (block << volume->BlockShift()) + inBlock;
-		uint32 blockLength = volume->BlockSize() * count - inBlock;
+		off_t blockLength = (off_t)volume->BlockSize() * count - inBlock;
 
 		if (index > 0 && (vecs[index - 1].offset
 				== blockOffset - vecs[index - 1].length
@@ -431,7 +499,7 @@ ext2_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset,
 
 		offset += blockLength;
 
-		if (offset >= inode->Size() || size <= blockLength) {
+		if (offset >= inode->Size() || (off_t)size <= blockLength) {
 			// We're done!
 			*_count = index;
 			TRACE("ext2_get_file_map for inode %" B_PRIdINO "\n", inode->ID());
@@ -643,8 +711,12 @@ ext2_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 		const off_t oldSize = inode->VisibleSize();
 		const bool fill = stat->st_size > oldSize
 			&& (mask & B_STAT_SIZE_INSECURE) == 0;
-		if (fill)
+		if (fill) {
+			status_t status = inode->CheckWritable(oldSize, oldSize);
+			if (status != B_OK)
+				return status;
 			inode->StartFilling(oldSize);
+		}
 
 		status_t status = inode->Resize(transaction, stat->st_size);
 		if (status == B_OK && fill) {

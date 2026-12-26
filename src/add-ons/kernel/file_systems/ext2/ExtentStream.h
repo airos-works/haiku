@@ -33,6 +33,8 @@ public:
 	bool			Check();
 
 private:
+	status_t		_FreeBlocks(Transaction& transaction, off_t firstBlock,
+						off_t& _freed);
 	status_t		_CheckHeader(const ext2_extent_stream* stream,
 						bool inBlock, int32 depth) const;
 	status_t		_Check(ext2_extent_stream *stream, fileblock_t &block);

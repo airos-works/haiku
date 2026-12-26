@@ -425,12 +425,16 @@ struct ext2_extent_entry {
 		? 0x8000 : B_LENDIAN_TO_HOST_INT16(length) & 0x7fff; }
 	uint64 PhysicalBlock() const { return B_LENDIAN_TO_HOST_INT32(physical_block)
 		| ((uint64)B_LENDIAN_TO_HOST_INT16(physical_block_high) << 32); }
+	bool IsUnwritten() const
+		// allocated, but it reads as zeros, whatever is in the blocks
+		{ return B_LENDIAN_TO_HOST_INT16(length) > EXT2_EXTENT_MAX_LENGTH; }
 	void SetLogicalBlock(uint32 block) {
 		logical_block = B_HOST_TO_LENDIAN_INT32(block); }
-	void SetLength(uint16 _length) {
-		// 0x8000 is the largest length. Anything above that would be an extent
-		// that is allocated, but not written yet.
-		length = B_HOST_TO_LENDIAN_INT16(_length); }
+	void SetLength(uint16 _length, bool unwritten = false) {
+		// 0x8000 is the largest length. Anything above that is an extent that
+		// is allocated, but not written yet.
+		length = B_HOST_TO_LENDIAN_INT16(unwritten
+			? _length | EXT2_EXTENT_MAX_LENGTH : _length); }
 	void SetPhysicalBlock(uint64 block) {
 		physical_block = B_HOST_TO_LENDIAN_INT32(block & 0xffffffff);
 		physical_block_high = B_HOST_TO_LENDIAN_INT16((block >> 32) & 0xffff); }
