@@ -1283,6 +1283,14 @@ get_vnode(dev_t mountID, ino_t vnodeID, struct vnode** _vnode, bool canWait,
 restart:
 	struct vnode* vnode = lookup_vnode(mountID, vnodeID);
 
+	if (vnode != NULL && !reenter && vnode->mount->unmounting) {
+		// fs_unmount() may be past its check that nobody uses the volume. The
+		// other vnodes are busy then, but not the root: the file system has yet
+		// to put it, and nobody else may be the last one to do so.
+		rw_lock_read_unlock(&sVnodeLock);
+		return B_BUSY;
+	}
+
 	if (vnode != NULL && !vnode->IsBusy()) {
 		// Try to increment the vnode's reference count without locking.
 		// (We can't use atomic_add here, as if the vnode is unused,
