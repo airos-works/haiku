@@ -92,6 +92,11 @@ struct net_socket_private : net_socket, AVLTreeNode,
 
 	struct select_sync_pool*	select_pool;
 	mutex						lock;
+	mutex						bind_lock;
+		// makes checking whether the socket is bound, and binding it one step;
+		// taken before all other locks
+	int32						is_bound;
+		// set after the address was seen to be complete
 
 	bool						is_connected;
 	bool						is_in_socket_tree;
@@ -171,6 +176,7 @@ net_socket_private::net_socket_private()
 	max_backlog(0),
 	child_count(0),
 	select_pool(NULL),
+	is_bound(0),
 	is_connected(false),
 	is_in_socket_tree(false)
 {
@@ -186,6 +192,7 @@ net_socket_private::net_socket_private()
 	peer.ss_len = 0;
 
 	mutex_init(&lock, "socket");
+	mutex_init(&bind_lock, "socket bind");
 
 	// set defaults (may be overridden by the protocols)
 	send.buffer_size = 65535;
@@ -223,6 +230,7 @@ net_socket_private::~net_socket_private()
 
 	put_domain_protocols(this);
 
+	mutex_destroy(&bind_lock);
 	mutex_destroy(&lock);
 }
 
@@ -1248,9 +1256,12 @@ socket_accept(net_socket* socket, struct sockaddr* address,
 }
 
 
-int
-socket_bind(net_socket* socket, const struct sockaddr* address,
-	socklen_t addressLength)
+/*!	Binds the socket. You must hold its bind_lock.
+	Only the protocol sets the socket's address, with its own locks held: the
+	address is part of the key the protocol finds the socket with.
+*/
+static status_t
+bind_locked(net_socket* socket, const struct sockaddr* address)
 {
 	sockaddr empty;
 	if (address == NULL) {
@@ -1260,23 +1271,52 @@ socket_bind(net_socket* socket, const struct sockaddr* address,
 		empty.sa_family = socket->family;
 
 		address = &empty;
-		addressLength = sizeof(sockaddr);
 	}
+
+	status_t status = socket->first_info->bind(socket->first_protocol,
+		(sockaddr*)address);
+	if (status == B_OK && socket->address.ss_len == 0) {
+		// the protocol has nothing to bind to an empty address (L2CAP)
+		memcpy(&socket->address, address, sizeof(sockaddr));
+		socket->address.ss_len = sizeof(sockaddr_storage);
+	}
+
+	return status;
+}
+
+
+/*!	Binds the socket to any address, unless it is bound already. */
+static status_t
+bind_if_needed(net_socket* _socket)
+{
+	net_socket_private* socket = (net_socket_private*)_socket;
+	if (atomic_get(&socket->is_bound) != 0 && socket->address.ss_len != 0)
+		return B_OK;
+
+	// Without the lock, the address may be one that is just being written.
+	MutexLocker _(socket->bind_lock);
+
+	if (socket->address.ss_len == 0) {
+		status_t status = bind_locked(socket, NULL);
+		if (status != B_OK)
+			return status;
+	}
+
+	atomic_set(&socket->is_bound, 1);
+	return B_OK;
+}
+
+
+int
+socket_bind(net_socket* socket, const struct sockaddr* address,
+	socklen_t addressLength)
+{
+	MutexLocker _(((net_socket_private*)socket)->bind_lock);
 
 	if (socket->address.ss_len != 0)
 		return B_BAD_VALUE;
 
-	memcpy(&socket->address, address, sizeof(sockaddr));
-	socket->address.ss_len = sizeof(sockaddr_storage);
-
-	status_t status = socket->first_info->bind(socket->first_protocol,
-		(sockaddr*)address);
-	if (status != B_OK) {
-		// clear address again, as binding failed
-		socket->address.ss_len = 0;
-	}
-
-	return status;
+	return bind_locked(socket, address);
 }
 
 
@@ -1287,12 +1327,10 @@ socket_connect(net_socket* socket, const struct sockaddr* address,
 	if (address == NULL || addressLength == 0)
 		return ENETUNREACH;
 
-	if (socket->address.ss_len == 0) {
-		// try to bind first
-		status_t status = socket_bind(socket, NULL, 0);
-		if (status != B_OK)
-			return status;
-	}
+	// try to bind first
+	status_t status = bind_if_needed(socket);
+	if (status != B_OK)
+		return status;
 
 	return socket->first_info->connect(socket->first_protocol, address);
 }
@@ -1463,6 +1501,9 @@ socket_getsockopt(net_socket* socket, int level, int option, void* value,
 int
 socket_listen(net_socket* socket, int backlog)
 {
+	// (it binds the socket, if it is not bound yet)
+	MutexLocker _(((net_socket_private*)socket)->bind_lock);
+
 	status_t status = socket->first_info->listen(socket->first_protocol,
 		backlog);
 	if (status == B_OK)
@@ -1637,12 +1678,10 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 	if (atomic && bytesLeft > socket->send.buffer_size)
 		return EMSGSIZE;
 
-	if (socket->address.ss_len == 0) {
-		// try to bind first
-		status_t status = socket_bind(socket, NULL, 0);
-		if (status != B_OK)
-			return status;
-	}
+	// try to bind first
+	status_t status = bind_if_needed(socket);
+	if (status != B_OK)
+		return status;
 
 	// If the protocol has a send_data_no_buffer() hook, we use that one.
 	if (socket->first_info->send_data_no_buffer != NULL) {
