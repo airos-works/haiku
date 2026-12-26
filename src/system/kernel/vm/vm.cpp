@@ -1488,11 +1488,14 @@ vm_map_cache(VMAddressSpace* addressSpace, VMCache* cache, off_t offset,
 	if (mapping == REGION_PRIVATE_MAP) {
 		VMCache* newCache;
 
-		// create an anonymous cache
+		// create an anonymous cache, of the same kind as an anonymous one below:
+		// they are merged when nobody else uses that any more
+		const bool swappable = cache->type != CACHE_TYPE_RAM
+			|| dynamic_cast<VMAnonymousNoSwapCache*>(cache) == NULL;
 		status = VMCacheFactory::CreateAnonymousCache(newCache,
 			(protection & B_STACK_AREA) != 0
 				|| (protection & B_OVERCOMMITTING_AREA) != 0, 0,
-			cache->GuardSize() / B_PAGE_SIZE, true, VM_PRIORITY_USER);
+			cache->GuardSize() / B_PAGE_SIZE, swappable, VM_PRIORITY_USER);
 		if (status != B_OK)
 			goto err1;
 
