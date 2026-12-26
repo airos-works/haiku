@@ -656,16 +656,12 @@ _user_event_queue_create(int openFlags)
 	descriptor->open_mode = O_RDWR | openFlags;
 
 	io_context* context = get_current_io_context(false);
-	int fd = new_fd(context, descriptor);
+	int fd = new_fd_flags(context, descriptor,
+		openFlags & (O_CLOEXEC | O_CLOFORK));
 	if (fd < 0) {
 		free(descriptor);
 		return fd;
 	}
-
-	rw_lock_write_lock(&context->lock);
-	fd_set_close_on_exec(context, fd, (openFlags & O_CLOEXEC) != 0);
-	fd_set_close_on_fork(context, fd, (openFlags & O_CLOFORK) != 0);
-	rw_lock_write_unlock(&context->lock);
 
 	deleter.Detach();
 	return fd;

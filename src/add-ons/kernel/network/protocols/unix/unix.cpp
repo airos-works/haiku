@@ -418,6 +418,11 @@ unix_process_ancillary_data(net_protocol *self,
 	// create FDs for the current process
 	int* fds = (int*)CMSG_DATA(messageHeader);
 	io_context* ioContext = get_current_io_context(!gStackModule->is_syscall());
+	int fdFlags = 0;
+	if ((flags & MSG_CMSG_CLOEXEC) != 0)
+		fdFlags |= O_CLOEXEC;
+	if ((flags & MSG_CMSG_CLOFORK) != 0)
+		fdFlags |= O_CLOFORK;
 
 	status_t error = B_OK;
 	int i = 0;
@@ -433,7 +438,7 @@ unix_process_ancillary_data(net_protocol *self,
 			// reference and open reference acquired in unix_add_ancillary_data()
 			// will be released when the container is destroyed.
 			inc_fd_ref_count(descriptors[k]);
-			int fd = new_fd(ioContext, descriptors[k]);
+			int fd = new_fd_flags(ioContext, descriptors[k], fdFlags);
 
 			if (fd < 0) {
 				// The FD table is full (e.g. B_NO_MORE_FDS). Keep the FDs
@@ -446,12 +451,6 @@ unix_process_ancillary_data(net_protocol *self,
 				break;
 			}
 			fds[i] = fd;
-
-			WriteLocker locker(ioContext->lock);
-			if ((flags & MSG_CMSG_CLOEXEC) != 0)
-				fd_set_close_on_exec(ioContext, fds[i], true);
-			if ((flags & MSG_CMSG_CLOFORK) != 0)
-				fd_set_close_on_fork(ioContext, fds[i], true);
 		}
 		if (error != B_OK)
 			break;
