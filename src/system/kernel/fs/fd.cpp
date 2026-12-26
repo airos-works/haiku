@@ -145,22 +145,19 @@ static int
 new_fd_internal(struct io_context* context, struct file_descriptor* descriptor,
 	int firstIndex, int flags, int* userFD, bool duplicate = false)
 {
-	int fd = -1;
-	uint32 i;
-
+	WriteLocker locker(context->lock);
 	if (firstIndex < 0 || (uint32)firstIndex >= context->table_size)
 		return B_BAD_VALUE;
 
-	WriteLocker locker(context->lock);
-
-	for (i = firstIndex; i < context->table_size; i++) {
-		if (!context->fds[i]) {
-			fd = i;
-			break;
-		}
-	}
-	if (fd < 0)
+	// A nonzero minimum (F_DUPFD) may skip holes. Advance the hint only
+	// if we searched the whole potentially free prefix and publish the FD.
+	uint32 slot = max_c((uint32)firstIndex, context->first_free_hint);
+	while (slot < context->table_size && context->fds[slot] != NULL)
+		slot++;
+	if (slot >= context->table_size)
 		return B_NO_MORE_FDS;
+
+	int fd = slot;
 	if (userFD != NULL && user_memcpy(userFD, &fd, sizeof(fd)) != B_OK)
 		return B_BAD_ADDRESS;
 
@@ -181,6 +178,8 @@ new_fd_internal(struct io_context* context, struct file_descriptor* descriptor,
 	TFD(NewFD(context, fd, descriptor));
 
 	context->fds[fd] = descriptor;
+	if ((uint32)firstIndex <= context->first_free_hint)
+		context->first_free_hint = slot + 1;
 	context->num_used_fds++;
 	fd_set_close_on_exec(context, fd, (flags & O_CLOEXEC) != 0);
 	fd_set_close_on_fork(context, fd, (flags & O_CLOFORK) != 0);
@@ -205,7 +204,15 @@ int
 dup_fd_etc(struct io_context* context, struct file_descriptor* descriptor,
 	int firstIndex)
 {
-	return new_fd_internal(context, descriptor, firstIndex, 0, NULL, true);
+	return dup_fd_flags(context, descriptor, firstIndex, 0);
+}
+
+
+int
+dup_fd_flags(struct io_context* context, struct file_descriptor* descriptor,
+	int firstIndex, int flags)
+{
+	return new_fd_internal(context, descriptor, firstIndex, flags, NULL, true);
 }
 
 
@@ -422,6 +429,8 @@ remove_fd(struct io_context* context, int fd)
 		TFD(RemoveFD(context, fd, descriptor));
 
 		context->fds[fd] = NULL;
+		if ((uint32)fd < context->first_free_hint)
+			context->first_free_hint = fd;
 		fd_set_close_on_exec(context, fd, false);
 		fd_set_close_on_fork(context, fd, false);
 		context->num_used_fds--;
@@ -453,13 +462,8 @@ dup_fd(int fd, bool kernel)
 
 	// now put the fd in place
 	status = dup_fd_etc(context, descriptor, 0);
-	if (status < 0) {
+	if (status < 0)
 		put_fd(descriptor);
-	} else {
-		WriteLocker locker(context->lock);
-		fd_set_close_on_exec(context, status, false);
-		fd_set_close_on_fork(context, status, false);
-	}
 
 	return status;
 }

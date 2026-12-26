@@ -63,6 +63,7 @@ typedef struct io_context {
 	struct list node_monitors;
 	uint32		num_monitors;
 	uint32		max_monitors;
+	uint32		first_free_hint;	// all lower slots are occupied, under lock
 } io_context;
 
 
