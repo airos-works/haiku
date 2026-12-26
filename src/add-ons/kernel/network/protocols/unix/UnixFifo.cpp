@@ -199,6 +199,7 @@ UnixBufferQueue::Read(UnixRequest& request)
 
 	size_t readable = Readable();
 	const bool clone = request.IsClone();
+	const bool datagram = fType == UnixFifoType::Datagram;
 	void* data;
 	size_t size;
 
@@ -231,16 +232,17 @@ UnixBufferQueue::Read(UnixRequest& request)
 		if (size > readable)
 			size = readable;
 
+		// A datagram stays in the buffer until all of it could be copied.
 		ssize_t bytesRead;
 		if (user) {
-			if (clone) {
+			if (clone || datagram) {
 				bytesRead = ring_buffer_user_peek(fBuffer, request.BytesTransferred(),
 					(uint8*)data, size);
 			} else {
 				bytesRead = ring_buffer_user_read(fBuffer, (uint8*)data, size);
 			}
 		} else {
-			if (clone) {
+			if (clone || datagram) {
 				bytesRead = ring_buffer_peek(fBuffer, request.BytesTransferred(),
 					(uint8*)data, size);
 			} else {
@@ -252,8 +254,8 @@ UnixBufferQueue::Read(UnixRequest& request)
 		if (bytesRead == 0)
 			return B_ERROR;
 
-		if (clone) {
-			// Clone ancillary data afterwards
+		if (clone || datagram) {
+			// Clone, respectively attach ancillary data afterwards
 		} else if (AncillaryDataEntry* entry = fAncillaryData.Head()) {
 			// Adjust ancillary data entry offsets, respectively attach the ones
 			// that belong to the read data to the request.
@@ -276,32 +278,37 @@ UnixBufferQueue::Read(UnixRequest& request)
 		readable -= bytesRead;
 	}
 
-	if (!clone && fType == UnixFifoType::Datagram) {
+	if (!clone && datagram) {
+		const size_t datagramSize = request.BytesTransferred() + readable;
+
 		fDatagrams.RemoveHead();
 
 		if (request.Address() != NULL)
 			memcpy(request.Address(), &datagramEntry->address, sizeof(datagramEntry->address));
 		delete datagramEntry;
 
-		if (readable > 0) {
-			ring_buffer_flush(fBuffer, readable);
-			if (AncillaryDataEntry* entry = fAncillaryData.Head()) {
-				size_t offsetDelta = readable;
-				while (entry != NULL && offsetDelta > entry->offset) {
-					fAncillaryData.RemoveHead();
-					offsetDelta -= entry->offset;
-					gStackModule->delete_ancillary_data_container(entry->data);
-					delete entry;
+		if (datagramSize > 0)
+			ring_buffer_flush(fBuffer, datagramSize);
 
-					entry = fAncillaryData.Head();
-				}
+		size_t offsetDelta = datagramSize;
+		AncillaryDataEntry* entry = fAncillaryData.Head();
+		while (entry != NULL && offsetDelta > entry->offset) {
+			fAncillaryData.RemoveHead();
+			offsetDelta -= entry->offset;
+			if (request.BytesTransferred() > 0)
+				request.AddAncillaryData(entry->data);
+			else
+				gStackModule->delete_ancillary_data_container(entry->data);
+			delete entry;
 
-				if (entry != NULL)
-					entry->offset -= offsetDelta;
-			}
-			// for MSG_TRUNC on atomic sockets
-			request.AddBytesTransferred(readable);
+			entry = fAncillaryData.Head();
 		}
+
+		if (entry != NULL)
+			entry->offset -= offsetDelta;
+
+		// for MSG_TRUNC on atomic sockets
+		request.AddBytesTransferred(readable);
 	}
 
 	if (clone) {
@@ -377,6 +384,7 @@ UnixBufferQueue::Write(UnixRequest& request)
 	}
 
 	// write as much as we can
+	status_t error = B_OK;
 	while (writable > 0 && request.GetCurrentChunk(data, size)) {
 		if (size > writable)
 			size = writable;
@@ -387,20 +395,27 @@ UnixBufferQueue::Write(UnixRequest& request)
 		else
 			bytesWritten = ring_buffer_write(fBuffer, (uint8*)data, size);
 
-		if (bytesWritten < 0)
-			return bytesWritten;
-		if (bytesWritten == 0)
-			return B_ERROR;
-
-		if (ancillaryEntry != NULL) {
-			fAncillaryData.Add(ancillaryEntry);
-			ancillaryEntryDeleter.Detach();
-			request.UnsetAncillaryData();
-			ancillaryEntry = NULL;
+		if (bytesWritten <= 0) {
+			error = bytesWritten < 0 ? bytesWritten : B_ERROR;
+			break;
 		}
 
 		request.AddBytesTransferred(bytesWritten);
 		writable -= bytesWritten;
+	}
+
+	if (error != B_OK && fType == UnixFifoType::Datagram) {
+		// A datagram is queued as a whole, or not at all: take back what has
+		// been copied. The caller keeps the ancillary data.
+		if (fBuffer != NULL)
+			fBuffer->in -= request.BytesTransferred();
+		return error;
+	}
+
+	if (ancillaryEntry != NULL && request.BytesTransferred() > 0) {
+		fAncillaryData.Add(ancillaryEntry);
+		ancillaryEntryDeleter.Detach();
+		request.UnsetAncillaryData();
 	}
 
 	if (fType == UnixFifoType::Datagram) {
@@ -408,7 +423,7 @@ UnixBufferQueue::Write(UnixRequest& request)
 		datagramEntryDeleter.Detach();
 	}
 
-	return B_OK;
+	return error;
 }
 
 
@@ -505,7 +520,9 @@ UnixFifo::Read(const iovec* vecs, size_t vecCount,
 
 	*_ancillaryData = request.AncillaryData();
 
-	if (request.BytesTransferred() > 0) {
+	// (a datagram is transferred as a whole, or not at all)
+	if (request.BytesTransferred() > 0
+		&& (error == B_OK || fType == UnixFifoType::Stream)) {
 		if (request.BytesTransferred() > SSIZE_MAX)
 			RETURN_ERROR(SSIZE_MAX);
 		RETURN_ERROR((ssize_t)request.BytesTransferred());
@@ -555,7 +572,9 @@ UnixFifo::Write(const iovec* vecs, size_t vecCount,
 		fReadCondition.NotifyAll();
 	}
 
-	if (request.BytesTransferred() > 0) {
+	// (a datagram is transferred as a whole, or not at all)
+	if (request.BytesTransferred() > 0
+		&& (error == B_OK || fType == UnixFifoType::Stream)) {
 		if (request.BytesTransferred() > SSIZE_MAX)
 			RETURN_ERROR(SSIZE_MAX);
 		RETURN_ERROR((ssize_t)request.BytesTransferred());
