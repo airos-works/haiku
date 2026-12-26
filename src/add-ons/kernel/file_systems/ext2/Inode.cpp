@@ -206,8 +206,8 @@ Inode::UpdateNodeFromDisk()
 		}
 	}
 
-	uint32 numLinks = fNode.NumLinks();
-	fUnlinked = numLinks == 0 || (IsDirectory() && numLinks == 1);
+	fUnlinked = fNode.NumLinks() == 0;
+		// (one link is a directory with too many others in it to be counted)
 
 	return B_OK;
 }
@@ -568,6 +568,35 @@ Inode::InitDirectory(Transaction& transaction, Inode* parent)
 }
 
 
+/*!	Returns B_DIRECTORY_NOT_EMPTY if there are any names but "." and ".." in the
+	directory.
+*/
+status_t
+Inode::CheckEmptyDirectory()
+{
+	DirectoryIterator iterator(this);
+	status_t status = iterator.InitCheck();
+
+	while (status == B_OK) {
+		char name[EXT2_NAME_LENGTH + 1];
+		size_t length = sizeof(name);
+		ino_t id;
+		status = iterator.GetNext(name, &length, &id);
+		if (status == B_OK) {
+			if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0)
+				return B_DIRECTORY_NOT_EMPTY;
+
+			status = iterator.Next();
+		}
+	}
+
+	return status == B_ENTRY_NOT_FOUND ? B_OK : status;
+}
+
+
+/*!	Takes away one name of the inode; the only one of a directory. If there is no
+	other, the inode will be removed.
+*/
 status_t
 Inode::Unlink(Transaction& transaction)
 {
@@ -579,7 +608,7 @@ Inode::Unlink(Transaction& transaction)
 		return B_BAD_VALUE;
 	}
 
-	if ((IsDirectory() && numLinks == 2) || (numLinks == 1))  {
+	if (IsDirectory() || numLinks == 1)  {
 		fUnlinked = true;
 
 		fNode.num_links = 0;
@@ -587,8 +616,21 @@ Inode::Unlink(Transaction& transaction)
 		status_t status = remove_vnode(fVolume->FSVolume(), fID);
 		if (status != B_OK)
 			return status;
-	} else if (!IsDirectory() || numLinks > 2)
+	} else
 		fNode.SetNumLinks(--numLinks);
+
+	return WriteBack(transaction);
+}
+
+
+/*!	To be called when a directory in this one is gone. A directory with more of
+	them than can be counted has one link, and keeps it.
+*/
+status_t
+Inode::DecrementNumLinks(Transaction& transaction)
+{
+	if (fNode.NumLinks() > 2)
+		fNode.SetNumLinks(fNode.NumLinks() - 1);
 
 	return WriteBack(transaction);
 }

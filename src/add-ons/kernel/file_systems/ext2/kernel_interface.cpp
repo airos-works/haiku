@@ -955,6 +955,8 @@ ext2_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status != B_OK)
 		return status;
 
+	ObjectDeleter<DirectoryIterator> iteratorDeleter(directoryIterator);
+
 	ino_t id;
 	status = directoryIterator->FindEntry(name, &id);
 	if (status != B_OK)
@@ -966,6 +968,9 @@ ext2_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name)
 		status = vnode.Get(&inode);
 		if (status != B_OK)
 			return status;
+
+		if (inode->IsDirectory())
+			return B_IS_A_DIRECTORY;
 
 		inode->WriteLockInTransaction(transaction);
 
@@ -1035,6 +1040,8 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		CachedBlock cached(volume);
 
 		ino_t parentID = newDirectory->ID();
+		if (parentID == oldID)
+			return B_BAD_VALUE;
 		ino_t oldDirID = oldDirectory->ID();
 
 		do {
@@ -1109,6 +1116,18 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 				: B_NOT_A_DIRECTORY;
 		}
 
+		// a directory cannot replace the one it is in
+		if (existent == oldDirectory)
+			return B_DIRECTORY_NOT_EMPTY;
+
+		existent->WriteLockInTransaction(transaction);
+
+		if (existent->IsDirectory()) {
+			status = existent->CheckEmptyDirectory();
+			if (status != B_OK)
+				return status;
+		}
+
 		// TODO: Perhaps we have to revert this in case of error?
 		status = newIterator->ChangeEntry(transaction, oldID, fileType);
 		if (status != B_OK)
@@ -1117,6 +1136,10 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		status = existent->Unlink(transaction);
 		if (status != B_OK)
 			ERROR("Error while unlinking existing destination\n");
+		if (status == B_OK && existent->IsDirectory())
+			status = newDirectory->DecrementNumLinks(transaction);
+		if (status != B_OK)
+			return status;
 
 		entry_cache_remove(volume->ID(), newDirectory->ID(), newName);
 
@@ -1165,7 +1188,7 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		inodeIterator.ChangeEntry(transaction, newDirectory->ID(),
 			(uint8)EXT2_TYPE_DIRECTORY);
 		// Decrement hardlink count on the source folder
-		status = oldDirectory->Unlink(transaction);
+		status = oldDirectory->DecrementNumLinks(transaction);
 		if (status != B_OK)
 			ERROR("Error while decrementing hardlink count on the source folder\n");
 		// Increment hardlink count on the destination folder
@@ -1459,6 +1482,8 @@ ext2_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status != B_OK)
 		return status;
 
+	ObjectDeleter<DirectoryIterator> iteratorDeleter(directoryIterator);
+
 	ino_t id;
 	status = directoryIterator->FindEntry(name, &id);
 	if (status != B_OK)
@@ -1470,13 +1495,20 @@ ext2_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status != B_OK)
 		return status;
 
+	if (!inode->IsDirectory())
+		return B_NOT_A_DIRECTORY;
+
 	inode->WriteLockInTransaction(transaction);
+
+	status = inode->CheckEmptyDirectory();
+	if (status != B_OK)
+		return status;
 
 	status = inode->Unlink(transaction);
 	if (status != B_OK)
 		return status;
 
-	status = directory->Unlink(transaction);
+	status = directory->DecrementNumLinks(transaction);
 	if (status != B_OK)
 		return status;
 

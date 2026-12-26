@@ -103,7 +103,9 @@ public:
 
 			status_t	InitDirectory(Transaction& transaction, Inode* parent);
 
+			status_t	CheckEmptyDirectory();
 			status_t	Unlink(Transaction& transaction);
+			status_t	DecrementNumLinks(Transaction& transaction);
 
 	static	status_t	Create(Transaction& transaction, Inode* parent,
 							const char* name, int32 mode, int openMode,
