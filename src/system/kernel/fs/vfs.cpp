@@ -5252,37 +5252,6 @@ vfs_release_posix_lock(io_context* context, struct file_descriptor* descriptor)
 }
 
 
-/*!	Closes all file descriptors of the specified I/O context that
-	have the O_CLOEXEC flag set.
-*/
-void
-vfs_exec_io_context(io_context* context)
-{
-	for (uint32 i = 0; i < context->table_size; i++) {
-		rw_lock_write_lock(&context->lock);
-
-		struct file_descriptor* descriptor = context->fds[i];
-		bool remove = false;
-
-		if (descriptor != NULL && fd_close_on_exec(context, i)) {
-			context->fds[i] = NULL;
-			if (i < context->first_free_hint)
-				context->first_free_hint = i;
-			context->num_used_fds--;
-
-			remove = true;
-		}
-
-		rw_lock_write_unlock(&context->lock);
-
-		if (remove) {
-			close_fd(context, descriptor);
-			put_fd(descriptor);
-		}
-	}
-}
-
-
 /*! Sets up a new io_control structure, and inherits the properties
 	of the parent io_control if it is given.
 */
