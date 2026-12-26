@@ -1709,6 +1709,29 @@ done:
 //	#pragma mark - kernel private API
 
 
+// The restart report runs outside KDL. Copy the names while the image
+// is pinned by the lock, or let the caller print just the address.
+status_t
+elf_try_lookup_kernel_address(addr_t address, addr_t* _baseAddress,
+	char* symbol, size_t symbolSize, char* image, size_t imageSize)
+{
+	MutexTryLocker locker(sImageMutex);
+	if (!locker.IsLocked())
+		return B_BUSY;
+
+	const char* symbolName;
+	const char* imageName;
+	if (elf_debug_lookup_symbol_address(address, _baseAddress, &symbolName,
+			&imageName, NULL) != B_OK || symbolName == NULL) {
+		return B_ENTRY_NOT_FOUND;
+	}
+
+	strlcpy(symbol, symbolName, symbolSize);
+	strlcpy(image, imageName != NULL ? imageName : "?", imageSize);
+	return B_OK;
+}
+
+
 /*!	Looks up a symbol by address in all images loaded in kernel space.
 	Note, if you need to call this function outside a debugger, make
 	sure you fix locking and the way it returns its information, first!

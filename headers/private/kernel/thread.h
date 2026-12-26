@@ -115,7 +115,6 @@ thread_is_idle_thread(Thread *thread)
 }
 
 thread_id allocate_thread_id();
-thread_id peek_next_thread_id();
 
 status_t thread_enter_userspace_new_team(Thread* thread, addr_t entryFunction,
 	void* argument1, void* argument2);
