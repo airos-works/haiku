@@ -5777,11 +5777,46 @@ fill_area_info(struct VMArea* area, area_info* info, size_t size)
 }
 
 
+/*!	Makes the page protections of \a area long enough for \a newSize. The new
+	pages get the protection of the area's last page. The area's own protection
+	can't be used: allocate_area_page_protections() cleared it, so the new pages
+	would not even be readable (sbrk() into a data segment whose RELRO page is
+	read-only).
+	The area has its old size still. The entries behind that don't matter if it
+	keeps it.
+*/
+static status_t
+grow_area_page_protections(VMArea* area, size_t newSize,
+	uint32 allocationFlags)
+{
+	uint8* protections = realloc_area_page_protections(area->page_protections,
+		newSize, allocationFlags);
+	if (protections == NULL)
+		return B_NO_MEMORY;
+	area->page_protections = protections;
+
+	const size_t oldPageCount = area->Size() / B_PAGE_SIZE;
+	const size_t oldBytes = area_page_protections_size(area->Size());
+	uint8 protection = protections[(oldPageCount - 1) / 2];
+	if (oldPageCount % 2 == 0)
+		protection >>= 4;
+	protection &= B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA;
+
+	if (oldPageCount % 2 != 0) {
+		uint8& entry = protections[oldBytes - 1];
+		entry = (entry & 0x0f) | (protection << 4);
+	}
+	memset(protections + oldBytes, protection | (protection << 4),
+		area_page_protections_size(newSize) - oldBytes);
+	return B_OK;
+}
+
+
 static status_t
 vm_resize_area(area_id areaID, size_t newSize, bool kernel)
 {
 	// is newSize a multiple of B_PAGE_SIZE?
-	if ((newSize & (B_PAGE_SIZE - 1)) != 0)
+	if (newSize == 0 || (newSize & (B_PAGE_SIZE - 1)) != 0)
 		return B_BAD_VALUE;
 
 	// lock all affected address spaces and the cache
@@ -5827,6 +5862,16 @@ vm_resize_area(area_id areaID, size_t newSize, bool kernel)
 		if (cache->type != CACHE_TYPE_RAM)
 			return B_NOT_ALLOWED;
 
+		// All areas of the cache get the new size. So all of them have to show
+		// the same part of it (not so when a piece of one was unmapped).
+		for (VMArea* current = cache->areas.First(); current != NULL;
+				current = cache->areas.GetNext(current)) {
+			if (current->Size() != oldSize
+				|| current->cache_offset != area->cache_offset) {
+				return B_NOT_ALLOWED;
+			}
+		}
+
 		if (oldSize < newSize) {
 			// We need to check if all areas of this cache can be resized.
 			for (VMArea* current = cache->areas.First(); current != NULL;
@@ -5870,10 +5915,29 @@ vm_resize_area(area_id areaID, size_t newSize, bool kernel)
 		? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER;
 	uint32 allocationFlags = kernel && anyKernelArea
 		? HEAP_DONT_WAIT_FOR_MEMORY | HEAP_DONT_LOCK_KERNEL_SPACE : 0;
+	const uint32 protectionsFlags = anyKernelArea
+		? HEAP_DONT_WAIT_FOR_MEMORY | HEAP_DONT_LOCK_KERNEL_SPACE : 0;
+
+	// (the cache may start before the area, if a piece of that was unmapped)
+	const off_t oldCacheEnd = area->cache_offset + oldSize;
+	const off_t newCacheEnd = area->cache_offset + newSize;
 
 	if (oldSize < newSize) {
-		// Growing the cache can fail, so we do it first.
-		status = cache->Resize(cache->virtual_base + newSize, priority);
+		// What can fail comes first: page protections for the new pages, in each
+		// area that has some, ...
+		for (VMArea* current = cache->areas.First(); current != NULL;
+				current = cache->areas.GetNext(current)) {
+			if (current->page_protections == NULL)
+				continue;
+
+			status = grow_area_page_protections(current, newSize,
+				protectionsFlags);
+			if (status != B_OK)
+				return status;
+		}
+
+		// ... and growing the cache.
+		status = cache->Resize(newCacheEnd, priority);
 		if (status != B_OK)
 			return status;
 	}
@@ -5898,43 +5962,22 @@ vm_resize_area(area_id areaID, size_t newSize, bool kernel)
 		}
 	}
 
-	if (status == B_OK) {
-		// Shrink or grow individual page protections if in use.
-		if (area->page_protections != NULL) {
-			size_t bytes = area_page_protections_size(newSize);
-			uint8* newProtections
-				= (uint8*)realloc(area->page_protections, bytes);
-			if (newProtections == NULL)
-				status = B_NO_MEMORY;
-			else {
-				area->page_protections = newProtections;
+	// shrinking the cache can't fail, so we do it now
+	if (status == B_OK && newSize < oldSize) {
+		status = cache->Resize(newCacheEnd, priority);
 
-				if (oldSize < newSize) {
-					// Init the additional page protections to that of the
-					// area's last page. The area's own protection can't be
-					// used: allocate_area_page_protections() cleared it, so
-					// the new pages would not even be readable (sbrk() into
-					// a data segment whose RELRO page is read-only).
-					uint32 offset = area_page_protections_size(oldSize);
-					const size_t lastPage = oldSize / B_PAGE_SIZE - 1;
-					uint32 areaProtection = area->page_protections[lastPage / 2];
-					if (lastPage % 2 != 0)
-						areaProtection >>= 4;
-					areaProtection &= B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA;
-					memset(area->page_protections + offset,
-						areaProtection | (areaProtection << 4), bytes - offset);
-					if ((oldSize / B_PAGE_SIZE) % 2 != 0) {
-						uint8& entry = area->page_protections[offset - 1];
-						entry = (entry & 0x0f) | (areaProtection << 4);
-					}
-				}
-			}
+		for (VMArea* current = cache->areas.First(); current != NULL;
+				current = cache->areas.GetNext(current)) {
+			if (current->page_protections == NULL)
+				continue;
+
+			// (if there is no memory for a shorter array, the old one will do)
+			uint8* protections = realloc_area_page_protections(
+				current->page_protections, newSize, protectionsFlags);
+			if (protections != NULL)
+				current->page_protections = protections;
 		}
 	}
-
-	// shrinking the cache can't fail, so we do it now
-	if (status == B_OK && newSize < oldSize)
-		status = cache->Resize(cache->virtual_base + newSize, priority);
 
 	if (status != B_OK) {
 		// Something failed -- resize the areas back to their original size.
@@ -5948,7 +5991,7 @@ vm_resize_area(area_id areaID, size_t newSize, bool kernel)
 			}
 		}
 
-		cache->Resize(cache->virtual_base + oldSize, priority);
+		cache->Resize(oldCacheEnd, priority);
 	}
 
 	// TODO: we must honour the lock restrictions of this area
