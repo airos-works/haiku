@@ -498,6 +498,7 @@ Team::Team(team_id id, bool kernel)
 	group = NULL;
 
 	num_threads = 0;
+	last_enumerated_thread = NULL;
 	state = TEAM_STATE_BIRTH;
 	flags = 0;
 	io_context = NULL;

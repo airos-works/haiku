@@ -743,6 +743,8 @@ public:
 	struct IDNode : AVLTreeNode {
 		Team* team;
 	} id_node;
+
+	Thread* last_enumerated_thread;	// protected by fLock
 };
 
 

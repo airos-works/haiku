@@ -739,6 +739,8 @@ insert_thread_into_team(Team *team, Thread *thread)
 static void
 remove_thread_from_team(Team *team, Thread *thread)
 {
+	if (team->last_enumerated_thread == thread)
+		team->last_enumerated_thread = NULL;
 	team->thread_list.Remove(thread);
 	team->num_threads--;
 }
@@ -3452,6 +3454,11 @@ _get_next_thread_info(team_id teamID, int32 *_cookie, thread_info *info,
 	if (lastID == 0) {
 		// We start with the main thread.
 		thread = team->main_thread;
+	} else if (team->last_enumerated_thread != NULL
+		&& team->last_enumerated_thread->id == lastID) {
+		// The list and this hint are protected by the team lock. Another
+		// reader or a thread exit can only make us take the slow path.
+		thread = team->thread_list.GetPrevious(team->last_enumerated_thread);
 	} else {
 		// Find the previous thread after the one with the last ID.
 		bool found = false;
@@ -3483,8 +3490,8 @@ _get_next_thread_info(team_id teamID, int32 *_cookie, thread_info *info,
 	if (thread == NULL)
 		return B_BAD_VALUE;
 
-	lastID = thread->id;
-	*_cookie = lastID;
+	team->last_enumerated_thread = thread;
+	*_cookie = thread->id;
 
 	ThreadLocker threadLocker(thread);
 	InterruptsSpinLocker locker(thread->scheduler_lock);
