@@ -3177,17 +3177,12 @@ get_new_fd(struct fd_ops* ops, struct fs_mount* mount, struct vnode* vnode,
 	}
 
 	io_context* context = get_current_io_context(kernel);
-	fd = new_fd(context, descriptor);
+	fd = new_fd_flags(context, descriptor, openMode & (O_CLOEXEC | O_CLOFORK));
 	if (fd < 0) {
 		descriptor->ops = NULL;
 		put_fd(descriptor);
 		return B_NO_MORE_FDS;
 	}
-
-	rw_lock_write_lock(&context->lock);
-	fd_set_close_on_exec(context, fd, (openMode & O_CLOEXEC) != 0);
-	fd_set_close_on_fork(context, fd, (openMode & O_CLOFORK) != 0);
-	rw_lock_write_unlock(&context->lock);
 
 	return fd;
 }
@@ -5257,35 +5252,6 @@ vfs_release_posix_lock(io_context* context, struct file_descriptor* descriptor)
 }
 
 
-/*!	Closes all file descriptors of the specified I/O context that
-	have the O_CLOEXEC flag set.
-*/
-void
-vfs_exec_io_context(io_context* context)
-{
-	for (uint32 i = 0; i < context->table_size; i++) {
-		rw_lock_write_lock(&context->lock);
-
-		struct file_descriptor* descriptor = context->fds[i];
-		bool remove = false;
-
-		if (descriptor != NULL && fd_close_on_exec(context, i)) {
-			context->fds[i] = NULL;
-			context->num_used_fds--;
-
-			remove = true;
-		}
-
-		rw_lock_write_unlock(&context->lock);
-
-		if (remove) {
-			close_fd(context, descriptor);
-			put_fd(descriptor);
-		}
-	}
-}
-
-
 /*! Sets up a new io_control structure, and inherits the properties
 	of the parent io_control if it is given.
 */
@@ -7106,17 +7072,16 @@ common_fcntl(int fd, int op, size_t argument, bool kernel)
 		case F_DUPFD_CLOEXEC:
 		case F_DUPFD_CLOFORK:
 		{
-			status = dup_fd_etc(context, descriptor.Get(), (int)argument);
-			if (status >= 0) {
-				rw_lock_write_lock(&context->lock);
-				if (op == F_DUPFD_CLOEXEC)
-					fd_set_close_on_exec(context, status, true);
-				else if (op == F_DUPFD_CLOFORK)
-					fd_set_close_on_fork(context, status, true);
-				rw_lock_write_unlock(&context->lock);
+			int flags = 0;
+			if (op == F_DUPFD_CLOEXEC)
+				flags = O_CLOEXEC;
+			else if (op == F_DUPFD_CLOFORK)
+				flags = O_CLOFORK;
 
-				atomic_add(&descriptor->ref_count, 1);
-			}
+			status = dup_fd_flags(context, descriptor.Get(), (int)argument,
+				flags);
+			if (status >= 0)
+				descriptor.Detach(); // the new slot owns this reference
 			break;
 		}
 

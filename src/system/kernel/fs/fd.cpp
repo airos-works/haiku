@@ -49,7 +49,7 @@ extern object_cache* sFileDescriptorCache;
 
 static struct file_descriptor* get_fd_locked(const struct io_context* context,
 	int fd);
-static struct file_descriptor* remove_fd(struct io_context* context, int fd);
+static struct file_descriptor* remove_fd_locked(struct io_context* context, int fd);
 static void deselect_select_infos(file_descriptor* descriptor,
 	select_info* infos, bool putSyncObjects);
 
@@ -145,22 +145,19 @@ static int
 new_fd_internal(struct io_context* context, struct file_descriptor* descriptor,
 	int firstIndex, int flags, int* userFD, bool duplicate = false)
 {
-	int fd = -1;
-	uint32 i;
-
+	WriteLocker locker(context->lock);
 	if (firstIndex < 0 || (uint32)firstIndex >= context->table_size)
 		return B_BAD_VALUE;
 
-	WriteLocker locker(context->lock);
-
-	for (i = firstIndex; i < context->table_size; i++) {
-		if (!context->fds[i]) {
-			fd = i;
-			break;
-		}
-	}
-	if (fd < 0)
+	// A nonzero minimum (F_DUPFD) may skip holes. Advance the hint only
+	// if we searched the whole potentially free prefix and publish the FD.
+	uint32 slot = max_c((uint32)firstIndex, context->first_free_hint);
+	while (slot < context->table_size && context->fds[slot] != NULL)
+		slot++;
+	if (slot >= context->table_size)
 		return B_NO_MORE_FDS;
+
+	int fd = slot;
 	if (userFD != NULL && user_memcpy(userFD, &fd, sizeof(fd)) != B_OK)
 		return B_BAD_ADDRESS;
 
@@ -181,6 +178,8 @@ new_fd_internal(struct io_context* context, struct file_descriptor* descriptor,
 	TFD(NewFD(context, fd, descriptor));
 
 	context->fds[fd] = descriptor;
+	if ((uint32)firstIndex <= context->first_free_hint)
+		context->first_free_hint = slot + 1;
 	context->num_used_fds++;
 	fd_set_close_on_exec(context, fd, (flags & O_CLOEXEC) != 0);
 	fd_set_close_on_fork(context, fd, (flags & O_CLOFORK) != 0);
@@ -205,7 +204,15 @@ int
 dup_fd_etc(struct io_context* context, struct file_descriptor* descriptor,
 	int firstIndex)
 {
-	return new_fd_internal(context, descriptor, firstIndex, 0, NULL, true);
+	return dup_fd_flags(context, descriptor, firstIndex, 0);
+}
+
+
+int
+dup_fd_flags(struct io_context* context, struct file_descriptor* descriptor,
+	int firstIndex, int flags)
+{
+	return new_fd_internal(context, descriptor, firstIndex, flags, NULL, true);
 }
 
 
@@ -316,7 +323,9 @@ close_fd(struct io_context* context, struct file_descriptor* descriptor)
 status_t
 close_fd_index(struct io_context* context, int fd)
 {
-	struct file_descriptor* descriptor = remove_fd(context, fd);
+	WriteLocker locker(context->lock);
+	struct file_descriptor* descriptor = remove_fd_locked(context, fd);
+	locker.Unlock();
 
 	if (descriptor == NULL)
 		return B_FILE_ERROR;
@@ -403,15 +412,11 @@ get_open_fd(const struct io_context* context, int fd)
 /*!	Removes the file descriptor from the specified slot.
 */
 static struct file_descriptor*
-remove_fd(struct io_context* context, int fd)
+remove_fd_locked(struct io_context* context, int fd)
 {
 	struct file_descriptor* descriptor = NULL;
 
-	if (fd < 0)
-		return NULL;
-
-	WriteLocker locker(context->lock);
-
+	ASSERT_WRITE_LOCKED_RW_LOCK(&context->lock);
 	if ((uint32)fd < context->table_size)
 		descriptor = context->fds[fd];
 
@@ -422,6 +427,8 @@ remove_fd(struct io_context* context, int fd)
 		TFD(RemoveFD(context, fd, descriptor));
 
 		context->fds[fd] = NULL;
+		if ((uint32)fd < context->first_free_hint)
+			context->first_free_hint = fd;
 		fd_set_close_on_exec(context, fd, false);
 		fd_set_close_on_fork(context, fd, false);
 		context->num_used_fds--;
@@ -453,13 +460,8 @@ dup_fd(int fd, bool kernel)
 
 	// now put the fd in place
 	status = dup_fd_etc(context, descriptor, 0);
-	if (status < 0) {
+	if (status < 0)
 		put_fd(descriptor);
-	} else {
-		WriteLocker locker(context->lock);
-		fd_set_close_on_exec(context, status, false);
-		fd_set_close_on_fork(context, status, false);
-	}
 
 	return status;
 }
@@ -740,13 +742,13 @@ select_fd(int32 fd, struct select_info* info, bool kernel)
 
 	// Add the info to the IO context. Even if nothing has been selected -- we
 	// always support B_EVENT_INVALID.
-	// The table is only read-locked: remove_fd() and dup2_fd(), which take
+	// The table is only read-locked: remove_fd_locked() and dup2_fd(), which take
 	// the lists away, write-lock it, and select_infos_lock orders the
 	// selecting threads among themselves. A write lock here, once per
 	// descriptor and call, queued every read(), write() and get_fd() of the
 	// team's other threads behind each poll() (#227).
 	readLocker.Lock();
-	if (context->fds[fd] != descriptor.Get()) {
+	if ((uint32)fd >= context->table_size || context->fds[fd] != descriptor.Get()) {
 		readLocker.Unlock();
 
 		// Someone close()d the index in the meantime. deselect() all
@@ -1019,6 +1021,36 @@ common_close(int fd, bool kernel)
 }
 
 
+// Skip holes under one lock. Only drop it to run close hooks, which may
+// reenter the VFS. Check the table size again after each such interval.
+static void
+close_fds(io_context* context, uint32 first, uint32 last, bool onExec)
+{
+	WriteLocker locker(context->lock);
+	for (uint32 fd = first; fd <= last && fd < context->table_size; fd++) {
+		if (onExec && context->fds_close_on_exec[fd / 8] == 0) {
+			fd |= 7;
+			continue;
+		}
+		if (context->fds[fd] == NULL || (onExec && !fd_close_on_exec(context, fd)))
+			continue;
+
+		file_descriptor* descriptor = remove_fd_locked(context, fd);
+		locker.Unlock();
+		close_fd(context, descriptor);
+		put_fd(descriptor);
+		locker.Lock();
+	}
+}
+
+
+void
+vfs_exec_io_context(io_context* context)
+{
+	close_fds(context, 0, UINT32_MAX, true);
+}
+
+
 static status_t
 common_close_range(u_int minFd, u_int maxFd, int flags, bool kernel)
 {
@@ -1026,10 +1058,7 @@ common_close_range(u_int minFd, u_int maxFd, int flags, bool kernel)
 		return B_BAD_VALUE;
 	struct io_context* context = get_current_io_context(kernel);
 	if ((flags & CLOSE_RANGE_CLOEXEC) == 0) {
-		// close_fd_index() checks the index against the table under the lock
-		maxFd = min_c(maxFd, context->table_size - 1);
-		for (u_int fd = minFd; fd <= maxFd; fd++)
-			close_fd_index(context, fd);
+		close_fds(context, minFd, maxFd, false);
 	} else {
 		WriteLocker locker(context->lock);
 		// the table may have been resized: take its size under the lock
