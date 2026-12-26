@@ -85,6 +85,12 @@ average(const uint8* bits, uint32 bytesPerRow, const Span& columns,
 // pixels into one. Four pixels' channels add up within the 16-bit lanes of
 // a word, so the sums divide by four exactly as average() does, without
 // unpacking the bytes.
+// At -O2 GCC's very-cheap cost model rejects this loop because widths
+// need a scalar tail and the buffers might overlap. Allow a run-time
+// check here. The short spans in average() are faster without it.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__)
+__attribute__((optimize("vect-cost-model=dynamic")))
+#endif
 void
 average_2x2(const uint32* row0, const uint32* row1, uint32* destination,
 	int32 count)
