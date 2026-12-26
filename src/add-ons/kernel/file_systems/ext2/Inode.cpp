@@ -7,7 +7,9 @@
 
 #include "Inode.h"
 
+#include <errno.h>
 #include <string.h>
+#include <AutoDeleter.h>
 #include <util/AutoLock.h>
 #include <NodeMonitor.h>
 
@@ -568,6 +570,51 @@ Inode::InitDirectory(Transaction& transaction, Inode* parent)
 }
 
 
+/*!	Sets the target of a new symbolic link. One that does not fit into the inode
+	gets a block of its own, that must have zeros behind the target. Writing it
+	through the file cache would leave there what the block had before.
+	The caller creates the file cache afterwards, and writes back the inode.
+*/
+status_t
+Inode::WriteSymLink(Transaction& transaction, const char* path)
+{
+	const size_t length = strlen(path);
+	if (length < EXT2_SHORT_SYMLINK_LENGTH) {
+		strcpy(fNode.symlink, path);
+		fNode.SetSize(length);
+		return B_OK;
+	}
+
+	const size_t blockSize = fVolume->BlockSize();
+	if (length >= blockSize)
+		return B_NAME_TOO_LONG;
+
+	status_t status = Resize(transaction, length);
+	if (status != B_OK)
+		return status;
+
+	fsblock_t blockNumber;
+	status = FindBlock(0, blockNumber);
+	if (status != B_OK)
+		return status;
+	if (blockNumber == 0)
+		return B_BAD_DATA;
+
+	char* block = (char*)calloc(1, blockSize);
+	if (block == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter deleter(block);
+	memcpy(block, path, length);
+
+	// As with the data of files, this has to be on the disk before the inode is
+	ssize_t written = write_pos(fVolume->Device(),
+		(off_t)blockNumber << fVolume->BlockShift(), block, blockSize);
+	if (written < 0)
+		return errno;
+	return written == (ssize_t)blockSize ? B_OK : B_IO_ERROR;
+}
+
+
 /*!	Returns B_DIRECTORY_NOT_EMPTY if there are any names but "." and ".." in the
 	directory.
 */
@@ -633,6 +680,21 @@ Inode::DecrementNumLinks(Transaction& transaction)
 		fNode.SetNumLinks(fNode.NumLinks() - 1);
 
 	return WriteBack(transaction);
+}
+
+
+/*!	To be called if anything fails after the vnode of a new inode was published:
+	aborts the transaction, and lets the vnode go away without touching the
+	disk, where the inode does not exist now. The caller still has to put it.
+*/
+void
+Inode::CreationFailed(Transaction& transaction)
+{
+	transaction.Done(false);
+
+	fUnlinked = false;
+		// see ext2_remove_vnode()
+	remove_vnode(fVolume->FSVolume(), fID);
 }
 
 
@@ -789,6 +851,12 @@ Inode::Create(Transaction& transaction, Inode* parent, const char* name,
 	TRACE("Inode::Create(): Updating ID\n");
 	inode->fID = id;
 
+	status = inode->_ClearOnDisk(transaction);
+	if (status != B_OK) {
+		delete inode;
+		return status;
+	}
+
 	if (inode->IsDirectory()) {
 		TRACE("Inode::Create(): Initializing directory\n");
 		status = inode->InitDirectory(transaction, parent);
@@ -831,15 +899,19 @@ Inode::Create(Transaction& transaction, Inode* parent, const char* name,
 
 	Vnode vnode;
 	status = vnode.Publish(transaction, inode, vnodeOps, publishFlags);
-	if (status != B_OK)
+	if (status != B_OK) {
+		delete inode;
 		return status;
+	}
 
 	if (!inode->IsSymLink()) {
 		// Vnode::Publish doesn't publish symlinks
 		if (!inode->IsDirectory()) {
 			status = inode->CreateFileCache();
-			if (status != B_OK)
+			if (status != B_OK) {
+				inode->CreationFailed(transaction);
 				return status;
+			}
 		}
 
 		inode->WriteLockInTransaction(transaction);
@@ -949,8 +1021,11 @@ Inode::TransactionDone(bool success)
 {
 	if (!success) {
 		// Revert any changes to the inode
-		if (UpdateNodeFromDisk() != B_OK)
-			panic("Failed to reload inode from disk!\n");
+		if (UpdateNodeFromDisk() != B_OK) {
+			// An inode that was just created may never have been used before,
+			// and has no valid checksum then.
+			ERROR("Failed to reload inode %" B_PRIdINO " from disk!\n", fID);
+		}
 	}
 }
 
@@ -1088,6 +1163,29 @@ Inode::_SetNumBlocks(uint64 numBlocks)
 		fNode.ClearFlag(EXT2_INODE_HUGE_FILE);
 
 	fNode.SetNumBlocks64(numBlocks);
+	return B_OK;
+}
+
+
+/*!	Clears the whole inode on the disk, before it is written the first time. There
+	may be the attributes of a file that was removed behind the part of it that we
+	use, or anything, if the disk was in use before the volume was made.
+*/
+status_t
+Inode::_ClearOnDisk(Transaction& transaction)
+{
+	off_t blockNum;
+	status_t status = fVolume->GetInodeBlock(fID, blockNum);
+	if (status != B_OK)
+		return status;
+
+	CachedBlock cached(fVolume);
+	uint8* block = cached.SetToWritable(transaction, blockNum);
+	if (block == NULL)
+		return B_IO_ERROR;
+
+	memset(block + fVolume->InodeBlockIndex(fID) * fVolume->InodeSize(), 0,
+		fVolume->InodeSize());
 	return B_OK;
 }
 

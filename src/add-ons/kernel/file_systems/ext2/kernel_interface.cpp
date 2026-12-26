@@ -178,15 +178,15 @@ ext2_write_fs_info(fs_volume* _volume, const struct fs_info* info, uint32 mask)
 	if (volume->IsReadOnly())
 		return B_READ_ONLY_DEVICE;
 
-	MutexLocker locker(volume->Lock());
-
 	status_t status = B_BAD_VALUE;
 
 	if (mask & FS_WRITE_FSINFO_NAME) {
 		Transaction transaction(volume->GetJournal());
+			// also locks out everybody else who changes the super block
 		volume->SetName(info->volume_name);
 		status = volume->WriteSuperBlock(transaction);
-		transaction.Done();
+		if (status == B_OK)
+			status = transaction.Done();
 	}
 	return status;
 }
@@ -825,8 +825,12 @@ ext2_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 
 	if ((openMode & O_NOCACHE) != 0) {
 		status = inode->DisableFileCache();
-		if (status != B_OK)
+		if (status != B_OK) {
+			if (created)
+				inode->CreationFailed(transaction);
+			put_vnode(volume->FSVolume(), *_vnodeID);
 			return status;
+		}
 	}
 
 	entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
@@ -834,6 +838,9 @@ ext2_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	status = transaction.Done();
 	if (status != B_OK) {
 		entry_cache_remove(volume->ID(), directory->ID(), name);
+		if (created)
+			inode->CreationFailed(transaction);
+		put_vnode(volume->FSVolume(), *_vnodeID);
 		return status;
 	}
 
@@ -876,33 +883,23 @@ ext2_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	if (status != B_OK)
 		return status;
 
-	// TODO: We have to prepare the link before publishing?
+	TRACE("ext2_create_symlink(): Publishing vnode\n");
+	status = publish_vnode(volume->FSVolume(), id, link, &gExt2VnodeOps,
+		link->Mode(), 0);
+	if (status != B_OK) {
+		transaction.Done(false);
+		delete link;
+		return status;
+	}
 
-	size_t length = strlen(path);
-	TRACE("ext2_create_symlink(): Path (%s) length: %d\n", path, (int)length);
-	if (length < EXT2_SHORT_SYMLINK_LENGTH) {
-		strcpy(link->Node().symlink, path);
-		link->Node().SetSize((uint32)length);
-	} else {
-		if (!link->HasFileCache()) {
-			status = link->CreateFileCache();
-			if (status != B_OK)
-				return status;
-		}
-
-		size_t written = length;
-		status = link->WriteAt(transaction, 0, (const uint8*)path, &written);
-		if (status == B_OK && written != length)
-			status = B_IO_ERROR;
+	status = link->WriteSymLink(transaction, path);
+	if (status == B_OK && link->Size() >= EXT2_SHORT_SYMLINK_LENGTH) {
+		// (the file cache needs the vnode)
+		status = link->CreateFileCache();
 	}
 
 	if (status == B_OK)
 		status = link->WriteBack(transaction);
-
-	TRACE("ext2_create_symlink(): Publishing vnode\n");
-	publish_vnode(volume->FSVolume(), id, link, &gExt2VnodeOps,
-		link->Mode(), 0);
-	put_vnode(volume->FSVolume(), id);
 
 	if (status == B_OK) {
 		entry_cache_add(volume->ID(), directory->ID(), name, id);
@@ -913,6 +910,11 @@ ext2_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
 		else
 			entry_cache_remove(volume->ID(), directory->ID(), name);
 	}
+	if (status != B_OK) {
+		link->CreationFailed(transaction);
+	}
+
+	put_vnode(volume->FSVolume(), id);
 	TRACE("ext2_create_symlink(): Done\n");
 
 	return status;
@@ -1394,7 +1396,7 @@ ext2_read_link(fs_volume *_volume, fs_vnode *_node, char *buffer,
 	size_t bytesToCopy = std::min(static_cast<size_t>(inode->Size()),
 		*_bufferSize);
 
-	if (inode->Size() > EXT2_SHORT_SYMLINK_LENGTH) {
+	if (inode->Size() >= EXT2_SHORT_SYMLINK_LENGTH) {
 		if (!inode->HasFileCache())
 			return B_BAD_DATA;
 		status_t result = inode->ReadAt(0, reinterpret_cast<uint8*>(buffer),
@@ -1434,20 +1436,24 @@ ext2_create_dir(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	Transaction transaction(volume->GetJournal());
 
 	ino_t id;
+	Inode* inode;
 	status = Inode::Create(transaction, directory, name,
-		S_DIRECTORY | (mode & S_IUMSK), 0, EXT2_TYPE_DIRECTORY, NULL, &id);
+		S_DIRECTORY | (mode & S_IUMSK), 0, EXT2_TYPE_DIRECTORY, NULL, &id,
+		&inode);
 	if (status != B_OK)
 		return status;
-
-	put_vnode(volume->FSVolume(), id);
 
 	entry_cache_add(volume->ID(), directory->ID(), name, id);
 
 	status = transaction.Done();
 	if (status != B_OK) {
 		entry_cache_remove(volume->ID(), directory->ID(), name);
+		inode->CreationFailed(transaction);
+		put_vnode(volume->FSVolume(), id);
 		return status;
 	}
+
+	put_vnode(volume->FSVolume(), id);
 
 	notify_entry_created(volume->ID(), directory->ID(), name, id);
 

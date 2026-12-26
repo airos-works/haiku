@@ -102,10 +102,11 @@ public:
 			ext2_inode&	Node() { return fNode; }
 
 			status_t	InitDirectory(Transaction& transaction, Inode* parent);
-
+			status_t	WriteSymLink(Transaction& transaction, const char* path);
 			status_t	CheckEmptyDirectory();
 			status_t	Unlink(Transaction& transaction);
 			status_t	DecrementNumLinks(Transaction& transaction);
+			void		CreationFailed(Transaction& transaction);
 
 	static	status_t	Create(Transaction& transaction, Inode* parent,
 							const char* name, int32 mode, int openMode,
@@ -151,6 +152,7 @@ private:
 							off_t size);
 	
 			status_t	_SetNumBlocks(uint64 numBlocks);
+			status_t	_ClearOnDisk(Transaction& transaction);
 
 			uint32		_InodeChecksum(ext2_inode* inode);
 
@@ -263,10 +265,6 @@ public:
 			TRACEI("Vnode::Publish(): Preparing internal data\n");
 			fInode = inode;
 			fStatus = B_OK;
-
-			cache_add_transaction_listener(volume->BlockCache(),
-				transaction.ID(), TRANSACTION_ABORTED, &_TransactionListener,
-				inode);
 		}
 
 		return status;
@@ -275,18 +273,6 @@ public:
 private:
 	status_t	fStatus;
 	Inode*		fInode;
-
-	// TODO: How to apply coding style here?
-	static void _TransactionListener(int32 id, int32 event, void* _inode)
-	{
-		Inode* inode = (Inode*)_inode;
-
-		if (event == TRANSACTION_ABORTED) {
-			// TODO: Unpublish?
-			panic("Transaction %d aborted, inode %p still exists!\n", (int)id,
-				inode);
-		}
-	}
 };
 
 #endif	// INODE_H
