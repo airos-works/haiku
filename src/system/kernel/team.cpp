@@ -1486,7 +1486,7 @@ copy_user_process_args(const char* const* userFlatArgs, size_t flatArgsSize,
 
 	if (flatArgsSize > MAX_PROCESS_ARGS_SIZE)
 		return B_TOO_MANY_ARGS;
-	if ((argCount + envCount + 2) * sizeof(char*) > flatArgsSize)
+	if ((uint64)argCount + envCount + 2 > flatArgsSize / sizeof(char*))
 		return B_BAD_VALUE;
 
 	if (!IS_USER_ADDRESS(userFlatArgs))
@@ -4231,7 +4231,7 @@ _user_exec(const char* userPath, const char* const* userFlatArgs,
 		return B_BAD_ADDRESS;
 
 	// copy and relocate the flat arguments
-	char** flatArgs;
+	char** flatArgs = NULL;
 	status_t error = copy_user_process_args(userFlatArgs, flatArgsSize,
 		argCount, envCount, flatArgs);
 
