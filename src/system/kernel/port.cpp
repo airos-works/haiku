@@ -42,6 +42,8 @@
 #include <vm/vm.h>
 #include <wait_for_objects.h>
 
+#include "TeamListPositions.h"
+
 
 //#define TRACE_PORTS
 #ifdef TRACE_PORTS
@@ -64,7 +66,9 @@
 // Locking:
 // * sPortsLock: Protects the sPorts and sPortsByName hash tables.
 // * sTeamListLock[]: Protects Team::port_list. Lock index for given team is
-//   (Team::id % kTeamListLockCount).
+//   (Team::id % kTeamListLockCount). Also protects sPortPositions and
+//   permits reading capacity. close_port() takes both locks in the same
+//   order as set_port_owner(): port first, then team list.
 // * Port::lock: Protects all Port members save team_link, hash_link, lock and
 //   state. id is immutable.
 //
@@ -468,6 +472,7 @@ enum {
 	kTeamListLockCount = 8
 };
 
+static TeamListPositions<Port> sPortPositions[kTeamListLockCount];
 static mutex sTeamListLock[kTeamListLockCount] = {
 	MUTEX_INITIALIZER("team ports list 1"),
 	MUTEX_INITIALIZER("team ports list 2"),
@@ -690,7 +695,7 @@ get_port(port_id id) GCC_2_NRV(portRef)
 }
 
 
-/*!	You need to own the port's lock when calling this function */
+/*!	Requires the port lock or the owning team's port list lock. */
 static inline bool
 is_port_closed(Port* port)
 {
@@ -1064,6 +1069,8 @@ delete_owned_ports(Team* team)
 	const uint8 lockIndex = team->id % kTeamListLockCount;
 	MutexLocker teamPortsListLocker(sTeamListLock[lockIndex]);
 
+	sPortPositions[lockIndex].Invalidate(team->id);
+
 	// Try to logically delete all ports from the team's port list.
 	// On success, move the port to deletionList.
 	Port* port = (Port*)list_get_first_item(&team->port_list);
@@ -1290,7 +1297,13 @@ close_port(port_id id)
 
 	// mark port to disable writing - deleting the semaphores will
 	// wake up waiting read/writes
-	portRef->capacity = 0;
+	{
+		// The port stays linked, but ceases to count towards the cookie.
+		const uint8 index = portRef->owner % kTeamListLockCount;
+		MutexLocker listLocker(sTeamListLock[index]);
+		sPortPositions[index].Invalidate(portRef->owner);
+		portRef->capacity = 0;
+	}
 
 	notify_port_select_events(portRef, B_EVENT_INVALID);
 	portRef->select_infos = NULL;
@@ -1341,6 +1354,7 @@ delete_port(port_id id)
 		const uint8 lockIndex = portRef->owner % kTeamListLockCount;
 		MutexLocker teamPortsListLocker(sTeamListLock[lockIndex]);
 
+		sPortPositions[lockIndex].Invalidate(portRef->owner);
 		list_remove_link(&portRef->team_link);
 		portRef->ReleaseReference();
 	}
@@ -1497,13 +1511,14 @@ _get_next_port_info(team_id teamID, int32* _cookie, struct port_info* info,
 	BReference<Team> teamReference(team, true);
 
 	// iterate through the team's port list
-	const uint8 lockIndex = teamID % kTeamListLockCount;
+	const uint8 lockIndex = team->id % kTeamListLockCount;
 	MutexLocker teamPortsListLocker(sTeamListLock[lockIndex]);
 
-	int32 stopIndex = *_cookie;
-	int32 index = 0;
-
-	Port* port = (Port*)list_get_first_item(&team->port_list);
+	const int32 stopIndex = *_cookie;
+	int32 index;
+	Port* port = sPortPositions[lockIndex].Find(team->id, stopIndex, index);
+	if (port == NULL)
+		port = (Port*)list_get_first_item(&team->port_list);
 	while (port != NULL) {
 		if (!is_port_closed(port)) {
 			if (index == stopIndex)
@@ -1517,12 +1532,16 @@ _get_next_port_info(team_id teamID, int32* _cookie, struct port_info* info,
 	if (port == NULL)
 		return B_BAD_PORT_ID;
 
-	// fill in the port info
+	sPortPositions[lockIndex].Remember(team->id, index, port);
 	BReference<Port> portRef = port;
 	teamPortsListLocker.Unlock();
 		// Only use portRef below this line...
 
 	MutexLocker locker(portRef->lock);
+	if (portRef->owner != team->id || is_port_closed(portRef)
+		|| atomic_get(&portRef->state) != Port::kActive) {
+		return B_BAD_PORT_ID;
+	}
 	fill_port_info(portRef, info, size);
 
 	*_cookie = stopIndex + 1;
@@ -1955,6 +1974,8 @@ set_port_owner(port_id id, team_id newTeamID)
 
 		// Now that we have locked the team port lists, check the state again
 		if (portRef->state == Port::kActive) {
+			sPortPositions[portRef->owner % kTeamListLockCount].Invalidate(
+				portRef->owner);
 			list_remove_link(&portRef->team_link);
 			list_add_item(&team->port_list, portRef.Get());
 			portRef->owner = team->id;

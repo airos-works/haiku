@@ -28,6 +28,7 @@
 #include <kernel.h>
 #include <lock.h>
 #include <sem.h>
+#include <smp.h>
 #include <team.h>
 #include <thread.h>
 #include <util/AutoLock.h>
@@ -67,9 +68,14 @@ struct report_buffer {
 	size_t	size;
 	size_t	length;
 
+	bool IsFull() const
+	{
+		return length + 1 >= size;
+	}
+
 	void Printf(const char* format, ...) __attribute__((format(printf, 2, 3)))
 	{
-		if (length + 1 >= size)
+		if (IsFull())
 			return;
 		va_list args;
 		va_start(args, format);
@@ -150,22 +156,38 @@ thread_state_name(int32 state)
 	symbols are looked up after that.
 */
 static void
-report_thread(report_buffer& report, thread_id id)
+report_thread(report_buffer& report, Thread* thread)
 {
-	Thread* thread = Thread::Get(id);
-	if (thread == NULL)
-		return;
-	BReference<Thread> reference(thread, true);
+	// A lock holder can be the reason the machine is hanging. Capture
+	// what we can without waiting, or dereferencing a team after it exits.
+	const thread_id id = thread->id;
+	team_id team = -1;
+	char name[B_OS_NAME_LENGTH] = "<locked>";
+	if (thread->TryLock()) {
+		strlcpy(name, thread->name, sizeof(name));
+		if (thread->team != NULL)
+			team = thread->team->id;
+		thread->Unlock();
+	}
 
 	int32 state;
+	int32 priority;
 	int waitType = -1;
 	const void* waitObject = NULL;
 	char waitName[48] = "";
 	stack_frames frames;
 	frames.count = 0;
 	{
-		InterruptsSpinLocker locker(thread->scheduler_lock);
+		InterruptsLocker interrupts;
+		if (!try_acquire_spinlock(&thread->scheduler_lock)) {
+			interrupts.Unlock();
+			report.Printf("thread %" B_PRId32 " \"%s\", team %" B_PRId32
+				", scheduler lock busy\n", id, name, team);
+			return;
+		}
+		SpinLocker locker(thread->scheduler_lock, true);
 		state = thread->state;
+		priority = thread->priority;
 		if (state == B_THREAD_WAITING) {
 			waitType = thread->wait.type;
 			waitObject = thread->wait.object;
@@ -203,9 +225,8 @@ report_thread(report_buffer& report, thread_id id)
 	}
 
 	report.Printf("thread %" B_PRId32 " \"%s\", team %" B_PRId32 ", %s, "
-		"priority %" B_PRId32, id, thread->name,
-		thread->team != NULL ? thread->team->id : -1,
-		thread_state_name(state), thread->priority);
+		"priority %" B_PRId32, id, name, team, thread_state_name(state),
+		priority);
 	if (thread == thread_get_current_thread())
 		report.Printf(" (this report)");
 	if (waitType >= 0) {
@@ -227,13 +248,12 @@ report_thread(report_buffer& report, thread_id id)
 	}
 	report.Printf("\n");
 
-	for (int32 i = 0; i < frames.count; i++) {
+	for (int32 i = 0; i < frames.count && !report.IsFull(); i++) {
 		addr_t base;
-		const char* symbol;
-		const char* image;
-		bool exact;
-		if (elf_debug_lookup_symbol_address(frames.addresses[i], &base,
-				&symbol, &image, &exact) == B_OK && symbol != NULL) {
+		char symbol[256];
+		char image[B_FILE_NAME_LENGTH];
+		if (elf_try_lookup_kernel_address(frames.addresses[i], &base,
+				symbol, sizeof(symbol), image, sizeof(image)) == B_OK) {
 			report.Printf("    %#" B_PRIxADDR "  <%s> %s + %#" B_PRIxADDR "\n",
 				frames.addresses[i], image, symbol,
 				frames.addresses[i] - base);
@@ -274,19 +294,39 @@ write_report(bigtime_t armedFor)
 	dprintf("restart watchdog: the restart has not finished in %" B_PRId64
 		" s; writing %s\n", (armedFor - kReportLead) / 1000000, kReportPath);
 
-	int32 teamCookie = 0;
-	team_info teamInfo;
-	while (get_next_team_info(&teamCookie, &teamInfo) == B_OK) {
-		report.Printf("team %" B_PRId32 " \"%s\", %" B_PRId32 " threads\n",
-			teamInfo.team, teamInfo.args, teamInfo.thread_count);
+	// Both iterators return referenced objects with the table lock dropped.
+	// Bound the work even if new entries keep arriving during the report.
+	{
+		TeamListIterator iterator;
+		for (int32 left = team_max_teams(); left > 0 && !report.IsFull(); left--) {
+			Team* team = iterator.Next();
+			if (team == NULL)
+				break;
+			BReference<Team> reference(team, true);
+			if (team->TryLock()) {
+				report.Printf("team %" B_PRId32 " \"%s\", %d threads\n",
+					team->id, team->Args(), team->num_threads);
+				team->Unlock();
+			} else
+				report.Printf("team %" B_PRId32 " (locked)\n", team->id);
+		}
 	}
 	report.Printf("\n");
 
-	// By their IDs: the threads of a team that is being ended (the caller
-	// of the shutdown's, for one) are no longer listed by their team.
-	thread_id last = peek_next_thread_id();
-	for (thread_id id = 1; id < last; id++)
-		report_thread(report, id);
+	// A shutting-down team may already be absent from the team table.
+	// Walk the global list of live threads independently of team membership
+	// and of how many IDs have been issued or reused.
+	{
+		ThreadListIterator iterator;
+		for (int32 left = thread_max_threads(); left > 0 && !report.IsFull();
+				left--) {
+			Thread* thread = iterator.Next();
+			if (thread == NULL)
+				break;
+			BReference<Thread> reference(thread, true);
+			report_thread(report, thread);
+		}
+	}
 
 	// The disk may be what hangs: then this blocks, and the reset comes
 	// anyway. Through the syslog too, for a console.

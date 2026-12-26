@@ -117,6 +117,61 @@ ran via the serial console. Native ARM64 and x86-64 measurements remain open.
   an ordered index alongside the team hash and a per-team hint for sequential
   thread readers. Concurrent readers can still force the previous list scan.
 
-Follow-ups cover [semaphores](https://github.com/airos-works/haiku/issues/711),
-[ports](https://github.com/airos-works/haiku/issues/712) and the
-[restart watchdog](https://github.com/airos-works/haiku/issues/713).
+## Team objects and restart reports, 27 December 2026
+
+Build `jam team_objects_test` for the
+[semaphore](https://github.com/airos-works/haiku/issues/711) and
+[port](https://github.com/airos-works/haiku/issues/712) checks.
+Run it in a fresh process. It verifies order, independent cookies, deletion,
+closed ports, ownership transfers and team exit. With `--bench` it also
+checks every returned ID while timing ten complete listings per size.
+
+| Objects | Semaphores before | After | Ports before | After |
+|---:|---:|---:|---:|---:|
+| 256 | 3.56 ms | 1.81 ms | 4.18 ms | 1.91 ms |
+| 512 | 9.64 ms | 2.98 ms | 15.23 ms | 3.33 ms |
+| 1,024 | 43.28 ms | 6.49 ms | 73.37 ms | 6.57 ms |
+| 2,048 | 163.60 ms | 12.19 ms | 391.49 ms | 13.93 ms |
+
+These are medians of three batches on the x86-64 KVM setup above, in
+A/B/B/A/A/B order, comparing the listing paths from `563eef16c6` and
+`e84c693a4a`. Each list lock protects four recent positions. The cookie
+still counts entries from the start. Removal, transfer or port closure
+invalidates positions for the affected owner. Frequent changes or competing
+readers can still force scans from the head. A separate run completed
+114,898 checks of both lists during 70,000 create/delete cycles.
+
+A separate pair of instrumented kernels timed the semaphore lookup from
+just after disabling interrupts through release of the locks. For 18 full
+passes over 2,048 entries (36,882 calls per kernel including the end of
+each list), the 99th percentile fell from 18 to 1 µs. The guest clock has
+microsecond resolution. Physical interrupt delivery was outside the test.
+
+For a throughput check, both guests used the same host CPU set. A child
+listed its parent's 2,048 objects of each kind ten times a second and
+cycled through 40,000 semaphore create/acquire/release/delete operations
+per second. Median unrelated port write/read throughput over six runs
+was 1.29 vs 1.28 million pairs/s. At unrestricted rates the semaphore
+worker rose from 56,000 to 488,000 cycles/s while port throughput fell
+from 984,000 to 876,000 pairs/s. With only port enumeration and traffic,
+both unrestricted, throughput was 1.01 vs 1.00 million pairs/s.
+
+### Restart watchdog
+
+The [restart report](https://github.com/airos-works/haiku/issues/713)
+visits live threads independently of the team list so it can still show
+threads during team teardown. A temporary guest trigger called the report
+writer directly. In the initial x86-64 run the debugger walker faulted on
+a user frame with interrupts disabled. Both timed builds therefore used
+the kernel-only live stack walk from `5ae7af21b3`.
+
+After 200,000 additional thread exits, preparing the report for about 150
+live threads took 23.8 vs 12.0 ms (median of five). All 12 suspended
+markers and the reporting thread appeared in each of five further reports
+during concurrent exits. With 3,000 suspended threads, the 256 KiB buffer
+filled at 262,143 bytes and preparation took 453 vs 23 ms in one run.
+These measurements end before opening the file. The normal lead time is
+15 seconds. Disk latency and a physical watchdog reset remain untested.
+
+The production kernels passed `team_objects_test`, `kernel_scaling_test`
+and `select_wakeup_test` in x86-64 KVM and ARM64 QEMU (TCG).

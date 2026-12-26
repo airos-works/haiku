@@ -2662,14 +2662,6 @@ allocate_thread_id()
 }
 
 
-thread_id
-peek_next_thread_id()
-{
-	InterruptsReadSpinLocker threadHashLocker(sThreadHashLock);
-	return sNextThreadID;
-}
-
-
 /*!	Yield the CPU to other threads.
 	Thread will continue to run, if there's no other thread in ready
 	state, and if it has a higher priority than the other ready threads, it

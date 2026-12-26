@@ -43,6 +43,7 @@
 #include <wait_for_objects.h>
 
 #include "kernel_debug_config.h"
+#include "TeamListPositions.h"
 
 
 //#define TRACE_SEM
@@ -155,6 +156,8 @@ static struct sem_entry	*sFreeSemsHead = NULL;
 static struct sem_entry	*sFreeSemsTail = NULL;
 
 static spinlock sSemsSpinlock = B_SPINLOCK_INITIALIZER;
+static TeamListPositions<sem_entry> sSemPositions;
+	// protected by sSemsSpinlock
 
 
 /*!	Returns whether \a slot is backed by memory. An ID that comes from outside
@@ -475,6 +478,7 @@ delete_sem_internal(sem_id id, bool checkPermission)
 	}
 
 	if (sSems[slot].u.used.owner >= 0) {
+		sSemPositions.Invalidate(sSems[slot].u.used.owner);
 		list_remove_link(&sSems[slot].u.used.team_link);
 		sSems[slot].u.used.owner = -1;
 	} else
@@ -764,6 +768,7 @@ sem_delete_owned_sems(Team* team)
 			// get the next semaphore from the team's sem list
 			InterruptsLocker _;
 			SpinLocker semListLocker(sSemsSpinlock);
+			sSemPositions.Invalidate(team->id);
 			sem_entry* sem = (sem_entry*)list_remove_head_item(&team->sem_list);
 			if (sem == NULL)
 				break;
@@ -1178,39 +1183,27 @@ _get_next_sem_info(team_id teamID, int32 *_cookie, struct sem_info *info,
 		return B_BAD_TEAM_ID;
 	BReference<Team> teamReference(team, true);
 
-	InterruptsSpinLocker semListLocker(sSemsSpinlock);
+	InterruptsLocker interruptsLocker;
+	SpinLocker semListLocker(sSemsSpinlock);
 
-	// TODO: find a way to iterate the list that is more reliable
-	sem_entry* sem = (sem_entry*)list_get_first_item(&team->sem_list);
-	int32 newIndex = *_cookie;
-	int32 index = 0;
-	bool found = false;
-
-	while (!found) {
-		// find the next entry to be returned
-		while (sem != NULL && index < newIndex) {
-			sem = (sem_entry*)list_get_next_item(&team->sem_list, sem);
-			index++;
-		}
-
-		if (sem == NULL)
-			return B_BAD_VALUE;
-
-		SpinLocker _(sem->lock);
-
-		if (sem->id != -1 && sem->u.used.owner == team->id) {
-			// found one!
-			fill_sem_info(sem, info, size);
-			newIndex = index + 1;
-			found = true;
-		} else
-			newIndex++;
+	int32 index;
+	sem_entry* sem = sSemPositions.Find(team->id, *_cookie, index);
+	if (sem == NULL)
+		sem = (sem_entry*)list_get_first_item(&team->sem_list);
+	while (sem != NULL && index < *_cookie) {
+		sem = (sem_entry*)list_get_next_item(&team->sem_list, sem);
+		index++;
 	}
-
-	if (!found)
+	if (sem == NULL)
 		return B_BAD_VALUE;
 
-	*_cookie = newIndex;
+	// Every linked slot is live until it is unlinked under sSemsSpinlock.
+	sSemPositions.Remember(team->id, index, sem);
+	SpinLocker semLocker(sem->lock);
+	ASSERT(sem->id >= 0 && sem->u.used.owner == team->id);
+	semListLocker.Unlock();
+	fill_sem_info(sem, info, size);
+	*_cookie = index + 1;
 	return B_OK;
 }
 
@@ -1243,6 +1236,7 @@ set_sem_owner(sem_id id, team_id newTeamID)
 		return B_BAD_SEM_ID;
 	}
 
+	sSemPositions.Invalidate(sSems[slot].u.used.owner);
 	list_remove_link(&sSems[slot].u.used.team_link);
 	list_add_item(&newTeam->sem_list, &sSems[slot].u.used.team_link);
 
