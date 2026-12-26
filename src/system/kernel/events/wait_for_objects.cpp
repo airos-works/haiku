@@ -566,51 +566,68 @@ static int
 common_select(int numFDs, fd_set *readSet, fd_set *writeSet, fd_set *errorSet,
 	bigtime_t timeout, const sigset_t *sigMask, bool kernel)
 {
-	status_t status = B_OK;
-	int fd;
-
 	FUNCTION(("[%ld] common_select(%d, %p, %p, %p, %lld, %p, %d)\n",
 		find_thread(NULL), numFDs, readSet, writeSet, errorSet, timeout,
 		sigMask, kernel));
 
-	// check if fds are valid before doing anything
+	// Walk the union a word at a time. A descriptor in several sets needs
+	// only one registration. The last word can have bits beyond numFDs.
+	auto nextFD = [&](int start) {
+		while (start < numFDs) {
+			int word = start / NFDBITS;
+			fd_mask bits = 0;
+			if (readSet != NULL)
+				bits |= readSet->bits[word];
+			if (writeSet != NULL)
+				bits |= writeSet->bits[word];
+			if (errorSet != NULL)
+				bits |= errorSet->bits[word];
+			bits &= ~(fd_mask)0 << (start % NFDBITS);
+			if (bits != 0)
+				return (int)(word * NFDBITS + __builtin_ctz(bits));
+			start = (word + 1) * NFDBITS;
+		}
+		return numFDs;
+	};
 
-	for (fd = 0; fd < numFDs; fd++) {
-		if (((readSet && FD_ISSET(fd, readSet))
-			|| (writeSet && FD_ISSET(fd, writeSet))
-			|| (errorSet && FD_ISSET(fd, errorSet)))
-			&& !fd_is_valid(fd, kernel))
+	// Validate everything before installing the first hook.
+	int selected = 0;
+	for (int fd = nextFD(0); fd < numFDs; fd = nextFD(fd + 1)) {
+		if (!fd_is_valid(fd, kernel))
 			return B_FILE_ERROR;
+		selected++;
 	}
 
+	BStackOrHeapArray<int, kInlineSelectInfos> fds(selected);
+	if (!fds.IsValid())
+		return B_NO_MEMORY;
+
 	wait_for_objects_sync sync;
-	status = sync.Init(numFDs);
+	status_t status = sync.Init(selected);
 	if (status != B_OK)
 		return status;
 
 	T(SelectBegin(numFDs, readSet, writeSet, errorSet, timeout));
 
-	// start selecting file descriptors
-
-	for (fd = 0; fd < numFDs; fd++) {
-		sync.set[fd].selected_events = 0;
-		sync.set[fd].events = 0;
+	int fd = nextFD(0);
+	for (int i = 0; i < selected; i++, fd = nextFD(fd + 1)) {
+		fds[i] = fd;
+		select_info& info = sync.set[i];
+		info.selected_events = 0;
+		info.events = 0;
 
 		if (readSet && FD_ISSET(fd, readSet)) {
-			sync.set[fd].selected_events = SELECT_FLAG(B_SELECT_READ)
+			info.selected_events = SELECT_FLAG(B_SELECT_READ)
 				| SELECT_FLAG(B_SELECT_DISCONNECTED) | SELECT_FLAG(B_SELECT_ERROR);
 		}
 		if (writeSet && FD_ISSET(fd, writeSet)) {
-			sync.set[fd].selected_events |= SELECT_FLAG(B_SELECT_WRITE)
+			info.selected_events |= SELECT_FLAG(B_SELECT_WRITE)
 				| SELECT_FLAG(B_SELECT_ERROR);
 		}
 		if (errorSet && FD_ISSET(fd, errorSet))
-			sync.set[fd].selected_events |= SELECT_FLAG(B_SELECT_ERROR);
+			info.selected_events |= SELECT_FLAG(B_SELECT_ERROR);
 
-		if (sync.set[fd].selected_events != 0) {
-			select_fd(fd, sync.set + fd, kernel);
-				// array position is the same as the fd for select()
-		}
+		select_fd(fd, &info, kernel);
 	}
 
 	// set new signal mask
@@ -635,18 +652,10 @@ common_select(int numFDs, fd_set *readSet, fd_set *writeSet, fd_set *errorSet,
 
 	// deselect file descriptors
 
-	// Only what was given to select_fd() can be on a descriptor's list. The
-	// sets are still as the caller passed them; selected_events is not a
-	// guide, select_fd() zeroes it when no hook took an event but keeps the
-	// info on the list all the same. Each deselect_fd() write-locks the
-	// descriptor table, so a high nfds used to cost a lock per index (#227).
-	for (fd = 0; fd < numFDs; fd++) {
-		if ((readSet != NULL && FD_ISSET(fd, readSet))
-			|| (writeSet != NULL && FD_ISSET(fd, writeSet))
-			|| (errorSet != NULL && FD_ISSET(fd, errorSet))) {
-			deselect_fd(fd, sync.set + fd, kernel);
-		}
-	}
+	// Even when no hook accepted an event, the info can be on the list
+	// for close notifications. Always pair each registration with a removal.
+	for (int i = 0; i < selected; i++)
+		deselect_fd(fds[i], sync.set + i, kernel);
 
 	PRINT(("common_select(): events deselected\n"));
 
@@ -669,20 +678,21 @@ common_select(int numFDs, fd_set *readSet, fd_set *writeSet, fd_set *errorSet,
 	fd_zero(errorSet, numFDs);
 
 	if (status == B_OK) {
-		for (count = 0, fd = 0; fd < numFDs; fd++) {
-			if (readSet && sync.set[fd].events & (SELECT_FLAG(B_SELECT_READ)
+		for (int i = 0; i < selected; i++) {
+			fd = fds[i];
+			if (readSet && sync.set[i].events & (SELECT_FLAG(B_SELECT_READ)
 					| SELECT_FLAG(B_SELECT_DISCONNECTED) | SELECT_FLAG(B_SELECT_ERROR))) {
 				FD_SET(fd, readSet);
 				count++;
 			}
 			if (writeSet
-				&& sync.set[fd].events & (SELECT_FLAG(B_SELECT_WRITE)
+				&& sync.set[i].events & (SELECT_FLAG(B_SELECT_WRITE)
 					| SELECT_FLAG(B_SELECT_ERROR))) {
 				FD_SET(fd, writeSet);
 				count++;
 			}
 			if (errorSet
-				&& sync.set[fd].events & SELECT_FLAG(B_SELECT_ERROR)) {
+				&& sync.set[i].events & SELECT_FLAG(B_SELECT_ERROR)) {
 				FD_SET(fd, errorSet);
 				count++;
 			}

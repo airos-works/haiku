@@ -748,7 +748,7 @@ select_fd(int32 fd, struct select_info* info, bool kernel)
 	// descriptor and call, queued every read(), write() and get_fd() of the
 	// team's other threads behind each poll() (#227).
 	readLocker.Lock();
-	if (context->fds[fd] != descriptor.Get()) {
+	if ((uint32)fd >= context->table_size || context->fds[fd] != descriptor.Get()) {
 		readLocker.Unlock();
 
 		// Someone close()d the index in the meantime. deselect() all
