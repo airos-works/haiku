@@ -6216,6 +6216,29 @@ vm_unwire_page(VMPageWiringInfo* info)
 }
 
 
+// On arm64 the map of all physical memory is not a part of the kernel's address
+// space, and there is no area for it.
+#if defined(KERNEL_PMAP_BASE) && KERNEL_PMAP_BASE > KERNEL_TOP
+#	define PHYSICAL_MAP_OUTSIDE_OF_KERNEL_SPACE
+#endif
+
+
+/*!	Whether the whole range is in a physical memory map that has no area. What is
+	in there is always mapped, and at a fixed distance from its address.
+*/
+static inline bool
+is_in_physical_map(const void* address, size_t size)
+{
+#ifdef PHYSICAL_MAP_OUTSIDE_OF_KERNEL_SPACE
+	return (addr_t)address >= KERNEL_PMAP_BASE
+		&& (addr_t)address - KERNEL_PMAP_BASE < KERNEL_PMAP_SIZE
+		&& size <= KERNEL_PMAP_SIZE - ((addr_t)address - KERNEL_PMAP_BASE);
+#else
+	return false;
+#endif
+}
+
+
 /*!	Wires down the given address range in the specified team's address space.
 
 	If successful the function
@@ -6245,6 +6268,12 @@ vm_unwire_page(VMPageWiringInfo* info)
 status_t
 lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 {
+	if (is_in_physical_map(address, numBytes)) {
+		// These pages belong to whoever has mapped them, there is nothing to
+		// wire here.
+		return B_OK;
+	}
+
 	addr_t lockBaseAddress = ROUNDDOWN((addr_t)address, B_PAGE_SIZE);
 	addr_t lockEndAddress = ROUNDUP((addr_t)address + numBytes, B_PAGE_SIZE);
 
@@ -6446,6 +6475,12 @@ lookup_wired_cache_page(VMArea* area, addr_t address)
 status_t
 unlock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 {
+	if (is_in_physical_map(address, numBytes)) {
+		// These pages belong to whoever has mapped them, there is nothing to
+		// wire here.
+		return B_OK;
+	}
+
 	addr_t lockBaseAddress = ROUNDDOWN((addr_t)address, B_PAGE_SIZE);
 	addr_t lockEndAddress = ROUNDUP((addr_t)address + numBytes, B_PAGE_SIZE);
 
@@ -6598,6 +6633,15 @@ get_memory_map_etc(team_id team, const void* address, size_t numBytes,
 
 	if (numEntries == 0 || numBytes == 0)
 		return B_BAD_VALUE;
+
+#ifdef PHYSICAL_MAP_OUTSIDE_OF_KERNEL_SPACE
+	if (is_in_physical_map(address, numBytes)) {
+		table[0].address = (addr_t)address - KERNEL_PMAP_BASE;
+		table[0].size = numBytes;
+		*_numEntries = 1;
+		return B_OK;
+	}
+#endif
 
 	addr_t virtualAddress = (addr_t)address;
 	addr_t pageOffset = virtualAddress % B_PAGE_SIZE;
