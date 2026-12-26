@@ -355,7 +355,7 @@ test_uncached(const char* directory)
 	snprintf(path, sizeof(path), "%s/uncached", directory);
 	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_NOCACHE, 0644);
 	uint8 buffer[7000];
-	if (fd < 0 && errno == EOPNOTSUPP) {
+	if (fd < 0 && (errno == B_UNSUPPORTED || errno == B_NOT_SUPPORTED)) {
 		// as on FAT
 		printf("no files without cache here\n");
 		return;
