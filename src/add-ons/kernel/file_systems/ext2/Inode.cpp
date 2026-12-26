@@ -1114,6 +1114,12 @@ Inode::_ExtentChecksum(ext2_extent_stream* stream) const
 void
 Inode::SetExtentChecksum(ext2_extent_stream* stream)
 {
+	if (stream == &fNode.extent_stream) {
+		// The root is part of the inode, and covered by its checksum. Behind it
+		// is no space for one of its own, but the generation of the inode.
+		return;
+	}
+
 	if (fVolume->HasMetaGroupChecksumFeature()) {
 		uint32 checksum = _ExtentChecksum(stream);
 		struct ext2_extent_tail *tail = (struct ext2_extent_tail *)
