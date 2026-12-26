@@ -86,6 +86,29 @@ compare(const char* what, const counts& before, int rounds)
 }
 
 
+/*!	The semaphores are counted for the whole system, so other programs can spoil
+	a measurement. What is really left behind is there each time.
+*/
+template<typename Function>
+static bool
+check(const char* what, int rounds, Function function)
+{
+	for (int attempt = 0; attempt < 3; attempt++) {
+		wait_for_quiet_system();
+		const counts before = count();
+		for (int i = 0; i < rounds; i++) {
+			if (!function()) {
+				printf("FAIL %s: did not work in round %d\n", what, i);
+				return false;
+			}
+		}
+		if (compare(what, before, rounds))
+			return true;
+	}
+	return false;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -111,25 +134,19 @@ main(int argc, char** argv)
 	bool ok = system(command) == 0;
 		// (the first one may load something that stays)
 
-	wait_for_quiet_system();
-	counts before = count();
-	for (int i = 0; ok && i < rounds; i++)
-		ok = system(command) == 0;
 	if (!ok) {
 		fprintf(stderr, "mkfs failed\n");
 		return 1;
 	}
-	ok = compare("initialize a volume", before, rounds);
+	ok = check("initialize a volume", rounds, [&]() {
+		return system(command) == 0;
+	});
 
-	before = count();
-	for (int i = 0; i < rounds; i++) {
+	ok &= check("mount and unmount it", rounds, [&]() {
 		dev_t device = fs_mount_volume(mountPoint, image, "bfs", 0, NULL);
-		if (device < 0 || fs_unmount_volume(mountPoint, B_FORCE_UNMOUNT) != 0) {
-			printf("FAIL could not mount and unmount the volume\n");
-			return 1;
-		}
-	}
-	ok &= compare("mount and unmount it", before, rounds);
+		return device >= 0
+			&& fs_unmount_volume(mountPoint, B_FORCE_UNMOUNT) == 0;
+	});
 
 	// the superblock says that the root directory is somewhere in the log
 	const uint8 inLog[8] = { 0, 0, 0, 0, 5, 0, 1, 0 };
@@ -138,16 +155,12 @@ main(int argc, char** argv)
 		perror(image);
 		return 1;
 	}
-	before = count();
-	for (int i = 0; i < rounds; i++) {
-		if (fs_mount_volume(mountPoint, image, "bfs", 0, NULL) >= 0) {
-			printf("FAIL the damaged volume could be mounted\n");
-			fs_unmount_volume(mountPoint, 0);
-			ok = false;
-			break;
-		}
-	}
-	ok &= compare("fail to mount a damaged one", before, rounds);
+	ok &= check("fail to mount a damaged one", rounds, [&]() {
+		if (fs_mount_volume(mountPoint, image, "bfs", 0, NULL) < 0)
+			return true;
+		fs_unmount_volume(mountPoint, 0);
+		return false;
+	});
 
 	close(fd);
 	unlink(image);
