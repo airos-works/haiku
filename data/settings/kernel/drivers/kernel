@@ -94,3 +94,9 @@ load_symbols true
 	# arm64 only: tell 1024 programs apart in the TLB instead of 256, if the
 	# processor can. Off by default, as it has not been tried on real hardware
 	# yet.
+
+#free_page_tables true
+	# On arm64 and riscv64: free page tables that have become empty while a
+	# program runs, not only when it ends. Disabled by default until it has
+	# been tested on real hardware. Enabled by default on x86_64, where
+	# "false" switches it off.

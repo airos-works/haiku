@@ -19,6 +19,7 @@
 #include <vm/vm.h>
 #include <vm/vm_page.h>
 #include <vm/VMAddressSpace.h>
+#include <vm/VMUserPageTables.h>
 
 #include "paging/64bit/X86PagingStructures64Bit.h"
 #include "paging/64bit/X86VMTranslationMap64Bit.h"
@@ -302,6 +303,8 @@ X86PagingMethod64Bit::PageDirectoryForAddress(uint64* virtualPMLTop,
 			PAGE_STATE_WIRED | VM_PAGE_ALLOC_CLEAR);
 
 		DEBUG_PAGE_ACCESS_END(page);
+		if (!isKernel)
+			VMUserPageTables::InitTable(page, 0, 0);
 
 		phys_addr_t physicalPageDir
 			= (phys_addr_t)page->PhysicalPageNumber() * B_PAGE_SIZE;
@@ -365,6 +368,13 @@ X86PagingMethod64Bit::PageTableForAddress(uint64* virtualPMLTop,
 			PAGE_STATE_WIRED | VM_PAGE_ALLOC_CLEAR);
 
 		DEBUG_PAGE_ACCESS_END(page);
+
+		if (!isKernel) {
+			VMUserPageTables::InitTable(page,
+				ROUNDDOWN(virtualAddress, k64BitPageTableRange), 0);
+			VMUserPageTables::DirectoryEntryAdded(vm_lookup_page(
+				((addr_t)pde - KERNEL_PMAP_BASE) / B_PAGE_SIZE));
+		}
 
 		phys_addr_t physicalPageTable
 			= (phys_addr_t)page->PhysicalPageNumber() * B_PAGE_SIZE;

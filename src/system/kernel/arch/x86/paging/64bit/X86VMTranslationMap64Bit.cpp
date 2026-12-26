@@ -12,6 +12,7 @@
 #include "paging/64bit/X86VMTranslationMap64Bit.h"
 
 #include <interrupts.h>
+#include <safemode.h>
 #include <slab/Slab.h>
 #include <thread.h>
 #include <util/AutoLock.h>
@@ -40,7 +41,8 @@ X86VMTranslationMap64Bit::X86VMTranslationMap64Bit(bool la57)
 	:
 	fPagingStructures(NULL),
 	fLA57(la57),
-	fLargePageCount(0)
+	fLargePageCount(0),
+	fFreeTables(true)
 {
 	fSplitReservation.count = 0;
 }
@@ -167,6 +169,11 @@ X86VMTranslationMap64Bit::Init(bool kernel)
 
 	X86VMTranslationMap::Init(kernel);
 
+	// The kernel's page tables stay: they are walked without a lock in many
+	// places, and all address spaces refer to them.
+	if (kernel || !sFreeEmptyTables)
+		fFreeTables = false;
+
 	fPagingStructures = new(std::nothrow) X86PagingStructures64Bit;
 	if (fPagingStructures == NULL)
 		return B_NO_MEMORY;
@@ -270,6 +277,7 @@ X86VMTranslationMap64Bit::Map(addr_t virtualAddress, phys_addr_t physicalAddress
 	// Fill in the table entry.
 	X86PagingMethod64Bit::PutPageTableEntryInTable(entry, physicalAddress,
 		attributes, memoryType, fIsKernelMap);
+	_EntryAdded(entry);
 
 	// Note: We don't need to invalidate the TLB for this address, as previously
 	// the entry was not present and the TLB doesn't cache those entries.
@@ -304,6 +312,7 @@ X86VMTranslationMap64Bit::Unmap(addr_t start, addr_t end)
 			continue;
 		}
 
+		uint32 removed = 0;
 		for (uint32 index = start / B_PAGE_SIZE % k64BitTableEntryCount;
 				index < k64BitTableEntryCount && start < end;
 				index++, start += B_PAGE_SIZE) {
@@ -317,6 +326,7 @@ X86VMTranslationMap64Bit::Unmap(addr_t start, addr_t end)
 			uint64 oldEntry = X86PagingMethod64Bit::ClearTableEntry(
 				&pageTable[index]);
 			fMapCount--;
+			removed++;
 
 			if ((oldEntry & X86_64_PTE_IN_TLB_MASK) != 0) {
 				// Note, that we only need to invalidate the address, if the
@@ -325,6 +335,8 @@ X86VMTranslationMap64Bit::Unmap(addr_t start, addr_t end)
 				InvalidatePage(start);
 			}
 		}
+
+		_EntriesRemoved(pageTable, removed);
 	} while (start != 0 && start < end);
 
 	return B_OK;
@@ -342,6 +354,8 @@ X86VMTranslationMap64Bit::UnmapPage(VMArea* area, addr_t address,
 
 	_SplitLargePages(address, address);
 
+	// (The lock first: without it the page table could be freed.)
+	RecursiveLocker locker(fLock);
 	ThreadCPUPinner pinner(thread_get_current_thread());
 
 	// Look up the page table for the virtual address.
@@ -351,8 +365,6 @@ X86VMTranslationMap64Bit::UnmapPage(VMArea* area, addr_t address,
 	if (entry == NULL)
 		return B_ENTRY_NOT_FOUND;
 
-	RecursiveLocker locker(fLock);
-
 	uint64 oldEntry = X86PagingMethod64Bit::ClearTableEntry(entry);
 
 	pinner.Unlock();
@@ -361,6 +373,8 @@ X86VMTranslationMap64Bit::UnmapPage(VMArea* area, addr_t address,
 		return B_ENTRY_NOT_FOUND;
 
 	fMapCount--;
+	if (!deletingAddressSpace)
+		_EntriesRemoved(entry, 1);
 
 	if ((oldEntry & X86_64_PTE_IN_TLB_MASK) != 0) {
 		// Note, that we only need to invalidate the address, if the
@@ -387,6 +401,9 @@ X86VMTranslationMap64Bit::UnmapPage(VMArea* area, addr_t address,
 	}
 
 	if (_flags == NULL) {
+		if (fTooManyEmptyTables)
+			FreeEmptyTables();
+
 		locker.Detach();
 			// PageUnmapped() will unlock for us
 
@@ -435,6 +452,7 @@ X86VMTranslationMap64Bit::UnmapPages(VMArea* area, addr_t base, size_t size,
 			continue;
 		}
 
+		uint32 removed = 0;
 		for (uint32 index = start / B_PAGE_SIZE % k64BitTableEntryCount;
 				index < k64BitTableEntryCount && start < end;
 				index++, start += B_PAGE_SIZE) {
@@ -444,6 +462,7 @@ X86VMTranslationMap64Bit::UnmapPages(VMArea* area, addr_t base, size_t size,
 				continue;
 
 			fMapCount--;
+			removed++;
 
 			if ((oldEntry & X86_64_PTE_IN_TLB_MASK) != 0) {
 				// Note, that we only need to invalidate the address, if the
@@ -464,7 +483,14 @@ X86VMTranslationMap64Bit::UnmapPages(VMArea* area, addr_t base, size_t size,
 
 		Flush();
 			// flush explicitly, since we directly use the lock
+
+		if (!deletingAddressSpace)
+			_EntriesRemoved(pageTable, removed);
 	} while (start != 0 && start < end);
+
+	pinner.Unlock();
+	if (fTooManyEmptyTables)
+		FreeEmptyTables();
 
 	// TODO: As in UnmapPage() we can lose page dirty flags here. ATM it's not
 	// really critical here, as in all cases this method is used, the unmapped
@@ -727,6 +753,9 @@ X86VMTranslationMap64Bit::ClearAccessedAndModified(VMArea* area, addr_t address,
 	// We have unmapped the address. Do the "high level" stuff.
 
 	fMapCount--;
+	_EntriesRemoved(entry, 1);
+	if (fTooManyEmptyTables)
+		FreeEmptyTables();
 
 	locker.Detach();
 		// UnaccessedPageUnmapped() will unlock for us
@@ -750,7 +779,8 @@ X86VMTranslationMap64Bit::TestAndClearAccessed(VMArea* area, addr_t address,
 	// entry is marked as possibly cached. The dirty flag stays: clearing it
 	// without an invalidation could lose a write.
 	// No lock: the caller holds the page's cache lock, so the mapping, and
-	// with it the page table, stays; the entry is changed atomically.
+	// with it the page table, stays (only an empty one is freed); the entry
+	// is changed atomically.
 	ThreadCPUPinner pinner(thread_get_current_thread());
 	_modified = false;
 
@@ -869,6 +899,7 @@ X86VMTranslationMap64Bit::MapLarge(addr_t virtualAddress,
 	fSplitReservation.count++;
 
 	X86PagingMethod64Bit::SetTableEntry(pde, entry | X86_64_PDE_LARGE_PAGE);
+	VMUserPageTables::DirectoryEntryAdded(_TableOf(pde));
 	fMapCount += k64BitTableEntryCount;
 	atomic_add(&fLargePageCount, 1);
 
@@ -926,6 +957,7 @@ X86VMTranslationMap64Bit::_SplitLargePage(addr_t address, uint64* pde)
 	vm_page* page = vm_page_allocate_page(&fSplitReservation,
 		PAGE_STATE_WIRED | VM_PAGE_ALLOC_CLEAR);
 	DEBUG_PAGE_ACCESS_END(page);
+	VMUserPageTables::InitTable(page, address, k64BitTableEntryCount);
 	phys_addr_t physicalTable
 		= (phys_addr_t)page->PhysicalPageNumber() * B_PAGE_SIZE;
 
@@ -946,6 +978,158 @@ X86VMTranslationMap64Bit::_SplitLargePage(addr_t address, uint64* pde)
 	fMapCount++;
 	atomic_add(&fLargePageCount, -1);
 }
+
+
+/*!	The page of the table that has \a entry. */
+/*static*/ inline vm_page*
+X86VMTranslationMap64Bit::_TableOf(const uint64* entry)
+{
+	// tables are accessed through the physical map
+	return vm_lookup_page(((addr_t)entry - KERNEL_PMAP_BASE) / B_PAGE_SIZE);
+}
+
+
+/*!	The entry for the page directory of \a address, which must exist. */
+uint64*
+X86VMTranslationMap64Bit::_PageDirectoryPointer(addr_t address)
+{
+	uint64* virtualPML4 = fPagingStructures->VirtualPMLTop();
+	if (fLA57) {
+		virtualPML4 = (uint64*)fPageMapper->GetPageTableAt(
+			virtualPML4[VADDR_TO_PML5E(address)] & X86_64_PML5E_ADDRESS_MASK);
+	}
+	uint64* virtualPDPT = (uint64*)fPageMapper->GetPageTableAt(
+		virtualPML4[VADDR_TO_PML4E(address)] & X86_64_PML4E_ADDRESS_MASK);
+	return &virtualPDPT[VADDR_TO_PDPTE(address)];
+}
+
+
+bool X86VMTranslationMap64Bit::sFreeEmptyTables = true;
+
+
+/*!	Whether empty tables are freed before the address space is deleted. Only
+	there to be able to tell whether a problem has to do with it:
+	"free_page_tables false" in the kernel settings.
+*/
+/*static*/ void
+X86VMTranslationMap64Bit::InitFreeEmptyTables()
+{
+	sFreeEmptyTables = get_safemode_boolean("free_page_tables", true);
+	if (!sFreeEmptyTables)
+		dprintf("don't free empty page tables\n");
+}
+
+
+inline void
+X86VMTranslationMap64Bit::_EntryAdded(uint64* entry)
+{
+	if (fFreeTables)
+		fTables.EntryAdded(_TableOf(entry));
+}
+
+
+/*!	To be called for \a count entries that were removed from the page table
+	\a entry belongs to. The table is not freed before FreeEmptyTables().
+*/
+inline void
+X86VMTranslationMap64Bit::_EntriesRemoved(uint64* entry, uint32 count)
+{
+	if (!fFreeTables || count == 0)
+		return;
+
+	fTables.EntriesRemoved(_TableOf(entry), count);
+	if (fTables.TooManyEmpty())
+		fTooManyEmptyTables = true;
+}
+
+
+/*!	Frees the page tables that have been empty the longest, and the page
+	directories that become empty by that. Before, they were only freed with
+	the address space, and a program that maps and unmaps files all the time,
+	each at a random address, could fill the memory with them (#663).
+
+	A CPU keeps page directory entries (and the ones above) in its paging
+	structure caches, and may go on reading a table through one, also
+	speculatively, and set accessed flags in what it finds there. Therefore a
+	table may be used for something else only after all these entries were
+	dropped, on each CPU that has the address space loaded. INVLPG would do for
+	the current PCID, whatever its address (Intel SDM, volume 3, "Operations
+	that Invalidate TLBs and Paging-Structure Caches"; AMD's manual, volume 2,
+	as long as EFER.TCE is off), but we free several tables here: invalidate
+	everything of the address space, once. CPUs that have it under a PCID, but
+	do not run it, do not use these entries, and drop them before they do
+	(tlb_generation).
+
+	The kernel itself walks a user address space's tables with the map locked,
+	or for a page whose mapping cannot go away meanwhile
+	(TestAndClearAccessed(), get_memory_map() of locked memory).
+*/
+void
+X86VMTranslationMap64Bit::FreeEmptyTables()
+{
+	ASSERT_LOCKED_RECURSIVE(&fLock);
+
+	fTooManyEmptyTables = false;
+
+	VMUserPageTables::PageList freeTables;
+
+	ThreadCPUPinner pinner(thread_get_current_thread());
+
+	while (vm_page* table = fTables.RemoveEmptyToFree()) {
+		const addr_t address = VMUserPageTables::Base(table);
+		uint64* pdpte = _PageDirectoryPointer(address);
+		uint64* pageDirectory = (uint64*)fPageMapper->GetPageTableAt(
+			*pdpte & X86_64_PDPTE_ADDRESS_MASK);
+		uint64* pde = &pageDirectory[VADDR_TO_PDE(address)];
+
+		ASSERT_ALWAYS_PRINT((*pde & (X86_64_PDE_PRESENT
+					| X86_64_PDE_LARGE_PAGE | X86_64_PDE_ADDRESS_MASK))
+				== ((phys_addr_t)table->PhysicalPageNumber() * B_PAGE_SIZE
+					| X86_64_PDE_PRESENT),
+			"page table %p for %#" B_PRIxADDR ", but page directory entry %#"
+			B_PRIx64, table, address, *pde);
+
+#if KDEBUG_LEVEL_2
+		const uint64* entries = (const uint64*)fPageMapper->GetPageTableAt(
+			*pde & X86_64_PDE_ADDRESS_MASK);
+		for (uint32 i = 0; i < k64BitTableEntryCount; i++) {
+			ASSERT_PRINT(entries[i] == 0, "page table %p for %#" B_PRIxADDR
+				" is not empty: %" B_PRIu32 ": %#" B_PRIx64, table, address, i,
+				entries[i]);
+		}
+#endif
+
+		X86PagingMethod64Bit::ClearTableEntry(pde);
+		fMapCount--;
+		freeTables.Add(table);
+
+		vm_page* directory = _TableOf(pde);
+		if (VMUserPageTables::DirectoryEntryRemoved(directory)) {
+			X86PagingMethod64Bit::ClearTableEntry(pdpte);
+			fMapCount--;
+			freeTables.Add(directory);
+		}
+	}
+
+	if (freeTables.IsEmpty())
+		return;
+
+	// invalidate everything
+	fInvalidPagesCount = PAGE_INVALIDATE_CACHE_SIZE + 1;
+	Flush();
+	x86_leave_lazy_paging_structures(fPagingStructures);
+
+	pinner.Unlock();
+
+	// Now nobody can reach them anymore.
+	vm_page_reservation reservation = {};
+	while (vm_page* table = freeTables.RemoveHead()) {
+		DEBUG_PAGE_ACCESS_START(table);
+		vm_page_free_etc(NULL, table, &reservation);
+	}
+	vm_page_unreserve_pages(&reservation);
+}
+
 
 bool
 X86VMTranslationMap64Bit::DebugGetReverseMappingInfo(phys_addr_t physicalAddress,

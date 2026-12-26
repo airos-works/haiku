@@ -157,6 +157,7 @@ arch_vm_translation_map_init(kernel_args *args,
 status_t
 arch_vm_translation_map_init_post_sem(kernel_args *args)
 {
+	RISCV64VMTranslationMap::InitFreeEmptyTables();
 	return B_OK;
 }
 

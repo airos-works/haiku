@@ -15,6 +15,7 @@
 
 #ifdef __x86_64__
 #	include "paging/64bit/X86PagingMethod64Bit.h"
+#	include "paging/64bit/X86VMTranslationMap64Bit.h"
 #else
 #	include "paging/32bit/X86PagingMethod32Bit.h"
 #	include "paging/pae/X86PagingMethodPAE.h"
@@ -128,6 +129,9 @@ arch_vm_translation_map_init(kernel_args *args,
 status_t
 arch_vm_translation_map_init_post_sem(kernel_args *args)
 {
+#ifdef __x86_64__
+	X86VMTranslationMap64Bit::InitFreeEmptyTables();
+#endif
 	return B_OK;
 }
 

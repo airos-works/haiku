@@ -29,6 +29,8 @@ struct X86VMTranslationMap : VMTranslationMap {
 
 	virtual	void				Flush();
 
+	virtual	void				FreeEmptyTables();
+
 	virtual	X86PagingStructures* PagingStructures() const = 0;
 
 	inline	void				InvalidatePage(addr_t address);
@@ -38,6 +40,8 @@ protected:
 			int					fInvalidPagesCount;
 			addr_t				fInvalidPages[PAGE_INVALIDATE_CACHE_SIZE];
 			bool				fIsKernelMap;
+			bool				fTooManyEmptyTables;
+									// Unlock() calls FreeEmptyTables()
 };
 
 

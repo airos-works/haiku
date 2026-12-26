@@ -93,6 +93,7 @@ arch_vm_translation_map_init_post_sem(kernel_args* args)
 {
 	dprintf("arch_vm_translation_map_init_post_sem\n");
 
+	VMSAv8TranslationMap::InitFreeEmptyTables();
 	return B_OK;
 }
 

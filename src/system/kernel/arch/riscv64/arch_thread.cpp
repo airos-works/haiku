@@ -85,7 +85,6 @@ arch_thread_context_switch(Thread *from, Thread *to)
 	if (fromMap != toMap) {
 		int cpu = to->cpu->cpu_num;
 		toMap->ActiveOnCpus().SetBitAtomic(cpu);
-		fromMap->ActiveOnCpus().ClearBitAtomic(cpu);
 	}
 
 	// TODO: save/restore FPU only if needed
@@ -96,6 +95,10 @@ arch_thread_context_switch(Thread *from, Thread *to)
 		SetSatp(toMap->Satp());
 		FlushTlbAllAsid(0);
 		FenceI();
+
+		// Only now: while its page tables are loaded, this CPU may read them
+		// ahead, and must be waited for before one of them is freed.
+		fromMap->ActiveOnCpus().ClearBitAtomic(to->cpu->cpu_num);
 	}
 
 	{

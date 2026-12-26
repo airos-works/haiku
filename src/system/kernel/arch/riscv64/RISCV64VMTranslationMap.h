@@ -12,6 +12,7 @@
 #include <atomic>
 
 #include <vm/VMTranslationMap.h>
+#include <vm/VMUserPageTables.h>
 #include <arch_cpu_defs.h>
 #include <kernel/smp.h>
 
@@ -93,6 +94,9 @@ struct RISCV64VMTranslationMap: public VMTranslationMap {
 
 	virtual	void				Flush();
 
+			void				FreeEmptyTables();
+	static	void				InitFreeEmptyTables();
+
 	virtual	void				DebugPrintMappingInfo(addr_t virtualAddress);
 	virtual	bool				DebugGetReverseMappingInfo(
 									phys_addr_t physicalAddress,
@@ -120,6 +124,8 @@ private:
 			std::atomic<Pte>*	LookupPte(addr_t virtAdr, bool alloc,
 									vm_page_reservation* reservation);
 			phys_addr_t			LookupAddr(addr_t virtAdr);
+	static	vm_page*			TableOf(std::atomic<Pte>* pte);
+			void				EntryRemoved(std::atomic<Pte>* pte);
 
 			bool				fIsKernel;
 			phys_addr_t			fPageTable;
@@ -128,6 +134,9 @@ private:
 			int					fInvalidPagesCount;
 			addr_t				fInvalidPages[PAGE_INVALIDATE_CACHE_SIZE];
 			bool				fInvalidCode;
+			VMUserPageTables	fTables;
+				// not used for the kernel's map
+	static	bool				sFreeEmptyTables;
 };
 
 

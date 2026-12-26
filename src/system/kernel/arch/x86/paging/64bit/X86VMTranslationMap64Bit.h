@@ -10,6 +10,7 @@
 #include "paging/X86VMTranslationMap.h"
 
 #include <vm/vm_page.h>
+#include <vm/VMUserPageTables.h>
 
 
 struct X86PagingStructures64Bit;
@@ -64,6 +65,9 @@ struct X86VMTranslationMap64Bit : X86VMTranslationMap {
 									uint32 attributes, uint32 memoryType,
 									vm_page_reservation* reservation);
 
+	virtual	void				FreeEmptyTables();
+	static	void				InitFreeEmptyTables();
+
 	virtual	bool				DebugGetReverseMappingInfo(
 									phys_addr_t physicalAddress,
 									ReverseMappingInfoCallback& callback);
@@ -72,7 +76,16 @@ struct X86VMTranslationMap64Bit : X86VMTranslationMap {
 	inline	X86PagingStructures64Bit* PagingStructures64Bit() const
 									{ return fPagingStructures; }
 
+protected:
+			void				DisableFreeingTables()
+									{ fFreeTables = false; }
+
 private:
+	static	vm_page*			_TableOf(const uint64* entry);
+			uint64*				_PageDirectoryPointer(addr_t address);
+	inline	void				_EntryAdded(uint64* entry);
+	inline	void				_EntriesRemoved(uint64* entry, uint32 count);
+
 			void				_SplitLargePages(addr_t start, addr_t end);
 			void				_SplitLargePage(addr_t address, uint64* pde);
 
@@ -82,6 +95,11 @@ private:
 			int32				fLargePageCount;
 			vm_page_reservation	fSplitReservation;
 				// a page for every large page, to split it
+
+			VMUserPageTables	fTables;
+				// not used for the kernel's map
+			bool				fFreeTables;
+	static	bool				sFreeEmptyTables;
 };
 
 

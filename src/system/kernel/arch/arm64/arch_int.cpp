@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "arch_int_apple_aic.h"
+#include "arch_int_arm64.h"
 #include "arch_int_gicv2.h"
 #include "arch_int_gicv3.h"
 #include "soc.h"
@@ -269,6 +270,58 @@ fixup_entry(phys_addr_t ptPa, int level, addr_t va, bool wr, bool user,
 }
 
 
+// CPUs that are in fixup_user_entry(): odd while they are
+static struct CACHE_LINE_ALIGN {
+	int32	count;
+} sEntryFixups[SMP_MAX_CPUS];
+
+
+/*!	fixup_entry() for an address of the running program, whose page tables
+	other CPUs may free meanwhile. Either we don't see a table anymore that is
+	taken out, or arm64_wait_for_entry_fixups() sees us and waits.
+*/
+static bool
+fixup_user_entry(phys_addr_t ptPa, int level, addr_t va, bool wr, bool user,
+	bool pan)
+{
+	if (!VMSAv8TranslationMap::FreesEmptyTables())
+		return fixup_entry(ptPa, level, va, wr, user, pan);
+
+	InterruptsLocker locker;
+
+	int32* count = &sEntryFixups[smp_get_current_cpu()].count;
+	atomic_add(count, 1);
+	memory_full_barrier();
+
+	bool result = fixup_entry(ptPa, level, va, wr, user, pan);
+
+	memory_full_barrier();
+	atomic_add(count, 1);
+	return result;
+}
+
+
+/*!	Waits until no CPU looks at a page table that was taken out of a program's
+	address space before.
+*/
+void
+arm64_wait_for_entry_fixups()
+{
+	memory_full_barrier();
+
+	const int32 cpuCount = smp_get_num_cpus();
+	for (int32 i = 0; i < cpuCount; i++) {
+		const int32 count = atomic_get(&sEntryFixups[i].count);
+		if ((count & 1) == 0)
+			continue;
+		while (atomic_get(&sEntryFixups[i].count) == count)
+			cpu_pause();
+	}
+
+	memory_full_barrier();
+}
+
+
 void
 after_exception()
 {
@@ -451,6 +504,7 @@ do_sync_handler(iframe * frame)
 			else
 				ptPa = READ_SPECIALREG(TTBR0_EL1);
 			ptPa &= kTtbrBasePhysAddrMask;
+			auto fixup = addrType ? &fixup_entry : &fixup_user_entry;
 
 			switch (frame->esr & ISS_DATA_DFSC_MASK) {
 				case ISS_DATA_DFSC_TF_L0:
@@ -464,7 +518,7 @@ do_sync_handler(iframe * frame)
 				case ISS_DATA_DFSC_AFF_L2:
 				case ISS_DATA_DFSC_AFF_L3:
 					known = true;
-					if (fixup_entry(ptPa, initialLevel, frame->far, false,
+					if (fixup(ptPa, initialLevel, frame->far, false,
 							isUser, (frame->spsr & kSpsrPAN) != 0)) {
 						return;
 					}
@@ -476,7 +530,7 @@ do_sync_handler(iframe * frame)
 					known = true;
 					if (cacheMaintenance && !isUser)
 						write = true;
-					if (write && fixup_entry(ptPa, initialLevel, frame->far,
+					if (write && fixup(ptPa, initialLevel, frame->far,
 							true, isUser, (frame->spsr & kSpsrPAN) != 0)) {
 						return;
 					}
@@ -535,7 +589,7 @@ do_sync_handler(iframe * frame)
 					// table root may have been created by this fault.
 					phys_addr_t root = (addrType ? READ_SPECIALREG(TTBR1_EL1)
 						: READ_SPECIALREG(TTBR0_EL1)) & kTtbrBasePhysAddrMask;
-					fixup_entry(root, initialLevel, frame->far, true, isUser,
+					fixup(root, initialLevel, frame->far, true, isUser,
 						(frame->spsr & kSpsrPAN) != 0);
 				}
 				return;

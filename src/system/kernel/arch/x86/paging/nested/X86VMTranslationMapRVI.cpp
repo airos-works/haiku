@@ -24,6 +24,9 @@ X86VMTranslationMapRVI::X86VMTranslationMapRVI()
 	:
 	X86VMTranslationMap64Bit(false)
 {
+	// Flush() only tells the virtual machine that it has something to
+	// invalidate, it does not wait until its CPUs have done so.
+	DisableFreeingTables();
 }
 
 
