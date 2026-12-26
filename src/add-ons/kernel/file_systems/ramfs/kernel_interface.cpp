@@ -473,6 +473,8 @@ ramfs_link(fs_volume* _volume, fs_vnode* _dir, const char *name,
 		// check if entry does already exist
 		if (dir->FindEntry(name, &entry) == B_OK) {
 			SET_ERROR(error, B_FILE_EXISTS);
+		} else if (!volume->HasRoomFor(B_PAGE_SIZE)) {
+			error = B_DEVICE_FULL;
 		} else {
 			// entry doesn't exist: create a link
 			error = dir->CreateEntry(node, name);
@@ -848,7 +850,17 @@ ramfs_create(fs_volume* _volume, fs_vnode* _dir, const char *name, int openMode,
 				// set cache in vnode
 				struct vnode* vnode;
 				if (vfs_lookup_vnode(_volume->id, node->GetID(), &vnode) == B_OK) {
-					vfs_set_vnode_cache(vnode, file->GetCache(vnode));
+					VMCache* cache = file->GetCache(vnode);
+					if (cache != NULL)
+						vfs_set_vnode_cache(vnode, cache);
+					else {
+						error = B_NO_MEMORY;
+						Entry* entry;
+						if (dir->FindEntry(name, &entry) == B_OK)
+							dir->DeleteEntry(entry);
+						volume->PutVNode(*vnid);
+						node = NULL;
+					}
 				}
 			}
 		}
@@ -902,6 +914,9 @@ ramfs_create_special_node(fs_volume *_volume, fs_vnode *_dir, const char *name,
 	error = dir->CheckPermissions(W_OK);
 	if (error != B_OK)
 		RETURN_ERROR(error);
+
+	if (!volume->HasRoomFor(B_PAGE_SIZE))
+		RETURN_ERROR(B_DEVICE_FULL);
 
 	SpecialNode* node = new(std::nothrow) SpecialNode(volume, mode);
 	if (node == NULL)
@@ -979,8 +994,13 @@ ramfs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 		VolumeWriteLocker writeLocker(volume);
 		if (File* file = dynamic_cast<File*>(node)) {
 			struct vnode* vnode;
-			if (vfs_lookup_vnode(_volume->id, node->GetID(), &vnode) == B_OK)
-				vfs_set_vnode_cache(vnode, file->GetCache(vnode));
+			if (vfs_lookup_vnode(_volume->id, node->GetID(), &vnode) == B_OK) {
+				VMCache* cache = file->GetCache(vnode);
+				if (cache != NULL)
+					vfs_set_vnode_cache(vnode, cache);
+				else
+					error = B_NO_MEMORY;
+			}
 		}
 	}
 

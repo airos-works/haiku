@@ -160,6 +160,9 @@ Node::CreateAttribute(const char *name, Attribute **_attribute)
 {
 	status_t error = (name && _attribute ? B_OK : B_BAD_VALUE);
 	if (error == B_OK) {
+		if (!fVolume->HasRoomFor(B_PAGE_SIZE))
+			return B_DEVICE_FULL;
+
 		// create attribute
 		Attribute *attribute = new(nothrow) Attribute(fVolume, NULL, name);
 		if (attribute) {

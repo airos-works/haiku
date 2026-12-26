@@ -100,8 +100,11 @@ public:
 	dev_t GetID() const { return fVolume != NULL ? fVolume->id : -1; }
 	fs_volume* FSVolume() const { return fVolume; }
 
-	off_t CountBlocks() const;
+	off_t CountBlocks();
 	off_t CountFreeBlocks() const;
+	bool HasRoomFor(off_t bytes) const;
+	void AddUsedPages(int64 count)
+		{ atomic_add64(&fUsedPages, count); }
 
 	status_t SetName(const char *name);
 	const char *GetName() const;
@@ -192,6 +195,7 @@ private:
 
 	bigtime_t				fAccessTime;
 	bool					fMounted;
+	int64					fUsedPages;
 };
 
 

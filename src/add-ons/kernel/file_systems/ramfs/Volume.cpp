@@ -26,6 +26,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <vm/vm.h>
 #include <vm/vm_page.h>
 
 #include "DebugSupport.h"
@@ -137,7 +138,8 @@ Volume::Volume(fs_volume* volume)
 	fEntryListeners(NULL),
 	fAnyEntryListeners(),
 	fAccessTime(0),
-	fMounted(false)
+	fMounted(false),
+	fUsedPages(0)
 {
 	rw_lock_init(&fLocker, "ramfs volume");
 	recursive_lock_init(&fListenersLock, "ramfs listeners");
@@ -260,18 +262,41 @@ Volume::Unmount()
 }
 
 
-off_t
-Volume::CountBlocks() const
+/*!	How much memory the volume leaves for the rest of the system: programs crash
+	without memory, while there is an error for a volume that is full. (The
+	overlays of a live system have the same limit.)
+*/
+static off_t
+memory_kept_free()
 {
-	// TODO: Compute how many pages we are using across all DataContainers.
-	return 0;
+	return min_c((off_t)vm_page_num_pages() * B_PAGE_SIZE / 32,
+		(off_t)64 * 1024 * 1024);
+}
+
+
+/*!	Whether \a bytes more can be used, for something new or something that
+	grows. What has its memory already can be written to at any time.
+*/
+bool
+Volume::HasRoomFor(off_t bytes) const
+{
+	return vm_available_memory() - memory_kept_free() >= bytes;
+}
+
+
+/*!	The blocks the contents of files and attributes use, and the free ones. */
+off_t
+Volume::CountBlocks()
+{
+	return atomic_get64(&fUsedPages) + CountFreeBlocks();
 }
 
 
 off_t
 Volume::CountFreeBlocks() const
 {
-	return vm_page_num_free_pages();
+	const off_t free = vm_available_memory() - memory_kept_free();
+	return max_c(free, 0) / B_PAGE_SIZE;
 }
 
 
