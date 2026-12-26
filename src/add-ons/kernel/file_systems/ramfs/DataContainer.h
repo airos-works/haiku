@@ -46,6 +46,8 @@ private:
 	inline bool _IsCacheMode() const;
 	status_t _SwitchToCacheMode();
 	void _ClearLastPage();
+	status_t _ResizeCache(off_t newSize);
+	void _UpdateUsedPages(off_t bytes);
 	status_t _DoCacheIO(off_t offset, uint8* buffer, size_t length,
 		size_t* _bytesProcessed, bool isWrite);
 	status_t _CopyPages(off_t offset, uint8* buffer, size_t length,
@@ -61,6 +63,8 @@ private:
 	Volume				*fVolume;
 	off_t				fSize;
 	VMCache*			fCache;
+	int64				fUsedPages;
+		// what the volume counts for this file
 
 	uint8*				fSmallBuffer;
 	off_t				fSmallBufferSize;

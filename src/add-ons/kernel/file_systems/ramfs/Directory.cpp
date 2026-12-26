@@ -341,6 +341,8 @@ status_t
 Directory::_CreateCommon(Node *node, const char *name)
 {
 	status_t error = node->InitCheck();
+	if (error == B_OK && !GetVolume()->HasRoomFor(B_PAGE_SIZE))
+		error = B_DEVICE_FULL;
 	if (error == B_OK) {
 		// add node to directory
 		error = CreateEntry(node, name);

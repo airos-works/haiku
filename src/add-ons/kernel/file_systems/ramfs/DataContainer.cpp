@@ -102,6 +102,7 @@ DataContainer::DataContainer(Volume *volume)
 	: fVolume(volume),
 	  fSize(0),
 	  fCache(NULL),
+	  fUsedPages(0),
 	  fSmallBuffer(NULL),
 	  fSmallBufferSize(0)
 {
@@ -111,6 +112,8 @@ DataContainer::DataContainer(Volume *volume)
 DataContainer::~DataContainer()
 {
 	if (fCache != NULL) {
+		// (a program may still have it mapped, but that is no longer ours)
+		_UpdateUsedPages(0);
 		fCache->Lock();
 		fCache->ReleaseRefAndUnlock();
 		fCache = NULL;
@@ -134,8 +137,8 @@ DataContainer::GetCache(struct vnode* vnode)
 {
 	// TODO: Because we always get the cache for files on creation vs. on demand,
 	// this means files (no matter how small) always use cache mode at present.
-	if (!_IsCacheMode())
-		_SwitchToCacheMode();
+	if (!_IsCacheMode() && _SwitchToCacheMode() != B_OK)
+		return NULL;
 	((VMForVnodeCache*)fCache)->fVnode = vnode;
 	return fCache;
 }
@@ -151,11 +154,16 @@ DataContainer::Resize(off_t newSize)
 			// shrink
 			// resize the VMCache, which will automatically free pages
 			AutoLocker<VMCache> _(fCache);
-			status_t error = fCache->Resize(newSize, VM_PRIORITY_USER);
+			status_t error = _ResizeCache(newSize);
 			if (error != B_OK)
 				return error;
 		} else {
 			// grow
+			const off_t present = _IsCacheMode() ? PAGE_ALIGN(fSize) : 0;
+			const off_t needed = PAGE_ALIGN(newSize) - present;
+			if (needed > 0 && !fVolume->HasRoomFor(needed))
+				return B_DEVICE_FULL;
+
 			status_t error = B_OK;
 			if (!_IsCacheMode())
 				error = _SwitchToCacheMode();
@@ -164,9 +172,11 @@ DataContainer::Resize(off_t newSize)
 
 			AutoLocker<VMCache> _(fCache);
 			_ClearLastPage();
-			error = fCache->Resize(newSize, VM_PRIORITY_USER);
-			if (error != B_OK)
-				return error;
+			error = _ResizeCache(newSize);
+			if (error != B_OK) {
+				// someone else was faster
+				return error == B_NO_MEMORY ? B_DEVICE_FULL : error;
+			}
 
 			// pages will be added as they are written to; so nothing else
 			// needs to be done here.
@@ -175,6 +185,10 @@ DataContainer::Resize(off_t newSize)
 			|| (fSmallBufferSize - newSize) > (kMaximumSmallBufferSize / 2)) {
 		const size_t newBufferSize = max_c(next_power_of_2(newSize),
 			kMinimumSmallBufferSize);
+		if ((off_t)newBufferSize > fSmallBufferSize
+			&& !fVolume->HasRoomFor(newBufferSize)) {
+			return B_DEVICE_FULL;
+		}
 		void* newBuffer = realloc(fSmallBuffer, newBufferSize);
 		if (newBuffer == NULL)
 			return B_NO_MEMORY;
@@ -190,6 +204,25 @@ DataContainer::Resize(off_t newSize)
 
 	fSize = newSize;
 	return B_OK;
+}
+
+
+/*!	Also changes how much memory the file has. The cache must be locked. */
+status_t
+DataContainer::_ResizeCache(off_t newSize)
+{
+	status_t error = fCache->Resize(newSize, VM_PRIORITY_USER);
+	_UpdateUsedPages(fCache->Commitment());
+	return error;
+}
+
+
+void
+DataContainer::_UpdateUsedPages(off_t bytes)
+{
+	const int64 usedPages = bytes / B_PAGE_SIZE;
+	fVolume->AddUsedPages(usedPages - fUsedPages);
+	fUsedPages = usedPages;
 }
 
 
@@ -358,6 +391,7 @@ DataContainer::_SwitchToCacheMode()
 		cache->ReleaseRefAndUnlock();
 		return error;
 	}
+	_UpdateUsedPages(cache->Commitment());
 	cache->Unlock();
 		// _DoCacheIO() locks it itself
 
@@ -367,6 +401,7 @@ DataContainer::_SwitchToCacheMode()
 		error = _DoCacheIO(0, fSmallBuffer, fSize, &bytesWritten, true);
 		if (error != B_OK) {
 			// the small buffer still has everything
+			_UpdateUsedPages(0);
 			fCache = NULL;
 			cache->Lock();
 			cache->ReleaseRefAndUnlock();
