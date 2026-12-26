@@ -105,9 +105,14 @@ mapper(void* data)
 			snooze(next_random(random) % 300);
 		publish(index, NULL, 0);
 
-		if (munmap(address, pages * B_PAGE_SIZE) != 0) {
+		// Never leave a hole in our window: memory another thread maps
+		// anywhere could get there, and we would replace it later.
+		if (fixed
+			? mmap(address, pages * B_PAGE_SIZE, PROT_NONE,
+				MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED
+			: munmap(address, pages * B_PAGE_SIZE) != 0) {
 			atomic_add(&sFailures, 1);
-			printf("FAILED: munmap: %s\n", strerror(errno));
+			printf("FAILED: unmapping: %s\n", strerror(errno));
 			return B_ERROR;
 		}
 		atomic_add(&sRounds, 1);
