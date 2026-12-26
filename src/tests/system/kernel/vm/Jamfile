@@ -23,6 +23,7 @@ SimpleTest resize_area_tests : resize_area_tests.cpp ;
 SimpleTest resize_area_fork_test : resize_area_fork_test.cpp ;
 
 SimpleTest transfer_area_test : transfer_area_test.cpp ;
+SimpleTest fork_areas_race_test : fork_areas_race_test.cpp ;
 
 SimpleTest set_area_protection_test1 : set_area_protection_test1.cpp ;
 SimpleTest mprotect_shared_test : mprotect_shared_test.cpp ;

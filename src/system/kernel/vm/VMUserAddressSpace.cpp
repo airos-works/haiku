@@ -311,6 +311,7 @@ VMUserAddressSpace::ResizeArea(VMArea* _area, size_t newSize,
 	}
 
 	area->SetSize(newSize);
+	IncrementChangeCount();
 	return B_OK;
 }
 
@@ -327,6 +328,7 @@ VMUserAddressSpace::ShrinkAreaHead(VMArea* area, size_t size,
 
 	area->SetBase(area->Base() + oldSize - size);
 	area->SetSize(size);
+	IncrementChangeCount();
 
 	return B_OK;
 }
@@ -343,6 +345,7 @@ VMUserAddressSpace::ShrinkAreaTail(VMArea* area, size_t size,
 		return B_OK;
 
 	area->SetSize(size);
+	IncrementChangeCount();
 
 	return B_OK;
 }

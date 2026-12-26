@@ -3582,6 +3582,8 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 		}
 	} while (restart);
 
+	area->address_space->IncrementChangeCount();
+
 	if (area->page_protections != NULL) {
 		// Get rid of the per-page protections.
 		free_etc(area->page_protections,
@@ -4175,8 +4177,17 @@ vm_page_fault(addr_t address, addr_t faultAddress, bool isWrite, bool isExecute,
 	}
 
 	if (status == B_OK) {
-		status = vm_soft_fault(addressSpace, pageAddress, isWrite, isExecute,
-			isUser, NULL);
+		// While fork() copies the areas, a thread must not get a page it can
+		// write to (see VMAddressSpace::ThawLayout()). The kernel's own faults
+		// don't wait, as it may hold locks.
+		bool heedFreeze = isUser;
+		while (true) {
+			status = vm_soft_fault(addressSpace, pageAddress, isWrite,
+				isExecute, isUser, NULL, heedFreeze);
+			if (!heedFreeze || status != B_WOULD_BLOCK)
+				break;
+			heedFreeze = VMAddressSpace::WaitForLayoutThaw();
+		}
 	}
 
 	if (status < B_OK) {
@@ -5034,11 +5045,16 @@ fault_get_page(PageFaultContext& context)
 	\param wirePage On success, if non \c NULL, the wired count of the page
 		mapped at the given address is incremented and the page is returned
 		via this parameter.
-	\return \c B_OK on success, another error code otherwise.
+	\param heedFreeze If \c true, and the layout of the address space is
+		frozen, no page is mapped in an area the child of fork() gets a copy
+		of, if it could be written to.
+	\return \c B_OK on success, \c B_WOULD_BLOCK because of \a heedFreeze,
+		another error code otherwise.
 */
 status_t
 vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
-	bool isWrite, bool isExecute, bool isUser, vm_page** wirePage)
+	bool isWrite, bool isExecute, bool isUser, vm_page** wirePage,
+	bool heedFreeze)
 {
 	FTRACE(("vm_soft_fault: thid 0x%" B_PRIx32 " address 0x%" B_PRIxADDR ", "
 		"isWrite %d, isUser %d\n", thread_get_current_thread_id(),
@@ -5134,6 +5150,17 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 		context.area = area;
 		context.Prepare(vm_area_get_locked_cache(area),
 			address - area->Base() + area->cache_offset);
+
+		// An area is copied with its cache locked, as it is here: if the
+		// layout is not frozen, the page will be mapped before its area is
+		// copied, which makes it read-only again. A page that is only read
+		// may be new, and is writable then, too.
+		if (heedFreeze && addressSpace->IsLayoutFrozen()
+			&& (protection & B_WRITE_AREA) != 0
+			&& (area->protection & B_SHARED_AREA) == 0) {
+			status = B_WOULD_BLOCK;
+			break;
+		}
 
 		// See if this cache has a fault handler -- this will do all the work
 		// for us.
@@ -6893,6 +6920,7 @@ _user_reserve_address_range(addr_t* userAddress, uint32 addressSpec,
 		|| user_memcpy(&address, userAddress, sizeof(address)) != B_OK)
 		return B_BAD_ADDRESS;
 
+	VMAddressSpace::WaitForLayoutThaw();
 	status_t status = vm_reserve_address_range(
 		VMAddressSpace::CurrentID(), (void**)&address, addressSpec, size,
 		RESERVED_AVOID_BASE);
@@ -6912,6 +6940,7 @@ _user_reserve_address_range(addr_t* userAddress, uint32 addressSpec,
 status_t
 _user_unreserve_address_range(addr_t address, addr_t size)
 {
+	VMAddressSpace::WaitForLayoutThaw();
 	return vm_unreserve_address_range(VMAddressSpace::CurrentID(),
 		(void*)address, size);
 }
@@ -7003,6 +7032,7 @@ _user_set_area_protection(area_id area, uint32 newProtection)
 	if ((newProtection & ~(B_USER_PROTECTION | B_CLONEABLE_AREA)) != 0)
 		return B_BAD_VALUE;
 
+	VMAddressSpace::WaitForLayoutThaw();
 	return vm_set_area_protection(area, newProtection, false);
 }
 
@@ -7010,6 +7040,7 @@ _user_set_area_protection(area_id area, uint32 newProtection)
 status_t
 _user_resize_area(area_id area, size_t newSize)
 {
+	VMAddressSpace::WaitForLayoutThaw();
 	return vm_resize_area(area, newSize, false);
 }
 
@@ -7039,6 +7070,7 @@ _user_transfer_area(area_id area, void** userAddress, uint32 addressSpec,
 	if (addressSpec == B_EXACT_ADDRESS && IS_KERNEL_ADDRESS(address))
 		return B_BAD_VALUE;
 
+	VMAddressSpace::WaitForLayoutThaw();
 	area_id newArea = transfer_area(area, &address, addressSpec, target, false);
 	if (newArea < B_OK)
 		return newArea;
@@ -7086,6 +7118,7 @@ _user_clone_area(const char* userName, void** userAddress, uint32 addressSpec,
 	if (addressSpec == B_EXACT_ADDRESS && IS_KERNEL_ADDRESS(address))
 		return B_BAD_VALUE;
 
+	VMAddressSpace::WaitForLayoutThaw();
 	area_id clonedArea = vm_clone_area(VMAddressSpace::CurrentID(), name,
 		&address, addressSpec, protection, REGION_NO_PRIVATE_MAP, sourceArea,
 		false);
@@ -7130,6 +7163,7 @@ _user_create_area(const char* userName, void** userAddress, uint32 addressSpec,
 	virtualRestrictions.address = address;
 	virtualRestrictions.address_specification = addressSpec;
 	physical_address_restrictions physicalRestrictions = {};
+	VMAddressSpace::WaitForLayoutThaw();
 	area_id area = vm_create_anonymous_area(VMAddressSpace::CurrentID(), name,
 		size, lock, protection, 0, 0, &virtualRestrictions,
 		&physicalRestrictions, false, &address);
@@ -7151,6 +7185,7 @@ _user_delete_area(area_id area)
 	// that you have created yourself from userland.
 	// The documentation to delete_area() explicitly states that this
 	// will be restricted in the future, and so it will.
+	VMAddressSpace::WaitForLayoutThaw();
 	return vm_delete_area(VMAddressSpace::CurrentID(), area, false);
 }
 
@@ -7187,6 +7222,7 @@ _user_map_file(const char* userName, void** userAddress, uint32 addressSpec,
 		}
 	}
 
+	VMAddressSpace::WaitForLayoutThaw();
 	area = _vm_map_file(VMAddressSpace::CurrentID(), name, &address,
 		addressSpec, size, protection, mapping, unmapAddressRange, fd, offset,
 		false);
@@ -7215,6 +7251,8 @@ _user_unmap_memory(void* _address, size_t size)
 		|| !IS_USER_ADDRESS((addr_t)address + size - 1)) {
 		return B_BAD_ADDRESS;
 	}
+
+	VMAddressSpace::WaitForLayoutThaw();
 
 	// When memory is short, there may always be some page of a large area that
 	// is just being read or written. So don't wait for them for ever.
@@ -7262,6 +7300,8 @@ _user_set_memory_protection(void* _address, size_t size, uint32 protection)
 	status_t status = check_protection(team, &protection);
 	if (status != B_OK)
 		return status;
+
+	VMAddressSpace::WaitForLayoutThaw();
 
 	// We need to write lock the address space, since we're going to play with
 	// the areas. Also make sure that none of the areas is wired and that we're
@@ -7348,6 +7388,8 @@ _user_set_memory_protection(void* _address, size_t size, uint32 protection)
 			sizeLeft -= rangeSize;
 		}
 	} while (restart);
+
+	locker.AddressSpace()->IncrementChangeCount();
 
 	// Second round: If the protections differ from that of the area, create a
 	// page protection array and re-map mapped pages.
