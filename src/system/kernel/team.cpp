@@ -1486,7 +1486,7 @@ copy_user_process_args(const char* const* userFlatArgs, size_t flatArgsSize,
 
 	if (flatArgsSize > MAX_PROCESS_ARGS_SIZE)
 		return B_TOO_MANY_ARGS;
-	if ((argCount + envCount + 2) * sizeof(char*) > flatArgsSize)
+	if ((uint64)argCount + envCount + 2 > flatArgsSize / sizeof(char*))
 		return B_BAD_VALUE;
 
 	if (!IS_USER_ADDRESS(userFlatArgs))
