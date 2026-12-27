@@ -251,3 +251,40 @@ An earlier Pi image stopped during a driver lookup on one boot. Four
 attempts to reproduce that fault did not trigger it again. Its cause is
 unknown. A separate crash at shutdown was reproduced with a delayed mixer
 destructor and fixed by keeping the add-on loaded during roster shutdown.
+
+## Desktop environment and writable package files, 27 December 2026
+
+The local experiment `experiment-batch-boot-environment` at `f896dc62ed`
+reuses the result of `uname -m` and collects three locale values and
+seven directory paths in two commands. The old and new scripts produced
+identical exports in normal and safe mode in x86-64 KVM. Both scripts
+used the updated finddir binary for the isolated test. The median time
+to run the shell, source SetupEnvironment and print the exports fell
+from 129 to 58 ms. All 16 pairs improved, with a median paired saving
+of 75 ms.
+
+Full first boots compared minimum images built with the libbe changes
+through `28a7f6998a`. Only the candidate included the startup changes.
+The guests used four vCPUs, BIOS, IDE storage, no network and fresh
+snapshots. Times include firmware and loader. All 24 boots passed the
+desktop health check.
+
+| Series | Control median | Candidate median | Paired saving | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Alternating, 4 GiB each | 20.068 s | 16.489 s | −1.117 s | 3/6 |
+| Concurrent, 2304 MiB each | 11.875 s | 12.163 s | −0.200 s | 1/6 |
+
+The build host was busy. The alternating runs used CPUs 8–11 and
+32–35. The concurrent pairs shared CPUs 0–11 and 24–35. A smaller
+script cost did not translate into a consistent desktop improvement.
+Keep the existing startup path and repeat on a quieter host before
+considering the change.
+
+A separate KVM test extracted the fontconfig 2.18.2 package's
+`settings/fonts/conf.d` and `settings/fonts/fonts.conf` into a fresh
+directory for each trial. A single `package extract` with both paths
+took a median 45.9 ms versus 77.2 ms for two separate invocations.
+The batch won 11 of 12 pairs. The 28 entries matched in relative path,
+type, mode, file contents and symlink target. This test did not compare
+extended attributes, overlapping paths, error recovery or full package
+transactions. The package daemon is unchanged.
