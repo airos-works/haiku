@@ -113,3 +113,87 @@ passed all 64 cases with the scoped change on both host and IvyBridge
 KVM CPU models. It covers clipping and cursors as well as both scales.
 Its timing reference is an older copying implementation. Use the same
 routine with and without the attribute to isolate the flag change.
+
+## airBench follow-up on x86-64, 27 December 2026
+
+**Retain generic -O2 for the base image.** In this trial the full-suite
+index favored -O3 by 3.4%. The four individual boot pairs ranged from
+−7.0% to +17.2%, with two wins each. That spread makes the gain uncertain.
+The larger binaries and build diagnostics are reproducible costs.
+
+### Image comparison
+
+Two fresh x86-64 minimum builds from `fbed182ba7` used GCC 13.3 and
+`jam -sOPTIM=-O2 @minimum-raw` or `jam -sOPTIM=-O3 @minimum-raw`.
+The loader kept -Os. Prebuilt packages stayed fixed. The -O3 build had
+32 diagnostics in three categories that broke the normal build. Only
+the scratch build retried with `-Wno-error=maybe-uninitialized`,
+`-Wno-error=nonnull` and `-Wno-error=stringop-overflow`. Each diagnostic
+would need review before a production change.
+
+| Output | -O2 bytes | -O3 bytes | Growth |
+| --- | ---: | ---: | ---: |
+| Kernel text | 1,942,335 | 2,218,036 | 14.2% |
+| app_server text | 2,314,391 | 2,577,195 | 11.4% |
+| libroot text | 1,244,465 | 1,364,083 | 9.6% |
+| libbe text | 3,485,574 | 3,620,391 | 3.9% |
+| Compressed haiku.hpkg | 36,255,027 | 37,719,228 | 4.0% |
+
+The tests used QEMU/KVM with four vCPUs, 4 GiB and the host CPU model
+on a shared Xeon E5-2650 v4. Both images ran the same -O2
+[airBench](../../src/apps/airbench/README.md) executable after input_server
+responded. The boot order was B A A B A B B A, with B the candidate.
+Each boot ran `airbench --json` once. Compare the median of four run
+medians per workload. The index weights all 14 speed ratios equally.
+For latency, speed is baseline time divided by candidate time.
+
+| Workload | -O2 | -O3 | Speed change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Poll writable pipe, µs | 1.151 | 1.053 | +9.3% | 3/4 |
+| Start and join thread, µs | 61.54 | 54.63 | +12.6% | 3/4 |
+| File metadata, µs | 2.136 | 2.289 | −6.7% | 1/4 |
+| Buffered file write, MiB/s | 6,124 | 5,851 | −4.5% | 1/4 |
+| Shell launch, ms | 5.154 | 4.833 | +6.6% | 3/4 |
+
+Even the unchanged alpha blending code varied from −5.0% to +67.4%
+between pairs. This measures a subset of the base system in a busy VM.
+No physical air/OS installation or ARM board was measured.
+
+Four extra pairs booted both images simultaneously on separate sets of
+four physical cores on one socket, swapping sets in A B B A order. Each
+ran individual standard tests. Render, select and thread ran twice per
+boot, aggregated by median. The select advantage disappeared (−0.4%).
+Starting and joining a thread was 26.2% faster by the ratio of medians
+but won only two pairs. Buffered writes improved in all four pairs
+(+13.5% overall), reversing the sequential result. This is a cached
+1 MiB file under /tmp. Neither trial measures persistent disk throughput.
+
+### Kernel and application checks
+
+The same executable ran port, select, thread and stat in eight alternating
+boots of the two hrev60207+5071 images from the integer kernel experiment.
+The serial logs confirmed which kernel loaded. The BMI build improved
+select by 11.6% and thread by 33.0%, but thread changes spanned −23.7%
+to +168.7%. Ports slowed by 5.2% and metadata by 8.8%. The combined evidence
+still favors shipping one kernel.
+
+A separate quick screen rebuilt airBench and its graphics code ten ways
+on a fixed OS. Three shuffled passes compared -O2, -O3, -Os, -O2 with
+one of -mtune=haswell, -funroll-loops, -fno-plt or -march=x86-64-v2,
+-O2 and -O3 with -march=x86-64-v3, and -O2 with -mavx2
+-mprefer-vector-width=256. The last three also used -ffp-contract=off.
+The v3 and AVX2 profiles improved the 2× readback median by 40–46%.
+The size profile lost 65% on that test. The short samples were a screen
+for further tests only.
+
+The local `airbench-readback` branch at `e13fbb30d3` limits AVX2 to one
+averaging loop, at least 32 pixels wide and up to 8 MiB of paired input.
+Both the host and Ivy Bridge CPU models passed 104 byte-comparison cases,
+including clipped rectangles, cursor overlays, scalar tails and widths
+around the threshold. In six standard runs per binary in A B B A order
+the host model rose from 522 to 621 Mpixel/s (+19%). Ivy Bridge took the
+fallback and measured −6.8%. The same Haiku objects in a Linux driver
+pinned to one CPU gave −2.5% at 512 × 512 and −3.0% at 3840 × 128 by the
+median of ten destination offsets, each tested in 20 alternating pairs
+with thread CPU time. The experiment stays off master pending repeatable
+gains on physical air/OS systems across capture sizes and CPU families.
