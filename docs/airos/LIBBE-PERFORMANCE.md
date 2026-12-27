@@ -66,12 +66,52 @@ large resident savings apply while most pages remain untouched.
 Small allocations had mixed results. For example, filling 1 MiB took
 0.32 vs 0.34 ms on the X399 and 0.24 vs 0.20 ms on the X12.
 
+## Reusing the message header
+
+The next comparison used the buffer build as control and added
+`6a7cd93367`. Reset, assignment and native unflatten keep the 68-byte
+header when one is present. They still release the previous payload
+and handle pending replies. A fresh message also benefits because its
+constructor already allocated a header.
+
+Each run performed 240,000 operations. Except for the empty reset, the
+message contained an integer and a string. After a warm-up per build,
+both machines ran the same six pairs as the reader test. Every row
+improved in all six pairs on each machine.
+
+| Operation | X399 before / after (ms) | Paired speedup | X12 before / after (ms) | Paired speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Reset an empty message | 20.04 / 5.24 | 3.79× | 11.80 / 2.68 | 4.39× |
+| Reset and refill | 122.23 / 103.79 | 1.18× | 75.26 / 66.17 | 1.13× |
+| Assign | 49.05 / 35.19 | 1.40× | 31.72 / 21.94 | 1.46× |
+| Unflatten into an existing message | 65.33 / 51.02 | 1.29× | 41.41 / 31.51 | 1.31× |
+| Construct, unflatten and destroy | 91.07 / 74.48 | 1.22× | 54.97 / 45.96 | 1.18× |
+
+A separate test sent 12,000 synchronous requests to a second thread
+in the same team. Each reply echoed an integer and a string. The test
+checked every reply and reused the reply object. It also checked that
+a waiting sender received `B_NO_REPLY` on destruction, reset, assignment
+and unflatten when the handler did not reply explicitly.
+
+| System | Median µs per round trip before / after | Paired throughput | Faster pairs |
+| --- | ---: | ---: | ---: |
+| X399 | 18.79 / 17.62 | 1.006× | 7/12 |
+| X12 | 8.47 / 7.92 | 1.044× | 10/12 |
+| x86-64 KVM | 41.21 / 44.28 | 0.921× | 2/6 |
+
+The hardware tests used a warm-up per build, six pairs in the order
+above and another six with the order reversed. KVM used the first
+six pairs after warm-up on a busy build host. Delivery and scheduling
+account for much of the time in this test. The X399 results varied
+widely and KVM was slower. The isolated gains do not justify a general
+claim about application latency.
+
 ## Repeating the tests
 
 Build `jam -sOPTIM=-O2 libbe.so` for each revision in separate output
 directories. Copy each library to a private directory on the target.
 The [standalone benchmark](../../tools/airos/libbe_perf.cpp) combines the
-two measurement drivers used for the tables. Compile it once on Haiku
+measurement drivers used for the tables. Compile it once on Haiku
 and use the same executable throughout.
 
 ```sh
@@ -89,6 +129,14 @@ are in microseconds. READ gives mode, readers, total calls and elapsed
 time. SPARSE gives allocation size in bytes, resident bytes before and
 after the small writes, then allocation, write and scan times. RESIZE
 gives elapsed time. DENSE gives size in bytes and elapsed time.
+
+For the header comparison, assign A to the buffer build and B to the
+header build. Run the executable with `reuse` or `ping` to isolate
+each series. REUSE gives the operation name, iterations and elapsed
+microseconds. PING gives requests and elapsed microseconds. The
+standalone driver adds explicit status checks to the original ping
+probe. The first two runs (one per build) serve as warm-ups and are
+excluded from the tables.
 
 For correctness, build and run `message_item_access_test`,
 `message_unflatten_test`, and `UnitTester MallocIOTest` with its

@@ -7,7 +7,9 @@
 
 #include <DataIO.h>
 #include <image.h>
+#include <Looper.h>
 #include <Message.h>
+#include <Messenger.h>
 #include <OS.h>
 
 #include <stdio.h>
@@ -189,8 +191,160 @@ measure_buffers()
 }
 
 
+static void
+measure_reuse()
+{
+	BMessage source(42);
+	if (source.AddInt32("id", 123) != B_OK
+		|| source.AddString("name", "example") != B_OK) {
+		exit(1);
+	}
+	char flat[512];
+	if (source.Flatten(flat, sizeof(flat)) != B_OK)
+		exit(1);
+
+	const char* modes[] = { "reset", "refill", "assign", "unflatten", "fresh" };
+	for (int mode = 0; mode < 5; mode++) {
+		BMessage target(42);
+		bigtime_t start = system_time();
+		for (int i = 0; i < kIterations; i++) {
+			switch (mode) {
+				case 0:
+					if (target.MakeEmpty() != B_OK)
+						exit(1);
+					break;
+				case 1:
+					if (target.MakeEmpty() != B_OK
+						|| target.AddInt32("id", 123) != B_OK
+						|| target.AddString("name", "example") != B_OK) {
+						exit(1);
+					}
+					break;
+				case 2:
+					target = source;
+					break;
+				case 3:
+					if (target.Unflatten(flat) != B_OK)
+						exit(1);
+					break;
+				case 4:
+				{
+					BMessage fresh;
+					if (fresh.Unflatten(flat) != B_OK || fresh.what != 42)
+						exit(1);
+					break;
+				}
+			}
+		}
+		bigtime_t elapsed = system_time() - start;
+		if (target.what != 42)
+			exit(1);
+		if (mode == 0 || mode == 4) {
+			if (!target.IsEmpty())
+				exit(1);
+		} else if (target.GetInt32("id", 0) != 123
+			|| strcmp(target.GetString("name", ""), "example") != 0) {
+			exit(1);
+		}
+		printf("REUSE %s %d %" B_PRIdBIGTIME "\n", modes[mode], kIterations,
+			elapsed);
+	}
+}
+
+
+class EchoLooper : public BLooper {
+public:
+	EchoLooper()
+		:
+		BLooper("libbe performance test")
+	{
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		switch (message->what) {
+			case 'none':
+				break;
+			case 'wipe':
+				if (message->MakeEmpty() != B_OK)
+					exit(1);
+				break;
+			case 'copy':
+				*message = BMessage('test');
+				break;
+			case 'flat':
+			{
+				BMessage other('test');
+				char flat[256];
+				if (other.Flatten(flat, sizeof(flat)) != B_OK
+					|| message->Unflatten(flat) != B_OK) {
+					exit(1);
+				}
+				break;
+			}
+			case 'ping':
+			{
+				BMessage reply('pong');
+				if (reply.AddInt32("id", message->GetInt32("id", -1)) != B_OK
+					|| reply.AddString("name", message->GetString("name", "")) != B_OK
+					|| message->SendReply(&reply) != B_OK) {
+					exit(1);
+				}
+				break;
+			}
+			default:
+				BLooper::MessageReceived(message);
+		}
+	}
+};
+
+
+static void
+measure_round_trips()
+{
+	EchoLooper* echo = new EchoLooper();
+	if (echo->Run() < B_OK)
+		exit(1);
+	BMessenger messenger(NULL, echo);
+	BMessage reply;
+
+	// A waiting sender must get B_NO_REPLY even when the receiver replaces
+	// the message before returning to the looper.
+	const uint32 codes[] = { 'none', 'wipe', 'copy', 'flat' };
+	for (uint32 code : codes) {
+		BMessage request(code);
+		if (messenger.SendMessage(&request, &reply, 2000000, 2000000) != B_OK
+			|| reply.what != B_NO_REPLY || !reply.IsReply()) {
+			exit(1);
+		}
+	}
+
+	BMessage request('ping');
+	if (request.AddInt32("id", 0) != B_OK
+		|| request.AddString("name", "example") != B_OK) {
+		exit(1);
+	}
+	const int kRequests = 12000;
+	bigtime_t start = system_time();
+	for (int i = 0; i < kRequests; i++) {
+		if (request.ReplaceInt32("id", i) != B_OK
+			|| messenger.SendMessage(&request, &reply, 2000000, 2000000) != B_OK
+			|| reply.what != 'pong' || !reply.IsReply()
+			|| reply.GetInt32("id", -1) != i
+			|| strcmp(reply.GetString("name", ""), "example") != 0) {
+			exit(1);
+		}
+	}
+	printf("PING %d %" B_PRIdBIGTIME "\n", kRequests, system_time() - start);
+
+	if (!echo->Lock())
+		exit(1);
+	echo->Quit();
+}
+
+
 int
-main()
+main(int argc, char** argv)
 {
 	image_info info;
 	int32 cookie = 0;
@@ -198,8 +352,21 @@ main()
 		if (strstr(info.name, "/libbe.so") != NULL)
 			printf("LIBRARY %s\n", info.name);
 	}
-	measure_readers();
-	measure_buffers();
+
+	if (argc == 1) {
+		measure_readers();
+		measure_buffers();
+		measure_reuse();
+		measure_round_trips();
+	} else if (argc == 2 && strcmp(argv[1], "reuse") == 0)
+		measure_reuse();
+	else if (argc == 2 && strcmp(argv[1], "ping") == 0)
+		measure_round_trips();
+	else {
+		fprintf(stderr, "usage: %s [reuse|ping]\n", argv[0]);
+		return 1;
+	}
+
 	puts("PASS");
 	return 0;
 }
