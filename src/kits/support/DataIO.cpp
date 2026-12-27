@@ -9,6 +9,7 @@
 
 #include <DataIO.h>
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -541,32 +542,36 @@ BMallocIO::Position() const
 status_t
 BMallocIO::SetSize(off_t size)
 {
-	status_t error = B_OK;
+	if (size < 0)
+		return B_BAD_VALUE;
+	if ((uint64)size > SIZE_MAX - (fBlockSize - 1))
+		return B_NO_MEMORY;
+
 	if (size == 0) {
 		// size == 0, free the memory
 		free(fData);
 		fData = NULL;
 		fMallocSize = 0;
-	} else {
-		// size != 0, see, if necessary to resize
-		size_t newSize = (size + fBlockSize - 1) / fBlockSize * fBlockSize;
-		if (size != (off_t)fMallocSize) {
-			// we need to resize
-			if (char* newData = static_cast<char*>(realloc(fData, newSize))) {
-				// set the new area to 0
-				if (newSize > fMallocSize)
-					memset(newData + fMallocSize, 0, newSize - fMallocSize);
-				fData = newData;
-				fMallocSize = newSize;
-			} else	// couldn't alloc the memory
-				error = B_NO_MEMORY;
+	} else if ((size_t)size != fMallocSize) {
+		size_t newSize = ((size_t)size + (fBlockSize - 1)) / fBlockSize
+			* fBlockSize;
+		if (newSize != fMallocSize) {
+			// Let the allocator supply untouched zero pages on the first
+			// allocation. For an existing buffer only the extension is new.
+			char* newData = fData == NULL
+				? static_cast<char*>(calloc(1, newSize))
+				: static_cast<char*>(realloc(fData, newSize));
+			if (newData == NULL)
+				return B_NO_MEMORY;
+			if (fMallocSize != 0 && newSize > fMallocSize)
+				memset(newData + fMallocSize, 0, newSize - fMallocSize);
+			fData = newData;
+			fMallocSize = newSize;
 		}
 	}
 
-	if (error == B_OK)
-		fLength = size;
-
-	return error;
+	fLength = size;
+	return B_OK;
 }
 
 

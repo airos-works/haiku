@@ -10,6 +10,7 @@
 #include <cppunit/TestFixture.h>
 #include <cppunit/extensions/HelperMacros.h>
 
+#include <stdint.h>
 #include <string.h>
 
 
@@ -31,6 +32,8 @@ class MallocIOTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Write_Normal_ReturnsWrittenLength);
 	CPPUNIT_TEST(WriteAt_ZeroOffset_ReturnsWrittenLength);
 	CPPUNIT_TEST(WriteAt_LargeOffset_ReturnsWrittenLengthAndExpandsBuffer);
+	CPPUNIT_TEST(SetSize_GrowthPreservesDataAndZerosNewBlocks);
+	CPPUNIT_TEST(SetSize_InvalidSizeLeavesBufferIntact);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -130,9 +133,33 @@ public:
 
 	void WriteAt_LargeOffset_ReturnsWrittenLengthAndExpandsBuffer()
 	{
-		const char* writeBuf = "ABCDEFG";
-		ssize_t err = fMem.WriteAt(34, writeBuf, 256);
+		char writeBuf[256] = {};
+		ssize_t err = fMem.WriteAt(34, writeBuf, sizeof(writeBuf));
 		CPPUNIT_ASSERT_EQUAL((ssize_t)256, err);
+	}
+
+	void SetSize_GrowthPreservesDataAndZerosNewBlocks()
+	{
+		fMem.SetBlockSize(257);
+		CPPUNIT_ASSERT_EQUAL(B_OK, fMem.SetSize(500));
+		const void* buffer = fMem.Buffer();
+		CPPUNIT_ASSERT_EQUAL(B_OK, fMem.SetSize(514));
+		CPPUNIT_ASSERT(buffer == fMem.Buffer());
+		CPPUNIT_ASSERT_EQUAL((ssize_t)1, fMem.WriteAt(499, "X", 1));
+		CPPUNIT_ASSERT_EQUAL(B_OK, fMem.SetSize(2048));
+		const char* data = (const char*)fMem.Buffer();
+		for (int i = 0; i < 2048; i++)
+			CPPUNIT_ASSERT_EQUAL(i == 499 ? 'X' : '\0', data[i]);
+	}
+
+	void SetSize_InvalidSizeLeavesBufferIntact()
+	{
+		CPPUNIT_ASSERT_EQUAL((ssize_t)1, fMem.Write("X", 1));
+		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, fMem.SetSize(-1));
+		fMem.SetBlockSize(SIZE_MAX);
+		CPPUNIT_ASSERT_EQUAL(B_NO_MEMORY, fMem.SetSize(2048));
+		CPPUNIT_ASSERT_EQUAL((size_t)1, fMem.BufferLength());
+		CPPUNIT_ASSERT_EQUAL('X', *(const char*)fMem.Buffer());
 	}
 
 private:
