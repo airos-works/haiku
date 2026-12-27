@@ -288,3 +288,38 @@ The batch won 11 of 12 pairs. The 28 entries matched in relative path,
 type, mode, file contents and symlink target. This test did not compare
 extended attributes, overlapping paths, error recovery or full package
 transactions. The package daemon is unchanged.
+
+## Virtual disk comparison, 27 December 2026
+
+The same x86-64 minimum image through `28a7f6998a` booted from a fresh
+snapshot on three virtual disks. Each of the six groups started three
+KVM guests together on CPUs 0–11 and 24–35 of the shared host. Each
+guest used SeaBIOS, four vCPUs, 2304 MiB and no network. Launch order
+covered all six permutations. All 18 boots mounted the expected disk
+and passed both desktop checks. These are first boots.
+
+| Controller | Median loader | Median desktop including firmware | Median paired saving vs IDE |
+| --- | ---: | ---: | ---: |
+| IDE | 6.169 s | 15.269 s | — |
+| NVMe | 1.521 s | 8.861 s | 6.408 s |
+| virtio-scsi | 1.483 s | 8.449 s | 6.820 s |
+
+Both alternatives beat IDE in every group. Use one controller throughout
+a comparison. These numbers measure virtual storage and host contention.
+They do not predict the startup time of physical machines. Keep the
+separate CD, USB and NVMe smoke tests for their boot path coverage.
+
+For a local NVMe run with a bootable raw image, use the following drive
+options. For virtio-scsi, replace the final device as shown.
+
+```sh
+-drive file=haiku-minimum.image,format=raw,if=none,id=d,snapshot=on \
+-device nvme,serial=bench,drive=d,bootindex=1
+
+-drive file=haiku-minimum.image,format=raw,if=none,id=d,snapshot=on \
+-device virtio-scsi-pci,id=s -device scsi-hd,drive=d,bus=s.0,bootindex=1
+```
+
+The separate `if=virtio` test reached the kernel quickly, but failed
+to find a boot partition. The x86-64 package omits `virtio_block`.
+Exclude this configuration from desktop timings.
