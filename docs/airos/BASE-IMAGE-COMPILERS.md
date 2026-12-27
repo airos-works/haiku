@@ -466,3 +466,84 @@ The 4 MiB cutoff is too conservative here. The previous rule won all
 Test around that boundary on the X399 and a second physical CPU
 family before choosing a cutoff. The live measurements cover one
 framebuffer stride and a static desktop.
+
+#### Testing a 6 MiB source span on AMD and Intel
+
+The local branch `experiment-x399-6mib-readback` at `ed330f1af9` raises
+only the adaptive rule's limit. It still requires at least 64 paired
+output pixels, 2× scaling and runtime AVX2 support. At a 7,680-byte
+stride the limit admits 409 output rows (6,282,240 bytes) and rejects
+410 (6,297,600 bytes). At an 8,192-byte stride the limit admits exactly
+384 rows. The controls in this experiment were the current `-O2` loop
+at `10d17063e5` and the earlier 8 MiB paired-input rule. The 4 MiB
+results above came from separate boots.
+
+##### Standalone tests on the installed systems
+
+The X399 (Threadripper 1950X) and X12 Detachable (Core i7-1180G7)
+ran identical, checksum-verified binaries. Both reported AVX2. Standard
+`airbench --test readback --json` results are medians of eight run
+medians per build with tightly packed 512 × 512 output.
+
+| Machine | Current Mpixel/s | 6 MiB Mpixel/s | Change | 8 MiB Mpixel/s |
+| --- | ---: | ---: | ---: | ---: |
+| X399 | 1,388.0 | 1,518.4 | +9.4% | 1,517.4 |
+| X12 | 1,551.1 | 1,534.4 | −1.1% | 1,539.1 |
+
+A second test compared bytes and timed all six execution orders at
+eight offsets per layout. Of 52 layouts, 30 met the 6 MiB rule.
+Across these 30 layouts the median of the paired speed changes was
++8.4% on the X399 (range +3.8% to +9.6%) and −0.1% on the X12
+(−2.3% to +1.0%). Each layout has equal weight. The table shows
+selected layouts with 1,920 source pixels per row. The X12 ran only
+these standalone tests and airBench.
+
+| Output | X399 6 MiB | X12 6 MiB |
+| --- | ---: | ---: |
+| 960 × 128 | +9.0% | +0.1% |
+| 960 × 274 | +9.5% | −0.2% |
+| 960 × 320 | +8.4% | +0.2% |
+| 960 × 384 | +6.7% | −0.1% |
+| 960 × 409 | +3.8% | −1.2% |
+| 512 × 409 | +8.9% | −0.1% |
+
+##### Live captures on the X399
+
+Two cold boots of a temporary minimum image at 1920 × 1080 and 200%
+scaling exercised 40 cases. For each case, the client ran all six
+orders four times per boot, checking bytes before timing and verifying
+server calls and dispatch counts. The table shows median paired speed
+changes for `BScreen::ReadBitmap` with a reused bitmap, without a cursor.
+Wins count rounds faster than the current loop, including on fallback.
+
+| Output | 6 MiB path | 6 MiB speed | Wins | 8 MiB speed |
+| --- | --- | ---: | ---: | ---: |
+| 960 × 128 | AVX2 | +7.5% | 48/48 | +7.6% |
+| 960 × 274 | AVX2 | +6.9% | 48/48 | +6.8% |
+| 960 × 320 | AVX2 | +5.4% | 48/48 | +4.8% |
+| 960 × 360 | AVX2 | +3.4% | 48/48 | +3.0% |
+| 960 × 384 | AVX2 | +1.9% | 46/48 | +1.2% |
+| 960 × 400 | AVX2 | +1.3% | 43/48 | +0.6% |
+| 960 × 409 | AVX2 | +1.0% | 46/48 | +0.1% |
+| 960 × 410 | fallback | +0.2% | 31/48 | 0.0% |
+| 960 × 432 | fallback | +0.1% | 30/48 | −0.8% |
+| 960 × 448 | fallback | +0.5% | 37/48 | −1.5% |
+| 960 × 540 | fallback | +0.8% | 42/48 | −3.0% |
+| 512 × 409 | AVX2 | +5.2% | 48/48 | +4.9% |
+| 512 × 410 | fallback | +0.5% | 36/48 | +4.9% |
+| 128 × 409 | AVX2 | +7.0% | 48/48 | +5.8% |
+| 128 × 410 | fallback | +2.5% | 45/48 | +6.2% |
+
+The two boots completed 301,680 timed calls. Both passed all 168
+reference cases, as did QEMU with and without AVX2. The small changes
+on fallback cannot be attributed to AVX2.
+
+**Keep the current production loop.** The 6 MiB rule recovered the
+gain at 274 rows on the X399 and avoided the 8 MiB rule's full-screen
+slowdown. At 409 rows, the same source span gave a 1.0% improvement
+for full-width reads and 5.2% for 512-pixel reads. At 410 rows the
+8 MiB rule still gained 4.9% at 512 pixels. The source span alone
+therefore misses some useful cases. AVX2 support alone also failed
+to predict a benefit on the X12. Any further dispatch experiment
+should consider capture width and CPU model and measure live captures
+on more than one CPU family before rollout.
