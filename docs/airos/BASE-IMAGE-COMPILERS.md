@@ -324,3 +324,77 @@ The file tests use temporary, cached or buffered data. The experiment
 measures neither persistent storage throughput nor time to boot.
 The small differences do not justify the larger binaries and build
 warnings seen with -O3.
+
+#### Profiling the 128-bit readback candidate on the X399
+
+The width preference matters, and so does the distance between source
+rows. On the installed system the 512 × 512 airBench readback test
+rose from 1,374.8 to 1,476.6 Mpixel/s (+7.4%) for the bounded 128-bit
+AVX2 variant. The equivalent AVX build reached 1,487.5 (+8.2%). Each
+median covers eight standard runs. Four blocks ran current, AVX, AVX2
+and then the reverse order. Only the averaging function got the target
+attribute. The rest of the benchmark retained generic -O2.
+
+GCC 13.3 produced identical 930-byte averaging functions with
+`target("avx,prefer-vector-width=128")` and
+`target("avx2,prefer-vector-width=128")`. Both use XMM registers.
+The AVX variant changed the runtime check to match. It passed 104 pixel
+comparisons on the physical X399 and on Ivy Bridge and Nehalem QEMU
+CPU models. The latter exercises the fallback. This result applies to
+this compiler and loop. Keep the runtime check consistent with the
+declared target even when the emitted instructions happen to match.
+
+A separate driver linked the four Haiku objects into one process. Each
+layout ran 32 rounds over eight source and destination offsets. Each
+offset used four balanced orders. The input was deterministic random
+pixel data, with the same output required byte for byte. Speed changes
+are median paired ratios. Stride is in source pixels. The extended test
+raised the paired input limit from 8 to 128 MiB.
+
+| 2× output | Stride | Bounded AVX2 | Bounded AVX | Extended AVX2 |
+| --- | ---: | ---: | ---: | ---: |
+| 512 × 512 | 1,024 | +8.5% | +8.1% | +9.3% |
+| 512 × 512 | 1,920 | +3.5% | +4.0% | +3.9% |
+| 512 × 512 | 3,840 | +1.8% | +1.6% | +1.8% |
+| 512 × 512 | 7,680 | +0.4% | +0.7% | +0.3% |
+| 960 × 540 | 1,920 | +0.9% | +1.1% | +0.7% |
+| 1920 × 128 | 3,840 | +8.4% | +8.7% | +8.5% |
+| 1920 × 1080 | 3,840 | fallback | fallback | −0.1% |
+| 3840 × 1080 | 7,680 | fallback | fallback | +0.4% |
+
+##### Captures through app_server
+
+Four cold boots of a temporary minimum image based on `9ea493cb95`
+exercised the real BScreen calls at 200% scaling. The instrumented
+server linked the current and two bounded AVX2 implementations in
+separate translation units. A test client drew a static pattern and
+rotated through all six orders. It verified the selected path, call
+counts and byte equality of the three readbacks before timing batches.
+The two 1024 × 768 boots each ran six rounds per case. The two
+1920 × 1080 boots each ran 24. All four passed the 104 reference cases.
+
+The table reports **client speed changes** from paired batch times for
+the same output size. Read uses `BScreen::ReadBitmap` with an existing
+bitmap. Get includes `BScreen::GetBitmap` and deleting the new bitmap
+each time. Both include server communication. Neither includes image
+encoding or saving. Wins count the rounds in which the 128-bit variant
+beat the current implementation.
+
+| Framebuffer | Output | Operation | 128-bit | Wins | 256-bit |
+| --- | --- | --- | ---: | ---: | ---: |
+| 1024 × 768 | 512 × 384 | Read | +8.1% | 12/12 | −44.0% |
+| 1024 × 768 | 512 × 384 | Get with cursor | +6.0% | 10/12 | −24.4% |
+| 1920 × 1080 | 128 × 128 | Read | +6.1% | 48/48 | −28.5% |
+| 1920 × 1080 | 960 × 128 | Read | +8.4% | 48/48 | −44.8% |
+| 1920 × 1080 | 512 × 512 | Read | +2.3% | 44/48 | −34.9% |
+| 1920 × 1080 | 960 × 540 | Read | −2.1% | 1/48 | −29.1% |
+| 1920 × 1080 | 960 × 540 | Read with cursor | −2.2% | 4/48 | −27.8% |
+| 1920 × 1080 | 960 × 540 | Get with cursor | −1.6% | 16/48 | −18.8% |
+
+**Keep the current loop.** On the larger framebuffer the 128-bit path
+saved about 8 µs on a full-width 128-row strip but cost about 15 µs
+on the full screen with an existing bitmap. The 8 MiB rule admits
+both. Increasing the cutoff gave little benefit in the memory tests.
+If revisiting dispatch, test a smaller working set that accounts for
+source stride, and repeat on other physical CPU families. These numbers
+cover one Threadripper and a static desktop on the minimum image.
