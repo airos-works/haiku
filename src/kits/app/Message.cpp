@@ -226,14 +226,18 @@ BMessage::operator=(const BMessage& other)
 	if (this == &other)
 		return *this;
 
-	_Clear();
+	_ClearBody();
 
-	fHeader = (message_header*)malloc(sizeof(message_header));
-	if (fHeader == NULL)
+	if (other.fHeader == NULL) {
+		_InitHeader();
 		return *this;
+	}
 
-	if (other.fHeader == NULL)
-		return *this;
+	if (fHeader == NULL) {
+		fHeader = (message_header*)malloc(sizeof(message_header));
+		if (fHeader == NULL)
+			return *this;
+	}
 
 	memcpy(fHeader, other.fHeader, sizeof(message_header));
 
@@ -436,6 +440,18 @@ status_t
 BMessage::_Clear()
 {
 	DEBUG_FUNCTION_ENTER;
+	_ClearBody();
+	free(fHeader);
+	fHeader = NULL;
+	return B_OK;
+}
+
+
+// Keep the fixed-size header for callers that immediately replace its contents.
+void
+BMessage::_ClearBody()
+{
+	DEBUG_FUNCTION_ENTER;
 	if (fHeader != NULL) {
 		// We're going to destroy all information of this message. If there's
 		// still someone waiting for a reply to this message, we have to send
@@ -445,9 +461,6 @@ BMessage::_Clear()
 
 		if (fHeader->message_area >= 0)
 			_Dereference();
-
-		free(fHeader);
-		fHeader = NULL;
 	}
 
 	free(fFields);
@@ -463,8 +476,6 @@ BMessage::_Clear()
 
 	delete fOriginal;
 	fOriginal = NULL;
-
-	return B_OK;
 }
 
 
@@ -1452,11 +1463,13 @@ BMessage::_Unflatten(BDataIO* stream, bool mayReferenceArea)
 
 	// native message unflattening
 
-	_Clear();
+	_ClearBody();
 
-	fHeader = (message_header*)malloc(sizeof(message_header));
-	if (fHeader == NULL)
-		return B_NO_MEMORY;
+	if (fHeader == NULL) {
+		fHeader = (message_header*)malloc(sizeof(message_header));
+		if (fHeader == NULL)
+			return B_NO_MEMORY;
+	}
 
 	fHeader->format = format;
 	uint8* header = (uint8*)fHeader;
@@ -2129,7 +2142,7 @@ status_t
 BMessage::MakeEmpty()
 {
 	DEBUG_FUNCTION_ENTER;
-	_Clear();
+	_ClearBody();
 	return _InitHeader();
 }
 

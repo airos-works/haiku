@@ -247,6 +247,35 @@ main(int argc, char** argv)
 			&& second.GetInt32("number", 0) == 42,
 			"unflattens from a buffer");
 	}
+	if (start("reuse after reset and short header")) {
+		Flat flat;
+		BMessage message('prev');
+		message.AddSpecifier("Name");
+		BMessage::Private(message).SetWasDropped(true);
+		check(message.MakeEmpty() == B_OK && message.IsEmpty()
+			&& message.what == 'prev' && !message.HasSpecifiers()
+			&& !message.WasDropped(), "reset clears flags and preserves what");
+
+		message.AddInt32("old", 1);
+		BMemoryIO truncated(flat.buffer, sizeof(BMessage::message_header) - 1);
+		check(message.Unflatten(&truncated) != B_OK && message.IsEmpty(),
+			"short read leaves an empty message");
+		check(message.Unflatten(flat.buffer) == B_OK && message.what == 'test'
+			&& !message.HasInt32("old") && message.GetInt32("number", 0) == 42,
+			"can read a complete message after a short header");
+
+		BMessage copy;
+		BMessage::Private(copy).Clear();
+		check(BMessage::Private(copy).GetMessageHeader() == NULL,
+			"private clear releases the header");
+		copy = message;
+		check(copy.what == 'test' && copy.GetInt32("number", 0) == 42,
+			"assignment to a cleared message");
+		BMessage::Private(copy).Clear();
+		check(copy.Unflatten(flat.buffer) == B_OK
+			&& copy.GetInt32("number", 0) == 42,
+			"unflatten into a cleared message");
+	}
 	if (start("hash table size 0")) {
 		Flat flat;
 		flat.header->hash_table_size = 0;
