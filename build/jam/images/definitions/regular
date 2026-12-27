@@ -7,6 +7,7 @@ SEARCH on [ FGristFiles userguide quicktour welcome ]
 	= [ FDirName $(HAIKU_TOP) data bin ] ;
 SYSTEM_BIN += userguide quicktour welcome ;
 SYSTEM_BIN += neural ;
+SYSTEM_BIN += airbench ;
 
 SYSTEM_BIN += [ FFilterByBuildFeatures
 	cddb_lookup
@@ -37,6 +38,7 @@ SYSTEM_BIN += [ FFilterByBuildFeatures
 
 SYSTEM_APPS += [ FFilterByBuildFeatures
 	ActivityMonitor
+	airBench
 	AutoRaise
 	CameraPicker
 	CodyCam
@@ -94,6 +96,7 @@ if $(AIROS_CI_RELEASE_VERSION) {
 }
 
 DESKBAR_UTILITIES +=
+	airBench
 	CameraPicker
 	CodyCam
 	Magnify

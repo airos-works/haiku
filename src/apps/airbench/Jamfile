@@ -1,0 +1,15 @@
+SubDir HAIKU_TOP src apps airbench ;
+
+UsePrivateHeaders interface libroot shared ;
+
+# Compile the actual app_server loops with the benchmark's target flags.
+local drawing = [ FDirName $(HAIKU_TOP) src servers app drawing ] ;
+SEARCH_SOURCE += $(drawing) ;
+UseHeaders $(drawing) ;
+
+StaticLibrary libairbench.a : Bench.cpp ScaledReadback.cpp ;
+local libs = libairbench.a be [ TargetLibstdc++ ] ;
+
+Application airbench : CommandLine.cpp : $(libs) ;
+Application airBench : AirBench.cpp : $(libs) libcolumnlistview.a tracker
+	: AirBench.rdef Icon.rdef ;

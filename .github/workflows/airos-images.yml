@@ -115,6 +115,9 @@ jobs:
             echo "## ${{ matrix.target }}"
             if [[ "${{ steps.smoke.outcome }}" == success ]]; then
               echo "Image: [$url]($url)"
+              if [[ -f "$dir/airbench.html" ]]; then
+                echo "[airBench report](${url}airbench.html) · [Samples](${url}airbench.json)"
+              fi
             else
               echo "Smoke test did not pass. Publication skipped."
               dir="${{ steps.build.outputs.SMOKE_DIR || steps.build.outputs.IMAGE_DIR }}"

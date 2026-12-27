@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" data-kind="app">
+  <defs>
+    <linearGradient id="shadow" gradientUnits="userSpaceOnUse" x1="32" y1="55" x2="63" y2="59">
+      <stop offset="0" stop-color="#000" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#000" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="12" y1="10" x2="42" y2="56">
+      <stop offset="0" stop-color="#b0cdd9"/><stop offset="1" stop-color="#4b687a"/>
+    </linearGradient>
+    <linearGradient id="face" gradientUnits="userSpaceOnUse" x1="19" y1="15" x2="39" y2="47">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#cfdee6"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#shadow)" d="M12 53 L50 49 L64 56 L41 62 Z"/>
+  <g stroke="#132130" stroke-linejoin="round" fill="#253d53">
+    <path stroke-width="4" data-sizes="22-" d="M5 47 L5 34 C5 1 57 -3 59 30 L59 46 L50 55 Z"/>
+    <path stroke-width="6" data-sizes="0-21" d="M5 47 L5 34 C5 1 57 -3 59 30 L59 46 L50 55 Z"/>
+  </g>
+  <path fill="#d9edf4" d="M5 34 C5 1 57 -3 59 30 L50 37 Z"/>
+  <path fill="url(#rim)" d="M5 47 L5 34 C5 3 50 8 50 37 L50 55 Z"/>
+  <path fill="url(#face)" d="M9 43 L9 34 C9 9 46 14 46 37 L46 49 Z"/>
+  <path data-sizes="24-" fill="none" stroke="#283e4c" stroke-width="2.5" d="M13 34 L17 34 M17 25 L20 28 M27 21 L27 26 M42 37 L38 37"/>
+  <path fill="#f04c20" d="M21 39 L43 21 L30 43 Z"/>
+  <circle cx="26" cy="40" r="5" fill="#213b4d"/>
+  <circle data-sizes="24-" cx="25" cy="39" r="2" fill="#b8d2dd"/>
+</svg>
