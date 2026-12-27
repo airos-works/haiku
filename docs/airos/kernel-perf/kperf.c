@@ -8,6 +8,7 @@
  *   kperf stat <threads> [path]       parallel stat() of one path, 1 s
  *   kperf areas <threads>             parallel create/delete_area, 1 s
  *   kperf malloc <threads>            parallel malloc/free mix
+ *   kperf retain <MiB> <KiB>         team residency before and after free
  *   kperf anon <MiB> [threads]        touch fresh anonymous memory
  *   kperf filemap <path> [rounds]     map a cached file and read each page
  *   kperf filefaultthr <threads> [dir] [MiB]   threads map and read their
@@ -1012,6 +1013,76 @@ test_large_steps(int mib, int mode)
 }
 
 
+// #pragma mark - memory retained by the allocator
+
+
+static double
+resident_kib(void)
+{
+	area_info info;
+	ssize_t cookie = 0;
+	uint64 bytes = 0;
+	while (get_next_area_info(B_CURRENT_TEAM, &cookie, &info) == B_OK)
+		bytes += info.ram_size;
+	return bytes / 1024.0;
+}
+
+
+static void
+test_retain(int mib, int kib)
+{
+	if (mib < 1 || mib > 1024 || kib < 1 || mib * 1024 % kib != 0) {
+		fprintf(stderr, "Expected 1-1024 MiB and a block size in KiB "
+			"that divides the total.\n");
+		exit(1);
+	}
+
+	int count = mib * 1024 / kib;
+	size_t size = (size_t)kib * 1024;
+	void** slots = calloc(count, sizeof(void*));
+	if (slots == NULL)
+		die("calloc");
+
+	double initial = resident_kib();
+	for (int i = 0; i < count; i++) {
+		slots[i] = malloc(size);
+		if (slots[i] == NULL)
+			die("malloc");
+		memset(slots[i], 91, size);
+	}
+
+	double full = resident_kib();
+	for (int i = 0; i < count; i++) {
+		if (((unsigned char*)slots[i])[size - 1] != 91) {
+			fprintf(stderr, "Block %d changed before free.\n", i);
+			exit(1);
+		}
+		free(slots[i]);
+	}
+
+	double freed = resident_kib();
+	snooze(1600000);
+	double idle = resident_kib();
+
+	// The allocator can defer returning pages until a later allocation.
+	volatile unsigned char* probe = malloc(1024 * 1024);
+	if (probe == NULL)
+		die("probe");
+	probe[0] = 1;
+	free((void*)probe);
+	double resumed = resident_kib();
+	free(slots);
+
+	char args[64];
+	snprintf(args, sizeof(args), "mib=%d,kib=%d", mib, kib);
+	report("retain_initial", args, initial, "KiB");
+	report("retain_full", args, full, "KiB");
+	report("retain_freed", args, freed, "KiB");
+	report("retain_idle", args, idle, "KiB");
+	report("retain_resumed", args, resumed, "KiB");
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -1033,6 +1104,8 @@ main(int argc, char** argv)
 		run_rate("areas", a, areas_thread);
 	else if (strcmp(test, "malloc") == 0)
 		run_rate("malloc", a, malloc_thread);
+	else if (strcmp(test, "retain") == 0)
+		test_retain(a, b);
 	else if (strcmp(test, "anon") == 0)
 		test_anon(a, b > 0 ? b : 1);
 	else if (strcmp(test, "filemap") == 0)

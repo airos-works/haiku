@@ -12,6 +12,7 @@ page daemon (#100). Every result is one line `KP <test> <args> <value> <unit>`.
 | `stat N [path]` | N threads `stat()` one path for a second |
 | `areas N` | N threads create, touch and delete small areas |
 | `malloc N` | N threads run a malloc/free mix |
+| `retain MiB KiB` | fill MiB in KiB blocks, free them, sample resident memory while idle and after the next allocation |
 | `anon MiB [N]` | touch fresh anonymous memory, walk it, unmap it |
 | `filemap path` | map a cached file and read every page |
 | `exec N` | fork + exec `/bin/true` |
@@ -175,3 +176,87 @@ These measurements end before opening the file. The normal lead time is
 
 The production kernels passed `team_objects_test`, `kernel_scaling_test`
 and `select_wakeup_test` in x86-64 KVM and ARM64 QEMU (TCG).
+
+## Allocator scaling and memory return, 27 December 2026
+
+An X399 (Threadripper 1950X) and an X12 (Core i7-1180G7) used private
+libroot builds in individual processes. The benchmark checked the loaded
+library path. Both libraries used the same GCC 13.3 and Jam optimization
+settings, including mimalloc's existing local flags. The control used
+the OpenBSD allocator. The candidate set
+`HAIKU_LIBROOT_MALLOC = mimalloc` in a separate output directory. Strict mode set
+`MIMALLOC_HAIKU_OVERCOMMIT=0`. Immediate mode set
+`MIMALLOC_PURGE_DELAY=0` with overcommit enabled.
+
+### Mixed allocation and free
+
+Rates are millions of operations per second in `kperf malloc N`.
+Each worker replaces a randomly chosen one of 256 live allocations per
+operation, touching up to 256 bytes. About 1% are large allocations.
+Each invocation reports the best of three one-second rounds. One
+invocation per allocator used one thread, then another used four.
+The reverse order used eight threads then four. Both four-thread
+results are shown to expose run-to-run variation.
+
+| Machine | Allocator | 1 thread | 4 threads, first | 4 threads, second | 8 threads |
+| --- | --- | ---: | ---: | ---: | ---: |
+| X399 | OpenBSD | 4.83 | 2.62 | 3.19 | 2.30 |
+| X399 | mimalloc strict | 3.60 | 22.24 | 24.19 | 72.99 |
+| X399 | mimalloc | 14.64 | 31.69 | 30.19 | 86.19 |
+| X399 | mimalloc immediate | 11.62 | 5.97 | 6.32 | 6.43 |
+| X12 | OpenBSD | 6.66 | 6.00 | 5.57 | 5.48 |
+| X12 | mimalloc strict | 5.32 | 28.08 | 24.29 | 70.88 |
+| X12 | mimalloc | 18.65 | 43.39 | 43.06 | 80.30 |
+| X12 | mimalloc immediate | 15.48 | 14.78 | 14.98 | 11.93 |
+
+The ratios of four-thread medians were 10.65× and 7.47× for mimalloc
+versus OpenBSD on X399 and X12 respectively. Strict mode achieved
+7.99× and 4.52× but lost single-thread throughput. Immediate purging
+reduced the gains to 2.12× and 2.57×. The one- and eight-thread results
+are screening measurements. Application-level testing and repeated runs
+are needed before choosing an allocator.
+
+### Memory after a burst of allocations
+
+Use `kperf retain 24 1` to fill 24 MiB in 1 KiB allocations, or
+`kperf retain 128 256` for 128 MiB in 256 KiB allocations. A separate
+process ran each case. Samples sum `ram_size` over its areas, including
+the slot array and library mappings. The program frees all blocks,
+waits 1.6 s and then allocates, touches and frees a 1 MiB block. The
+table shows resident MiB at the end of the wait and after that last
+allocation. The hardware driver used the same operations with a loaded
+library check and an extra allocation timer.
+
+| Allocator | X399 24 MiB | X12 24 MiB | X399 128 MiB | X12 128 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| OpenBSD | 1.22 / 1.25 | 1.21 / 1.23 | 0.73 / 0.53 | 0.73 / 0.50 |
+| mimalloc strict | 24.81 / 0.45 | 24.81 / 0.45 | 8.32 / 0.82 | 8.32 / 0.82 |
+| mimalloc | 24.81 / 0.45 | 24.82 / 0.45 | 8.33 / 0.83 | 8.32 / 0.82 |
+| mimalloc immediate | 0.44 / 0.44 | 0.44 / 0.44 | 0.81 / 0.81 | 0.80 / 0.80 |
+
+The [allocator notes](../../../src/system/libroot/posix/malloc/mimalloc/README.haiku)
+explain why a later allocation can release memory. Overcommit also
+changes the point at which memory exhaustion can cause failure. Check
+low-memory behavior, fork cost, idle processes and desktop stability
+before considering a change to the default.
+
+### Purge thresholds in x86-64 KVM
+
+A four-vCPU guest used private mimalloc libraries with overcommit and
+the usual purge delay. Only the compile-time byte count
+`MI_HAIKU_PURGE_PENDING_MAX` changed. All three builds ran the same
+retention tests, including a 19 MiB burst to check the effect of a
+size that is not a multiple of either smaller threshold.
+
+| Threshold | Idle after 19 MiB | Idle after 24 MiB | Idle after 128 MiB | Median 4-thread Mops/s |
+| --- | ---: | ---: | ---: | ---: |
+| 32 MiB | 19.69 MiB | 24.82 MiB | 8.33 MiB | 7.28 |
+| 8 MiB | 3.69 MiB | 0.81 MiB | 0.82 MiB | 7.55 |
+| 4 MiB | 3.69 MiB | 0.81 MiB | 0.81 MiB | 7.43 |
+
+The threshold counts scheduled frees. A purge can leave later frees
+pending until another threshold crossing or allocation. The guest
+ran four groups of `kperf malloc 4` in threshold order 32/8/4, 4/8/32,
+32/4/8 and 8/4/32. The ranges overlap on this busy host. Repeat on the
+physical machines with varied application workloads before picking a
+threshold. No allocator configuration changed in the image.
