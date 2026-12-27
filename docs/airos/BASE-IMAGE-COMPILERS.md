@@ -197,3 +197,86 @@ pinned to one CPU gave −2.5% at 512 × 512 and −3.0% at 3840 × 128 by the
 median of ten destination offsets, each tested in 20 alternating pairs
 with thread CPU time. The experiment stays off master pending repeatable
 gains on physical air/OS systems across capture sizes and CPU families.
+
+### Physical X399 validation, 27 December 2026
+
+**Keep the existing 2× loop.** The ASUS Prime X399-A's Threadripper
+1950X (16 cores, 32 threads) reported AVX2, x86-64-v2 and x86-64-v3
+through GCC's runtime CPU checks under air/OS. The default AVX2 variant
+that had looked promising in the VM nearly halved throughput here.
+
+The installed x86-64 system stayed at hrev60207+4608 for these comparisons.
+Rebuild airBench, including ScaledReadback.cpp, with GCC 13.3 and run
+`airbench --test readback --json`. The table gives the median of 12
+standard runs per build, each with seven samples at 512 × 512 output
+pixels. Six passes ran the four builds in forward then reverse order.
+Both explicit AVX2 builds used -O2 -mavx2 -ffp-contract=off with the
+indicated -mprefer-vector-width.
+
+| Build | Mpixel/s | Change from current |
+| --- | ---: | ---: |
+| -O2 before `ab5e286f79` | 401.6 | −71.2% |
+| -O2 with dynamic vector cost on the loop | 1,396.0 | baseline |
+| AVX2, 256 bits | 723.0 | −48.2% |
+| AVX2, 128 bits | 1,548.7 | +10.9% |
+
+The existing cost-model change delivers 3.48× the old throughput here.
+This measures the averaging routine alone. A desktop screenshot also
+involves the server, graphics driver and memory transfers.
+
+In separate tests of runtime dispatch, the bounded AVX2 path from
+`e13fbb30d3` fell from 1,396.5 to 719.2 Mpixel/s (−48.5%). Changing only
+`target("avx2")` to `target("avx2,prefer-vector-width=128")` raised
+throughput from 1,398.3 to 1,529.5 Mpixel/s (+9.4%). Each comparison
+used 12 runs per binary in alternating A B B A and B A A B blocks.
+Both variants passed 104 byte comparisons on the X399.
+
+A second driver alternated the functions in the same process, checked
+identical output and measured 12 pairs per size. The table shows the
+median paired speed change across three batches for the default AVX2
+variant and six for the 128-bit preference.
+
+| 2× output | Default AVX2 | Prefer 128 bits |
+| --- | ---: | ---: |
+| 512 × 512 | −48.4% | +9.6% |
+| 1920 × 128 | −48.1% | +9.4% |
+| 3840 × 128 | −22.1% | +1.4% |
+| 1920 × 1080 (fallback) | +0.9% | +0.6% |
+| 3840 × 1080 (fallback) | +0.1% | −0.2% |
+
+The 15-build quick screen added -O2 and -O3 with -mtune=znver1,
+-O2 with -march=znver1 and the 128-bit width preference on each of the
+-O2 AVX2 and v3 builds to the ten profiles above. The three additional
+ISA-specific builds used -ffp-contract=off. Three shuffled orders and
+their reverses gave six runs per build. The geometric mean across 14
+workload speed ratios changed by −0.7% for -O3, −0.6% for -O2 with Zen
+tuning and −5.3% for -O2 with v3. Only airBench and its graphics code
+were recompiled here. There is no broad win to justify raising the CPU
+requirement. Check other CPU families and end-to-end capture times
+before pursuing the narrower AVX2 path.
+
+#### Base libraries on the X399
+
+The NanoKVM reported USB detached throughout the monitored restart.
+The X399 booted from NVMe. QEMU verified the two minimum test images,
+but the physical comparison covers only their **libroot and libbe**.
+The installed kernel and servers stayed at hrev60207+4608. airBench
+reports hrev60207+5074 from the loaded libroot in this test.
+
+For each build, put the two shared libraries from the minimum package in
+a separate directory. Run the same -O2 executable in a fresh process with
+`LIBRARY_PATH="$dir:/boot/system/lib" airbench --json`. Verify file hashes
+and check both paths in `listimage` during the warm-up suite for each
+build. Use A B B A B A A B B A A B A B B A for the timed suites, with
+A for -O2. The -O3 build kept the warning exceptions described above.
+
+The 14-workload index changed by −0.01% using the median of eight runs
+per build. The eight adjacent pairs ranged from −1.9% to +0.8%. The
+largest changes were 8 MiB copies (+6.8%, six wins) and buffered writes
+(−4.1%, three wins). The 1 MiB writes go to a temporary file and include
+buffering. These results cannot establish a kernel or NVMe speedup.
+
+The apparent copy gain did not repeat. After one warm-up per build,
+`airbench --test copy --json` ran in eight A B B A B A A B blocks with
+the same library selection. Median throughput was 7.635 GiB/s at -O2
+and 7.655 GiB/s at -O3 (+0.3%). The candidate won 15 of 32 pairs.
