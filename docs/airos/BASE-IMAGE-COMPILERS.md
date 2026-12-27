@@ -398,3 +398,71 @@ both. Increasing the cutoff gave little benefit in the memory tests.
 If revisiting dispatch, test a smaller working set that accounts for
 source stride, and repeat on other physical CPU families. These numbers
 cover one Threadripper and a static desktop on the minimum image.
+
+#### Adaptive 2× readback on the X399
+
+The local experiment `experiment-x399-adaptive-readback` at
+`dc91ca63f1` compares three versions of the same averaging routine.
+The current implementation at `56c416a152` uses the dynamic vector
+cost model and baseline x86-64 instructions. Both alternatives check
+AVX2 support at runtime and prefer 128-bit vectors for the 2× loop.
+They differ in how they decide whether to use it.
+
+| Rule | Minimum paired width | Upper bound |
+| --- | ---: | --- |
+| Previous | 32 pixels | 8 MiB of paired input, 16 bytes per output pixel |
+| Adaptive | 64 pixels | 4 MiB of full source rows, twice the height times the byte stride |
+
+The stride estimate charges unused space in each source row. A 1920-pixel
+source at four bytes per pixel admits 273 output rows. The next row
+brings the estimate above 4 MiB. Non-2× scales, incomplete row pairs
+and unsupported CPUs retain the existing paths.
+
+On the installed system, eight standard airBench runs per build at
+512 × 512 with tightly packed input measured 1,364.1 Mpixel/s for the
+current code, 1,482.3 for adaptive (+8.7%) and 1,480.0 for the previous
+rule (+8.5%). Both candidates select 128-bit AVX2 in this test.
+
+A separate memory test exercised 36 layouts, each with eight offsets and
+all six orders of the three implementations. It compared each output
+byte with the current code. With 1920-pixel stride and 960-pixel output
+width, adaptive improved throughput by 7.6% at 273 rows. At 274 rows
+it fell back (−0.3%) while the previous rule gained 8.2%. The threshold
+thus gives up some real gains in the standalone test.
+
+Two cold boots of the same temporary minimum image on the Threadripper
+1950X exercised 25 capture cases at 1920 × 1080 and 200% scaling. Each
+case ran 24 rounds per boot with all six execution orders equally
+represented. The client compared pixels before each batch and checked
+dispatch and call counts across 270,288 timed calls. Both boots passed
+152 reference cases each. QEMU also passed the checks with and without
+AVX2 exposed to the guest.
+
+These are median paired client speed changes against the current
+`-O2` build. Read reuses an existing bitmap. Get includes allocation
+and deletion. The timings exclude encoding and saving. The adaptive
+rule used the current loop for all rows marked fallback.
+
+| Output | Operation | Adaptive path | Adaptive | Previous |
+| --- | --- | --- | ---: | ---: |
+| 960 × 128 | Read | AVX2 | +7.4% | +7.7% |
+| 960 × 256 | Read | AVX2 | +8.0% | +7.6% |
+| 960 × 273 | Read | AVX2 | +7.2% | +7.1% |
+| 960 × 274 | Read | fallback | 0.0% | +7.3% |
+| 960 × 320 | Read | fallback | +0.2% | +6.7% |
+| 640 × 360 | Read | fallback | −0.2% | +6.8% |
+| 512 × 384 | Read | fallback | −0.9% | +6.4% |
+| 512 × 512 | Read | fallback | +0.1% | +2.4% |
+| 960 × 540 | Read | fallback | +0.8% | −3.1% |
+| 960 × 540 | Read with cursor | fallback | +0.3% | −2.3% |
+| 960 × 540 | Get with cursor | fallback | +0.3% | −1.8% |
+
+**Keep the current production loop.** The adaptive path won all 48
+rounds at each of the first three sizes and avoided the full-screen
+slowdown. The small changes on fallback do not indicate an AVX2 gain.
+The 4 MiB cutoff is too conservative here. The previous rule won all
+48 rounds even at 960 × 320 and 512 × 384, but only two rounds at
+960 × 540. A 6 MiB limit would admit up to 409 rows at this stride.
+Test around that boundary on the X399 and a second physical CPU
+family before choosing a cutoff. The live measurements cover one
+framebuffer stride and a static desktop.
