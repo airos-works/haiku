@@ -97,6 +97,30 @@ check_all(const BMessage& message, const Items* items, bool backwards)
 
 
 static void
+check_first_item_changes()
+{
+	BMessage message;
+	message.AddString("key", "a");
+	message.AddString("key", "second");
+	message.AddString("key", "third");
+
+	// Prime the hint with a later item, then change the size of item zero.
+	const char* value;
+	check(message.FindString("key", 2, &value) == B_OK
+		&& strcmp(value, "third") == 0, "prime last item");
+	check(message.FindString("key", 0, &value) == B_OK
+		&& strcmp(value, "a") == 0, "read first item");
+	check(message.ReplaceString("key", 0, "a longer string") == B_OK,
+		"replace first item");
+	check(message.FindString("key", 1, &value) == B_OK
+		&& strcmp(value, "second") == 0, "after replacing first item");
+	check(message.RemoveData("key", 0) == B_OK, "remove first item");
+	check(message.FindString("key", 1, &value) == B_OK
+		&& strcmp(value, "third") == 0, "after removing first item");
+}
+
+
+static void
 check_random_changes()
 {
 	for (int32 round = 0; round < 60; round++) {
@@ -256,6 +280,7 @@ main()
 		NULL));
 	srand(20);
 
+	check_first_item_changes();
 	check_random_changes();
 	check_threads();
 	printf("%" B_PRId32 " checks, %" B_PRId32 " failures\n", sChecks,

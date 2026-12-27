@@ -1858,6 +1858,8 @@ BMessage::_ItemOffset(const field_header* field, int32 index) const
 		// (0 is the first item of the first field, always correct)
 		i = lastIndex;
 		offset = (uint32)last;
+		if (i == index)
+			return offset;
 	}
 
 	for (; i < index; i++)
@@ -2155,8 +2157,12 @@ BMessage::FindData(const char* name, type_code type, int32 index,
 		if (numBytes != NULL)
 			*numBytes = bytes;
 	} else {
-		uint8* pointer = fData + field->offset + field->name_length
-			+ _ItemOffset(field, index);
+		// The first item always starts at offset zero. Avoid writing to
+		// the shared hint on reads. RemoveData() and ReplaceData() must
+		// still call _ItemOffset() even for the first item.
+		uint8* pointer = fData + field->offset + field->name_length;
+		if (index != 0)
+			pointer += _ItemOffset(field, index);
 
 		*data = pointer + sizeof(uint32);
 		if (numBytes != NULL)
