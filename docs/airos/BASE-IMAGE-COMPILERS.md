@@ -157,7 +157,7 @@ For latency, speed is baseline time divided by candidate time.
 
 Even the unchanged alpha blending code varied from −5.0% to +67.4%
 between pairs. This measures a subset of the base system in a busy VM.
-No physical air/OS installation or ARM board was measured.
+The physical x86-64 results follow below. This trial did not cover ARM.
 
 Four extra pairs booted both images simultaneously on separate sets of
 four physical cores on one socket, swapping sets in A B B A order. Each
@@ -257,9 +257,9 @@ before pursuing the narrower AVX2 path.
 
 #### Base libraries on the X399
 
-The NanoKVM reported USB detached throughout the monitored restart.
-The X399 booted from NVMe. QEMU verified the two minimum test images,
-but the physical comparison covers only their **libroot and libbe**.
+The first restart used NVMe because the NanoKVM USB connection was
+detached. This comparison isolates **libroot and libbe** from the two
+minimum images. The later cold boots compare the complete images.
 The installed kernel and servers stayed at hrev60207+4608. airBench
 reports hrev60207+5074 from the loaded libroot in this test.
 
@@ -280,3 +280,47 @@ The apparent copy gain did not repeat. After one warm-up per build,
 `airbench --test copy --json` ran in eight A B B A B A A B blocks with
 the same library selection. Median throughput was 7.635 GiB/s at -O2
 and 7.655 GiB/s at -O3 (+0.3%). The candidate won 15 of 32 pairs.
+
+#### Cold boots on the X399
+
+With USB reconnected, the firmware still selected the installed NVMe by
+default. F8 and the UEFI NanoKVM entry selected the virtual optical drive
+for one boot at a time. Each run reported a USB device for `df /boot`,
+32 logical CPUs and hrev60207+5074. SHA-256 checks matched the kernel,
+libroot, app_server and airBench to the corresponding QEMU boot.
+
+The two `@minimum-anyboot` images used the same source (`0209dbffe0`),
+GCC 13.3, prebuilt packages and -O2 airBench binary. The build variable
+`OPTIM` was -O2 for A and -O3 for B, with the same lab-only warning
+exceptions for B as above. The loader kept -Os. The order was A B B A,
+with a full shutdown between boots. Each boot ran one `--quick` warm-up
+and four standard `airbench --json` suites.
+
+For each workload, take the median of the four run medians within each
+boot, then the midpoint of the two boot medians per image. Both pairs
+show the speed change for B relative to A. Pair 1 compares boots 2 and
+1, pair 2 compares boots 3 and 4. The overall index is the geometric
+mean of the 14 speed ratios.
+
+**Keep the generic -O2 build.** The -O3 index changed by **+0.05%**
+across the 16 suites. The two pairs gave −0.64% and +0.74%. File
+metadata and shell launch improved in both pairs, but the largest
+individual gain was only 3.1%. Readback changed direction across the
+two pairs even though the benchmark's own code stayed fixed.
+
+| Workload | -O2 | -O3 | Speed change | Pair 1 | Pair 2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| File metadata, µs | 1.115 | 1.082 | +3.1% | +2.6% | +3.6% |
+| Shell launch, ms | 2.064 | 2.013 | +2.5% | +3.2% | +1.8% |
+| Start and join thread, µs | 41.814 | 41.246 | +1.4% | +1.7% | +1.1% |
+| Port write and read, µs | 0.315 | 0.312 | +1.2% | +0.9% | +1.4% |
+| Poll writable pipe, µs | 0.510 | 0.515 | −0.9% | −1.1% | −0.6% |
+| Dependent reads, ns | 26.949 | 27.458 | −1.9% | −2.2% | −1.5% |
+| 2× readback, Mpixel/s | 1,361.828 | 1,327.689 | −2.5% | −6.6% | +1.7% |
+
+These are selected workloads from one machine with two boots per
+image. Repeated suites within a boot share the same system state.
+The file tests use temporary, cached or buffered data. The experiment
+measures neither persistent storage throughput nor time to boot.
+The small differences do not justify the larger binaries and build
+warnings seen with -O3.
