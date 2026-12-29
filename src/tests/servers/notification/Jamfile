@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src tests servers notification ;
+
+UsePrivateHeaders notification ;
+
+SimpleTest NotificationHistoryTest :
+	NotificationHistoryTest.cpp
+	: be libnotification.a [ TargetLibstdc++ ]
+;
+
+Depends NotificationHistoryTest : libnotification.a ;

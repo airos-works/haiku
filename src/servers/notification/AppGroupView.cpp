@@ -14,7 +14,6 @@
 
 #include <algorithm>
 
-#include <Beep.h>
 #include <ControlLook.h>
 #include <GroupLayout.h>
 #include <GroupView.h>
@@ -25,11 +24,10 @@
 #include "NotificationView.h"
 
 
-AppGroupView::AppGroupView(const BMessenger& messenger, const char* label)
+AppGroupView::AppGroupView(const char* label)
 	:
 	BGroupView("appGroup", B_VERTICAL, 0),
 	fLabel(label),
-	fMessenger(messenger),
 	fCollapsed(false),
 	fCloseClicked(false),
 	fPreviewModeOn(false)
@@ -143,19 +141,10 @@ AppGroupView::MouseDown(BPoint point)
 		return;
 
 	if (BRect(fCloseRect).InsetBySelf(-5, -5).Contains(point)) {
-		int32 children = fInfo.size();
-		for (int32 i = 0; i < children; i++) {
-			fInfo[i]->SetClosedByUser();
-			fInfo[i]->RemoveSelf();
-			delete fInfo[i];
-		}
-
-		fInfo.clear();
-
-		// Remove ourselves from the parent view
-		BMessage message(kRemoveGroupView);
-		message.AddPointer("view", this);
-		fMessenger.SendMessage(&message);
+		BMessage finish(kFinishNotice);
+		for (NotificationView* view : fInfo)
+			finish.AddInt64("serial", view->Serial());
+		Window()->PostMessage(&finish);
 	} else if (BRect(fCollapseRect).InsetBySelf(-5, -5).Contains(point)) {
 		fCollapsed = !fCollapsed;
 		int32 children = fInfo.size();
@@ -179,84 +168,38 @@ AppGroupView::MouseDown(BPoint point)
 }
 
 
-void
-AppGroupView::MessageReceived(BMessage* msg)
+bool
+AppGroupView::RemoveInfo(int64 serial)
 {
-	switch (msg->what) {
-		case kRemoveView:
-		{
-			NotificationView* view = NULL;
-			if (msg->FindPointer("view", (void**)&view) != B_OK)
-				return;
-
-			infoview_t::iterator vIt = find(fInfo.begin(), fInfo.end(), view);
-			if (vIt == fInfo.end())
-				break;
-
-			fInfo.erase(vIt);
-			view->RemoveSelf();
-			delete view;
-
-			fMessenger.SendMessage(msg);
-
-			if (!this->HasChildren()) {
-				Hide();
-				BMessage removeSelfMessage(kRemoveGroupView);
-				removeSelfMessage.AddPointer("view", this);
-				fMessenger.SendMessage(&removeSelfMessage);
-			}
-
-			break;
-		}
-		default:
-			BView::MessageReceived(msg);
+	for (auto it = fInfo.begin(); it != fInfo.end(); ++it) {
+		NotificationView* view = *it;
+		if (view->Serial() != serial)
+			continue;
+		fInfo.erase(it);
+		view->RemoveSelf();
+		delete view;
+		if (fInfo.size() == 1)
+			fInfo.front()->Invalidate();
+		Invalidate();
+		return true;
 	}
+	return false;
 }
 
 
 void
 AppGroupView::AddInfo(NotificationView* view)
 {
-	BString id = view->MessageID();
-	bool found = false;
-
-	if (id.Length() > 0) {
-		int32 children = fInfo.size();
-		for (int32 i = 0; i < children; i++) {
-			if (id == fInfo[i]->MessageID()) {
-				NotificationView* oldView = fInfo[i];
-				if(view->ProgressPercent() != oldView->ProgressPercent()
-					&& view->ProgressPercent() >= 0) {
-					system_beep("Notification progress");
-				}
-				oldView->SetReplaced();
-				oldView->RemoveSelf();
-				delete oldView;
-				fInfo[i] = view;
-				found = true;
-				break;
-			}
-		}
-	}
-
-	// Invalidate all children to show or hide the close buttons in the
-	// notification view
-	int32 children = fInfo.size();
-	for (int32 i = 0; i < children; i++) {
-		fInfo[i]->Invalidate();
-	}
-
-	if (!found) {
-		if(view->ProgressPercent() >= 0)
-			system_beep("Notification progress");
-		fInfo.push_back(view);
-	}
+	if (fInfo.size() == 1)
+		fInfo.front()->Invalidate();
+	fInfo.push_back(view);
 	GetLayout()->AddView(view);
 
 	if (IsHidden())
 		Show();
-	if (view->IsHidden(view) && !fCollapsed)
-		view->Show();
+	if (fCollapsed)
+		view->Hide();
+	Invalidate();
 }
 
 

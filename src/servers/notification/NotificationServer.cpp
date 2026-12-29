@@ -32,7 +32,8 @@ const char* kSoundNames[] = {
 
 NotificationServer::NotificationServer(status_t& error)
 	:
-	BServer(kNotificationServerSignature, true, &error)
+	BServer(kNotificationServerSignature, true, &error),
+	fWindow(NULL)
 {
 }
 
@@ -53,25 +54,14 @@ void
 NotificationServer::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case kRecentNotificationApps:
+		case kForgetNotificationApp:
+		case kShowNotificationCenter:
 		case kNotificationMessage:
-		{
-			// Skip this message if we don't have the window
-			if (!fWindow)
-				return;
-
-			// Emit a sound for this event
-			// Progress notifications only emit a sound if the visible percentage changed
-			int32 type = 0;
-			if (message->FindInt32("_type", &type) == B_OK) {
-				if (type < (int32)(sizeof(kSoundNames) / sizeof(const char*))
-					&& type != B_PROGRESS_NOTIFICATION)
-					system_beep(kSoundNames[type]);
-			}
-
-			// Let the notification window handle this message
-			BMessenger(fWindow).SendMessage(message);
+			if (fWindow != NULL)
+				BMessenger(fWindow).SendMessage(message);
 			break;
-		}
+
 		default:
 			BApplication::MessageReceived(message);
 	}

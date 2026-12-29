@@ -8,6 +8,7 @@
 #include "Panels.h"
 
 #include <Message.h>
+#include <NotificationHistory.h>
 #include <String.h>
 #include <map>
 #include <vector>
@@ -23,17 +24,9 @@ struct NoticeRow {
 	void Draw(BView* view, BRect frame) const;
 };
 
-struct MobileNotice {
-	NoticeRow row;
-	BMessage archive;
-};
-
-class NotificationCenter {
+class NotificationCenter : public NotificationHistory {
 public:
-	const MobileNotice* Find(int64 serial) const;
-	const MobileNotice& Add(const BMessage& archive);
-	void Remove(int64 serial, int32 button, bool byUser);
-	void Clear(bool byUser);
+	void Clear(bool byUser) { fPending = -1; NotificationHistory::Clear(byUser); }
 	void Defer(int64 serial) { fPending = serial; }
 	int64 Pending() const { return fPending; }
 	void CommitDismissal();
@@ -41,15 +34,13 @@ public:
 	std::map<BString, int32> Counts() const;
 
 private:
-	std::vector<MobileNotice> fNotices;
-	int64 fSerial = 0;
 	int64 fPending = -1;
 };
 
 class NotificationBanner : public BView {
 public:
 	NotificationBanner(BRect frame);
-	void SetNotice(const MobileNotice& notice, bool undo = false);
+	void SetNotice(const NotificationEntry& notice, bool undo = false);
 	float Height(float width) const;
 	virtual void MessageReceived(BMessage* message);
 	virtual void MouseMoved(BPoint where, uint32 transit, const BMessage* drag);

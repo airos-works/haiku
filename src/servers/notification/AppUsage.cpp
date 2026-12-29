@@ -45,13 +45,22 @@ AppUsage::AllowsTypeCode(type_code code) const
 }
 
 
+void
+AppUsage::_Archive(BMessage& msg) const
+{
+	msg.AddString("name", fAppName);
+	msg.AddString("signature", fSignature);
+	msg.AddBool("allow", fAllow);
+	msg.AddBool("banner", fBanner);
+	msg.AddBool("sound", fSound);
+}
+
+
 status_t
 AppUsage::Flatten(void* buffer, ssize_t numBytes) const
 {
 	BMessage msg;
-	msg.AddString("name", fAppName);
-	msg.AddString("signature", fSignature);
-	msg.AddBool("allow", fAllow);
+	_Archive(msg);
 
 	if (numBytes < msg.FlattenedSize())
 		return B_ERROR;
@@ -64,9 +73,7 @@ ssize_t
 AppUsage::FlattenedSize() const
 {
 	BMessage msg;
-	msg.AddString("name", fAppName);
-	msg.AddString("signature", fSignature);
-	msg.AddBool("allow", fAllow);
+	_Archive(msg);
 
 	return msg.FlattenedSize();
 }
@@ -102,6 +109,8 @@ AppUsage::Unflatten(type_code code, const void* buffer,
 		msg.FindString("name", &fAppName);
 		msg.FindString("signature", &fSignature);
 		msg.FindBool("allow", &fAllow);
+		fBanner = msg.GetBool("banner", true);
+		fSound = msg.GetBool("sound", true);
 	}
 	
 	return status;

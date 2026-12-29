@@ -7,7 +7,6 @@
 #include "Theme.h"
 
 #include <Application.h>
-#include <NotificationActions.h>
 #include <MobileKit.h>
 #include <Window.h>
 
@@ -36,84 +35,6 @@ NoticeRow::Draw(BView* view, BRect frame) const
 }
 
 
-const MobileNotice*
-NotificationCenter::Find(int64 serial) const
-{
-	for (const MobileNotice& n : fNotices) {
-		if (n.row.serial == serial)
-			return &n;
-	}
-	return NULL;
-}
-
-
-const MobileNotice&
-NotificationCenter::Add(const BMessage& archive)
-{
-	BString id = archive.GetString("_messageID", "");
-	if (!id.IsEmpty()) {
-		auto old = std::find_if(fNotices.begin(), fNotices.end(),
-			[&](const MobileNotice& notice) {
-				return id == notice.archive.GetString("_messageID", "")
-					&& strcmp(archive.GetString("_signature", ""),
-						notice.archive.GetString("_signature", "")) == 0
-					&& strcmp(archive.GetString("_group", ""),
-						notice.archive.GetString("_group", "")) == 0;
-			});
-		if (old != fNotices.end())
-			fNotices.erase(old);
-	}
-	if (fNotices.size() >= 50)
-		Remove(fNotices.back().row.serial, -1, false);
-
-	NoticeRow row = { ++fSerial, archive.GetString("_title",
-		archive.GetString("_appname", "")), archive.GetString("_content", "") };
-	if (archive.GetInt32("_type", -1) == B_PROGRESS_NOTIFICATION) {
-		row.detail << "  " << (int32)roundf(archive.GetFloat("_progress", 0) * 100) << "%";
-	}
-	fNotices.insert(fNotices.begin(), { row, archive });
-	return fNotices.front();
-}
-
-
-void
-NotificationCenter::Remove(int64 serial, int32 button, bool byUser)
-{
-	auto it = std::find_if(fNotices.begin(), fNotices.end(),
-		[serial](const MobileNotice& n) { return n.row.serial == serial; });
-	if (it == fNotices.end())
-		return;
-	BMessage archive(it->archive);
-	fNotices.erase(it);
-
-	BMessenger target;
-	archive.FindMessenger("_reply:target", &target);
-	BMessage reply;
-	if (button >= 0) {
-		if (archive.FindMessage("_reply:activated", &reply) == B_OK) {
-			reply.SetInt32("button", button);
-			target.SendMessage(&reply, (BHandler*)NULL, 100000);
-		} else if (button == 0) {
-			BNotification notification(&archive);
-			LaunchNotification(notification, true);
-		}
-	}
-	if (archive.FindMessage("_reply:closed", &reply) == B_OK) {
-		reply.SetBool("by_user", byUser);
-		target.SendMessage(&reply, (BHandler*)NULL, 100000);
-	}
-}
-
-
-void
-NotificationCenter::Clear(bool byUser)
-{
-	fPending = -1;
-	while (!fNotices.empty())
-		Remove(fNotices.back().row.serial, -1, byUser);
-}
-
-
 void
 NotificationCenter::CommitDismissal()
 {
@@ -127,9 +48,9 @@ std::vector<NoticeRow>
 NotificationCenter::Rows() const
 {
 	std::vector<NoticeRow> rows;
-	for (const MobileNotice& notice : fNotices)
-		if (notice.row.serial != fPending)
-			rows.push_back(notice.row);
+	for (const NotificationEntry& notice : Items())
+		if (notice.serial != fPending)
+			rows.push_back({ notice.serial, notice.title, notice.detail });
 	return rows;
 }
 
@@ -138,8 +59,8 @@ std::map<BString, int32>
 NotificationCenter::Counts() const
 {
 	std::map<BString, int32> counts;
-	for (const MobileNotice& n : fNotices) {
-		if (n.row.serial == fPending)
+	for (const NotificationEntry& n : Items()) {
+		if (n.serial == fPending)
 			continue;
 		BString signature(n.archive.GetString("_signature", ""));
 		if (!signature.IsEmpty())
@@ -158,9 +79,9 @@ NotificationBanner::NotificationBanner(BRect frame)
 
 
 void
-NotificationBanner::SetNotice(const MobileNotice& notice, bool undo)
+NotificationBanner::SetNotice(const NotificationEntry& notice, bool undo)
 {
-	fRow = notice.row;
+	fRow = { notice.serial, notice.title, notice.detail };
 	fExpanded = false;
 	fPressed = -1;
 	fOffset = 0;
@@ -168,7 +89,7 @@ NotificationBanner::SetNotice(const MobileNotice& notice, bool undo)
 	fActions.clear();
 	if (undo) {
 		fRow.title = "Notification dismissed";
-		fRow.detail = notice.row.title;
+		fRow.detail = notice.title;
 		fActions.push_back(BMobileKit::Detail::KitString("Undo"));
 	} else {
 		const char* label;

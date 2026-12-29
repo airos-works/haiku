@@ -4,9 +4,9 @@
  */
 
 /*	The touch layout of the Notifications preferences, for air/OS Mobile:
-	one page after the iPhone's Settings with the general settings (on or
+	a settings list with the general settings (on or
 	off, how long a notification stays, how wide it is, where it appears),
-	a list of the applications with a switch each to allow or mute them,
+	a list of applications with delivery preferences for each,
 	Add and Edit to remove, and Revert and Defaults. Every row changes the
 	desktop view's controls, which save as they do on the desktop.
 */
@@ -44,7 +44,10 @@ static const uint32 kMobileOpen = 'mnOp';		// "page", "title"
 static const uint32 kMobileTimeout = 'mnTm';	// "value"
 static const uint32 kMobileWidth = 'mnWd';		// "value"
 static const uint32 kMobilePosition = 'mnPs';	// "value"
-static const uint32 kMobileAllow = 'mnAl';		// "signature", "value"
+static const uint32 kMobileAllow = 'mnAl';
+static const uint32 kMobileBanner = 'mnBa';
+static const uint32 kMobileSound = 'mnSo';
+static const uint32 kMobileQuiet = 'mnDn';
 static const uint32 kMobileRemove = 'mnRm';		// "signature"
 static const uint32 kMobileAdd = 'mnAd';
 static const uint32 kMobileEdit = 'mnEd';
@@ -154,11 +157,34 @@ PrefletWin::_BuildPage(ListPage* page)
 		return;
 	}
 
+	if (!page->Is("root")) {
+		auto it = apps->Applications().find(page->Id());
+		if (it == apps->Applications().end())
+			return;
+		AppUsage* app = it->second;
+		auto toggle = [app, table](const char* title, bool value, uint32 what) {
+			BMessage* message = new BMessage(what);
+			message->AddString("signature", app->Signature());
+			message->AddBool("value", !value);
+			AddSwitch(table, title, NULL, value, message);
+		};
+		toggle(B_TRANSLATE("Allow notifications"), app->Allowed(), kMobileAllow);
+		if (app->Allowed()) {
+			AddHeader(table, B_TRANSLATE("Alerts"));
+			toggle(B_TRANSLATE("Show banners"), app->ShowBanner(), kMobileBanner);
+			toggle(B_TRANSLATE("Play sounds"), app->PlaySound(), kMobileSound);
+		}
+		return;
+	}
+
 	// The root page
 	bool enabled = general->NotificationsEnabled();
 	AddSwitch(table, B_TRANSLATE("Enable notifications"), NULL, enabled,
 		new BMessage(kMobileEnable));
 	if (enabled) {
+		AddSwitch(table, B_TRANSLATE("Do Not Disturb"),
+			B_TRANSLATE("Keep notifications without banners or sounds"),
+			general->Quiet(), new BMessage(kMobileQuiet));
 		AddHeader(table, B_TRANSLATE("Style"));
 		BMessage* message = new BMessage(kMobileOpen);
 		message->AddString("page", "duration");
@@ -178,7 +204,7 @@ PrefletWin::_BuildPage(ListPage* page)
 			position != NULL ? position->Label() : "", message);
 	}
 
-	// The applications by name, a switch each
+	// The applications by name, with delivery options on each page.
 	AddHeader(table, B_TRANSLATE("Applications"));
 	std::vector<AppUsage*> usages;
 	for (const auto& entry : apps->Applications())
@@ -187,12 +213,19 @@ PrefletWin::_BuildPage(ListPage* page)
 		return strcasecmp(a->AppName(), b->AppName()) < 0;
 	});
 	for (AppUsage* usage : usages) {
-		BMessage* message = new BMessage(kMobileAllow);
-		message->AddString("signature", usage->Signature());
-		message->AddBool("value", !usage->Allowed());
-		TableRow* row = AddSwitch(table, usage->AppName(),
-			usage->Allowed() ? B_TRANSLATE("Allowed") : B_TRANSLATE("Muted"),
-			usage->Allowed(), message);
+		BMessage* message = new BMessage(kMobileOpen);
+		message->AddString("page", usage->Signature());
+		message->AddString("title", usage->AppName());
+		const char* detail = B_TRANSLATE("Muted");
+		if (usage->Allowed()) {
+			if (usage->ShowBanner())
+				detail = usage->PlaySound() ? B_TRANSLATE("Banners and sounds")
+					: B_TRANSLATE("Banners");
+			else
+				detail = usage->PlaySound() ? B_TRANSLATE("Sounds")
+					: B_TRANSLATE("Deliver quietly");
+		}
+		TableRow* row = AddLinkRow(table, usage->AppName(), detail, message);
 		BMessage* remove = new BMessage(kMobileRemove);
 		remove->AddString("signature", usage->Signature());
 		row->SetDeleteMessage(remove);
@@ -260,10 +293,25 @@ PrefletWin::_MobileMessage(BMessage* message)
 			return true;
 		}
 
-		case kMobileAllow:
-			apps->SetAllowed(message->GetString("signature", ""),
-				message->GetBool("value", true));
+		case kMobileQuiet:
+			general->SetQuiet(!general->Quiet());
 			return true;
+
+		case kMobileAllow:
+		case kMobileBanner:
+		case kMobileSound:
+		{
+			auto it = apps->Applications().find(message->GetString("signature", ""));
+			if (it == apps->Applications().end())
+				return true;
+			AppUsage* app = it->second;
+			bool value = message->GetBool("value", true);
+			apps->SetDelivery(app->Signature(),
+				message->what == kMobileAllow ? value : app->Allowed(),
+				message->what == kMobileBanner ? value : app->ShowBanner(),
+				message->what == kMobileSound ? value : app->PlaySound());
+			return true;
+		}
 
 		case kMobileRemove:
 			apps->RemoveApplication(message->GetString("signature", ""));

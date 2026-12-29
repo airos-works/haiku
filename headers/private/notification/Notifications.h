@@ -15,6 +15,9 @@
 
 // Messages
 const uint32 kNotificationMessage = 'nssm';
+const uint32 kRecentNotificationApps = 'nRct';
+const uint32 kForgetNotificationApp = 'nFrg';
+const uint32 kShowNotificationCenter = 'nCtr';
 const uint32 kMobileNotification = 'mNtf';
 
 // Settings constants
@@ -23,6 +26,7 @@ extern const char* kSettingsFile;
 // General settings
 extern const char* kAutoStartName;
 extern const char* kTimeoutName;
+extern const char* kQuietName;
 extern const char* kWidthName;
 extern const char* kIconSizeName;
 extern const char* kNotificationPositionName;

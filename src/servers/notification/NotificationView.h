@@ -21,27 +21,21 @@ class BBitmap;
 class BMessageRunner;
 class BNotification;
 
-const uint32 kRemoveView = 'ReVi';
+const uint32 kExpireBanner = 'nExp';
+const uint32 kFinishNotice = 'nFin';
 const uint32 kNotificationButton = 'NtBt';
 
 
 class NotificationView : public BView {
 public:
 								NotificationView(BNotification* notification, bigtime_t timeout,
-									bool disableTimeout = false,
-									const BMessage* request = NULL);
+									int64 serial, const BMessage& request);
 	virtual						~NotificationView();
 
 	virtual	void 				AttachedToWindow();
 	virtual	void 				MessageReceived(BMessage* message);
 	virtual	void				Draw(BRect updateRect);
 	virtual	void				MouseDown(BPoint point);
-
-/*
-	virtual	BSize				MinSize();
-	virtual	BSize				MaxSize();
-	virtual	BSize 				PreferredSize();
-*/
 
 	virtual	BHandler*			ResolveSpecifier(BMessage* msg, int32 index,
 									BMessage* specifier, int32 form,
@@ -51,19 +45,11 @@ public:
 			void 				SetText(float newMaxWidth = -1);
 			void				SetPreviewModeOn(bool enabled);
 
-			const char*			MessageID() const;
-			int					ProgressPercent();
-
-			//! Replaced by a notification with the same ID: not closed.
-			void				SetReplaced()	{ fReplaced = true; }
-			//! The user dismissed it (rather than it timing out).
-			void				SetClosedByUser()	{ fClosedByUser = true; }
+			int64				Serial() const { return fSerial; }
 
 private:
 			void				_CalculateSize();
-			bool				_Reply(const BMessage& message,
-									int32 button = -1);
-			void				_DrawCloseButton(const BRect& updateRect);
+			void				_Finish(int32 button);
 
 			struct LineInfo {
 				BFont	font;
@@ -76,7 +62,7 @@ private:
 			BNotification*		fNotification;
 			bigtime_t			fTimeout;
 			int32				fIconSize;
-			bool				fDisableTimeout;
+			int64				fSerial;
 
 			AppGroupView*		fGroupView;
 			BMessageRunner*		fRunner;
@@ -85,19 +71,9 @@ private:
 			LineInfoList		fLines;
 			float				fHeight;
 			rgb_color			fStripeColor;
-			bool				fCloseClicked;
 			bool				fPreviewModeOn;
 
-			// what the sender asked to hear (see the request fields in
-			// NotificationView.cpp)
-			BMessenger			fReplyTarget;
-			BMessage			fActivatedMessage;
-			BMessage			fClosedMessage;
 			BView*				fButtons;
-			bool				fHasActivatedMessage;
-			bool				fHasClosedMessage;
-			bool				fReplaced;
-			bool				fClosedByUser;
 };
 
 #endif	// _NOTIFICATION_VIEW_H

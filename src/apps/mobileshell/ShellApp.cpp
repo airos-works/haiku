@@ -911,11 +911,14 @@ ShellApp::MessageReceived(BMessage* message)
 			if (message->SendReply(kMobileNotification) != B_OK)
 				break;
 			fNotices.CommitDismissal();
-			const MobileNotice& notice = fNotices.Add(*message);
+			const NotificationEntry& notice = fNotices.Add(*message);
 			_RefreshNotices();
-			if (!_OverlayShown() && fBannerWindow->Lock()) {
+			if (fBannerSerial >= 0 && fNotices.Find(fBannerSerial) == NULL)
+				_HideBanner();
+			if (message->GetBool("show_banner", true) && !_OverlayShown()
+				&& fBannerWindow->Lock()) {
 				fBanner->SetNotice(notice);
-				fBannerSerial = notice.row.serial;
+				fBannerSerial = notice.serial;
 				fBannerEnds = system_time() + std::clamp<bigtime_t>(
 					message->GetInt64("timeout", 10000000), 1000000, 60000000);
 				if (fBannerWindow->IsHidden())
@@ -932,7 +935,7 @@ ShellApp::MessageReceived(BMessage* message)
 			if (message->IsSourceRemote())
 				break;
 			int64 serial = message->GetInt64("serial", -1);
-			const MobileNotice* notice = fNotices.Find(serial);
+			const NotificationEntry* notice = fNotices.Find(serial);
 			if (notice == NULL)
 				break;
 			if (message->what == kResizeNotice) {
@@ -981,7 +984,7 @@ ShellApp::MessageReceived(BMessage* message)
 			if (message->IsSourceRemote())
 				break;
 			int64 serial = message->GetInt64("serial", -1);
-			const MobileNotice* notice = fNotices.Find(serial);
+			const NotificationEntry* notice = fNotices.Find(serial);
 			if (notice == NULL)
 				break;
 			if (message->what == kOpenNotice && notice->archive.HasString("_buttons")) {

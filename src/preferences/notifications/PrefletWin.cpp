@@ -17,6 +17,7 @@
 #include <FindDirectory.h>
 #include <Notification.h>
 #include <Path.h>
+#include <Roster.h>
 #include <SeparatorView.h>
 
 #include <notification/Notifications.h>
@@ -53,6 +54,9 @@ PrefletWin::PrefletWin()
 		new BMessage(kRevert));
 	fRevert->SetEnabled(false);
 
+	fCenter = new BButton("center", B_TRANSLATE("Notification Center"
+		B_UTF8_ELLIPSIS), new BMessage(kShowNotificationCenter));
+
 	// Build the layout
 	fButtonsView = new BGroupView();
 	BLayoutBuilder::Group<>(fButtonsView, B_VERTICAL, 0)
@@ -60,6 +64,7 @@ PrefletWin::PrefletWin()
 			.Add(fDefaults)
 			.Add(fRevert)
 			.AddGlue()
+			.Add(fCenter)
 			.SetInsets(B_USE_WINDOW_SPACING, 0, B_USE_WINDOW_SPACING,
 				B_USE_WINDOW_SPACING)
 		.End();
@@ -97,6 +102,14 @@ PrefletWin::MessageReceived(BMessage* msg)
 		return;
 
 	switch (msg->what) {
+		case kShowNotificationCenter:
+			if (BMessenger(kNotificationServerSignature).SendMessage(
+					kShowNotificationCenter) != B_OK) {
+				BMessage open(kShowNotificationCenter);
+				be_roster->Launch(kNotificationServerSignature, &open);
+			}
+			break;
+
 		case kApply:
 		case kApplyWithExample:
 		{
@@ -136,6 +149,7 @@ PrefletWin::MessageReceived(BMessage* msg)
 				(void)alert->Go();
 			}
 			file.Unset();
+			fCenter->SetEnabled(settingsStore.GetBool(kAutoStartName, true));
 
 			if (msg->what == kApplyWithExample)
 				_SendExampleNotification();
@@ -196,6 +210,7 @@ PrefletWin::ReloadSettings()
 	BMessage settings;
 	BFile file(path.Path(), B_READ_ONLY);
 	settings.Unflatten(&file);
+	fCenter->SetEnabled(settings.GetBool(kAutoStartName, true));
 
 	int32 count = fMainView->CountTabs();
 	for (int32 i = 0; i < count; i++) {

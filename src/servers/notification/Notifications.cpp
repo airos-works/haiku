@@ -12,6 +12,7 @@ const char* kSettingsFile = "system/notifications";
 
 // General settings
 const char* kAutoStartName = "auto-start";
+const char* kQuietName = "do-not-disturb";
 const char* kTimeoutName = "timeout";
 
 // Display settings

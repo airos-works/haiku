@@ -52,6 +52,7 @@ private:
 			BGroupView*		fButtonsView;
 			BButton*		fDefaults;
 			BButton*		fRevert;
+			BButton*		fCenter;
 			BGroupLayout*	fButtonsLayout;
 };
 

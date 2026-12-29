@@ -1,4 +1,48 @@
-# Notifications that answer
+# Notifications
+
+## Recover a missed notification
+
+Right-click the Deskbar clock and choose **Notification Center**. You can
+also open it from the General tab in Notifications preferences. Select
+a row to read its full text. Double-click or choose **Open** to use the
+on-click destination or open the sending app. Choose **Actions** for
+additional buttons while a reply is available.
+
+**Dismiss** removes the selected item. To clear one app, pick it from
+**Show** and choose **Clear app**. **Clear all** applies to the unfiltered
+list. Closing the window leaves the history intact.
+
+Notification Center holds the 50 most recent outstanding desktop
+notifications in memory. Restarting the notification server clears the
+history. A nonempty message ID replaces the previous entry only for the
+same source signature and group. The updated entry moves to the top.
+Opening or dismissing a banner also removes its history entry.
+
+## Choose how an app interrupts you
+
+In Notifications preferences, choose **Applications** on the desktop or
+tap an app on mobile. The list includes up to 50 recent senders from
+this server session. Open preferences again to see new senders, or use
+**Add application**. The settings file stores apps you add or configure
+explicitly. Removing an app restores default delivery. It can reappear
+when it sends another notification.
+
+| Setting | Effect on new notifications |
+| --- | --- |
+| Mute an app or turn off Allow notifications | Drop its notifications before sound, history or banner delivery |
+| Turn off Show banners | Keep the notification in the center or drawer without a banner |
+| Turn off Play sounds | Suppress the notification sound independently of the banner |
+| Turn on Do Not Disturb | Silence sounds and hide banners across apps while retaining accepted notifications |
+
+Do Not Disturb stays on until you turn it off. It preserves individual
+app settings. It does not dismiss existing notifications. The master
+**Enable notifications** switch controls the service itself.
+
+These controls cover a subset of [macOS notification settings](https://support.apple.com/en-ca/guide/mac-help/-mh40583/mac).
+Scheduled Focus modes, lock-screen preview rules and cross-device
+sync are separate work.
+
+## Notifications that answer
 
 Use `BNotification::SendWithReply()` when an open window needs to know
 which action the user chose or when the notification went away.
@@ -42,6 +86,13 @@ with the same default as `Send()`.
 | Desktop timeout | The close message with `by_user` set to false |
 | Replace a notification with the same ID in its group | No close reply for the replaced notification |
 
+On the desktop, banner timeout ends the reply contract. Notification
+Center keeps the text and ordinary on-click destination and discards
+reply templates and buttons. Opening that entry cannot send a second
+reply. An item delivered without a banner stays actionable until opened,
+dismissed, replaced, evicted or the server stops. Eviction and shutdown
+close outstanding requests with `by_user` cleared.
+
 The activation reply precedes the close reply. A template containing
 only a message code works too. Include a stable identifier when handling
 several notifications. Keep `button` and `by_user` free for the server.
@@ -52,7 +103,7 @@ message. Omitting both messages or requesting buttons without an
 activation message returns `B_BAD_VALUE`. An invalid target returns
 `B_BAD_HANDLER`.
 
-## Migrating existing senders
+### Migrating existing senders
 
 Remove the private `Notifications.h` include and the manual archive.
 The arguments replace the former `_reply:target`, `_reply:activated`,
@@ -72,7 +123,8 @@ expire to test dismissal.
 ## MobileShell
 
 While MobileShell is running, the notification server applies its usual
-filters and sends accepted notifications to the shell. A banner appears
+filters and hands accepted notifications to the shell. These appear in
+the drawer instead of desktop history. When enabled, a banner appears
 below the status bar. When its timer expires, the notification stays in
 the action drawer. Tap the banner or its row to open it. Notifications
 with extra buttons offer those actions along with Open.
@@ -85,3 +137,14 @@ shutdown send it with `by_user` cleared. A replacement sends no closed
 reply. The launcher and task switcher show the outstanding count for
 each application. An application can set its own count or text with
 `BMobileKit::SetApplicationBadge()`, including an empty badge.
+
+
+## Verification
+
+Build `NotificationHistoryTest` and `NotificationReplyTest` with the
+notification server, Notifications, Deskbar and MobileShell. The first
+test checks replacement boundaries, stale serials, eviction, expiry and
+old settings. For an end-to-end check, enable Do Not Disturb and run
+`NotificationReplyTest button`. Choose **Second** from the center or drawer.
+Expect button 2 and a user close. Disable Do Not Disturb and repeat from
+the banner.

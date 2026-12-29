@@ -9,10 +9,11 @@
 #define _NOTIFICATION_WINDOW_H
 
 #include <cmath>
-#include <vector>
+#include <list>
 #include <map>
 
 #include <AppFileInfo.h>
+#include <NotificationHistory.h>
 #include <Path.h>
 #include <String.h>
 #include <Window.h>
@@ -22,13 +23,15 @@
 
 class AppGroupView;
 class AppUsage;
+class NotificationCenterWindow;
 
 struct property_info;
 
-typedef std::map<BString, AppGroupView*> appview_t;
+typedef std::pair<BString, BString> group_key;
+typedef std::map<group_key, AppGroupView*> appview_t;
 typedef std::map<BString, AppUsage*> appfilter_t;
 
-const uint32 kRemoveGroupView = 'RGVi';
+extern const char* kSoundNames[];
 
 
 class NotificationWindow : public BWindow {
@@ -51,11 +54,22 @@ private:
 	friend class AppGroupView;
 
 			void					SetPosition();
+			void					_Deliver(BMessage& request, BNotification* notification,
+										const AppUsage* policy);
+			void					_RemoveBanner(int64 serial);
+			void					_QueueRefresh();
+			void					_UpdateCenter(bool show = false);
+			void					_ForgetApp(const BString& signature);
 			void					_LoadSettings(bool startMonitor = false);
 			void					_LoadAppFilters(BMessage& settings);
 			void					_LoadGeneralSettings(BMessage& settings);
 			void					_LoadDisplaySettings(BMessage& settings);
 
+			std::list<std::pair<BString, BString> > fRecentApps;
+			NotificationHistory		fHistory;
+			NotificationCenterWindow* fCenter;
+			bool					fQuiet;
+			bool					fRefreshPending;
 			appview_t				fAppViews;
 			appfilter_t				fAppFilters;
 

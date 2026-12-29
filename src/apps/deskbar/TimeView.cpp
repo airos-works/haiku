@@ -46,6 +46,7 @@ All rights reserved.
 #include <Locale.h>
 #include <MenuItem.h>
 #include <MessageRunner.h>
+#include <notification/Notifications.h>
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <Screen.h>
@@ -504,6 +505,15 @@ TTimeView::ShowTimeOptions(BPoint point)
 	menu->AddItem(item);
 
 	menu->SetTargetForItems(this);
+
+	BMessenger server(kNotificationServerSignature);
+	if (server.IsValid()) {
+		menu->AddSeparatorItem();
+		item = new BMenuItem(B_TRANSLATE("Notification Center" B_UTF8_ELLIPSIS),
+			new BMessage(kShowNotificationCenter));
+		menu->AddItem(item);
+		item->SetTarget(server);
+	}
 	// Changed to accept screen coord system point;
 	// not constrained to this view now
 	menu->Go(point, true, true, BRect(point.x - 4, point.y - 4,

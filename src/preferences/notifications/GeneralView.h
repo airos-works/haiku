@@ -41,6 +41,8 @@ public:
 			// of the controls, changed as the controls change them.
 			bool			NotificationsEnabled() const;
 			void			SetNotificationsEnabled(bool enabled);
+			bool			Quiet() const { return fQuiet->Value() == B_CONTROL_ON; }
+			void			SetQuiet(bool quiet);
 			int32			Timeout() const;
 			void			SetTimeout(int32 seconds);
 			int32			Width() const;
@@ -52,6 +54,8 @@ public:
 
 private:
 		BCheckBox*			fNotificationBox;
+		BCheckBox*			fQuiet;
+		bool				fOriginalQuiet;
 		BSlider*			fDurationSlider;
 		BSlider*			fWidthSlider;
 		BPopUpMenu*			fPositionMenu;

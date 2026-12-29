@@ -101,6 +101,11 @@ NotificationsView::NotificationsView(SettingsHost* host)
 		"this application"),
 		new BMessage(kMuteChanged));
 
+	fBanner = new BCheckBox("banner", B_TRANSLATE("Show banners"),
+		new BMessage(kMuteChanged));
+	fSound = new BCheckBox("sound", B_TRANSLATE("Play sounds"),
+		new BMessage(kMuteChanged));
+
 	// Add views
 	BLayoutBuilder::Group<>(this, B_VERTICAL)
 		.AddGroup(B_HORIZONTAL)
@@ -112,6 +117,11 @@ NotificationsView::NotificationsView(SettingsHost* host)
 			.End()
 		.End()
 		.Add(fMuteAll)
+		.AddGroup(B_HORIZONTAL)
+			.Add(fBanner)
+			.Add(fSound)
+			.AddGlue()
+		.End()
 		.SetInsets(B_USE_WINDOW_SPACING, B_USE_WINDOW_SPACING,
 			B_USE_WINDOW_SPACING, B_USE_DEFAULT_SPACING);
 
@@ -130,6 +140,8 @@ NotificationsView::NotificationsView(SettingsHost* host)
 
 NotificationsView::~NotificationsView()
 {
+	for (const auto& filter : fAppFilters)
+		delete filter.second;
 	delete fAddAppPanel;
 	delete fPanelFilter;
 }
@@ -143,6 +155,8 @@ NotificationsView::AttachedToWindow()
 	fAddButton->SetTarget(this);
 	fRemoveButton->SetTarget(this);
 	fMuteAll->SetTarget(this);
+	fBanner->SetTarget(this);
+	fSound->SetTarget(this);
 	fAddAppPanel->SetTarget(this);
 	_RecallItemSettings();
 }
@@ -163,12 +177,10 @@ NotificationsView::MessageReceived(BMessage* msg)
 		}
 		case kMuteChanged:
 		{
-			bool allowed = fMuteAll->Value() == B_CONTROL_OFF;
-			fSelectedRow->SetAllowed(allowed);
-			appusage_t::iterator it = fAppFilters.find(fSelectedRow->Signature());
-			if (it != fAppFilters.end())
-				it->second->SetAllowed(allowed);
-			Window()->PostMessage(kApply);
+			if (fSelectedRow != NULL) {
+				SetDelivery(fSelectedRow->Signature(), !fMuteAll->Value(),
+					fBanner->Value(), fSound->Value());
+			}
 			break;
 		}
 		case kAddApplication:
@@ -232,6 +244,10 @@ NotificationsView::MessageReceived(BMessage* msg)
 			if (fSelectedRow) {
 				appusage_t::iterator it = fAppFilters.find(fSelectedRow->Signature());
 				if (it != fAppFilters.end()) {
+					BMessage forget(kForgetNotificationApp);
+					forget.AddString("signature", it->first);
+					BMessenger(kNotificationServerSignature).SendMessage(&forget);
+					fDiscovered.erase(it->first);
 					delete it->second;
 					fAppFilters.erase(it);
 				}
@@ -253,12 +269,16 @@ NotificationsView::MessageReceived(BMessage* msg)
 
 
 void
-NotificationsView::SetAllowed(const char* signature, bool allowed)
+NotificationsView::SetDelivery(const char* signature, bool allowed, bool banner,
+	bool sound)
 {
 	appusage_t::iterator it = fAppFilters.find(signature);
 	if (it == fAppFilters.end())
 		return;
+	fDiscovered.erase(it->first);
 	it->second->SetAllowed(allowed);
+	it->second->SetBanner(banner);
+	it->second->SetSound(sound);
 	for (int32 i = 0; i < fApplications->CountRows(); i++) {
 		AppRow* row = dynamic_cast<AppRow*>(fApplications->RowAt(i));
 		if (row != NULL && strcmp(row->Signature(), signature) == 0)
@@ -300,20 +320,37 @@ NotificationsView::Load(BMessage& settings)
 	type_code type;
 	int32 count = 0;
 
-	if (settings.GetInfo("app_usage", &type, &count) != B_OK)
-		return B_ERROR;
+	settings.GetInfo("app_usage", &type, &count);
 
 	// Clean filters
 	appusage_t::iterator auIt;
 	for (auIt = fAppFilters.begin(); auIt != fAppFilters.end(); auIt++)
 		delete auIt->second;
 	fAppFilters.clear();
+	fDiscovered.clear();
+	fSelectedRow = NULL;
 
 	// Add new filters
 	for (int32 i = 0; i < count; i++) {
 		AppUsage* app = new AppUsage();
-		settings.FindFlat("app_usage", i, app);
-		fAppFilters[app->Signature()] = app;
+		if (settings.FindFlat("app_usage", i, app) != B_OK
+			|| !fAppFilters.emplace(app->Signature(), app).second)
+			delete app;
+	}
+
+	// Discovery is optional. Loading preferences must also work offline.
+	BMessenger server(kNotificationServerSignature);
+	BMessage query(kRecentNotificationApps), recent;
+	if (server.IsValid() && server.SendMessage(&query, &recent, 100000, 250000) == B_OK) {
+		const char* signature;
+		const char* name;
+		for (int32 i = 0; recent.FindString("signature", i, &signature) == B_OK
+				&& recent.FindString("name", i, &name) == B_OK; i++) {
+			if (fAppFilters.find(signature) == fAppFilters.end()) {
+				fAppFilters[signature] = new AppUsage(name, signature);
+				fDiscovered.insert(signature);
+			}
+		}
 	}
 
 	// Load the applications list
@@ -326,9 +363,10 @@ NotificationsView::Load(BMessage& settings)
 status_t
 NotificationsView::Save(BMessage& storage)
 {
-	appusage_t::iterator fIt;
-	for (fIt = fAppFilters.begin(); fIt != fAppFilters.end(); fIt++)
-		storage.AddFlat("app_usage", fIt->second);
+	for (const auto& filter : fAppFilters) {
+		if (fDiscovered.count(filter.first) == 0)
+			storage.AddFlat("app_usage", filter.second);
+	}
 
 	return B_OK;
 }
@@ -352,19 +390,19 @@ NotificationsView::_UpdateSelectedItem()
 void
 NotificationsView::_RecallItemSettings()
 {
-	// No selected item
-	if(fSelectedRow == NULL)
-	{
-		fMuteAll->SetValue(B_CONTROL_OFF);
-		fMuteAll->SetEnabled(false);
-		fRemoveButton->SetEnabled(false);
-	} else {
-		fMuteAll->SetEnabled(true);
-		fRemoveButton->SetEnabled(true);
-		appusage_t::iterator it = fAppFilters.find(fSelectedRow->Signature());
+	AppUsage* app = NULL;
+	if (fSelectedRow != NULL) {
+		auto it = fAppFilters.find(fSelectedRow->Signature());
 		if (it != fAppFilters.end())
-			fMuteAll->SetValue(!(it->second->Allowed()));
+			app = it->second;
 	}
+	fRemoveButton->SetEnabled(app != NULL);
+	fMuteAll->SetEnabled(app != NULL);
+	fMuteAll->SetValue(app != NULL && !app->Allowed());
+	fBanner->SetEnabled(app != NULL && app->Allowed());
+	fSound->SetEnabled(app != NULL && app->Allowed());
+	fBanner->SetValue(app != NULL && app->ShowBanner());
+	fSound->SetValue(app != NULL && app->PlaySound());
 }
 
 

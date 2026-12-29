@@ -17,12 +17,14 @@
 
 #include <Alert.h>
 #include <Application.h>
+#include <Beep.h>
 #include <Catalog.h>
 #include <Deskbar.h>
 #include <Directory.h>
 #include <File.h>
 #include <FindDirectory.h>
 #include <GroupLayout.h>
+#include <MessageRunner.h>
 #include <NodeMonitor.h>
 #include <Notifications.h>
 #include <Path.h>
@@ -32,10 +34,14 @@
 
 #include "AppGroupView.h"
 #include "AppUsage.h"
+#include "NotificationCenterWindow.h"
 
 
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "NotificationWindow"
+
+
+static const uint32 kRefreshCenter = 'ncRf';
 
 
 property_info main_prop_list[] = {
@@ -90,6 +96,10 @@ NotificationWindow::NotificationWindow()
 		| B_AVOID_FOCUS | B_NOT_CLOSABLE | B_NOT_ZOOMABLE | B_NOT_MINIMIZABLE
 		| B_NOT_RESIZABLE | B_NOT_MOVABLE | B_AUTO_UPDATE_SIZE_LIMITS,
 		B_ALL_WORKSPACES),
+	fCenter(NULL),
+	fQuiet(false),
+	fRefreshPending(false),
+	fWidth(0),
 	fShouldRun(true)
 {
 	status_t result = find_directory(B_USER_CACHE_DIRECTORY, &fCachePath);
@@ -111,6 +121,7 @@ NotificationWindow::NotificationWindow()
 
 NotificationWindow::~NotificationWindow()
 {
+	fHistory.Clear(false);
 	appfilter_t::iterator aIt;
 	for (aIt = fAppFilters.begin(); aIt != fAppFilters.end(); aIt++)
 		delete aIt->second;
@@ -163,6 +174,30 @@ NotificationWindow::MessageReceived(BMessage* message)
 			_LoadSettings();
 			break;
 		}
+		case kRecentNotificationApps:
+		{
+			BMessage reply(B_REPLY);
+			for (const auto& app : fRecentApps) {
+				reply.AddString("signature", app.first);
+				reply.AddString("name", app.second);
+			}
+			message->SendReply(&reply);
+			break;
+		}
+
+		case kForgetNotificationApp:
+			_ForgetApp(message->GetString("signature", ""));
+			break;
+
+		case kRefreshCenter:
+			fRefreshPending = false;
+			_UpdateCenter();
+			break;
+
+		case kShowNotificationCenter:
+			_UpdateCenter(true);
+			break;
+
 		case kNotificationMessage:
 		{
 			if (!fShouldRun)
@@ -170,106 +205,188 @@ NotificationWindow::MessageReceived(BMessage* message)
 
 			BMessage reply(B_REPLY);
 			BNotification* notification = new BNotification(message);
-
-			if (notification->InitCheck() == B_OK) {
-				bigtime_t timeout;
-				if (message->FindInt64("timeout", &timeout) != B_OK)
-					timeout = fTimeout;
-				BString sourceSignature(notification->SourceSignature());
-				BString sourceName(notification->SourceName());
-
-				bool allow = false;
-				appfilter_t::iterator it = fAppFilters
-					.find(sourceSignature.String());
-
-				AppUsage* appUsage = NULL;
-				if (it == fAppFilters.end()) {
-					if (sourceSignature.Length() > 0
-						&& sourceName.Length() > 0) {
-						appUsage = new AppUsage(sourceName.String(),
-							sourceSignature.String(), true);
-						fAppFilters[sourceSignature.String()] = appUsage;
-						// TODO save back to settings file
-					}
-					allow = true;
-				} else {
-					appUsage = it->second;
-					allow = appUsage->Allowed();
-				}
-
-				if (allow) {
-					BMessenger shell("application/x-vnd.airOS-MobileShell");
-					if (shell.IsValid()) {
-						BMessage notice(*message), accepted;
-						notice.what = kMobileNotification;
-						notice.RemoveName("_icon");
-						notice.SetInt64("timeout", timeout);
-						if (shell.SendMessage(&notice, &accepted, 100000, 500000)
-								== B_OK && accepted.what == kMobileNotification) {
-							delete notification;
-							reply.AddInt32("error", B_OK);
-							message->SendReply(&reply);
-							break;
-						}
-					}
-					BString groupName(notification->Group());
-					appview_t::iterator aIt = fAppViews.find(groupName);
-					AppGroupView* group = NULL;
-					if (aIt == fAppViews.end()) {
-						group = new AppGroupView(this,
-							groupName == "" ? NULL : groupName.String());
-						fAppViews[groupName] = group;
-						GetLayout()->AddView(group);
-					} else
-						group = aIt->second;
-
-					NotificationView* view = new NotificationView(notification,
-						timeout, false, message);
-
-					group->AddInfo(view);
-
-					SetPosition();
-					_ShowHide();
-
-					reply.AddInt32("error", B_OK);
-				} else {
-					delete notification;
-					reply.AddInt32("error", B_NOT_ALLOWED);
-				}
-			} else {
+			if (notification->InitCheck() != B_OK) {
 				delete notification;
 				reply.what = B_MESSAGE_NOT_UNDERSTOOD;
 				reply.AddInt32("error", B_ERROR);
+			} else {
+				auto it = fAppFilters.find(BString(notification->SourceSignature()));
+				AppUsage* policy = it != fAppFilters.end() ? it->second : NULL;
+				if (policy != NULL && !policy->Allowed()) {
+					delete notification;
+					reply.AddInt32("error", B_NOT_ALLOWED);
+				} else {
+					_Deliver(*message, notification, policy);
+					reply.AddInt32("error", B_OK);
+				}
 			}
-
 			message->SendReply(&reply);
 			break;
 		}
-		case kRemoveGroupView:
+
+		case kExpireBanner:
+		case kFinishNotice:
 		{
-			AppGroupView* view = NULL;
-			if (message->FindPointer("view", (void**)&view) != B_OK)
-				return;
-
-			// It's possible that between sending this message, and us receiving
-			// it, the view has become used again, in which case we shouldn't
-			// delete it.
-			if (view->HasChildren())
-				return;
-
-			// this shouldn't happen
-			if (fAppViews.erase(view->Group()) < 1)
+			if (message->IsSourceRemote())
 				break;
+			int64 serial;
+			for (int32 i = 0; message->FindInt64("serial", i, &serial) == B_OK; i++) {
+				const NotificationEntry* entry = fHistory.Find(serial);
+				if (entry == NULL)
+					continue;
+				int32 button = message->GetInt32("button", -1);
+				if (button > 0 && !entry->archive.HasString("_buttons", button - 1))
+					continue;
 
-			view->RemoveSelf();
-			delete view;
-
+				_RemoveBanner(serial);
+				if (message->what == kExpireBanner)
+					fHistory.Expire(serial);
+				else
+					fHistory.Remove(serial, button, true, message->GetBool("center", false));
+			}
 			_ShowHide();
+			if (message->what == kExpireBanner)
+				_QueueRefresh();
+			else
+				_UpdateCenter();
 			break;
 		}
 		default:
 			BWindow::MessageReceived(message);
 	}
+}
+
+
+void
+NotificationWindow::_ForgetApp(const BString& signature)
+{
+	for (auto it = fRecentApps.begin(); it != fRecentApps.end(); ++it) {
+		if (it->first == signature) {
+			fRecentApps.erase(it);
+			return;
+		}
+	}
+}
+
+
+void
+NotificationWindow::_Deliver(BMessage& request, BNotification* notification,
+	const AppUsage* policy)
+{
+	BString signature(notification->SourceSignature());
+	BString name(notification->SourceName());
+	if (!signature.IsEmpty() && !name.IsEmpty()
+		&& signature.Length() < B_MIME_TYPE_LENGTH && name.Length() < B_FILE_NAME_LENGTH) {
+		_ForgetApp(signature);
+		fRecentApps.emplace_front(signature, name);
+		if (fRecentApps.size() > 50)
+			fRecentApps.pop_back();
+	}
+
+	bool banner = !fQuiet && (policy == NULL || policy->ShowBanner());
+	bool sound = !fQuiet && (policy == NULL || policy->PlaySound());
+	const int32 type = notification->Type();
+	if (sound && type >= B_INFORMATION_NOTIFICATION && type < B_PROGRESS_NOTIFICATION)
+		system_beep(kSoundNames[type]);
+
+	bigtime_t timeout = request.GetInt64("timeout", fTimeout);
+	BMessenger shell("application/x-vnd.airOS-MobileShell");
+	if (shell.IsValid()) {
+		BMessage notice(request), accepted;
+		notice.what = kMobileNotification;
+		notice.RemoveName("_icon");
+		notice.SetInt64("timeout", timeout);
+		notice.SetBool("show_banner", banner);
+		if (shell.SendMessage(&notice, &accepted, 100000, 500000) == B_OK
+			&& accepted.what == kMobileNotification) {
+			delete notification;
+			return;
+		}
+	}
+
+	int64 retired;
+	int32 previous;
+	const NotificationEntry& entry = fHistory.Add(request, &retired, &previous);
+	if (sound && type == B_PROGRESS_NOTIFICATION
+		&& previous != (int)(notification->Progress() * 100))
+		system_beep(kSoundNames[type]);
+
+	if (banner) {
+		group_key key(notification->SourceSignature(), notification->Group());
+		AppGroupView*& group = fAppViews[key];
+		if (group == NULL) {
+			group = new AppGroupView(key.second.IsEmpty() ? NULL : key.second.String());
+			GetLayout()->AddView(group);
+		}
+		group->AddInfo(new NotificationView(notification, timeout, entry.serial, request));
+	} else
+		delete notification;
+
+	// Insert first to preserve the group's position and collapsed state.
+	if (retired >= 0)
+		_RemoveBanner(retired);
+	if (banner)
+		SetPosition();
+	_ShowHide();
+	_QueueRefresh();
+}
+
+
+void
+NotificationWindow::_RemoveBanner(int64 serial)
+{
+	for (auto it = fAppViews.begin(); it != fAppViews.end(); ++it) {
+		AppGroupView* group = it->second;
+		if (!group->RemoveInfo(serial))
+			continue;
+		if (!group->HasChildren()) {
+			fAppViews.erase(it);
+			group->RemoveSelf();
+			delete group;
+		}
+		return;
+	}
+}
+
+
+// Coalesce bursts of progress updates before rebuilding a visible list.
+void
+NotificationWindow::_QueueRefresh()
+{
+	if (fCenter == NULL || fRefreshPending)
+		return;
+	BMessage request(kRefreshCenter);
+	fRefreshPending = BMessageRunner::StartSending(this, &request, 100000, 1) == B_OK;
+}
+
+
+void
+NotificationWindow::_UpdateCenter(bool show)
+{
+	if (fCenter == NULL) {
+		if (!show)
+			return;
+		fCenter = new NotificationCenterWindow(BMessenger(this));
+		fCenter->Run();
+	}
+	if (fCenter->LockWithTimeout(show ? 100000 : 0) != B_OK) {
+		if (show)
+			PostMessage(kShowNotificationCenter);
+		else
+			_QueueRefresh();
+		return;
+	}
+
+	if (show || !fCenter->IsHidden())
+		fCenter->Refresh(fHistory.Items(), fQuiet);
+	if (show) {
+		fCenter->SetWorkspaces(B_CURRENT_WORKSPACE);
+		if (fCenter->IsHidden())
+			fCenter->Show();
+		else
+			fCenter->Activate();
+	}
+	fCenter->Unlock();
 }
 
 
@@ -290,8 +407,9 @@ NotificationWindow::Width()
 void
 NotificationWindow::_ShowHide()
 {
-	if (fAppViews.empty() && !IsHidden()) {
-		Hide();
+	if (fAppViews.empty()) {
+		if (!IsHidden())
+			Hide();
 		return;
 	}
 
@@ -393,11 +511,13 @@ NotificationWindow::_LoadSettings(bool startMonitor)
 	path.Append(kSettingsFile);
 
 	BFile file(path.Path(), B_READ_ONLY | B_CREATE_FILE);
-	settings.Unflatten(&file);
+	if (settings.Unflatten(&file) != B_OK && !startMonitor)
+		return;
 
 	_LoadGeneralSettings(settings);
 	_LoadDisplaySettings(settings);
 	_LoadAppFilters(settings);
+	_UpdateCenter();
 
 	if (startMonitor) {
 		node_ref nref;
@@ -418,6 +538,10 @@ NotificationWindow::_LoadSettings(bool startMonitor)
 void
 NotificationWindow::_LoadAppFilters(BMessage& settings)
 {
+	for (auto& filter : fAppFilters)
+		delete filter.second;
+	fAppFilters.clear();
+
 	type_code type;
 	int32 count = 0;
 
@@ -426,9 +550,8 @@ NotificationWindow::_LoadAppFilters(BMessage& settings)
 
 	for (int32 i = 0; i < count; i++) {
 		AppUsage* app = new AppUsage();
-		if (settings.FindFlat("app_usage", i, app) == B_OK)
-			fAppFilters[app->Signature()] = app;
-		else
+		if (settings.FindFlat("app_usage", i, app) != B_OK
+			|| !fAppFilters.emplace(app->Signature(), app).second)
 			delete app;
 	}
 }
@@ -437,6 +560,7 @@ NotificationWindow::_LoadAppFilters(BMessage& settings)
 void
 NotificationWindow::_LoadGeneralSettings(BMessage& settings)
 {
+	fQuiet = settings.GetBool(kQuietName, false);
 	if (settings.FindBool(kAutoStartName, &fShouldRun) == B_OK) {
 		if (fShouldRun == false) {
 			// We should not start. Quit the app!

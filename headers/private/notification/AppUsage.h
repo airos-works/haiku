@@ -38,10 +38,19 @@ public:
 			bool						Allowed();
 			void						SetAllowed(bool allow);
 
+			bool						ShowBanner() const { return fBanner; }
+			bool						PlaySound() const { return fSound; }
+			void						SetBanner(bool show) { fBanner = show; }
+			void						SetSound(bool play) { fSound = play; }
+
 private:
+			void						_Archive(BMessage& msg) const;
+
 			BString						fAppName;
 			BString						fSignature;
 			bool						fAllow;
+			bool						fBanner = true;
+			bool						fSound = true;
 };
 
 #endif	// _APP_USAGE_H

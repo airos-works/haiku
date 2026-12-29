@@ -26,9 +26,11 @@ Application MobileShell :
 	TaskSwitcher.cpp
 	Theme.cpp
 	WindowTracker.cpp
-	: be neural media bnetapi network translation [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	: be libnotification.a neural media bnetapi network translation [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 	: MobileShell.rdef
 ;
+
+Depends MobileShell : libnotification.a ;
 
 SEARCH on [ FGristFiles AudioDevices.cpp ]
 	+= [ FDirName $(HAIKU_TOP) src bin desklink ] ;

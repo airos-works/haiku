@@ -6,6 +6,8 @@
 #ifndef _APPS_VIEW_H
 #define _APPS_VIEW_H
 
+#include <set>
+
 #include <FilePanel.h>
 #include <ColumnListView.h>
 #include <View.h>
@@ -57,8 +59,8 @@ public:
 
 			// For the touch layout (PrefletWinMobile.cpp)
 			const appusage_t&	Applications() const { return fAppFilters; }
-			void				SetAllowed(const char* signature,
-									bool allowed);
+			void				SetDelivery(const char* signature, bool allowed,
+									bool banner, bool sound);
 			void				RemoveApplication(const char* signature);
 			void				AddApplication();
 
@@ -71,11 +73,14 @@ private:
 			void				_PopulateApplications();
 
 			appusage_t			fAppFilters;
+			std::set<BString>	fDiscovered;
 			AppRefFilter*		fPanelFilter;
 			BFilePanel*			fAddAppPanel;
 			BButton*			fAddButton;
 			BButton*			fRemoveButton;
 			BCheckBox*			fMuteAll;
+			BCheckBox*			fBanner;
+			BCheckBox*			fSound;
 			BColumnListView*	fApplications;
 			AppRow*				fSelectedRow;
 			BStringColumn*		fAppCol;

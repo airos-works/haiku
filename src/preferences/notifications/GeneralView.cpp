@@ -42,6 +42,7 @@
 #define B_TRANSLATION_CONTEXT "GeneralView"
 
 const uint32 kToggleNotifications = '_TSR';
+const uint32 kQuietChanged = 'nDnd';
 const uint32 kWidthChanged = '_WIC';
 const uint32 kTimeoutChanged = '_TIC';
 const uint32 kPositionChanged = '_NPC';
@@ -75,6 +76,9 @@ GeneralView::GeneralView(SettingsHost* host)
 		new BMessage(kToggleNotifications));
 	BBox* box = new BBox("box");
 	box->SetLabel(fNotificationBox);
+	fQuiet = new BCheckBox("quiet", B_TRANSLATE("Do Not Disturb"),
+		new BMessage(kQuietChanged));
+	fQuiet->SetToolTip(B_TRANSLATE("Keep notifications without banners or sounds."));
 
 	// Window width
 	float ratio = be_plain_font->Size() / 12.f;
@@ -128,6 +132,7 @@ GeneralView::GeneralView(SettingsHost* host)
 
 	box->AddChild(BLayoutBuilder::Group<>(B_VERTICAL)
 		.SetInsets(B_USE_DEFAULT_SPACING)
+		.Add(fQuiet)
 		.Add(fWidthSlider)
 		.Add(fDurationSlider)
 		.Add(positionField)
@@ -146,6 +151,7 @@ GeneralView::AttachedToWindow()
 {
 	BView::AttachedToWindow();
 	fNotificationBox->SetTarget(this);
+	fQuiet->SetTarget(this);
 	fWidthSlider->SetTarget(this);
 	fDurationSlider->SetTarget(this);
 	fPositionMenu->SetTargetForItems(this);
@@ -162,6 +168,10 @@ GeneralView::MessageReceived(BMessage* msg)
 			_EnableControls();
 			break;
 		}
+		case kQuietChanged:
+			SettingsPane::SettingsChanged(false);
+			break;
+
 		case kWidthChanged: {
 			SettingsPane::SettingsChanged(true);
 			break;
@@ -192,6 +202,7 @@ GeneralView::MessageReceived(BMessage* msg)
 status_t
 GeneralView::Load(BMessage& settings)
 {
+	fOriginalQuiet = settings.GetBool(kQuietName, false);
 	bool autoStart = settings.GetBool(kAutoStartName, true);
 	fNotificationBox->SetValue(autoStart ? B_CONTROL_ON : B_CONTROL_OFF);
 
@@ -228,6 +239,7 @@ GeneralView::Save(BMessage& settings)
 {
 	bool autoStart = (fNotificationBox->Value() == B_CONTROL_ON);
 	settings.AddBool(kAutoStartName, autoStart);
+	settings.AddBool(kQuietName, Quiet());
 
 	int32 timeout = fDurationSlider->Value();
 	settings.AddInt32(kTimeoutName, timeout);
@@ -247,6 +259,7 @@ GeneralView::Save(BMessage& settings)
 status_t
 GeneralView::Revert()
 {
+	fQuiet->SetValue(fOriginalQuiet);
 	fDurationSlider->SetValue(fOriginalTimeout);
 	_SetTimeoutLabel(fOriginalTimeout);
 	
@@ -265,6 +278,9 @@ GeneralView::Revert()
 bool
 GeneralView::RevertPossible()
 {
+	if (Quiet() != fOriginalQuiet)
+		return true;
+
 	int32 timeout = fDurationSlider->Value();
 	if (fOriginalTimeout != timeout)
 		return true;
@@ -283,6 +299,7 @@ GeneralView::RevertPossible()
 status_t
 GeneralView::Defaults()
 {
+	fQuiet->SetValue(B_CONTROL_OFF);
 	fDurationSlider->SetValue(kDefaultTimeout);
 	_SetTimeoutLabel(kDefaultTimeout);
 
@@ -301,6 +318,9 @@ GeneralView::Defaults()
 bool
 GeneralView::DefaultsPossible()
 {
+	if (Quiet())
+		return true;
+
 	int32 timeout = fDurationSlider->Value();
 	if (kDefaultTimeout != timeout)
 		return true;
@@ -336,6 +356,14 @@ GeneralView::SetNotificationsEnabled(bool enabled)
 	fNotificationBox->SetValue(enabled ? B_CONTROL_ON : B_CONTROL_OFF);
 	BMessage message(kToggleNotifications);
 	MessageReceived(&message);
+}
+
+
+void
+GeneralView::SetQuiet(bool quiet)
+{
+	fQuiet->SetValue(quiet);
+	SettingsPane::SettingsChanged(false);
 }
 
 
@@ -394,6 +422,7 @@ void
 GeneralView::_EnableControls()
 {
 	bool enabled = fNotificationBox->Value() == B_CONTROL_ON;
+	fQuiet->SetEnabled(enabled);
 	fWidthSlider->SetEnabled(enabled);
 	fDurationSlider->SetEnabled(enabled);
 	BMenuItem* item = fPositionMenu->ItemAt(

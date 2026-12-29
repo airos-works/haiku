@@ -23,11 +23,11 @@ typedef std::vector<NotificationView*> infoview_t;
 
 class AppGroupView : public BGroupView {
 public:
-								AppGroupView(const BMessenger& messenger, const char* label);
+								AppGroupView(const char* label);
 
 	virtual	void				Draw(BRect updateRect);
 	virtual	void				MouseDown(BPoint point);
-	virtual	void				MessageReceived(BMessage* msg);
+			bool				RemoveInfo(int64 serial);
 
 			bool				HasChildren();
 			int32				ChildrenCount();
@@ -43,7 +43,6 @@ public:
 
 private:
 			BString				fLabel;
-			BMessenger			fMessenger;
 			infoview_t			fInfo;
 			bool				fCollapsed;
 			BRect				fCloseRect;
