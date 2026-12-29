@@ -14,6 +14,7 @@
 
 #include <AppFileInfo.h>
 #include <NotificationHistory.h>
+#include <NotificationQuietMode.h>
 #include <Path.h>
 #include <String.h>
 #include <Window.h>
@@ -68,7 +69,7 @@ private:
 			std::list<std::pair<BString, BString> > fRecentApps;
 			NotificationHistory		fHistory;
 			NotificationCenterWindow* fCenter;
-			bool					fQuiet;
+			NotificationQuietMode	fQuiet;
 			bool					fRefreshPending;
 			appview_t				fAppViews;
 			appfilter_t				fAppFilters;

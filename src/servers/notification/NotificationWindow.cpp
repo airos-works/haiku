@@ -97,7 +97,6 @@ NotificationWindow::NotificationWindow()
 		| B_NOT_RESIZABLE | B_NOT_MOVABLE | B_AUTO_UPDATE_SIZE_LIMITS,
 		B_ALL_WORKSPACES),
 	fCenter(NULL),
-	fQuiet(false),
 	fRefreshPending(false),
 	fWidth(0),
 	fShouldRun(true)
@@ -174,6 +173,11 @@ NotificationWindow::MessageReceived(BMessage* message)
 			_LoadSettings();
 			break;
 		}
+		case kQuietDeadline:
+			if (fQuiet.CheckDeadline(this))
+				_UpdateCenter();
+			break;
+
 		case kRecentNotificationApps:
 		{
 			BMessage reply(B_REPLY);
@@ -283,8 +287,9 @@ NotificationWindow::_Deliver(BMessage& request, BNotification* notification,
 			fRecentApps.pop_back();
 	}
 
-	bool banner = !fQuiet && (policy == NULL || policy->ShowBanner());
-	bool sound = !fQuiet && (policy == NULL || policy->PlaySound());
+	bool quiet = fQuiet.Active();
+	bool banner = !quiet && (policy == NULL || policy->ShowBanner());
+	bool sound = !quiet && (policy == NULL || policy->PlaySound());
 	const int32 type = notification->Type();
 	if (sound && type >= B_INFORMATION_NOTIFICATION && type < B_PROGRESS_NOTIFICATION)
 		system_beep(kSoundNames[type]);
@@ -395,7 +400,7 @@ NotificationWindow::_UpdateCenter(bool show)
 	}
 
 	if (show || !fCenter->IsHidden())
-		fCenter->Refresh(fHistory.Items(), fQuiet);
+		fCenter->Refresh(fHistory.Items(), fQuiet.Active());
 	if (show) {
 		fCenter->SetWorkspaces(B_CURRENT_WORKSPACE);
 		if (fCenter->IsHidden())
@@ -577,7 +582,7 @@ NotificationWindow::_LoadAppFilters(BMessage& settings)
 void
 NotificationWindow::_LoadGeneralSettings(BMessage& settings)
 {
-	fQuiet = settings.GetBool(kQuietName, false);
+	fQuiet.Set(NotificationQuietMode::Read(settings), this);
 	if (settings.FindBool(kAutoStartName, &fShouldRun) == B_OK) {
 		if (fShouldRun == false) {
 			// We should not start. Quit the app!

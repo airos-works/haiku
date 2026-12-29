@@ -18,6 +18,8 @@
 #include <StringView.h>
 #include <TextControl.h>
 
+#include <notification/NotificationQuietMode.h>
+
 #include "SettingsPane.h"
 
 
@@ -41,7 +43,9 @@ public:
 			// of the controls, changed as the controls change them.
 			bool			NotificationsEnabled() const;
 			void			SetNotificationsEnabled(bool enabled);
-			bool			Quiet() const { return fQuiet->Value() == B_CONTROL_ON; }
+			bool			Quiet() const { return fQuietMode.Active(); }
+			BString			QuietLabel() const;
+			void			PauseOneHour();
 			void			SetQuiet(bool quiet);
 			int32			Timeout() const;
 			void			SetTimeout(int32 seconds);
@@ -55,7 +59,9 @@ public:
 private:
 		BCheckBox*			fNotificationBox;
 		BCheckBox*			fQuiet;
-		bool				fOriginalQuiet;
+		BButton*			fPause;
+		NotificationQuietMode fQuietMode;
+		int64				fOriginalQuiet;
 		BSlider*			fDurationSlider;
 		BSlider*			fWidthSlider;
 		BPopUpMenu*			fPositionMenu;
@@ -68,6 +74,7 @@ private:
 		uint32				fNewPosition;
 
 		void				_EnableControls();
+		void				_UpdateQuiet();
 		void				_SetTimeoutLabel(int32 value);
 		bool				_IsServerRunning();
 };

@@ -3,6 +3,7 @@
  */
 #include <AppUsage.h>
 #include <NotificationHistory.h>
+#include <NotificationQuietMode.h>
 
 #include <stdio.h>
 #include <vector>
@@ -90,6 +91,14 @@ main()
 	CHECK(loaded.Unflatten(app.TypeCode(), buffer.data(), buffer.size()) == B_OK);
 	CHECK(!loaded.Allowed() && loaded.ShowBanner() && loaded.PlaySound());
 	CHECK(loaded.ShowPreview() && !loaded.Persistent());
+	BMessage pause;
+	pause.AddInt64("quiet_until", 4600);
+	CHECK(NotificationQuietMode::Read(pause, 1000) == 4600);
+	CHECK(NotificationQuietMode::Read(pause, 4599) == 4600);
+	CHECK(NotificationQuietMode::Read(pause, 4600) == 0);
+	CHECK(NotificationQuietMode::Read(pause, 5600) == 0);
+	pause.AddBool(kQuietName, true);
+	CHECK(NotificationQuietMode::Read(pause, 5600) == B_INFINITE_TIMEOUT);
 	puts("Notification history and settings passed");
 	return 0;
 }

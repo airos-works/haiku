@@ -46,9 +46,16 @@ it as usual. Replacement, eviction and clearing still work. MobileShell
 shows one banner at a time, so a newer banner can take its place and
 opening the drawer hides it. Swipe dismissal still offers a timed Undo.
 
-Do Not Disturb stays on until you turn it off. It preserves individual
-app settings. It does not dismiss existing notifications. The master
-**Enable notifications** switch controls the service itself.
+For a temporary pause, choose **For one hour** on the desktop or
+**Pause for one hour** on mobile. The Do Not Disturb label shows the
+local end time. Reopening preferences or restarting the service keeps
+the original deadline. New notifications resume their usual behavior
+at the deadline. Items received quietly remain in history.
+
+Turning on the Do Not Disturb switch directly keeps it on until you
+turn it off. Turn the switch off to end either kind of pause early.
+Both modes preserve app settings and leave existing banners in place.
+The master **Enable notifications** switch controls the service itself.
 
 These controls cover a subset of [macOS notification settings](https://support.apple.com/en-ca/guide/mac-help/-mh40583/mac).
 Scheduled Focus modes, lock-screen preview rules and cross-device

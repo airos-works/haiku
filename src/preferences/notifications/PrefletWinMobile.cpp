@@ -49,6 +49,7 @@ static const uint32 kMobileBanner = 'mnBa';
 static const uint32 kMobileSound = 'mnSo';
 static const uint32 kMobilePreview = 'mnPv';
 static const uint32 kMobilePersistent = 'mnKe';
+static const uint32 kMobilePause = 'mnHr';
 static const uint32 kMobileQuiet = 'mnDn';
 static const uint32 kMobileRemove = 'mnRm';		// "signature"
 static const uint32 kMobileAdd = 'mnAd';
@@ -191,9 +192,13 @@ PrefletWin::_BuildPage(ListPage* page)
 	AddSwitch(table, B_TRANSLATE("Enable notifications"), NULL, enabled,
 		new BMessage(kMobileEnable));
 	if (enabled) {
-		AddSwitch(table, B_TRANSLATE("Do Not Disturb"),
+		AddSwitch(table, general->QuietLabel(),
 			B_TRANSLATE("Keep notifications without banners or sounds"),
 			general->Quiet(), new BMessage(kMobileQuiet));
+		if (!general->Quiet()) {
+			AddLinkRow(table, B_TRANSLATE("Pause for one hour"), NULL,
+				new BMessage(kMobilePause), B_ROW_NO_ACCESSORY);
+		}
 		AddHeader(table, B_TRANSLATE("Style"));
 		BMessage* message = new BMessage(kMobileOpen);
 		message->AddString("page", "duration");
@@ -301,6 +306,10 @@ PrefletWin::_MobileMessage(BMessage* message)
 			fMobile->Back(fMobile->TopPage());
 			return true;
 		}
+
+		case kMobilePause:
+			general->PauseOneHour();
+			return true;
 
 		case kMobileQuiet:
 			general->SetQuiet(!general->Quiet());

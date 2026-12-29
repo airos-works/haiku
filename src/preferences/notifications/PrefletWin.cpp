@@ -102,6 +102,12 @@ PrefletWin::MessageReceived(BMessage* msg)
 		return;
 
 	switch (msg->what) {
+		case kQuietDeadline:
+			fDefaults->SetEnabled(_DefaultsPossible());
+			fRevert->SetEnabled(_RevertPossible());
+			_RefreshMobile();
+			break;
+
 		case kShowNotificationCenter:
 			if (BMessenger(kNotificationServerSignature).SendMessage(
 					kShowNotificationCenter) != B_OK) {
