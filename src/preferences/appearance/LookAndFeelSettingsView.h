@@ -38,6 +38,7 @@ public:
 			void				Revert();
 
 			// for the touch layout (AppearanceMobile.cpp)
+			BPopUpMenu*			ThemeMenu() const { return fThemeMenu; }
 			BPopUpMenu*			DecorMenu() const { return fDecorMenu; }
 			BPopUpMenu*			ControlLookMenu() const
 									{ return fControlLookMenu; }
@@ -59,6 +60,7 @@ private:
 
 private:
 			DecorInfoUtility	fDecorUtility;
+			BPopUpMenu*			fThemeMenu;
 
 			BButton*			fDecorInfoButton;
 			BMenuField*			fDecorMenuField;

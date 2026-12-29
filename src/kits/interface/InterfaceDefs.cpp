@@ -46,6 +46,7 @@
 #include <InputServerTypes.h>
 #include <input_globals.h>
 #include <InterfacePrivate.h>
+#include <UITheme.h>
 #include <pr_server.h>
 #include <ServerProtocol.h>
 #include <ServerReadOnlyMemory.h>
@@ -1362,6 +1363,19 @@ ui_color(color_which which)
 }
 
 
+uint8
+BPrivate::ui_theme()
+{
+	if (be_app != NULL) {
+		server_read_only_memory* shared
+			= BApplication::Private::ServerReadOnlyMemory();
+		if (shared != NULL && shared->ui_theme < kThemeCount)
+			return shared->ui_theme;
+	}
+	return kDefaultTheme;
+}
+
+
 bool
 ui_dark_mode()
 {
@@ -1489,6 +1503,9 @@ set_ui_colors(const BMessage* colors)
 		return;
 
 	desktop.Attach<color_which>(B_NO_COLOR);
+	uint8 theme;
+	if (colors->FindUInt8(BPrivate::kThemeField, &theme) == B_OK)
+		desktop.Attach<uint8>(theme);
 	desktop.Flush();
 }
 

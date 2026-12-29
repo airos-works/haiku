@@ -60,6 +60,7 @@ private:
 };
 
 
+static const uint32 kMsgSetTheme = 'thme';
 static const int32 kMsgUpdate = 'updt';
 static const uint32 kMsgSetDefaults = 'dflt';
 static const uint32 kMsgRevert = 'rvrt';

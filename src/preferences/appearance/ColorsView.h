@@ -41,6 +41,8 @@ public:
 	virtual	void				MessageReceived(BMessage *msg);
 
 			void				LoadSettings();
+			void				SetTheme(uint8 theme);
+			uint8				CurrentTheme() const;
 
 			void				SetDefaults();
 			void				Revert();
@@ -59,7 +61,7 @@ public:
 
 private:
 			void				_CreateItems();
-			void				_UpdatePreviews(const BMessage& colors);
+			void				_UpdatePreviews();
 
 			void				_SetColor(int32 index, rgb_color color);
 			void				_SetColor(color_which which, rgb_color color);

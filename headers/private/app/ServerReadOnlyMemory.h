@@ -27,6 +27,8 @@ struct server_read_only_memory {
 		// frame buffer pixels per logical pixel, see BScreen::DeviceScale()
 	bool		dark_mode;
 		// the dark palette is in use, see ui_dark_mode()
+	uint8		ui_theme;
+		// Occupies padding so font_generation stays at its existing offset.
 	int32		font_generation;
 		// Changes whenever the width of a string in some font, size and
 		// spacing may have: fonts were installed or removed, the hinting

@@ -75,6 +75,7 @@ public:
 
 			rgb_color			UIColor(color_which which) const;
 			bool				DarkMode() const;
+			uint8				UITheme() const;
 
 			bool				SubpixelAntialiasing() const;
 			bool				CompositedDesktop() const;

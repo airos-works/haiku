@@ -49,6 +49,7 @@
 #include <PrivateScreen.h>
 #include <ServerProtocol.h>
 #include <ServerReadOnlyMemory.h>
+#include <UITheme.h>
 #include <ViewPrivate.h>
 #include <WindowInfo.h>
 #include <driver_settings.h>
@@ -3788,13 +3789,21 @@ Desktop::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				color_which which = B_NO_COLOR;
 				rgb_color color;
 
-				do {
-					if (link.Read<color_which>(&which) != B_OK
-						|| link.Read<rgb_color>(&color) != B_OK)
+				while (link.Read<color_which>(&which) == B_OK) {
+					if (which == B_NO_COLOR) {
+						// An optional style follows the color map.
+						uint8 theme;
+						if (link.Read<uint8>(&theme) == B_OK
+							&& theme < BPrivate::kThemeCount) {
+							fPendingColors.SetUInt8(BPrivate::kThemeField, theme);
+						}
+						break;
+					}
+					if (link.Read<rgb_color>(&color) != B_OK)
 						break;
 
 					fPendingColors.SetColor(ui_color_name(which), color);
-				} while (which != B_NO_COLOR);
+				}
 			}
 
 			_FlushPendingColors();

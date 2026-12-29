@@ -12,6 +12,7 @@
 
 #include "LookAndFeelSettingsView.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -33,14 +34,15 @@
 #include <PathFinder.h>
 #include <PopUpMenu.h>
 #include <ScrollBar.h>
-#include <StringView.h>
 #include <Size.h>
 #include <Slider.h>
 #include <SpaceLayoutItem.h>
 #include <StringView.h>
 #include <TextView.h>
+#include <UITheme.h>
 
 #include "AppearanceWindow.h"
+#include "Colors.h"
 #include "FakeScrollBar.h"
 
 
@@ -61,6 +63,65 @@ static const int32 kMsgArrowStyleSingle = 'mass';
 static const int32 kMsgArrowStyleDouble = 'masd';
 
 static const bool kDefaultDoubleScrollBarArrowsSetting = false;
+
+
+// Show a sample of the current mode's palette beside each name.
+class ThemeItem : public BMenuItem {
+public:
+	ThemeItem(const char* name, uint8 theme)
+		:
+		BMenuItem(name, new BMessage(kMsgSetTheme)),
+		fTheme(theme)
+	{
+		Message()->AddUInt8("theme", theme);
+	}
+
+	virtual void GetContentSize(float* width, float* height)
+	{
+		BMenuItem::GetContentSize(width, height);
+		if (width != NULL)
+			*width += 5 * _Size();
+	}
+
+	virtual void DrawContent()
+	{
+		BMessage colors;
+		if (fTheme == BPrivate::kThemeCount)
+			get_current_colors(&colors);
+		else
+			get_theme_colors(fTheme, colors);
+		const color_which sample[] = {
+			B_WINDOW_TAB_COLOR, B_PANEL_BACKGROUND_COLOR,
+			B_STATUS_BAR_COLOR, B_PANEL_TEXT_COLOR
+		};
+		float size = _Size();
+		BPoint start = ContentLocation();
+		float top = floorf((Frame().top + Frame().bottom - size + 1) / 2);
+		BRect rect(start.x, top, start.x + size - 1, top + size - 1);
+		Menu()->PushState();
+		for (size_t i = 0; i < B_COUNT_OF(sample); i++) {
+			rgb_color color = colors.GetColor(ui_color_name(sample[i]), ui_color(sample[i]));
+			if (!IsEnabled() && !IsMarked())
+				color = disable_color(color, Menu()->LowColor());
+			Menu()->SetHighColor(color);
+			Menu()->FillRect(rect);
+			rect.OffsetBy(size, 0);
+		}
+		Menu()->PopState();
+		Menu()->MovePenTo(start.x + 5 * size, start.y);
+		BMenuItem::DrawContent();
+	}
+
+private:
+	float _Size() const
+	{
+		BFont font;
+		Menu()->GetFont(&font);
+		return ceilf(font.Size());
+	}
+
+	uint8 fTheme;
+};
 
 
 //	#pragma mark - LookAndFeelSettingsView
@@ -85,6 +146,18 @@ LookAndFeelSettingsView::LookAndFeelSettingsView(const char* name)
 {
 	fCurrentDecor = fDecorUtility.CurrentDecorator()->ShortcutName();
 	fSavedDecor = fCurrentDecor;
+
+	fThemeMenu = new BPopUpMenu(B_TRANSLATE("Theme"));
+	fThemeMenu->AddItem(new ThemeItem(B_TRANSLATE("Default"), BPrivate::kDefaultTheme));
+	fThemeMenu->AddItem(new ThemeItem(B_TRANSLATE("Bubblegum"), BPrivate::kBubblegumTheme));
+	fThemeMenu->AddItem(new ThemeItem(B_TRANSLATE("Arcade"), BPrivate::kArcadeTheme));
+	fThemeMenu->AddItem(new ThemeItem(B_TRANSLATE("Folio"), BPrivate::kFolioTheme));
+	fThemeMenu->AddItem(new ThemeItem(B_TRANSLATE("Harbour"), BPrivate::kHarbourTheme));
+	BMenuItem* custom = new ThemeItem(B_TRANSLATE("Custom"), BPrivate::kThemeCount);
+	custom->SetEnabled(false);
+	fThemeMenu->AddItem(custom);
+	BMenuField* themeField = new BMenuField("theme", B_TRANSLATE("Theme:"), fThemeMenu);
+	themeField->SetToolTip(B_TRANSLATE("Applies to the current light or dark appearance"));
 
 	// Decorator menu
 	_BuildDecorMenu();
@@ -140,15 +213,17 @@ LookAndFeelSettingsView::LookAndFeelSettingsView(const char* name)
 
 	// control layout
 	BLayoutBuilder::Grid<>(this, B_USE_DEFAULT_SPACING, B_USE_DEFAULT_SPACING)
-		.Add(fDecorMenuField->CreateLabelLayoutItem(), 0, 0)
-		.Add(fDecorMenuField->CreateMenuBarLayoutItem(), 1, 0)
-		.Add(fDecorInfoButton, 2, 0)
-		.Add(fControlLookMenuField->CreateLabelLayoutItem(), 0, 1)
-		.Add(fControlLookMenuField->CreateMenuBarLayoutItem(), 1, 1)
-		.Add(fControlLookInfoButton, 2, 1)
-		.Add(scrollBarLabel, 0, 2)
-		.Add(arrowStyleBox, 1, 2)
-		.AddGlue(0, 3)
+		.Add(themeField->CreateLabelLayoutItem(), 0, 0)
+		.Add(themeField->CreateMenuBarLayoutItem(), 1, 0)
+		.Add(fDecorMenuField->CreateLabelLayoutItem(), 0, 1)
+		.Add(fDecorMenuField->CreateMenuBarLayoutItem(), 1, 1)
+		.Add(fDecorInfoButton, 2, 1)
+		.Add(fControlLookMenuField->CreateLabelLayoutItem(), 0, 2)
+		.Add(fControlLookMenuField->CreateMenuBarLayoutItem(), 1, 2)
+		.Add(fControlLookInfoButton, 2, 2)
+		.Add(scrollBarLabel, 0, 3)
+		.Add(arrowStyleBox, 1, 3)
+		.AddGlue(0, 4)
 		.SetInsets(B_USE_WINDOW_SPACING);
 
 	// TODO : Decorator Preview Image?
@@ -168,6 +243,7 @@ LookAndFeelSettingsView::AttachedToWindow()
 	if (Parent() == NULL)
 		SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 
+	fThemeMenu->SetTargetForItems(Window());
 	fDecorMenu->SetTargetForItems(this);
 	fDecorInfoButton->SetTarget(this);
 	fControlLookMenu->SetTargetForItems(this);

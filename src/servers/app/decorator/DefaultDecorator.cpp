@@ -37,6 +37,7 @@
 #include <StackOrHeapArray.h>
 #include <View.h>
 
+#include <UITheme.h>
 #include <WindowPrivate.h>
 
 #include "BitmapDrawingEngine.h"
@@ -205,6 +206,14 @@ DefaultDecorator::GetComponentColors(Component component, uint8 highlight,
 			} else {
 				_colors[COLOR_BUTTON] = fNonFocusTabColor;
 				_colors[COLOR_BUTTON_LIGHT] = fNonFocusTabColorLight;
+			}
+			if (_colors[COLOR_BUTTON].IsDark()) {
+				Desktop* desktop = GetDesktop();
+				if (desktop != NULL && DesktopSettings(desktop).UITheme() != BPrivate::kDefaultTheme) {
+					rgb_color ink = tab && tab->buttonFocus ? fFocusTextColor : fNonFocusTextColor;
+					_colors[COLOR_BUTTON] = mix_color(_colors[COLOR_BUTTON], ink, 120);
+					_colors[COLOR_BUTTON_LIGHT] = mix_color(_colors[COLOR_BUTTON], ink, 90);
+				}
 			}
 			break;
 
@@ -749,8 +758,47 @@ DefaultDecorator::_DrawTab(Decorator::Tab* tab, BRect invalid)
 	// fill
 	BGradientLinear gradient;
 	gradient.SetStart(tabRect.LeftTop());
-	gradient.AddColor(colors[COLOR_TAB_LIGHT], 0);
-	gradient.AddColor(colors[COLOR_TAB], 255);
+	// Keep the capture indicator and stacking feedback in their own colors.
+	Desktop* desktop = GetDesktop();
+	uint8 theme = BPrivate::kDefaultTheme;
+	if (desktop != NULL && tab->buttonFocus && !tab->isCaptured && !tab->isHighlighted)
+		theme = DesktopSettings(desktop).UITheme();
+
+	rgb_color base = colors[COLOR_TAB];
+	switch (theme) {
+		case BPrivate::kBubblegumTheme:
+			// A bright reflection across the top of the lacquer.
+			gradient.AddColor(colors[COLOR_TAB_LIGHT], 0);
+			gradient.AddColor(colors[COLOR_TAB_BEVEL], 105);
+			gradient.AddColor(base, 110);
+			gradient.AddColor(colors[COLOR_TAB_SHADOW], 255);
+			break;
+
+		case BPrivate::kArcadeTheme:
+			// A split tone with a narrow cyan scan line.
+			gradient.AddColor(mix_color(base, make_color(255, 56, 184), 85), 0);
+			gradient.AddColor(base, 128);
+			gradient.AddColor(colors[COLOR_TAB_SHADOW], 129);
+			gradient.AddColor(colors[COLOR_TAB_SHADOW], 230);
+			gradient.AddColor(make_color(75, 255, 234), 231);
+			gradient.AddColor(make_color(75, 255, 234), 255);
+			break;
+
+		case BPrivate::kFolioTheme:
+			gradient.AddColor(base, 0);
+			gradient.AddColor(base, 255);
+			break;
+
+		case BPrivate::kHarbourTheme:
+			gradient.AddColor(mix_color(base, fFocusFrameColor, 55), 0);
+			gradient.AddColor(base, 255);
+			break;
+
+		default:
+			gradient.AddColor(colors[COLOR_TAB_LIGHT], 0);
+			gradient.AddColor(base, 255);
+			break;
+	}
 
 	if (tab->look != kLeftTitledWindowLook) {
 		gradient.SetEnd(tabRect.LeftBottom());

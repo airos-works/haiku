@@ -15,7 +15,10 @@
 #include <Catalog.h>
 #include <LayoutBuilder.h>
 #include <Locale.h>
+#include <MenuItem.h>
 #include <Messenger.h>
+#include <PopUpMenu.h>
+#include <UITheme.h>
 #include <SeparatorView.h>
 #include <TabView.h>
 
@@ -98,6 +101,16 @@ AppearanceWindow::MessageReceived(BMessage *message)
 		return;
 
 	switch (message->what) {
+		case kMsgSetTheme:
+		{
+			uint8 theme;
+			if (message->FindUInt8("theme", &theme) == B_OK
+				&& theme < BPrivate::kThemeCount) {
+				fColorsView->SetTheme(theme);
+			}
+			break;
+		}
+
 		case kMsgUpdate:
 			_UpdateButtons();
 			_RefreshMobile();
@@ -135,6 +148,7 @@ AppearanceWindow::MessageReceived(BMessage *message)
 void
 AppearanceWindow::_UpdateButtons()
 {
+	fLookAndFeelSettings->ThemeMenu()->ItemAt(fColorsView->CurrentTheme())->SetMarked(true);
 	fDefaultsButton->SetEnabled(_IsDefaultable());
 	fRevertButton->SetEnabled(_IsRevertable());
 }

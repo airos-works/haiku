@@ -31,6 +31,7 @@
 #include <ViewPrivate.h>
 #include <ServerProtocolStructs.h>
 #include <FrameLines.h>
+#include <UITheme.h>
 
 
 namespace BPrivate {
@@ -199,13 +200,36 @@ HaikuControlLook::Flags(BControl* control) const
 // #pragma mark -
 
 
+// Only round standalone buttons. Joined segments, toolbars and callers
+// specifying their own radii retain their geometry.
+static float
+button_radius(BRect rect, uint32 flags, uint32 borders, bool frame)
+{
+	if (borders != BControlLook::B_ALL_BORDERS || (flags & BControlLook::B_FLAT) != 0)
+		return 0;
+
+	uint8 theme = ui_theme();
+	if (theme != kBubblegumTheme && theme != kHarbourTheme)
+		return 0;
+
+	// The background receives the rectangle left by the frame.
+	if (frame) {
+		float inset = (flags & BControlLook::B_DEFAULT_BUTTON) != 0 ? 5 : 2;
+		rect.InsetBy(inset, inset);
+	}
+	float limit = floorf(std::min(rect.Width(), rect.Height()) / 2);
+	return limit < 2 ? 0 : std::min(limit + 2, theme == kBubblegumTheme ? 8.f : 4.f);
+}
+
+
 void
 HaikuControlLook::DrawButtonFrame(BView* view, BRect& rect, const BRect& updateRect,
 	const rgb_color& base, const rgb_color& background, uint32 flags,
 	uint32 borders)
 {
-	_DrawButtonFrame(view, rect, updateRect, 0.0f, 0.0f, 0.0f, 0.0f, base,
-		background, flags, borders);
+	float radius = button_radius(rect, flags, borders, true);
+	_DrawButtonFrame(view, rect, updateRect, radius, radius, radius, radius,
+		base, background, flags, borders);
 }
 
 
@@ -237,7 +261,8 @@ HaikuControlLook::DrawButtonBackground(BView* view, BRect& rect,
 	const BRect& updateRect, const rgb_color& base, uint32 flags,
 	uint32 borders, orientation orientation)
 {
-	_DrawButtonBackground(view, rect, updateRect, 0.0f, 0.0f, 0.0f, 0.0f,
+	float radius = button_radius(rect, flags, borders, false);
+	_DrawButtonBackground(view, rect, updateRect, radius, radius, radius, radius,
 		base, false, flags, borders, orientation);
 }
 
@@ -1995,6 +2020,13 @@ HaikuControlLook::DrawActiveTab(BView* view, BRect& rect,
 		fillGradient.AddColor(_Tint(base, 1.03), 255);
 	}
 
+	// Highlight the selected tab even on dark panels where bevels are subtle.
+	if (ui_theme() != kDefaultTheme && (flags & B_DISABLED) == 0) {
+		rgb_color accent = ui_color(B_CONTROL_HIGHLIGHT_COLOR);
+		frameLightColor = frameShadowColor = accent;
+		bevelLightColor = bevelShadowColor = mix_color(base, accent, 70);
+	}
+
 	static const float kRoundCornerRadius = 4.0f;
 
 	// left top corner dimensions
@@ -2844,7 +2876,8 @@ HaikuControlLook::DrawButtonWithPopUpBackground(BView* view, BRect& rect,
 	const BRect& updateRect, const rgb_color& base, uint32 flags,
 	uint32 borders, orientation orientation)
 {
-	_DrawButtonBackground(view, rect, updateRect, 0.0f, 0.0f, 0.0f, 0.0f,
+	float radius = button_radius(rect, flags, borders, false);
+	_DrawButtonBackground(view, rect, updateRect, radius, radius, radius, radius,
 		base, true, flags, borders, orientation);
 }
 
@@ -2960,6 +2993,12 @@ HaikuControlLook::_DrawButtonFrame(BView* view, BRect& rect,
 	// frame colors
 	rgb_color frameLightColor  = _FrameLightColor(base, flags);
 	rgb_color frameShadowColor = _FrameShadowColor(base, flags);
+
+	if (ui_theme() != kDefaultTheme
+		&& (flags & (B_DISABLED | B_BLEND_FRAME | B_FOCUSED)) == 0) {
+		frameLightColor = frameShadowColor = ui_color(
+			(flags & B_HOVER) != 0 ? B_CONTROL_MARK_COLOR : B_CONTROL_BORDER_COLOR);
+	}
 
 	// rounded corners
 
@@ -3280,6 +3319,13 @@ HaikuControlLook::_DrawNonFlatButtonBackground(BView* view, BRect& rect,
 	else
 		buttonCornerColor = _Tint(base, 0.7 /* lighten "< 1" */);
 
+	if ((flags & (B_ACTIVATED | B_DISABLED)) == 0) {
+		if (ui_theme() == kFolioTheme)
+			bevelLightColor = bevelShadowColor = buttonCornerColor = base;
+		else if (ui_theme() == kArcadeTheme)
+			bevelShadowColor = ui_color(B_CONTROL_BORDER_COLOR);
+	}
+
 	// surface top gradient
 	BGradientLinear fillGradient;
 	_MakeButtonGradient(fillGradient, rect, base, flags, orientation);
@@ -3448,7 +3494,11 @@ HaikuControlLook::_DrawPopUpMarker(BView* view, const BRect& rect,
 	view->SetFlags(viewFlags | B_SUBPIXEL_PRECISE);
 
 	rgb_color markColor;
-	if ((flags & B_DISABLED) != 0)
+	if (ui_theme() != kDefaultTheme) {
+		markColor = ui_color(B_CONTROL_TEXT_COLOR);
+		if ((flags & B_DISABLED) != 0)
+			markColor = disable_color(markColor, base);
+	} else if ((flags & B_DISABLED) != 0)
 		markColor = _Tint(base, 1.35);
 	else
 		markColor = _Tint(base, 1.65);
@@ -4314,6 +4364,26 @@ void
 HaikuControlLook::_MakeButtonGradient(BGradientLinear& gradient, BRect& rect,
 	const rgb_color& base, uint32 flags, orientation orientation) const
 {
+	uint8 theme = ui_theme();
+	if (theme != kDefaultTheme && (flags & B_DISABLED) == 0) {
+		rgb_color surface = base;
+		if ((flags & (B_ACTIVATED | B_HOVER)) != 0) {
+			surface = mix_color(base, ui_color(B_CONTROL_HIGHLIGHT_COLOR),
+				(flags & B_ACTIVATED) != 0 ? 88 : 34);
+		}
+		if ((flags & B_ACTIVATED) != 0)
+			_MakeGradient(gradient, rect, surface, 1.12, 1.0, orientation);
+		else if (theme == kBubblegumTheme)
+			_MakeGlossyGradient(gradient, rect, surface, 0.3, 0.8, 1.0, 1.04, orientation);
+		else if (theme == kArcadeTheme)
+			_MakeGlossyGradient(gradient, rect, surface, 0.85, 0.85, 1.04, 1.04, orientation);
+		else if (theme == kFolioTheme)
+			_MakeGradient(gradient, rect, surface, 1.0, 1.0, orientation);
+		else
+			_MakeGradient(gradient, rect, surface, 0.8, 1.05, orientation);
+		return;
+	}
+
 	float topTint = 0.6;
 	float middleTint1 = 0.75;
 	float middleTint2 = 0.9;

@@ -94,6 +94,7 @@ public:
 									// returns the colors of the other
 									// palette, to be set with SetUIColors()
 			bool				DarkMode() const;
+			uint8				UITheme() const { return fShared.ui_theme; }
 
 			void				SetSubpixelAntialiasing(bool subpix);
 			bool				SubpixelAntialiasing() const;
@@ -155,6 +156,7 @@ private:
 			bool				fCompositedDragTransparency;
 			BString				fControlLook;
 			rgb_color			fInactiveColors[kColorWhichCount];
+			uint8				fInactiveTheme;
 									// the palette of the other appearance;
 									// B_TRANSPARENT_COLOR for its default
 

@@ -304,9 +304,9 @@ AppearanceWindow::_BuildPage(ListPage* page)
 		AddLinkRow(table, B_TRANSLATE("Colors"), NULL,
 			open_message("colors", B_TRANSLATE("Colors")))->SetIcon(swatch);
 		delete swatch;
-		BMenuItem* decor = fLookAndFeelSettings->DecorMenu()->FindMarked();
+		BMenuItem* theme = fLookAndFeelSettings->ThemeMenu()->FindMarked();
 		AddLinkRow(table, B_TRANSLATE("Look and feel"),
-			decor != NULL ? decor->Label() : NULL,
+			theme != NULL ? theme->Label() : NULL,
 			open_message("look", B_TRANSLATE("Look and feel")))
 			->SetGlyph(BMobileKit::B_GLYPH_PAGES);
 		BMenuItem* antialiasing
@@ -423,6 +423,8 @@ AppearanceWindow::_BuildPage(ListPage* page)
 	}
 
 	if (id == "look") {
+		AddHeader(table, B_TRANSLATE("Theme"));
+		AddMenuChoices(table, fLookAndFeelSettings->ThemeMenu(), kMobileMenu);
 		AddHeader(table, B_TRANSLATE("Window decorator"));
 		AddMenuChoices(table, fLookAndFeelSettings->DecorMenu(), kMobileMenu);
 		AddHeader(table, B_TRANSLATE("Control look"));

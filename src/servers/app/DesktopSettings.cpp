@@ -26,6 +26,7 @@
 #include <DefaultColors.h>
 #include <InterfaceDefs.h>
 #include <ServerReadOnlyMemory.h>
+#include <UITheme.h>
 
 #include "Compositor.h"
 #include "Desktop.h"
@@ -123,6 +124,7 @@ DesktopSettingsPrivate::_SetDefaults()
 	memcpy((void*)fShared.colors, BPrivate::kDefaultColors,
 		sizeof(rgb_color) * kColorWhichCount);
 	fShared.dark_mode = false;
+	fShared.ui_theme = fInactiveTheme = BPrivate::kDefaultTheme;
 	for (int32 i = 0; i < kColorWhichCount; i++)
 		fInactiveColors[i] = B_TRANSPARENT_COLOR;
 
@@ -388,6 +390,12 @@ DesktopSettingsPrivate::_Load()
 			// entries. Resolve both as ui_color() does, before views and
 			// decorators start drawing or a mode switch saves this palette.
 			settings.FindBool("dark mode", &fShared.dark_mode);
+			settings.FindUInt8("theme", &fShared.ui_theme);
+			settings.FindUInt8("inactive theme", &fInactiveTheme);
+			if (fShared.ui_theme >= BPrivate::kThemeCount)
+				fShared.ui_theme = BPrivate::kDefaultTheme;
+			if (fInactiveTheme >= BPrivate::kThemeCount)
+				fInactiveTheme = BPrivate::kDefaultTheme;
 			for (int32 i = 0; i < kColorWhichCount; i++) {
 				color_which which = index_to_color_which(i);
 				if (color_which_to_index(which) != i)
@@ -594,6 +602,8 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			}
 
 			settings.AddBool("dark mode", fShared.dark_mode);
+			settings.AddUInt8("theme", fShared.ui_theme);
+			settings.AddUInt8("inactive theme", fInactiveTheme);
 			for (int32 i = 0; i < kColorWhichCount; i++) {
 				if (fInactiveColors[i] == B_TRANSPARENT_COLOR)
 					continue;
@@ -859,6 +869,10 @@ DesktopSettingsPrivate::SetUIColors(const BMessage& colors, bool* changed)
 	if (count <= 0)
 		return;
 
+	uint8 theme = colors.GetUInt8(BPrivate::kThemeField, fShared.ui_theme);
+	bool styleChanged = theme != fShared.ui_theme;
+	fShared.ui_theme = theme;
+
 	int32 index = 0;
 	int32 colorIndex = 0;
 	char* name = NULL;
@@ -878,8 +892,10 @@ DesktopSettingsPrivate::SetUIColors(const BMessage& colors, bool* changed)
 			continue;
 		}
 
-		if (changed != NULL)
-			changed[index] = fShared.colors[colorIndex] != color;
+		if (changed != NULL) {
+			changed[index] = fShared.colors[colorIndex] != color
+				|| (styleChanged && which == B_WINDOW_TAB_COLOR);
+		}
 
 		fShared.colors[colorIndex] = color;
 
@@ -930,6 +946,8 @@ DesktopSettingsPrivate::SetDarkMode(bool dark, BMessage& colors)
 		colors.AddColor(ui_color_name(which), color);
 	}
 
+	colors.AddUInt8(BPrivate::kThemeField, fInactiveTheme);
+	fInactiveTheme = fShared.ui_theme;
 	fShared.dark_mode = dark;
 	Save(kAppearanceSettings);
 	return true;
@@ -1264,6 +1282,13 @@ rgb_color
 DesktopSettings::UIColor(color_which which) const
 {
 	return fSettings->UIColor(which);
+}
+
+
+uint8
+DesktopSettings::UITheme() const
+{
+	return fSettings->UITheme();
 }
 
 

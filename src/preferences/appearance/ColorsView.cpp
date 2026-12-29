@@ -27,6 +27,7 @@
 #include <Messenger.h>
 #include <Path.h>
 #include <SpaceLayoutItem.h>
+#include <UITheme.h>
 
 #include "AppearanceWindow.h"
 #include "Colors.h"
@@ -49,7 +50,8 @@ using BPrivate::BColorPreview;
 
 ColorsView::ColorsView(const char* name)
 	:
-	BView(name, B_WILL_DRAW)
+	BView(name, B_WILL_DRAW),
+	fWhich(B_PANEL_BACKGROUND_COLOR)
 {
 	SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 
@@ -140,15 +142,16 @@ ColorsView::MessageReceived(BMessage* message)
 		{
 			// Switched to the light or dark appearance (Screen preferences):
 			// its own palette, defaults and revert point apply now.
-			if (ui_dark_mode() == fDarkMode)
-				break;
-
-			LoadSettings();
-			_UpdatePreviews(fCurrentColors);
-			rgb_color color = ui_color(fWhich);
-			fPicker->SetValue(color);
-			fColorPreview->SetColor(color);
-			fColorPreview->Invalidate();
+			if (ui_dark_mode() != fDarkMode)
+				LoadSettings();
+			else {
+				BMessage current;
+				get_current_colors(&current);
+				if (current.HasSameData(fCurrentColors))
+					break;
+				fCurrentColors = current;
+			}
+			_UpdatePreviews();
 			Window()->PostMessage(kMsgUpdate);
 			break;
 		}
@@ -260,20 +263,29 @@ ColorsView::LoadSettings()
 
 
 void
+ColorsView::SetTheme(uint8 theme)
+{
+	BMessage colors;
+	get_theme_colors(theme, colors);
+	_SetUIColors(colors);
+}
+
+
+uint8
+ColorsView::CurrentTheme() const
+{
+	uint8 theme = fCurrentColors.GetUInt8(BPrivate::kThemeField,
+		BPrivate::kDefaultTheme);
+	BMessage preset;
+	get_theme_colors(theme, preset);
+	return preset.HasSameData(fCurrentColors) ? theme : BPrivate::kThemeCount;
+}
+
+
+void
 ColorsView::SetDefaults()
 {
 	_SetUIColors(fDefaultColors);
-	_UpdatePreviews(fDefaultColors);
-
-	// Use a default color that stands out to show errors clearly
-	rgb_color color = fDefaultColors.GetColor(ui_color_name(fWhich),
-		make_color(255, 0, 255));
-
-	fPicker->SetValue(color);
-	fColorPreview->SetColor(color);
-	fColorPreview->Invalidate();
-
-	Window()->PostMessage(kMsgUpdate);
 }
 
 
@@ -281,14 +293,6 @@ void
 ColorsView::Revert()
 {
 	_SetUIColors(fPrevColors);
-	_UpdatePreviews(fPrevColors);
-
-	rgb_color color = fPrevColors.GetColor(ui_color_name(fWhich), make_color(255, 0, 255));
-	fPicker->SetValue(color);
-	fColorPreview->SetColor(color);
-	fColorPreview->Invalidate();
-
-	Window()->PostMessage(kMsgUpdate);
 }
 
 
@@ -335,9 +339,14 @@ ColorsView::_CreateItems()
 
 
 void
-ColorsView::_UpdatePreviews(const BMessage& colors)
+ColorsView::_UpdatePreviews()
 {
-	rgb_color color;
+	const BMessage& colors = fCurrentColors;
+	rgb_color color = colors.GetColor(ui_color_name(fWhich), make_color(255, 0, 255));
+	fPicker->SetValue(color);
+	fColorPreview->SetColor(color);
+	fColorPreview->Invalidate();
+
 	for (int32 i = color_description_count() - 1; i >= 0; i--) {
 		BColorItem* item = static_cast<BColorItem*>(fAttrList->ItemAt(i));
 		if (item == NULL)
@@ -357,6 +366,8 @@ ColorsView::_SetUIColors(const BMessage& colors)
 {
 	set_ui_colors(&colors);
 	fCurrentColors = colors;
+	_UpdatePreviews();
+	Window()->PostMessage(kMsgUpdate);
 }
 
 
