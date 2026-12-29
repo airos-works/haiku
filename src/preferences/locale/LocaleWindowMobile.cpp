@@ -236,7 +236,7 @@ LocaleWindow::_MobileAddLanguagePage()
 		}
 		page->AddSpace();
 	});
-	page->SetSearchable(B_TRANSLATE("Search languages"));
+	page->SetSearchable(B_TRANSLATE("Search languages"), 150000);
 	return page;
 }
 
@@ -273,7 +273,7 @@ LocaleWindow::_MobileRegionPage()
 		}
 		page->AddSpace();
 	});
-	page->SetSearchable(B_TRANSLATE("Search regions"));
+	page->SetSearchable(B_TRANSLATE("Search regions"), 150000);
 	return page;
 }
 

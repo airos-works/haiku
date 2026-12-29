@@ -96,6 +96,9 @@ _BTextInput_::KeyDown(const char* bytes, int32 numBytes)
 			if (!TextControl()->IsEnabled())
 				break;
 
+			// Enter also commits a pending edit when the user typed back
+			// to the original value and no invocation is needed.
+			TextControl()->_FlushModification();
 			if (fPreviousText == NULL || strcmp(Text(), fPreviousText) != 0) {
 				TextControl()->Invoke();
 				free(fPreviousText);
@@ -197,8 +200,7 @@ _BTextInput_::InsertText(const char* inText, int32 inLength,
 			inRuns);
 	}
 
-	TextControl()->InvokeNotify(TextControl()->ModificationMessage(),
-		B_CONTROL_MODIFIED);
+	TextControl()->_TextModified();
 }
 
 
@@ -207,8 +209,7 @@ _BTextInput_::DeleteText(int32 fromOffset, int32 toOffset)
 {
 	BTextView::DeleteText(fromOffset, toOffset);
 
-	TextControl()->InvokeNotify(TextControl()->ModificationMessage(),
-		B_CONTROL_MODIFIED);
+	TextControl()->_TextModified();
 }
 
 

@@ -9,6 +9,7 @@
 #include <Invoker.h>
 #include <Looper.h>
 #include <Message.h>
+#include <MessageDebouncer.h>
 #include <MessageFilter.h>
 #include <MessageQueue.h>
 #include <MessageRunner.h>

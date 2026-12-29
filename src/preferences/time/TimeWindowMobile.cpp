@@ -362,7 +362,7 @@ TTimeWindow::_MobileZonePage()
 		}
 		page->AddSpace();
 	});
-	zones->SetSearchable(B_TRANSLATE("Search time zones"));
+	zones->SetSearchable(B_TRANSLATE("Search time zones"), 150000);
 	return zones;
 }
 

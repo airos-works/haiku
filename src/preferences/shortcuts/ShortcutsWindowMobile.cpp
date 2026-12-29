@@ -295,6 +295,6 @@ ShortcutsWindow::_MobileKeyPage(ShortcutsSpec* spec)
 		}
 		page->AddSpace();
 	});
-	page->SetSearchable(B_TRANSLATE("Search keys"));
+	page->SetSearchable(B_TRANSLATE("Search keys"), 150000);
 	return page;
 }

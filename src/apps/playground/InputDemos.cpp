@@ -174,6 +174,7 @@ public:
 			new BMessage('srCn'));
 		const char* scopes[] = { "All", "Red", "Yellow", NULL };
 		fBar->SetScopes(scopes);
+		fBar->SetModificationDelay(150000);
 		GroupLayout()->AddView(fBar);
 		fTable = new TableView("results");
 		fTable->SetEmptyText("No fruit");

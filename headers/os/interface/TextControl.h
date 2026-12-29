@@ -49,6 +49,8 @@ public:
 
 	virtual	void				SetModificationMessage(BMessage* message);
 			BMessage*			ModificationMessage() const;
+			void				SetModificationDelay(bigtime_t delay);
+			bigtime_t			ModificationDelay() const;
 
 	virtual	void				SetAlignment(alignment label, alignment text);
 			void				GetAlignment(alignment* _label,
@@ -117,11 +119,13 @@ private:
 	class TextViewLayoutItem;
 	struct LayoutData;
 
-	friend class _BTextInput_;
+	friend class BPrivate::_BTextInput_;
 	friend class LabelLayoutItem;
 	friend class TextViewLayoutItem;
 
 			void				_CommitValue();
+			void				_TextModified();
+			void				_FlushModification();
 			void				_UpdateTextViewColors(bool enable);
 			void				_InitData(const char* label,
 									const BMessage* archive = NULL);

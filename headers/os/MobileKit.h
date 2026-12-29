@@ -65,9 +65,13 @@
 #include <time.h>
 #include <string.h>
 
-// The system's accessibility interface, where the application sees the
-// Interface Kit's private headers (see "Accessibility" below).
+// Keep a vendored copy usable on older SDKs. Accessibility also needs
+// the Interface Kit's private headers (see "Accessibility" below).
 #if defined(__has_include)
+#	if __has_include(<MessageDebouncer.h>)
+#		include <MessageDebouncer.h>
+#		define B_MOBILE_KIT_DELAYED_SEARCH 1
+#	endif
 #	if __has_include(<Accessible.h>)
 #		include <Accessible.h>
 #		include <Autolock.h>
@@ -113,7 +117,8 @@
 // 6: shared appearance metrics, choices, ranges, feedback and drawers.
 // 7: B_KEYBOARD_TERMINAL, and keyboard traits for a view that is not a
 //    BTextView (a terminal).
-#define B_MOBILE_KIT_VERSION 7
+// 8: optional delayed search on SDKs with MessageDebouncer.h.
+#define B_MOBILE_KIT_VERSION 8
 
 
 namespace BMobileKit {
@@ -4714,6 +4719,7 @@ public:
 	// Changes the text without sending the modification message.
 	void SetText(const char* text)
 	{
+		CancelPendingModification();
 		if (strcmp(text, fEditor->Text()) == 0)
 			return;
 		fEditor->SetQuiet(true);
@@ -4724,6 +4730,40 @@ public:
 
 	BTextView* TextView() const { return fEditor; }
 	void SetTarget(const BMessenger& target) { fTarget = target; }
+
+#ifdef B_MOBILE_KIT_DELAYED_SEARCH
+	void SetModificationDelay(bigtime_t delay)
+	{
+		fDelay = delay > 0 ? delay : 0;
+		if (fDelay == 0 && fPending.IsPending())
+			Modified();
+	}
+
+	bigtime_t ModificationDelay() const { return fDelay; }
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what == kNotifyModified) {
+			if (fPending.IsDue(message))
+				Modified();
+			return;
+		}
+		BView::MessageReceived(message);
+	}
+
+	virtual void DetachedFromWindow()
+	{
+		CancelPendingModification();
+		BView::DetachedFromWindow();
+	}
+#endif
+
+	void CancelPendingModification()
+	{
+#ifdef B_MOBILE_KIT_DELAYED_SEARCH
+		fPending.Cancel();
+#endif
+	}
 
 	virtual BSize MinSize()
 	{
@@ -4772,7 +4812,7 @@ public:
 	{
 		if (fEditor->TextLength() > 0 && _Clear().InsetByCopy(-4, -4)
 				.Contains(where)) {
-			fEditor->SetText("");
+			_ClearSearch();
 			fEditor->MakeFocus(true);
 			return;
 		}
@@ -4781,6 +4821,7 @@ public:
 
 	void Modified()
 	{
+		CancelPendingModification();
 		Invalidate();
 		if (fModification == NULL)
 			return;
@@ -4857,7 +4898,7 @@ private:
 				return;
 			}
 			if (numBytes == 1 && bytes[0] == B_ESCAPE && TextLength() > 0) {
-				SetText("");
+				fOwner->_ClearSearch();
 				return;
 			}
 			BTextView::KeyDown(bytes, numBytes);
@@ -4869,20 +4910,38 @@ private:
 		{
 			BTextView::InsertText(text, length, offset, runs);
 			if (!fQuiet)
-				fOwner->Modified();
+				fOwner->_Edited();
 		}
 
 		virtual void DeleteText(int32 from, int32 to)
 		{
 			BTextView::DeleteText(from, to);
 			if (!fQuiet)
-				fOwner->Modified();
+				fOwner->_Edited();
 		}
 
 	private:
 		SearchField* fOwner;
 		bool fQuiet;
 	};
+
+	void _ClearSearch()
+	{
+		SetText("");
+		Modified();
+	}
+
+	void _Edited()
+	{
+#ifdef B_MOBILE_KIT_DELAYED_SEARCH
+		if (fDelay > 0 && fModification != NULL && Window() != NULL
+			&& fPending.Schedule(fDelay) == B_OK) {
+			Invalidate();
+			return;
+		}
+#endif
+		Modified();
+	}
 
 	BRect _Plate() const { return VisibleRect(Bounds()); }
 
@@ -4942,6 +5001,11 @@ private:
 	BMessage* fModification;
 	BMessenger fTarget;
 	Editor* fEditor;
+#ifdef B_MOBILE_KIT_DELAYED_SEARCH
+	enum { kNotifyModified = 'mVmd' };
+	BMessageDebouncer fPending { this, kNotifyModified };
+	bigtime_t fDelay = 0;
+#endif
 };
 
 
@@ -14823,6 +14887,15 @@ public:
 	const char* Text() const { return fField->Text(); }
 	void SetText(const char* text) { fField->SetText(text); }
 
+#ifdef B_MOBILE_KIT_DELAYED_SEARCH
+	void SetModificationDelay(bigtime_t delay)
+	{
+		fField->SetModificationDelay(delay);
+	}
+
+	bigtime_t ModificationDelay() const { return fField->ModificationDelay(); }
+#endif
+
 	// The scopes under the field; NULL-terminated labels, or NULL for none.
 	void SetScopes(const char* const* labels)
 	{
@@ -14875,8 +14948,14 @@ public:
 				_Send(fModification);
 				return;
 			case kScope:
-			case kModified:
+				fField->CancelPendingModification();
 				_Send(fModification);
+				return;
+			case kModified:
+				// A newer edit or Cancel may have overtaken the field's
+				// queued notification on the way to this bar.
+				if (strcmp(message->GetString("text", ""), Text()) == 0)
+					_Send(fModification);
 				return;
 		}
 		MetalBar::MessageReceived(message);
@@ -20744,13 +20823,17 @@ public:
 	void SetNavigator(FormNavigator* navigator) { fNavigator = navigator; }
 
 	// The search bar over the page; the text filters what the builder adds.
-	void SetSearchable(const char* placeholder)
+	void SetSearchable(const char* placeholder, bigtime_t delay = 0)
 	{
 		if (fSearch != NULL)
 			return;
 		MetalBar* bar = MakeBar("search bar");
 		fSearch = new SearchField("search", placeholder,
 			new BMessage(kMsgSearch));
+		fSearch->SetSearchKeyboard();
+#ifdef B_MOBILE_KIT_DELAYED_SEARCH
+		fSearch->SetModificationDelay(delay);
+#endif
 		bar->GroupLayout()->AddView(fSearch);
 		GroupLayout()->AddView(1, bar);
 	}

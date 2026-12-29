@@ -22,6 +22,7 @@
 #include <HSL.h>
 #include <LayoutUtils.h>
 #include <Message.h>
+#include <MessageDebouncer.h>
 #include <PropertyInfo.h>
 #include <Region.h>
 #include <Window.h>
@@ -126,13 +127,18 @@ private:
 };
 
 
+static const uint32 kNotifyModified = 'btMd';
+
+
 struct BTextControl::LayoutData {
-	LayoutData(float width, float height)
+	LayoutData(BTextControl* owner, float width, float height)
 		:
 		label_layout_item(NULL),
 		text_view_layout_item(NULL),
 		previous_width(width),
 		previous_height(height),
+		modification(owner, kNotifyModified),
+		modification_delay(0),
 		valid(false)
 	{
 	}
@@ -146,6 +152,8 @@ struct BTextControl::LayoutData {
 	float				label_height;
 	BSize				min;
 	BSize				text_view_min;
+	BMessageDebouncer	modification;
+	bigtime_t			modification_delay;
 	bool				valid;
 };
 
@@ -218,6 +226,7 @@ BTextControl::BTextControl(BMessage* archive)
 	if (archive->HasFloat("_divide"))
 		err = archive->FindFloat("_divide", &fDivider);
 
+	SetModificationDelay(archive->GetInt64("_mod_delay", 0));
 	if (err == B_OK && archive->HasMessage("_mod_msg")) {
 		BMessage* message = new BMessage;
 		err = archive->FindMessage("_mod_msg", message);
@@ -257,6 +266,9 @@ BTextControl::Archive(BMessage* data, bool deep) const
 
 	if (result == B_OK)
 		result = data->AddFloat("_divide", Divider());
+
+	if (result == B_OK && ModificationDelay() > 0)
+		result = data->AddInt64("_mod_delay", ModificationDelay());
 
 	if (result == B_OK && ModificationMessage() != NULL)
 		result = data->AddMessage("_mod_msg", ModificationMessage());
@@ -359,6 +371,7 @@ BTextControl::AttachedToWindow()
 void
 BTextControl::DetachedFromWindow()
 {
+	fLayoutData->modification.Cancel();
 	BControl::DetachedFromWindow();
 }
 
@@ -464,6 +477,8 @@ BTextControl::FrameResized(float width, float height)
 status_t
 BTextControl::Invoke(BMessage* message)
 {
+	if (InvokeKind() == B_CONTROL_INVOKED)
+		_FlushModification();
 	return BControl::Invoke(message);
 }
 
@@ -480,6 +495,12 @@ BTextControl::LayoutInvalidated(bool descendants)
 void
 BTextControl::MessageReceived(BMessage* message)
 {
+	if (message->what == kNotifyModified) {
+		if (fLayoutData->modification.IsDue(message))
+			InvokeNotify(ModificationMessage(), B_CONTROL_MODIFIED);
+		return;
+	}
+
 	if (message->what == B_COLORS_UPDATED) {
 
 		if (message->HasColor(ui_color_name(B_PANEL_BACKGROUND_COLOR))
@@ -635,8 +656,25 @@ BTextControl::TextView() const
 void
 BTextControl::SetModificationMessage(BMessage* message)
 {
+	fLayoutData->modification.Cancel();
 	delete fModificationMessage;
 	fModificationMessage = message;
+}
+
+
+void
+BTextControl::SetModificationDelay(bigtime_t delay)
+{
+	fLayoutData->modification_delay = delay > 0 ? delay : 0;
+	if (delay <= 0)
+		_FlushModification();
+}
+
+
+bigtime_t
+BTextControl::ModificationDelay() const
+{
+	return fLayoutData->modification_delay;
 }
 
 
@@ -1084,6 +1122,30 @@ BTextControl::_UpdateTextViewColors(bool enable)
 
 
 void
+BTextControl::_TextModified()
+{
+	bigtime_t delay = ModificationDelay();
+	if (delay > 0 && Window() != NULL
+		&& fLayoutData->modification.Schedule(delay) == B_OK) {
+		return;
+	}
+
+	fLayoutData->modification.Cancel();
+	InvokeNotify(ModificationMessage(), B_CONTROL_MODIFIED);
+}
+
+
+void
+BTextControl::_FlushModification()
+{
+	if (fLayoutData->modification.IsPending()) {
+		fLayoutData->modification.Cancel();
+		InvokeNotify(ModificationMessage(), B_CONTROL_MODIFIED);
+	}
+}
+
+
+void
 BTextControl::_CommitValue()
 {
 }
@@ -1098,7 +1160,7 @@ BTextControl::_InitData(const char* label, const BMessage* archive)
 	fModificationMessage = NULL;
 	fLabelAlign = B_ALIGN_LEFT;
 	fDivider = 0.0f;
-	fLayoutData = new LayoutData(bounds.Width(), bounds.Height());
+	fLayoutData = new LayoutData(this, bounds.Width(), bounds.Height());
 
 	int32 flags = 0;
 

@@ -645,7 +645,6 @@ MainWindow::MessageReceived(BMessage* message)
 
 		case MSG_SEARCH_TERMS_MODIFIED:
 		{
-			// TODO: Do this with a delay!
 			BString searchTerms;
 			if (message->FindString(filter_view_keys::kKeySearchTerms, &searchTerms) != B_OK)
 				searchTerms = "";

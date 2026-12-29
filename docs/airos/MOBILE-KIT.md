@@ -219,3 +219,23 @@ Use the [mobile design guide](MOBILE-DESIGN.md) for metrics, semantic colors, an
 - Give BottomSheet an owner, title and content view, then call Open() or Open(true) to start expanded. The sheet owns and scrolls its content. By default it rests at 40% of the owner height. To keep an action visible above it, call SetCollapsedHeight() before Open() with the space below the action, including a margin. Use CollapsedHeight() to get the actual height and scroll the owner if necessary. The resting height normally stays between 30% and 50% and reserves room for the grip and a row when possible. A tap on the grip toggles heights. Drag down to dismiss, or use Back, Escape or Close.
 - Add a ContextMenu as a view filter and give it actions before attachment. A hold, secondary click or Shift+F10 opens an ActionSheet. Actions carry the original item index where applicable. Resolve that index against the original data snapshot.
 - Scroll retains the BScrollView return type and its range and proportion APIs. In a mobile presentation it uses the available width and shows temporary scroll indicators. The desktop keeps native scrollbars.
+
+## Delayed search (version 8)
+
+`SearchField` and `SearchBar` send edits immediately by default. For a
+costly filter, call `SetModificationDelay(150000)` to wait 150 ms after
+the last edit. `ModificationDelay()` returns the interval in microseconds.
+The field still draws each edit. Use `FormPage::SetSearchable(placeholder, 150000)` for settings lists.
+Time, Locale, Keymap, Shortcuts and **Input → Search** in MobilePlayground
+use this delay. Searchable forms request the Search key on the shell keyboard.
+
+Enter, the clear button, Escape with text, Cancel and a change of scope
+act immediately. `SetText()` cancels pending delivery without sending a
+message. Detachment also cancels it. Setting the delay to zero flushes a
+pending edit and restores immediate delivery.
+
+A vendored header can use this API when the SDK supplies
+`<MessageDebouncer.h>`. Check `#ifdef B_MOBILE_KIT_DELAYED_SEARCH`
+when supporting older SDKs. They retain immediate delivery. The launcher
+resource stays at version 01. See [delayed search](DELAYED-SEARCH.md)
+for the App Kit timer and the desktop equivalent.

@@ -175,7 +175,7 @@ KeymapWindow::_MobileKeymapPage()
 		}
 		page->AddSpace();
 	});
-	page->SetSearchable(B_TRANSLATE("Search keymaps"));
+	page->SetSearchable(B_TRANSLATE("Search keymaps"), 150000);
 	return page;
 }
 

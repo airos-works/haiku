@@ -39,6 +39,7 @@ FilterView::FilterView()
 	// Construct search terms field
 	fSearchTermsText = new BTextControl("search terms", B_TRANSLATE("Search terms:"), "", NULL);
 	fSearchTermsText->SetModificationMessage(new BMessage(MSG_SEARCH_TERMS_MODIFIED));
+	fSearchTermsText->SetModificationDelay(200000);
 
 	BSize minSearchSize = fSearchTermsText->MinSize();
 	float minSearchWidth = be_plain_font->StringWidth(fSearchTermsText->Label())
