@@ -814,6 +814,7 @@ protected:
 private:
 	TScrollBar* fHScrollBar;
 	BScrollBar* fVScrollBar;
+	uint32 fPoseGeneration;
 	Model* fModel;
 	BPose* fActivePose;
 	BRect fExtent;

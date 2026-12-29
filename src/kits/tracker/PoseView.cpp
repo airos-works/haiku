@@ -229,6 +229,7 @@ BPoseView::BPoseView(Model* model, uint32 viewMode)
 	fPoseList(new PoseList(40, true)),
 	fHScrollBar(NULL),
 	fVScrollBar(NULL),
+	fPoseGeneration(0),
 	fModel(model),
 	fActivePose(NULL),
 	fExtent(INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN),
@@ -1442,7 +1443,7 @@ BPoseView::AddPoses(Model* model)
 	// Desktop poses are added either in FilePanelPriv or DesktopPoseView
 
 	// adding volumes is all there is to do for root directory
-	if (TargetModel()->IsRoot()) {
+	if (TargetModel()->IsRoot() && !IsQueryView()) {
 		AddVolumePoses();
 		return;
 	} else if (IsVolumesRoot())
@@ -1571,6 +1572,11 @@ BPoseView::AddPosesTask(void* castToParams)
 	BWindow* window = dynamic_cast<BWindow*>(lock.Looper());
 	ThrowOnAssert(window != NULL);
 
+	if (!view->IsValidAddPosesThread(threadID))
+		return B_CANCELED;
+
+	const uint32 generation = view->fPoseGeneration;
+
 	// allocate the iterator we will use for adding poses; this
 	// can be a directory or any other collection of entry_refs, such
 	// as results of a query; subclasses override this to provide
@@ -1697,6 +1703,7 @@ BPoseView::AddPosesTask(void* castToParams)
 				BMessage creationData(kAddNewPoses);
 				creationData.AddPointer("currentPoses", posesResult);
 				creationData.AddRef("ref", &ref);
+				creationData.AddUInt32("generation", generation);
 
 				lock.Target().SendMessage(&creationData);
 
@@ -1716,6 +1723,7 @@ BPoseView::AddPosesTask(void* castToParams)
 
 		BMessage finishedSending(kAddPosesCompleted);
 		finishedSending.AddInt32("thread", threadID);
+		finishedSending.AddUInt32("generation", generation);
 		lock.Target().SendMessage(&finishedSending);
 
 	} catch (failToLock) {
@@ -2423,7 +2431,8 @@ BPoseView::MessageReceived(BMessage* message)
 				// check if CreatePoses should be called
 				// (abort if dir has been switched under normal
 				// circumstances, ignore in several special cases)
-				if (AddPosesThreadValid(&ref)) {
+				if (message->GetUInt32("generation", 0) == fPoseGeneration
+					&& AddPosesThreadValid(&ref)) {
 					CreatePoses(currentPoses->fModels,
 						currentPoses->fPoseInfos,
 						currentPoses->fCount, NULL, true, 0, 0, true);
@@ -2435,6 +2444,9 @@ BPoseView::MessageReceived(BMessage* message)
 		}
 
 		case kAddPosesCompleted:
+			if (message->GetUInt32("generation", 0) != fPoseGeneration)
+				break;
+
 			// the thread adds no more poses, though it takes itself off
 			// fAddPosesThreads only later
 			if (fAddPosesThreads.find((thread_id)message->GetInt32("thread",
@@ -3504,6 +3516,11 @@ BPoseView::SetViewMode(uint32 newMode)
 
 		fTitleView->Hide();
 	} else if (newMode == kListMode) {
+		// Poses loaded in icon mode (e.g. a mobile file panel) were
+		// never added to the filtered list used by the desktop.
+		if (IsRefFiltering())
+			RebuildFilteringPoseList();
+
 		if (window != NULL && !IsFilePanel())
 			window->ShowAttributesMenu();
 
@@ -6694,11 +6711,11 @@ BPoseView::FSNotification(const BMessage* message)
 				break;
 
 			ASSERT(targetModel != NULL);
-			if (targetModel->IsRoot() // always create volume poses on root
+			if ((targetModel->IsRoot() && !IsQueryView())
 				|| ((IsVolumesRoot() && settings.MountVolumesOntoDesktop())
 					&& ((!volume.IsShared() || settings.MountSharedVolumesOntoDesktop())))) {
 				CreateVolumePose(&volume);
-			} else if (targetModel->IsTrash()) {
+			} else if (targetModel->IsTrash() && !IsQueryView()) {
 				// add trash items from newly mounted volume
 				BDirectory trashDir;
 				BEntry entry;
@@ -9923,6 +9940,12 @@ BPoseView::UnmountSelectedVolumes()
 void
 BPoseView::ClearPoses()
 {
+	// Invalidate both the workers and any batches already in the message
+	// queue. A refresh (e.g. switching tags) can keep the same directory.
+	fAddPosesThreads.clear();
+	fFinishedAddPosesThreads.clear();
+	fPoseGeneration++;
+
 	CommitActivePose();
 	SavePoseLocations();
 	ClearTypeAheadFiltering();
@@ -9969,12 +9992,6 @@ BPoseView::SwitchDir(const entry_ref* newDirRef, AttributeStreamNode* node)
 
 	CommitActivePose();
 
-	// before clearing and adding new poses, we reset "blessed" async
-	// thread id to prevent old add_poses thread from adding any more icons
-	// the new add_poses thread will then set fAddPosesThread to its ID and it
-	// will be allowed to add icons
-	fAddPosesThreads.clear();
-	fFinishedAddPosesThreads.clear();
 	fInsertedNodes.Clear();
 
 	delete fModel;

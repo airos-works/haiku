@@ -305,6 +305,19 @@ BuildTagsMenu(BMenu* menu, const BObjectList<entry_ref, true>& refs,
 }
 
 
+BString
+TagPredicate(const char* tag)
+{
+	// the tag alone, first, last or in between in "Red,Work,Blue"
+	BString predicate;
+	predicate << "((" << kAttrTags << "==\"" << tag << "\")||("
+		<< kAttrTags << "==\"" << tag << ",*\")||("
+		<< kAttrTags << "==\"*," << tag << "\")||("
+		<< kAttrTags << "==\"*," << tag << ",*\"))";
+	return predicate;
+}
+
+
 void
 FindTaggedItems(const char* tag)
 {
@@ -327,12 +340,7 @@ FindTaggedItems(const char* tag)
 		return;
 
 	BNodeInfo(&file).SetType(B_QUERY_MIMETYPE);
-	// the tag alone, first, last or in between in "Red,Work,Blue"
-	BString predicate;
-	predicate << "((" << kAttrTags << "==\"" << tag << "\")||("
-		<< kAttrTags << "==\"" << tag << ",*\")||("
-		<< kAttrTags << "==\"*," << tag << "\")||("
-		<< kAttrTags << "==\"*," << tag << ",*\"))";
+	BString predicate = TagPredicate(tag);
 	file.WriteAttrString(kAttrQueryString, &predicate);
 
 	MoreOptionsStruct options;

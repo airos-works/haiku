@@ -64,6 +64,8 @@ BBitmap* TagIcon(rgb_color color, float size);
 void BuildTagsMenu(BMenu* menu, const BObjectList<entry_ref, true>& refs,
 	BHandler* target);
 
+BString TagPredicate(const char* tag);
+
 // Opens a live query for the items with a tag
 void FindTaggedItems(const char* tag);
 

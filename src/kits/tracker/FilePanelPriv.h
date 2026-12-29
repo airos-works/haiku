@@ -174,6 +174,7 @@ private:
 	bool fIsSavePanel;
 	uint32 fNodeFlavors;
 	BView* fBackView;
+	SidebarView* fPanelSidebar;
 	BDirMenu* fDirMenu;
 	BMenuField* fDirMenuField;
 	BTextControl* fTextControl;
@@ -202,6 +203,7 @@ public:
 	virtual void MouseMoved(BPoint where, uint32 transit, const BMessage* drag);
 	virtual void MouseLongDown(const BMessage* message);
 	virtual bool IsFilePanel() const;
+	virtual bool IsQueryView() const { return !fTag.IsEmpty(); }
 	virtual bool IsDesktop() const { return fIsDesktop; };
 	void SetIsDesktop(bool on) { fIsDesktop = on; };
 
@@ -217,7 +219,7 @@ protected:
 
 	virtual EntryListBase* InitDirentIterator(const entry_ref*);
 	virtual void AddPosesCompleted();
-	virtual bool IsVolumesRoot() const { return fIsDesktop; };
+	virtual bool IsVolumesRoot() const { return fIsDesktop && !IsQueryView(); }
 
 	void AdaptToVolumeChange(BMessage*);
 	void AdaptToDesktopIntegrationChange(BMessage*);
@@ -228,6 +230,7 @@ private:
 	bool fFolderTap;
 	BPoint fTapStart;
 	entry_ref fTappedFolder;
+	BString fTag;
 	bool fIsDesktop;
 		// This flags makes the distinction between the Desktop as
 		// the root of the world and "/boot/home/Desktop" to which

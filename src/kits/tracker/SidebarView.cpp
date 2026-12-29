@@ -16,6 +16,7 @@
 #include <NodeMonitor.h>
 #include <Path.h>
 #include <PopUpMenu.h>
+#include <ScrollBar.h>
 #include <SymLink.h>
 #include <Volume.h>
 #include <VolumeRoster.h>
@@ -55,10 +56,11 @@ SidebarView::Row::~Row()
 }
 
 
-SidebarView::SidebarView()
+SidebarView::SidebarView(bool filePanel)
 	:
 	BView("sidebar", B_WILL_DRAW | B_FRAME_EVENTS | B_FULL_UPDATE_ON_RESIZE),
 	fRows(20),
+	fFilePanel(filePanel),
 	fHover(-1),
 	fDropTarget(-1),
 	fHeight(0)
@@ -125,7 +127,7 @@ SidebarView::_AddHeader(const char* label)
 }
 
 
-void
+SidebarView::Row*
 SidebarView::_AddFolder(RowType type, const entry_ref& ref, const char* label)
 {
 	Row* row = new Row;
@@ -135,9 +137,10 @@ SidebarView::_AddFolder(RowType type, const entry_ref& ref, const char* label)
 	row->model = new Model(&ref, true);
 	if (row->model->InitCheck() != B_OK) {
 		delete row;
-		return;
+		return NULL;
 	}
 	fRows.AddItem(row);
+	return row;
 }
 
 
@@ -167,8 +170,6 @@ SidebarView::_Rebuild()
 				continue;
 			}
 			_AddFolder(kFavorite, ref, linkRef.name);
-			if (fRows.LastItem()->type == kFavorite)
-				fRows.LastItem()->device = linkRef.device;
 		}
 	}
 
@@ -207,15 +208,16 @@ SidebarView::_Rebuild()
 			_AddFolder(kFolder, ref, B_TRANSLATE("Trash"));
 	}
 
-	// volumes: the ones the Desktop shows
+	// Persistent volumes, including mounted network shares
 	_AddHeader(B_TRANSLATE("Volumes"));
 	BVolumeRoster roster;
 	BVolume volume;
 	while (roster.GetNextVolume(&volume) == B_OK) {
-		if (!volume.IsPersistent() || volume.Capacity() == 0)
-			continue;
+		// A mounted network share may not report its capacity.
 		fs_info info;
 		if (fs_stat_dev(volume.Device(), &info) != 0
+			|| (info.flags & B_FS_IS_PERSISTENT) == 0
+			|| (info.total_blocks == 0 && (info.flags & B_FS_IS_SHARED) == 0)
 			|| strcmp(info.fsh_name, "packagefs") == 0) {
 			continue;
 		}
@@ -226,13 +228,11 @@ SidebarView::_Rebuild()
 			|| root.GetEntry(&entry) != B_OK || entry.GetRef(&ref) != B_OK) {
 			continue;
 		}
-		char name[B_FILE_NAME_LENGTH];
-		if (volume.GetName(name) != B_OK || name[0] == '\0')
-			strlcpy(name, ref.name, sizeof(name));
-		_AddFolder(kVolume, ref, name);
-		if (fRows.LastItem()->type == kVolume) {
-			fRows.LastItem()->device = volume.Device();
-			fRows.LastItem()->ejectable = volume != bootVolume;
+		Row* row = _AddFolder(kVolume, ref,
+			info.volume_name[0] != '\0' ? info.volume_name : ref.name);
+		if (row != NULL) {
+			row->device = volume.Device();
+			row->ejectable = !fFilePanel && volume != bootVolume;
 		}
 	}
 
@@ -248,6 +248,7 @@ SidebarView::_Rebuild()
 	}
 
 	_Layout();
+	_UpdateScrollBar();
 	InvalidateLayout();
 	Invalidate();
 }
@@ -267,6 +268,29 @@ SidebarView::_Layout()
 		y += rowHeight;
 	}
 	fHeight = y;
+}
+
+
+void
+SidebarView::FrameResized(float width, float height)
+{
+	BView::FrameResized(width, height);
+	_Layout();
+	_UpdateScrollBar();
+}
+
+
+void
+SidebarView::_UpdateScrollBar()
+{
+	BScrollBar* bar = ScrollBar(B_VERTICAL);
+	if (bar == NULL || fHeight <= 0)
+		return;
+
+	float visible = Bounds().Height() + 1;
+	bar->SetRange(0, std::max(0.0f, fHeight - visible));
+	bar->SetProportion(std::min(1.0f, visible / fHeight));
+	bar->SetSteps(_RowHeight(), std::max(_RowHeight(), visible - _RowHeight()));
 }
 
 
@@ -330,7 +354,8 @@ SidebarView::Draw(BRect updateRect)
 			continue;
 		}
 
-		bool current = row->type != kTag && row->ref == fCurrent;
+		bool current = row->type == kTag
+			? row->label == fCurrentTag : row->ref == fCurrent;
 		if (current || i == fHover || i == fDropTarget) {
 			rgb_color highlight = current
 				? ui_color(B_LIST_SELECTED_BACKGROUND_COLOR)
@@ -396,8 +421,9 @@ SidebarView::_RowAt(BPoint where) const
 
 
 void
-SidebarView::SetCurrent(const entry_ref* ref)
+SidebarView::SetCurrent(const entry_ref* ref, const char* tag)
 {
+	fCurrentTag = tag;
 	if (ref == NULL) {
 		fCurrent.device = -1;
 	} else
@@ -440,6 +466,21 @@ SidebarView::MouseDown(BPoint where)
 	int32 buttons = 0;
 	if (Window()->CurrentMessage() != NULL)
 		buttons = Window()->CurrentMessage()->GetInt32("buttons", 0);
+
+	// A panel belongs to the client application. Never send Tracker
+	// commands or refs to that application from a navigation click.
+	if (fFilePanel) {
+		if ((buttons & B_SECONDARY_MOUSE_BUTTON) != 0)
+			return;
+
+		BMessage message(row->type == kTag ? kFindTagged : kSwitchDirectory);
+		if (row->type == kTag)
+			message.AddString("tag", row->label);
+		else
+			message.AddRef("refs", &row->ref);
+		Window()->PostMessage(&message);
+		return;
+	}
 
 	if ((buttons & B_SECONDARY_MOUSE_BUTTON) != 0) {
 		_ShowMenu(row, where);
@@ -498,7 +539,7 @@ SidebarView::MouseMoved(BPoint where, uint32 transit,
 	int32 index = transit == B_EXITED_VIEW ? -1 : _RowAt(where);
 	int32 dropTarget = -1;
 	int32 hover = -1;
-	if (dragMessage != NULL && dragMessage->HasRef("refs")) {
+	if (!fFilePanel && dragMessage != NULL && dragMessage->HasRef("refs")) {
 		Row* row = fRows.ItemAt(index);
 		if (row != NULL && (row->type == kFolder || row->type == kFavorite
 				|| row->type == kVolume
@@ -578,7 +619,7 @@ SidebarView::_Drop(BMessage* message, int32 index)
 void
 SidebarView::MessageReceived(BMessage* message)
 {
-	if (message->WasDropped() && message->HasRef("refs")) {
+	if (!fFilePanel && message->WasDropped() && message->HasRef("refs")) {
 		BPoint where = message->DropPoint();
 		ConvertFromScreen(&where);
 		_Drop(message, _RowAt(where));
@@ -588,6 +629,14 @@ SidebarView::MessageReceived(BMessage* message)
 	}
 
 	switch (message->what) {
+		case B_FONTS_UPDATED:
+			BView::MessageReceived(message);
+			_Layout();
+			_UpdateScrollBar();
+			InvalidateLayout();
+			Invalidate();
+			break;
+
 		case B_NODE_MONITOR:
 			// a volume came or went, or the favorites changed
 			_Rebuild();

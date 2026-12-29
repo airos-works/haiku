@@ -56,6 +56,7 @@ All rights reserved.
 #include <NodeInfo.h>
 #include <NodeMonitor.h>
 #include <Path.h>
+#include <Query.h>
 #include <Roster.h>
 #include <SymLink.h>
 #include <ScrollView.h>
@@ -73,6 +74,7 @@ All rights reserved.
 #include "CountView.h"
 #include "DesktopPoseView.h"
 #include "DirMenu.h"
+#include "EntryIterator.h"
 #include "FSClipboard.h"
 #include "FSUtils.h"
 #include "FavoritesMenu.h"
@@ -81,6 +83,8 @@ All rights reserved.
 #include "MimeTypes.h"
 #include "NavMenu.h"
 #include "Shortcuts.h"
+#include "SidebarView.h"
+#include "Tags.h"
 #include "Tracker.h"
 #include "TrackerDefaults.h"
 #include "Utilities.h"
@@ -185,6 +189,7 @@ TFilePanel::TFilePanel(file_panel_mode mode, BMessenger* target, const BEntry* s
 	fUpButton(NULL),
 	fLocationButton(NULL),
 	fNewFolderButton(NULL),
+	fPanelSidebar(NULL),
 	fDirMenu(NULL),
 	fDirMenuField(NULL),
 	fTextControl(NULL),
@@ -204,6 +209,13 @@ TFilePanel::TFilePanel(file_panel_mode mode, BMessenger* target, const BEntry* s
 	// approximately (84, 50, 568, 296) with default sizing
 	BRect windRect(labelSpacing * 14.0f, labelSpacing * 8.0f,
 		labelSpacing * 95.0f, labelSpacing * 49.0f);
+	if (!fIsSavePanel) {
+		// Leave the original file list width available beside the sidebar.
+		fPanelSidebar = new SidebarView(true);
+		windRect.right += ceilf(fPanelSidebar->PreferredSize().width)
+			+ be_control_look->GetScrollBarWidth() + labelSpacing;
+		windRect.bottom += labelSpacing * 34;
+	}
 	MoveTo(windRect.LeftTop());
 	ResizeTo(windRect.Width(), windRect.Height());
 
@@ -563,12 +575,19 @@ TFilePanel::SwitchDirectory(const entry_ref* ref)
 	if (entry.InitCheck() != B_OK)
 		return;
 
-	if (!entry.Exists())
+	if (!entry.IsDirectory())
 		return;
 
+	bool wasQuery = PoseView()->IsQueryView();
+	PoseView()->fTag.Truncate(0);
 	PoseView()->SetIsDesktop(isDesktop);
-	_inherited::SwitchDirectory(&setToRef);
-		// calls AddPosesCompleted() for the rest
+	if (wasQuery && setToRef == *TargetModel()->EntryRef())
+		PoseView()->Refresh();
+	else
+		_inherited::SwitchDirectory(&setToRef);
+
+	if (fPanelSidebar != NULL)
+		fPanelSidebar->SetCurrent(TargetModel()->EntryRef());
 
 	if (fMobile)
 		fNewFolderButton->SetEnabled(!PoseView()->TargetVolumeIsReadOnly());
@@ -661,7 +680,7 @@ TFilePanel::AdjustButton()
 					break;
 				}
 			}
-		} else if ((fNodeFlavors & B_DIRECTORY_NODE) != 0) {
+		} else if ((fNodeFlavors & B_DIRECTORY_NODE) != 0 && !PoseView()->IsQueryView()) {
 			// No selection, but the current directory could be opened.
 			enabled = true;
 		}
@@ -731,13 +750,26 @@ TFilePanel::Init(const BMessage*)
 	BRect rect;
 	rect.top = fMenuBar->Bounds().Height() + spacing;
 	rect.left = spacing;
+	if (fPanelSidebar != NULL) {
+		fPanelSidebar->SetCurrent(TargetModel()->EntryRef());
+		fPanelSidebar->SetResizingMode(B_FOLLOW_ALL);
+		fPanelSidebar->MoveTo(rect.LeftTop());
+		fPanelSidebar->ResizeTo(ceilf(fPanelSidebar->PreferredSize().width),
+			windRect.bottom - rect.top - spacing);
+		BScrollView* scroll = new BScrollView("sidebar scroll", fPanelSidebar,
+			B_FOLLOW_LEFT | B_FOLLOW_TOP_BOTTOM, 0, false, true, B_NO_BORDER);
+		fBackView->AddChild(scroll);
+		rect.left = scroll->Frame().right + spacing;
+	}
 	rect.right = rect.left + (spacing * 50);
 	rect.bottom = rect.top + (f_height > 22 ? f_height : 22);
 
 	fDirMenuField = new BMenuField(rect, "DirMenuField", "", NULL);
 	fDirMenuField->MenuBar()->SetFont(be_plain_font);
 	fDirMenuField->SetDivider(0);
-	fDirMenuField->MenuBar()->SetMaxContentWidth(rect.Width() - 26.0f);
+	const float minWidth = spacing * 60;
+	fDirMenuField->MenuBar()->SetMaxContentWidth(
+		std::min(rect.Width(), minWidth - rect.left - spacing) - 26.0f);
 		// Make room for the icon
 
 	fDirMenu = new BDirMenu(fDirMenuField->MenuBar(), this, kSwitchDirectory, "refs");
@@ -807,7 +839,7 @@ TFilePanel::Init(const BMessage*)
 	fPoseContainer->SetResizingMode(B_FOLLOW_ALL);
 	fBorderedView->EnableBorderHighlight(true);
 
-	rect.left = spacing;
+	rect.left = fDirMenuField->Frame().left;
 	rect.top = fDirMenuField->Frame().bottom + spacing;
 	rect.right = windRect.Width() - spacing;
 	rect.bottom = defaultButtonRect.top - spacing;
@@ -880,7 +912,7 @@ TFilePanel::Init(const BMessage*)
 
 	SetTitle(title.String());
 
-	SetSizeLimits(spacing * 60, 10000, spacing * 33, 10000);
+	SetSizeLimits(minWidth, 10000, spacing * 33, 10000);
 }
 
 
@@ -1342,6 +1374,24 @@ TFilePanel::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kFindTagged:
+		{
+			const char* tag = message->GetString("tag", "");
+			if (fPanelSidebar == NULL || fMobile || tag[0] == '\0')
+				break;
+
+			// Keep the real directory as the way back from the query.
+			PoseView()->fTag = tag;
+			PoseView()->Refresh();
+			fPanelSidebar->SetCurrent(NULL, tag);
+			BString label(B_TRANSLATE("Tagged %tag"));
+			label.ReplaceFirst("%tag", tag);
+			BMenuItem* item = fDirMenuField->MenuBar()->ItemAt(0);
+			if (item != NULL)
+				item->SetLabel(label.String());
+			break;
+		}
+
 		case kSwitchDirectory:
 		{
 			entry_ref ref;
@@ -1512,6 +1562,11 @@ TFilePanel::OpenDirectory()
 void
 TFilePanel::OpenParent()
 {
+	if (PoseView()->IsQueryView()) {
+		SwitchDirectory(TargetModel()->EntryRef());
+		return;
+	}
+
 	BEntry entry(TargetModel()->EntryRef());
 	Model oldModel(*PoseView()->TargetModel());
 	const node_ref* oldNode = oldModel.NodeRef();
@@ -1754,7 +1809,7 @@ TFilePanel::HandleOpenButton()
 		}
 
 		OpenSelectionCommon(&message);
-	} else if ((fNodeFlavors & B_DIRECTORY_NODE) != 0) {
+	} else if ((fNodeFlavors & B_DIRECTORY_NODE) != 0 && !PoseView()->IsQueryView()) {
 		// Open the current directory.
 		BMessage message(*fMessage);
 		message.AddRef("refs", TargetModel()->EntryRef());
@@ -1814,6 +1869,9 @@ TFilePanel::SetMobile(bool mobile)
 
 	BView* controls[] = { fPoseContainer, fTextControl,
 		FindView("cancel button"), FindView("default button") };
+	if (mobile && PoseView()->IsQueryView())
+		SwitchDirectory(TargetModel()->EntryRef());
+
 	fMobile = mobile;
 	if (mobile) {
 		fDesktopSize = Bounds().Size();
@@ -1827,6 +1885,8 @@ TFilePanel::SetMobile(bool mobile)
 			if (controls[i] != NULL)
 				fDesktopControls[i] = controls[i]->Frame();
 		}
+		if (fPanelSidebar != NULL)
+			fPanelSidebar->Parent()->Hide();
 		fMenuBar->Hide();
 		fCountContainer->Hide();
 		fDirMenuField->Hide();
@@ -1846,6 +1906,8 @@ TFilePanel::SetMobile(bool mobile)
 		fNewFolderButton->Hide();
 		fCountContainer->Show();
 		fMenuBar->Show();
+		if (fPanelSidebar != NULL)
+			fPanelSidebar->Parent()->Show();
 		for (size_t i = 0; i < B_COUNT_OF(controls); i++) {
 			if (controls[i] != NULL)
 				place_view(controls[i], fDesktopControls[i]);
@@ -2082,9 +2144,50 @@ BFilePanelPoseView::SavePoseLocations(BRect*)
 }
 
 
+// InitDirentIterator runs with the window locked. Defer volume access and
+// query setup until the pose worker reads the first batch with it unlocked.
+class TagEntryList : public EntryIteratorList {
+public:
+	explicit TagEntryList(const char* tag)
+		:
+		fPredicate(TagPredicate(tag))
+	{
+	}
+
+	virtual int32 GetNextDirents(struct dirent* buffer, size_t length, int32 count)
+	{
+		if (!fPredicate.IsEmpty()) {
+			BVolumeRoster roster;
+			BVolume volume;
+			while (roster.GetNextVolume(&volume) == B_OK) {
+				if (!volume.KnowsQuery() || !volume.IsPersistent())
+					continue;
+
+				BQuery* query = new BQuery;
+				if (query->SetVolume(&volume) == B_OK
+					&& query->SetPredicate(fPredicate.String()) == B_OK
+					&& query->Fetch() == B_OK) {
+					AddItem(query);
+				} else
+					delete query;
+			}
+			fPredicate.Truncate(0);
+		}
+
+		return EntryIteratorList::GetNextDirents(buffer, length, count);
+	}
+
+private:
+	BString fPredicate;
+};
+
+
 EntryListBase*
 BFilePanelPoseView::InitDirentIterator(const entry_ref* ref)
 {
+	if (IsQueryView())
+		return new TagEntryList(fTag.String());
+
 	if (IsDesktop())
 		return DesktopPoseView::InitDesktopDirentIterator(this, ref);
 

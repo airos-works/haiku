@@ -25,13 +25,15 @@ class Model;
 // it, folders dropped on Favorites become favorites.
 class SidebarView : public BView {
 public:
-								SidebarView();
+								SidebarView(bool filePanel = false);
 	virtual						~SidebarView();
 
-			void				SetCurrent(const entry_ref* ref);
+			void				SetCurrent(const entry_ref* ref,
+									const char* tag = NULL);
 
 	virtual	void				AttachedToWindow();
 	virtual	void				DetachedFromWindow();
+	virtual	void				FrameResized(float width, float height);
 	virtual	void				Draw(BRect updateRect);
 	virtual	void				MouseDown(BPoint where);
 	virtual	void				MouseMoved(BPoint where, uint32 transit,
@@ -66,9 +68,10 @@ private:
 
 			void				_Rebuild();
 			void				_AddHeader(const char* label);
-			void				_AddFolder(RowType type, const entry_ref& ref,
+			Row*				_AddFolder(RowType type, const entry_ref& ref,
 									const char* label);
 			void				_Layout();
+			void				_UpdateScrollBar();
 			int32				_RowAt(BPoint where) const;
 			BRect				_EjectRect(const Row* row) const;
 			void				_Open(const Row* row, bool newWindow);
@@ -78,6 +81,8 @@ private:
 
 			BObjectList<Row, true> fRows;
 			entry_ref			fCurrent;
+			BString				fCurrentTag;
+			bool				fFilePanel;
 			int32				fHover;
 			int32				fDropTarget;
 			float				fHeight;
