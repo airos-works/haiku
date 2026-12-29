@@ -154,9 +154,11 @@ NotificationView::AttachedToWindow()
 			button->SetTarget(this);
 	}
 
-	BMessage msg(kExpireBanner);
-	msg.AddInt64("serial", fSerial);
-	fRunner = new BMessageRunner(BMessenger(Window()), &msg, fTimeout, 1);
+	if (fTimeout != B_INFINITE_TIMEOUT) {
+		BMessage msg(kExpireBanner);
+		msg.AddInt64("serial", fSerial);
+		fRunner = new BMessageRunner(BMessenger(Window()), &msg, fTimeout, 1);
+	}
 }
 
 

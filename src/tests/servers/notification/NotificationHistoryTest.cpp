@@ -72,11 +72,14 @@ main()
 	AppUsage app("Test", "application/x-test-a");
 	app.SetBanner(false);
 	app.SetSound(false);
+	app.SetPreview(false);
+	app.SetPersistent(true);
 	BMessage storage;
 	CHECK(storage.AddFlat("app_usage", &app) == B_OK);
 	AppUsage loaded;
 	CHECK(storage.FindFlat("app_usage", &loaded) == B_OK);
 	CHECK(loaded.Allowed() && !loaded.ShowBanner() && !loaded.PlaySound());
+	CHECK(!loaded.ShowPreview() && loaded.Persistent());
 
 	BMessage legacy;
 	legacy.AddString("name", app.AppName());
@@ -86,6 +89,7 @@ main()
 	CHECK(legacy.Flatten(buffer.data(), buffer.size()) == B_OK);
 	CHECK(loaded.Unflatten(app.TypeCode(), buffer.data(), buffer.size()) == B_OK);
 	CHECK(!loaded.Allowed() && loaded.ShowBanner() && loaded.PlaySound());
+	CHECK(loaded.ShowPreview() && !loaded.Persistent());
 	puts("Notification history and settings passed");
 	return 0;
 }

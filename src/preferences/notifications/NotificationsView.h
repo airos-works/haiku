@@ -59,8 +59,7 @@ public:
 
 			// For the touch layout (PrefletWinMobile.cpp)
 			const appusage_t&	Applications() const { return fAppFilters; }
-			void				SetDelivery(const char* signature, bool allowed,
-									bool banner, bool sound);
+			void				DeliveryChanged(AppUsage* app);
 			void				RemoveApplication(const char* signature);
 			void				AddApplication();
 
@@ -81,6 +80,8 @@ private:
 			BCheckBox*			fMuteAll;
 			BCheckBox*			fBanner;
 			BCheckBox*			fSound;
+			BCheckBox*			fPreview;
+			BCheckBox*			fPersistent;
 			BColumnListView*	fApplications;
 			AppRow*				fSelectedRow;
 			BStringColumn*		fAppCol;

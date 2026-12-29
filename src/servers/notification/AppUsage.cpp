@@ -53,6 +53,8 @@ AppUsage::_Archive(BMessage& msg) const
 	msg.AddBool("allow", fAllow);
 	msg.AddBool("banner", fBanner);
 	msg.AddBool("sound", fSound);
+	msg.AddBool("preview", fPreview);
+	msg.AddBool("persistent", fPersistent);
 }
 
 
@@ -111,6 +113,8 @@ AppUsage::Unflatten(type_code code, const void* buffer,
 		msg.FindBool("allow", &fAllow);
 		fBanner = msg.GetBool("banner", true);
 		fSound = msg.GetBool("sound", true);
+		fPreview = msg.GetBool("preview", true);
+		fPersistent = msg.GetBool("persistent", false);
 	}
 	
 	return status;

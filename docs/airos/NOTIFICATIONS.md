@@ -32,7 +32,19 @@ when it sends another notification.
 | Mute an app or turn off Allow notifications | Drop its notifications before sound, history or banner delivery |
 | Turn off Show banners | Keep the notification in the center or drawer without a banner |
 | Turn off Play sounds | Suppress the notification sound independently of the banner |
+| Turn off Show banner previews | Show only the sender and a generic message in banners, including mobile Undo |
+| Turn on Keep banners visible | Skip the timer for this app’s banners |
 | Turn on Do Not Disturb | Silence sounds and hide banners across apps while retaining accepted notifications |
+
+Previews are on and persistence is off by default. Hiding previews affects
+only new banners. The full content and actions remain in Notification
+Center or the drawer. This setting does not lock those views or prevent
+someone from opening a notification.
+
+A persistent banner ignores the app’s requested timeout. Dismiss or open
+it as usual. Replacement, eviction and clearing still work. MobileShell
+shows one banner at a time, so a newer banner can take its place and
+opening the drawer hides it. Swipe dismissal still offers a timed Undo.
 
 Do Not Disturb stays on until you turn it off. It preserves individual
 app settings. It does not dismiss existing notifications. The master
@@ -148,3 +160,14 @@ old settings. For an end-to-end check, enable Do Not Disturb and run
 `NotificationReplyTest button`. Choose **Second** from the center or drawer.
 Expect button 2 and a user close. Disable Do Not Disturb and repeat from
 the banner.
+
+To check banner style, run `notify --title Sample "Hello"` once to make
+the sender appear. Open preferences, choose **notify**, disable previews
+and enable persistent banners. Run the following command.
+
+```sh
+notify --timeout 1 --group Inbox --title "Travel" "Your room is ready"
+```
+
+After five seconds the banner should still be visible without the group,
+title or text. Check the center or drawer for the original message.

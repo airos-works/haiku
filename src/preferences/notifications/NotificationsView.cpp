@@ -106,6 +106,13 @@ NotificationsView::NotificationsView(SettingsHost* host)
 	fSound = new BCheckBox("sound", B_TRANSLATE("Play sounds"),
 		new BMessage(kMuteChanged));
 
+	fPreview = new BCheckBox("preview", B_TRANSLATE("Show banner previews"),
+		new BMessage(kMuteChanged));
+	fPreview->SetToolTip(B_TRANSLATE("When off, banners show only the app name "
+		"and a generic message. Open Notification Center to read the details."));
+	fPersistent = new BCheckBox("persistent", B_TRANSLATE("Keep banners visible"),
+		new BMessage(kMuteChanged));
+
 	// Add views
 	BLayoutBuilder::Group<>(this, B_VERTICAL)
 		.AddGroup(B_HORIZONTAL)
@@ -120,6 +127,11 @@ NotificationsView::NotificationsView(SettingsHost* host)
 		.AddGroup(B_HORIZONTAL)
 			.Add(fBanner)
 			.Add(fSound)
+			.AddGlue()
+		.End()
+		.AddGroup(B_HORIZONTAL)
+			.Add(fPreview)
+			.Add(fPersistent)
 			.AddGlue()
 		.End()
 		.SetInsets(B_USE_WINDOW_SPACING, B_USE_WINDOW_SPACING,
@@ -157,6 +169,8 @@ NotificationsView::AttachedToWindow()
 	fMuteAll->SetTarget(this);
 	fBanner->SetTarget(this);
 	fSound->SetTarget(this);
+	fPreview->SetTarget(this);
+	fPersistent->SetTarget(this);
 	fAddAppPanel->SetTarget(this);
 	_RecallItemSettings();
 }
@@ -177,10 +191,18 @@ NotificationsView::MessageReceived(BMessage* msg)
 		}
 		case kMuteChanged:
 		{
-			if (fSelectedRow != NULL) {
-				SetDelivery(fSelectedRow->Signature(), !fMuteAll->Value(),
-					fBanner->Value(), fSound->Value());
-			}
+			if (fSelectedRow == NULL)
+				break;
+			auto it = fAppFilters.find(fSelectedRow->Signature());
+			if (it == fAppFilters.end())
+				break;
+			AppUsage* app = it->second;
+			app->SetAllowed(!fMuteAll->Value());
+			app->SetBanner(fBanner->Value());
+			app->SetSound(fSound->Value());
+			app->SetPreview(fPreview->Value());
+			app->SetPersistent(fPersistent->Value());
+			DeliveryChanged(app);
 			break;
 		}
 		case kAddApplication:
@@ -269,20 +291,13 @@ NotificationsView::MessageReceived(BMessage* msg)
 
 
 void
-NotificationsView::SetDelivery(const char* signature, bool allowed, bool banner,
-	bool sound)
+NotificationsView::DeliveryChanged(AppUsage* app)
 {
-	appusage_t::iterator it = fAppFilters.find(signature);
-	if (it == fAppFilters.end())
-		return;
-	fDiscovered.erase(it->first);
-	it->second->SetAllowed(allowed);
-	it->second->SetBanner(banner);
-	it->second->SetSound(sound);
+	fDiscovered.erase(app->Signature());
 	for (int32 i = 0; i < fApplications->CountRows(); i++) {
 		AppRow* row = dynamic_cast<AppRow*>(fApplications->RowAt(i));
-		if (row != NULL && strcmp(row->Signature(), signature) == 0)
-			row->SetAllowed(allowed);
+		if (row != NULL && strcmp(row->Signature(), app->Signature()) == 0)
+			row->SetAllowed(app->Allowed());
 	}
 	_RecallItemSettings();
 	Window()->PostMessage(kApply);
@@ -403,6 +418,11 @@ NotificationsView::_RecallItemSettings()
 	fSound->SetEnabled(app != NULL && app->Allowed());
 	fBanner->SetValue(app != NULL && app->ShowBanner());
 	fSound->SetValue(app != NULL && app->PlaySound());
+	bool banner = app != NULL && app->Allowed() && app->ShowBanner();
+	fPreview->SetEnabled(banner);
+	fPersistent->SetEnabled(banner);
+	fPreview->SetValue(app != NULL && app->ShowPreview());
+	fPersistent->SetValue(app != NULL && app->Persistent());
 }
 
 

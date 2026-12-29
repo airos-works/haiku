@@ -81,17 +81,21 @@ NotificationBanner::NotificationBanner(BRect frame)
 void
 NotificationBanner::SetNotice(const NotificationEntry& notice, bool undo)
 {
-	fRow = { notice.serial, notice.title, notice.detail };
+	const char* summary = notice.archive.GetString("banner_summary", NULL);
+	if (summary != NULL)
+		fRow = { notice.serial, notice.archive.GetString("_appname", ""), summary };
+	else
+		fRow = { notice.serial, notice.title, notice.detail };
 	fExpanded = false;
 	fPressed = -1;
 	fOffset = 0;
 	fUndo = undo;
 	fActions.clear();
 	if (undo) {
+		fRow.detail = fRow.title;
 		fRow.title = "Notification dismissed";
-		fRow.detail = notice.title;
 		fActions.push_back(BMobileKit::Detail::KitString("Undo"));
-	} else {
+	} else if (summary == NULL) {
 		const char* label;
 		for (int i = 0; i < 3 && notice.archive.FindString("_buttons", i, &label) == B_OK; i++)
 			fActions.push_back(label);

@@ -47,6 +47,8 @@ static const uint32 kMobilePosition = 'mnPs';	// "value"
 static const uint32 kMobileAllow = 'mnAl';
 static const uint32 kMobileBanner = 'mnBa';
 static const uint32 kMobileSound = 'mnSo';
+static const uint32 kMobilePreview = 'mnPv';
+static const uint32 kMobilePersistent = 'mnKe';
 static const uint32 kMobileQuiet = 'mnDn';
 static const uint32 kMobileRemove = 'mnRm';		// "signature"
 static const uint32 kMobileAdd = 'mnAd';
@@ -173,6 +175,13 @@ PrefletWin::_BuildPage(ListPage* page)
 			AddHeader(table, B_TRANSLATE("Alerts"));
 			toggle(B_TRANSLATE("Show banners"), app->ShowBanner(), kMobileBanner);
 			toggle(B_TRANSLATE("Play sounds"), app->PlaySound(), kMobileSound);
+			if (app->ShowBanner()) {
+				AddHeader(table, B_TRANSLATE("Banners"));
+				toggle(B_TRANSLATE("Show banner previews"), app->ShowPreview(),
+					kMobilePreview);
+				toggle(B_TRANSLATE("Keep banners visible"), app->Persistent(),
+					kMobilePersistent);
+			}
 		}
 		return;
 	}
@@ -300,16 +309,32 @@ PrefletWin::_MobileMessage(BMessage* message)
 		case kMobileAllow:
 		case kMobileBanner:
 		case kMobileSound:
+		case kMobilePreview:
+		case kMobilePersistent:
 		{
 			auto it = apps->Applications().find(message->GetString("signature", ""));
 			if (it == apps->Applications().end())
 				return true;
 			AppUsage* app = it->second;
 			bool value = message->GetBool("value", true);
-			apps->SetDelivery(app->Signature(),
-				message->what == kMobileAllow ? value : app->Allowed(),
-				message->what == kMobileBanner ? value : app->ShowBanner(),
-				message->what == kMobileSound ? value : app->PlaySound());
+			switch (message->what) {
+				case kMobileAllow:
+					app->SetAllowed(value);
+					break;
+				case kMobileBanner:
+					app->SetBanner(value);
+					break;
+				case kMobileSound:
+					app->SetSound(value);
+					break;
+				case kMobilePreview:
+					app->SetPreview(value);
+					break;
+				case kMobilePersistent:
+					app->SetPersistent(value);
+					break;
+			}
+			apps->DeliveryChanged(app);
 			return true;
 		}
 

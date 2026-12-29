@@ -43,6 +43,11 @@ public:
 			void						SetBanner(bool show) { fBanner = show; }
 			void						SetSound(bool play) { fSound = play; }
 
+			bool						ShowPreview() const { return fPreview; }
+			bool						Persistent() const { return fPersistent; }
+			void						SetPreview(bool show) { fPreview = show; }
+			void						SetPersistent(bool keep) { fPersistent = keep; }
+
 private:
 			void						_Archive(BMessage& msg) const;
 
@@ -51,6 +56,8 @@ private:
 			bool						fAllow;
 			bool						fBanner = true;
 			bool						fSound = true;
+			bool						fPreview = true;
+			bool						fPersistent = false;
 };
 
 #endif	// _APP_USAGE_H

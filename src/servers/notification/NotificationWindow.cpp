@@ -289,7 +289,10 @@ NotificationWindow::_Deliver(BMessage& request, BNotification* notification,
 	if (sound && type >= B_INFORMATION_NOTIFICATION && type < B_PROGRESS_NOTIFICATION)
 		system_beep(kSoundNames[type]);
 
-	bigtime_t timeout = request.GetInt64("timeout", fTimeout);
+	bool preview = policy == NULL || policy->ShowPreview();
+	const char* summary = B_TRANSLATE("New notification");
+	bigtime_t timeout = policy != NULL && policy->Persistent()
+		? B_INFINITE_TIMEOUT : request.GetInt64("timeout", fTimeout);
 	BMessenger shell("application/x-vnd.airOS-MobileShell");
 	if (shell.IsValid()) {
 		BMessage notice(request), accepted;
@@ -297,6 +300,9 @@ NotificationWindow::_Deliver(BMessage& request, BNotification* notification,
 		notice.RemoveName("_icon");
 		notice.SetInt64("timeout", timeout);
 		notice.SetBool("show_banner", banner);
+		notice.RemoveName("banner_summary");
+		if (!preview)
+			notice.AddString("banner_summary", summary);
 		if (shell.SendMessage(&notice, &accepted, 100000, 500000) == B_OK
 			&& accepted.what == kMobileNotification) {
 			delete notification;
@@ -312,13 +318,24 @@ NotificationWindow::_Deliver(BMessage& request, BNotification* notification,
 		system_beep(kSoundNames[type]);
 
 	if (banner) {
-		group_key key(notification->SourceSignature(), notification->Group());
+		// Keep the original archive for deliberate access from the center.
+		// Supply only display-safe fields to the banner and group header.
+		BMessage summaryRequest;
+		if (!preview) {
+			summaryRequest.AddInt32("_type", B_INFORMATION_NOTIFICATION);
+			summaryRequest.AddString("_group", name);
+			summaryRequest.AddString("_title", summary);
+			delete notification;
+			notification = new BNotification(&summaryRequest);
+		}
+		group_key key(signature, notification->Group());
 		AppGroupView*& group = fAppViews[key];
 		if (group == NULL) {
 			group = new AppGroupView(key.second.IsEmpty() ? NULL : key.second.String());
 			GetLayout()->AddView(group);
 		}
-		group->AddInfo(new NotificationView(notification, timeout, entry.serial, request));
+		group->AddInfo(new NotificationView(notification, timeout, entry.serial,
+			preview ? request : summaryRequest));
 	} else
 		delete notification;
 

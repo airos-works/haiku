@@ -919,8 +919,9 @@ ShellApp::MessageReceived(BMessage* message)
 				&& fBannerWindow->Lock()) {
 				fBanner->SetNotice(notice);
 				fBannerSerial = notice.serial;
-				fBannerEnds = system_time() + std::clamp<bigtime_t>(
-					message->GetInt64("timeout", 10000000), 1000000, 60000000);
+				bigtime_t timeout = message->GetInt64("timeout", 10000000);
+				fBannerEnds = timeout == B_INFINITE_TIMEOUT ? B_INFINITE_TIMEOUT
+					: system_time() + std::clamp<bigtime_t>(timeout, 1000000, 60000000);
 				if (fBannerWindow->IsHidden())
 					fBannerWindow->Show();
 				fBannerWindow->Unlock();
@@ -939,7 +940,7 @@ ShellApp::MessageReceived(BMessage* message)
 			if (notice == NULL)
 				break;
 			if (message->what == kResizeNotice) {
-				if (serial == fBannerSerial)
+				if (serial == fBannerSerial && fBannerEnds != B_INFINITE_TIMEOUT)
 					fBannerEnds = system_time() + 20000000;
 				break;
 			}
