@@ -870,8 +870,14 @@ HaikuControlLook::DrawScrollBarButton(BView* view, BRect rect,
 	bool isEnabled = (flags & B_DISABLED) == 0;
 
 	rgb_color buttonColor = isEnabled ? base : _Tint(base, B_LIGHTEN_1_TINT);
-	DrawButtonBackground(view, rect, updateRect, buttonColor, flags,
-		BControlLook::B_ALL_BORDERS, orientation);
+	if (ui_theme() == kBubblegumTheme) {
+		// Arrow buttons meet the track edge to edge.
+		DrawButtonBackground(view, rect, updateRect, 0.f, buttonColor,
+			flags, B_ALL_BORDERS, orientation);
+	} else {
+		DrawButtonBackground(view, rect, updateRect, buttonColor, flags,
+			B_ALL_BORDERS, orientation);
+	}
 
 	rect.InsetBy(-1, -1);
 	rgb_color textColor = text;
@@ -886,6 +892,14 @@ HaikuControlLook::DrawScrollBarButton(BView* view, BRect rect,
 	// revert clipping constraints
 	view->PopState();
 }
+
+
+static rgb_color
+bubblegum_track_color(rgb_color panel)
+{
+	return tint_color(panel, 1.06f);
+}
+
 
 void
 HaikuControlLook::DrawScrollBarBackground(BView* view, BRect& rect1,
@@ -914,6 +928,14 @@ HaikuControlLook::DrawScrollBarBackground(BView* view, BRect& rect,
 
 	// fill background, we'll draw arrows and thumb on top
 	view->SetDrawingMode(B_OP_COPY);
+
+	if (ui_theme() == kBubblegumTheme) {
+		// The track continues around the rounded ends without a divider.
+		view->SetHighColor(bubblegum_track_color(base));
+		view->FillRect(rect);
+		view->PopState();
+		return;
+	}
 
 	float gradient1Tint;
 	float gradient2Tint;
@@ -1070,7 +1092,34 @@ HaikuControlLook::DrawScrollBarThumb(BView* view, BRect& rect,
 	view->SetHighColor(dark1);
 
 	// draw scroll thumb
-	if (isEnabled) {
+	if (ui_theme() == kBubblegumTheme) {
+		// The track is normally drawn only on either side of the thumb.
+		// Repaint underneath it too, including the corners exposed on drag.
+		rgb_color track
+			= bubblegum_track_color(ui_color(B_PANEL_BACKGROUND_COLOR));
+		view->SetHighColor(track);
+		view->FillRect(rect);
+
+		// Leave the hit area intact. Both states use the same two concentric
+		// rounded fills, with the gradient running across the short axis.
+		if (rect.Width() >= 4 && rect.Height() >= 4)
+			rect.InsetBy(1, 1);
+		float radius = (std::min(rect.Width(), rect.Height()) + 1) / 2;
+		rgb_color outline = ui_color(B_CONTROL_BORDER_COLOR);
+		if (!isEnabled) {
+			thumbColor = mix_color(thumbColor, track, 110);
+			outline = mix_color(outline, track, 125);
+		}
+		view->SetHighColor(outline);
+		view->FillRoundRect(rect, radius, radius);
+
+		if (radius > 1) {
+			BGradientLinear fill;
+			BRect inside = rect.InsetByCopy(1, 1);
+			_MakeGradient(fill, inside, thumbColor, 0.78f, 1.06f, orientation);
+			view->FillRoundRect(inside, radius - 1, radius - 1, fill);
+		}
+	} else if (isEnabled) {
 		// fill the clickable surface of the thumb
 		DrawButtonBackground(view, rect, updateRect, thumbColor, 0,
 			B_ALL_BORDERS, orientation);

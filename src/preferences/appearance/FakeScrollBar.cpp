@@ -33,7 +33,8 @@ FakeScrollBar::FakeScrollBar(bool drawArrows, bool doubleArrows,
 	:
 	BControl("FakeScrollBar", NULL, message, B_WILL_DRAW | B_NAVIGABLE),
 	fDrawArrows(drawArrows),
-	fDoubleArrows(doubleArrows)
+	fDoubleArrows(doubleArrows),
+	fKnobStyle(BControlLook::B_KNOB_NONE)
 {
 	float height = be_control_look->GetScrollBarWidth(B_HORIZONTAL);
 	height += be_control_look->ComposeSpacing(B_USE_HALF_ITEM_SPACING);
