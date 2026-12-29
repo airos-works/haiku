@@ -55,7 +55,6 @@
 #include <Mime.h>
 #include <Node.h>
 #include <Notification.h>
-#include <Notifications.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <PropertyInfo.h>
@@ -65,6 +64,7 @@
 #include <ScrollBar.h>
 #include <ScrollView.h>
 #include <String.h>
+#include <StringList.h>
 #include <StringView.h>
 #include <TranslationUtils.h>
 #include <TranslatorFormats.h>
@@ -2657,9 +2657,7 @@ TermView::_SaveDownload(int32 id)
 }
 
 
-/*!	A notification through the notification server, as BNotification::Send()
-	sends it, with the fields air/OS's notification_server answers: clicks
-	and buttons, and the notification going away.
+/*!	OSC 99 can request replies for activation, dismissal or both.
 */
 void
 TermView::_SendNotification(const TermNotification& notification)
@@ -2709,36 +2707,39 @@ TermView::_SendNotification(const TermNotification& notification)
 	else if (notification.timeout == 0)
 		timeout = 24LL * 3600 * 1000000;
 
-	// see notification_server's NotificationView
-	BMessage request(kNotificationMessage);
-	if (message.Archive(&request) != B_OK)
+	bool activate = notification.focusOnActivation
+		|| notification.reportActivation || !notification.buttons.empty();
+	if (!activate && !notification.reportClose) {
+		message.Send(timeout);
 		return;
-	if (timeout > 0)
-		request.AddInt64("timeout", timeout);
+	}
+
 	BString view;
 	view.SetToFormat("%p", this);
 	const char* id = notification.identifier.empty() ? "0"
 		: notification.identifier.c_str();
-	request.AddMessenger("_reply:target", fWindowMessenger);
-	if (notification.focusOnActivation
-		|| notification.reportActivation) {
-		BMessage activated(MSG_NOTIFICATION_ACTIVATED);
+
+	BMessage activated(MSG_NOTIFICATION_ACTIVATED);
+	if (activate) {
 		activated.AddString("view", view);
 		activated.AddString("id", id);
 		activated.AddInt32("actions",
 			(notification.focusOnActivation ? 1 : 0)
 				| (notification.reportActivation ? 2 : 0));
-		request.AddMessage("_reply:activated", &activated);
 	}
+	BMessage closed(MSG_NOTIFICATION_CLOSED);
 	if (notification.reportClose) {
-		BMessage closed(MSG_NOTIFICATION_CLOSED);
 		closed.AddString("view", view);
 		closed.AddString("id", id);
-		request.AddMessage("_reply:closed", &closed);
 	}
-	for (size_t i = 0; i < notification.buttons.size(); i++)
-		request.AddString("_buttons", notification.buttons[i].c_str());
-	BMessenger(kNotificationServerSignature).SendMessage(&request);
+
+	BStringList buttons;
+	for (size_t i = 0; i < notification.buttons.size(); i++) {
+		if (!buttons.Add(notification.buttons[i].c_str()))
+			return;
+	}
+	message.SendWithReply(fWindowMessenger, activate ? &activated : NULL,
+		notification.reportClose ? &closed : NULL, &buttons, timeout);
 }
 
 

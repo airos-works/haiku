@@ -21,6 +21,8 @@ enum notification_type {
 };
 
 class BBitmap;
+class BMessenger;
+class BStringList;
 
 
 class BNotification : public BArchivable {
@@ -72,8 +74,15 @@ public:
 			status_t			SetIcon(const BBitmap* icon);
 
 			status_t			Send(bigtime_t timeout = -1);
+			status_t			SendWithReply(const BMessenger& target,
+									const BMessage* activated,
+									const BMessage* closed = NULL,
+									const BStringList* buttons = NULL,
+									bigtime_t timeout = -1);
 
 private:
+			status_t			_Send(BMessage& request, bigtime_t timeout);
+
 	virtual	void _ReservedNotification1();
 	virtual	void _ReservedNotification2();
 	virtual	void _ReservedNotification3();

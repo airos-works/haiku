@@ -20,9 +20,11 @@
 
 #include <Bitmap.h>
 #include <Message.h>
+#include <Messenger.h>
 #include <NodeInfo.h>
 #include <Path.h>
 #include <Roster.h>
+#include <StringList.h>
 
 
 BNotification::BNotification(notification_type type)
@@ -447,8 +449,41 @@ BNotification::SetIcon(const BBitmap* icon)
 status_t
 BNotification::Send(bigtime_t timeout)
 {
-	BMessage msg(kNotificationMessage);
+	BMessage request(kNotificationMessage);
+	return _Send(request, timeout);
+}
 
+
+status_t
+BNotification::SendWithReply(const BMessenger& target,
+	const BMessage* activated, const BMessage* closed,
+	const BStringList* buttons, bigtime_t timeout)
+{
+	if (!target.IsValid())
+		return B_BAD_HANDLER;
+	if (activated == NULL && (closed == NULL
+			|| (buttons != NULL && !buttons->IsEmpty()))) {
+		return B_BAD_VALUE;
+	}
+
+	BMessage request(kNotificationMessage);
+	status_t status = request.AddMessenger("_reply:target", target);
+	if (status == B_OK && activated != NULL)
+		status = request.AddMessage("_reply:activated", activated);
+	if (status == B_OK && closed != NULL)
+		status = request.AddMessage("_reply:closed", closed);
+	if (status == B_OK && buttons != NULL)
+		status = request.AddStrings("_buttons", *buttons);
+	if (status != B_OK)
+		return status;
+
+	return _Send(request, timeout);
+}
+
+
+status_t
+BNotification::_Send(BMessage& msg, bigtime_t timeout)
+{
 	// Archive notification
 	status_t ret = Archive(&msg);
 

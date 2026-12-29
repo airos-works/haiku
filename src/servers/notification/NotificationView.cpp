@@ -88,13 +88,18 @@ NotificationView::NotificationView(BNotification* notification, bigtime_t timeou
 	fCloseClicked(false),
 	fPreviewModeOn(false),
 	fButtons(NULL),
+	fHasActivatedMessage(false),
+	fHasClosedMessage(false),
 	fReplaced(false),
 	fClosedByUser(false)
 {
 	if (request != NULL) {
 		request->FindMessenger("_reply:target", &fReplyTarget);
-		request->FindMessage("_reply:activated", &fActivatedMessage);
-		request->FindMessage("_reply:closed", &fClosedMessage);
+		// A message with just a what code is a valid reply template.
+		fHasActivatedMessage = request->FindMessage("_reply:activated",
+			&fActivatedMessage) == B_OK;
+		fHasClosedMessage = request->FindMessage("_reply:closed",
+			&fClosedMessage) == B_OK;
 	}
 
 	if (fNotification->Icon() != NULL) {
@@ -156,7 +161,7 @@ NotificationView::NotificationView(BNotification* notification, bigtime_t timeou
 
 NotificationView::~NotificationView()
 {
-	if (!fReplaced && !fClosedMessage.IsEmpty()) {
+	if (!fReplaced && fHasClosedMessage) {
 		// "by_user": clicked or dismissed, not timed out
 		BMessage closed(fClosedMessage);
 		closed.SetBool("by_user", fClosedByUser);
@@ -200,7 +205,7 @@ NotificationView::MessageReceived(BMessage* msg)
 	switch (msg->what) {
 		case kNotificationButton:
 		{
-			if (!fActivatedMessage.IsEmpty())
+			if (fHasActivatedMessage)
 				_Reply(fActivatedMessage, msg->GetInt32("button", 0));
 			fClosedByUser = true;
 
@@ -383,7 +388,7 @@ NotificationView::MouseDown(BPoint point)
 			closeRect.left = closeRect.right - buttonSize;
 			closeRect.bottom = closeRect.top + buttonSize;
 
-			if (!closeRect.Contains(point) && !fActivatedMessage.IsEmpty()) {
+			if (!closeRect.Contains(point) && fHasActivatedMessage) {
 				// the sender wants to know, rather than be launched
 				_Reply(fActivatedMessage, 0);
 			} else if (!closeRect.Contains(point)) {

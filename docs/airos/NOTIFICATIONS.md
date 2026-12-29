@@ -1,52 +1,73 @@
 # Notifications that answer
 
-air/OS's notification_server can tell the application that sent a notification
-what became of it, instead of launching an application when it is clicked
-(`BNotification::SetOnClickApp()` and friends, which still work). There are no
-`BNotification` calls for this: archive the notification and add the fields
-below to the archive before sending it to the server.
-
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `_reply:target` | `BMessenger` | Where the answers go. Without it, nothing is sent. |
-| `_reply:activated` | `BMessage` | Sent when the notification is clicked (`"button"` 0) or one of its buttons is (`"button"` 1, 2, …). Its presence replaces launching the on-click application. |
-| `_reply:closed` | `BMessage` | Sent when the notification goes away, unless a notification with the same message ID replaced it. `"by_user"` (bool) is true when the user clicked it, one of its buttons, its close button or its group's close button, false when it timed out. |
-| `_buttons` | strings | Labels of buttons shown under the text, numbered from 1 in that order. |
-
-The answers are copies of the messages given, with `"button"` (activated) or
-`"by_user"` (closed) set; put whatever identifies the notification into them.
+Use `BNotification::SendWithReply()` when an open window needs to know
+which action the user chose or when the notification went away.
+`Send()` still works for simple notifications and on-click app launches.
 
 ```cpp
-BNotification notification(B_INFORMATION_NOTIFICATION);
-notification.SetTitle("Download finished");
-notification.SetContent("report.pdf");
-notification.SetMessageID("download-42");
+#include <Message.h>
+#include <Messenger.h>
+#include <Notification.h>
+#include <StringList.h>
 
-BMessage request(kNotificationMessage);	// as BNotification::Send() builds it
-notification.Archive(&request);
-request.AddMessenger("_reply:target", BMessenger(this));
+// In a handler attached to a looper
+BNotification notice(B_INFORMATION_NOTIFICATION);
+notice.SetTitle("Download finished");
+notice.SetContent("report.pdf");
+notice.SetMessageID("download-42");
 
-BMessage activated(kMsgNotificationActivated);
+BMessage activated(kDownloadAction);
 activated.AddString("id", "download-42");
-request.AddMessage("_reply:activated", &activated);
-
-BMessage closed(kMsgNotificationClosed);
+BMessage closed(kDownloadClosed);
 closed.AddString("id", "download-42");
-request.AddMessage("_reply:closed", &closed);
 
-request.AddString("_buttons", "Open");
-request.AddString("_buttons", "Show in folder");
-
-BMessenger(kNotificationServerSignature).SendMessage(&request);
+BStringList buttons;
+buttons.Add("Open");
+buttons.Add("Show in folder");
+status_t status = notice.SendWithReply(BMessenger(this), &activated,
+    &closed, &buttons, 10000000);
 ```
 
-`kNotificationMessage` is the notification_server's request code (`'nssm'`,
-`headers/private/notification/Notifications.h`). Terminal uses all of this for
-kitty's OSC 99 notifications (`src/apps/terminal/TermView.cpp`).
+The caller owns the messages and labels. The call copies them into a
+single request. The target must remain reachable to receive replies.
+A successful send means the request went to the server. Notification
+filters can still suppress it. The optional timeout uses microseconds,
+with the same default as `Send()`.
 
-A notification_server without this support ignores the fields and launches the
-on-click application as before, so set both if the application has to work
-there too.
+| Event | Reply fields |
+| --- | --- |
+| Open the notification | The activation message with `button` (int32) set to 0 |
+| Choose an action | The activation message with `button` set to 1 for Open or 2 for Show in folder in this example |
+| Open, choose an action or dismiss | The close message with `by_user` (bool) set to true |
+| Desktop timeout | The close message with `by_user` set to false |
+| Replace a notification with the same ID in its group | No close reply for the replaced notification |
+
+The activation reply precedes the close reply. A template containing
+only a message code works too. Include a stable identifier when handling
+several notifications. Keep `button` and `by_user` free for the server.
+
+Pass NULL for either reply you do not need. A close-only request keeps
+the ordinary on-click launch behavior. Buttons require an activation
+message. Omitting both messages or requesting buttons without an
+activation message returns `B_BAD_VALUE`. An invalid target returns
+`B_BAD_HANDLER`.
+
+## Migrating existing senders
+
+Remove the private `Notifications.h` include and the manual archive.
+The arguments replace the former `_reply:target`, `_reply:activated`,
+`_reply:closed` and `_buttons` fields in that order. The serialized
+protocol is unchanged. The reply templates belong to this send only.
+Terminal uses this API for OSC 99 in `src/apps/terminal/TermView.cpp`.
+
+Set an on-click app as a fallback when targeting older servers that
+ignore the reply fields. Older desktop servers also ignore templates
+without data fields, so include an identifier when supporting them.
+
+Run `NotificationReplyTest` on the desktop for a replacement followed by
+an automatic timeout. On either shell, pass `open`, `button` or `dismiss`
+and follow the prompt. On mobile, swipe the banner away and let Undo
+expire to test dismissal.
 
 ## MobileShell
 

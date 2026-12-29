@@ -164,6 +164,8 @@ UnitTestLib libappteststub.so
 	: libapptest.so [ TargetLibstdc++ ]
 ;
 
+SimpleTest NotificationReplyTest : NotificationReplyTest.cpp : be ;
+
 SimpleTest DanoMessageUnflattenTest : DanoMessageUnflattenTest.cpp : be ;
 
 SimpleTest DanoMessageTest :

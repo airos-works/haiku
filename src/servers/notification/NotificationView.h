@@ -94,6 +94,8 @@ private:
 			BMessage			fActivatedMessage;
 			BMessage			fClosedMessage;
 			BView*				fButtons;
+			bool				fHasActivatedMessage;
+			bool				fHasClosedMessage;
 			bool				fReplaced;
 			bool				fClosedByUser;
 };

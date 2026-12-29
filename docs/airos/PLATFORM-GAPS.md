@@ -29,10 +29,11 @@ Cancel should clear the search while retaining the selected scope.
 ## Notification actions
 
 [Android's notification builder](https://developer.android.com/reference/androidx/core/app/NotificationCompat.Builder)
-lets an app add actions through its public API. Both air/OS shells already
-support [buttons and replies](NOTIFICATIONS.md), but senders have to
-construct a private archive. [Issue #717](https://github.com/airos-works/haiku/issues/717)
-tracks public support. Verify that activating a button identifies the
+lets an app add actions through its public API. Both air/OS shells
+supported buttons and replies through private archive fields.
+[`BNotification::SendWithReply()`](NOTIFICATIONS.md) now exposes those
+actions to apps ([#717](https://github.com/airos-works/haiku/issues/717)).
+Verify that activating a button identifies the
 chosen action and that replacement, dismissal and timeout produce the
 expected replies in both shells.
 
