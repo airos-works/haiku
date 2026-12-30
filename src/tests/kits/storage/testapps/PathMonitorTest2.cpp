@@ -509,7 +509,7 @@ struct Test : private BLooper {
 		fName(name),
 		fFlags(0),
 		fLooperThread(-1),
-		fNotifications(10, true),
+		fNotifications(10),
 		fProcessedMonitoringInfos(),
 		fIsWatching(false)
 	{
@@ -717,7 +717,7 @@ protected:
 		bool recursive, bool pathOnly, bool watchStat) = 0;
 
 private:
-	typedef BObjectList<BMessage> MessageList;
+	typedef BObjectList<BMessage, true> MessageList;
 	typedef BObjectList<MonitoringInfo> MonitoringInfoList;
 
 private:
@@ -924,6 +924,16 @@ create_tests(std::vector<Test*>& tests)
 		ExpectNotification(MoveEntry("base/file1", "file2"),
 			!directoriesOnly && !pathOnly);
 		RemoveEntry("file2");
+	)
+
+	CREATE_TEST(RenameThenMoveOutside,
+		if (recursive && watchStat && !directoriesOnly) {
+			ExpectNotification(MoveEntry("base/file0", "base/saved"));
+			ExpectNotification(MoveEntry("base/saved", "outside"));
+			// The last name in the monitored tree is gone. Changes to
+			// this file must no longer reach the recursive monitor.
+			TouchEntry("outside");
+		}
 	)
 
 	CREATE_TEST(DirectoryMoveOutOfTopLevel,

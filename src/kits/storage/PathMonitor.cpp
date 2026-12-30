@@ -1804,8 +1804,13 @@ PathHandler::_DeleteEntryAlreadyRemovedFromParent(Entry* entry, bool notify)
 		_NotifyEntryCreatedOrRemoved(entry, B_ENTRY_REMOVED);
 
 	Node* node = entry->Node();
+	// A move within the watched tree adds the new entry before removing
+	// the old one. Keep the old path for descendant notifications on
+	// final removal, but unlink it when the node survives the move.
 	if (node->IsOnlyNodeEntry(entry))
 		_DeleteNode(node, notify && _WatchFilesOnly());
+	else
+		node->RemoveNodeEntry(entry);
 
 	delete entry;
 }
