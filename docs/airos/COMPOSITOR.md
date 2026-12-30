@@ -219,8 +219,8 @@ A switch or minimize replaces the active transition.
 
 Opening and closing eligible normal windows uses a 130 ms fade and a
 scale change between 94% and full size. Closing uses a snapshot and
-opening uses the live window. A separate 100 ms opacity change marks
-focus on opaque windows.
+opening uses the live window. When an opaque window gains focus, its
+shadow or glow strengthens over 100 ms. The contents stay opaque.
 
 Snapshot allocations are capped at 32 MiB. If allocation fails the switch
 or minimize still takes effect. Switching while carrying a window skips the slide.
@@ -2645,7 +2645,8 @@ Terminal vulkan_compositor_test vulkan_scanout_test pi_compositor_test gles_buff
 compositor_palette_test compositor_chrome_test compositor_bitmap_copy_test
 delayed_message_test device_copy_retry_test compositor_direct_clip_test
 compositor_display_change_test compositor_backend_test compositor_tab_shadow_test
-compositor_transition_test compositor_resize_test compositor_latency_test
+compositor_transition_test compositor_resize_test compositor_flicker_test
+compositor_latency_test
 compositor_effects_test`.
 On x86_64 with Mesa also build `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.
@@ -2667,6 +2668,19 @@ resizes a direct window while issuing normal view drawing
 commands and capturing the screen on another thread. It then writes a
 sample directly into the buffer and checks that it appears without a view
 invalidation. Repeat at 100% and 150% scaling.
+
+Run `compositor_flicker_test` with focus animations enabled. Use
+`--display` to sample the mapped display on supported hardware. The test
+raises two overlapping windows in turn, then grows and shrinks the front
+one. It repeats with a direct window. Only blue or yellow may appear at
+the sample points, even while the view takes 8 ms to paint over its
+magenta background. Without `--display`, each capture also exercises
+synchronous composition.
+
+On resize, the compositor gives the window thread and client up to
+about one 60 Hz refresh to finish the border and view update. It releases
+the desktop locks between attempts. Further resizes during the same
+outstanding update leave the original deadline in place.
 
 Run `compositor_resize_test` on an otherwise idle composited desktop. It
 compares app_server window buffer area sizes before and after swapping

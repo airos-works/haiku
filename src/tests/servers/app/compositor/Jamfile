@@ -25,6 +25,7 @@ SimpleTest compositor_tab_shadow_test : TabShadowTest.cpp : be ;
 
 UsePrivateHeaders app ;
 SimpleTest compositor_resize_test : ResizeTest.cpp : be ;
+SimpleTest compositor_flicker_test : FlickerTest.cpp : be game ;
 SimpleTest compositor_latency_test : LatencyTest.cpp : be game [ TargetLibstdc++ ] ;
 SimpleTest compositor_transition_test : TransitionTest.cpp : be ;
 SimpleTest compositor_backend_test : BackendTest.cpp : be ;

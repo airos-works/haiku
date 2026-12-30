@@ -133,6 +133,7 @@ private:
 				BRegion			region;
 				BRegion			shadow;
 				uint8			alpha;
+				uint8			shadowAlpha;
 				// The parts that are drawn in different ways
 				BRegion			opaque;
 				BRegion			clear;
@@ -204,7 +205,7 @@ private:
 									uint8 alpha);
 			void				_DrawShadow(const BandTarget& target,
 									Window* window, const BRegion& region,
-									std::vector<uint8>& columns);
+									uint8 strength, std::vector<uint8>& columns);
 
 private:
 			Desktop*			fDesktop;
@@ -214,7 +215,7 @@ private:
 			int32				fDesktopFocus = -1;
 			bigtime_t			fFocusStart = 0;
 			int32				fFocusToken = -1;
-			uint8				fFocusAlpha = 255;
+			uint8				fFocusShadow = 255;
 			bigtime_t			fDesktopStart = 0;
 			float				fDesktopFrom = 0;
 			float				fDesktopProgress = 0;

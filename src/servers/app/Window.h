@@ -22,6 +22,7 @@
 #include "WindowList.h"
 #include "WindowShape.h"
 
+#include <atomic>
 #include <math.h>
 
 #include <AutoDeleter.h>
@@ -183,6 +184,7 @@ public:
 									{ return fBufferInterface.Get(); }
 			// Nothing of the window can be shown until it has first been drawn.
 			bool				IsBufferReady() const { return fBufferReady; }
+			bigtime_t			ResizeStarted() const { return fResizeStarted.load(); }
 			bigtime_t			BufferRetryAt() const { return fBufferRetryAt; }
 			// What the compositor shows of this window, on or off screen.
 			const BRegion&		CompositeRegion() const
@@ -685,6 +687,7 @@ private:
 			BRegion				fDirectRegion;
 			BRect				fBeforeSnap;
 			BRect				fSnapped;
+			std::atomic<bigtime_t> fResizeStarted{0};
 };
 
 

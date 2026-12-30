@@ -654,6 +654,12 @@ Window::ResizeBy(int32 x, int32 y, BRegion* dirtyRegion, bool resizeStack)
 	if (x == 0 && y == 0)
 		return;
 
+	// SceneChanged queues the new geometry before the window thread
+	// draws the border and the client paints the exposed views. Don't
+	// extend the wait on every mouse move if the client is stuck.
+	if (dirtyRegion && fBufferReady && !fResizeStarted)
+		fResizeStarted = system_time();
+
 	fFrame.right += x;
 	fFrame.bottom += y;
 
@@ -1137,6 +1143,7 @@ Window::RedrawDirtyRegion()
 	if (TopLayerStackWindow() != this) {
 		fDirtyRegion.MakeEmpty();
 		fExposeRegion.MakeEmpty();
+		fResizeStarted = 0;
 		return;
 	}
 
@@ -1172,6 +1179,8 @@ Window::RedrawDirtyRegion()
 	// the read lock for the whole time.
 	fDirtyRegion.MakeEmpty();
 	fExposeRegion.MakeEmpty();
+	if (!fUpdateRequested)
+		fResizeStarted = 0;
 }
 
 
@@ -2455,6 +2464,9 @@ Window::EndUpdate()
 		_SendUpdateMessage();
 	} else {
 		fUpdateRequested = false;
+		// A second resize may have queued another redraw during this update.
+		if (!fDirtyRegion.CountRects())
+			fResizeStarted = 0;
 	}
 
 	if (finishCapture)

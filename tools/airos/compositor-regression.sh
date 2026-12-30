@@ -158,6 +158,7 @@ if [ "$group" = all ] || [ "$group" = desktop ]; then
 	run compositor_tab_shadow_test
 	run compositor_direct_clip_test $display
 	run compositor_resize_test
+	run compositor_flicker_test $display
 	run compositor_palette_test $display
 fi
 if [ "$group" = all ] || [ "$group" = motion ]; then

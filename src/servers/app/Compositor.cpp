@@ -250,9 +250,14 @@ Compositor::Composite(const BRegion& damage, area_id paintSource)
 void
 Compositor::Flush()
 {
-	if (fDesktop->LockSingleWindow()) {
-		_CompositeDamage();
+	// Capture must not force an unfinished resize onto the display.
+	for (int retries = 0; fDesktop->LockSingleWindow(); retries++) {
+		bool retry = false;
+		_CompositeDamage(NULL, NULL, NULL, &retry, retries);
 		fDesktop->UnlockSingleWindow();
+		if (!retry)
+			break;
+		snooze(250 << retries);
 	}
 }
 
@@ -735,8 +740,8 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 	// the frame and force a buffered copy across both displays.
 	_PresentPending();
 	fPolled.clear();
-	bool simple = !fTransition.Active() && !fDesktopStart && fSwitcherToken < 0
-		&& fFocusToken < 0;
+	// Animating a shadow leaves occlusion and direct-client polling intact.
+	bool simple = !fTransition.Active() && !fDesktopStart && fSwitcherToken < 0;
 	// Large V3D frames use CPU bands, so an old upload may no longer
 	// describe the displayed pixels even after a small Vulkan frame.
 	bool buffered = !fGPU || fGPU->IsV3D();
@@ -779,6 +784,19 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 		if (window->IsHidden() || !window->IsBufferReady()
 			|| window->TopLayerStackWindow() != window)
 			continue;
+
+		// Don't sample a new window size between the server's background
+		// clear and the client's EndUpdate. Retry outside the desktop
+		// locks, including for a simultaneous capture. Limit the wait to
+		// one refresh, even if the client stops responding.
+		bigtime_t resize = window->ResizeStarted();
+		if (resize && simple && retry && retries < 6
+			&& system_time() - resize < kFrameInterval
+			&& damage.Intersects(window->Shape().Bounds())) {
+			Composite(damage);
+			*retry = true;
+			return false;
+		}
 
 		// A direct window owns its whole buffer even behind other windows.
 		// Only opaque pixels can hide changes. Keep the backdrop live under
@@ -930,7 +948,7 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 		// on screen and can afford up to one refresh in delays.
 		bool slide = fGLES && !fGLES->Buffered() && fTransition.Sliding();
 		bool canRetry = slide ? retries < 6 : ordinaryGLES && retries < 4;
-		_Composite(damage, true, canRetry ? retry : NULL);
+		_Composite(damage, true, pollInterval && canRetry ? retry : NULL);
 		if (pace) {
 			// A buffered desktop already coalesces view updates in
 			// the display flush at retrace. Direct presentation can
@@ -941,7 +959,7 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 			bool ordinary = (bufferedOnly || small) && !pollOnly && simple
 				&& !fOverview.Active() && !changed;
 			bool idlePoll = pollOnly && stagger && !changed;
-			*pace = !(ordinary || idlePoll)
+			*pace = fFocusToken >= 0 || !(ordinary || idlePoll)
 				|| !fDesktop->HWInterface()->IsFlushingAtRetrace();
 		}
 		fPolled.clear();
@@ -1080,19 +1098,22 @@ Compositor::_Composite(const BRegion& damage, bool useGPU, bool* retry)
 	}
 	_PrepareDesktop(screenDamage, (BRect)target->Bounds(), scaled);
 	Window* focus = fDesktop->FocusWindow();
-	fFocusAlpha = 255;
-	if (fFocusToken >= 0 && focus && focus->ServerWindow()->ServerToken() == fFocusToken) {
-		BRect area = focus->Shape().Bounds() & bounds.Frame();
-		if (area.IsValid()) {
-			screenDamage.Include(area);
-			float t = (system_time() - fFocusStart) / 100000.0f;
-			if (t < 1 && !fTransition.Active() && !fDesktopStart && !fDesktopShown) {
-				fFocusAlpha = uint8(255 - 24 * (1 - t) * (1 - t));
-				Composite(BRegion(area));
-			}
+	fFocusShadow = 255;
+	if (fFocusToken >= 0 && focus && focus->ServerWindow()->ServerToken() == fFocusToken
+		&& focus->Shape().HasShadow()) {
+		// Keep opaque client pixels opaque, even on the first frame after
+		// raising a window. Only the shadow changes during the focus cue.
+		BRegion shadow(focus->Shape().ShadowFrame() & bounds.Frame());
+		shadow.Exclude(&focus->Shape().OpaqueRegion());
+		screenDamage.Include(&shadow);
+		float t = (system_time() - fFocusStart) / 100000.0f;
+		if (t < 1 && !fTransition.Active() && !fDesktopStart && !fDesktopShown
+			&& shadow.CountRects()) {
+			fFocusShadow = uint8(255 - 64 * (1 - t) * (1 - t));
+			Composite(shadow);
 		}
 	}
-	if (fFocusAlpha == 255)
+	if (fFocusShadow == 255)
 		fFocusToken = -1;
 
 	BRect backdrop;
@@ -1696,8 +1717,10 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 
 		layer->window = window;
 		layer->alpha = window->CompositeAlpha();
-		if (window->ServerWindow()->ServerToken() == fFocusToken)
-			layer->alpha = std::min(layer->alpha, fFocusAlpha);
+		layer->shadowAlpha = shape.IsGlow() ? WindowShape::GlowAlpha()
+			: WindowShape::ShadowAlpha();
+		if (fFocusToken >= 0 && window->ServerWindow()->ServerToken() == fFocusToken)
+			layer->shadowAlpha = layer->shadowAlpha * fFocusShadow / 255;
 		layerCount++;
 
 		layer->blur = BRect();
@@ -1971,7 +1994,7 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 		part = clip;
 		part.IntersectWith(&layer->shadow);
 		if (part.CountRects() > 0)
-			_DrawShadow(target, window, part, shadowColumns);
+			_DrawShadow(target, window, part, layer->shadowAlpha, shadowColumns);
 
 		part = clip;
 		part.IntersectWith(&layer->clear);
@@ -2038,13 +2061,15 @@ void
 Compositor::FocusChanged(Window* window)
 {
 	fFocusToken = -1;
-	if (!window || fDesktopShown || fOverview.Active()
+	if (!window || fDesktopShown || fOverview.Active() || !window->Shape().HasShadow()
 		|| window->Feel() != B_NORMAL_WINDOW_FEEL || window->IsTransparent()
 		|| !(DesktopSettings(fDesktop).CompositorEffects() & kAnimateNewWindows))
 		return;
 	fFocusStart = system_time();
 	fFocusToken = window->ServerWindow()->ServerToken();
-	Composite(BRegion(window->Shape().Bounds()));
+	BRegion shadow(window->Shape().ShadowFrame());
+	shadow.Exclude(&window->Shape().OpaqueRegion());
+	Composite(shadow);
 }
 
 
@@ -2389,7 +2414,7 @@ Compositor::_BlendEdges(const BandTarget& target, Window* window,
 */
 void
 Compositor::_DrawShadow(const BandTarget& target, Window* window,
-	const BRegion& region, std::vector<uint8>& columns)
+	const BRegion& region, uint8 strength, std::vector<uint8>& columns)
 {
 	const WindowShape& shape = window->Shape();
 	const std::vector<BRect>& rects = shape.ShadowRects();
@@ -2397,8 +2422,6 @@ Compositor::_DrawShadow(const BandTarget& target, Window* window,
 	const int32 margin = WindowShape::ShadowMargin();
 	const bool isGlow = shape.IsGlow();
 	const rgb_color glow = shape.GlowColor();
-	const uint32 strength = isGlow
-		? WindowShape::GlowAlpha() : WindowShape::ShadowAlpha();
 
 	// The blurred edge at a distance from a rectangle's side
 	#define EDGE(distance) ((distance) < -margin ? 0 : (distance) > margin \
@@ -2589,7 +2612,7 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 			bool glow = shape.IsGlow();
 			const std::vector<BRect>& boxes = shape.ShadowRects();
 			if (!gpu.Shadow(layer.shadow, WindowShape::ShadowProfile(), boxes.data(),
-					boxes.size(), glow ? WindowShape::GlowAlpha() : WindowShape::ShadowAlpha(),
+					boxes.size(), layer.shadowAlpha,
 					glow ? shape.GlowColor() : rgb_color{}, glow))
 				return false;
 		}
@@ -2897,8 +2920,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 		if (layer.shadow.CountRects() > 0) {
 			GPU::Draw shadow = {};
 			shadow.op = shape.IsGlow() ? GPU::GLOW : GPU::SHADOW;
-			shadow.alpha = shape.IsGlow() ? WindowShape::GlowAlpha()
-				: WindowShape::ShadowAlpha();
+			shadow.alpha = layer.shadowAlpha;
 			shadow.color = shape.IsGlow() ? pixel(shape.GlowColor()) : 0;
 			shadow.profile = profile;
 			for (const BRect& r : shape.ShadowRects()) {
