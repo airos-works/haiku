@@ -300,7 +300,9 @@ LocalDeviceImpl::~LocalDeviceImpl()
 	// Pairing jobs for applications look at fLEGoingAway every few hundred
 	// milliseconds and answer their requests.
 	fLEGoingAway = true;
-	for (int i = 0; i < 200 && atomic_get(&fLESecurityJobs) > 0; i++)
+	// A job distributing keys may outlive the prompt. It still owns a
+	// reference to this device until it has sent its reply.
+	while (atomic_get(&fLESecurityJobs) > 0)
 		snooze(50000);
 	SaveRemoteDevices();
 	// Drop every link on the way out (the server quits for a restart or a

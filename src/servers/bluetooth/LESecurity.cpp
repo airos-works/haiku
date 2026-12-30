@@ -11,6 +11,7 @@
 #include "LocalDeviceImpl.h"
 
 #include "CommandManager.h"
+#include "LEPasskeyWindow.h"
 
 #include <Alert.h>
 #include <Application.h>
@@ -31,6 +32,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <functional>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -231,18 +233,19 @@ private:
 	sem_id fAnswers;
 	int32 fPrompt;
 	int32 fChoice;
-	volatile bool fPasskeyClosed;
+	std::atomic<bool> fPasskeyClosed;
 };
 
 
 class SystemPrompt : public LESMPUserAgent {
 public:
 	SystemPrompt(const BString& application, const BString& device,
-		const char* address, volatile bool& goingAway)
+		const char* address, std::function<bool()> disconnected)
 		:
 		fApplication(application),
 		fDevice(device),
-		fGoingAway(goingAway),
+		fDisconnected(disconnected),
+		fDeclined(false),
 		fLooper(new PromptLooper())
 	{
 		fDeviceText = fDevice.IsEmpty() ? BString(address)
@@ -291,7 +294,7 @@ public:
 		LOG(LE_LOG_INFO, "asking the user (%s) for %s",
 			LESMPMethodName(method), fApplicationText.String());
 		bool answered = false;
-		while (!fGoingAway && system_time() < deadline) {
+		while (!Cancelled() && system_time() < deadline) {
 			if (acquire_sem_etc(fLooper->Answers(), 1, B_RELATIVE_TIMEOUT,
 					100000) == B_OK) {
 				answered = true;
@@ -320,9 +323,16 @@ public:
 			BMessenger(fLooper)));
 	}
 
+	bool EnterPasskey(uint32& passkey, bigtime_t deadline) override
+	{
+		fDeclined = !RequestLEPasskey(fApplicationText.String(),
+			fDeviceText.String(), *this, deadline, passkey);
+		return !fDeclined;
+	}
+
 	bool Cancelled() override
 	{
-		return fGoingAway || fLooper->PasskeyClosed();
+		return fDeclined || fDisconnected() || fLooper->PasskeyClosed();
 	}
 
 	void Finished(status_t status) override
@@ -342,7 +352,8 @@ private:
 	BString fDevice;
 	BString fDeviceText;
 	BString fApplicationText;
-	volatile bool& fGoingAway;
+	std::function<bool()> fDisconnected;
+	bool fDeclined;
 	PromptLooper* fLooper;
 	BMessenger fQuestion;
 	BMessenger fPasskey;
@@ -376,11 +387,14 @@ LocalDeviceImpl::PairLELink(BMessage* request)
 		|| request->FindMessenger("listener", &listener) != B_OK
 		|| !listener.IsValid())
 		return B_BAD_VALUE;
+	if (request->ReturnAddress().Team() != listener.Team())
+		return B_NOT_ALLOWED;
 	const void* address = NULL;
 	ssize_t addressSize = 0;
-	if (request->FindData("address", B_RAW_TYPE, &address, &addressSize)
-			!= B_OK || addressSize != 6)
-		address = NULL;
+	status_t status = request->FindData("address", B_RAW_TYPE, &address,
+		&addressSize);
+	if (status != B_NAME_NOT_FOUND && (status != B_OK || addressSize != 6))
+		return B_BAD_VALUE;
 
 	LESecurityJob* job = new(std::nothrow) LESecurityJob;
 	if (job == NULL)
@@ -646,9 +660,11 @@ LocalDeviceImpl::_RunLESecurity(LESecurityJob* job)
 			goto reply;
 		}
 		SystemPrompt prompt(job->applicationName, job->deviceName,
-			addressText, fLEGoingAway);
-		// This side can show a number and take a yes or no.
-		options.ioCapability = LE_SMP_IO_DISPLAY_YES_NO;
+			addressText, [this, job]() {
+				return fLEGoingAway || _LESecurityLink(job->serial, NULL, NULL,
+					NULL) != B_OK;
+			});
+		options.ioCapability = LE_SMP_IO_KEYBOARD_DISPLAY;
 		options.mitm = true;
 		options.secureConnections = true;
 		status = LESMPPairAsInitiator(smpSocket, local, 0, job->address,
@@ -747,7 +763,7 @@ reply:
 	reply.AddInt32("method", out.method);
 	reply.AddUInt8("key_size", out.keySize);
 	reply.AddString("detail", out.detail);
-	job->request->SendReply(&reply);
+	job->request->SendReply(&reply, (BHandler*)NULL, 1000000);
 
 	_EndLESecurity(job->serial);
 	delete job->request;

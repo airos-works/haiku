@@ -64,6 +64,7 @@
 #define BT_MSG_LE_ENCRYPTED             'leED'
 #define BT_MSG_LE_ENCRYPTION_FAILED     'leEF'
 
+// BT_MSG_LE_CONNECT replies with "can_pair" (bool) when supported.
 // Pairing for applications: secures the LE link the requester holds. The
 // request names the link with "hci_id" and the "listener" that owns it
 // (plus the peer's "address" when the listener holds several); another
@@ -73,7 +74,7 @@
 // server pairs: LE Secure Connections when the device supports it (legacy
 // pairing else), after the user agrees in a system prompt that names the
 // application and the device (Just Works), shows the six digits to compare
-// (Numeric Comparison) or the passkey to type on the device (Passkey Entry).
+// (Numeric Comparison) or displays or requests a PIN (Passkey Entry).
 // The new bond is stored for the next connection.
 // Optional: "device_name" (string, shown in the prompt), "fresh" (bool,
 // pair again even with a bond), "bonded_only" (bool, only use a stored bond,

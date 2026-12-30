@@ -8,3 +8,11 @@ SimpleTest le_sc_crypto_test :
 	le_sc_crypto_test.cpp
 	: libbluetooth.so [ TargetLibstdc++ ]
 ;
+
+local server = [ FDirName $(HAIKU_TOP) src servers bluetooth ] ;
+SEARCH_SOURCE += $(server) ;
+SubDirHdrs $(server) ;
+SimpleTest le_passkey_test :
+	le_passkey_test.cpp LEPasskeyWindow.cpp
+	: be [ TargetLibstdc++ ]
+;

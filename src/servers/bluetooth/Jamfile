@@ -15,6 +15,7 @@ Application bluetooth_server
 	LocalDeviceHandler.cpp
 	LocalDeviceImpl.cpp
 	LocalDeviceLE.cpp
+	LEPasskeyWindow.cpp
 	LESecurity.cpp
 	SDPServer.cpp
 	SDPClient.cpp

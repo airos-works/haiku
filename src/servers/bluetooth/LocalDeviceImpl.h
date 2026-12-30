@@ -9,6 +9,7 @@
 #include <Locker.h>
 #include <Messenger.h>
 
+#include <atomic>
 #include <vector>
 
 #include <bluetooth/bluetooth.h>
@@ -225,7 +226,7 @@ private:
 	uint32 fLELinkSerial;
 	int32 fLESecurityJobs;
 		// BT_MSG_LE_PAIR jobs running (atomic)
-	volatile bool fLEGoingAway;
+	std::atomic<bool> fLEGoingAway;
 		// the device is being deleted; jobs end at once
 
 	struct LESecurityJob;

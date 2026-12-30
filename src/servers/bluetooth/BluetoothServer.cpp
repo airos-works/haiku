@@ -308,6 +308,7 @@ void BluetoothServer::MessageReceived(BMessage* message)
 
 		case BT_MSG_LE_CONNECT:
 		{
+			reply.AddBool("can_pair", true);
 			LocalDeviceImpl* device = LocateDelegateFromMessage(message);
 			BMessenger listener;
 			const void* address = NULL;

@@ -635,6 +635,24 @@ TestSecurePasskey()
 		&& outcome.result.method == LE_SMP_PASSKEY_RESPONDER_DISPLAYS,
 		"SC Passkey Entry, shown on the device and typed here: keys agree");
 
+	class CancelEntry : public TestAgent {
+	public:
+		CancelEntry() : TestAgent(false), cancelled(false) {}
+		bool EnterPasskey(uint32&, bigtime_t) override
+		{
+			cancelled = true;
+			return false;
+		}
+		bool Cancelled() override { return cancelled; }
+		bool cancelled;
+	} cancel;
+	Responder declined(LE_SMP_IO_DISPLAY_ONLY, 0x0d);
+	outcome = Pair(declined, Options(LE_SMP_IO_KEYBOARD_DISPLAY, true),
+		&cancel);
+	Check(outcome.status == B_CANCELED && !declined.completed
+		&& declined.failureReceived == LE_SMP_REASON_PASSKEY_ENTRY_FAILED,
+		"cancelled PIN entry stops pairing and tells the device");
+
 	TestAgent cannotType(true);
 	Responder responder4(LE_SMP_IO_DISPLAY_ONLY, 0x0d);
 	outcome = Pair(responder4, Options(LE_SMP_IO_KEYBOARD_DISPLAY, true),
@@ -717,6 +735,15 @@ TestLegacy()
 		&& outcome.result.reason == LE_SMP_REASON_CONFIRM_VALUE_FAILED,
 		"legacy Passkey Entry, wrong passkey: the device's Confirm Value "
 		"Failed");
+
+	TestAgent typing(true);
+	typing.enterFrom = &typing.shown;
+	Responder display(LE_SMP_IO_DISPLAY_ONLY, 0x05);
+	outcome = Pair(display, Options(LE_SMP_IO_KEYBOARD_DISPLAY, true), &typing);
+	Check(SameKey(outcome, display) && outcome.result.authenticated
+		&& !outcome.result.secureConnections
+		&& outcome.result.method == LE_SMP_PASSKEY_RESPONDER_DISPLAYS,
+		"legacy Passkey Entry, device PIN entered here: keys agree");
 
 	Responder responder4(LE_SMP_IO_NO_INPUT_NO_OUTPUT, 0x01, BAD_CONFIRM);
 	outcome = Pair(responder4, Options(LE_SMP_IO_NO_INPUT_NO_OUTPUT, false),

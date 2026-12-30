@@ -347,9 +347,12 @@ Pairing::_GetPasskey(uint32& passkey)
 		case LE_SMP_PASSKEY_BOTH_INPUT:
 			if (fAgent == NULL
 				|| !fAgent->EnterPasskey(passkey, fDeadline)) {
+				if (fAgent != NULL && fAgent->Cancelled()) {
+					return _Fail(LE_SMP_REASON_PASSKEY_ENTRY_FAILED,
+						B_CANCELED, "Passkey entry was cancelled.");
+				}
 				return _Fail(LE_SMP_REASON_PASSKEY_ENTRY_FAILED,
-					fAgent != NULL && fAgent->Cancelled() ? B_CANCELED
-						: B_NOT_SUPPORTED,
+					B_NOT_SUPPORTED,
 					"The device wants a passkey typed on this computer, "
 					"which is not possible here.");
 			}
