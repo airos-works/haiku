@@ -5,8 +5,6 @@
 
 #include <LEBondStore.h>
 
-#include <LELegacyPairingCrypto.h>
-
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -523,51 +521,6 @@ ListLEBonds(const char* directory, std::vector<LEBondedDevice>& devices)
 	}
 	closedir(dir);
 	return B_OK;
-}
-
-
-
-status_t
-FindLEBond(const char* directory, const uint8 localAddress[6],
-	const uint8 peerAddress[6], uint8 peerAddressType, LELegacyBondKey& bond,
-	uint8 storedAddress[6], uint8* storedType)
-{
-	if (localAddress == NULL || peerAddress == NULL || storedAddress == NULL
-		|| storedType == NULL || peerAddressType > 1)
-		return B_BAD_VALUE;
-	status_t status = LoadLEBond(directory, localAddress, 0, peerAddress,
-		peerAddressType, bond);
-	if (status == B_OK) {
-		memcpy(storedAddress, peerAddress, 6);
-		*storedType = peerAddressType;
-		return B_OK;
-	}
-	std::vector<LEBondedDevice> devices;
-	if (ListLEBonds(directory, devices) != B_OK)
-		return B_ENTRY_NOT_FOUND;
-	const bool resolvable = peerAddressType == 1
-		&& (peerAddress[5] & 0xc0) == 0x40;
-	for (size_t i = 0; i < devices.size(); i++) {
-		const LEBondedDevice& device = devices[i];
-		if (device.localAddressType != 0
-			|| memcmp(device.localAddress, localAddress, 6) != 0)
-			continue;
-		if (LoadLEBond(directory, device.localAddress, 0, device.peerAddress,
-				device.peerAddressType, bond) != B_OK)
-			continue;
-		bool matches = bond.hasIdentity
-			&& ((bond.identityAddressType == peerAddressType
-					&& memcmp(bond.identityAddress, peerAddress, 6) == 0)
-				|| (resolvable && LEResolvePrivateAddress(
-					bond.identityResolvingKey, peerAddress)));
-		if (matches) {
-			memcpy(storedAddress, device.peerAddress, 6);
-			*storedType = device.peerAddressType;
-			return B_OK;
-		}
-	}
-	ClearSecret(&bond, sizeof(bond));
-	return B_ENTRY_NOT_FOUND;
 }
 
 } // namespace Bluetooth
