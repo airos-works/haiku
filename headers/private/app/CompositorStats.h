@@ -54,6 +54,7 @@ struct CompositorEffectStats {
 	Frames blur;
 	uint64 lateGLES = 0;
 	uint64 recoveredGLES = 0;
+	Frames color;
 };
 
 #endif

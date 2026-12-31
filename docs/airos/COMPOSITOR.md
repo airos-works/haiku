@@ -277,6 +277,74 @@ from app_server (87 to 48 % of a CPU) into the player (24 to 63 %), which leaves
 app_server a plain copy that a GPU can do. The GPU copy of such draws has not
 been measured on hardware yet.
 
+## Window color effects
+
+With compositing enabled, **airTime → View → Picture** offers Vivid, Black and
+White, High Contrast and Warm. Choose Original to restore the original colors.
+The effect works on paused video too. AirTop fades the data in its desktop
+tabs toward grey while sampling is paused. airShot uses the compositor for
+the brief white flash over a confirmed selection. None of these effects
+changes exported images or video frames.
+
+Include `<WindowEffects.h>` and link libbe. A window owns one list of up to
+four rectangular effects. Submit the whole list in a single call, for example
+to fade the view under a pause control toward grey over 160 ms.
+
+```cpp
+window_effect pause;
+pause.frame = window->ConvertFromScreen(view->ConvertToScreen(view->Bounds()));
+pause.initialFrame = pause.frame;
+pause.color = window_color_matrix::Saturation(0.3f);
+pause.duration = 160000;
+status_t result = set_window_effects(window, &pause, 1);
+```
+
+- Submit from the window looper. The server copies the values. The rectangles
+  use inclusive window coordinates and follow the window when it moves.
+  Update them when a view moves or changes size, or when its page hides.
+  Every pixel in the rectangle is affected, including child views.
+  The server clips to window content and uses the drawing buffer's scale.
+  Shadows, tabs, hit testing and source alpha are unchanged.
+- Zero duration installs the final values immediately. Otherwise supply both
+  rectangles. The starting matrix defaults to identity. The compositor eases
+  between the rectangles and the matrices using smoothstep on a shared clock.
+  The maximum duration is ten seconds. New submissions replace running
+  animations. The last values persist until replaced or the window closes.
+  Use `set_window_effects(window, NULL, 0)` to clear the list.
+- Rows give the red, green and blue outputs. Each row multiplies
+  `[red, green, blue, 1]` in normalized display RGB. The sum of the absolute
+  weights on RGB must be at most four and each bias must be within ±2.
+  The helpers provide gain with bias, contrast around mid-grey and saturation.
+  In overlapping rectangles, matrices apply in array order with one final
+  clamp. This is a presentation effect. A desktop screenshot includes it,
+  but the underlying window bitmap stays intact. Never use it to redact data.
+- A malformed list returns `B_BAD_VALUE` and leaves the old one intact.
+  On a classic desktop the call returns `B_NOT_SUPPORTED`. For older SDKs,
+  guard the header with `__has_include` and look up `set_window_effects` with
+  `dlsym(RTLD_DEFAULT, "set_window_effects")` for older installations.
+
+app_server partitions visible damage by rectangle membership, combines the
+matrices and applies sheet dimming last. It quantizes the result to signed
+Q12 once per region. Vulkan uses push constants and GLES uses uniforms.
+Both transform the sampled source before blending, with no extra image
+or CPU readback for this effect. CPU bands use the same integer arithmetic.
+The existing display limits, device recovery and synchronous capture paths
+still apply. Animations schedule visible damage up to the final frame. A
+completed fade to identity takes the ordinary paint path again.
+
+Overview and the switcher use settled effect values and track changes
+independently of the window texture revision. A minimize or close snapshot
+keeps its presentation at capture time. The texture cache always holds
+unmodified pixels.
+
+Run `compositor_window_effects_test` on an unobscured desktop to check
+clipping, overlap order, malformed transactions, animation, movement, sheet
+dimming and reset. Running it on a classic desktop checks the unsupported
+result. `compositor_effects_test --require-gpu` also checks for GPU frames
+with a visible color transform and verifies an effect-only update in
+Overview. The color counter covers ordinary layers. Preview work counts
+under its own effect.
+
 ## Implementation
 
 The window buffers, shapes, CPU compositor and preferences are adapted from
@@ -2647,7 +2715,7 @@ delayed_message_test device_copy_retry_test compositor_direct_clip_test
 compositor_display_change_test compositor_backend_test compositor_tab_shadow_test
 compositor_transition_test compositor_resize_test compositor_flicker_test
 compositor_latency_test
-compositor_effects_test`.
+compositor_window_effects_test compositor_effects_test`.
 On x86_64 with Mesa also build `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.
 Use `--software` to permit a software ICD for correctness testing. Both shaders

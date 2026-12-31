@@ -475,6 +475,162 @@ Window::ReleaseBuffer()
 }
 
 
+static bool
+valid_effect(BRect frame, const window_color_matrix& matrix)
+{
+	if (!frame.IsValid() || !(frame.left >= -kMaxWindowCoordinate
+		&& frame.top >= -kMaxWindowCoordinate && frame.right <= kMaxWindowCoordinate
+		&& frame.bottom <= kMaxWindowCoordinate))
+		return false;
+
+	for (const auto& row : matrix.values) {
+		if (!(fabsf(row[0]) + fabsf(row[1]) + fabsf(row[2]) <= 4
+			&& fabsf(row[3]) <= 2))
+			return false;
+	}
+	return true;
+}
+
+
+status_t
+Window::SetEffects(const window_effect* effects, int32 count)
+{
+	Compositor* compositor = fDesktop->GetCompositor();
+	if (!compositor || !fBufferInterface.IsSet())
+		return B_NOT_SUPPORTED;
+
+	for (int32 i = 0; i < count; i++) {
+		const window_effect& effect = effects[i];
+		if (effect.duration < 0 || effect.duration > 10000000
+			|| !valid_effect(effect.frame, effect.color)
+			|| (effect.duration && !valid_effect(effect.initialFrame, effect.initialColor)))
+			return B_BAD_VALUE;
+	}
+
+	// Replace under the desktop write lock. Repaint the old coverage too:
+	// no application redraw or buffer revision change accompanies a reset.
+	BRegion damage;
+	float scale = fDesktop->HWInterface()->RenderScaleFactor();
+	auto include = [&] {
+		for (const window_effect& effect : fEffects) {
+			BRect r = effect.frame;
+			if (effect.duration)
+				r = r | effect.initialFrame;
+			r = r.OffsetByCopy(Frame().LeftTop()) & Frame();
+			if (r.IsValid())
+				damage.Include(compositor_pixels(r, scale));
+		}
+	};
+	include();
+	fEffects.assign(effects, effects + count);
+	fEffectsStart = system_time();
+	fEffectsRevision++;
+	fEffectsEnd = 0;
+	for (const window_effect& effect : fEffects) {
+		// A fade back to identity must stop costing work on later paints.
+		const window_color_matrix identity;
+		if (memcmp(effect.color.values, identity.values, sizeof(identity.values)) != 0) {
+			fEffectsEnd = B_INFINITE_TIMEOUT;
+			break;
+		}
+		fEffectsEnd = std::max(fEffectsEnd, fEffectsStart + effect.duration);
+	}
+	include();
+	if (IsVisible() && damage.CountRects())
+		compositor->Composite(damage);
+	return B_OK;
+}
+
+
+// Split only visible damage, once per frame before parallel band drawing.
+// Four rectangles give at most fifteen non-empty combinations. Fold
+// each into one transform, so an overlap never needs an intermediate image.
+void
+Window::GetColorRegions(const BRegion& damage, std::vector<ColorRegion>& regions,
+	bigtime_t now, BRegion* animation) const
+{
+	if (!HasEffects(now))
+		return;
+
+	float scale = fDesktop->HWInterface()->RenderScaleFactor();
+	BRect frame = Frame();
+	BRect areas[B_MAX_WINDOW_EFFECTS];
+	window_color_matrix colors[B_MAX_WINDOW_EFFECTS];
+	int count = 0;
+	bigtime_t elapsed = now - fEffectsStart;
+	for (const window_effect& effect : fEffects) {
+		BRect r = effect.frame;
+		window_color_matrix color = effect.color;
+		if (elapsed < effect.duration) {
+			BRect motion = (r | effect.initialFrame).OffsetByCopy(frame.LeftTop()) & frame;
+			if (animation && motion.IsValid()) {
+				BRegion visible(compositor_pixels(motion, scale));
+				visible.IntersectWith(&damage);
+				animation->Include(&visible);
+			}
+			float t = float(elapsed) / effect.duration;
+			t = t * t * (3 - 2 * t);
+			auto mix = [t](float a, float b) { return a + t * (b - a); };
+			const BRect& a = effect.initialFrame;
+			r.Set(mix(a.left, r.left), mix(a.top, r.top),
+				mix(a.right, r.right), mix(a.bottom, r.bottom));
+			for (int i = 0; i < 3; i++) {
+				for (int j = 0; j < 4; j++)
+					color.values[i][j] = mix(effect.initialColor.values[i][j], color.values[i][j]);
+			}
+		}
+		r = r.OffsetByCopy(frame.LeftTop()) & frame;
+		if (!r.IsValid())
+			continue;
+		areas[count] = compositor_pixels(r, scale);
+		if (areas[count].IsValid() && damage.Intersects(areas[count]))
+			colors[count++] = color;
+	}
+
+	float dim = fContentDim / 256.0f;
+	for (int mask = dim < 1 ? 0 : 1; mask < (1 << count); mask++) {
+		BRegion region(compositor_pixels(frame, scale));
+		region.IntersectWith(&damage);
+		window_color_matrix combined;
+		for (int k = 0; k < count; k++) {
+			if (!(mask & (1 << k))) {
+				region.Exclude(areas[k]);
+				continue;
+			}
+			BRegion area(areas[k]);
+			region.IntersectWith(&area);
+			window_color_matrix previous = combined;
+			for (int i = 0; i < 3; i++) {
+				const float* row = colors[k].values[i];
+				for (int j = 0; j < 4; j++) {
+					combined.values[i][j] = (j == 3 ? row[3] : 0)
+						+ row[0] * previous.values[0][j] + row[1] * previous.values[1][j]
+						+ row[2] * previous.values[2][j];
+				}
+			}
+		}
+		if (!region.CountRects())
+			continue;
+
+		ColorRegion part;
+		bool identity = true;
+		for (int i = 0; i < 3; i++) {
+			for (int j = 0; j < 4; j++) {
+				int32 value = lroundf(combined.values[i][j] * dim * 4096 * (j == 3 ? 255 : 1));
+				part.color.rows[i][j] = value;
+				if (value != (i == j ? 4096 : 0))
+					identity = false;
+			}
+		}
+		if (identity)
+			continue;
+		part.color.enabled = 1;
+		part.region = region;
+		regions.push_back(part);
+	}
+}
+
+
 void
 Window::SetCompositeAlpha(uint8 alpha)
 {
@@ -1065,7 +1221,7 @@ Window::GetEffectiveDrawingRegion(View* view, BRegion& region)
 {
 	if (!fEffectiveDrawingRegionValid) {
 		fEffectiveDrawingRegion = _DrawableContentRegion();
-		if (fContentDim < 256 && !fInUpdate && !fCaptureSession) {
+		if (!fBufferInterface.IsSet() && fContentDim < 256 && !fInUpdate && !fCaptureSession) {
 			// The window is dimmed behind a sheet: only an update session
 			// draws all of its region anew, which is dimmed as a whole when
 			// it ends. Drawing outside of one would show undimmed.
@@ -2196,7 +2352,7 @@ Window::_TriggerContentRedraw(BRegion& dirty, const BRegion& expose)
 		// draw exposed region background right now to avoid stamping artifacts
 		if (fDrawingEngine->LockParallelAccess()) {
 			bool copyToFrontEnabled = fDrawingEngine->CopyToFrontEnabled();
-			if (fContentDim < 256) {
+			if (!fBufferInterface.IsSet() && fContentDim < 256) {
 				// dimmed behind a sheet: so is the background
 				fDrawingEngine->SetCopyToFrontEnabled(false);
 				fTopView->Draw(fDrawingEngine.Get(), &expose, &fContentRegion,
@@ -2438,7 +2594,7 @@ Window::EndUpdate()
 			if (dirty) {
 				dirty->IntersectWith(&VisibleContentRegion());
 
-				if (fContentDim < 256
+				if (!fBufferInterface.IsSet() && fContentDim < 256
 					&& fDrawingEngine->LockParallelAccess()) {
 					// behind a sheet: what was drawn anew is dimmed before
 					// it gets to the screen
@@ -2523,10 +2679,20 @@ Window::SetContentDim(uint32 dim)
 
 	uint32 previous = fContentDim;
 	fContentDim = dim;
+	fEffectsRevision++;
 	fEffectiveDrawingRegionValid = false;
 
 	if (!IsVisible())
 		return;
+
+	// On a composited desktop the buffer stays pristine, even during
+	// live updates or repeated animation steps. Direct clients draw into
+	// the same offscreen surface and can stay connected.
+	if (fBufferInterface.IsSet()) {
+		float scale = fBufferInterface->RenderScaleFactor();
+		fDesktop->GetCompositor()->Composite(BRegion(compositor_pixels(Frame(), scale)));
+		return;
+	}
 
 	// What a direct window draws into the frame buffer itself is never
 	// dimmed, and it would draw that over what is dimmed here. It is

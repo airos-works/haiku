@@ -80,6 +80,7 @@ DesktopTransition::Cancel()
 	fFrame = BRect();
 	fOffset = BPoint(0, 0);
 	fRegion.MakeEmpty();
+	fSnapshotColors.clear();
 	fRestores.clear();
 }
 
@@ -231,6 +232,7 @@ DesktopTransition::StartWindow(Desktop* desktop, Window* window, bool restoring,
 	if (!lifecycle)
 		fStart = system_time();
 	fRegion = window->CompositeRegion();
+	window->GetColorRegions(fRegion, fSnapshotColors, system_time());
 	for (uint32 y = 0; y < height; y++) {
 		memcpy((uint8*)fSnapshot->Bits() + y * fSnapshot->BytesPerRow(),
 			buffer.PixelAt(fSource.left, fSource.top + y), width * 4);
@@ -669,7 +671,8 @@ DesktopTransition::ExcludeCovered(BRegion& remaining, const ScaledLayers& scaled
 static bool
 draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect frame,
 	uint64 key, uint64 revision, const BRegion& region, BRect source, BRect destination,
-	uint8 alpha, GPU* gpu, uint32& commands, const BRect* band, GLESCompositor* gl)
+	uint8 alpha, GPU* gpu, uint32& commands, const BRect* band, GLESCompositor* gl,
+	const std::vector<ColorRegion>& filters)
 {
 	uint32_t offset = 0;
 	int32 pitch = frame.IntegerWidth() + 1;
@@ -677,74 +680,91 @@ draw_scaled(RenderingBuffer* target, const void* bits, uint32 stride, BRect fram
 			stride, offset))
 		return false;
 	std::vector<int32> columns;
-	for (int32 i = 0; i < region.CountRects(); i++) {
-		BRect r = region.RectAt(i) & source;
-		if (!r.IsValid())
-			continue;
-		BRect to = scaled_rect(r, source, destination);
-		if (!to.IsValid() || (band && !band->Intersects(to)))
-			continue;
-		if (gl) {
-			if (!gl->Scale(r, to, alpha))
-				return false;
-			continue;
-		}
-		int32 sx = r.left - frame.left;
-		int32 sy = r.top - frame.top;
-		int32 width = to.IntegerWidth() + 1;
-		int32 height = to.IntegerHeight() + 1;
-		int32 sw = r.IntegerWidth() + 1;
-		int32 sh = r.IntegerHeight() + 1;
-		if (gpu) {
-			GPU::Draw draw = {};
-			draw.op = GPU::SCALE;
-			draw.x = to.left;
-			draw.y = to.top;
-			draw.width = width;
-			draw.height = height;
-			draw.alpha = alpha;
-			draw.pitch = pitch;
-			draw.offset = offset + sy * pitch + sx;
-			draw.table = sw;
-			draw.count = sh;
-			if (++commands > 2048 || !gpu->Dispatch(draw))
-				return false;
-			continue;
-		}
-
-		// A large CPU zoom otherwise does a 64-bit division per pixel.
-		// Keep the exact center sampling used by the compute shader.
-		if (width != sw) {
-			columns.resize(width);
-			for (int32 x = 0; x < width; x++)
-				columns[x] = int64(2 * x + 1) * sw / (2 * width);
-		}
-		// Clip the destination loop, not the mapping. Adjacent workers
-		// must sample the same rows as a single pass over the whole zoom.
-		int32 first = band ? std::max(0, int32(band->top - to.top)) : 0;
-		int32 last = band ? std::min(height, int32(band->bottom - to.top) + 1) : height;
-		for (int32 y = first; y < last; y++) {
-			int32 row = sy + int64(2 * y + 1) * sh / (2 * height);
-			const uint32* src = (const uint32*)((const uint8*)bits + row * stride) + sx;
-			uint32* dst = (uint32*)((uint8*)target->Bits()
-				+ (int32(to.top) + y) * target->BytesPerRow()) + int32(to.left);
-			if (alpha == 255 && width == sw) {
-				memcpy(dst, src, width * sizeof(uint32));
+	auto paint = [&](const BRegion& part, const ColorTransform& color) {
+		for (int32 i = 0; i < part.CountRects(); i++) {
+			BRect r = part.RectAt(i) & source;
+			if (!r.IsValid())
+				continue;
+			BRect to = scaled_rect(r, source, destination);
+			if (!to.IsValid() || (band && !band->Intersects(to)))
+				continue;
+			if (gl) {
+				if (!gl->Scale(r, to, alpha, &color))
+					return false;
 				continue;
 			}
-			for (int32 x = 0; x < width; x++) {
-				uint32 pixel = src[width == sw ? x : columns[x]];
-				if (alpha == 255) {
-					dst[x] = pixel;
+			int32 sx = r.left - frame.left;
+			int32 sy = r.top - frame.top;
+			int32 width = to.IntegerWidth() + 1;
+			int32 height = to.IntegerHeight() + 1;
+			int32 sw = r.IntegerWidth() + 1;
+			int32 sh = r.IntegerHeight() + 1;
+			if (gpu) {
+				GPU::Draw draw = {};
+				draw.op = GPU::SCALE;
+				draw.transform = color;
+				draw.x = to.left;
+				draw.y = to.top;
+				draw.width = width;
+				draw.height = height;
+				draw.alpha = alpha;
+				draw.pitch = pitch;
+				draw.offset = offset + sy * pitch + sx;
+				draw.table = sw;
+				draw.count = sh;
+				if (++commands > 2048 || !gpu->Dispatch(draw))
+					return false;
+				continue;
+			}
+
+			// A large CPU zoom otherwise does a 64-bit division per pixel.
+			// Keep the exact center sampling used by the compute shader.
+			if (width != sw) {
+				columns.resize(width);
+				for (int32 x = 0; x < width; x++)
+					columns[x] = int64(2 * x + 1) * sw / (2 * width);
+			}
+			// Clip the destination loop, not the mapping. Adjacent workers
+			// must sample the same rows as a single pass over the whole zoom.
+			int32 first = band ? std::max(0, int32(band->top - to.top)) : 0;
+			int32 last = band ? std::min(height, int32(band->bottom - to.top) + 1) : height;
+			for (int32 y = first; y < last; y++) {
+				int32 row = sy + int64(2 * y + 1) * sh / (2 * height);
+				const uint32* src = (const uint32*)((const uint8*)bits + row * stride) + sx;
+				uint32* dst = (uint32*)((uint8*)target->Bits()
+					+ (int32(to.top) + y) * target->BytesPerRow()) + int32(to.left);
+				if (alpha == 255 && width == sw && !color.enabled) {
+					memcpy(dst, src, width * sizeof(uint32));
 					continue;
 				}
-				const uint32 mask = 0x00ff00ff;
-				uint32 rb = (pixel & mask) * alpha + (dst[x] & mask) * (256 - alpha);
-				uint32 g = (pixel & 0xff00) * alpha + (dst[x] & 0xff00) * (256 - alpha);
-				dst[x] = 0xff000000 | ((rb >> 8) & mask) | ((g >> 8) & 0xff00);
+				for (int32 x = 0; x < width; x++) {
+					uint32 pixel = src[width == sw ? x : columns[x]];
+					if (color.enabled)
+						pixel = color.Apply(pixel);
+					if (alpha == 255) {
+						dst[x] = pixel;
+						continue;
+					}
+					const uint32 mask = 0x00ff00ff;
+					uint32 rb = (pixel & mask) * alpha + (dst[x] & mask) * (256 - alpha);
+					uint32 g = (pixel & 0xff00) * alpha + (dst[x] & 0xff00) * (256 - alpha);
+					dst[x] = 0xff000000 | ((rb >> 8) & mask) | ((g >> 8) & 0xff00);
+				}
 			}
 		}
+		return true;
+	};
+	BRegion plain;
+	if (!filters.empty()) {
+		plain = region;
+		for (const ColorRegion& filter : filters) {
+			plain.Exclude(&filter.region);
+			if (!paint(filter.region, filter.color))
+				return false;
+		}
 	}
+	if (!paint(filters.empty() ? region : plain, ColorTransform{}))
+		return false;
 	if (gpu)
 		gpu->Barrier();
 	return true;
@@ -772,9 +792,13 @@ DesktopTransition::DrawWindow(RenderingBuffer* target, Window* window, BRect sou
 		if (!ready)
 			return false;
 	}
+	// Live previews use the settled values. CPU bands must all sample
+	// the same rectangles, and idle previews don't drive animation ticks.
+	std::vector<ColorRegion> colors;
+	window->GetColorRegions(window->CompositeRegion(), colors);
 	return draw_scaled(target, buffer.PixelAt(frame.left, frame.top), buffer.BytesPerRow(),
 		frame, buffer.Area(), buffer.HasScreenLayout() ? 0 : interface->Revision(),
-		window->CompositeRegion(), source, destination, alpha, gpu, commands, band, gl);
+		window->CompositeRegion(), source, destination, alpha, gpu, commands, band, gl, colors);
 }
 
 
@@ -794,7 +818,8 @@ DesktopTransition::Draw(RenderingBuffer* target, const ScaledLayers& scaled,
 				fSnapshot->BytesPerRow(), fTextureRevision, 0, BRect()))
 			return false;
 		return draw_scaled(target, fSnapshot->Bits(), fSnapshot->BytesPerRow(), fSource,
-			kSnapshotKey, fRevision, fRegion, fSource, fFrame, fAlpha, gpu, commands, band, gl);
+			kSnapshotKey, fRevision, fRegion, fSource, fFrame, fAlpha, gpu, commands, band, gl,
+			fSnapshotColors);
 	}
 	return true;
 }

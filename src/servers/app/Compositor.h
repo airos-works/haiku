@@ -16,6 +16,7 @@
 #include <Rect.h>
 #include <Region.h>
 
+#include "compositor/ColorTransform.h"
 #include "DesktopTransition.h"
 #include "WindowOverview.h"
 
@@ -82,6 +83,7 @@ public:
 				BRect			box;
 				BRect			source;
 				uint64			revision = 0;
+				uint64			effects = 0;
 				bool			visible = false;
 				bool			selected = false;
 				bigtime_t		start = 0;
@@ -124,7 +126,13 @@ private:
 				BRect			frame;
 				bool			active;
 			};
-			struct Layer {
+			struct SurfaceParts {
+				BRegion			opaque;
+				BRegion			clear;
+				BRegion			edge;
+				ColorTransform	color = {};
+			};
+			struct Layer : SurfaceParts {
 				uint64			sourceKey;
 				uint32			sharedSlot;
 				bool			padded;
@@ -134,10 +142,14 @@ private:
 				BRegion			shadow;
 				uint8			alpha;
 				uint8			shadowAlpha;
-				// The parts that are drawn in different ways
-				BRegion			opaque;
-				BRegion			clear;
-				BRegion			edge;
+				std::vector<SurfaceParts> filtered;
+
+				const SurfaceParts& Part(size_t i) const
+				{
+					if (i == 0)
+						return *this;
+					return filtered[i - 1];
+				}
 			};
 
 	static	status_t			_ThreadEntry(void* data);
@@ -174,6 +186,7 @@ private:
 									std::vector<Glass>& glass);
 			void				_DrawGlassBands(const BRegion& damage, BRegion& background,
 									const DesktopTransition::ScaledLayers& scaled);
+			void				_FilterLayer(Layer& layer, bigtime_t now);
 			void				_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 									const std::vector<Glass>* glass = NULL);
 			bool				_DrawGLES(const BRegion& damage,
@@ -200,9 +213,12 @@ private:
 			void				_BlendPixels(const BandTarget& target,
 									Window* window, const BRegion& region,
 									uint8 alpha);
+			void				_Filter(const BandTarget& target, Window* window,
+									const BRegion& region, uint8 alpha, bool perPixel,
+									const ColorTransform& color);
 			void				_BlendEdges(const BandTarget& target,
 									Window* window, const BRegion& region,
-									uint8 alpha);
+									uint8 alpha, const ColorTransform& color);
 			void				_DrawShadow(const BandTarget& target,
 									Window* window, const BRegion& region,
 									uint8 strength, std::vector<uint8>& columns);
@@ -287,6 +303,8 @@ private:
 			size_t				fBandLayerCount;
 			size_t				fBandFirstLayer = 0;
 			bool				fBandHasBlur = false;
+			bool				fAnimatingEffects = false;
+			bool				fBandHasColor = false;
 			BRect				fBandBounds;
 			int32				fBandCount;
 			int32				fNextBand;

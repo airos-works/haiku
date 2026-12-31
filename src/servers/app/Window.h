@@ -21,6 +21,7 @@
 #include "View.h"
 #include "WindowList.h"
 #include "WindowShape.h"
+#include "compositor/ColorRegion.h"
 
 #include <atomic>
 #include <math.h>
@@ -30,6 +31,8 @@
 #include <Referenceable.h>
 #include <Region.h>
 #include <String.h>
+#include <WindowEffects.h>
+#include <vector>
 
 
 class Window;
@@ -210,6 +213,15 @@ public:
 			void				ReleaseBuffer();
 			// When compositing, how much of what is behind the window shows
 			// through it: 255 is opaque. Used while the window is dragged.
+			status_t			SetEffects(const window_effect* effects, int32 count);
+			uint64				EffectsRevision() const { return fEffectsRevision; }
+			bool				HasEffects(bigtime_t now) const
+									{ return fContentDim < 256 || now < fEffectsEnd
+										|| fEffectsEnd == B_INFINITE_TIMEOUT; }
+			void				GetColorRegions(const BRegion& damage,
+									std::vector<ColorRegion>& regions,
+									bigtime_t now = B_INFINITE_TIMEOUT,
+									BRegion* animation = NULL) const;
 			void				SetCompositeAlpha(uint8 alpha);
 			uint8				CompositeAlpha() const
 									{ return fCompositeAlpha; }
@@ -497,9 +509,8 @@ public:
 			void				SetSheetHiddenWithParent(bool hidden)
 									{ fSheetHiddenWithParent = hidden; }
 
-			// The content of a sheet's parent is dimmed: the colors of what
-			// its client draws are multiplied by ContentDim() / 256 as each
-			// update ends. Changing it changes what is on screen at once.
+			// Dim a sheet's parent by ContentDim() / 256 during composition
+			// or, on a classic desktop, at the end of each update.
 			uint32				ContentDim() const { return fContentDim; }
 			void				SetContentDim(uint32 dim);
 			bool				MoveToStackPosition(int32 index,
@@ -683,6 +694,10 @@ private:
 			bigtime_t			fBufferRetryAt = B_INFINITE_TIMEOUT;
 			bool				fHasRoundedCorners;
 			uint8				fCompositeAlpha;
+			std::vector<window_effect> fEffects;
+			bigtime_t			fEffectsStart = 0;
+			bigtime_t			fEffectsEnd = 0;
+			uint64				fEffectsRevision = 0;
 			BRegion				fTransparentRegion;
 			BRegion				fDirectRegion;
 			BRect				fBeforeSnap;

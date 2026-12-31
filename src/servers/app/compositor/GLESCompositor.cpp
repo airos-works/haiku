@@ -119,12 +119,24 @@ uniform highp sampler2D source;
 uniform ivec4 layer;  // texture origin, destination origin
 uniform ivec4 sizes;  // source and destination dimensions
 uniform int opacity;
+uniform int filtered;
+uniform ivec4 rows[3];
 layout(location = 0) inout highp vec4 color;
 void main()
 {
 	ivec2 p = ivec2(gl_FragCoord.xy) - layer.zw;
 	ivec2 uv = layer.xy + ((2 * p + 1) * sizes.xy) / (2 * sizes.zw);
 	vec4 pixel = texelFetch(source, uv, 0).bgra;
+	if (filtered != 0) {
+		ivec3 rgb = ivec3(pixel.rgb * 255.0 + 0.5);
+		ivec3 result;
+		for (int i = 0; i < 3; i++) {
+			ivec4 m = rows[i];
+			ivec3 v = rgb * m.xyz;
+			result[i] = (v.x + v.y + v.z + m.w + 2048) >> 12;
+		}
+		pixel.rgb = vec3(clamp(result, 0, 255)) / 255.0;
+	}
 	if (opacity == 255) {
 		color = pixel;
 		return;
@@ -208,6 +220,7 @@ uniform ivec4 layer;   // source origin, opacity, operation
 uniform ivec4 corner;  // mask origin, size, reflection
 uniform ivec4 tint;
 uniform ivec4 boxes[8];
+uniform ivec4 rows[3];
 layout(location = 0) inout highp vec4 color;
 
 int coverage(ivec2 p)
@@ -226,7 +239,7 @@ void main()
 	int op = layer.w;
 	int a = layer.z;
 	ivec3 rgb;
-	if (op >= 3) {
+	if (op == 3 || op == 4) {
 		int amount = 0;
 		for (int i = 0; i < tint.w; i++) {
 			ivec4 b = boxes[i];
@@ -239,10 +252,28 @@ void main()
 	} else {
 		vec4 texel = texelFetch(source, p - layer.xy, 0).bgra;
 		rgb = ivec3(texel.rgb * 255.0 + 0.5);
-		ivec2 uv = p - corner.xy;
-		if ((corner.w & 1) != 0) uv.x = corner.z - 1 - uv.x;
-		if ((corner.w & 2) != 0) uv.y = corner.z - 1 - uv.y;
-		a = a * coverage(uv) / 255;
+		// 5, 6, 7 are filtered window, per-pixel alpha and corner.
+		if (op >= 5) {
+			ivec3 result;
+			for (int i = 0; i < 3; i++) {
+				ivec4 m = rows[i];
+				ivec3 v = rgb * m.xyz;
+				result[i] = (v.x + v.y + v.z + m.w + 2048) >> 12;
+			}
+			rgb = clamp(result, 0, 255);
+			if (op == 5 && a == 255) {
+				color = vec4(vec3(rgb) / 255.0, texel.a);
+				return;
+			}
+			if (op == 6)
+				a = a * int(texel.a * 255.0 + 0.5) / 255;
+		}
+		if (op == 2 || op == 7) {
+			ivec2 uv = p - corner.xy;
+			if ((corner.w & 1) != 0) uv.x = corner.z - 1 - uv.x;
+			if ((corner.w & 2) != 0) uv.y = corner.z - 1 - uv.y;
+			a = a * coverage(uv) / 255;
+		}
 	}
 	ivec3 old = ivec3(color.rgb * 255.0 + 0.5);
 	ivec3 result = (rgb * a + old * (255 - a) + (op == 3 ? 0 : 127)) / 255;
@@ -355,11 +386,11 @@ struct GLESCompositor::Context {
 	Name solid = 0, copy = 0, blend = 0, edges = 0, frame = 0, output = 0;
 	int solidLayer = -1, copyLayer = -1, blendLayer = -1, edgeLayer = -1;
 	Name scale = 0;
-	int scaleLayer = -1, sizes = -1, opacity = -1;
+	int scaleLayer = -1, sizes = -1, opacity = -1, filtered = -1, scaleRows = -1;
 	Name reduce = 0, filter = 0, expand = 0, scratch[2] = {};
 	int reduceLayer = -1, filterLayer = -1, expandLayer = -1;
 	int cols = 0, rows = 0;
-	int corner = -1, tint = -1, boxes = -1;
+	int corner = -1, tint = -1, boxes = -1, rowsLocation = -1;
 	Name masks[65] = {};
 	Texture cache[128];
 	SolidTile solids[128];
@@ -560,12 +591,14 @@ GLESCompositor::Context::Setup()
 	corner = GetUniformLocation(edges, "corner");
 	tint = GetUniformLocation(edges, "tint");
 	boxes = GetUniformLocation(edges, "boxes[0]");
+	rowsLocation = GetUniformLocation(edges, "rows[0]");
 	GenFramebuffers(1, &frame);
 	BindFramebuffer(GL_FRAMEBUFFER, frame);
 	Enable(GL_SCISSOR_TEST);
 	Disable(GL_DITHER);
 	PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-	return limit > 0 && corner >= 0 && tint >= 0 && boxes >= 0 && Check();
+	return limit > 0 && corner >= 0 && tint >= 0 && boxes >= 0
+		&& rowsLocation >= 0 && Check();
 }
 
 
@@ -937,7 +970,7 @@ GLESCompositor::Surface(int64 key, BRect frame, const void* bits, uint32 stride,
 
 
 bool
-GLESCompositor::Scale(BRect source, BRect destination, uint8 alpha)
+GLESCompositor::Scale(BRect source, BRect destination, uint8 alpha, const ColorTransform* color)
 {
 	Context& c = *fContext;
 	destination.OffsetBy(c.offset);
@@ -959,14 +992,19 @@ GLESCompositor::Scale(BRect source, BRect destination, uint8 alpha)
 			return false;
 		c.sizes = c.GetUniformLocation(c.scale, "sizes");
 		c.opacity = c.GetUniformLocation(c.scale, "opacity");
+		c.filtered = c.GetUniformLocation(c.scale, "filtered");
+		c.scaleRows = c.GetUniformLocation(c.scale, "rows[0]");
 	}
-	if (c.sizes < 0 || c.opacity < 0)
+	if (c.sizes < 0 || c.opacity < 0 || c.filtered < 0 || c.scaleRows < 0)
 		return false;
 	c.UseProgram(c.scale);
 	c.Uniform4i(c.scaleLayer, source.left - c.source.left, source.top - c.source.top,
 		destination.left, destination.top);
 	c.Uniform4i(c.sizes, sw, sh, w, h);
 	c.Uniform1i(c.opacity, alpha);
+	c.Uniform1i(c.filtered, color && color->enabled);
+	if (color && color->enabled)
+		c.Uniform4iv(c.scaleRows, 3, color->rows[0]);
 	c.Scissor(destination.left, destination.top, w, h);
 	c.DrawArrays(GL_TRIANGLES, 0, 3);
 	return true;
@@ -1060,7 +1098,7 @@ GLESCompositor::Context::Draw(const BRegion& region, int op, uint8 alpha)
 	}
 	for (int32 i = 0; i < region.CountRects(); i++) {
 		BRect r = region.RectAt(i);
-		if (op >= 0 && op < 3 && !source.Contains(r))
+		if (op >= 0 && (op < 3 || op >= 5) && !source.Contains(r))
 			return false;
 		r.OffsetBy(offset);
 		if (++draws > 2048 || r.left < 0 || r.top < 0 || r.right >= width || r.bottom >= height)
@@ -1213,8 +1251,14 @@ GLESCompositor::Fill(const BRegion& region, rgb_color color)
 
 
 bool
-GLESCompositor::Window(const BRegion& region, uint8 alpha, bool perPixel)
+GLESCompositor::Window(const BRegion& region, uint8 alpha, bool perPixel,
+	const ColorTransform* color)
 {
+	if (color && color->enabled && region.CountRects()) {
+		fContext->UseProgram(fContext->edges);
+		fContext->Uniform4iv(fContext->rowsLocation, 3, color->rows[0]);
+		return fContext->Draw(region, perPixel ? 6 : 5, alpha);
+	}
 	return fContext->Draw(region, perPixel ? 1 : 0, alpha);
 }
 
@@ -1238,7 +1282,7 @@ GLESCompositor::Context::Mask(int32 size, const uint8* values)
 
 bool
 GLESCompositor::Corner(const BRegion& region, uint8 alpha, BRect frame, int32 flip,
-	const uint8* coverage)
+	const uint8* coverage, const ColorTransform* color)
 {
 	int32 size = frame.IntegerWidth() + 1;
 	if (size <= 0 || size != frame.IntegerHeight() + 1 || !fContext->Mask(size, coverage))
@@ -1246,6 +1290,10 @@ GLESCompositor::Corner(const BRegion& region, uint8 alpha, BRect frame, int32 fl
 	fContext->UseProgram(fContext->edges);
 	fContext->Uniform4i(fContext->corner, frame.left + fContext->offset.x,
 		frame.top + fContext->offset.y, size, flip);
+	if (color && color->enabled) {
+		fContext->Uniform4iv(fContext->rowsLocation, 3, color->rows[0]);
+		return fContext->Draw(region, 7, alpha);
+	}
 	return fContext->Draw(region, 2, alpha);
 }
 

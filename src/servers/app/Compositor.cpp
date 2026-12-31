@@ -959,7 +959,7 @@ Compositor::_CompositeDamage(bigtime_t* pollInterval, bool* pace, sem_id* retrac
 			bool ordinary = (bufferedOnly || small) && !pollOnly && simple
 				&& !fOverview.Active() && !changed;
 			bool idlePoll = pollOnly && stagger && !changed;
-			*pace = fFocusToken >= 0 || !(ordinary || idlePoll)
+			*pace = fFocusToken >= 0 || fAnimatingEffects || !(ordinary || idlePoll)
 				|| !fDesktop->HWInterface()->IsFlushingAtRetrace();
 		}
 		fPolled.clear();
@@ -1228,6 +1228,8 @@ Compositor::_Composite(const BRegion& damage, bool useGPU, bool* retry)
 		fEffects.scale.Count(accelerated);
 	if (fBandHasBlur)
 		fEffects.blur.Count(accelerated);
+	if (fBandHasColor)
+		fEffects.color.Count(accelerated);
 	_RecordFrame(start, accelerated);
 	if (!fPendingPresent.CountRects())
 		interface->InvalidateRegion(screenDamage);
@@ -1562,10 +1564,12 @@ Compositor::_PrepareSwitcher(RenderingBuffer* target, BRegion& damage,
 		float ease = 1 - (1 - t) * (1 - t) * (1 - t);
 		uint64 revision = window->BufferInterface()->Revision();
 		if (!force && slot.visible && slot.revision == revision && slot.source == source
+			&& slot.effects == window->EffectsRevision()
 			&& !buffer.HasScreenLayout() && t >= 1 && !damage.Intersects(box))
 			continue;
 		slot.visible = true;
 		slot.revision = revision;
+		slot.effects = window->EffectsRevision();
 		slot.source = source;
 		damage.Include(box);
 		int32 w = source.IntegerWidth() + 1;
@@ -1664,11 +1668,40 @@ Compositor::_DrawGlassBands(const BRegion& damage, BRegion& background,
 
 
 void
+Compositor::_FilterLayer(Layer& layer, bigtime_t now)
+{
+	BRegion animation;
+	std::vector<ColorRegion> regions;
+	layer.window->GetColorRegions(layer.region, regions, now, &animation);
+	if (animation.CountRects()) {
+		fAnimatingEffects = true;
+		Composite(animation);
+	}
+	for (const ColorRegion& filter : regions) {
+		SurfaceParts part;
+		part.color = filter.color;
+		const BRegion& region = filter.region;
+		auto split = [&](BRegion& from, BRegion& to) {
+			to = from;
+			to.IntersectWith(&region);
+			from.Exclude(&region);
+		};
+		split(layer.opaque, part.opaque);
+		split(layer.clear, part.clear);
+		split(layer.edge, part.edge);
+		layer.filtered.push_back(part);
+		fBandHasColor = true;
+	}
+}
+
+
+void
 Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 	const std::vector<Glass>* glass)
 {
 	fBandFirstLayer = 0;
 	fBandHasBlur = false;
+	fBandHasColor = false;
 	// Going from the front to the back, find out which part of which window
 	// can be seen.
 	WindowList& windows = fDesktop->CurrentWindows();
@@ -1752,6 +1785,8 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 	}
 
 	// What each window is drawn with
+	const bigtime_t now = system_time();
+	fAnimatingEffects = false;
 	for (size_t i = 0; i < layerCount; i++) {
 		Layer* layer = fLayers[i];
 		layer->opaque = layer->region;
@@ -1775,6 +1810,9 @@ Compositor::_BuildLayers(RenderingBuffer* target, BRegion& remaining,
 			for (size_t c = 0; c < corners.size(); c++)
 				WindowShape::CoverageFor(corners[c].radius);
 		}
+		layer->filtered.clear();
+		if (window->HasEffects(now))
+			_FilterLayer(*layer, now);
 	}
 
 	// Then draw them from the back to the front.
@@ -1996,24 +2034,33 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 		if (part.CountRects() > 0)
 			_DrawShadow(target, window, part, layer->shadowAlpha, shadowColumns);
 
-		part = clip;
-		part.IntersectWith(&layer->clear);
-		if (part.CountRects() > 0)
-			_BlendPixels(target, window, part, layer->alpha);
+		for (size_t j = 0; j <= layer->filtered.size(); j++) {
+			const SurfaceParts& surface = layer->Part(j);
+			part = clip;
+			part.IntersectWith(&surface.clear);
+			if (part.CountRects() > 0) {
+				if (surface.color.enabled)
+					_Filter(target, window, part, layer->alpha, true, surface.color);
+				else
+					_BlendPixels(target, window, part, layer->alpha);
+			}
 
-		part = clip;
-		part.IntersectWith(&layer->edge);
-		if (part.CountRects() > 0)
-			_BlendEdges(target, window, part, layer->alpha);
+			part = clip;
+			part.IntersectWith(&surface.edge);
+			if (part.CountRects() > 0)
+				_BlendEdges(target, window, part, layer->alpha, surface.color);
 
-		part = clip;
-		part.IntersectWith(&layer->opaque);
-		if (part.CountRects() == 0)
-			continue;
-		if (layer->alpha == 255)
-			_Copy(target, window, part);
-		else
-			_Blend(target, window, part, layer->alpha);
+			part = clip;
+			part.IntersectWith(&surface.opaque);
+			if (part.CountRects() == 0)
+				continue;
+			if (surface.color.enabled)
+				_Filter(target, window, part, layer->alpha, false, surface.color);
+			else if (layer->alpha == 255)
+				_Copy(target, window, part);
+			else
+				_Blend(target, window, part, layer->alpha);
+		}
 	}
 
 	if (fBandScaled != NULL) {
@@ -2352,12 +2399,43 @@ Compositor::_BlendPixels(const BandTarget& target, Window* window,
 }
 
 
+void
+Compositor::_Filter(const BandTarget& target, Window* window, const BRegion& region,
+	uint8 alpha, bool perPixel, const ColorTransform& color)
+{
+	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
+	if (buffer.InitCheck() != B_OK)
+		return;
+
+	for (int32 i = 0; i < region.CountRects(); i++) {
+		BRect r = region.RectAt(i) & buffer.Frame();
+		if (!r.IsValid())
+			continue;
+		for (int32 y = r.top; y <= r.bottom; y++) {
+			const uint32* src = (const uint32*)buffer.PixelAt(r.left, y);
+			uint32* dst = (uint32*)target.PixelAt(r.left, y);
+			for (int32 x = r.left; x <= r.right; x++, dst++) {
+				uint32 pixel = color.Apply(*src++);
+				if (!perPixel && alpha == 255) {
+					*dst = pixel;
+					continue;
+				}
+				uint32 a = perPixel ? (pixel >> 24) * alpha / 255 : alpha;
+				uint8* out = (uint8*)dst;
+				for (int j = 0; j < 3; j++)
+					out[j] = (((pixel >> (8 * j)) & 255) * a + out[j] * (255 - a) + 127) / 255;
+			}
+		}
+	}
+}
+
+
 /*!	Mixes a window's corner pixels with what has been drawn behind them. The
 	window's own \a alpha is applied on top of the coverage of the corners.
 */
 void
 Compositor::_BlendEdges(const BandTarget& target, Window* window,
-	const BRegion& region, uint8 alpha)
+	const BRegion& region, uint8 alpha, const ColorTransform& color)
 {
 	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
 	if (buffer.InitCheck() != B_OK)
@@ -2397,9 +2475,13 @@ Compositor::_BlendEdges(const BandTarget& target, Window* window,
 					uint32 cover = coverage[row * corner.radius + column]
 						* alpha / 255;
 					uint32 inverse = 255 - cover;
-					dst[0] = (src[0] * cover + dst[0] * inverse + 127) / 255;
-					dst[1] = (src[1] * cover + dst[1] * inverse + 127) / 255;
-					dst[2] = (src[2] * cover + dst[2] * inverse + 127) / 255;
+					uint32 pixel = *(const uint32*)src;
+					if (color.enabled)
+						pixel = color.Apply(pixel);
+					for (int j = 0; j < 3; j++) {
+						dst[j] = (((pixel >> (8 * j)) & 255) * cover
+							+ dst[j] * inverse + 127) / 255;
+					}
 					src += 4;
 					dst += 4;
 				}
@@ -2535,7 +2617,7 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 	// ordinary redraws on the same path as buffered Vulkan, including
 	// both halves of a small resize while the client repaints.
 	uint64 minimum = buffered ? 256 * 256 : 128 * 128;
-	if ((!transformed && pixels < minimum) || (!slide && pixels > budget))
+	if ((!transformed && !fBandHasColor && pixels < minimum) || (!slide && pixels > budget))
 		return false;
 	uint32 commands = 0;
 	if (overview) {
@@ -2662,7 +2744,8 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 			// should not force a full tile transfer on the first frame.
 			if (slide && large) {
 				crop = part.Frame().OffsetByCopy(-frame.left, -frame.top);
-				if (!buffer.HasScreenLayout() && part.CountRects() == 1 && layer.alpha == 255
+				if (layer.filtered.empty() && !buffer.HasScreenLayout()
+					&& part.CountRects() == 1 && layer.alpha == 255
 					&& !layer.edge.Intersects(part.Frame()) && !layer.clear.Intersects(part.Frame())) {
 					return gpu.OpaqueTile(key, frame, bits, buffer.BytesPerRow(), revision, crop);
 				}
@@ -2671,7 +2754,8 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 			// pixels, a verified unchanged band in the texture also
 			// remains correct on screen. Never infer this after a move,
 			// overlay, failed presentation, capture or mode change.
-			bool opaque = !buffered && !transformed && fBandLayerCount == 1
+			bool opaque = layer.filtered.empty() && !buffered && !transformed
+				&& fBandLayerCount == 1
 				&& pixels >= 512 * 512 && layer.alpha == 255 && revision
 				&& !layer.shadow.CountRects() && part == damage && layer.opaque == damage;
 			bool reuse = opaque && fLastDirect && previous == key
@@ -2692,23 +2776,29 @@ Compositor::_DrawGLES(const BRegion& damage, const DesktopTransition::ScaledLaye
 				fOpaquePaint.visible = damage;
 				return gpu.Window(reuse ? reduced : part, 255);
 			}
-			part = layer.clear;
-			part.IntersectWith(&clip);
-			if (!gpu.Window(part, layer.alpha, true))
-				return false;
-			if (layer.edge.CountRects()) {
-				for (const WindowShape::Corner& corner : shape.Corners()) {
-					part.Set(corner.frame);
-					part.IntersectWith(&layer.edge);
-					part.IntersectWith(&clip);
-					if (part.CountRects() && !gpu.Corner(part, layer.alpha, corner.frame,
-							corner.kind, WindowShape::CoverageFor(corner.radius)))
-						return false;
+			for (size_t j = 0; j <= layer.filtered.size(); j++) {
+				const SurfaceParts& surface = layer.Part(j);
+				part = surface.clear;
+				part.IntersectWith(&clip);
+				if (!gpu.Window(part, layer.alpha, true, &surface.color))
+					return false;
+				if (surface.edge.CountRects()) {
+					for (const WindowShape::Corner& corner : shape.Corners()) {
+						part.Set(corner.frame);
+						part.IntersectWith(&surface.edge);
+						part.IntersectWith(&clip);
+						if (part.CountRects() && !gpu.Corner(part, layer.alpha, corner.frame,
+								corner.kind, WindowShape::CoverageFor(corner.radius),
+								&surface.color))
+							return false;
+					}
 				}
+				part = surface.opaque;
+				part.IntersectWith(&clip);
+				if (!gpu.Window(part, layer.alpha, false, &surface.color))
+					return false;
 			}
-			part = layer.opaque;
-			part.IntersectWith(&clip);
-			return gpu.Window(part, layer.alpha);
+			return true;
 		};
 		if (slide && large) {
 			// Separate these tiles from normal windows and outgoing snapshots.
@@ -2773,7 +2863,7 @@ Compositor::_DrawVulkan(const BRegion& damage,
 	// Keep the poll baseline when a small edit neither changes nor
 	// samples a direct buffer. A repaint of an opaque Deskbar can
 	// overlap the window's bounds without reading any of its pixels.
-	if (pixels < 256 * 256 && !fBandHasBlur
+	if (pixels < 256 * 256 && !fBandHasBlur && !fBandHasColor
 		&& std::none_of(fPolled.begin(), fPolled.end(),
 			[](const SceneEntry& entry) { return entry.frame.IsValid(); })
 		&& (fPolled.empty() || std::none_of(fLayers.begin(), fLayers.begin() + fBandLayerCount,
@@ -2985,30 +3075,34 @@ Compositor::_DrawVulkan(const BRegion& damage,
 				surface.pitch = GPU::Extent(surface.pitch);
 		}
 
-		surface.op = GPU::PIXELS;
-		if (!draw(layer.clear, surface, frame))
-			return false;
-		if (layer.edge.CountRects() != 0) {
-			for (const WindowShape::Corner& corner : shape.Corners()) {
-				BRegion part(corner.frame);
-				part.IntersectWith(&layer.edge);
-				if (part.CountRects() == 0)
-					continue;
-				GPU::Draw edge = surface;
-				edge.op = GPU::CORNER;
-				edge.cornerX = corner.frame.left;
-				edge.cornerY = corner.frame.top;
-				edge.flip = corner.kind;
-				edge.count = corner.radius;
-				if (!gpu.Table(WindowShape::CoverageFor(corner.radius),
-						corner.radius * corner.radius, edge.table)
-					|| !draw(part, edge, frame))
-					return false;
+		for (size_t j = 0; j <= layer.filtered.size(); j++) {
+			const SurfaceParts& parts = layer.Part(j);
+			surface.transform = parts.color;
+			surface.op = GPU::PIXELS;
+			if (!draw(parts.clear, surface, frame))
+				return false;
+			if (parts.edge.CountRects() != 0) {
+				for (const WindowShape::Corner& corner : shape.Corners()) {
+					BRegion part(corner.frame);
+					part.IntersectWith(&parts.edge);
+					if (part.CountRects() == 0)
+						continue;
+					GPU::Draw edge = surface;
+					edge.op = GPU::CORNER;
+					edge.cornerX = corner.frame.left;
+					edge.cornerY = corner.frame.top;
+					edge.flip = corner.kind;
+					edge.count = corner.radius;
+					if (!gpu.Table(WindowShape::CoverageFor(corner.radius),
+							corner.radius * corner.radius, edge.table)
+						|| !draw(part, edge, frame))
+						return false;
+				}
 			}
+			surface.op = GPU::WINDOW;
+			if (!draw(parts.opaque, surface, frame))
+				return false;
 		}
-		surface.op = GPU::WINDOW;
-		if (!draw(layer.opaque, surface, frame))
-			return false;
 	}
 
 	if (!fTransition.Draw(fBandTarget, scaled, &gpu, commands)

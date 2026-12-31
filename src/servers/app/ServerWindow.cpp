@@ -864,6 +864,21 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			fLink.Flush();
 			break;
 
+		case AS_SET_WINDOW_EFFECTS:
+		{
+			int32 count;
+			window_effect effects[B_MAX_WINDOW_EFFECTS];
+			status_t status = B_BAD_VALUE;
+			if (link.Read<int32>(&count) == B_OK && count >= 0
+				&& count <= B_MAX_WINDOW_EFFECTS
+				&& (count == 0 || link.Read(effects, count * sizeof(window_effect)) == B_OK)) {
+				status = fWindow->SetEffects(effects, count);
+			}
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+
 		case AS_SET_WINDOW_TITLE:
 		{
 			char* newTitle;
@@ -4905,7 +4920,7 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 				|| graphicsCard->RenderScale() != 100)
 			&& !devicePixels)
 			|| graphicsCard->SoftwareRotation() != 0 || graphicsCard->FrontBufferIsPartial()
-			|| fWindow->ContentDim() < 256)
+			|| (fWindow->BufferInterface() == NULL && fWindow->ContentDim() < 256))
 		&& (bufferState & B_DIRECT_MODE_MASK) != B_DIRECT_STOP) {
 		if (!fIsDirectlyAccessing)
 			return;
@@ -5035,6 +5050,7 @@ bool
 ServerWindow::_MessageNeedsAllWindowsLocked(uint32 code) const
 {
 	switch (code) {
+		case AS_SET_WINDOW_EFFECTS:
 		case AS_SET_WINDOW_TITLE:
 		case AS_ADD_TO_SUBSET:
 		case AS_REMOVE_FROM_SUBSET:

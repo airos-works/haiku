@@ -16,6 +16,7 @@
 #include <ServerProtocol.h>
 #include <View.h>
 #include <Window.h>
+#include <WindowEffects.h>
 
 #include "DisplayBuffer.h"
 #include "EffectStats.h"
@@ -115,15 +116,15 @@ public:
 			&& (right & 255) > (middle & 255) + 12 && (middle & 255) > (left & 255) + 12;
 	}
 
-	bool Pattern(bool overview) const
+	bool Pattern(bool overview, bool filtered = false) const
 	{
 		int32 red = 0, blue = 0, moved = 0;
 		for (int32 y = 0; y < fHeight; y += 8) {
 			for (int32 x = 0; x < fWidth; x += 8) {
 				uint32 pixel = _Pixel(x, y);
-				if (pixel == 0xe31f2a)
+				if (pixel == (filtered ? 0x721015u : 0xe31f2au))
 					red++;
-				else if (pixel == 0x2a1fe3)
+				else if (pixel == (filtered ? 0x151072u : 0x2a1fe3u))
 					blue++;
 				else
 					continue;
@@ -213,8 +214,19 @@ main(int argc, char** argv)
 		base->Unlock();
 	}
 	snooze(100000);
+	window_effect gain;
+	gain.frame.Set(0, 0, 415, 223);
+	gain.color = window_color_matrix::Gain(0.5f);
+	ok &= set_window_effects(base, &gain, 1) == B_OK;
+	snooze(300000);
+	ok &= Sample(screen, display).Pattern(false, true);
 	ok &= key(B_F9_KEY, B_CONTROL_KEY | B_SHIFT_KEY);
 	snooze(900000);
+	ok &= Sample(screen, display).Pattern(true, true);
+	// The window's buffer revision stays the same. Its preview still
+	// needs to update when only the presentation changes.
+	ok &= set_window_effects(base, NULL, 0) == B_OK;
+	snooze(300000);
 	ok &= Sample(screen, display).Pattern(true);
 	ok &= key(0x01, 0);
 	snooze(800000);
@@ -224,13 +236,15 @@ main(int argc, char** argv)
 	if (counters && read_effect_stats(after)) {
 		uint64 blur = after.blur.gpu - before.blur.gpu;
 		uint64 overview = after.overview.gpu - before.overview.gpu;
-		printf("GPU frames blur %" B_PRIu64 ", Overview %" B_PRIu64 "\n", blur, overview);
+		uint64 color = after.color.gpu - before.color.gpu;
+		printf("GPU frames blur %" B_PRIu64 ", Overview %" B_PRIu64 ", color %" B_PRIu64
+			"\n", blur, overview, color);
 		if (requireGPU)
-			ok &= blur > 0 && overview > 0;
+			ok &= blur > 0 && overview > 0 && color > 0;
 	} else if (requireGPU)
 		ok = false;
 	if (mapped)
 		ok &= display.Unchanged();
-	printf("%s transparent blur, team Overview and return\n", ok ? "PASS" : "FAIL");
+	printf("%s transparent blur, color, team Overview and return\n", ok ? "PASS" : "FAIL");
 	return ok ? 0 : 1;
 }

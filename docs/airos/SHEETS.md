@@ -113,9 +113,13 @@ comes out from under the sheet meanwhile, as the parent's thread is busy.
   centers the sheet again after either changes size. Hiding or minimizing the
   parent hides the sheet (`IsSheetHiddenWithParent()`); it comes back, out
   and dimming, with the parent.
-- **Dimming.** app_server has no compositor: windows draw into the back buffer
-  directly. The parent's `Window::ContentDim()` (of 256; 166 when the sheet is
-  out, 35 % darker) is applied where its pixels come from:
+- **Dimming.** The parent fades to 166/256 brightness as its sheet slides
+  out. With compositing active, app_server folds this gain into the parent's
+  [window color effects](COMPOSITOR.md#window-color-effects) at presentation.
+  The parent keeps its original pixels. A direct client can keep drawing
+  into its window buffer, and closing the sheet needs no repair repaint.
+  On a classic desktop, windows draw directly into the back buffer and the
+  following rules apply.
   - `Window::EndUpdate()` multiplies what the update drew by it before the
     update reaches the screen (`DrawingEngine::ScaleRegionColors()`, a lookup
     table per channel). An update draws all of its region anew, so every

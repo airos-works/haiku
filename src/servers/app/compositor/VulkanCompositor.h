@@ -7,6 +7,8 @@
 #include <stdint.h>
 #include <vector>
 
+#include "ColorTransform.h"
+
 #include "../../../add-ons/neural/vulkan/VulkanApi.h"
 
 
@@ -34,6 +36,7 @@ public:
 		uint32_t table, count; // SCALE uses these for source width and height
 		int32_t cornerX, cornerY;
 		uint32_t flip, profile;
+		ColorTransform transform;
 	};
 
 	VulkanCompositor();

@@ -47,6 +47,7 @@ private:
 			struct Item {
 				int32			token;
 				uint64			revision;
+				uint64			effects;
 				bool			changed;
 				BString			title;
 				BRect			source;

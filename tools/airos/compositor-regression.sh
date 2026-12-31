@@ -121,6 +121,7 @@ fi
 # Opt in separately. The test toggles the team Overview shortcut and
 # temporarily enables transparent blur if it was off.
 if [ "$group" = effects ]; then
+	run compositor_window_effects_test
 	if [ "$backend" = capture ]; then
 		run compositor_effects_test
 	else

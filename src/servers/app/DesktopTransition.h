@@ -9,6 +9,8 @@
 #include <OS.h>
 #include <Region.h>
 
+#include "compositor/ColorRegion.h"
+
 class Desktop;
 class GLESCompositor;
 class MallocBuffer;
@@ -95,6 +97,7 @@ private:
 			MallocBuffer*		fSpare = NULL;
 			bool				fReuse = false;
 			BRegion				fRegion;
+			std::vector<ColorRegion> fSnapshotColors;
 			BRect				fSource;
 			BRect				fFrame;
 			BPoint				fAnchor;

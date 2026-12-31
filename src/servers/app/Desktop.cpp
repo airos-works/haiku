@@ -5433,7 +5433,7 @@ Desktop::FinishSheetAnimation(Window* sheet)
 
 	_PlaceSheet(sheet, 1.0f);
 	_DimSheetParent(sheet);
-	if (parent->IsVisible()) {
+	if (parent->BufferInterface() == NULL && parent->IsVisible()) {
 		// The dimming came in steps, each rounded: the parent draws once
 		// more, dimmed exactly as everything it draws from now on.
 		BRegion dirty(parent->VisibleContentRegion());
@@ -5484,13 +5484,13 @@ Desktop::_DimSheetParent(Window* sheet)
 		return;
 
 	// Never quite 256 while there is a sheet: that is for
-	// _UndimSheetParent(), which has the parent draw once more.
+	// _UndimSheetParent(), which restores the original colors.
 	parent->SetContentDim(std::min((uint32)255, 256
 		- (uint32)roundf((256 - kSheetDim) * sheet->SheetPosition())));
 }
 
 
-//!	Its sheet is gone: the window draws once more, as bright as ever.
+//!	Only the classic path needs a repaint to restore the original colors.
 void
 Desktop::_UndimSheetParent(Window* parent)
 {
@@ -5498,7 +5498,7 @@ Desktop::_UndimSheetParent(Window* parent)
 		return;
 
 	parent->SetContentDim(256);
-	if (parent->IsVisible()) {
+	if (parent->BufferInterface() == NULL && parent->IsVisible()) {
 		BRegion dirty(parent->VisibleContentRegion());
 		parent->ProcessDirtyRegion(dirty, BRegion());
 	}

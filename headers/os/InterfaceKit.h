@@ -62,3 +62,4 @@
 #include <TextView.h>
 #include <View.h>
 #include <Window.h>
+#include <WindowEffects.h>

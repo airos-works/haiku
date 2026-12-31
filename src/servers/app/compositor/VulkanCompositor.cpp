@@ -28,7 +28,7 @@ static const uint32_t kMaxWords = 32 * 1024 * 1024;
 // A workspace slide can sample both desktops. On three 4K displays a
 // single desktop is already 95 MiB. Grow only on demand, up to 256 MiB.
 static const uint32_t kMaxSourceWords = 2 * kMaxWords;
-static_assert(sizeof(VulkanCompositor::Draw) == 64, "Blend.comp push constants");
+static_assert(sizeof(VulkanCompositor::Draw) == 116, "Blend.comp push constants");
 
 
 VulkanCompositor::VulkanCompositor()

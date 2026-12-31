@@ -30,6 +30,7 @@ SimpleTest compositor_latency_test : LatencyTest.cpp : be game [ TargetLibstdc++
 SimpleTest compositor_transition_test : TransitionTest.cpp : be ;
 SimpleTest compositor_backend_test : BackendTest.cpp : be ;
 SimpleTest compositor_effects_test : EffectsTest.cpp : be ;
+SimpleTest compositor_window_effects_test : WindowEffectsTest.cpp : be ;
 SimpleTest pi_compositor_test : PiCompositorTest.cpp GLESChecks.cpp GLESCompositor.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
 

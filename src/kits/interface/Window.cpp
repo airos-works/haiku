@@ -2467,6 +2467,28 @@ BWindow::Feel() const
 
 
 status_t
+set_window_effects(BWindow* window, const window_effect* effects, int32 count)
+{
+	if (window == NULL || count < 0 || count > B_MAX_WINDOW_EFFECTS
+		|| (count > 0 && effects == NULL))
+		return B_BAD_VALUE;
+
+	BAutolock locker(window);
+	if (!locker.IsLocked() || window->fLink == NULL)
+		return B_BAD_VALUE;
+
+	BPrivate::PortLink& link = *window->fLink;
+	link.StartMessage(AS_SET_WINDOW_EFFECTS);
+	link.Attach<int32>(count);
+	if (count > 0)
+		link.Attach(effects, sizeof(window_effect) * count);
+	int32 reply;
+	status_t status = link.FlushWithReply(reply);
+	return status == B_OK ? reply : status;
+}
+
+
+status_t
 BWindow::SetFlags(uint32 flags)
 {
 	BAutolock locker(this);

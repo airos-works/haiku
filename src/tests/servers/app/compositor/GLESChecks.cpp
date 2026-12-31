@@ -44,7 +44,11 @@ check(GLESCompositor& gpu, uint32* output, int pitch)
 		mask[i] = i * 17;
 	for (unsigned i = 0; i < 128 * 84; i++)
 		pixels[i] = i * 0x31251975u;
-	for (int pass = 0; pass < 5; pass++) {
+	ColorTransform matrix = {{{0, 0, -4096, 255 * 4096}, {0, 2048, 0, 0},
+		{8192, 0, 0, 0}}, 1};
+	for (int iteration = 0; iteration < 10; iteration++) {
+		const ColorTransform* color = iteration >= 5 ? &matrix : NULL;
+		int pass = iteration % 5;
 		BRect edit(5, 6, 7, 6);
 		if (pass == 1)
 			pixels[6 * 128 + 5] = 0x9d792566;
@@ -56,16 +60,16 @@ check(GLESCompositor& gpu, uint32* output, int pitch)
 		memset(output, 0x5a, pitch * height * 4);
 		CHECK(gpu.Begin(width, height, 1));
 		CHECK(gpu.Fill(all, {37, 83, 171, 255}));
-		CHECK(gpu.Surface(1, frame, pixels, 128 * 4, pass ? 2 : 1, 1, edit));
+		CHECK(gpu.Surface(1, frame, pixels, 128 * 4, iteration ? 2 : 1, 1, edit));
 		if (pass == 4)
-			CHECK(gpu.Window(layer, 255));
+			CHECK(gpu.Window(layer, 255, false, color));
 		else
-			CHECK(gpu.Window(layer, 193, pass > 1));
+			CHECK(gpu.Window(layer, 193, pass > 1, color));
 		BRect shadow(160, 110, 240, 166);
 		CHECK(gpu.Shadow(BRegion(shadow), profile, &shadow, 1, 68, {}, false));
 		BRect corner(39, 22, 42, 25);
 		if (pass < 4)
-			CHECK(gpu.Corner(BRegion(corner), 255, corner, pass, mask));
+			CHECK(gpu.Corner(BRegion(corner), 255, corner, pass, mask, color));
 		CHECK(gpu.Finish());
 		CHECK(!gpu.Present(damage, 2, pitch * 4, output));
 		// A direct context may need to publish via the drawing buffer
@@ -86,6 +90,8 @@ check(GLESCompositor& gpu, uint32* output, int pitch)
 					expected = 0xff2553ab;
 					if (frame.Contains(BPoint(x, y))) {
 						uint32 p = pixels[(y - 22) * 128 + (x - 39)];
+						if (color)
+							p = color->Apply(p);
 						uint32 alpha = pass > 1 ? 193 * (p >> 24) / 255 : 193;
 						expected = pass == 4 ? p : blend(p, expected, alpha);
 						if (pass < 4 && corner.Contains(BPoint(x, y))) {
@@ -468,7 +474,9 @@ check_scale(GLESCompositor& gpu, uint32* output)
 			CHECK(gpu.Uploaded() == (pass++ ? 0 : 173 * 80 * 4));
 			CHECK(!gpu.Scale(frame, dest, alpha));
 			CHECK(!gpu.Scale(source, BRect(-1, 0, 3, 1), alpha));
-			CHECK(gpu.Scale(source, dest, alpha));
+			ColorTransform matrix = {{{0, 0, 4096, 0}, {0, 2048, 0, 0}, {4096, 0, 0, 0}}, 1};
+			bool filtered = pass % 2;
+			CHECK(gpu.Scale(source, dest, alpha, filtered ? &matrix : NULL));
 			CHECK(gpu.Finish());
 			CHECK(gpu.Present(BRegion(bounds), 4, pitch * 4, output));
 			for (int y = 0; y < height; y++) {
@@ -480,6 +488,8 @@ check_scale(GLESCompositor& gpu, uint32* output)
 						int v = 15 + (2 * (y - int(dest.top)) + 1) * 72
 							/ (2 * (dest.IntegerHeight() + 1));
 						uint32 pixel = bits[203 * v + u];
+						if (filtered)
+							pixel = matrix.Apply(pixel);
 						expected = 0xff000000;
 						uint32 a = alpha == 255 ? 256 : alpha;
 						for (int shift = 0; shift < 24; shift += 8) {

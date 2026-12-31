@@ -8,6 +8,8 @@
 #include <OS.h>
 #include <Region.h>
 
+#include "ColorTransform.h"
+
 
 // Single-threaded. The compositor looper owns the EGL context and the
 // presentation target. Other threads (e.g. synchronous captures) use CPU.
@@ -35,11 +37,12 @@ public:
 		uint64 revision, uint64 base, BRect changes, BRect crop = BRect(),
 		const BRect* retained = NULL, BRegion* repaint = NULL);
 	uint64 Uploaded() const;
-	bool Window(const BRegion& region, uint8 alpha, bool perPixel = false);
-	bool Scale(BRect source, BRect destination, uint8 alpha);
+	bool Window(const BRegion& region, uint8 alpha, bool perPixel = false,
+		const ColorTransform* color = NULL);
+	bool Scale(BRect source, BRect destination, uint8 alpha, const ColorTransform* color = NULL);
 	bool Blur(BRect area);
 	bool Corner(const BRegion& region, uint8 alpha, BRect frame, int32 flip,
-		const uint8* coverage);
+		const uint8* coverage, const ColorTransform* color = NULL);
 	bool Shadow(const BRegion& region, const uint8* profile, const BRect* boxes,
 		size_t count, uint8 alpha, rgb_color color, bool glow);
 	bool Finish();

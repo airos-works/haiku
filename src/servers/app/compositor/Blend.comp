@@ -20,6 +20,8 @@ layout(push_constant) uniform Draw {
 	ivec2 corner;
 	uint flip;
 	uint profile;
+	ivec4 rows[3];
+	uint enabled;
 } p;
 
 uint edge(int d)
@@ -100,6 +102,20 @@ void blur(ivec2 xy, uint index)
 	}
 }
 
+uint transform(uint pixel)
+{
+	if (p.enabled == 0)
+		return pixel;
+	ivec3 rgb = ivec3(channels(pixel).zyx);
+	ivec3 result;
+	for (int i = 0; i < 3; i++) {
+		ivec4 m = p.rows[i];
+		ivec3 v = rgb * m.xyz;
+		result[i] = (v.x + v.y + v.z + m.w + 2048) >> 12;
+	}
+	return (pixel & 0xff000000u) | (opaque(uvec3(clamp(result, 0, 255)).zyx) & 0xffffffu);
+}
+
 void main()
 {
 	uvec2 pos = gl_GlobalInvocationID.xy;
@@ -118,7 +134,7 @@ void main()
 		return;
 	}
 	if (p.op == 6) {
-		pixel = sampleWindow(pos);
+		pixel = transform(sampleWindow(pos));
 		if (a == 255) {
 			dst[index] = pixel;
 			return;
@@ -134,6 +150,7 @@ void main()
 		a = (coverage / 255) * a / 255;
 	} else {
 		pixel = pixels[p.offset + pos.y * p.pitch + pos.x];
+		pixel = transform(pixel);
 		if (p.op == 1 && a == 255) {
 			dst[index] = pixel;
 			return;

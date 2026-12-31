@@ -442,6 +442,7 @@ enum {
 	// Have a port told when the list of windows, or what it says about them,
 	// changes, see watch_window_list()
 	AS_WATCH_WINDOW_LIST,
+	AS_SET_WINDOW_EFFECTS,
 	AS_LAST_CODE
 };
 

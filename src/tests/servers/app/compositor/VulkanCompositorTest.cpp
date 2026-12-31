@@ -1620,6 +1620,52 @@ check_blur(GPU& gpu)
 // Exercise the source budget for a three-panel workspace transition.
 // Draw distinct left and right strips so an offset or stride error shows.
 static void
+check_color_transform(GPU& gpu)
+{
+	uint32_t pixels[19 * 7];
+	for (unsigned i = 0; i < 19 * 7; i++)
+		pixels[i] = i * 0x735921afu;
+	const uint32_t background = 0xff2553ab;
+	for (int mode = 0; mode < 4; mode++) {
+		CHECK(gpu.Begin(17, 7, 17 * 7));
+		GPU::Draw op = {};
+		op.width = 17;
+		op.height = 7;
+		op.color = background;
+		CHECK(gpu.Dispatch(op));
+		gpu.Barrier();
+		CHECK(gpu.Surface(478, 1, pixels, 17, 7, 19 * 4, op.offset));
+		op.pitch = 17;
+		op.op = mode == 2 ? GPU::PIXELS : GPU::WINDOW;
+		op.alpha = mode ? 193 : 255;
+		if (mode == 3) {
+			op.op = GPU::SCALE;
+			op.table = 17;
+			op.count = 7;
+		}
+		// Invert blue into red, halve green, double red into blue.
+		op.transform = {{{0, 0, -4096, 255 * 4096}, {0, 2048, 0, 0},
+			{8192, 0, 0, 0}}, 1};
+		CHECK(gpu.Dispatch(op));
+		CHECK(gpu.Finish());
+		for (int y = 0; y < 7; y++) {
+			for (int x = 0; x < 17; x++) {
+				uint32_t p = pixels[y * 19 + x];
+				uint32_t expected = (p & 0xff000000) | ((255 - (p & 255)) << 16)
+					| (((((p >> 8) & 255) + 1) / 2) << 8)
+					| std::min(255u, 2 * ((p >> 16) & 255));
+				CHECK(op.transform.Apply(p) == expected);
+				if (mode)
+					expected = blend(expected, background, mode == 2 ? 193 * (p >> 24) / 255 : 193);
+				CHECK(gpu.Pixels()[y * 17 + x] == expected);
+			}
+		}
+	}
+	printf("PASS: color matrices, padded rows, opacity and per-pixel alpha\n");
+}
+
+
+static void
 check_wide(GPU& gpu)
 {
 	const uint32_t width = 11519, height = 2160, seam = 3840;
@@ -1715,6 +1761,7 @@ main(int argc, char** argv)
 #endif
 	PresentationTest::Run(gpu);
 	PresentationTest::Trim(gpu);
+	check_color_transform(gpu);
 	PresentationTest::SourcePlan(gpu);
 	check_partial(gpu);
 	check_direct_damage(gpu);

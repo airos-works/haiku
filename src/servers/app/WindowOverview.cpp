@@ -445,7 +445,8 @@ WindowOverview::Prepare(Desktop* desktop, RenderingBuffer* target,
 			fItems.push_back(Item());
 		Item& item = fItems[index];
 		uint64 revision = w->BufferInterface()->Revision();
-		item.changed = revision != item.revision;
+		item.changed = revision != item.revision || w->EffectsRevision() != item.effects;
+		item.effects = w->EffectsRevision();
 		item.revision = revision;
 		if (item.token != token || item.source != source || item.title != w->Title()) {
 			item.token = token;

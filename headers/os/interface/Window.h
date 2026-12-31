@@ -9,6 +9,7 @@
 #include <Looper.h>
 #include <StorageDefs.h>
 #include <View.h>
+#include <WindowEffects.h>
 
 
 class BButton;
@@ -303,6 +304,7 @@ private:
 	struct sheet_state;
 	class Shortcut;
 
+	friend status_t set_window_effects(BWindow*, const window_effect*, int32);
 	friend class BAlert;
 	friend class BApplication;
 	friend class BBitmap;
