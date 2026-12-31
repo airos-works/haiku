@@ -111,6 +111,8 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			Rect.cpp
 			Region.cpp
 			RegionSupport.cpp
+			SceneGL.cpp
+			SceneRenderer.cpp
 			Screen.cpp
 			ScrollBar.cpp
 			ScrollView.cpp

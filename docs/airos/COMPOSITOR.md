@@ -277,6 +277,13 @@ from app_server (87 to 48 % of a CPU) into the player (24 to 63 %), which leaves
 app_server a plain copy that a GPU can do. The GPU copy of such draws has not
 been measured on hardware yet.
 
+## 3D scenes
+
+The [native 3D scene API](SCENE-3D.md) renders an interactive graph into
+a view. AirTop uses it for CPU history, airTime for 360° frames and airShot
+for perspective copies. The compositor applies window effects to the finished
+view in the same way as other content.
+
 ## Window color effects
 
 With compositing enabled, **airTime → View → Picture** offers Vivid, Black and
@@ -2715,7 +2722,8 @@ delayed_message_test device_copy_retry_test compositor_direct_clip_test
 compositor_display_change_test compositor_backend_test compositor_tab_shadow_test
 compositor_transition_test compositor_resize_test compositor_flicker_test
 compositor_latency_test
-compositor_window_effects_test compositor_effects_test`.
+compositor_window_effects_test compositor_effects_test
+compositor_scene_test compositor_scene_view_test`.
 On x86_64 with Mesa also build `Terminal-OpenGL`. Run `vulkan_compositor_test` on the target, then
 `vulkan_compositor_test --bench`. Exit 77 means no eligible device.
 Use `--software` to permit a software ICD for correctness testing. Both shaders

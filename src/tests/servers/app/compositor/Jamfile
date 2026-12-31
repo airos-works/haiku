@@ -36,3 +36,5 @@ SimpleTest pi_compositor_test : PiCompositorTest.cpp GLESChecks.cpp GLESComposit
 
 SimpleTest gles_buffered_test : GLESBufferedTest.cpp GLESChecks.cpp GLESCompositor.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
+SimpleTest compositor_scene_test : SceneTest.cpp : be [ TargetLibstdc++ ] ;
+SimpleTest compositor_scene_view_test : SceneViewTest.cpp : be [ TargetLibstdc++ ] ;
