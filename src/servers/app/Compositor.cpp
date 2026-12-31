@@ -696,6 +696,39 @@ Compositor::_TrimDirectDamage(Window* window, int32 workspace, BRegion& pixels)
 	// A previously covered window may have been presented directly.
 	// Compare against those pixels only after refreshing the CPU mirror.
 	interface->RefreshStale(visible);
+	// A direct client can write the exact RGB value of its previous
+	// filtered output. Compare in presentation space, including under a
+	// sheet. Keep an entire filtered rectangle on its first difference.
+	bigtime_t now = system_time();
+	if (window->HasEffects(now)) {
+		std::vector<ColorRegion> regions;
+		window->GetColorRegions(visible, regions, now);
+		for (const ColorRegion& part : regions) {
+			visible.Exclude(&part.region);
+			for (int32 i = 0; i < part.region.CountRects(); i++) {
+				clipping_rect r = part.region.RectAtInt(i);
+				bool dirty = false;
+				uint64 compared = 0;
+				for (int32 y = r.top; y <= r.bottom && !dirty; y++) {
+					const uint32* src = (const uint32*)buffer.PixelAt(r.left, y);
+					const uint32* dst = (const uint32*)((const uint8*)target->Bits()
+						+ y * target->BytesPerRow()) + r.left;
+					for (int32 x = r.left; x <= r.right; x++) {
+						compared += 4;
+						if ((part.color.Apply(*src++) ^ *dst++) & 0xffffff) {
+							dirty = true;
+							break;
+						}
+					}
+				}
+				fStats.compared += compared;
+				if (dirty)
+					changed = true;
+				else
+					pixels.Exclude(part.region.RectAt(i));
+			}
+		}
+	}
 	// On the Pi 4 a single reader already saturates the memory
 	// bandwidth available to the mirror scan (see --mirror-bench).
 	for (int32 i = 0; i < visible.CountRects(); i++) {

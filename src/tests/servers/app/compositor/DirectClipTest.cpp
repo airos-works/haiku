@@ -164,7 +164,7 @@ public:
 		// blur. The five-tap filter and interpolation read adjacent
 		// eight-pixel tiles on both sides of the sample.
 		fStart = int32(75 * scale);
-		fEnd = int32(135 * scale);
+		fEnd = int32(136 * scale) - 1;
 		fLower = int32(550 * scale);
 		bool lower = false;
 		for (uint32 i = 0; i < info->clip_list_count; i++) {
@@ -426,6 +426,35 @@ check_overlay(ClipWindow* window, DisplayBuffer& display)
 }
 
 
+static bool
+check_direct_effect(ClipWindow* window)
+{
+	// The second write exactly matches the *displayed* color of the first
+	// write. Comparing unfiltered source to output would miss that update.
+	window_effect effect;
+	effect.frame = BRect(35, 15, 95, 75);
+	effect.color = window_color_matrix::Gain(0.5f);
+	if (!window->PaintDirect(0xff2080cc) || set_window_effects(window, &effect, 1) != B_OK)
+		return false;
+	auto check = [](uint32 expected) {
+		BScreen screen;
+		BRect sample(105, 105, 105, 105);
+		BBitmap* bitmap = NULL;
+		bool ok = screen.GetBitmap(&bitmap, false, &sample) == B_OK && bitmap != NULL;
+		uint32 pixel = ok ? *(const uint32*)bitmap->Bits() & 0xffffff : 0;
+		delete bitmap;
+		if (pixel != expected)
+			fprintf(stderr, "Expected %06" B_PRIx32 ", captured %06" B_PRIx32 "\n",
+				expected, pixel);
+		return pixel == expected;
+	};
+	bool ok = check(0x104066) && window->PaintDirect(0xff104066) && check(0x082033);
+	ok &= set_window_effects(window, NULL, 0) == B_OK && check(0x104066);
+	printf("%s direct updates under a color effect and reset\n", ok ? "PASS" : "FAIL");
+	return ok;
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -483,6 +512,7 @@ main(int argc, char** argv)
 		}
 		delete bitmap;
 	}
+	bool effectOK = check_direct_effect(window);
 	int32 connections = window->Connections();
 	bool displayOK = !display.Mapped()
 		|| (check_peer(window, display) && check_overlay(window, display));
@@ -492,5 +522,5 @@ main(int argc, char** argv)
 	printf("%s direct clip: %" B_PRId32 " connections, %" B_PRId32
 		" matching captures, direct update %s\n", passed ? "PASS" : "FAIL",
 		connections, matches, updated ? "seen" : "missing");
-	return passed && displayOK ? 0 : 1;
+	return passed && effectOK && displayOK ? 0 : 1;
 }

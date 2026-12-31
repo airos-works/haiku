@@ -2735,7 +2735,9 @@ paint. It then
 resizes a direct window while issuing normal view drawing
 commands and capturing the screen on another thread. It then writes a
 sample directly into the buffer and checks that it appears without a view
-invalidation. Repeat at 100% and 150% scaling.
+invalidation. It checks a second write whose raw RGB matches the previous
+filtered output, then removes the filter and checks the original RGB.
+Repeat at 100% and 150% scaling.
 
 Run `compositor_flicker_test` with focus animations enabled. Use
 `--display` to sample the mapped display on supported hardware. The test
