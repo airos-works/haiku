@@ -134,7 +134,7 @@ typedef DoublyLinkedList<vnode> VnodeList;
 	safe if a reference to vnode is held (note that for the root mount
 	root_vnode->covers is NULL, though).
 */
-struct fs_mount {
+struct fs_mount : DoublyLinkedListLinkImpl<fs_mount> {
 	fs_mount()
 		:
 		volume(NULL),
@@ -147,6 +147,7 @@ struct fs_mount {
 	~fs_mount()
 	{
 		ASSERT(vnodes.IsEmpty());
+		ASSERT(vnodes_to_free.IsEmpty());
 
 		mutex_destroy(&lock);
 		free(device_name);
@@ -176,6 +177,7 @@ struct fs_mount {
 		// (Read for each entry that is looked up; not next to the end of the
 		// entry cache, which is written to as often.)
 	VnodeList		vnodes;
+	UnusedVnodeList	vnodes_to_free;	// guarded by sToBeFreedVnodesLock
 	EntryCache		entry_cache;
 	bool			unmounting;
 	bool			owns_file_device;
@@ -345,7 +347,9 @@ object_cache* sFileDescriptorCache;
 static VnodeTable* sVnodeTable;
 static struct vnode* sRoot;
 
-static UnusedVnodeList sToBeFreedVnodes;
+// A mount is on this list exactly while it has queued, busy vnodes.
+// Those keep the mount alive until free_vnode() removes them.
+static DoublyLinkedList<struct fs_mount> sMountsWithVnodesToFree;
 static spinlock sToBeFreedVnodesLock;
 static int32 sFreeUnusedVnodes;
 static ConditionVariable sVnodeUndertakerCondition;
@@ -1191,7 +1195,9 @@ dec_vnode_ref_count(struct vnode* vnode, bool alwaysFree, bool reenter)
 			free_vnode(vnode, reenter);
 		} else {
 			InterruptsSpinLocker locker(sToBeFreedVnodesLock);
-			sToBeFreedVnodes.Add(vnode);
+			if (vnode->mount->vnodes_to_free.IsEmpty())
+				sMountsWithVnodesToFree.Add(vnode->mount);
+			vnode->mount->vnodes_to_free.Add(vnode);
 			locker.Unlock();
 			sVnodeUndertakerCondition.NotifyOne();
 		}
@@ -1569,6 +1575,27 @@ free_idle_unused_vnodes()
 }
 
 
+// Take one vnode for this mount, or give each mount a turn when called
+// by the undertaker. Never hold the queue lock across a file system call.
+static Vnode*
+take_vnode_to_free(struct fs_mount* mount = NULL)
+{
+	InterruptsSpinLocker locker(sToBeFreedVnodesLock);
+	if (mount == NULL) {
+		mount = sMountsWithVnodesToFree.Head();
+		if (mount == NULL)
+			return NULL;
+	} else if (mount->vnodes_to_free.IsEmpty())
+		return NULL;
+
+	Vnode* vnode = mount->vnodes_to_free.RemoveHead();
+	sMountsWithVnodesToFree.Remove(mount);
+	if (!mount->vnodes_to_free.IsEmpty())
+		sMountsWithVnodesToFree.Add(mount);
+	return vnode;
+}
+
+
 /*!	\brief Thread that frees vnodes.
 
 	Freeing vnodes usually requires acquiring filesystem locks and sometimes doing
@@ -1587,21 +1614,15 @@ vnode_undertaker(void*)
 			ConditionVariableEntry entry;
 			sVnodeUndertakerCondition.Add(&entry);
 			bigtime_t timeout = nextIdleCheck - system_time();
-			if (sToBeFreedVnodes.IsEmpty() && atomic_get(&sFreeUnusedVnodes) == 0
-				&& timeout > 0) {
+			InterruptsSpinLocker locker(sToBeFreedVnodesLock);
+			bool empty = sMountsWithVnodesToFree.IsEmpty();
+			locker.Unlock();
+			if (empty && atomic_get(&sFreeUnusedVnodes) == 0 && timeout > 0)
 				entry.Wait(B_RELATIVE_TIMEOUT, timeout);
-			}
 		}
 
-		while (true) {
-			InterruptsSpinLocker listLocker(sToBeFreedVnodesLock);
-			Vnode* node = sToBeFreedVnodes.RemoveHead();
-			listLocker.Unlock();
-			if (node == NULL)
-				break;
-
+		while (Vnode* node = take_vnode_to_free())
 			free_vnode(node, false);
-		}
 
 		if (atomic_get_and_set(&sFreeUnusedVnodes, 0) != 0)
 			free_unused_vnodes();
@@ -8743,9 +8764,16 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 			return B_BUSY;
 
 		if (disconnectedDescriptors) {
-			// wait a bit until the last access is finished, and then try again
+			// The undertaker may be waiting on another volume's journal.
+			// Drain our own queue before waiting for outstanding references.
 			vnodesWriteLocker.Unlock();
-			snooze(100000);
+			Vnode* node = take_vnode_to_free(mount);
+			if (node == NULL)
+				snooze(100000);
+			while (node != NULL) {
+				free_vnode(node, false);
+				node = take_vnode_to_free(mount);
+			}
 			// TODO: if there is some kind of bug that prevents the ref counts
 			// from getting back to zero, this will fall into an endless loop...
 			vnodesWriteLocker.Lock();

@@ -141,6 +141,7 @@ SimpleTest fsync_durability_test : fsync_durability_test.cpp ;
 
 # many threads create, rename, remove and look up the same files at once
 SimpleTest vnode_race_test : vnode_race_test.cpp ;
+SimpleTest unmount_queue_test : unmount_queue_test.cpp ;
 
 # sync() ends although others keep writing new files
 SimpleTest sync_busy_writers_test : sync_busy_writers_test.cpp
